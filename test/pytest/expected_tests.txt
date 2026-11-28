@@ -2791,4 +2791,10 @@ guard_tests 910
 # read, 11 removed by the range), a hash-join rescan whose first-run key removes each loop's group (the answers,
 # and three skip predicates, no group read), and a crash count, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 6709
+# cluster_tests 6709 -> 6753 for #2190's 44 tests in test_iceberg_fdw.py: 28 queries refused with 42804 and the
+# up-front message whatever their filter prunes (an int or smallint over an Iceberg long, promoted or not, over a
+# boolean or a time identity partition, date and timestamp columns over the other temporal type, a bigint over a
+# date partition, and four declarations over an int or string), 8 controls that return their rows and 8 that
+# still prune, by collection of that file (100 -> 144) and over the cluster files (the complement of NO_CLUSTER,
+# as ci.yml derives it).
+cluster_tests 6753
