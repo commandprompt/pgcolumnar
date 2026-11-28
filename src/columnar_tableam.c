@@ -108,6 +108,7 @@ int			pgcolumnar_maintenance_hold_ms = 0;	/* dev/test fault injection */
 int			pgcolumnar_rewrite_lock_timeout = 10000;	/* ms; 0 waits without limit (#2074) */
 int			pgcolumnar_vm_set_hold_ms = 0;	/* dev/test: #2059 second-pass race */
 int			pgcolumnar_flush_hold_ms = 0;	/* dev/test: #2266 flush catalog order */
+int			pgcolumnar_row_bytes_limit_test = 0;	/* dev/test: #2178 row size limit */
 
 /* pgcolumnar.objstore_s3_addressing (#621, #2091) */
 static const struct config_enum_entry pgcolumnar_s3_addressing_options[] = {
@@ -5345,6 +5346,24 @@ _PG_init(void)
 							0, 0, 600000,
 							PGC_SUSET,
 							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
+	/*
+	 * A test setting for the row size limit (#2178): a row's values may take at
+	 * most PGC_WRITE_ROW_BYTES_MAX bytes, and reaching both sides of it costs a
+	 * row of 1 GB. Above 0 it replaces the limit with this many bytes. Its range
+	 * stops at the limit, so it can lower the limit but never raise it.
+	 * Superuser-only and off by default.
+	 */
+	DefineCustomIntVariable("pgcolumnar.row_bytes_limit_test",
+							"Dev/test: refuse a row whose values take more than this many "
+							"bytes uncompressed, in place of the built-in limit.",
+							"0 uses the built-in limit. A value in a column whose zone map "
+							"keeps a minimum and a maximum may take half as many bytes.",
+							&pgcolumnar_row_bytes_limit_test,
+							0, 0, (int) PGC_WRITE_ROW_BYTES_MAX,
+							PGC_SUSET,
+							GUC_NOT_IN_SAMPLE,
 							NULL, NULL, NULL);
 
 	pgcolumnar_prev_planner_hook = planner_hook;

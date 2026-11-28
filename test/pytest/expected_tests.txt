@@ -2774,4 +2774,9 @@ guard_tests 910
 # cluster_tests 6663 -> 6665 for #2192 in test_unique_conc.py: test_a_partial_exclusion_constraint and
 # test_a_non_unique_index, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
 # derives it).
-cluster_tests 6665
+# cluster_tests 6665 -> 6669 for #2178's four tests in test_large_values.py:
+# test_the_row_size_limit_under_a_lowered_setting, test_the_real_row_size_limits_refuse_before_reading,
+# test_parallel_flush_premise_for_the_lone_row_arm and
+# test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 6669
