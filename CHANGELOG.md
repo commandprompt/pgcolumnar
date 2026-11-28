@@ -673,6 +673,39 @@ true until the next version shipped.
   256 MiB flushes serially; a 400 MB row failed in the parallel path. A new test
   setting, `pgcolumnar.row_bytes_limit_test`, lowers the limit. docs/limitations.md
   and docs/configuration.md. `test/large_values.sh` and `test_large_values.py`.
+- A columnar table made after `DROP EXTENSION pgcolumnar CASCADE` and `CREATE
+  EXTENSION pgcolumnar` is recognised as columnar again in a session that used
+  the extension before the reinstall (#2176). The library stays loaded, and the
+  access method oid it had cached was never dropped, so such a session treated
+  every new columnar table as a heap: no custom scan, `get_storage_id` and the
+  maintenance functions refused with 42809, `RENAME COLUMN` did not rename the
+  declared sort key, `DROP COLUMN` left the ordering mark on the dropped name,
+  and `pgcolumnar.enable_index_only_scan = off` let index-only scans through.
+  The session that ran the reinstall had it, and so did every other session
+  that had cached the oid. A pg_am invalidation callback now drops the cached
+  oid, and the index-only-scan hook shares that one cache instead of keeping its
+  own. `test/am_oid_reinstall.sh` and `test_am_oid_reinstall.py`.
+- The Iceberg foreign data wrapper gives the same answer to a query with and
+  without a filter when a column's type is one the reader refuses (#2190). The
+  reader refuses a column type per data file, for example an `int` over a file
+  that stores the field as Parquet INT64. The FDW prunes files on their
+  partition values and bounds before it opens them, so a filter that pruned
+  every refused file returned rows, or no rows, where the full scan failed with
+  SQLSTATE 42804. This happened for an `int` or `smallint` over an Iceberg
+  `long`, promoted from `int` or not, an `int` over a `boolean` or `time`
+  identity partition, a `date` over a `timestamp` or `timestamptz` partitioned
+  by year, a `timestamp` or `timestamptz` over a `date` partitioned by day or
+  month, and a `bigint` over a `date` identity partition. The FDW now checks
+  each column's type against its Iceberg field's current type when the scan
+  starts, before it prunes anything, and refuses with 42804 and a hint naming
+  the type to declare. The check covers the column types the FDW can prune on
+  (`smallint`, `integer`, `bigint`, `boolean`, `text`, `varchar`, `date`,
+  `timestamp`, `timestamptz`) over the Iceberg types `boolean`, `int`, `long`,
+  `date`, `time`, `timestamp`, `timestamptz` and `string`. An `int` column over
+  a `long` promoted from `int` is now refused even while every data file still
+  holds the pre-promotion INT32, which it used to read: the next file written
+  holds INT64. Declare it `bigint`. docs/limitations.md.
+  `test/iceberg_fdw.sh` and `test_iceberg_fdw.py`.
 - An index-only scan no longer counts rows a DELETE or UPDATE already
   committed, while a lazy VACUUM of the table runs (#2268). VACUUM judged the
   row groups from the catalog and set their blocks' visibility-map bits after,
