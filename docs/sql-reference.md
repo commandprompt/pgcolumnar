@@ -586,7 +586,7 @@ do not wait. `pgcolumnar.parallel_copy` into `rel` later in the same transaction
 is refused with `55000`, because its workers could not see the uncommitted
 projection. Load with `COPY` in that transaction, or commit first.
 
-When it waits for another session's write, it fills the projection with the
+It can wait for another session's write. It then fills the projection with the
 rows that write committed, as well as the rows that were there before (#2273).
 At REPEATABLE READ and SERIALIZABLE it also keeps the rows your transaction
 still sees, such as rows another session deleted after your transaction
