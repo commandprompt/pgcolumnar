@@ -2725,4 +2725,9 @@ guard_tests 910
 # statement of its transaction, beside a compact_rewrite that takes its locks commits, and its row is gone), by
 # collection of that file (139 here) and over the cluster files (the complement of NO_CLUSTER, as ci.yml
 # derives it).
-cluster_tests 6617
+# cluster_tests 6617 -> 6620, #2273: three tests in test_projections.py (add_projection after waiting for an
+# INSERT, COPY, 2-worker parallel_copy, UPDATE, DELETE or rolled-back INSERT, at READ COMMITTED and at REPEATABLE
+# READ; rebuild_projections, an ALTER TABLE that materializes a declaration, and drop_projection after waiting for
+# an INSERT), by collection of that file (41 here) and over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it): 6620 collected.
+cluster_tests 6620

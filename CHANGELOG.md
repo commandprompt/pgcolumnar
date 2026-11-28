@@ -672,6 +672,19 @@ true until the next version shipped.
   write to the other's table can now deadlock, which PostgreSQL detects.
   docs/sql-reference.md and docs/limitations.md. `test/parallel_copy.sh`,
   `test/projections.sh`, `test/parallel_export_parquet.sh` and their twins.
+- `pgcolumnar.add_projection` now fills the projection with every row committed
+  before its lock was granted (#2273). When it waited for another session's open
+  write, it read the table with the snapshot its statement took before the wait,
+  so the write's rows never reached the projection: after an INSERT of 1000 rows
+  the table held 2000 and the projection 1000, and `WHERE c = 3` returned 100
+  with projection scans on and 200 with them off. INSERT, COPY, `parallel_copy`
+  and UPDATE lost rows this way. The back-fill now reads with a snapshot taken
+  after the lock. At REPEATABLE READ and SERIALIZABLE it also adds the rows the
+  transaction's own snapshot still sees and the newer one does not, such as rows
+  deleted during the wait, so inside that transaction a projection scan still
+  answers as the plain scan does. `rebuild_projections` and an `ALTER TABLE`
+  that materializes a declared projection use the same back-fill.
+  `test/projections.sh` and `test_projections.py`.
 - A lazy VACUUM no longer clears the all-visible bits of clean blocks that an
   earlier VACUUM had set, when a DELETE commits while it runs (#2170). Its
   second pass (#2059) cleared every block of its first list that had left the
