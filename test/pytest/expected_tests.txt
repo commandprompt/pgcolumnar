@@ -2860,4 +2860,8 @@ guard_tests 914
 # restated after the merge of origin/main 727a659e (#2283): 6800 + 26 = 6826.
 # restated after the merge of origin/main a6db7f73 (#2290): 6819 + 26 = 6845.
 # restated after the merge of origin/main fcf78e7f (#2292): 6853 + 26 = 6879.
-cluster_tests 6879
+# cluster_tests 6879 -> 6881 for #2196 in test_parquet_import.py:
+# test_the_how_to_parquet_reads_return_the_exported_rows_by_name and
+# test_a_narrower_or_swapped_column_list_as_the_how_to_says, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 6881

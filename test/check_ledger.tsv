@@ -8546,6 +8546,8 @@ parquet_export_stats	parquet_export_stats	the same date unadorned is unknown, ta
 parquet_export_stats	parquet_export_stats	the same digits unquoted are an integer, and skip as well	15;16;17;18;19	2026-10-22	columnar_parquet_reader.c: the exact-type refusal before #1712 restored, so a constant of another type skips nothing
 parquet_export_stats	parquet_export_stats	the same digits unquoted are an integer, and skip as well (int2)	15;16;17;18;19	2026-10-22	columnar_parquet_reader.c: the exact-type refusal before #1712 restored, so a constant of another type skips nothing
 parquet_export_stats	parquet_export_stats	the same literal unquoted is double precision, and skips as well	15;16;17;18;19	2026-10-22	columnar_parquet_reader.c: the exact-type refusal before #1712 restored, so a constant of another type skips nothing
+parquet_import	parquet_import	a column list with customer_id and order_id swapped returns each value under the other name	15;16;17;18;19	never	-
+parquet_import	parquet_import	a narrower numeric in the column list rounds each value as a cast does	15;16;17;18;19	2026-11-30	S1 columnar_parquet_reader.c: pq_plan_set_typmod never sets up the typmod coercion
 parquet_import	parquet_import	and the cluster is still up, so the refusal was not an abort	15;16;17;18;19	2026-10-26	columnar_parquet_reader.c: the RELKIND_HAS_STORAGE guard is skipped, the #1263 fix reverted, so a partitioned parent is imported into (signal 11)
 parquet_import	parquet_import	control: a HEAP target still imports, so the guard is about storage	15;16;17;18;19	2026-10-26	columnar_parquet_reader.c: a DATA_PAGE v1 page does not step over its definition levels (the off += llen after them dropped)
 parquet_import	parquet_import	control: importing that file into the LEAF still works	15;16;17;18;19	2026-10-26	columnar_parquet_reader.c: a DATA_PAGE v1 page does not step over its definition levels (the off += llen after them dropped)
@@ -8561,14 +8563,18 @@ parquet_import	parquet_import	plain import rows	15;16;17;18;19	2026-10-26	column
 parquet_import	parquet_import	plain import sum(id)	15;16;17;18;19	2026-10-26	columnar_parquet_reader.c: a DATA_PAGE v1 page does not step over its definition levels (the off += llen after them dropped)
 parquet_import	parquet_import	premise: a parquet file exists, so the import reaches the relation	15;16;17;18;19	never	-
 parquet_import	parquet_import	premise: so it has no storage of its own	15;16;17;18;19	never	-
+parquet_import	parquet_import	premise: the generator's checksum was read	15;16;17;18;19	never	-
+parquet_import	parquet_import	premise: the how-to's events rows tell customer_id from order_id, and amount needs two decimals	15;16;17;18;19	never	-
 parquet_import	parquet_import	premise: the parent is partitioned and carries the columnar access method	15;16;17;18;19	never	-
 parquet_import	parquet_import	reject column-count mismatch	15;16;17;18;19	2026-10-26	columnar_parquet_reader.c: the scalar binder's lf >= pf->ncols check is skipped, so a target with a column the file lacks reads past the file's leaves (signal 11)
 parquet_import	parquet_import	reject non-parquet file	15;16;17;18;19	2026-10-26	columnar_parquet_reader.c: the magic check is skipped (if (false && (memcmp(head, PAR1 ...)))), so a file that is not Parquet is parsed as one
 parquet_import	parquet_import	the SQL reference's Parquet round trip runs on the user guide's events table	15;16;17;18;19	2026-11-24	-
 parquet_import	parquet_import	the failed second import left the row count alone	15;16;17;18;19	2026-10-26	columnar_parquet_reader.c: import_parquet opens no index state (sinkarg.indexes = false && PgColumnarRelationHasIndexes(rel)), so imported rows reach no index
 parquet_import	parquet_import	the how-to's Parquet export example runs on that events table	15;16;17;18;19	never	-
+parquet_import	parquet_import	the how-to's Parquet read example returns the exported rows, column by column	15;16;17;18;19	2026-11-30	N1 the how-to read_parquet example swaps customer_id and order_id;N2 the how-to read_parquet example declares amount numeric(10,1)
 parquet_import	parquet_import	the how-to's Parquet read example runs on the file that export wrote	15;16;17;18;19	2026-11-24	-
 parquet_import	parquet_import	the how-to's first example creates its events table	15;16;17;18;19	never	-
+parquet_import	parquet_import	the how-to's object-storage read_parquet example returns the exported rows, column by column	15;16;17;18;19	2026-11-30	N3 the how-to object-storage read_parquet example swaps customer_id and order_id;N4 the how-to object-storage read_parquet example declares amount numeric(10,1)
 parquet_import	parquet_import	the how-to's object-storage read_parquet example runs on that file	15;16;17;18;19	2026-11-26	docs/how-to.md: the object-storage read_parquet block back to main's AS t(id bigint, region text) (OffgridwithJD's M1 on #2159)
 parquet_import	parquet_import	the index-scan check really uses the index	15;16;17;18;19	never	-
 parquet_import	parquet_import	the user guide's first example creates its events table	15;16;17;18;19	never	-

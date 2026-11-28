@@ -41,7 +41,7 @@ import sys
 import psycopg
 import pytest
 
-from pgc_vacuity import query_error
+from pgc_vacuity import QUERY_ERROR, query_error
 
 DB = "pgc_parquet_import"
 N = 20000
@@ -415,6 +415,12 @@ def test_a_partitioned_parent_is_refused(pgc_conn, pgc_cluster, server_dir, expe
 # ---- the documents' Parquet examples (#2093) -------------------------------------------
 DOCS = pathlib.Path(__file__).resolve().parents[2] / "docs"
 DOCS_DB = "pgc_parquet_import_docs"
+# The how-to's rows fill every column, and customer_id and order_id never agree, so a
+# column list that swaps them returns different values under each name (#2196). amount
+# carries a second decimal, so a narrower numeric in the column list changes it.
+HOWTO_GEN = ("SELECT g AS id, timestamptz '2026-01-01 00:00+00' + g * interval '1 minute' AS ts, "
+             "'r' || (g % 7) AS region, 1000 + g % 97 AS customer_id, 100000 + g AS order_id, "
+             "(g / 100.0)::numeric(12,2) AS amount FROM generate_series(1, 5000) g")
 DOC_ROWS = ("INSERT INTO events (id, ts, amount) "
             "SELECT g, timestamptz '2026-01-01 00:00+00' + g * interval '1 minute', g / 100.0 "
             "FROM generate_series(1, 5000) g")
@@ -474,6 +480,28 @@ def pq_docs(pgc_cluster, server_dir):
             return query_error(_first_line(exc))
         return "ok"
 
+    def one(conn, sql):
+        try:
+            row = conn.execute(sql).fetchone()
+        except psycopg.Error as exc:
+            return query_error(_first_line(exc))
+        return query_error("no row") if row is None or row[0] is None else row[0]
+
+    def by_name(conn, sql):
+        """-> md5 of sql's rows, read by column name, in id order."""
+        if sql.startswith(QUERY_ERROR):
+            return sql
+        return one(conn, "SELECT md5(string_agg(concat_ws('|', id, ts, region, customer_id, order_id, amount), "
+                         f"chr(10) ORDER BY id)) FROM ({sql}) t")
+
+    def doc_read(page, heading, n):
+        """-> the block's first statement, its paths moved."""
+        sql = _doc_sql(page, heading, n)
+        if not sql:
+            return query_error(f"no block {n} under '{heading}' in {page}")
+        sql = re.sub(r"'(?:/(?:data|tmp)/|s3://bucket/)", "'" + str(base) + "/", sql)
+        return sql.split(";")[0]
+
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
         a.execute(f"DROP DATABASE IF EXISTS {DOCS_DB} WITH (FORCE)")
         a.execute(f"CREATE DATABASE {DOCS_DB}")
@@ -482,8 +510,24 @@ def pq_docs(pgc_cluster, server_dir):
         with psycopg.connect(pgc_cluster.dsn(dbname=DOCS_DB), autocommit=True) as conn:
             conn.execute("CREATE EXTENSION pgcolumnar")
             r["howto create"] = run(conn, "how-to.md", "## Create a columnar table", 1)
-            conn.execute(DOC_ROWS)
+            conn.execute(f"INSERT INTO events (id, ts, region, customer_id, order_id, amount) {HOWTO_GEN}")
             r["howto export"] = run(conn, "how-to.md", "## Read and write Parquet", 2)
+            # READ BACK BY NAME (#2196): read_parquet maps the file's columns by position,
+            # so a swapped or narrowed column list still ran. Each read block's first
+            # statement is run and its columns read by name, before the blocks import
+            # into events and overwrite the file.
+            r["howto gen"] = by_name(conn, HOWTO_GEN)
+            r["howto premise"] = one(conn, "SELECT count(*) FILTER (WHERE customer_id = order_id) || ',' || "
+                                           "count(*) FILTER (WHERE amount <> round(amount, 1)) || ',' || count(*) "
+                                           "FROM events")
+            r["howto read rows"] = by_name(conn, doc_read("how-to.md", "## Read and write Parquet", 1))
+            r["howto s3 read rows"] = by_name(conn, doc_read("how-to.md", "## Use object storage", 1))
+            r["narrow"] = one(conn, "SELECT string_agg(amount::text, ',' ORDER BY id) FROM pgcolumnar.read_parquet("
+                                    f"'{base}/events.parquet') AS t(id bigint, ts timestamptz, region text, "
+                                    "customer_id bigint, order_id bigint, amount numeric(10,1)) WHERE id IN (1, 5)")
+            r["swapped"] = one(conn, "SELECT customer_id || '|' || order_id FROM pgcolumnar.read_parquet("
+                                     f"'{base}/events.parquet') AS t(id bigint, ts timestamptz, region text, "
+                                     "order_id bigint, customer_id bigint, amount numeric(12,2)) WHERE id = 1")
             r["howto read"] = run(conn, "how-to.md", "## Read and write Parquet", 1)
             # s3://bucket/ is pointed at the same local directory (mutant M1).
             r["howto s3 read"] = run(conn, "how-to.md", "## Use object storage", 1)
@@ -505,6 +549,26 @@ def test_the_how_to_creates_its_events_table_for_parquet(pq_docs, expect):
 
 def test_the_how_to_parquet_export_runs(pq_docs, expect):
     expect.text(pq_docs["howto export"], "ok", "the how-to's Parquet export example runs on that events table")
+
+
+def test_the_how_to_parquet_reads_return_the_exported_rows_by_name(pq_docs, expect):
+    """#2196: a swapped or narrowed column list in either read example goes red."""
+    expect.text(pq_docs["howto premise"], "0,4500,5000",
+                "premise: the how-to's events rows tell customer_id from order_id, and amount needs two decimals")
+    expect.num(len(pq_docs["howto gen"]), 32, "premise: the generator's checksum was read")
+    expect.text(pq_docs["howto read rows"], pq_docs["howto gen"],
+                "the how-to's Parquet read example returns the exported rows, column by column")
+    expect.text(pq_docs["howto s3 read rows"], pq_docs["howto gen"],
+                "the how-to's object-storage read_parquet example returns the exported rows, column by column")
+
+
+def test_a_narrower_or_swapped_column_list_as_the_how_to_says(pq_docs, expect):
+    """#2196 item 2, as the how-to now states it: a narrower numeric rounds as a cast
+    to it does, with no error (0.01 -> 0.0, 0.05 -> 0.1), and columns match by
+    position, so a swapped list returns each value under the other name."""
+    expect.text(pq_docs["narrow"], "0.0,0.1", "a narrower numeric in the column list rounds each value as a cast does")
+    expect.text(pq_docs["swapped"], "100001|1001",
+                "a column list with customer_id and order_id swapped returns each value under the other name")
 
 
 def test_the_how_to_parquet_read_runs(pq_docs, expect):
