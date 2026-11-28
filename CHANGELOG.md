@@ -292,6 +292,15 @@ true until the next version shipped.
   as a sum of two range counts, since a plain index scan cannot serve an OR of
   two ranges. Before, a seq scan that returned deleted rows passed every race arm.
   Test-only.
+- `test/native_param_pushdown.sh` and `test_native_param_pushdown.py` check that
+  a hash join's runtime range survives the keys a columnar scan freezes (#2173).
+  One arm adds a key frozen at Begin, `f.k <= $2`, beside the key frozen at the
+  first run: the scan must keep four skip predicates and the range must still
+  remove its groups. The other rescans the join once per outer row with a frozen
+  key that removes each loop's last group: each rescan must keep three skip
+  predicates and read no group. Before, copying the range from the start of the
+  predicate array lost its upper bound, so the scan read 7 groups instead of 1
+  with every answer still right, and passed both suites. Test-only.
 - `test/native_rewrite_conc.sh` and `test_native_rewrite_conc.py` make sure the
   compactor rewrites while the workers write (#2172). Each worker now waits, at
   most 60 s, after its deletes until a `compact_rewrite` has rewritten a group,
