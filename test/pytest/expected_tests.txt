@@ -2803,4 +2803,9 @@ guard_tests 910
 # scenario three premises and the ordering-mark premise, a rows control, the custom scan, get_storage_id, the
 # index-only-scan setting, vacuum_sorted, the RENAME COLUMN and DROP COLUMN hooks; and a crash count), by
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 6776
+# cluster_tests 6776 -> 6780 for #2178's four tests in test_large_values.py:
+# test_the_row_size_limit_under_a_lowered_setting, test_the_real_row_size_limits_refuse_before_reading,
+# test_parallel_flush_premise_for_the_lone_row_arm and
+# test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 6780
