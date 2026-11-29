@@ -282,6 +282,34 @@ true until the next version shipped.
 
 ### Changed
 
+- `test/native_param_pushdown.sh` and `test_native_param_pushdown.py` check that
+  a hash join's runtime range survives the keys a columnar scan freezes (#2173).
+  One arm adds a key frozen at Begin, `f.k <= $2`, beside the key frozen at the
+  first run: the scan must keep four skip predicates and the range must still
+  remove its groups. The other rescans the join once per outer row with a frozen
+  key that removes each loop's last group: each rescan must keep three skip
+  predicates and read no group. Before, copying the range from the start of the
+  predicate array lost its upper bound, so the scan read 7 groups instead of 1
+  with every answer still right, and passed both suites. Test-only.
+- `test/native_rewrite_conc.sh` and `test_native_rewrite_conc.py` make sure the
+  compactor rewrites while the workers write (#2172). Each worker now waits, at
+  most 60 s, after its deletes until a `compact_rewrite` has rewritten a group,
+  and only then runs its UPDATEs. The check that the race happened reads the
+  groups each worker saw at that point. Before, it read the loop's total, so it
+  failed in CI when the one call in the workers' window lost a deadlock and
+  rolled back, and it also counted the loop's last call, which can finish after
+  the workers. Test-only.
+- `test/unique_conc.sh` and `test_unique_conc.py` pin the scope of the insert
+  key lock from the side that must not wait (#2192). With the first inserter
+  still mid-statement, a second inserter does not wait in four cases: a NULL
+  range on a gist exclusion constraint, a different key on a DEFERRABLE unique
+  constraint, a row outside a partial exclusion constraint's WHERE, and the same
+  key on a table whose only index is not unique. A row inside that WHERE still
+  waits and gets `23P01`. Before this, locking every index, locking a deferrable
+  unique index as one bucket, locking NULL keys or ignoring the predicate on a
+  coarse index, or never locking a partial coarse index, each passed both
+  suites. The pytest twin's teardown now cancels a statement still running and
+  waits until the race's sessions are gone before the next test. Test-only.
 - A lock of the `parallel_copy` caller's own on a table its loaders reach
   through a foreign key, a trigger or a sequence, or a write to a fresh
   columnar table a trigger writes, ends with `40P01` within `deadlock_timeout`
@@ -647,6 +675,59 @@ true until the next version shipped.
   still see such rows in four cases, now in docs/limitations.md and tracked in
   #2267, part of #2064.
   `test/statement_self_visibility.sh` and `test_statement_self_visibility.py`.
+- A columnar table made after `DROP EXTENSION pgcolumnar CASCADE` and `CREATE
+  EXTENSION pgcolumnar` is recognised as columnar again in a session that used
+  the extension before the reinstall (#2176). The library stays loaded, and the
+  access method oid it had cached was never dropped, so such a session treated
+  every new columnar table as a heap: no custom scan, `get_storage_id` and the
+  maintenance functions refused with 42809, `RENAME COLUMN` did not rename the
+  declared sort key, `DROP COLUMN` left the ordering mark on the dropped name,
+  and `pgcolumnar.enable_index_only_scan = off` let index-only scans through.
+  The session that ran the reinstall had it, and so did every other session
+  that had cached the oid. A pg_am invalidation callback now drops the cached
+  oid, and the index-only-scan hook shares that one cache instead of keeping its
+  own. `test/am_oid_reinstall.sh` and `test_am_oid_reinstall.py`.
+- The Iceberg foreign data wrapper gives the same answer to a query with and
+  without a filter when a column's type is one the reader refuses (#2190). The
+  reader refuses a column type per data file, for example an `int` over a file
+  that stores the field as Parquet INT64. The FDW prunes files on their
+  partition values and bounds before it opens them, so a filter that pruned
+  every refused file returned rows, or no rows, where the full scan failed with
+  SQLSTATE 42804. This happened for an `int` or `smallint` over an Iceberg
+  `long`, promoted from `int` or not, an `int` over a `boolean` or `time`
+  identity partition, a `date` over a `timestamp` or `timestamptz` partitioned
+  by year, a `timestamp` or `timestamptz` over a `date` partitioned by day or
+  month, and a `bigint` over a `date` identity partition. The FDW now checks
+  each column's type against its Iceberg field's current type when the scan
+  starts, before it prunes anything, and refuses with 42804 and a hint naming
+  the type to declare. The check covers the column types the FDW can prune on
+  (`smallint`, `integer`, `bigint`, `boolean`, `text`, `varchar`, `date`,
+  `timestamp`, `timestamptz`) over the Iceberg types `boolean`, `int`, `long`,
+  `date`, `time`, `timestamp`, `timestamptz` and `string`. An `int` column over
+  a `long` promoted from `int` is now refused even while every data file still
+  holds the pre-promotion INT32, which it used to read: the next file written
+  holds INT64. Declare it `bigint`. docs/limitations.md.
+  `test/iceberg_fdw.sh` and `test_iceberg_fdw.py`.
+- An index-only scan no longer counts rows a DELETE or UPDATE already
+  committed, while a lazy VACUUM of the table runs (#2268). VACUUM judged the
+  row groups from the catalog and set their blocks' visibility-map bits after,
+  in a separate step. A delete that committed between the two had cleared its
+  bits already, so VACUUM set them again, and until VACUUM's second pass
+  cleared them an index-only scan returned the deleted rows. It was transient,
+  and it showed under concurrent writers about once in four 180 s stress runs.
+  VACUUM now takes each row group's chunk-group lock, the one every flush of
+  delete marks takes and holds to commit, judges the group again under it,
+  and sets a block only while it holds every group covering the block. That
+  makes the judgement and the set one step for writers, as heap's buffer lock
+  does, and the second pass of #2059 and #2170 is gone. VACUUM does not wait
+  for a busy lock: it leaves that group's blocks unset. A DELETE whose flush
+  needs a group VACUUM holds waits for it, for as long as VACUUM takes to set
+  that block's bits. Two new superuser-only test settings:
+  `pgcolumnar.vm_set_release_hold_ms` pauses VACUUM before it gives back each
+  group, and `pgcolumnar.delete_flush_hold_ms` pauses a delete flush after it
+  takes its groups' locks and before it writes their rows.
+  docs/administration.md and docs/configuration.md. `test/index_only.sh` and
+  `test_index_only.py`.
 
 - `pgcolumnar.parallel_copy` into a partitioned target on PostgreSQL 15 to 17
   reads a key followed by `\.` and a line end as `COPY` does (#2260). `COPY`

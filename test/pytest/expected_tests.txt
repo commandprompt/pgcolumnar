@@ -2771,6 +2771,38 @@ guard_tests 910
 # cluster_tests 6662 -> 6663 for #2191 in test_parallel_export_parquet.py:
 # test_pexport_the_documented_worker_counts_fit_a_default_server, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6663 -> 6665 for #2192 in test_unique_conc.py: test_a_partial_exclusion_constraint and
+# test_a_non_unique_index, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 6665 -> 6704 for #2268's thirty-nine tests in test_index_only.py (test_2268_*): ten for a DELETE
+# that commits during VACUUM's first pause, read while VACUUM holds the row group (four premises, the block
+# unset, no deleted row through an index-only scan, a second DELETE timing out on VACUUM's lock, VACUUM
+# finishing, the state after it); five for a writer that holds the group's lock with its transaction open (two
+# premises, VACUUM not waiting, the block unset while open and after commit); eight for a DELETE in a block two
+# row groups share (four premises, the block unset, no deleted row, at most two locks held, the bits after
+# VACUUM); seven for a block two clean row groups share (three premises, the block set while VACUUM holds both
+# groups, the two locks, the bits after VACUUM, relallvisible after a second VACUUM); seven for a writer paused
+# inside its flush holding the group's lock (four premises, VACUUM not waiting, the block unset, the state after
+# commit); and two that the new pauses are superuser-only, by collection of that file (115 on main 1fa34ea1,
+# 154 here) and over the cluster files
+# (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6704 -> 6709 for #2173's five tests in test_native_param_pushdown.py: a key frozen at Begin and
+# one frozen at the first run under a hash join's runtime range (the answer, and four skip predicates, one group
+# read, 11 removed by the range), a hash-join rescan whose first-run key removes each loop's group (the answers,
+# and three skip predicates, no group read), and a crash count, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6709 -> 6753 for #2190's 44 tests in test_iceberg_fdw.py: 28 queries refused with 42804 and the
+# up-front message whatever their filter prunes (an int or smallint over an Iceberg long, promoted or not, over a
+# boolean or a time identity partition, date and timestamp columns over the other temporal type, a bigint over a
+# date partition, and four declarations over an int or string), 8 controls that return their rows and 8 that
+# still prune, by collection of that file (100 -> 144) and over the cluster files (the complement of NO_CLUSTER,
+# as ci.yml derives it).
+# cluster_tests 6753 -> 6776 for #2176's twenty-three tests in test_am_oid_reinstall.py, the twin of the new
+# am_oid_reinstall.sh (a columnar table made after DROP EXTENSION + CREATE EXTENSION is recognised as columnar, in
+# the session that reinstalled and in one that cached the access method oid before another session did: per
+# scenario three premises and the ordering-mark premise, a rows control, the custom scan, get_storage_id, the
+# index-only-scan setting, vacuum_sorted, the RENAME COLUMN and DROP COLUMN hooks; and a crash count), by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
 # cluster_tests 6626 -> 6679 for #2247 in test_statement_self_visibility.py: the self-read shapes and premises
 # (18), a self-join calling a function that reads the table (1), a BEFORE ROW trigger writing its own table (1),
 # guard shapes (10: a nested read, a hash join, a materialized inner scan, an INSERT SELECT, a duplicate key, an
@@ -2790,4 +2822,5 @@ guard_tests 910
 # restated after the merge of origin/main 899f788f (#2277): 6657 + 59 = 6716.
 # restated after the merge of origin/main dd3dca87 (#2275): 6662 + 59 = 6721.
 # restated after the merge of origin/main 63036dd3 (#2278): 6663 + 59 = 6722.
-cluster_tests 6722
+# restated after the merge of origin/main 874b6dfe (#2192, #2268, #2173, #2190, #2176): 6776 + 59 = 6835.
+cluster_tests 6835
