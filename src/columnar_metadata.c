@@ -35,9 +35,15 @@
 #include "utils/builtins.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
+#include "utils/timestamp.h"
+#include "utils/wait_event.h"
+#include "storage/latch.h"
+#include "storage/proc.h"
 
 /* attribute numbers for columnar.options (spec 7.4) */
 #define Anum_options_regclass 1
@@ -560,6 +566,29 @@ PgColumnarCatalogSnapshot(Snapshot base)
 
 
 /*
+ * PgColumnarGroupHasDeleteDirty
+ *		True when the row group has a delete_vector row with a deleted row that
+ *		is committed or in progress (a dirty snapshot). The test both
+ *		PgColumnarComputeAllVisibleGroups and lazy VACUUM's set apply (#2268).
+ */
+bool
+PgColumnarGroupHasDeleteDirty(uint64 storageId, uint64 groupNumber)
+{
+	SnapshotData dirty;
+	List	   *rmList;
+	ListCell   *lc;
+
+	InitDirtySnapshot(dirty);
+	rmList = PgColumnarReadDeleteVectorList(storageId, groupNumber, &dirty);
+	foreach(lc, rmList)
+	{
+		if (((DeleteVectorMetadata *) lfirst(lc))->deletedCount > 0)
+			return true;
+	}
+	return false;
+}
+
+/*
  * PgColumnarComputeAllVisibleGroups
  *		Return the chunk groups that are all-visible to every snapshot (gap 28
  *		phase 3): the covering stripe's insert xid is frozen or precedes
@@ -580,7 +609,6 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 	SysScanDesc gscan;
 	HeapTuple	gtuple;
 	Snapshot	snap;
-	SnapshotData dirty;
 	List	   *ranges = NIL;
 
 	/*
@@ -595,7 +623,6 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 	 * insert, so a set bit never covers a modified row.
 	 */
 	snap = RegisterSnapshot(GetLatestSnapshot());
-	InitDirtySnapshot(dirty);
 
 	ScanKeyInit(&gkey[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
@@ -607,9 +634,6 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 		uint64		groupNumber,
 					firstRow,
 					rowCount;
-		List	   *rmList;
-		ListCell   *lc;
-		bool		hasDelete = false;
 		PgColumnarRowRange *r;
 
 		if (TransactionIdIsNormal(xmin) &&
@@ -625,21 +649,13 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 		if (rowCount == 0)
 			continue;
 
-		rmList = PgColumnarReadDeleteVectorList(storageId, groupNumber, &dirty);
-		foreach(lc, rmList)
-		{
-			if (((DeleteVectorMetadata *) lfirst(lc))->deletedCount > 0)
-			{
-				hasDelete = true;
-				break;
-			}
-		}
-		if (hasDelete)
+		if (PgColumnarGroupHasDeleteDirty(storageId, groupNumber))
 			continue;
 
 		r = palloc(sizeof(PgColumnarRowRange));
 		r->firstRowNumber = firstRow;
 		r->rowCount = rowCount;
+		r->groupNumber = groupNumber;
 		ranges = lappend(ranges, r);
 	}
 	systable_endscan(gscan);
@@ -1797,11 +1813,151 @@ delete_vector_chunk_lock_key(uint64 storageId, uint64 stripeId, int chunkId)
  *		acquire chunk-group locks in a consistent global order (see
  *		delete_vector_flush_buffer) so two transactions cannot form an AB-BA cycle.
  */
+/* -------------------------------------------------------------------------
+ * The rewrite turnstile (#2185)
+ *
+ * recluster and compact_rewrite take every row-group lock (class 101) they need,
+ * and the storage-row lock (class 102), without ever waiting while they hold one
+ * (#2074; see lock_rewrite_groups in columnar_vacuum.c). Nothing kept their
+ * place, so under a steady stream of short deletes new deleters took a group's
+ * lock ahead of them at every try, and they stopped with 55P03 at
+ * rewrite_lock_timeout.
+ *
+ * The turnstile gives the rewrite its place. The rewrite takes it, in
+ * ExclusiveLock, before it takes its other locks, and keeps it to commit. A
+ * DELETE, UPDATE or MERGE on a columnar table, in a transaction that holds no
+ * 101 or 102 lock yet, waits for the turnstile while it is planned
+ * (PgColumnarRewriteTurnstileBeforeWrite, from the planner hook). So the
+ * writers that start after the rewrite hold off, the ones already in flight
+ * finish, and the rewrite gets every lock within about the longest of those.
+ *
+ * WHEN THE WRITER WAITS (review of #2253 at 815dce06). The wait used to sit at
+ * the delete-vector flush, after the statement had chosen and marked its rows.
+ * A writer held there let the rewrite retire the very group it had marked, and
+ * then failed with 40001 ("row group was compacted concurrently"), where on
+ * main it would have taken the group's lock first and committed. Waiting while
+ * the statement is planned comes before the statement takes the snapshot it
+ * scans with: at READ COMMITTED, PortalStart takes a fresh one after planning.
+ * The rewrite keeps the turnstile to commit, so a writer that waited reads the
+ * rewritten groups and marks rows that are still there. Giving the turnstile
+ * back once the rewrite had its locks let the writer read the old groups again,
+ * and its flush then waited for the rewrite and failed the same way.
+ *
+ * NOT AT REPEATABLE READ OR SERIALIZABLE (review of #2253 at 3de3537e). There
+ * the transaction snapshot is taken when the first statement is parsed, so it
+ * exists before the planner hook polls, even for the transaction's first
+ * statement. A writer held until the rewrite commits then reads the retired
+ * groups through it and fails with 40001, where on main it would have taken
+ * its group's lock first and committed. So such a writer does not wait at all
+ * and behaves as on main; it gives up #2185's queueing, and steady deletes at
+ * those levels can still keep a rewrite from its locks until
+ * rewrite_lock_timeout.
+ *
+ * What still fails: a statement whose plan is reused without planning (a
+ * generic plan of a prepared statement or of PL/pgSQL) does not wait, and a
+ * READ COMMITTED writer whose wait ended at deadlock_timeout goes on before the
+ * rewrite committed. Either can fail with 40001 when it deletes in a group the
+ * rewrite then retires, as such a writer can on main.
+ *
+ * Two rules keep the wait from adding a deadlock or a stall:
+ *
+ *   - It is a poll (a conditional try every 10 ms), not a lock wait. The
+ *     waiter adds no edge to the lock manager's wait-for graph, so no cycle
+ *     passes through it, and the maintenance daemon, which a blocked backend
+ *     would cancel after deadlock_timeout, is not cancelled by it.
+ *   - It lasts at most deadlock_timeout, the time PostgreSQL itself lets a lock
+ *     wait run before it looks for a cycle. Then the writer goes on as before.
+ *
+ * A transaction that already holds a 101 or 102 lock skips the turnstile: the
+ * rewrite may be waiting for that very lock. It is noted per transaction, for
+ * every table, because a lock on one table can be what another table's rewrite
+ * waits for through a third session. The rewrite's own flush notes it too.
+ * An INSERT does not wait: it retires nothing, and the storage-row lock it
+ * needs is one the rewrite waits for in the lock manager, so it queues there.
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Has this transaction taken, or set out to take, a 101 or 102 lock? Set before
+ * the delete path's 101 (delete_vector_lock_chunk_group) and the insert path's
+ * 102 (PgColumnarInsertNativeStorageRow).
+ */
+static bool rewrite_turnstile_passed = false;
+
+static void
+rewrite_turnstile_tag(LOCKTAG *tag, uint64 storageId)
+{
+	SET_LOCKTAG_ADVISORY(*tag, MyDatabaseId,
+						 (uint32) (storageId >> 32),
+						 (uint32) (storageId & 0xFFFFFFFF),
+						 PGCOLUMNAR_LOCKCLASS_REWRITE_TURNSTILE);
+}
+
+/*
+ * PgColumnarRewriteTurnstileBeforeWrite
+ *		Wait, until `deadline` at the latest, while a rewrite of storageId holds
+ *		its turnstile. Returns at once when this transaction holds a 101 or 102
+ *		lock already. A rewrite passes its own turnstile at once: a backend's own
+ *		lock never conflicts with its request.
+ */
+void
+PgColumnarRewriteTurnstileBeforeWrite(uint64 storageId, TimestampTz deadline)
+{
+	LOCKTAG		tag;
+
+	if (rewrite_turnstile_passed)
+		return;
+	rewrite_turnstile_tag(&tag, storageId);
+	for (;;)
+	{
+		if (LockAcquire(&tag, ShareLock, false, true) != LOCKACQUIRE_NOT_AVAIL)
+		{
+			LockRelease(&tag, ShareLock, false);
+			return;
+		}
+		if (GetCurrentTimestamp() >= deadline)
+			return;
+		(void) WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+						 10L, PG_WAIT_EXTENSION);
+		ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+	}
+}
+
+/*
+ * PgColumnarLockRewriteTurnstile
+ *		A rewrite takes the turnstile before its other locks
+ *		(lock_rewrite_groups) and keeps it to commit, as a transaction lock, so
+ *		an error or a cancel gives it back with the rest. Writers hold it only
+ *		for an instant, so the wait is short.
+ */
+void
+PgColumnarLockRewriteTurnstile(uint64 storageId)
+{
+	LOCKTAG		tag;
+
+	rewrite_turnstile_tag(&tag, storageId);
+	(void) LockAcquire(&tag, ExclusiveLock, false, false);
+}
+
+/*
+ * At commit and abort: the next transaction holds no lock yet. PREPARE does not
+ * reach here, so the transaction after one skips the turnstile, which costs
+ * that transaction's place behind a rewrite and nothing else.
+ */
+void
+PgColumnarRewriteTurnstileAtXactEnd(void)
+{
+	rewrite_turnstile_passed = false;
+}
+
 static void
 delete_vector_lock_chunk_group(uint64 storageId, uint64 stripeId, int chunkId)
 {
 	LOCKTAG		tag;
 	uint64		key = delete_vector_chunk_lock_key(storageId, stripeId, chunkId);
+
+	/* this transaction now holds a 101 lock: see PgColumnarRewriteTurnstileBeforeWrite */
+	rewrite_turnstile_passed = true;
 
 	SET_LOCKTAG_ADVISORY(tag, MyDatabaseId,
 						 (uint32) (key >> 32), (uint32) (key & 0xFFFFFFFF),
@@ -1864,6 +2020,100 @@ void
 PgColumnarLockChunkGroup(uint64 storageId, uint64 groupNumber)
 {
 	delete_vector_lock_chunk_group(storageId, groupNumber, 0);
+}
+
+/* the advisory tag of one chunk group's lock (class 101), as delete_vector_lock_chunk_group sets it */
+static void
+chunk_group_lock_tag(LOCKTAG *tag, uint64 storageId, uint64 groupNumber)
+{
+	uint64		key = delete_vector_chunk_lock_key(storageId, groupNumber, 0);
+
+	SET_LOCKTAG_ADVISORY(*tag, MyDatabaseId,
+						 (uint32) (key >> 32), (uint32) (key & 0xFFFFFFFF),
+						 PGCOLUMNAR_LOCKCLASS_DELETE_VECTOR);
+}
+
+/* the advisory tag of a storage's storage-row lock (class 102), as PgColumnarInsertNativeStorageRow sets it */
+static void
+storage_row_lock_tag(LOCKTAG *tag, uint64 storageId)
+{
+	SET_LOCKTAG_ADVISORY(*tag, MyDatabaseId,
+						 (uint32) (storageId >> 32),
+						 (uint32) (storageId & 0xFFFFFFFF),
+						 PGCOLUMNAR_LOCKCLASS_STORAGE_ROW);
+}
+
+/*
+ * PgColumnarConditionalLockChunkGroup / PgColumnarUnlockChunkGroup
+ * PgColumnarLockStorageRow / PgColumnarUnlockStorageRow
+ *		The two lock classes an online rewrite needs, taken without waiting or
+ *		given back, so the rewrite never waits for one while it holds the other
+ *		(#2074; see lock_rewrite_groups in columnar_vacuum.c). An unlock undoes
+ *		one lock call only: a lock this transaction already held before stays
+ *		held to commit, as PostgreSQL counts each acquisition.
+ */
+bool
+PgColumnarConditionalLockChunkGroup(uint64 storageId, uint64 groupNumber)
+{
+	LOCKTAG		tag;
+
+	chunk_group_lock_tag(&tag, storageId, groupNumber);
+	return LockAcquire(&tag, ExclusiveLock, false, true) != LOCKACQUIRE_NOT_AVAIL;
+}
+
+void
+PgColumnarUnlockChunkGroup(uint64 storageId, uint64 groupNumber)
+{
+	LOCKTAG		tag;
+
+	chunk_group_lock_tag(&tag, storageId, groupNumber);
+	LockRelease(&tag, ExclusiveLock, false);
+}
+
+void
+PgColumnarLockStorageRow(uint64 storageId)
+{
+	LOCKTAG		tag;
+
+	storage_row_lock_tag(&tag, storageId);
+	(void) LockAcquire(&tag, ExclusiveLock, false, false);
+}
+
+void
+PgColumnarUnlockStorageRow(uint64 storageId)
+{
+	LOCKTAG		tag;
+
+	storage_row_lock_tag(&tag, storageId);
+	LockRelease(&tag, ExclusiveLock, false);
+}
+
+/*
+ * PgColumnarConditionalLockStorageRow / PgColumnarStorageRowShareHeldByMe
+ *		For a rewrite in a transaction that has written to the table: it holds
+ *		the storage-row lock in ShareLock, and must not wait for ExclusiveLock
+ *		(see lock_rewrite_groups in columnar_vacuum.c, #2184).
+ */
+bool
+PgColumnarConditionalLockStorageRow(uint64 storageId)
+{
+	LOCKTAG		tag;
+
+	storage_row_lock_tag(&tag, storageId);
+	return LockAcquire(&tag, ExclusiveLock, false, true) != LOCKACQUIRE_NOT_AVAIL;
+}
+
+bool
+PgColumnarStorageRowShareHeldByMe(uint64 storageId)
+{
+	LOCKTAG		tag;
+
+	storage_row_lock_tag(&tag, storageId);
+#if PG_VERSION_NUM >= 170000
+	return LockHeldByMe(&tag, ShareLock, false);
+#else
+	return LockHeldByMe(&tag, ShareLock);
+#endif
 }
 
 void
@@ -2101,6 +2351,22 @@ PgColumnarDeleteMetadata(uint64 storageId)
 bool		pgcolumnar_bulk_parallel_writer = false;
 
 /*
+ * The target of a single-table pgcolumnar.parallel_copy load, set only by its
+ * loaders and never by the GUC above (#2161); InvalidOid everywhere else. The
+ * coordinator has created and committed the storage row of the target and of
+ * each of its projections before the loaders started, so a row of the target's
+ * that is absent (or not yet at this build's stamp) can only mean DDL that
+ * committed during the load, such as add_projection. Creating it would take the
+ * transaction-scoped storage-row lock, which the loader's PREPARE TRANSACTION
+ * keeps, and the next loader would wait on it until the statement is
+ * cancelled. Such a loader fails instead, and the coordinator rolls every range
+ * back. Only the target's storages are refused: a trigger may write another
+ * columnar table, whose row nobody pre-created. A session that sets
+ * bulk_parallel_writer by hand keeps the locked path.
+ */
+Oid			pgcolumnar_parallel_copy_target = InvalidOid;
+
+/*
  * PgColumnarInsertNativeStorageRow, PgColumnarInsertRowGroupRow,
  * PgColumnarInsertColumnChunkRow
  *		Record the native-format catalog rows (PGCN v1, native spec 11). Called
@@ -2198,6 +2464,101 @@ storage_row_probe(Relation rel, SysScanDesc scan, int32 formatVersion, bool rais
 	return STORAGE_ROW_OLDER;
 }
 
+/*
+ * storage_row_latest
+ *		storage_row_probe against the latest committed state.
+ *
+ * GetLatestSnapshot, so a writer that waited on the storage-row lock sees the
+ * row the holder just committed, with curcid advanced
+ * (PgColumnarCatalogSnapshot), so a second flush in this same transaction still
+ * sees the row this transaction already inserted. The latest snapshot must be
+ * pushed active before it drives a heap visibility check: PostgreSQL 18
+ * asserts a scan snapshot is registered or active (heapam_visibility.c), and
+ * the catalog-snapshot copy inherits the active count.
+ */
+static int
+storage_row_latest(Relation rel, uint64 storageId, int32 formatVersion, bool raise)
+{
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	Oid			scanIdx;
+	int			state;
+
+	PushActiveSnapshot(GetLatestSnapshot());
+	ScanKeyInit(&key[0], Anum_native_storage_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	scanIdx = pgcolumnar_scan_index_oid(rel, "storage_pkey");
+	scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx),
+							  PgColumnarCatalogSnapshot(GetActiveSnapshot()), 1, key);
+	state = storage_row_probe(rel, scan, formatVersion, raise);
+	systable_endscan(scan);
+	PopActiveSnapshot();
+	return state;
+}
+
+/*
+ * storage_row_lock_for_write
+ *		Take the storage-row lock (class 102) a write to storageId needs, and
+ *		raise the row if an earlier build stamped it (#2184). Returns the state
+ *		seen under the lock; STORAGE_ROW_ABSENT means the caller inserts the row,
+ *		holding ExclusiveLock.
+ *
+ * Two modes of one lock. A row already at this build's stamp needs nothing
+ * written, so an inserting writer holds the lock in ShareLock only, to
+ * transaction end: writers do not exclude each other, while a rewrite, which
+ * takes ExclusiveLock (lock_rewrite_groups), still waits for every open writer
+ * and makes new writers wait for it. A deleting writer (`deleting`) takes no
+ * lock on such a row, so deletes wait neither for each other nor for a rewrite
+ * of other row groups.
+ *
+ * Writers must not exclude each other here because a writer also holds the
+ * chunk-group lock (class 101) of each row group it deletes from, to commit,
+ * and takes the two classes in whatever order its statements run. With this
+ * lock exclusive, one transaction that flushed rows and then deleted in group
+ * g, and another that deleted in g and then flushed rows, each waited for the
+ * other: deadlock_detected (40P01). Taking this lock before every group lock
+ * would instead serialize every DELETE on the table.
+ *
+ * Only a writer that inserts or raises the row keeps ExclusiveLock to commit,
+ * so a writer that waited for it re-checks after that write has committed. A
+ * delete raises too, before its flush takes any group lock: a raiser holds
+ * ExclusiveLock to commit, and a delete that had taken a group lock first could
+ * be waited for by the raiser while the delete's own later insert waited for
+ * the raiser. So a writer waits on this lock only before it holds a group lock
+ * of the storage, and no cycle passes through the two classes. A writer that
+ * waited and then finds the row current keeps no more than the others do.
+ */
+static int
+storage_row_lock_for_write(Relation rel, uint64 storageId, int32 formatVersion,
+						   bool deleting)
+{
+	LOCKTAG		tag;
+	int			state;
+
+	storage_row_lock_tag(&tag, storageId);
+	state = storage_row_latest(rel, storageId, formatVersion, false);
+	if (state == STORAGE_ROW_CURRENT)
+	{
+		/* current stays current: nothing is written, so no re-check */
+		if (!deleting)
+			(void) LockAcquire(&tag, ShareLock, false, false);
+		return state;
+	}
+
+	/* this transaction may keep 102 to commit: see PgColumnarRewriteTurnstileBeforeWrite */
+	rewrite_turnstile_passed = true;
+	(void) LockAcquire(&tag, ExclusiveLock, false, false);
+	state = storage_row_latest(rel, storageId, formatVersion, true);
+	if (state == STORAGE_ROW_CURRENT)
+	{
+		/* another writer inserted or raised it while this one waited */
+		if (!deleting)
+			(void) LockAcquire(&tag, ShareLock, false, false);
+		LockRelease(&tag, ExclusiveLock, false);
+	}
+	return state;
+}
+
 void
 PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s)
 {
@@ -2211,7 +2572,6 @@ PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s)
 	ScanKeyData key[1];
 	SysScanDesc scan;
 	bool		exists;
-	LOCKTAG		tag;
 
 	/*
 	 * The storage row is written once per storage id, but the native writer
@@ -2232,8 +2592,10 @@ PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s)
 	 * storage row already exists in the latest committed state we skip the advisory
 	 * lock entirely and return. That lock exists ONLY to serialize the first-writer
 	 * creation race -- once the row is committed there is nothing to wait for -- and
-	 * holding it to transaction end is exactly what makes concurrent writers to one
-	 * storage serialize and, under two-phase commit, deadlock. Skipping it (only
+	 * holding it exclusively to transaction end, as every writer did before #2184,
+	 * made concurrent writers to one storage serialize and, under two-phase commit,
+	 * deadlock. (An ordinary writer now holds it in ShareLock; see
+	 * storage_row_lock_for_write.) Skipping it (only
 	 * when the row provably exists, and only for an opting-in loader whose
 	 * coordinator pre-created and committed that row) lets N loaders write one
 	 * table's storage concurrently and 2PC-safely. Every ordinary write leaves the
@@ -2252,7 +2614,11 @@ PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s)
 		 * lock. An older one has to be raised, and raising is an UPDATE that two
 		 * unserialized loaders would race on, so it falls through to the locked
 		 * path below. The coordinator's PgColumnarEnsureStorageRow takes that
-		 * path first, so in practice the loaders find it raised.
+		 * path first, so in practice the loaders find it raised. A parallel_copy
+		 * loader that finds a row of its target absent or older fails below
+		 * instead (#2161): its coordinator wrote every row of the target it knew
+		 * of, so such a row is DDL that committed during the load, and taking the
+		 * lock would hang the load.
 		 */
 		exists = storage_row_probe(rel, scan, s->formatVersion, false) ==
 			STORAGE_ROW_CURRENT;
@@ -2263,6 +2629,13 @@ PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s)
 			table_close(rel, RowExclusiveLock);
 			return;
 		}
+		if (OidIsValid(pgcolumnar_parallel_copy_target) &&
+			s->relationOid == pgcolumnar_parallel_copy_target)
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+					 errmsg("storage %llu of \"%s\" has no storage row that was committed before the load started; a projection added during the load cannot be loaded in parallel, so run the load again",
+							(unsigned long long) s->storageId,
+							get_rel_name(s->relationOid))));
 	}
 
 	/*
@@ -2305,40 +2678,12 @@ PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s)
 		}
 		goto insert_row;
 	}
+	/* the storage-row lock below: see PgColumnarRewriteTurnstileBeforeWrite (#2185) */
+	rewrite_turnstile_passed = true;
 
-	SET_LOCKTAG_ADVISORY(tag, MyDatabaseId,
-						 (uint32) (s->storageId >> 32),
-						 (uint32) (s->storageId & 0xFFFFFFFF),
-						 PGCOLUMNAR_LOCKCLASS_STORAGE_ROW);
-	(void) LockAcquire(&tag, ExclusiveLock, false /* transaction lock */ ,
-					   false /* wait */ );
-
-	/*
-	 * Re-check under the lock against a fresh snapshot so the loser of a
-	 * cross-transaction race sees the winner's just-committed row (GetLatestSnapshot),
-	 * with curcid advanced (PgColumnarCatalogSnapshot) so a second flush in this same
-	 * transaction still sees the row this transaction already inserted. The latest
-	 * snapshot must be pushed active before it drives a heap visibility check:
-	 * PostgreSQL 18 asserts a scan snapshot is registered or active
-	 * (heapam_visibility.c), and the catalog-snapshot copy inherits the active
-	 * count. Pop it once the existence scan is done.
-	 */
-	PushActiveSnapshot(GetLatestSnapshot());
-	snapshot = PgColumnarCatalogSnapshot(GetActiveSnapshot());
-	ScanKeyInit(&key[0], Anum_native_storage_storage_id, BTEqualStrategyNumber,
-				F_INT8EQ, Int64GetDatum((int64) s->storageId));
-	scanIdx = pgcolumnar_scan_index_oid(rel, "storage_pkey");
-	scan = systable_beginscan(rel, scanIdx, OidIsValid(scanIdx), snapshot, 1, key);
-	/*
-	 * Under the advisory lock, held to transaction end, so a second writer
-	 * re-checks only after this one's raise has committed and finds the row
-	 * current.
-	 */
-	exists = storage_row_probe(rel, scan, s->formatVersion, true) !=
-		STORAGE_ROW_ABSENT;
-	systable_endscan(scan);
-	PopActiveSnapshot();
-	if (exists)
+	/* see storage_row_lock_for_write (#2184) */
+	if (storage_row_lock_for_write(rel, s->storageId, s->formatVersion, false) !=
+		STORAGE_ROW_ABSENT)
 	{
 		table_close(rel, RowExclusiveLock);
 		return;
@@ -2365,6 +2710,51 @@ insert_row:
 	metadata_flush_insert(rel, tuple);
 	heap_freetuple(tuple);
 	metadata_flush_close(rel, RowExclusiveLock);
+}
+
+/*
+ * PgColumnarStorageRowLockHeldByMe
+ *		True when this transaction holds the storage-row lock that
+ *		PgColumnarInsertNativeStorageRow takes for storageId (#2211).
+ *
+ * The writer takes it on every row-group flush, whether or not the storage row
+ * is committed already, and holds it to transaction end; only a relation
+ * created in this transaction, and a bulk loader that finds the row committed,
+ * skip it. parallel_copy's coordinator and loaders take it in their own
+ * transactions, so a caller holding it would leave them waiting on it while
+ * the caller waits on them. Reads this backend's local lock table only.
+ */
+bool
+PgColumnarStorageRowLockHeldByMe(uint64 storageId)
+{
+	LOCKTAG		tag;
+
+	SET_LOCKTAG_ADVISORY(tag, MyDatabaseId,
+						 (uint32) (storageId >> 32),
+						 (uint32) (storageId & 0xFFFFFFFF),
+						 PGCOLUMNAR_LOCKCLASS_STORAGE_ROW);
+#if PG_VERSION_NUM >= 170000
+	return LockHeldByMe(&tag, ExclusiveLock, false) ||
+		LockHeldByMe(&tag, ShareLock, false);
+#else
+	return LockHeldByMe(&tag, ExclusiveLock) || LockHeldByMe(&tag, ShareLock);
+#endif
+}
+
+/*
+ * PgColumnarRaiseStorageRowBeforeDelete
+ *		Before a delete flush takes its first chunk-group lock (class 101), raise
+ *		a storage row an earlier build stamped, as an insert's flush would, and
+ *		otherwise take nothing (#2184; see storage_row_lock_for_write).
+ */
+void
+PgColumnarRaiseStorageRowBeforeDelete(uint64 storageId)
+{
+	Relation	rel = open_columnar_table("storage", RowExclusiveLock);
+
+	(void) storage_row_lock_for_write(rel, storageId, COLUMNAR_NATIVE_FORMAT_VERSION,
+									  true);
+	table_close(rel, RowExclusiveLock);
 }
 
 /*
@@ -2673,6 +3063,25 @@ PgColumnarRenameSortKeyColumn(uint64 storageId, const char *oldName,
 	if (skey == NIL || skind == NULL)
 		return;					/* no mark to maintain */
 
+	/*
+	 * A key entry that already holds the NEW name is stale (#2175). The rename
+	 * succeeded, so no live column had that name: the entry names a dropped
+	 * column. A build older than #2135 left such marks, because its drop did
+	 * not clear them. Followed, the rename would hand that dropped column's
+	 * order to the column taking its name, and ORDER BY on it would skip the
+	 * Sort. So the whole mark goes, run included, as a drop clears it
+	 * (PgColumnarForgetSortKeyColumn). This is tested before the renaming
+	 * loop on purpose: after it, the renamed entry also holds the new name.
+	 */
+	foreach(lc, skey)
+	{
+		if (strcmp((char *) lfirst(lc), newName) == 0)
+		{
+			PgColumnarSetSortedExtent(storageId, -1, -1, NIL, NULL);
+			return;
+		}
+	}
+
 	foreach(lc, skey)
 	{
 		char	   *nm = (char *) lfirst(lc);
@@ -2704,12 +3113,16 @@ PgColumnarRenameSortKeyColumn(uint64 storageId, const char *oldName,
  *		planner would leave out the Sort for ORDER BY on it, and vacuum_sorted's
  *		gate would skip the rewrite.
  *
- *		The key and the kind are both cleared, which every reader takes as
- *		"order unknown". The run extent is kept, as a type change keeps it
- *		(#1341 item 19). Clearing the whole mark, not just the dropped name,
- *		is deliberate: a Z-order or Hilbert run is not ordered on any subset of
- *		its key, and a fail-safe clear costs only an optimisation until the next
- *		ordering rewrite.
+ *		The key, the kind and the run extent are all cleared, so the storage
+ *		row reads as never ordered. The key and kind alone were enough for the
+ *		planner and the gates, which take a NULL kind as "order unknown", but
+ *		sort_status and maintenance_due count the run from the extent alone, and
+ *		a kept extent made sort_status report every group of an unordered table
+ *		as sorted (#2174). A dropped key column leaves no column the run is
+ *		ordered on, so there is no run left to report. Clearing the whole mark,
+ *		not just the dropped name, is deliberate: a Z-order or Hilbert run is
+ *		not ordered on any subset of its key, and a fail-safe clear costs only
+ *		an optimisation until the next ordering rewrite.
  */
 void
 PgColumnarForgetSortKeyColumn(uint64 storageId, const char *dropped)
@@ -2725,11 +3138,77 @@ PgColumnarForgetSortKeyColumn(uint64 storageId, const char *dropped)
 	{
 		if (strcmp((char *) lfirst(lc), dropped) == 0)
 		{
-			PgColumnarSetSortedExtent(storageId, sfrom, sthrough, NIL, NULL);
+			PgColumnarSetSortedExtent(storageId, -1, -1, NIL, NULL);
 			return;
 		}
 	}
 	/* a drop that touches no sort-key column must not rewrite the row */
+}
+
+/*
+ * PgColumnarForgetRetentionColumn
+ *		Clear the declared retention when its column is dropped (#2070).
+ *
+ *		options.ttl_column holds a NAME, and expire() resolves it on every run.
+ *		A drop frees that name. Left in place, expire() failed with 42703 until
+ *		another time column took the name, and from then on it cut on that
+ *		column and retired rows still inside the retention. ttl_column and
+ *		ttl_interval are cleared together: they were declared as a pair, and
+ *		expire() then refuses with "has no declared retention" (55000) until
+ *		set_options declares a new one. A drop of any other column writes
+ *		nothing.
+ */
+void
+PgColumnarForgetRetentionColumn(Oid relid, const char *dropped)
+{
+	Relation	rel;
+	TupleDesc	tupdesc;
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+
+	CommandCounterIncrement();
+
+	rel = open_columnar_table("options", RowExclusiveLock);
+	tupdesc = RelationGetDescr(rel);
+	if (tupdesc->natts < Anum_options_ttl_interval)
+	{
+		table_close(rel, RowExclusiveLock);
+		return;					/* a catalog older than retention has none */
+	}
+	ScanKeyInit(&key[0], Anum_options_regclass, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	{
+		Oid			optIdx = pgcolumnar_scan_index_oid(rel, "options_pkey");
+
+		scan = systable_beginscan(rel, optIdx, OidIsValid(optIdx), NULL, 1, key);
+	}
+	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		d = heap_getattr(tuple, Anum_options_ttl_column, tupdesc, &isnull);
+
+		if (!isnull && strcmp(NameStr(*DatumGetName(d)), dropped) == 0)
+		{
+			Datum		values[Natts_options];
+			bool		nulls[Natts_options];
+			bool		replace[Natts_options];
+			HeapTuple	newTuple;
+
+			memset(values, 0, sizeof(values));
+			memset(nulls, false, sizeof(nulls));
+			memset(replace, false, sizeof(replace));
+			nulls[Anum_options_ttl_column - 1] = true;
+			replace[Anum_options_ttl_column - 1] = true;
+			nulls[Anum_options_ttl_interval - 1] = true;
+			replace[Anum_options_ttl_interval - 1] = true;
+			newTuple = heap_modify_tuple(tuple, tupdesc, values, nulls, replace);
+			CatalogTupleUpdate(rel, &newTuple->t_self, newTuple);
+			heap_freetuple(newTuple);
+		}
+	}
+	systable_endscan(scan);
+	metadata_flush_close(rel, RowExclusiveLock);
 }
 
 /*
@@ -2808,9 +3287,21 @@ PgColumnarSetSortedExtent(uint64 storageId, int64 firstGroup, int64 lastGroup,
 		memset(values, 0, sizeof(values));
 		memset(nulls, false, sizeof(nulls));
 		memset(replace, false, sizeof(replace));
-		values[Anum_native_storage_sorted_through - 1] = Int64GetDatum(lastGroup);
+		/*
+		 * A negative bound is written as NULL (#2174). It is what
+		 * PgColumnarGetSortedInfo returns for NULL, so a caller that reads the
+		 * mark and writes it back keeps a NULL bound NULL, and a caller that
+		 * passes -1 clears the run.
+		 */
+		if (lastGroup < 0)
+			nulls[Anum_native_storage_sorted_through - 1] = true;
+		else
+			values[Anum_native_storage_sorted_through - 1] = Int64GetDatum(lastGroup);
 		replace[Anum_native_storage_sorted_through - 1] = true;
-		values[Anum_native_storage_sorted_from - 1] = Int64GetDatum(firstGroup);
+		if (firstGroup < 0)
+			nulls[Anum_native_storage_sorted_from - 1] = true;
+		else
+			values[Anum_native_storage_sorted_from - 1] = Int64GetDatum(firstGroup);
 		replace[Anum_native_storage_sorted_from - 1] = true;
 		/*
 		 * The new columns exist only after the base script (fresh install) or
@@ -4565,9 +5056,71 @@ PgColumnarForgetRollup(Oid viewOid)
 }
 
 /*
+ * PgColumnarAmOid
+ *		Oid of the pgcolumnar table access method, or InvalidOid while the
+ *		extension is not installed in this database.
+ *
+ *		CACHED, AND THE CACHE IS DROPPED WHENEVER pg_am CHANGES (#2176). The
+ *		library outlives the extension: it is preloaded, and DROP EXTENSION
+ *		does not unload it. So DROP EXTENSION + CREATE EXTENSION gives the
+ *		access method a new oid while every backend that had already looked it
+ *		up keeps the old one. Before this cache was invalidated, that backend
+ *		stopped recognising every columnar table made afterwards: no custom
+ *		scan, get_storage_id and the maintenance functions refused with 42809
+ *		"is not a columnar table", and the DROP COLUMN and RENAME COLUMN hooks
+ *		skipped the table. The backend that ran the reinstall had the bug, and
+ *		so did every other backend that had cached the oid before it.
+ *
+ *		The syscache callback on AMOID resets the cache. A pg_am insert or
+ *		delete queues an invalidation for every catcache on pg_am, which this
+ *		backend applies at its next CommandCounterIncrement and other backends
+ *		at their next AcceptInvalidationMessages (transaction start, lock
+ *		acquisition). A sinval queue overflow calls every callback, so a
+ *		missed message cannot leave the cache stale either. The callback only
+ *		clears the oid. The next caller looks it up again, in a transaction,
+ *		where the catalog lookup is allowed.
+ *
+ *		The index-only-scan planner hook in columnar_tableam.c had a second
+ *		copy of the same cache with the same bug. It calls this function now,
+ *		so there is one cache to invalidate.
+ */
+static Oid	pgcolumnar_am_oid_cache = InvalidOid;
+
+#if PG_VERSION_NUM >= 190000
+static void
+pgcolumnar_am_oid_invalidate(Datum arg, SysCacheIdentifier cacheid,
+							 uint32 hashvalue)
+#else
+static void
+pgcolumnar_am_oid_invalidate(Datum arg, int cacheid, uint32 hashvalue)
+#endif
+{
+	pgcolumnar_am_oid_cache = InvalidOid;
+}
+
+/*
+ * PgColumnarAmOidCacheInit
+ *		Register the pg_am invalidation callback. Called once from _PG_init.
+ */
+void
+PgColumnarAmOidCacheInit(void)
+{
+	CacheRegisterSyscacheCallback(AMOID, pgcolumnar_am_oid_invalidate, (Datum) 0);
+}
+
+Oid
+PgColumnarAmOid(void)
+{
+	if (!OidIsValid(pgcolumnar_am_oid_cache))
+		pgcolumnar_am_oid_cache = get_am_oid("pgcolumnar", true);
+	return pgcolumnar_am_oid_cache;
+}
+
+/*
  * PgColumnarIsColumnarRelation
  *		Whether a relation uses the columnar table access method AND has
- *		storage of its own. The access method oid is resolved once and cached.
+ *		storage of its own. The access method oid comes from PgColumnarAmOid(),
+ *		which caches it until pg_am changes.
  *
  *		THE RELKIND TEST IS NOT DECORATION (#1259). From PostgreSQL 17 a
  *		PARTITIONED table may carry relam = pgcolumnar, as the default access
@@ -4595,10 +5148,7 @@ PgColumnarForgetRollup(Oid viewOid)
 bool
 PgColumnarIsColumnarRelation(Oid relid)
 {
-	static Oid	columnarAmOid = InvalidOid;
-
-	if (columnarAmOid == InvalidOid)
-		columnarAmOid = get_am_oid("pgcolumnar", true);
+	Oid			columnarAmOid = PgColumnarAmOid();
 
 	if (!OidIsValid(columnarAmOid) || get_rel_relam(relid) != columnarAmOid)
 		return false;

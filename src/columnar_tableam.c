@@ -32,6 +32,7 @@
 #include "catalog/storage.h"
 #include "commands/defrem.h"
 #include "commands/extension.h"
+#include "storage/proc.h"
 #include "storage/procarray.h"
 #include "commands/trigger.h"
 #include "catalog/dependency.h"
@@ -73,6 +74,7 @@
 #include "utils/syscache.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/timestamp.h"
 #include "columnar_objstore.h"
 
 PG_MODULE_MAGIC;
@@ -103,7 +105,12 @@ double		pgcolumnar_autovacuum_compact_threshold = 0.2;
 double		pgcolumnar_autovacuum_recluster_threshold = 0.05;
 bool		pgcolumnar_autovacuum_expire = false;
 int			pgcolumnar_maintenance_hold_ms = 0;	/* dev/test fault injection */
+int			pgcolumnar_rewrite_lock_timeout = 10000;	/* ms; 0 waits without limit (#2074) */
 int			pgcolumnar_vm_set_hold_ms = 0;	/* dev/test: #2059 second-pass race */
+int			pgcolumnar_flush_hold_ms = 0;	/* dev/test: #2266 flush catalog order */
+int			pgcolumnar_row_bytes_limit_test = 0;	/* dev/test: #2178 row size limit */
+int			pgcolumnar_vm_set_release_hold_ms = 0;	/* dev/test: #2268 set-to-release window */
+int			pgcolumnar_delete_flush_hold_ms = 0;	/* dev/test: #2268 flush lock-to-row window */
 
 /* pgcolumnar.objstore_s3_addressing (#621, #2091) */
 static const struct config_enum_entry pgcolumnar_s3_addressing_options[] = {
@@ -228,6 +235,7 @@ pgcolumnar_record_rewritten(Oid relid)
 
 static object_access_hook_type prev_object_access_hook = NULL;
 static ProcessUtility_hook_type prev_process_utility_hook = NULL;
+static ExecutorStart_hook_type prev_executor_start_hook = NULL;
 static ExecutorEnd_hook_type prev_executor_end_hook = NULL;
 static ExecutorRun_hook_type prev_executor_run_hook = NULL;
 static ExecutorFinish_hook_type prev_executor_finish_hook = NULL;
@@ -249,9 +257,6 @@ static build_simple_rel_hook_type prev_build_simple_rel_hook = NULL;
 #else
 static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
 #endif
-
-/* cached OID of the "columnar" table access method (index-only-scan hook) */
-static Oid	pgcolumnar_am_oid_cache = InvalidOid;
 
 /* our scan descriptor wraps the base scan and the reader state */
 /*
@@ -1062,6 +1067,61 @@ pgcolumnar_plan_ids(Plan *plan, Bitmapset **seen, bool *dup)
 }
 #endif
 
+/*
+ * The rewrite turnstile, before a DELETE, UPDATE or MERGE runs (#2185).
+ *
+ * A statement that may delete from a columnar table waits here, while it is
+ * planned, for a rewrite of that table that holds the turnstile, for at most
+ * deadlock_timeout in all. Planning comes before the statement takes the
+ * snapshot it scans with, so a writer that waited reads the groups the rewrite
+ * wrote, not the ones it retired (see PgColumnarRewriteTurnstileBeforeWrite).
+ * An INSERT retires nothing and does not wait.
+ */
+static void
+pgcolumnar_turnstile_before_write(PlannedStmt *stmt)
+{
+	TimestampTz deadline = 0;
+#if PG_VERSION_NUM >= 190000
+	int			rti = -1;
+#else
+	ListCell   *lc;
+#endif
+
+	if (stmt->commandType == CMD_INSERT)
+		return;
+	/*
+	 * At REPEATABLE READ and SERIALIZABLE the transaction's snapshot already
+	 * exists, so a writer held until the rewrite commits would read the groups
+	 * it retired and fail with 40001; it goes on as on main instead (review of
+	 * #2253 at 3de3537e; see PgColumnarRewriteTurnstileBeforeWrite).
+	 */
+	if (IsolationUsesXactSnapshot())
+		return;
+	/* PostgreSQL 19 keeps the result relations as a Bitmapset of RT indexes */
+#if PG_VERSION_NUM >= 190000
+	while ((rti = bms_next_member(stmt->resultRelationRelids, rti)) >= 0)
+	{
+		RangeTblEntry *rte = rt_fetch(rti, stmt->rtable);
+#else
+	foreach(lc, stmt->resultRelations)
+	{
+		RangeTblEntry *rte = rt_fetch(lfirst_int(lc), stmt->rtable);
+#endif
+		Relation	rel;
+		uint64		storageId;
+
+		if (rte->rtekind != RTE_RELATION || !PgColumnarIsColumnarRelation(rte->relid))
+			continue;
+		/* the parser locked every result relation */
+		rel = relation_open(rte->relid, NoLock);
+		storageId = PgColumnarStorageId(rel);
+		relation_close(rel, NoLock);
+		if (deadline == 0)
+			deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(), DeadlockTimeout);
+		PgColumnarRewriteTurnstileBeforeWrite(storageId, deadline);
+	}
+}
+
 static PlannedStmt *
 pgcolumnar_planner(PGC_PLANNER_PARAMS)
 {
@@ -1071,6 +1131,8 @@ pgcolumnar_planner(PGC_PLANNER_PARAMS)
 	stmt = pgcolumnar_prev_planner_hook
 		? pgcolumnar_prev_planner_hook(PGC_PLANNER_ARGS)
 		: standard_planner(PGC_PLANNER_ARGS);
+
+	pgcolumnar_turnstile_before_write(stmt);
 
 	/*
 	 * A cursor that may scroll: SCROLL, or a DECLARE (CURSOR_OPT_FAST_PLAN)
@@ -1862,6 +1924,41 @@ pgcolumnar_scan_analyze_next_tuple(COLUMNAR_ANALYZE_NEXT_TUPLE_ARGS)
 	}
 }
 
+/*
+ * pgcolumnar_leave_lazy_vacuum
+ *		Take this backend out of PROC_IN_VACUUM before lazy VACUUM writes its
+ *		first catalog row (#2263).
+ *
+ * Core sets PROC_IN_VACUUM for a lazy VACUUM, and GetSnapshotData leaves the
+ * xid of such a backend out of every other backend's snapshot. Core's own lazy
+ * VACUUM therefore writes nothing transactional: "we mustn't do any regular
+ * updates" (vacuum.c, above vac_update_relstats). The retirement below deletes
+ * catalog rows and inserts free_space rows. A reader that ran while the VACUUM
+ * was still open found the deleting xid neither in its snapshot nor committed,
+ * took it for aborted, and set HEAP_XMAX_INVALID on the tuple, so the delete
+ * was lost when the VACUUM committed. Measured: the row_group row of a retired
+ * group survived while its column_chunk and delete_vector rows were deleted,
+ * and the group's one deleted row came back with every column NULL.
+ *
+ * Clearing the flag before this transaction has an xid is enough. A snapshot
+ * taken before the xid exists has its xmax at or below it and treats it as
+ * running, and every snapshot taken after the clear lists it. The flag's other
+ * effect, that other VACUUMs ignore this backend's xmin, ends here too, which
+ * only makes their horizon more conservative for the rest of this short
+ * transaction. Core clears the remaining vacuum flags at transaction end.
+ */
+static void
+pgcolumnar_leave_lazy_vacuum(void)
+{
+	/* nothing earlier in relation_vacuum writes, so there is no xid to hide */
+	Assert(!TransactionIdIsValid(GetTopTransactionIdIfAny()));
+
+	LWLockAcquire(ProcArrayLock, LW_EXCLUSIVE);
+	MyProc->statusFlags &= ~PROC_IN_VACUUM;
+	ProcGlobal->statusFlags[MyProc->pgxactoff] = MyProc->statusFlags;
+	LWLockRelease(ProcArrayLock);
+}
+
 /* VACUUM: mark all-visible groups in the VM fork and retire fully-deleted
  * groups online, both under ShareUpdateExclusiveLock */
 static void
@@ -1947,7 +2044,12 @@ pgcolumnar_relation_vacuum(Relation rel, COLUMNAR_VACUUM_PARAMS params,
 	 * every snapshot agrees are dead) and is safe under ShareUpdateExclusiveLock,
 	 * so a plain VACUUM / autovacuum reclaims fully-deleted groups online without
 	 * the AccessExclusiveLock rewrite.
+	 *
+	 * Those catalog writes are transactional, so the VACUUM first stops
+	 * hiding its xid from other snapshots (#2263). The steps above write only
+	 * the VM fork and pg_class in place, and keep PROC_IN_VACUUM.
 	 */
+	pgcolumnar_leave_lazy_vacuum();
 	PgColumnarRetireFullyDeletedGroups(rel);
 }
 
@@ -2946,6 +3048,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			PgColumnarDiscardAllDeleteVectors();
 			PgColumnarDiscardFetchCache();
 			PgColumnarExtentAtXactEnd();
+			PgColumnarRewriteTurnstileAtXactEnd();
 			/*
 			 * Descriptors only: the memo contexts are TopTransactionContext
 			 * children, still live at callback time but taken by the
@@ -2989,6 +3092,46 @@ pgcolumnar_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 		default:
 			break;
 	}
+}
+
+/* -------------------------------------------------------------------------
+ * executor start hook: flush delete marks before a statement reads (#2169)
+ *
+ * An index-only scan trusts a block's all-visible bit and returns the index
+ * entry without asking the table AM, so a row this backend marked deleted but
+ * has not flushed is invisible to it once a concurrent VACUUM has set the bit
+ * again. VACUUM cannot see such marks: they are only in this backend's memory.
+ * The mark cleared the bit (PgColumnarMarkRowDeleted), and the flush clears it
+ * again after writing the delete_vector row (#2059), but a VACUUM may set it
+ * between the two. A statement nested in the writer then counted rows its own
+ * statement had deleted: an AFTER trigger, which fires before the writer's
+ * ExecutorEnd flush, or a function the writer calls.
+ *
+ * So, before a statement starts, flush this backend's marks for every relation
+ * it names, as a sequential scan's scan_begin does for its relation. From then
+ * on a VACUUM sees them under its dirty snapshot and leaves the blocks clear,
+ * and the flush's own clear removes any bit it set meanwhile. Every other read
+ * asks the table AM row by row, and the AM consults the unflushed buffer, so
+ * for them this only moves a flush earlier. The index fetch callback cannot
+ * flush instead: the unique check calls it with an index buffer locked.
+ *
+ * Parallel mode starts later, in ExecutorRun, so the flush's catalog writes
+ * are allowed here. A relation this backend holds no marks for costs one walk
+ * of the (usually empty) buffer list.
+ * ------------------------------------------------------------------------- */
+static void
+pgcolumnar_executor_start(QueryDesc *queryDesc, int eflags)
+{
+	ListCell   *lc;
+
+	/* an entry that is not a table has no marks, whatever its relid */
+	foreach(lc, queryDesc->plannedstmt->rtable)
+		PgColumnarFlushDeleteVectorForRelid(((RangeTblEntry *) lfirst(lc))->relid);
+
+	if (prev_executor_start_hook)
+		prev_executor_start_hook(queryDesc, eflags);
+	else
+		standard_ExecutorStart(queryDesc, eflags);
 }
 
 /* -------------------------------------------------------------------------
@@ -3658,6 +3801,109 @@ pgcolumnar_forget_changed_collations(List *before)
 	}
 }
 
+/*
+ * pgcolumnar_follow_column_rename
+ *		Carry a column rename on relid through pgcolumnar's name-keyed
+ *		catalogs, for relid and every descendant: the ordering mark (#778),
+ *		the declared sort_by, sketch_columns and ttl_column (#2070), and the
+ *		projection declarations. Called after the rename has executed, from
+ *		ALTER TABLE ... RENAME COLUMN and, for each typed table, from ALTER
+ *		TYPE ... RENAME ATTRIBUTE (#2177).
+ *
+ * Every INHERITANCE CHILD and PARTITION too, not just the
+ * relation named in the statement. A column rename cascades to
+ * descendants, which are separate relations with their own
+ * storage and their own marks, and PostgreSQL REFUSES
+ * "ALTER TABLE child RENAME COLUMN" with "cannot rename
+ * inherited column" -- so for a columnar partition the parent is
+ * the only route, and a hook that looked only at the named
+ * relation would never fire for it at all.
+ *
+ * Not gated on the named relation being columnar, deliberately:
+ * a partitioned parent is not itself a columnar relation, and
+ * testing it here would close the door before the columnar
+ * children are reached. The per-descendant test below is the
+ * one that decides.
+ *
+ * And the walk cannot be too WIDE, which is the natural worry
+ * about it -- moving a mark for a descendant whose column never
+ * changed. PostgreSQL refuses both halves of that. A child
+ * alone is refused with "cannot rename inherited column", and
+ * the parent alone is refused too: ALTER TABLE ONLY p RENAME
+ * COLUMN gives "inherited column must be renamed in child
+ * tables too". So every rename that reaches this hook has
+ * already cascaded to the whole hierarchy, and walking it
+ * unconditionally is CORRECT rather than merely safe.
+ *
+ * That is the argument to keep. Without it the walk reads as
+ * over-broad and invites a later condition that reintroduces
+ * the bug (OffgridwithJD, #779 review).
+ *
+ * The rename already holds the locks it needs on the whole
+ * hierarchy, so NoLock here takes no new lock and cannot race.
+ */
+static void
+pgcolumnar_follow_column_rename(Oid relid, const char *oldName, const char *newName)
+{
+	List	   *kin = find_all_inheritors(relid, NoLock, NULL);
+	ListCell   *lc;
+
+	foreach(lc, kin)
+	{
+		Oid			kid = lfirst_oid(lc);
+
+		if (!PgColumnarIsColumnarRelation(kid))
+			continue;
+
+		{
+			Relation	rel = relation_open(kid, NoLock);
+
+			PgColumnarRenameSortKeyColumn(PgColumnarStorageId(rel),
+										  oldName, newName);
+			relation_close(rel, NoLock);
+		}
+
+		/*
+		 * And the DECLARED key, which vacuum_sorted(t) resolves when called
+		 * with no columns. Maintaining the mark without this would make the
+		 * two catalogs name different columns, so the same call with the same
+		 * declared intent would silently rewrite on a different physical key.
+		 */
+		PgColumnarRenameDeclaredSortByColumn(kid, oldName, newName);
+		PgColumnarRenameProjectionDeclarationColumn(kid, oldName, newName);
+	}
+	list_free(kin);
+}
+
+/*
+ * pgcolumnar_typed_tables
+ *		The tables whose row type is typeOid (pg_class.reloftype), found as
+ *		PostgreSQL's own find_typed_table_dependencies finds them: pg_class has
+ *		no index on reloftype. The rename that calls this already holds
+ *		AccessExclusiveLock on each of them.
+ */
+static List *
+pgcolumnar_typed_tables(Oid typeOid)
+{
+	Relation	classRel;
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	List	   *result = NIL;
+
+	if (!OidIsValid(typeOid))
+		return NIL;
+	classRel = table_open(RelationRelationId, AccessShareLock);
+	ScanKeyInit(&key[0], Anum_pg_class_reloftype, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(typeOid));
+	scan = systable_beginscan(classRel, InvalidOid, false, NULL, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		result = lappend_oid(result, ((Form_pg_class) GETSTRUCT(tuple))->oid);
+	systable_endscan(scan);
+	table_close(classRel, AccessShareLock);
+	return result;
+}
+
 static void
 pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 						 bool readOnlyTree, ProcessUtilityContext context,
@@ -3890,73 +4136,39 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 			Oid			relid = RangeVarGetRelid(rs->relation, NoLock, true);
 
 			if (OidIsValid(relid))
+				pgcolumnar_follow_column_rename(relid, rs->subname, rs->newname);
+		}
+
+		/*
+		 * A TYPED table's column is renamed through its type (#2177):
+		 * PostgreSQL refuses ALTER TABLE ... RENAME COLUMN on a typed table
+		 * (42809), and ALTER TYPE ... RENAME ATTRIBUTE ... CASCADE renames the
+		 * column in every table of that type instead. It arrives here as
+		 * OBJECT_ATTRIBUTE, naming the composite type. Without this branch
+		 * the mark, sort_by, sketch_columns and ttl_column all kept the old
+		 * name, and expire() later cut on whichever column took it.
+		 *
+		 * The typed tables are found as PostgreSQL finds them, by
+		 * pg_class.reloftype. Their partitions and inheritors are walked by
+		 * pgcolumnar_follow_column_rename, because the rename recurses into
+		 * them as well (renameatt_internal, recurse = true). Without CASCADE
+		 * the statement fails before reaching here when a typed table exists.
+		 */
+		if (rs->renameType == OBJECT_ATTRIBUTE && rs->relation != NULL &&
+			rs->subname != NULL && rs->newname != NULL)
+		{
+			Oid			typrel = RangeVarGetRelid(rs->relation, NoLock, true);
+
+			if (OidIsValid(typrel) &&
+				get_rel_relkind(typrel) == RELKIND_COMPOSITE_TYPE)
 			{
-				List	   *kin;
+				List	   *typed = pgcolumnar_typed_tables(get_rel_type_id(typrel));
 				ListCell   *lc;
 
-				/*
-				 * Every INHERITANCE CHILD and PARTITION too, not just the
-				 * relation named in the statement. A column rename cascades to
-				 * descendants, which are separate relations with their own
-				 * storage and their own marks, and PostgreSQL REFUSES
-				 * "ALTER TABLE child RENAME COLUMN" with "cannot rename
-				 * inherited column" -- so for a columnar partition the parent is
-				 * the only route, and a hook that looked only at the named
-				 * relation would never fire for it at all.
-				 *
-				 * Not gated on the named relation being columnar, deliberately:
-				 * a partitioned parent is not itself a columnar relation, and
-				 * testing it here would close the door before the columnar
-				 * children are reached. The per-descendant test below is the
-				 * one that decides.
-				 *
-				 * And the walk cannot be too WIDE, which is the natural worry
-				 * about it -- moving a mark for a descendant whose column never
-				 * changed. PostgreSQL refuses both halves of that. A child
-				 * alone is refused with "cannot rename inherited column", and
-				 * the parent alone is refused too: ALTER TABLE ONLY p RENAME
-				 * COLUMN gives "inherited column must be renamed in child
-				 * tables too". So every rename that reaches this hook has
-				 * already cascaded to the whole hierarchy, and walking it
-				 * unconditionally is CORRECT rather than merely safe.
-				 *
-				 * That is the argument to keep. Without it the walk reads as
-				 * over-broad and invites a later condition that reintroduces
-				 * the bug (OffgridwithJD, #779 review).
-				 *
-				 * The rename already holds the locks it needs on the whole
-				 * hierarchy, so NoLock here takes no new lock and cannot race.
-				 */
-				kin = find_all_inheritors(relid, NoLock, NULL);
-				foreach(lc, kin)
-				{
-					Oid			kid = lfirst_oid(lc);
-
-					if (!PgColumnarIsColumnarRelation(kid))
-						continue;
-
-					{
-						Relation	rel = relation_open(kid, NoLock);
-
-						PgColumnarRenameSortKeyColumn(PgColumnarStorageId(rel),
-													  rs->subname, rs->newname);
-						relation_close(rel, NoLock);
-					}
-
-					/*
-					 * And the DECLARED key, which vacuum_sorted(t) resolves
-					 * when called with no columns. Maintaining the mark without
-					 * this would make the two catalogs name different columns,
-					 * so the same call with the same declared intent would
-					 * silently rewrite on a different physical key.
-					 */
-					PgColumnarRenameDeclaredSortByColumn(kid, rs->subname,
-														 rs->newname);
-					PgColumnarRenameProjectionDeclarationColumn(kid,
-																rs->subname,
-																rs->newname);
-				}
-				list_free(kin);
+				foreach(lc, typed)
+					pgcolumnar_follow_column_rename(lfirst_oid(lc), rs->subname,
+													rs->newname);
+				list_free(typed);
 			}
 		}
 	}
@@ -4131,7 +4343,8 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 
 	/*
 	 * A dropped column frees its name, so the ordering mark must stop naming
-	 * it (#2069). See PgColumnarForgetSortKeyColumn. The object-access hook
+	 * it (#2069), and so must the declared retention (#2070). See
+	 * PgColumnarForgetSortKeyColumn and PgColumnarForgetRetentionColumn. The object-access hook
 	 * sees every column drop: ALTER TABLE ... DROP COLUMN, its recursion into
 	 * inheritance children and partitions, and a drop that cascades from
 	 * another object. The column still has its name here, because the hook
@@ -4152,7 +4365,24 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 			Relation	rel = relation_open(objectId, NoLock);
 
 			PgColumnarForgetSortKeyColumn(PgColumnarStorageId(rel), attname);
+
+			/*
+			 * A projection stores the column by attnum and declares it by
+			 * name, and neither may outlive it (#2240). ALTER TABLE ... DROP
+			 * COLUMN never gets here with a projected column: it refuses
+			 * first. Every other route is a cascade, and takes the projection
+			 * with it. See PgColumnarDropProjectionsOnColumn.
+			 */
+			PgColumnarDropProjectionsOnColumn(rel, (AttrNumber) subId, attname);
 			relation_close(rel, NoLock);
+
+			/*
+			 * The declared retention names its column the same way, and a
+			 * stale ttl_column is worse than a stale mark: once another time
+			 * column takes the name, expire() cuts on it (#2070). See
+			 * PgColumnarForgetRetentionColumn.
+			 */
+			PgColumnarForgetRetentionColumn(objectId, attname);
 		}
 		return;
 	}
@@ -4291,14 +4521,13 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
  * editorializing on the index list. Both routes yield an identical plan.
  * ------------------------------------------------------------------------- */
 
+/* PgColumnarAmOid() is invalidated when pg_am changes (#2176) */
 static bool
 pgcolumnar_relation_is_columnar(Oid relid)
 {
-	if (pgcolumnar_am_oid_cache == InvalidOid)
-		pgcolumnar_am_oid_cache = get_am_oid("pgcolumnar", true);
+	Oid			amOid = PgColumnarAmOid();
 
-	return OidIsValid(pgcolumnar_am_oid_cache) &&
-		get_rel_relam(relid) == pgcolumnar_am_oid_cache;
+	return OidIsValid(amOid) && get_rel_relam(relid) == amOid;
 }
 
 /* GUC: when on, allow the planner to build index-only-scan paths for columnar
@@ -4792,6 +5021,17 @@ _PG_init(void)
 							 GUC_NOT_IN_SAMPLE,
 							 NULL, NULL, NULL);
 
+	DefineCustomIntVariable("pgcolumnar.parallel_copy_open_hold_ms",
+							"Dev/test: every pgcolumnar.parallel_copy loader but the "
+							"first waits this many ms before it opens the target (#2187).",
+							"Lets a test queue a lock request between the first "
+							"loader's lock on the target and the others'.",
+							&pgcolumnar_parallel_copy_open_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
 	DefineCustomBoolVariable("pgcolumnar.parallel_flush",
 							 "Dispatch the per-column stripe flush across background "
 							 "workers (#445).",
@@ -5061,17 +5301,100 @@ _PG_init(void)
 							GUC_UNIT_MS,
 							NULL, NULL, NULL);
 
+	DefineCustomIntVariable("pgcolumnar.rewrite_lock_timeout",
+							"How long recluster and compact_rewrite try to lock their row "
+							"groups before they stop with an error.",
+							"The rewrite waits for each busy lock alone and starts over, so it "
+							"never closes a deadlock with a writer, but a steady stream of writers can "
+							"keep it waiting. After this time it stops with SQLSTATE 55P03 and "
+							"changes nothing. 0 waits without limit.",
+							&pgcolumnar_rewrite_lock_timeout,
+							10000, 0, INT_MAX,
+							PGC_USERSET,
+							GUC_UNIT_MS,
+							NULL, NULL, NULL);
+
 	/*
 	 * A developer pause for lazy VACUUM (#2059): PgColumnarVMSetVisibleForRelation
 	 * waits this long after it first computes the all-visible blocks and before
 	 * it sets them, so a test can commit a delete in that window and show the
-	 * second computation clears the bit. Superuser-only and off by default.
+	 * set judges the group again under its lock (#2268). Superuser-only and off
+	 * by default.
 	 */
 	DefineCustomIntVariable("pgcolumnar.vm_set_hold_ms",
 							"Dev/test: wait this many ms in lazy VACUUM between computing "
 							"the all-visible blocks and setting them.",
 							NULL,
 							&pgcolumnar_vm_set_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
+	/*
+	 * A developer pause for the row-group flush (#2266): it waits this long after
+	 * the group's column_chunk, zone_map, bloom and sketch rows and before its
+	 * row_group row, so a test can run a reader in that window. Superuser-only
+	 * and off by default.
+	 */
+	DefineCustomIntVariable("pgcolumnar.flush_hold_ms",
+							"Dev/test: wait this many ms in a row-group flush before "
+							"its row_group catalog row is inserted.",
+							NULL,
+							&pgcolumnar_flush_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
+	/*
+	 * A test setting for the row size limit (#2178): a row's values may take at
+	 * most PGC_WRITE_ROW_BYTES_MAX bytes, and reaching both sides of it costs a
+	 * row of 1 GB. Above 0 it replaces the limit with this many bytes. Its range
+	 * stops at the limit, so it can lower the limit but never raise it.
+	 * Superuser-only and off by default.
+	 */
+	DefineCustomIntVariable("pgcolumnar.row_bytes_limit_test",
+							"Dev/test: refuse a row whose values take more than this many "
+							"bytes uncompressed, in place of the built-in limit.",
+							"0 uses the built-in limit. A value in a column whose zone map "
+							"keeps a minimum and a maximum may take half as many bytes.",
+							&pgcolumnar_row_bytes_limit_test,
+							0, 0, (int) PGC_WRITE_ROW_BYTES_MAX,
+							PGC_SUSET,
+							GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
+	/*
+	 * The second developer pause for lazy VACUUM (#2268): before
+	 * PgColumnarVMSetVisibleForRelation gives back each row group it locked to
+	 * set its blocks, it waits this long, reporting wait event Timeout/PgSleep
+	 * rather than vm_set_hold_ms's Extension. A test can then read the VM, run
+	 * an index-only scan and try a delete while VACUUM holds the group.
+	 * Superuser-only and off by default.
+	 */
+	DefineCustomIntVariable("pgcolumnar.vm_set_release_hold_ms",
+							"Dev/test: wait this many ms in lazy VACUUM after setting a row "
+							"group's all-visible blocks and before releasing the group.",
+							NULL,
+							&pgcolumnar_vm_set_release_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
+	/*
+	 * A developer pause for a delete flush (#2268): after the flush takes its
+	 * chunk-group locks and before it writes any delete_vector row, it waits
+	 * this long, so a test can run a lazy VACUUM that meets a group whose
+	 * lock is held and whose delete is not in the catalog yet. Superuser-only
+	 * and off by default.
+	 */
+	DefineCustomIntVariable("pgcolumnar.delete_flush_hold_ms",
+							"Dev/test: wait this many ms in a delete flush after taking "
+							"its chunk-group locks and before writing its delete_vector rows.",
+							NULL,
+							&pgcolumnar_delete_flush_hold_ms,
 							0, 0, 600000,
 							PGC_SUSET,
 							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
@@ -5098,6 +5421,9 @@ _PG_init(void)
 
 	prev_process_utility_hook = ProcessUtility_hook;
 	ProcessUtility_hook = pgcolumnar_process_utility_counted;
+
+	prev_executor_start_hook = ExecutorStart_hook;
+	ExecutorStart_hook = pgcolumnar_executor_start;
 
 	prev_executor_end_hook = ExecutorEnd_hook;
 	ExecutorEnd_hook = pgcolumnar_executor_end;
@@ -5130,4 +5456,7 @@ _PG_init(void)
 
 	/* register the unique-index cache invalidation callback (issue #5) */
 	PgColumnarUniqueInit();
+
+	/* drop the cached access method oid whenever pg_am changes (#2176) */
+	PgColumnarAmOidCacheInit();
 }

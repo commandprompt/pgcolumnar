@@ -83,12 +83,24 @@ extern void PgColumnarIcebergIdentityPartMap(const char *path,
 											 int32 *out_specid);
 
 /*
- * Per-column current-schema field ids (0 when absent), length tupdesc->natts,
- * for FDW metrics pruning keyed by field id. palloc'd in the current context.
+ * Per-column current-schema field ids, length tupdesc->natts, for FDW metrics
+ * pruning keyed by field id. 0 when absent, or when the field's bounds cannot be
+ * read as the column's type (a decimal under an int column, #2086). palloc'd in
+ * the current context.
  */
 extern int *PgColumnarIcebergColumnFieldIds(const char *path,
 											const PgColumnarObjStoreConfig *cfg,
 											TupleDesc tupdesc);
+
+/*
+ * Refuse (42804) a column whose declared type the reader refuses for every data
+ * file written under its Iceberg field's current type, before any file is pruned
+ * (#2190), so a filter cannot turn the refusal into rows or an empty answer.
+ */
+extern void PgColumnarIcebergCheckColumnTypes(const char *path,
+											  const PgColumnarObjStoreConfig *cfg,
+											  TupleDesc tupdesc,
+											  const char *relname);
 
 /*
  * Map the current spec's bucket[N] fields to columns for FDW bucket pruning: per

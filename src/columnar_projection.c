@@ -345,7 +345,17 @@ pgcolumnar_add_projection(PG_FUNCTION_ARGS)
 										sortArr ? sortArr :
 										construct_empty_array(TEXTOID));
 
-	table_close(rel, ShareLock);
+	/*
+	 * NoLock: keep the ShareLock until this transaction ends, as CREATE INDEX
+	 * does (#2215). Releasing it here let a writer in another session start
+	 * while the projection was still uncommitted: the writer could not see the
+	 * projection, so its rows never reached it, and once this transaction
+	 * committed a projection scan returned wrong answers with no error. Holding
+	 * it also makes pgcolumnar.parallel_copy in this same transaction refuse up
+	 * front (#2183's own-lock refusal), since its loaders run in their own
+	 * transactions and could not see the uncommitted projection either.
+	 */
+	table_close(rel, NoLock);
 	PG_RETURN_VOID();
 }
 
@@ -578,7 +588,14 @@ PgColumnarRerecordProjectionsAfterRewrite(Oid relid)
 		existing = PgColumnarListProjections(PgColumnarStorageId(rel));
 	}
 
-	table_close(rel, ShareLock);
+	/*
+	 * NoLock, as in add_projection (#2215): a projection materialised here is
+	 * uncommitted until the statement's transaction ends, and a writer let in
+	 * before then would miss it. A rewriting statement holds ACCESS EXCLUSIVE
+	 * anyway; a metadata-only ALTER TABLE does not, and reaches this point when
+	 * a declaration has no projection.
+	 */
+	table_close(rel, NoLock);
 }
 
 /*
@@ -621,7 +638,21 @@ pgcolumnar_drop_projection(PG_FUNCTION_ARGS)
 				 errmsg("\"%s\" is not a columnar table",
 						get_rel_name(relid))));
 
-	rel = table_open(relid, ShareUpdateExclusiveLock);
+	/*
+	 * SHARE ROW EXCLUSIVE, held to transaction end (#2215). It was SHARE UPDATE
+	 * EXCLUSIVE, released at the end of this function, which does not conflict
+	 * with a writer's ROW EXCLUSIVE at all. A writer in another session still
+	 * saw the projection (the delete was uncommitted), wrote its rows into the
+	 * projection's storage, and once this transaction committed those row
+	 * groups described storage nothing named any more. The same held for
+	 * pgcolumnar.parallel_copy in this transaction, whose loaders cannot see the
+	 * uncommitted drop; holding a lock that conflicts with ROW EXCLUSIVE makes
+	 * #2183's refusal stop it. SHARE ROW EXCLUSIVE rather than add_projection's
+	 * SHARE because it also conflicts with itself, as SHARE UPDATE EXCLUSIVE
+	 * did, so two drops of one projection still queue rather than race on the
+	 * catalog row. Readers are not blocked.
+	 */
+	rel = table_open(relid, ShareRowExclusiveLock);
 	storageId = PgColumnarStorageId(rel);
 	existing = PgColumnarListProjections(storageId);
 
@@ -682,8 +713,122 @@ pgcolumnar_drop_projection(PG_FUNCTION_ARGS)
 	 */
 	PgColumnarResetProjectionWritersForRelation(relid);
 
-	table_close(rel, ShareUpdateExclusiveLock);
+	table_close(rel, NoLock);
 	PG_RETURN_VOID();
+}
+
+/*
+ * declaration_names_column
+ *		Whether one text[] field of a declaration holds this column name.
+ *		Names compare exactly, as identifiers do: "BB" is not bb.
+ */
+static bool
+declaration_names_column(ArrayType *arr, const char *attname)
+{
+	Datum	   *elems;
+	bool	   *nulls;
+	int			nelems;
+	int			i;
+
+	if (arr == NULL)
+		return false;
+	deconstruct_array(arr, TEXTOID, -1, false, TYPALIGN_INT,
+					  &elems, &nulls, &nelems);
+	for (i = 0; i < nelems; i++)
+	{
+		if (!nulls[i] && strcmp(TextDatumGetCString(elems[i]), attname) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * PgColumnarDropProjectionsOnColumn
+ *		Drop every projection that stores a column being dropped (#2240).
+ *
+ * Called from the object-access hook for a column drop that did not come
+ * through ALTER TABLE ... DROP COLUMN, which refuses first (see
+ * pgcolumnar_reject_drop_projected_column). The other routes are a cascade:
+ * ALTER TYPE ... DROP ATTRIBUTE ... CASCADE on a typed table, DROP DOMAIN ...
+ * CASCADE, and any drop that reaches a column through pg_depend. Each of them
+ * needs CASCADE before core drops the column, so dropping the projection with it
+ * is what the caller asked for.
+ *
+ * Refusing here instead, as ALTER TABLE does, is not possible. Core sometimes
+ * drops a column on its own just before it drops the whole table: DROP SCHEMA
+ * ... CASCADE does this when the table was created before a domain one of its
+ * columns uses. The hook cannot tell that drop from any other, and a refusal
+ * made DROP SCHEMA fail.
+ *
+ * Left in place, the projection kept the dropped attnum. The next INSERT asked
+ * typcache for type OID 0 and the table became unwritable. The declaration kept
+ * the name, so a column later added under that name was taken for it.
+ *
+ * The materialized projection matches by attnum and the declaration by name.
+ * A declaration can exist with no materialized projection (a rewrite reports
+ * one that no longer resolves), so both are read, and each projection is
+ * reported once.
+ */
+void
+PgColumnarDropProjectionsOnColumn(Relation rel, AttrNumber attnum,
+								  const char *attname)
+{
+	Oid			relid = RelationGetRelid(rel);
+	uint64		storageId = PgColumnarStorageId(rel);
+	List	   *dropped = NIL;
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarListProjections(storageId))
+	{
+		PgColumnarProjection *p = (PgColumnarProjection *) lfirst(lc);
+		int			i;
+
+		if (p->projectionId == 0)
+			continue;
+		for (i = 0; i < p->columnsLen; i++)
+		{
+			if (p->columns[i] != attnum)
+				continue;
+			if (p->projStorageId != storageId)
+				PgColumnarDeleteMetadata(p->projStorageId);
+			PgColumnarDeleteProjectionRow(storageId, p->projectionId);
+			dropped = lappend(dropped, pstrdup(p->name));
+			break;
+		}
+	}
+
+	foreach(lc, PgColumnarListProjectionDeclarations(relid))
+	{
+		PgColumnarProjectionDeclaration *d =
+			(PgColumnarProjectionDeclaration *) lfirst(lc);
+		bool		seen = false;
+		ListCell   *dc;
+
+		/* add_projection keeps every sort-key column in columns */
+		if (!declaration_names_column(d->columns, attname))
+			continue;
+		PgColumnarDeleteProjectionDeclaration(relid, d->name);
+
+		/* one notice per projection, materialized or only declared */
+		foreach(dc, dropped)
+		{
+			if (strcmp((char *) lfirst(dc), d->name) == 0)
+				seen = true;
+		}
+		if (!seen)
+			dropped = lappend(dropped, d->name);
+	}
+
+	/*
+	 * drop_projection also resets the relation's cached projection writers.
+	 * This needs none: a write, this drop and another write in one
+	 * transaction left no row group in the dropped storage without one
+	 * (#2240). Each delete above has already made itself visible.
+	 */
+	foreach(lc, dropped)
+		ereport(NOTICE,
+				(errmsg("drop cascades to projection \"%s\" on table \"%s\"",
+						(char *) lfirst(lc), RelationGetRelationName(rel))));
 }
 
 /*

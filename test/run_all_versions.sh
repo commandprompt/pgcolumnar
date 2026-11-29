@@ -44,6 +44,7 @@ SUITES=(
 	alter_column_type
 	alter_table_scans
 	am_contracts
+	am_oid_reinstall
 	analyze_differential
 	analyze_function
 	analyze_reltuples
@@ -56,6 +57,7 @@ SUITES=(
 	audit
 	autovacuum
 	autovacuum_expire
+	autovacuum_verb_txn
 	autovacuum_yield
 	avro_manifest
 	base_scan_io
@@ -306,6 +308,7 @@ SUITES=(
 	recovery_minimal_wal
 	replication
 	rewrite_group_scan
+	rewrite_snapshot
 	rewrite_storage_oid
 	rls_direct_storage
 	rls_query_paths
@@ -338,6 +341,8 @@ SUITES=(
 	unique_conc
 	update_conc
 	vacuum_lock_privilege
+	vacuum_retire_snapshot
+	vacuum_retire_visibility
 	vacuum_sorted_gate
 	vacuum_stripe_count
 	validity_elision

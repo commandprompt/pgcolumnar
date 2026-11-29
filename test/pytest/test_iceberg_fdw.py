@@ -68,6 +68,45 @@ WAREHOUSES = {
     "frac0": ("warehouse_typmod",   "byhour_frac",  "id bigint, ts timestamp(0)"),
     "bkt2":  ("warehouse_typmod",   "byregion_bucket", "id bigint, region varchar(2)"),
     "th6":   ("warehouse_temporal", "byhour",       "id bigint, ts timestamp(6)"),
+    # decimals stored as Parquet INT32/INT64, declared int or bigint (#2086)
+    "dec9i":  ("warehouse_decimal", "dec9",        "id bigint, d int"),
+    "dec9b":  ("warehouse_decimal", "dec9",        "id bigint, d bigint"),
+    "dec18b": ("warehouse_decimal", "dec18",       "id bigint, d bigint"),
+    "dec9k":  ("warehouse_decimal", "dec9_bucket", "id bigint, d int"),
+    "dec9kb": ("warehouse_decimal", "dec9_bucket", "id bigint, d bigint"),
+    "dpfx":   ("warehouse_decimal", "pfx",         "id bigint, d_x bigint, d int"),
+    "boolt":  ("warehouse_decimal", "boolt",       "id bigint, b bool"),
+    "booli":  ("warehouse_decimal", "booli",       "id bigint, b bool"),
+    "dpfx2":  ("warehouse_decimal", "pfx2",        "id bigint, d bigint, d_x int"),
+    "booll":  ("warehouse_decimal", "booll",       "id bigint, b bool"),
+    "booli2": ("warehouse_decimal", "booli",       "id bigint, b smallint"),
+    "boolti": ("warehouse_decimal", "boolt",       "id bigint, b int"),
+    "boolts": ("warehouse_decimal", "boolt",       "id bigint, b smallint"),
+    "byint":  ("warehouse_decimal", "byint",       "k int"),
+    "byintt": ("warehouse_decimal", "byint",       "k text"),
+    "bib":    ("warehouse_decimal", "booli",       "id bigint, b bigint"),
+    "byb":    ("warehouse_decimal", "byint",       "k bigint"),
+    "byn":    ("warehouse_decimal", "byint",       "k name"),
+    "two":    ("warehouse_decimal", "two",         "k int, d numeric"),
+    # column types the reader refuses, whatever a filter prunes (#2190). A fourth
+    # element names the metadata version to read instead of the latest.
+    "evi":    ("warehouse",          "events",  "id int, region text, amount int"),
+    "evsm":   ("warehouse",          "events",  "id smallint, region text, amount int"),
+    "evri":   ("warehouse",          "events",  "id bigint, region int, amount int"),
+    "prom":   ("warehouse_decimal",  "prom",    "id bigint, r text, v int"),
+    "promb":  ("warehouse_decimal",  "prom",    "id bigint, r text, v bigint"),
+    "prom1":  ("warehouse_decimal",  "prom",    "id bigint, r text, v int", "00001-"),
+    "prom2":  ("warehouse_decimal",  "prom",    "id bigint, r text, v int", "00002-"),
+    "boolpi": ("warehouse_decimal",  "boolp",   "id bigint, b int"),
+    "boolpb": ("warehouse_decimal",  "boolp",   "id bigint, b bool"),
+    "timepi": ("warehouse_decimal",  "timep",   "id bigint, t int"),
+    "timepb": ("warehouse_decimal",  "timep",   "id bigint, t bigint"),
+    "tyd":    ("warehouse_temporal", "byyear",  "id bigint, ts date"),
+    "tzd":    ("warehouse_temporal_xt", "byyear_tz", "id bigint, tt date"),
+    "dts":    ("warehouse_day",      "byday",   "id bigint, dt timestamp"),
+    "mdz":    ("warehouse_temporal_xt", "bymonth_d", "id bigint, dt timestamptz"),
+    "evd8":   ("warehouse_datepart", "byday",   "id bigint, dt bigint, amount int"),
+    "byv":    ("warehouse_decimal",  "byint",   "k varchar"),
 }
 
 
@@ -101,7 +140,9 @@ def ice(pgc_cluster, tmp_path_factory):
 
     stage = tmp_path_factory.mktemp("iceberg")
     meta = {}
-    for alias, (wh, table, _cols) in WAREHOUSES.items():
+    for alias, spec in WAREHOUSES.items():
+        wh, table = spec[0], spec[1]
+        version = spec[3] if len(spec) > 3 else ""
         src = FIXTURES / wh / "db" / table
         if not (src / "metadata").is_dir():
             continue
@@ -109,7 +150,7 @@ def ice(pgc_cluster, tmp_path_factory):
             continue
         dest = stage / alias / table
         shutil.copytree(src, dest)
-        found = sorted((dest / "metadata").glob("*.metadata.json"))
+        found = sorted((dest / "metadata").glob(version + "*.metadata.json"))
         if found:
             meta[alias] = found[-1]
     _open_to_the_server(stage)
@@ -758,6 +799,89 @@ def test_a_year_on_date_equality_prunes_to_one_file(ice, expect):
                 "year()-on-date equality returns id 2")
 
 
+# ------------------------------- day() and hour() pruning near the largest timestamp
+#
+# day() and hour() move the constant from the PostgreSQL epoch (2000) to the Iceberg
+# one (1970) by adding 30 years of microseconds. Past 294247-01-10 04:00:54.775807
+# that sum overflows int64. Before #2230 it wrapped to a large negative bucket, so
+# `ts < constant` pruned every file and returned NO ROWS where iceberg_scan returned
+# three. Each table holds three rows in 2021. The last safe microsecond must still
+# prune every file: the guard is exactly the overflow, not a margin below it.
+#
+# Literal tables, for the reason TEMPORAL_PRUNE gives: the grader reads literals.
+
+EPOCH_EDGE_ORACLE = [
+    ("td", "ts < TIMESTAMP '294276-12-31 23:59:59.999999'", "id bigint, ts timestamp",
+     "day()-on-timestamp: ts < the largest timestamp matches iceberg_scan (#2230)"),
+    ("th", "ts < TIMESTAMP '294276-12-31 23:59:59.999999'", "id bigint, ts timestamp",
+     "hour()-on-timestamp: ts < the largest timestamp matches iceberg_scan (#2230)"),
+    ("dz", "tt < TIMESTAMPTZ '294276-12-31 23:59:59.999999+00'", "id bigint, tt timestamptz",
+     "day()-on-timestamptz: tt < the largest timestamptz matches iceberg_scan (#2230)"),
+    ("hz", "tt < TIMESTAMPTZ '294276-12-31 23:59:59.999999+00'", "id bigint, tt timestamptz",
+     "hour()-on-timestamptz: tt < the largest timestamptz matches iceberg_scan (#2230)"),
+]
+
+EPOCH_EDGE_PRUNE = [
+    ("td", "ts <= TIMESTAMP '294247-01-10 04:00:54.775808'", 0,
+     "day()-on-timestamp: ts <= the first overflowing microsecond prunes no file "
+     "(Files Pruned: 0) (#2230)"),
+    ("td", "ts > TIMESTAMP '294247-01-10 04:00:54.775807'", 3,
+     "day()-on-timestamp: ts > the last safe microsecond still prunes every file "
+     "(Files Pruned: 3) (#2230)"),
+    ("th", "ts <= TIMESTAMP '294247-01-10 04:00:54.775808'", 0,
+     "hour()-on-timestamp: ts <= the first overflowing microsecond prunes no file "
+     "(Files Pruned: 0) (#2230)"),
+    ("th", "ts > TIMESTAMP '294247-01-10 04:00:54.775807'", 3,
+     "hour()-on-timestamp: ts > the last safe microsecond still prunes every file "
+     "(Files Pruned: 3) (#2230)"),
+    ("dz", "tt <= TIMESTAMPTZ '294247-01-10 04:00:54.775808+00'", 0,
+     "day()-on-timestamptz: tt <= the first overflowing microsecond prunes no file "
+     "(Files Pruned: 0) (#2230)"),
+    ("dz", "tt > TIMESTAMPTZ '294247-01-10 04:00:54.775807+00'", 3,
+     "day()-on-timestamptz: tt > the last safe microsecond still prunes every file "
+     "(Files Pruned: 3) (#2230)"),
+    ("hz", "tt <= TIMESTAMPTZ '294247-01-10 04:00:54.775808+00'", 0,
+     "hour()-on-timestamptz: tt <= the first overflowing microsecond prunes no file "
+     "(Files Pruned: 0) (#2230)"),
+    ("hz", "tt > TIMESTAMPTZ '294247-01-10 04:00:54.775807+00'", 3,
+     "hour()-on-timestamptz: tt > the last safe microsecond still prunes every file "
+     "(Files Pruned: 3) (#2230)"),
+]
+
+
+@pytest.mark.parametrize("rel,where,cols,name", EPOCH_EDGE_ORACLE,
+                         ids=[t[0] for t in EPOCH_EDGE_ORACLE])
+def test_a_constant_past_the_epoch_shift_limit_does_not_prune_every_file(
+        ice, expect, rel, where, cols, name):
+    """#2230: the wrapped bucket shows as an EMPTY answer, never as an error."""
+    conn, meta = ice
+    if not _need(expect, meta, rel):
+        return
+    expect.text(_ids(conn, rel, where), _scan_ids(conn, meta[rel], cols, where), name)
+
+
+@pytest.mark.parametrize("rel,where,files,name", EPOCH_EDGE_PRUNE,
+                         ids=[f"{t[0]}-{t[2]}" for t in EPOCH_EDGE_PRUNE])
+def test_day_and_hour_pruning_stop_exactly_at_the_epoch_shift_limit(
+        ice, expect, rel, where, files, name):
+    """#2230: one microsecond past the limit prunes nothing; the last safe one still
+    prunes all three files, so the guard is not a margin that gives up early."""
+    conn, meta = ice
+    if not _need(expect, meta, rel):
+        return
+    expect.num(_pruned(conn, f"SELECT * FROM {rel} WHERE {where}"), files, name)
+
+
+def test_a_constant_on_the_left_past_the_epoch_shift_limit_keeps_every_row(ice, expect):
+    """#2230: the same overflow with the operator commuted (`const > ts`)."""
+    conn, meta = ice
+    if not _need(expect, meta, "td"):
+        return
+    expect.text(_ids(conn, "td", "TIMESTAMP '294276-12-31 23:59:59.999999' > ts"), "1,2,3",
+                "day()-on-timestamp: the largest timestamp > ts, constant on the left, "
+                "returns ids 1,2,3 (#2230)")
+
+
 # ------------------------------- a temporal transform read into the OTHER timestamp type
 #
 # The reader converts a naive (timestamp) source read into timestamptz, and a
@@ -858,6 +982,457 @@ def test_a_timestamp_6_hour_partition_still_prunes(ice, expect):
         return
     expect.num(_pruned(conn, "SELECT * FROM th6 WHERE ts >= TIMESTAMP '2021-03-01 01:00:00'"), 1,
                "typmod: ts >= 01:00 on timestamp(6) still hour-prunes the 00h file (Files Pruned: 1)")
+
+
+# ------------------------------------- a decimal declared int or bigint, and pruning (#2086)
+#
+# Spark stores a decimal of precision 18 or less as a Parquet INT32 or INT64 holding
+# the unscaled value, and the reader lets the foreign table declare it int or bigint.
+# Iceberg writes a decimal's bounds as big-endian bytes, where an integer's are
+# little-endian, and its bucket[N] hashes the decimal's bytes, not a long. So neither
+# the bounds nor the bucket of a decimal can be read as an integer's.
+# warehouse_decimal (fixtures/iceberg/gen_iceberg_decimal.py) holds the unscaled
+# values 10000000 (id 1) and 20000000 (id 2) in dec9 (decimal(9,2) as INT32), dec18
+# (decimal(18,2) as INT64) and dec9_bucket (bucket[8](d), one file per row).
+
+def _sqlstate(conn, sql):
+    """-> the SQLSTATE the query raises, or 'no error (<rows>)'."""
+    import psycopg
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            return f"no error ({cur.fetchall()!r})"
+    except psycopg.Error as e:
+        return e.sqlstate
+
+
+def test_a_decimal_9_read_as_int_is_not_pruned_on_its_bounds(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "dec9i"):
+        return
+    expect.text(_one(conn, "SELECT string_agg(id||'|'||d, ',' ORDER BY id) FROM dec9i"),
+                "1|10000000,2|20000000",
+                "decimal: dec9 read as int returns both unscaled values (premise)")
+    fdw = _ids(conn, "dec9i", "d = 20000000") or "none"
+    expect.text(fdw, "2", "decimal: d = 20000000 on decimal(9,2) read as int returns id 2")
+    expect.text(fdw, _scan_ids(conn, meta["dec9i"], "id bigint, d int", "d = 20000000") or "none",
+                "decimal: d = 20000000 on decimal(9,2) read as int matches iceberg_scan")
+    expect.num(int(_one(conn, "SELECT count(*) FROM dec9i WHERE d > 15000000")), 1,
+               "decimal: count where d > 15000000 on decimal(9,2) read as int is 1")
+
+
+def test_a_decimal_18_read_as_bigint_is_not_pruned_on_its_bounds(ice, expect):
+    """The most serious case: the declaration is one the full scan accepts."""
+    conn, meta = ice
+    if not _need(expect, meta, "dec18b"):
+        return
+    expect.text(_ids(conn, "dec18b", "d = 20000000") or "none", "2",
+                "decimal: d = 20000000 on decimal(18,2) read as bigint returns id 2")
+    expect.text(_ids(conn, "dec18b", "d >= 15000000") or "none", "2",
+                "decimal: d >= 15000000 on decimal(18,2) read as bigint returns id 2")
+
+
+def test_a_refused_decimal_declaration_is_refused_with_a_filter_too(ice, expect):
+    """bigint over an INT32 decimal is refused (42804). A filter must not turn the
+    refusal into an empty answer by pruning every file before one is opened."""
+    conn, meta = ice
+    if not _need(expect, meta, "dec9b"):
+        return
+    expect.text(_sqlstate(conn, "SELECT * FROM dec9b"), "42804",
+                "decimal: a full scan of decimal(9,2) read as bigint is refused (42804)")
+    expect.text(_sqlstate(conn, "SELECT * FROM dec9b WHERE d = 20000000"), "42804",
+                "decimal: a filtered scan of decimal(9,2) read as bigint is refused the same way, not empty")
+
+
+def test_a_bucket_partition_on_a_decimal_read_as_int_is_not_pruned(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "dec9k"):
+        return
+    expect.text(_ids(conn, "dec9k", "d = 10000000") or "none", "1",
+                "decimal: d = 10000000 on bucket[8](decimal) read as int returns id 1")
+    expect.text(_ids(conn, "dec9k", "d = 20000000") or "none", "2",
+                "decimal: d = 20000000 on bucket[8](decimal) read as int returns id 2")
+
+
+# dec9kb reads the bucket source as bigint, which the reader refuses. The bucket map must
+# not hash 20000000 as a long and prune both files, which returned 0 rows and no error.
+
+def test_a_bigint_column_over_a_decimal_bucket_is_refused_with_a_filter_too(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "dec9kb"):
+        return
+    expect.text(_sqlstate(conn, "SELECT * FROM dec9kb WHERE d = 20000000"), "42804",
+                "decimal: d = 20000000 on bucket[8](decimal) read as bigint is refused (42804), not empty")
+
+
+def test_the_long_column_beside_a_decimal_still_prunes(ice, expect):
+    """The fix stops pruning on a decimal's bounds, not min/max pruning as a whole."""
+    conn, meta = ice
+    if not _need(expect, meta, "dec9i"):
+        return
+    expect.num(_pruned(conn, "SELECT * FROM dec9i WHERE id = 5"), 1,
+               "decimal: id = 5 on the long column of dec9 still prunes its file (Files Pruned: 1)")
+
+
+def test_the_field_type_lookup_matches_the_whole_field_name(ice, expect):
+    """pfx puts the long field d_x before the decimal d. A lookup that matched the
+    column name as a prefix would take d for a long and prune on its bounds."""
+    conn, meta = ice
+    if not _need(expect, meta, "dpfx"):
+        return
+    expect.text(_ids(conn, "dpfx", "d = 20000000") or "none", "2",
+                "decimal: d = 20000000 on a decimal after a long field whose name it prefixes returns id 2")
+
+
+def test_the_field_type_lookup_does_not_match_a_field_that_prefixes_the_column(ice, expect):
+    """pfx2 puts the long field d before the decimal d_x. A lookup that compared only
+    the field name's length would take d_x for a long and prune on its bounds."""
+    conn, meta = ice
+    if not _need(expect, meta, "dpfx2"):
+        return
+    expect.text(_ids(conn, "dpfx2", "d_x = 20000000") or "none", "2",
+                "decimal: d_x = 20000000 on a decimal after a long field whose name prefixes it returns id 2")
+
+
+# ---------------------------------- a bool column prunes on bounds only over an Iceberg boolean
+#
+# boolt is an Iceberg boolean: ids 1, 2 with b false in one file, ids 3, 4 with b true
+# in another. booli is an Iceberg int (5 to 8) declared bool, which the reader refuses.
+# The tests use b > false and b < true: the planner folds b = true to a bare
+# "Filter: b", which never reaches the bounds check.
+
+def test_a_bool_column_over_an_iceberg_boolean_prunes_on_its_bounds(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "boolt"):
+        return
+    expect.num(_pruned(conn, "SELECT * FROM boolt WHERE b > false"), 1,
+               "bool: b > false on an Iceberg boolean prunes the all-false file (Files Pruned: 1)")
+    expect.text(_ids(conn, "boolt", "b > false") or "none", "3,4",
+                "bool: b > false on an Iceberg boolean returns ids 3 and 4")
+
+
+def test_a_bool_column_over_an_iceberg_int_is_refused_with_a_filter_too(ice, expect):
+    """The bounds of an Iceberg int are not a boolean's. Reading them as one prunes
+    the file, and the refused declaration returns an empty answer instead."""
+    conn, meta = ice
+    if not _need(expect, meta, "booli"):
+        return
+    expect.text(_sqlstate(conn, "SELECT * FROM booli"), "42804",
+                "bool: a full scan of an Iceberg int declared bool is refused (42804)")
+    expect.text(_sqlstate(conn, "SELECT * FROM booli WHERE b < true"), "42804",
+                "bool: b < true on an Iceberg int declared bool is refused the same way, not empty")
+
+
+def test_a_bool_column_over_an_iceberg_long_is_refused_with_a_filter_too(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "booll"):
+        return
+    expect.text(_sqlstate(conn, "SELECT * FROM booll WHERE b < true"), "42804",
+                "bool: b < true on an Iceberg long declared bool is refused (42804), not empty")
+
+
+# ------------------------------- an integer column prunes on bounds only over an Iceberg int or long
+#
+# booli2 reads the Iceberg int of booli as smallint. boolti reads the Iceberg boolean of
+# boolt as int, which the reader refuses.
+
+def test_a_smallint_column_over_an_iceberg_int_prunes_on_its_bounds(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "booli2"):
+        return
+    expect.num(_pruned(conn, "SELECT * FROM booli2 WHERE b > 8"), 1,
+               "int: b > 8 on a smallint over an Iceberg int prunes its file (Files Pruned: 1)")
+    expect.text(_ids(conn, "booli2", "b = 8") or "none", "8",
+                "int: b = 8 on a smallint over an Iceberg int returns id 8")
+
+
+def test_an_int_column_over_an_iceberg_boolean_is_refused_with_a_filter_too(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "boolti"):
+        return
+    expect.text(_sqlstate(conn, "SELECT * FROM boolti"), "42804",
+                "int: a full scan of an Iceberg boolean declared int is refused (42804)")
+    expect.text(_sqlstate(conn, "SELECT * FROM boolti WHERE b = 5"), "42804",
+                "int: b = 5 on an Iceberg boolean declared int is refused the same way, not empty")
+
+
+# boolts reads the same Iceberg boolean as smallint. The int2 arm must check the Iceberg
+# type too, or b = 5 prunes both files on the boolean's bounds and returns 0 rows.
+
+def test_a_smallint_column_over_an_iceberg_boolean_is_refused_with_a_filter_too(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "boolts"):
+        return
+    expect.text(_sqlstate(conn, "SELECT * FROM boolts WHERE b = 5"), "42804",
+                "int: b = 5 on a smallint over an Iceberg boolean is refused (42804), not empty")
+
+
+# bib reads booli's Iceberg int as bigint. The int8 arm must accept an Iceberg int, not
+# only a long, or b > 8 loses the bounds pruning main has.
+
+def test_a_bigint_column_over_an_iceberg_int_prunes_on_its_bounds(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "bib"):
+        return
+    expect.num(_pruned(conn, "SELECT * FROM bib WHERE b > 8"), 1,
+               "int: b > 8 on a bigint over an Iceberg int prunes its file (Files Pruned: 1)")
+
+
+# ------------------------------------------------------- bucket pruning on an Iceberg int source
+#
+# byint: k int, bucket[8](k), k = 1 to 8, written by pyiceberg into five files. Iceberg
+# hashes an int as an 8-byte long. k = 5 is in bucket 7 with k = 8. Bounds alone prune
+# only 3 files: the bucket 3 file holds k = 3 and 7, so its bounds contain 5.
+
+def test_bucket_pruning_works_on_an_iceberg_int_source(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "byint"):
+        return
+    expect.num(_pruned(conn, "SELECT * FROM byint WHERE k = 5"), 4,
+               "bucket: k = 5 on bucket[8] of an Iceberg int prunes 4 of 5 files (Files Pruned: 4)")
+    expect.text(_one(conn, "SELECT string_agg(k::text, ',' ORDER BY k) FROM byint WHERE k = 5")
+                or "none", "5",
+                "bucket: k = 5 on bucket[8] of an Iceberg int returns 5")
+
+
+# byb reads the same Iceberg int as bigint. The bucket gate must accept a bigint over an
+# Iceberg int, or k = 5 loses the bucket pruning main has.
+
+def test_bucket_pruning_works_for_a_bigint_column_over_an_iceberg_int(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "byb"):
+        return
+    expect.num(_pruned(conn, "SELECT * FROM byb WHERE k = 5"), 4,
+               "bucket: k = 5 on a bigint over bucket[8] of an Iceberg int prunes 4 of 5 files (Files Pruned: 4)")
+
+
+# byintt reads the same Iceberg int as text. The reader refuses a full scan (42804). The
+# bucket map must not hash 'a' as an int's bucket and prune every file, which returned 0
+# rows and no error.
+
+def test_a_text_column_over_an_iceberg_int_is_refused_with_a_filter_too(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "byintt"):
+        return
+    expect.text(_sqlstate(conn, "SELECT * FROM byintt WHERE k = 'a'"), "42804",
+                "bucket: k = 'a' on a text column over an Iceberg int is refused (42804), not empty")
+
+
+# byn reads the same Iceberg int as name, which the reader refuses. k = 'a'::text uses the
+# name = text operator, so the bucket map sees a text constant. The gate must refuse a name
+# column, or every file is pruned and the query returns 0 rows and no error.
+
+def test_a_name_column_over_an_iceberg_int_bucket_is_refused_with_a_filter_too(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "byn"):
+        return
+    expect.text(_sqlstate(conn, "SELECT * FROM byn WHERE k = 'a'::text"), "42804",
+                "bucket: k = 'a' on a name column over an Iceberg int is refused (42804), not empty")
+
+
+# two: k int, d decimal(9,2), partitioned by bucket[2](d) then bucket[4](k), k = 1 to 16
+# with d = 1.00, written by pyiceberg into four files. The gate skips the decimal's bucket
+# field. The bucket map must still keep k's field: k = 5 prunes 3 files by bucket, but
+# only 1 by bounds.
+
+def test_bucket_pruning_keeps_a_field_after_a_gated_decimal_bucket_field(ice, expect):
+    conn, meta = ice
+    if not _need(expect, meta, "two"):
+        return
+    expect.num(_pruned(conn, "SELECT * FROM two WHERE k = 5"), 3,
+               "bucket: k = 5 after a gated bucket[2](decimal) field prunes 3 of 4 files (Files Pruned: 3)")
+    expect.text(_one(conn, "SELECT string_agg(k::text || ':' || d::text, ',' ORDER BY k) "
+                           "FROM two WHERE k = 5") or "none", "5:1.00",
+                "bucket: k = 5 after a gated bucket[2](decimal) field returns 5 with d 1.00")
+
+
+# ------------------------------------ a filter does not decide a column type refusal (#2190)
+#
+# The reader refuses a column type per data file: an int over a file that stores the
+# field as Parquet INT64, say. The FDW prunes files on their partition values and bounds
+# before it opens them, so a filter that pruned every refused file used to return rows,
+# or nothing, where the same scan without the filter was refused. The FDW now checks each
+# column's type against the Iceberg field's current type before it prunes anything.
+#
+# events: id long, region (identity: eu ids 1-2, us ids 3-5), amount int with bounds eu
+# [10,20], us [30,50]. prom: id long, r string (identity), v int promoted to long; d0
+# (1, a, -5) and d1 (2, b, 7) store v as INT32, d2 (3, c, 9) as INT64; prom2 reads the
+# metadata version with the promotion and only the INT32 files, prom1 the one before the
+# promotion. boolp: identity on a boolean, ids 1-2 false, 3-4 true. timep: identity on a
+# time, ids 1-2 at 01:00, id 3 at 02:00 (cells in microseconds).
+
+# the type each Iceberg type's refusal hint tells the user to declare
+DECLARE_AS = {"long": "bigint", "string": "text", "boolean": "boolean", "time": "time",
+              "timestamp": "timestamp", "timestamptz": "timestamp with time zone",
+              "date": "date", "int": "integer"}
+
+
+def _refusal(conn, sql, rel, col, typ, icetype):
+    """-> '42804' when `sql` is refused with the up-front message for that column and
+    the hint to declare it as DECLARE_AS[icetype], 'SQLSTATE (another refusal:
+    MESSAGE / HINT)' for any other error, and 'no error (<rows>)' when it ran."""
+    import psycopg
+    want = (f'column "{col}" of foreign table "{rel}" has type {typ}, '
+            f"which cannot read the Iceberg type {icetype}")
+    want_hint = f"Declare the column as {DECLARE_AS[icetype]}."
+    try:
+        with conn.cursor() as cur:
+            cur.execute(sql)
+            return f"no error ({cur.fetchall()!r})"
+    except psycopg.Error as e:
+        msg = e.diag.message_primary
+        hint = e.diag.message_hint
+        if msg == want and hint == want_hint:
+            return e.sqlstate
+        return f"{e.sqlstate} (another refusal: {msg} / {hint})"
+
+
+FILTER_REFUSALS = [
+    ("SELECT * FROM evi", "evi", "id", "integer", "long",
+     "filter refusal: a full scan of an Iceberg long declared int is refused (42804)"),
+    ("SELECT count(*) FROM evi WHERE region = 'zz'", "evi", "id", "integer", "long",
+     "filter refusal: region = 'zz' (partition prunes every file) on an int over a long is refused (42804)"),
+    ("SELECT * FROM evi WHERE region = 'eu'", "evi", "id", "integer", "long",
+     "filter refusal: region = 'eu' (partition prunes one file) on an int over a long is refused (42804)"),
+    ("SELECT count(*) FROM evi WHERE amount > 100", "evi", "id", "integer", "long",
+     "filter refusal: amount > 100 (bounds prune every file) on an int over a long is refused (42804)"),
+    ("SELECT * FROM evi WHERE amount > 25", "evi", "id", "integer", "long",
+     "filter refusal: amount > 25 (bounds prune one file) on an int over a long is refused (42804)"),
+    ("SELECT * FROM evi WHERE amount > 0", "evi", "id", "integer", "long",
+     "filter refusal: amount > 0 (prunes no file) on an int over a long is refused (42804)"),
+    ("SELECT count(*) FROM evi WHERE id = 99", "evi", "id", "integer", "long",
+     "filter refusal: id = 99 (the refused column's own bounds prune every file) is refused (42804)"),
+    ("SELECT count(*) FROM evsm WHERE region = 'zz'", "evsm", "id", "smallint", "long",
+     "filter refusal: region = 'zz' on a smallint over a long is refused (42804)"),
+    ("SELECT * FROM evri", "evri", "region", "integer", "string",
+     "filter refusal: a full scan of an Iceberg string declared int is refused (42804)"),
+    ("SELECT * FROM prom", "prom", "v", "integer", "long",
+     "filter refusal: a full scan of a promoted long declared int is refused (42804)"),
+    ("SELECT * FROM prom WHERE v = -5", "prom", "v", "integer", "long",
+     "filter refusal: v = -5 (bounds prune the INT64 file) on a promoted long declared int is refused (42804)"),
+    ("SELECT * FROM prom WHERE r = 'a'", "prom", "v", "integer", "long",
+     "filter refusal: r = 'a' (partition prunes the INT64 file) on a promoted long declared int is refused (42804)"),
+    ("SELECT count(*) FROM prom WHERE v > 100", "prom", "v", "integer", "long",
+     "filter refusal: v > 100 (bounds prune every file) on a promoted long declared int is refused (42804)"),
+    ("SELECT * FROM prom WHERE r = 'c'", "prom", "v", "integer", "long",
+     "filter refusal: r = 'c' (reads only the INT64 file) on a promoted long declared int is refused (42804)"),
+    ("SELECT * FROM prom2", "prom2", "v", "integer", "long",
+     "filter refusal: a promoted long declared int is refused while every file is still INT32 (42804)"),
+    ("SELECT * FROM boolpi", "boolpi", "b", "integer", "boolean",
+     "filter refusal: a full scan of a boolean identity partition declared int is refused (42804)"),
+    ("SELECT count(*) FROM boolpi WHERE b = 5", "boolpi", "b", "integer", "boolean",
+     "filter refusal: b = 5 (partition prunes every file) on a boolean declared int is refused (42804)"),
+    ("SELECT * FROM boolpi WHERE b = 1", "boolpi", "b", "integer", "boolean",
+     "filter refusal: b = 1 (partition prunes one file) on a boolean declared int is refused (42804)"),
+    ("SELECT * FROM timepi", "timepi", "t", "integer", "time",
+     "filter refusal: a full scan of a time identity partition declared int is refused (42804)"),
+    ("SELECT count(*) FROM timepi WHERE t = 5", "timepi", "t", "integer", "time",
+     "filter refusal: t = 5 (partition prunes every file) on a time declared int is refused (42804)"),
+    ("SELECT count(*) FROM tyd WHERE ts < DATE '1900-01-01'", "tyd", "ts", "date", "timestamp",
+     "filter refusal: ts < 1900-01-01 (year prunes every file) on a date over an Iceberg timestamp is refused (42804)"),
+    ("SELECT count(*) FROM tzd WHERE tt < DATE '1900-01-01'", "tzd", "tt", "date", "timestamptz",
+     "filter refusal: tt < 1900-01-01 (year prunes every file) on a date over an Iceberg timestamptz is refused (42804)"),
+    ("SELECT count(*) FROM dts WHERE dt < TIMESTAMP '1900-01-01'", "dts", "dt",
+     "timestamp without time zone", "date",
+     "filter refusal: dt < 1900-01-01 (day prunes every file) on a timestamp over an Iceberg date is refused (42804)"),
+    ("SELECT count(*) FROM mdz WHERE dt < TIMESTAMPTZ '1900-01-01 00:00+00'", "mdz", "dt",
+     "timestamp with time zone", "date",
+     "filter refusal: dt < 1900-01-01 (month prunes every file) on a timestamptz over an Iceberg date is refused (42804)"),
+    ("SELECT count(*) FROM evd8 WHERE dt = 5", "evd8", "dt", "bigint", "date",
+     "filter refusal: dt = 5 (partition prunes every file) on a bigint over an Iceberg date is refused (42804)"),
+    ("SELECT * FROM booli WHERE b < true", "booli", "b", "boolean", "int",
+     "filter refusal: b < true on a bool over an Iceberg int is refused up front (42804)"),
+    ("SELECT * FROM byintt WHERE k = 'a'", "byintt", "k", "text", "int",
+     "filter refusal: k = 'a' on a text column over an Iceberg int is refused up front (42804)"),
+    ("SELECT * FROM byv", "byv", "k", "character varying", "int",
+     "filter refusal: a full scan of an Iceberg int declared varchar is refused up front (42804)"),
+]
+
+
+@pytest.mark.parametrize("sql,rel,col,typ,icetype,name", FILTER_REFUSALS)
+def test_a_filter_does_not_hide_a_column_type_refusal(ice, expect, sql, rel, col, typ,
+                                                       icetype, name):
+    conn, meta = ice
+    if not _need(expect, meta, rel):
+        return
+    expect.text(_refusal(conn, sql, rel, col, typ, icetype), "42804", name)
+
+
+def _rows(conn, rel, expr):
+    """-> the id-ordered answer, 'none' for no rows, or 'error SQLSTATE' when the
+    query is refused, so a control that is wrongly refused fails by its name."""
+    import psycopg
+    try:
+        return _one(conn, f"SELECT string_agg({expr}, ',' ORDER BY id) FROM {rel}") or "none"
+    except psycopg.Error as e:
+        return f"error {e.sqlstate}"
+
+
+def _pruned_or_refused(conn, sql):
+    """-> _pruned's count, or -1 when the query is refused, so a control that is
+    wrongly refused fails by its name (no plan prunes a negative number of files)."""
+    import psycopg
+    try:
+        return _pruned(conn, sql)
+    except psycopg.Error:
+        return -1
+
+
+FILTER_REFUSAL_CONTROL_ROWS = [
+    ("ev", "ev WHERE id = 3", "id::text", "3",
+     "filter refusal: control: id = 3 on a bigint over the long returns id 3"),
+    ("bib", "bib WHERE b = 8", "id::text", "8",
+     "filter refusal: control: b = 8 on a bigint over an Iceberg int returns id 8"),
+    ("prom1", "prom1", "id || '|' || r || '|' || v", "1|a|-5,2|b|7",
+     "filter refusal: control: before the promotion an int column reads both INT32 files"),
+    ("promb", "promb", "id || '|' || r || '|' || v", "1|a|-5,2|b|7,3|c|9",
+     "filter refusal: control: a bigint over the promoted long reads all three files"),
+    ("promb", "promb WHERE v = -5", "id::text", "1",
+     "filter refusal: control: v = -5 on the bigint returns id 1"),
+    ("promb", "promb WHERE r = 'c'", "id || '|' || v", "3|9",
+     "filter refusal: control: r = 'c' on the bigint returns id 3 from the INT64 file"),
+    ("boolpb", "boolpb WHERE NOT b", "id::text", "1,2",
+     "filter refusal: control: NOT b on the boolean partition returns ids 1 and 2"),
+    ("timepb", "timepb WHERE t = 3600000000", "id::text", "1,2",
+     "filter refusal: control: a bigint over the time partition returns ids 1 and 2 for 01:00"),
+]
+
+
+@pytest.mark.parametrize("alias,rel,expr,rows,name", FILTER_REFUSAL_CONTROL_ROWS)
+def test_a_column_type_the_reader_accepts_still_returns_its_rows(ice, expect, alias, rel,
+                                                                 expr, rows, name):
+    conn, meta = ice
+    if not _need(expect, meta, alias):
+        return
+    expect.text(_rows(conn, rel, expr), rows, name)
+
+
+FILTER_REFUSAL_CONTROL_PRUNED = [
+    ("ev", "SELECT * FROM ev WHERE id = 3", 1,
+     "filter refusal: control: id = 3 on a bigint over the long prunes the eu file (Files Pruned: 1)"),
+    ("ev", "SELECT * FROM ev WHERE amount > 100", 2,
+     "filter refusal: control: amount > 100 on the bigint table prunes both files (Files Pruned: 2)"),
+    ("bib", "SELECT * FROM bib WHERE b > 8", 1,
+     "filter refusal: control: b > 8 on a bigint over an Iceberg int prunes its file (Files Pruned: 1)"),
+    ("prom1", "SELECT * FROM prom1 WHERE v = 7", 1,
+     "filter refusal: control: v = 7 before the promotion prunes the other file (Files Pruned: 1)"),
+    ("promb", "SELECT * FROM promb WHERE v = -5", 2,
+     "filter refusal: control: v = -5 on the bigint prunes the other two files (Files Pruned: 2)"),
+    ("promb", "SELECT * FROM promb WHERE r = 'c'", 2,
+     "filter refusal: control: r = 'c' on the bigint prunes the two INT32 files (Files Pruned: 2)"),
+    ("boolpb", "SELECT * FROM boolpb WHERE NOT b", 1,
+     "filter refusal: control: NOT b on the boolean partition prunes the true file (Files Pruned: 1)"),
+    ("timepb", "SELECT * FROM timepb WHERE t = 3600000000", 1,
+     "filter refusal: control: t = 01:00 in microseconds on the bigint prunes the 02:00 file (Files Pruned: 1)"),
+]
+
+
+@pytest.mark.parametrize("alias,sql,files,name", FILTER_REFUSAL_CONTROL_PRUNED)
+def test_a_column_type_the_reader_accepts_still_prunes(ice, expect, alias, sql, files, name):
+    conn, meta = ice
+    if not _need(expect, meta, alias):
+        return
+    expect.num(_pruned_or_refused(conn, sql), files, name)
 
 
 # ------------------------------------------------------------------- option validation

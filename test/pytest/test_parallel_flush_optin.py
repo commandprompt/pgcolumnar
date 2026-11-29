@@ -514,3 +514,620 @@ def test_lock_the_queued_alter_completes(lk, expect):
     # A liveness premise: main's code passes it too.
     expect.text(lk["queued alter"], "ALTER TABLE",
                 "premise: the waiting ALTER TABLE completes once the parallel INSERT commits (#2072)")
+
+
+# ---- 8. a column type a worker cannot resolve keeps the flush serial (#2182) -----
+#
+# The shell's arm 8. A flush worker reads the type cache for each column it encodes.
+# For a composite, the type cache opens the composite's table with ACCESS SHARE, and
+# so do record_cmp and hash_record for a composite field. The worker is not in the
+# inserting backend's lock group, so after TRUNCATE or LOCK TABLE on the composite's
+# table in the inserting transaction the INSERT waited until statement_timeout:
+# #2072's wait on another table. A worker also runs on its own snapshot, so a type
+# created in the inserting transaction was invisible to it: it failed with a WARNING
+# and its columns were redone serially. The backend now keeps such a flush serial.
+# Every way a worker reaches a composite is tried: directly, as an array element,
+# under a domain, as a composite's field, as a range's subtype and in a multirange.
+# tyc and ty_n each carry a dropped column, which the walk must step over.
+TY_DB = "pgc_parallel_flush_types"
+TY_G = "FROM generate_series(1,20000) g"
+TY_SERIAL = "serial, no split line, 20000 rows, sum 200010000"
+TY_WORKERS = "parallel, every column in workers, 20000 rows, sum 200010000"
+TY_LOCK = "LOCK TABLE ty_c IN ACCESS EXCLUSIVE MODE"
+
+
+def _type_flush(db, setup, insert, table, sum_expr):
+    """BEGIN; setup; insert; COMMIT in one session at DEBUG1, parallel_flush on, 10s
+    statement_timeout -> the error, or the distinct dispatch decisions, _all_split()'s
+    reading and the rows read back."""
+    notes = []
+    try:
+        with psycopg.connect(db.dsn, autocommit=True) as conn:
+            conn.add_notice_handler(lambda d: notes.append(d.message_primary or ""))
+            conn.execute("SET client_min_messages = debug1")
+            conn.execute("SET pgcolumnar.parallel_flush = on")
+            conn.execute("SET statement_timeout = '10s'")
+            with conn.transaction():
+                for stmt in setup:
+                    conn.execute(stmt)
+                conn.execute(insert)
+    except psycopg.Error as exc:
+        return f"{exc.sqlstate}: {exc.diag.message_primary}"
+    decisions = sorted({m.group(1) for m in (re.search(r"parallel_flush dispatch: .*-> (parallel|serial)", n)
+                                             for n in notes) if m})
+    dec = "/".join(decisions) if decisions else "no dispatch line"
+    rows = db.q(f"SELECT count(*) || ' rows, sum ' || sum({sum_expr}) FROM {table}")
+    return f"{dec}, {_all_split(notes)}, {rows}"
+
+
+@pytest.fixture(scope="module")
+def ty(pgc_cluster):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+        a.execute(f"DROP DATABASE IF EXISTS {TY_DB} WITH (FORCE)")
+        a.execute(f"CREATE DATABASE {TY_DB}")
+    try:
+        d = _Db(pgc_cluster.dsn(dbname=TY_DB))
+        d.run("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+        for ddl in ("CREATE TABLE ty_c (x int, y int)",
+                    "CREATE TABLE ty_n (x int, gone int, z ty_c)",
+                    "ALTER TABLE ty_n DROP COLUMN gone",
+                    "CREATE DOMAIN ty_d AS ty_c",
+                    "CREATE TYPE ty_r AS RANGE (subtype = ty_c)",
+                    "CREATE TABLE tyc (a int, b int, gone int, r ty_c) USING pgcolumnar",
+                    "ALTER TABLE tyc DROP COLUMN gone",
+                    "CREATE TABLE tya (a int, b int, r ty_c[]) USING pgcolumnar",
+                    "CREATE TABLE tyd (a int, b int, r ty_d) USING pgcolumnar",
+                    "CREATE TABLE tyn (a int, b int, r ty_n) USING pgcolumnar",
+                    "CREATE TABLE tyr (a int, b int, r ty_r) USING pgcolumnar",
+                    "CREATE TABLE tym (a int, b int, r ty_r_multirange) USING pgcolumnar",
+                    "CREATE TABLE tye (a int, b int) USING pgcolumnar",
+                    "CREATE TABLE tyk (a int, b int) USING pgcolumnar",
+                    "CREATE TABLE tysr (a int, b int) USING pgcolumnar",
+                    "CREATE TABLE tyso (a int, b int) USING pgcolumnar",
+                    "CREATE TABLE tycr (a int, b int) USING pgcolumnar",
+                    "CREATE TABLE tycp (a int, b int) USING pgcolumnar",
+                    "CREATE TABLE tyl (a int, b int) USING pgcolumnar",
+                    "CREATE COLLATION ty_co (provider = icu, locale = 'und')",
+                    "CREATE TABLE tyo (a int, b int, s text COLLATE ty_co) USING pgcolumnar"):
+            d.run(ddl)
+        rng = "ty_r(row(g, g)::ty_c, row(g + 1, g)::ty_c)"
+        r = {
+            "truncate": _type_flush(d, ["TRUNCATE ty_c, tyc"],
+                                    f"INSERT INTO tyc SELECT g, g, row(g, g)::ty_c {TY_G}", "tyc", "(r).x"),
+            "array": _type_flush(d, [TY_LOCK], f"INSERT INTO tya SELECT g, g, array[row(g, g)::ty_c] {TY_G}",
+                                 "tya", "(r[1]).x"),
+            "domain": _type_flush(d, [TY_LOCK], f"INSERT INTO tyd SELECT g, g, row(g, g)::ty_c {TY_G}",
+                                  "tyd", "(r).x"),
+            "field": _type_flush(d, [TY_LOCK],
+                                 f"INSERT INTO tyn SELECT g, g, row(g, row(g, g)::ty_c)::ty_n {TY_G}",
+                                 "tyn", "((r).z).x"),
+            "range": _type_flush(d, [TY_LOCK], f"INSERT INTO tyr SELECT g, g, {rng} {TY_G}", "tyr",
+                                 "(lower(r)).x"),
+            "multirange": _type_flush(d, [TY_LOCK],
+                                      f"INSERT INTO tym SELECT g, g, ty_r_multirange({rng}) {TY_G}",
+                                      "tym", "(lower(r)).x"),
+            "new type": _type_flush(d, ["CREATE TYPE ty_e AS ENUM ('x', 'y')", "ALTER TABLE tye ADD COLUMN e ty_e"],
+                                    f"INSERT INTO tye SELECT g, g, 'x' {TY_G}", "tye", "a"),
+            # A collation created in the transaction is just as invisible to a worker
+            # (#2250 review), with either provider; one from an earlier transaction is not.
+            "new icu collation": _type_flush(d, ["CREATE COLLATION ty_ck (provider = icu, locale = 'und')",
+                                                 "ALTER TABLE tyk ADD COLUMN s text COLLATE ty_ck"],
+                                             f"INSERT INTO tyk SELECT g, g, 'v' || g {TY_G}", "tyk", "a"),
+            "new libc collation": _type_flush(d, ["CREATE COLLATION ty_cl (provider = libc, locale = 'C')",
+                                                  "ALTER TABLE tyl ADD COLUMN s text COLLATE ty_cl"],
+                                              f"INSERT INTO tyl SELECT g, g, 'v' || g {TY_G}", "tyl", "a"),
+            # The same inside a savepoint, released or still open: the row's xmin is the
+            # subtransaction's, not the top-level transaction's (#2250 review).
+            "savepoint type released": _type_flush(
+                d, ["SAVEPOINT s", "CREATE TYPE ty_esr AS ENUM ('x', 'y')", "RELEASE SAVEPOINT s",
+                    "ALTER TABLE tysr ADD COLUMN e ty_esr"], f"INSERT INTO tysr SELECT g, g, 'x' {TY_G}", "tysr", "a"),
+            "savepoint type open": _type_flush(
+                d, ["SAVEPOINT s", "CREATE TYPE ty_eso AS ENUM ('x', 'y')", "ALTER TABLE tyso ADD COLUMN e ty_eso"],
+                f"INSERT INTO tyso SELECT g, g, 'x' {TY_G}", "tyso", "a"),
+            "savepoint collation released": _type_flush(
+                d, ["SAVEPOINT s", "CREATE COLLATION ty_ccr (provider = icu, locale = 'und')", "RELEASE SAVEPOINT s",
+                    "ALTER TABLE tycr ADD COLUMN s text COLLATE ty_ccr"],
+                f"INSERT INTO tycr SELECT g, g, 'v' || g {TY_G}", "tycr", "a"),
+            "savepoint collation open": _type_flush(
+                d, ["SAVEPOINT s", "CREATE COLLATION ty_ccp (provider = icu, locale = 'und')",
+                    "ALTER TABLE tycp ADD COLUMN s text COLLATE ty_ccp"],
+                f"INSERT INTO tycp SELECT g, g, 'v' || g {TY_G}", "tycp", "a"),
+            "old collation": _type_flush(d, ["TRUNCATE tyo"], f"INSERT INTO tyo SELECT g, g, 'v' || g {TY_G}",
+                                         "tyo", "a"),
+            "unlocked": _type_flush(d, ["TRUNCATE tyc"],
+                                    f"INSERT INTO tyc SELECT g, g, row(g, g)::ty_c {TY_G}", "tyc", "(r).x"),
+            "share": _type_flush(d, ["TRUNCATE tyc", "LOCK TABLE ty_c IN SHARE MODE"],
+                                 f"INSERT INTO tyc SELECT g, g, row(g, g)::ty_c {TY_G}", "tyc", "(r).x"),
+        }
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+            a.execute(f"DROP DATABASE IF EXISTS {TY_DB} WITH (FORCE)")
+
+
+def test_type_a_flush_after_truncating_the_composites_table_is_serial(ty, expect):
+    expect.text(ty["truncate"], TY_SERIAL,
+                "a parallel flush after TRUNCATE of a composite column's table in the same transaction "
+                "finishes, serially (#2182)")
+
+
+def test_type_an_array_of_a_locked_composite_is_serial(ty, expect):
+    expect.text(ty["array"], TY_SERIAL,
+                "a parallel flush of an array-of-composite column whose table the transaction locked "
+                "finishes, serially (#2182)")
+
+
+def test_type_a_domain_over_a_locked_composite_is_serial(ty, expect):
+    expect.text(ty["domain"], TY_SERIAL,
+                "a parallel flush of a domain-over-composite column whose table the transaction locked "
+                "finishes, serially (#2182)")
+
+
+def test_type_a_composite_with_a_locked_field_is_serial(ty, expect):
+    expect.text(ty["field"], TY_SERIAL,
+                "a parallel flush of a composite whose field's table the transaction locked finishes, "
+                "serially (#2182)")
+
+
+def test_type_a_range_over_a_locked_composite_is_serial(ty, expect):
+    expect.text(ty["range"], TY_SERIAL,
+                "a parallel flush of a range-over-composite column whose table the transaction locked "
+                "finishes, serially (#2182)")
+
+
+def test_type_a_multirange_over_a_locked_composite_is_serial(ty, expect):
+    expect.text(ty["multirange"], TY_SERIAL,
+                "a parallel flush of a multirange-over-composite column whose table the transaction locked "
+                "finishes, serially (#2182)")
+
+
+def test_type_a_type_created_in_the_transaction_is_serial(ty, expect):
+    # The reading names a worker that failed on it, so a flush that hands its columns
+    # back still reads red.
+    expect.text(ty["new type"], TY_SERIAL,
+                "a parallel flush of a column whose type the same transaction created runs serially, with "
+                "no worker failure (#2182)")
+
+
+def test_type_an_icu_collation_created_in_the_transaction_is_serial(ty, expect):
+    expect.text(ty["new icu collation"], TY_SERIAL,
+                "a parallel flush of a column whose ICU collation the same transaction created runs serially, "
+                "with no worker failure (#2182)")
+
+
+def test_type_a_libc_collation_created_in_the_transaction_is_serial(ty, expect):
+    expect.text(ty["new libc collation"], TY_SERIAL,
+                "a parallel flush of a column whose libc collation the same transaction created runs serially, "
+                "with no worker failure (#2182)")
+
+
+def test_type_a_type_from_a_released_savepoint_is_serial(ty, expect):
+    expect.text(ty["savepoint type released"], TY_SERIAL,
+                "a parallel flush of a column whose type a released savepoint of the same transaction created "
+                "runs serially, with no worker failure (#2182)")
+
+
+def test_type_a_type_from_an_open_savepoint_is_serial(ty, expect):
+    expect.text(ty["savepoint type open"], TY_SERIAL,
+                "a parallel flush of a column whose type a still-open savepoint created runs serially, with no "
+                "worker failure (#2182)")
+
+
+def test_type_a_collation_from_a_released_savepoint_is_serial(ty, expect):
+    expect.text(ty["savepoint collation released"], TY_SERIAL,
+                "a parallel flush of a column whose collation a released savepoint of the same transaction "
+                "created runs serially, with no worker failure (#2182)")
+
+
+def test_type_a_collation_from_an_open_savepoint_is_serial(ty, expect):
+    expect.text(ty["savepoint collation open"], TY_SERIAL,
+                "a parallel flush of a column whose collation a still-open savepoint created runs serially, with "
+                "no worker failure (#2182)")
+
+
+def test_type_an_earlier_collation_flushes_in_workers(ty, expect):
+    # A control: only a collation this transaction created keeps the flush serial.
+    expect.text(ty["old collation"], TY_WORKERS,
+                "a parallel flush of a column whose non-default collation an earlier transaction created flushes "
+                "every column in workers (#2182)")
+
+
+def test_type_an_unlocked_composite_flushes_in_workers(ty, expect):
+    # A control. The TRUNCATE of the columnar table holds ACCESS EXCLUSIVE on it, which
+    # #2072 already handles, so a fix that checked that table instead reads red here.
+    expect.text(ty["unlocked"], TY_WORKERS,
+                "a parallel flush of a composite column whose table the transaction does not lock flushes "
+                "every column in workers (#2182)")
+
+
+def test_type_a_composite_held_in_share_mode_flushes_in_workers(ty, expect):
+    # A control: ACCESS SHARE does not conflict with SHARE.
+    expect.text(ty["share"], TY_WORKERS,
+                "a parallel flush of a composite column whose table the transaction holds in SHARE mode "
+                "flushes every column in workers (#2182)")
+
+
+# ---- the backend waits for its flush workers in the lock manager (#2256) ----------
+#
+# A worker reads the type cache in its own transaction, so for a composite column it
+# takes ACCESS SHARE on the composite's table. The backend waited for its workers on a
+# latch, which the deadlock detector does not follow. So when another session B held
+# ACCESS EXCLUSIVE on that table and then asked for SHARE on the columnar table, the
+# worker waited for B, B waited for the backend, and the backend waited for the worker
+# unseen: the INSERT waited until statement_timeout. Each worker now holds an advisory
+# lock of class 110 from the moment it connects, and the backend waits on those, so
+# the detector sees the cycle and ends it with 40P01.
+#
+# jdatcmd's order: A loads cy_c's type cache entry first, B takes ACCESS EXCLUSIVE on
+# cy_c, A runs a parallel INSERT with one worker, and B, once that worker waits on
+# cy_c, asks for SHARE on the columnar table. The worker runs at the server's 1 s
+# deadlock_timeout; A and B pick theirs, which decides the victim. A gets a 10 s
+# statement_timeout and B 20 s; on main every case is A's 57014 at 10 s.
+CY_DB = "pgc_parallel_flush_cycle"
+CY_RUN_LOCK = re.compile(r"waits for ShareLock on advisory lock \[[0-9]*,[0-9]*,[0-9]*,110\]")
+CY_WORKER_VICTIM = ("A: committed after WARNING 40P01 pgcolumnar parallel_flush worker 0 failed, completing its "
+                    "columns serially: deadlock detected | B: got both | 20000 rows | ")
+CY_CALLER_VICTIM = "A: 40P01 deadlock detected | B: got both | 0 rows | "
+CY_OTHER_VICTIM = "A: committed, every column in workers | B: 40P01 deadlock detected | 20000 rows | "
+
+
+def _cy_until(cond):
+    """A DO block that polls cond every 20 ms, for up to 8 s, as the shell's cy_until.
+    pg_stat_activity is read once per transaction unless the snapshot is cleared."""
+    return (f"DO $$ BEGIN FOR i IN 1..400 LOOP PERFORM pg_stat_clear_snapshot(); EXIT WHEN {cond}; "
+            "PERFORM pg_sleep(0.02); END LOOP; END $$")
+
+
+def _cy_crashes(cluster):
+    try:
+        text = (cluster.datadir / "server.log").read_text(errors="replace")
+    except OSError as exc:
+        return query_error(f"server log unreadable: {exc}")
+    return sum(1 for line in text.splitlines() if "terminated by signal" in line)
+
+
+def _cy_note(n):
+    return (n.severity_nonlocalized or n.severity or "", n.sqlstate or "", n.message_primary or "",
+            n.message_detail or "")
+
+
+def _cycle(db, table, a_dt, b_dt, mpw=2, select="g, row(g, g)::cy_c", locked="cy_c"):
+    """-> ("A: .. | B: .. | <rows> rows | <run lock named?> | <time>", A's details), as the
+    shell's cycle. max_parallel_workers 2 gives the flush one worker."""
+    out = {}
+    notes = []
+    details = []
+    t0 = time.monotonic()
+
+    def a():
+        try:
+            with psycopg.connect(db.dsn, autocommit=True, application_name="pf_cy_a") as c:
+                c.add_notice_handler(lambda n: notes.append(_cy_note(n)))
+                c.execute(f"SET deadlock_timeout = '{a_dt}'")
+                c.execute(f"SET max_parallel_workers = {mpw}")
+                c.execute("SELECT (row(1, 1)::cy_c).x")
+                c.execute(_cy_until(f"EXISTS (SELECT 1 FROM pg_locks WHERE relation = '{locked}'::regclass "
+                                    "AND mode = 'AccessExclusiveLock' AND granted)"))
+                c.execute("SET pgcolumnar.parallel_flush = on")
+                c.execute("SET client_min_messages = debug1")
+                c.execute("SET statement_timeout = '10s'")
+                c.execute(f"INSERT INTO {table} SELECT {select} FROM generate_series(1, 20000) g")
+        except psycopg.Error as exc:
+            out["a"] = f"{exc.sqlstate} {exc.diag.message_primary}"
+            out["a detail"] = exc.diag.message_detail or ""
+            details.append(exc.diag.message_detail or "")
+
+    t = threading.Thread(target=a)
+    t.start()
+    try:
+        with psycopg.connect(db.dsn, autocommit=True, application_name="pf_cy_b") as c:
+            c.execute(f"SET deadlock_timeout = '{b_dt}'")
+            c.execute("SET statement_timeout = '20s'")
+            c.execute(_cy_until("EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = 'pf_cy_a' "
+                                "AND query LIKE 'DO%')"))
+            with c.transaction():
+                c.execute(f"LOCK TABLE {locked} IN ACCESS EXCLUSIVE MODE")
+                c.execute(_cy_until(f"EXISTS (SELECT 1 FROM pg_locks WHERE relation = '{locked}'::regclass "
+                                    "AND NOT granted)"))
+                c.execute(f"LOCK TABLE {table} IN SHARE MODE")
+                b = "got both"
+    except psycopg.Error as exc:
+        b = f"{exc.sqlstate} {exc.diag.message_primary}"
+        details.append(exc.diag.message_detail or "")
+    t.join(60)
+    ms = int((time.monotonic() - t0) * 1000)
+    warnings = [n for n in notes if n[0] == "WARNING"]
+    details += [n[3] for n in notes]
+    if t.is_alive():
+        a_got = "the insert never returned"
+    elif "a" in out:
+        a_got = out["a"]
+    elif warnings:
+        a_got = f"committed after WARNING {warnings[0][1]} {warnings[0][2]}"
+    else:
+        a_got = f"committed, {_all_split([n[2] for n in notes])}"
+    named = ("the deadlock names the run lock" if any(CY_RUN_LOCK.search(d) for d in details)
+             else "no run lock named")
+    return (f"A: {a_got} | B: {b} | {db.q(f'SELECT count(*) FROM {table}')} rows | {named} | "
+            + ("under 6 s" if ms < 6000 else f"took {ms} ms")), [out.get("a detail", "")] + [n[3] for n in notes]
+
+
+@pytest.fixture(scope="module")
+def cy(pgc_cluster):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+        a.execute(f"DROP DATABASE IF EXISTS {CY_DB} WITH (FORCE)")
+        a.execute(f"CREATE DATABASE {CY_DB}")
+    try:
+        d = _Db(pgc_cluster.dsn(dbname=CY_DB))
+        d.run("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+        d.run("CREATE TABLE cy_c (x int, y int)")
+        for t in ("cy_w", "cy_wa", "cy_wb", "cy_wd"):
+            d.run(f"CREATE TABLE {t} (a int, r cy_c) USING pgcolumnar")
+        d.run("CREATE TABLE cy_lt (a int, b int, c int, d int, e int, f int, g int, h int) USING pgcolumnar")
+        before = _cy_crashes(pgc_cluster)
+        r = {
+            "worker": _cycle(d, "cy_w", "30s", "30s")[0],
+            "caller": _cycle(d, "cy_wa", "500ms", "30s")[0],
+            "other": _cycle(d, "cy_wb", "30s", "100ms")[0],
+            "default": _cycle(d, "cy_wd", "1s", "1s")[0],
+        }
+        # Two workers, each encoding a composite column, so both wait on cy_c. The
+        # backend waits for worker 0 first; at the server's 1 s worker 0 is the victim.
+        # The backend then waits for worker 1, which closes the cycle again: worker 1,
+        # if its own check comes after, or the backend at its 2 s, ends it. Either way
+        # a report A received names worker 1's run lock.
+        d.run("CREATE TABLE cy_w2 (r cy_c, s cy_c) USING pgcolumnar")
+        r["two"] = _cycle(d, "cy_w2", "2s", "30s", 4, "row(g, g)::cy_c, row(g, g)::cy_c")
+        # The connect phase (#2270 review): a worker reads pg_database with ACCESS
+        # SHARE while it connects, so B holds ACCESS EXCLUSIVE on pg_database, and
+        # A's columns are plain ints. B at 100 ms is the victim.
+        d.run("CREATE TABLE cy_wc (a int, b int) USING pgcolumnar")
+        r["connect"] = _cycle(d, "cy_wc", "30s", "100ms", 2, "g, g", "pg_database")[0]
+
+        # A 1 ms lock_timeout does not end an uncontended parallel flush, and with
+        # deadlock_timeout 1 ms and log_lock_waits on, no wait for a worker is
+        # reported. client_min_messages = debug1 sends the LOG lines to the session.
+        notes = []
+        try:
+            with psycopg.connect(d.dsn, autocommit=True,
+                                 options="-c lock_timeout=1ms -c deadlock_timeout=1ms -c log_lock_waits=on") as c:
+                c.add_notice_handler(lambda n: notes.append(n.message_primary or ""))
+                c.execute("SET pgcolumnar.parallel_flush = on")
+                c.execute("SET client_min_messages = debug1")
+                c.execute("SET statement_timeout = '60s'")
+                c.execute(f"INSERT INTO cy_lt {WNUM}")
+            got = f"{d.q('SELECT count(*) FROM cy_lt')} rows"
+        except psycopg.Error as exc:
+            got = f"{exc.sqlstate} {exc.diag.message_primary}"
+        logged = sum(1 for n in notes if "still waiting for ShareLock on advisory lock" in n)
+        r["lock_timeout"] = f"{got}, {_all_split(notes)}, {logged} waits for a worker logged"
+
+        # and the session's settings are its own again once the flush returns
+        notes = []
+        try:
+            with psycopg.connect(d.dsn, autocommit=True) as c:
+                c.add_notice_handler(lambda n: notes.append(n.message_primary or ""))
+                with c.transaction():
+                    c.execute("SET LOCAL lock_timeout = '2s'")
+                    c.execute("SET LOCAL log_lock_waits = on")
+                    c.execute("SET LOCAL pgcolumnar.parallel_flush = on")
+                    c.execute("SET LOCAL client_min_messages = debug1")
+                    c.execute(f"INSERT INTO cy_lt (a, b, c, d, e, f, g, h) {LK_ROWS}")
+                    shown = [c.execute("SHOW lock_timeout").fetchone()[0],
+                             c.execute("SHOW log_lock_waits").fetchone()[0]]
+            r["gucs"] = f"{_all_split(notes)}, {'|'.join(shown)}"
+        except psycopg.Error as exc:
+            r["gucs"] = f"{exc.sqlstate} {exc.diag.message_primary}"
+        now = _cy_crashes(pgc_cluster)
+        r["crashes"] = (f"{now - before} terminated by signal" if isinstance(before, int) and isinstance(now, int)
+                        else f"unreadable:[{before}][{now}]")
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+            a.execute(f"DROP DATABASE IF EXISTS {CY_DB} WITH (FORCE)")
+
+
+def test_cycle_a_worker_victim_reaches_the_backend_as_a_warning(cy, expect):
+    expect.text(cy["worker"], CY_WORKER_VICTIM + "the deadlock names the run lock | under 6 s",
+                "a parallel flush worker chosen as the deadlock victim reaches the backend as a 40P01 WARNING "
+                "naming the run lock, and the INSERT commits its rows serially within 6 s (#2256)")
+
+
+def test_cycle_the_backend_as_victim_fails_with_40p01(cy, expect):
+    expect.text(cy["caller"], CY_CALLER_VICTIM + "the deadlock names the run lock | under 6 s",
+                "a backend waiting for its parallel flush worker, chosen as the deadlock victim, fails with 40P01 "
+                "naming the run lock within 6 s (#2256)")
+
+
+def test_cycle_the_other_session_as_victim_lets_the_insert_finish(cy, expect):
+    expect.text(cy["other"], CY_OTHER_VICTIM + "the deadlock names the run lock | under 6 s",
+                "the other session chosen as the deadlock victim fails with 40P01 naming the run lock, and the "
+                "parallel INSERT finishes in its worker within 6 s (#2256)")
+
+
+def test_cycle_the_issues_case_ends_with_one_side_giving_way(cy, expect):
+    # Every deadlock_timeout at 1 s: any of the three outcomes, well before the timeout.
+    got = cy["default"]
+    gave = (got.rsplit(" | ", 1)[-1]
+            if any(got.startswith(w) for w in (CY_WORKER_VICTIM, CY_CALLER_VICTIM, CY_OTHER_VICTIM))
+            else f"neither gave way:[{got}]")
+    expect.text(gave, "under 6 s",
+                "with every deadlock_timeout at 1 s, the ordered two-session cycle through a parallel flush worker "
+                "ends with one side giving way within 6 s, not at statement_timeout (#2256)")
+
+
+def test_cycle_the_backend_waits_for_the_second_worker_too(cy, expect):
+    got, details = cy["two"]
+    ok = (got == CY_CALLER_VICTIM + "the deadlock names the run lock | under 6 s"
+          or re.fullmatch(r"A: committed after WARNING 40P01 pgcolumnar parallel_flush worker [01] failed, "
+                          r"completing its columns serially: deadlock detected \| B: got both \| 20000 rows \| "
+                          r"the deadlock names the run lock \| under 6 s", got))
+    if ok:
+        named = any(re.search(r"waits for ShareLock on advisory lock \[[0-9]*,[0-9]*,1,110\]", d) for d in details)
+        reading = ("worker 1's run lock named" if named else "worker 1's run lock not named") + ", under 6 s"
+    else:
+        reading = f"neither gave way:[{got}]"
+    expect.text(reading, "worker 1's run lock named, under 6 s",
+                "with two parallel flush workers waiting on the cycle, the backend waits for the second worker's "
+                "run lock too, and one side gives way within 6 s (#2256)")
+
+
+def test_cycle_a_cycle_while_a_worker_connects_ends_in_40p01(cy, expect):
+    expect.text(cy["connect"], CY_OTHER_VICTIM + "the deadlock names the run lock | under 6 s",
+                "a cycle that closes while a parallel flush worker connects (another session's ACCESS EXCLUSIVE on "
+                "pg_database) ends with the other session's 40P01 naming the run lock, and the INSERT finishes in "
+                "its worker within 6 s (#2256)")
+
+
+def test_cycle_the_worker_waits_ignore_lock_timeout(cy, expect):
+    expect.text(cy["lock_timeout"], "300000 rows, every column in workers, 0 waits for a worker logged",
+                "a parallel flush under lock_timeout 1 ms, deadlock_timeout 1 ms and log_lock_waits on still "
+                "flushes every column in workers, and logs no wait for its workers (#2256)")
+
+
+def test_cycle_the_sessions_settings_read_back(cy, expect):
+    expect.text(cy["gucs"], "every column in workers, 2s|on",
+                "lock_timeout and log_lock_waits read back unchanged after a parallel flush in the same "
+                "transaction (#2256)")
+
+
+def test_cycle_no_backend_died(cy, expect):
+    expect.text(cy["crashes"], "0 terminated by signal",
+                "no backend died during the lock-cycle cases (#2256)")
+
+
+# ---- a flush worker waits no longer than the caller's lock_timeout (#2271) --------
+#
+# A worker is a session of its own. For a composite column it opens the composite's
+# table with ACCESS SHARE, and connecting reads pg_database with ACCESS SHARE. It
+# waited as long as the server's or its role's lock_timeout allowed, never the
+# inserting session's. A serial flush needs neither lock (A's type cache already holds
+# the entry), so with parallel_flush on A waited for a lock it did not need, past its
+# own lock_timeout. Each worker now takes the caller's lock_timeout before it
+# connects. After connecting, its 55P03 reaches A as a WARNING and A encodes its
+# columns itself; while connecting the worker ends with no report, and A encodes its
+# columns serially.
+#
+# B holds ACCESS EXCLUSIVE on a table and sleeps, A has loaded the type cache entry
+# first, and A then runs a parallel INSERT with one worker (max_parallel_workers 2). A
+# gets a 15 s statement_timeout and B 20 s. The time is A's INSERT alone, which starts
+# as soon as B holds the lock.
+LT_DB = "pgc_parallel_flush_lock_timeout"
+
+
+def _lt_case(db, table, a_lt, locked, hold, select):
+    """-> "A: <what A did> | <rows> rows | <time>", as the shell's lt_case."""
+    out = {}
+    notes = []
+
+    def b():
+        try:
+            with psycopg.connect(db.dsn, autocommit=True, application_name="pf_lt_b") as c:
+                c.execute("SET statement_timeout = '20s'")
+                c.execute(_cy_until("EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = 'pf_lt_a' "
+                                    "AND query LIKE 'DO%')"))
+                with c.transaction():
+                    c.execute(f"LOCK TABLE {locked} IN ACCESS EXCLUSIVE MODE")
+                    c.execute(f"SELECT pg_sleep({hold})")
+        except psycopg.Error as exc:
+            out["b"] = f"{exc.sqlstate} {exc.diag.message_primary}"
+
+    t = threading.Thread(target=b)
+    t.start()
+    ms = None
+    try:
+        with psycopg.connect(db.dsn, autocommit=True, application_name="pf_lt_a") as c:
+            c.add_notice_handler(lambda n: notes.append(_cy_note(n)))
+            c.execute("SET max_parallel_workers = 2")
+            c.execute("SELECT (row(1, 1)::cy_c).x")
+            c.execute(_cy_until(f"EXISTS (SELECT 1 FROM pg_locks WHERE relation = '{locked}'::regclass "
+                                "AND mode = 'AccessExclusiveLock' AND granted)"))
+            c.execute(f"SET lock_timeout = '{a_lt}'")
+            c.execute("SET pgcolumnar.parallel_flush = on")
+            c.execute("SET client_min_messages = debug1")
+            c.execute("SET statement_timeout = '15s'")
+            t0 = time.monotonic()
+            c.execute(f"INSERT INTO {table} SELECT {select} FROM generate_series(1, 20000) g")
+            ms = int((time.monotonic() - t0) * 1000)
+    except psycopg.Error as exc:
+        out["a"] = f"{exc.sqlstate} {exc.diag.message_primary}"
+    t.join(60)
+    print(f"-- lt_case {table}: A's INSERT took {ms} ms; B: {out.get('b', 'ok')}")
+    warnings = [n for n in notes if n[0] == "WARNING"]
+    if "a" in out:
+        a_got = out["a"]
+    elif warnings:
+        a_got = f"committed after WARNING {warnings[0][1]} {warnings[0][2]}"
+    else:
+        a_got = f"committed, {_all_split([n[2] for n in notes])}"
+    took = ("no time" if ms is None else "under 3 s" if ms < 3000 else "waited for B" if ms < 10000
+            else f"took {ms} ms")
+    return f"A: {a_got} | {db.q(f'SELECT count(*) FROM {table}')} rows | {took}"
+
+
+@pytest.fixture(scope="module")
+def lt(pgc_cluster):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+        a.execute(f"DROP DATABASE IF EXISTS {LT_DB} WITH (FORCE)")
+        a.execute(f"CREATE DATABASE {LT_DB}")
+    try:
+        d = _Db(pgc_cluster.dsn(dbname=LT_DB))
+        d.run("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+        d.run("CREATE TABLE cy_c (x int, y int)")
+        for t in ("lt_w", "lt_w0", "lt_wl"):
+            d.run(f"CREATE TABLE {t} (a int, r cy_c) USING pgcolumnar")
+        d.run("CREATE TABLE lt_wc (a int, b int) USING pgcolumnar")
+        before = _cy_crashes(pgc_cluster)
+        r = {
+            "composite": _lt_case(d, "lt_w", "1s", "cy_c", 6, "g, row(g, g)::cy_c"),
+            # the connect phase: B holds pg_database, and A's columns are ints
+            "connect": _lt_case(d, "lt_wc", "1s", "pg_database", 6, "g, g"),
+            # the controls: a longer lock_timeout lets the worker wait, and a caller's 0
+            # is no limit for the worker too, over a role's 1 s setting in the database
+            "longer": _lt_case(d, "lt_wl", "20s", "cy_c", 5, "g, row(g, g)::cy_c"),
+        }
+        d.run(f"ALTER ROLE CURRENT_USER IN DATABASE {LT_DB} SET lock_timeout = '1s'")
+        try:
+            r["zero"] = _lt_case(d, "lt_w0", "0", "cy_c", 5, "g, row(g, g)::cy_c")
+        finally:
+            d.run(f"ALTER ROLE CURRENT_USER IN DATABASE {LT_DB} RESET lock_timeout")
+        now = _cy_crashes(pgc_cluster)
+        r["crashes"] = (f"{now - before} terminated by signal" if isinstance(before, int) and isinstance(now, int)
+                        else f"unreadable:[{before}][{now}]")
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+            a.execute(f"DROP DATABASE IF EXISTS {LT_DB} WITH (FORCE)")
+
+
+def test_lock_timeout_a_worker_on_a_composites_table_gives_up(lt, expect):
+    expect.text(lt["composite"],
+                "A: committed after WARNING 55P03 pgcolumnar parallel_flush worker 0 failed, completing its columns "
+                "serially: canceling statement due to lock timeout | 20000 rows | under 3 s",
+                "a parallel flush worker waiting on a composite column's table gives up at the caller's lock_timeout, "
+                "and the INSERT commits its rows serially after a 55P03 WARNING within 3 s (#2271)")
+
+
+def test_lock_timeout_a_connecting_worker_gives_up(lt, expect):
+    expect.text(lt["connect"],
+                "A: committed, not every column in workers:[parallel_flush: 0 of 2 columns by 1 worker;] | "
+                "20000 rows | under 3 s",
+                "a parallel flush worker held up connecting (another session's ACCESS EXCLUSIVE on pg_database) gives "
+                "up at the caller's lock_timeout, and the INSERT commits its rows serially within 3 s (#2271)")
+
+
+def test_lock_timeout_a_longer_lock_timeout_lets_the_worker_wait(lt, expect):
+    expect.text(lt["longer"], "A: committed, every column in workers | 20000 rows | waited for B",
+                "a parallel flush worker waits for a composite column's table while the caller's lock_timeout (20 s) "
+                "has not run out, and encodes every column (#2271)")
+
+
+def test_lock_timeout_a_callers_zero_is_the_workers_too(lt, expect):
+    expect.text(lt["zero"], "A: committed, every column in workers | 20000 rows | waited for B",
+                "a caller's lock_timeout 0 is the parallel flush worker's too, over a role's 1 s setting in the "
+                "database: the worker waits for the composite column's table and encodes every column (#2271)")
+
+
+def test_lock_timeout_no_backend_died(lt, expect):
+    expect.text(lt["crashes"], "0 terminated by signal",
+                "no backend died during the lock_timeout cases (#2271)")

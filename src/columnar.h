@@ -309,7 +309,20 @@ extern double pgcolumnar_autovacuum_recluster_threshold;
 extern bool pgcolumnar_autovacuum_expire;
 extern void PgColumnarAutovacuumRegister(void);
 extern int	pgcolumnar_maintenance_hold_ms;	/* dev/test: hold SUEL this long in a maintenance verb */
+extern int	pgcolumnar_rewrite_lock_timeout;	/* ms a rewrite may spend taking its locks (#2074) */
 extern int	pgcolumnar_vm_set_hold_ms;	/* dev/test: pause lazy VACUUM between VM compute and set */
+extern int	pgcolumnar_flush_hold_ms;	/* dev/test: pause a flush before its row_group row */
+extern int	pgcolumnar_vm_set_release_hold_ms;	/* dev/test: pause lazy VACUUM after a set (#2268) */
+extern int	pgcolumnar_delete_flush_hold_ms;	/* dev/test: pause a delete flush holding its group locks (#2268) */
+
+/*
+ * The most bytes one row's values may take, uncompressed (#2178): 16 MiB under
+ * MaxAllocSize. columnar_write_state.c says why. pgcolumnar.row_bytes_limit_test
+ * may lower it, never raise it, so a test can reach both sides of the limit
+ * without a row of 1 GB.
+ */
+#define PGC_WRITE_ROW_BYTES_MAX	((uint64) (1024 - 16) * 1024 * 1024)
+extern int	pgcolumnar_row_bytes_limit_test;	/* dev/test: lower PGC_WRITE_ROW_BYTES_MAX */
 
 /* Phase 6 GUCs (spec 8.3) */
 extern bool pgcolumnar_enable_vectorization;	/* vectorized aggregate path */
@@ -320,6 +333,8 @@ extern int pgcolumnar_groupagg_max_groups;	/* execution-time group-count cap; ov
 extern bool pgcolumnar_enable_read_stream;	/* stream/prefetch block reads (PG17+) */
 extern bool pgcolumnar_enable_index_only_scan;	/* allow index-only scans (gap 28) */
 extern bool pgcolumnar_bulk_parallel_writer;	/* internal: parallel_copy loader skips the storage-row creation lock (#300) */
+extern Oid pgcolumnar_parallel_copy_target;	/* internal: a single-table parallel_copy loader's target, whose absent storage rows it refuses (#2161) */
+extern int pgcolumnar_parallel_copy_open_hold_ms;	/* dev/test: parallel_copy loaders after the first wait before opening the target (#2187) */
 extern bool pgcolumnar_parallel_flush;	/* dispatch the per-column stripe flush across bgworkers (#445 slice 3) */
 extern bool pgcolumnar_enable_projection_scan;	/* scan a covering projection (gap 26) */
 extern bool pgcolumnar_enable_sorted_pathkeys;	/* advertise a sorted run's order (#751) */
@@ -566,11 +581,13 @@ extern void PgColumnarIndexInsertEnd(PgColumnarIndexInsertState *st);
 extern bool PgColumnarRelationHasIndexes(Relation rel);
 
 
-/* a contiguous run of all-visible row numbers (gap 28 phase 3) */
+/* a contiguous run of all-visible row numbers (gap 28 phase 3), and the row
+ * group that holds it, whose chunk-group lock VACUUM takes to set it (#2268) */
 typedef struct PgColumnarRowRange
 {
 	uint64		firstRowNumber;
 	uint64		rowCount;
+	uint64		groupNumber;
 }			PgColumnarRowRange;
 
 /* row groups every one of whose rows is deleted as-of oldestXmin. Returns a
@@ -590,6 +607,13 @@ extern bool pgcolumnar_enable_end_truncation;
 extern void PgColumnarRequireTableOwner(Relation rel);
 extern void PgColumnarRequireTableOwnerByOid(Oid relid);
 extern void PgColumnarRequireNoRowSecurity(Oid relid);
+/* refuse when this transaction holds a lock its workers would wait on (#2183) */
+extern void PgColumnarRefuseOwnLockConflict(const char *funcname, Oid relid,
+											LOCKMODE workerlock);
+/* does this transaction hold the storage-row lock of storageId? (#2211) */
+extern bool PgColumnarStorageRowLockHeldByMe(uint64 storageId);
+/* raise an older storage row before a delete flush takes a group lock (#2184) */
+extern void PgColumnarRaiseStorageRowBeforeDelete(uint64 storageId);
 
 /*
  * Assert-only invariant: a storage's live row-group footprints and its
@@ -726,6 +750,8 @@ extern void PgColumnarDeleteProjectionRow(uint64 storageId, int projectionId);
 
 /* whether a relation uses the columnar table access method */
 extern bool PgColumnarIsColumnarRelation(Oid relid);
+extern Oid	PgColumnarAmOid(void);
+extern void PgColumnarAmOidCacheInit(void);
 
 /*
  * A snapshot suitable for reading the columnar metadata catalog during a scan
@@ -759,11 +785,14 @@ extern void PgColumnarProjectionFanoutRow(Relation rel, PgColumnarWriteState *ba
 										bool *nulls);
 extern void PgColumnarFlushWriteStateForRelation(Oid relid);
 extern void PgColumnarResetProjectionWritersForRelation(Oid relid);
+extern void PgColumnarDropProjectionsOnColumn(Relation rel, AttrNumber attnum,
+											  const char *attname);
 
 /* -------------------------------------------------------------------------
  * delete vector / delete tracking (pgcolumnar_delete_vector.c, spec 7.5, 9)
  * ------------------------------------------------------------------------- */
 extern void PgColumnarFlushDeleteVectorForRelation(Relation rel);
+extern void PgColumnarFlushDeleteVectorForRelid(Oid relid);
 
 /* -------------------------------------------------------------------------
  * reader (pgcolumnar_reader.c)
@@ -860,6 +889,8 @@ extern bool PgColumnarReadSetRuntimeRange(PgColumnarReadState *readState,
 										AttrNumber attno, Oid subtype,
 										Datum minimum, Datum maximum);
 extern void PgColumnarReadClearRuntimeRange(PgColumnarReadState *readState);
+extern void PgColumnarReadSetScanKeys(PgColumnarReadState *readState,
+									  int nkeys, ScanKey keys);
 extern uint64 PgColumnarRuntimeGroupsRemoved(PgColumnarReadState *readState);
 extern void PgColumnarReadStats(PgColumnarReadState *readState,
 							  uint64 *groupsRead, uint64 *groupsSkipped,
@@ -1098,6 +1129,42 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
 #define PGCOLUMNAR_LOCKCLASS_UNIQUE_KEY		103
 #define PGCOLUMNAR_LOCKCLASS_ROW_IDENTITY	104
 #define PGCOLUMNAR_LOCKCLASS_EXTENT			105
+/*
+ * parallel_copy loader i holds this from just before it requests its lock on
+ * the target until it has that lock, so a sibling that waits for it does so in
+ * the lock manager, where the deadlock detector can see the wait (#2187).
+ */
+#define PGCOLUMNAR_LOCKCLASS_PCOPY_OPEN		106
+/*
+ * The parallel_copy coordinator, and each loader, holds this from just after it
+ * connects, so the calling backend waits for it in the lock manager rather than
+ * on a latch, and the deadlock detector sees that wait (#2229).
+ */
+#define PGCOLUMNAR_LOCKCLASS_PCOPY_RUN		107
+/*
+ * The rewrite turnstile of one storage (#2185). recluster and compact_rewrite
+ * take it before their row-group locks and keep it to commit; a DELETE or
+ * UPDATE planned in a transaction that holds no row-group or storage-row lock
+ * yet waits a bounded time for it to come free (see
+ * PgColumnarRewriteTurnstileBeforeWrite in columnar_metadata.c). 108 is
+ * taken by #2245.
+ */
+#define PGCOLUMNAR_LOCKCLASS_REWRITE_TURNSTILE	109
+
+/*
+ * Each parallel_export_parquet worker holds this from just after it connects,
+ * so the calling backend waits for it in the lock manager rather than on a
+ * latch, and the deadlock detector sees that wait (#2245).
+ */
+#define PGCOLUMNAR_LOCKCLASS_PEXPORT_RUN	108
+
+/*
+ * Each parallel_flush worker holds this from just before it connects, so the
+ * inserting backend waits for it in the lock manager rather than on a latch,
+ * and the deadlock detector sees that wait (#2256). 109 is kept for the rewrite
+ * turnstile (#2253).
+ */
+#define PGCOLUMNAR_LOCKCLASS_PFLUSH_RUN		110
 
 /* -------------------------------------------------------------------------
  * concurrent unique-key insert serialization (pgcolumnar_unique.c, issue #5)

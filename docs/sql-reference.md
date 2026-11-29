@@ -28,7 +28,8 @@ compression codec and level, encode effort, and the declared `sort_by` key). See
 with no explicit columns. It is not auto-maintained; rows inserted after a sort
 append in insertion order, so re-run `vacuum_sorted` to re-establish it, like
 PostgreSQL `CLUSTER`. Column names must exist and cannot be virtual generated
-columns. The declared key follows `RENAME COLUMN`, but `DROP COLUMN` leaves it
+columns. The declared key follows `RENAME COLUMN`, and on a typed table
+`ALTER TYPE ... RENAME ATTRIBUTE ... CASCADE`, but `DROP COLUMN` leaves it
 as it is. If you then rename another column to the dropped name, a bare
 `vacuum_sorted` sorts on that column, with no warning. After such a drop, check
 the declared key in `pgcolumnar.options`.
@@ -38,7 +39,13 @@ only by [`pgcolumnar.expire`](#pgcolumnarexpiretablename-regclass-returns-bigint
 Declaring a retention does not delete anything on its own. `expire` runs when
 you call it, or when the maintenance daemon calls it with
 `pgcolumnar.autovacuum_expire` on. Both are needed: either one alone means no
-retention.
+retention. `ttl_column` follows `RENAME COLUMN`, and on a typed table
+`ALTER TYPE ... RENAME ATTRIBUTE ... CASCADE`. `DROP COLUMN` of the retention
+column clears both `ttl_column` and `ttl_interval`, so `expire` then refuses the
+table (55000) until you declare a new retention. A table whose retention column
+was dropped on an older build still names the dropped column; `expire` refuses
+it with 42703. Declare a new retention on such a table before you give the
+dropped name to another column, or `expire` cuts on that column.
 
 `ttl_interval` must be a positive interval. Zero and negative intervals raise
 `22023`. A negative interval would put the cutoff in the future, so `expire`
@@ -81,6 +88,17 @@ Returns the internal storage identifier of a columnar table. Used to join the
 instead.
 
 ## Maintenance
+
+`vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`,
+`recluster_hilbert` and `compact_rewrite` rewrite row groups. Each reads the
+newest committed rows, and the calling transaction then sees the copies as its
+own. At `REPEATABLE READ` and `SERIALIZABLE`, each one checks first that the
+groups it rewrites are as the transaction's snapshot sees them. Another session
+may have inserted, deleted or rewritten rows in them since. Then the call fails
+with SQLSTATE `40001`, `serialization_failure`, and the message
+`could not rewrite table "t": rows changed after this transaction's snapshot`.
+Retry the transaction, or run the verb at `READ COMMITTED` (#2167). See
+[limitations](limitations.md).
 
 ### pgcolumnar.vacuum(tablename regclass, stripe_count int DEFAULT 0)
 
@@ -561,6 +579,17 @@ than the base table, the planner scans the projection instead. See
 Declares a projection on `rel` named `name`, storing `columns`, sorted on
 `sort_key`. When you add the projection, pgColumnar fills it with the rows that exist.
 
+It takes a SHARE lock on `rel` and holds it until the transaction ends, as
+`CREATE INDEX` does (#2215). Writes from other sessions wait for that
+transaction, and it waits for theirs, so every row reaches the projection. Reads
+do not wait. `pgcolumnar.parallel_copy` into `rel` later in the same transaction
+is refused with `55000`, because its workers could not see the uncommitted
+projection. Load with `COPY` in that transaction, or commit first.
+
+Like `CREATE INDEX`, two transactions that each add a projection and then write
+to the other's table can deadlock. PostgreSQL detects the deadlock and rolls one
+of them back.
+
 ```sql
 SELECT pgcolumnar.add_projection(
     'events', 'events_by_customer',
@@ -573,9 +602,23 @@ SELECT pgcolumnar.add_projection(
 Drops a projection and frees its storage. It also removes the declaration, so a
 later rebuild does not create the projection again.
 
+It takes a SHARE ROW EXCLUSIVE lock on `rel` and holds it until the transaction
+ends (#2215). Writes from other sessions wait for that transaction, so none of
+them writes into the storage being freed. Reads do not wait. As after
+`add_projection`, `pgcolumnar.parallel_copy` into `rel` later in the same
+transaction is refused with `55000`.
+
 ```sql
 SELECT pgcolumnar.drop_projection('events', 'events_by_customer');
 ```
+
+A column a projection stores cannot be dropped with `ALTER TABLE ... DROP
+COLUMN`, with or without `CASCADE`. It is refused with `2BP01`; drop the
+projection first. A column dropped by a cascade from another object takes the
+projection with it, declaration and storage, with a NOTICE `drop cascades to
+projection "<name>" on table "<table>"` (#2240). That covers `ALTER TYPE ... DROP
+ATTRIBUTE ... CASCADE` on a typed table and `DROP DOMAIN ... CASCADE`. Neither
+runs without `CASCADE`.
 
 ### pgcolumnar.rebuild_projections(rel regclass DEFAULT NULL)
 
@@ -991,6 +1034,15 @@ reads into `bytea`. A `Binary` column reads into `text`, `varchar`, `json`,
 does not read into a `numeric(p,s)` with `p` up to 38. A `LargeUtf8`,
 `LargeBinary` or `Null` column is refused for every target.
 
+The reader checks a field's type against the target column even when the
+field has no type table (#2186). Such a field is refused with `42804` if the
+column cannot hold its type. It is refused as a damaged file, with `XX001`, if
+its type has parameters in the Arrow schema. Those types are integer, float,
+decimal, date, time, timestamp, duration, fixed-size binary and map. A string,
+binary, boolean, list or struct field with no type table still imports. A list,
+map or struct field with no child fields is refused with `XX001` too. pyarrow
+does not write such files.
+
 A `Decimal` column reads only into a `numeric(p,s)` with `p` up to 38. It is
 refused with `42804` for a `numeric` declared without a precision or with one
 above 38. Declare the target as `numeric(p,s)` with `p` up to 38, or cast the
@@ -1040,6 +1092,17 @@ as one atomic operation. Returns the number of rows loaded. The caller needs
 membership in the `pg_read_server_files` role, which superusers hold, and INSERT
 on the target. The file uses COPY text format. Each worker runs core `COPY` over
 a byte range of the file, so parse and write behavior match `COPY FROM` exactly.
+Every worker holds its range to the newline style (LF, CRLF or CR) of the file's
+first line, as `COPY FROM` does. A file that changes style is refused with
+`22P04` wherever the split falls. So is a `\.\r\n` end-of-data line in a file
+with LF line ends (#2189).
+The workers read the file in the calling session's `client_encoding`, as that
+session's `COPY FROM` would, not in their own (the database's or the role's
+default). In SJIS, BIG5, GBK, GB18030, UHC, JOHAB and SHIFT_JIS_2004, the second
+byte of a character can be `0x5C`. There the split steps over whole characters,
+so such a byte is not read as a backslash. In a `SQL_ASCII` database, which
+`COPY FROM` does not convert to, every `0x5C` is a backslash, as in `COPY FROM`
+(#2188).
 `filename` is a local file. An object-storage URL is refused with `0A000`; see
 [Object storage](#object-storage). The function checks INSERT on `target` first,
 so a caller without INSERT gets `42501` for a URL too.
@@ -1052,7 +1115,14 @@ The target may be one of two kinds:
   function refuses more than one worker with `0A000`. Load such a table with
   `workers => 1` or with `COPY`. Each worker keeps its key locks in its prepared
   transaction until every worker has finished. So two workers would wait on each
-  other, and the load would hang or fail with a deadlock error.
+  other, and the load would hang or fail with a deadlock error. A heap table
+  gets `42809` before the refusal, even with a primary key (#2209).
+  The function also refuses more than one worker when the table has an enabled
+  trigger on INSERT, of any timing or level. Each worker runs the trigger in its
+  own prepared transaction, so writes the trigger makes could wait on another
+  worker in the same way. A foreign key's internal triggers do not count.
+  Both refusals come before the function opens the file, so a missing file gets
+  `0A000`, not `58P01` (#2209, #2252).
 - A RANGE-partitioned table whose partitions are columnar. Each worker loads a
   distinct set of partitions. The file must be sorted ascending by the partition
   key. The key column may sit anywhere in the row, and its type must be numeric
@@ -1153,6 +1223,21 @@ The target may be one of two kinds:
 - A partitioned table whose partitions are columnar. Each worker takes a distinct
   set of partitions and writes one file per partition.
 
+The dispatcher takes ACCESS SHARE on the table and on every leaf partition. It
+does so before any worker starts, and holds the lock to the end of the
+transaction. Each worker takes ACCESS SHARE again in its own transaction. The
+caller waits for its workers in the lock manager (#2245). Each worker holds an
+advisory lock of class 108 while it runs, and these show in `pg_locks`. Another
+session's ACCESS EXCLUSIVE request can queue behind the caller's lock, for
+example from `LOCK TABLE`, `TRUNCATE` or `ALTER TABLE`. The workers then queue
+behind that request. The deadlock detector moves them ahead of it after
+`deadlock_timeout`, and the export goes on. Before, the export waited until
+`statement_timeout`. The caller's waits on its workers are not limited by
+`lock_timeout`, and `log_lock_waits` does not report them. Its wait for the
+table itself is, as before. A worker's error reaches the caller with its
+SQLSTATE, detail and hint. So a worker that the deadlock detector picks as the
+victim gives the caller `40P01`.
+
 The export is read-only and consistent. The dispatcher exports one snapshot and
 every worker imports it. The files together are the committed image of the table
 at call time. This holds even when the call runs inside a transaction with
@@ -1202,9 +1287,17 @@ with an underscore.
 
 When `workers` is omitted the function derives a value from the target.
 
+Each worker takes one background worker slot, and there is no coordinator. Set
+`max_worker_processes` to at least the worker count plus the slots the server's
+own background workers hold. On PostgreSQL 15 to 19 with pgcolumnar preloaded,
+the server's own workers hold two slots. So the default of 8 fits six workers
+while no parallel query runs. A parallel query's workers take slots too. A call
+that cannot get a slot fails with SQLSTATE 53000, "could not register pgcolumnar
+parallel_export worker".
+
 ```sql
--- single columnar table, split across 8 workers
-SELECT pgcolumnar.parallel_export_parquet('events', '/data/events_out', 8);
+-- single columnar table, split across 4 workers
+SELECT pgcolumnar.parallel_export_parquet('events', '/data/events_out', 4);
 -- read the whole directory back as one relation
 SELECT count(*) FROM pgcolumnar.read_parquet('/data/events_out')
   AS t(id bigint, ts timestamptz, val double precision);
@@ -1320,7 +1413,14 @@ table's column definitions. Projection pushdown selects the declared columns
 that the reader decodes. This is a separate question from the number of columns
 that you must declare. Use
 `parquet_schema` to generate the full list: declare one column for each row it
-reports. A composite column covers all the leaves of its struct.
+reports. A composite column covers all the leaves of its struct. It stands for
+the deepest struct that holds all the leaves it binds. It is NULL only when that
+struct, or a struct around it, is NULL. For example, a composite `(b int, c int)`
+over `s struct<inner struct<b, c>>` stands for `inner`, so it is NULL when
+`inner` is NULL. A composite column whose leaves sit in no one struct is an
+error. Two top-level columns are an example, and so is one top-level column under
+a one-field composite. Nothing in the file says when that composite is NULL
+(#2079).
 
 A string cell read into a `text` or `varchar` column must be valid in the
 server encoding (#1821). A cell with an invalid byte sequence or an embedded

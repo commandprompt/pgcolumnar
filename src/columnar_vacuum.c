@@ -42,7 +42,9 @@
 #include "pgstat.h"
 #include "storage/latch.h"
 #include "storage/lmgr.h"
+#include "storage/lock.h"
 #include "storage/lockdefs.h"
+#include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/smgr.h"
 #include "utils/acl.h"
@@ -177,6 +179,72 @@ PgColumnarRequireNoRowSecurity(Oid relid)
 }
 
 /*
+ * PgColumnarRefuseOwnLockConflict
+ *		Refuse, before any background worker starts, when this transaction already
+ *		holds a lock on relid that conflicts with the lock the workers will take
+ *		on it (#2183).
+ *
+ * parallel_export_parquet's workers open the table, or each leaf, with ACCESS
+ * SHARE, and parallel_copy's coordinator and loaders open the target, and the
+ * partitions they route to, with ROW EXCLUSIVE. Each worker runs in its own
+ * transaction, outside this backend's lock group, and this backend waits for
+ * them on a latch. So after LOCK TABLE or TRUNCATE in the caller's transaction a
+ * worker's lock request waited on the caller's own lock, the deadlock detector
+ * never saw the cycle, and the statement waited until statement_timeout.
+ *
+ * parallel_flush got around the same wait by not opening the table in its
+ * workers at all (#2072). These workers scan or load the table itself, so that
+ * is not open to them. Nor is letting them past the lock: each runs in its own
+ * transaction and cannot see what the caller did under it (after TRUNCATE, an
+ * uncommitted new relfilenode). So the call is refused, naming the lock and the
+ * relation.
+ *
+ * Only the modes that conflict with workerlock are refused, read from the lock
+ * method's own conflict table: export (ACCESS SHARE) is refused for ACCESS
+ * EXCLUSIVE only, and still runs under SHARE; parallel_copy (ROW EXCLUSIVE) is
+ * refused for SHARE and stronger, but not for SHARE UPDATE EXCLUSIVE, which is
+ * stronger by number and does not conflict. Locks on other relations, and the
+ * caller's own ACCESS SHARE from opening the table, conflict with nothing here.
+ */
+void
+PgColumnarRefuseOwnLockConflict(const char *funcname, Oid relid, LOCKMODE workerlock)
+{
+	LOCKMODE	held;
+	const char *hint;
+
+	for (held = MaxLockMode; held > NoLock; held--)
+	{
+		if (!DoLockModesConflict(held, workerlock) ||
+			!CheckRelationOidLockedByMe(relid, held, false))
+			continue;
+
+		/*
+		 * pgcolumnar.add_projection and drop_projection hold SHARE and SHARE ROW
+		 * EXCLUSIVE to transaction end (#2215), so they are a cause too, but only
+		 * for workers whose lock conflicts with them: parallel_copy's, not
+		 * export's.
+		 */
+		hint = DoLockModesConflict(ShareLock, workerlock)
+			? "Run it in a transaction that does not hold that lock, for example "
+			  "before the LOCK TABLE, TRUNCATE, pgcolumnar.add_projection or "
+			  "pgcolumnar.drop_projection, or after COMMIT."
+			: "Run it in a transaction that does not hold that lock, for example "
+			  "before the LOCK TABLE or TRUNCATE, or after COMMIT.";
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("%s cannot run while this transaction holds %s on \"%s\"",
+						funcname, GetLockmodeName(DEFAULT_LOCKMETHOD, held),
+						get_rel_name(relid)),
+				 errdetail("Its background workers take %s on \"%s\" in their own "
+						   "transactions, so they would wait for this transaction "
+						   "to end.",
+						   GetLockmodeName(DEFAULT_LOCKMETHOD, workerlock),
+						   get_rel_name(relid)),
+				 errhint("%s", hint)));
+	}
+}
+
+/*
  * PgColumnarRequireTableOwner
  *		Error unless the current user owns the relation (superusers pass). Every
  *		maintenance and projection-DDL function gates on this: they rewrite data,
@@ -307,6 +375,120 @@ retired_group_cmp(const void *a, const void *b)
 	return (x < y) ? -1 : (x > y) ? 1 : 0;
 }
 
+/* the deleted-row count of one group, as `snapshot` sees its delete vectors */
+static int64
+group_deleted_count(uint64 storageId, uint64 groupNumber, Snapshot snapshot)
+{
+	List	   *rmList = PgColumnarReadDeleteVectorList(storageId, groupNumber, snapshot);
+	ListCell   *lc;
+	int64		deleted = 0;
+
+	foreach(lc, rmList)
+		deleted += ((DeleteVectorMetadata *) lfirst(lc))->deletedCount;
+	list_free_deep(rmList);
+	return deleted;
+}
+
+/* is groupNumber in `rgList` (as PgColumnarReadRowGroupList returns it)? */
+static bool
+group_listed(List *rgList, uint64 groupNumber)
+{
+	ListCell   *lc;
+
+	foreach(lc, rgList)
+		if (((NativeRowGroupMetadata *) lfirst(lc))->groupNumber == groupNumber)
+			return true;
+	return false;
+}
+
+/*
+ * refuse_rewrite_past_snapshot (#2167)
+ *		Stop a rewrite that would show this transaction rows its snapshot must
+ *		not see, or hide rows it must see.
+ *
+ * Every rewrite reads the newest committed rows (readSnap, taken after its
+ * locks), because a row it skipped would be lost when it retires the old
+ * groups. It writes them into groups this transaction owns, and a transaction
+ * sees its own rows whatever its snapshot. At READ COMMITTED that is
+ * harmless: the next statement takes a newer snapshot anyway. At REPEATABLE
+ * READ and SERIALIZABLE the transaction keeps its first snapshot, so a row
+ * another session inserted after it became visible, and a row another session
+ * deleted after it vanished. Heap's CLUSTER keeps each row's xmin and xmax, so
+ * the transaction sees neither change. A row group has one xmin for all its
+ * rows, so a rewrite cannot do the same.
+ *
+ * So, at those levels, compare what the two snapshots see of the groups the
+ * rewrite reads and retires: `groups` (nGroups of them), or the whole table
+ * when groups is NULL. Each listed group must be visible to the transaction's
+ * snapshot (the caller listed it under a newer one), with the same number of
+ * deleted rows under both. A group's deletions only grow, so equal counts mean
+ * the same rows. For the whole table, the two must list the same groups. When
+ * they agree, the rewrite writes exactly the rows the transaction saw. When
+ * they do not, raise a serialization failure: a retry takes a new snapshot.
+ *
+ * Both sides are read through PgColumnarCatalogSnapshot, as the rewrite's own
+ * reader is, so this transaction's own groups and deletions count alike.
+ */
+static void
+refuse_rewrite_past_snapshot(Relation rel, uint64 storageId, Snapshot readSnap,
+							 const uint64 *groups, int nGroups)
+{
+	Snapshot	xactSnap;
+	Snapshot	xs;
+	Snapshot	rs;
+	List	   *xList;
+	bool		differs = false;
+	int			i;
+
+	if (!IsolationUsesXactSnapshot())
+		return;
+
+	xactSnap = RegisterSnapshot(GetTransactionSnapshot());
+	xs = PgColumnarCatalogSnapshot(xactSnap);
+	rs = PgColumnarCatalogSnapshot(readSnap);
+	xList = PgColumnarReadRowGroupList(storageId, xs);
+
+	if (groups == NULL)
+	{
+		List	   *rList = PgColumnarReadRowGroupList(storageId, rs);
+		ListCell   *lx;
+		ListCell   *lr;
+
+		if (list_length(xList) != list_length(rList))
+			differs = true;
+		else
+			forboth(lx, xList, lr, rList)
+			{
+				uint64		g = ((NativeRowGroupMetadata *) lfirst(lr))->groupNumber;
+
+				if (((NativeRowGroupMetadata *) lfirst(lx))->groupNumber != g ||
+					group_deleted_count(storageId, g, xs) !=
+					group_deleted_count(storageId, g, rs))
+				{
+					differs = true;
+					break;
+				}
+			}
+	}
+	else
+	{
+		for (i = 0; i < nGroups && !differs; i++)
+			differs = !group_listed(xList, groups[i]) ||
+				group_deleted_count(storageId, groups[i], xs) !=
+				group_deleted_count(storageId, groups[i], rs);
+	}
+
+	UnregisterSnapshot(xactSnap);
+
+	if (differs)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("could not rewrite table \"%s\": rows changed after this transaction's snapshot",
+						RelationGetRelationName(rel)),
+				 errdetail("A rewrite copies the newest committed rows into this transaction, which would then see rows its snapshot does not, or stop seeing rows it does."),
+				 errhint("Retry the transaction, or run the rewrite at READ COMMITTED.")));
+}
+
 /* -------------------------------------------------------------------------
  * Online rewrite of partially-deleted row groups (Phase F3b)
  *
@@ -319,6 +501,167 @@ retired_group_cmp(const void *a, const void *b)
  * rewrite of its group is aborted with a serialization failure by the
  * conflict check in PgColumnarUpsertDeleteVector.
  * ------------------------------------------------------------------------- */
+
+/* the error a rewrite stops with when rewrite_lock_timeout runs out (#2074) */
+static void
+rewrite_lock_timeout_error(Relation rel)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+			 errmsg("could not lock the row groups of table \"%s\" for a rewrite within pgcolumnar.rewrite_lock_timeout (%d ms)",
+					RelationGetRelationName(rel), pgcolumnar_rewrite_lock_timeout),
+			 errdetail("Concurrent writers kept a row group or the table's storage row locked at every try."),
+			 errhint("Run it again when fewer writers are active, or raise pgcolumnar.rewrite_lock_timeout. The table is unchanged.")));
+}
+
+/*
+ * Wait for one rewrite lock (class 101 for `group`, or class 102 when
+ * storageRow), holding no other, and give it back at once when giveBack.
+ * With a deadline, lock_timeout is lowered to the time left for this wait,
+ * and its expiry past the deadline becomes rewrite_lock_timeout_error.
+ */
+static void
+wait_rewrite_lock(Relation rel, uint64 storageId, bool storageRow, uint64 group,
+				  TimestampTz deadline, bool giveBack)
+{
+	int			savedLockTimeout = LockTimeout;
+	MemoryContext cxt = CurrentMemoryContext;
+
+	if (deadline != 0)
+	{
+		long		left = TimestampDifferenceMilliseconds(GetCurrentTimestamp(), deadline);
+
+		if (left <= 0)
+			rewrite_lock_timeout_error(rel);
+		if (LockTimeout == 0 || left < LockTimeout)
+			LockTimeout = (int) left;
+	}
+	PG_TRY();
+	{
+		if (storageRow)
+			PgColumnarLockStorageRow(storageId);
+		else
+			PgColumnarLockChunkGroup(storageId, group);
+	}
+	PG_CATCH();
+	{
+		LockTimeout = savedLockTimeout;
+		if (deadline != 0 && geterrcode() == ERRCODE_LOCK_NOT_AVAILABLE &&
+			GetCurrentTimestamp() >= deadline)
+		{
+			MemoryContextSwitchTo(cxt);
+			FlushErrorState();
+			rewrite_lock_timeout_error(rel);
+		}
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	LockTimeout = savedLockTimeout;
+	if (giveBack)
+	{
+		if (storageRow)
+			PgColumnarUnlockStorageRow(storageId);
+		else
+			PgColumnarUnlockChunkGroup(storageId, group);
+	}
+}
+
+/*
+ * lock_rewrite_groups
+ *		Take the storage-row lock (class 102) and the chunk-group lock (class 101)
+ *		of each of `groups`, held to commit, without ever waiting for one class
+ *		while holding the other (#2074).
+ *
+ * A writer holds both classes to commit and can take them in either order. An
+ * UPDATE flushes its new row (102) and then its delete vector (101). A DELETE
+ * whose marks a later scan flushes takes 101, and an INSERT flushed at its
+ * COMMIT then takes 102. A rewrite that waits for either class while holding
+ * the other therefore closes a cycle with one of the two, and the deadlock
+ * detector aborts a side. Taking 101 first deadlocked with the UPDATE; taking
+ * 102 first deadlocked with the DELETE.
+ *
+ * So the rewrite waits for 102 holding no group lock, then tries the group
+ * locks without waiting. When one is busy it gives back everything it took in
+ * this round, waits for that group's lock alone, gives it back, and starts
+ * over. Each wait holds neither class, so no cycle can pass through the
+ * rewrite. Nothing has been written yet, so giving the locks back is safe.
+ *
+ * One exception remains: a lock this transaction held before the call (its
+ * own earlier write to the table, in the same transaction as the rewrite)
+ * stays held through the wait, since an unlock undoes only this call's
+ * acquisition. The maintenance daemon avoids this case: it runs each verb in a
+ * transaction of its own (#2194; see av_maintain_one).
+ *
+ * Writers do not queue behind the rewrite in the lock manager, since it never
+ * waits there while it holds a lock they need. So that a steady stream of them
+ * cannot keep some group busy at every try, the rewrite takes its storage's
+ * turnstile first and keeps it to commit; a DELETE or UPDATE planned in a
+ * transaction that holds no lock yet waits a bounded time for it (#2185; see
+ * PgColumnarRewriteTurnstileBeforeWrite in columnar_metadata.c). The writers
+ * already in flight finish, and the rewrite gets every lock. The writers that
+ * waited then read the rewritten groups, so their deletes are not lost to it.
+ *
+ * The waiting has a bound, pgcolumnar.rewrite_lock_timeout. When the time runs
+ * out, behind a writer that stays open, the rewrite stops with SQLSTATE 55P03
+ * and has changed nothing; the maintenance daemon logs a skip and moves on.
+ * Each wait runs with lock_timeout lowered to the time left, so a writer that
+ * stays open cannot hold the rewrite past the limit either.
+ *
+ * Groups are tried in the order given; callers pass them ascending.
+ */
+static void
+lock_rewrite_groups(Relation rel, uint64 storageId, const uint64 *groups, int nGroups)
+{
+	TimestampTz deadline = 0;
+
+	if (pgcolumnar_rewrite_lock_timeout > 0)
+		deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
+											   pgcolumnar_rewrite_lock_timeout);
+	/* held to commit; writers hold it only for an instant, and another rewrite is excluded by SUEL */
+	PgColumnarLockRewriteTurnstile(storageId);
+	for (;;)
+	{
+		int			i;
+		uint64		busy;
+
+		CHECK_FOR_INTERRUPTS();
+
+		/*
+		 * This transaction wrote to the table, so it holds the storage-row lock
+		 * in ShareLock, as every other open writer does (#2184). Waiting for
+		 * ExclusiveLock here, holding that and the relation's
+		 * ShareUpdateExclusiveLock, deadlocks with another such transaction that
+		 * runs a rewrite too: each waits for the other's ShareLock, and the other
+		 * for its relation lock. So it does not wait. While another writer is
+		 * open, it refuses; it has changed nothing.
+		 */
+		if (PgColumnarStorageRowShareHeldByMe(storageId))
+		{
+			if (!PgColumnarConditionalLockStorageRow(storageId))
+				ereport(ERROR,
+						(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+						 errmsg("cannot rewrite table \"%s\" while another open transaction has written to it",
+								RelationGetRelationName(rel)),
+						 errdetail("This transaction has written to the table too, and a rewrite that waited for the other writer could deadlock with it."),
+						 errhint("Commit this transaction's writes, then run the rewrite in a transaction of its own. The table is unchanged.")));
+		}
+		else
+			wait_rewrite_lock(rel, storageId, true, 0, deadline, false);
+		for (i = 0; i < nGroups; i++)
+			if (!PgColumnarConditionalLockChunkGroup(storageId, groups[i]))
+				break;
+		if (i == nGroups)
+			return;
+
+		busy = groups[i];
+		while (--i >= 0)
+			PgColumnarUnlockChunkGroup(storageId, groups[i]);
+		PgColumnarUnlockStorageRow(storageId);
+
+		/* wait for the writer that holds it to finish, holding neither class */
+		wait_rewrite_lock(rel, storageId, false, busy, deadline, true);
+	}
+}
 
 /* the relation's ready indexes, opened once for a rewrite pass */
 /*
@@ -340,8 +683,11 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	uint64		oldRn;
 	int64		moved = 0;
 
-	/* serialize with concurrent deleters to this group (see PgColumnarUpsertDeleteVector) */
-	PgColumnarLockChunkGroup(storageId, groupNumber);
+	/*
+	 * The caller already holds this group's chunk-group lock, which serializes
+	 * with concurrent deleters to it (see PgColumnarUpsertDeleteVector), and the
+	 * storage-row lock: lock_rewrite_groups took both (#2074).
+	 */
 
 	/* Read the group's live set under a snapshot taken after the lock, so every
 	 * delete committed before the lock is reflected. Register it (not just push
@@ -351,6 +697,7 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	 * provide. */
 	snap = RegisterSnapshot(GetLatestSnapshot());
 	PushActiveSnapshot(snap);
+	refuse_rewrite_past_snapshot(rel, storageId, snap, &groupNumber, 1);
 
 	ws = PgColumnarGetWriteState(rel);
 
@@ -480,13 +827,25 @@ pgcolumnar_rewrite_partial_groups(Relation rel, double minDeletedFraction,
 	if (cands == NIL)
 		return 0;
 
+	if (maxGroups > 0 && list_length(cands) > maxGroups)
+		cands = list_truncate(cands, maxGroups);
+
+	/* every group's lock before the first write (#2074; see lock_rewrite_groups) */
+	{
+		uint64	   *groups = palloc(sizeof(uint64) * list_length(cands));
+		int			n = 0;
+
+		foreach(lc, cands)
+			groups[n++] = ((RewriteCandidate *) lfirst(lc))->groupNumber;
+		lock_rewrite_groups(rel, storageId, groups, n);
+		pfree(groups);
+	}
+
 	ris = PgColumnarIndexInsertBegin(rel, false);
 	foreach(lc, cands)
 	{
 		RewriteCandidate *c = (RewriteCandidate *) lfirst(lc);
 
-		if (maxGroups > 0 && rewritten >= maxGroups)
-			break;
 		rewrite_one_group(rel, ris, storageId, c->groupNumber,
 						  c->firstRow, c->rowCount);
 		rewritten++;
@@ -739,14 +1098,29 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	 */
 	pgcolumnar_maintenance_hold();
 
-	for (i = 0; i < nGroups; i++)
-		PgColumnarLockChunkGroup(storageId, oldGroups[i].groupNumber);
+	/* the storage-row lock and every group's lock, held to commit (#2074; see lock_rewrite_groups) */
+	{
+		uint64	   *groups = palloc(sizeof(uint64) * nGroups);
+
+		for (i = 0; i < nGroups; i++)
+			groups[i] = oldGroups[i].groupNumber;
+		lock_rewrite_groups(rel, storageId, groups, nGroups);
+		pfree(groups);
+	}
 
 	/* read all live rows into a Morton-keyed tuplesort (as in eager cluster).
 	 * Register the snapshot (not just push active) so the catalog snapshot copies
 	 * the reader derives satisfy PG18's heap-visibility assertion. */
 	snap = RegisterSnapshot(GetLatestSnapshot());
 	PushActiveSnapshot(snap);
+	{
+		uint64	   *groups = palloc(sizeof(uint64) * nGroups);
+
+		for (i = 0; i < nGroups; i++)
+			groups[i] = oldGroups[i].groupNumber;
+		refuse_rewrite_past_snapshot(rel, storageId, snap, groups, nGroups);
+		pfree(groups);
+	}
 
 	augdesc = CreateTemplateTupleDesc(natts + 1);
 	for (i = 1; i <= natts; i++)
@@ -1605,6 +1979,7 @@ pgcolumnar_compact_relation(Relation rel, int nsortkeys, AttrNumber *sortAtts)
 	 */
 	snapshot = RegisterSnapshot(GetLatestSnapshot());
 	PushActiveSnapshot(snapshot);
+	refuse_rewrite_past_snapshot(rel, oldStorageId, snapshot, NULL, 0);
 
 	/*
 	 * Read every live row (the reader skips row-mask-deleted rows) and
@@ -1826,6 +2201,7 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 	 * reasoning as pgcolumnar_compact_relation. */
 	snapshot = RegisterSnapshot(GetLatestSnapshot());
 	PushActiveSnapshot(snapshot);
+	refuse_rewrite_past_snapshot(rel, oldStorageId, snapshot, NULL, 0);
 
 	/* augmented descriptor: the table's columns plus a trailing bytea curve key */
 	augdesc = CreateTemplateTupleDesc(natts + 1);

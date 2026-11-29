@@ -97,7 +97,8 @@ produce a NULL where a value exists, unless the native format version also
 changes with it.
 
 **Do not downgrade the extension below the version that wrote a table.** After
-1.0-alpha5 writes to a table, 1.0-alpha4 refuses that table on every path. It
+1.0-alpha5 writes to a table, 1.0-alpha4 refuses that table on every path. A
+write includes a `DELETE` alone (#2184): a delete raises the stamp too. It
 reports an error rather than a wrong answer. Upgrading is safe and needs no
 conversion. A newer build reads every descriptor version it has ever written.
 Both guards are pinned by `test/native_format.sh`.
@@ -308,12 +309,46 @@ these constraints.
   constraint of any index type, such as gist. So do invalid unique indexes, such
   as the one a failed `CREATE UNIQUE INDEX CONCURRENTLY` leaves behind: such an
   index still checks every insert. A caller without INSERT on the table gets
-  `42501` first, and a URL gets the refusal for remote files first. A
+  `42501` first, and a URL gets the refusal for remote files first. A heap
+  table with a primary key gets `42809` first, because the function loads no
+  heap table with any worker count (#2209). The refusal comes before the
+  function opens the file, so a missing file gets `0A000`, not `58P01`. A
   partitioned target with such an index is not limited: each worker loads its
   own partitions.
+- A single columnar table with a trigger on INSERT loads with one worker only.
+  The function refuses more workers with `0A000`. This covers BEFORE and AFTER
+  triggers, and row and statement triggers. Each worker runs the trigger in its
+  own prepared transaction. When the trigger writes to another table, the
+  workers can wait on each other until the load is cancelled, or fail with a
+  deadlock error. A disabled trigger does not count, and neither do the internal
+  triggers of a foreign key. A trigger on UPDATE or DELETE only does not count
+  either, nor does an `ENABLE REPLICA` trigger, which does not fire under the
+  default `session_replication_role`. One worker still runs the trigger for every
+  row. Like the unique-index refusal, this one comes before the function opens
+  the file, so a missing file gets `0A000`, not `58P01` (#2252).
+- The function does not look inside CHECK constraints or column defaults. Some
+  of them call a VOLATILE function that writes to another table. Then the workers
+  can wait on each other the same way, until `statement_timeout` or a deadlock
+  error. Load such a table with `workers => 1`.
+- A `CREATE INDEX` that starts while the workers open the table waits until the
+  load ends. It used to be able to hang the load.
 - For a partitioned target the file must be sorted ascending by the partition
   key. The key type must be numeric or a date/time type. The function reports an
   error for a text key and for an unsorted file.
+- Into a partitioned target, a row that `COPY` refuses before it reads a value
+  gets `COPY`'s SQLSTATE and message, behind `pgcolumnar.parallel_copy worker N
+  failed:` (#2222). Such a row has bytes that are not valid in the caller's
+  `client_encoding`, or a raw NUL. Or it has a `\.` that `COPY` refuses, or the
+  wrong number of fields. Two kinds still get the error of reading the key,
+  when the key is not valid. On PostgreSQL 15 to 17, one is a `\.` followed by
+  the line end the rest of the file does not use. The other is a character
+  with no equivalent in the database encoding (`22P05` from `COPY`).
+  On PostgreSQL 15 to 17, a key followed by `\.` and a line end is read as
+  `COPY` reads it. The `\.` ends the line, so `1200\.` is the key 1200 (#2260).
+  With the line end the rest of the file does not use, such a row gets `COPY`'s
+  `22P04`.
+  A file that also has a row out of order is refused for its order (`22000`).
+  The order is checked before any worker starts.
 - The caller needs membership in the `pg_read_server_files` role and INSERT on
   the target. The file is read on the server host.
 - Set `max_prepared_transactions` to at least the worker count. The load
@@ -336,6 +371,69 @@ these constraints.
   final commit step can leave some ranges committed and some prepared. This is
   the ordinary two-phase-commit in-doubt case. A DBA resolves it from
   `pg_prepared_xacts`.
+- The calling transaction must not hold SHARE, SHARE ROW EXCLUSIVE, EXCLUSIVE
+  or ACCESS EXCLUSIVE on the target or on one of its partitions. The function
+  refuses such a call with `55000` (#2183). `LOCK TABLE` and `TRUNCATE` take such
+  locks. So do `pgcolumnar.add_projection` and `pgcolumnar.drop_projection`, and
+  `pgcolumnar.rebuild_projections` when it materializes a projection (#2215). The
+  workers take ROW EXCLUSIVE in their own transactions, so they would wait for
+  the caller until the statement timed out. They also could not see a projection
+  the caller added or dropped.
+  `parallel_export_parquet` has the same rule for ACCESS EXCLUSIVE on the table
+  or on one of its leaf partitions.
+- The check covers the target, its partitions, and its inheritance children. A
+  lock on an inheritance child that is not a partition is refused too, although
+  the workers never lock that child.
+- The check covers no other table. When the calling
+  transaction locks another table the loaders need, the load fails with
+  `deadlock_detected` (40P01) after `deadlock_timeout` (#2216). One example is a
+  table the target references through a foreign key, or a referenced row the
+  caller holds `FOR UPDATE`. Others are a table a trigger on the target writes
+  to, and a sequence a trigger calls `nextval` on after `ALTER SEQUENCE ...
+  RESTART`. With 2 or more workers, a table with an INSERT trigger is refused
+  first (#2187). So the trigger cases reach this only with 1 worker.
+  The error's DETAIL is PostgreSQL's deadlock report. It names the lock the
+  loader waits for and the relation it is on, for example
+  `waits for RowShareLock on relation 16661`, whichever side the deadlock
+  detector picked. For a columnar table a trigger writes, the lock is the
+  table's storage-row lock (`advisory lock [db,hi,lo,102]`).
+  The caller keeps its lock until its transaction ends, so a retry after
+  `ROLLBACK TO SAVEPOINT` fails the same way. Run `parallel_copy` before taking
+  such locks, or after `COMMIT` or `ROLLBACK`.
+  This error is the intended answer, not a refusal up front. The relations a
+  trigger touches, the sequences it calls and the rows a foreign key check
+  locks are not known before the load. PostgreSQL treats an `INSERT` the same
+  way when its foreign key check or trigger needs another transaction's lock.
+  It waits, and the deadlock detector ends a cycle with 40P01. Core refuses up
+  front only for the statement's own table (`55006`, "is being used by active
+  queries in this session"). The `55000` refusals above do the same for the
+  target.
+- The caller takes ROW EXCLUSIVE on the target and on each of its partitions
+  before any worker starts (#2229). It holds that lock to the end of its
+  transaction, as an `INSERT` would. It waits there for another session's conflicting
+  lock, such as one `CREATE INDEX` or `LOCK TABLE ... IN SHARE MODE` holds, and
+  `lock_timeout` applies to that wait. If that session then waits for a lock the
+  caller holds, one of the two gets `deadlock_detected` (40P01). The caller
+  waits for its workers in the lock manager too, on advisory locks of class 107
+  that show in `pg_locks`. Those waits are not limited by `lock_timeout` and
+  `log_lock_waits` does not report them.
+- The caller keeps one lock per partition until its transaction ends. A target
+  with very many partitions can need a higher `max_locks_per_transaction`
+  (#2229).
+- One wait is still outside the lock manager. After the last loader exits, the
+  caller waits for the coordinator's commit step on a latch. A lock the caller
+  holds that the commit step needs is not reported as a deadlock. One example
+  is a lock on `pgcolumnar.load_fingerprint` with `dedup => true`. The call then
+  ends at `statement_timeout`.
+- The calling transaction must not have written to the target or to one of its
+  partitions, for example with an earlier `INSERT`. The function refuses such a
+  call with `55000` (#2211). The write holds a lock on the table's storage until
+  the transaction ends. The workers take that lock in their own transactions,
+  so they would wait for the caller until the statement timed out. Commit the
+  write first, or load the file with `COPY`.
+  The check does not see a write to a columnar table that a trigger on the
+  target writes. If no row was ever committed to that table, the load fails with
+  40P01 after `deadlock_timeout` (#2216).
 
 See the [SQL reference](sql-reference.md#pgcolumnarparallel_copytarget-regclass-filename-text-workers-int-default-null-dedup-boolean-default-false-returns-bigint)
 and [Benchmarks](benchmarks.md#parallel-bulk-ingest).
@@ -376,6 +474,19 @@ returning no rows.
   refused: storage-parameter validation belongs to PostgreSQL and is driven by the
   relation kind rather than by the access method. Setting it is harmless and
   pointless.
+- A lazy `VACUUM` stops hiding its transaction from other sessions' snapshots
+  (PostgreSQL's PROC_IN_VACUUM) before it retires row groups, because the
+  retirement deletes catalog rows (#2263). From then until it commits, it holds
+  back the horizon of other VACUUMs like any short transaction. It keeps the
+  flag while it sets the visibility map.
+- Before #2263 was fixed, a reader could keep a retired group's `row_group`
+  row while its other catalog rows were deleted. Reading such a table now fails
+  with SQLSTATE XX001, `columnar row group N of relation "t" has no column
+  chunks`, rather than returning the group's rows with every column NULL. Every
+  row of a retired group had been deleted. A superuser can remove the leftover
+  by hand: `DELETE FROM pgcolumnar.<catalog> WHERE storage_id =
+  pgcolumnar.get_storage_id('t') AND group_number = N` for `zone_map`, `bloom`,
+  `delete_vector` and then `row_group`.
 - `REPACK`, `VACUUM FULL` and `CLUSTER` are not supported on a columnar table; the
   copy-for-cluster path raises an error. `REPACK` arrives in PostgreSQL 19 and
   replaces the other two, and it dispatches through the same path, so it is
@@ -663,10 +774,20 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `pgcolumnar.enable_row_update_lock` (default on) controls this serialization.
   The GUC `pgcolumnar.row_lock_buckets` (default 1024) bounds the held locks per
   storage, so a bulk update cannot exhaust the lock table. Unrelated rows may
-  share a bucket, which only makes them wait when they need not. For the same
-  reason, two multi-statement transactions can rarely deadlock, even on disjoint
-  rows. This happens when their bucketed locks collide in opposite statement order.
+  share a bucket. At the end of a statement a writer skips a bucket another
+  transaction holds. It waits only on the row groups it deletes from, so writers
+  of disjoint row groups never wait for each other there (#2184). An `UPDATE` on a
+  table with a unique index waits on each row's bucket as it reaches it. So two
+  multi-statement transactions that run such `UPDATE`s can rarely deadlock, even
+  on disjoint rows, when their buckets collide in opposite statement order.
   Retry resolves it, as with any serialization failure.
+- A writer keeps its delete marks in memory until it writes them to the catalog.
+  It writes them at the end of each statement. It also writes them when a nested
+  statement that names the table starts, such as a trigger that reads it (#2169).
+  From then on, a second writer of the same rows waits for the first, as on a
+  heap. It then gets the `serialization_failure` described above.
+  Before that fix, a second writer that ran while the nested statement was still
+  running did not wait. It committed, and the first writer failed instead.
 - `SERIALIZABLE` works on columnar tables: a write skew between two serializable
   transactions fails one of them with `serialization_failure` (40001), as on a
   heap. The access method takes no predicate locks of its own. The protection comes
@@ -685,6 +806,20 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   not fail here, because `VACUUM` moves no row. Retry the transaction: the retry
   takes a new snapshot, sees the moved row, and skips the insert.
   `test/am_contracts.sh` checks this behavior (#2060).
+- At `REPEATABLE READ` and `SERIALIZABLE`, a rewrite verb can fail inside the
+  transaction with `serialization_failure` (40001). The verbs are `vacuum`,
+  `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`,
+  `recluster_hilbert` and `compact_rewrite`. This happens when another session
+  changed the row groups the verb would rewrite after the snapshot was taken. The verb reads the newest
+  committed rows, and the transaction sees the rows it writes as its own. A row
+  group carries one xmin for all its rows, so the copies cannot keep each row's
+  own xmin and xmax, as heap's `CLUSTER` does. Before #2167 the transaction then
+  saw rows inserted after its snapshot and lost rows deleted after it. When
+  nothing changed, the verb runs and the transaction sees the rows it saw. Retry
+  the transaction, or run the verb at `READ COMMITTED`, where each statement takes
+  a new snapshot anyway. The maintenance daemon runs at `READ COMMITTED` whatever
+  `default_transaction_isolation` says, as PostgreSQL's autovacuum does.
+  `test/rewrite_snapshot.sh` checks this behavior (#2167).
 - Concurrent inserts of the same unique key go in sequence. The server therefore
   always finds the conflict. Before a new row reaches the uniqueness check, the
   access method takes an advisory lock with the scope of the transaction. The key
@@ -705,18 +840,101 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   transaction ends. While one insert statement into a table with an exclusion
   constraint runs, a second insert into that table waits for the first
   transaction. It waits even when its row does not overlap. A row whose key holds
-  a NULL takes no lock and does not wait at that point. After the first statement
-  ends, any second insert into a pgcolumnar table waits while the first
-  transaction is open. That holds for any key, with or without an index. So two transactions that insert into two pgcolumnar tables in opposite
-  order can deadlock even when no rows conflict. One of them then gets
-  `deadlock_detected` (40P01). On heap both would commit. Retry the transaction
-  on that error. A
+  a NULL takes no lock and does not wait at that point. Inserts of different
+  keys into one table do not wait for each other (#2184). Before, a second
+  insert waited while the first transaction was open. A
   true conflict on the same key can appear as a deadlock abort and not as a
   `unique_violation`. Both results refuse the duplicate. Turn the serialization off with
   `pgcolumnar.enable_unique_insert_lock = off`. The locks use the shared lock
   table. One statement that inserts into many partitions, each with a unique
   index, immediate or deferrable, can fail with `out of shared memory`. Raise
   `max_locks_per_transaction` if it does.
+- A writer holds the delete lock of each row group it deletes from until
+  commit. Two transactions can touch the same two row groups in opposite order,
+  in separate statements. They can then deadlock on those locks, and one gets
+  `deadlock_detected` (40P01). This happens even when no row is shared, because
+  the lock covers a whole row group. A heap locks rows, so it deadlocks only when
+  rows are shared. Within one statement a writer takes its row groups' locks in
+  group order, so a single statement does not close such a cycle. Retry on 40P01.
+- Writers no longer deadlock on the storage-row lock (#2184) or on the
+  row-identity locks of rows they do not share (#2251). A writer also holds the
+  table's storage-row lock, which every flush of new rows takes. Writers share
+  it, so a transaction that inserts and then deletes, and one that deletes and
+  then inserts, both commit. A rewrite verb in a transaction that has written to
+  the table is the exception below. The first write
+  to a table takes it alone. So do the write that raises an earlier build's
+  format stamp and the two rewrite verbs below. A
+  `DELETE` that finds the stamp of an earlier build raises it first, before it
+  takes any delete lock.
+- `pgcolumnar.recluster` and `pgcolumnar.compact_rewrite` wait for writers. Before
+  it writes, a rewrite needs the storage-row lock and every row group's delete
+  lock at once. It waits for each busy lock alone, holding none, and tries again,
+  so it never closes a deadlock with a writer. It can still get 40P01 when it waits
+  inside a deadlock between two writers. From before it takes its locks until
+  its transaction commits, it holds the table's rewrite turnstile (#2185). That
+  is until the transaction that ran the verb commits, not until the verb
+  returns, and a prepared transaction holds it until COMMIT PREPARED. A DELETE,
+  UPDATE or MERGE on the table waits for the turnstile while it is planned, once
+  per statement. A transaction that has already written to a columnar table does
+  not wait. Nor does one at REPEATABLE READ or SERIALIZABLE. It waits at most
+  `deadlock_timeout` (default 1 s). So writers that start after the rewrite let
+  the ones already running finish, and steady short deletes no longer keep the
+  rewrite from its locks. A writer that waits until the rewrite commits then
+  reads the rewritten row groups. A writer whose wait ends at `deadlock_timeout`
+  goes on anyway. So writer transactions longer than that can still keep a lock
+  busy at every try. A writer to a row group the rewrite does not touch waits
+  too. Each of its statements waits up to `deadlock_timeout` while the rewrite's
+  transaction stays open. At REPEATABLE READ and SERIALIZABLE, writers do not
+  wait. Their snapshot was taken before the wait, so waiting would only make
+  them read row groups the rewrite retired. Steady short deletes at those
+  levels can still keep a rewrite from its locks, as before #2185. After `pgcolumnar.rewrite_lock_timeout` (default 10 s) the
+  verb stops with SQLSTATE `55P03` and changes nothing. The maintenance daemon
+  logs a skip and tries at its next sweep. Once the rewrite holds its locks, new
+  rows and deletes in its row groups wait for it to commit. The turnstile wait is
+  not a lock wait: `lock_timeout` does not end it, and `pg_locks` does not show
+  it. An INSERT does not wait at the turnstile.
+- A `pgcolumnar.recluster` or `pgcolumnar.compact_rewrite` in a transaction that
+  has already written to the table does not wait for the storage-row lock. It
+  stops at once with SQLSTATE `55P03` while another writer of the table is open,
+  and changes nothing. Waiting there could deadlock with that writer if it ran a
+  rewrite too (#2184). Before, the other writer's `INSERT`
+  waited instead. Run a rewrite in a transaction of its own.
+- A DELETE or UPDATE can still fail with SQLSTATE `40001` (`row group was
+  compacted concurrently`) when a rewrite retires the row group it read. Retry
+  it, as with any serialization failure. It happens when the writer read the
+  group before the rewrite committed and then deleted in it after the rewrite
+  took its lock. A writer can fail this way on main too. Two cases lead there.
+  Its wait ended at `deadlock_timeout` first. Or it reused a plan without
+  planning, a generic plan of a prepared statement or of PL/pgSQL, which skips
+  the wait.
+- Run each of `pgcolumnar.recluster` and `pgcolumnar.compact_rewrite` in its own
+  transaction. The first verb keeps the storage-row lock until commit. A second
+  verb in the same transaction then waits for a busy row group while it holds that
+  lock, and a writer can get 40P01. The maintenance daemon runs each verb in its
+  own transaction (#2194).
+- With `pgcolumnar.parallel_flush` on, each flush worker reads the type cache in
+  a transaction of its own. For a column whose type is or contains a composite,
+  that takes ACCESS SHARE on the composite's table. The inserting backend waits
+  for its workers in the lock manager, on advisory locks of class 110 that show
+  in `pg_locks` (#2256). Each worker takes its lock before it connects, because
+  connecting reads `pg_database`. Another session may hold a conflicting lock on that table
+  and then wait for a lock the inserting transaction holds. The deadlock detector
+  then ends the cycle after `deadlock_timeout`. If it picks a worker, the backend
+  logs a WARNING with the worker's SQLSTATE `40P01` and its detail. It then
+  encodes that worker's columns itself, and the statement goes on. If it picks
+  the backend or the other session, that statement fails with 40P01. The
+  backend's waits on its workers are not limited by `lock_timeout`, and
+  `log_lock_waits` does not report them. The backend waits for its workers one
+  at a time. A cycle that closes only when it moves on to a later worker is
+  found after the backend's own `deadlock_timeout`.
+- A flush worker waits for a lock no longer than the inserting session's
+  `lock_timeout` (#2271). When it gives up, on a composite's table or on
+  `pg_database` while it connects, the backend encodes its columns itself and
+  the statement goes on. After connecting, the worker's error shows as a WARNING
+  with SQLSTATE `55P03`. So with `lock_timeout` set, a parallel flush can take a
+  little longer than that timeout. With `lock_timeout` at 0, a worker waits as
+  long as the other session holds the lock, and so does the statement. A serial
+  flush would not wait at all.
 
 ## Row locking
 
@@ -1147,6 +1365,13 @@ both types in each direction.
 inside an array or composite column, it names that column, not the array element
 or the field. It writes `infinity` and `-infinity` as null, as before.
 
+`export_parquet` refuses the same values, for the same reason: Parquet also
+stores a timestamp as 64-bit microseconds since 1970-01-01. The export fails
+with `out of range for a Parquet timestamp` (SQLSTATE 22008), names the table
+column, and writes no file.
+`parallel_export_parquet` and `tier_partition` write through the same code and
+fail the same way. `tier_partition` then leaves the partition as it was.
+
 ## Write size limits
 
 A row group holds at most `stripe_row_limit` rows, and at most 256 MiB of values
@@ -1156,13 +1381,36 @@ make row groups with fewer rows than `stripe_row_limit`. For example, 150000 row
 of one 8 KB text column make five row groups, not one. A row larger than 256 MiB
 goes in a row group of its own.
 
-A single row whose values sum past about 1 GiB cannot be stored. The writer still
-builds one row group's values in one buffer, and PostgreSQL caps a buffer at 1 GiB.
-Heap can hold such a row when it TOASTs each value on its own, for example six
-200 MB `bytea` values. Copying that row into a pgcolumnar table fails with
-`string buffer exceeds maximum allowed length (1073741823 bytes)`, or, when the
-server is short of memory, the backend can be ended first. #2178 tracks a clean
-refusal or a write path without this limit.
+A single row may take at most 1056964608 bytes (1 GiB less 16 MiB), summed over
+its values (#2178). Each value counts at its uncompressed size with a 4-byte header,
+for `text` or `bytea` its `octet_length` plus 4, however small heap stores it. A
+value may take at most half that, 528482304 bytes, if its column's zone map keeps
+a minimum and a maximum. The zone map stores the value twice. Any type with a btree
+ordering keeps them, such as `text`, `bytea` or `jsonb`. A row past either limit is
+refused before anything is written, with SQLSTATE 54000 (`program_limit_exceeded`):
+
+```
+ERROR:  row is too big for pgcolumnar table "t": size 1200000024, maximum size 1056964608
+DETAIL:  The size counts each value uncompressed. The largest value is in column "b1", 200000004 bytes.
+HINT:  Store the largest values in a heap table, or split the row across tables.
+
+ERROR:  value in column "doc" of pgcolumnar table "t" is too big: size 629145604, maximum size 528482304
+```
+
+Heap can hold such a row, because it TOASTs each value on its own, for example six
+200 MB `bytea` values. pgcolumnar stores values inline and builds one row group's
+column chunks in one buffer, and PostgreSQL caps a buffer at 1 GiB. Before #2178,
+copying such a row failed partway through its write with `string buffer exceeds
+maximum allowed length (1073741823 bytes)` or `invalid memory alloc request size`,
+or the backend was killed for memory first. A row that compressed well could load,
+at a cost of many times its size in memory: 17 GiB for a 1.3 GB row. It is refused
+now too. The refusal ends only the statement: after `ROLLBACK TO SAVEPOINT` the
+transaction carries on, and nothing of the row is left. A row under the limits can
+still need several times its size in memory to write.
+
+The limits hold for every write, rewrites included. Only a row that compressed well
+can have been stored past the row limit before #2178. Such a row now stops a rewrite
+of its table (`pgcolumnar.vacuum`, `vacuum_sorted`, `recluster`) with the same error.
 
 The 256 MiB is counted before compression, so it holds even for values that
 compress to almost nothing. It is not a setting.
@@ -1305,6 +1553,32 @@ The read-in-place surface (`read_parquet`, `parquet_schema`, and the
   carries a second, wrong-typed header struct as well as its own. Then pgColumnar
   refuses a page that pyarrow might read. The footer is not checked this way: the
   reader still reads a footer field by its id alone.
+- The reader reads a data page that holds no values (#2077). It decodes the page
+  like any other, so it reads such a page where pyarrow 23 reads it and refuses
+  it where pyarrow refuses it. For example, a v1 page of a nullable column with
+  no body is refused, because it has no definition-level length. The reader also
+  refuses a data page whose DataPageHeader is missing, empty, or has no
+  `num_values`, and a data page with a negative `num_values`. For a DATA_PAGE_V2
+  with no header at all, this is stricter than pyarrow 23, which reads the page
+  as empty and drops its values. A page's count comes only from the header
+  struct of its own type. A DATA_PAGE uses its DataPageHeader, a DATA_PAGE_V2
+  its DataPageHeaderV2, and a dictionary page its DictionaryPageHeader. A struct
+  of another type in the same header is ignored. A data page that
+  carries only a struct of another type is refused, where pyarrow 23 reads it as
+  empty. A header that carries the page's own struct twice is refused. pyarrow 23
+  reads such a page when the second struct is complete. A struct that gives its
+  own `num_values` twice is refused too, whatever its last value, where pyarrow
+  23 keeps the last value. A page header with a Thrift field id outside the
+  int16 range is refused as corrupt. pyarrow 23 narrows such an id
+  to 16 bits, so 65537 reads as field 1.
+  The reader refuses more than 16 pages with no values in a row in one column
+  chunk, DATA_PAGE and DATA_PAGE_V2 alike. A dictionary page does not end a run.
+  An INDEX_PAGE, or a page type the reader
+  does not know, counts as a page with no values and is stepped over. These
+  refusals raise SQLSTATE XX001. The run limit stops a crafted file from making
+  the reader walk a large area a few bytes at a time. In the files tested,
+  pyarrow wrote at most one empty page in a row. pyarrow 23 itself stops reading
+  a chunk at a run of two or more empty data pages.
 - The reader reads a file in parts and does not load the whole file. It holds the
   footer for the length of the scan. It reads the pages one at a time. Peak memory for the
   raw file data is one page, not one file, so file size is not a limit. What does
@@ -1488,6 +1762,21 @@ table at its current snapshot. It has these limits:
 - A promoted column (`int` to `long`, `float` to `double`, or a wider `decimal`)
   reads as its current type. Files from before the promotion are widened.
   Declaring it with a narrower type than a live file stores is refused.
+- A `pgcolumnar_iceberg` foreign table checks each column's type against its
+  Iceberg field's current type when a scan starts, before it prunes any file
+  (#2190). The reader refuses some column types for every file of a field's
+  type: `int` or `smallint` over a `long`, say. The scan refuses those with
+  SQLSTATE 42804. Without this check, a filter that pruned every refused file
+  returned rows where the full scan was refused. So an `int` column over a
+  `long` promoted from `int` is refused even while every file still holds the
+  pre-promotion INT32: declare it `bigint`. The check covers the column types
+  the FDW prunes on: `smallint`, `integer`, `bigint`, `boolean`, `text`,
+  `varchar`, `date`, `timestamp` and `timestamptz`. It checks them over the
+  Iceberg types `boolean`, `int`, `long`, `date`, `time`, `timestamp`,
+  `timestamptz` and `string`. Other combinations are refused per file, as
+  `iceberg_scan` refuses them. `iceberg_scan` reads every file and keeps the
+  per-file check, so it still reads an `int` column over a promoted `long` whose
+  files are all INT32.
 - The reader does not write or commit to an Iceberg table, and it reads only the
   current snapshot. Time travel to an older snapshot is not supported.
 - The foreign-data wrapper does not prune `bucket[N]` files for an equality

@@ -409,6 +409,50 @@ if ftmpx yd byyear_d "dt date" && ftmpx mo bymonth_d "dt date" \
 		"$(oraclex hz "tt >= TIMESTAMPTZ '2021-03-01 01:00:00+00'")"
 fi
 
+# ---- day() and hour() pruning near the largest timestamp (#2230) -------------
+# day() and hour() move the constant from the PostgreSQL epoch (2000) to the
+# Iceberg one (1970) by adding 30 years of microseconds. Past
+# 294247-01-10 04:00:54.775807 that sum overflows int64. Before #2230 it wrapped
+# to a large negative bucket, so "ts < constant" pruned every file and returned
+# no rows. Each table holds three rows in 2021, so every "<" below must return
+# all three. The last safe microsecond must still prune: the guard is exactly
+# the overflow, not a margin below it.
+if [ -n "${MD_td:-}" ] && [ -n "${MD_th:-}" ] && [ -n "${MD_dz:-}" ] && [ -n "${MD_hz:-}" ]; then
+	check_text "day()-on-timestamp: ts < the largest timestamp matches iceberg_scan (#2230)" \
+		"$(q "SELECT string_agg(id::text, ',' ORDER BY id) FROM td WHERE ts < TIMESTAMP '294276-12-31 23:59:59.999999'")" \
+		"$(oracle td "ts < TIMESTAMP '294276-12-31 23:59:59.999999'")"
+	check "day()-on-timestamp: the largest timestamp > ts, constant on the left, returns ids 1,2,3 (#2230)" \
+		"$(q "SELECT string_agg(id::text, ',' ORDER BY id) FROM td WHERE TIMESTAMP '294276-12-31 23:59:59.999999' > ts")" "1,2,3"
+	check "day()-on-timestamp: ts <= the first overflowing microsecond prunes no file (Files Pruned: 0) (#2230)" \
+		"$(fp "SELECT * FROM td WHERE ts <= TIMESTAMP '294247-01-10 04:00:54.775808'")" "0"
+	check "day()-on-timestamp: ts > the last safe microsecond still prunes every file (Files Pruned: 3) (#2230)" \
+		"$(fp "SELECT * FROM td WHERE ts > TIMESTAMP '294247-01-10 04:00:54.775807'")" "3"
+
+	check_text "hour()-on-timestamp: ts < the largest timestamp matches iceberg_scan (#2230)" \
+		"$(q "SELECT string_agg(id::text, ',' ORDER BY id) FROM th WHERE ts < TIMESTAMP '294276-12-31 23:59:59.999999'")" \
+		"$(oracle th "ts < TIMESTAMP '294276-12-31 23:59:59.999999'")"
+	check "hour()-on-timestamp: ts <= the first overflowing microsecond prunes no file (Files Pruned: 0) (#2230)" \
+		"$(fp "SELECT * FROM th WHERE ts <= TIMESTAMP '294247-01-10 04:00:54.775808'")" "0"
+	check "hour()-on-timestamp: ts > the last safe microsecond still prunes every file (Files Pruned: 3) (#2230)" \
+		"$(fp "SELECT * FROM th WHERE ts > TIMESTAMP '294247-01-10 04:00:54.775807'")" "3"
+
+	check_text "day()-on-timestamptz: tt < the largest timestamptz matches iceberg_scan (#2230)" \
+		"$(q "SELECT string_agg(id::text, ',' ORDER BY id) FROM dz WHERE tt < TIMESTAMPTZ '294276-12-31 23:59:59.999999+00'")" \
+		"$(oraclex dz "tt < TIMESTAMPTZ '294276-12-31 23:59:59.999999+00'")"
+	check "day()-on-timestamptz: tt <= the first overflowing microsecond prunes no file (Files Pruned: 0) (#2230)" \
+		"$(fp "SELECT * FROM dz WHERE tt <= TIMESTAMPTZ '294247-01-10 04:00:54.775808+00'")" "0"
+	check "day()-on-timestamptz: tt > the last safe microsecond still prunes every file (Files Pruned: 3) (#2230)" \
+		"$(fp "SELECT * FROM dz WHERE tt > TIMESTAMPTZ '294247-01-10 04:00:54.775807+00'")" "3"
+
+	check_text "hour()-on-timestamptz: tt < the largest timestamptz matches iceberg_scan (#2230)" \
+		"$(q "SELECT string_agg(id::text, ',' ORDER BY id) FROM hz WHERE tt < TIMESTAMPTZ '294276-12-31 23:59:59.999999+00'")" \
+		"$(oraclex hz "tt < TIMESTAMPTZ '294276-12-31 23:59:59.999999+00'")"
+	check "hour()-on-timestamptz: tt <= the first overflowing microsecond prunes no file (Files Pruned: 0) (#2230)" \
+		"$(fp "SELECT * FROM hz WHERE tt <= TIMESTAMPTZ '294247-01-10 04:00:54.775808+00'")" "0"
+	check "hour()-on-timestamptz: tt > the last safe microsecond still prunes every file (Files Pruned: 3) (#2230)" \
+		"$(fp "SELECT * FROM hz WHERE tt > TIMESTAMPTZ '294247-01-10 04:00:54.775807+00'")" "3"
+fi
+
 # ---- a temporal transform read into the OTHER timestamp type (#1706) ---------
 # The reader converts a naive (timestamp) source read into timestamptz, and a
 # timestamptz source read into timestamp, as PostgreSQL's casts do in the session
@@ -488,6 +532,369 @@ q "CREATE FOREIGN TABLE th6 (id bigint, ts timestamp(6))
    SERVER ice OPTIONS (metadata_path '${MD_th:-}')" >/dev/null
 check "typmod: ts >= 01:00 on timestamp(6) still hour-prunes the 00h file (Files Pruned: 1)" \
 	"$(fp "SELECT * FROM th6 WHERE ts >= TIMESTAMP '2021-03-01 01:00:00'")" "1"
+
+# ---- a decimal declared int or bigint is not pruned on its bounds (#2086) -----
+# Spark stores a decimal of precision 18 or less as a Parquet INT32 or INT64
+# holding the unscaled value, and the reader lets the foreign table declare it
+# int or bigint. Iceberg writes a decimal's bounds big-endian, not as an
+# integer's little-endian bytes, and hashes a decimal's bytes for bucket[N], not
+# a long. warehouse_decimal (fixtures/iceberg/gen_iceberg_decimal.py) holds the
+# unscaled values 10000000 and 20000000 in dec9 (decimal(9,2), INT32), dec18
+# (decimal(18,2), INT64) and dec9_bucket (bucket[8](d), one file per row).
+DCWH="$PGC_WORKDIR/dcwh"
+rm -rf "$DCWH"; mkdir -p "$DCWH"
+cp -r "$FX/warehouse_decimal/db" "$DCWH/db"
+chmod -R u+rwX "$DCWH"
+MD_D9="$(ls "$DCWH"/db/dec9/metadata/*.metadata.json | sort | tail -1)"
+MD_D18="$(ls "$DCWH"/db/dec18/metadata/*.metadata.json | sort | tail -1)"
+MD_DB="$(ls "$DCWH"/db/dec9_bucket/metadata/*.metadata.json | sort | tail -1)"
+q "CREATE FOREIGN TABLE dec9i (id bigint, d int)
+   SERVER ice OPTIONS (metadata_path '$MD_D9')" >/dev/null
+q "CREATE FOREIGN TABLE dec9b (id bigint, d bigint)
+   SERVER ice OPTIONS (metadata_path '$MD_D9')" >/dev/null
+q "CREATE FOREIGN TABLE dec18b (id bigint, d bigint)
+   SERVER ice OPTIONS (metadata_path '$MD_D18')" >/dev/null
+q "CREATE FOREIGN TABLE dec9k (id bigint, d int)
+   SERVER ice OPTIONS (metadata_path '$MD_DB')" >/dev/null
+check "decimal: dec9 read as int returns both unscaled values (premise)" \
+	"$(q "SELECT coalesce(string_agg(id||'|'||d, ',' ORDER BY id), 'none') FROM dec9i")" \
+	"1|10000000,2|20000000"
+check "decimal: d = 20000000 on decimal(9,2) read as int returns id 2" \
+	"$(q "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM dec9i WHERE d = 20000000")" "2"
+check "decimal: count where d > 15000000 on decimal(9,2) read as int is 1" \
+	"$(q "SELECT count(*) FROM dec9i WHERE d > 15000000")" "1"
+check "decimal: d = 20000000 on decimal(18,2) read as bigint returns id 2" \
+	"$(q "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM dec18b WHERE d = 20000000")" "2"
+check "decimal: d >= 15000000 on decimal(18,2) read as bigint returns id 2" \
+	"$(q "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM dec18b WHERE d >= 15000000")" "2"
+check "decimal: a full scan of decimal(9,2) read as bigint is refused (42804)" \
+	"$(tm_state "SELECT * FROM dec9b")" "42804"
+check "decimal: a filtered scan of decimal(9,2) read as bigint is refused the same way, not empty" \
+	"$(tm_state "SELECT * FROM dec9b WHERE d = 20000000")" "42804"
+check "decimal: d = 10000000 on bucket[8](decimal) read as int returns id 1" \
+	"$(q "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM dec9k WHERE d = 10000000")" "1"
+check "decimal: d = 20000000 on bucket[8](decimal) read as int returns id 2" \
+	"$(q "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM dec9k WHERE d = 20000000")" "2"
+# dec9kb reads the bucket source as bigint, which the reader refuses. The bucket
+# map must not hash 20000000 as a long and prune both files, which returned 0
+# rows and no error.
+q "CREATE FOREIGN TABLE dec9kb (id bigint, d bigint)
+   SERVER ice OPTIONS (metadata_path '$MD_DB')" >/dev/null
+check "decimal: d = 20000000 on bucket[8](decimal) read as bigint is refused (42804), not empty" \
+	"$(tm_state "SELECT * FROM dec9kb WHERE d = 20000000")" "42804"
+# The long column beside it still prunes on its own bounds, so the fix did not
+# switch min/max pruning off.
+check "decimal: id = 5 on the long column of dec9 still prunes its file (Files Pruned: 1)" \
+	"$(fp "SELECT * FROM dec9i WHERE id = 5")" "1"
+
+# The gate matches the Iceberg field by its whole name. In pfx the long field
+# d_x comes before the decimal d. A lookup that matched names by prefix would
+# take d for a long, read its big-endian bounds as an integer's, and prune the
+# file that holds d = 20000000.
+MD_PFX="$(ls "$DCWH"/db/pfx/metadata/*.metadata.json | sort | tail -1)"
+q "CREATE FOREIGN TABLE dpfx (id bigint, d_x bigint, d int)
+   SERVER ice OPTIONS (metadata_path '$MD_PFX')" >/dev/null
+check "decimal: d = 20000000 on a decimal after a long field whose name it prefixes returns id 2" \
+	"$(q "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM dpfx WHERE d = 20000000")" "2"
+# pfx2 tests the other direction: the long d comes before the decimal d_x, and
+# its name is a prefix of d_x. A lookup that compared only the field name's
+# length would take d_x for a long.
+MD_PFX2="$(ls "$DCWH"/db/pfx2/metadata/*.metadata.json | sort | tail -1)"
+q "CREATE FOREIGN TABLE dpfx2 (id bigint, d bigint, d_x int)
+   SERVER ice OPTIONS (metadata_path '$MD_PFX2')" >/dev/null
+check "decimal: d_x = 20000000 on a decimal after a long field whose name prefixes it returns id 2" \
+	"$(q "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM dpfx2 WHERE d_x = 20000000")" "2"
+
+# ---- a bool column prunes on bounds only over an Iceberg boolean (#2086) -----
+# boolt: an Iceberg boolean, one file with b false (ids 1, 2) and one with b
+# true (ids 3, 4). booli: an Iceberg int (values 5 to 8) declared bool, which
+# the reader refuses. b > false is used, not b = true, because the planner folds
+# b = true to a bare "Filter: b" that never reaches the bounds check.
+MD_BT="$(ls "$DCWH"/db/boolt/metadata/*.metadata.json | sort | tail -1)"
+MD_BI="$(ls "$DCWH"/db/booli/metadata/*.metadata.json | sort | tail -1)"
+q "CREATE FOREIGN TABLE boolt (id bigint, b bool)
+   SERVER ice OPTIONS (metadata_path '$MD_BT')" >/dev/null
+q "CREATE FOREIGN TABLE booli (id bigint, b bool)
+   SERVER ice OPTIONS (metadata_path '$MD_BI')" >/dev/null
+check "bool: b > false on an Iceberg boolean prunes the all-false file (Files Pruned: 1)" \
+	"$(fp "SELECT * FROM boolt WHERE b > false")" "1"
+check "bool: b > false on an Iceberg boolean returns ids 3 and 4" \
+	"$(q "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM boolt WHERE b > false")" "3,4"
+check "bool: a full scan of an Iceberg int declared bool is refused (42804)" \
+	"$(tm_state "SELECT * FROM booli")" "42804"
+check "bool: b < true on an Iceberg int declared bool is refused the same way, not empty" \
+	"$(tm_state "SELECT * FROM booli WHERE b < true")" "42804"
+# booll: an Iceberg long (values 5 to 8) declared bool, refused the same way.
+MD_BL="$(ls "$DCWH"/db/booll/metadata/*.metadata.json | sort | tail -1)"
+q "CREATE FOREIGN TABLE booll (id bigint, b bool)
+   SERVER ice OPTIONS (metadata_path '$MD_BL')" >/dev/null
+check "bool: b < true on an Iceberg long declared bool is refused (42804), not empty" \
+	"$(tm_state "SELECT * FROM booll WHERE b < true")" "42804"
+
+# ---- an integer column prunes on bounds only over an Iceberg int or long -----
+# booli read as smallint: the int2 arm prunes on the Iceberg int's bounds. boolt
+# read as int: the reader refuses an int over an Iceberg boolean, and a filter
+# must not turn that into an empty answer.
+q "CREATE FOREIGN TABLE booli2 (id bigint, b smallint)
+   SERVER ice OPTIONS (metadata_path '$MD_BI')" >/dev/null
+q "CREATE FOREIGN TABLE boolti (id bigint, b int)
+   SERVER ice OPTIONS (metadata_path '$MD_BT')" >/dev/null
+check "int: b > 8 on a smallint over an Iceberg int prunes its file (Files Pruned: 1)" \
+	"$(fp "SELECT * FROM booli2 WHERE b > 8")" "1"
+check "int: b = 8 on a smallint over an Iceberg int returns id 8" \
+	"$(q "SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM booli2 WHERE b = 8")" "8"
+check "int: a full scan of an Iceberg boolean declared int is refused (42804)" \
+	"$(tm_state "SELECT * FROM boolti")" "42804"
+check "int: b = 5 on an Iceberg boolean declared int is refused the same way, not empty" \
+	"$(tm_state "SELECT * FROM boolti WHERE b = 5")" "42804"
+# boolts reads the same Iceberg boolean as smallint. The int2 arm must check
+# the Iceberg type too, or b = 5 prunes both files on the boolean's bounds and
+# returns 0 rows.
+q "CREATE FOREIGN TABLE boolts (id bigint, b smallint)
+   SERVER ice OPTIONS (metadata_path '$MD_BT')" >/dev/null
+check "int: b = 5 on a smallint over an Iceberg boolean is refused (42804), not empty" \
+	"$(tm_state "SELECT * FROM boolts WHERE b = 5")" "42804"
+# bib reads booli's Iceberg int as bigint. The int8 arm must accept an Iceberg
+# int, not only a long, or b > 8 loses the bounds pruning main has.
+q "CREATE FOREIGN TABLE bib (id bigint, b bigint)
+   SERVER ice OPTIONS (metadata_path '$MD_BI')" >/dev/null
+check "int: b > 8 on a bigint over an Iceberg int prunes its file (Files Pruned: 1)" \
+	"$(fp "SELECT * FROM bib WHERE b > 8")" "1"
+
+# ---- bucket pruning on an Iceberg int source (#2086) -------------------------
+# byint: k int, bucket[8](k), k = 1 to 8, written by pyiceberg into five files.
+# Iceberg hashes an int as an 8-byte long. k = 5 is in bucket 7 with k = 8.
+# Bounds alone prune only 3 files: the bucket 3 file holds k = 3 and 7, so its
+# bounds contain 5.
+MD_BY="$(ls "$DCWH"/db/byint/metadata/*.metadata.json | sort | tail -1)"
+q "CREATE FOREIGN TABLE byint (k int)
+   SERVER ice OPTIONS (metadata_path '$MD_BY')" >/dev/null
+check "bucket: k = 5 on bucket[8] of an Iceberg int prunes 4 of 5 files (Files Pruned: 4)" \
+	"$(fp "SELECT * FROM byint WHERE k = 5")" "4"
+check "bucket: k = 5 on bucket[8] of an Iceberg int returns 5" \
+	"$(q "SELECT coalesce(string_agg(k::text, ',' ORDER BY k), 'none') FROM byint WHERE k = 5")" "5"
+# byb reads the same Iceberg int as bigint. The bucket gate must accept a bigint
+# over an Iceberg int, or k = 5 loses the bucket pruning main has.
+q "CREATE FOREIGN TABLE byb (k bigint)
+   SERVER ice OPTIONS (metadata_path '$MD_BY')" >/dev/null
+check "bucket: k = 5 on a bigint over bucket[8] of an Iceberg int prunes 4 of 5 files (Files Pruned: 4)" \
+	"$(fp "SELECT * FROM byb WHERE k = 5")" "4"
+# byintt reads the same Iceberg int as text. The reader refuses a full scan
+# (42804). The bucket map must not hash 'a' as an int's bucket and prune every
+# file, which returned 0 rows and no error.
+q "CREATE FOREIGN TABLE byintt (k text)
+   SERVER ice OPTIONS (metadata_path '$MD_BY')" >/dev/null
+check "bucket: k = 'a' on a text column over an Iceberg int is refused (42804), not empty" \
+	"$(tm_state "SELECT * FROM byintt WHERE k = 'a'")" "42804"
+# byn reads the same Iceberg int as name, which the reader refuses. k = 'a'::text
+# uses the name = text operator, so the bucket map sees a text constant. The gate
+# must refuse a name column, or every file is pruned and the query returns 0
+# rows and no error.
+q "CREATE FOREIGN TABLE byn (k name)
+   SERVER ice OPTIONS (metadata_path '$MD_BY')" >/dev/null
+check "bucket: k = 'a' on a name column over an Iceberg int is refused (42804), not empty" \
+	"$(tm_state "SELECT * FROM byn WHERE k = 'a'::text")" "42804"
+# two: k int, d decimal(9,2), partitioned by bucket[2](d) then bucket[4](k),
+# k = 1 to 16 with d = 1.00, written by pyiceberg into four files. The gate
+# skips the decimal's bucket field. The bucket map must still keep k's field:
+# k = 5 prunes 3 files by bucket, but only 1 by bounds.
+MD_TWO="$(ls "$DCWH"/db/two/metadata/*.metadata.json | sort | tail -1)"
+q "CREATE FOREIGN TABLE two (k int, d numeric)
+   SERVER ice OPTIONS (metadata_path '$MD_TWO')" >/dev/null
+check "bucket: k = 5 after a gated bucket[2](decimal) field prunes 3 of 4 files (Files Pruned: 3)" \
+	"$(fp "SELECT * FROM two WHERE k = 5")" "3"
+check "bucket: k = 5 after a gated bucket[2](decimal) field returns 5 with d 1.00" \
+	"$(q "SELECT coalesce(string_agg(k::text || ':' || d::text, ',' ORDER BY k), 'none') FROM two WHERE k = 5")" "5:1.00"
+
+# ---- a filter does not decide whether a column type is refused (#2190) -------
+# The reader refuses a column type per data file: an int over a file that stores
+# the field as Parquet INT64, say. The FDW prunes files on their partition
+# values and bounds before it opens them, so a filter that pruned every refused
+# file used to return rows, or nothing, where the same scan without the filter
+# was refused. The FDW now checks each column's type against the Iceberg
+# field's current type before it prunes anything, so every query below is
+# refused with the same 42804, whatever the filter prunes.
+# fr_state SQL REL COL TYPE ICETYPE DECLARE -> "42804" when SQL is refused with
+# the up-front message for that column and the hint to declare it DECLARE,
+# "SQLSTATE (another refusal: MESSAGE / HINT)" for any other error, and
+# "no error (<first output line>)" when it ran.
+fr_state() {
+	local out st msg hint want
+	want="column \"$3\" of foreign table \"$2\" has type $4, which cannot read the Iceberg type $5"
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -qtA 2>&1 <<SQLEOF
+\\set VERBOSITY verbose
+$1;
+SQLEOF
+)"
+	st="$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\): .*/\1/p' <<<"$out" | head -1)"
+	msg="$(sed -n 's/^ERROR:  [0-9A-Z]\{5\}: //p' <<<"$out" | head -1)"
+	hint="$(sed -n 's/^HINT:  //p' <<<"$out" | head -1)"
+	if [ -z "$st" ]; then echo "no error ($(head -1 <<<"$out"))"
+	elif [ "$msg" = "$want" ] && [ "$hint" = "Declare the column as $6." ]; then echo "$st"
+	else echo "$st (another refusal: $msg / $hint)"
+	fi
+}
+# an id-ordered answer, "none" for no rows
+fr_rows() { q "SELECT coalesce(string_agg($2, ',' ORDER BY id), 'none') FROM $1"; }
+
+# An Iceberg long that was always a long, declared int and smallint. events has
+# id long, region (the identity partition: eu ids 1-2, us ids 3-5) and amount
+# int with bounds eu [10,20], us [30,50]. ev declares id bigint.
+q "CREATE FOREIGN TABLE evi (id int, region text, amount int)
+   SERVER ice OPTIONS (metadata_path '$MD')" >/dev/null
+q "CREATE FOREIGN TABLE evsm (id smallint, region text, amount int)
+   SERVER ice OPTIONS (metadata_path '$MD')" >/dev/null
+check "filter refusal: a full scan of an Iceberg long declared int is refused (42804)" \
+	"$(fr_state "SELECT * FROM evi" evi id integer long bigint)" "42804"
+check "filter refusal: region = 'zz' (partition prunes every file) on an int over a long is refused (42804)" \
+	"$(fr_state "SELECT count(*) FROM evi WHERE region = 'zz'" evi id integer long bigint)" "42804"
+check "filter refusal: region = 'eu' (partition prunes one file) on an int over a long is refused (42804)" \
+	"$(fr_state "SELECT * FROM evi WHERE region = 'eu'" evi id integer long bigint)" "42804"
+check "filter refusal: amount > 100 (bounds prune every file) on an int over a long is refused (42804)" \
+	"$(fr_state "SELECT count(*) FROM evi WHERE amount > 100" evi id integer long bigint)" "42804"
+check "filter refusal: amount > 25 (bounds prune one file) on an int over a long is refused (42804)" \
+	"$(fr_state "SELECT * FROM evi WHERE amount > 25" evi id integer long bigint)" "42804"
+check "filter refusal: amount > 0 (prunes no file) on an int over a long is refused (42804)" \
+	"$(fr_state "SELECT * FROM evi WHERE amount > 0" evi id integer long bigint)" "42804"
+check "filter refusal: id = 99 (the refused column's own bounds prune every file) is refused (42804)" \
+	"$(fr_state "SELECT count(*) FROM evi WHERE id = 99" evi id integer long bigint)" "42804"
+check "filter refusal: region = 'zz' on a smallint over a long is refused (42804)" \
+	"$(fr_state "SELECT count(*) FROM evsm WHERE region = 'zz'" evsm id smallint long bigint)" "42804"
+check "filter refusal: control: id = 3 on a bigint over the long returns id 3" \
+	"$(fr_rows "ev WHERE id = 3" "id::text")" "3"
+check "filter refusal: control: id = 3 on a bigint over the long prunes the eu file (Files Pruned: 1)" \
+	"$(fp "SELECT * FROM ev WHERE id = 3")" "1"
+check "filter refusal: control: amount > 100 on the bigint table prunes both files (Files Pruned: 2)" \
+	"$(fp "SELECT * FROM ev WHERE amount > 100")" "2"
+# The one widening the reader does for a plain integer: a bigint over an Iceberg
+# int (booli, b = 5 to 8 in one file) is read, not refused.
+check "filter refusal: control: b = 8 on a bigint over an Iceberg int returns id 8" \
+	"$(fr_rows "bib WHERE b = 8" "id::text")" "8"
+check "filter refusal: control: b > 8 on a bigint over an Iceberg int prunes its file (Files Pruned: 1)" \
+	"$(fp "SELECT * FROM bib WHERE b > 8")" "1"
+
+# An Iceberg string declared int: no filter can prune on it, and it is refused
+# up front all the same.
+q "CREATE FOREIGN TABLE evri (id bigint, region int, amount int)
+   SERVER ice OPTIONS (metadata_path '$MD')" >/dev/null
+check "filter refusal: a full scan of an Iceberg string declared int is refused (42804)" \
+	"$(fr_state "SELECT * FROM evri" evri region integer string text)" "42804"
+
+# An Iceberg int promoted to long (the issue's case). prom: id long, r string
+# (identity partition), v; d0 (1, a, -5) and d1 (2, b, 7) were added while v was
+# an int and store it as INT32, d2 (3, c, 9) after the promotion as INT64. The
+# second metadata version has the promotion and only the INT32 files, the first
+# has neither.
+MD_PROM="$(ls "$DCWH"/db/prom/metadata/*.metadata.json | sort | tail -1)"
+MD_PROM1="$(ls "$DCWH"/db/prom/metadata/00001-*.metadata.json)"
+MD_PROM2="$(ls "$DCWH"/db/prom/metadata/00002-*.metadata.json)"
+q "CREATE FOREIGN TABLE prom (id bigint, r text, v int)
+   SERVER ice OPTIONS (metadata_path '$MD_PROM')" >/dev/null
+q "CREATE FOREIGN TABLE promb (id bigint, r text, v bigint)
+   SERVER ice OPTIONS (metadata_path '$MD_PROM')" >/dev/null
+q "CREATE FOREIGN TABLE prom1 (id bigint, r text, v int)
+   SERVER ice OPTIONS (metadata_path '$MD_PROM1')" >/dev/null
+q "CREATE FOREIGN TABLE prom2 (id bigint, r text, v int)
+   SERVER ice OPTIONS (metadata_path '$MD_PROM2')" >/dev/null
+check "filter refusal: a full scan of a promoted long declared int is refused (42804)" \
+	"$(fr_state "SELECT * FROM prom" prom v integer long bigint)" "42804"
+check "filter refusal: v = -5 (bounds prune the INT64 file) on a promoted long declared int is refused (42804)" \
+	"$(fr_state "SELECT * FROM prom WHERE v = -5" prom v integer long bigint)" "42804"
+check "filter refusal: r = 'a' (partition prunes the INT64 file) on a promoted long declared int is refused (42804)" \
+	"$(fr_state "SELECT * FROM prom WHERE r = 'a'" prom v integer long bigint)" "42804"
+check "filter refusal: v > 100 (bounds prune every file) on a promoted long declared int is refused (42804)" \
+	"$(fr_state "SELECT count(*) FROM prom WHERE v > 100" prom v integer long bigint)" "42804"
+check "filter refusal: r = 'c' (reads only the INT64 file) on a promoted long declared int is refused (42804)" \
+	"$(fr_state "SELECT * FROM prom WHERE r = 'c'" prom v integer long bigint)" "42804"
+check "filter refusal: a promoted long declared int is refused while every file is still INT32 (42804)" \
+	"$(fr_state "SELECT * FROM prom2" prom2 v integer long bigint)" "42804"
+check "filter refusal: control: before the promotion an int column reads both INT32 files" \
+	"$(fr_rows prom1 "id || '|' || r || '|' || v")" "1|a|-5,2|b|7"
+check "filter refusal: control: v = 7 before the promotion prunes the other file (Files Pruned: 1)" \
+	"$(fp "SELECT * FROM prom1 WHERE v = 7")" "1"
+check "filter refusal: control: a bigint over the promoted long reads all three files" \
+	"$(fr_rows promb "id || '|' || r || '|' || v")" "1|a|-5,2|b|7,3|c|9"
+check "filter refusal: control: v = -5 on the bigint returns id 1" \
+	"$(fr_rows "promb WHERE v = -5" "id::text")" "1"
+check "filter refusal: control: v = -5 on the bigint prunes the other two files (Files Pruned: 2)" \
+	"$(fp "SELECT * FROM promb WHERE v = -5")" "2"
+check "filter refusal: control: r = 'c' on the bigint returns id 3 from the INT64 file" \
+	"$(fr_rows "promb WHERE r = 'c'" "id || '|' || v")" "3|9"
+check "filter refusal: control: r = 'c' on the bigint prunes the two INT32 files (Files Pruned: 2)" \
+	"$(fp "SELECT * FROM promb WHERE r = 'c'")" "2"
+
+# An identity partition on an Iceberg boolean, declared int. boolp: ids 1, 2 in
+# the b = false file, ids 3, 4 in the b = true file. The partition cells are 0
+# and 1, so b = 5 pruned both files and returned nothing.
+MD_BP="$(ls "$DCWH"/db/boolp/metadata/*.metadata.json | sort | tail -1)"
+q "CREATE FOREIGN TABLE boolpi (id bigint, b int)
+   SERVER ice OPTIONS (metadata_path '$MD_BP')" >/dev/null
+q "CREATE FOREIGN TABLE boolpb (id bigint, b bool)
+   SERVER ice OPTIONS (metadata_path '$MD_BP')" >/dev/null
+check "filter refusal: a full scan of a boolean identity partition declared int is refused (42804)" \
+	"$(fr_state "SELECT * FROM boolpi" boolpi b integer boolean boolean)" "42804"
+check "filter refusal: b = 5 (partition prunes every file) on a boolean declared int is refused (42804)" \
+	"$(fr_state "SELECT count(*) FROM boolpi WHERE b = 5" boolpi b integer boolean boolean)" "42804"
+check "filter refusal: b = 1 (partition prunes one file) on a boolean declared int is refused (42804)" \
+	"$(fr_state "SELECT * FROM boolpi WHERE b = 1" boolpi b integer boolean boolean)" "42804"
+check "filter refusal: control: NOT b on the boolean partition returns ids 1 and 2" \
+	"$(fr_rows "boolpb WHERE NOT b" "id::text")" "1,2"
+check "filter refusal: control: NOT b on the boolean partition prunes the true file (Files Pruned: 1)" \
+	"$(fp "SELECT * FROM boolpb WHERE NOT b")" "1"
+
+# An identity partition on an Iceberg time, declared int. timep: ids 1, 2 at
+# 01:00 and id 3 at 02:00; the cells are microseconds.
+MD_TP="$(ls "$DCWH"/db/timep/metadata/*.metadata.json | sort | tail -1)"
+q "CREATE FOREIGN TABLE timepi (id bigint, t int)
+   SERVER ice OPTIONS (metadata_path '$MD_TP')" >/dev/null
+q "CREATE FOREIGN TABLE timepb (id bigint, t bigint)
+   SERVER ice OPTIONS (metadata_path '$MD_TP')" >/dev/null
+check "filter refusal: a full scan of a time identity partition declared int is refused (42804)" \
+	"$(fr_state "SELECT * FROM timepi" timepi t integer time time)" "42804"
+check "filter refusal: t = 5 (partition prunes every file) on a time declared int is refused (42804)" \
+	"$(fr_state "SELECT count(*) FROM timepi WHERE t = 5" timepi t integer time time)" "42804"
+check "filter refusal: control: a bigint over the time partition returns ids 1 and 2 for 01:00" \
+	"$(fr_rows "timepb WHERE t = 3600000000" "id::text")" "1,2"
+check "filter refusal: control: t = 01:00 in microseconds on the bigint prunes the 02:00 file (Files Pruned: 1)" \
+	"$(fp "SELECT * FROM timepb WHERE t = 3600000000")" "1"
+
+# Temporal transforms read a date or timestamp column the reader refuses: a date
+# over an Iceberg timestamp or timestamptz (year), a timestamp or timestamptz over
+# an Iceberg date (day, month). A constant before 1900 pruned every file.
+q "CREATE FOREIGN TABLE tyd (id bigint, ts date)
+   SERVER ice OPTIONS (metadata_path '${MD_ty:-}')" >/dev/null
+check "filter refusal: ts < 1900-01-01 (year prunes every file) on a date over an Iceberg timestamp is refused (42804)" \
+	"$(fr_state "SELECT count(*) FROM tyd WHERE ts < DATE '1900-01-01'" tyd ts date timestamp timestamp)" "42804"
+q "CREATE FOREIGN TABLE tzd (id bigint, tt date)
+   SERVER ice OPTIONS (metadata_path '${MD_yz:-}')" >/dev/null
+check "filter refusal: tt < 1900-01-01 (year prunes every file) on a date over an Iceberg timestamptz is refused (42804)" \
+	"$(fr_state "SELECT count(*) FROM tzd WHERE tt < DATE '1900-01-01'" tzd tt date "timestamptz" "timestamp with time zone")" "42804"
+q "CREATE FOREIGN TABLE dts (id bigint, dt timestamp)
+   SERVER ice OPTIONS (metadata_path '${MDY:-}')" >/dev/null
+check "filter refusal: dt < 1900-01-01 (day prunes every file) on a timestamp over an Iceberg date is refused (42804)" \
+	"$(fr_state "SELECT count(*) FROM dts WHERE dt < TIMESTAMP '1900-01-01'" dts dt "timestamp without time zone" date date)" "42804"
+q "CREATE FOREIGN TABLE mdz (id bigint, dt timestamptz)
+   SERVER ice OPTIONS (metadata_path '${MD_mo:-}')" >/dev/null
+check "filter refusal: dt < 1900-01-01 (month prunes every file) on a timestamptz over an Iceberg date is refused (42804)" \
+	"$(fr_state "SELECT count(*) FROM mdz WHERE dt < TIMESTAMPTZ '1900-01-01 00:00+00'" mdz dt "timestamp with time zone" date date)" "42804"
+# A date identity partition declared bigint: the reader widens only a plain int
+# into a bigint, never a date, and dt = 5 pruned both files on the day numbers.
+q "CREATE FOREIGN TABLE evd8 (id bigint, dt bigint, amount int)
+   SERVER ice OPTIONS (metadata_path '${MDD:-}')" >/dev/null
+check "filter refusal: dt = 5 (partition prunes every file) on a bigint over an Iceberg date is refused (42804)" \
+	"$(fr_state "SELECT count(*) FROM evd8 WHERE dt = 5" evd8 dt bigint date date)" "42804"
+
+# The other declarations the reader refuses for an Iceberg int, now refused by
+# name up front: a bool, a text and a varchar column.
+check "filter refusal: b < true on a bool over an Iceberg int is refused up front (42804)" \
+	"$(fr_state "SELECT * FROM booli WHERE b < true" booli b boolean int integer)" "42804"
+check "filter refusal: k = 'a' on a text column over an Iceberg int is refused up front (42804)" \
+	"$(fr_state "SELECT * FROM byintt WHERE k = 'a'" byintt k text int integer)" "42804"
+q "CREATE FOREIGN TABLE byv (k varchar)
+   SERVER ice OPTIONS (metadata_path '$MD_BY')" >/dev/null
+check "filter refusal: a full scan of an Iceberg int declared varchar is refused up front (42804)" \
+	"$(fr_state "SELECT * FROM byv" byv k "character varying" int integer)" "42804"
 
 # ---- an invalid option is rejected by the validator -------------------------
 check "an unknown table option is refused (FDW_INVALID_OPTION_NAME)" \

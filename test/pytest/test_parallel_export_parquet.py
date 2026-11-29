@@ -24,7 +24,8 @@ created), and "still up" also needs the server log's count of backends killed by
 signal unmoved since setup: a fresh connection answers again after crash recovery.
 
 ON A PRIVATE DATABASE. Files the backend writes live in `server_dir`. Four workers at
-most, inside the cluster's default max_worker_processes of 8.
+most, inside the cluster's default max_worker_processes of 8, except the #2191 arm,
+which checks that six fit and seven do not.
 """
 import os
 import pathlib
@@ -231,6 +232,194 @@ def _cancel_run(dsn, target, out):
         out.append(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
 
 
+def _self_lock_export(dsn, setup, table, target):
+    """-> "SQLSTATE|message" of the error, or "none|<rows returned>", for BEGIN; setup;
+    the export of table; COMMIT in one session under a 5 s statement_timeout (#2183).
+    The timeout makes the old wait a 57014 rather than a hang. A failure that never
+    reached the server is a query_error()."""
+    try:
+        with psycopg.connect(dsn) as conn:
+            conn.execute("SET statement_timeout = '5s'")
+            conn.execute(setup)
+            row = conn.execute(f"SELECT pgcolumnar.parallel_export_parquet('{table}'::regclass, "
+                               f"'{target}', 2)").fetchone()
+            conn.commit()
+    except psycopg.Error as exc:
+        if exc.sqlstate is None:
+            return _err(exc)
+        return f"{exc.sqlstate}|{exc.diag.message_primary or ''}"
+    return f"none|{row[0] if row else None}"
+
+
+# ---- #2245: the caller waits for its workers in the lock manager -------------
+def _qx_sess(dsn, app, stmts, options=None, out=None):
+    """Run stmts in order on one autocommit connection named app. -> (error, last):
+    error is "SQLSTATE message" of the first error or None, last the first column of
+    the last statement that returned a row. A failure that never reached the server
+    is a query_error()."""
+    err, last = None, None
+    try:
+        kw = {"application_name": app, "autocommit": True}
+        if options:
+            kw["options"] = options
+        with psycopg.connect(dsn, **kw) as conn:
+            for sql in stmts:
+                cur = conn.execute(sql)
+                if cur.description is not None:
+                    row = cur.fetchone()
+                    if row is not None:
+                        last = row[0]
+    except psycopg.Error as exc:
+        err = _err(exc) if exc.sqlstate is None else f"{exc.sqlstate} {exc.diag.message_primary or ''}"
+    if out is not None:
+        out.append((err, last))
+    return err, last
+
+
+def _qx_result(res):
+    err, last = res
+    return err if err else f"no error ({last})"
+
+
+def _qx_wait_lock(db, app, table, mode):
+    """Return once session app holds mode on table, up to 5 s."""
+    for _ in range(100):
+        if db.one("SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) "
+                  f"WHERE a.application_name = '{app}' AND l.relation = '{table}'::regclass "
+                  f"AND l.mode = '{mode}' AND l.granted") == 1:
+            return
+        time.sleep(0.05)
+
+
+def _qx_under(ms, limit):
+    return f"under {limit} s" if ms < limit * 1000 else f"took {ms} ms"
+
+
+def _qx_queue(db, dsn, target, locked, d):
+    """-> "export | time | other session | rows read back". The caller selects from
+    locked, waits until an ACCESS EXCLUSIVE request on locked queues behind it, then
+    exports target with 2 workers. The caller's wait is bounded at 10 s, the other
+    session's at 20 s."""
+    out = []
+    b = threading.Thread(target=_qx_sess, daemon=True, args=(dsn, "pexport_qx_b", [
+        "BEGIN", f"SELECT count(*) FROM {locked}",
+        "DO $$ BEGIN FOR i IN 1..400 LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_locks WHERE relation = "
+        f"'{locked}'::regclass AND mode = 'AccessExclusiveLock' AND NOT granted); PERFORM pg_sleep(0.02); "
+        "END LOOP; END $$",
+        "SET statement_timeout = '10s'",
+        f"SELECT pgcolumnar.parallel_export_parquet('{target}'::regclass, '{d}', 2)", "COMMIT"]),
+        kwargs={"out": out})
+    b.start()
+    _qx_wait_lock(db, "pexport_qx_b", locked, "AccessShareLock")
+    t0 = time.monotonic()
+    ea, _ = _qx_sess(dsn, "pexport_qx_a", ["SET statement_timeout = '20s'", "BEGIN",
+                                           f"LOCK TABLE {locked} IN ACCESS EXCLUSIVE MODE", "COMMIT"])
+    b.join(timeout=60)
+    ms = int((time.monotonic() - t0) * 1000)
+    res = out[0] if out else ("the export did not return", None)
+    rows = db.one(f"SELECT count(*) FROM pgcolumnar.read_parquet('{d}') AS t({RB})")
+    return (f"{_qx_result(res)} | {_qx_under(ms, 6)} | other session {ea or 'locked'} | "
+            f"{_shown(rows)} rows read back")
+
+
+def _qx_cycle(db, dsn, d):
+    """-> "outcome | time": a session holding ACCESS EXCLUSIVE on t_lk waits for a lock
+    the caller holds once the caller waits for t_lk."""
+    out = []
+    a = threading.Thread(target=_qx_sess, daemon=True, args=(dsn, "pexport_qx_c", [
+        "SET statement_timeout = '20s'", "BEGIN", "LOCK TABLE t_lk IN ACCESS EXCLUSIVE MODE",
+        "DO $$ BEGIN FOR i IN 1..400 LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_locks WHERE relation = "
+        "'t_lk'::regclass AND NOT granted); PERFORM pg_sleep(0.02); END LOOP; END $$",
+        "LOCK TABLE t_lk_other IN SHARE MODE", "COMMIT"]), kwargs={"out": out})
+    a.start()
+    _qx_wait_lock(db, "pexport_qx_c", "t_lk", "AccessExclusiveLock")
+    t0 = time.monotonic()
+    eb, _ = _qx_sess(dsn, "pexport_qx_d", [
+        "BEGIN", "INSERT INTO t_lk_other VALUES (1)", "SET statement_timeout = '10s'",
+        f"SELECT pgcolumnar.parallel_export_parquet('t_lk'::regclass, '{d}', 2)", "ROLLBACK"])
+    a.join(timeout=60)
+    ms = int((time.monotonic() - t0) * 1000)
+    ea = out[0][0] if out else "the other session did not return"
+    if (ea and ea.startswith("40P01") and not eb) or (eb and eb.startswith("40P01") and not ea):
+        outcome = "one side 40P01, the other went on"
+    else:
+        outcome = f"A {ea or 'committed'}, B {eb or 'exported'}"
+    return f"{outcome} | {_qx_under(ms, 5)}"
+
+
+def _qx_lock_timeout(db, dsn, d):
+    """-> "error | time": another session holds ACCESS EXCLUSIVE on t_lk for 6 s; the
+    caller's lock_timeout is 1 s."""
+    h = threading.Thread(target=_qx_sess, daemon=True, args=(dsn, "pexport_qx_h", [
+        "BEGIN", "LOCK TABLE t_lk IN ACCESS EXCLUSIVE MODE", "SELECT pg_sleep(6)", "COMMIT"]))
+    h.start()
+    _qx_wait_lock(db, "pexport_qx_h", "t_lk", "AccessExclusiveLock")
+    t0 = time.monotonic()
+    res = _qx_sess(dsn, "pexport_qx_t", [f"SELECT pgcolumnar.parallel_export_parquet('t_lk'::regclass, '{d}', 2)"],
+                   options="-c statement_timeout=10s -c lock_timeout=1s")
+    ms = int((time.monotonic() - t0) * 1000)
+    h.join(timeout=30)
+    return f"{_qx_result(res)} | {_qx_under(ms, 4)}"
+
+
+def _qx_victim(db, dsn, d):
+    """-> "caller's error | what its detail names | time". A cycle of hard edges in
+    which the one worker is the likely victim: the caller waits for its run lock, the
+    worker for another session's ACCESS EXCLUSIVE on pgcolumnar.row_group, and that
+    session for SHARE on t_wv_w, which the caller wrote. The worker is first held at
+    leaf t_wv1 by a third session's ACCESS EXCLUSIVE request queued behind the caller,
+    and the other session takes row_group meanwhile. The caller and that session run
+    with deadlock_timeout 10 s, so the worker checks first."""
+    out, detail = [], []
+
+    def caller():
+        try:
+            with psycopg.connect(dsn, application_name="pexport_qx_vb", autocommit=True) as conn:
+                for sql in ["SET deadlock_timeout = '10s'", "BEGIN", "INSERT INTO t_wv_w VALUES (1)",
+                            "LOCK TABLE t_wv1 IN ACCESS SHARE MODE",
+                            "DO $$ BEGIN FOR i IN 1..400 LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_locks WHERE "
+                            "relation = 't_wv1'::regclass AND mode = 'AccessExclusiveLock' AND NOT granted); "
+                            "PERFORM pg_sleep(0.02); END LOOP; END $$",
+                            "SET statement_timeout = '10s'"]:
+                    conn.execute(sql)
+                row = conn.execute(f"SELECT pgcolumnar.parallel_export_parquet('t_wv'::regclass, '{d}', 1)").fetchone()
+                conn.execute("ROLLBACK")
+            out.append(f"no error ({row[0]})")
+        except psycopg.Error as exc:
+            out.append(_err(exc) if exc.sqlstate is None else f"{exc.sqlstate} {exc.diag.message_primary or ''}")
+            detail.append(exc.diag.message_detail or "")
+
+    b = threading.Thread(target=caller, daemon=True)
+    b.start()
+    _qx_wait_lock(db, "pexport_qx_vb", "t_wv1", "AccessShareLock")
+    t0 = time.monotonic()
+    c = threading.Thread(target=_qx_sess, daemon=True, args=(dsn, "pexport_qx_vc", [
+        "SET statement_timeout = '20s'", "BEGIN", "LOCK TABLE t_wv1 IN ACCESS EXCLUSIVE MODE", "COMMIT"]))
+    c.start()
+    _qx_sess(dsn, "pexport_qx_va", [
+        "SET statement_timeout = '20s'", "SET deadlock_timeout = '10s'", "BEGIN",
+        "DO $$ BEGIN FOR i IN 1..400 LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_locks WHERE relation = "
+        "'t_wv1'::regclass AND mode = 'AccessShareLock' AND NOT granted); PERFORM pg_sleep(0.02); END LOOP; END $$",
+        "LOCK TABLE pgcolumnar.row_group IN ACCESS EXCLUSIVE MODE", "LOCK TABLE t_wv_w IN SHARE MODE", "COMMIT"])
+    b.join(timeout=60)
+    ms = int((time.monotonic() - t0) * 1000)
+    c.join(timeout=30)
+    said = out[0] if out else "the export did not return"
+    det = detail[0] if detail else ""
+    names = ("detail names the run lock"
+             if re.search(r"waits for ShareLock on advisory lock \[[0-9]+,[0-9]+,0,108\]", det)
+             else f"detail [{det.splitlines()[0] if det else ''}]")
+    return f"{said} | {names} | {_qx_under(ms, 8)}"
+
+
+def _qx_lock_waits_logged(cluster):
+    try:
+        text = (cluster.datadir / "server.log").read_text(errors="replace")
+    except OSError as exc:
+        return query_error(f"server log unreadable: {exc}")
+    return text.count("still waiting for ShareLock on advisory lock")
+
+
 @pytest.fixture(scope="module")
 def pep(pgc_cluster, server_dir):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -390,6 +579,63 @@ def pep(pgc_cluster, server_dir):
         except psycopg.Error as exc:
             r["cap n"] = _err(exc)
         r["cap dir"] = w / "capdir"
+
+        # ---- a lock the caller holds is refused, not waited on (#2183)
+        db.run(f"CREATE TABLE t_lk ({COLS}) USING pgcolumnar")
+        db.run(f"INSERT INTO t_lk {GEN_TX_COMMITTED}")
+        db.run("CREATE TABLE t_lk_other (a int)")
+        for key, setup, table in (
+                ("lk ael", "LOCK TABLE t_lk IN ACCESS EXCLUSIVE MODE", "t_lk"),
+                ("lk trunc", "TRUNCATE t_lk", "t_lk"),
+                ("lk share", "LOCK TABLE t_lk IN SHARE MODE", "t_lk"),
+                ("lk other", "LOCK TABLE t_lk_other IN ACCESS EXCLUSIVE MODE", "t_lk"),
+                ("lk leaf", "LOCK TABLE t_p1 IN ACCESS EXCLUSIVE MODE", "t_part"),
+                ("lk subx", "SAVEPOINT s; LOCK TABLE t_lk IN ACCESS EXCLUSIVE MODE", "t_lk")):
+            r[key] = _self_lock_export(dsn, setup, table, w / key.replace(" ", "_"))
+        # the HINT of the ACCESS EXCLUSIVE refusal (#2215, #2226 review)
+        try:
+            with psycopg.connect(dsn) as conn:
+                conn.execute("SET statement_timeout = '5s'")
+                conn.execute("LOCK TABLE t_lk IN ACCESS EXCLUSIVE MODE")
+                conn.execute(f"SELECT pgcolumnar.parallel_export_parquet('t_lk'::regclass, '{w / 'lk_hint'}', 2)")
+                conn.commit()
+            r["lk hint"] = "no error"
+        except psycopg.Error as exc:
+            r["lk hint"] = (exc.diag.message_hint or "no hint") if exc.sqlstate else _err(exc)
+
+        # ---- #2245: the caller waits for its workers in the lock manager
+        r["qx single"] = _qx_queue(db, dsn, "t_lk", "t_lk", w / "qx_single")
+        r["qx leaf"] = _qx_queue(db, dsn, "t_part", "t_p1", w / "qx_leaf")
+        r["qx cycle"] = _qx_cycle(db, dsn, w / "qx_cycle")
+        r["qx lock timeout"] = _qx_lock_timeout(db, dsn, w / "qx_lt")
+        lw_before = _qx_lock_waits_logged(pgc_cluster)
+        got = _qx_result(_qx_sess(dsn, "pexport_qx_n", [
+            f"SELECT pgcolumnar.parallel_export_parquet('t_col'::regclass, '{w}/qx_1ms', 2)"],
+            options="-c statement_timeout=30s -c lock_timeout=1ms -c deadlock_timeout=1ms -c log_lock_waits=on"))
+        lw_after = _qx_lock_waits_logged(pgc_cluster)
+        logged = (lw_after - lw_before if isinstance(lw_before, int) and isinstance(lw_after, int)
+                  else f"no reading ({lw_before}, {lw_after})")
+        r["qx 1ms"] = f"{got} | {logged} lock waits logged"
+        shown = []
+        try:
+            with psycopg.connect(dsn, application_name="pexport_qx_g") as conn:
+                conn.execute("SET LOCAL lock_timeout = '2s'")
+                conn.execute("SET LOCAL log_lock_waits = on")
+                shown.append(conn.execute("SELECT pgcolumnar.parallel_export_parquet("
+                                          f"'t_lk'::regclass, '{w}/qx_guc', 2)").fetchone()[0])
+                shown.append(conn.execute("SHOW lock_timeout").fetchone()[0])
+                shown.append(conn.execute("SHOW log_lock_waits").fetchone()[0])
+                conn.commit()
+            r["qx guc"] = "|".join(str(x) for x in shown)
+        except psycopg.Error as exc:
+            r["qx guc"] = _err(exc) if exc.sqlstate is None else f"{exc.sqlstate} {exc.diag.message_primary or ''}"
+
+        db.run(f"CREATE TABLE t_wv ({COLS}) PARTITION BY RANGE (id)")
+        db.run("CREATE TABLE t_wv1 PARTITION OF t_wv FOR VALUES FROM (MINVALUE) TO (10001) USING pgcolumnar")
+        db.run("CREATE TABLE t_wv2 PARTITION OF t_wv FOR VALUES FROM (10001) TO (MAXVALUE) USING pgcolumnar")
+        db.run(f"INSERT INTO t_wv {GEN_TX_COMMITTED}")
+        db.run("CREATE TABLE t_wv_w (a int)")
+        r["qx victim"] = _qx_victim(db, dsn, w / "qx_victim")
 
         r["up"] = _survived(pgc_cluster, db, before)
         yield r
@@ -637,3 +883,164 @@ def test_pexport_workers_use_the_callers_group_byte_cap(pep, expect):
         groups = f"unreadable: {exc}"
     expect.text(f"{_shown(pep['cap n'])}|{groups}", "4000|4000|21",
                 "the workers cut row groups at the caller's export_group_bytes: 4000 rows of 3000 bytes under a 65536-byte cap, at most 21 rows a group")
+
+
+@pytest.mark.parametrize("key,want,name", [
+    ("lk ael", '55000|pgcolumnar.parallel_export_parquet cannot run while this transaction holds AccessExclusiveLock'
+     ' on "t_lk"',
+     "parallel_export_parquet after LOCK TABLE IN ACCESS EXCLUSIVE MODE in the same transaction is refused"
+     " with 55000, not waited on (#2183)"),
+    ("lk trunc", '55000|pgcolumnar.parallel_export_parquet cannot run while this transaction holds AccessExclusiveLock'
+     ' on "t_lk"',
+     "parallel_export_parquet after TRUNCATE in the same transaction is refused with 55000, not waited on (#2183)"),
+    ("lk share", "none|20000",
+     "parallel_export_parquet after LOCK TABLE IN SHARE MODE in the same transaction still exports (#2183)"),
+    ("lk other", "none|20000",
+     "parallel_export_parquet while the transaction holds ACCESS EXCLUSIVE on another table still exports (#2183)"),
+    ("lk leaf", '55000|pgcolumnar.parallel_export_parquet cannot run while this transaction holds AccessExclusiveLock'
+     ' on "t_p1"',
+     "parallel_export_parquet of a partitioned table after LOCK TABLE on one leaf IN ACCESS EXCLUSIVE MODE is"
+     " refused with 55000 (#2183)"),
+    ("lk subx", "25001|cannot export a snapshot from a subtransaction",
+     "parallel_export_parquet in a savepoint after LOCK TABLE IN ACCESS EXCLUSIVE MODE keeps the subtransaction"
+     " refusal 25001 (#2183)")])
+def test_pexport_a_lock_the_caller_holds_is_refused_not_waited_on(pep, expect, key, want, name):
+    """#2183: the workers take ACCESS SHARE on the table, or each leaf, in their own
+    transactions, outside the caller's lock group, and the caller waits for them on a
+    latch. A caller holding ACCESS EXCLUSIVE (LOCK TABLE, TRUNCATE) waited until
+    statement_timeout; it is now refused with 55000, by SQLSTATE and message. A lock
+    the workers do not conflict with still exports the committed rows."""
+    expect.text(_shown(pep[key]), want, name)
+
+
+def test_pexport_lock_refusal_hint_does_not_name_the_projection_functions(pep, expect):
+    """#2215, #2226 review: the refusal's add_projection and drop_projection clause is
+    parallel_copy's alone. Their SHARE and SHARE ROW EXCLUSIVE do not conflict with the
+    export workers' ACCESS SHARE, so export's HINT must not name them."""
+    expect.text(_shown(pep["lk hint"]),
+                "Run it in a transaction that does not hold that lock, for example before the LOCK TABLE or"
+                " TRUNCATE, or after COMMIT.",
+                "parallel_export_parquet refused after LOCK TABLE IN ACCESS EXCLUSIVE MODE gives a HINT that does"
+                " not name add_projection or drop_projection (#2215)")
+
+
+def test_pexport_queued_access_exclusive_on_the_table_does_not_hang(pep, expect):
+    """#2245: ACCESS EXCLUSIVE queued behind the caller's ACCESS SHARE; the workers
+    queued behind it, and the caller waited for them on a latch, which the deadlock
+    detector does not follow. The caller now waits on the workers' run locks."""
+    expect.text(pep["qx single"], f"no error ({NC}) | under 6 s | other session locked | {NC} rows read back",
+                "parallel_export_parquet with ACCESS EXCLUSIVE on the table queued behind the caller exports within 6 s, not a wait until statement_timeout, and the other session then gets its lock (#2245)")
+
+
+def test_pexport_queued_access_exclusive_on_a_leaf_does_not_hang(pep, expect):
+    expect.text(pep["qx leaf"], f"no error ({NPART}) | under 6 s | other session locked | {NPART} rows read back",
+                "parallel_export_parquet of a partitioned table with ACCESS EXCLUSIVE on one leaf queued behind the caller exports within 6 s, not a wait until statement_timeout, and the other session then gets its lock (#2245)")
+
+
+def test_pexport_control_a_cycle_through_the_dispatcher_ends_in_40p01(pep, expect):
+    """The dispatcher waits for the table in the lock manager before any worker
+    starts, so this cycle was already seen on main."""
+    expect.text(pep["qx cycle"], "one side 40P01, the other went on | under 5 s",
+                "control: a session holding ACCESS EXCLUSIVE on the table that then waits for a lock the parallel_export_parquet caller holds gets 40P01 on one side within 5 s (#2245)")
+
+
+def test_pexport_the_callers_lock_timeout_bounds_its_wait_for_the_table(pep, expect):
+    expect.text(pep["qx lock timeout"], "55P03 canceling statement due to lock timeout | under 4 s",
+                "the caller's lock_timeout of 1 s ends a parallel_export_parquet that waits for another session's ACCESS EXCLUSIVE on the table with 55P03 within 4 s (#2245)")
+
+
+def test_pexport_the_waits_on_the_workers_ignore_lock_timeout_and_are_not_logged(pep, expect):
+    """The run-lock waits are waits for the export, not lock contention."""
+    expect.text(pep["qx 1ms"], f"no error ({NSRC}) | 0 lock waits logged",
+                "parallel_export_parquet under lock_timeout 1 ms, deadlock_timeout 1 ms and log_lock_waits on still exports, and logs no wait for its workers (#2245)")
+
+
+def test_pexport_the_callers_settings_read_back_unchanged(pep, expect):
+    expect.text(pep["qx guc"], f"{NC}|2s|on",
+                "the caller's lock_timeout and log_lock_waits read back unchanged after parallel_export_parquet in the same transaction (#2245)")
+
+
+def test_pexport_a_worker_deadlock_victim_reaches_the_caller_as_40p01(pep, expect):
+    """#2245: whichever process the deadlock detector picks, the caller reports 40P01.
+    The worker's error, with its detail, is re-raised by the caller, not "exited
+    without reporting a result"."""
+    expect.text(pep["qx victim"],
+                "40P01 pgcolumnar.parallel_export_parquet worker 0 failed: deadlock detected | detail names the run lock | under 8 s",
+                "a parallel_export_parquet worker chosen as the deadlock victim reaches the caller as 40P01 with the cycle in its detail, within 8 s (#2245)")
+
+
+_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8}
+
+
+def _doc_counts(page):
+    """Every explicit worker count in a page's parallel_export_parquet calls."""
+    text = (SRCDIR / "docs" / page).read_text()
+    return [int(n) for n in re.findall(r"parallel_export_parquet\('[^']*', *'[^']*', *([0-9]+)", text)]
+
+
+def _doc_figure(page):
+    """The page's default-server worker figure ("of 8 fits six workers" or "of 8, six
+    workers fit"), or None."""
+    text = " ".join((SRCDIR / "docs" / page).read_text().split())
+    m = re.search(r"of 8,? (?:fits ([a-z]+) workers|([a-z]+) workers fit)", text)
+    return _WORDS.get((m.group(1) or m.group(2))) if m else None
+
+
+def test_pexport_the_documented_worker_counts_fit_a_default_server(pep, pgc_cluster, server_dir, expect):
+    """#2191: each worker takes one background worker slot, and the server's own
+    background workers hold slots too. The docs asked for 8 workers, which failed on a
+    table of 7 or more row groups at the default max_worker_processes = 8. Every
+    explicit count on each page is read from the page and exported with, from a table
+    of 16 row groups. The figure the SQL reference and the user guide give is the
+    largest that fits: it exports, and one worker more is refused with 53000."""
+    db = _Db(pgc_cluster.dsn(dbname=DB))
+    expect.text(db.one("SELECT (setting = boot_val)::text FROM pg_settings WHERE name = 'max_worker_processes'"), "true",
+                "premise: the cluster runs at the default max_worker_processes")
+    db.run("CREATE TABLE t_docw (id int, txt text) USING pgcolumnar")
+    db.run("SELECT pgcolumnar.set_options('t_docw'::regclass, stripe_row_limit => 1000)")
+    db.run("INSERT INTO t_docw SELECT g, 'r' || g FROM generate_series(1, 16000) g")
+    expect.num(db.one("SELECT count(*) FROM pgcolumnar.row_group r JOIN pgcolumnar.storage s USING (storage_id) "
+                      "WHERE s.relation_oid = 't_docw'::regclass"), 16,
+               "premise: the documented-count table holds 16 row groups, more than any count tried")
+    # The earlier tests' workers must have exited, or they still hold slots. Bounded.
+    deadline = time.monotonic() + 10
+    while db.one("SELECT count(*) FROM pg_stat_activity "
+                 "WHERE backend_type LIKE 'pgcolumnar parallel_export%'") != 0 and time.monotonic() < deadline:
+        time.sleep(0.05)
+    out = server_dir / "pep_docw"
+    out.mkdir(exist_ok=True)
+    out.chmod(0o777)
+    seq = iter(range(1, 1000))
+
+    def export(n):
+        """-> rows exported, or "SQLSTATE: message" for a refusal."""
+        sql = f"SELECT pgcolumnar.parallel_export_parquet('t_docw'::regclass, '{out}/docw_{next(seq)}', {n})"
+        try:
+            with psycopg.connect(db.dsn, autocommit=True) as conn:
+                return str(conn.execute(sql).fetchone()[0])
+        except psycopg.Error as exc:
+            return f"{exc.sqlstate}: {exc.diag.message_primary}"
+
+    def runs(page):
+        got = " ".join(f"{n}={export(n)}" for n in _doc_counts(page))
+        want = " ".join(f"{n}=16000" for n in _doc_counts(page))
+        return got or "no worker count found", want or "at least one worker count"
+
+    got, want = runs("how-to.md")
+    expect.text(got, want,
+                "the how-to's parallel_export_parquet worker counts export at the default max_worker_processes")
+    got, want = runs("user-guide.md")
+    expect.text(got, want,
+                "the user guide's parallel_export_parquet worker counts export at the default max_worker_processes")
+    got, want = runs("sql-reference.md")
+    expect.text(got, want,
+                "the SQL reference's parallel_export_parquet worker counts export at the default max_worker_processes")
+    fig = _doc_figure("sql-reference.md")
+    expect.text(f"sql-reference.md:{fig} user-guide.md:{_doc_figure('user-guide.md')}",
+                f"sql-reference.md:{fig} user-guide.md:{fig if fig else 'a-figure'}",
+                "the SQL reference and the user guide give the same default-server worker figure")
+    expect.text(export(fig) if fig else "no figure on the page", "16000",
+                "the documented default-server worker figure exports at the default max_worker_processes")
+    expect.text(export(fig + 1) if fig else "no figure on the page",
+                f"53000: could not register pgcolumnar parallel_export worker {(fig or 0) + 1} of {(fig or 0) + 1}",
+                "and one worker more is refused with 53000")

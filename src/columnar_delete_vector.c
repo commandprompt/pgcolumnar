@@ -22,11 +22,16 @@
 #include "columnar.h"
 
 #include "columnar_delete_vector.h"
+#include "columnar_metadata.h"
 #include "access/relation.h"
 #include "access/xact.h"
+#include "miscadmin.h"
+#include "pgstat.h"
+#include "storage/latch.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/wait_event.h"
 
 /* one chunk group's accumulated delete bits */
 typedef struct DeleteVectorChunkBuffer
@@ -331,6 +336,33 @@ delete_vector_reset_buffer(DeleteVectorBuffer *buf)
 }
 
 /*
+ * delete_flush_hold
+ *		Dev/test pause (#2268): wait pgcolumnar.delete_flush_hold_ms,
+ *		interruptibly, after a flush has taken its chunk-group locks and before
+ *		it writes any delete_vector row, so a test can run a lazy VACUUM while
+ *		a writer holds a group's lock with no row of its own in the catalog
+ *		yet. Reports wait event Extension. Zero (the default) returns at once.
+ */
+static void
+delete_flush_hold(void)
+{
+	long		remaining = (long) pgcolumnar_delete_flush_hold_ms;
+
+	while (remaining > 0)
+	{
+		long		slice = Min(remaining, 1000L);
+		int			rc;
+
+		rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+					   slice, PG_WAIT_EXTENSION);
+		if (rc & WL_LATCH_SET)
+			ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+		remaining -= slice;
+	}
+}
+
+/*
  * delete_vector_flush_buffer
  *		Apply one buffer's accumulated marks to the catalog and empty it. Each
  *		chunk group is upserted exactly once, so no catalog tuple is updated
@@ -356,13 +388,35 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		pushedSnapshot = true;
 	}
 
+	/* before any lock below: see PgColumnarRaiseStorageRowBeforeDelete (#2184) */
+	PgColumnarRaiseStorageRowBeforeDelete(buf->storageId);
+
+	/*
+	 * The chunk-group lock (class 101) of every group in this flush, in the
+	 * sorted order (issue #4), BEFORE the same-row check below. It is held to
+	 * commit, and every flush that marks a row of a group takes it, so once a
+	 * flush holds them all, any other writer of these rows has committed or
+	 * aborted, and the check's committed read sees its marks. That wait is what
+	 * serializes two writers of one row, so the check never waits on a
+	 * row-identity lock (#2184): see PgColumnarSerializeFlushRows. The upsert
+	 * below takes each lock again, which the lock manager makes a no-op.
+	 */
+	foreach(lc, buf->chunks)
+	{
+		DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(lc);
+
+		PgColumnarLockChunkGroup(buf->storageId, chunk->stripeId);
+	}
+
+	/* the group locks are held and no delete_vector row is written yet */
+	delete_flush_hold();
+
 	/*
 	 * issue #5: before writing the delete marks, serialize the rows being flushed
-	 * as deleted against concurrent writers of the same rows, taking their
-	 * row-identity locks in one sorted batch (deadlock-free) and raising a
+	 * as deleted against concurrent writers of the same rows: raise a
 	 * serialization_failure on a committed conflict. Collect the row numbers from
 	 * the sorted chunks first, so the batch is ordered the same way for every
-	 * transaction, exactly like the chunk-group locks below.
+	 * transaction, exactly like the chunk-group locks above.
 	 */
 	{
 		uint64		nrows = 0;
@@ -480,7 +534,18 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 void
 PgColumnarFlushDeleteVectorForRelation(Relation rel)
 {
-	Oid			relid = RelationGetRelid(rel);
+	PgColumnarFlushDeleteVectorForRelid(RelationGetRelid(rel));
+}
+
+/*
+ * PgColumnarFlushDeleteVectorForRelid
+ *		The same, by relation OID, for a caller that has a plan rather than an
+ *		open relation (the index-only-scan flush at executor start, #2169).
+ *		Does nothing when this backend holds no marks for the relation.
+ */
+void
+PgColumnarFlushDeleteVectorForRelid(Oid relid)
+{
 	SubTransactionId current = GetCurrentSubTransactionId();
 	ListCell   *lc;
 
