@@ -414,6 +414,7 @@ behaviour, the source of that number is named.
 - [366. test_vacuum_retire_visibility.py: a reader during lazy VACUUM's retirement does not bring back a deleted row as NULLs](#366-test_vacuum_retire_visibilitypy-a-reader-during-lazy-vacuums-retirement-does-not-bring-back-a-deleted-row-as-nulls)
 - [367. test_vacuum_retire_snapshot.py: a group lazy VACUUM retires stays retired when another session reads it meanwhile](#367-test_vacuum_retire_snapshotpy-a-group-lazy-vacuum-retires-stays-retired-when-another-session-reads-it-meanwhile)
 - [368. test_autovacuum_verb_txn.py: the maintenance daemon runs each verb in a transaction of its own](#368-test_autovacuum_verb_txnpy-the-maintenance-daemon-runs-each-verb-in-a-transaction-of-its-own)
+- [369. test_am_oid_reinstall.py: a columnar table made after the extension is reinstalled is recognised as columnar](#369-test_am_oid_reinstallpy-a-columnar-table-made-after-the-extension-is-reinstalled-is-recognised-as-columnar)
 
 ## 1. How to read a test in here
 
@@ -4633,6 +4634,9 @@ Ports `test/iceberg_fdw.sh`, every check name one for one: `compare_to_bash.py` 
 | `test_a_text_column_over_an_iceberg_int_is_refused_with_a_filter_too` | #2086: a `text` column over the same Iceberg `int` is refused (42804) by `k = 'a'`, which must not be bucket-pruned with an int's hash and return nothing |
 | `test_a_name_column_over_an_iceberg_int_bucket_is_refused_with_a_filter_too` | #2086: a `name` column over the same Iceberg `int` is refused (42804) by `k = 'a'::text`, which must not be bucket-pruned and return nothing |
 | `test_bucket_pruning_keeps_a_field_after_a_gated_decimal_bucket_field` | #2086: `two` is partitioned by `bucket[2]` of a decimal, then `bucket[4]` of an `int` `k`. The decimal field is skipped, and `k = 5` still prunes 3 of 4 files (Files Pruned: 3; bounds alone prune 1) and returns `5:1.00` |
+| `test_a_filter_does_not_hide_a_column_type_refusal` | #2190: 28 queries, one per test, each refused with 42804 and the up-front message and hint, before any file is pruned: an `int` or `smallint` over an Iceberg `long` (events) with no filter and with filters that prune every file, one file or none by partition and by bounds; an `int` over an Iceberg `long` promoted from `int` (prom) with filters that prune the INT64 file, every file or keep only it, and over the promoted metadata version whose files are all still INT32; an `int` over a `boolean` and over a `time` identity partition; a `date` over a `timestamp` and a `timestamptz` (year), a `timestamp` and a `timestamptz` over a `date` (day, month), a `bigint` over a `date` identity partition; and `int` over a `string`, `bool`, `text` and `varchar` over an `int` |
+| `test_a_column_type_the_reader_accepts_still_returns_its_rows` | #2190's controls: 8 queries over column types the reader accepts (a `bigint` over a `long`, a `bigint` over an `int`, an `int` before the promotion, a `bigint` over the promoted long, a `bool` over a `boolean` partition, a `bigint` over a `time` partition) return their exact rows |
+| `test_a_column_type_the_reader_accepts_still_prunes` | #2190's controls: 8 queries over the same column types still prune the files their partition values or bounds exclude (exact Files Pruned counts) |
 | `test_an_unknown_table_option_is_refused` | the validator, by SQLSTATE `HV00D` rather than by message text |
 | `test_a_plan_with_no_pruning_marker_is_not_read_as_zero` | a plan that never mentions `Files Pruned` is not read as 0; needs no server |
 
@@ -7689,7 +7693,7 @@ The pytest twin of `test/settings_reference.sh` (#1341 items 42, 57 and 83), eve
 
 ## 117. test_large_values.py: megabyte-scale values are stored exactly
 
-The pytest twin of `test/large_values.sh` (#1341, #432), every check by the shell's name. A columnar table has no TOAST table: the writer detoasts each value and stores it inline. A 1 MB value, two 16 MB incompressible values and a 200 MB compressible one go into heap and are copied to a columnar table; then an UPDATE takes a value heap has TOASTed. Each must agree with heap by length and md5. Rows whose column passes 1 GB in one row group, or in one chunk group, load and are stored exactly (#2071), also when they are copied from heap, which stores them compressed: before the fix the writer built one buffer past 1 GB and the INSERT failed. The 8 KB rows must make row groups just under 256 MiB. An opt-in arm loads about 1.1 GB of incompressible text with compression off; that arm needs several GB of memory, so it is opt-in as the shell's is: it runs with `PGC_RUN_OVER_1GB=1` and otherwise declines as `UNMET_PRECONDITION`, which `expected_unrunnable.txt` lists for every major.
+The pytest twin of `test/large_values.sh` (#1341, #432), every check by the shell's name. A columnar table has no TOAST table: the writer detoasts each value and stores it inline. A 1 MB value, two 16 MB incompressible values and a 200 MB compressible one go into heap and are copied to a columnar table; then an UPDATE takes a value heap has TOASTed. Each must agree with heap by length and md5. Rows whose column passes 1 GB in one row group, or in one chunk group, load and are stored exactly (#2071), also when they are copied from heap, which stores them compressed: before the fix the writer built one buffer past 1 GB and the INSERT failed. The 8 KB rows must make row groups just under 256 MiB. An opt-in arm loads about 1.1 GB of incompressible text with compression off; that arm needs several GB of memory, so it is opt-in as the shell's is: it runs with `PGC_RUN_OVER_1GB=1` and otherwise declines as `UNMET_PRECONDITION`, which `expected_unrunnable.txt` lists for every major. A single row may take at most 1056964608 bytes uncompressed, and a value in a column whose zone map keeps a minimum and a maximum half that (#2178): a row past either limit is refused with 54000, naming the table, its size and the limit, before anything is buffered. Both sides of each limit are reached under `pgcolumnar.row_bytes_limit_test`, a test setting that lowers the limit to 1200000 bytes; the real limits are refused one byte over, copied from heap, with the backend's peak memory (`VmHWM`) under 256 MB. An opt-in arm, with its premise, loads a lone 400 MB row with `parallel_flush` on, which must flush serially; both decline without `PGC_RUN_OVER_1GB=1`, as the 1.1 GB arm does.
 
 ### Every test
 
@@ -7700,6 +7704,10 @@ The pytest twin of `test/large_values.sh` (#1341, #432), every check by the shel
 | `test_rows_past_1gb_per_chunk_group_load` | under the default row limits, 10000 rows of 120 KB load, with the right count, id sum, total length and every value intact (#2071) |
 | `test_compressed_heap_rows_past_1gb_load` | 150000 rows of 8 KB that heap stores compressed, under 20 MB in all, copy to a columnar table with the right count, id sum, total length and every value intact, so the cap counts each value at its raw size (#2071) |
 | `test_incompressible_text_past_1gb_loads` | opt-in: about 1.1 GB of incompressible text in one chunk group's rows, compression off, commits all 1100 rows at full length with the server up, each read on a fresh connection |
+| `test_the_row_size_limit_under_a_lowered_setting` | under a 1200000-byte limit: a row of exactly the limit and a text value of exactly half of it load, a row or a text value one byte over is refused with 54000 and the exact message, detail and hint, the detail names the first of two columns tied for the largest value, a json value over half the limit loads, and a transaction that rolls back to a savepoint past two refused rows commits the rows around them, with the same item pointers as a control (#2178) |
+| `test_the_real_row_size_limits_refuse_before_reading` | a row one byte over 1056964608 bytes and a text value one byte over 528482304, copied from heap, are refused with 54000 and the exact message, with the backend's peak memory under 256 MB, both tables empty and no backend dead (#2178) |
+| `test_parallel_flush_premise_for_the_lone_row_arm` | opt-in: with `parallel_flush` on, a one-row INSERT into a table of the next test's shape flushes in parallel |
+| `test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush` | opt-in: with `parallel_flush` on, a row of one 400 MB value loads exactly and its flush is serial (#2178) |
 
 ## 118. test_recovery_minimal_wal.py: tables that skip WAL survive a crash
 
@@ -15711,3 +15719,39 @@ The table is reclustered by id, then 300 rows are appended and a third of the fi
 | `test_the_locker_saw_the_paused_compact_rewrite` | the locker saw the daemon paused in its compact_rewrite |
 | `test_the_lock_table_was_granted` | a LOCK TABLE with a 1 s deadlock_timeout was granted beside the paused compact_rewrite |
 | `test_a_cancelled_verb_ends_the_pass` | after its cancelled compact_rewrite, the daemon's next verb on dl is the next pass's compact_rewrite, not a recluster |
+
+## 369. test_am_oid_reinstall.py: a columnar table made after the extension is reinstalled is recognised as columnar
+
+The twin of `test/am_oid_reinstall.sh`, with the same 23 check names (#2176). The library is preloaded and outlives the extension, so `DROP EXTENSION pgcolumnar CASCADE; CREATE EXTENSION pgcolumnar` gives the access method a new oid in a backend that already cached the old one. `PgColumnarIsColumnarRelation` kept that oid in a static and the index-only-scan planner hook kept a second copy, and neither was ever dropped. In that backend every columnar table made after the reinstall looked like a heap.
+
+Two scenarios, each on one connection. `self`: the connection warms both caches, reinstalls the extension, then makes and uses a new table. `other`: the connection warms both caches, a second connection reinstalls the extension, then the first makes and uses a new table. The ordering mark is set by a third connection, so the DROP COLUMN arm has a mark to clear on main. Every connection sets `lock_timeout` and `statement_timeout`.
+
+The fix is `PgColumnarAmOid` in `columnar_metadata.c`: one cache, dropped by a syscache callback on `AMOID`, which the index-only-scan hook calls too. Removal proof, in both harnesses on PG 17 and PG 18: on main, with no callback registered, with the callback on `NAMESPACEOID`, and with it clearing the oid only on a full reset (hashvalue 0), the same twelve checks are red. With the index-only-scan hook keeping its own cache, only its two checks are red; with `PgColumnarIsColumnarRelation` keeping its own, the other ten. With the oid cleared only from this backend's DROP hook, only the six `other` checks are red. The callback on `AMNAME` and no cache at all are equivalent and pass.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_self_premise_warmed` | self: premise: the session looked the access method up before the reinstall (`get_storage_id` of a warm-up table is not NULL) |
+| `test_self_premise_ios_hook_warmed` | self: premise: the session planned through the index-only-scan hook before the reinstall (an `Index Scan` on the warm-up table with `enable_index_only_scan = off`) |
+| `test_self_premise_new_am_oid` | self: premise: the reinstall gave the access method a new oid |
+| `test_self_rows` | self: control: the new table returns `90|4095|14995` (count, sum(a), sum(b)) after INSERT, UPDATE and DELETE |
+| `test_self_custom_scan` | self: the new table is read by `Custom Scan (PgColumnarScan)`. On main `Seq Scan` |
+| `test_self_get_storage_id` | self: `get_storage_id` of the new table is not NULL. On main 42809 "is not a columnar table" |
+| `test_self_index_only_scan_off` | self: with `enable_index_only_scan = off` (custom scan, seqscan and bitmapscan off) the plan is `Index Scan`. On main `Index Only Scan` |
+| `test_self_vacuum_sorted` | self: `vacuum_sorted(t, 'a')` runs. On main 42809 |
+| `test_self_rename_sort_key` | self: `RENAME COLUMN c TO c2` renames the declared `sort_by` to `{c2}`. On main it stays `{c}` |
+| `test_self_premise_mark_set` | self: premise: another session's `vacuum_sorted(t, 'b')` set the ordering mark `{b}/lexicographic` |
+| `test_self_drop_column_clears_mark` | self: `DROP COLUMN b` clears the ordering mark (`NULL/NULL`). On main it stays `{b}/lexicographic` |
+| `test_other_premise_warmed` | other: premise: the session looked the access method up before the reinstall (`get_storage_id` of a warm-up table is not NULL) |
+| `test_other_premise_ios_hook_warmed` | other: premise: the session planned through the index-only-scan hook before the reinstall (an `Index Scan` on the warm-up table with `enable_index_only_scan = off`) |
+| `test_other_premise_new_am_oid` | other: premise: the reinstall gave the access method a new oid |
+| `test_other_rows` | other: control: the new table returns `90|4095|14995` (count, sum(a), sum(b)) after INSERT, UPDATE and DELETE |
+| `test_other_custom_scan` | other: the new table is read by `Custom Scan (PgColumnarScan)`. On main `Seq Scan` |
+| `test_other_get_storage_id` | other: `get_storage_id` of the new table is not NULL. On main 42809 "is not a columnar table" |
+| `test_other_index_only_scan_off` | other: with `enable_index_only_scan = off` (custom scan, seqscan and bitmapscan off) the plan is `Index Scan`. On main `Index Only Scan` |
+| `test_other_vacuum_sorted` | other: `vacuum_sorted(t, 'a')` runs. On main 42809 |
+| `test_other_rename_sort_key` | other: `RENAME COLUMN c TO c2` renames the declared `sort_by` to `{c2}`. On main it stays `{c}` |
+| `test_other_premise_mark_set` | other: premise: another session's `vacuum_sorted(t, 'b')` set the ordering mark `{b}/lexicographic` |
+| `test_other_drop_column_clears_mark` | other: `DROP COLUMN b` clears the ordering mark (`NULL/NULL`). On main it stays `{b}/lexicographic` |
+| `test_no_backend_crashed_in_the_scenarios` | no `terminated by signal` in the server log during the two scenarios |

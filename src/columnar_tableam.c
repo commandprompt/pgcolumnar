@@ -108,6 +108,7 @@ int			pgcolumnar_maintenance_hold_ms = 0;	/* dev/test fault injection */
 int			pgcolumnar_rewrite_lock_timeout = 10000;	/* ms; 0 waits without limit (#2074) */
 int			pgcolumnar_vm_set_hold_ms = 0;	/* dev/test: #2059 second-pass race */
 int			pgcolumnar_flush_hold_ms = 0;	/* dev/test: #2266 flush catalog order */
+int			pgcolumnar_row_bytes_limit_test = 0;	/* dev/test: #2178 row size limit */
 int			pgcolumnar_vm_set_release_hold_ms = 0;	/* dev/test: #2268 set-to-release window */
 int			pgcolumnar_delete_flush_hold_ms = 0;	/* dev/test: #2268 flush lock-to-row window */
 
@@ -256,9 +257,6 @@ static build_simple_rel_hook_type prev_build_simple_rel_hook = NULL;
 #else
 static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
 #endif
-
-/* cached OID of the "columnar" table access method (index-only-scan hook) */
-static Oid	pgcolumnar_am_oid_cache = InvalidOid;
 
 /* our scan descriptor wraps the base scan and the reader state */
 /*
@@ -4523,14 +4521,13 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
  * editorializing on the index list. Both routes yield an identical plan.
  * ------------------------------------------------------------------------- */
 
+/* PgColumnarAmOid() is invalidated when pg_am changes (#2176) */
 static bool
 pgcolumnar_relation_is_columnar(Oid relid)
 {
-	if (pgcolumnar_am_oid_cache == InvalidOid)
-		pgcolumnar_am_oid_cache = get_am_oid("pgcolumnar", true);
+	Oid			amOid = PgColumnarAmOid();
 
-	return OidIsValid(pgcolumnar_am_oid_cache) &&
-		get_rel_relam(relid) == pgcolumnar_am_oid_cache;
+	return OidIsValid(amOid) && get_rel_relam(relid) == amOid;
 }
 
 /* GUC: when on, allow the planner to build index-only-scan paths for columnar
@@ -5351,6 +5348,24 @@ _PG_init(void)
 							NULL, NULL, NULL);
 
 	/*
+	 * A test setting for the row size limit (#2178): a row's values may take at
+	 * most PGC_WRITE_ROW_BYTES_MAX bytes, and reaching both sides of it costs a
+	 * row of 1 GB. Above 0 it replaces the limit with this many bytes. Its range
+	 * stops at the limit, so it can lower the limit but never raise it.
+	 * Superuser-only and off by default.
+	 */
+	DefineCustomIntVariable("pgcolumnar.row_bytes_limit_test",
+							"Dev/test: refuse a row whose values take more than this many "
+							"bytes uncompressed, in place of the built-in limit.",
+							"0 uses the built-in limit. A value in a column whose zone map "
+							"keeps a minimum and a maximum may take half as many bytes.",
+							&pgcolumnar_row_bytes_limit_test,
+							0, 0, (int) PGC_WRITE_ROW_BYTES_MAX,
+							PGC_SUSET,
+							GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
+	/*
 	 * The second developer pause for lazy VACUUM (#2268): before
 	 * PgColumnarVMSetVisibleForRelation gives back each row group it locked to
 	 * set its blocks, it waits this long, reporting wait event Timeout/PgSleep
@@ -5441,4 +5456,7 @@ _PG_init(void)
 
 	/* register the unique-index cache invalidation callback (issue #5) */
 	PgColumnarUniqueInit();
+
+	/* drop the cached access method oid whenever pg_am changes (#2176) */
+	PgColumnarAmOidCacheInit();
 }

@@ -287,6 +287,20 @@
 18 test_large_values.py::test_incompressible_text_past_1gb_loads unless-env PGC_RUN_OVER_1GB=1
 19 test_large_values.py::test_incompressible_text_past_1gb_loads unless-env PGC_RUN_OVER_1GB=1
 
+# Every major: test_large_values.py's #2178 arm for a lone 400 MB row under parallel_flush,
+# and its premise, need PGC_RUN_OVER_1GB=1 and several GB of memory, as the shell's do, and
+# decline without it.
+15 test_large_values.py::test_parallel_flush_premise_for_the_lone_row_arm unless-env PGC_RUN_OVER_1GB=1
+16 test_large_values.py::test_parallel_flush_premise_for_the_lone_row_arm unless-env PGC_RUN_OVER_1GB=1
+17 test_large_values.py::test_parallel_flush_premise_for_the_lone_row_arm unless-env PGC_RUN_OVER_1GB=1
+18 test_large_values.py::test_parallel_flush_premise_for_the_lone_row_arm unless-env PGC_RUN_OVER_1GB=1
+19 test_large_values.py::test_parallel_flush_premise_for_the_lone_row_arm unless-env PGC_RUN_OVER_1GB=1
+15 test_large_values.py::test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush unless-env PGC_RUN_OVER_1GB=1
+16 test_large_values.py::test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush unless-env PGC_RUN_OVER_1GB=1
+17 test_large_values.py::test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush unless-env PGC_RUN_OVER_1GB=1
+18 test_large_values.py::test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush unless-env PGC_RUN_OVER_1GB=1
+19 test_large_values.py::test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush unless-env PGC_RUN_OVER_1GB=1
+
 # Every major: test_objstore_sink_write.py's two real-S3 arms need PGC_S3_INTEGRATION_ENDPOINT,
 # which no matrix run sets; the shell records nothing for them there either (#432).
 # Conditional, so a run that sets the endpoint expects them to run.
