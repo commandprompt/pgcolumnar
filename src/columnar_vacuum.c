@@ -2141,8 +2141,16 @@ pgcolumnar_compact_relation(Relation rel, int nsortkeys, AttrNumber *sortAtts)
 	 * Rewrite assigned fresh row numbers, so rebuild the indexes to repoint
 	 * their synthetic item pointers (spec 6). A relation with no indexes is a
 	 * no-op here.
+	 *
+	 * REINDEX_REL_CHECK_CONSTRAINTS (#2181): without it PostgreSQL builds each
+	 * unique index as if it were not unique. A table that already held a
+	 * duplicate key, as the row-number wrap of #2073 let in, then came out with
+	 * a valid unique index holding the duplicate, and only a later REINDEX
+	 * noticed. With it the rebuild refuses with 23505 naming the key, and the
+	 * rewrite rolls back.
 	 */
-	PgColumnarReindexRelation(relid, REINDEX_REL_PROCESS_TOAST);
+	PgColumnarReindexRelation(relid, REINDEX_REL_PROCESS_TOAST |
+							  REINDEX_REL_CHECK_CONSTRAINTS);
 
 	PopActiveSnapshot();
 	UnregisterSnapshot(snapshot);
@@ -2300,7 +2308,9 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 	tuplesort_end(tsort);
 	ExecDropSingleTupleTableSlot(augSlot);
 
-	PgColumnarReindexRelation(relid, REINDEX_REL_PROCESS_TOAST);
+	/* check unique indexes as they are rebuilt (#2181; see pgcolumnar_compact_relation) */
+	PgColumnarReindexRelation(relid, REINDEX_REL_PROCESS_TOAST |
+							  REINDEX_REL_CHECK_CONSTRAINTS);
 
 	PopActiveSnapshot();
 	UnregisterSnapshot(snapshot);
