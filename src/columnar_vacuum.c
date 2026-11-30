@@ -58,6 +58,7 @@
 #include "utils/rls.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "commands/trigger.h"
 #include "utils/tuplesort.h"
 #include "utils/tuplestore.h"
 #include "utils/typcache.h"
@@ -1924,6 +1925,27 @@ record_sorted_extent(Relation rel, List *sortByNames, const char *sortedKind)
 }
 
 /*
+ * refuse_rewrite_with_pending_triggers
+ *		Refuse a whole-table rewrite while this transaction has trigger events
+ *		queued for the table (#2288). A rewrite gives every row a new row number,
+ *		and a queued event holds the old item pointer, so at COMMIT its trigger
+ *		could not fetch the row and failed with XX000. PostgreSQL's CLUSTER and
+ *		VACUUM FULL refuse the same way (CheckTableNotInUse). That function also
+ *		refuses an open cursor on the table; a cursor here reads the old storage
+ *		under its own snapshot and returns every row, so it is not refused.
+ */
+static void
+refuse_rewrite_with_pending_triggers(Relation rel)
+{
+	if (AfterTriggerPendingOnRel(RelationGetRelid(rel)))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("cannot rewrite pgcolumnar table \"%s\" because it has pending trigger events",
+						RelationGetRelationName(rel)),
+				 errhint("Run SET CONSTRAINTS ALL IMMEDIATE first, or run the rewrite in a transaction of its own.")));
+}
+
+/*
  * pgcolumnar_compact_relation
  *		Rewrite every live row of a columnar relation into fresh stripes. The
  *		relation is already open with AccessExclusiveLock.
@@ -1951,6 +1973,8 @@ pgcolumnar_compact_relation(Relation rel, int nsortkeys, AttrNumber *sortAtts)
 	uint64		rowNumber;
 
 	List	   *oldProjs;
+
+	refuse_rewrite_with_pending_triggers(rel);
 
 	/* persist any pending work so the read below sees it (spec 9) */
 	PgColumnarFlushWriteStateForRelation(relid);
@@ -2196,6 +2220,8 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 	uint64		rowNumber;
 	List	   *oldProjs;
 	int			i;
+
+	refuse_rewrite_with_pending_triggers(rel);
 
 	/* persist pending work so the read below sees it (spec 9) */
 	PgColumnarFlushWriteStateForRelation(relid);

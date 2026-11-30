@@ -2817,4 +2817,9 @@ guard_tests 910
 # a clean-table control per rewrite (4), by collection over the cluster files (the complement of NO_CLUSTER, as
 # ci.yml derives it).
 # restated after the merge of origin/main 727a659e (#2283): 6800 + 19 = 6819.
-cluster_tests 6819
+# cluster_tests 6819 -> 6832 for #2288's thirteen tests in the new test_rewrite_pending_triggers.py: three
+# premises, for each of vacuum, vacuum_sorted, cluster and cluster_hilbert a refusal with 55006 while a deferred
+# trigger event is pending and a success after SET CONSTRAINTS ALL IMMEDIATE (8), a pending deferred foreign key
+# (1) and an open cursor (1), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+cluster_tests 6832
