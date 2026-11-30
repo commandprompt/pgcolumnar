@@ -5,7 +5,8 @@ A 196609-row table (four row groups, the last holding one row) is exported, and
 `test/parquet_stats.py` reads the footer with no Parquet library. Asserted: every
 column chunk of an INT32, INT64, FLOAT or DOUBLE column that holds a value carries both
 bounds, at the physical width, equal per row group to the heap's; null_count is written
-always and counts the date and timestamp infinities the export folds to null; the float
+always and counts the nulls, which reach no bound (the date and timestamp columns hold
+nulls where they held infinities until #2078, which the export now refuses); the float
 rules of parquet.thrift's TYPE_ORDER hold on a small NaN fixture; FileMetaData carries
 one TYPE_ORDER ColumnOrder per leaf; and the Parquet FDW skips row groups on the
 exported file, refuses the documented cross-type and float cases, and returns exactly
@@ -30,7 +31,7 @@ import sys
 import psycopg
 import pytest
 
-from pgc_vacuity import QUERY_ERROR, query_error
+from pgc_vacuity import query_error
 
 DB = "pgc_parquet_export_stats"
 STATS_PY = pathlib.Path(__file__).resolve().parent.parent / "parquet_stats.py"
@@ -291,10 +292,10 @@ def _ora(db, col, g, side):
     """The bound the HEAP says group g must carry, in physical space."""
     w = f"id / {RGSIZE} = {g}"
     if col == "d":
-        return db.q(f"SELECT ({side}(d) FILTER (WHERE isfinite(d)) - DATE '1970-01-01')::text "
+        return db.q(f"SELECT ({side}(d) - DATE '1970-01-01')::text "
                     f"FROM es_h WHERE {w}")
     if col == "ts":
-        return db.q(f"SELECT (EXTRACT(EPOCH FROM ({side}(ts) FILTER (WHERE isfinite(ts)) "
+        return db.q(f"SELECT (EXTRACT(EPOCH FROM ({side}(ts) "
                     f"- TIMESTAMP '1970-01-01')) * 1000000)::bigint::text FROM es_h WHERE {w}")
     if col == "f4":
         return db.q(f"SELECT {side}(f4)::float8::text FROM es_h WHERE {w}")
@@ -302,10 +303,7 @@ def _ora(db, col, g, side):
 
 
 def _nulls_of(db, col, g):
-    """The nulls group g must count, a folded date or timestamp infinity included."""
-    if col in ("d", "ts"):
-        return db.q(f"SELECT count(*) FILTER (WHERE {col} IS NULL OR NOT isfinite({col})) "
-                    f"FROM es_h WHERE id / {RGSIZE} = {g}")
+    """The nulls group g must count. No value is folded to null (#2078)."""
     return db.q(f"SELECT count(*) - count({col}) FROM es_h WHERE id / {RGSIZE} = {g}")
 
 
@@ -340,31 +338,6 @@ def _min_le_max(ft):
     return f"{bad} of {n} chunks"
 
 
-def _sentinels(ft, lds, d_range, ts_range):
-    """Date and timestamp bounds outside the heap's finite range, in physical space."""
-    if ft.error:
-        return ft.failed()
-    rng = {}
-    for leaf, text in zip(lds, (d_range, ts_range)):
-        parts = text.split() if isinstance(text, str) and not text.startswith(QUERY_ERROR) else []
-        if len(parts) != 2:
-            return query_error(f"no heap range: [{text}]")
-        rng[leaf] = (int(parts[0]), int(parts[1]))
-    bad = n = 0
-    for c in ft.chunks:
-        if c.get("leaf") not in rng:
-            continue
-        lo, hi = rng[c["leaf"]]
-        for k in ("min", "max"):
-            v = c.get(k, "-")
-            if v == "-":
-                continue
-            n += 1
-            if not re.fullmatch(r"-?\d+", v) or not lo <= int(v) <= hi:
-                bad += 1
-    return f"{bad} of {n} bounds"
-
-
 @pytest.fixture(scope="module")
 def es(pgc_cluster, server_dir):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -381,10 +354,9 @@ def es(pgc_cluster, server_dir):
                           (g % 20000) + 1,
                           g::bigint * 1000000,
                           g * 0.5,
-                          CASE WHEN g % {RGSIZE} = 3 THEN 'infinity'::date
-                               WHEN g % {RGSIZE} = 4 THEN '-infinity'::date
+                          CASE WHEN g % {RGSIZE} IN (3, 4) THEN NULL
                                ELSE DATE '2000-01-01' + (g / 8) END,
-                          CASE WHEN g % {RGSIZE} = 5 THEN 'infinity'::timestamp
+                          CASE WHEN g % {RGSIZE} = 5 THEN NULL
                                ELSE TIMESTAMP '2000-01-01' + (g || ' sec')::interval END,
                           CASE WHEN g % 5 = 0 THEN NULL ELSE g + 1000000 END,
                           NULL,
@@ -451,16 +423,6 @@ def es(pgc_cluster, server_dir):
             f"{sum(1 for c in ft.chunks if c.get('null_count') == '-')} of {len(ft.chunks)} chunks"
         r["nulls"] = {(col, g): (ft.cf(g, L[col], "null_count"), _nulls_of(db, col, g))
                       for col in ("nul", "d", "ts", "alln", "id") for g in range(NGROUPS)}
-
-        # ---- (d) values with no Parquet representation are folded
-        r["inf dates"] = db.q("SELECT count(*) > 0 FROM es_h WHERE d IN ('infinity','-infinity')")
-        r["inf timestamps"] = db.q("SELECT count(*) > 0 FROM es_h WHERE ts = 'infinity'")
-        d_range = db.q("SELECT (min(d) - DATE '1970-01-01') || ' ' || (max(d) - DATE '1970-01-01') "
-                       "FROM es_h WHERE isfinite(d)")
-        ts_range = db.q("SELECT (EXTRACT(EPOCH FROM min(ts) - TIMESTAMP '1970-01-01') * 1000000)::bigint "
-                        "|| ' ' || (EXTRACT(EPOCH FROM max(ts) - TIMESTAMP '1970-01-01') * 1000000)::bigint "
-                        "FROM es_h WHERE isfinite(ts)")
-        r["sentinels"] = _sentinels(ft, (L["d"], L["ts"]), d_range, ts_range)
 
         # ---- (e) the float rules; z8's -0.0 is quoted so float8in keeps its sign
         db.run("CREATE TABLE nan_h (f8a float8, f8b float8, z8 float8, z9 float8)")
@@ -546,8 +508,9 @@ def test_export_stats_parser_reaches_column_metadata(es, expect):
                "premise: the parser reaches ColumnMetaData (num_values sums to the table)")
 
 
-# Not premises (#1339, 2026-10-21): with date and timestamp infinities no longer folded,
-# the export writes values read_parquet refuses, and all four go red.
+# Not premises (#1339, 2026-10-21): they go red on a one-line change to the writer. The
+# first such change admitted date and timestamp infinities, which read_parquet refuses;
+# the fixture holds none since #2078.
 def test_export_stats_oracle_buckets_are_row_groups(es, expect):
     expect.text(es["buckets"], f"{RGSIZE},{RGSIZE},{RGSIZE},1",
                 "the oracle's buckets are the file's row groups")
@@ -625,20 +588,8 @@ def test_export_stats_group_null_count_equals_the_heap(es, expect, col, g, name)
     expect.num(_num(got), _num(want), name)
 
 
-# ---- (d) values with no Parquet representation are folded, not admitted
-
-def test_export_stats_fixture_has_infinite_dates(es, expect):
-    expect.text(es["inf dates"], "t", "premise: the fixture's infinite dates are more than none")
-
-
-def test_export_stats_fixture_has_infinite_timestamps(es, expect):
-    expect.text(es["inf timestamps"], "t", "premise: the fixture's infinite timestamps are more than none")
-
-
-def test_export_stats_no_infinity_reaches_a_bound(es, expect):
-    expect.text(es["sentinels"], f"0 of {NGROUPS * 2 * 2} bounds",
-                "no date or timestamp bound is an infinity sentinel")
-
+# ---- (d) retired (#2078): a date or timestamp infinity is refused by the export now,
+# which test_parquet_export.py checks, so no bound can be an infinity sentinel.
 
 # ---- (e) the float rules
 

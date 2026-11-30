@@ -710,7 +710,9 @@ and refreshes only the rollups that it owns.
 `pgcolumnar.tier_partition` moves one columnar partition into a Parquet file.
 It then attaches the file as a foreign partition with the same name, bounds,
 grants and comment. Queries on the parent return the same rows before and after
-the move.
+the move. Some values have no Parquet form, such as `infinity` in a `date` or
+`timestamp` column, or `NaN` in a `numeric(p,s)` column. A partition that holds
+one is not moved: the function fails and the rows stay where they were (#2078). See [Import and export type coverage](limitations.md#import-and-export-type-coverage).
 
 ```sql
 CREATE SERVER cold FOREIGN DATA WRAPPER pgcolumnar_parquet

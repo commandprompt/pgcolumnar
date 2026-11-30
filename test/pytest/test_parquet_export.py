@@ -13,7 +13,10 @@ with dropped columns exports its live columns through export_parquet,
 parallel_export_parquet and tier_partition (#2076).
 A timestamp past Parquet's int64 range is refused with SQLSTATE 22008 by
 export_parquet, parallel_export_parquet and tier_partition alike, and the last value
-that fits still exports (#2160).
+that fits still exports (#2160). A date, timestamp or timestamptz infinity and a NaN in
+a numeric(p,s) column, which Parquet cannot represent, are refused by all three with
+22008 or 0A000 rather than written as NULL, and the special values Parquet can hold
+round-trip byte for byte through each (#2078).
 
 ON A PRIVATE DATABASE, built once by a module fixture in the shell's order; each test
 asserts one reading, so one red cannot stop the next (#1339). The heap oracle is read
@@ -32,6 +35,8 @@ files live in `server_dir`, because the backend writes them. A failed query is a
 import hashlib
 import math
 import os
+import re
+import struct
 
 import psycopg
 import pytest
@@ -65,15 +70,16 @@ EXT_INSERT = """INSERT INTO t_ext_heap VALUES
      '00000000-0000-0000-0000-000000000000', -0.0001, -1234567890.5,
      '[1, 2, 3]', '[3, 2, 1]'),
   (3, NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
-  (4,'infinity','23:59:59.999999','infinity','-infinity',
-     'ffffffff-ffff-ffff-ffff-ffffffffffff', 'NaN', 'NaN', 'null', 'true')"""
+  (4,'5874897-12-31','23:59:59.999999','4714-11-24 00:00:00 BC',
+     '1969-12-31 23:59:59.999999+00', 'ffffffff-ffff-ffff-ffff-ffffffffffff',
+     -9999999999999999.9999, 'NaN', 'null', 'true')"""
 EXT_ORACLE = """SELECT id,
-    CASE WHEN dt IS NULL OR NOT isfinite(dt) THEN NULL ELSE (dt - DATE '1970-01-01') END,
+    CASE WHEN dt IS NULL THEN NULL ELSE (dt - DATE '1970-01-01') END,
     CASE WHEN tm IS NULL THEN NULL ELSE (extract(epoch from tm)*1000000)::bigint END,
-    CASE WHEN ts IS NULL OR NOT isfinite(ts) THEN NULL ELSE (extract(epoch from ts)*1000000)::bigint END,
-    CASE WHEN tz IS NULL OR NOT isfinite(tz) THEN NULL ELSE (extract(epoch from tz)*1000000)::bigint END,
+    CASE WHEN ts IS NULL THEN NULL ELSE (extract(epoch from ts)*1000000)::bigint END,
+    CASE WHEN tz IS NULL THEN NULL ELSE (extract(epoch from tz)*1000000)::bigint END,
     CASE WHEN u IS NULL THEN NULL ELSE replace(u::text,'-','') END,
-    CASE WHEN num IS NULL OR num = 'NaN'::numeric THEN NULL ELSE num::text END,
+    CASE WHEN num IS NULL THEN NULL ELSE num::text END,
     CASE WHEN numun IS NULL THEN NULL ELSE numun::text END,
     j::text, jb::text
    FROM t_ext_heap ORDER BY id"""
@@ -1088,3 +1094,388 @@ def test_a_refused_tier_partition_leaves_the_partition_in_place(pqt, expect):
     expect.text(f"{pqt['tstier kind']}|{pqt['tstier rows']}|{pqt['tstier file']}",
                 "r,pgcolumnar|294247-01-10 04:00:54.775808|absent",
                 "and the refused tier_partition leaves the partition in place: it is still a pgcolumnar table, the parent reads its timestamp back unchanged, and no file is left (#2160)")
+
+
+# ---- #2078: a value Parquet cannot represent is refused, not written as NULL -------
+#
+# Parquet's DATE and TIMESTAMP are plain counts of days and microseconds since
+# 1970-01-01, with no infinity, and its DECIMAL is a scaled integer with no NaN. The
+# writer wrote date, timestamp and timestamptz +-infinity, and a NaN in a numeric(p,s)
+# column, as NULL and reported success; tier_partition, which checks its move by row
+# count only, committed with the values gone from the database and the file. Now the
+# export fails, names the table column and the value, and leaves no file: 22008 for a
+# datetime, as for #2160, and 0A000 for a decimal, as PostgreSQL's numeric to integer
+# casts refuse NaN. A numeric(p,s) cannot hold +-Infinity at all, so NaN is the one
+# decimal case. Each case is its own table, so one refusal cannot hide a missing other.
+# What Parquet can hold must still round-trip byte for byte through every path. On its
+# own database.
+NF_DB = "pgc_parquet_export_nf"
+NF_CASES = (
+    # key, table, column, value, message tail, SQLSTATE
+    ("dpinf", "pq_nf_dpinf", "d", "infinity", "date", "22008"),
+    ("dninf", "pq_nf_dninf", "d", "-infinity", "date", "22008"),
+    ("tspinf", "pq_nf_tspinf", "ts", "infinity", "timestamp", "22008"),
+    ("tsninf", "pq_nf_tsninf", "ts", "-infinity", "timestamp", "22008"),
+    ("tzpinf", "pq_nf_tzpinf", "tz", "infinity", "timestamp", "22008"),
+    ("tzninf", "pq_nf_tzninf", "tz", "-infinity", "timestamp", "22008"),
+    ("nan", "pq_nf_nan", "n", "NaN", "decimal", "0A000"),
+)
+NF_NESTED = (
+    ("darr", "pq_nf_darr", "da", "infinity", "date", "22008"),
+    ("ncomp", "pq_nf_ncomp", "nc", "NaN", "decimal", "0A000"),
+)
+NF_DETAIL = ("Parquet stores a date as a count of days since 1970-01-01, with no infinity.|"
+             "Parquet stores a timestamp as a count of microseconds since 1970-01-01, with no infinity.|"
+             "A numeric(10,2) column is written as a Parquet DECIMAL, which has no NaN or infinity.")
+NF_HINT = ("Replace the value before the export, for example with NULL or a far-off date.|"
+           "Replace the value before the export, for example with NULL or a far-off timestamp.|"
+           "Replace the value before the export, or declare the column as unconstrained numeric, which is written as text.")
+NF_SETUP = (
+    "CREATE TABLE pq_nf_dpinf (id int, d date) USING pgcolumnar",
+    "INSERT INTO pq_nf_dpinf VALUES (1, '2000-01-01'), (2, 'infinity')",
+    "CREATE TABLE pq_nf_dninf (id int, d date) USING pgcolumnar",
+    "INSERT INTO pq_nf_dninf VALUES (1, '2000-01-01'), (2, '-infinity')",
+    "CREATE TABLE pq_nf_tspinf (id int, ts timestamp) USING pgcolumnar",
+    "INSERT INTO pq_nf_tspinf VALUES (1, '2000-01-01'), (2, 'infinity')",
+    "CREATE TABLE pq_nf_tsninf (id int, ts timestamp) USING pgcolumnar",
+    "INSERT INTO pq_nf_tsninf VALUES (1, '2000-01-01'), (2, '-infinity')",
+    "CREATE TABLE pq_nf_tzpinf (id int, tz timestamptz) USING pgcolumnar",
+    "INSERT INTO pq_nf_tzpinf VALUES (1, '2000-01-01+00'), (2, 'infinity')",
+    "CREATE TABLE pq_nf_tzninf (id int, tz timestamptz) USING pgcolumnar",
+    "INSERT INTO pq_nf_tzninf VALUES (1, '2000-01-01+00'), (2, '-infinity')",
+    "CREATE TABLE pq_nf_nan (id int, n numeric(10,2)) USING pgcolumnar",
+    "INSERT INTO pq_nf_nan VALUES (1, 9.99), (2, 'NaN')",
+    "CREATE TABLE pq_nf_darr (id int, da date[]) USING pgcolumnar",
+    "INSERT INTO pq_nf_darr VALUES (1, ARRAY['2000-01-01', 'infinity']::date[])",
+    "CREATE TYPE pq_nf_amount AS (amt numeric(12,3))",
+    "CREATE TABLE pq_nf_ncomp (id int, nc pq_nf_amount) USING pgcolumnar",
+    "INSERT INTO pq_nf_ncomp VALUES (1, ROW('NaN'))",
+    "CREATE SERVER pq_nf_srv FOREIGN DATA WRAPPER pgcolumnar_parquet",
+    "CREATE TABLE pq_nft (k int, d date, ts timestamp, tz timestamptz, n numeric(10,2)) PARTITION BY RANGE (k)",
+    *(f"CREATE TABLE pq_nft{i} PARTITION OF pq_nft FOR VALUES FROM ({i * 10}) TO ({i * 10 + 10}) USING pgcolumnar"
+      for i in range(1, 8)),
+    "INSERT INTO pq_nft SELECT k * 10 + 1, '2000-01-01', '2000-01-01', '2000-01-01+00', 1.25 FROM generate_series(1, 7) k",
+    "INSERT INTO pq_nft (k, d) VALUES (12, 'infinity'), (22, '-infinity')",
+    "INSERT INTO pq_nft (k, ts) VALUES (32, 'infinity'), (42, '-infinity')",
+    "INSERT INTO pq_nft (k, tz) VALUES (52, 'infinity'), (62, '-infinity')",
+    "INSERT INTO pq_nft (k, n) VALUES (72, 'NaN')",
+    "CREATE TABLE pq_nfnn (k int, until date NOT NULL) PARTITION BY RANGE (k)",
+    "CREATE TABLE pq_nfnn1 PARTITION OF pq_nfnn FOR VALUES FROM (0) TO (10) USING pgcolumnar",
+    "INSERT INTO pq_nfnn VALUES (1, 'infinity'), (2, '2030-01-01')",
+)
+NFT_DIGEST = ("SELECT string_agg(k || ':' || coalesce(d::text, '-') || ',' || coalesce(ts::text, '-') || ','"
+              " || coalesce(tz::text, '-') || ',' || coalesce(n::text, '-'), ' ' ORDER BY k) FROM pq_nft")
+NFT_PREMISE = ("SELECT concat(count(*) FILTER (WHERE d = 'infinity'), count(*) FILTER (WHERE d = '-infinity'),"
+               " count(*) FILTER (WHERE ts = 'infinity'), count(*) FILTER (WHERE ts = '-infinity'),"
+               " count(*) FILTER (WHERE tz = 'infinity'), count(*) FILTER (WHERE tz = '-infinity'),"
+               " count(*) FILTER (WHERE n = 'NaN'), '|', count(*)) FROM pq_nft")
+# The round trip. read_parquet and import_parquet read an unconstrained numeric back as
+# text, so the digest casts it back; record_send is each row's binary form, so -0
+# against 0 or a lost digit of scale shows.
+NFRT_COLS = ("id int, d date, ts timestamp, tz timestamptz, n numeric(38,10), nu numeric,"
+             " f4 float4, f8 float8, na numeric[], fa float8[]")
+NFRT_READ = ("id int, d date, ts timestamp, tz timestamptz, n numeric(38,10), nu text,"
+             " f4 float4, f8 float8, na text[], fa float8[]")
+NFRT_ROW = "ROW(id, d, ts, tz, n, nu::numeric, f4, f8, na::numeric[], fa)"
+NFRT_VALUES = (
+    "(1, '4714-11-24 BC', '4714-11-24 00:00:00 BC', '4714-11-24 00:00:00+00 BC',"
+    " '9999999999999999999999999999.9999999999', 'NaN', 'NaN', 'NaN', '{NaN,Infinity}', '{NaN,-Infinity}'),"
+    " (2, '5874897-12-31', '294247-01-10 04:00:54.775807', '294247-01-10 04:00:54.775807+00',"
+    " '-9999999999999999999999999999.9999999999', 'Infinity', 'Infinity', '-Infinity', '{-Infinity,1.5}', '{Infinity,-0}'),"
+    " (3, '1970-01-01', '1969-12-31 23:59:59.999999', '1969-12-31 23:59:59.999999+00',"
+    " '-0.0000000001', '-Infinity', '-0', '-0', NULL, NULL),"
+    " (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),"
+    " (5, '2000-01-01', '2000-01-01', '2000-01-01+00', 0, '1.000000000000000000000000000000000000000000001',"
+    " '1.4e-45', '4.9e-324', '{}', '{}')")
+NFRT_TROW = "ROW(id, d, ts, tz, n, f4, f8, fa)"
+NFRT_ARROW = (
+    "1 -2440588 -210866803200000000 -210866803200000000 9999999999999999999999999999.9999999999 NaN"
+    " 7fc00000 7ff8000000000000 [NaN,Infinity] [7ff8000000000000,fff0000000000000]"
+    " | 2 2145042905 9223372036854775807 9223372036854775807 -9999999999999999999999999999.9999999999 Infinity"
+    " 7f800000 fff0000000000000 [-Infinity,1.5] [7ff0000000000000,8000000000000000]"
+    " | 3 0 -1 -1 -1E-10 -Infinity 80000000 8000000000000000 - -"
+    " | 4 - - - - - - - - -"
+    " | 5 10957 946684800000000 946684800000000 0E-10 1.000000000000000000000000000000000000000000001"
+    " 00000001 0000000000000001 [] []")
+
+
+def _nf_msg(col, value, kind):
+    return f'columnar: a value in column "{col}" is {value}, which a Parquet {kind} cannot represent'
+
+
+def _hint(dsn, sql):
+    """-> the HINT of the error `sql` raises, "succeeded", or "no hint"."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql)
+    except psycopg.Error as exc:
+        return exc.diag.message_hint or "no hint"
+    return "succeeded"
+
+
+def _nf_digest(dsn, row, source):
+    return _value(dsn, f"SELECT md5(string_agg(encode(record_send({row}), 'hex'), ',' ORDER BY id)) FROM {source}")
+
+
+@pytest.fixture(scope="module")
+def pqn(pgc_cluster, server_dir):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+        a.execute(f"DROP DATABASE IF EXISTS {NF_DB} WITH (FORCE)")
+        a.execute(f"CREATE DATABASE {NF_DB}")
+    try:
+        dsn = pgc_cluster.dsn(dbname=NF_DB)
+        _run(dsn, "CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+        for st in NF_SETUP:
+            _run(dsn, st)
+        f = {"nfrt": server_dir / "nfrt.parquet", "nfrt_par": server_dir / "nfrt_par",
+             "nf_par": server_dir / "nf_par", "nfrtp1": server_dir / "nfrtp1.parquet",
+             "nfnn1": server_dir / "nfnn1.parquet"}
+        r = {"files": f}
+        for key, table, col, value, kind, code in NF_CASES + NF_NESTED:
+            f[key] = server_dir / f"nf_{key}.parquet"
+            r["export", key] = _refusal_code(dsn, f"SELECT pgcolumnar.export_parquet('{table}', '{f[key]}')",
+                                             _nf_msg(col, value, kind), code)
+        r["dpinf file"] = "present" if f["dpinf"].exists() else "absent"
+        r["detail"] = "|".join(_detail(dsn, f"SELECT pgcolumnar.export_parquet('{t}', '{f[k]}')")
+                               for k, t in (("dpinf", "pq_nf_dpinf"), ("tspinf", "pq_nf_tspinf"),
+                                            ("nan", "pq_nf_nan")))
+        r["hint"] = "|".join(_hint(dsn, f"SELECT pgcolumnar.export_parquet('{t}', '{f[k]}')")
+                             for k, t in (("dninf", "pq_nf_dninf"), ("tzninf", "pq_nf_tzninf"),
+                                          ("nan", "pq_nf_nan")))
+        for key, table, col, value, kind, code in NF_CASES:
+            d = f["nf_par"] if key == "dpinf" else server_dir / f"nf_par_{key}"
+            r["par", key] = _refusal_code(dsn, f"SELECT pgcolumnar.parallel_export_parquet('{table}'::regclass, '{d}', 2)",
+                                          _nf_msg(col, value, kind), code)
+        r["par files"] = str(len(list(f["nf_par"].rglob("*.parquet*"))) if f["nf_par"].exists() else 0)
+        r["nft before"] = _value(dsn, NFT_DIGEST)
+        r["nft premise"] = _value(dsn, NFT_PREMISE)
+        for i, (key, table, col, value, kind, code) in enumerate(NF_CASES, start=1):
+            r["tier", key] = _refusal_code(dsn, f"SELECT pgcolumnar.tier_partition('pq_nft{i}', 'pq_nf_srv', "
+                                                f"'{server_dir / f'nft{i}.parquet'}')",
+                                           _nf_msg(col, value, kind), code)
+        r["nft after"] = "|".join((
+            _value(dsn, "SELECT string_agg(c.relkind::text || a.amname, ',' ORDER BY c.relname) FROM pg_class c"
+                        " JOIN pg_am a ON a.oid = c.relam WHERE c.relname LIKE 'pq\\_nft_'"),
+            _value(dsn, NFT_DIGEST),
+            str(sum(1 for i in range(1, 8) if (server_dir / f"nft{i}.parquet").exists()))))
+        r["nfnn"] = _refusal_code(dsn, f"SELECT pgcolumnar.tier_partition('pq_nfnn1', 'pq_nf_srv', '{f['nfnn1']}')",
+                                  _nf_msg("until", "infinity", "date"), "22008")
+        r["nfnn after"] = "|".join((
+            _value(dsn, "SELECT c.relkind::text || a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam"
+                        " WHERE c.oid = 'pq_nfnn1'::regclass"),
+            _value(dsn, "SELECT string_agg(k::text, ',' ORDER BY k) FROM pq_nfnn WHERE until = 'infinity'")))
+        _run(dsn, f"CREATE TABLE pq_nfrt ({NFRT_COLS}) USING pgcolumnar")
+        _run(dsn, f"INSERT INTO pq_nfrt VALUES {NFRT_VALUES}")
+        _run(dsn, f"CREATE TABLE pq_nfrt_in ({NFRT_READ}) USING pgcolumnar")
+        r["rt src"] = _nf_digest(dsn, NFRT_ROW, "pq_nfrt")
+        r["rt src rows"] = _value(dsn, "SELECT count(*) FROM pq_nfrt")
+        r["rt rows"] = _value(dsn, f"SELECT pgcolumnar.export_parquet('pq_nfrt', '{f['nfrt']}')")
+        r["rt back"] = _nf_digest(dsn, NFRT_ROW, f"pgcolumnar.read_parquet('{f['nfrt']}') AS t({NFRT_READ})")
+        r["rt import"] = _value(dsn, f"SELECT pgcolumnar.import_parquet('pq_nfrt_in', '{f['nfrt']}')")
+        r["rt imported"] = _nf_digest(dsn, NFRT_ROW, "pq_nfrt_in")
+        r["rt par"] = _value(dsn, f"SELECT pgcolumnar.parallel_export_parquet('pq_nfrt'::regclass, '{f['nfrt_par']}', 2)")
+        r["rt par back"] = _nf_digest(dsn, NFRT_ROW, f"pgcolumnar.read_parquet('{f['nfrt_par'] / 'part-0000.parquet'}')"
+                                                     f" AS t({NFRT_READ})")
+        _run(dsn, "CREATE TABLE pq_nfrtp (id int, d date, ts timestamp, tz timestamptz, n numeric(38,10),"
+                  " f4 float4, f8 float8, fa float8[]) PARTITION BY RANGE (id)")
+        _run(dsn, "CREATE TABLE pq_nfrtp1 PARTITION OF pq_nfrtp FOR VALUES FROM (0) TO (100) USING pgcolumnar")
+        _run(dsn, "INSERT INTO pq_nfrtp SELECT id, d, ts, tz, n, f4, f8, fa FROM pq_nfrt")
+        r["rtp src"] = _nf_digest(dsn, NFRT_TROW, "pq_nfrt")
+        r["rtp"] = "|".join((
+            _value(dsn, f"SELECT pgcolumnar.tier_partition('pq_nfrtp1', 'pq_nf_srv', '{f['nfrtp1']}')"),
+            _value(dsn, "SELECT relkind FROM pg_class WHERE oid = 'pq_nfrtp1'::regclass"),
+            _nf_digest(dsn, NFRT_TROW, "pq_nfrtp")))
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+            a.execute(f"DROP DATABASE IF EXISTS {NF_DB} WITH (FORCE)")
+
+
+NF_EXPORT_NAMES = (
+    ("dpinf", "export_parquet refuses a date of infinity with 22008 and names the column and the value, not writing a NULL (#2078)"),
+    ("dninf", "export_parquet refuses a date of -infinity with 22008 and names the column and the value, not writing a NULL (#2078)"),
+    ("tspinf", "export_parquet refuses a timestamp of infinity with 22008 and names the column and the value, not writing a NULL (#2078)"),
+    ("tsninf", "export_parquet refuses a timestamp of -infinity with 22008 and names the column and the value, not writing a NULL (#2078)"),
+    ("tzpinf", "export_parquet refuses a timestamptz of infinity with 22008 and names the column and the value, not writing a NULL (#2078)"),
+    ("tzninf", "export_parquet refuses a timestamptz of -infinity with 22008 and names the column and the value, not writing a NULL (#2078)"),
+    ("nan", "export_parquet refuses a NaN in a numeric(10,2) column with 0A000 and names the column and the value, not writing a NULL (#2078)"),
+    ("darr", "export_parquet refuses an infinite date[] element, and the error names the table column, not the Parquet element (#2078)"),
+    ("ncomp", "export_parquet refuses a NaN in a numeric(12,3) field of a composite column, and the error names the table column, not the field (#2078)"),
+)
+NF_PAR_NAMES = (
+    ("dpinf", "parallel_export_parquet refuses a date of infinity with 22008, not writing a NULL (#2078)"),
+    ("dninf", "parallel_export_parquet refuses a date of -infinity with 22008, not writing a NULL (#2078)"),
+    ("tspinf", "parallel_export_parquet refuses a timestamp of infinity with 22008, not writing a NULL (#2078)"),
+    ("tsninf", "parallel_export_parquet refuses a timestamp of -infinity with 22008, not writing a NULL (#2078)"),
+    ("tzpinf", "parallel_export_parquet refuses a timestamptz of infinity with 22008, not writing a NULL (#2078)"),
+    ("tzninf", "parallel_export_parquet refuses a timestamptz of -infinity with 22008, not writing a NULL (#2078)"),
+    ("nan", "parallel_export_parquet refuses a NaN in a numeric(10,2) column with 0A000, not writing a NULL (#2078)"),
+)
+NF_TIER_NAMES = (
+    ("dpinf", "tier_partition refuses a partition holding a date of infinity with 22008, not moving it with a NULL (#2078)"),
+    ("dninf", "tier_partition refuses a partition holding a date of -infinity with 22008, not moving it with a NULL (#2078)"),
+    ("tspinf", "tier_partition refuses a partition holding a timestamp of infinity with 22008, not moving it with a NULL (#2078)"),
+    ("tsninf", "tier_partition refuses a partition holding a timestamp of -infinity with 22008, not moving it with a NULL (#2078)"),
+    ("tzpinf", "tier_partition refuses a partition holding a timestamptz of infinity with 22008, not moving it with a NULL (#2078)"),
+    ("tzninf", "tier_partition refuses a partition holding a timestamptz of -infinity with 22008, not moving it with a NULL (#2078)"),
+    ("nan", "tier_partition refuses a partition holding a NaN numeric(10,2) with 0A000, not moving it with a NULL (#2078)"),
+)
+
+
+def _nf_want(key):
+    for k, _table, col, value, kind, code in NF_CASES + NF_NESTED:
+        if k == key:
+            return f"refused: {code}: {_nf_msg(col, value, kind)}"
+    raise KeyError(key)
+
+
+@pytest.mark.parametrize("key,name", NF_EXPORT_NAMES)
+def test_export_parquet_refuses_a_value_parquet_cannot_represent(pqn, expect, key, name):
+    """#2078: each value used to be written as NULL while the export reported success."""
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(pqn["export", key], _nf_want(key), name)
+
+
+def test_a_refused_unrepresentable_export_leaves_no_file(pqn, expect):
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(pqn["dpinf file"], "absent", "and the refused date export leaves no file at the target path (#2078)")
+
+
+def test_the_unrepresentable_value_refusals_say_what_parquet_stores(pqn, expect):
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(pqn["detail"], NF_DETAIL,
+                "the refusals' DETAIL says what Parquet stores: days or microseconds since 1970-01-01 with no infinity, and a DECIMAL with no NaN (#2078)")
+
+
+def test_the_unrepresentable_value_refusals_say_how_to_proceed(pqn, expect):
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(pqn["hint"], NF_HINT,
+                "and the refusals' HINT says to replace the value first, or for a decimal to declare the column unconstrained numeric (#2078)")
+
+
+@pytest.mark.parametrize("key,name", NF_PAR_NAMES)
+def test_parallel_export_parquet_refuses_a_value_parquet_cannot_represent(pqn, expect, key, name):
+    """#2078: each worker writes its part through the same encoder, and the caller
+    re-raises its error with the SQLSTATE (#2245)."""
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(pqn["par", key], _nf_want(key), name)
+
+
+def test_a_refused_unrepresentable_parallel_export_leaves_no_part_file(pqn, expect):
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(pqn["par files"], "0",
+                "and the refused parallel export leaves no Parquet part file in its directory (#2078)")
+
+
+def test_the_tier_partitions_hold_every_unrepresentable_value(pqn, expect):
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(pqn["nft premise"], "1111111|14",
+                "premise: the seven partitions hold infinity and -infinity in date, timestamp and timestamptz, and a NaN numeric (#2078)")
+
+
+@pytest.mark.parametrize("key,name", NF_TIER_NAMES)
+def test_tier_partition_refuses_a_value_parquet_cannot_represent(pqn, expect, key, name):
+    """#2078: on main the move committed with the value NULL in the file."""
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(pqn["tier", key], _nf_want(key), name)
+
+
+def test_refused_unrepresentable_moves_leave_the_partitions_in_place(pqn, expect):
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(pqn["nft after"], ",".join(["rpgcolumnar"] * 7) + f"|{pqn['nft before']}|0",
+                "and the refused moves leave all seven partitions in place: each is still a pgcolumnar table, the parent reads every value back unchanged, and no file is left (#2078)")
+
+
+def test_tier_partition_refuses_an_infinite_not_null_date(pqn, expect):
+    """#2078: on main the foreign partition kept NOT NULL, and IS NULL folded to false."""
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(pqn["nfnn"], f"refused: 22008: {_nf_msg('until', 'infinity', 'date')}",
+                "tier_partition refuses a partition whose NOT NULL date column holds infinity with 22008 (#2078)")
+
+
+def test_a_refused_not_null_move_still_finds_the_row(pqn, expect):
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(pqn["nfnn after"], "rpgcolumnar|1",
+                "and after the refused NOT NULL move the partition is still a pgcolumnar table and WHERE until = 'infinity' finds its row (#2078)")
+
+
+def test_the_round_trip_source_is_a_real_digest(pqn, expect):
+    if _need_pyarrow(expect) is None:
+        return
+    md5 = 1 if re.fullmatch(r"[0-9a-f]{32}", pqn["rt src"]) else 0
+    expect.text(f"{pqn['rt src rows']}|{md5}", "5|1",
+                "premise: the round-trip source holds 5 rows and its byte digest is an md5 (#2078)")
+
+
+def test_read_parquet_reads_representable_special_values_back_byte_for_byte(pqn, expect):
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(f"{pqn['rt rows']}|{pqn['rt back']}", f"5|{pqn['rt src']}",
+                "export_parquet writes the special values Parquet can hold, and read_parquet reads them back byte for byte: float NaN, +-Infinity and -0, the first and last date and timestamp, numeric(38,10) extremes, and unconstrained numeric NaN and +-Infinity (#2078)")
+
+
+def test_import_parquet_loads_representable_special_values_byte_for_byte(pqn, expect):
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(f"{pqn['rt import']}|{pqn['rt imported']}", f"5|{pqn['rt src']}",
+                "and import_parquet loads that file back byte for byte (#2078)")
+
+
+def _nf_arrow(pa, path):
+    t = _read(pa, path)
+
+    def s(v):
+        return "-" if v is None else str(v)
+
+    def bits4(v):
+        return "-" if v is None else struct.pack(">f", v).hex()
+
+    def bits8(v):
+        return "-" if v is None else struct.pack(">d", v).hex()
+
+    out = []
+    for k in range(t.num_rows):
+        row = [s(t.column("id")[k].as_py()),
+               s(t.column("d").cast(pa.int32())[k].as_py()),
+               s(t.column("ts").cast(pa.int64())[k].as_py()),
+               s(t.column("tz").cast(pa.int64())[k].as_py()),
+               s(t.column("n")[k].as_py()), s(t.column("nu")[k].as_py()),
+               bits4(t.column("f4")[k].as_py()), bits8(t.column("f8")[k].as_py())]
+        na, fa = t.column("na")[k].as_py(), t.column("fa")[k].as_py()
+        row.append("-" if na is None else "[" + ",".join(na) + "]")
+        row.append("-" if fa is None else "[" + ",".join(bits8(v) for v in fa) + "]")
+        out.append(" ".join(row))
+    return " | ".join(out)
+
+
+def test_pyarrow_reads_representable_special_values_exactly(pqn, expect):
+    pa = _need_pyarrow(expect)
+    if pa is None:
+        return
+    expect.text(_reading(_nf_arrow, pa, pqn["files"]["nfrt"]), NFRT_ARROW,
+                "pyarrow reads each special value Parquet can hold in its exact physical form (#2078)")
+
+
+def test_parallel_export_parquet_round_trips_representable_special_values(pqn, expect):
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(f"{pqn['rt par']}|{pqn['rt par back']}", f"5|{pqn['rt src']}",
+                "parallel_export_parquet writes the same values, and read_parquet reads its part back byte for byte (#2078)")
+
+
+def test_tier_partition_round_trips_representable_special_values(pqn, expect):
+    if _need_pyarrow(expect) is None:
+        return
+    expect.text(pqn["rtp"], f"5|f|{pqn['rtp src']}",
+                "tier_partition moves a partition holding the special values Parquet can hold, and the parent reads them back byte for byte from the foreign partition (#2078)")

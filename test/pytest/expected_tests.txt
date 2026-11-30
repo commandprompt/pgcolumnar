@@ -2823,6 +2823,13 @@ guard_tests 914
 # a clean-table control per rewrite (4), by collection over the cluster files (the complement of NO_CLUSTER, as
 # ci.yml derives it).
 # restated after the merge of origin/main 727a659e (#2283): 6800 + 19 = 6819.
+# cluster_tests 6819 -> 6853 for #2078: 37 tests in test_parquet_export.py on a fourth module fixture (date,
+# timestamp and timestamptz infinity and -infinity and a numeric(p,s) NaN refused by export_parquet, with an
+# array element, a composite field, the DETAIL, the HINT and the leftover file; by parallel_export_parquet and
+# tier_partition per case, the partitions left in place and the NOT NULL case; and byte-exact round trips of the
+# special values Parquet can hold through read_parquet, import_parquet, pyarrow, parallel_export_parquet and
+# tier_partition), less the 3 retired tests in test_parquet_export_stats.py on the old fold to null. By
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
 # cluster_tests 5580 -> 5596 for #2093's sixteen tests (the documented examples run as written, in
 # test_native_cluster.py, test_parquet_import.py, test_rollup.py and test_parallel_copy.py), by collection
 # over the cluster files (the complement of NO_CLUSTER) after the merge of main 3dd019fe: 5571 tests
@@ -2852,4 +2859,5 @@ guard_tests 914
 # cluster_tests restated after the merge of origin/main 343a1c7c: 6780 + 26 (#2093) = 6806, by collection over the cluster files.
 # restated after the merge of origin/main 727a659e (#2283): 6800 + 26 = 6826.
 # restated after the merge of origin/main a6db7f73 (#2290): 6819 + 26 = 6845.
-cluster_tests 6845
+# restated after the merge of origin/main fcf78e7f (#2292): 6853 + 26 = 6879.
+cluster_tests 6879
