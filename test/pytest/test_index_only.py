@@ -32,6 +32,7 @@ connection holding its snapshot open while the writer commits and vacuums.
 import re
 import threading
 import time
+import warnings
 
 import psycopg
 import pytest
@@ -117,6 +118,35 @@ def _three(dsn, sql):
     return "|".join(plans), "/".join(counts)
 
 
+def _settle(dsn):
+    """#2280: wait, at most 60 s, until no other session of this database holds a
+    snapshot or a transaction older than every row committed so far. VACUUM sets a
+    row group's blocks all-visible only when the group's catalog row precedes the
+    database's oldest xmin, so a snapshot older than the load (an autoanalyze of
+    another table, say) left the bits unset and a premise read just after the
+    VACUUM saw f. A snapshot taken after the wait cannot hold the horizon below the
+    load: its xmin is no older than the oldest running xid, and none older than the
+    marker xid is left. Not for a VACUUM that runs while a writer or old snapshot of
+    this module is open. On a timeout the VACUUM still runs, and the premise after
+    it says f."""
+    x = _value(dsn, "SELECT txid_current() % 4294967296")
+    old = ("SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+           f"AND pid <> pg_backend_pid() AND (age(backend_xmin) > age('{x}'::xid) "
+           f"OR age(backend_xid) > age('{x}'::xid))")
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        if _value(dsn, old) == "0":
+            return
+        time.sleep(0.1)
+    warnings.warn(f"settle: after 60 s a session of {DB} still holds a snapshot older than xid {x}")
+
+
+def _vacuum_settled(dsn, tbl):
+    """VACUUM `tbl` once no older snapshot can hold its bits back."""
+    _settle(dsn)
+    _run(dsn, f"VACUUM {tbl}")
+
+
 # Synthetic block b holds row numbers b*291 .. b*291+290, and a single INSERT numbers
 # its rows 1, 2, ... in order, so id g is in block g / 291. Rows 300..400 lie in block 1;
 # rows 300..600 span blocks 1 and 2 (582..600 is block 2). The 400,000-row tables span
@@ -146,7 +176,7 @@ def _load(dsn, tbl, rows):
     _run(dsn, f"CREATE TABLE {tbl} (id int, pad int) USING pgcolumnar; "
               f"INSERT INTO {tbl} SELECT g, g FROM generate_series(1, {rows}) g; "
               f"CREATE INDEX {tbl}_id ON {tbl} (id);")
-    _run(dsn, f"VACUUM {tbl}")
+    _vacuum_settled(dsn, tbl)
 
 
 def _vm_race(dsn, r, tag, tbl, rows, dml, before, after, ios):
@@ -211,6 +241,7 @@ def _vm_mid(dsn, r, tag, tbl, rows, dml, before, after, ios, clean=None, setup=N
     _load(dsn, tbl, rows)
     if setup is not None:
         _run(dsn, setup)
+        _settle(dsn)
     r[f"{tag} before"] = _value(dsn, before)
     out = {}
     try:
@@ -295,7 +326,7 @@ def _tr_race(dsn, r, tag, tbl, am, variant, verb):
     _run(dsn, f"CREATE TABLE {tbl} (id int, pad int) USING {am}; "
               f"INSERT INTO {tbl} SELECT g, g FROM generate_series(1, 20000) g; "
               f"CREATE INDEX {tbl}_id ON {tbl} (id);")
-    _run(dsn, f"VACUUM {tbl}")
+    _vacuum_settled(dsn, tbl)
     _run(dsn, f"CREATE TRIGGER {tbl}_tr AFTER DELETE OR UPDATE ON {tbl} "
               f"FOR EACH STATEMENT EXECUTE FUNCTION tr_count('{variant}')")
     r[f"{tag} before"] = _value(dsn, f"SELECT bool_and(pgcolumnar.vm_is_visible('{tbl}', b)) FROM ({TR_TGT}) s")
@@ -573,8 +604,9 @@ def _rl_strad(dsn, r):
               "SELECT pgcolumnar.set_options('vr_strad', stripe_row_limit => 1000); "
               "INSERT INTO vr_strad SELECT g, g FROM generate_series(1, 3000) g; "
               "CREATE INDEX vr_strad_id ON vr_strad (id);")
-    _run(dsn, "VACUUM vr_strad")
+    _vacuum_settled(dsn, "vr_strad")
     _run(dsn, "INSERT INTO vr_strad SELECT g, g FROM generate_series(3001, 6000) g")
+    _settle(dsn)
     sd_set = ("SELECT count(*) FILTER (WHERE pgcolumnar.vm_is_visible('vr_strad', b)) "
               "FROM generate_series(1, 19) b")
     r["sd blocks"] = _value(dsn, "SELECT string_agg((ctid::text::point)[0]::int::text, '|' ORDER BY id) "
@@ -610,6 +642,7 @@ def _rl_order(dsn, r):
     bits = ("SELECT string_agg(pgcolumnar.vm_is_visible('vr_order', b)::text, '|' ORDER BY b) "
             "FROM generate_series(1, 4) b")
     r["od before"] = _value(dsn, bits)
+    _settle(dsn)
     out = {}
     t = _rl_vacuum(dsn, "vr_order", 0, 3000, out)
     r["od rel"] = _rl_event(dsn, "vr_order", "PgSleep")
@@ -690,7 +723,7 @@ def io(pgc_cluster):
                   "INSERT INTO iv SELECT g, g * 2 FROM generate_series(1, 50000) g;")
         r["iv rows"] = _value(dsn, "SELECT count(*) FROM iv")
         r["before 50"] = _value(dsn, vis.format(50))
-        _run(dsn, "VACUUM iv")
+        _vacuum_settled(dsn, "iv")
         for b in (10, 50, 120):
             r[f"after {b}"] = _value(dsn, vis.format(b))
         _run(dsn, "DELETE FROM iv WHERE id BETWEEN 10001 AND 20000")
@@ -712,7 +745,7 @@ def io(pgc_cluster):
         for k, v in (("pgcolumnar.enable_index_only_scan", "on"), ("pgcolumnar.enable_custom_scan", "off"),
                      ("enable_seqscan", "off"), ("enable_bitmapscan", "off")):
             _run(dsn, f"ALTER DATABASE {DB} SET {k} = {v}")
-        _run(dsn, "VACUUM ios")
+        _vacuum_settled(dsn, "ios")
         rng = "SELECT id FROM ios{} WHERE id BETWEEN 1000 AND 5000"
         r["plan on"] = _plan(dsn, "EXPLAIN (COSTS OFF) " + rng.format(""))
         r["fetches av"] = _fetches(_plan(dsn, ANALYZE + rng.format("")))
@@ -723,7 +756,7 @@ def io(pgc_cluster):
 
         _run(dsn, "CREATE TABLE mv (id int, v int) USING pgcolumnar; "
                   "INSERT INTO mv SELECT g, g*3 FROM generate_series(1,10000) g; CREATE INDEX mv_id ON mv (id);")
-        _run(dsn, "VACUUM mv")
+        _vacuum_settled(dsn, "mv")
         count = "SELECT count(id) FROM mv WHERE id BETWEEN 1 AND 20000"
         try:
             with psycopg.connect(dsn) as a:
@@ -792,7 +825,7 @@ def io(pgc_cluster):
                   "INSERT INTO vr_edge SELECT g, g FROM generate_series(1, 3000) g; "
                   "CREATE INDEX vr_edge_id ON vr_edge (id); "
                   "DELETE FROM vr_edge WHERE id = 1100;")
-        _run(dsn, "VACUUM vr_edge")
+        _vacuum_settled(dsn, "vr_edge")
         r["edge blocks"] = _value(dsn, "SELECT string_agg((ctid::text::point)[0]::int::text, '|' ORDER BY id) "
                                        "FROM vr_edge WHERE id IN (1000, 1001, 1099, 1101)")
         r["edge set"] = _value(dsn, "SELECT count(*) FILTER (WHERE pgcolumnar.vm_is_visible('vr_edge', b)) "

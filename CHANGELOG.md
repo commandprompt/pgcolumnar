@@ -292,6 +292,15 @@ true until the next version shipped.
   as a sum of two range counts, since a plain index scan cannot serve an OR of
   two ranges. Before, a seq scan that returned deleted rows passed every race arm.
   Test-only.
+- `test/index_only.sh` and `test_index_only.py` no longer fail a premise when
+  another session holds an old snapshot (#2280). VACUUM sets a row group's blocks
+  all-visible only when the group is older than every snapshot in the database,
+  so a snapshot taken before the load, such as an autoanalyze of another table,
+  left the bits unset, and a check such as "every target block all-visible
+  before the writer starts" read f. That failed in CI on PG 17. Each VACUUM
+  whose bits a check reads now first waits, at most 60 s, until no other session
+  of the database holds a snapshot or transaction older than the load. The
+  checks keep their names and values. Test-only.
 - `test/native_param_pushdown.sh` and `test_native_param_pushdown.py` check that
   a hash join's runtime range survives the keys a columnar scan freezes (#2173).
   One arm adds a key frozen at Begin, `f.k <= $2`, beside the key frozen at the
@@ -685,6 +694,15 @@ true until the next version shipped.
   still see such rows in four cases, now in docs/limitations.md and tracked in
   #2267, part of #2064.
   `test/statement_self_visibility.sh` and `test_statement_self_visibility.py`.
+- `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` check
+  each unique index when they rebuild it (#2181). They rebuilt the indexes
+  without the check, so a table that already held a duplicate key came out with
+  a valid unique index holding the duplicate, and only a later `REINDEX` failed.
+  The row-number wrap of #2073 let such duplicates in under older versions, and
+  `pgcolumnar.vacuum` is the remedy for a table that wrapped. Each rewrite now
+  refuses such a table with SQLSTATE 23505, naming the key, and leaves it as it
+  was. docs/limitations.md. `test/vacuum_unique_recheck.sh` and
+  `test_vacuum_unique_recheck.py`.
 - A row too big for a pgcolumnar table is refused before anything is written,
   with SQLSTATE 54000 and a message naming the table, the row's size and the limit
   (#2178). A row's values may take at most 1056964608 bytes uncompressed (1 GiB less
