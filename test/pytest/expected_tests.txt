@@ -2808,4 +2808,7 @@ guard_tests 910
 # test_parallel_flush_premise_for_the_lone_row_arm and
 # test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 6780
+# cluster_tests 6780 -> 6800 for #2171's twenty tests in test_index_only.py: in each of the ten VACUUM race arms
+# (#2059, #2170) the count read through an index-only scan, a plain index scan and a seq scan agree, and each
+# plan holds its scan, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 6800
