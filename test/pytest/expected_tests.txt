@@ -2811,17 +2811,23 @@ guard_tests 910
 # cluster_tests 6780 -> 6800 for #2171's twenty tests in test_index_only.py: in each of the ten VACUUM race arms
 # (#2059, #2170) the count read through an index-only scan, a plain index scan and a seq scan agree, and each
 # plan holds its scan, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 6800 -> 6834 for #2078: 37 tests in test_parquet_export.py on a fourth module fixture (date,
+# cluster_tests 6780 -> 6799 for #2181's nineteen tests in the new test_vacuum_unique_recheck.py: four premises,
+# for each of vacuum, vacuum_sorted, cluster and cluster_hilbert a refusal with 23505 and a table left as it was (8),
+# a deferrable unique index and a duplicate pending under a deferred constraint (2), the documented remedy (1), and
+# a clean-table control per rewrite (4), by collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+# restated after the merge of origin/main 727a659e (#2283): 6800 + 19 = 6819.
+# cluster_tests 6819 -> 6853 for #2078: 37 tests in test_parquet_export.py on a fourth module fixture (date,
 # timestamp and timestamptz infinity and -infinity and a numeric(p,s) NaN refused by export_parquet, with an
 # array element, a composite field, the DETAIL, the HINT and the leftover file; by parallel_export_parquet and
 # tier_partition per case, the partitions left in place and the NOT NULL case; and byte-exact round trips of the
 # special values Parquet can hold through read_parquet, import_parquet, pyarrow, parallel_export_parquet and
 # tier_partition), less the 3 retired tests in test_parquet_export_stats.py on the old fold to null. By
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 6834 -> 6850 for #2294: 16 tests in test_arrow_export.py on a third module fixture (date,
+# cluster_tests 6853 -> 6869 for #2294: 16 tests in test_arrow_export.py on a third module fixture (date,
 # timestamp and timestamptz infinity and -infinity and a numeric(p,s) NaN refused by export_arrow, with an array
 # element, a composite field and an array-of-composites field, the leftover file, the DETAIL and the HINT; and
 # byte-exact round trips of the special values Arrow can hold through import_arrow and pyarrow, with their
 # premise). test_arrow_import.py loses two checks inside one test and no test. By collection over the cluster
 # files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 6850
+cluster_tests 6869
