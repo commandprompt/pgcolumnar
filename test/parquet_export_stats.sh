@@ -12,9 +12,9 @@
 # What this suite pins, in the bytes rather than in a reader's opinion of them:
 #   * every column chunk of a skippable physical type carries min_value and
 #     max_value, and the values are CORRECT per row group, not merely present;
-#   * null_count is written always, and counts nulls -- including values that
-#     have no Parquet representation and are folded to null (date and timestamp
-#     infinity), which must not reach a bound;
+#   * null_count is written always, and counts nulls, which must not reach a
+#     bound. A date or timestamp infinity has no Parquet representation; it used
+#     to be folded to null here, and is refused now (#2078, parquet_export);
 #   * the float rules parquet.thrift states for TYPE_ORDER: NaN excluded from
 #     the bounds, nan_count always written, no bounds at all when every non-null
 #     value is NaN, a zero maximum written as +0.0 and a zero minimum as -0.0;
@@ -58,8 +58,9 @@ COLS="id int4, i2 int2, i8 int8, f4 float4, d date, ts timestamp,
 #   i2    a PG int2 stored as a Parquet INT32, so a statistic written at the
 #         PostgreSQL width rather than the physical one is visible.
 #   f4    exact halves, so the float text comparison is not a rounding argument.
-#   d,ts  ascending AND carrying infinities, which have no Parquet
-#         representation and are folded to null: they must not reach a bound.
+#   d,ts  ascending AND carrying nulls, which must not reach a bound. They
+#         carried infinities until #2078, when the export folded those to null;
+#         an infinity is refused now, so the nulls sit where the infinities did.
 #   nul   nulls, with every non-null value above 1000000, so a null admitted
 #         into the accumulator as 0 lands outside the true range.
 #   alln  all null: the column that must carry no bounds at all.
@@ -71,10 +72,9 @@ psql_run "INSERT INTO es_h
                  (g % 20000) + 1,
                  g::bigint * 1000000,
                  g * 0.5,
-                 CASE WHEN g % $RGSIZE = 3 THEN 'infinity'::date
-                      WHEN g % $RGSIZE = 4 THEN '-infinity'::date
+                 CASE WHEN g % $RGSIZE IN (3, 4) THEN NULL
                       ELSE DATE '2000-01-01' + (g / 8) END,
-                 CASE WHEN g % $RGSIZE = 5 THEN 'infinity'::timestamp
+                 CASE WHEN g % $RGSIZE = 5 THEN NULL
                       ELSE TIMESTAMP '2000-01-01' + (g || ' sec')::interval END,
                  CASE WHEN g % 5 = 0 THEN NULL ELSE g + 1000000 END,
                  NULL,
@@ -175,9 +175,9 @@ psql_run "CREATE TABLE oracle AS
 # assert it against the fixture's ascending id rather than assuming that
 # read_parquet returned the file in order.
 #
-# These four are not premises (#1339, 2026-10-21): with date and timestamp
-# infinities no longer folded to null, the export writes values read_parquet
-# refuses, and all four go red on a one-line change to the writer.
+# These four are not premises (#1339, 2026-10-21): they go red on a one-line
+# change to the writer. Their first such change admitted date and timestamp
+# infinities, which read_parquet refuses; the fixture holds none since #2078.
 check "the oracle's buckets are the file's row groups" \
 	"$(q "SELECT string_agg(c::text, ',' ORDER BY grp)
 	      FROM (SELECT grp, count(*) c FROM oracle GROUP BY grp) s")" \
@@ -260,15 +260,14 @@ as_float() {  # as_float got|want VALUE -> %.9g, or a refusal naming the side
 # not the exported file. A bound and a value decoded from the same file agree
 # whenever the export mangles both alike: with 2000-01-01 folded to null, the
 # file's min(d) and read_parquet's min(d) were both 2000-01-02, and every check
-# here passed over a file that had lost five dates. Date and timestamp
-# infinities are folded to null, so the heap's bounds are over its finite values.
+# here passed over a file that had lost five dates.
 # Physical space: days and microseconds since 1970-01-01.
 ora() {  # ora COL GRP min|max
 	local w="id / $RGSIZE = $2"
 	case "$1" in
-		d)  q "SELECT ($3(d) FILTER (WHERE isfinite(d)) - DATE '1970-01-01')::text
+		d)  q "SELECT ($3(d) - DATE '1970-01-01')::text
 		       FROM es_h WHERE $w" ;;
-		ts) q "SELECT (EXTRACT(EPOCH FROM ($3(ts) FILTER (WHERE isfinite(ts))
+		ts) q "SELECT (EXTRACT(EPOCH FROM ($3(ts)
 		               - TIMESTAMP '1970-01-01')) * 1000000)::bigint::text
 		       FROM es_h WHERE $w" ;;
 		f4) q "SELECT $3(f4)::float8::text FROM es_h WHERE $w" ;;
@@ -416,14 +415,9 @@ check "null_count is written for every chunk, including where it is zero" \
 	"0 of $(( NGROUPS * 10 )) chunks"
 # The heap again, not the file: a value the export folds to null is counted by
 # the file's null_count AND missing from read_parquet's output, so the two agree
-# on a fold that should not have happened. A date or timestamp infinity is the
-# one fold that should, so the heap counts it with the nulls.
+# on a fold that should not have happened. No fold should happen (#2078).
 nulls_of() {  # nulls_of COL GRP -> the nulls group GRP must count
-	case "$1" in
-		d|ts) q "SELECT count(*) FILTER (WHERE $1 IS NULL OR NOT isfinite($1))
-		         FROM es_h WHERE id / $RGSIZE = $2" ;;
-		*)    q "SELECT count(*) - count($1) FROM es_h WHERE id / $RGSIZE = $2" ;;
-	esac
+	q "SELECT count(*) - count($1) FROM es_h WHERE id / $RGSIZE = $2"
 }
 check_num "group 0 null_count(nul) equals the oracle" \
 	"$(cf 0 "$L_NUL" null_count)" "$(nulls_of nul 0)"
@@ -466,36 +460,10 @@ check_num "group 2 null_count(id) equals the oracle" \
 check_num "group 3 null_count(id) equals the oracle" \
 	"$(cf 3 "$L_ID" null_count)" "$(nulls_of id 3)"
 
-# ---- (d) values with no Parquet representation are folded, not admitted ----
-
-check "premise: the fixture's infinite dates are more than none" \
-	"$(q "SELECT count(*) > 0 FROM es_h WHERE d IN ('infinity','-infinity')")" "t"
-check "premise: the fixture's infinite timestamps are more than none" \
-	"$(q "SELECT count(*) > 0 FROM es_h WHERE ts = 'infinity'")" "t"
-# An infinity is INT32_MAX or INT64_MAX in PostgreSQL's space, but a bound is in
-# Parquet's: the export adds the 1970 epoch offset, so an infinity admitted into
-# a bound arrives as -2147472692 days or -9222425352054775809 microseconds, and a
-# test for the PostgreSQL sentinels passed with both in the file. So every date
-# and timestamp bound must lie inside the heap's finite range, in physical space,
-# and the reading carries how many bounds it examined.
-D_RANGE="$(q "SELECT (min(d) - DATE '1970-01-01') || ' ' || (max(d) - DATE '1970-01-01')
-             FROM es_h WHERE isfinite(d)")"
-TS_RANGE="$(q "SELECT (EXTRACT(EPOCH FROM min(ts) - TIMESTAMP '1970-01-01') * 1000000)::bigint
-             || ' ' || (EXTRACT(EPOCH FROM max(ts) - TIMESTAMP '1970-01-01') * 1000000)::bigint
-             FROM es_h WHERE isfinite(ts)")"
-check "no date or timestamp bound is an infinity sentinel" \
-	"$(awk -v ld="leaf=$L_D" -v lt="leaf=$L_TS" -v dr="$D_RANGE" -v tr="$TS_RANGE" '
-		BEGIN{ if(split(dr,D," ")!=2 || split(tr,T," ")!=2){print "no heap range"; exit} }
-		$1=="CHUNK" && ($3==ld || $3==lt) {
-			lo=($3==ld)?D[1]:T[1]; hi=($3==ld)?D[2]:T[2];
-			for(i=4;i<=NF;i++){
-				if(index($i,"min=")==1 || index($i,"max=")==1){
-					v=substr($i,5); if(v=="-") continue;
-					n++; if(v+0<lo+0 || v+0>hi+0) bad++
-				}
-			}
-		} END{if(dr!="" && tr!="") print bad+0 " of " n+0 " bounds"}' "$S")" \
-	"0 of $(( NGROUPS * 2 * 2 )) bounds"
+# ---- (d) retired: values with no Parquet representation --------------------
+# This section checked that a date or timestamp infinity, folded to null, reached
+# no bound. Since #2078 the export refuses such a value, and parquet_export checks
+# that refusal; the fixture here holds nulls in their place.
 
 # ---- (e) the float rules ---------------------------------------------------
 

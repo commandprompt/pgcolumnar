@@ -698,6 +698,16 @@ column is written with `isAdjustedToUTC=true`, a UTC instant, and the
 `pgcolumnar.export_group_bytes` of buffered data, 256 MiB by default, unless one row
 alone is larger. See [Export size limits](limitations.md#export-size-limits).
 
+A value that Parquet cannot represent fails the export, and no file is written
+(#2078). `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`
+column raise SQLSTATE 22008. `NaN` in a `numeric(p,s)` column that is written
+as DECIMAL raises SQLSTATE 0A000. The error names the table column and the
+value. A `timestamp` after 294247-01-10 04:00:54.775807 also raises 22008
+(#2160). Float `NaN` and `±Infinity` are written and read back exactly. So are
+those of an unconstrained `numeric`, which is written as text and reads back as
+text. See
+[Parquet types](limitations.md#import-and-export-type-coverage).
+
 ### pgcolumnar.export_parquet(rel regclass, path text, server name) returns bigint
 
 Writes the file as the two-argument form does, but a remote `path` is written

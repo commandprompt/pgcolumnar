@@ -1364,6 +1364,37 @@ column, and writes no file.
 `parallel_export_parquet` and `tier_partition` write through the same code and
 fail the same way. `tier_partition` then leaves the partition as it was.
 
+`export_parquet` also refuses a value that Parquet cannot represent (#2078):
+
+- `infinity` or `-infinity` in a `date`, `timestamp` or `timestamptz` column.
+  Parquet stores a date as a count of days and a timestamp as a count of
+  microseconds since 1970-01-01, with no infinity. The error is SQLSTATE 22008,
+  for example `columnar: a value in column "valid_until" is infinity, which a
+  Parquet timestamp cannot represent`.
+- `NaN` in a `numeric(p,s)` column with `p` up to 38, which is written as a
+  Parquet DECIMAL. A DECIMAL has no NaN. The error is SQLSTATE 0A000, `... is
+  NaN, which a Parquet decimal cannot represent`. A `numeric(p,s)` cannot hold
+  `Infinity`, so NaN is the only such value.
+
+The error names the table column, also for an element of an array column or a
+field of a composite column, and gives the value. No file is written.
+`parallel_export_parquet` and `tier_partition` fail the same way, and
+`tier_partition` leaves the partition as it was. Before #2078 the export wrote
+each of these values as NULL with no message. `tier_partition` then committed
+the move, because it checks only the row count, and the values were lost.
+
+Replace such a value before the export, for example with NULL or a far-off
+date, if that is what you want. Writing PostgreSQL's own sentinel instead would
+give other readers an ordinary, far-off date, so the export does not.
+
+Some special values do round-trip. `NaN`, `Infinity`, `-Infinity` and `-0`
+do in `real` and `double precision`. An unconstrained `numeric` keeps `NaN`,
+`Infinity` and `-Infinity` too. It is written as text, so read it back into a
+`text` column and cast it. The first and last finite
+`date`, and the first finite `timestamp`, round-trip too. The last finite
+timestamp that Parquet holds is 294247-01-10 04:00:54.775807 (see above).
+`export_arrow` still writes the infinities and a `numeric(p,s)` NaN as NULL.
+
 ## Write size limits
 
 A row group holds at most `stripe_row_limit` rows, and at most 256 MiB of values
