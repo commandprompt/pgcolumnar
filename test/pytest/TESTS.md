@@ -12170,7 +12170,8 @@ Every test makes one check, by the shell's name. Readings are computed once, in 
 | `test_context_says_why_rebasing_works` | and says WHY rebasing works where merging does not |
 | `test_the_scan_read_sql_statements` | premise: the scan read SQL statements from the documents |
 | `test_no_documented_query_tests_pg_extension_across_databases` | no documented query tests pg_extension while listing databases |
-| `test_no_sql_block_holds_a_postgresql_conf_line` | no ```sql block in the documents holds a postgresql.conf line: a setting name and `=` in column one, or a `-- postgresql.conf` comment (#2093) |
+| `test_no_sql_block_holds_a_postgresql_conf_line` | no sql block in the documents holds a postgresql.conf line: a setting name and `=` at the fence's own indent, or a `-- postgresql.conf` comment (#2093). A fence opens at any indent and `sql` matches in any case (#2191) |
+| `test_the_conf_guard_reads_indented_and_upper_case_sql_fences` | the guard on a fixture whose answer is known: it finds the setting lines under a column-one ```` ```sql ````, an indented ```` ```sql ```` and a ```` ```SQL ````, and not a continuation line indented past its fence or a setting under an indented ```` ```conf ```` (#2191) |
 | `test_the_how_to_load_section_names_both_files` | premise: the how-to's load section names a CSV file and a parallel_copy file |
 | `test_the_how_to_parallel_copy_does_not_read_the_csv` | the how-to's parallel_copy example does not read the CSV file its COPY example loads, because parallel_copy reads text format only (#2093) |
 | `test_every_parallel_copy_section_names_both_settings` | the parallel_copy sections of the how-to, the user guide and the SQL reference each name `max_prepared_transactions` and `max_worker_processes` (#2093) |
@@ -12773,7 +12774,9 @@ The pytest twin of `test/parallel_copy.sh` (ported for #1341), every check by th
 | `test_the_sql_reference_worker_counts_fit_a_default_server` | the same for the SQL reference |
 | `test_the_documented_loads_leave_no_prepared_transaction` | no prepared transaction is left after those loads |
 | `test_every_parallel_copy_page_gives_the_same_slot_figure` | the how-to, the user guide, the SQL reference, limitations.md and best-practices.md each give the slot rule (the worker count plus one, plus the server's own background workers) and the same figure for four workers (#2093) |
-| `test_four_workers_fail_one_slot_short_of_the_documented_figure` | on a private cluster at `max_worker_processes` one below that figure, a four-worker load fails with "could not register pgcolumnar parallel_copy loader" |
+| `test_the_slot_refusal_pages_quote_both_messages` | best-practices.md and limitations.md quote both slot refusals, "could not register pgcolumnar parallel_copy coordinator" and "... loader", and SQLSTATE 53000 (no cluster; #2204) |
+| `test_four_workers_are_refused_for_the_coordinator_with_no_slot_free` | on the private cluster at `max_worker_processes = 2`, where the server's own workers hold every slot, a four-worker load is refused with SQLSTATE 53000 and the coordinator message (#2204) |
+| `test_four_workers_fail_one_slot_short_of_the_documented_figure` | on a private cluster at `max_worker_processes` one below that figure, a four-worker load fails with SQLSTATE 53000 and "pgcolumnar.parallel_copy failed: could not register pgcolumnar parallel_copy loader N of 4" (the SQLSTATE matched since #2204) |
 | `test_four_workers_load_at_the_documented_figure` | on the same cluster at the figure, the same load returns 5000 rows (OffgridwithJD's mutant M10 on #2159 turns all three red) |
 | `test_four_workers_load_at_max_parallel_workers_zero` | best-practices.md says "`max_parallel_workers` does not limit the load", and on the same cluster at the figure with `max_parallel_workers = 0`, the same load returns 5000 rows (OffgridwithJD's mutant D2 on #2159) |
 | `test_every_slot_figure_is_the_sum_the_page_gives` | on each of those five pages, the four-worker figure is 4 loaders + 1 coordinator + the slots the page says the server's own workers hold (no cluster) |

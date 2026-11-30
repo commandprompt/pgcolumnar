@@ -5326,8 +5326,16 @@ def _slot_figure(page):
     return ",".join(sorted(set(_SLOT_FIG.findall(t)))) or "no-figure"
 
 
+# The caller reports the coordinator's error as "pgcolumnar.parallel_copy failed: ...".
+_LOADER_REFUSAL = re.compile(r"pgcolumnar\.parallel_copy failed: could not register pgcolumnar parallel_copy loader [1-4] of 4")
+_COORD_REFUSAL = "could not register pgcolumnar parallel_copy coordinator"
+
+
 def _slots_load(cluster, path, slots):
-    """-> rows a four-worker load returns at max_worker_processes = slots, or "refused"."""
+    """-> rows a four-worker load returns at max_worker_processes = slots; "refused" for
+    SQLSTATE 53000 with the loader message, "coordinator refused" for 53000 with the
+    coordinator message, or "SQLSTATE nnnnn: message" for any other error. The text
+    alone is pgcolumnar's own, so the SQLSTATE is matched too (#2204)."""
     if not str(slots).isdigit():
         return "no documented figure"
     with psycopg.connect(cluster.dsn(), autocommit=True) as c:
@@ -5343,9 +5351,13 @@ def _slots_load(cluster, path, slots):
             return str(c.execute("SELECT pgcolumnar.parallel_copy('t_doc'::regclass, %s, 4)",
                                  (path,)).fetchone()[0])
         except psycopg.Error as e:
-            msg = (str(e).splitlines() or ["?"])[0]
-            if "could not register pgcolumnar parallel_copy loader" in msg:
+            msg = e.diag.message_primary or (str(e).splitlines() or ["?"])[0]
+            if e.sqlstate == "53000" and _LOADER_REFUSAL.fullmatch(msg):
                 return "refused"
+            if e.sqlstate == "53000" and msg == _COORD_REFUSAL:
+                return "coordinator refused"
+            if e.sqlstate:
+                return f"SQLSTATE {e.sqlstate}: {msg}"
             return query_error(msg)
 
 
@@ -5411,7 +5423,7 @@ def slot_loads(pgc_cluster):
     r = {"figures": (" ".join(f"{p}:{v}" for p, v in figs.items()),
                      " ".join(f"{p}:{fig if fig.isdigit() else 'a-figure'}" for p in SLOT_PAGES))}
     if not fig.isdigit():
-        r["short"] = r["at"] = r["mpw"] = r["mpt4"] = r["mpt3"] = r["auto"] = "no documented figure"
+        r["coord"] = r["short"] = r["at"] = r["mpw"] = r["mpt4"] = r["mpt3"] = r["auto"] = "no documented figure"
         yield r
         return
     work = pathlib.Path(tempfile.mkdtemp(prefix="pgc-pcslots-"))
@@ -5430,6 +5442,8 @@ def slot_loads(pgc_cluster):
             c.execute("ALTER SYSTEM SET max_prepared_transactions = 8")
             c.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
             c.execute("CREATE TABLE t_doc (id int, txt text) USING pgcolumnar")
+        # No slot free at all: the server's own workers hold two (#2204).
+        r["coord"] = _slots_load(cluster, path, 2)
         r["short"] = _slots_load(cluster, path, int(fig) - 1)
         r["at"] = _slots_load(cluster, path, int(fig))
         # max_worker_processes stays at the figure for the arms below.
@@ -5451,6 +5465,36 @@ def slot_loads(pgc_cluster):
 def test_every_parallel_copy_page_gives_the_same_slot_figure(slot_loads, expect):
     got, want = slot_loads["figures"]
     expect.text(got, want, "every page that covers parallel_copy gives the slot rule and the same four-worker figure")
+
+
+# With no slot free at all, the coordinator is the worker that fails to register, and
+# its message names the coordinator, not a loader. The server's own workers hold two
+# slots (the pages' figure: 4 + 1 + 2 = 7), so at max_worker_processes = 2 none is left
+# (#2204). The pages quote both messages.
+REFUSAL_PAGES = ("best-practices.md", "limitations.md")
+
+
+def _refusal_quotes(page):
+    """-> "both", or which of the two messages and the SQLSTATE the page lacks."""
+    t = " ".join((DOCS / page).read_text().split())
+    lacks = [f"no-{m}" for m in ("coordinator", "loader")
+             if f'"could not register pgcolumnar parallel_copy {m}' not in t]
+    if "SQLSTATE 53000" not in t:
+        lacks.append("no-53000")
+    return ",".join(lacks) or "both"
+
+
+def test_the_slot_refusal_pages_quote_both_messages(expect):
+    expect.text(" ".join(f"{p}:{_refusal_quotes(p)}" for p in REFUSAL_PAGES),
+                " ".join(f"{p}:both" for p in REFUSAL_PAGES),
+                "the pages that quote the slot refusal quote the coordinator and the loader message"
+                " with SQLSTATE 53000")
+
+
+def test_four_workers_are_refused_for_the_coordinator_with_no_slot_free(slot_loads, expect):
+    expect.text(slot_loads["coord"], "coordinator refused",
+                "four workers are refused with SQLSTATE 53000 and the coordinator message at"
+                " max_worker_processes = 2")
 
 
 def test_four_workers_fail_one_slot_short_of_the_documented_figure(slot_loads, expect):

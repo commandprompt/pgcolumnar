@@ -395,7 +395,9 @@
 # guard_tests 897 -> 901 after the merge of main 455e9e38 (#2195's two guards, and #2093's four), by collection
 # over NO_CLUSTER: 901 tests collected.
 # guard_tests restated after the merge of origin/main 343a1c7c: 910 + 4 (#2093) = 914.
-guard_tests 914
+# guard_tests 914 -> 915 for #2191's test_the_conf_guard_reads_indented_and_upper_case_sql_fences in
+# test_docs_style.py, by collection over NO_CLUSTER on #2159's head b47d956b: 915 tests collected.
+guard_tests 915
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -2860,4 +2862,7 @@ guard_tests 914
 # restated after the merge of origin/main 727a659e (#2283): 6800 + 26 = 6826.
 # restated after the merge of origin/main a6db7f73 (#2290): 6819 + 26 = 6845.
 # restated after the merge of origin/main fcf78e7f (#2292): 6853 + 26 = 6879.
-cluster_tests 6879
+# cluster_tests 6879 -> 6881 for #2204's two tests in test_parallel_copy.py (the slot refusal pages quote
+# both messages; four workers are refused for the coordinator at max_worker_processes = 2), by collection
+# over the cluster files (the complement of NO_CLUSTER) on #2159's head b47d956b: 6881 tests collected.
+cluster_tests 6881

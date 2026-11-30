@@ -3759,7 +3759,12 @@ _prep_got=""
 for _p in $SLOT_PAGES; do _prep_got="$_prep_got${_prep_got:+ }$_p:$(prep_rule "$_p")"; done
 check "every page that states the max_prepared_transactions rule says at least the worker count" \
 	"$_prep_got" "how-to.md:at-least user-guide.md:at-least sql-reference.md:at-least limitations.md:at-least best-practices.md:not-named"
-slots_load() {	# slots_load SLOTS -> rows a four-worker load returns, or "refused"
+# slots_load SLOTS -> rows a four-worker load returns at max_worker_processes = SLOTS;
+# "refused" for SQLSTATE 53000 with the loader message (the caller reports the
+# coordinator's error as "pgcolumnar.parallel_copy failed: ..."), "coordinator refused" for
+# 53000 with the coordinator message, or "SQLSTATE nnnnn: message" for any other
+# error. The text alone is pgcolumnar's own, so the SQLSTATE is matched too (#2204).
+slots_load() {
 	[[ "$1" =~ ^[0-9]+$ ]] || { echo "no documented figure"; return; }
 	psql_admin "ALTER SYSTEM SET max_worker_processes = $1;" >/dev/null
 	pgc_pg "pg_ctl -D '$PGC_PGDATA' -l '$PGC_LOGFILE' restart -w -o '-p $PGC_PORT'" >/dev/null 2>&1 \
@@ -3768,13 +3773,33 @@ slots_load() {	# slots_load SLOTS -> rows a four-worker load returns, or "refuse
 	now="$(q "SHOW max_worker_processes")"
 	[ "$now" = "$1" ] || { echo "max_worker_processes is [$now], not $1"; return; }
 	psql_run "TRUNCATE t_doc;"
-	out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -At -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
-		-c "SELECT pgcolumnar.parallel_copy('t_doc'::regclass, '$F_DOC', 4)" 2>&1 | grep -m1 -E '^[0-9]+$|ERROR')"
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -At -v VERBOSITY=verbose -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -c "SELECT pgcolumnar.parallel_copy('t_doc'::regclass, '$F_DOC', 4)" 2>&1 | grep -m1 -E '^[0-9]+$|ERROR')"
 	case "$out" in
-	*"could not register pgcolumnar parallel_copy loader"*) echo "refused" ;;
+	*"ERROR:  53000: pgcolumnar.parallel_copy failed: could not register pgcolumnar parallel_copy loader "[1-4]" of 4") echo "refused" ;;
+	*"ERROR:  53000: could not register pgcolumnar parallel_copy coordinator") echo "coordinator refused" ;;
+	*"ERROR:  "[0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]:*) echo "SQLSTATE ${out#*ERROR:  }" ;;
 	*) echo "${out:-no output}" ;;
 	esac
 }
+# With no slot free at all, the coordinator is the worker that fails to register,
+# and its message names the coordinator, not a loader. The server's own workers
+# hold two slots (the pages' figure: 4 + 1 + 2 = 7), so at max_worker_processes = 2
+# none is left (#2204). The pages quote both messages.
+refusal_quotes() {	# refusal_quotes PAGE -> "both", or which of the two messages it lacks
+	local t m acc=""
+	t="$(tr -s '\n ' '  ' < "$PGC_SRCDIR/docs/$1")"
+	for m in coordinator loader; do
+		case "$t" in *"\"could not register pgcolumnar parallel_copy $m"*) ;; *) acc="$acc${acc:+,}no-$m" ;; esac
+	done
+	case "$t" in *"SQLSTATE 53000"*) ;; *) acc="$acc${acc:+,}no-53000" ;; esac
+	echo "${acc:-both}"
+}
+check "the pages that quote the slot refusal quote the coordinator and the loader message with SQLSTATE 53000" \
+	"best-practices.md:$(refusal_quotes best-practices.md) limitations.md:$(refusal_quotes limitations.md)" \
+	"best-practices.md:both limitations.md:both"
+check "four workers are refused with SQLSTATE 53000 and the coordinator message at max_worker_processes = 2" \
+	"$(slots_load 2)" "coordinator refused"
 _short=""; [[ "$SLOT_FIG" =~ ^[0-9]+$ ]] && _short=$((SLOT_FIG - 1))
 check "four workers fail to register a loader one slot short of the documented figure" \
 	"$(slots_load "$_short")" "refused"
