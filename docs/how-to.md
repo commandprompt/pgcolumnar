@@ -59,7 +59,7 @@ Set two server settings first. Both take effect only after a restart.
   the server's own background workers hold. The load takes one background
   worker slot per worker and one for its coordinator. On PostgreSQL 15 to 19 with
   pgcolumnar preloaded, the server's own workers hold two slots, so four
-  workers need 7. At the default of 8, four workers fit while no parallel
+  workers need 7. Four workers fit in the default of 8 while no parallel
   query runs. A parallel query's workers take slots too.
 
 With `workers` omitted, the worker count is half of `max_parallel_workers`, at
