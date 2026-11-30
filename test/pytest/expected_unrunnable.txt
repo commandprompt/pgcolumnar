@@ -70,6 +70,24 @@
 16 test_parallel_copy.py::test_parallel_copy_refuses_a_temporal_primary_key_table_with_two_workers
 17 test_parallel_copy.py::test_parallel_copy_refuses_a_temporal_primary_key_table_with_two_workers
 
+# PostgreSQL 18 and later: they refuse \. anywhere but alone on its line, where 15
+# to 17 end the line at a \. that a CR or LF follows, so the #2260 tests of the key
+# reader at such a \. decline; the shell records SKIPs.
+18 test_parallel_copy.py::test_parallel_copy_eod_marker_after_key_premise
+18 test_parallel_copy.py::test_parallel_copy_eod_marker_after_key_reads_the_key_as_copy_does[eodlfk]
+18 test_parallel_copy.py::test_parallel_copy_eod_marker_after_key_reads_the_key_as_copy_does[eodcrlfk]
+18 test_parallel_copy.py::test_parallel_copy_eod_marker_after_key_reads_the_key_as_copy_does[eodcrk]
+18 test_parallel_copy.py::test_parallel_copy_eod_marker_after_key_reads_the_key_as_copy_does[eodlfcrlf]
+18 test_parallel_copy.py::test_parallel_copy_eod_marker_after_null_key_is_a_null_key
+18 test_parallel_copy.py::test_parallel_copy_eod_marker_after_key_out_of_order_is_refused
+19 test_parallel_copy.py::test_parallel_copy_eod_marker_after_key_premise
+19 test_parallel_copy.py::test_parallel_copy_eod_marker_after_key_reads_the_key_as_copy_does[eodlfk]
+19 test_parallel_copy.py::test_parallel_copy_eod_marker_after_key_reads_the_key_as_copy_does[eodcrlfk]
+19 test_parallel_copy.py::test_parallel_copy_eod_marker_after_key_reads_the_key_as_copy_does[eodcrk]
+19 test_parallel_copy.py::test_parallel_copy_eod_marker_after_key_reads_the_key_as_copy_does[eodlfcrlf]
+19 test_parallel_copy.py::test_parallel_copy_eod_marker_after_null_key_is_a_null_key
+19 test_parallel_copy.py::test_parallel_copy_eod_marker_after_key_out_of_order_is_refused
+
 # PostgreSQL 15 to 17: virtual generated columns arrived in PostgreSQL 18, so the
 # virtual arm of test_generated_columns.py declines, as the shell records its skip.
 15 test_generated_columns.py::test_virtual_generated_row_count
@@ -268,6 +286,20 @@
 17 test_large_values.py::test_incompressible_text_past_1gb_loads unless-env PGC_RUN_OVER_1GB=1
 18 test_large_values.py::test_incompressible_text_past_1gb_loads unless-env PGC_RUN_OVER_1GB=1
 19 test_large_values.py::test_incompressible_text_past_1gb_loads unless-env PGC_RUN_OVER_1GB=1
+
+# Every major: test_large_values.py's #2178 arm for a lone 400 MB row under parallel_flush,
+# and its premise, need PGC_RUN_OVER_1GB=1 and several GB of memory, as the shell's do, and
+# decline without it.
+15 test_large_values.py::test_parallel_flush_premise_for_the_lone_row_arm unless-env PGC_RUN_OVER_1GB=1
+16 test_large_values.py::test_parallel_flush_premise_for_the_lone_row_arm unless-env PGC_RUN_OVER_1GB=1
+17 test_large_values.py::test_parallel_flush_premise_for_the_lone_row_arm unless-env PGC_RUN_OVER_1GB=1
+18 test_large_values.py::test_parallel_flush_premise_for_the_lone_row_arm unless-env PGC_RUN_OVER_1GB=1
+19 test_large_values.py::test_parallel_flush_premise_for_the_lone_row_arm unless-env PGC_RUN_OVER_1GB=1
+15 test_large_values.py::test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush unless-env PGC_RUN_OVER_1GB=1
+16 test_large_values.py::test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush unless-env PGC_RUN_OVER_1GB=1
+17 test_large_values.py::test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush unless-env PGC_RUN_OVER_1GB=1
+18 test_large_values.py::test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush unless-env PGC_RUN_OVER_1GB=1
+19 test_large_values.py::test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush unless-env PGC_RUN_OVER_1GB=1
 
 # Every major: test_objstore_sink_write.py's two real-S3 arms need PGC_S3_INTEGRATION_ENDPOINT,
 # which no matrix run sets; the shell records nothing for them there either (#432).

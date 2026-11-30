@@ -35,9 +35,11 @@
 #include "utils/builtins.h"
 #include "utils/datum.h"
 #include "utils/fmgroids.h"
+#include "utils/inval.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
 #include "storage/latch.h"
@@ -564,6 +566,29 @@ PgColumnarCatalogSnapshot(Snapshot base)
 
 
 /*
+ * PgColumnarGroupHasDeleteDirty
+ *		True when the row group has a delete_vector row with a deleted row that
+ *		is committed or in progress (a dirty snapshot). The test both
+ *		PgColumnarComputeAllVisibleGroups and lazy VACUUM's set apply (#2268).
+ */
+bool
+PgColumnarGroupHasDeleteDirty(uint64 storageId, uint64 groupNumber)
+{
+	SnapshotData dirty;
+	List	   *rmList;
+	ListCell   *lc;
+
+	InitDirtySnapshot(dirty);
+	rmList = PgColumnarReadDeleteVectorList(storageId, groupNumber, &dirty);
+	foreach(lc, rmList)
+	{
+		if (((DeleteVectorMetadata *) lfirst(lc))->deletedCount > 0)
+			return true;
+	}
+	return false;
+}
+
+/*
  * PgColumnarComputeAllVisibleGroups
  *		Return the chunk groups that are all-visible to every snapshot (gap 28
  *		phase 3): the covering stripe's insert xid is frozen or precedes
@@ -584,7 +609,6 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 	SysScanDesc gscan;
 	HeapTuple	gtuple;
 	Snapshot	snap;
-	SnapshotData dirty;
 	List	   *ranges = NIL;
 
 	/*
@@ -599,7 +623,6 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 	 * insert, so a set bit never covers a modified row.
 	 */
 	snap = RegisterSnapshot(GetLatestSnapshot());
-	InitDirtySnapshot(dirty);
 
 	ScanKeyInit(&gkey[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
@@ -611,9 +634,6 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 		uint64		groupNumber,
 					firstRow,
 					rowCount;
-		List	   *rmList;
-		ListCell   *lc;
-		bool		hasDelete = false;
 		PgColumnarRowRange *r;
 
 		if (TransactionIdIsNormal(xmin) &&
@@ -629,21 +649,13 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 		if (rowCount == 0)
 			continue;
 
-		rmList = PgColumnarReadDeleteVectorList(storageId, groupNumber, &dirty);
-		foreach(lc, rmList)
-		{
-			if (((DeleteVectorMetadata *) lfirst(lc))->deletedCount > 0)
-			{
-				hasDelete = true;
-				break;
-			}
-		}
-		if (hasDelete)
+		if (PgColumnarGroupHasDeleteDirty(storageId, groupNumber))
 			continue;
 
 		r = palloc(sizeof(PgColumnarRowRange));
 		r->firstRowNumber = firstRow;
 		r->rowCount = rowCount;
+		r->groupNumber = groupNumber;
 		ranges = lappend(ranges, r);
 	}
 	systable_endscan(gscan);
@@ -5044,9 +5056,71 @@ PgColumnarForgetRollup(Oid viewOid)
 }
 
 /*
+ * PgColumnarAmOid
+ *		Oid of the pgcolumnar table access method, or InvalidOid while the
+ *		extension is not installed in this database.
+ *
+ *		CACHED, AND THE CACHE IS DROPPED WHENEVER pg_am CHANGES (#2176). The
+ *		library outlives the extension: it is preloaded, and DROP EXTENSION
+ *		does not unload it. So DROP EXTENSION + CREATE EXTENSION gives the
+ *		access method a new oid while every backend that had already looked it
+ *		up keeps the old one. Before this cache was invalidated, that backend
+ *		stopped recognising every columnar table made afterwards: no custom
+ *		scan, get_storage_id and the maintenance functions refused with 42809
+ *		"is not a columnar table", and the DROP COLUMN and RENAME COLUMN hooks
+ *		skipped the table. The backend that ran the reinstall had the bug, and
+ *		so did every other backend that had cached the oid before it.
+ *
+ *		The syscache callback on AMOID resets the cache. A pg_am insert or
+ *		delete queues an invalidation for every catcache on pg_am, which this
+ *		backend applies at its next CommandCounterIncrement and other backends
+ *		at their next AcceptInvalidationMessages (transaction start, lock
+ *		acquisition). A sinval queue overflow calls every callback, so a
+ *		missed message cannot leave the cache stale either. The callback only
+ *		clears the oid. The next caller looks it up again, in a transaction,
+ *		where the catalog lookup is allowed.
+ *
+ *		The index-only-scan planner hook in columnar_tableam.c had a second
+ *		copy of the same cache with the same bug. It calls this function now,
+ *		so there is one cache to invalidate.
+ */
+static Oid	pgcolumnar_am_oid_cache = InvalidOid;
+
+#if PG_VERSION_NUM >= 190000
+static void
+pgcolumnar_am_oid_invalidate(Datum arg, SysCacheIdentifier cacheid,
+							 uint32 hashvalue)
+#else
+static void
+pgcolumnar_am_oid_invalidate(Datum arg, int cacheid, uint32 hashvalue)
+#endif
+{
+	pgcolumnar_am_oid_cache = InvalidOid;
+}
+
+/*
+ * PgColumnarAmOidCacheInit
+ *		Register the pg_am invalidation callback. Called once from _PG_init.
+ */
+void
+PgColumnarAmOidCacheInit(void)
+{
+	CacheRegisterSyscacheCallback(AMOID, pgcolumnar_am_oid_invalidate, (Datum) 0);
+}
+
+Oid
+PgColumnarAmOid(void)
+{
+	if (!OidIsValid(pgcolumnar_am_oid_cache))
+		pgcolumnar_am_oid_cache = get_am_oid("pgcolumnar", true);
+	return pgcolumnar_am_oid_cache;
+}
+
+/*
  * PgColumnarIsColumnarRelation
  *		Whether a relation uses the columnar table access method AND has
- *		storage of its own. The access method oid is resolved once and cached.
+ *		storage of its own. The access method oid comes from PgColumnarAmOid(),
+ *		which caches it until pg_am changes.
  *
  *		THE RELKIND TEST IS NOT DECORATION (#1259). From PostgreSQL 17 a
  *		PARTITIONED table may carry relam = pgcolumnar, as the default access
@@ -5074,10 +5148,7 @@ PgColumnarForgetRollup(Oid viewOid)
 bool
 PgColumnarIsColumnarRelation(Oid relid)
 {
-	static Oid	columnarAmOid = InvalidOid;
-
-	if (columnarAmOid == InvalidOid)
-		columnarAmOid = get_am_oid("pgcolumnar", true);
+	Oid			columnarAmOid = PgColumnarAmOid();
 
 	if (!OidIsValid(columnarAmOid) || get_rel_relam(relid) != columnarAmOid)
 		return false;

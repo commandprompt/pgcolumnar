@@ -24,6 +24,7 @@
 #include "access/table.h"
 #include "access/xact.h"
 #include "storage/procarray.h"
+#include "catalog/pg_authid.h"	/* BOOTSTRAP_SUPERUSERID (#2275 review) */
 #include "catalog/pg_type.h"
 #include "executor/tuptable.h"
 #include "miscadmin.h"
@@ -38,6 +39,7 @@
 #include "storage/latch.h"
 #include "storage/lmgr.h"
 #include "storage/lock.h"
+#include "storage/proc.h"		/* LockTimeout (#2271) */
 #include "storage/shm_toc.h"
 #include "tcop/tcopprot.h"
 #if PG_VERSION_NUM >= 160000
@@ -88,6 +90,40 @@ StaticAssertDecl(COLUMNAR_NATIVE_ENCDESC_HEADER_LEN == 2 + (int) sizeof(uint32),
  * data larger, and matches the export cap, PGC_EXPORT_GROUP_BYTES_MAX (#1811).
  */
 #define PGC_WRITE_GROUP_BYTES_MAX	((uint64) 256 * 1024 * 1024)
+
+/*
+ * The most bytes one row's values may take, uncompressed, summed over its
+ * columns (#2178). PGC_WRITE_ROW_BYTES_MAX is in columnar.h, beside the test
+ * setting that may lower it.
+ *
+ * A row larger than PGC_WRITE_GROUP_BYTES_MAX gets a row group of its own, but
+ * the flush still builds that row group's column chunks in one buffer, and a
+ * buffer cannot pass MaxAllocSize. Before this limit, a row whose values summed
+ * past 1 GB failed partway through its flush with PostgreSQL's raw buffer error,
+ * or the backend was killed for memory first. So the writer measures the row
+ * before it buffers anything and refuses it with 54000.
+ *
+ * A value is counted at the size it takes in the value stream: its
+ * uncompressed size with a 4-byte header (toast_raw_datum_size), which reads
+ * only the header, so a TOASTed value is measured without being detoasted. The
+ * limit sits 16 MiB under MaxAllocSize. The block codecs allocate their
+ * worst-case output first, which for a 1 GB input is about 4 MB over it, and a
+ * column that holds a null adds one byte of validity bitmap per row.
+ *
+ * A value in a column whose zone map keeps a minimum and a maximum may take at
+ * most half the row limit. A one-row chunk's zone-map row holds that value
+ * twice, once as the minimum and once as the maximum, and the catalog row is
+ * built in one allocation too. Before this, a 600 MB text value failed in that
+ * allocation with "invalid memory alloc request size", after the row group's
+ * data had been written.
+ */
+static uint64
+row_bytes_limit(void)
+{
+	if (pgcolumnar_row_bytes_limit_test > 0)
+		return (uint64) pgcolumnar_row_bytes_limit_test;
+	return PGC_WRITE_ROW_BYTES_MAX;
+}
 
 /* -------------------------------------------------------------------------
  * #445 slice 3: dispatch the per-column flush across background workers.
@@ -148,6 +184,7 @@ typedef struct PflushHeader
 	int			nworkers;
 	bool		bloomEnabled;
 	uint32		runLockKey;		/* names this flush's run locks (#2256) */
+	int			lockTimeout;	/* the caller's lock_timeout in ms, applied by each worker (#2271) */
 
 	/*
 	 * Byte-identity: these encoding GUCs are read live inside flush_one_column
@@ -1149,6 +1186,70 @@ row_value_bytes(PgColumnarWriteState *writeState, Datum *values, bool *nulls)
 }
 
 /*
+ * check_row_fits
+ *		Refuse, with 54000, a row the flush could not hold (#2178): one whose
+ *		values take more than row_bytes_limit() bytes uncompressed, or one with a
+ *		value of more than half that in a column whose zone map keeps a minimum
+ *		and a maximum. Reads each varlena's header only, so it allocates nothing.
+ */
+static void
+check_row_fits(PgColumnarWriteState *writeState, Relation rel,
+			   Datum *values, bool *nulls)
+{
+	uint64		rowLimit = row_bytes_limit();
+	uint64		valueLimit = rowLimit / 2;
+	uint64		total = 0;
+	uint64		widest = 0;
+	int			widestCol = -1;
+	int			c;
+
+	for (c = 0; c < writeState->natts; c++)
+	{
+		Form_pg_attribute att = TupleDescAttr(writeState->tupdesc, c);
+		uint64		bytes;
+
+		if (nulls[c])
+			continue;
+		if (att->attlen == -1)
+			bytes = (uint64) toast_raw_datum_size(values[c]);
+		else if (att->attlen > 0)
+			bytes = (uint64) att->attlen;
+		else
+			continue;
+
+		if (writeState->colDefs[c].orderable && bytes > valueLimit)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("value in column \"%s\" of pgcolumnar table \"%s\" is too big: size %llu, maximum size %llu",
+							NameStr(att->attname), RelationGetRelationName(rel),
+							(unsigned long long) bytes,
+							(unsigned long long) valueLimit),
+					 errdetail("A column with a minimum and a maximum in its zone map holds a value of at most half the %llu bytes a row may take, because the zone map stores the value twice.",
+							   (unsigned long long) rowLimit),
+					 errhint("Store values this large in a heap table.")));
+
+		total += bytes;
+		if (bytes > widest)
+		{
+			widest = bytes;
+			widestCol = c;
+		}
+	}
+
+	if (total > rowLimit)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("row is too big for pgcolumnar table \"%s\": size %llu, maximum size %llu",
+						RelationGetRelationName(rel),
+						(unsigned long long) total,
+						(unsigned long long) rowLimit),
+				 errdetail("The size counts each value uncompressed. The largest value is in column \"%s\", %llu bytes.",
+						   NameStr(TupleDescAttr(writeState->tupdesc, widestCol)->attname),
+						   (unsigned long long) widest),
+				 errhint("Store the largest values in a heap table, or split the row across tables.")));
+}
+
+/*
  * PgColumnarWriteRow
  *		Append one row to the current stripe, opening a new chunk group when
  *		the current one is full and flushing the stripe when it reaches the
@@ -1163,6 +1264,13 @@ PgColumnarWriteRow(PgColumnarWriteState *writeState, Relation rel,
 	uint64		rowNumber;
 	uint64		rowBytes;
 	int			c;
+
+	/*
+	 * Refuse a row the flush could not hold before anything else (#2178): no
+	 * earlier row group is flushed, no row number is reserved and no value is
+	 * detoasted or buffered for it, so a savepoint rollback leaves nothing.
+	 */
+	check_row_fits(writeState, rel, values, nulls);
 
 	/*
 	 * Close the row group first if this row would take its buffered values past
@@ -2883,6 +2991,36 @@ pgcolumnar_parallel_flush_worker(Datum main_arg)
 		pg_atomic_write_u32(&me->running, 1);
 	}
 
+	/*
+	 * The caller's lock_timeout, before the worker connects (#2271). A worker is
+	 * a session of its own, so it would wait as long as the server's or its
+	 * role's setting allows. Its waits are the caller's waits: for a composite
+	 * column it opens the composite's table with ACCESS SHARE, a lock the
+	 * caller's own serial flush does not need, and connecting reads pg_database
+	 * with ACCESS SHARE. A session holding ACCESS EXCLUSIVE on either held the
+	 * INSERT up past its lock_timeout. Now the worker gives up after the same
+	 * time with 55P03. After connecting, that reaches the backend, which logs it
+	 * as a WARNING and encodes the worker's columns itself; while connecting the
+	 * worker ends without a report, and its columns are encoded serially too.
+	 * Set as a session value before InitPostgres, so a database or role setting
+	 * of lock_timeout, which InitPostgres applies at a lower priority, does not
+	 * replace it. A caller's 0 is passed too: no limit, as for the caller.
+	 *
+	 * The role is named here (#2275 review). There is no user before
+	 * InitPostgres, and SetConfigOption takes an interactive source's role
+	 * from GetUserId(), which asserts that one exists: on an assert-enabled
+	 * build every flush worker aborted. set_config_option_ext has the same
+	 * arguments on every supported major (15 and later).
+	 */
+	{
+		char		buf[32];
+
+		snprintf(buf, sizeof(buf), "%d", hdr->lockTimeout);
+		(void) set_config_option_ext("lock_timeout", buf, PGC_SUSET, PGC_S_SESSION,
+									 BOOTSTRAP_SUPERUSERID, GUC_ACTION_SET, true,
+									 ERROR, false);
+	}
+
 	columnar_worker_connect_as(hdr->dbid, hdr->authid, hdr->roleid,
 							   hdr->roleIsSuperuser);
 
@@ -3264,6 +3402,7 @@ flush_columns_parallel(PgColumnarWriteState *writeState, uint64 groupNumber,
 	hdr->fsstVerdictReuse = pgcolumnar_fsst_verdict_reuse;
 	hdr->fsstMinGainPercent = pgcolumnar_fsst_min_gain_percent;
 	hdr->encodingSampleRows = pgcolumnar_encoding_sample_rows;
+	hdr->lockTimeout = LockTimeout;	/* before the waits below set it to 0 */
 
 	for (i = 0; i < nworkers; i++)
 	{
@@ -3812,7 +3951,16 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 	 * below records the metrics, so the refutation stays checkable and an opt-in
 	 * user can see how a flush was split. test/parallel_flush_optin.sh pins this.
 	 */
+	/*
+	 * A row group past PGC_WRITE_GROUP_BYTES_MAX is one row alone (#2071), and
+	 * it flushes serially too (#2178). The parallel path copies each column's
+	 * values, and its minimum and maximum, into one input buffer, about three
+	 * times the row's bytes; a 400 MB row passed MaxAllocSize there and failed
+	 * with the raw buffer error. The cap bounds every other row group's copy at
+	 * three times 256 MiB.
+	 */
 	goParallel = pgcolumnar_parallel_flush && natts >= 2 &&
+		writeState->stripeValueBytes <= PGC_WRITE_GROUP_BYTES_MAX &&
 		writeState->tupdescIsRel && !rel_new_in_current_xact(writeState->relid) &&
 		!pflush_columns_need_backend(writeState);
 

@@ -343,6 +343,10 @@ these constraints.
   when the key is not valid. On PostgreSQL 15 to 17, one is a `\.` followed by
   the line end the rest of the file does not use. The other is a character
   with no equivalent in the database encoding (`22P05` from `COPY`).
+  On PostgreSQL 15 to 17, a key followed by `\.` and a line end is read as
+  `COPY` reads it. The `\.` ends the line, so `1200\.` is the key 1200 (#2260).
+  With the line end the rest of the file does not use, such a row gets `COPY`'s
+  `22P04`.
   A file that also has a row out of order is refused for its order (`22000`).
   The order is checked before any worker starts.
 - The caller needs membership in the `pg_read_server_files` role and INSERT on
@@ -375,10 +379,27 @@ these constraints.
 - The check covers no other table. When the calling
   transaction locks another table the loaders need, the load fails with
   `deadlock_detected` (40P01) after `deadlock_timeout` (#2216). One example is a
-  table the target references through a foreign key. Others are a table a
-  trigger on the target writes to, and a sequence a trigger calls `nextval` on
-  after `ALTER SEQUENCE ... RESTART`. A retry in the same transaction fails the
-  same way. Run `parallel_copy` before taking such locks, or after `COMMIT`.
+  table the target references through a foreign key, or a referenced row the
+  caller holds `FOR UPDATE`. Others are a table a trigger on the target writes
+  to, and a sequence a trigger calls `nextval` on after `ALTER SEQUENCE ...
+  RESTART`. With 2 or more workers, a table with an INSERT trigger is refused
+  first (#2187). So the trigger cases reach this only with 1 worker.
+  The error's DETAIL is PostgreSQL's deadlock report. It names the lock the
+  loader waits for and the relation it is on, for example
+  `waits for RowShareLock on relation 16661`, whichever side the deadlock
+  detector picked. For a columnar table a trigger writes, the lock is the
+  table's storage-row lock (`advisory lock [db,hi,lo,102]`).
+  The caller keeps its lock until its transaction ends, so a retry after
+  `ROLLBACK TO SAVEPOINT` fails the same way. Run `parallel_copy` before taking
+  such locks, or after `COMMIT` or `ROLLBACK`.
+  This error is the intended answer, not a refusal up front. The relations a
+  trigger touches, the sequences it calls and the rows a foreign key check
+  locks are not known before the load. PostgreSQL treats an `INSERT` the same
+  way when its foreign key check or trigger needs another transaction's lock.
+  It waits, and the deadlock detector ends a cycle with 40P01. Core refuses up
+  front only for the statement's own table (`55006`, "is being used by active
+  queries in this session"). The `55000` refusals above do the same for the
+  target.
 - The caller takes ROW EXCLUSIVE on the target and on each of its partitions
   before any worker starts (#2229). It holds that lock to the end of its
   transaction, as an `INSERT` would. It waits there for another session's conflicting
@@ -898,6 +919,14 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `log_lock_waits` does not report them. The backend waits for its workers one
   at a time. A cycle that closes only when it moves on to a later worker is
   found after the backend's own `deadlock_timeout`.
+- A flush worker waits for a lock no longer than the inserting session's
+  `lock_timeout` (#2271). When it gives up, on a composite's table or on
+  `pg_database` while it connects, the backend encodes its columns itself and
+  the statement goes on. After connecting, the worker's error shows as a WARNING
+  with SQLSTATE `55P03`. So with `lock_timeout` set, a parallel flush can take a
+  little longer than that timeout. With `lock_timeout` at 0, a worker waits as
+  long as the other session holds the lock, and so does the statement. A serial
+  flush would not wait at all.
 
 ## Row locking
 
@@ -1344,13 +1373,36 @@ make row groups with fewer rows than `stripe_row_limit`. For example, 150000 row
 of one 8 KB text column make five row groups, not one. A row larger than 256 MiB
 goes in a row group of its own.
 
-A single row whose values sum past about 1 GiB cannot be stored. The writer still
-builds one row group's values in one buffer, and PostgreSQL caps a buffer at 1 GiB.
-Heap can hold such a row when it TOASTs each value on its own, for example six
-200 MB `bytea` values. Copying that row into a pgcolumnar table fails with
-`string buffer exceeds maximum allowed length (1073741823 bytes)`, or, when the
-server is short of memory, the backend can be ended first. #2178 tracks a clean
-refusal or a write path without this limit.
+A single row may take at most 1056964608 bytes (1 GiB less 16 MiB), summed over
+its values (#2178). Each value counts at its uncompressed size with a 4-byte header,
+for `text` or `bytea` its `octet_length` plus 4, however small heap stores it. A
+value may take at most half that, 528482304 bytes, if its column's zone map keeps
+a minimum and a maximum. The zone map stores the value twice. Any type with a btree
+ordering keeps them, such as `text`, `bytea` or `jsonb`. A row past either limit is
+refused before anything is written, with SQLSTATE 54000 (`program_limit_exceeded`):
+
+```
+ERROR:  row is too big for pgcolumnar table "t": size 1200000024, maximum size 1056964608
+DETAIL:  The size counts each value uncompressed. The largest value is in column "b1", 200000004 bytes.
+HINT:  Store the largest values in a heap table, or split the row across tables.
+
+ERROR:  value in column "doc" of pgcolumnar table "t" is too big: size 629145604, maximum size 528482304
+```
+
+Heap can hold such a row, because it TOASTs each value on its own, for example six
+200 MB `bytea` values. pgcolumnar stores values inline and builds one row group's
+column chunks in one buffer, and PostgreSQL caps a buffer at 1 GiB. Before #2178,
+copying such a row failed partway through its write with `string buffer exceeds
+maximum allowed length (1073741823 bytes)` or `invalid memory alloc request size`,
+or the backend was killed for memory first. A row that compressed well could load,
+at a cost of many times its size in memory: 17 GiB for a 1.3 GB row. It is refused
+now too. The refusal ends only the statement: after `ROLLBACK TO SAVEPOINT` the
+transaction carries on, and nothing of the row is left. A row under the limits can
+still need several times its size in memory to write.
+
+The limits hold for every write, rewrites included. Only a row that compressed well
+can have been stored past the row limit before #2178. Such a row now stops a rewrite
+of its table (`pgcolumnar.vacuum`, `vacuum_sorted`, `recluster`) with the same error.
 
 The 256 MiB is counted before compression, so it holds even for values that
 compress to almost nothing. It is not a setting.
@@ -1702,6 +1754,21 @@ table at its current snapshot. It has these limits:
 - A promoted column (`int` to `long`, `float` to `double`, or a wider `decimal`)
   reads as its current type. Files from before the promotion are widened.
   Declaring it with a narrower type than a live file stores is refused.
+- A `pgcolumnar_iceberg` foreign table checks each column's type against its
+  Iceberg field's current type when a scan starts, before it prunes any file
+  (#2190). The reader refuses some column types for every file of a field's
+  type: `int` or `smallint` over a `long`, say. The scan refuses those with
+  SQLSTATE 42804. Without this check, a filter that pruned every refused file
+  returned rows where the full scan was refused. So an `int` column over a
+  `long` promoted from `int` is refused even while every file still holds the
+  pre-promotion INT32: declare it `bigint`. The check covers the column types
+  the FDW prunes on: `smallint`, `integer`, `bigint`, `boolean`, `text`,
+  `varchar`, `date`, `timestamp` and `timestamptz`. It checks them over the
+  Iceberg types `boolean`, `int`, `long`, `date`, `time`, `timestamp`,
+  `timestamptz` and `string`. Other combinations are refused per file, as
+  `iceberg_scan` refuses them. `iceberg_scan` reads every file and keeps the
+  per-file check, so it still reads an `int` column over a promoted `long` whose
+  files are all INT32.
 - The reader does not write or commit to an Iceberg table, and it reads only the
   current snapshot. Time travel to an older snapshot is not supported.
 - The foreign-data wrapper does not prune `bucket[N]` files for an equality

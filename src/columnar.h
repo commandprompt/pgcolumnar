@@ -312,6 +312,17 @@ extern int	pgcolumnar_maintenance_hold_ms;	/* dev/test: hold SUEL this long in a
 extern int	pgcolumnar_rewrite_lock_timeout;	/* ms a rewrite may spend taking its locks (#2074) */
 extern int	pgcolumnar_vm_set_hold_ms;	/* dev/test: pause lazy VACUUM between VM compute and set */
 extern int	pgcolumnar_flush_hold_ms;	/* dev/test: pause a flush before its row_group row */
+extern int	pgcolumnar_vm_set_release_hold_ms;	/* dev/test: pause lazy VACUUM after a set (#2268) */
+extern int	pgcolumnar_delete_flush_hold_ms;	/* dev/test: pause a delete flush holding its group locks (#2268) */
+
+/*
+ * The most bytes one row's values may take, uncompressed (#2178): 16 MiB under
+ * MaxAllocSize. columnar_write_state.c says why. pgcolumnar.row_bytes_limit_test
+ * may lower it, never raise it, so a test can reach both sides of the limit
+ * without a row of 1 GB.
+ */
+#define PGC_WRITE_ROW_BYTES_MAX	((uint64) (1024 - 16) * 1024 * 1024)
+extern int	pgcolumnar_row_bytes_limit_test;	/* dev/test: lower PGC_WRITE_ROW_BYTES_MAX */
 
 /* Phase 6 GUCs (spec 8.3) */
 extern bool pgcolumnar_enable_vectorization;	/* vectorized aggregate path */
@@ -570,11 +581,13 @@ extern void PgColumnarIndexInsertEnd(PgColumnarIndexInsertState *st);
 extern bool PgColumnarRelationHasIndexes(Relation rel);
 
 
-/* a contiguous run of all-visible row numbers (gap 28 phase 3) */
+/* a contiguous run of all-visible row numbers (gap 28 phase 3), and the row
+ * group that holds it, whose chunk-group lock VACUUM takes to set it (#2268) */
 typedef struct PgColumnarRowRange
 {
 	uint64		firstRowNumber;
 	uint64		rowCount;
+	uint64		groupNumber;
 }			PgColumnarRowRange;
 
 /* row groups every one of whose rows is deleted as-of oldestXmin. Returns a
@@ -737,6 +750,8 @@ extern void PgColumnarDeleteProjectionRow(uint64 storageId, int projectionId);
 
 /* whether a relation uses the columnar table access method */
 extern bool PgColumnarIsColumnarRelation(Oid relid);
+extern Oid	PgColumnarAmOid(void);
+extern void PgColumnarAmOidCacheInit(void);
 
 /*
  * A snapshot suitable for reading the columnar metadata catalog during a scan
@@ -770,6 +785,8 @@ extern void PgColumnarProjectionFanoutRow(Relation rel, PgColumnarWriteState *ba
 										bool *nulls);
 extern void PgColumnarFlushWriteStateForRelation(Oid relid);
 extern void PgColumnarResetProjectionWritersForRelation(Oid relid);
+extern void PgColumnarDropProjectionsOnColumn(Relation rel, AttrNumber attnum,
+											  const char *attname);
 
 /* -------------------------------------------------------------------------
  * delete vector / delete tracking (pgcolumnar_delete_vector.c, spec 7.5, 9)

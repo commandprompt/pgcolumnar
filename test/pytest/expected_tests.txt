@@ -2750,9 +2750,67 @@ guard_tests 910
 # test_parallel_copy_storage_row_gone_during_the_load_premise and
 # test_parallel_copy_storage_row_gone_during_the_load_fails_cleanly, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 6639 -> 6642, #2273: three tests in test_projections.py (add_projection after waiting for an
+# cluster_tests 6639 -> 6640 for #2240: one test in test_projection_drop_column.py, a column dropped by ALTER
+# TYPE ... DROP ATTRIBUTE ... CASCADE or DROP DOMAIN ... CASCADE takes its projections with it, by collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6640 -> 6647 for #2260's seven tests in test_parallel_copy.py:
+# test_parallel_copy_eod_marker_after_key_premise, test_parallel_copy_eod_marker_after_key_reads_the_key_as_copy_does
+# (4 parametrized), test_parallel_copy_eod_marker_after_null_key_is_a_null_key and
+# test_parallel_copy_eod_marker_after_key_out_of_order_is_refused, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6647 -> 6657 for #2216's ten tests in test_parallel_copy.py: for each of the issue's own-lock cases
+# (the referenced table with 2 workers and with 1, the trigger's table, the trigger's sequence, the fresh columnar
+# table a trigger writes), the 40P01's DETAIL names the loader's lock and its relation (5), and a retry after
+# ROLLBACK TO SAVEPOINT gets 40P01 again while a load after ROLLBACK loads (5), by collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6657 -> 6662 for #2271's arm 10 in test_parallel_flush_optin.py: five tests (a worker waiting on a
+# composite's table, and one held up connecting on pg_database, give up at the caller's lock_timeout and the INSERT
+# commits serially; a longer lock_timeout, and a caller's 0 over a role's 1 s setting, let the worker wait; no backend
+# died), by collection of that file (46 -> 51) and over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 6662 -> 6663 for #2191 in test_parallel_export_parquet.py:
+# test_pexport_the_documented_worker_counts_fit_a_default_server, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6663 -> 6665 for #2192 in test_unique_conc.py: test_a_partial_exclusion_constraint and
+# test_a_non_unique_index, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 6665 -> 6704 for #2268's thirty-nine tests in test_index_only.py (test_2268_*): ten for a DELETE
+# that commits during VACUUM's first pause, read while VACUUM holds the row group (four premises, the block
+# unset, no deleted row through an index-only scan, a second DELETE timing out on VACUUM's lock, VACUUM
+# finishing, the state after it); five for a writer that holds the group's lock with its transaction open (two
+# premises, VACUUM not waiting, the block unset while open and after commit); eight for a DELETE in a block two
+# row groups share (four premises, the block unset, no deleted row, at most two locks held, the bits after
+# VACUUM); seven for a block two clean row groups share (three premises, the block set while VACUUM holds both
+# groups, the two locks, the bits after VACUUM, relallvisible after a second VACUUM); seven for a writer paused
+# inside its flush holding the group's lock (four premises, VACUUM not waiting, the block unset, the state after
+# commit); and two that the new pauses are superuser-only, by collection of that file (115 on main 1fa34ea1,
+# 154 here) and over the cluster files
+# (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6704 -> 6709 for #2173's five tests in test_native_param_pushdown.py: a key frozen at Begin and
+# one frozen at the first run under a hash join's runtime range (the answer, and four skip predicates, one group
+# read, 11 removed by the range), a hash-join rescan whose first-run key removes each loop's group (the answers,
+# and three skip predicates, no group read), and a crash count, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6709 -> 6753 for #2190's 44 tests in test_iceberg_fdw.py: 28 queries refused with 42804 and the
+# up-front message whatever their filter prunes (an int or smallint over an Iceberg long, promoted or not, over a
+# boolean or a time identity partition, date and timestamp columns over the other temporal type, a bigint over a
+# date partition, and four declarations over an int or string), 8 controls that return their rows and 8 that
+# still prune, by collection of that file (100 -> 144) and over the cluster files (the complement of NO_CLUSTER,
+# as ci.yml derives it).
+# cluster_tests 6753 -> 6776 for #2176's twenty-three tests in test_am_oid_reinstall.py, the twin of the new
+# am_oid_reinstall.sh (a columnar table made after DROP EXTENSION + CREATE EXTENSION is recognised as columnar, in
+# the session that reinstalled and in one that cached the access method oid before another session did: per
+# scenario three premises and the ordering-mark premise, a rows control, the custom scan, get_storage_id, the
+# index-only-scan setting, vacuum_sorted, the RENAME COLUMN and DROP COLUMN hooks; and a crash count), by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6776 -> 6780 for #2178's four tests in test_large_values.py:
+# test_the_row_size_limit_under_a_lowered_setting, test_the_real_row_size_limits_refuse_before_reading,
+# test_parallel_flush_premise_for_the_lone_row_arm and
+# test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6780 -> 6783, #2273: three tests in test_projections.py (add_projection after waiting for an
 # INSERT, COPY, 2-worker parallel_copy, UPDATE, DELETE or rolled-back INSERT, at READ COMMITTED and at REPEATABLE
 # READ; rebuild_projections, an ALTER TABLE that materializes a declaration, and drop_projection after waiting for
 # an INSERT), by collection of that file (41 here) and over the cluster files (the complement of NO_CLUSTER, as
-# ci.yml derives it): 6642 collected.
-cluster_tests 6642
+# ci.yml derives it): 6783 collected.
+cluster_tests 6783

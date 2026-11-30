@@ -108,6 +108,9 @@ int			pgcolumnar_maintenance_hold_ms = 0;	/* dev/test fault injection */
 int			pgcolumnar_rewrite_lock_timeout = 10000;	/* ms; 0 waits without limit (#2074) */
 int			pgcolumnar_vm_set_hold_ms = 0;	/* dev/test: #2059 second-pass race */
 int			pgcolumnar_flush_hold_ms = 0;	/* dev/test: #2266 flush catalog order */
+int			pgcolumnar_row_bytes_limit_test = 0;	/* dev/test: #2178 row size limit */
+int			pgcolumnar_vm_set_release_hold_ms = 0;	/* dev/test: #2268 set-to-release window */
+int			pgcolumnar_delete_flush_hold_ms = 0;	/* dev/test: #2268 flush lock-to-row window */
 
 /* pgcolumnar.objstore_s3_addressing (#621, #2091) */
 static const struct config_enum_entry pgcolumnar_s3_addressing_options[] = {
@@ -254,9 +257,6 @@ static build_simple_rel_hook_type prev_build_simple_rel_hook = NULL;
 #else
 static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
 #endif
-
-/* cached OID of the "columnar" table access method (index-only-scan hook) */
-static Oid	pgcolumnar_am_oid_cache = InvalidOid;
 
 /* our scan descriptor wraps the base scan and the reader state */
 /*
@@ -4365,6 +4365,15 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 			Relation	rel = relation_open(objectId, NoLock);
 
 			PgColumnarForgetSortKeyColumn(PgColumnarStorageId(rel), attname);
+
+			/*
+			 * A projection stores the column by attnum and declares it by
+			 * name, and neither may outlive it (#2240). ALTER TABLE ... DROP
+			 * COLUMN never gets here with a projected column: it refuses
+			 * first. Every other route is a cascade, and takes the projection
+			 * with it. See PgColumnarDropProjectionsOnColumn.
+			 */
+			PgColumnarDropProjectionsOnColumn(rel, (AttrNumber) subId, attname);
 			relation_close(rel, NoLock);
 
 			/*
@@ -4512,14 +4521,13 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
  * editorializing on the index list. Both routes yield an identical plan.
  * ------------------------------------------------------------------------- */
 
+/* PgColumnarAmOid() is invalidated when pg_am changes (#2176) */
 static bool
 pgcolumnar_relation_is_columnar(Oid relid)
 {
-	if (pgcolumnar_am_oid_cache == InvalidOid)
-		pgcolumnar_am_oid_cache = get_am_oid("pgcolumnar", true);
+	Oid			amOid = PgColumnarAmOid();
 
-	return OidIsValid(pgcolumnar_am_oid_cache) &&
-		get_rel_relam(relid) == pgcolumnar_am_oid_cache;
+	return OidIsValid(amOid) && get_rel_relam(relid) == amOid;
 }
 
 /* GUC: when on, allow the planner to build index-only-scan paths for columnar
@@ -5310,7 +5318,8 @@ _PG_init(void)
 	 * A developer pause for lazy VACUUM (#2059): PgColumnarVMSetVisibleForRelation
 	 * waits this long after it first computes the all-visible blocks and before
 	 * it sets them, so a test can commit a delete in that window and show the
-	 * second computation clears the bit. Superuser-only and off by default.
+	 * set judges the group again under its lock (#2268). Superuser-only and off
+	 * by default.
 	 */
 	DefineCustomIntVariable("pgcolumnar.vm_set_hold_ms",
 							"Dev/test: wait this many ms in lazy VACUUM between computing "
@@ -5333,6 +5342,59 @@ _PG_init(void)
 							"its row_group catalog row is inserted.",
 							NULL,
 							&pgcolumnar_flush_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
+	/*
+	 * A test setting for the row size limit (#2178): a row's values may take at
+	 * most PGC_WRITE_ROW_BYTES_MAX bytes, and reaching both sides of it costs a
+	 * row of 1 GB. Above 0 it replaces the limit with this many bytes. Its range
+	 * stops at the limit, so it can lower the limit but never raise it.
+	 * Superuser-only and off by default.
+	 */
+	DefineCustomIntVariable("pgcolumnar.row_bytes_limit_test",
+							"Dev/test: refuse a row whose values take more than this many "
+							"bytes uncompressed, in place of the built-in limit.",
+							"0 uses the built-in limit. A value in a column whose zone map "
+							"keeps a minimum and a maximum may take half as many bytes.",
+							&pgcolumnar_row_bytes_limit_test,
+							0, 0, (int) PGC_WRITE_ROW_BYTES_MAX,
+							PGC_SUSET,
+							GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
+	/*
+	 * The second developer pause for lazy VACUUM (#2268): before
+	 * PgColumnarVMSetVisibleForRelation gives back each row group it locked to
+	 * set its blocks, it waits this long, reporting wait event Timeout/PgSleep
+	 * rather than vm_set_hold_ms's Extension. A test can then read the VM, run
+	 * an index-only scan and try a delete while VACUUM holds the group.
+	 * Superuser-only and off by default.
+	 */
+	DefineCustomIntVariable("pgcolumnar.vm_set_release_hold_ms",
+							"Dev/test: wait this many ms in lazy VACUUM after setting a row "
+							"group's all-visible blocks and before releasing the group.",
+							NULL,
+							&pgcolumnar_vm_set_release_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
+	/*
+	 * A developer pause for a delete flush (#2268): after the flush takes its
+	 * chunk-group locks and before it writes any delete_vector row, it waits
+	 * this long, so a test can run a lazy VACUUM that meets a group whose
+	 * lock is held and whose delete is not in the catalog yet. Superuser-only
+	 * and off by default.
+	 */
+	DefineCustomIntVariable("pgcolumnar.delete_flush_hold_ms",
+							"Dev/test: wait this many ms in a delete flush after taking "
+							"its chunk-group locks and before writing its delete_vector rows.",
+							NULL,
+							&pgcolumnar_delete_flush_hold_ms,
 							0, 0, 600000,
 							PGC_SUSET,
 							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
@@ -5394,4 +5456,7 @@ _PG_init(void)
 
 	/* register the unique-index cache invalidation callback (issue #5) */
 	PgColumnarUniqueInit();
+
+	/* drop the cached access method oid whenever pg_am changes (#2176) */
+	PgColumnarAmOidCacheInit();
 }
