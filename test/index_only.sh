@@ -43,6 +43,30 @@ second="$(q "SELECT pgcolumnar.vm_selftest('t_col', 7);")"
 check "first set on fresh block succeeds" "$first" "t"
 check "second set on same block sees prior bit" "$second" "f"
 
+# settle_horizon (#2280): wait, at most 60 s, until no other session of this
+# database holds a snapshot or a transaction older than every row committed so
+# far. VACUUM sets a row group's blocks all-visible only when the group's
+# catalog row precedes the database's oldest xmin, so a snapshot older than the
+# load -- an autoanalyze of another table, say -- leaves the bits unset, and a
+# premise read just after the VACUUM sees f. That was the flake of #2280. A
+# snapshot taken after the wait cannot hold the horizon below the load: its
+# xmin is no older than the oldest running xid, and none older than the marker
+# xid is left. Not for a VACUUM that runs while this suite's own writer or old
+# snapshot is open, since that session is what the wait would wait for. On a
+# timeout the VACUUM still runs, and the premise after it says f.
+settle_horizon() {
+	local x i old="SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
+	x="$(q "SELECT txid_current() % 4294967296;")"
+	old="$old AND (age(backend_xmin) > age('$x'::xid) OR age(backend_xid) > age('$x'::xid))"
+	for i in $(seq 1 600); do
+		[ "$(q "$old;")" = "0" ] && return 0
+		sleep 0.1
+	done
+	echo "NOTE  settle_horizon: after 60 s a session of $PGC_DB still holds a snapshot older than xid $x"
+}
+# vacuum_settled TABLE: VACUUM TABLE once no older snapshot can hold its bits back
+vacuum_settled() { settle_horizon; psql_run "VACUUM $1;"; }
+
 # ---------------------------------------------------------------------------
 # Phase 3: lazy vacuum (relation_vacuum, ShareUpdateExclusiveLock) sets the
 # all-visible bit for all-visible chunk groups, and a delete leaves its block
@@ -62,7 +86,7 @@ check "before vacuum: block 50 not all-visible" "$(q "SELECT pgcolumnar.vm_is_vi
 
 # Plain VACUUM (ShareUpdateExclusiveLock) drives pgcolumnar_relation_vacuum, which
 # marks the all-visible groups.
-psql_run "VACUUM iv;"
+vacuum_settled iv
 check "after vacuum: block 10 all-visible"  "$(q "SELECT pgcolumnar.vm_is_visible('iv', 10);")"  "t"
 check "after vacuum: block 50 all-visible"  "$(q "SELECT pgcolumnar.vm_is_visible('iv', 50);")"  "t"
 check "after vacuum: block 120 all-visible" "$(q "SELECT pgcolumnar.vm_is_visible('iv', 120);")" "t"
@@ -116,7 +140,7 @@ psql_run "ALTER DATABASE $PGC_DB SET pgcolumnar.enable_custom_scan = off;"
 psql_run "ALTER DATABASE $PGC_DB SET enable_seqscan = off;"
 psql_run "ALTER DATABASE $PGC_DB SET enable_bitmapscan = off;"
 
-psql_run "VACUUM ios;"   # mark the all-visible groups in the VM fork
+vacuum_settled ios   # mark the all-visible groups in the VM fork
 
 # Use an interior id range (1000..5000): a synthetic block spans ~291 row
 # numbers, so this range maps to blocks that sit wholly inside chunk group 0.
@@ -162,7 +186,7 @@ echo "-- phase 5: old snapshot never sees post-snapshot rows via index-only scan
 psql_run "CREATE TABLE mv (id int, v int) USING pgcolumnar;"
 psql_run "INSERT INTO mv SELECT g, g*3 FROM generate_series(1,10000) g;"   # batch 1
 psql_run "CREATE INDEX mv_id ON mv (id);"
-psql_run "VACUUM mv;"   # batch 1 marked all-visible
+vacuum_settled mv   # batch 1 marked all-visible
 
 A_IN="$PGC_WORKDIR/sessA.in"; A_OUT="$PGC_WORKDIR/sessA.out"
 mkfifo "$A_IN"; : > "$A_OUT"
@@ -279,7 +303,7 @@ vm_race() {
 	psql_run "CREATE TABLE $tbl (id int, pad int) USING pgcolumnar;"
 	psql_run "INSERT INTO $tbl SELECT g, g FROM generate_series(1, $rows) g;"
 	psql_run "CREATE INDEX ${tbl}_id ON $tbl (id);"
-	psql_run "VACUUM $tbl;"
+	vacuum_settled "$tbl"
 	vr_before="$(q "$before")"
 
 	h_send "SELECT 'H_LOCKED_$tbl' FROM pg_advisory_lock(2059);"
@@ -406,8 +430,8 @@ vm_mid() {
 	psql_run "CREATE TABLE $tbl (id int, pad int) USING pgcolumnar;"
 	psql_run "INSERT INTO $tbl SELECT g, g FROM generate_series(1, $rows) g;"
 	psql_run "CREATE INDEX ${tbl}_id ON $tbl (id);"
-	psql_run "VACUUM $tbl;"
-	[ -n "$setup" ] && psql_run "$setup"
+	vacuum_settled "$tbl"
+	if [ -n "$setup" ]; then psql_run "$setup"; settle_horizon; fi
 	vm_before="$(q "$before")"
 	held="SELECT count(*) FROM pg_stat_activity WHERE query = 'VACUUM $tbl;' AND wait_event_type = 'Extension';"
 
@@ -545,7 +569,7 @@ psql_run "SELECT pgcolumnar.set_options('vr_edge', stripe_row_limit => 1000);"
 psql_run "INSERT INTO vr_edge SELECT g, g FROM generate_series(1, 3000) g;"
 psql_run "CREATE INDEX vr_edge_id ON vr_edge (id);"
 psql_run "DELETE FROM vr_edge WHERE id = 1100;"
-psql_run "VACUUM vr_edge;"
+vacuum_settled vr_edge
 edge_blocks="$(q "SELECT string_agg((ctid::text::point)[0]::int::text, '|' ORDER BY id) FROM vr_edge WHERE id IN (1000, 1001, 1099, 1101);")"
 edge_set="$(q "SELECT count(*) FILTER (WHERE pgcolumnar.vm_is_visible('vr_edge', b)) FROM (VALUES (1), (2), (7), (8), (9)) v(b);")"
 edge_b3="$(q "SELECT pgcolumnar.vm_is_visible('vr_edge', 3);")"
@@ -623,7 +647,7 @@ tr_race() {
 	psql_run "CREATE TABLE $tbl (id int, pad int) USING $am;"
 	psql_run "INSERT INTO $tbl SELECT g, g FROM generate_series(1, 20000) g;"
 	psql_run "CREATE INDEX ${tbl}_id ON $tbl (id);"
-	psql_run "VACUUM $tbl;"
+	vacuum_settled "$tbl"
 	psql_run "CREATE TRIGGER ${tbl}_tr AFTER DELETE OR UPDATE ON $tbl FOR EACH STATEMENT EXECUTE FUNCTION tr_count('$variant');"
 	tr_before="$(q "SELECT bool_and(pgcolumnar.vm_is_visible('$tbl', b)) FROM ($tgt) s;")"
 
@@ -871,7 +895,7 @@ RL_LOCKS="SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) WH
 psql_run "CREATE TABLE vr_rel (id int, pad int) USING pgcolumnar;"
 psql_run "INSERT INTO vr_rel SELECT g, g FROM generate_series(1, 20000) g;"
 psql_run "CREATE INDEX vr_rel_id ON vr_rel (id);"
-psql_run "VACUUM vr_rel;"
+vacuum_settled vr_rel
 rl_before="$(q "SELECT pgcolumnar.vm_is_visible('vr_rel', 1);")"
 rl_vacuum vr_rel 5000 10000
 rl_held="$(rl_event vr_rel Extension)"
@@ -906,7 +930,7 @@ check "#2268 a delete during vacuum's pause: after vacuum block 1 is not all-vis
 psql_run "CREATE TABLE vr_open (id int, pad int) USING pgcolumnar;"
 psql_run "INSERT INTO vr_open SELECT g, g FROM generate_series(1, 20000) g;"
 psql_run "CREATE INDEX vr_open_id ON vr_open (id);"
-psql_run "VACUUM vr_open;"
+vacuum_settled vr_open
 op_before="$(q "SELECT pgcolumnar.vm_is_visible('vr_open', 1);")"
 rl_vacuum vr_open 5000 0
 op_held="$(rl_event vr_open Extension)"
@@ -945,8 +969,9 @@ psql_run "CREATE TABLE vr_strad (id int, pad int) USING pgcolumnar;"
 psql_run "SELECT pgcolumnar.set_options('vr_strad', stripe_row_limit => 1000);"
 psql_run "INSERT INTO vr_strad SELECT g, g FROM generate_series(1, 3000) g;"
 psql_run "CREATE INDEX vr_strad_id ON vr_strad (id);"
-psql_run "VACUUM vr_strad;"
+vacuum_settled vr_strad
 psql_run "INSERT INTO vr_strad SELECT g, g FROM generate_series(3001, 6000) g;"
+settle_horizon
 SD_SET="SELECT count(*) FILTER (WHERE pgcolumnar.vm_is_visible('vr_strad', b)) FROM generate_series(1, 19) b;"
 sd_blocks="$(q "SELECT string_agg((ctid::text::point)[0]::int::text, '|' ORDER BY id) FROM vr_strad WHERE id IN (1000, 1001, 1100, 3000, 3001);")"
 sd_before="$(q "$SD_SET")"
@@ -984,6 +1009,7 @@ psql_run "INSERT INTO vr_order SELECT g, g FROM generate_series(1, 3000) g;"
 psql_run "CREATE INDEX vr_order_id ON vr_order (id);"
 OD_BITS="SELECT string_agg(pgcolumnar.vm_is_visible('vr_order', b)::text, '|' ORDER BY b) FROM generate_series(1, 4) b;"
 od_before="$(q "$OD_BITS")"
+settle_horizon
 rl_vacuum vr_order 0 3000
 od_rel="$(rl_event vr_order PgSleep)"
 od_bits="$(q "$OD_BITS")"
@@ -1015,7 +1041,7 @@ check "#2268 a block shared by two clean row groups: a second vacuum that sets n
 psql_run "CREATE TABLE vr_busy (id int, pad int) USING pgcolumnar;"
 psql_run "INSERT INTO vr_busy SELECT g, g FROM generate_series(1, 20000) g;"
 psql_run "CREATE INDEX vr_busy_id ON vr_busy (id);"
-psql_run "VACUUM vr_busy;"
+vacuum_settled vr_busy
 bz_before="$(q "SELECT pgcolumnar.vm_is_visible('vr_busy', 1);")"
 env PATH="$PGC_BINDIR:$PATH" PGOPTIONS='-c pgcolumnar.delete_flush_hold_ms=8000 -c statement_timeout=60s' \
 	psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At \

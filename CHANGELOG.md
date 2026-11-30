@@ -292,6 +292,15 @@ true until the next version shipped.
   as a sum of two range counts, since a plain index scan cannot serve an OR of
   two ranges. Before, a seq scan that returned deleted rows passed every race arm.
   Test-only.
+- `test/index_only.sh` and `test_index_only.py` no longer fail a premise when
+  another session holds an old snapshot (#2280). VACUUM sets a row group's blocks
+  all-visible only when the group is older than every snapshot in the database,
+  so a snapshot taken before the load, such as an autoanalyze of another table,
+  left the bits unset, and a check such as "every target block all-visible
+  before the writer starts" read f. That failed in CI on PG 17. Each VACUUM
+  whose bits a check reads now first waits, at most 60 s, until no other session
+  of the database holds a snapshot or transaction older than the load. The
+  checks keep their names and values. Test-only.
 - `test/native_param_pushdown.sh` and `test_native_param_pushdown.py` check that
   a hash join's runtime range survives the keys a columnar scan freezes (#2173).
   One arm adds a key frozen at Begin, `f.k <= $2`, beside the key frozen at the
