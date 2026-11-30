@@ -680,6 +680,24 @@ true until the next version shipped.
 
 ### Fixed
 
+- `pgcolumnar.export_parquet` now refuses a value that Parquet cannot represent,
+  instead of writing it as NULL (#2078). These are `infinity` and `-infinity` in a
+  `date`, `timestamp` or `timestamptz` column (SQLSTATE 22008), and `NaN` in a
+  `numeric(p,s)` column written as DECIMAL (SQLSTATE 0A000). Parquet's DATE and
+  TIMESTAMP have no infinity and its DECIMAL has no NaN. The error names the table
+  column, also for an array element or a composite field, and the value, and no
+  file is written. The export used to write NULL and report success.
+  `tier_partition`, which checks its move by row count only, then committed, and
+  the values were gone from both the database and the file; on a `NOT NULL`
+  column no query could find the row. `parallel_export_parquet` and
+  `tier_partition` now fail the same way, and a refused `tier_partition` leaves
+  the partition as it was. Float `NaN`, `±Infinity` and `-0`, an unconstrained
+  `numeric`'s `NaN` and `±Infinity` (written as text), and the first and last
+  finite dates and timestamps still export, and read back byte for byte.
+  `export_arrow` is unchanged. docs/limitations.md, docs/sql-reference.md,
+  docs/how-to.md. `test/parquet_export.sh` and `test_parquet_export.py`;
+  `parquet_export_stats` (both harnesses) now holds nulls where its fixture held
+  infinities, and its three checks on the old fold are retired.
 - `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` check
   each unique index when they rebuild it (#2181). They rebuilt the indexes
   without the check, so a table that already held a duplicate key came out with

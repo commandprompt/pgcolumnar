@@ -11269,10 +11269,7 @@ The bound and null-count oracles read the heap built from the generator, not the
 | `test_export_stats_four_distinct_id_minima` | the four groups report four distinct id minima |
 | `test_export_stats_min_le_max` | min <= max in every chunk carrying both |
 | `test_export_stats_null_count_always_written` | null_count is written for every chunk, including where it is zero |
-| `test_export_stats_group_null_count_equals_the_heap` | group G null_count(C) equals the oracle: 20 tests, one per row group of nul, d, ts, alln and id, against the heap with infinities counted as nulls |
-| `test_export_stats_fixture_has_infinite_dates` | premise: the fixture's infinite dates are more than none |
-| `test_export_stats_fixture_has_infinite_timestamps` | premise: the fixture's infinite timestamps are more than none |
-| `test_export_stats_no_infinity_reaches_a_bound` | no date or timestamp bound is an infinity sentinel |
+| `test_export_stats_group_null_count_equals_the_heap` | group G null_count(C) equals the oracle: 20 tests, one per row group of nul, d, ts, alln and id, against the heap; d and ts hold nulls where they held infinities until #2078, whose three checks on the old fold to null are retired |
 | `test_export_stats_nan_column_keeps_its_bounds` | a float column holding a NaN still carries both bounds |
 | `test_export_stats_nan_column_minimum` | min(f8a) is the smallest non-NaN value |
 | `test_export_stats_nan_column_maximum` | max(f8a) is the largest non-NaN value |
@@ -14968,6 +14965,23 @@ Each value comparison needs the generator's ids on both sides and the file's row
 | `test_a_refused_parallel_export_leaves_no_part_file` | and the refused parallel export leaves no Parquet part file in its directory (#2160) |
 | `test_tier_partition_refuses_a_timestamp_past_parquets_range` | tier_partition fails the same way, with SQLSTATE 22008 and the table column named; before the fix it moved the partition and the parent could no longer be read (#2160) |
 | `test_a_refused_tier_partition_leaves_the_partition_in_place` | and the refused tier_partition leaves the partition a pgcolumnar table, the parent reads its timestamp back unchanged, and no file is left (#2160) |
+| `test_export_parquet_refuses_a_value_parquet_cannot_represent` | 9 tests, one per case: export_parquet refuses date, timestamp and timestamptz `infinity` and `-infinity` with SQLSTATE 22008, a NaN in a numeric(10,2) column with 0A000, an infinite date[] element and a NaN numeric(12,3) composite field naming the table column, each message naming the column and the value; before #2078 each was written as NULL and the export succeeded. A fourth module fixture on its own database |
+| `test_a_refused_unrepresentable_export_leaves_no_file` | and the refused date export leaves no file at the target path (#2078) |
+| `test_the_unrepresentable_value_refusals_say_what_parquet_stores` | the date, timestamp and decimal refusals' DETAIL says what Parquet stores (#2078) |
+| `test_the_unrepresentable_value_refusals_say_how_to_proceed` | and their HINT says to replace the value first, or for a decimal to declare the column unconstrained numeric (#2078) |
+| `test_parallel_export_parquet_refuses_a_value_parquet_cannot_represent` | 7 tests: parallel_export_parquet refuses each scalar case with the same SQLSTATE and message; the caller re-raises a worker's error (#2078) |
+| `test_a_refused_unrepresentable_parallel_export_leaves_no_part_file` | and the refused parallel export leaves no Parquet part file (#2078) |
+| `test_the_tier_partitions_hold_every_unrepresentable_value` | premise: the seven partitions hold each case (#2078) |
+| `test_tier_partition_refuses_a_value_parquet_cannot_represent` | 7 tests: tier_partition refuses a partition holding each scalar case; before #2078 the move committed with the value NULL in the file (#2078) |
+| `test_refused_unrepresentable_moves_leave_the_partitions_in_place` | and all seven partitions stay pgcolumnar tables, the parent reads every value back unchanged, and no file is left (#2078) |
+| `test_tier_partition_refuses_an_infinite_not_null_date` | tier_partition refuses a partition whose NOT NULL date column holds infinity, the issue's worst case (#2078) |
+| `test_a_refused_not_null_move_still_finds_the_row` | and the partition stays, and `WHERE until = 'infinity'` finds its row (#2078) |
+| `test_the_round_trip_source_is_a_real_digest` | premise: the round-trip source holds 5 rows and its record_send digest is an md5, so two failed digests cannot agree (#2078) |
+| `test_read_parquet_reads_representable_special_values_back_byte_for_byte` | export_parquet writes float NaN, ±Infinity and -0, the first and last date and timestamp, numeric(38,10) extremes and unconstrained numeric NaN and ±Infinity, and read_parquet reads them back with the same record_send bytes (#2078) |
+| `test_import_parquet_loads_representable_special_values_byte_for_byte` | and import_parquet loads that file with the same bytes (#2078) |
+| `test_pyarrow_reads_representable_special_values_exactly` | pyarrow reads each of those values in its physical form: days, microseconds, decimal text and IEEE bits (#2078) |
+| `test_parallel_export_parquet_round_trips_representable_special_values` | parallel_export_parquet writes the same values and its part reads back with the same bytes (#2078) |
+| `test_tier_partition_round_trips_representable_special_values` | tier_partition moves a partition holding them, and the parent reads them back from the foreign partition with the same bytes (#2078) |
 
 ## 346. test_planner_choice_quality.py: the planner's chosen plan is not far slower than the plans it declined
 
