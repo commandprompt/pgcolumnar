@@ -415,6 +415,7 @@ behaviour, the source of that number is named.
 - [367. test_vacuum_retire_snapshot.py: a group lazy VACUUM retires stays retired when another session reads it meanwhile](#367-test_vacuum_retire_snapshotpy-a-group-lazy-vacuum-retires-stays-retired-when-another-session-reads-it-meanwhile)
 - [368. test_autovacuum_verb_txn.py: the maintenance daemon runs each verb in a transaction of its own](#368-test_autovacuum_verb_txnpy-the-maintenance-daemon-runs-each-verb-in-a-transaction-of-its-own)
 - [369. test_am_oid_reinstall.py: a columnar table made after the extension is reinstalled is recognised as columnar](#369-test_am_oid_reinstallpy-a-columnar-table-made-after-the-extension-is-reinstalled-is-recognised-as-columnar)
+- [370. test_vacuum_unique_recheck.py: the whole-table rewrites check unique indexes when they rebuild them](#370-test_vacuum_unique_recheckpy-the-whole-table-rewrites-check-unique-indexes-when-they-rebuild-them)
 
 ## 1. How to read a test in here
 
@@ -15785,3 +15786,33 @@ The fix is `PgColumnarAmOid` in `columnar_metadata.c`: one cache, dropped by a s
 | `test_other_premise_mark_set` | other: premise: another session's `vacuum_sorted(t, 'b')` set the ordering mark `{b}/lexicographic` |
 | `test_other_drop_column_clears_mark` | other: `DROP COLUMN b` clears the ordering mark (`NULL/NULL`). On main it stays `{b}/lexicographic` |
 | `test_no_backend_crashed_in_the_scenarios` | no `terminated by signal` in the server log during the two scenarios |
+
+## 370. test_vacuum_unique_recheck.py: the whole-table rewrites check unique indexes when they rebuild them
+
+The twin of `test/vacuum_unique_recheck.sh`, with the same 19 check names (#2181). `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` give every row a new row number, so they rebuild each index with `reindex_relation`. Without `REINDEX_REL_CHECK_CONSTRAINTS`, PostgreSQL builds a unique index as if it were not unique, so a table that already held a duplicate key came out with a valid unique index holding the duplicate. The row-number wrap of #2073 let such duplicates in under older versions.
+
+The fixture makes that state directly: 1000 rows and a second row with `id` 500, a plain index on `id`, then `pg_index.indisunique` set to true. A call reads `ok`, `connfail` or `<SQLSTATE>|<DETAIL>`. Removal proof, in both harnesses on PG 18: on main the ten refusal and no-change checks are red; with only the `pgcolumnar_compact_relation` call checking, the four `cluster` and `cluster_hilbert` checks are red; with only the curve call checking, the six `vacuum` and `vacuum_sorted` checks are red.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_sqlstate_of_reports_a_clean_call` | premise: the reader reads `ok` for `SELECT 1` |
+| `test_sqlstate_of_reports_an_errors_sqlstate` | premise: the reader reads 22012 for `SELECT 1/0` |
+| `test_the_table_holds_a_duplicate_key_under_a_unique_index` | premise: two rows have `id` 500, and `pg_index` calls the index unique |
+| `test_reindex_refuses_the_table` | premise: `REINDEX TABLE` refuses with 23505 and `Key (id)=(500) is duplicated.` |
+| `test_the_rewrite_refuses_a_duplicate_key[vacuum]` | `pgcolumnar.vacuum` refuses with 23505 naming the key. On main it succeeds |
+| `test_the_rewrite_refuses_a_duplicate_key[vacuum_sorted]` | `pgcolumnar.vacuum_sorted(t, 'id')` refuses with 23505 naming the key. On main it succeeds |
+| `test_the_rewrite_refuses_a_duplicate_key[cluster]` | `pgcolumnar.cluster(t, 'id')` refuses with 23505 naming the key. On main it succeeds |
+| `test_the_rewrite_refuses_a_duplicate_key[cluster_hilbert]` | `pgcolumnar.cluster_hilbert(t, 'id')` refuses with 23505 naming the key. On main it succeeds |
+| `test_the_refused_rewrite_changes_nothing[vacuum]` | after the refused `vacuum`, the row counts, the storage id and the index flags are as before. On main the storage id changes |
+| `test_the_refused_rewrite_changes_nothing[vacuum_sorted]` | the same after the refused `vacuum_sorted` |
+| `test_the_refused_rewrite_changes_nothing[cluster]` | the same after the refused `cluster` |
+| `test_the_refused_rewrite_changes_nothing[cluster_hilbert]` | the same after the refused `cluster_hilbert` |
+| `test_a_deferrable_unique_index_is_checked` | with `pg_index.indimmediate` also false, as a `DEFERRABLE` constraint's index has it, `vacuum` refuses with 23505 naming the key and changes nothing. On main it succeeds |
+| `test_a_pending_deferred_duplicate_is_refused` | in one transaction, a duplicate inserted under a `DEFERRABLE INITIALLY DEFERRED` unique constraint, then `vacuum`: refused with 23505 naming the key, 100 rows remain. On main the vacuum succeeds and COMMIT fails with XX000 "failed to fetch tuple1 for AFTER trigger" |
+| `test_the_documented_remedy_works` | the remedy in docs/limitations.md: `DROP INDEX`, `pgcolumnar.vacuum`, `DELETE` of the extra row and `CREATE UNIQUE INDEX` each succeed, 1000 rows remain, and `REINDEX` succeeds |
+| `test_the_rewrite_of_a_clean_table_succeeds[vacuum]` | control: `vacuum` of a table with a primary key and no duplicate succeeds, the key still refuses a duplicate with 23505, and 1000 rows remain |
+| `test_the_rewrite_of_a_clean_table_succeeds[vacuum_sorted]` | control: the same for `vacuum_sorted` |
+| `test_the_rewrite_of_a_clean_table_succeeds[cluster]` | control: the same for `cluster` |
+| `test_the_rewrite_of_a_clean_table_succeeds[cluster_hilbert]` | control: the same for `cluster_hilbert` |

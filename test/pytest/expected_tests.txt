@@ -2817,6 +2817,12 @@ guard_tests 914
 # cluster_tests 6780 -> 6800 for #2171's twenty tests in test_index_only.py: in each of the ten VACUUM race arms
 # (#2059, #2170) the count read through an index-only scan, a plain index scan and a seq scan agree, and each
 # plan holds its scan, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6780 -> 6799 for #2181's nineteen tests in the new test_vacuum_unique_recheck.py: four premises,
+# for each of vacuum, vacuum_sorted, cluster and cluster_hilbert a refusal with 23505 and a table left as it was (8),
+# a deferrable unique index and a duplicate pending under a deferred constraint (2), the documented remedy (1), and
+# a clean-table control per rewrite (4), by collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+# restated after the merge of origin/main 727a659e (#2283): 6800 + 19 = 6819.
 # cluster_tests 5580 -> 5596 for #2093's sixteen tests (the documented examples run as written, in
 # test_native_cluster.py, test_parquet_import.py, test_rollup.py and test_parallel_copy.py), by collection
 # over the cluster files (the complement of NO_CLUSTER) after the merge of main 3dd019fe: 5571 tests
@@ -2845,4 +2851,5 @@ guard_tests 914
 # collection over the cluster files (the complement of NO_CLUSTER): 5670 tests collected.
 # cluster_tests restated after the merge of origin/main 343a1c7c: 6780 + 26 (#2093) = 6806, by collection over the cluster files.
 # restated after the merge of origin/main 727a659e (#2283): 6800 + 26 = 6826.
-cluster_tests 6826
+# restated after the merge of origin/main a6db7f73 (#2290): 6819 + 26 = 6845.
+cluster_tests 6845

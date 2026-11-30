@@ -716,6 +716,15 @@ true until the next version shipped.
   object-storage `read_parquet` example, on a local file.
   The check for a postgresql.conf line in a `sql` block now also matches a
   setting name with a digit. Reported by @OffgridwithJD.
+- `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` check
+  each unique index when they rebuild it (#2181). They rebuilt the indexes
+  without the check, so a table that already held a duplicate key came out with
+  a valid unique index holding the duplicate, and only a later `REINDEX` failed.
+  The row-number wrap of #2073 let such duplicates in under older versions, and
+  `pgcolumnar.vacuum` is the remedy for a table that wrapped. Each rewrite now
+  refuses such a table with SQLSTATE 23505, naming the key, and leaves it as it
+  was. docs/limitations.md. `test/vacuum_unique_recheck.sh` and
+  `test_vacuum_unique_recheck.py`.
 - A row too big for a pgcolumnar table is refused before anything is written,
   with SQLSTATE 54000 and a message naming the table, the row's size and the limit
   (#2178). A row's values may take at most 1056964608 bytes uncompressed (1 GiB less
