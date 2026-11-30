@@ -2814,6 +2814,9 @@ guard_tests 914
 # test_parallel_flush_premise_for_the_lone_row_arm and
 # test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6780 -> 6800 for #2171's twenty tests in test_index_only.py: in each of the ten VACUUM race arms
+# (#2059, #2170) the count read through an index-only scan, a plain index scan and a seq scan agree, and each
+# plan holds its scan, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
 # cluster_tests 5580 -> 5596 for #2093's sixteen tests (the documented examples run as written, in
 # test_native_cluster.py, test_parquet_import.py, test_rollup.py and test_parallel_copy.py), by collection
 # over the cluster files (the complement of NO_CLUSTER) after the merge of main 3dd019fe: 5571 tests
@@ -2841,4 +2844,5 @@ guard_tests 914
 # cluster_tests 5646 -> 5670 after the merge of main c756ef06 (#2075's 24 tests in test_export_sink.py), by
 # collection over the cluster files (the complement of NO_CLUSTER): 5670 tests collected.
 # cluster_tests restated after the merge of origin/main 343a1c7c: 6780 + 26 (#2093) = 6806, by collection over the cluster files.
-cluster_tests 6806
+# restated after the merge of origin/main 727a659e (#2283): 6800 + 26 = 6826.
+cluster_tests 6826
