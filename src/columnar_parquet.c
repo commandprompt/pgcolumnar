@@ -152,8 +152,8 @@ numeric_to_int128(Datum numd, int scale, __int128 *out)
  *     the same expression that writes the data page. Deriving them a second
  *     time is how a bound comes to disagree with the column by an epoch.
  *   * A value with no Parquet representation (date and timestamp infinity, a
- *     numeric too wide for its DECIMAL) is folded to null before it gets here,
- *     so it counts as a null and cannot reach a bound.
+ *     NaN in a DECIMAL column) never gets here: leaf_entry refuses the export
+ *     (#2078), so it can neither reach a bound nor be counted as a null.
  *   * parquet.thrift's TYPE_ORDER rules for floats: NaN is never a bound,
  *     nan_count is always written, a column whose non-null values are all NaN
  *     gets no bounds at all, and a computed zero is written -0.0 as a minimum
@@ -162,7 +162,7 @@ numeric_to_int128(Datum numd, int scale, __int128 *out)
 typedef struct PqStats
 {
 	bool		hasBounds;		/* a non-NaN value has been seen */
-	int64		nulls;			/* nulls, folded values included */
+	int64		nulls;			/* nulls */
 	int64		nans;			/* NaN values (float and double only) */
 	int64		iMin;			/* INT32/INT64 bounds, held widened */
 	int64		iMax;
@@ -405,20 +405,54 @@ parquet_kind_for_type(Oid typid, int32 typmod, int *ptype, int *convType,
 	}
 }
 
-/* whether a value has a Parquet representation (else it is folded to null) */
-static bool
-leaf_value_representable(PqLeaf *c, Datum d, __int128 *dec)
+/*
+ * Refuse a value that has no Parquet representation (#2078). Parquet's DATE and
+ * TIMESTAMP are plain day and microsecond counts with no infinity, and DECIMAL is
+ * a scaled integer with no NaN. Writing such a value as a null lost it in silence,
+ * and tier_partition then committed the move with the value gone from both the
+ * database and the file. Writing PostgreSQL's own sentinel (INT32/INT64 extremes)
+ * would give other readers a real, far-off date, so the export fails instead and
+ * names the table column (path[0], also for an array element or a composite
+ * field) and the value. On success *dec holds a DECIMAL value's unscaled integer.
+ */
+static void
+leaf_check_representable(PqLeaf *c, Datum d, __int128 *dec)
 {
 	switch (c->kind)
 	{
 		case P_DATE:
-			return !DATE_NOT_FINITE(DatumGetDateADT(d));
+			if (DATE_NOT_FINITE(DatumGetDateADT(d)))
+				ereport(ERROR,
+						(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+						 errmsg("columnar: a value in column \"%s\" is %s, which a Parquet date cannot represent",
+								c->path[0],
+								DATE_IS_NOBEGIN(DatumGetDateADT(d)) ? "-infinity" : "infinity"),
+						 errdetail("Parquet stores a date as a count of days since 1970-01-01, with no infinity."),
+						 errhint("Replace the value before the export, for example with NULL or a far-off date.")));
+			break;
 		case P_TIMESTAMP:
-			return !TIMESTAMP_NOT_FINITE(DatumGetTimestamp(d));
+			if (TIMESTAMP_NOT_FINITE(DatumGetTimestamp(d)))
+				ereport(ERROR,
+						(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+						 errmsg("columnar: a value in column \"%s\" is %s, which a Parquet timestamp cannot represent",
+								c->path[0],
+								TIMESTAMP_IS_NOBEGIN(DatumGetTimestamp(d)) ? "-infinity" : "infinity"),
+						 errdetail("Parquet stores a timestamp as a count of microseconds since 1970-01-01, with no infinity."),
+						 errhint("Replace the value before the export, for example with NULL or a far-off timestamp.")));
+			break;
 		case P_DECIMAL:
-			return numeric_to_int128(d, c->scale, dec);
+			if (!numeric_to_int128(d, c->scale, dec))
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("columnar: a value in column \"%s\" is %s, which a Parquet decimal cannot represent",
+								c->path[0],
+								DatumGetCString(DirectFunctionCall1(numeric_out, d))),
+						 errdetail("A numeric(%d,%d) column is written as a Parquet DECIMAL, which has no NaN or infinity.",
+								   c->precision, c->scale),
+						 errhint("Replace the value before the export, or declare the column as unconstrained numeric, which is written as text.")));
+			break;
 		default:
-			return true;
+			break;
 	}
 }
 
@@ -564,28 +598,19 @@ write_leaf_value(PqLeaf *c, Datum d, __int128 dec)
 /*
  * Append one Dremel entry to a leaf: its definition and repetition levels, and
  * the PLAIN value when present. A present value with no Parquet representation
- * is folded to the "container present, value absent" level (max_def - 1).
+ * fails the export before anything is appended (#2078).
  */
 static void
 leaf_entry(PqLeaf *c, int def, int rep, bool hasValue, Datum d)
 {
 	__int128	dec = 0;
 
-	if (hasValue && !leaf_value_representable(c, d, &dec))
-	{
-		hasValue = false;
-		def = c->max_def - 1;
-	}
+	if (hasValue)
+		leaf_check_representable(c, d, &dec);
 	appendStringInfoChar(&c->defs, (char) def);
 	if (c->max_rep > 0)
 		appendStringInfoChar(&c->reps, (char) rep);
 	c->nEntries++;
-	/*
-	 * The null count is taken here rather than beside the accumulators, because
-	 * this is where a value that has no Parquet representation has just become a
-	 * null. Counting it in write_leaf_value would miss exactly those rows, and
-	 * miss them in the direction that makes the file look denser than it is.
-	 */
 	if (hasValue)
 		write_leaf_value(c, d, dec);
 	else
