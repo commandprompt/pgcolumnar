@@ -2803,6 +2803,11 @@ guard_tests 910
 # scenario three premises and the ordering-mark premise, a rows control, the custom scan, get_storage_id, the
 # index-only-scan setting, vacuum_sorted, the RENAME COLUMN and DROP COLUMN hooks; and a crash count), by
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6776 -> 6780 for #2178's four tests in test_large_values.py:
+# test_the_row_size_limit_under_a_lowered_setting, test_the_real_row_size_limits_refuse_before_reading,
+# test_parallel_flush_premise_for_the_lone_row_arm and
+# test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
 # cluster_tests 6626 -> 6679 for #2247 in test_statement_self_visibility.py: the self-read shapes and premises
 # (18), a self-join calling a function that reads the table (1), a BEFORE ROW trigger writing its own table (1),
 # guard shapes (10: a nested read, a hash join, a materialized inner scan, an INSERT SELECT, a duplicate key, an
@@ -2823,4 +2828,5 @@ guard_tests 910
 # restated after the merge of origin/main dd3dca87 (#2275): 6662 + 59 = 6721.
 # restated after the merge of origin/main 63036dd3 (#2278): 6663 + 59 = 6722.
 # restated after the merge of origin/main 874b6dfe (#2192, #2268, #2173, #2190, #2176): 6776 + 59 = 6835.
-cluster_tests 6835
+# restated after the merge of origin/main 343a1c7c (#2287, #2285, #2286): 6780 + 59 = 6839.
+cluster_tests 6839

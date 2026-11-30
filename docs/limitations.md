@@ -1400,13 +1400,36 @@ make row groups with fewer rows than `stripe_row_limit`. For example, 150000 row
 of one 8 KB text column make five row groups, not one. A row larger than 256 MiB
 goes in a row group of its own.
 
-A single row whose values sum past about 1 GiB cannot be stored. The writer still
-builds one row group's values in one buffer, and PostgreSQL caps a buffer at 1 GiB.
-Heap can hold such a row when it TOASTs each value on its own, for example six
-200 MB `bytea` values. Copying that row into a pgcolumnar table fails with
-`string buffer exceeds maximum allowed length (1073741823 bytes)`, or, when the
-server is short of memory, the backend can be ended first. #2178 tracks a clean
-refusal or a write path without this limit.
+A single row may take at most 1056964608 bytes (1 GiB less 16 MiB), summed over
+its values (#2178). Each value counts at its uncompressed size with a 4-byte header,
+for `text` or `bytea` its `octet_length` plus 4, however small heap stores it. A
+value may take at most half that, 528482304 bytes, if its column's zone map keeps
+a minimum and a maximum. The zone map stores the value twice. Any type with a btree
+ordering keeps them, such as `text`, `bytea` or `jsonb`. A row past either limit is
+refused before anything is written, with SQLSTATE 54000 (`program_limit_exceeded`):
+
+```
+ERROR:  row is too big for pgcolumnar table "t": size 1200000024, maximum size 1056964608
+DETAIL:  The size counts each value uncompressed. The largest value is in column "b1", 200000004 bytes.
+HINT:  Store the largest values in a heap table, or split the row across tables.
+
+ERROR:  value in column "doc" of pgcolumnar table "t" is too big: size 629145604, maximum size 528482304
+```
+
+Heap can hold such a row, because it TOASTs each value on its own, for example six
+200 MB `bytea` values. pgcolumnar stores values inline and builds one row group's
+column chunks in one buffer, and PostgreSQL caps a buffer at 1 GiB. Before #2178,
+copying such a row failed partway through its write with `string buffer exceeds
+maximum allowed length (1073741823 bytes)` or `invalid memory alloc request size`,
+or the backend was killed for memory first. A row that compressed well could load,
+at a cost of many times its size in memory: 17 GiB for a 1.3 GB row. It is refused
+now too. The refusal ends only the statement: after `ROLLBACK TO SAVEPOINT` the
+transaction carries on, and nothing of the row is left. A row under the limits can
+still need several times its size in memory to write.
+
+The limits hold for every write, rewrites included. Only a row that compressed well
+can have been stored past the row limit before #2178. Such a row now stops a rewrite
+of its table (`pgcolumnar.vacuum`, `vacuum_sorted`, `recluster`) with the same error.
 
 The 256 MiB is counted before compression, so it holds even for values that
 compress to almost nothing. It is not a setting.

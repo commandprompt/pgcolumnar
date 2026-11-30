@@ -315,6 +315,15 @@ extern int	pgcolumnar_flush_hold_ms;	/* dev/test: pause a flush before its row_g
 extern int	pgcolumnar_vm_set_release_hold_ms;	/* dev/test: pause lazy VACUUM after a set (#2268) */
 extern int	pgcolumnar_delete_flush_hold_ms;	/* dev/test: pause a delete flush holding its group locks (#2268) */
 
+/*
+ * The most bytes one row's values may take, uncompressed (#2178): 16 MiB under
+ * MaxAllocSize. columnar_write_state.c says why. pgcolumnar.row_bytes_limit_test
+ * may lower it, never raise it, so a test can reach both sides of the limit
+ * without a row of 1 GB.
+ */
+#define PGC_WRITE_ROW_BYTES_MAX	((uint64) (1024 - 16) * 1024 * 1024)
+extern int	pgcolumnar_row_bytes_limit_test;	/* dev/test: lower PGC_WRITE_ROW_BYTES_MAX */
+
 /* Phase 6 GUCs (spec 8.3) */
 extern bool pgcolumnar_enable_vectorization;	/* vectorized aggregate path */
 extern bool pgcolumnar_enable_group_vectorization;	/* GROUP BY vectorized agg (#289) */

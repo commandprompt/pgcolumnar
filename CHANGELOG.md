@@ -675,6 +675,18 @@ true until the next version shipped.
   still see such rows in four cases, now in docs/limitations.md and tracked in
   #2267, part of #2064.
   `test/statement_self_visibility.sh` and `test_statement_self_visibility.py`.
+- A row too big for a pgcolumnar table is refused before anything is written,
+  with SQLSTATE 54000 and a message naming the table, the row's size and the limit
+  (#2178). A row's values may take at most 1056964608 bytes uncompressed (1 GiB less
+  16 MiB), and a value in a column whose zone map keeps a minimum and a maximum half
+  that. Before, such a row failed partway through its write with `string buffer
+  exceeds maximum allowed length` or `invalid memory alloc request size`, after the
+  row group's data was written, or the backend was killed for memory. A row that
+  compressed well could load at many times its size in memory (17 GiB for a 1.3 GB
+  row), and is refused now. With `pgcolumnar.parallel_flush` on, a lone row past
+  256 MiB flushes serially; a 400 MB row failed in the parallel path. A new test
+  setting, `pgcolumnar.row_bytes_limit_test`, lowers the limit. docs/limitations.md
+  and docs/configuration.md. `test/large_values.sh` and `test_large_values.py`.
 - A columnar table made after `DROP EXTENSION pgcolumnar CASCADE` and `CREATE
   EXTENSION pgcolumnar` is recognised as columnar again in a session that used
   the extension before the reinstall (#2176). The library stays loaded, and the
