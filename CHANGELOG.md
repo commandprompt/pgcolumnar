@@ -711,7 +711,10 @@ true until the next version shipped.
   a table with deferred trigger events waiting in the same transaction, with
   SQLSTATE 55006 (#2288). They gave every row a new number, so a waiting event
   held an old item pointer, and COMMIT failed with XX000 "failed to fetch
-  tuple1 for AFTER trigger". `SET CONSTRAINTS ALL IMMEDIATE` fires the events
+  tuple1 for AFTER trigger". `compact_rewrite`, `recluster` and
+  `recluster_hilbert` refuse too: they moved rows, so a deferred foreign-key
+  or unique check skipped the moved row, and COMMIT stored an orphan row or a
+  duplicate key with no error. `SET CONSTRAINTS ALL IMMEDIATE` fires the events
   first. An open cursor on the table is still allowed: it reads every row.
   docs/limitations.md. `test/rewrite_pending_triggers.sh` and
   `test_rewrite_pending_triggers.py`.

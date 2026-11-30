@@ -665,6 +665,8 @@ lock_rewrite_groups(Relation rel, uint64 storageId, const uint64 *groups, int nG
 }
 
 /* the relation's ready indexes, opened once for a rewrite pass */
+static void refuse_rewrite_with_pending_triggers(Relation rel);
+
 /*
  * Rewrite one group's live rows into a fresh group and retire the old group.
  * Returns the number of live rows moved. Caller holds ShareUpdateExclusiveLock
@@ -786,6 +788,8 @@ pgcolumnar_rewrite_partial_groups(Relation rel, double minDeletedFraction,
 	List	   *cands = NIL;
 	PgColumnarIndexInsertState *ris;
 	int64		rewritten = 0;
+
+	refuse_rewrite_with_pending_triggers(rel);
 
 	/* persist own pending work so the group list and deletes are current */
 	PgColumnarFlushWriteStateForRelation(relid);
@@ -1019,6 +1023,8 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	PgColumnarIndexInsertState *ris;
 	uint64		rowNumber;
 	int			stripeMark;
+
+	refuse_rewrite_with_pending_triggers(rel);
 
 	/* persist own pending work so the group list and deletes are current */
 	PgColumnarFlushWriteStateForRelation(relid);
@@ -1933,6 +1939,16 @@ record_sorted_extent(Relation rel, List *sortByNames, const char *sortedKind)
  *		VACUUM FULL refuse the same way (CheckTableNotInUse). That function also
  *		refuses an open cursor on the table; a cursor here reads the old storage
  *		under its own snapshot and returns every row, so it is not refused.
+ *
+ *		The online rewrites (compact_rewrite, recluster, recluster_hilbert) call
+ *		it too (OffgridwithJD, review of #2297). They move rows and mark the old
+ *		versions deleted by this transaction, so a pending deferred check
+ *		fetched the old version, saw it deleted by its own transaction, and
+ *		skipped the check: COMMIT stored an orphan row or a duplicate key with no
+ *		error. Only this transaction's queued events matter, so the session-local
+ *		AfterTriggerPendingOnRel is enough: the maintenance daemon runs each verb
+ *		in a transaction of its own, and another session's uncommitted rows are
+ *		invisible to the rewrite's snapshot, so they are never moved.
  */
 static void
 refuse_rewrite_with_pending_triggers(Relation rel)

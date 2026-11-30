@@ -488,9 +488,10 @@ returning no rows.
   accepts a `stripe_count` argument for compatibility with the interface, but it
   does the full rewrite. It gives the rows new numbers, so it also builds the
   indexes of the table again.
-- `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` refuse
-  a table that has deferred trigger events waiting in the same transaction,
-  with SQLSTATE 55006 (#2288). A deferred constraint trigger or a deferred
+- `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`,
+  `compact_rewrite`, `recluster` and `recluster_hilbert` refuse a table that
+  has deferred trigger events waiting in the same transaction, with SQLSTATE
+  55006 (#2288). A deferred constraint trigger or a deferred
   foreign key queues such events. Run `SET CONSTRAINTS ALL IMMEDIATE` first,
   or run the rewrite in a transaction of its own. PostgreSQL's `CLUSTER` and
   `VACUUM FULL` refuse the same case.

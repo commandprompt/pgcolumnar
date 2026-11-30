@@ -2830,4 +2830,7 @@ guard_tests 910
 # (1) and an open cursor (1), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
 # derives it).
 # restated after the merge of origin/main fcf78e7f (#2292, #2293): 6853 + 13 = 6866.
-cluster_tests 6866
+# cluster_tests 6866 -> 6870 for the review of #2297 in test_rewrite_pending_triggers.py: recluster and
+# recluster_hilbert refuse a pending deferred foreign-key check (2), recluster a pending deferred unique check (1),
+# and compact_rewrite a pending deferred foreign-key check in a group it rewrites (1), by collection.
+cluster_tests 6870

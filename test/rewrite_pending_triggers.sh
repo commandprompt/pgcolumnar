@@ -81,4 +81,53 @@ check "an open cursor does not block pgcolumnar.vacuum, and it reads the rest of
 	"$(q "BEGIN; DECLARE c CURSOR FOR SELECT id FROM rp ORDER BY id; FETCH 2 FROM c; SELECT pgcolumnar.vacuum('rp'); MOVE FORWARD ALL IN c; COMMIT;" | tr '\n' ' ' | sed 's/ *$//')" \
 	"BEGIN DECLARE CURSOR 1 2  MOVE 998 COMMIT"
 
+# ---- the online rewrites (OffgridwithJD, review of #2297) --------------------------
+#
+# recluster, recluster_hilbert and compact_rewrite also give the rows they move
+# new row numbers, and mark the old versions deleted by this transaction. A
+# pending deferred check then fetches the old version, sees it deleted by its own
+# transaction, and skips the check: COMMIT succeeds with an orphan row or a
+# duplicate key stored. Each must be refused with 55006 as well. Each arm has a
+# control whose events SET CONSTRAINTS ALL IMMEDIATE has fired, showing the
+# operation moves the row (its ctid changes), so the arm reaches the move.
+psql_run "DROP TABLE IF EXISTS on_ch; DROP TABLE IF EXISTS on_pa; DROP TABLE IF EXISTS on_du;"
+psql_run "CREATE TABLE on_pa (id int PRIMARY KEY); INSERT INTO on_pa SELECT generate_series(1, 100);"
+on_build() {	# on_ch: 5000 rows under a deferred FK, k scattered so recluster moves rows
+	psql_run "DROP TABLE IF EXISTS on_ch;
+	          CREATE TABLE on_ch (id int, k int, pid int REFERENCES on_pa DEFERRABLE INITIALLY DEFERRED) USING pgcolumnar;"
+	psql_run "SELECT pgcolumnar.set_options('on_ch', stripe_row_limit => 1000, chunk_group_row_limit => 500);"
+	psql_run "INSERT INTO on_ch SELECT g, (g * 7919) % 5000, 1 + g % 100 FROM generate_series(1, 5000) g;"
+}
+for verb in "recluster('on_ch', 'k')" "recluster_hilbert('on_ch', 'k')"; do
+	on_build
+	check "premise: pgcolumnar.$verb moves a row it is given: its ctid changes" \
+		"$(q "BEGIN; INSERT INTO on_ch VALUES (9001, 1, 7); SET CONSTRAINTS ALL IMMEDIATE; CREATE TEMP TABLE b ON COMMIT DROP AS SELECT ctid AS t FROM on_ch WHERE id = 9001;
+		      SELECT pgcolumnar.$verb; SELECT (SELECT t FROM b) <> (SELECT ctid FROM on_ch WHERE id = 9001); COMMIT;" | grep -E '^(t|f)$' | tail -1)" "t"
+	on_build
+	check "pgcolumnar.$verb refuses a table with a pending deferred foreign-key check, with 55006, and stores no orphan" \
+		"$(sqlstate_of "BEGIN; INSERT INTO on_ch VALUES (9002, 1, 999); SELECT pgcolumnar.$verb; COMMIT;")|$(q "SELECT count(*) FROM on_ch WHERE pid = 999;")" \
+		"55006|0"
+done
+psql_run "CREATE TABLE on_du (id int, k int, CONSTRAINT on_du_u UNIQUE (id) DEFERRABLE INITIALLY DEFERRED) USING pgcolumnar;"
+psql_run "SELECT pgcolumnar.set_options('on_du', stripe_row_limit => 1000, chunk_group_row_limit => 500);"
+psql_run "INSERT INTO on_du SELECT g, (g * 7919) % 5000 FROM generate_series(1, 5000) g;"
+check "pgcolumnar.recluster refuses a table with a pending deferred unique check, with 55006, and stores no duplicate" \
+	"$(sqlstate_of "BEGIN; INSERT INTO on_du VALUES (5, 1); SELECT pgcolumnar.recluster('on_du', 'k'); COMMIT;")|$(q "SELECT count(*) FROM on_du WHERE id = 5;")" \
+	"55006|1"
+# compact_rewrite moves only the rows of groups with enough deleted rows. The row
+# goes in with 499 others as a group of its own, then 490 of the others are
+# deleted, so compact_rewrite at a low fraction rewrites that group.
+on_build
+check "premise: pgcolumnar.compact_rewrite moves a row of a group it rewrites: its ctid changes" \
+	"$(q "BEGIN; INSERT INTO on_ch SELECT 10000 + g, 1, 7 FROM generate_series(1, 500) g;
+	      DELETE FROM on_ch WHERE id BETWEEN 10011 AND 10500; SET CONSTRAINTS ALL IMMEDIATE;
+	      CREATE TEMP TABLE b ON COMMIT DROP AS SELECT ctid AS t FROM on_ch WHERE id = 10001;
+	      SELECT pgcolumnar.compact_rewrite('on_ch', 0.1, 0);
+	      SELECT (SELECT t FROM b) <> (SELECT ctid FROM on_ch WHERE id = 10001); COMMIT;" | grep -E '^(t|f)$' | tail -1)" "t"
+on_build
+check "pgcolumnar.compact_rewrite refuses a table with a pending deferred foreign-key check, with 55006, and stores no orphan" \
+	"$(sqlstate_of "BEGIN; INSERT INTO on_ch SELECT 10000 + g, 1, CASE WHEN g = 1 THEN 999 ELSE 7 END FROM generate_series(1, 500) g;
+	      DELETE FROM on_ch WHERE id BETWEEN 10011 AND 10500; SELECT pgcolumnar.compact_rewrite('on_ch', 0.1, 0); COMMIT;")|$(q "SELECT count(*) FROM on_ch WHERE pid = 999;")" \
+	"55006|0"
+
 pgc_summary

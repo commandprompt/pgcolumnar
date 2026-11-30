@@ -68,6 +68,69 @@ def _build(dsn):
                "FOR EACH ROW EXECUTE FUNCTION rp_f()"])
 
 
+def _moved(dsn, statements):
+    """Run statements in one transaction and return the last single value ('t'/'f'), or the error."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            out = None
+            for st in statements:
+                cur = c.execute(st)
+                if cur.description is not None:
+                    row = cur.fetchone()
+                    out = row[0] if row else None
+            return "t" if out is True else ("f" if out is False else str(out))
+    except psycopg.Error as exc:
+        return f"SQLSTATE {exc.sqlstate}"
+
+
+def _on_build(dsn):
+    _run(dsn, ["DROP TABLE IF EXISTS on_ch",
+               "CREATE TABLE on_ch (id int, k int, pid int REFERENCES on_pa DEFERRABLE INITIALLY DEFERRED) "
+               "USING pgcolumnar",
+               "SELECT pgcolumnar.set_options('on_ch', stripe_row_limit => 1000, chunk_group_row_limit => 500)",
+               "INSERT INTO on_ch SELECT g, (g * 7919) % 5000, 1 + g % 100 FROM generate_series(1, 5000) g"])
+
+
+ONLINE = ["recluster('on_ch', 'k')", "recluster_hilbert('on_ch', 'k')"]
+ONLINE_IDS = ["recluster", "recluster_hilbert"]
+
+
+def _online(dsn, r):
+    """The online rewrites (OffgridwithJD, review of #2297): each must refuse a pending deferred check, since it
+    moves rows and the check would skip the moved row's old version. A control whose events SET CONSTRAINTS ALL
+    IMMEDIATE fired shows the operation moves the row."""
+    _run(dsn, ["DROP TABLE IF EXISTS on_ch", "DROP TABLE IF EXISTS on_pa", "DROP TABLE IF EXISTS on_du",
+               "CREATE TABLE on_pa (id int PRIMARY KEY)", "INSERT INTO on_pa SELECT generate_series(1, 100)"])
+    for verb in ONLINE:
+        _on_build(dsn)
+        r[("moves", verb)] = _moved(dsn, [
+            "BEGIN", "INSERT INTO on_ch VALUES (9001, 1, 7)", "SET CONSTRAINTS ALL IMMEDIATE",
+            "CREATE TEMP TABLE b ON COMMIT DROP AS SELECT ctid AS t FROM on_ch WHERE id = 9001",
+            f"SELECT pgcolumnar.{verb}",
+            "SELECT (SELECT t FROM b) <> (SELECT ctid FROM on_ch WHERE id = 9001)", "COMMIT"])
+        _on_build(dsn)
+        st = _state(dsn, f"BEGIN; INSERT INTO on_ch VALUES (9002, 1, 999); SELECT pgcolumnar.{verb}; COMMIT;")
+        r[("fk", verb)] = f"{st}|{_value(dsn, 'SELECT count(*) FROM on_ch WHERE pid = 999')}"
+    _run(dsn, ["CREATE TABLE on_du (id int, k int, CONSTRAINT on_du_u UNIQUE (id) DEFERRABLE INITIALLY DEFERRED) "
+               "USING pgcolumnar",
+               "SELECT pgcolumnar.set_options('on_du', stripe_row_limit => 1000, chunk_group_row_limit => 500)",
+               "INSERT INTO on_du SELECT g, (g * 7919) % 5000 FROM generate_series(1, 5000) g"])
+    st = _state(dsn, "BEGIN; INSERT INTO on_du VALUES (5, 1); SELECT pgcolumnar.recluster('on_du', 'k'); COMMIT;")
+    r["du"] = f"{st}|{_value(dsn, 'SELECT count(*) FROM on_du WHERE id = 5')}"
+    _on_build(dsn)
+    r["cr moves"] = _moved(dsn, [
+        "BEGIN", "INSERT INTO on_ch SELECT 10000 + g, 1, 7 FROM generate_series(1, 500) g",
+        "DELETE FROM on_ch WHERE id BETWEEN 10011 AND 10500", "SET CONSTRAINTS ALL IMMEDIATE",
+        "CREATE TEMP TABLE b ON COMMIT DROP AS SELECT ctid AS t FROM on_ch WHERE id = 10001",
+        "SELECT pgcolumnar.compact_rewrite('on_ch', 0.1, 0)",
+        "SELECT (SELECT t FROM b) <> (SELECT ctid FROM on_ch WHERE id = 10001)", "COMMIT"])
+    _on_build(dsn)
+    st = _state(dsn, "BEGIN; INSERT INTO on_ch SELECT 10000 + g, 1, CASE WHEN g = 1 THEN 999 ELSE 7 END "
+                     "FROM generate_series(1, 500) g; DELETE FROM on_ch WHERE id BETWEEN 10011 AND 10500; "
+                     "SELECT pgcolumnar.compact_rewrite('on_ch', 0.1, 0); COMMIT;")
+    r["cr fk"] = f"{st}|{_value(dsn, 'SELECT count(*) FROM on_ch WHERE pid = 999')}"
+
+
 @pytest.fixture(scope="module")
 def rp(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -104,6 +167,7 @@ def rp(pgc_cluster):
                 r["cursor"] = f"BEGIN DECLARE CURSOR {first[0]} {first[1]}  MOVE {moved} COMMIT"
             except psycopg.Error as exc:
                 r["cursor"] = f"SQLSTATE {exc.sqlstate}"
+        _online(dsn, r)
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -149,3 +213,25 @@ def test_a_pending_foreign_key_check_is_refused(rp, expect):
 def test_an_open_cursor_does_not_block_vacuum(rp, expect):
     expect.text(rp["cursor"], "BEGIN DECLARE CURSOR 1 2  MOVE 998 COMMIT",
                 "an open cursor does not block pgcolumnar.vacuum, and it reads the rest of its rows")
+
+
+@pytest.mark.parametrize("verb", ONLINE, ids=ONLINE_IDS)
+def test_an_online_rewrite_refuses_a_pending_foreign_key_check(rp, expect, verb):
+    expect.text(rp[("moves", verb)], "t", f"premise: pgcolumnar.{verb} moves a row it is given: its ctid changes")
+    expect.text(rp[("fk", verb)], "55006|0",
+                f"pgcolumnar.{verb} refuses a table with a pending deferred foreign-key check, with 55006, "
+                f"and stores no orphan")
+
+
+def test_recluster_refuses_a_pending_unique_check(rp, expect):
+    expect.text(rp["du"], "55006|1",
+                "pgcolumnar.recluster refuses a table with a pending deferred unique check, with 55006, and stores "
+                "no duplicate")
+
+
+def test_compact_rewrite_refuses_a_pending_foreign_key_check(rp, expect):
+    expect.text(rp["cr moves"], "t",
+                "premise: pgcolumnar.compact_rewrite moves a row of a group it rewrites: its ctid changes")
+    expect.text(rp["cr fk"], "55006|0",
+                "pgcolumnar.compact_rewrite refuses a table with a pending deferred foreign-key check, with 55006, "
+                "and stores no orphan")
