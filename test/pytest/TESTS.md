@@ -415,6 +415,7 @@ behaviour, the source of that number is named.
 - [367. test_vacuum_retire_snapshot.py: a group lazy VACUUM retires stays retired when another session reads it meanwhile](#367-test_vacuum_retire_snapshotpy-a-group-lazy-vacuum-retires-stays-retired-when-another-session-reads-it-meanwhile)
 - [368. test_autovacuum_verb_txn.py: the maintenance daemon runs each verb in a transaction of its own](#368-test_autovacuum_verb_txnpy-the-maintenance-daemon-runs-each-verb-in-a-transaction-of-its-own)
 - [369. test_am_oid_reinstall.py: a columnar table made after the extension is reinstalled is recognised as columnar](#369-test_am_oid_reinstallpy-a-columnar-table-made-after-the-extension-is-reinstalled-is-recognised-as-columnar)
+- [370. test_vacuum_unique_recheck.py: the whole-table rewrites check unique indexes when they rebuild them](#370-test_vacuum_unique_recheckpy-the-whole-table-rewrites-check-unique-indexes-when-they-rebuild-them)
 
 ## 1. How to read a test in here
 

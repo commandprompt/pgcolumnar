@@ -505,8 +505,8 @@ returning no rows.
   primary key or another unique index, because its index scans missed rows.
   `pgcolumnar.vacuum` then refuses with SQLSTATE 23505 and names one
   duplicated key (#2181). To find every duplicate first, run
-  `SELECT id, count(*) FROM t GROUP BY id HAVING count(*) > 1`, with your
-  key columns in place of `id`. Writes to the table fail until it is
+  `SELECT id, count(*) FROM t GROUP BY id HAVING count(*) > 1`. Replace
+  `id` with your key columns. Writes to the table fail until it is
   vacuumed, so drop the unique index or constraint first. Then run
   `pgcolumnar.vacuum`, delete the extra rows, and create the index again.
 - A declared `sort_by` key (#288) and `pgcolumnar.vacuum_sorted` are **one-shot**.
