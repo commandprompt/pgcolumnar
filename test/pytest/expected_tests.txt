@@ -2824,6 +2824,14 @@ guard_tests 910
 # special values Parquet can hold through read_parquet, import_parquet, pyarrow, parallel_export_parquet and
 # tier_partition), less the 3 retired tests in test_parquet_export_stats.py on the old fold to null. By
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6780 -> 6783, #2273: three tests in test_projections.py (add_projection after waiting for an
+# INSERT, COPY, 2-worker parallel_copy, UPDATE, DELETE or rolled-back INSERT, at READ COMMITTED and at REPEATABLE
+# READ; rebuild_projections, an ALTER TABLE that materializes a declaration, and drop_projection after waiting for
+# an INSERT), by collection of that file (41 here) and over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it): 6783 collected.
+# restated after the merge of origin/main 727a659e (#2283): 6800 + 3 = 6803.
+# restated after the merge of origin/main a6db7f73 (#2290): 6819 + 3 = 6822.
+# restated after the merge of origin/main fcf78e7f (#2292): 6853 + 3 = 6856.
 # cluster_tests 6819 -> 6833 for #2180's fourteen tests in the new test_row_number_giveback.py (a private cluster,
 # since two tests crash it): the row-number formula, single-row transactions one block each, a savepoint rollback,
 # an aborted transaction, a kept buffer, concurrent writers, five writer paths that put no row in an all-visible
@@ -2832,4 +2840,5 @@ guard_tests 910
 # restated after the merge of origin/main fcf78e7f (#2293, #2292): 6853 + 14 = 6867.
 # cluster_tests 6867 -> 6869: test_row_number_giveback.py gained test_a_flush_after_another_reservation_gives_back_nothing
 # (15 tests), and test_index_only.py the premise test_2170_premise_group_2_spans_68_whole_blocks, by collection.
-cluster_tests 6869
+# restated after the merge of origin/main 7b41691d (#2289): 6856 + 16 = 6872.
+cluster_tests 6872
