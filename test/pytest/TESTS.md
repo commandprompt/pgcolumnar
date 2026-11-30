@@ -4852,7 +4852,7 @@ psql as the same user.
 
 ## 41. test_projections.py: a second copy of some columns, kept honest
 
-Ports `test/projections.sh` (#432), all 75 of its check names, one for one.
+Ports `test/projections.sh` (#432), all 111 of its check names, one for one.
 
 A projection is a second copy of some columns. Every property here is about the copy
 staying honest: it holds the rows the base holds, it loses the rows the base loses, it
@@ -4952,6 +4952,9 @@ failing for a reason that has nothing to do with projections.
 | `test_drop_projection_holds_its_lock_until_its_transaction_ends` | (#2215) the same with `drop_projection` open: the INSERT gets 55P03, and after the commit the dropped projection's storage holds no row group |
 | `test_alter_table_that_materializes_a_projection_holds_its_lock_until_its_transaction_ends` | (#2215) the same with an `ALTER TABLE ... SET STATISTICS` open that materialized a declared projection with no storage: the INSERT gets 55P03, and after the commit the projection holds every row |
 | `test_add_projection_waits_for_a_writers_open_transaction` | (#2215) control: a writer's open transaction makes `add_projection` wait (55P03 under a 1 s `lock_timeout`) |
+| `test_add_projection_backfill_sees_the_write_it_waited_for_at_read_committed` | (#2273) session A holds an INSERT, COPY, 2-worker `parallel_copy`, UPDATE, DELETE or rolled-back INSERT open; `add_projection` in session B waits for it on a thread. After A ends, the projection holds the table's rows and a `c = 3` count planned on it answers as with projection scans off. Before the fix INSERT, COPY and `parallel_copy` gave table 2000, projection 1000, 100 against 200, and UPDATE 90 against 190. `parallel_copy`'s loaders commit inside the call, so a CHECK constraint holds one loader at a gate. A premise wants B seen waiting on a lock, with a snapshot that counted the 1000 rows from before A |
+| `test_add_projection_backfill_sees_the_write_it_waited_for_at_repeatable_read` | (#2273) the same with B at REPEATABLE READ, counting the table first. Inside B's transaction, after `add_projection`, the projection scan answers as the plain scan does for B's snapshot (100 for every write kind, including the rows A deleted); after the commit, as at READ COMMITTED |
+| `test_rebuild_alter_and_drop_after_waiting_for_a_write` | (#2273) `rebuild_projections`, and an `ALTER TABLE ... SET STATISTICS` that materializes a declared projection, each wait for an open INSERT and then hold its rows. `drop_projection` waits for one too, and leaves no row group in the dropped projection's storage (a control: it was right before the fix) |
 
 ## 42. test_compression_reaches_the_cascade.py: the codec setting decides encodings too
 

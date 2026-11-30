@@ -1068,3 +1068,298 @@ def test_add_projection_waits_for_a_writers_open_transaction(pgc_conn, expect):
                 "#2215 premise: the writer's session had its transaction open before and after add_projection")
     expect.text(got["add"], "55P03",
                 "add_projection waits for a writer's open transaction in another session (#2215)")
+
+
+# ==================== LIFECYCLE: the back-fill sees the write it waited for (#2273)
+#
+# add_projection waits for its SHARE lock when another session's write is open. The
+# back-fill read the table with the statement's snapshot, taken before that wait, so it
+# missed every row the write committed while add_projection waited: the projection held
+# fewer rows than the table, and a projection scan answered without them.
+#
+# Each case holds a write open in session A, starts add_projection in session B on a
+# thread, waits until B is waiting on a lock, then ends A. B's snapshot must predate
+# A's end: at READ COMMITTED B counts the table in the same statement as add_projection,
+# at REPEATABLE READ before it, and the premise wants the 1000 rows from before A.
+#
+# parallel_copy's loaders commit inside the call, before A's statement ends, so for it
+# the gate is a CHECK constraint whose function holds the loader that reaches id 1500
+# until the test releases it.
+
+_BFW_KINDS = ("insert", "copy", "pcopy", "update", "delete", "abort")
+_BFW_ADD = "pgcolumnar.add_projection('{t}', 'p', ARRAY['c','id'], ARRAY['c'])"
+
+
+def _bfw_setup(cur, server_dir):
+    """The gate table and function, and the COPY file of ids 1001..2000. -> (schema, file)."""
+    import os
+    schema = _one(cur, "SELECT current_schema()")
+    cur.execute("CREATE TABLE bfw_go (name text)")
+    cur.execute(f'''CREATE FUNCTION bfw_gate(t text, id int) RETURNS bool LANGUAGE plpgsql AS $$
+        BEGIN
+            IF id = 1500 THEN
+                WHILE NOT EXISTS (SELECT 1 FROM "{schema}".bfw_go WHERE name = t) LOOP
+                    PERFORM pg_sleep(0.05);
+                END LOOP;
+            END IF;
+            RETURN true;
+        END $$''')
+    f = server_dir / "bfw.txt"
+    f.write_text("".join(f"{g}\t{g % 10}\n" for g in range(1001, 2001)))
+    os.chmod(f, 0o644)
+    return schema, str(f)
+
+
+def _bfw_mk(cur, schema, t, gate=False):
+    """Ids 1..1000, c = id % 10; with `gate`, the parallel_copy gate as a CHECK."""
+    chk = f"CHECK (\"{schema}\".bfw_gate('{t}', id))" if gate else ""
+    cur.execute(f"CREATE TABLE {t} (id int, c int {chk}) USING pgcolumnar")
+    cur.execute(f"INSERT INTO {t} SELECT g, g % 10 FROM generate_series(1, 1000) g")
+
+
+def _bfw_write(kind, t, f):
+    return {
+        "insert": f"INSERT INTO {t} SELECT g, g % 10 FROM generate_series(1001, 2000) g",
+        "abort": f"INSERT INTO {t} SELECT g, g % 10 FROM generate_series(1001, 2000) g",
+        "copy": f"COPY {t} FROM '{f}'",
+        "pcopy": f"SELECT pgcolumnar.parallel_copy('{t}', '{f}', 2)",
+        "update": f"UPDATE {t} SET c = 3 WHERE id <= 100",
+        "delete": f"DELETE FROM {t} WHERE id <= 500",
+    }[kind]
+
+
+def _bfw_poll(cur, sql, params=None):
+    """-> True once `sql` counts 1, polled for up to 10 s."""
+    import time
+    for _ in range(200):
+        if _one(cur, sql, params) == 1:
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def _bfw_case(pgc_conn, schema, f, kind, t, b_sql):
+    """Hold A's `kind` write open, run `b_sql` (a list of statements) in session B, end
+    A once B waits on a lock. -> (waited "yes"/"no", B's rows per statement as lists of
+    text tuples, with "ERROR <sqlstate>" where a statement failed and B stopped)."""
+    import threading
+    import psycopg
+    dsn = pgc_conn.info.dsn
+
+    def connect(autocommit, app):
+        c = psycopg.connect(dsn, autocommit=autocommit)
+        c.execute(f'SET search_path TO "{schema}", public')
+        c.execute(f"SET application_name = '{app}'")
+        c.execute("SET statement_timeout = '30s'")
+        if not autocommit:
+            c.commit()
+        return c
+
+    b_out = []
+
+    def run_b():
+        with connect(True, f"bfw_b_{t}") as b:
+            for sql in b_sql:
+                try:
+                    cur = b.execute(sql)
+                    b_out.append([tuple("" if v is None else str(v) for v in r)
+                                  for r in cur.fetchall()] if cur.description else [])
+                except psycopg.Error as exc:
+                    b_out.append(f"ERROR {exc.sqlstate}")
+                    break
+
+    a_thread = None
+    with pgc_conn.cursor() as cur:
+        if kind == "pcopy":
+            a = connect(True, f"bfw_a_{t}")
+            a_thread = threading.Thread(target=lambda: a.execute(_bfw_write(kind, t, f)))
+            a_thread.start()
+            _bfw_poll(cur, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = "
+                           "'pgcolumnar parallel_copy loader' AND wait_event = 'PgSleep'")
+        else:
+            a = connect(False, f"bfw_a_{t}")
+            a.execute(_bfw_write(kind, t, f))
+        try:
+            b_thread = threading.Thread(target=run_b)
+            b_thread.start()
+            waited = _bfw_poll(cur, "SELECT count(*) FROM pg_stat_activity WHERE application_name = %s "
+                                    "AND wait_event_type = 'Lock'", (f"bfw_b_{t}",))
+        finally:
+            if kind == "pcopy":
+                cur.execute("INSERT INTO bfw_go VALUES (%s)", (t,))
+                a_thread.join(60)
+            elif kind == "abort":
+                a.rollback()
+            else:
+                a.commit()
+            a.close()
+        b_thread.join(60)
+    return ("yes" if waited else "no"), b_out
+
+
+def _bfw_answers(cur, t):
+    """-> "table N|projection N|plan P|on N|off N" for c = 3."""
+    import re
+    cur.execute(f"ANALYZE {t}")
+    qy = f"SELECT count(*) FROM {t} WHERE c = 3"
+    cur.execute("SET pgcolumnar.enable_projection_scan = on")
+    plan = [r[0] for r in _rows(cur, f"EXPLAIN (COSTS OFF) {qy}")]
+    on = _one(cur, qy)
+    cur.execute("SET pgcolumnar.enable_projection_scan = off")
+    off = _one(cur, qy)
+    cur.execute("RESET pgcolumnar.enable_projection_scan")
+    return (f"table {_one(cur, f'SELECT count(*) FROM {t}')}"
+            f"|projection {_one(cur, 'SELECT count(*) FROM pgcolumnar.read_projection(%s, %s)', (t, 'p'))}"
+            f"|plan {sum(1 for ln in plan if re.search(r'Columnar Projection: p$', ln))}"
+            f"|on {on}|off {off}")
+
+
+def _bfw_first(out):
+    """-> the first column of B's first statement's first row, or its ERROR."""
+    if not out:
+        return ""
+    if isinstance(out[0], str):
+        return out[0]
+    return out[0][0][0] if out[0] else ""
+
+
+def test_add_projection_backfill_sees_the_write_it_waited_for_at_read_committed(pgc_conn, server_dir, expect):
+    """#2273 at READ COMMITTED: for each write kind, the projection holds the rows the
+    write committed while add_projection waited, and answers as the table does. Before,
+    INSERT, COPY and parallel_copy gave table 2000, projection 1000, on 100, off 200."""
+    with pgc_conn.cursor() as cur:
+        schema, f = _bfw_setup(cur, server_dir)
+    premise, got = [], {}
+    for kind in _BFW_KINDS:
+        t = f"bfw_{kind}_rc"
+        with pgc_conn.cursor() as cur:
+            _bfw_mk(cur, schema, t, gate=(kind == "pcopy"))
+        waited, out = _bfw_case(pgc_conn, schema, f, kind, t,
+                                [f"SELECT (SELECT count(*) FROM {t}), {_BFW_ADD.format(t=t)}"])
+        premise.append(f"{kind} {waited} {_bfw_first(out)}")
+        with pgc_conn.cursor() as cur:
+            got[kind] = _bfw_answers(cur, t)
+    expect.text(", ".join(premise),
+                "insert yes 1000, copy yes 1000, pcopy yes 1000, update yes 1000, delete yes 1000, abort yes 1000",
+                "#2273 premise: at READ COMMITTED add_projection waited on a lock for each write, with a snapshot"
+                " from before the write ended")
+    expect.text(got["insert"], "table 2000|projection 2000|plan 1|on 200|off 200",
+                "after add_projection waited for an INSERT at READ COMMITTED, the projection holds the INSERT's"
+                " rows and answers as the table does (#2273)")
+    expect.text(got["copy"], "table 2000|projection 2000|plan 1|on 200|off 200",
+                "after add_projection waited for a COPY at READ COMMITTED, the projection holds the COPY's rows"
+                " and answers as the table does (#2273)")
+    expect.text(got["pcopy"], "table 2000|projection 2000|plan 1|on 200|off 200",
+                "after add_projection waited for a 2-worker parallel_copy at READ COMMITTED, the projection holds"
+                " the loaded rows and answers as the table does (#2273)")
+    expect.text(got["update"], "table 1000|projection 1000|plan 1|on 190|off 190",
+                "after add_projection waited for an UPDATE at READ COMMITTED, the projection holds the new row"
+                " versions and answers as the table does (#2273)")
+    expect.text(got["delete"], "table 500|projection 500|plan 1|on 50|off 50",
+                "after add_projection waited for a DELETE at READ COMMITTED, the projection answers as the table"
+                " does (#2273)")
+    expect.text(got["abort"], "table 1000|projection 1000|plan 1|on 100|off 100",
+                "after add_projection waited for an INSERT that rolled back at READ COMMITTED, the projection"
+                " answers as the table does (#2273)")
+
+
+def test_add_projection_backfill_sees_the_write_it_waited_for_at_repeatable_read(pgc_conn, server_dir, expect):
+    """#2273 at REPEATABLE READ: after the commit the projection holds every row, as at
+    READ COMMITTED; and inside B's own transaction, after add_projection, the projection
+    scan agrees with the plain scan as B's snapshot sees the table, including for the
+    rows the write deleted (UPDATE, DELETE)."""
+    import re
+    with pgc_conn.cursor() as cur:
+        schema, f = _bfw_setup(cur, server_dir)
+    premise, inside, got = [], [], {}
+    for kind in _BFW_KINDS:
+        t = f"bfw_{kind}_rr"
+        with pgc_conn.cursor() as cur:
+            _bfw_mk(cur, schema, t, gate=(kind == "pcopy"))
+        qy = f"SELECT count(*) FROM {t} WHERE c = 3"
+        waited, out = _bfw_case(pgc_conn, schema, f, kind, t, [
+            "BEGIN ISOLATION LEVEL REPEATABLE READ",
+            f"SELECT count(*) FROM {t}",
+            f"SELECT {_BFW_ADD.format(t=t)}",
+            f"ANALYZE {t}",
+            "SET pgcolumnar.enable_projection_scan = on",
+            f"EXPLAIN (COSTS OFF) {qy}",
+            qy,
+            "SET pgcolumnar.enable_projection_scan = off",
+            qy,
+            "COMMIT"])
+        premise.append(f"{kind} {waited} {out[1][0][0] if len(out) > 1 and not isinstance(out[1], str) else ''}")
+        errors = [o for o in out if isinstance(o, str)]
+        if errors:
+            inside.append(f"{kind} {' '.join(errors)}")
+        else:
+            plan = sum(1 for (ln,) in out[5] if re.search(r"Columnar Projection: p$", ln))
+            inside.append(f"{kind} plan {plan} on {out[6][0][0]} off {out[8][0][0]}")
+        with pgc_conn.cursor() as cur:
+            got[kind] = _bfw_answers(cur, t)
+    expect.text(", ".join(premise),
+                "insert yes 1000, copy yes 1000, pcopy yes 1000, update yes 1000, delete yes 1000, abort yes 1000",
+                "#2273 premise: at REPEATABLE READ add_projection waited on a lock for each write, with a snapshot"
+                " from before the write ended")
+    expect.text(", ".join(inside),
+                "insert plan 1 on 100 off 100, copy plan 1 on 100 off 100, pcopy plan 1 on 100 off 100,"
+                " update plan 1 on 100 off 100, delete plan 1 on 100 off 100, abort plan 1 on 100 off 100",
+                "inside the REPEATABLE READ transaction that added it, the projection scan answers as the plain"
+                " scan does for that transaction's snapshot, after each write (#2273)")
+    expect.text(got["insert"], "table 2000|projection 2000|plan 1|on 200|off 200",
+                "after add_projection waited for an INSERT at REPEATABLE READ, the projection holds the INSERT's"
+                " rows and answers as the table does (#2273)")
+    expect.text(got["copy"], "table 2000|projection 2000|plan 1|on 200|off 200",
+                "after add_projection waited for a COPY at REPEATABLE READ, the projection holds the COPY's rows"
+                " and answers as the table does (#2273)")
+    expect.text(got["pcopy"], "table 2000|projection 2000|plan 1|on 200|off 200",
+                "after add_projection waited for a 2-worker parallel_copy at REPEATABLE READ, the projection holds"
+                " the loaded rows and answers as the table does (#2273)")
+    expect.text(got["update"], "table 1000|projection 1000|plan 1|on 190|off 190",
+                "after add_projection waited for an UPDATE at REPEATABLE READ, the projection holds the new row"
+                " versions and answers as the table does (#2273)")
+    expect.text(got["delete"], "table 500|projection 500|plan 1|on 50|off 50",
+                "after add_projection waited for a DELETE at REPEATABLE READ, the projection answers as the table"
+                " does (#2273)")
+    expect.text(got["abort"], "table 1000|projection 1000|plan 1|on 100|off 100",
+                "after add_projection waited for an INSERT that rolled back at REPEATABLE READ, the projection"
+                " answers as the table does (#2273)")
+
+
+def test_rebuild_alter_and_drop_after_waiting_for_a_write(pgc_conn, server_dir, expect):
+    """#2273: rebuild_projections materializes a declaration through add_projection, and
+    an ALTER TABLE that materializes one (#2215) runs the same back-fill; each waits for
+    an open INSERT and must then hold its rows. drop_projection waits for one too, and
+    the rows that INSERT wrote into the projection's storage must go with it."""
+    with pgc_conn.cursor() as cur:
+        schema, f = _bfw_setup(cur, server_dir)
+        for t in ("bfw_rb", "bfw_at", "bfw_dp"):
+            _bfw_mk(cur, schema, t)
+        for t in ("bfw_rb", "bfw_at"):
+            cur.execute(f"INSERT INTO pgcolumnar.projection_declaration VALUES "
+                        f"('{t}'::regclass, 'p', ARRAY['c','id'], ARRAY['c'])")
+        cur.execute(f"SELECT {_BFW_ADD.format(t='bfw_dp')}")
+        dp_ps = _one(cur, "SELECT proj_storage_id FROM pgcolumnar.projection WHERE storage_id = "
+                          "pgcolumnar.get_storage_id('bfw_dp') AND name = 'p'")
+    rb_w, rb_out = _bfw_case(pgc_conn, schema, f, "insert", "bfw_rb",
+                             ["SELECT (SELECT count(*) FROM bfw_rb), pgcolumnar.rebuild_projections('bfw_rb')"])
+    at_w, at_out = _bfw_case(pgc_conn, schema, f, "insert", "bfw_at",
+                             ["ALTER TABLE bfw_at ALTER COLUMN id SET STATISTICS 200"])
+    dp_w, dp_out = _bfw_case(pgc_conn, schema, f, "insert", "bfw_dp",
+                             ["SELECT pgcolumnar.drop_projection('bfw_dp', 'p')"])
+    rb_first = "|".join(rb_out[0][0]) if rb_out and not isinstance(rb_out[0], str) else str(rb_out)
+    with pgc_conn.cursor() as cur:
+        expect.text(f"{rb_w} {rb_first} | {at_w} | {dp_w}", "yes 1000|1 | yes | yes",
+                    "#2273 premise: rebuild_projections, the ALTER TABLE and drop_projection each waited on a lock"
+                    " for an INSERT")
+        expect.text(_bfw_answers(cur, "bfw_rb"), "table 2000|projection 2000|plan 1|on 200|off 200",
+                    "after rebuild_projections waited for an INSERT, the projection it materialized holds the"
+                    " INSERT's rows (#2273)")
+        expect.text(_bfw_answers(cur, "bfw_at"), "table 2000|projection 2000|plan 1|on 200|off 200",
+                    "after an ALTER TABLE that materialized a declared projection waited for an INSERT, the"
+                    " projection holds the INSERT's rows (#2273)")
+        expect.text(f"{_one(cur, 'SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = %s', (dp_ps,))}"
+                    f" row groups, {_one(cur, 'SELECT count(*) FROM bfw_dp')} rows",
+                    "0 row groups, 2000 rows",
+                    "after drop_projection waited for an INSERT, no row group is left in the dropped projection's"
+                    " storage (#2273)")

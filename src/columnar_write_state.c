@@ -15,6 +15,7 @@
 #include "columnar_encdesc.h"
 
 #include "columnar_metadata.h"
+#include "columnar_reader.h"
 #include "columnar_storage.h"
 #include "columnar_write_state.h"
 #include "columnar_compat.h"
@@ -4625,6 +4626,27 @@ PgColumnarProjectionFanoutRow(Relation rel, PgColumnarWriteState *baseWs,
  *		projection's storage. Called by add_projection so a projection added to a
  *		populated table is complete. The caller must hold a lock that blocks
  *		concurrent writers (ShareLock) so no row is missed.
+ *
+ * WHICH ROWS (#2273). The caller's statement took its snapshot before it
+ * waited for that lock. A write that was open then and committed during the
+ * wait is invisible to that snapshot, so a back-fill read with it missed the
+ * write's rows for good: the projection held fewer rows than the table, and a
+ * projection scan answered without them. So the back-fill reads a snapshot
+ * taken here, after the lock, as CREATE INDEX reads every row committed before
+ * its lock was granted.
+ *
+ * At REPEATABLE READ and SERIALIZABLE the caller keeps its transaction's
+ * snapshot, which may predate that write. A projection scan filters each row by
+ * the base's liveness under the scan's snapshot (PgColumnarBuildLivenessCache),
+ * so a row inserted after the transaction's snapshot is hidden from it there as
+ * in the base. A row deleted after it is the opposite case: the transaction
+ * still sees it in the base, and the newer snapshot does not, so the projection
+ * would lack it. So at those levels a second pass adds every row the
+ * transaction's snapshot sees that is not live under the newer one: rows
+ * deleted, or moved by a rewrite, after the transaction's snapshot. The
+ * projection then holds every row either snapshot sees, as heap's CREATE INDEX
+ * indexes every tuple a running transaction may still see, and each reader's
+ * liveness test picks its own. Neither pass refuses.
  */
 void
 PgColumnarBackfillProjection(Relation rel, const PgColumnarProjection *proj)
@@ -4667,7 +4689,12 @@ PgColumnarBackfillProjection(Relation rel, const PgColumnarProjection *proj)
 	w = build_proj_writer(rel, proj, stripeRowLimit, chunkGroupRowLimit,
 						  compType, compLevel);
 
-	snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
+	/*
+	 * Taken after the caller's lock (#2273), and registered: PgColumnarBeginRead
+	 * derives a PgColumnarCatalogSnapshot copy that must inherit a nonzero
+	 * regd_count, as the rewrite paths in columnar_vacuum.c document.
+	 */
+	snapshot = RegisterSnapshot(GetLatestSnapshot());
 	values = palloc(sizeof(Datum) * tableDesc->natts);
 	nulls = palloc(sizeof(bool) * tableDesc->natts);
 
@@ -4675,6 +4702,22 @@ PgColumnarBackfillProjection(Relation rel, const PgColumnarProjection *proj)
 	while (PgColumnarReadNextRow(readState, values, nulls, &rowNumber))
 		append_proj_row(w, rel, tableDesc, rowNumber, values, nulls);
 	PgColumnarEndRead(readState);
+
+	/* the rows only the transaction's snapshot still sees (#2273) */
+	if (IsolationUsesXactSnapshot())
+	{
+		Snapshot	xactSnap = RegisterSnapshot(GetTransactionSnapshot());
+		PgColumnarLivenessCache *latest = PgColumnarBuildLivenessCache(rel, snapshot);
+
+		readState = PgColumnarBeginRead(rel, xactSnap, NULL, NULL, 0, NULL);
+		while (PgColumnarReadNextRow(readState, values, nulls, &rowNumber))
+			if (!PgColumnarLivenessCacheIsLive(latest, rowNumber))
+				append_proj_row(w, rel, tableDesc, rowNumber, values, nulls);
+		PgColumnarEndRead(readState);
+		PgColumnarFreeLivenessCache(latest);
+		UnregisterSnapshot(xactSnap);
+	}
+	UnregisterSnapshot(snapshot);
 
 	flush_proj_writer(w, rel, false);
 }
