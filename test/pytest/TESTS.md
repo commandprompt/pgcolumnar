@@ -7555,7 +7555,7 @@ The pytest twin of `test/arrow_import.sh` (ported for #1341), every check by the
 
 | test | what it holds |
 | --- | --- |
-| `test_a_round_trip_and_the_documented_lossy_mapping` | export and import counts, the identical round trip, the non-finite mapping, the two argument refusals, and (#1806) `export_arrow writes the IPC stream format, not the ARROW1 file format (#1806)`, `a metadata length larger than the file is refused before it is allocated (#1806)`, `a body length larger than the rest of the file is refused before it is allocated (#1806)` and `an Arrow IPC file whose footer length is negative or larger than the file is refused as malformed (#1806)` |
+| `test_a_round_trip_and_the_documented_lossy_mapping` | export and import counts, the identical round trip, the two argument refusals (the two checks on the non-finite mapping to null are retired: export_arrow refuses those values since #2294), and (#1806) `export_arrow writes the IPC stream format, not the ARROW1 file format (#1806)`, `a metadata length larger than the file is refused before it is allocated (#1806)`, `a body length larger than the rest of the file is refused before it is allocated (#1806)` and `an Arrow IPC file whose footer length is negative or larger than the file is refused as malformed (#1806)` |
 | `test_a_file_pyarrow_wrote` | a foreign file's row count and values, and (#1806) `an Arrow IPC file (ARROW1 magic) imports its rows (#1806)`, `an Arrow IPC file without its trailing magic is refused as malformed (#1806)`, `an Arrow IPC file without an end-of-stream marker before its footer imports its rows (#1806)` and `a Feather v2 file imports its rows too (#1806)` |
 | `test_nanosecond_narrowing_is_reported_never_refused` | every row kept, the loss counted in values (8, then 12 through time64 and a list), no report on the two controls, and the floor |
 | `test_the_refusals_and_every_temporal_carrier` | the dictionary and compressed refusals, every carrier and unit, the 22008 guards, the 42804 type matches with their controls, the Decimal bit width (#2081), an empty target after a refusal, and nested units |
@@ -9035,7 +9035,7 @@ A private database does not keep VACUUM's horizon clear (#1875). Any session con
 
 ## 197. test_arrow_export.py: every exported value equals the heap oracle, and only the documented refusals
 
-The pytest twin of `test/arrow_export.sh` (ported for #1341), every check by the shell's name. A mixed-type columnar table copied from a heap table (NULLs, integer boundaries, NaN and infinities, empty and unicode text, bytea) is exported across more than one record batch, and pyarrow must read every value equal to the heap's. An empty table writes a readable schema-only stream. A heap table and an unsupported column type are refused, each by its own message. Date, time, timestamps, uuid, numeric and json export to the representation each maps to.
+The pytest twin of `test/arrow_export.sh` (ported for #1341), every check by the shell's name. A mixed-type columnar table copied from a heap table (NULLs, integer boundaries, NaN and infinities, empty and unicode text, bytea) is exported across more than one record batch, and pyarrow must read every value equal to the heap's. An empty table writes a readable schema-only stream. A heap table and an unsupported column type are refused, each by its own message. Date, time, timestamps, uuid, numeric and json export to the representation each maps to. A date, timestamp or timestamptz infinity and a decimal NaN, which Arrow cannot represent, are refused rather than written as NULL, and the special values Arrow can hold round-trip byte for byte (#2294).
 
 ### Every test
 
@@ -9051,7 +9051,7 @@ A module fixture on a private database runs the SQL in the shell's order and rea
 | `test_a_heap_table_is_refused` | a heap table fails with `is not a columnar table` (another error no longer passes) |
 | `test_an_unsupported_column_type_is_refused` | a `point` column fails with its own message |
 | `test_the_extended_export_reports_every_row` | the extended table's export reports 4 rows |
-| `test_extended_values_match_the_heap_oracle` | the heap holds its 4 rows, the file as many, and each extended value equals its canonical form; non-finite dates and timestamps and NaN numerics are null |
+| `test_extended_values_match_the_heap_oracle` | the heap holds its 4 rows, the file as many, and each extended value equals its canonical form; row 4 holds the last date, the first timestamp and the lowest numeric(20,4) where it held infinities and a decimal NaN until #2294 |
 | `test_the_extended_schema_has_the_expected_types` | date32, time64, timestamp with and without UTC, fixed_size_binary(16), decimal128(20, 4), and strings |
 | `test_a_record_batch_is_cut_at_the_byte_cap` | a record batch is cut at the byte cap: 40 rows of 10000 bytes under a 65536-byte cap make batches of 6,6,6,6,6,6,4 (#1811) |
 | `test_the_byte_cut_arrow_stream_reads_back_exactly` | and the byte-cut stream reads back every row exactly, by id, length and md5 |
@@ -9085,6 +9085,13 @@ A module fixture on a private database runs the SQL in the shell's order and rea
 | `test_import_arrow_loads_into_a_table_whose_first_column_is_dropped` | import_arrow loads a,c,d into a table whose first column is dropped, every row (#2143 second review); a map of live attributes that kept attribute 0 would load into the dropped column |
 | `test_export_arrow_writes_one_live_column_beside_60_dropped_ones` | export_arrow writes the one live column of a table with 60 dropped text columns, every value (#2143 second review); the reader fills one slot per attribute, so a row buffer sized by the live columns overruns. The values are compared, not only the count |
 | `test_a_record_batch_cut_on_a_table_with_a_dropped_column` | a record batch is cut at the byte cap on a table with a dropped column before its text column: 40 rows of 10000 bytes make batches of 6,6,6,6,6,6,4 (#1811, #2143 review); a row sized from the slots by position, not through the map of live attributes, comes out 10000 bytes short |
+| `test_export_arrow_refuses_a_value_arrow_cannot_represent` | 10 tests, one per case: export_arrow refuses date, timestamp and timestamptz `infinity` and `-infinity` with SQLSTATE 22008, a NaN in a numeric(10,2) column with 0A000, an infinite date[] element, a NaN numeric(12,3) composite field and a `-infinity` timestamptz in an array-of-composites field naming the table column, each message naming the column and the value in export_parquet's words with Arrow in place of Parquet; before #2294 each was written as NULL and the export succeeded. A third module fixture on its own database |
+| `test_a_refused_unrepresentable_arrow_export_leaves_no_file` | and the refused Arrow date export leaves no file at the target path (#2294) |
+| `test_the_arrow_unrepresentable_value_refusals_say_what_arrow_stores` | the date, timestamp and decimal refusals' DETAIL says what Arrow stores (#2294) |
+| `test_the_arrow_unrepresentable_value_refusals_say_how_to_proceed` | and their HINT says to replace the value first, or for a decimal to declare the column unconstrained numeric (#2294) |
+| `test_the_arrow_round_trip_source_is_a_real_digest` | premise: the round-trip source holds 5 rows and its record_send digest is an md5, so two failed digests cannot agree (#2294) |
+| `test_import_arrow_loads_representable_special_values_byte_for_byte` | export_arrow writes float NaN, ±Infinity and -0, the first and last date, the first timestamp and Arrow's last, numeric(38,10) extremes, unconstrained numeric NaN and ±Infinity, and those values in arrays and a numeric(12,3) composite field, and import_arrow loads them back with the same record_send bytes (#2294) |
+| `test_pyarrow_reads_representable_arrow_special_values_exactly` | pyarrow reads each of those values in its physical form: days, microseconds, decimal text and IEEE bits (#2294) |
 
 ## 198. test_vector_agg_tlist_shape.py: the vectorized aggregate accepts a target list that contains aggregates
 

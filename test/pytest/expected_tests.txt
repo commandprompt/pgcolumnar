@@ -2818,4 +2818,10 @@ guard_tests 910
 # special values Parquet can hold through read_parquet, import_parquet, pyarrow, parallel_export_parquet and
 # tier_partition), less the 3 retired tests in test_parquet_export_stats.py on the old fold to null. By
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 6834
+# cluster_tests 6834 -> 6850 for #2294: 16 tests in test_arrow_export.py on a third module fixture (date,
+# timestamp and timestamptz infinity and -infinity and a numeric(p,s) NaN refused by export_arrow, with an array
+# element, a composite field and an array-of-composites field, the leftover file, the DETAIL and the HINT; and
+# byte-exact round trips of the special values Arrow can hold through import_arrow and pyarrow, with their
+# premise). test_arrow_import.py loses two checks inside one test and no test. By collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 6850
