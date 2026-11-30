@@ -2824,6 +2824,14 @@ guard_tests 910
 # special values Parquet can hold through read_parquet, import_parquet, pyarrow, parallel_export_parquet and
 # tier_partition), less the 3 retired tests in test_parquet_export_stats.py on the old fold to null. By
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6780 -> 6783, #2273: three tests in test_projections.py (add_projection after waiting for an
+# INSERT, COPY, 2-worker parallel_copy, UPDATE, DELETE or rolled-back INSERT, at READ COMMITTED and at REPEATABLE
+# READ; rebuild_projections, an ALTER TABLE that materializes a declaration, and drop_projection after waiting for
+# an INSERT), by collection of that file (41 here) and over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it): 6783 collected.
+# restated after the merge of origin/main 727a659e (#2283): 6800 + 3 = 6803.
+# restated after the merge of origin/main a6db7f73 (#2290): 6819 + 3 = 6822.
+# restated after the merge of origin/main fcf78e7f (#2292): 6853 + 3 = 6856.
 # cluster_tests 6626 -> 6679 for #2247 in test_statement_self_visibility.py: the self-read shapes and premises
 # (18), a self-join calling a function that reads the table (1), a BEFORE ROW trigger writing its own table (1),
 # guard shapes (10: a nested read, a hash join, a materialized inner scan, an INSERT SELECT, a duplicate key, an
@@ -2850,4 +2858,5 @@ guard_tests 910
 # cluster_tests 6878 -> 6879 for the fifth review of #2269 in test_statement_self_visibility.py: a cursor opened
 # before a DELETE keeps another transaction's earlier delete (mutant MM2b), by collection of that file (60 -> 61).
 # restated after the merge of origin/main fcf78e7f (#2292): 6853 + 60 = 6913.
-cluster_tests 6913
+# restated after the merge of origin/main 7b41691d (#2289): 6856 + 60 = 6916.
+cluster_tests 6916
