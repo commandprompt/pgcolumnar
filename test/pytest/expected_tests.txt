@@ -2808,6 +2808,9 @@ guard_tests 910
 # test_parallel_flush_premise_for_the_lone_row_arm and
 # test_a_lone_row_past_256mib_flushes_serially_under_parallel_flush, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6780 -> 6800 for #2171's twenty tests in test_index_only.py: in each of the ten VACUUM race arms
+# (#2059, #2170) the count read through an index-only scan, a plain index scan and a seq scan agree, and each
+# plan holds its scan, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
 # cluster_tests 6626 -> 6679 for #2247 in test_statement_self_visibility.py: the self-read shapes and premises
 # (18), a self-join calling a function that reads the table (1), a BEFORE ROW trigger writing its own table (1),
 # guard shapes (10: a nested read, a hash join, a materialized inner scan, an INSERT SELECT, a duplicate key, an
@@ -2829,4 +2832,5 @@ guard_tests 910
 # restated after the merge of origin/main 63036dd3 (#2278): 6663 + 59 = 6722.
 # restated after the merge of origin/main 874b6dfe (#2192, #2268, #2173, #2190, #2176): 6776 + 59 = 6835.
 # restated after the merge of origin/main 343a1c7c (#2287, #2285, #2286): 6780 + 59 = 6839.
-cluster_tests 6839
+# restated after the merge of origin/main 727a659e (#2283): 6800 + 59 = 6859.
+cluster_tests 6859
