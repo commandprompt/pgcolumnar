@@ -797,12 +797,14 @@ def io(pgc_cluster):
         _vm_mid(dsn, r, "midm", "vr_midm", 400000, "DELETE FROM vr_midm WHERE id % 5000 = 0 AND id < 400000",
                 _tgt_all("vr_midm"), _tgt_stale("vr_midm"), _tgt_ios("vr_midm"))
         # #2170: group 1 (rows 1..20000, blocks 1..67) is set by the load's VACUUM;
-        # a second INSERT starts group 2 at row 150001, blocks 516..583, not yet set.
+        # a second INSERT starts group 2, whose 68 whole blocks are not yet set. Where
+        # it starts depends on how many row numbers the first INSERT gave back
+        # (#2180), so its blocks are found from its rows, not written down.
         # The DELETE takes blocks 1 and 5 of group 1 during the hold. VACUUM judges
         # the groups again under their locks and leaves those two unset.
         keep = "SELECT count(*) FILTER (WHERE pgcolumnar.vm_is_visible('vr_keep', b)) FROM ({}) t"
         g1 = "SELECT b FROM generate_series(1, 67) b"
-        g2 = "SELECT b FROM generate_series(516, 583) b"
+        g2 = ("SELECT b FROM generate_series((SELECT ((min(rn) + 290) / 291)::int FROM (SELECT (ctid::text::point)[0]::bigint * 291 + (ctid::text::point)[1]::bigint - 1 AS rn FROM vr_keep WHERE id BETWEEN 20001 AND 40000) g), (SELECT ((max(rn) + 1) / 291 - 1)::int FROM (SELECT (ctid::text::point)[0]::bigint * 291 + (ctid::text::point)[1]::bigint - 1 AS rn FROM vr_keep WHERE id BETWEEN 20001 AND 40000) g)) b")
         dele = "id BETWEEN 300 AND 400 OR id BETWEEN 1500 AND 1600"
         _vm_mid(dsn, r, "keep", "vr_keep", 20000, f"DELETE FROM vr_keep WHERE {dele}",
                 f"SELECT ({keep.format(g1)}) || '|' || ({keep.format(g2)})",
@@ -812,6 +814,7 @@ def io(pgc_cluster):
                 keep.format("SELECT b FROM generate_series(1, 67) b WHERE b NOT IN (1, 5)"),
                 "INSERT INTO vr_keep SELECT g, g FROM generate_series(20001, 40000) g")
         r["keep fresh"] = _value(dsn, keep.format(g2))
+        r["keep span"] = _value(dsn, f"SELECT count(*) FROM ({g2}) t")
         r["keep all"] = _ios(dsn, "SELECT count(*) FROM vr_keep WHERE id BETWEEN 1 AND 40000")
         # #2257 review, B1: ids 19500..19510 lie in block 67, the last block of row
         # group 1's run (blocks 1..67); the judgement must reach it.
@@ -1277,6 +1280,11 @@ def test_delete_over_three_row_groups_between_vacuum_steps_index_only_plain_inde
 def test_2170_premise_group_1_set_group_2_not_yet_set_before_hold(io, expect):
     expect.text(io["keep before"], "67|0",
                 "#2170 premise: delete between vacuum's two steps: group 1 set and group 2 not yet set before the hold")
+
+
+def test_2170_premise_group_2_spans_68_whole_blocks(io, expect):
+    expect.num(io["keep span"], 68,
+               "#2170 premise: delete between vacuum's two steps: group 2 spans 68 whole blocks")
 
 
 def test_2170_premise_vacuum_paused_before_its_set(io, expect):

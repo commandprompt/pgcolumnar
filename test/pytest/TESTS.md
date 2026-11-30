@@ -10172,6 +10172,7 @@ Every test reads one value from a module fixture that builds a private database 
 | `test_delete_over_three_row_groups_between_vacuum_steps_three_counts_use_their_scans` | delete over three row groups between vacuum's two steps: the three counts use an index-only scan, a plain index scan and a seq scan (#2171) |
 | `test_delete_over_three_row_groups_between_vacuum_steps_index_only_plain_index_and_seq_scan_counts_agree` | delete over three row groups between vacuum's two steps: index-only, plain index and seq scan counts agree (#2171) |
 | `test_2170_premise_group_1_set_group_2_not_yet_set_before_hold` | premise: row group 1's 67 blocks are set and row group 2's 68 blocks are not, before the hold (#2170) |
+| `test_2170_premise_group_2_spans_68_whole_blocks` | premise: the second INSERT's row group spans 68 whole blocks, found from its rows' item pointers: where it starts depends on how many row numbers the first INSERT gave back (#2180) |
 | `test_2170_premise_vacuum_paused_before_its_set` | premise: the VACUUM paused before its set (#2170) |
 | `test_2170_premise_delete_committed_while_paused` | premise: the DELETE of blocks 1 and 5 committed while the VACUUM was paused (#2170) |
 | `test_2170_blocks_1_and_5_not_all_visible_after` | blocks 1 and 5, which hold the deleted rows, are not all-visible after the VACUUM (#2170) |
@@ -15804,9 +15805,9 @@ The fixture makes that state directly: 1000 rows and a second row with `id` 500,
 
 ## 371. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use
 
-The twin of `test/row_number_giveback.sh`, with the same 45 check names (#2180). The writer reserves a whole `stripe_row_limit` of row numbers when a stripe's first row is buffered. A flush that ended the reservation early left the unused tail as a gap, so every single-row transaction used up `stripe_row_limit` row numbers. The flush that ends a reservation now gives back the tail, rounded up to the next block of 291, when no other reservation has been made since (`PgColumnarGiveBackRowNumbers`). A kept flush (#1360) keeps its reservation and gives back nothing.
+The twin of `test/row_number_giveback.sh`, with the same 47 check names (#2180). The writer reserves a whole `stripe_row_limit` of row numbers when a stripe's first row is buffered. A flush that ended the reservation early left the unused tail as a gap, so every single-row transaction used up `stripe_row_limit` row numbers. The flush that ends a reservation now gives back the tail, rounded up to the next block of 291, when no other reservation has been made since (`PgColumnarGiveBackRowNumbers`). A kept flush (#1360) keeps its reservation and gives back nothing.
 
-A private cluster, because two tests crash it. Removal proof, in both harnesses on PG 18: with the give-back call disabled (main's behaviour), the one-block-each check is red; without the "no one reserved since" check, the concurrent-writer check is red; with a give-back on the kept flush too, the kept-buffer check is red (606 rows, 605 item pointers); with the give-back one row too far, six checks are red; with no rounding, the one-block-each check is red.
+A private cluster, because two tests crash it. Removal proof, in both harnesses on PG 18: with the give-back call disabled (main's behaviour), the one-block-each check is red; without the "no one reserved since" check, the flush-after-another-reservation check and the concurrent-writer check are red; with a give-back on the kept flush too, the kept-buffer check is red (606 rows, 605 item pointers); with the give-back one row too far, six checks are red; with no rounding, the one-block-each check is red.
 
 ### Every test
 
@@ -15817,6 +15818,7 @@ A private cluster, because two tests crash it. Removal proof, in both harnesses 
 | `test_a_savepoint_rollback_keeps_its_rows_numbers` | the row numbers of rows rolled back to a savepoint are never taken by a later row, and an index scan finds none of their keys |
 | `test_an_aborted_transaction_keeps_its_rows_numbers` | the row numbers of an aborted transaction's rows are never taken by a later row |
 | `test_a_kept_buffer_gives_back_nothing` | a statement whose buffer is written under an EXCEPTION block that raises, at a block boundary, while another session writes: 606 rows, 606 item pointers |
+| `test_a_flush_after_another_reservation_gives_back_nothing` | writer A is held by an AFTER ROW trigger between its reservation and its flush while writer B reserves and commits; then a writer of 1000 rows at `stripe_row_limit` 1000: 1002 rows, 1002 item pointers. Without the "no one reserved since" check A's flush moves the next row number back below B's reservation and one row collides |
 | `test_concurrent_writers_never_share_an_item_pointer` | three sessions of 300 single-row transactions each: 900 rows, 900 item pointers, and an index scan returns what a sequential scan does |
 | `test_no_new_row_lands_in_an_all_visible_block[an INSERT]` | after a VACUUM marks blocks all-visible, an index-only scan in another session counts only the committed rows while an INSERT's transaction is open, and the writer commits |
 | `test_no_new_row_lands_in_an_all_visible_block[a COPY]` | the same for a `COPY` |

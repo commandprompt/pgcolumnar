@@ -2830,4 +2830,6 @@ guard_tests 910
 # block, the test hook's limits, and two crashes, by collection over the cluster files (the complement of
 # NO_CLUSTER, as ci.yml derives it).
 # restated after the merge of origin/main fcf78e7f (#2293, #2292): 6853 + 14 = 6867.
-cluster_tests 6867
+# cluster_tests 6867 -> 6869: test_row_number_giveback.py gained test_a_flush_after_another_reservation_gives_back_nothing
+# (15 tests), and test_index_only.py the premise test_2170_premise_group_2_spans_68_whole_blocks, by collection.
+cluster_tests 6869
