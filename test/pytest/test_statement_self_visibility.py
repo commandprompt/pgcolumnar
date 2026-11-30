@@ -386,6 +386,32 @@ def test_a_mark_under_a_released_savepoint_goes_with_its_parent(pgc_conn, expect
                 "a delete mark made under a released savepoint goes with its parent's rollback, as heap does")
 
 
+# A delete-mark flush merges the marks other transactions committed earlier into
+# this command's chunk, so the command's registration of its own marks must come
+# before that merge. Registered after it, another transaction's committed mark
+# took this command's id, and a cursor opened before this command brought that
+# deleted row back: 20:210 for heap's 19:195 (OffgridwithJD, review of #2269 at
+# 5d60df62, mutant MM2b).
+MM_CURSOR = PROBE + ["DECLARE c1 CURSOR FOR SELECT count(*) || ':' || sum(pad) FROM %t_mm WHERE id <= 20",
+                     "DELETE FROM %t_mm WHERE id <= 10", "FETCH c1"]
+
+
+def test_a_cursor_before_a_delete_keeps_another_transactions_deletes(pgc_conn, expect):
+    for am in AMS:
+        pgc_conn.execute(f"DROP TABLE IF EXISTS sv_{am}_mm")
+        pgc_conn.execute(f"CREATE TABLE sv_{am}_mm (id int PRIMARY KEY, pad int) USING {am}")
+        pgc_conn.execute(f"INSERT INTO sv_{am}_mm SELECT g, g FROM generate_series(1, 3000) g")
+        pgc_conn.execute(f"VACUUM ANALYZE sv_{am}_mm")
+        pgc_conn.execute(f"DELETE FROM sv_{am}_mm WHERE id = 15")
+    heap = _tx(pgc_conn, "heap", MM_CURSOR)
+    expect.text(heap[0] if isinstance(heap, tuple) else str(heap), "19:195",
+                "premise: on heap, a cursor opened before the DELETE counts the 19 rows another transaction left, "
+                "19:195")
+    expect.text(_same_tx(pgc_conn, MM_CURSOR), "same",
+                "a cursor opened before a DELETE does not bring back a row another transaction deleted earlier, "
+                "as heap does")
+
+
 @pytest.mark.parametrize("iso", ("REPEATABLE READ", "SERIALIZABLE"))
 def test_on_conflict_do_nothing_with_a_duplicate_in_one_statement(pgc_conn, expect, iso):
     _fresh_pk(pgc_conn)

@@ -2840,4 +2840,6 @@ guard_tests 910
 # restated after the merge of origin/main 343a1c7c (#2287, #2285, #2286): 6780 + 59 = 6839.
 # restated after the merge of origin/main 727a659e (#2283): 6800 + 59 = 6859.
 # restated after the merge of origin/main c82fa09a (#2290, #2293): 6819 + 59 = 6878.
-cluster_tests 6878
+# cluster_tests 6878 -> 6879 for the fifth review of #2269 in test_statement_self_visibility.py: a cursor opened
+# before a DELETE keeps another transaction's earlier delete (mutant MM2b), by collection of that file (60 -> 61).
+cluster_tests 6879

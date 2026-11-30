@@ -222,6 +222,26 @@ check "a delete mark made under a released savepoint goes with its parent's roll
 	"$(same "BEGIN; $PROBE SAVEPOINT o; SAVEPOINT i; DELETE FROM %t WHERE id = 5; RELEASE i; ROLLBACK TO o;
 	         DECLARE c CURSOR FOR SELECT id || '|' || pad FROM %t WHERE id = 5;
 	         DELETE FROM %t WHERE id = 5; FETCH c; ROLLBACK;")" "same"
+# A delete-mark flush merges the marks other transactions committed earlier into
+# this command's chunk, so the command's registration of its own marks must come
+# before that merge (delete_vector_register_chunk before
+# PgColumnarUpsertDeleteVector). Registered after it, another transaction's
+# committed mark took this command's id, and a cursor opened before this command
+# brought that deleted row back: 20:210 for heap's 19:195 (OffgridwithJD, review
+# of #2269 at 5d60df62, mutant MM2b).
+for am in pgcolumnar heap; do
+	psql_run "DROP TABLE IF EXISTS sv_${am}_mm; CREATE TABLE sv_${am}_mm (id int PRIMARY KEY, pad int) USING $am;
+	          INSERT INTO sv_${am}_mm SELECT g, g FROM generate_series(1, 3000) g;"
+	psql_run "VACUUM ANALYZE sv_${am}_mm;"
+	psql_run "DELETE FROM sv_${am}_mm WHERE id = 15;"
+done
+MM_CURSOR="BEGIN; $PROBE DECLARE c1 CURSOR FOR SELECT count(*) || ':' || sum(pad) FROM %t_mm WHERE id <= 20;
+	DELETE FROM %t_mm WHERE id <= 10; FETCH c1; ROLLBACK;"
+check "premise: on heap, a cursor opened before the DELETE counts the 19 rows another transaction left, 19:195" \
+	"$(answer "${MM_CURSOR//%t/sv_heap}")" "19:195"
+check "a cursor opened before a DELETE does not bring back a row another transaction deleted earlier, as heap does" \
+	"$(same "$MM_CURSOR")" "same"
+
 # The TRUNCATE runs on its own: in one psql -c string it would take the snapshot,
 # and the isolation level could no longer be set.
 for iso in "REPEATABLE READ" "SERIALIZABLE"; do
