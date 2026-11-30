@@ -2817,4 +2817,9 @@ guard_tests 910
 # a clean-table control per rewrite (4), by collection over the cluster files (the complement of NO_CLUSTER, as
 # ci.yml derives it).
 # restated after the merge of origin/main 727a659e (#2283): 6800 + 19 = 6819.
-cluster_tests 6819
+# cluster_tests 6819 -> 6833 for #2180's fourteen tests in the new test_row_number_giveback.py (a private cluster,
+# since two tests crash it): the row-number formula, single-row transactions one block each, a savepoint rollback,
+# an aborted transaction, a kept buffer, concurrent writers, five writer paths that put no row in an all-visible
+# block, the test hook's limits, and two crashes, by collection over the cluster files (the complement of
+# NO_CLUSTER, as ci.yml derives it).
+cluster_tests 6833

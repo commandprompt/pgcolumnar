@@ -416,6 +416,7 @@ behaviour, the source of that number is named.
 - [368. test_autovacuum_verb_txn.py: the maintenance daemon runs each verb in a transaction of its own](#368-test_autovacuum_verb_txnpy-the-maintenance-daemon-runs-each-verb-in-a-transaction-of-its-own)
 - [369. test_am_oid_reinstall.py: a columnar table made after the extension is reinstalled is recognised as columnar](#369-test_am_oid_reinstallpy-a-columnar-table-made-after-the-extension-is-reinstalled-is-recognised-as-columnar)
 - [370. test_vacuum_unique_recheck.py: the whole-table rewrites check unique indexes when they rebuild them](#370-test_vacuum_unique_recheckpy-the-whole-table-rewrites-check-unique-indexes-when-they-rebuild-them)
+- [371. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use](#371-test_row_number_givebackpy-a-short-transaction-gives-back-the-row-numbers-it-did-not-use)
 
 ## 1. How to read a test in here
 
@@ -15786,3 +15787,28 @@ The fixture makes that state directly: 1000 rows and a second row with `id` 500,
 | `test_the_rewrite_of_a_clean_table_succeeds[vacuum_sorted]` | control: the same for `vacuum_sorted` |
 | `test_the_rewrite_of_a_clean_table_succeeds[cluster]` | control: the same for `cluster` |
 | `test_the_rewrite_of_a_clean_table_succeeds[cluster_hilbert]` | control: the same for `cluster_hilbert` |
+
+## 371. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use
+
+The twin of `test/row_number_giveback.sh`, with the same 45 check names (#2180). The writer reserves a whole `stripe_row_limit` of row numbers when a stripe's first row is buffered. A flush that ended the reservation early left the unused tail as a gap, so every single-row transaction used up `stripe_row_limit` row numbers. The flush that ends a reservation now gives back the tail, rounded up to the next block of 291, when no other reservation has been made since (`PgColumnarGiveBackRowNumbers`). A kept flush (#1360) keeps its reservation and gives back nothing.
+
+A private cluster, because two tests crash it. Removal proof, in both harnesses on PG 18: with the give-back call disabled (main's behaviour), the one-block-each check is red; without the "no one reserved since" check, the concurrent-writer check is red; with a give-back on the kept flush too, the kept-buffer check is red (606 rows, 605 item pointers); with the give-back one row too far, six checks are red; with no rounding, the one-block-each check is red.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_row_number_formula_inverts_row_tid` | premise: block × 291 + offset − 1 maps `row_tid`'s answers back to 1, 290, 291, 150001 and 1249835482844 |
+| `test_single_row_transactions_use_one_block_each` | 1000 single-row transactions take rows 1 to 290709, one block each, and an index scan finds all 1000. On main they take rows up to 149850001 |
+| `test_a_savepoint_rollback_keeps_its_rows_numbers` | the row numbers of rows rolled back to a savepoint are never taken by a later row, and an index scan finds none of their keys |
+| `test_an_aborted_transaction_keeps_its_rows_numbers` | the row numbers of an aborted transaction's rows are never taken by a later row |
+| `test_a_kept_buffer_gives_back_nothing` | a statement whose buffer is written under an EXCEPTION block that raises, at a block boundary, while another session writes: 606 rows, 606 item pointers |
+| `test_concurrent_writers_never_share_an_item_pointer` | three sessions of 300 single-row transactions each: 900 rows, 900 item pointers, and an index scan returns what a sequential scan does |
+| `test_no_new_row_lands_in_an_all_visible_block[an INSERT]` | after a VACUUM marks blocks all-visible, an index-only scan in another session counts only the committed rows while an INSERT's transaction is open, and the writer commits |
+| `test_no_new_row_lands_in_an_all_visible_block[a COPY]` | the same for a `COPY` |
+| `test_no_new_row_lands_in_an_all_visible_block[an import_parquet]` | the same for `import_parquet` |
+| `test_no_new_row_lands_in_an_all_visible_block[a compact_rewrite]` | the same for `compact_rewrite`, which does not clear the blocks its new rows land in |
+| `test_no_new_row_lands_in_an_all_visible_block[a recluster]` | the same for `recluster` |
+| `test_the_test_hooks_limits` | `reserve_row_numbers_test` refuses a non-superuser granted EXECUTE (42501), moves forward so the next row lands at 5000, and refuses a move backward (22023), a heap table (42809) and a number past the end (22003) |
+| `test_a_crash_after_a_give_back` | after a crash, committed rows keep their row numbers, and later rows take new item pointers |
+| `test_a_crash_with_an_open_writer` | a writer killed with its transaction open after a flush: later rows take item pointers no other row has, and the index finds none of the killed writer's keys |

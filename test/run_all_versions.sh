@@ -313,6 +313,7 @@ SUITES=(
 	rls_direct_storage
 	rls_query_paths
 	rollup
+	row_number_giveback
 	row_triggers
 	savepoint_flush
 	scan_decode_cost

@@ -671,6 +671,18 @@ true until the next version shipped.
 
 ### Fixed
 
+- A transaction that writes a few rows to a pgcolumnar table no longer uses up a
+  whole `stripe_row_limit` of row numbers (#2180). At its flush the writer gives
+  back the unused row numbers from the next block of 291 on, unless another
+  writer has reserved since. 1000 single-row transactions used row numbers up
+  to 149850001 and now use up to 290709, so the row-number space of #2073 holds
+  about 4.3 billion single-row transactions instead of 8.3 million. No row
+  number that was handed out as an item pointer is handed out again, and the
+  next writer's rows start in a block that held no row.
+  `pgcolumnar.reserve_row_numbers_test`, a superuser-only test hook, moves a
+  table's next row number forward so the #2073 tests can start near the end.
+  docs/limitations.md. `test/row_number_giveback.sh` and
+  `test_row_number_giveback.py`; the #2073 arms of `native_writer` use the hook.
 - `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` check
   each unique index when they rebuild it (#2181). They rebuilt the indexes
   without the check, so a table that already held a duplicate key came out with

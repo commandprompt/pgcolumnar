@@ -29,6 +29,8 @@
 #include "storage/procarray.h"
 #include "storage/smgr.h"
 #include "utils/rel.h"
+#include "access/table.h"
+#include "utils/lsyscache.h"
 
 #if PG_VERSION_NUM >= 170000
 #include "storage/read_stream.h"
@@ -150,6 +152,65 @@ PgColumnarStorageId(Relation rel)
 
 	PgColumnarReadMetapage(rel, &meta);
 	return meta.storageId;
+}
+
+/*
+ * PgColumnarGiveBackRowNumbers
+ *		Hand back the unused tail of a reservation that ended early (#2180).
+ *		reservationEnd is one past the reservation's last row number, and
+ *		usedEnd one past the last row number the writer handed out. If no other
+ *		reservation has been made since, the metapage's next row number moves
+ *		back from reservationEnd to usedEnd, rounded up to the next block of
+ *		COLUMNAR_VALID_ITEMPOINTER_OFFSETS row numbers.
+ *
+ *		The numbers given back were never handed out as item pointers, so no
+ *		index can hold one, and the metapage write need not be undone if the
+ *		writer's transaction aborts. The next reservation starts in a block that
+ *		held no row, so its rows never land in a block VACUUM may have marked
+ *		all-visible: the online rewrites do not clear the blocks their new rows
+ *		land in, and the table AM's insert paths are not the only writers.
+ *
+ *		"No one reserved since" is reservedRowNumber == reservationEnd. Another
+ *		writer can bring it back to exactly reservationEnd only by giving back a
+ *		reservation that handed out nothing, so the test cannot be fooled into
+ *		giving back numbers someone holds (ABA).
+ */
+void
+PgColumnarGiveBackRowNumbers(Relation rel, uint64 reservationEnd, uint64 usedEnd)
+{
+	Buffer		buffer;
+	Page		page;
+	PgColumnarMetapage *meta;
+	uint64		block = COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
+	uint64		newEnd = ((usedEnd + block - 1) / block) * block;
+
+	if (newEnd >= reservationEnd)
+		return;
+
+	buffer = ReadBuffer(rel, COLUMNAR_METAPAGE_BLOCKNO);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	page = BufferGetPage(buffer);
+	meta = PgColumnarMetapagePointer(page);
+
+	if (meta->reservedRowNumber != reservationEnd)
+	{
+		UnlockReleaseBuffer(buffer);
+		return;
+	}
+
+	meta->reservedRowNumber = newEnd;
+
+	START_CRIT_SECTION();
+	MarkBufferDirty(buffer);
+	if (RelationNeedsWAL(rel))
+	{
+		XLogRecPtr	recptr = log_newpage_buffer(buffer, true);
+
+		PageSetLSN(page, recptr);
+	}
+	END_CRIT_SECTION();
+
+	UnlockReleaseBuffer(buffer);
 }
 
 /*
@@ -748,4 +809,77 @@ PgColumnarItemPointerToRowNumber(ItemPointer tid)
 
 	return (uint64) blockno * COLUMNAR_VALID_ITEMPOINTER_OFFSETS +
 		(offset - FirstOffsetNumber);
+}
+
+/*
+ * pgcolumnar.reserve_row_numbers_test(rel regclass, next bigint) -> bigint
+ *		TEST HOOK (#2180), superuser only. Move the table's next row number
+ *		forward to "next", under the metapage lock and with the WAL a
+ *		reservation writes, and return it. The #2073 tests use it to start a
+ *		few rows from the end of the row-number space: since #2180 a short
+ *		transaction gives back its unused row numbers, so wasting them no longer
+ *		reaches the end. Never backward, since a number below the mark may
+ *		already be an item pointer; never past COLUMNAR_ROW_NUMBER_LIMIT.
+ */
+PG_FUNCTION_INFO_V1(pgcolumnar_reserve_row_numbers_test);
+Datum
+pgcolumnar_reserve_row_numbers_test(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	int64		next = PG_GETARG_INT64(1);
+	Relation	rel;
+	Buffer		buffer;
+	Page		page;
+	PgColumnarMetapage *meta;
+	uint64		current;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("pgcolumnar.reserve_row_numbers_test is a test hook and requires superuser")));
+	if (!PgColumnarIsColumnarRelation(relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("relation \"%s\" is not a columnar table",
+						get_rel_name(relid))));
+	if (next < 1 || (uint64) next > COLUMNAR_ROW_NUMBER_LIMIT)
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("next row number " INT64_FORMAT " is out of range", next),
+				 errdetail("It must be between 1 and " UINT64_FORMAT ".",
+						   COLUMNAR_ROW_NUMBER_LIMIT)));
+
+	rel = table_open(relid, ShareUpdateExclusiveLock);
+	buffer = ReadBuffer(rel, COLUMNAR_METAPAGE_BLOCKNO);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	page = BufferGetPage(buffer);
+	meta = PgColumnarMetapagePointer(page);
+	current = meta->reservedRowNumber;
+
+	if ((uint64) next < current)
+	{
+		UnlockReleaseBuffer(buffer);
+		table_close(rel, ShareUpdateExclusiveLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("next row number " INT64_FORMAT " is below the table's next row number " UINT64_FORMAT,
+						next, current),
+				 errdetail("The test hook moves the next row number forward only: a number below it may already be an item pointer.")));
+	}
+
+	meta->reservedRowNumber = (uint64) next;
+
+	START_CRIT_SECTION();
+	MarkBufferDirty(buffer);
+	if (RelationNeedsWAL(rel))
+	{
+		XLogRecPtr	recptr = log_newpage_buffer(buffer, true);
+
+		PageSetLSN(page, recptr);
+	}
+	END_CRIT_SECTION();
+
+	UnlockReleaseBuffer(buffer);
+	table_close(rel, ShareUpdateExclusiveLock);
+	PG_RETURN_INT64(next);
 }
