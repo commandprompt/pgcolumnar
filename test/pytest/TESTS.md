@@ -8599,7 +8599,7 @@ The pytest twin of `test/native_fetch_cache.sh` (ported for #1341), every check 
 | test | what it holds |
 | --- | --- |
 | `test_the_cache_makes_one_big_group_cost_what_ten_small_ones_do` | each reading measured the geometry it meant to, one big group costs under three times ten small ones, and the updated rows are right |
-| `test_the_scoping_guards_are_in_the_source` | the cache key includes the storage id, an earlier command's entry is rejected, a hit re-checks four fields, and the cache is discarded at executor end and transaction end |
+| `test_the_scoping_guards_are_in_the_source` | the cache key includes the storage id, an earlier command's entry is rejected, a hit re-checks four fields, and the cache is freed at executor end (`PgColumnarReleaseFetchCache()`) and its descriptors cleared at transaction end (`PgColumnarDiscardFetchCache()`), each matched as a call (#2179 review) |
 | `test_a_wide_groups_decode_scratch_does_not_blow_the_cap` | a wide group's point query drives the fetch path, costs under five times a small group's, and answers the same |
 | `test_crossing_the_cap_costs_per_column` | four and five projected columns drive the fetch path, five costs under twelve times four, and every over-cap column reads back its value |
 
@@ -8669,13 +8669,22 @@ The pytest twin of `test/native_index.sh` (ported for #1341), every check by the
 
 ## 173. test_native_fetch_bigcap.py: fetching from a row group above the cache cap
 
-The pytest twin of `test/native_fetch_bigcap.sh` (ported for #1341), every check by the shell's name. Above the 32 MB fetch-cache cap, the entry used to be dropped whole after every fetch, so each fetched row re-read the whole group (#433). The measure is buffers, a count rather than a time. The fixture's premise is its on-disk size, read back from `pgcolumnar.row_group`. Every measured query is forced onto the index path with the custom scan off, and asserts its plan. A payload wider than the cap re-decodes per fetch by design (#359). A narrow projection, and columns that fit, must still be cached.
+The pytest twin of `test/native_fetch_bigcap.sh` (ported for #1341), every check by the shell's name. Above the 32 MB fetch-cache cap, the entry used to be dropped whole after every fetch, so each fetched row re-read the whole group (#433). The measure is buffers, a count rather than a time. The fixture's premise is its on-disk size, read back from `pgcolumnar.row_group`. Every measured query is forced onto the index path with the custom scan off, and asserts its plan. A narrow projection, and columns that fit, must still be cached. A payload wider than the cap used to re-decode on every fetch (#359). Since #2179 it is held while fetches stay in its group and released when one leaves, so only one group holds such columns at a time, and an UPDATE of every row, which re-fetches each old row by number, reads each group a bounded number of times. The cache's memory is released when its top-level statement ends, and a nested statement, a function's query or a DO block's, leaves the cache to the statement around it.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_a_group_above_the_cap_is_read_once_for_what_fits` | the fixture has a group above the cap, every measured query is an index fetch, and ten rows of a narrow or a fitting projection cost under three times one row |
+| `test_a_group_above_the_cap_is_read_once_for_what_fits` | the fixture has a group above the cap, every measured query is an index fetch, and ten rows of a narrow or a fitting projection cost under three times one row (the premise that the payload re-decodes per fetch is retired by #2179) |
+| `test_a_wide_column_is_held_while_fetches_stay_in_its_group` | ten rows of the payload, which decodes past the cap alone, cost under three times one row (#2179); before #2179 they cost about ten |
+| `test_a_group_left_and_revisited` | a fetch through a second key that visits the first group for ten rows, the second for one and the first for ten more is an index scan in that order, and costs under five times one row: three decodes, where every row decoded it before #2179 (21) and a fix that did not hold the column again on return decodes it twelve times |
+| `test_only_one_group_holds_a_column_past_the_cap` | after that fetch, read inside the same statement from `pg_backend_memory_contexts` (an InitPlan of its aggregate), the fetch cache holds exactly one column over the cap (#2179): 0 before #2179, 2 when the second group's is never released |
+| `test_an_update_of_every_row_over_wide_groups` | three groups of 140, 140 and 60 rows of 256 KB (two decode past the cap): an UPDATE of every row reads under four times the table's pages, under a statement_timeout (116.6x before #2179), and leaves heap's rows by hash, each row once (#2179) |
+| `test_a_fetch_into_a_new_group_drops_every_column_held_past_the_cap` | two groups whose two columns each decode past the cap: after a fetch that ends on the first row of the second group, the cache holds exactly that group's two columns (#2179); a release only on a cache hit holds 4, one that drops only the first column it finds holds 3 |
+| `test_the_fetch_cache_ends_with_its_statement` | six statements in one transaction each fetch one row of a 140-row group whose column decodes past the cap, and each holds that column while it runs; afterwards the fetch cache's contexts add up to at most one column, and none remain (#2179 review: executor end cleared only the descriptors, so each statement stranded the column until COMMIT) |
+| `test_a_do_block_releases_its_fetches` | a DO block whose query holds a column past the cap leaves no fetch-cache context once it returns: its queries end one level down and leave the cache to it (#2179 review) |
+| `test_a_function_that_fetches_per_row` | an outer index fetch of wide values calls a plpgsql function per row that fetches another wide column by index: the outer values equal heap's, no backend dies, and inside the statement at most one column past the cap is held (#2179 review: each nested end stranded one) |
+| `test_a_query_per_row_leaves_the_outer_cache` | a function running a catalog query per row leaves the outer statement's wide column cached: ten rows cost under three times one (#2179 review) |
 | `test_caching_changes_no_row` | the first ten rows equal the same rows read in key order, and every payload is full length |
 
 ## 174. test_sorted_projection.py: vacuum_sorted reorders storage and changes no answer
@@ -12259,7 +12268,8 @@ Every test makes one check, by the shell's name. Readings are computed once, in 
 | `test_context_says_why_rebasing_works` | and says WHY rebasing works where merging does not |
 | `test_the_scan_read_sql_statements` | premise: the scan read SQL statements from the documents |
 | `test_no_documented_query_tests_pg_extension_across_databases` | no documented query tests pg_extension while listing databases |
-| `test_no_sql_block_holds_a_postgresql_conf_line` | no ```sql block in the documents holds a postgresql.conf line: a setting name and `=` in column one, or a `-- postgresql.conf` comment (#2093) |
+| `test_no_sql_block_holds_a_postgresql_conf_line` | no sql block in the documents holds a postgresql.conf line: a setting name and `=` at the fence's own indent, or a `-- postgresql.conf` comment (#2093). A fence opens at any indent and `sql` matches in any case (#2191) |
+| `test_the_conf_guard_reads_indented_and_upper_case_sql_fences` | the guard on a fixture whose answer is known: it finds the setting lines under a column-one ```` ```sql ````, an indented ```` ```sql ```` and a ```` ```SQL ````, and not a continuation line indented past its fence or a setting under an indented ```` ```conf ```` (#2191) |
 | `test_the_how_to_load_section_names_both_files` | premise: the how-to's load section names a CSV file and a parallel_copy file |
 | `test_the_how_to_parallel_copy_does_not_read_the_csv` | the how-to's parallel_copy example does not read the CSV file its COPY example loads, because parallel_copy reads text format only (#2093) |
 | `test_every_parallel_copy_section_names_both_settings` | the parallel_copy sections of the how-to, the user guide and the SQL reference each name `max_prepared_transactions` and `max_worker_processes` (#2093) |
@@ -12862,7 +12872,9 @@ The pytest twin of `test/parallel_copy.sh` (ported for #1341), every check by th
 | `test_the_sql_reference_worker_counts_fit_a_default_server` | the same for the SQL reference |
 | `test_the_documented_loads_leave_no_prepared_transaction` | no prepared transaction is left after those loads |
 | `test_every_parallel_copy_page_gives_the_same_slot_figure` | the how-to, the user guide, the SQL reference, limitations.md and best-practices.md each give the slot rule (the worker count plus one, plus the server's own background workers) and the same figure for four workers (#2093) |
-| `test_four_workers_fail_one_slot_short_of_the_documented_figure` | on a private cluster at `max_worker_processes` one below that figure, a four-worker load fails with "could not register pgcolumnar parallel_copy loader" |
+| `test_the_slot_refusal_pages_quote_both_messages` | best-practices.md and limitations.md quote both slot refusals, "could not register pgcolumnar parallel_copy coordinator" and "... loader", and SQLSTATE 53000 (no cluster; #2204) |
+| `test_four_workers_are_refused_for_the_coordinator_with_no_slot_free` | on the private cluster at `max_worker_processes = 2`, where the server's own workers hold every slot, a four-worker load is refused with SQLSTATE 53000 and the coordinator message (#2204) |
+| `test_four_workers_fail_one_slot_short_of_the_documented_figure` | on a private cluster at `max_worker_processes` one below that figure, a four-worker load fails with SQLSTATE 53000 and "pgcolumnar.parallel_copy failed: could not register pgcolumnar parallel_copy loader N of 4" (the SQLSTATE matched since #2204) |
 | `test_four_workers_load_at_the_documented_figure` | on the same cluster at the figure, the same load returns 5000 rows (OffgridwithJD's mutant M10 on #2159 turns all three red) |
 | `test_four_workers_load_at_max_parallel_workers_zero` | best-practices.md says "`max_parallel_workers` does not limit the load", and on the same cluster at the figure with `max_parallel_workers = 0`, the same load returns 5000 rows (OffgridwithJD's mutant D2 on #2159) |
 | `test_every_slot_figure_is_the_sum_the_page_gives` | on each of those five pages, the four-worker figure is 4 loaders + 1 coordinator + the slots the page says the server's own workers hold (no cluster) |
@@ -15696,6 +15708,27 @@ Removal proof, each failing a test here:
 
 `compact_rewrite`, `recluster`, `cluster`, `vacuum` and `vacuum_sorted` read the newest committed rows and write them as the calling transaction's own. On main before the fix, a REPEATABLE READ transaction that ran one counted a row another session inserted after its snapshot and lost a row another session deleted after it (#2167). Heap's `CLUSTER` keeps both as the snapshot saw them. At REPEATABLE READ and SERIALIZABLE the verb now raises 40001 when its read and the transaction's snapshot differ over the groups it rewrites, and runs when they agree. The maintenance daemon forces READ COMMITTED, as core's autovacuum does.
 
+A second part (#2298) is about another session's snapshot. `vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` move the table to a new relfilenode, in row groups the rewriting transaction owns, and drop the old storage at commit. On main, a REPEATABLE READ snapshot taken before the rewrite, on a table it had not touched, then read 0 rows with no error (`ok|0|-`), where heap's `VACUUM FULL` and `CLUSTER` keep its rows. The rewrite now stamps its transaction into the new metapage, and a read whose snapshot cannot see that transaction raises 40001. Session A takes its snapshot on `rs_other`; every table holds a = 1..3000 less every third row (2000 rows); answers are `count|md5` of the rows.
+
+Removal proof for that part, PG 17 and PG 18, both harnesses, the same check names red in each:
+
+| mutant | red |
+| --- | --- |
+| no fix: main's `src/` | the 12 refusal arms: four verbs, the delete before the rewrite, the in-progress delete, the rewriter's xmin, and the five paths |
+| no stamp in `pgcolumnar_compact_relation` | 10: every arm that runs `vacuum` or `vacuum_sorted` |
+| no stamp in `pgcolumnar_compact_relation_curve` | 2: `cluster` and `cluster_hilbert` |
+| the stamp before `RelationSetNewRelfilenumber` (it lands on the old metapage) | the 12 refusal arms |
+| no check in `PgColumnarBeginReadWithStorage` | 8: the scans of the four verb arms, the two delete arms, the xmin arm and the projection path |
+| no check in `pgcolumnar_fetch_row` | the `idx` and `tid` paths |
+| no check in `PgColumnarBeginAggScan` | the `agg` path |
+| no check in `pgcolumnar_scan_set_tidrange` | the `tidr` path |
+| the rewriting transaction not exempt | 18 in the shell (each verb refuses its own read of the storage it just wrote, so it fails); in both, the #2167 arms `all five verbs run` and `cluster runs after the transaction's own insert and delete`, and the in-progress arm |
+| no `XidInMVCCSnapshot` test (refuse every rewrite not older than the xmin) | `a snapshot taken after pgcolumnar.vacuum committed reads the table while an older transaction is still open` |
+| `PrecedesOrEquals` for the xmin test | `a snapshot whose xmin is the rewriting transaction's xid raises 40001`, and 9 more where the snapshot's xmin happened to be the rewriter |
+| the stamp also set by `compact_rewrite` (over-apply) | the daemon arm |
+
+Three mutants pass and are equivalent for any reachable state: the stamp taking the current subtransaction's xid instead of the top-level one (a subtransaction's xid is visible exactly when its top-level transaction commits), no `FullTransactionIdIsNormal` early return (an unstamped 0 precedes every xmin, so the widened test returns the same; the early return only skips a lock), and no widened-xmin test (it differs only for a stamp more than 2^31 transactions old).
+
 ### Every test
 
 Each arm reads `ok|<A's count|sum after the verb>|<count|sum after commit>`, or `<SQLSTATE>|<message>|<count|sum after the rollback>`. The table holds ids 1-50 (sum 1275), with 51-60 deleted. Session B commits its change after A's snapshot and before A's verb. Both sessions run with a statement_timeout and a lock_timeout.
@@ -15720,6 +15753,16 @@ Each arm reads `ok|<A's count|sum after the verb>|<count|sum after commit>`, or 
 | `test_cluster_runs_after_own_writes` | the same for `cluster` |
 | `test_read_committed_sees_what_its_statement_sees` | control: at READ COMMITTED, `recluster` runs and A sees B's insert and delete, as any statement would |
 | `test_the_daemon_runs_at_read_committed` | with `default_transaction_isolation = 'repeatable read'` set by ALTER SYSTEM, the daemon's `compact_rewrite` rewrites a group that a delete changed during its 3 s hold, and logs the rewrite, not a skip. Settings are reset at the end |
+| `test_heap_vacuum_full_keeps_an_older_snapshot` | control (#2298): a REPEATABLE READ snapshot taken on another table before heap's `VACUUM FULL` still reads the 2000 rows and their hash |
+| `test_heap_cluster_keeps_an_older_snapshot` | control (#2298): the same across heap's `CLUSTER` |
+| `test_an_older_snapshot_is_refused_after_a_rewrite[vacuum]` and its `vacuum_sorted`, `cluster` and `cluster_hilbert` cases | the verb moves the table to a new storage id (premise); a new snapshot afterwards reads the heap twin's count and hash (control); the older snapshot raises 40001 with the message. On main it read `ok|0|-` |
+| `test_a_delete_after_the_snapshot_before_the_rewrite` | heap keeps a row deleted after the snapshot and before `VACUUM FULL` visible to it (control); `pgcolumnar.vacuum` copies only the 1999 rows, so the older snapshot raises 40001 instead; a new snapshot reads the heap twin's 1999 rows |
+| `test_a_delete_in_progress_during_the_rewrite` | `pgcolumnar.vacuum` waits for an uncommitted delete: lock_timeout 1 s raises 55P03 and the storage id is unchanged (premise). Once the delete commits the vacuum runs, the older snapshot raises 40001, and a new snapshot reads 1999 rows |
+| `test_a_snapshot_whose_xmin_is_the_rewriter` | the rewriting transaction already had its xid when the snapshot was taken, so the snapshot's xmin is that xid (premise); it raises 40001 |
+| `test_a_newer_snapshot_with_an_older_transaction_open` | a snapshot taken after the vacuum committed, while an older transaction holds an xid, has that xid as its xmin (premise) and reads the rows |
+| `test_every_read_path_refuses[agg]` and its `idx`, `tid`, `tidr` and `proj` cases | the older snapshot's own EXPLAIN, after the vacuum, shows the vectorized aggregate, an index scan, a TID scan, a TID range scan, or the projection scan (premise; the index and TID cases turn the custom scan off); the query then raises 40001 |
+| `test_an_older_snapshot_can_still_insert` | control: the older snapshot's INSERT, which reads nothing, is not refused |
+| `test_the_daemon_keeps_an_older_snapshot` | with the daemon on, its `compact_rewrite` of the table is logged, the storage id is unchanged, and a snapshot taken before it reads the rows it saw |
 
 ## 366. test_vacuum_retire_visibility.py: a reader during lazy VACUUM's retirement does not bring back a deleted row as NULLs
 
@@ -16041,11 +16084,11 @@ Removal proof, in both harnesses on PG 17 and 18: on main the two cost checks ar
 | `test_no_backend_was_terminated` | no backend was terminated by a signal |
 
 ## 374. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes
-The twin of `test/scan_self_visibility.sh`, with the same 41 check names (#2267, #2247 part B). A cursor's scan runs under the snapshot taken at DECLARE, and a query inside a writing statement runs under that statement's snapshot, so neither may see rows or delete marks a command at or after its snapshot's command id wrote. The sequential paths -- the table AM scan, the custom scan and the vector aggregate -- read every flushed row and mark. They now correct each group's delete mask from #2247's registry (`PgColumnarCidAdjustGroupMask`), and the vector aggregate reads a registry-affected group instead of answering from its row count and zone maps (`PgColumnarCidGroupAffected`). Every answer is compared with the same statements on a heap copy. `same` refuses two identical errors, so a statement failing on both tables compares nothing.
+The twin of `test/scan_self_visibility.sh`, with the same 50 check names (#2267, #2247 part B). A cursor's scan runs under the snapshot taken at DECLARE, and a query inside a writing statement runs under that statement's snapshot, so neither may see rows or delete marks a command at or after its snapshot's command id wrote. The sequential paths -- the table AM scan, the custom scan and the vector aggregate -- read every flushed row and mark. They now correct each group's delete mask from #2247's registry (`PgColumnarCidAdjustGroupMask`), and the vector aggregate reads a registry-affected group instead of answering from its row count and zone maps (`PgColumnarCidGroupAffected`). Every answer is compared with the same statements on a heap copy. `same` refuses two identical errors, so a statement failing on both tables compares nothing.
 
-A group that one hidden run covers whole is skipped unread (`PgColumnarCidGroupHidden`), by the reader, the vector aggregate and the projection scan's base liveness cache, which also gets the mask correction (OffgridwithJD, review of #2309: a write of more than one stripe flushes groups mid-statement, and reading every one of them on every function call made the statement quadratic).
+A group that one hidden run covers whole is skipped unread (`PgColumnarCidGroupHidden`), by the reader and the projection scan's base liveness cache, which also gets the mask correction. Neither the correction nor the skip applies in an index build, which indexes every row not dead to every transaction (round 3 of the review: the skip emptied indexes rebuilt by ALTER COLUMN ... TYPE, and the correction let a UNIQUE constraint added with the rewrite accept duplicates) (OffgridwithJD, review of #2309: a write of more than one stripe flushes groups mid-statement, and reading every one of them on every function call made the statement quadratic).
 
-Removal proof, in both harnesses on PG 17, the same counts in each: main's `src` reddens 26; without the reader's correction 20; without the vector aggregate's rerouting 2; with marks not cleared 19; with rows not hidden 2 (the group holding two commands' rows); without the liveness cache's correction 1; with the whole-group skip ignoring visibility 4.
+Removal proof, in both harnesses on PG 17, the same counts in each: main's `src` reddens 28; without the reader's correction 20; without the vector aggregate's rerouting 2; with marks not cleared 19; with rows not hidden 2; without the liveness cache's correction 1; with the whole-group test ignoring visibility 4; without the reader's skip 1 and without the liveness cache's skip 1 (the cost bounds); with the skip or the correction applied in index builds 4 and 1; with the storage ignored 2.
 
 ### Every test
 
@@ -16063,6 +16106,15 @@ Removal proof, in both harnesses on PG 17, the same counts in each: main's `src`
 | `test_scan_projection_long_write_premise_plans_the_projection` | premise: the function's range query plans `Columnar Projection: p` |
 | `test_scan_projection_function_inside_a_long_delete` | a STABLE function's query through the projection, inside a DELETE of 2500 rows (two and a half stripes), answers once, as heap. On main 506 distinct answers |
 | `test_scan_projection_function_inside_a_long_insert` | the same inside an INSERT of 2500 rows |
+| `test_scan_cursor_does_not_lose_rows_to_another_table[on]` | a cursor on one table reads what heap reads after another table's later INSERT of 2500 rows, whose row numbers overlap (custom scan on). Red when the whole-group test ignores the storage |
+| `test_scan_cursor_does_not_lose_rows_to_another_table[off]` | the same, custom scan off |
+| `test_scan_function_inside_an_update_reads_bounded_buffers[on-8]` | an UPDATE of 300 rows whose STABLE function scans the table fetches at most 8x the buffers of 300 plain scans (about 2.4x; 32x without the skips), custom scan on |
+| `test_scan_function_inside_an_update_reads_bounded_buffers[off-2]` | the same with the custom scan off: at most 2x (about 1.1x; 4.7x without the reader's skip) |
+| `test_scan_projection_function_reads_bounded_delete_marks` | an INSERT of 300 rows whose function reads a projection does at most 6x the delete_vector index scans of 300 plain projection queries (about 3.4x; 10.6x without the liveness cache's skip) |
+| `test_scan_index_after_alter_column_type` | after ALTER COLUMN ... TYPE, an index scan finds all 20000 rows. With the skip in index builds it found 0 |
+| `test_scan_index_after_set_access_method` | the same after SET ACCESS METHOD pgcolumnar from heap |
+| `test_scan_unique_index_after_alter_column_type` | after ALTER COLUMN ... TYPE, a unique index still refuses a duplicate with 23505 |
+| `test_scan_unique_constraint_added_with_a_rewrite` | ALTER COLUMN ... TYPE, ADD CONSTRAINT UNIQUE over 5000 rows with 100 distinct values refuses with 23505, as heap and main do. With the mask correction in index builds it was accepted |
 | `test_scan_cursor_before_a_rolled_back_delete_reads_every_row[on]` | control: a DELETE rolled back to a savepoint changes nothing the cursor reads (custom scan on) |
 | `test_scan_cursor_premise_plans_the_scan_node[off]` | premise: with the custom scan off, the cursor's row query plans a Seq Scan |
 | `test_scan_cursor_before_a_delete_reads_rows_as_at_declare[off]` | a cursor declared before a DELETE of 100 rows returns the count and sum heap does (3000). On main 2900 (custom scan off) |

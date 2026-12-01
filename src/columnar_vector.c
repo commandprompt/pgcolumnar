@@ -3541,9 +3541,10 @@ PgColumnarBeginAggScan(CustomScanState *node, EState *estate, int eflags)
 	 * ever opening a read state, so the check must also sit here -- otherwise an
 	 * unsupported-format table answers from bytes this build may not decode
 	 * correctly. PgColumnarStorageId reads the metapage, so its version is checked
-	 * here too.
+	 * here too. It also refuses a snapshot older than a whole-table rewrite,
+	 * which would fold the aggregate over none of the rewritten rows (#2298).
 	 */
-	PgColumnarCheckNativeFormatVersion(PgColumnarStorageId(rel),
+	PgColumnarCheckNativeFormatVersion(PgColumnarStorageIdForSnapshot(rel, estate->es_snapshot),
 									 RelationGetRelationName(rel));
 
 	if (state->joinFactAttno > 0)

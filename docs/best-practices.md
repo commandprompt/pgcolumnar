@@ -40,8 +40,10 @@ On PostgreSQL 15 to 19 with pgcolumnar preloaded, the server's own workers hold
 two slots, so four workers need 7. With an explicit worker count,
 `max_parallel_workers` does not limit the load. With `workers` omitted, the
 worker count is half of `max_parallel_workers`, so size `max_worker_processes`
-for that figure. A load that cannot get a slot fails with "could not register
-pgcolumnar parallel_copy loader" and moves no rows. The caller needs the
+for that figure. A load that cannot get a slot fails with SQLSTATE 53000 and
+moves no rows. With no slot free for the coordinator, the message is "could not
+register pgcolumnar parallel_copy coordinator". When a loader finds no slot, it
+is "could not register pgcolumnar parallel_copy loader". The caller needs the
 `pg_read_server_files` role.
 
 **Do not over-partition.** Native partitioning multiplies catalog and planning cost.

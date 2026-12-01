@@ -658,6 +658,14 @@ PgColumnarBeginReadWithStorage(Relation rel, Snapshot snapshot,
 	PgColumnarCheckNativeFormatVersion(storageId, RelationGetRelationName(rel));
 
 	/*
+	 * Refuse a snapshot older than a whole-table rewrite of this relation
+	 * (#2298): it would read none of the rewritten rows. Here rather than in
+	 * PgColumnarBeginRead, so a projection scan, which names its own storage
+	 * id, is judged by the base relation's rewrite too.
+	 */
+	PgColumnarCheckRewriteSnapshot(rel, snapshot);
+
+	/*
 	 * Resolve each column's missing value once, for stripes that predate an
 	 * ADD COLUMN and therefore carry no chunk for the column (spec 6). A table
 	 * with no added-with-default columns yields all-NULL here.
@@ -4128,7 +4136,11 @@ PgColumnarFreeLivenessCache(PgColumnarLivenessCache *cache)
  *
  * Entries live in contexts under TopTransactionContext, so an abort or commit
  * frees them without a hook; PgColumnarDiscardFetchCache() clears the descriptors
- * to match.
+ * to match. The end of a top-level statement deletes them sooner, with
+ * PgColumnarReleaseFetchCache(), because by then they are still live and
+ * nothing will use them again: clearing only the descriptors there stranded
+ * them until the transaction ended, a whole decoded column per statement once
+ * #2179 held columns past the cap.
  * ------------------------------------------------------------------------- */
 
 /*
@@ -4211,22 +4223,44 @@ typedef struct PgColumnarFetchGroup
 	 * one, baseline included: since #433 a baseline column's stream is its own
 	 * allocation rather than an interior pointer into a shared group buffer.
 	 *
-	 * overflow[c] marks a column that was decoded, did not fit, and was
-	 * released. Such a column decodes into per-fetch scratch from then on. The
-	 * mark is never cleared: the resident set has to be *stable*, because the
-	 * access pattern here is cyclic -- every fetch touches the same projected
-	 * columns in attribute order -- and evicting the least recently used column
-	 * against a cyclic pattern evicts precisely the column about to be needed,
-	 * which is a 100% miss rate, i.e. the very behaviour this removes. First
-	 * fit and then stop re-decodes only the columns that did not fit.
+	 * Columns are admitted in attribute order until the cap, and the ones that
+	 * did not fit are the ones held past it (beyondCap below). The resident
+	 * set has to be *stable*, because the access pattern here is cyclic --
+	 * every fetch touches the same projected columns in attribute order -- and
+	 * evicting the least recently used column against a cyclic pattern evicts
+	 * precisely the column about to be needed, which is a 100% miss rate, i.e.
+	 * the very behaviour this removes. So nothing is evicted inside an entry.
 	 */
 	MemoryContext *colCx;		/* [natts] */
-	bool	   *overflow;		/* [natts] */
+
+	/*
+	 * A column that does not fit is still kept while fetches stay in this
+	 * group (#2179). It used to be released after the fetch that decoded it,
+	 * so every later fetch decoded it again: an UPDATE re-fetches each old row
+	 * by number, in row order, so an UPDATE of every row in a group whose wide
+	 * column decodes past the cap decoded that whole column once per row, and
+	 * the statement went quadratic.
+	 *
+	 * beyondCap[c] marks such a column. Only one entry holds any, the one
+	 * columnarFetchHolder points at, and pgcolumnar_fetch_group_slot drops
+	 * them as soon as a fetch is for another group; the next visit decodes
+	 * them again. A fetch that decodes such a column holds all of it in memory
+	 * while it decodes, so keeping it costs no more than one fetch already
+	 * allocates, and no more than a scan of the same group holds.
+	 */
+	bool	   *beyondCap;		/* [natts] */
 	uint64		lastUsed;
 }			PgColumnarFetchGroup;
 
 static PgColumnarFetchGroup columnarFetchCache[COLUMNAR_FETCH_CACHE_ENTRIES];
 static uint64 columnarFetchClock = 0;
+
+/*
+ * The slot whose entry holds columns past the cap, or NULL (#2179). It points
+ * at a slot of the array above, never at a context, so it cannot dangle: a slot
+ * that is reset is zeroed, natts and all, and then holds nothing to release.
+ */
+static PgColumnarFetchGroup *columnarFetchHolder = NULL;
 
 /*
  * Memoized native-format-version validation for the by-row-number fetch path
@@ -4356,15 +4390,71 @@ pgcolumnar_fetch_entry_reset(PgColumnarFetchGroup *e)
 }
 
 /*
+ * pgcolumnar_fetch_release_beyond_cap
+ *		Drop the columns held past the cap, unless they are keep's (#2179).
+ *		The next fetch into their group decodes them again, and holds them
+ *		again for as long as fetches stay there. That is the
+ *		cost the cache used to pay on every fetch, now paid once per visit to
+ *		the group.
+ */
+static void
+pgcolumnar_fetch_release_beyond_cap(PgColumnarFetchGroup *keep)
+{
+	PgColumnarFetchGroup *e = columnarFetchHolder;
+	int			c;
+
+	if (e == NULL || e == keep)
+		return;
+	for (c = 0; c < e->natts; c++)
+	{
+		if (!e->beyondCap[c])
+			continue;
+		MemoryContextDelete(e->colCx[c]);
+		e->colCx[c] = NULL;
+		e->rawBuf[c] = NULL;
+		e->beyondCap[c] = false;
+	}
+}
+
+/*
  * PgColumnarDiscardFetchCache
- *		Forget every cached group. The contexts hang off TopTransactionContext
- *		and are already gone by the time this runs at transaction end, so this
- *		only clears the descriptors that pointed at them.
+ *		Forget every cached group, at transaction end only. The contexts hang
+ *		off TopTransactionContext and fall with it, so this only clears the
+ *		descriptors that pointed at them. Anywhere else the contexts are live,
+ *		and clearing their descriptors strands them until the transaction ends:
+ *		use PgColumnarReleaseFetchCache there.
  */
 void
 PgColumnarDiscardFetchCache(void)
 {
 	memset(columnarFetchCache, 0, sizeof(columnarFetchCache));
+	columnarFetchHolder = NULL;
+	columnarFetchClock = 0;
+	columnarFetchFmtOk = false;
+}
+
+/*
+ * PgColumnarReleaseFetchCache
+ *		Delete every cached group's memory and forget it, while the
+ *		transaction is still live: at the end of a top-level statement.
+ *
+ *		Not at the end of a nested one. A function called per row runs its
+ *		queries through SPI, each ending inside the outer statement. Deleting
+ *		there would cost the outer statement its cache once per row, and
+ *		nothing needs it: every value a fetch hands back is copied into the
+ *		caller's context (PgColumnarDecodeValue), and a deferred slot holds a
+ *		row number, not a pointer into a column. A nested statement leaves the
+ *		cache to the outer one, whose entries are keyed by command id, so
+ *		anything filled under another command is reset on its next fetch.
+ */
+void
+PgColumnarReleaseFetchCache(void)
+{
+	int			i;
+
+	for (i = 0; i < COLUMNAR_FETCH_CACHE_ENTRIES; i++)
+		pgcolumnar_fetch_entry_reset(&columnarFetchCache[i]);
+	columnarFetchHolder = NULL;
 	columnarFetchClock = 0;
 	columnarFetchFmtOk = false;
 }
@@ -4900,8 +4990,20 @@ pgcolumnar_fetch_group_slot(uint64 storageId, uint64 groupNumber, bool *hit)
 		{
 			e->lastUsed = ++columnarFetchClock;
 			*hit = true;
-			return e;
+			victim = e;
+			break;
 		}
+	}
+
+	/*
+	 * Whatever this fetch is for, another group's columns past the cap go now
+	 * (#2179). Every fetch passes here before it decodes anything, so the two
+	 * are never in memory at once.
+	 */
+	if (*hit)
+	{
+		pgcolumnar_fetch_release_beyond_cap(victim);
+		return victim;
 	}
 
 	if (victim == NULL)
@@ -4925,6 +5027,7 @@ pgcolumnar_fetch_group_slot(uint64 storageId, uint64 groupNumber, bool *hit)
 	victim->groupNumber = groupNumber;
 	victim->cid = cid;
 	victim->lastUsed = ++columnarFetchClock;
+	pgcolumnar_fetch_release_beyond_cap(victim);
 	return victim;
 }
 
@@ -5121,7 +5224,8 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 rowNumber,
 				   Datum *values, bool *nulls, bool allColumns,
 				   Bitmapset *needed, bool wantValues)
 {
-	uint64		storageId = PgColumnarStorageId(rel);
+	/* refuses a snapshot older than a whole-table rewrite (#2298) */
+	uint64		storageId = PgColumnarStorageIdForSnapshot(rel, snapshot);
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	int			natts = tupdesc->natts;
 	MemoryContext target = CurrentMemoryContext;
@@ -5342,7 +5446,7 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 rowNumber,
 		entry->rankPrefix = palloc0(sizeof(uint32 *) * natts);
 		entry->valOffset = palloc0(sizeof(uint32 *) * natts);
 		entry->colCx = palloc0(sizeof(MemoryContext) * natts);
-		entry->overflow = palloc0(sizeof(bool) * natts);
+		entry->beyondCap = palloc0(sizeof(bool) * natts);
 		MemoryContextSwitchTo(tmp);
 
 		/*
@@ -5522,12 +5626,16 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 rowNumber,
 												   c + 1);
 			char	   *vstream;
 
-			if (entry->overflow[c])
-				decCx = tmp;	/* known not to fit: decode per fetch */
-			else
-				decCx = AllocSetContextCreate(entry->cx,
-											  "columnar fetch column",
-											  ALLOCSET_DEFAULT_SIZES);
+			/*
+			 * Even a column known not to fit gets a context of its own on the
+			 * entry (#2179): it is held while fetches stay in this group, and
+			 * released by pgcolumnar_fetch_release_beyond_cap when one leaves.
+			 * It used to decode into tmp and die with the fetch, so every row
+			 * of the group paid for the whole column again.
+			 */
+			decCx = AllocSetContextCreate(entry->cx,
+										  "columnar fetch column",
+										  ALLOCSET_DEFAULT_SIZES);
 
 			/*
 			 * The value stream lives with the column when it IS the column's
@@ -5599,19 +5707,16 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 rowNumber,
 				MemoryContextSwitchTo(idxOld);
 			}
 
-			if (decCx != tmp)
-			{
-				entry->rawBuf[c] = rawBuf;
-				entry->rawBufLen[c] = rawBufLen;
-				/*
-				 * Baseline columns get a context too, now that their stream is
-				 * their own allocation rather than an interior pointer into a
-				 * shared group buffer. That makes every resident column
-				 * releasable, which is what lets the cap be enforced per column
-				 * with no whole-entry fallback (#433).
-				 */
-				entry->colCx[c] = decCx;
-			}
+			entry->rawBuf[c] = rawBuf;
+			entry->rawBufLen[c] = rawBufLen;
+			/*
+			 * Baseline columns get a context too, now that their stream is
+			 * their own allocation rather than an interior pointer into a
+			 * shared group buffer. That makes every resident column
+			 * releasable, which is what lets the cap be enforced per column
+			 * with no whole-entry fallback (#433).
+			 */
+			entry->colCx[c] = decCx;
 			justDecoded = true;
 		}
 
@@ -5633,31 +5738,36 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 rowNumber,
 		nulls[c] = false;
 
 		/*
-		 * Release this column if it is the one that took the entry over the cap
-		 * (issue #359). Measuring the context is what makes the cap mean decoded
+		 * Mark this column if it is the one that took the entry over the cap
+		 * (issue #359), so it is released when fetches leave the group (#2179)
+		 * rather than at once. Measuring the context is what makes the cap mean decoded
 		 * bytes rather than stored bytes; a column of wide text decodes to many
 		 * times its size on disk, and sizing from disk would overshoot worst on
 		 * exactly the tables this helps most.
 		 *
-		 * Releasing here rather than dropping the whole entry is what makes
+		 * Releasing a column rather than dropping the whole entry is what makes
 		 * going over the cap cost proportionally: the columns admitted before
 		 * this one stay resident and are decoded once, and only the remainder is
-		 * decoded per fetch. groupBuffer stays either way, so no fetch re-reads
-		 * the group from disk.
+		 * decoded again, once per visit to the group rather than once per fetch
+		 * (#2179).
 		 *
-		 * It is safe because nothing handed back points into the column: the
+		 * Releasing is safe because nothing handed back points into the column: the
 		 * value returned was copied into the caller's context by the
 		 * PgColumnarDecodeValue call immediately above, and the position indexes
 		 * live in entry->cx rather than in the column's own context.
 		 */
-		if (justDecoded && entry->colCx[c] != NULL &&
+		if (justDecoded &&
 			MemoryContextMemAllocated(entry->cx, true) >
 			COLUMNAR_FETCH_CACHE_MAX_BYTES)
 		{
-			MemoryContextDelete(entry->colCx[c]);
-			entry->colCx[c] = NULL;
-			entry->rawBuf[c] = NULL;
-			entry->overflow[c] = true;
+			/*
+			 * Over the cap, the column is marked, and held rather than deleted
+			 * (#2179). pgcolumnar_fetch_group_slot releases
+			 * it when a fetch is for another group, so no other entry holds one
+			 * alongside it.
+			 */
+			entry->beyondCap[c] = true;
+			columnarFetchHolder = entry;
 		}
 	}
 	}

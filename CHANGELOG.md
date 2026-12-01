@@ -710,6 +710,23 @@ true until the next version shipped.
   table the same statement writes, already answered as heap does. The limitation is
   removed from docs/limitations.md. `test/scan_self_visibility.sh` and
   `test_scan_self_visibility.py`.
+- An `UPDATE` of every row of a table with wide rows is no longer quadratic
+  (#2179). An `UPDATE` fetches each old row by its row number. The fetch cache
+  keeps at most 32 MB of decoded columns, and a column that did not fit was
+  released after each fetch, so the next row decoded it again. A column that
+  decodes past 32 MB in one row group was therefore decoded once per row: on
+  PostgreSQL 18, 5,000 rows of 8 KB took 225 seconds and 40,000 did not finish
+  in ten minutes. The cache now keeps such a column while fetches stay in its
+  row group, and releases it when a fetch goes to another row group, so only
+  one row group holds one at a time. The 40,000-row `UPDATE` takes 2.3 seconds.
+  An index scan whose rows alternate between row groups still decodes the
+  column again on each return to its group. The cache's memory is freed when
+  the top-level statement ends. Before, the end of a statement only forgot
+  the cache's entries, so each statement left a whole decoded column
+  allocated until the transaction ended. A function that ran a query left one
+  per call. docs/administration.md and
+  docs/limitations.md. `test/native_fetch_bigcap.sh` and
+  `test_native_fetch_bigcap.py`.
 
 - Foreign-key checks on a pgcolumnar referencing table no longer read the whole
   row-group catalog for every row (#2168). Since #2131, `RI_FKey_check` gets a real
@@ -802,6 +819,35 @@ true until the next version shipped.
   object-storage `read_parquet` example, on a local file.
   The check for a postgresql.conf line in a `sql` block now also matches a
   setting name with a digit. Reported by @OffgridwithJD.
+- A snapshot older than `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` or
+  `cluster_hilbert` no longer reads the rewritten table as empty (#2298). These
+  verbs copy the live rows into a new relfilenode, in row groups the rewriting
+  transaction owns, and drop the old storage at commit. A `REPEATABLE READ`
+  transaction that had not touched the table found the new relfilenode and none
+  of its groups, and counted 0 rows with no error, where heap's `VACUUM FULL`
+  keeps its rows. A row group has one xmin, so a rewrite cannot keep each row's
+  xmin and xmax. The rewrite now stamps its transaction into the new metapage,
+  and a read whose snapshot cannot see that transaction fails with 40001. Every
+  read path checks it: scans, the vectorized aggregates, index and TID fetches,
+  TID range scans and projection scans. The maintenance daemon runs none of these
+  verbs, and its online verbs keep the storage. docs/limitations.md and
+  docs/sql-reference.md. `test/rewrite_snapshot.sh` and
+  `test_rewrite_snapshot.py`.
+
+- docs/best-practices.md and docs/limitations.md now quote both refusals a
+  `parallel_copy` load gets when it cannot get a worker slot (#2204). With no
+  slot free at all, the coordinator fails to register and the message names the
+  coordinator; they quoted only the loader's message. Both pages now give the
+  SQLSTATE, 53000. `test/parallel_copy.sh` and its twin check that a four-worker
+  load at `max_worker_processes = 2` is refused with 53000 and the coordinator
+  message, and their slot checks match SQLSTATE 53000 as well as the text.
+  Selftest part 650 now runs `test/native_cluster.sh`'s `run_doc` on three
+  numbered blocks and fails only the last, so a loop that stops after its first
+  block is caught there too. The docs_style check for a postgresql.conf line in
+  a `sql` block now reads an indented fence and a fence written ```` ```SQL ````
+  (#2191). It used to read only a lower-case fence in column one. A line in an
+  indented fence is read with the fence's indent taken off. Reported by
+  @OffgridwithJD.
 - A statement no longer reads, through an index, the rows it wrote itself
   (#2247). A self-join `UPDATE` through index scans computed each row from
   another row's new value instead of its old one, a self-join `DELETE` deleted

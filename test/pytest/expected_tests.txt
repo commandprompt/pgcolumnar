@@ -395,7 +395,9 @@
 # guard_tests 897 -> 901 after the merge of main 455e9e38 (#2195's two guards, and #2093's four), by collection
 # over NO_CLUSTER: 901 tests collected.
 # guard_tests restated after the merge of origin/main 343a1c7c: 910 + 4 (#2093) = 914.
-guard_tests 914
+# guard_tests 914 -> 915 for #2191's test_the_conf_guard_reads_indented_and_upper_case_sql_fences in
+# test_docs_style.py, by collection over NO_CLUSTER on #2159's head b47d956b: 915 tests collected.
+guard_tests 915
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -2938,9 +2940,27 @@ guard_tests 914
 # test_fk_self_liveness.py, its premise (the 3500-row INSERT spans 4 row groups) and the check (23505, nothing
 # added, with an FK on the same table filling the SnapshotSelf memo first), by collection over the cluster
 # files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7054 -> 7095 for #2267's 41 tests in the new test_scan_self_visibility.py: cursors declared before
-# or between writes, a STABLE function's query inside a writing statement (serially, in parallel, and through a
-# projection inside writes of more than one stripe), #2064's writable CTE read by a scalar subquery, and a group
-# holding two commands' rows, each against heap with the custom scan on and off; plus regression arms, by
-# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7095
+# cluster_tests 7054 -> 7059 for #2179: five tests in test_native_fetch_bigcap.py (a column wider than the fetch
+# cache's cap held while fetches stay in its group, a group left and revisited, one group holding such columns at a
+# time, an UPDATE of every row over groups wider than the cap with its heap comparison, and a fetch into a new group
+# dropping every column held past the cap). By collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+# cluster_tests 7059 -> 7063 for the #2179 review: four tests in test_native_fetch_bigcap.py (the fetch cache's
+# memory ends with its top-level statement, a DO block releases its fetches, a function that fetches per row strands
+# nothing and leaves the outer values intact, and a query per row leaves the outer statement's cache). By collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7063 -> 7065 for #2204's two tests in test_parallel_copy.py (the slot refusal pages quote
+# both messages; four workers are refused for the coordinator at max_worker_processes = 2), by collection
+# over the cluster files (the complement of NO_CLUSTER) on #2159's head b47d956b: 6881 tests collected.
+# cluster_tests 7065 -> 7082 for #2298 in test_rewrite_snapshot.py: a snapshot older than a whole-table rewrite,
+# in another session. The two heap controls, one test per verb for vacuum, vacuum_sorted, cluster and
+# cluster_hilbert (4), the delete before the rewrite, the delete in progress, the rewriter's xmin, a newer snapshot
+# with an older transaction open, one test per read path (agg, idx, tid, tidr, proj: 5), the older snapshot's
+# INSERT, and the daemon arm: 17, by collection of that file (18 -> 35).
+# cluster_tests 7082 -> 7132 for #2267's 50 tests in the new test_scan_self_visibility.py: cursors declared before
+# or between writes, a STABLE function's query inside a writing statement (serially, in parallel, through a
+# projection inside writes of more than one stripe), #2064's writable CTE read by a scalar subquery, a group holding
+# two commands' rows, another table's later write, indexes rebuilt inside a rewriting command, and three
+# deterministic cost bounds, each against heap where it applies, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7132

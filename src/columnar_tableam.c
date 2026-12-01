@@ -956,7 +956,8 @@ pgcolumnar_scan_set_tidrange(TableScanDesc sscan, ItemPointer mintid,
 		pfree(scan->rangeGroups);
 	scan->numRangeGroups = 0;
 	groups = (lo <= hi) ?
-		PgColumnarReadRowGroupList(PgColumnarStorageId(sscan->rs_rd),
+		PgColumnarReadRowGroupList(PgColumnarStorageIdForSnapshot(sscan->rs_rd,
+																   sscan->rs_snapshot),
 								   sscan->rs_snapshot) : NIL;
 	scan->rangeGroups = (uint64 *) palloc(sizeof(uint64) *
 										  Max(list_length(groups), 1));
@@ -3419,12 +3420,16 @@ pgcolumnar_executor_end(QueryDesc *queryDesc)
 	PgColumnarFlushDeleteVectorsOfSubXact(GetCurrentSubTransactionId());
 
 	/*
-	 * The fetch cache is scoped to a statement, so release it here rather than
-	 * waiting for transaction end. Without this a statement that filled every
-	 * slot pins them for the rest of the transaction, and a session sitting idle
-	 * in transaction after one UPDATE holds them indefinitely.
+	 * The fetch cache is scoped to a top-level statement, so delete its memory
+	 * when one ends rather than waiting for transaction end. Clearing only its
+	 * descriptors here, as this did before, left the contexts allocated and
+	 * unreachable until the transaction ended: once #2179 held a column past
+	 * the cap, that was the whole decoded column per statement, and per call
+	 * of a function that ran a query. A nested statement (SPI) leaves the
+	 * cache to the statement around it; see PgColumnarReleaseFetchCache.
 	 */
-	PgColumnarDiscardFetchCache();
+	if (pgcolumnar_exec_depth == 0)
+		PgColumnarReleaseFetchCache();
 	/* same statement scope for the group-list memo; its contexts are live */
 	PgColumnarGroupMemoReset(true);
 }
@@ -4400,8 +4405,15 @@ pgcolumnar_process_utility_counted(PlannedStmt *pstmt, const char *queryString,
 	}
 	PG_END_TRY();
 
+	/*
+	 * A top-level utility statement ended. Fetches its queries made, such as
+	 * a DO block's, ended one level down and left the fetch cache to it.
+	 */
 	if (pgcolumnar_exec_depth == 0)
+	{
 		PgColumnarObjStoreStatementEnd();
+		PgColumnarReleaseFetchCache();
+	}
 }
 
 /*
