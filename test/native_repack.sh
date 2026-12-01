@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# REPACK on a columnar table (issue #399). PostgreSQL 19 and later only.
+# REPACK on a columnar table (issues #399, #2103). PostgreSQL 19 and later only.
 #
 # REPACK replaces CLUSTER and VACUUM FULL in 19. It is not a new table-AM
 # callback: it reuses the CLUSTER machinery, which dispatches a rewrite through
@@ -8,25 +8,23 @@
 # dispatch that REPACK "should work" on a columnar table, because pgColumnar
 # registers that callback.
 #
-# It does not work. The callback is registered and is a stub that raises, so the
-# reasoning was true of the symbol and false of the behaviour. That is the gap a
-# suite closes and a grep does not, and it is why this file exists.
-#
-# What is asserted here is therefore the ACTUAL behaviour, not the hoped-for one:
-# every spelling of the command errors, it errors naming the command the user
-# typed, the table is unharmed afterwards, and the supported alternative works.
-# If someone later implements relation_copy_for_cluster, these checks fail and
-# should be rewritten to assert success. That is the intended signal.
+# Until #2103 it did not: the callback was a stub that raised, so the reasoning was
+# true of the symbol and false of the behaviour. This suite pinned that refusal, and
+# said these checks should be rewritten to assert success once the callback was
+# implemented. #2103 implemented it, so they now assert what REPACK does: it rewrites
+# the table into new storage, drops the deleted rows, keeps every live row, the
+# options and the access method, and REPACK ... USING INDEX stores the rows in the
+# index's order. test/vacuum_full.sh covers CLUSTER and VACUUM FULL in depth.
 #
 # The heap control is not decoration. Without it, "REPACK fails here" cannot be
 # told apart from "REPACK does not work on this build at all".
 #
-# REPACK (CONCURRENTLY) needs two fixtures for the same reason, and the first
-# version of this suite got it wrong. Without an identity index both access
-# methods are refused before the AM is reached, so asserting that failure alone
-# passes for a reason that has nothing to do with us, and would keep passing if
-# our behaviour changed. With a primary key and wal_level=logical, heap succeeds
-# and columnar raises our error, so the concurrent form IS a columnar behaviour.
+# REPACK (CONCURRENTLY) needs two fixtures, and the first version of this suite
+# got it wrong. Without an identity index both access methods are refused before
+# the AM is reached, so asserting that failure alone passes for a reason that has
+# nothing to do with us. With a primary key and wal_level=logical, heap succeeds
+# and a columnar table is refused: by core's heap-only check from 19beta4, which is
+# what 19 ships, and by our callback before that.
 #
 # Usage:  test/native_repack.sh [PG_CONFIG]
 # Written fresh for pgColumnar.
@@ -69,6 +67,7 @@ psql_run "CREATE TABLE rp (id int, v text) USING pgcolumnar;
 	INSERT INTO rp SELECT g, 'x'||g FROM generate_series(1,$ROWS) g;
 	DELETE FROM rp WHERE id % 3 = 0;
 	CREATE INDEX rp_id ON rp (id);
+	CREATE INDEX rp_v ON rp (v);
 	CREATE TABLE rp_heap (id int, v text);
 	INSERT INTO rp_heap SELECT g, 'x'||g FROM generate_series(1,$ROWS) g;
 	CREATE INDEX rp_heap_id ON rp_heap (id);"
@@ -79,26 +78,36 @@ opts_before=$(q "SELECT stripe_row_limit || '/' || compression FROM pgcolumnar.o
 	JOIN pg_class c ON c.oid = o.regclass WHERE c.relname = 'rp'")
 
 dead_sql="SELECT coalesce(sum(deleted_count), 0) FROM pgcolumnar.delete_vector WHERE storage_id = pgcolumnar.get_storage_id('rp')"
-check "premise: the table holds deleted rows for the alternative to reclaim" \
+check "premise: the table holds deleted rows for REPACK to reclaim" \
 	"$(q "$dead_sql")" "$(( ROWS / 3 ))"
 
 err_of() { psql_run "$1" 2>&1 | grep -oE 'ERROR:.*' | head -1; }
+sid_of() { q "SELECT pgcolumnar.get_storage_id('rp')"; }
+HASH="SELECT md5(string_agg(id::text||':'||v, ',' ORDER BY id)) FROM rp"
+INV_V="SELECT count(*) FROM (SELECT v, lag(v) OVER (ORDER BY ctid) AS p FROM rp) s WHERE p > v"
 
-# ---- every spelling errors, and the message names the command ----------------
+# ---- REPACK rewrites the table (#2103) ---------------------------------------
+check "premise: the rows are not stored in v order before REPACK USING INDEX" \
+	"$([ "$(q "$INV_V")" -gt 0 ] && echo unordered || echo "ordered:$(q "$INV_V")")" "unordered"
+sid0="$(sid_of)"
 e="$(err_of 'REPACK rp;')"
-check "REPACK on a columnar table errors (#399)" \
-	"$(case "$e" in *ERROR*) echo yes ;; *) echo "no (succeeded)" ;; esac)" "yes"
-check "and the error names REPACK, which is what the user typed (#399)" \
-	"$(case "$e" in *REPACK*) echo yes ;; *) echo "no ($e)" ;; esac)" "yes"
-
-check "REPACK ... USING INDEX errors the same way" \
-	"$(case "$(err_of 'REPACK rp USING INDEX rp_id;')" in *"not supported"*) echo yes ;; *) echo no ;; esac)" "yes"
-check "REPACK (VERBOSE) errors the same way" \
-	"$(case "$(err_of 'REPACK (VERBOSE) rp;')" in *"not supported"*) echo yes ;; *) echo no ;; esac)" "yes"
-check "CLUSTER errors the same way" \
-	"$(case "$(err_of 'CLUSTER rp USING rp_id;')" in *"not supported"*) echo yes ;; *) echo no ;; esac)" "yes"
-check "VACUUM FULL errors the same way" \
-	"$(case "$(err_of 'VACUUM FULL rp;')" in *"not supported"*) echo yes ;; *) echo no ;; esac)" "yes"
+check "REPACK on a columnar table rewrites it into new storage, keeps every live row and drops the deleted ones (#2103)" \
+	"${e:-ok}|$([ "$(sid_of)" != "$sid0" ] && echo new || echo "same:$sid0")|$(q "$dead_sql")|$(q 'SELECT count(*) FROM rp')|$(q "$HASH")" \
+	"ok|new|0|$live|$hash_before"
+check "and keeps the table's storage options and access method" \
+	"$(q "SELECT stripe_row_limit || '/' || compression FROM pgcolumnar.options o
+	      JOIN pg_class c ON c.oid = o.regclass WHERE c.relname = 'rp'")|$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('rp')")|$(q "SELECT amname FROM pg_am a JOIN pg_class c ON c.relam = a.oid WHERE c.relname = 'rp'")" \
+	"$opts_before|$(( (live + 4999) / 5000 ))|pgcolumnar"
+e="$(err_of 'REPACK rp USING INDEX rp_v;')"
+check "REPACK ... USING INDEX stores the rows in the index's order (#2103)" \
+	"${e:-ok}|$(q "$INV_V")|$(q "$HASH")" "ok|0|$hash_before"
+sid0="$(sid_of)"
+e="$(err_of 'REPACK (VERBOSE) rp;')"
+check "REPACK (VERBOSE) rewrites it too" \
+	"${e:-ok}|$([ "$(sid_of)" != "$sid0" ] && echo new || echo "same:$sid0")|$(q "$HASH")" "ok|new|$hash_before"
+e1="$(err_of 'CLUSTER rp USING rp_id;')"; e2="$(err_of 'VACUUM FULL rp;')"
+check "CLUSTER and VACUUM FULL, the spellings REPACK replaces, rewrite it too" \
+	"${e1:-ok}|${e2:-ok}|$(q "$HASH")" "ok|ok|$hash_before"
 
 # ---- REPACK (CONCURRENTLY), which needs two fixtures to mean anything ---------
 # "REPACK CONCURRENTLY" without parentheses is not syntax; it is an option.
@@ -144,7 +153,7 @@ check "control: with an identity index, REPACK (CONCURRENTLY) succeeds on heap" 
 c_pk="$(psql_run 'REPACK (CONCURRENTLY) rp_pk;' 2>&1 | grep -oE '(ERROR|DETAIL):.*' | tr '\n' ' ')"
 check "and on a columnar table it is refused: by core's heap-only check from 19beta4, else by ours" \
 	"$(case "$c_pk" in
-		*"not supported yet"*)                                   echo yes ;;
+		*"REPACK (CONCURRENTLY) is not supported"*)              echo yes ;;
 		*'only supported for the "heap" access method'*)         echo yes ;;
 		*)                                                       echo "no (${c_pk:-succeeded})" ;;
 	esac)" "yes"
@@ -158,28 +167,5 @@ check "the columnar table is undamaged after the refused concurrent repack: cont
 # ---- the control: the same command works on heap -----------------------------
 check "control: REPACK works on a heap table on this build" \
 	"$(psql_run 'REPACK rp_heap;' 2>&1 | grep -c ERROR || true)" "0"
-
-# ---- a failed rewrite must leave the table untouched -------------------------
-check "the columnar table is unharmed: row count" "$(q 'SELECT count(*) FROM rp')" "$live"
-check "the columnar table is unharmed: content hash" \
-	"$(q "SELECT md5(string_agg(id::text||':'||v, ',' ORDER BY id)) FROM rp")" "$hash_before"
-check "the columnar table is unharmed: storage options" \
-	"$(q "SELECT stripe_row_limit || '/' || compression FROM pgcolumnar.options o
-	      JOIN pg_class c ON c.oid = o.regclass WHERE c.relname = 'rp'")" "$opts_before"
-check "the columnar table is unharmed: access method" \
-	"$(q "SELECT amname FROM pg_am a JOIN pg_class c ON c.relam = a.oid WHERE c.relname = 'rp'")" \
-	"pgcolumnar"
-
-# ---- and the supported route does work ---------------------------------------
-# "Works" is that it reclaims, not only that it returns (#1341): with vacuum()
-# returning before it rewrote anything, every arm here stayed green. The rows the
-# fixture deleted are in storage when it is made (asserted there, before any REPACK
-# can touch the table), and gone after.
-check "pgcolumnar.vacuum is the supported alternative and succeeds" \
-	"$(psql_run "SELECT pgcolumnar.vacuum('rp');" 2>&1 | grep -c ERROR || true)" "0"
-check "and it reclaimed the deleted rows" "$(q "$dead_sql")" "0"
-check "and it kept every live row" "$(q 'SELECT count(*) FROM rp')" "$live"
-check "and the content is still identical" \
-	"$(q "SELECT md5(string_agg(id::text||':'||v, ',' ORDER BY id)) FROM rp")" "$hash_before"
 
 pgc_summary

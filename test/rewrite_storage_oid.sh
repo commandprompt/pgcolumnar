@@ -215,10 +215,10 @@ check "and a rewrite through the parent still repoints every partition's storage
 #             changed is there: the new column, filled for every row, the new
 #             type, the access method after the round trip.
 #
-# Four forms are REFUSED today and rewrite nothing: SET UNLOGGED (and so SET
-# UNLOGGED then SET LOGGED), VACUUM FULL and CLUSTER. Their arms accept exactly
-# two outcomes per statement: the exact refusal (0A000 and its message), or
-# success. Both read "refused or ok"; anything else, a crash or another error,
+# Two forms are REFUSED today and rewrite nothing: SET UNLOGGED, and so SET
+# UNLOGGED then SET LOGGED. Their arms accept exactly two outcomes per statement:
+# the exact refusal (0A000 and its message), or success. VACUUM FULL and CLUSTER
+# were refused the same way until #2103, and now must rewrite like the others. Both read "refused or ok"; anything else, a crash or another error,
 # reads as itself. Either way the rest of the value must hold, so the day a form
 # is allowed, the arm says the rewrite it then does keeps every row and value.
 #
@@ -257,11 +257,6 @@ outcome() {
 }
 
 UNLOGGED_REFUSAL="0A000 unlogged columnar tables are not supported"
-if [ "$PGC_MAJOR" -ge 19 ]; then
-	CLUSTER_REFUSAL="0A000 columnar: REPACK, CLUSTER and VACUUM FULL are not supported yet"
-else
-	CLUSTER_REFUSAL="0A000 columnar: CLUSTER and VACUUM FULL are not supported yet"
-fi
 
 DIGEST="md5(string_agg(id || ':' || coalesce(note, '∅'), ',' ORDER BY id))"
 
@@ -286,6 +281,7 @@ form_rewrites() {
 	local name="$1" t="$2" rows="$3" want="$4" xsql="$5" xwant="$6" st o outs="" before sid
 	shift 6
 	form_setup "$t" "$rows"
+	[ "$t" = rf_cluster ] && q "CREATE INDEX rf_cluster_i ON rf_cluster (id);" >/dev/null
 	before="$(crashes)"; sid="$(q "SELECT pgcolumnar.get_storage_id('$t');")"
 	for st in "$@"; do
 		o="$(outcome "$st")"; echo "-- $t: $st -> $o"
@@ -306,7 +302,6 @@ form_refused() {
 	local name="$1" t="$2" rows="$3" refusal="$4" st o outs="" before
 	shift 4
 	form_setup "$t" "$rows"
-	[ "$t" = rf_cluster ] && q "CREATE INDEX rf_cluster_i ON rf_cluster (id);" >/dev/null
 	before="$(crashes)"
 	for st in "$@"; do
 		o="$(outcome "$st")"; echo "-- $t: $st -> $o"
@@ -340,10 +335,12 @@ form_refused "SET UNLOGGED keeps the storage row on the live table and every row
 	rf_unlog 700 "$UNLOGGED_REFUSAL" "ALTER TABLE rf_unlog SET UNLOGGED"
 form_refused "SET UNLOGGED then SET LOGGED keeps the storage row on the live table and every row" \
 	rf_relog 700 "$UNLOGGED_REFUSAL" "ALTER TABLE rf_relog SET UNLOGGED" "ALTER TABLE rf_relog SET LOGGED"
-form_refused "VACUUM FULL keeps the storage row on the live table and every row" \
-	rf_vacfull 700 "$CLUSTER_REFUSAL" "VACUUM FULL rf_vacfull"
-form_refused "CLUSTER USING an index keeps the storage row on the live table and every row" \
-	rf_cluster 700 "$CLUSTER_REFUSAL" "CLUSTER rf_cluster USING rf_cluster_i"
+# VACUUM FULL and CLUSTER were refused until #2103. They now rewrite through a
+# transient, as the forms above do, and must leave the storage row on the table.
+form_rewrites "VACUUM FULL keeps the storage row on the live table and every row" \
+	rf_vacfull 700 701 "" "" "VACUUM FULL rf_vacfull"
+form_rewrites "CLUSTER USING an index keeps the storage row on the live table and every row" \
+	rf_cluster 700 701 "" "" "CLUSTER rf_cluster USING rf_cluster_i"
 # TRUNCATE gives the table a new storage id and no storage row until the next
 # write, so this arm reads the row that write creates: one row, on the table,
 # and the digest of that row alone (a generator of 0 rows plus the extra row).

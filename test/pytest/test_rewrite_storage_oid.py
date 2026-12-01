@@ -275,10 +275,10 @@ def test_the_repair_gate_leaves_untouched_partitions_alone(pgc_conn, pgc_cluster
 #             it changed is there: the new column, filled for every row, the
 #             new type, the access method after the round trip.
 #
-# Four forms are REFUSED today and rewrite nothing: SET UNLOGGED (and so SET
-# UNLOGGED then SET LOGGED), VACUUM FULL and CLUSTER. Their cases accept exactly
-# two outcomes per statement: the exact refusal (0A000 and its message), or
-# success. Both read "refused or ok"; anything else, a crash or another error,
+# Two forms are REFUSED today and rewrite nothing: SET UNLOGGED, and so SET
+# UNLOGGED then SET LOGGED. Their cases accept exactly two outcomes per statement:
+# the exact refusal (0A000 and its message), or success. VACUUM FULL and CLUSTER
+# were refused the same way until #2103, and now must rewrite like the others. Both read "refused or ok"; anything else, a crash or another error,
 # reads as itself. Either way the rest of the value must hold, so the day a form
 # is allowed, the case says the rewrite it then does keeps every row and value.
 #
@@ -293,7 +293,7 @@ FORM_ROWS = 650
 DIGEST = "md5(string_agg(id || ':' || coalesce(note, '∅'), ',' ORDER BY id))"
 UNLOGGED_REFUSAL = "0A000 unlogged columnar tables are not supported"
 # (name, table, the count after the extra row, statements, extra reading or None).
-# A statement is (sql, the refusal it may give: None, "unlogged" or "cluster").
+# A statement is (sql, the refusal it may give: None or "unlogged").
 # A form with any refusal is one refused today. The counts are literals
 # (FORM_ROWS + 1 = 651, or 1 after TRUNCATE) so compare_to_bash.py can read the
 # names out of this table.
@@ -319,9 +319,9 @@ FORMS = [
      "pf_relog", 651, [("ALTER TABLE pf_relog SET UNLOGGED", "unlogged"),
                        ("ALTER TABLE pf_relog SET LOGGED", "unlogged")], None),
     ("VACUUM FULL keeps the storage row on the live table and every row",
-     "pf_vacfull", 651, [("VACUUM FULL pf_vacfull", "cluster")], None),
+     "pf_vacfull", 651, [("VACUUM FULL pf_vacfull", None)], None),
     ("CLUSTER USING an index keeps the storage row on the live table and every row",
-     "pf_cluster", 651, [("CLUSTER pf_cluster USING pf_cluster_i", "cluster")], None),
+     "pf_cluster", 651, [("CLUSTER pf_cluster USING pf_cluster_i", None)], None),
     # TRUNCATE gives the table a new storage id and no storage row until the
     # next write, so this case reads the row that write creates: one row, and
     # the digest of that row alone (a generator of 0 rows plus the extra row).
@@ -424,8 +424,6 @@ def form_readings(pgc_cluster):
             major = c.execute("SELECT current_setting('server_version_num')::int / 10000").fetchone()[0]
         refusals = {
             "unlogged": UNLOGGED_REFUSAL,
-            "cluster": "0A000 columnar: REPACK, CLUSTER and VACUUM FULL are not supported yet"
-            if major >= 19 else "0A000 columnar: CLUSTER and VACUUM FULL are not supported yet",
         }
         r = {}
         for _name, table, want, statements, extra in FORMS:

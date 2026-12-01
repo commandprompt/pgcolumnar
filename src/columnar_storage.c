@@ -228,7 +228,7 @@ PgColumnarStorageIdForSnapshot(Relation rel, Snapshot snapshot)
 			(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 			 errmsg("could not read table \"%s\": it was rewritten after this transaction's snapshot",
 					RelationGetRelationName(rel)),
-			 errdetail("pgcolumnar.vacuum, vacuum_sorted, cluster and cluster_hilbert write the table into new storage, and this snapshot cannot see the rows in it."),
+			 errdetail("VACUUM FULL, CLUSTER and REPACK, like pgcolumnar.vacuum, vacuum_sorted, cluster and cluster_hilbert, write the table into new storage, and this snapshot cannot see the rows in it."),
 			 errhint("Retry the transaction.")));
 	return meta.storageId;		/* keep the compiler quiet */
 }
