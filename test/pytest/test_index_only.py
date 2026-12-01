@@ -1283,8 +1283,8 @@ def test_2170_premise_group_1_set_group_2_not_yet_set_before_hold(io, expect):
 
 
 def test_2170_premise_group_2_spans_68_whole_blocks(io, expect):
-    expect.num(io["keep span"], 68,
-               "#2170 premise: delete between vacuum's two steps: group 2 spans 68 whole blocks")
+    expect.text(io["keep span"], "68",
+                "#2170 premise: delete between vacuum's two steps: group 2 spans 68 whole blocks")
 
 
 def test_2170_premise_vacuum_paused_before_its_set(io, expect):
