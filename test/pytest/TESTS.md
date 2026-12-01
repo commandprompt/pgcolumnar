@@ -16111,7 +16111,7 @@ Red on main's pages, in both harnesses on PG 18: the three run checks, with the 
 
 ## 375. test_set_tablespace.py: SET TABLESPACE moves a columnar table
 
-The twin of `test/set_tablespace.sh`, with the same 30 check names (#2102). `relation_copy_data` refused every columnar table, so `ALTER TABLE ... SET TABLESPACE` and `ALTER TABLE ALL IN TABLESPACE` failed. It now copies the forks as `heapam_relation_copy_data` does: flush the shared buffers, `RelationCopyStorage` per fork (WAL-logged with `log_newpage`), and `RelationDropStorage` on the old file. The storage id lives in the metapage and no catalog row names the relfilenode, so nothing else changes. A private primary, and a streaming standby whose tablespaces are mapped to its own directories, so the moved table reaches it only through the copy's WAL; an immediate stop alone cannot show that, because the copied file survives in the page cache.
+The twin of `test/set_tablespace.sh`, with the same 32 check names (#2102). `relation_copy_data` refused every columnar table, so `ALTER TABLE ... SET TABLESPACE` and `ALTER TABLE ALL IN TABLESPACE` failed. It now copies the forks as `heapam_relation_copy_data` does: flush the shared buffers, `RelationCopyStorage` per fork (WAL-logged with `log_newpage`), and `RelationDropStorage` on the old file. The storage id lives in the metapage and no catalog row names the relfilenode, so nothing else changes. A private primary, and a streaming standby whose tablespaces are mapped to its own directories, so the moved table reaches it only through the copy's WAL; an immediate stop alone cannot show that, because the copied file survives in the page cache.
 
 Removal proof, in both harnesses: on main's source 15 checks are red on PG 17 and 18 (every move, and the files the first move leaves in its tablespace). On PG 18, with the main fork not copied, the same 15 are red. Copied without WAL, only the standby check is red. Without the buffer flush, 16 are red: the copy reads stale pages, so the md5, index, projection and later-write checks fail. Without `RelationDropStorage`, the two old-file checks are red.
 
@@ -16137,6 +16137,8 @@ Removal proof, in both harnesses: on main's source 15 checks are red on PG 17 an
 | `test_a_projection_reads_after_the_move` | the projection reads the same rows, by md5, after the move |
 | `test_the_projection_keeps_up_after_the_move` | the projection and the table both take rows written after the move |
 | `test_all_in_tablespace_moves_columnar_and_heap` | `ALTER TABLE ALL IN TABLESPACE` moves a columnar table and a heap table with their rows |
+| `test_premise_vacuum_sets_the_visibility_map` | premise: VACUUM leaves blocks 1 to 9 of a 3000-row table all-visible (`pgcolumnar.vm_is_visible`) |
+| `test_the_visibility_map_moves_with_the_table` | the visibility-map fork moves too: the same 9 blocks read all-visible after the move. With only the main fork copied, every answer stays right but 0 bits survive, so only this check notices |
 | `test_the_moving_transaction_reads_the_new_file` | inside the moving transaction the table is in the new tablespace and reads its md5 |
 | `test_a_rolled_back_move_leaves_the_table` | after ROLLBACK the table keeps its tablespace, file path and md5 |
 | `test_rows_around_a_move_in_one_transaction` | rows buffered before the move and written after it, in one transaction, are all kept |

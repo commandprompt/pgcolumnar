@@ -56,6 +56,12 @@ PROJ_N = "SELECT count(*) FROM pgcolumnar.read_projection('st_proj', 'st_p')"
 RECOVERY_LINE = "database system was not properly shut down"
 
 
+# columnar_visibilitymap.c keeps all-visible bits in the stock visibility-map fork;
+# copying only the main fork loses them with no wrong answer (jdatcmd's review).
+VM_SQL = ("SELECT count(*) FILTER (WHERE pgcolumnar.vm_is_visible('st_vm', b)) "
+          "FROM generate_series(1, 9) b")
+
+
 def _q(cluster, sql):
     """-> the first column of the first row as text, or a distinct failure sentinel."""
     try:
@@ -239,6 +245,14 @@ def st(pgc_cluster):
         r["all in"] = (f"{_state(pri, 'ALTER TABLE ALL IN TABLESPACE stsc SET TABLESPACE pg_default')}|"
                        f"{ts_of('st_all_c')}|{ts_of('st_all_h')}|{cnt('st_all_c')}|{cnt('st_all_h')}")
 
+        # 6b. the visibility-map fork moves too
+        _run(pri, "CREATE TABLE st_vm (id int) USING pgcolumnar",
+             "INSERT INTO st_vm SELECT generate_series(1, 3000)",
+             "VACUUM st_vm")
+        r["vm before"] = _q(pri, VM_SQL)
+        r["vm"] = (f"{_state(pri, 'ALTER TABLE st_vm SET TABLESPACE stsa')}|{ts_of('st_vm')}|"
+                   f"{_q(pri, VM_SQL)}")
+
         # 7. rollback
         _run(pri, "CREATE TABLE st_rb (id int, v text) USING pgcolumnar",
              "INSERT INTO st_rb SELECT g, 'r' || g FROM generate_series(1, 10000) g")
@@ -413,6 +427,16 @@ def test_the_projection_keeps_up_after_the_move(st, expect):
 def test_all_in_tablespace_moves_columnar_and_heap(st, expect):
     expect.text(st["all in"], "ok|pg_default|pg_default|3000|4501500|2000|2001000",
                 "ALTER TABLE ALL IN TABLESPACE moves a columnar table and the heap table beside it")
+
+
+def test_premise_vacuum_sets_the_visibility_map(st, expect):
+    expect.text(st["vm before"], "9",
+                "premise: VACUUM leaves blocks 1 to 9 of the table all-visible before the move")
+
+
+def test_the_visibility_map_moves_with_the_table(st, expect):
+    expect.text(st["vm"], "ok|stsa|9",
+                "the visibility-map fork moves with the table: its all-visible bits read the same after the move")
 
 
 def test_the_moving_transaction_reads_the_new_file(st, expect):

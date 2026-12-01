@@ -2967,4 +2967,7 @@ guard_tests 915
 # rewrite after it, a standby and an immediate stop. test_am_contracts.py keeps its test count: the SET TABLESPACE
 # refusal was one assertion inside test_the_documented_refusals_change_nothing. By collection over the cluster files
 # (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7122
+# cluster_tests 7122 -> 7124 for #2102's review round: the visibility-map fork moves with the table (vm_is_visible
+# on blocks 1 to 9 of a vacuumed table, the same after the move) and its premise. By collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7124

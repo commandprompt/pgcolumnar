@@ -181,6 +181,19 @@ check "ALTER TABLE ALL IN TABLESPACE moves a columnar table and the heap table b
 	"$(state "ALTER TABLE ALL IN TABLESPACE stsc SET TABLESPACE pg_default")|$(ts_of st_all_c)|$(ts_of st_all_h)|$(cnt st_all_c)|$(cnt st_all_h)" \
 	"ok|pg_default|pg_default|3000|4501500|2000|2001000"
 
+# --- 6b. the visibility-map fork moves too -----------------------------------
+#
+# columnar_visibilitymap.c keeps all-visible bits in the stock visibility-map
+# fork. Copying only the main fork loses every bit with no wrong answer, so
+# only a read of the bits themselves can tell (jdatcmd's review of #2311).
+VM_SQL="SELECT count(*) FILTER (WHERE pgcolumnar.vm_is_visible('st_vm', b)) FROM generate_series(1, 9) b"
+psql_run "CREATE TABLE st_vm (id int) USING pgcolumnar;
+	INSERT INTO st_vm SELECT generate_series(1, 3000);" >/dev/null
+psql_run "VACUUM st_vm;" >/dev/null
+check "premise: VACUUM leaves blocks 1 to 9 of the table all-visible before the move" "$(q "$VM_SQL")" "9"
+check "the visibility-map fork moves with the table: its all-visible bits read the same after the move" \
+	"$(state "ALTER TABLE st_vm SET TABLESPACE stsa")|$(ts_of st_vm)|$(q "$VM_SQL")" "ok|stsa|9"
+
 # --- 7. rollback ------------------------------------------------------------
 
 psql_run "CREATE TABLE st_rb (id int, v text) USING pgcolumnar;
