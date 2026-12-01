@@ -49,6 +49,7 @@ same() {	# same SETUP QUERY -> "same", or both answers; %t is the table
 	[ "$c" = "$h" ] && [ -n "$c" ] && echo same || echo "columnar=[$c] heap=[$h]"
 }
 plan_has() {	# plan_has SETUP QUERY PATTERN -> how many plan lines match, on the columnar table
+	pgc_wait_older_xacts	# a plan scans a new projection only past older xids (#2291)
 	as_alice "$1 EXPLAIN (COSTS OFF) ${2//%t/rq}" | grep -cE "$3"
 }
 

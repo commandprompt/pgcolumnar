@@ -282,6 +282,15 @@ true until the next version shipped.
 
 ### Changed
 
+- `test/parquet_import.sh` and `test_parquet_import.py` read the how-to's two
+  `read_parquet` examples back by column name and compare every row with the
+  rows exported (#2196). The checks ran each example but read nothing back.
+  `read_parquet` matches columns by position, so a column list with
+  `customer_id` and `order_id` swapped, or with `amount numeric(10,1)`, passed
+  both suites and returned wrong or rounded values. docs/how-to.md now says that
+  columns match by position, and that a narrower `numeric` rounds as a cast to
+  it does, with no error, as docs/sql-reference.md already stated (#1790). Both
+  behaviours have a check. Test and docs only.
 - `test/index_only.sh` and `test_index_only.py` read each race arm's count three
   ways (#2171). #2059 asks that an index-only scan, a plain index scan and a seq
   scan give the same count after the race, and the arms read only the
@@ -781,6 +790,26 @@ true until the next version shipped.
   docs/how-to.md. `test/parquet_export.sh` and `test_parquet_export.py`;
   `parquet_export_stats` (both harnesses) now holds nulls where its fixture held
   infinities, and its three checks on the old fold are retired.
+- A transaction whose snapshot is older than a projection's storage no longer
+  plans that projection (#2291). The planner found the projection in the catalog,
+  but its rows were written by a transaction the snapshot could not see, so a
+  projection scan returned no rows, with no error, where the base scan answered.
+  This hit a `REPEATABLE READ` or `SERIALIZABLE` transaction, a cursor, or a
+  long-running statement that planned the table after `add_projection`,
+  `rebuild_projections`, or the `ALTER TABLE` that materializes a declared
+  projection. After a vacuum or cluster rewrite such a snapshot reads no rows of
+  the rewritten table at all, projection or not; that is unchanged, and pinned in
+  the tests. The planner now skips a projection
+  unless the transaction that wrote its catalog row precedes the transaction's
+  `TransactionXmin`, as PostgreSQL does for a new index with `indcheckxmin`. Such
+  a plan scans the base, and is replanned once the transaction ends. The
+  transaction that wrote a projection still uses it, as it did before.
+  docs/limitations.md and docs/sql-reference.md. `test/projections.sh` and
+  `test_projections.py`. Every suite that checks for a projection plan now waits
+  first until no transaction older than the projection is still running, with
+  the new `pgc_wait_older_xacts` in test/lib.sh and `wait_older_xacts` in
+  `pgc_horizon.py`. Without the wait, an autoanalyze or any session holding an
+  older xid made such a check read the base plan.
 - `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` check
   each unique index when they rebuild it (#2181). They rebuilt the indexes
   without the check, so a table that already held a duplicate key came out with
@@ -790,6 +819,17 @@ true until the next version shipped.
   refuses such a table with SQLSTATE 23505, naming the key, and leaves it as it
   was. docs/limitations.md. `test/vacuum_unique_recheck.sh` and
   `test_vacuum_unique_recheck.py`.
+- `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` refuse
+  a table with deferred trigger events waiting in the same transaction, with
+  SQLSTATE 55006 (#2288). They gave every row a new number, so a waiting event
+  held an old item pointer, and COMMIT failed with XX000 "failed to fetch
+  tuple1 for AFTER trigger". `compact_rewrite`, `recluster` and
+  `recluster_hilbert` refuse too: they moved rows, so a deferred foreign-key
+  or unique check skipped the moved row, and COMMIT stored an orphan row or a
+  duplicate key with no error. `SET CONSTRAINTS ALL IMMEDIATE` fires the events
+  first. An open cursor on the table is still allowed: it reads every row.
+  docs/limitations.md. `test/rewrite_pending_triggers.sh` and
+  `test_rewrite_pending_triggers.py`.
 - A row too big for a pgcolumnar table is refused before anything is written,
   with SQLSTATE 54000 and a message naming the table, the row's size and the limit
   (#2178). A row's values may take at most 1056964608 bytes uncompressed (1 GiB less
