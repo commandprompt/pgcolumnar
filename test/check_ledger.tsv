@@ -5150,7 +5150,7 @@ native_fetch_cache	native_fetch_cache	the 4-column projection really drives the 
 native_fetch_cache	native_fetch_cache	the 5-column projection really drives the fetch path (#797)	15;16;17;18;19	never	-
 native_fetch_cache	native_fetch_cache	the fc_wide point query really drives the fetch path (#797)	15;16;17;18;19	never	-
 native_fetch_cache	native_fetch_cache	the fc_wnarrow point query really drives the fetch path (#797)	15;16;17;18;19	never	-
-native_fetch_cache	native_fetch_cache	the fetch cache is discarded from pgcolumnar_executor_end	15;16;17;18;19	2026-10-16	columnar_tableam.c: pgcolumnar_executor_end no longer discards the fetch cache
+native_fetch_cache	native_fetch_cache	the fetch cache is discarded from pgcolumnar_executor_end	15;16;17;18;19	2026-12-01	columnar_tableam.c: pgcolumnar_executor_end no longer discards the fetch cache;columnar_tableam.c: the end of a top-level statement only clears the fetch cache's descriptors (PgColumnarDiscardFetchCache in place of PgColumnarReleaseFetchCache)
 native_fetch_cache	native_fetch_cache	the fetch cache is discarded from pgcolumnar_xact_callback	15;16;17;18;19	2026-10-16	columnar_tableam.c: the transaction callback no longer discards the fetch cache
 native_fetch_cache	native_fetch_cache	the over-cap projection returns the same values as the under-cap one (#359)	15;16;17;18;19	never	-
 native_fetch_cache	native_fetch_cache	the untouched rows are unchanged	15;16;17;18;19	never	-

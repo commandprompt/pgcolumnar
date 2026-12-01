@@ -8597,7 +8597,7 @@ The pytest twin of `test/native_fetch_cache.sh` (ported for #1341), every check 
 | test | what it holds |
 | --- | --- |
 | `test_the_cache_makes_one_big_group_cost_what_ten_small_ones_do` | each reading measured the geometry it meant to, one big group costs under three times ten small ones, and the updated rows are right |
-| `test_the_scoping_guards_are_in_the_source` | the cache key includes the storage id, an earlier command's entry is rejected, a hit re-checks four fields, and the cache is discarded at executor end and transaction end |
+| `test_the_scoping_guards_are_in_the_source` | the cache key includes the storage id, an earlier command's entry is rejected, a hit re-checks four fields, and the cache is freed at executor end (`PgColumnarReleaseFetchCache()`) and its descriptors cleared at transaction end (`PgColumnarDiscardFetchCache()`), each matched as a call (#2179 review) |
 | `test_a_wide_groups_decode_scratch_does_not_blow_the_cap` | a wide group's point query drives the fetch path, costs under five times a small group's, and answers the same |
 | `test_crossing_the_cap_costs_per_column` | four and five projected columns drive the fetch path, five costs under twelve times four, and every over-cap column reads back its value |
 
