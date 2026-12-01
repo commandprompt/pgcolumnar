@@ -2902,6 +2902,17 @@ guard_tests 914
 # byte-exact round trips of the special values Arrow can hold through import_arrow and pyarrow, with their
 # premise). test_arrow_import.py loses two checks inside one test and no test. By collection over the cluster
 # files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6819 -> 6832 for #2288's thirteen tests in the new test_rewrite_pending_triggers.py: three
+# premises, for each of vacuum, vacuum_sorted, cluster and cluster_hilbert a refusal with 55006 while a deferred
+# trigger event is pending and a success after SET CONSTRAINTS ALL IMMEDIATE (8), a pending deferred foreign key
+# (1) and an open cursor (1), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# restated after the merge of origin/main fcf78e7f (#2292, #2293): 6853 + 13 = 6866.
+# cluster_tests 6866 -> 6870 for the review of #2297 in test_rewrite_pending_triggers.py: recluster and
+# recluster_hilbert refuse a pending deferred foreign-key check (2), recluster a pending deferred unique check (1),
+# and compact_rewrite a pending deferred foreign-key check in a group it rewrites (1), by collection.
+# restated after the merge of origin/main 7b41691d (#2289): 6856 + 17 = 6873.
+# restated after the merge of origin/main 506e7c40 (#2269, #2159, #2296): 6958 + 17 = 6975.
 # cluster_tests 6819 -> 6833 for #2180's fourteen tests in the new test_row_number_giveback.py (a private cluster,
 # since two tests crash it): the row-number formula, single-row transactions one block each, a savepoint rollback,
 # an aborted transaction, a kept buffer, concurrent writers, five writer paths that put no row in an all-visible
@@ -2916,4 +2927,5 @@ guard_tests 914
 # full-block rule, the next writer's block, the first row after a crash, and the test hook after a crash.
 # restated after the merge of origin/main 47472b73 (#2159): 6942 + 21 = 6963.
 # restated after the merge of origin/main 506e7c40 (#2296): 6958 + 21 = 6979.
-cluster_tests 6979
+# restated after the merge of origin/main e063722a (#2297): 6975 + 21 = 6996.
+cluster_tests 6996

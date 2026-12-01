@@ -308,6 +308,7 @@ SUITES=(
 	recovery_minimal_wal
 	replication
 	rewrite_group_scan
+	rewrite_pending_triggers
 	rewrite_snapshot
 	rewrite_storage_oid
 	rls_direct_storage

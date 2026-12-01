@@ -416,7 +416,8 @@ behaviour, the source of that number is named.
 - [368. test_autovacuum_verb_txn.py: the maintenance daemon runs each verb in a transaction of its own](#368-test_autovacuum_verb_txnpy-the-maintenance-daemon-runs-each-verb-in-a-transaction-of-its-own)
 - [369. test_am_oid_reinstall.py: a columnar table made after the extension is reinstalled is recognised as columnar](#369-test_am_oid_reinstallpy-a-columnar-table-made-after-the-extension-is-reinstalled-is-recognised-as-columnar)
 - [370. test_vacuum_unique_recheck.py: the whole-table rewrites check unique indexes when they rebuild them](#370-test_vacuum_unique_recheckpy-the-whole-table-rewrites-check-unique-indexes-when-they-rebuild-them)
-- [371. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use](#371-test_row_number_givebackpy-a-short-transaction-gives-back-the-row-numbers-it-did-not-use)
+- [371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events](#371-test_rewrite_pending_triggerspy-a-whole-table-rewrite-refuses-a-table-with-pending-trigger-events)
+- [372. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use](#372-test_row_number_givebackpy-a-short-transaction-gives-back-the-row-numbers-it-did-not-use)
 
 ## 1. How to read a test in here
 
@@ -15886,14 +15887,42 @@ The fixture makes that state directly: 1000 rows and a second row with `id` 500,
 | `test_the_refused_rewrite_changes_nothing[cluster]` | the same after the refused `cluster` |
 | `test_the_refused_rewrite_changes_nothing[cluster_hilbert]` | the same after the refused `cluster_hilbert` |
 | `test_a_deferrable_unique_index_is_checked` | with `pg_index.indimmediate` also false, as a `DEFERRABLE` constraint's index has it, `vacuum` refuses with 23505 naming the key and changes nothing. On main it succeeds |
-| `test_a_pending_deferred_duplicate_is_refused` | in one transaction, a duplicate inserted under a `DEFERRABLE INITIALLY DEFERRED` unique constraint, then `vacuum`: refused with 23505 naming the key, 100 rows remain. On main the vacuum succeeds and COMMIT fails with XX000 "failed to fetch tuple1 for AFTER trigger" |
+| `test_a_pending_deferred_duplicate_is_refused` | in one transaction, a duplicate inserted under a `DEFERRABLE INITIALLY DEFERRED` unique constraint, then `vacuum`: the constraint's pending check is a pending trigger event, so the rewrite refuses first with 55006 (#2288), and 100 rows remain. Before #2181 the vacuum succeeded and COMMIT failed with XX000 "failed to fetch tuple1 for AFTER trigger" |
 | `test_the_documented_remedy_works` | the remedy in docs/limitations.md: `DROP INDEX`, `pgcolumnar.vacuum`, `DELETE` of the extra row and `CREATE UNIQUE INDEX` each succeed, 1000 rows remain, and `REINDEX` succeeds |
 | `test_the_rewrite_of_a_clean_table_succeeds[vacuum]` | control: `vacuum` of a table with a primary key and no duplicate succeeds, the key still refuses a duplicate with 23505, and 1000 rows remain |
 | `test_the_rewrite_of_a_clean_table_succeeds[vacuum_sorted]` | control: the same for `vacuum_sorted` |
 | `test_the_rewrite_of_a_clean_table_succeeds[cluster]` | control: the same for `cluster` |
 | `test_the_rewrite_of_a_clean_table_succeeds[cluster_hilbert]` | control: the same for `cluster_hilbert` |
 
-## 371. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use
+## 371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events
+
+The twin of `test/rewrite_pending_triggers.sh`, with the same 20 check names (#2288). `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` give every row a new row number. A deferred AFTER trigger event queued earlier in the same transaction held the old item pointer, so COMMIT failed with XX000 "failed to fetch tuple1 for AFTER trigger". Each rewrite now refuses such a table with 55006, as PostgreSQL's `CLUSTER` and `VACUUM FULL` do. An open cursor is not refused, because it reads the old storage under its own snapshot and returns every row. The online rewrites (`compact_rewrite`, `recluster`, `recluster_hilbert`) refuse too (OffgridwithJD, review of #2297): they move rows and mark the old versions deleted by this transaction, so a pending deferred foreign-key or unique check skipped the moved row and COMMIT stored the violation with no error.
+
+The fixture is 1000 rows with a `DEFERRABLE INITIALLY DEFERRED` constraint trigger that logs each row it fetches into a heap table. Removal proof, in both harnesses on PG 18: on main the five refusal checks are red (XX000); without the call in `pgcolumnar_compact_relation_curve` the two `cluster` checks are red; without the call in `pgcolumnar_compact_relation` the two `vacuum` checks and the foreign-key check are red.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_rewrite_suites_reader_reports_a_clean_call` | premise: the reader reads `ok` for `SELECT 1` |
+| `test_the_rewrite_suites_reader_reports_an_errors_sqlstate` | premise: the reader reads 22012 for `SELECT 1/0` |
+| `test_a_deferred_trigger_fires_at_commit` | premise: ten rows inserted in a transaction are logged by the deferred trigger at COMMIT |
+| `test_the_rewrite_refuses_pending_trigger_events[vacuum]` | after an INSERT in the same transaction, `vacuum` refuses with 55006. On main COMMIT fails with XX000 |
+| `test_the_rewrite_refuses_pending_trigger_events[vacuum_sorted]` | the same for `vacuum_sorted(t, 'id')` |
+| `test_the_rewrite_refuses_pending_trigger_events[cluster]` | the same for `cluster(t, 'id')` |
+| `test_the_rewrite_refuses_pending_trigger_events[cluster_hilbert]` | the same for `cluster_hilbert(t, 'id')` |
+| `test_the_rewrite_succeeds_after_set_constraints_immediate[vacuum]` | control: after `SET CONSTRAINTS ALL IMMEDIATE`, `vacuum` succeeds, the trigger logged all ten rows, and 1010 rows remain |
+| `test_the_rewrite_succeeds_after_set_constraints_immediate[vacuum_sorted]` | control: the same for `vacuum_sorted` |
+| `test_the_rewrite_succeeds_after_set_constraints_immediate[cluster]` | control: the same for `cluster` |
+| `test_the_rewrite_succeeds_after_set_constraints_immediate[cluster_hilbert]` | control: the same for `cluster_hilbert` |
+| `test_a_pending_foreign_key_check_is_refused` | a child row inserted under a `DEFERRABLE INITIALLY DEFERRED` foreign key, then `vacuum` of the child table: refused with 55006, 100 rows remain. On main COMMIT fails with XX000 |
+| `test_an_open_cursor_does_not_block_vacuum` | control: a cursor that fetched two rows, then `vacuum`, then `MOVE FORWARD ALL` moves over the other 998 rows |
+| `test_an_online_rewrite_refuses_a_pending_foreign_key_check[recluster]` | premise: `recluster` moves a row (its ctid changes) once `SET CONSTRAINTS ALL IMMEDIATE` fired the events; with a deferred foreign key's check pending for an orphan row, `recluster` refuses with 55006 and no orphan is stored. Without the check COMMIT stores the orphan |
+| `test_an_online_rewrite_refuses_a_pending_foreign_key_check[recluster_hilbert]` | the same for `recluster_hilbert` |
+| `test_recluster_refuses_a_pending_unique_check` | with a deferred unique constraint's check pending for a duplicate, `recluster` refuses with 55006 and the key stays unique. Without the check COMMIT stores the duplicate |
+| `test_compact_rewrite_refuses_a_pending_foreign_key_check` | premise: `compact_rewrite` moves a row of a group it rewrites (500 rows inserted, 490 deleted, fraction 0.1); with a pending deferred foreign-key check for an orphan in that group, it refuses with 55006 and no orphan is stored |
+
+## 372. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use
 
 The twin of `test/row_number_giveback.sh`, with the same 58 check names (#2180). The writer reserves a whole `stripe_row_limit` of row numbers when a stripe's first row is buffered. A flush that ended the reservation early left the unused tail as a gap, so every single-row transaction used up `stripe_row_limit` row numbers. The flush that ends a reservation now gives back the tail, rounded up to the next block of 291, when no other reservation has been made since (`PgColumnarGiveBackRowNumbers`). A kept flush (#1360) keeps its reservation and gives back nothing.
 

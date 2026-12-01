@@ -794,6 +794,17 @@ true until the next version shipped.
   refuses such a table with SQLSTATE 23505, naming the key, and leaves it as it
   was. docs/limitations.md. `test/vacuum_unique_recheck.sh` and
   `test_vacuum_unique_recheck.py`.
+- `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` refuse
+  a table with deferred trigger events waiting in the same transaction, with
+  SQLSTATE 55006 (#2288). They gave every row a new number, so a waiting event
+  held an old item pointer, and COMMIT failed with XX000 "failed to fetch
+  tuple1 for AFTER trigger". `compact_rewrite`, `recluster` and
+  `recluster_hilbert` refuse too: they moved rows, so a deferred foreign-key
+  or unique check skipped the moved row, and COMMIT stored an orphan row or a
+  duplicate key with no error. `SET CONSTRAINTS ALL IMMEDIATE` fires the events
+  first. An open cursor on the table is still allowed: it reads every row.
+  docs/limitations.md. `test/rewrite_pending_triggers.sh` and
+  `test_rewrite_pending_triggers.py`.
 - A row too big for a pgcolumnar table is refused before anything is written,
   with SQLSTATE 54000 and a message naming the table, the row's size and the limit
   (#2178). A row's values may take at most 1056964608 bytes uncompressed (1 GiB less

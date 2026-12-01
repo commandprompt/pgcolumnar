@@ -84,16 +84,19 @@ check "pgcolumnar.vacuum refuses a duplicate key under a deferrable unique index
 	"23505|$DUP_DETAIL|unchanged"
 
 # A duplicate inserted earlier in the same transaction under a DEFERRABLE
-# INITIALLY DEFERRED constraint, so its check is still pending. Before the fix
-# the vacuum succeeded and COMMIT failed with XX000 "failed to fetch tuple1 for
-# AFTER trigger", because the pending check held the row's old item pointer.
+# INITIALLY DEFERRED constraint, so its check is still pending. Before #2181 the
+# vacuum succeeded and COMMIT failed with XX000 "failed to fetch tuple1 for AFTER
+# trigger", because the pending check held the row's old item pointer. #2181 made
+# the rebuilt index refuse it with 23505; since #2288 a rewrite refuses a table
+# with a pending trigger event first, with 55006, and the deferred constraint's
+# check is one.
 psql_run "DROP TABLE IF EXISTS vd;"
 psql_run "CREATE TABLE vd (id int, v text) USING pgcolumnar;"
 psql_run "INSERT INTO vd SELECT g, 'v' || g FROM generate_series(1, 100) g;"
 psql_run "ALTER TABLE vd ADD CONSTRAINT vd_u UNIQUE (id) DEFERRABLE INITIALLY DEFERRED;"
-check "pgcolumnar.vacuum refuses a duplicate key still pending under a deferred unique constraint, with 23505 naming the key" \
+check "pgcolumnar.vacuum refuses a duplicate key still pending under a deferred unique constraint: the pending check refuses it first, with 55006 (#2288)" \
 	"$(sqlstate_of "BEGIN; INSERT INTO vd VALUES (5, 'dup'); SELECT pgcolumnar.vacuum('vd'); COMMIT;")|$(q "SELECT count(*) FROM vd;")" \
-	"23505|Key (id)=(5) is duplicated.|100"
+	"55006||100"
 
 # The remedy docs/limitations.md gives for such a table: drop the unique index,
 # vacuum, delete the extra row, and create the index again.
