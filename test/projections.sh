@@ -16,6 +16,10 @@ set -uo pipefail
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
+# parallel_copy needs prepared transactions and worker slots for the #2273
+# section, set before the cluster starts, as test/parallel_copy.sh sets them and
+# as the pytest cluster always has them.
+export PGC_EXTRA_CONF=$'max_prepared_transactions=8\nmax_worker_processes=16'
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
 # Run a statement expected to FAIL; PASS the check when it errors out.
@@ -612,6 +616,209 @@ check "#2215 premise: the writer's session had its transaction open before and a
 	"$pjl_w_open" "yes yes"
 check "add_projection waits for a writer's open transaction in another session (#2215)" \
 	"$pjl_w_add" "55P03"
+
+# ---- add_projection's back-fill sees the write it waited for (#2273) --------
+#
+# add_projection waits for its SHARE lock when another session's write is open.
+# The back-fill read the table with the statement's snapshot, taken before that
+# wait, so it missed every row the write committed while add_projection waited:
+# the projection held fewer rows than the table, and a projection scan answered
+# without them. Each case holds a write (session A) open, starts add_projection
+# (session B), waits until B is waiting on a lock, then ends A.
+#
+# B's snapshot must predate A's end, or the case tests nothing. At READ
+# COMMITTED B counts the table in the same statement as add_projection, so the
+# count is read with that statement's snapshot. At REPEATABLE READ B counts it
+# before add_projection, which fixes the transaction's snapshot. The premise
+# wants 1000, the rows from before A, in every case.
+#
+# parallel_copy's loaders commit inside the call, before A's statement ends. So
+# for parallel_copy the gate is a CHECK constraint whose function holds the
+# loader that reaches id 1500 until this script releases it.
+#
+# At REPEATABLE READ, B's transaction also answers the query itself after
+# add_projection: the projection scan must agree with the plain scan as B's
+# snapshot sees the table, including for the rows A deleted (UPDATE, DELETE).
+BFW_F="$PGC_WORKDIR/bfw.txt"
+seq 1001 2000 | awk '{ print $1 "\t" $1 % 10 }' >"$BFW_F"
+chmod 644 "$BFW_F"
+psql_run "CREATE TABLE bfw_go (name text);
+	CREATE FUNCTION bfw_gate(t text, id int) RETURNS bool LANGUAGE plpgsql AS \$\$
+	BEGIN
+		IF id = 1500 THEN
+			WHILE NOT EXISTS (SELECT 1 FROM public.bfw_go WHERE name = t) LOOP
+				PERFORM pg_sleep(0.05);
+			END LOOP;
+		END IF;
+		RETURN true;
+	END \$\$;" >/dev/null
+# bfw_mk TABLE [gate] -> ids 1..1000, c = id % 10; with "gate", the CHECK gate
+bfw_mk() {
+	local chk=""
+	[ "${2:-}" = gate ] && chk="CHECK (public.bfw_gate('$1', id))"
+	psql_run "CREATE TABLE $1 (id int, c int $chk) USING pgcolumnar;
+		INSERT INTO $1 SELECT g, g % 10 FROM generate_series(1, 1000) g;" >/dev/null
+}
+# bfw_write KIND TABLE -> session A's write
+bfw_write() {
+	case $1 in
+	insert|abort) echo "INSERT INTO $2 SELECT g, g % 10 FROM generate_series(1001, 2000) g" ;;
+	copy) echo "COPY $2 FROM '$BFW_F'" ;;
+	pcopy) echo "SELECT pgcolumnar.parallel_copy('$2', '$BFW_F', 2)" ;;
+	update) echo "UPDATE $2 SET c = 3 WHERE id <= 100" ;;
+	delete) echo "DELETE FROM $2 WHERE id <= 500" ;;
+	esac
+}
+# bfw_hold KIND TABLE: start session A in the background and wait until its
+# write is open: for parallel_copy, until a loader waits at the gate
+bfw_hold() {
+	local i end=COMMIT
+	[ "$1" = abort ] && end=ROLLBACK
+	if [ "$1" = pcopy ]; then
+		pjl_psql -c "SET statement_timeout = '30s'" -c "$(bfw_write "$1" "$2")" \
+			>"$PGC_WORKDIR/bfw_a_$2.out" 2>&1 &
+	else
+		pjl_psql -c "SET application_name = 'bfw_a_$2'" -c "SET statement_timeout = '30s'" -c BEGIN \
+			-c "$(bfw_write "$1" "$2")" \
+			-c "DO \$\$ BEGIN WHILE NOT EXISTS (SELECT 1 FROM bfw_go WHERE name = '$2') LOOP PERFORM pg_sleep(0.05); END LOOP; END \$\$" \
+			-c "$end" >"$PGC_WORKDIR/bfw_a_$2.out" 2>&1 &
+	fi
+	eval "bfw_apid_$2=$!"
+	for i in $(seq 1 200); do
+		if [ "$1" = pcopy ]; then
+			[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'pgcolumnar parallel_copy loader' AND wait_event = 'PgSleep'")" = 1 ] && return
+		else
+			[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'bfw_a_$2' AND backend_xid IS NOT NULL AND query LIKE 'DO %'")" = 1 ] && return
+		fi
+		sleep 0.05
+	done
+}
+# bfw_b TABLE PSQL-ARGS...: start session B in the background
+bfw_b() {
+	local t="$1"
+	shift
+	pjl_psql -c "SET application_name = 'bfw_b_$t'" -c "SET statement_timeout = '30s'" "$@" \
+		>"$PGC_WORKDIR/bfw_b_$t.out" 2>&1 &
+	eval "bfw_bpid_$t=$!"
+}
+# bfw_end TABLE: set bfw_waited to "yes" when B was seen waiting on a lock
+# (polled for up to 10s), else "no"; then release A and wait for both sessions.
+# Not called in $(...): a subshell cannot wait for this shell's children.
+bfw_end() {
+	local i
+	bfw_waited=no
+	for i in $(seq 1 200); do
+		[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'bfw_b_$1' AND wait_event_type = 'Lock'")" = 1 ] && { bfw_waited=yes; break; }
+		sleep 0.05
+	done
+	psql_run "INSERT INTO bfw_go VALUES ('$1');" >/dev/null
+	eval "wait \$bfw_apid_$1 \$bfw_bpid_$1"
+}
+# bfw_in TABLE -> "plan P on N off N" from B's REPEATABLE READ transaction, with
+# any ERROR it raised
+bfw_in() {
+	local f="$PGC_WORKDIR/bfw_b_$1.out"
+	echo "plan $(grep -c 'Columnar Projection: p$' "$f") $(grep -E '^(on|off) |ERROR' "$f" | tr '\n' ' ' | sed 's/ $//')"
+}
+# bfw_answers TABLE -> "table N|projection N|plan P|on N|off N" for c = 3
+bfw_answers() {
+	psql_run "ANALYZE $1;" >/dev/null
+	local qy="SELECT count(*) FROM $1 WHERE c = 3"
+	printf 'table %s|projection %s|plan %s|on %s|off %s\n' "$(q "SELECT count(*) FROM $1")" \
+		"$(q "SELECT count(*) FROM pgcolumnar.read_projection('$1', 'p')")" \
+		"$(q "SET pgcolumnar.enable_projection_scan = on; EXPLAIN (COSTS OFF) $qy" | grep -c 'Columnar Projection: p$')" \
+		"$(q "SET pgcolumnar.enable_projection_scan = on; $qy" | tail -1)" \
+		"$(q "SET pgcolumnar.enable_projection_scan = off; $qy" | tail -1)"
+}
+BFW_ADD="pgcolumnar.add_projection('%s', 'p', ARRAY['c','id'], ARRAY['c'])"
+bfw_premise_rc="" bfw_premise_rr="" bfw_in_rr=""
+for bfw_kind in insert copy pcopy update delete abort; do
+	# READ COMMITTED
+	t="bfw_${bfw_kind}_rc"
+	bfw_mk "$t" "$([ $bfw_kind = pcopy ] && echo gate)"
+	bfw_hold "$bfw_kind" "$t"
+	bfw_b "$t" -c "SELECT (SELECT count(*) FROM $t), $(printf "$BFW_ADD" "$t")"
+	bfw_end "$t"
+	bfw_premise_rc="${bfw_premise_rc:+$bfw_premise_rc, }$bfw_kind $bfw_waited $(head -1 "$PGC_WORKDIR/bfw_b_$t.out" | cut -d'|' -f1)"
+	eval "bfw_got_rc_$bfw_kind=\"\$(bfw_answers $t)\""
+	# REPEATABLE READ
+	t="bfw_${bfw_kind}_rr"
+	bfw_mk "$t" "$([ $bfw_kind = pcopy ] && echo gate)"
+	bfw_hold "$bfw_kind" "$t"
+	bfw_b "$t" -c "BEGIN ISOLATION LEVEL REPEATABLE READ" -c "SELECT 'before ' || count(*) FROM $t" \
+		-c "SELECT $(printf "$BFW_ADD" "$t")" -c "ANALYZE $t" \
+		-c "SET pgcolumnar.enable_projection_scan = on" \
+		-c "EXPLAIN (COSTS OFF) SELECT count(*) FROM $t WHERE c = 3" \
+		-c "SELECT 'on ' || count(*) FROM $t WHERE c = 3" \
+		-c "SET pgcolumnar.enable_projection_scan = off" -c "SELECT 'off ' || count(*) FROM $t WHERE c = 3" -c COMMIT
+	bfw_end "$t"
+	bfw_premise_rr="${bfw_premise_rr:+$bfw_premise_rr, }$bfw_kind $bfw_waited $(sed -n 's/^before //p' "$PGC_WORKDIR/bfw_b_$t.out")"
+	bfw_in_rr="${bfw_in_rr:+$bfw_in_rr, }$bfw_kind $(bfw_in "$t")"
+	eval "bfw_got_rr_$bfw_kind=\"\$(bfw_answers $t)\""
+done
+# rebuild_projections materializes a declaration through add_projection, and an
+# ALTER TABLE that materializes one (#2215) runs the same back-fill; each waits
+# for an open INSERT. drop_projection waits for one too: the rows that INSERT
+# wrote into the projection's storage must go with it.
+bfw_mk bfw_rb
+psql_run "INSERT INTO pgcolumnar.projection_declaration VALUES ('bfw_rb'::regclass, 'p', ARRAY['c','id'], ARRAY['c']);" >/dev/null
+bfw_hold insert bfw_rb
+bfw_b bfw_rb -c "SELECT (SELECT count(*) FROM bfw_rb), pgcolumnar.rebuild_projections('bfw_rb')"
+bfw_end bfw_rb
+bfw_rb_premise="$bfw_waited $(head -1 "$PGC_WORKDIR/bfw_b_bfw_rb.out")"
+bfw_mk bfw_at
+psql_run "INSERT INTO pgcolumnar.projection_declaration VALUES ('bfw_at'::regclass, 'p', ARRAY['c','id'], ARRAY['c']);" >/dev/null
+bfw_hold insert bfw_at
+bfw_b bfw_at -c "ALTER TABLE bfw_at ALTER COLUMN id SET STATISTICS 200"
+bfw_end bfw_at
+bfw_at_premise="$bfw_waited"
+bfw_mk bfw_dp
+psql_run "SELECT $(printf "$BFW_ADD" bfw_dp);" >/dev/null
+bfw_dp_ps="$(q "SELECT proj_storage_id FROM pgcolumnar.projection WHERE storage_id = pgcolumnar.get_storage_id('bfw_dp') AND name = 'p'")"
+bfw_hold insert bfw_dp
+bfw_b bfw_dp -c "SELECT pgcolumnar.drop_projection('bfw_dp', 'p')"
+bfw_end bfw_dp
+bfw_dp_premise="$bfw_waited"
+
+check "#2273 premise: at READ COMMITTED add_projection waited on a lock for each write, with a snapshot from before the write ended" \
+	"$bfw_premise_rc" "insert yes 1000, copy yes 1000, pcopy yes 1000, update yes 1000, delete yes 1000, abort yes 1000"
+check "after add_projection waited for an INSERT at READ COMMITTED, the projection holds the INSERT's rows and answers as the table does (#2273)" \
+	"$bfw_got_rc_insert" "table 2000|projection 2000|plan 1|on 200|off 200"
+check "after add_projection waited for a COPY at READ COMMITTED, the projection holds the COPY's rows and answers as the table does (#2273)" \
+	"$bfw_got_rc_copy" "table 2000|projection 2000|plan 1|on 200|off 200"
+check "after add_projection waited for a 2-worker parallel_copy at READ COMMITTED, the projection holds the loaded rows and answers as the table does (#2273)" \
+	"$bfw_got_rc_pcopy" "table 2000|projection 2000|plan 1|on 200|off 200"
+check "after add_projection waited for an UPDATE at READ COMMITTED, the projection holds the new row versions and answers as the table does (#2273)" \
+	"$bfw_got_rc_update" "table 1000|projection 1000|plan 1|on 190|off 190"
+check "after add_projection waited for a DELETE at READ COMMITTED, the projection answers as the table does (#2273)" \
+	"$bfw_got_rc_delete" "table 500|projection 500|plan 1|on 50|off 50"
+check "after add_projection waited for an INSERT that rolled back at READ COMMITTED, the projection answers as the table does (#2273)" \
+	"$bfw_got_rc_abort" "table 1000|projection 1000|plan 1|on 100|off 100"
+check "#2273 premise: at REPEATABLE READ add_projection waited on a lock for each write, with a snapshot from before the write ended" \
+	"$bfw_premise_rr" "insert yes 1000, copy yes 1000, pcopy yes 1000, update yes 1000, delete yes 1000, abort yes 1000"
+check "inside the REPEATABLE READ transaction that added it, the projection scan answers as the plain scan does for that transaction's snapshot, after each write (#2273)" \
+	"$bfw_in_rr" "insert plan 1 on 100 off 100, copy plan 1 on 100 off 100, pcopy plan 1 on 100 off 100, update plan 1 on 100 off 100, delete plan 1 on 100 off 100, abort plan 1 on 100 off 100"
+check "after add_projection waited for an INSERT at REPEATABLE READ, the projection holds the INSERT's rows and answers as the table does (#2273)" \
+	"$bfw_got_rr_insert" "table 2000|projection 2000|plan 1|on 200|off 200"
+check "after add_projection waited for a COPY at REPEATABLE READ, the projection holds the COPY's rows and answers as the table does (#2273)" \
+	"$bfw_got_rr_copy" "table 2000|projection 2000|plan 1|on 200|off 200"
+check "after add_projection waited for a 2-worker parallel_copy at REPEATABLE READ, the projection holds the loaded rows and answers as the table does (#2273)" \
+	"$bfw_got_rr_pcopy" "table 2000|projection 2000|plan 1|on 200|off 200"
+check "after add_projection waited for an UPDATE at REPEATABLE READ, the projection holds the new row versions and answers as the table does (#2273)" \
+	"$bfw_got_rr_update" "table 1000|projection 1000|plan 1|on 190|off 190"
+check "after add_projection waited for a DELETE at REPEATABLE READ, the projection answers as the table does (#2273)" \
+	"$bfw_got_rr_delete" "table 500|projection 500|plan 1|on 50|off 50"
+check "after add_projection waited for an INSERT that rolled back at REPEATABLE READ, the projection answers as the table does (#2273)" \
+	"$bfw_got_rr_abort" "table 1000|projection 1000|plan 1|on 100|off 100"
+check "#2273 premise: rebuild_projections, the ALTER TABLE and drop_projection each waited on a lock for an INSERT" \
+	"$bfw_rb_premise | $bfw_at_premise | $bfw_dp_premise" "yes 1000|1 | yes | yes"
+check "after rebuild_projections waited for an INSERT, the projection it materialized holds the INSERT's rows (#2273)" \
+	"$(bfw_answers bfw_rb)" "table 2000|projection 2000|plan 1|on 200|off 200"
+check "after an ALTER TABLE that materialized a declared projection waited for an INSERT, the projection holds the INSERT's rows (#2273)" \
+	"$(bfw_answers bfw_at)" "table 2000|projection 2000|plan 1|on 200|off 200"
+check "after drop_projection waited for an INSERT, no row group is left in the dropped projection's storage (#2273)" \
+	"$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = ${bfw_dp_ps:-0}") row groups, $(q "SELECT count(*) FROM bfw_dp") rows" \
+	"0 row groups, 2000 rows"
 
 # ---- a sort key with no ordering is refused (#1341) --------------------------
 #
