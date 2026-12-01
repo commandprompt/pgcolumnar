@@ -1397,7 +1397,7 @@ both types in each direction.
 294276-12-31. The export fails with `out of range for an Arrow timestamp`
 (SQLSTATE 22008), names the table column, and writes no file. For a value
 inside an array or composite column, it names that column, not the array element
-or the field. It writes `infinity` and `-infinity` as null, as before.
+or the field. It also refuses `infinity` and `-infinity`, as described below.
 
 `export_parquet` refuses the same values, for the same reason: Parquet also
 stores a timestamp as 64-bit microseconds since 1970-01-01. The export fails
@@ -1435,7 +1435,19 @@ do in `real` and `double precision`. An unconstrained `numeric` keeps `NaN`,
 `text` column and cast it. The first and last finite
 `date`, and the first finite `timestamp`, round-trip too. The last finite
 timestamp that Parquet holds is 294247-01-10 04:00:54.775807 (see above).
-`export_arrow` still writes the infinities and a `numeric(p,s)` NaN as NULL.
+
+`export_arrow` refuses the same values, for the same reason (#2294). Arrow
+stores a `date32` as a count of days since 1970-01-01. It stores a timestamp as
+a count of microseconds since then. Neither has an infinity, and a `decimal128`
+has no NaN. The errors name Arrow instead of Parquet. A date or timestamp
+raises SQLSTATE 22008, for example `columnar: a value in column "valid_until"
+is infinity, which an Arrow timestamp cannot represent`. A decimal raises
+SQLSTATE 0A000, `... is NaN, which an Arrow decimal cannot represent`. The error names the table column, also for an array
+element or a composite field, and no file is written. Before #2294 the export
+wrote each of these values as NULL with no message. The same special values
+round-trip through `export_arrow` and `import_arrow`. An unconstrained
+`numeric` is written as text there too, and `import_arrow` reads it back into
+a `numeric` column.
 
 ## Write size limits
 

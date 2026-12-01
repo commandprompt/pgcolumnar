@@ -46,8 +46,8 @@ Correction (#2078): this note said a `NaN` or `Infinity` in a `numeric(p,s)`
 column falls back to text. Neither writer did that: the type of a column is
 chosen before its rows are read, and both wrote the value as null, as they did
 for date and timestamp `±infinity`. The Parquet writer now refuses all of these
-(SQLSTATE 0A000 for the decimal, 22008 for the datetimes). The Arrow writer still
-writes them as null.
+(SQLSTATE 0A000 for the decimal, 22008 for the datetimes). The Arrow writer
+refuses them the same way since #2294.
 
 ## Not in this slice
 
