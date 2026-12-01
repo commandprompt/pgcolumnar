@@ -724,6 +724,26 @@ or an explicit `VACUUM` marks the group. Turn the feature off with
 
 ## Projections
 
+A transaction does not use a projection whose storage was written by a
+transaction its snapshot cannot be sure to see (#2291). The planner skips a
+projection unless the transaction that wrote it precedes the oldest snapshot the
+planning transaction holds, its `TransactionXmin`. A `REPEATABLE READ`
+transaction, a cursor or a running statement can be older than the projection.
+That happens after `add_projection`, `rebuild_projections`, or a rewrite that
+rebuilt the projection. Such a transaction scans the base table instead. So
+does any transaction that plans while an older transaction with an xid is still
+running. The transaction that wrote the projection does use it, because it
+reads its own writes.
+The answer is the same, and the scan can be slower. A plan made this way is
+replanned once the transaction ends. Before #2291 the planner chose the
+projection, and the scan returned no rows.
+
+A snapshot older than `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster`,
+`cluster_hilbert` or a rewriting `ALTER TABLE` reads no rows of the rewritten
+table, with or without a projection. The rewrite writes new row groups under its
+own transaction, which that snapshot cannot see. `test/projections.sh` pins this
+for `pgcolumnar.vacuum`.
+
 A declaration can name a column the table no longer has. `ALTER TABLE ... RENAME
 COLUMN` used to leave one behind, and no longer does: the rename is carried into
 the declaration. A database created before that fix can still hold one.

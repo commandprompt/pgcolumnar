@@ -34,6 +34,7 @@ psql_run "SELECT pgcolumnar.add_projection('prsc', 'byk', ARRAY['k'], ARRAY['k']
 psql_run "ANALYZE prsc;"
 
 explain_scan() {
+	pgc_wait_older_xacts	# a plan scans a new projection only past older xids (#2291)
 	# $1 = on|off for pgcolumnar.enable_projection_scan
 	# $2 = SQL
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \

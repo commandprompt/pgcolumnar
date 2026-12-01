@@ -253,6 +253,7 @@ q "CREATE TABLE prsc (k int, payload text) USING pgcolumnar;
    ANALYZE prsc;" >/dev/null
 PROJ_SET=("SET pgcolumnar.enable_projection_scan = on" "SET max_parallel_workers_per_gather = 0"
 	"SET pgcolumnar.enable_ungrouped_vector_agg = off" "SET pgcolumnar.enable_group_vectorization = off")
+pgc_wait_older_xacts	# a plan scans a new projection only past older xids (#2291)
 check "the projection arm's scan uses the projection (premise) (#2065)" \
 	"$(psql_m "${PROJ_SET[@]}" "EXPLAIN (COSTS off) SELECT count(*), sum(k) FROM prsc WHERE k >= 100 AND k <= same(900)" \
 		| grep -c 'Columnar Projection: byk')" "1"
@@ -588,6 +589,7 @@ q "CREATE TABLE prsk (k int, payload text) USING pgcolumnar;
    INSERT INTO prsk SELECT k, 'p' || k FROM generate_series(1, 20000) k;
    SELECT pgcolumnar.add_projection('prsk', 'bykk', ARRAY['k'], ARRAY['k']);
    ANALYZE prsk;" >/dev/null
+pgc_wait_older_xacts	# a plan scans a new projection only past older xids (#2291)
 check "a projection scan with a key frozen at the first run removes groups (#2065)" \
 	"$(psql_m "${PROJ_SET[@]}" "EXPLAIN (ANALYZE, TIMING off, SUMMARY off, COSTS off) SELECT count(*), sum(k) FROM prsk WHERE k >= 100 AND k <= same(900)" \
 		| grep -E 'Columnar Projection: bykk|Chunk Groups Removed by Filter' | sed 's/.*: //' | tr '\n' '|' | sed 's/|$//')" "bykk|19"

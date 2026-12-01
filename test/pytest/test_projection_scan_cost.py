@@ -12,6 +12,8 @@ observations. Assertion names match the shell suite so the two can be
 compared by name, not by importing each other.
 """
 
+from pgc_horizon import wait_older_xacts
+
 
 def _nodes(plan):
     stack = [plan[0]["Plan"]]
@@ -29,6 +31,7 @@ def _custom_scan(plan):
 
 
 def _plan(conn, sql, projection_scan):
+    wait_older_xacts(conn)  # a plan scans a new projection only past older xids (#2291)
     with conn.cursor() as cur:
         cur.execute("SET max_parallel_workers_per_gather = 0")
         cur.execute("SET pgcolumnar.enable_ungrouped_vector_agg = off")

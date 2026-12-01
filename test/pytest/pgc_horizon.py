@@ -166,3 +166,54 @@ def wait_delete_past_horizon(conn, table, calls=CALLS, pause=PAUSE):
     taken later has a newer xmin. -> (blockers, calls made), as `_wait_no_blockers`."""
     return _wait_no_blockers(conn, delete_blockers, table,
                              f"the newest delete in {table}", calls, pause)
+
+
+WAIT_CALLS = 600
+WAIT_PAUSE = 0.1
+
+
+def wait_older_xacts(conn, xid=None, calls=WAIT_CALLS, pause=WAIT_PAUSE):
+    """Wait, at most 60 s, until no other session of this cluster runs a transaction
+    whose xid is older than `xid` (#2291). With no `xid`, the marker is the next xid
+    this call can see, so the wait covers every transaction that had an xid before
+    it. `conn` is a connection, a cursor, or a DSN string. -> the number of older
+    transactions still running when it returned, 0 unless it timed out; on a timeout
+    it prints what holds them.
+
+    For a check that a plan scans a projection. The planner uses a projection only
+    when the transaction that wrote it precedes the planning transaction's
+    TransactionXmin, which is the oldest xid still running, in any database, when
+    the planning transaction takes its first snapshot. So a transaction with an
+    older xid (an autoanalyze writing pg_statistic, another test's session) makes a
+    plan taken just after add_projection, rebuild_projections or a rewrite scan the
+    base. After the wait no xid older than the marker is left.
+
+    backend_xid only, not backend_xmin: a new snapshot's xmin comes from the xids
+    still running, never from another session's snapshot. Every database, for the
+    same reason.
+    """
+    import psycopg
+
+    def run(c):
+        def one(sql):
+            return c.execute(sql).fetchone()[0]
+        x = xid if xid is not None else one(
+            "SELECT txid_snapshot_xmax(txid_current_snapshot()) % 4294967296")
+        old = ("SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid() "
+               f"AND backend_xid IS NOT NULL AND age(backend_xid) > age('{x}'::xid)")
+        n = None
+        for _ in range(calls):
+            n = one(old)
+            if n == 0:
+                return 0
+            time.sleep(pause)
+        print(f"-- wait_older_xacts: after {calls} calls {n} transaction(s) older than xid {x}"
+              " are still running:")
+        for line in (horizon_holders(c.connection if hasattr(c, "connection") else c)):
+            print(f"--   {line}")
+        return n
+
+    if isinstance(conn, str):
+        with psycopg.connect(conn, autocommit=True) as c:
+            return run(c)
+    return run(conn)

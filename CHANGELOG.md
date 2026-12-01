@@ -773,6 +773,26 @@ true until the next version shipped.
   docs/how-to.md. `test/parquet_export.sh` and `test_parquet_export.py`;
   `parquet_export_stats` (both harnesses) now holds nulls where its fixture held
   infinities, and its three checks on the old fold are retired.
+- A transaction whose snapshot is older than a projection's storage no longer
+  plans that projection (#2291). The planner found the projection in the catalog,
+  but its rows were written by a transaction the snapshot could not see, so a
+  projection scan returned no rows, with no error, where the base scan answered.
+  This hit a `REPEATABLE READ` or `SERIALIZABLE` transaction, a cursor, or a
+  long-running statement that planned the table after `add_projection`,
+  `rebuild_projections`, or the `ALTER TABLE` that materializes a declared
+  projection. After a vacuum or cluster rewrite such a snapshot reads no rows of
+  the rewritten table at all, projection or not; that is unchanged, and pinned in
+  the tests. The planner now skips a projection
+  unless the transaction that wrote its catalog row precedes the transaction's
+  `TransactionXmin`, as PostgreSQL does for a new index with `indcheckxmin`. Such
+  a plan scans the base, and is replanned once the transaction ends. The
+  transaction that wrote a projection still uses it, as it did before.
+  docs/limitations.md and docs/sql-reference.md. `test/projections.sh` and
+  `test_projections.py`. Every suite that checks for a projection plan now waits
+  first until no transaction older than the projection is still running, with
+  the new `pgc_wait_older_xacts` in test/lib.sh and `wait_older_xacts` in
+  `pgc_horizon.py`. Without the wait, an autoanalyze or any session holding an
+  older xid made such a check read the base plan.
 - `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` check
   each unique index when they rebuild it (#2181). They rebuilt the indexes
   without the check, so a table that already held a duplicate key came out with
