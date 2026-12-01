@@ -351,9 +351,17 @@ these constraints.
   The order is checked before any worker starts.
 - The caller needs membership in the `pg_read_server_files` role and INSERT on
   the target. The file is read on the server host.
-- Set `max_prepared_transactions` above the worker count. The load prepares one
-  transaction per worker, and the function errors up front when the setting is
-  too low.
+- Set `max_prepared_transactions` to at least the worker count. The load
+  prepares one transaction per worker, and the function errors up front when
+  the setting is too low.
+- Set `max_worker_processes` to at least the worker count plus one, plus the
+  slots the server's own background workers hold. The load takes one
+  background worker slot per worker and one for its coordinator. On
+  PostgreSQL 15 to 19 with pgcolumnar preloaded, the server's own workers hold two
+  slots, so four workers need 7. Any parallel query holds slots too. At the
+  default of 8, four workers fit while no parallel query runs. A load that
+  cannot get a slot fails with "could not register pgcolumnar parallel_copy
+  loader".
 - The speedup is bounded by the physical core count. The columnar encode step is
   CPU bound, so workers past the physical cores add little.
 - The load commits on its own. It runs in background workers, so it is not part
@@ -934,6 +942,33 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   little longer than that timeout. With `lock_timeout` at 0, a worker waits as
   long as the other session holds the lock, and so does the statement. A serial
   flush would not wait at all.
+
+## A transaction's own changes, read by a sequential scan
+
+A statement must not see the rows it writes, and a cursor must not see changes
+that later commands of the same transaction make. Index scans, index-only scans
+and the fetches that `UPDATE` and `DELETE` make by row follow this rule, as heap
+does (#2247). Sequential scans do not yet follow it in four cases. Each gives
+wrong results, and no error:
+
+- A cursor that reads the table with a sequential scan returns rows that a
+  later `INSERT`, `UPDATE` or `DELETE` in the same transaction wrote. This holds
+  with the custom scan on and off.
+- The outer query of a `WITH` clause that holds a `DELETE` or an `UPDATE` sees
+  the changes that the `WITH` clause made.
+- A sequential scan on the inner side of a nested loop starts again for each
+  outer row. When the statement fills a stripe and writes it out part-way, the
+  next restart sees that stripe. The row just after the stripe boundary can then
+  match both the old and the new version of a row.
+- A `STABLE` function runs its query under the snapshot of the statement that
+  calls it. When that statement writes the table and the function reads it
+  with a sequential scan, the function sees rows the statement has already
+  changed. The answer is the same whether the function's query runs in
+  parallel workers or not.
+
+This is tracked in #2267, part of #2064. Until it is fixed, read the table
+through an index in these statements. For the third case, a plan that reads the
+inner side once also avoids it, such as a hash join or a `Materialize` node.
 
 ## Row locking
 
