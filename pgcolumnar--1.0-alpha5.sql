@@ -3544,3 +3544,14 @@ $tier$;
 
 COMMENT ON FUNCTION pgcolumnar.tier_partition(regclass, name, text, interval)
 	IS 'move a cold columnar partition to a Parquet file, attached in its place as a foreign partition with the same name, bounds, grants and comment, in one transaction at READ COMMITTED (#1295). Holds ACCESS EXCLUSIVE on the parent for the catalog steps; every lock waits at most lock_wait. Returns rows moved';
+
+-- Merge runs of small, settled row groups online (#2254): each a group of fewer
+-- than min_fill * stripe_row_limit rows, all-visible to every transaction, with
+-- no other live group between them. Returns the number of groups retired.
+CREATE FUNCTION pgcolumnar.merge_small_groups(tablename regclass, min_fill float8 DEFAULT 0.5)
+	RETURNS bigint
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_merge_small_groups';
+
+COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
+	IS 'merge runs of small, all-visible, adjacent row groups into full ones online; returns the groups retired (#2254)';

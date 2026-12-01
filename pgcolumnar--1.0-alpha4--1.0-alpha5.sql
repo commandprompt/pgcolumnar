@@ -2488,3 +2488,14 @@ COMMENT ON FUNCTION pgcolumnar.iceberg_rest_tables(text, text[])
 -- fresh install and an upgraded one converge.
 COMMENT ON FUNCTION pgcolumnar.parquet_schema(text)
 	IS 'report the columns of a Parquet file, one row per column read_parquet declares, and the PostgreSQL type each maps to: a list or struct under its own name, other nesting one row per leaf (#1893); for a directory or glob, of its first file; field_id is the SchemaElement field id Iceberg projects by, NULL when the writer emitted none (Phase G scan core, #388)';
+
+-- Merge runs of small, settled row groups online (#2254): each a group of fewer
+-- than min_fill * stripe_row_limit rows, all-visible to every transaction, with
+-- no other live group between them. Returns the number of groups retired.
+CREATE FUNCTION pgcolumnar.merge_small_groups(tablename regclass, min_fill float8 DEFAULT 0.5)
+	RETURNS bigint
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_merge_small_groups';
+
+COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
+	IS 'merge runs of small, all-visible, adjacent row groups into full ones online; returns the groups retired (#2254)';

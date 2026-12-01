@@ -109,6 +109,7 @@ int			pgcolumnar_maintenance_hold_ms = 0;	/* dev/test fault injection */
 int			pgcolumnar_rewrite_lock_timeout = 10000;	/* ms; 0 waits without limit (#2074) */
 int			pgcolumnar_vm_set_hold_ms = 0;	/* dev/test: #2059 second-pass race */
 int			pgcolumnar_flush_hold_ms = 0;	/* dev/test: #2266 flush catalog order */
+int			pgcolumnar_merge_hold_ms = 0;	/* dev/test: #2254 merge between choosing and locking */
 int			pgcolumnar_row_bytes_limit_test = 0;	/* dev/test: #2178 row size limit */
 int			pgcolumnar_vm_set_release_hold_ms = 0;	/* dev/test: #2268 set-to-release window */
 int			pgcolumnar_delete_flush_hold_ms = 0;	/* dev/test: #2268 flush lock-to-row window */
@@ -5389,6 +5390,16 @@ _PG_init(void)
 	 * row_group row, so a test can run a reader in that window. Superuser-only
 	 * and off by default.
 	 */
+	DefineCustomIntVariable("pgcolumnar.merge_hold_ms",
+							"Dev/test: wait this many ms in merge_small_groups after it "
+							"chooses its runs and before it locks the first one.",
+							NULL,
+							&pgcolumnar_merge_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
 	DefineCustomIntVariable("pgcolumnar.flush_hold_ms",
 							"Dev/test: wait this many ms in a row-group flush before "
 							"its row_group catalog row is inserted.",

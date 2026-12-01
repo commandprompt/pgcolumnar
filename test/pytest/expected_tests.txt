@@ -2923,4 +2923,10 @@ guard_tests 914
 # test_the_how_to_parquet_reads_return_the_exported_rows_by_name and
 # test_a_narrower_or_swapped_column_list_as_the_how_to_says, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 6986
+# cluster_tests 6986 -> 7021 for #2254's 35 tests in the new test_row_group_merge.py: merge_small_groups merges
+# 2500 single-row groups and keeps every row, index answer and item pointer; a second call retires nothing; beside
+# an open writer it stops with 55P03; an older snapshot reads the same rows by four paths; a projection answers as
+# the plain scan; a DELETE during the merge is neither lost nor doubled; the visibility map is cleared; only
+# adjacent groups merge; and four refusals, by collection over the cluster files (the complement of NO_CLUSTER,
+# as ci.yml derives it).
+cluster_tests 7021

@@ -129,6 +129,7 @@ still reads and filters those rows. Match the verb to the damage:
 | --- | --- | --- |
 | `pgcolumnar.compact(table)` | retires row groups that are fully deleted | `ShareUpdateExclusiveLock` |
 | `pgcolumnar.compact_rewrite(table, min_deleted_fraction, max_groups)` | rewrites partially deleted groups to drop dead rows | `ShareUpdateExclusiveLock` |
+| `pgcolumnar.merge_small_groups(table, min_fill)` | merges runs of small row groups, such as single-row INSERTs leave, into full ones | `ShareUpdateExclusiveLock` |
 | `pgcolumnar.recluster(table, col [, ...])` | restores sort order online | `ShareUpdateExclusiveLock` |
 | `pgcolumnar.truncate(table)` | returns reclaimed end blocks to the OS | `ShareUpdateExclusiveLock` plus a brief conditional `AccessExclusiveLock` |
 | `pgcolumnar.recluster_hilbert(table, col [, ...])` | restores Hilbert order online | `ShareUpdateExclusiveLock` |

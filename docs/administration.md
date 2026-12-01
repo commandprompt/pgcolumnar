@@ -196,6 +196,7 @@ rewrites the relation:
 | `pgcolumnar.cluster` | `AccessExclusiveLock` | no |
 | `pgcolumnar.compact` | `ShareUpdateExclusiveLock` | yes |
 | `pgcolumnar.compact_rewrite` | `ShareUpdateExclusiveLock` | yes |
+| `pgcolumnar.merge_small_groups` | `ShareUpdateExclusiveLock` | yes |
 | `pgcolumnar.recluster` | `ShareUpdateExclusiveLock` | yes |
 | `pgcolumnar.truncate` | `ShareUpdateExclusiveLock`, plus a conditional `AccessExclusiveLock` | yes |
 | standard `VACUUM` and autovacuum | `ShareUpdateExclusiveLock` | yes |
@@ -260,6 +261,16 @@ writes continue during them:
 - `pgcolumnar.compact('events')` retires row groups that are fully deleted.
 - `pgcolumnar.compact_rewrite('events', 0.2)` rewrites row groups whose deleted
   fraction is at least the given threshold.
+- `pgcolumnar.merge_small_groups('events')` merges runs of small row groups into
+  full ones. Each statement that writes a few rows ends its own row group, so a
+  table filled by single-row INSERTs holds one row group per row. The function
+  merges adjacent groups that each hold fewer rows than `min_fill` (default 0.5)
+  times `stripe_row_limit`, and returns how many groups it retired. It waits for
+  open writers of the table, up to `pgcolumnar.rewrite_lock_timeout`, and then
+  stops with SQLSTATE 55P03, having changed nothing. Writers wait for it as they
+  wait for `compact_rewrite`; see
+  [the maintenance daemon](#the-maintenance-daemon-pgcolumnarautovacuum). The
+  daemon does not run it.
 - `pgcolumnar.recluster('events', 'customer_id')` reorders live rows on a column
   without an exclusive lock.
 

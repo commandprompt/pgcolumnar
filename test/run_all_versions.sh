@@ -314,6 +314,7 @@ SUITES=(
 	rls_direct_storage
 	rls_query_paths
 	rollup
+	row_group_merge
 	row_triggers
 	savepoint_flush
 	scan_decode_cost

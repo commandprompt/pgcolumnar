@@ -1532,6 +1532,221 @@ pgcolumnar_compact_rewrite(PG_FUNCTION_ARGS)
 	PG_RETURN_INT64(rewritten);
 }
 
+/*
+ * merge_run (#2254)
+ *		Rewrite the live rows of a run of physically adjacent row groups into
+ *		fresh, full row groups, and retire the old groups. The caller holds
+ *		every group's chunk-group lock and the storage-row lock
+ *		(lock_rewrite_groups). Returns the number of groups retired.
+ *
+ *		The same path as rewrite_one_group, over several groups: rows read
+ *		under a snapshot taken after the locks, written in row order through
+ *		the writer (which flushes at stripe_row_limit), fanned out to the
+ *		projections, and inserted into the indexes next to the old entries.
+ *		The old groups' visibility-map ranges are cleared before they are
+ *		retired, and heap MVCC keeps them readable to older snapshots.
+ */
+static int64
+merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
+		  uint64 *groups, uint64 *firstRows, uint64 *rowCounts, int k)
+{
+	Oid			relid = RelationGetRelid(rel);
+	int			natts = RelationGetDescr(rel)->natts;
+	Datum	   *values = palloc(natts * sizeof(Datum));
+	bool	   *isnull = palloc(natts * sizeof(bool));
+	PgColumnarWriteState *ws;
+	Snapshot	snap;
+	PgColumnarReadState *rs;
+	uint64		oldRn;
+	int			i;
+
+	snap = RegisterSnapshot(GetLatestSnapshot());
+	PushActiveSnapshot(snap);
+	refuse_rewrite_past_snapshot(rel, storageId, snap, groups, k);
+
+	ws = PgColumnarGetWriteState(rel);
+	rs = PgColumnarBeginRead(rel, snap, NULL, NULL, 0, NULL);
+	PgColumnarReadRestrictToGroups(rs, groups, k);
+	while (PgColumnarReadNextRow(rs, values, isnull, &oldRn))
+	{
+		uint64		newRn;
+
+		CHECK_FOR_INTERRUPTS();
+		newRn = PgColumnarWriteRow(ws, rel, values, isnull);
+		PgColumnarProjectionFanoutRow(rel, ws, newRn, values, isnull);
+		PgColumnarIndexInsertRow(ris, rel, values, isnull, newRn);
+	}
+	PgColumnarEndRead(rs);
+	PgColumnarFlushWriteStateForRelation(relid);
+
+	for (i = 0; i < k; i++)
+	{
+		PgColumnarVMClearForRowRange(rel, firstRows[i], rowCounts[i]);
+		PgColumnarRetireGroup(storageId, groups[i]);
+	}
+
+	PopActiveSnapshot();
+	UnregisterSnapshot(snap);
+	pfree(values);
+	pfree(isnull);
+	return k;
+}
+
+static int
+rowgroup_first_row_cmp(const ListCell *a, const ListCell *b)
+{
+	uint64		fa = ((NativeRowGroupMetadata *) lfirst(a))->firstRowNumber;
+	uint64		fb = ((NativeRowGroupMetadata *) lfirst(b))->firstRowNumber;
+
+	return (fa < fb) ? -1 : (fa > fb) ? 1 : 0;
+}
+
+/*
+ * pgcolumnar_merge_small_groups_rel (#2254)
+ *		Merge runs of small, settled row groups. A group is a candidate when it
+ *		holds fewer than min_fill * stripe_row_limit rows and VACUUM's own test
+ *		finds it all-visible (PgColumnarComputeAllVisibleGroups): no delete,
+ *		and committed before every running snapshot, so no open transaction
+ *		owns its rows. A run is a stretch of candidates with no other live
+ *		group between them, by first row number, so only physically adjacent
+ *		groups merge and row order is kept. A run is merged only when it has at
+ *		least two groups and at least min_fill * stripe_row_limit rows in all,
+ *		so a merged group is never small enough to qualify again, and an
+ *		unchanged table merges nothing on a second call. Returns the number of
+ *		groups retired.
+ */
+static int64
+pgcolumnar_merge_small_groups_rel(Relation rel, double minFill)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	Oid			relid = RelationGetRelid(rel);
+	uint64		limit = (uint64) pgcolumnar_effective_stripe_row_limit(relid);
+	uint64		threshold = (uint64) (minFill * (double) limit);
+	Snapshot	snap;
+	List	   *rgList;
+	List	   *visible;
+	ListCell   *lc;
+	Bitmapset  *candidate = NULL;
+	PgColumnarIndexInsertState *ris = NULL;
+	int64		retired = 0;
+	int			n;
+	int			i;
+	uint64	   *groups;
+	uint64	   *firstRows;
+	uint64	   *rowCounts;
+
+	refuse_rewrite_with_pending_triggers(rel);
+
+	PgColumnarFlushWriteStateForRelation(relid);
+	PgColumnarFlushDeleteVectorForRelation(rel);
+	PgColumnarReconcileFreeList(rel);
+
+	visible = PgColumnarComputeAllVisibleGroups(storageId, PgColumnarOldestXmin(rel));
+	foreach(lc, visible)
+	{
+		PgColumnarRowRange *r = (PgColumnarRowRange *) lfirst(lc);
+
+		if (r->rowCount < threshold)
+			candidate = bms_add_member(candidate, (int) r->groupNumber);
+	}
+
+	snap = RegisterSnapshot(GetLatestSnapshot());
+	rgList = PgColumnarReadRowGroupList(storageId, snap);
+	UnregisterSnapshot(snap);
+	list_sort(rgList, rowgroup_first_row_cmp);
+
+	n = list_length(rgList);
+	groups = palloc(sizeof(uint64) * (n + 1));
+	firstRows = palloc(sizeof(uint64) * (n + 1));
+	rowCounts = palloc(sizeof(uint64) * (n + 1));
+
+	/* dev/test (#2254): a pause between choosing the runs and locking them */
+	{
+		long		remaining = (long) pgcolumnar_merge_hold_ms;
+
+		while (remaining > 0)
+		{
+			long		slice = Min(remaining, 1000L);
+			int			rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+									   slice, PG_WAIT_EXTENSION);
+
+			if (rc & WL_LATCH_SET)
+				ResetLatch(MyLatch);
+			CHECK_FOR_INTERRUPTS();
+			remaining -= slice;
+		}
+	}
+
+	i = 0;
+	while (i < n)
+	{
+		int			k = 0;
+		uint64		rows = 0;
+
+		while (i < n)
+		{
+			NativeRowGroupMetadata *rg = list_nth(rgList, i);
+
+			if (rg->rowCount == 0 || !bms_is_member((int) rg->groupNumber, candidate))
+				break;
+			groups[k] = rg->groupNumber;
+			firstRows[k] = rg->firstRowNumber;
+			rowCounts[k] = rg->rowCount;
+			rows += rg->rowCount;
+			k++;
+			i++;
+		}
+		if (k >= 2 && rows >= threshold)
+		{
+			lock_rewrite_groups(rel, storageId, groups, k);
+			if (ris == NULL)
+				ris = PgColumnarIndexInsertBegin(rel, false);
+			retired += merge_run(rel, ris, storageId, groups, firstRows, rowCounts, k);
+		}
+		if (k == 0)
+			i++;
+	}
+	if (ris != NULL)
+		PgColumnarIndexInsertEnd(ris);
+
+	COLUMNAR_ASSERT_NO_OVERLAP(storageId);
+	return retired;
+}
+
+PG_FUNCTION_INFO_V1(pgcolumnar_merge_small_groups);
+Datum
+pgcolumnar_merge_small_groups(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	double		minFill = PG_ARGISNULL(1) ? 0.5 : PG_GETARG_FLOAT8(1);
+	Relation	rel;
+	int64		retired;
+
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("table name cannot be null")));
+	if (isnan(minFill) || minFill <= 0.0 || minFill > 1.0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("min_fill must be a number above 0 and at most 1")));
+
+	PgColumnarRequireTableOwnerByOid(relid);
+	rel = table_open(relid, ShareUpdateExclusiveLock);
+	if (!PgColumnarIsColumnarRelation(relid))
+	{
+		table_close(rel, ShareUpdateExclusiveLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("relation \"%s\" is not a columnar table",
+						RelationGetRelationName(rel))));
+	}
+	pgcolumnar_maintenance_hold();
+	retired = pgcolumnar_merge_small_groups_rel(rel, minFill);
+	table_close(rel, NoLock);
+	PG_RETURN_INT64(retired);
+}
+
 /* -------------------------------------------------------------------------
  * Z-order (Morton) clustering (Phase F2)
  *

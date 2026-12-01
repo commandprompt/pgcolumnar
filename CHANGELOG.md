@@ -18,6 +18,19 @@ true until the next version shipped.
 
 ### Added
 
+- `pgcolumnar.merge_small_groups(table, min_fill)`, a new function, merges runs
+  of small row groups into full ones online (#2254). Each statement that writes a
+  few rows ends its own row group: 2000 autocommit single-row INSERTs made 2000
+  row groups and 16 MB, which only `pgcolumnar.vacuum` merged, under
+  `AccessExclusiveLock`. The function takes `ShareUpdateExclusiveLock`. It
+  merges physically adjacent, all-visible groups that each hold fewer than
+  `min_fill` (default 0.5) times `stripe_row_limit` rows, keeps their row order,
+  and returns the number of groups it retired. It merges a run only when the run
+  holds at least that many rows in all, so a second call on an unchanged table
+  merges nothing. `compact_rewrite` and its return value are unchanged. The
+  maintenance daemon does not run it yet. docs/administration.md and
+  docs/best-practices.md. `test/row_group_merge.sh` and `test_row_group_merge.py`.
+
 - `pgcolumnar.objstore_pin_reads`, a new setting, turns off the version pin of a
   remote read (#1866). It is on by default. Since #1805 a remote read sends the
   HEAD's ETag as `If-Match`, so a server whose ETag changes on every request for
