@@ -361,7 +361,9 @@ check "a snapshot taken after pgcolumnar.vacuum committed reads the table while 
 	"$os_old_a" "ok|$os_old_before"
 
 # Every read path refuses, not only the scan above: the vectorized aggregate, an
-# index scan, a TID scan, a TID range scan, and a projection scan. The older snapshot plans the query itself, after the vacuum, and sees an
+# index scan, a TID scan, a TID range scan, and a read of the projection's storage. Since #2300 an
+# older snapshot no longer plans a projection the vacuum rewrote, so the projection path is reached
+# through pgcolumnar.read_projection. The older snapshot plans the query itself, after the vacuum, and sees an
 # empty table, so its plan can differ from a new session's: the premise is read
 # from its own EXPLAIN (rs_plan), and the index and TID paths turn the custom scan
 # off so the planner cannot pick it instead.
@@ -374,7 +376,7 @@ os_paths="agg|SELECT count(*) FROM %s|Columnar Vectorized Aggregates
 idx|SELECT sum(a) FROM %s WHERE a BETWEEN 10 AND 20|Index.* Scan using
 tid|SELECT sum(a) FROM %s WHERE ctid = '(0,1)'|Tid Scan
 tidr|SELECT count(*) FROM %s WHERE ctid < '(1,1)'|Tid Range Scan
-proj|SELECT sum(a) FROM (SELECT a, c FROM %s WHERE c BETWEEN 10 AND 20 OFFSET 0) s|Columnar Projection: p"
+proj|SELECT count(*) FROM pgcolumnar.read_projection('%s', 'p')|Function Scan on read_projection"
 while IFS='|' read -r p sql node; do
 	t="rs_os_p_$p"
 	os_mk "$t" pgcolumnar proj

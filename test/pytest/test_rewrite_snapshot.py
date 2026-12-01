@@ -531,7 +531,7 @@ OS_PATHS = (
     ("idx", "SELECT sum(a) FROM {t} WHERE a BETWEEN 10 AND 20", r"Index.* Scan using"),
     ("tid", "SELECT sum(a) FROM {t} WHERE ctid = '(0,1)'", "Tid Scan"),
     ("tidr", "SELECT count(*) FROM {t} WHERE ctid < '(1,1)'", "Tid Range Scan"),
-    ("proj", "SELECT sum(a) FROM (SELECT a, c FROM {t} WHERE c BETWEEN 10 AND 20 OFFSET 0) s", "Columnar Projection: p"),
+    ("proj", "SELECT count(*) FROM pgcolumnar.read_projection('{t}', 'p')", "Function Scan on read_projection"),
 )
 OS_PATH_NAMES = ["agg", "idx", "tid", "tidr", "proj"]
 OS_NOCS = ["SET LOCAL pgcolumnar.enable_custom_scan = off", "SET LOCAL enable_seqscan = off",
