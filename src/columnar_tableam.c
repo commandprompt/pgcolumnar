@@ -3062,6 +3062,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 * live here and fall with the transaction's memory.
 			 */
 			PgColumnarGroupMemoReset(false);
+			PgColumnarSelfMemoReset(false);
 			break;
 		case XACT_EVENT_COMMIT:
 		case XACT_EVENT_ABORT:
@@ -3079,6 +3080,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 * transaction's memory teardown right after.
 			 */
 			PgColumnarGroupMemoReset(false);
+			PgColumnarSelfMemoReset(false);
 			break;
 		default:
 			break;
@@ -3109,6 +3111,13 @@ pgcolumnar_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			 * re-judged xmin every time; the reset restores that. (#709)
 			 */
 			PgColumnarGroupMemoReset(true);
+
+			/*
+			 * The aborted subtransaction's catalog rows stop being visible to
+			 * SnapshotSelf with no write, so the SnapshotSelf memo is stale
+			 * (#2168).
+			 */
+			PgColumnarSelfMemoInvalidate();
 			break;
 		case SUBXACT_EVENT_COMMIT_SUB:
 			PgColumnarWriteStatePromoteSubXact(mySubid, parentSubid);

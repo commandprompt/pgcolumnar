@@ -96,6 +96,7 @@ SUITES=(
 	export_sink
 	fdw_plan_privilege
 	fk_referencing
+	fk_self_liveness
 	fsst_margin
 	fsst_verdict_cache
 	fuzz

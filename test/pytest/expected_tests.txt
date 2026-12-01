@@ -2902,4 +2902,10 @@ guard_tests 914
 # byte-exact round trips of the special values Arrow can hold through import_arrow and pyarrow, with their
 # premise). test_arrow_import.py loses two checks inside one test and no test. By collection over the cluster
 # files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 6958
+# cluster_tests 6958 -> 6978 for #2168's twenty tests in the new test_fk_self_liveness.py: six premises
+# (the reader twice, the measured child's 40 groups, the measured INSERT's rows, the index reading, two children
+# numbering their rows alike), two cost bounds, six controls (immediate and deferred refusals, a parent of the
+# same transaction, of the same statement, inserted later, a self-referencing foreign key), four invalidation
+# and per-storage arms, the unique check's dirty snapshot, and the crash count, by collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 6978
