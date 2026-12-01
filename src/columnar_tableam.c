@@ -3104,6 +3104,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 * live here and fall with the transaction's memory.
 			 */
 			PgColumnarGroupMemoReset(false);
+			PgColumnarSelfMemoReset(false);
 			break;
 		case XACT_EVENT_COMMIT:
 		case XACT_EVENT_ABORT:
@@ -3121,6 +3122,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 * transaction's memory teardown right after.
 			 */
 			PgColumnarGroupMemoReset(false);
+			PgColumnarSelfMemoReset(false);
 			break;
 		default:
 			break;
@@ -3151,6 +3153,13 @@ pgcolumnar_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			 * re-judged xmin every time; the reset restores that. (#709)
 			 */
 			PgColumnarGroupMemoReset(true);
+
+			/*
+			 * The aborted subtransaction's catalog rows stop being visible to
+			 * SnapshotSelf with no write, so the SnapshotSelf memo is stale
+			 * (#2168).
+			 */
+			PgColumnarSelfMemoInvalidate();
 			break;
 		case SUBXACT_EVENT_COMMIT_SUB:
 			PgColumnarWriteStatePromoteSubXact(mySubid, parentSubid);
@@ -3410,12 +3419,16 @@ pgcolumnar_executor_end(QueryDesc *queryDesc)
 	PgColumnarFlushDeleteVectorsOfSubXact(GetCurrentSubTransactionId());
 
 	/*
-	 * The fetch cache is scoped to a statement, so release it here rather than
-	 * waiting for transaction end. Without this a statement that filled every
-	 * slot pins them for the rest of the transaction, and a session sitting idle
-	 * in transaction after one UPDATE holds them indefinitely.
+	 * The fetch cache is scoped to a top-level statement, so delete its memory
+	 * when one ends rather than waiting for transaction end. Clearing only its
+	 * descriptors here, as this did before, left the contexts allocated and
+	 * unreachable until the transaction ended: once #2179 held a column past
+	 * the cap, that was the whole decoded column per statement, and per call
+	 * of a function that ran a query. A nested statement (SPI) leaves the
+	 * cache to the statement around it; see PgColumnarReleaseFetchCache.
 	 */
-	PgColumnarDiscardFetchCache();
+	if (pgcolumnar_exec_depth == 0)
+		PgColumnarReleaseFetchCache();
 	/* same statement scope for the group-list memo; its contexts are live */
 	PgColumnarGroupMemoReset(true);
 }
@@ -4391,8 +4404,15 @@ pgcolumnar_process_utility_counted(PlannedStmt *pstmt, const char *queryString,
 	}
 	PG_END_TRY();
 
+	/*
+	 * A top-level utility statement ended. Fetches its queries made, such as
+	 * a DO block's, ended one level down and left the fetch cache to it.
+	 */
 	if (pgcolumnar_exec_depth == 0)
+	{
 		PgColumnarObjStoreStatementEnd();
+		PgColumnarReleaseFetchCache();
+	}
 }
 
 /*

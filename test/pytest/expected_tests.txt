@@ -2928,7 +2928,27 @@ guard_tests 914
 # join, hash recheck, parallel, partitions, same transaction, GiST reorder), 8 decode counts, 4 plan target lists, 6
 # writes (two RETURNINGs, SET, triggers, a concurrent UPDATE and the row after it) and the crash count, by
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7032 -> 7052 for #2168's twenty tests in the new test_fk_self_liveness.py: six premises
+# (the reader twice, the measured child's 40 groups, the measured INSERT's rows, the index reading, two children
+# numbering their rows alike), two cost bounds, six controls (immediate and deferred refusals, a parent of the
+# same transaction, of the same statement, inserted later, a self-referencing foreign key), four invalidation
+# and per-storage arms, the unique check's dirty snapshot, and the crash count, by collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7052 -> 7054 for #2168's review round: the deferrable-unique recheck arm of
+# test_fk_self_liveness.py, its premise (the 3500-row INSERT spans 4 row groups) and the check (23505, nothing
+# added, with an FK on the same table filling the SnapshotSelf memo first), by collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7054 -> 7059 for #2179: five tests in test_native_fetch_bigcap.py (a column wider than the fetch
+# cache's cap held while fetches stay in its group, a group left and revisited, one group holding such columns at a
+# time, an UPDATE of every row over groups wider than the cap with its heap comparison, and a fetch into a new group
+# dropping every column held past the cap). By collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+# cluster_tests 7059 -> 7063 for the #2179 review: four tests in test_native_fetch_bigcap.py (the fetch cache's
+# memory ends with its top-level statement, a DO block releases its fetches, a function that fetches per row strands
+# nothing and leaves the outer values intact, and a query per row leaves the outer statement's cache). By collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
 # cluster_tests 6916 -> 6918 for #2272 in test_statement_self_visibility.py: with the custom scan off, a premise that
 # the function's query is a Parallel Seq Scan in workers, and the UPDATE calling it runs and answers as serially.
 # restated after the merge of origin/main 8483d495 (#2300, #2302, #2308): 7032 + 2 = 7034.
-cluster_tests 7034
+# restated after the merge of origin/main 4dde928f (#2305, #2307): 7063 + 2 = 7065.
+cluster_tests 7065
