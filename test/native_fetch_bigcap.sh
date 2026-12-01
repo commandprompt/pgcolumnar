@@ -180,15 +180,20 @@ check_ratio "a group left and then revisited decodes its wide column once per vi
 	"$BI" "$B1" "5"
 
 # How many columns wider than the cap the fetch cache holds once that fetch is
-# done, read in the same transaction, where the cache lives. 1 is the payload of
-# the first group, which the fetch ended in. Before #2179 it was 0, since the
-# column was released after each fetch. A fix that never released the second
-# group's would hold 2.
-HELD=$(q_last "$FORCE_INDEX $INTERLEAVED;
-	SELECT count(*) FROM pg_backend_memory_contexts
-	 WHERE name = 'columnar fetch column' AND total_bytes > $CAP;")
+# done, read inside the same statement: HELDQ is an InitPlan of the aggregate's
+# output, so it runs after the scan has fed the aggregate every row. The cache is
+# released when the top-level statement ends, so a later statement would read 0
+# whatever the fetch held. 1 is the payload of the first group, which the fetch
+# ended in. Before #2179 it was 0, since the column was released after each
+# fetch. A fix that never released the second group's would hold 2.
+HELDQ="(SELECT count(*) FROM pg_backend_memory_contexts
+         WHERE name = 'columnar fetch column' AND total_bytes > $CAP)"
+INTERLEAVED_HELD="SELECT $HELDQ, sum(length(payload)) FROM bigcap WHERE $KEXPR BETWEEN 10 AND 200"
+check_num "premise: the interleaved fetch read inside one statement is an index scan on the second key" \
+	"$(pgc_uses_row_fetch "$FORCE_INDEX" "$INTERLEAVED_HELD" | grep -c yes)" "1"
+HELD=$(q_last "$FORCE_INDEX $INTERLEAVED_HELD")
 check_num "only the group being fetched holds a column wider than the cap (#2179)" \
-	"$HELD" "1"
+	"${HELD%%|*}" "1"
 
 # ---------------------------------------------------------------------------
 # A narrow projection over a wide group.
@@ -346,9 +351,143 @@ check_num "premise: the two-column fetch is an index scan" \
 	"$(pgc_uses_row_fetch "$FORCE_INDEX" "$TWOWIDE" | grep -c yes)" "1"
 check "premise: the two-column fetch reads three full rows" \
 	"$(q_last "$FORCE_INDEX $TWOWIDE")" "$((3 * 2 * 262144))"
+# Read inside the statement, as HELD above is.
+TWOWIDE_HELD="SELECT $HELDQ, sum(length(v) + length(w)) FROM twowide WHERE id IN (1001, 1002, 1141)"
+check_num "premise: the two-column fetch read inside one statement is an index scan" \
+	"$(pgc_uses_row_fetch "$FORCE_INDEX" "$TWOWIDE_HELD" | grep -c yes)" "1"
+TWOHELD=$(q_last "$FORCE_INDEX $TWOWIDE_HELD")
 check_num "a fetch into a new group drops every column the last group held past the cap (#2179)" \
-	"$(q_last "$FORCE_INDEX $TWOWIDE;
-		SELECT count(*) FROM pg_backend_memory_contexts
-		 WHERE name = 'columnar fetch column' AND total_bytes > $CAP;")" "2"
+	"${TWOHELD%%|*}" "2"
+
+# ---------------------------------------------------------------------------
+# The fetch cache's memory ends with its top-level statement (#2179 review).
+#
+# ExecutorEnd used to clear only the cache's descriptors. Its contexts hang off
+# TopTransactionContext, so they stayed allocated, unreachable, until the
+# transaction ended. Before #2179 that stranded little, since a column past the
+# cap was released after each fetch. Holding it made it a whole decoded column
+# per statement: six one-row fetches from a 175 MB column held 1,050 MB until
+# COMMIT on PG17. This table is one group of 140 rows of 256 KB, so its value
+# column decodes to 36 MB, past the cap.
+#
+# Each of six statements in one transaction fetches one row by index, and reads
+# the largest fetch-cache column while it runs (an InitPlan of its aggregate, so
+# after the fetch). That is the premise: each of them decoded the column past
+# the cap. Afterwards, still in the transaction, the fetch cache's contexts must
+# add up to at most one such column (on #2179's first head, six), and none may
+# remain (its statement has ended). The first bound allows 1.5 columns, so that
+# one held column and its small neighbours pass and two columns do not: a cache
+# kept until the next statement's fetch resets it holds one column plus 8 KB.
+# ---------------------------------------------------------------------------
+psql_run "DROP TABLE IF EXISTS stmtcap;
+	CREATE TABLE stmtcap (id int, v text) USING pgcolumnar;
+	SELECT pgcolumnar.set_options('stmtcap', compression => 'none');
+	INSERT INTO stmtcap SELECT id, v FROM bigupd_h WHERE id <= 1140;
+	CREATE INDEX stmtcap_id ON stmtcap (id); ANALYZE stmtcap;" >/dev/null 2>&1
+check "premise: the statement-scope fixture is one group of 140 rows that decodes past the cap" \
+	"$(q "SELECT count(*) || ',' || sum(row_count) || ',' || count(*) FILTER (WHERE row_count * 262144 > $CAP)
+	        FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('stmtcap')")" "1,140,1"
+COLQ="(SELECT coalesce(max(total_bytes), 0) FROM pg_backend_memory_contexts
+        WHERE name = 'columnar fetch column')"
+check_num "premise: a one-row fetch from the statement-scope fixture is an index scan" \
+	"$(pgc_uses_row_fetch "$FORCE_INDEX" "SELECT $COLQ, max(length(v)) FROM stmtcap WHERE id = 1001" | grep -c yes)" "1"
+STMTS=""
+for k in 1001 1002 1003 1004 1005 1006; do
+	STMTS="$STMTS SELECT $COLQ, max(length(v)) FROM stmtcap WHERE id = $k;"
+done
+SIXOUT="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+	-d "$PGC_DB" -Atq -c "$FORCE_INDEX BEGIN; $STMTS
+	SELECT 'after', count(*), coalesce(sum(total_bytes), 0) FROM pg_backend_memory_contexts
+	 WHERE name = 'columnar fetch column'; COMMIT;" 2>/dev/null)" || true
+# one column: the smallest of the six largest-column readings
+ONECOL=$(awk -F'|' '$2 == 262144 { if (m == "" || $1 < m) m = $1 } END { print m + 0 }' <<<"$SIXOUT")
+DECODED=$(awk -F'|' -v cap="$CAP" '$2 == 262144 && $1 > cap { n++ } END { print n + 0 }' <<<"$SIXOUT")
+AFTERN=$(awk -F'|' '$1 == "after" { print $2 }' <<<"$SIXOUT")
+AFTERB=$(awk -F'|' '$1 == "after" { print $3 }' <<<"$SIXOUT")
+echo "-- six one-row statements: one column ${ONECOL} bytes; after them ${AFTERN:-?} contexts, ${AFTERB:-?} bytes"
+check_num "premise: each of six statements in one transaction decoded a column past the cap" \
+	"$DECODED" "6"
+check "six statements in one transaction leave at most one column past the cap allocated (#2179)" \
+	"$(awk -v a="${AFTERB:-x}" -v c="$ONECOL" 'BEGIN {
+		if (a !~ /^[0-9]+$/ || c <= 0) print "not measured: after=[" a "] one column=[" c "]";
+		else if (a + 0 <= 1.5 * c) print "within";
+		else printf "%d bytes, %.2f columns of %d\n", a, a / c, c }')" "within"
+check_num "the fetch cache's memory is released when its top-level statement ends (#2179)" \
+	"${AFTERN:-x}" "0"
+
+# A DO block is a utility statement: the queries it runs end one level down,
+# inside it, and leave the cache to it. When it returns, the cache goes. The
+# premise reads the cache inside the DO block's own fetch, as the six above do,
+# and hands it out through a setting.
+DOOUT=$(q_last "$FORCE_INDEX BEGIN;
+	DO \$\$ DECLARE n bigint; l int;
+	BEGIN
+		SELECT $HELDQ, max(length(v)) INTO n, l FROM stmtcap WHERE id = 1001;
+		PERFORM set_config('pgc.do_held', n || ',' || l, false);
+	END \$\$;
+	SELECT current_setting('pgc.do_held') || ';' || count(*) FROM pg_backend_memory_contexts
+	 WHERE name = 'columnar fetch column'; COMMIT;")
+echo "-- DO block: held inside it, value length; contexts after it: ${DOOUT:-?}"
+check "premise: the DO block's fetch decoded a column past the cap" "${DOOUT%%;*}" "1,262144"
+check_num "a DO block's fetches are released when the DO block ends (#2179)" "${DOOUT#*;}" "0"
+
+# ---------------------------------------------------------------------------
+# A function that runs a query per row, inside a statement that fetches past
+# the cap (#2179 review).
+#
+# Each query the function runs ends inside the outer statement. Its end must not
+# delete the cache under the outer statement, nor clear only the descriptors,
+# which stranded a column per call: 20 rows held 734 MB within one statement on
+# PG17 at #2179's first head. A deleted cache cannot corrupt the outer values,
+# since a fetch copies what it returns, so the correctness arm is backed by a
+# memory arm and a buffers arm.
+#
+# fetchwide() fetches one row of twowide by index, whose v decodes past the cap;
+# the outer statement fetches stmtcap's wide values by index and calls it per row.
+# The values must be heap's, no backend may die, and the cache, read inside the
+# statement after its last row, may hold at most one column past the cap.
+# ---------------------------------------------------------------------------
+psql_run "CREATE OR REPLACE FUNCTION fetchwide(i int) RETURNS text LANGUAGE plpgsql AS \$\$
+	DECLARE r text;
+	BEGIN SELECT md5(v) INTO r FROM twowide WHERE id = i; RETURN r; END \$\$;
+	CREATE OR REPLACE FUNCTION catlookup(i int) RETURNS int LANGUAGE plpgsql AS \$\$
+	DECLARE r int;
+	BEGIN SELECT count(*) INTO r FROM pg_class WHERE oid = i; RETURN r; END \$\$;" >/dev/null 2>&1
+CRASH0=$(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null || true)
+NESTED="SELECT $HELDQ, md5(string_agg(id || ':' || md5(v) || ':' || fetchwide(id), ',' ORDER BY id))
+          FROM stmtcap WHERE id BETWEEN 1001 AND 1006"
+check_num "premise: the outer statement of the per-row function is an index scan" \
+	"$(pgc_uses_row_fetch "$FORCE_INDEX" "$NESTED" | grep -c yes)" "1"
+check_num "premise: the per-row function's query is an index scan" \
+	"$(pgc_uses_row_fetch "$FORCE_INDEX" "SELECT md5(v) FROM twowide WHERE id = 1001" | grep -c yes)" "1"
+NESTOUT=$(q_last "$FORCE_INDEX $NESTED")
+CRASH1=$(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null || true)
+echo "-- per-row function: held past the cap ${NESTOUT%%|*}, crashes ${CRASH0:-?} -> ${CRASH1:-?}"
+check_text "a function that fetches per row leaves the outer statement's wide values intact (#2179)" \
+	"${NESTOUT#*|}" \
+	"$(q "SELECT md5(string_agg(id || ':' || md5(v) || ':' || md5(v), ',' ORDER BY id))
+	        FROM bigupd_h WHERE id BETWEEN 1001 AND 1006")"
+check_num "no backend died running a function that fetches per row (#2179)" \
+	"$(( ${CRASH1:-0} - ${CRASH0:-0} ))" "0"
+check "a function that fetches per row strands no column past the cap (#2179)" \
+	"$(awk -v n="${NESTOUT%%|*}" 'BEGIN {
+		if (n !~ /^[0-9]+$/) print "not measured: [" n "]";
+		else if (n + 0 <= 1) print "within";
+		else print n " columns past the cap held" }')" "within"
+
+# And the cache survives such a call. catlookup() runs a catalog query per row and
+# fetches nothing columnar. When its end cleared or deleted the cache, the outer
+# statement decoded its wide column again on every row: ten rows cost ten times
+# one. Kept, they cost about one. A bound of 3 sits well clear of both.
+PERROW="SELECT sum(length(v) + catlookup(id)) FROM stmtcap WHERE id BETWEEN 1001 AND"
+check_num "premise: the outer statement of the per-row catalog query is an index scan" \
+	"$(pgc_uses_row_fetch "$FORCE_INDEX" "$PERROW 1010" | grep -c yes)" "1"
+P1=$(q_bufs "$PERROW 1001")
+P10=$(q_bufs "$PERROW 1010")
+echo "-- per-row catalog query buffers: 1 row = ${P1}, 10 rows = ${P10}"
+check_num "premise: one row with a per-row catalog query touched a measurable number of buffers" \
+	"$([ "${P1:-0}" -gt 100 ] && echo 1 || echo "no (${P1:-none} buffers)")" "1"
+check_ratio "a function that runs a query per row leaves the outer statement's wide column cached (#2179)" \
+	"$P10" "$P1" "3"
 
 pgc_summary

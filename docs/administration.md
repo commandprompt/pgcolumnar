@@ -374,8 +374,11 @@ decoded columns between fetches.
 
 What a DBA needs to know about it:
 
-- It holds up to four row groups per backend, and it is per statement. The
-  entries are released when the statement ends, not at commit.
+- It holds up to four row groups per backend, and it is per statement. Its
+  memory is freed when the top-level statement ends, not at commit. Queries
+  that a function or a `DO` block runs share the cache of the statement that
+  runs them. Before the #2179 review, the end of every statement only forgot
+  the entries, and their memory stayed allocated until the transaction ended.
 - It caps the decoded bytes it retains at 32 MB. A column that does not fit is
   kept only while fetches stay in its row group. Only one row group keeps such
   columns at a time. A fetch into another row group releases them, and the next

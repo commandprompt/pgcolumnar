@@ -2928,4 +2928,8 @@ guard_tests 914
 # time, an UPDATE of every row over groups wider than the cap with its heap comparison, and a fetch into a new group
 # dropping every column held past the cap). By collection over the cluster files (the complement of NO_CLUSTER, as
 # ci.yml derives it).
-cluster_tests 6991
+# cluster_tests 6991 -> 6995 for the #2179 review: four tests in test_native_fetch_bigcap.py (the fetch cache's
+# memory ends with its top-level statement, a DO block releases its fetches, a function that fetches per row strands
+# nothing and leaves the outer values intact, and a query per row leaves the outer statement's cache). By collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 6995

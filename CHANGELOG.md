@@ -699,7 +699,11 @@ true until the next version shipped.
   row group, and releases it when a fetch goes to another row group, so only
   one row group holds one at a time. The 40,000-row `UPDATE` takes 2.3 seconds.
   An index scan whose rows alternate between row groups still decodes the
-  column again on each return to its group. docs/administration.md and
+  column again on each return to its group. The cache's memory is freed when
+  the top-level statement ends. Before, the end of a statement only forgot
+  the cache's entries, so each statement left a whole decoded column
+  allocated until the transaction ended. A function that ran a query left one
+  per call. docs/administration.md and
   docs/limitations.md. `test/native_fetch_bigcap.sh` and
   `test_native_fetch_bigcap.py`.
 

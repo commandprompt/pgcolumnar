@@ -4081,7 +4081,11 @@ PgColumnarFreeLivenessCache(PgColumnarLivenessCache *cache)
  *
  * Entries live in contexts under TopTransactionContext, so an abort or commit
  * frees them without a hook; PgColumnarDiscardFetchCache() clears the descriptors
- * to match.
+ * to match. The end of a top-level statement deletes them sooner, with
+ * PgColumnarReleaseFetchCache(), because by then they are still live and
+ * nothing will use them again: clearing only the descriptors there stranded
+ * them until the transaction ended, a whole decoded column per statement once
+ * #2179 held columns past the cap.
  * ------------------------------------------------------------------------- */
 
 /*
@@ -4359,14 +4363,43 @@ pgcolumnar_fetch_release_beyond_cap(PgColumnarFetchGroup *keep)
 
 /*
  * PgColumnarDiscardFetchCache
- *		Forget every cached group. The contexts hang off TopTransactionContext
- *		and are already gone by the time this runs at transaction end, so this
- *		only clears the descriptors that pointed at them.
+ *		Forget every cached group, at transaction end only. The contexts hang
+ *		off TopTransactionContext and fall with it, so this only clears the
+ *		descriptors that pointed at them. Anywhere else the contexts are live,
+ *		and clearing their descriptors strands them until the transaction ends:
+ *		use PgColumnarReleaseFetchCache there.
  */
 void
 PgColumnarDiscardFetchCache(void)
 {
 	memset(columnarFetchCache, 0, sizeof(columnarFetchCache));
+	columnarFetchHolder = NULL;
+	columnarFetchClock = 0;
+	columnarFetchFmtOk = false;
+}
+
+/*
+ * PgColumnarReleaseFetchCache
+ *		Delete every cached group's memory and forget it, while the
+ *		transaction is still live: at the end of a top-level statement.
+ *
+ *		Not at the end of a nested one. A function called per row runs its
+ *		queries through SPI, each ending inside the outer statement. Deleting
+ *		there would cost the outer statement its cache once per row, and
+ *		nothing needs it: every value a fetch hands back is copied into the
+ *		caller's context (PgColumnarDecodeValue), and a deferred slot holds a
+ *		row number, not a pointer into a column. A nested statement leaves the
+ *		cache to the outer one, whose entries are keyed by command id, so
+ *		anything filled under another command is reset on its next fetch.
+ */
+void
+PgColumnarReleaseFetchCache(void)
+{
+	int			i;
+
+	for (i = 0; i < COLUMNAR_FETCH_CACHE_ENTRIES; i++)
+		pgcolumnar_fetch_entry_reset(&columnarFetchCache[i]);
+	columnarFetchHolder = NULL;
 	columnarFetchClock = 0;
 	columnarFetchFmtOk = false;
 }
