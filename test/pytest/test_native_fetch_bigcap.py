@@ -47,11 +47,20 @@ def _index_scan(c, sql):
 
 def _bufs(c, sql):
     """-> the buffers EXPLAIN (ANALYZE, BUFFERS) reports for `sql`, after one warming run,
-    summed as the shell's awk sums them: every shared/read/hit token's digits."""
+    summed as the shell's awk sums them: every shared/read/hit token's digits.
+
+    The measured run is on a NEW session, as the shell's is: its warming run and its
+    measured run are two psql calls. Measuring on the warming connection left out the
+    new session's catalog reads, which were noise while a narrow fetch decoded the
+    whole wide group; once it decodes only its columns (#2057) the ratio of the narrow
+    arm was 159/51 here against 438/330 in the shell, over the same fetches."""
     total = 0
     with _Sets(c, FORCE_INDEX):
         c.execute(f"EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, FORMAT TEXT) {sql}").fetchall()
-        for (line,) in c.execute(f"EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, FORMAT TEXT) {sql}"):
+    with psycopg.connect(c.info.dsn, autocommit=True) as m:
+        for setting in FORCE_INDEX:
+            m.execute(f"SET {setting}")
+        for (line,) in m.execute(f"EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, FORMAT TEXT) {sql}").fetchall():
             if "Buffers:" not in line:
                 continue
             for tok in line.split():
