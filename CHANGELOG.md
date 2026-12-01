@@ -2028,7 +2028,13 @@ true until the next version shipped.
   until `pgcolumnar.vacuum` renumbers it. The writer refuses to add rows to such
   a table: it checks only where the new run would end, so a table that an older
   version pushed past the end is refused too. The tests also reserve a run that
-  ends exactly at the last row number, and one row number more.
+  ends exactly at the last row number, and one row number more. A later test
+  walks short transactions up to the end, as the issue's reproduction did, and
+  checks each symptom the issue reported on the rows near the end: no row's
+  item pointer lies past the largest one, `(4294967294,291)`; an index
+  scan, a TID scan and a TID range scan find them all; a DELETE through the
+  index or through the columnar scan deletes one; and the primary key stores no
+  duplicate, of a key near the end or of one from the start.
   docs/limitations.md. `test/native_writer.sh` and `test_native_writer.py`.
 - An INSERT into a columnar table after a rewrite in the same transaction now
   keeps its rows (#2067). The rewrite is ALTER COLUMN TYPE, or any ALTER that
