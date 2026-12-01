@@ -689,6 +689,24 @@ true until the next version shipped.
 
 ### Fixed
 
+- An `UPDATE` of every row of a table with wide rows is no longer quadratic
+  (#2179). An `UPDATE` fetches each old row by its row number. The fetch cache
+  keeps at most 32 MB of decoded columns, and a column that did not fit was
+  released after each fetch, so the next row decoded it again. A column that
+  decodes past 32 MB in one row group was therefore decoded once per row: on
+  PostgreSQL 18, 5,000 rows of 8 KB took 225 seconds and 40,000 did not finish
+  in ten minutes. The cache now keeps such a column while fetches stay in its
+  row group, and releases it when a fetch goes to another row group, so only
+  one row group holds one at a time. The 40,000-row `UPDATE` takes 2.3 seconds.
+  An index scan whose rows alternate between row groups still decodes the
+  column again on each return to its group. The cache's memory is freed when
+  the top-level statement ends. Before, the end of a statement only forgot
+  the cache's entries, so each statement left a whole decoded column
+  allocated until the transaction ended. A function that ran a query left one
+  per call. docs/administration.md and
+  docs/limitations.md. `test/native_fetch_bigcap.sh` and
+  `test_native_fetch_bigcap.py`.
+
 - Foreign-key checks on a pgcolumnar referencing table no longer read the whole
   row-group catalog for every row (#2168). Since #2131, `RI_FKey_check` gets a real
   answer from the table under SnapshotSelf. That path was not memoized, so each

@@ -245,8 +245,10 @@ check that could refuse such a move. See
   `pgcolumnar.enable_column_projection = off`.
 
   A second cause remains. The statement keeps decoded columns only up to a size
-  limit. The columns that do not fit are decoded again on each fetch. So a fetch
-  of many wide text columns still slows down as the columns get wider.
+  limit. The columns that do not fit are kept only while fetches stay in one
+  row group (#2179). A fetch that comes back to their row group from another
+  one decodes them again. So an index scan whose rows alternate between row
+  groups still slows down as the columns get wider.
 
   The planner charges the decode by the width of the columns, not by their
   number. But it still charges for every column up to the last one read, as
@@ -256,6 +258,12 @@ check that could refuse such a move. See
   multiplied by the row group size. It still costs several times more than heap.
   The reason is that each changed row is marked and written again, and not
   changed in place.
+- An `UPDATE` of every row of a table with wide rows no longer costs the number of
+  rows multiplied by the row group size (#2179). An `UPDATE` fetches each old row
+  by its row number. A column can decode to more than 32 MB in one row group.
+  Such a column was decoded again for every row, so 40,000 rows of 8 KB did not
+  finish in ten minutes. It is now decoded once per row group, and the same `UPDATE` takes
+  about 2 seconds on PostgreSQL 18. Heap takes under 0.1 seconds for it.
 
 ## Bulk load and import throughput
 
