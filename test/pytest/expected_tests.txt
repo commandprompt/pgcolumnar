@@ -2832,6 +2832,41 @@ guard_tests 915
 # special values Parquet can hold through read_parquet, import_parquet, pyarrow, parallel_export_parquet and
 # tier_partition), less the 3 retired tests in test_parquet_export_stats.py on the old fold to null. By
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6780 -> 6783, #2273: three tests in test_projections.py (add_projection after waiting for an
+# INSERT, COPY, 2-worker parallel_copy, UPDATE, DELETE or rolled-back INSERT, at READ COMMITTED and at REPEATABLE
+# READ; rebuild_projections, an ALTER TABLE that materializes a declaration, and drop_projection after waiting for
+# an INSERT), by collection of that file (41 here) and over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it): 6783 collected.
+# restated after the merge of origin/main 727a659e (#2283): 6800 + 3 = 6803.
+# restated after the merge of origin/main a6db7f73 (#2290): 6819 + 3 = 6822.
+# restated after the merge of origin/main fcf78e7f (#2292): 6853 + 3 = 6856.
+# cluster_tests 6626 -> 6679 for #2247 in test_statement_self_visibility.py: the self-read shapes and premises
+# (18), a self-join calling a function that reads the table (1), a BEFORE ROW trigger writing its own table (1),
+# guard shapes (10: a nested read, a hash join, a materialized inner scan, an INSERT SELECT, a duplicate key, an
+# AFTER ROW trigger, and parallel premises and scans by the custom scan off and on), and for the review of #2269
+# the probes S1, R2, R3 (two isolation levels), R4 and R5 (6), a STABLE function's parallel index scan (premise
+# and 3) and its parallel sequential scan against serial (premise and 3, at two settings: 8), a parallel index scan without
+# shared_preload_libraries (1), and one registry copy per parallel query (a loop of parallel queries, a
+# rescanned Gather with its premise, and no leak warning: 4), one test per check,
+# by collection of that file (1 on main 503f05f9, 54 here),
+# restated after the merges of origin/main 1a126cdb, 02d7c185, 503f05f9 and 1fa34ea1 (6538 -> 6586 before them;
+# 6639 + 53 = 6692 after #2161; 6647 + 53 = 6700 after main f321a612).
+# cluster_tests 6700 -> 6706 for the third review of #2269 in test_statement_self_visibility.py: the copy's lifetime,
+# a premise that the queries run a Gather, W (a write before each of 2,000 parallel queries), E (2,000 failing
+# parallel queries in EXCEPTION blocks), a premise that the function runs a parallel index-only scan, V (that scan
+# inside the INSERT sees the statement's earlier rows) and A (no crash after failed parallel queries), by collection
+# of that file (54 -> 60).
+# restated after the merge of origin/main 899f788f (#2277): 6657 + 59 = 6716.
+# restated after the merge of origin/main dd3dca87 (#2275): 6662 + 59 = 6721.
+# restated after the merge of origin/main 63036dd3 (#2278): 6663 + 59 = 6722.
+# restated after the merge of origin/main 874b6dfe (#2192, #2268, #2173, #2190, #2176): 6776 + 59 = 6835.
+# restated after the merge of origin/main 343a1c7c (#2287, #2285, #2286): 6780 + 59 = 6839.
+# restated after the merge of origin/main 727a659e (#2283): 6800 + 59 = 6859.
+# restated after the merge of origin/main c82fa09a (#2290, #2293): 6819 + 59 = 6878.
+# cluster_tests 6878 -> 6879 for the fifth review of #2269 in test_statement_self_visibility.py: a cursor opened
+# before a DELETE keeps another transaction's earlier delete (mutant MM2b), by collection of that file (60 -> 61).
+# restated after the merge of origin/main fcf78e7f (#2292): 6853 + 60 = 6913.
+# restated after the merge of origin/main 7b41691d (#2289): 6856 + 60 = 6916.
 # cluster_tests 5580 -> 5596 for #2093's sixteen tests (the documented examples run as written, in
 # test_native_cluster.py, test_parquet_import.py, test_rollup.py and test_parallel_copy.py), by collection
 # over the cluster files (the complement of NO_CLUSTER) after the merge of main 3dd019fe: 5571 tests
@@ -2862,7 +2897,8 @@ guard_tests 915
 # restated after the merge of origin/main 727a659e (#2283): 6800 + 26 = 6826.
 # restated after the merge of origin/main a6db7f73 (#2290): 6819 + 26 = 6845.
 # restated after the merge of origin/main fcf78e7f (#2292): 6853 + 26 = 6879.
-# cluster_tests 6879 -> 6881 for #2204's two tests in test_parallel_copy.py (the slot refusal pages quote
+# restated after the merge of origin/main 3282f02b (#2289, #2269): 6916 + 26 = 6942.
+# cluster_tests 6942 -> 6944 for #2204's two tests in test_parallel_copy.py (the slot refusal pages quote
 # both messages; four workers are refused for the coordinator at max_worker_processes = 2), by collection
 # over the cluster files (the complement of NO_CLUSTER) on #2159's head b47d956b: 6881 tests collected.
-cluster_tests 6881
+cluster_tests 6944
