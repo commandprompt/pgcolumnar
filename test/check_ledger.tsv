@@ -1488,6 +1488,16 @@ doc_parallel_premise	doc_parallel_premise	the fixture holds several row groups, 
 doc_parallel_premise	doc_parallel_premise	the group counters were read, not blank	15;16;17;18;19	2026-10-21	EXPLAIN stops printing Columnar Chunk Groups Read;pgcolumnar.enable_custom_scan boots false (columnar_tableam.c)
 doc_parallel_premise	doc_parallel_premise	the page still names a narrow query	15;16;17;18;19	2026-10-21	docs/limitations.md stops naming a narrow query
 doc_parallel_premise	doc_parallel_premise	the sel plan is exactly one columnar scan node	15;16;17;18;19	2026-10-21	pgcolumnar.enable_custom_scan boots false (columnar_tableam.c)
+docs_sql_blocks	docs_sql_blocks	every doc-run marker in how-to.md is needs or fixture, directly above a sql fence	15;16;17;18;19	2026-12-01	docs/how-to.md: the hll block's marker misspelt as doc-run: need:
+docs_sql_blocks	docs_sql_blocks	every doc-run marker in sql-reference.md is needs or fixture, directly above a sql fence	15;16;17;18;19	never	-
+docs_sql_blocks	docs_sql_blocks	every doc-run marker in user-guide.md is needs or fixture, directly above a sql fence	15;16;17;18;19	2026-12-01	docs/user-guide.md: a doc-run needs marker put above a paragraph, not a sql fence
+docs_sql_blocks	docs_sql_blocks	every sql block in how-to.md runs as written, or names what it needs	15;16;17;18;19	2026-12-01	docs/how-to.md at main 4dde928f: 27 blocks fail on a fresh database, among them a /data/ file no example writes and the tables h, fact, readings and devices no example creates
+docs_sql_blocks	docs_sql_blocks	every sql block in sql-reference.md runs as written, or names what it needs	15;16;17;18;19	2026-12-01	docs/sql-reference.md at main 4dde928f: 39 blocks fail, the page naming no events table;docs/sql-reference.md: the parallel_copy example creates events again (events_load put back to events)
+docs_sql_blocks	docs_sql_blocks	every sql block in user-guide.md runs as written, or names what it needs	15;16;17;18;19	2026-12-01	docs/user-guide.md at main 4dde928f: 11 blocks fail, among them /data/ files no example writes and the CDC example creating a second events table
+docs_sql_blocks	docs_sql_blocks	premise: the runner reads every sql fence of how-to.md	15;16;17;18;19	never	-
+docs_sql_blocks	docs_sql_blocks	premise: the runner reads every sql fence of sql-reference.md	15;16;17;18;19	never	-
+docs_sql_blocks	docs_sql_blocks	premise: the runner reads every sql fence of user-guide.md	15;16;17;18;19	never	-
+docs_sql_blocks	docs_sql_blocks	premise: the server reports its major	15;16;17;18;19	never	-
 docs_style	docs_style	CHANGELOG.md carries no em or en dash	15;16;17;18;19	2026-10-21	CHANGELOG.md: a line with an em dash
 docs_style	docs_style	CHANGELOG.md has a union merge driver, so two entries do not conflict	15;16;17;18;19	2026-10-21	.gitattributes: the CHANGELOG.md merge=union line removed
 docs_style	docs_style	META.json names the base install script of the version VERSION holds	15;16;17;18;19	2026-10-22	META.json: provides.pgcolumnar.file names pgcolumnar--1.0-alpha4--1.0-alpha5.sql

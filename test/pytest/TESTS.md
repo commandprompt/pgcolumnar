@@ -419,6 +419,7 @@ behaviour, the source of that number is named.
 - [371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events](#371-test_rewrite_pending_triggerspy-a-whole-table-rewrite-refuses-a-table-with-pending-trigger-events)
 - [372. test_index_fetch_needed_columns.py: an index fetch decodes the columns its scan reads](#372-test_index_fetch_needed_columnspy-an-index-fetch-decodes-the-columns-its-scan-reads)
 - [373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized](#373-test_fk_self_livenesspy-a-foreign-key-checks-snapshotself-liveness-answer-is-memoized)
+- [374. test_docs_sql_blocks.py: every sql block in the how-to, user guide and SQL reference runs as written](#374-test_docs_sql_blockspy-every-sql-block-in-the-how-to-user-guide-and-sql-reference-runs-as-written)
 
 ## 1. How to read a test in here
 
@@ -16081,3 +16082,28 @@ Removal proof, in both harnesses on PG 17 and 18: on main the two cost checks ar
 | `test_a_self_referencing_fk_is_refused` | control: a self-referencing foreign key on a pgcolumnar table is refused with 0A000 |
 | `test_the_unique_check_sees_another_sessions_group` | a unique check that probed once in the statement still finds the group another session flushed afterwards, waits for it to commit, and refuses the duplicate with 23505 |
 | `test_no_backend_was_terminated` | no backend was terminated by a signal |
+
+## 374. test_docs_sql_blocks.py: every sql block in the how-to, user guide and SQL reference runs as written
+
+The twin of `test/docs_sql_blocks.sh`, with the same 10 check names (#2093). #2159 fixed the eight examples #2093 listed, each with its own check. Nothing ran the other blocks of the three pages. This file runs all of them: each page in a fresh database with the extension created, its blocks in page order, each on its own connection, with `'/data/` and `'/tmp/` moved into a directory the server can write.
+
+A page says what a block needs with an HTML comment directly above its fence. `<!-- doc-run: needs: WHAT -->` marks a block that needs an outside resource (an object store, an Iceberg table or REST catalog, hll, pg_partman, a role), and the block is not run. `<!-- doc-run: fixture` ... `-->` holds SQL that runs before the block and makes the tables and files the page does not. One need a server can answer is read: `needs: PostgreSQL 18 or later` runs the block on 18 and later, and skips it before (`pgcolumnar.analyze` needs 18). Any other `doc-run:` comment, or one that is not directly above a sql fence, is refused.
+
+This file reads the pages with its own parser and runs each block through psycopg, split into statements as psql splits them (not inside quotes, dollar quotes or comments). `\gexec` is run as psql runs it; `\set ON_ERROR_STOP` and `\timing` are skipped; any other meta-command fails its block. The fixture resets the two `ALTER SYSTEM` settings the how-to makes, because the worker's cluster is shared.
+
+Red on main's pages, in both harnesses on PG 18: the three run checks, with the same 77 blocks failing in each. With one fix reverted (the SQL reference's `parallel_copy` example creating `events` again), the SQL reference's run check is red. With a marker misspelt `need:`, the how-to's marker and run checks are red. With a marker above a paragraph, the user guide's marker check is red. With the how-to's `analyze` example, marked for PostgreSQL 18, pointed at a missing table, its run check is red on 18, so the block is run there.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_server_reports_its_major` | premise: the server's major, read from `server_version_num`, is a number from 13 up |
+| `test_the_runner_reads_every_sql_fence_of_the_how_to` | premise: the reader finds as many sql blocks in how-to.md as a fence count by a second rule |
+| `test_the_runner_reads_every_sql_fence_of_the_user_guide` | premise: the same for user-guide.md |
+| `test_the_runner_reads_every_sql_fence_of_the_sql_reference` | premise: the same for sql-reference.md |
+| `test_how_to_doc_run_markers` | every `doc-run:` comment in how-to.md is `needs:` with a resource or `fixture` with SQL, directly above a sql fence |
+| `test_user_guide_doc_run_markers` | the same for user-guide.md |
+| `test_sql_reference_doc_run_markers` | the same for sql-reference.md |
+| `test_how_to_blocks_run_as_written` | every block of how-to.md not marked `needs:` runs, after its fixture if it has one |
+| `test_user_guide_blocks_run_as_written` | the same for user-guide.md |
+| `test_sql_reference_blocks_run_as_written` | the same for sql-reference.md |

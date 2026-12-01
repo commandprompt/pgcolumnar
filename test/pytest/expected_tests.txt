@@ -2957,4 +2957,8 @@ guard_tests 915
 # cluster_hilbert (4), the delete before the rewrite, the delete in progress, the rewriter's xmin, a newer snapshot
 # with an older transaction open, one test per read path (agg, idx, tid, tidr, proj: 5), the older snapshot's
 # INSERT, and the daemon arm: 17, by collection of that file (18 -> 35).
-cluster_tests 7082
+# cluster_tests 7082 -> 7092 for #2093: ten tests in test_docs_sql_blocks.py (the server reports its major, and per
+# page of the how-to, the user guide and the SQL reference: the reader finds every sql fence, every doc-run marker is
+# needs or fixture above a sql fence, and every block runs as written or names what it needs). By collection over
+# the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7092
