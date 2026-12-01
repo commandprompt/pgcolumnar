@@ -17,7 +17,9 @@ is rows + 20 for row_group, and 20 for delete_vector.
 
 The correctness arms are the memo's invalidation: a group flushed, and a delete mark
 flushed, after SET CONSTRAINTS ... IMMEDIATE filled the memo mid-transaction; a delete in
-the second of two groups; and two children that number their rows alike. Controls:
+the second of two groups; two children that number their rows alike; and a deferrable
+unique constraint's recheck, which also asks under SnapshotSelf, of a row in a group
+flushed after the FK checks on the same table filled the memo. Controls:
 immediate and deferred refusals, a parent inserted in the same transaction or statement,
 and a self-referencing foreign key, which pgcolumnar refuses with 0A000.
 
@@ -275,6 +277,23 @@ def fk(pgc_cluster):
                         "SET CONSTRAINTS c2_fk_a IMMEDIATE",
                         "COMMIT"]), _count(dsn, "c2"), _count(dsn, "c3")])
 
+        # the memo also answers the deferrable unique recheck
+        _setup(dsn, ["CREATE TABLE u5 (k int, p int REFERENCES p, "
+                     "CONSTRAINT u5_k UNIQUE (k) DEFERRABLE INITIALLY IMMEDIATE) USING pgcolumnar",
+                     "SELECT pgcolumnar.set_options('u5', stripe_row_limit => 1000)"])
+        try:
+            with psycopg.connect(dsn, connect_timeout=10) as conn:
+                conn.execute("INSERT INTO u5 SELECT g, 1 + g % 100 FROM generate_series(1, 3500) g")
+                n = conn.execute("SELECT count(*) FROM pgcolumnar.row_group "
+                                 "WHERE storage_id = pgcolumnar.get_storage_id('u5')").fetchone()[0]
+                conn.rollback()
+            r["recheck groups"] = f"groups={n}"
+        except psycopg.Error as exc:
+            r["recheck groups"] = _failed(exc)
+        r["unique recheck"] = "|".join([
+            _xact(dsn, ["INSERT INTO u5 SELECT CASE WHEN g = 3500 THEN 1 ELSE g END, 1 + g % 100 "
+                        "FROM generate_series(1, 3500) g"]), _count(dsn, "u5")])
+
         # a self-referencing foreign key
         _setup(dsn, ["CREATE TABLE sr (id int PRIMARY KEY, parent int) USING pgcolumnar"])
         r["self reference"] = _xact(dsn, ["ALTER TABLE sr ADD FOREIGN KEY (parent) REFERENCES sr (id)"])
@@ -375,6 +394,18 @@ def test_two_children_number_their_rows_alike(fk, expect):
 def test_each_child_has_its_own_memo(fk, expect):
     expect.text(fk["per storage"], "ok|500|499",
                 "a deferred FK on one child is answered from that child's memo, not another's")
+
+
+# ---- the memo also answers the deferrable unique recheck --------------------
+
+def test_the_unique_recheck_insert_spans_four_groups(fk, expect):
+    expect.text(fk["recheck groups"], "groups=4", "premise: the unique-recheck INSERT spans 4 row groups")
+
+
+def test_the_unique_recheck_sees_the_last_group(fk, expect):
+    expect.text(fk["unique recheck"], '23505|duplicate key value violates unique constraint "u5_k"|0',
+                "a deferrable unique constraint refuses a duplicate in the last row group of an FK-checked "
+                "INSERT with 23505, and nothing is added")
 
 
 # ---- a self-referencing foreign key -----------------------------------------

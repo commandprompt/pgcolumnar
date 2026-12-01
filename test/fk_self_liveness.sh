@@ -26,7 +26,10 @@
 #  - a delete mark flushed after the memo was built must be seen, or the
 #    deferred check refuses a row the transaction already deleted;
 #  - two child tables share row numbers, so a memo that ignored the storage
-#    would answer for one from the other's groups.
+#    would answer for one from the other's groups;
+#  - a deferrable unique constraint's recheck asks under SnapshotSelf too, so a
+#    group flushed after the FK checks filled the memo must be seen by it, or a
+#    duplicate key commits.
 # Controls: immediate and deferred refusals, a parent inserted in the same
 # transaction or the same statement, and a self-referencing foreign key, which
 # pgcolumnar refuses (0A000) because the referenced table would be columnar.
@@ -201,6 +204,28 @@ check "a deferred FK on one child is answered from that child's memo, not anothe
 		SET CONSTRAINTS c2_fk_a IMMEDIATE;
 		COMMIT;")|$(q "SELECT count(*) FROM c2;")|$(q "SELECT count(*) FROM c3;")" \
 	"ok|500|499"
+
+# ---- the memo also answers the deferrable unique recheck -----------------------
+# Two more SnapshotSelf callers in core ask about the row being inserted, and both
+# reach the memo through pgcolumnar_index_fetch_tuple: unique_key_recheck fetches
+# the row it rechecks, and _bt_check_unique asks whether that row is still live
+# before it reports the conflict. A deferrable unique constraint queues a recheck
+# only for a row whose insert found a possible duplicate, here the last of 3500.
+# The FK on the same table checks every row, and those checks fill the memo before
+# the group holding the last row is flushed. A memo that missed that flush answers
+# "not live" for the last row, the recheck skips it, and a second key 1 commits.
+# The premise INSERT is the same statement without the duplicate, rolled back.
+psql_run "CREATE TABLE u5 (k int, p int REFERENCES p,
+		CONSTRAINT u5_k UNIQUE (k) DEFERRABLE INITIALLY IMMEDIATE) USING pgcolumnar;
+	SELECT pgcolumnar.set_options('u5', stripe_row_limit => 1000);" >/dev/null
+check "premise: the unique-recheck INSERT spans 4 row groups" \
+	"$(session "BEGIN;
+		INSERT INTO u5 SELECT g, 1 + g % 100 FROM generate_series(1, 3500) g;
+		SELECT 'groups=' || count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('u5');
+		ROLLBACK;" | grep '^groups=')" "groups=4"
+check "a deferrable unique constraint refuses a duplicate in the last row group of an FK-checked INSERT with 23505, and nothing is added" \
+	"$(xact "INSERT INTO u5 SELECT CASE WHEN g = 3500 THEN 1 ELSE g END, 1 + g % 100 FROM generate_series(1, 3500) g;")|$(q "SELECT count(*) FROM u5;")" \
+	'23505|duplicate key value violates unique constraint "u5_k"|0'
 
 # ---- a self-referencing foreign key -------------------------------------------
 # Parent and child in one statement would need the table to reference itself,
