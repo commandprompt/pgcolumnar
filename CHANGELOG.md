@@ -725,6 +725,20 @@ true until the next version shipped.
   object-storage `read_parquet` example, on a local file.
   The check for a postgresql.conf line in a `sql` block now also matches a
   setting name with a digit. Reported by @OffgridwithJD.
+- A statement no longer reads, through an index, the rows it wrote itself
+  (#2247). A self-join `UPDATE` through index scans computed each row from
+  another row's new value instead of its old one, a self-join `DELETE` deleted
+  only every other row, an `INSERT ... SELECT` from its own table through an
+  index range scan inserted its rows again, and an `UPDATE` that joined the same
+  target row twice failed with `no row group covers it`. A columnar row has no
+  command id of its own, so the write buffer and the delete-mark buffer now
+  record the command that wrote each row and mark, and a fetch under an MVCC
+  snapshot hides what its own command or a later one wrote, as heap does. A
+  parallel worker gets a copy of that record from its leader, so a `STABLE`
+  function's parallel query filters as a serial one does. Sequential scans
+  still see such rows in four cases, now in docs/limitations.md and tracked in
+  #2267, part of #2064.
+  `test/statement_self_visibility.sh` and `test_statement_self_visibility.py`.
 - `pgcolumnar.export_parquet` now refuses a value that Parquet cannot represent,
   instead of writing it as NULL (#2078). These are `infinity` and `-infinity` in a
   `date`, `timestamp` or `timestamptz` column (SQLSTATE 22008), and `NaN` in a
@@ -897,6 +911,19 @@ true until the next version shipped.
   write to the other's table can now deadlock, which PostgreSQL detects.
   docs/sql-reference.md and docs/limitations.md. `test/parallel_copy.sh`,
   `test/projections.sh`, `test/parallel_export_parquet.sh` and their twins.
+- `pgcolumnar.add_projection` now fills the projection with every row committed
+  before its lock was granted (#2273). When it waited for another session's open
+  write, it read the table with the snapshot its statement took before the wait,
+  so the write's rows never reached the projection: after an INSERT of 1000 rows
+  the table held 2000 and the projection 1000, and `WHERE c = 3` returned 100
+  with projection scans on and 200 with them off. INSERT, COPY, `parallel_copy`
+  and UPDATE lost rows this way. The back-fill now reads with a snapshot taken
+  after the lock. At REPEATABLE READ and SERIALIZABLE it also adds the rows the
+  transaction's own snapshot still sees and the newer one does not, such as rows
+  deleted during the wait, so inside that transaction a projection scan still
+  answers as the plain scan does. `rebuild_projections` and an `ALTER TABLE`
+  that materializes a declared projection use the same back-fill.
+  `test/projections.sh` and `test_projections.py`.
 - A lazy VACUUM no longer clears the all-visible bits of clean blocks that an
   earlier VACUUM had set, when a DELETE commits while it runs (#2170). Its
   second pass (#2059) cleared every block of its first list that had left the
