@@ -680,6 +680,67 @@ true until the next version shipped.
 
 ### Fixed
 
+- `pgcolumnar.export_arrow` now refuses a value that Arrow cannot represent,
+  instead of writing it as NULL (#2294), as `export_parquet` does since #2078.
+  These are `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`
+  column (SQLSTATE 22008), and `NaN` in a `numeric(p,s)` column written as
+  `decimal128` (SQLSTATE 0A000). Arrow's `date32` and timestamp have no infinity
+  and its `decimal128` has no NaN. The message, DETAIL and HINT are
+  `export_parquet`'s, with Arrow instead of Parquet. The error names the table
+  column, also for an array element or a composite field, and the value, and no
+  file is written. The export used to write NULL and report success, so
+  `import_arrow` and pyarrow read the values back as NULL. Float `NaN`,
+  `±Infinity` and `-0`, an unconstrained `numeric`'s `NaN` and `±Infinity`
+  (written as text), and the first and last finite dates and timestamps Arrow
+  holds still export, and `import_arrow` reads them back byte for byte.
+  docs/limitations.md, docs/sql-reference.md. `test/arrow_export.sh` and
+  `test_arrow_export.py`; `arrow_import` (both harnesses) checked that the
+  values came back as NULL, and its two checks on that are retired.
+- Eight SQL examples in docs/how-to.md, docs/user-guide.md and
+  docs/sql-reference.md now run as written (#2093). The how-to's `events`
+  table gains the `customer_id` and `order_id` columns its later examples use,
+  and its `amount` is `numeric(12,2)`. Its `cluster` and `recluster` examples
+  use `ts`, not the numeric `amount`, which `cluster` refuses. Its
+  `read_parquet` examples name every column of the file. Its `parallel_copy`
+  example reads a text file, not the CSV file with a header that `COPY` loads.
+  Its rollup example creates a columnar source, because `create_rollup`
+  refuses the partitioned `metrics`. Its two postgresql.conf snippets are
+  fenced as `conf`, not `sql`. The `parallel_copy` examples use 4 workers, not
+  8: 8 did not fit a server at the default `max_worker_processes` of 8. All
+  three pages now name `max_worker_processes` beside
+  `max_prepared_transactions`. The SQL reference's Parquet round trip names
+  the table it uses, the user guide's, whose `amount` is now `numeric(12,2)`.
+  `test/parallel_copy.sh` now runs at the default `max_worker_processes`.
+  `test/docs_style.sh`, `test/native_cluster.sh`, `test/parquet_import.sh`,
+  `test/rollup.sh`, `test/parallel_copy.sh` and their pytest twins run the
+  examples from the pages. docs/limitations.md now asks for
+  `max_prepared_transactions` at least the worker count, names
+  `max_worker_processes` too, and the pages say that a parallel query's workers
+  take slots from the same pool. The shell suites judge an example by psql's
+  exit status, through the new `psql_block` helper in `test/lib.sh`: a grep
+  for ERROR or FATAL said "ok" when the example crashed the backend. Selftest
+  part 650 checks the helper. It also checks that each suite's `run_doc` calls
+  `psql_block`, with comments ignored, makes no psql call of its own, and
+  prints the helper's verdict unchanged, and that it hands the helper the
+  page's block. The pages, docs/best-practices.md among them, now say how many
+  `max_worker_processes` slots a load needs: the worker count plus one, plus
+  the server's own workers (two on PostgreSQL 15 to 19 with pgcolumnar
+  preloaded), so four workers need 7. best-practices.md now says that
+  `max_parallel_workers` does not limit a load with an explicit worker count,
+  where it said a load needs a slot in it. The how-to, the SQL reference and
+  best-practices.md now say that with `workers` omitted, the worker count is
+  half of `max_parallel_workers`. `test/parallel_copy.sh` and its twin read that figure from the
+  pages and check that it is the sum the page gives, then restart a cluster one
+  slot short of it, where four workers fail, and at it, where they load. They
+  also load four workers at `max_parallel_workers = 0`, and at
+  `max_prepared_transactions` equal to the worker count; one below it, the load
+  is refused with SQLSTATE 55000. They read "at least the worker count" from
+  every page that names `max_prepared_transactions`. A load without a worker
+  count loads at `max_parallel_workers = 8` and is refused at 10 and 16.
+  `test/parquet_import.sh` and its twin also run the how-to's
+  object-storage `read_parquet` example, on a local file.
+  The check for a postgresql.conf line in a `sql` block now also matches a
+  setting name with a digit. Reported by @OffgridwithJD.
 - A statement no longer reads, through an index, the rows it wrote itself
   (#2247). A self-join `UPDATE` through index scans computed each row from
   another row's new value instead of its old one, a self-join `DELETE` deleted
@@ -741,6 +802,17 @@ true until the next version shipped.
   refuses such a table with SQLSTATE 23505, naming the key, and leaves it as it
   was. docs/limitations.md. `test/vacuum_unique_recheck.sh` and
   `test_vacuum_unique_recheck.py`.
+- `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` refuse
+  a table with deferred trigger events waiting in the same transaction, with
+  SQLSTATE 55006 (#2288). They gave every row a new number, so a waiting event
+  held an old item pointer, and COMMIT failed with XX000 "failed to fetch
+  tuple1 for AFTER trigger". `compact_rewrite`, `recluster` and
+  `recluster_hilbert` refuse too: they moved rows, so a deferred foreign-key
+  or unique check skipped the moved row, and COMMIT stored an orphan row or a
+  duplicate key with no error. `SET CONSTRAINTS ALL IMMEDIATE` fires the events
+  first. An open cursor on the table is still allowed: it reads every row.
+  docs/limitations.md. `test/rewrite_pending_triggers.sh` and
+  `test_rewrite_pending_triggers.py`.
 - A row too big for a pgcolumnar table is refused before anything is written,
   with SQLSTATE 54000 and a message naming the table, the row's size and the limit
   (#2178). A row's values may take at most 1056964608 bytes uncompressed (1 GiB less
