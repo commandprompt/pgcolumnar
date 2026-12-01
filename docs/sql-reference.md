@@ -3,6 +3,11 @@
 Every function is in the `pgcolumnar` schema. Types are shown as in the function
 signature. For server settings, see [Configuration reference](configuration.md).
 
+Unless a section says otherwise, the examples use the `events` table of the
+[user guide](user-guide.md#create-a-columnar-table). The file
+`/data/events.parquet` and the directory `/data/events/` hold Parquet exports of
+it.
+
 ## Table management
 
 ### pgcolumnar.alter_table_set_access_method(t text, method text)
@@ -13,6 +18,17 @@ Converts a table to another access method, for example from the default heap to
 It runs `ALTER TABLE ... SET ACCESS METHOD`, which rewrites the table in place
 and preserves its identity and dependents.
 
+<!-- doc-run: fixture
+CREATE TABLE events (id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz)
+  USING pgcolumnar;
+INSERT INTO events
+SELECT g, g % 1000, g / 100.0, 'sale', now() - g * interval '1 second' FROM generate_series(1, 5000) g;
+SELECT pgcolumnar.export_parquet('events', '/data/events.parquet');
+SELECT pgcolumnar.parallel_export_parquet('events', '/data/events', 1);
+COPY (SELECT g, g % 1000, g / 100.0, 'sale', now() - g * interval '1 second'
+        FROM generate_series(5001, 10000) g)
+  TO '/data/events.txt';
+-->
 ```sql
 SELECT pgcolumnar.alter_table_set_access_method('events', 'pgcolumnar');
 ```
@@ -67,6 +83,10 @@ HyperLogLog of 2048 registers. The standard error is about 2.3%, so most answers
 fall within 5% of the exact `count(DISTINCT value)`. It runs on any table, heap
 or columnar, and in parallel plans, where it returns the serial answer exactly.
 
+<!-- doc-run: fixture
+CREATE TABLE readings (device_id int, ts timestamptz, v float8) USING pgcolumnar;
+INSERT INTO readings SELECT g % 100, now() - g * interval '1 second', g FROM generate_series(1, 10000) g;
+-->
 ```sql
 SELECT pgcolumnar.approx_count_distinct(device_id) FROM readings;
 ```
@@ -380,6 +400,7 @@ column once instead of sampling whole rows. **PostgreSQL 18 or later.** On 17 an
 below it raises an error. It writes through `pg_restore_attribute_stats`, which does
 not exist before 18.
 
+<!-- doc-run: needs: PostgreSQL 18 or later -->
 ```sql
 SELECT pgcolumnar.analyze('events', ARRAY['customer_id']);   -- one column
 SELECT pgcolumnar.analyze('events');                         -- every column
@@ -1233,10 +1254,21 @@ load, while the fingerprint as implemented has no measurable cost.
 SELECT pgcolumnar.parallel_copy('events', '/data/events.txt', 4, true);
 ```
 
+<!-- doc-run: fixture
+COPY (SELECT g, now() - g * interval '1 second', g / 8.0 FROM generate_series(1, 5000) g)
+  TO '/data/events.txt';
+CREATE TABLE events_by_day (id bigint, ts timestamptz, val double precision)
+  PARTITION BY RANGE (ts);
+CREATE TABLE events_by_day_all PARTITION OF events_by_day
+  FOR VALUES FROM (MINVALUE) TO (MAXVALUE) USING pgcolumnar;
+COPY (SELECT g, timestamptz '2026-01-01 00:00+00' + g * interval '1 second', g / 8.0
+        FROM generate_series(1, 5000) g ORDER BY 2)
+  TO '/data/events_sorted.txt';
+-->
 ```sql
 -- single columnar table, any row order
-CREATE TABLE events (id bigint, ts timestamptz, val double precision) USING pgcolumnar;
-SELECT pgcolumnar.parallel_copy('events', '/data/events.txt', 4);   -- returns row count
+CREATE TABLE events_load (id bigint, ts timestamptz, val double precision) USING pgcolumnar;
+SELECT pgcolumnar.parallel_copy('events_load', '/data/events.txt', 4);   -- returns row count
 
 -- RANGE-partitioned target, file sorted ascending by the partition key
 SELECT pgcolumnar.parallel_copy('events_by_day', '/data/events_sorted.txt', 4);
@@ -1348,7 +1380,7 @@ parallel_export worker".
 
 ```sql
 -- single columnar table, split across 4 workers
-SELECT pgcolumnar.parallel_export_parquet('events', '/data/events_out', 4);
+SELECT pgcolumnar.parallel_export_parquet('events_load', '/data/events_out', 4);
 -- read the whole directory back as one relation
 SELECT count(*) FROM pgcolumnar.read_parquet('/data/events_out')
   AS t(id bigint, ts timestamptz, val double precision);
@@ -1481,11 +1513,11 @@ the import functions and `iceberg_scan` too, because they share the reader.
 
 ```sql
 SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet')
-  AS t(id int, ts timestamp, amount numeric(12,2));
+  AS t(id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz);
 
 -- read a whole directory
 SELECT count(*) FROM pgcolumnar.read_parquet('/data/events/')
-  AS t(id int, ts timestamp, amount numeric(12,2));
+  AS t(id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz);
 ```
 
 ### pgcolumnar.read_parquet(path text, field_ids integer[]) returns setof record
@@ -1510,6 +1542,7 @@ wrong column. Read the ids a file carries with `parquet_schema`. It does not
 list the ids of a struct's fields; the `parquet_schema` section below says how
 to find them.
 
+<!-- doc-run: needs: a Parquet file that carries field ids -->
 ```sql
 -- the file has columns alpha (id 7), beta (id 3), gamma (id 12);
 -- read gamma then alpha, by id, in that order
@@ -1614,6 +1647,7 @@ file. An object-storage URL is refused with `0A000`; see
 `42501` for a URL too. It does not resolve a table's snapshot or apply delete
 files. To read a whole table, use `iceberg_scan`.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT file_path, record_count, partition
   FROM pgcolumnar.read_avro_manifest('/data/warehouse/db/events/metadata/abc.avro');
@@ -1634,6 +1668,7 @@ a local file. An object-storage URL is refused with `0A000`; see
 `42501` for a URL too. It does not resolve a table's current snapshot or open the
 manifests it names. To read a whole table, use `iceberg_scan`.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT manifest_path, added_files_count, added_rows_count
   FROM pgcolumnar.read_manifest_list('/data/warehouse/db/events/metadata/snap-123.avro');
@@ -1655,6 +1690,7 @@ function reports the `manifest_list` path as the file records it, without
 opening it. Decode that file with `read_manifest_list`, or read the table with
 `iceberg_scan`.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT snapshot_id, operation, manifest_list
   FROM pgcolumnar.iceberg_current_snapshot('/data/warehouse/db/events/metadata/v3.metadata.json');
@@ -1709,6 +1745,7 @@ not UTF8 or SQL_ASCII, a non-ASCII string is also percent-encoded, byte by byte
 of its UTF-8 form (`city=caf%C3%A9`). So is a string that is not valid UTF-8.
 Field names follow the string rule.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT file_path, record_count, partition
   FROM pgcolumnar.iceberg_data_files('/data/warehouse/db/events/metadata/v3.metadata.json');
@@ -1822,6 +1859,7 @@ schema is not well formed. An enum value outside the Iceberg spec is refused wit
 `XX001` and the value in the message. A data file `content` or an entry
 `status` must be 0, 1 or 2. A manifest list `content` must be 0 or 1.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT id, region, sum(amount)
   FROM pgcolumnar.iceberg_scan('/data/warehouse/db/events/metadata/v3.metadata.json')
@@ -1957,6 +1995,7 @@ follows it:
 - A key can be set in more than one place. The value in `overrides` wins.
   Next comes a top-level key of the same name, and last the value in `defaults`.
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 -- URI form: the token, if any, comes from the server environment, not the query
 SELECT pgcolumnar.iceberg_rest_table_location(
@@ -2031,6 +2070,7 @@ Vended credentials do not bypass the allow-list. The endpoint is still checked.
 A table that vends no credentials is read with the ambient environment, as
 before.
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 SELECT region, sum(amount)
   FROM pgcolumnar.iceberg_rest_scan('https://catalog.example.com',
@@ -2090,6 +2130,7 @@ with SQLSTATE 22023 (#1948). The function asks for their children with
 `?parent=.` or `?parent=..`. A query value is not a path segment, so a
 normaliser leaves it alone.
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 SELECT ns, t
   FROM pgcolumnar.iceberg_rest_namespace_levels('https://catalog.example.com') AS ns,
@@ -2101,6 +2142,7 @@ SELECT ns, t
 > 0x1F. Some catalogs use `.`, such as the Apache Iceberg REST catalog. Skip
 > those rows first. On a catalog whose separator is `.`:
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 SELECT ns, t
   FROM pgcolumnar.iceberg_rest_namespace_levels('https://catalog.example.com') AS ns,
@@ -2126,6 +2168,7 @@ Lists the table names in a namespace, one per row.
 Both list functions follow the catalog's `next-page-token`, so a catalog that
 splits a list into pages is read to the end.
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 SELECT * FROM pgcolumnar.iceberg_rest_namespaces('https://catalog.example.com');
 SELECT * FROM pgcolumnar.iceberg_rest_tables('https://catalog.example.com', 'analytics');
@@ -2165,18 +2208,19 @@ reader opens them. The plan shows this as
 
 ```sql
 CREATE SERVER pq FOREIGN DATA WRAPPER pgcolumnar_parquet;
-CREATE FOREIGN TABLE events (id int, ts timestamp, amount numeric(12,2))
+CREATE FOREIGN TABLE events_parquet (id bigint, customer_id int, amount numeric(12,2),
+                             kind text, ts timestamptz)
   SERVER pq OPTIONS (path '/data/events/');
 
 -- events/dt=2026-01-01/region=eu/part-0.parquet
 CREATE FOREIGN TABLE events_p (id int, amount numeric(12,2), dt date, region text)
   SERVER pq OPTIONS (path '/data/events', partition_columns 'dt,region');
 
-SELECT sum(amount) FROM events WHERE ts >= '2026-01-01';
+SELECT sum(amount) FROM events_parquet WHERE ts >= '2026-01-01';
 
 -- EXPLAIN ANALYZE reports Row Groups, Row Groups Skipped, Row Groups Decoded,
 -- Columns Read, Columns Total, and Files.
-EXPLAIN (ANALYZE, COSTS OFF) SELECT id FROM events WHERE ts >= '2026-01-01';
+EXPLAIN (ANALYZE, COSTS OFF) SELECT id FROM events_parquet WHERE ts >= '2026-01-01';
 ```
 
 ### The pgcolumnar_iceberg foreign-data wrapper
@@ -2226,6 +2270,7 @@ are `varchar(2)`, which reads a stored `'eu  '` as `'eu'`, and `timestamp(0)`,
 which reads `00:59:59.7` as `01:00:00`. The manifest holds the stored value, so
 it does not describe the value the scan returns.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 CREATE SERVER ice FOREIGN DATA WRAPPER pgcolumnar_iceberg;
 CREATE FOREIGN TABLE events (id bigint, region text, amount int)
@@ -2388,6 +2433,7 @@ For the `pgcolumnar_parquet` foreign-data wrapper the endpoint and credentials
 come from the catalog, which keeps them out of a world-readable place. The
 non-secret settings go on the server and the secret ones go on a user mapping:
 
+<!-- doc-run: needs: an S3 object store, and a role named analyst -->
 ```sql
 CREATE SERVER s3 FOREIGN DATA WRAPPER pgcolumnar_parquet
   OPTIONS (endpoint 'https://s3.example.com', region 'us-east-1');

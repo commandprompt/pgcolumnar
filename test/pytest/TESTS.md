@@ -419,7 +419,8 @@ behaviour, the source of that number is named.
 - [371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events](#371-test_rewrite_pending_triggerspy-a-whole-table-rewrite-refuses-a-table-with-pending-trigger-events)
 - [372. test_index_fetch_needed_columns.py: an index fetch decodes the columns its scan reads](#372-test_index_fetch_needed_columnspy-an-index-fetch-decodes-the-columns-its-scan-reads)
 - [373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized](#373-test_fk_self_livenesspy-a-foreign-key-checks-snapshotself-liveness-answer-is-memoized)
-- [374. test_set_tablespace.py: SET TABLESPACE moves a columnar table](#374-test_set_tablespacepy-set-tablespace-moves-a-columnar-table)
+- [374. test_docs_sql_blocks.py: every sql block in the how-to, user guide and SQL reference runs as written](#374-test_docs_sql_blockspy-every-sql-block-in-the-how-to-user-guide-and-sql-reference-runs-as-written)
+- [375. test_set_tablespace.py: SET TABLESPACE moves a columnar table](#375-test_set_tablespacepy-set-tablespace-moves-a-columnar-table)
 
 ## 1. How to read a test in here
 
@@ -16083,7 +16084,32 @@ Removal proof, in both harnesses on PG 17 and 18: on main the two cost checks ar
 | `test_the_unique_check_sees_another_sessions_group` | a unique check that probed once in the statement still finds the group another session flushed afterwards, waits for it to commit, and refuses the duplicate with 23505 |
 | `test_no_backend_was_terminated` | no backend was terminated by a signal |
 
-## 374. test_set_tablespace.py: SET TABLESPACE moves a columnar table
+## 374. test_docs_sql_blocks.py: every sql block in the how-to, user guide and SQL reference runs as written
+
+The twin of `test/docs_sql_blocks.sh`, with the same 10 check names (#2093). #2159 fixed the eight examples #2093 listed, each with its own check. Nothing ran the other blocks of the three pages. This file runs all of them: each page in a fresh database with the extension created, its blocks in page order, each on its own connection, with `'/data/` and `'/tmp/` moved into a directory the server can write.
+
+A page says what a block needs with an HTML comment directly above its fence. `<!-- doc-run: needs: WHAT -->` marks a block that needs an outside resource (an object store, an Iceberg table or REST catalog, hll, pg_partman, a role), and the block is not run. `<!-- doc-run: fixture` ... `-->` holds SQL that runs before the block and makes the tables and files the page does not. One need a server can answer is read: `needs: PostgreSQL 18 or later` runs the block on 18 and later, and skips it before (`pgcolumnar.analyze` needs 18). Any other `doc-run:` comment, or one that is not directly above a sql fence, is refused.
+
+This file reads the pages with its own parser and runs each block through psycopg, split into statements as psql splits them (not inside quotes, dollar quotes or comments). `\gexec` is run as psql runs it; `\set ON_ERROR_STOP` and `\timing` are skipped; any other meta-command fails its block. The how-to and the SQL reference run `ALTER SYSTEM`, and the worker's cluster is shared, so the fixture resets every setting postgresql.auto.conf did not hold before the pages ran. It first reset only the how-to's two, and the SQL reference's `objstore_allowed_endpoints` reached `test_objstore_allowlist.py`, which reads its default (CI on #2312; reproduced on PG 17 by running the two files in one session, green with the fix).
+
+Red on main's pages, in both harnesses on PG 18: the three run checks, with the same 77 blocks failing in each. With one fix reverted (the SQL reference's `parallel_copy` example creating `events` again), the SQL reference's run check is red. With a marker misspelt `need:`, the how-to's marker and run checks are red. With a marker above a paragraph, the user guide's marker check is red. With the how-to's `analyze` example, marked for PostgreSQL 18, pointed at a missing table, its run check is red on 18, so the block is run there.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_server_reports_its_major` | premise: the server's major, read from `server_version_num`, is a number from 13 up |
+| `test_the_runner_reads_every_sql_fence_of_the_how_to` | premise: the reader finds as many sql blocks in how-to.md as a fence count by a second rule |
+| `test_the_runner_reads_every_sql_fence_of_the_user_guide` | premise: the same for user-guide.md |
+| `test_the_runner_reads_every_sql_fence_of_the_sql_reference` | premise: the same for sql-reference.md |
+| `test_how_to_doc_run_markers` | every `doc-run:` comment in how-to.md is `needs:` with a resource or `fixture` with SQL, directly above a sql fence |
+| `test_user_guide_doc_run_markers` | the same for user-guide.md |
+| `test_sql_reference_doc_run_markers` | the same for sql-reference.md |
+| `test_how_to_blocks_run_as_written` | every block of how-to.md not marked `needs:` runs, after its fixture if it has one |
+| `test_user_guide_blocks_run_as_written` | the same for user-guide.md |
+| `test_sql_reference_blocks_run_as_written` | the same for sql-reference.md |
+
+## 375. test_set_tablespace.py: SET TABLESPACE moves a columnar table
 
 The twin of `test/set_tablespace.sh`, with the same 30 check names (#2102). `relation_copy_data` refused every columnar table, so `ALTER TABLE ... SET TABLESPACE` and `ALTER TABLE ALL IN TABLESPACE` failed. It now copies the forks as `heapam_relation_copy_data` does: flush the shared buffers, `RelationCopyStorage` per fork (WAL-logged with `log_newpage`), and `RelationDropStorage` on the old file. The storage id lives in the metapage and no catalog row names the relfilenode, so nothing else changes. A private primary, and a streaming standby whose tablespaces are mapped to its own directories, so the moved table reaches it only through the copy's WAL; an immediate stop alone cannot show that, because the copied file survives in the page cache.
 

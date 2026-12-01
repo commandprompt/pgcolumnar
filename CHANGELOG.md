@@ -702,6 +702,26 @@ true until the next version shipped.
 
 ### Fixed
 
+- Every SQL example in docs/how-to.md, docs/user-guide.md and
+  docs/sql-reference.md now runs as written on a fresh database, or says what
+  it needs (#2093). A new suite, `test/docs_sql_blocks.sh`, and its twin
+  `test_docs_sql_blocks.py` run every `sql` block of the three pages in page
+  order, each page in its own database. On main, 77 of the 109 blocks failed.
+  A block that needs something a fresh database lacks (an object store, an
+  Iceberg table or REST catalog, hll, pg_partman, a role named `analyst`, an
+  Arrow IPC file) carries `<!-- doc-run: needs: ... -->` above its fence and
+  is not run. The `pgcolumnar.analyze` examples carry `needs: PostgreSQL 18 or
+  later`, and run on 18 and later. A block that reads a table or file the page never makes, such as
+  the how-to's `readings`, `fact` and `h` or a `/data/` file, carries a
+  `<!-- doc-run: fixture ... -->` with the SQL that makes it. The SQL reference
+  now says its examples use the user guide's `events` table. Its
+  `parallel_copy` and `parallel_export_parquet` examples use the user guide's
+  `events_load`, instead of creating a second `events` or reading `events`
+  back with another table's columns. Its `read_parquet` examples name the
+  columns of `events`, and its foreign table is `events_parquet`, not a second
+  `events`. The user guide says that its CDC example creates its own `events`
+  table. The how-to's `import_arrow` of an IPC file is a separate example,
+  because no example writes that file.
 - An `UPDATE` of every row of a table with wide rows is no longer quadratic
   (#2179). An `UPDATE` fetches each old row by its row number. The fetch cache
   keeps at most 32 MB of decoded columns, and a column that did not fit was
