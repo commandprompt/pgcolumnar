@@ -22,6 +22,8 @@
 extern void PgColumnarDiscardFetchCache(void);
 extern void PgColumnarReleaseFetchCache(void);
 extern void PgColumnarGroupMemoReset(bool contextsLive);
+extern void PgColumnarSelfMemoInvalidate(void);
+extern void PgColumnarSelfMemoReset(bool contextsLive);
 
 extern bool PgColumnarReadNextRowFiltered(PgColumnarReadState *readState,
 										Datum *values, bool *nulls,

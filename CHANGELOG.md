@@ -707,6 +707,14 @@ true until the next version shipped.
   docs/limitations.md. `test/native_fetch_bigcap.sh` and
   `test_native_fetch_bigcap.py`.
 
+- Foreign-key checks on a pgcolumnar referencing table no longer read the whole
+  row-group catalog for every row (#2168). Since #2131, `RI_FKey_check` gets a real
+  answer from the table under SnapshotSelf. That path was not memoized, so each
+  checked row read every row group of the table and the row's delete marks. A
+  20000-row INSERT into a child of 2002 row groups took 9.4 s, against 5.1 s
+  before #2131; it now takes 4.3 s. The SnapshotSelf answer is memoized until this
+  backend writes a row group or a delete mark, or a subtransaction aborts.
+  `test/fk_self_liveness.sh` and `test_fk_self_liveness.py`.
 - An index fetch decodes only the columns its index scan reads (#2057). It
   decoded every column from the first up to the highest-numbered one the query
   read, because the executor asks a slot for a prefix of its columns. On a table

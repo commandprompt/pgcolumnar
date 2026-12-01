@@ -418,6 +418,7 @@ behaviour, the source of that number is named.
 - [370. test_vacuum_unique_recheck.py: the whole-table rewrites check unique indexes when they rebuild them](#370-test_vacuum_unique_recheckpy-the-whole-table-rewrites-check-unique-indexes-when-they-rebuild-them)
 - [371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events](#371-test_rewrite_pending_triggerspy-a-whole-table-rewrite-refuses-a-table-with-pending-trigger-events)
 - [372. test_index_fetch_needed_columns.py: an index fetch decodes the columns its scan reads](#372-test_index_fetch_needed_columnspy-an-index-fetch-decodes-the-columns-its-scan-reads)
+- [373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized](#373-test_fk_self_livenesspy-a-foreign-key-checks-snapshotself-liveness-answer-is-memoized)
 
 ## 1. How to read a test in here
 
@@ -16011,3 +16012,38 @@ A column left out reads as null and nothing raises, so most tests read columns o
 | `test_needed_cols_concurrent_update` | a second UPDATE of a row another session changed waits for it (a lock wait seen in pg_stat_activity), then fails with 40001 under a 20 s lock_timeout |
 | `test_needed_cols_winner_row` | after it, every column of rows 55 to 65 hashes as on heap with only the winner's update applied |
 | `test_needed_cols_no_crash` | no `terminated by signal` in the server log during the module |
+
+## 373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized
+
+The twin of `test/fk_self_liveness.sh`, with the same 22 check names (#2168). Since #2131, `RI_FKey_check` asks a pgcolumnar referencing table whether each checked row is live under SnapshotSelf. That path was not memoized, so every check read the table's whole row-group list and the row's delete_vector rows. The SnapshotSelf memo keeps the list and the last group's delete marks until this backend writes `row_group` or `delete_vector`, or a subtransaction aborts.
+
+The cost is read as `pg_stat_get_xact_numscans` on `row_group_pkey` and `delete_vector_pkey` around a 2000-row FK-checked INSERT into a child of 40 row groups, in one transaction. The AFTER trigger's own re-fetch under SnapshotAny costs one `row_group` read per row and is not memoized, so the bound is rows + 20 for `row_group` and 20 for `delete_vector`. On main the readings are 4000 and 2000.
+
+Removal proof, in both harnesses on PG 17 and 18: on main the two cost checks are red. Without the invalidation on a `row_group` write, the immediate-orphan and flushed-orphan checks are red. Without it on a `delete_vector` write, the deleted-row check is red. With the memo's marks kept whatever the group, the second-group check is red. With a memo slot matched whatever the storage, the per-storage check is red. With the memo also serving the unique check's dirty snapshot, the unique-check check is red. Keyed by command id, or dropped at executor end, the two cost checks are red. Without the invalidation in `open_columnar_table`, or with no invalidation at all, the deferrable-unique recheck commits a duplicate key and its check is red; on main's source, which has no memo, it is green.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_xact_reports_a_clean_transaction` | premise: the reader reads `ok` for a clean transaction |
+| `test_xact_reports_an_errors_sqlstate` | premise: the reader reads 22012 and "division by zero" for `SELECT 1/0` |
+| `test_the_measured_child_has_40_groups` | premise: the measured child holds 40 flushed row groups |
+| `test_the_measured_insert_committed` | premise: the measured INSERT committed its 2000 rows (42000 in all) |
+| `test_row_group_was_read_through_its_index` | premise: `row_group_pkey` scans rose in the window, and `row_group` was never heap-scanned |
+| `test_fk_checks_add_no_row_group_read_per_row` | `row_group_pkey` scans rose by at most rows + 20. On main by 4000 |
+| `test_fk_checks_read_delete_vector_per_group` | `delete_vector_pkey` scans rose by at most 20. On main by 2000 |
+| `test_an_immediate_fk_refuses_an_orphan` | control: an orphan at row 1500 of a multi-group INSERT is refused with 23503, and nothing is added |
+| `test_an_immediate_fk_sees_a_parent_of_the_same_transaction` | control: a parent inserted earlier in the transaction satisfies 1500 child rows across flushes |
+| `test_an_immediate_fk_sees_a_parent_of_the_same_statement` | control: a parent inserted by a writable CTE of the same statement satisfies 1500 child rows |
+| `test_a_deferred_fk_refuses_an_orphan` | control: a deferred FK refuses an orphan at COMMIT with 23503 |
+| `test_a_deferred_fk_accepts_a_parent_inserted_later` | control: a deferred FK accepts an orphan whose parent is inserted later in the transaction |
+| `test_a_group_flushed_after_the_memo_is_seen` | `SET CONSTRAINTS ... IMMEDIATE` fills the memo, then a group with an orphan is flushed: COMMIT refuses it with 23503 |
+| `test_a_delete_mark_flushed_after_the_memo_is_seen` | the memo is filled with the group's marks, then the orphan is deleted: COMMIT skips it and succeeds |
+| `test_the_marks_follow_the_group` | a deleted orphan in the second of two groups is skipped at COMMIT |
+| `test_two_children_number_their_rows_alike` | premise: the first rows of two children have the same ctid |
+| `test_each_child_has_its_own_memo` | one child's deleted orphan is skipped at COMMIT while another child's memo is current |
+| `test_the_unique_recheck_insert_spans_four_groups` | premise: the 3500-row INSERT into `u5` (1000-row groups) leaves 4 row groups, read in a transaction that is rolled back |
+| `test_the_unique_recheck_sees_the_last_group` | `u5` has a deferrable `UNIQUE ... INITIALLY IMMEDIATE` and an FK. The FK checks fill the memo, then the recheck of the duplicate in row 3500 (`unique_key_recheck` and `_bt_check_unique` ask under SnapshotSelf) must find its row live: 23505, and nothing is added |
+| `test_a_self_referencing_fk_is_refused` | control: a self-referencing foreign key on a pgcolumnar table is refused with 0A000 |
+| `test_the_unique_check_sees_another_sessions_group` | a unique check that probed once in the statement still finds the group another session flushed afterwards, waits for it to commit, and refuses the duplicate with 23505 |
+| `test_no_backend_was_terminated` | no backend was terminated by a signal |

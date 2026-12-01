@@ -4442,7 +4442,8 @@ PgColumnarReleaseFetchCache(void)
  * the same MVCC snapshot content by definition. Non-MVCC snapshots (the
  * unique check's SnapshotDirty, a trigger re-fetch's SnapshotAny) never use
  * the memo: dirty visibility changes as other transactions commit, and the
- * unique path relies on seeing current state per probe.
+ * unique path relies on seeing current state per probe. SnapshotSelf, RI's
+ * snapshot, has a memo of its own below (#2168).
  *
  * The snapshot key is compared by CONTENT (xmin, xmax, curcid, xip, subxip,
  * suboverflowed, takenDuringRecovery), never by pointer: equal content means
@@ -4554,29 +4555,224 @@ pgcolumnar_group_memo_fill(PgColumnarGroupMemo *m, uint64 storageId,
 	MemoryContextSwitchTo(oldcx);
 }
 
-/* the covering group in this memo, or NULL */
+/* the group in `groups` covering rowNumber, or NULL; *last is the fast path */
 static NativeRowGroupMetadata *
-pgcolumnar_group_memo_walk(PgColumnarGroupMemo *m, uint64 rowNumber)
+pgcolumnar_groups_walk(List *groups, NativeRowGroupMetadata **last,
+					   uint64 rowNumber)
 {
 	ListCell   *lc;
 
-	if (m->lastGroup != NULL &&
-		rowNumber >= m->lastGroup->firstRowNumber &&
-		rowNumber < m->lastGroup->firstRowNumber + m->lastGroup->rowCount)
-		return m->lastGroup;
+	if (*last != NULL &&
+		rowNumber >= (*last)->firstRowNumber &&
+		rowNumber < (*last)->firstRowNumber + (*last)->rowCount)
+		return *last;
 
-	foreach(lc, m->groups)
+	foreach(lc, groups)
 	{
 		NativeRowGroupMetadata *g = (NativeRowGroupMetadata *) lfirst(lc);
 
 		if (rowNumber >= g->firstRowNumber &&
 			rowNumber < g->firstRowNumber + g->rowCount)
 		{
-			m->lastGroup = g;
+			*last = g;
 			return g;
 		}
 	}
 	return NULL;
+}
+
+/* the covering group in this memo, or NULL */
+static NativeRowGroupMetadata *
+pgcolumnar_group_memo_walk(PgColumnarGroupMemo *m, uint64 rowNumber)
+{
+	return pgcolumnar_groups_walk(m->groups, &m->lastGroup, rowNumber);
+}
+
+/* -------------------------------------------------------------------------
+ * SnapshotSelf liveness memo (#2168).
+ *
+ * RI_FKey_check asks pgcolumnar_tuple_satisfies_snapshot about every row it
+ * checks, under SnapshotSelf, and since #2131 that is a real liveness lookup.
+ * SnapshotSelf is not MVCC, so the memo above never served it: each check read
+ * the storage's whole row-group list (O(row groups) catalog tuples) and the
+ * row's delete_vector rows. 20000 FK-checked rows into a table of 2002 groups
+ * read 40 million row_group tuples.
+ *
+ * This memo keeps, per storage, the row-group list read under SnapshotSelf and
+ * the delete_vector rows of the last group asked about. Its key is the storage
+ * and a GENERATION, not the command id or a snapshot:
+ *
+ *  - SnapshotSelf sees every write this transaction made, in every command,
+ *    the current one included. Its answer does not depend on curcid, so the
+ *    command id is no part of the question. It would also be useless as a key:
+ *    RI's own SELECT ... FOR KEY SHARE uses its command, so the next check runs
+ *    under a new command id, and a cid-keyed memo was rebuilt for every row.
+ *    For the same reason the memo is not dropped at executor end, as the MVCC
+ *    memo is: RI's query ends an executor between two checks.
+ *
+ *  - The generation moves on every change THIS BACKEND makes that SnapshotSelf
+ *    would see in these two catalogs: open_columnar_table bumps it whenever it
+ *    opens row_group or delete_vector for writing. That covers a flushed row
+ *    group, a flushed delete mark, a retired group, and a storage's metadata
+ *    wipe, in this command or any later one. A subtransaction abort bumps it
+ *    too, because the rows the subtransaction wrote stop being visible to
+ *    SnapshotSelf with no write at all. A mark still buffered is not in the
+ *    catalog, and fetch_row asks the delete buffer for it on every call.
+ *
+ * What the generation does not see is another transaction committing while
+ * this one runs, which SnapshotSelf would see. That cannot change the answer
+ * for a row this transaction wrote and still holds: no other transaction can
+ * flush a group over row numbers this one reserved, nor mark or retire rows it
+ * cannot see. RI_FKey_check, the one SnapshotSelf caller in core, asks only
+ * about the row version its own transaction just wrote. For another
+ * transaction's row the memo can answer from the list it read earlier in this
+ * transaction; before #2131 that answer was "yes" without looking.
+ *
+ * Contexts hang off TopTransactionContext, like the MVCC memo's. The
+ * transaction-end callbacks clear the descriptors only.
+ * ------------------------------------------------------------------------- */
+
+#define COLUMNAR_SELF_MEMO_ENTRIES	4
+
+typedef struct PgColumnarSelfMemo
+{
+	MemoryContext cx;			/* NULL = slot empty; child of TopTransactionContext */
+	uint64		storageId;
+	uint64		generation;		/* columnarSelfMemoGeneration when filled */
+	List	   *groups;			/* NativeRowGroupMetadata nodes, in cx */
+	NativeRowGroupMetadata *lastGroup;	/* last hit, into groups */
+	MemoryContext dvcx;			/* child of cx: the cached delete_vector rows */
+	bool		dvValid;
+	uint64		dvGroup;		/* the group dvList belongs to */
+	List	   *dvList;			/* DeleteVectorMetadata nodes, in dvcx */
+	uint64		lastUsed;
+} PgColumnarSelfMemo;
+
+static PgColumnarSelfMemo columnarSelfMemo[COLUMNAR_SELF_MEMO_ENTRIES];
+static uint64 columnarSelfMemoClock = 0;
+
+static uint64 columnarSelfMemoGeneration = 0;
+
+/*
+ * PgColumnarSelfMemoInvalidate
+ *		Something SnapshotSelf sees in row_group or delete_vector changed in
+ *		this backend. Every memoized answer is stale.
+ */
+void
+PgColumnarSelfMemoInvalidate(void)
+{
+	columnarSelfMemoGeneration++;
+}
+
+/*
+ * PgColumnarSelfMemoReset
+ *		Forget every slot. contextsLive as for PgColumnarGroupMemoReset.
+ */
+void
+PgColumnarSelfMemoReset(bool contextsLive)
+{
+	int			i;
+
+	for (i = 0; i < COLUMNAR_SELF_MEMO_ENTRIES; i++)
+	{
+		if (contextsLive && columnarSelfMemo[i].cx != NULL)
+			MemoryContextDelete(columnarSelfMemo[i].cx);
+		memset(&columnarSelfMemo[i], 0, sizeof(columnarSelfMemo[i]));
+	}
+	columnarSelfMemoClock = 0;
+}
+
+/* the storage's slot, filled at the current generation */
+static PgColumnarSelfMemo *
+pgcolumnar_self_memo(uint64 storageId)
+{
+	PgColumnarSelfMemo *m = NULL;
+	MemoryContext oldcx;
+	uint64		generation = columnarSelfMemoGeneration;
+	int			i;
+
+	for (i = 0; i < COLUMNAR_SELF_MEMO_ENTRIES; i++)
+		if (columnarSelfMemo[i].cx != NULL &&
+			columnarSelfMemo[i].storageId == storageId)
+		{
+			m = &columnarSelfMemo[i];
+			break;
+		}
+
+	if (m != NULL && m->generation == generation)
+	{
+		m->lastUsed = ++columnarSelfMemoClock;
+		return m;
+	}
+
+	/* stale or absent: refill this storage's slot, an empty one, or the LRU */
+	if (m == NULL)
+	{
+		uint64		oldest = UINT64_MAX;
+
+		for (i = 0; i < COLUMNAR_SELF_MEMO_ENTRIES; i++)
+		{
+			if (columnarSelfMemo[i].cx == NULL)
+			{
+				m = &columnarSelfMemo[i];
+				break;
+			}
+			if (columnarSelfMemo[i].lastUsed < oldest)
+			{
+				oldest = columnarSelfMemo[i].lastUsed;
+				m = &columnarSelfMemo[i];
+			}
+		}
+	}
+	if (m->cx != NULL)
+		MemoryContextDelete(m->cx);
+	memset(m, 0, sizeof(*m));
+	m->cx = AllocSetContextCreate(TopTransactionContext,
+								  "columnar self-liveness memo",
+								  ALLOCSET_DEFAULT_SIZES);
+	m->dvcx = AllocSetContextCreate(m->cx, "columnar self-liveness marks",
+									ALLOCSET_SMALL_SIZES);
+	m->storageId = storageId;
+	m->generation = generation;
+	m->lastUsed = ++columnarSelfMemoClock;
+
+	/*
+	 * A read that fails here leaves the slot half filled, but the error aborts
+	 * the transaction or the subtransaction, and both forget the slot.
+	 */
+	oldcx = MemoryContextSwitchTo(m->cx);
+	m->groups = PgColumnarReadRowGroupList(storageId, SnapshotSelf);
+	MemoryContextSwitchTo(oldcx);
+	return m;
+}
+
+/*
+ * pgcolumnar_self_memo_marks
+ *		The delete_vector rows of one group under SnapshotSelf, from the memo.
+ *		Called by fetch_row just after pgcolumnar_lookup_row_group found the
+ *		group in the same slot; nothing between the two writes a catalog, so
+ *		the slot is not refilled and the group pointer stays valid.
+ */
+static List *
+pgcolumnar_self_memo_marks(uint64 storageId, uint64 groupNumber)
+{
+	PgColumnarSelfMemo *m = pgcolumnar_self_memo(storageId);
+
+	if (!m->dvValid || m->dvGroup != groupNumber)
+	{
+		MemoryContext oldcx;
+
+		MemoryContextReset(m->dvcx);
+		m->dvValid = false;
+		m->dvList = NIL;
+		oldcx = MemoryContextSwitchTo(m->dvcx);
+		m->dvList = PgColumnarReadDeleteVectorList(storageId, groupNumber,
+												   SnapshotSelf);
+		MemoryContextSwitchTo(oldcx);
+		m->dvGroup = groupNumber;
+		m->dvValid = true;
+	}
+	return m->dvList;
 }
 
 /*
@@ -4601,6 +4797,14 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 	 * with opposite verdicts. No current caller reaches this with a historic
 	 * snapshot; excluding it costs that caller the memo, never correctness.
 	 */
+	/* SnapshotSelf: the generation-keyed memo above (#2168) */
+	if (metaSnapshot != NULL && metaSnapshot->snapshot_type == SNAPSHOT_SELF)
+	{
+		PgColumnarSelfMemo *s = pgcolumnar_self_memo(storageId);
+
+		return pgcolumnar_groups_walk(s->groups, &s->lastGroup, rowNumber);
+	}
+
 	if (metaSnapshot == NULL || metaSnapshot->snapshot_type != SNAPSHOT_MVCC)
 	{
 		List	   *rgList = PgColumnarReadRowGroupList(storageId, metaSnapshot);
@@ -5070,12 +5274,17 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 rowNumber,
 	}
 	else
 	{
-		List	   *maskList = PgColumnarReadDeleteVectorList(storageId,
-													   rg->groupNumber,
-													   metaSnapshot);
+		List	   *maskList;
 		ListCell   *mlc;
 		bool		deleted = PgColumnarDeleteVectorBufferedDeleted(rel, rowNumber, snapshot);
 		bool		flushed = false;
+
+		/* under SnapshotSelf, from the memo the group came from (#2168) */
+		if (metaSnapshot != NULL && metaSnapshot->snapshot_type == SNAPSHOT_SELF)
+			maskList = pgcolumnar_self_memo_marks(storageId, rg->groupNumber);
+		else
+			maskList = PgColumnarReadDeleteVectorList(storageId, rg->groupNumber,
+												  metaSnapshot);
 
 		foreach(mlc, maskList)
 		{
