@@ -417,6 +417,8 @@ behaviour, the source of that number is named.
 - [369. test_am_oid_reinstall.py: a columnar table made after the extension is reinstalled is recognised as columnar](#369-test_am_oid_reinstallpy-a-columnar-table-made-after-the-extension-is-reinstalled-is-recognised-as-columnar)
 - [370. test_vacuum_unique_recheck.py: the whole-table rewrites check unique indexes when they rebuild them](#370-test_vacuum_unique_recheckpy-the-whole-table-rewrites-check-unique-indexes-when-they-rebuild-them)
 - [371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events](#371-test_rewrite_pending_triggerspy-a-whole-table-rewrite-refuses-a-table-with-pending-trigger-events)
+- [372. test_index_fetch_needed_columns.py: an index fetch decodes the columns its scan reads](#372-test_index_fetch_needed_columnspy-an-index-fetch-decodes-the-columns-its-scan-reads)
+- [373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized](#373-test_fk_self_livenesspy-a-foreign-key-checks-snapshotself-liveness-answer-is-memoized)
 
 ## 1. How to read a test in here
 
@@ -8168,6 +8170,8 @@ The pytest twin of `test/parquet_import.sh`, every check by the shell's name (#4
 | `test_a_partitioned_parent_is_refused` | the file exists, a leaf and a heap target import 50 rows each, and the parent is refused with 42809 and no crash |
 | `test_the_how_to_creates_its_events_table_for_parquet` | the how-to's first example creates its `events` table, in a private database (#2093) |
 | `test_the_how_to_parquet_export_runs` | the how-to's Parquet export example runs as written on that table |
+| `test_the_how_to_parquet_reads_return_the_exported_rows_by_name` | (#2196) the how-to's events rows fill every column, customer_id never equals order_id and 4500 of 5000 amounts need two decimals (premise); the first statement of each `read_parquet` example, the local and the object-storage one, returns the generator's rows when its columns are read by name, compared by md5 in id order. A column list with customer_id and order_id swapped, or amount declared `numeric(10,1)`, ran before and goes red here |
+| `test_a_narrower_or_swapped_column_list_as_the_how_to_says` | (#2196) what the how-to now states: `amount numeric(10,1)` over the file's `numeric(12,2)` returns 0.0 for 0.01 and 0.1 for 0.05, with no error, as a cast does; and with customer_id and order_id swapped in the list, customer_id returns 100001 and order_id 1001, because columns match by position |
 | `test_the_how_to_parquet_read_runs` | the how-to's Parquet read example runs on the file that export wrote: its `read_parquet` names every column |
 | `test_the_how_to_object_storage_read_runs_on_that_file` | the how-to's object-storage `read_parquet` example runs on that file too, with `s3://bucket/` pointed at the same local directory: its column list names every column (OffgridwithJD's mutant M1 on #2159) |
 | `test_the_user_guide_creates_its_events_table` | the user guide's first example creates its `events` table |
@@ -8594,7 +8598,7 @@ The pytest twin of `test/native_fetch_cache.sh` (ported for #1341), every check 
 | test | what it holds |
 | --- | --- |
 | `test_the_cache_makes_one_big_group_cost_what_ten_small_ones_do` | each reading measured the geometry it meant to, one big group costs under three times ten small ones, and the updated rows are right |
-| `test_the_scoping_guards_are_in_the_source` | the cache key includes the storage id, an earlier command's entry is rejected, a hit re-checks four fields, and the cache is discarded at executor end and transaction end |
+| `test_the_scoping_guards_are_in_the_source` | the cache key includes the storage id, an earlier command's entry is rejected, a hit re-checks four fields, and the cache is freed at executor end (`PgColumnarReleaseFetchCache()`) and its descriptors cleared at transaction end (`PgColumnarDiscardFetchCache()`), each matched as a call (#2179 review) |
 | `test_a_wide_groups_decode_scratch_does_not_blow_the_cap` | a wide group's point query drives the fetch path, costs under five times a small group's, and answers the same |
 | `test_crossing_the_cap_costs_per_column` | four and five projected columns drive the fetch path, five costs under twelve times four, and every over-cap column reads back its value |
 
@@ -8664,13 +8668,22 @@ The pytest twin of `test/native_index.sh` (ported for #1341), every check by the
 
 ## 173. test_native_fetch_bigcap.py: fetching from a row group above the cache cap
 
-The pytest twin of `test/native_fetch_bigcap.sh` (ported for #1341), every check by the shell's name. Above the 32 MB fetch-cache cap, the entry used to be dropped whole after every fetch, so each fetched row re-read the whole group (#433). The measure is buffers, a count rather than a time. The fixture's premise is its on-disk size, read back from `pgcolumnar.row_group`. Every measured query is forced onto the index path with the custom scan off, and asserts its plan. A payload wider than the cap re-decodes per fetch by design (#359). A narrow projection, and columns that fit, must still be cached.
+The pytest twin of `test/native_fetch_bigcap.sh` (ported for #1341), every check by the shell's name. Above the 32 MB fetch-cache cap, the entry used to be dropped whole after every fetch, so each fetched row re-read the whole group (#433). The measure is buffers, a count rather than a time. The fixture's premise is its on-disk size, read back from `pgcolumnar.row_group`. Every measured query is forced onto the index path with the custom scan off, and asserts its plan. A narrow projection, and columns that fit, must still be cached. A payload wider than the cap used to re-decode on every fetch (#359). Since #2179 it is held while fetches stay in its group and released when one leaves, so only one group holds such columns at a time, and an UPDATE of every row, which re-fetches each old row by number, reads each group a bounded number of times. The cache's memory is released when its top-level statement ends, and a nested statement, a function's query or a DO block's, leaves the cache to the statement around it.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_a_group_above_the_cap_is_read_once_for_what_fits` | the fixture has a group above the cap, every measured query is an index fetch, and ten rows of a narrow or a fitting projection cost under three times one row |
+| `test_a_group_above_the_cap_is_read_once_for_what_fits` | the fixture has a group above the cap, every measured query is an index fetch, and ten rows of a narrow or a fitting projection cost under three times one row (the premise that the payload re-decodes per fetch is retired by #2179) |
+| `test_a_wide_column_is_held_while_fetches_stay_in_its_group` | ten rows of the payload, which decodes past the cap alone, cost under three times one row (#2179); before #2179 they cost about ten |
+| `test_a_group_left_and_revisited` | a fetch through a second key that visits the first group for ten rows, the second for one and the first for ten more is an index scan in that order, and costs under five times one row: three decodes, where every row decoded it before #2179 (21) and a fix that did not hold the column again on return decodes it twelve times |
+| `test_only_one_group_holds_a_column_past_the_cap` | after that fetch, read inside the same statement from `pg_backend_memory_contexts` (an InitPlan of its aggregate), the fetch cache holds exactly one column over the cap (#2179): 0 before #2179, 2 when the second group's is never released |
+| `test_an_update_of_every_row_over_wide_groups` | three groups of 140, 140 and 60 rows of 256 KB (two decode past the cap): an UPDATE of every row reads under four times the table's pages, under a statement_timeout (116.6x before #2179), and leaves heap's rows by hash, each row once (#2179) |
+| `test_a_fetch_into_a_new_group_drops_every_column_held_past_the_cap` | two groups whose two columns each decode past the cap: after a fetch that ends on the first row of the second group, the cache holds exactly that group's two columns (#2179); a release only on a cache hit holds 4, one that drops only the first column it finds holds 3 |
+| `test_the_fetch_cache_ends_with_its_statement` | six statements in one transaction each fetch one row of a 140-row group whose column decodes past the cap, and each holds that column while it runs; afterwards the fetch cache's contexts add up to at most one column, and none remain (#2179 review: executor end cleared only the descriptors, so each statement stranded the column until COMMIT) |
+| `test_a_do_block_releases_its_fetches` | a DO block whose query holds a column past the cap leaves no fetch-cache context once it returns: its queries end one level down and leave the cache to it (#2179 review) |
+| `test_a_function_that_fetches_per_row` | an outer index fetch of wide values calls a plpgsql function per row that fetches another wide column by index: the outer values equal heap's, no backend dies, and inside the statement at most one column past the cap is held (#2179 review: each nested end stranded one) |
+| `test_a_query_per_row_leaves_the_outer_cache` | a function running a catalog query per row leaves the outer statement's wide column cached: ten rows cost under three times one (#2179 review) |
 | `test_caching_changes_no_row` | the first ten rows equal the same rows read in key order, and every payload is full length |
 
 ## 174. test_sorted_projection.py: vacuum_sorted reorders storage and changes no answer
@@ -12254,7 +12267,8 @@ Every test makes one check, by the shell's name. Readings are computed once, in 
 | `test_context_says_why_rebasing_works` | and says WHY rebasing works where merging does not |
 | `test_the_scan_read_sql_statements` | premise: the scan read SQL statements from the documents |
 | `test_no_documented_query_tests_pg_extension_across_databases` | no documented query tests pg_extension while listing databases |
-| `test_no_sql_block_holds_a_postgresql_conf_line` | no ```sql block in the documents holds a postgresql.conf line: a setting name and `=` in column one, or a `-- postgresql.conf` comment (#2093) |
+| `test_no_sql_block_holds_a_postgresql_conf_line` | no sql block in the documents holds a postgresql.conf line: a setting name and `=` at the fence's own indent, or a `-- postgresql.conf` comment (#2093). A fence opens at any indent and `sql` matches in any case (#2191) |
+| `test_the_conf_guard_reads_indented_and_upper_case_sql_fences` | the guard on a fixture whose answer is known: it finds the setting lines under a column-one ```` ```sql ````, an indented ```` ```sql ```` and a ```` ```SQL ````, and not a continuation line indented past its fence or a setting under an indented ```` ```conf ```` (#2191) |
 | `test_the_how_to_load_section_names_both_files` | premise: the how-to's load section names a CSV file and a parallel_copy file |
 | `test_the_how_to_parallel_copy_does_not_read_the_csv` | the how-to's parallel_copy example does not read the CSV file its COPY example loads, because parallel_copy reads text format only (#2093) |
 | `test_every_parallel_copy_section_names_both_settings` | the parallel_copy sections of the how-to, the user guide and the SQL reference each name `max_prepared_transactions` and `max_worker_processes` (#2093) |
@@ -12857,7 +12871,9 @@ The pytest twin of `test/parallel_copy.sh` (ported for #1341), every check by th
 | `test_the_sql_reference_worker_counts_fit_a_default_server` | the same for the SQL reference |
 | `test_the_documented_loads_leave_no_prepared_transaction` | no prepared transaction is left after those loads |
 | `test_every_parallel_copy_page_gives_the_same_slot_figure` | the how-to, the user guide, the SQL reference, limitations.md and best-practices.md each give the slot rule (the worker count plus one, plus the server's own background workers) and the same figure for four workers (#2093) |
-| `test_four_workers_fail_one_slot_short_of_the_documented_figure` | on a private cluster at `max_worker_processes` one below that figure, a four-worker load fails with "could not register pgcolumnar parallel_copy loader" |
+| `test_the_slot_refusal_pages_quote_both_messages` | best-practices.md and limitations.md quote both slot refusals, "could not register pgcolumnar parallel_copy coordinator" and "... loader", and SQLSTATE 53000 (no cluster; #2204) |
+| `test_four_workers_are_refused_for_the_coordinator_with_no_slot_free` | on the private cluster at `max_worker_processes = 2`, where the server's own workers hold every slot, a four-worker load is refused with SQLSTATE 53000 and the coordinator message (#2204) |
+| `test_four_workers_fail_one_slot_short_of_the_documented_figure` | on a private cluster at `max_worker_processes` one below that figure, a four-worker load fails with SQLSTATE 53000 and "pgcolumnar.parallel_copy failed: could not register pgcolumnar parallel_copy loader N of 4" (the SQLSTATE matched since #2204) |
 | `test_four_workers_load_at_the_documented_figure` | on the same cluster at the figure, the same load returns 5000 rows (OffgridwithJD's mutant M10 on #2159 turns all three red) |
 | `test_four_workers_load_at_max_parallel_workers_zero` | best-practices.md says "`max_parallel_workers` does not limit the load", and on the same cluster at the figure with `max_parallel_workers = 0`, the same load returns 5000 rows (OffgridwithJD's mutant D2 on #2159) |
 | `test_every_slot_figure_is_the_sum_the_page_gives` | on each of those five pages, the four-worker figure is 4 loaders + 1 coordinator + the slots the page says the server's own workers hold (no cluster) |
@@ -15973,3 +15989,95 @@ The fixture is 1000 rows with a `DEFERRABLE INITIALLY DEFERRED` constraint trigg
 | `test_an_online_rewrite_refuses_a_pending_foreign_key_check[recluster_hilbert]` | the same for `recluster_hilbert` |
 | `test_recluster_refuses_a_pending_unique_check` | with a deferred unique constraint's check pending for a duplicate, `recluster` refuses with 55006 and the key stays unique. Without the check COMMIT stores the duplicate |
 | `test_compact_rewrite_refuses_a_pending_foreign_key_check` | premise: `compact_rewrite` moves a row of a group it rewrites (500 rows inserted, 490 deleted, fraction 0.1); with a pending deferred foreign-key check for an orphan in that group, it refuses with 55006 and no orphan is stored |
+
+## 372. test_index_fetch_needed_columns.py: an index fetch decodes the columns its scan reads
+
+The twin of `test/index_fetch_needed_columns.sh`, with the same 46 check names (#2057). An index fetch decoded every column from the first up to the highest-numbered one the query read, because the executor asks a slot for a prefix. The fix gives an indexed columnar table's scans an exact target list and records in each projecting index scan's slot the columns it reads; a fetch decodes only those.
+
+A column left out reads as null and nothing raises, so most tests read columns of every type and position back through each way an index scan is reached and compare with a heap copy by md5. The deterministic measure is the DEBUG2 line each deferred decode logs, `decodes N of M columns`, collected from the connection's notices. Removal proof, in both harnesses on PG 17 and PG 18: on main 9 checks are red (the decode counts, which do not exist there, the target list and the reorder copy); with the counter and without the fix, 5 (`41 of 41` where `2 of 41` is wanted, and the 41-column target list); the needed set minus one column reddens 17 to 22 checks that compare with heap; ignoring whole-row references reddens the 3 whole-row reads and the whole-row decode count; dropping the filter's or the original index condition's Vars reddens the filter and hash-recheck reads.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_needed_cols_fixture` | premise: `nf` (pgcolumnar) and `nfh` (heap) each hold 5000 rows of 40 live columns of 21 types and 16 text pads, with one dropped column and one added with a default after 4000 rows; `k` holds 136 keys |
+| `test_needed_cols_nested_loop_plan` | premise: the per-column join is a Nested Loop over `Index Scan using nf_id` |
+| `test_needed_cols_each_column` | each of the 40 columns, read alone with the key through the nested loop, hashes as on heap. On main as well; the fix must keep it |
+| `test_needed_cols_all_columns` | all 40 columns read together by name (a ROW of Vars, not a whole-row Var) hash as on heap |
+| `test_needed_cols_distant_columns` | three sets of distant columns read together hash as on heap |
+| `test_needed_cols_in_list` | a point lookup by `id IN (...)` returning late columns hashes as on heap |
+| `test_needed_cols_filter_plan` | premise: the late-column filter runs on `Index Scan using nf_id` with `Filter: (nf.p16 ...)` |
+| `test_needed_cols_filter` | a filter on `p16`, which the scan does not return, selects the rows heap selects |
+| `test_needed_cols_order_by` | an `ORDER BY id LIMIT 300` through the index returning late columns hashes as on heap |
+| `test_needed_cols_backward` | the same with `ORDER BY id DESC`, a backward index scan |
+| `test_needed_cols_whole_row` | `string_agg(nf::text ...)`, a whole-row Var, hashes as on heap |
+| `test_needed_cols_row_to_json` | `row_to_json(nf)` of each fetched row hashes as on heap |
+| `test_needed_cols_row_is_not_null` | `WHERE nf IS NOT NULL`, a whole-row test in the filter only, counts the rows heap counts (a positive number) |
+| `test_needed_cols_correlated_subquery` | `(SELECT nf.last)` in the target list hashes as on heap |
+| `test_needed_cols_merge_plan` | premise: with only merge joins allowed, the join is a Merge Join over `Index Scan using nf_id` |
+| `test_needed_cols_merge_join` | the merge join, with every key twice on the outer side so restore is reached, hashes as on heap |
+| `test_needed_cols_hash_plan` | premise: the lookup on `t` uses the hash index `nf_t_h` |
+| `test_needed_cols_hash_recheck` | the hash index lookup, which rechecks `t` on every row while returning `id` and `i4`, hashes as on heap |
+| `test_needed_cols_parallel_plan` | premise: the range query runs as a `Parallel Index Scan using nf_id` |
+| `test_needed_cols_parallel` | the parallel index scan's order-free sum of row hashes matches heap's |
+| `test_needed_cols_partitions` | a nested loop into a partitioned columnar table's index scans returns the last column as on the heap partitioned table |
+| `test_needed_cols_same_transaction` | rows inserted earlier in the same transaction read back through the index as on heap |
+| `test_needed_cols_reported_plan` | premise: the reported shape (an int key and 40 text columns, 30 keys) is a Nested Loop over `Index Scan using w_id` |
+| `test_needed_cols_last_column_decodes_two` | each of the 30 fetches reading `c40` logs `decodes 2 of 41 columns`. Without the fix: `41 of 41`; on main there is no such line |
+| `test_needed_cols_two_late_columns_decode_three` | reading `c20 || c40` logs `3 of 41` per fetch |
+| `test_needed_cols_filter_on_last_column_decodes_three` | returning `c1` with a filter on `c40` logs `3 of 41` per fetch |
+| `test_needed_cols_first_column_control` | control: reading `c1` logs `2 of 2`, as without the fix |
+| `test_needed_cols_whole_row_decodes_all` | a whole-row reference logs `1 of 1` then `41 of 41` per fetch: the scan is left alone |
+| `test_needed_cols_guc_off_decodes_prefix` | with `pgcolumnar.enable_column_projection = off`, reading `c40` logs `41 of 41` |
+| `test_needed_cols_cached_plan_guc_off` | a generic plan cached with the GUC on logs `2 of 41` per fetch, and after `SET pgcolumnar.enable_column_projection = off` the same plan logs `41 of 41`: the executor half obeys the setting at run time |
+| `test_needed_cols_index_scan_output` | EXPLAIN VERBOSE: the index scan under the nested loop outputs `w.c40, w.id`. On main it outputs all 41 columns |
+| `test_needed_cols_heap_keeps_physical_tlist` | EXPLAIN VERBOSE: a heap table's index scan still outputs all 41 columns |
+| `test_needed_cols_unindexed_keeps_physical_tlist` | EXPLAIN VERBOSE: the outer seq scan of a columnar table with no index still outputs all 41 columns |
+| `test_needed_cols_guc_off_keeps_physical_tlist` | EXPLAIN VERBOSE: with the GUC off, the index scan outputs all 41 columns |
+| `test_needed_cols_gist_plan` | premise: the nearest-circle query is `Index Scan using g_c` with `Order By: (g.c <-> ...)` |
+| `test_needed_cols_distinct_distances` | premise: the 21 smallest distances are distinct, so the top 20 are defined |
+| `test_needed_cols_gist_reorder` | the reordering GiST scan returns the rows heap returns, in its order |
+| `test_needed_cols_reorder_copy_decoded_whole` | a row the reorder queue copies logs `4 of 4`: the copy is decoded whole even though the scan's last decode was partial |
+| `test_needed_cols_update_returning` | an UPDATE through the index returns, by RETURNING every column, the rows heap returns |
+| `test_needed_cols_delete_returning` | a DELETE through the index returns, by RETURNING, the rows heap returns |
+| `test_needed_cols_update_set_reads_late_columns` | an UPDATE whose SET reads `last` and `added` leaves the rows heap leaves |
+| `test_needed_cols_triggers` | AFTER UPDATE and AFTER DELETE row triggers log `OLD::text`, `NEW::text` and `OLD.last`/`NEW.last` as heap's do |
+| `test_needed_cols_for_update_refused` | premise: `SELECT ... FOR UPDATE` through the index is refused with 0A000, so no EvalPlanQual tree is built |
+| `test_needed_cols_concurrent_update` | a second UPDATE of a row another session changed waits for it (a lock wait seen in pg_stat_activity), then fails with 40001 under a 20 s lock_timeout |
+| `test_needed_cols_winner_row` | after it, every column of rows 55 to 65 hashes as on heap with only the winner's update applied |
+| `test_needed_cols_no_crash` | no `terminated by signal` in the server log during the module |
+
+## 373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized
+
+The twin of `test/fk_self_liveness.sh`, with the same 22 check names (#2168). Since #2131, `RI_FKey_check` asks a pgcolumnar referencing table whether each checked row is live under SnapshotSelf. That path was not memoized, so every check read the table's whole row-group list and the row's delete_vector rows. The SnapshotSelf memo keeps the list and the last group's delete marks until this backend writes `row_group` or `delete_vector`, or a subtransaction aborts.
+
+The cost is read as `pg_stat_get_xact_numscans` on `row_group_pkey` and `delete_vector_pkey` around a 2000-row FK-checked INSERT into a child of 40 row groups, in one transaction. The AFTER trigger's own re-fetch under SnapshotAny costs one `row_group` read per row and is not memoized, so the bound is rows + 20 for `row_group` and 20 for `delete_vector`. On main the readings are 4000 and 2000.
+
+Removal proof, in both harnesses on PG 17 and 18: on main the two cost checks are red. Without the invalidation on a `row_group` write, the immediate-orphan and flushed-orphan checks are red. Without it on a `delete_vector` write, the deleted-row check is red. With the memo's marks kept whatever the group, the second-group check is red. With a memo slot matched whatever the storage, the per-storage check is red. With the memo also serving the unique check's dirty snapshot, the unique-check check is red. Keyed by command id, or dropped at executor end, the two cost checks are red. Without the invalidation in `open_columnar_table`, or with no invalidation at all, the deferrable-unique recheck commits a duplicate key and its check is red; on main's source, which has no memo, it is green.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_xact_reports_a_clean_transaction` | premise: the reader reads `ok` for a clean transaction |
+| `test_xact_reports_an_errors_sqlstate` | premise: the reader reads 22012 and "division by zero" for `SELECT 1/0` |
+| `test_the_measured_child_has_40_groups` | premise: the measured child holds 40 flushed row groups |
+| `test_the_measured_insert_committed` | premise: the measured INSERT committed its 2000 rows (42000 in all) |
+| `test_row_group_was_read_through_its_index` | premise: `row_group_pkey` scans rose in the window, and `row_group` was never heap-scanned |
+| `test_fk_checks_add_no_row_group_read_per_row` | `row_group_pkey` scans rose by at most rows + 20. On main by 4000 |
+| `test_fk_checks_read_delete_vector_per_group` | `delete_vector_pkey` scans rose by at most 20. On main by 2000 |
+| `test_an_immediate_fk_refuses_an_orphan` | control: an orphan at row 1500 of a multi-group INSERT is refused with 23503, and nothing is added |
+| `test_an_immediate_fk_sees_a_parent_of_the_same_transaction` | control: a parent inserted earlier in the transaction satisfies 1500 child rows across flushes |
+| `test_an_immediate_fk_sees_a_parent_of_the_same_statement` | control: a parent inserted by a writable CTE of the same statement satisfies 1500 child rows |
+| `test_a_deferred_fk_refuses_an_orphan` | control: a deferred FK refuses an orphan at COMMIT with 23503 |
+| `test_a_deferred_fk_accepts_a_parent_inserted_later` | control: a deferred FK accepts an orphan whose parent is inserted later in the transaction |
+| `test_a_group_flushed_after_the_memo_is_seen` | `SET CONSTRAINTS ... IMMEDIATE` fills the memo, then a group with an orphan is flushed: COMMIT refuses it with 23503 |
+| `test_a_delete_mark_flushed_after_the_memo_is_seen` | the memo is filled with the group's marks, then the orphan is deleted: COMMIT skips it and succeeds |
+| `test_the_marks_follow_the_group` | a deleted orphan in the second of two groups is skipped at COMMIT |
+| `test_two_children_number_their_rows_alike` | premise: the first rows of two children have the same ctid |
+| `test_each_child_has_its_own_memo` | one child's deleted orphan is skipped at COMMIT while another child's memo is current |
+| `test_the_unique_recheck_insert_spans_four_groups` | premise: the 3500-row INSERT into `u5` (1000-row groups) leaves 4 row groups, read in a transaction that is rolled back |
+| `test_the_unique_recheck_sees_the_last_group` | `u5` has a deferrable `UNIQUE ... INITIALLY IMMEDIATE` and an FK. The FK checks fill the memo, then the recheck of the duplicate in row 3500 (`unique_key_recheck` and `_bt_check_unique` ask under SnapshotSelf) must find its row live: 23505, and nothing is added |
+| `test_a_self_referencing_fk_is_refused` | control: a self-referencing foreign key on a pgcolumnar table is refused with 0A000 |
+| `test_the_unique_check_sees_another_sessions_group` | a unique check that probed once in the statement still finds the group another session flushed afterwards, waits for it to commit, and refuses the duplicate with 23505 |
+| `test_no_backend_was_terminated` | no backend was terminated by a signal |

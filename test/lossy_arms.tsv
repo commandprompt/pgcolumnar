@@ -164,7 +164,6 @@ logical_subscriber	it retries rather than giving up, so the subscription is wedg
 native_fetch_bigcap	premise: fetching one row touched a measurable number of buffers
 native_fetch_bigcap	premise: fetching ten rows touched a measurable number of buffers
 native_fetch_bigcap	premise: the fixture really has a row group above the cap
-native_fetch_bigcap	premise: the wide column is the one over the cap, so this arm is #359's
 native_fetch_cache	premise: the fetch-cache functions were extracted, not empty ranges
 native_fetch_coalesce	premise: the coalescing helper holds both the bound and the validity copy
 native_fetch_coalesce	the validity copy is bounded by the chunk length before it runs

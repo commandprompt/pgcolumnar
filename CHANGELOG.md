@@ -282,6 +282,15 @@ true until the next version shipped.
 
 ### Changed
 
+- `test/parquet_import.sh` and `test_parquet_import.py` read the how-to's two
+  `read_parquet` examples back by column name and compare every row with the
+  rows exported (#2196). The checks ran each example but read nothing back.
+  `read_parquet` matches columns by position, so a column list with
+  `customer_id` and `order_id` swapped, or with `amount numeric(10,1)`, passed
+  both suites and returned wrong or rounded values. docs/how-to.md now says that
+  columns match by position, and that a narrower `numeric` rounds as a cast to
+  it does, with no error, as docs/sql-reference.md already stated (#1790). Both
+  behaviours have a check. Test and docs only.
 - `test/index_only.sh` and `test_index_only.py` read each race arm's count three
   ways (#2171). #2059 asks that an index-only scan, a plain index scan and a seq
   scan give the same count after the race, and the arms read only the
@@ -680,6 +689,54 @@ true until the next version shipped.
 
 ### Fixed
 
+- An `UPDATE` of every row of a table with wide rows is no longer quadratic
+  (#2179). An `UPDATE` fetches each old row by its row number. The fetch cache
+  keeps at most 32 MB of decoded columns, and a column that did not fit was
+  released after each fetch, so the next row decoded it again. A column that
+  decodes past 32 MB in one row group was therefore decoded once per row: on
+  PostgreSQL 18, 5,000 rows of 8 KB took 225 seconds and 40,000 did not finish
+  in ten minutes. The cache now keeps such a column while fetches stay in its
+  row group, and releases it when a fetch goes to another row group, so only
+  one row group holds one at a time. The 40,000-row `UPDATE` takes 2.3 seconds.
+  An index scan whose rows alternate between row groups still decodes the
+  column again on each return to its group. The cache's memory is freed when
+  the top-level statement ends. Before, the end of a statement only forgot
+  the cache's entries, so each statement left a whole decoded column
+  allocated until the transaction ended. A function that ran a query left one
+  per call. docs/administration.md and
+  docs/limitations.md. `test/native_fetch_bigcap.sh` and
+  `test_native_fetch_bigcap.py`.
+
+- Foreign-key checks on a pgcolumnar referencing table no longer read the whole
+  row-group catalog for every row (#2168). Since #2131, `RI_FKey_check` gets a real
+  answer from the table under SnapshotSelf. That path was not memoized, so each
+  checked row read every row group of the table and the row's delete marks. A
+  20000-row INSERT into a child of 2002 row groups took 9.4 s, against 5.1 s
+  before #2131; it now takes 4.3 s. The SnapshotSelf answer is memoized until this
+  backend writes a row group or a delete mark, or a subtransaction aborts.
+  `test/fk_self_liveness.sh` and `test_fk_self_liveness.py`.
+- An index fetch decodes only the columns its index scan reads (#2057). It
+  decoded every column from the first up to the highest-numbered one the query
+  read, because the executor asks a slot for a prefix of its columns. On a table
+  of an int key and 40 text columns, 300 nested-loop fetches reading `c40` took
+  about 3 s against 2 ms for `c1`; they now take about 4 ms. The planner gives
+  the scans of an indexed columnar table an exact target list, and at executor
+  start each index scan that projects records in its slot the columns of its
+  target list, filter, original index conditions and original `ORDER BY`
+  operators. A whole-row reference, or a scan that does not project, decodes
+  the prefix as before, and so does anything that takes the row whole.
+  `pgcolumnar.enable_column_projection = off` turns both halves off. The design
+  follows the first of the two patches the reporter, @segasai, proposed on
+  their fork (the tableoid mark and the executor-start walk). Unlike that
+  patch, it records a set only for a scan whose slot no other node reads, it
+  does not depend on the custom scan being enabled, and it leaves heap tables
+  and unindexed columnar tables alone. The planner's index-fetch cost still
+  assumes the prefix.
+  docs/limitations.md. `test/index_fetch_needed_columns.sh` and
+  `test_index_fetch_needed_columns.py`. `test_native_fetch_bigcap.py` now takes
+  its measured run on a new session, as `native_fetch_bigcap.sh` does: once a
+  narrow fetch stopped decoding the wide group, the twin's ratio was 159/51
+  against the shell's 438/330 over the same fetches.
 - `pgcolumnar.export_arrow` now refuses a value that Arrow cannot represent,
   instead of writing it as NULL (#2294), as `export_parquet` does since #2078.
   These are `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`
@@ -756,6 +813,20 @@ true until the next version shipped.
   docs/sql-reference.md. `test/rewrite_snapshot.sh` and
   `test_rewrite_snapshot.py`.
 
+- docs/best-practices.md and docs/limitations.md now quote both refusals a
+  `parallel_copy` load gets when it cannot get a worker slot (#2204). With no
+  slot free at all, the coordinator fails to register and the message names the
+  coordinator; they quoted only the loader's message. Both pages now give the
+  SQLSTATE, 53000. `test/parallel_copy.sh` and its twin check that a four-worker
+  load at `max_worker_processes = 2` is refused with 53000 and the coordinator
+  message, and their slot checks match SQLSTATE 53000 as well as the text.
+  Selftest part 650 now runs `test/native_cluster.sh`'s `run_doc` on three
+  numbered blocks and fails only the last, so a loop that stops after its first
+  block is caught there too. The docs_style check for a postgresql.conf line in
+  a `sql` block now reads an indented fence and a fence written ```` ```SQL ````
+  (#2191). It used to read only a lower-case fence in column one. A line in an
+  indented fence is read with the fence's indent taken off. Reported by
+  @OffgridwithJD.
 - A statement no longer reads, through an index, the rows it wrote itself
   (#2247). A self-join `UPDATE` through index scans computed each row from
   another row's new value instead of its old one, a self-join `DELETE` deleted

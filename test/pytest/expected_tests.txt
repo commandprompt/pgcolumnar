@@ -395,7 +395,9 @@
 # guard_tests 897 -> 901 after the merge of main 455e9e38 (#2195's two guards, and #2093's four), by collection
 # over NO_CLUSTER: 901 tests collected.
 # guard_tests restated after the merge of origin/main 343a1c7c: 910 + 4 (#2093) = 914.
-guard_tests 914
+# guard_tests 914 -> 915 for #2191's test_the_conf_guard_reads_indented_and_upper_case_sql_fences in
+# test_docs_style.py, by collection over NO_CLUSTER on #2159's head b47d956b: 915 tests collected.
+guard_tests 915
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -2919,9 +2921,40 @@ guard_tests 914
 # statement run under an older cursor's snapshot, rebuild_projections, the ALTER TABLE that materializes a
 # declared projection, pgcolumnar.vacuum, and the transaction that adds the projection, by collection over the
 # cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 6984 -> 7001 for #2298 in test_rewrite_snapshot.py: a snapshot older than a whole-table rewrite,
+# cluster_tests 6984 -> 6986 for #2196 in test_parquet_import.py:
+# test_the_how_to_parquet_reads_return_the_exported_rows_by_name and
+# test_a_narrower_or_swapped_column_list_as_the_how_to_says, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6986 -> 7032 for #2057's 46 tests in the new test_index_fetch_needed_columns.py: 10 premises, 17
+# reads compared with heap (each column, column sets, filter, order in both directions, whole-row, subquery, merge
+# join, hash recheck, parallel, partitions, same transaction, GiST reorder), 8 decode counts, 4 plan target lists, 6
+# writes (two RETURNINGs, SET, triggers, a concurrent UPDATE and the row after it) and the crash count, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7032 -> 7052 for #2168's twenty tests in the new test_fk_self_liveness.py: six premises
+# (the reader twice, the measured child's 40 groups, the measured INSERT's rows, the index reading, two children
+# numbering their rows alike), two cost bounds, six controls (immediate and deferred refusals, a parent of the
+# same transaction, of the same statement, inserted later, a self-referencing foreign key), four invalidation
+# and per-storage arms, the unique check's dirty snapshot, and the crash count, by collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7052 -> 7054 for #2168's review round: the deferrable-unique recheck arm of
+# test_fk_self_liveness.py, its premise (the 3500-row INSERT spans 4 row groups) and the check (23505, nothing
+# added, with an FK on the same table filling the SnapshotSelf memo first), by collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7054 -> 7059 for #2179: five tests in test_native_fetch_bigcap.py (a column wider than the fetch
+# cache's cap held while fetches stay in its group, a group left and revisited, one group holding such columns at a
+# time, an UPDATE of every row over groups wider than the cap with its heap comparison, and a fetch into a new group
+# dropping every column held past the cap). By collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+# cluster_tests 7059 -> 7063 for the #2179 review: four tests in test_native_fetch_bigcap.py (the fetch cache's
+# memory ends with its top-level statement, a DO block releases its fetches, a function that fetches per row strands
+# nothing and leaves the outer values intact, and a query per row leaves the outer statement's cache). By collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7063 -> 7065 for #2204's two tests in test_parallel_copy.py (the slot refusal pages quote
+# both messages; four workers are refused for the coordinator at max_worker_processes = 2), by collection
+# over the cluster files (the complement of NO_CLUSTER) on #2159's head b47d956b: 6881 tests collected.
+# cluster_tests 7065 -> 7082 for #2298 in test_rewrite_snapshot.py: a snapshot older than a whole-table rewrite,
 # in another session. The two heap controls, one test per verb for vacuum, vacuum_sorted, cluster and
 # cluster_hilbert (4), the delete before the rewrite, the delete in progress, the rewriter's xmin, a newer snapshot
 # with an older transaction open, one test per read path (agg, idx, tid, tidr, proj: 5), the older snapshot's
 # INSERT, and the daemon arm: 17, by collection of that file (18 -> 35).
-cluster_tests 7001
+cluster_tests 7082

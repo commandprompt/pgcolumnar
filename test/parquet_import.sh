@@ -45,11 +45,47 @@ run_doc() {
 }
 check "the how-to's first example creates its events table" \
 	"$(run_doc how-to.md '## Create a columnar table' 1)" "ok"
-psql_run "INSERT INTO events (id, ts, amount)
-	SELECT g, timestamptz '2026-01-01 00:00+00' + g * interval '1 minute', g / 100.0
-	  FROM generate_series(1, 5000) g;"
+# Every column is filled, and customer_id and order_id never agree, so a column list
+# that swaps them returns different values under each name (#2196). amount carries a
+# second decimal, so a narrower numeric in the column list changes it.
+PQ_HOWTO_GEN="SELECT g AS id, timestamptz '2026-01-01 00:00+00' + g * interval '1 minute' AS ts,
+	'r' || (g % 7) AS region, 1000 + g % 97 AS customer_id, 100000 + g AS order_id,
+	(g / 100.0)::numeric(12,2) AS amount FROM generate_series(1, 5000) g"
+psql_run "INSERT INTO events (id, ts, region, customer_id, order_id, amount) $PQ_HOWTO_GEN;"
 check "the how-to's Parquet export example runs on that events table" \
 	"$(run_doc how-to.md '## Read and write Parquet' 2)" "ok"
+# READ BACK BY NAME (#2196). read_parquet maps the file's columns by position, so
+# the checks above passed with customer_id and order_id swapped in the column list,
+# or with amount declared numeric(10,1): each query ran, and returned each value
+# under another name or rounded. The first statement of each read block is run, and
+# its columns are read by name and compared with the generator, row by row. These
+# run before the blocks themselves, which import into events and overwrite the file.
+pq_by_name() {	# pq_by_name SQL -> md5 of its rows, read by column name, in id order
+	q "SELECT md5(string_agg(concat_ws('|', id, ts, region, customer_id, order_id, amount), chr(10) ORDER BY id))
+		FROM ($1) t"
+}
+doc_read() {	# doc_read FILE HEADING N -> the block's first statement, its paths moved
+	doc_sql "$1" "$2" "$3" | sed -E "s#'(/(data|tmp)/|s3://bucket/)#'$PQ_DOCDIR/#g" | awk 'BEGIN {RS=";"} NR==1'
+}
+PQ_HOWTO_SUM="$(pq_by_name "$PQ_HOWTO_GEN")"
+check "premise: the generator's checksum was read" "${#PQ_HOWTO_SUM}" "32"
+check "premise: the how-to's events rows tell customer_id from order_id, and amount needs two decimals" \
+	"$(q "SELECT count(*) FILTER (WHERE customer_id = order_id) || ',' || count(*) FILTER (WHERE amount <> round(amount, 1)) || ',' || count(*) FROM events")" \
+	"0,4500,5000"
+check "the how-to's Parquet read example returns the exported rows, column by column" \
+	"$(pq_by_name "$(doc_read how-to.md '## Read and write Parquet' 1)")" "$PQ_HOWTO_SUM"
+check "the how-to's object-storage read_parquet example returns the exported rows, column by column" \
+	"$(pq_by_name "$(doc_read how-to.md '## Use object storage' 1)")" "$PQ_HOWTO_SUM"
+# A narrower numeric rounds as a cast to it does, with no error (#2196 item 2). The
+# how-to says so and points at the SQL reference's rule (#1790): 0.01 -> 0.0, 0.05 -> 0.1.
+check "a narrower numeric in the column list rounds each value as a cast does" \
+	"$(q "SELECT string_agg(amount::text, ',' ORDER BY id) FROM pgcolumnar.read_parquet('$PQ_DOCDIR/events.parquet')
+		AS t(id bigint, ts timestamptz, region text, customer_id bigint, order_id bigint, amount numeric(10,1))
+		WHERE id IN (1, 5)")" "0.0,0.1"
+check "a column list with customer_id and order_id swapped returns each value under the other name" \
+	"$(q "SELECT customer_id || '|' || order_id FROM pgcolumnar.read_parquet('$PQ_DOCDIR/events.parquet')
+		AS t(id bigint, ts timestamptz, region text, order_id bigint, customer_id bigint, amount numeric(12,2))
+		WHERE id = 1")" "100001|1001"
 check "the how-to's Parquet read example runs on the file that export wrote" \
 	"$(run_doc how-to.md '## Read and write Parquet' 1)" "ok"
 # The object-storage block reads and writes s3://bucket/events.parquet. run_doc
