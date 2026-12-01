@@ -515,6 +515,32 @@ def _par_vs_serial(conn, table, settings, statements):
     return "same" if a == b else f"parallel={a} serial={b}"
 
 
+# #2272: with the custom scan off the function's query is a table-AM Parallel Seq Scan. Its scan_begin flushed
+# the outer UPDATE's buffered rows after parallel mode began, and the flush called GetLatestSnapshot: "cannot
+# update SecondarySnapshot during a parallel operation". #2269 removed that flush from the parallel path. The
+# answer is compared with the serial one, not with heap: both still see the statement's own writes (#2267).
+def test_premise_custom_scan_off_parallel_seq_scan_runs_in_workers(pgc_conn, expect):
+    _fresh_pk(pgc_conn)
+    stmts = ["SET LOCAL pgcolumnar.enable_custom_scan = off"] + PAR0 + [
+        "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM sv_pgcolumnar WHERE pad % 7 <> 3"]
+    got = f"{_plan_has(pgc_conn, stmts, r'Parallel Seq Scan on sv_pgcolumnar')}|" \
+          f"{_plan_has(pgc_conn, stmts, r'Workers Launched: [1-9]')}"
+    expect.text(got, "yes|yes", "premise: with the custom scan off, the function's sequential query is a Parallel "
+                                "Seq Scan in workers (#2272)")
+
+
+def test_custom_scan_off_parallel_seq_scan_inside_an_update_runs(pgc_conn, expect):
+    _fresh_pk(pgc_conn)
+    def run(extra):
+        return _tx(pgc_conn, "pgcolumnar", ["SET LOCAL pgcolumnar.enable_custom_scan = off"] + extra + [
+            "UPDATE sv_pgcolumnar SET pad = cnt_seq('sv_pgcolumnar', 'pad') WHERE id <= 5",
+            "SELECT string_agg(pad::text, ',' ORDER BY id) FROM sv_pgcolumnar WHERE id <= 5"])
+    a, b = run(PAR0), run(["SET LOCAL max_parallel_workers_per_gather = 0"])
+    expect.text("same" if a == b else f"parallel={a} serial={b}", "same",
+                "with the custom scan off, a STABLE function's Parallel Seq Scan inside an UPDATE runs and answers "
+                "as it does serially (#2272)")
+
+
 @pytest.mark.parametrize("setting", tuple(SEQ_SETTINGS))
 def test_premise_the_function_sequential_query_runs_in_parallel(pgc_conn, expect, setting):
     table, settings, col = _seq_setting(pgc_conn, setting)

@@ -2859,4 +2859,6 @@ guard_tests 910
 # before a DELETE keeps another transaction's earlier delete (mutant MM2b), by collection of that file (60 -> 61).
 # restated after the merge of origin/main fcf78e7f (#2292): 6853 + 60 = 6913.
 # restated after the merge of origin/main 7b41691d (#2289): 6856 + 60 = 6916.
-cluster_tests 6916
+# cluster_tests 6916 -> 6918 for #2272 in test_statement_self_visibility.py: with the custom scan off, a premise that
+# the function's query is a Parallel Seq Scan in workers, and the UPDATE calling it runs and answers as serially.
+cluster_tests 6918
