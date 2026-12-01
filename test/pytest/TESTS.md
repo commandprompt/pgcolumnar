@@ -417,6 +417,7 @@ behaviour, the source of that number is named.
 - [369. test_am_oid_reinstall.py: a columnar table made after the extension is reinstalled is recognised as columnar](#369-test_am_oid_reinstallpy-a-columnar-table-made-after-the-extension-is-reinstalled-is-recognised-as-columnar)
 - [370. test_vacuum_unique_recheck.py: the whole-table rewrites check unique indexes when they rebuild them](#370-test_vacuum_unique_recheckpy-the-whole-table-rewrites-check-unique-indexes-when-they-rebuild-them)
 - [371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events](#371-test_rewrite_pending_triggerspy-a-whole-table-rewrite-refuses-a-table-with-pending-trigger-events)
+- [372. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes](#372-test_scan_self_visibilitypy-a-sequential-scan-does-not-see-its-own-or-a-later-commands-writes)
 
 ## 1. How to read a test in here
 
@@ -15944,3 +15945,43 @@ The fixture is 1000 rows with a `DEFERRABLE INITIALLY DEFERRED` constraint trigg
 | `test_an_online_rewrite_refuses_a_pending_foreign_key_check[recluster_hilbert]` | the same for `recluster_hilbert` |
 | `test_recluster_refuses_a_pending_unique_check` | with a deferred unique constraint's check pending for a duplicate, `recluster` refuses with 55006 and the key stays unique. Without the check COMMIT stores the duplicate |
 | `test_compact_rewrite_refuses_a_pending_foreign_key_check` | premise: `compact_rewrite` moves a row of a group it rewrites (500 rows inserted, 490 deleted, fraction 0.1); with a pending deferred foreign-key check for an orphan in that group, it refuses with 55006 and no orphan is stored |
+
+## 372. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes
+The twin of `test/scan_self_visibility.sh`, with the same 30 check names (#2267, #2247 part B). A cursor's scan runs under the snapshot taken at DECLARE, and a query inside a writing statement runs under that statement's snapshot, so neither may see rows or delete marks a command at or after its snapshot's command id wrote. The sequential paths -- the table AM scan, the custom scan and the vector aggregate -- read every flushed row and mark. They now correct each group's delete mask from #2247's registry (`PgColumnarCidAdjustGroupMask`), and the vector aggregate reads a registry-affected group instead of answering from its row count and zone maps (`PgColumnarCidGroupAffected`). Every answer is compared with the same statements on a heap copy. `same` refuses two identical errors, so a statement failing on both tables compares nothing.
+
+Removal proof, in both harnesses on PG 17, the same counts in each: main's `src` reddens 16; without the reader's correction 16; without the vector aggregate's rerouting 2 (the custom scan's INSERT and UPDATE cursors); with marks not cleared 14; with rows not hidden 8.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_scan_cursor_premise_plans_the_scan_node[on]` | premise: with the custom scan on, the cursor's row query plans the custom scan |
+| `test_scan_cursor_before_a_delete_reads_rows_as_at_declare[on]` | a cursor declared before a DELETE of 100 rows returns the count and sum heap does (3000). On main 2900 (custom scan on) |
+| `test_scan_cursor_before_an_insert_does_not_read_them[on]` | a cursor declared before an INSERT of 2500 rows does not count them. On main 5500 (custom scan on) |
+| `test_scan_cursor_before_an_update_reads_old_versions[on]` | a cursor declared before an UPDATE reads the old values only. On main the new versions' sum (custom scan on) |
+| `test_scan_row_cursor_before_a_delete_returns_deleted_rows[on]` | a cursor of rows, fetched one by one after a DELETE, returns heap's rows by md5 (custom scan on) |
+| `test_scan_cursor_before_a_rolled_back_delete_reads_every_row[on]` | control: a DELETE rolled back to a savepoint changes nothing the cursor reads (custom scan on) |
+| `test_scan_cursor_premise_plans_the_scan_node[off]` | premise: with the custom scan off, the cursor's row query plans a Seq Scan |
+| `test_scan_cursor_before_a_delete_reads_rows_as_at_declare[off]` | a cursor declared before a DELETE of 100 rows returns the count and sum heap does (3000). On main 2900 (custom scan off) |
+| `test_scan_cursor_before_an_insert_does_not_read_them[off]` | a cursor declared before an INSERT of 2500 rows does not count them. On main 5500 (custom scan off) |
+| `test_scan_cursor_before_an_update_reads_old_versions[off]` | a cursor declared before an UPDATE reads the old values only. On main the new versions' sum (custom scan off) |
+| `test_scan_row_cursor_before_a_delete_returns_deleted_rows[off]` | a cursor of rows, fetched one by one after a DELETE, returns heap's rows by md5 (custom scan off) |
+| `test_scan_cursor_before_a_rolled_back_delete_reads_every_row[off]` | control: a DELETE rolled back to a savepoint changes nothing the cursor reads (custom scan off) |
+| `test_scan_projection_cursor_premise_plans_the_projection` | premise: the range query plans `Columnar Projection: p` |
+| `test_scan_projection_cursor_before_a_delete` | regression: a cursor through the projection scan, declared before a DELETE, answers as heap. Also true on main: the scan builds its liveness at DECLARE |
+| `test_scan_projection_cursor_before_an_insert` | regression: the same before an INSERT |
+| `test_scan_stable_function_inside_an_update[on-serially]` | a STABLE function's `count(*)` inside an UPDATE of 5 rows answers as heap, 34286 each time. On main the later calls see the UPDATE's marks (custom scan on, serially) |
+| `test_scan_stable_function_inside_an_update[on-in parallel]` | a STABLE function's `count(*)` inside an UPDATE of 5 rows answers as heap, 34286 each time. On main the later calls see the UPDATE's marks (custom scan on, in parallel) |
+| `test_scan_stable_function_inside_an_update[off-serially]` | a STABLE function's `count(*)` inside an UPDATE of 5 rows answers as heap, 34286 each time. On main the later calls see the UPDATE's marks (custom scan off, serially) |
+| `test_scan_stable_function_inside_an_update[off-in parallel]` | a STABLE function's `count(*)` inside an UPDATE of 5 rows answers as heap, 34286 each time. On main the later calls see the UPDATE's marks (custom scan off, in parallel) |
+| `test_scan_stable_function_inside_a_with_delete[on-serially]` | the same function in a `WITH ... DELETE ... RETURNING` (custom scan on, serially) |
+| `test_scan_stable_function_inside_a_with_delete[on-in parallel]` | the same function in a `WITH ... DELETE ... RETURNING` (custom scan on, in parallel) |
+| `test_scan_stable_function_inside_a_with_delete[off-serially]` | the same function in a `WITH ... DELETE ... RETURNING` (custom scan off, serially) |
+| `test_scan_stable_function_inside_a_with_delete[off-in parallel]` | the same function in a `WITH ... DELETE ... RETURNING` (custom scan off, in parallel) |
+| `test_scan_stable_function_premise_parallel_seq_scan` | premise: with costs at 0 the function's query plans a Parallel Seq Scan |
+| `test_scan_writable_cte_delete_across_groups[on]` | regression: a writable CTE's DELETE of 15000 rows across groups is not seen by the outer query (custom scan on). Also true on main |
+| `test_scan_writable_cte_delete_across_groups[off]` | the same, custom scan off |
+| `test_scan_writable_cte_update_across_groups[on]` | regression: the same for an UPDATE (custom scan on) |
+| `test_scan_writable_cte_update_across_groups[off]` | the same, custom scan off |
+| `test_scan_nested_loop_premise_rescans_the_updated_table` | premise: the UPDATE plans a Nested Loop whose inner Seq Scan is the table it updates |
+| `test_scan_nested_loop_rescan_updates_each_row_once` | regression: that UPDATE, flushing 1000-row groups as it goes, updates each row once, as heap. Also true on main |

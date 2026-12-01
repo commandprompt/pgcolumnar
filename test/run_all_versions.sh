@@ -317,6 +317,7 @@ SUITES=(
 	row_triggers
 	savepoint_flush
 	scan_decode_cost
+	scan_self_visibility
 	scan_direction
 	serializable
 	server_file_privilege

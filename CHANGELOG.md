@@ -689,6 +689,20 @@ true until the next version shipped.
 
 ### Fixed
 
+- A sequential scan no longer sees rows or delete marks written by its own or a
+  later command of the same transaction (#2267, #2247 part B). A cursor declared
+  before an `INSERT`, `UPDATE` or `DELETE` and fetched after it returned the
+  rows as they were after the change: 2900 rows where heap returns 3000 after
+  deleting 100. A `STABLE` function whose query read the table inside an
+  `UPDATE` saw the `UPDATE`'s own delete marks. The table AM scan, the custom
+  scan and the vector aggregate now hide them as the fetch paths already did,
+  using #2247's registry of writer command ids; a group the registry affects is
+  read rather than answered from its row count and zone maps. A writable CTE's
+  outer query and a nested loop rescanning a table the same statement writes,
+  the issue's other two cases, already answered as heap does. The limitation is
+  removed from docs/limitations.md. `test/scan_self_visibility.sh` and
+  `test_scan_self_visibility.py`.
+
 - `pgcolumnar.export_arrow` now refuses a value that Arrow cannot represent,
   instead of writing it as NULL (#2294), as `export_parquet` does since #2078.
   These are `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`

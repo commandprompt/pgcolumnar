@@ -2964,6 +2964,17 @@ pgcolumnar_native_load_group(PgColumnarReadState *rs)
 		pgcolumnar_merge_delete_vectors(maskList, want,
 										&rs->nativeDeleteMask,
 										&rs->nativeDeleteMaskLen);
+
+		/*
+		 * The catalog read sees every flush of this transaction, including
+		 * ones a later command made than the scan's snapshot: a cursor's scan
+		 * outlives the DELETE run after its DECLARE. Hide those as the fetch
+		 * path does (#2267, #2247).
+		 */
+		PgColumnarCidAdjustGroupMask(rs->storageId, rg->firstRowNumber,
+									 rg->rowCount, rs->snapshot,
+									 &rs->nativeDeleteMask,
+									 &rs->nativeDeleteMaskLen);
 	}
 	rs->deadMask = NULL;
 	rs->deadMaskLen = 0;

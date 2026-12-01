@@ -1,0 +1,283 @@
+"""A sequential scan does not see its own command's writes, or a later command's (#2267,
+#2247 part B). The pytest twin of `test/scan_self_visibility.sh`, every check by the
+shell's name (#1341).
+
+A cursor's scan runs under the snapshot taken at DECLARE, and a query inside a writing
+statement runs under that statement's snapshot. Neither may see rows or delete marks
+that a command at or after its snapshot's command id wrote; heap never does. The
+sequential paths -- the table AM scan, the custom scan and the vector aggregate --
+read every flushed row and mark until #2267: a cursor declared before a DELETE
+returned the deleted rows, and a STABLE function's query inside an UPDATE saw the
+UPDATE's own delete marks. Every answer is compared with the same statements on a heap
+copy. Shapes 2 and 3 (a writable CTE; a nested loop rescanning a table the same
+statement flushes) answer as heap does on main too, and are regression arms.
+
+ON A PRIVATE DATABASE, built by a module fixture in the shell's order.
+"""
+import psycopg
+import pytest
+
+from pgc_vacuity import query_error
+
+DB = "pgc_scan_self_visibility"
+SET = ["SET pgcolumnar.stripe_row_limit = 1000", "SET statement_timeout = '60s'"]
+
+
+def _answer(dsn, statements):
+    """-> the first column of the last row any statement returned, as text, as the shell's
+    answer() reads psql's last printed line; or query_error's sentinel if one failed."""
+    out = ""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            for st in SET + statements:
+                cur = conn.execute(st)
+                if cur.description is not None:
+                    rows = cur.fetchall()
+                    if rows:
+                        out = "" if rows[-1][0] is None else str(rows[-1][0])
+    except psycopg.Error as exc:
+        return query_error(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
+    return out
+
+
+def _same(dsn, statements):
+    """-> "same" when the columnar and heap tables answer alike, else both answers. A
+    failed statement yields query_error's sentinel, unique per failure, so two failures
+    never read as "same", and expect.text refuses the sentinel."""
+    c = _answer(dsn, [s.replace("%t", "ssv_pgcolumnar") for s in statements])
+    h = _answer(dsn, [s.replace("%t", "ssv_heap") for s in statements])
+    return "same" if c == h else f"columnar={c} heap={h}"
+
+
+def _run(dsn, statements):
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for st in SET + statements:
+            conn.execute(st)
+
+
+def _fresh(dsn, n):
+    for am in ("pgcolumnar", "heap"):
+        _run(dsn, [f"DROP TABLE IF EXISTS ssv_{am} CASCADE",
+                   f"CREATE TABLE ssv_{am} (id int, v int) USING {am}",
+                   f"INSERT INTO ssv_{am} SELECT g, g FROM generate_series(1, {n}) g",
+                   f"ANALYZE ssv_{am}"])
+
+
+def _plan(dsn, settings, sql):
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for st in settings:
+            conn.execute(st)
+        rows = conn.execute("EXPLAIN (COSTS OFF) " + sql.replace("%t", "ssv_pgcolumnar")).fetchall()
+    return " ".join(r[0] for r in rows)
+
+
+def _cs(cs):
+    return [f"SET pgcolumnar.enable_custom_scan = {cs}", "SET max_parallel_workers_per_gather = 0"]
+
+
+PAR = ["SET max_parallel_workers_per_gather = 2", "SET parallel_setup_cost = 0",
+       "SET parallel_tuple_cost = 0", "SET min_parallel_table_scan_size = 0"]
+SER = ["SET max_parallel_workers_per_gather = 0"]
+NODE = {"on": "Custom Scan (PgColumnarScan)", "off": "Seq Scan on ssv_pgcolumnar"}
+
+
+def _shape1(dsn, r, cs):
+    CS = _cs(cs)
+    _fresh(dsn, 3000)
+    r[("premise1", cs)] = str(_plan(dsn, CS, "SELECT id, v FROM %t").count(NODE[cs]))
+    agg = "DECLARE k CURSOR FOR SELECT count(*) || '|' || sum(v) FROM %t"
+    r[("delete", cs)] = _same(dsn, ["BEGIN"] + CS + [agg, "DELETE FROM %t WHERE id <= 100",
+                                                     "FETCH ALL FROM k", "ROLLBACK"])
+    r[("insert", cs)] = _same(dsn, ["BEGIN"] + CS + [agg, "INSERT INTO %t SELECT g, g FROM generate_series(5001, 7500) g",
+                                                     "FETCH ALL FROM k", "ROLLBACK"])
+    r[("update", cs)] = _same(dsn, ["BEGIN"] + CS + [agg, "UPDATE %t SET v = v + 1000000 WHERE id % 3 = 0",
+                                                     "FETCH ALL FROM k", "ROLLBACK"])
+    r[("rows", cs)] = _same(dsn, ["BEGIN"] + CS + ["DECLARE k CURSOR FOR SELECT id, v FROM %t ORDER BY id",
+                                                   "DELETE FROM %t WHERE id % 10 = 0",
+                                                   "SELECT rows_of('k')", "ROLLBACK"])
+    r[("savepoint", cs)] = _same(dsn, ["BEGIN"] + CS + [agg, "SAVEPOINT s", "DELETE FROM %t WHERE id <= 100",
+                                                        "ROLLBACK TO s", "FETCH ALL FROM k", "ROLLBACK"])
+
+
+def _shape1_projection(dsn, r):
+    for am in ("pgcolumnar", "heap"):
+        _run(dsn, [f"DROP TABLE IF EXISTS ssv_{am} CASCADE",
+                   f"CREATE TABLE ssv_{am} (id int, v int, c int) USING {am}",
+                   f"INSERT INTO ssv_{am} SELECT g, g, g % 500 FROM generate_series(1, 3000) g"])
+    _run(dsn, ["SELECT pgcolumnar.add_projection('ssv_pgcolumnar', 'p', ARRAY['v', 'c'], ARRAY['c'])",
+               "ANALYZE ssv_pgcolumnar", "ANALYZE ssv_heap"])
+    PJ = ["SET pgcolumnar.enable_custom_scan = on", "SET max_parallel_workers_per_gather = 0"]
+    r["proj plan"] = str(_plan(dsn, PJ, "SELECT count(*) FROM %t WHERE c BETWEEN 100 AND 200")
+                         .count("Columnar Projection: p"))
+    agg = "DECLARE k CURSOR FOR SELECT count(*) || '|' || sum(v) FROM %t WHERE c BETWEEN 100 AND 200"
+    r["proj delete"] = _same(dsn, ["BEGIN"] + PJ + [agg, "DELETE FROM %t WHERE id <= 600", "FETCH ALL FROM k",
+                                                    "ROLLBACK"])
+    r["proj insert"] = _same(dsn, ["BEGIN"] + PJ + [
+        agg, "INSERT INTO %t SELECT g, g, g % 500 FROM generate_series(5001, 7000) g", "FETCH ALL FROM k", "ROLLBACK"])
+
+
+def _shape4(dsn, r):
+    _run(dsn, ["CREATE OR REPLACE FUNCTION cnt_seq(t regclass) RETURNS bigint STABLE LANGUAGE plpgsql AS $$ "
+               "DECLARE n bigint; BEGIN EXECUTE format('SELECT count(*) FROM %s WHERE v %% 7 <> 3', t) INTO n; "
+               "RETURN n; END $$"])
+    for setting, S in (("serially", SER), ("in parallel", PAR)):
+        for cs in ("on", "off"):
+            CS = [f"SET pgcolumnar.enable_custom_scan = {cs}"] + S
+            _fresh(dsn, 40000)
+            r[("fn update", cs, setting)] = _same(dsn, ["BEGIN"] + CS + [
+                "UPDATE %t SET v = cnt_seq('%t') WHERE id <= 5",
+                "SELECT string_agg(v::text, ',' ORDER BY id) FROM %t WHERE id <= 5", "ROLLBACK"])
+            r[("fn delete", cs, setting)] = _same(dsn, ["BEGIN"] + CS + [
+                "WITH d AS (DELETE FROM %t WHERE id <= 5 RETURNING cnt_seq('%t') AS n) "
+                "SELECT count(*) || '|' || min(n) || '|' || max(n) FROM d", "ROLLBACK"])
+    _fresh(dsn, 40000)
+    r["fn plan"] = str(_plan(dsn, ["SET pgcolumnar.enable_custom_scan = off"] + PAR,
+                             "SELECT count(*) FROM %t WHERE v % 7 <> 3").count("Parallel Seq Scan"))
+
+
+def _shapes23(dsn, r):
+    _fresh(dsn, 30000)
+    for cs in ("on", "off"):
+        CS = _cs(cs)
+        r[("cte delete", cs)] = _same(dsn, ["BEGIN"] + CS + [
+            "WITH d AS (DELETE FROM %t WHERE id % 2 = 0 RETURNING 1) "
+            "SELECT (SELECT count(*) FROM d) || '|' || count(*) || '|' || sum(v) FROM %t", "ROLLBACK"])
+        r[("cte update", cs)] = _same(dsn, ["BEGIN"] + CS + [
+            "WITH u AS (UPDATE %t SET v = v + 10000000 WHERE id % 2 = 1 RETURNING 1) "
+            "SELECT (SELECT count(*) FROM u) || '|' || count(*) || '|' || max(v) FROM %t", "ROLLBACK"])
+    for am in ("pgcolumnar", "heap"):
+        _run(dsn, [f"DROP TABLE IF EXISTS ssv_src_{am}", f"CREATE TABLE ssv_src_{am} (id int)",
+                   f"INSERT INTO ssv_src_{am} SELECT generate_series(1, 3000)", f"ANALYZE ssv_src_{am}"])
+    _fresh(dsn, 3000)
+    NL = ["SET pgcolumnar.enable_custom_scan = off", "SET enable_hashjoin = off", "SET enable_mergejoin = off",
+          "SET enable_material = off", "SET max_parallel_workers_per_gather = 0"]
+    plan = _plan(dsn, NL, "UPDATE ssv_pgcolumnar SET v = ssv_pgcolumnar.v + 10000000 FROM ssv_src_pgcolumnar s "
+                          "WHERE s.id = ssv_pgcolumnar.id")
+    i_nl, i_src, i_tab = (plan.find("Nested Loop"), plan.find("Seq Scan on ssv_src_pgcolumnar"),
+                          plan.find("Seq Scan on ssv_pgcolumnar"))
+    r["nl plan"] = "1" if -1 < i_nl < i_src < i_tab else "0"
+    r["nl"] = _same(dsn, ["BEGIN"] + NL + [
+        "UPDATE %t SET v = %t.v + 10000000 FROM ssv_src_heap s WHERE s.id = %t.id",
+        "SELECT count(*) FILTER (WHERE v > 20000000) || '|' || min(v) || '|' || max(v) || '|' || count(*) FROM %t",
+        "ROLLBACK"])
+
+
+@pytest.fixture(scope="module")
+def ssv(pgc_cluster):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+        a.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+        a.execute(f"CREATE DATABASE {DB}")
+    try:
+        dsn = pgc_cluster.dsn(dbname=DB)
+        _run(dsn, ["CREATE EXTENSION IF NOT EXISTS pgcolumnar",
+                   "CREATE OR REPLACE FUNCTION rows_of(c refcursor) RETURNS text LANGUAGE plpgsql AS $$ "
+                   "DECLARE r record; acc text := ''; BEGIN LOOP FETCH c INTO r; EXIT WHEN NOT FOUND; "
+                   "acc := acc || r.id || ':' || r.v || ','; END LOOP; RETURN md5(acc) || '/' || length(acc); END $$"])
+        r = {}
+        for cs in ("on", "off"):
+            _shape1(dsn, r, cs)
+        _shape1_projection(dsn, r)
+        _shape4(dsn, r)
+        _shapes23(dsn, r)
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+            a.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+
+
+CS = ["on", "off"]
+
+
+@pytest.mark.parametrize("cs", CS)
+def test_scan_cursor_premise_plans_the_scan_node(ssv, expect, cs):
+    expect.text(ssv[("premise1", cs)], "1", f"premise: with the custom scan {cs}, the cursor's row query plans {NODE[cs]}")
+
+
+@pytest.mark.parametrize("cs", CS)
+def test_scan_cursor_before_a_delete_reads_rows_as_at_declare(ssv, expect, cs):
+    expect.text(ssv[("delete", cs)], "same",
+                f"a cursor declared before a DELETE reads the rows as they were at DECLARE, as heap does (custom scan {cs})")
+
+
+@pytest.mark.parametrize("cs", CS)
+def test_scan_cursor_before_an_insert_does_not_read_them(ssv, expect, cs):
+    expect.text(ssv[("insert", cs)], "same",
+                f"a cursor declared before an INSERT does not read the inserted rows, as heap does (custom scan {cs})")
+
+
+@pytest.mark.parametrize("cs", CS)
+def test_scan_cursor_before_an_update_reads_old_versions(ssv, expect, cs):
+    expect.text(ssv[("update", cs)], "same",
+                f"a cursor declared before an UPDATE reads the old versions only, as heap does (custom scan {cs})")
+
+
+@pytest.mark.parametrize("cs", CS)
+def test_scan_row_cursor_before_a_delete_returns_deleted_rows(ssv, expect, cs):
+    expect.text(ssv[("rows", cs)], "same",
+                f"a cursor of rows declared before a DELETE returns the deleted rows too, as heap does (custom scan {cs})")
+
+
+@pytest.mark.parametrize("cs", CS)
+def test_scan_cursor_before_a_rolled_back_delete_reads_every_row(ssv, expect, cs):
+    expect.text(ssv[("savepoint", cs)], "same",
+                "control: a cursor declared before a DELETE rolled back to a savepoint reads every row, "
+                f"as heap does (custom scan {cs})")
+
+
+def test_scan_projection_cursor_premise_plans_the_projection(ssv, expect):
+    expect.text(ssv["proj plan"], "1", "premise: the cursor's range query plans the projection p")
+
+
+def test_scan_projection_cursor_before_a_delete(ssv, expect):
+    expect.text(ssv["proj delete"], "same",
+                "a cursor through a projection scan declared before a DELETE reads the rows as they were at DECLARE, "
+                "as heap does")
+
+
+def test_scan_projection_cursor_before_an_insert(ssv, expect):
+    expect.text(ssv["proj insert"], "same",
+                "a cursor through a projection scan declared before an INSERT does not read the inserted rows, "
+                "as heap does")
+
+
+@pytest.mark.parametrize("setting", ["serially", "in parallel"])
+@pytest.mark.parametrize("cs", CS)
+def test_scan_stable_function_inside_an_update(ssv, expect, cs, setting):
+    expect.text(ssv[("fn update", cs, setting)], "same",
+                "a STABLE function's sequential query inside an UPDATE does not see the UPDATE, as heap does "
+                f"(custom scan {cs}, {setting})")
+
+
+@pytest.mark.parametrize("setting", ["serially", "in parallel"])
+@pytest.mark.parametrize("cs", CS)
+def test_scan_stable_function_inside_a_with_delete(ssv, expect, cs, setting):
+    expect.text(ssv[("fn delete", cs, setting)], "same",
+                "a STABLE function's sequential query inside a DELETE in a WITH clause does not see the DELETE, "
+                f"as heap does (custom scan {cs}, {setting})")
+
+
+def test_scan_stable_function_premise_parallel_seq_scan(ssv, expect):
+    expect.text(ssv["fn plan"], "1",
+                "premise: in parallel, the function's query plans a Parallel Seq Scan with the custom scan off")
+
+
+@pytest.mark.parametrize("cs", CS)
+def test_scan_writable_cte_delete_across_groups(ssv, expect, cs):
+    expect.text(ssv[("cte delete", cs)], "same",
+                f"a writable CTE's DELETE across groups is not seen by the outer query, as heap does (custom scan {cs})")
+
+
+@pytest.mark.parametrize("cs", CS)
+def test_scan_writable_cte_update_across_groups(ssv, expect, cs):
+    expect.text(ssv[("cte update", cs)], "same",
+                f"a writable CTE's UPDATE across groups is not seen by the outer query, as heap does (custom scan {cs})")
+
+
+def test_scan_nested_loop_premise_rescans_the_updated_table(ssv, expect):
+    expect.text(ssv["nl plan"], "1",
+                "premise: the UPDATE's nested loop rescans the sequential scan of the table it updates")
+
+
+def test_scan_nested_loop_rescan_updates_each_row_once(ssv, expect):
+    expect.text(ssv["nl"], "same",
+                "a nested loop rescanning a table the same UPDATE flushes groups into updates each row once, as heap does")
