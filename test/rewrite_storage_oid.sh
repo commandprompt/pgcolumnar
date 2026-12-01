@@ -215,6 +215,7 @@ check "and a rewrite through the parent still repoints every partition's storage
 #             changed is there: the new column, filled for every row, the new
 #             type, the access method after the round trip.
 #
+# Since #2105 SET UNLOGGED succeeds, so its two arms take the success outcome.
 # Four forms are REFUSED today and rewrite nothing: SET UNLOGGED (and so SET
 # UNLOGGED then SET LOGGED), VACUUM FULL and CLUSTER. Their arms accept exactly
 # two outcomes per statement: the exact refusal (0A000 and its message), or

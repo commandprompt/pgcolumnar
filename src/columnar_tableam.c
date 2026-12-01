@@ -31,6 +31,7 @@
 #include "catalog/objectaccess.h"
 #include "catalog/pg_class.h"
 #include "catalog/storage.h"
+#include "catalog/storage_xlog.h"
 #include "commands/defrem.h"
 #include "commands/extension.h"
 #include "storage/proc.h"
@@ -1389,6 +1390,8 @@ pgcolumnar_delete_storage_tree(uint64 storageId)
 	PgColumnarDeleteMetadata(storageId);
 }
 
+static void pgcolumnar_forget_unlogged_storage(Oid relid, uint64 keep);
+
 static void
 pgcolumnar_relation_set_new_filelocator(Relation rel,
 									  const RelFileLocator *newrlocator,
@@ -1402,11 +1405,6 @@ pgcolumnar_relation_set_new_filelocator(Relation rel,
 
 	*freezeXid = InvalidTransactionId;
 	*minmulti = InvalidMultiXactId;
-
-	if (persistence == RELPERSISTENCE_UNLOGGED)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("unlogged columnar tables are not supported")));
 
 	/*
 	 * CREATE TABLE calls this with no existing main fork. TRUNCATE and other
@@ -1423,9 +1421,21 @@ pgcolumnar_relation_set_new_filelocator(Relation rel,
 		 * Remember that this relation was rewritten, before the storage tree that
 		 * proves it goes away. pgcolumnar_process_utility drains the list.
 		 */
+		PgColumnarMetapage meta;
+
 		pgcolumnar_record_rewritten(RelationGetRelid(rel));
 
-		pgcolumnar_delete_storage_tree(PgColumnarStorageId(rel));
+		PgColumnarReadMetapage(rel, &meta);
+		pgcolumnar_delete_storage_tree(meta.storageId);
+
+		/*
+		 * A TRUNCATE of an unlogged table that crash recovery reset, before
+		 * anything wrote to it again (#2105): the metapage names storage 0,
+		 * and the storage the table had before the crash is reachable only
+		 * through pgcolumnar.storage.relation_oid.
+		 */
+		if (meta.unloggedReset)
+			pgcolumnar_forget_unlogged_storage(RelationGetRelid(rel), meta.storageId);
 
 		/*
 		 * And drop the cached write state, which still names the storage id
@@ -1451,6 +1461,149 @@ pgcolumnar_relation_set_new_filelocator(Relation rel,
 	srel = PgColumnarRelationCreateStorage(*newrlocator, persistence);
 	storageId = PgColumnarNextStorageId();
 	PgColumnarWriteNewMetapage(newrlocator, srel, persistence, storageId);
+
+	/*
+	 * An unlogged relation needs an init fork, which crash recovery copies over
+	 * the main fork (#2105). heapam_relation_set_new_filelocator creates an
+	 * empty one; ours holds a metapage naming no storage id, so a reset table
+	 * reads empty although its old catalog rows survive. log_smgrcreate and the
+	 * metapage's log_newpage are what let recovery rebuild the fork itself.
+	 */
+	if (persistence == RELPERSISTENCE_UNLOGGED)
+	{
+		smgrcreate(srel, INIT_FORKNUM, false);
+		log_smgrcreate(newrlocator, INIT_FORKNUM);
+		PgColumnarWriteInitForkMetapage(srel);
+	}
+}
+
+/*
+ * pgcolumnar_forget_unlogged_storage (#2105)
+ *		Delete every storage pgcolumnar.storage records for relid except keep,
+ *		with its projections' storage and projection rows, and the files a
+ *		deduplicating parallel_copy recorded as loaded into it.
+ *
+ * For an unlogged table that crash recovery reset. Its main fork now names
+ * storage 0, so the storage it had before the crash, and the storage of every
+ * earlier crash, can be found only by relation_oid. Nothing reads those rows
+ * once the metapage stops naming them, so this is about not keeping a dead
+ * table's worth of catalog rows per crash, with one exception that is about
+ * correctness: a load fingerprint would make a dedup load skip a file whose
+ * rows the crash took.
+ *
+ * relation_oid names the base relation for its projections' storage too, and
+ * a rewrite through a transient relation repoints it at the user's relation
+ * when the statement ends (PgColumnarRetargetStorageRelation), so every row
+ * found here is this relation's.
+ */
+static void
+pgcolumnar_forget_unlogged_storage(Oid relid, uint64 keep)
+{
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarStorageIdsOfRelation(relid))
+	{
+		uint64		id = *(uint64 *) lfirst(lc);
+
+		if (id != keep)
+			pgcolumnar_delete_storage_tree(id);
+	}
+	PgColumnarDeleteLoadFingerprints(relid);
+	CommandCounterIncrement();
+}
+
+/*
+ * PgColumnarPrepareUnloggedWrite (#2105)
+ *		Before the first write to an unlogged table that crash recovery reset,
+ *		move it to a fresh storage id. Returns true when this call did that.
+ *
+ * Crash recovery copies the init fork over the main fork, so the metapage then
+ * names storage 0 with unloggedReset set (PgColumnarWriteInitForkMetapage).
+ * Readers need nothing: storage 0 has no catalog rows, so the table reads
+ * empty, and that is the right answer. A writer cannot write under storage 0,
+ * which every reset table shares, so it takes a fresh id first, under a lock
+ * keyed by the relation and held to transaction end:
+ *
+ *   1. the metapage is pointed at the new id, with the flag still set;
+ *   2. the storage of before the crash is deleted (see
+ *      pgcolumnar_forget_unlogged_storage);
+ *   3. the new id's storage row is inserted, and the declared projections are
+ *      recorded under it, empty.
+ *
+ * The metapage write in 1 is not transactional and the rest is. If this
+ * transaction aborts, the metapage names an id with no storage row and no
+ * projection rows, and readers see an empty table, which is still right. The
+ * flag is what stops a later writer from writing into such an id, which would
+ * lose the projections: under the lock, a set flag over an id whose storage
+ * row another transaction COMMITTED means that move finished, so the flag is
+ * cleared and the table is an ordinary one again; an id with no storage row
+ * means the move aborted, so it is done again with another id. A row this
+ * transaction inserted means the move is its own, and nothing is left to do.
+ *
+ * The lock is kept to transaction end only by the transaction that moves the
+ * table, so the next writer finds the move committed or aborted.
+ *
+ * Called where a write first touches the table in a (sub)transaction: when
+ * PgColumnarGetWriteState creates a write state, when a projection is
+ * materialised, and in parallel_copy's coordinator before it commits the
+ * storage rows its loaders share. A catalog writer handed storage 0 anyway
+ * refuses it rather than file rows every reset table would read.
+ */
+bool
+PgColumnarPrepareUnloggedWrite(Relation rel)
+{
+	PgColumnarMetapage meta;
+	LOCKTAG		tag;
+	uint64		newId;
+
+	if (rel->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED)
+		return false;
+	PgColumnarReadMetapage(rel, &meta);
+	if (!meta.unloggedReset)
+		return false;
+
+	SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, RelationGetRelid(rel), 0,
+						 PGCOLUMNAR_LOCKCLASS_UNLOGGED_RESET);
+	(void) LockAcquire(&tag, ExclusiveLock, false, false);
+
+	/*
+	 * Released at once when there is nothing left to move. Held to transaction
+	 * end it would be held through a PREPARE TRANSACTION too: parallel_copy's
+	 * loaders each pass here after the coordinator committed the move, and a
+	 * loader waiting for a sibling's prepared transaction, while the
+	 * coordinator waits for every loader to prepare, is a wait the deadlock
+	 * detector cannot see (measured: the load ran into statement_timeout).
+	 */
+	PgColumnarReadMetapage(rel, &meta);
+	if (meta.unloggedReset && meta.storageId != 0)
+	{
+		switch (PgColumnarStorageRowState(meta.storageId))
+		{
+			case PGCOLUMNAR_STORAGE_ROW_OWN:
+				meta.unloggedReset = false;		/* this transaction's own move */
+				break;
+			case PGCOLUMNAR_STORAGE_ROW_COMMITTED:
+				PgColumnarSetUnloggedStorage(rel, meta.storageId, false);
+				meta.unloggedReset = false;
+				break;
+			case PGCOLUMNAR_STORAGE_ROW_ABSENT:
+				break;			/* that move aborted */
+		}
+	}
+	if (!meta.unloggedReset)
+	{
+		LockRelease(&tag, ExclusiveLock, false);
+		return false;
+	}
+
+	newId = PgColumnarNextStorageId();
+	PgColumnarSetUnloggedStorage(rel, newId, true);
+	pgcolumnar_forget_unlogged_storage(RelationGetRelid(rel), newId);
+	PgColumnarEnsureStorageRow(rel);
+	CommandCounterIncrement();
+	PgColumnarMaterializeDeclaredProjections(rel);
+	CommandCounterIncrement();
+	return true;
 }
 
 static void
@@ -4643,7 +4796,15 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 
 		if (rel->rd_tableam == &pgcolumnar_am_methods)
 		{
-			uint64		storageId = PgColumnarStorageId(rel);
+			PgColumnarMetapage meta;
+			uint64		storageId;
+
+			PgColumnarReadMetapage(rel, &meta);
+			storageId = meta.storageId;
+
+			/* an unlogged table reset by a crash: see the TRUNCATE path (#2105) */
+			if (meta.unloggedReset)
+				pgcolumnar_forget_unlogged_storage(objectId, storageId);
 
 			/*
 			 * A projection keeps its own storage, so dropping the table has to

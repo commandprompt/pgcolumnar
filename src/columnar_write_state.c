@@ -943,6 +943,15 @@ PgColumnarGetWriteState(Relation rel)
 		break;
 	}
 
+	/*
+	 * An unlogged table that crash recovery reset names storage 0 until a
+	 * writer moves it to a fresh id (#2105). That move records the declared
+	 * projections, which can open write states of its own, so look again
+	 * afterwards rather than add a second state for this relation.
+	 */
+	if (PgColumnarPrepareUnloggedWrite(rel))
+		return PgColumnarGetWriteState(rel);
+
 	if (PgColumnarWriteContext == NULL)
 		PgColumnarWriteContext = AllocSetContextCreate(TopTransactionContext,
 													 "columnar write",

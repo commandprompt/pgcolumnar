@@ -420,6 +420,7 @@ behaviour, the source of that number is named.
 - [372. test_index_fetch_needed_columns.py: an index fetch decodes the columns its scan reads](#372-test_index_fetch_needed_columnspy-an-index-fetch-decodes-the-columns-its-scan-reads)
 - [373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized](#373-test_fk_self_livenesspy-a-foreign-key-checks-snapshotself-liveness-answer-is-memoized)
 - [374. test_docs_sql_blocks.py: every sql block in the how-to, user guide and SQL reference runs as written](#374-test_docs_sql_blockspy-every-sql-block-in-the-how-to-user-guide-and-sql-reference-runs-as-written)
+- [375. test_unlogged.py: unlogged columnar tables, and what a crash leaves of them](#375-test_unloggedpy-unlogged-columnar-tables-and-what-a-crash-leaves-of-them)
 
 ## 1. How to read a test in here
 
@@ -7658,7 +7659,7 @@ THE WITHDRAWAL IS REACHED ONLY BY A RACE. When one session holds a key uncommitt
 | `test_an_insert_racing_an_uncommitted_delete_of_its_key` | an insert of a key whose delete (or key-changing update) is uncommitted waits, then fails with 23505 if the delete rolls back and succeeds if it commits: never two rows with the key. Before #1341's fix the rollback left two |
 | `test_an_index_built_after_a_delete_serves_an_older_snapshot` | a REPEATABLE READ snapshot from before a committed DELETE still finds the row through an index built after it (an Index Scan, asserted), and a new snapshot does not; a UNIQUE index still builds over a key whose other holder is deleted. Before #1341's fix the old snapshot's lookup found 0 |
 | `test_reindex_reclaims_the_entries_of_rows_no_snapshot_sees` | after a committed delete of 9 rows in 10, with no older snapshot, `REINDEX` takes the index under half its size, as it does on heap, and the index still finds the 10,000 live rows (#1407) |
-| `test_the_documented_refusals_change_nothing` | `CREATE UNLOGGED TABLE` and `SET UNLOGGED` are refused (`0A000`) and leave nothing changed; `SET TABLESPACE` is refused and the table stays where it was; `CREATE INDEX CONCURRENTLY` is refused and leaves its index marked invalid, as core does (#1341 items 44, 51, 77) |
+| `test_the_documented_refusals_change_nothing` | `SET TABLESPACE` is refused and the table stays where it was; `CREATE INDEX CONCURRENTLY` is refused and leaves its index marked invalid, as core does (#1341 items 44, 51, 77) |
 
 ## 111. test_objstore_credentials.py: object-store credentials live on a user mapping, and the environment is a privilege
 
@@ -16107,3 +16108,47 @@ Red on main's pages, in both harnesses on PG 18: the three run checks, with the 
 | `test_how_to_blocks_run_as_written` | every block of how-to.md not marked `needs:` runs, after its fixture if it has one |
 | `test_user_guide_blocks_run_as_written` | the same for user-guide.md |
 | `test_sql_reference_blocks_run_as_written` | the same for sql-reference.md |
+
+## 375. test_unlogged.py: unlogged columnar tables, and what a crash leaves of them
+
+The twin of `test/unlogged.sh`, with the same 33 check names (#2105). `set_new_filelocator` refused `RELPERSISTENCE_UNLOGGED`, so `CREATE UNLOGGED TABLE ... USING pgcolumnar`, `SET UNLOGGED` and `SET ACCESS METHOD pgcolumnar` on an unlogged heap table failed. It now writes an init fork whose metapage names storage id 0 with `unloggedReset` set, WAL-logged. After a crash the main fork is that page, so the table reads empty although its old catalog rows survive in the logged catalogs, and its first write moves it to a fresh storage id (`PgColumnarPrepareUnloggedWrite`): it deletes the old rows and load fingerprints and records the declared projections again. A private primary, because the arms stop it cleanly and immediately. WAL is counted with `pg_waldump --relation --fork` over the table's own file.
+
+Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 are red; the two premises and the logged-table control stay green. With no init fork, 14 are red; with an init fork that names the main fork's storage id and no reset flag, 12; with the move keeping the old storage and load fingerprints, 3 (the old rows, the dedup reload and the second cycle); with an aborted move taken as finished, 2 (the projection after the rolled-back first write, and the old rows); with page writes that skip WAL for a relation created in the transaction, 1 (the table made `SET LOGGED` loses its rows in the crash).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_create_unlogged` | `CREATE UNLOGGED TABLE ... USING pgcolumnar` succeeds and the table is `relpersistence = u`, access method pgcolumnar |
+| `test_init_fork` | the table has an init fork of 16384 bytes: a metapage and the reserved block |
+| `test_init_fork_wal` | `pg_waldump` finds a record for the init fork in the CREATE's WAL |
+| `test_premise_logged_load_writes_wal` | premise: 60000 rows into a logged columnar table write at least 6 WAL records for its file |
+| `test_unlogged_load_writes_no_wal` | the same load into the unlogged table writes 0 records for its file, and the rows are there |
+| `test_several_groups` | the unlogged table spans at least 6 row groups (`stripe_row_limit` 10000) |
+| `test_dml_matches_heap` | INSERT, UPDATE and DELETE read the same count and md5 as a heap copy |
+| `test_index_matches_heap` | an index scan (asserted in the plan) matches heap |
+| `test_projection_holds_rows` | `read_projection` of a projection matches the heap copy's columns by md5 |
+| `test_set_logged` | `SET LOGGED` keeps the md5, makes the table permanent and leaves no init fork |
+| `test_set_unlogged` | `SET UNLOGGED` keeps the md5, makes it unlogged and writes an init fork |
+| `test_set_access_method` | `SET ACCESS METHOD pgcolumnar` converts an unlogged heap table with its rows |
+| `test_round_trip` | a logged columnar table goes to `SET UNLOGGED` and back with its rows |
+| `test_clean_restart` | a fast shutdown and restart keeps the rows, the index and the projection |
+| `test_dedup_loads_once` | a `dedup` `parallel_copy` into an unlogged table loads 20000 rows once and skips the repeat |
+| `test_partitions_hold_the_load` | unlogged columnar partitions of a logged parent hold the load |
+| `test_catalog_rows_before_crash` | before the crash the table has at least 6 `row_group` rows |
+| `test_premise_recovered` | premise: the restart after `pg_ctl stop -m immediate` ran crash recovery, and an unlogged heap table is empty |
+| `test_empty_after_crash` | after the crash the table reads 0 rows and its storage has no row groups |
+| `test_index_empty_after_crash` | an index scan finds nothing |
+| `test_projection_empty_after_crash` | `read_projection` of the declared projection returns no rows rather than 42704 |
+| `test_logged_table_keeps_rows` | a logged columnar table in the same cluster keeps its md5 |
+| `test_set_logged_survives_crash` | a table made `SET LOGGED` after the last checkpoint keeps its rows through the crash |
+| `test_partitions_empty` | the unlogged partitions are empty and still attached |
+| `test_dedup_after_crash` | a `dedup` `parallel_copy` of the same file after the crash loads it again |
+| `test_rolled_back_first_write` | a first write after the crash that rolls back leaves the table empty |
+| `test_new_rows_match_heap` | rows written after the crash match a heap copy |
+| `test_new_rows_index` | an index scan over them matches heap |
+| `test_new_rows_projection` | the projection holds exactly those rows, after the rolled-back first write |
+| `test_old_rows_deleted` | the storage of before the crash has no `row_group` or `storage` row left |
+| `test_partitions_take_rows` | the parent takes rows into the partitions after the crash |
+| `test_second_crash` | a second immediate stop empties the table again |
+| `test_second_crash_takes_rows` | it takes rows again, with its index and projection, and the storage of the first cycle is deleted |

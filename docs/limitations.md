@@ -1059,9 +1059,7 @@ other than where the feature is used:
   `ON CONFLICT DO NOTHING` takes no row lock and works, with or without a conflict
   target.
 
-`CREATE TABLE` refuses an unlogged columnar table for the same reason, and so does
-`ALTER TABLE ... SET UNLOGGED`. Both cases
-follow one rule. This access method refuses a configuration that it cannot
+The foreign-key cases follow one rule. This access method refuses a configuration that it cannot
 support at the point where you choose it. It does not refuse it at each later
 use.
 
@@ -1304,6 +1302,33 @@ under the same one when it decides whether to skip a unit. So the rule above hol
 in substance rather than in wording. The comparison and the summary still agree.
 They agree on the range type's collation rather than on the column's. The results
 never depend on the pushdown either way.
+
+## Unlogged tables
+
+`CREATE UNLOGGED TABLE ... USING pgcolumnar`, `ALTER TABLE ... SET UNLOGGED` and
+`SET LOGGED`, and `ALTER TABLE ... SET ACCESS METHOD pgcolumnar` on an unlogged
+heap table all work (#2105). Until then each was refused with `unlogged columnar
+tables are not supported`.
+
+The table's own file writes no WAL. Its catalog rows still do: row groups, column
+chunks, zone maps and bloom filters are rows of ordinary logged tables in the
+`pgcolumnar` schema. We loaded 1,000,000 rows of `(int, md5 text)`. A logged
+columnar table wrote 21 MB of WAL. An unlogged one wrote 3.7 MB, all of it for
+the catalog rows.
+
+An unlogged columnar table is empty after a crash, or after a standby is
+promoted, as any unlogged table is. PostgreSQL replaces its file with the init
+fork. The
+catalog rows that described the old file survive, because their tables are
+logged, but nothing reads them. The init fork names no storage, so the table
+reads empty, and its first write moves it to a new storage id. That write deletes
+the old catalog rows. It forgets the files that a `dedup` `parallel_copy` loaded
+into the table. It also records the table's declared projections again, empty. Until that write, `pgcolumnar.read_projection` returns no rows for a
+declared projection. Indexes are unlogged too and come back empty.
+
+As on heap, a physical standby does not receive an unlogged table's rows and
+cannot read the table. `ALTER TABLE ... SET TABLESPACE` is still refused for a
+columnar table, unlogged or not (#2102).
 
 ## Replication and backup
 
