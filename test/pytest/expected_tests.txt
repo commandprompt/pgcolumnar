@@ -2923,13 +2923,18 @@ guard_tests 914
 # test_the_how_to_parquet_reads_return_the_exported_rows_by_name and
 # test_a_narrower_or_swapped_column_list_as_the_how_to_says, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 6986 -> 6991 for #2179: five tests in test_native_fetch_bigcap.py (a column wider than the fetch
+# cluster_tests 6986 -> 7032 for #2057's 46 tests in the new test_index_fetch_needed_columns.py: 10 premises, 17
+# reads compared with heap (each column, column sets, filter, order in both directions, whole-row, subquery, merge
+# join, hash recheck, parallel, partitions, same transaction, GiST reorder), 8 decode counts, 4 plan target lists, 6
+# writes (two RETURNINGs, SET, triggers, a concurrent UPDATE and the row after it) and the crash count, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7032 -> 7037 for #2179: five tests in test_native_fetch_bigcap.py (a column wider than the fetch
 # cache's cap held while fetches stay in its group, a group left and revisited, one group holding such columns at a
 # time, an UPDATE of every row over groups wider than the cap with its heap comparison, and a fetch into a new group
 # dropping every column held past the cap). By collection over the cluster files (the complement of NO_CLUSTER, as
 # ci.yml derives it).
-# cluster_tests 6991 -> 6995 for the #2179 review: four tests in test_native_fetch_bigcap.py (the fetch cache's
+# cluster_tests 7037 -> 7041 for the #2179 review: four tests in test_native_fetch_bigcap.py (the fetch cache's
 # memory ends with its top-level statement, a DO block releases its fetches, a function that fetches per row strands
 # nothing and leaves the outer values intact, and a query per row leaves the outer statement's cache). By collection
 # over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 6995
+cluster_tests 7041

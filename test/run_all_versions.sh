@@ -132,6 +132,7 @@ SUITES=(
 	import_export_privilege
 	index_am_support
 	index_delete_liveness
+	index_fetch_needed_columns
 	index_fetch_penalty_crossover
 	index_fetch_penalty_width
 	index_only

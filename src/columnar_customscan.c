@@ -58,6 +58,7 @@
 #include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
 #include "nodes/value.h"
+#include "access/sysattr.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
@@ -3077,6 +3078,52 @@ pgcolumnar_scan_io_run_cost(RelOptInfo *rel, Oid relid)
  *		cost (which already reflects enable_seqscan), so SET enable_seqscan=off
  *		steers the planner to an index scan exactly as before.
  */
+/*
+ * pgcolumnar_exact_scan_tlist
+ *		Give the scans of a columnar table with indexes an exact target list
+ *		(#2057).
+ *
+ *		An index fetch decodes the columns its index scan reads, and the scan
+ *		can only say which those are when its target list names them
+ *		(pgcolumnar_narrow_index_scan, in columnar_tableam.c). Core instead
+ *		gives a base-relation scan a "physical" target list of every column
+ *		whenever the node above does not mind (use_physical_tlist), which on a
+ *		heap saves a projection and here costs the decode of every column.
+ *		Measured on a 41-column table, 300 fetches reading the last column:
+ *		about 3 s against 3 ms on heap.
+ *
+ *		use_physical_tlist declines when a system column is needed by the
+ *		relation. Recording tableoid as needed by the relation itself, as a
+ *		restriction clause naming it would, is the narrowest way to get the
+ *		exact list without a plan node of our own. Nothing reads the mark after
+ *		this hook but use_physical_tlist: the join target lists are built from
+ *		reltarget, which this leaves alone, and join removal ran before
+ *		set_rel_pathlist.
+ *
+ *		Only a base relation (a partition is an other-member rel, which never
+ *		gets a physical list), only with an index, and only while
+ *		pgcolumnar.enable_column_projection is on, which also turns off the
+ *		executor half.
+ */
+static void
+pgcolumnar_exact_scan_tlist(RelOptInfo *rel, RangeTblEntry *rte)
+{
+	int			off = TableOidAttributeNumber - rel->min_attr;
+
+	if (!pgcolumnar_enable_column_projection)
+		return;
+	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION ||
+		rte->inh || rte->tablesample != NULL)
+		return;
+	if (rel->reloptkind != RELOPT_BASEREL || rel->indexlist == NIL)
+		return;
+	if (off < 0 || !OidIsValid(rte->relid) ||
+		!PgColumnarIsColumnarRelation(rte->relid))
+		return;
+	if (bms_is_empty(rel->attr_needed[off]))
+		rel->attr_needed[off] = bms_make_singleton(rel->relid);
+}
+
 static void
 PgColumnarSetRelPathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 					   RangeTblEntry *rte)
@@ -3093,6 +3140,9 @@ PgColumnarSetRelPathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 
 	if (prev_set_rel_pathlist_hook)
 		prev_set_rel_pathlist_hook(root, rel, rti, rte);
+
+	/* not tied to the custom scan: it is the index scans that need it */
+	pgcolumnar_exact_scan_tlist(rel, rte);
 
 	if (!pgcolumnar_enable_custom_scan)
 		return;
