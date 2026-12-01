@@ -2017,8 +2017,15 @@ pgcolumnar_relation_vacuum(Relation rel, COLUMNAR_VACUUM_PARAMS params,
 	 * fine under the ShareUpdateExclusiveLock a plain VACUUM/autovacuum holds,
 	 * concurrent with readers and writers. The space-reclaiming rewrite stays in
 	 * columnar.vacuum (AccessExclusiveLock, the VACUUM-FULL analog).
+	 *
+	 * The fork is bounded by the table's rows, not its highest row number, and
+	 * a fork past the bound is truncated unless VACUUM (TRUNCATE false) or the
+	 * vacuum_truncate reloption says not to, as for heap's trailing pages
+	 * (#2313). core resolved params->truncate from the reloption already.
 	 */
-	uint64		visibleRows = PgColumnarVMSetVisibleForRelation(rel);
+	uint64		visibleRows =
+		PgColumnarVMSetVisibleForRelation(rel,
+										  params->truncate != VACOPTVALUE_DISABLED);
 
 	/*
 	 * Record the result where the planner can see it (#507).

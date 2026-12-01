@@ -614,6 +614,20 @@ PgColumnarGroupHasDeleteDirty(uint64 storageId, uint64 groupNumber)
 List *
 PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 {
+	return PgColumnarComputeAllVisibleGroupsEx(storageId, oldestXmin, NULL);
+}
+
+/*
+ * PgColumnarComputeAllVisibleGroupsEx
+ *		The same, and when totalRows is not NULL it is set to the row count of
+ *		every row group the scan sees, all-visible or not, deleted rows
+ *		included: the rows that hold row numbers. Lazy VACUUM bounds the
+ *		visibility map by it (#2313), from the same catalog scan.
+ */
+List *
+PgColumnarComputeAllVisibleGroupsEx(uint64 storageId, TransactionId oldestXmin,
+									uint64 *totalRows)
+{
 	Relation	grel = open_columnar_table("row_group", AccessShareLock);
 	Oid			rgIdx = pgcolumnar_scan_index_oid(grel, "row_group_pkey");
 	TupleDesc	gtd = RelationGetDescr(grel);
@@ -622,6 +636,7 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 	HeapTuple	gtuple;
 	Snapshot	snap;
 	List	   *ranges = NIL;
+	uint64		rows = 0;
 
 	/*
 	 * Register the MVCC snapshot: PG18 asserts that a snapshot used for heap
@@ -648,14 +663,16 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 					rowCount;
 		PgColumnarRowRange *r;
 
+		rowCount = (uint64) DatumGetInt64(
+			heap_getattr(gtuple, Anum_row_group_row_count, gtd, &isnull));
+		rows += rowCount;
+
 		if (TransactionIdIsNormal(xmin) &&
 			!TransactionIdPrecedes(xmin, oldestXmin))
 			continue;
 
 		groupNumber = (uint64) DatumGetInt64(
 			heap_getattr(gtuple, Anum_row_group_group_number, gtd, &isnull));
-		rowCount = (uint64) DatumGetInt64(
-			heap_getattr(gtuple, Anum_row_group_row_count, gtd, &isnull));
 		firstRow = (uint64) DatumGetInt64(
 			heap_getattr(gtuple, Anum_row_group_first_row_number, gtd, &isnull));
 		if (rowCount == 0)
@@ -674,6 +691,8 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 	table_close(grel, AccessShareLock);
 	UnregisterSnapshot(snap);
 
+	if (totalRows != NULL)
+		*totalRows = rows;
 	return ranges;
 }
 

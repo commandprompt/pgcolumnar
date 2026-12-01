@@ -397,7 +397,10 @@
 # guard_tests restated after the merge of origin/main 343a1c7c: 910 + 4 (#2093) = 914.
 # guard_tests 914 -> 915 for #2191's test_the_conf_guard_reads_indented_and_upper_case_sql_fences in
 # test_docs_style.py, by collection over NO_CLUSTER on #2159's head b47d956b: 915 tests collected.
-guard_tests 915
+# guard_tests 915 -> 931 for #2313: test_wal_envelope.py reads two direct XLogInserts (the main-fork and the
+# visibility-map truncate) and the envelope around the second: one renamed test, plus the function found, seven
+# steps, six orders and two fork masks, by collection over NO_CLUSTER: 931 tests collected.
+guard_tests 931
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -2978,4 +2981,10 @@ guard_tests 915
 # restated after the merge of origin/main e063722a (#2297): 6975 + 21 = 6996.
 # restated after the merge of origin/main 8483d495 (#2300, #2302, #2308): 7032 + 21 = 7053.
 # restated after the merge of origin/main 19866895 (#2303, #2304, #2305, #2307, #2312): 7092 + 21 = 7113.
-cluster_tests 7113
+# cluster_tests 7113 -> 7135 for #2313: 22 tests in the new test_vacuum_vm_size.py (seven premises: the gapped
+# table's rows and highest block, three index-only plans, the vm_selftest growth, the writes after VACUUM; three
+# VACUUM retry budgets, the fork's size on the gapped table, its index-only answer, the heap fetches past and below the
+# bound, the dense table's 0 heap fetches, TRUNCATE false, the shrink, the high bit, the shrunk table's 0 heap
+# fetches, and three answers after writes). By collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+cluster_tests 7135

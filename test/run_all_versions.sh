@@ -351,6 +351,7 @@ SUITES=(
 	vacuum_sorted_gate
 	vacuum_stripe_count
 	vacuum_unique_recheck
+	vacuum_vm_size
 	validity_elision
 	vector_agg_rescan_memory
 	vector_agg_tlist_shape

@@ -421,6 +421,7 @@ behaviour, the source of that number is named.
 - [373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized](#373-test_fk_self_livenesspy-a-foreign-key-checks-snapshotself-liveness-answer-is-memoized)
 - [374. test_docs_sql_blocks.py: every sql block in the how-to, user guide and SQL reference runs as written](#374-test_docs_sql_blockspy-every-sql-block-in-the-how-to-user-guide-and-sql-reference-runs-as-written)
 - [375. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use](#375-test_row_number_givebackpy-a-short-transaction-gives-back-the-row-numbers-it-did-not-use)
+- [376. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows](#376-test_vacuum_vm_sizepy-vacuum-bounds-the-visibility-map-by-the-tables-rows)
 
 ## 1. How to read a test in here
 
@@ -9048,7 +9049,7 @@ Each check is its own test over a module fixture that runs every step in the she
 
 ## 193. test_wal_envelope.py: pgColumnar emits only core's WAL, inside RelationTruncate's envelope
 
-The pytest twin of `test/wal_envelope.sh` (ported for #1341), every check by the shell's name. An extension that registers a resource manager or record type of its own ties the WAL stream to its build, so a standby or recovery without that build cannot replay it. Both halves read the source and run no server: the shell with grep and awk, the twin with Python's `re`. The one direct record, `XLOG_SMGR_TRUNCATE` in `PgColumnarTruncateMainFork`, must keep core's crash-safety order.
+The pytest twin of `test/wal_envelope.sh` (ported for #1341), every check by the shell's name. An extension that registers a resource manager or record type of its own ties the WAL stream to its build, so a standby or recovery without that build cannot replay it. Both halves read the source and run no server: the shell with grep and awk, the twin with Python's `re`. The two direct records, `XLOG_SMGR_TRUNCATE` in `PgColumnarTruncateMainFork` and in `PgColumnarTruncateVMFork` (#2313), must each keep core's crash-safety order.
 
 ### Every test
 
@@ -9058,13 +9059,18 @@ Each check is its own test. Every "none found" count reads `no .c files under ..
 | --- | --- |
 | `test_no_custom_resource_manager_is_registered` | no file under `src/` calls `RegisterCustomRmgr` or defines an `RmgrData` |
 | `test_no_rmgr_id_other_than_the_smgr_truncate_is_used` | every `XLogInsert(RM_...` names `RM_SMGR_ID` |
-| `test_exactly_one_direct_xloginsert_in_the_tree` | one line of `src/*.c` calls `XLogInsert(` |
+| `test_exactly_two_direct_xloginserts_in_the_tree` | two lines of `src/*.c` call `XLogInsert(`, one per truncate site (one until #2313) |
 | `test_every_other_wal_emitter_is_a_core_full_page_image_helper` | no `GenericXLogFinish` or `XLogRegisterBuffer` in `src/*.c` |
 | `test_pgcolumnartruncatemainfork_was_found` | the function the envelope checks read is there |
 | `test_envelope_step_present` | parametrized by the shell's seven names: each step of the envelope is in the function |
 | `test_envelope_steps_are_ordered` | parametrized by the shell's six names: delay set, critical section entered, record, flush, truncate, delay cleared, critical section left, in that order |
 | `test_the_truncate_record_covers_the_main_fork_only` | the record's flags are `SMGR_TRUNCATE_HEAP`, once |
 | `test_no_fork_mask_other_than_the_heap_fork_is_used_here` | no `SMGR_TRUNCATE_VM`, `_FSM` or `_ALL` in the function |
+| `test_pgcolumnartruncatevmfork_was_found` | the visibility-map truncate the next checks read is there (#2313) |
+| `test_vm_envelope_step_present` | parametrized by the shell's seven `VM fork envelope step present` names: each step is in `PgColumnarTruncateVMFork` |
+| `test_vm_envelope_steps_are_ordered` | parametrized by the shell's six `VM fork:` names: the same order as the main-fork site |
+| `test_the_vm_truncate_record_covers_the_visibility_map_fork_only` | the record's flags are `SMGR_TRUNCATE_VM`, once |
+| `test_no_fork_mask_other_than_the_vm_fork_is_used_in_the_vm_truncate` | no `SMGR_TRUNCATE_HEAP`, `_FSM` or `_ALL` in that function: a HEAP flag would cut the columnar data on replay |
 
 ## 194. test_arrow_nested_import.py: arrays and composites round-trip through Arrow
 
@@ -16140,3 +16146,38 @@ A private cluster, because two tests crash it. Removal proof, in both harnesses 
 | `test_a_crash_with_an_open_writer` | a writer killed with its transaction open after a flush: later rows take item pointers no other row has, and the index finds none of the killed writer's keys |
 | `test_the_first_row_after_a_crash_lands_where_the_give_backs_left_it` | after ten committed single-row transactions and a crash, row 11 lands at 2910, where their WAL-logged give-backs left the next row number |
 | `test_the_test_hooks_move_survives_a_crash` | the test hook's move to 5000, killed at once with kill -9, survives recovery: the hook flushes its own WAL |
+
+## 376. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows
+
+The twin of `test/vacuum_vm_size.sh`, with the same 22 check names (#2313). The fork holds two bits per synthetic block (row number / 291), so before #2313 it reached the highest block an all-visible row group covers: 1300 rows past a gap of row numbers gave a 529 MB fork. Lazy VACUUM now sets bits only below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) VM pages, and truncates a longer fork unless `VACUUM (TRUNCATE false)` says not to.
+
+A missing bit is safe and a wrong bit is not, so the fixture reads four things on a private database: the fork's size on the issue's table, index-only answers against a sequential scan by md5, 0 heap fetches on dense blocks, and a fork already past the bound (grown by `pgcolumnar.vm_selftest` at block 100,000,000) shrinking while it keeps its low bits. The gap is made by #2299's test hook `pgcolumnar.reserve_row_numbers_test`, which moves the next row number to block 2,200,000,000: since #2299 a writer gives back what it did not use, so ordinary writes no longer leave a gap on demand. Each VACUUM a reading depends on is retried until the measured blocks are all-visible (#1875).
+
+Removal proof, in both harnesses on PG 17 and 18: on main the fork-size, past-the-bound, shrink and high-bit checks are red. With no bound, the fork-size and past-the-bound checks are red. With a bound of 0 pages, every heap-fetch and size check is red, and so are the three VACUUM retry checks, which is why they are not premises. Without the truncation, the shrink and high-bit checks are red. With `VACUUM (TRUNCATE false)` ignored, its check is red. With a writer's clear removed, the three after-writes checks are red.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_gapped_table_holds_3000_rows` | premise: 2000 dense rows and 1000 past the gap |
+| `test_the_gapped_tables_highest_row_lies_past_block_1000000000` | premise: the highest ctid's block is past 1,000,000,000 |
+| `test_a_vacuum_of_gv_set_its_low_blocks_all_visible` | VACUUM set blocks 1 and 5, in the dense row group, within the retry budget. Not a premise: a bound of 0 pages (M2) reddens it |
+| `test_vacuum_leaves_the_gapped_tables_vm_fork_at_one_page` | the fork is 8192 bytes after VACUUM. On main about 557 MB |
+| `test_the_gapped_tables_reads_use_an_index_only_scan` | premise: the ids query runs as an Index Only Scan |
+| `test_an_index_only_scan_of_the_gapped_table_returns_what_a_sequential_scan_returns` | the ids by index-only scan and by sequential scan have the same md5 |
+| `test_the_gapped_tables_rows_past_the_bound_are_fetched` | the 1000 rows past the bound give 1000 heap fetches: the cost of the bound, pinned. On main 127 |
+| `test_the_gapped_tables_low_blocks_keep_their_bits` | ids 300 to 1700, in blocks below the bound, give 0 heap fetches |
+| `test_a_vacuum_of_dv_set_its_blocks_all_visible` | VACUUM set the dense table's measured blocks within the retry budget (red under M2) |
+| `test_the_dense_tables_reads_use_an_index_only_scan` | premise: the dense table's ids query runs as an Index Only Scan |
+| `test_a_dense_tables_index_only_scan_makes_0_heap_fetches_after_vacuum` | 28001 rows of a 30000-row table give 0 heap fetches: the bound does not switch the VM off |
+| `test_a_vacuum_of_sv_set_its_blocks_all_visible` | VACUUM set the shrink table's measured blocks within the retry budget (red under M2) |
+| `test_a_bit_set_at_block_100000000_grew_svs_vm_fork` | premise: `vm_selftest` at block 100,000,000 returns true and the fork is 3061 pages |
+| `test_vacuum_truncate_false_leaves_the_oversized_fork_alone` | `VACUUM (TRUNCATE false)` leaves the 3061 pages |
+| `test_vacuum_shrinks_the_oversized_fork_to_one_page` | `VACUUM` truncates the fork to 8192 bytes |
+| `test_the_shrunk_fork_no_longer_reports_block_100000000_all_visible` | `vm_is_visible` at block 100,000,000 reads `f` |
+| `test_the_shrunk_tables_reads_use_an_index_only_scan` | premise: the shrunk table's ids query runs as an Index Only Scan |
+| `test_the_shrunk_tables_index_only_scan_still_makes_0_heap_fetches` | the truncation kept the low bits: 0 heap fetches over 28001 rows |
+| `test_the_writes_after_vacuum_changed_the_three_tables` | premise: the deletes and inserts committed after VACUUM give 30399, 3149 and 30449 rows |
+| `test_after_writes_the_dense_tables_index_only_scan_is_right` | after them, the dense table's ids by index-only scan and by sequential scan have the same md5 |
+| `test_after_writes_the_gapped_tables_index_only_scan_is_right` | the same for the gapped table |
+| `test_after_writes_the_shrunk_tables_index_only_scan_is_right` | the same for the shrunk table |

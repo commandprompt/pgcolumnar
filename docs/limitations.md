@@ -740,6 +740,17 @@ snapshot serves data that a load wrote recently. This continues until autovacuum
 or an explicit `VACUUM` marks the group. Turn the feature off with
 `pgcolumnar.enable_index_only_scan = off`.
 
+The visibility map is indexed by row number, and row numbers are not dense.
+Some writes use up row numbers that no row takes. Examples are a rolled-back
+write, and writers whose row groups overlap in time. Before #2180 every short
+transaction did too. So `VACUUM` marks only the blocks below a bound (#2313). The
+bound is 64 times the blocks the table's rows fill, and at least one 8 kB page of
+the fork. Before #2313, 1300 rows past such gaps gave a 529 MB fork. An
+index-only scan fetches each row past the bound from the table. On PG 17, 100,000
+such rows took 152 ms, against 9.5 ms with the bits set. `VACUUM` truncates a
+longer fork to the bound. `pgcolumnar.vacuum` renumbers the rows, and after it
+`VACUUM` marks every block again.
+
 ## Projections
 
 A transaction does not use a projection whose storage was written by a

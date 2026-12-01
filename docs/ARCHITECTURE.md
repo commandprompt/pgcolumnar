@@ -609,6 +609,10 @@ clear are WAL-logged (`log_newpage_buffer`). The core index-only-scan executor
 reads these bits through `visibilitymap_get_status`, so an all-visible group is
 answered from the index tuple and any other block falls back to the
 snapshot-checked fetch. Gated by `pgcolumnar.enable_index_only_scan` (default on).
+The fork is bounded by the table's rows (#2313): VACUUM sets no bit at or above
+max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) VM pages, and truncates a longer
+fork with a WAL-logged `XLOG_SMGR_TRUNCATE` (`SMGR_TRUNCATE_VM` only) under a
+conditional AccessExclusiveLock, skipped by `VACUUM (TRUNCATE false)`.
 
 ### columnar_projection.c
 Multiple projections DDL and reader (gap 26). `add_projection` /
