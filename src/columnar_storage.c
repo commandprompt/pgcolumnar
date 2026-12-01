@@ -28,7 +28,10 @@
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/smgr.h"
+#include "access/transam.h"
+#include "access/xact.h"
 #include "utils/rel.h"
+#include "utils/snapmgr.h"
 
 #if PG_VERSION_NUM >= 170000
 #include "storage/read_stream.h"
@@ -150,6 +153,125 @@ PgColumnarStorageId(Relation rel)
 
 	PgColumnarReadMetapage(rel, &meta);
 	return meta.storageId;
+}
+
+/*
+ * A snapshot xmin as a FullTransactionId. A live snapshot's xmin is at most
+ * 2^31 transactions behind the next xid, so it is in the next xid's epoch, or
+ * the one before when it is numerically above the next xid's low 32 bits.
+ */
+static FullTransactionId
+pgcolumnar_widen_snapshot_xmin(TransactionId xmin)
+{
+	FullTransactionId next = ReadNextFullTransactionId();
+	uint32		epoch = EpochFromFullTransactionId(next);
+
+	if (xmin > XidFromFullTransactionId(next) && epoch > 0)
+		epoch--;
+	return FullTransactionIdFromEpochAndXid(epoch, xmin);
+}
+
+/*
+ * PgColumnarStorageIdForSnapshot (#2298)
+ *		The storage id, for a read under `snapshot`. Refuses the read when the
+ *		snapshot cannot see the whole-table rewrite that wrote this storage.
+ *
+ * pgcolumnar.vacuum, vacuum_sorted, cluster and cluster_hilbert copy the live
+ * rows into a new relfilenode, in row groups the rewriting transaction owns,
+ * and the old relfilenode is dropped at commit. A snapshot taken before that
+ * commit finds the new relfilenode through pg_class, which is read with a
+ * fresh catalog snapshot, but none of its row groups: it would count 0 rows,
+ * and the rows it should see are gone. Heap's VACUUM FULL copies each tuple's
+ * xmin and xmax, so the old snapshot keeps its view. A row group has one xmin
+ * for all its rows (see refuse_rewrite_past_snapshot), so a rewrite cannot do
+ * that, and the reader raises a serialization failure instead. A retry takes
+ * a new snapshot, which sees the rewrite.
+ *
+ * Only a plain MVCC snapshot is judged. SnapshotAny, SnapshotDirty and
+ * SnapshotSelf see every committed group anyway, and a historic snapshot's xip
+ * lists committed transactions rather than running ones. The rewriting
+ * transaction itself always reads its own storage.
+ *
+ * The full xid is checked against the snapshot's xmin first. A storage
+ * rewritten more than 2^31 transactions ago would otherwise compare as in the
+ * future, and XidInMVCCSnapshot would look its xid up in pg_subtrans, which no
+ * longer holds it. Any rewrite older than the snapshot's xmin is visible to it.
+ */
+uint64
+PgColumnarStorageIdForSnapshot(Relation rel, Snapshot snapshot)
+{
+	PgColumnarMetapage meta;
+	FullTransactionId rewriter;
+	TransactionId xid;
+
+	PgColumnarReadMetapage(rel, &meta);
+
+	if (snapshot == NULL || snapshot->snapshot_type != SNAPSHOT_MVCC)
+		return meta.storageId;
+
+	rewriter = FullTransactionIdFromU64(meta.rewriteFullXid);
+	if (!FullTransactionIdIsNormal(rewriter))
+		return meta.storageId;
+
+	xid = XidFromFullTransactionId(rewriter);
+	if (TransactionIdIsCurrentTransactionId(xid))
+		return meta.storageId;
+	if (FullTransactionIdPrecedes(rewriter,
+								  pgcolumnar_widen_snapshot_xmin(snapshot->xmin)))
+		return meta.storageId;
+	if (!XidInMVCCSnapshot(xid, snapshot))
+		return meta.storageId;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+			 errmsg("could not read table \"%s\": it was rewritten after this transaction's snapshot",
+					RelationGetRelationName(rel)),
+			 errdetail("pgcolumnar.vacuum, vacuum_sorted, cluster and cluster_hilbert write the table into new storage, and this snapshot cannot see the rows in it."),
+			 errhint("Retry the transaction.")));
+	return meta.storageId;		/* keep the compiler quiet */
+}
+
+/* the refusal of PgColumnarStorageIdForSnapshot, for a caller that has the id */
+void
+PgColumnarCheckRewriteSnapshot(Relation rel, Snapshot snapshot)
+{
+	(void) PgColumnarStorageIdForSnapshot(rel, snapshot);
+}
+
+/*
+ * PgColumnarSetRewriteXid (#2298)
+ *		Stamp the current transaction into the metapage of a storage a
+ *		whole-table rewrite just created, so that a snapshot that cannot see
+ *		this transaction refuses to read it (PgColumnarStorageIdForSnapshot).
+ *		The top-level xid, so a rewrite run in a subtransaction is judged by
+ *		the commit that makes it visible. WAL-logged as the other metapage
+ *		updates are.
+ */
+void
+PgColumnarSetRewriteXid(Relation rel)
+{
+	FullTransactionId fxid = GetTopFullTransactionId();
+	Buffer		buffer;
+	Page		page;
+	PgColumnarMetapage *meta;
+
+	buffer = ReadBuffer(rel, COLUMNAR_METAPAGE_BLOCKNO);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	page = BufferGetPage(buffer);
+	meta = PgColumnarMetapagePointer(page);
+
+	START_CRIT_SECTION();
+	meta->rewriteFullXid = U64FromFullTransactionId(fxid);
+	MarkBufferDirty(buffer);
+	if (RelationNeedsWAL(rel))
+	{
+		XLogRecPtr	recptr = log_newpage_buffer(buffer, true);
+
+		PageSetLSN(page, recptr);
+	}
+	END_CRIT_SECTION();
+
+	UnlockReleaseBuffer(buffer);
 }
 
 /*

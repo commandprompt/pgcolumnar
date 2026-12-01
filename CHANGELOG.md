@@ -741,6 +741,21 @@ true until the next version shipped.
   object-storage `read_parquet` example, on a local file.
   The check for a postgresql.conf line in a `sql` block now also matches a
   setting name with a digit. Reported by @OffgridwithJD.
+- A snapshot older than `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` or
+  `cluster_hilbert` no longer reads the rewritten table as empty (#2298). These
+  verbs copy the live rows into a new relfilenode, in row groups the rewriting
+  transaction owns, and drop the old storage at commit. A `REPEATABLE READ`
+  transaction that had not touched the table found the new relfilenode and none
+  of its groups, and counted 0 rows with no error, where heap's `VACUUM FULL`
+  keeps its rows. A row group has one xmin, so a rewrite cannot keep each row's
+  xmin and xmax. The rewrite now stamps its transaction into the new metapage,
+  and a read whose snapshot cannot see that transaction fails with 40001. Every
+  read path checks it: scans, the vectorized aggregates, index and TID fetches,
+  TID range scans and projection scans. The maintenance daemon runs none of these
+  verbs, and its online verbs keep the storage. docs/limitations.md and
+  docs/sql-reference.md. `test/rewrite_snapshot.sh` and
+  `test_rewrite_snapshot.py`.
+
 - A statement no longer reads, through an index, the rows it wrote itself
   (#2247). A self-join `UPDATE` through index scans computed each row from
   another row's new value instead of its old one, a self-join `DELETE` deleted

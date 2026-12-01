@@ -2902,4 +2902,9 @@ guard_tests 914
 # byte-exact round trips of the special values Arrow can hold through import_arrow and pyarrow, with their
 # premise). test_arrow_import.py loses two checks inside one test and no test. By collection over the cluster
 # files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 6958
+# cluster_tests 6958 -> 6975 for #2298 in test_rewrite_snapshot.py: a snapshot older than a whole-table rewrite,
+# in another session. The two heap controls, one test per verb for vacuum, vacuum_sorted, cluster and
+# cluster_hilbert (4), the delete before the rewrite, the delete in progress, the rewriter's xmin, a newer snapshot
+# with an older transaction open, one test per read path (agg, idx, tid, tidr, proj: 5), the older snapshot's
+# INSERT, and the daemon arm: 17, by collection of that file (18 -> 35).
+cluster_tests 6975

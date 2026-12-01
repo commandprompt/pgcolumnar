@@ -914,7 +914,8 @@ pgcolumnar_scan_set_tidrange(TableScanDesc sscan, ItemPointer mintid,
 		pfree(scan->rangeGroups);
 	scan->numRangeGroups = 0;
 	groups = (lo <= hi) ?
-		PgColumnarReadRowGroupList(PgColumnarStorageId(sscan->rs_rd),
+		PgColumnarReadRowGroupList(PgColumnarStorageIdForSnapshot(sscan->rs_rd,
+																   sscan->rs_snapshot),
 								   sscan->rs_snapshot) : NIL;
 	scan->rangeGroups = (uint64 *) palloc(sizeof(uint64) *
 										  Max(list_length(groups), 1));

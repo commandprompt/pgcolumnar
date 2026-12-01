@@ -20,6 +20,7 @@ import re
 import time
 
 import psycopg
+import pytest
 
 OPTS = "-c statement_timeout=60s -c lock_timeout=30s"
 
@@ -298,3 +299,322 @@ def test_the_daemon_runs_at_read_committed(pgc_cluster, pgc_conn, expect):
                 "premise: a new session's default_transaction_isolation is repeatable read, with the daemon on")
     expect.text(f"{held}|{outcome}|{count}", "yes|compact_rewrite|1799",
                 "under default_transaction_isolation = repeatable read, the daemon's compact_rewrite rewrites a group a delete changed while it held its lock")
+
+
+# ---- a snapshot older than a whole-table rewrite, in another session (#2298) -------
+#
+# vacuum, vacuum_sorted, cluster and cluster_hilbert copy the live rows into a new
+# relfilenode, in row groups the rewriting transaction owns; the old storage goes at
+# commit. A REPEATABLE READ snapshot taken before, on a table it had not touched,
+# found the new relfilenode and none of its groups: 0 rows, no error. Heap's VACUUM
+# FULL and CLUSTER keep each row's xmin and xmax. The rewrite now stamps its
+# transaction into the new metapage, and a read whose snapshot cannot see that
+# transaction raises 40001. Each table holds a = 1..3000 less every third row: 2000.
+
+def _os_msg(tbl):
+    return f'could not read table "{tbl}": it was rewritten after this transaction\'s snapshot'
+
+
+def _os_rows(tbl):
+    return (f"SELECT count(*) || '|' || coalesce(md5(string_agg(a || ':' || c, ',' ORDER BY a)), '-') "
+            f"FROM {tbl}")
+
+
+def _os_mk(conn, tbl, am, proj=False):
+    with conn.cursor() as cur:
+        cur.execute("CREATE TABLE IF NOT EXISTS rs_other (x int)")
+        cur.execute(f"DROP TABLE IF EXISTS {tbl}")
+        cur.execute(f"CREATE TABLE {tbl} (a int, c int) USING {am}")
+        cur.execute(f"INSERT INTO {tbl} SELECT g, g % 100 FROM generate_series(1, 3000) g")
+        cur.execute(f"CREATE INDEX {tbl}_a ON {tbl} (a)")
+        cur.execute(f"DELETE FROM {tbl} WHERE a % 3 = 0")
+        if proj:
+            cur.execute(f"SELECT pgcolumnar.add_projection('{tbl}', 'p', ARRAY['a','c'], ARRAY['c'])")
+
+
+def _one(conn, sql):
+    return conn.execute(sql).fetchone()[0]
+
+
+def _session(cluster, conn):
+    s = psycopg.connect(cluster.dsn(), autocommit=True, options=OPTS)
+    s.execute(f'SET search_path TO "{_one(conn, "SELECT current_schema()")}", public')
+    return s
+
+
+def _ask(s, sqls):
+    """-> "ok|<the last statement's value>" or "<SQLSTATE>|<message>" of the first error."""
+    try:
+        val = None
+        for sql in sqls:
+            cur = s.execute(sql)
+            if cur.description:
+                val = cur.fetchone()[0]
+        return f"ok|{val}"
+    except psycopg.Error as e:
+        return f"{e.sqlstate}|{e.diag.message_primary}"
+
+
+def _try(cluster, conn, sql, opts=OPTS):
+    with psycopg.connect(cluster.dsn(), autocommit=True, options=opts) as s:
+        s.execute(f'SET search_path TO "{_one(conn, "SELECT current_schema()")}", public')
+        try:
+            s.execute(sql)
+            return "ok"
+        except psycopg.Error as e:
+            return f"{e.sqlstate}|{e.diag.message_primary}"
+
+
+def _snap(cluster, conn):
+    """A REPEATABLE READ snapshot that touches only rs_other."""
+    a = _session(cluster, conn)
+    a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+    a.execute("SELECT count(*) FROM rs_other")
+    return a
+
+
+def _os_arm(cluster, conn, tbl, verb, mid=None, read=None):
+    """-> A's answer to `read` (default: the rows) after `verb`, run in another session
+    after A's snapshot. `mid` runs in another session between the two."""
+    a = _snap(cluster, conn)
+    try:
+        with _session(cluster, conn) as b:
+            if mid:
+                b.execute(mid)
+            b.execute(verb)
+        return _ask(a, read or [_os_rows(tbl)])
+    finally:
+        a.close()
+
+
+def _sid(conn, tbl):
+    return _one(conn, f"SELECT pgcolumnar.get_storage_id('{tbl}')")
+
+
+def test_heap_vacuum_full_keeps_an_older_snapshot(pgc_cluster, pgc_conn, expect):
+    """Heap copies each row's xmin and xmax, so the snapshot keeps its 2000 rows."""
+    _os_mk(pgc_conn, "rs_os_hv", "heap")
+    before = _one(pgc_conn, _os_rows("rs_os_hv"))
+    expect.text(_os_arm(pgc_cluster, pgc_conn, "rs_os_hv", "VACUUM FULL rs_os_hv"), f"ok|{before}",
+                "heap control: VACUUM FULL keeps the rows of a table a REPEATABLE READ snapshot taken before it had not touched (#2298)")
+
+
+def test_heap_cluster_keeps_an_older_snapshot(pgc_cluster, pgc_conn, expect):
+    _os_mk(pgc_conn, "rs_os_hc", "heap")
+    before = _one(pgc_conn, _os_rows("rs_os_hc"))
+    expect.text(_os_arm(pgc_cluster, pgc_conn, "rs_os_hc", "CLUSTER rs_os_hc USING rs_os_hc_a"), f"ok|{before}",
+                "heap control: CLUSTER keeps the rows of a table a REPEATABLE READ snapshot taken before it had not touched (#2298)")
+
+
+OS_VERBS = ["vacuum", "vacuum_sorted", "cluster", "cluster_hilbert"]
+
+
+@pytest.mark.parametrize("verb", OS_VERBS)
+def test_an_older_snapshot_is_refused_after_a_rewrite(pgc_cluster, pgc_conn, expect, verb):
+    """Before #2298 A read ok|0|-. A new snapshot afterwards reads what the heap twin
+    keeps, and the verb moved the table to a new storage id."""
+    tbl = f"rs_os_{verb}"
+    _os_mk(pgc_conn, "rs_os_twin", "heap")
+    twin = _one(pgc_conn, _os_rows("rs_os_twin"))
+    _os_mk(pgc_conn, tbl, "pgcolumnar")
+    sid = _sid(pgc_conn, tbl)
+    sql = f"SELECT pgcolumnar.vacuum('{tbl}')" if verb == "vacuum" else f"SELECT pgcolumnar.{verb}('{tbl}', 'a')"
+    got = _os_arm(pgc_cluster, pgc_conn, tbl, sql)
+    moved = "new" if _sid(pgc_conn, tbl) != sid else "same"
+    expect.text(moved, "new", f"premise: pgcolumnar.{verb} moved its table to a new storage id (#2298)")
+    expect.text(_one(pgc_conn, _os_rows(tbl)), twin,
+                f"control: after pgcolumnar.{verb} a new snapshot reads the rows the heap twin keeps (#2298)")
+    expect.text(got, f"40001|{_os_msg(tbl)}",
+                f"a REPEATABLE READ snapshot older than pgcolumnar.{verb} raises 40001 instead of reading the rewritten table (#2298)")
+
+
+def test_a_delete_after_the_snapshot_before_the_rewrite(pgc_cluster, pgc_conn, expect):
+    """Heap keeps the deleted row for A (2000 rows). pgcolumnar copies only 1999, so A
+    is refused rather than read anything."""
+    _os_mk(pgc_conn, "rs_os_hdel", "heap")
+    before = _one(pgc_conn, _os_rows("rs_os_hdel"))
+    heap = _os_arm(pgc_cluster, pgc_conn, "rs_os_hdel", "VACUUM FULL rs_os_hdel",
+                   mid="DELETE FROM rs_os_hdel WHERE a = 1")
+    _os_mk(pgc_conn, "rs_os_del", "pgcolumnar")
+    col = _os_arm(pgc_cluster, pgc_conn, "rs_os_del", "SELECT pgcolumnar.vacuum('rs_os_del')",
+                  mid="DELETE FROM rs_os_del WHERE a = 1")
+    expect.text(heap, f"ok|{before}",
+                "heap control: a row deleted after the snapshot and before VACUUM FULL stays visible to the snapshot (#2298)")
+    expect.text(_one(pgc_conn, _os_rows("rs_os_del")), _one(pgc_conn, _os_rows("rs_os_hdel")),
+                "control: after that delete and pgcolumnar.vacuum a new snapshot reads the 1999 rows the heap twin keeps (#2298)")
+    expect.text(col, f"40001|{_os_msg('rs_os_del')}",
+                "a snapshot older than a delete that committed before pgcolumnar.vacuum raises 40001 rather than miss the deleted row (#2298)")
+
+
+def test_a_delete_in_progress_during_the_rewrite(pgc_cluster, pgc_conn, expect):
+    """The rewrite's ACCESS EXCLUSIVE lock waits for the deleter: with lock_timeout 1 s
+    it gives up and the table keeps its storage. Once the deleter commits it runs, and
+    A, older than both, is refused."""
+    _os_mk(pgc_conn, "rs_os_twin", "heap")
+    pgc_conn.execute("DELETE FROM rs_os_twin WHERE a = 1")
+    _os_mk(pgc_conn, "rs_os_prog", "pgcolumnar")
+    sid = _sid(pgc_conn, "rs_os_prog")
+    a = _snap(pgc_cluster, pgc_conn)
+    try:
+        with _session(pgc_cluster, pgc_conn) as d:
+            d.execute("BEGIN")
+            d.execute("DELETE FROM rs_os_prog WHERE a = 1")
+            wait = _try(pgc_cluster, pgc_conn, "SELECT pgcolumnar.vacuum('rs_os_prog')",
+                        "-c lock_timeout=1s -c statement_timeout=20s")
+            wait += "|same" if _sid(pgc_conn, "rs_os_prog") == sid else "|new"
+            d.execute("COMMIT")
+        ran = _try(pgc_cluster, pgc_conn, "SELECT pgcolumnar.vacuum('rs_os_prog')")
+        got = _ask(a, [_os_rows("rs_os_prog")])
+    finally:
+        a.close()
+    expect.text(wait, "55P03|canceling statement due to lock timeout|same",
+                "premise: pgcolumnar.vacuum waits for a delete still in progress: lock_timeout 1 s raises 55P03 and the table keeps its storage (#2298)")
+    expect.text(_one(pgc_conn, _os_rows("rs_os_prog")), _one(pgc_conn, _os_rows("rs_os_twin")),
+                "control: after the delete committed and pgcolumnar.vacuum ran, a new snapshot reads the 1999 rows the heap twin keeps (#2298)")
+    expect.text(f"{ran}|{got}", f"ok|40001|{_os_msg('rs_os_prog')}",
+                "a snapshot older than an in-progress delete and the pgcolumnar.vacuum that ran once it committed raises 40001 (#2298)")
+
+
+def test_a_snapshot_whose_xmin_is_the_rewriter(pgc_cluster, pgc_conn, expect):
+    """The rewriting transaction was already running at A's snapshot, so A's xmin is
+    its xid: A saw it running and must be refused."""
+    _os_mk(pgc_conn, "rs_os_run", "pgcolumnar")
+    v = _session(pgc_cluster, pgc_conn)
+    try:
+        v.execute("BEGIN")
+        vxid = str(_one(v, "SELECT txid_current()"))
+        a = _snap(pgc_cluster, pgc_conn)
+        try:
+            xmin = str(_one(a, "SELECT txid_snapshot_xmin(txid_current_snapshot())"))
+            v.execute("SELECT pgcolumnar.vacuum('rs_os_run')")
+            v.execute("COMMIT")
+            got = _ask(a, [_os_rows("rs_os_run")])
+        finally:
+            a.close()
+    finally:
+        v.close()
+    expect.text(xmin, vxid,
+                "premise: the snapshot's xmin is the xid of the transaction that then ran pgcolumnar.vacuum (#2298)")
+    expect.text(got, f"40001|{_os_msg('rs_os_run')}",
+                "a snapshot whose xmin is the rewriting transaction's xid raises 40001 (#2298)")
+
+
+def test_a_newer_snapshot_with_an_older_transaction_open(pgc_cluster, pgc_conn, expect):
+    """A snapshot taken after the rewrite committed sees it, even while an older
+    transaction is open: its xmin is below the rewrite's xid, and only its list of
+    running transactions says the rewrite is done."""
+    _os_mk(pgc_conn, "rs_os_old", "pgcolumnar")
+    before = _one(pgc_conn, _os_rows("rs_os_old"))
+    h = _session(pgc_cluster, pgc_conn)
+    try:
+        h.execute("BEGIN")
+        hxid = str(_one(h, "SELECT txid_current()"))
+        with _session(pgc_cluster, pgc_conn) as b:
+            b.execute("SELECT pgcolumnar.vacuum('rs_os_old')")
+        a = _snap(pgc_cluster, pgc_conn)
+        try:
+            xmin = str(_one(a, "SELECT txid_snapshot_xmin(txid_current_snapshot())"))
+            got = _ask(a, [_os_rows("rs_os_old")])
+        finally:
+            a.close()
+        h.execute("ROLLBACK")
+    finally:
+        h.close()
+    expect.text(xmin, hxid,
+                "premise: a snapshot taken after pgcolumnar.vacuum, with an older transaction open, has that transaction's xid as its xmin (#2298)")
+    expect.text(got, f"ok|{before}",
+                "a snapshot taken after pgcolumnar.vacuum committed reads the table while an older transaction is still open (#2298)")
+
+
+OS_PATHS = (
+    ("agg", "SELECT count(*) FROM {t}", "Columnar Vectorized Aggregates"),
+    ("idx", "SELECT sum(a) FROM {t} WHERE a BETWEEN 10 AND 20", r"Index.* Scan using"),
+    ("tid", "SELECT sum(a) FROM {t} WHERE ctid = '(0,1)'", "Tid Scan"),
+    ("tidr", "SELECT count(*) FROM {t} WHERE ctid < '(1,1)'", "Tid Range Scan"),
+    ("proj", "SELECT sum(a) FROM (SELECT a, c FROM {t} WHERE c BETWEEN 10 AND 20 OFFSET 0) s", "Columnar Projection: p"),
+)
+OS_PATH_NAMES = ["agg", "idx", "tid", "tidr", "proj"]
+OS_NOCS = ["SET LOCAL pgcolumnar.enable_custom_scan = off", "SET LOCAL enable_seqscan = off",
+           "SET LOCAL enable_bitmapscan = off"]
+
+
+@pytest.mark.parametrize("path", OS_PATH_NAMES)
+def test_every_read_path_refuses(pgc_cluster, pgc_conn, expect, path):
+    """The vectorized aggregate, an index scan, a TID scan, a TID range scan and a
+    projection scan each reach the storage another way. The older
+    snapshot plans the query after the vacuum and sees an empty table, so the premise
+    is its own EXPLAIN; the index and TID paths turn the custom scan off so the planner
+    cannot pick it instead."""
+    sql, node = {p: (q, n) for p, q, n in OS_PATHS}[path]
+    t = f"rs_os_p_{path}"
+    _os_mk(pgc_conn, t, "pgcolumnar", proj=True)
+    query = sql.format(t=t)
+    a = _snap(pgc_cluster, pgc_conn)
+    try:
+        with _session(pgc_cluster, pgc_conn) as b:
+            b.execute(f"SELECT pgcolumnar.vacuum('{t}')")
+        for s in (OS_NOCS if path in ("idx", "tid", "tidr") else []):
+            a.execute(s)
+        plan = "\n".join(r[0] for r in a.execute(f"EXPLAIN (COSTS OFF) {query}").fetchall())
+        got = _ask(a, [query])
+    finally:
+        a.close()
+    expect.text(f"ok|{len(re.findall(node, plan))}", "ok|1",
+                f"premise: the older snapshot plans the {path} path query on the node it is meant to reach (#2298)")
+    expect.text(got, f"40001|{_os_msg(t)}",
+                f"a snapshot older than pgcolumnar.vacuum is refused on the {path} path (#2298)")
+
+
+def test_an_older_snapshot_can_still_insert(pgc_cluster, pgc_conn, expect):
+    """An INSERT reads nothing, so it is not refused."""
+    _os_mk(pgc_conn, "rs_os_ins", "pgcolumnar")
+    expect.text(_os_arm(pgc_cluster, pgc_conn, "rs_os_ins", "SELECT pgcolumnar.vacuum('rs_os_ins')",
+                        read=["INSERT INTO rs_os_ins VALUES (9999, 1) RETURNING a"]),
+                "ok|9999",
+                "control: a snapshot older than pgcolumnar.vacuum can still INSERT into the table (#2298)")
+
+
+OS_DAEMON = (("pgcolumnar.autovacuum_naptime", "1"), ("pgcolumnar.autovacuum_compact_threshold", "0.1"),
+             ("pgcolumnar.autovacuum", "on"))
+
+
+def test_the_daemon_keeps_an_older_snapshot(pgc_cluster, pgc_conn, expect):
+    """The daemon runs only compact_rewrite, recluster and expire, never the four
+    whole-table rewrites (columnar_autovacuum.c). compact_rewrite rewrites groups
+    inside the same storage, so a snapshot older than its pass reads the rows it saw.
+    Settings by ALTER SYSTEM and a reload, reset at the end."""
+    schema = _one(pgc_conn, "SELECT current_schema()")
+    log = pgc_cluster.datadir / "server.log"
+    start = len(log.read_text(errors="replace"))
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE TABLE IF NOT EXISTS rs_other (x int)")
+        cur.execute("CREATE TABLE rs_os_av (a int, c int) USING pgcolumnar")
+        cur.execute("SELECT pgcolumnar.set_options('rs_os_av', chunk_group_row_limit => 1000)")
+        cur.execute("INSERT INTO rs_os_av SELECT g, g % 100 FROM generate_series(1, 3000) g")
+        cur.execute("DELETE FROM rs_os_av WHERE a % 3 = 0")
+    before = _one(pgc_conn, _os_rows("rs_os_av"))
+    sid = _sid(pgc_conn, "rs_os_av")
+    a = _snap(pgc_cluster, pgc_conn)
+    admin = psycopg.connect(pgc_cluster.dsn(), autocommit=True)
+    try:
+        for k, v in OS_DAEMON:
+            admin.execute(f"ALTER SYSTEM SET {k} = {v}")
+        admin.execute("SELECT pg_reload_conf()")
+        mine = f"pgcolumnar autovacuum: compact_rewrite {schema}.rs_os_av"
+        line = "no"
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if mine in log.read_text(errors="replace")[start:]:
+                line = "yes"
+                break
+            time.sleep(0.5)
+        got = _ask(a, [_os_rows("rs_os_av")])
+    finally:
+        a.close()
+        for k, _ in OS_DAEMON:
+            admin.execute(f"ALTER SYSTEM RESET {k}")
+        admin.execute("SELECT pg_reload_conf()")
+        admin.close()
+    moved = "same" if _sid(pgc_conn, "rs_os_av") == sid else "new"
+    expect.text(f"{line}|{moved}|{got}", f"yes|same|ok|{before}",
+                "a snapshot older than the maintenance daemon's compact_rewrite reads the rows it saw: the daemon keeps the storage (#2298)")

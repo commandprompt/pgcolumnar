@@ -658,6 +658,14 @@ PgColumnarBeginReadWithStorage(Relation rel, Snapshot snapshot,
 	PgColumnarCheckNativeFormatVersion(storageId, RelationGetRelationName(rel));
 
 	/*
+	 * Refuse a snapshot older than a whole-table rewrite of this relation
+	 * (#2298): it would read none of the rewritten rows. Here rather than in
+	 * PgColumnarBeginRead, so a projection scan, which names its own storage
+	 * id, is judged by the base relation's rewrite too.
+	 */
+	PgColumnarCheckRewriteSnapshot(rel, snapshot);
+
+	/*
 	 * Resolve each column's missing value once, for stripes that predate an
 	 * ADD COLUMN and therefore carry no chunk for the column (spec 6). A table
 	 * with no added-with-default columns yields all-NULL here.
@@ -4870,7 +4878,8 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 rowNumber,
 				   Datum *values, bool *nulls, bool allColumns,
 				   Bitmapset *needed, bool wantValues)
 {
-	uint64		storageId = PgColumnarStorageId(rel);
+	/* refuses a snapshot older than a whole-table rewrite (#2298) */
+	uint64		storageId = PgColumnarStorageIdForSnapshot(rel, snapshot);
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	int			natts = tupdesc->natts;
 	MemoryContext target = CurrentMemoryContext;

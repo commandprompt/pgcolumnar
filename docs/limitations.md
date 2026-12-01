@@ -827,6 +827,26 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   a new snapshot anyway. The maintenance daemon runs at `READ COMMITTED` whatever
   `default_transaction_isolation` says, as PostgreSQL's autovacuum does.
   `test/rewrite_snapshot.sh` checks this behavior (#2167).
+- A transaction whose snapshot is older than `pgcolumnar.vacuum`,
+  `vacuum_sorted`, `cluster` or `cluster_hilbert` cannot read the table
+  afterwards (`pgcolumnar.vacuum_full` runs `vacuum`). Its reads fail with
+  `serialization_failure` (40001): `could not read table "...": it was rewritten
+  after this transaction's snapshot`. These verbs copy the live rows into new
+  storage, in row groups the rewriting transaction writes, and the old storage is
+  removed at commit. A row group carries one xmin for all its rows. So the copies
+  cannot keep each row's own xmin and xmax, as heap's `VACUUM FULL` and `CLUSTER`
+  do, and the older snapshot sees none of them. Before #2298 such a read returned
+  no rows and no error. This reaches a `REPEATABLE READ` or `SERIALIZABLE`
+  transaction that did not touch the table before the rewrite. Touching it would
+  have made the rewrite wait. It also reaches any reader of an exported snapshot,
+  such as `pg_dump --snapshot`. A snapshot taken while the rewrite was running counts as
+  older. The refusal is per table, so it also reaches a snapshot that would have
+  found the table empty anyway, where heap returns no rows. An `INSERT` reads
+  nothing and is not refused. Retry the transaction: the retry takes a new
+  snapshot, which sees the rewritten rows. The maintenance daemon never runs these
+  four verbs. Its `compact_rewrite` and `recluster` keep the table's storage, and
+  an older snapshot still reads through them. `test/rewrite_snapshot.sh` checks
+  this behavior (#2298).
 - Concurrent inserts of the same unique key go in sequence. The server therefore
   always finds the conflict. Before a new row reaches the uniqueness check, the
   access method takes an advisory lock with the scope of the transaction. The key
