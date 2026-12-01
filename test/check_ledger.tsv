@@ -4217,7 +4217,7 @@ index_only	index_only	#2170 delete in the last block of a run between vacuum's t
 index_only	index_only	#2170 premise: a delete in a block shared by two row groups: ids 1000, 1001, 1099 and 1101 all lie in block 3	15;16;17;18;19	never	-
 index_only	index_only	#2170 premise: a delete in a block shared by two row groups: vacuum set the five blocks of the clean groups' runs	15;16;17;18;19	never	-
 index_only	index_only	#2170 premise: delete between vacuum's two steps: group 1 set and group 2 not yet set before the hold	15;16;17;18;19	never	-
-index_only	index_only	#2170 premise: delete between vacuum's two steps: group 2 spans 68 whole blocks	18	never	-
+index_only	index_only	#2170 premise: delete between vacuum's two steps: group 2 spans 68 whole blocks	15;16;17;18;19	never	-
 index_only	index_only	#2170 premise: delete between vacuum's two steps: the delete committed while vacuum was paused	15;16;17;18;19	never	-
 index_only	index_only	#2170 premise: delete between vacuum's two steps: vacuum paused before its set	15;16;17;18;19	never	-
 index_only	index_only	#2170 premise: delete in the last block of a run between vacuum's two steps: block 67 all-visible before the writer starts	15;16;17;18;19	never	-
