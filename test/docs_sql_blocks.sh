@@ -194,10 +194,11 @@ check "every sql block in user-guide.md runs as written, or names what it needs"
 check "every sql block in sql-reference.md runs as written, or names what it needs" \
 	"$(doc_run sql-reference.md)" "none"
 
-# The how-to turns the maintenance daemon on with ALTER SYSTEM. This cluster is
-# about to go, but say so rather than leave it.
-psql_run "ALTER SYSTEM RESET pgcolumnar.autovacuum;"
-psql_run "ALTER SYSTEM RESET pgcolumnar.autovacuum_expire;"
+# The how-to and the SQL reference run ALTER SYSTEM. This cluster is about to go,
+# but put back what the pages set rather than leave it.
+for _n in $(q "SELECT name FROM pg_file_settings WHERE sourcefile LIKE '%/postgresql.auto.conf'"); do
+	psql_run "ALTER SYSTEM RESET \"$_n\";"
+done
 psql_run "SELECT pg_reload_conf();" >/dev/null
 
 pgc_summary

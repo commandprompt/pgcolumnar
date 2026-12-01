@@ -31,8 +31,12 @@ runs as a statement. `\\set ON_ERROR_STOP on` and `\\timing on` change nothing a
 statement does, so both are skipped. Any other meta-command at the start of a line
 is reported as a failure of its block, so a new one is not skipped unseen.
 
-The how-to turns the maintenance daemon on with ALTER SYSTEM. This cluster is shared
-by every module on the worker, so the fixture resets both settings when it is done.
+Two pages run ALTER SYSTEM: the how-to turns the maintenance daemon on, and the SQL
+reference sets `pgcolumnar.objstore_allowed_endpoints`. This cluster is shared by
+every module on the worker, so the fixture reads which settings postgresql.auto.conf
+held before the pages ran and resets every other one when it is done. It reset only
+the how-to's two at first, and the allow-list leaked into test_objstore_allowlist.py,
+which reads its default (CI on #2312).
 """
 
 import pathlib
@@ -177,8 +181,11 @@ def doc_run(pgc_cluster, server_dir):
         bad += [f"{page}:{line}: a doc-run comment not directly above a sql fence" for line in orphans]
         r["markers " + page] = " ".join(bad) or "none"
 
+    auto_conf = ("SELECT name FROM pg_file_settings"
+                 " WHERE sourcefile LIKE '%/postgresql.auto.conf'")
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
         major = a.execute("SHOW server_version_num").fetchone()[0]
+        before = {row[0] for row in a.execute(auto_conf).fetchall()}
     r["major"] = int(major) // 10000
     try:
         for page in PAGES:
@@ -213,8 +220,9 @@ def doc_run(pgc_cluster, server_dir):
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
-            a.execute("ALTER SYSTEM RESET pgcolumnar.autovacuum")
-            a.execute("ALTER SYSTEM RESET pgcolumnar.autovacuum_expire")
+            for (name,) in a.execute(auto_conf).fetchall():
+                if name not in before:
+                    a.execute(f'ALTER SYSTEM RESET "{name}"')
             a.execute("SELECT pg_reload_conf()")
             for page in PAGES:
                 a.execute("DROP DATABASE IF EXISTS docrun_" + page.replace(".md", "").replace("-", "_")
