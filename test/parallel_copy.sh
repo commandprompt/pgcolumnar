@@ -3167,6 +3167,7 @@ APX_ADD="SELECT pgcolumnar.add_projection('%s', 'p', columns => ARRAY['id'], sor
 # counts, and that count with projection scans on and off
 apx_answers() {
 	psql_run "ANALYZE $1;" >/dev/null
+	pgc_wait_older_xacts	# a plan scans a new projection only past older xids (#2291)
 	local qy="SELECT count(*) FROM $1 WHERE id BETWEEN 1000 AND 1499"
 	printf 'plan %s|table %s|projection %s|on %s|off %s\n' \
 		"$(q "SET pgcolumnar.enable_projection_scan = on; EXPLAIN (COSTS OFF) $qy" | grep -c 'Columnar Projection: p$')" \

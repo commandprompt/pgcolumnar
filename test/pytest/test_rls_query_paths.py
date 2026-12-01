@@ -9,6 +9,7 @@ plan premises check each path was taken. A cheap function that is not leakproof 
 see only that role's rows: its NOTICEs are counted by a notice handler.
 """
 import psycopg
+from pgc_horizon import wait_older_xacts
 
 ALICE, BOB = "rqp_alice", "rqp_bob"
 AGG = ("SELECT count(*) || '/' || sum(v) || '/' || min(v) || '/' || max(v) || '/' || "
@@ -72,6 +73,7 @@ def test_row_level_security_holds_on_every_read_path(pgc_cluster, pgc_conn, expe
             return "same" if ok else f"columnar=[{c}] heap=[{h}]"
 
         def plan_has(setup, sql, needle):
+            wait_older_xacts(pgc_conn)  # a plan scans a new projection only past older xids (#2291)
             for s in setup:
                 alice.execute(s)
             plan = "\n".join(r[0] for r in alice.execute("EXPLAIN (COSTS OFF) " + sql.replace("%t", "rq")).fetchall())

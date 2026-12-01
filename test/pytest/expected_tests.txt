@@ -2859,4 +2859,10 @@ guard_tests 910
 # before a DELETE keeps another transaction's earlier delete (mutant MM2b), by collection of that file (60 -> 61).
 # restated after the merge of origin/main fcf78e7f (#2292): 6853 + 60 = 6913.
 # restated after the merge of origin/main 7b41691d (#2289): 6856 + 60 = 6916.
-cluster_tests 6916
+# cluster_tests 6916 -> 6925 for #2291's nine new tests in test_projections.py: a snapshot older than a
+# projection's storage does not plan it, under REPEATABLE READ (with the replan of a prepared statement), a cursor
+# that plans at FETCH, a long statement, the snapshot whose xmin is add_projection's xid, a plan cached by a newer
+# statement run under an older cursor's snapshot, rebuild_projections, the ALTER TABLE that materializes a
+# declared projection, pgcolumnar.vacuum, and the transaction that adds the projection, by collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 6925

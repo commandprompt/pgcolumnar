@@ -64,6 +64,7 @@ PAR="SET parallel_setup_cost = 0;
 Q="SELECT ik, val, blob FROM cvppar WHERE ik BETWEEN $LO AND $HI"
 
 explain_cov() {
+	pgc_wait_older_xacts	# a plan scans a new projection only past older xids (#2291)
 	# $1 = max_parallel_workers_per_gather
 	# $2 = on|off for pgcolumnar.enable_projection_scan
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
@@ -76,6 +77,7 @@ explain_cov() {
 }
 
 analyze_cov() {
+	pgc_wait_older_xacts	# a plan scans a new projection only past older xids (#2291)
 	# $1 = max_parallel_workers_per_gather
 	# $2 = on|off
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
@@ -100,6 +102,7 @@ count_cov() {
 }
 
 explain_count() {
+	pgc_wait_older_xacts	# a plan scans a new projection only past older xids (#2291)
 	# The count arm's OWN plan (#1339): its query is not the one explain_cov shows.
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
 		-d "$PGC_DB" -Atq \
@@ -226,6 +229,7 @@ check "a parallel covering projection returns the covering rows once" \
 # of six points and then confirmed at 2048 (no, by 0.9%) and 4096 (yes).
 SPC_HI=1000000
 explain_cov_spc() {	# $1 = seq_page_cost
+	pgc_wait_older_xacts	# a plan scans a new projection only past older xids (#2291)
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
 		-d "$PGC_DB" -At \
 		-c "SET min_parallel_table_scan_size = 0;" \

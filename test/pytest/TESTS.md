@@ -4918,6 +4918,20 @@ are carried here as the positive facts they are the negative of.
 server produced, rather than comparing a Python object against a brace literal and
 failing for a reason that has nothing to do with projections.
 
+### Plan checks wait for older transactions (#2291)
+
+Since #2291 the planner uses a projection only when the transaction that wrote it
+precedes the planning transaction's `TransactionXmin`, the oldest xid still running.
+An autoanalyze or any other session with an older xid then makes a plan taken just
+after `add_projection`, `rebuild_projections` or a rewrite scan the base. So every
+plan check on a projection, here and in the nine other files that make one, first
+calls `wait_older_xacts` in `pgc_horizon.py`: it waits, at most 60 s, until no
+session of the cluster has a `backend_xid` older than a marker taken after the
+write. The shell twin is `pgc_wait_older_xacts` in `test/lib.sh`. The boundary arm
+passes add_projection's own xid as the marker, so its snapshot's xmin is that xid
+under any load. A wait only makes a plan more able to scan the projection, so it
+cannot loosen a check that the projection is NOT planned.
+
 | test | asserts |
 | --- | --- |
 | `test_the_catalog_is_empty_until_the_first_projection_is_added` | the base projection is recorded LAZILY, so the catalog holds nothing before the first add |
@@ -4942,6 +4956,15 @@ failing for a reason that has nothing to do with projections.
 | `test_vacuum_rebuilds_the_projection_against_the_compacted_base` | survives, is still chosen, and still matches the oracle on fresh row numbers |
 | `test_a_second_vacuum_renumbers_again_and_stays_correct` | ONCE IS NOT THE PROPERTY: a rebuild reading the pre-vacuum numbering is right the first time |
 | `test_an_old_snapshot_never_sees_rows_committed_after_it` | REPEATABLE READ through a projection scan, the case no single-session test can reach |
+| `test_a_repeatable_read_snapshot_older_than_add_projection_does_not_plan_it` | (#2291) a REPEATABLE READ snapshot taken before `add_projection` does not plan the new projection, and its answer with projection scans on equals the answer with them off, by count and md5 over the sorted rows. Controls: a new session plans `Columnar Projection: p` and its projection scan gives the same answer. A statement prepared in the old snapshot is planned without the projection, and the next transaction replans it with the projection, so the plan is not kept |
+| `test_a_cursor_declared_before_add_projection_that_plans_at_fetch` | (#2291) a cursor declared before `add_projection` calls a STABLE function that plans the table at FETCH, under the cursor's snapshot: projection scans on and off give the same answer |
+| `test_a_long_statement_that_plans_the_table_after_add_projection` | (#2291) a statement whose second row waits on an advisory lock until `add_projection` has committed, then plans the table under the statement's snapshot: on and off agree. A premise reads the wait from `pg_locks` |
+| `test_a_snapshot_whose_xmin_is_add_projections_own_xid` | (#2291) the boundary: a snapshot taken while `add_projection`'s transaction was open, so its xmin equals that xid (asserted), answers as with projection scans off |
+| `test_a_plan_cached_by_a_newer_statement_under_an_older_cursors_snapshot` | (#2291) a plpgsql plan cached by a statement after `add_projection` and then run by a FETCH under the cursor's older snapshot, in the same transaction, gives the newer statement's answer. This is the arm that needs `TransactionXmin` rather than the current snapshot |
+| `test_the_transaction_that_adds_a_projection` | (#2291) the transaction that adds a projection plans it in its next statement, since it reads its own writes; and a cursor it declared before `add_projection`, planning the table at FETCH, answers as with projection scans off |
+| `test_a_snapshot_older_than_rebuild_projections` | (#2291) the same as the REPEATABLE READ arm, for a projection that `rebuild_projections` materialized |
+| `test_a_snapshot_older_than_an_alter_table_that_materializes_a_projection` | (#2291) the same, for a projection that an `ALTER TABLE ... SET STATISTICS` materialized |
+| `test_a_snapshot_older_than_pgcolumnar_vacuum` | (#2291) a snapshot taken before `pgcolumnar.vacuum` does not plan the projection the vacuum rewrote, and on and off agree. Also pins, as it stands, that this snapshot reads no rows of the rewritten base at all |
 | `test_dropping_a_table_removes_only_its_own_declaration` | #304: one orphan used to abort `rebuild_projections()` for every other table |
 | `test_the_rebuild_repairs_an_orphan_rather_than_aborting_on_it` | a database from an older build already holds orphans, so the rebuild must clean rather than abort |
 | `test_a_projection_added_mid_transaction_receives_the_later_writes` | #875: a write before the add latches an EMPTY writer list and every later write skips silently |

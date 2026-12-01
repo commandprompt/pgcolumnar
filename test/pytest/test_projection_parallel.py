@@ -25,6 +25,8 @@ different places, which is the point of having both. Two greps with the same
 blind spot are one run twice, and agreeing by name would not have told us.
 """
 
+from pgc_horizon import wait_older_xacts
+
 
 def _nodes(plan):
     stack = [plan[0]["Plan"]]
@@ -83,6 +85,7 @@ def _apply_parallel(cur):
 
 
 def _plan(conn, sql, workers, projection_scan, analyze=False):
+    wait_older_xacts(conn)  # a plan scans a new projection only past older xids (#2291)
     opts = (
         "ANALYZE, VERBOSE, TIMING OFF, SUMMARY OFF, "
         if analyze
@@ -106,6 +109,7 @@ def _plan_at_page_cost(conn, sql, spc):
     assertion NAMES match so the two can be compared by name, which is the only
     thing the two harnesses share.
     """
+    wait_older_xacts(conn)  # a plan scans a new projection only past older xids (#2291)
     with conn.cursor() as cur:
         _apply_parallel(cur)
         cur.execute("SET max_parallel_workers_per_gather = 2")

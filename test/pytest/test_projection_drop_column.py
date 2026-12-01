@@ -42,6 +42,7 @@ the owner holds SHARE on the table, only the unlocked check refuses a stranger a
 """
 
 import psycopg
+from pgc_horizon import wait_older_xacts
 
 NOBODY = "pdc_nobody"
 
@@ -256,6 +257,7 @@ def _projs(cur, rel):
 
 def _uses(cur, rel, col):
     """-> the projection EXPLAIN says the scan reads, or "base"."""
+    wait_older_xacts(cur)  # a plan scans a new projection only past older xids (#2291)
     cur.execute(f"EXPLAIN (COSTS OFF) SELECT a, {col} FROM {rel} WHERE {col} BETWEEN 2 AND 3")
     for (line,) in cur.fetchall():
         s = line.strip()

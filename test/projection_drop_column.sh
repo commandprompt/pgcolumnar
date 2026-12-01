@@ -152,6 +152,7 @@ projs() {
 	if [ -n "$out" ]; then echo "$out"; else echo none; fi
 }
 uses() {	# uses TABLE COL -> the projection EXPLAIN names, or "base"
+	pgc_wait_older_xacts	# a plan scans a new projection only past older xids (#2291)
 	local out
 	out="$(q "EXPLAIN (COSTS OFF) SELECT a, $2 FROM $1 WHERE $2 BETWEEN 2 AND 3;" |
 		sed -n 's/^[[:space:]]*Columnar Projection: //p')"
