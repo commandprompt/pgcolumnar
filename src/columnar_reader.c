@@ -2919,6 +2919,9 @@ pgcolumnar_native_load_group(PgColumnarReadState *rs)
 		if (rs->restrictGroups != NULL &&
 			!pgcolumnar_group_is_restricted_in(rs, rg->groupNumber))
 			match = false;
+		else if (PgColumnarCidGroupHidden(rs->storageId, rg->firstRowNumber,
+										  rg->rowCount, rs->snapshot))
+			match = false;		/* a later command's group: absent (#2267) */
 		else if (rs->numPredicates > 0)
 		{
 			MemoryContext old = MemoryContextSwitchTo(rs->skipContext);
@@ -3998,8 +4001,32 @@ PgColumnarBuildLivenessCache(Relation rel, Snapshot snapshot)
 		e->masks = palloc0(sizeof(char *) * 1);
 		e->maskLens = palloc0(sizeof(uint32) * 1);
 
+		/*
+		 * A group a later command of this transaction wrote is absent to
+		 * `snapshot` whole: every row reads as deleted, with no catalog read
+		 * of its marks. A statement whose function scans a projection builds
+		 * this cache once per call, over every small group the statement has
+		 * flushed so far (#2267; OffgridwithJD, review of #2309).
+		 */
+		if (PgColumnarCidGroupHidden(storageId, rg->firstRowNumber, rg->rowCount,
+									 snapshot))
+		{
+			e->masks[0] = palloc(want);
+			memset(e->masks[0], 0xFF, want);
+			e->maskLens[0] = want;
+			continue;
+		}
 		rml = PgColumnarReadDeleteVectorList(storageId, rg->groupNumber, metaSnapshot);
 		pgcolumnar_merge_delete_vectors(rml, want, &e->masks[0], &e->maskLens[0]);
+
+		/*
+		 * A projection scan started inside a writing statement, by a function
+		 * the statement calls, finds the base groups and marks the statement
+		 * flushed so far. Hide those from `snapshot` as the reader does for the
+		 * base table (#2267; OffgridwithJD, review of #2309).
+		 */
+		PgColumnarCidAdjustGroupMask(storageId, rg->firstRowNumber, rg->rowCount,
+									 snapshot, &e->masks[0], &e->maskLens[0]);
 	}
 
 	if (cache->nstripes > 1)

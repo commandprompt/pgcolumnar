@@ -397,6 +397,35 @@ PgColumnarCidAdjustGroupMask(uint64 storageId, uint64 firstRow, uint64 rowCount,
 }
 
 /*
+ * PgColumnarCidGroupHidden (#2267)
+ *		True when one row run this transaction flushed under a command `snapshot`
+ *		cannot see covers every row of [firstRow, firstRow + rowCount): the
+ *		whole group is absent to the snapshot, whatever its marks, so a scan can
+ *		skip it unread. A writing statement whose function scans the table
+ *		flushes a small group before each call, and reading each of them on
+ *		every later call made the statement quadratic in its own writes
+ *		(OffgridwithJD, review of #2309).
+ */
+bool
+PgColumnarCidGroupHidden(uint64 storageId, uint64 firstRow, uint64 rowCount,
+						 Snapshot snapshot)
+{
+	ListCell   *lc;
+
+	if (rowCount == 0 || !cid_registry_may_hide(snapshot))
+		return false;
+	foreach(lc, CidRowRuns)
+	{
+		CidRowRun  *r = (CidRowRun *) lfirst(lc);
+
+		if (r->storageId == storageId && !PgColumnarCidVisible(snapshot, r->cid) &&
+			r->firstRow <= firstRow && firstRow + rowCount <= r->firstRow + r->nrows)
+			return true;
+	}
+	return false;
+}
+
+/*
  * PgColumnarCidGroupAffected (#2267)
  *		True when `snapshot` must not see some row or delete mark of rows
  *		[firstRow, firstRow + rowCount) that this transaction flushed: the

@@ -25,6 +25,8 @@ extern bool PgColumnarCidMarkHidden(uint64 storageId, uint64 rowNumber,
 extern void PgColumnarCidAdjustGroupMask(uint64 storageId, uint64 firstRow,
 										 uint64 rowCount, Snapshot snapshot,
 										 char **mask, uint32 *maskLen);
+extern bool PgColumnarCidGroupHidden(uint64 storageId, uint64 firstRow,
+									 uint64 rowCount, Snapshot snapshot);
 extern bool PgColumnarCidGroupAffected(uint64 storageId, uint64 firstRow,
 									   uint64 rowCount, Snapshot snapshot);
 extern void PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid);

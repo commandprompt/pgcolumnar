@@ -95,8 +95,27 @@ def _shape1(dsn, r, cs):
     r[("rows", cs)] = _same(dsn, ["BEGIN"] + CS + ["DECLARE k CURSOR FOR SELECT id, v FROM %t ORDER BY id",
                                                    "DELETE FROM %t WHERE id % 10 = 0",
                                                    "SELECT rows_of('k')", "ROLLBACK"])
+    r[("between", cs)] = _same(dsn, ["BEGIN"] + CS + [
+        "INSERT INTO %t SELECT g, g FROM generate_series(10001, 12500) g", agg,
+        "INSERT INTO %t SELECT g, g FROM generate_series(20001, 22500) g", "FETCH ALL FROM k", "ROLLBACK"])
     r[("savepoint", cs)] = _same(dsn, ["BEGIN"] + CS + [agg, "SAVEPOINT s", "DELETE FROM %t WHERE id <= 100",
                                                         "ROLLBACK TO s", "FETCH ALL FROM k", "ROLLBACK"])
+
+
+def _mixed_group(dsn, r):
+    """A VOLATILE function that writes the table flushes the outer statement's rows with
+    its own into one group, which holds rows of a command the cursor sees and of one it
+    does not; the mask's per-row hiding answers for it."""
+    _run(dsn, ["CREATE OR REPLACE FUNCTION side_ins(t regclass, g int) RETURNS bigint VOLATILE LANGUAGE plpgsql "
+               "AS $$ DECLARE n bigint; BEGIN EXECUTE format('INSERT INTO %s VALUES (%s, 0)', t, -g); "
+               "EXECUTE format('SELECT count(*) FROM %s', t) INTO n; RETURN n; END $$"])
+    for cs in ("on", "off"):
+        _fresh(dsn, 3000)
+        r[("mixed", cs)] = _same(dsn, ["BEGIN"] + _cs(cs) + [
+            "INSERT INTO %t SELECT 10000 + g, side_ins('%t', g) FROM generate_series(1, 1500) g",
+            "DECLARE k CURSOR FOR SELECT count(*) || ':' || sum(v) FROM %t",
+            "INSERT INTO %t SELECT 20000 + g, side_ins('%t', g) FROM generate_series(1, 1500) g",
+            "FETCH ALL FROM k", "ROLLBACK"])
 
 
 def _shape1_projection(dsn, r):
@@ -114,6 +133,31 @@ def _shape1_projection(dsn, r):
                                                     "ROLLBACK"])
     r["proj insert"] = _same(dsn, ["BEGIN"] + PJ + [
         agg, "INSERT INTO %t SELECT g, g, g % 500 FROM generate_series(5001, 7000) g", "FETCH ALL FROM k", "ROLLBACK"])
+
+
+def _projection_long_write(dsn, r):
+    """OffgridwithJD, review of #2309: a write of more than one stripe flushes groups
+    mid-statement, which a projection scan the statement's function starts afterwards
+    reads."""
+    for am in ("pgcolumnar", "heap"):
+        _run(dsn, [f"DROP TABLE IF EXISTS ssv_{am} CASCADE",
+                   f"CREATE TABLE ssv_{am} (id int, v int, c int) USING {am}",
+                   f"INSERT INTO ssv_{am} SELECT g, g, g % 500 FROM generate_series(1, 10000) g"])
+    _run(dsn, ["SELECT pgcolumnar.add_projection('ssv_pgcolumnar', 'p', ARRAY['v', 'c'], ARRAY['c'])",
+               "ANALYZE ssv_pgcolumnar", "ANALYZE ssv_heap",
+               "CREATE OR REPLACE FUNCTION sum_rng(t regclass) RETURNS text STABLE LANGUAGE plpgsql AS $$ "
+               "DECLARE n text; BEGIN EXECUTE format('SELECT count(*) || '':'' || sum(v) FROM %s "
+               "WHERE c BETWEEN 100 AND 200', t) INTO n; RETURN n; END $$"])
+    PJ = ["SET pgcolumnar.enable_custom_scan = on", "SET max_parallel_workers_per_gather = 0"]
+    r["plw plan"] = str(_plan(dsn, PJ, "SELECT count(*) || ':' || sum(v) FROM %t WHERE c BETWEEN 100 AND 200")
+                        .count("Columnar Projection: p"))
+    r["plw delete"] = _same(dsn, ["BEGIN"] + PJ + [
+        "WITH d AS (DELETE FROM %t WHERE id <= 2500 RETURNING sum_rng('%t') AS n) "
+        "SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM d", "ROLLBACK"])
+    r["plw insert"] = _same(dsn, ["BEGIN"] + PJ + [
+        "WITH i AS (INSERT INTO %t SELECT g, g, g % 500 FROM generate_series(50001, 52500) g "
+        "RETURNING sum_rng('%t') AS n) SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM i",
+        "ROLLBACK"])
 
 
 def _shape4(dsn, r):
@@ -185,7 +229,9 @@ def ssv(pgc_cluster):
         r = {}
         for cs in ("on", "off"):
             _shape1(dsn, r, cs)
+        _mixed_group(dsn, r)
         _shape1_projection(dsn, r)
+        _projection_long_write(dsn, r)
         _shape4(dsn, r)
         _shapes23(dsn, r)
         yield r
@@ -227,10 +273,22 @@ def test_scan_row_cursor_before_a_delete_returns_deleted_rows(ssv, expect, cs):
 
 
 @pytest.mark.parametrize("cs", CS)
+def test_scan_cursor_between_two_inserts(ssv, expect, cs):
+    expect.text(ssv[("between", cs)], "same",
+                f"a cursor declared between two INSERTs reads the first and not the second, as heap does (custom scan {cs})")
+
+
+@pytest.mark.parametrize("cs", CS)
 def test_scan_cursor_before_a_rolled_back_delete_reads_every_row(ssv, expect, cs):
     expect.text(ssv[("savepoint", cs)], "same",
                 "control: a cursor declared before a DELETE rolled back to a savepoint reads every row, "
                 f"as heap does (custom scan {cs})")
+
+
+@pytest.mark.parametrize("cs", CS)
+def test_scan_cursor_reads_a_group_of_two_commands(ssv, expect, cs):
+    expect.text(ssv[("mixed", cs)], "same",
+                f"a cursor between two INSERTs whose function also writes the table reads as heap does (custom scan {cs})")
 
 
 def test_scan_projection_cursor_premise_plans_the_projection(ssv, expect):
@@ -247,6 +305,22 @@ def test_scan_projection_cursor_before_an_insert(ssv, expect):
     expect.text(ssv["proj insert"], "same",
                 "a cursor through a projection scan declared before an INSERT does not read the inserted rows, "
                 "as heap does")
+
+
+def test_scan_projection_long_write_premise_plans_the_projection(ssv, expect):
+    expect.text(ssv["plw plan"], "1", "premise: the function's range query plans the projection p")
+
+
+def test_scan_projection_function_inside_a_long_delete(ssv, expect):
+    expect.text(ssv["plw delete"], "same",
+                "a STABLE function's query through a projection scan inside a DELETE of 2500 rows does not see the "
+                "DELETE, as heap does")
+
+
+def test_scan_projection_function_inside_a_long_insert(ssv, expect):
+    expect.text(ssv["plw insert"], "same",
+                "a STABLE function's query through a projection scan inside an INSERT of 2500 rows does not see the "
+                "INSERT, as heap does")
 
 
 @pytest.mark.parametrize("setting", ["serially", "in parallel"])

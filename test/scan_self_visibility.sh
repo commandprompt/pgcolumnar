@@ -76,9 +76,32 @@ for cs in on off; do
 	check "a cursor of rows declared before a DELETE returns the deleted rows too, as heap does (custom scan $cs)" \
 		"$(same "BEGIN; $CS DECLARE k CURSOR FOR SELECT id, v FROM %t ORDER BY id;
 		         DELETE FROM %t WHERE id % 10 = 0; SELECT rows_of('k'); ROLLBACK;")" "same"
+	check "a cursor declared between two INSERTs reads the first and not the second, as heap does (custom scan $cs)" \
+		"$(same "BEGIN; $CS INSERT INTO %t SELECT g, g FROM generate_series(10001, 12500) g;
+		         DECLARE k CURSOR FOR SELECT count(*) || '|' || sum(v) FROM %t;
+		         INSERT INTO %t SELECT g, g FROM generate_series(20001, 22500) g; FETCH ALL FROM k; ROLLBACK;")" "same"
 	check "control: a cursor declared before a DELETE rolled back to a savepoint reads every row, as heap does (custom scan $cs)" \
 		"$(same "BEGIN; $CS DECLARE k CURSOR FOR SELECT count(*) || '|' || sum(v) FROM %t;
 		         SAVEPOINT s; DELETE FROM %t WHERE id <= 100; ROLLBACK TO s; FETCH ALL FROM k; ROLLBACK;")" "same"
+done
+
+# ---- a row group that holds rows of two commands -----------------------------------
+#
+# A VOLATILE function that writes the table runs its INSERT as a nested statement;
+# its end flushes the outer statement's buffered rows with its own, so one group
+# holds rows of a command the cursor sees and of one it does not. The whole-group
+# skip cannot answer for it; the mask's per-row hiding must.
+psql_run "CREATE OR REPLACE FUNCTION side_ins(t regclass, g int) RETURNS bigint VOLATILE LANGUAGE plpgsql AS \$\$
+          DECLARE n bigint; BEGIN EXECUTE format('INSERT INTO %s VALUES (%s, 0)', t, -g);
+          EXECUTE format('SELECT count(*) FROM %s', t) INTO n; RETURN n; END \$\$;"
+for cs in on off; do
+	CS="SET pgcolumnar.enable_custom_scan = $cs; SET max_parallel_workers_per_gather = 0;"
+	fresh 3000
+	check "a cursor between two INSERTs whose function also writes the table reads as heap does (custom scan $cs)" \
+		"$(same "BEGIN; $CS INSERT INTO %t SELECT 10000 + g, side_ins('%t', g) FROM generate_series(1, 1500) g;
+		         DECLARE k CURSOR FOR SELECT count(*) || ':' || sum(v) FROM %t;
+		         INSERT INTO %t SELECT 20000 + g, side_ins('%t', g) FROM generate_series(1, 1500) g;
+		         FETCH ALL FROM k; ROLLBACK;")" "same"
 done
 
 # ---- shape 1 through a projection scan -------------------------------------------
@@ -106,6 +129,31 @@ check "a cursor through a projection scan declared before a DELETE reads the row
 check "a cursor through a projection scan declared before an INSERT does not read the inserted rows, as heap does" \
 	"$(same "BEGIN; $PJ DECLARE k CURSOR FOR SELECT count(*) || '|' || sum(v) FROM %t WHERE c BETWEEN 100 AND 200;
 	         INSERT INTO %t SELECT g, g, g % 500 FROM generate_series(5001, 7000) g; FETCH ALL FROM k; ROLLBACK;")" "same"
+
+# ---- a STABLE function's query through a projection, inside a long write -------
+#
+# OffgridwithJD, review of #2309: a write of more than one stripe flushes groups
+# mid-statement, so a projection scan the statement's function starts afterwards
+# reads them, through the projection's storage and the base table's liveness.
+# 2500 rows are two and a half stripes.
+for am in pgcolumnar heap; do
+	psql_run "$SET DROP TABLE IF EXISTS ssv_$am CASCADE; CREATE TABLE ssv_$am (id int, v int, c int) USING $am;
+	          INSERT INTO ssv_$am SELECT g, g, g % 500 FROM generate_series(1, 10000) g;"
+done
+psql_run "SELECT pgcolumnar.add_projection('ssv_pgcolumnar', 'p', ARRAY['v', 'c'], ARRAY['c']);"
+psql_run "ANALYZE ssv_pgcolumnar; ANALYZE ssv_heap;"
+psql_run "CREATE OR REPLACE FUNCTION sum_rng(t regclass) RETURNS text STABLE LANGUAGE plpgsql AS \$\$
+          DECLARE n text; BEGIN EXECUTE format('SELECT count(*) || '':'' || sum(v) FROM %s WHERE c BETWEEN 100 AND 200', t)
+          INTO n; RETURN n; END \$\$;"
+PJ="SET pgcolumnar.enable_custom_scan = on; SET max_parallel_workers_per_gather = 0;"
+check "premise: the function's range query plans the projection p" \
+	"$(plan_of "$PJ" "SELECT count(*) || ':' || sum(v) FROM %t WHERE c BETWEEN 100 AND 200" | grep -c 'Columnar Projection: p')" "1"
+check "a STABLE function's query through a projection scan inside a DELETE of 2500 rows does not see the DELETE, as heap does" \
+	"$(same "BEGIN; $PJ WITH d AS (DELETE FROM %t WHERE id <= 2500 RETURNING sum_rng('%t') AS n)
+	         SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM d; ROLLBACK;")" "same"
+check "a STABLE function's query through a projection scan inside an INSERT of 2500 rows does not see the INSERT, as heap does" \
+	"$(same "BEGIN; $PJ WITH i AS (INSERT INTO %t SELECT g, g, g % 500 FROM generate_series(50001, 52500) g RETURNING sum_rng('%t') AS n)
+	         SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM i; ROLLBACK;")" "same"
 
 # ---- shape 4: a STABLE function's sequential query inside a writing statement ---
 

@@ -4257,6 +4257,9 @@ pgcolumnar_fill_native_metadata_agg(PgColumnarAggScanState *state, int *ndirty)
 		 * its row count and zone maps describe rows the snapshot does not see.
 		 * The scan reads it, and the reader hides those rows (#2267).
 		 */
+		if (PgColumnarCidGroupHidden(storageId, rg->firstRowNumber,
+									 rg->rowCount, estate->es_snapshot))
+			continue;			/* every row absent to the snapshot */
 		if (PgColumnarCidGroupAffected(storageId, rg->firstRowNumber,
 									   rg->rowCount, estate->es_snapshot))
 		{
