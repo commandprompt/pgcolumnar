@@ -244,6 +244,18 @@ open_columnar_table(const char *name, LOCKMODE lockmode)
 	Oid			relOid;
 	Relation	rel;
 
+	/*
+	 * A write to row_group or delete_vector changes what SnapshotSelf sees
+	 * there, so the SnapshotSelf liveness memo goes stale (#2168). Every
+	 * writer of either catalog opens it here: a flushed group, a flushed
+	 * delete mark, a retired group, a metadata wipe. Before the reuse below,
+	 * which hands a flush session its open relation without passing here
+	 * again.
+	 */
+	if (lockmode >= RowExclusiveLock &&
+		(strcmp(name, "row_group") == 0 || strcmp(name, "delete_vector") == 0))
+		PgColumnarSelfMemoInvalidate();
+
 	/* Reuse a relation already open for this flush session. */
 	if (md_flush.active)
 	{
@@ -5586,6 +5598,8 @@ PgColumnarListProjections(uint64 storageId)
 		p->sortKey = int16_array_from_datum(d, &p->sortKeyLen);
 		d = heap_getattr(tuple, Anum_projection_columns, tupdesc, &isnull);
 		p->columns = int16_array_from_datum(d, &p->columnsLen);
+		/* who wrote the storage this row names; see PgColumnarProjection */
+		p->writerXmin = HeapTupleHeaderGetXmin(tuple->t_data);
 
 		result = lappend(result, p);
 	}

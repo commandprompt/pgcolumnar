@@ -147,8 +147,11 @@ refusal "reject unsupported type" "SELECT pgcolumnar.export_arrow('t_un', '$PGC_
 # Extended type coverage: date, time, timestamp(+tz), uuid, numeric(p,s) as
 # Decimal128, unconstrained numeric as text, json, jsonb. Verified against a
 # heap oracle rendered to the same canonical form each type maps to (raw
-# day/us integers, uuid hex, decimal/numeric text). Non-finite dates and
-# timestamps and NaN numerics are documented to export as null.
+# day/us integers, uuid hex, decimal/numeric text). Row 4 holds the last date, the
+# first timestamp, the last microsecond of 1969 as a timestamptz, the lowest
+# numeric(20,4), and a NaN in the unconstrained numeric, which is text. An infinite date
+# or timestamp and a decimal NaN are refused (#2294, below); they used to sit in row 4
+# and export as null.
 # ---------------------------------------------------------------------------
 echo "-- extended type coverage"
 EXT="$PGC_WORKDIR/ext.arrows"
@@ -165,8 +168,9 @@ psql_run "INSERT INTO t_ext_heap VALUES
      '00000000-0000-0000-0000-000000000000', -0.0001, -1234567890.5,
      '[1, 2, 3]', '[3, 2, 1]'),
   (3, NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
-  (4,'infinity','23:59:59.999999','infinity','-infinity',
-     'ffffffff-ffff-ffff-ffff-ffffffffffff', 'NaN', 'NaN', 'null', 'true');"
+  (4,'5874897-12-31','23:59:59.999999','4714-11-24 00:00:00 BC',
+     '1969-12-31 23:59:59.999999+00', 'ffffffff-ffff-ffff-ffff-ffffffffffff',
+     -9999999999999999.9999, 'NaN', 'null', 'true');"
 psql_run "INSERT INTO t_ext_col SELECT * FROM t_ext_heap;"
 
 extrows="$(q "SELECT pgcolumnar.export_arrow('t_ext_col', '$EXT');")"
@@ -174,16 +178,16 @@ check "extended export rows written" "$extrows" "4"
 
 # Canonical oracle: the exact representation each type maps into.
 psql_run "COPY (SELECT id,
-    CASE WHEN dt IS NULL OR NOT isfinite(dt) THEN NULL
+    CASE WHEN dt IS NULL THEN NULL
          ELSE (dt - DATE '1970-01-01') END,
     CASE WHEN tm IS NULL THEN NULL
          ELSE (extract(epoch from tm)*1000000)::bigint END,
-    CASE WHEN ts IS NULL OR NOT isfinite(ts) THEN NULL
+    CASE WHEN ts IS NULL THEN NULL
          ELSE (extract(epoch from ts)*1000000)::bigint END,
-    CASE WHEN tz IS NULL OR NOT isfinite(tz) THEN NULL
+    CASE WHEN tz IS NULL THEN NULL
          ELSE (extract(epoch from tz)*1000000)::bigint END,
     CASE WHEN u IS NULL THEN NULL ELSE replace(u::text,'-','') END,
-    CASE WHEN num IS NULL OR num = 'NaN'::numeric THEN NULL ELSE num::text END,
+    CASE WHEN num IS NULL THEN NULL ELSE num::text END,
     CASE WHEN numun IS NULL THEN NULL ELSE numun::text END,
     j::text, jb::text
    FROM t_ext_heap ORDER BY id)
@@ -619,6 +623,149 @@ psql_run "CREATE TABLE ar_bdrop (id int, junk int, s text) USING pgcolumnar;
           INSERT INTO ar_bdrop SELECT g, repeat(chr(64 + g % 26), 10000) FROM generate_series(1, 40) g;"
 check "a record batch is cut at the byte cap on a table with a dropped column before its text column: 40 rows of 10000 bytes make batches of 6,6,6,6,6,6,4" \
 	"$(ar_cut ar_bdrop "$PGC_WORKDIR/bdrop.arrow" 65536)" "40|40|6,6,6,6,6,6,4"
+
+# ---- a value Arrow cannot represent is refused, not written as NULL (#2294) --------
+# Arrow's date32 and timestamp are plain counts of days and microseconds since
+# 1970-01-01, with no infinity, and its decimal128 is a scaled integer with no NaN. The
+# writer wrote date, timestamp and timestamptz +-infinity, and a NaN in a numeric(p,s)
+# column, as NULL, and reported success. Now the export fails, names the table column
+# and the value, and leaves no file, as export_parquet does since #2078: 22008 for a
+# datetime, as for #2085, and 0A000 for a decimal, as PostgreSQL's own numeric to
+# integer casts refuse NaN. A numeric(p,s) cannot hold +-Infinity (PostgreSQL refuses it
+# on input), so NaN is the one decimal case. Each case is its own table, so a refusal of
+# one value cannot hide a missing refusal of another.
+NF_DATE_MSG='which an Arrow date cannot represent'
+NF_TS_MSG='which an Arrow timestamp cannot represent'
+NF_DEC_MSG='which an Arrow decimal cannot represent'
+psql_run "CREATE TABLE ar_nf_dpinf (id int, d date) USING pgcolumnar;
+          INSERT INTO ar_nf_dpinf VALUES (1, '2000-01-01'), (2, 'infinity');
+          CREATE TABLE ar_nf_dninf (id int, d date) USING pgcolumnar;
+          INSERT INTO ar_nf_dninf VALUES (1, '2000-01-01'), (2, '-infinity');
+          CREATE TABLE ar_nf_tspinf (id int, ts timestamp) USING pgcolumnar;
+          INSERT INTO ar_nf_tspinf VALUES (1, '2000-01-01'), (2, 'infinity');
+          CREATE TABLE ar_nf_tsninf (id int, ts timestamp) USING pgcolumnar;
+          INSERT INTO ar_nf_tsninf VALUES (1, '2000-01-01'), (2, '-infinity');
+          CREATE TABLE ar_nf_tzpinf (id int, tz timestamptz) USING pgcolumnar;
+          INSERT INTO ar_nf_tzpinf VALUES (1, '2000-01-01+00'), (2, 'infinity');
+          CREATE TABLE ar_nf_tzninf (id int, tz timestamptz) USING pgcolumnar;
+          INSERT INTO ar_nf_tzninf VALUES (1, '2000-01-01+00'), (2, '-infinity');
+          CREATE TABLE ar_nf_nan (id int, n numeric(10,2)) USING pgcolumnar;
+          INSERT INTO ar_nf_nan VALUES (1, 9.99), (2, 'NaN');
+          CREATE TABLE ar_nf_darr (id int, da date[]) USING pgcolumnar;
+          INSERT INTO ar_nf_darr VALUES (1, ARRAY['2000-01-01', 'infinity']::date[]);
+          CREATE TYPE ar_nf_amount AS (amt numeric(12,3));
+          CREATE TABLE ar_nf_ncomp (id int, nc ar_nf_amount) USING pgcolumnar;
+          INSERT INTO ar_nf_ncomp VALUES (1, ROW('NaN'));
+          CREATE TYPE ar_nf_when AS (a int, at timestamptz);
+          CREATE TABLE ar_nf_aoc (id int, w ar_nf_when[]) USING pgcolumnar;
+          INSERT INTO ar_nf_aoc VALUES (1, ARRAY[ROW(1, '2000-01-01+00'), ROW(2, '-infinity')]::ar_nf_when[]);" >/dev/null
+NFDP="$PGC_WORKDIR/nf_dpinf.arrows"
+refusal "export_arrow refuses a date of infinity with 22008 and names the column and the value, not writing a NULL (#2294)" \
+	"SELECT pgcolumnar.export_arrow('ar_nf_dpinf', '$NFDP')" \
+	"columnar: a value in column \"d\" is infinity, $NF_DATE_MSG" 22008
+check "and the refused Arrow date export leaves no file at the target path (#2294)" \
+	"$([ -e "$NFDP" ] && echo present || echo absent)" "absent"
+refusal "export_arrow refuses a date of -infinity with 22008 and names the column and the value, not writing a NULL (#2294)" \
+	"SELECT pgcolumnar.export_arrow('ar_nf_dninf', '$PGC_WORKDIR/nf_dninf.arrows')" \
+	"columnar: a value in column \"d\" is -infinity, $NF_DATE_MSG" 22008
+refusal "export_arrow refuses a timestamp of infinity with 22008 and names the column and the value, not writing a NULL (#2294)" \
+	"SELECT pgcolumnar.export_arrow('ar_nf_tspinf', '$PGC_WORKDIR/nf_tspinf.arrows')" \
+	"columnar: a value in column \"ts\" is infinity, $NF_TS_MSG" 22008
+refusal "export_arrow refuses a timestamp of -infinity with 22008 and names the column and the value, not writing a NULL (#2294)" \
+	"SELECT pgcolumnar.export_arrow('ar_nf_tsninf', '$PGC_WORKDIR/nf_tsninf.arrows')" \
+	"columnar: a value in column \"ts\" is -infinity, $NF_TS_MSG" 22008
+refusal "export_arrow refuses a timestamptz of infinity with 22008 and names the column and the value, not writing a NULL (#2294)" \
+	"SELECT pgcolumnar.export_arrow('ar_nf_tzpinf', '$PGC_WORKDIR/nf_tzpinf.arrows')" \
+	"columnar: a value in column \"tz\" is infinity, $NF_TS_MSG" 22008
+refusal "export_arrow refuses a timestamptz of -infinity with 22008 and names the column and the value, not writing a NULL (#2294)" \
+	"SELECT pgcolumnar.export_arrow('ar_nf_tzninf', '$PGC_WORKDIR/nf_tzninf.arrows')" \
+	"columnar: a value in column \"tz\" is -infinity, $NF_TS_MSG" 22008
+refusal "export_arrow refuses a NaN in a numeric(10,2) column with 0A000 and names the column and the value, not writing a NULL (#2294)" \
+	"SELECT pgcolumnar.export_arrow('ar_nf_nan', '$PGC_WORKDIR/nf_nan.arrows')" \
+	"columnar: a value in column \"n\" is NaN, $NF_DEC_MSG" 0A000
+refusal "export_arrow refuses an infinite date[] element, and the error names the table column, not the Arrow element (#2294)" \
+	"SELECT pgcolumnar.export_arrow('ar_nf_darr', '$PGC_WORKDIR/nf_darr.arrows')" \
+	"columnar: a value in column \"da\" is infinity, $NF_DATE_MSG" 22008
+refusal "export_arrow refuses a NaN in a numeric(12,3) field of a composite column, and the error names the table column, not the field (#2294)" \
+	"SELECT pgcolumnar.export_arrow('ar_nf_ncomp', '$PGC_WORKDIR/nf_ncomp.arrows')" \
+	"columnar: a value in column \"nc\" is NaN, $NF_DEC_MSG" 0A000
+refusal "export_arrow refuses a timestamptz of -infinity in a field of an array-of-composites column, and the error names the table column (#2294)" \
+	"SELECT pgcolumnar.export_arrow('ar_nf_aoc', '$PGC_WORKDIR/nf_aoc.arrows')" \
+	"columnar: a value in column \"w\" is -infinity, $NF_TS_MSG" 22008
+# The DETAIL says what Arrow stores, so a reader knows why the value has no form there.
+nf_diag() {	# nf_diag DETAIL|HINT SQL -> that line of the error SQL raises, or what happened
+	local out
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -v ON_ERROR_STOP=1 -q -c "$2" 2>&1)" && { echo "succeeded"; return; }
+	grep -m1 "^$1:  " <<<"$out" | sed "s/^$1:  //" || echo "no $1"
+}
+check "the Arrow refusals' DETAIL says what Arrow stores: days or microseconds since 1970-01-01 with no infinity, and a decimal128 with no NaN (#2294)" \
+	"$(nf_diag DETAIL "SELECT pgcolumnar.export_arrow('ar_nf_dpinf', '$NFDP')")|$(nf_diag DETAIL "SELECT pgcolumnar.export_arrow('ar_nf_tspinf', '$PGC_WORKDIR/nf_tspinf.arrows')")|$(nf_diag DETAIL "SELECT pgcolumnar.export_arrow('ar_nf_nan', '$PGC_WORKDIR/nf_nan.arrows')")" \
+	"Arrow stores a date as a count of days since 1970-01-01, with no infinity.|Arrow stores a timestamp as a count of microseconds since 1970-01-01, with no infinity.|A numeric(10,2) column is written as an Arrow decimal128, which has no NaN or infinity."
+check "and the Arrow refusals' HINT says to replace the value first, or for a decimal to declare the column unconstrained numeric (#2294)" \
+	"$(nf_diag HINT "SELECT pgcolumnar.export_arrow('ar_nf_dninf', '$PGC_WORKDIR/nf_dninf.arrows')")|$(nf_diag HINT "SELECT pgcolumnar.export_arrow('ar_nf_tzninf', '$PGC_WORKDIR/nf_tzninf.arrows')")|$(nf_diag HINT "SELECT pgcolumnar.export_arrow('ar_nf_nan', '$PGC_WORKDIR/nf_nan.arrows')")" \
+	"Replace the value before the export, for example with NULL or a far-off date.|Replace the value before the export, for example with NULL or a far-off timestamp.|Replace the value before the export, or declare the column as unconstrained numeric, which is written as text."
+
+# What Arrow can hold must still round-trip exactly: float and double NaN, +-Infinity
+# and -0, the first and last finite date PostgreSQL holds, its first timestamp and
+# Arrow's last (#2085), the extremes of a numeric(38,10) decimal128, an unconstrained
+# numeric's NaN and +-Infinity, which are written as text, and the same values in
+# arrays and a composite. The readings are byte for byte: the digest is over
+# record_send, the binary form of each row, so -0 against 0 or a lost digit of scale
+# shows. import_arrow reads the text back into an unconstrained numeric, so the target
+# table has the source's columns.
+NFRT_COLS="id int, d date, ts timestamp, tz timestamptz, n numeric(38,10), nu numeric, f4 float4, f8 float8, na numeric[], fa float8[], c ar_nf_amount"
+NFRT_VALUES="(1, '4714-11-24 BC', '4714-11-24 00:00:00 BC', '4714-11-24 00:00:00+00 BC', '9999999999999999999999999999.9999999999', 'NaN', 'NaN', 'NaN', '{NaN,Infinity}', '{NaN,-Infinity}', ROW(999999999.999)),
+  (2, '5874897-12-31', '294247-01-10 04:00:54.775807', '294247-01-10 04:00:54.775807+00', '-9999999999999999999999999999.9999999999', 'Infinity', 'Infinity', '-Infinity', '{-Infinity,1.5}', '{Infinity,-0}', ROW(-999999999.999)),
+  (3, '1970-01-01', '1969-12-31 23:59:59.999999', '1969-12-31 23:59:59.999999+00', '-0.0000000001', '-Infinity', '-0', '-0', NULL, NULL, ROW(NULL)),
+  (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),
+  (5, '2000-01-01', '2000-01-01', '2000-01-01+00', 0, '1.000000000000000000000000000000000000000000001', '1.4e-45', '4.9e-324', '{}', '{}', ROW(0.001))"
+nfrt_digest() {	# nfrt_digest TABLE -> md5 over the binary form of each row, by id
+	qerr "SELECT md5(string_agg(encode(record_send(t), 'hex'), ',' ORDER BY id)) FROM $1 t"
+}
+NFRT="$PGC_WORKDIR/nfrt.arrows"
+psql_run "CREATE TABLE ar_nfrt ($NFRT_COLS) USING pgcolumnar;
+          INSERT INTO ar_nfrt VALUES $NFRT_VALUES;
+          CREATE TABLE ar_nfrt_in ($NFRT_COLS) USING pgcolumnar;" >/dev/null
+NFRT_SRC="$(nfrt_digest ar_nfrt)"
+# Two failed digests are the same text, so the source must be a real digest of 5 rows.
+check "premise: the Arrow round-trip source holds 5 rows and its byte digest is an md5 (#2294)" \
+	"$(qerr "SELECT count(*) FROM ar_nfrt")|$(grep -cE '^[0-9a-f]{32}$' <<<"$NFRT_SRC")" "5|1"
+nfrt_rows="$(qerr "SELECT pgcolumnar.export_arrow('ar_nfrt', '$NFRT')")"
+check "export_arrow writes the special values Arrow can hold, and import_arrow loads them back byte for byte: float NaN, +-Infinity and -0, the first and last date and timestamp, numeric(38,10) extremes, and unconstrained numeric NaN and +-Infinity (#2294)" \
+	"$nfrt_rows|$(qerr "SELECT pgcolumnar.import_arrow('ar_nfrt_in', '$NFRT')")|$(nfrt_digest ar_nfrt_in)" "5|5|$NFRT_SRC"
+# pyarrow, a reader that is not ours: each value in its physical form. Days and
+# microseconds since 1970-01-01, the decimal as text, and each float as its IEEE bits,
+# so NaN, -0 and the smallest subnormals are exact.
+nfrt_arrow="$(python3 - "$NFRT" <<'PY'
+import sys, struct
+try:
+    import pyarrow as pa, pyarrow.ipc as ipc
+    t = ipc.open_stream(pa.OSFile(sys.argv[1], 'rb')).read_all()
+    bits4 = lambda v: "-" if v is None else struct.pack(">f", v).hex()
+    bits8 = lambda v: "-" if v is None else struct.pack(">d", v).hex()
+    s = lambda v: "-" if v is None else str(v)
+    out = []
+    for k in range(t.num_rows):
+        row = [s(t.column("id")[k].as_py()),
+               s(t.column("d").cast(pa.int32())[k].as_py()),
+               s(t.column("ts").cast(pa.int64())[k].as_py()),
+               s(t.column("tz").cast(pa.int64())[k].as_py()),
+               s(t.column("n")[k].as_py()), s(t.column("nu")[k].as_py()),
+               bits4(t.column("f4")[k].as_py()), bits8(t.column("f8")[k].as_py())]
+        na, fa, c = t.column("na")[k].as_py(), t.column("fa")[k].as_py(), t.column("c")[k].as_py()
+        row.append("-" if na is None else "[" + ",".join(na) + "]")
+        row.append("-" if fa is None else "[" + ",".join(bits8(v) for v in fa) + "]")
+        row.append("-" if c is None else s(c["amt"]))
+        out.append(" ".join(row))
+    print(" | ".join(out))
+except Exception as e:
+    print("unreadable: %s" % e)
+PY
+)"
+check "pyarrow reads each special value Arrow can hold in its exact physical form (#2294)" \
+	"$nfrt_arrow" \
+	"1 -2440588 -210866803200000000 -210866803200000000 9999999999999999999999999999.9999999999 NaN 7fc00000 7ff8000000000000 [NaN,Infinity] [7ff8000000000000,fff0000000000000] 999999999.999 | 2 2145042905 9223372036854775807 9223372036854775807 -9999999999999999999999999999.9999999999 Infinity 7f800000 fff0000000000000 [-Infinity,1.5] [7ff0000000000000,8000000000000000] -999999999.999 | 3 0 -1 -1 -1E-10 -Infinity 80000000 8000000000000000 - - - | 4 - - - - - - - - - - | 5 10957 946684800000000 946684800000000 0E-10 1.000000000000000000000000000000000000000000001 00000001 0000000000000001 [] [] 0.001"
 
 # Over 1 GiB in one batch at the default cap (#1811's repro). Opt-in, as
 # large_values.sh's arm is: the table and its file are each about 1.1 GB. 2200 rows of

@@ -300,6 +300,7 @@ ANALYZE fact_pj;
 SQL
 )" >/dev/null
 SQLP="SELECT count(*),sum(fact_pj.k) FROM fact_pj JOIN dim_pj ON fact_pj.k=dim_pj.k WHERE fact_pj.k BETWEEN 1 AND 200"
+pgc_wait_older_xacts	# a plan scans a new projection only past older xids (#2291)
 onp="$(pc "${rf_on}SET max_parallel_workers_per_gather=0;SET enable_nestloop=off;SET enable_mergejoin=off;EXPLAIN(ANALYZE,TIMING off,SUMMARY off)$SQLP")"
 check "projection scan is chosen" "$(grep -c 'Columnar Projection:' <<<"$onp")" 1
 check "projection outer is not wrapped" "$(grep -c 'Columnar Runtime Filter Coordinator' <<<"$onp")" 0

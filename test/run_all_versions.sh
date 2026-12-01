@@ -96,6 +96,7 @@ SUITES=(
 	export_sink
 	fdw_plan_privilege
 	fk_referencing
+	fk_self_liveness
 	fsst_margin
 	fsst_verdict_cache
 	fuzz
@@ -132,6 +133,7 @@ SUITES=(
 	import_export_privilege
 	index_am_support
 	index_delete_liveness
+	index_fetch_needed_columns
 	index_fetch_penalty_crossover
 	index_fetch_penalty_width
 	index_only
@@ -308,6 +310,7 @@ SUITES=(
 	recovery_minimal_wal
 	replication
 	rewrite_group_scan
+	rewrite_pending_triggers
 	rewrite_snapshot
 	rewrite_storage_oid
 	rls_direct_storage

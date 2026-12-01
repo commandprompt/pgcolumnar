@@ -176,9 +176,9 @@ def test_a_deferrable_unique_index_is_checked(vu, expect):
 
 
 def test_a_pending_deferred_duplicate_is_refused(vu, expect):
-    expect.text(vu["pending"], "23505|Key (id)=(5) is duplicated.|100",
-                "pgcolumnar.vacuum refuses a duplicate key still pending under a deferred unique constraint, "
-                "with 23505 naming the key")
+    expect.text(vu["pending"], "55006||100",
+                "pgcolumnar.vacuum refuses a duplicate key still pending under a deferred unique constraint: "
+                "the pending check refuses it first, with 55006 (#2288)")
 
 
 # ---- the documented remedy -------------------------------------------------

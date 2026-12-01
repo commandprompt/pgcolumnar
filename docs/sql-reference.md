@@ -597,6 +597,15 @@ Like `CREATE INDEX`, two transactions that each add a projection and then write
 to the other's table can deadlock. PostgreSQL detects the deadlock and rolls one
 of them back.
 
+A transaction whose snapshot is older than the projection does not use it
+(#2291). One example is a `REPEATABLE READ` or `SERIALIZABLE` transaction that
+began before the projection was added. A cursor declared before it, and a statement
+that was already running, are others. Its queries scan the base table, as with
+`pgcolumnar.enable_projection_scan = off`. The transaction that adds the projection
+does use it, because it reads its own writes. The same applies after `rebuild_projections` and after a
+rewrite that rebuilds projections. PostgreSQL treats a new index the same way when
+it sets `indcheckxmin`.
+
 ```sql
 SELECT pgcolumnar.add_projection(
     'events', 'events_by_customer',
@@ -692,6 +701,15 @@ file or an `s3://`, `gs://`, `http://` or `https://` URL. See
 holds at most 16384 rows and at most `pgcolumnar.export_group_bytes` of buffered
 data, 256 MiB by default, unless one row alone is larger. See
 [Export size limits](limitations.md#export-size-limits).
+
+A value that Arrow cannot represent fails the export, and no file is written
+(#2294). `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`
+column raise SQLSTATE 22008. `NaN` in a `numeric(p,s)` column that is written
+as `decimal128` raises SQLSTATE 0A000. The error names the table column and the
+value. A `timestamp` after 294247-01-10 04:00:54.775807 also raises 22008
+(#2085). Float `NaN` and `±Infinity` are written and read back exactly. So are
+those of an unconstrained `numeric`, which is written as text. See
+[Import and export type coverage](limitations.md#import-and-export-type-coverage).
 
 ### pgcolumnar.export_parquet(rel regclass, path text) returns bigint
 

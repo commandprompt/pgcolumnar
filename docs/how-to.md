@@ -908,7 +908,12 @@ fast no-op, so the daemon does not churn storage.
 
 Read a Parquet file directly, inspect its schema, or load it into a table.
 `read_parquet` needs every column of the file in its column list, in the file's
-order. `parquet_schema` lists them.
+order. `parquet_schema` lists them. It matches columns by position, not by name,
+so a list with two columns of one type swapped returns each value under the other
+name. A narrower `numeric` rounds without an error: `amount numeric(10,1)`
+returns `0.0` for a stored `0.01`, as a cast to `numeric(10,1)` does. A
+`varchar(n)` too short for a value refuses it instead. See
+[Reading external Parquet](sql-reference.md#reading-external-parquet).
 
 ```sql
 SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet')
