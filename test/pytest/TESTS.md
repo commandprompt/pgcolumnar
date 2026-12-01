@@ -7365,6 +7365,7 @@ Phase 1 removal proofs, each red on its arm: no `OFFSET 0` (the cost arm), no is
 | `test_a_rollup_and_its_source_are_dropped_together` | the view depends on its source, as a view over it would (#1376): `DROP TABLE` of the source is refused (`2BP01`), `CASCADE` takes the view, its partials table and its catalog rows, and `DROP VIEW` takes the partials and the rows. A role that cannot read a table cannot tie a rollup row to it (`42501`), so it cannot block that table's drop. Nor can it name another role's table as its partials (`42501`, and that table survives its view's drop), or a non-view as its rollup (`42809`); and a written row's view, partials and source cannot be changed (`0A000`) |
 | `test_rollup_dump_and_restore` | a dump carries a rollup's definition; after a restore into another database, and into the same one after DROP EXTENSION, the restored source has the recorded storage id, and the owner's refresh is refused with `55000` naming `rebase_rollup`, the rollup untouched; after the rebase a refresh folds nothing, then exactly the rows appended since, and the rollup equals a full recompute (#1377) |
 | `test_min_and_max_keep_each_columns_collation` | #1341: min and max over a `"C"` column and an en_US column equal a recompute after a refresh that folds new rows into an existing bucket, where the two collations disagree; the partials columns carry the default collation, so the fold's own comparison is what is tested. No en_US collation: `cannot_run` |
+| `test_the_how_to_rollup_example_runs_as_written` | the how-to's partitions example runs, then its rollup example runs after it: the rollup's source is a columnar table, not the partitioned `metrics` (#2093) |
 | `test_row_tid_refuses_a_row_number_below_one` | `row_tid(0)` and `row_tid(-1)` are refused with `22003` and `row_tid(1)` is accepted. A test of its own, last in the file: without the floor `row_tid(0)` crashed the backend |
 
 ## 98. test_timeseries_recipes.py: the gap-fill, LOCF and interpolation recipes answer what they claim
@@ -7560,7 +7561,7 @@ The pytest twin of `test/arrow_import.sh` (ported for #1341), every check by the
 
 | test | what it holds |
 | --- | --- |
-| `test_a_round_trip_and_the_documented_lossy_mapping` | export and import counts, the identical round trip, the non-finite mapping, the two argument refusals, and (#1806) `export_arrow writes the IPC stream format, not the ARROW1 file format (#1806)`, `a metadata length larger than the file is refused before it is allocated (#1806)`, `a body length larger than the rest of the file is refused before it is allocated (#1806)` and `an Arrow IPC file whose footer length is negative or larger than the file is refused as malformed (#1806)` |
+| `test_a_round_trip_and_the_documented_lossy_mapping` | export and import counts, the identical round trip, the two argument refusals (the two checks on the non-finite mapping to null are retired: export_arrow refuses those values since #2294), and (#1806) `export_arrow writes the IPC stream format, not the ARROW1 file format (#1806)`, `a metadata length larger than the file is refused before it is allocated (#1806)`, `a body length larger than the rest of the file is refused before it is allocated (#1806)` and `an Arrow IPC file whose footer length is negative or larger than the file is refused as malformed (#1806)` |
 | `test_a_file_pyarrow_wrote` | a foreign file's row count and values, and (#1806) `an Arrow IPC file (ARROW1 magic) imports its rows (#1806)`, `an Arrow IPC file without its trailing magic is refused as malformed (#1806)`, `an Arrow IPC file without an end-of-stream marker before its footer imports its rows (#1806)` and `a Feather v2 file imports its rows too (#1806)` |
 | `test_nanosecond_narrowing_is_reported_never_refused` | every row kept, the loss counted in values (8, then 12 through time64 and a list), no report on the two controls, and the floor |
 | `test_the_refusals_and_every_temporal_carrier` | the dictionary and compressed refusals, every carrier and unit, the 22008 guards, the 42804 type matches with their controls, the Decimal bit width (#2081), an empty target after a refusal, and nested units |
@@ -7726,13 +7727,63 @@ The pytest twin of `test/recovery_minimal_wal.sh` (#1341), every check by the sh
 
 ## 119. test_statement_self_visibility.py: a statement does not see its own writes
 
-The pytest twin of `test/statement_self_visibility.sh` (#1341), every check by the shell's name. A scan reads its row-group list once, when it starts, so the groups its own statement flushes later are not in it. With row groups of 1000 rows, `INSERT INTO t SELECT FROM t`, an `UPDATE` of every row, both in one transaction after an earlier write, and an `INSERT` in a `WITH` clause each run on a columnar table and on heap, and heap is the answer. An arm checks that the `INSERT` really flushed row groups while its scan was reading. Every statement runs under a `statement_timeout`, because a scan that fed on its own output would never end. Both tables run every statement, so a columnar failure cannot make the comparison vacuous.
+The pytest twin of `test/statement_self_visibility.sh` (#1341), every check by the shell's name. It also holds #2247's checks of a statement reading, through an index, the rows it wrote; see the table. A scan reads its row-group list once, when it starts, so the groups its own statement flushes later are not in it. With row groups of 1000 rows, `INSERT INTO t SELECT FROM t`, an `UPDATE` of every row, both in one transaction after an earlier write, and an `INSERT` in a `WITH` clause each run on a columnar table and on heap, and heap is the answer. An arm checks that the `INSERT` really flushed row groups while its scan was reading. Every statement runs under a `statement_timeout`, because a scan that fed on its own output would never end. Both tables run every statement, so a columnar failure cannot make the comparison vacuous.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
 | `test_a_statement_does_not_see_its_own_writes` | the four shapes run to completion and answer as heap does, and the mid-statement flush |
+| `test_premise_the_self_join_runs_as_a_nested_loop` | #2247 premise: the self-join UPDATE plans as a nested loop over index scans (custom scan on and off) |
+| `test_a_self_join_update_through_index_scans` | #2247: a self-join UPDATE through index scans reads each row's old value (custom scan on and off) |
+| `test_premise_the_self_join_runs_as_a_merge_join` | #2247 premise: the self-join UPDATE plans as a merge join |
+| `test_a_self_join_update_through_a_merge_join` | #2247: the same through a merge join |
+| `test_a_self_join_delete_through_index_scans` | #2247: a self-join DELETE through index scans deletes the rows heap deletes |
+| `test_an_insert_select_through_an_index_range_scan` | #2247: an INSERT SELECT from its own table through an index range scan inserts each row once, bounded so a leak cannot loop (stripe_row_limit 150000 and 1000) |
+| `test_a_correlated_subquery_through_an_index_scan` | #2247: an UPDATE with a correlated subquery through an index scan reads the old value |
+| `test_premise_the_subquery_runs_as_an_index_only_scan` | #2247 premise: the correlated subquery plans as an index-only scan on the covering index |
+| `test_a_correlated_subquery_through_an_index_only_scan` | #2247: the same through the index-only scan |
+| `test_a_self_join_chained_across_row_groups` | #2247: a self-join UPDATE chained across row groups (ids 5, 10005, 20005, 30005) |
+| `test_a_big_self_join_flushed_part_way` | #2247: a 3000-row self-join UPDATE with row groups of 1000 rows flushed part-way |
+| `test_a_big_self_join_fully_buffered` | #2247: the same with every new row still in the write buffer |
+| `test_a_self_join_after_an_earlier_update` | #2247: after an earlier UPDATE in the transaction, a self-join UPDATE sees it but not its own rows |
+| `test_a_target_row_joined_twice` | #2247: an UPDATE that joins the same target row twice through an index changes it once |
+| `test_a_cursor_through_an_index_scan` | #2247: a cursor fetched after a later UPDATE reads the old values through an index scan |
+| `test_a_self_join_calling_a_function_that_reads_the_table` | #2247: a self-join UPDATE that calls a function reading the table, so the function's statement writes the outer statement's rows and delete marks to the catalog part-way, still reads each row's old value |
+| `test_a_before_row_trigger_sees_earlier_rows` | #2247: a BEFORE ROW trigger that inserts into its own table, so the write buffer holds runs from several commands, sees the statement's earlier rows and its own earlier rows |
+| `test_guard_a_duplicate_key_in_one_statement` | #2247 guard: a duplicate key inserted twice in one statement is still refused (the unique check's dirty snapshot sees every buffered row) |
+| `test_guard_an_after_row_trigger_reads_old_and_new` | #2247 guard: an AFTER ROW trigger of a self-join UPDATE still reads OLD and NEW (the re-fetch under SnapshotAny sees every row) |
+| `test_a_mark_under_a_rolled_back_savepoint_is_forgotten` | review of #2269, S1: a delete mark made under a savepoint that rolled back is forgotten, read through a cursor after a later DELETE of the same row |
+| `test_a_mark_under_a_released_savepoint_goes_with_its_parent` | review of #2269, R2: a delete mark made under a released savepoint goes with its parent's rollback |
+| `test_a_cursor_before_a_delete_keeps_another_transactions_deletes` | another transaction deletes id 15 and commits; a cursor opened before this transaction's DELETE of ids 1 to 10 reads 19:195, as on heap (a premise checks heap's 19:195). With the delete-mark registration moved after the upsert (MM2b), it reads 20:210: the other transaction's mark took this command's id |
+| `test_on_conflict_do_nothing_with_a_duplicate_in_one_statement[iso]` | review of #2269, R3: `INSERT ... VALUES (1), (1) ON CONFLICT DO NOTHING` keeps one row at REPEATABLE READ and at SERIALIZABLE |
+| `test_the_first_row_flushed_after_an_earlier_run_is_hidden` | review of #2269, R4: the first row a statement flushes, just after an earlier statement's run, is hidden from that statement |
+| `test_a_trigger_does_not_read_its_own_rows_in_the_outer_buffer` | review of #2269, R5: a BEFORE ROW trigger's INSERT ... SELECT does not read rows it wrote into the outer statement's buffer |
+| `test_premise_the_function_index_query_runs_in_parallel` | premise: the STABLE function's index query launches parallel workers |
+| `test_a_stable_function_parallel_index_scan_inside_an_update` | a STABLE function's parallel index scan inside an UPDATE that moves rows out of its range sees the rows as they were, as heap does |
+| `test_a_stable_function_parallel_index_scan_inside_a_cte_delete` | the same inside a DELETE in a WITH clause |
+| `test_a_stable_function_parallel_index_scan_in_a_cursor` | the same in a cursor fetched after a later DELETE |
+| `test_premise_the_function_sequential_query_runs_in_parallel[setting]` | premise: the STABLE function's sequential query launches parallel workers, with parallel costs at 0 and with PostgreSQL's default settings on a 3,000,000-row table |
+| `test_a_stable_function_parallel_sequential_scan_inside_an_update[setting]` | a STABLE function's parallel sequential scan inside an UPDATE answers as it does serially (the heap answer is #2267's) |
+| `test_a_stable_function_parallel_sequential_scan_inside_a_cte_delete[setting]` | the same inside a DELETE in a WITH clause |
+| `test_a_stable_function_parallel_sequential_scan_in_a_cursor[setting]` | the same in a cursor fetched after a later DELETE |
+| `test_without_preload_a_parallel_index_scan_is_refused_or_right` | review of #2269: on a private cluster started without pgcolumnar in `shared_preload_libraries`, the STABLE function's parallel index scan inside an UPDATE is refused or answers as heap does, never wrongly; today the library refuses to load with `cannot create PGC_POSTMASTER variables after startup` |
+| `test_a_loop_of_parallel_queries_after_a_write_completes` | second review of #2269: after a write in the transaction, a PL/pgSQL loop of 1,000 parallel queries completes with heap's total, so no registry copy is left attached per query |
+| `test_premise_the_rescanned_subquery_runs_a_gather` | premise: the correlated subquery below plans as a Gather |
+| `test_a_rescanned_gather_after_a_write_completes` | after a write, a Gather rescanned 1,000 times completes with heap's sum |
+| `test_a_write_then_a_parallel_query_leaks_no_segment` | a committed transaction with a write and two parallel queries gets no `resource was not closed` or `dynamic shared memory leak` warning, read through the connection's notices |
+| `test_premise_the_lifetime_queries_run_a_gather` | third review of #2269, premise: the count and the failing count below each plan as a Gather |
+| `test_a_loop_of_writes_each_followed_by_a_parallel_query_completes` | 2,000 iterations of a write then a parallel query complete with heap's count, so each query detaches its copy at ExecutorEnd (W) |
+| `test_failed_parallel_queries_in_exception_blocks_give_back_their_copies` | after a write, 2,000 parallel queries that fail with division by zero inside an EXCEPTION block all fail cleanly, and a parallel query then answers as heap does, so a subtransaction abort detaches its copies (E) |
+| `test_premise_the_volatile_function_runs_a_parallel_index_only_scan` | premise: the VOLATILE function's query is a Parallel Index Only Scan that launches workers |
+| `test_a_volatile_function_parallel_index_only_scan_sees_the_statement_s_earlier_rows` | the function, called for each row of an INSERT, sees the statement's earlier rows as heap does, so the leader writes its buffered rows before it publishes (V) |
+| `test_after_failed_parallel_queries_the_next_transaction_does_not_crash` | a parallel query fails at top level and in a savepoint, then a new transaction writes and runs a parallel query; the server log gains no `terminated by signal`, so the transaction's end detaches what is left (A); it also checks that both divisions by zero and both later counts happened |
+| `test_guard_a_function_sees_the_statement_s_earlier_rows` | #2247 guard: a VOLATILE function inside an INSERT sees the statement's earlier rows |
+| `test_guard_a_hash_join` | #2247 guard: a self-join UPDATE through a hash join |
+| `test_guard_a_materialized_inner_scan` | #2247 guard: a self-join UPDATE through a materialized sequential inner scan |
+| `test_guard_an_insert_select_by_sequential_scan` | #2247 guard: an INSERT SELECT from its own table by sequential scan inserts each row once |
+| `test_guard_premise_the_count_runs_in_parallel_workers` | #2247 guard premise: the count after the transaction's writes launches parallel workers (custom scan on and off) |
+| `test_guard_a_parallel_scan_after_flushed_writes` | #2247 guard: that parallel scan sees the transaction's flushed writes, as heap does (custom scan on and off) |
 
 ## 120. test_maintenance_rollback.py: a maintenance function that rolls back leaves the table as it was
 
@@ -8092,6 +8143,12 @@ The pytest twin of `test/parquet_import.sh`, every check by the shell's name (#4
 | `test_the_refused_import_left_the_row_count_alone` | the failed second import left the row count alone |
 | `test_a_partial_index_covers_its_rows` | partial index covers its rows after import |
 | `test_a_partitioned_parent_is_refused` | the file exists, a leaf and a heap target import 50 rows each, and the parent is refused with 42809 and no crash |
+| `test_the_how_to_creates_its_events_table_for_parquet` | the how-to's first example creates its `events` table, in a private database (#2093) |
+| `test_the_how_to_parquet_export_runs` | the how-to's Parquet export example runs as written on that table |
+| `test_the_how_to_parquet_read_runs` | the how-to's Parquet read example runs on the file that export wrote: its `read_parquet` names every column |
+| `test_the_how_to_object_storage_read_runs_on_that_file` | the how-to's object-storage `read_parquet` example runs on that file too, with `s3://bucket/` pointed at the same local directory: its column list names every column (OffgridwithJD's mutant M1 on #2159) |
+| `test_the_user_guide_creates_its_events_table` | the user guide's first example creates its `events` table |
+| `test_the_sql_reference_round_trip_runs` | the SQL reference's Parquet round trip runs on the user guide's `events` table |
 | `test_a_parquet_import_into_a_table_with_a_projection_keeps_the_server_up` | (#2092) `import_parquet into a table with a projection, with or without set_options, keeps the server up and fills the projection (#2092)`: a neighbour table gets an options row first, so the case without set_options can fail too; then four tables, projection crossed with set_options, each imports 1000 rows, holds 2000, a projection holds 2000 too, and the server log shows no backend crash |
 
 ## 141. test_phase5.py: the custom scan, pushdown, projection, options and vacuum
@@ -9040,7 +9097,7 @@ A private database does not keep VACUUM's horizon clear (#1875). Any session con
 
 ## 197. test_arrow_export.py: every exported value equals the heap oracle, and only the documented refusals
 
-The pytest twin of `test/arrow_export.sh` (ported for #1341), every check by the shell's name. A mixed-type columnar table copied from a heap table (NULLs, integer boundaries, NaN and infinities, empty and unicode text, bytea) is exported across more than one record batch, and pyarrow must read every value equal to the heap's. An empty table writes a readable schema-only stream. A heap table and an unsupported column type are refused, each by its own message. Date, time, timestamps, uuid, numeric and json export to the representation each maps to.
+The pytest twin of `test/arrow_export.sh` (ported for #1341), every check by the shell's name. A mixed-type columnar table copied from a heap table (NULLs, integer boundaries, NaN and infinities, empty and unicode text, bytea) is exported across more than one record batch, and pyarrow must read every value equal to the heap's. An empty table writes a readable schema-only stream. A heap table and an unsupported column type are refused, each by its own message. Date, time, timestamps, uuid, numeric and json export to the representation each maps to. A date, timestamp or timestamptz infinity and a decimal NaN, which Arrow cannot represent, are refused rather than written as NULL, and the special values Arrow can hold round-trip byte for byte (#2294).
 
 ### Every test
 
@@ -9056,7 +9113,7 @@ A module fixture on a private database runs the SQL in the shell's order and rea
 | `test_a_heap_table_is_refused` | a heap table fails with `is not a columnar table` (another error no longer passes) |
 | `test_an_unsupported_column_type_is_refused` | a `point` column fails with its own message |
 | `test_the_extended_export_reports_every_row` | the extended table's export reports 4 rows |
-| `test_extended_values_match_the_heap_oracle` | the heap holds its 4 rows, the file as many, and each extended value equals its canonical form; non-finite dates and timestamps and NaN numerics are null |
+| `test_extended_values_match_the_heap_oracle` | the heap holds its 4 rows, the file as many, and each extended value equals its canonical form; row 4 holds the last date, the first timestamp and the lowest numeric(20,4) where it held infinities and a decimal NaN until #2294 |
 | `test_the_extended_schema_has_the_expected_types` | date32, time64, timestamp with and without UTC, fixed_size_binary(16), decimal128(20, 4), and strings |
 | `test_a_record_batch_is_cut_at_the_byte_cap` | a record batch is cut at the byte cap: 40 rows of 10000 bytes under a 65536-byte cap make batches of 6,6,6,6,6,6,4 (#1811) |
 | `test_the_byte_cut_arrow_stream_reads_back_exactly` | and the byte-cut stream reads back every row exactly, by id, length and md5 |
@@ -9090,6 +9147,13 @@ A module fixture on a private database runs the SQL in the shell's order and rea
 | `test_import_arrow_loads_into_a_table_whose_first_column_is_dropped` | import_arrow loads a,c,d into a table whose first column is dropped, every row (#2143 second review); a map of live attributes that kept attribute 0 would load into the dropped column |
 | `test_export_arrow_writes_one_live_column_beside_60_dropped_ones` | export_arrow writes the one live column of a table with 60 dropped text columns, every value (#2143 second review); the reader fills one slot per attribute, so a row buffer sized by the live columns overruns. The values are compared, not only the count |
 | `test_a_record_batch_cut_on_a_table_with_a_dropped_column` | a record batch is cut at the byte cap on a table with a dropped column before its text column: 40 rows of 10000 bytes make batches of 6,6,6,6,6,6,4 (#1811, #2143 review); a row sized from the slots by position, not through the map of live attributes, comes out 10000 bytes short |
+| `test_export_arrow_refuses_a_value_arrow_cannot_represent` | 10 tests, one per case: export_arrow refuses date, timestamp and timestamptz `infinity` and `-infinity` with SQLSTATE 22008, a NaN in a numeric(10,2) column with 0A000, an infinite date[] element, a NaN numeric(12,3) composite field and a `-infinity` timestamptz in an array-of-composites field naming the table column, each message naming the column and the value in export_parquet's words with Arrow in place of Parquet; before #2294 each was written as NULL and the export succeeded. A third module fixture on its own database |
+| `test_a_refused_unrepresentable_arrow_export_leaves_no_file` | and the refused Arrow date export leaves no file at the target path (#2294) |
+| `test_the_arrow_unrepresentable_value_refusals_say_what_arrow_stores` | the date, timestamp and decimal refusals' DETAIL says what Arrow stores (#2294) |
+| `test_the_arrow_unrepresentable_value_refusals_say_how_to_proceed` | and their HINT says to replace the value first, or for a decimal to declare the column unconstrained numeric (#2294) |
+| `test_the_arrow_round_trip_source_is_a_real_digest` | premise: the round-trip source holds 5 rows and its record_send digest is an md5, so two failed digests cannot agree (#2294) |
+| `test_import_arrow_loads_representable_special_values_byte_for_byte` | export_arrow writes float NaN, ±Infinity and -0, the first and last date, the first timestamp and Arrow's last, numeric(38,10) extremes, unconstrained numeric NaN and ±Infinity, and those values in arrays and a numeric(12,3) composite field, and import_arrow loads them back with the same record_send bytes (#2294) |
+| `test_pyarrow_reads_representable_arrow_special_values_exactly` | pyarrow reads each of those values in its physical form: days, microseconds, decimal text and IEEE bits (#2294) |
 
 ## 198. test_vector_agg_tlist_shape.py: the vectorized aggregate accepts a target list that contains aggregates
 
@@ -12167,6 +12231,10 @@ Every test makes one check, by the shell's name. Readings are computed once, in 
 | `test_context_says_why_rebasing_works` | and says WHY rebasing works where merging does not |
 | `test_the_scan_read_sql_statements` | premise: the scan read SQL statements from the documents |
 | `test_no_documented_query_tests_pg_extension_across_databases` | no documented query tests pg_extension while listing databases |
+| `test_no_sql_block_holds_a_postgresql_conf_line` | no ```sql block in the documents holds a postgresql.conf line: a setting name and `=` in column one, or a `-- postgresql.conf` comment (#2093) |
+| `test_the_how_to_load_section_names_both_files` | premise: the how-to's load section names a CSV file and a parallel_copy file |
+| `test_the_how_to_parallel_copy_does_not_read_the_csv` | the how-to's parallel_copy example does not read the CSV file its COPY example loads, because parallel_copy reads text format only (#2093) |
+| `test_every_parallel_copy_section_names_both_settings` | the parallel_copy sections of the how-to, the user guide and the SQL reference each name `max_prepared_transactions` and `max_worker_processes` (#2093) |
 
 ## 280. test_audit.py: the bug-audit regressions hold, and each refusal is its own guard's
 
@@ -12398,6 +12466,11 @@ One check per test, each by the shell's name, every reading a value (a failed qu
 | `test_native_cluster_unsupported_type_is_refused` | unsupported type errors cleanly |
 | `test_native_cluster_missing_column_is_refused` | missing column errors cleanly |
 | `test_native_cluster_backend_survives_the_refusals` | backend still up after the refusals |
+| `test_the_how_to_creates_its_events_table` | the how-to's first example, read from docs/how-to.md, creates its `events` table (#2093) |
+| `test_the_how_to_sort_examples_run_on_its_events_table` | the how-to's sort examples (blocks 1 and 3 of its sort section) run as written on that table |
+| `test_the_how_to_bloom_example_runs_on_its_events_table` | the how-to's bloom example runs as written on that table |
+| `test_the_how_to_projection_example_runs_on_its_events_table` | the how-to's projection example runs as written on that table |
+| `test_the_how_to_index_example_runs_on_its_events_table` | the how-to's index example runs as written on that table, one statement at a time as psql sends it |
 
 ## 289. test_native_exact_selection.py: exact selection rules out vectors no zone map can, and loses no row on a bound
 
@@ -12755,6 +12828,20 @@ The pytest twin of `test/parallel_copy.sh` (ported for #1341), every check by th
 | `test_parallel_copy_marker_in_the_first_range_stops_the_load` | a single-table load of `eodearly.txt` with 4 workers returns heap `COPY`'s 100 rows: a marker in the first range ends the load there (#2084, review of #2148 at 33724a76, mutant n57) |
 | `test_parallel_copy_marker_in_the_first_range_loads_heap_copys_values` | the rows that load equal heap `COPY`'s |
 | `test_parallel_copy_marker_in_the_first_range_leaves_no_prepared_transaction` | that load leaves no prepared transaction |
+| `test_the_cluster_runs_at_the_default_worker_slots` | premise: the session cluster runs at the default `max_worker_processes` (#2093) |
+| `test_the_how_to_worker_counts_fit_a_default_server` | every explicit worker count in the how-to's parallel_copy calls loads 5000 rows at that default |
+| `test_the_user_guide_worker_counts_fit_a_default_server` | the same for the user guide |
+| `test_the_sql_reference_worker_counts_fit_a_default_server` | the same for the SQL reference |
+| `test_the_documented_loads_leave_no_prepared_transaction` | no prepared transaction is left after those loads |
+| `test_every_parallel_copy_page_gives_the_same_slot_figure` | the how-to, the user guide, the SQL reference, limitations.md and best-practices.md each give the slot rule (the worker count plus one, plus the server's own background workers) and the same figure for four workers (#2093) |
+| `test_four_workers_fail_one_slot_short_of_the_documented_figure` | on a private cluster at `max_worker_processes` one below that figure, a four-worker load fails with "could not register pgcolumnar parallel_copy loader" |
+| `test_four_workers_load_at_the_documented_figure` | on the same cluster at the figure, the same load returns 5000 rows (OffgridwithJD's mutant M10 on #2159 turns all three red) |
+| `test_four_workers_load_at_max_parallel_workers_zero` | best-practices.md says "`max_parallel_workers` does not limit the load", and on the same cluster at the figure with `max_parallel_workers = 0`, the same load returns 5000 rows (OffgridwithJD's mutant D2 on #2159) |
+| `test_every_slot_figure_is_the_sum_the_page_gives` | on each of those five pages, the four-worker figure is 4 loaders + 1 coordinator + the slots the page says the server's own workers hold (no cluster) |
+| `test_four_workers_load_at_max_prepared_transactions_four` | on the same cluster at `max_prepared_transactions = 4`, the worker count, the same load returns 5000 rows (the guard is `max_prepared < workers`) |
+| `test_four_workers_are_refused_at_max_prepared_transactions_three` | at `max_prepared_transactions = 3`, the same load is refused with SQLSTATE 55000 |
+| `test_an_auto_load_uses_half_of_max_parallel_workers` | the how-to, the SQL reference and best-practices.md say that with `workers` omitted the worker count is half of `max_parallel_workers`; on the same cluster at the figure, a load without a worker count returns 5000 rows at `max_parallel_workers = 8` and is refused with SQLSTATE 53000 at 10 and at 16 (OffgridwithJD's B1 on #2159) |
+| `test_every_page_says_at_least_the_worker_count_for_max_prepared_transactions` | the four pages that name `max_prepared_transactions` say "at least the worker count", and best-practices.md does not name it (no cluster; OffgridwithJD's B2 on #2159) |
 | `test_parallel_copy_refuses_a_primary_key_table_with_two_workers` | `parallel_copy` with 2 workers into a single table with a primary key and a second, non-unique index created after it is refused with 0A000 and the hint, within a 10 s statement_timeout, rather than hanging or failing with 40P01 (#2080) |
 | `test_parallel_copy_refuses_a_unique_index_table_with_four_workers` | the same with 4 workers and a two-column `CREATE UNIQUE INDEX ... (id, txt)` created after a non-unique index, so the unique index is not the first in the list and has more than one key column (#2080) |
 | `test_parallel_copy_refuses_an_exclusion_constraint_table_with_two_workers` | the same with 2 workers and `EXCLUDE USING btree (id WITH =)`, an index with `indisunique` false and `indisexclusion` true (#2080) |

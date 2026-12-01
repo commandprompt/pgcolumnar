@@ -351,9 +351,17 @@ these constraints.
   The order is checked before any worker starts.
 - The caller needs membership in the `pg_read_server_files` role and INSERT on
   the target. The file is read on the server host.
-- Set `max_prepared_transactions` above the worker count. The load prepares one
-  transaction per worker, and the function errors up front when the setting is
-  too low.
+- Set `max_prepared_transactions` to at least the worker count. The load
+  prepares one transaction per worker, and the function errors up front when
+  the setting is too low.
+- Set `max_worker_processes` to at least the worker count plus one, plus the
+  slots the server's own background workers hold. The load takes one
+  background worker slot per worker and one for its coordinator. On
+  PostgreSQL 15 to 19 with pgcolumnar preloaded, the server's own workers hold two
+  slots, so four workers need 7. Any parallel query holds slots too. At the
+  default of 8, four workers fit while no parallel query runs. A load that
+  cannot get a slot fails with "could not register pgcolumnar parallel_copy
+  loader".
 - The speedup is bounded by the physical core count. The columnar encode step is
   CPU bound, so workers past the physical cores add little.
 - The load commits on its own. It runs in background workers, so it is not part
@@ -942,6 +950,33 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   long as the other session holds the lock, and so does the statement. A serial
   flush would not wait at all.
 
+## A transaction's own changes, read by a sequential scan
+
+A statement must not see the rows it writes, and a cursor must not see changes
+that later commands of the same transaction make. Index scans, index-only scans
+and the fetches that `UPDATE` and `DELETE` make by row follow this rule, as heap
+does (#2247). Sequential scans do not yet follow it in four cases. Each gives
+wrong results, and no error:
+
+- A cursor that reads the table with a sequential scan returns rows that a
+  later `INSERT`, `UPDATE` or `DELETE` in the same transaction wrote. This holds
+  with the custom scan on and off.
+- The outer query of a `WITH` clause that holds a `DELETE` or an `UPDATE` sees
+  the changes that the `WITH` clause made.
+- A sequential scan on the inner side of a nested loop starts again for each
+  outer row. When the statement fills a stripe and writes it out part-way, the
+  next restart sees that stripe. The row just after the stripe boundary can then
+  match both the old and the new version of a row.
+- A `STABLE` function runs its query under the snapshot of the statement that
+  calls it. When that statement writes the table and the function reads it
+  with a sequential scan, the function sees rows the statement has already
+  changed. The answer is the same whether the function's query runs in
+  parallel workers or not.
+
+This is tracked in #2267, part of #2064. Until it is fixed, read the table
+through an index in these statements. For the third case, a plan that reads the
+inner side once also avoids it, such as a hash join or a `Materialize` node.
+
 ## Row locking
 
 `SELECT ... FOR UPDATE`, `FOR SHARE` and `FOR KEY SHARE` are not implemented on a
@@ -1369,7 +1404,7 @@ both types in each direction.
 294276-12-31. The export fails with `out of range for an Arrow timestamp`
 (SQLSTATE 22008), names the table column, and writes no file. For a value
 inside an array or composite column, it names that column, not the array element
-or the field. It writes `infinity` and `-infinity` as null, as before.
+or the field. It also refuses `infinity` and `-infinity`, as described below.
 
 `export_parquet` refuses the same values, for the same reason: Parquet also
 stores a timestamp as 64-bit microseconds since 1970-01-01. The export fails
@@ -1407,7 +1442,19 @@ do in `real` and `double precision`. An unconstrained `numeric` keeps `NaN`,
 `text` column and cast it. The first and last finite
 `date`, and the first finite `timestamp`, round-trip too. The last finite
 timestamp that Parquet holds is 294247-01-10 04:00:54.775807 (see above).
-`export_arrow` still writes the infinities and a `numeric(p,s)` NaN as NULL.
+
+`export_arrow` refuses the same values, for the same reason (#2294). Arrow
+stores a `date32` as a count of days since 1970-01-01. It stores a timestamp as
+a count of microseconds since then. Neither has an infinity, and a `decimal128`
+has no NaN. The errors name Arrow instead of Parquet. A date or timestamp
+raises SQLSTATE 22008, for example `columnar: a value in column "valid_until"
+is infinity, which an Arrow timestamp cannot represent`. A decimal raises
+SQLSTATE 0A000, `... is NaN, which an Arrow decimal cannot represent`. The error names the table column, also for an array
+element or a composite field, and no file is written. Before #2294 the export
+wrote each of these values as NULL with no message. The same special values
+round-trip through `export_arrow` and `import_arrow`. An unconstrained
+`numeric` is written as text there too, and `import_arrow` reads it back into
+a `numeric` column.
 
 ## Write size limits
 

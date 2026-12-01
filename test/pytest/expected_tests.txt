@@ -389,7 +389,13 @@
 # for a picker that holds the lock; the reservation names the picker's pid and the time; the default
 # directory), and the twin collision arm now runs four pickers rather than two (renamed).
 # All of #2165's ten restated on main 0da8ea00 by the merge of it: 900 + 10 = 910, by collection.
-guard_tests 910
+# guard_tests 895 -> 899 for #2093's four tests in test_docs_style.py (no sql block holds a postgresql.conf
+# line; the how-to's load section names both files and its parallel_copy does not read the CSV; every
+# parallel_copy section names both settings), by collection over NO_CLUSTER: 899 tests collected.
+# guard_tests 897 -> 901 after the merge of main 455e9e38 (#2195's two guards, and #2093's four), by collection
+# over NO_CLUSTER: 901 tests collected.
+# guard_tests restated after the merge of origin/main 343a1c7c: 910 + 4 (#2093) = 914.
+guard_tests 914
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -2832,6 +2838,70 @@ guard_tests 910
 # restated after the merge of origin/main 727a659e (#2283): 6800 + 3 = 6803.
 # restated after the merge of origin/main a6db7f73 (#2290): 6819 + 3 = 6822.
 # restated after the merge of origin/main fcf78e7f (#2292): 6853 + 3 = 6856.
+# cluster_tests 6626 -> 6679 for #2247 in test_statement_self_visibility.py: the self-read shapes and premises
+# (18), a self-join calling a function that reads the table (1), a BEFORE ROW trigger writing its own table (1),
+# guard shapes (10: a nested read, a hash join, a materialized inner scan, an INSERT SELECT, a duplicate key, an
+# AFTER ROW trigger, and parallel premises and scans by the custom scan off and on), and for the review of #2269
+# the probes S1, R2, R3 (two isolation levels), R4 and R5 (6), a STABLE function's parallel index scan (premise
+# and 3) and its parallel sequential scan against serial (premise and 3, at two settings: 8), a parallel index scan without
+# shared_preload_libraries (1), and one registry copy per parallel query (a loop of parallel queries, a
+# rescanned Gather with its premise, and no leak warning: 4), one test per check,
+# by collection of that file (1 on main 503f05f9, 54 here),
+# restated after the merges of origin/main 1a126cdb, 02d7c185, 503f05f9 and 1fa34ea1 (6538 -> 6586 before them;
+# 6639 + 53 = 6692 after #2161; 6647 + 53 = 6700 after main f321a612).
+# cluster_tests 6700 -> 6706 for the third review of #2269 in test_statement_self_visibility.py: the copy's lifetime,
+# a premise that the queries run a Gather, W (a write before each of 2,000 parallel queries), E (2,000 failing
+# parallel queries in EXCEPTION blocks), a premise that the function runs a parallel index-only scan, V (that scan
+# inside the INSERT sees the statement's earlier rows) and A (no crash after failed parallel queries), by collection
+# of that file (54 -> 60).
+# restated after the merge of origin/main 899f788f (#2277): 6657 + 59 = 6716.
+# restated after the merge of origin/main dd3dca87 (#2275): 6662 + 59 = 6721.
+# restated after the merge of origin/main 63036dd3 (#2278): 6663 + 59 = 6722.
+# restated after the merge of origin/main 874b6dfe (#2192, #2268, #2173, #2190, #2176): 6776 + 59 = 6835.
+# restated after the merge of origin/main 343a1c7c (#2287, #2285, #2286): 6780 + 59 = 6839.
+# restated after the merge of origin/main 727a659e (#2283): 6800 + 59 = 6859.
+# restated after the merge of origin/main c82fa09a (#2290, #2293): 6819 + 59 = 6878.
+# cluster_tests 6878 -> 6879 for the fifth review of #2269 in test_statement_self_visibility.py: a cursor opened
+# before a DELETE keeps another transaction's earlier delete (mutant MM2b), by collection of that file (60 -> 61).
+# restated after the merge of origin/main fcf78e7f (#2292): 6853 + 60 = 6913.
+# restated after the merge of origin/main 7b41691d (#2289): 6856 + 60 = 6916.
+# cluster_tests 5580 -> 5596 for #2093's sixteen tests (the documented examples run as written, in
+# test_native_cluster.py, test_parquet_import.py, test_rollup.py and test_parallel_copy.py), by collection
+# over the cluster files (the complement of NO_CLUSTER) after the merge of main 3dd019fe: 5571 tests
+# collected (5539 after the merge of main 6b54a65a); NO_CLUSTER collects guard_tests 899.
+# cluster_tests 5596 -> 5600 for #2093's four tests from the review of #2159 at f89f48e6: in
+# test_parallel_copy.py, every page gives the same four-worker slot figure, four workers fail one slot
+# short of it and load at it; in test_parquet_import.py, the how-to's object-storage read_parquet example
+# runs. By collection over the cluster files (the complement of NO_CLUSTER): 5575 tests collected after the merge
+# of main 3dd019fe (5543 after the merge of main 6b54a65a).
+# cluster_tests 5600 -> 5604 for #2093's four tests from the review of #2159 at bf3d4d82, in
+# test_parallel_copy.py: four workers load at max_parallel_workers = 0 and best-practices.md says so; every
+# page's slot figure is the sum it gives; four workers load at max_prepared_transactions = 4 and are refused
+# with SQLSTATE 55000 at 3. By collection over the cluster files (the complement of NO_CLUSTER): 5604 tests
+# collected after the merge of main 199e4aa7.
+# cluster_tests 5604 -> 5605 after the merge of main 6f79946f (#2082's struct-field test, +1). By collection over
+# the cluster files (the complement of NO_CLUSTER): 5605 tests collected; NO_CLUSTER collects guard_tests 899.
+# cluster_tests 5605 -> 5621 after the merge of main 2e3fea7a (#2087's sixteen test_iceberg_scan.py tests). By
+# collection over the cluster files (the complement of NO_CLUSTER): 5621 tests collected; NO_CLUSTER collects guard_tests 899.
+# cluster_tests 5621 -> 5623 for #2093's two tests from the review of #2159 at 06fd1c10, in
+# test_parallel_copy.py: an auto load uses half of max_parallel_workers and the pages say so; every page
+# that names max_prepared_transactions says at least the worker count. By collection over the cluster
+# files (the complement of NO_CLUSTER): 5623 tests collected after the merge of main 2e3fea7a.
+# cluster_tests 5623 -> 5646 after the merge of main 455e9e38 (#2080's 23 tests in test_parallel_copy.py), by
+# collection over the cluster files (the complement of NO_CLUSTER): 5646 tests collected.
+# cluster_tests 5646 -> 5670 after the merge of main c756ef06 (#2075's 24 tests in test_export_sink.py), by
+# collection over the cluster files (the complement of NO_CLUSTER): 5670 tests collected.
+# cluster_tests restated after the merge of origin/main 343a1c7c: 6780 + 26 (#2093) = 6806, by collection over the cluster files.
+# restated after the merge of origin/main 727a659e (#2283): 6800 + 26 = 6826.
+# restated after the merge of origin/main a6db7f73 (#2290): 6819 + 26 = 6845.
+# restated after the merge of origin/main fcf78e7f (#2292): 6853 + 26 = 6879.
+# restated after the merge of origin/main 3282f02b (#2289, #2269): 6916 + 26 = 6942.
+# cluster_tests 6942 -> 6958 for #2294: 16 tests in test_arrow_export.py on a third module fixture (date,
+# timestamp and timestamptz infinity and -infinity and a numeric(p,s) NaN refused by export_arrow, with an array
+# element, a composite field and an array-of-composites field, the leftover file, the DETAIL and the HINT; and
+# byte-exact round trips of the special values Arrow can hold through import_arrow and pyarrow, with their
+# premise). test_arrow_import.py loses two checks inside one test and no test. By collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
 # cluster_tests 6819 -> 6832 for #2288's thirteen tests in the new test_rewrite_pending_triggers.py: three
 # premises, for each of vacuum, vacuum_sorted, cluster and cluster_hilbert a refusal with 55006 while a deferred
 # trigger event is pending and a success after SET CONSTRAINTS ALL IMMEDIATE (8), a pending deferred foreign key
@@ -2842,4 +2912,5 @@ guard_tests 910
 # recluster_hilbert refuse a pending deferred foreign-key check (2), recluster a pending deferred unique check (1),
 # and compact_rewrite a pending deferred foreign-key check in a group it rewrites (1), by collection.
 # restated after the merge of origin/main 7b41691d (#2289): 6856 + 17 = 6873.
-cluster_tests 6873
+# restated after the merge of origin/main 506e7c40 (#2269, #2159, #2296): 6958 + 17 = 6975.
+cluster_tests 6975
