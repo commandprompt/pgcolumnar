@@ -233,21 +233,25 @@ check that could refuse such a move. See
   in its group. Heap is still faster for a single-row fetch. Bloom filters make an
   equality scan faster, because they skip row groups. They do not help a fetch by
   item pointer.
-- **The cost of a fetch does increase with the width of the table.** There are two
-  causes and both are easy to meet. An index fetch decodes the columns from the
-  first one up to the highest-numbered column that the query reads. It does not
-  decode only the columns that it reads. A query that reads one late column
-  therefore decodes every column before it. The second cause is the size limit on
-  the decoded columns that the statement keeps. The columns that do not fit are
-  decoded again on each fetch. A table of many wide text columns meets both
-  conditions. One measurement shows the effect. On a table of ten text columns,
-  with the same rows and the same plan, a query on the first column took 975 ms.
-  A query on the tenth column took 194,798 ms.
+- **The cost of a fetch can still grow with the width of the table.** A fetch
+  decodes only the columns its scan reads (#2057). These are
+  the output columns, the filter columns, and the columns of the index
+  condition, which a lossy index checks again. Before #2057, a fetch decoded
+  every column from the first one up to the last one that the query read. One
+  test used a table of an int key and 40 text columns. There, 300 fetches of
+  the last column took about 3 s. They now take about 4 ms. Two cases still
+  decode every column up to the last one read. The first is a whole-row
+  reference, such as `SELECT t FROM t` or `row_to_json(t)`. The second is
+  `pgcolumnar.enable_column_projection = off`.
 
-  The planner accounts for this. It charges the decode by the width of the columns
-  it must decode, not by their number. A wide table therefore moves to a full scan
-  at a lower row count than a narrow one. That is the order the measured times
-  follow.
+  A second cause remains. The statement keeps decoded columns only up to a size
+  limit. The columns that do not fit are decoded again on each fetch. So a fetch
+  of many wide text columns still slows down as the columns get wider.
+
+  The planner charges the decode by the width of the columns, not by their
+  number. But it still charges for every column up to the last one read, as
+  before #2057. So it overprices an index fetch of a late column. A wide table
+  can then move to a full scan sooner than it needs to.
 - A bulk `UPDATE` or `DELETE` through an index no longer costs the number of rows
   multiplied by the row group size. It still costs several times more than heap.
   The reason is that each changed row is marked and written again, and not

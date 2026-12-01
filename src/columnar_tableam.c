@@ -429,6 +429,18 @@ typedef struct PgColumnarSlot
 	 * InvalidTransactionId otherwise.
 	 */
 	TransactionId xmin;
+
+	/*
+	 * #2057: the 0-based columns the index scan owning this slot can read, set
+	 * once at executor start by pgcolumnar_narrow_index_scan. `narrowed` false
+	 * means not known, and a fetch then decodes the whole prefix it is asked
+	 * for. These describe the slot, not the row in it, so clearing the slot
+	 * leaves them alone. `sparse` is per row: the last decode left out columns
+	 * inside its prefix, so tts_nvalid alone no longer says the row is whole.
+	 */
+	bool		narrowed;
+	Bitmapset  *wanted;
+	bool		sparse;
 } PgColumnarSlot;
 
 /*
@@ -443,17 +455,26 @@ StaticAssertDecl(offsetof(PgColumnarSlot, deferred) >= sizeof(VirtualTupleTableS
  * pgcolumnar_slot_decode_upto
  *		Materialise attributes 0 .. natts-1 of a deferred slot.
  *
- *		Decodes a prefix because that is what slot_getsomeattrs asks for, and the
- *		executor asks for the largest attribute number it needs. A query reading
- *		column 2 of 41 decodes two columns, not forty-one.
+ *		slot_getsomeattrs asks for a prefix, the largest attribute number the
+ *		caller needs, so a query reading column 2 of 41 decodes two columns,
+ *		not forty-one.
+ *
+ *		A prefix is still too much for a late column: reading column 41 of 41
+ *		decoded all 41 (#2057). When the slot knows every column its index scan
+ *		can read (narrowed), only those are decoded within the prefix. The rest
+ *		read as null, and that is safe only because nothing else reads this
+ *		slot: pgcolumnar_narrow_index_scan says why. `all` decodes the whole
+ *		prefix whatever the slot knows, for callers that take the row whole.
  */
 static void
-pgcolumnar_slot_decode_upto(TupleTableSlot *slot, int natts)
+pgcolumnar_slot_decode_upto(TupleTableSlot *slot, int natts, bool all)
 {
 	PgColumnarSlot *cslot = (PgColumnarSlot *) slot;
 	Bitmapset  *needed = NULL;
 	MemoryContext scratch;
 	MemoryContext oldContext;
+	bool		narrow = cslot->narrowed && !all;
+	int			ndecode = 0;
 	int			i;
 
 	Assert(cslot->deferred);
@@ -471,8 +492,22 @@ pgcolumnar_slot_decode_upto(TupleTableSlot *slot, int natts)
 									ALLOCSET_SMALL_SIZES);
 	oldContext = MemoryContextSwitchTo(scratch);
 	for (i = 0; i < natts; i++)
+	{
+		if (narrow && !bms_is_member(i, cslot->wanted))
+			continue;
 		needed = bms_add_member(needed, i);
+		ndecode++;
+	}
 	MemoryContextSwitchTo(oldContext);
+
+	/*
+	 * The deterministic measure of #2057: how many columns this fetch decodes
+	 * out of the prefix it was asked for. One line per decode, so it is
+	 * guarded, and costs one test when DEBUG2 is not wanted.
+	 */
+	if (message_level_is_interesting(DEBUG2))
+		elog(DEBUG2, "pgcolumnar: deferred fetch decodes %d of %d columns",
+			 ndecode, natts);
 
 	/*
 	 * Visibility was settled when the slot was filled, so this cannot fail for a
@@ -497,6 +532,7 @@ pgcolumnar_slot_decode_upto(TupleTableSlot *slot, int natts)
 	 * assume the earlier ones are still there -- which they are, so it does not.
 	 */
 	slot->tts_nvalid = natts;
+	cslot->sparse = (ndecode < natts);
 }
 
 static void
@@ -514,7 +550,7 @@ pgcolumnar_slot_getsomeattrs(TupleTableSlot *slot, int natts)
 		elog(ERROR, "getsomeattrs on a columnar slot that was filled eagerly");
 	}
 
-	pgcolumnar_slot_decode_upto(slot, natts);
+	pgcolumnar_slot_decode_upto(slot, natts, false);
 }
 
 /*
@@ -538,8 +574,10 @@ pgcolumnar_slot_force_full(TupleTableSlot *slot)
 		return;
 
 	cslot = (PgColumnarSlot *) slot;
-	if (cslot->deferred && slot->tts_nvalid < slot->tts_tupleDescriptor->natts)
-		pgcolumnar_slot_decode_upto(slot, slot->tts_tupleDescriptor->natts);
+	/* a row decoded for its index scan's columns only is not whole (#2057) */
+	if (cslot->deferred &&
+		(cslot->sparse || slot->tts_nvalid < slot->tts_tupleDescriptor->natts))
+		pgcolumnar_slot_decode_upto(slot, slot->tts_tupleDescriptor->natts, true);
 }
 
 /*
@@ -558,6 +596,9 @@ pgcolumnar_slot_init(TupleTableSlot *slot)
 	cslot->snapshot = NULL;
 	cslot->rowNumber = 0;
 	cslot->xmin = InvalidTransactionId;
+	cslot->narrowed = false;
+	cslot->wanted = NULL;
+	cslot->sparse = false;
 }
 
 static void
@@ -571,6 +612,7 @@ pgcolumnar_slot_clear(TupleTableSlot *slot)
 	cslot->snapshot = NULL;
 	cslot->rowNumber = 0;
 	cslot->xmin = InvalidTransactionId;
+	cslot->sparse = false;		/* narrowed and wanted describe the slot: kept */
 	TTSOpsVirtual.clear(slot);
 }
 
@@ -3062,6 +3104,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 * live here and fall with the transaction's memory.
 			 */
 			PgColumnarGroupMemoReset(false);
+			PgColumnarSelfMemoReset(false);
 			break;
 		case XACT_EVENT_COMMIT:
 		case XACT_EVENT_ABORT:
@@ -3079,6 +3122,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 * transaction's memory teardown right after.
 			 */
 			PgColumnarGroupMemoReset(false);
+			PgColumnarSelfMemoReset(false);
 			break;
 		default:
 			break;
@@ -3109,6 +3153,13 @@ pgcolumnar_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			 * re-judged xmin every time; the reset restores that. (#709)
 			 */
 			PgColumnarGroupMemoReset(true);
+
+			/*
+			 * The aborted subtransaction's catalog rows stop being visible to
+			 * SnapshotSelf with no write, so the SnapshotSelf memo is stale
+			 * (#2168).
+			 */
+			PgColumnarSelfMemoInvalidate();
 			break;
 		case SUBXACT_EVENT_COMMIT_SUB:
 			PgColumnarWriteStatePromoteSubXact(mySubid, parentSubid);
@@ -3118,6 +3169,96 @@ pgcolumnar_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 		default:
 			break;
 	}
+}
+
+/* -------------------------------------------------------------------------
+ * index fetch: tell each index scan's slot which columns it reads (#2057)
+ * ------------------------------------------------------------------------- */
+
+/*
+ * pgcolumnar_narrow_index_scan
+ *		Record in the scan slot of one index scan on a columnar table the
+ *		columns that scan can read, so a fetch decodes those and not every
+ *		column before the last of them.
+ *
+ *		Skipping a column is only safe if nothing reads it, and a column left
+ *		out reads as null rather than raising, so this must be complete. It is
+ *		complete by construction, from three facts:
+ *
+ *		- With a projection, the scan slot never leaves the node. ExecScan
+ *		  hands its parent the projection's result slot, so every reader of the
+ *		  scan slot is one of the node's own expressions. Without a projection
+ *		  the parent reads the scan slot itself, by position, and nothing here
+ *		  can see what it reads: those scans are left alone.
+ *		- The node evaluates against the scan slot exactly four expressions:
+ *		  its target list (the projection), its filter, the original index
+ *		  conditions (a lossy index's recheck) and the original ORDER BY
+ *		  operators (a reordering scan). Their Vars are the set.
+ *		- A whole-row Var reads every column through slot_getallattrs, which
+ *		  arrives here as a prefix like any other: such a scan is left alone.
+ *
+ *		Everything that takes the row whole -- materialise, copy, form a tuple,
+ *		the reorder queue -- goes through pgcolumnar_slot_force_full, which
+ *		decodes every column whatever is recorded here.
+ *
+ *		A plan tree this never sees is unchanged: an EvalPlanQual recheck tree
+ *		is built without ExecutorStart, and its slots keep decoding prefixes.
+ */
+static void
+pgcolumnar_narrow_index_scan(IndexScanState *node)
+{
+	IndexScan  *plan = (IndexScan *) node->ss.ps.plan;
+	TupleTableSlot *slot = node->ss.ss_ScanTupleSlot;
+	Index		scanrelid = plan->scan.scanrelid;
+	PgColumnarSlot *cslot;
+	Bitmapset  *attrs = NULL;
+	Bitmapset  *wanted = NULL;
+	MemoryContext oldContext;
+	int			x = -1;
+
+	if (slot == NULL || slot->tts_ops != &PgColumnarSlotOps)
+		return;
+	if (node->ss.ps.ps_ProjInfo == NULL)
+		return;
+
+	oldContext = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+	pull_varattnos((Node *) plan->scan.plan.targetlist, scanrelid, &attrs);
+	pull_varattnos((Node *) plan->scan.plan.qual, scanrelid, &attrs);
+	pull_varattnos((Node *) plan->indexqualorig, scanrelid, &attrs);
+	pull_varattnos((Node *) plan->indexorderbyorig, scanrelid, &attrs);
+
+	while ((x = bms_next_member(attrs, x)) >= 0)
+	{
+		AttrNumber	att = x + FirstLowInvalidHeapAttributeNumber;
+
+		if (att == InvalidAttrNumber)
+		{
+			/* a whole-row reference: decode prefixes, as before */
+			bms_free(wanted);
+			bms_free(attrs);
+			MemoryContextSwitchTo(oldContext);
+			return;
+		}
+		/* system columns come from the slot's header, not from a decode */
+		if (att > 0)
+			wanted = bms_add_member(wanted, att - 1);
+	}
+	bms_free(attrs);
+	MemoryContextSwitchTo(oldContext);
+
+	cslot = (PgColumnarSlot *) slot;
+	cslot->wanted = wanted;		/* may be empty: then nothing is read */
+	cslot->narrowed = true;
+}
+
+static bool
+pgcolumnar_narrow_index_scans(PlanState *ps, void *context)
+{
+	if (ps == NULL)
+		return false;
+	if (IsA(ps, IndexScanState))
+		pgcolumnar_narrow_index_scan((IndexScanState *) ps);
+	return planstate_tree_walker(ps, pgcolumnar_narrow_index_scans, context);
 }
 
 /* -------------------------------------------------------------------------
@@ -3181,6 +3322,14 @@ pgcolumnar_executor_start(QueryDesc *queryDesc, int eflags)
 		prev_executor_start_hook(queryDesc, eflags);
 	else
 		standard_ExecutorStart(queryDesc, eflags);
+
+	/*
+	 * #2057: once the plan state exists. The walker reaches subplans and init
+	 * plans through the nodes that own them. A scan it does not reach is left
+	 * as it was, decoding prefixes, which is slower and never wrong.
+	 */
+	if (pgcolumnar_enable_column_projection && queryDesc->planstate != NULL)
+		pgcolumnar_narrow_index_scans(queryDesc->planstate, NULL);
 }
 
 /* -------------------------------------------------------------------------

@@ -699,12 +699,48 @@ true until the next version shipped.
   using #2247's registry of writer command ids; a group the registry affects is
   read rather than answered from its row count and zone maps. #2064's writable
   CTE, whose outer query read the table in a scalar subquery, saw the CTE's
-  DELETE (750 rows of 1000) and now answers as heap does. The outer query reading
-  the table in its FROM clause, and a nested loop rescanning a table the same
-  statement writes, already answered as heap does. The limitation is
+  DELETE (750 rows of 1000) and now answers as heap does. So does a STABLE
+  function's query through a projection scan inside a write of more than one
+  stripe, whose flushed groups the projection's base liveness cache now hides.
+  A group a later command wrote whole is skipped unread: before that, a writing
+  statement whose function scans the table read every small group it had
+  flushed on every call, and an UPDATE of 4000 rows calling such a function took
+  101 s; it takes 29 s (main took 52 s, giving 4000 different answers). The outer
+  query reading the table in its FROM clause, and a nested loop rescanning a
+  table the same statement writes, already answered as heap does. The limitation is
   removed from docs/limitations.md. `test/scan_self_visibility.sh` and
   `test_scan_self_visibility.py`.
 
+- Foreign-key checks on a pgcolumnar referencing table no longer read the whole
+  row-group catalog for every row (#2168). Since #2131, `RI_FKey_check` gets a real
+  answer from the table under SnapshotSelf. That path was not memoized, so each
+  checked row read every row group of the table and the row's delete marks. A
+  20000-row INSERT into a child of 2002 row groups took 9.4 s, against 5.1 s
+  before #2131; it now takes 4.3 s. The SnapshotSelf answer is memoized until this
+  backend writes a row group or a delete mark, or a subtransaction aborts.
+  `test/fk_self_liveness.sh` and `test_fk_self_liveness.py`.
+- An index fetch decodes only the columns its index scan reads (#2057). It
+  decoded every column from the first up to the highest-numbered one the query
+  read, because the executor asks a slot for a prefix of its columns. On a table
+  of an int key and 40 text columns, 300 nested-loop fetches reading `c40` took
+  about 3 s against 2 ms for `c1`; they now take about 4 ms. The planner gives
+  the scans of an indexed columnar table an exact target list, and at executor
+  start each index scan that projects records in its slot the columns of its
+  target list, filter, original index conditions and original `ORDER BY`
+  operators. A whole-row reference, or a scan that does not project, decodes
+  the prefix as before, and so does anything that takes the row whole.
+  `pgcolumnar.enable_column_projection = off` turns both halves off. The design
+  follows the first of the two patches the reporter, @segasai, proposed on
+  their fork (the tableoid mark and the executor-start walk). Unlike that
+  patch, it records a set only for a scan whose slot no other node reads, it
+  does not depend on the custom scan being enabled, and it leaves heap tables
+  and unindexed columnar tables alone. The planner's index-fetch cost still
+  assumes the prefix.
+  docs/limitations.md. `test/index_fetch_needed_columns.sh` and
+  `test_index_fetch_needed_columns.py`. `test_native_fetch_bigcap.py` now takes
+  its measured run on a new session, as `native_fetch_bigcap.sh` does: once a
+  narrow fetch stopped decoding the wide group, the twin's ratio was 159/51
+  against the shell's 438/330 over the same fetches.
 - `pgcolumnar.export_arrow` now refuses a value that Arrow cannot represent,
   instead of writing it as NULL (#2294), as `export_parquet` does since #2078.
   These are `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`

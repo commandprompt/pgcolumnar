@@ -417,7 +417,9 @@ behaviour, the source of that number is named.
 - [369. test_am_oid_reinstall.py: a columnar table made after the extension is reinstalled is recognised as columnar](#369-test_am_oid_reinstallpy-a-columnar-table-made-after-the-extension-is-reinstalled-is-recognised-as-columnar)
 - [370. test_vacuum_unique_recheck.py: the whole-table rewrites check unique indexes when they rebuild them](#370-test_vacuum_unique_recheckpy-the-whole-table-rewrites-check-unique-indexes-when-they-rebuild-them)
 - [371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events](#371-test_rewrite_pending_triggerspy-a-whole-table-rewrite-refuses-a-table-with-pending-trigger-events)
-- [372. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes](#372-test_scan_self_visibilitypy-a-sequential-scan-does-not-see-its-own-or-a-later-commands-writes)
+- [372. test_index_fetch_needed_columns.py: an index fetch decodes the columns its scan reads](#372-test_index_fetch_needed_columnspy-an-index-fetch-decodes-the-columns-its-scan-reads)
+- [373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized](#373-test_fk_self_livenesspy-a-foreign-key-checks-snapshotself-liveness-answer-is-memoized)
+- [374. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes](#374-test_scan_self_visibilitypy-a-sequential-scan-does-not-see-its-own-or-a-later-commands-writes)
 
 ## 1. How to read a test in here
 
@@ -15946,10 +15948,104 @@ The fixture is 1000 rows with a `DEFERRABLE INITIALLY DEFERRED` constraint trigg
 | `test_recluster_refuses_a_pending_unique_check` | with a deferred unique constraint's check pending for a duplicate, `recluster` refuses with 55006 and the key stays unique. Without the check COMMIT stores the duplicate |
 | `test_compact_rewrite_refuses_a_pending_foreign_key_check` | premise: `compact_rewrite` moves a row of a group it rewrites (500 rows inserted, 490 deleted, fraction 0.1); with a pending deferred foreign-key check for an orphan in that group, it refuses with 55006 and no orphan is stored |
 
-## 372. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes
-The twin of `test/scan_self_visibility.sh`, with the same 34 check names (#2267, #2247 part B). A cursor's scan runs under the snapshot taken at DECLARE, and a query inside a writing statement runs under that statement's snapshot, so neither may see rows or delete marks a command at or after its snapshot's command id wrote. The sequential paths -- the table AM scan, the custom scan and the vector aggregate -- read every flushed row and mark. They now correct each group's delete mask from #2247's registry (`PgColumnarCidAdjustGroupMask`), and the vector aggregate reads a registry-affected group instead of answering from its row count and zone maps (`PgColumnarCidGroupAffected`). Every answer is compared with the same statements on a heap copy. `same` refuses two identical errors, so a statement failing on both tables compares nothing.
+## 372. test_index_fetch_needed_columns.py: an index fetch decodes the columns its scan reads
 
-Removal proof, in both harnesses on PG 17, the same counts in each: main's `src` reddens 20; without the reader's correction 20; without the vector aggregate's rerouting 4 (the custom scan's INSERT and UPDATE cursors and CTE arms); with marks not cleared 18; with rows not hidden 10.
+The twin of `test/index_fetch_needed_columns.sh`, with the same 46 check names (#2057). An index fetch decoded every column from the first up to the highest-numbered one the query read, because the executor asks a slot for a prefix. The fix gives an indexed columnar table's scans an exact target list and records in each projecting index scan's slot the columns it reads; a fetch decodes only those.
+
+A column left out reads as null and nothing raises, so most tests read columns of every type and position back through each way an index scan is reached and compare with a heap copy by md5. The deterministic measure is the DEBUG2 line each deferred decode logs, `decodes N of M columns`, collected from the connection's notices. Removal proof, in both harnesses on PG 17 and PG 18: on main 9 checks are red (the decode counts, which do not exist there, the target list and the reorder copy); with the counter and without the fix, 5 (`41 of 41` where `2 of 41` is wanted, and the 41-column target list); the needed set minus one column reddens 17 to 22 checks that compare with heap; ignoring whole-row references reddens the 3 whole-row reads and the whole-row decode count; dropping the filter's or the original index condition's Vars reddens the filter and hash-recheck reads.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_needed_cols_fixture` | premise: `nf` (pgcolumnar) and `nfh` (heap) each hold 5000 rows of 40 live columns of 21 types and 16 text pads, with one dropped column and one added with a default after 4000 rows; `k` holds 136 keys |
+| `test_needed_cols_nested_loop_plan` | premise: the per-column join is a Nested Loop over `Index Scan using nf_id` |
+| `test_needed_cols_each_column` | each of the 40 columns, read alone with the key through the nested loop, hashes as on heap. On main as well; the fix must keep it |
+| `test_needed_cols_all_columns` | all 40 columns read together by name (a ROW of Vars, not a whole-row Var) hash as on heap |
+| `test_needed_cols_distant_columns` | three sets of distant columns read together hash as on heap |
+| `test_needed_cols_in_list` | a point lookup by `id IN (...)` returning late columns hashes as on heap |
+| `test_needed_cols_filter_plan` | premise: the late-column filter runs on `Index Scan using nf_id` with `Filter: (nf.p16 ...)` |
+| `test_needed_cols_filter` | a filter on `p16`, which the scan does not return, selects the rows heap selects |
+| `test_needed_cols_order_by` | an `ORDER BY id LIMIT 300` through the index returning late columns hashes as on heap |
+| `test_needed_cols_backward` | the same with `ORDER BY id DESC`, a backward index scan |
+| `test_needed_cols_whole_row` | `string_agg(nf::text ...)`, a whole-row Var, hashes as on heap |
+| `test_needed_cols_row_to_json` | `row_to_json(nf)` of each fetched row hashes as on heap |
+| `test_needed_cols_row_is_not_null` | `WHERE nf IS NOT NULL`, a whole-row test in the filter only, counts the rows heap counts (a positive number) |
+| `test_needed_cols_correlated_subquery` | `(SELECT nf.last)` in the target list hashes as on heap |
+| `test_needed_cols_merge_plan` | premise: with only merge joins allowed, the join is a Merge Join over `Index Scan using nf_id` |
+| `test_needed_cols_merge_join` | the merge join, with every key twice on the outer side so restore is reached, hashes as on heap |
+| `test_needed_cols_hash_plan` | premise: the lookup on `t` uses the hash index `nf_t_h` |
+| `test_needed_cols_hash_recheck` | the hash index lookup, which rechecks `t` on every row while returning `id` and `i4`, hashes as on heap |
+| `test_needed_cols_parallel_plan` | premise: the range query runs as a `Parallel Index Scan using nf_id` |
+| `test_needed_cols_parallel` | the parallel index scan's order-free sum of row hashes matches heap's |
+| `test_needed_cols_partitions` | a nested loop into a partitioned columnar table's index scans returns the last column as on the heap partitioned table |
+| `test_needed_cols_same_transaction` | rows inserted earlier in the same transaction read back through the index as on heap |
+| `test_needed_cols_reported_plan` | premise: the reported shape (an int key and 40 text columns, 30 keys) is a Nested Loop over `Index Scan using w_id` |
+| `test_needed_cols_last_column_decodes_two` | each of the 30 fetches reading `c40` logs `decodes 2 of 41 columns`. Without the fix: `41 of 41`; on main there is no such line |
+| `test_needed_cols_two_late_columns_decode_three` | reading `c20 || c40` logs `3 of 41` per fetch |
+| `test_needed_cols_filter_on_last_column_decodes_three` | returning `c1` with a filter on `c40` logs `3 of 41` per fetch |
+| `test_needed_cols_first_column_control` | control: reading `c1` logs `2 of 2`, as without the fix |
+| `test_needed_cols_whole_row_decodes_all` | a whole-row reference logs `1 of 1` then `41 of 41` per fetch: the scan is left alone |
+| `test_needed_cols_guc_off_decodes_prefix` | with `pgcolumnar.enable_column_projection = off`, reading `c40` logs `41 of 41` |
+| `test_needed_cols_cached_plan_guc_off` | a generic plan cached with the GUC on logs `2 of 41` per fetch, and after `SET pgcolumnar.enable_column_projection = off` the same plan logs `41 of 41`: the executor half obeys the setting at run time |
+| `test_needed_cols_index_scan_output` | EXPLAIN VERBOSE: the index scan under the nested loop outputs `w.c40, w.id`. On main it outputs all 41 columns |
+| `test_needed_cols_heap_keeps_physical_tlist` | EXPLAIN VERBOSE: a heap table's index scan still outputs all 41 columns |
+| `test_needed_cols_unindexed_keeps_physical_tlist` | EXPLAIN VERBOSE: the outer seq scan of a columnar table with no index still outputs all 41 columns |
+| `test_needed_cols_guc_off_keeps_physical_tlist` | EXPLAIN VERBOSE: with the GUC off, the index scan outputs all 41 columns |
+| `test_needed_cols_gist_plan` | premise: the nearest-circle query is `Index Scan using g_c` with `Order By: (g.c <-> ...)` |
+| `test_needed_cols_distinct_distances` | premise: the 21 smallest distances are distinct, so the top 20 are defined |
+| `test_needed_cols_gist_reorder` | the reordering GiST scan returns the rows heap returns, in its order |
+| `test_needed_cols_reorder_copy_decoded_whole` | a row the reorder queue copies logs `4 of 4`: the copy is decoded whole even though the scan's last decode was partial |
+| `test_needed_cols_update_returning` | an UPDATE through the index returns, by RETURNING every column, the rows heap returns |
+| `test_needed_cols_delete_returning` | a DELETE through the index returns, by RETURNING, the rows heap returns |
+| `test_needed_cols_update_set_reads_late_columns` | an UPDATE whose SET reads `last` and `added` leaves the rows heap leaves |
+| `test_needed_cols_triggers` | AFTER UPDATE and AFTER DELETE row triggers log `OLD::text`, `NEW::text` and `OLD.last`/`NEW.last` as heap's do |
+| `test_needed_cols_for_update_refused` | premise: `SELECT ... FOR UPDATE` through the index is refused with 0A000, so no EvalPlanQual tree is built |
+| `test_needed_cols_concurrent_update` | a second UPDATE of a row another session changed waits for it (a lock wait seen in pg_stat_activity), then fails with 40001 under a 20 s lock_timeout |
+| `test_needed_cols_winner_row` | after it, every column of rows 55 to 65 hashes as on heap with only the winner's update applied |
+| `test_needed_cols_no_crash` | no `terminated by signal` in the server log during the module |
+
+## 373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized
+
+The twin of `test/fk_self_liveness.sh`, with the same 22 check names (#2168). Since #2131, `RI_FKey_check` asks a pgcolumnar referencing table whether each checked row is live under SnapshotSelf. That path was not memoized, so every check read the table's whole row-group list and the row's delete_vector rows. The SnapshotSelf memo keeps the list and the last group's delete marks until this backend writes `row_group` or `delete_vector`, or a subtransaction aborts.
+
+The cost is read as `pg_stat_get_xact_numscans` on `row_group_pkey` and `delete_vector_pkey` around a 2000-row FK-checked INSERT into a child of 40 row groups, in one transaction. The AFTER trigger's own re-fetch under SnapshotAny costs one `row_group` read per row and is not memoized, so the bound is rows + 20 for `row_group` and 20 for `delete_vector`. On main the readings are 4000 and 2000.
+
+Removal proof, in both harnesses on PG 17 and 18: on main the two cost checks are red. Without the invalidation on a `row_group` write, the immediate-orphan and flushed-orphan checks are red. Without it on a `delete_vector` write, the deleted-row check is red. With the memo's marks kept whatever the group, the second-group check is red. With a memo slot matched whatever the storage, the per-storage check is red. With the memo also serving the unique check's dirty snapshot, the unique-check check is red. Keyed by command id, or dropped at executor end, the two cost checks are red. Without the invalidation in `open_columnar_table`, or with no invalidation at all, the deferrable-unique recheck commits a duplicate key and its check is red; on main's source, which has no memo, it is green.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_xact_reports_a_clean_transaction` | premise: the reader reads `ok` for a clean transaction |
+| `test_xact_reports_an_errors_sqlstate` | premise: the reader reads 22012 and "division by zero" for `SELECT 1/0` |
+| `test_the_measured_child_has_40_groups` | premise: the measured child holds 40 flushed row groups |
+| `test_the_measured_insert_committed` | premise: the measured INSERT committed its 2000 rows (42000 in all) |
+| `test_row_group_was_read_through_its_index` | premise: `row_group_pkey` scans rose in the window, and `row_group` was never heap-scanned |
+| `test_fk_checks_add_no_row_group_read_per_row` | `row_group_pkey` scans rose by at most rows + 20. On main by 4000 |
+| `test_fk_checks_read_delete_vector_per_group` | `delete_vector_pkey` scans rose by at most 20. On main by 2000 |
+| `test_an_immediate_fk_refuses_an_orphan` | control: an orphan at row 1500 of a multi-group INSERT is refused with 23503, and nothing is added |
+| `test_an_immediate_fk_sees_a_parent_of_the_same_transaction` | control: a parent inserted earlier in the transaction satisfies 1500 child rows across flushes |
+| `test_an_immediate_fk_sees_a_parent_of_the_same_statement` | control: a parent inserted by a writable CTE of the same statement satisfies 1500 child rows |
+| `test_a_deferred_fk_refuses_an_orphan` | control: a deferred FK refuses an orphan at COMMIT with 23503 |
+| `test_a_deferred_fk_accepts_a_parent_inserted_later` | control: a deferred FK accepts an orphan whose parent is inserted later in the transaction |
+| `test_a_group_flushed_after_the_memo_is_seen` | `SET CONSTRAINTS ... IMMEDIATE` fills the memo, then a group with an orphan is flushed: COMMIT refuses it with 23503 |
+| `test_a_delete_mark_flushed_after_the_memo_is_seen` | the memo is filled with the group's marks, then the orphan is deleted: COMMIT skips it and succeeds |
+| `test_the_marks_follow_the_group` | a deleted orphan in the second of two groups is skipped at COMMIT |
+| `test_two_children_number_their_rows_alike` | premise: the first rows of two children have the same ctid |
+| `test_each_child_has_its_own_memo` | one child's deleted orphan is skipped at COMMIT while another child's memo is current |
+| `test_the_unique_recheck_insert_spans_four_groups` | premise: the 3500-row INSERT into `u5` (1000-row groups) leaves 4 row groups, read in a transaction that is rolled back |
+| `test_the_unique_recheck_sees_the_last_group` | `u5` has a deferrable `UNIQUE ... INITIALLY IMMEDIATE` and an FK. The FK checks fill the memo, then the recheck of the duplicate in row 3500 (`unique_key_recheck` and `_bt_check_unique` ask under SnapshotSelf) must find its row live: 23505, and nothing is added |
+| `test_a_self_referencing_fk_is_refused` | control: a self-referencing foreign key on a pgcolumnar table is refused with 0A000 |
+| `test_the_unique_check_sees_another_sessions_group` | a unique check that probed once in the statement still finds the group another session flushed afterwards, waits for it to commit, and refuses the duplicate with 23505 |
+| `test_no_backend_was_terminated` | no backend was terminated by a signal |
+
+## 374. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes
+The twin of `test/scan_self_visibility.sh`, with the same 41 check names (#2267, #2247 part B). A cursor's scan runs under the snapshot taken at DECLARE, and a query inside a writing statement runs under that statement's snapshot, so neither may see rows or delete marks a command at or after its snapshot's command id wrote. The sequential paths -- the table AM scan, the custom scan and the vector aggregate -- read every flushed row and mark. They now correct each group's delete mask from #2247's registry (`PgColumnarCidAdjustGroupMask`), and the vector aggregate reads a registry-affected group instead of answering from its row count and zone maps (`PgColumnarCidGroupAffected`). Every answer is compared with the same statements on a heap copy. `same` refuses two identical errors, so a statement failing on both tables compares nothing.
+
+A group that one hidden run covers whole is skipped unread (`PgColumnarCidGroupHidden`), by the reader, the vector aggregate and the projection scan's base liveness cache, which also gets the mask correction (OffgridwithJD, review of #2309: a write of more than one stripe flushes groups mid-statement, and reading every one of them on every function call made the statement quadratic).
+
+Removal proof, in both harnesses on PG 17, the same counts in each: main's `src` reddens 26; without the reader's correction 20; without the vector aggregate's rerouting 2; with marks not cleared 19; with rows not hidden 2 (the group holding two commands' rows); without the liveness cache's correction 1; with the whole-group skip ignoring visibility 4.
 
 ### Every test
 
@@ -15960,6 +16056,13 @@ Removal proof, in both harnesses on PG 17, the same counts in each: main's `src`
 | `test_scan_cursor_before_an_insert_does_not_read_them[on]` | a cursor declared before an INSERT of 2500 rows does not count them. On main 5500 (custom scan on) |
 | `test_scan_cursor_before_an_update_reads_old_versions[on]` | a cursor declared before an UPDATE reads the old values only. On main the new versions' sum (custom scan on) |
 | `test_scan_row_cursor_before_a_delete_returns_deleted_rows[on]` | a cursor of rows, fetched one by one after a DELETE, returns heap's rows by md5 (custom scan on) |
+| `test_scan_cursor_between_two_inserts[on]` | a cursor declared after one INSERT and before another reads the first and not the second, as heap (custom scan on). Red when the whole-group skip ignores visibility |
+| `test_scan_cursor_between_two_inserts[off]` | the same, custom scan off |
+| `test_scan_cursor_reads_a_group_of_two_commands[on]` | the same, with a VOLATILE function that also inserts, so one group holds rows of a command the cursor sees and of one it does not (custom scan on) |
+| `test_scan_cursor_reads_a_group_of_two_commands[off]` | the same, custom scan off. Red without the mask's per-row hiding |
+| `test_scan_projection_long_write_premise_plans_the_projection` | premise: the function's range query plans `Columnar Projection: p` |
+| `test_scan_projection_function_inside_a_long_delete` | a STABLE function's query through the projection, inside a DELETE of 2500 rows (two and a half stripes), answers once, as heap. On main 506 distinct answers |
+| `test_scan_projection_function_inside_a_long_insert` | the same inside an INSERT of 2500 rows |
 | `test_scan_cursor_before_a_rolled_back_delete_reads_every_row[on]` | control: a DELETE rolled back to a savepoint changes nothing the cursor reads (custom scan on) |
 | `test_scan_cursor_premise_plans_the_scan_node[off]` | premise: with the custom scan off, the cursor's row query plans a Seq Scan |
 | `test_scan_cursor_before_a_delete_reads_rows_as_at_declare[off]` | a cursor declared before a DELETE of 100 rows returns the count and sum heap does (3000). On main 2900 (custom scan off) |
