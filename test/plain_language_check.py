@@ -56,8 +56,10 @@ works when someone uses it. The standard's own test for "usable" is that a
 reader acts on the document successfully, which no checker can perform. A green
 run here means the measurable subset holds, not that the documentation is plain.
 
-Code blocks, tables, headings and link targets are excluded from the sentence
-measurement, because none of them is prose. A list item counts as its own
+Code blocks, tables, headings, link targets and HTML comments are excluded from
+the sentence measurement, because none of them is prose. An HTML comment is not
+on the published page; the ones in docs/ hold notes to writers and the SQL that
+test/docs_sql_blocks.sh runs before an example (#2093). A list item counts as its own
 sentence: joining the items of a list reports a long sentence that nobody wrote.
 
 Usage:  test/plain_language_check.py FILE [FILE ...]
@@ -74,6 +76,7 @@ IDIOM = ["fall back", "falls back", "fell back", "point the", "reach for",
 
 def sentences(text):
     text = re.sub(r'```.*?```', '', text, flags=re.S)      # code blocks
+    text = re.sub(r'<!--.*?-->', '', text, flags=re.S)     # HTML comments
     text = re.sub(r'^\s*\|.*$', '', text, flags=re.M)      # tables
     text = re.sub(r'`[^`]*`', 'X', text)                   # inline code
     text = re.sub(r'\[([^\]]*)\]\([^)]*\)', r'\1', text)   # links

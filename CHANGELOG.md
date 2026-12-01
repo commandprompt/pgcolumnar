@@ -701,6 +701,52 @@ true until the next version shipped.
   table's next row number forward so the #2073 tests can start near the end.
   docs/limitations.md. `test/row_number_giveback.sh` and
   `test_row_number_giveback.py`; the #2073 arms of `native_writer` use the hook.
+- Every SQL example in docs/how-to.md, docs/user-guide.md and
+  docs/sql-reference.md now runs as written on a fresh database, or says what
+  it needs (#2093). A new suite, `test/docs_sql_blocks.sh`, and its twin
+  `test_docs_sql_blocks.py` run every `sql` block of the three pages in page
+  order, each page in its own database. On main, 77 of the 109 blocks failed.
+  A block that needs something a fresh database lacks (an object store, an
+  Iceberg table or REST catalog, hll, pg_partman, a role named `analyst`, an
+  Arrow IPC file) carries `<!-- doc-run: needs: ... -->` above its fence and
+  is not run. The `pgcolumnar.analyze` examples carry `needs: PostgreSQL 18 or
+  later`, and run on 18 and later. A block that reads a table or file the page never makes, such as
+  the how-to's `readings`, `fact` and `h` or a `/data/` file, carries a
+  `<!-- doc-run: fixture ... -->` with the SQL that makes it. The SQL reference
+  now says its examples use the user guide's `events` table. Its
+  `parallel_copy` and `parallel_export_parquet` examples use the user guide's
+  `events_load`, instead of creating a second `events` or reading `events`
+  back with another table's columns. Its `read_parquet` examples name the
+  columns of `events`, and its foreign table is `events_parquet`, not a second
+  `events`. The user guide says that its CDC example creates its own `events`
+  table. The how-to's `import_arrow` of an IPC file is a separate example,
+  because no example writes that file.
+- An `UPDATE` of every row of a table with wide rows is no longer quadratic
+  (#2179). An `UPDATE` fetches each old row by its row number. The fetch cache
+  keeps at most 32 MB of decoded columns, and a column that did not fit was
+  released after each fetch, so the next row decoded it again. A column that
+  decodes past 32 MB in one row group was therefore decoded once per row: on
+  PostgreSQL 18, 5,000 rows of 8 KB took 225 seconds and 40,000 did not finish
+  in ten minutes. The cache now keeps such a column while fetches stay in its
+  row group, and releases it when a fetch goes to another row group, so only
+  one row group holds one at a time. The 40,000-row `UPDATE` takes 2.3 seconds.
+  An index scan whose rows alternate between row groups still decodes the
+  column again on each return to its group. The cache's memory is freed when
+  the top-level statement ends. Before, the end of a statement only forgot
+  the cache's entries, so each statement left a whole decoded column
+  allocated until the transaction ended. A function that ran a query left one
+  per call. docs/administration.md and
+  docs/limitations.md. `test/native_fetch_bigcap.sh` and
+  `test_native_fetch_bigcap.py`.
+
+- Foreign-key checks on a pgcolumnar referencing table no longer read the whole
+  row-group catalog for every row (#2168). Since #2131, `RI_FKey_check` gets a real
+  answer from the table under SnapshotSelf. That path was not memoized, so each
+  checked row read every row group of the table and the row's delete marks. A
+  20000-row INSERT into a child of 2002 row groups took 9.4 s, against 5.1 s
+  before #2131; it now takes 4.3 s. The SnapshotSelf answer is memoized until this
+  backend writes a row group or a delete mark, or a subtransaction aborts.
+  `test/fk_self_liveness.sh` and `test_fk_self_liveness.py`.
 - An index fetch decodes only the columns its index scan reads (#2057). It
   decoded every column from the first up to the highest-numbered one the query
   read, because the executor asks a slot for a prefix of its columns. On a table
@@ -784,6 +830,35 @@ true until the next version shipped.
   object-storage `read_parquet` example, on a local file.
   The check for a postgresql.conf line in a `sql` block now also matches a
   setting name with a digit. Reported by @OffgridwithJD.
+- A snapshot older than `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` or
+  `cluster_hilbert` no longer reads the rewritten table as empty (#2298). These
+  verbs copy the live rows into a new relfilenode, in row groups the rewriting
+  transaction owns, and drop the old storage at commit. A `REPEATABLE READ`
+  transaction that had not touched the table found the new relfilenode and none
+  of its groups, and counted 0 rows with no error, where heap's `VACUUM FULL`
+  keeps its rows. A row group has one xmin, so a rewrite cannot keep each row's
+  xmin and xmax. The rewrite now stamps its transaction into the new metapage,
+  and a read whose snapshot cannot see that transaction fails with 40001. Every
+  read path checks it: scans, the vectorized aggregates, index and TID fetches,
+  TID range scans and projection scans. The maintenance daemon runs none of these
+  verbs, and its online verbs keep the storage. docs/limitations.md and
+  docs/sql-reference.md. `test/rewrite_snapshot.sh` and
+  `test_rewrite_snapshot.py`.
+
+- docs/best-practices.md and docs/limitations.md now quote both refusals a
+  `parallel_copy` load gets when it cannot get a worker slot (#2204). With no
+  slot free at all, the coordinator fails to register and the message names the
+  coordinator; they quoted only the loader's message. Both pages now give the
+  SQLSTATE, 53000. `test/parallel_copy.sh` and its twin check that a four-worker
+  load at `max_worker_processes = 2` is refused with 53000 and the coordinator
+  message, and their slot checks match SQLSTATE 53000 as well as the text.
+  Selftest part 650 now runs `test/native_cluster.sh`'s `run_doc` on three
+  numbered blocks and fails only the last, so a loop that stops after its first
+  block is caught there too. The docs_style check for a postgresql.conf line in
+  a `sql` block now reads an indented fence and a fence written ```` ```SQL ````
+  (#2191). It used to read only a lower-case fence in column one. A line in an
+  indented fence is read with the fence's indent taken off. Reported by
+  @OffgridwithJD.
 - A statement no longer reads, through an index, the rows it wrote itself
   (#2247). A self-join `UPDATE` through index scans computed each row from
   another row's new value instead of its old one, a self-join `DELETE` deleted

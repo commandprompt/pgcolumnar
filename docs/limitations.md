@@ -245,8 +245,10 @@ check that could refuse such a move. See
   `pgcolumnar.enable_column_projection = off`.
 
   A second cause remains. The statement keeps decoded columns only up to a size
-  limit. The columns that do not fit are decoded again on each fetch. So a fetch
-  of many wide text columns still slows down as the columns get wider.
+  limit. The columns that do not fit are kept only while fetches stay in one
+  row group (#2179). A fetch that comes back to their row group from another
+  one decodes them again. So an index scan whose rows alternate between row
+  groups still slows down as the columns get wider.
 
   The planner charges the decode by the width of the columns, not by their
   number. But it still charges for every column up to the last one read, as
@@ -256,6 +258,12 @@ check that could refuse such a move. See
   multiplied by the row group size. It still costs several times more than heap.
   The reason is that each changed row is marked and written again, and not
   changed in place.
+- An `UPDATE` of every row of a table with wide rows no longer costs the number of
+  rows multiplied by the row group size (#2179). An `UPDATE` fetches each old row
+  by its row number. A column can decode to more than 32 MB in one row group.
+  Such a column was decoded again for every row, so 40,000 rows of 8 KB did not
+  finish in ten minutes. It is now decoded once per row group, and the same `UPDATE` takes
+  about 2 seconds on PostgreSQL 18. Heap takes under 0.1 seconds for it.
 
 ## Bulk load and import throughput
 
@@ -364,8 +372,10 @@ these constraints.
   PostgreSQL 15 to 19 with pgcolumnar preloaded, the server's own workers hold two
   slots, so four workers need 7. Any parallel query holds slots too. At the
   default of 8, four workers fit while no parallel query runs. A load that
-  cannot get a slot fails with "could not register pgcolumnar parallel_copy
-  loader".
+  cannot get a slot fails with SQLSTATE 53000. With no slot free for the
+  coordinator, the message is "could not register pgcolumnar parallel_copy
+  coordinator". When a loader finds no slot, it is "could not register
+  pgcolumnar parallel_copy loader".
 - The speedup is bounded by the physical core count. The columnar encode step is
   CPU bound, so workers past the physical cores add little.
 - The load commits on its own. It runs in background workers, so it is not part
@@ -862,6 +872,26 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   a new snapshot anyway. The maintenance daemon runs at `READ COMMITTED` whatever
   `default_transaction_isolation` says, as PostgreSQL's autovacuum does.
   `test/rewrite_snapshot.sh` checks this behavior (#2167).
+- A transaction whose snapshot is older than `pgcolumnar.vacuum`,
+  `vacuum_sorted`, `cluster` or `cluster_hilbert` cannot read the table
+  afterwards (`pgcolumnar.vacuum_full` runs `vacuum`). Its reads fail with
+  `serialization_failure` (40001): `could not read table "...": it was rewritten
+  after this transaction's snapshot`. These verbs copy the live rows into new
+  storage, in row groups the rewriting transaction writes, and the old storage is
+  removed at commit. A row group carries one xmin for all its rows. So the copies
+  cannot keep each row's own xmin and xmax, as heap's `VACUUM FULL` and `CLUSTER`
+  do, and the older snapshot sees none of them. Before #2298 such a read returned
+  no rows and no error. This reaches a `REPEATABLE READ` or `SERIALIZABLE`
+  transaction that did not touch the table before the rewrite. Touching it would
+  have made the rewrite wait. It also reaches any reader of an exported snapshot,
+  such as `pg_dump --snapshot`. A snapshot taken while the rewrite was running counts as
+  older. The refusal is per table, so it also reaches a snapshot that would have
+  found the table empty anyway, where heap returns no rows. An `INSERT` reads
+  nothing and is not refused. Retry the transaction: the retry takes a new
+  snapshot, which sees the rewritten rows. The maintenance daemon never runs these
+  four verbs. Its `compact_rewrite` and `recluster` keep the table's storage, and
+  an older snapshot still reads through them. `test/rewrite_snapshot.sh` checks
+  this behavior (#2298).
 - Concurrent inserts of the same unique key go in sequence. The server therefore
   always finds the conflict. Before a new row reaches the uniqueness check, the
   access method takes an advisory lock with the scope of the transaction. The key

@@ -38,6 +38,16 @@ tables on `pgcolumnar`.
 `COPY` and multi-row `INSERT` both work. A bulk load writes best in large
 transactions, because each transaction seals its own row groups.
 
+<!-- doc-run: fixture
+COPY (SELECT g, now() - g * interval '1 minute',
+             (ARRAY['eu', 'us', 'apac'])[1 + g % 3], 1000 + g % 97, 100000 + g, g / 100.0
+        FROM generate_series(1, 5000) g)
+  TO '/data/events.csv' WITH (FORMAT csv, HEADER true);
+COPY (SELECT g, now() - g * interval '1 minute',
+             (ARRAY['eu', 'us', 'apac'])[1 + g % 3], 1000 + g % 97, 100000 + g, g / 100.0
+        FROM generate_series(5001, 10000) g)
+  TO '/data/events.txt';
+-->
 ```sql
 COPY events FROM '/data/events.csv' WITH (FORMAT csv, HEADER true);
 ```
@@ -136,6 +146,10 @@ curve rather than converting it back.
 
 **A different key reverts to Z-order**, and the column order is part of the key:
 
+<!-- doc-run: fixture
+CREATE TABLE h (a int, b int) USING pgcolumnar;
+INSERT INTO h SELECT g % 100, g / 100 FROM generate_series(1, 10000) g;
+-->
 ```sql
 SELECT pgcolumnar.cluster_hilbert('h', 'a', 'b');   -- sorted_kind: hilbert
 SELECT pgcolumnar.recluster('h', 'a', 'b');         -- sorted_kind: hilbert
@@ -184,6 +198,12 @@ A serial inner Hash Join can push the dimension keys into the fact-table scan.
 The scan drops chunk groups outside the build-side key range.
 It also rejects rows whose keys are absent from a Bloom filter of those keys.
 
+<!-- doc-run: fixture
+CREATE TABLE dim (k int PRIMARY KEY);
+CREATE TABLE fact (k int, amount numeric(12,2)) USING pgcolumnar;
+INSERT INTO dim SELECT g FROM generate_series(1, 100, 10) g;
+INSERT INTO fact SELECT g % 1000, g / 100.0 FROM generate_series(1, 100000) g;
+-->
 ```sql
 EXPLAIN (ANALYZE) SELECT sum(amount) FROM fact JOIN dim ON fact.k = dim.k;
 ```
@@ -232,6 +252,14 @@ Per device, choose one of two forms.
 
 To answer it fast for many devices, add a btree on the device and the timestamp:
 
+<!-- doc-run: fixture
+CREATE TABLE readings (device int, ts timestamptz, v float8) USING pgcolumnar;
+INSERT INTO readings
+SELECT g % 10, timestamptz '2026-10-01 00:00+00' + g * interval '1 minute', g % 50
+  FROM generate_series(1, 1440) g;
+CREATE TABLE devices (device int PRIMARY KEY);
+INSERT INTO devices SELECT generate_series(0, 9);
+-->
 ```sql
 CREATE INDEX readings_device_ts ON readings (device, ts);
 ```
@@ -558,6 +586,7 @@ them as `postgresql-N-hll` and `postgresql-N-tdigest`. Tested with hll 2.19 on
 PostgreSQL 15 to 18 and tdigest 1.4.3 on PostgreSQL 15 to 19. hll 2.19 does not
 build against PostgreSQL 19.
 
+<!-- doc-run: needs: the hll and tdigest extensions -->
 ```sql
 CREATE EXTENSION hll;
 CREATE EXTENSION tdigest;
@@ -584,6 +613,7 @@ so, and without it the partitions it makes are not columnar.
 Before you start: install pg_partman (PGDG ships it as `postgresql-N-partman`),
 and create it in its own schema.
 
+<!-- doc-run: needs: the pg_partman extension -->
 ```sql
 CREATE SCHEMA partman;
 CREATE EXTENSION pg_partman SCHEMA partman;
@@ -592,12 +622,14 @@ CREATE EXTENSION pg_partman SCHEMA partman;
 1. Make columnar the default access method where pg_partman runs. A database
    setting is the simplest place.
 
+<!-- doc-run: needs: the pg_partman extension -->
 ```sql
 ALTER DATABASE mydb SET default_table_access_method = 'pgcolumnar';
 ```
 
 2. Create the parent and hand it to pg_partman.
 
+<!-- doc-run: needs: the pg_partman extension -->
 ```sql
 CREATE TABLE metrics (ts timestamptz NOT NULL, v float8)
     PARTITION BY RANGE (ts);
@@ -606,6 +638,7 @@ SELECT partman.create_parent('public.metrics', 'ts', '1 day', p_premake := 4);
 
 3. Set the retention, and run maintenance on a schedule.
 
+<!-- doc-run: needs: the pg_partman extension -->
 ```sql
 UPDATE partman.part_config
    SET retention = '90 days', retention_keep_table = false
@@ -714,6 +747,7 @@ the move. Some values have no Parquet form, such as `infinity` in a `date` or
 `timestamp` column, or `NaN` in a `numeric(p,s)` column. A partition that holds
 one is not moved: the function fails and the rows stay where they were (#2078). See [Import and export type coverage](limitations.md#import-and-export-type-coverage).
 
+<!-- doc-run: needs: an S3 object store, and the partition pg_partman creates -->
 ```sql
 CREATE SERVER cold FOREIGN DATA WRAPPER pgcolumnar_parquet
   OPTIONS (endpoint 'https://s3.example.com', region 'us-east-1');
@@ -756,6 +790,7 @@ query on the parent would otherwise make every new query wait behind the move.
 When the wait runs out, the move fails with `55P03` and the rows stay where they
 were:
 
+<!-- doc-run: needs: an S3 object store, and the partition pg_partman creates -->
 ```sql
 SELECT pgcolumnar.tier_partition('metrics_2026_01', 'cold',
                                  's3://archive/metrics/2026_01.parquet',
@@ -915,6 +950,9 @@ returns `0.0` for a stored `0.01`, as a cast to `numeric(10,1)` does. A
 `varchar(n)` too short for a value refuses it instead. See
 [Reading external Parquet](sql-reference.md#reading-external-parquet).
 
+<!-- doc-run: fixture
+SELECT pgcolumnar.export_parquet('events', '/data/events.parquet');
+-->
 ```sql
 SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet')
   AS t(id bigint, ts timestamptz, region text,
@@ -961,7 +999,13 @@ stream format and the Arrow IPC file format, which includes Feather v2.
 ```sql
 SELECT pgcolumnar.export_arrow('events', '/data/events.arrows');
 SELECT pgcolumnar.import_arrow('events', '/data/events.arrows');
-SELECT pgcolumnar.import_arrow('events', '/data/events.arrow');  -- IPC file or Feather v2
+```
+
+`import_arrow` reads a file in the IPC file format, or Feather v2, the same way:
+
+<!-- doc-run: needs: an Arrow IPC file or Feather v2 file -->
+```sql
+SELECT pgcolumnar.import_arrow('events', '/data/events.arrow');
 ```
 
 To read an export with pyarrow, use `pyarrow.ipc.open_stream`. The export has no
@@ -977,6 +1021,7 @@ The Parquet functions, `export_arrow` and the Iceberg reader accept an `s3://`,
 `file_split_offsets` and `parallel_copy` read local files only. Credentials come
 from the server process environment.
 
+<!-- doc-run: needs: an S3 object store -->
 ```sql
 SELECT * FROM pgcolumnar.read_parquet('s3://bucket/events.parquet')
   AS t(id bigint, ts timestamptz, region text,
@@ -1006,6 +1051,7 @@ buckets require.
 
 Read an Iceberg table at its current snapshot from a metadata path.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT region, sum(amount) FROM pgcolumnar.iceberg_scan(
   '/warehouse/db/events/metadata/00042.metadata.json')
@@ -1034,6 +1080,7 @@ same allow-list as every other remote access.
 
 Name a table by catalog, namespace, and table instead of a metadata path.
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 SELECT * FROM pgcolumnar.iceberg_rest_scan(
   'https://catalog.example.com', 'analytics', 'events')
@@ -1055,6 +1102,7 @@ kept in `pg_user_mapping` where it is not world-readable. The role needs `USAGE`
 on the server. On a multi-warehouse catalog, add a `warehouse` server option; it
 is sent on the config request.
 
+<!-- doc-run: needs: an Iceberg REST catalog, and a role named analyst -->
 ```sql
 CREATE SERVER cat FOREIGN DATA WRAPPER pgcolumnar_iceberg_catalog
   OPTIONS (catalog_uri 'https://catalog.example.com', warehouse 'analytics_wh');
@@ -1068,6 +1116,7 @@ SELECT * FROM pgcolumnar.iceberg_rest_scan('cat', 'analytics', 'events')
 A user mapping may carry OAuth2 client credentials rather than a static token.
 The catalog then mints a short-lived bearer.
 
+<!-- doc-run: needs: an Iceberg REST catalog, and a role named analyst -->
 ```sql
 CREATE USER MAPPING FOR analyst SERVER cat OPTIONS (
   oauth_client_id 'app', oauth_client_secret 's3cr3t', oauth_scope 'catalog');
@@ -1084,6 +1133,7 @@ a log line.
 foreign-data wrapper gives Iceberg a predicate-bearing scan that prunes whole
 files.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 CREATE SERVER ice FOREIGN DATA WRAPPER pgcolumnar_iceberg;
 CREATE FOREIGN TABLE events (id bigint, region text, amount int)
@@ -1175,10 +1225,11 @@ Grouped aggregation over a join is not this path.
 
 Inspect physical layout, sort quality, and query plans.
 
+<!-- doc-run: needs: PostgreSQL 18 or later -->
 ```sql
 SELECT * FROM pgcolumnar.stats('events');          -- per-row-group rows, dead rows, size
 SELECT * FROM pgcolumnar.sort_status('events');    -- sorted vs appended groups
-SELECT pgcolumnar.analyze('events');               -- refresh planner statistics
+SELECT pgcolumnar.analyze('events');               -- refresh planner statistics (PostgreSQL 18+)
 EXPLAIN (ANALYZE) SELECT sum(amount) FROM events WHERE region = 'eu';
 ```
 

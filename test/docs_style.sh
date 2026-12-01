@@ -863,10 +863,43 @@ check "no documented query tests pg_extension while listing databases" \
 # snippets as ```sql, so a reader who pasted them into psql got `syntax error at or
 # near "pgcolumnar"`. A setting line starts in column one with a setting name and an
 # `=`; no SQL statement in these pages starts that way. Configuration goes in ```conf.
-_conf_in_sql="$(for f in $docs; do
-	awk -v f="$(basename "$f")" '/^```/ {if (b) {b=0} else if (/^```sql[[:space:]]*$/) {b=1}; next}
-		b && (/^[a-z0-9_]+(\.[a-z0-9_]+)?[[:space:]]*=/ || /^--[[:space:]]*postgresql\.conf/) {print f ":" FNR}' "$f"
-done | tr '\n' ' ' | sed 's/ $//')"
+#
+# A fence can be indented, as a list item's is (limitations.md has one), and its
+# info string can be upper case. The guard first read only a column-one, lower-case
+# ```sql, so a setting line under either kind passed (#2191). Now a fence opens at
+# any indent, `sql` matches in any case, and a line inside is read with the fence's
+# own indent taken off: a setting line at the fence's indent is found, and a
+# continuation line indented past it is not.
+conf_in_sql() {	# conf_in_sql FILE... -> "file:line" per postgresql.conf line in a sql fence
+	local f
+	for f in "$@"; do
+		awk -v f="$(basename "$f")" '
+		/^[[:space:]]*```/ {
+			if (inf) { inf = 0; sql = 0; next }
+			inf = 1; ind = index($0, "```") - 1
+			info = tolower(substr($0, ind + 4)); gsub(/^[[:space:]]+|[[:space:]]+$/, "", info)
+			sql = (info == "sql"); next
+		}
+		sql {
+			l = $0; k = 0
+			while (k < ind && substr(l, 1, 1) ~ /[[:space:]]/) { l = substr(l, 2); k++ }
+			if (l ~ /^[a-z0-9_]+(\.[a-z0-9_]+)?[[:space:]]*=/ || l ~ /^--[[:space:]]*postgresql\.conf/) print f ":" FNR
+		}' "$f"
+	done | tr '\n' ' ' | sed 's/ $//'
+}
+# The guard on a page whose answer is known: setting lines under a column-one
+# ```sql (3), an indented ```sql (8) and a ```SQL (13); not the continuation line
+# indented past its fence (9), and not the setting under an indented ```conf (17).
+_conf_tmp="$(mktemp -d)"
+printf '%s\n' '# fixture' '```sql' 'work_mem = 64MB' '```' '- item' '' \
+	'  ```sql' '  max_worker_processes = 16' '      id = 1' '  ```' '' \
+	'```SQL' 'shared_buffers = 1GB' '```' '' \
+	'  ```conf' '  max_parallel_workers = 8' '  ```' > "$_conf_tmp/fence.md"
+check "the conf-in-sql guard reads indented and upper-case sql fences, and only sql fences at their own indent" \
+	"$(conf_in_sql "$_conf_tmp/fence.md")" "fence.md:3 fence.md:8 fence.md:13"
+[ -n "$_conf_tmp" ] && rm -rf "$_conf_tmp"
+# shellcheck disable=SC2086 # $docs is a list of paths without spaces
+_conf_in_sql="$(conf_in_sql $docs)"
 check "no sql block in the documents holds a postgresql.conf line" "${_conf_in_sql:-none}" "none"
 
 # THE FILE parallel_copy READS IS COPY TEXT FORMAT (#2093). The how-to loaded
