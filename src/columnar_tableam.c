@@ -31,6 +31,7 @@
 #include "catalog/objectaccess.h"
 #include "catalog/pg_class.h"
 #include "catalog/storage.h"
+#include "catalog/storage_xlog.h"
 #include "commands/defrem.h"
 #include "commands/extension.h"
 #include "storage/proc.h"
@@ -2655,10 +2656,59 @@ pgcolumnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 	return TM_Ok;
 }
 
+/*
+ * pgcolumnar_relation_copy_data
+ *		ALTER TABLE ... SET TABLESPACE (#2102): copy the relation's storage to a
+ *		new file, as heapam_relation_copy_data does.
+ *
+ *		A byte copy is enough because nothing columnar names the file. The
+ *		storage id is in the metapage, which is copied with the rest of the main
+ *		fork, and every catalog row is keyed by that id or by the relation's oid.
+ *		A projection has a storage id of its own but writes its pages into this
+ *		relation's main fork, so it moves with it. So the storage id is kept,
+ *		unlike relation_set_new_filelocator, which starts empty storage under a
+ *		new one, and no catalog row changes.
+ *
+ *		The shared buffers are flushed first because the copy reads the file.
+ *		RelationCopyStorage WAL-logs every page with log_newpage when the
+ *		relation is permanent and WAL is needed, and syncs the file otherwise.
+ *		The old file is unlinked at commit, the new one at abort.
+ *
+ *		Rows still buffered in this backend's write state are not flushed here:
+ *		they are written at their next flush through the relation as it is then,
+ *		which is the new file after the move and the old one after a rollback.
+ *		Every fork that exists is copied, as heap does, though columnar writes
+ *		only the main fork.
+ */
 static void
 pgcolumnar_relation_copy_data(Relation rel, const RelFileLocator *newrlocator)
 {
-	COLUMNAR_UNSUPPORTED("relation copy (ALTER TABLE SET TABLESPACE)");
+	SMgrRelation dstrel;
+	ForkNumber	forkNum;
+
+	FlushRelationBuffers(rel);
+
+	dstrel = PgColumnarRelationCreateStorage(*newrlocator, rel->rd_rel->relpersistence);
+
+	RelationCopyStorage(RelationGetSmgr(rel), dstrel, MAIN_FORKNUM,
+						rel->rd_rel->relpersistence);
+
+	for (forkNum = MAIN_FORKNUM + 1; forkNum <= MAX_FORKNUM; forkNum++)
+	{
+		if (smgrexists(RelationGetSmgr(rel), forkNum))
+		{
+			smgrcreate(dstrel, forkNum, false);
+			if (RelationIsPermanent(rel) ||
+				(rel->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED &&
+				 forkNum == INIT_FORKNUM))
+				log_smgrcreate(newrlocator, forkNum);
+			RelationCopyStorage(RelationGetSmgr(rel), dstrel, forkNum,
+								rel->rd_rel->relpersistence);
+		}
+	}
+
+	RelationDropStorage(rel);
+	smgrclose(dstrel);
 }
 
 static void

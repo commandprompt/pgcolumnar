@@ -492,10 +492,7 @@ check "CREATE UNLOGGED TABLE ... USING pgcolumnar is refused (0A000) and leaves 
 	"$(state "CREATE UNLOGGED TABLE rf_u (a int) USING pgcolumnar")|$(q "SELECT count(*) FROM pg_class WHERE relname = 'rf_u'")" "0A000|0"
 check "ALTER TABLE ... SET UNLOGGED is refused (0A000), and the table stays logged with its rows" \
 	"$(state "ALTER TABLE rf SET UNLOGGED")|$(q "SELECT relpersistence FROM pg_class WHERE relname = 'rf'")|$(rf_count)" "0A000|p|5000|12502500"
-pgc_pg "mkdir -p -m 700 '$PGC_WORKDIR/rf_ts'"
-psql_run "CREATE TABLESPACE rf_ts LOCATION '$PGC_WORKDIR/rf_ts';"
-check "ALTER TABLE ... SET TABLESPACE is refused (0A000), and the table stays where it was with its rows" \
-	"$(state "ALTER TABLE rf SET TABLESPACE rf_ts")|$(q "SELECT reltablespace FROM pg_class WHERE relname = 'rf'")|$(rf_count)" "0A000|0|5000|12502500"
+# ALTER TABLE ... SET TABLESPACE moves a columnar table since #2102: set_tablespace.sh.
 # A failed concurrent build leaves its index behind, marked invalid, as core does for
 # any CREATE INDEX CONCURRENTLY that fails after its first phase.
 check "CREATE INDEX CONCURRENTLY is refused (0A000), and the index it leaves is marked invalid" \

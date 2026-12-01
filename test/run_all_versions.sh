@@ -322,6 +322,7 @@ SUITES=(
 	scan_direction
 	serializable
 	server_file_privilege
+	set_tablespace
 	settings_reference
 	smoke
 	sort_status

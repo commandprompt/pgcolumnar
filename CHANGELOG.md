@@ -18,6 +18,19 @@ true until the next version shipped.
 
 ### Added
 
+- `ALTER TABLE ... SET TABLESPACE` moves a columnar table (#2102). It raised
+  `relation copy (ALTER TABLE SET TABLESPACE) is not supported yet` for every
+  columnar table, even an empty one, so `ALTER TABLE ALL IN TABLESPACE` failed too
+  and left the heap tables beside it unmoved. The table access method now copies
+  the relation's storage as heap does: it flushes the shared buffers, copies each
+  fork with `RelationCopyStorage`, which WAL-logs every page with `log_newpage`,
+  and drops the old file at commit. The storage id is in the metapage and every
+  catalog row is keyed by it or by the relation's oid, so the copy keeps the rows,
+  the options and the projections, whose pages are in the table's own file, and
+  the indexes still find their rows. A physical standby replays the move. As on
+  heap, the indexes stay where they are; `ALTER INDEX ... SET TABLESPACE` moves
+  one. docs/limitations.md. `test/set_tablespace.sh` and
+  `test_set_tablespace.py`; `am_contracts` no longer pins the refusal.
 - `pgcolumnar.objstore_pin_reads`, a new setting, turns off the version pin of a
   remote read (#1866). It is on by default. Since #1805 a remote read sends the
   HEAD's ETag as `If-Match`, so a server whose ETag changes on every request for

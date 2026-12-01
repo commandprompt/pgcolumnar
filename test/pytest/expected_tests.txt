@@ -2957,4 +2957,10 @@ guard_tests 915
 # cluster_hilbert (4), the delete before the rewrite, the delete in progress, the rewriter's xmin, a newer snapshot
 # with an older transaction open, one test per read path (agg, idx, tid, tidr, proj: 5), the older snapshot's
 # INSERT, and the daemon arm: 17, by collection of that file (18 -> 35).
-cluster_tests 7082
+# cluster_tests 7082 -> 7112 for #2102's 30 tests in the new test_set_tablespace.py: an empty table moved and back,
+# a multi-group table with deletes against its heap copy, its storage id, its indexes, a second move and the files it
+# leaves, a projection, ALTER TABLE ALL IN TABLESPACE, a rollback inside and around the move, TRUNCATE, writes and a
+# rewrite after it, a standby and an immediate stop. test_am_contracts.py keeps its test count: the SET TABLESPACE
+# refusal was one assertion inside test_the_documented_refusals_change_nothing. By collection over the cluster files
+# (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7112

@@ -419,6 +419,7 @@ behaviour, the source of that number is named.
 - [371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events](#371-test_rewrite_pending_triggerspy-a-whole-table-rewrite-refuses-a-table-with-pending-trigger-events)
 - [372. test_index_fetch_needed_columns.py: an index fetch decodes the columns its scan reads](#372-test_index_fetch_needed_columnspy-an-index-fetch-decodes-the-columns-its-scan-reads)
 - [373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized](#373-test_fk_self_livenesspy-a-foreign-key-checks-snapshotself-liveness-answer-is-memoized)
+- [374. test_set_tablespace.py: SET TABLESPACE moves a columnar table](#374-test_set_tablespacepy-set-tablespace-moves-a-columnar-table)
 
 ## 1. How to read a test in here
 
@@ -7657,7 +7658,7 @@ THE WITHDRAWAL IS REACHED ONLY BY A RACE. When one session holds a key uncommitt
 | `test_an_insert_racing_an_uncommitted_delete_of_its_key` | an insert of a key whose delete (or key-changing update) is uncommitted waits, then fails with 23505 if the delete rolls back and succeeds if it commits: never two rows with the key. Before #1341's fix the rollback left two |
 | `test_an_index_built_after_a_delete_serves_an_older_snapshot` | a REPEATABLE READ snapshot from before a committed DELETE still finds the row through an index built after it (an Index Scan, asserted), and a new snapshot does not; a UNIQUE index still builds over a key whose other holder is deleted. Before #1341's fix the old snapshot's lookup found 0 |
 | `test_reindex_reclaims_the_entries_of_rows_no_snapshot_sees` | after a committed delete of 9 rows in 10, with no older snapshot, `REINDEX` takes the index under half its size, as it does on heap, and the index still finds the 10,000 live rows (#1407) |
-| `test_the_documented_refusals_change_nothing` | `CREATE UNLOGGED TABLE` and `SET UNLOGGED` are refused (`0A000`) and leave nothing changed; `SET TABLESPACE` is refused and the table stays where it was; `CREATE INDEX CONCURRENTLY` is refused and leaves its index marked invalid, as core does (#1341 items 44, 51, 77) |
+| `test_the_documented_refusals_change_nothing` | `CREATE UNLOGGED TABLE` and `SET UNLOGGED` are refused (`0A000`) and leave nothing changed; `CREATE INDEX CONCURRENTLY` is refused and leaves its index marked invalid, as core does (#1341 items 44, 51, 77) |
 
 ## 111. test_objstore_credentials.py: object-store credentials live on a user mapping, and the environment is a privilege
 
@@ -16081,3 +16082,44 @@ Removal proof, in both harnesses on PG 17 and 18: on main the two cost checks ar
 | `test_a_self_referencing_fk_is_refused` | control: a self-referencing foreign key on a pgcolumnar table is refused with 0A000 |
 | `test_the_unique_check_sees_another_sessions_group` | a unique check that probed once in the statement still finds the group another session flushed afterwards, waits for it to commit, and refuses the duplicate with 23505 |
 | `test_no_backend_was_terminated` | no backend was terminated by a signal |
+
+## 374. test_set_tablespace.py: SET TABLESPACE moves a columnar table
+
+The twin of `test/set_tablespace.sh`, with the same 30 check names (#2102). `relation_copy_data` refused every columnar table, so `ALTER TABLE ... SET TABLESPACE` and `ALTER TABLE ALL IN TABLESPACE` failed. It now copies the forks as `heapam_relation_copy_data` does: flush the shared buffers, `RelationCopyStorage` per fork (WAL-logged with `log_newpage`), and `RelationDropStorage` on the old file. The storage id lives in the metapage and no catalog row names the relfilenode, so nothing else changes. A private primary, and a streaming standby whose tablespaces are mapped to its own directories, so the moved table reaches it only through the copy's WAL; an immediate stop alone cannot show that, because the copied file survives in the page cache.
+
+Removal proof, in both harnesses: on main's source 15 checks are red on PG 17 and 18 (every move, and the files the first move leaves in its tablespace). On PG 18, with the main fork not copied, the same 15 are red. Copied without WAL, only the standby check is red. Without the buffer flush, 16 are red: the copy reads stale pages, so the md5, index, projection and later-write checks fail. Without `RelationDropStorage`, the two old-file checks are red.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_an_empty_table_moves` | an empty table moves to another tablespace |
+| `test_the_empty_table_takes_rows_after_the_move` | the moved empty table takes 1000 rows |
+| `test_the_empty_table_moves_back` | and moves back to `pg_default` with them |
+| `test_premise_six_row_groups_with_deletes` | premise: 60000 rows at `stripe_row_limit` 10000 make six row groups, and every seventh row is deleted |
+| `test_premise_the_heap_copy` | premise: the heap copy has the same md5 |
+| `test_a_multi_group_table_moves_with_its_rows` | the move succeeds with dirty buffers and the table reads the heap copy's md5 in its new tablespace |
+| `test_the_move_keeps_the_storage_id` | the relfilenode changes and the storage id does not |
+| `test_a_filtered_read_after_the_move` | a filtered read matches heap |
+| `test_the_index_stays_and_answers` | the index stays in `pg_default` and an index scan matches heap |
+| `test_the_index_moves_where_asked` | `ALTER INDEX ... SET TABLESPACE` moves the index and it still answers |
+| `test_the_first_move_leaves_files_in_its_tablespace` | the first move leaves the table's files in the tablespace it moved to |
+| `test_a_second_move_keeps_the_rows` | a move between two tablespaces keeps the md5 |
+| `test_the_old_files_are_empty_at_commit` | at commit the files left in the old tablespace hold 0 bytes (core truncates the main fork at commit) |
+| `test_the_old_files_are_gone_after_a_checkpoint` | after a checkpoint the old tablespace holds no files |
+| `test_premise_the_projection_holds_rows` | premise: the projection reads 20000 rows before the move |
+| `test_a_projection_reads_after_the_move` | the projection reads the same rows, by md5, after the move |
+| `test_the_projection_keeps_up_after_the_move` | the projection and the table both take rows written after the move |
+| `test_all_in_tablespace_moves_columnar_and_heap` | `ALTER TABLE ALL IN TABLESPACE` moves a columnar table and a heap table with their rows |
+| `test_the_moving_transaction_reads_the_new_file` | inside the moving transaction the table is in the new tablespace and reads its md5 |
+| `test_a_rolled_back_move_leaves_the_table` | after ROLLBACK the table keeps its tablespace, file path and md5 |
+| `test_rows_around_a_move_in_one_transaction` | rows buffered before the move and written after it, in one transaction, are all kept |
+| `test_a_move_rolled_back_to_a_savepoint` | a move rolled back to a savepoint, with a read inside it that writes out the buffered rows, keeps the rows written around it |
+| `test_truncate_after_the_move` | TRUNCATE after the move leaves an empty table in its tablespace that takes rows |
+| `test_writes_after_the_move_match_heap` | INSERT, UPDATE, DELETE and VACUUM after the move read heap's md5 |
+| `test_the_index_answers_after_writes` | an index scan over rows written after the move matches heap |
+| `test_a_rewrite_keeps_the_tablespace` | `pgcolumnar.vacuum()` after the move writes a new relfilenode in the table's tablespace, with heap's md5 |
+| `test_premise_the_standby` | premise: the standby is in recovery and its tablespace links to its own directory (`pg_basebackup -T`) |
+| `test_a_standby_replays_the_move` | the standby replays the move and reads the primary's md5 in the new tablespace |
+| `test_premise_the_restart_recovered` | premise: the restart after the immediate stop ran crash recovery |
+| `test_the_move_survives_an_immediate_stop` | a move followed at once by `pg_ctl stop -m immediate` reads the same rows after the restart |
