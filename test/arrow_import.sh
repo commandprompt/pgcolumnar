@@ -9,8 +9,9 @@
 #      columnar table, and assert the two are identical (differential oracle).
 #   2. Foreign file: read a file written by pyarrow (not by pgColumnar) and
 #      assert the values arrive correctly.
-#   3. The documented lossy mappings (non-finite date/timestamp and NaN numeric
-#      export as null) and the error cases.
+#   3. The documented lossy mapping (nanoseconds narrowed to microseconds) and
+#      the error cases. Non-finite dates and timestamps and a decimal NaN used to
+#      export as null; export_arrow refuses them since #2294.
 #
 # Requires pyarrow to build the foreign file and to cross-check; if it is not
 # importable the suite skips with a note.
@@ -247,18 +248,10 @@ else
 	done
 fi
 
-# --- 3. documented lossy mapping: non-finite -> null ------------------------
-echo "-- non-finite date/timestamp and NaN numeric import as null"
-LOSSY="$PGC_WORKDIR/lossy.arrows"
-psql_run "CREATE TABLE ri_nf (id int, dt date, ts timestamp, num numeric(10,2)) USING pgcolumnar;"
-psql_run "INSERT INTO ri_nf VALUES (1, 'infinity', '-infinity', 'NaN'), (2, '2020-01-01', '2020-01-01 00:00', 1.25);"
-psql_run "SELECT pgcolumnar.export_arrow('ri_nf', '$LOSSY');"
-psql_run "CREATE TABLE ri_nf2 (LIKE ri_nf) USING pgcolumnar;"
-psql_run "SELECT pgcolumnar.import_arrow('ri_nf2', '$LOSSY');"
-nulls="$(q "SELECT count(*) FROM ri_nf2 WHERE id=1 AND dt IS NULL AND ts IS NULL AND num IS NULL;")"
-check "non-finite imported as null" "$nulls" "1"
-keep="$(q "SELECT count(*) FROM ri_nf2 WHERE id=2 AND dt='2020-01-01' AND num=1.25;")"
-check "finite row preserved" "$keep" "1"
+# --- 3. non-finite date/timestamp and NaN numeric --------------------------
+# These used to export as null, and this section checked that import_arrow read them
+# back as null. export_arrow now refuses them (#2294), so no export holds them, and
+# arrow_export.sh checks the refusals and the round trip of the values Arrow can hold.
 
 # --- 3b. documented lossy mapping: nanosecond -> microsecond, and it is REPORTED
 #

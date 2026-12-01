@@ -2896,6 +2896,12 @@ guard_tests 914
 # restated after the merge of origin/main a6db7f73 (#2290): 6819 + 26 = 6845.
 # restated after the merge of origin/main fcf78e7f (#2292): 6853 + 26 = 6879.
 # restated after the merge of origin/main 3282f02b (#2289, #2269): 6916 + 26 = 6942.
+# cluster_tests 6942 -> 6958 for #2294: 16 tests in test_arrow_export.py on a third module fixture (date,
+# timestamp and timestamptz infinity and -infinity and a numeric(p,s) NaN refused by export_arrow, with an array
+# element, a composite field and an array-of-composites field, the leftover file, the DETAIL and the HINT; and
+# byte-exact round trips of the special values Arrow can hold through import_arrow and pyarrow, with their
+# premise). test_arrow_import.py loses two checks inside one test and no test. By collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
 # cluster_tests 6819 -> 6833 for #2180's fourteen tests in the new test_row_number_giveback.py (a private cluster,
 # since two tests crash it): the row-number formula, single-row transactions one block each, a savepoint rollback,
 # an aborted transaction, a kept buffer, concurrent writers, five writer paths that put no row in an all-visible
@@ -2909,4 +2915,5 @@ guard_tests 914
 # cluster_tests 6932 -> 6937 for the review of #2299 in test_row_number_giveback.py: an exact block edge, the
 # full-block rule, the next writer's block, the first row after a crash, and the test hook after a crash.
 # restated after the merge of origin/main 47472b73 (#2159): 6942 + 21 = 6963.
-cluster_tests 6963
+# restated after the merge of origin/main 506e7c40 (#2296): 6958 + 21 = 6979.
+cluster_tests 6979

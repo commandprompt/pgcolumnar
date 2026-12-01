@@ -3,7 +3,8 @@ check carries the shell's name.
 
 The reverse of export_arrow: a round trip through our own writer against a
 differential oracle, files a foreign producer (pyarrow) wrote, the documented lossy
-mappings, and the refusals. The four tests that need a pyarrow-written file decline
+mapping, and the refusals. Non-finite dates and timestamps and a decimal NaN used to
+export as null; export_arrow refuses them since #2294. The four tests that need a pyarrow-written file decline
 by name when pyarrow is absent, as their first outcome, and fail where PGC_REQUIRE
 names it; the four that need no pyarrow always run, which is the shell's #1159
 lesson (a suite that runs fewer checks reads exactly like one that has fewer).
@@ -119,17 +120,9 @@ def test_a_round_trip_and_the_documented_lossy_mapping(pgc_conn, server_dir, exp
     expect.text(_set_hash(conn, "SELECT * FROM ri_dst"), _set_hash(conn, "SELECT * FROM ri_src"),
                 "round trip identical")
 
-    # non-finite date/timestamp and NaN numeric export as null
-    lossy = server_dir / "lossy.arrows"
-    _run(conn, "CREATE TABLE ri_nf (id int, dt date, ts timestamp, num numeric(10,2)) USING pgcolumnar",
-         "INSERT INTO ri_nf VALUES (1, 'infinity', '-infinity', 'NaN'), (2, '2020-01-01', '2020-01-01 00:00', 1.25)",
-         f"SELECT pgcolumnar.export_arrow('ri_nf', '{lossy}')",
-         "CREATE TABLE ri_nf2 (LIKE ri_nf) USING pgcolumnar",
-         f"SELECT pgcolumnar.import_arrow('ri_nf2', '{lossy}')")
-    expect.num(_one(conn, "SELECT count(*) FROM ri_nf2 WHERE id=1 AND dt IS NULL AND ts IS NULL AND num IS NULL"),
-               1, "non-finite imported as null")
-    expect.num(_one(conn, "SELECT count(*) FROM ri_nf2 WHERE id=2 AND dt='2020-01-01' AND num=1.25"), 1,
-               "finite row preserved")
+    # non-finite date/timestamp and NaN numeric: these used to export as null, and the
+    # import read them back as null. export_arrow now refuses them (#2294), so no export
+    # holds them; test_arrow_export.py checks the refusals and the round trip.
 
     # argument validation, by SQLSTATE: 42809 wrong_object_type, 42804 datatype_mismatch
     _run(conn, "CREATE TABLE ri_heap (a bigint, b float8, c text) USING heap",

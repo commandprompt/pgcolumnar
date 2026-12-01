@@ -692,6 +692,22 @@ true until the next version shipped.
   table's next row number forward so the #2073 tests can start near the end.
   docs/limitations.md. `test/row_number_giveback.sh` and
   `test_row_number_giveback.py`; the #2073 arms of `native_writer` use the hook.
+- `pgcolumnar.export_arrow` now refuses a value that Arrow cannot represent,
+  instead of writing it as NULL (#2294), as `export_parquet` does since #2078.
+  These are `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`
+  column (SQLSTATE 22008), and `NaN` in a `numeric(p,s)` column written as
+  `decimal128` (SQLSTATE 0A000). Arrow's `date32` and timestamp have no infinity
+  and its `decimal128` has no NaN. The message, DETAIL and HINT are
+  `export_parquet`'s, with Arrow instead of Parquet. The error names the table
+  column, also for an array element or a composite field, and the value, and no
+  file is written. The export used to write NULL and report success, so
+  `import_arrow` and pyarrow read the values back as NULL. Float `NaN`,
+  `±Infinity` and `-0`, an unconstrained `numeric`'s `NaN` and `±Infinity`
+  (written as text), and the first and last finite dates and timestamps Arrow
+  holds still export, and `import_arrow` reads them back byte for byte.
+  docs/limitations.md, docs/sql-reference.md. `test/arrow_export.sh` and
+  `test_arrow_export.py`; `arrow_import` (both harnesses) checked that the
+  values came back as NULL, and its two checks on that are retired.
 - Eight SQL examples in docs/how-to.md, docs/user-guide.md and
   docs/sql-reference.md now run as written (#2093). The how-to's `events`
   table gains the `customer_id` and `order_id` columns its later examples use,
