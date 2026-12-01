@@ -282,6 +282,15 @@ true until the next version shipped.
 
 ### Changed
 
+- `test/parquet_import.sh` and `test_parquet_import.py` read the how-to's two
+  `read_parquet` examples back by column name and compare every row with the
+  rows exported (#2196). The checks ran each example but read nothing back.
+  `read_parquet` matches columns by position, so a column list with
+  `customer_id` and `order_id` swapped, or with `amount numeric(10,1)`, passed
+  both suites and returned wrong or rounded values. docs/how-to.md now says that
+  columns match by position, and that a narrower `numeric` rounds as a cast to
+  it does, with no error, as docs/sql-reference.md already stated (#1790). Both
+  behaviours have a check. Test and docs only.
 - `test/index_only.sh` and `test_index_only.py` read each race arm's count three
   ways (#2171). #2059 asks that an index-only scan, a plain index scan and a seq
   scan give the same count after the race, and the arms read only the

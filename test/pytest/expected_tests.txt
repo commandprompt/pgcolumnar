@@ -2919,4 +2919,8 @@ guard_tests 914
 # statement run under an older cursor's snapshot, rebuild_projections, the ALTER TABLE that materializes a
 # declared projection, pgcolumnar.vacuum, and the transaction that adds the projection, by collection over the
 # cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 6984
+# cluster_tests 6984 -> 6986 for #2196 in test_parquet_import.py:
+# test_the_how_to_parquet_reads_return_the_exported_rows_by_name and
+# test_a_narrower_or_swapped_column_list_as_the_how_to_says, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 6986
