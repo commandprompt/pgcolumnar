@@ -35,6 +35,8 @@ extern void PgColumnarWriteNewMetapage(const RelFileLocator *newrlocator,
 									 struct SMgrRelationData *srel,
 									 char persistence, uint64 storageId);
 
+extern void PgColumnarGiveBackRowNumbers(Relation rel, uint64 reservationEnd,
+										 uint64 usedEnd);
 extern void PgColumnarReserveRowNumbers(Relation rel, uint64 rowCount,
 									  uint64 *stripeId, uint64 *firstRowNumber);
 

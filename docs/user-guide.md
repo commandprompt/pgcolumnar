@@ -56,6 +56,11 @@ Thus the shape of a load changes the result:
   run [`pgcolumnar.vacuum`](sql-reference.md#pgcolumnarvacuumtablename-regclass-stripe_count-int-default-0)
   to combine the row groups.
 
+<!-- doc-run: fixture
+COPY (SELECT g, g % 1000, g / 100.0, 'sale', now() - g * interval '1 second'
+        FROM generate_series(1, 5000) g)
+  TO '/data/events.csv' WITH (FORMAT csv, HEADER);
+-->
 ```sql
 COPY events FROM '/data/events.csv' WITH (FORMAT csv, HEADER);
 
@@ -74,6 +79,10 @@ It fans the file across several background workers and returns the row count. Th
 load is atomic, so a failure in any part rolls the whole load back. It commits on
 its own, so a `ROLLBACK` in the caller does not undo it.
 
+<!-- doc-run: fixture
+COPY (SELECT g, now() - g * interval '1 second', g / 8.0 FROM generate_series(1, 5000) g)
+  TO '/data/events.txt';
+-->
 ```sql
 CREATE TABLE events_load (id bigint, ts timestamptz, val double precision) USING pgcolumnar;
 SELECT pgcolumnar.parallel_copy('events_load', '/data/events.txt', 4);
@@ -222,6 +231,13 @@ You can query a Parquet file without importing it, either as a set-returning
 function or as a foreign table. Reading a local server file requires the
 `pg_read_server_files` role, which superusers hold.
 
+<!-- doc-run: fixture
+CREATE TABLE events_pq (id int, ts timestamp, amount numeric(12,2)) USING pgcolumnar;
+INSERT INTO events_pq
+SELECT g, timestamp '2026-01-01' + g * interval '1 minute', g / 100.0 FROM generate_series(1, 5000) g;
+SELECT pgcolumnar.export_parquet('events_pq', '/data/events.parquet');
+SELECT pgcolumnar.parallel_export_parquet('events_pq', '/data/events', 1);
+-->
 ```sql
 -- inspect the file's columns and their inferred types
 SELECT * FROM pgcolumnar.parquet_schema('/data/events.parquet');
@@ -283,6 +299,7 @@ local path. So do the `pgcolumnar_parquet` and `pgcolumnar_iceberg` foreign-data
 wrappers. One exception: `pgcolumnar.parallel_export_parquet` writes only to a
 local directory or an `s3://` prefix.
 
+<!-- doc-run: needs: an S3 object store -->
 ```sql
 SELECT count(*) FROM pgcolumnar.read_parquet('s3://bucket/events.parquet')
   AS t(id int, ts timestamp);
@@ -300,6 +317,7 @@ Read an Iceberg table at its current snapshot. Give a metadata path and a column
 definition list. The reader applies the table's delete files and resolves each
 column by schema field id.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT region, sum(amount) FROM pgcolumnar.iceberg_scan(
   '/warehouse/db/events/metadata/00042.metadata.json')
@@ -311,6 +329,7 @@ Name a table by a REST catalog instead of a metadata path. The catalog URI form
 takes its bearer token from the `PGCOLUMNAR_ICEBERG_REST_TOKEN` server
 environment variable.
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 SELECT * FROM pgcolumnar.iceberg_rest_scan(
   'https://catalog.example.com', 'analytics', 'events')
@@ -321,6 +340,7 @@ For per-role credentials, pass a foreign server name as the first argument. The
 server holds the catalog URI, and the current role's user mapping supplies the
 token. The role needs `USAGE` on the server.
 
+<!-- doc-run: needs: an Iceberg REST catalog, and a role named analyst -->
 ```sql
 CREATE SERVER cat FOREIGN DATA WRAPPER pgcolumnar_iceberg_catalog
   OPTIONS (catalog_uri 'https://catalog.example.com');
@@ -335,6 +355,7 @@ For file pruning, use the `pgcolumnar_iceberg` foreign-data wrapper. It receives
 the query predicate, which `iceberg_scan` does not, so it removes whole data
 files before it opens them.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 CREATE SERVER ice FOREIGN DATA WRAPPER pgcolumnar_iceberg;
 CREATE FOREIGN TABLE events_iceberg (id bigint, region text, amount int)
@@ -372,6 +393,12 @@ To capture the changes themselves, write them to a heap table with a row trigger
 and decode that table. Row triggers fire on columnar tables and see the same
 rows a heap table would.
 
+The example creates its own `events` table. Run it in a database that does not
+hold the `events` table from the sections above.
+
+<!-- doc-run: fixture
+DROP TABLE events CASCADE;
+-->
 ```sql
 CREATE TABLE events (id bigint primary key, kind text, amount int)
     USING pgcolumnar;

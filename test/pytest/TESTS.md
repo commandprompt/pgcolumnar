@@ -419,7 +419,9 @@ behaviour, the source of that number is named.
 - [371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events](#371-test_rewrite_pending_triggerspy-a-whole-table-rewrite-refuses-a-table-with-pending-trigger-events)
 - [372. test_index_fetch_needed_columns.py: an index fetch decodes the columns its scan reads](#372-test_index_fetch_needed_columnspy-an-index-fetch-decodes-the-columns-its-scan-reads)
 - [373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized](#373-test_fk_self_livenesspy-a-foreign-key-checks-snapshotself-liveness-answer-is-memoized)
-- [374. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes](#374-test_scan_self_visibilitypy-a-sequential-scan-does-not-see-its-own-or-a-later-commands-writes)
+- [374. test_docs_sql_blocks.py: every sql block in the how-to, user guide and SQL reference runs as written](#374-test_docs_sql_blockspy-every-sql-block-in-the-how-to-user-guide-and-sql-reference-runs-as-written)
+- [375. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use](#375-test_row_number_givebackpy-a-short-transaction-gives-back-the-row-numbers-it-did-not-use)
+- [376. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes](#376-test_scan_self_visibilitypy-a-sequential-scan-does-not-see-its-own-or-a-later-commands-writes)
 
 ## 1. How to read a test in here
 
@@ -10276,6 +10278,7 @@ Every test reads one value from a module fixture that builds a private database 
 | `test_delete_over_three_row_groups_between_vacuum_steps_three_counts_use_their_scans` | delete over three row groups between vacuum's two steps: the three counts use an index-only scan, a plain index scan and a seq scan (#2171) |
 | `test_delete_over_three_row_groups_between_vacuum_steps_index_only_plain_index_and_seq_scan_counts_agree` | delete over three row groups between vacuum's two steps: index-only, plain index and seq scan counts agree (#2171) |
 | `test_2170_premise_group_1_set_group_2_not_yet_set_before_hold` | premise: row group 1's 67 blocks are set and row group 2's 68 blocks are not, before the hold (#2170) |
+| `test_2170_premise_group_2_spans_68_whole_blocks` | premise: the second INSERT's row group spans 68 whole blocks, found from its rows' item pointers: where it starts depends on how many row numbers the first INSERT gave back (#2180) |
 | `test_2170_premise_vacuum_paused_before_its_set` | premise: the VACUUM paused before its set (#2170) |
 | `test_2170_premise_delete_committed_while_paused` | premise: the DELETE of blocks 1 and 5 committed while the VACUUM was paused (#2170) |
 | `test_2170_blocks_1_and_5_not_all_visible_after` | blocks 1 and 5, which hold the deleted rows, are not all-visible after the VACUUM (#2170) |
@@ -16083,7 +16086,63 @@ Removal proof, in both harnesses on PG 17 and 18: on main the two cost checks ar
 | `test_the_unique_check_sees_another_sessions_group` | a unique check that probed once in the statement still finds the group another session flushed afterwards, waits for it to commit, and refuses the duplicate with 23505 |
 | `test_no_backend_was_terminated` | no backend was terminated by a signal |
 
-## 374. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes
+## 374. test_docs_sql_blocks.py: every sql block in the how-to, user guide and SQL reference runs as written
+
+The twin of `test/docs_sql_blocks.sh`, with the same 10 check names (#2093). #2159 fixed the eight examples #2093 listed, each with its own check. Nothing ran the other blocks of the three pages. This file runs all of them: each page in a fresh database with the extension created, its blocks in page order, each on its own connection, with `'/data/` and `'/tmp/` moved into a directory the server can write.
+
+A page says what a block needs with an HTML comment directly above its fence. `<!-- doc-run: needs: WHAT -->` marks a block that needs an outside resource (an object store, an Iceberg table or REST catalog, hll, pg_partman, a role), and the block is not run. `<!-- doc-run: fixture` ... `-->` holds SQL that runs before the block and makes the tables and files the page does not. One need a server can answer is read: `needs: PostgreSQL 18 or later` runs the block on 18 and later, and skips it before (`pgcolumnar.analyze` needs 18). Any other `doc-run:` comment, or one that is not directly above a sql fence, is refused.
+
+This file reads the pages with its own parser and runs each block through psycopg, split into statements as psql splits them (not inside quotes, dollar quotes or comments). `\gexec` is run as psql runs it; `\set ON_ERROR_STOP` and `\timing` are skipped; any other meta-command fails its block. The how-to and the SQL reference run `ALTER SYSTEM`, and the worker's cluster is shared, so the fixture resets every setting postgresql.auto.conf did not hold before the pages ran. It first reset only the how-to's two, and the SQL reference's `objstore_allowed_endpoints` reached `test_objstore_allowlist.py`, which reads its default (CI on #2312; reproduced on PG 17 by running the two files in one session, green with the fix).
+
+Red on main's pages, in both harnesses on PG 18: the three run checks, with the same 77 blocks failing in each. With one fix reverted (the SQL reference's `parallel_copy` example creating `events` again), the SQL reference's run check is red. With a marker misspelt `need:`, the how-to's marker and run checks are red. With a marker above a paragraph, the user guide's marker check is red. With the how-to's `analyze` example, marked for PostgreSQL 18, pointed at a missing table, its run check is red on 18, so the block is run there.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_server_reports_its_major` | premise: the server's major, read from `server_version_num`, is a number from 13 up |
+| `test_the_runner_reads_every_sql_fence_of_the_how_to` | premise: the reader finds as many sql blocks in how-to.md as a fence count by a second rule |
+| `test_the_runner_reads_every_sql_fence_of_the_user_guide` | premise: the same for user-guide.md |
+| `test_the_runner_reads_every_sql_fence_of_the_sql_reference` | premise: the same for sql-reference.md |
+| `test_how_to_doc_run_markers` | every `doc-run:` comment in how-to.md is `needs:` with a resource or `fixture` with SQL, directly above a sql fence |
+| `test_user_guide_doc_run_markers` | the same for user-guide.md |
+| `test_sql_reference_doc_run_markers` | the same for sql-reference.md |
+| `test_how_to_blocks_run_as_written` | every block of how-to.md not marked `needs:` runs, after its fixture if it has one |
+| `test_user_guide_blocks_run_as_written` | the same for user-guide.md |
+| `test_sql_reference_blocks_run_as_written` | the same for sql-reference.md |
+
+## 375. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use
+
+The twin of `test/row_number_giveback.sh`, with the same 58 check names (#2180). The writer reserves a whole `stripe_row_limit` of row numbers when a stripe's first row is buffered. A flush that ended the reservation early left the unused tail as a gap, so every single-row transaction used up `stripe_row_limit` row numbers. The flush that ends a reservation now gives back the tail, rounded up to the next block of 291, when no other reservation has been made since (`PgColumnarGiveBackRowNumbers`). A kept flush (#1360) keeps its reservation and gives back nothing.
+
+A private cluster, because two tests crash it. Removal proof, in both harnesses on PG 18: with the give-back call disabled (main's behaviour), the one-block-each check is red; without the "no one reserved since" check, the flush-after-another-reservation check and the concurrent-writer check are red; with a give-back on the kept flush too, the kept-buffer check is red (606 rows, 605 item pointers); with the give-back one row too far, six checks are red; with no rounding, the one-block-each check is red.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_row_number_formula_inverts_row_tid` | premise: block × 291 + offset − 1 maps `row_tid`'s answers back to 1, 290, 291, 150001 and 1249835482844 |
+| `test_single_row_transactions_use_one_block_each` | 1000 single-row transactions take rows 1 to 290709, one block each, and an index scan finds all 1000. On main they take rows up to 149850001 |
+| `test_a_give_back_from_an_exact_block_edge` | after rows 1..290 in one statement, which end exactly on a block edge, the next row is 291, not 582 |
+| `test_vacuum_leaves_a_block_with_a_free_row_number_unset` | after rows 1..1000 and a VACUUM, blocks 1 and 2 are all-visible and blocks 0 (row 0 unused) and 3 (free row numbers after row 1000) are not: the full-block rule the rounding stands in for |
+| `test_the_next_writers_block_is_not_all_visible` | the next writer's row lands in block 4, after the given-back range, and that block is not all-visible |
+| `test_a_savepoint_rollback_keeps_its_rows_numbers` | the row numbers of rows rolled back to a savepoint are never taken by a later row, and an index scan finds none of their keys |
+| `test_an_aborted_transaction_keeps_its_rows_numbers` | the row numbers of an aborted transaction's rows are never taken by a later row |
+| `test_a_kept_buffer_gives_back_nothing` | a statement whose buffer is written under an EXCEPTION block that raises, at a block boundary, while another session writes: 606 rows, 606 item pointers |
+| `test_a_flush_after_another_reservation_gives_back_nothing` | writer A is held by an AFTER ROW trigger between its reservation and its flush while writer B reserves and commits; then a writer of 1000 rows at `stripe_row_limit` 1000: 1002 rows, 1002 item pointers. Without the "no one reserved since" check A's flush moves the next row number back below B's reservation and one row collides |
+| `test_concurrent_writers_never_share_an_item_pointer` | three sessions of 300 single-row transactions each: 900 rows, 900 item pointers, and an index scan returns what a sequential scan does |
+| `test_no_new_row_lands_in_an_all_visible_block[an INSERT]` | after a VACUUM marks blocks all-visible, an index-only scan in another session counts only the committed rows while an INSERT's transaction is open, the writer commits, and inside its transaction none of its new rows lies in a block marked all-visible (with a premise that it wrote some) |
+| `test_no_new_row_lands_in_an_all_visible_block[a COPY]` | the same for a `COPY` |
+| `test_no_new_row_lands_in_an_all_visible_block[an import_parquet]` | the same for `import_parquet` |
+| `test_no_new_row_lands_in_an_all_visible_block[a compact_rewrite]` | the same for `compact_rewrite`, which does not clear the blocks its new rows land in |
+| `test_no_new_row_lands_in_an_all_visible_block[a recluster]` | the same for `recluster` |
+| `test_the_test_hooks_limits` | `reserve_row_numbers_test` refuses a non-superuser granted EXECUTE (42501), moves forward so the next row lands at 5000, and refuses a move backward (22023), a heap table (42809) and a number past the end (22003) |
+| `test_a_crash_after_a_give_back` | after a crash, committed rows keep their row numbers, and later rows take new item pointers |
+| `test_a_crash_with_an_open_writer` | a writer killed with its transaction open after a flush: later rows take item pointers no other row has, and the index finds none of the killed writer's keys |
+| `test_the_first_row_after_a_crash_lands_where_the_give_backs_left_it` | after ten committed single-row transactions and a crash, row 11 lands at 2910, where their WAL-logged give-backs left the next row number |
+| `test_the_test_hooks_move_survives_a_crash` | the test hook's move to 5000, killed at once with kill -9, survives recovery: the hook flushes its own WAL |
+
+## 376. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes
 The twin of `test/scan_self_visibility.sh`, with the same 50 check names (#2267, #2247 part B). A cursor's scan runs under the snapshot taken at DECLARE, and a query inside a writing statement runs under that statement's snapshot, so neither may see rows or delete marks a command at or after its snapshot's command id wrote. The sequential paths -- the table AM scan, the custom scan and the vector aggregate -- read every flushed row and mark. They now correct each group's delete mask from #2247's registry (`PgColumnarCidAdjustGroupMask`), and the vector aggregate reads a registry-affected group instead of answering from its row count and zone maps (`PgColumnarCidGroupAffected`). Every answer is compared with the same statements on a heap copy. `same` refuses two identical errors, so a statement failing on both tables compares nothing.
 
 A group that one hidden run covers whole is skipped unread (`PgColumnarCidGroupHidden`), by the reader and the projection scan's base liveness cache, which also gets the mask correction. Neither the correction nor the skip applies in an index build, which indexes every row not dead to every transaction (round 3 of the review: the skip emptied indexes rebuilt by ALTER COLUMN ... TYPE, and the correction let a UNIQUE constraint added with the rewrite accept duplicates) (OffgridwithJD, review of #2309: a write of more than one stripe flushes groups mid-statement, and reading every one of them on every function call made the statement quadratic).

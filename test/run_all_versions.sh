@@ -85,6 +85,7 @@ SUITES=(
 	dependency_estimate
 	differential
 	doc_parallel_premise
+	docs_sql_blocks
 	docs_style
 	drop_cleanup
 	eager_ordering_record
@@ -316,6 +317,7 @@ SUITES=(
 	rls_direct_storage
 	rls_query_paths
 	rollup
+	row_number_giveback
 	row_triggers
 	savepoint_flush
 	scan_decode_cost

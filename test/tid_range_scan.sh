@@ -50,7 +50,12 @@ for pred in "ctid >= '$LAST'" "ctid >= '$MID_A' AND ctid <= '$MID_B'" "ctid < '$
             "ctid >= '($BLK,7)' AND ctid < '($BLK,7)'" \
             "ctid < '($BLK,0)'" "ctid >= '($BLK,400)'" "ctid <= '($BLK,400)'" \
             "ctid > '($BLK,65535)'" "ctid >= '($BLK,291)' AND ctid <= '($BLK,292)'"; do
-	check "a ctid range returns what the per-row filter returns: ${pred//$LAST/LAST}" \
+	# The name gives each computed bound by its role, not its value: the values
+	# move whenever the writer numbers rows differently (#2180), and the ledger
+	# keys a check by its name.
+	name="${pred//$LAST/LAST}"; name="${name//$MID_A/MID_A}"; name="${name//$MID_B/MID_B}"
+	name="${name//$END/END}"; name="${name//($BLK,/(BLK,}"
+	check "a ctid range returns what the per-row filter returns: $name" \
 		"$(hash "$pred" on)" "$(hash "$pred" off)"
 done
 
@@ -177,7 +182,8 @@ MOVED="$(tid_of 390001)"
 check "premise: compaction gave the surviving rows new addresses" \
 	"$([ "$MOVED" != "$LAST" ] && echo moved || echo "kept $MOVED")" "moved"
 for pred in "ctid >= '$LAST'" "ctid >= '$MOVED'" "ctid >= '$MID_A' AND ctid <= '$MOVED'"; do
-	check "after compaction a ctid range returns what the filter returns: ${pred//$LAST/LAST}" \
+	name="${pred//$LAST/LAST}"; name="${name//$MOVED/MOVED}"; name="${name//$MID_A/MID_A}"	# roles, not values (#2180)
+	check "after compaction a ctid range returns what the filter returns: $name" \
 		"$(hash "$pred" on)" "$(hash "$pred" off)"
 done
 
