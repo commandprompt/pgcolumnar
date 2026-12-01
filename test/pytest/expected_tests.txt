@@ -2952,4 +2952,9 @@ guard_tests 915
 # cluster_tests 7063 -> 7065 for #2204's two tests in test_parallel_copy.py (the slot refusal pages quote
 # both messages; four workers are refused for the coordinator at max_worker_processes = 2), by collection
 # over the cluster files (the complement of NO_CLUSTER) on #2159's head b47d956b: 6881 tests collected.
-cluster_tests 7065
+# cluster_tests 7065 -> 7082 for #2298 in test_rewrite_snapshot.py: a snapshot older than a whole-table rewrite,
+# in another session. The two heap controls, one test per verb for vacuum, vacuum_sorted, cluster and
+# cluster_hilbert (4), the delete before the rewrite, the delete in progress, the rewriter's xmin, a newer snapshot
+# with an older transaction open, one test per read path (agg, idx, tid, tidr, proj: 5), the older snapshot's
+# INSERT, and the daemon arm: 17, by collection of that file (18 -> 35).
+cluster_tests 7082

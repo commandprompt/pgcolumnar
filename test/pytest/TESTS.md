@@ -15707,6 +15707,27 @@ Removal proof, each failing a test here:
 
 `compact_rewrite`, `recluster`, `cluster`, `vacuum` and `vacuum_sorted` read the newest committed rows and write them as the calling transaction's own. On main before the fix, a REPEATABLE READ transaction that ran one counted a row another session inserted after its snapshot and lost a row another session deleted after it (#2167). Heap's `CLUSTER` keeps both as the snapshot saw them. At REPEATABLE READ and SERIALIZABLE the verb now raises 40001 when its read and the transaction's snapshot differ over the groups it rewrites, and runs when they agree. The maintenance daemon forces READ COMMITTED, as core's autovacuum does.
 
+A second part (#2298) is about another session's snapshot. `vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` move the table to a new relfilenode, in row groups the rewriting transaction owns, and drop the old storage at commit. On main, a REPEATABLE READ snapshot taken before the rewrite, on a table it had not touched, then read 0 rows with no error (`ok|0|-`), where heap's `VACUUM FULL` and `CLUSTER` keep its rows. The rewrite now stamps its transaction into the new metapage, and a read whose snapshot cannot see that transaction raises 40001. Session A takes its snapshot on `rs_other`; every table holds a = 1..3000 less every third row (2000 rows); answers are `count|md5` of the rows.
+
+Removal proof for that part, PG 17 and PG 18, both harnesses, the same check names red in each:
+
+| mutant | red |
+| --- | --- |
+| no fix: main's `src/` | the 12 refusal arms: four verbs, the delete before the rewrite, the in-progress delete, the rewriter's xmin, and the five paths |
+| no stamp in `pgcolumnar_compact_relation` | 10: every arm that runs `vacuum` or `vacuum_sorted` |
+| no stamp in `pgcolumnar_compact_relation_curve` | 2: `cluster` and `cluster_hilbert` |
+| the stamp before `RelationSetNewRelfilenumber` (it lands on the old metapage) | the 12 refusal arms |
+| no check in `PgColumnarBeginReadWithStorage` | 8: the scans of the four verb arms, the two delete arms, the xmin arm and the projection path |
+| no check in `pgcolumnar_fetch_row` | the `idx` and `tid` paths |
+| no check in `PgColumnarBeginAggScan` | the `agg` path |
+| no check in `pgcolumnar_scan_set_tidrange` | the `tidr` path |
+| the rewriting transaction not exempt | 18 in the shell (each verb refuses its own read of the storage it just wrote, so it fails); in both, the #2167 arms `all five verbs run` and `cluster runs after the transaction's own insert and delete`, and the in-progress arm |
+| no `XidInMVCCSnapshot` test (refuse every rewrite not older than the xmin) | `a snapshot taken after pgcolumnar.vacuum committed reads the table while an older transaction is still open` |
+| `PrecedesOrEquals` for the xmin test | `a snapshot whose xmin is the rewriting transaction's xid raises 40001`, and 9 more where the snapshot's xmin happened to be the rewriter |
+| the stamp also set by `compact_rewrite` (over-apply) | the daemon arm |
+
+Three mutants pass and are equivalent for any reachable state: the stamp taking the current subtransaction's xid instead of the top-level one (a subtransaction's xid is visible exactly when its top-level transaction commits), no `FullTransactionIdIsNormal` early return (an unstamped 0 precedes every xmin, so the widened test returns the same; the early return only skips a lock), and no widened-xmin test (it differs only for a stamp more than 2^31 transactions old).
+
 ### Every test
 
 Each arm reads `ok|<A's count|sum after the verb>|<count|sum after commit>`, or `<SQLSTATE>|<message>|<count|sum after the rollback>`. The table holds ids 1-50 (sum 1275), with 51-60 deleted. Session B commits its change after A's snapshot and before A's verb. Both sessions run with a statement_timeout and a lock_timeout.
@@ -15731,6 +15752,16 @@ Each arm reads `ok|<A's count|sum after the verb>|<count|sum after commit>`, or 
 | `test_cluster_runs_after_own_writes` | the same for `cluster` |
 | `test_read_committed_sees_what_its_statement_sees` | control: at READ COMMITTED, `recluster` runs and A sees B's insert and delete, as any statement would |
 | `test_the_daemon_runs_at_read_committed` | with `default_transaction_isolation = 'repeatable read'` set by ALTER SYSTEM, the daemon's `compact_rewrite` rewrites a group that a delete changed during its 3 s hold, and logs the rewrite, not a skip. Settings are reset at the end |
+| `test_heap_vacuum_full_keeps_an_older_snapshot` | control (#2298): a REPEATABLE READ snapshot taken on another table before heap's `VACUUM FULL` still reads the 2000 rows and their hash |
+| `test_heap_cluster_keeps_an_older_snapshot` | control (#2298): the same across heap's `CLUSTER` |
+| `test_an_older_snapshot_is_refused_after_a_rewrite[vacuum]` and its `vacuum_sorted`, `cluster` and `cluster_hilbert` cases | the verb moves the table to a new storage id (premise); a new snapshot afterwards reads the heap twin's count and hash (control); the older snapshot raises 40001 with the message. On main it read `ok|0|-` |
+| `test_a_delete_after_the_snapshot_before_the_rewrite` | heap keeps a row deleted after the snapshot and before `VACUUM FULL` visible to it (control); `pgcolumnar.vacuum` copies only the 1999 rows, so the older snapshot raises 40001 instead; a new snapshot reads the heap twin's 1999 rows |
+| `test_a_delete_in_progress_during_the_rewrite` | `pgcolumnar.vacuum` waits for an uncommitted delete: lock_timeout 1 s raises 55P03 and the storage id is unchanged (premise). Once the delete commits the vacuum runs, the older snapshot raises 40001, and a new snapshot reads 1999 rows |
+| `test_a_snapshot_whose_xmin_is_the_rewriter` | the rewriting transaction already had its xid when the snapshot was taken, so the snapshot's xmin is that xid (premise); it raises 40001 |
+| `test_a_newer_snapshot_with_an_older_transaction_open` | a snapshot taken after the vacuum committed, while an older transaction holds an xid, has that xid as its xmin (premise) and reads the rows |
+| `test_every_read_path_refuses[agg]` and its `idx`, `tid`, `tidr` and `proj` cases | the older snapshot's own EXPLAIN, after the vacuum, shows the vectorized aggregate, an index scan, a TID scan, a TID range scan, or the projection scan (premise; the index and TID cases turn the custom scan off); the query then raises 40001 |
+| `test_an_older_snapshot_can_still_insert` | control: the older snapshot's INSERT, which reads nothing, is not refused |
+| `test_the_daemon_keeps_an_older_snapshot` | with the daemon on, its `compact_rewrite` of the table is logged, the storage id is unchanged, and a snapshot taken before it reads the rows it saw |
 
 ## 366. test_vacuum_retire_visibility.py: a reader during lazy VACUUM's retirement does not bring back a deleted row as NULLs
 

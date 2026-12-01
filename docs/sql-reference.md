@@ -119,6 +119,10 @@ whose `max_groups` does limit how many row groups are rewritten.
 SELECT pgcolumnar.vacuum('events');
 ```
 
+A transaction whose snapshot is older than the rewrite's commit cannot read the table
+afterwards: its reads fail with `serialization_failure` (40001), and a retry
+succeeds. See [limitations](limitations.md) (#2298).
+
 ### pgcolumnar.vacuum_sorted(tablename regclass, VARIADIC sort_columns name[])
 
 Compacts a columnar table and stores its rows sorted ascending (NULLS LAST) on
@@ -164,6 +168,10 @@ reorder, and no operation maintains it. Read
 [`pgcolumnar.sort_status`](#pgcolumnarsort_statusrel-regclass) to measure how
 much of the order remains.
 
+A transaction whose snapshot is older than the rewrite's commit cannot read the table
+afterwards: its reads fail with `serialization_failure` (40001), and a retry
+succeeds. See [limitations](limitations.md) (#2298).
+
 ### pgcolumnar.cluster(tablename regclass, VARIADIC columns name[])
 
 Rewrites a columnar table with its rows ordered by a Z-order (Morton)
@@ -183,6 +191,10 @@ to reorder a live table without an exclusive lock.
 SELECT pgcolumnar.cluster('events', 'customer_id', 'ts');
 ```
 
+A transaction whose snapshot is older than the rewrite's commit cannot read the table
+afterwards: its reads fail with `serialization_failure` (40001), and a retry
+succeeds. See [limitations](limitations.md) (#2298).
+
 ### pgcolumnar.cluster_hilbert(tablename regclass, VARIADIC columns name[])
 
 The same reorganisation on the Hilbert curve instead of the Z-order one. Take it
@@ -201,6 +213,10 @@ Hilbert curve, plain `cluster` and `recluster` on the same key maintain that
 curve rather than converting it back. `vacuum_sorted` leaves the table alone,
 and the maintenance daemon re-clusters it with Hilbert. To switch curves, name
 the other verb, or recluster on a different key.
+
+A transaction whose snapshot is older than the rewrite's commit cannot read the table
+afterwards: its reads fail with `serialization_failure` (40001), and a retry
+succeeds. See [limitations](limitations.md) (#2298).
 
 ### pgcolumnar.recluster(tablename regclass, VARIADIC columns name[]) returns bigint
 
