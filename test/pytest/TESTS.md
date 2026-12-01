@@ -16105,7 +16105,7 @@ Removal proof, in both harnesses on PG 17, the same counts in each: main's `src`
 | `test_scan_cursor_reads_a_group_of_two_commands[off]` | the same, custom scan off. Red without the mask's per-row hiding |
 | `test_scan_projection_long_write_premise_plans_the_projection` | premise: the function's range query plans `Columnar Projection: p` |
 | `test_scan_projection_function_inside_a_long_delete` | a STABLE function's query through the projection, inside a DELETE of 2500 rows (two and a half stripes), answers once, as heap. On main 506 distinct answers |
-| `test_scan_projection_function_inside_a_long_insert` | the same inside an INSERT of 2500 rows |
+| `test_scan_projection_function_inside_a_long_insert` | the same inside an INSERT of 1500 rows, which still flushes a stripe mid-statement |
 | `test_scan_cursor_does_not_lose_rows_to_another_table[on]` | a cursor on one table reads what heap reads after another table's later INSERT of 2500 rows, whose row numbers overlap (custom scan on). Red when the whole-group test ignores the storage |
 | `test_scan_cursor_does_not_lose_rows_to_another_table[off]` | the same, custom scan off |
 | `test_scan_function_inside_an_update_reads_bounded_buffers[on-8]` | an UPDATE of 300 rows whose STABLE function scans the table fetches at most 8x the buffers of 300 plain scans (about 2.4x; 32x without the skips), custom scan on |

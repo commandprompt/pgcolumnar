@@ -166,7 +166,7 @@ def _projection_long_write(dsn, r):
         "WITH d AS (DELETE FROM %t WHERE id <= 2500 RETURNING sum_rng('%t') AS n) "
         "SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM d", "ROLLBACK"])
     r["plw insert"] = _same(dsn, ["BEGIN"] + PJ + [
-        "WITH i AS (INSERT INTO %t SELECT g, g, g % 500 FROM generate_series(50001, 52500) g "
+        "WITH i AS (INSERT INTO %t SELECT g, g, g % 500 FROM generate_series(50001, 51500) g "
         "RETURNING sum_rng('%t') AS n) SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM i",
         "ROLLBACK"])
 
@@ -419,7 +419,7 @@ def test_scan_projection_function_inside_a_long_delete(ssv, expect):
 
 def test_scan_projection_function_inside_a_long_insert(ssv, expect):
     expect.text(ssv["plw insert"], "same",
-                "a STABLE function's query through a projection scan inside an INSERT of 2500 rows does not see the "
+                "a STABLE function's query through a projection scan inside an INSERT of 1500 rows does not see the "
                 "INSERT, as heap does")
 
 

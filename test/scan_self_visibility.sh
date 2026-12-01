@@ -158,7 +158,9 @@ check "a cursor through a projection scan declared before an INSERT does not rea
 # OffgridwithJD, review of #2309: a write of more than one stripe flushes groups
 # mid-statement, so a projection scan the statement's function starts afterwards
 # reads them, through the projection's storage and the base table's liveness.
-# 2500 rows are two and a half stripes.
+# The DELETE takes 2500 rows, two and a half stripes; the INSERT 1500, which
+# still flushes a stripe mid-statement and stays well inside the statement
+# timeout on PG 18 (40 s for 2500 rows there, 15 s for 1500).
 for am in pgcolumnar heap; do
 	psql_run "$SET DROP TABLE IF EXISTS ssv_$am CASCADE; CREATE TABLE ssv_$am (id int, v int, c int) USING $am;
 	          INSERT INTO ssv_$am SELECT g, g, g % 500 FROM generate_series(1, 10000) g;"
@@ -174,8 +176,8 @@ check "premise: the function's range query plans the projection p" \
 check "a STABLE function's query through a projection scan inside a DELETE of 2500 rows does not see the DELETE, as heap does" \
 	"$(same "BEGIN; $PJ WITH d AS (DELETE FROM %t WHERE id <= 2500 RETURNING sum_rng('%t') AS n)
 	         SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM d; ROLLBACK;")" "same"
-check "a STABLE function's query through a projection scan inside an INSERT of 2500 rows does not see the INSERT, as heap does" \
-	"$(same "BEGIN; $PJ WITH i AS (INSERT INTO %t SELECT g, g, g % 500 FROM generate_series(50001, 52500) g RETURNING sum_rng('%t') AS n)
+check "a STABLE function's query through a projection scan inside an INSERT of 1500 rows does not see the INSERT, as heap does" \
+	"$(same "BEGIN; $PJ WITH i AS (INSERT INTO %t SELECT g, g, g % 500 FROM generate_series(50001, 51500) g RETURNING sum_rng('%t') AS n)
 	         SELECT count(DISTINCT n) || '|' || min(n) || '|' || max(n) FROM i; ROLLBACK;")" "same"
 
 # ---- shape 4: a STABLE function's sequential query inside a writing statement ---
