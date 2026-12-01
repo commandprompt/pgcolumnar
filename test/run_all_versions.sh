@@ -85,6 +85,7 @@ SUITES=(
 	dependency_estimate
 	differential
 	doc_parallel_premise
+	docs_sql_blocks
 	docs_style
 	drop_cleanup
 	eager_ordering_record
