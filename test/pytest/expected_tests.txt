@@ -2869,4 +2869,6 @@ guard_tests 910
 # (15 tests), and test_index_only.py the premise test_2170_premise_group_2_spans_68_whole_blocks, by collection.
 # restated after the merge of origin/main 7b41691d (#2289): 6856 + 16 = 6872.
 # restated after the merge of origin/main 3282f02b (#2269): 6916 + 16 = 6932.
-cluster_tests 6932
+# cluster_tests 6932 -> 6937 for the review of #2299 in test_row_number_giveback.py: an exact block edge, the
+# full-block rule, the next writer's block, the first row after a crash, and the test hook after a crash.
+cluster_tests 6937

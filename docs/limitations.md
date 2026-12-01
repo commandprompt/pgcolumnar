@@ -491,8 +491,10 @@ returning no rows.
 - The writer reserves row numbers one whole row group at a time. A row group
   may hold fewer than `stripe_row_limit` rows. Its flush then gives back the
   unused row numbers from the next block on, unless another writer has
-  reserved since (#2180). A block holds 291 row numbers at the default 8 kB
-  block size. The space is finite. A row number maps to an item pointer, so
+  reserved since (#2180). A statement that fails after it reserved, or a
+  savepoint rolled back over it, gives back nothing, and leaves a gap of a whole
+  `stripe_row_limit`. A block holds 291 row numbers at the default 8 kB block
+  size. The space is finite. A row number maps to an item pointer, so
   about 1.25 trillion row numbers exist at the default block size. A
   transaction that writes alone uses up at least one block, however few rows it
   writes: room for about 4.3 billion single-row transactions. Writers whose

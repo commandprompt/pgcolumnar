@@ -143,6 +143,19 @@ def r(gb):
                                     "count(DISTINCT (ctid::text::point)[0]) FROM gb")
     out["gb index"] = _one(cluster, "SELECT count(*) FROM gb WHERE id > 0", IOS)
 
+    _run(cluster, "CREATE TABLE eg (id int) USING pgcolumnar", "INSERT INTO eg SELECT generate_series(1, 290)")
+    out["edge"] = f"{_one(cluster, f'SELECT max({RN}) FROM eg')}|" \
+                  f"{_one(cluster, f'INSERT INTO eg VALUES (291) RETURNING {RN}')}"
+    _run(cluster, "CREATE TABLE fb (id int, pad int) USING pgcolumnar", "CREATE INDEX fb_id ON fb (id)",
+         "INSERT INTO fb SELECT g, g FROM generate_series(1, 1000) g")
+    _settle_horizon(cluster)
+    _run(cluster, "VACUUM fb")
+    out["full block"] = _one(cluster, "SELECT string_agg(b || ':' || pgcolumnar.vm_is_visible('fb', b), ' ' ORDER BY b) "
+                                      "FROM generate_series(0, 3) b")
+    _run(cluster, "INSERT INTO fb VALUES (1001, 0)")
+    out["next block"] = _one(cluster, "SELECT (ctid::text::point)[0]::int || ':' || "
+                                      "pgcolumnar.vm_is_visible('fb', (ctid::text::point)[0]::int) FROM fb WHERE id = 1001")
+
     _run(cluster, "CREATE TABLE sp (id int, v text) USING pgcolumnar", "CREATE INDEX sp_id ON sp (id)")
     with psycopg.connect(cluster.dsn(), autocommit=True) as c:
         c.execute("BEGIN")
@@ -247,6 +260,13 @@ def r(gb):
         before = _one(cluster, "SELECT count(*) FROM vt")
         t = _held(cluster, writer.format(file=parquet), "vm_arm_hold", 6)
         got = _one(cluster, "SELECT count(*) FROM vt WHERE id > 0", IOS)
+        with psycopg.connect(cluster.dsn(), autocommit=True) as c:
+            for st in IOS:
+                c.execute(st)
+            lines = [row[0] for row in c.execute("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
+                                                 "SELECT count(*) FROM vt WHERE id > 0").fetchall()]
+        fetches = [int(x.split("Heap Fetches:")[1]) for x in lines if "Heap Fetches:" in x]
+        out[("fetched", name)] = "yes" if fetches and fetches[0] > 0 else f"Heap Fetches: {fetches[0] if fetches else 'none'}"
         t.join()
         out[("writer", name)] = 0 if t.error is None else t.error
         out[("vm", name)] = (got, before)
@@ -267,7 +287,9 @@ def r(gb):
     _crash_and_restart(cluster)
     out["cr up"] = _one(cluster, "SELECT 1")
     out["cr kept"] = (_one(cluster, f"SELECT string_agg({RN}::text, ',' ORDER BY id) FROM cr"), cr_before)
-    _loop(cluster, "cr", 11, 20)
+    _run(cluster, "INSERT INTO cr VALUES (11)")
+    out["cr row 11"] = _one(cluster, f"SELECT {RN} FROM cr WHERE id = 11")
+    _loop(cluster, "cr", 12, 20)
     out["cr new"] = _one(cluster, "SELECT count(*) || '|' || count(DISTINCT ctid) FROM cr")
 
     _run(cluster, "CREATE TABLE ca (id int) USING pgcolumnar", "CREATE INDEX ca_id ON ca (id)",
@@ -281,6 +303,10 @@ def r(gb):
     out["ca distinct"] = _one(cluster, "SELECT count(*) || '|' || count(DISTINCT ctid) FROM ca")
     out["ca index"] = _one(cluster, "SELECT count(*) || '|' || count(*) FILTER (WHERE id BETWEEN 100 AND 104) "
                                     "FROM ca WHERE id > 0", IOS)
+    _run(cluster, "CREATE TABLE hc (id int) USING pgcolumnar", "SELECT pgcolumnar.reserve_row_numbers_test('hc', 5000)")
+    _crash_and_restart(cluster)
+    out["hc up"] = _one(cluster, "SELECT 1")
+    out["hc row"] = _one(cluster, f"INSERT INTO hc VALUES (1) RETURNING {RN}")
     return out
 
 
@@ -336,6 +362,8 @@ def test_no_new_row_lands_in_an_all_visible_block(r, expect, name):
     got, before = r[("vm", name)]
     expect.num(got, before,
                f"{name} with its transaction open: another session's index-only scan counts only the committed rows")
+    expect.text(r[("fetched", name)], "yes",
+                "and that index-only scan read the heap for some rows, the writer's new ones among them")
 
 
 def test_the_test_hooks_limits(r, expect):
@@ -362,3 +390,30 @@ def test_a_crash_with_an_open_writer(r, expect):
     expect.text(r["ca index"], "32|0",
                 "and every index entry leads to at most one live row: the index finds 32 rows and none of the "
                 "killed writer's keys")
+
+
+def test_a_give_back_from_an_exact_block_edge(r, expect):
+    expect.text(r["edge"], "290|291",
+                "a statement whose rows end exactly on a block edge gives back from that edge: after rows 1..290 the "
+                "next row is 291")
+
+
+def test_vacuum_leaves_a_block_with_a_free_row_number_unset(r, expect):
+    expect.text(r["full block"], "0:false 1:true 2:true 3:false",
+                "VACUUM leaves a block with a free row number unset: after rows 1..1000, blocks 1 and 2 are all-visible "
+                "and blocks 0 and 3 are not")
+
+
+def test_the_next_writers_block_is_not_all_visible(r, expect):
+    expect.text(r["next block"], "4:false",
+                "the next writer's row lands in the block after the given-back range, and that block is not all-visible")
+
+
+def test_the_first_row_after_a_crash_lands_where_the_give_backs_left_it(r, expect):
+    expect.num(r["cr row 11"], 2910,
+               "the first row after the crash lands where the committed give-backs left the next row number, 2910")
+
+
+def test_the_test_hooks_move_survives_a_crash(r, expect):
+    expect.num(r["hc up"], 1, "premise: the server came back after the crash right after the test hook")
+    expect.num(r["hc row"], 5000, "the test hook's move survives a crash right after it: the next row lands at 5000")

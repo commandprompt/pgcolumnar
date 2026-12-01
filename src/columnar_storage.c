@@ -166,9 +166,13 @@ PgColumnarStorageId(Relation rel)
  *		The numbers given back were never handed out as item pointers, so no
  *		index can hold one, and the metapage write need not be undone if the
  *		writer's transaction aborts. The next reservation starts in a block that
- *		held no row, so its rows never land in a block VACUUM may have marked
- *		all-visible: the online rewrites do not clear the blocks their new rows
- *		land in, and the table AM's insert paths are not the only writers.
+ *		held no row. That is defence in depth, not what keeps a new row out of
+ *		an all-visible block today: VACUUM sets a block's bit only when every
+ *		row number in it belongs to a run of all-visible row groups
+ *		(columnar_visibilitymap.c), so a block with a free row number is never
+ *		all-visible, and a reservation starts at a free row number. The rounding
+ *		keeps that true if VACUUM ever marks a partly filled block, since the
+ *		online rewrites do not clear the blocks their new rows land in.
  *
  *		"No one reserved since" is reservedRowNumber == reservationEnd. Another
  *		writer can bring it back to exactly reservationEnd only by giving back a
@@ -832,6 +836,7 @@ pgcolumnar_reserve_row_numbers_test(PG_FUNCTION_ARGS)
 	Page		page;
 	PgColumnarMetapage *meta;
 	uint64		current;
+	XLogRecPtr	recptr = InvalidXLogRecPtr;
 
 	if (!superuser())
 		ereport(ERROR,
@@ -873,13 +878,20 @@ pgcolumnar_reserve_row_numbers_test(PG_FUNCTION_ARGS)
 	MarkBufferDirty(buffer);
 	if (RelationNeedsWAL(rel))
 	{
-		XLogRecPtr	recptr = log_newpage_buffer(buffer, true);
-
+		recptr = log_newpage_buffer(buffer, true);
 		PageSetLSN(page, recptr);
 	}
 	END_CRIT_SECTION();
 
 	UnlockReleaseBuffer(buffer);
+
+	/*
+	 * The calling transaction usually has no xid, so its commit flushes no WAL,
+	 * and a crash right after would lose the move (OffgridwithJD, review of
+	 * #2299). Flush it here, so a crash test can rely on it.
+	 */
+	if (recptr != InvalidXLogRecPtr)
+		XLogFlush(recptr);
 	table_close(rel, ShareUpdateExclusiveLock);
 	PG_RETURN_INT64(next);
 }

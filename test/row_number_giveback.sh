@@ -24,6 +24,13 @@ pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 # the row number an item pointer maps to: row r is (r / 291, r % 291 + 1)
 RN="((ctid::text::point)[0]::bigint * 291 + (ctid::text::point)[1]::bigint - 1)"
 RT="((t::text::point)[0]::bigint * 291 + (t::text::point)[1]::bigint - 1)"	# the same, over a column t
+settle_horizon() {	# wait until no other session holds a snapshot older than now (as #2293)
+	local x i old="SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
+	x="$(q "SELECT txid_current() % 4294967296;")"
+	old="$old AND (age(backend_xmin) > age('$x'::xid) OR age(backend_xid) > age('$x'::xid))"
+	for i in $(seq 1 600); do [ "$(q "$old;")" = "0" ] && return 0; sleep 0.1; done
+	echo "NOTE  settle_horizon: a session still holds a snapshot older than xid $x"
+}
 
 check "premise: the row-number formula inverts row_tid" \
 	"$(q "SELECT string_agg(((t::text::point)[0]::bigint * 291 + (t::text::point)[1]::bigint - 1)::text, ',' ORDER BY r)
@@ -44,6 +51,35 @@ check "1000 single-row transactions use one block of row numbers each, not strip
 check "an index scan finds every one of the 1000 rows" \
 	"$(q "SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off; SET enable_bitmapscan = off;
 	      SET pgcolumnar.enable_index_fetch_penalty = off; SELECT count(*) FROM gb WHERE id > 0;" | tail -1)" "1000"
+
+# ---- the block edges -----------------------------------------------------------------
+
+# A statement whose rows end exactly on a block edge gives back from that edge:
+# rows 1..290 fill block 0 (row 0 is never used), so the next row is 291, the
+# first of block 1, and not one block further on.
+psql_run "DROP TABLE IF EXISTS eg; CREATE TABLE eg (id int) USING pgcolumnar;"
+psql_run "INSERT INTO eg SELECT generate_series(1, 290);"
+check "a statement whose rows end exactly on a block edge gives back from that edge: after rows 1..290 the next row is 291" \
+	"$(q "SELECT max($RN) FROM eg;")|$(q "INSERT INTO eg VALUES (291) RETURNING $RN;" | head -1)" "290|291"
+
+# VACUUM sets a block's bit only when every row number in it belongs to a run of
+# all-visible row groups, so a block holding a free row number stays unset. That
+# rule, not the rounding, is what keeps a new row out of an all-visible block
+# today; the rounding stands in for it. Rows 1..1000: block 0 holds the unused
+# row 0, block 3 ends at row 1000 with free numbers after it.
+psql_run "DROP TABLE IF EXISTS fb; CREATE TABLE fb (id int, pad int) USING pgcolumnar;"
+psql_run "CREATE INDEX fb_id ON fb (id);"
+psql_run "INSERT INTO fb SELECT g, g FROM generate_series(1, 1000) g;"
+settle_horizon; psql_run "VACUUM fb;"
+check "VACUUM leaves a block with a free row number unset: after rows 1..1000, blocks 1 and 2 are all-visible and blocks 0 and 3 are not" \
+	"$(q "SELECT string_agg(b || ':' || pgcolumnar.vm_is_visible('fb', b), ' ' ORDER BY b) FROM generate_series(0, 3) b;")" \
+	"0:false 1:true 2:true 3:false"
+# The next writer lands in the block after the given-back range, block 4, which
+# held no row and is not all-visible.
+psql_run "INSERT INTO fb VALUES (1001, 0);"
+check "the next writer's row lands in the block after the given-back range, and that block is not all-visible" \
+	"$(q "SELECT (ctid::text::point)[0]::int || ':' || pgcolumnar.vm_is_visible('fb', (ctid::text::point)[0]::int) FROM fb WHERE id = 1001;")" \
+	"4:false"
 
 # ---- a savepoint rollback keeps its rows' numbers --------------------------------
 
@@ -185,13 +221,6 @@ check "and an index scan returns exactly the rows a sequential scan does" \
 # a writer whose transaction stays open while a third session counts through an
 # index-only scan. The count must be the committed rows only.
 
-settle_horizon() {	# wait until no other session holds a snapshot older than now (as #2293)
-	local x i old="SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()"
-	x="$(q "SELECT txid_current() % 4294967296;")"
-	old="$old AND (age(backend_xmin) > age('$x'::xid) OR age(backend_xid) > age('$x'::xid))"
-	for i in $(seq 1 600); do [ "$(q "$old;")" = "0" ] && return 0; sleep 0.1; done
-	echo "NOTE  settle_horizon: a session still holds a snapshot older than xid $x"
-}
 IOS="SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off; SET enable_bitmapscan = off;
      SET pgcolumnar.enable_index_fetch_penalty = off;"
 EXPORT_FILE="$PGC_WORKDIR/vt_src.parquet"
@@ -218,9 +247,12 @@ vm_arm() {	# vm_arm NAME WRITER_SQL
 		sleep 0.1
 	done
 	got="$(q "$IOS SELECT count(*) FROM vt WHERE id > 0;" | tail -1)"
+	fetched="$(q "$IOS EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM vt WHERE id > 0;" | sed -n 's/.*Heap Fetches: \([0-9]*\).*/\1/p' | head -1)"
 	wait $wpid; local wrc=$?
 	check "premise ($name): the writer's transaction committed without an error" "$wrc" "0"
 	check "$name with its transaction open: another session's index-only scan counts only the committed rows" "$got" "$before"
+	check "and that index-only scan read the heap for some rows, the writer's new ones among them" \
+		"$([ "${fetched:-0}" -gt 0 ] && echo yes || echo "Heap Fetches: ${fetched:-none}")" "yes"
 }
 psql_run "DROP TABLE IF EXISTS vt_src; CREATE TABLE vt_src (id int, pad int) USING pgcolumnar;"
 psql_run "INSERT INTO vt_src SELECT g, g FROM generate_series(5001, 5100) g;"
@@ -272,7 +304,10 @@ done
 check "premise: the server came back after the crash" "$(q "SELECT 1;")" "1"
 check "after the crash the committed rows keep their row numbers" \
 	"$(q "SELECT string_agg($RN::text, ',' ORDER BY id) FROM cr;")" "$CR_BEFORE"
-psql_run "DO \$\$ BEGIN FOR i IN 11..20 LOOP INSERT INTO cr VALUES (i); COMMIT; END LOOP; END \$\$;"
+psql_run "INSERT INTO cr VALUES (11);"
+check "the first row after the crash lands where the committed give-backs left the next row number, 2910" \
+	"$(q "SELECT $RN FROM cr WHERE id = 11;")" "2910"
+psql_run "DO \$\$ BEGIN FOR i IN 12..20 LOOP INSERT INTO cr VALUES (i); COMMIT; END LOOP; END \$\$;"
 check "and rows written after the crash take new item pointers, none a committed row's" \
 	"$(q "SELECT count(*) || '|' || count(DISTINCT ctid) FROM cr;")" "20|20"
 
@@ -304,5 +339,21 @@ check "after the crash, rows written later take item pointers no other row has" 
 	"$(q "SELECT count(*) || '|' || count(DISTINCT ctid) FROM ca;")" "32|32"
 check "and every index entry leads to at most one live row: the index finds 32 rows and none of the killed writer's keys" \
 	"$(q "$IOS SELECT count(*) || '|' || count(*) FILTER (WHERE id BETWEEN 100 AND 104) FROM ca WHERE id > 0;" | tail -1)" "32|0"
+
+# The test hook's move survives a crash right after it: the calling transaction
+# has no xid, so its commit flushes no WAL, and the hook flushes its own.
+psql_run "DROP TABLE IF EXISTS hc; CREATE TABLE hc (id int) USING pgcolumnar;"
+psql_run "SELECT pgcolumnar.reserve_row_numbers_test('hc', 5000);"
+pm="$(head -1 "$PGC_PGDATA/postmaster.pid" 2>/dev/null || true)"
+[ -n "$pm" ] && { kill -9 -"$pm" 2>/dev/null || kill -9 "$pm" 2>/dev/null || true; }
+for i in $(seq 1 100); do { [ -n "$pm" ] && kill -0 "$pm" 2>/dev/null; } || break; sleep 0.1; done
+sleep 1
+for attempt in 1 2 3 4 5 6; do
+	pgc_pg "pg_ctl -D '$PGC_PGDATA' -l '$PGC_LOGFILE' start -w" >/dev/null 2>&1 && break
+	sleep 2
+done
+check "premise: the server came back after the crash right after the test hook" "$(q "SELECT 1;")" "1"
+check "the test hook's move survives a crash right after it: the next row lands at 5000" \
+	"$(q "INSERT INTO hc VALUES (1) RETURNING $RN;" | head -1)" "5000"
 
 pgc_summary
