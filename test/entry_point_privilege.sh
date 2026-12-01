@@ -320,6 +320,7 @@ rollup_source_groups:rollup
 rollup_source_retired:rollup
 tier_partition:tier_partition
 partition_create_ahead:partition_lifecycle
+reserve_row_numbers_test:row_number_giveback
 "
 # Relation-taking, with no bar to assert, each for its reason:
 #   partition_drop_candidates, partition_drop_plan  return what pg_inherits and the

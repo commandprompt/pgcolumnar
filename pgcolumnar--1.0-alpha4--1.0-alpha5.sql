@@ -2488,3 +2488,16 @@ COMMENT ON FUNCTION pgcolumnar.iceberg_rest_tables(text, text[])
 -- fresh install and an upgraded one converge.
 COMMENT ON FUNCTION pgcolumnar.parquet_schema(text)
 	IS 'report the columns of a Parquet file, one row per column read_parquet declares, and the PostgreSQL type each maps to: a list or struct under its own name, other nesting one row per leaf (#1893); for a directory or glob, of its first file; field_id is the SchemaElement field id Iceberg projects by, NULL when the writer emitted none (Phase G scan core, #388)';
+
+-- TEST HOOK (#2180), not user API: move a table's next row number forward, so
+-- the #2073 tests can start a few rows from the end of the row-number space.
+-- Superuser only in the C code, and EXECUTE revoked from PUBLIC.
+CREATE FUNCTION pgcolumnar.reserve_row_numbers_test(rel regclass, next bigint)
+	RETURNS bigint
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_reserve_row_numbers_test';
+
+COMMENT ON FUNCTION pgcolumnar.reserve_row_numbers_test(regclass, bigint)
+	IS 'test hook (#2180): move the table''s next row number forward to next; superuser only, never backward';
+
+REVOKE ALL ON FUNCTION pgcolumnar.reserve_row_numbers_test(regclass, bigint) FROM PUBLIC;

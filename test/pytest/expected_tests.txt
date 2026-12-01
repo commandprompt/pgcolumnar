@@ -2961,4 +2961,21 @@ guard_tests 915
 # page of the how-to, the user guide and the SQL reference: the reader finds every sql fence, every doc-run marker is
 # needs or fixture above a sql fence, and every block runs as written or names what it needs). By collection over
 # the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7092
+# cluster_tests 6819 -> 6833 for #2180's fourteen tests in the new test_row_number_giveback.py (a private cluster,
+# since two tests crash it): the row-number formula, single-row transactions one block each, a savepoint rollback,
+# an aborted transaction, a kept buffer, concurrent writers, five writer paths that put no row in an all-visible
+# block, the test hook's limits, and two crashes, by collection over the cluster files (the complement of
+# NO_CLUSTER, as ci.yml derives it).
+# restated after the merge of origin/main fcf78e7f (#2293, #2292): 6853 + 14 = 6867.
+# cluster_tests 6867 -> 6869: test_row_number_giveback.py gained test_a_flush_after_another_reservation_gives_back_nothing
+# (15 tests), and test_index_only.py the premise test_2170_premise_group_2_spans_68_whole_blocks, by collection.
+# restated after the merge of origin/main 7b41691d (#2289): 6856 + 16 = 6872.
+# restated after the merge of origin/main 3282f02b (#2269): 6916 + 16 = 6932.
+# cluster_tests 6932 -> 6937 for the review of #2299 in test_row_number_giveback.py: an exact block edge, the
+# full-block rule, the next writer's block, the first row after a crash, and the test hook after a crash.
+# restated after the merge of origin/main 47472b73 (#2159): 6942 + 21 = 6963.
+# restated after the merge of origin/main 506e7c40 (#2296): 6958 + 21 = 6979.
+# restated after the merge of origin/main e063722a (#2297): 6975 + 21 = 6996.
+# restated after the merge of origin/main 8483d495 (#2300, #2302, #2308): 7032 + 21 = 7053.
+# restated after the merge of origin/main 19866895 (#2303, #2304, #2305, #2307, #2312): 7092 + 21 = 7113.
+cluster_tests 7113
