@@ -697,6 +697,28 @@ true until the next version shipped.
   before #2131; it now takes 4.3 s. The SnapshotSelf answer is memoized until this
   backend writes a row group or a delete mark, or a subtransaction aborts.
   `test/fk_self_liveness.sh` and `test_fk_self_liveness.py`.
+- An index fetch decodes only the columns its index scan reads (#2057). It
+  decoded every column from the first up to the highest-numbered one the query
+  read, because the executor asks a slot for a prefix of its columns. On a table
+  of an int key and 40 text columns, 300 nested-loop fetches reading `c40` took
+  about 3 s against 2 ms for `c1`; they now take about 4 ms. The planner gives
+  the scans of an indexed columnar table an exact target list, and at executor
+  start each index scan that projects records in its slot the columns of its
+  target list, filter, original index conditions and original `ORDER BY`
+  operators. A whole-row reference, or a scan that does not project, decodes
+  the prefix as before, and so does anything that takes the row whole.
+  `pgcolumnar.enable_column_projection = off` turns both halves off. The design
+  follows the first of the two patches the reporter, @segasai, proposed on
+  their fork (the tableoid mark and the executor-start walk). Unlike that
+  patch, it records a set only for a scan whose slot no other node reads, it
+  does not depend on the custom scan being enabled, and it leaves heap tables
+  and unindexed columnar tables alone. The planner's index-fetch cost still
+  assumes the prefix.
+  docs/limitations.md. `test/index_fetch_needed_columns.sh` and
+  `test_index_fetch_needed_columns.py`. `test_native_fetch_bigcap.py` now takes
+  its measured run on a new session, as `native_fetch_bigcap.sh` does: once a
+  narrow fetch stopped decoding the wide group, the twin's ratio was 159/51
+  against the shell's 438/330 over the same fetches.
 - `pgcolumnar.export_arrow` now refuses a value that Arrow cannot represent,
   instead of writing it as NULL (#2294), as `export_parquet` does since #2078.
   These are `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`

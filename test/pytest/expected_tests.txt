@@ -2923,14 +2923,19 @@ guard_tests 914
 # test_the_how_to_parquet_reads_return_the_exported_rows_by_name and
 # test_a_narrower_or_swapped_column_list_as_the_how_to_says, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 6986 -> 7006 for #2168's twenty tests in the new test_fk_self_liveness.py: six premises
+# cluster_tests 6986 -> 7032 for #2057's 46 tests in the new test_index_fetch_needed_columns.py: 10 premises, 17
+# reads compared with heap (each column, column sets, filter, order in both directions, whole-row, subquery, merge
+# join, hash recheck, parallel, partitions, same transaction, GiST reorder), 8 decode counts, 4 plan target lists, 6
+# writes (two RETURNINGs, SET, triggers, a concurrent UPDATE and the row after it) and the crash count, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7032 -> 7052 for #2168's twenty tests in the new test_fk_self_liveness.py: six premises
 # (the reader twice, the measured child's 40 groups, the measured INSERT's rows, the index reading, two children
 # numbering their rows alike), two cost bounds, six controls (immediate and deferred refusals, a parent of the
 # same transaction, of the same statement, inserted later, a self-referencing foreign key), four invalidation
 # and per-storage arms, the unique check's dirty snapshot, and the crash count, by collection over the cluster
 # files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7006 -> 7008 for #2168's review round: the deferrable-unique recheck arm of
+# cluster_tests 7052 -> 7054 for #2168's review round: the deferrable-unique recheck arm of
 # test_fk_self_liveness.py, its premise (the 3500-row INSERT spans 4 row groups) and the check (23505, nothing
 # added, with an FK on the same table filling the SnapshotSelf memo first), by collection over the cluster
 # files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7008
+cluster_tests 7054
