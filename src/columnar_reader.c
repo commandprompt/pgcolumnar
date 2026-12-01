@@ -2919,7 +2919,8 @@ pgcolumnar_native_load_group(PgColumnarReadState *rs)
 		if (rs->restrictGroups != NULL &&
 			!pgcolumnar_group_is_restricted_in(rs, rg->groupNumber))
 			match = false;
-		else if (PgColumnarCidGroupHidden(rs->storageId, rg->firstRowNumber,
+		else if (rs->deadHorizon == NULL &&
+				 PgColumnarCidGroupHidden(rs->storageId, rg->firstRowNumber,
 										  rg->rowCount, rs->snapshot))
 			match = false;		/* a later command's group: absent (#2267) */
 		else if (rs->numPredicates > 0)
@@ -2973,11 +2974,19 @@ pgcolumnar_native_load_group(PgColumnarReadState *rs)
 		 * ones a later command made than the scan's snapshot: a cursor's scan
 		 * outlives the DELETE run after its DECLARE. Hide those as the fetch
 		 * path does (#2267, #2247).
+		 *
+		 * Not for an index build (deadHorizon set). It indexes every row not
+		 * dead to every transaction, and a row its own command wrote is live
+		 * to it, as heap's build treats its own transaction's rows. Hiding
+		 * them marked them "recently dead": ALTER COLUMN ... TYPE then built
+		 * a unique index that never checked them, and accepted duplicates
+		 * (OffgridwithJD, review of #2309).
 		 */
-		PgColumnarCidAdjustGroupMask(rs->storageId, rg->firstRowNumber,
-									 rg->rowCount, rs->snapshot,
-									 &rs->nativeDeleteMask,
-									 &rs->nativeDeleteMaskLen);
+		if (rs->deadHorizon == NULL)
+			PgColumnarCidAdjustGroupMask(rs->storageId, rg->firstRowNumber,
+										 rg->rowCount, rs->snapshot,
+										 &rs->nativeDeleteMask,
+										 &rs->nativeDeleteMaskLen);
 	}
 	rs->deadMask = NULL;
 	rs->deadMaskLen = 0;

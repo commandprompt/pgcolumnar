@@ -405,6 +405,16 @@ PgColumnarCidAdjustGroupMask(uint64 storageId, uint64 firstRow, uint64 rowCount,
  *		flushes a small group before each call, and reading each of them on
  *		every later call made the statement quadratic in its own writes
  *		(OffgridwithJD, review of #2309).
+ *
+ *		Full cover, not overlap. A group mixing rows a snapshot sees with rows
+ *		it does not would need an earlier command's rows still buffered when a
+ *		later command's rows join them; but every statement flushes its own
+ *		rows at its end, and every scan flushes before it starts, so the line
+ *		between a snapshot's visible and hidden commands falls on a flush. No
+ *		shape tried (cursors between writes, functions inside writes, a
+ *		VOLATILE function that writes the table) reaches one, so full cover and
+ *		overlap answer alike today; full cover is the one that stays right if a
+ *		buffer ever spans that line.
  */
 bool
 PgColumnarCidGroupHidden(uint64 storageId, uint64 firstRow, uint64 rowCount,

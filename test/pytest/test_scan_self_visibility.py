@@ -102,6 +102,17 @@ def _shape1(dsn, r, cs):
                                                         "ROLLBACK TO s", "FETCH ALL FROM k", "ROLLBACK"])
 
 
+def _other_table(dsn, r):
+    """Row numbers are per storage: a cursor on one table must not lose rows to a later
+    write into another."""
+    for cs in ("on", "off"):
+        _fresh(dsn, 3000)
+        _run(dsn, ["DROP TABLE IF EXISTS ssv_other", "CREATE TABLE ssv_other (id int, v int) USING pgcolumnar"])
+        r[("other", cs)] = _same(dsn, ["BEGIN"] + _cs(cs) + [
+            "DECLARE k CURSOR FOR SELECT count(*) || '|' || sum(v) FROM %t",
+            "INSERT INTO ssv_other SELECT g, g FROM generate_series(1, 2500) g", "FETCH ALL FROM k", "ROLLBACK"])
+
+
 def _mixed_group(dsn, r):
     """A VOLATILE function that writes the table flushes the outer statement's rows with
     its own into one group, which holds rows of a command the cursor sees and of one it
@@ -215,6 +226,85 @@ def _shapes23(dsn, r):
         "ROLLBACK"])
 
 
+def _write_cost(dsn, r):
+    """A writing statement whose function scans the table: buffer fetches against 300
+    plain scans (OffgridwithJD, review of #2309)."""
+    _run(dsn, ["CREATE OR REPLACE FUNCTION ct_sum(t regclass) RETURNS text STABLE LANGUAGE plpgsql AS $$ "
+               "DECLARE n text; BEGIN EXECUTE format('SELECT count(*) || '':'' || sum(v) FROM %s', t) INTO n; "
+               "RETURN n; END $$"])
+    for cs, bound in (("on", 8), ("off", 2)):
+        _run(dsn, ["DROP TABLE IF EXISTS ct CASCADE", "CREATE TABLE ct (id int, v int) USING pgcolumnar",
+                   "INSERT INTO ct SELECT g, g FROM generate_series(1, 40000) g", "ANALYZE ct"])
+        with psycopg.connect(dsn) as c:
+            for st in SET + [f"SET pgcolumnar.enable_custom_scan = {cs}", "SET max_parallel_workers_per_gather = 0"]:
+                c.execute(st)
+            b0 = c.execute("SELECT pg_stat_get_xact_blocks_fetched('ct'::regclass)").fetchone()[0]
+            c.execute("SELECT count(*) || ':' || sum(v) FROM ct").fetchone()
+            b1 = c.execute("SELECT pg_stat_get_xact_blocks_fetched('ct'::regclass)").fetchone()[0]
+            c.execute("WITH u AS (UPDATE ct SET v = v + 1 WHERE id <= 300 RETURNING ct_sum('ct') AS x) "
+                      "SELECT count(DISTINCT x) FROM u").fetchone()
+            b2 = c.execute("SELECT pg_stat_get_xact_blocks_fetched('ct'::regclass)").fetchone()[0]
+            c.rollback()
+        one = b1 - b0
+        r[("cost", cs)] = ("within" if (b2 - b1) <= bound * 300 * one
+                           else f"{round((b2 - b1) / (300 * one), 2)}x")
+
+
+def _liveness_cost(dsn, r):
+    """The projection scan's base liveness, built per call inside a writing statement:
+    delete_vector index scans against 300 plain projection queries."""
+    _run(dsn, ["DROP TABLE IF EXISTS lc CASCADE", "CREATE TABLE lc (id int, v int, c int) USING pgcolumnar",
+               "INSERT INTO lc SELECT g, g, g % 500 FROM generate_series(1, 10000) g",
+               "SELECT pgcolumnar.add_projection('lc', 'p', ARRAY['v', 'c'], ARRAY['c'])", "ANALYZE lc"])
+    q = "SELECT pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass)"
+    with psycopg.connect(dsn) as c:
+        for st in SET + ["SET pgcolumnar.enable_custom_scan = on", "SET max_parallel_workers_per_gather = 0"]:
+            c.execute(st)
+        s0 = c.execute(q).fetchone()[0]
+        c.execute("SELECT sum_rng('lc')").fetchone()
+        s1 = c.execute(q).fetchone()[0]
+        c.execute("WITH i AS (INSERT INTO lc SELECT g, g, g % 500 FROM generate_series(50001, 50300) g "
+                  "RETURNING sum_rng('lc') AS n) SELECT count(DISTINCT n) FROM i").fetchone()
+        s2 = c.execute(q).fetchone()[0]
+        c.rollback()
+    one = s1 - s0
+    r["lcost"] = "within" if (s2 - s1) <= 6 * 300 * one else f"{round((s2 - s1) / (300 * one), 2)}x"
+
+
+def _rewrite_index(dsn, r):
+    """ALTER COLUMN ... TYPE and SET ACCESS METHOD rebuild the indexes in the command
+    that rewrote the table; the build must index the rows that command wrote
+    (OffgridwithJD, review of #2309)."""
+    RW = ["SET pgcolumnar.enable_custom_scan = off", "SET enable_seqscan = off", "SET enable_bitmapscan = off",
+          "SET pgcolumnar.enable_index_fetch_penalty = off"]
+    _run(dsn, ["DROP TABLE IF EXISTS rw CASCADE", "CREATE TABLE rw (id int, v int) USING pgcolumnar",
+               "INSERT INTO rw SELECT g, g FROM generate_series(1, 20000) g", "CREATE INDEX rw_id ON rw (id)",
+               "ALTER TABLE rw ALTER COLUMN v TYPE bigint"])
+    r["rw alter"] = _answer(dsn, RW + ["SELECT count(*) FROM rw WHERE id > 0"])
+    _run(dsn, ["DROP TABLE IF EXISTS rh CASCADE", "CREATE TABLE rh (id int, v int)",
+               "INSERT INTO rh SELECT g, g FROM generate_series(1, 20000) g", "CREATE INDEX rh_id ON rh (id)",
+               "ALTER TABLE rh SET ACCESS METHOD pgcolumnar"])
+    r["rw am"] = _answer(dsn, RW + ["SELECT count(*) FROM rh WHERE id > 0"])
+    _run(dsn, ["DROP TABLE IF EXISTS ru CASCADE", "CREATE TABLE ru (id int, v int) USING pgcolumnar",
+               "INSERT INTO ru SELECT g, g FROM generate_series(1, 20000) g", "CREATE UNIQUE INDEX ru_id ON ru (id)",
+               "ALTER TABLE ru ALTER COLUMN v TYPE bigint"])
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("INSERT INTO ru VALUES (5, 5)")
+        r["rw unique"] = "ok"
+    except psycopg.Error as exc:
+        r["rw unique"] = exc.sqlstate
+    _run(dsn, ["DROP TABLE IF EXISTS rd CASCADE", "CREATE TABLE rd (id int, v int) USING pgcolumnar",
+               "INSERT INTO rd SELECT g, g % 100 FROM generate_series(1, 5000) g"])
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("SET pgcolumnar.stripe_row_limit = 1000")
+            conn.execute("ALTER TABLE rd ALTER COLUMN v TYPE bigint, ADD CONSTRAINT rd_u UNIQUE (v)")
+        r["rw constraint"] = "ok"
+    except psycopg.Error as exc:
+        r["rw constraint"] = exc.sqlstate
+
+
 @pytest.fixture(scope="module")
 def ssv(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -229,11 +319,15 @@ def ssv(pgc_cluster):
         r = {}
         for cs in ("on", "off"):
             _shape1(dsn, r, cs)
+        _other_table(dsn, r)
         _mixed_group(dsn, r)
         _shape1_projection(dsn, r)
         _projection_long_write(dsn, r)
         _shape4(dsn, r)
         _shapes23(dsn, r)
+        _write_cost(dsn, r)
+        _liveness_cost(dsn, r)
+        _rewrite_index(dsn, r)
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -283,6 +377,12 @@ def test_scan_cursor_before_a_rolled_back_delete_reads_every_row(ssv, expect, cs
     expect.text(ssv[("savepoint", cs)], "same",
                 "control: a cursor declared before a DELETE rolled back to a savepoint reads every row, "
                 f"as heap does (custom scan {cs})")
+
+
+@pytest.mark.parametrize("cs", CS)
+def test_scan_cursor_does_not_lose_rows_to_another_table(ssv, expect, cs):
+    expect.text(ssv[("other", cs)], "same",
+                f"a cursor on one table does not lose rows to another table's later INSERT, as heap does (custom scan {cs})")
 
 
 @pytest.mark.parametrize("cs", CS)
@@ -378,3 +478,34 @@ def test_scan_nested_loop_premise_rescans_the_updated_table(ssv, expect):
 def test_scan_nested_loop_rescan_updates_each_row_once(ssv, expect):
     expect.text(ssv["nl"], "same",
                 "a nested loop rescanning a table the same UPDATE flushes groups into updates each row once, as heap does")
+
+
+@pytest.mark.parametrize("cs,bound", [("on", 8), ("off", 2)])
+def test_scan_function_inside_an_update_reads_bounded_buffers(ssv, expect, cs, bound):
+    expect.text(ssv[("cost", cs)], "within",
+                f"an UPDATE of 300 rows whose function scans the table fetches at most {bound}x the buffers of 300 "
+                f"plain scans (custom scan {cs})")
+
+
+def test_scan_projection_function_reads_bounded_delete_marks(ssv, expect):
+    expect.text(ssv["lcost"], "within",
+                "an INSERT of 300 rows whose function reads a projection reads at most 6x the delete marks of 300 plain "
+                "projection queries")
+
+
+def test_scan_index_after_alter_column_type(ssv, expect):
+    expect.text(ssv["rw alter"], "20000", "after ALTER COLUMN ... TYPE, an index scan finds every row")
+
+
+def test_scan_index_after_set_access_method(ssv, expect):
+    expect.text(ssv["rw am"], "20000", "after SET ACCESS METHOD pgcolumnar, an index scan finds every row")
+
+
+def test_scan_unique_index_after_alter_column_type(ssv, expect):
+    expect.text(ssv["rw unique"], "23505",
+                "after ALTER COLUMN ... TYPE, a unique index still refuses a duplicate key (23505)")
+
+
+def test_scan_unique_constraint_added_with_a_rewrite(ssv, expect):
+    expect.text(ssv["rw constraint"], "23505",
+                "a UNIQUE constraint added with ALTER COLUMN ... TYPE refuses the duplicate values the rewrite wrote (23505)")

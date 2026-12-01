@@ -31,6 +31,15 @@ answer() {	# answer SQL -> the last line psql prints, or its ERROR line if the q
 		-v ON_ERROR_STOP=1 -qAt -c "$1" 2>&1)" || { grep -m1 ERROR <<<"$out"; return; }
 	tail -1 <<<"$out"
 }
+sqlstate_of() {	# sqlstate_of SQL -> "ok", or the SQLSTATE of the first error
+	local out
+	out=$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -c "$1" 2>&1)
+	case "$out" in
+		*ERROR:*) sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1 ;;
+		*) echo ok ;;
+	esac
+}
 same() {	# same SQL -> "same" when both tables answer alike, else both answers.
 	# Two identical errors are not "same": a statement that fails on both tables
 	# compares nothing.
@@ -83,6 +92,20 @@ for cs in on off; do
 	check "control: a cursor declared before a DELETE rolled back to a savepoint reads every row, as heap does (custom scan $cs)" \
 		"$(same "BEGIN; $CS DECLARE k CURSOR FOR SELECT count(*) || '|' || sum(v) FROM %t;
 		         SAVEPOINT s; DELETE FROM %t WHERE id <= 100; ROLLBACK TO s; FETCH ALL FROM k; ROLLBACK;")" "same"
+done
+
+# ---- another table's later write -------------------------------------------------------
+#
+# Row numbers are per storage, so two tables share them. A cursor on one table
+# must not lose rows to a later write into another: under a whole-group skip that
+# ignored the storage, a cursor on 3000 rows read 1000.
+for cs in on off; do
+	CS="SET pgcolumnar.enable_custom_scan = $cs; SET max_parallel_workers_per_gather = 0;"
+	fresh 3000
+	psql_run "$SET DROP TABLE IF EXISTS ssv_other; CREATE TABLE ssv_other (id int, v int) USING pgcolumnar;"
+	check "a cursor on one table does not lose rows to another table's later INSERT, as heap does (custom scan $cs)" \
+		"$(same "BEGIN; $CS DECLARE k CURSOR FOR SELECT count(*) || '|' || sum(v) FROM %t;
+		         INSERT INTO ssv_other SELECT g, g FROM generate_series(1, 2500) g; FETCH ALL FROM k; ROLLBACK;")" "same"
 done
 
 # ---- a row group that holds rows of two commands -----------------------------------
@@ -220,5 +243,97 @@ check "premise: the UPDATE's nested loop rescans the sequential scan of the tabl
 check "a nested loop rescanning a table the same UPDATE flushes groups into updates each row once, as heap does" \
 	"$(same "BEGIN; $NL UPDATE %t SET v = %t.v + 10000000 FROM ssv_src_heap s WHERE s.id = %t.id;
 	         SELECT count(*) FILTER (WHERE v > 20000000) || '|' || min(v) || '|' || max(v) || '|' || count(*) FROM %t; ROLLBACK;")" "same"
+
+# ---- the cost of a writing statement whose function scans the table ----------------
+#
+# Each call of the function starts a scan, which flushes the statement's buffered
+# rows into a new small group first. A scan reads every group, so without skipping
+# the groups a later command wrote whole, the k-th call read k-1 such groups, and
+# the statement was quadratic in its own writes (OffgridwithJD, review of #2309).
+# Measured as the table's buffer fetches inside the transaction, against 300 plain
+# scans of the same table: about 2.4x with the custom scan on and 1.1x with it
+# off; without the skips about 32x and 4.7x.
+psql_run "CREATE OR REPLACE FUNCTION ct_sum(t regclass) RETURNS text STABLE LANGUAGE plpgsql AS \$\$
+          DECLARE n text; BEGIN EXECUTE format('SELECT count(*) || '':'' || sum(v) FROM %s', t) INTO n; RETURN n; END \$\$;"
+for pair in "on:8" "off:2"; do
+	cs=${pair%%:*}; bound=${pair#*:}
+	psql_run "$SET DROP TABLE IF EXISTS ct CASCADE; CREATE TABLE ct (id int, v int) USING pgcolumnar;
+	          INSERT INTO ct SELECT g, g FROM generate_series(1, 40000) g; ANALYZE ct;"
+	got="$(q "$SET SET pgcolumnar.enable_custom_scan = $cs; SET max_parallel_workers_per_gather = 0;
+	          BEGIN;
+	          CREATE TEMP TABLE ctb (k text, b bigint) ON COMMIT DROP;
+	          INSERT INTO ctb VALUES ('b0', pg_stat_get_xact_blocks_fetched('ct'::regclass));
+	          SELECT count(*) || ':' || sum(v) FROM ct;
+	          INSERT INTO ctb VALUES ('b1', pg_stat_get_xact_blocks_fetched('ct'::regclass));
+	          WITH u AS (UPDATE ct SET v = v + 1 WHERE id <= 300 RETURNING ct_sum('ct') AS x) SELECT count(DISTINCT x) FROM u;
+	          INSERT INTO ctb VALUES ('b2', pg_stat_get_xact_blocks_fetched('ct'::regclass));
+	          SELECT CASE WHEN (b2 - b1) <= $bound * 300 * (b1 - b0) THEN 'within'
+	                      ELSE round((b2 - b1)::numeric / (300 * (b1 - b0)), 2) || 'x' END
+	          FROM (SELECT max(b) FILTER (WHERE k = 'b0') b0, max(b) FILTER (WHERE k = 'b1') b1,
+	                       max(b) FILTER (WHERE k = 'b2') b2 FROM ctb) s;
+	          ROLLBACK;" | grep -E '^(within|[0-9.]+x)$' | tail -1)"
+	check "an UPDATE of 300 rows whose function scans the table fetches at most ${bound}x the buffers of 300 plain scans (custom scan $cs)" \
+		"$got" "within"
+done
+
+# The projection scan's base liveness cache is built once per call. Without
+# skipping the groups the statement wrote whole, each call read the delete marks
+# of every one of them: about 10.6x the delete_vector index scans of 300 plain
+# projection queries, against about 3.4x with the skip.
+psql_run "$SET DROP TABLE IF EXISTS lc CASCADE; CREATE TABLE lc (id int, v int, c int) USING pgcolumnar;
+          INSERT INTO lc SELECT g, g, g % 500 FROM generate_series(1, 10000) g;"
+psql_run "SELECT pgcolumnar.add_projection('lc', 'p', ARRAY['v', 'c'], ARRAY['c']);"
+psql_run "ANALYZE lc;"
+got="$(q "$SET SET pgcolumnar.enable_custom_scan = on; SET max_parallel_workers_per_gather = 0;
+          BEGIN;
+          CREATE TEMP TABLE lcb (k text, s bigint) ON COMMIT DROP;
+          INSERT INTO lcb VALUES ('s0', pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass));
+          SELECT sum_rng('lc');
+          INSERT INTO lcb VALUES ('s1', pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass));
+          WITH i AS (INSERT INTO lc SELECT g, g, g % 500 FROM generate_series(50001, 50300) g RETURNING sum_rng('lc') AS n)
+            SELECT count(DISTINCT n) FROM i;
+          INSERT INTO lcb VALUES ('s2', pg_stat_get_xact_numscans('pgcolumnar.delete_vector_pkey'::regclass));
+          SELECT CASE WHEN (s2 - s1) <= 6 * 300 * (s1 - s0) THEN 'within'
+                      ELSE round((s2 - s1)::numeric / (300 * (s1 - s0)), 2) || 'x' END
+          FROM (SELECT max(s) FILTER (WHERE k = 's0') s0, max(s) FILTER (WHERE k = 's1') s1,
+                       max(s) FILTER (WHERE k = 's2') s2 FROM lcb) x;
+          ROLLBACK;" | grep -E '^(within|[0-9.]+x)$' | tail -1)"
+check "an INSERT of 300 rows whose function reads a projection reads at most 6x the delete marks of 300 plain projection queries" \
+	"$got" "within"
+
+# ---- an index rebuilt inside a rewriting command ------------------------------------
+#
+# ALTER COLUMN ... TYPE and SET ACCESS METHOD write the table anew and rebuild its
+# indexes in the same command. The rows that command wrote are hidden from its own
+# snapshot, but the index build must still index them: it indexes every row not
+# dead to every transaction. A reader that skipped those groups unread left every
+# index empty, and a unique index stopped refusing duplicates (OffgridwithJD,
+# review of #2309).
+RW="SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off; SET enable_bitmapscan = off;
+    SET pgcolumnar.enable_index_fetch_penalty = off;"
+psql_run "$SET DROP TABLE IF EXISTS rw CASCADE; CREATE TABLE rw (id int, v int) USING pgcolumnar;
+          INSERT INTO rw SELECT g, g FROM generate_series(1, 20000) g; CREATE INDEX rw_id ON rw (id);"
+psql_run "$SET ALTER TABLE rw ALTER COLUMN v TYPE bigint;"
+check "after ALTER COLUMN ... TYPE, an index scan finds every row" \
+	"$(q "$RW SELECT count(*) FROM rw WHERE id > 0;" | tail -1)" "20000"
+psql_run "$SET DROP TABLE IF EXISTS rh CASCADE; CREATE TABLE rh (id int, v int);
+          INSERT INTO rh SELECT g, g FROM generate_series(1, 20000) g; CREATE INDEX rh_id ON rh (id);"
+psql_run "$SET ALTER TABLE rh SET ACCESS METHOD pgcolumnar;"
+check "after SET ACCESS METHOD pgcolumnar, an index scan finds every row" \
+	"$(q "$RW SELECT count(*) FROM rh WHERE id > 0;" | tail -1)" "20000"
+psql_run "$SET DROP TABLE IF EXISTS ru CASCADE; CREATE TABLE ru (id int, v int) USING pgcolumnar;
+          INSERT INTO ru SELECT g, g FROM generate_series(1, 20000) g; CREATE UNIQUE INDEX ru_id ON ru (id);"
+psql_run "$SET ALTER TABLE ru ALTER COLUMN v TYPE bigint;"
+check "after ALTER COLUMN ... TYPE, a unique index still refuses a duplicate key (23505)" \
+	"$(sqlstate_of "INSERT INTO ru VALUES (5, 5);")" "23505"
+
+# A unique constraint added in the same ALTER TABLE as the rewrite checks the rows
+# that rewrite wrote. Heap refuses the duplicates; marking those rows "recently
+# dead" in the build's reader let the constraint pass over 100 distinct values in
+# 5000 rows.
+psql_run "$SET DROP TABLE IF EXISTS rd CASCADE; CREATE TABLE rd (id int, v int) USING pgcolumnar;
+          INSERT INTO rd SELECT g, g % 100 FROM generate_series(1, 5000) g;"
+check "a UNIQUE constraint added with ALTER COLUMN ... TYPE refuses the duplicate values the rewrite wrote (23505)" \
+	"$(sqlstate_of "ALTER TABLE rd ALTER COLUMN v TYPE bigint, ADD CONSTRAINT rd_u UNIQUE (v);")" "23505"
 
 pgc_summary
