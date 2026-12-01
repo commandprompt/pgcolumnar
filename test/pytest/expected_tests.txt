@@ -2896,8 +2896,31 @@ guard_tests 914
 # restated after the merge of origin/main a6db7f73 (#2290): 6819 + 26 = 6845.
 # restated after the merge of origin/main fcf78e7f (#2292): 6853 + 26 = 6879.
 # restated after the merge of origin/main 3282f02b (#2289, #2269): 6916 + 26 = 6942.
-# cluster_tests 6942 -> 6944 for #2196 in test_parquet_import.py:
+# cluster_tests 6942 -> 6958 for #2294: 16 tests in test_arrow_export.py on a third module fixture (date,
+# timestamp and timestamptz infinity and -infinity and a numeric(p,s) NaN refused by export_arrow, with an array
+# element, a composite field and an array-of-composites field, the leftover file, the DETAIL and the HINT; and
+# byte-exact round trips of the special values Arrow can hold through import_arrow and pyarrow, with their
+# premise). test_arrow_import.py loses two checks inside one test and no test. By collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6819 -> 6832 for #2288's thirteen tests in the new test_rewrite_pending_triggers.py: three
+# premises, for each of vacuum, vacuum_sorted, cluster and cluster_hilbert a refusal with 55006 while a deferred
+# trigger event is pending and a success after SET CONSTRAINTS ALL IMMEDIATE (8), a pending deferred foreign key
+# (1) and an open cursor (1), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# restated after the merge of origin/main fcf78e7f (#2292, #2293): 6853 + 13 = 6866.
+# cluster_tests 6866 -> 6870 for the review of #2297 in test_rewrite_pending_triggers.py: recluster and
+# recluster_hilbert refuse a pending deferred foreign-key check (2), recluster a pending deferred unique check (1),
+# and compact_rewrite a pending deferred foreign-key check in a group it rewrites (1), by collection.
+# restated after the merge of origin/main 7b41691d (#2289): 6856 + 17 = 6873.
+# restated after the merge of origin/main 506e7c40 (#2269, #2159, #2296): 6958 + 17 = 6975.
+# cluster_tests 6975 -> 6984 for #2291's nine new tests in test_projections.py: a snapshot older than a
+# projection's storage does not plan it, under REPEATABLE READ (with the replan of a prepared statement), a cursor
+# that plans at FETCH, a long statement, the snapshot whose xmin is add_projection's xid, a plan cached by a newer
+# statement run under an older cursor's snapshot, rebuild_projections, the ALTER TABLE that materializes a
+# declared projection, pgcolumnar.vacuum, and the transaction that adds the projection, by collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6984 -> 6986 for #2196 in test_parquet_import.py:
 # test_the_how_to_parquet_reads_return_the_exported_rows_by_name and
 # test_a_narrower_or_swapped_column_list_as_the_how_to_says, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 6944
+cluster_tests 6986

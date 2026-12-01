@@ -41,6 +41,7 @@ import psycopg
 import pytest
 
 from pgc_vacuity import query_error
+from pgc_horizon import wait_older_xacts
 
 DB = "pgc_native_param_pushdown"
 CORR_GE = "SELECT sum(c) FROM thr, LATERAL (SELECT count(*) c FROM t WHERE t.ts >= thr.lo) s"
@@ -445,6 +446,7 @@ def pp(pgc_cluster):
                        "ORDER BY md5(k::text)",
                        "SELECT pgcolumnar.add_projection('prsc', 'byk', ARRAY['k'], ARRAY['k'])",
                        "ANALYZE prsc"])
+        wait_older_xacts(dsn)  # a plan scans a new projection only past older xids (#2291)
         pplan = _session(dsn, PROJ_SET + [f"EXPLAIN (COSTS off) {PROJ_LOW}"])
         r["proj premise"] = (pplan if isinstance(pplan, str)
                              else str(sum(1 for l in pplan[-1] if "Columnar Projection: byk" in l)))
@@ -557,6 +559,7 @@ def pp(pgc_cluster):
         # The projection and rescan arms check answers; these check that the keys frozen
         # at the first run still prune there.
         _session(dsn, PRSK)
+        wait_older_xacts(dsn)  # a plan scans a new projection only past older xids (#2291)
         pk = _transcript(dsn, PROJ_SET + [PRSK_EXPLAIN])
         if isinstance(pk, str):
             r["proj removed"] = pk

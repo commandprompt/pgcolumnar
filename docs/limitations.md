@@ -496,6 +496,13 @@ returning no rows.
   accepts a `stripe_count` argument for compatibility with the interface, but it
   does the full rewrite. It gives the rows new numbers, so it also builds the
   indexes of the table again.
+- `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`,
+  `compact_rewrite`, `recluster` and `recluster_hilbert` refuse a table that
+  has deferred trigger events waiting in the same transaction, with SQLSTATE
+  55006 (#2288). A deferred constraint trigger or a deferred
+  foreign key queues such events. Run `SET CONSTRAINTS ALL IMMEDIATE` first,
+  or run the rewrite in a transaction of its own. PostgreSQL's `CLUSTER` and
+  `VACUUM FULL` refuse the same case.
 - The writer reserves row numbers one whole row group at a time. A row group that
   it flushes with fewer than `stripe_row_limit` rows therefore leaves a gap in
   the row-number space. The space is finite. A row number maps to an item
@@ -716,6 +723,26 @@ or an explicit `VACUUM` marks the group. Turn the feature off with
 `pgcolumnar.enable_index_only_scan = off`.
 
 ## Projections
+
+A transaction does not use a projection whose storage was written by a
+transaction its snapshot cannot be sure to see (#2291). The planner skips a
+projection unless the transaction that wrote it precedes the oldest snapshot the
+planning transaction holds, its `TransactionXmin`. A `REPEATABLE READ`
+transaction, a cursor or a running statement can be older than the projection.
+That happens after `add_projection`, `rebuild_projections`, or a rewrite that
+rebuilt the projection. Such a transaction scans the base table instead. So
+does any transaction that plans while an older transaction with an xid is still
+running. The transaction that wrote the projection does use it, because it
+reads its own writes.
+The answer is the same, and the scan can be slower. A plan made this way is
+replanned once the transaction ends. Before #2291 the planner chose the
+projection, and the scan returned no rows.
+
+A snapshot older than `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster`,
+`cluster_hilbert` or a rewriting `ALTER TABLE` reads no rows of the rewritten
+table, with or without a projection. The rewrite writes new row groups under its
+own transaction, which that snapshot cannot see. `test/projections.sh` pins this
+for `pgcolumnar.vacuum`.
 
 A declaration can name a column the table no longer has. `ALTER TABLE ... RENAME
 COLUMN` used to leave one behind, and no longer does: the rename is carried into
@@ -1397,7 +1424,7 @@ both types in each direction.
 294276-12-31. The export fails with `out of range for an Arrow timestamp`
 (SQLSTATE 22008), names the table column, and writes no file. For a value
 inside an array or composite column, it names that column, not the array element
-or the field. It writes `infinity` and `-infinity` as null, as before.
+or the field. It also refuses `infinity` and `-infinity`, as described below.
 
 `export_parquet` refuses the same values, for the same reason: Parquet also
 stores a timestamp as 64-bit microseconds since 1970-01-01. The export fails
@@ -1435,7 +1462,19 @@ do in `real` and `double precision`. An unconstrained `numeric` keeps `NaN`,
 `text` column and cast it. The first and last finite
 `date`, and the first finite `timestamp`, round-trip too. The last finite
 timestamp that Parquet holds is 294247-01-10 04:00:54.775807 (see above).
-`export_arrow` still writes the infinities and a `numeric(p,s)` NaN as NULL.
+
+`export_arrow` refuses the same values, for the same reason (#2294). Arrow
+stores a `date32` as a count of days since 1970-01-01. It stores a timestamp as
+a count of microseconds since then. Neither has an infinity, and a `decimal128`
+has no NaN. The errors name Arrow instead of Parquet. A date or timestamp
+raises SQLSTATE 22008, for example `columnar: a value in column "valid_until"
+is infinity, which an Arrow timestamp cannot represent`. A decimal raises
+SQLSTATE 0A000, `... is NaN, which an Arrow decimal cannot represent`. The error names the table column, also for an array
+element or a composite field, and no file is written. Before #2294 the export
+wrote each of these values as NULL with no message. The same special values
+round-trip through `export_arrow` and `import_arrow`. An unconstrained
+`numeric` is written as text there too, and `import_arrow` reads it back into
+a `numeric` column.
 
 ## Write size limits
 

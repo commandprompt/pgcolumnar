@@ -520,6 +520,19 @@ typedef struct PgColumnarProjection
 	int			sortKeyLen;
 	int16	   *columns;			/* stored attnums, columnsLen entries */
 	int			columnsLen;
+
+	/*
+	 * xmin of this catalog row, as PgColumnarListProjections read it (#2291).
+	 * Every path that builds a projection's storage from scratch inserts a new
+	 * row for it under a new proj_storage_id (add_projection,
+	 * rebuild_projections, the re-record after a rewrite, and the vacuum and
+	 * cluster rewrites), so this is the transaction that wrote the storage the
+	 * row names. Later writes only append row groups, each with its own xmin.
+	 * The planner compares it with TransactionXmin, as it compares pg_index's
+	 * xmin when indcheckxmin is set. Not filled in by callers that build a
+	 * PgColumnarProjection to insert.
+	 */
+	TransactionId writerXmin;
 } PgColumnarProjection;
 
 
