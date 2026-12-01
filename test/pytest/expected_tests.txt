@@ -2902,9 +2902,26 @@ guard_tests 914
 # byte-exact round trips of the special values Arrow can hold through import_arrow and pyarrow, with their
 # premise). test_arrow_import.py loses two checks inside one test and no test. By collection over the cluster
 # files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 6958 -> 6975 for #2298 in test_rewrite_snapshot.py: a snapshot older than a whole-table rewrite,
+# cluster_tests 6819 -> 6832 for #2288's thirteen tests in the new test_rewrite_pending_triggers.py: three
+# premises, for each of vacuum, vacuum_sorted, cluster and cluster_hilbert a refusal with 55006 while a deferred
+# trigger event is pending and a success after SET CONSTRAINTS ALL IMMEDIATE (8), a pending deferred foreign key
+# (1) and an open cursor (1), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# restated after the merge of origin/main fcf78e7f (#2292, #2293): 6853 + 13 = 6866.
+# cluster_tests 6866 -> 6870 for the review of #2297 in test_rewrite_pending_triggers.py: recluster and
+# recluster_hilbert refuse a pending deferred foreign-key check (2), recluster a pending deferred unique check (1),
+# and compact_rewrite a pending deferred foreign-key check in a group it rewrites (1), by collection.
+# restated after the merge of origin/main 7b41691d (#2289): 6856 + 17 = 6873.
+# restated after the merge of origin/main 506e7c40 (#2269, #2159, #2296): 6958 + 17 = 6975.
+# cluster_tests 6975 -> 6984 for #2291's nine new tests in test_projections.py: a snapshot older than a
+# projection's storage does not plan it, under REPEATABLE READ (with the replan of a prepared statement), a cursor
+# that plans at FETCH, a long statement, the snapshot whose xmin is add_projection's xid, a plan cached by a newer
+# statement run under an older cursor's snapshot, rebuild_projections, the ALTER TABLE that materializes a
+# declared projection, pgcolumnar.vacuum, and the transaction that adds the projection, by collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6984 -> 7001 for #2298 in test_rewrite_snapshot.py: a snapshot older than a whole-table rewrite,
 # in another session. The two heap controls, one test per verb for vacuum, vacuum_sorted, cluster and
 # cluster_hilbert (4), the delete before the rewrite, the delete in progress, the rewriter's xmin, a newer snapshot
 # with an older transaction open, one test per read path (agg, idx, tid, tidr, proj: 5), the older snapshot's
 # INSERT, and the daemon arm: 17, by collection of that file (18 -> 35).
-cluster_tests 6975
+cluster_tests 7001

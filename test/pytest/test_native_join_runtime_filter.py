@@ -1,5 +1,6 @@
 """Pytest twin of native_join_runtime_filter.sh."""
 import re
+from pgc_horizon import wait_older_xacts
 
 
 def _has_runtime_filter(c):
@@ -589,6 +590,7 @@ def test_projection_outer_is_not_wrapped(pgc_conn, expect):
             FROM factp JOIN dim_pr ON factp.k = dim_pr.k
             WHERE factp.k BETWEEN 10 AND 180
         """
+        wait_older_xacts(cur)  # a plan scans a new projection only past older xids (#2291)
         cur.execute(
             "EXPLAIN (ANALYZE, FORMAT JSON, COSTS OFF, TIMING OFF, SUMMARY OFF) " + sql
         )

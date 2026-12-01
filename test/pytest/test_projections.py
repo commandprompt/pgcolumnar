@@ -67,6 +67,8 @@ produced.
 
 import pytest
 
+from pgc_horizon import wait_older_xacts
+
 # The original's magic numbers, named once. Where the bash suite writes 5000 twice and
 # 20000 four times, a changed fixture size that moves one and not the other produces an
 # arm that still passes and no longer tests what it says.
@@ -107,7 +109,10 @@ def _sid(cur, table):
 
 
 def _plan(cur, sql):
-    """The plan as parsed JSON, so an assertion reads a typed field rather than text."""
+    """The plan as parsed JSON, so an assertion reads a typed field rather than text.
+    After the older transactions are gone: a plan scans a projection only when its
+    writer precedes the planning transaction's TransactionXmin (#2291)."""
+    wait_older_xacts(cur)
     return _one(cur, f"EXPLAIN (COSTS OFF, FORMAT JSON) {sql}")
 
 
@@ -709,6 +714,403 @@ def test_an_old_snapshot_never_sees_rows_committed_after_it(pgc_conn, expect):
         a.close()
 
 
+# ==================== MVCC: a snapshot older than a projection's storage does not plan it
+#
+# The planner reads pgcolumnar.projection with a catalog snapshot, so a transaction
+# whose snapshot predates add_projection still found the new projection and planned
+# it. The projection's row groups were written by the add_projection transaction,
+# which that snapshot cannot see, so the scan returned no rows and no error while
+# the base answered (#2291). The same holds for every path that writes a
+# projection's storage anew: rebuild_projections, the ALTER TABLE that materializes
+# a declared projection, and the vacuum rewrites. The planner now skips a projection
+# whose catalog row's xmin does not precede TransactionXmin, as heap does for an
+# index with indcheckxmin.
+#
+# Each arm compares the answer with projection scans on against the answer with
+# them off, in the same snapshot, by count and md5 over the sorted rows. Every table
+# carries an older projection on b, so its base projection row predates the snapshot
+# under test and cannot stand in for the new one. Separate connections, as in the
+# arm above; each sets a 20 s statement_timeout so nothing here can hang.
+
+_OSN_Q = ("SELECT count(*) || ':' || coalesce(md5(string_agg(a || '|' || c, ',' "
+          "ORDER BY a, c)), '-') FROM {t} WHERE c BETWEEN 100 AND 200")
+
+_OSN_FUNCTIONS = r"""
+CREATE FUNCTION osn_plan(stmt text) RETURNS text LANGUAGE plpgsql AS $f$
+DECLARE l text; r text := 'none';
+BEGIN
+    FOR l IN EXECUTE 'EXPLAIN (COSTS OFF) ' || stmt LOOP
+        IF l ~ 'Columnar Projection: ' THEN r := substring(l from 'Columnar Projection: (\S+)'); END IF;
+    END LOOP;
+    RETURN r;
+END $f$;
+CREATE FUNCTION osn_state(stmt text) RETURNS text LANGUAGE plpgsql AS $f$
+BEGIN
+    EXECUTE stmt;
+    RETURN 'ok';
+EXCEPTION WHEN OTHERS THEN
+    RETURN SQLSTATE;
+END $f$;
+CREATE FUNCTION osn_probe(t regclass) RETURNS text STABLE LANGUAGE plpgsql AS $f$
+DECLARE
+    q text := format('SELECT count(*) || '':'' || coalesce(md5(string_agg(a || ''|'' || c, '','' ORDER BY a, c)), ''-'') FROM %s WHERE c BETWEEN 100 AND 200', t);
+    r_on text; r_off text;
+BEGIN
+    PERFORM set_config('pgcolumnar.enable_projection_scan', 'on', true);
+    EXECUTE q INTO r_on;
+    PERFORM set_config('pgcolumnar.enable_projection_scan', 'off', true);
+    EXECUTE q INTO r_off;
+    PERFORM set_config('pgcolumnar.enable_projection_scan', 'on', true);
+    RETURN r_on || ' / ' || r_off;
+END $f$;
+CREATE FUNCTION osn_gate(g int, t regclass) RETURNS text STABLE LANGUAGE plpgsql AS $f$
+BEGIN
+    IF g = 1 THEN RETURN ''; END IF;
+    PERFORM pg_advisory_lock(2291);
+    PERFORM pg_advisory_unlock(2291);
+    RETURN osn_probe(t);
+END $f$;
+"""
+
+
+def _osn_setup(pgc_conn, *tables):
+    """The helper functions, and per table 20000 rows with an older projection on b.
+    -> (dsn, schema)."""
+    with pgc_conn.cursor() as cur:
+        cur.execute(_OSN_FUNCTIONS)
+        for t in tables:
+            cur.execute(f"CREATE TABLE {t} (a int, b text, c int) USING pgcolumnar")
+            cur.execute(f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000, "
+                        "chunk_group_row_limit => 500)")
+            cur.execute(f"SELECT pgcolumnar.add_projection('{t}', '{t}_b', ARRAY['b'])")
+            cur.execute(f"INSERT INTO {t} SELECT g, repeat('r', 200) || g, (g * 7) % 1000 "
+                        "FROM generate_series(1, 20000) g")
+            cur.execute(f"ANALYZE {t}")
+        return pgc_conn.info.dsn, _one(cur, "SELECT current_schema()")
+
+
+def _osn_session(dsn, schema):
+    """An autocommit connection, so each test says BEGIN and COMMIT itself: psycopg's
+    own BEGIN would come first and leave the isolation level unset."""
+    import psycopg
+    c = psycopg.connect(dsn, autocommit=True)
+    c.execute(f'SET search_path TO "{schema}", public')
+    c.execute("SET statement_timeout = '20s'")
+    return c
+
+
+def _osn_one(conn, sql, params=None):
+    row = conn.execute(sql, params).fetchone()
+    return None if row is None else row[0]
+
+
+def _osn_addp(pgc_conn, t):
+    with pgc_conn.cursor() as cur:
+        cur.execute(f"SELECT pgcolumnar.add_projection('{t}', 'p', ARRAY['a','c'], ARRAY['c'])")
+
+
+def _osn_answers(conn, t):
+    """-> (plan, on, off) in conn's open transaction."""
+    q = _OSN_Q.format(t=t)
+    plan = _osn_one(conn, "SELECT osn_plan(%s)", (q,))
+    on = _osn_one(conn, q)
+    conn.execute("SET LOCAL pgcolumnar.enable_projection_scan = off")
+    off = _osn_one(conn, q)
+    conn.execute("SET LOCAL pgcolumnar.enable_projection_scan = on")
+    return plan, on, off
+
+
+def _osn_fresh(pgc_conn, t):
+    """-> (plan, answer) from a statement that starts now, once no older
+    transaction is running."""
+    wait_older_xacts(pgc_conn)
+    q = _OSN_Q.format(t=t)
+    with pgc_conn.cursor() as cur:
+        return _one(cur, "SELECT osn_plan(%s)", (q,)), _one(cur, q)
+
+
+def _osn_split(probe):
+    """osn_probe's "on / off" -> (on, off)."""
+    on, _, off = probe.partition(" / ")
+    return on, off
+
+
+def test_a_repeatable_read_snapshot_older_than_add_projection_does_not_plan_it(pgc_conn, expect):
+    """The issue's shape. The prepared statement is planned while the projection is
+    skipped; after COMMIT the next transaction must replan it rather than keep the
+    plan without the projection."""
+    dsn, schema = _osn_setup(pgc_conn, "osn_rr")
+    a = _osn_session(dsn, schema)
+    try:
+        a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        base = _osn_one(a, _OSN_Q.format(t="osn_rr"))
+        _osn_addp(pgc_conn, "osn_rr")
+        plan, on, off = _osn_answers(a, "osn_rr")
+        a.execute(f"PREPARE osn_prep AS {_OSN_Q.format(t='osn_rr')}")
+        prep_in = _osn_one(a, "SELECT osn_plan('EXECUTE osn_prep')")
+        a.execute("COMMIT")
+        wait_older_xacts(pgc_conn)
+        prep_after = _osn_one(a, "SELECT osn_plan('EXECUTE osn_prep')")
+    finally:
+        a.close()
+    fplan, fon = _osn_fresh(pgc_conn, "osn_rr")
+    expect.text(f"{base.split(':')[0]}|{off}", f"2020|{base}",
+                "#2291 premise: with projection scans off, a REPEATABLE READ snapshot taken before"
+                " add_projection gives the 2020 rows it gave before")
+    expect.text(plan, "none",
+                "a REPEATABLE READ snapshot older than add_projection does not plan the new projection (#2291)")
+    expect.text(on, off,
+                "a REPEATABLE READ snapshot older than add_projection answers as with projection scans off (#2291)")
+    expect.text(fplan, "p",
+                "control: a session that starts after add_projection plans Columnar Projection: p (#2291)")
+    expect.text(fon, off,
+                "control: and its projection scan answers as the old snapshot did with projection scans off (#2291)")
+    expect.text(prep_in, "none",
+                "a statement prepared in that old snapshot is planned without the projection (#2291)")
+    expect.text(prep_after, "p",
+                "a plan made while the projection was skipped is replanned in the next transaction (#2291)")
+
+
+def test_a_cursor_declared_before_add_projection_that_plans_at_fetch(pgc_conn, expect):
+    """osn_probe runs under the cursor's snapshot, and plans its query only at FETCH,
+    after add_projection has committed."""
+    dsn, schema = _osn_setup(pgc_conn, "osn_cur")
+    a = _osn_session(dsn, schema)
+    try:
+        a.execute("BEGIN")
+        a.execute("DECLARE osn_c CURSOR FOR SELECT osn_probe('osn_cur')")
+        _osn_addp(pgc_conn, "osn_cur")
+        on, off = _osn_split(_osn_one(a, "FETCH ALL FROM osn_c"))
+        a.execute("COMMIT")
+    finally:
+        a.close()
+    expect.text(off.split(":")[0], "2020",
+                "#2291 premise: with projection scans off, a cursor declared before add_projection sees 2020 rows"
+                " at FETCH")
+    expect.text(on, off,
+                "a cursor declared before add_projection, planning the table at FETCH, answers as with projection"
+                " scans off (#2291)")
+
+
+def test_a_long_statement_that_plans_the_table_after_add_projection(pgc_conn, expect):
+    """The statement's snapshot is taken at its start; it plans the table at its
+    second row, held there by advisory lock 2291 until add_projection has committed."""
+    import threading
+    import time
+    dsn, schema = _osn_setup(pgc_conn, "osn_long")
+    hold = _osn_session(dsn, schema)
+    out = {}
+
+    def run_long():
+        import psycopg
+        try:
+            with _osn_session(dsn, schema) as c:
+                out["got"] = _osn_one(c, "SELECT string_agg(osn_gate(g, 'osn_long'), '') "
+                                     "FROM generate_series(1, 2) g")
+        except psycopg.Error as exc:
+            out["got"] = f"no answer: {exc.sqlstate}"
+
+    try:
+        hold.execute("SELECT pg_advisory_lock(2291)")
+        held = _osn_one(hold, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 2291"
+                          " AND granted AND pid = pg_backend_pid()")
+        th = threading.Thread(target=run_long)
+        th.start()
+        waited = "no"
+        with pgc_conn.cursor() as cur:
+            for _ in range(200):
+                if _one(cur, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 2291"
+                             " AND NOT granted") == 1:
+                    waited = "yes"
+                    break
+                time.sleep(0.05)
+        _osn_addp(pgc_conn, "osn_long")
+        hold.execute("SELECT pg_advisory_unlock(2291)")
+        th.join(60)
+    finally:
+        hold.close()
+    on, off = _osn_split(out.get("got", "no answer"))
+    expect.text(f"{held}|{waited}|{off.split(':')[0]}", "1|yes|2020",
+                "#2291 premise: the long statement waited at its gate while add_projection ran, and with projection"
+                " scans off sees 2020 rows")
+    expect.text(on, off,
+                "a statement that started before add_projection, planning the table after it, answers as with"
+                " projection scans off (#2291)")
+
+
+def test_a_snapshot_whose_xmin_is_add_projections_own_xid(pgc_conn, expect):
+    """The boundary: a snapshot taken while add_projection's transaction was still
+    open, so its xmin IS that transaction's xid. Equal is not visible."""
+    dsn, schema = _osn_setup(pgc_conn, "osn_bnd")
+    w = _osn_session(dsn, schema)
+    a = _osn_session(dsn, schema)
+    try:
+        w.execute("BEGIN")
+        w.execute("SELECT pgcolumnar.add_projection('osn_bnd', 'p', ARRAY['a','c'], ARRAY['c'])")
+        xid = str(_osn_one(w, "SELECT pg_current_xact_id()"))
+        # Every transaction older than add_projection's must be gone before the
+        # snapshot, or it, not add_projection, is the snapshot's xmin.
+        wait_older_xacts(pgc_conn, int(xid) % 4294967296)
+        a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        xmin = str(_osn_one(a, "SELECT pg_snapshot_xmin(pg_current_snapshot())"))
+        w.execute("COMMIT")
+        done = _osn_one(w, "SELECT count(*) FROM pgcolumnar.projection WHERE name = 'p' AND storage_id ="
+                       " pgcolumnar.get_storage_id('osn_bnd')")
+        plan, on, off = _osn_answers(a, "osn_bnd")
+        a.execute("COMMIT")
+    finally:
+        a.close()
+        w.close()
+    expect.text(f"{xmin}|{done}|{off.split(':')[0]}", f"{xid}|1|2020",
+                "#2291 premise: the snapshot's xmin is add_projection's own xid, and with projection scans off it"
+                " sees 2020 rows")
+    expect.text(on, off,
+                "a snapshot whose xmin is add_projection's own xid answers as with projection scans off (#2291)")
+
+
+def test_a_plan_cached_by_a_newer_statement_under_an_older_cursors_snapshot(pgc_conn, expect):
+    """osn_cached's query is static SQL, so plpgsql keeps its plan. The cursor is
+    declared first; the SELECT after add_projection plans and caches; the FETCH then
+    runs that cached plan under the cursor's older snapshot. This is why the test is
+    against TransactionXmin and not the current snapshot."""
+    dsn, schema = _osn_setup(pgc_conn, "osn_cache")
+    with pgc_conn.cursor() as cur:
+        cur.execute("CREATE FUNCTION osn_cached() RETURNS text STABLE LANGUAGE plpgsql AS $f$ BEGIN "
+                    f"RETURN ({_OSN_Q.format(t='osn_cache')}); END $f$")
+    a = _osn_session(dsn, schema)
+    try:
+        a.execute("BEGIN")
+        a.execute("DECLARE osn_cc CURSOR FOR SELECT osn_cached()")
+        _osn_addp(pgc_conn, "osn_cache")
+        new = _osn_one(a, "SELECT osn_cached()")
+        old = _osn_one(a, "FETCH ALL FROM osn_cc")
+        a.execute("COMMIT")
+    finally:
+        a.close()
+    expect.text(new.split(":")[0], "2020",
+                "#2291 premise: a statement after add_projection, in the cursor's transaction, sees 2020 rows")
+    expect.text(old, new,
+                "a plan cached by a newer statement does not read the projection under an older cursor's snapshot"
+                " (#2291)")
+
+
+def test_the_transaction_that_adds_a_projection(pgc_conn, expect):
+    """Its later statements see the projection's storage, so they plan it (#2273
+    measured that such a scan answers as the base does). A cursor it declared before
+    add_projection does not see that storage, so when the cursor plans the table at
+    FETCH it must plan the base."""
+    dsn, schema = _osn_setup(pgc_conn, "osn_own")
+    a = _osn_session(dsn, schema)
+    try:
+        a.execute("BEGIN")
+        a.execute("DECLARE osn_oc CURSOR FOR SELECT osn_probe('osn_own')")
+        a.execute("SELECT pgcolumnar.add_projection('osn_own', 'p', ARRAY['a','c'], ARRAY['c'])")
+        plan = _osn_one(a, "SELECT osn_plan(%s)", (_OSN_Q.format(t="osn_own"),))
+        on, off = _osn_split(_osn_one(a, "FETCH ALL FROM osn_oc"))
+        a.execute("COMMIT")
+    finally:
+        a.close()
+    expect.text(plan, "p", "the transaction that added a projection plans it in its next statement (#2291)")
+    expect.text(off.split(":")[0], "2020",
+                "#2291 premise: with projection scans off, a cursor declared before add_projection in the same"
+                " transaction sees 2020 rows at FETCH")
+    expect.text(on, off,
+                "a cursor declared before add_projection in the same transaction, planning the table at FETCH,"
+                " answers as with projection scans off (#2291)")
+
+
+def _osn_rr_around(pgc_conn, t, stmt):
+    """-> (base, plan, on, off): a REPEATABLE READ snapshot taken on t, then stmt
+    from another session, then the three answers in the old snapshot."""
+    dsn, schema = pgc_conn.info.dsn, None
+    with pgc_conn.cursor() as cur:
+        schema = _one(cur, "SELECT current_schema()")
+    a = _osn_session(dsn, schema)
+    try:
+        a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        base = _osn_one(a, _OSN_Q.format(t=t))
+        with pgc_conn.cursor() as cur:
+            cur.execute(stmt)
+        plan, on, off = _osn_answers(a, t)
+        a.execute("COMMIT")
+    finally:
+        a.close()
+    return base, plan, on, off
+
+
+def test_a_snapshot_older_than_rebuild_projections(pgc_conn, expect):
+    """rebuild_projections materializes a declaration that has no storage."""
+    _osn_setup(pgc_conn, "osn_reb")
+    with pgc_conn.cursor() as cur:
+        cur.execute("INSERT INTO pgcolumnar.projection_declaration VALUES "
+                    "('osn_reb'::regclass, 'p', ARRAY['a','c'], ARRAY['c'])")
+    base, plan, on, off = _osn_rr_around(pgc_conn, "osn_reb",
+                                         "SELECT pgcolumnar.rebuild_projections('osn_reb')")
+    fplan, _ = _osn_fresh(pgc_conn, "osn_reb")
+    expect.text(f"{base.split(':')[0]}|{off}", f"2020|{base}",
+                "#2291 premise: with projection scans off, a REPEATABLE READ snapshot taken before rebuild_projections gives"
+                " the 2020 rows it gave before")
+    expect.text(fplan, "p", "control: after rebuild_projections a new session plans Columnar Projection: p (#2291)")
+    expect.text(on, off,
+                "a REPEATABLE READ snapshot older than rebuild_projections answers as with projection scans off"
+                " (#2291)")
+
+
+def test_a_snapshot_older_than_an_alter_table_that_materializes_a_projection(pgc_conn, expect):
+    """A metadata-only ALTER TABLE on a table whose declared projection has no storage
+    materializes it (PgColumnarRerecordProjectionsAfterRewrite)."""
+    _osn_setup(pgc_conn, "osn_alt")
+    with pgc_conn.cursor() as cur:
+        cur.execute("INSERT INTO pgcolumnar.projection_declaration VALUES "
+                    "('osn_alt'::regclass, 'p', ARRAY['a','c'], ARRAY['c'])")
+    base, plan, on, off = _osn_rr_around(pgc_conn, "osn_alt",
+                                         "ALTER TABLE osn_alt ALTER COLUMN a SET STATISTICS 200")
+    fplan, _ = _osn_fresh(pgc_conn, "osn_alt")
+    expect.text(f"{base.split(':')[0]}|{off}", f"2020|{base}",
+                "#2291 premise: with projection scans off, a REPEATABLE READ snapshot taken before the ALTER TABLE gives"
+                " the 2020 rows it gave before")
+    expect.text(fplan, "p", "control: after the ALTER TABLE a new session plans Columnar Projection: p (#2291)")
+    expect.text(on, off,
+                "a REPEATABLE READ snapshot older than an ALTER TABLE that materialized a declared projection"
+                " answers as with projection scans off (#2291)")
+
+
+def test_a_snapshot_older_than_pgcolumnar_vacuum(pgc_conn, expect):
+    """pgcolumnar.vacuum rewrites the base and every projection under new storage ids.
+    It takes ACCESS EXCLUSIVE, so the old snapshot is taken without touching the
+    table. The base rewrite is not visible to that snapshot either, so since #2298 a
+    read of the table from it is refused with 40001 rather than answered with no
+    rows, with projection scans on or off. The planner arm is #2291's; the refusal
+    is #2298's (test_rewrite_snapshot.py covers its other paths)."""
+    dsn, schema = _osn_setup(pgc_conn, "osn_vac")
+    _osn_addp(pgc_conn, "osn_vac")
+    with pgc_conn.cursor() as cur:
+        cur.execute("DELETE FROM osn_vac WHERE a <= 3000")
+    a = _osn_session(dsn, schema)
+    try:
+        a.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        snap = _osn_one(a, "SELECT 1")
+        with pgc_conn.cursor() as cur:
+            cur.execute("SELECT pgcolumnar.vacuum('osn_vac')")
+        q = _OSN_Q.format(t="osn_vac")
+        plan = _osn_one(a, "SELECT osn_plan(%s)", (q,))
+        on = _osn_one(a, "SELECT osn_state(%s)", (q,))
+        a.execute("SET LOCAL pgcolumnar.enable_projection_scan = off")
+        off = _osn_one(a, "SELECT osn_state(%s)", (q,))
+        a.execute("SET LOCAL pgcolumnar.enable_projection_scan = on")
+        a.execute("COMMIT")
+    finally:
+        a.close()
+    fplan, _ = _osn_fresh(pgc_conn, "osn_vac")
+    expect.num(snap, 1, "#2291 premise: the old snapshot was open before pgcolumnar.vacuum")
+    expect.text(fplan, "p", "control: after pgcolumnar.vacuum a new session plans Columnar Projection: p (#2291)")
+    expect.text(plan, "none",
+                "a snapshot older than pgcolumnar.vacuum does not plan the projection the vacuum rewrote (#2291)")
+    expect.text(f"{on}|{off}", "40001|40001",
+                "a snapshot older than pgcolumnar.vacuum is refused with 40001, with projection scans on and off"
+                " (#2291, #2298)")
+
+
 # ==================== LIFECYCLE: a dropped table must not orphan its declaration
 #
 # `pgcolumnar.projection_declaration` is keyed by regclass and is DUMPED, so a row left
@@ -968,6 +1370,7 @@ def _ddl_answers(cur, t):
     """-> "table N|projection N|plan P|on N|off N" for ids 951..1100."""
     import re
     cur.execute(f"ANALYZE {t}")
+    wait_older_xacts(cur)
     qy = f"SELECT count(*) FROM {t} WHERE id BETWEEN 951 AND 1100"
     cur.execute("SET pgcolumnar.enable_projection_scan = on")
     plan = [r[0] for r in _rows(cur, f"EXPLAIN (COSTS OFF) {qy}")]
@@ -1201,6 +1604,7 @@ def _bfw_answers(cur, t):
     """-> "table N|projection N|plan P|on N|off N" for c = 3."""
     import re
     cur.execute(f"ANALYZE {t}")
+    wait_older_xacts(cur)
     qy = f"SELECT count(*) FROM {t} WHERE c = 3"
     cur.execute("SET pgcolumnar.enable_projection_scan = on")
     plan = [r[0] for r in _rows(cur, f"EXPLAIN (COSTS OFF) {qy}")]

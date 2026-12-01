@@ -38,6 +38,7 @@
 #include "access/relscan.h"
 #include "access/stratnum.h"
 #include "access/table.h"
+#include "access/transam.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_operator_d.h"
 #include "catalog/pg_statistic.h"
@@ -75,6 +76,7 @@
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
 #include "utils/rel.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
@@ -2044,6 +2046,45 @@ pgcolumnar_choose_projection(PlannerInfo *root, RelOptInfo *rel, Oid relid,
 
 		if (p->projectionId == 0)
 			continue;
+
+		/*
+		 * A projection whose storage an older snapshot cannot see (#2291).
+		 *
+		 * The catalog row is read with a catalog snapshot, so a transaction
+		 * whose snapshot is older than add_projection (or rebuild_projections,
+		 * or the re-record after a rewrite) still finds it here. The row groups
+		 * behind it were written by that same transaction, which the older
+		 * snapshot does not see, so a scan of it returned no rows and no error
+		 * while the base answered correctly.
+		 *
+		 * Heap has the same problem with a new index and solves it in
+		 * get_relation_info (plancat.c): when indcheckxmin is set, an index is
+		 * not used unless the xmin of its pg_index row precedes TransactionXmin.
+		 * This is that test, on the xmin of the projection's row. TransactionXmin
+		 * and not the current snapshot, because a plan made now can run later
+		 * in this transaction under an older snapshot it still holds: a cursor
+		 * declared before the projection existed, executing a function whose
+		 * plan was cached by a newer statement. TransactionXmin is no later
+		 * than the xmin of any snapshot this transaction holds, so a writer
+		 * that precedes it is visible to all of them.
+		 *
+		 * A plan made without the projection is good only while this
+		 * TransactionXmin lasts, so mark it transient, as plancat.c does: the
+		 * plan cache then replans once TransactionXmin moves on.
+		 *
+		 * One exception, where heap is stricter than this needs: a projection
+		 * this transaction wrote. Its own statements read their own writes,
+		 * and #2273 measured that a projection scan inside the transaction
+		 * that added the projection answers as the base does. A cursor this
+		 * transaction declared before add_projection, planning the table at
+		 * FETCH, answers as the base does too (test/projections.sh).
+		 */
+		if (!TransactionIdPrecedes(p->writerXmin, TransactionXmin) &&
+			!TransactionIdIsCurrentTransactionId(p->writerXmin))
+		{
+			root->glob->transientPlan = true;
+			continue;
+		}
 
 		y = -1;
 		while ((y = bms_next_member(needed, y)) >= 0)

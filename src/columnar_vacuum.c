@@ -58,6 +58,7 @@
 #include "utils/rls.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "commands/trigger.h"
 #include "utils/tuplesort.h"
 #include "utils/tuplestore.h"
 #include "utils/typcache.h"
@@ -664,6 +665,8 @@ lock_rewrite_groups(Relation rel, uint64 storageId, const uint64 *groups, int nG
 }
 
 /* the relation's ready indexes, opened once for a rewrite pass */
+static void refuse_rewrite_with_pending_triggers(Relation rel);
+
 /*
  * Rewrite one group's live rows into a fresh group and retire the old group.
  * Returns the number of live rows moved. Caller holds ShareUpdateExclusiveLock
@@ -785,6 +788,8 @@ pgcolumnar_rewrite_partial_groups(Relation rel, double minDeletedFraction,
 	List	   *cands = NIL;
 	PgColumnarIndexInsertState *ris;
 	int64		rewritten = 0;
+
+	refuse_rewrite_with_pending_triggers(rel);
 
 	/* persist own pending work so the group list and deletes are current */
 	PgColumnarFlushWriteStateForRelation(relid);
@@ -1018,6 +1023,8 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	PgColumnarIndexInsertState *ris;
 	uint64		rowNumber;
 	int			stripeMark;
+
+	refuse_rewrite_with_pending_triggers(rel);
 
 	/* persist own pending work so the group list and deletes are current */
 	PgColumnarFlushWriteStateForRelation(relid);
@@ -1924,6 +1931,37 @@ record_sorted_extent(Relation rel, List *sortByNames, const char *sortedKind)
 }
 
 /*
+ * refuse_rewrite_with_pending_triggers
+ *		Refuse a whole-table rewrite while this transaction has trigger events
+ *		queued for the table (#2288). A rewrite gives every row a new row number,
+ *		and a queued event holds the old item pointer, so at COMMIT its trigger
+ *		could not fetch the row and failed with XX000. PostgreSQL's CLUSTER and
+ *		VACUUM FULL refuse the same way (CheckTableNotInUse). That function also
+ *		refuses an open cursor on the table; a cursor here reads the old storage
+ *		under its own snapshot and returns every row, so it is not refused.
+ *
+ *		The online rewrites (compact_rewrite, recluster, recluster_hilbert) call
+ *		it too (OffgridwithJD, review of #2297). They move rows and mark the old
+ *		versions deleted by this transaction, so a pending deferred check
+ *		fetched the old version, saw it deleted by its own transaction, and
+ *		skipped the check: COMMIT stored an orphan row or a duplicate key with no
+ *		error. Only this transaction's queued events matter, so the session-local
+ *		AfterTriggerPendingOnRel is enough: the maintenance daemon runs each verb
+ *		in a transaction of its own, and another session's uncommitted rows are
+ *		invisible to the rewrite's snapshot, so they are never moved.
+ */
+static void
+refuse_rewrite_with_pending_triggers(Relation rel)
+{
+	if (AfterTriggerPendingOnRel(RelationGetRelid(rel)))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("cannot rewrite pgcolumnar table \"%s\" because it has pending trigger events",
+						RelationGetRelationName(rel)),
+				 errhint("Run SET CONSTRAINTS ALL IMMEDIATE first, or run the rewrite in a transaction of its own.")));
+}
+
+/*
  * pgcolumnar_compact_relation
  *		Rewrite every live row of a columnar relation into fresh stripes. The
  *		relation is already open with AccessExclusiveLock.
@@ -1951,6 +1989,8 @@ pgcolumnar_compact_relation(Relation rel, int nsortkeys, AttrNumber *sortAtts)
 	uint64		rowNumber;
 
 	List	   *oldProjs;
+
+	refuse_rewrite_with_pending_triggers(rel);
 
 	/* persist any pending work so the read below sees it (spec 9) */
 	PgColumnarFlushWriteStateForRelation(relid);
@@ -2204,6 +2244,8 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 	uint64		rowNumber;
 	List	   *oldProjs;
 	int			i;
+
+	refuse_rewrite_with_pending_triggers(rel);
 
 	/* persist pending work so the read below sees it (spec 9) */
 	PgColumnarFlushWriteStateForRelation(relid);

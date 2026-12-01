@@ -613,6 +613,15 @@ Like `CREATE INDEX`, two transactions that each add a projection and then write
 to the other's table can deadlock. PostgreSQL detects the deadlock and rolls one
 of them back.
 
+A transaction whose snapshot is older than the projection does not use it
+(#2291). One example is a `REPEATABLE READ` or `SERIALIZABLE` transaction that
+began before the projection was added. A cursor declared before it, and a statement
+that was already running, are others. Its queries scan the base table, as with
+`pgcolumnar.enable_projection_scan = off`. The transaction that adds the projection
+does use it, because it reads its own writes. The same applies after `rebuild_projections` and after a
+rewrite that rebuilds projections. PostgreSQL treats a new index the same way when
+it sets `indcheckxmin`.
+
 ```sql
 SELECT pgcolumnar.add_projection(
     'events', 'events_by_customer',

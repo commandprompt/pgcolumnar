@@ -5586,6 +5586,8 @@ PgColumnarListProjections(uint64 storageId)
 		p->sortKey = int16_array_from_datum(d, &p->sortKeyLen);
 		d = heap_getattr(tuple, Anum_projection_columns, tupdesc, &isnull);
 		p->columns = int16_array_from_datum(d, &p->columnsLen);
+		/* who wrote the storage this row names; see PgColumnarProjection */
+		p->writerXmin = HeapTupleHeaderGetXmin(tuple->t_data);
 
 		result = lappend(result, p);
 	}

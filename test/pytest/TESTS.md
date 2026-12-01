@@ -416,6 +416,7 @@ behaviour, the source of that number is named.
 - [368. test_autovacuum_verb_txn.py: the maintenance daemon runs each verb in a transaction of its own](#368-test_autovacuum_verb_txnpy-the-maintenance-daemon-runs-each-verb-in-a-transaction-of-its-own)
 - [369. test_am_oid_reinstall.py: a columnar table made after the extension is reinstalled is recognised as columnar](#369-test_am_oid_reinstallpy-a-columnar-table-made-after-the-extension-is-reinstalled-is-recognised-as-columnar)
 - [370. test_vacuum_unique_recheck.py: the whole-table rewrites check unique indexes when they rebuild them](#370-test_vacuum_unique_recheckpy-the-whole-table-rewrites-check-unique-indexes-when-they-rebuild-them)
+- [371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events](#371-test_rewrite_pending_triggerspy-a-whole-table-rewrite-refuses-a-table-with-pending-trigger-events)
 
 ## 1. How to read a test in here
 
@@ -4918,6 +4919,20 @@ are carried here as the positive facts they are the negative of.
 server produced, rather than comparing a Python object against a brace literal and
 failing for a reason that has nothing to do with projections.
 
+### Plan checks wait for older transactions (#2291)
+
+Since #2291 the planner uses a projection only when the transaction that wrote it
+precedes the planning transaction's `TransactionXmin`, the oldest xid still running.
+An autoanalyze or any other session with an older xid then makes a plan taken just
+after `add_projection`, `rebuild_projections` or a rewrite scan the base. So every
+plan check on a projection, here and in the nine other files that make one, first
+calls `wait_older_xacts` in `pgc_horizon.py`: it waits, at most 60 s, until no
+session of the cluster has a `backend_xid` older than a marker taken after the
+write. The shell twin is `pgc_wait_older_xacts` in `test/lib.sh`. The boundary arm
+passes add_projection's own xid as the marker, so its snapshot's xmin is that xid
+under any load. A wait only makes a plan more able to scan the projection, so it
+cannot loosen a check that the projection is NOT planned.
+
 | test | asserts |
 | --- | --- |
 | `test_the_catalog_is_empty_until_the_first_projection_is_added` | the base projection is recorded LAZILY, so the catalog holds nothing before the first add |
@@ -4942,6 +4957,15 @@ failing for a reason that has nothing to do with projections.
 | `test_vacuum_rebuilds_the_projection_against_the_compacted_base` | survives, is still chosen, and still matches the oracle on fresh row numbers |
 | `test_a_second_vacuum_renumbers_again_and_stays_correct` | ONCE IS NOT THE PROPERTY: a rebuild reading the pre-vacuum numbering is right the first time |
 | `test_an_old_snapshot_never_sees_rows_committed_after_it` | REPEATABLE READ through a projection scan, the case no single-session test can reach |
+| `test_a_repeatable_read_snapshot_older_than_add_projection_does_not_plan_it` | (#2291) a REPEATABLE READ snapshot taken before `add_projection` does not plan the new projection, and its answer with projection scans on equals the answer with them off, by count and md5 over the sorted rows. Controls: a new session plans `Columnar Projection: p` and its projection scan gives the same answer. A statement prepared in the old snapshot is planned without the projection, and the next transaction replans it with the projection, so the plan is not kept |
+| `test_a_cursor_declared_before_add_projection_that_plans_at_fetch` | (#2291) a cursor declared before `add_projection` calls a STABLE function that plans the table at FETCH, under the cursor's snapshot: projection scans on and off give the same answer |
+| `test_a_long_statement_that_plans_the_table_after_add_projection` | (#2291) a statement whose second row waits on an advisory lock until `add_projection` has committed, then plans the table under the statement's snapshot: on and off agree. A premise reads the wait from `pg_locks` |
+| `test_a_snapshot_whose_xmin_is_add_projections_own_xid` | (#2291) the boundary: a snapshot taken while `add_projection`'s transaction was open, so its xmin equals that xid (asserted), answers as with projection scans off |
+| `test_a_plan_cached_by_a_newer_statement_under_an_older_cursors_snapshot` | (#2291) a plpgsql plan cached by a statement after `add_projection` and then run by a FETCH under the cursor's older snapshot, in the same transaction, gives the newer statement's answer. This is the arm that needs `TransactionXmin` rather than the current snapshot |
+| `test_the_transaction_that_adds_a_projection` | (#2291) the transaction that adds a projection plans it in its next statement, since it reads its own writes; and a cursor it declared before `add_projection`, planning the table at FETCH, answers as with projection scans off |
+| `test_a_snapshot_older_than_rebuild_projections` | (#2291) the same as the REPEATABLE READ arm, for a projection that `rebuild_projections` materialized |
+| `test_a_snapshot_older_than_an_alter_table_that_materializes_a_projection` | (#2291) the same, for a projection that an `ALTER TABLE ... SET STATISTICS` materialized |
+| `test_a_snapshot_older_than_pgcolumnar_vacuum` | (#2291) a snapshot taken before `pgcolumnar.vacuum` does not plan the projection the vacuum rewrote, and on and off agree. Also pins, as it stands, that this snapshot reads no rows of the rewritten base at all |
 | `test_dropping_a_table_removes_only_its_own_declaration` | #304: one orphan used to abort `rebuild_projections()` for every other table |
 | `test_the_rebuild_repairs_an_orphan_rather_than_aborting_on_it` | a database from an older build already holds orphans, so the rebuild must clean rather than abort |
 | `test_a_projection_added_mid_transaction_receives_the_later_writes` | #875: a write before the add latches an EMPTY writer list and every later write skips silently |
@@ -15915,9 +15939,37 @@ The fixture makes that state directly: 1000 rows and a second row with `id` 500,
 | `test_the_refused_rewrite_changes_nothing[cluster]` | the same after the refused `cluster` |
 | `test_the_refused_rewrite_changes_nothing[cluster_hilbert]` | the same after the refused `cluster_hilbert` |
 | `test_a_deferrable_unique_index_is_checked` | with `pg_index.indimmediate` also false, as a `DEFERRABLE` constraint's index has it, `vacuum` refuses with 23505 naming the key and changes nothing. On main it succeeds |
-| `test_a_pending_deferred_duplicate_is_refused` | in one transaction, a duplicate inserted under a `DEFERRABLE INITIALLY DEFERRED` unique constraint, then `vacuum`: refused with 23505 naming the key, 100 rows remain. On main the vacuum succeeds and COMMIT fails with XX000 "failed to fetch tuple1 for AFTER trigger" |
+| `test_a_pending_deferred_duplicate_is_refused` | in one transaction, a duplicate inserted under a `DEFERRABLE INITIALLY DEFERRED` unique constraint, then `vacuum`: the constraint's pending check is a pending trigger event, so the rewrite refuses first with 55006 (#2288), and 100 rows remain. Before #2181 the vacuum succeeded and COMMIT failed with XX000 "failed to fetch tuple1 for AFTER trigger" |
 | `test_the_documented_remedy_works` | the remedy in docs/limitations.md: `DROP INDEX`, `pgcolumnar.vacuum`, `DELETE` of the extra row and `CREATE UNIQUE INDEX` each succeed, 1000 rows remain, and `REINDEX` succeeds |
 | `test_the_rewrite_of_a_clean_table_succeeds[vacuum]` | control: `vacuum` of a table with a primary key and no duplicate succeeds, the key still refuses a duplicate with 23505, and 1000 rows remain |
 | `test_the_rewrite_of_a_clean_table_succeeds[vacuum_sorted]` | control: the same for `vacuum_sorted` |
 | `test_the_rewrite_of_a_clean_table_succeeds[cluster]` | control: the same for `cluster` |
 | `test_the_rewrite_of_a_clean_table_succeeds[cluster_hilbert]` | control: the same for `cluster_hilbert` |
+
+## 371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events
+
+The twin of `test/rewrite_pending_triggers.sh`, with the same 20 check names (#2288). `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` give every row a new row number. A deferred AFTER trigger event queued earlier in the same transaction held the old item pointer, so COMMIT failed with XX000 "failed to fetch tuple1 for AFTER trigger". Each rewrite now refuses such a table with 55006, as PostgreSQL's `CLUSTER` and `VACUUM FULL` do. An open cursor is not refused, because it reads the old storage under its own snapshot and returns every row. The online rewrites (`compact_rewrite`, `recluster`, `recluster_hilbert`) refuse too (OffgridwithJD, review of #2297): they move rows and mark the old versions deleted by this transaction, so a pending deferred foreign-key or unique check skipped the moved row and COMMIT stored the violation with no error.
+
+The fixture is 1000 rows with a `DEFERRABLE INITIALLY DEFERRED` constraint trigger that logs each row it fetches into a heap table. Removal proof, in both harnesses on PG 18: on main the five refusal checks are red (XX000); without the call in `pgcolumnar_compact_relation_curve` the two `cluster` checks are red; without the call in `pgcolumnar_compact_relation` the two `vacuum` checks and the foreign-key check are red.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_rewrite_suites_reader_reports_a_clean_call` | premise: the reader reads `ok` for `SELECT 1` |
+| `test_the_rewrite_suites_reader_reports_an_errors_sqlstate` | premise: the reader reads 22012 for `SELECT 1/0` |
+| `test_a_deferred_trigger_fires_at_commit` | premise: ten rows inserted in a transaction are logged by the deferred trigger at COMMIT |
+| `test_the_rewrite_refuses_pending_trigger_events[vacuum]` | after an INSERT in the same transaction, `vacuum` refuses with 55006. On main COMMIT fails with XX000 |
+| `test_the_rewrite_refuses_pending_trigger_events[vacuum_sorted]` | the same for `vacuum_sorted(t, 'id')` |
+| `test_the_rewrite_refuses_pending_trigger_events[cluster]` | the same for `cluster(t, 'id')` |
+| `test_the_rewrite_refuses_pending_trigger_events[cluster_hilbert]` | the same for `cluster_hilbert(t, 'id')` |
+| `test_the_rewrite_succeeds_after_set_constraints_immediate[vacuum]` | control: after `SET CONSTRAINTS ALL IMMEDIATE`, `vacuum` succeeds, the trigger logged all ten rows, and 1010 rows remain |
+| `test_the_rewrite_succeeds_after_set_constraints_immediate[vacuum_sorted]` | control: the same for `vacuum_sorted` |
+| `test_the_rewrite_succeeds_after_set_constraints_immediate[cluster]` | control: the same for `cluster` |
+| `test_the_rewrite_succeeds_after_set_constraints_immediate[cluster_hilbert]` | control: the same for `cluster_hilbert` |
+| `test_a_pending_foreign_key_check_is_refused` | a child row inserted under a `DEFERRABLE INITIALLY DEFERRED` foreign key, then `vacuum` of the child table: refused with 55006, 100 rows remain. On main COMMIT fails with XX000 |
+| `test_an_open_cursor_does_not_block_vacuum` | control: a cursor that fetched two rows, then `vacuum`, then `MOVE FORWARD ALL` moves over the other 998 rows |
+| `test_an_online_rewrite_refuses_a_pending_foreign_key_check[recluster]` | premise: `recluster` moves a row (its ctid changes) once `SET CONSTRAINTS ALL IMMEDIATE` fired the events; with a deferred foreign key's check pending for an orphan row, `recluster` refuses with 55006 and no orphan is stored. Without the check COMMIT stores the orphan |
+| `test_an_online_rewrite_refuses_a_pending_foreign_key_check[recluster_hilbert]` | the same for `recluster_hilbert` |
+| `test_recluster_refuses_a_pending_unique_check` | with a deferred unique constraint's check pending for a duplicate, `recluster` refuses with 55006 and the key stays unique. Without the check COMMIT stores the duplicate |
+| `test_compact_rewrite_refuses_a_pending_foreign_key_check` | premise: `compact_rewrite` moves a row of a group it rewrites (500 rows inserted, 490 deleted, fraction 0.1); with a pending deferred foreign-key check for an orphan in that group, it refuses with 55006 and no orphan is stored |

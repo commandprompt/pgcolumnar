@@ -190,6 +190,8 @@ psql_run "ANALYZE ps;"
 psql_run "CREATE TABLE ps_h (a int, b text, c int) USING heap;"
 psql_run "INSERT INTO ps_h SELECT g, 'r'||g, (g*7)%1000 FROM generate_series(1,20000) g;"
 
+# The plan checks below need no older transaction running (#2291).
+pgc_wait_older_xacts
 check "projection chosen for covering + sort-key query" \
 	"$(q "EXPLAIN (COSTS OFF) SELECT a, c FROM ps WHERE c BETWEEN 100 AND 200;" | grep -c 'Columnar Projection: pc')" "1"
 check "projection-scan results match heap oracle" \
@@ -256,6 +258,7 @@ check "projection survives vacuum" \
 check "read_projection matches base after vacuum" \
 	"$(pgc_set_hash "SELECT pgcolumnar.read_projection('pv','pvp')")" \
 	"$(pgc_set_hash "SELECT a::text || '|' || c::text FROM pv_h")"
+pgc_wait_older_xacts
 check "planner still uses projection after vacuum" \
 	"$(q "EXPLAIN (COSTS OFF) SELECT a, c FROM pv WHERE c BETWEEN 100 AND 200;" | grep -c 'Columnar Projection: pvp')" "1"
 check "projection-scan matches oracle after vacuum" \
@@ -286,6 +289,7 @@ psql_run "INSERT INTO pm SELECT g, g FROM generate_series(1,10000) g;"   # batch
 # THE PLAN THE ARMS BELOW NAME (#1339). Four of them say "via projection" or
 # "projection scan", and nothing asked how this count plans. Planned on the base,
 # every one of them passes whatever the projection scan does with the snapshot.
+pgc_wait_older_xacts
 check "the old-snapshot count is planned as a projection scan" \
 	"$(q "SET pgcolumnar.enable_projection_scan = on; EXPLAIN (COSTS OFF) SELECT count(a) FROM pm WHERE c BETWEEN 1 AND 20000;" | grep -c 'Columnar Projection: pmp')" "1"
 
@@ -328,6 +332,332 @@ final="$(grep -o 'PMF_[0-9]*' "$A_OUT" | tail -1 | sed 's/PMF_//')"
 check "new snapshot projection scan sees both batches" "$final" "20000"
 exec 9>&-
 wait "$A_PID" 2>/dev/null || true
+
+# ---- a snapshot older than a projection's storage does not plan it (#2291) ----
+#
+# The planner reads pgcolumnar.projection with a catalog snapshot, so a
+# transaction whose snapshot predates add_projection still found the new
+# projection and planned it. The projection's row groups were written by the
+# add_projection transaction, which that snapshot cannot see, so the scan
+# returned no rows and no error, while the base answered. The same holds for
+# every other path that writes a projection's storage anew: rebuild_projections,
+# the ALTER TABLE that materializes a declared projection, and the vacuum
+# rewrites. The planner now skips a projection whose catalog row's xmin does not
+# precede TransactionXmin, as heap does for an index with indcheckxmin.
+#
+# Each arm compares the answer with projection scans on against the answer with
+# them off, in the same snapshot, by count and md5 over the sorted rows. Every
+# table also carries an older projection on b, so its base projection row
+# predates the snapshot under test and cannot stand in for the new one.
+echo "-- a snapshot older than a projection's storage does not plan it (#2291)"
+# osn_q TOKEN TABLE -> the answer query, labelled so a session's output can be
+# matched to it
+osn_q() {
+	printf "SELECT '%s=' || count(*) || ':' || coalesce(md5(string_agg(a || '|' || c, ',' ORDER BY a, c)), '-') FROM %s WHERE c BETWEEN 100 AND 200" "$1" "$2"
+}
+osn_mk() {
+	psql_run "CREATE TABLE $1 (a int, b text, c int) USING pgcolumnar;
+		SELECT pgcolumnar.set_options('$1', stripe_row_limit => 1000, chunk_group_row_limit => 500);
+		SELECT pgcolumnar.add_projection('$1', '$1_b', ARRAY['b']);
+		INSERT INTO $1 SELECT g, repeat('r', 200) || g, (g * 7) % 1000 FROM generate_series(1, 20000) g;
+		ANALYZE $1;" >/dev/null
+}
+osn_addp() { psql_run "SELECT pgcolumnar.add_projection('$1', 'p', ARRAY['a','c'], ARRAY['c']);" >/dev/null; }
+# osn_plan(statement) -> the projection the statement's plan scans, or none.
+# osn_probe(t) -> "<projection scans on> / <off>", two answers in one call and so
+# in one snapshot. STABLE, so a call runs under its caller's snapshot: inside a
+# cursor or a long statement, that snapshot is older than the planning.
+# set_config, because a STABLE function may not run SET. osn_gate(g, t) waits on
+# advisory lock 2291 at g = 2, then probes.
+psql_run "$(cat <<'SQL'
+CREATE FUNCTION osn_plan(stmt text) RETURNS text LANGUAGE plpgsql AS $f$
+DECLARE l text; r text := 'none';
+BEGIN
+	FOR l IN EXECUTE 'EXPLAIN (COSTS OFF) ' || stmt LOOP
+		IF l ~ 'Columnar Projection: ' THEN r := substring(l from 'Columnar Projection: (\S+)'); END IF;
+	END LOOP;
+	RETURN r;
+END $f$;
+CREATE FUNCTION osn_state(stmt text) RETURNS text LANGUAGE plpgsql AS $f$
+BEGIN
+	EXECUTE stmt;
+	RETURN 'ok';
+EXCEPTION WHEN OTHERS THEN
+	RETURN SQLSTATE;
+END $f$;
+CREATE FUNCTION osn_probe(t regclass) RETURNS text STABLE LANGUAGE plpgsql AS $f$
+DECLARE
+	q text := format('SELECT count(*) || '':'' || coalesce(md5(string_agg(a || ''|'' || c, '','' ORDER BY a, c)), ''-'') FROM %s WHERE c BETWEEN 100 AND 200', t);
+	r_on text; r_off text;
+BEGIN
+	PERFORM set_config('pgcolumnar.enable_projection_scan', 'on', true);
+	EXECUTE q INTO r_on;
+	PERFORM set_config('pgcolumnar.enable_projection_scan', 'off', true);
+	EXECUTE q INTO r_off;
+	PERFORM set_config('pgcolumnar.enable_projection_scan', 'on', true);
+	RETURN r_on || ' / ' || r_off;
+END $f$;
+CREATE FUNCTION osn_gate(g int, t regclass) RETURNS text STABLE LANGUAGE plpgsql AS $f$
+BEGIN
+	IF g = 1 THEN RETURN ''; END IF;
+	PERFORM pg_advisory_lock(2291);
+	PERFORM pg_advisory_unlock(2291);
+	RETURN osn_probe(t);
+END $f$;
+SQL
+)" >/dev/null
+# osn_open NAME: a psql session fed through a fifo, killed after 120s whatever
+# happens, each statement under a 20s statement_timeout
+osn_open() {
+	mkfifo "$PGC_WORKDIR/osn_$1.in"; : > "$PGC_WORKDIR/osn_$1.out"
+	timeout -s KILL 120 env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -At -f "$PGC_WORKDIR/osn_$1.in" >> "$PGC_WORKDIR/osn_$1.out" 2>&1 &
+	eval "osn_pid_$1=\$!"
+	eval "exec {osn_fd_$1}>\"\$PGC_WORKDIR/osn_$1.in\""
+	osn_send "$1" "SET statement_timeout = '20s';"
+}
+osn_send() { local fd; eval "fd=\$osn_fd_$1"; printf '%s\n' "$2" >&"$fd"; }
+osn_close() { local fd; eval "fd=\$osn_fd_$1"; exec {fd}>&-; eval "wait \$osn_pid_$1" 2>/dev/null; }
+# osn_ask NAME TOKEN SQL -> the value SQL printed as TOKEN=value, waiting up to
+# 20s; "no answer (TOKEN)" otherwise, so two failures never compare equal.
+# Anchored at the line start: an ERROR echoes the statement, token included.
+osn_ask() {
+	osn_send "$1" "$3;"
+	osn_wait "$1" "$2"
+}
+# osn_wait NAME TOKEN -> as osn_ask, for a statement already sent
+osn_wait() {
+	local i
+	for i in $(seq 1 400); do
+		if grep -q "^$2=" "$PGC_WORKDIR/osn_$1.out"; then
+			sed -n "s/^$2=//p" "$PGC_WORKDIR/osn_$1.out" | tail -1
+			return
+		fi
+		sleep 0.05
+	done
+	echo "no answer ($2)"
+}
+# osn_answers NAME TABLE PFX -> "plan|on|off" from an open transaction in NAME
+osn_answers() {
+	local plan on off
+	plan="$(osn_ask "$1" "${3}PLAN" "SELECT '${3}PLAN=' || osn_plan(\$\$$(osn_q X "$2")\$\$)")"
+	on="$(osn_ask "$1" "${3}ON" "$(osn_q "${3}ON" "$2")")"
+	osn_send "$1" "SET LOCAL pgcolumnar.enable_projection_scan = off;"
+	off="$(osn_ask "$1" "${3}OFF" "$(osn_q "${3}OFF" "$2")")"
+	osn_send "$1" "SET LOCAL pgcolumnar.enable_projection_scan = on;"
+	printf '%s|%s|%s\n' "$plan" "$on" "$off"
+}
+osn_fresh() {
+	pgc_wait_older_xacts
+	printf '%s|%s\n' "$(q "SELECT osn_plan(\$\$$(osn_q X "$1")\$\$)")" \
+		"$(q "$(osn_q F "$1")" | sed 's/^F=//')"
+}
+
+# REPEATABLE READ, the issue's shape. The prepared statement is planned while
+# the projection is skipped; after COMMIT the next transaction must replan it
+# rather than keep the plan without the projection.
+osn_mk osn_rr
+osn_open rr
+osn_send rr "BEGIN ISOLATION LEVEL REPEATABLE READ;"
+osn_rr_base="$(osn_ask rr RRBASE "$(osn_q RRBASE osn_rr)")"
+osn_addp osn_rr
+IFS='|' read -r osn_rr_plan osn_rr_on osn_rr_off <<<"$(osn_answers rr osn_rr RR)"
+osn_send rr "PREPARE osn_prep AS $(osn_q X osn_rr);"
+osn_rr_prep_in="$(osn_ask rr RRPREPIN "SELECT 'RRPREPIN=' || osn_plan('EXECUTE osn_prep')")"
+osn_send rr "COMMIT;"
+pgc_wait_older_xacts
+osn_rr_prep_after="$(osn_ask rr RRPREPAFTER "SELECT 'RRPREPAFTER=' || osn_plan('EXECUTE osn_prep')")"
+osn_close rr
+IFS='|' read -r osn_rr_fplan osn_rr_fon <<<"$(osn_fresh osn_rr)"
+check "#2291 premise: with projection scans off, a REPEATABLE READ snapshot taken before add_projection gives the 2020 rows it gave before" \
+	"${osn_rr_base%%:*}|$osn_rr_off" "2020|$osn_rr_base"
+check "a REPEATABLE READ snapshot older than add_projection does not plan the new projection (#2291)" \
+	"$osn_rr_plan" "none"
+check "a REPEATABLE READ snapshot older than add_projection answers as with projection scans off (#2291)" \
+	"$osn_rr_on" "$osn_rr_off"
+check "control: a session that starts after add_projection plans Columnar Projection: p (#2291)" \
+	"$osn_rr_fplan" "p"
+check "control: and its projection scan answers as the old snapshot did with projection scans off (#2291)" \
+	"$osn_rr_fon" "$osn_rr_off"
+check "a statement prepared in that old snapshot is planned without the projection (#2291)" \
+	"$osn_rr_prep_in" "none"
+check "a plan made while the projection was skipped is replanned in the next transaction (#2291)" \
+	"$osn_rr_prep_after" "p"
+
+# A cursor declared before add_projection whose query plans the table only at
+# FETCH: osn_probe runs under the cursor's snapshot and plans its query then.
+osn_mk osn_cur
+osn_open cur
+osn_send cur "BEGIN;"
+osn_send cur "DECLARE osn_c CURSOR FOR SELECT 'CUR=' || osn_probe('osn_cur');"
+osn_addp osn_cur
+osn_cur_got="$(osn_ask cur CUR "FETCH ALL FROM osn_c")"
+osn_send cur "COMMIT;"
+osn_close cur
+check "#2291 premise: with projection scans off, a cursor declared before add_projection sees 2020 rows at FETCH" \
+	"$(sed 's/.* \/ \([0-9]*\):.*/\1/' <<<"$osn_cur_got")" "2020"
+check "a cursor declared before add_projection, planning the table at FETCH, answers as with projection scans off (#2291)" \
+	"${osn_cur_got%% / *}" "${osn_cur_got##* / }"
+
+# A long-running statement: its snapshot is taken at the start, and it plans the
+# table at its second row, after add_projection has committed. The advisory
+# lock holds it at that row until then.
+osn_mk osn_long
+osn_open hold
+osn_send hold "SELECT pg_advisory_lock(2291);"
+osn_hold_got="$(osn_ask hold HOLD "SELECT 'HOLD=' || count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 2291 AND granted AND pid = pg_backend_pid()")"
+osn_open long
+osn_send long "SELECT 'LONG=' || string_agg(osn_gate(g, 'osn_long'), '') FROM generate_series(1, 2) g;"
+osn_long_wait="no"
+for _i in $(seq 1 200); do
+	[ "$(q "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND objid = 2291 AND NOT granted")" = 1 ] \
+		&& { osn_long_wait="yes"; break; }
+	sleep 0.05
+done
+osn_addp osn_long
+osn_send hold "SELECT pg_advisory_unlock(2291);"
+osn_long_got="$(osn_wait long LONG)"
+osn_close long
+osn_close hold
+check "#2291 premise: the long statement waited at its gate while add_projection ran, and with projection scans off sees 2020 rows" \
+	"$osn_hold_got|$osn_long_wait|$(sed 's/.* \/ \([0-9]*\):.*/\1/' <<<"$osn_long_got")" "1|yes|2020"
+check "a statement that started before add_projection, planning the table after it, answers as with projection scans off (#2291)" \
+	"${osn_long_got%% / *}" "${osn_long_got##* / }"
+
+# The boundary: a snapshot taken while add_projection's transaction was still
+# open, so its xmin IS that transaction's xid. Equal is not visible.
+osn_mk osn_bnd
+osn_open bndw
+osn_send bndw "BEGIN;"
+osn_send bndw "SELECT pgcolumnar.add_projection('osn_bnd', 'p', ARRAY['a','c'], ARRAY['c']);"
+osn_bnd_xid="$(osn_ask bndw XID "SELECT 'XID=' || pg_current_xact_id()")"
+# Every transaction older than add_projection's must be gone before the snapshot,
+# or it, not add_projection, is the snapshot's xmin.
+case "$osn_bnd_xid" in ''|*[!0-9]*) ;; *) pgc_wait_older_xacts "$((osn_bnd_xid % 4294967296))" ;; esac
+osn_open bnd
+osn_send bnd "BEGIN ISOLATION LEVEL REPEATABLE READ;"
+osn_bnd_xmin="$(osn_ask bnd XMIN "SELECT 'XMIN=' || pg_snapshot_xmin(pg_current_snapshot())")"
+osn_send bndw "COMMIT;"
+osn_bnd_done="$(osn_ask bndw BNDDONE "SELECT 'BNDDONE=' || count(*) FROM pgcolumnar.projection WHERE name = 'p' AND storage_id = pgcolumnar.get_storage_id('osn_bnd')")"
+IFS='|' read -r osn_bnd_plan osn_bnd_on osn_bnd_off <<<"$(osn_answers bnd osn_bnd BND)"
+osn_send bnd "COMMIT;"
+osn_close bnd
+osn_close bndw
+check "#2291 premise: the snapshot's xmin is add_projection's own xid, and with projection scans off it sees 2020 rows" \
+	"$osn_bnd_xmin|$osn_bnd_done|${osn_bnd_off%%:*}" "$osn_bnd_xid|1|2020"
+check "a snapshot whose xmin is add_projection's own xid answers as with projection scans off (#2291)" \
+	"$osn_bnd_on" "$osn_bnd_off"
+
+# A plan cached by a newer statement, run under an older snapshot in the same
+# transaction. osn_cached's query is static SQL, so plpgsql keeps its plan. The
+# cursor is declared first; the SELECT after add_projection plans and caches;
+# the FETCH then runs that cached plan under the cursor's older snapshot. This is
+# why the test is against TransactionXmin and not the current snapshot.
+osn_mk osn_cache
+psql_run "$(cat <<'SQL'
+CREATE FUNCTION osn_cached() RETURNS text STABLE LANGUAGE plpgsql AS $f$
+BEGIN
+	RETURN (SELECT count(*) || ':' || coalesce(md5(string_agg(a || '|' || c, ',' ORDER BY a, c)), '-')
+	          FROM osn_cache WHERE c BETWEEN 100 AND 200);
+END $f$;
+SQL
+)" >/dev/null
+osn_open cache
+osn_send cache "BEGIN;"
+osn_send cache "DECLARE osn_cc CURSOR FOR SELECT 'CC=' || osn_cached();"
+osn_addp osn_cache
+osn_cache_new="$(osn_ask cache NEW "SELECT 'NEW=' || osn_cached()")"
+osn_cache_old="$(osn_ask cache CC "FETCH ALL FROM osn_cc")"
+osn_send cache "COMMIT;"
+osn_close cache
+check "#2291 premise: a statement after add_projection, in the cursor's transaction, sees 2020 rows" \
+	"${osn_cache_new%%:*}" "2020"
+check "a plan cached by a newer statement does not read the projection under an older cursor's snapshot (#2291)" \
+	"$osn_cache_old" "$osn_cache_new"
+
+# The transaction that adds the projection. Its later statements see the
+# projection's storage, so they plan it (#2273 measured that such a scan answers
+# as the base does). A cursor it declared before add_projection does not see that
+# storage, so when the cursor plans the table at FETCH it must plan the base.
+osn_mk osn_own
+osn_open own
+osn_send own "BEGIN;"
+osn_send own "DECLARE osn_oc CURSOR FOR SELECT 'OWNCUR=' || osn_probe('osn_own');"
+osn_send own "SELECT pgcolumnar.add_projection('osn_own', 'p', ARRAY['a','c'], ARRAY['c']);"
+osn_own_plan="$(osn_ask own OWNPLAN "SELECT 'OWNPLAN=' || osn_plan(\$\$$(osn_q X osn_own)\$\$)")"
+osn_own_cur="$(osn_ask own OWNCUR "FETCH ALL FROM osn_oc")"
+osn_send own "COMMIT;"
+osn_close own
+check "the transaction that added a projection plans it in its next statement (#2291)" \
+	"$osn_own_plan" "p"
+check "#2291 premise: with projection scans off, a cursor declared before add_projection in the same transaction sees 2020 rows at FETCH" \
+	"$(sed 's/.* \/ \([0-9]*\):.*/\1/' <<<"$osn_own_cur")" "2020"
+check "a cursor declared before add_projection in the same transaction, planning the table at FETCH, answers as with projection scans off (#2291)" \
+	"${osn_own_cur%% / *}" "${osn_own_cur##* / }"
+
+# rebuild_projections materializes a declaration that has no storage.
+osn_mk osn_reb
+psql_run "INSERT INTO pgcolumnar.projection_declaration VALUES ('osn_reb'::regclass, 'p', ARRAY['a','c'], ARRAY['c']);" >/dev/null
+osn_open reb
+osn_send reb "BEGIN ISOLATION LEVEL REPEATABLE READ;"
+osn_reb_base="$(osn_ask reb REBBASE "$(osn_q REBBASE osn_reb)")"
+psql_run "SELECT pgcolumnar.rebuild_projections('osn_reb');" >/dev/null
+IFS='|' read -r osn_reb_plan osn_reb_on osn_reb_off <<<"$(osn_answers reb osn_reb REB)"
+osn_send reb "COMMIT;"
+osn_close reb
+check "#2291 premise: with projection scans off, a REPEATABLE READ snapshot taken before rebuild_projections gives the 2020 rows it gave before" \
+	"${osn_reb_base%%:*}|$osn_reb_off" "2020|$osn_reb_base"
+check "control: after rebuild_projections a new session plans Columnar Projection: p (#2291)" \
+	"$(osn_fresh osn_reb | cut -d'|' -f1)" "p"
+check "a REPEATABLE READ snapshot older than rebuild_projections answers as with projection scans off (#2291)" \
+	"$osn_reb_on" "$osn_reb_off"
+
+# A metadata-only ALTER TABLE on a table whose declared projection has no
+# storage materializes it (PgColumnarRerecordProjectionsAfterRewrite).
+osn_mk osn_alt
+psql_run "INSERT INTO pgcolumnar.projection_declaration VALUES ('osn_alt'::regclass, 'p', ARRAY['a','c'], ARRAY['c']);" >/dev/null
+osn_open alt
+osn_send alt "BEGIN ISOLATION LEVEL REPEATABLE READ;"
+osn_alt_base="$(osn_ask alt ALTBASE "$(osn_q ALTBASE osn_alt)")"
+psql_run "ALTER TABLE osn_alt ALTER COLUMN a SET STATISTICS 200;" >/dev/null
+IFS='|' read -r osn_alt_plan osn_alt_on osn_alt_off <<<"$(osn_answers alt osn_alt ALT)"
+osn_send alt "COMMIT;"
+osn_close alt
+check "#2291 premise: with projection scans off, a REPEATABLE READ snapshot taken before the ALTER TABLE gives the 2020 rows it gave before" \
+	"${osn_alt_base%%:*}|$osn_alt_off" "2020|$osn_alt_base"
+check "control: after the ALTER TABLE a new session plans Columnar Projection: p (#2291)" \
+	"$(osn_fresh osn_alt | cut -d'|' -f1)" "p"
+check "a REPEATABLE READ snapshot older than an ALTER TABLE that materialized a declared projection answers as with projection scans off (#2291)" \
+	"$osn_alt_on" "$osn_alt_off"
+
+# pgcolumnar.vacuum rewrites the base and every projection under new storage
+# ids. It takes ACCESS EXCLUSIVE, so the old snapshot is taken without touching
+# the table. The base rewrite is not visible to that snapshot either, so since
+# #2298 a read of the table from it is refused with 40001 rather than answered
+# with no rows, with projection scans on or off. The planner arm is #2291's; the
+# refusal is #2298's (test/rewrite_snapshot.sh covers its other paths).
+osn_mk osn_vac
+osn_addp osn_vac
+psql_run "DELETE FROM osn_vac WHERE a <= 3000;" >/dev/null
+osn_open vac
+osn_send vac "BEGIN ISOLATION LEVEL REPEATABLE READ;"
+osn_vac_snap="$(osn_ask vac VACSNAP "SELECT 'VACSNAP=' || 1")"
+psql_run "SELECT pgcolumnar.vacuum('osn_vac');" >/dev/null
+osn_vac_plan="$(osn_ask vac VACPLAN "SELECT 'VACPLAN=' || osn_plan(\$\$$(osn_q X osn_vac)\$\$)")"
+osn_vac_on="$(osn_ask vac VACON "SELECT 'VACON=' || osn_state(\$\$$(osn_q X osn_vac)\$\$)")"
+osn_send vac "SET LOCAL pgcolumnar.enable_projection_scan = off;"
+osn_vac_off="$(osn_ask vac VACOFF "SELECT 'VACOFF=' || osn_state(\$\$$(osn_q X osn_vac)\$\$)")"
+osn_send vac "SET LOCAL pgcolumnar.enable_projection_scan = on;"
+osn_send vac "COMMIT;"
+osn_close vac
+check "#2291 premise: the old snapshot was open before pgcolumnar.vacuum" \
+	"$osn_vac_snap" "1"
+check "control: after pgcolumnar.vacuum a new session plans Columnar Projection: p (#2291)" \
+	"$(osn_fresh osn_vac | cut -d'|' -f1)" "p"
+check "a snapshot older than pgcolumnar.vacuum does not plan the projection the vacuum rewrote (#2291)" \
+	"$osn_vac_plan" "none"
+check "a snapshot older than pgcolumnar.vacuum is refused with 40001, with projection scans on and off (#2291, #2298)" \
+	"$osn_vac_on|$osn_vac_off" "40001|40001"
 
 # --- DROP TABLE must not orphan a declaration (#304) -------------------------
 #
@@ -541,6 +871,7 @@ pjl_try() {
 # which spans the stored-out-of-order rows, so the projection plans for it
 pjl_answers() {
 	psql_run "ANALYZE $1;" >/dev/null
+	pgc_wait_older_xacts
 	local qy="SELECT count(*) FROM $1 WHERE id BETWEEN 951 AND 1100"
 	printf 'table %s|projection %s|plan %s|on %s|off %s\n' "$(q "SELECT count(*) FROM $1")" \
 		"$(q "SELECT count(*) FROM pgcolumnar.read_projection('$1', 'p')")" \
@@ -723,6 +1054,7 @@ bfw_in() {
 # bfw_answers TABLE -> "table N|projection N|plan P|on N|off N" for c = 3
 bfw_answers() {
 	psql_run "ANALYZE $1;" >/dev/null
+	pgc_wait_older_xacts
 	local qy="SELECT count(*) FROM $1 WHERE c = 3"
 	printf 'table %s|projection %s|plan %s|on %s|off %s\n' "$(q "SELECT count(*) FROM $1")" \
 		"$(q "SELECT count(*) FROM pgcolumnar.read_projection('$1', 'p')")" \
