@@ -145,6 +145,15 @@ def _shapes23(dsn, r):
         r[("cte update", cs)] = _same(dsn, ["BEGIN"] + CS + [
             "WITH u AS (UPDATE %t SET v = v + 10000000 WHERE id % 2 = 1 RETURNING 1) "
             "SELECT (SELECT count(*) FROM u) || '|' || count(*) || '|' || max(v) FROM %t", "ROLLBACK"])
+    _fresh(dsn, 1000)
+    for cs in ("on", "off"):
+        CS = _cs(cs)
+        r[("cte scalar delete", cs)] = _same(dsn, ["BEGIN"] + CS + [
+            "WITH d AS (DELETE FROM %t WHERE id % 4 = 0 RETURNING 1) "
+            "SELECT (SELECT count(*) FROM d) || '|' || (SELECT count(*) FROM %t)", "ROLLBACK"])
+        r[("cte scalar update", cs)] = _same(dsn, ["BEGIN"] + CS + [
+            "WITH u AS (UPDATE %t SET v = v + 1000000 WHERE id % 4 = 0 RETURNING 1) "
+            "SELECT (SELECT count(*) FROM u) || '|' || (SELECT count(*) || ':' || sum(v) FROM %t)", "ROLLBACK"])
     for am in ("pgcolumnar", "heap"):
         _run(dsn, [f"DROP TABLE IF EXISTS ssv_src_{am}", f"CREATE TABLE ssv_src_{am} (id int)",
                    f"INSERT INTO ssv_src_{am} SELECT generate_series(1, 3000)", f"ANALYZE ssv_src_{am}"])
@@ -271,6 +280,20 @@ def test_scan_writable_cte_delete_across_groups(ssv, expect, cs):
 def test_scan_writable_cte_update_across_groups(ssv, expect, cs):
     expect.text(ssv[("cte update", cs)], "same",
                 f"a writable CTE's UPDATE across groups is not seen by the outer query, as heap does (custom scan {cs})")
+
+
+@pytest.mark.parametrize("cs", CS)
+def test_scan_writable_cte_scalar_subquery_delete(ssv, expect, cs):
+    expect.text(ssv[("cte scalar delete", cs)], "same",
+                "a scalar subquery of a writable CTE's outer query does not see the CTE's DELETE, as heap does "
+                f"(custom scan {cs})")
+
+
+@pytest.mark.parametrize("cs", CS)
+def test_scan_writable_cte_scalar_subquery_update(ssv, expect, cs):
+    expect.text(ssv[("cte scalar update", cs)], "same",
+                "a scalar subquery of a writable CTE's outer query does not see the CTE's UPDATE, as heap does "
+                f"(custom scan {cs})")
 
 
 def test_scan_nested_loop_premise_rescans_the_updated_table(ssv, expect):

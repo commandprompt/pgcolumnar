@@ -146,6 +146,19 @@ for cs in on off; do
 		"$(same "BEGIN; $CS WITH u AS (UPDATE %t SET v = v + 10000000 WHERE id % 2 = 1 RETURNING 1)
 		         SELECT (SELECT count(*) FROM u) || '|' || count(*) || '|' || max(v) FROM %t; ROLLBACK;")" "same"
 done
+# The form #2064 reported: the outer query reads the table in a scalar subquery.
+# Unlike the two arms above, it is wrong on main (750 rows of 1000 after deleting
+# 250 in the CTE).
+fresh 1000
+for cs in on off; do
+	CS="SET pgcolumnar.enable_custom_scan = $cs; SET max_parallel_workers_per_gather = 0;"
+	check "a scalar subquery of a writable CTE's outer query does not see the CTE's DELETE, as heap does (custom scan $cs)" \
+		"$(same "BEGIN; $CS WITH d AS (DELETE FROM %t WHERE id % 4 = 0 RETURNING 1)
+		         SELECT (SELECT count(*) FROM d) || '|' || (SELECT count(*) FROM %t); ROLLBACK;")" "same"
+	check "a scalar subquery of a writable CTE's outer query does not see the CTE's UPDATE, as heap does (custom scan $cs)" \
+		"$(same "BEGIN; $CS WITH u AS (UPDATE %t SET v = v + 1000000 WHERE id % 4 = 0 RETURNING 1)
+		         SELECT (SELECT count(*) FROM u) || '|' || (SELECT count(*) || ':' || sum(v) FROM %t); ROLLBACK;")" "same"
+done
 for am in pgcolumnar heap; do
 	psql_run "DROP TABLE IF EXISTS ssv_src_$am; CREATE TABLE ssv_src_$am (id int);
 	          INSERT INTO ssv_src_$am SELECT generate_series(1, 3000); ANALYZE ssv_src_$am;"

@@ -15947,9 +15947,9 @@ The fixture is 1000 rows with a `DEFERRABLE INITIALLY DEFERRED` constraint trigg
 | `test_compact_rewrite_refuses_a_pending_foreign_key_check` | premise: `compact_rewrite` moves a row of a group it rewrites (500 rows inserted, 490 deleted, fraction 0.1); with a pending deferred foreign-key check for an orphan in that group, it refuses with 55006 and no orphan is stored |
 
 ## 372. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes
-The twin of `test/scan_self_visibility.sh`, with the same 30 check names (#2267, #2247 part B). A cursor's scan runs under the snapshot taken at DECLARE, and a query inside a writing statement runs under that statement's snapshot, so neither may see rows or delete marks a command at or after its snapshot's command id wrote. The sequential paths -- the table AM scan, the custom scan and the vector aggregate -- read every flushed row and mark. They now correct each group's delete mask from #2247's registry (`PgColumnarCidAdjustGroupMask`), and the vector aggregate reads a registry-affected group instead of answering from its row count and zone maps (`PgColumnarCidGroupAffected`). Every answer is compared with the same statements on a heap copy. `same` refuses two identical errors, so a statement failing on both tables compares nothing.
+The twin of `test/scan_self_visibility.sh`, with the same 34 check names (#2267, #2247 part B). A cursor's scan runs under the snapshot taken at DECLARE, and a query inside a writing statement runs under that statement's snapshot, so neither may see rows or delete marks a command at or after its snapshot's command id wrote. The sequential paths -- the table AM scan, the custom scan and the vector aggregate -- read every flushed row and mark. They now correct each group's delete mask from #2247's registry (`PgColumnarCidAdjustGroupMask`), and the vector aggregate reads a registry-affected group instead of answering from its row count and zone maps (`PgColumnarCidGroupAffected`). Every answer is compared with the same statements on a heap copy. `same` refuses two identical errors, so a statement failing on both tables compares nothing.
 
-Removal proof, in both harnesses on PG 17, the same counts in each: main's `src` reddens 16; without the reader's correction 16; without the vector aggregate's rerouting 2 (the custom scan's INSERT and UPDATE cursors); with marks not cleared 14; with rows not hidden 8.
+Removal proof, in both harnesses on PG 17, the same counts in each: main's `src` reddens 20; without the reader's correction 20; without the vector aggregate's rerouting 4 (the custom scan's INSERT and UPDATE cursors and CTE arms); with marks not cleared 18; with rows not hidden 10.
 
 ### Every test
 
@@ -15983,5 +15983,9 @@ Removal proof, in both harnesses on PG 17, the same counts in each: main's `src`
 | `test_scan_writable_cte_delete_across_groups[off]` | the same, custom scan off |
 | `test_scan_writable_cte_update_across_groups[on]` | regression: the same for an UPDATE (custom scan on) |
 | `test_scan_writable_cte_update_across_groups[off]` | the same, custom scan off |
+| `test_scan_writable_cte_scalar_subquery_delete[on]` | #2064's form: a scalar subquery of the outer query counts the table after the CTE deletes 250 of 1000 rows, and sees 1000 as heap does. On main 750 (custom scan on) |
+| `test_scan_writable_cte_scalar_subquery_delete[off]` | the same, custom scan off |
+| `test_scan_writable_cte_scalar_subquery_update[on]` | the same for an UPDATE in the CTE: the scalar subquery reads the old values (custom scan on) |
+| `test_scan_writable_cte_scalar_subquery_update[off]` | the same, custom scan off |
 | `test_scan_nested_loop_premise_rescans_the_updated_table` | premise: the UPDATE plans a Nested Loop whose inner Seq Scan is the table it updates |
 | `test_scan_nested_loop_rescan_updates_each_row_once` | regression: that UPDATE, flushing 1000-row groups as it goes, updates each row once, as heap. Also true on main |

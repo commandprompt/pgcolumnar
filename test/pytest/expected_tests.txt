@@ -2923,9 +2923,10 @@ guard_tests 914
 # test_the_how_to_parquet_reads_return_the_exported_rows_by_name and
 # test_a_narrower_or_swapped_column_list_as_the_how_to_says, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 6986 -> 7016 for #2267's 30 tests in the new test_scan_self_visibility.py: cursors declared before
+# cluster_tests 6986 -> 7020 for #2267's 34 tests in the new test_scan_self_visibility.py: cursors declared before
 # an INSERT, UPDATE or DELETE and a STABLE function's query inside a writing statement answer as heap does through
-# the sequential paths, with the custom scan on and off, serially and in parallel; plus projection, writable-CTE and
+# the sequential paths, with the custom scan on and off, serially and in parallel, and so does #2064's writable CTE
+# read by a scalar subquery; plus projection, writable-CTE and
 # nested-loop regression arms, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
 # derives it).
-cluster_tests 7016
+cluster_tests 7020

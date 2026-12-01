@@ -697,9 +697,11 @@ true until the next version shipped.
   `UPDATE` saw the `UPDATE`'s own delete marks. The table AM scan, the custom
   scan and the vector aggregate now hide them as the fetch paths already did,
   using #2247's registry of writer command ids; a group the registry affects is
-  read rather than answered from its row count and zone maps. A writable CTE's
-  outer query and a nested loop rescanning a table the same statement writes,
-  the issue's other two cases, already answered as heap does. The limitation is
+  read rather than answered from its row count and zone maps. #2064's writable
+  CTE, whose outer query read the table in a scalar subquery, saw the CTE's
+  DELETE (750 rows of 1000) and now answers as heap does. The outer query reading
+  the table in its FROM clause, and a nested loop rescanning a table the same
+  statement writes, already answered as heap does. The limitation is
   removed from docs/limitations.md. `test/scan_self_visibility.sh` and
   `test_scan_self_visibility.py`.
 
