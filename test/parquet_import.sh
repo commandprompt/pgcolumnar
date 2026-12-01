@@ -19,6 +19,94 @@ set -uo pipefail
 
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
+# THE PARQUET EXAMPLES RUN AS WRITTEN (#2093). Before the pyarrow gate, because they
+# need only the extension. The how-to's read_parquet declared 3 of the file's columns,
+# and read_parquet needs every one. The SQL reference's round trip did not say which
+# `events` it used; on the user guide's, whose amount was a bare numeric, the import
+# refused it. Each block is read from its page, and its /data/ and /tmp/ paths are
+# moved into a directory the server can write.
+PQ_DOCDIR="$PGC_WORKDIR/pq_docs"
+mkdir -p "$PQ_DOCDIR/events"; chmod 777 "$PQ_DOCDIR" "$PQ_DOCDIR/events"
+if [ "$(id -u)" = "0" ]; then chown postgres "$PQ_DOCDIR" "$PQ_DOCDIR/events"; fi
+# doc_sql FILE HEADING N: the Nth ```sql block in the section whose heading line starts with HEADING.
+doc_sql() {
+	awk -v h="$2" -v n="$3" '!f {if (index($0, h) == 1) f=1; next}
+		/^```/ {if (c) {c=0; if (t) exit; next} c=1; if ($0 ~ /^```sql[[:space:]]*$/ && ++k == n) t=1; next}
+		!c && /^#/ {exit}
+		t {print}' "$PGC_SRCDIR/docs/$1"
+}
+# run_doc FILE HEADING N: run that block; "ok", "no block", or why psql stopped
+# (psql_block in lib.sh, which reads psql's exit status: #2093).
+run_doc() {
+	local b
+	b="$(doc_sql "$1" "$2" "$3" | sed -E "s#'(/(data|tmp)/|s3://bucket/)#'$PQ_DOCDIR/#g")"
+	[ -n "$b" ] || { echo "no block $3 under '$2' in $1"; return; }
+	psql_block "$b"
+}
+check "the how-to's first example creates its events table" \
+	"$(run_doc how-to.md '## Create a columnar table' 1)" "ok"
+# Every column is filled, and customer_id and order_id never agree, so a column list
+# that swaps them returns different values under each name (#2196). amount carries a
+# second decimal, so a narrower numeric in the column list changes it.
+PQ_HOWTO_GEN="SELECT g AS id, timestamptz '2026-01-01 00:00+00' + g * interval '1 minute' AS ts,
+	'r' || (g % 7) AS region, 1000 + g % 97 AS customer_id, 100000 + g AS order_id,
+	(g / 100.0)::numeric(12,2) AS amount FROM generate_series(1, 5000) g"
+psql_run "INSERT INTO events (id, ts, region, customer_id, order_id, amount) $PQ_HOWTO_GEN;"
+check "the how-to's Parquet export example runs on that events table" \
+	"$(run_doc how-to.md '## Read and write Parquet' 2)" "ok"
+# READ BACK BY NAME (#2196). read_parquet maps the file's columns by position, so
+# the checks above passed with customer_id and order_id swapped in the column list,
+# or with amount declared numeric(10,1): each query ran, and returned each value
+# under another name or rounded. The first statement of each read block is run, and
+# its columns are read by name and compared with the generator, row by row. These
+# run before the blocks themselves, which import into events and overwrite the file.
+pq_by_name() {	# pq_by_name SQL -> md5 of its rows, read by column name, in id order
+	q "SELECT md5(string_agg(concat_ws('|', id, ts, region, customer_id, order_id, amount), chr(10) ORDER BY id))
+		FROM ($1) t"
+}
+doc_read() {	# doc_read FILE HEADING N -> the block's first statement, its paths moved
+	doc_sql "$1" "$2" "$3" | sed -E "s#'(/(data|tmp)/|s3://bucket/)#'$PQ_DOCDIR/#g" | awk 'BEGIN {RS=";"} NR==1'
+}
+PQ_HOWTO_SUM="$(pq_by_name "$PQ_HOWTO_GEN")"
+check "premise: the generator's checksum was read" "${#PQ_HOWTO_SUM}" "32"
+check "premise: the how-to's events rows tell customer_id from order_id, and amount needs two decimals" \
+	"$(q "SELECT count(*) FILTER (WHERE customer_id = order_id) || ',' || count(*) FILTER (WHERE amount <> round(amount, 1)) || ',' || count(*) FROM events")" \
+	"0,4500,5000"
+check "the how-to's Parquet read example returns the exported rows, column by column" \
+	"$(pq_by_name "$(doc_read how-to.md '## Read and write Parquet' 1)")" "$PQ_HOWTO_SUM"
+check "the how-to's object-storage read_parquet example returns the exported rows, column by column" \
+	"$(pq_by_name "$(doc_read how-to.md '## Use object storage' 1)")" "$PQ_HOWTO_SUM"
+# A narrower numeric rounds as a cast to it does, with no error (#2196 item 2). The
+# how-to says so and points at the SQL reference's rule (#1790): 0.01 -> 0.0, 0.05 -> 0.1.
+check "a narrower numeric in the column list rounds each value as a cast does" \
+	"$(q "SELECT string_agg(amount::text, ',' ORDER BY id) FROM pgcolumnar.read_parquet('$PQ_DOCDIR/events.parquet')
+		AS t(id bigint, ts timestamptz, region text, customer_id bigint, order_id bigint, amount numeric(10,1))
+		WHERE id IN (1, 5)")" "0.0,0.1"
+check "a column list with customer_id and order_id swapped returns each value under the other name" \
+	"$(q "SELECT customer_id || '|' || order_id FROM pgcolumnar.read_parquet('$PQ_DOCDIR/events.parquet')
+		AS t(id bigint, ts timestamptz, region text, order_id bigint, customer_id bigint, amount numeric(12,2))
+		WHERE id = 1")" "100001|1001"
+check "the how-to's Parquet read example runs on the file that export wrote" \
+	"$(run_doc how-to.md '## Read and write Parquet' 1)" "ok"
+# The object-storage block reads and writes s3://bucket/events.parquet. run_doc
+# points that prefix at the same local directory, because read_parquet takes a
+# local path too, so the block reads the file the export above wrote. On main its
+# column list was two columns, and the read failed (OffgridwithJD's mutant M1).
+check "the how-to's object-storage read_parquet example runs on that file" \
+	"$(run_doc how-to.md '## Use object storage' 1)" "ok"
+psql_run "DROP TABLE events CASCADE;"
+check "the user guide's first example creates its events table" \
+	"$(run_doc user-guide.md '## Create a columnar table' 1)" "ok"
+psql_run "INSERT INTO events (id, ts, amount)
+	SELECT g, timestamptz '2026-01-01 00:00+00' + g * interval '1 minute', g / 100.0
+	  FROM generate_series(1, 5000) g;"
+# The round trip's last line imports a directory, /data/events/; one file is put there.
+psql_run "SELECT pgcolumnar.export_parquet('events', '$PQ_DOCDIR/events/part-0.parquet');" >/dev/null
+check "the SQL reference's Parquet round trip runs on the user guide's events table" \
+	"$(run_doc sql-reference.md '### pgcolumnar.import_parquet(' 1)" "ok"
+psql_run "DROP TABLE IF EXISTS events, events_copy CASCADE;"
+
+
 if ! python3 -c 'import pyarrow' 2>/dev/null; then
 	pgc_skip pyarrow "pyarrow not available; skipping Parquet import verification"
 fi

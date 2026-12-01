@@ -233,21 +233,25 @@ check that could refuse such a move. See
   in its group. Heap is still faster for a single-row fetch. Bloom filters make an
   equality scan faster, because they skip row groups. They do not help a fetch by
   item pointer.
-- **The cost of a fetch does increase with the width of the table.** There are two
-  causes and both are easy to meet. An index fetch decodes the columns from the
-  first one up to the highest-numbered column that the query reads. It does not
-  decode only the columns that it reads. A query that reads one late column
-  therefore decodes every column before it. The second cause is the size limit on
-  the decoded columns that the statement keeps. The columns that do not fit are
-  decoded again on each fetch. A table of many wide text columns meets both
-  conditions. One measurement shows the effect. On a table of ten text columns,
-  with the same rows and the same plan, a query on the first column took 975 ms.
-  A query on the tenth column took 194,798 ms.
+- **The cost of a fetch can still grow with the width of the table.** A fetch
+  decodes only the columns its scan reads (#2057). These are
+  the output columns, the filter columns, and the columns of the index
+  condition, which a lossy index checks again. Before #2057, a fetch decoded
+  every column from the first one up to the last one that the query read. One
+  test used a table of an int key and 40 text columns. There, 300 fetches of
+  the last column took about 3 s. They now take about 4 ms. Two cases still
+  decode every column up to the last one read. The first is a whole-row
+  reference, such as `SELECT t FROM t` or `row_to_json(t)`. The second is
+  `pgcolumnar.enable_column_projection = off`.
 
-  The planner accounts for this. It charges the decode by the width of the columns
-  it must decode, not by their number. A wide table therefore moves to a full scan
-  at a lower row count than a narrow one. That is the order the measured times
-  follow.
+  A second cause remains. The statement keeps decoded columns only up to a size
+  limit. The columns that do not fit are decoded again on each fetch. So a fetch
+  of many wide text columns still slows down as the columns get wider.
+
+  The planner charges the decode by the width of the columns, not by their
+  number. But it still charges for every column up to the last one read, as
+  before #2057. So it overprices an index fetch of a late column. A wide table
+  can then move to a full scan sooner than it needs to.
 - A bulk `UPDATE` or `DELETE` through an index no longer costs the number of rows
   multiplied by the row group size. It still costs several times more than heap.
   The reason is that each changed row is marked and written again, and not
@@ -351,9 +355,17 @@ these constraints.
   The order is checked before any worker starts.
 - The caller needs membership in the `pg_read_server_files` role and INSERT on
   the target. The file is read on the server host.
-- Set `max_prepared_transactions` above the worker count. The load prepares one
-  transaction per worker, and the function errors up front when the setting is
-  too low.
+- Set `max_prepared_transactions` to at least the worker count. The load
+  prepares one transaction per worker, and the function errors up front when
+  the setting is too low.
+- Set `max_worker_processes` to at least the worker count plus one, plus the
+  slots the server's own background workers hold. The load takes one
+  background worker slot per worker and one for its coordinator. On
+  PostgreSQL 15 to 19 with pgcolumnar preloaded, the server's own workers hold two
+  slots, so four workers need 7. Any parallel query holds slots too. At the
+  default of 8, four workers fit while no parallel query runs. A load that
+  cannot get a slot fails with "could not register pgcolumnar parallel_copy
+  loader".
 - The speedup is bounded by the physical core count. The columnar encode step is
   CPU bound, so workers past the physical cores add little.
 - The load commits on its own. It runs in background workers, so it is not part
@@ -488,6 +500,13 @@ returning no rows.
   accepts a `stripe_count` argument for compatibility with the interface, but it
   does the full rewrite. It gives the rows new numbers, so it also builds the
   indexes of the table again.
+- `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`,
+  `compact_rewrite`, `recluster` and `recluster_hilbert` refuse a table that
+  has deferred trigger events waiting in the same transaction, with SQLSTATE
+  55006 (#2288). A deferred constraint trigger or a deferred
+  foreign key queues such events. Run `SET CONSTRAINTS ALL IMMEDIATE` first,
+  or run the rewrite in a transaction of its own. PostgreSQL's `CLUSTER` and
+  `VACUUM FULL` refuse the same case.
 - The writer reserves row numbers one whole row group at a time. A row group that
   it flushes with fewer than `stripe_row_limit` rows therefore leaves a gap in
   the row-number space. The space is finite. A row number maps to an item
@@ -708,6 +727,26 @@ or an explicit `VACUUM` marks the group. Turn the feature off with
 `pgcolumnar.enable_index_only_scan = off`.
 
 ## Projections
+
+A transaction does not use a projection whose storage was written by a
+transaction its snapshot cannot be sure to see (#2291). The planner skips a
+projection unless the transaction that wrote it precedes the oldest snapshot the
+planning transaction holds, its `TransactionXmin`. A `REPEATABLE READ`
+transaction, a cursor or a running statement can be older than the projection.
+That happens after `add_projection`, `rebuild_projections`, or a rewrite that
+rebuilt the projection. Such a transaction scans the base table instead. So
+does any transaction that plans while an older transaction with an xid is still
+running. The transaction that wrote the projection does use it, because it
+reads its own writes.
+The answer is the same, and the scan can be slower. A plan made this way is
+replanned once the transaction ends. Before #2291 the planner chose the
+projection, and the scan returned no rows.
+
+A snapshot older than `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster`,
+`cluster_hilbert` or a rewriting `ALTER TABLE` reads no rows of the rewritten
+table, with or without a projection. The rewrite writes new row groups under its
+own transaction, which that snapshot cannot see. `test/projections.sh` pins this
+for `pgcolumnar.vacuum`.
 
 A declaration can name a column the table no longer has. `ALTER TABLE ... RENAME
 COLUMN` used to leave one behind, and no longer does: the rename is carried into
@@ -1389,7 +1428,7 @@ both types in each direction.
 294276-12-31. The export fails with `out of range for an Arrow timestamp`
 (SQLSTATE 22008), names the table column, and writes no file. For a value
 inside an array or composite column, it names that column, not the array element
-or the field. It writes `infinity` and `-infinity` as null, as before.
+or the field. It also refuses `infinity` and `-infinity`, as described below.
 
 `export_parquet` refuses the same values, for the same reason: Parquet also
 stores a timestamp as 64-bit microseconds since 1970-01-01. The export fails
@@ -1427,7 +1466,19 @@ do in `real` and `double precision`. An unconstrained `numeric` keeps `NaN`,
 `text` column and cast it. The first and last finite
 `date`, and the first finite `timestamp`, round-trip too. The last finite
 timestamp that Parquet holds is 294247-01-10 04:00:54.775807 (see above).
-`export_arrow` still writes the infinities and a `numeric(p,s)` NaN as NULL.
+
+`export_arrow` refuses the same values, for the same reason (#2294). Arrow
+stores a `date32` as a count of days since 1970-01-01. It stores a timestamp as
+a count of microseconds since then. Neither has an infinity, and a `decimal128`
+has no NaN. The errors name Arrow instead of Parquet. A date or timestamp
+raises SQLSTATE 22008, for example `columnar: a value in column "valid_until"
+is infinity, which an Arrow timestamp cannot represent`. A decimal raises
+SQLSTATE 0A000, `... is NaN, which an Arrow decimal cannot represent`. The error names the table column, also for an array
+element or a composite field, and no file is written. Before #2294 the export
+wrote each of these values as NULL with no message. The same special values
+round-trip through `export_arrow` and `import_arrow`. An unconstrained
+`numeric` is written as text there too, and `import_arrow` reads it back into
+a `numeric` column.
 
 ## Write size limits
 

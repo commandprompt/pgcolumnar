@@ -282,6 +282,15 @@ true until the next version shipped.
 
 ### Changed
 
+- `test/parquet_import.sh` and `test_parquet_import.py` read the how-to's two
+  `read_parquet` examples back by column name and compare every row with the
+  rows exported (#2196). The checks ran each example but read nothing back.
+  `read_parquet` matches columns by position, so a column list with
+  `customer_id` and `order_id` swapped, or with `amount numeric(10,1)`, passed
+  both suites and returned wrong or rounded values. docs/how-to.md now says that
+  columns match by position, and that a narrower `numeric` rounds as a cast to
+  it does, with no error, as docs/sql-reference.md already stated (#1790). Both
+  behaviours have a check. Test and docs only.
 - `test/index_only.sh` and `test_index_only.py` read each race arm's count three
   ways (#2171). #2059 asks that an index-only scan, a plain index scan and a seq
   scan give the same count after the race, and the arms read only the
@@ -680,6 +689,89 @@ true until the next version shipped.
 
 ### Fixed
 
+- An index fetch decodes only the columns its index scan reads (#2057). It
+  decoded every column from the first up to the highest-numbered one the query
+  read, because the executor asks a slot for a prefix of its columns. On a table
+  of an int key and 40 text columns, 300 nested-loop fetches reading `c40` took
+  about 3 s against 2 ms for `c1`; they now take about 4 ms. The planner gives
+  the scans of an indexed columnar table an exact target list, and at executor
+  start each index scan that projects records in its slot the columns of its
+  target list, filter, original index conditions and original `ORDER BY`
+  operators. A whole-row reference, or a scan that does not project, decodes
+  the prefix as before, and so does anything that takes the row whole.
+  `pgcolumnar.enable_column_projection = off` turns both halves off. The design
+  follows the first of the two patches the reporter, @segasai, proposed on
+  their fork (the tableoid mark and the executor-start walk). Unlike that
+  patch, it records a set only for a scan whose slot no other node reads, it
+  does not depend on the custom scan being enabled, and it leaves heap tables
+  and unindexed columnar tables alone. The planner's index-fetch cost still
+  assumes the prefix.
+  docs/limitations.md. `test/index_fetch_needed_columns.sh` and
+  `test_index_fetch_needed_columns.py`. `test_native_fetch_bigcap.py` now takes
+  its measured run on a new session, as `native_fetch_bigcap.sh` does: once a
+  narrow fetch stopped decoding the wide group, the twin's ratio was 159/51
+  against the shell's 438/330 over the same fetches.
+- `pgcolumnar.export_arrow` now refuses a value that Arrow cannot represent,
+  instead of writing it as NULL (#2294), as `export_parquet` does since #2078.
+  These are `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`
+  column (SQLSTATE 22008), and `NaN` in a `numeric(p,s)` column written as
+  `decimal128` (SQLSTATE 0A000). Arrow's `date32` and timestamp have no infinity
+  and its `decimal128` has no NaN. The message, DETAIL and HINT are
+  `export_parquet`'s, with Arrow instead of Parquet. The error names the table
+  column, also for an array element or a composite field, and the value, and no
+  file is written. The export used to write NULL and report success, so
+  `import_arrow` and pyarrow read the values back as NULL. Float `NaN`,
+  `±Infinity` and `-0`, an unconstrained `numeric`'s `NaN` and `±Infinity`
+  (written as text), and the first and last finite dates and timestamps Arrow
+  holds still export, and `import_arrow` reads them back byte for byte.
+  docs/limitations.md, docs/sql-reference.md. `test/arrow_export.sh` and
+  `test_arrow_export.py`; `arrow_import` (both harnesses) checked that the
+  values came back as NULL, and its two checks on that are retired.
+- Eight SQL examples in docs/how-to.md, docs/user-guide.md and
+  docs/sql-reference.md now run as written (#2093). The how-to's `events`
+  table gains the `customer_id` and `order_id` columns its later examples use,
+  and its `amount` is `numeric(12,2)`. Its `cluster` and `recluster` examples
+  use `ts`, not the numeric `amount`, which `cluster` refuses. Its
+  `read_parquet` examples name every column of the file. Its `parallel_copy`
+  example reads a text file, not the CSV file with a header that `COPY` loads.
+  Its rollup example creates a columnar source, because `create_rollup`
+  refuses the partitioned `metrics`. Its two postgresql.conf snippets are
+  fenced as `conf`, not `sql`. The `parallel_copy` examples use 4 workers, not
+  8: 8 did not fit a server at the default `max_worker_processes` of 8. All
+  three pages now name `max_worker_processes` beside
+  `max_prepared_transactions`. The SQL reference's Parquet round trip names
+  the table it uses, the user guide's, whose `amount` is now `numeric(12,2)`.
+  `test/parallel_copy.sh` now runs at the default `max_worker_processes`.
+  `test/docs_style.sh`, `test/native_cluster.sh`, `test/parquet_import.sh`,
+  `test/rollup.sh`, `test/parallel_copy.sh` and their pytest twins run the
+  examples from the pages. docs/limitations.md now asks for
+  `max_prepared_transactions` at least the worker count, names
+  `max_worker_processes` too, and the pages say that a parallel query's workers
+  take slots from the same pool. The shell suites judge an example by psql's
+  exit status, through the new `psql_block` helper in `test/lib.sh`: a grep
+  for ERROR or FATAL said "ok" when the example crashed the backend. Selftest
+  part 650 checks the helper. It also checks that each suite's `run_doc` calls
+  `psql_block`, with comments ignored, makes no psql call of its own, and
+  prints the helper's verdict unchanged, and that it hands the helper the
+  page's block. The pages, docs/best-practices.md among them, now say how many
+  `max_worker_processes` slots a load needs: the worker count plus one, plus
+  the server's own workers (two on PostgreSQL 15 to 19 with pgcolumnar
+  preloaded), so four workers need 7. best-practices.md now says that
+  `max_parallel_workers` does not limit a load with an explicit worker count,
+  where it said a load needs a slot in it. The how-to, the SQL reference and
+  best-practices.md now say that with `workers` omitted, the worker count is
+  half of `max_parallel_workers`. `test/parallel_copy.sh` and its twin read that figure from the
+  pages and check that it is the sum the page gives, then restart a cluster one
+  slot short of it, where four workers fail, and at it, where they load. They
+  also load four workers at `max_parallel_workers = 0`, and at
+  `max_prepared_transactions` equal to the worker count; one below it, the load
+  is refused with SQLSTATE 55000. They read "at least the worker count" from
+  every page that names `max_prepared_transactions`. A load without a worker
+  count loads at `max_parallel_workers = 8` and is refused at 10 and 16.
+  `test/parquet_import.sh` and its twin also run the how-to's
+  object-storage `read_parquet` example, on a local file.
+  The check for a postgresql.conf line in a `sql` block now also matches a
+  setting name with a digit. Reported by @OffgridwithJD.
 - A statement no longer reads, through an index, the rows it wrote itself
   (#2247). A self-join `UPDATE` through index scans computed each row from
   another row's new value instead of its old one, a self-join `DELETE` deleted
@@ -712,6 +804,26 @@ true until the next version shipped.
   docs/how-to.md. `test/parquet_export.sh` and `test_parquet_export.py`;
   `parquet_export_stats` (both harnesses) now holds nulls where its fixture held
   infinities, and its three checks on the old fold are retired.
+- A transaction whose snapshot is older than a projection's storage no longer
+  plans that projection (#2291). The planner found the projection in the catalog,
+  but its rows were written by a transaction the snapshot could not see, so a
+  projection scan returned no rows, with no error, where the base scan answered.
+  This hit a `REPEATABLE READ` or `SERIALIZABLE` transaction, a cursor, or a
+  long-running statement that planned the table after `add_projection`,
+  `rebuild_projections`, or the `ALTER TABLE` that materializes a declared
+  projection. After a vacuum or cluster rewrite such a snapshot reads no rows of
+  the rewritten table at all, projection or not; that is unchanged, and pinned in
+  the tests. The planner now skips a projection
+  unless the transaction that wrote its catalog row precedes the transaction's
+  `TransactionXmin`, as PostgreSQL does for a new index with `indcheckxmin`. Such
+  a plan scans the base, and is replanned once the transaction ends. The
+  transaction that wrote a projection still uses it, as it did before.
+  docs/limitations.md and docs/sql-reference.md. `test/projections.sh` and
+  `test_projections.py`. Every suite that checks for a projection plan now waits
+  first until no transaction older than the projection is still running, with
+  the new `pgc_wait_older_xacts` in test/lib.sh and `wait_older_xacts` in
+  `pgc_horizon.py`. Without the wait, an autoanalyze or any session holding an
+  older xid made such a check read the base plan.
 - `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` check
   each unique index when they rebuild it (#2181). They rebuilt the indexes
   without the check, so a table that already held a duplicate key came out with
@@ -721,6 +833,17 @@ true until the next version shipped.
   refuses such a table with SQLSTATE 23505, naming the key, and leaves it as it
   was. docs/limitations.md. `test/vacuum_unique_recheck.sh` and
   `test_vacuum_unique_recheck.py`.
+- `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` refuse
+  a table with deferred trigger events waiting in the same transaction, with
+  SQLSTATE 55006 (#2288). They gave every row a new number, so a waiting event
+  held an old item pointer, and COMMIT failed with XX000 "failed to fetch
+  tuple1 for AFTER trigger". `compact_rewrite`, `recluster` and
+  `recluster_hilbert` refuse too: they moved rows, so a deferred foreign-key
+  or unique check skipped the moved row, and COMMIT stored an orphan row or a
+  duplicate key with no error. `SET CONSTRAINTS ALL IMMEDIATE` fires the events
+  first. An open cursor on the table is still allowed: it reads every row.
+  docs/limitations.md. `test/rewrite_pending_triggers.sh` and
+  `test_rewrite_pending_triggers.py`.
 - A row too big for a pgcolumnar table is refused before anything is written,
   with SQLSTATE 54000 and a message naming the table, the row's size and the limit
   (#2178). A row's values may take at most 1056964608 bytes uncompressed (1 GiB less
