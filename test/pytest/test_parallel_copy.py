@@ -71,6 +71,7 @@ import pytest
 
 from pgc_cluster import Cluster, pick_port
 from pgc_vacuity import query_error
+from pgc_horizon import wait_older_xacts
 
 DB = "pgc_parallel_copy"
 DB_UTF8 = "pgc_parallel_copy_utf8"
@@ -1390,6 +1391,7 @@ def _apx_answers(db, t):
     try:
         with psycopg.connect(db.dsn, autocommit=True) as conn:
             conn.execute(f"ANALYZE {t}")
+            wait_older_xacts(conn)  # a plan scans a new projection only past older xids (#2291)
             conn.execute("SET pgcolumnar.enable_projection_scan = on")
             plan = [r[0] for r in conn.execute(f"EXPLAIN (COSTS OFF) {qy}").fetchall()]
             on = conn.execute(qy).fetchone()[0]

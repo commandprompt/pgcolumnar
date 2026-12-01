@@ -282,6 +282,15 @@ true until the next version shipped.
 
 ### Changed
 
+- `test/parquet_import.sh` and `test_parquet_import.py` read the how-to's two
+  `read_parquet` examples back by column name and compare every row with the
+  rows exported (#2196). The checks ran each example but read nothing back.
+  `read_parquet` matches columns by position, so a column list with
+  `customer_id` and `order_id` swapped, or with `amount numeric(10,1)`, passed
+  both suites and returned wrong or rounded values. docs/how-to.md now says that
+  columns match by position, and that a narrower `numeric` rounds as a cast to
+  it does, with no error, as docs/sql-reference.md already stated (#1790). Both
+  behaviours have a check. Test and docs only.
 - `test/index_only.sh` and `test_index_only.py` read each race arm's count three
   ways (#2171). #2059 asks that an index-only scan, a plain index scan and a seq
   scan give the same count after the race, and the arms read only the
@@ -692,6 +701,28 @@ true until the next version shipped.
   table's next row number forward so the #2073 tests can start near the end.
   docs/limitations.md. `test/row_number_giveback.sh` and
   `test_row_number_giveback.py`; the #2073 arms of `native_writer` use the hook.
+- An index fetch decodes only the columns its index scan reads (#2057). It
+  decoded every column from the first up to the highest-numbered one the query
+  read, because the executor asks a slot for a prefix of its columns. On a table
+  of an int key and 40 text columns, 300 nested-loop fetches reading `c40` took
+  about 3 s against 2 ms for `c1`; they now take about 4 ms. The planner gives
+  the scans of an indexed columnar table an exact target list, and at executor
+  start each index scan that projects records in its slot the columns of its
+  target list, filter, original index conditions and original `ORDER BY`
+  operators. A whole-row reference, or a scan that does not project, decodes
+  the prefix as before, and so does anything that takes the row whole.
+  `pgcolumnar.enable_column_projection = off` turns both halves off. The design
+  follows the first of the two patches the reporter, @segasai, proposed on
+  their fork (the tableoid mark and the executor-start walk). Unlike that
+  patch, it records a set only for a scan whose slot no other node reads, it
+  does not depend on the custom scan being enabled, and it leaves heap tables
+  and unindexed columnar tables alone. The planner's index-fetch cost still
+  assumes the prefix.
+  docs/limitations.md. `test/index_fetch_needed_columns.sh` and
+  `test_index_fetch_needed_columns.py`. `test_native_fetch_bigcap.py` now takes
+  its measured run on a new session, as `native_fetch_bigcap.sh` does: once a
+  narrow fetch stopped decoding the wide group, the twin's ratio was 159/51
+  against the shell's 438/330 over the same fetches.
 - `pgcolumnar.export_arrow` now refuses a value that Arrow cannot represent,
   instead of writing it as NULL (#2294), as `export_parquet` does since #2078.
   These are `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`
@@ -785,6 +816,26 @@ true until the next version shipped.
   docs/how-to.md. `test/parquet_export.sh` and `test_parquet_export.py`;
   `parquet_export_stats` (both harnesses) now holds nulls where its fixture held
   infinities, and its three checks on the old fold are retired.
+- A transaction whose snapshot is older than a projection's storage no longer
+  plans that projection (#2291). The planner found the projection in the catalog,
+  but its rows were written by a transaction the snapshot could not see, so a
+  projection scan returned no rows, with no error, where the base scan answered.
+  This hit a `REPEATABLE READ` or `SERIALIZABLE` transaction, a cursor, or a
+  long-running statement that planned the table after `add_projection`,
+  `rebuild_projections`, or the `ALTER TABLE` that materializes a declared
+  projection. After a vacuum or cluster rewrite such a snapshot reads no rows of
+  the rewritten table at all, projection or not; that is unchanged, and pinned in
+  the tests. The planner now skips a projection
+  unless the transaction that wrote its catalog row precedes the transaction's
+  `TransactionXmin`, as PostgreSQL does for a new index with `indcheckxmin`. Such
+  a plan scans the base, and is replanned once the transaction ends. The
+  transaction that wrote a projection still uses it, as it did before.
+  docs/limitations.md and docs/sql-reference.md. `test/projections.sh` and
+  `test_projections.py`. Every suite that checks for a projection plan now waits
+  first until no transaction older than the projection is still running, with
+  the new `pgc_wait_older_xacts` in test/lib.sh and `wait_older_xacts` in
+  `pgc_horizon.py`. Without the wait, an autoanalyze or any session holding an
+  older xid made such a check read the base plan.
 - `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` check
   each unique index when they rebuild it (#2181). They rebuilt the indexes
   without the check, so a table that already held a duplicate key came out with

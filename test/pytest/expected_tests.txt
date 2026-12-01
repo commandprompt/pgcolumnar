@@ -2913,6 +2913,21 @@ guard_tests 914
 # and compact_rewrite a pending deferred foreign-key check in a group it rewrites (1), by collection.
 # restated after the merge of origin/main 7b41691d (#2289): 6856 + 17 = 6873.
 # restated after the merge of origin/main 506e7c40 (#2269, #2159, #2296): 6958 + 17 = 6975.
+# cluster_tests 6975 -> 6984 for #2291's nine new tests in test_projections.py: a snapshot older than a
+# projection's storage does not plan it, under REPEATABLE READ (with the replan of a prepared statement), a cursor
+# that plans at FETCH, a long statement, the snapshot whose xmin is add_projection's xid, a plan cached by a newer
+# statement run under an older cursor's snapshot, rebuild_projections, the ALTER TABLE that materializes a
+# declared projection, pgcolumnar.vacuum, and the transaction that adds the projection, by collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6984 -> 6986 for #2196 in test_parquet_import.py:
+# test_the_how_to_parquet_reads_return_the_exported_rows_by_name and
+# test_a_narrower_or_swapped_column_list_as_the_how_to_says, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6986 -> 7032 for #2057's 46 tests in the new test_index_fetch_needed_columns.py: 10 premises, 17
+# reads compared with heap (each column, column sets, filter, order in both directions, whole-row, subquery, merge
+# join, hash recheck, parallel, partitions, same transaction, GiST reorder), 8 decode counts, 4 plan target lists, 6
+# writes (two RETURNINGs, SET, triggers, a concurrent UPDATE and the row after it) and the crash count, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
 # cluster_tests 6819 -> 6833 for #2180's fourteen tests in the new test_row_number_giveback.py (a private cluster,
 # since two tests crash it): the row-number formula, single-row transactions one block each, a savepoint rollback,
 # an aborted transaction, a kept buffer, concurrent writers, five writer paths that put no row in an all-visible
@@ -2928,4 +2943,5 @@ guard_tests 914
 # restated after the merge of origin/main 47472b73 (#2159): 6942 + 21 = 6963.
 # restated after the merge of origin/main 506e7c40 (#2296): 6958 + 21 = 6979.
 # restated after the merge of origin/main e063722a (#2297): 6975 + 21 = 6996.
-cluster_tests 6996
+# restated after the merge of origin/main 8483d495 (#2300, #2302, #2308): 7032 + 21 = 7053.
+cluster_tests 7053

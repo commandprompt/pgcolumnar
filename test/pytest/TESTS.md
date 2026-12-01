@@ -417,7 +417,8 @@ behaviour, the source of that number is named.
 - [369. test_am_oid_reinstall.py: a columnar table made after the extension is reinstalled is recognised as columnar](#369-test_am_oid_reinstallpy-a-columnar-table-made-after-the-extension-is-reinstalled-is-recognised-as-columnar)
 - [370. test_vacuum_unique_recheck.py: the whole-table rewrites check unique indexes when they rebuild them](#370-test_vacuum_unique_recheckpy-the-whole-table-rewrites-check-unique-indexes-when-they-rebuild-them)
 - [371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events](#371-test_rewrite_pending_triggerspy-a-whole-table-rewrite-refuses-a-table-with-pending-trigger-events)
-- [372. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use](#372-test_row_number_givebackpy-a-short-transaction-gives-back-the-row-numbers-it-did-not-use)
+- [372. test_index_fetch_needed_columns.py: an index fetch decodes the columns its scan reads](#372-test_index_fetch_needed_columnspy-an-index-fetch-decodes-the-columns-its-scan-reads)
+- [373. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use](#373-test_row_number_givebackpy-a-short-transaction-gives-back-the-row-numbers-it-did-not-use)
 
 ## 1. How to read a test in here
 
@@ -4920,6 +4921,20 @@ are carried here as the positive facts they are the negative of.
 server produced, rather than comparing a Python object against a brace literal and
 failing for a reason that has nothing to do with projections.
 
+### Plan checks wait for older transactions (#2291)
+
+Since #2291 the planner uses a projection only when the transaction that wrote it
+precedes the planning transaction's `TransactionXmin`, the oldest xid still running.
+An autoanalyze or any other session with an older xid then makes a plan taken just
+after `add_projection`, `rebuild_projections` or a rewrite scan the base. So every
+plan check on a projection, here and in the nine other files that make one, first
+calls `wait_older_xacts` in `pgc_horizon.py`: it waits, at most 60 s, until no
+session of the cluster has a `backend_xid` older than a marker taken after the
+write. The shell twin is `pgc_wait_older_xacts` in `test/lib.sh`. The boundary arm
+passes add_projection's own xid as the marker, so its snapshot's xmin is that xid
+under any load. A wait only makes a plan more able to scan the projection, so it
+cannot loosen a check that the projection is NOT planned.
+
 | test | asserts |
 | --- | --- |
 | `test_the_catalog_is_empty_until_the_first_projection_is_added` | the base projection is recorded LAZILY, so the catalog holds nothing before the first add |
@@ -4944,6 +4959,15 @@ failing for a reason that has nothing to do with projections.
 | `test_vacuum_rebuilds_the_projection_against_the_compacted_base` | survives, is still chosen, and still matches the oracle on fresh row numbers |
 | `test_a_second_vacuum_renumbers_again_and_stays_correct` | ONCE IS NOT THE PROPERTY: a rebuild reading the pre-vacuum numbering is right the first time |
 | `test_an_old_snapshot_never_sees_rows_committed_after_it` | REPEATABLE READ through a projection scan, the case no single-session test can reach |
+| `test_a_repeatable_read_snapshot_older_than_add_projection_does_not_plan_it` | (#2291) a REPEATABLE READ snapshot taken before `add_projection` does not plan the new projection, and its answer with projection scans on equals the answer with them off, by count and md5 over the sorted rows. Controls: a new session plans `Columnar Projection: p` and its projection scan gives the same answer. A statement prepared in the old snapshot is planned without the projection, and the next transaction replans it with the projection, so the plan is not kept |
+| `test_a_cursor_declared_before_add_projection_that_plans_at_fetch` | (#2291) a cursor declared before `add_projection` calls a STABLE function that plans the table at FETCH, under the cursor's snapshot: projection scans on and off give the same answer |
+| `test_a_long_statement_that_plans_the_table_after_add_projection` | (#2291) a statement whose second row waits on an advisory lock until `add_projection` has committed, then plans the table under the statement's snapshot: on and off agree. A premise reads the wait from `pg_locks` |
+| `test_a_snapshot_whose_xmin_is_add_projections_own_xid` | (#2291) the boundary: a snapshot taken while `add_projection`'s transaction was open, so its xmin equals that xid (asserted), answers as with projection scans off |
+| `test_a_plan_cached_by_a_newer_statement_under_an_older_cursors_snapshot` | (#2291) a plpgsql plan cached by a statement after `add_projection` and then run by a FETCH under the cursor's older snapshot, in the same transaction, gives the newer statement's answer. This is the arm that needs `TransactionXmin` rather than the current snapshot |
+| `test_the_transaction_that_adds_a_projection` | (#2291) the transaction that adds a projection plans it in its next statement, since it reads its own writes; and a cursor it declared before `add_projection`, planning the table at FETCH, answers as with projection scans off |
+| `test_a_snapshot_older_than_rebuild_projections` | (#2291) the same as the REPEATABLE READ arm, for a projection that `rebuild_projections` materialized |
+| `test_a_snapshot_older_than_an_alter_table_that_materializes_a_projection` | (#2291) the same, for a projection that an `ALTER TABLE ... SET STATISTICS` materialized |
+| `test_a_snapshot_older_than_pgcolumnar_vacuum` | (#2291) a snapshot taken before `pgcolumnar.vacuum` does not plan the projection the vacuum rewrote, and on and off agree. Also pins, as it stands, that this snapshot reads no rows of the rewritten base at all |
 | `test_dropping_a_table_removes_only_its_own_declaration` | #304: one orphan used to abort `rebuild_projections()` for every other table |
 | `test_the_rebuild_repairs_an_orphan_rather_than_aborting_on_it` | a database from an older build already holds orphans, so the rebuild must clean rather than abort |
 | `test_a_projection_added_mid_transaction_receives_the_later_writes` | #875: a write before the add latches an EMPTY writer list and every later write skips silently |
@@ -8146,6 +8170,8 @@ The pytest twin of `test/parquet_import.sh`, every check by the shell's name (#4
 | `test_a_partitioned_parent_is_refused` | the file exists, a leaf and a heap target import 50 rows each, and the parent is refused with 42809 and no crash |
 | `test_the_how_to_creates_its_events_table_for_parquet` | the how-to's first example creates its `events` table, in a private database (#2093) |
 | `test_the_how_to_parquet_export_runs` | the how-to's Parquet export example runs as written on that table |
+| `test_the_how_to_parquet_reads_return_the_exported_rows_by_name` | (#2196) the how-to's events rows fill every column, customer_id never equals order_id and 4500 of 5000 amounts need two decimals (premise); the first statement of each `read_parquet` example, the local and the object-storage one, returns the generator's rows when its columns are read by name, compared by md5 in id order. A column list with customer_id and order_id swapped, or amount declared `numeric(10,1)`, ran before and goes red here |
+| `test_a_narrower_or_swapped_column_list_as_the_how_to_says` | (#2196) what the how-to now states: `amount numeric(10,1)` over the file's `numeric(12,2)` returns 0.0 for 0.01 and 0.1 for 0.05, with no error, as a cast does; and with customer_id and order_id swapped in the list, customer_id returns 100001 and order_id 1001, because columns match by position |
 | `test_the_how_to_parquet_read_runs` | the how-to's Parquet read example runs on the file that export wrote: its `read_parquet` names every column |
 | `test_the_how_to_object_storage_read_runs_on_that_file` | the how-to's object-storage `read_parquet` example runs on that file too, with `s3://bucket/` pointed at the same local directory: its column list names every column (OffgridwithJD's mutant M1 on #2159) |
 | `test_the_user_guide_creates_its_events_table` | the user guide's first example creates its `events` table |
@@ -15922,7 +15948,64 @@ The fixture is 1000 rows with a `DEFERRABLE INITIALLY DEFERRED` constraint trigg
 | `test_recluster_refuses_a_pending_unique_check` | with a deferred unique constraint's check pending for a duplicate, `recluster` refuses with 55006 and the key stays unique. Without the check COMMIT stores the duplicate |
 | `test_compact_rewrite_refuses_a_pending_foreign_key_check` | premise: `compact_rewrite` moves a row of a group it rewrites (500 rows inserted, 490 deleted, fraction 0.1); with a pending deferred foreign-key check for an orphan in that group, it refuses with 55006 and no orphan is stored |
 
-## 372. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use
+## 372. test_index_fetch_needed_columns.py: an index fetch decodes the columns its scan reads
+
+The twin of `test/index_fetch_needed_columns.sh`, with the same 46 check names (#2057). An index fetch decoded every column from the first up to the highest-numbered one the query read, because the executor asks a slot for a prefix. The fix gives an indexed columnar table's scans an exact target list and records in each projecting index scan's slot the columns it reads; a fetch decodes only those.
+
+A column left out reads as null and nothing raises, so most tests read columns of every type and position back through each way an index scan is reached and compare with a heap copy by md5. The deterministic measure is the DEBUG2 line each deferred decode logs, `decodes N of M columns`, collected from the connection's notices. Removal proof, in both harnesses on PG 17 and PG 18: on main 9 checks are red (the decode counts, which do not exist there, the target list and the reorder copy); with the counter and without the fix, 5 (`41 of 41` where `2 of 41` is wanted, and the 41-column target list); the needed set minus one column reddens 17 to 22 checks that compare with heap; ignoring whole-row references reddens the 3 whole-row reads and the whole-row decode count; dropping the filter's or the original index condition's Vars reddens the filter and hash-recheck reads.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_needed_cols_fixture` | premise: `nf` (pgcolumnar) and `nfh` (heap) each hold 5000 rows of 40 live columns of 21 types and 16 text pads, with one dropped column and one added with a default after 4000 rows; `k` holds 136 keys |
+| `test_needed_cols_nested_loop_plan` | premise: the per-column join is a Nested Loop over `Index Scan using nf_id` |
+| `test_needed_cols_each_column` | each of the 40 columns, read alone with the key through the nested loop, hashes as on heap. On main as well; the fix must keep it |
+| `test_needed_cols_all_columns` | all 40 columns read together by name (a ROW of Vars, not a whole-row Var) hash as on heap |
+| `test_needed_cols_distant_columns` | three sets of distant columns read together hash as on heap |
+| `test_needed_cols_in_list` | a point lookup by `id IN (...)` returning late columns hashes as on heap |
+| `test_needed_cols_filter_plan` | premise: the late-column filter runs on `Index Scan using nf_id` with `Filter: (nf.p16 ...)` |
+| `test_needed_cols_filter` | a filter on `p16`, which the scan does not return, selects the rows heap selects |
+| `test_needed_cols_order_by` | an `ORDER BY id LIMIT 300` through the index returning late columns hashes as on heap |
+| `test_needed_cols_backward` | the same with `ORDER BY id DESC`, a backward index scan |
+| `test_needed_cols_whole_row` | `string_agg(nf::text ...)`, a whole-row Var, hashes as on heap |
+| `test_needed_cols_row_to_json` | `row_to_json(nf)` of each fetched row hashes as on heap |
+| `test_needed_cols_row_is_not_null` | `WHERE nf IS NOT NULL`, a whole-row test in the filter only, counts the rows heap counts (a positive number) |
+| `test_needed_cols_correlated_subquery` | `(SELECT nf.last)` in the target list hashes as on heap |
+| `test_needed_cols_merge_plan` | premise: with only merge joins allowed, the join is a Merge Join over `Index Scan using nf_id` |
+| `test_needed_cols_merge_join` | the merge join, with every key twice on the outer side so restore is reached, hashes as on heap |
+| `test_needed_cols_hash_plan` | premise: the lookup on `t` uses the hash index `nf_t_h` |
+| `test_needed_cols_hash_recheck` | the hash index lookup, which rechecks `t` on every row while returning `id` and `i4`, hashes as on heap |
+| `test_needed_cols_parallel_plan` | premise: the range query runs as a `Parallel Index Scan using nf_id` |
+| `test_needed_cols_parallel` | the parallel index scan's order-free sum of row hashes matches heap's |
+| `test_needed_cols_partitions` | a nested loop into a partitioned columnar table's index scans returns the last column as on the heap partitioned table |
+| `test_needed_cols_same_transaction` | rows inserted earlier in the same transaction read back through the index as on heap |
+| `test_needed_cols_reported_plan` | premise: the reported shape (an int key and 40 text columns, 30 keys) is a Nested Loop over `Index Scan using w_id` |
+| `test_needed_cols_last_column_decodes_two` | each of the 30 fetches reading `c40` logs `decodes 2 of 41 columns`. Without the fix: `41 of 41`; on main there is no such line |
+| `test_needed_cols_two_late_columns_decode_three` | reading `c20 || c40` logs `3 of 41` per fetch |
+| `test_needed_cols_filter_on_last_column_decodes_three` | returning `c1` with a filter on `c40` logs `3 of 41` per fetch |
+| `test_needed_cols_first_column_control` | control: reading `c1` logs `2 of 2`, as without the fix |
+| `test_needed_cols_whole_row_decodes_all` | a whole-row reference logs `1 of 1` then `41 of 41` per fetch: the scan is left alone |
+| `test_needed_cols_guc_off_decodes_prefix` | with `pgcolumnar.enable_column_projection = off`, reading `c40` logs `41 of 41` |
+| `test_needed_cols_cached_plan_guc_off` | a generic plan cached with the GUC on logs `2 of 41` per fetch, and after `SET pgcolumnar.enable_column_projection = off` the same plan logs `41 of 41`: the executor half obeys the setting at run time |
+| `test_needed_cols_index_scan_output` | EXPLAIN VERBOSE: the index scan under the nested loop outputs `w.c40, w.id`. On main it outputs all 41 columns |
+| `test_needed_cols_heap_keeps_physical_tlist` | EXPLAIN VERBOSE: a heap table's index scan still outputs all 41 columns |
+| `test_needed_cols_unindexed_keeps_physical_tlist` | EXPLAIN VERBOSE: the outer seq scan of a columnar table with no index still outputs all 41 columns |
+| `test_needed_cols_guc_off_keeps_physical_tlist` | EXPLAIN VERBOSE: with the GUC off, the index scan outputs all 41 columns |
+| `test_needed_cols_gist_plan` | premise: the nearest-circle query is `Index Scan using g_c` with `Order By: (g.c <-> ...)` |
+| `test_needed_cols_distinct_distances` | premise: the 21 smallest distances are distinct, so the top 20 are defined |
+| `test_needed_cols_gist_reorder` | the reordering GiST scan returns the rows heap returns, in its order |
+| `test_needed_cols_reorder_copy_decoded_whole` | a row the reorder queue copies logs `4 of 4`: the copy is decoded whole even though the scan's last decode was partial |
+| `test_needed_cols_update_returning` | an UPDATE through the index returns, by RETURNING every column, the rows heap returns |
+| `test_needed_cols_delete_returning` | a DELETE through the index returns, by RETURNING, the rows heap returns |
+| `test_needed_cols_update_set_reads_late_columns` | an UPDATE whose SET reads `last` and `added` leaves the rows heap leaves |
+| `test_needed_cols_triggers` | AFTER UPDATE and AFTER DELETE row triggers log `OLD::text`, `NEW::text` and `OLD.last`/`NEW.last` as heap's do |
+| `test_needed_cols_for_update_refused` | premise: `SELECT ... FOR UPDATE` through the index is refused with 0A000, so no EvalPlanQual tree is built |
+| `test_needed_cols_concurrent_update` | a second UPDATE of a row another session changed waits for it (a lock wait seen in pg_stat_activity), then fails with 40001 under a 20 s lock_timeout |
+| `test_needed_cols_winner_row` | after it, every column of rows 55 to 65 hashes as on heap with only the winner's update applied |
+| `test_needed_cols_no_crash` | no `terminated by signal` in the server log during the module |
+
+## 373. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use
 
 The twin of `test/row_number_giveback.sh`, with the same 58 check names (#2180). The writer reserves a whole `stripe_row_limit` of row numbers when a stripe's first row is buffered. A flush that ended the reservation early left the unused tail as a gap, so every single-row transaction used up `stripe_row_limit` row numbers. The flush that ends a reservation now gives back the tail, rounded up to the next block of 291, when no other reservation has been made since (`PgColumnarGiveBackRowNumbers`). A kept flush (#1360) keeps its reservation and gives back nothing.
 
