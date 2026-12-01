@@ -9941,40 +9941,49 @@ rollup	rollup	the second refresh folds new rows into the existing bucket	15;16;1
 rollup	rollup	the second refresh of the NULL-key rollup folded the append	15;16;17;18;19	2026-10-14	refresh_rollup folding every group, ignoring the recorded snapshot;refresh_rollup folding only the first new group;refresh_rollup returns one more than it folded;row_tid mapping 290 rows a block instead of the AM's
 rollup	rollup	the zone rollups hold a row per key of the recompute	15;16;17;18;19	2026-10-13	refresh_rollup folding only the first new group;row_tid mapping 290 rows a block instead of the AM's
 rollup	rollup	two refreshes started together fold the new rows once between them	15;16;17;18;19	2026-10-14	refresh_rollup folding every group, ignoring the recorded snapshot;refresh_rollup folding only the first new group;refresh_rollup returns one more than it folded;refresh_rollup without the self-conflicting lock;row_tid mapping 290 rows a block instead of the AM's
-row_number_giveback	row_number_giveback	1000 single-row transactions use one block of row numbers each, not stripe_row_limit each	15;16;17;18;19	2026-12-01	M0 no give-back at flush: each transaction uses up stripe_row_limit row numbers (main);M3 give back from the last handed-out row number, one too far;M4 give back to exactly the next unused row number, no rounding to a block
-row_number_giveback	row_number_giveback	VACUUM leaves a block with a free row number unset: after rows 1..1000, blocks 1 and 2 are all-visible and blocks 0 and 3 are not	15;16;17;18;19	never	-
+row_number_giveback	row_number_giveback	1000 single-row transactions use one block of row numbers each, not stripe_row_limit each	15;16;17;18;19	2026-12-01	M0 no give-back at flush: each transaction uses up stripe_row_limit row numbers (main);M3 give back from the last handed-out row number, one too far;M4 give back to exactly the next unused row number, no rounding to a block;VMCEIL_M4 VACUUM marks a partly covered tail block all-visible, and the give-back does not round
+row_number_giveback	row_number_giveback	VACUUM leaves a block with a free row number unset: after rows 1..1000, blocks 1 and 2 are all-visible and blocks 0 and 3 are not	15;16;17;18;19	2026-12-01	VMCEIL_M4 VACUUM marks a partly covered tail block all-visible, and the give-back does not round
 row_number_giveback	row_number_giveback	a COPY with its transaction open: another session's index-only scan counts only the committed rows	15;16;17;18;19	never	-
+row_number_giveback	row_number_giveback	a COPY with its transaction open: none of the writer's new rows lies in a block marked all-visible	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	a buffer kept after a flush under a savepoint gives back nothing: every row has its own item pointer	15;16;17;18;19	2026-12-01	M2 give back on a kept flush (#1360) too;M3 give back from the last handed-out row number, one too far
-row_number_giveback	row_number_giveback	a compact_rewrite with its transaction open: another session's index-only scan counts only the committed rows	15;16;17;18;19	never	-
+row_number_giveback	row_number_giveback	a compact_rewrite with its transaction open: another session's index-only scan counts only the committed rows	15;16;17;18;19	2026-12-01	VMCEIL_M4 VACUUM marks a partly covered tail block all-visible, and the give-back does not round
+row_number_giveback	row_number_giveback	a compact_rewrite with its transaction open: none of the writer's new rows lies in a block marked all-visible	15;16;17;18;19	2026-12-01	VMCEIL_M4 VACUUM marks a partly covered tail block all-visible, and the give-back does not round
 row_number_giveback	row_number_giveback	a recluster with its transaction open: another session's index-only scan counts only the committed rows	15;16;17;18;19	never	-
+row_number_giveback	row_number_giveback	a recluster with its transaction open: none of the writer's new rows lies in a block marked all-visible	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	a statement whose rows end exactly on a block edge gives back from that edge: after rows 1..290 the next row is 291	15;16;17;18;19	2026-12-01	M0 no give-back at flush: each transaction uses up stripe_row_limit row numbers (main);M5e one block too far when the used end is already on a block edge
 row_number_giveback	row_number_giveback	a writer whose flush comes after another writer's reservation gives back nothing: every row has its own item pointer	15;16;17;18;19	2026-12-01	M1 give back without checking that no one reserved since
 row_number_giveback	row_number_giveback	after the crash the committed rows keep their row numbers	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	after the crash, rows written later take item pointers no other row has	15;16;17;18;19	2026-12-01	M3 give back from the last handed-out row number, one too far
 row_number_giveback	row_number_giveback	an INSERT with its transaction open: another session's index-only scan counts only the committed rows	15;16;17;18;19	never	-
+row_number_giveback	row_number_giveback	an INSERT with its transaction open: none of the writer's new rows lies in a block marked all-visible	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	an import_parquet with its transaction open: another session's index-only scan counts only the committed rows	15;16;17;18;19	never	-
+row_number_giveback	row_number_giveback	an import_parquet with its transaction open: none of the writer's new rows lies in a block marked all-visible	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	an index scan finds every one of the 1000 rows	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	an index scan finds none of the rolled-back keys	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	and an index scan returns exactly the rows a sequential scan does	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	and every index entry leads to at most one live row: the index finds 32 rows and none of the killed writer's keys	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	and rows written after the crash take new item pointers, none a committed row's	15;16;17;18;19	2026-12-01	M3 give back from the last handed-out row number, one too far
-row_number_giveback	row_number_giveback	and that index-only scan read the heap for some rows, the writer's new ones among them	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	no later row takes a row number a row of an aborted transaction took	15;16;17;18;19	2026-12-01	M3 give back from the last handed-out row number, one too far
 row_number_giveback	row_number_giveback	no later row takes a row number a row rolled back to a savepoint took	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (a COPY): VACUUM marked blocks of the clean group all-visible	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (a COPY): the count runs as an index-only scan	15;16;17;18;19	never	-
+row_number_giveback	row_number_giveback	premise (a COPY): the writer wrote new rows	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (a COPY): the writer's transaction committed without an error	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (a compact_rewrite): VACUUM marked blocks of the clean group all-visible	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (a compact_rewrite): the count runs as an index-only scan	15;16;17;18;19	never	-
+row_number_giveback	row_number_giveback	premise (a compact_rewrite): the writer wrote new rows	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (a compact_rewrite): the writer's transaction committed without an error	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (a recluster): VACUUM marked blocks of the clean group all-visible	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (a recluster): the count runs as an index-only scan	15;16;17;18;19	never	-
+row_number_giveback	row_number_giveback	premise (a recluster): the writer wrote new rows	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (a recluster): the writer's transaction committed without an error	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (an INSERT): VACUUM marked blocks of the clean group all-visible	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (an INSERT): the count runs as an index-only scan	15;16;17;18;19	never	-
+row_number_giveback	row_number_giveback	premise (an INSERT): the writer wrote new rows	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (an INSERT): the writer's transaction committed without an error	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (an import_parquet): VACUUM marked blocks of the clean group all-visible	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (an import_parquet): the count runs as an index-only scan	15;16;17;18;19	never	-
+row_number_giveback	row_number_giveback	premise (an import_parquet): the writer wrote new rows	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise (an import_parquet): the writer's transaction committed without an error	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise: 1000 single-row transactions wrote 1000 rows	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise: the rolled-back rows took row numbers	15;16;17;18;19	never	-
@@ -9986,8 +9995,8 @@ row_number_giveback	row_number_giveback	premise: the statement committed its 600
 row_number_giveback	row_number_giveback	premise: the statement waits at f(293), after its kept flush	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise: three concurrent writers wrote 900 rows	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	premise: writer A waits between its reservation and its flush	15;16;17;18;19	never	-
-row_number_giveback	row_number_giveback	the first row after the crash lands where the committed give-backs left the next row number, 2910	15;16;17;18;19	2026-12-01	M0 no give-back at flush: each transaction uses up stripe_row_limit row numbers (main);M10 the give-back is not WAL-logged;M3 give back from the last handed-out row number, one too far;M4 give back to exactly the next unused row number, no rounding to a block
-row_number_giveback	row_number_giveback	the next writer's row lands in the block after the given-back range, and that block is not all-visible	15;16;17;18;19	2026-12-01	M0 no give-back at flush: each transaction uses up stripe_row_limit row numbers (main);M4 give back to exactly the next unused row number, no rounding to a block
+row_number_giveback	row_number_giveback	the first row after the crash lands where the committed give-backs left the next row number, 2910	15;16;17;18;19	2026-12-01	M0 no give-back at flush: each transaction uses up stripe_row_limit row numbers (main);M10 the give-back is not WAL-logged;M3 give back from the last handed-out row number, one too far;M4 give back to exactly the next unused row number, no rounding to a block;VMCEIL_M4 VACUUM marks a partly covered tail block all-visible, and the give-back does not round
+row_number_giveback	row_number_giveback	the next writer's row lands in the block after the given-back range, and that block is not all-visible	15;16;17;18;19	2026-12-01	M0 no give-back at flush: each transaction uses up stripe_row_limit row numbers (main);M4 give back to exactly the next unused row number, no rounding to a block;VMCEIL_M4 VACUUM marks a partly covered tail block all-visible, and the give-back does not round
 row_number_giveback	row_number_giveback	the test hook moves the next row number forward, and the next row lands there	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	the test hook refuses a next row number past the end of the row-number space (22003)	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	the test hook refuses a role that is not superuser even with EXECUTE granted (42501)	15;16;17;18;19	never	-
@@ -10461,26 +10470,26 @@ tid_range_scan	tid_range_scan	a TID scan of ctid '(1,400)', which no row has, re
 tid_range_scan	tid_range_scan	a TID scan of the last offset a block holds, '(0,291)', still returns its row	15;16;17;18;19	never	-
 tid_range_scan	tid_range_scan	a TID scan of two ctids rows have and one past a block's last offset returns those two rows	15;16;17;18;19	2026-11-24	tid_range_scan at main d52f6e8c: pgcolumnar_tuple_tid_valid accepts every ctid (#2058)
 tid_range_scan	tid_range_scan	a ctid range over the last row groups reads under a fifth of the table	15;16;17;18;19	2026-10-12	scan_set_tidrange without the group restriction
-tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid < '(515,0)'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped;an upper bound's offset past 291 read unclamped;getnextslot_tidrange without the boundary-row filter
-tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid < '(515,1)'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped;getnextslot_tidrange without the boundary-row filter
-tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid < '(515,137)'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped
+tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid < '(BLK,0)'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped;an upper bound's offset past 291 read unclamped;getnextslot_tidrange without the boundary-row filter
+tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid < '(BLK,1)'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped;getnextslot_tidrange without the boundary-row filter
+tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid < 'MID_A'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped
 tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid <= '(0,0)'	15;16;17;18;19	2026-10-12	an upper bound below row 0 read as the last row
-tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid <= '(515,0)'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped;getnextslot_tidrange without the boundary-row filter
-tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid <= '(515,400)'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped;an upper bound's offset past 291 read unclamped;getnextslot_tidrange without the boundary-row filter
-tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid > '(1374,167)'	15;16;17;18;19	never	-
-tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid > '(515,0)'	15;16;17;18;19	2026-10-12	getnextslot_tidrange without the boundary-row filter
-tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid > '(515,65535)'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped;getnextslot_tidrange without the boundary-row filter
+tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid <= '(BLK,0)'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped;getnextslot_tidrange without the boundary-row filter
+tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid <= '(BLK,400)'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped;an upper bound's offset past 291 read unclamped;getnextslot_tidrange without the boundary-row filter
+tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid > '(BLK,0)'	15;16;17;18;19	2026-10-12	getnextslot_tidrange without the boundary-row filter
+tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid > '(BLK,65535)'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped;getnextslot_tidrange without the boundary-row filter
+tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid > 'END'	15;16;17;18;19	never	-
 tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid >= '(0,0)'	15;16;17;18;19	2026-10-12	a lower bound at offset 0 read unclamped
-tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid >= '(515,137)' AND ctid <= '(584,57)'	15;16;17;18;19	never	-
-tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid >= '(515,291)' AND ctid <= '(515,292)'	15;16;17;18;19	2026-10-12	an upper bound's offset past 291 read unclamped;getnextslot_tidrange without the boundary-row filter
-tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid >= '(515,400)'	15;16;17;18;19	2026-10-12	a lower bound's offset past 291 read unclamped;getnextslot_tidrange without the boundary-row filter
-tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid >= '(515,7)' AND ctid < '(515,7)'	15;16;17;18;19	never	-
+tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid >= '(BLK,291)' AND ctid <= '(BLK,292)'	15;16;17;18;19	2026-10-12	an upper bound's offset past 291 read unclamped;getnextslot_tidrange without the boundary-row filter
+tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid >= '(BLK,400)'	15;16;17;18;19	2026-10-12	a lower bound's offset past 291 read unclamped;getnextslot_tidrange without the boundary-row filter
+tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid >= '(BLK,7)' AND ctid < '(BLK,7)'	15;16;17;18;19	never	-
 tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid >= 'LAST'	15;16;17;18;19	never	-
+tid_range_scan	tid_range_scan	a ctid range returns what the per-row filter returns: ctid >= 'MID_A' AND ctid <= 'MID_B'	15;16;17;18;19	never	-
 tid_range_scan	tid_range_scan	a parallel TID range scan returns what the filter returns	15;16;17;18;19	2026-10-12	scan_set_tidrange dropping the parallel scan's shared group claim
 tid_range_scan	tid_range_scan	a plain cursor over a ctid range answers a backward fetch correctly	15;16;17;18;19	2026-10-12	no planner hook: a cursor over a TID range scan gets no Material;the planner hook covering SCROLL cursors only, not a plain DECLARE
-tid_range_scan	tid_range_scan	after compaction a ctid range returns what the filter returns: ctid >= '(1477,195)'	15;16;17;18;19	never	-
-tid_range_scan	tid_range_scan	after compaction a ctid range returns what the filter returns: ctid >= '(515,137)' AND ctid <= '(1477,195)'	15;16;17;18;19	2026-10-12	getnextslot_tidrange without the boundary-row filter
 tid_range_scan	tid_range_scan	after compaction a ctid range returns what the filter returns: ctid >= 'LAST'	15;16;17;18;19	never	-
+tid_range_scan	tid_range_scan	after compaction a ctid range returns what the filter returns: ctid >= 'MID_A' AND ctid <= 'MOVED'	15;16;17;18;19	2026-10-12	getnextslot_tidrange without the boundary-row filter
+tid_range_scan	tid_range_scan	after compaction a ctid range returns what the filter returns: ctid >= 'MOVED'	15;16;17;18;19	never	-
 tid_range_scan	tid_range_scan	and rows deleted inside the range stay deleted	15;16;17;18;19	never	-
 tid_range_scan	tid_range_scan	premise: a ctid range plans a TID range scan, so the arms below exercise it	15;16;17;18;19	never	-
 tid_range_scan	tid_range_scan	premise: a single ctid plans a TID scan	15;16;17;18;19	never	-

@@ -129,6 +129,37 @@ def _held(cluster, sql, mark, seconds):
     return t
 
 
+def _held_writer(cluster, writer, mark, seconds):
+    """As _held, for a VM arm: in its own transaction the writer copies every row's
+    item pointer, writes, and reports its new rows (ids it added, or rows whose item
+    pointer it changed) and how many lie in a block marked all-visible, as
+    "<new> <in-visible>", in t.vmnew."""
+    def work():
+        try:
+            with psycopg.connect(cluster.dsn(), autocommit=True) as c:
+                c.execute("BEGIN")
+                c.execute("CREATE TEMP TABLE vm_before ON COMMIT DROP AS SELECT id, ctid AS t FROM vt")
+                c.execute(writer)
+                row = c.execute("SELECT count(*), count(*) FILTER (WHERE pgcolumnar.vm_is_visible('vt', "
+                                "(n.ctid::text::point)[0]::int)) FROM vt n LEFT JOIN vm_before b USING (id) "
+                                "WHERE b.t IS DISTINCT FROM n.ctid").fetchone()
+                t.vmnew = f"{row[0]} {row[1]}"
+                c.execute(f"SELECT pg_sleep({seconds}) AS {mark}")
+                c.execute("COMMIT")
+        except psycopg.Error as exc:
+            t.error = str(exc).splitlines()[0]
+    t = threading.Thread(target=work)
+    t.error = None
+    t.vmnew = None
+    t.start()
+    for _ in range(100):
+        if _one(cluster, f"SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%{mark}%' "
+                         "AND state = 'active' AND pid <> pg_backend_pid()") == 1:
+            break
+        time.sleep(0.1)
+    return t
+
+
 @pytest.fixture(scope="module")
 def r(gb):
     cluster, work = gb
@@ -258,17 +289,11 @@ def r(gb):
                 "EXPLAIN (COSTS OFF) SELECT count(*) FROM vt WHERE id > 0").fetchall())
         out[("ios premise", name)] = 1 if "Index Only Scan" in plan else 0
         before = _one(cluster, "SELECT count(*) FROM vt")
-        t = _held(cluster, writer.format(file=parquet), "vm_arm_hold", 6)
+        t = _held_writer(cluster, writer.format(file=parquet), "vm_arm_hold", 6)
         got = _one(cluster, "SELECT count(*) FROM vt WHERE id > 0", IOS)
-        with psycopg.connect(cluster.dsn(), autocommit=True) as c:
-            for st in IOS:
-                c.execute(st)
-            lines = [row[0] for row in c.execute("EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) "
-                                                 "SELECT count(*) FROM vt WHERE id > 0").fetchall()]
-        fetches = [int(x.split("Heap Fetches:")[1]) for x in lines if "Heap Fetches:" in x]
-        out[("fetched", name)] = "yes" if fetches and fetches[0] > 0 else f"Heap Fetches: {fetches[0] if fetches else 'none'}"
         t.join()
         out[("writer", name)] = 0 if t.error is None else t.error
+        out[("vmnew", name)] = t.vmnew
         out[("vm", name)] = (got, before)
 
     _run(cluster, "CREATE TABLE hk (id int) USING pgcolumnar", "CREATE TABLE hk_heap (id int)",
@@ -362,8 +387,12 @@ def test_no_new_row_lands_in_an_all_visible_block(r, expect, name):
     got, before = r[("vm", name)]
     expect.num(got, before,
                f"{name} with its transaction open: another session's index-only scan counts only the committed rows")
-    expect.text(r[("fetched", name)], "yes",
-                "and that index-only scan read the heap for some rows, the writer's new ones among them")
+    vmnew = r[("vmnew", name)] or "none none"
+    new, visible = vmnew.split()
+    expect.text("yes" if new.isdigit() and int(new) > 0 else f"new rows: {new}", "yes",
+                f"premise ({name}): the writer wrote new rows")
+    expect.text(visible, "0",
+                f"{name} with its transaction open: none of the writer's new rows lies in a block marked all-visible")
 
 
 def test_the_test_hooks_limits(r, expect):

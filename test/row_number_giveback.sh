@@ -239,20 +239,28 @@ vm_arm() {	# vm_arm NAME WRITER_SQL
 	check "premise ($name): the count runs as an index-only scan" \
 		"$(q "$IOS EXPLAIN (COSTS OFF) SELECT count(*) FROM vt WHERE id > 0;" | grep -c 'Index Only Scan')" "1"
 	before="$(q "SELECT count(*) FROM vt;")"
-	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Xq -v ON_ERROR_STOP=1 \
-		-c "BEGIN; $writer; SELECT pg_sleep(6) AS vm_arm_hold; COMMIT;" >/dev/null 2>&1 &
+	# In its own transaction the writer sees its own new rows: the ids it added, or
+	# the rows whose item pointer it changed. It reports how many there are and how
+	# many lie in a block marked all-visible.
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Xq -At -v ON_ERROR_STOP=1 \
+		-c "BEGIN; CREATE TEMP TABLE vm_before ON COMMIT DROP AS SELECT id, ctid AS t FROM vt; $writer;
+		    SELECT 'VMNEW ' || count(*) || ' ' || count(*) FILTER (WHERE pgcolumnar.vm_is_visible('vt', (n.ctid::text::point)[0]::int))
+		      FROM vt n LEFT JOIN vm_before b USING (id) WHERE b.t IS DISTINCT FROM n.ctid;
+		    SELECT pg_sleep(6) AS vm_arm_hold; COMMIT;" > "$PGC_WORKDIR/vm_arm.out" 2>&1 &
 	local wpid=$!
 	for i in $(seq 1 100); do
 		[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%vm_arm_hold%' AND state = 'active' AND pid <> pg_backend_pid();")" = "1" ] && break
 		sleep 0.1
 	done
 	got="$(q "$IOS SELECT count(*) FROM vt WHERE id > 0;" | tail -1)"
-	fetched="$(q "$IOS EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM vt WHERE id > 0;" | sed -n 's/.*Heap Fetches: \([0-9]*\).*/\1/p' | head -1)"
 	wait $wpid; local wrc=$?
 	check "premise ($name): the writer's transaction committed without an error" "$wrc" "0"
 	check "$name with its transaction open: another session's index-only scan counts only the committed rows" "$got" "$before"
-	check "and that index-only scan read the heap for some rows, the writer's new ones among them" \
-		"$([ "${fetched:-0}" -gt 0 ] && echo yes || echo "Heap Fetches: ${fetched:-none}")" "yes"
+	vmnew="$(sed -n 's/^VMNEW \([0-9]*\) \([0-9]*\)$/\1 \2/p' "$PGC_WORKDIR/vm_arm.out")"
+	check "premise ($name): the writer wrote new rows" \
+		"$([ "${vmnew%% *}" -gt 0 ] 2>/dev/null && echo yes || echo "new rows: ${vmnew:-none}")" "yes"
+	check "$name with its transaction open: none of the writer's new rows lies in a block marked all-visible" \
+		"${vmnew#* }" "0"
 }
 psql_run "DROP TABLE IF EXISTS vt_src; CREATE TABLE vt_src (id int, pad int) USING pgcolumnar;"
 psql_run "INSERT INTO vt_src SELECT g, g FROM generate_series(5001, 5100) g;"
