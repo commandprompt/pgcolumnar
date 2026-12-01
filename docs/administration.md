@@ -376,9 +376,13 @@ What a DBA needs to know about it:
 
 - It holds up to four row groups per backend, and it is per statement. The
   entries are released when the statement ends, not at commit.
-- It caps the decoded bytes it retains at 32 MB. Over the cap a column is
-  released and decodes per fetch from then on. A wide row group therefore
-  degrades one column at a time rather than all at once.
+- It caps the decoded bytes it retains at 32 MB. A column that does not fit is
+  kept only while fetches stay in its row group. Only one row group keeps such
+  columns at a time. A fetch into another row group releases them, and the next
+  visit decodes them again. A wide row group therefore costs one decode per
+  visit. An `UPDATE` fetches every old row in row order, so it decodes each row
+  group once (#2179). Before #2179 such a column was decoded again on every
+  fetch.
 - It is not configurable. There is no setting to size or disable it.
 - The planner knows about the cap. It charges an index scan for the decode its
   per-row fetches force, which is what `pgcolumnar.enable_index_fetch_penalty`

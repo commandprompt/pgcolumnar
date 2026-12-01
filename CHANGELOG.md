@@ -689,6 +689,20 @@ true until the next version shipped.
 
 ### Fixed
 
+- An `UPDATE` of every row of a table with wide rows is no longer quadratic
+  (#2179). An `UPDATE` fetches each old row by its row number. The fetch cache
+  keeps at most 32 MB of decoded columns, and a column that did not fit was
+  released after each fetch, so the next row decoded it again. A column that
+  decodes past 32 MB in one row group was therefore decoded once per row: on
+  PostgreSQL 18, 5,000 rows of 8 KB took 225 seconds and 40,000 did not finish
+  in ten minutes. The cache now keeps such a column while fetches stay in its
+  row group, and releases it when a fetch goes to another row group, so only
+  one row group holds one at a time. The 40,000-row `UPDATE` takes 2.3 seconds.
+  An index scan whose rows alternate between row groups still decodes the
+  column again on each return to its group. docs/administration.md and
+  docs/limitations.md. `test/native_fetch_bigcap.sh` and
+  `test_native_fetch_bigcap.py`.
+
 - `pgcolumnar.export_arrow` now refuses a value that Arrow cannot represent,
   instead of writing it as NULL (#2294), as `export_parquet` does since #2078.
   These are `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`

@@ -8666,13 +8666,18 @@ The pytest twin of `test/native_index.sh` (ported for #1341), every check by the
 
 ## 173. test_native_fetch_bigcap.py: fetching from a row group above the cache cap
 
-The pytest twin of `test/native_fetch_bigcap.sh` (ported for #1341), every check by the shell's name. Above the 32 MB fetch-cache cap, the entry used to be dropped whole after every fetch, so each fetched row re-read the whole group (#433). The measure is buffers, a count rather than a time. The fixture's premise is its on-disk size, read back from `pgcolumnar.row_group`. Every measured query is forced onto the index path with the custom scan off, and asserts its plan. A payload wider than the cap re-decodes per fetch by design (#359). A narrow projection, and columns that fit, must still be cached.
+The pytest twin of `test/native_fetch_bigcap.sh` (ported for #1341), every check by the shell's name. Above the 32 MB fetch-cache cap, the entry used to be dropped whole after every fetch, so each fetched row re-read the whole group (#433). The measure is buffers, a count rather than a time. The fixture's premise is its on-disk size, read back from `pgcolumnar.row_group`. Every measured query is forced onto the index path with the custom scan off, and asserts its plan. A narrow projection, and columns that fit, must still be cached. A payload wider than the cap used to re-decode on every fetch (#359). Since #2179 it is held while fetches stay in its group and released when one leaves, so only one group holds such columns at a time, and an UPDATE of every row, which re-fetches each old row by number, reads each group a bounded number of times.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_a_group_above_the_cap_is_read_once_for_what_fits` | the fixture has a group above the cap, every measured query is an index fetch, and ten rows of a narrow or a fitting projection cost under three times one row |
+| `test_a_group_above_the_cap_is_read_once_for_what_fits` | the fixture has a group above the cap, every measured query is an index fetch, and ten rows of a narrow or a fitting projection cost under three times one row (the premise that the payload re-decodes per fetch is retired by #2179) |
+| `test_a_wide_column_is_held_while_fetches_stay_in_its_group` | ten rows of the payload, which decodes past the cap alone, cost under three times one row (#2179); before #2179 they cost about ten |
+| `test_a_group_left_and_revisited` | a fetch through a second key that visits the first group for ten rows, the second for one and the first for ten more is an index scan in that order, and costs under five times one row: three decodes, where every row decoded it before #2179 (21) and a fix that did not hold the column again on return decodes it twelve times |
+| `test_only_one_group_holds_a_column_past_the_cap` | after that fetch, read in the same transaction from `pg_backend_memory_contexts`, the fetch cache holds exactly one column over the cap (#2179): 0 before #2179, 2 when the second group's is never released |
+| `test_an_update_of_every_row_over_wide_groups` | three groups of 140, 140 and 60 rows of 256 KB (two decode past the cap): an UPDATE of every row reads under four times the table's pages, under a statement_timeout (116.6x before #2179), and leaves heap's rows by hash, each row once (#2179) |
+| `test_a_fetch_into_a_new_group_drops_every_column_held_past_the_cap` | two groups whose two columns each decode past the cap: after a fetch that ends on the first row of the second group, the cache holds exactly that group's two columns (#2179); a release only on a cache hit holds 4, one that drops only the first column it finds holds 3 |
 | `test_caching_changes_no_row` | the first ten rows equal the same rows read in key order, and every payload is full length |
 
 ## 174. test_sorted_projection.py: vacuum_sorted reorders storage and changes no answer

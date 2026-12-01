@@ -239,10 +239,14 @@ check that could refuse such a move. See
   decode only the columns that it reads. A query that reads one late column
   therefore decodes every column before it. The second cause is the size limit on
   the decoded columns that the statement keeps. The columns that do not fit are
-  decoded again on each fetch. A table of many wide text columns meets both
-  conditions. One measurement shows the effect. On a table of ten text columns,
-  with the same rows and the same plan, a query on the first column took 975 ms.
-  A query on the tenth column took 194,798 ms.
+  kept only while fetches stay in one row group (#2179). A fetch that comes back
+  to their row group from another one decodes them again. An index scan
+  whose rows alternate between row groups pays that on every switch. A table of
+  many wide text columns meets both conditions. One measurement, taken before
+  #2179, when the columns that did not fit were decoded again on every fetch,
+  shows the effect. On a table of ten text columns, with the same rows and the
+  same plan, a query on the first column took 975 ms. A query on the tenth
+  column took 194,798 ms.
 
   The planner accounts for this. It charges the decode by the width of the columns
   it must decode, not by their number. A wide table therefore moves to a full scan
@@ -252,6 +256,12 @@ check that could refuse such a move. See
   multiplied by the row group size. It still costs several times more than heap.
   The reason is that each changed row is marked and written again, and not
   changed in place.
+- An `UPDATE` of every row of a table with wide rows no longer costs the number of
+  rows multiplied by the row group size (#2179). An `UPDATE` fetches each old row
+  by its row number. A column can decode to more than 32 MB in one row group.
+  Such a column was decoded again for every row, so 40,000 rows of 8 KB did not
+  finish in ten minutes. It is now decoded once per row group, and the same `UPDATE` takes
+  about 2 seconds on PostgreSQL 18. Heap takes under 0.1 seconds for it.
 
 ## Bulk load and import throughput
 

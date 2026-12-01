@@ -5,9 +5,12 @@ Above the 32 MB cap the hit rate used to be zero by construction: the entry was
 populated, used once and dropped whole, so every fetched row re-read the whole group.
 The measure is BUFFERS, a count rather than a time. The fixture's premise is its
 on-disk size, read back from pgcolumnar.row_group. Every measured query is forced
-onto the index path, with the custom scan off, and asserts its plan. A payload wider
-than the cap re-decodes per fetch by design (#359); a narrow projection, and columns
-that fit, must be cached anyway. Correctness last.
+onto the index path, with the custom scan off, and asserts its plan. A narrow
+projection, and columns that fit, must be cached. A payload wider than the cap used to
+re-decode per fetch (#359); since #2179 it is held while fetches stay in its group,
+and released when one leaves, so only one group holds one. An UPDATE re-fetches every
+old row by number, which made an UPDATE of every row of such a group quadratic; its
+buffers are counted against the table's pages, and its rows compared with heap's.
 """
 import psycopg
 import pytest
@@ -15,6 +18,10 @@ import pytest
 from pgc_vacuity import query_error
 
 CAP = 32 * 1024 * 1024
+# a second key whose order leaves the first group (ids 1..10000) for one row of the
+# second and comes back: ids 1..10 are 10..100, id 10001 is 105, ids 11..20 are 110..200
+KEXPR = "(CASE WHEN id = 10001 THEN 105 ELSE id * 10 END)"
+INTERLEAVED = f"SELECT sum(length(payload)) FROM bigcap WHERE {KEXPR} BETWEEN 10 AND 200"
 FORCE_INDEX = ("max_parallel_workers_per_gather=0", "enable_seqscan=off", "enable_bitmapscan=off",
                "pgcolumnar.enable_index_fetch_penalty=off", "pgcolumnar.enable_custom_scan=off")
 
@@ -88,6 +95,7 @@ def bigcap(pgc_cluster):
                        (SELECT string_agg(md5((g * 300 + s)::text), '') FROM generate_series(1, 256) s)
                   FROM generate_series(1, 20000) g""")
             c.execute("CREATE INDEX bigcap_id ON bigcap (id)")
+            c.execute(f"CREATE INDEX bigcap_k ON bigcap ({KEXPR})")
             c.execute("ANALYZE bigcap")
             yield c
     finally:
@@ -112,8 +120,6 @@ def test_a_group_above_the_cap_is_read_once_for_what_fits(bigcap, expect):
     # both sides a measurement before any comparison (#418): a failed EXPLAIN reads as 0
     expect.at_least(b1, 101, "premise: fetching one row touched a measurable number of buffers")
     expect.at_least(b10, 101, "premise: fetching ten rows touched a measurable number of buffers")
-    # the payload alone exceeds the cap, so it re-decodes per fetch: #359's design, not #433
-    expect.at_least(b10, b1 + 1, "premise: the wide column is the one over the cap, so this arm is #359's")
 
     narrow = "SELECT sum(tag) FROM bigcap WHERE id BETWEEN 1 AND {}"
     expect.num(_index_scan(c, narrow.format(10)), 1, "premise: the narrow projection is fetched through an index scan")
@@ -128,6 +134,125 @@ def test_a_group_above_the_cap_is_read_once_for_what_fits(bigcap, expect):
     print(f"-- three medium columns from an oversized group: 1 row = {m1}, 10 rows = {m10}")
     expect.at_least(m1, 1, "premise: the medium projection touched a measurable number of buffers")
     expect.text(_ratio(m10, m1, 3), "within", "columns that fit are cached even when their group does not (#433)")
+
+
+def test_a_wide_column_is_held_while_fetches_stay_in_its_group(bigcap, expect):
+    c = bigcap
+    payload = "SELECT sum(length(payload)) FROM bigcap WHERE id BETWEEN 1 AND {}"
+    b1, b10 = _bufs(c, payload.format(1)), _bufs(c, payload.format(10))
+    print(f"-- buffers: 1 row = {b1}, 10 rows = {b10}")
+    # the payload alone decodes past the cap; before #2179 every fetch decoded it again (~10x)
+    expect.text(_ratio(b10, b1, 3), "within",
+                "a column wider than the cap is decoded once while fetches stay in its group (#2179)")
+
+
+def test_a_group_left_and_revisited(bigcap, expect):
+    c = bigcap
+    expect.num(_index_scan(c, INTERLEAVED), 1, "premise: the interleaved fetch is an index scan on the second key")
+    with _Sets(c, FORCE_INDEX):
+        order = _one(c, f"SELECT string_agg(id::text, ' ') FROM (SELECT id FROM bigcap WHERE {KEXPR} BETWEEN 10 AND 200) s")
+    expect.text(order, " ".join(str(i) for i in [*range(1, 11), 10001, *range(11, 21)]),
+                "premise: the interleaved fetch leaves the first group for one row and comes back")
+    b1 = _bufs(c, "SELECT sum(length(payload)) FROM bigcap WHERE id BETWEEN 1 AND 1")
+    bi = _bufs(c, INTERLEAVED)
+    print(f"-- interleaved fetch buffers: {bi}, one row {b1}")
+    # three visits decode the payload three times; per fetch was 21, no re-hold on return 12
+    expect.text(_ratio(bi, b1, 5), "within",
+                "a group left and then revisited decodes its wide column once per visit (#2179)")
+
+
+def _held_past_cap(c, sql):
+    """-> how many fetch-cache columns are over the cap once `sql` is done, read in the
+    same transaction, where the cache lives."""
+    with c.transaction():
+        with _Sets(c, FORCE_INDEX):
+            c.execute(sql).fetchall()
+            return _one(c, "SELECT count(*) FROM pg_backend_memory_contexts "
+                           f"WHERE name = 'columnar fetch column' AND total_bytes > {CAP}")
+
+
+def test_only_one_group_holds_a_column_past_the_cap(bigcap, expect):
+    c = bigcap
+    # ends on the return to the first group: its payload, nothing of the second
+    expect.num(_held_past_cap(c, INTERLEAVED), 1,
+               "only the group being fetched holds a column wider than the cap (#2179)")
+
+
+
+def test_an_update_of_every_row_over_wide_groups(bigcap, expect):
+    c = bigcap
+    wide = "(SELECT string_agg(md5((g * 10000 + s)::text), '') FROM generate_series(1, 8192) s)"
+    c.execute("DROP TABLE IF EXISTS bigupd, bigupd_h")
+    c.execute("CREATE TABLE bigupd (id int, v text) USING pgcolumnar")
+    c.execute("SELECT pgcolumnar.set_options('bigupd', compression => 'none')")
+    c.execute("CREATE TABLE bigupd_h (id int, v text)")
+    c.execute(f"INSERT INTO bigupd_h SELECT g, {wide} FROM generate_series(1, 340) g")
+    # one INSERT per group: a statement's rows flush when it ends
+    for lo, hi in ((0, 140), (140, 280), (280, 340)):
+        c.execute(f"INSERT INTO bigupd SELECT * FROM bigupd_h WHERE id > {lo} AND id <= {hi}")
+
+    expect.text(_one(c, f"SELECT count(*) || ',' || count(*) FILTER (WHERE row_count * 262144 > {CAP}) "
+                        "FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('bigupd')"),
+                "3,2", "premise: the UPDATE fixture is three groups, two of them wider than the cap")
+    expect.text(_one(c, "SELECT (SELECT count(*) FROM bigupd WHERE length(v) = 262144) || ',' || "
+                        "(SELECT count(*) FROM bigupd_h WHERE length(v) = 262144)"),
+                "340,340", "premise: every value of the UPDATE fixture is 256 KB, in both tables")
+    # _ratio refuses a zero side, so a failed read of the pages cannot pass the arm
+    pages = _one(c, "SELECT pg_relation_size('bigupd') / 8192")
+
+    # the ModifyTable node's Buffers line comes first and is inclusive
+    ubufs = 0
+    c.execute("SET statement_timeout = '300s'")
+    try:
+        lines = [r[0] for r in c.execute("EXPLAIN (ANALYZE, BUFFERS, COSTS OFF, TIMING OFF, FORMAT TEXT) "
+                                         "UPDATE bigupd SET id = id + 1000")]
+    except psycopg.Error as exc:
+        lines = [query_error(exc.diag.message_primary)]
+    finally:
+        c.execute("RESET statement_timeout")
+    first = next((ln for ln in lines if "Buffers:" in ln), "")
+    for tok in first.split():
+        if tok.startswith(("shared", "read", "hit")):
+            digits = "".join(ch for ch in tok if ch.isdigit())
+            if digits:
+                ubufs += int(digits)
+    c.execute("UPDATE bigupd_h SET id = id + 1000")
+    print(f"-- UPDATE of every row: {ubufs} buffers, {pages} pages")
+    # 2.13x measured; before #2179 116.6x, every row reading its group again
+    expect.text(_ratio(ubufs, pages if isinstance(pages, int) else 0, 4), "within",
+                "an UPDATE of every row reads each group wider than the cap a bounded number of times (#2179)")
+
+    digest = "SELECT md5(string_agg(id || ':' || md5(v), ',' ORDER BY id)) FROM {}"
+    expect.hash(_one(c, digest.format("bigupd")), _one(c, digest.format("bigupd_h")),
+                "an UPDATE across groups wider than the cap leaves heap's rows, by hash (#2179)")
+    expect.text(_one(c, "SELECT count(*) || ',' || count(DISTINCT id) || ',' || min(id) || ',' || max(id) FROM bigupd"),
+                "340,340,1001,1340", "an UPDATE across groups wider than the cap leaves each row once, updated (#2179)")
+
+
+def test_a_fetch_into_a_new_group_drops_every_column_held_past_the_cap(bigcap, expect):
+    c = bigcap
+    # two columns that each decode past the cap, from the UPDATE fixture's 256 KB values;
+    # ids renumbered from 1001 as the shell's are after its UPDATE
+    src = "(SELECT (row_number() OVER (ORDER BY id) + 1000)::int AS id, v FROM bigupd_h) s"
+    c.execute("DROP TABLE IF EXISTS twowide")
+    c.execute("CREATE TABLE twowide (id int, v text, w text) USING pgcolumnar")
+    c.execute("SELECT pgcolumnar.set_options('twowide', compression => 'none')")
+    c.execute(f"INSERT INTO twowide SELECT id, v, v FROM {src} WHERE id <= 1140")
+    c.execute(f"INSERT INTO twowide SELECT id, v, v FROM {src} WHERE id > 1140 AND id <= 1280")
+    c.execute("CREATE INDEX twowide_id ON twowide (id)")
+    c.execute("ANALYZE twowide")
+    twowide = "SELECT sum(length(v) + length(w)) FROM twowide WHERE id IN (1001, 1002, 1141)"
+    expect.text(_one(c, f"SELECT count(*) || ',' || count(*) FILTER (WHERE row_count * 262144 > {CAP}) "
+                        "FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('twowide')"),
+                "2,2", "premise: the two-column fixture is two groups whose two columns each decode past the cap")
+    expect.num(_index_scan(c, twowide), 1, "premise: the two-column fetch is an index scan")
+    with _Sets(c, FORCE_INDEX):
+        total = _one(c, twowide)
+    expect.num(total, 3 * 2 * 262144, "premise: the two-column fetch reads three full rows")
+    # ends on the first fetch into the second group, a miss: its two columns, none of the first's.
+    # No release on a miss holds 4; dropping only the first column found holds 3.
+    expect.num(_held_past_cap(c, twowide), 2,
+               "a fetch into a new group drops every column the last group held past the cap (#2179)")
 
 
 def test_caching_changes_no_row(bigcap, expect):
