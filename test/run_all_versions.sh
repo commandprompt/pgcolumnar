@@ -354,6 +354,7 @@ SUITES=(
 	unique_conc
 	unlogged
 	update_conc
+	vacuum_full
 	vacuum_lock_privilege
 	vacuum_retire_snapshot
 	vacuum_retire_visibility

@@ -429,7 +429,8 @@ behaviour, the source of that number is named.
 - [381. test_set_tablespace.py: SET TABLESPACE moves a columnar table](#381-test_set_tablespacepy-set-tablespace-moves-a-columnar-table)
 - [382. test_bitmap_scan.py: bitmap heap scans on a columnar table](#382-test_bitmap_scanpy-bitmap-heap-scans-on-a-columnar-table)
 - [383. test_create_with_options.py: storage options in CREATE TABLE ... WITH and ALTER TABLE ... SET, and a partitioned parent's defaults](#383-test_create_with_optionspy-storage-options-in-create-table--with-and-alter-table--set-and-a-partitioned-parents-defaults)
-- [384. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#384-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
+- [384. test_vacuum_full.py: VACUUM FULL and CLUSTER rewrite a columnar table](#384-test_vacuum_fullpy-vacuum-full-and-cluster-rewrite-a-columnar-table)
+- [385. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#385-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
 
 ## 1. How to read a test in here
 
@@ -7033,7 +7034,7 @@ THE `REFRESH` ARM GUARDS THE PATH THAT ALREADY WORKED. It repaired this before t
 | `test_rewrite_storage_oid` | the storage row matches the live regclass before the rewrite, the row count survives, an unrewritten table still matches itself, and the rewritten table's storage row matches the live regclass afterwards |
 | `test_a_matview_created_with_data_points_at_itself` | that the matview and the `CREATE TABLE AS` table both hold their rows, that `CREATE TABLE ... AS` points at itself (the control that narrows the fix), that a matview created `WITH DATA` points at itself, and that `REFRESH` still does |
 | `test_the_repair_gate_leaves_untouched_partitions_alone` | on a parent with two columnar partitions, that `ALTER TABLE ONLY`, `ATTACH`, `DETACH` and `DETACH CONCURRENTLY` read no block of the partition they did not name, against a control that a real read of it is visible. The gate used to open that partition with `NoLock`, an Assert on assert builds and an unlocked open on release builds; the fix skips any relation the statement holds no lock on. A session the ALTER aborted reports `None`, which the arm refuses. Also that a type rewrite through the parent still repoints both partitions' storage rows, so the skip does not skip what it must repair |
-| `test_other_rewriting_forms_keep_the_storage_row` | one case per form (#1339): `ADD COLUMN` with a volatile default, a type change to `varchar(20)`, `SET ACCESS METHOD heap` and back, `SET UNLOGGED`, `SET UNLOGGED` then `SET LOGGED`, `VACUUM FULL`, `CLUSTER USING` an index, and `TRUNCATE`. After the form and one more insert, one value per case: the server survived (no new "terminated by signal" in its log), what each statement did, the storage row names the live table, the row count (after `TRUNCATE`, only the new row), and an md5 of every id and note equal to the same md5 over the generator. A form that must rewrite must succeed, change the storage id and show what it changed (the new column, the new type, `relam` back to pgcolumnar). `SET UNLOGGED`, `VACUUM FULL` and `CLUSTER` are refused today; their cases accept the exact refusal (`0A000` and its message) or success, and nothing else. Every reading is on a fresh connection in a module fixture, so a backend that dies is read by name, not lost to `OperationalError` |
+| `test_other_rewriting_forms_keep_the_storage_row` | one case per form (#1339): `ADD COLUMN` with a volatile default, a type change to `varchar(20)`, `SET ACCESS METHOD heap` and back, `SET UNLOGGED`, `SET UNLOGGED` then `SET LOGGED`, `VACUUM FULL`, `CLUSTER USING` an index, and `TRUNCATE`. After the form and one more insert, one value per case: the server survived (no new "terminated by signal" in its log), what each statement did, the storage row names the live table, the row count (after `TRUNCATE`, only the new row), and an md5 of every id and note equal to the same md5 over the generator. A form that must rewrite must succeed, change the storage id and show what it changed (the new column, the new type, `relam` back to pgcolumnar). `SET UNLOGGED` is refused today; its cases accept the exact refusal (`0A000` and its message) or success, and nothing else. `VACUUM FULL` and `CLUSTER` were refused the same way until #2103 and are now forms that must rewrite. Every reading is on a fresh connection in a module fixture, so a backend that dies is read by name, not lost to `OperationalError` |
 | `test_select_into_a_columnar_table_keeps_the_storage_row` | that `SELECT INTO` with `default_table_access_method = pgcolumnar` succeeds, makes a pgcolumnar table, leaves its storage row on it, and holds every row and value after one more insert |
 
 ## 83. test_catalog_scan_index.py: twelve metadata scans do not read their catalog whole
@@ -8429,15 +8430,15 @@ A recluster reuses a freed range only when no transaction is older than the one 
 
 ## 156. test_native_repack.py: REPACK on a columnar table
 
-The pytest twin of `test/native_repack.sh` (ported for #1341), every check by the shell's name. PostgreSQL 19 and later only. REPACK replaces CLUSTER and VACUUM FULL in 19 and dispatches through `relation_copy_for_cluster`, which pgColumnar registers as a stub that raises. So every spelling errors, the message names REPACK, and the table keeps its rows, content, options and access method. REPACK (CONCURRENTLY) needs two fixtures: without an identity index core refuses it before the access method is reached, and with one heap succeeds while columnar is refused.
+The pytest twin of `test/native_repack.sh` (ported for #1341), every check by the shell's name. PostgreSQL 19 and later only. REPACK replaces CLUSTER and VACUUM FULL in 19 and dispatches through `relation_copy_for_cluster`. pgColumnar registered that callback as a stub that raised, and this file pinned the refusal until #2103 implemented it. It now asserts what REPACK does: it rewrites the table into new storage, drops the deleted rows (counted at fixture time, before any REPACK), keeps every live row, the options and the access method; `REPACK ... USING INDEX` stores the rows in the index's order; `REPACK (VERBOSE)`, `CLUSTER` and `VACUUM FULL` rewrite too. REPACK (CONCURRENTLY) needs two fixtures: without an identity index core refuses it before the access method is reached, and with one heap succeeds while columnar is refused, by core's heap-only check.
 
-The alternative must reclaim, not only return. With `vacuum()` returning before it rewrote anything, every arm stayed green, so the deleted rows are counted at fixture time and again after it. The twin runs on a private cluster at `wal_level=logical`, which the concurrent form needs. Below 19 it declines with `UNSUPPORTED_MAJOR`, listed in `expected_unrunnable.txt`.
+The twin runs on a private cluster at `wal_level=logical`, which the concurrent form needs. Below 19 it declines with `UNSUPPORTED_MAJOR`, listed in `expected_unrunnable.txt`. On main's source before #2103, five checks are red on 19 in the shell (the REPACK, USING INDEX, VERBOSE and CLUSTER/VACUUM FULL arms), and this file stops at the first.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_repack_on_a_columnar_table` | every REPACK spelling is refused naming REPACK, the concurrent form is refused for a stated reason, the table is unharmed, and `pgcolumnar.vacuum()` reclaims the deleted rows |
+| `test_repack_on_a_columnar_table` | REPACK rewrites the table into new storage with every live row and no deleted one, keeps its options and access method, `USING INDEX` stores the index's order, the other spellings rewrite too, and the concurrent form is refused for a stated reason with the table undamaged |
 
 ## 157. test_native_join_vector_agg.py: the vectorized aggregate over a unique-key inner join
 
@@ -16563,7 +16564,59 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, 
 | `test_the_server_major_is_known` | premise: the server major reads as a number, so the PG 17 floor can be applied |
 | `test_a_pgcolumnar_parents_defaults[<key>]` | PG 17 on: a pgcolumnar parent created `WITH (...)` records the defaults; `PARTITION OF` copies them, and 5000 rows then make 5 uncompressed row groups; a partition's own WITH wins; `ATTACH PARTITION` fills only what the table left unset; every partition `partition_create_ahead` makes gets them; a heap partition gets none; set_options, `ALTER TABLE ... SET`/`RESET` and reset_options work on the parent and do not reach existing partitions; a rename on the parent follows into its `ttl_column`, a drop clears the retention; a sub-partitioned parent gets them and passes them on; DROP removes every row of the tree |
 
-## 384. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt
+## 384. test_vacuum_full.py: VACUUM FULL and CLUSTER rewrite a columnar table
+
+The twin of `test/vacuum_full.sh`, with the same 41 check names (#2103). `relation_copy_for_cluster` raised `columnar: CLUSTER and VACUUM FULL are not supported yet`, so `vacuumdb --full` and `clusterdb` stopped at the first columnar table. It now copies the live rows into the transient core builds, as `pgcolumnar.vacuum` rewrites them: in the index's order for CLUSTER (a sort on the btree's key, an index scan for GiST), projections recorded under the new storage id and rebuilt, the storage row pointed at the table, the rewrite xid stamped into the new metapage. Core swaps the files and rebuilds the indexes, and the old storage's catalog rows go when it drops the transient. A snapshot older than the rewrite gets 40001, where heap keeps the old row versions; the heap control shows what heap does. A private cluster, for the immediate stop. REPACK, on 19, is `test_native_repack.py`.
+
+Removal proof, in both harnesses with the same red sets: on main's source 27 checks are red on PG 17, 18 and 19. On PG 18, each mutant a `make clean` build with its own `.so` md5: CLUSTER ignoring the index, 7 red (order, pruning, the descending index, a bare CLUSTER, clusterdb, the own-transaction order, the immediate stop); the projections not recorded under the new storage id, 3 red (the projection reads nothing); every stored row version reported live and none removable, 2 red (both VERBOSE counts); the storage row left on the transient, 1 red, and 2 in `test_rewrite_storage_oid.py`; no rewrite xid in the new metapage, 2 red (the older snapshot reads 0 rows instead of 40001); no `refuse_rewrite_past_snapshot`, 1 red; core's freeze cutoffs returned, 1 red (`relfrozenxid` 762). A flush of the transaction's own buffers before the copy was dropped from the fix: with it removed both harnesses stayed green, because every statement writes its buffers out when it ends.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_the_table_spans_row_groups_with_dead_versions` | premise: 12000 rows at `stripe_row_limit` 1000 with a dropped column, every third deleted and every fifth of the rest updated: 14 row groups, 5600 dead versions, 8000 live rows |
+| `test_premise_the_vacuum_full_heap_copy` | premise: the heap copy with the same history has the same md5 |
+| `test_vacuum_full_keeps_the_rows` | `VACUUM (FULL, VERBOSE)` succeeds and the table reads the heap copy's md5 |
+| `test_vacuum_full_gives_new_storage` | the table gets a new relfilenode and a new storage id, and its storage row names the table, not the transient |
+| `test_vacuum_full_leaves_no_dead_version` | the new storage holds no dead version, 8 row groups (the table's `stripe_row_limit`) and 8000 rows |
+| `test_vacuum_full_shrinks_the_file` | `pg_relation_size` is smaller after |
+| `test_vacuum_full_reports_the_counts` | the VERBOSE line reports 5600 removable and 8000 nonremovable, and `reltuples` is 8000 |
+| `test_vacuum_full_drops_the_old_catalog_rows` | the old storage id has no `row_group`, `delete_vector` or `storage` row after the commit |
+| `test_vacuum_full_leaves_relfrozenxid_zero` | `relfrozenxid` stays 0, as after `pgcolumnar.vacuum` |
+| `test_vacuum_full_lays_out_what_pgcolumnar_vacuum_does` | the row counts per group and the md5 equal those of a copy with the same history rewritten by `pgcolumnar.vacuum` |
+| `test_premise_before_cluster` | premise: before CLUSTER the rows are not in `x` order and a range query on `x` reads every row group |
+| `test_cluster_keeps_the_rows` | `CLUSTER ... USING` a btree index succeeds, rewrites, and keeps the heap copy's md5 |
+| `test_cluster_stores_index_order` | no row is stored after a row with a higher key, in ctid order |
+| `test_cluster_lets_the_zone_maps_prune` | the same range query reads at most 2 of the 8 row groups (EXPLAIN ANALYZE) |
+| `test_cluster_marks_the_index` | `pg_index.indisclustered` is set on the index used, and only on it |
+| `test_cluster_using_a_descending_index` | `CLUSTER USING` an `x DESC` index stores the rows in descending order |
+| `test_a_bare_cluster_uses_the_marked_index` | `ALTER TABLE ... CLUSTER ON` then a bare `CLUSTER` uses the marked index |
+| `test_cluster_using_a_gist_index` | `CLUSTER USING` a GiST index (the index-scan path) succeeds and keeps every row |
+| `test_the_indexes_after_both` | every index is valid and ready, and an index scan finds the rows heap finds |
+| `test_the_unique_index_still_refuses` | the UNIQUE index refuses a duplicate key with 23505 and takes a new one |
+| `test_premise_the_projection` | premise: the projection reads the table's 15000 live rows and has a storage id of its own |
+| `test_a_projection_after_vacuum_full` | the projection reads the same rows, by md5, after VACUUM FULL |
+| `test_vacuum_full_drops_the_old_projection_rows` | the old base and projection storage ids hold no `row_group` or `projection` row after the commit |
+| `test_a_projection_after_cluster` | the projection reads the same rows after CLUSTER |
+| `test_the_projection_takes_new_rows` | the projection takes rows written after the rewrite |
+| `test_vacuumdb_full` | `vacuumdb --full` exits 0 on a database with two columnar and two heap tables and gives all four a new relfilenode |
+| `test_clusterdb` | `clusterdb` exits 0 on that database and rewrites the columnar table clustered on an index, in its order |
+| `test_vacuum_full_in_a_transaction_block` | control: VACUUM FULL in a transaction block is refused with 25001 and changes nothing |
+| `test_cluster_rolls_back` | CLUSTER of one table runs in a transaction block; ROLLBACK restores the storage id, row groups, dead versions, storage rows and md5 |
+| `test_a_vacuum_full_failing_after_the_swap` | a VACUUM FULL whose index rebuild raises (an expression index on a function that fails on a setting) is P0001 and leaves the table as it was |
+| `test_a_cluster_failing_in_its_sort` | a CLUSTER on such an expression index fails in the copy's sort with P0001 and leaves the table as it was |
+| `test_cluster_keeps_its_own_transactions_rows` | CLUSTER (VERBOSE) after a DELETE and an INSERT in its own transaction keeps every row, orders them and reports 1080 removable and 4420 nonremovable |
+| `test_cluster_with_a_pending_deferred_trigger` | control: CLUSTER with a deferred trigger event pending is refused with 55006 by core |
+| `test_heap_control_old_snapshot` | heap control: a REPEATABLE READ snapshot taken before VACUUM FULL still reads the rows it saw |
+| `test_an_old_snapshot_after_vacuum_full` | such a snapshot on a columnar table raises 40001 `could not read table ... rewritten after this transaction's snapshot` |
+| `test_a_new_snapshot_after_vacuum_full` | a snapshot taken after the commit reads every row |
+| `test_an_old_snapshot_after_cluster` | the same refusal after CLUSTER |
+| `test_a_new_snapshot_after_cluster` | and a new snapshot reads every row |
+| `test_cluster_at_repeatable_read_after_a_concurrent_insert` | CLUSTER in a REPEATABLE READ transaction whose snapshot predates another session's insert raises 40001 (#2167) |
+| `test_premise_the_vacuum_full_restart_recovered` | premise: the restart after the immediate stop ran crash recovery |
+| `test_the_rewrite_survives_an_immediate_stop` | VACUUM FULL and CLUSTER followed at once by `pg_ctl stop -m immediate` read the same rows, in order and through the index, after the restart |
+
+## 385. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt
 
 The twin of `test/parquet_level_bounds.sh`, with the same check names (#2332). The level decoder never compared a decoded definition or repetition level with the column's maximum. A definition level above it failed the `== max_def` test that marks a value present, so the entry read as NULL, or for a list column as a list of whatever the page held, and a repetition level above it read as a continuation: `read_parquet`, `import_parquet`, the foreign table and `iceberg_scan` returned wrong rows with no error, where pyarrow refuses the file. Each level run is now bounded, and a level above the maximum raises XX001 whose detail names the target column, the Parquet leaf, the page version, the level and the maximum.
 

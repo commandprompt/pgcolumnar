@@ -2817,13 +2817,7 @@ void
 PgColumnarRetargetStorageRelation(Oid relid)
 {
 	Relation	userRel;
-	Relation	rel;
-	TupleDesc	tupdesc;
-	ScanKeyData key[1];
-	SysScanDesc scan;
-	HeapTuple	tuple;
 	uint64		storageId;
-	Oid			storIdx;
 
 	if (!OidIsValid(relid) || !PgColumnarIsColumnarRelation(relid))
 		return;
@@ -2851,6 +2845,30 @@ PgColumnarRetargetStorageRelation(Oid relid)
 	table_close(userRel, NoLock);
 	if (storageId == 0)
 		return;
+
+	PgColumnarSetStorageRelation(storageId, relid);
+}
+
+/*
+ * PgColumnarSetStorageRelation
+ *		Make the storage row of storageId name relid, when it names another
+ *		relation. A no-op when there is no storage row yet.
+ *
+ *		CLUSTER and VACUUM FULL (#2103) call it directly: they write the new
+ *		storage through the transient make_new_heap builds, as ALTER COLUMN TYPE
+ *		does, but in a callback that knows both relations, and CLUSTER of every
+ *		clustered table runs each table in a transaction of its own, which the
+ *		statement-end repair of PgColumnarRetargetStorageRelation cannot reach.
+ */
+void
+PgColumnarSetStorageRelation(uint64 storageId, Oid relid)
+{
+	Relation	rel;
+	TupleDesc	tupdesc;
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Oid			storIdx;
 
 	/*
 	 * The storage row was inserted earlier in this statement. Advance the
