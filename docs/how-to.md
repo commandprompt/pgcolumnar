@@ -968,6 +968,14 @@ SELECT pgcolumnar.export_parquet('events', '/data/events.parquet');
 SELECT pgcolumnar.parallel_export_parquet('events', '/data/events_out', 4);
 ```
 
+An export is compressed with Snappy and dictionary-encodes the columns where that
+is smaller. For a smaller file, ask for zstd. A level trades write time for size.
+
+```sql
+SELECT pgcolumnar.export_parquet('events', '/data/events.parquet',
+                                 compression => 'zstd', compression_level => 9);
+```
+
 Expose a Parquet file, directory, or Hive layout as a foreign table.
 
 ```sql
@@ -980,7 +988,7 @@ CREATE FOREIGN TABLE events_parquet (id bigint, ts timestamptz, region text)
 directory, and `read_parquet` or the foreign table reads the directory back as one
 relation. Each worker takes one background worker slot, so the worker count must
 fit `max_worker_processes`. See
-[the SQL reference](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-returns-bigint)
+[the SQL reference](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-compression-text-default-snappy-compression_level-integer-default-null-dictionary-boolean-default-true-returns-bigint)
 for how many fit.
 
 **Tuning.** Project only the columns you need, because the reader reads only those
@@ -1012,7 +1020,7 @@ To read an export with pyarrow, use `pyarrow.ipc.open_stream`. The export has no
 file footer, so `pyarrow.ipc.open_file` and Feather readers refuse it.
 
 **Tuning.** Use Arrow to exchange data with an in-process analytic engine without
-a Parquet encode step. Use Parquet for durable, compressed files.
+a Parquet encode step. Use Parquet for durable files, which the export compresses.
 
 ## Use object storage
 

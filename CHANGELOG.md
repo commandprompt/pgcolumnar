@@ -18,6 +18,27 @@ true until the next version shipped.
 
 ### Added
 
+- `export_parquet` and `parallel_export_parquet` compress what they write and
+  dictionary-encode low-cardinality columns (#2116). Both take `compression`
+  (`none`, `snappy`, `gzip`, `zstd`, `lz4_raw`), `compression_level` (gzip 1 to 9,
+  zstd 1 to 22) and `dictionary`. Every column chunk was UNCOMPRESSED and PLAIN,
+  about 3.1 times pyarrow's zstd file for the issue's table. For
+  `(id int, s text, f float8)`, 1000 rows and 5 distinct `s`, the export was
+  23687 bytes. It is now 8432 by default and 3778 with zstd, against pyarrow's
+  11579 (snappy) and 6907 (zstd). The writer's Snappy is in-tree. Gzip, zstd
+  and lz4_raw use the libraries the reader already links, and a codec the build
+  lacks is refused with 0A000. A chunk is dictionary-encoded (RLE_DICTIONARY)
+  when that is smaller than PLAIN. An unknown codec or a bad level is refused with
+  22023 before a file is written. **Release note: the default output changes.**
+  Every export, and every `tier_partition` move, now writes Snappy pages with
+  dictionaries where smaller, which pyarrow, DuckDB and this reader read on every
+  build. Pass `compression => 'none', dictionary => false` for the old layout.
+  The SQL signatures change in the 1.0-alpha5 script and the 1.0-alpha4 upgrade.
+  `export_parquet` is now one function whose `server` defaults to `''`, so a
+  positional third argument still names a server and a null server is still
+  refused. docs/sql-reference.md. `test/parquet_export_codecs.sh` and
+  `test_parquet_export_codecs.py`.
+
 - Unlogged columnar tables (#2105). `CREATE UNLOGGED TABLE ... USING pgcolumnar`,
   `ALTER TABLE ... SET UNLOGGED` and `SET LOGGED`, and `SET ACCESS METHOD
   pgcolumnar` on an unlogged heap table raised `unlogged columnar tables are not

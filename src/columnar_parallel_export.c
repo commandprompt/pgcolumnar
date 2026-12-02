@@ -112,6 +112,7 @@ typedef struct PexportHeader
 	char		dirpath[MAXPGPATH];		/* output directory */
 	char		snapname[64];	/* ExportSnapshot() name workers ImportSnapshot() */
 	uint32		run_lock_key;	/* names this export's run locks (#2245) */
+	PgColumnarParquetWriteOptions opts;	/* codec, level, dictionary (#2116) */
 } PexportHeader;
 
 /* handles + output dir for the error-cleanup callback */
@@ -904,7 +905,8 @@ pgcolumnar_parallel_export_worker(Datum main_arg)
 				}
 				idx++;
 			}
-			rows = PgColumnarWriteParquetFile(rel, snap, me->filepath, gnos, k);
+			rows = PgColumnarWriteParquetFile(rel, snap, me->filepath, gnos, k,
+											  &hdr->opts);
 			table_close(rel, AccessShareLock);
 		}
 		else
@@ -922,7 +924,7 @@ pgcolumnar_parallel_export_worker(Datum main_arg)
 				char		fp[MAXPGPATH];
 
 				snprintf(fp, sizeof(fp), "%s/part-%04d.parquet", hdr->dirpath, i);
-				rows += PgColumnarWriteParquetFile(part, snap, fp, NULL, 0);
+				rows += PgColumnarWriteParquetFile(part, snap, fp, NULL, 0, &hdr->opts);
 				table_close(part, AccessShareLock);
 				MemoryContextSwitchTo(old);
 				MemoryContextDelete(pctx);
@@ -967,7 +969,12 @@ pgcolumnar_parallel_export_worker(Datum main_arg)
 /*
  * pgcolumnar_parallel_export_parquet
  *		SQL: pgcolumnar.parallel_export_parquet(target regclass, path text,
- *											    workers int DEFAULT NULL) -> bigint.
+ *											    workers int DEFAULT NULL,
+ *											    compression text DEFAULT 'snappy',
+ *											    compression_level int DEFAULT NULL,
+ *											    dictionary bool DEFAULT true) -> bigint.
+ *		The options are export_parquet's (#2116); each worker writes its parts
+ *		with them.
  */
 PG_FUNCTION_INFO_V1(pgcolumnar_parallel_export_parquet);
 Datum
@@ -1006,6 +1013,7 @@ pgcolumnar_parallel_export_parquet(PG_FUNCTION_ARGS)
 	int64		total = 0;
 	int			failed = -1;
 	char		pathProbe[MAXPGPATH];
+	PgColumnarParquetWriteOptions opts;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		ereport(ERROR,
@@ -1014,6 +1022,9 @@ pgcolumnar_parallel_export_parquet(PG_FUNCTION_ARGS)
 	relid = PG_GETARG_OID(0);
 	dir = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	PgColumnarRefuseS3AliasWrite("parallel_export_parquet", dir);
+
+	/* the codec and the level, refused before any worker starts (#2116) */
+	PgColumnarParquetOptionsFromArgs(fcinfo, 3, &opts);
 
 	/*
 	 * Every key below is built as "<dir>/...", and every listing of the prefix
@@ -1248,6 +1259,7 @@ pgcolumnar_parallel_export_parquet(PG_FUNCTION_ARGS)
 	hdr->single_table = single_table;
 	strlcpy(hdr->dirpath, dir, sizeof(hdr->dirpath));
 	strlcpy(hdr->snapname, snapname, sizeof(hdr->snapname));
+	hdr->opts = opts;
 	hdr->run_lock_key = (uint32) dsmh;	/* unique among live segments */
 
 	/* even-ish contiguous [startIdx, endIdx) task ranges */

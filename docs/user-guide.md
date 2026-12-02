@@ -109,7 +109,7 @@ with many cores this loads several times faster than one `COPY`. See
 ### Parallel Parquet export
 
 To write a large columnar table out fast, use
-[`pgcolumnar.parallel_export_parquet`](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-returns-bigint).
+[`pgcolumnar.parallel_export_parquet`](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-compression-text-default-snappy-compression_level-integer-default-null-dictionary-boolean-default-true-returns-bigint).
 It fans the export across several read-only background workers, each writing one
 file into a directory, and returns the row count. Read the directory back with
 `pgcolumnar.read_parquet`.

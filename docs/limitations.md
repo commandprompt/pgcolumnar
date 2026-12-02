@@ -1614,6 +1614,11 @@ need the same libraries as the native codecs. A page whose codec the build did
 not include fails with an explicit decode error. LZO, BROTLI, and the deprecated
 Hadoop-framed LZ4 (codec 5, as distinct from LZ4_RAW) are not read.
 
+`export_parquet` and `parallel_export_parquet` write the same five codecs
+(#2116). Snappy, the default, is part of every build. GZIP, ZSTD and LZ4_RAW need
+the same libraries as the reader. A request for one that the build lacks is
+refused with SQLSTATE 0A000. It is not written in another codec.
+
 ## Reading external Parquet
 
 The read-in-place surface (`read_parquet`, `parquet_schema`, and the

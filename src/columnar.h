@@ -907,19 +907,50 @@ extern void PgColumnarReadRestrictToGroups(PgColumnarReadState *readState,
 										 const uint64 *groupNumbers,
 										 int ngroups);
 
+/*
+ * How the Parquet writer encodes its pages (#2116): the column-chunk codec (a
+ * parquet.thrift CompressionCodec), the codec's level or 0 for its default, and
+ * whether a column chunk may be dictionary-encoded.
+ */
+typedef struct PgColumnarParquetWriteOptions
+{
+	int			codec;
+	int			level;
+	bool		dictionary;
+} PgColumnarParquetWriteOptions;
+
+/* the defaults: snappy, which every build writes and reads, with dictionaries */
+extern void PgColumnarParquetWriteOptionsInit(PgColumnarParquetWriteOptions *opts);
+/*
+ * Fill opts from the SQL arguments, refusing an unknown codec, a level out of
+ * range and a level for a codec that has none (22023), and a codec this build
+ * does not carry (0A000). levelIsNull means the codec's default level.
+ */
+extern void PgColumnarParquetParseWriteOptions(const char *codec, bool levelIsNull,
+											   int32 level, bool dictionary,
+											   PgColumnarParquetWriteOptions *opts);
+/*
+ * The same, from a call's (compression, compression_level, dictionary)
+ * arguments at argument `first` onward; the defaults when the call has none.
+ */
+extern void PgColumnarParquetOptionsFromArgs(FunctionCallInfo fcinfo, int first,
+											 PgColumnarParquetWriteOptions *opts);
+
 /* Parquet export helpers, shared by the serial and parallel exporters
- * (src/pgcolumnar_parquet.c). */
+ * (src/pgcolumnar_parquet.c). A NULL opts writes with the defaults. */
 extern int64 PgColumnarWriteParquetFile(Relation rel, Snapshot snapshot,
 									  const char *filepath,
 									  const uint64 *restrictGroups,
-									  int nRestrictGroups);
+									  int nRestrictGroups,
+									  const PgColumnarParquetWriteOptions *opts);
 struct PgColumnarObjStoreConfig;
 /* The same, writing a remote path with cfg (#1795); NULL is the environment. */
 extern int64 PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot,
 											const char *filepath,
 											const uint64 *restrictGroups,
 											int nRestrictGroups,
-											const struct PgColumnarObjStoreConfig *cfg);
+											const struct PgColumnarObjStoreConfig *cfg,
+											const PgColumnarParquetWriteOptions *opts);
 /*
  * The object-store configuration a pgcolumnar_parquet server gives the current
  * user (#393 M4, #1795): endpoint and region from the server, the credential
