@@ -2987,4 +2987,8 @@ guard_tests 931
 # bound, the dense table's 0 heap fetches, TRUNCATE false, the shrink, the high bit, the shrunk table's 0 heap
 # fetches, and three answers after writes). By collection over the cluster files (the complement of NO_CLUSTER, as
 # ci.yml derives it).
-cluster_tests 7135
+# cluster_tests 7135 -> 7137 for #2313's review round: a premise that the server runs at wal_level replica or above,
+# and that no backend is terminated by a signal during the shrinking VACUUM (the truncation, taken under
+# PROC_IN_VACUUM, aborted every cassert build). By collection over the cluster files (the complement of NO_CLUSTER,
+# as ci.yml derives it).
+cluster_tests 7137

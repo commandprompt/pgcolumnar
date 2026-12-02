@@ -16149,7 +16149,7 @@ A private cluster, because two tests crash it. Removal proof, in both harnesses 
 
 ## 376. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows
 
-The twin of `test/vacuum_vm_size.sh`, with the same 22 check names (#2313). The fork holds two bits per synthetic block (row number / 291), so before #2313 it reached the highest block an all-visible row group covers: 1300 rows past a gap of row numbers gave a 529 MB fork. Lazy VACUUM now sets bits only below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) VM pages, and truncates a longer fork unless `VACUUM (TRUNCATE false)` says not to.
+The twin of `test/vacuum_vm_size.sh`, with the same 24 check names (#2313). The fork holds two bits per synthetic block (row number / 291), so before #2313 it reached the highest block an all-visible row group covers: 1300 rows past a gap of row numbers gave a 529 MB fork. Lazy VACUUM now sets bits only below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) VM pages, and truncates a longer fork unless `VACUUM (TRUNCATE false)` says not to.
 
 A missing bit is safe and a wrong bit is not, so the fixture reads four things on a private database: the fork's size on the issue's table, index-only answers against a sequential scan by md5, 0 heap fetches on dense blocks, and a fork already past the bound (grown by `pgcolumnar.vm_selftest` at block 100,000,000) shrinking while it keeps its low bits. The gap is made by #2299's test hook `pgcolumnar.reserve_row_numbers_test`, which moves the next row number to block 2,200,000,000: since #2299 a writer gives back what it did not use, so ordinary writes no longer leave a gap on demand. Each VACUUM a reading depends on is retried until the measured blocks are all-visible (#1875).
 
@@ -16173,6 +16173,8 @@ Removal proof, in both harnesses on PG 17 and 18: on main the fork-size, past-th
 | `test_a_vacuum_of_sv_set_its_blocks_all_visible` | VACUUM set the shrink table's measured blocks within the retry budget (red under M2) |
 | `test_a_bit_set_at_block_100000000_grew_svs_vm_fork` | premise: `vm_selftest` at block 100,000,000 returns true and the fork is 3061 pages |
 | `test_vacuum_truncate_false_leaves_the_oversized_fork_alone` | `VACUUM (TRUNCATE false)` leaves the 3061 pages |
+| `test_premise_the_server_runs_at_wal_level_replica` | premise: `wal_level` is replica or logical, so the shrink's AccessExclusiveLock is WAL-logged for standbys and assigns an xid |
+| `test_no_backend_terminated_during_the_shrinking_vacuum` | no backend is terminated by a signal during the shrinking VACUUM, and the server still answers. With the truncation taken under PROC_IN_VACUUM (before #2313's review round), an `--enable-cassert` build aborted on `pgcolumnar_leave_lazy_vacuum`'s assert here; a release build has no assert, so this reads the server log |
 | `test_vacuum_shrinks_the_oversized_fork_to_one_page` | `VACUUM` truncates the fork to 8192 bytes |
 | `test_the_shrunk_fork_no_longer_reports_block_100000000_all_visible` | `vm_is_visible` at block 100,000,000 reads `f` |
 | `test_the_shrunk_tables_reads_use_an_index_only_scan` | premise: the shrunk table's ids query runs as an Index Only Scan |

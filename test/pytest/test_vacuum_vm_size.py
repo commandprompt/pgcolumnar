@@ -126,6 +126,15 @@ def _vacuum_until_visible(dsn, rel, *blocks):
             f"all-visible; xmin holders in this database: {holders})")
 
 
+def _crashes(cluster):
+    """-> how many backends the server log says died, or a failed reading when the log
+    can't be read: a blind count must not read as "no crashes"."""
+    try:
+        return (cluster.datadir / "server.log").read_text(errors="replace").count("terminated by signal")
+    except OSError as exc:
+        return query_error(f"crash count unreadable: {exc}")
+
+
 @pytest.fixture(scope="module")
 def vm(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -172,7 +181,16 @@ def vm(pgc_cluster):
         r["sv grown"] = f"{grew} {vm_bytes('sv')}"
         _run(dsn, "VACUUM (TRUNCATE false) sv")
         r["sv kept"] = vm_bytes("sv")
+        # The shrink's AccessExclusiveLock is WAL-logged at wal_level >= replica and
+        # assigns an xid; taken under PROC_IN_VACUUM it aborted every cassert build
+        # (jdatcmd's review of #2316). The crash count is what a cassert leg reads.
+        r["wal_level"] = _value(dsn, "SELECT current_setting('wal_level') IN ('replica', 'logical')")
+        before = _crashes(pgc_cluster)
         _run(dsn, "VACUUM sv")
+        after = _crashes(pgc_cluster)
+        alive = _value(dsn, "SELECT 1")
+        r["sv crashes"] = (f"{after - before}|{alive}" if isinstance(before, int) and isinstance(after, int)
+                           else after if not isinstance(after, int) else before)
         r["sv shrunk"] = vm_bytes("sv")
         r["sv high bit"] = vis("sv", 100000000)
         r["sv plan"] = _plan(dsn, "sv", 1, 40000)
@@ -264,6 +282,15 @@ def test_a_bit_set_at_block_100000000_grew_svs_vm_fork(vm, expect):
 
 def test_vacuum_truncate_false_leaves_the_oversized_fork_alone(vm, expect):
     expect.num(vm["sv kept"], 3061 * PAGE, "VACUUM (TRUNCATE false) leaves the oversized fork alone")
+
+
+def test_premise_the_server_runs_at_wal_level_replica(vm, expect):
+    expect.text(vm["wal_level"], "t",
+                "premise: the server runs at wal_level replica or above, so the shrink's lock is WAL-logged")
+
+
+def test_no_backend_terminated_during_the_shrinking_vacuum(vm, expect):
+    expect.text(vm["sv crashes"], "0|1", "no backend was terminated by a signal during the shrinking VACUUM")
 
 
 def test_vacuum_shrinks_the_oversized_fork_to_one_page(vm, expect):

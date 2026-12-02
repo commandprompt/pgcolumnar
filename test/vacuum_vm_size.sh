@@ -185,7 +185,22 @@ check "premise: a bit set at block 100000000 grew sv's VM fork to 3061 pages" \
 psql_run "VACUUM (TRUNCATE false) sv;"
 check_num "VACUUM (TRUNCATE false) leaves the oversized fork alone" "$(vm_bytes sv)" "$(( 3061 * 8192 ))"
 
+# The shrinking VACUUM takes AccessExclusiveLock, which at wal_level >= replica is
+# WAL-logged for standbys and assigns an xid. Taken while the backend still
+# carried PROC_IN_VACUUM, that tripped pgcolumnar_leave_lazy_vacuum's assert and
+# aborted the server on every --enable-cassert build (jdatcmd's review of #2316).
+# A release build has no assert, so the crash count is what a cassert CI leg
+# reads; the premise pins the wal_level that makes the lock logged.
+crashes() {
+	# grep -c prints 0 itself when nothing matches, and then exits 1
+	pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null || true
+}
+check "premise: the server runs at wal_level replica or above, so the shrink's lock is WAL-logged" \
+	"$(q "SELECT current_setting('wal_level') IN ('replica', 'logical');")" "t"
+crashes_before_shrink="$(crashes)"
 psql_run "VACUUM sv;"
+check "no backend was terminated by a signal during the shrinking VACUUM" \
+	"$(( $(crashes) - crashes_before_shrink ))|$(q "SELECT 1;")" "0|1"
 check_num "VACUUM shrinks the oversized fork to one page" "$(vm_bytes sv)" "8192"
 check "the shrunk fork no longer reports block 100000000 all-visible" "$(vis sv 100000000)" "f"
 check "premise: the shrunk table's reads use an Index Only Scan" \

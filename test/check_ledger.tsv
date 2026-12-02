@@ -11548,11 +11548,13 @@ vacuum_vm_size	vacuum_vm_size	after a delete and an insert, the dense table's in
 vacuum_vm_size	vacuum_vm_size	after a delete and an insert, the gapped table's index-only scan returns what a sequential scan returns	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: a writer no longer clears the all-visible bit (#2313 M6)
 vacuum_vm_size	vacuum_vm_size	after a delete and an insert, the shrunk table's index-only scan returns what a sequential scan returns	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: a writer no longer clears the all-visible bit (#2313 M6)
 vacuum_vm_size	vacuum_vm_size	an index-only scan of the gapped table returns what a sequential scan returns	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	no backend was terminated by a signal during the shrinking VACUUM	15;16;17;18;19	2026-12-02	the VM truncation taking AccessExclusiveLock (WAL-logged, xid assigned) while still PROC_IN_VACUUM (99a1d99d on an --enable-cassert build)
 vacuum_vm_size	vacuum_vm_size	premise: a bit set at block 100000000 grew sv's VM fork to 3061 pages	15;16;17;18;19	never	-
 vacuum_vm_size	vacuum_vm_size	premise: the dense table's reads use an Index Only Scan	15;16;17;18;19	never	-
 vacuum_vm_size	vacuum_vm_size	premise: the gapped table holds 3000 rows	15;16;17;18;19	never	-
 vacuum_vm_size	vacuum_vm_size	premise: the gapped table's highest row lies past synthetic block 1000000000	15;16;17;18;19	never	-
 vacuum_vm_size	vacuum_vm_size	premise: the gapped table's reads use an Index Only Scan	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: the server runs at wal_level replica or above, so the shrink's lock is WAL-logged	15;16;17;18;19	never	-
 vacuum_vm_size	vacuum_vm_size	premise: the shrunk table's reads use an Index Only Scan	15;16;17;18;19	never	-
 vacuum_vm_size	vacuum_vm_size	premise: the writes after VACUUM changed the three tables	15;16;17;18;19	never	-
 vacuum_vm_size	vacuum_vm_size	the gapped table's low blocks keep their bits: 0 heap fetches	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: the VM bound is 0 pages, so VACUUM sets no bit and truncates the fork away (#2313 M2)

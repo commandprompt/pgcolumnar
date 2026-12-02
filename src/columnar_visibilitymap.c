@@ -379,7 +379,7 @@ PgColumnarVMPageLimit(uint64 rows)
  *		only if it is free, as heap's lazy_truncate_heap does. When it is not,
  *		this VACUUM leaves the fork alone and a later one tries again.
  */
-static void
+void
 PgColumnarTruncateVMFork(Relation rel, BlockNumber limitPages)
 {
 	BlockNumber limitBlocks = (BlockNumber) Min((uint64) limitPages * COLUMNAR_VM_BLOCKS_PER_PAGE,
@@ -525,7 +525,7 @@ vm_release_group(uint64 storageId, const PgColumnarRowRange *g, bool held)
  *		alone.
  */
 uint64
-PgColumnarVMSetVisibleForRelation(Relation rel, bool truncate)
+PgColumnarVMSetVisibleForRelation(Relation rel, BlockNumber *truncateTo)
 {
 	uint64		visibleRows = 0;
 	uint64		storageId = PgColumnarStorageId(rel);
@@ -543,8 +543,15 @@ PgColumnarVMSetVisibleForRelation(Relation rel, bool truncate)
 	arr = vm_all_visible_groups(storageId, oldestXmin, &n, &totalRows);
 	limitPages = PgColumnarVMPageLimit(totalRows);
 	limit = (uint64) limitPages * COLUMNAR_VM_BLOCKS_PER_PAGE;
-	if (truncate)
-		PgColumnarTruncateVMFork(rel, limitPages);
+	/*
+	 * The truncation itself is the caller's: it takes AccessExclusiveLock,
+	 * which at wal_level >= replica is WAL-logged for standbys and assigns
+	 * this transaction an xid. That must not happen while the backend still
+	 * carries PROC_IN_VACUUM (#2263, pgcolumnar_leave_lazy_vacuum), so the
+	 * caller truncates after leaving it.
+	 */
+	if (truncateTo != NULL)
+		*truncateTo = limitPages;
 	if (n == 0)
 		return 0;
 

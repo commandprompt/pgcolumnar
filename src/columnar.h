@@ -569,7 +569,8 @@ extern uint64 PgColumnarItemPointerToRowNumber(ItemPointer tid);
 extern void PgColumnarVMClearForRow(Relation rel, uint64 rowNumber);
 extern void PgColumnarVMClearForRowRange(Relation rel, uint64 firstRowNumber,
 										 uint64 rowCount);
-extern uint64 PgColumnarVMSetVisibleForRelation(Relation rel, bool truncate);
+extern uint64 PgColumnarVMSetVisibleForRelation(Relation rel, BlockNumber *truncateTo);
+extern void PgColumnarTruncateVMFork(Relation rel, BlockNumber limitPages);
 
 /* index maintenance for callers that insert rows without an executor (#153) */
 typedef struct PgColumnarIndexInsertState
