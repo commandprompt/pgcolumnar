@@ -2242,6 +2242,8 @@ pgcolumnar_parallel_copy_coordinator(Datum main_arg)
 			 */
 			PushActiveSnapshot(GetTransactionSnapshot());
 			rel = table_open(hdr->relid, RowExclusiveLock);
+			/* a reset unlogged target moves to a fresh storage id first (#2105) */
+			(void) PgColumnarPrepareUnloggedWrite(rel);
 			PgColumnarEnsureStorageRow(rel);
 			table_close(rel, NoLock);
 			PopActiveSnapshot();

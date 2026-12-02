@@ -180,8 +180,11 @@ groups, decodes each projected column's per-vector encoded chunk into a per-grou
 context, applies the row group's row mask so deleted rows are skipped, and
 reconstructs rows. It has two entry shapes: the scalar sequential scan
 (`ColumnarReadNextRow`, one tuple at a time) and a fetch-by-row-number path
-(`ColumnarReadRowByNumber`, used by index and bitmap scans and by UPDATE to
-refill unchanged columns and by unique enforcement). Both honor column
+(`ColumnarReadRowByNumber`, used by index scans and by UPDATE to
+refill unchanged columns and by unique enforcement). A bitmap heap scan (#2108)
+settles the visibility of a whole bitmap block at once with `ColumnarRowsLive`,
+which reads each row group's delete marks once, and decodes its live rows through
+the same fetch path with `ColumnarDecodeLiveRowCols`. Both honor column
 projection, zone-map row-group and per-vector skipping, the per-chunk bloom
 filter for equality predicates, and the row mask, and both yield a column's
 missing value (from `getmissingattr`) for a row group written before an
@@ -324,6 +327,18 @@ or recluster thresholds, then runs `pgcolumnar.compact_rewrite` and
 that declares a retention, in a transaction of its own. It calls only these
 `ShareUpdateExclusiveLock` verbs, and it registers as an
 autovacuum-kind process so it yields to a stronger lock a session requests.
+
+### columnar_reloptions.c
+Storage options in `CREATE TABLE ... WITH (...)` and `ALTER TABLE ... SET/RESET
+(...)`, and a partitioned parent's defaults for its new partitions (#2115). Core
+checks storage parameters against heap's list for every table access method, so
+the utility hook takes pgcolumnar's option names out of a copy of the statement
+when the target uses pgcolumnar, lets core run what is left, and stores them
+through `pgcolumnar.set_options` (RESET clears the catalog columns). They live in
+`pgcolumnar.options` only, never in `pg_class.reloptions`. The object-access hook
+reports the relation a CREATE TABLE made. On PostgreSQL 17 and later, `CREATE
+TABLE ... PARTITION OF` and `ATTACH PARTITION` copy a pgcolumnar parent's row into
+a new pgcolumnar partition, filling only the columns it left NULL.
 
 ### columnar_unique.c
 Concurrent unique-key insert serialization (issue #5). Before a freshly inserted
@@ -609,6 +624,10 @@ clear are WAL-logged (`log_newpage_buffer`). The core index-only-scan executor
 reads these bits through `visibilitymap_get_status`, so an all-visible group is
 answered from the index tuple and any other block falls back to the
 snapshot-checked fetch. Gated by `pgcolumnar.enable_index_only_scan` (default on).
+The fork is bounded by the table's rows (#2313): VACUUM sets no bit at or above
+max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) VM pages, and truncates a longer
+fork with a WAL-logged `XLOG_SMGR_TRUNCATE` (`SMGR_TRUNCATE_VM` only) under a
+conditional AccessExclusiveLock, skipped by `VACUUM (TRUNCATE false)`.
 
 ### columnar_projection.c
 Multiple projections DDL and reader (gap 26). `add_projection` /

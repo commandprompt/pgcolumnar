@@ -1,0 +1,644 @@
+/*-------------------------------------------------------------------------
+ *
+ * columnar_reloptions.c
+ *	  Storage options in CREATE TABLE ... WITH and ALTER TABLE ... SET/RESET,
+ *	  and a partitioned parent's defaults for its new partitions (#2115).
+ *
+ * pgcolumnar's per-table options live in pgcolumnar.options and are validated
+ * by pgcolumnar.set_options. Core checks WITH (...) and ALTER TABLE ... SET
+ * (...) against heap's reloption table for EVERY table access method: on
+ * PostgreSQL 15 through 19, DefineRelation and ATExecSetRelOptions call
+ * heap_reloptions(relkind, ...) for a table and partitioned_table_reloptions()
+ * for a partitioned one, and neither asks the access method. Registering a
+ * custom reloption under RELOPT_KIND_HEAP gets past the name check and then
+ * fails in fillRelOptions ("not found in parse table"), because
+ * default_reloptions parses into heap's fixed StdRdOptions. So there is no
+ * reloption route on any supported major.
+ *
+ * Instead the utility hook takes pgcolumnar's own option names out of the
+ * statement before core sees it, when the target is a pgcolumnar relation,
+ * and stores them through set_options after the statement. Three properties
+ * follow:
+ *
+ *	 - ONE VALIDATOR. Every value reaches set_options, so a bad value gives the
+ *	   SQLSTATE set_options gives, whichever door it came in by. Only what
+ *	   set_options cannot see is checked here: that an integer option is an
+ *	   integer, that a column list parses, that no option is given twice or
+ *	   without a value.
+ *
+ *	 - ONE CATALOG. pg_class.reloptions never holds a pgcolumnar option.
+ *	   pg_dump already carries pgcolumnar.options (pg_extension_config_dump,
+ *	   #248); a WITH clause in the dump as well would make the restore insert
+ *	   each row twice and fail on options_pkey.
+ *
+ *	 - CORE UNCHANGED ELSEWHERE. A statement whose target is not a pgcolumnar
+ *	   relation is passed through untouched, so a heap table, or a partitioned
+ *	   table without the pgcolumnar access method, gets core's own refusal.
+ *
+ * A partitioned parent using pgcolumnar (PostgreSQL 17 and later) may hold an
+ * options row: its defaults. CREATE TABLE ... PARTITION OF and ALTER TABLE ...
+ * ATTACH PARTITION copy them into a new columnar partition, filling only what
+ * the partition did not set itself. partition_create_ahead creates and then
+ * attaches, so it is covered by the second. A later change to the parent does
+ * not reach partitions that already exist.
+ *
+ *-------------------------------------------------------------------------
+ */
+#include "postgres.h"
+
+#include "columnar.h"
+
+#include "access/relation.h"
+#include "catalog/namespace.h"
+#include "catalog/partition.h"
+#include "catalog/pg_class.h"
+#include "catalog/pg_type.h"
+#include "commands/defrem.h"
+#include "commands/tablecmds.h"
+#include "executor/spi.h"
+#include "lib/stringinfo.h"
+#include "miscadmin.h"
+#include "nodes/parsenodes.h"
+#include "utils/array.h"
+#include "utils/builtins.h"
+#include "utils/guc.h"
+#include "utils/lsyscache.h"
+#include "utils/rel.h"
+#include "utils/relcache.h"
+#include "utils/varlena.h"
+
+#include "columnar_reloptions.h"
+
+typedef enum PgColumnarOptKind
+{
+	PGC_OPT_INT,
+	PGC_OPT_NAME,
+	PGC_OPT_COLUMN,
+	PGC_OPT_COLUMNS,
+	PGC_OPT_INTERVAL
+} PgColumnarOptKind;
+
+/*
+ * The options, in pgcolumnar.options' column order. Each name is the
+ * set_options argument and the catalog column of the same name.
+ */
+static const struct
+{
+	const char *name;
+	PgColumnarOptKind kind;
+}			pgcolumnar_reloptions[] =
+{
+	{"chunk_group_row_limit", PGC_OPT_INT},
+	{"stripe_row_limit", PGC_OPT_INT},
+	{"compression_level", PGC_OPT_INT},
+	{"compression", PGC_OPT_NAME},
+	{"encode_effort", PGC_OPT_NAME},
+	{"sort_by", PGC_OPT_COLUMNS},
+	{"ttl_column", PGC_OPT_COLUMN},
+	{"ttl_interval", PGC_OPT_INTERVAL},
+	{"sketch_columns", PGC_OPT_COLUMNS},
+};
+
+#define PGC_NOPTS lengthof(pgcolumnar_reloptions)
+
+/* the option's index, or -1 when the DefElem is not a pgcolumnar option */
+static int
+pgcolumnar_reloption_index(DefElem *def)
+{
+	int			i;
+
+	if (def->defnamespace != NULL)
+		return -1;
+	for (i = 0; i < (int) PGC_NOPTS; i++)
+		if (strcmp(def->defname, pgcolumnar_reloptions[i].name) == 0)
+			return i;
+	return -1;
+}
+
+/*
+ * Split a WITH / SET / RESET list into pgcolumnar's options (*ours) and the
+ * rest, which is returned for core.
+ */
+static List *
+pgcolumnar_split_reloptions(List *options, List **ours)
+{
+	List	   *rest = NIL;
+	ListCell   *lc;
+
+	foreach(lc, options)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+
+		if (pgcolumnar_reloption_index(def) >= 0)
+			*ours = lappend(*ours, def);
+		else
+			rest = lappend(rest, def);
+	}
+	return rest;
+}
+
+static bool
+pgcolumnar_has_reloption(List *options)
+{
+	ListCell   *lc;
+
+	foreach(lc, options)
+		if (pgcolumnar_reloption_index(lfirst_node(DefElem, lc)) >= 0)
+			return true;
+	return false;
+}
+
+/*
+ * A pgcolumnar relation that may hold an options row: an ordinary table, a
+ * materialized view or a partitioned parent, using pgcolumnar.
+ * The same set set_options accepts.
+ */
+static bool
+pgcolumnar_options_target(Oid relid)
+{
+	Oid			am = PgColumnarAmOid();
+	char		relkind;
+
+	if (!OidIsValid(am) || !OidIsValid(relid) || get_rel_relam(relid) != am)
+		return false;
+	relkind = get_rel_relkind(relid);
+	return relkind == RELKIND_RELATION || relkind == RELKIND_MATVIEW ||
+		relkind == RELKIND_PARTITIONED_TABLE;
+}
+
+/* the list of column names an option names, by SQL identifier rules */
+static List *
+pgcolumnar_option_columns(DefElem *def, const char *value, bool single)
+{
+	List	   *names = NIL;
+
+	if (!SplitIdentifierString(pstrdup(value), ',', &names))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid list syntax in parameter \"%s\"", def->defname),
+				 errhint("Name the columns separated by commas, quoting a name in double quotes as in SQL.")));
+	if (names == NIL || (single && list_length(names) != 1))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("parameter \"%s\" must name %s", def->defname,
+						single ? "exactly one column" : "at least one column")));
+	return names;
+}
+
+/*
+ * Store the options through set_options: SELECT pgcolumnar.set_options($1,
+ * name => $n, ...), with only the options given.
+ */
+static void
+pgcolumnar_apply_reloptions(Oid relid, List *ours)
+{
+	StringInfoData sql;
+	Oid			types[PGC_NOPTS + 1];
+	Datum		values[PGC_NOPTS + 1];
+	bool		seen[PGC_NOPTS];
+	int			nargs = 1;
+	ListCell   *lc;
+
+	if (ours == NIL)
+		return;
+
+	memset(seen, 0, sizeof(seen));
+	initStringInfo(&sql);
+	appendStringInfoString(&sql, "SELECT pgcolumnar.set_options($1");
+	types[0] = REGCLASSOID;
+	values[0] = ObjectIdGetDatum(relid);
+
+	foreach(lc, ours)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+		int			i = pgcolumnar_reloption_index(def);
+		const char *value;
+		const char *cast = "";
+
+		if (seen[i])
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("parameter \"%s\" specified more than once", def->defname)));
+		seen[i] = true;
+		if (def->arg == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("parameter \"%s\" requires a value", def->defname)));
+		value = defGetString(def);
+
+		switch (pgcolumnar_reloptions[i].kind)
+		{
+			case PGC_OPT_INT:
+				{
+					int			n;
+
+					if (!parse_int(value, &n, 0, NULL))
+						ereport(ERROR,
+								(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+								 errmsg("invalid value for integer option \"%s\": %s",
+										def->defname, value)));
+					types[nargs] = INT4OID;
+					values[nargs] = Int32GetDatum(n);
+					break;
+				}
+			case PGC_OPT_NAME:
+				types[nargs] = TEXTOID;
+				values[nargs] = CStringGetTextDatum(value);
+				cast = "::name";
+				break;
+			case PGC_OPT_COLUMN:
+				types[nargs] = TEXTOID;
+				values[nargs] = CStringGetTextDatum(
+					(char *) linitial(pgcolumnar_option_columns(def, value, true)));
+				cast = "::name";
+				break;
+			case PGC_OPT_INTERVAL:
+				types[nargs] = TEXTOID;
+				values[nargs] = CStringGetTextDatum(value);
+				cast = "::interval";
+				break;
+			case PGC_OPT_COLUMNS:
+				{
+					List	   *names = pgcolumnar_option_columns(def, value, false);
+					Datum	   *elems = palloc(sizeof(Datum) * list_length(names));
+					ListCell   *lc2;
+					int			n = 0;
+
+					foreach(lc2, names)
+						elems[n++] = CStringGetTextDatum((char *) lfirst(lc2));
+					types[nargs] = TEXTARRAYOID;
+					values[nargs] = PointerGetDatum(construct_array(elems, n, TEXTOID,
+																	-1, false, TYPALIGN_INT));
+					cast = "::name[]";
+					break;
+				}
+		}
+		appendStringInfo(&sql, ", %s => $%d%s", pgcolumnar_reloptions[i].name,
+						 nargs + 1, cast);
+		nargs++;
+	}
+	appendStringInfoChar(&sql, ')');
+
+	CommandCounterIncrement();
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "SPI_connect failed");
+	if (SPI_execute_with_args(sql.data, nargs, types, values, NULL, false, 0) != SPI_OK_SELECT)
+		elog(ERROR, "pgcolumnar.set_options failed");
+	SPI_finish();
+	CommandCounterIncrement();
+}
+
+/* ALTER TABLE ... RESET: clear the named columns of the options row */
+static void
+pgcolumnar_reset_reloptions(Oid relid, List *ours)
+{
+	StringInfoData sql;
+	bool		seen[PGC_NOPTS];
+	Oid			types[1] = {REGCLASSOID};
+	Datum		values[1];
+	ListCell   *lc;
+	bool		any = false;
+
+	if (ours == NIL)
+		return;
+	memset(seen, 0, sizeof(seen));
+	initStringInfo(&sql);
+	appendStringInfoString(&sql, "UPDATE pgcolumnar.options SET ");
+	foreach(lc, ours)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+		int			i = pgcolumnar_reloption_index(def);
+
+		/* core's own wording for the same mistake on a heap option */
+		if (def->arg != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_SYNTAX_ERROR),
+					 errmsg("RESET must not include values for parameters")));
+		if (seen[i])
+			continue;
+		seen[i] = true;
+		appendStringInfo(&sql, "%s%s = NULL", any ? ", " : "", pgcolumnar_reloptions[i].name);
+		any = true;
+	}
+	appendStringInfoString(&sql, " WHERE regclass = $1");
+	values[0] = ObjectIdGetDatum(relid);
+
+	CommandCounterIncrement();
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "SPI_connect failed");
+	if (SPI_execute_with_args(sql.data, 1, types, values, NULL, false, 0) != SPI_OK_UPDATE)
+		elog(ERROR, "clearing pgcolumnar options failed");
+	SPI_finish();
+	CommandCounterIncrement();
+}
+
+/*
+ * Give a new partition its parent's defaults: each option the partition has
+ * not set comes from the parent's row. Nothing happens unless both are
+ * pgcolumnar, the parent is partitioned and holds a row, and the partition can
+ * hold one.
+ *
+ * The existence test comes first and on its own, so a catalog that predates
+ * parent defaults -- an extension not yet updated -- is never asked for a
+ * column it lacks: its set_options refuses a parent, so no parent has a row.
+ */
+static void
+pgcolumnar_inherit_options(Oid child, Oid parent)
+{
+	Oid			types[2] = {REGCLASSOID, REGCLASSOID};
+	Datum		values[2];
+	StringInfoData sql;
+	int			i;
+
+	if (!OidIsValid(child) || !OidIsValid(parent) ||
+		get_rel_relkind(parent) != RELKIND_PARTITIONED_TABLE ||
+		!pgcolumnar_options_target(parent) || !pgcolumnar_options_target(child))
+		return;
+
+	values[0] = ObjectIdGetDatum(child);
+	values[1] = ObjectIdGetDatum(parent);
+
+	CommandCounterIncrement();
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "SPI_connect failed");
+	if (SPI_execute_with_args("SELECT 1 FROM pgcolumnar.options WHERE regclass = $1",
+							  1, &types[1], &values[1], NULL, true, 1) != SPI_OK_SELECT)
+		elog(ERROR, "reading the parent's pgcolumnar options failed");
+	if (SPI_processed == 0)
+	{
+		SPI_finish();
+		return;
+	}
+
+	initStringInfo(&sql);
+	appendStringInfoString(&sql, "INSERT INTO pgcolumnar.options AS o (regclass");
+	for (i = 0; i < (int) PGC_NOPTS; i++)
+		appendStringInfo(&sql, ", %s", pgcolumnar_reloptions[i].name);
+	appendStringInfoString(&sql, ") SELECT $1");
+	for (i = 0; i < (int) PGC_NOPTS; i++)
+		appendStringInfo(&sql, ", p.%s", pgcolumnar_reloptions[i].name);
+	appendStringInfoString(&sql, " FROM pgcolumnar.options p WHERE p.regclass = $2"
+						   " ON CONFLICT (regclass) DO UPDATE SET ");
+	for (i = 0; i < (int) PGC_NOPTS; i++)
+		appendStringInfo(&sql, "%s%s = COALESCE(o.%s, EXCLUDED.%s)", i ? ", " : "",
+						 pgcolumnar_reloptions[i].name, pgcolumnar_reloptions[i].name,
+						 pgcolumnar_reloptions[i].name);
+
+	if (SPI_execute_with_args(sql.data, 2, types, values, NULL, false, 0) != SPI_OK_INSERT)
+		elog(ERROR, "copying the parent's pgcolumnar options failed");
+	SPI_finish();
+	CommandCounterIncrement();
+}
+
+/*
+ * The access method DefineRelation will give the new relation, or InvalidOid
+ * for none. The same order core uses: USING; on PostgreSQL 17 and later a
+ * partition with no USING takes its parent's; a table otherwise takes
+ * default_table_access_method; a partitioned table without USING has none.
+ */
+static Oid
+pgcolumnar_create_am(CreateStmt *stmt)
+{
+	bool		partitioned = (stmt->partspec != NULL);
+
+	if (stmt->accessMethod != NULL)
+		return get_table_am_oid(stmt->accessMethod, true);
+#if PG_VERSION_NUM >= 170000
+	if (stmt->partbound != NULL && stmt->inhRelations != NIL)
+	{
+		Oid			parent = RangeVarGetRelid(linitial_node(RangeVar, stmt->inhRelations),
+											  NoLock, true);
+		Oid			am = OidIsValid(parent) ? get_rel_relam(parent) : InvalidOid;
+
+		if (OidIsValid(am))
+			return am;
+	}
+#endif
+	if (partitioned)
+		return InvalidOid;
+	return get_table_am_oid(default_table_access_method, true);
+}
+
+/* ---- the statement in flight ------------------------------------------- */
+
+struct PgColumnarOptionsWork
+{
+	NodeTag		tag;			/* T_CreateStmt or T_AlterTableStmt */
+	/* CREATE TABLE */
+	char	   *relname;
+	List	   *ours;
+	Oid			created;
+	/* ALTER TABLE */
+	Oid			relid;
+	List	   *sets;
+	List	   *resets;
+	RangeVar   *parentRv;
+	List	   *attached;		/* RangeVars */
+	struct PgColumnarOptionsWork *outer;
+};
+
+/* the CREATE TABLE whose relation the object-access hook should note */
+static PgColumnarOptionsWork *pgcolumnar_creating = NULL;
+
+/*
+ * Called from the object-access hook for every new relation. The first
+ * ordinary or partitioned table carrying the statement's name is the one it
+ * creates: a serial column's sequence, the toast table and the indexes are
+ * other relkinds. The relcache entry is already built here, so no catalog
+ * read is needed to see the relation that is not yet visible.
+ */
+void
+PgColumnarNoteCreatedRelation(Oid relid)
+{
+	Relation	rel;
+
+	if (pgcolumnar_creating == NULL || OidIsValid(pgcolumnar_creating->created))
+		return;
+	rel = RelationIdGetRelation(relid);
+	if (!RelationIsValid(rel))
+		return;
+	if ((rel->rd_rel->relkind == RELKIND_RELATION ||
+		 rel->rd_rel->relkind == RELKIND_PARTITIONED_TABLE) &&
+		strcmp(RelationGetRelationName(rel), pgcolumnar_creating->relname) == 0)
+		pgcolumnar_creating->created = relid;
+	RelationClose(rel);
+}
+
+/*
+ * Before the statement. *parsetree may be replaced with a copy whose option
+ * lists no longer hold pgcolumnar's names; *skip is set when nothing is left
+ * for core to do. Returns the work to finish after the statement, or NULL.
+ */
+PgColumnarOptionsWork *
+PgColumnarOptionsBefore(Node **parsetree, bool *skip)
+{
+	PgColumnarOptionsWork *work;
+
+	*skip = false;
+	if (*parsetree == NULL || !OidIsValid(PgColumnarAmOid()))
+		return NULL;
+
+	if (IsA(*parsetree, CreateStmt))
+	{
+		CreateStmt *stmt = (CreateStmt *) *parsetree;
+		bool		ours = pgcolumnar_has_reloption(stmt->options);
+
+		/* a partition may take its parent's defaults, so it is noted too */
+		if (!ours && stmt->partbound == NULL)
+			return NULL;
+		if (ours && pgcolumnar_create_am(stmt) != PgColumnarAmOid())
+			return NULL;		/* core refuses the name, as before */
+
+		work = palloc0(sizeof(PgColumnarOptionsWork));
+		work->tag = T_CreateStmt;
+		if (ours)
+		{
+			stmt = copyObject(stmt);
+			stmt->options = pgcolumnar_split_reloptions(stmt->options, &work->ours);
+			*parsetree = (Node *) stmt;
+		}
+		work->relname = pstrdup(stmt->relation->relname);
+		work->outer = pgcolumnar_creating;
+		pgcolumnar_creating = work;
+		return work;
+	}
+
+	if (IsA(*parsetree, AlterTableStmt))
+	{
+		AlterTableStmt *stmt = (AlterTableStmt *) *parsetree;
+		bool		ours = false;
+		bool		attach = false;
+		ListCell   *lc;
+
+		foreach(lc, stmt->cmds)
+		{
+			AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+			if ((cmd->subtype == AT_SetRelOptions || cmd->subtype == AT_ResetRelOptions) &&
+				pgcolumnar_has_reloption((List *) cmd->def))
+				ours = true;
+			if (cmd->subtype == AT_AttachPartition)
+				attach = true;
+		}
+		if (!ours && !attach)
+			return NULL;
+
+		work = palloc0(sizeof(PgColumnarOptionsWork));
+		work->tag = T_AlterTableStmt;
+		work->parentRv = copyObject(stmt->relation);
+
+		if (ours)
+		{
+			/*
+			 * The lock SET (...) takes for most options, and core's ownership
+			 * test. A missing relation under IF EXISTS, or one that is not
+			 * pgcolumnar, leaves the statement to core, which skips it with a
+			 * notice or refuses the names.
+			 */
+			Oid			relid = RangeVarGetRelidExtended(stmt->relation,
+														 ShareUpdateExclusiveLock,
+														 stmt->missing_ok ? RVR_MISSING_OK : 0,
+														 RangeVarCallbackOwnsRelation, NULL);
+
+			if (pgcolumnar_options_target(relid))
+			{
+				List	   *cmds = NIL;
+
+				work->relid = relid;
+				stmt = copyObject(stmt);
+				foreach(lc, stmt->cmds)
+				{
+					AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+					if (cmd->subtype == AT_SetRelOptions || cmd->subtype == AT_ResetRelOptions)
+					{
+						List	   *mine = NIL;
+
+						cmd->def = (Node *) pgcolumnar_split_reloptions((List *) cmd->def, &mine);
+						if (cmd->subtype == AT_SetRelOptions)
+							work->sets = list_concat(work->sets, mine);
+						else
+							work->resets = list_concat(work->resets, mine);
+						if (cmd->def == NULL)
+							continue;	/* nothing left of it for core */
+					}
+					cmds = lappend(cmds, cmd);
+				}
+				stmt->cmds = cmds;
+				*parsetree = (Node *) stmt;
+				*skip = (cmds == NIL);
+			}
+		}
+
+		foreach(lc, stmt->cmds)
+		{
+			AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+
+			if (cmd->subtype == AT_AttachPartition)
+				work->attached = lappend(work->attached,
+										 copyObject(((PartitionCmd *) cmd->def)->name));
+		}
+		return work;
+	}
+
+	return NULL;
+}
+
+/* any transaction end: nothing is in flight */
+void
+PgColumnarOptionsReset(void)
+{
+	pgcolumnar_creating = NULL;
+}
+
+/* the statement ended in error: stop noting relations for it */
+void
+PgColumnarOptionsAbort(PgColumnarOptionsWork *work)
+{
+	if (work != NULL && work->tag == T_CreateStmt)
+		pgcolumnar_creating = work->outer;
+}
+
+/* after the statement succeeded */
+void
+PgColumnarOptionsAfter(PgColumnarOptionsWork *work)
+{
+	ListCell   *lc;
+
+	if (work == NULL)
+		return;
+
+	if (work->tag == T_CreateStmt)
+	{
+		Oid			relid = work->created;
+
+		pgcolumnar_creating = work->outer;
+		if (!OidIsValid(relid))
+			return;				/* IF NOT EXISTS found the table already there */
+		CommandCounterIncrement();
+		if (work->ours != NIL && !pgcolumnar_options_target(relid))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("unrecognized parameter \"%s\"",
+							linitial_node(DefElem, work->ours)->defname),
+					 errhint("pgcolumnar's storage options apply only to a relation using the pgcolumnar access method.")));
+		if (get_rel_relispartition(relid))
+			pgcolumnar_inherit_options(relid, get_partition_parent(relid, true));
+		pgcolumnar_apply_reloptions(relid, work->ours);
+		return;
+	}
+
+	if (OidIsValid(work->relid))
+	{
+		pgcolumnar_apply_reloptions(work->relid, work->sets);
+		pgcolumnar_reset_reloptions(work->relid, work->resets);
+	}
+	if (work->attached != NIL)
+	{
+		Oid			parent = RangeVarGetRelid(work->parentRv, NoLock, true);
+
+		foreach(lc, work->attached)
+			pgcolumnar_inherit_options(RangeVarGetRelid(lfirst_node(RangeVar, lc), NoLock, true),
+									   parent);
+	}
+}
