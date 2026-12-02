@@ -70,10 +70,20 @@ check "and every row has its own item pointer" "$(q "SELECT count(*) - count(DIS
 check "a second merge_small_groups on the unchanged table retires nothing" \
 	"$(q "SELECT pgcolumnar.merge_small_groups('mg');")" "0"
 
+# The guard against churn is the run total: a run merges only once it holds at
+# least min_fill * stripe_row_limit rows. A table that gets a row at a time must
+# not have its tail rewritten on every call (OffgridwithJD, review of #2306).
+tr=""
+for i in 1 2 3; do
+	psql_run "INSERT INTO mg VALUES (90000 + $i, 'trickle');"
+	tr="$tr$(q "SELECT pgcolumnar.merge_small_groups('mg');"),"
+done
+check "after a merge, a row at a time then a merge retires nothing, three times over" "$tr" "0,0,0,"
+
 # ---- 6: compact_rewrite's count is unchanged -----------------------------------
 
-small_table cr 50
-check "compact_rewrite still counts only groups with deleted rows: on 50 clean small groups it returns 0" \
+small_table cr 600
+check "compact_rewrite still counts only groups with deleted rows: on 600 clean small groups, enough to merge, it returns 0" \
 	"$(q "SELECT pgcolumnar.compact_rewrite('cr', 0.0, 0);")" "0"
 
 # ---- 1: rows an open transaction owns are never merged away ---------------------
@@ -111,6 +121,7 @@ os_read() {	# os_read TAG SETTINGS: the old snapshot's count and hash, tagged
 	echo "$2 SELECT '$1 ' || count(*) || ':' || md5(string_agg(id || '/' || v, ',' ORDER BY id)) FROM os WHERE id > 0; RESET ALL;" >&8
 }
 echo "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM pg_class;" >&8
+echo "SET pgcolumnar.enable_projection_scan = on; SELECT 'OS_PROJ_BEFORE ' || count(*) || ':' || md5(string_agg(id || '/' || v, ',' ORDER BY id)) FROM os WHERE id BETWEEN 100 AND 300; RESET ALL;" >&8
 os_read OS_SEQ_BEFORE "SET pgcolumnar.enable_custom_scan = off;"
 for i in $(seq 1 100); do grep -q '^OS_SEQ_BEFORE' "$PGC_WORKDIR/os.out" && break; sleep 0.1; done
 check "under the old snapshot, the merge retires the 600 small groups" "$(q "SELECT pgcolumnar.merge_small_groups('os');")" "600"
@@ -118,6 +129,7 @@ os_read OS_SEQ "SET pgcolumnar.enable_custom_scan = off;"
 os_read OS_CUSTOM "SET pgcolumnar.enable_custom_scan = on;"
 os_read OS_IDX "SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off; SET enable_bitmapscan = off; SET enable_indexonlyscan = off; SET pgcolumnar.enable_index_fetch_penalty = off;"
 os_read OS_IOS "$IOS"
+echo "SET pgcolumnar.enable_projection_scan = on; SELECT 'OS_PROJ ' || count(*) || ':' || md5(string_agg(id || '/' || v, ',' ORDER BY id)) FROM os WHERE id BETWEEN 100 AND 300; RESET ALL;" >&8
 echo "COMMIT;" >&8; exec 8>&-; wait $OS_PID
 OS_WANT="$(sed -n 's/^OS_SEQ_BEFORE //p' "$PGC_WORKDIR/os.out")"
 check "premise: the REPEATABLE READ snapshot read 600 rows before the merge" "${OS_WANT%%:*}" "600"
@@ -126,6 +138,9 @@ for pair in "OS_SEQ:sequential scan" "OS_CUSTOM:custom scan" "OS_IDX:index scan"
 	check "a REPEATABLE READ snapshot from before the merge reads the same rows afterwards (${pair#*:})" \
 		"$(sed -n "s/^$tag //p" "$PGC_WORKDIR/os.out")" "$OS_WANT"
 done
+
+check "a REPEATABLE READ snapshot from before the merge reads the same rows afterwards (projection scan)" \
+	"$(sed -n 's/^OS_PROJ //p' "$PGC_WORKDIR/os.out")" "$(sed -n 's/^OS_PROJ_BEFORE //p' "$PGC_WORKDIR/os.out")"
 
 # ---- 4: projections keep their answers -----------------------------------------
 
@@ -178,15 +193,103 @@ check "the merge retires the four 700-row groups" "$(q "SELECT pgcolumnar.merge_
 check "after the merge, an index-only scan counts every row once" "$(q "$IOS SELECT count(*) FROM vg WHERE id > 0;" | tail -1)" "2800"
 
 # ---- 7: adjacency and order ------------------------------------------------------
-
-small_table ad 300
+#
+# Two runs of 600 one-row groups with a full group of 1000 between them. Each run
+# merges into groups written at the end of the table, with new row numbers, so
+# ctid order no longer follows id across the table; it does within each merged
+# group, and the full group is not touched (OffgridwithJD, review of #2306).
+small_table ad 600
 psql_run "INSERT INTO ad SELECT g, 'bulk' || g FROM generate_series(1001, 2000) g;"
-psql_run "DO \$\$ BEGIN FOR i IN 2001..2300 LOOP INSERT INTO ad VALUES (i, 'v' || i); COMMIT; END LOOP; END \$\$;"
+psql_run "DO \$\$ BEGIN FOR i IN 2001..2600 LOOP INSERT INTO ad VALUES (i, 'v' || i); COMMIT; END LOOP; END \$\$;"
 settle_horizon; psql_run "VACUUM ad;"
-q "SELECT pgcolumnar.merge_small_groups('ad');" > /dev/null
-check "only physically adjacent small groups merge: the full group between two runs stays, and row order by item pointer is kept" \
-	"$(q "SELECT count(*) FROM (SELECT id, lag(id) OVER (ORDER BY ctid) AS p FROM ad) s WHERE id < p;")|$(q "SELECT count(*) FROM pgcolumnar.stats('ad') WHERE rowcount = 1000;")" \
-	"0|1"
+AD_FULL="SELECT string_agg(group_number || ':' || first_row_number, ',' ORDER BY group_number) FROM pgcolumnar.row_group
+         WHERE storage_id = pgcolumnar.get_storage_id('ad') AND row_count = 1000"
+ad_full_before="$(q "$AD_FULL;")"
+check "premise: the merge retires both runs of 600 small groups" "$(q "SELECT pgcolumnar.merge_small_groups('ad');")" "1200"
+check "the full group between the two runs is not touched, and no other group of 1000 rows appears" \
+	"$(q "$AD_FULL;")" "$ad_full_before"
+check "within each merged group, item-pointer order follows id" \
+	"$(q "SELECT count(*) FROM (
+	        SELECT id, lag(id) OVER (PARTITION BY g.group_number ORDER BY r.rn) AS p
+	        FROM (SELECT id, ((ctid::text::point)[0]::bigint * 291 + (ctid::text::point)[1]::bigint - 1) AS rn FROM ad) r
+	        JOIN pgcolumnar.row_group g ON g.storage_id = pgcolumnar.get_storage_id('ad')
+	         AND r.rn >= g.first_row_number AND r.rn < g.first_row_number + g.row_count
+	        WHERE g.row_count <> 1000) s WHERE id < p;")" "0"
+
+# ---- a merge of two runs does not deadlock a writer -------------------------------
+#
+# A merge of several runs locks every group of every run before it writes any.
+# Locking run B only after writing run A held the storage-row lock while it waited
+# for a group lock, the wait lock_rewrite_groups exists to prevent: a writer that
+# holds a group lock in run B and then inserts was killed with 40P01 (OffgridwithJD,
+# review of #2306).
+small_table dl 600
+psql_run "INSERT INTO dl SELECT g, 'bulk' || g FROM generate_series(1001, 2000) g;"
+psql_run "DO \$\$ BEGIN FOR i IN 2001..2600 LOOP INSERT INTO dl VALUES (i, 'v' || i); COMMIT; END LOOP; END \$\$;"
+settle_horizon; psql_run "VACUUM dl;"
+env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -XqAt \
+	-c "SET pgcolumnar.merge_hold_ms = 3000; SELECT 'DL_MERGED ' || pgcolumnar.merge_small_groups('dl');" > "$PGC_WORKDIR/dl_merge.out" 2>&1 &
+DL_MERGE=$!
+for i in $(seq 1 100); do [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%merge_small_groups(''dl'')%' AND state = 'active' AND pid <> pg_backend_pid();")" = "1" ] && break; sleep 0.1; done
+DL_FIFO="$PGC_WORKDIR/dl.in"; mkfifo "$DL_FIFO"
+env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -XqAt -v VERBOSITY=sqlstate < "$DL_FIFO" > "$PGC_WORKDIR/dl.out" 2>&1 &
+DL_PID=$!; exec 6> "$DL_FIFO"
+echo "BEGIN; DELETE FROM dl WHERE id = 2300; SELECT count(*) FROM dl; SELECT 'DL_DELETED';" >&6
+sleep 4
+echo "SET LOCAL lock_timeout = '8s'; INSERT INTO dl VALUES (30000, 'x'); SELECT 'DL_INSERTED'; COMMIT;" >&6
+exec 6>&-; wait $DL_PID; wait $DL_MERGE
+check "premise: the writer deleted a row of the second run while the merge held" "$(grep -c '^DL_DELETED' "$PGC_WORKDIR/dl.out")" "1"
+check "a writer holding a group of the second run, then inserting, is not killed by a deadlock with the merge" \
+	"$(grep -c '^DL_INSERTED' "$PGC_WORKDIR/dl.out")|$(grep -c '40P01' "$PGC_WORKDIR/dl.out")" "1|0"
+check "and the merge finishes" "$(grep -c '^DL_MERGED [0-9]' "$PGC_WORKDIR/dl_merge.out")" "1"
+check "and every row is there once: the deleted row gone, the inserted row present" \
+	"$(q "SELECT count(*) || ':' || count(DISTINCT id) || ':' || count(*) FILTER (WHERE id IN (2300, 30000)) FROM dl;")" "2200:2200:1"
+
+# ---- the merging transaction's own snapshot ---------------------------------------
+#
+# A merge in a REPEATABLE READ transaction reads with a snapshot taken after its
+# locks. A DELETE that committed after the transaction's snapshot would then be
+# merged away for the transaction's later reads: the merge refuses with 40001
+# instead (refuse_rewrite_past_snapshot; OffgridwithJD, review of #2306).
+small_table rs 600
+RS_FIFO="$PGC_WORKDIR/rs.in"; mkfifo "$RS_FIFO"
+env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -XqAt -v VERBOSITY=sqlstate < "$RS_FIFO" > "$PGC_WORKDIR/rs.out" 2>&1 &
+RS_PID=$!; exec 5> "$RS_FIFO"
+echo "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 'RS_BEFORE ' || count(*) FROM rs;
+      SET LOCAL pgcolumnar.merge_hold_ms = 3000; SELECT 'RS_MERGED ' || pgcolumnar.merge_small_groups('rs');" >&5
+for i in $(seq 1 100); do grep -q '^RS_BEFORE' "$PGC_WORKDIR/rs.out" && break; sleep 0.1; done
+sleep 0.5
+psql_run "DELETE FROM rs WHERE id <= 10;"
+echo "ROLLBACK;" >&5; exec 5>&-; wait $RS_PID
+check "premise: the REPEATABLE READ transaction read 600 rows before the merge" "$(sed -n 's/^RS_BEFORE //p' "$PGC_WORKDIR/rs.out")" "600"
+check "a merge in a REPEATABLE READ transaction refuses with 40001 when a DELETE committed after its snapshot" \
+	"$(grep -c 'ERROR: *40001' "$PGC_WORKDIR/rs.out")|$(grep -c '^RS_MERGED' "$PGC_WORKDIR/rs.out")" "1|0"
+check "and the DELETE stands: 590 rows remain" "$(q "SELECT count(*) FROM rs;")" "590"
+
+# ---- an open DELETE's group is worked around ---------------------------------------
+#
+# A DELETE not yet committed flushes its mark at the end of its statement, so its
+# group is not all-visible and is not a candidate. The merge takes the other 597
+# groups and does not wait for the DELETE (OffgridwithJD, review of #2306).
+small_table od 600
+OD_FIFO="$PGC_WORKDIR/od.in"; mkfifo "$OD_FIFO"
+env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -XqAt < "$OD_FIFO" > "$PGC_WORKDIR/od.out" 2>&1 &
+OD_PID=$!; exec 4> "$OD_FIFO"
+echo "BEGIN; DELETE FROM od WHERE id = 3; SELECT 'OD_HELD';" >&4
+for i in $(seq 1 100); do grep -q '^OD_HELD' "$PGC_WORKDIR/od.out" && break; sleep 0.1; done
+check "beside an open DELETE, the merge retires the other groups without waiting for it" \
+	"$(q "SET pgcolumnar.rewrite_lock_timeout = 5000; SELECT pgcolumnar.merge_small_groups('od');" | tail -1)" "597"
+echo "COMMIT;" >&4; exec 4>&-; wait $OD_PID
+check "and once the DELETE commits, 599 rows remain" "$(q "SELECT count(*) FROM od;")" "599"
+
+# ---- a pending deferred trigger event (#2288) --------------------------------------
+psql_run "DROP TABLE IF EXISTS pt CASCADE; CREATE TABLE pt (id int, v text,
+            CONSTRAINT pt_u UNIQUE (id) DEFERRABLE INITIALLY DEFERRED) USING pgcolumnar;
+          SELECT pgcolumnar.set_options('pt', stripe_row_limit => 1000);"
+psql_run "DO \$\$ BEGIN FOR i IN 1..600 LOOP INSERT INTO pt VALUES (i, 'v' || i); COMMIT; END LOOP; END \$\$;"
+settle_horizon; psql_run "VACUUM pt;"
+check "a merge in a transaction with a pending deferred unique check refuses with 55006" \
+	"$(sqlstate_of "BEGIN; INSERT INTO pt VALUES (5, 'dup'); SELECT pgcolumnar.merge_small_groups('pt'); COMMIT;")" "55006"
 
 # ---- the function's limits ---------------------------------------------------------
 
@@ -199,6 +302,7 @@ check "a role that does not own the table may not merge it (42501)" \
 	"$(sqlstate_of "SET ROLE mg_other; SELECT pgcolumnar.merge_small_groups('mg');")" "42501"
 check "a NULL table name is refused (22004)" "$(sqlstate_of "SELECT pgcolumnar.merge_small_groups(NULL);")" "22004"
 check "min_fill 0 is refused (22023)" "$(sqlstate_of "SELECT pgcolumnar.merge_small_groups('mg', 0);")" "22023"
+check "min_fill 1, the upper bound, is accepted" "$(sqlstate_of "SELECT pgcolumnar.merge_small_groups('mg', 1);")" "ok"
 check "min_fill above 1 is refused (22023)" "$(sqlstate_of "SELECT pgcolumnar.merge_small_groups('mg', 1.5);")" "22023"
 check "a table that is not columnar is refused (42809)" "$(sqlstate_of "SELECT pgcolumnar.merge_small_groups('mg_heap');")" "42809"
 

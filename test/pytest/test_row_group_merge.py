@@ -103,7 +103,12 @@ def _headline(dsn, r):
     r["mg ios"] = _value(dsn, "SELECT count(*) FROM mg WHERE id > 0", IOS)
     r["mg ctid"] = _value(dsn, "SELECT count(*) - count(DISTINCT ctid) FROM mg")
     r["mg again"] = _value(dsn, "SELECT pgcolumnar.merge_small_groups('mg')")
-    _small_table(dsn, "cr", 50)
+    tr = ""
+    for i in (1, 2, 3):
+        _run(dsn, [f"INSERT INTO mg VALUES ({90000 + i}, 'trickle')"])
+        tr += _value(dsn, "SELECT pgcolumnar.merge_small_groups('mg')") + ","
+    r["mg trickle"] = tr
+    _small_table(dsn, "cr", 600)
     r["cr"] = _value(dsn, "SELECT pgcolumnar.compact_rewrite('cr', 0.0, 0)")
 
 
@@ -141,11 +146,17 @@ def _old_snapshot(dsn, r):
             return out
 
         r["os want"] = read("SET pgcolumnar.enable_custom_scan = off")
+        rr.execute("SET pgcolumnar.enable_projection_scan = on")
+        r["os proj before"] = rr.execute(PROJ_Q).fetchone()[0]
+        rr.execute("RESET ALL")
         r["os retired"] = _value(dsn, "SELECT pgcolumnar.merge_small_groups('os')")
         r[("os", "sequential scan")] = read("SET pgcolumnar.enable_custom_scan = off")
         r[("os", "custom scan")] = read("SET pgcolumnar.enable_custom_scan = on")
         r[("os", "index scan")] = read(IDX)
         r[("os", "index-only scan")] = read(IOS)
+        rr.execute("SET pgcolumnar.enable_projection_scan = on")
+        r["os proj after"] = rr.execute(PROJ_Q).fetchone()[0]
+        rr.execute("RESET ALL")
         rr.commit()
     plan = _plan(dsn, f"EXPLAIN (COSTS OFF) {PROJ_Q}")
     r["os plan"] = str(sum("Columnar Projection: os_p" in line for line in plan))
@@ -204,14 +215,123 @@ def _visibility_map(dsn, r):
     r["vg ios"] = _value(dsn, "SELECT count(*) FROM vg WHERE id > 0", IOS)
 
 
-def _adjacency(dsn, r):
-    _small_table(dsn, "ad", 300)
-    _run(dsn, ["INSERT INTO ad SELECT g, 'bulk' || g FROM generate_series(1001, 2000) g",
-               "DO $$ BEGIN FOR i IN 2001..2300 LOOP INSERT INTO ad VALUES (i, 'v' || i); COMMIT; END LOOP; END $$"])
+def _two_runs(dsn, t):
+    _small_table(dsn, t, 600)
+    _run(dsn, [f"INSERT INTO {t} SELECT g, 'bulk' || g FROM generate_series(1001, 2000) g",
+               f"DO $$ BEGIN FOR i IN 2001..2600 LOOP INSERT INTO {t} VALUES (i, 'v' || i); COMMIT; END LOOP; END $$"])
     _settle(dsn)
-    _run(dsn, ["VACUUM ad", "SELECT pgcolumnar.merge_small_groups('ad')"])
-    r["ad"] = (f"{_value(dsn, 'SELECT count(*) FROM (SELECT id, lag(id) OVER (ORDER BY ctid) AS p FROM ad) s WHERE id < p')}|"
-               f"{_value(dsn, 'SELECT count(*) FROM pgcolumnar.stats(' + chr(39) + 'ad' + chr(39) + ') WHERE rowcount = 1000')}")
+    _run(dsn, [f"VACUUM {t}"])
+
+
+def _adjacency(dsn, r):
+    """Two runs of 600 with a full group between them: each run merges into groups at the
+    end of the table, so order holds within a merged group, and the full group is not
+    touched (OffgridwithJD, review of #2306)."""
+    _two_runs(dsn, "ad")
+    full = ("SELECT string_agg(group_number || ':' || first_row_number, ',' ORDER BY group_number) "
+            "FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('ad') AND row_count = 1000")
+    before = _value(dsn, full)
+    r["ad retired"] = _value(dsn, "SELECT pgcolumnar.merge_small_groups('ad')")
+    r["ad full"] = (_value(dsn, full), before)
+    r["ad order"] = _value(dsn, "SELECT count(*) FROM (SELECT id, lag(id) OVER (PARTITION BY g.group_number "
+                                "ORDER BY r.rn) AS p FROM (SELECT id, ((ctid::text::point)[0]::bigint * 291 "
+                                "+ (ctid::text::point)[1]::bigint - 1) AS rn FROM ad) r JOIN pgcolumnar.row_group g "
+                                "ON g.storage_id = pgcolumnar.get_storage_id('ad') AND r.rn >= g.first_row_number "
+                                "AND r.rn < g.first_row_number + g.row_count WHERE g.row_count <> 1000) s WHERE id < p")
+
+
+def _deadlock(dsn, r):
+    """A writer holding a group of the second run, then inserting, must not deadlock
+    with the merge (OffgridwithJD, review of #2306)."""
+    _two_runs(dsn, "dl")
+    merged = {}
+
+    def merge():
+        merged["v"] = _value(dsn, "SELECT 'DL_MERGED ' || pgcolumnar.merge_small_groups('dl')",
+                             "SET pgcolumnar.merge_hold_ms = 3000")
+
+    t = threading.Thread(target=merge)
+    t.start()
+    for _ in range(100):
+        if _value(dsn, "SELECT count(*) FROM pg_stat_activity WHERE query LIKE '%merge_small_groups(''dl'')%' "
+                       "AND state = 'active' AND pid <> pg_backend_pid()") == "1":
+            break
+        time.sleep(0.1)
+    deleted, inserted = 0, "none"
+    with psycopg.connect(dsn) as w:
+        w.execute("DELETE FROM dl WHERE id = 2300")
+        w.execute("SELECT count(*) FROM dl")
+        deleted = 1
+        time.sleep(4)
+        try:
+            w.execute("SET LOCAL lock_timeout = '8s'")
+            w.execute("INSERT INTO dl VALUES (30000, 'x')")
+            w.commit()
+            inserted = "ok"
+        except psycopg.Error as exc:
+            inserted = exc.sqlstate
+            w.rollback()
+    t.join()
+    r["dl deleted"] = str(deleted)
+    r["dl writer"] = f"{1 if inserted == 'ok' else 0}|{1 if inserted == '40P01' else 0}"
+    r["dl merged"] = "1" if str(merged.get("v", "")).startswith("DL_MERGED ") else "0"
+    r["dl rows"] = _value(dsn, "SELECT count(*) || ':' || count(DISTINCT id) || ':' || "
+                               "count(*) FILTER (WHERE id IN (2300, 30000)) FROM dl")
+
+
+def _own_snapshot(dsn, r):
+    """A merge in a REPEATABLE READ transaction refuses with 40001 when a DELETE committed
+    after its snapshot (OffgridwithJD, review of #2306)."""
+    _small_table(dsn, "rs", 600)
+    out = {}
+
+    def rr():
+        with psycopg.connect(dsn) as c:
+            c.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            out["before"] = str(c.execute("SELECT count(*) FROM rs").fetchone()[0])
+            c.execute("SET LOCAL pgcolumnar.merge_hold_ms = 3000")
+            try:
+                c.execute("SELECT pgcolumnar.merge_small_groups('rs')")
+                out["merge"] = "ok"
+            except psycopg.Error as exc:
+                out["merge"] = exc.sqlstate
+            c.rollback()
+
+    t = threading.Thread(target=rr)
+    t.start()
+    for _ in range(100):
+        if "before" in out:
+            break
+        time.sleep(0.1)
+    time.sleep(0.5)
+    _run(dsn, ["DELETE FROM rs WHERE id <= 10"])
+    t.join()
+    r["rs before"] = out.get("before", "")
+    r["rs merge"] = f"{1 if out.get('merge') == '40001' else 0}|{1 if out.get('merge') == 'ok' else 0}"
+    r["rs rows"] = _value(dsn, "SELECT count(*) FROM rs")
+
+
+def _open_delete(dsn, r):
+    """An open DELETE's group is not a candidate: the merge takes the other 597 groups
+    without waiting for it (OffgridwithJD, review of #2306)."""
+    _small_table(dsn, "od", 600)
+    with psycopg.connect(dsn) as d:
+        d.execute("DELETE FROM od WHERE id = 3")
+        r["od retired"] = _value(dsn, "SELECT pgcolumnar.merge_small_groups('od')",
+                                 "SET pgcolumnar.rewrite_lock_timeout = 5000")
+        d.commit()
+    r["od rows"] = _value(dsn, "SELECT count(*) FROM od")
+
+
+def _pending_trigger(dsn, r):
+    _run(dsn, ["DROP TABLE IF EXISTS pt CASCADE",
+               "CREATE TABLE pt (id int, v text, CONSTRAINT pt_u UNIQUE (id) DEFERRABLE INITIALLY DEFERRED) "
+               "USING pgcolumnar",
+               "SELECT pgcolumnar.set_options('pt', stripe_row_limit => 1000)",
+               "DO $$ BEGIN FOR i IN 1..600 LOOP INSERT INTO pt VALUES (i, 'v' || i); COMMIT; END LOOP; END $$"])
+    _settle(dsn)
+    _run(dsn, ["VACUUM pt"])
+    r["pt"] = _state(dsn, "BEGIN; INSERT INTO pt VALUES (5, 'dup'); SELECT pgcolumnar.merge_small_groups('pt'); COMMIT;")
 
 
 def _limits(dsn, r):
@@ -222,6 +342,7 @@ def _limits(dsn, r):
     r["lim owner"] = _state(dsn, "SET ROLE mg_other; SELECT pgcolumnar.merge_small_groups('mg');")
     r["lim null"] = _state(dsn, "SELECT pgcolumnar.merge_small_groups(NULL);")
     r["lim zero"] = _state(dsn, "SELECT pgcolumnar.merge_small_groups('mg', 0);")
+    r["lim one"] = _state(dsn, "SELECT pgcolumnar.merge_small_groups('mg', 1);")
     r["lim over"] = _state(dsn, "SELECT pgcolumnar.merge_small_groups('mg', 1.5);")
     r["lim heap"] = _state(dsn, "SELECT pgcolumnar.merge_small_groups('mg_heap');")
 
@@ -241,6 +362,10 @@ def mg(pgc_cluster):
         _concurrent_delete(dsn, r)
         _visibility_map(dsn, r)
         _adjacency(dsn, r)
+        _deadlock(dsn, r)
+        _own_snapshot(dsn, r)
+        _open_delete(dsn, r)
+        _pending_trigger(dsn, r)
         _limits(dsn, r)
         yield r
     finally:
@@ -278,9 +403,14 @@ def test_second_merge_retires_nothing(mg, expect):
     expect.text(mg["mg again"], "0", "a second merge_small_groups on the unchanged table retires nothing")
 
 
+def test_merge_trickle_retires_nothing(mg, expect):
+    expect.text(mg["mg trickle"], "0,0,0,", "after a merge, a row at a time then a merge retires nothing, three times over")
+
+
 def test_compact_rewrite_count_is_unchanged(mg, expect):
     expect.text(mg["cr"], "0",
-                "compact_rewrite still counts only groups with deleted rows: on 50 clean small groups it returns 0")
+                "compact_rewrite still counts only groups with deleted rows: on 600 clean small groups, enough to "
+                "merge, it returns 0")
 
 
 # ---- an open writer ---------------------------------------------------------------------------
@@ -329,6 +459,11 @@ def test_old_snapshot_reads_the_same_rows_after_the_merge(mg, expect, path):
                 f"a REPEATABLE READ snapshot from before the merge reads the same rows afterwards ({path})")
 
 
+def test_old_snapshot_reads_the_same_rows_through_the_projection(mg, expect):
+    expect.text(mg["os proj after"], mg["os proj before"],
+                "a REPEATABLE READ snapshot from before the merge reads the same rows afterwards (projection scan)")
+
+
 def test_merge_range_query_plans_the_projection(mg, expect):
     expect.text(mg["os plan"], "1", "premise: the range query plans the projection")
 
@@ -368,10 +503,60 @@ def test_index_only_counts_every_merged_row_once(mg, expect):
 
 # ---- adjacency and order -------------------------------------------------------------------------
 
-def test_merge_joins_only_adjacent_groups_in_order(mg, expect):
-    expect.text(mg["ad"], "0|1",
-                "only physically adjacent small groups merge: the full group between two runs stays, "
-                "and row order by item pointer is kept")
+def test_merge_adjacency_retires_both_runs(mg, expect):
+    expect.text(mg["ad retired"], "1200", "premise: the merge retires both runs of 600 small groups")
+
+
+def test_merge_leaves_the_full_group_untouched(mg, expect):
+    expect.text(mg["ad full"][0], mg["ad full"][1],
+                "the full group between the two runs is not touched, and no other group of 1000 rows appears")
+
+
+def test_merge_keeps_order_within_each_merged_group(mg, expect):
+    expect.text(mg["ad order"], "0", "within each merged group, item-pointer order follows id")
+
+
+def test_merge_deadlock_premise_writer_deleted(mg, expect):
+    expect.text(mg["dl deleted"], "1", "premise: the writer deleted a row of the second run while the merge held")
+
+
+def test_merge_does_not_deadlock_a_writer(mg, expect):
+    expect.text(mg["dl writer"], "1|0",
+                "a writer holding a group of the second run, then inserting, is not killed by a deadlock with the merge")
+
+
+def test_merge_beside_the_writer_finishes(mg, expect):
+    expect.text(mg["dl merged"], "1", "and the merge finishes")
+
+
+def test_merge_beside_the_writer_keeps_every_row_once(mg, expect):
+    expect.text(mg["dl rows"], "2200:2200:1",
+                "and every row is there once: the deleted row gone, the inserted row present")
+
+
+def test_merge_own_snapshot_premise(mg, expect):
+    expect.text(mg["rs before"], "600", "premise: the REPEATABLE READ transaction read 600 rows before the merge")
+
+
+def test_merge_refuses_past_its_own_snapshot(mg, expect):
+    expect.text(mg["rs merge"], "1|0",
+                "a merge in a REPEATABLE READ transaction refuses with 40001 when a DELETE committed after its snapshot")
+
+
+def test_merge_refusal_leaves_the_delete(mg, expect):
+    expect.text(mg["rs rows"], "590", "and the DELETE stands: 590 rows remain")
+
+
+def test_merge_works_around_an_open_delete(mg, expect):
+    expect.text(mg["od retired"], "597", "beside an open DELETE, the merge retires the other groups without waiting for it")
+
+
+def test_merge_open_delete_commits(mg, expect):
+    expect.text(mg["od rows"], "599", "and once the DELETE commits, 599 rows remain")
+
+
+def test_merge_refuses_a_pending_deferred_trigger(mg, expect):
+    expect.text(mg["pt"], "55006", "a merge in a transaction with a pending deferred unique check refuses with 55006")
 
 
 # ---- the function's limits ------------------------------------------------------------------------
@@ -390,6 +575,10 @@ def test_merge_refuses_a_null_table_name(mg, expect):
 
 def test_merge_refuses_min_fill_zero(mg, expect):
     expect.text(mg["lim zero"], "22023", "min_fill 0 is refused (22023)")
+
+
+def test_merge_accepts_min_fill_one(mg, expect):
+    expect.text(mg["lim one"], "ok", "min_fill 1, the upper bound, is accepted")
 
 
 def test_merge_refuses_min_fill_above_one(mg, expect):

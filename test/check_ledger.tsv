@@ -10009,41 +10009,56 @@ rollup	rollup	the second refresh folds new rows into the existing bucket	15;16;1
 rollup	rollup	the second refresh of the NULL-key rollup folded the append	15;16;17;18;19	2026-10-14	refresh_rollup folding every group, ignoring the recorded snapshot;refresh_rollup folding only the first new group;refresh_rollup returns one more than it folded;row_tid mapping 290 rows a block instead of the AM's
 rollup	rollup	the zone rollups hold a row per key of the recompute	15;16;17;18;19	2026-10-13	refresh_rollup folding only the first new group;row_tid mapping 290 rows a block instead of the AM's
 rollup	rollup	two refreshes started together fold the new rows once between them	15;16;17;18;19	2026-10-14	refresh_rollup folding every group, ignoring the recorded snapshot;refresh_rollup folding only the first new group;refresh_rollup returns one more than it folded;refresh_rollup without the self-conflicting lock;row_tid mapping 290 rows a block instead of the AM's
-row_group_merge	row_group_merge	a DELETE that starts after the merge chose its runs is neither lost nor applied twice	15;16;17;18;19	unknown	MM2 no lock_rewrite_groups before a run is read;MM8 the merged groups are not retired
-row_group_merge	row_group_merge	a NULL table name is refused (22004)	15;16;17;18;19	unknown	L2 no NULL table-name check
+row_group_merge	row_group_merge	a DELETE that starts after the merge chose its runs is neither lost nor applied twice	15;16;17;18;19	2026-12-02	MM8 columnar_vacuum.c merge_run does not retire the merged groups;X13 columnar_vacuum.c merge_small_groups takes no lock_rewrite_groups
+row_group_merge	row_group_merge	a NULL table name is refused (22004)	15;16;17;18;19	2026-12-02	L2 columnar_vacuum.c merge_small_groups without the NULL table-name check
 row_group_merge	row_group_merge	a REPEATABLE READ snapshot from before the merge reads the same rows afterwards (custom scan)	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	a REPEATABLE READ snapshot from before the merge reads the same rows afterwards (index scan)	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	a REPEATABLE READ snapshot from before the merge reads the same rows afterwards (index-only scan)	15;16;17;18;19	never	-
+row_group_merge	row_group_merge	a REPEATABLE READ snapshot from before the merge reads the same rows afterwards (projection scan)	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	a REPEATABLE READ snapshot from before the merge reads the same rows afterwards (sequential scan)	15;16;17;18;19	never	-
-row_group_merge	row_group_merge	a role that does not own the table may not merge it (42501)	15;16;17;18;19	unknown	L1 no table-owner check
-row_group_merge	row_group_merge	a second merge_small_groups on the unchanged table retires nothing	15;16;17;18;19	unknown	MM4 a group of up to stripe_row_limit rows qualifies;MM8 the merged groups are not retired
-row_group_merge	row_group_merge	a table that is not columnar is refused (42809)	15;16;17;18;19	unknown	L4 no columnar-table check
-row_group_merge	row_group_merge	after the merge, a projection scan answers as the plain scan does	15;16;17;18;19	unknown	MM3 no projection fan-out for the merged rows
-row_group_merge	row_group_merge	after the merge, an index-only scan counts every row once	15;16;17;18;19	unknown	MM6 the old groups' visibility-map range is not cleared;MM7 no index entries for the merged rows;MM8 the merged groups are not retired
-row_group_merge	row_group_merge	and after the merge the writer's row is there exactly once, beside the other 600	15;16;17;18;19	unknown	MM7 no index entries for the merged rows;MM8 the merged groups are not retired
-row_group_merge	row_group_merge	and an index-only scan agrees	15;16;17;18;19	unknown	MM2 no lock_rewrite_groups before a run is read;MM7 no index entries for the merged rows;MM8 the merged groups are not retired
-row_group_merge	row_group_merge	and an index-only scan finds every row	15;16;17;18;19	unknown	MM7 no index entries for the merged rows;MM8 the merged groups are not retired
-row_group_merge	row_group_merge	and changes nothing: the 600 committed groups are still there	15;16;17;18;19	unknown	MM2 no lock_rewrite_groups before a run is read
+row_group_merge	row_group_merge	a merge in a REPEATABLE READ transaction refuses with 40001 when a DELETE committed after its snapshot	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0;X2 columnar_vacuum.c merge_run without refuse_rewrite_past_snapshot
+row_group_merge	row_group_merge	a merge in a transaction with a pending deferred unique check refuses with 55006	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0;X8 columnar_vacuum.c merge_small_groups without refuse_rewrite_with_pending_triggers
+row_group_merge	row_group_merge	a role that does not own the table may not merge it (42501)	15;16;17;18;19	2026-12-02	L1 columnar_vacuum.c merge_small_groups without the table-owner check
+row_group_merge	row_group_merge	a second merge_small_groups on the unchanged table retires nothing	15;16;17;18;19	2026-12-02	MM4 columnar_vacuum.c a full group is a candidate (rowCount <= limit);MM8 columnar_vacuum.c merge_run does not retire the merged groups
+row_group_merge	row_group_merge	a table that is not columnar is refused (42809)	15;16;17;18;19	2026-12-02	L4 columnar_vacuum.c merge_small_groups without the columnar-table check
+row_group_merge	row_group_merge	a writer holding a group of the second run, then inserting, is not killed by a deadlock with the merge	15;16;17;18;19	never	-
+row_group_merge	row_group_merge	after a merge, a row at a time then a merge retires nothing, three times over	15;16;17;18;19	2026-12-02	MM4 columnar_vacuum.c a full group is a candidate (rowCount <= limit);MM8 columnar_vacuum.c merge_run does not retire the merged groups;X5 columnar_vacuum.c a run merges at k >= 2 whatever its row total;X5b columnar_vacuum.c a group at exactly the threshold is a candidate (<= for <)
+row_group_merge	row_group_merge	after the merge, a projection scan answers as the plain scan does	15;16;17;18;19	2026-12-02	MM3 columnar_vacuum.c merge_run writes no projection rows for the merged rows
+row_group_merge	row_group_merge	after the merge, an index-only scan counts every row once	15;16;17;18;19	2026-12-02	MM6 columnar_vacuum.c merge_run leaves the merged groups all-visible in the VM;MM7 columnar_vacuum.c merge_run adds no index entries for the merged rows;MM8 columnar_vacuum.c merge_run does not retire the merged groups
+row_group_merge	row_group_merge	and after the merge the writer's row is there exactly once, beside the other 600	15;16;17;18;19	2026-12-02	MM7 columnar_vacuum.c merge_run adds no index entries for the merged rows;MM8 columnar_vacuum.c merge_run does not retire the merged groups
+row_group_merge	row_group_merge	and an index-only scan agrees	15;16;17;18;19	2026-12-02	MM7 columnar_vacuum.c merge_run adds no index entries for the merged rows;MM8 columnar_vacuum.c merge_run does not retire the merged groups;X13 columnar_vacuum.c merge_small_groups takes no lock_rewrite_groups
+row_group_merge	row_group_merge	and an index-only scan finds every row	15;16;17;18;19	2026-12-02	MM7 columnar_vacuum.c merge_run adds no index entries for the merged rows;MM8 columnar_vacuum.c merge_run does not retire the merged groups
+row_group_merge	row_group_merge	and changes nothing: the 600 committed groups are still there	15;16;17;18;19	2026-12-02	X13 columnar_vacuum.c merge_small_groups takes no lock_rewrite_groups
 row_group_merge	row_group_merge	and every row has its own item pointer	15;16;17;18;19	never	-
-row_group_merge	row_group_merge	and every row is still there, once, with its value	15;16;17;18;19	unknown	MM8 the merged groups are not retired
-row_group_merge	row_group_merge	and leaves the table in at most ceil(2500 / 1000) + 1 = 4 row groups	15;16;17;18;19	unknown	M0 merge_small_groups retires nothing, as main has no merge;MM8 the merged groups are not retired
-row_group_merge	row_group_merge	beside an open writer, merge_small_groups stops with 55P03 once pgcolumnar.rewrite_lock_timeout runs out	15;16;17;18;19	unknown	M0 merge_small_groups retires nothing, as main has no merge;MM2 no lock_rewrite_groups before a run is read
-row_group_merge	row_group_merge	compact_rewrite still counts only groups with deleted rows: on 50 clean small groups it returns 0	15;16;17;18;19	never	-
-row_group_merge	row_group_merge	merge_small_groups retires the 2500 small groups	15;16;17;18;19	unknown	M0 merge_small_groups retires nothing, as main has no merge
-row_group_merge	row_group_merge	min_fill 0 is refused (22023)	15;16;17;18;19	unknown	L3 min_fill bounds not checked
-row_group_merge	row_group_merge	min_fill above 1 is refused (22023)	15;16;17;18;19	unknown	L3 min_fill bounds not checked
-row_group_merge	row_group_merge	once the writer commits, the merge retires all 601 groups, its row's included	15;16;17;18;19	unknown	M0 merge_small_groups retires nothing, as main has no merge;MM2 no lock_rewrite_groups before a run is read
-row_group_merge	row_group_merge	only physically adjacent small groups merge: the full group between two runs stays, and row order by item pointer is kept	15;16;17;18;19	unknown	MM5 a run skips over a group that does not qualify
+row_group_merge	row_group_merge	and every row is still there, once, with its value	15;16;17;18;19	2026-12-02	MM8 columnar_vacuum.c merge_run does not retire the merged groups
+row_group_merge	row_group_merge	and every row is there once: the deleted row gone, the inserted row present	15;16;17;18;19	2026-12-02	MM8 columnar_vacuum.c merge_run does not retire the merged groups;X13 columnar_vacuum.c merge_small_groups takes no lock_rewrite_groups
+row_group_merge	row_group_merge	and leaves the table in at most ceil(2500 / 1000) + 1 = 4 row groups	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0;MM8 columnar_vacuum.c merge_run does not retire the merged groups
+row_group_merge	row_group_merge	and once the DELETE commits, 599 rows remain	15;16;17;18;19	2026-12-02	MM8 columnar_vacuum.c merge_run does not retire the merged groups
+row_group_merge	row_group_merge	and the DELETE stands: 590 rows remain	15;16;17;18;19	never	-
+row_group_merge	row_group_merge	and the merge finishes	15;16;17;18;19	2026-12-02	OLD columnar_vacuum.c merge_small_groups locks each run as it reaches it, not every run first
+row_group_merge	row_group_merge	beside an open DELETE, the merge retires the other groups without waiting for it	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0;MM5 columnar_vacuum.c a run skips over a non-candidate group instead of ending;X5 columnar_vacuum.c a run merges at k >= 2 whatever its row total
+row_group_merge	row_group_merge	beside an open writer, merge_small_groups stops with 55P03 once pgcolumnar.rewrite_lock_timeout runs out	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0;X13 columnar_vacuum.c merge_small_groups takes no lock_rewrite_groups
+row_group_merge	row_group_merge	compact_rewrite still counts only groups with deleted rows: on 600 clean small groups, enough to merge, it returns 0	15;16;17;18;19	2026-12-02	X6 columnar_vacuum.c compact_rewrite also runs merge_small_groups
+row_group_merge	row_group_merge	merge_small_groups retires the 2500 small groups	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0
+row_group_merge	row_group_merge	min_fill 0 is refused (22023)	15;16;17;18;19	2026-12-02	L3 columnar_vacuum.c merge_small_groups without the min_fill bounds
+row_group_merge	row_group_merge	min_fill 1, the upper bound, is accepted	15;16;17;18;19	2026-12-02	X11 columnar_vacuum.c min_fill 1 refused (>= 1.0 for > 1.0)
+row_group_merge	row_group_merge	min_fill above 1 is refused (22023)	15;16;17;18;19	2026-12-02	L3 columnar_vacuum.c merge_small_groups without the min_fill bounds
+row_group_merge	row_group_merge	once the writer commits, the merge retires all 601 groups, its row's included	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0;X13 columnar_vacuum.c merge_small_groups takes no lock_rewrite_groups
 row_group_merge	row_group_merge	premise: 2500 autocommit single-row INSERTs make 2500 row groups	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	premise: VACUUM marked blocks of the 700-row groups all-visible	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	premise: the DELETE ran during the merge's hold, and both finished	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	premise: the REPEATABLE READ snapshot read 600 rows before the merge	15;16;17;18;19	never	-
+row_group_merge	row_group_merge	premise: the REPEATABLE READ transaction read 600 rows before the merge	15;16;17;18;19	never	-
+row_group_merge	row_group_merge	premise: the merge retires both runs of 600 small groups	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0;MM4 columnar_vacuum.c a full group is a candidate (rowCount <= limit)
 row_group_merge	row_group_merge	premise: the open transaction sees its own row in a row group of its own (601 groups), the others 600	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	premise: the range query plans the projection	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	premise: the role can read the table it may not merge	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	premise: the table has its projection	15;16;17;18;19	never	-
-row_group_merge	row_group_merge	the merge retires the four 700-row groups	15;16;17;18;19	unknown	M0 merge_small_groups retires nothing, as main has no merge
-row_group_merge	row_group_merge	under the old snapshot, the merge retires the 600 small groups	15;16;17;18;19	unknown	M0 merge_small_groups retires nothing, as main has no merge
+row_group_merge	row_group_merge	premise: the writer deleted a row of the second run while the merge held	15;16;17;18;19	never	-
+row_group_merge	row_group_merge	the full group between the two runs is not touched, and no other group of 1000 rows appears	15;16;17;18;19	2026-12-02	MM4 columnar_vacuum.c a full group is a candidate (rowCount <= limit);MM5 columnar_vacuum.c a run skips over a non-candidate group instead of ending
+row_group_merge	row_group_merge	the merge retires the four 700-row groups	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0
+row_group_merge	row_group_merge	under the old snapshot, the merge retires the 600 small groups	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0
+row_group_merge	row_group_merge	within each merged group, item-pointer order follows id	15;16;17;18;19	never	-
 row_triggers	row_triggers	1500 rows with no mid-statement flush all fire	15;16;17;18;19	2026-10-20	tuple_fetch_row_version no longer falls back to the write buffer, so a row not yet flushed cannot be fetched (#179);tuple_fetch_row_version reads only the write buffer, so a row already on disk cannot be fetched
 row_triggers	row_triggers	a before-row trigger still fires once per row	15;16;17;18;19	never	-
 row_triggers	row_triggers	a deferred constraint trigger still fires at commit	15;16;17;18;19	2026-10-20	tuple_fetch_row_version reads only the write buffer, so a row already on disk cannot be fetched

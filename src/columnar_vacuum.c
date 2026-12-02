@@ -1593,6 +1593,15 @@ merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
 }
 
 static int
+uint64_cmp_asc(const void *a, const void *b)
+{
+	uint64		x = *(const uint64 *) a;
+	uint64		y = *(const uint64 *) b;
+
+	return (x < y) ? -1 : (x > y) ? 1 : 0;
+}
+
+static int
 rowgroup_first_row_cmp(const ListCell *a, const ListCell *b)
 {
 	uint64		fa = ((NativeRowGroupMetadata *) lfirst(a))->firstRowNumber;
@@ -1634,6 +1643,9 @@ pgcolumnar_merge_small_groups_rel(Relation rel, double minFill)
 	uint64	   *groups;
 	uint64	   *firstRows;
 	uint64	   *rowCounts;
+	int		   *runStart;
+	int			nruns;
+	int			ngroups;
 
 	refuse_rewrite_with_pending_triggers(rel);
 
@@ -1677,11 +1689,23 @@ pgcolumnar_merge_small_groups_rel(Relation rel, double minFill)
 		}
 	}
 
+	/*
+	 * Choose every run first, then lock every group of every run in one call,
+	 * and only then write. lock_rewrite_groups never waits for a group lock
+	 * while it holds the storage-row lock; locking run B after writing run A
+	 * would wait for B's groups while holding the storage-row lock A took, and a
+	 * writer that holds a group of B and then inserts deadlocks with it
+	 * (OffgridwithJD, review of #2306).
+	 */
+	nruns = 0;
+	runStart = palloc(sizeof(int) * (n + 1));
+	ngroups = 0;
 	i = 0;
 	while (i < n)
 	{
 		int			k = 0;
 		uint64		rows = 0;
+		int			start = ngroups;
 
 		while (i < n)
 		{
@@ -1689,25 +1713,38 @@ pgcolumnar_merge_small_groups_rel(Relation rel, double minFill)
 
 			if (rg->rowCount == 0 || !bms_is_member((int) rg->groupNumber, candidate))
 				break;
-			groups[k] = rg->groupNumber;
-			firstRows[k] = rg->firstRowNumber;
-			rowCounts[k] = rg->rowCount;
+			groups[ngroups + k] = rg->groupNumber;
+			firstRows[ngroups + k] = rg->firstRowNumber;
+			rowCounts[ngroups + k] = rg->rowCount;
 			rows += rg->rowCount;
 			k++;
 			i++;
 		}
 		if (k >= 2 && rows >= threshold)
 		{
-			lock_rewrite_groups(rel, storageId, groups, k);
-			if (ris == NULL)
-				ris = PgColumnarIndexInsertBegin(rel, false);
-			retired += merge_run(rel, ris, storageId, groups, firstRows, rowCounts, k);
+			runStart[nruns++] = start;
+			ngroups += k;
 		}
 		if (k == 0)
 			i++;
 	}
-	if (ris != NULL)
+	runStart[nruns] = ngroups;
+
+	if (nruns > 0)
+	{
+		uint64	   *sorted = palloc(sizeof(uint64) * ngroups);
+		int			r;
+
+		memcpy(sorted, groups, sizeof(uint64) * ngroups);
+		qsort(sorted, ngroups, sizeof(uint64), uint64_cmp_asc);
+		lock_rewrite_groups(rel, storageId, sorted, ngroups);
+		ris = PgColumnarIndexInsertBegin(rel, false);
+		for (r = 0; r < nruns; r++)
+			retired += merge_run(rel, ris, storageId, groups + runStart[r],
+								 firstRows + runStart[r], rowCounts + runStart[r],
+								 runStart[r + 1] - runStart[r]);
 		PgColumnarIndexInsertEnd(ris);
+	}
 
 	COLUMNAR_ASSERT_NO_OVERLAP(storageId);
 	return retired;
