@@ -427,6 +427,7 @@ behaviour, the source of that number is named.
 - [379. test_unlogged.py: unlogged columnar tables, and what a crash leaves of them](#379-test_unloggedpy-unlogged-columnar-tables-and-what-a-crash-leaves-of-them)
 - [380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved](#380-test_moved_row_conflictpy-do-nothing-skips-a-row-an-online-rewrite-moved)
 - [381. test_set_tablespace.py: SET TABLESPACE moves a columnar table](#381-test_set_tablespacepy-set-tablespace-moves-a-columnar-table)
+- [382. test_bitmap_scan.py: bitmap heap scans on a columnar table](#382-test_bitmap_scanpy-bitmap-heap-scans-on-a-columnar-table)
 
 ## 1. How to read a test in here
 
@@ -16446,3 +16447,66 @@ Removal proof, in both harnesses: on main's source 15 checks are red on PG 17 an
 | `test_a_standby_replays_the_move` | the standby replays the move and reads the primary's md5 in the new tablespace |
 | `test_premise_the_restart_recovered` | premise: the restart after the immediate stop ran crash recovery |
 | `test_the_move_survives_an_immediate_stop` | a move followed at once by `pg_ctl stop -m immediate` reads the same rows after the restart |
+
+## 382. test_bitmap_scan.py: bitmap heap scans on a columnar table
+
+The twin of `test/bitmap_scan.sh`, with the same 50 check names (#2108). The access method set no bitmap-scan callback, so the planner never built a Bitmap Heap Scan on a columnar table: GIN and BRIN indexes built but were never read, and btree conditions joined by `OR` or `AND` could not combine. The callbacks are now set for every major. A bitmap block is 291 row numbers; the scan settles a block's visibility at once with `PgColumnarRowsLive` and decodes live rows through the statement's fetch cache. BRIN is told the table's synthetic block count, the blocks of its row numbers, while it builds a bitmap, and through PG 17 the executor's prefetch of bitmap blocks is off for columnar tables.
+
+Every answer is compared with a heap copy by md5, and each plan a comparison relies on is asserted first. The buffer arms count buffers, never time.
+
+Removal proof, the same failing checks in both harnesses, each mutant a `make clean` build. On main, 16 checks on PG 17 and 18: every plan, both block counts and the selective-buffer check. Liveness under the latest snapshot instead of the scan's: the cursor, REPEATABLE READ, SERIALIZABLE and the two parallel checks. Every row a group covers taken as live: 17. Recheck reported false (PG 18) or cleared in the iterator's result (PG 17): the three BRIN answers, the lossy answer and the buffer arm's plan. BRIN told the file's pages: the three BRIN answers. BRIN told the larger of the file's pages and the rows' blocks (PG 16): the buffer arm's two plans and the selective check. The executor's prefetch left on (PG 17): the `effective_io_concurrency` 64 check. Narrowing without `bitmapqualorig`: 7, the decode counter among them. A lossy block offering no rows: 6. The command registry ignored: the cursor. A rescan keeping the old block (PG 18): the semi-join; through 17 the executor hands every block over afresh. Offsets one row too far: 16. No skip past row numbers no group holds: the last-block buffer check. Decoding per row (the fetch cache released before each row) on PG 18: the selective and per-group buffer checks, 14,339 buffers for 291 rows against 1,585 for one; measured with a 120 s statement timeout, because the 900,000-row lossy arm then runs for hours, so it is not in the ledger and the per-group check stays never observed red there.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_bitmap_fixture` | premise: `bm` (pgcolumnar, row groups of 10,000) and `bmh` (heap) each hold 59,295 live rows after 63,000 inserts, a DELETE of `id % 17 = 0` and an UPDATE of `id % 23 = 0`; `bm` has 8 row groups |
+| `test_bitmap_group_boundary_in_block` | premise: a row group's first row number is not a multiple of 291, so a bitmap block spans a group boundary |
+| `test_bitmap_file_smaller_than_blocks` | premise: `bm`'s file has fewer pages than the highest block its item pointers use (15 against 217) |
+| `test_bitmap_brin_plan` | the BRIN range query plans `Bitmap Heap Scan on bm` over `Bitmap Index Scan on bm_ts`. On main: a sequential scan |
+| `test_bitmap_brin` | four BRIN ranges (the start, across a group boundary, the middle, past the file's last page) return heap's rows. Without the block-count fix BRIN stops at the file's 15th page |
+| `test_bitmap_brin_unsummarised` | rows written after the index was built, in a range never summarised, are found |
+| `test_bitmap_brin_last_column` | a BRIN query returning only `pad` rechecks `ts` on every lossy row and returns heap's rows; without `bitmapqualorig` in the scan's column set `ts` reads null |
+| `test_bitmap_gin_plan` | `tags @> ARRAY['t3']` plans a Bitmap Index Scan on the GIN index `bm_tags` |
+| `test_bitmap_gin` | GIN array containment returns heap's rows |
+| `test_bitmap_gin_pending` | rows in GIN's pending list (written after the build) are found |
+| `test_bitmap_fts_plan` | a `tsvector @@ tsquery` query plans a Bitmap Index Scan on `bm_doc` |
+| `test_bitmap_fts` | the full-text query returns heap's rows |
+| `test_bitmap_or_plan` | `a = 1 OR b = 2` plans a BitmapOr of Bitmap Index Scans on `bm_a` and `bm_b` |
+| `test_bitmap_or` | it returns heap's rows |
+| `test_bitmap_and_plan` | `a = 5 AND b = 7` plans a BitmapAnd of the two |
+| `test_bitmap_and` | `(a = 5 AND b = 7) OR (a < 3 AND b < 3)` returns heap's rows |
+| `test_bitmap_decodes` | reading `pad` where `b = 7` logs `decodes 2 of 7 columns` once per row: the recheck column and the one read (#2057's counter) |
+| `test_bitmap_exact_blocks` | EXPLAIN ANALYZE's `Heap Blocks: exact=N` equals the number of distinct blocks of the matching rows' item pointers |
+| `test_bitmap_goes_lossy` | on `lz` (900,000 rows, 3,093 blocks) with `work_mem` 64kB the bitmap reports lossy blocks |
+| `test_bitmap_lossy` | the lossy bitmap returns heap's rows: every row of a lossy block is tried and rechecked |
+| `test_bitmap_lossy_block_sum` | exact plus lossy blocks equal the distinct blocks of the matching rows |
+| `test_bitmap_nl_plan` | a join plans a Nested Loop over a parameterized Bitmap Heap Scan on `bm` |
+| `test_bitmap_nl` | the rescanned bitmap scan returns heap's rows |
+| `test_bitmap_semi_plan` | an EXISTS plans a Nested Loop Semi Join over a parameterized Bitmap Heap Scan, which stops at its first match |
+| `test_bitmap_semi_rescan` | the semi-join finds exactly keys 1 to 9, not 500 and 501, which match nothing: a rescan after a stop part-way through a block returns nothing of the old block |
+| `test_bitmap_parallel_plan` | with parallel costs at 0 and the custom scan off the plan is a Parallel Bitmap Heap Scan and workers are launched |
+| `test_bitmap_parallel` | the parallel bitmap heap scan returns heap's rows |
+| `test_bitmap_prefetch_premise` | premise: 3,000 of `pf`'s rows lie past block 131,072 (`reserve_row_numbers_test` to 45,000,000) |
+| `test_bitmap_prefetch_on` | with `effective_io_concurrency` 64 a bitmap scan over them returns heap's rows. Through PG 17, without turning the executor's prefetch off: `could not open file ... .1 (target block ...)` |
+| `test_bitmap_prefetch_off` | the same with `effective_io_concurrency` 0 |
+| `test_bitmap_prefetch_in_a_scalar_subquery` | the prefetch arm's scan inside a scalar subquery, `effective_io_concurrency` 64, returns heap's rows. The executor-start walk reaches a subplan only through `planstate_tree_walker`'s initPlan and subPlan lists; walking only the outer and inner children failed here with `could not open file ... (target block 154639)` through PG 17 |
+| `test_bitmap_prefetch_in_a_materialized_cte` | the same inside a `MATERIALIZED` CTE |
+| `test_bitmap_own_writes` | in one transaction a bitmap scan sees the transaction's earlier INSERT, UPDATE and DELETE as heap does |
+| `test_bitmap_cursor_plan` | the cursor's query plans a Bitmap Heap Scan |
+| `test_bitmap_cursor` | a cursor declared before those writes and fetched after them does not see them, as heap's does (#2247's registry) |
+| `test_bitmap_cursor_differs` | premise: on heap the cursor's answer differs from the answer after the writes |
+| `test_bitmap_iso_plan` | the isolation arm's read plans a Bitmap Heap Scan on `iv` |
+| `test_bitmap_iso_premise[READ COMMITTED]` | premise: heap's second read inside the open transaction sees the other session's committed DELETE and UPDATEs |
+| `test_bitmap_iso_premise[REPEATABLE READ]` | premise: heap's second read does not see them |
+| `test_bitmap_iso_premise[SERIALIZABLE]` | premise: the same at SERIALIZABLE |
+| `test_bitmap_iso[READ COMMITTED]` | the three reads (before the other session's commit, after it in the same transaction, in a new transaction) equal heap's |
+| `test_bitmap_iso[REPEATABLE READ]` | the same at REPEATABLE READ |
+| `test_bitmap_iso[SERIALIZABLE]` | the same at SERIALIZABLE |
+| `test_bitmap_buffers_plan` | the one-block and one-row queries on `bw` (200,000 rows, an incompressible payload, BRIN with one block per range) are Bitmap Heap Scans of one lossy block returning 291 and 1 rows |
+| `test_bitmap_full_scan_buffers` | premise: the full scan reads more than 400 buffers |
+| `test_bitmap_selective_buffers` | the 291-row BRIN query reads fewer than a tenth of the full scan's buffers |
+| `test_bitmap_last_block_plan` | the query for the last block, which holds rows only to 200,000 of its row numbers up to 200,207, is one lossy block returning 84 rows |
+| `test_bitmap_last_block_buffers` | it reads at most twice the buffers of a full block: a row number no row group holds skips to the next group's first row instead of a catalog read per row |
+| `test_bitmap_per_group_buffers` | 291 rows of one group read at most twice the buffers of one row of it; decoding per row instead of per group fails it |
+| `test_bitmap_no_crash` | no `terminated by signal` in the server log during the module |

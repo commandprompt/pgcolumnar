@@ -41,8 +41,11 @@ CAP = 32 * 1024 * 1024          # COLUMNAR_FETCH_CACHE_MAX_BYTES
 # Custom Scan from k=20. With these rungs FW is a measured 5 rather than a floor.
 LADDER = (1, 2, 5, 10, 20, 40, 60, 80, 100, 150, 200, 300, 400, 600, 900)
 
+# No bitmap scans (#2108): the property is the per-row index fetch's penalty, and a
+# Bitmap Heap Scan is priced apart from it.
 SETS = (
     "SET enable_seqscan = off",
+    "SET enable_bitmapscan = off",
     "SET max_parallel_workers_per_gather = 0",
     "SET random_page_cost = 1.1",
 )

@@ -65,6 +65,24 @@ true until the next version shipped.
   merges nothing. `compact_rewrite` and its return value are unchanged. The
   maintenance daemon does not run it yet. docs/administration.md and
   docs/best-practices.md. `test/row_group_merge.sh` and `test_row_group_merge.py`.
+- Bitmap heap scans on columnar tables (#2108). GIN and BRIN indexes, which are
+  bitmap-only, were built and maintained on every insert but no plan could read
+  them, and btree conditions joined by `OR` or `AND` could not combine with
+  BitmapOr or BitmapAnd. The access method now sets every bitmap callback its
+  major declares (`scan_bitmap_next_block` and `scan_bitmap_next_tuple` on 15 to
+  17, `scan_bitmap_next_tuple` on 18 and 19). A bitmap block is 291 row numbers;
+  the scan settles a block's visibility in one pass, reading each row group's
+  delete marks once and applying the snapshot and #2247's command registry, and
+  decodes live rows through the statement's fetch cache, once per group. Exact and
+  lossy blocks, recheck, rescans and parallel bitmap heap scans work. Two
+  columnar-specific fixes ride with it: BRIN bounds its walk by the table's block
+  count, which for a columnar table is now its row numbers' while BRIN builds a
+  bitmap (a compressed file has 15 pages where its rows fill 217 blocks, and BRIN
+  missed every row past the 15th), and through PostgreSQL 17 the executor's
+  prefetch of bitmap blocks as file pages is off for columnar tables (past row
+  number 38,141,952 it opened a segment that does not exist and failed the query).
+  docs/limitations.md, docs/features.md, docs/ARCHITECTURE.md.
+  `test/bitmap_scan.sh` and `test_bitmap_scan.py`.
 - `TABLESAMPLE` works on a columnar table (#2104). `SYSTEM`, `BERNOULLI`,
   `REPEATABLE`, `tsm_system_rows` and `tsm_system_time` all used to raise `0A000
   TABLESAMPLE is not supported yet`. A block's rows are defined by their item
