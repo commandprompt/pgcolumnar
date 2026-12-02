@@ -3053,4 +3053,9 @@ guard_tests 915
 # and transaction-block controls, older snapshots and an immediate stop. test_native_repack.py stays one test and
 # test_rewrite_storage_oid.py keeps its cases: their VACUUM FULL and CLUSTER arms changed what they assert. By
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7645
+# cluster_tests 7645 -> 7686 for #2107's 41 tests in the new test_parquet_hive_partitioning.py: Hive partition columns
+# inferred from the path by read_parquet(path, hive_partitioning) and the foreign table option (pyarrow md5s, percent
+# decoding, the null marker, a bad cast naming the file, a missing key, a key colliding with a file column, a key above
+# the glob's root, pruning on inferred columns, the s3:// prefix and glob), by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7686

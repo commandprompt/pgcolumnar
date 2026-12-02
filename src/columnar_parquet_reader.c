@@ -6010,8 +6010,17 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 	PG_RETURN_INT64(total);
 }
 
+static char *pq_partition_root(const char *path);
+static bool *pq_hive_partition_mask(List *files, const char *root,
+									TupleDesc tupdesc, int *ncols);
+static int64 pq_read_file_partitioned(const char *file, const char *root,
+									  TupleDesc tupdesc, TupleTableSlot *slot,
+									  PqRowSink sink, void *sinkarg,
+									  const bool *partMask, const char *caller);
+
 /*
  * pgcolumnar.read_parquet(path text [, field_ids int[]]) returns setof record
+ * pgcolumnar.read_parquet(path text, hive_partitioning boolean) returns setof record
  *
  * Stream a server-side Parquet file's rows in place, without importing. The caller
  * supplies a column definition list:
@@ -6025,6 +6034,11 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
  * projection that reads only those columns, in the given order, regardless of the
  * file's own column order (#388 phase 3c). Superuser only (reads a server-side
  * file); materialize-mode SRF.
+ *
+ * With hive_partitioning true (#2107), a declared column whose name is a
+ * key=value directory component below the path's root reads its value from the
+ * path (pq_hive_partition_mask), and the other columns bind as without it. All
+ * three overloads share this entry; the second argument's type tells them apart.
  */
 Datum
 pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
@@ -6040,9 +6054,15 @@ pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
 	ListCell   *lc;
 	int		   *field_ids = NULL;
 	int			nfield = 0;
+	bool		hiveArg = (PG_NARGS() >= 2 &&
+						   get_fn_expr_argtype(fcinfo->flinfo, 1) == BOOLOID);
+	bool		hive = hiveArg && PG_GETARG_BOOL(1);
+	char	   *root;
+	bool	   *partMask = NULL;
+	int			nPart = 0;
 
 	/* optional field_ids int[]: switches binding from positional to by-field-id */
-	if (PG_NARGS() >= 2 && !PG_ARGISNULL(1))
+	if (PG_NARGS() >= 2 && !hiveArg && !PG_ARGISNULL(1))
 	{
 		ArrayType  *arr = PG_GETARG_ARRAYTYPE_P(1);
 		Datum	   *elems;
@@ -6083,6 +6103,7 @@ pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
 				 errhint("Call it as SELECT * FROM pgcolumnar.read_parquet(path) AS t(col1 type1, ...).")));
 
 	files = pq_resolve_paths(path, NULL);
+	root = pq_partition_root(path);
 
 	oldContext = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
 	retdesc = CreateTupleDescCopy(retdesc);
@@ -6093,6 +6114,8 @@ pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
 	MemoryContextSwitchTo(oldContext);
 
 	slot = MakeSingleTupleTableSlot(retdesc, &TTSOpsVirtual);
+	if (hive)
+		partMask = pq_hive_partition_mask(files, root, retdesc, &nPart);
 
 	/* read each resolved file into the one tuplestore; the per-file decode is
 	 * bounded by fileCtx, reset between files. Every file is bound against the
@@ -6104,10 +6127,15 @@ pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
 	{
 		MemoryContext old = MemoryContextSwitchTo(fileCtx);
 
-		(void) pq_read_file_into((char *) lfirst(lc), retdesc, slot,
-								 pq_tuplestore_sink, tupstore, field_ids, nfield,
-								 NULL, NULL, 0, false, NULL, 0, NULL, NULL,
-								 "pgcolumnar.read_parquet");
+		if (field_ids != NULL)
+			(void) pq_read_file_into((char *) lfirst(lc), retdesc, slot,
+									 pq_tuplestore_sink, tupstore, field_ids, nfield,
+									 NULL, NULL, 0, false, NULL, 0, NULL, NULL,
+									 "pgcolumnar.read_parquet");
+		else
+			(void) pq_read_file_partitioned((char *) lfirst(lc), root, retdesc,
+											slot, pq_tuplestore_sink, tupstore,
+											partMask, "pgcolumnar.read_parquet");
 		MemoryContextSwitchTo(old);
 		MemoryContextReset(fileCtx);
 	}
@@ -6445,7 +6473,9 @@ typedef struct PqFdwScanState
 	MemoryContext fileCtx;		/* per-file decode buffers; reset per file */
 
 	/* partition machinery, compiled once, applied to each file */
+	char	   *partRoot;		/* the path's partition root (pq_partition_root) */
 	bool	   *partMask;
+	bool		partInferred;	/* partMask came from hive_partitioning (#2107) */
 	int			nPart;
 	List	   *partQuals;
 	TupleTableSlot *partSlot;
@@ -6505,12 +6535,31 @@ pqfdw_get_path(Oid foreigntableid)
 }
 
 /*
+ * The hive_partitioning table option (#2107): false when unset. The validator
+ * refused any other value, so a failed parse means the catalog was written
+ * around it, and it is refused the same way.
+ */
+static bool
+pqfdw_hive_partitioning(Oid foreigntableid)
+{
+	char	   *raw = pqfdw_get_option(foreigntableid, "hive_partitioning");
+	bool		on = false;
+
+	if (raw != NULL && !parse_bool(raw, &on))
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+				 errmsg("invalid value for option \"hive_partitioning\": \"%s\"", raw),
+				 errhint("Valid values are \"true\" and \"false\".")));
+	return on;
+}
+
+/*
  * Hive-style partitioning: a path like /data/events/dt=2026-01-01/region=eu/f.parquet
- * carries column values in its directory names. The columns are DECLARED, through
- * the partition_columns table option, rather than inferred from the tree. Inference
- * would mean guessing which components are partitions, and a wrong guess silently
- * changes which rows a query returns, the same reason read_parquet requires a
- * column definition list instead of inferring one.
+ * carries column values in its directory names. Here the columns are DECLARED,
+ * through the partition_columns table option. Inference guesses which components
+ * are partitions, and a wrong guess silently changes which rows a query returns,
+ * so it is opt-in: the hive_partitioning option (#2107, pq_hive_partition_mask),
+ * which still infers only columns the table declares.
  *
  * Returns a natts-sized mask of which attributes are partition columns, and NULL
  * when the option is unset. Unknown names are an error: a typo must not silently
@@ -6662,39 +6711,23 @@ pq_percent_decode(const char *src, const char *file)
 }
 
 /*
- * Read one file's partition values out of its path.
+ * The directory part of a file's path below the partition root, as a palloc'd
+ * string of '/'-separated components (possibly empty).
  *
- * Every declared partition column must appear as a `name=value` directory
- * component, and a file that is missing one is an error rather than a null: a
- * tree that does not match what the table declares is a mistake worth reporting,
- * not rows with holes in them. Values are converted with the column's own input
- * function, so the declared type decides what a directory name means, and a value
- * that will not convert raises through the normal input-function error.
- *
- * The value text is percent-decoded (see pq_percent_decode). Hive percent-encodes
- * characters that cannot appear in a path component, so a value written as a%3Db
- * is read as the string "a=b".
+ * Only the directory components between the declared root and the file are
+ * partition components. Scanning the whole absolute path would let a component
+ * above the root decide a column (a root under /exports/region=eu would set
+ * "region" for every file), and would let a file literally named
+ * dt=2026-01-02.parquet set "dt" from its own basename.
  */
-static void
-pqfdw_partition_values(const char *root, const char *file, TupleDesc tupdesc,
-					   const bool *partMask, Datum *vals, bool *have,
-					   bool *isnull)
+static char *
+pq_partition_dirs(const char *root, const char *file)
 {
 	size_t		rootlen = strlen(root);
 	const char *rel = file;
 	char	   *work;
 	char	   *base;
-	char	   *comp;
-	char	   *save = NULL;
-	int			i;
 
-	/*
-	 * Only the directory components between the declared root and the file are
-	 * partition components. Scanning the whole absolute path would let a
-	 * component above the root decide a column (a root under /exports/region=eu
-	 * would set "region" for every file), and would let a file literally named
-	 * dt=2026-01-02.parquet set "dt" from its own basename.
-	 */
 	if (strncmp(file, root, rootlen) == 0)
 		rel = file + rootlen;
 	work = pstrdup(rel);
@@ -6703,6 +6736,147 @@ pqfdw_partition_values(const char *root, const char *file, TupleDesc tupdesc,
 		*base = '\0';			/* drop the file name itself */
 	else
 		*work = '\0';			/* the file sits directly in the root */
+	return work;
+}
+
+/*
+ * The partition root of a path option or read_parquet argument (#2107): the
+ * path itself for a file, a directory or a prefix, and for a pattern the literal
+ * head up to the last '/' before the first glob character. A file the pattern
+ * matches starts with that head, so the components after it are the ones the
+ * pattern walked, and only those can be partition components. Before #2107 the
+ * foreign table used the whole pattern as its root, which no file starts with,
+ * so every component of the absolute path counted, including those above it.
+ *
+ * A local pattern is globbed in its folded form (pq_local_glob_fold), so the
+ * files it returns start with the folded head, and the root is taken from that.
+ */
+static char *
+pq_partition_root(const char *path)
+{
+	const char *p;
+	const char *meta;
+
+	path = PgColumnarS3Alias(path);
+	if (PgColumnarPathIsRemote(path))
+		meta = pq_remote_glob_start(path);
+	else if (pq_has_glob_meta(path))
+	{
+		path = pq_local_glob_fold(path);
+		meta = strpbrk(path, "*?[");
+	}
+	else
+		meta = NULL;
+	if (meta == NULL)
+		return pstrdup(path);
+	for (p = meta; p > path && *p != '/'; p--)
+		;
+	return pnstrdup(path, (*p == '/') ? (p - path) + 1 : 0);
+}
+
+/*
+ * The partition columns hive_partitioning infers (#2107): every declared column
+ * whose name is the key of a key=value directory component, below the root, of
+ * any of the files. Keys are taken from all the files, not the first, so the
+ * answer does not depend on listing order; a file that then lacks one of them
+ * is refused by pqfdw_partition_values, naming it. Nothing is opened: the paths
+ * alone decide, so the mask is ready before the first file is, and the foreign
+ * table can prune on it.
+ *
+ * Returns a natts-sized mask, or NULL when no declared column is a key, in which
+ * case the read is an ordinary one. Keys no declared column names are ignored,
+ * as a column the query does not declare is.
+ */
+static bool *
+pq_hive_partition_mask(List *files, const char *root, TupleDesc tupdesc,
+					   int *ncols)
+{
+	bool	   *mask = (bool *) palloc0(sizeof(bool) * Max(tupdesc->natts, 1));
+	ListCell   *lc;
+
+	*ncols = 0;
+	foreach(lc, files)
+	{
+		char	   *work = pq_partition_dirs(root, (const char *) lfirst(lc));
+		char	   *save = NULL;
+		char	   *comp;
+
+		for (comp = strtok_r(work, "/", &save); comp != NULL;
+			 comp = strtok_r(NULL, "/", &save))
+		{
+			char	   *eq = strchr(comp, '=');
+			int			i;
+
+			if (eq == NULL || eq == comp)
+				continue;
+			for (i = 0; i < tupdesc->natts; i++)
+			{
+				Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+				if (att->attisdropped || mask[i])
+					continue;
+				if (strlen(NameStr(att->attname)) == (size_t) (eq - comp) &&
+					strncmp(NameStr(att->attname), comp, eq - comp) == 0)
+				{
+					mask[i] = true;
+					(*ncols)++;
+				}
+			}
+		}
+		pfree(work);
+	}
+	if (*ncols == 0)
+	{
+		pfree(mask);
+		return NULL;
+	}
+	return mask;
+}
+
+/* error context for a partition value that does not convert (#2107) */
+typedef struct PqPartCastArg
+{
+	const char *file;
+	const char *column;
+	const char *value;
+}			PqPartCastArg;
+
+static void
+pq_partition_cast_context(void *arg)
+{
+	PqPartCastArg *a = (PqPartCastArg *) arg;
+
+	errcontext("partition column \"%s\" value \"%s\" in file \"%s\"",
+			   a->column, a->value, a->file);
+}
+
+/*
+ * Read one file's partition values out of its path.
+ *
+ * Every declared partition column must appear as a `name=value` directory
+ * component, and a file that is missing one is an error rather than a null: a
+ * tree that does not match what the table declares is a mistake worth reporting,
+ * not rows with holes in them. Values are converted with the column's own input
+ * function, so the declared type decides what a directory name means, and a value
+ * that will not convert raises through the normal input-function error, with a
+ * context line naming the file, the column and the value (#2107).
+ *
+ * The value text is percent-decoded (see pq_percent_decode). Hive percent-encodes
+ * characters that cannot appear in a path component, so a value written as a%3Db
+ * is read as the string "a=b".
+ *
+ * inferred says the mask came from hive_partitioning rather than from the
+ * partition_columns option, for the hint of the missing-component error.
+ */
+static void
+pqfdw_partition_values(const char *root, const char *file, TupleDesc tupdesc,
+					   const bool *partMask, Datum *vals, bool *have,
+					   bool *isnull, bool inferred)
+{
+	char	   *work = pq_partition_dirs(root, file);
+	char	   *comp;
+	char	   *save = NULL;
+	int			i;
 
 	for (i = 0; i < tupdesc->natts; i++)
 	{
@@ -6746,10 +6920,17 @@ pqfdw_partition_values(const char *root, const char *file, TupleDesc tupdesc,
 				{
 					Oid			infunc;
 					Oid			ioparam;
+					PqPartCastArg cast = {file, NameStr(att->attname), decoded};
+					ErrorContextCallback cb;
 
+					cb.callback = pq_partition_cast_context;
+					cb.arg = &cast;
+					cb.previous = error_context_stack;
+					error_context_stack = &cb;
 					getTypeInputInfo(att->atttypid, &infunc, &ioparam);
 					vals[i] = OidInputFunctionCall(infunc, decoded, ioparam,
 												   att->atttypmod);
+					error_context_stack = cb.previous;
 					isnull[i] = false;
 				}
 				have[i] = true;
@@ -6765,8 +6946,164 @@ pqfdw_partition_values(const char *root, const char *file, TupleDesc tupdesc,
 					(errcode(ERRCODE_FDW_INVALID_DATA_TYPE),
 					 errmsg("file \"%s\" has no \"%s=\" directory component",
 							file, NameStr(TupleDescAttr(tupdesc, i)->attname)),
+					 inferred ?
+					 errhint("With hive_partitioning, every file must carry a directory component for each partition key another file of the path has.") :
 					 errhint("Every file under a partitioned path must carry a directory component for each column in \"partition_columns\".")));
 	}
+}
+
+/*
+ * A partition column that the file also holds as a top-level column (#2107).
+ * Which value would the row get? Spark refuses this ("Found duplicate column(s)
+ * in the data schema and the partition schema"), and so does this reader: a
+ * precedence rule would pick one silently, and either choice reads some tree
+ * wrong. The check is by name, whatever the binding, because the clash is about
+ * the meaning of the name, not about where a leaf sits.
+ */
+static void
+pq_partition_collision(const PqFile *pf, TupleDesc tupdesc, const bool *partMask,
+					   const char *file, bool inferred)
+{
+	int			j;
+	int			i;
+
+	for (j = 1; j < pf->nelems; j++)
+	{
+		if (pf->elems[j].parent != 0 || pf->elems[j].name == NULL)
+			continue;
+		for (i = 0; i < tupdesc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+			if (!partMask[i] || att->attisdropped)
+				continue;
+			if (strcmp(NameStr(att->attname), pf->elems[j].name) == 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_AMBIGUOUS_COLUMN),
+						 errmsg("column \"%s\" is both a Hive partition key and a column of Parquet file \"%s\"",
+								NameStr(att->attname), file),
+						 inferred ?
+						 errhint("Read the file's column without hive_partitioning, or rename one of the two.") :
+						 errhint("Leave the column out of \"partition_columns\" to read the file's column, or rename one of the two.")));
+		}
+	}
+}
+
+/*
+ * Detection without inference (#2107). With hive_partitioning off, a declared
+ * column that the file does not hold but that is a key=value directory component
+ * below the root is refused by the binder as any missing column is. That
+ * refusal gets a context line naming the key and the option: the reader saw the
+ * tree is partitioned, and says so, but does not read the column from the path
+ * unasked. -> the first such column's name, or NULL.
+ */
+static const char *
+pq_hive_hint_column(const PqFile *pf, TupleDesc tupdesc, const char *root,
+					const char *file)
+{
+	char	   *work = pq_partition_dirs(root, file);
+	char	   *save = NULL;
+	char	   *comp;
+
+	for (comp = strtok_r(work, "/", &save); comp != NULL;
+		 comp = strtok_r(NULL, "/", &save))
+	{
+		char	   *eq = strchr(comp, '=');
+		int			i;
+		int			j;
+
+		if (eq == NULL || eq == comp)
+			continue;
+		*eq = '\0';
+		for (i = 0; i < tupdesc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+			bool		inFile = false;
+
+			if (att->attisdropped || strcmp(NameStr(att->attname), comp) != 0)
+				continue;
+			for (j = 1; j < pf->nelems && !inFile; j++)
+				inFile = (pf->elems[j].parent == 0 && pf->elems[j].name != NULL &&
+						  strcmp(pf->elems[j].name, comp) == 0);
+			if (!inFile)
+				return NameStr(att->attname);
+		}
+	}
+	return NULL;
+}
+
+typedef struct PqHiveHintArg
+{
+	const char *column;
+	const char *how;
+}			PqHiveHintArg;
+
+static void
+pq_hive_hint_context(void *arg)
+{
+	PqHiveHintArg *a = (PqHiveHintArg *) arg;
+
+	errcontext("\"%s\" is a Hive partition key in the path; read it with %s",
+			   a->column, a->how);
+}
+
+/*
+ * read_parquet's per-file read when it binds by column list rather than by field
+ * id (#2107): pq_read_file_into's sequence, plus the partition values of the
+ * file's path when partMask is set, or the Hive-key context line on a binding
+ * error when it is not. The values are read before the file is opened, so a
+ * file missing a key or holding a bad value is refused without any I/O.
+ */
+static int64
+pq_read_file_partitioned(const char *file, const char *root, TupleDesc tupdesc,
+						 TupleTableSlot *slot, PqRowSink sink, void *sinkarg,
+						 const bool *partMask, const char *caller)
+{
+	PqSource	src;
+	PqFile		pf;
+	ImpTop	   *tops;
+	ImpLeaf    *leaves;
+	int			ntops;
+	int64		n;
+	Datum	   *vals = NULL;
+	bool	   *have = NULL;
+	bool	   *isnull = NULL;
+
+	if (partMask != NULL)
+	{
+		vals = (Datum *) palloc0(sizeof(Datum) * Max(tupdesc->natts, 1));
+		have = (bool *) palloc0(sizeof(bool) * Max(tupdesc->natts, 1));
+		isnull = (bool *) palloc0(sizeof(bool) * Max(tupdesc->natts, 1));
+		pqfdw_partition_values(root, file, tupdesc, partMask, vals, have,
+							   isnull, true);
+	}
+	pq_source_open_cfg(file, &src, &pf, NULL);
+	pq_check_row_groups(&pf, file);
+	if (partMask != NULL)
+	{
+		pq_partition_collision(&pf, tupdesc, partMask, file, true);
+		tops = build_imp_targets(tupdesc, &pf, file, &leaves, &ntops, partMask,
+								 caller);
+	}
+	else
+	{
+		PqHiveHintArg hint = {pq_hive_hint_column(&pf, tupdesc, root, file),
+		"hive_partitioning => true"};
+		ErrorContextCallback cb;
+
+		cb.callback = pq_hive_hint_context;
+		cb.arg = &hint;
+		cb.previous = error_context_stack;
+		if (hint.column != NULL)
+			error_context_stack = &cb;
+		tops = build_imp_targets(tupdesc, &pf, file, &leaves, &ntops, NULL,
+								 caller);
+		error_context_stack = cb.previous;
+	}
+	n = pq_read_rows(&pf, &src, tops, ntops, leaves, slot, sink, sinkarg,
+					 NULL, NULL, vals, have, isnull, 0, pf.nrowgroups, NULL, 0);
+	pq_source_close(&src);
+	return n;
 }
 
 /*
@@ -7397,8 +7734,9 @@ pqfdw_open_next_file(PqFdwScanState *st)
 			st->partVals = (Datum *) palloc0(sizeof(Datum) * Max(st->tupdesc->natts, 1));
 			st->partHas = (bool *) palloc0(sizeof(bool) * Max(st->tupdesc->natts, 1));
 			st->partNull = (bool *) palloc0(sizeof(bool) * Max(st->tupdesc->natts, 1));
-			pqfdw_partition_values(st->path, file, st->tupdesc, st->partMask,
-								   st->partVals, st->partHas, st->partNull);
+			pqfdw_partition_values(st->partRoot, file, st->tupdesc, st->partMask,
+								   st->partVals, st->partHas, st->partNull,
+								   st->partInferred);
 			if (pqfdw_partition_excludes_file(st->node, st->partSlot, st->partQuals,
 											  st->tupdesc, st->partVals, st->partHas,
 											  st->partNull))
@@ -7418,9 +7756,32 @@ pqfdw_open_next_file(PqFdwScanState *st)
 		st->filesRead++;
 		pq_source_open_cfg(file, &st->src, &st->pf, &st->oscfg);
 		pq_check_row_groups(&st->pf, file);
-		st->tops = build_imp_targets(st->tupdesc, &st->pf, file, &st->leaves,
-									 &st->ntops, st->partMask,
-									 "the pgcolumnar_parquet foreign-data wrapper");
+		if (st->partMask != NULL)
+		{
+			pq_partition_collision(&st->pf, st->tupdesc, st->partMask, file,
+								   st->partInferred);
+			st->tops = build_imp_targets(st->tupdesc, &st->pf, file, &st->leaves,
+										 &st->ntops, st->partMask,
+										 "the pgcolumnar_parquet foreign-data wrapper");
+		}
+		else
+		{
+			/* a binding error names a Hive key the table did not ask for */
+			PqHiveHintArg hint = {pq_hive_hint_column(&st->pf, st->tupdesc,
+													  st->partRoot, file),
+			"the table option hive_partitioning 'true'"};
+			ErrorContextCallback cb;
+
+			cb.callback = pq_hive_hint_context;
+			cb.arg = &hint;
+			cb.previous = error_context_stack;
+			if (hint.column != NULL)
+				error_context_stack = &cb;
+			st->tops = build_imp_targets(st->tupdesc, &st->pf, file, &st->leaves,
+										 &st->ntops, NULL,
+										 "the pgcolumnar_parquet foreign-data wrapper");
+			error_context_stack = cb.previous;
+		}
 
 		/* projection: decode only referenced columns (same set each file) */
 		st->needTop = pqfdw_compute_needed(st->node, st->tops, st->ntops, &nNeeded);
@@ -7522,7 +7883,14 @@ pqfdwBeginForeignScan(ForeignScanState *node, int eflags)
 	st->files = files;
 	st->nfiles = list_length(files);
 
+	st->partRoot = pq_partition_root(path);
 	partMask = pqfdw_partition_mask(RelationGetRelid(rel), tupdesc, &nPart);
+	if (partMask == NULL && pqfdw_hive_partitioning(RelationGetRelid(rel)))
+	{
+		/* inferred from the listed paths, before any file is opened (#2107) */
+		partMask = pq_hive_partition_mask(files, st->partRoot, tupdesc, &nPart);
+		st->partInferred = (partMask != NULL);
+	}
 	st->partMask = partMask;
 	st->nPart = nPart;
 	if (partMask != NULL)
@@ -7706,8 +8074,8 @@ pgcolumnar_parquet_fdw_handler(PG_FUNCTION_ARGS)
 }
 
 /*
- * Option validator: the accepted options are "path" and "partition_columns" on a
- * foreign table. Server, wrapper, and user-mapping objects take no options.
+ * Option validator: the accepted options are "path", "partition_columns" and
+ * "hive_partitioning" (#2107) on a foreign table. Server, wrapper, and user-mapping objects take no options.
  */
 Datum
 pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
@@ -7715,6 +8083,8 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 	List	   *options = untransformRelOptions(PG_GETARG_DATUM(0));
 	Oid			catalog = PG_GETARG_OID(1);
 	ListCell   *lc;
+	bool		hiveOn = false;
+	bool		hasPartCols = false;
 
 	foreach(lc, options)
 	{
@@ -7728,9 +8098,21 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 						 errmsg("\"path\" option cannot be empty")));
 		}
 		else if (catalog == ForeignTableRelationId &&
+				 strcmp(def->defname, "hive_partitioning") == 0)
+		{
+			if (!parse_bool(defGetString(def), &hiveOn))
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+						 errmsg("invalid value for option \"hive_partitioning\": \"%s\"",
+								defGetString(def)),
+						 errhint("Valid values are \"true\" and \"false\".")));
+		}
+		else if (catalog == ForeignTableRelationId &&
 				 strcmp(def->defname, "partition_columns") == 0)
 		{
 			List	   *names = NIL;
+
+			hasPartCols = true;
 
 			if (defGetString(def)[0] == '\0')
 				ereport(ERROR,
@@ -7792,11 +8174,22 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 			ereport(ERROR,
 					(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 					 errmsg("invalid option \"%s\"", def->defname),
-					 errhint("Foreign tables accept \"path\" and \"partition_columns\"; "
+					 errhint("Foreign tables accept \"path\", \"partition_columns\" and \"hive_partitioning\"; "
 							 "servers accept \"endpoint\" and \"region\"; user mappings "
 							 "accept \"access_key_id\", \"secret_access_key\", "
 							 "\"session_token\", and \"credentials_required\".")));
 	}
+
+	/*
+	 * hive_partitioning infers the partition columns and partition_columns
+	 * names them: two answers to one question (#2107). The validator sees the
+	 * whole resulting list on CREATE and on ALTER, so the pair is refused here.
+	 */
+	if (hiveOn && hasPartCols)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_INCONSISTENT_DESCRIPTOR_INFORMATION),
+				 errmsg("options \"hive_partitioning\" and \"partition_columns\" cannot both be set"),
+				 errhint("hive_partitioning 'true' infers the partition columns from the path; partition_columns names them.")));
 
 	PG_RETURN_VOID();
 }

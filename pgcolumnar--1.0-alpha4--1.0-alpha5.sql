@@ -2535,3 +2535,14 @@ COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
 -- READ reads it to tell a moved row from one another transaction changed. Groups
 -- that exist at upgrade stay NULL, as every group a normal write makes.
 ALTER TABLE pgcolumnar.row_group ADD COLUMN IF NOT EXISTS source_xmin xid8;
+
+-- read_parquet(path, hive_partitioning) reads Hive partition columns from the
+-- path (#2107). pgcolumnar--1.0-alpha5.sql defines it too, so a fresh install and
+-- an upgraded one converge.
+CREATE FUNCTION pgcolumnar.read_parquet(path text, hive_partitioning boolean)
+	RETURNS SETOF record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_read_parquet';
+
+COMMENT ON FUNCTION pgcolumnar.read_parquet(text, boolean)
+	IS 'read a Parquet file, directory, or glob in place as a set of rows; with hive_partitioning true, a declared column whose name is a key=value directory below the path reads its value from the path (percent-decoded, __HIVE_DEFAULT_PARTITION__ as NULL), e.g. SELECT * FROM pgcolumnar.read_parquet(''/data/t/*/*.parquet'', hive_partitioning => true) AS t(id int, year int) (#2107)';

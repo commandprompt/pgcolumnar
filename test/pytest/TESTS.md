@@ -430,6 +430,7 @@ behaviour, the source of that number is named.
 - [382. test_bitmap_scan.py: bitmap heap scans on a columnar table](#382-test_bitmap_scanpy-bitmap-heap-scans-on-a-columnar-table)
 - [383. test_create_with_options.py: storage options in CREATE TABLE ... WITH and ALTER TABLE ... SET, and a partitioned parent's defaults](#383-test_create_with_optionspy-storage-options-in-create-table--with-and-alter-table--set-and-a-partitioned-parents-defaults)
 - [384. test_vacuum_full.py: VACUUM FULL and CLUSTER rewrite a columnar table](#384-test_vacuum_fullpy-vacuum-full-and-cluster-rewrite-a-columnar-table)
+- [385. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path](#385-test_parquet_hive_partitioningpy-hive-partition-columns-inferred-from-the-path)
 
 ## 1. How to read a test in here
 
@@ -16614,3 +16615,55 @@ Removal proof, in both harnesses with the same red sets: on main's source 27 che
 | `test_cluster_at_repeatable_read_after_a_concurrent_insert` | CLUSTER in a REPEATABLE READ transaction whose snapshot predates another session's insert raises 40001 (#2167) |
 | `test_premise_the_vacuum_full_restart_recovered` | premise: the restart after the immediate stop ran crash recovery |
 | `test_the_rewrite_survives_an_immediate_stop` | VACUUM FULL and CLUSTER followed at once by `pg_ctl stop -m immediate` read the same rows, in order and through the index, after the restart |
+
+## 385. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path
+
+The twin of `test/parquet_hive_partitioning.sh`, with the same 41 check names (#2107). Over a tree written as `year=2024/region=eu/d=2024-03-01/part-0.parquet`, a declared partition column failed as a column the file lacks: `read_parquet` could not read it, and the foreign table read it only through `partition_columns`. `read_parquet(path, hive_partitioning => true)` and the table option `hive_partitioning 'true'` now read every declared column whose name is a `key=value` directory below the path's root (for a glob, its literal head). The value is percent-decoded, `__HIVE_DEFAULT_PARTITION__` is NULL, and a bad cast names the file. A file missing a key is refused (HV004), and a file column with a key's name too (42702). Off, the refusal names the key and the option. On the foreign table a predicate on an inferred column prunes files, read from EXPLAIN's `Files` and `Files Pruned`. Every md5 is checked against pyarrow's own dataset read of the tree, and the object-store arms read the same tree through the local SigV4 fixture server on a private cluster.
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, the same names in each: main's `src` reddens 33; with partition values not percent-decoded (M1) 12; with `__HIVE_DEFAULT_PARTITION__` read as text (M2) 12; with pruning that also skips the matching files (M3) 8, the counters and the pruned rows; with each key=value assigned to the next partition column rather than the one it names (M4) 1, the arm that declares the columns out of path order; with read_parquet ignoring `hive_partitioning` (M5) 15; with the name collision not refused (M6) 2; with the glob's literal head not taken as the root (M7) 1; with the bad-cast context line dropped (M8) 1; with the Hive-key context line never attached (M9) 1; with the foreign table ignoring its option (M10) 11. The 8 that nothing reddens are the 6 premises and two controls: with the option off, read_parquet and the foreign table still refuse a declared partition column.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_pyarrow_wrote_sixteen_files` | premise: pyarrow wrote 16 files three directory levels deep |
+| `test_premise_the_tree_holds_an_encoded_value_and_the_null_marker` | premise: the tree holds an encoded value and the null marker |
+| `test_premise_the_files_hold_only_id_and_amount` | premise: the files themselves hold only id and amount |
+| `test_premise_pyarrow_gave_an_md5` | premise: pyarrow's dataset read gave an md5 for the whole tree |
+| `test_read_parquet_over_a_hive_glob_matches_pyarrow` | read_parquet over a hive glob with hive_partitioning => true matches pyarrow's dataset read |
+| `test_read_parquet_over_the_directory_reads_the_same_rows` | read_parquet over the tree's directory reads the same rows |
+| `test_an_int_partition_column_is_typed` | an int partition column is typed: year = 2023 counts 240 rows |
+| `test_a_date_partition_column_compares_as_a_date` | a date partition column compares as a date |
+| `test_a_percent_encoded_value_reads_decoded` | a percent-encoded value reads decoded: us%2Fwest is us/west, a%20b%25c is a b%c |
+| `test_the_default_partition_reads_as_null` | __HIVE_DEFAULT_PARTITION__ reads as NULL, not as text |
+| `test_nested_levels_come_from_their_own_directories` | nested levels: each row's year, region and d come from its own directories |
+| `test_the_partition_columns_may_sit_anywhere` | the partition columns may sit anywhere in the column list |
+| `test_hive_partitioning_false_reads_as_the_one_argument_form` | hive_partitioning => false reads as the one-argument form |
+| `test_without_hive_partitioning_a_partition_column_is_still_refused` | without hive_partitioning a partition column is still refused |
+| `test_the_refusal_names_the_hive_key_and_the_option` | the refusal says region is a Hive key of the path and names hive_partitioning |
+| `test_a_partition_value_that_does_not_cast_raises_22p02` | a partition value that does not cast raises the type's own error (22P02) |
+| `test_the_bad_cast_error_names_the_file_and_the_column` | the bad-cast error names the file and the column |
+| `test_a_file_column_named_like_a_partition_key_is_refused` | a file column named like a partition key is refused (42702) |
+| `test_the_name_collision_error_names_the_column_and_the_file` | the name-collision error names the column and the file |
+| `test_a_file_missing_a_partition_level_is_refused_naming_it` | a file missing a partition level the others carry is refused naming it |
+| `test_a_column_neither_in_the_file_nor_a_key_gets_the_existing_error` | a declared column neither in the file nor a partition key gets the existing error |
+| `test_a_key_above_the_globs_root_is_not_a_partition_value` | a key=value component above the glob's root is not a partition value |
+| `test_a_foreign_table_with_hive_partitioning_matches_pyarrow` | a foreign table with hive_partitioning 'true' matches pyarrow's dataset read |
+| `test_a_foreign_table_over_the_glob_reads_the_same_rows` | a foreign table over the glob reads the same rows |
+| `test_hive_partitioning_false_reads_the_file_columns` | hive_partitioning 'false' reads the file columns as with no option |
+| `test_a_foreign_table_without_the_option_still_refuses` | a foreign table without the option still refuses the partition column |
+| `test_hive_partitioning_takes_a_boolean` | hive_partitioning takes a boolean (HV024) |
+| `test_hive_partitioning_with_partition_columns_is_refused` | hive_partitioning with partition_columns is refused (HV021) |
+| `test_with_no_partition_predicate_every_file_opens` | with no partition predicate every file opens (Files 16, Files Pruned 0) |
+| `test_a_point_predicate_opens_only_the_matching_files` | a point predicate year = 2023 opens only the 8 matching files |
+| `test_the_pruned_scan_returns_pyarrows_rows` | the pruned scan returns exactly pyarrow's year = 2023 rows |
+| `test_a_three_column_point_predicate_opens_one_file` | a three-column point predicate opens one file |
+| `test_an_in_list_on_the_decoded_value_prunes` | an IN list on the decoded value prunes to its 8 files |
+| `test_a_range_on_the_date_column_prunes` | a range on the date column prunes to its 8 files |
+| `test_region_is_null_opens_only_the_default_partition_files` | region IS NULL opens only the 4 default-partition files |
+| `test_and_returns_pyarrows_null_region_rows` | and returns exactly pyarrow's NULL-region rows |
+| `test_premise_the_object_store_fixture_server_is_up` | premise: the object-store fixture server is up |
+| `test_premise_the_cluster_answers_after_the_restart` | premise: the cluster answers after the restart with the S3 environment |
+| `test_read_parquet_over_an_s3_prefix_matches_pyarrow` | read_parquet over an s3:// prefix with hive_partitioning matches pyarrow's dataset read |
+| `test_read_parquet_over_an_s3_glob_matches_pyarrow` | read_parquet over an s3:// glob with hive_partitioning matches pyarrow's dataset read |
+| `test_a_remote_foreign_table_prunes_by_an_inferred_column` | a remote foreign table prunes by an inferred column (Files 8, Files Pruned 8) |
