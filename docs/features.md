@@ -148,8 +148,9 @@ A method that does not work belongs in limitations.md, with its own evidence.
   fetch that checks the snapshot. An index-only answer therefore never returns a
   row the snapshot cannot see. On by default (`pgcolumnar.enable_index_only_scan`).
 
-Index methods that build but that no plan uses are described in
-[limitations](limitations.md#gin-and-brin-build-and-no-plan-can-use-them).
+GIN and BRIN indexes, and btree conditions combined with BitmapOr and BitmapAnd,
+are read through bitmap heap scans (#2108). How they differ from heap is described
+in [limitations](limitations.md#gin-and-brin-are-read-through-bitmap-heap-scans).
 
 ## Projections
 
