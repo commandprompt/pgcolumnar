@@ -16776,7 +16776,7 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, 
 
 | test | what it holds |
 | --- | --- |
-| `test_premise_export_writes_every_row` | premise: export_parquet writes every source row |
+| `test_premise_export_parquet_writes_every_row` | premise: export_parquet writes every source row |
 | `test_premise_schema_lists_six_columns` | premise: parquet_schema lists the source's six columns in table order |
 | `test_premise_first_and_last_names_differ` | premise: first_name differs from last_name on every source row |
 | `test_premise_names_file` | premise: export_parquet writes the two-column names file |

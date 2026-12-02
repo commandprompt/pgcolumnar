@@ -307,7 +307,7 @@ def pbn_pa(pbn):
 
 # ---- premises ----------------------------------------------------------------
 
-def test_premise_export_writes_every_row(pbn, expect):
+def test_premise_export_parquet_writes_every_row(pbn, expect):
     expect.text(pbn["export"], "500", "premise: export_parquet writes every source row")
 
 
