@@ -12198,6 +12198,38 @@ vacuum_unique_recheck	vacuum_unique_recheck	premise: sqlstate_of reports a clean
 vacuum_unique_recheck	vacuum_unique_recheck	premise: sqlstate_of reports an error's SQLSTATE	15;16;17;18;19	never	-
 vacuum_unique_recheck	vacuum_unique_recheck	premise: the table holds a duplicate key under an index pg_index calls unique	15;16;17;18;19	never	-
 vacuum_unique_recheck	vacuum_unique_recheck	the documented remedy works: drop the index, vacuum, delete the extra row, create the unique index again	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	VACUUM (TRUNCATE false) keeps tv's VM fork within the bound, one page	15;16;17;18;19	2026-12-02	no bound in the VM setter (the b >= limit break and the bend clamp removed, W13)
+vacuum_vm_size	vacuum_vm_size	VACUUM (TRUNCATE false) leaves the oversized fork alone	15;16;17;18;19	2026-12-02	columnar_tableam.c: VACUUM (TRUNCATE false) is ignored and the fork is truncated (#2313 M4)
+vacuum_vm_size	vacuum_vm_size	VACUUM leaves the gapped table's VM fork at one page	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: VACUUM sets bits past the bound (#2313 M1);columnar_visibilitymap.c: main before #2313, no bound on the VM fork and no truncation;columnar_visibilitymap.c: the VM bound is 0 pages, so VACUUM sets no bit and truncates the fork away (#2313 M2)
+vacuum_vm_size	vacuum_vm_size	VACUUM shrinks the oversized fork to one page	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: VACUUM never truncates a fork past the bound (#2313 M3);columnar_visibilitymap.c: main before #2313, no bound on the VM fork and no truncation;columnar_visibilitymap.c: the VM bound is 0 pages, so VACUUM sets no bit and truncates the fork away (#2313 M2)
+vacuum_vm_size	vacuum_vm_size	a VACUUM of dv set its blocks all-visible within the retry budget	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: the VM bound is 0 pages, so VACUUM sets no bit and truncates the fork away (#2313 M2)
+vacuum_vm_size	vacuum_vm_size	a VACUUM of gv set its low blocks all-visible within the retry budget	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: the VM bound is 0 pages, so VACUUM sets no bit and truncates the fork away (#2313 M2)
+vacuum_vm_size	vacuum_vm_size	a VACUUM of sv set its blocks all-visible within the retry budget	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: the VM bound is 0 pages, so VACUUM sets no bit and truncates the fork away (#2313 M2)
+vacuum_vm_size	vacuum_vm_size	a dense table's index-only scan makes 0 heap fetches after VACUUM	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: the VM bound is 0 pages, so VACUUM sets no bit and truncates the fork away (#2313 M2)
+vacuum_vm_size	vacuum_vm_size	after a delete and an insert, the dense table's index-only scan returns what a sequential scan returns	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: a writer no longer clears the all-visible bit (#2313 M6)
+vacuum_vm_size	vacuum_vm_size	after a delete and an insert, the gapped table's index-only scan returns what a sequential scan returns	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: a writer no longer clears the all-visible bit (#2313 M6)
+vacuum_vm_size	vacuum_vm_size	after a delete and an insert, the shrunk table's index-only scan returns what a sequential scan returns	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: a writer no longer clears the all-visible bit (#2313 M6)
+vacuum_vm_size	vacuum_vm_size	an index-only scan of the gapped table returns what a sequential scan returns	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	no backend was terminated by a signal during the shrinking VACUUM	15;16;17;18;19	2026-12-02	the VM truncation taking AccessExclusiveLock (WAL-logged, xid assigned) while still PROC_IN_VACUUM (99a1d99d on an --enable-cassert build)
+vacuum_vm_size	vacuum_vm_size	once the reader is gone, the next VACUUM shrinks wv's fork to one page	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: VACUUM (TRUNCATE false) sets tv's low blocks all-visible within the retry budget	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: a REPEATABLE READ reader holds wv open	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: a VACUUM of wv set its blocks all-visible within the retry budget	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: a bit set at block 100000000 grew sv's VM fork to 3061 pages	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: a bit set at block 100000000 grew wv's VM fork to 3061 pages	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: the dense table's reads use an Index Only Scan	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: the gapped table holds 3000 rows	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: the gapped table's highest row lies past synthetic block 1000000000	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: the gapped table's reads use an Index Only Scan	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: the server runs at wal_level replica or above, so the shrink's lock is WAL-logged	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: the shrunk table's reads use an Index Only Scan	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: the writes after VACUUM changed the three tables	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	premise: tv's high rows lie past one VM page of blocks (32672)	15;16;17;18;19	never	-
+vacuum_vm_size	vacuum_vm_size	the gapped table's low blocks keep their bits: 0 heap fetches	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: the VM bound is 0 pages, so VACUUM sets no bit and truncates the fork away (#2313 M2)
+vacuum_vm_size	vacuum_vm_size	the gapped table's rows past the bound are fetched, one heap fetch per row	15;16;17;18;19	2026-12-01	columnar_visibilitymap.c: VACUUM sets bits past the bound (#2313 M1);columnar_visibilitymap.c: main before #2313, no bound on the VM fork and no truncation
+vacuum_vm_size	vacuum_vm_size	the shrunk fork no longer reports block 100000000 all-visible	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: VACUUM never truncates a fork past the bound (#2313 M3);columnar_visibilitymap.c: main before #2313, no bound on the VM fork and no truncation
+vacuum_vm_size	vacuum_vm_size	the shrunk table's index-only scan still makes 0 heap fetches	15;16;17;18;19	2026-12-02	columnar_visibilitymap.c: the VM bound is 0 pages, so VACUUM sets no bit and truncates the fork away (#2313 M2)
+vacuum_vm_size	vacuum_vm_size	with a reader holding wv open, VACUUM returns without waiting and leaves the fork	15;16;17;18;19	2026-12-02	LockRelation instead of ConditionalLockRelation before the VM truncation (W2)
 validity_elision	validity_elision	a chunk claiming no bitmap while it holds fewer values than rows is refused	15;16;17;18;19	2026-10-16	the no-nulls guard (claims no nulls but does not account for every row) disabled, so a later guard raised the XX001 (mutation, #1339)
 validity_elision	validity_elision	a column with no nulls stores no validity bitmap	15;16;17;18;19	2026-09-18	writer: flush_one_column's presentCount == rowCount forced false, so the bitmap is written even when the chunk holds no null
 validity_elision	validity_elision	a null-free column elides its bitmap beside a null-bearing one in the same row group	15;16;17;18;19	never	-
@@ -12365,6 +12397,20 @@ vm_privilege	vm_privilege	vm_is_visible refuses a heap relation even for its own
 vm_privilege	vm_privilege	vm_selftest did not report success to the unprivileged role	15;16;17;18;19	2026-10-14	vm_selftest without its owner check
 vm_privilege	vm_privilege	vm_selftest refuses a heap relation even for its owner (#748)	15;16;17;18;19	never	-
 wal_envelope	wal_envelope	PgColumnarTruncateMainFork was found	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed
+wal_envelope	wal_envelope	PgColumnarTruncateVMFork was found	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed
+wal_envelope	wal_envelope	VM fork envelope step present: crit_in	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed
+wal_envelope	wal_envelope	VM fork envelope step present: crit_out	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed
+wal_envelope	wal_envelope	VM fork envelope step present: delay_clear	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed
+wal_envelope	wal_envelope	VM fork envelope step present: delay_set	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed
+wal_envelope	wal_envelope	VM fork envelope step present: flush	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed
+wal_envelope	wal_envelope	VM fork envelope step present: insert	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed
+wal_envelope	wal_envelope	VM fork envelope step present: trunc	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed
+wal_envelope	wal_envelope	VM fork: checkpoint delay is set before the critical section	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed;the VM truncate's checkpoint delay set inside the critical section
+wal_envelope	wal_envelope	VM fork: the WAL is flushed before the physical truncate	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed;the VM truncate's WAL flushed after the physical truncate
+wal_envelope	wal_envelope	VM fork: the WAL record precedes the flush	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed
+wal_envelope	wal_envelope	VM fork: the critical section ends last	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed;the VM truncate's critical section left before the delay is cleared
+wal_envelope	wal_envelope	VM fork: the delay is cleared after the truncate	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed;the VM truncate's checkpoint delay cleared before the truncate
+wal_envelope	wal_envelope	VM fork: the record is written inside the critical section	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed;the VM truncate's critical section entered after the record
 wal_envelope	wal_envelope	checkpoint delay is set before the critical section	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the checkpoint delay set inside the critical section
 wal_envelope	wal_envelope	envelope step present: crit_in	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed
 wal_envelope	wal_envelope	envelope step present: crit_out	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed
@@ -12374,10 +12420,12 @@ wal_envelope	wal_envelope	envelope step present: flush	15;16;17;18;19	2026-10-20
 wal_envelope	wal_envelope	envelope step present: insert	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the truncate record written under RM_XLOG_ID
 wal_envelope	wal_envelope	envelope step present: trunc	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed
 wal_envelope	wal_envelope	every other WAL emitter is a core full-page-image helper	15;16;17;18;19	2026-10-20	a GenericXLogFinish emitter added
-wal_envelope	wal_envelope	exactly one direct XLogInsert in the tree	15;16;17;18;19	2026-10-20	a second direct XLogInsert after the flush
+wal_envelope	wal_envelope	exactly two direct XLogInserts in the tree, one per truncate site	15;16;17;18;19	2026-12-02	a third direct XLogInsert after the VM truncate's flush
 wal_envelope	wal_envelope	no custom resource manager is registered	15;16;17;18;19	2026-10-20	a custom resource manager registered (RegisterCustomRmgr added)
+wal_envelope	wal_envelope	no fork mask other than the VM fork is used in the VM truncate	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed;the VM truncate record's flags set to SMGR_TRUNCATE_ALL
 wal_envelope	wal_envelope	no fork mask other than the heap fork is used here	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the truncate record's flags set to SMGR_TRUNCATE_ALL
 wal_envelope	wal_envelope	no rmgr id other than the smgr truncate is used	15;16;17;18;19	2026-10-20	the truncate record written under RM_XLOG_ID
+wal_envelope	wal_envelope	the VM truncate record covers the visibility-map fork only	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed;the VM truncate record's flags set to SMGR_TRUNCATE_ALL
 wal_envelope	wal_envelope	the WAL is flushed before the physical truncate	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the WAL flushed after the physical truncate
 wal_envelope	wal_envelope	the WAL record precedes the flush	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the truncate record written under RM_XLOG_ID
 wal_envelope	wal_envelope	the critical section ends last	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the critical section left before the delay is cleared

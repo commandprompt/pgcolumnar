@@ -397,7 +397,10 @@
 # guard_tests restated after the merge of origin/main 343a1c7c: 910 + 4 (#2093) = 914.
 # guard_tests 914 -> 915 for #2191's test_the_conf_guard_reads_indented_and_upper_case_sql_fences in
 # test_docs_style.py, by collection over NO_CLUSTER on #2159's head b47d956b: 915 tests collected.
-guard_tests 915
+# guard_tests 915 -> 931 for #2313: test_wal_envelope.py reads two direct XLogInserts (the main-fork and the
+# visibility-map truncate) and the envelope around the second: one renamed test, plus the function found, seven
+# steps, six orders and two fork masks, by collection over NO_CLUSTER: 931 tests collected.
+guard_tests 931
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3053,11 +3056,25 @@ guard_tests 915
 # and transaction-block controls, older snapshots and an immediate stop. test_native_repack.py stays one test and
 # test_rewrite_storage_oid.py keeps its cases: their VACUUM FULL and CLUSTER arms changed what they assert. By
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7645 -> 7743 for #2120's 98 tests in the new test_parquet_skip_index.py: 7 premises, 4 DuckDB
+# cluster_tests 7645 -> 7667 for #2313: 22 tests in the new test_vacuum_vm_size.py (seven premises: the gapped
+# table's rows and highest block, three index-only plans, the vm_selftest growth, the writes after VACUUM; three
+# VACUUM retry budgets, the fork's size on the gapped table, its index-only answer, the heap fetches past and below the
+# bound, the dense table's 0 heap fetches, TRUNCATE false, the shrink, the high bit, the shrunk table's 0 heap
+# fetches, and three answers after writes). By collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+# cluster_tests 7667 -> 7669 for #2313's review round: a premise that the server runs at wal_level replica or above,
+# and that no backend is terminated by a signal during the shrinking VACUUM (the truncation, taken under
+# PROC_IN_VACUUM, aborted every cassert build). By collection over the cluster files (the complement of NO_CLUSTER,
+# as ci.yml derives it).
+# cluster_tests 7669 -> 7677 for #2313's second review round: VACUUM (TRUNCATE false) keeps the fork within the
+# bound, and a VACUUM with a reader holding the table open does not wait for the truncation's lock, with their
+# five premises and the shrink once the reader is gone. By collection over the cluster files (the complement of
+# NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7677 -> 7775 for #2120's 98 tests in the new test_parquet_skip_index.py: 7 premises, 4 DuckDB
 # cross-checks, 18 counters (bloom, text statistics, collation, IS NULL, the page-index fallback), 5 pages-skipped
 # arms, the list-column arm, the rows-removed arm, 44 answers compared with a full scan, 17 malformed indexes and
 # the crash count, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7743 -> 7749 for #2120's review round: text bounds on both sides of 0x80 (jdatcmd's mutant S1, a
+# cluster_tests 7775 -> 7781 for #2120's review round: text bounds on both sides of 0x80 (jdatcmd's mutant S1, a
 # signed pq_bytes_cmp), a premise, three answers compared with a full scan, a skip count and a bloom count, by
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7749
+cluster_tests 7781
