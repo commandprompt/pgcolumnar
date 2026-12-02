@@ -53,6 +53,11 @@ IV_W = ("DELETE FROM TBL WHERE k = 3 AND id % 2 = 0; UPDATE TBL SET v = v + 1000
 LZ_Q = ("SELECT count(*) || '|' || md5(string_agg(id || ':' || a || ':' || pad, ',' ORDER BY id)) "
         "FROM TBL WHERE b < 40")
 PF_Q = "SELECT count(*) || '|' || md5(string_agg(id::text, ',' ORDER BY id)) FROM TBL WHERE b = 3"
+# the prefetch arm again, in a subplan: the executor-start walk reaches those only through
+# planstate_tree_walker's initPlan and subPlan lists (jdatcmd's B1)
+PF_SUB = "SELECT (SELECT count(*) || '|' || md5(string_agg(id::text, ',' ORDER BY id)) FROM TBL WHERE b = 3)"
+PF_CTE = ("WITH m AS MATERIALIZED (SELECT id FROM TBL WHERE b = 3) "
+          "SELECT count(*) || '|' || md5(string_agg(id::text, ',' ORDER BY id)) FROM m")
 BW_Q = "SELECT count(*), md5(string_agg(payload, ',' ORDER BY id)) FROM bw"
 ONE_BLOCK = (BW_Q + " WHERE ts >= timestamptz '2026-01-01 00:00+00' + 116400 * interval '1 second' "
              "AND ts <= timestamptz '2026-01-01 00:00+00' + 116690 * interval '1 second'")
@@ -311,6 +316,8 @@ def bmc(pgc_cluster):
     r["pf premise"] = _value(dsn, "SELECT count(*) FILTER (WHERE (ctid::text::point)[0] > 131072) FROM pf")
     r["pf 64"] = _both(dsn, BM + " -c effective_io_concurrency=64", PF_Q, "pf", "pfh")
     r["pf 0"] = _both(dsn, BM + " -c effective_io_concurrency=0", PF_Q, "pf", "pfh")
+    r["pf sub"] = _both(dsn, BM + " -c effective_io_concurrency=64", PF_SUB, "pf", "pfh")
+    r["pf cte"] = _both(dsn, BM + " -c effective_io_concurrency=64", PF_CTE, "pf", "pfh")
     # writes in the same transaction
     own = []
     for t in ("bm", "bmh"):
@@ -534,6 +541,16 @@ def test_bitmap_prefetch_on(bmc, expect):
 
 def test_bitmap_prefetch_off(bmc, expect):
     expect.text(bmc["pf 0"], "same", "with effective_io_concurrency at 0, the same scan returns heap's rows")
+
+
+def test_bitmap_prefetch_in_a_scalar_subquery(bmc, expect):
+    expect.text(bmc["pf sub"], "same",
+                "with effective_io_concurrency at 64, the same bitmap scan inside a scalar subquery returns heap's rows")
+
+
+def test_bitmap_prefetch_in_a_materialized_cte(bmc, expect):
+    expect.text(bmc["pf cte"], "same",
+                "with effective_io_concurrency at 64, the same bitmap scan inside a MATERIALIZED CTE returns heap's rows")
 
 
 # ---- writes in the same transaction ------------------------------------------------------

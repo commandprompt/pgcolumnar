@@ -249,6 +249,17 @@ check "with effective_io_concurrency at 64, a bitmap scan over rows past the fir
 	"$(both "$BM -c effective_io_concurrency=64" "$PF_Q" pf pfh)" "same"
 check "with effective_io_concurrency at 0, the same scan returns heap's rows" \
 	"$(both "$BM -c effective_io_concurrency=0" "$PF_Q" pf pfh)" "same"
+# The prefetch is turned off for each bitmap scan the executor-start walk finds,
+# and it reaches subplans only because planstate_tree_walker visits each node's
+# initPlans and subPlans. Walking only the outer and inner children (jdatcmd's
+# B1) left a scan in a scalar subquery or a MATERIALIZED CTE prefetching, and it
+# failed past block 131072 while the top-level arm above stayed green.
+PF_SUB="SELECT (SELECT count(*) || '|' || md5(string_agg(id::text, ',' ORDER BY id)) FROM TBL WHERE b = 3)"
+PF_CTE="WITH m AS MATERIALIZED (SELECT id FROM TBL WHERE b = 3) SELECT count(*) || '|' || md5(string_agg(id::text, ',' ORDER BY id)) FROM m"
+check "with effective_io_concurrency at 64, the same bitmap scan inside a scalar subquery returns heap's rows" \
+	"$(both "$BM -c effective_io_concurrency=64" "$PF_SUB" pf pfh)" "same"
+check "with effective_io_concurrency at 64, the same bitmap scan inside a MATERIALIZED CTE returns heap's rows" \
+	"$(both "$BM -c effective_io_concurrency=64" "$PF_CTE" pf pfh)" "same"
 
 # ---- writes in the same transaction --------------------------------------------
 OWN_W="INSERT INTO TBL SELECT g, $FILL FROM generate_series(70001, 70300) g;

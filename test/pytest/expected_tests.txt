@@ -3007,4 +3007,7 @@ guard_tests 915
 # rescans, parallel, prefetch on and off, writes in the transaction, a cursor, three isolation levels), 2 block
 # counts, the decode counter, 3 buffer checks and the crash count, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7364
+# cluster_tests 7364 -> 7366 for #2108's review round: the prefetch arm again inside a scalar subquery and a
+# MATERIALIZED CTE, which the executor-start walk reaches only through initPlans and subPlans. By collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7366

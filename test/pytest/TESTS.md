@@ -16295,7 +16295,7 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build: 
 
 ## 379. test_bitmap_scan.py: bitmap heap scans on a columnar table
 
-The twin of `test/bitmap_scan.sh`, with the same 48 check names (#2108). The access method set no bitmap-scan callback, so the planner never built a Bitmap Heap Scan on a columnar table: GIN and BRIN indexes built but were never read, and btree conditions joined by `OR` or `AND` could not combine. The callbacks are now set for every major. A bitmap block is 291 row numbers; the scan settles a block's visibility at once with `PgColumnarRowsLive` and decodes live rows through the statement's fetch cache. BRIN is told the table's synthetic block count, the blocks of its row numbers, while it builds a bitmap, and through PG 17 the executor's prefetch of bitmap blocks is off for columnar tables.
+The twin of `test/bitmap_scan.sh`, with the same 50 check names (#2108). The access method set no bitmap-scan callback, so the planner never built a Bitmap Heap Scan on a columnar table: GIN and BRIN indexes built but were never read, and btree conditions joined by `OR` or `AND` could not combine. The callbacks are now set for every major. A bitmap block is 291 row numbers; the scan settles a block's visibility at once with `PgColumnarRowsLive` and decodes live rows through the statement's fetch cache. BRIN is told the table's synthetic block count, the blocks of its row numbers, while it builds a bitmap, and through PG 17 the executor's prefetch of bitmap blocks is off for columnar tables.
 
 Every answer is compared with a heap copy by md5, and each plan a comparison relies on is asserted first. The buffer arms count buffers, never time.
 
@@ -16335,6 +16335,8 @@ Removal proof, the same failing checks in both harnesses, each mutant a `make cl
 | `test_bitmap_prefetch_premise` | premise: 3,000 of `pf`'s rows lie past block 131,072 (`reserve_row_numbers_test` to 45,000,000) |
 | `test_bitmap_prefetch_on` | with `effective_io_concurrency` 64 a bitmap scan over them returns heap's rows. Through PG 17, without turning the executor's prefetch off: `could not open file ... .1 (target block ...)` |
 | `test_bitmap_prefetch_off` | the same with `effective_io_concurrency` 0 |
+| `test_bitmap_prefetch_in_a_scalar_subquery` | the prefetch arm's scan inside a scalar subquery, `effective_io_concurrency` 64, returns heap's rows. The executor-start walk reaches a subplan only through `planstate_tree_walker`'s initPlan and subPlan lists; walking only the outer and inner children failed here with `could not open file ... (target block 154639)` through PG 17 |
+| `test_bitmap_prefetch_in_a_materialized_cte` | the same inside a `MATERIALIZED` CTE |
 | `test_bitmap_own_writes` | in one transaction a bitmap scan sees the transaction's earlier INSERT, UPDATE and DELETE as heap does |
 | `test_bitmap_cursor_plan` | the cursor's query plans a Bitmap Heap Scan |
 | `test_bitmap_cursor` | a cursor declared before those writes and fetched after them does not see them, as heap's does (#2247's registry) |
