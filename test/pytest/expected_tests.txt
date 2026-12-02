@@ -2980,4 +2980,11 @@ guard_tests 915
 # restated after the merge of origin/main 19866895 (#2303, #2304, #2305, #2307, #2312): 7092 + 21 = 7113.
 # cluster_tests 7113 -> 7114 for #2073: test_rows_near_the_end_of_the_row_numbers_stay_reachable in test_native_writer.py, by
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7114
+# cluster_tests 7113 -> 7163 for #2267's 50 tests in the new test_scan_self_visibility.py: cursors declared before
+# or between writes, a STABLE function's query inside a writing statement (serially, in parallel, through a
+# projection inside writes of more than one stripe), #2064's writable CTE read by a scalar subquery, a group holding
+# two commands' rows, another table's later write, indexes rebuilt inside a rewriting command, and three
+# deterministic cost bounds, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# restated after the merge of origin/main 89d94d24 (#2310): 7114 + 50 = 7164.
+cluster_tests 7164

@@ -2927,6 +2927,10 @@ pgcolumnar_native_load_group(PgColumnarReadState *rs)
 		if (rs->restrictGroups != NULL &&
 			!pgcolumnar_group_is_restricted_in(rs, rg->groupNumber))
 			match = false;
+		else if (rs->deadHorizon == NULL &&
+				 PgColumnarCidGroupHidden(rs->storageId, rg->firstRowNumber,
+										  rg->rowCount, rs->snapshot))
+			match = false;		/* a later command's group: absent (#2267) */
 		else if (rs->numPredicates > 0)
 		{
 			MemoryContext old = MemoryContextSwitchTo(rs->skipContext);
@@ -2972,6 +2976,25 @@ pgcolumnar_native_load_group(PgColumnarReadState *rs)
 		pgcolumnar_merge_delete_vectors(maskList, want,
 										&rs->nativeDeleteMask,
 										&rs->nativeDeleteMaskLen);
+
+		/*
+		 * The catalog read sees every flush of this transaction, including
+		 * ones a later command made than the scan's snapshot: a cursor's scan
+		 * outlives the DELETE run after its DECLARE. Hide those as the fetch
+		 * path does (#2267, #2247).
+		 *
+		 * Not for an index build (deadHorizon set). It indexes every row not
+		 * dead to every transaction, and a row its own command wrote is live
+		 * to it, as heap's build treats its own transaction's rows. Hiding
+		 * them marked them "recently dead": ALTER COLUMN ... TYPE then built
+		 * a unique index that never checked them, and accepted duplicates
+		 * (OffgridwithJD, review of #2309).
+		 */
+		if (rs->deadHorizon == NULL)
+			PgColumnarCidAdjustGroupMask(rs->storageId, rg->firstRowNumber,
+										 rg->rowCount, rs->snapshot,
+										 &rs->nativeDeleteMask,
+										 &rs->nativeDeleteMaskLen);
 	}
 	rs->deadMask = NULL;
 	rs->deadMaskLen = 0;
@@ -3995,8 +4018,32 @@ PgColumnarBuildLivenessCache(Relation rel, Snapshot snapshot)
 		e->masks = palloc0(sizeof(char *) * 1);
 		e->maskLens = palloc0(sizeof(uint32) * 1);
 
+		/*
+		 * A group a later command of this transaction wrote is absent to
+		 * `snapshot` whole: every row reads as deleted, with no catalog read
+		 * of its marks. A statement whose function scans a projection builds
+		 * this cache once per call, over every small group the statement has
+		 * flushed so far (#2267; OffgridwithJD, review of #2309).
+		 */
+		if (PgColumnarCidGroupHidden(storageId, rg->firstRowNumber, rg->rowCount,
+									 snapshot))
+		{
+			e->masks[0] = palloc(want);
+			memset(e->masks[0], 0xFF, want);
+			e->maskLens[0] = want;
+			continue;
+		}
 		rml = PgColumnarReadDeleteVectorList(storageId, rg->groupNumber, metaSnapshot);
 		pgcolumnar_merge_delete_vectors(rml, want, &e->masks[0], &e->maskLens[0]);
+
+		/*
+		 * A projection scan started inside a writing statement, by a function
+		 * the statement calls, finds the base groups and marks the statement
+		 * flushed so far. Hide those from `snapshot` as the reader does for the
+		 * base table (#2267; OffgridwithJD, review of #2309).
+		 */
+		PgColumnarCidAdjustGroupMask(storageId, rg->firstRowNumber, rg->rowCount,
+									 snapshot, &e->masks[0], &e->maskLens[0]);
 	}
 
 	if (cache->nstripes > 1)
