@@ -14,6 +14,7 @@
 #
 # Usage:  python3 test/parquet_mutate.py SEEDFILE SEED OUTFILE
 #         python3 test/parquet_mutate.py --schema-sweep SEEDFILE OUTDIR
+#         python3 test/parquet_mutate.py --payload-sweep SEEDFILE OUTDIR
 #
 import os
 import random
@@ -329,9 +330,97 @@ def schema_sweep(src, outdir):
             print(path)
 
 
+def first_page_values(b):
+    """-> (start, length) of the encoded VALUES of the page whose header follows the
+    "PAR1" magic: the first data page of a file written without a dictionary. A
+    Thrift compact walk of the PageHeader; the seeds are valid.
+
+    The values follow the levels. A DATA_PAGE_V2 header gives the level lengths
+    (fields 5 and 6 of its field 8). A DATA_PAGE carries them in the body, and the
+    encoding seeds are flat nullable columns, so its body opens with the 4-byte
+    length of the definition levels and then the levels."""
+    st = {"pos": 4}
+    ints = {}
+
+    def uvar():
+        shift = out = 0
+        while True:
+            v = b[st["pos"]]
+            st["pos"] += 1
+            out |= (v & 0x7F) << shift
+            if not v & 0x80:
+                return out
+            shift += 7
+
+    def walk(path):
+        last = 0
+        while True:
+            v = b[st["pos"]]
+            st["pos"] += 1
+            if v == 0:
+                return
+            t, d = v & 0x0F, v >> 4
+            if d:
+                fid = last + d
+            else:
+                u = uvar()              # a long-form field id
+                fid = (u >> 1) ^ -(u & 1)
+            last = fid
+            if t in (4, 5, 6):
+                u = uvar()
+                ints[path + (fid,)] = (u >> 1) ^ -(u & 1)
+            elif t == 3:
+                st["pos"] += 1
+            elif t == 7:
+                st["pos"] += 8
+            elif t == 8:
+                n = uvar()              # read before the add: uvar moves pos
+                st["pos"] += n
+            elif t == 12:
+                walk(path + (fid,))
+            elif t not in (1, 2):
+                raise ValueError("page header field type %d" % t)
+
+    walk(())
+    body, csize = st["pos"], ints[(3,)]
+    if ints[(1,)] == 3:                 # DATA_PAGE_V2
+        skip = ints.get((8, 5), 0) + ints.get((8, 6), 0)
+    else:                               # DATA_PAGE: <4-byte length><definition levels>
+        skip = 4 + struct.unpack("<I", bytes(b[body:body + 4]))[0]
+    return body + skip, csize - skip
+
+
+def payload_sweep(src, outdir, nbytes=24):
+    """The encoded values' own sweep (#2125): one copy of SRC per byte of the first
+    `nbytes` of its first page's encoded values, set to 0xFF and to the byte with
+    its high bit flipped. That is where a DELTA stream keeps its header, its first
+    min delta and its bit widths. The levels before the values are left alone: they
+    are the RLE decoder's, which the random mutants reach. Writes
+    OUTDIR/payload-<seed>-<offset>-<value>.parquet, prints each path."""
+    with open(src, "rb") as f:
+        data = f.read()
+    start, length = first_page_values(data)
+    os.makedirs(outdir, exist_ok=True)
+    stem = os.path.splitext(os.path.basename(src))[0]
+    for off in range(start, start + min(nbytes, length)):
+        for v in sorted({0xFF, data[off] ^ 0x80}):
+            if v == data[off]:
+                continue
+            b = bytearray(data)
+            b[off] = v
+            path = os.path.join(outdir, "payload-%s-%d-%d.parquet" % (stem, off, v))
+            with open(path, "wb") as f:
+                f.write(bytes(b))
+            os.chmod(path, 0o644)
+            print(path)
+
+
 def main():
     if sys.argv[1] == "--schema-sweep":
         schema_sweep(sys.argv[2], sys.argv[3])
+        return
+    if sys.argv[1] == "--payload-sweep":
+        payload_sweep(sys.argv[2], sys.argv[3])
         return
     src, seed, dst = sys.argv[1], int(sys.argv[2]), sys.argv[3]
     with open(src, "rb") as f:

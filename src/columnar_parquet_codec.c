@@ -267,3 +267,241 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 			return false;		/* unknown codec, or its library not built in */
 	}
 }
+
+/* -------------------------------------------------------------------------
+ * Compression, for the writer (#2116).
+ * ------------------------------------------------------------------------- */
+
+/*
+ * Snappy raw compression, from the same public format description as the
+ * decoder above. The input is cut into blocks of 64 KiB, as the format's
+ * reference compressor does, so every copy offset fits the two-byte form and a
+ * decoder never sees the four-byte one. Within a block a hash of the next four
+ * bytes finds the last position that started with them; a match of four or
+ * more bytes becomes a copy, everything else a literal.
+ */
+#define SNAPPY_BLOCK		65536
+#define SNAPPY_HASH_BITS	14
+
+static void
+snappy_put_varint(StringInfo out, uint32 v)
+{
+	while (v >= 0x80)
+	{
+		appendStringInfoChar(out, (char) ((v & 0x7f) | 0x80));
+		v >>= 7;
+	}
+	appendStringInfoChar(out, (char) v);
+}
+
+static void
+snappy_put_literal(StringInfo out, const uint8 *p, uint32 len)
+{
+	uint32		n = len - 1;
+
+	if (len == 0)
+		return;
+	if (n < 60)
+		appendStringInfoChar(out, (char) (n << 2));
+	else
+	{
+		int			nb = (n < (1u << 8)) ? 1 : (n < (1u << 16)) ? 2 : (n < (1u << 24)) ? 3 : 4;
+		int			i;
+
+		appendStringInfoChar(out, (char) ((59 + nb) << 2));
+		for (i = 0; i < nb; i++)
+			appendStringInfoChar(out, (char) ((n >> (8 * i)) & 0xff));
+	}
+	appendBinaryStringInfo(out, (const char *) p, len);
+}
+
+/* one copy of len bytes from offset back, offset < 65536 */
+static void
+snappy_put_copy(StringInfo out, uint32 offset, uint32 len)
+{
+	while (len > 0)
+	{
+		uint32		n = Min(len, 64);
+
+		/* keep a tail of at least 4 for the one-byte-offset form's minimum */
+		if (len > 64 && len - 64 < 4)
+			n = len - 4;
+		if (n >= 4 && n <= 11 && offset < 2048)
+		{
+			appendStringInfoChar(out, (char) (1 | ((n - 4) << 2) | ((offset >> 8) << 5)));
+			appendStringInfoChar(out, (char) (offset & 0xff));
+		}
+		else
+		{
+			appendStringInfoChar(out, (char) (2 | ((n - 1) << 2)));
+			appendStringInfoChar(out, (char) (offset & 0xff));
+			appendStringInfoChar(out, (char) ((offset >> 8) & 0xff));
+		}
+		len -= n;
+	}
+}
+
+static inline uint32
+snappy_load32(const uint8 *p)
+{
+	uint32		v;
+
+	memcpy(&v, p, 4);
+	return v;
+}
+
+static void
+snappy_raw_compress(const uint8 *in, size_t inlen, StringInfo out)
+{
+	int32	   *table = palloc(sizeof(int32) * (1 << SNAPPY_HASH_BITS));
+	size_t		base;
+
+	snappy_put_varint(out, (uint32) inlen);
+	for (base = 0; base < inlen; base += SNAPPY_BLOCK)
+	{
+		size_t		end = Min(inlen, base + SNAPPY_BLOCK);
+		size_t		i = base;
+		size_t		lit = base;
+		int			k;
+
+		for (k = 0; k < (1 << SNAPPY_HASH_BITS); k++)
+			table[k] = -1;
+		while (i + 4 <= end)
+		{
+			uint32		cur = snappy_load32(in + i);
+			uint32		h = (cur * 0x1e35a7bdu) >> (32 - SNAPPY_HASH_BITS);
+			int32		cand = table[h];
+
+			table[h] = (int32) (i - base);
+			if (cand >= 0 && snappy_load32(in + base + cand) == cur)
+			{
+				size_t		from = base + cand;
+				size_t		len = 4;
+
+				while (i + len < end && in[from + len] == in[i + len])
+					len++;
+				snappy_put_literal(out, in + lit, (uint32) (i - lit));
+				snappy_put_copy(out, (uint32) (i - from), (uint32) len);
+				i += len;
+				lit = i;
+			}
+			else
+				i++;
+		}
+		snappy_put_literal(out, in + lit, (uint32) (end - lit));
+	}
+	pfree(table);
+}
+
+bool
+PgColumnarParquetCodecBuilt(int codec)
+{
+	switch (codec)
+	{
+		case PQC_UNCOMPRESSED:
+		case PQC_SNAPPY:
+			return true;
+#ifdef HAVE_LIBZ
+		case PQC_GZIP:
+			return true;
+#endif
+#ifdef HAVE_LIBZSTD
+		case PQC_ZSTD:
+			return true;
+#endif
+#ifdef HAVE_LIBLZ4
+		case PQC_LZ4_RAW:
+			return true;
+#endif
+		default:
+			return false;
+	}
+}
+
+void
+PgColumnarParquetCompress(int codec, int level, const char *src, size_t srclen,
+						  StringInfo out)
+{
+	if (srclen > MaxAllocSize / 2)
+		elog(ERROR, "columnar: a %zu-byte Parquet page is too large to compress", srclen);
+
+	switch (codec)
+	{
+		case PQC_UNCOMPRESSED:
+			appendBinaryStringInfo(out, src, (int) srclen);
+			return;
+
+		case PQC_SNAPPY:
+			snappy_raw_compress((const uint8 *) src, srclen, out);
+			return;
+
+#ifdef HAVE_LIBZ
+		case PQC_GZIP:
+			{
+				z_stream	zs;
+				uLong		bound;
+				int			rc;
+
+				memset(&zs, 0, sizeof(zs));
+				/* 15 + 16: a gzip header and trailer, which Parquet's GZIP means */
+				if (deflateInit2(&zs, level > 0 ? level : Z_DEFAULT_COMPRESSION,
+								 Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK)
+					elog(ERROR, "columnar: deflateInit2 failed");
+				bound = deflateBound(&zs, (uLong) srclen);
+				enlargeStringInfo(out, (int) bound);
+				zs.next_in = (Bytef *) src;
+				zs.avail_in = (uInt) srclen;
+				zs.next_out = (Bytef *) (out->data + out->len);
+				zs.avail_out = (uInt) bound;
+				rc = deflate(&zs, Z_FINISH);
+				if (rc != Z_STREAM_END)
+				{
+					deflateEnd(&zs);
+					elog(ERROR, "columnar: deflate failed (%d)", rc);
+				}
+				out->len += (int) zs.total_out;
+				out->data[out->len] = '\0';
+				deflateEnd(&zs);
+				return;
+			}
+#endif
+
+#ifdef HAVE_LIBZSTD
+		case PQC_ZSTD:
+			{
+				size_t		bound = ZSTD_compressBound(srclen);
+				size_t		got;
+
+				enlargeStringInfo(out, (int) bound);
+				got = ZSTD_compress(out->data + out->len, bound, src, srclen,
+									level > 0 ? level : ZSTD_CLEVEL_DEFAULT);
+				if (ZSTD_isError(got))
+					elog(ERROR, "columnar: ZSTD_compress failed: %s", ZSTD_getErrorName(got));
+				out->len += (int) got;
+				out->data[out->len] = '\0';
+				return;
+			}
+#endif
+
+#ifdef HAVE_LIBLZ4
+		case PQC_LZ4_RAW:
+			{
+				int			bound = LZ4_compressBound((int) srclen);
+				int			got;
+
+				enlargeStringInfo(out, bound);
+				got = LZ4_compress_default(src, out->data + out->len, (int) srclen, bound);
+				if (got <= 0 && srclen > 0)
+					elog(ERROR, "columnar: LZ4_compress_default failed");
+				out->len += got;
+				out->data[out->len] = '\0';
+				return;
+			}
+#endif
+
+		default:
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("columnar: this build cannot write Parquet compression codec %d", codec)));
+	}
+}
