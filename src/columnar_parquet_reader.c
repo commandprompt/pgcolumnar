@@ -99,6 +99,7 @@
 PG_FUNCTION_INFO_V1(pgcolumnar_import_parquet);
 PG_FUNCTION_INFO_V1(pgcolumnar_parquet_schema);
 PG_FUNCTION_INFO_V1(pgcolumnar_read_parquet);
+PG_FUNCTION_INFO_V1(pgcolumnar_read_parquet_match);
 PG_FUNCTION_INFO_V1(pgcolumnar_parquet_fdw_handler);
 PG_FUNCTION_INFO_V1(pgcolumnar_parquet_fdw_validator);
 PG_FUNCTION_INFO_V1(pgcolumnar_path_glob_matches);
@@ -1159,6 +1160,9 @@ typedef struct PqColPlan
 	int32		typmod;			/* declared typmod of the target, or -1 */
 	bool		coerce;			/* apply coerce_fn to each returned value */
 	FmgrInfo	coerce_fn;		/* the type's length coercion function (#1790) */
+	bool		text_input;		/* BYTE_ARRAY text parsed by in_fn (#2114) */
+	FmgrInfo	in_fn;			/* the target type's input function */
+	Oid			in_ioparam;		/* and its typioparam */
 	const char *colname;		/* the leaf's Parquet name, for error messages */
 } PqColPlan;
 
@@ -1767,6 +1771,29 @@ plain_value_to_datum(const PqColPlan *plan, const uint8 **p, const uint8 *end,
 				{
 					*ok = false;
 					return (Datum) 0;
+				}
+				if (plan->text_input)
+				{
+					/*
+					 * numeric, json or jsonb held as text (#2114): the type's own
+					 * input function parses it, exactly as a cast from text would.
+					 * A statistic is never decoded this way (only fixed-width
+					 * leaves skip groups), and a non-strict caller must not raise.
+					 */
+					char	   *str;
+					Datum		d;
+
+					if (!strict)
+					{
+						*ok = false;
+						return (Datum) 0;
+					}
+					str = pnstrdup((const char *) cur, blen);
+					d = InputFunctionCall((FmgrInfo *) &plan->in_fn, str,
+										  plan->in_ioparam, -1);
+					pfree(str);
+					*p = cur + blen;
+					return d;
 				}
 				t = cstring_to_text_with_len((const char *) cur, blen);
 				*p = cur + blen;
@@ -3022,6 +3049,21 @@ pq_plan_bind_schema(PqColPlan *plan, const PqSchemaCol *sc)
 						 (sc->phys_type == PQ_INT32 || sc->phys_type == PQ_INT64));
 	plan->is_float16 = (pq_is_float16(sc) &&
 						(plan->typid == FLOAT4OID || plan->typid == FLOAT8OID));
+	/*
+	 * numeric, json and jsonb bound to a text column (#2114) are parsed by the
+	 * type's input function. The typmod is applied afterwards, by the same
+	 * length coercion as every other value (pq_plan_set_typmod).
+	 */
+	plan->text_input = (plan->expect_phys == PQ_BYTE_ARRAY && !plan->is_decimal &&
+						(plan->typid == NUMERICOID || plan->typid == JSONOID ||
+						 plan->typid == JSONBOID));
+	if (plan->text_input)
+	{
+		Oid			infunc;
+
+		getTypeInputInfo(plan->typid, &infunc, &plan->in_ioparam);
+		fmgr_info(infunc, &plan->in_fn);
+	}
 	plan->ts_shift = PQ_TS_NONE;
 	plan->colname = sc->name != NULL ? pstrdup(sc->name) : NULL;
 	if (sc->is_timestamp && !sc->adjusted_utc && plan->typid == TIMESTAMPTZOID)
@@ -3175,6 +3217,19 @@ pq_want_phys_for(Oid typid, const PqSchemaCol *sc)
 			 sc->phys_type == PQ_INT32 ||
 			 sc->phys_type == PQ_INT64))
 			return sc->phys_type;
+		/*
+		 * numeric, json and jsonb from a text column (#2114). export_parquet
+		 * writes an unconstrained numeric, a numeric(p,s) with p above 38, json
+		 * and jsonb as UTF8 strings, and other writers spell JSON as a string
+		 * with the JSON annotation. The values are parsed by the type's input
+		 * function (pq_plan_bind_schema), so NaN, the infinities and any scale
+		 * come back exactly, and a value that is not one raises the type's own
+		 * error. A DECIMAL that failed the rule above stays refused.
+		 */
+		if ((typid == NUMERICOID || typid == JSONOID || typid == JSONBOID) &&
+			sc->phys_type == PQ_BYTE_ARRAY &&
+			sc->converted_type != PQ_CT_DECIMAL)
+			return PQ_BYTE_ARRAY;
 	}
 	return pq_want_phys(typid);
 }
@@ -3425,6 +3480,146 @@ pq_take_value(ImpLeaf *l, bool coerce)
 }
 
 /*
+ * How build_imp_targets matches declared columns to the file's columns (#2109).
+ *
+ * PQ_MATCH_NAME, the default for read_parquet and the foreign table, binds each
+ * declared column to the file column of the same name, compared byte for byte:
+ * PostgreSQL has already folded an unquoted name to lower case, so a quoted
+ * name keeps its case. PQ_MATCH_NAME_CI compares ASCII letters without case.
+ * PQ_MATCH_POSITION is the binding every reader used before #2109, and
+ * import_parquet still uses it: the declared columns are the file's leaf
+ * columns, in file order, all of them.
+ */
+typedef enum PqMatchBy
+{
+	PQ_MATCH_NAME,
+	PQ_MATCH_NAME_CI,
+	PQ_MATCH_POSITION
+} PqMatchBy;
+
+/*
+ * Parse a match_by value, case-insensitively. Returns false for any other
+ * word, so each caller refuses it with its own SQLSTATE.
+ */
+static bool
+pq_parse_match_by(const char *value, PqMatchBy *out)
+{
+	if (pg_strcasecmp(value, "name") == 0)
+		*out = PQ_MATCH_NAME;
+	else if (pg_strcasecmp(value, "name_ci") == 0)
+		*out = PQ_MATCH_NAME_CI;
+	else if (pg_strcasecmp(value, "position") == 0)
+		*out = PQ_MATCH_POSITION;
+	else
+		return false;
+	return true;
+}
+
+static bool
+pq_name_eq(const char *a, const char *b, PqMatchBy match)
+{
+	if (a == NULL || b == NULL)
+		return false;
+	return match == PQ_MATCH_NAME_CI ? pg_strcasecmp(a, b) == 0 : strcmp(a, b) == 0;
+}
+
+/*
+ * The names a declared column can bind by (#2109), one entry per schema
+ * element: its name for a top-level column, and for a nested element its dotted
+ * path from the top-level column ("s.name", "tags.list.element"), the name
+ * parquet_schema lists for a leaf it lists on its own row. Each element also
+ * records the range of leaves under it, which are consecutive because both the
+ * elements and the leaves are in pre-order.
+ */
+typedef struct PqNameIndex
+{
+	char	  **path;			/* [nelems] the name to match; NULL for the root */
+	int		   *first;			/* [nelems] first leaf under it, or -1 */
+	int		   *nleaves;		/* [nelems] leaves under it */
+} PqNameIndex;
+
+static void
+pq_build_name_index(PqFile *pf, PqNameIndex *ix)
+{
+	int			j;
+	int			i;
+
+	ix->path = palloc0(sizeof(char *) * Max(pf->nelems, 1));
+	ix->first = palloc(sizeof(int) * Max(pf->nelems, 1));
+	ix->nleaves = palloc0(sizeof(int) * Max(pf->nelems, 1));
+	for (j = 0; j < pf->nelems; j++)
+	{
+		int			p = pf->elems[j].parent;
+		const char *nm = pf->elems[j].name != NULL ? pf->elems[j].name : "";
+
+		ix->first[j] = -1;
+		if (j == 0)
+			continue;
+		/* a parent precedes its child in pre-order; anything else reads as top-level */
+		if (p > 0 && p < j && ix->path[p] != NULL)
+			ix->path[j] = psprintf("%s.%s", ix->path[p], nm);
+		else
+			ix->path[j] = pstrdup(nm);
+	}
+	for (i = 0; i < pf->ncols; i++)
+	{
+		int			x = (int) (pf->leaves[i].sc - pf->elems);
+
+		/* stop at the root, as pq_struct_of_leaves does (#2218) */
+		for (; x > 0; x = pf->elems[x].parent)
+		{
+			CHECK_FOR_INTERRUPTS();
+			if (ix->first[x] < 0)
+				ix->first[x] = i;
+			ix->nleaves[x]++;
+		}
+	}
+}
+
+/*
+ * Find the file column a declared name binds (#2109): a top-level column of
+ * that name, or a nested element (a struct, a list, a leaf) whose dotted path is
+ * that name. Sets *first and *nleaves to its leaf range and returns its index in
+ * elems. A name that matches nothing raises 42703, and one that matches two
+ * elements, by a duplicate name, by case under name_ci, or by a top-level name
+ * that spells a nested path, raises 42702: binding either would be a guess.
+ */
+static int
+pq_match_column(PqFile *pf, const PqNameIndex *ix, const char *name,
+				PqMatchBy match, const char *path, int *first, int *nleaves)
+{
+	int			nfound = 0;
+	int			found = -1;
+	int			j;
+
+	for (j = 1; j < pf->nelems; j++)
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (ix->nleaves[j] > 0 && pq_name_eq(ix->path[j], name, match))
+		{
+			nfound++;
+			found = j;
+			*first = ix->first[j];
+			*nleaves = ix->nleaves[j];
+		}
+	}
+	if (nfound == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_COLUMN),
+				 errmsg("column \"%s\" is not in the Parquet file", name),
+				 errdetail("The mismatched file is \"%s\".", path),
+				 errhint("pgcolumnar.parquet_schema(path) lists the file's columns. "
+						 "match_by 'position' binds the declared columns by position.")));
+	if (nfound > 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_AMBIGUOUS_COLUMN),
+				 errmsg("column \"%s\" matches %d columns of the Parquet file",
+						name, nfound),
+				 errdetail("The mismatched file is \"%s\".", path)));
+	return found;
+}
+
+/*
  * Build the target tree from the tuple descriptor and bind each leaf to a
  * Parquet leaf column (validating physical type and Dremel level bounds).
  * Returns the tops array; sets the leaves array and top count via out-params.
@@ -3439,11 +3634,20 @@ pq_take_value(ImpLeaf *l, bool coerce)
  * caller names the entry point the user called, for the message that refuses a
  * type: the bind is shared, and a message naming another function sends the
  * reader to the wrong place (#1871).
+ *
+ * match says how a declared column finds its file column (#2109). By position,
+ * the declared columns are every leaf column in file order. By name, each
+ * declared column binds the column pq_match_column finds for its name, so any
+ * subset in any order binds, and a leaf no declared column binds is never
+ * decoded (pq_read_rows decodes only the leaves a top reads). tops[] stays in
+ * declared order and each top's firstLeaf is the leaf's index in the file,
+ * which is all pq_read_rows and the foreign table's skip and projection code
+ * read.
  */
 static ImpTop *
 build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 				  ImpLeaf **pleaves, int *ntops, const bool *skipAtt,
-				  const char *caller)
+				  PqMatchBy match, const char *caller)
 {
 	int			natts = tupdesc->natts;
 	ImpTop	   *tops = palloc0(sizeof(ImpTop) * Max(natts, 1));
@@ -3451,6 +3655,17 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 	int			nt = 0;
 	int			lf = 0;
 	int			i;
+	bool		byName = (match != PQ_MATCH_POSITION);
+	PqNameIndex ix = {0};
+	int		   *boundBy = NULL;	/* by name: the attno binding each leaf, or -1 */
+
+	if (byName)
+	{
+		pq_build_name_index(pf, &ix);
+		boundBy = palloc(sizeof(int) * Max(pf->ncols, 1));
+		for (i = 0; i < pf->ncols; i++)
+			boundBy[i] = -1;
+	}
 
 #define IMP_FAIL(...) \
 	ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), errmsg(__VA_ARGS__), \
@@ -3462,6 +3677,9 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 		Oid			typid;
 		Oid			elemtype;
 		ImpTop	   *t;
+		int			lfEnd = pf->ncols;	/* by name: the end of the column's leaves */
+		int			celem = -1;
+		const char *cname = NULL;
 
 		if (att->attisdropped)
 			continue;
@@ -3476,6 +3694,36 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 		typid = att->atttypid;
 		t = &tops[nt];
 		t->attno = i;
+
+		/*
+		 * By name: find the column, then bind it from its first leaf exactly as
+		 * the positional walk would, inside its own leaf range [lf, lfEnd). A
+		 * leaf two declared columns would bind is refused, since pq_read_rows
+		 * consumes each leaf's values once.
+		 */
+		if (byName)
+		{
+			int			cfirst = 0;
+			int			cn = 0;
+			int			k;
+
+			celem = pq_match_column(pf, &ix, NameStr(att->attname), match,
+									path, &cfirst, &cn);
+			for (k = cfirst; k < cfirst + cn; k++)
+				if (boundBy[k] >= 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_DUPLICATE_COLUMN),
+							 errmsg("columns \"%s\" and \"%s\" both bind Parquet column \"%s\"",
+									NameStr(TupleDescAttr(tupdesc, boundBy[k])->attname),
+									NameStr(att->attname),
+									ix.path[pf->leaves[k].sc - pf->elems]),
+							 errdetail("The mismatched file is \"%s\".", path)));
+			for (k = cfirst; k < cfirst + cn; k++)
+				boundBy[k] = i;
+			lf = cfirst;
+			lfEnd = cfirst + cn;
+			cname = ix.path[celem];
+		}
 		t->firstLeaf = lf;
 
 		elemtype = get_element_type(typid);
@@ -3488,6 +3736,9 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 			if (want < 0)
 				IMP_FAIL("array column \"%s\" has element type %s, which %s does not support",
 						 NameStr(att->attname), format_type_be(elemtype), caller);
+			if (byName && lfEnd - lf != 1)
+				IMP_FAIL("array column \"%s\" binds Parquet column \"%s\", which holds %d leaf columns",
+						 NameStr(att->attname), cname, lfEnd - lf);
 			if (lf >= pf->ncols)
 				IMP_FAIL("Parquet file has fewer columns than the target table");
 			if (pf->leaves[lf].max_rep < 1)
@@ -3529,6 +3780,18 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 			TupleDesc	td = lookup_rowtype_tupdesc(typid, att->atttypmod);
 			int			a;
 
+			/*
+			 * By name, a composite binds a struct, a group and not a leaf, and
+			 * each field must carry the name of the struct field it reads,
+			 * below. Without that, a composite declared with two same-typed
+			 * fields in the other order read them swapped.
+			 */
+			if (byName && pf->elems[celem].num_children <= 0)
+			{
+				ReleaseTupleDesc(td);
+				IMP_FAIL("composite column \"%s\" binds Parquet column \"%s\", which is not a struct",
+						 NameStr(att->attname), cname);
+			}
 			t->kind = IMP_STRUCT;
 			t->structDesc = CreateTupleDescCopy(td);
 			t->fieldLeaf = palloc(sizeof(int) * td->natts);
@@ -3551,10 +3814,24 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 							 NameStr(att->attname), NameStr(fa->attname),
 							 format_type_be(fa->atttypid), caller);
 				}
+				if (byName && lf >= lfEnd)
+				{
+					ReleaseTupleDesc(td);
+					IMP_FAIL("composite column \"%s\" has more fields than Parquet struct \"%s\" has leaf columns",
+							 NameStr(att->attname), cname);
+				}
 				if (lf >= pf->ncols)
 				{
 					ReleaseTupleDesc(td);
 					IMP_FAIL("Parquet file has fewer columns than the target table");
+				}
+				if (byName && !pq_name_eq(NameStr(fa->attname),
+										  pf->leaves[lf].sc->name, match))
+				{
+					ReleaseTupleDesc(td);
+					IMP_FAIL("composite column \"%s\" field \"%s\" does not match Parquet field \"%s\"",
+							 NameStr(att->attname), NameStr(fa->attname),
+							 ix.path[pf->leaves[lf].sc - pf->elems]);
 				}
 				if (pf->leaves[lf].max_rep != 0)
 				{
@@ -3580,6 +3857,12 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 				lf++;
 			}
 			t->nleaves = lf - t->firstLeaf;
+			if (byName && lf != lfEnd)
+			{
+				ReleaseTupleDesc(td);
+				IMP_FAIL("composite column \"%s\" has %d fields, but Parquet struct \"%s\" has %d leaf columns",
+						 NameStr(att->attname), t->nleaves, cname, lfEnd - t->firstLeaf);
+			}
 
 			/*
 			 * The composite is NULL when the struct it stands for is NULL. That
@@ -3612,6 +3895,9 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 			if (want < 0)
 				IMP_FAIL("column \"%s\" has type %s, which %s does not support",
 						 NameStr(att->attname), format_type_be(typid), caller);
+			if (byName && lfEnd - lf != 1)
+				IMP_FAIL("column \"%s\" binds Parquet column \"%s\", a group of %d leaf columns",
+						 NameStr(att->attname), cname, lfEnd - lf);
 			if (lf >= pf->ncols)
 				IMP_FAIL("Parquet file has fewer columns than the target table");
 			if (pf->leaves[lf].max_rep != 0)
@@ -3634,7 +3920,7 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 		nt++;
 	}
 
-	if (lf != pf->ncols)
+	if (!byName && lf != pf->ncols)
 		IMP_FAIL("Parquet file has %d leaf columns, target table expands to %d",
 				 pf->ncols, lf);
 #undef IMP_FAIL
@@ -3736,7 +4022,7 @@ build_imp_targets_by_field_id(TupleDesc tupdesc, PqFile *pf, const char *path,
 				 errmsg("the Parquet file carries no field ids; it cannot be read by field id"),
 				 nm_count > 0
 				 ? errhint("Its column names are not in the table's schema.name-mapping.default mapping.")
-				 : errhint("Provide a schema.name-mapping.default mapping, or read it positionally: SELECT * FROM pgcolumnar.read_parquet(path) AS t(...).")));
+				 : errhint("Provide a schema.name-mapping.default mapping, or read it by column name: SELECT * FROM pgcolumnar.read_parquet(path) AS t(...).")));
 
 	for (i = 0; i < natts; i++)
 		if (!TupleDescAttr(tupdesc, i)->attisdropped)
@@ -5886,7 +6172,7 @@ pq_read_file_into(const char *path, TupleDesc tupdesc, TupleTableSlot *slot,
 				  const uint64 *skipPos, int nSkipPos,
 				  const bool *needTop,
 				  const PgColumnarObjStoreConfig *cfg,
-				  const char *caller)
+				  PqMatchBy match, const char *caller)
 {
 	PqSource	src;
 	PqFile		pf;
@@ -5903,7 +6189,7 @@ pq_read_file_into(const char *path, TupleDesc tupdesc, TupleTableSlot *slot,
 											 missing_as_null, &leaves, &ntops, caller);
 	else
 		tops = build_imp_targets(tupdesc, &pf, path, &leaves, &ntops, NULL,
-								 caller);
+								 match, caller);
 	n = pq_read_rows(&pf, &src, tops, ntops, leaves,
 					 slot, sink, sinkarg, NULL, needTop, NULL, NULL, NULL,
 					 0, pf.nrowgroups, skipPos, nSkipPos);
@@ -5928,7 +6214,8 @@ PgColumnarReadParquetByFieldId(const char *path, TupleDesc tupdesc,
 {
 	return pq_read_file_into(path, tupdesc, slot, pq_tuplestore_sink, tupstore,
 							 field_ids, nfield, NULL, NULL, 0, false,
-							 skipPos, nSkipPos, NULL, cfg, caller);
+							 skipPos, nSkipPos, NULL, cfg,
+							 PQ_MATCH_POSITION, caller);
 }
 
 /*
@@ -5954,7 +6241,8 @@ PgColumnarReadParquetByFieldIdNM(const char *path, TupleDesc tupdesc,
 {
 	return pq_read_file_into(path, tupdesc, slot, pq_tuplestore_sink, tupstore,
 							 field_ids, nfield, nm_names, nm_ids, nm_count,
-							 true, skipPos, nSkipPos, needTop, cfg, caller);
+							 true, skipPos, nSkipPos, needTop, cfg,
+							 PQ_MATCH_POSITION, caller);
 }
 
 /*
@@ -5975,7 +6263,8 @@ PgColumnarReadParquetByFieldIdNMStrict(const char *path, TupleDesc tupdesc,
 {
 	return pq_read_file_into(path, tupdesc, slot, pq_tuplestore_sink, tupstore,
 							 field_ids, nfield, nm_names, nm_ids, nm_count,
-							 false, NULL, 0, NULL, cfg, caller);
+							 false, NULL, 0, NULL, cfg,
+							 PQ_MATCH_POSITION, caller);
 }
 
 /*
@@ -6074,7 +6363,7 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 		total += pq_read_file_into((char *) lfirst(lc), tupdesc, slot,
 								   pq_insert_sink, &sinkarg, NULL, 0,
 								   NULL, NULL, 0, false, NULL, 0, NULL, NULL,
-								   "pgcolumnar.import_parquet");
+								   PQ_MATCH_POSITION, "pgcolumnar.import_parquet");
 		MemoryContextSwitchTo(old);
 		MemoryContextReset(fileCtx);
 	}
@@ -6098,6 +6387,9 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 	PG_RETURN_INT64(total);
 }
 
+static Datum pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match,
+								 bool fieldIdArg);
+
 /*
  * pgcolumnar.read_parquet(path text [, field_ids int[]]) returns setof record
  *
@@ -6106,16 +6398,46 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
  *
  *   SELECT * FROM pgcolumnar.read_parquet('/data/f.parquet') AS t(id int, name text);
  *
- * Without field_ids, the declared descriptor is bound against the file's leaf
- * columns by position (same type-compatibility rules and "declared column count
- * must equal the file's" contract as import). With field_ids, output column i is
- * bound to the file column whose Parquet field id equals field_ids[i] -- a
- * projection that reads only those columns, in the given order, regardless of the
- * file's own column order (#388 phase 3c). Superuser only (reads a server-side
- * file); materialize-mode SRF.
+ * Without field_ids, each declared column is bound to the file column of the
+ * same name (#2109): any subset, in any order, and only those columns are read.
+ * With field_ids, output column i is bound to the file column whose Parquet
+ * field id equals field_ids[i] -- a projection that reads only those columns, in
+ * the given order, regardless of the file's own column order (#388 phase 3c).
+ * Superuser only (reads a server-side file); materialize-mode SRF.
  */
 Datum
 pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
+{
+	/* the (path, field_ids) overload shares this entry */
+	return pq_read_parquet_srf(fcinfo, PQ_MATCH_NAME, PG_NARGS() >= 2);
+}
+
+/*
+ * pgcolumnar.read_parquet(path text, match_by text) returns setof record
+ *
+ * match_by is 'name' (the default above), 'name_ci' (ASCII letters compared
+ * without case) or 'position', the binding every reader used before #2109: the
+ * declared columns are all the file's leaf columns, in file order. A second
+ * argument written as an untyped literal resolves to this overload, not to the
+ * field_ids one, so '{1,2}' arrives here and is refused with a hint rather than
+ * read some other way.
+ */
+Datum
+pgcolumnar_read_parquet_match(PG_FUNCTION_ARGS)
+{
+	char	   *value = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	PqMatchBy	match;
+
+	if (!pq_parse_match_by(value, &match))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid match_by value \"%s\"", value),
+				 errhint("match_by is 'name', 'name_ci' or 'position'. To read by field id, pass an integer array: read_parquet(path, ARRAY[...]).")));
+	return pq_read_parquet_srf(fcinfo, match, false);
+}
+
+static Datum
+pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match, bool fieldIdArg)
 {
 	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
@@ -6129,8 +6451,8 @@ pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
 	int		   *field_ids = NULL;
 	int			nfield = 0;
 
-	/* optional field_ids int[]: switches binding from positional to by-field-id */
-	if (PG_NARGS() >= 2 && !PG_ARGISNULL(1))
+	/* optional field_ids int[]: switches binding from by-name to by-field-id */
+	if (fieldIdArg && !PG_ARGISNULL(1))
 	{
 		ArrayType  *arr = PG_GETARG_ARRAYTYPE_P(1);
 		Datum	   *elems;
@@ -6195,7 +6517,7 @@ pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
 		(void) pq_read_file_into((char *) lfirst(lc), retdesc, slot,
 								 pq_tuplestore_sink, tupstore, field_ids, nfield,
 								 NULL, NULL, 0, false, NULL, 0, NULL, NULL,
-								 "pgcolumnar.read_parquet");
+								 match, "pgcolumnar.read_parquet");
 		MemoryContextSwitchTo(old);
 		MemoryContextReset(fileCtx);
 	}
@@ -6262,8 +6584,9 @@ pq_leaf_read_type(const PqLeafInfo *leaf)
  *     of the composite type to create.
  *
  * Return false for any other nesting: a map, a list of structs, a struct of a
- * struct, a struct holding a list. read_parquet binds leaves by position, so it
- * reads such a column as one declared column per leaf, and parquet_schema lists
+ * struct, a struct holding a list. read_parquet reads such a column as one
+ * declared column per leaf, bound by the leaf's dotted path (#2109) or by
+ * position, and parquet_schema lists
  * it that way (pq_schema_leaf_rows).
  */
 static bool
@@ -6528,6 +6851,7 @@ typedef struct PqFdwScanState
 	int			nfiles;
 	char	   *path;			/* the table's declared path option */
 	TupleDesc	tupdesc;
+	PqMatchBy	match;			/* the match_by option (#2109) */
 	PgColumnarObjStoreConfig oscfg;
 	ForeignScanState *node;		/* for projection/skip pushdown helpers */
 	MemoryContext fileCtx;		/* per-file decode buffers; reset per file */
@@ -6590,6 +6914,25 @@ static char *
 pqfdw_get_path(Oid foreigntableid)
 {
 	return (char *) PgColumnarS3Alias(pqfdw_get_option(foreigntableid, "path"));
+}
+
+/*
+ * The match_by table option (#2109): 'name' when unset. The validator refused
+ * any other word when the option was set, so a failed parse here means the
+ * catalog was written around it, and it is refused the same way.
+ */
+static PqMatchBy
+pqfdw_match_by(Oid foreigntableid)
+{
+	char	   *raw = pqfdw_get_option(foreigntableid, "match_by");
+	PqMatchBy	match = PQ_MATCH_NAME;
+
+	if (raw != NULL && !pq_parse_match_by(raw, &match))
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+				 errmsg("invalid value for option \"match_by\": \"%s\"", raw),
+				 errhint("Valid values are \"name\", \"name_ci\" and \"position\".")));
+	return match;
 }
 
 /*
@@ -7241,9 +7584,9 @@ pqfdw_clause_excludes_group(ImpLeaf *leaf, PqChunk *ch, int strategy,
  * mask (and re-reading the file) on each rescan.
  *
  * leaves[] and rgs[rg].chunks[] are both indexed by top->firstLeaf. That is valid
- * because build_imp_targets() binds leaves strictly positionally against
- * pf->leaves[] and errors unless it consumes exactly pf->ncols of them, which is
- * the same identity pq_read_rows() already relies on.
+ * because build_imp_targets() sets firstLeaf to the bound leaf's index in
+ * pf->leaves[], which is its column chunk's index in each row group, whether it
+ * bound by position or by name (#2109).
  */
 static int
 pqfdw_compute_skip(ForeignScanState *node, PqFile *pf,
@@ -7507,7 +7850,7 @@ pqfdw_open_next_file(PqFdwScanState *st)
 		pq_source_open_cfg(file, &st->src, &st->pf, &st->oscfg);
 		pq_check_row_groups(&st->pf, file);
 		st->tops = build_imp_targets(st->tupdesc, &st->pf, file, &st->leaves,
-									 &st->ntops, st->partMask,
+									 &st->ntops, st->partMask, st->match,
 									 "the pgcolumnar_parquet foreign-data wrapper");
 
 		/* projection: decode only referenced columns (same set each file) */
@@ -7612,6 +7955,7 @@ pqfdwBeginForeignScan(ForeignScanState *node, int eflags)
 
 	partMask = pqfdw_partition_mask(RelationGetRelid(rel), tupdesc, &nPart);
 	st->partMask = partMask;
+	st->match = pqfdw_match_by(RelationGetRelid(rel));
 	st->nPart = nPart;
 	if (partMask != NULL)
 	{
@@ -7794,8 +8138,8 @@ pgcolumnar_parquet_fdw_handler(PG_FUNCTION_ARGS)
 }
 
 /*
- * Option validator: the accepted options are "path" and "partition_columns" on a
- * foreign table. Server, wrapper, and user-mapping objects take no options.
+ * Option validator: the accepted options are "path", "partition_columns" and
+ * "match_by" (#2109) on a foreign table. Server, wrapper, and user-mapping objects take no options.
  */
 Datum
 pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
@@ -7814,6 +8158,18 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 						 errmsg("\"path\" option cannot be empty")));
+		}
+		else if (catalog == ForeignTableRelationId &&
+				 strcmp(def->defname, "match_by") == 0)
+		{
+			PqMatchBy	match;
+
+			if (!pq_parse_match_by(defGetString(def), &match))
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+						 errmsg("invalid value for option \"match_by\": \"%s\"",
+								defGetString(def)),
+						 errhint("Valid values are \"name\", \"name_ci\" and \"position\".")));
 		}
 		else if (catalog == ForeignTableRelationId &&
 				 strcmp(def->defname, "partition_columns") == 0)
@@ -7880,7 +8236,7 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 			ereport(ERROR,
 					(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 					 errmsg("invalid option \"%s\"", def->defname),
-					 errhint("Foreign tables accept \"path\" and \"partition_columns\"; "
+					 errhint("Foreign tables accept \"path\", \"partition_columns\" and \"match_by\"; "
 							 "servers accept \"endpoint\" and \"region\"; user mappings "
 							 "accept \"access_key_id\", \"secret_access_key\", "
 							 "\"session_token\", and \"credentials_required\".")));

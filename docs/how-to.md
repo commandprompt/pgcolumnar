@@ -518,6 +518,18 @@ Every partition that it creates is columnar. It continues from the highest
 existing upper bound, so the partitions stay contiguous, and a second call
 creates nothing.
 
+On PostgreSQL 17 and later, give the parent the `pgcolumnar` access method and
+its storage options, and every new partition starts with them:
+
+<!-- doc-run: needs: PostgreSQL 17 or later -->
+```sql
+CREATE TABLE readings_by_day (ts timestamptz NOT NULL, device int, value float8)
+    PARTITION BY RANGE (ts) USING pgcolumnar
+    WITH (compression = 'zstd', ttl_column = 'ts', ttl_interval = '7 days');
+
+SELECT pgcolumnar.partition_create_ahead('readings_by_day', '1 day', 3);
+```
+
 It takes `SHARE UPDATE EXCLUSIVE` on the parent, not `ACCESS EXCLUSIVE`, so
 queries and inserts on the table continue while it runs.
 
@@ -942,10 +954,11 @@ fast no-op, so the daemon does not churn storage.
 ## Read and write Parquet
 
 Read a Parquet file directly, inspect its schema, or load it into a table.
-`read_parquet` needs every column of the file in its column list, in the file's
-order. `parquet_schema` lists them. It matches columns by position, not by name,
-so a list with two columns of one type swapped returns each value under the other
-name. A narrower `numeric` rounds without an error: `amount numeric(10,1)`
+`read_parquet` matches each column in its list to the file column of the same
+name (#2109). So the list can name any of the file's columns, in any order.
+`parquet_schema` lists them, with the type to declare for each. A name the file
+lacks is an error that names it; `match_by => 'position'` binds the list by
+position instead, as the reader did before. A narrower `numeric` rounds without an error: `amount numeric(10,1)`
 returns `0.0` for a stored `0.01`, as a cast to `numeric(10,1)` does. A
 `varchar(n)` too short for a value refuses it instead. See
 [Reading external Parquet](sql-reference.md#reading-external-parquet).

@@ -161,7 +161,7 @@ def rp(pgc_cluster, server_dir):
 
         r["no list"] = _refusal(dsn, f"SELECT * FROM pgcolumnar.read_parquet('{scalar}')",
                                 "a column definition list is required", " (no column list)")
-        r["fewer"] = _refusal(dsn, f"SELECT * FROM pgcolumnar.read_parquet('{scalar}') AS t(c_i2 int2)",
+        r["fewer"] = _refusal(dsn, f"SELECT * FROM pgcolumnar.read_parquet('{scalar}', match_by => 'position') AS t(c_i2 int2)",
                               "Parquet file has 11 leaf columns, target table expands to 1",
                               " by the leaf-count guard")
         r["type"] = _refusal(dsn, f"SELECT * FROM pgcolumnar.read_parquet('{scalar}') "

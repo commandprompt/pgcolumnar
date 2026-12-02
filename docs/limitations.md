@@ -522,11 +522,25 @@ sample sees exactly the rows a sequential scan sees.
   by hand: `DELETE FROM pgcolumnar.<catalog> WHERE storage_id =
   pgcolumnar.get_storage_id('t') AND group_number = N` for `zone_map`, `bloom`,
   `delete_vector` and then `row_group`.
-- `REPACK`, `VACUUM FULL` and `CLUSTER` are not supported on a columnar table; the
-  copy-for-cluster path raises an error. `REPACK` arrives in PostgreSQL 19 and
-  replaces the other two, and it dispatches through the same path, so it is
-  refused for the same reason. Use `pgcolumnar.vacuum` or
-  `pgcolumnar.vacuum_full` instead.
+- `VACUUM FULL`, `CLUSTER` and, on PostgreSQL 19, `REPACK` rewrite a columnar
+  table as `pgcolumnar.vacuum` does (#2103). The live rows go into new storage,
+  in the index's order for `CLUSTER` and `REPACK ... USING INDEX`. The deleted
+  rows are dropped, and the indexes and projections are rebuilt. Until #2103
+  they raised an error, so `vacuumdb --full` and `clusterdb` stopped at the first
+  columnar table. Four differences from heap remain:
+  - A snapshot older than the rewrite cannot read the table afterwards. It
+    fails with SQLSTATE 40001, as after `pgcolumnar.vacuum` (see below). Heap
+    keeps every row version such a snapshot may still see. So `VACUUM FULL
+    VERBOSE` never reports dead row versions that "cannot be removed yet" on a
+    columnar table.
+  - A `CLUSTER` run inside a `REPEATABLE READ` or `SERIALIZABLE` transaction
+    fails with 40001 when another session changed the table after the
+    transaction's snapshot (#2167). Heap's `CLUSTER` keeps each row's xmin and
+    xmax instead.
+  - The order a `CLUSTER` leaves is not recorded as the table's sort order,
+    as `pgcolumnar.vacuum_sorted` records it. The zone maps still prune by it.
+  - `REPACK (CONCURRENTLY)` is refused by PostgreSQL itself on every access
+    method but heap.
 - `pgcolumnar.vacuum` always rewrites the whole relation into full row groups. It
   accepts a `stripe_count` argument for compatibility with the interface, but it
   does the full rewrite. It gives the rows new numbers, so it also builds the
@@ -761,6 +775,17 @@ snapshot serves data that a load wrote recently. This continues until autovacuum
 or an explicit `VACUUM` marks the group. Turn the feature off with
 `pgcolumnar.enable_index_only_scan = off`.
 
+The visibility map is indexed by row number, and row numbers are not dense.
+Some writes use up row numbers that no row takes. Examples are a rolled-back
+write, and writers whose row groups overlap in time. Before #2180 every short
+transaction did too. So `VACUUM` marks only the blocks below a bound (#2313). The
+bound is 64 times the blocks the table's rows fill, and at least one 8 kB page of
+the fork. Before #2313, 1300 rows past such gaps gave a 529 MB fork. An
+index-only scan fetches each row past the bound from the table. On PG 17, 100,000
+such rows took 152 ms, against 9.5 ms with the bits set. `VACUUM` truncates a
+longer fork to the bound. `pgcolumnar.vacuum` renumbers the rows, and after it
+`VACUUM` marks every block again.
+
 ## Projections
 
 A transaction does not use a projection whose storage was written by a
@@ -885,7 +910,8 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `test/rewrite_snapshot.sh` checks this behavior (#2167).
 - A transaction whose snapshot is older than `pgcolumnar.vacuum`,
   `vacuum_sorted`, `cluster` or `cluster_hilbert` cannot read the table
-  afterwards (`pgcolumnar.vacuum_full` runs `vacuum`). Its reads fail with
+  afterwards (`pgcolumnar.vacuum_full` runs `vacuum`). Since #2103 the same
+  holds after `VACUUM FULL`, `CLUSTER` and `REPACK`. Its reads fail with
   `serialization_failure` (40001): `could not read table "...": it was rewritten
   after this transaction's snapshot`. These verbs copy the live rows into new
   storage, in row groups the rewriting transaction writes, and the old storage is
@@ -1345,6 +1371,37 @@ columnar table, unlogged or not (#2102).
   of the table. Filter
   the `pgcolumnar` schema out of any publication.
 
+  pgColumnar enforces this at the publication (#2106). PostgreSQL itself would
+  accept a columnar table in a publication. The subscriber's initial table sync
+  would copy its rows. Every later INSERT, UPDATE and DELETE would then be
+  missing, with no error on either side.
+
+  - Naming a columnar table in `CREATE PUBLICATION ... FOR TABLE`,
+    `ALTER PUBLICATION ... ADD TABLE` or `ALTER PUBLICATION ... SET TABLE` is
+    refused with SQLSTATE 0A000, `cannot add relation "t" to publication`. The
+    same holds for a partitioned table with a columnar partition. It also holds
+    for an inheritance parent with a columnar child, unless the parent is named
+    with `ONLY`. The error's detail names the columnar table.
+  - `FOR ALL TABLES` and `FOR TABLES IN SCHEMA` (including
+    `ALTER PUBLICATION ... ADD TABLES IN SCHEMA`) are accepted with a WARNING
+    that names each columnar table the statement brought in. Refusing them would
+    make `FOR ALL TABLES` unusable in any database that holds one columnar
+    table. `FOR ALL TABLES` also warns that it covers the tables of the
+    `pgcolumnar` catalog, which PostgreSQL before 19 cannot exclude from it.
+  - Removing a table with `ALTER PUBLICATION ... DROP TABLE` is never refused.
+
+  Two routes still put a columnar table into a publication without any notice.
+  The first is to create the table after a `FOR ALL TABLES` or
+  `FOR TABLES IN SCHEMA` publication that covers it. The second is to convert a
+  table that is already published with
+  `ALTER TABLE ... SET ACCESS METHOD pgcolumnar`. Check
+  `pg_publication_tables` after either. A publication that an earlier version
+  accepted keeps its columnar members; drop them with
+  `ALTER PUBLICATION ... DROP TABLE`. A plain dump of such a publication
+  replays its `ALTER PUBLICATION ... ADD TABLE` for the columnar table, which
+  now fails, while `pg_upgrade` skips the check (`test/pg_upgrade.sh` holds
+  that).
+
   A columnar table can be the **target** of logical replication, with one
   restriction. An INSERT-only publication works end to end. The initial table
   sync and streamed inserts both use paths that take no row lock. A heap table
@@ -1397,10 +1454,11 @@ listed are rejected.
 cannot read a file that holds a list of lists or a list of maps. They fail with
 SQLSTATE 42804, even for a query that does not use that column. Such a column
 has two repeated levels, and a one-dimensional array holds only one, so a read
-would lose the inner lists. The readers bind every Parquet column by position,
-so you cannot leave the column out, and declaring it as a scalar fails too
-(#1917). To read the other columns, rewrite the file without that column, for
-example with pyarrow.
+would lose the inner lists. Declaring it as a scalar fails too (#1917).
+`read_parquet` and the foreign table bind by name, so leave the column out of
+the list to read the others (#2109). `import_parquet`, and a read with `match_by 'position'`, bind every column by
+position, so they cannot leave it out. For those, rewrite the file without that
+column, for example with pyarrow.
 `import_arrow` refuses a list of lists or a list of maps for an array column
 too. The error has SQLSTATE 42804 and names the column (#1932). It also refuses
 a large list, which it does not read. For the same reason it refuses a large
@@ -1431,8 +1489,8 @@ as `numeric(p,s)` with `p` up to 38, or cast the column to string first.
 | `bytea` | yes | yes | yes | yes |
 | `date`, `time`, `timestamp`, `timestamptz` | yes | yes | yes | yes |
 | `uuid` | yes | yes | yes | yes |
-| `numeric` | yes | yes (`numeric(p,s)`, `p` <= 38) | yes (decimal into `numeric(p,s)`, `p` <= 38) | yes (DECIMAL, or UINT_64) |
-| `json`, `jsonb` | yes | yes | yes | no |
+| `numeric` | yes | yes (DECIMAL for `numeric(p,s)`, `p` <= 38; otherwise text) | yes (decimal into `numeric(p,s)`, `p` <= 38) | yes (DECIMAL, UINT_64, or text) |
+| `json`, `jsonb` | yes | yes (text) | yes | yes (text) |
 | one-dimensional array of the above | yes | yes | yes | yes |
 | composite of the above | yes | yes | yes | yes |
 
@@ -1461,15 +1519,19 @@ Examples are 2^31 or more read into `integer`, and 2^63 or more read into `bigin
 `UINT_8` and `UINT_16` read into `integer`, and into `smallint` while each value
 fits.
 
-`numeric` needs a declared precision for a Parquet round trip. The exporter writes DECIMAL only for a column that you
-declare as `numeric(p,s)`, with `p` up to 38. It writes a `numeric` column with
-no precision as text, and it does the same for a column with `p` above 38. The
-reader cannot import a text column back into `numeric`. Declare
-`numeric(p,s)` with `p` up to 38 when the file has to read back into a `numeric`
-column. Arrow export and import carry `numeric` in either form.
-The exporter can write `json` and `jsonb` to Parquet, and other tools can read
-them. pgColumnar cannot import them from Parquet at this time. Arrow supports
-both types in each direction.
+`numeric`, `json` and `jsonb` round-trip through Parquet in every form (#2114).
+The exporter writes DECIMAL only for a column that you declare as
+`numeric(p,s)`, with `p` up to 38. It writes a `numeric` column with no
+precision as text, and a column with `p` above 38 too. A DECIMAL holds at most
+38 digits, and no `NaN` or infinity. It writes `json` and
+`jsonb` as text. The reader parses a text column into `numeric`, `json` or
+`jsonb` with the type's input function, as a cast from `text` does. So an
+unconstrained `numeric` comes back exactly, `NaN`, `Infinity` and `-Infinity`
+included, `json` keeps its text, and `jsonb` comes back equal. A declared
+`numeric(p,s)` rounds a text value as the cast does. A value that is not one of
+the type raises SQLSTATE 22P02. pyarrow and other tools read these columns as
+strings. Arrow export and import carry `numeric` in either form, and both JSON
+types.
 
 `export_arrow` refuses a `timestamp` or `timestamptz` after
 294247-01-10 04:00:54.775807. Arrow stores a timestamp as 64-bit microseconds since
@@ -1511,8 +1573,8 @@ give other readers an ordinary, far-off date, so the export does not.
 
 Some special values do round-trip. `NaN`, `Infinity`, `-Infinity` and `-0`
 do in `real` and `double precision`. An unconstrained `numeric` keeps `NaN`,
-`Infinity` and `-Infinity` too. It is written as text, so read it back into a
-`text` column and cast it. The first and last finite
+`Infinity` and `-Infinity` too. It is written as text and reads back into
+`numeric` (#2114). The first and last finite
 `date`, and the first finite `timestamp`, round-trip too. The last finite
 timestamp that Parquet holds is 294247-01-10 04:00:54.775807 (see above).
 
@@ -1744,8 +1806,14 @@ The read-in-place surface (`read_parquet`, `parquet_schema`, and the
   of that group. A file
   written with larger row groups therefore costs more memory than the same data
   written with smaller ones.
-- The column definition list, or a foreign table's column list, must cover every
-  leaf column in the file. A shorter list is an error rather than a projection.
+- The column definition list, or a foreign table's column list, binds by name
+  (#2109). A name matches a top-level column, or a nested column by its dotted
+  path. A composite binds a whole struct, and its fields must name the struct's
+  leaf columns in order. A composite over part of a struct, or over leaves of two structs, needs
+  `match_by 'position'`. There the list must cover every leaf column in the
+  file, and a shorter list is an error rather than a projection.
+  Names are compared byte for byte, or with ASCII case folded under
+  `match_by 'name_ci'`, never with Unicode case folding.
 - An object-storage URL cannot name its host as an IPv6 literal, such as
   `http://[::1]:9000/key`. The reader refuses it with SQLSTATE 0A000. Name the
   endpoint by a host name or an IPv4 address.

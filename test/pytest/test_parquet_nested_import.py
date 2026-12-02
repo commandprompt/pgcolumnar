@@ -348,7 +348,12 @@ def _bounded_run(dsn, sql, seconds=60):
 
 
 def _level_arm(ni, pa, pq):
-    """Write the two files and read them every way, once, on the first test here."""
+    """Write the two files and read them every way, once, on the first test here.
+
+    Every read passes match_by 'position': these arms pin how the positional binder
+    reads a composite over any run of leaves (#2079), which binding by name, the
+    default since #2109, cannot spell. test_parquet_bind_by_name.py covers that binder.
+    """
     if "levels" not in ni:
         dsn = ni["dsn"]
         stl, req = ni["dir"] / "lvl_stl.parquet", ni["dir"] / "lvl_req.parquet"
@@ -357,32 +362,32 @@ def _level_arm(ni, pa, pq):
         got = {"stl read": _bounded_value(
             dsn, "SELECT string_agg(id || ':' || coalesce(sa::text, 'NULL') || ':' || "
                  "coalesce(sl::text, 'NULL'), ' ' ORDER BY id) "
-                 f"FROM pgcolumnar.read_parquet('{stl}') AS t(id int, sa int, sl bigint[])")}
+                 f"FROM pgcolumnar.read_parquet('{stl}', match_by => 'position') AS t(id int, sa int, sl bigint[])")}
         got["req read"] = _bounded_value(
-            dsn, f"SELECT {LVL_REQ_ROWS} FROM pgcolumnar.read_parquet('{req}') "
+            dsn, f"SELECT {LVL_REQ_ROWS} FROM pgcolumnar.read_parquet('{req}', match_by => 'position') "
                  "AS t(id int, rl int[], rlr int[], s lvl_ab)")
         _bounded_run(dsn, "CREATE TABLE lvl_heap (id int, rl int[], rlr int[], s lvl_ab)")
         _bounded_run(dsn, f"SELECT pgcolumnar.import_parquet('lvl_heap', '{req}')")
         got["req import"] = _bounded_value(dsn, f"SELECT {LVL_REQ_ROWS} FROM lvl_heap")
         _bounded_run(dsn, "CREATE SERVER lvl_srv FOREIGN DATA WRAPPER pgcolumnar_parquet")
         _bounded_run(dsn, "CREATE FOREIGN TABLE lvl_f (id int, rl int[], rlr int[], s lvl_ab) "
-                  f"SERVER lvl_srv OPTIONS (path '{req}')")
+                  f"SERVER lvl_srv OPTIONS (path '{req}', match_by 'position')")
         got["req fdw"] = _bounded_value(dsn, f"SELECT {LVL_REQ_ROWS} FROM lvl_f")
         # The list inside a nullable struct, through the other two read paths.
         _bounded_run(dsn, "CREATE TABLE lvl_stl_heap (id int, sa int, sl bigint[])")
         _bounded_run(dsn, f"SELECT pgcolumnar.import_parquet('lvl_stl_heap', '{stl}')")
         got["stl import"] = _bounded_value(dsn, f"SELECT {LVL_STL_ROWS} FROM lvl_stl_heap")
         _bounded_run(dsn, "CREATE FOREIGN TABLE lvl_stl_f (id int, sa int, sl bigint[]) "
-                  f"SERVER lvl_srv OPTIONS (path '{stl}')")
+                  f"SERVER lvl_srv OPTIONS (path '{stl}', match_by 'position')")
         got["stl fdw"] = _bounded_value(dsn, f"SELECT {LVL_STL_ROWS} FROM lvl_stl_f")
         sub, flat = ni["dir"] / "lvl_sub.parquet", ni["dir"] / "lvl_flat.parquet"
         _write_shape_files(sub, flat, pa, pq)
         _bounded_run(dsn, "CREATE TYPE lvl_ii AS (a int, b int)")
         got["sub read"] = _bounded_value(
             dsn, "SELECT string_agg(id || ':' || coalesce(s::text, 'NULL'), ' ' ORDER BY id) "
-                 f"FROM pgcolumnar.read_parquet('{sub}') AS t(id int, s lvl_ii)")
+                 f"FROM pgcolumnar.read_parquet('{sub}', match_by => 'position') AS t(id int, s lvl_ii)")
         got["flat refusal"] = _bounded_refusal(
-            dsn, f"SELECT * FROM pgcolumnar.read_parquet('{flat}') AS t(id int, c lvl_ii)")
+            dsn, f"SELECT * FROM pgcolumnar.read_parquet('{flat}', match_by => 'position') AS t(id int, c lvl_ii)")
         more = {k: ni["dir"] / f"lvl_{k}.parquet" for k in ("mirror", "one", "deep", "nest", "sos", "deep3",
                                                                  "two", "reqin", "part", "pre",
                                                                  "twodeep", "far", "dfirst", "dlast")}
@@ -390,73 +395,73 @@ def _level_arm(ni, pa, pq):
         rows = "string_agg(id || ':' || coalesce(s::text, 'NULL'), ' ' ORDER BY id)"
         _bounded_run(dsn, "CREATE TYPE lvl_ba AS (b int, a int)")
         got["mirror read"] = _bounded_value(
-            dsn, f"SELECT {rows} FROM pgcolumnar.read_parquet('{more['mirror']}') AS t(id int, s lvl_ba)")
+            dsn, f"SELECT {rows} FROM pgcolumnar.read_parquet('{more['mirror']}', match_by => 'position') AS t(id int, s lvl_ba)")
         _bounded_run(dsn, "CREATE TYPE lvl_one AS (a int)")
         got["one read"] = _bounded_value(
-            dsn, f"SELECT {rows} FROM pgcolumnar.read_parquet('{more['one']}') "
+            dsn, f"SELECT {rows} FROM pgcolumnar.read_parquet('{more['one']}', match_by => 'position') "
                  "AS t(id int, s lvl_one, a1 int)")
         got["one refusal"] = _bounded_refusal(
-            dsn, f"SELECT * FROM pgcolumnar.read_parquet('{more['one']}') "
+            dsn, f"SELECT * FROM pgcolumnar.read_parquet('{more['one']}', match_by => 'position') "
                  "AS t(id int, s lvl_one, c lvl_one)")
         got["deep read"] = _bounded_value(
             dsn, "SELECT string_agg(id || ':' || coalesce(l::text, 'NULL'), ' ' ORDER BY id) "
-                 f"FROM pgcolumnar.read_parquet('{more['deep']}') AS t(id int, l int[])")
+                 f"FROM pgcolumnar.read_parquet('{more['deep']}', match_by => 'position') AS t(id int, l int[])")
         got["nest read"] = _bounded_value(
             dsn, "SELECT string_agg(id || ':' || coalesce(x::text, 'NULL') || ':' || "
                  "coalesce(c::text, 'NULL'), ' ' ORDER BY id) "
-                 f"FROM pgcolumnar.read_parquet('{more['nest']}') AS t(id int, x int, c lvl_ab)")
+                 f"FROM pgcolumnar.read_parquet('{more['nest']}', match_by => 'position') AS t(id int, x int, c lvl_ab)")
         _bounded_run(dsn, "CREATE TYPE lvl_lt AS (a bigint, b text)")
         got["sos read"] = _bounded_value(
             dsn, "SELECT string_agg(coalesce(c::text, 'NULL'), ' ' ORDER BY n) "
-                 f"FROM pgcolumnar.read_parquet('{more['sos']}') AS t(c lvl_lt, n int)")
+                 f"FROM pgcolumnar.read_parquet('{more['sos']}', match_by => 'position') AS t(c lvl_lt, n int)")
         got["deep3 read"] = _bounded_value(
             dsn, "SELECT string_agg(id || ':' || coalesce(c::text, 'NULL'), ' ' ORDER BY id) "
-                 f"FROM pgcolumnar.read_parquet('{more['deep3']}') AS t(id int, c lvl_ii)")
+                 f"FROM pgcolumnar.read_parquet('{more['deep3']}', match_by => 'position') AS t(id int, c lvl_ii)")
         got["two refusal"] = _bounded_refusal(
-            dsn, f"SELECT * FROM pgcolumnar.read_parquet('{more['two']}') AS t(id int, c lvl_ii, b int)")
+            dsn, f"SELECT * FROM pgcolumnar.read_parquet('{more['two']}', match_by => 'position') AS t(id int, c lvl_ii, b int)")
         got["struct column refusal"] = _bounded_refusal(
-            dsn, f"SELECT * FROM pgcolumnar.read_parquet('{more['two']}') AS t(id int, a int, c lvl_ii)")
+            dsn, f"SELECT * FROM pgcolumnar.read_parquet('{more['two']}', match_by => 'position') AS t(id int, a int, c lvl_ii)")
         x_c_rows = ("string_agg(id || ':' || coalesce(x::text, 'NULL') || ':' || "
                     "coalesce(c::text, 'NULL'), ' ' ORDER BY id)")
         got["reqin read"] = _bounded_value(
             dsn, f"SELECT {x_c_rows} "
-                 f"FROM pgcolumnar.read_parquet('{more['reqin']}') AS t(id int, x int, c lvl_ab)")
+                 f"FROM pgcolumnar.read_parquet('{more['reqin']}', match_by => 'position') AS t(id int, x int, c lvl_ab)")
         _bounded_run(dsn, "CREATE TYPE lvl_b AS (b int)")
         got["part read"] = _bounded_value(
             dsn, f"SELECT {x_c_rows} "
-                 f"FROM pgcolumnar.read_parquet('{more['part']}') AS t(id int, x int, c lvl_b)")
+                 f"FROM pgcolumnar.read_parquet('{more['part']}', match_by => 'position') AS t(id int, x int, c lvl_b)")
         got["pre read"] = _bounded_value(
             dsn, "SELECT string_agg(id || ':' || coalesce(c::text, 'NULL') || ':' || "
                  "coalesce(y::text, 'NULL'), ' ' ORDER BY id) "
-                 f"FROM pgcolumnar.read_parquet('{more['pre']}') AS t(id int, c lvl_one, y int)")
+                 f"FROM pgcolumnar.read_parquet('{more['pre']}', match_by => 'position') AS t(id int, c lvl_one, y int)")
         got["mirror deep leaf read"] = _bounded_value(
             dsn, "SELECT string_agg(id || ':' || coalesce(c::text, 'NULL') || ':' || "
                  "coalesce(a::text, 'NULL'), ' ' ORDER BY id) "
-                 f"FROM pgcolumnar.read_parquet('{more['mirror']}') AS t(id int, c lvl_b, a int)")
+                 f"FROM pgcolumnar.read_parquet('{more['mirror']}', match_by => 'position') AS t(id int, c lvl_b, a int)")
         got["twodeep refusal"] = _bounded_refusal(
-            dsn, f"SELECT * FROM pgcolumnar.read_parquet('{more['twodeep']}') AS t(id int, c lvl_ii)")
+            dsn, f"SELECT * FROM pgcolumnar.read_parquet('{more['twodeep']}', match_by => 'position') AS t(id int, c lvl_ii)")
         got["far read"] = _bounded_value(
-            dsn, f"SELECT {rows} FROM pgcolumnar.read_parquet('{more['far']}') AS t(id int, s lvl_ii)")
+            dsn, f"SELECT {rows} FROM pgcolumnar.read_parquet('{more['far']}', match_by => 'position') AS t(id int, s lvl_ii)")
         got["dfirst read"] = _bounded_value(
-            dsn, f"SELECT {rows} FROM pgcolumnar.read_parquet('{more['dfirst']}') AS t(id int, s lvl_ba)")
+            dsn, f"SELECT {rows} FROM pgcolumnar.read_parquet('{more['dfirst']}', match_by => 'position') AS t(id int, s lvl_ba)")
         got["dlast read"] = _bounded_value(
-            dsn, f"SELECT {rows} FROM pgcolumnar.read_parquet('{more['dlast']}') AS t(id int, s lvl_ii)")
+            dsn, f"SELECT {rows} FROM pgcolumnar.read_parquet('{more['dlast']}', match_by => 'position') AS t(id int, s lvl_ii)")
         # The first leaf is top-level (id) and the last is inside s: the walk
         # from the first leaf starts at the root and must stop there (#2218).
         got["root first refusal"] = _bounded_refusal(
-            dsn, f"SELECT * FROM pgcolumnar.read_parquet('{more['one']}') AS t(c lvl_ii, a1 int)")
+            dsn, f"SELECT * FROM pgcolumnar.read_parquet('{more['one']}', match_by => 'position') AS t(c lvl_ii, a1 int)")
         # A dropped attribute binds no leaf, so the struct NULL test never sees
         # it. Every live field must still mark the composite NULL (#2197).
         c_rows = "string_agg(id || ':' || coalesce(c::text, 'NULL'), ' ' ORDER BY id)"
         _bounded_run(dsn, "CREATE TYPE lvl_dropfirst AS (z int, a int, b int)")
         _bounded_run(dsn, "ALTER TYPE lvl_dropfirst DROP ATTRIBUTE z")
         got["dropfirst read"] = _bounded_value(
-            dsn, f"SELECT {c_rows} FROM pgcolumnar.read_parquet('{more['part']}') "
+            dsn, f"SELECT {c_rows} FROM pgcolumnar.read_parquet('{more['part']}', match_by => 'position') "
                  "AS t(id int, c lvl_dropfirst)")
         _bounded_run(dsn, "CREATE TYPE lvl_droplast AS (a int, b int, z int)")
         _bounded_run(dsn, "ALTER TYPE lvl_droplast DROP ATTRIBUTE z")
         got["droplast read"] = _bounded_value(
-            dsn, f"SELECT {c_rows} FROM pgcolumnar.read_parquet('{more['part']}') "
+            dsn, f"SELECT {c_rows} FROM pgcolumnar.read_parquet('{more['part']}', match_by => 'position') "
                  "AS t(id int, c lvl_droplast)")
         ni["levels"] = got
     return ni["levels"]

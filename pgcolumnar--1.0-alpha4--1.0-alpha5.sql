@@ -85,13 +85,14 @@ BEGIN
 					 JOIN pg_am a ON a.oid = c.relam
 					WHERE c.oid = table_name
 					  AND a.amname = 'pgcolumnar'
-					  AND c.relkind IN ('r', 'm')) THEN
+					  AND c.relkind IN ('r', 'm', 'p')) THEN
 		RAISE EXCEPTION 'relation "%" is not a columnar table', table_name
 			USING ERRCODE = 'wrong_object_type',
 				HINT = 'Per-table options are read by the columnar writer and '
-				'apply only to an ordinary table or materialized view using the '
-				'pgcolumnar access method. A partitioned table has no storage of '
-				'its own: reset the options on each partition.';
+				'apply only to an ordinary table, materialized view or '
+				'partitioned table using the pgcolumnar access method; a '
+				'partitioned table''s options are defaults for its new '
+				'partitions.';
 	END IF;
 
 	UPDATE pgcolumnar.options o SET
@@ -197,31 +198,40 @@ BEGIN
 	 * an ordinary columnar table in the same run cleaned up. PG16 and earlier
 	 * cannot reach it -- they refuse `PARTITION BY ... USING pgcolumnar`
 	 * outright, checked on 16.14 -- so this is PG17, 18 and 19.
+	 *
+	 * #2115 ADMITS THAT PARENT ON PURPOSE, with the cleanup that makes it safe.
+	 * A pgcolumnar partitioned parent's row is the DEFAULTS its new partitions
+	 * take: CREATE TABLE ... PARTITION OF and ATTACH PARTITION copy it into
+	 * each columnar partition (columnar_reloptions.c), and the drop hook now
+	 * clears a partitioned table's row too. A partitioned table WITHOUT the
+	 * pgcolumnar access method is still refused: no pg_am row joins it.
 	 */
 	IF NOT EXISTS (SELECT 1 FROM pg_class c
 					 JOIN pg_am a ON a.oid = c.relam
 					WHERE c.oid = table_name
 					  AND a.amname = 'pgcolumnar'
-					  AND c.relkind IN ('r', 'm')) THEN
+					  AND c.relkind IN ('r', 'm', 'p')) THEN
 		RAISE EXCEPTION 'relation "%" is not a columnar table', table_name
 			USING ERRCODE = 'wrong_object_type',
 				HINT = 'Per-table options are read by the columnar writer and '
-				'apply only to an ordinary table or materialized view using the '
-				'pgcolumnar access method. A partitioned table has no storage of '
-				'its own: set the options on each partition. Otherwise convert '
-				'the table first with ALTER TABLE ... SET ACCESS METHOD '
-				'pgcolumnar, then set the options.';
+				'apply only to an ordinary table, materialized view or '
+				'partitioned table using the pgcolumnar access method; a '
+				'partitioned table''s options are defaults for its new '
+				'partitions. Otherwise convert the table first with ALTER TABLE '
+				'... SET ACCESS METHOD pgcolumnar, then set the options.';
 	END IF;
 
 	IF encode_effort IS NOT NULL AND
 	   encode_effort NOT IN ('full', 'fast') THEN
 		RAISE EXCEPTION 'unknown columnar encode_effort "%"', encode_effort
-			USING HINT = 'Valid values are "full" and "fast".';
+			USING ERRCODE = 'invalid_parameter_value',
+				HINT = 'Valid values are "full" and "fast".';
 	END IF;
 
 	IF compression IS NOT NULL AND
 	   compression NOT IN ('none', 'pglz', 'lz4', 'zstd') THEN
-		RAISE EXCEPTION 'unknown columnar compression "%"', compression;
+		RAISE EXCEPTION 'unknown columnar compression "%"', compression
+			USING ERRCODE = 'invalid_parameter_value';
 	END IF;
 
 	/*
@@ -232,16 +242,24 @@ BEGIN
 	 * a stripe whose recorded chunk_row_count is zero and make the row-number
 	 * arithmetic (chunk id = offset / chunk_row_count) divide by zero on
 	 * delete, update, and index fetch.
+	 *
+	 * These four refusals and the two above carry 22023, as core's own
+	 * reloption checks do. They had none, so plpgsql raised P0001, and since
+	 * #2115 the same values also arrive from CREATE TABLE ... WITH and ALTER
+	 * TABLE ... SET, where a caller expects a reloption's SQLSTATE.
 	 */
 	IF chunk_group_row_limit IS NOT NULL AND chunk_group_row_limit < 100 THEN
-		RAISE EXCEPTION 'chunk_group_row_limit must be at least 100';
+		RAISE EXCEPTION 'chunk_group_row_limit must be at least 100'
+			USING ERRCODE = 'invalid_parameter_value';
 	END IF;
 	IF stripe_row_limit IS NOT NULL AND stripe_row_limit < 1000 THEN
-		RAISE EXCEPTION 'stripe_row_limit must be at least 1000';
+		RAISE EXCEPTION 'stripe_row_limit must be at least 1000'
+			USING ERRCODE = 'invalid_parameter_value';
 	END IF;
 	IF compression_level IS NOT NULL AND
 	   (compression_level < 1 OR compression_level > 22) THEN
-		RAISE EXCEPTION 'compression_level must be between 1 and 22';
+		RAISE EXCEPTION 'compression_level must be between 1 and 22'
+			USING ERRCODE = 'invalid_parameter_value';
 	END IF;
 
 	/*
@@ -2517,3 +2535,18 @@ COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
 -- READ reads it to tell a moved row from one another transaction changed. Groups
 -- that exist at upgrade stay NULL, as every group a normal write makes.
 ALTER TABLE pgcolumnar.row_group ADD COLUMN IF NOT EXISTS source_xmin xid8;
+
+-- read_parquet binds the column definition list by name (#2109), and
+-- read_parquet(path, match_by) chooses the binding. The comments in
+-- pgcolumnar--1.0-alpha5.sql say so too, so a fresh install and an upgraded one
+-- converge.
+COMMENT ON FUNCTION pgcolumnar.read_parquet(text)
+	IS 'read a Parquet file, directory, or glob in place as a set of rows; each column of the column definition list binds the file column of the same name, so any subset in any order, e.g. SELECT * FROM pgcolumnar.read_parquet(path) AS t(name text, id int) (Phase G, #2109)';
+
+CREATE FUNCTION pgcolumnar.read_parquet(path text, match_by text)
+	RETURNS SETOF record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_read_parquet_match';
+
+COMMENT ON FUNCTION pgcolumnar.read_parquet(text, text)
+	IS 'read a Parquet file, directory, or glob, binding the column definition list by match_by: name (the default), name_ci (ASCII letters without case) or position (every leaf column, in file order), e.g. SELECT * FROM pgcolumnar.read_parquet(path, match_by => ''position'') AS t(a int, b text) (#2109)';

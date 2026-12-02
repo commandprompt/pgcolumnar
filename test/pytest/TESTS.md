@@ -428,7 +428,13 @@ behaviour, the source of that number is named.
 - [380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved](#380-test_moved_row_conflictpy-do-nothing-skips-a-row-an-online-rewrite-moved)
 - [381. test_set_tablespace.py: SET TABLESPACE moves a columnar table](#381-test_set_tablespacepy-set-tablespace-moves-a-columnar-table)
 - [382. test_bitmap_scan.py: bitmap heap scans on a columnar table](#382-test_bitmap_scanpy-bitmap-heap-scans-on-a-columnar-table)
-- [383. test_parquet_float16.py: a Parquet FLOAT16 column reads as real or double precision](#383-test_parquet_float16py-a-parquet-float16-column-reads-as-real-or-double-precision)
+- [383. test_create_with_options.py: storage options in CREATE TABLE ... WITH and ALTER TABLE ... SET, and a partitioned parent's defaults](#383-test_create_with_optionspy-storage-options-in-create-table--with-and-alter-table--set-and-a-partitioned-parents-defaults)
+- [384. test_vacuum_full.py: VACUUM FULL and CLUSTER rewrite a columnar table](#384-test_vacuum_fullpy-vacuum-full-and-cluster-rewrite-a-columnar-table)
+- [385. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows](#385-test_vacuum_vm_sizepy-vacuum-bounds-the-visibility-map-by-the-tables-rows)
+- [386. test_parquet_text_types.py: numeric, json and jsonb held as text read back from Parquet](#386-test_parquet_text_typespy-numeric-json-and-jsonb-held-as-text-read-back-from-parquet)
+- [387. test_publication_guard.py: a publication that names a pgcolumnar table is refused, and one that covers one warns](#387-test_publication_guardpy-a-publication-that-names-a-pgcolumnar-table-is-refused-and-one-that-covers-one-warns)
+- [388. test_parquet_bind_by_name.py: read_parquet and the Parquet foreign table bind columns by name](#388-test_parquet_bind_by_namepy-read_parquet-and-the-parquet-foreign-table-bind-columns-by-name)
+- [389. test_parquet_float16.py: a Parquet FLOAT16 column reads as real or double precision](#389-test_parquet_float16py-a-parquet-float16-column-reads-as-real-or-double-precision)
 
 ## 1. How to read a test in here
 
@@ -7032,7 +7038,7 @@ THE `REFRESH` ARM GUARDS THE PATH THAT ALREADY WORKED. It repaired this before t
 | `test_rewrite_storage_oid` | the storage row matches the live regclass before the rewrite, the row count survives, an unrewritten table still matches itself, and the rewritten table's storage row matches the live regclass afterwards |
 | `test_a_matview_created_with_data_points_at_itself` | that the matview and the `CREATE TABLE AS` table both hold their rows, that `CREATE TABLE ... AS` points at itself (the control that narrows the fix), that a matview created `WITH DATA` points at itself, and that `REFRESH` still does |
 | `test_the_repair_gate_leaves_untouched_partitions_alone` | on a parent with two columnar partitions, that `ALTER TABLE ONLY`, `ATTACH`, `DETACH` and `DETACH CONCURRENTLY` read no block of the partition they did not name, against a control that a real read of it is visible. The gate used to open that partition with `NoLock`, an Assert on assert builds and an unlocked open on release builds; the fix skips any relation the statement holds no lock on. A session the ALTER aborted reports `None`, which the arm refuses. Also that a type rewrite through the parent still repoints both partitions' storage rows, so the skip does not skip what it must repair |
-| `test_other_rewriting_forms_keep_the_storage_row` | one case per form (#1339): `ADD COLUMN` with a volatile default, a type change to `varchar(20)`, `SET ACCESS METHOD heap` and back, `SET UNLOGGED`, `SET UNLOGGED` then `SET LOGGED`, `VACUUM FULL`, `CLUSTER USING` an index, and `TRUNCATE`. After the form and one more insert, one value per case: the server survived (no new "terminated by signal" in its log), what each statement did, the storage row names the live table, the row count (after `TRUNCATE`, only the new row), and an md5 of every id and note equal to the same md5 over the generator. A form that must rewrite must succeed, change the storage id and show what it changed (the new column, the new type, `relam` back to pgcolumnar). `SET UNLOGGED`, `VACUUM FULL` and `CLUSTER` are refused today; their cases accept the exact refusal (`0A000` and its message) or success, and nothing else. Every reading is on a fresh connection in a module fixture, so a backend that dies is read by name, not lost to `OperationalError` |
+| `test_other_rewriting_forms_keep_the_storage_row` | one case per form (#1339): `ADD COLUMN` with a volatile default, a type change to `varchar(20)`, `SET ACCESS METHOD heap` and back, `SET UNLOGGED`, `SET UNLOGGED` then `SET LOGGED`, `VACUUM FULL`, `CLUSTER USING` an index, and `TRUNCATE`. After the form and one more insert, one value per case: the server survived (no new "terminated by signal" in its log), what each statement did, the storage row names the live table, the row count (after `TRUNCATE`, only the new row), and an md5 of every id and note equal to the same md5 over the generator. A form that must rewrite must succeed, change the storage id and show what it changed (the new column, the new type, `relam` back to pgcolumnar). `SET UNLOGGED` is refused today; its cases accept the exact refusal (`0A000` and its message) or success, and nothing else. `VACUUM FULL` and `CLUSTER` were refused the same way until #2103 and are now forms that must rewrite. Every reading is on a fresh connection in a module fixture, so a backend that dies is read by name, not lost to `OperationalError` |
 | `test_select_into_a_columnar_table_keeps_the_storage_row` | that `SELECT INTO` with `default_table_access_method = pgcolumnar` succeeds, makes a pgcolumnar table, leaves its storage row on it, and holds every row and value after one more insert |
 
 ## 83. test_catalog_scan_index.py: twelve metadata scans do not read their catalog whole
@@ -8357,7 +8363,7 @@ The pytest twin of `test/pg_dump_roundtrip.sh` (ported for #1341), every check b
 
 ## 151. test_pg_upgrade.py: a columnar table survives pg_upgrade
 
-The pytest twin of `test/pg_upgrade.sh` (ported for #1341), every check by the shell's name. A cluster on an older major gets a columnar table with non-default options, deletes and an index; it is upgraded with pg_upgrade into an empty cluster on the new major, and the row count, the content byte for byte, the options, the index and writability must all survive. The index arm runs with the columnar scan off and must take the index: right after pg_upgrade there are no planner statistics, the planner took the columnar scan for the range, and the arm passed with the index dropped.
+The pytest twin of `test/pg_upgrade.sh` (ported for #1341), every check by the shell's name. A cluster on an older major gets a columnar table with non-default options, deletes and an index; it is upgraded with pg_upgrade into an empty cluster on the new major, and the row count, the content byte for byte, the options, the index and writability must all survive. The index arm runs with the columnar scan off and must take the index: right after pg_upgrade there are no planner statistics, the planner took the columnar scan for the range, and the arm passed with the index dropped. The old cluster also holds a publication whose heap member was converted with `SET ACCESS METHOD pgcolumnar` (#2106, review of #2325). pg_upgrade replays that membership as `ALTER PUBLICATION ... ADD TABLE ONLY`, so with the publication guard's `IsBinaryUpgrade` exemption removed the upgrade fails and the arm goes red.
 
 Like the shell it needs TWO majors: the new one is `--pg-config`, the old one `PGC_UPGRADE_FROM_PG_CONFIG`, and the test builds and installs the extension for the old one from a copy of the tree. The matrix runs one major at a time, so there it declines, and `expected_unrunnable.txt` lists it for every major.
 
@@ -8365,7 +8371,7 @@ Like the shell it needs TWO majors: the new one is `--pg-config`, the old one `P
 
 | test | what it holds |
 | --- | --- |
-| `test_pg_upgrade_preserves_a_columnar_table` | pg_upgrade exits 0, and the upgraded table keeps its rows, content, options and index, and takes writes |
+| `test_pg_upgrade_preserves_a_columnar_table` | pg_upgrade exits 0, and the upgraded table keeps its rows, content, options and index, and takes writes; a publication holding a published heap table converted to pgcolumnar still lists it, with its rows (#2106: the guard's binary-upgrade exemption) |
 
 ## 152. test_replication.py: physical replication and standby redo
 
@@ -8428,15 +8434,15 @@ A recluster reuses a freed range only when no transaction is older than the one 
 
 ## 156. test_native_repack.py: REPACK on a columnar table
 
-The pytest twin of `test/native_repack.sh` (ported for #1341), every check by the shell's name. PostgreSQL 19 and later only. REPACK replaces CLUSTER and VACUUM FULL in 19 and dispatches through `relation_copy_for_cluster`, which pgColumnar registers as a stub that raises. So every spelling errors, the message names REPACK, and the table keeps its rows, content, options and access method. REPACK (CONCURRENTLY) needs two fixtures: without an identity index core refuses it before the access method is reached, and with one heap succeeds while columnar is refused.
+The pytest twin of `test/native_repack.sh` (ported for #1341), every check by the shell's name. PostgreSQL 19 and later only. REPACK replaces CLUSTER and VACUUM FULL in 19 and dispatches through `relation_copy_for_cluster`. pgColumnar registered that callback as a stub that raised, and this file pinned the refusal until #2103 implemented it. It now asserts what REPACK does: it rewrites the table into new storage, drops the deleted rows (counted at fixture time, before any REPACK), keeps every live row, the options and the access method; `REPACK ... USING INDEX` stores the rows in the index's order; `REPACK (VERBOSE)`, `CLUSTER` and `VACUUM FULL` rewrite too. REPACK (CONCURRENTLY) needs two fixtures: without an identity index core refuses it before the access method is reached, and with one heap succeeds while columnar is refused, by core's heap-only check.
 
-The alternative must reclaim, not only return. With `vacuum()` returning before it rewrote anything, every arm stayed green, so the deleted rows are counted at fixture time and again after it. The twin runs on a private cluster at `wal_level=logical`, which the concurrent form needs. Below 19 it declines with `UNSUPPORTED_MAJOR`, listed in `expected_unrunnable.txt`.
+The twin runs on a private cluster at `wal_level=logical`, which the concurrent form needs. Below 19 it declines with `UNSUPPORTED_MAJOR`, listed in `expected_unrunnable.txt`. On main's source before #2103, five checks are red on 19 in the shell (the REPACK, USING INDEX, VERBOSE and CLUSTER/VACUUM FULL arms), and this file stops at the first.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_repack_on_a_columnar_table` | every REPACK spelling is refused naming REPACK, the concurrent form is refused for a stated reason, the table is unharmed, and `pgcolumnar.vacuum()` reclaims the deleted rows |
+| `test_repack_on_a_columnar_table` | REPACK rewrites the table into new storage with every live row and no deleted one, keeps its options and access method, `USING INDEX` stores the index's order, the other spellings rewrite too, and the concurrent form is refused for a stated reason with the table undamaged |
 
 ## 157. test_native_join_vector_agg.py: the vectorized aggregate over a unique-key inner join
 
@@ -9057,7 +9063,7 @@ Each check is its own test over a module fixture that runs every step in the she
 
 ## 193. test_wal_envelope.py: pgColumnar emits only core's WAL, inside RelationTruncate's envelope
 
-The pytest twin of `test/wal_envelope.sh` (ported for #1341), every check by the shell's name. An extension that registers a resource manager or record type of its own ties the WAL stream to its build, so a standby or recovery without that build cannot replay it. Both halves read the source and run no server: the shell with grep and awk, the twin with Python's `re`. The one direct record, `XLOG_SMGR_TRUNCATE` in `PgColumnarTruncateMainFork`, must keep core's crash-safety order.
+The pytest twin of `test/wal_envelope.sh` (ported for #1341), every check by the shell's name. An extension that registers a resource manager or record type of its own ties the WAL stream to its build, so a standby or recovery without that build cannot replay it. Both halves read the source and run no server: the shell with grep and awk, the twin with Python's `re`. The two direct records, `XLOG_SMGR_TRUNCATE` in `PgColumnarTruncateMainFork` and in `PgColumnarTruncateVMFork` (#2313), must each keep core's crash-safety order.
 
 ### Every test
 
@@ -9067,13 +9073,18 @@ Each check is its own test. Every "none found" count reads `no .c files under ..
 | --- | --- |
 | `test_no_custom_resource_manager_is_registered` | no file under `src/` calls `RegisterCustomRmgr` or defines an `RmgrData` |
 | `test_no_rmgr_id_other_than_the_smgr_truncate_is_used` | every `XLogInsert(RM_...` names `RM_SMGR_ID` |
-| `test_exactly_one_direct_xloginsert_in_the_tree` | one line of `src/*.c` calls `XLogInsert(` |
+| `test_exactly_two_direct_xloginserts_in_the_tree` | two lines of `src/*.c` call `XLogInsert(`, one per truncate site (one until #2313) |
 | `test_every_other_wal_emitter_is_a_core_full_page_image_helper` | no `GenericXLogFinish` or `XLogRegisterBuffer` in `src/*.c` |
 | `test_pgcolumnartruncatemainfork_was_found` | the function the envelope checks read is there |
 | `test_envelope_step_present` | parametrized by the shell's seven names: each step of the envelope is in the function |
 | `test_envelope_steps_are_ordered` | parametrized by the shell's six names: delay set, critical section entered, record, flush, truncate, delay cleared, critical section left, in that order |
 | `test_the_truncate_record_covers_the_main_fork_only` | the record's flags are `SMGR_TRUNCATE_HEAP`, once |
 | `test_no_fork_mask_other_than_the_heap_fork_is_used_here` | no `SMGR_TRUNCATE_VM`, `_FSM` or `_ALL` in the function |
+| `test_pgcolumnartruncatevmfork_was_found` | the visibility-map truncate the next checks read is there (#2313) |
+| `test_vm_envelope_step_present` | parametrized by the shell's seven `VM fork envelope step present` names: each step is in `PgColumnarTruncateVMFork` |
+| `test_vm_envelope_steps_are_ordered` | parametrized by the shell's six `VM fork:` names: the same order as the main-fork site |
+| `test_the_vm_truncate_record_covers_the_visibility_map_fork_only` | the record's flags are `SMGR_TRUNCATE_VM`, once |
+| `test_no_fork_mask_other_than_the_vm_fork_is_used_in_the_vm_truncate` | no `SMGR_TRUNCATE_HEAP`, `_FSM` or `_ALL` in that function: a HEAP flag would cut the columnar data on replay |
 
 ## 194. test_arrow_nested_import.py: arrays and composites round-trip through Arrow
 
@@ -12298,7 +12309,7 @@ Every test makes one check, by the shell's name. Readings are computed once, in 
 
 ## 280. test_audit.py: the bug-audit regressions hold, and each refusal is its own guard's
 
-The twin of `test/audit.sh` (#965). ADD COLUMN after data exists reads the missing value through every read path; chunk-group skipping does not use a predicate under another collation; set_options refuses out-of-range limits, a heap table and (PostgreSQL 17 and later) a partitioned parent, each with its own guard's message, and records a valid call; a parallel CREATE INDEX completes, leaks no relation reference and indexes each row once; a write buffer opened before ADD COLUMN in the same transaction keeps the values written into the new column; a same-statement duplicate against a unique index is rejected rather than spun on.
+The twin of `test/audit.sh` (#965). ADD COLUMN after data exists reads the missing value through every read path; chunk-group skipping does not use a predicate under another collation; set_options refuses out-of-range limits and a heap table, each with its own guard's message, records (PostgreSQL 17 and later) a pgcolumnar partitioned parent's defaults and loses that row on DROP (#2115), and records a valid call; a parallel CREATE INDEX completes, leaks no relation reference and indexes each row once; a write buffer opened before ADD COLUMN in the same transaction keeps the values written into the new column; a same-statement duplicate against a unique index is rejected rather than spun on.
 
 ### Every test
 
@@ -12326,8 +12337,8 @@ One check per test, each by the shell's name, every reading a value (a failed qu
 | `test_audit_the_sqlstate_probe_reads_a_known_code` | premise: the SQLSTATE probe reads a known code |
 | `test_audit_set_options_on_a_heap_raises_42809` | set_options on a non-columnar relation raises 42809, not P0001 |
 | `test_audit_a_partitioned_parent_carries_the_am` | premise: this major really lets a partitioned parent carry the AM |
-| `test_audit_reject_set_options_on_a_partitioned_parent` | reject set_options on a partitioned parent |
-| `test_audit_nothing_was_recorded_for_the_partitioned_parent` | nothing was recorded for the partitioned parent |
+| `test_audit_set_options_on_a_partitioned_parent_records_its_defaults` | set_options on a pgcolumnar partitioned parent records its defaults (#2115) |
+| `test_audit_drop_leaves_no_options_row_for_the_partitioned_parent` | and DROP TABLE leaves no options row behind for the partitioned parent |
 | `test_audit_the_partition_itself_is_still_accepted` | the partition itself is still accepted |
 | `test_audit_valid_options_delete_works` | valid options delete works |
 | `test_audit_the_same_call_on_a_columnar_table_is_recorded` | the same call on a columnar table is recorded |
@@ -12759,7 +12770,7 @@ Every test makes one check under the shell's name, on a private database built o
 
 ## 296. test_parallel_copy_dedup.py: pgcolumnar.parallel_copy can refuse a load it has already done
 
-The pytest twin of `test/parallel_copy_dedup.sh` (ported for #1341), every check by the shell's name. With `dedup => true`, `pgcolumnar.parallel_copy` refuses a second load of a file whose bytes it already loaded into the same table (#403 item 7): it stores nothing, returns 0 and says so in a NOTICE. Without dedup the same load doubles the table; a file changed only in its last row, past the coordinator's first 256 KiB read, loads; the record is per table; and the table's records are exactly the server's `sha256()` of the two files it loaded. On a private database, with the files in `server_dir`.
+The pytest twin of `test/parallel_copy_dedup.sh` (ported for #1341), every check by the shell's name. With `dedup => true`, `pgcolumnar.parallel_copy` refuses a second load of a file whose bytes it already loaded into the same table (#403 item 7): it stores nothing, returns 0 and says so in a NOTICE. Without dedup the same load doubles the table; a file changed only in its last row, past the coordinator's first 256 KiB read, loads; the record is per table; and the table's records are exactly the server's `sha256()` of the two files it loaded. On a private database, with the files in `server_dir`. The #2318 arms, on a second private database: TRUNCATE and DROP delete a table's load fingerprints, so a dedup load after TRUNCATE loads the file again, and a TRUNCATE or DROP that rolls back keeps them. The non-transactional TRUNCATE path (a second TRUNCATE in one transaction) deletes them too. `pgcolumnar.vacuum`, `pgcolumnar.cluster`, `compact_rewrite` and an ALTER COLUMN TYPE rewrite keep them, so a dedup reload stores nothing. On a partitioned table, TRUNCATE of a partition deletes its own and its parent's fingerprints and keeps its sibling's, and TRUNCATE or DROP of the partitioned table deletes the fingerprints of loads into it, also when every partition was detached first.
 
 ### Every test
 
@@ -12782,6 +12793,39 @@ The pytest twin of `test/parallel_copy_dedup.sh` (ported for #1341), every check
 | `test_pcdedup_the_skipped_load_left_no_record` | the skipped load left exactly one record for that table and file |
 | `test_pcdedup_the_records_hold_each_files_sha256` | the records hold the SHA-256 of each loaded file's bytes |
 | `test_pcdedup_no_prepared_transaction_leaked` | no prepared transaction leaked through any of it |
+| `test_fp2318_premise_first_load` | premise: the first dedup load stored its rows and one fingerprint |
+| `test_fp2318_truncate_deletes_fingerprints` | TRUNCATE deletes the table's load fingerprints (#2318) |
+| `test_fp2318_reload_after_truncate_loads` | a dedup load after TRUNCATE loads the file again (#2318) |
+| `test_fp2318_reload_after_truncate_reports_rows` | and reports its rows, not 0 |
+| `test_fp2318_rolled_back_truncate_keeps` | a TRUNCATE that rolls back keeps the fingerprint (#2318) |
+| `test_fp2318_rolled_back_truncate_reload_stores_nothing` | so a dedup reload after it stores nothing, since the rows are still there |
+| `test_fp2318_rolled_back_truncate_reload_reports_0` | and that reload reports 0 |
+| `test_fp2318_nontransactional_truncate` | a second TRUNCATE in one transaction deletes a fingerprint recorded after the first (#2318) |
+| `test_fp2318_premise_drop` | premise: the table to drop has a fingerprint |
+| `test_fp2318_rolled_back_drop_keeps` | a DROP that rolls back keeps it (#2318) |
+| `test_fp2318_drop_deletes` | DROP TABLE deletes the dropped table's load fingerprints (#2318) |
+| `test_fp2318_premise_vacuum_moved` | premise: pgcolumnar.vacuum gave the table new storage |
+| `test_fp2318_vacuum_keeps` | after pgcolumnar.vacuum the fingerprint stays and a dedup reload stores nothing (#2318) |
+| `test_fp2318_premise_cluster_moved` | premise: pgcolumnar.cluster gave the table new storage |
+| `test_fp2318_cluster_keeps` | after pgcolumnar.cluster the fingerprint stays and a dedup reload stores nothing (#2318) |
+| `test_fp2318_premise_compact_rewrite` | premise: compact_rewrite rewrote at least one row group |
+| `test_fp2318_compact_rewrite_keeps` | after compact_rewrite the fingerprint stays and a dedup reload stores nothing (#2318) |
+| `test_fp2318_premise_alter_type_moved` | premise: ALTER COLUMN TYPE rewrote the table into new storage |
+| `test_fp2318_alter_type_keeps` | after an ALTER COLUMN TYPE rewrite the fingerprint stays and a dedup reload stores nothing (#2318) |
+| `test_fp2318_premise_partitions` | premise: each partition has a fingerprint and its half of the rows |
+| `test_fp2318_partition_truncate_deletes_its_own` | TRUNCATE of one partition deletes that partition's fingerprints (#2318) |
+| `test_fp2318_partition_truncate_keeps_sibling` | and keeps its sibling's |
+| `test_fp2318_partition_reload_loads` | a dedup reload into the truncated partition loads its rows again |
+| `test_fp2318_sibling_reload_stores_nothing` | and one into its sibling still stores nothing |
+| `test_fp2318_premise_parent_load` | premise: a load into the partitioned table recorded a fingerprint on it |
+| `test_fp2318_parent_truncate_deletes` | TRUNCATE of a partitioned table deletes the fingerprints of loads into it (#2318) |
+| `test_fp2318_parent_reload_loads` | and a dedup reload into it loads every row again |
+| `test_fp2318_partition_truncate_deletes_parents` | TRUNCATE of one partition also deletes its parent's fingerprints, whose rows it removed |
+| `test_fp2318_premise_parent_drop` | premise: the partitioned table to drop has a fingerprint |
+| `test_fp2318_parent_drop_deletes` | DROP of a partitioned table deletes its load fingerprints (#2318) |
+| `test_fp2318_premise_detached_parent` | premise: a partitioned table with every partition detached keeps the fingerprint of a load into it |
+| `test_fp2318_detached_parent_drop_deletes` | DROP of a partitioned table with no partitions deletes its load fingerprints (#2318) |
+| `test_fp2318_no_prepared_transaction_leaked` | no prepared transaction leaked through the #2318 arms |
 
 ## 297. test_parallel_copy.py: parallel_copy splits a file on record boundaries and loads it atomically
 
@@ -16512,7 +16556,273 @@ Removal proof, the same failing checks in both harnesses, each mutant a `make cl
 | `test_bitmap_per_group_buffers` | 291 rows of one group read at most twice the buffers of one row of it; decoding per row instead of per group fails it |
 | `test_bitmap_no_crash` | no `terminated by signal` in the server log during the module |
 
-## 383. test_parquet_float16.py: a Parquet FLOAT16 column reads as real or double precision
+## 383. test_create_with_options.py: storage options in CREATE TABLE ... WITH and ALTER TABLE ... SET, and a partitioned parent's defaults
+
+The twin of `test/create_with_options.sh`, with the same check names (#2115). Core checks `WITH (...)` and `ALTER TABLE ... SET (...)` against heap's storage parameters for every table access method, so pgcolumnar's nine options failed with 22023 `unrecognized parameter`, and a partitioned parent could hold none. The utility hook now takes pgcolumnar's names out of the statement when the target uses pgcolumnar, and stores them through `set_options` in `pgcolumnar.options`, never in `pg_class.reloptions`. On PostgreSQL 17 and later a pgcolumnar partitioned parent may hold options, which `CREATE TABLE ... PARTITION OF` and `ATTACH PARTITION` (so `partition_create_ahead`) copy into each new pgcolumnar partition.
+
+One test per check, so a build without the feature reports every red by name. All measurements come from one module fixture on a private database, in the shell's order. Each option arm asserts the effect on the next write beside a control table with no options: row groups, chunk groups, block codecs, stored bytes, a sketch, and what `expire()` and `vacuum_sorted()` do. On PostgreSQL 15 and 16 the eighteen `test_a_pgcolumnar_parents_defaults` cases decline UNSUPPORTED_MAJOR, because core refuses `PARTITION BY ... USING`.
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, with the same names red in both: on main (d7de997f) 63 checks are red. Five mutants of the fix: `PgColumnarOptionsBefore` never stripping a CREATE TABLE's options, 45 red; `pgcolumnar_inherit_options` returning before the copy, 8; `ALTER TABLE ... RESET` never clearing the row, 7; the drop hook skipping a partitioned table again, 1 (and audit's DROP arm); the rename follower skipping a partitioned parent, 2. A sixth, applying a partition's own WITH before the parent's defaults, is equivalent: the copy fills only NULL columns, so both orders write the same row, and nothing reddens. Green on PG 15 to 19.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_check[<key>]` | one row of `CHECKS` per shell check, outside the PG 17 arms: the readers, the controls, each option given in `CREATE TABLE ... WITH` and its effect, the row WITH writes against set_options' row for the same values, `pg_class.reloptions` left alone and a core option beside them still reaching it, `default_table_access_method`, a temporary table, `IF NOT EXISTS`, `CREATE TABLE AS` still refused (pinned, out of scope), the refusals (heap table, misspelt name, a name twice, a non-integer, no value, nothing left behind), `ALTER TABLE ... SET`/`RESET` with their effect and with set_options and reset_options editing the same row, `RESET` with a value (42601), a non-owner (42501), `IF EXISTS`, a heap table, a matview, a partitioned parent without pgcolumnar, and the pg_dump round trip (no WITH clause in the dump, restore exit 0, every options row carried, a restored table still writing with its options) |
+| `test_every_door_refuses_a_bad_value_as_set_options_does[<option>]` | per option: one bad value is refused by `CREATE TABLE ... WITH`, `ALTER TABLE ... SET` and `set_options` with the same SQLSTATE (22023, but P0001 for `sort_by`, as native_sort_by pins, and 42703 for `sketch_columns`) |
+| `test_the_server_major_is_known` | premise: the server major reads as a number, so the PG 17 floor can be applied |
+| `test_a_pgcolumnar_parents_defaults[<key>]` | PG 17 on: a pgcolumnar parent created `WITH (...)` records the defaults; `PARTITION OF` copies them, and 5000 rows then make 5 uncompressed row groups; a partition's own WITH wins; `ATTACH PARTITION` fills only what the table left unset; every partition `partition_create_ahead` makes gets them; a heap partition gets none; set_options, `ALTER TABLE ... SET`/`RESET` and reset_options work on the parent and do not reach existing partitions; a rename on the parent follows into its `ttl_column`, a drop clears the retention; a sub-partitioned parent gets them and passes them on; DROP removes every row of the tree |
+
+## 384. test_vacuum_full.py: VACUUM FULL and CLUSTER rewrite a columnar table
+
+The twin of `test/vacuum_full.sh`, with the same 41 check names (#2103). `relation_copy_for_cluster` raised `columnar: CLUSTER and VACUUM FULL are not supported yet`, so `vacuumdb --full` and `clusterdb` stopped at the first columnar table. It now copies the live rows into the transient core builds, as `pgcolumnar.vacuum` rewrites them: in the index's order for CLUSTER (a sort on the btree's key, an index scan for GiST), projections recorded under the new storage id and rebuilt, the storage row pointed at the table, the rewrite xid stamped into the new metapage. Core swaps the files and rebuilds the indexes, and the old storage's catalog rows go when it drops the transient. A snapshot older than the rewrite gets 40001, where heap keeps the old row versions; the heap control shows what heap does. A private cluster, for the immediate stop. REPACK, on 19, is `test_native_repack.py`.
+
+Removal proof, in both harnesses with the same red sets: on main's source 27 checks are red on PG 17, 18 and 19. On PG 18, each mutant a `make clean` build with its own `.so` md5: CLUSTER ignoring the index, 7 red (order, pruning, the descending index, a bare CLUSTER, clusterdb, the own-transaction order, the immediate stop); the projections not recorded under the new storage id, 3 red (the projection reads nothing); every stored row version reported live and none removable, 2 red (both VERBOSE counts); the storage row left on the transient, 1 red, and 2 in `test_rewrite_storage_oid.py`; no rewrite xid in the new metapage, 2 red (the older snapshot reads 0 rows instead of 40001); no `refuse_rewrite_past_snapshot`, 1 red; core's freeze cutoffs returned, 1 red (`relfrozenxid` 762). A flush of the transaction's own buffers before the copy was dropped from the fix: with it removed both harnesses stayed green, because every statement writes its buffers out when it ends.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_the_table_spans_row_groups_with_dead_versions` | premise: 12000 rows at `stripe_row_limit` 1000 with a dropped column, every third deleted and every fifth of the rest updated: 14 row groups, 5600 dead versions, 8000 live rows |
+| `test_premise_the_vacuum_full_heap_copy` | premise: the heap copy with the same history has the same md5 |
+| `test_vacuum_full_keeps_the_rows` | `VACUUM (FULL, VERBOSE)` succeeds and the table reads the heap copy's md5 |
+| `test_vacuum_full_gives_new_storage` | the table gets a new relfilenode and a new storage id, and its storage row names the table, not the transient |
+| `test_vacuum_full_leaves_no_dead_version` | the new storage holds no dead version, 8 row groups (the table's `stripe_row_limit`) and 8000 rows |
+| `test_vacuum_full_shrinks_the_file` | `pg_relation_size` is smaller after |
+| `test_vacuum_full_reports_the_counts` | the VERBOSE line reports 5600 removable and 8000 nonremovable, and `reltuples` is 8000 |
+| `test_vacuum_full_drops_the_old_catalog_rows` | the old storage id has no `row_group`, `delete_vector` or `storage` row after the commit |
+| `test_vacuum_full_leaves_relfrozenxid_zero` | `relfrozenxid` stays 0, as after `pgcolumnar.vacuum` |
+| `test_vacuum_full_lays_out_what_pgcolumnar_vacuum_does` | the row counts per group and the md5 equal those of a copy with the same history rewritten by `pgcolumnar.vacuum` |
+| `test_premise_before_cluster` | premise: before CLUSTER the rows are not in `x` order and a range query on `x` reads every row group |
+| `test_cluster_keeps_the_rows` | `CLUSTER ... USING` a btree index succeeds, rewrites, and keeps the heap copy's md5 |
+| `test_cluster_stores_index_order` | no row is stored after a row with a higher key, in ctid order |
+| `test_cluster_lets_the_zone_maps_prune` | the same range query reads at most 2 of the 8 row groups (EXPLAIN ANALYZE) |
+| `test_cluster_marks_the_index` | `pg_index.indisclustered` is set on the index used, and only on it |
+| `test_cluster_using_a_descending_index` | `CLUSTER USING` an `x DESC` index stores the rows in descending order |
+| `test_a_bare_cluster_uses_the_marked_index` | `ALTER TABLE ... CLUSTER ON` then a bare `CLUSTER` uses the marked index |
+| `test_cluster_using_a_gist_index` | `CLUSTER USING` a GiST index (the index-scan path) succeeds and keeps every row |
+| `test_the_indexes_after_both` | every index is valid and ready, and an index scan finds the rows heap finds |
+| `test_the_unique_index_still_refuses` | the UNIQUE index refuses a duplicate key with 23505 and takes a new one |
+| `test_premise_the_projection` | premise: the projection reads the table's 15000 live rows and has a storage id of its own |
+| `test_a_projection_after_vacuum_full` | the projection reads the same rows, by md5, after VACUUM FULL |
+| `test_vacuum_full_drops_the_old_projection_rows` | the old base and projection storage ids hold no `row_group` or `projection` row after the commit |
+| `test_a_projection_after_cluster` | the projection reads the same rows after CLUSTER |
+| `test_the_projection_takes_new_rows` | the projection takes rows written after the rewrite |
+| `test_vacuumdb_full` | `vacuumdb --full` exits 0 on a database with two columnar and two heap tables and gives all four a new relfilenode |
+| `test_clusterdb` | `clusterdb` exits 0 on that database and rewrites the columnar table clustered on an index, in its order |
+| `test_vacuum_full_in_a_transaction_block` | control: VACUUM FULL in a transaction block is refused with 25001 and changes nothing |
+| `test_cluster_rolls_back` | CLUSTER of one table runs in a transaction block; ROLLBACK restores the storage id, row groups, dead versions, storage rows and md5 |
+| `test_a_vacuum_full_failing_after_the_swap` | a VACUUM FULL whose index rebuild raises (an expression index on a function that fails on a setting) is P0001 and leaves the table as it was |
+| `test_a_cluster_failing_in_its_sort` | a CLUSTER on such an expression index fails in the copy's sort with P0001 and leaves the table as it was |
+| `test_cluster_keeps_its_own_transactions_rows` | CLUSTER (VERBOSE) after a DELETE and an INSERT in its own transaction keeps every row, orders them and reports 1080 removable and 4420 nonremovable |
+| `test_cluster_with_a_pending_deferred_trigger` | control: CLUSTER with a deferred trigger event pending is refused with 55006 by core |
+| `test_heap_control_old_snapshot` | heap control: a REPEATABLE READ snapshot taken before VACUUM FULL still reads the rows it saw |
+| `test_an_old_snapshot_after_vacuum_full` | such a snapshot on a columnar table raises 40001 `could not read table ... rewritten after this transaction's snapshot` |
+| `test_a_new_snapshot_after_vacuum_full` | a snapshot taken after the commit reads every row |
+| `test_an_old_snapshot_after_cluster` | the same refusal after CLUSTER |
+| `test_a_new_snapshot_after_cluster` | and a new snapshot reads every row |
+| `test_cluster_at_repeatable_read_after_a_concurrent_insert` | CLUSTER in a REPEATABLE READ transaction whose snapshot predates another session's insert raises 40001 (#2167) |
+| `test_premise_the_vacuum_full_restart_recovered` | premise: the restart after the immediate stop ran crash recovery |
+| `test_the_rewrite_survives_an_immediate_stop` | VACUUM FULL and CLUSTER followed at once by `pg_ctl stop -m immediate` read the same rows, in order and through the index, after the restart |
+
+## 385. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows
+
+The twin of `test/vacuum_vm_size.sh`, with the same 32 check names (#2313). The fork holds two bits per synthetic block (row number / 291), so before #2313 it reached the highest block an all-visible row group covers: 1300 rows past a gap of row numbers gave a 529 MB fork. Lazy VACUUM now sets bits only below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) VM pages, and truncates a longer fork unless `VACUUM (TRUNCATE false)` says not to.
+
+A missing bit is safe and a wrong bit is not, so the fixture reads four things on a private database: the fork's size on the issue's table, index-only answers against a sequential scan by md5, 0 heap fetches on dense blocks, and a fork already past the bound (grown by `pgcolumnar.vm_selftest` at block 100,000,000) shrinking while it keeps its low bits. The gap is made by #2299's test hook `pgcolumnar.reserve_row_numbers_test`, which moves the next row number to block 2,200,000,000: since #2299 a writer gives back what it did not use, so ordinary writes no longer leave a gap on demand. Each VACUUM a reading depends on is retried until the measured blocks are all-visible (#1875).
+
+Removal proof, in both harnesses on PG 17 and 18: on main the fork-size, past-the-bound, shrink and high-bit checks are red. With no bound, the fork-size and past-the-bound checks are red. With a bound of 0 pages, every heap-fetch and size check is red, and so are the three VACUUM retry checks, which is why they are not premises. Without the truncation, the shrink and high-bit checks are red. With `VACUUM (TRUNCATE false)` ignored, its check is red. With a writer's clear removed, the three after-writes checks are red.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_gapped_table_holds_3000_rows` | premise: 2000 dense rows and 1000 past the gap |
+| `test_the_gapped_tables_highest_row_lies_past_block_1000000000` | premise: the highest ctid's block is past 1,000,000,000 |
+| `test_a_vacuum_of_gv_set_its_low_blocks_all_visible` | VACUUM set blocks 1 and 5, in the dense row group, within the retry budget. Not a premise: a bound of 0 pages (M2) reddens it |
+| `test_vacuum_leaves_the_gapped_tables_vm_fork_at_one_page` | the fork is 8192 bytes after VACUUM. On main about 557 MB |
+| `test_the_gapped_tables_reads_use_an_index_only_scan` | premise: the ids query runs as an Index Only Scan |
+| `test_an_index_only_scan_of_the_gapped_table_returns_what_a_sequential_scan_returns` | the ids by index-only scan and by sequential scan have the same md5 |
+| `test_the_gapped_tables_rows_past_the_bound_are_fetched` | the 1000 rows past the bound give 1000 heap fetches: the cost of the bound, pinned. On main 127 |
+| `test_the_gapped_tables_low_blocks_keep_their_bits` | ids 300 to 1700, in blocks below the bound, give 0 heap fetches |
+| `test_a_vacuum_of_dv_set_its_blocks_all_visible` | VACUUM set the dense table's measured blocks within the retry budget (red under M2) |
+| `test_the_dense_tables_reads_use_an_index_only_scan` | premise: the dense table's ids query runs as an Index Only Scan |
+| `test_a_dense_tables_index_only_scan_makes_0_heap_fetches_after_vacuum` | 28001 rows of a 30000-row table give 0 heap fetches: the bound does not switch the VM off |
+| `test_a_vacuum_of_sv_set_its_blocks_all_visible` | VACUUM set the shrink table's measured blocks within the retry budget (red under M2) |
+| `test_a_bit_set_at_block_100000000_grew_svs_vm_fork` | premise: `vm_selftest` at block 100,000,000 returns true and the fork is 3061 pages |
+| `test_vacuum_truncate_false_leaves_the_oversized_fork_alone` | `VACUUM (TRUNCATE false)` leaves the 3061 pages |
+| `test_premise_the_server_runs_at_wal_level_replica` | premise: `wal_level` is replica or logical, so the shrink's AccessExclusiveLock is WAL-logged for standbys and assigns an xid |
+| `test_no_backend_terminated_during_the_shrinking_vacuum` | no backend is terminated by a signal during the shrinking VACUUM, and the server still answers. With the truncation taken under PROC_IN_VACUUM (before #2313's review round), an `--enable-cassert` build aborted on `pgcolumnar_leave_lazy_vacuum`'s assert here; a release build has no assert, so this reads the server log |
+| `test_vacuum_shrinks_the_oversized_fork_to_one_page` | `VACUUM` truncates the fork to 8192 bytes |
+| `test_the_shrunk_fork_no_longer_reports_block_100000000_all_visible` | `vm_is_visible` at block 100,000,000 reads `f` |
+| `test_the_shrunk_tables_reads_use_an_index_only_scan` | premise: the shrunk table's ids query runs as an Index Only Scan |
+| `test_the_shrunk_tables_index_only_scan_still_makes_0_heap_fetches` | the truncation kept the low bits: 0 heap fetches over 28001 rows |
+| `test_the_writes_after_vacuum_changed_the_three_tables` | premise: the deletes and inserts committed after VACUUM give 30399, 3149 and 30449 rows |
+| `test_after_writes_the_dense_tables_index_only_scan_is_right` | after them, the dense table's ids by index-only scan and by sequential scan have the same md5 |
+| `test_after_writes_the_gapped_tables_index_only_scan_is_right` | the same for the gapped table |
+| `test_after_writes_the_shrunk_tables_index_only_scan_is_right` | the same for the shrunk table |
+| `test_premise_tv_high_rows_lie_past_one_vm_page` | premise: `tv`'s 500 rows past `reserve_row_numbers_test(..., 20000000)` lie past block 32672, one VM page |
+| `test_premise_vacuum_truncate_false_sets_tv_low_blocks` | premise: `VACUUM (TRUNCATE false)` sets `tv`'s low blocks all-visible within the retry budget |
+| `test_vacuum_truncate_false_keeps_the_fork_within_the_bound` | `VACUUM (TRUNCATE false)` leaves `tv`'s fork at one page: the setter stops at the bound. With no bound in the setter (W13) a plain VACUUM still cut the fork back, so only this arm sees it; the fork was 3 pages |
+| `test_premise_wv_vacuumed` | premise: a VACUUM of `wv` set its blocks all-visible |
+| `test_premise_wv_fork_grew` | premise: `vm_selftest` at block 100,000,000 grew `wv`'s fork to 3061 pages |
+| `test_premise_a_reader_holds_wv` | premise: a REPEATABLE READ reader holds `wv` open (a granted lock) |
+| `test_vacuum_does_not_wait_behind_a_reader` | with the reader holding `wv`, VACUUM returns within its 10 s `statement_timeout` and leaves the fork, as heap's `lazy_truncate_heap` gives up its conditional lock. With an unconditional `LockRelation` (W2) it waited and was cancelled, 57014 |
+| `test_next_vacuum_shrinks_once_the_reader_is_gone` | once the reader is gone, the next VACUUM shrinks `wv`'s fork to one page |
+
+## 386. test_parquet_text_types.py: numeric, json and jsonb held as text read back from Parquet
+
+The twin of `test/parquet_text_types.sh`, with the same 40 check names (#2114). `export_parquet` writes an unconstrained `numeric`, a `numeric(p,s)` with `p` above 38, `json` and `jsonb` as UTF8 strings, and the reader refused a string for those types with 42804, so `import_parquet` and `read_parquet` could not read back the file the exporter had just written. The reader now parses a string (a BYTE_ARRAY that is not a DECIMAL) with the target type's input function and applies a declared typmod afterwards. Each round-trip comparison is an md5 of (id, column) rows against the source table, which never went through the reader. A string cell is checked against the server encoding before it is parsed (#1821), so a cell with an embedded NUL or an invalid UTF-8 sequence raises 22021 in `numeric` and `jsonb`, as in `text`, rather than being truncated at the NUL or reported as 22P02. The pyarrow arms run pyarrow as a subprocess and decline by their own names without it, as the shell skips them (#1215).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, the same names in each: main's `src` reddens 29; with the bind rule never taken (M1) 25; with `json` left out of it (M2) 18; with a text column bound to any type (M3) 1, the integer refusal; with the input function handed each value less its last byte (M4) 21; with the typmod not applied to a text-held value (M5) 2; with `pq_text_cell_ok` skipped for a text-held leaf (jdatcmd's T2, review of #2327) 4, the NUL and invalid UTF-8 arms, which it had passed before they were added. M1 to M5 were measured before those five arms existed. The 10 that nothing reddens are the 7 premises, the pyarrow DECIMAL(38,10) control (that path predates #2114) and the two arms where pyarrow reads the export, whose writer is unchanged.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_the_source_holds_the_special_values` | premise: the source holds NaN, both infinities, a 300-digit scale, 40-digit integers and NULLs |
+| `test_premise_export_writes_every_row` | premise: export_parquet writes every source row |
+| `test_premise_parquet_schema_reports_text` | premise: parquet_schema reports the unconstrained numeric, numeric(50,20), json and jsonb columns as text |
+| `test_import_returns_every_row` | import_parquet into (LIKE source) returns every row |
+| `test_import_unconstrained_numeric` | import_parquet: unconstrained numeric equals the source |
+| `test_import_numeric_50_20` | import_parquet: numeric(50,20) equals the source |
+| `test_import_numeric_12_4` | import_parquet: numeric(12,4) equals the source |
+| `test_import_json` | import_parquet: json keeps its text, whitespace and duplicate keys |
+| `test_import_jsonb` | import_parquet: jsonb equals the source |
+| `test_import_numeric_array` | import_parquet: numeric[] equals the source |
+| `test_import_specials` | import_parquet: NaN and both infinities come back as themselves |
+| `test_read_unconstrained_numeric` | read_parquet: unconstrained numeric equals the source |
+| `test_read_numeric_50_20` | read_parquet: numeric(50,20) equals the source |
+| `test_read_numeric_12_4` | read_parquet: numeric(12,4) equals the source |
+| `test_read_json` | read_parquet: json keeps its text, whitespace and duplicate keys |
+| `test_read_jsonb` | read_parquet: jsonb equals the source |
+| `test_read_numeric_array` | read_parquet: numeric[] equals the source |
+| `test_read_specials` | read_parquet: NaN and both infinities come back as themselves |
+| `test_foreign_table_reads_the_source_rows` | a foreign table over the export reads the same rows as the source |
+| `test_typmod_rounds` | read_parquet rounds a text-held numeric to a declared numeric(6,2) |
+| `test_typmod_overflow` | a text-held numeric too wide for a declared numeric(3,1) raises 22003 |
+| `test_not_a_number` | text that is not a number raises 22P02 when read into numeric |
+| `test_not_json_into_jsonb` | text that is not JSON raises 22P02 when read into jsonb |
+| `test_not_json_into_json` | text that is not JSON raises 22P02 when read into json |
+| `test_text_into_integer_still_refused` | a text column is still refused for an integer target with 42804 |
+| `test_pyarrow_premise_tags` | premise: pyarrow tagged the JSON column JSON and the decimal column DECIMAL(38,10) |
+| `test_pyarrow_decimal_into_numeric` | a pyarrow DECIMAL(38,10) column imports into unconstrained numeric |
+| `test_pyarrow_json_into_jsonb` | a pyarrow string column tagged JSON imports into jsonb |
+| `test_pyarrow_json_into_json` | a pyarrow string column tagged JSON reads into json with its text unchanged |
+| `test_pyarrow_string_into_numeric` | a pyarrow string column imports into unconstrained numeric |
+| `test_pyarrow_premise_groups` | premise: the pyarrow string file has two row groups with min and max statistics |
+| `test_pyarrow_predicate_on_text_numeric` | a predicate on a text-held numeric returns every matching row |
+| `test_pyarrow_reads_export_as_strings` | pyarrow reads the exported numeric, json and jsonb columns as strings |
+| `test_pyarrow_reads_export_numeric_text` | pyarrow reads the exported unconstrained numeric as the source's text |
+| `test_pyarrow_reads_export_json_text` | pyarrow reads the exported json as the source's exact text |
+| `test_pyarrow_premise_bad_cells_into_text` | premise: the NUL and invalid UTF-8 cells each raise 22021 when read into text |
+| `test_pyarrow_nul_into_numeric` | a cell with an embedded NUL raises 22021 when read into numeric. Under T2 it read as 12 with no error |
+| `test_pyarrow_nul_into_jsonb` | a cell with an embedded NUL raises 22021 when read into jsonb. Under T2 it read as the JSON 12 |
+| `test_pyarrow_bad_utf8_into_numeric` | a cell with an invalid UTF-8 sequence raises 22021 when read into numeric. Under T2 it raised 22P02 |
+| `test_pyarrow_bad_utf8_into_jsonb` | a cell with an invalid UTF-8 sequence raises 22021 when read into jsonb |
+
+## 387. test_publication_guard.py: a publication that names a pgcolumnar table is refused, and one that covers one warns
+
+The twin of `test/publication_guard.sh`, with the same 32 check names, plus `test_pubg_test_decoding_is_installed`, which passes where the shell's `pgc_skip` records nothing (#2106). Logical decoding emits no change for a pgcolumnar table, and PostgreSQL still admitted one to a publication: the subscriber's initial sync copied its rows, and every later change was missing with no error. pgcolumnar's ProcessUtility hook now refuses a pgcolumnar table NAMED in `FOR TABLE`, `ADD TABLE` or `SET TABLE` (0A000, before the statement runs), including a partition of a named partitioned table and an inheritance child of a parent named without `ONLY`. For `FOR ALL TABLES` and `TABLES IN SCHEMA` it reads the publication's membership through `pg_get_publication_tables` before and after the statement, and warns about the pgcolumnar tables, and the pgcolumnar catalog tables, that the statement brought in.
+
+A private cluster at `wal_level=logical`. Every message is read from the server's diagnostics and laid out as psql prints it at `VERBOSITY verbose`, so both harnesses compare the same strings. The premise measures the gap with the test_decoding plugin: the heap control's insert decodes, the pgcolumnar table's INSERT, UPDATE and DELETE do not. Two gaps are pinned as assertions (a table created after `FOR ALL TABLES`, and `SET ACCESS METHOD` on a published table).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, with the same checks red in each: on main the 17 checks of the refusals and warnings are red; with the partition and inheritance walk removed, the two parent refusals; with the walk taken even for `ONLY`, the `ONLY` arm; with the membership before an ALTER taken as empty, the two no-notice ALTER arms; with the catalog warning removed, the two FOR ALL TABLES warning-count and catalog arms; with the pre-check skipped for ALTER, the ADD TABLE and SET TABLE refusals and the membership after them; with the name cap lifted, the 21-table arm.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_pubg_test_decoding_is_installed` | test_decoding.so is not installed; build contrib/test_decoding |
+| `test_pubg_server_runs_at_wal_level_logical` | premise: the server is running at wal_level=logical |
+| `test_pubg_fixture_access_methods` | premise: col_t, s_mix.col_s, pp_col and ih_col are pgcolumnar, heap_t and pp_heap are heap |
+| `test_pubg_heap_control_decodes` | premise: decoding carries the heap control's insert |
+| `test_pubg_columnar_changes_do_not_decode` | premise: decoding carries no INSERT, UPDATE or DELETE of the pgcolumnar table |
+| `test_pubg_create_for_table_refused` | CREATE PUBLICATION FOR TABLE a pgcolumnar table is refused with 0A000, naming the table |
+| `test_pubg_refusal_detail` | the refusal says a subscriber would get the initial copy and no later change |
+| `test_pubg_refusal_hint` | the refusal's hint names the documented alternatives |
+| `test_pubg_refused_create_leaves_nothing` | the refused CREATE PUBLICATION leaves no publication behind |
+| `test_pubg_heap_beside_columnar_still_refused` | a heap table listed beside the pgcolumnar table does not carry it past the refusal |
+| `test_pubg_add_table_refused` | ALTER PUBLICATION ADD TABLE a pgcolumnar table is refused with 0A000, naming the table |
+| `test_pubg_add_table_leaves_members` | and the publication keeps only its heap table |
+| `test_pubg_set_table_refused` | ALTER PUBLICATION SET TABLE a pgcolumnar table is refused with 0A000, naming the table |
+| `test_pubg_partitioned_parent_refused` | FOR TABLE a partitioned table with a pgcolumnar partition is refused, naming the partition |
+| `test_pubg_inheritance_parent_refused` | FOR TABLE an inheritance parent with a pgcolumnar child is refused, naming the child |
+| `test_pubg_inheritance_parent_only_accepted` | FOR TABLE ONLY that inheritance parent is accepted with no notice, and publishes the parent alone |
+| `test_pubg_heap_tables_accepted` | FOR TABLE heap tables alone is accepted with no notice |
+| `test_pubg_heap_schema_accepted` | FOR TABLES IN SCHEMA a schema of heap tables is accepted with no notice |
+| `test_pubg_schema_accepted_with_warning` | FOR TABLES IN SCHEMA a schema holding a pgcolumnar table is accepted with one warning |
+| `test_pubg_schema_warning_text` | the schema warning names the pgcolumnar table and the documented alternatives |
+| `test_pubg_add_schema_warns` | ALTER PUBLICATION ADD TABLES IN SCHEMA warns, naming the pgcolumnar table it brings in |
+| `test_pubg_set_same_schema_is_quiet` | setting the schema a publication already covers brings nothing in, and gives no notice |
+| `test_pubg_warning_caps_the_names` | a schema of 21 pgcolumnar tables warns naming the first 20 and counting the rest |
+| `test_pubg_catalog_has_tables` | premise: the pgcolumnar catalog has tables |
+| `test_pubg_all_tables_accepted_with_two_warnings` | FOR ALL TABLES is accepted with two warnings |
+| `test_pubg_all_tables_names_columnar_tables` | the FOR ALL TABLES warning names every pgcolumnar table it covers |
+| `test_pubg_all_tables_catalog_warning` | the second warning says FOR ALL TABLES covers the pgcolumnar catalog tables |
+| `test_pubg_catalog_count_is_real` | the catalog count is what the publication really carries |
+| `test_pubg_all_tables_keeps_heap` | the heap tables are still in the FOR ALL TABLES publication |
+| `test_pubg_gap_late_table` | known gap: a pgcolumnar table created after FOR ALL TABLES joins it with no notice |
+| `test_pubg_gap_set_access_method` | known gap: SET ACCESS METHOD pgcolumnar on a published heap table gives no notice |
+| `test_pubg_add_heap_beside_columnar_member` | adding a heap table to a publication that already holds a pgcolumnar table is accepted with no notice |
+| `test_pubg_drop_table_allowed` | ALTER PUBLICATION DROP TABLE takes a pgcolumnar table out with no notice |
+
+## 388. test_parquet_bind_by_name.py: read_parquet and the Parquet foreign table bind columns by name
+
+The twin of `test/parquet_bind_by_name.sh`, with the same 44 check names (#2109). `build_imp_targets` bound the declared columns to the file's leaf columns by position, so a subset failed, another order failed when the types differed, and two same-typed columns declared in the other order came back swapped with no error. Each declared column now binds the file column of the same name (`pq_match_column`): a top-level column, or a nested element by the dotted path `parquet_schema` lists. A missing name raises 42703, a name two columns share 42702, a file column two declared columns bind 42701, and a composite whose field names differ from its struct's leaves 42804. `match_by 'name_ci'` folds ASCII case and `match_by 'position'` keeps the old binding, for `read_parquet(path, match_by)` and the foreign table option alike. `import_parquet` and `read_parquet(path, field_ids)` are unchanged, and each has a control arm. Every read is an md5 of its rows against the source table, or against the VALUES a pyarrow file was written from. The pyarrow arms run pyarrow as a subprocess and decline by their own names without it, as the shell skips them (#1215).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, the same names in each: main's `src` reddens 35, the headline among them (it reads the names swapped, with no error); with by-name binding never taken (M1) 30; with the ambiguity refusal dropped, the last match winning (M2) 3, the 42702 arms; with a composite field not checked against its struct field's name (M3) 1; with a leaf bound twice not refused (M4) 2, which then fail as XX001 deep in the decode, blaming the file; with `name_ci` compared case-sensitively (M5) 3; with the foreign table ignoring its `match_by` option (M6) 1; with names matched against top-level columns only (M7) 3. The 9 that nothing reddens are the 6 premises and the three controls: `import_parquet` stays positional, a declared list of lists is still refused, and `read_parquet(path, field_ids)` still binds by id.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_export_parquet_writes_every_row` | premise: export_parquet writes every source row |
+| `test_premise_schema_lists_six_columns` | premise: parquet_schema lists the source's six columns in table order |
+| `test_premise_first_and_last_names_differ` | premise: first_name differs from last_name on every source row |
+| `test_premise_names_file` | premise: export_parquet writes the two-column names file |
+| `test_swapped_same_type_names` | read_parquet binds swapped same-type names by name |
+| `test_subset` | read_parquet reads a subset of the columns |
+| `test_every_column_in_another_order` | read_parquet reads every column in another order |
+| `test_match_by_name_is_the_default` | match_by => 'name' binds as the default does |
+| `test_missing_column_sqlstate` | a declared column missing from the file raises 42703 |
+| `test_missing_column_message` | the missing-column error names the column |
+| `test_default_refuses_renamed_columns` | the default refuses names the file lacks, which position would have read (42703) |
+| `test_match_by_position` | match_by => 'position' keeps the positional binding |
+| `test_unknown_match_by` | an unknown match_by value raises 22023 |
+| `test_untyped_field_id_literal` | an untyped field-id literal is refused as a match_by value |
+| `test_unquoted_name_misses_mixed_case` | an unquoted name does not bind a mixed-case file column (42703) |
+| `test_quoted_name_binds_mixed_case` | a quoted name binds the mixed-case file column |
+| `test_name_ci` | match_by => 'name_ci' binds an unquoted name to the mixed-case column |
+| `test_case_sensitive_tells_apart` | case-sensitive binding tells apart two columns that differ only in case |
+| `test_name_ci_ambiguous` | name_ci refuses a name two file columns share apart from case (42702) |
+| `test_two_declared_bind_one` | two declared columns that bind one file column raise 42701 |
+| `test_premise_nested_schema` | premise: parquet_schema lists the struct, the top-level id, the list and the second struct |
+| `test_top_level_name_not_struct_field` | a top-level name binds the top-level column, not a struct field of that name |
+| `test_composite_and_list_by_name` | a composite and a list bind by name in another order |
+| `test_dotted_path_scalar` | a dotted path binds one struct field as a scalar |
+| `test_composite_field_names` | a composite whose field names differ from the struct's raises 42804 |
+| `test_composite_and_path_one_leaf` | a composite and a dotted path that bind one leaf raise 42701 |
+| `test_directory_shared_columns` | a directory whose files add a column reads the shared columns by name |
+| `test_directory_added_column` | a directory read declaring the added column raises 42703 on the file that lacks it |
+| `test_fdw_swapped_names` | a foreign table binds swapped same-type names by name |
+| `test_fdw_subset` | a foreign table reads a subset in another order |
+| `test_fdw_predicate` | a predicate on a foreign table's by-name column returns the source's rows |
+| `test_fdw_explain` | EXPLAIN reads one of a subset foreign table's two columns |
+| `test_fdw_position` | a foreign table with match_by 'position' binds by position |
+| `test_fdw_bogus_option` | an unknown match_by option value is refused (HV024) |
+| `test_import_still_positional` | import_parquet still binds by position into differently named columns |
+| `test_pyarrow_premise` | premise: pyarrow wrote the duplicate name, the list of lists, the field ids and the dotted name |
+| `test_pyarrow_duplicate_name` | a declared name two file columns share raises 42702 |
+| `test_pyarrow_duplicate_other_columns` | a file with a duplicate name still reads its other columns |
+| `test_pyarrow_list_of_lists_undeclared` | an undeclared list of lists does not stop the other columns being read |
+| `test_pyarrow_list_of_lists_declared` | a declared list of lists is still refused (42804) |
+| `test_pyarrow_field_ids_ignored_by_name` | by-name binding ignores field ids that disagree with the names |
+| `test_pyarrow_field_id_binding` | read_parquet by field id still binds by id |
+| `test_pyarrow_fdw_field_ids` | a foreign table binds by name on a file with field ids |
+| `test_pyarrow_dotted_name_ambiguous` | a top-level name and a nested path that spell the same raise 42702 |
+
+## 389. test_parquet_float16.py: a Parquet FLOAT16 column reads as real or double precision
 
 The twin of `test/parquet_float16.sh`, with the same 18 check names (#2122). `FLOAT16` is a half-precision float on a 2-byte FIXED_LEN_BYTE_ARRAY, little-endian, which pyarrow writes for `pa.float16()`. The reader ignored the annotation, so `parquet_schema` advised `bytea` and every read into `real` was refused with 42804. It now converts each half to a float4 by re-encoding its bits (sign, rebiased exponent, mantissa; a subnormal normalized; the infinities and NaN keep their sign and payload), which is exact because a float4 holds every half. The fixture is written by pyarrow from raw bytes: all 65536 bit patterns (the id is the pattern) and 4 NULLs, once PLAIN and once dictionary-encoded. The oracle is Python's: numpy's float16 -> float32 cast where numpy is importable, else the standard library's `struct` `<e` (measured equal on all 65536). Both sides print each value in a form neither can round -- `NaN`, the infinities, or a sign and the value times 2^24 as an integer -- and compare md5s of the `id|value` lines. Every arm needs pyarrow and declines by its own name without it, as the shell skips them (#1215).
 
