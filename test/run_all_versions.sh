@@ -79,6 +79,7 @@ SUITES=(
 	concurrent_diff
 	corruption
 	cost_written_geometry
+	cursor_table_in_use
 	debug_hook_privilege
 	decode_interrupts
 	decode_skip_interrupts
