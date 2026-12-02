@@ -18,6 +18,17 @@ true until the next version shipped.
 
 ### Added
 
+- Parquet `FLOAT16` columns read as `real` or `double precision` (#2122).
+  `FLOAT16` is a half-precision float on a 2-byte fixed-length column, which
+  pyarrow writes for `pa.float16()`. The reader ignored the annotation, so
+  `parquet_schema` advised `bytea`, and `read_parquet`, `import_parquet` and a
+  `pgcolumnar_parquet` foreign table refused `real` with SQLSTATE 42804. They now
+  convert each value exactly, including subnormals, both zeros, both infinities
+  and NaN, and `parquet_schema` advises `real`. Reading the column as `bytea`
+  still returns its raw bytes. `test/parquet_float16.sh` and its pytest twin read
+  all 65536 half-precision bit patterns through each path and compare them with
+  numpy's float16-to-float32 cast, or with the standard library's `struct`
+  decoding where numpy is not installed.
 - Unlogged columnar tables (#2105). `CREATE UNLOGGED TABLE ... USING pgcolumnar`,
   `ALTER TABLE ... SET UNLOGGED` and `SET LOGGED`, and `SET ACCESS METHOD
   pgcolumnar` on an unlogged heap table raised `unlogged columnar tables are not

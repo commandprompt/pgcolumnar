@@ -426,6 +426,7 @@ behaviour, the source of that number is named.
 - [378. test_cursor_table_in_use.py: an open cursor over a vectorized aggregate holds its table in use](#378-test_cursor_table_in_usepy-an-open-cursor-over-a-vectorized-aggregate-holds-its-table-in-use)
 - [379. test_unlogged.py: unlogged columnar tables, and what a crash leaves of them](#379-test_unloggedpy-unlogged-columnar-tables-and-what-a-crash-leaves-of-them)
 - [380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved](#380-test_moved_row_conflictpy-do-nothing-skips-a-row-an-online-rewrite-moved)
+- [381. test_parquet_float16.py: a Parquet FLOAT16 column reads as real or double precision](#381-test_parquet_float16py-a-parquet-float16-column-reads-as-real-or-double-precision)
 
 ## 1. How to read a test in here
 
@@ -16402,3 +16403,32 @@ Removal proof, on PG 17 in the shell suite: dropping the "sources before the sna
 | `test_do_nothing_skips_across_the_wraparound` | ,
                      |
 | `test_unmoved_conflict_reads_no_more_catalog` | DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3) |
+
+## 381. test_parquet_float16.py: a Parquet FLOAT16 column reads as real or double precision
+
+The twin of `test/parquet_float16.sh`, with the same 18 check names (#2122). `FLOAT16` is a half-precision float on a 2-byte FIXED_LEN_BYTE_ARRAY, little-endian, which pyarrow writes for `pa.float16()`. The reader ignored the annotation, so `parquet_schema` advised `bytea` and every read into `real` was refused with 42804. It now converts each half to a float4 by re-encoding its bits (sign, rebiased exponent, mantissa; a subnormal normalized; the infinities and NaN keep their sign and payload), which is exact because a float4 holds every half. The fixture is written by pyarrow from raw bytes: all 65536 bit patterns (the id is the pattern) and 4 NULLs, once PLAIN and once dictionary-encoded. The oracle is Python's: numpy's float16 -> float32 cast where numpy is importable, else the standard library's `struct` `<e` (measured equal on all 65536). Both sides print each value in a form neither can round -- `NaN`, the infinities, or a sign and the value times 2^24 as an integer -- and compare md5s of the `id|value` lines. Every arm needs pyarrow and declines by its own name without it, as the shell skips them (#1215).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, the same names in each: main's `src` reddens 12; subnormal halves decoded as if normal (M1) 8; the sign bit dropped (M2) 10; an infinite half decoded as NaN (M3) 10; the half read big-endian (M4) 10; a FLOAT16 column bound to any type but bytea (M5) 1, the integer refusal. The 5 that nothing reddens are the 4 premises and the bytea control.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_float16_on_flba2` | premise: pyarrow wrote the column as Float16 on a 2-byte FIXED_LEN_BYTE_ARRAY |
+| `test_premise_encodings` | premise: all.parquet is PLAIN and all_dict.parquet is dictionary-encoded |
+| `test_premise_oracle_classes` | premise: the oracle holds 2046 NaN patterns, both infinities, 2046 subnormals, both zeros and 4 NULLs |
+| `test_premise_bytea_patterns` | premise: read as bytea, the full file holds 65536 distinct 2-byte values and 4 NULLs |
+| `test_parquet_schema_advises_real` | parquet_schema advises real for a FLOAT16 column |
+| `test_read_real_all_patterns` | read_parquet into real: all 65536 bit patterns and the NULLs match the oracle. Red under every conversion mutant (M1 to M4) |
+| `test_read_real_dictionary` | read_parquet into real from a dictionary-encoded file matches the oracle |
+| `test_read_double` | read_parquet into double precision matches the oracle |
+| `test_import_real` | import_parquet into real matches the oracle |
+| `test_import_double` | import_parquet into double precision matches the oracle |
+| `test_foreign_table_real` | a foreign table with a real column matches the oracle |
+| `test_foreign_table_double` | a foreign table with a double precision column matches the oracle |
+| `test_issue_values` | read_parquet into real gives the issue's 1.5, -2.25, Infinity and NULL |
+| `test_edge_values` | read_parquet into real gives -0, the subnormal bounds, the normal bounds, -Infinity and NaN. Under M1 the subnormals read as normals |
+| `test_null_rows` | the four NULL rows read as NULL into real |
+| `test_list_into_real_array` | a list of FLOAT16 reads into real[], with its NULL list, empty list and NULL element |
+| `test_integer_target_refused` | a FLOAT16 column is refused for an integer target with 42804. Red only under M5, which binds the column to any type but bytea |
+| `test_still_reads_as_bytea` | a FLOAT16 column still reads as bytea, its raw little-endian bytes. A control: green on main and under every mutant |

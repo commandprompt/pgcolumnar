@@ -3017,4 +3017,10 @@ guard_tests 915
 # snapshot still fails; a row merge_small_groups moved; a row moved twice; a scan under the old snapshot; the stale index entry reindexed away; the
 # rewrite's own inserts; frozen sources; a copy deleted afterwards; across the xid wraparound; and the catalog reads
 # of one DO NOTHING, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7394
+# cluster_tests 7394 -> 7412 for #2122's 18 tests in the new test_parquet_float16.py: a pyarrow FLOAT16 column holding
+# all 65536 half-precision bit patterns and 4 NULLs reads into real and double precision through read_parquet (PLAIN
+# and dictionary-encoded), import_parquet and a foreign table, equal by md5 to Python's float16 -> float32 conversion;
+# parquet_schema advises real; literal edge values, NULLs and a list into real[]; integer is refused with 42804 and
+# bytea still reads the raw bytes, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+cluster_tests 7412

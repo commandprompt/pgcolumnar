@@ -1441,7 +1441,14 @@ The reader imports `uuid` from a fixed-length binary column of 16 bytes. It
 refuses `uuid` over a fixed-length column of any other width. It imports
 `bytea` from a binary column of variable or fixed length. Iceberg writes
 `fixed(L)` as a fixed-length column. `parquet_schema` reports one as
-`bytea`, or as `uuid` when it is 16 bytes wide. It imports `numeric` from a
+`bytea`, or as `uuid` when it is 16 bytes wide. A `FLOAT16` column, a
+half-precision float on a 2-byte fixed-length column, imports into `real` or
+`double precision`, and `parquet_schema` reports it as `real`. Each value converts
+exactly: `real` holds every half-precision value, including subnormals, both
+zeros, both infinities and NaN. The column still imports into `bytea` as its two
+raw bytes, little-endian. Any other type, such as `integer`, is refused with
+SQLSTATE 42804. pgColumnar does not
+write `FLOAT16`: it exports `real` as FLOAT. It imports `numeric` from a
 DECIMAL column with a precision up to 38. That column holds big-endian
 bytes, of fixed or variable length. The reader also imports `numeric` from
 an INT32 or an INT64 that holds the unscaled integer. Writers use that form

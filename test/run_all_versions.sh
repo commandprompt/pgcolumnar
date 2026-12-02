@@ -273,6 +273,7 @@ SUITES=(
 	parquet_count_bounds
 	parquet_export
 	parquet_export_stats
+	parquet_float16
 	parquet_import
 	parquet_level_width
 	parquet_nested
