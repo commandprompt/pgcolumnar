@@ -3012,4 +3012,10 @@ guard_tests 915
 # cluster_tests 7354 -> 7358 for #2105's review round: concurrent first writers after a crash in
 # test_unlogged.py (its premise, every session committing, every row once, one storage row). By collection over
 # the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7358
+# cluster_tests 7358 -> 7402 for #2109's 44 tests in the new test_parquet_bind_by_name.py: read_parquet and the
+# Parquet foreign table bind declared columns by name (swapped same-type names, a subset, another order, a missing
+# name 42703, a shared name 42702, one file column bound twice 42701, a composite's field names 42804, quoted and
+# name_ci case, dotted nested paths, a directory that adds a column, field ids ignored by name, match_by position)
+# and import_parquet stays positional, by collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+cluster_tests 7402

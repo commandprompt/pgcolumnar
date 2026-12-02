@@ -1408,10 +1408,11 @@ listed are rejected.
 cannot read a file that holds a list of lists or a list of maps. They fail with
 SQLSTATE 42804, even for a query that does not use that column. Such a column
 has two repeated levels, and a one-dimensional array holds only one, so a read
-would lose the inner lists. The readers bind every Parquet column by position,
-so you cannot leave the column out, and declaring it as a scalar fails too
-(#1917). To read the other columns, rewrite the file without that column, for
-example with pyarrow.
+would lose the inner lists. Declaring it as a scalar fails too (#1917).
+`read_parquet` and the foreign table bind by name, so leave the column out of
+the list to read the others (#2109). `import_parquet`, and a read with `match_by 'position'`, bind every column by
+position, so they cannot leave it out. For those, rewrite the file without that
+column, for example with pyarrow.
 `import_arrow` refuses a list of lists or a list of maps for an array column
 too. The error has SQLSTATE 42804 and names the column (#1932). It also refuses
 a large list, which it does not read. For the same reason it refuses a large
@@ -1748,8 +1749,14 @@ The read-in-place surface (`read_parquet`, `parquet_schema`, and the
   of that group. A file
   written with larger row groups therefore costs more memory than the same data
   written with smaller ones.
-- The column definition list, or a foreign table's column list, must cover every
-  leaf column in the file. A shorter list is an error rather than a projection.
+- The column definition list, or a foreign table's column list, binds by name
+  (#2109). A name matches a top-level column, or a nested column by its dotted
+  path. A composite binds a whole struct, and its fields must name the struct's
+  leaf columns in order. A composite over part of a struct, or over leaves of two structs, needs
+  `match_by 'position'`. There the list must cover every leaf column in the
+  file, and a shorter list is an error rather than a projection.
+  Names are compared byte for byte, or with ASCII case folded under
+  `match_by 'name_ci'`, never with Unicode case folding.
 - An object-storage URL cannot name its host as an IPv6 literal, such as
   `http://[::1]:9000/key`. The reader refuses it with SQLSTATE 0A000. Name the
   endpoint by a host name or an IPv4 address.

@@ -2511,3 +2511,18 @@ CREATE FUNCTION pgcolumnar.merge_small_groups(tablename regclass, min_fill float
 
 COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
 	IS 'merge runs of small, all-visible, adjacent row groups into full ones online; returns the groups retired (#2254)';
+
+-- read_parquet binds the column definition list by name (#2109), and
+-- read_parquet(path, match_by) chooses the binding. The comments in
+-- pgcolumnar--1.0-alpha5.sql say so too, so a fresh install and an upgraded one
+-- converge.
+COMMENT ON FUNCTION pgcolumnar.read_parquet(text)
+	IS 'read a Parquet file, directory, or glob in place as a set of rows; each column of the column definition list binds the file column of the same name, so any subset in any order, e.g. SELECT * FROM pgcolumnar.read_parquet(path) AS t(name text, id int) (Phase G, #2109)';
+
+CREATE FUNCTION pgcolumnar.read_parquet(path text, match_by text)
+	RETURNS SETOF record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_read_parquet_match';
+
+COMMENT ON FUNCTION pgcolumnar.read_parquet(text, text)
+	IS 'read a Parquet file, directory, or glob, binding the column definition list by match_by: name (the default), name_ci (ASCII letters without case) or position (every leaf column, in file order), e.g. SELECT * FROM pgcolumnar.read_parquet(path, match_by => ''position'') AS t(a int, b text) (#2109)';
