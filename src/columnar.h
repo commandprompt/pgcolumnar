@@ -875,6 +875,15 @@ extern bool PgColumnarReadNextRow(PgColumnarReadState *readState,
 typedef bool (*PgColumnarRowFilter) (void *arg);
 
 extern void PgColumnarRescanRead(PgColumnarReadState *readState);
+
+/*
+ * The sample scan's two entry points (#2104): the row groups the reader reads,
+ * and a restart of a started serial reader at one of them, ending after it.
+ */
+extern List *PgColumnarReadGroupList(PgColumnarReadState *readState);
+extern void PgColumnarReadRestartAtGroup(PgColumnarReadState *readState,
+										 int listIndex);
+extern void PgColumnarReadSkipTo(PgColumnarReadState *readState, uint64 rowNumber);
 extern void PgColumnarEndRead(PgColumnarReadState *readState);
 
 /*

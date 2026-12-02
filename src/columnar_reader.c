@@ -195,6 +195,13 @@ struct PgColumnarReadState
 	 */
 	MemoryContext groupListContext;
 	int			rowGroupIndex;		/* next row group to load */
+	int			groupIndexEnd;		/* > 0: a serial scan stops before this index
+									 * (PgColumnarReadRestartAtGroup, #2104) */
+	char	  **nativeGroupStartCursor;	/* [natts] value cursors as the group
+										 * load left them: a rewind (#2104) */
+	char	  **nativeCheckpoints;	/* PgColumnarReadSkipTo's saved cursors,
+									 * [(row / stride) * natts + c] (#2104) */
+	bool	   *nativeCheckpointSet;
 	NativeRowGroupMetadata *nativeGroup;
 	char	   *nativeBuffer;		/* whole current row group; points into nativeBufferMem */
 
@@ -3420,6 +3427,13 @@ pgcolumnar_native_load_group(PgColumnarReadState *rs)
 	rs->groupRowCount = rg->rowCount;
 	rs->rowInGroup = 0;
 
+	/* where each column starts, so the group can be read again without a load */
+	rs->nativeGroupStartCursor = (char **) palloc(sizeof(char *) * Max(rs->natts, 1));
+	memcpy(rs->nativeGroupStartCursor, rs->nativeValueCursor,
+		   sizeof(char *) * rs->natts);
+	rs->nativeCheckpoints = NULL;	/* PgColumnarReadSkipTo builds them */
+	rs->nativeCheckpointSet = NULL;
+
 	MemoryContextSwitchTo(oldContext);
 	return true;
 }
@@ -3824,9 +3838,182 @@ pgcolumnar_next_group_index(PgColumnarReadState *readState)
 		gi = pg_atomic_fetch_add_u64(&bpscan->phs_nallocated, 1);
 	}
 	else
+	{
+		if (readState->groupIndexEnd > 0 &&
+			readState->rowGroupIndex >= readState->groupIndexEnd)
+			return -1;
 		gi = (uint64) readState->rowGroupIndex++;
+	}
 
 	return (gi < (uint64) ngroups) ? (int64) gi : -1;
+}
+
+/*
+ * PgColumnarReadGroupList
+ *		The row groups this reader reads, in its own order: the list it loads
+ *		from the catalog at its snapshot when it starts (#2104).
+ *
+ *		The sample scan takes its block numbers from these groups' row ranges,
+ *		so they must be the groups the reader will produce rows from, read under
+ *		the same snapshot. Asking the reader for its list, rather than reading
+ *		the catalog a second time, makes that true by construction. The list and
+ *		its elements belong to the reader and live until it is rescanned or
+ *		ended.
+ */
+List *
+PgColumnarReadGroupList(PgColumnarReadState *readState)
+{
+	pgcolumnar_read_start(readState);
+	return readState->rowGroupList;
+}
+
+/*
+ * PgColumnarReadRestartAtGroup
+ *		Make the next PgColumnarReadNextRow return the first row of one group of
+ *		the reader's list (the listIndex-th of PgColumnarReadGroupList), and end
+ *		the scan when that group is done (#2104).
+ *
+ *		The sample scan reads the rows of each block it picks through this, so
+ *		every row it returns has passed the same delete-vector and snapshot
+ *		tests a sequential scan applies. Moving a started reader to another group
+ *		keeps its group list, which a fresh reader would read from the catalog
+ *		again on every move. Serial scans only: a parallel scan claims its groups
+ *		from a shared counter instead.
+ */
+void
+PgColumnarReadRestartAtGroup(PgColumnarReadState *readState, int listIndex)
+{
+	NativeRowGroupMetadata *want;
+
+	pgcolumnar_read_start(readState);
+	Assert(readState->parallelCounter == NULL && readState->parallelScan == NULL);
+	Assert(listIndex >= 0 && listIndex < list_length(readState->rowGroupList));
+	want = (NativeRowGroupMetadata *) list_nth(readState->rowGroupList, listIndex);
+
+	readState->groupIndexEnd = listIndex + 1;
+	readState->exhausted = false;
+
+	/*
+	 * The group is the one already loaded: rewind it rather than read and
+	 * decode it again. Its decoded values stay in groupContext until the next
+	 * load, and a row's place in them is rowInGroup plus each column's value
+	 * cursor, so putting those back where the load left them reads the group
+	 * from its first row. Only without a skip mask: a skipped vector moves the
+	 * cursors by a mask this path does not replay.
+	 */
+	if (readState->nativeGroup == want && readState->nativeSkipVec == NULL &&
+		readState->nativeGroupStartCursor != NULL)
+	{
+		memcpy(readState->nativeValueCursor, readState->nativeGroupStartCursor,
+			   sizeof(char *) * readState->natts);
+		readState->rowInGroup = 0;
+		readState->nativeCurVec = 0;
+		readState->rowGroupIndex = listIndex + 1;
+		return;
+	}
+
+	readState->rowGroupIndex = listIndex;
+	readState->nativeGroup = NULL;
+	readState->rowInGroup = 0;
+	readState->groupRowCount = 0;
+}
+
+/* rows between two of PgColumnarReadSkipTo's checkpoints */
+#define PGCOLUMNAR_SKIP_STRIDE 1024
+
+/*
+ * PgColumnarReadSkipTo
+ *		Pass over the rows of the current group below rowNumber without building
+ *		them (#2104), loading the next group first when none is loaded or the
+ *		current one is done. The rows passed are not returned whatever their
+ *		visibility, so this only saves the work of building rows the caller would
+ *		have dropped. It does nothing under a skip mask, whose vectors move the
+ *		cursors on their own, and the caller filters by row number as before.
+ */
+void
+PgColumnarReadSkipTo(PgColumnarReadState *readState, uint64 rowNumber)
+{
+	PgColumnarReadState *rs = readState;
+	uint64		target;
+	int			c;
+
+	pgcolumnar_read_start(rs);
+	if (rs->exhausted)
+		return;
+	if (rs->nativeGroup == NULL || rs->rowInGroup >= rs->groupRowCount)
+	{
+		if (!pgcolumnar_native_load_group(rs))
+		{
+			rs->exhausted = true;
+			return;
+		}
+	}
+	if (rs->nativeSkipVec != NULL || rowNumber <= rs->nativeGroup->firstRowNumber)
+		return;
+
+	target = Min(rowNumber - rs->nativeGroup->firstRowNumber, rs->groupRowCount);
+	if (target <= rs->rowInGroup)
+		return;
+
+	/*
+	 * Checkpoints: the cursors at every SKIP_STRIDE-th row this has passed, so a
+	 * caller that rewinds the group (a sample method visiting blocks out of
+	 * order) starts from the nearest one rather than the group's first row. A
+	 * row's cursors are the same however the row was reached, so any checkpoint
+	 * at or below the target will do.
+	 */
+	if (rs->nativeCheckpoints == NULL)
+	{
+		MemoryContext old = MemoryContextSwitchTo(rs->groupContext);
+		uint64		n = rs->groupRowCount / PGCOLUMNAR_SKIP_STRIDE + 1;
+
+		rs->nativeCheckpoints = (char **) palloc(sizeof(char *) * n * Max(rs->natts, 1));
+		rs->nativeCheckpointSet = (bool *) palloc0(sizeof(bool) * n);
+		memcpy(rs->nativeCheckpoints, rs->nativeGroupStartCursor,
+			   sizeof(char *) * rs->natts);
+		rs->nativeCheckpointSet[0] = true;
+		MemoryContextSwitchTo(old);
+	}
+	{
+		uint64		k = target / PGCOLUMNAR_SKIP_STRIDE;
+
+		while (k > 0 && !rs->nativeCheckpointSet[k])
+			k--;
+		if (k * PGCOLUMNAR_SKIP_STRIDE > rs->rowInGroup)
+		{
+			memcpy(rs->nativeValueCursor, &rs->nativeCheckpoints[k * rs->natts],
+				   sizeof(char *) * rs->natts);
+			rs->rowInGroup = k * PGCOLUMNAR_SKIP_STRIDE;
+		}
+	}
+
+	while (rs->rowInGroup < target)
+	{
+		if (rs->rowInGroup % PGCOLUMNAR_SKIP_STRIDE == 0)
+		{
+			uint64		k = rs->rowInGroup / PGCOLUMNAR_SKIP_STRIDE;
+
+			CHECK_FOR_INTERRUPTS();
+			if (!rs->nativeCheckpointSet[k])
+			{
+				memcpy(&rs->nativeCheckpoints[k * rs->natts], rs->nativeValueCursor,
+					   sizeof(char *) * rs->natts);
+				rs->nativeCheckpointSet[k] = true;
+			}
+		}
+		for (c = 0; c < rs->natts; c++)
+		{
+			char	   *vbits = rs->nativeValidity[c];
+
+			if (!rs->colWanted[c] || vbits == NULL)
+				continue;
+			if ((vbits[rs->rowInGroup >> 3] >> (rs->rowInGroup & 7)) & 1)
+				pgcolumnar_skip_value(TupleDescAttr(rs->tupdesc, c),
+									  &rs->nativeValueCursor[c],
+									  rs->nativeValueEnd[c]);
+		}
+		rs->rowInGroup++;
+	}
 }
 
 void
@@ -5881,6 +6068,7 @@ PgColumnarRescanRead(PgColumnarReadState *readState)
 	/* native format cursors */
 	readState->rowGroupList = NIL;
 	readState->rowGroupIndex = 0;
+	readState->groupIndexEnd = 0;
 	readState->nativeGroup = NULL;
 	readState->nativeBuffer = NULL;
 	readState->nativeValidity = NULL;
