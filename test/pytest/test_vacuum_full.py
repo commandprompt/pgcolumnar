@@ -465,7 +465,7 @@ def test_premise_the_table_spans_row_groups_with_dead_versions(vf, expect):
                 "premise: the table spans 14 row groups holding 5600 dead row versions, and 8000 live rows")
 
 
-def test_premise_the_heap_copy(vf, expect):
+def test_premise_the_vacuum_full_heap_copy(vf, expect):
     expect.hash(vf["heap copy"][0], vf["heap copy"][1], "premise: the heap copy holds the same rows")
 
 
@@ -641,7 +641,7 @@ def test_cluster_at_repeatable_read_after_a_concurrent_insert(vf, expect):
                 "CLUSTER in a REPEATABLE READ transaction whose snapshot predates another session's insert raises 40001")
 
 
-def test_premise_the_restart_recovered(vf, expect):
+def test_premise_the_vacuum_full_restart_recovered(vf, expect):
     expect.text(vf["recovered"], "recovered", "premise: the restart ran crash recovery")
 
 

@@ -16574,7 +16574,7 @@ Removal proof, in both harnesses with the same red sets: on main's source 27 che
 | test | what it holds |
 | --- | --- |
 | `test_premise_the_table_spans_row_groups_with_dead_versions` | premise: 12000 rows at `stripe_row_limit` 1000 with a dropped column, every third deleted and every fifth of the rest updated: 14 row groups, 5600 dead versions, 8000 live rows |
-| `test_premise_the_heap_copy` | premise: the heap copy with the same history has the same md5 |
+| `test_premise_the_vacuum_full_heap_copy` | premise: the heap copy with the same history has the same md5 |
 | `test_vacuum_full_keeps_the_rows` | `VACUUM (FULL, VERBOSE)` succeeds and the table reads the heap copy's md5 |
 | `test_vacuum_full_gives_new_storage` | the table gets a new relfilenode and a new storage id, and its storage row names the table, not the transient |
 | `test_vacuum_full_leaves_no_dead_version` | the new storage holds no dead version, 8 row groups (the table's `stripe_row_limit`) and 8000 rows |
@@ -16612,5 +16612,5 @@ Removal proof, in both harnesses with the same red sets: on main's source 27 che
 | `test_an_old_snapshot_after_cluster` | the same refusal after CLUSTER |
 | `test_a_new_snapshot_after_cluster` | and a new snapshot reads every row |
 | `test_cluster_at_repeatable_read_after_a_concurrent_insert` | CLUSTER in a REPEATABLE READ transaction whose snapshot predates another session's insert raises 40001 (#2167) |
-| `test_premise_the_restart_recovered` | premise: the restart after the immediate stop ran crash recovery |
+| `test_premise_the_vacuum_full_restart_recovered` | premise: the restart after the immediate stop ran crash recovery |
 | `test_the_rewrite_survives_an_immediate_stop` | VACUUM FULL and CLUSTER followed at once by `pg_ctl stop -m immediate` read the same rows, in order and through the index, after the restart |
