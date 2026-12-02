@@ -311,8 +311,9 @@ SQLEOF
 	check_text "read_parquet refuses a list of lists declared as a one-dimensional array (#1917)" \
 		"$(nested_refusal "SELECT string_agg(t::text, ';') FROM pgcolumnar.read_parquet('$PGC_WORKDIR/lol.parquet') AS t(l bigint[], n int)")" \
 		'42804 Parquet column for array "l" is nested 2 lists deep, but pgcolumnar.read_parquet reads one list level into an array'
+	# by position: by name (#2109) k and v are not the leaves' names
 	check_text "read_parquet refuses a list of maps declared as one-dimensional arrays (#1917)" \
-		"$(nested_refusal "SELECT string_agg(t::text, ';') FROM pgcolumnar.read_parquet('$PGC_WORKDIR/lmap.parquet') AS t(k text[], v bigint[], n int)")" \
+		"$(nested_refusal "SELECT string_agg(t::text, ';') FROM pgcolumnar.read_parquet('$PGC_WORKDIR/lmap.parquet', match_by => 'position') AS t(k text[], v bigint[], n int)")" \
 		'42804 Parquet column for array "k" is nested 2 lists deep, but pgcolumnar.read_parquet reads one list level into an array'
 	psql_run "CREATE TABLE lol_imp (l bigint[], n int) USING pgcolumnar;"
 	check_text "import_parquet refuses a list of lists for a one-dimensional array column (#1917)" \

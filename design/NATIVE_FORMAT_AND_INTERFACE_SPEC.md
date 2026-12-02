@@ -258,8 +258,12 @@ is reserved only for what has no standard form.
   `pgcolumnar.cluster(table, columns)` are provided for on-demand compaction and
   reclustering.
 - Mutation: `INSERT`, `UPDATE`, `DELETE`, `COPY`, and `MERGE` are native.
-- Per-table options: table reloptions where possible, with
-  `pgcolumnar.set_options(table, ...)` for options that do not map to reloptions.
+- Per-table options: `pgcolumnar.set_options(table, ...)`, and the same names
+  in `CREATE TABLE ... WITH (...)` and `ALTER TABLE ... SET/RESET (...)`. Core
+  validates storage parameters against heap's table for every table access
+  method, so these never become reloptions: the utility hook takes them out of
+  the statement and stores them through `set_options` in `pgcolumnar.options`
+  (#2115).
 - Statistics: `pgcolumnar.stats(table)` reports per-row-group counts, deleted
   counts, sizes, and encodings.
 - Interchange: `pgcolumnar.export_arrow`, `pgcolumnar.export_parquet`,

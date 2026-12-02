@@ -218,8 +218,9 @@ PgColumnarOpInterpStrategy(const OpBtreeInterpretation *o)
 #endif
 
 /* -------------------------------------------------------------------------
- * relation_copy_for_cluster() gained a Snapshot argument in PG19. We do not
- * support CLUSTER on columnar, so the callback only has to match the type.
+ * relation_copy_for_cluster() gained a Snapshot argument in PG19, which is set
+ * only for REPACK (CONCURRENTLY). Core refuses that form for any access method
+ * but heap before it reaches the callback.
  * ------------------------------------------------------------------------- */
 #if PG_VERSION_NUM >= 190000
 #define COLUMNAR_COPY_FOR_CLUSTER_ARGS \
@@ -233,6 +234,21 @@ PgColumnarOpInterpStrategy(const OpBtreeInterpretation *o)
 	TransactionId OldestXmin, TransactionId *xid_cutoff, \
 	MultiXactId *multi_cutoff, double *num_tuples, double *tups_vacuumed, \
 	double *tups_recently_dead
+#endif
+
+/* -------------------------------------------------------------------------
+ * index_beginscan() for a scan with no keys: PG18 inserted an
+ * IndexScanInstrumentation pointer, and PG19 appended a flags word.
+ * ------------------------------------------------------------------------- */
+#if PG_VERSION_NUM >= 190000
+#define COLUMNAR_INDEX_BEGINSCAN_NOKEYS(heap, index, snapshot) \
+	index_beginscan((heap), (index), (snapshot), NULL, 0, 0, 0)
+#elif PG_VERSION_NUM >= 180000
+#define COLUMNAR_INDEX_BEGINSCAN_NOKEYS(heap, index, snapshot) \
+	index_beginscan((heap), (index), (snapshot), NULL, 0, 0)
+#else
+#define COLUMNAR_INDEX_BEGINSCAN_NOKEYS(heap, index, snapshot) \
+	index_beginscan((heap), (index), (snapshot), 0, 0)
 #endif
 
 /* -------------------------------------------------------------------------

@@ -38,6 +38,79 @@ true until the next version shipped.
   positional third argument still names a server and a null server is still
   refused. docs/sql-reference.md. `test/parquet_export_codecs.sh` and
   `test_parquet_export_codecs.py`.
+- The Parquet reader decodes the DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY,
+  DELTA_BYTE_ARRAY and BYTE_STREAM_SPLIT value encodings, in DATA_PAGE and
+  DATA_PAGE_V2 pages (#2125). `read_parquet`, `import_parquet` and the
+  `pgcolumnar_parquet` foreign table refused a valid file in any of them with
+  `could not decode Parquet column 0 in row group 0` (XX001). `iceberg_scan`
+  reads its data files through the same page decoder, but the new suite has no
+  arm for it.
+  DuckDB writes them by default with `parquet_version 'v2'`, and pyarrow writes
+  them when asked. DELTA_BINARY_PACKED reads INT32 and INT64 columns.
+  DELTA_LENGTH_BYTE_ARRAY reads BYTE_ARRAY columns. DELTA_BYTE_ARRAY reads
+  BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY columns. BYTE_STREAM_SPLIT reads FLOAT,
+  DOUBLE, INT32, INT64 and FIXED_LEN_BYTE_ARRAY columns. Each decoder bounds
+  every count, width, length and prefix against the page, and refuses a
+  malformed page as corrupt (XX001), with the reason in the detail. A page in
+  an encoding that the reader does not decode, such as the deprecated
+  BIT_PACKED, is refused with 0A000, and the message names the encoding. Before
+  this change it was reported as corruption. docs/limitations.md lists the
+  encodings. `test/parquet_encodings.sh` and `test_parquet_encodings.py`
+  compare each encoding, for each physical type, with what pyarrow reads from
+  the same file. fuzz_parquet has six seeds in these encodings and sweeps the
+  head of each seed's encoded values.
+- Parquet `FLOAT16` columns read as `real` or `double precision` (#2122).
+  `FLOAT16` is a half-precision float on a 2-byte fixed-length column, which
+  pyarrow writes for `pa.float16()`. The reader ignored the annotation, so
+  `parquet_schema` advised `bytea`, and `read_parquet`, `import_parquet` and a
+  `pgcolumnar_parquet` foreign table refused `real` with SQLSTATE 42804. They now
+  convert each value exactly, including subnormals, both zeros, both infinities
+  and NaN, and `parquet_schema` advises `real`. Reading the column as `bytea`
+  still returns its raw bytes. `test/parquet_float16.sh` and its pytest twin read
+  all 65536 half-precision bit patterns through each path and compare them with
+  numpy's float16-to-float32 cast, or with the standard library's `struct`
+  decoding where numpy is not installed.
+- `VACUUM FULL` and `CLUSTER` rewrite a columnar table, and so does `REPACK` on
+  PostgreSQL 19 (#2103). The `relation_copy_for_cluster` callback raised
+  `columnar: CLUSTER and VACUUM FULL are not supported yet`, so `vacuumdb --full`
+  stopped at the first columnar table it reached and left every relation after it
+  unvacuumed, and `clusterdb` failed once a columnar table had a clustered index.
+  The callback now copies the live rows into the transient core builds, as
+  `pgcolumnar.vacuum` rewrites them: in the index's order for `CLUSTER` (a sort on
+  the index's key for a btree, an index scan for GiST), with the table's options,
+  its projections recorded under the new storage id and rebuilt, and the storage
+  row pointed at the table. Core swaps the files and rebuilds the indexes; the old
+  storage's catalog rows go when the transient is dropped, so at commit, and a
+  rollback keeps them. A snapshot older than the rewrite is refused with 40001, as
+  after `pgcolumnar.vacuum` (#2298), where heap keeps the old row versions; a
+  `CLUSTER` at REPEATABLE READ refuses with 40001 when the table changed after its
+  snapshot (#2167). `REPACK (CONCURRENTLY)` stays refused, by core. The 40001
+  message's detail now names these commands. docs/limitations.md,
+  design/ROADMAP.md. `test/vacuum_full.sh` and `test_vacuum_full.py`;
+  `native_repack` now asserts REPACK works, and `rewrite_storage_oid` asserts that
+  VACUUM FULL and CLUSTER rewrite and keep the storage row on the table.
+
+- Storage options in `CREATE TABLE ... USING pgcolumnar WITH (...)`,
+  `ALTER TABLE ... SET (...)` and `ALTER TABLE ... RESET (...)`, and a
+  partitioned parent's defaults for its new partitions (#2115). All nine options
+  of `pgcolumnar.set_options` are accepted. Core checks storage parameters
+  against heap's list for every table access method, so each name failed with
+  `unrecognized parameter` (22023). The utility hook now takes pgcolumnar's
+  names out of the statement when the target uses pgcolumnar and stores them
+  through `set_options`, so a bad value gets the same SQLSTATE by every route.
+  They are stored in `pgcolumnar.options` only, never in `pg_class.reloptions`,
+  so `pg_dump` carries them once. `RESET` also clears `ttl_column` and
+  `ttl_interval`, which `reset_options` cannot. On PostgreSQL 17 and later a
+  partitioned table using pgcolumnar may hold options: `set_options`,
+  `reset_options` and the drop hook now accept it, and `CREATE TABLE ...
+  PARTITION OF`, `ATTACH PARTITION` and so `partition_create_ahead` copy its
+  options into each new pgcolumnar partition, filling only what the partition
+  did not set. A column rename or drop on the parent follows into its options.
+  `set_options` now raises 22023, not P0001, for an unknown `compression` or
+  `encode_effort` and for an out-of-range limit or level. `CREATE TABLE ... AS`
+  and `CREATE MATERIALIZED VIEW` still refuse the names. docs/configuration.md,
+  docs/sql-reference.md, docs/how-to.md. `test/create_with_options.sh` and
+  `test_create_with_options.py`.
 
 - `ALTER TABLE ... SET TABLESPACE` moves a columnar table (#2102). It raised
   `relation copy (ALTER TABLE SET TABLESPACE) is not supported yet` for every
@@ -382,6 +455,41 @@ true until the next version shipped.
 
 ### Changed
 
+- **`read_parquet` and the `pgcolumnar_parquet` foreign table bind declared
+  columns to file columns by name, not by position (#2109).** Each column of
+  the column definition list, or of the foreign table, binds the file column of
+  the same name, so a query can declare any subset of a file's columns, in any
+  order, and the reader decodes only those. A column the reader cannot decode,
+  such as a list of lists (#1917), no longer stops a read that leaves it out,
+  and a directory whose files add a column reads the columns they share.
+  Release note: a column list whose names the file lacks, which position used
+  to read, now raises SQLSTATE 42703 naming the column. Add `match_by =>
+  'position'` to `read_parquet`, or `OPTIONS (match_by 'position')` to the
+  foreign table, to keep the old binding. A list that named a file's columns
+  in another order, with the same types, used to return each value under the
+  other name with no error (`AS t(last_name text, first_name text)` over
+  `(first_name, last_name)`). It now returns the right columns. Any other read
+  that succeeded before returns the same rows or raises one of the errors
+  below. Names compare byte for byte, as PostgreSQL spells them: an unquoted
+  name is folded to lower case, so a mixed-case file column needs quotes, or
+  `match_by 'name_ci'`, which compares ASCII letters without case. A name
+  matches a top-level column, or a nested column by the dotted path
+  `parquet_schema` lists (`"s.name"`), and never a struct field by its own name.
+  A name that matches two columns raises 42702, two declared columns that bind
+  one file column raise 42701, and a composite binds a struct by name, its
+  fields named as the struct's leaf columns in order, or the read raises 42804.
+  New: `read_parquet(path, match_by text)` and the foreign table's `match_by`
+  option (`name`, the default, `name_ci` or `position`; another value raises
+  22023 or HV024). An untyped literal second argument such as `'{1,2}'` now
+  resolves to `match_by` and is refused; write `ARRAY[1,2]` to read by field id.
+  `read_parquet(path, field_ids)` and `import_parquet` are unchanged.
+  docs/sql-reference.md, docs/how-to.md, docs/user-guide.md and
+  docs/limitations.md. `test/parquet_bind_by_name.sh` and
+  `test_parquet_bind_by_name.py`. The positional pins in `parquet_import`,
+  `native_read_parquet`, `native_parquet_schema`, `objstore_listing` and
+  `parquet_nested_import` now read with `match_by 'position'`, or, for the
+  swapped-columns pin of #2196, assert the columns come back under their own
+  names.
 - `test/parquet_import.sh` and `test_parquet_import.py` read the how-to's two
   `read_parquet` examples back by column name and compare every row with the
   rows exported (#2196). The checks ran each example but read nothing back.
@@ -789,6 +897,53 @@ true until the next version shipped.
 
 ### Fixed
 
+- A publication can no longer take a pgcolumnar table in silently (#2106).
+  Logical decoding emits no change for a pgcolumnar table, so a subscriber got
+  the initial table sync and then missed every INSERT, UPDATE and DELETE, with
+  no error on either side. Naming one in `CREATE PUBLICATION ... FOR TABLE`,
+  `ALTER PUBLICATION ... ADD TABLE` or `SET TABLE` is now refused with SQLSTATE
+  0A000 (`cannot add relation "t" to publication`), including through a named
+  partitioned table or an inheritance parent named without `ONLY`. The detail
+  names the pgcolumnar table, and the hint names physical replication and the
+  row-trigger capture recipe. `FOR ALL TABLES` and `FOR TABLES IN SCHEMA` stay
+  accepted, with a WARNING that names the pgcolumnar tables the statement
+  brought in, and `FOR ALL TABLES` also warns that it covers the pgcolumnar
+  catalog tables. A table created after such a publication, and a published
+  table converted with `SET ACCESS METHOD`, still join with no notice;
+  docs/limitations.md says so. `pg_upgrade` skips the check, so a cluster
+  whose publication already holds a pgcolumnar table still upgrades.
+  `test/publication_guard.sh` and `test_publication_guard.py`, and an arm in
+  `test/pg_upgrade.sh` and `test_pg_upgrade.py`.
+- `import_parquet`, `read_parquet` and the Parquet foreign table read back an
+  unconstrained `numeric`, a `numeric(p,s)` with `p` above 38, `json` and
+  `jsonb` from the file `export_parquet` wrote (#2114). The exporter writes
+  these columns as UTF8 strings, and the reader refused a string for those
+  types with SQLSTATE 42804, so a Parquet round trip of a table with a plain
+  `numeric` failed at the import. The reader now parses a string (a
+  BYTE_ARRAY that is not a DECIMAL) with the target type's input function,
+  as a cast from `text` does, and applies a declared typmod afterwards as it
+  does for every other value. `numeric` comes back exactly, `NaN`, `Infinity`,
+  `-Infinity` and any scale included. `json` keeps its text, whitespace and
+  duplicate keys included, and `jsonb` comes back equal. The same holds for an
+  array element or a composite field. A string that is not a value of the type
+  raises the type's own error (22P02), and one too wide for a declared
+  `numeric(p,s)` raises 22003. Files from other writers with numbers as
+  strings, or JSON as a string tagged JSON, import the same way. The writer is
+  unchanged. docs/limitations.md and docs/sql-reference.md.
+  `test/parquet_text_types.sh` and `test_parquet_text_types.py`.
+- `pgcolumnar.parallel_copy(..., dedup => true)` loads a file again after the
+  table is truncated (#2318). The table's load fingerprints in
+  `pgcolumnar.load_fingerprint` survived `TRUNCATE` and `DROP TABLE`, so a dedup
+  load of the same file into the truncated table loaded 0 rows and reported
+  success, and the rows for a dropped table's oid stayed for any later table that
+  reused it. `TRUNCATE` (including a second one in the same transaction, and a
+  partition reached through its parent) and `DROP TABLE` now delete them, as
+  catalog deletes, so a `TRUNCATE` or `DROP` that rolls back keeps them. A
+  partition's `TRUNCATE` or `DROP` also deletes its partition ancestors'
+  fingerprints, since it removed some of the rows they claim, and not its
+  siblings'. Rewrites that keep the rows keep them: `pgcolumnar.vacuum`,
+  `vacuum_sorted`, `cluster`, `compact_rewrite` and `ALTER TABLE ... TYPE`.
+  `test/parallel_copy_dedup.sh` and `test_parallel_copy_dedup.py`.
 - An open cursor over a vectorized aggregate holds its table in use, as one
   over a Seq Scan does (#2317). The aggregate nodes closed their table in their
   Begin callback, so `CheckTableNotInUse` did not count the cursor: TRUNCATE,
@@ -848,6 +1003,20 @@ true until the next version shipped.
   table's next row number forward so the #2073 tests can start near the end.
   docs/limitations.md. `test/row_number_giveback.sh` and
   `test_row_number_giveback.py`; the #2073 arms of `native_writer` use the hook.
+- Lazy `VACUUM` no longer grows a columnar table's visibility map with its highest
+  row number (#2313). The fork holds two bits per synthetic block (row number /
+  291), so it reached the highest block an all-visible row group covers. Row
+  numbers are not dense: 1300 rows past gaps left by short transactions (before
+  #2180) gave a 529 MB fork after one `VACUUM`, and rolled-back writes still
+  leave such gaps. `VACUUM` now sets bits only
+  below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) pages of the fork, and
+  truncates a longer fork to that bound, WAL-logged as `RelationTruncate` logs a
+  VM truncation, under an AccessExclusiveLock it takes only if it is free.
+  `VACUUM (TRUNCATE false)` and the `vacuum_truncate` storage parameter skip the
+  truncation. That fork is 8 kB after the next `VACUUM`. An index-only scan
+  fetches the rows past the bound: 100,000 such rows took 152 ms against 9.5 ms
+  with their bits set. A dense table keeps every bit.
+  `test/vacuum_vm_size.sh` and `test_vacuum_vm_size.py`.
 - Every SQL example in docs/how-to.md, docs/user-guide.md and
   docs/sql-reference.md now runs as written on a fresh database, or says what
   it needs (#2093). A new suite, `test/docs_sql_blocks.sh`, and its twin

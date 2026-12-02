@@ -40,13 +40,20 @@
 #include "access/relation.h"
 #include "access/table.h"
 #include "access/visibilitymap.h"
+#include "access/xlog.h"
 #include "access/xloginsert.h"
+#include "access/xlogrecord.h"
+#include "catalog/storage.h"
+#include "catalog/storage_xlog.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "storage/bufmgr.h"
 #include "storage/bufpage.h"
 #include "storage/latch.h"
+#include "storage/lmgr.h"
+#include "storage/proc.h"
 #include "storage/procarray.h"
+#include "storage/smgr.h"
 #include "utils/rel.h"
 #include "utils/wait_event.h"
 
@@ -69,6 +76,13 @@ PG_FUNCTION_INFO_V1(pgcolumnar_vm_is_visible);
 	(((x) % COLUMNAR_VM_BLOCKS_PER_PAGE) / COLUMNAR_VM_BLOCKS_PER_BYTE)
 #define COLUMNAR_VM_TO_OFFSET(x) \
 	(((x) % COLUMNAR_VM_BLOCKS_PER_BYTE) * COLUMNAR_VM_BITS_PER_BLOCK)
+
+/*
+ * The bound on the visibility map (#2313): lazy VACUUM sets no bit at or above
+ * COLUMNAR_VM_GAP_RATIO times the table's dense block count, rounded up to a
+ * whole VM page, and never less than one page. See PgColumnarVMPageLimit.
+ */
+#define COLUMNAR_VM_GAP_RATIO		64
 
 /*
  * PgColumnarVMSetVisible
@@ -237,12 +251,15 @@ rowrange_cmp(const void *a, const void *b)
 /*
  * vm_all_visible_groups
  *		The row groups PgColumnarComputeAllVisibleGroups finds all-visible, as
- *		an array sorted by first row number. Sets *ngroups.
+ *		an array sorted by first row number. Sets *ngroups, and *totalRows to
+ *		the rows of every row group, all-visible or not.
  */
 static PgColumnarRowRange *
-vm_all_visible_groups(uint64 storageId, TransactionId oldestXmin, int *ngroups)
+vm_all_visible_groups(uint64 storageId, TransactionId oldestXmin, int *ngroups,
+					  uint64 *totalRows)
 {
-	List	   *groups = PgColumnarComputeAllVisibleGroups(storageId, oldestXmin);
+	List	   *groups = PgColumnarComputeAllVisibleGroupsEx(storageId, oldestXmin,
+															 totalRows);
 	int			n = list_length(groups);
 	PgColumnarRowRange *arr;
 	ListCell   *lc;
@@ -304,6 +321,128 @@ vm_take_group(uint64 storageId, const PgColumnarRowRange *g, bool *held)
 	if (!*held)
 		return false;
 	return !PgColumnarGroupHasDeleteDirty(storageId, g->groupNumber);
+}
+
+/*
+ * PgColumnarVMPageLimit
+ *		How many VM pages lazy VACUUM may use for a table of `rows` rows
+ *		(#2313): max(1, ceil(COLUMNAR_VM_GAP_RATIO * (ceil(rows / K) + 1) /
+ *		COLUMNAR_VM_BLOCKS_PER_PAGE)). VACUUM sets bits only for blocks below
+ *		that many pages' worth, and truncates a fork that is longer.
+ *
+ *		Without it the fork followed the highest row number, not the row
+ *		count: a block's bit lives on VM page block / 32672, and row numbers
+ *		are not dense. A rolled-back write uses up a whole stripe_row_limit of
+ *		them, so 1300 rows with one row group past such gaps gave a 529 MB
+ *		fork (#2313).
+ *
+ *		The bound is safe because a missing bit is: an index-only scan reads a
+ *		block past the bound (or past the fork's end) as not all-visible and
+ *		fetches the row. It is generous because a dense VM costs two bits per
+ *		K rows, so 64 times that is 0.055 bytes a row, and one page (9.5
+ *		million row numbers) is the floor. A table keeps every bit while its
+ *		row numbers stay within 64 times its rows. Past that, the rows above
+ *		the bound are fetched until pgcolumnar.vacuum renumbers the table.
+ */
+static BlockNumber
+PgColumnarVMPageLimit(uint64 rows)
+{
+	uint64		K = COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
+	uint64		blocks = COLUMNAR_VM_GAP_RATIO * ((rows + K - 1) / K + 1);
+	uint64		pages = (blocks + COLUMNAR_VM_BLOCKS_PER_PAGE - 1) /
+		COLUMNAR_VM_BLOCKS_PER_PAGE;
+	uint64		maxPages = (uint64) MaxBlockNumber / COLUMNAR_VM_BLOCKS_PER_PAGE + 1;
+
+	return (BlockNumber) Max(1, Min(pages, maxPages));
+}
+
+/*
+ * PgColumnarTruncateVMFork
+ *		Truncate the VM fork to `limitPages` pages, the bits of blocks below
+ *		`limitPages` * COLUMNAR_VM_BLOCKS_PER_PAGE, when it is longer (#2313).
+ *		This is how a fork that a VACUUM before the bound grew, or one that
+ *		pgcolumnar.vm_selftest extended, comes back to the bound.
+ *
+ *		Dropping VM pages only clears bits, which is always safe. It is done as
+ *		RelationTruncate does it for the VM fork, so a standby drops the same
+ *		pages: otherwise a writer's clear of a block past the primary's end,
+ *		a no-op there, would leave the standby's bit set. An XLOG_SMGR_TRUNCATE
+ *		with SMGR_TRUNCATE_VM only, flushed before the physical truncate,
+ *		inside DELAY_CHKPT_COMPLETE and a critical section, as
+ *		PgColumnarTruncateMainFork does for the main fork. smgr_redo's VM
+ *		branch replays it with visibilitymap_prepare_truncate. The limit is a
+ *		whole number of pages, so no page is split.
+ *
+ *		The physical truncate drops the removed pages' buffers, so no backend
+ *		may hold one: a reader pins VM pages, and a writer clears bits on them.
+ *		VACUUM holds ShareUpdateExclusiveLock, and takes AccessExclusiveLock
+ *		only if it is free, as heap's lazy_truncate_heap does. When it is not,
+ *		this VACUUM leaves the fork alone and a later one tries again.
+ */
+void
+PgColumnarTruncateVMFork(Relation rel, BlockNumber limitPages)
+{
+	BlockNumber limitBlocks = (BlockNumber) Min((uint64) limitPages * COLUMNAR_VM_BLOCKS_PER_PAGE,
+												(uint64) MaxBlockNumber);
+	SMgrRelation srel = RelationGetSmgr(rel);
+	ForkNumber	fork = VISIBILITYMAP_FORKNUM;
+	BlockNumber oldPages;
+	BlockNumber newPages;
+	bool		needs_wal;
+
+	if (!smgrexists(srel, VISIBILITYMAP_FORKNUM) ||
+		smgrnblocks(srel, VISIBILITYMAP_FORKNUM) <= limitPages)
+		return;
+
+	if (!ConditionalLockRelation(rel, AccessExclusiveLock))
+	{
+		ereport(DEBUG1,
+				(errmsg("pgcolumnar: \"%s\": visibility map not truncated, the table is in use",
+						RelationGetRelationName(rel))));
+		return;
+	}
+
+	/* the lock may have processed an invalidation: open the smgr again */
+	srel = RelationGetSmgr(rel);
+	oldPages = smgrnblocks(srel, VISIBILITYMAP_FORKNUM);
+	newPages = visibilitymap_prepare_truncate(rel, limitBlocks);
+	if (BlockNumberIsValid(newPages))
+	{
+		needs_wal = RelationNeedsWAL(rel);
+		RelationPreTruncate(rel);
+
+		if (needs_wal)
+		{
+			Assert((MyProc->delayChkptFlags & DELAY_CHKPT_COMPLETE) == 0);
+			MyProc->delayChkptFlags |= DELAY_CHKPT_COMPLETE;
+		}
+
+		START_CRIT_SECTION();
+
+		if (needs_wal)
+		{
+			xl_smgr_truncate xlrec;
+			XLogRecPtr	lsn;
+
+			xlrec.blkno = limitBlocks;
+			COLUMNAR_XLREC_SET_LOCATOR(xlrec, srel);
+			xlrec.flags = SMGR_TRUNCATE_VM;	/* the VM fork only */
+
+			XLogBeginInsert();
+			XLogRegisterData((char *) &xlrec, sizeof(xlrec));
+			lsn = XLogInsert(RM_SMGR_ID, XLOG_SMGR_TRUNCATE | XLR_SPECIAL_REL_UPDATE);
+			XLogFlush(lsn);
+		}
+
+		COLUMNAR_SMGRTRUNCATE(srel, &fork, 1, &oldPages, &newPages);
+
+		if (needs_wal)
+			MyProc->delayChkptFlags &= ~DELAY_CHKPT_COMPLETE;
+
+		END_CRIT_SECTION();
+	}
+
+	UnlockRelation(rel, AccessExclusiveLock);
 }
 
 /* give back a row group vm_take_group locked */
@@ -371,6 +510,11 @@ vm_release_group(uint64 storageId, const PgColumnarRowRange *g, bool held)
  *		back, so a test can read the VM, and try a delete, while VACUUM holds
  *		a group whose bits it has just set (#2268).
  *
+ *		Only blocks below the bound of PgColumnarVMPageLimit get a bit, so the
+ *		fork follows the table's rows rather than its highest row number
+ *		(#2313), and when `truncate` is true (VACUUM's TRUNCATE option, on by
+ *		default) a longer fork is truncated to the bound.
+ *
  *		Returns how many ROWS the blocks found all-visible under the lock
  *		cover, set now or already set, which is what the caller needs to
  *		record the result in pg_class (#507). Rows and not blocks on purpose:
@@ -381,7 +525,7 @@ vm_release_group(uint64 storageId, const PgColumnarRowRange *g, bool held)
  *		alone.
  */
 uint64
-PgColumnarVMSetVisibleForRelation(Relation rel)
+PgColumnarVMSetVisibleForRelation(Relation rel, BlockNumber *truncateTo)
 {
 	uint64		visibleRows = 0;
 	uint64		storageId = PgColumnarStorageId(rel);
@@ -390,10 +534,24 @@ PgColumnarVMSetVisibleForRelation(Relation rel)
 	PgColumnarRowRange *arr;
 	bool	   *held;
 	bool	   *clean;
+	uint64		totalRows = 0;
+	BlockNumber limitPages;
+	uint64		limit;
 	int			n;
 	int			i = 0;
 
-	arr = vm_all_visible_groups(storageId, oldestXmin, &n);
+	arr = vm_all_visible_groups(storageId, oldestXmin, &n, &totalRows);
+	limitPages = PgColumnarVMPageLimit(totalRows);
+	limit = (uint64) limitPages * COLUMNAR_VM_BLOCKS_PER_PAGE;
+	/*
+	 * The truncation itself is the caller's: it takes AccessExclusiveLock,
+	 * which at wal_level >= replica is WAL-logged for standbys and assigns
+	 * this transaction an xid. That must not happen while the backend still
+	 * carries PROC_IN_VACUUM (#2263, pgcolumnar_leave_lazy_vacuum), so the
+	 * caller truncates after leaving it.
+	 */
+	if (truncateTo != NULL)
+		*truncateTo = limitPages;
 	if (n == 0)
 		return 0;
 
@@ -430,6 +588,15 @@ PgColumnarVMSetVisibleForRelation(Relation rel)
 		 */
 		b = (BlockNumber) ((lo + K - 1) / K);
 		bend = (BlockNumber) (hi / K);
+
+		/*
+		 * No bit at or above the bound (#2313). The runs are in row order,
+		 * so once one starts there, every later one does too.
+		 */
+		if ((uint64) b >= limit)
+			break;
+		if ((uint64) bend > limit)
+			bend = (BlockNumber) limit;
 		taken = released = i;
 		for (; b < bend; b++)
 		{

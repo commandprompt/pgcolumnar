@@ -577,7 +577,8 @@ extern uint64 PgColumnarItemPointerToRowNumber(ItemPointer tid);
 extern void PgColumnarVMClearForRow(Relation rel, uint64 rowNumber);
 extern void PgColumnarVMClearForRowRange(Relation rel, uint64 firstRowNumber,
 										 uint64 rowCount);
-extern uint64 PgColumnarVMSetVisibleForRelation(Relation rel);
+extern uint64 PgColumnarVMSetVisibleForRelation(Relation rel, BlockNumber *truncateTo);
+extern void PgColumnarTruncateVMFork(Relation rel, BlockNumber limitPages);
 
 /* index maintenance for callers that insert rows without an executor (#153) */
 typedef struct PgColumnarIndexInsertState
@@ -642,6 +643,9 @@ extern bool pgcolumnar_enable_end_truncation;
 /* error unless the current user owns the relation (maintenance/DDL gate) */
 extern void PgColumnarRequireTableOwner(Relation rel);
 extern void PgColumnarRequireTableOwnerByOid(Oid relid);
+extern void PgColumnarCopyForCluster(Relation OldTable, Relation NewTable,
+									 Relation OldIndex, double *num_tuples,
+									 double *tups_vacuumed);
 extern void PgColumnarRequireNoRowSecurity(Oid relid);
 /* refuse when this transaction holds a lock its workers would wait on (#2183) */
 extern void PgColumnarRefuseOwnLockConflict(const char *funcname, Oid relid,
@@ -796,6 +800,7 @@ typedef struct PgColumnarProjectionDeclaration
 
 extern void PgColumnarRerecordProjectionsAfterRewrite(Oid relid);
 extern void PgColumnarRetargetStorageRelation(Oid relid);
+extern void PgColumnarSetStorageRelation(uint64 storageId, Oid relid);
 extern void PgColumnarInsertProjectionRow(const PgColumnarProjection *proj);
 /* The dumpable declaration behind a projection, keyed by regclass and stored as
  * column names so a dump and restore can carry it (#266). */
@@ -1006,6 +1011,10 @@ extern bool PgColumnarLoadFingerprintSeen(Oid relationOid,
 extern void PgColumnarRecordLoadFingerprint(Oid relationOid,
 											const uint8 *fingerprint,
 											int fingerprintLen, int64 rows);
+/* TRUNCATE and DROP: relid's and its partition ancestors' (#2318) */
+extern void PgColumnarForgetLoadFingerprints(Oid relid);
+/* a pgcolumnar rewrite's new storage, keeping the fingerprints: columnar_tableam.c */
+extern void PgColumnarSetNewStorageKeepingRows(Relation rel);
 
 /*
  * How many of the scan keys the reader was handed became skip predicates it can
