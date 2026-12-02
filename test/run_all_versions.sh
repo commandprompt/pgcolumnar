@@ -317,10 +317,13 @@ SUITES=(
 	rls_direct_storage
 	rls_query_paths
 	rollup
+	row_group_merge
+	row_number_giveback
 	row_triggers
 	savepoint_flush
 	scan_decode_cost
 	scan_direction
+	scan_self_visibility
 	serializable
 	server_file_privilege
 	settings_reference

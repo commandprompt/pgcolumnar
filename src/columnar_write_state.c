@@ -4340,6 +4340,22 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 									 z->columnIndex, z);
 		}
 
+	/*
+	 * This flush ends the reservation, so hand back the row numbers it did not
+	 * use (#2180). Rows take stripeFirstRowNumber + stripeRowCount in order, and
+	 * stripeRowCount only grows within a reservation, so no number at or past
+	 * that point was handed out as an item pointer. A kept flush (#1360) keeps
+	 * its reservation and may still hand out those numbers, so it gives back
+	 * nothing; a kept buffer later dropped by the subtransaction callback keeps
+	 * its gap.
+	 */
+	if (!keep && writeState->haveReservation)
+		PgColumnarGiveBackRowNumbers(rel,
+									 writeState->stripeFirstRowNumber +
+									 (uint64) writeState->stripeRowLimit,
+									 writeState->stripeFirstRowNumber +
+									 writeState->stripeRowCount);
+
 	table_close(rel, RowExclusiveLock);
 
 	MemoryContextSwitchTo(oldContext);

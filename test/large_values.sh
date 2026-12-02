@@ -174,15 +174,18 @@ check "a json value of 900000 bytes, over half the limit and under it, loads" \
 	"ok|1,900000"
 # One transaction: a refused single row, then a refused second row of a two-row
 # INSERT, each rolled back to a savepoint. The control does the same without the
-# refused rows, the first row of the two-row INSERT included, so the two tables'
-# item pointers agree only if a refused row reserves no row numbers.
+# refused single row, and its two-row INSERT fails on the second row for another
+# reason, a division by zero at run time. Both two-row INSERTs reserve row numbers
+# for their first row and then fail, so neither flushes or gives any back
+# (#2180), and the two tables' item pointers agree only if a refused row reserves
+# no row numbers.
 OVR="(NULL, repeat('a', 399996), repeat('b', 399996), repeat('c', 399997))"
 out="$(lv_sess "$LIM" "BEGIN" "INSERT INTO lv_sp VALUES ('k1', NULL, NULL, NULL)" "SAVEPOINT s" \
 	"INSERT INTO lv_sp VALUES $OVR" "ROLLBACK TO SAVEPOINT s" \
 	"INSERT INTO lv_sp VALUES ('x', NULL, NULL, NULL), $OVR" "ROLLBACK TO SAVEPOINT s" \
 	"INSERT INTO lv_sp VALUES ('k2', NULL, NULL, NULL)" "COMMIT")"
 lv_sess "$LIM" "BEGIN" "INSERT INTO lv_spc VALUES ('k1', NULL, NULL, NULL)" "SAVEPOINT s" "ROLLBACK TO SAVEPOINT s" \
-	"INSERT INTO lv_spc VALUES ('x', NULL, NULL, NULL)" "ROLLBACK TO SAVEPOINT s" \
+	"INSERT INTO lv_spc VALUES ('x', NULL, NULL, NULL), ('y', NULL, NULL, (1 / (0 * random())::int)::text)" "ROLLBACK TO SAVEPOINT s" \
 	"INSERT INTO lv_spc VALUES ('k2', NULL, NULL, NULL)" "COMMIT" >/dev/null
 check "after ROLLBACK TO SAVEPOINT past two refused rows, the transaction commits the rows around them and nothing of either statement" \
 	"$(lv_errs "$out")|$(lv_err "$out")|$(q "SELECT string_agg(k, ',' ORDER BY k) || ',' || count(a) FROM lv_sp")" \

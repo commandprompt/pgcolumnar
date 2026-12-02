@@ -517,14 +517,18 @@ returning no rows.
   foreign key queues such events. Run `SET CONSTRAINTS ALL IMMEDIATE` first,
   or run the rewrite in a transaction of its own. PostgreSQL's `CLUSTER` and
   `VACUUM FULL` refuse the same case.
-- The writer reserves row numbers one whole row group at a time. A row group that
-  it flushes with fewer than `stripe_row_limit` rows therefore leaves a gap in
-  the row-number space. The space is finite. A row number maps to an item
-  pointer, so about 1.25 trillion row numbers exist at the default 8 kB block
-  size. Every transaction that writes to the table uses up at least
-  `stripe_row_limit` of them, however few rows it writes. At the default 150000
-  that is about 8.3 million writing transactions; at the largest
-  `stripe_row_limit`, 2147483647, it is 582. When the next reservation would
+- The writer reserves row numbers one whole row group at a time. A row group
+  may hold fewer than `stripe_row_limit` rows. Its flush then gives back the
+  unused row numbers from the next block on, unless another writer has
+  reserved since (#2180). A statement that fails after it reserved, or a
+  savepoint rolled back over it, gives back nothing, and leaves a gap of a whole
+  `stripe_row_limit`. A block holds 291 row numbers at the default 8 kB block
+  size. The space is finite. A row number maps to an item pointer, so
+  about 1.25 trillion row numbers exist at the default block size. A
+  transaction that writes alone uses up at least one block, however few rows it
+  writes: room for about 4.3 billion single-row transactions. Writers whose
+  row groups overlap in time can each leave a gap of up to `stripe_row_limit`
+  row numbers. When the next reservation would
   pass the end, the write fails with SQLSTATE 54000 ("has run out of row
   numbers"). Run `pgcolumnar.vacuum` on the table to renumber its rows and free
   the space again (#2073). A table written by an older version may already hold
@@ -1003,33 +1007,6 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   little longer than that timeout. With `lock_timeout` at 0, a worker waits as
   long as the other session holds the lock, and so does the statement. A serial
   flush would not wait at all.
-
-## A transaction's own changes, read by a sequential scan
-
-A statement must not see the rows it writes, and a cursor must not see changes
-that later commands of the same transaction make. Index scans, index-only scans
-and the fetches that `UPDATE` and `DELETE` make by row follow this rule, as heap
-does (#2247). Sequential scans do not yet follow it in four cases. Each gives
-wrong results, and no error:
-
-- A cursor that reads the table with a sequential scan returns rows that a
-  later `INSERT`, `UPDATE` or `DELETE` in the same transaction wrote. This holds
-  with the custom scan on and off.
-- The outer query of a `WITH` clause that holds a `DELETE` or an `UPDATE` sees
-  the changes that the `WITH` clause made.
-- A sequential scan on the inner side of a nested loop starts again for each
-  outer row. When the statement fills a stripe and writes it out part-way, the
-  next restart sees that stripe. The row just after the stripe boundary can then
-  match both the old and the new version of a row.
-- A `STABLE` function runs its query under the snapshot of the statement that
-  calls it. When that statement writes the table and the function reads it
-  with a sequential scan, the function sees rows the statement has already
-  changed. The answer is the same whether the function's query runs in
-  parallel workers or not.
-
-This is tracked in #2267, part of #2064. Until it is fixed, read the table
-through an index in these statements. For the third case, a plan that reads the
-inner side once also avoids it, such as a hash join or a `Materialize` node.
 
 ## Row locking
 
