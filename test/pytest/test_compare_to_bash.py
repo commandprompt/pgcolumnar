@@ -412,6 +412,7 @@ COMPLETE = ["advisory_lock_class",
             "unique_conc",
             "unlogged",
             "update_conc",
+            "vacuum_full",
             "vacuum_lock_privilege",
             "vacuum_retire_snapshot",
             "validity_elision",
@@ -583,7 +584,7 @@ def test_the_loop_reader_invents_nothing_in_this_corpus(expect):
     expect.text(", ".join(files),
                 "build_refusal, differential, native_groupagg_batch, "
                 "native_index_projection, native_parquet_pushdown, "
-                "native_reclaim, native_repack, "
+                "native_reclaim, "
                 "native_saop_pushdown, native_vacuum_race, native_vecskip, sorted_pathkeys, "
                 "sorted_projection",
                 "and it is these files, so another appearing is a diff a reviewer "
