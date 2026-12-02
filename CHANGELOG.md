@@ -708,6 +708,27 @@ true until the next version shipped.
 
 ### Fixed
 
+- A sequential scan no longer sees rows or delete marks written by its own or a
+  later command of the same transaction (#2267, #2247 part B). A cursor declared
+  before an `INSERT`, `UPDATE` or `DELETE` and fetched after it returned the
+  rows as they were after the change: 2900 rows where heap returns 3000 after
+  deleting 100. A `STABLE` function whose query read the table inside an
+  `UPDATE` saw the `UPDATE`'s own delete marks. The table AM scan, the custom
+  scan and the vector aggregate now hide them as the fetch paths already did,
+  using #2247's registry of writer command ids; a group the registry affects is
+  read rather than answered from its row count and zone maps. #2064's writable
+  CTE, whose outer query read the table in a scalar subquery, saw the CTE's
+  DELETE (750 rows of 1000) and now answers as heap does. So does a STABLE
+  function's query through a projection scan inside a write of more than one
+  stripe, whose flushed groups the projection's base liveness cache now hides.
+  A group a later command wrote whole is skipped unread: before that, a writing
+  statement whose function scans the table read every small group it had
+  flushed on every call, and an UPDATE of 4000 rows calling such a function took
+  101 s; it takes 29 s (main took 52 s, giving 4000 different answers). The outer
+  query reading the table in its FROM clause, and a nested loop rescanning a
+  table the same statement writes, already answered as heap does. The limitation is
+  removed from docs/limitations.md. `test/scan_self_visibility.sh` and
+  `test_scan_self_visibility.py`.
 - A transaction that writes a few rows to a pgcolumnar table no longer uses up a
   whole `stripe_row_limit` of row numbers (#2180). At its flush the writer gives
   back the unused row numbers from the next block of 291 on, unless another

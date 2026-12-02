@@ -35,6 +35,7 @@
  *-------------------------------------------------------------------------
  */
 #include "columnar.h"
+#include "columnar_cid_registry.h"
 
 #include "columnar_customscan.h"
 #include "columnar_metadata.h"
@@ -4250,6 +4251,19 @@ pgcolumnar_fill_native_metadata_agg(PgColumnarAggScanState *state, int *ndirty)
 		uint8	  **sketches = NULL;
 		uint64		deleted = 0;
 		int			a;
+
+		/*
+		 * A group this transaction flushed rows or marks into under a command
+		 * the scan's snapshot cannot see (a cursor declared before the write):
+		 * its row count and zone maps describe rows the snapshot does not see.
+		 * The scan reads it, and the reader hides those rows (#2267).
+		 */
+		if (PgColumnarCidGroupAffected(storageId, rg->firstRowNumber,
+									   rg->rowCount, estate->es_snapshot))
+		{
+			dirty[(*ndirty)++] = rg->groupNumber;
+			continue;
+		}
 
 		if (anyDeletes)
 			deleted = PgColumnarGroupDeletedCount(storageId, rg, snap);
