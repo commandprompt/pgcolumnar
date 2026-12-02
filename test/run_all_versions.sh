@@ -280,6 +280,7 @@ SUITES=(
 	parquet_nested
 	parquet_nested_import
 	parquet_skip_cross_type
+	parquet_skip_index
 	parquet_timestamp_zone
 	partition_lifecycle
 	partition_rows

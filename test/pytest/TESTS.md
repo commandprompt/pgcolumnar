@@ -429,6 +429,7 @@ behaviour, the source of that number is named.
 - [381. test_set_tablespace.py: SET TABLESPACE moves a columnar table](#381-test_set_tablespacepy-set-tablespace-moves-a-columnar-table)
 - [382. test_bitmap_scan.py: bitmap heap scans on a columnar table](#382-test_bitmap_scanpy-bitmap-heap-scans-on-a-columnar-table)
 - [383. test_create_with_options.py: storage options in CREATE TABLE ... WITH and ALTER TABLE ... SET, and a partitioned parent's defaults](#383-test_create_with_optionspy-storage-options-in-create-table--with-and-alter-table--set-and-a-partitioned-parents-defaults)
+- [384. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index](#384-test_parquet_skip_indexpy-the-parquet-foreign-table-skips-by-text-statistics-bloom-filters-and-the-page-index)
 
 ## 1. How to read a test in here
 
@@ -16561,3 +16562,34 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, 
 | `test_every_door_refuses_a_bad_value_as_set_options_does[<option>]` | per option: one bad value is refused by `CREATE TABLE ... WITH`, `ALTER TABLE ... SET` and `set_options` with the same SQLSTATE (22023, but P0001 for `sort_by`, as native_sort_by pins, and 42703 for `sketch_columns`) |
 | `test_the_server_major_is_known` | premise: the server major reads as a number, so the PG 17 floor can be applied |
 | `test_a_pgcolumnar_parents_defaults[<key>]` | PG 17 on: a pgcolumnar parent created `WITH (...)` records the defaults; `PARTITION OF` copies them, and 5000 rows then make 5 uncompressed row groups; a partition's own WITH wins; `ATTACH PARTITION` fills only what the table left unset; every partition `partition_create_ahead` makes gets them; a heap partition gets none; set_options, `ALTER TABLE ... SET`/`RESET` and reset_options work on the parent and do not reach existing partitions; a rename on the parent follows into its `ttl_column`, a drop clears the retention; a sub-partitioned parent gets them and passes them on; DROP removes every row of the tree |
+
+## 384. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index
+
+The twin of `test/parquet_skip_index.sh`, with the same 98 check names (#2120). The reader skipped row groups only by the min/max of INT32, INT64, FLOAT and DOUBLE columns and read no bloom filter and no page index, so `s = 'k05000'` decoded all 10 row groups of a file whose filters each excluded the key, and `id = 5` decoded all 50,000 rows of its row group. Now text, varchar and bytea skip by min_value/max_value as bytes (equality under a deterministic collation, ordering only under C or text_pattern_ops; never by the deprecated min/max, a bound flagged inexact, or without column_orders), IN lists and IS [NOT] NULL skip, an equality or IN skips a row group whose split-block bloom filter holds none of its values, and a column index with an offset index skips pages in every decoded flat column. The fixtures come from `test/craft_parquet_skip_index.py` (pyarrow writes the page index; the crafter adds bloom filters to the specification); DuckDB's `parquet_bloom_probe` cross-checks the crafted filters and DuckDB writes a file with its own.
+
+Every answer is compared, by md5, with a heap copy made by a full scan. The effectiveness arms read EXPLAIN (ANALYZE)'s counters: Row Groups Skipped, Row Groups Skipped by Bloom Filter, Pages Skipped and Rows Removed by Filter. No timing.
+
+Removal proof, the same failing checks in both harnesses. On main's source, 22 checks on PG 17 and 18: every counter arm. Each mutant a `make clean` build on PG 18: the xxHash64 seeded with 1, 13 (every present-key bloom answer goes empty); the page-index exclusion inverted, 32; the collation ignored, 4 (the und-x-icu and case-insensitive answers); is_max_value_exact ignored, 1; the deprecated min/max used for a byte array, 2; the page walk trusting the offset index (neither first row nor row count checked), 2; IS NULL by a nonzero null count, 5; the bloom block taken from the hash's low bits, 13. Removing only the first-row check is caught by the row-count check, so it reddens nothing.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_psi_premise_bloom_file` | premise: 10 row groups, a bloom filter on each of their 6 columns |
+| `test_psi_premise_crafter_probe` | premise: the crafter's own probe finds k05000 in no filter and k05001 in one |
+| `test_psi_premise_unsorted_minmax` | premise: the unsorted file's min/max span k05000 in every row group |
+| `test_psi_premise_page_index_present` | premise: pyarrow reports both indexes on every chunk |
+| `test_psi_premise_page_index_shape` | premise: 2 row groups, more than one page per chunk |
+| `test_psi_premise_heaps` | premise: the heap copies hold every row |
+| `test_psi_premise_collations` | premise: und-x-icu and the nondeterministic ci exist |
+| `test_psi_duckdb_reads_the_crafted_filters_absent` | DuckDB's probe excludes k05000 from all 10 crafted filters |
+| `test_psi_duckdb_reads_the_crafted_filters_present` | DuckDB's probe keeps exactly one row group for k05001 |
+| `test_psi_duckdb_written_filters_skip` | a DuckDB-written file: an absent key is skipped in every row group by bloom filter |
+| `test_psi_duckdb_written_filters_rows` | a DuckDB-written file: a present key returns the full scan's rows |
+| `test_psi_counts` | parametrized over 18: row groups skipped by bloom filter, text statistics, collation, IS NULL, and the fallback that skips no page |
+| `test_psi_pages_skipped` | parametrized over 5: the page index skips pages for int, text, IS NULL, version 2 pages and a list file without the list column |
+| `test_psi_list_column_no_selection` | a list column in the projection makes no page selection |
+| `test_psi_page_index_removes_fewer_rows` | id = 5 removes fewer than 5000 rows by filter |
+| `test_psi_rows` | parametrized over 44: every predicate shape returns the full scan's rows |
+| `test_psi_malformed` | parametrized over 17 malformed offset indexes, column indexes and bloom filters: the full scan's rows |
+| `test_psi_no_crash` | no `terminated by signal` in the server log during the module |

@@ -1799,14 +1799,32 @@ Row-group skipping is narrower than the general statement that a group is skippe
 when its statistics exclude the predicate. A scan that skips nothing still returns
 correct rows; these are the conditions under which it can skip at all:
 
-- The clause must be `column op constant` with a btree comparison operator.
-  A parameterized qual, such as one inside a PL/pgSQL function or a generic plan
-  from `PREPARE`, does not drive skipping. This is deliberate: the skip set is
-  computed once when the scan starts and reused across rescans.
-- The column must be stored as a Parquet INT32, INT64, FLOAT, or DOUBLE. Text,
-  bytea, uuid, and boolean columns are filtered but never skipped, whatever their
-  statistics. A `numeric` column follows its storage: one written as an INT32 or
+- The clause must be `column op constant` with a btree comparison operator,
+  `column IN (constants)`, or `column IS [NOT] NULL`. A parameterized qual, such
+  as one inside a PL/pgSQL function or a generic plan from `PREPARE`, does not
+  drive skipping. This is deliberate: the skip set is computed once when the
+  scan starts and reused across rescans.
+- The column must be a top-level column that is not a list, a map or a
+  composite.
+- To skip by its minimum and maximum, a column must be stored as a Parquet
+  INT32, INT64, FLOAT, or DOUBLE. A byte array read as `text`, `varchar` or
+  `bytea` skips too. uuid and boolean columns are filtered but never skipped by their
+  bounds. A `numeric` column follows its storage: one written as an INT32 or
   INT64 DECIMAL does skip, one written as a byte-array DECIMAL does not.
+- A byte array's bounds are compared as bytes, which is the order Parquet
+  defines for them. So `text` equality skips only under a deterministic
+  collation. `<`, `<=`, `>` and `>=` skip only under the `C` (or `POSIX`)
+  collation, or with the `text_pattern_ops` operators such as `~<~`. Under any
+  other collation 'a' sorts before 'B' while the bytes put 'B' first, so the
+  bounds would not bound the rows. A `varchar(n)` column does not skip.
+- A byte array's bounds are used only under three conditions. The file names
+  the column's order (`column_orders`). The bounds are the current `min_value`
+  and `max_value` fields. The writer did not flag them inexact. Old writers compared the
+  deprecated `min` and `max` as signed bytes, and a truncated maximum is below the
+  values it was cut from.
+- `IS NULL` skips a row group whose null count is 0, and any row group of a
+  `REQUIRED` column. `IS NOT NULL` and every comparison skip a row group that
+  holds only NULLs.
 - The constant may be of another type in the operator's family. So
   `bigint_col > 5` skips, though `5` is an `int4`. So do `real_col < 0.4` and
   `ts >= DATE '2026-01-01'` on a `timestamp` column. A comparison that casts the
@@ -1834,16 +1852,67 @@ correct rows; these are the conditions under which it can skip at all:
 The `Row Groups Skipped` counter in `EXPLAIN ANALYZE` reports what was actually
 skipped.
 
+#### Bloom filters
+
+A file can carry a split-block bloom filter for each column chunk. For an
+equality or `IN` clause, the reader reads the filter of each row group that the
+bounds did not exclude. It skips the row group when the filter holds none of the
+clause's values. `EXPLAIN ANALYZE` then prints `Row Groups Skipped by Bloom
+Filter`, the part of `Row Groups Skipped` that only a filter excluded. It is
+printed only when a filter was read.
+
+- The filter is used for `text`, `varchar` and `bytea`, under the collation rules
+  above for equality. It is used for `integer` and `bigint` stored as INT32 or
+  INT64, and for `date`. It is used for `timestamp` and `timestamp with time
+  zone` stored in micro or milliseconds of the same kind. A floating-point column never uses it: -0 and +0
+  are equal and hash apart. An unsigned column, a DECIMAL and a column with a type
+  modifier that can change a value do not use it either.
+- An `integer` column compared with a `bigint` constant beyond its range does not
+  read the filter.
+- A filter is not read when it lies outside the file's body or is larger than
+  16 MB. Nor is one that is not a whole number of 32-byte blocks, or that names
+  another algorithm, hash or compression than the specification's. The row group is then read as if it had no
+  filter.
+
+pyarrow 23 does not write bloom filters. DuckDB writes them for columns it
+dictionary-encodes.
+
+#### The page index
+
+A file can carry a column index (each page's bounds and null count) and an offset
+index (where each page starts and its first row). pyarrow writes both with
+`write_page_index=True`. When a clause's column has both, the reader drops each
+page whose bounds exclude the clause, under the same rules as a row group. It
+then decodes, in every column the query reads, only the pages that hold a row no
+clause excluded. Rows of a skipped page are never returned, and the scan still
+rechecks every clause on the rows it does return. `EXPLAIN ANALYZE` prints
+`Pages Skipped`, the data pages not decoded over every decoded column, when a
+page index was read.
+
+- Pages are skipped only when every column the query reads is a top-level scalar
+  column. A list, map or composite column in the query turns it off for the scan.
+- Each page is checked against the offset index as it is reached: where it
+  starts, the row it starts at, and its row count. At the first disagreement the
+  row group is decoded again from its start with no page skipped. An offset
+  index is not read when its pages do not start at row 0, do not ascend, or lie
+  outside the column chunk. A column index is not read when its lists do not
+  have one entry per page.
+- A skipped page's bytes are not decompressed or decoded. A remote file still
+  reads its column chunks in one request each, so the page index saves work on
+  the server and not requests.
+
 From 1.0-alpha3, `pgcolumnar.export_parquet` writes per-row-group statistics, so
 a file pgColumnar wrote can be skipped. Two limits apply to what those files
 carry:
 
-- Bounds are written for the columns stored as INT32, INT64, FLOAT or DOUBLE.
-  That is the set the reader can skip on: `smallint`, `integer`, `bigint`,
-  `real`, `double precision`, `date`, `time`, `timestamp` and
-  `timestamp with time zone`. A `text`, `bytea`, `uuid`, `boolean` or
-  byte-array `numeric` column carries a null count and no bounds. A predicate on
-  one of those filters, but it never skips.
+- Bounds are written for the columns stored as INT32, INT64, FLOAT or DOUBLE:
+  `smallint`, `integer`, `bigint`, `real`, `double precision`, `date`, `time`,
+  `timestamp` and `timestamp with time zone`. A `text`, `bytea`, `uuid`,
+  `boolean` or byte-array `numeric` column carries a null count and no bounds. A
+  comparison on one of those filters, but it never skips by bounds. The reader
+  can skip on the bounds of a `text` or `bytea` column that another writer
+  wrote. `IS NULL` can skip by the null count.
+- The export writes no bloom filter and no page index.
 - A file exported by 1.0-alpha2 or earlier carries no statistics. Nothing
   rewrites it in place. Export it again to make it skippable.
 
