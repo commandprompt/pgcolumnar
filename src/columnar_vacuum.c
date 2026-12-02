@@ -2399,7 +2399,7 @@ pgcolumnar_compact_relation(Relation rel, int nsortkeys, AttrNumber *sortAtts)
 	 * storage is discarded at commit. Then forget the cached write state (it
 	 * still points at the old storage id) and remove the old metadata rows.
 	 */
-	RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence);
+	PgColumnarSetNewStorageKeepingRows(rel);
 	PgColumnarForgetWriteStateForRelation(relid);
 	PgColumnarDeleteMetadata(oldStorageId);
 
@@ -2620,7 +2620,7 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 	tuplesort_performsort(tsort);
 
 	/* swap to fresh storage and drop old metadata (as in compact_relation) */
-	RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence);
+	PgColumnarSetNewStorageKeepingRows(rel);
 	PgColumnarForgetWriteStateForRelation(relid);
 	PgColumnarDeleteMetadata(oldStorageId);
 	/* an older snapshot is refused, not shown an empty table (#2298) */

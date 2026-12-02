@@ -12763,7 +12763,7 @@ Every test makes one check under the shell's name, on a private database built o
 
 ## 296. test_parallel_copy_dedup.py: pgcolumnar.parallel_copy can refuse a load it has already done
 
-The pytest twin of `test/parallel_copy_dedup.sh` (ported for #1341), every check by the shell's name. With `dedup => true`, `pgcolumnar.parallel_copy` refuses a second load of a file whose bytes it already loaded into the same table (#403 item 7): it stores nothing, returns 0 and says so in a NOTICE. Without dedup the same load doubles the table; a file changed only in its last row, past the coordinator's first 256 KiB read, loads; the record is per table; and the table's records are exactly the server's `sha256()` of the two files it loaded. On a private database, with the files in `server_dir`.
+The pytest twin of `test/parallel_copy_dedup.sh` (ported for #1341), every check by the shell's name. With `dedup => true`, `pgcolumnar.parallel_copy` refuses a second load of a file whose bytes it already loaded into the same table (#403 item 7): it stores nothing, returns 0 and says so in a NOTICE. Without dedup the same load doubles the table; a file changed only in its last row, past the coordinator's first 256 KiB read, loads; the record is per table; and the table's records are exactly the server's `sha256()` of the two files it loaded. On a private database, with the files in `server_dir`. The #2318 arms, on a second private database: TRUNCATE and DROP delete a table's load fingerprints, so a dedup load after TRUNCATE loads the file again, and a TRUNCATE or DROP that rolls back keeps them. The non-transactional TRUNCATE path (a second TRUNCATE in one transaction) deletes them too. `pgcolumnar.vacuum`, `pgcolumnar.cluster`, `compact_rewrite` and an ALTER COLUMN TYPE rewrite keep them, so a dedup reload stores nothing. On a partitioned table, TRUNCATE of a partition deletes its own and its parent's fingerprints and keeps its sibling's, and TRUNCATE or DROP of the partitioned table deletes the fingerprints of loads into it, also when every partition was detached first.
 
 ### Every test
 
@@ -12786,6 +12786,39 @@ The pytest twin of `test/parallel_copy_dedup.sh` (ported for #1341), every check
 | `test_pcdedup_the_skipped_load_left_no_record` | the skipped load left exactly one record for that table and file |
 | `test_pcdedup_the_records_hold_each_files_sha256` | the records hold the SHA-256 of each loaded file's bytes |
 | `test_pcdedup_no_prepared_transaction_leaked` | no prepared transaction leaked through any of it |
+| `test_fp2318_premise_first_load` | premise: the first dedup load stored its rows and one fingerprint |
+| `test_fp2318_truncate_deletes_fingerprints` | TRUNCATE deletes the table's load fingerprints (#2318) |
+| `test_fp2318_reload_after_truncate_loads` | a dedup load after TRUNCATE loads the file again (#2318) |
+| `test_fp2318_reload_after_truncate_reports_rows` | and reports its rows, not 0 |
+| `test_fp2318_rolled_back_truncate_keeps` | a TRUNCATE that rolls back keeps the fingerprint (#2318) |
+| `test_fp2318_rolled_back_truncate_reload_stores_nothing` | so a dedup reload after it stores nothing, since the rows are still there |
+| `test_fp2318_rolled_back_truncate_reload_reports_0` | and that reload reports 0 |
+| `test_fp2318_nontransactional_truncate` | a second TRUNCATE in one transaction deletes a fingerprint recorded after the first (#2318) |
+| `test_fp2318_premise_drop` | premise: the table to drop has a fingerprint |
+| `test_fp2318_rolled_back_drop_keeps` | a DROP that rolls back keeps it (#2318) |
+| `test_fp2318_drop_deletes` | DROP TABLE deletes the dropped table's load fingerprints (#2318) |
+| `test_fp2318_premise_vacuum_moved` | premise: pgcolumnar.vacuum gave the table new storage |
+| `test_fp2318_vacuum_keeps` | after pgcolumnar.vacuum the fingerprint stays and a dedup reload stores nothing (#2318) |
+| `test_fp2318_premise_cluster_moved` | premise: pgcolumnar.cluster gave the table new storage |
+| `test_fp2318_cluster_keeps` | after pgcolumnar.cluster the fingerprint stays and a dedup reload stores nothing (#2318) |
+| `test_fp2318_premise_compact_rewrite` | premise: compact_rewrite rewrote at least one row group |
+| `test_fp2318_compact_rewrite_keeps` | after compact_rewrite the fingerprint stays and a dedup reload stores nothing (#2318) |
+| `test_fp2318_premise_alter_type_moved` | premise: ALTER COLUMN TYPE rewrote the table into new storage |
+| `test_fp2318_alter_type_keeps` | after an ALTER COLUMN TYPE rewrite the fingerprint stays and a dedup reload stores nothing (#2318) |
+| `test_fp2318_premise_partitions` | premise: each partition has a fingerprint and its half of the rows |
+| `test_fp2318_partition_truncate_deletes_its_own` | TRUNCATE of one partition deletes that partition's fingerprints (#2318) |
+| `test_fp2318_partition_truncate_keeps_sibling` | and keeps its sibling's |
+| `test_fp2318_partition_reload_loads` | a dedup reload into the truncated partition loads its rows again |
+| `test_fp2318_sibling_reload_stores_nothing` | and one into its sibling still stores nothing |
+| `test_fp2318_premise_parent_load` | premise: a load into the partitioned table recorded a fingerprint on it |
+| `test_fp2318_parent_truncate_deletes` | TRUNCATE of a partitioned table deletes the fingerprints of loads into it (#2318) |
+| `test_fp2318_parent_reload_loads` | and a dedup reload into it loads every row again |
+| `test_fp2318_partition_truncate_deletes_parents` | TRUNCATE of one partition also deletes its parent's fingerprints, whose rows it removed |
+| `test_fp2318_premise_parent_drop` | premise: the partitioned table to drop has a fingerprint |
+| `test_fp2318_parent_drop_deletes` | DROP of a partitioned table deletes its load fingerprints (#2318) |
+| `test_fp2318_premise_detached_parent` | premise: a partitioned table with every partition detached keeps the fingerprint of a load into it |
+| `test_fp2318_detached_parent_drop_deletes` | DROP of a partitioned table with no partitions deletes its load fingerprints (#2318) |
+| `test_fp2318_no_prepared_transaction_leaked` | no prepared transaction leaked through the #2318 arms |
 
 ## 297. test_parallel_copy.py: parallel_copy splits a file on record boundaries and loads it atomically
 
