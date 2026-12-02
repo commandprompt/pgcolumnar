@@ -3087,4 +3087,11 @@ guard_tests 931
 # crash count; and 2 in test_arrow_import.py, whose two refusal arms now assert the values import, each in a test of
 # its own so one red cannot hide the other. By collection over the cluster files (the complement of NO_CLUSTER, as
 # ci.yml derives it).
-cluster_tests 7765
+# cluster_tests 7765 -> 7803 for #2119's 36 tests in the new test_arrow_import_layouts.py, one per check: eight
+# premises (the fixtures, each 32-bit baseline against pyarrow's md5, list_view and large_list_view still refused),
+# large_string, large_binary, string_view, binary_view, large_list and run-end encoded files each against its 32-bit
+# baseline in the stream and file formats, a struct of run-end encoded fields, the issue's two examples, the fifteen
+# malformed files and the crash count; and 2 in test_arrow_import.py, whose large string and large binary arms now
+# assert the values import, each in a test of its own so one red cannot hide the other. By collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7803
