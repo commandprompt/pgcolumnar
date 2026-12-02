@@ -3102,4 +3102,9 @@ guard_tests 931
 # import_parquet and the foreign table, four DuckDB v2 tests, a hand-built control page, eleven malformed pages,
 # the 0A000 refusal and two survival checks) and two in test_fuzz_parquet.py (the encoding seeds read, and the
 # payload sweep ran), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7865
+# cluster_tests 7865 -> 7927 for #2116's 62 tests in the new test_parquet_export_codecs.py: each codec's export reads back
+# equal to the source through read_parquet, import_parquet and pyarrow and names its codec in every chunk;
+# zstd and level sizes, dictionary encoding on and off, parallel_export_parquet with the same options, and
+# 22023/22004 refusals, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+cluster_tests 7927

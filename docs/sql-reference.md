@@ -752,7 +752,7 @@ value. A `timestamp` after 294247-01-10 04:00:54.775807 also raises 22008
 those of an unconstrained `numeric`, which is written as text. See
 [Import and export type coverage](limitations.md#import-and-export-type-coverage).
 
-### pgcolumnar.export_parquet(rel regclass, path text) returns bigint
+### pgcolumnar.export_parquet(rel regclass, path text, server name DEFAULT '', compression text DEFAULT 'snappy', compression_level integer DEFAULT NULL, dictionary boolean DEFAULT true) returns bigint
 
 Writes the live rows of `rel` to a Parquet file at `path`. Returns the number of
 rows written. `path` can be a local file or an `s3://`, `gs://`, `http://` or
@@ -774,10 +774,37 @@ those of an unconstrained `numeric`, which is written as text and reads back
 into `numeric` (#2114). See
 [Parquet types](limitations.md#import-and-export-type-coverage).
 
-### pgcolumnar.export_parquet(rel regclass, path text, server name) returns bigint
+#### Compression and dictionary encoding
 
-Writes the file as the two-argument form does, but a remote `path` is written
-with the settings of `server`. These are the settings that a foreign table of
+`compression` names the codec of every column chunk (#2116):
+
+| `compression` | Codec in the file | `compression_level` |
+|---|---|---|
+| `snappy` (the default) | SNAPPY | none |
+| `zstd` | ZSTD | 1 to 22, default 3 |
+| `gzip` | GZIP | 1 to 9, default 6 |
+| `lz4_raw` | LZ4_RAW | none |
+| `none` | UNCOMPRESSED | none |
+
+The name is read in any case. Snappy is part of every build. ZSTD, GZIP and
+LZ4_RAW need libzstd, zlib and liblz4 when the extension is built, the same
+libraries the reader needs for them. A codec that the build lacks is refused
+with `0A000`. These are refused with `22023` before anything is written:
+an unknown codec, a level out of range, and a level for a codec without levels. A null `compression` or `dictionary` is refused with `22004`.
+
+With `dictionary` true, the default, a column chunk is dictionary-encoded when
+its dictionary and indices are smaller than its PLAIN values. It then gets a
+dictionary page and RLE_DICTIONARY data. A column of few distinct values gets
+one, and a column of unique values stays PLAIN. `false` writes every chunk
+PLAIN. `boolean` columns are always PLAIN.
+
+Before #2116 every chunk was uncompressed and PLAIN. Pass
+`compression => 'none', dictionary => false` for that layout.
+
+#### Writing through a server
+
+With `server`, a remote `path` is written with the settings of `server`. The
+default `''` names no server. These are the settings that a foreign table of
 `server` reads with, so a foreign table on `path` can read the file back.
 
 - The endpoint and region come from the server's `endpoint` and `region`
@@ -791,7 +818,8 @@ with the settings of `server`. These are the settings that a foreign table of
 
 The function refuses these before it writes anything:
 
-- a null `server` (`22004`);
+- a null `server` (`22004`). The default is `''` and not null for this reason,
+  and so that a third argument given by position still names a server;
 - a `server` that does not exist (`42704`);
 - a `server` whose wrapper does not have pgcolumnar's Parquet handler,
   `pgcolumnar.parquet_fdw_handler` (`42809`). A wrapper made with that
@@ -1289,10 +1317,12 @@ SELECT pgcolumnar.parallel_copy('events_load', '/data/events.txt', 4);   -- retu
 SELECT pgcolumnar.parallel_copy('events_by_day', '/data/events_sorted.txt', 4);
 ```
 
-### pgcolumnar.parallel_export_parquet(target regclass, path text, workers int DEFAULT NULL) returns bigint
+### pgcolumnar.parallel_export_parquet(target regclass, path text, workers int DEFAULT NULL, compression text DEFAULT 'snappy', compression_level integer DEFAULT NULL, dictionary boolean DEFAULT true) returns bigint
 
 Writes a columnar table to a directory of Parquet files with several read-only
-background workers at once. Returns the number of rows written. The caller needs
+background workers at once. Returns the number of rows written. `compression`,
+`compression_level` and `dictionary` are those of `export_parquet`, and every
+part is written with them (#2116). The caller needs
 membership in the `pg_write_server_files` role, which superusers hold, and SELECT
 on the target. The output directory must be empty. It is created if it does not exist. Each worker writes
 its own `part-NNNN.parquet` file, and `pgcolumnar.read_parquet` reads the whole

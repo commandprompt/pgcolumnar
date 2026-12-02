@@ -276,6 +276,7 @@ SUITES=(
 	parquet_count_bounds
 	parquet_encodings
 	parquet_export
+	parquet_export_codecs
 	parquet_export_stats
 	parquet_float16
 	parquet_import

@@ -59,6 +59,7 @@
 /* Encoding (parquet.thrift Encoding) */
 #define PQ_ENC_PLAIN			0
 #define PQ_ENC_RLE				3
+#define PQ_ENC_RLE_DICTIONARY	8
 
 /* LogicalType union field ids (parquet.thrift LogicalType) */
 #define PQ_LT_TIME				7

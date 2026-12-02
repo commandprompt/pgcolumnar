@@ -436,6 +436,7 @@ behaviour, the source of that number is named.
 - [388. test_parquet_bind_by_name.py: read_parquet and the Parquet foreign table bind columns by name](#388-test_parquet_bind_by_namepy-read_parquet-and-the-parquet-foreign-table-bind-columns-by-name)
 - [389. test_parquet_float16.py: a Parquet FLOAT16 column reads as real or double precision](#389-test_parquet_float16py-a-parquet-float16-column-reads-as-real-or-double-precision)
 - [390. test_parquet_encodings.py: the DELTA and BYTE_STREAM_SPLIT value encodings read as pyarrow reads them](#390-test_parquet_encodingspy-the-delta-and-byte_stream_split-value-encodings-read-as-pyarrow-reads-them)
+- [391. test_parquet_export_codecs.py: compression and dictionary encoding in the Parquet files we export](#391-test_parquet_export_codecspy-compression-and-dictionary-encoding-in-the-parquet-files-we-export)
 
 ## 1. How to read a test in here
 
@@ -16910,3 +16911,76 @@ Every test makes one check under the shell's name, over readings the module fixt
 | `test_an_encoding_the_reader_does_not_decode_is_refused_by_name` | a page that declares BIT_PACKED is refused with 0A000, and the message names BIT_PACKED |
 | `test_no_malformed_page_crashed_the_backend` | the server answers and no backend was terminated by a signal during the malformed reads |
 | `test_no_read_in_this_suite_crashed_the_backend` | the same over the whole suite |
+
+## 391. test_parquet_export_codecs.py: compression and dictionary encoding in the Parquet files we export
+
+The pytest twin of `test/parquet_export_codecs.sh` (#2116), every check by the shell's name. export_parquet and parallel_export_parquet take `compression` (none, snappy, gzip, zstd, lz4_raw), `compression_level` and `dictionary`, and default to snappy with dictionary encoding. A 70003-row table of every exported type, with NULLs, an all-NULL column, an array and a composite, spans two row groups.
+
+### Every test
+
+Every test declines by the shell's pyarrow skip name first, then reads one value from a module fixture built once in the shell's order on a private database. Each codec's file must read back equal to the source through read_parquet and import_parquet (md5 of the rows) and through pyarrow (md5 of the rows rendered as SQL renders the source, and equal whole to an uncompressed PLAIN reference file); every column chunk must name the codec. Sizes are compared on a compressible table: each codec below none, zstd at most a third of none, level 19 below level 1 for zstd and gzip, dictionary alone below PLAIN. The set of dictionary-encoded leaves is pinned exactly. parallel_export_parquet is held to the same options, and bad options to 22023 or 22004 with no file left behind.
+
+| test | what it holds |
+| --- | --- |
+| `test_ec_premise_source_rows` | premise: the source holds the generator's rows |
+| `test_ec_premise_reference_reads_equal` | premise: the reference file reads equal to the source through pyarrow |
+| `test_ec_premise_reference_has_no_dictionary` | premise: the reference file holds no dictionary page |
+| `test_ec_codec_named_in_every_chunk[none]` | compression none: every column chunk of both row groups names the codec |
+| `test_ec_codec_named_in_every_chunk[snappy]` | compression snappy: every column chunk of both row groups names the codec |
+| `test_ec_codec_named_in_every_chunk[gzip]` | compression gzip: every column chunk of both row groups names the codec |
+| `test_ec_codec_named_in_every_chunk[zstd]` | compression zstd: every column chunk of both row groups names the codec |
+| `test_ec_codec_named_in_every_chunk[lz4_raw]` | compression lz4_raw: every column chunk of both row groups names the codec |
+| `test_ec_codec_read_parquet[none]` | compression none: read_parquet returns the source rows |
+| `test_ec_codec_read_parquet[snappy]` | compression snappy: read_parquet returns the source rows |
+| `test_ec_codec_read_parquet[gzip]` | compression gzip: read_parquet returns the source rows |
+| `test_ec_codec_read_parquet[zstd]` | compression zstd: read_parquet returns the source rows |
+| `test_ec_codec_read_parquet[lz4_raw]` | compression lz4_raw: read_parquet returns the source rows |
+| `test_ec_codec_import_parquet[none]` | compression none: import_parquet loads the source rows |
+| `test_ec_codec_import_parquet[snappy]` | compression snappy: import_parquet loads the source rows |
+| `test_ec_codec_import_parquet[gzip]` | compression gzip: import_parquet loads the source rows |
+| `test_ec_codec_import_parquet[zstd]` | compression zstd: import_parquet loads the source rows |
+| `test_ec_codec_import_parquet[lz4_raw]` | compression lz4_raw: import_parquet loads the source rows |
+| `test_ec_codec_pyarrow[none]` | compression none: pyarrow reads the source rows |
+| `test_ec_codec_pyarrow[snappy]` | compression snappy: pyarrow reads the source rows |
+| `test_ec_codec_pyarrow[gzip]` | compression gzip: pyarrow reads the source rows |
+| `test_ec_codec_pyarrow[zstd]` | compression zstd: pyarrow reads the source rows |
+| `test_ec_codec_pyarrow[lz4_raw]` | compression lz4_raw: pyarrow reads the source rows |
+| `test_ec_default_is_snappy` | with no compression argument every column chunk is SNAPPY |
+| `test_ec_default_reads_back` | with no compression argument read_parquet returns the source rows |
+| `test_ec_dictionary_on_low_cardinality_leaves` | dictionary on: exactly the low-cardinality leaves carry a dictionary page and RLE_DICTIONARY data |
+| `test_ec_dictionary_default_on` | with no dictionary argument the same leaves are dictionary-encoded |
+| `test_ec_dictionary_off` | dictionary off: no column chunk carries a dictionary page |
+| `test_ec_dictionary_off_zstd_reads_back` | dictionary off with zstd: pyarrow reads the source rows |
+| `test_ec_codec_smaller_than_none[snappy]` | compression snappy writes a smaller file than none |
+| `test_ec_codec_smaller_than_none[gzip]` | compression gzip writes a smaller file than none |
+| `test_ec_codec_smaller_than_none[zstd]` | compression zstd writes a smaller file than none |
+| `test_ec_codec_smaller_than_none[lz4_raw]` | compression lz4_raw writes a smaller file than none |
+| `test_ec_zstd_ratio` | zstd writes at most a third of the uncompressed bytes of a compressible table |
+| `test_ec_dictionary_alone_smaller` | dictionary encoding alone writes a smaller file than PLAIN |
+| `test_ec_zstd_level` | zstd level 19 writes a smaller file than level 1 |
+| `test_ec_gzip_level` | gzip level 9 writes a smaller file than level 1 |
+| `test_ec_zstd_level_reads_back` | zstd level 19 reads back the compressible table |
+| `test_ec_text_types` | numeric, json and jsonb written as text with zstd read back through pyarrow as their text |
+| `test_ec_codec_case_insensitive` | a codec name is read in any case: ZSTD writes ZSTD chunks |
+| `test_ec_server_form_codec` | through a server, compression gzip: every column chunk is GZIP |
+| `test_ec_server_form_reads_back` | through a server, compression gzip: read_parquet returns the source rows |
+| `test_ec_refusals[brotli-22023-an unknown codec is refused (22023)]` | an unknown codec is refused (22023) |
+| `test_ec_refusals[lz4-22023-lz4 without _raw is refused (22023)]` | lz4 without _raw is refused (22023) |
+| `test_ec_refusals[zstd 0-22023-zstd level 0 is refused (22023)]` | zstd level 0 is refused (22023) |
+| `test_ec_refusals[zstd 23-22023-zstd level 23 is refused (22023)]` | zstd level 23 is refused (22023) |
+| `test_ec_refusals[gzip 10-22023-gzip level 10 is refused (22023)]` | gzip level 10 is refused (22023) |
+| `test_ec_refusals[snappy 3-22023-a level for snappy, which has none, is refused (22023)]` | a level for snappy, which has none, is refused (22023) |
+| `test_ec_refusals[null codec-22004-a null compression is refused (22004)]` | a null compression is refused (22004) |
+| `test_ec_refusals[null dict-22004-a null dictionary is refused (22004)]` | a null dictionary is refused (22004) |
+| `test_ec_refusals[p brotli-22023-parallel_export_parquet refuses an unknown codec (22023)]` | parallel_export_parquet refuses an unknown codec (22023) |
+| `test_ec_refusals[p zstd 23-22023-parallel_export_parquet refuses zstd level 23 (22023)]` | parallel_export_parquet refuses zstd level 23 (22023) |
+| `test_ec_refusals_leave_no_file` | no refused export left a file behind |
+| `test_ec_positional_server` | a positional third argument still names a server (42704) |
+| `test_ec_null_server` | a null server is still refused (22004) |
+| `test_ec_parallel_zstd_codec` | parallel_export_parquet with zstd: every column chunk of every part is ZSTD |
+| `test_ec_parallel_zstd_reads_back` | parallel_export_parquet with zstd: read_parquet over the parts returns the source rows |
+| `test_ec_parallel_default_snappy` | parallel_export_parquet with no compression argument writes SNAPPY parts |
+| `test_ec_parallel_default_dictionary` | parallel_export_parquet with no dictionary argument dictionary-encodes the low-cardinality leaves |
+| `test_ec_parallel_dictionary_off` | parallel_export_parquet with dictionary off writes no dictionary page |
+| `test_ec_parallel_lz4_reads_back` | parallel_export_parquet with lz4_raw: read_parquet over the parts returns the source rows |
+| `test_ec_parallel_level` | parallel_export_parquet applies the level: zstd level 19 parts are smaller than level 1 |
