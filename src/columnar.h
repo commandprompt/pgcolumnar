@@ -673,6 +673,12 @@ extern uint64 PgColumnarNextStorageId(void);
 extern void PgColumnarCheckNativeFormatVersion(uint64 storageId, const char *relName);
 extern List *PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot);
 extern TransactionId PgColumnarRowGroupXmin(uint64 storageId, uint64 rowNumber);
+extern bool PgColumnarRowGroupMoveInfo(uint64 storageId, uint64 rowNumber, TransactionId *xmin,
+									   bool *hasSource, FullTransactionId *sourceXmin);
+extern FullTransactionId PgColumnarGroupsSourceXmin(uint64 storageId, const uint64 *groups, int nGroups);
+extern FullTransactionId PgColumnarFullXid(TransactionId xid);
+extern void PgColumnarSetRewriteStamp(uint64 storageId, FullTransactionId sourceXmin);
+extern void PgColumnarClearRewriteStamp(void);
 extern List *PgColumnarReadZoneMapList(uint64 storageId, uint64 groupNumber,
 									 Snapshot snapshot);
 /*
