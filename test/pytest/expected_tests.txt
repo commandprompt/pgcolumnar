@@ -3008,4 +3008,8 @@ guard_tests 931
 # and that no backend is terminated by a signal during the shrinking VACUUM (the truncation, taken under
 # PROC_IN_VACUUM, aborted every cassert build). By collection over the cluster files (the complement of NO_CLUSTER,
 # as ci.yml derives it).
-cluster_tests 7238
+# cluster_tests 7238 -> 7246 for #2313's second review round: VACUUM (TRUNCATE false) keeps the fork within the
+# bound, and a VACUUM with a reader holding the table open does not wait for the truncation's lock, with their
+# five premises and the shrink once the reader is gone. By collection over the cluster files (the complement of
+# NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7246

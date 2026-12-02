@@ -233,4 +233,72 @@ check_text "after a delete and an insert, the gapped table's index-only scan ret
 check_text "after a delete and an insert, the shrunk table's index-only scan returns what a sequential scan returns" \
 	"$(ios_md5 sv 1 40000)" "$(heap_md5 sv 1 40000)"
 
+
+# ---------------------------------------------------------------------------
+# Part 5 (jdatcmd's review): the bound holds without the truncation, and the
+# truncation never waits.
+#
+# W13, the setter with no bound, still passed every arm above: a plain VACUUM
+# set the high bits and then cut the fork back. VACUUM (TRUNCATE false), the
+# vacuum_truncate reloption, or a VACUUM whose conditional lock is busy keeps
+# them. tv: 1000 dense rows, a gap past one VM page, then 500 rows, so its
+# high group covers a block past the bound.
+# ---------------------------------------------------------------------------
+
+vacuum_nt_until_visible() {	# vacuum_nt_until_visible REL BLOCK...: as vacuum_until_visible, VACUUM (TRUNCATE false)
+	local rel=$1 n=0 b miss
+	shift
+	while [ "$n" -lt "$VAC_TRIES" ]; do
+		[ "$n" -gt 0 ] && sleep 0.2
+		psql_run "VACUUM (TRUNCATE false) $rel;" >&2
+		n=$(( n + 1 ))
+		miss=""
+		for b in "$@"; do
+			[ "$(vis "$rel" "$b")" = "t" ] || miss="$miss $b"
+		done
+		[ -z "$miss" ] && { echo "yes"; return; }
+	done
+	echo "no (after $n VACUUMs of $rel, blocks [${miss# }] still not all-visible)"
+}
+psql_run "CREATE TABLE tv (id int PRIMARY KEY, v text) USING pgcolumnar;"
+psql_run "INSERT INTO tv SELECT g, 'low' FROM generate_series(1, 1000) g;"
+psql_run "SELECT pgcolumnar.reserve_row_numbers_test('tv', 20000000);"
+psql_run "INSERT INTO tv SELECT g, 'high' FROM generate_series(100001, 100500) g;"
+TV_TOP_BLK="$(q "SELECT max((ctid::text::point)[0])::bigint FROM tv;")"
+check "premise: tv's high rows lie past one VM page of blocks (32672)" \
+	"$([ "${TV_TOP_BLK:-0}" -gt 32672 ] 2>/dev/null && echo yes || echo "no [$TV_TOP_BLK]")" "yes"
+check "premise: VACUUM (TRUNCATE false) sets tv's low blocks all-visible within the retry budget" \
+	"$(vacuum_nt_until_visible tv 1 2)" "yes"
+check_num "VACUUM (TRUNCATE false) keeps tv's VM fork within the bound, one page" "$(vm_bytes tv)" "8192"
+
+# W2, an unconditional lock before the truncation, waited behind any reader.
+# A REPEATABLE READ session holds wv open while VACUUM runs on its oversized
+# fork: VACUUM returns at once and leaves the fork; once the reader is gone the
+# next VACUUM shrinks it.
+psql_run "CREATE TABLE wv (id int PRIMARY KEY, v text) USING pgcolumnar;"
+psql_run "INSERT INTO wv SELECT g, 'w' FROM generate_series(1, 30000) g;"
+check "premise: a VACUUM of wv set its blocks all-visible within the retry budget" \
+	"$(vacuum_until_visible wv 1 100)" "yes"
+psql_run "SELECT pgcolumnar.vm_selftest('wv', 100000000);" >/dev/null
+check_num "premise: a bit set at block 100000000 grew wv's VM fork to 3061 pages" "$(vm_bytes wv)" "$(( 3061 * 8192 ))"
+( env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAt \
+	-c "BEGIN ISOLATION LEVEL REPEATABLE READ; SET application_name = 'vvs_reader'; SELECT count(*) FROM wv; SELECT pg_sleep(60); COMMIT;" \
+	>/dev/null 2>&1 ) &
+reader=$!
+for _w in $(seq 1 100); do
+	[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'vvs_reader' AND l.relation = 'wv'::regclass AND l.granted;")" = "1" ] && break
+	sleep 0.1
+done
+check "premise: a REPEATABLE READ reader holds wv open" \
+	"$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) WHERE a.application_name = 'vvs_reader' AND l.relation = 'wv'::regclass AND l.granted;")" "1"
+wv_vac="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAt \
+	-v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -c "SET statement_timeout = '10s';" -c "VACUUM wv;" 2>&1 \
+	| grep -oE 'ERROR: +[0-9A-Z]{5}' | grep -oE '[0-9A-Z]{5}$' || true)"
+check "with a reader holding wv open, VACUUM returns without waiting and leaves the fork" \
+	"${wv_vac:-ok}|$(vm_bytes wv)" "ok|$(( 3061 * 8192 ))"
+q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'vvs_reader';" >/dev/null
+wait "$reader" 2>/dev/null
+psql_run "VACUUM wv;"
+check_num "once the reader is gone, the next VACUUM shrinks wv's fork to one page" "$(vm_bytes wv)" "8192"
+
 pgc_summary

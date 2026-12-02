@@ -208,6 +208,49 @@ def vm(pgc_cluster):
                                         " || ' ' || (SELECT count(*) FROM sv)")
         for t, hi in (("dv", 40000), ("gv", 200000), ("sv", 40000)):
             r[f"{t} after"] = (ios_md5(t, 1, hi), heap_md5(t, 1, hi))
+
+        # ---- Part 5 (jdatcmd's review): the bound without the truncation, and a truncation
+        # that never waits. W13 (no bound in the setter) passed every arm a plain VACUUM
+        # reaches, because the truncation cut the fork back; VACUUM (TRUNCATE false) keeps it.
+        _run(dsn, "CREATE TABLE tv (id int PRIMARY KEY, v text) USING pgcolumnar",
+             "INSERT INTO tv SELECT g, 'low' FROM generate_series(1, 1000) g",
+             "SELECT pgcolumnar.reserve_row_numbers_test('tv', 20000000)",
+             "INSERT INTO tv SELECT g, 'high' FROM generate_series(100001, 100500) g")
+        r["tv top block"] = _num(_value(dsn, "SELECT max((ctid::text::point)[0])::bigint FROM tv"))
+        r["tv vacuumed"] = "no"
+        for n in range(1, VAC_TRIES + 1):
+            if n > 1:
+                time.sleep(VAC_PAUSE)
+            _run(dsn, "VACUUM (TRUNCATE false) tv")
+            if vis("tv", 1) == "t" and vis("tv", 2) == "t":
+                r["tv vacuumed"] = "yes"
+                break
+        r["tv vm"] = vm_bytes("tv")
+
+        # W2 (an unconditional lock before the truncation) waited behind any reader.
+        _run(dsn, "CREATE TABLE wv (id int PRIMARY KEY, v text) USING pgcolumnar",
+             "INSERT INTO wv SELECT g, 'w' FROM generate_series(1, 30000) g")
+        r["wv vacuumed"] = _vacuum_until_visible(dsn, "wv", 1, 100)
+        _value(dsn, "SELECT pgcolumnar.vm_selftest('wv', 100000000)")
+        r["wv grown"] = vm_bytes("wv")
+        reader = psycopg.connect(dsn)
+        try:
+            reader.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            reader.execute("SELECT count(*) FROM wv").fetchone()
+            r["wv held"] = _value(dsn, "SELECT count(*) FROM pg_locks WHERE relation = 'wv'::regclass AND granted "
+                                       "AND pid <> pg_backend_pid()")
+            try:
+                with psycopg.connect(dsn, autocommit=True) as v:
+                    v.execute("SET statement_timeout = '10s'")
+                    v.execute("VACUUM wv")
+                vac = "ok"
+            except psycopg.Error as exc:
+                vac = exc.sqlstate or type(exc).__name__
+            r["wv held vacuum"] = f"{vac}|{vm_bytes('wv')}"
+        finally:
+            reader.close()
+        _run(dsn, "VACUUM wv")
+        r["wv shrunk"] = vm_bytes("wv")
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -332,3 +375,39 @@ def test_after_writes_the_shrunk_tables_index_only_scan_is_right(vm, expect):
     ios, heap = vm["sv after"]
     expect.text(ios, heap,
                 "after a delete and an insert, the shrunk table's index-only scan returns what a sequential scan returns")
+
+
+def test_premise_tv_high_rows_lie_past_one_vm_page(vm, expect):
+    expect.text("yes" if isinstance(vm["tv top block"], int) and vm["tv top block"] > 32672
+                else f"no [{vm['tv top block']}]", "yes",
+                "premise: tv's high rows lie past one VM page of blocks (32672)")
+
+
+def test_premise_vacuum_truncate_false_sets_tv_low_blocks(vm, expect):
+    expect.text(vm["tv vacuumed"], "yes",
+                "premise: VACUUM (TRUNCATE false) sets tv's low blocks all-visible within the retry budget")
+
+
+def test_vacuum_truncate_false_keeps_the_fork_within_the_bound(vm, expect):
+    expect.num(vm["tv vm"], PAGE, "VACUUM (TRUNCATE false) keeps tv's VM fork within the bound, one page")
+
+
+def test_premise_wv_vacuumed(vm, expect):
+    expect.text(vm["wv vacuumed"], "yes", "premise: a VACUUM of wv set its blocks all-visible within the retry budget")
+
+
+def test_premise_wv_fork_grew(vm, expect):
+    expect.num(vm["wv grown"], 3061 * PAGE, "premise: a bit set at block 100000000 grew wv's VM fork to 3061 pages")
+
+
+def test_premise_a_reader_holds_wv(vm, expect):
+    expect.text(vm["wv held"], "1", "premise: a REPEATABLE READ reader holds wv open")
+
+
+def test_vacuum_does_not_wait_behind_a_reader(vm, expect):
+    expect.text(vm["wv held vacuum"], f"ok|{3061 * PAGE}",
+                "with a reader holding wv open, VACUUM returns without waiting and leaves the fork")
+
+
+def test_next_vacuum_shrinks_once_the_reader_is_gone(vm, expect):
+    expect.num(vm["wv shrunk"], PAGE, "once the reader is gone, the next VACUUM shrinks wv's fork to one page")

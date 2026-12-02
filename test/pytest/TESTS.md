@@ -16274,7 +16274,7 @@ Removal proof, in both harnesses on PG 17, with the same checks red in each (19 
 
 ## 378. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows
 
-The twin of `test/vacuum_vm_size.sh`, with the same 24 check names (#2313). The fork holds two bits per synthetic block (row number / 291), so before #2313 it reached the highest block an all-visible row group covers: 1300 rows past a gap of row numbers gave a 529 MB fork. Lazy VACUUM now sets bits only below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) VM pages, and truncates a longer fork unless `VACUUM (TRUNCATE false)` says not to.
+The twin of `test/vacuum_vm_size.sh`, with the same 32 check names (#2313). The fork holds two bits per synthetic block (row number / 291), so before #2313 it reached the highest block an all-visible row group covers: 1300 rows past a gap of row numbers gave a 529 MB fork. Lazy VACUUM now sets bits only below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) VM pages, and truncates a longer fork unless `VACUUM (TRUNCATE false)` says not to.
 
 A missing bit is safe and a wrong bit is not, so the fixture reads four things on a private database: the fork's size on the issue's table, index-only answers against a sequential scan by md5, 0 heap fetches on dense blocks, and a fork already past the bound (grown by `pgcolumnar.vm_selftest` at block 100,000,000) shrinking while it keeps its low bits. The gap is made by #2299's test hook `pgcolumnar.reserve_row_numbers_test`, which moves the next row number to block 2,200,000,000: since #2299 a writer gives back what it did not use, so ordinary writes no longer leave a gap on demand. Each VACUUM a reading depends on is retried until the measured blocks are all-visible (#1875).
 
@@ -16308,3 +16308,11 @@ Removal proof, in both harnesses on PG 17 and 18: on main the fork-size, past-th
 | `test_after_writes_the_dense_tables_index_only_scan_is_right` | after them, the dense table's ids by index-only scan and by sequential scan have the same md5 |
 | `test_after_writes_the_gapped_tables_index_only_scan_is_right` | the same for the gapped table |
 | `test_after_writes_the_shrunk_tables_index_only_scan_is_right` | the same for the shrunk table |
+| `test_premise_tv_high_rows_lie_past_one_vm_page` | premise: `tv`'s 500 rows past `reserve_row_numbers_test(..., 20000000)` lie past block 32672, one VM page |
+| `test_premise_vacuum_truncate_false_sets_tv_low_blocks` | premise: `VACUUM (TRUNCATE false)` sets `tv`'s low blocks all-visible within the retry budget |
+| `test_vacuum_truncate_false_keeps_the_fork_within_the_bound` | `VACUUM (TRUNCATE false)` leaves `tv`'s fork at one page: the setter stops at the bound. With no bound in the setter (W13) a plain VACUUM still cut the fork back, so only this arm sees it; the fork was 3 pages |
+| `test_premise_wv_vacuumed` | premise: a VACUUM of `wv` set its blocks all-visible |
+| `test_premise_wv_fork_grew` | premise: `vm_selftest` at block 100,000,000 grew `wv`'s fork to 3061 pages |
+| `test_premise_a_reader_holds_wv` | premise: a REPEATABLE READ reader holds `wv` open (a granted lock) |
+| `test_vacuum_does_not_wait_behind_a_reader` | with the reader holding `wv`, VACUUM returns within its 10 s `statement_timeout` and leaves the fork, as heap's `lazy_truncate_heap` gives up its conditional lock. With an unconditional `LockRelation` (W2) it waited and was cancelled, 57014 |
+| `test_next_vacuum_shrinks_once_the_reader_is_gone` | once the reader is gone, the next VACUUM shrinks `wv`'s fork to one page |
