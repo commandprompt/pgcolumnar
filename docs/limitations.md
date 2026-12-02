@@ -1205,10 +1205,18 @@ therefore still be cheaper as a scan.
   reclaimed by `REINDEX`, not removed opportunistically. `REINDEX` keeps the entry
   of a deleted row only while a transaction that began before the delete is still
   running, as it does on heap.
-- `CREATE INDEX CONCURRENTLY` (the concurrent validate path) and partial
-  block-range index builds are not supported. A refused `CREATE INDEX
-  CONCURRENTLY` leaves its index behind, marked invalid, as PostgreSQL does for any
-  concurrent build that fails. Drop that index before you build it again.
+- `CREATE INDEX CONCURRENTLY`, `REINDEX INDEX CONCURRENTLY` and `REINDEX TABLE
+  CONCURRENTLY` work on a columnar table, and writes continue while they run
+  (#2099). PostgreSQL keeps its own locks and waits. The table access method's
+  validate pass reads the table under PostgreSQL's reference snapshot. It inserts
+  each visible row that the index lacks, which is a row written while the index
+  was being built. A unique build that meets a duplicate fails with `23505`, as on
+  heap. Like any concurrent build that fails, it leaves an invalid index behind,
+  and a failed `REINDEX CONCURRENTLY` leaves a `_ccnew` index. That index is still
+  maintained. A leftover unique index still refuses duplicates of its key, and
+  every insert still takes its key lock. PostgreSQL checks uniqueness on such an
+  index on heap too. Drop it with `DROP INDEX CONCURRENTLY`, whether or not you try again.
+  Partial block-range index builds are not supported.
 
 ## Constraints on the import path
 

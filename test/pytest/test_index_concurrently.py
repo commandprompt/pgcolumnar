@@ -1,0 +1,957 @@
+"""CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table (#2099). The
+pytest twin of `test/index_concurrently.sh`, every check by the shell's name.
+
+Core runs a concurrent build in three phases and keeps every lock and wait itself: the
+build under a snapshot, then "ready" and a wait for older writers, then validate_index,
+which calls the table AM's index_validate_scan to insert every row visible to the
+reference snapshot that the index lacks. pgcolumnar refused that callback, so every
+concurrent build failed and left an invalid index behind.
+
+THE GATE. The indexes are on (k, cic_gate(k)). cic_gate blocks on advisory lock 2099 only
+in a session that set cic.gate = on, which only the DDL connection does. A gate connection
+holds 2099, so the DDL stops inside the build (phase 1) or inside validate (phase 3), and
+writes land there. Phase 2 is held by a writer whose transaction is open. The DDL and every
+statement that blocks run in a thread; each hold is polled in pg_locks. Every scenario
+runs on heap too, through the same code, and the heap control must give the same answer.
+ON A PRIVATE DATABASE.
+"""
+import threading
+import time
+
+import psycopg
+import pytest
+
+from pgc_vacuity import query_error
+
+DB = "pgc_index_concurrently"
+
+IOS = ["SET enable_seqscan = off", "SET enable_bitmapscan = off", "SET pgcolumnar.enable_custom_scan = off"]
+IXS = ["SET enable_seqscan = off", "SET enable_bitmapscan = off", "SET enable_indexonlyscan = off",
+       "SET pgcolumnar.enable_custom_scan = off"]
+SEQ = ["SET enable_indexscan = off", "SET enable_bitmapscan = off", "SET enable_indexonlyscan = off",
+       "SET pgcolumnar.enable_custom_scan = off"]
+PLAN_WORDS = ("Index Only Scan using ", "Index Scan using ", "Seq Scan", "Custom Scan")
+
+FUNCTIONS = [
+    """CREATE FUNCTION cic_gate(x int) RETURNS int LANGUAGE plpgsql IMMUTABLE AS $$
+BEGIN
+    IF current_setting('cic.gate', true) = 'on' THEN
+        PERFORM pg_advisory_lock_shared(2099);
+        PERFORM pg_advisory_unlock_shared(2099);
+    END IF;
+    RETURN x;
+END $$""",
+    """CREATE FUNCTION cic_hold(x int) RETURNS int LANGUAGE plpgsql VOLATILE AS $$
+BEGIN
+    PERFORM pg_advisory_lock_shared(2100);
+    PERFORM pg_advisory_unlock_shared(2100);
+    RETURN x;
+END $$""",
+]
+
+
+class Sess:
+    """One connection, named cic_<name>. `run` waits; `start` runs in a thread. The first
+    error's SQLSTATE is kept, as the shell keeps the first ERROR line."""
+
+    def __init__(self, dsn, name):
+        self.conn = psycopg.connect(dsn, autocommit=True, application_name=f"cic_{name}")
+        self.err = None
+        self.rows = []
+        self.thread = None
+
+    def run(self, sql):
+        try:
+            cur = self.conn.execute(sql)
+            if cur.description:
+                self.rows.extend(cur.fetchall())
+        except psycopg.Error as exc:
+            if self.err is None:
+                self.err = exc.sqlstate or query_error(str(exc))
+
+    def start(self, sql):
+        self.thread = threading.Thread(target=self.run, args=(sql,), daemon=True)
+        self.thread.start()
+
+    def join(self, timeout=120):
+        if self.thread is not None:
+            self.thread.join(timeout)
+            if self.thread.is_alive():
+                print(f"-- a statement did not finish within {timeout}s")
+
+    def outcome(self):
+        return self.err or "ok"
+
+    def close(self):
+        self.join(5)
+        try:
+            self.conn.close()
+        except psycopg.Error:
+            pass
+
+
+def _one(dsn, sql, settings=()):
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            for s in settings:
+                conn.execute(s)
+            row = conn.execute(sql).fetchone()
+            return "" if row is None or row[0] is None else str(row[0])
+    except psycopg.Error as exc:
+        return query_error(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
+
+
+def _block(dsn, sql):
+    """psql_block: "ok", or why the script stopped."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql)
+        return "ok"
+    except psycopg.Error as exc:
+        return f"error {exc.sqlstate}"
+
+
+def _waiting(dsn, kind, name, tenths=300):
+    cond = {"gate": "l.locktype = 'advisory' AND l.objid = 2099",
+            "hold": "l.locktype = 'advisory' AND l.objid = 2100",
+            "vxid": "l.locktype = 'virtualxid'",
+            "other": "NOT (l.locktype = 'advisory' AND l.objid IN (2099, 2100))"}[kind]
+    sql = (f"SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) "
+           f"WHERE a.application_name = 'cic_{name}' AND NOT l.granted AND {cond}")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for _ in range(tenths):
+            if conn.execute(sql).fetchone()[0] == 1:
+                return "waiting"
+            time.sleep(0.1)
+    return f"not waiting on {kind}"
+
+
+def _plan(dsn, settings, query):
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            for s in settings:
+                conn.execute(s)
+            lines = [r[0] for r in conn.execute(f"EXPLAIN (COSTS OFF) {query}").fetchall()]
+    except psycopg.Error as exc:
+        return query_error(str(exc).splitlines()[0])
+    for line in lines:
+        for word in PLAN_WORDS:
+            at = line.find(word)
+            if at >= 0:
+                rest = line[at:]
+                if word.endswith("using "):
+                    return " ".join(rest.split()[:len(word.split()) + 1])
+                return word
+    return ""
+
+
+def _answer(dsn, settings, query):
+    """plan|count:md5 of the very query digested."""
+    return f"{_plan(dsn, settings, query)}|{_one(dsn, query, settings)}"
+
+
+def _digest(dsn, settings, t, col):
+    return _answer(dsn, settings, f"SELECT count(*) || ':' || md5(string_agg({col}::text, ',' ORDER BY {col})) "
+                                  f"FROM {t} WHERE {col} > 0")
+
+
+def _rows_digest(dsn, settings, t):
+    return _answer(dsn, settings, f"SELECT count(*) || ':' || md5(string_agg(k || '/' || v, ',' ORDER BY k, v)) "
+                                  f"FROM {t} WHERE k > 0")
+
+
+def _value(answer):
+    return answer.split("|", 1)[1]
+
+
+def _seq_as(dsn, t, kidx, ridx):
+    return (f"Index Only Scan using {kidx}|{_value(_digest(dsn, SEQ, t, 'k'))}|"
+            f"Index Scan using {ridx}|{_value(_rows_digest(dsn, SEQ, t))}")
+
+
+def _rows_of(seq_as):
+    parts = seq_as.split("|")
+    return f"{parts[1]}|{parts[3]}"
+
+
+def _indexes_of(dsn, t):
+    return _one(dsn, "SELECT string_agg(c.relname || ':' || i.indisvalid, ',' ORDER BY c.relname) "
+                     f"FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid = '{t}'::regclass")
+
+
+def _connect_after_recovery(dsn, seconds=60):
+    """A connection, waiting out crash recovery: a backend that died in one arm must not
+    take the later arms down with it, as the shell's later arms go on."""
+    deadline = time.time() + seconds
+    while True:
+        try:
+            return psycopg.connect(dsn, autocommit=True)
+        except psycopg.OperationalError:
+            if time.time() > deadline:
+                raise
+            time.sleep(0.5)
+
+
+def _fresh(dsn, t, am, rows=20000):
+    with _connect_after_recovery(dsn) as conn:
+        conn.execute(f"DROP TABLE IF EXISTS {t}")
+        conn.execute(f"CREATE TABLE {t} (k int, v int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(1, {rows}) g")
+        conn.execute(f"DELETE FROM {t} WHERE k % 7 = 0")
+
+
+def _gate(dsn):
+    g = Sess(dsn, "gate")
+    g.run("SELECT pg_advisory_lock(2099)")
+    return g
+
+
+def _conc(dsn, t, ddl):
+    """The shell's conc(): writes landed in phase 1, phase 2 and phase 3, a REPEATABLE READ
+    reader newer than the reference snapshot, and 50 phase-1 rows deleted in phase 3.
+    -> dict of holds, writes, ddl, reader."""
+    gate = _gate(dsn)
+    cic, w, r = Sess(dsn, "cic"), Sess(dsn, "w"), Sess(dsn, "r")
+    try:
+        cic.run("SET cic.gate = 'on'")
+        cic.start(ddl)
+        h1 = _waiting(dsn, "gate", "cic")
+        w1 = _block(dsn, f"INSERT INTO {t} SELECT g, g FROM generate_series(100001, 100200) g; "
+                         f"UPDATE {t} SET k = k + 200000 WHERE k BETWEEN 1 AND 100; "
+                         f"DELETE FROM {t} WHERE k BETWEEN 101 AND 200")
+        w.run(f"BEGIN; INSERT INTO {t} SELECT g, g FROM generate_series(100201, 100300) g")
+        gate.run("SELECT pg_advisory_unlock(2099)")
+        h2 = _waiting(dsn, "vxid", "cic")
+        gate.run("SELECT pg_advisory_lock(2099)")
+        w.run(f"INSERT INTO {t} SELECT g, g FROM generate_series(100301, 100400) g; "
+              f"UPDATE {t} SET k = k + 200000 WHERE k BETWEEN 201 AND 300; DELETE FROM {t} WHERE k BETWEEN 301 AND 400; "
+              f"UPDATE {t} SET k = k + 200000 WHERE k BETWEEN 401 AND 500; DELETE FROM {t} WHERE k BETWEEN 501 AND 600; COMMIT")
+        h3 = _waiting(dsn, "gate", "cic")
+        w3 = _block(dsn, f"INSERT INTO {t} SELECT g, g FROM generate_series(100401, 100500) g; "
+                         f"UPDATE {t} SET k = k + 200000 WHERE k BETWEEN 601 AND 700; "
+                         f"DELETE FROM {t} WHERE k BETWEEN 701 AND 800")
+        r.run("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        r.run("SELECT 1")
+        w3d = _block(dsn, f"DELETE FROM {t} WHERE k BETWEEN 100001 AND 100050")
+        gate.run("SELECT pg_advisory_unlock(2099)")
+        cic.join()
+        rng = f"FROM {t} WHERE k BETWEEN 100001 AND 100050"
+        reader = []
+        try:
+            for s in IXS:
+                r.conn.execute(s)
+            reader.append(str(r.conn.execute(f"SELECT count(*) {rng}").fetchone()[0]))
+            plan = [x[0] for x in r.conn.execute(f"EXPLAIN (COSTS OFF) SELECT count(*) {rng}").fetchall()]
+            for s in ["SET enable_seqscan = on"] + SEQ:
+                r.conn.execute(s)
+            reader.append(str(r.conn.execute(f"SELECT count(*) {rng}").fetchone()[0]))
+            r.conn.execute("COMMIT")
+            used = [ln[ln.find("Index Scan using "):] for ln in plan if "Index Scan using " in ln]
+            reader.append(" ".join(used[0].split()[:4]) if used else "")
+        except psycopg.Error as exc:
+            reader = [exc.sqlstate or query_error(str(exc)), "", ""]
+        return {"holds": f"{h1}|{h2}|{h3}", "writes": f"{w1}|{w3}|{w3d}|{w.outcome()}",
+                "ddl": cic.outcome(), "reader": "|".join(reader)}
+    finally:
+        for s in (gate, cic, w, r):
+            s.close()
+
+
+def _uniq(dsn, t, window):
+    gate = _gate(dsn)
+    cic = Sess(dsn, "cic")
+    try:
+        cic.run("SET cic.gate = 'on'")
+        cic.start(f"CREATE UNIQUE INDEX CONCURRENTLY {t}_u ON {t} (k, (cic_gate(k)))")
+        win = f"{_waiting(dsn, 'gate', 'cic')}|{_block(dsn, window)}"
+        gate.run("SELECT pg_advisory_unlock(2099)")
+        cic.join()
+        return f"{cic.outcome()}|{_indexes_of(dsn, t)}|{win}"
+    finally:
+        gate.close()
+        cic.close()
+
+
+def _ready(dsn, t):
+    h, cic, hd, t1, t2 = (Sess(dsn, n) for n in ("h", "cic", "hd", "t1", "t2"))
+    try:
+        h.run("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        h.run("SELECT 1")
+        cic.start(f"CREATE UNIQUE INDEX CONCURRENTLY {t}_u ON {t} (k, (cic_gate(k)))")
+        h1 = _waiting(dsn, "vxid", "cic")
+        hd.run("SELECT pg_advisory_lock(2100)")
+        t1.start(f"INSERT INTO {t} VALUES (9001, 1), (9002, cic_hold(2))")
+        h2 = _waiting(dsn, "hold", "t1")
+        t2.run("SET lock_timeout = '2s'")
+        t2.run(f"INSERT INTO {t} VALUES (9001, 3)")
+        hd.run("SELECT pg_advisory_unlock(2100)")
+        t1.join()
+        h.run("COMMIT")
+        cic.join()
+        return (f"{t2.outcome()}|{cic.outcome()}|{_indexes_of(dsn, t)}|"
+                f"{_one(dsn, f'SELECT count(*) FROM {t} WHERE k = 9001')}|{h1}|{h2}|{t1.outcome()}")
+    finally:
+        for s in (h, cic, hd, t1, t2):
+            s.close()
+
+
+def _race(dsn, t):
+    gate = _gate(dsn)
+    cic, w, hd, t1 = (Sess(dsn, n) for n in ("cic", "w", "hd", "t1"))
+    try:
+        cic.run("SET cic.gate = 'on'")
+        cic.start(f"CREATE UNIQUE INDEX CONCURRENTLY {t}_u ON {t} (k, (cic_gate(k)))")
+        h1 = _waiting(dsn, "gate", "cic")
+        w.run(f"BEGIN; INSERT INTO {t} VALUES (9500, 0)")
+        _block(dsn, f"INSERT INTO {t} VALUES (9001, 0)")
+        gate.run("SELECT pg_advisory_unlock(2099)")
+        h2 = _waiting(dsn, "vxid", "cic")
+        gate.run("SELECT pg_advisory_lock(2099)")
+        w.run("COMMIT")
+        h3 = _waiting(dsn, "gate", "cic")
+        hd.run("SELECT pg_advisory_lock(2100)")
+        t1.start(f"INSERT INTO {t} VALUES (9001, 1), (9002, cic_hold(2))")
+        h4 = _waiting(dsn, "hold", "t1")
+        gate.run("SELECT pg_advisory_unlock(2099)")
+        wt = _waiting(dsn, "other", "cic", 100)
+        hd.run("SELECT pg_advisory_unlock(2100)")
+        t1.join()
+        cic.join()
+        return (f"{wt}|{cic.outcome()}|{_indexes_of(dsn, t)}|"
+                f"{_one(dsn, f'SELECT count(*) FROM {t} WHERE k = 9001')}|{h1}|{h2}|{h3}|{h4}|{t1.outcome()}")
+    finally:
+        for s in (gate, cic, w, hd, t1):
+            s.close()
+
+
+def _held(dsn, name, tenths=300):
+    """"held" once connection cic_<name> waits on wait event Extension: the validate
+    pass's developer pause (pgcolumnar.validate_hold_ms), the only such wait on its path."""
+    sql = (f"SELECT count(*) FROM pg_stat_activity WHERE application_name = 'cic_{name}' "
+           f"AND wait_event_type = 'Extension' AND wait_event = 'Extension'")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for _ in range(tenths):
+            if conn.execute(sql).fetchone()[0] == 1:
+                return "held"
+            time.sleep(0.1)
+    return "not held"
+
+
+def _state(dsn, sql):
+    """-> "ok", or the SQLSTATE the statement raised."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql)
+        return "ok"
+    except psycopg.Error as exc:
+        return exc.sqlstate or query_error(str(exc))
+
+
+def _reader(r, t):
+    """The REPEATABLE READ reader's index and seq-scan counts of rows 100001..100050, and
+    the plan it used, then COMMIT."""
+    rng = f"FROM {t} WHERE k BETWEEN 100001 AND 100050"
+    reader = []
+    try:
+        for s in IXS:
+            r.conn.execute(s)
+        reader.append(str(r.conn.execute(f"SELECT count(*) {rng}").fetchone()[0]))
+        plan = [x[0] for x in r.conn.execute(f"EXPLAIN (COSTS OFF) SELECT count(*) {rng}").fetchall()]
+        for s in ["SET enable_seqscan = on"] + SEQ:
+            r.conn.execute(s)
+        reader.append(str(r.conn.execute(f"SELECT count(*) {rng}").fetchone()[0]))
+        r.conn.execute("COMMIT")
+        used = [ln[ln.find("Index Scan using "):] for ln in plan if "Index Scan using " in ln]
+        reader.append(" ".join(used[0].split()[:4]) if used else "")
+    except psycopg.Error as exc:
+        reader = [exc.sqlstate or query_error(str(exc)), "", ""]
+    return "|".join(reader)
+
+
+def _delvis(dsn, t):
+    """The shell's delvis(): a delete committed after the reference snapshot, while
+    validate is held before its first row group. -> holds|writes|CIC|validity|reader"""
+    gate = _gate(dsn)
+    cic, r = Sess(dsn, "cic"), Sess(dsn, "r")
+    try:
+        cic.run("SET cic.gate = 'on'")
+        cic.run("SET pgcolumnar.validate_hold_ms = 8000")
+        cic.err = None  # the shell's session keeps going past a refused SET, as here
+        cic.start(f"CREATE INDEX CONCURRENTLY {t}_i ON {t} (k, (cic_gate(k)))")
+        h1 = _waiting(dsn, "gate", "cic")
+        w1 = _block(dsn, f"INSERT INTO {t} SELECT g, g FROM generate_series(100001, 100200) g")
+        gate.run("SELECT pg_advisory_unlock(2099)")
+        h2 = _held(dsn, "cic")
+        # an xid after the reference snapshot, so the reader's xmin follows it
+        _one(dsn, "SELECT txid_current()")
+        r.run("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        r.run("SELECT 1")
+        w2 = _block(dsn, f"DELETE FROM {t} WHERE k BETWEEN 100001 AND 100050")
+        h3 = _held(dsn, "cic", 1)
+        cic.join()
+        return f"{h1}|{h2}|{h3}|{w1}|{w2}|{cic.outcome()}|{_indexes_of(dsn, t)}|{_reader(r, t)}"
+    finally:
+        for s in (gate, cic, r):
+            s.close()
+
+
+def _gated(dsn, t, ddl, window):
+    """The shell's gated(): DDL held in phase 1 while WINDOW commits."""
+    gate = _gate(dsn)
+    cic = Sess(dsn, "cic")
+    try:
+        cic.run("SET cic.gate = 'on'")
+        cic.start(ddl)
+        win = f"{_waiting(dsn, 'gate', 'cic')}|{_block(dsn, window)}"
+        gate.run("SELECT pg_advisory_unlock(2099)")
+        cic.join()
+        return f"{cic.outcome()}|{_indexes_of(dsn, t)}|{win}"
+    finally:
+        gate.close()
+        cic.close()
+
+
+def _leftover(dsn, t):
+    """The shell's leftover(): what the invalid index a failed CIC UNIQUE leaves does."""
+    a = _state(dsn, f"INSERT INTO {t} VALUES (7001, 1)")
+    b = _state(dsn, f"INSERT INTO {t} VALUES (7001, 2)")
+    c = _state(dsn, f"INSERT INTO {t} VALUES (2501, 0)")
+    h, s = Sess(dsn, "h"), Sess(dsn, "s")
+    try:
+        h.run(f"BEGIN; INSERT INTO {t} VALUES (7002, 0)")
+        s.run("SET lock_timeout = '2s'")
+        s.run(f"INSERT INTO {t} VALUES (7003, 0)")
+        d = s.outcome()
+        s.run(f"INSERT INTO {t} VALUES (7002, 1)")
+        e = s.outcome()
+        h.run("COMMIT")
+        return f"{a}|{b}|{c}|{d}|{e}|{_one(dsn, f'SELECT count(*) FROM {t} WHERE k = 7001')}|{h.outcome()}"
+    finally:
+        h.close()
+        s.close()
+
+
+def _lockorder(dsn, t):
+    """The shell's lockorder(): two inserters of one row's keys in two unique indexes,
+    the second built concurrently meanwhile."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE UNIQUE INDEX {t}_a ON {t} (k)")
+    gate = _gate(dsn)
+    cic, w, h, s1, s2 = (Sess(dsn, n) for n in ("cic", "w", "h", "s1", "s2"))
+    try:
+        cic.run("SET cic.gate = 'on'")
+        cic.start(f"CREATE UNIQUE INDEX CONCURRENTLY {t}_b ON {t} (v, (cic_gate(v)))")
+        h1 = _waiting(dsn, "gate", "cic")
+        w.run(f"BEGIN; INSERT INTO {t} VALUES (9600, 9600)")
+        _block(dsn, f"INSERT INTO {t} VALUES (9500, 9500)")
+        gate.run("SELECT pg_advisory_unlock(2099)")
+        h2 = _waiting(dsn, "vxid", "cic")
+        gate.run("SELECT pg_advisory_lock(2099)")
+        w.run("COMMIT")
+        h3 = _waiting(dsn, "gate", "cic")
+        # an xid after the reference snapshot, so s1's xmin follows it
+        _one(dsn, "SELECT txid_current()")
+        h.run(f"BEGIN; INSERT INTO {t} VALUES (9001, 9001)")
+        s1.start(f"INSERT INTO {t} VALUES (9001, 9001)")
+        h4 = _waiting(dsn, "other", "s1")
+        gate.run("SELECT pg_advisory_unlock(2099)")
+        cic.join()
+        s2.start(f"INSERT INTO {t} VALUES (9001, 9001)")
+        h5 = _waiting(dsn, "other", "s2")
+        h.run("ROLLBACK")
+        s1.join()
+        s2.join()
+        both = ",".join(sorted([s1.outcome(), s2.outcome()]))
+        return (f"{both}|{cic.outcome()}|{_indexes_of(dsn, t)}|"
+                f"{_one(dsn, f'SELECT count(*) FROM {t} WHERE k = 9001')}|{h1}|{h2}|{h3}|{h4}|{h5}|{h.outcome()}")
+    finally:
+        for x in (gate, cic, w, h, s1, s2):
+            x.close()
+
+
+def _cacheinval(dsn, t):
+    """The shell's cacheinval(): an inserter waits for one unique index's key lock across
+    an ANALYZE of the table, then computes the next index's plpgsql key. Three rounds."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE UNIQUE INDEX {t}_a ON {t} (k)")
+        conn.execute(f"CREATE UNIQUE INDEX {t}_b ON {t} (v, (cic_gate(v)))")
+    outs, waits = [], []
+    for _ in range(3):
+        _connect_after_recovery(dsn).close()  # a round that crashed the server must not end the module
+        h, s1 = Sess(dsn, "h"), Sess(dsn, "s1")
+        try:
+            h.run(f"BEGIN; INSERT INTO {t} VALUES (9001, 9001)")
+            s1.start(f"INSERT INTO {t} VALUES (9001, 9001)")
+            waits.append(_waiting(dsn, "other", "s1"))
+            _block(dsn, f"ANALYZE {t}")
+            h.run("ROLLBACK")
+            s1.join()
+            outs.append(s1.outcome())
+        finally:
+            h.close()
+            s1.close()
+        _connect_after_recovery(dsn).close()
+        _block(dsn, f"DELETE FROM {t} WHERE k = 9001")
+    return f"{','.join(outs)}|{','.join(waits)}|{_one(dsn, f'SELECT count(*) FROM {t} WHERE k = 9001')}"
+
+
+def _pt_answer(dsn, settings, query):
+    """index nodes in the plan|count:md5"""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            for st in settings:
+                conn.execute(st)
+            plan = [x[0] for x in conn.execute(f"EXPLAIN (COSTS OFF) {query}").fetchall()]
+    except psycopg.Error as exc:
+        return query_error(str(exc).splitlines()[0])
+    nodes = sum(1 for ln in plan if "Index Scan using " in ln or "Index Only Scan using " in ln)
+    return f"{nodes}|{_one(dsn, query, settings)}"
+
+
+def _reclaim(dsn, am):
+    """REINDEX CONCURRENTLY after a committed delete of 90% of the rows: "reclaimed" when the
+    index comes out under half its size, as the plain REINDEX does (#1407)."""
+    t = f"rc_{am}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"DROP TABLE IF EXISTS {t}")
+        conn.execute(f"CREATE TABLE {t} (a int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g FROM generate_series(1, 100000) g")
+        conn.execute(f"CREATE INDEX {t}_a ON {t} (a)")
+        conn.execute(f"DELETE FROM {t} WHERE a > 10000")
+        before = conn.execute(f"SELECT pg_relation_size('{t}_a')").fetchone()[0]
+        try:
+            conn.execute(f"REINDEX INDEX CONCURRENTLY {t}_a")
+        except psycopg.Error as exc:
+            return f"REINDEX failed: {exc.sqlstate}"
+        after = conn.execute(f"SELECT pg_relation_size('{t}_a')").fetchone()[0]
+    return "reclaimed" if after < before // 2 else f"kept:{before}->{after}"
+
+
+def _crashes(cluster):
+    return (cluster.datadir / "server.log").read_text(errors="replace").count("terminated by signal")
+
+
+PART_WHERE = "v % 2 = 0 AND k > 0"
+PT_K = "SELECT count(*) || ':' || md5(string_agg(k::text, ',' ORDER BY k)) FROM pt WHERE k > 0"
+PT_V = "SELECT count(*) || ':' || md5(string_agg(v::text, ',' ORDER BY v)) FROM pt WHERE v > 0"
+PT_R = "SELECT count(*) || ':' || md5(string_agg(k || '/' || v, ',' ORDER BY k, v)) FROM pt WHERE k > 0"
+
+
+def _part_digest(dsn, settings, t):
+    return _answer(dsn, settings, f"SELECT count(*) || ':' || md5(string_agg(k || '/' || v, ',' ORDER BY k, v)) "
+                                  f"FROM {t} WHERE {PART_WHERE}")
+
+
+NODUP = ("INSERT INTO {t} SELECT g, g FROM generate_series(9001, 9100) g; "
+         "UPDATE {t} SET k = k + 20000 WHERE k BETWEEN 1 AND 100; "
+         "INSERT INTO {t} VALUES (9101, 1); UPDATE {t} SET v = v + 1 WHERE k = 9101; "
+         "DELETE FROM {t} WHERE k BETWEEN 200 AND 300; INSERT INTO {t} VALUES (250, -250)")
+
+
+@pytest.fixture(scope="module")
+def ic(pgc_cluster):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+        a.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+        a.execute(f"CREATE DATABASE {DB}")
+        # no wait here may hang the module: a lock wait gives up after two minutes
+        a.execute(f"ALTER DATABASE {DB} SET lock_timeout = '120s'")
+    try:
+        dsn = pgc_cluster.dsn(dbname=DB)
+        crashes_before = _crashes(pgc_cluster)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+            for f in FUNCTIONS:
+                conn.execute(f)
+        r = {}
+        for am in ("heap", "pgcolumnar"):
+            t = f"id_{am}"
+            _fresh(dsn, t, am)
+            cic = Sess(dsn, "cic")
+            cic.run(f"CREATE INDEX CONCURRENTLY {t}_k ON {t} (k)")
+            cic.close()
+            r[("idle", am)] = f"{cic.outcome()}|{_indexes_of(dsn, t)}"
+            r[("idle ans", am)] = f"{_digest(dsn, IOS, t, 'k')}|{_rows_digest(dsn, IXS, t)}"
+            r[("idle seq", am)] = _seq_as(dsn, t, f"{t}_k", f"{t}_k")
+        for am in ("heap", "pgcolumnar"):
+            t = f"ph_{am}"
+            _fresh(dsn, t, am)
+            c = _conc(dsn, t, f"CREATE INDEX CONCURRENTLY {t}_i ON {t} (k, (cic_gate(k)))")
+            r[("ph holds", am)] = c["holds"]
+            r[("ph writes", am)] = c["writes"]
+            r[("ph", am)] = f"{c['ddl']}|{_indexes_of(dsn, t)}"
+            r[("ph reader", am)] = c["reader"]
+            r[("ph ans", am)] = f"{_digest(dsn, IOS, t, 'k')}|{_rows_digest(dsn, IXS, t)}"
+            r[("ph seq", am)] = _seq_as(dsn, t, f"{t}_i", f"{t}_i")
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute(f"DROP INDEX {t}_i")
+                conn.execute(f"CREATE INDEX {t}_f ON {t} (k, (cic_gate(k)))")
+            r[("ph fresh", am)] = f"{_digest(dsn, IOS, t, 'k')}|{_rows_digest(dsn, IXS, t)}"
+        _fresh(dsn, "dv_pgcolumnar", "pgcolumnar")
+        r["dv"] = _delvis(dsn, "dv_pgcolumnar").split("|")
+        r["dv ans"] = f"{_digest(dsn, IOS, 'dv_pgcolumnar', 'k')}|{_rows_digest(dsn, IXS, 'dv_pgcolumnar')}"
+        r["dv seq"] = _seq_as(dsn, "dv_pgcolumnar", "dv_pgcolumnar_i", "dv_pgcolumnar_i")
+        for am in ("heap", "pgcolumnar"):
+            t = f"pi_{am}"
+            _fresh(dsn, t, am)
+            r[("pi", am)] = _gated(dsn, t, f"CREATE INDEX CONCURRENTLY {t}_i ON {t} (k, (cic_gate(k))) WHERE v % 2 = 0",
+                                   f"INSERT INTO {t} SELECT g, g / 3 FROM generate_series(100001, 100300) g; "
+                                   f"UPDATE {t} SET v = v + 1 WHERE k BETWEEN 1 AND 200; "
+                                   f"DELETE FROM {t} WHERE k BETWEEN 100001 AND 100010")
+            r[("pi ans", am)] = _part_digest(dsn, IXS, t)
+            r[("pi seq", am)] = f"Index Scan using {t}_i|{_value(_part_digest(dsn, SEQ, t))}"
+            r[("pi rows", am)] = _value(_rows_digest(dsn, SEQ, t))
+        for am in ("heap", "pgcolumnar"):
+            _fresh(dsn, f"ud_{am}", am, 5000)
+            r[("ud", am)] = _uniq(dsn, f"ud_{am}", f"INSERT INTO ud_{am} VALUES (2500, -1)")
+            t = f"un_{am}"
+            _fresh(dsn, t, am, 5000)
+            r[("un", am)] = _uniq(dsn, t, NODUP.format(t=t))
+            r[("un ans", am)] = f"{_digest(dsn, IOS, t, 'k')}|{_rows_digest(dsn, IXS, t)}"
+            r[("un seq", am)] = _seq_as(dsn, t, f"{t}_u", f"{t}_u")
+        for am in ("heap", "pgcolumnar"):
+            ud = "|".join(r[("ud", am)].split("|")[:2])
+            r[("lf", am)] = f"{ud}|{_leftover(dsn, f'ud_{am}')}"
+        for am in ("heap", "pgcolumnar"):
+            _fresh(dsn, f"ur_{am}", am, 5000)
+            r[("ur", am)] = _ready(dsn, f"ur_{am}")
+        for am in ("heap", "pgcolumnar"):
+            _fresh(dsn, f"uv_{am}", am, 5000)
+            r[("uv", am)] = _race(dsn, f"uv_{am}")
+        for am in ("heap", "pgcolumnar"):
+            _fresh(dsn, f"lo_{am}", am, 5000)
+            r[("lo", am)] = _lockorder(dsn, f"lo_{am}")
+        for am in ("heap", "pgcolumnar"):
+            _fresh(dsn, f"ci_{am}", am, 5000)
+            r[("ci", am)] = _cacheinval(dsn, f"ci_{am}")
+        for am in ("heap", "pgcolumnar"):
+            t = f"ri_{am}"
+            _fresh(dsn, t, am)
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute(f"CREATE INDEX {t}_i ON {t} (k, (cic_gate(k)))")
+            c = _conc(dsn, t, f"REINDEX INDEX CONCURRENTLY {t}_i")
+            r[("ri", am)] = f"{c['ddl']}|{_indexes_of(dsn, t)}|{c['holds']}|{c['writes']}|{c['reader']}"
+            r[("ri ans", am)] = f"{_digest(dsn, IOS, t, 'k')}|{_rows_digest(dsn, IXS, t)}"
+            r[("ri seq", am)] = _seq_as(dsn, t, f"{t}_i", f"{t}_i")
+            t = f"rt_{am}"
+            _fresh(dsn, t, am)
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                # the gated index last, so core validates it last (see the shell)
+                conn.execute(f"CREATE INDEX {t}_v ON {t} (v)")
+                conn.execute(f"CREATE INDEX {t}_i ON {t} (k, (cic_gate(k)))")
+            c = _conc(dsn, t, f"REINDEX TABLE CONCURRENTLY {t}")
+            r[("rt", am)] = f"{c['ddl']}|{_indexes_of(dsn, t)}|{c['holds']}|{c['writes']}|{c['reader']}"
+            r[("rt ans", am)] = (f"{_digest(dsn, IOS, t, 'k')}|{_rows_digest(dsn, IXS, t)}|"
+                                 f"{_digest(dsn, IOS, t, 'v')}")
+            r[("rt seq", am)] = (f"{_seq_as(dsn, t, f'{t}_i', f'{t}_i')}|Index Only Scan using {t}_v|"
+                                 f"{_value(_digest(dsn, SEQ, t, 'v'))}")
+        r["reindexed rows"] = {am: f"{_value(_rows_digest(dsn, SEQ, f'ri_{am}'))}|"
+                                   f"{_value(_rows_digest(dsn, SEQ, f'rt_{am}'))}"
+                               for am in ("heap", "pgcolumnar")}
+        for am in ("heap", "pgcolumnar"):
+            r[("reclaim", am)] = _reclaim(dsn, am)
+        r["reclaim rows"] = _one(dsn, "SELECT count(*) FROM rc_pgcolumnar WHERE a > 0", IOS)
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("CREATE TABLE pt (k int, v int) PARTITION BY RANGE (k)")
+            conn.execute("CREATE TABLE pt_c1 PARTITION OF pt FOR VALUES FROM (1) TO (10001) USING pgcolumnar")
+            conn.execute("CREATE TABLE pt_c2 PARTITION OF pt FOR VALUES FROM (10001) TO (20001) USING pgcolumnar")
+            conn.execute("CREATE TABLE pt_h PARTITION OF pt FOR VALUES FROM (20001) TO (30001) USING heap")
+            conn.execute("INSERT INTO pt SELECT g, g FROM generate_series(1, 30000) g")
+            conn.execute("DELETE FROM pt WHERE k % 7 = 0")
+            conn.execute("CREATE INDEX pt_v ON pt (v)")
+            conn.execute("CREATE UNIQUE INDEX pt_k ON pt (k)")
+        parts = "('pt_c1'::regclass, 'pt_c2'::regclass, 'pt_h'::regclass)"
+        last = _one(dsn, f"SELECT max(indexrelid::int8) FROM pg_index WHERE indrelid IN {parts}") or "0"
+        ddl = _state(dsn, "REINDEX TABLE CONCURRENTLY pt")
+        # a rebuilt index is a new one: core swaps the _ccnew index in under the old name
+        new = _one(dsn, f"SELECT count(*) FROM pg_index WHERE indrelid IN {parts} AND indexrelid::int8 > {last}")
+        idx = _one(dsn, "SELECT string_agg(c.relname || ':' || i.indisvalid, ',' ORDER BY c.relname) "
+                        "FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid IN "
+                        "('pt'::regclass, 'pt_c1'::regclass, 'pt_c2'::regclass, 'pt_h'::regclass)")
+        # only the partitioned table's own: an earlier arm's failure may have left one elsewhere
+        cc = _one(dsn, "SELECT count(*) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE i.indrelid IN "
+                       "('pt'::regclass, 'pt_c1'::regclass, 'pt_c2'::regclass, 'pt_h'::regclass) "
+                       "AND c.relname LIKE '%ccnew%'")
+        r["pt"] = f"{ddl}|{idx}|{cc}"
+        r["pt ans"] = (f"rebuilt {new}|{_pt_answer(dsn, IOS, PT_K)}|{_pt_answer(dsn, IOS, PT_V)}|{_pt_answer(dsn, IXS, PT_R)}")
+        r["pt seq"] = f"rebuilt 6|3|{_one(dsn, PT_K, SEQ)}|3|{_one(dsn, PT_V, SEQ)}|3|{_one(dsn, PT_R, SEQ)}"
+        r["crashes"] = _crashes(pgc_cluster) - crashes_before
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+            a.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+
+
+# ---- an idle table -----------------------------------------------------------------------
+
+def test_idle_heap_control(ic, expect):
+    expect.text(ic[("idle", "heap")], "ok|id_heap_k:true",
+                "heap control: CREATE INDEX CONCURRENTLY on an idle table leaves a valid index")
+
+
+def test_idle_heap_control_answers(ic, expect):
+    expect.text(ic[("idle ans", "heap")], ic[("idle seq", "heap")],
+                "heap control: on the idle table, an Index Only Scan and an Index Scan through it answer as a seq scan does (md5)")
+
+
+def test_idle_columnar_valid(ic, expect):
+    expect.text(ic[("idle", "pgcolumnar")], "ok|id_pgcolumnar_k:true",
+                "CREATE INDEX CONCURRENTLY on an idle columnar table leaves a valid index")
+
+
+def test_idle_same_rows_as_heap(ic, expect):
+    expect.text(_rows_of(ic[("idle seq", "pgcolumnar")]), _rows_of(ic[("idle seq", "heap")]),
+                "premise: the idle columnar table holds the same rows as its heap control")
+
+
+def test_idle_columnar_answers(ic, expect):
+    expect.text(ic[("idle ans", "pgcolumnar")], ic[("idle seq", "pgcolumnar")],
+                "on the idle columnar table, an Index Only Scan and an Index Scan through it answer as a seq scan does (md5)")
+
+
+# ---- writes landed in each phase -----------------------------------------------------------
+
+def test_phases_held(ic, expect):
+    expect.text(ic[("ph holds", "pgcolumnar")], "waiting|waiting|waiting",
+                "the build is held in phase 1, core waits for the open writer in phase 2, and validate is held in phase 3")
+
+
+def test_phase_writes_landed(ic, expect):
+    expect.text(ic[("ph writes", "pgcolumnar")], "ok|ok|ok|ok",
+                "premise: every write landed (phase 1, phase 3, the phase-3 delete, and the open writer's)")
+
+
+def test_phases_heap_control_valid(ic, expect):
+    expect.text(ic[("ph", "heap")], "ok|ph_heap_i:true",
+                "heap control: CREATE INDEX CONCURRENTLY with writes in each phase leaves a valid index")
+
+
+def test_phases_columnar_valid(ic, expect):
+    expect.text(ic[("ph", "pgcolumnar")], "ok|ph_pgcolumnar_i:true",
+                "CREATE INDEX CONCURRENTLY with writes in each phase leaves a valid columnar index")
+
+
+def test_phases_same_rows_as_heap(ic, expect):
+    expect.text(_rows_of(ic[("ph seq", "pgcolumnar")]), _rows_of(ic[("ph seq", "heap")]),
+                "premise: the columnar table and its heap control hold the same rows after the writes")
+
+
+def test_phases_heap_control_answers(ic, expect):
+    expect.text(ic[("ph ans", "heap")], ic[("ph seq", "heap")],
+                "heap control: the index built with writes in each phase answers as a seq scan does, index-only and by fetch (md5)")
+
+
+def test_phases_columnar_answers(ic, expect):
+    expect.text(ic[("ph ans", "pgcolumnar")], ic[("ph seq", "pgcolumnar")],
+                "the columnar index built with writes in each phase answers as a seq scan does, index-only and by fetch (md5)")
+
+
+def test_phases_fresh_index_agrees(ic, expect):
+    expect.text(ic[("ph fresh", "pgcolumnar")], ic[("ph ans", "pgcolumnar")].replace("ph_pgcolumnar_i", "ph_pgcolumnar_f"),
+                "a fresh non-concurrent index over the same rows gives the same answers as the concurrent one")
+
+
+def test_phases_heap_control_reader(ic, expect):
+    expect.text(ic[("ph reader", "heap")], "50|50|Index Scan using ph_heap_i",
+                "heap control: a snapshot newer than the reference snapshot finds through the index the rows deleted after it")
+
+
+def test_phases_columnar_reader(ic, expect):
+    expect.text(ic[("ph reader", "pgcolumnar")], "50|50|Index Scan using ph_pgcolumnar_i",
+                "a snapshot newer than the reference snapshot finds through the columnar index the rows deleted after it")
+
+
+# ---- a delete the reference snapshot does not see ---------------------------------------
+
+def test_delete_after_reference_held(ic, expect):
+    expect.text("|".join(ic["dv"][0:3]), "waiting|held|held",
+                "the build is held in phase 1, and validate is held before its first row group until after the delete has committed")
+
+
+def test_delete_after_reference_writes(ic, expect):
+    expect.text("|".join(ic["dv"][3:5]), "ok|ok",
+                "premise: the build-time insert and the delete during the validate hold both committed")
+
+
+def test_delete_after_reference_valid(ic, expect):
+    expect.text("|".join(ic["dv"][5:7]), "ok|dv_pgcolumnar_i:true",
+                "a delete committed after the reference snapshot, before validate reads the row group, leaves a valid columnar index")
+
+
+def test_delete_after_reference_reader(ic, expect):
+    expect.text("|".join(ic["dv"][7:10]), "50|50|Index Scan using dv_pgcolumnar_i",
+                "a snapshot older than that delete finds through the columnar index the rows it deleted")
+
+
+def test_delete_after_reference_answers(ic, expect):
+    expect.text(ic["dv ans"], ic["dv seq"],
+                "the index built across that delete answers as a seq scan does, index-only and by fetch (md5)")
+
+
+# ---- a partial index whose predicate column is not an index column ------------------------
+
+def test_partial_heap_control_valid(ic, expect):
+    expect.text(ic[("pi", "heap")], "ok|pi_heap_i:true|waiting|ok",
+                "heap control: CIC of a partial index whose predicate column is not an index column, with writes during the build, leaves a valid index")
+
+
+def test_partial_columnar_valid(ic, expect):
+    expect.text(ic[("pi", "pgcolumnar")], "ok|pi_pgcolumnar_i:true|waiting|ok",
+                "CIC of a partial columnar index whose predicate column is not an index column, with writes during the build, leaves a valid index")
+
+
+def test_partial_heap_control_answers(ic, expect):
+    expect.text(ic[("pi ans", "heap")], ic[("pi seq", "heap")],
+                "heap control: that partial index answers as a seq scan does (md5)")
+
+
+def test_partial_columnar_answers(ic, expect):
+    expect.text(ic[("pi ans", "pgcolumnar")], ic[("pi seq", "pgcolumnar")],
+                "that partial columnar index holds exactly the rows its predicate admits: it answers as a seq scan does (md5)")
+
+
+def test_partial_same_rows_as_heap(ic, expect):
+    expect.text(ic[("pi rows", "pgcolumnar")], ic[("pi rows", "heap")],
+                "premise: the partial-index columnar table holds the same rows as its heap control")
+
+
+# ---- CREATE UNIQUE INDEX CONCURRENTLY ------------------------------------------------------
+
+def test_unique_duplicate_heap_control(ic, expect):
+    expect.text(ic[("ud", "heap")], "23505|ud_heap_u:false|waiting|ok",
+                "heap control: CIC UNIQUE with a duplicate committed during the build fails (23505) and leaves an invalid index")
+
+
+def test_unique_duplicate_columnar(ic, expect):
+    expect.text(ic[("ud", "pgcolumnar")], "23505|ud_pgcolumnar_u:false|waiting|ok",
+                "CIC UNIQUE on columnar with a duplicate committed during the build fails (23505) and leaves an invalid index, as heap does")
+
+
+def test_unique_no_duplicate_heap_control(ic, expect):
+    expect.text(ic[("un", "heap")], "ok|un_heap_u:true|waiting|ok",
+                "heap control: CIC UNIQUE with inserts, updates, an insert then update of one key, and a deleted key reused during the build succeeds")
+
+
+def test_unique_no_duplicate_columnar(ic, expect):
+    expect.text(ic[("un", "pgcolumnar")], "ok|un_pgcolumnar_u:true|waiting|ok",
+                "CIC UNIQUE on columnar with inserts, updates, an insert then update of one key, and a deleted key reused during the build succeeds")
+
+
+def test_unique_answers(ic, expect):
+    expect.text(ic[("un ans", "pgcolumnar")], ic[("un seq", "pgcolumnar")],
+                "the unique index built during those writes answers as a seq scan does (md5)")
+
+
+def test_unique_same_rows_as_heap(ic, expect):
+    expect.text(_rows_of(ic[("un seq", "pgcolumnar")]), _rows_of(ic[("un seq", "heap")]),
+                "premise: the columnar table and its heap control hold the same rows after the unique-build writes")
+
+
+def test_leftover_heap_control(ic, expect):
+    expect.text(ic[("lf", "heap")], "23505|ud_heap_u:false|ok|23505|23505|ok|55P03|1|ok",
+                "heap control: after a failed CIC UNIQUE, the invalid index left behind refuses duplicates (23505) and blocks only an inserter of the same key")
+
+
+def test_leftover_columnar(ic, expect):
+    expect.text(ic[("lf", "pgcolumnar")], "23505|ud_pgcolumnar_u:false|ok|23505|23505|ok|55P03|1|ok",
+                "after a failed CIC UNIQUE on columnar, the invalid index left behind refuses duplicates (23505) and blocks only an inserter of the same key, as on heap")
+
+
+def test_ready_inserters_heap_control(ic, expect):
+    expect.text(ic[("ur", "heap")], "55P03|ok|ur_heap_u:true|1|waiting|waiting|ok",
+                "heap control: while CIC UNIQUE waits for an older snapshot, a second inserter of a key another inserter holds mid-statement waits (55P03)")
+
+
+def test_ready_inserters_columnar(ic, expect):
+    expect.text(ic[("ur", "pgcolumnar")], "55P03|ok|ur_pgcolumnar_u:true|1|waiting|waiting|ok",
+                "while CIC UNIQUE waits for an older snapshot, a second inserter of a key another inserter holds mid-statement waits (55P03), as on heap")
+
+
+def test_validate_race_heap_control(ic, expect):
+    expect.text(ic[("uv", "heap")], "waiting|23505|uv_heap_u:false|2|waiting|waiting|waiting|waiting|ok",
+                "heap control: validate inserting a key that a mid-statement inserter holds waits for it, then fails (23505)")
+
+
+def test_validate_race_columnar(ic, expect):
+    expect.text(ic[("uv", "pgcolumnar")], "waiting|23505|uv_pgcolumnar_u:false|2|waiting|waiting|waiting|waiting|ok",
+                "validate inserting a key that a mid-statement inserter holds waits for it, then fails (23505), as heap does")
+
+
+def test_lock_order_heap_control(ic, expect):
+    expect.text(ic[("lo", "heap")], "23505,ok|ok|lo_heap_a:true,lo_heap_b:true|1|waiting|waiting|waiting|waiting|waiting|ok",
+                "heap control: two inserters of one row's keys in two unique indexes, one of them built concurrently meanwhile, serialize: one inserts, one fails (23505), no deadlock")
+
+
+def test_lock_order_columnar(ic, expect):
+    expect.text(ic[("lo", "pgcolumnar")],
+                "23505,ok|ok|lo_pgcolumnar_a:true,lo_pgcolumnar_b:true|1|waiting|waiting|waiting|waiting|waiting|ok",
+                "two inserters of one row's keys in two unique columnar indexes, one of them built concurrently meanwhile, serialize: one inserts, one fails (23505), no deadlock")
+
+
+def test_cache_invalidation_heap_control(ic, expect):
+    expect.text(ic[("ci", "heap")], "ok,ok,ok|waiting,waiting,waiting|0",
+                "heap control: an inserter that waited out a conflict across an ANALYZE of the table inserts, in each of three rounds")
+
+
+def test_cache_invalidation_columnar(ic, expect):
+    expect.text(ic[("ci", "pgcolumnar")], "ok,ok,ok|waiting,waiting,waiting|0",
+                "an inserter that waited for one unique index's key lock across an ANALYZE of the table computes the next index's plpgsql key and inserts, in each of three rounds")
+
+
+# ---- REINDEX CONCURRENTLY ------------------------------------------------------------------
+
+def test_reindex_index_heap_control(ic, expect):
+    expect.text(ic[("ri", "heap")], "ok|ri_heap_i:true|waiting|waiting|waiting|ok|ok|ok|ok|50|50|Index Scan using ri_heap_i",
+                "heap control: REINDEX INDEX CONCURRENTLY with writes in each phase leaves one valid index and no _ccnew")
+
+
+def test_reindex_index_columnar(ic, expect):
+    expect.text(ic[("ri", "pgcolumnar")],
+                "ok|ri_pgcolumnar_i:true|waiting|waiting|waiting|ok|ok|ok|ok|50|50|Index Scan using ri_pgcolumnar_i",
+                "REINDEX INDEX CONCURRENTLY with writes in each phase leaves one valid columnar index and no _ccnew")
+
+
+def test_reindex_index_answers(ic, expect):
+    expect.text(ic[("ri ans", "pgcolumnar")], ic[("ri seq", "pgcolumnar")],
+                "the index REINDEX INDEX CONCURRENTLY rebuilt answers as a seq scan does (md5)")
+
+
+def test_reindex_table_heap_control(ic, expect):
+    expect.text(ic[("rt", "heap")],
+                "ok|rt_heap_i:true,rt_heap_v:true|waiting|waiting|waiting|ok|ok|ok|ok|50|50|Index Scan using rt_heap_i",
+                "heap control: REINDEX TABLE CONCURRENTLY with writes in each phase leaves both indexes valid and no _ccnew")
+
+
+def test_reindex_table_columnar(ic, expect):
+    expect.text(ic[("rt", "pgcolumnar")],
+                "ok|rt_pgcolumnar_i:true,rt_pgcolumnar_v:true|waiting|waiting|waiting|ok|ok|ok|ok|50|50|Index Scan using rt_pgcolumnar_i",
+                "REINDEX TABLE CONCURRENTLY with writes in each phase leaves both columnar indexes valid and no _ccnew")
+
+
+def test_reindex_table_answers(ic, expect):
+    expect.text(ic[("rt ans", "pgcolumnar")], ic[("rt seq", "pgcolumnar")],
+                "both indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a seq scan does (md5)")
+
+
+def test_reindexed_same_rows_as_heap(ic, expect):
+    expect.text(ic["reindexed rows"]["pgcolumnar"], ic["reindexed rows"]["heap"],
+                "premise: the reindexed columnar tables hold the same rows as their heap controls")
+
+
+def test_reindex_concurrently_reclaims(ic, expect):
+    expect.text(f"{ic[('reclaim', 'pgcolumnar')]}|{ic[('reclaim', 'heap')]}|{ic['reclaim rows']}", "reclaimed|reclaimed|10000",
+                "REINDEX INDEX CONCURRENTLY after a committed delete of most rows reclaims their entries, as heap's does")
+
+
+def test_reindex_partitioned(ic, expect):
+    expect.text(ic["pt"],
+                "ok|pt_c1_k_idx:true,pt_c1_v_idx:true,pt_c2_k_idx:true,pt_c2_v_idx:true,pt_h_k_idx:true,pt_h_v_idx:true,pt_k:true,pt_v:true|0",
+                "REINDEX TABLE CONCURRENTLY on a partitioned table with columnar and heap partitions leaves every index valid and no _ccnew")
+
+
+def test_reindex_partitioned_answers(ic, expect):
+    expect.text(ic["pt ans"], ic["pt seq"],
+                "the partition indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a seq scan does, index-only and by fetch (md5)")
+
+
+def test_no_crash_during_the_concurrent_builds(ic, expect):
+    expect.num(ic["crashes"], 0, "no backend terminated by signal during the scenarios")

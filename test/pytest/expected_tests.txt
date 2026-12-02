@@ -3080,4 +3080,14 @@ guard_tests 931
 # cluster_tests 7712 -> 7717 for jdatcmd's review of #2327: test_parquet_text_types.py's five arms over a BYTE_ARRAY
 # cell with an embedded NUL and one with invalid UTF-8, each into numeric and jsonb (22021, as text gives, the premise),
 # by collection over the cluster files.
-cluster_tests 7717
+# cluster_tests 7717 -> 7769 for #2099's 52 tests in the new test_index_concurrently.py: CREATE INDEX CONCURRENTLY
+# on an idle table and with writes landed in each phase, a reader newer than the reference snapshot, a delete committed
+# between the reference snapshot and validate's first row group, a partial index on a column no index column holds,
+# CIC UNIQUE with and without a duplicate, the invalid index a failed one leaves, two inserters of one key while the
+# index is ready, a mid-statement inserter racing validate, two inserters of one row's keys in two unique indexes,
+# an inserter that waited for a key lock across an invalidation of the table,
+# REINDEX INDEX and REINDEX TABLE CONCURRENTLY (also on a partitioned table with columnar and heap partitions), the
+# reclaim, and no crash, each beside its heap control where heap has one. test_am_contracts.py keeps its count: its
+# refusal test becomes test_create_index_concurrently_leaves_a_valid_index. By collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7769

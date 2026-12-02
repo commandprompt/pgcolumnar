@@ -62,9 +62,13 @@
 #include "storage/read_stream.h"
 #endif
 #include "storage/lmgr.h"
+#include "storage/latch.h"
 #include "storage/smgr.h"
 #include "storage/spin.h"
 #include "utils/builtins.h"
+#include "utils/tuplesort.h"
+#include "catalog/pg_operator_d.h"
+#include "catalog/pg_type_d.h"
 #include "optimizer/planner.h"
 #include "optimizer/planmain.h"
 #include "nodes/makefuncs.h"
@@ -120,6 +124,7 @@ int			pgcolumnar_merge_hold_ms = 0;	/* dev/test: #2254 merge between choosing an
 int			pgcolumnar_row_bytes_limit_test = 0;	/* dev/test: #2178 row size limit */
 int			pgcolumnar_vm_set_release_hold_ms = 0;	/* dev/test: #2268 set-to-release window */
 int			pgcolumnar_delete_flush_hold_ms = 0;	/* dev/test: #2268 flush lock-to-row window */
+int			pgcolumnar_validate_hold_ms = 0;	/* dev/test: #2099 reference snapshot to first row group */
 
 /* pgcolumnar.objstore_s3_addressing (#621, #2091) */
 static const struct config_enum_entry pgcolumnar_s3_addressing_options[] = {
@@ -3435,12 +3440,213 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 	return reltuples;
 }
 
+/*
+ * pgcolumnar_index_validate_scan
+ *		The third phase of CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY
+ *		(#2099): insert into the index every row visible to core's reference
+ *		snapshot whose TID the index lacks. Those are the rows written after the
+ *		build's snapshot by transactions that did not yet know the index was
+ *		ready. Core keeps every lock and every wait; validate_index hands us the
+ *		index's TIDs in state->tuplesort, sorted.
+ *
+ *		Heap merges that sorted set with one scan in block order. A columnar scan
+ *		promises no row-number order: row numbers are reserved per writer at
+ *		insert, and the writers' groups are flushed in whatever order they
+ *		commit. So this runs in two passes, both bounded by
+ *		maintenance_work_mem:
+ *
+ *		  1. read the table under the snapshot, deleted rows not emitted, and
+ *		     sort each visible row's synthetic TID into a second tuplesort;
+ *		  2. merge the two sorted sets, and for each visible TID the index lacks,
+ *		     fetch the row under the same snapshot and insert it.
+ *
+ *		The fetch, like the reader, applies delete marks and the cid registry
+ *		for the snapshot (#2247, #2267). An UPDATE is a delete and an insert, so
+ *		the new row has its own TID and there are no HOT chains to resolve. This
+ *		backend writes nothing to the table itself: both commands refuse a
+ *		transaction block.
+ *
+ *		A unique index is checked as heap checks it, with UNIQUE_CHECK_YES, after
+ *		waiting out any inserter that holds the key's lock (see
+ *		PgColumnarWaitUniqueKey): its row may still be in its private buffer,
+ *		where the check cannot see it.
+ */
+/*
+ * Wait pgcolumnar.validate_hold_ms, interruptibly, reporting wait event
+ * Extension. Zero (the default) is a no-op.
+ */
+static void
+pgcolumnar_validate_hold(void)
+{
+	long		remaining = (long) pgcolumnar_validate_hold_ms;
+
+	while (remaining > 0)
+	{
+		long		slice = Min(remaining, 1000L);
+		int			rc;
+
+		rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+					   slice, PG_WAIT_EXTENSION);
+		if (rc & WL_LATCH_SET)
+			ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+		remaining -= slice;
+	}
+}
+
 static void
 pgcolumnar_index_validate_scan(Relation table_rel, Relation index_rel,
 							 struct IndexInfo *index_info, Snapshot snapshot,
 							 struct ValidateIndexState *state)
 {
-	COLUMNAR_UNSUPPORTED("concurrent index validate");
+	TupleDesc	tupdesc = RelationGetDescr(table_rel);
+	Tuplesortstate *visible;
+	PgColumnarReadState *readState;
+	Bitmapset  *needed = NULL;
+	Bitmapset  *projected;
+	int			nProjected = 0;
+	Datum	   *values;
+	bool	   *nulls;
+	uint64		rowNumber;
+	struct IndexFetchTableData *fetch;
+	TupleTableSlot *slot;
+	EState	   *estate;
+	ExprContext *econtext;
+	ExprState  *predicate;
+	Datum		indexValues[INDEX_MAX_KEYS];
+	bool		indexNulls[INDEX_MAX_KEYS];
+	Datum		tsval;
+	bool		tsnull;
+	bool		indexDone = false;
+	bool		haveIndexTid = false;
+	int64		indexTid = 0;
+	int			i;
+
+	/* nothing of ours is buffered (no transaction block), but be exact */
+	PgColumnarFlushWriteStateForRelation(RelationGetRelid(table_rel));
+	PgColumnarFlushDeleteVectorForRelation(table_rel);
+
+	/*
+	 * Pass 1. Project to the index's own columns, as the build does (#413): the
+	 * reader needs at least one column, and these are the ones it may have
+	 * decoded already.
+	 */
+	for (i = 0; i < index_info->ii_NumIndexAttrs; i++)
+	{
+		AttrNumber	attno = index_info->ii_IndexAttrNumbers[i];
+
+		if (attno != 0)
+			needed = bms_add_member(needed,
+									attno - FirstLowInvalidHeapAttributeNumber);
+	}
+	pull_varattnos((Node *) index_info->ii_Expressions, 1, &needed);
+	pull_varattnos((Node *) index_info->ii_Predicate, 1, &needed);
+	projected = PgColumnarProjectionFromAttnos(needed, tupdesc->natts,
+											   &nProjected);
+
+	visible = tuplesort_begin_datum(INT8OID, Int8LessOperator, InvalidOid, false,
+									maintenance_work_mem, NULL, TUPLESORT_NONE);
+	values = palloc(sizeof(Datum) * Max(tupdesc->natts, 1));
+	nulls = palloc(sizeof(bool) * Max(tupdesc->natts, 1));
+
+	readState = PgColumnarBeginRead(table_rel, snapshot, NULL, projected, 0, NULL);
+
+	/*
+	 * A developer pause (pgcolumnar.validate_hold_ms): the reference snapshot is
+	 * taken and the scan has begun, but no row group has been read, so a test
+	 * can commit a delete in between. The reader applies each group's delete
+	 * vector as of the snapshot when it reaches the group, so a row whose delete
+	 * the snapshot does not see is still emitted and still indexed: it stays
+	 * visible to the snapshot, and to every older one.
+	 */
+	pgcolumnar_validate_hold();
+
+	while (PgColumnarReadNextRow(readState, values, nulls, &rowNumber))
+	{
+		ItemPointerData tid;
+
+		CHECK_FOR_INTERRUPTS();
+
+		PgColumnarRowNumberToItemPointer(rowNumber, &tid);
+		tuplesort_putdatum(visible, Int64GetDatum(itemptr_encode(&tid)), false);
+		state->htups += 1;
+	}
+	PgColumnarEndRead(readState);
+	tuplesort_performsort(visible);
+
+	/* Pass 2: merge, fetch and insert what the index lacks. */
+	fetch = COLUMNAR_TABLE_INDEX_FETCH_BEGIN(table_rel);
+	slot = table_slot_create(table_rel, NULL);
+	estate = CreateExecutorState();
+	econtext = GetPerTupleExprContext(estate);
+	econtext->ecxt_scantuple = slot;
+	predicate = ExecPrepareQual(index_info->ii_Predicate, estate);
+
+	while (COLUMNAR_TUPLESORT_GETDATUM(visible, &tsval, &tsnull))
+	{
+		int64		visibleTid = DatumGetInt64(tsval);
+		ItemPointerData tid;
+		bool		call_again = false;
+		bool		all_dead = false;
+
+		CHECK_FOR_INTERRUPTS();
+
+		while (!indexDone && (!haveIndexTid || indexTid < visibleTid))
+		{
+			Datum		ival;
+			bool		inull;
+
+			if (COLUMNAR_TUPLESORT_GETDATUM(state->tuplesort, &ival, &inull))
+			{
+				indexTid = DatumGetInt64(ival);
+				haveIndexTid = true;
+			}
+			else
+				indexDone = true;
+		}
+		if (haveIndexTid && !indexDone && indexTid == visibleTid)
+			continue;
+
+		itemptr_decode(&tid, visibleTid);
+		MemoryContextReset(econtext->ecxt_per_tuple_memory);
+
+		/*
+		 * The same snapshot that just showed the row must show it again. Not
+		 * finding it would leave the index without a visible row, so fail the
+		 * build (leaving the index invalid, as core does) rather than skip it.
+		 */
+		if (!table_index_fetch_tuple(fetch, &tid, snapshot, slot, &call_again,
+									 &all_dead))
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg_internal("columnar: row " UINT64_FORMAT " of \"%s\" is visible to the scan but not to the fetch",
+									 PgColumnarItemPointerToRowNumber(&tid),
+									 RelationGetRelationName(table_rel))));
+
+		if (predicate != NULL && !ExecQual(predicate, econtext))
+			continue;
+
+		FormIndexDatum(index_info, slot, estate, indexValues, indexNulls);
+
+		if (index_info->ii_Unique)
+			PgColumnarWaitUniqueKey(table_rel, RelationGetRelid(index_rel), slot);
+
+		index_insert(index_rel, indexValues, indexNulls, &tid, table_rel,
+					 index_info->ii_Unique ? UNIQUE_CHECK_YES : UNIQUE_CHECK_NO,
+					 false, index_info);
+		state->tups_inserted += 1;
+	}
+
+	tuplesort_end(visible);
+	table_index_fetch_end(fetch);
+	ExecDropSingleTupleTableSlot(slot);
+	FreeExecutorState(estate);
+	pfree(values);
+	pfree(nulls);
+
+	/* these may have been pointing to the now-gone estate */
+	index_info->ii_ExpressionsState = NIL;
+	index_info->ii_PredicateState = NULL;
 }
 
 static void
@@ -6911,6 +7117,23 @@ _PG_init(void)
 	 * lock is held and whose delete is not in the catalog yet. Superuser-only
 	 * and off by default.
 	 */
+	/*
+	 * A developer pause for a concurrent index build's validate pass (#2099):
+	 * after the reference snapshot is taken and the table scan has begun, and
+	 * before it reads the first row group, it waits this long, so a test can
+	 * commit a delete the snapshot does not see. Superuser-only and off by
+	 * default.
+	 */
+	DefineCustomIntVariable("pgcolumnar.validate_hold_ms",
+							"Dev/test: wait this many ms in a concurrent index build's "
+							"validate pass before it reads the first row group.",
+							NULL,
+							&pgcolumnar_validate_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
 	DefineCustomIntVariable("pgcolumnar.delete_flush_hold_ms",
 							"Dev/test: wait this many ms in a delete flush after taking "
 							"its chunk-group locks and before writing its delete_vector rows.",
