@@ -88,6 +88,23 @@ def _session(cluster, *sqls):
     return "|".join(out)
 
 
+def _run_tx(cluster, *sqls, db="postgres"):
+    """All statements in ONE transaction, as the shell's multi-statement psql_run is
+    (psql -c runs them as one): a delete or update in the batch is not yet committed
+    when a later CREATE INDEX in it builds, which is the shape that tests the build's
+    snapshot filter (jdatcmd's review of #2315: the GiST arm passed a scan that ignores
+    the snapshot when each statement committed on its own). A failure rolls the whole
+    batch back, as psql's does, and is printed; the reading after it is what fails."""
+    with psycopg.connect(cluster.dsn(db), autocommit=False) as c:
+        try:
+            for sql in sqls:
+                c.execute(sql)
+            c.commit()
+        except psycopg.Error as exc:
+            c.rollback()
+            print(f"-- batch failed at {sql[:60]}: {str(exc).splitlines()[0]}")
+
+
 def _run(cluster, *sqls, db="postgres"):
     """Each statement on its own, as the shell's psql_run calls are; a failure is
     printed and the scenario goes on, so the reading after it is what fails."""
@@ -199,7 +216,7 @@ def vf(pgc_cluster):
             _run(pri, f"CREATE TABLE {t} (id int, x int, junk text, v text) USING {am}")
             if am == "pgcolumnar":
                 _run(pri, f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
-            _run(pri, f"INSERT INTO {t} SELECT g, (g * 7919) % 12000, 'j', 'v' || g FROM generate_series(1, 12000) g",
+            _run_tx(pri, f"INSERT INTO {t} SELECT g, (g * 7919) % 12000, 'j', 'v' || g FROM generate_series(1, 12000) g",
                  f"ALTER TABLE {t} DROP COLUMN junk",
                  f"DELETE FROM {t} WHERE id % 3 = 0",
                  f"UPDATE {t} SET v = v || '-u' WHERE id % 5 = 0",
@@ -263,7 +280,7 @@ def vf(pgc_cluster):
         r["bare"] = (f"{st1}|{st2}|{inv('vf_t', 'x')}|{md5_of('vf_t')}", f"ok|ok|0|{md5_of('vf_h')}")
         _run(pri, "DROP INDEX vf_t_xd")
 
-        _run(pri, "CREATE TABLE vf_g (p point, a int) USING pgcolumnar",
+        _run_tx(pri, "CREATE TABLE vf_g (p point, a int) USING pgcolumnar",
              "INSERT INTO vf_g SELECT point(g % 97, g % 89), g FROM generate_series(1, 3000) g",
              "DELETE FROM vf_g WHERE a % 4 = 0",
              "CREATE INDEX vf_g_p ON vf_g USING gist (p)")
@@ -282,7 +299,7 @@ def vf(pgc_cluster):
         _run(pri, "DELETE FROM vf_t WHERE id = 12001")
 
         # 4. a projection
-        _run(pri, "CREATE TABLE vf_p (id int, a int, b text) USING pgcolumnar",
+        _run_tx(pri, "CREATE TABLE vf_p (id int, a int, b text) USING pgcolumnar",
              "SELECT pgcolumnar.add_projection('vf_p', 'vf_pp', ARRAY['a', 'b'], ARRAY['a'])",
              "INSERT INTO vf_p SELECT g, g % 50, 'b' || g FROM generate_series(1, 20000) g",
              "DELETE FROM vf_p WHERE id % 4 = 0",
@@ -338,7 +355,7 @@ def vf(pgc_cluster):
                           f"{_q(pri, 'SELECT count(*) || ' + repr('/') + ' || sum(id) FROM d_col', 'vf_tools')}")
 
         # 6. transactions, rollback and failures part way
-        _run(pri, "CREATE TABLE vf_r (id int, k int) USING pgcolumnar",
+        _run_tx(pri, "CREATE TABLE vf_r (id int, k int) USING pgcolumnar",
              "SELECT pgcolumnar.set_options('vf_r', stripe_row_limit => 1000)",
              "INSERT INTO vf_r SELECT g, (g * 31) % 5000 FROM generate_series(1, 5000) g",
              "DELETE FROM vf_r WHERE id % 5 = 0",
@@ -390,7 +407,7 @@ def vf(pgc_cluster):
         _run(pri, "CREATE TABLE vf_other (x int)")
 
         def os_mk(t, am):
-            _run(pri, f"CREATE TABLE {t} (a int, c int) USING {am}",
+            _run_tx(pri, f"CREATE TABLE {t} (a int, c int) USING {am}",
                  f"INSERT INTO {t} SELECT g, g % 100 FROM generate_series(1, 3000) g",
                  f"CREATE INDEX {t}_a ON {t} (a)",
                  f"DELETE FROM {t} WHERE a % 3 = 0")
@@ -421,7 +438,7 @@ def vf(pgc_cluster):
         r["rr"] = f"{rr}|{_q(pri, 'SELECT count(*) FROM vf_os_rr')}"
 
         # 8. an immediate stop after the rewrite
-        _run(pri, "CREATE TABLE vf_c (id int, k int, v text) USING pgcolumnar",
+        _run_tx(pri, "CREATE TABLE vf_c (id int, k int, v text) USING pgcolumnar",
              "SELECT pgcolumnar.set_options('vf_c', stripe_row_limit => 2000)",
              "INSERT INTO vf_c SELECT g, (g * 13) % 10000, 'c' || g FROM generate_series(1, 10000) g",
              "DELETE FROM vf_c WHERE id % 4 = 0",
