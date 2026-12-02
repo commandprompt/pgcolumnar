@@ -504,18 +504,21 @@ check "delete over three row groups between vacuum's two steps: index-only, plai
 # #2170: VACUUM clears no bit it finds set, so clean blocks keep theirs. (Up to
 # #2268 its second pass cleared the bits it had flipped from 0 to 1.)
 # vr_keep's first 20,000 rows are row group 1, blocks 1..67, all set by the
-# load's VACUUM. A second INSERT of 20,000 rows after it starts row group 2 at
-# row 150001, and its blocks 516..583 are not set yet. During the hold a DELETE
+# load's VACUUM. A second INSERT of 20,000 rows after it starts row group 2, and
+# its 68 whole blocks are not set yet. Where group 2 starts depends on how many
+# row numbers the first INSERT gave back (#2180): row 150001 when it gave back
+# none, the next block after group 1 since. So the blocks are found from group
+# 2's rows, not written down. During the hold a DELETE
 # takes ids 300..400 (block 1) and 1500..1600 (block 5), so group 1 leaves the
 # all-visible groups when VACUUM judges them again under their locks, while
 # group 2 stays in. The writer's clears run before the set, so the set must
 # leave blocks 1 and 5 unset. The other 65 blocks of group 1 hold no deleted
-# row and were set before the hold: they keep their bits. Blocks 516..583 are flipped by this
+# row and were set before the hold: they keep their bits. Group 2's blocks are flipped by this
 # VACUUM and stay all-visible under the lock: they keep theirs too.
 KEEP_G1="SELECT b FROM generate_series(1, 67) b"
 KEEP_DEL="SELECT b FROM (VALUES (1), (5)) v(b)"
 KEEP_CLEAN="SELECT b FROM generate_series(1, 67) b WHERE b NOT IN (1, 5)"
-KEEP_G2="SELECT b FROM generate_series(516, 583) b"
+KEEP_G2="SELECT b FROM generate_series((SELECT ((min(rn) + 290) / 291)::int FROM (SELECT (ctid::text::point)[0]::bigint * 291 + (ctid::text::point)[1]::bigint - 1 AS rn FROM vr_keep WHERE id BETWEEN 20001 AND 40000) g), (SELECT ((max(rn) + 1) / 291 - 1)::int FROM (SELECT (ctid::text::point)[0]::bigint * 291 + (ctid::text::point)[1]::bigint - 1 AS rn FROM vr_keep WHERE id BETWEEN 20001 AND 40000) g)) b"
 keep_vis() { echo "SELECT count(*) FILTER (WHERE pgcolumnar.vm_is_visible('vr_keep', b)) FROM ($1) t"; }
 vm_mid vr_keep 20000 "DELETE FROM vr_keep WHERE id BETWEEN 300 AND 400 OR id BETWEEN 1500 AND 1600;" \
 	"SELECT ($(keep_vis "$KEEP_G1")) || '|' || ($(keep_vis "$KEEP_G2"));" \
@@ -524,6 +527,8 @@ vm_mid vr_keep 20000 "DELETE FROM vr_keep WHERE id BETWEEN 300 AND 400 OR id BET
 	"$(keep_vis "$KEEP_CLEAN");" \
 	"INSERT INTO vr_keep SELECT g, g FROM generate_series(20001, 40000) g;"
 vm_fresh="$(q "$(keep_vis "$KEEP_G2");")"
+check "#2170 premise: delete between vacuum's two steps: group 2 spans 68 whole blocks" \
+	"$(q "SELECT count(*) FROM ($KEEP_G2) t;")" "68"
 plan="$(q "EXPLAIN (COSTS OFF) SELECT count(*) FROM vr_keep WHERE id BETWEEN 1 AND 40000;")"
 case "$plan" in
 *'Index Only Scan'*)

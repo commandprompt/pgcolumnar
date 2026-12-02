@@ -517,14 +517,18 @@ returning no rows.
   foreign key queues such events. Run `SET CONSTRAINTS ALL IMMEDIATE` first,
   or run the rewrite in a transaction of its own. PostgreSQL's `CLUSTER` and
   `VACUUM FULL` refuse the same case.
-- The writer reserves row numbers one whole row group at a time. A row group that
-  it flushes with fewer than `stripe_row_limit` rows therefore leaves a gap in
-  the row-number space. The space is finite. A row number maps to an item
-  pointer, so about 1.25 trillion row numbers exist at the default 8 kB block
-  size. Every transaction that writes to the table uses up at least
-  `stripe_row_limit` of them, however few rows it writes. At the default 150000
-  that is about 8.3 million writing transactions; at the largest
-  `stripe_row_limit`, 2147483647, it is 582. When the next reservation would
+- The writer reserves row numbers one whole row group at a time. A row group
+  may hold fewer than `stripe_row_limit` rows. Its flush then gives back the
+  unused row numbers from the next block on, unless another writer has
+  reserved since (#2180). A statement that fails after it reserved, or a
+  savepoint rolled back over it, gives back nothing, and leaves a gap of a whole
+  `stripe_row_limit`. A block holds 291 row numbers at the default 8 kB block
+  size. The space is finite. A row number maps to an item pointer, so
+  about 1.25 trillion row numbers exist at the default block size. A
+  transaction that writes alone uses up at least one block, however few rows it
+  writes: room for about 4.3 billion single-row transactions. Writers whose
+  row groups overlap in time can each leave a gap of up to `stripe_row_limit`
+  row numbers. When the next reservation would
   pass the end, the write fails with SQLSTATE 54000 ("has run out of row
   numbers"). Run `pgcolumnar.vacuum` on the table to renumber its rows and free
   the space again (#2073). A table written by an older version may already hold
