@@ -2998,18 +2998,26 @@ guard_tests 931
 # deadlock a writer; inside REPEATABLE READ it refuses past its snapshot (40001); it works around an open DELETE;
 # it refuses with a pending deferred trigger (55006); and the argument checks, by collection over the cluster files
 # (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7214 -> 7236 for #2313: 22 tests in the new test_vacuum_vm_size.py (seven premises: the gapped
+# cluster_tests 7214 -> 7312 for #2317's 98 tests in the new test_cursor_table_in_use.py: two premises, and for
+# each of twelve arms (six cursor shapes, the custom scan on and off) a plan premise, TRUNCATE, ALTER COLUMN TYPE,
+# CREATE INDEX and CLUSTER under an open cursor, TRUNCATE after FETCH ALL, the cursor's answer, and DDL after CLOSE
+# (96), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7312 -> 7316 for the review of #2321: per node, a cursor closed before COMMIT and one open at COMMIT
+# leave no relcache reference leak warning (4), by collection over the cluster files.
+# cluster_tests 7316 -> 7321 for #2104: test_tablesample.py's 8 tests, which pinned the 0A000 refusal, become 13 that
+# pin the sample, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7321 -> 7343 for #2313: 22 tests in the new test_vacuum_vm_size.py (seven premises: the gapped
 # table's rows and highest block, three index-only plans, the vm_selftest growth, the writes after VACUUM; three
 # VACUUM retry budgets, the fork's size on the gapped table, its index-only answer, the heap fetches past and below the
 # bound, the dense table's 0 heap fetches, TRUNCATE false, the shrink, the high bit, the shrunk table's 0 heap
 # fetches, and three answers after writes). By collection over the cluster files (the complement of NO_CLUSTER, as
 # ci.yml derives it).
-# cluster_tests 7236 -> 7238 for #2313's review round: a premise that the server runs at wal_level replica or above,
+# cluster_tests 7343 -> 7345 for #2313's review round: a premise that the server runs at wal_level replica or above,
 # and that no backend is terminated by a signal during the shrinking VACUUM (the truncation, taken under
 # PROC_IN_VACUUM, aborted every cassert build). By collection over the cluster files (the complement of NO_CLUSTER,
 # as ci.yml derives it).
-# cluster_tests 7238 -> 7246 for #2313's second review round: VACUUM (TRUNCATE false) keeps the fork within the
+# cluster_tests 7345 -> 7353 for #2313's second review round: VACUUM (TRUNCATE false) keeps the fork within the
 # bound, and a VACUUM with a reader holding the table open does not wait for the truncation's lock, with their
 # five premises and the shrink once the reader is gone. By collection over the cluster files (the complement of
 # NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7246
+cluster_tests 7353

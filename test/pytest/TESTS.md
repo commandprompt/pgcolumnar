@@ -251,7 +251,7 @@ behaviour, the source of that number is named.
 - [203. test_bloom_sizing.py: a bloom filter is sized by its distinct count, and still skips](#203-test_bloom_sizingpy-a-bloom-filter-is-sized-by-its-distinct-count-and-still-skips)
 - [204. test_vacuum_sorted_gate.py: pgcolumnar.vacuum_sorted skips its rewrite only when there is nothing to do](#204-test_vacuum_sorted_gatepy-pgcolumnarvacuum_sorted-skips-its-rewrite-only-when-there-is-nothing-to-do)
 - [205. test_ungrouped_vector_agg.py: the ungrouped vectorized aggregate returns what core Agg returns](#205-test_ungrouped_vector_aggpy-the-ungrouped-vectorized-aggregate-returns-what-core-agg-returns)
-- [206. test_tablesample.py: TABLESAMPLE on a columnar table raises 0A000](#206-test_tablesamplepy-tablesample-on-a-columnar-table-raises-0a000)
+- [206. test_tablesample.py: TABLESAMPLE on a columnar table returns a sample](#206-test_tablesamplepy-tablesample-on-a-columnar-table-returns-a-sample)
 - [207. test_bloom_setting.py: enable_bloom_filter governs the write side too](#207-test_bloom_settingpy-enable_bloom_filter-governs-the-write-side-too)
 - [208. test_sorted_mark_rename.py: a table's ordering mark follows a column rename](#208-test_sorted_mark_renamepy-a-tables-ordering-mark-follows-a-column-rename)
 - [209. test_sort_status_privilege.py: sort_status answers whoever may SELECT the table, and only them](#209-test_sort_status_privilegepy-sort_status-answers-whoever-may-select-the-table-and-only-them)
@@ -423,7 +423,8 @@ behaviour, the source of that number is named.
 - [375. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use](#375-test_row_number_givebackpy-a-short-transaction-gives-back-the-row-numbers-it-did-not-use)
 - [376. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes](#376-test_scan_self_visibilitypy-a-sequential-scan-does-not-see-its-own-or-a-later-commands-writes)
 - [377. test_row_group_merge.py: merge_small_groups merges runs of small row groups online](#377-test_row_group_mergepy-merge_small_groups-merges-runs-of-small-row-groups-online)
-- [378. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows](#378-test_vacuum_vm_sizepy-vacuum-bounds-the-visibility-map-by-the-tables-rows)
+- [378. test_cursor_table_in_use.py: an open cursor over a vectorized aggregate holds its table in use](#378-test_cursor_table_in_usepy-an-open-cursor-over-a-vectorized-aggregate-holds-its-table-in-use)
+- [379. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows](#379-test_vacuum_vm_sizepy-vacuum-bounds-the-visibility-map-by-the-tables-rows)
 
 ## 1. How to read a test in here
 
@@ -9491,19 +9492,30 @@ A module fixture runs the shell's steps in order. An on/off pair reads `same (VA
 | `test_the_vectorized_node_count` | premise: float8 takes the node; sum(numeric), avg(numeric) and a mixed query do not (#785) |
 | `test_a_refused_numeric_aggregate_matches_heap` | the refused queries still equal the heap mirror |
 
-## 206. test_tablesample.py: TABLESAMPLE on a columnar table raises 0A000
+## 206. test_tablesample.py: TABLESAMPLE on a columnar table returns a sample
 
-The pytest twin of `test/tablesample.sh` (ported for #1341), every check by the shell's name. The planner hooks used to replace Sample Scan with the custom scan or a vectorized aggregate, which answered every row; the contract is the error. On a private database, with serial planning pinned as the shell's cluster pins it.
+The pytest twin of `test/tablesample.sh`, with the same 41 check names (#2104). The access method's sample callbacks used to raise 0A000 "TABLESAMPLE is not supported yet". A block's rows are now the rows whose synthetic item pointer `(r / 291, r % 291 + 1)` names it; the sampler offers only the blocks some row group's row range reaches, and reads their rows through the sequential reader under the scan's snapshot. On a private database, with serial planning pinned as the shell's cluster pins it. The other session is a second connection holding its transaction open, where the shell backgrounds a psql that sleeps until it is cancelled.
+
+Red on main's code (every sampled query raises 0A000). Removal proof, in both harnesses on PG 17 and 18: the reader told to return rows the snapshot sees as deleted reddens the delete checks; ignoring the method's block choice reddens the SYSTEM count, the second-seed premise and the buffer ratio; ignoring the per-tuple test reddens the BERNOULLI counts and the #866 shapes; offering every item-pointer block up to the last row's instead of only the used ones makes the gap queries hit their 60 s statement timeout; the planner hooks taking a sampled scan again reddens the #866 shapes; the reader under SnapshotAny shows another session's uncommitted rows; removing the reader's own-command correction of the delete mask (#2267) reddens the cursor check.
 
 ### Every test
 
-A statement reads as the SQLSTATE it raised, `00000` when it ran, or `no reading` when the server could not be reached.
-
 | test | what it holds |
 | --- | --- |
-| `test_the_table_holds_its_rows` | premise: `n` has 10,000 rows |
-| `test_a_sampled_shape_raises_0a000` | count, sum, SYSTEM, a projection and a grouped query over `TABLESAMPLE` each raise 0A000 |
-| `test_a_control_raises_nothing` | an unsampled count, and the same sample on a heap table, raise nothing |
+| `test_the_sample_fixture` | premise: `tsc` (100,000 rows in 10 row groups) equals its heap copy, and SYSTEM and BERNOULLI plan a Sample Scan on it |
+| `test_a_full_sample_is_the_whole_table` | SYSTEM (100) and BERNOULLI (100) return exactly the heap copy's rows (md5), and every row SYSTEM (100) returns has the item pointer a sequential scan gives it |
+| `test_repeatable_gives_the_same_sample` | REPEATABLE (11) gives the same rows twice for SYSTEM and for BERNOULLI, and seed 12 gives other rows |
+| `test_sample_counts_and_blocks` | SYSTEM (30) returns 21,000..39,000 rows and BERNOULLI (10) 9,000..11,000, with fixed seeds; every block SYSTEM picks comes back whole; BERNOULLI (10) draws rows from every block |
+| `test_a_sample_never_shows_a_deleted_row` | after a DELETE of every seventh id, SYSTEM (100) and BERNOULLI (100) equal the heap copy and SYSTEM (50) and BERNOULLI (50) hold no deleted id; inside a transaction that deletes ids 1..1000, its samples count what its sequential scan counts, 84,857; a cursor over a SYSTEM and a BERNOULLI sample, declared before such a DELETE and fetched after it, still returns 85,715 rows (#2267) |
+| `test_an_insert_never_samples_its_own_rows` | `INSERT INTO tsi SELECT * FROM tsi TABLESAMPLE SYSTEM (100)`, then the same with BERNOULLI (100), at `stripe_row_limit` 1000: 3000 rows become 6000, then 12000 |
+| `test_a_sample_ignores_another_sessions_uncommitted_writes` | another connection inserts 1000 rows and deletes the multiples of 11, flushes them by reading the table, and stays open: no inserted row appears in SYSTEM (100) or BERNOULLI (100), both still equal the committed rows, and the holder itself sees 78,832 |
+| `test_a_sample_over_a_gap_in_the_row_numbers_finishes` | `tsg` holds 50,000 rows below block 1000 and 50,000 past block 3,000,000,000 (`reserve_row_numbers_test`): SYSTEM (100) and BERNOULLI (100) return exactly its rows, and SYSTEM (30) and BERNOULLI (10) sane counts, each under a 60 s statement timeout |
+| `test_an_empty_table_samples_nothing` | SYSTEM (100) and BERNOULLI (100) return no rows from an empty table, nor from one whose 2000 rows are all deleted |
+| `test_a_low_system_percentage_reads_fewer_buffers` | premise: `tsb` spans 100 row groups; SYSTEM (1) REPEATABLE (4) reads the same number of buffers twice, and under a quarter of SYSTEM (100)'s |
+| `test_planner_hooks_leave_a_sample_to_sample_scan` | a sampled count, sum, projection and grouping each plan a Sample Scan with no custom scan (#866), and each answers about 1000 of `n`'s 10,000 rows |
+| `test_analyze_is_unaffected_by_sampling` | ANALYZE of `tsb` records 100,000 rows and `n_distinct` -1, before and after sample scans of it |
+| `test_tsm_system_rows_returns_exactly_n_rows` | SYSTEM_ROWS (500) returns 500 distinct live rows; SYSTEM_ROWS (200000) returns every live row; SYSTEM_ROWS (500) over the gap returns 500; SYSTEM_ROWS (10) on an empty table returns none. Declared unrunnable when the major has no `tsm_system_rows` |
+
 ## 207. test_bloom_setting.py: enable_bloom_filter governs the write side too
 
 The pytest twin of `test/bloom_setting.sh` (ported for #1341), every check by the shell's name. The setting was consulted only by the reader, so turning it off still hashed every value and stored a filter for every chunk. With it off nothing is written, a chunk written with no filter still answers equality in both directions, and a projection, written through its own write state, gets its own filters.
@@ -16272,7 +16284,32 @@ Removal proof, in both harnesses on PG 17, with the same checks red in each (19 
 | `test_merge_refuses_min_fill_above_one` | `min_fill` 1.5: 22023 |
 | `test_merge_refuses_a_table_that_is_not_columnar` | a heap table: 42809 |
 
-## 378. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows
+## 378. test_cursor_table_in_use.py: an open cursor over a vectorized aggregate holds its table in use
+
+The twin of `test/cursor_table_in_use.sh`, with the same 102 check names (#2317). `CheckTableNotInUse` refuses TRUNCATE, `ALTER TABLE ... TYPE`, CREATE INDEX and CLUSTER on a table that an open cursor of the session still reads, and it counts relcache references. The vectorized aggregate nodes have scanrelid 0, so core never opens their base relation, and `PgColumnarBeginAggScan` and `PgColumnarBeginGroupAggScan` closed the one reference they took before returning. Both now keep it open until End.
+
+Each test runs over twelve arms, `<arm>` = one of six cursor shapes with `pgcolumnar.enable_custom_scan` on or off: the count(*) metadata fold, the filtered scan fold, the grouped aggregate, the join fold, the approx_count_distinct sketch, and the plain custom scan (which core opens, and was never affected). Each measurement runs the same statement on a pgcolumnar table and on a heap table with the same 5000 rows and asserts both. VACUUM FULL has no arm: it cannot run in a transaction block (25001), and a cursor without WITH HOLD lives only in one. CLUSTER is not asserted after CLOSE, because pgcolumnar refuses it with 0A000 on its own (#2103).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build: on main the 30 checks of the five aggregate arms with the custom scan on are red (every one but the premise and the after-CLOSE control); with `PgColumnarBeginAggScan` closing the relation again, the 24 of the four ungrouped shapes are red; with `PgColumnarBeginGroupAggScan` closing it again, the grouped aggregate's 6; with the ungrouped node dropping the reference once it is exhausted, the four ungrouped after-`FETCH ALL` checks; with the grouped node doing the same, the grouped one; with both End callbacks never closing the relation, the four relcache-leak checks.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_cursor_suites_reader_reports_a_clean_call` | premise: the reader reads `ok` for `SELECT 1` |
+| `test_the_cursor_suites_reader_reports_an_errors_sqlstate` | premise: the reader reads 22012 for `SELECT 1/0` |
+| `test_the_cursor_has_the_shape_under_test[<arm>]` | premise, per arm: with the custom scan on, `EXPLAIN DECLARE` of the cursor shows the shape's own line (`Columnar Vectorized Aggregates`, `Columnar Batch Fold: yes`, `Columnar Vectorized Group Keys`, `Columnar Join Fold: yes`, or the plain `PgColumnarScan on cu_c`); with it off, no `PgColumnarScan` at all |
+| `test_truncate_under_an_open_cursor_is_refused[<arm>]` | `TRUNCATE` in the transaction of an open cursor is refused with 55006 on the pgcolumnar table and on heap. On main, with the custom scan on, the five aggregate arms run it (CLUSTER reaches pgcolumnar's own 0A000 refusal instead) |
+| `test_alter_column_type_under_an_open_cursor_is_refused[<arm>]` | `ALTER TABLE ... ALTER COLUMN v TYPE bigint` in the transaction of an open cursor is refused with 55006 on the pgcolumnar table and on heap. On main, with the custom scan on, the five aggregate arms run it (CLUSTER reaches pgcolumnar's own 0A000 refusal instead) |
+| `test_create_index_under_an_open_cursor_is_refused[<arm>]` | `CREATE INDEX` in the transaction of an open cursor is refused with 55006 on the pgcolumnar table and on heap. On main, with the custom scan on, the five aggregate arms run it (CLUSTER reaches pgcolumnar's own 0A000 refusal instead) |
+| `test_cluster_under_an_open_cursor_is_refused[<arm>]` | `CLUSTER ... USING` the id index in the transaction of an open cursor is refused with 55006 on the pgcolumnar table and on heap. On main, with the custom scan on, the five aggregate arms run it (CLUSTER reaches pgcolumnar's own 0A000 refusal instead) |
+| `test_truncate_after_the_cursor_fetched_every_row_is_refused[<arm>]` | after `FETCH ALL`, the cursor is still open and `TRUNCATE` is still refused with 55006, as on heap |
+| `test_the_cursor_reads_heaps_answer[<arm>]` | with `TRUNCATE` and the `ALTER TYPE` each tried under the cursor in a `DO` block that catches 55006, `FETCH ALL` returns heap's rows, the snapshot at DECLARE. On main the count(*) arm reads 0, the grouped arm no rows |
+| `test_ddl_after_close_succeeds[<arm>]` | control: after `CLOSE`, `TRUNCATE`, the `ALTER TYPE` and `CREATE INDEX` all succeed, on both tables |
+| `test_a_closed_cursor_leaks_no_relcache_reference[<node>]` | per node (the ungrouped and the grouped aggregate, custom scan on): a cursor fetched, closed and committed brings no `relcache reference leak` (PG 15, 16) or `resource was not closed` (PG 17 on) WARNING to the client (jdatcmd, review of #2321). Red with both End callbacks never closing the relation |
+| `test_a_cursor_open_at_commit_leaks_no_relcache_reference[<node>]` | the same with the cursor still open at COMMIT, so portal cleanup runs End |
+
+## 379. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows
 
 The twin of `test/vacuum_vm_size.sh`, with the same 32 check names (#2313). The fork holds two bits per synthetic block (row number / 291), so before #2313 it reached the highest block an all-visible row group covers: 1300 rows past a gap of row numbers gave a 529 MB fork. Lazy VACUUM now sets bits only below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) VM pages, and truncates a longer fork unless `VACUUM (TRUNCATE false)` says not to.
 
