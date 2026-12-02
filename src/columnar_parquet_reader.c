@@ -6783,7 +6783,7 @@ pq_partition_root(const char *path)
 		 * glob(3) reads a backslash as quoting the next character and returns
 		 * the names unquoted, so the root is the head before the first
 		 * unquoted metacharacter, with its quoting removed: the files of
-		 * a\b/*.parquet start with ab/, not a\b/.
+		 * a\b/x?.parquet start with ab/, not a\b/.
 		 */
 		const char *c;
 		char	   *head;
