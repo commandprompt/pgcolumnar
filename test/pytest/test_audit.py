@@ -4,8 +4,9 @@
 Six blocks, as in the shell: ADD COLUMN after data exists reads the missing value
 (NULL, or the constant default) through every read path; chunk-group skipping does
 not use a predicate under another collation; set_options refuses an out-of-range
-limit, a heap table and a partitioned parent, each with its own guard's message,
-and records a valid call; a parallel CREATE INDEX completes, leaks no relation
+limit and a heap table, each with its own guard's message, records a pgcolumnar
+partitioned parent's defaults and loses the row on DROP (#2115), and records a
+valid call; a parallel CREATE INDEX completes, leaks no relation
 reference and indexes every row once; a write buffer opened before ADD COLUMN in the
 same transaction keeps the values written into the new column; and a same-statement
 duplicate against a unique index is rejected rather than spun on.
@@ -189,13 +190,18 @@ def au(pgc_cluster):
             _run(dsn, ["CREATE TABLE opt_part (id int, v text) PARTITION BY RANGE (id) USING pgcolumnar"])
             r["part premise"] = _value(dsn, "SELECT c.relkind::text || '/' || a.amname FROM pg_class c "
                                             "JOIN pg_am a ON a.oid = c.relam WHERE c.relname = 'opt_part'")
-            r["rej part"] = _refusal(dsn, "SELECT pgcolumnar.set_options('opt_part'::regclass, chunk_group_row_limit => 1000)",
-                                     "is not a columnar table")
+            # #2115: the parent may hold its partitions' defaults, and DROP takes the row
+            _run(dsn, ["SELECT pgcolumnar.set_options('opt_part'::regclass, chunk_group_row_limit => 1000)"])
             r["part recorded"] = _value(dsn, "SELECT count(*) FROM pgcolumnar.options WHERE regclass = 'opt_part'::regclass")
+            part_oid = _value(dsn, "SELECT 'opt_part'::regclass::oid")
             _run(dsn, ["CREATE TABLE opt_part_1 PARTITION OF opt_part FOR VALUES FROM (0) TO (100)"])
             _run(dsn, ["SELECT pgcolumnar.set_options('opt_part_1'::regclass, chunk_group_row_limit => 1000)"])
             r["leaf recorded"] = _value(dsn, "SELECT count(*) FROM pgcolumnar.options WHERE regclass = 'opt_part_1'::regclass")
             _run(dsn, ["DROP TABLE opt_part"])
+            left = (_value(dsn, f"SELECT count(*) FROM pgcolumnar.options WHERE regclass::oid = {part_oid}")
+                    if part_oid.isdigit() else "no oid read")
+            r["part dropped"] = f"{left}|{part_oid}"
+            r["part oid"] = part_oid if part_oid.isdigit() else "an oid"
         elif isinstance(major, str) and major.isdigit():
             r["decline"] = f"PG{int(major) // 10000} refuses PARTITION BY ... USING pgcolumnar"
         # One statement per call, as the shell runs them: a failed set_options must not
@@ -347,14 +353,15 @@ def test_audit_a_partitioned_parent_carries_the_am(au, expect):
                     "premise: this major really lets a partitioned parent carry the AM")
 
 
-def test_audit_reject_set_options_on_a_partitioned_parent(au, expect):
+def test_audit_set_options_on_a_partitioned_parent_records_its_defaults(au, expect):
     if _partitioned(au, expect):
-        expect.text(au["rej part"], "rejected", "reject set_options on a partitioned parent")
+        expect.text(au["part recorded"], "1", "set_options on a pgcolumnar partitioned parent records its defaults (#2115)")
 
 
-def test_audit_nothing_was_recorded_for_the_partitioned_parent(au, expect):
+def test_audit_drop_leaves_no_options_row_for_the_partitioned_parent(au, expect):
     if _partitioned(au, expect):
-        expect.text(au["part recorded"], "0", "nothing was recorded for the partitioned parent")
+        expect.text(au["part dropped"], f"0|{au['part oid']}",
+                    "and DROP TABLE leaves no options row behind for the partitioned parent")
 
 
 def test_audit_the_partition_itself_is_still_accepted(au, expect):

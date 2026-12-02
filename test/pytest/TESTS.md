@@ -428,6 +428,7 @@ behaviour, the source of that number is named.
 - [380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved](#380-test_moved_row_conflictpy-do-nothing-skips-a-row-an-online-rewrite-moved)
 - [381. test_set_tablespace.py: SET TABLESPACE moves a columnar table](#381-test_set_tablespacepy-set-tablespace-moves-a-columnar-table)
 - [382. test_bitmap_scan.py: bitmap heap scans on a columnar table](#382-test_bitmap_scanpy-bitmap-heap-scans-on-a-columnar-table)
+- [383. test_create_with_options.py: storage options in CREATE TABLE ... WITH and ALTER TABLE ... SET, and a partitioned parent's defaults](#383-test_create_with_optionspy-storage-options-in-create-table--with-and-alter-table--set-and-a-partitioned-parents-defaults)
 
 ## 1. How to read a test in here
 
@@ -12297,7 +12298,7 @@ Every test makes one check, by the shell's name. Readings are computed once, in 
 
 ## 280. test_audit.py: the bug-audit regressions hold, and each refusal is its own guard's
 
-The twin of `test/audit.sh` (#965). ADD COLUMN after data exists reads the missing value through every read path; chunk-group skipping does not use a predicate under another collation; set_options refuses out-of-range limits, a heap table and (PostgreSQL 17 and later) a partitioned parent, each with its own guard's message, and records a valid call; a parallel CREATE INDEX completes, leaks no relation reference and indexes each row once; a write buffer opened before ADD COLUMN in the same transaction keeps the values written into the new column; a same-statement duplicate against a unique index is rejected rather than spun on.
+The twin of `test/audit.sh` (#965). ADD COLUMN after data exists reads the missing value through every read path; chunk-group skipping does not use a predicate under another collation; set_options refuses out-of-range limits and a heap table, each with its own guard's message, records (PostgreSQL 17 and later) a pgcolumnar partitioned parent's defaults and loses that row on DROP (#2115), and records a valid call; a parallel CREATE INDEX completes, leaks no relation reference and indexes each row once; a write buffer opened before ADD COLUMN in the same transaction keeps the values written into the new column; a same-statement duplicate against a unique index is rejected rather than spun on.
 
 ### Every test
 
@@ -12325,8 +12326,8 @@ One check per test, each by the shell's name, every reading a value (a failed qu
 | `test_audit_the_sqlstate_probe_reads_a_known_code` | premise: the SQLSTATE probe reads a known code |
 | `test_audit_set_options_on_a_heap_raises_42809` | set_options on a non-columnar relation raises 42809, not P0001 |
 | `test_audit_a_partitioned_parent_carries_the_am` | premise: this major really lets a partitioned parent carry the AM |
-| `test_audit_reject_set_options_on_a_partitioned_parent` | reject set_options on a partitioned parent |
-| `test_audit_nothing_was_recorded_for_the_partitioned_parent` | nothing was recorded for the partitioned parent |
+| `test_audit_set_options_on_a_partitioned_parent_records_its_defaults` | set_options on a pgcolumnar partitioned parent records its defaults (#2115) |
+| `test_audit_drop_leaves_no_options_row_for_the_partitioned_parent` | and DROP TABLE leaves no options row behind for the partitioned parent |
 | `test_audit_the_partition_itself_is_still_accepted` | the partition itself is still accepted |
 | `test_audit_valid_options_delete_works` | valid options delete works |
 | `test_audit_the_same_call_on_a_columnar_table_is_recorded` | the same call on a columnar table is recorded |
@@ -16543,3 +16544,20 @@ Removal proof, the same failing checks in both harnesses, each mutant a `make cl
 | `test_bitmap_last_block_buffers` | it reads at most twice the buffers of a full block: a row number no row group holds skips to the next group's first row instead of a catalog read per row |
 | `test_bitmap_per_group_buffers` | 291 rows of one group read at most twice the buffers of one row of it; decoding per row instead of per group fails it |
 | `test_bitmap_no_crash` | no `terminated by signal` in the server log during the module |
+
+## 383. test_create_with_options.py: storage options in CREATE TABLE ... WITH and ALTER TABLE ... SET, and a partitioned parent's defaults
+
+The twin of `test/create_with_options.sh`, with the same check names (#2115). Core checks `WITH (...)` and `ALTER TABLE ... SET (...)` against heap's storage parameters for every table access method, so pgcolumnar's nine options failed with 22023 `unrecognized parameter`, and a partitioned parent could hold none. The utility hook now takes pgcolumnar's names out of the statement when the target uses pgcolumnar, and stores them through `set_options` in `pgcolumnar.options`, never in `pg_class.reloptions`. On PostgreSQL 17 and later a pgcolumnar partitioned parent may hold options, which `CREATE TABLE ... PARTITION OF` and `ATTACH PARTITION` (so `partition_create_ahead`) copy into each new pgcolumnar partition.
+
+One test per check, so a build without the feature reports every red by name. All measurements come from one module fixture on a private database, in the shell's order. Each option arm asserts the effect on the next write beside a control table with no options: row groups, chunk groups, block codecs, stored bytes, a sketch, and what `expire()` and `vacuum_sorted()` do. On PostgreSQL 15 and 16 the eighteen `test_a_pgcolumnar_parents_defaults` cases decline UNSUPPORTED_MAJOR, because core refuses `PARTITION BY ... USING`.
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, with the same names red in both: on main (d7de997f) 63 checks are red. Five mutants of the fix: `PgColumnarOptionsBefore` never stripping a CREATE TABLE's options, 45 red; `pgcolumnar_inherit_options` returning before the copy, 8; `ALTER TABLE ... RESET` never clearing the row, 7; the drop hook skipping a partitioned table again, 1 (and audit's DROP arm); the rename follower skipping a partitioned parent, 2. A sixth, applying a partition's own WITH before the parent's defaults, is equivalent: the copy fills only NULL columns, so both orders write the same row, and nothing reddens. Green on PG 15 to 19.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_check[<key>]` | one row of `CHECKS` per shell check, outside the PG 17 arms: the readers, the controls, each option given in `CREATE TABLE ... WITH` and its effect, the row WITH writes against set_options' row for the same values, `pg_class.reloptions` left alone and a core option beside them still reaching it, `default_table_access_method`, a temporary table, `IF NOT EXISTS`, `CREATE TABLE AS` still refused (pinned, out of scope), the refusals (heap table, misspelt name, a name twice, a non-integer, no value, nothing left behind), `ALTER TABLE ... SET`/`RESET` with their effect and with set_options and reset_options editing the same row, `RESET` with a value (42601), a non-owner (42501), `IF EXISTS`, a heap table, a matview, a partitioned parent without pgcolumnar, and the pg_dump round trip (no WITH clause in the dump, restore exit 0, every options row carried, a restored table still writing with its options) |
+| `test_every_door_refuses_a_bad_value_as_set_options_does[<option>]` | per option: one bad value is refused by `CREATE TABLE ... WITH`, `ALTER TABLE ... SET` and `set_options` with the same SQLSTATE (22023, but P0001 for `sort_by`, as native_sort_by pins, and 42703 for `sketch_columns`) |
+| `test_the_server_major_is_known` | premise: the server major reads as a number, so the PG 17 floor can be applied |
+| `test_a_pgcolumnar_parents_defaults[<key>]` | PG 17 on: a pgcolumnar parent created `WITH (...)` records the defaults; `PARTITION OF` copies them, and 5000 rows then make 5 uncompressed row groups; a partition's own WITH wins; `ATTACH PARTITION` fills only what the table left unset; every partition `partition_create_ahead` makes gets them; a heap partition gets none; set_options, `ALTER TABLE ... SET`/`RESET` and reset_options work on the parent and do not reach existing partitions; a rename on the parent follows into its `ttl_column`, a drop clears the retention; a sub-partitioned parent gets them and passes them on; DROP removes every row of the tree |

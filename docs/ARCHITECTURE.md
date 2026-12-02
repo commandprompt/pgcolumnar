@@ -328,6 +328,18 @@ that declares a retention, in a transaction of its own. It calls only these
 `ShareUpdateExclusiveLock` verbs, and it registers as an
 autovacuum-kind process so it yields to a stronger lock a session requests.
 
+### columnar_reloptions.c
+Storage options in `CREATE TABLE ... WITH (...)` and `ALTER TABLE ... SET/RESET
+(...)`, and a partitioned parent's defaults for its new partitions (#2115). Core
+checks storage parameters against heap's list for every table access method, so
+the utility hook takes pgcolumnar's option names out of a copy of the statement
+when the target uses pgcolumnar, lets core run what is left, and stores them
+through `pgcolumnar.set_options` (RESET clears the catalog columns). They live in
+`pgcolumnar.options` only, never in `pg_class.reloptions`. The object-access hook
+reports the relation a CREATE TABLE made. On PostgreSQL 17 and later, `CREATE
+TABLE ... PARTITION OF` and `ATTACH PARTITION` copy a pgcolumnar parent's row into
+a new pgcolumnar partition, filling only the columns it left NULL.
+
 ### columnar_unique.c
 Concurrent unique-key insert serialization (issue #5). Before a freshly inserted
 row is handed back to the executor's index maintenance, the table-AM insert
