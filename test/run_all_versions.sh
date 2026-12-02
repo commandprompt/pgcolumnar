@@ -276,6 +276,7 @@ SUITES=(
 	parquet_export
 	parquet_export_stats
 	parquet_import
+	parquet_level_bounds
 	parquet_level_width
 	parquet_nested
 	parquet_nested_import

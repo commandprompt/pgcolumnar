@@ -3046,4 +3046,8 @@ guard_tests 915
 # ALTER TABLE ... SET and RESET (15); a partitioned parent without pgcolumnar (2); the server-major premise (1); a
 # pgcolumnar parent's defaults reaching new partitions, PG 17 on (18); and a pg_dump round trip (6), by collection
 # over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7604
+# cluster_tests 7604 -> 7636 for #2332: 32 tests in the new test_parquet_level_bounds.py (six premises, six reads
+# of the intact and REQUIRED files against pyarrow, ten malformed files refused through read_parquet, three
+# import_parquet, three foreign-table and two iceberg_scan tests, and two survival checks), by collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7636

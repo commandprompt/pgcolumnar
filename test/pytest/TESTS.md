@@ -429,6 +429,7 @@ behaviour, the source of that number is named.
 - [381. test_set_tablespace.py: SET TABLESPACE moves a columnar table](#381-test_set_tablespacepy-set-tablespace-moves-a-columnar-table)
 - [382. test_bitmap_scan.py: bitmap heap scans on a columnar table](#382-test_bitmap_scanpy-bitmap-heap-scans-on-a-columnar-table)
 - [383. test_create_with_options.py: storage options in CREATE TABLE ... WITH and ALTER TABLE ... SET, and a partitioned parent's defaults](#383-test_create_with_optionspy-storage-options-in-create-table--with-and-alter-table--set-and-a-partitioned-parents-defaults)
+- [384. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#384-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
 
 ## 1. How to read a test in here
 
@@ -16561,3 +16562,34 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, 
 | `test_every_door_refuses_a_bad_value_as_set_options_does[<option>]` | per option: one bad value is refused by `CREATE TABLE ... WITH`, `ALTER TABLE ... SET` and `set_options` with the same SQLSTATE (22023, but P0001 for `sort_by`, as native_sort_by pins, and 42703 for `sketch_columns`) |
 | `test_the_server_major_is_known` | premise: the server major reads as a number, so the PG 17 floor can be applied |
 | `test_a_pgcolumnar_parents_defaults[<key>]` | PG 17 on: a pgcolumnar parent created `WITH (...)` records the defaults; `PARTITION OF` copies them, and 5000 rows then make 5 uncompressed row groups; a partition's own WITH wins; `ATTACH PARTITION` fills only what the table left unset; every partition `partition_create_ahead` makes gets them; a heap partition gets none; set_options, `ALTER TABLE ... SET`/`RESET` and reset_options work on the parent and do not reach existing partitions; a rename on the parent follows into its `ttl_column`, a drop clears the retention; a sub-partitioned parent gets them and passes them on; DROP removes every row of the tree |
+
+## 384. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt
+
+The twin of `test/parquet_level_bounds.sh`, with the same check names (#2332). The level decoder never compared a decoded definition or repetition level with the column's maximum. A definition level above it failed the `== max_def` test that marks a value present, so the entry read as NULL, or for a list column as a list of whatever the page held, and a repetition level above it read as a continuation: `read_parquet`, `import_parquet`, the foreign table and `iceberg_scan` returned wrong rows with no error, where pyarrow refuses the file. Each level run is now bounded, and a level above the maximum raises XX001 whose detail names the target column, the Parquet leaf, the page version, the level and the maximum.
+
+The files come from `test/craft_parquet_level_bounds.py`: each malformed file is a pyarrow file with one run of levels rewritten in place, keeping the count of entries at the maximum, so the level is the only fault. The cases are a flat optional column's RLE run (a 1-bit bit-packed run cannot hold a level above 1), a list column's RLE and bit-packed definition runs, and two RLE repetition runs, one at a record's start and one inside a list, each in DATA_PAGE and DATA_PAGE_V2 pages; and the committed Iceberg warehouse with one data file rewritten uncompressed, intact and with its `id` levels set to 2. The premises read each file's runs back with the crafter's own decoder. The intact files hold levels AT the maximum, so a bound one too tight refuses them. A hand-built REQUIRED column's DATA_PAGE_V2 page with a level section reads as pyarrow reads it, since a 0-bit width holds no level above 0.
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, with the same names red in both: on main (97986f74) 15 checks are red, every refusal arm. Five mutants on PG 18: repetition levels unbounded, 6 red; the bound skipped on DATA_PAGE_V2 pages, 7; `>=` for `>`, 12 (the six intact reads and the Iceberg read among them); the bit-packed flag never set, 2; the RLE-run bound removed, 13.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_each_malformed_file_holds_a_level_one_above_its_maximum` | premise: the ten malformed files hold a level one above the maximum, in the stream, run kind and page version each names |
+| `test_the_malformed_iceberg_data_file_holds_level_2` | premise: the Iceberg data file's `id` RLE run holds level 2 where the maximum is 1 |
+| `test_every_intact_level_stream_reaches_its_maximum` | premise: the intact flat, list (both streams) and Iceberg files reach their maximum and never pass it |
+| `test_the_list_file_holds_rle_and_bit_packed_runs` | premise: the list file's definition levels hold both run kinds |
+| `test_the_required_page_carries_level_bytes` | premise: the REQUIRED file's page carries 3 level bytes, its control none |
+| `test_every_oracle_table_holds_the_rows_pyarrow_read` | premise: five heap tables hold the 200 rows pyarrow read |
+| `test_each_intact_file_reads_as_pyarrow_reads_it[<file>]` | the intact flat and list files in both page versions, the REQUIRED control, and the REQUIRED page with a level section, by an md5 over every row |
+| `test_each_level_above_the_maximum_is_refused[<file>]` | each of the ten malformed files through `read_parquet`: XX001, row group 0, the target column, and the level and maximum named |
+| `test_import_parquet_loads_the_intact_flat_file` | `import_parquet` loads the intact file as pyarrow reads it |
+| `test_import_parquet_refuses_a_definition_level_above_the_maximum` | XX001 naming the level, and no row loaded |
+| `test_import_parquet_refuses_a_repetition_level_above_the_maximum` | the same for a repetition level, DATA_PAGE_V2 |
+| `test_the_foreign_table_reads_the_intact_list_file` | the foreign table reads the intact list file as pyarrow reads it |
+| `test_the_foreign_table_refuses_a_definition_level_above_the_maximum` | XX001 naming the level |
+| `test_the_foreign_table_refuses_a_repetition_level_above_the_maximum` | XX001 naming the level |
+| `test_iceberg_scan_reads_the_rewritten_table` | `iceberg_scan` reads the five rows with the uncompressed data file |
+| `test_iceberg_scan_refuses_a_definition_level_above_the_maximum` | XX001 naming column `id` and the level |
+| `test_no_backend_died_reading_the_malformed_files` | the server answers and its log's "terminated by signal" count did not move |
+| `test_no_backend_died_in_the_whole_suite` | the same from the fixture's start |
