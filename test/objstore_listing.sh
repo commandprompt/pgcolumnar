@@ -447,8 +447,9 @@ MIX_TYPE='42804: Parquet column 0 physical type is not compatible with target co
 check "read_parquet over a prefix names the object whose column type does not match" \
 	"$(refusal_detail "SELECT count(*) FROM pgcolumnar.read_parquet('s3://$BUCKET/mix/') AS t(id int8)")" \
 	"$MIX_TYPE | DETAIL: The mismatched file is \"s3://$BUCKET/mix/f02.parquet\"."
+# match_by position: by name (#2109) the extra column is simply not read.
 check "read_parquet over a glob names the object with an extra column" \
-	"$(refusal_detail "SELECT count(*) FROM pgcolumnar.read_parquet('s3://$BUCKET/wide/*.parquet') AS t(id int8)")" \
+	"$(refusal_detail "SELECT count(*) FROM pgcolumnar.read_parquet('s3://$BUCKET/wide/*.parquet', match_by => 'position') AS t(id int8)")" \
 	"42804: Parquet file has 2 leaf columns, target table expands to 1 | DETAIL: The mismatched file is \"s3://$BUCKET/wide/f01.parquet\"."
 check "read_parquet by field id over a prefix names the object whose column type does not match" \
 	"$(refusal_detail "SELECT count(*) FROM pgcolumnar.read_parquet('s3://$BUCKET/mix/', ARRAY[1]) AS t(id int8)")" \

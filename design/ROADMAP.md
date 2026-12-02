@@ -21,7 +21,7 @@ matrix. Gap specifications are in [gaps/](gaps/).
 | Corrupt-input decode/reader hardening | SECURITY_AUDIT.md |
 | Arrow/Parquet export type coverage (date/time/timestamp/uuid/numeric/json) | gaps/27-IMPL-export-type-coverage.md |
 | Arrow IPC import (`pgcolumnar.import_arrow`) | gap 27 |
-| PG18/19 coverage: generated columns, temporal constraints. REPACK investigated, and the conclusion was wrong: it does not work (#399) | POSTGRESQL_VERSION_ADOPTION.md |
+| PG18/19 coverage: generated columns, temporal constraints. REPACK investigated, and the conclusion was wrong: it did not work (#399); it works since #2103 | POSTGRESQL_VERSION_ADOPTION.md |
 | Full index-only scan (visibility-map fork, lazy vacuum, default on) | gap 28 |
 | Multiple projections (C-Store): catalog, write fan-out, planner scan, vacuum, back-fill | gap 26 piece 2 |
 | Arrow/Parquet nested export (arrays → List, composite → Struct/group) | gap 27 |
@@ -328,8 +328,12 @@ preserve the 15-19 matrix. Detail and sources in
   (`columnar_write_state.c` skips `attgenerated == 'v'`), which the same suite pins.
 - Temporal constraints (`WITHOUT OVERLAPS` in 18, `FOR PORTION OF` in 19) — done,
   covered by `test/temporal.sh` against the heap oracle, `FOR PORTION OF` gated to 19.
-- REPACK (PostgreSQL 19) — investigated, and the answer was no. It does not work on a
-  columnar table, and the error now says so (#399, #409). Not a remaining item.
+- REPACK (PostgreSQL 19) — investigated, and the answer was no: it did not work on a
+  columnar table, and the error said so (#399, #409). Reopened by #2103, because the
+  refusal also broke `vacuumdb --full` and `clusterdb`: `relation_copy_for_cluster`
+  now rewrites the table, so REPACK, CLUSTER and VACUUM FULL work. REPACK
+  (CONCURRENTLY) is still refused, by core, for every access method but heap. Done,
+  covered by `test/vacuum_full.sh` and `test/native_repack.sh`.
 - Optimizer statistics injection (PostgreSQL 18) and a btree skip-scan benchmark
   line: smaller follow-ups, still open with no measurement.
 
