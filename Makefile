@@ -23,6 +23,7 @@ OBJS = \
 	src/columnar_vacuum.o \
 	src/columnar_curve.o \
 	src/columnar_unique.o \
+	src/columnar_reloptions.o \
 	src/columnar_row_lock.o \
 	src/columnar_arrow.o \
 	src/columnar_flatbuffers.o \

@@ -65,13 +65,13 @@ check "premise: the sequential arm really plans a Seq Scan" \
 check "sequential scan sees the live set (row-emitting path)" \
 	"$(last "$SEQ SELECT count(*) FROM t WHERE v >= 0;")" "$LIVE"
 
-IDX="$NO_COLUMNAR SET enable_seqscan=off; SET enable_indexonlyscan=off;"
+IDX="$NO_COLUMNAR SET enable_seqscan=off; SET enable_bitmapscan=off; SET enable_indexonlyscan=off;"
 check "premise: the index arm really plans an Index Scan" \
 	"$(path_plan "$IDX" "SELECT count(*) FROM t WHERE id >= 0" "Index Scan")" yes
 check "index / bitmap scan sees the live set" \
 	"$(last "$IDX SELECT count(*) FROM t WHERE id >= 0;")" "$LIVE"
 
-IOS="$NO_COLUMNAR SET enable_seqscan=off; SET enable_indexonlyscan=on;"
+IOS="$NO_COLUMNAR SET enable_seqscan=off; SET enable_bitmapscan=off; SET enable_indexonlyscan=on;"
 check "premise: the index-only arm really plans an Index Only Scan" \
 	"$(path_plan "$IOS" "SELECT count(id) FROM t WHERE id >= 0" "Index Only Scan")" yes
 check "index-only scan sees the live set" \

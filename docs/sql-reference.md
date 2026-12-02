@@ -36,7 +36,11 @@ SELECT pgcolumnar.alter_table_set_access_method('events', 'pgcolumnar');
 ### pgcolumnar.set_options(...) and pgcolumnar.reset_options(...)
 
 Set or reset per-table storage options (row group and vector row limits,
-compression codec and level, encode effort, and the declared `sort_by` key). See
+compression codec and level, encode effort, and the declared `sort_by` key). The
+same options can be given in `CREATE TABLE ... USING pgcolumnar WITH (...)`,
+`ALTER TABLE ... SET (...)` and `ALTER TABLE ... RESET (...)`, which store them
+through `set_options`. On a partitioned table that uses `pgcolumnar`
+(PostgreSQL 17 and later), the options are defaults for its new partitions. See
 [Configuration reference](configuration.md#per-table-storage-options).
 
 `sort_by name[]` declares a physical sort key, applied by
@@ -809,7 +813,9 @@ bound. With no partitions, it starts at the width's boundary that holds now.
 column. It must have no DEFAULT partition and no partition bounded by
 `MAXVALUE` (`55000`). A call that would create more than 1000 partitions is
 refused before it creates any (`22023`). The function takes
-`SHARE UPDATE EXCLUSIVE` on the parent, never `ACCESS EXCLUSIVE`. See
+`SHARE UPDATE EXCLUSIVE` on the parent, never `ACCESS EXCLUSIVE`. When the
+parent uses `pgcolumnar` and holds options, each new partition gets them as
+defaults. See
 [Create time partitions ahead](how-to.md#create-time-partitions-ahead).
 
 ### pgcolumnar.partition_drop_plan(parent regclass, cutoff timestamptz | timestamp) returns setof text
@@ -1232,6 +1238,14 @@ and is stored, even at the same path.
 `dedup` is off by default. Discarding rows a caller asked to store is not
 ordinary `INSERT` behavior, so it happens only when asked for, and only on this
 function.
+
+The record follows the rows (#2318). `TRUNCATE` and `DROP TABLE` delete the
+table's records, so a dedup load after `TRUNCATE` stores the file again. A
+`TRUNCATE` or `DROP` that rolls back keeps them. A load into a partitioned table
+is recorded on that table. A `TRUNCATE` or `DROP` of one of its partitions
+deletes that record too, because it removed some of the rows. Rewrites that keep
+the rows keep the record: `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster`,
+`compact_rewrite`, and `ALTER TABLE ... TYPE`.
 
 Three limits apply.
 
