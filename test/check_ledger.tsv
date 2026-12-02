@@ -8896,6 +8896,10 @@ parquet_skip_cross_type	parquet_skip_cross_type	premise: in New York the heap co
 parquet_skip_cross_type	parquet_skip_cross_type	premise: the file holds 4 row groups (pyarrow's own count)	15;16;17;18;19	never	-
 parquet_skip_cross_type	parquet_skip_cross_type	premise: the four-type file holds 4 row groups (pyarrow's own count) (#1887)	15;16;17;18;19	never	-
 parquet_skip_cross_type	parquet_skip_cross_type	premise: the gap file holds 2 row groups (pyarrow's own count)	15;16;17;18;19	never	-
+parquet_text_types	parquet_text_types	a cell with an embedded NUL raises 22021 when read into jsonb	15;16;17;18;19	2026-12-02	M0 the src of main d7de997f: no bind rule reads a text column into numeric or json or jsonb;T2 (jdatcmd) pq_text_cell_ok skipped for a text-held leaf
+parquet_text_types	parquet_text_types	a cell with an embedded NUL raises 22021 when read into numeric	15;16;17;18;19	2026-12-02	M0 the src of main d7de997f: no bind rule reads a text column into numeric or json or jsonb;T2 (jdatcmd) pq_text_cell_ok skipped for a text-held leaf
+parquet_text_types	parquet_text_types	a cell with an invalid UTF-8 sequence raises 22021 when read into jsonb	15;16;17;18;19	2026-12-02	M0 the src of main d7de997f: no bind rule reads a text column into numeric or json or jsonb;T2 (jdatcmd) pq_text_cell_ok skipped for a text-held leaf
+parquet_text_types	parquet_text_types	a cell with an invalid UTF-8 sequence raises 22021 when read into numeric	15;16;17;18;19	2026-12-02	M0 the src of main d7de997f: no bind rule reads a text column into numeric or json or jsonb;T2 (jdatcmd) pq_text_cell_ok skipped for a text-held leaf
 parquet_text_types	parquet_text_types	a foreign table over the export reads the same rows as the source	15;16;17;18;19	2026-12-02	M0 the src of main d7de997f: no bind rule reads a text column into numeric or json or jsonb;M1 pq_want_phys_for never accepts a text column into numeric or json or jsonb;M2 json is left out of the text bind rule;M4 the input function is handed each value less its last byte
 parquet_text_types	parquet_text_types	a predicate on a text-held numeric returns every matching row	15;16;17;18;19	2026-12-02	M0 the src of main d7de997f: no bind rule reads a text column into numeric or json or jsonb;M1 pq_want_phys_for never accepts a text column into numeric or json or jsonb;M4 the input function is handed each value less its last byte
 parquet_text_types	parquet_text_types	a pyarrow DECIMAL(38,10) column imports into unconstrained numeric	15;16;17;18;19	never	-
@@ -8915,6 +8919,7 @@ parquet_text_types	parquet_text_types	import_parquet: unconstrained numeric equa
 parquet_text_types	parquet_text_types	premise: export_parquet writes every source row	15;16;17;18;19	never	-
 parquet_text_types	parquet_text_types	premise: parquet_schema reports the unconstrained numeric, numeric(50,20), json and jsonb columns as text	15;16;17;18;19	never	-
 parquet_text_types	parquet_text_types	premise: pyarrow tagged the JSON column JSON and the decimal column DECIMAL(38,10)	15;16;17;18;19	never	-
+parquet_text_types	parquet_text_types	premise: the NUL and invalid UTF-8 cells each raise 22021 when read into text	15;16;17;18;19	never	-
 parquet_text_types	parquet_text_types	premise: the pyarrow string file has two row groups with min and max statistics	15;16;17;18;19	never	-
 parquet_text_types	parquet_text_types	premise: the source holds NaN, both infinities, a 300-digit scale, 40-digit integers and NULLs	15;16;17;18;19	never	-
 parquet_text_types	parquet_text_types	pyarrow reads the exported json as the source's exact text	15;16;17;18;19	never	-

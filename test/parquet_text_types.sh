@@ -170,6 +170,11 @@ PA_CHECKS=(
 	"a pyarrow string column tagged JSON imports into jsonb"
 	"a pyarrow string column tagged JSON reads into json with its text unchanged"
 	"a pyarrow string column imports into unconstrained numeric"
+	"premise: the NUL and invalid UTF-8 cells each raise 22021 when read into text"
+	"a cell with an embedded NUL raises 22021 when read into numeric"
+	"a cell with an embedded NUL raises 22021 when read into jsonb"
+	"a cell with an invalid UTF-8 sequence raises 22021 when read into numeric"
+	"a cell with an invalid UTF-8 sequence raises 22021 when read into jsonb"
 	"premise: the pyarrow string file has two row groups with min and max statistics"
 	"a predicate on a text-held numeric returns every matching row"
 	"pyarrow reads the exported numeric, json and jsonb columns as strings"
@@ -204,6 +209,11 @@ pq.write_table(pa.table({
 pq.write_table(pa.table({
     "id": pa.array([1, 2, 3, 4, 5], pa.int32()),
     "n": pa.array(["1", "15", "2", "3", "4"], pa.string())}), f"{W}/groups.parquet", row_group_size=3)
+# bytes no text value can hold: an embedded NUL after a valid prefix (a reader that
+# stopped at the NUL would see the number 12, or the JSON 12), and an invalid UTF-8
+# byte. Unannotated BYTE_ARRAY, which binds to text, numeric and jsonb alike.
+pq.write_table(pa.table({"v": pa.array([b"12\x00junk"], pa.binary())}), f"{W}/nul.parquet")
+pq.write_table(pa.table({"v": pa.array([b"1\xff2"], pa.binary())}), f"{W}/badutf8.parquet")
 PY
 chmod 644 "$W"/*.parquet
 
@@ -238,6 +248,21 @@ psql_run "SELECT pgcolumnar.import_parquet('pnum', '$W/strnum.parquet');" >/dev/
 check "a pyarrow string column imports into unconstrained numeric" \
 	"$(q "SELECT string_agg(coalesce(s::text, 'null'), ',' ORDER BY id) FROM pnum")" \
 	"1.5,NaN,-Infinity,0.00001,null"
+
+# The encoding check (#1821) runs before the input function, so these raise what
+# the same bytes raise in a text column, 22021. They are never handed to numeric_in
+# or jsonb_in, which would read the NUL cell as 12.
+check "premise: the NUL and invalid UTF-8 cells each raise 22021 when read into text" \
+	"$(sqlstate "SELECT * FROM pgcolumnar.read_parquet('$W/nul.parquet') AS t(v text)"),$(sqlstate "SELECT * FROM pgcolumnar.read_parquet('$W/badutf8.parquet') AS t(v text)")" \
+	"22021,22021"
+check "a cell with an embedded NUL raises 22021 when read into numeric" \
+	"$(sqlstate "SELECT * FROM pgcolumnar.read_parquet('$W/nul.parquet') AS t(v numeric)")" "22021"
+check "a cell with an embedded NUL raises 22021 when read into jsonb" \
+	"$(sqlstate "SELECT * FROM pgcolumnar.read_parquet('$W/nul.parquet') AS t(v jsonb)")" "22021"
+check "a cell with an invalid UTF-8 sequence raises 22021 when read into numeric" \
+	"$(sqlstate "SELECT * FROM pgcolumnar.read_parquet('$W/badutf8.parquet') AS t(v numeric)")" "22021"
+check "a cell with an invalid UTF-8 sequence raises 22021 when read into jsonb" \
+	"$(sqlstate "SELECT * FROM pgcolumnar.read_parquet('$W/badutf8.parquet') AS t(v jsonb)")" "22021"
 
 check "premise: the pyarrow string file has two row groups with min and max statistics" \
 	"$(python3 - "$W/groups.parquet" <<'PY'

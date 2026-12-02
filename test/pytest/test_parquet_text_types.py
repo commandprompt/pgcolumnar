@@ -83,6 +83,8 @@ pq.write_table(pa.table({
 pq.write_table(pa.table({
     "id": pa.array([1, 2, 3, 4, 5], pa.int32()),
     "n": pa.array(["1", "15", "2", "3", "4"], pa.string())}), f"{W}/groups.parquet", row_group_size=3)
+pq.write_table(pa.table({"v": pa.array([b"12\x00junk"], pa.binary())}), f"{W}/nul.parquet")
+pq.write_table(pa.table({"v": pa.array([b"1\xff2"], pa.binary())}), f"{W}/badutf8.parquet")
 '''
 
 # what pyarrow reports about those files and the export, one line per question
@@ -232,6 +234,11 @@ def ptt_pa(ptt):
     _run(dsn, f"SELECT pgcolumnar.import_parquet('pnum', '{w}/strnum.parquet')")
     r["strnum"] = _value(dsn, "SELECT string_agg(coalesce(s::text, 'null'), ',' ORDER BY id) FROM pnum")
     _run(dsn, f"CREATE FOREIGN TABLE fgroups (id int, n numeric) SERVER pq OPTIONS (path '{w}/groups.parquet')")
+    # the encoding check (#1821) runs before the input function: 22021, as in text
+    for tag in ("nul", "badutf8"):
+        for ty in ("text", "numeric", "jsonb"):
+            r[f"{tag} {ty}"] = _sqlstate(dsn, f"SELECT * FROM pgcolumnar.read_parquet('{w}/{tag}.parquet') "
+                                              f"AS t(v {ty})")
     r["pushdown"] = _value(dsn, "SELECT string_agg(n::text, ',' ORDER BY id) FROM fgroups WHERE n > 10")
     return r
 
@@ -430,3 +437,41 @@ def test_pyarrow_reads_export_json_text(request, expect):
         return
     r = request.getfixturevalue("ptt_pa")
     expect.hash(r["pa j"], r["src md5 j"], "pyarrow reads the exported json as the source's exact text")
+
+
+def test_pyarrow_premise_bad_cells_into_text(request, expect):
+    if expect.require_module("pyarrow.parquet", name="premise: the NUL and invalid UTF-8 cells each raise 22021 when read into text") is None:
+        return
+    r = request.getfixturevalue("ptt_pa")
+    expect.text(f"{r['nul text']},{r['badutf8 text']}", "22021,22021",
+                "premise: the NUL and invalid UTF-8 cells each raise 22021 when read into text")
+
+
+def test_pyarrow_nul_into_numeric(request, expect):
+    if expect.require_module("pyarrow.parquet", name="a cell with an embedded NUL raises 22021 when read into numeric") is None:
+        return
+    r = request.getfixturevalue("ptt_pa")
+    expect.text(r["nul numeric"], "22021", "a cell with an embedded NUL raises 22021 when read into numeric")
+
+
+def test_pyarrow_nul_into_jsonb(request, expect):
+    if expect.require_module("pyarrow.parquet", name="a cell with an embedded NUL raises 22021 when read into jsonb") is None:
+        return
+    r = request.getfixturevalue("ptt_pa")
+    expect.text(r["nul jsonb"], "22021", "a cell with an embedded NUL raises 22021 when read into jsonb")
+
+
+def test_pyarrow_bad_utf8_into_numeric(request, expect):
+    if expect.require_module("pyarrow.parquet", name="a cell with an invalid UTF-8 sequence raises 22021 when read into numeric") is None:
+        return
+    r = request.getfixturevalue("ptt_pa")
+    expect.text(r["badutf8 numeric"], "22021",
+                "a cell with an invalid UTF-8 sequence raises 22021 when read into numeric")
+
+
+def test_pyarrow_bad_utf8_into_jsonb(request, expect):
+    if expect.require_module("pyarrow.parquet", name="a cell with an invalid UTF-8 sequence raises 22021 when read into jsonb") is None:
+        return
+    r = request.getfixturevalue("ptt_pa")
+    expect.text(r["badutf8 jsonb"], "22021",
+                "a cell with an invalid UTF-8 sequence raises 22021 when read into jsonb")

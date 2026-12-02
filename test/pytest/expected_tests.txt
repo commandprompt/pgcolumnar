@@ -3011,4 +3011,7 @@ guard_tests 915
 # reads the export as strings, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
 # derives it).
 # restated after the merge of origin/main 0cf0f221 (#2322): 7321 + 35 = 7356.
-cluster_tests 7356
+# cluster_tests 7356 -> 7361 for jdatcmd's review of #2327: test_parquet_text_types.py's five arms over a BYTE_ARRAY
+# cell with an embedded NUL and one with invalid UTF-8, each into numeric and jsonb (22021, as text gives, the premise),
+# by collection over the cluster files.
+cluster_tests 7361
