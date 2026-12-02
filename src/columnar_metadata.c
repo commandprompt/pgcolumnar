@@ -2577,6 +2577,12 @@ storage_row_lock_for_write(Relation rel, uint64 storageId, int32 formatVersion,
  *		names until its first writer moves it (PgColumnarPrepareUnloggedWrite).
  *		A row filed under it would be read by every such table, so a writer
  *		that reaches a catalog insert with it is a bug, and fails loudly.
+ *
+ *		Defence in depth: no write path is known to reach a catalog insert
+ *		with storage id 0. Every one found (INSERT, COPY, parallel_copy's
+ *		coordinator, the projection build, the vacuum-family rewrites) calls
+ *		PgColumnarPrepareUnloggedWrite first, so no test can make this fire;
+ *		jdatcmd's review of #2314 probed eleven such paths on a reset table.
  */
 static void
 refuse_reset_storage_id(uint64 storageId, const char *catalog)

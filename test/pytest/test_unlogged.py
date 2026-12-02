@@ -23,6 +23,7 @@ import pathlib
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 
 import psycopg
@@ -300,6 +301,9 @@ def ul(pgc_cluster):
 
         # 5. a second immediate stop
         sid_mid = sid("ul")
+        # a table whose first write after this crash comes from several sessions at once
+        _run(pri, "CREATE UNLOGGED TABLE uc (id int, s text) USING pgcolumnar",
+             "INSERT INTO uc SELECT g, 'b' || g FROM generate_series(1, 2000) g")
         _restart(pri, "immediate")
         r["second"] = f"{_state(pri, 'SELECT count(*) FROM ul')}|{cnt('ul')}|{groups(sid('ul'))}"
         _run(pri, "INSERT INTO ul SELECT g, g % 5, 's' || g FROM generate_series(1, 3000) g")
@@ -307,6 +311,37 @@ def ul(pgc_cluster):
                        "FROM (SELECT concat_ws('|', g % 5, g) AS x FROM generate_series(1, 3000) g) s")
         r["second rows"] = (f"{cnt('ul')}|{_by_index(pri, 'SELECT count(*) FROM ul WHERE id BETWEEN 100 AND 199')}|"
                             f"{proj('ul', 'ul_p')}|{groups(sid_mid)}", f"3000|4501500|100|{want}|0")
+
+        # 6. concurrent first writers after a crash: eight sessions held behind an
+        # advisory lock the test owns, then released together into the reset table
+        r["uc empty"] = cnt("uc")
+        gate = psycopg.connect(pri.dsn(), autocommit=True)
+        gate.execute("SELECT pg_advisory_lock(2314105)")
+        outcomes = {}
+
+        def writer(w):
+            try:
+                with psycopg.connect(pri.dsn()) as c:
+                    c.execute("SELECT pg_advisory_xact_lock_shared(2314105)")
+                    c.execute(f"INSERT INTO uc SELECT g, 'w{w}' FROM generate_series({(w - 1) * 1000 + 1}, {w * 1000}) g")
+                    c.commit()
+                outcomes[w] = "ok"
+            except psycopg.Error as exc:
+                outcomes[w] = f"{exc.sqlstate} {str(exc).splitlines()[0]}"
+
+        threads = [threading.Thread(target=writer, args=(w,)) for w in range(1, 9)]
+        for t in threads:
+            t.start()
+        time.sleep(1)
+        gate.execute("SELECT pg_advisory_unlock(2314105)")
+        for t in threads:
+            t.join(60)
+        gate.close()
+        failed = [f"w{w}: {o}" for w, o in sorted(outcomes.items()) if o != "ok"]
+        r["uc writers"] = f"{8 - sum(1 for o in outcomes.values() if o == 'ok')}|{len(failed)}" + (
+            "" if not failed else " " + "; ".join(failed))
+        r["uc rows"] = _q(pri, "SELECT count(*) || '|' || count(DISTINCT id) || '|' || count(DISTINCT s) FROM uc")
+        r["uc storage"] = _q(pri, "SELECT count(*) FROM pgcolumnar.storage WHERE relation_oid = 'uc'::regclass")
         yield r
     finally:
         pri.stop()
@@ -453,3 +488,19 @@ def test_second_crash(ul, expect):
 
 def test_second_crash_takes_rows(ul, expect):
     expect.text(ul["second rows"][0], ul["second rows"][1], "and it takes rows again, with its index and projection")
+
+
+def test_premise_the_crash_emptied_uc(ul, expect):
+    expect.text(ul["uc empty"], "0|0", "premise: the crash emptied uc before its first write")
+
+
+def test_concurrent_first_writers_all_commit(ul, expect):
+    expect.text(ul["uc writers"], "0|0", "eight sessions writing first after a crash all commit, with no error")
+
+
+def test_concurrent_first_writers_keep_every_row(ul, expect):
+    expect.text(ul["uc rows"], "8000|8000|8", "and every row of every session is there exactly once")
+
+
+def test_concurrent_first_writers_make_one_storage_row(ul, expect):
+    expect.text(ul["uc storage"], "1", "and the table has one storage row")

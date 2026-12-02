@@ -2967,4 +2967,7 @@ guard_tests 915
 # table reads and takes after it, and a second one. test_am_contracts.py keeps its test count: the two unlogged
 # refusals were assertions inside test_the_documented_refusals_change_nothing. By collection over the cluster files
 # (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7125
+# cluster_tests 7125 -> 7129 for #2105's review round: concurrent first writers after a crash in
+# test_unlogged.py (its premise, every session committing, every row once, one storage row). By collection over
+# the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7129

@@ -241,6 +241,9 @@ check "the partitioned parent takes new rows after the crash" "$(cnt upart)" "20
 # --- 5. a second immediate stop ---------------------------------------------
 
 sid_mid="$(sid ul)"
+# a table whose first write after this crash comes from several sessions at once
+psql_run "CREATE UNLOGGED TABLE uc (id int, s text) USING pgcolumnar;
+	INSERT INTO uc SELECT g, 'b' || g FROM generate_series(1, 2000) g;" >/dev/null
 restart immediate
 check "a second immediate stop empties the table again" \
 	"$(state "SELECT count(*) FROM ul")|$(cnt ul)|$(groups_of_sid "$(sid ul)")" "ok|0|0|0"
@@ -248,5 +251,34 @@ psql_run "INSERT INTO ul SELECT g, g % 5, 's' || g FROM generate_series(1, 3000)
 check "and it takes rows again, with its index and projection" \
 	"$(cnt ul)|$(by_index "SELECT count(*) FROM ul WHERE id BETWEEN 100 AND 199")|$(proj_md5 ul ul_p)|$(groups_of_sid "$sid_mid")" \
 	"3000|4501500|100|$(q "SELECT count(*) || '|' || md5(string_agg(x, '' ORDER BY x)) FROM (SELECT concat_ws('|', g % 5, g) AS x FROM generate_series(1, 3000) g) s")|0"
+
+
+# --- 6. concurrent first writers after a crash ------------------------------
+#
+# The reset table's first writer moves it to a fresh storage id under the reset
+# lock (advisory class 111). Without the lock, writers racing that move each
+# made their own storage and all but one lost their rows or failed with XX000
+# (jdatcmd's review of #2314). Eight sessions are held behind an advisory lock
+# the test owns, then released together into the reset table.
+check "premise: the crash emptied uc before its first write" "$(cnt uc)" "0|0"
+UC_DIR="$PGC_WORKDIR/uc_writers"; mkdir -p "$UC_DIR"; rm -f "$UC_DIR"/*
+( env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAt \
+	-c "SELECT pg_advisory_lock(2314105)" -c "SELECT pg_sleep(3)" >/dev/null 2>&1 ) &
+gate_pid=$!
+sleep 1
+for w in 1 2 3 4 5 6 7 8; do
+	( env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAt -v ON_ERROR_STOP=1 \
+		-c "BEGIN; SELECT pg_advisory_xact_lock_shared(2314105);
+		    INSERT INTO uc SELECT g, 'w$w' FROM generate_series($(( (w - 1) * 1000 + 1 )), $(( w * 1000 ))) g; COMMIT;" \
+		> "$UC_DIR/w$w.out" 2>&1; echo "rc=$?" >> "$UC_DIR/w$w.out" ) &
+done
+wait
+uc_failed="$(grep -L '^rc=0$' "$UC_DIR"/w*.out | wc -l)"
+uc_errors="$(cat "$UC_DIR"/w*.out | grep -c 'ERROR')"
+check "eight sessions writing first after a crash all commit, with no error" "$uc_failed|$uc_errors" "0|0"
+check "and every row of every session is there exactly once" \
+	"$(q "SELECT count(*) || '|' || count(DISTINCT id) || '|' || count(DISTINCT s) FROM uc")" "8000|8000|8"
+check "and the table has one storage row" \
+	"$(q "SELECT count(*) FROM pgcolumnar.storage WHERE relation_oid = 'uc'::regclass")" "1"
 
 pgc_summary
