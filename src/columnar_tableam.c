@@ -1532,6 +1532,40 @@ pgcolumnar_delete_storage_tree(uint64 storageId)
 }
 
 static void pgcolumnar_forget_unlogged_storage(Oid relid, uint64 keep);
+/*
+ * Set while pgcolumnar's own rewrites replace a table's storage (#2318).
+ *
+ * relation_set_new_filelocator below is reached with the old storage attached
+ * by two kinds of caller. TRUNCATE empties the table, so the table's load
+ * fingerprints (pgcolumnar.parallel_copy dedup) must go: they say a file's rows
+ * are there, and a dedup load would skip a file whose rows the TRUNCATE removed.
+ * pgcolumnar.vacuum, vacuum_sorted and cluster rewrite every live row into the
+ * new storage, so the fingerprints are still true and must stay. Core's other
+ * rewrites (ALTER TYPE, VACUUM FULL, CLUSTER) write a transient relation and
+ * never take that branch.
+ */
+static bool pgcolumnar_new_storage_keeps_rows = false;
+
+/*
+ * PgColumnarSetNewStorageKeepingRows (#2318)
+ *		RelationSetNewRelfilenumber for a rewrite that copies every live row into
+ *		the new storage, so the table's load fingerprints stay. Reset on error
+ *		too, or a later TRUNCATE in this session would keep them.
+ */
+void
+PgColumnarSetNewStorageKeepingRows(Relation rel)
+{
+	pgcolumnar_new_storage_keeps_rows = true;
+	PG_TRY();
+	{
+		RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence);
+	}
+	PG_FINALLY();
+	{
+		pgcolumnar_new_storage_keeps_rows = false;
+	}
+	PG_END_TRY();
+}
 
 static void
 pgcolumnar_relation_set_new_filelocator(Relation rel,
@@ -1597,6 +1631,13 @@ pgcolumnar_relation_set_new_filelocator(Relation rel,
 		 * rows the rewrite is discarding.
 		 */
 		PgColumnarForgetWriteStateForRelation(RelationGetRelid(rel));
+
+		/*
+		 * A TRUNCATE leaves no rows, so no file is loaded any more (#2318). A
+		 * pgcolumnar rewrite copies them all and keeps the fingerprints.
+		 */
+		if (!pgcolumnar_new_storage_keeps_rows)
+			PgColumnarForgetLoadFingerprints(RelationGetRelid(rel));
 	}
 
 	srel = PgColumnarRelationCreateStorage(*newrlocator, persistence);
@@ -1790,6 +1831,9 @@ pgcolumnar_relation_nontransactional_truncate(Relation rel)
 	 * rows are still the ones being truncated away.
 	 */
 	PgColumnarForgetWriteStateForRelation(RelationGetRelid(rel));
+
+	/* the rows are gone, so the load fingerprints go too (#2318) */
+	PgColumnarForgetLoadFingerprints(RelationGetRelid(rel));
 
 	RelationTruncate(rel, 2);
 	PgColumnarResetMetapage(rel);
@@ -5785,6 +5829,17 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 		{
 			char		relkind = get_rel_relkind(objectId);
 
+			/*
+			 * Except for one thing: a load into a partitioned table records its
+			 * fingerprint on that table (#2318). Never one of the extension's
+			 * own catalogs, and the delete does nothing where the fingerprint
+			 * catalog does not resolve.
+			 */
+			if (relkind == RELKIND_PARTITIONED_TABLE)
+			{
+				PgColumnarForgetLoadFingerprints(objectId);
+				return;
+			}
 			if (relkind != RELKIND_RELATION && relkind != RELKIND_MATVIEW)
 				return;
 		}
@@ -5868,6 +5923,8 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 			{
 				PgColumnarDeleteOptions(objectId);
 				PgColumnarDeleteProjectionDeclarationsForRel(objectId);
+				/* and the files parallel_copy loaded into it (#2318) */
+				PgColumnarForgetLoadFingerprints(objectId);
 			}
 		}
 

@@ -1233,6 +1233,14 @@ and is stored, even at the same path.
 ordinary `INSERT` behavior, so it happens only when asked for, and only on this
 function.
 
+The record follows the rows (#2318). `TRUNCATE` and `DROP TABLE` delete the
+table's records, so a dedup load after `TRUNCATE` stores the file again. A
+`TRUNCATE` or `DROP` that rolls back keeps them. A load into a partitioned table
+is recorded on that table. A `TRUNCATE` or `DROP` of one of its partitions
+deletes that record too, because it removed some of the rows. Rewrites that keep
+the rows keep the record: `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster`,
+`compact_rewrite`, and `ALTER TABLE ... TYPE`.
+
 Three limits apply.
 
 The fingerprint is recorded after the data commits. A crash between the two
