@@ -148,6 +148,8 @@ typedef struct PqSchemaCol
 	bool		adjusted_utc;	/* TIMESTAMP isAdjustedToUTC: an instant, not a wall time */
 	bool		is_unsigned;	/* UINT_* or INTEGER(isSigned=false): the INT32/INT64
 								 * bits are an unsigned value (#1814) */
+	bool		is_float16;		/* LogicalType FLOAT16 (#2122); the value is a
+								 * half only on a 2-byte FLBA, see pq_is_float16 */
 	int			type_length;	/* FIXED_LEN_BYTE_ARRAY length */
 	int			scale;			/* DECIMAL scale (0 if none) */
 	int			precision;		/* DECIMAL precision (0 if none) */
@@ -447,7 +449,8 @@ parse_column_chunk(TCReader *r, PqChunk *ch)
 
 /*
  * Parse a LogicalType union into *sc, recording the time unit for TIME and
- * TIMESTAMP, and INTEGER's isSigned. Every other member is skipped: the
+ * TIMESTAMP, INTEGER's isSigned, and FLOAT16 (#2122), which has no ConvertedType
+ * spelling. Every other member is skipped: the
  * ConvertedType path already covers what the reader uses of them. TimeUnit is
  * itself a union of empty structs, so the set field id is the whole answer.
  *
@@ -537,6 +540,12 @@ parse_logical_type(TCReader *r, PqSchemaCol *sc)
 					PgColumnarThriftSkip(r, ift);
 			}
 		}
+		else if (fid == PQ_LT_FLOAT16 && ft == TC_STRUCT)
+		{
+			/* Float16Type is an empty struct: being set is the whole answer */
+			sc->is_float16 = true;
+			PgColumnarThriftSkip(r, ft);
+		}
 		else
 			PgColumnarThriftSkip(r, ft);
 	}
@@ -556,6 +565,7 @@ parse_schema_element(TCReader *r, PqSchemaCol *sc)
 	/* the legacy TIMESTAMP_* converted types are defined as UTC-adjusted */
 	sc->adjusted_utc = true;
 	sc->is_unsigned = false;
+	sc->is_float16 = false;
 	sc->type_length = 0;
 	sc->scale = 0;
 	sc->precision = 0;
@@ -1144,6 +1154,8 @@ typedef struct PqColPlan
 	int			dec_scale;		/* DECIMAL scale, when the target is numeric */
 	bool		is_decimal;		/* the bytes are a DECIMAL unscaled integer */
 	bool		is_unsigned;	/* the INT32/INT64 bits are an unsigned value */
+	bool		is_float16;		/* the 2-byte FLBA is a half, read into real or
+								 * double precision (#2122) */
 	int			ts_shift;		/* PQ_TS_*: a cast between wall time and instant */
 	int32		typmod;			/* declared typmod of the target, or -1 */
 	bool		coerce;			/* apply coerce_fn to each returned value */
@@ -1430,6 +1442,46 @@ pq_text_cell_ok(const PqColPlan *plan, const char *s, int len, bool strict)
 					GetDatabaseEncodingName(),
 					plan->colname != NULL ? plan->colname : "?", buf)));
 	return false;				/* not reached */
+}
+
+/*
+ * An IEEE 754 half precision value, as its 16 bits, converted to a float4. Every
+ * half is exactly representable in a float4 (11 significant bits against 24, and
+ * exponents -24..15 against -149..127), so this is a re-encoding of the same value
+ * and involves no float arithmetic, hence no rounding: the sign moves up, the
+ * exponent is rebiased from 15 to 127, and the 10 mantissa bits become the top of
+ * the 23. A subnormal half (exponent field 0) is a normal float4, so its mantissa
+ * is shifted up to an implicit leading 1, the exponent falling with each shift.
+ * The infinities and NaN keep their sign and payload (#2122).
+ */
+static float4
+pq_half_to_float4(uint16 h)
+{
+	uint32		sign = (uint32) (h & 0x8000) << 16;
+	uint32		exp = (h >> 10) & 0x1f;
+	uint32		mant = h & 0x3ff;
+	uint32		bits;
+	float4		f;
+
+	if (exp == 0x1f)
+		bits = sign | 0x7f800000 | (mant << 13);	/* infinity or NaN */
+	else if (exp != 0)
+		bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+	else if (mant == 0)
+		bits = sign;			/* +0 or -0 */
+	else
+	{
+		/* subnormal: mant * 2^-24, normalized */
+		exp = 127 - 14;
+		while ((mant & 0x400) == 0)
+		{
+			mant <<= 1;
+			exp--;
+		}
+		bits = sign | (exp << 23) | ((mant & 0x3ff) << 13);
+	}
+	memcpy(&f, &bits, sizeof(f));
+	return f;
 }
 
 /*
@@ -1755,6 +1807,16 @@ plain_value_to_datum(const PqColPlan *plan, const uint8 **p, const uint8 *end,
 				{
 					*ok = false;
 					return (Datum) 0;
+				}
+				if (plan->is_float16)
+				{
+					/* a little-endian half; the bind made flen 2 (#2122) */
+					float4		v = pq_half_to_float4((uint16) (cur[0] | (cur[1] << 8)));
+
+					*p = cur + 2;
+					if (plan->typid == FLOAT8OID)
+						return Float8GetDatum((float8) v);
+					return Float4GetDatum(v);
 				}
 				if (plan->is_decimal)
 				{
@@ -2957,6 +3019,19 @@ pq_leaf_sc(const PqFile *pf, int lf)
 }
 
 /*
+ * Does this leaf hold IEEE 754 half precision values (#2122)? The FLOAT16
+ * annotation is defined on a FIXED_LEN_BYTE_ARRAY of length 2 only. A file that
+ * puts it on anything else is treated as unannotated: it reads as bytea, and real
+ * is refused at the bind rather than decoded from the wrong number of bytes.
+ */
+static bool
+pq_is_float16(const PqSchemaCol *sc)
+{
+	return sc->is_float16 && sc->phys_type == PQ_FIXED_LEN_BYTE_ARRAY &&
+		sc->type_length == 2;
+}
+
+/*
  * Copy the schema-derived decode parameters for one leaf onto its plan. Called at
  * each bind site once plan->typid and expect_phys are set. is_decimal keys off the
  * already-set typid, so the decoder only treats bytes as a DECIMAL when the target
@@ -2972,6 +3047,8 @@ pq_plan_bind_schema(PqColPlan *plan, const PqSchemaCol *sc)
 						sc->converted_type == PQ_CT_DECIMAL);
 	plan->is_unsigned = (sc->is_unsigned &&
 						 (sc->phys_type == PQ_INT32 || sc->phys_type == PQ_INT64));
+	plan->is_float16 = (pq_is_float16(sc) &&
+						(plan->typid == FLOAT4OID || plan->typid == FLOAT8OID));
 	/*
 	 * numeric, json and jsonb bound to a text column (#2114) are parsed by the
 	 * type's input function. The typmod is applied afterwards, by the same
@@ -3089,8 +3166,9 @@ pq_ts_shift(int shift, Timestamp in, Timestamp *out)
  * specific source column. `time` is column-dependent: Parquet spells
  * TIME_MILLIS as INT32 and TIME_MICROS/TIME_NANOS as INT64, so the same
  * PostgreSQL type binds to either width depending on the unit the file declares.
- * So are uuid (an FLBA of width 16 only), bytea (a BYTE_ARRAY or any FLBA) and
- * a DECIMAL's numeric. An unsigned integer column also binds wider than its
+ * So are uuid (an FLBA of width 16 only), bytea (a BYTE_ARRAY or any FLBA),
+ * real and double precision (also a FLOAT16 FLBA of width 2) and a DECIMAL's
+ * numeric. An unsigned integer column also binds wider than its
  * physical type (#1814): bigint to a UINT_32 INT32, numeric to a UINT_64 INT64,
  * the types that hold every value. Everything else is a fixed mapping and falls
  * through to pq_want_phys().
@@ -3122,6 +3200,10 @@ pq_want_phys_for(Oid typid, const PqSchemaCol *sc)
 		 * Iceberg's fixed(L), for which parquet_schema advises bytea -- reads
 		 * as one, its flen bytes copied as they are (#1792) */
 		if (typid == BYTEAOID && sc->phys_type == PQ_FIXED_LEN_BYTE_ARRAY)
+			return PQ_FIXED_LEN_BYTE_ARRAY;
+		/* a FLOAT16 half reads into real, which holds every half exactly, or
+		 * into double precision (#2122) */
+		if ((typid == FLOAT4OID || typid == FLOAT8OID) && pq_is_float16(sc))
 			return PQ_FIXED_LEN_BYTE_ARRAY;
 		/* DECIMAL as fixed or variable big-endian two's-complement bytes, or as
 		 * an INT32/INT64 holding the unscaled integer (what writers use for small
@@ -3277,6 +3359,12 @@ pq_leaf_to_pgtype(const PqSchemaCol *sc, Oid *typid, int32 *typmod)
 			{
 				*typid = NUMERICOID;
 				*typmod = pq_decimal_typmod(sc);
+				return true;
+			}
+			if (pq_is_float16(sc))
+			{
+				/* a half: real holds every value exactly (#2122) */
+				*typid = FLOAT4OID;
 				return true;
 			}
 			if (ct < 0 && sc->type_length == 16)

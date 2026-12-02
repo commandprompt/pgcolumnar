@@ -1639,6 +1639,8 @@ to, without reading the data. Useful for writing the column definition list for
 `read_parquet` or a foreign table. For a directory or glob it describes the first
 file. The type it reports holds every value the column can store. So an unsigned
 `UINT_32` column reports `bigint`, and a `UINT_64` column reports `numeric(20,0)`.
+A `FLOAT16` (half-precision) column reports `real`, which holds each of its values
+exactly. It also reads into `double precision`, and into `bytea` as its raw bytes.
 
 A millisecond or microsecond timestamp column that holds instants
 (`isAdjustedToUTC=true`, or the older `TIMESTAMP_MILLIS` or `TIMESTAMP_MICROS`
