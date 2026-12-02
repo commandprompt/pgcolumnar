@@ -766,8 +766,8 @@ column raise SQLSTATE 22008. `NaN` in a `numeric(p,s)` column that is written
 as DECIMAL raises SQLSTATE 0A000. The error names the table column and the
 value. A `timestamp` after 294247-01-10 04:00:54.775807 also raises 22008
 (#2160). Float `NaN` and `±Infinity` are written and read back exactly. So are
-those of an unconstrained `numeric`, which is written as text and reads back as
-text. See
+those of an unconstrained `numeric`, which is written as text and reads back
+into `numeric` (#2114). See
 [Parquet types](limitations.md#import-and-export-type-coverage).
 
 ### pgcolumnar.export_parquet(rel regclass, path text, server name) returns bigint
@@ -1142,9 +1142,10 @@ A partitioned table is refused with `42809`, because it has no storage of its
 own. Import into each partition instead.
 
 The example below uses the `events` table of the
-[user guide](user-guide.md#create-a-columnar-table). A round trip needs every
-column type to be one that `import_parquet` reads back. A `numeric` column needs
-a declared precision, as `numeric(12,2)` there does; see
+[user guide](user-guide.md#create-a-columnar-table). Every column type that
+`export_parquet` writes reads back into the same type (#2114). The exporter
+writes some types as strings: an unconstrained `numeric`, a `numeric(p,s)` with
+`p` above 38, `json` and `jsonb`. They read back too; see
 [Import and export type coverage](limitations.md#import-and-export-type-coverage).
 
 ```sql
@@ -1510,6 +1511,19 @@ server encoding (#1821). A cell with an invalid byte sequence or an embedded
 NUL byte stops the read with SQLSTATE `22021`, as COPY does. The message names
 the Parquet column and the first bad bytes. This applies to the foreign table,
 the import functions and `iceberg_scan` too, because they share the reader.
+The same check applies to a string read into `numeric`, `json` or `jsonb`.
+
+A string column, a BYTE_ARRAY that is not a DECIMAL, reads into `numeric`,
+`json` and `jsonb` (#2114). The type's input function parses each value, as a
+cast from `text` does. So `numeric` keeps `NaN`, `Infinity`, `-Infinity` and
+its scale, and `json` keeps its text exactly. A declared `numeric(p,s)` rounds
+the value as the cast does. A value that is not one of the type raises the
+type's own error, `invalid input syntax` (SQLSTATE `22P02`). A value too wide
+for a declared `numeric(p,s)` raises `numeric field overflow` (`22003`).
+This is how `export_parquet` writes an unconstrained `numeric`, a
+`numeric(p,s)` with `p` above 38, `json` and `jsonb`. Other writers' numbers
+held as strings, and JSON written as a string with the JSON annotation, read
+the same way. Other target types still refuse a string column with `42804`.
 
 ```sql
 SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet')

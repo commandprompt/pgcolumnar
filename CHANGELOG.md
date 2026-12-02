@@ -721,6 +721,23 @@ true until the next version shipped.
 
 ### Fixed
 
+- `import_parquet`, `read_parquet` and the Parquet foreign table read back an
+  unconstrained `numeric`, a `numeric(p,s)` with `p` above 38, `json` and
+  `jsonb` from the file `export_parquet` wrote (#2114). The exporter writes
+  these columns as UTF8 strings, and the reader refused a string for those
+  types with SQLSTATE 42804, so a Parquet round trip of a table with a plain
+  `numeric` failed at the import. The reader now parses a string (a
+  BYTE_ARRAY that is not a DECIMAL) with the target type's input function,
+  as a cast from `text` does, and applies a declared typmod afterwards as it
+  does for every other value. `numeric` comes back exactly, `NaN`, `Infinity`,
+  `-Infinity` and any scale included. `json` keeps its text, whitespace and
+  duplicate keys included, and `jsonb` comes back equal. The same holds for an
+  array element or a composite field. A string that is not a value of the type
+  raises the type's own error (22P02), and one too wide for a declared
+  `numeric(p,s)` raises 22003. Files from other writers with numbers as
+  strings, or JSON as a string tagged JSON, import the same way. The writer is
+  unchanged. docs/limitations.md and docs/sql-reference.md.
+  `test/parquet_text_types.sh` and `test_parquet_text_types.py`.
 - An open cursor over a vectorized aggregate holds its table in use, as one
   over a Seq Scan does (#2317). The aggregate nodes closed their table in their
   Begin callback, so `CheckTableNotInUse` did not count the cursor: TRUNCATE,

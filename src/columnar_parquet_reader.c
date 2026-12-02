@@ -1147,6 +1147,9 @@ typedef struct PqColPlan
 	int32		typmod;			/* declared typmod of the target, or -1 */
 	bool		coerce;			/* apply coerce_fn to each returned value */
 	FmgrInfo	coerce_fn;		/* the type's length coercion function (#1790) */
+	bool		text_input;		/* BYTE_ARRAY text parsed by in_fn (#2114) */
+	FmgrInfo	in_fn;			/* the target type's input function */
+	Oid			in_ioparam;		/* and its typioparam */
 	const char *colname;		/* the leaf's Parquet name, for error messages */
 } PqColPlan;
 
@@ -1715,6 +1718,29 @@ plain_value_to_datum(const PqColPlan *plan, const uint8 **p, const uint8 *end,
 				{
 					*ok = false;
 					return (Datum) 0;
+				}
+				if (plan->text_input)
+				{
+					/*
+					 * numeric, json or jsonb held as text (#2114): the type's own
+					 * input function parses it, exactly as a cast from text would.
+					 * A statistic is never decoded this way (only fixed-width
+					 * leaves skip groups), and a non-strict caller must not raise.
+					 */
+					char	   *str;
+					Datum		d;
+
+					if (!strict)
+					{
+						*ok = false;
+						return (Datum) 0;
+					}
+					str = pnstrdup((const char *) cur, blen);
+					d = InputFunctionCall((FmgrInfo *) &plan->in_fn, str,
+										  plan->in_ioparam, -1);
+					pfree(str);
+					*p = cur + blen;
+					return d;
 				}
 				t = cstring_to_text_with_len((const char *) cur, blen);
 				*p = cur + blen;
@@ -2945,6 +2971,21 @@ pq_plan_bind_schema(PqColPlan *plan, const PqSchemaCol *sc)
 						sc->converted_type == PQ_CT_DECIMAL);
 	plan->is_unsigned = (sc->is_unsigned &&
 						 (sc->phys_type == PQ_INT32 || sc->phys_type == PQ_INT64));
+	/*
+	 * numeric, json and jsonb bound to a text column (#2114) are parsed by the
+	 * type's input function. The typmod is applied afterwards, by the same
+	 * length coercion as every other value (pq_plan_set_typmod).
+	 */
+	plan->text_input = (plan->expect_phys == PQ_BYTE_ARRAY && !plan->is_decimal &&
+						(plan->typid == NUMERICOID || plan->typid == JSONOID ||
+						 plan->typid == JSONBOID));
+	if (plan->text_input)
+	{
+		Oid			infunc;
+
+		getTypeInputInfo(plan->typid, &infunc, &plan->in_ioparam);
+		fmgr_info(infunc, &plan->in_fn);
+	}
 	plan->ts_shift = PQ_TS_NONE;
 	plan->colname = sc->name != NULL ? pstrdup(sc->name) : NULL;
 	if (sc->is_timestamp && !sc->adjusted_utc && plan->typid == TIMESTAMPTZOID)
@@ -3093,6 +3134,19 @@ pq_want_phys_for(Oid typid, const PqSchemaCol *sc)
 			 sc->phys_type == PQ_INT32 ||
 			 sc->phys_type == PQ_INT64))
 			return sc->phys_type;
+		/*
+		 * numeric, json and jsonb from a text column (#2114). export_parquet
+		 * writes an unconstrained numeric, a numeric(p,s) with p above 38, json
+		 * and jsonb as UTF8 strings, and other writers spell JSON as a string
+		 * with the JSON annotation. The values are parsed by the type's input
+		 * function (pq_plan_bind_schema), so NaN, the infinities and any scale
+		 * come back exactly, and a value that is not one raises the type's own
+		 * error. A DECIMAL that failed the rule above stays refused.
+		 */
+		if ((typid == NUMERICOID || typid == JSONOID || typid == JSONBOID) &&
+			sc->phys_type == PQ_BYTE_ARRAY &&
+			sc->converted_type != PQ_CT_DECIMAL)
+			return PQ_BYTE_ARRAY;
 	}
 	return pq_want_phys(typid);
 }

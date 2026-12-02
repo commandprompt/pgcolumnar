@@ -424,6 +424,7 @@ behaviour, the source of that number is named.
 - [376. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes](#376-test_scan_self_visibilitypy-a-sequential-scan-does-not-see-its-own-or-a-later-commands-writes)
 - [377. test_row_group_merge.py: merge_small_groups merges runs of small row groups online](#377-test_row_group_mergepy-merge_small_groups-merges-runs-of-small-row-groups-online)
 - [378. test_cursor_table_in_use.py: an open cursor over a vectorized aggregate holds its table in use](#378-test_cursor_table_in_usepy-an-open-cursor-over-a-vectorized-aggregate-holds-its-table-in-use)
+- [379. test_parquet_text_types.py: numeric, json and jsonb held as text read back from Parquet](#379-test_parquet_text_typespy-numeric-json-and-jsonb-held-as-text-read-back-from-parquet)
 
 ## 1. How to read a test in here
 
@@ -16302,3 +16303,49 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build: 
 | `test_ddl_after_close_succeeds[<arm>]` | control: after `CLOSE`, `TRUNCATE`, the `ALTER TYPE` and `CREATE INDEX` all succeed, on both tables |
 | `test_a_closed_cursor_leaks_no_relcache_reference[<node>]` | per node (the ungrouped and the grouped aggregate, custom scan on): a cursor fetched, closed and committed brings no `relcache reference leak` (PG 15, 16) or `resource was not closed` (PG 17 on) WARNING to the client (jdatcmd, review of #2321). Red with both End callbacks never closing the relation |
 | `test_a_cursor_open_at_commit_leaks_no_relcache_reference[<node>]` | the same with the cursor still open at COMMIT, so portal cleanup runs End |
+
+## 379. test_parquet_text_types.py: numeric, json and jsonb held as text read back from Parquet
+
+The twin of `test/parquet_text_types.sh`, with the same 35 check names (#2114). `export_parquet` writes an unconstrained `numeric`, a `numeric(p,s)` with `p` above 38, `json` and `jsonb` as UTF8 strings, and the reader refused a string for those types with 42804, so `import_parquet` and `read_parquet` could not read back the file the exporter had just written. The reader now parses a string (a BYTE_ARRAY that is not a DECIMAL) with the target type's input function and applies a declared typmod afterwards. Each round-trip comparison is an md5 of (id, column) rows against the source table, which never went through the reader. The pyarrow arms run pyarrow as a subprocess and decline by their own names without it, as the shell skips them (#1215).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, the same names in each: main's `src` reddens 25; with the bind rule never taken (M1) 25; with `json` left out of it (M2) 18; with a text column bound to any type (M3) 1, the integer refusal; with the input function handed each value less its last byte (M4) 21; with the typmod not applied to a text-held value (M5) 2. The 9 that nothing reddens are the 6 premises, the pyarrow DECIMAL(38,10) control (that path predates #2114) and the two arms where pyarrow reads the export, whose writer is unchanged.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_the_source_holds_the_special_values` | premise: the source holds NaN, both infinities, a 300-digit scale, 40-digit integers and NULLs |
+| `test_premise_export_writes_every_row` | premise: export_parquet writes every source row |
+| `test_premise_parquet_schema_reports_text` | premise: parquet_schema reports the unconstrained numeric, numeric(50,20), json and jsonb columns as text |
+| `test_import_returns_every_row` | import_parquet into (LIKE source) returns every row |
+| `test_import_unconstrained_numeric` | import_parquet: unconstrained numeric equals the source |
+| `test_import_numeric_50_20` | import_parquet: numeric(50,20) equals the source |
+| `test_import_numeric_12_4` | import_parquet: numeric(12,4) equals the source |
+| `test_import_json` | import_parquet: json keeps its text, whitespace and duplicate keys |
+| `test_import_jsonb` | import_parquet: jsonb equals the source |
+| `test_import_numeric_array` | import_parquet: numeric[] equals the source |
+| `test_import_specials` | import_parquet: NaN and both infinities come back as themselves |
+| `test_read_unconstrained_numeric` | read_parquet: unconstrained numeric equals the source |
+| `test_read_numeric_50_20` | read_parquet: numeric(50,20) equals the source |
+| `test_read_numeric_12_4` | read_parquet: numeric(12,4) equals the source |
+| `test_read_json` | read_parquet: json keeps its text, whitespace and duplicate keys |
+| `test_read_jsonb` | read_parquet: jsonb equals the source |
+| `test_read_numeric_array` | read_parquet: numeric[] equals the source |
+| `test_read_specials` | read_parquet: NaN and both infinities come back as themselves |
+| `test_foreign_table_reads_the_source_rows` | a foreign table over the export reads the same rows as the source |
+| `test_typmod_rounds` | read_parquet rounds a text-held numeric to a declared numeric(6,2) |
+| `test_typmod_overflow` | a text-held numeric too wide for a declared numeric(3,1) raises 22003 |
+| `test_not_a_number` | text that is not a number raises 22P02 when read into numeric |
+| `test_not_json_into_jsonb` | text that is not JSON raises 22P02 when read into jsonb |
+| `test_not_json_into_json` | text that is not JSON raises 22P02 when read into json |
+| `test_text_into_integer_still_refused` | a text column is still refused for an integer target with 42804 |
+| `test_pyarrow_premise_tags` | premise: pyarrow tagged the JSON column JSON and the decimal column DECIMAL(38,10) |
+| `test_pyarrow_decimal_into_numeric` | a pyarrow DECIMAL(38,10) column imports into unconstrained numeric |
+| `test_pyarrow_json_into_jsonb` | a pyarrow string column tagged JSON imports into jsonb |
+| `test_pyarrow_json_into_json` | a pyarrow string column tagged JSON reads into json with its text unchanged |
+| `test_pyarrow_string_into_numeric` | a pyarrow string column imports into unconstrained numeric |
+| `test_pyarrow_premise_groups` | premise: the pyarrow string file has two row groups with min and max statistics |
+| `test_pyarrow_predicate_on_text_numeric` | a predicate on a text-held numeric returns every matching row |
+| `test_pyarrow_reads_export_as_strings` | pyarrow reads the exported numeric, json and jsonb columns as strings |
+| `test_pyarrow_reads_export_numeric_text` | pyarrow reads the exported unconstrained numeric as the source's text |
+| `test_pyarrow_reads_export_json_text` | pyarrow reads the exported json as the source's exact text |

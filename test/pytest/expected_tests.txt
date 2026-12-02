@@ -3003,4 +3003,12 @@ guard_tests 915
 # leave no relcache reference leak warning (4), by collection over the cluster files.
 # cluster_tests 7316 -> 7321 for #2104: test_tablesample.py's 8 tests, which pinned the 0A000 refusal, become 13 that
 # pin the sample, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7321
+# cluster_tests 7316 -> 7351 for #2114's 35 tests in the new test_parquet_text_types.py: export_parquet then
+# import_parquet, read_parquet and a foreign table read an unconstrained numeric (NaN, both infinities, a 300-digit
+# scale, 40-digit integers), numeric(50,20), numeric(12,4), json (its text exactly), jsonb and numeric[] back equal
+# to the source; a declared typmod rounds or raises 22003; text that is not a value raises 22P02, and a text column
+# into integer is still refused; pyarrow's DECIMAL(38,10), JSON-tagged and plain string columns import, and pyarrow
+# reads the export as strings, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# restated after the merge of origin/main 0cf0f221 (#2322): 7321 + 35 = 7356.
+cluster_tests 7356
