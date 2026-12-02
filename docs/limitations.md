@@ -476,8 +476,29 @@ sampler offers every row of every block that it visits, so the cost follows the
 rows offered and not the rows kept. It reads those rows with a reader that is
 restricted to one row group, and not through the fetch-by-row-number path.
 
-`TABLESAMPLE` is unsupported and says so: it raises an error rather than
-returning no rows.
+`TABLESAMPLE` works on a columnar table: `SYSTEM`, `BERNOULLI`, `REPEATABLE`,
+and the `tsm_system_rows` and `tsm_system_time` extensions (#2104). Before, it
+raised `0A000`. A columnar block holds encoded column bytes, not rows. So a
+block's rows are defined by their item pointers: block B holds the rows whose
+`ctid` is `(B, n)`, 291 of them at most. `SYSTEM` therefore picks 291-row slices
+of the row groups, and a sampled row has the `ctid` a sequential scan gives it.
+The rows are read through the sequential reader under the scan's snapshot, so a
+sample sees exactly the rows a sequential scan sees.
+
+- The sampler offers only the blocks that hold row numbers in use. A gap in the
+  row numbers costs nothing, and `SYSTEM (p)` returns about p% of the rows
+  whatever the gaps.
+- `SYSTEM` reads only the row groups its blocks fall in, but all of each such
+  group. A table in few large row groups therefore saves less than heap does at a
+  low percentage. On 100 row groups of 1000 rows, `SYSTEM (1)` read 90 buffers
+  against 771 for `SYSTEM (100)`.
+- `tsm_system_rows` and `tsm_system_time` visit blocks out of order. Each time
+  the next block is in another row group, that group is read and decoded again.
+  On 200,000 rows in two row groups, `SYSTEM_ROWS (100)` took about 20 ms against
+  1 ms on heap. `SYSTEM_ROWS (100000)` took 0.3 to 2.4 s against 9 ms. Within
+  one row group a step back is cheap: the reader rewinds the group it holds.
+- The custom scan and the vectorized aggregates still step aside for a sampled
+  scan (#866), so its plan is a plain `Sample Scan`.
 
 ## Vacuum and compaction
 
@@ -848,16 +869,6 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `test/serializable.sh` covers two shapes. In one, each transaction updates a row,
   in the same row group or in different ones. In the other, each inserts a row after
   a scan of the whole table or an index scan.
-- At `REPEATABLE READ` and `SERIALIZABLE`, `INSERT ... ON CONFLICT DO NOTHING` can
-  fail with `serialization_failure` (40001) on a conflicting row that did not
-  change. This happens when `pgcolumnar.compact_rewrite` or `pgcolumnar.recluster`
-  moved that row and committed after the transaction took its snapshot. The
-  autovacuum daemon runs both. Each copies the rows it moves to new row numbers, in
-  a row group its own transaction writes. The older snapshot cannot see that copy,
-  so PostgreSQL treats the row as changed by another transaction. A heap table does
-  not fail here, because `VACUUM` moves no row. Retry the transaction: the retry
-  takes a new snapshot, sees the moved row, and skips the insert.
-  `test/am_contracts.sh` checks this behavior (#2060).
 - At `REPEATABLE READ` and `SERIALIZABLE`, a rewrite verb can fail inside the
   transaction with `serialization_failure` (40001). The verbs are `vacuum`,
   `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`,
@@ -1036,9 +1047,7 @@ other than where the feature is used:
   `ON CONFLICT DO NOTHING` takes no row lock and works, with or without a conflict
   target.
 
-`CREATE TABLE` refuses an unlogged columnar table for the same reason, and so does
-`ALTER TABLE ... SET UNLOGGED`. Both cases
-follow one rule. This access method refuses a configuration that it cannot
+The foreign-key cases follow one rule. This access method refuses a configuration that it cannot
 support at the point where you choose it. It does not refuse it at each later
 use.
 
@@ -1174,8 +1183,6 @@ therefore still be cheaper as a scan.
   block-range index builds are not supported. A refused `CREATE INDEX
   CONCURRENTLY` leaves its index behind, marked invalid, as PostgreSQL does for any
   concurrent build that fails. Drop that index before you build it again.
-- `ALTER TABLE ... SET TABLESPACE` is not supported on a columnar table. It is
-  refused, and the table stays where it was.
 
 ## Constraints on the import path
 
@@ -1282,6 +1289,33 @@ under the same one when it decides whether to skip a unit. So the rule above hol
 in substance rather than in wording. The comparison and the summary still agree.
 They agree on the range type's collation rather than on the column's. The results
 never depend on the pushdown either way.
+
+## Unlogged tables
+
+`CREATE UNLOGGED TABLE ... USING pgcolumnar`, `ALTER TABLE ... SET UNLOGGED` and
+`SET LOGGED`, and `ALTER TABLE ... SET ACCESS METHOD pgcolumnar` on an unlogged
+heap table all work (#2105). Until then each was refused with `unlogged columnar
+tables are not supported`.
+
+The table's own file writes no WAL. Its catalog rows still do: row groups, column
+chunks, zone maps and bloom filters are rows of ordinary logged tables in the
+`pgcolumnar` schema. We loaded 1,000,000 rows of `(int, md5 text)`. A logged
+columnar table wrote 21 MB of WAL. An unlogged one wrote 3.7 MB, all of it for
+the catalog rows.
+
+An unlogged columnar table is empty after a crash, or after a standby is
+promoted, as any unlogged table is. PostgreSQL replaces its file with the init
+fork. The
+catalog rows that described the old file survive, because their tables are
+logged, but nothing reads them. The init fork names no storage, so the table
+reads empty, and its first write moves it to a new storage id. That write deletes
+the old catalog rows. It forgets the files that a `dedup` `parallel_copy` loaded
+into the table. It also records the table's declared projections again, empty. Until that write, `pgcolumnar.read_projection` returns no rows for a
+declared projection. Indexes are unlogged too and come back empty.
+
+As on heap, a physical standby does not receive an unlogged table's rows and
+cannot read the table. `ALTER TABLE ... SET TABLESPACE` is still refused for a
+columnar table, unlogged or not (#2102).
 
 ## Replication and backup
 

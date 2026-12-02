@@ -152,6 +152,7 @@ SUITES=(
 	maintenance_crash
 	maintenance_due
 	maintenance_rollback
+	moved_row_conflict
 	native_agg
 	native_agg_addcolumn
 	native_agg_collation
@@ -328,6 +329,7 @@ SUITES=(
 	scan_self_visibility
 	serializable
 	server_file_privilege
+	set_tablespace
 	settings_reference
 	smoke
 	sort_status
@@ -348,6 +350,7 @@ SUITES=(
 	type_matrix
 	ungrouped_vector_agg
 	unique_conc
+	unlogged
 	update_conc
 	vacuum_lock_privilege
 	vacuum_retire_snapshot

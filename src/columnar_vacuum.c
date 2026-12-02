@@ -684,7 +684,7 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	Snapshot	snap;
 	PgColumnarReadState *rs;
 	uint64		oldRn;
-	int64		moved = 0;
+	volatile int64 moved = 0;
 
 	/*
 	 * The caller already holds this group's chunk-group lock, which serializes
@@ -702,6 +702,13 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	PushActiveSnapshot(snap);
 	refuse_rewrite_past_snapshot(rel, storageId, snap, &groupNumber, 1);
 
+	/*
+	 * Rows this transaction buffered before the rewrite go in groups of their
+	 * own, without the stamp below: their xmin is this transaction's, which the
+	 * stamp, taken from the source group alone, would not say (#2166).
+	 */
+	PgColumnarFlushWriteStateForRelation(relid);
+	PgColumnarSetRewriteStamp(storageId, PgColumnarGroupsSourceXmin(storageId, &groupNumber, 1));
 	ws = PgColumnarGetWriteState(rel);
 
 	/*
@@ -728,23 +735,31 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	 * ANALYZE's sampler was moved off the same per-row fetch for the same
 	 * reason.
 	 */
-	rs = PgColumnarBeginRead(rel, snap, NULL, NULL, 0, NULL);
-	PgColumnarReadRestrictToGroups(rs, &groupNumber, 1);
-
-	while (PgColumnarReadNextRow(rs, values, isnull, &oldRn))
+	PG_TRY();
 	{
-		uint64		newRn;
+		rs = PgColumnarBeginRead(rel, snap, NULL, NULL, 0, NULL);
+		PgColumnarReadRestrictToGroups(rs, &groupNumber, 1);
 
-		CHECK_FOR_INTERRUPTS();
+		while (PgColumnarReadNextRow(rs, values, isnull, &oldRn))
+		{
+			uint64		newRn;
 
-		newRn = PgColumnarWriteRow(ws, rel, values, isnull);
-		PgColumnarProjectionFanoutRow(rel, ws, newRn, values, isnull);
-		PgColumnarIndexInsertRow(ris, rel, values, isnull, newRn);
-		moved++;
+			CHECK_FOR_INTERRUPTS();
+
+			newRn = PgColumnarWriteRow(ws, rel, values, isnull);
+			PgColumnarProjectionFanoutRow(rel, ws, newRn, values, isnull);
+			PgColumnarIndexInsertRow(ris, rel, values, isnull, newRn);
+			moved++;
+		}
+
+		PgColumnarEndRead(rs);
+		PgColumnarFlushWriteStateForRelation(relid);
 	}
-
-	PgColumnarEndRead(rs);
-	PgColumnarFlushWriteStateForRelation(relid);
+	PG_FINALLY();
+	{
+		PgColumnarClearRewriteStamp();
+	}
+	PG_END_TRY();
 
 	/* atomically (same transaction) the new group is now in the catalog; drop the
 	 * old one. Heap MVCC keeps the old group readable to older snapshots.
@@ -1188,6 +1203,20 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 
 	/* write the sorted rows back as fresh groups, with online index maintenance */
 	ris = PgColumnarIndexInsertBegin(rel, false);
+
+	/*
+	 * Each group written below records the newest source among every listed
+	 * group (#2166). Rows this transaction buffered earlier were flushed at the
+	 * top, so the groups below hold only the rows read from the listed groups.
+	 */
+	{
+		uint64	   *groups = palloc(sizeof(uint64) * Max(nGroups, 1));
+
+		for (i = 0; i < nGroups; i++)
+			groups[i] = oldGroups[i].groupNumber;
+		PgColumnarSetRewriteStamp(storageId, PgColumnarGroupsSourceXmin(storageId, groups, nGroups));
+		pfree(groups);
+	}
 	writeState = PgColumnarGetWriteState(rel);
 	/*
 	 * Note where this rewrite's own stripe reservations begin (#311). The write
@@ -1195,20 +1224,28 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	 * only the tail from here on belongs to us.
 	 */
 	stripeMark = PgColumnarWriteStateStripeCount(writeState);
-	while (tuplesort_gettupleslot(tsort, true, false, augSlot, NULL))
+	PG_TRY();
 	{
-		uint64		newRn;
+		while (tuplesort_gettupleslot(tsort, true, false, augSlot, NULL))
+		{
+			uint64		newRn;
 
-		CHECK_FOR_INTERRUPTS();
-		slot_getallattrs(augSlot);
-		newRn = PgColumnarWriteRow(writeState, rel, augSlot->tts_values,
-								 augSlot->tts_isnull);
-		PgColumnarProjectionFanoutRow(rel, writeState, newRn, augSlot->tts_values,
-									augSlot->tts_isnull);
-		PgColumnarIndexInsertRow(ris, rel, augSlot->tts_values,
-							   augSlot->tts_isnull, newRn);
+			CHECK_FOR_INTERRUPTS();
+			slot_getallattrs(augSlot);
+			newRn = PgColumnarWriteRow(writeState, rel, augSlot->tts_values,
+									 augSlot->tts_isnull);
+			PgColumnarProjectionFanoutRow(rel, writeState, newRn, augSlot->tts_values,
+										augSlot->tts_isnull);
+			PgColumnarIndexInsertRow(ris, rel, augSlot->tts_values,
+								   augSlot->tts_isnull, newRn);
+		}
+		PgColumnarFlushWriteStateForRelation(relid);
 	}
-	PgColumnarFlushWriteStateForRelation(relid);
+	PG_FINALLY();
+	{
+		PgColumnarClearRewriteStamp();
+	}
+	PG_END_TRY();
 	PgColumnarIndexInsertEnd(ris);
 	tuplesort_end(tsort);
 	ExecDropSingleTupleTableSlot(augSlot);
@@ -1564,20 +1601,35 @@ merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
 	PushActiveSnapshot(snap);
 	refuse_rewrite_past_snapshot(rel, storageId, snap, groups, k);
 
-	ws = PgColumnarGetWriteState(rel);
-	rs = PgColumnarBeginRead(rel, snap, NULL, NULL, 0, NULL);
-	PgColumnarReadRestrictToGroups(rs, groups, k);
-	while (PgColumnarReadNextRow(rs, values, isnull, &oldRn))
-	{
-		uint64		newRn;
-
-		CHECK_FOR_INTERRUPTS();
-		newRn = PgColumnarWriteRow(ws, rel, values, isnull);
-		PgColumnarProjectionFanoutRow(rel, ws, newRn, values, isnull);
-		PgColumnarIndexInsertRow(ris, rel, values, isnull, newRn);
-	}
-	PgColumnarEndRead(rs);
+	/*
+	 * The groups written below record the newest source among the run's groups
+	 * (#2166), as compact_rewrite's and recluster's do. Rows this transaction
+	 * buffered before the merge go in groups of their own, without the stamp.
+	 */
 	PgColumnarFlushWriteStateForRelation(relid);
+	PgColumnarSetRewriteStamp(storageId, PgColumnarGroupsSourceXmin(storageId, groups, k));
+	ws = PgColumnarGetWriteState(rel);
+	PG_TRY();
+	{
+		rs = PgColumnarBeginRead(rel, snap, NULL, NULL, 0, NULL);
+		PgColumnarReadRestrictToGroups(rs, groups, k);
+		while (PgColumnarReadNextRow(rs, values, isnull, &oldRn))
+		{
+			uint64		newRn;
+
+			CHECK_FOR_INTERRUPTS();
+			newRn = PgColumnarWriteRow(ws, rel, values, isnull);
+			PgColumnarProjectionFanoutRow(rel, ws, newRn, values, isnull);
+			PgColumnarIndexInsertRow(ris, rel, values, isnull, newRn);
+		}
+		PgColumnarEndRead(rs);
+		PgColumnarFlushWriteStateForRelation(relid);
+	}
+	PG_FINALLY();
+	{
+		PgColumnarClearRewriteStamp();
+	}
+	PG_END_TRY();
 
 	for (i = 0; i < k; i++)
 	{
@@ -2248,6 +2300,11 @@ pgcolumnar_compact_relation(Relation rel, int nsortkeys, AttrNumber *sortAtts)
 	PgColumnarFlushWriteStateForRelation(relid);
 	PgColumnarFlushDeleteVectorForRelation(rel);
 
+	/*
+	 * A table a crash reset names storage 0, under which no projection is
+	 * recorded; move it first, so the rewrite carries its projections (#2105).
+	 */
+	(void) PgColumnarPrepareUnloggedWrite(rel);
 	oldStorageId = PgColumnarStorageId(rel);
 
 	/*
@@ -2503,6 +2560,11 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 	PgColumnarFlushWriteStateForRelation(relid);
 	PgColumnarFlushDeleteVectorForRelation(rel);
 
+	/*
+	 * A table a crash reset names storage 0, under which no projection is
+	 * recorded; move it first, so the rewrite carries its projections (#2105).
+	 */
+	(void) PgColumnarPrepareUnloggedWrite(rel);
 	oldStorageId = PgColumnarStorageId(rel);
 	oldProjs = PgColumnarListProjections(oldStorageId);
 	/* fresh snapshot AFTER the AccessExclusiveLock, not the caller's pre-lock one,

@@ -363,6 +363,13 @@ typedef struct PgColumnarMetapage
 	uint64		reservedStripeId;
 	uint64		reservedRowNumber;
 	uint64		reservedOffset;
+	/*
+	 * Set only in an unlogged relation's init fork, so a main fork has it
+	 * after crash recovery copied the init fork over it (#2105). The init fork
+	 * names storage id 0, so the reset table reads empty; the first writer
+	 * moves it to a fresh id and, once that has committed, clears the flag.
+	 * See PgColumnarPrepareUnloggedWrite.
+	 */
 	bool		unloggedReset;
 
 	/*
@@ -666,6 +673,12 @@ extern uint64 PgColumnarNextStorageId(void);
 extern void PgColumnarCheckNativeFormatVersion(uint64 storageId, const char *relName);
 extern List *PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot);
 extern TransactionId PgColumnarRowGroupXmin(uint64 storageId, uint64 rowNumber);
+extern bool PgColumnarRowGroupMoveInfo(uint64 storageId, uint64 rowNumber, TransactionId *xmin,
+									   bool *hasSource, FullTransactionId *sourceXmin);
+extern FullTransactionId PgColumnarGroupsSourceXmin(uint64 storageId, const uint64 *groups, int nGroups);
+extern FullTransactionId PgColumnarFullXid(TransactionId xid);
+extern void PgColumnarSetRewriteStamp(uint64 storageId, FullTransactionId sourceXmin);
+extern void PgColumnarClearRewriteStamp(void);
 extern List *PgColumnarReadZoneMapList(uint64 storageId, uint64 groupNumber,
 									 Snapshot snapshot);
 /*
@@ -731,6 +744,19 @@ extern List *PgColumnarReadExtentRows(uint64 storageId, int columnIndex, Snapsho
 extern void PgColumnarDeleteExtentRow(ItemPointer tid);
 extern void PgColumnarForgetColumnOrdering(uint64 storageId, int columnIndex);
 extern Oid	PgColumnarStorageRelationOid(uint64 storageId, Snapshot snapshot);
+
+/* unlogged tables after a crash (#2105) */
+typedef enum PgColumnarStorageRowStateKind
+{
+	PGCOLUMNAR_STORAGE_ROW_ABSENT,
+	PGCOLUMNAR_STORAGE_ROW_OWN,
+	PGCOLUMNAR_STORAGE_ROW_COMMITTED
+} PgColumnarStorageRowStateKind;
+extern List *PgColumnarStorageIdsOfRelation(Oid relid);
+extern PgColumnarStorageRowStateKind PgColumnarStorageRowState(uint64 storageId);
+extern void PgColumnarDeleteLoadFingerprints(Oid relid);
+extern bool PgColumnarPrepareUnloggedWrite(Relation rel);
+extern void PgColumnarMaterializeDeclaredProjections(Relation rel);
 
 /* the extent's lifecycle: columnar_extent.c */
 extern void PgColumnarExtentNote(Oid relid, uint64 storageId, int columnIndex,
@@ -855,6 +881,15 @@ extern bool PgColumnarReadNextRow(PgColumnarReadState *readState,
 typedef bool (*PgColumnarRowFilter) (void *arg);
 
 extern void PgColumnarRescanRead(PgColumnarReadState *readState);
+
+/*
+ * The sample scan's two entry points (#2104): the row groups the reader reads,
+ * and a restart of a started serial reader at one of them, ending after it.
+ */
+extern List *PgColumnarReadGroupList(PgColumnarReadState *readState);
+extern void PgColumnarReadRestartAtGroup(PgColumnarReadState *readState,
+										 int listIndex);
+extern void PgColumnarReadSkipTo(PgColumnarReadState *readState, uint64 rowNumber);
 extern void PgColumnarEndRead(PgColumnarReadState *readState);
 
 /*
@@ -1219,6 +1254,13 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  * turnstile (#2253).
  */
 #define PGCOLUMNAR_LOCKCLASS_PFLUSH_RUN		110
+
+/*
+ * A reset unlogged table's move to a fresh storage id, keyed by the relation's
+ * oid rather than a storage id: the storage id is what is being replaced. Taken
+ * by PgColumnarPrepareUnloggedWrite and held to transaction end (#2105).
+ */
+#define PGCOLUMNAR_LOCKCLASS_UNLOGGED_RESET	111
 
 /* -------------------------------------------------------------------------
  * concurrent unique-key insert serialization (pgcolumnar_unique.c, issue #5)

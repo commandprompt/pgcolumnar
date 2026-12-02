@@ -18,6 +18,35 @@ true until the next version shipped.
 
 ### Added
 
+- `ALTER TABLE ... SET TABLESPACE` moves a columnar table (#2102). It raised
+  `relation copy (ALTER TABLE SET TABLESPACE) is not supported yet` for every
+  columnar table, even an empty one, so `ALTER TABLE ALL IN TABLESPACE` failed too
+  and left the heap tables beside it unmoved. The table access method now copies
+  the relation's storage as heap does: it flushes the shared buffers, copies each
+  fork with `RelationCopyStorage`, which WAL-logs every page with `log_newpage`,
+  and drops the old file at commit. The storage id is in the metapage and every
+  catalog row is keyed by it or by the relation's oid, so the copy keeps the rows,
+  the options and the projections, whose pages are in the table's own file, and
+  the indexes still find their rows. A physical standby replays the move. As on
+  heap, the indexes stay where they are; `ALTER INDEX ... SET TABLESPACE` moves
+  one. docs/limitations.md. `test/set_tablespace.sh` and
+  `test_set_tablespace.py`; `am_contracts` no longer pins the refusal.
+- Unlogged columnar tables (#2105). `CREATE UNLOGGED TABLE ... USING pgcolumnar`,
+  `ALTER TABLE ... SET UNLOGGED` and `SET LOGGED`, and `SET ACCESS METHOD
+  pgcolumnar` on an unlogged heap table raised `unlogged columnar tables are not
+  supported`. The table access method now creates an init fork, WAL-logged, as
+  heap does. The table's file writes no WAL; its catalog rows, which live in
+  logged tables, still do. Loading 1,000,000 rows of `(int, md5 text)` wrote 21 MB
+  of WAL into a logged columnar table and 3.7 MB into an unlogged one. After a
+  crash PostgreSQL replaces the file with the init fork, while the catalog rows
+  that described the old file survive. The init fork's metapage names no storage
+  id, so the table reads empty. Its first write moves it to a new storage id, under
+  a lock, and in its own transaction deletes the old catalog rows and the
+  table's `parallel_copy` load fingerprints, and records the declared projections
+  again. A move that rolls back is done again by the next write. A catalog writer
+  handed the reset table's storage id 0 now raises an error. docs/limitations.md.
+  `test/unlogged.sh` and `test_unlogged.py`; `am_contracts` no longer pins the
+  refusal.
 - `pgcolumnar.merge_small_groups(table, min_fill)`, a new function, merges runs
   of small row groups into full ones online (#2254). Each statement that writes a
   few rows ends its own row group: 2000 autocommit single-row INSERTs made 2000
@@ -54,6 +83,19 @@ true until the next version shipped.
   number 38,141,952 it opened a segment that does not exist and failed the query).
   docs/limitations.md, docs/features.md, docs/ARCHITECTURE.md.
   `test/bitmap_scan.sh` and `test_bitmap_scan.py`.
+- `TABLESAMPLE` works on a columnar table (#2104). `SYSTEM`, `BERNOULLI`,
+  `REPEATABLE`, `tsm_system_rows` and `tsm_system_time` all used to raise `0A000
+  TABLESAMPLE is not supported yet`. A block's rows are defined by their item
+  pointers, 291 rows at most, so `SYSTEM` picks 291-row slices of the row groups.
+  The sampler offers only the blocks that hold row numbers in use, so a gap of
+  billions of blocks in the row numbers costs nothing. It reads each block's rows
+  through the sequential reader under the scan's snapshot, so deleted rows, this
+  transaction's own writes and other sessions' uncommitted writes are treated as
+  a sequential scan treats them. `SYSTEM (1)` reads only the row groups its blocks
+  fall in: 90 buffers against 771 for `SYSTEM (100)` on 100 row groups. A sample
+  method that visits blocks out of order reads a row group again each time it
+  comes back to it, which docs/limitations.md quantifies. `test/tablesample.sh`
+  and `test_tablesample.py`, which used to pin the error, now pin the sample.
 
 - `pgcolumnar.objstore_pin_reads`, a new setting, turns off the version pin of a
   remote read (#1866). It is on by default. Since #1805 a remote read sends the
@@ -736,6 +778,22 @@ true until the next version shipped.
   metadata fold, the scan fold, the join fold and the approx_count_distinct
   sketch) and the grouped node. `test/cursor_table_in_use.sh` and
   `test_cursor_table_in_use.py`.
+- `INSERT ... ON CONFLICT DO NOTHING` at `REPEATABLE READ` and `SERIALIZABLE` no
+  longer fails with 40001 on a row that an online rewrite moved after the
+  transaction took its snapshot (#2166). The online rewrites are `compact_rewrite`,
+  `recluster` and `merge_small_groups`. The rewrite copies the row to a
+  new row number, in a row group the older snapshot cannot see. So PostgreSQL read
+  the row as changed. Heap skips the insert, because `VACUUM` moves no row. Each
+  row group a rewrite writes now records the newest xmin among the rows it copied,
+  in the new column `row_group.source_xmin`. A moved row counts as its source for
+  that check when every source row was committed before the snapshot. A row
+  committed after the snapshot still fails with 40001, as on heap. Scans are
+  unchanged. The autovacuum daemon runs the first two, so upsert workloads at those
+  isolation levels no longer retry because of it. The entry in
+  docs/limitations.md is gone. `test/moved_row_conflict.sh` and
+  `test_moved_row_conflict.py`; the two checks in `am_contracts` now expect the
+  insert to be skipped.
+
 - A sequential scan no longer sees rows or delete marks written by its own or a
   later command of the same transaction (#2267, #2247 part B). A cursor declared
   before an `INSERT`, `UPDATE` or `DELETE` and fetched after it returned the
