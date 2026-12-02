@@ -53,12 +53,13 @@ COPY events FROM '/data/events.csv' WITH (FORMAT csv, HEADER true);
 ```
 
 Load a local file in parallel with a pool of background writers.
-`parallel_copy` reads COPY text format only, with no header line, so give it a
-text file rather than the CSV file above.
+`parallel_copy` takes `COPY`'s format options, so it loads the CSV file above
+as `COPY` does, header line and all (#2110).
 
 ```sql
-SELECT pgcolumnar.parallel_copy('events', '/data/events.txt');   -- workers auto
-SELECT pgcolumnar.parallel_copy('events', '/data/events.txt', 4);
+SELECT pgcolumnar.parallel_copy('events', '/data/events.csv', 4,
+                                format => 'csv', header => true);
+SELECT pgcolumnar.parallel_copy('events', '/data/events.txt');   -- text format, workers auto
 ```
 
 Set two server settings first. Both take effect only after a restart.

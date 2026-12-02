@@ -265,6 +265,7 @@ SUITES=(
 	parallel
 	parallel_am_scan
 	parallel_copy
+	parallel_copy_csv
 	parallel_copy_dedup
 	parallel_degree
 	parallel_export_parquet

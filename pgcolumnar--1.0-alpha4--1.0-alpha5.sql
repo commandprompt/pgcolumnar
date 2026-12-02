@@ -2517,3 +2517,28 @@ COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
 -- READ reads it to tell a moved row from one another transaction changed. Groups
 -- that exist at upgrade stay NULL, as every group a normal write makes.
 ALTER TABLE pgcolumnar.row_group ADD COLUMN IF NOT EXISTS source_xmin xid8;
+
+-- #2110: parallel_copy takes COPY's options: format, header, delimiter, quote,
+-- escape, null_string, force_not_null, force_null and encoding. Adding defaulted
+-- parameters beside the old definition would make every old call ambiguous, so
+-- the old one is dropped first. Calls with the first four arguments are unchanged.
+DROP FUNCTION pgcolumnar.parallel_copy(regclass, text, int, boolean);
+
+CREATE FUNCTION pgcolumnar.parallel_copy(target regclass, filename text,
+										 workers int DEFAULT NULL,
+										 dedup boolean DEFAULT false,
+										 format text DEFAULT NULL,
+										 header "any" DEFAULT NULL,
+										 delimiter text DEFAULT NULL,
+										 quote text DEFAULT NULL,
+										 escape text DEFAULT NULL,
+										 null_string text DEFAULT NULL,
+										 force_not_null text[] DEFAULT NULL,
+										 force_null text[] DEFAULT NULL,
+										 encoding text DEFAULT NULL)
+	RETURNS bigint
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_parallel_copy';
+
+COMMENT ON FUNCTION pgcolumnar.parallel_copy(regclass, text, int, boolean, text, "any", text, text, text, text, text[], text[], text)
+	IS 'atomic parallel bulk load of a COPY text or CSV file, with COPY''s options (#2110), into a columnar table using background workers: a single columnar table (any row order), or a RANGE-partitioned columnar table sorted by the partition key with one distinct partition set per worker (#300). With dedup, a file already loaded into this table is refused rather than loaded twice (#403)';

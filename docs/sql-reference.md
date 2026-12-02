@@ -1157,13 +1157,41 @@ SELECT pgcolumnar.import_parquet('events_copy', '/tmp/events.parquet');
 SELECT pgcolumnar.import_parquet('events_copy', '/data/events/');
 ```
 
-### pgcolumnar.parallel_copy(target regclass, filename text, workers int DEFAULT NULL, dedup boolean DEFAULT false) returns bigint
+### pgcolumnar.parallel_copy(target regclass, filename text, workers int DEFAULT NULL, dedup boolean DEFAULT false, format text DEFAULT NULL, header "any" DEFAULT NULL, delimiter text DEFAULT NULL, quote text DEFAULT NULL, escape text DEFAULT NULL, null_string text DEFAULT NULL, force_not_null text[] DEFAULT NULL, force_null text[] DEFAULT NULL, encoding text DEFAULT NULL) returns bigint
 
-Loads a text file into a columnar table with several background workers at once,
-as one atomic operation. Returns the number of rows loaded. The caller needs
-membership in the `pg_read_server_files` role, which superusers hold, and INSERT
-on the target. The file uses COPY text format. Each worker runs core `COPY` over
-a byte range of the file, so parse and write behavior match `COPY FROM` exactly.
+Loads a text or CSV file into a columnar table with several background workers
+at once, as one atomic operation. Returns the number of rows loaded. The caller
+needs membership in the `pg_read_server_files` role, which superusers hold, and
+INSERT on the target. Each worker runs core `COPY` over a byte range of the
+file, so parse and write behavior match `COPY FROM` exactly.
+
+The arguments after `dedup` are `COPY FROM`'s options, and take the same values
+(#2110). NULL, the default, means `COPY`'s own default.
+
+- `format` is `'text'` (the default) or `'csv'`. Binary format is refused with
+  `0A000`, because a binary file cannot be split at line boundaries.
+- `header` is `true`, `false` or `'match'`, as `COPY`'s HEADER, and on
+  PostgreSQL 19 also a number of lines to skip. Only the first worker's range
+  holds the header lines, and only that worker skips them.
+- `delimiter`, `quote`, `escape` and `null_string` are `COPY`'s DELIMITER,
+  QUOTE, ESCAPE and NULL. The parameter is `null_string` because `null` is a
+  reserved word.
+- `force_not_null` and `force_null` are arrays of column names, as `COPY`'s
+  FORCE_NOT_NULL and FORCE_NULL lists.
+- `encoding` is the file's encoding, as `COPY`'s ENCODING. Without it the
+  workers read the file in the calling session's `client_encoding`.
+
+The function checks the options with `COPY`'s own code before it starts any
+worker. An option `COPY` refuses is refused with `COPY`'s SQLSTATE and message.
+
+In CSV a quoted field can hold a line break, so the first line break after a
+split point can be inside a record. The function therefore reads the file once
+from its first byte to find the split points. It follows the quote and escape
+characters as `COPY` does, and cuts only at a line break outside quotes. A quote
+that never closes moves every later split point to the end of the file. The one
+range that holds it then raises `COPY`'s error (`22P04`), and the load rolls
+back. A file whose quote or escape character is a carriage return, a line
+feed or a non-ASCII byte is loaded by one worker.
 Every worker holds its range to the newline style (LF, CRLF or CR) of the file's
 first line, as `COPY FROM` does. A file that changes style is refused with
 `22P04` wherever the split falls. So is a `\.\r\n` end-of-data line in a file
@@ -1199,6 +1227,9 @@ The target may be one of two kinds:
   distinct set of partitions. The file must be sorted ascending by the partition
   key. The key column may sit anywhere in the row, and its type must be numeric
   or a date/time type. The function reports an error when the file is not sorted.
+  The split reads each row's key in text format. So the file must use text
+  format, with the default delimiter and NULL string and no header line. Other
+  options are refused with `0A000` (#2110).
 
 The load is atomic. Each worker prepares its transaction rather than committing,
 and a coordinator commits them together only if every worker succeeded. A bad
@@ -1227,7 +1258,9 @@ With `dedup`, the function records the SHA-256 of the file after a successful
 load, in `pgcolumnar.load_fingerprint`. A later load of a file with the same
 contents into the same table stores nothing, returns 0, and raises a `NOTICE`
 saying why. It does not fail. A file whose contents changed is a different load
-and is stored, even at the same path.
+and is stored, even at the same path. The fingerprint is of the file's bytes
+alone, whatever the format and options, so the same file loaded again with other
+options is refused too.
 
 `dedup` is off by default. Discarding rows a caller asked to store is not
 ordinary `INSERT` behavior, so it happens only when asked for, and only on this
@@ -1265,6 +1298,8 @@ SELECT pgcolumnar.parallel_copy('events', '/data/events.txt', 4, true);
 <!-- doc-run: fixture
 COPY (SELECT g, now() - g * interval '1 second', g / 8.0 FROM generate_series(1, 5000) g)
   TO '/data/events.txt';
+COPY (SELECT g, now() - g * interval '1 second', g / 8.0 FROM generate_series(1, 5000) g)
+  TO '/data/events.csv' WITH (FORMAT csv, HEADER true);
 CREATE TABLE events_by_day (id bigint, ts timestamptz, val double precision)
   PARTITION BY RANGE (ts);
 CREATE TABLE events_by_day_all PARTITION OF events_by_day
@@ -1277,6 +1312,10 @@ COPY (SELECT g, timestamptz '2026-01-01 00:00+00' + g * interval '1 second', g /
 -- single columnar table, any row order
 CREATE TABLE events_load (id bigint, ts timestamptz, val double precision) USING pgcolumnar;
 SELECT pgcolumnar.parallel_copy('events_load', '/data/events.txt', 4);   -- returns row count
+
+-- a CSV file with a header line
+SELECT pgcolumnar.parallel_copy('events_load', '/data/events.csv', 4,
+                                format => 'csv', header => true);
 
 -- RANGE-partitioned target, file sorted ascending by the partition key
 SELECT pgcolumnar.parallel_copy('events_by_day', '/data/events_sorted.txt', 4);

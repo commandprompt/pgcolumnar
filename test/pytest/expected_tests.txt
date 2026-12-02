@@ -3038,4 +3038,9 @@ guard_tests 915
 # cluster_tests 7476 -> 7509 for #2318's 33 tests in test_parallel_copy_dedup.py: TRUNCATE, DROP, their
 # rollbacks, the non-transactional TRUNCATE, rewrites that keep the rows, and partitions. By collection over the
 # cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7509
+# cluster_tests 7509 -> 7541 for #2110's 32 tests in the new test_parallel_copy_csv.py: parallel_copy reads CSV
+# and takes COPY's options (quoted newlines with the text splitter's cuts inside quotes, NULL and empty strings,
+# force_not_null and force_null, the header with 1 and 4 workers and 'match', a custom delimiter, quote, escape and
+# NULL, text format options, a quoted CR before the first line end, LATIN1 and SJIS, an unterminated quote, dedup
+# and the refusals), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7541
