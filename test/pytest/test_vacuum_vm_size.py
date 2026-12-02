@@ -43,7 +43,7 @@ VAC_PAUSE = 0.2
 
 # an index-only scan forced, with the columnar custom scan, which would otherwise
 # take the table, off; and every index path off, so the answer comes from the table
-IOS = "-c enable_seqscan=off -c enable_bitmapscan=off -c enable_indexscan=off -c pgcolumnar.enable_custom_scan=off"
+IOS = "-c enable_seqscan=off -c enable_bitmapscan=off -c pgcolumnar.enable_custom_scan=off"
 HEAP = "-c enable_indexscan=off -c enable_indexonlyscan=off -c enable_bitmapscan=off"
 
 

@@ -66,7 +66,7 @@ vm_bytes() { q "SELECT pg_relation_size('$1', 'vm');"; }
 # scan, which would otherwise take the table, off. qh SQL: the same with every
 # index path off, so the answer comes from the table itself.
 qi() {
-	env PGOPTIONS="-c enable_seqscan=off -c enable_bitmapscan=off -c enable_indexscan=off -c pgcolumnar.enable_custom_scan=off" \
+	env PGOPTIONS="-c enable_seqscan=off -c enable_bitmapscan=off -c pgcolumnar.enable_custom_scan=off" \
 		PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
 		-d "$PGC_DB" -At -c "$1" 2>/dev/null || true
 }
