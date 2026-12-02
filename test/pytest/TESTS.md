@@ -16182,7 +16182,7 @@ Removal proof, in both harnesses on PG 17, with the same checks red in each (19 
 | `test_vacuum_marked_the_merge_groups_blocks` | premise: VACUUM marked blocks of four 700-row groups all-visible |
 | `test_merge_retired_the_four_groups` | the merge retires the four groups |
 | `test_index_only_counts_every_merged_row_once` | an index-only scan counts 2800. Without clearing the old blocks' bits it counts 4837 |
-| `test_merge_adjacency_retires_both_runs` | premise: the merge retires both runs of 600 small groups, 1200 in all |
+| `test_merge_adjacency_retires_both_runs` | the merge retires both runs of 600 small groups, 1200 in all |
 | `test_merge_leaves_the_full_group_untouched` | the 1000-row group between the two runs keeps its group number and first row, and no other group of 1000 rows appears. If a run skips over it, it is rewritten |
 | `test_merge_keeps_order_within_each_merged_group` | within each merged group, item-pointer order follows id |
 | `test_merge_deadlock_premise_writer_deleted` | premise: a writer deleted a row of the second run while the merge held (`merge_hold_ms` 3000) |

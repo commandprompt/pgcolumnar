@@ -205,7 +205,7 @@ settle_horizon; psql_run "VACUUM ad;"
 AD_FULL="SELECT string_agg(group_number || ':' || first_row_number, ',' ORDER BY group_number) FROM pgcolumnar.row_group
          WHERE storage_id = pgcolumnar.get_storage_id('ad') AND row_count = 1000"
 ad_full_before="$(q "$AD_FULL;")"
-check "premise: the merge retires both runs of 600 small groups" "$(q "SELECT pgcolumnar.merge_small_groups('ad');")" "1200"
+check "the merge retires both runs of 600 small groups" "$(q "SELECT pgcolumnar.merge_small_groups('ad');")" "1200"
 check "the full group between the two runs is not touched, and no other group of 1000 rows appears" \
 	"$(q "$AD_FULL;")" "$ad_full_before"
 check "within each merged group, item-pointer order follows id" \

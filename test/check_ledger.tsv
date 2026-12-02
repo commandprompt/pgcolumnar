@@ -10207,13 +10207,13 @@ row_group_merge	row_group_merge	premise: VACUUM marked blocks of the 700-row gro
 row_group_merge	row_group_merge	premise: the DELETE ran during the merge's hold, and both finished	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	premise: the REPEATABLE READ snapshot read 600 rows before the merge	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	premise: the REPEATABLE READ transaction read 600 rows before the merge	15;16;17;18;19	never	-
-row_group_merge	row_group_merge	premise: the merge retires both runs of 600 small groups	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0;MM4 columnar_vacuum.c a full group is a candidate (rowCount <= limit)
 row_group_merge	row_group_merge	premise: the open transaction sees its own row in a row group of its own (601 groups), the others 600	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	premise: the range query plans the projection	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	premise: the role can read the table it may not merge	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	premise: the table has its projection	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	premise: the writer deleted a row of the second run while the merge held	15;16;17;18;19	never	-
 row_group_merge	row_group_merge	the full group between the two runs is not touched, and no other group of 1000 rows appears	15;16;17;18;19	2026-12-02	MM4 columnar_vacuum.c a full group is a candidate (rowCount <= limit);MM5 columnar_vacuum.c a run skips over a non-candidate group instead of ending
+row_group_merge	row_group_merge	the merge retires both runs of 600 small groups	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0;MM4 columnar_vacuum.c a full group is a candidate (rowCount <= limit)
 row_group_merge	row_group_merge	the merge retires the four 700-row groups	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0
 row_group_merge	row_group_merge	under the old snapshot, the merge retires the 600 small groups	15;16;17;18;19	2026-12-02	M0 columnar_vacuum.c merge_small_groups merges nothing and returns 0
 row_group_merge	row_group_merge	within each merged group, item-pointer order follows id	15;16;17;18;19	never	-

@@ -504,7 +504,7 @@ def test_index_only_counts_every_merged_row_once(mg, expect):
 # ---- adjacency and order -------------------------------------------------------------------------
 
 def test_merge_adjacency_retires_both_runs(mg, expect):
-    expect.text(mg["ad retired"], "1200", "premise: the merge retires both runs of 600 small groups")
+    expect.text(mg["ad retired"], "1200", "the merge retires both runs of 600 small groups")
 
 
 def test_merge_leaves_the_full_group_untouched(mg, expect):
