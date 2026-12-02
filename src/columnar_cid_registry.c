@@ -315,6 +315,161 @@ PgColumnarCidMarkHidden(uint64 storageId, uint64 rowNumber, Snapshot snapshot)
 	return false;
 }
 
+/*
+ * PgColumnarCidAdjustGroupMask (#2267)
+ *		Correct one row group's delete mask, read from the catalog, for what
+ *		`snapshot` may see of this transaction's own flushes, as the fetch path
+ *		does per row with PgColumnarCidRowHidden and PgColumnarCidMarkHidden.
+ *		The group covers rows [firstRow, firstRow + rowCount); *mask holds one
+ *		bit per row of it, or is NULL when no row is marked.
+ *
+ *		A mark made under a command the snapshot cannot see is cleared, so its
+ *		row reads as live. Then a row written under such a command is set, so
+ *		it reads as absent, even when its own mark was just cleared: heap does
+ *		not show a row its snapshot's command did not yet insert. A mask that
+ *		gains a bit is allocated in the current memory context.
+ *
+ *		Returns at once when nothing registered can be hidden from the snapshot,
+ *		which is every scan in a transaction that has not written to a table.
+ */
+void
+PgColumnarCidAdjustGroupMask(uint64 storageId, uint64 firstRow, uint64 rowCount,
+							 Snapshot snapshot, char **mask, uint32 *maskLen)
+{
+	ListCell   *lc;
+	uint32		want = (uint32) ((rowCount + 7) / 8);
+
+	if (rowCount == 0 || !cid_registry_may_hide(snapshot))
+		return;
+
+	if (*mask != NULL)
+	{
+		foreach(lc, CidMarkSets)
+		{
+			CidMarkSet *m = (CidMarkSet *) lfirst(lc);
+			uint64		lo,
+						hi,
+						row;
+
+			if (m->storageId != storageId || PgColumnarCidVisible(snapshot, m->cid))
+				continue;
+			lo = Max(m->base, firstRow);
+			hi = Min(m->base + m->span, firstRow + rowCount);
+			for (row = lo; row < hi; row++)
+			{
+				uint64		off = row - firstRow;
+
+				if (off / 8 < *maskLen && cid_mark_set_has(m, row))
+					(*mask)[off >> 3] &= (char) ~(1 << (off & 7));
+			}
+		}
+	}
+
+	foreach(lc, CidRowRuns)
+	{
+		CidRowRun  *r = (CidRowRun *) lfirst(lc);
+		uint64		lo,
+					hi,
+					row;
+
+		if (r->storageId != storageId || PgColumnarCidVisible(snapshot, r->cid))
+			continue;
+		lo = Max(r->firstRow, firstRow);
+		hi = Min(r->firstRow + r->nrows, firstRow + rowCount);
+		if (lo >= hi)
+			continue;
+		if (*mask == NULL || *maskLen < want)
+		{
+			char	   *grown = palloc0(want);
+
+			if (*mask != NULL)
+				memcpy(grown, *mask, *maskLen);
+			*mask = grown;
+			*maskLen = want;
+		}
+		for (row = lo; row < hi; row++)
+		{
+			uint64		off = row - firstRow;
+
+			(*mask)[off >> 3] |= (char) (1 << (off & 7));
+		}
+	}
+}
+
+/*
+ * PgColumnarCidGroupHidden (#2267)
+ *		True when one row run this transaction flushed under a command `snapshot`
+ *		cannot see covers every row of [firstRow, firstRow + rowCount): the
+ *		whole group is absent to the snapshot, whatever its marks, so a scan can
+ *		skip it unread. A writing statement whose function scans the table
+ *		flushes a small group before each call, and reading each of them on
+ *		every later call made the statement quadratic in its own writes
+ *		(OffgridwithJD, review of #2309).
+ *
+ *		Full cover, not overlap. A group mixing rows a snapshot sees with rows
+ *		it does not would need an earlier command's rows still buffered when a
+ *		later command's rows join them; but every statement flushes its own
+ *		rows at its end, and every scan flushes before it starts, so the line
+ *		between a snapshot's visible and hidden commands falls on a flush. No
+ *		shape tried (cursors between writes, functions inside writes, a
+ *		VOLATILE function that writes the table) reaches one, so full cover and
+ *		overlap answer alike today; full cover is the one that stays right if a
+ *		buffer ever spans that line.
+ */
+bool
+PgColumnarCidGroupHidden(uint64 storageId, uint64 firstRow, uint64 rowCount,
+						 Snapshot snapshot)
+{
+	ListCell   *lc;
+
+	if (rowCount == 0 || !cid_registry_may_hide(snapshot))
+		return false;
+	foreach(lc, CidRowRuns)
+	{
+		CidRowRun  *r = (CidRowRun *) lfirst(lc);
+
+		if (r->storageId == storageId && !PgColumnarCidVisible(snapshot, r->cid) &&
+			r->firstRow <= firstRow && firstRow + rowCount <= r->firstRow + r->nrows)
+			return true;
+	}
+	return false;
+}
+
+/*
+ * PgColumnarCidGroupAffected (#2267)
+ *		True when `snapshot` must not see some row or delete mark of rows
+ *		[firstRow, firstRow + rowCount) that this transaction flushed: the
+ *		group's catalog metadata (its row count, its zone maps) then describes
+ *		rows the snapshot does not see, and only a read of the group, through
+ *		PgColumnarCidAdjustGroupMask, answers for it.
+ */
+bool
+PgColumnarCidGroupAffected(uint64 storageId, uint64 firstRow, uint64 rowCount,
+						   Snapshot snapshot)
+{
+	ListCell   *lc;
+
+	if (rowCount == 0 || !cid_registry_may_hide(snapshot))
+		return false;
+	foreach(lc, CidRowRuns)
+	{
+		CidRowRun  *r = (CidRowRun *) lfirst(lc);
+
+		if (r->storageId == storageId && !PgColumnarCidVisible(snapshot, r->cid) &&
+			r->firstRow < firstRow + rowCount && firstRow < r->firstRow + r->nrows)
+			return true;
+	}
+	foreach(lc, CidMarkSets)
+	{
+		CidMarkSet *m = (CidMarkSet *) lfirst(lc);
+
+		if (m->storageId == storageId && !PgColumnarCidVisible(snapshot, m->cid) &&
+			m->base < firstRow + rowCount && firstRow < m->base + m->span)
+			return true;
+	}
+	return false;
+}
+
 /* a subtransaction aborted: its flushes are undone, so forget them */
 void
 PgColumnarCidRegistryDiscardSubXact(SubTransactionId subid)

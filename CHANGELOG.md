@@ -38,6 +38,25 @@ true until the next version shipped.
   `native_repack` now asserts REPACK works, and `rewrite_storage_oid` asserts that
   VACUUM FULL and CLUSTER rewrite and keep the storage row on the table.
 
+- `pgcolumnar.merge_small_groups(table, min_fill)`, a new function, merges runs
+  of small row groups into full ones online (#2254). Each statement that writes a
+  few rows ends its own row group: 2000 autocommit single-row INSERTs made 2000
+  row groups and 16 MB. Only `pgcolumnar.vacuum` merged them, under
+  `AccessExclusiveLock`. The function takes `ShareUpdateExclusiveLock`. It
+  merges physically adjacent, all-visible groups that each hold fewer than
+  `min_fill` (default 0.5) times `stripe_row_limit` rows, and returns the number
+  of groups it retired. Each merged run keeps its rows in order. It moves to the
+  end of the table: its rows get new row numbers after every other row. It locks
+  all the runs it chose before it rewrites any, so it does not deadlock with a
+  writer. Inside a `REPEATABLE READ` or `SERIALIZABLE` transaction it refuses
+  in two cases, as the other rewrite verbs do. It raises 40001 when a row it would
+  move changed after the snapshot. It raises 55006 when the transaction has
+  pending deferred triggers. It merges a run only when the run
+  holds at least that many rows in all. So a second call on an unchanged table
+  merges nothing. `compact_rewrite` and its return value are unchanged. The
+  maintenance daemon does not run it yet. docs/administration.md and
+  docs/best-practices.md. `test/row_group_merge.sh` and `test_row_group_merge.py`.
+
 - `pgcolumnar.objstore_pin_reads`, a new setting, turns off the version pin of a
   remote read (#1866). It is on by default. Since #1805 a remote read sends the
   HEAD's ETag as `If-Match`, so a server whose ETag changes on every request for
@@ -709,6 +728,27 @@ true until the next version shipped.
 
 ### Fixed
 
+- A sequential scan no longer sees rows or delete marks written by its own or a
+  later command of the same transaction (#2267, #2247 part B). A cursor declared
+  before an `INSERT`, `UPDATE` or `DELETE` and fetched after it returned the
+  rows as they were after the change: 2900 rows where heap returns 3000 after
+  deleting 100. A `STABLE` function whose query read the table inside an
+  `UPDATE` saw the `UPDATE`'s own delete marks. The table AM scan, the custom
+  scan and the vector aggregate now hide them as the fetch paths already did,
+  using #2247's registry of writer command ids; a group the registry affects is
+  read rather than answered from its row count and zone maps. #2064's writable
+  CTE, whose outer query read the table in a scalar subquery, saw the CTE's
+  DELETE (750 rows of 1000) and now answers as heap does. So does a STABLE
+  function's query through a projection scan inside a write of more than one
+  stripe, whose flushed groups the projection's base liveness cache now hides.
+  A group a later command wrote whole is skipped unread: before that, a writing
+  statement whose function scans the table read every small group it had
+  flushed on every call, and an UPDATE of 4000 rows calling such a function took
+  101 s; it takes 29 s (main took 52 s, giving 4000 different answers). The outer
+  query reading the table in its FROM clause, and a nested loop rescanning a
+  table the same statement writes, already answered as heap does. The limitation is
+  removed from docs/limitations.md. `test/scan_self_visibility.sh` and
+  `test_scan_self_visibility.py`.
 - A transaction that writes a few rows to a pgcolumnar table no longer uses up a
   whole `stripe_row_limit` of row numbers (#2180). At its flush the writer gives
   back the unused row numbers from the next block of 291 on, unless another
@@ -2048,7 +2088,13 @@ true until the next version shipped.
   until `pgcolumnar.vacuum` renumbers it. The writer refuses to add rows to such
   a table: it checks only where the new run would end, so a table that an older
   version pushed past the end is refused too. The tests also reserve a run that
-  ends exactly at the last row number, and one row number more.
+  ends exactly at the last row number, and one row number more. A later test
+  walks short transactions up to the end, as the issue's reproduction did, and
+  checks each symptom the issue reported on the rows near the end: no row's
+  item pointer lies past the largest one, `(4294967294,291)`; an index
+  scan, a TID scan and a TID range scan find them all; a DELETE through the
+  index or through the columnar scan deletes one; and the primary key stores no
+  duplicate, of a key near the end or of one from the start.
   docs/limitations.md. `test/native_writer.sh` and `test_native_writer.py`.
 - An INSERT into a columnar table after a rewrite in the same transaction now
   keeps its rows (#2067). The rewrite is ALTER COLUMN TYPE, or any ALTER that
