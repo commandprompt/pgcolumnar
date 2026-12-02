@@ -3026,9 +3026,18 @@ guard_tests 915
 # cluster_tests 7424 -> 7426 for #2102's review round: the visibility-map fork moves with the table (vm_is_visible
 # on blocks 1 to 9 of a vacuumed table, the same after the move) and its premise. By collection over the cluster
 # files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7426 -> 7488 for #2116's 62 tests in the new test_parquet_export_codecs.py: each codec's export reads back
+# cluster_tests 7426 -> 7474 for #2108's 48 tests in the new test_bitmap_scan.py: 9 premises, 13 plans (BRIN, GIN
+# twice, BitmapOr, BitmapAnd, lossy, nested loop, semi-join, parallel, cursor, isolation, and the buffer arm's two
+# lossy blocks), 19 answers compared with heap (BRIN three ways, GIN three ways, BitmapOr, BitmapAnd, lossy, two
+# rescans, parallel, prefetch on and off, writes in the transaction, a cursor, three isolation levels), 2 block
+# counts, the decode counter, 3 buffer checks and the crash count, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7474 -> 7476 for #2108's review round: the prefetch arm again inside a scalar subquery and a
+# MATERIALIZED CTE, which the executor-start walk reaches only through initPlans and subPlans. By collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7476 -> 7538 for #2116's 62 tests in the new test_parquet_export_codecs.py: each codec's export reads back
 # equal to the source through read_parquet, import_parquet and pyarrow and names its codec in every chunk;
 # zstd and level sizes, dictionary encoding on and off, parallel_export_parquet with the same options, and
 # 22023/22004 refusals, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
 # derives it).
-cluster_tests 7488
+cluster_tests 7538

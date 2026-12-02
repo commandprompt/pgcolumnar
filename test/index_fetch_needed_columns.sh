@@ -33,8 +33,9 @@
 # 41; with the fix, 2 of 41 (the index key, which a lossy index would recheck,
 # and c40). Times are not asserted; the PR reports them.
 #
-# NOT REACHABLE ON A COLUMNAR TABLE, and therefore not here: a bitmap heap scan
-# (no bitmap callbacks, so the planner never builds one), an EvalPlanQual
+# NOT HERE: a bitmap heap scan, which since #2108 fetches through the same
+# deferred slot and is narrowed the same way; test/bitmap_scan.sh covers it.
+# NOT REACHABLE ON A COLUMNAR TABLE, and therefore not here: an EvalPlanQual
 # recheck (row locks are refused, so a concurrent writer gets 40001 instead; the
 # premise below pins the refusal) and a BEFORE UPDATE row trigger (it locks the
 # row, refused the same way).
