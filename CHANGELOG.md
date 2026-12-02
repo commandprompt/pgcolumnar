@@ -35,6 +35,26 @@ true until the next version shipped.
   the CSV file with a header that the line above it loads with `COPY`.
   docs/sql-reference.md, docs/how-to.md, docs/limitations.md and
   docs/features.md. `test/parallel_copy_csv.sh` and `test_parallel_copy_csv.py`.
+- `VACUUM FULL` and `CLUSTER` rewrite a columnar table, and so does `REPACK` on
+  PostgreSQL 19 (#2103). The `relation_copy_for_cluster` callback raised
+  `columnar: CLUSTER and VACUUM FULL are not supported yet`, so `vacuumdb --full`
+  stopped at the first columnar table it reached and left every relation after it
+  unvacuumed, and `clusterdb` failed once a columnar table had a clustered index.
+  The callback now copies the live rows into the transient core builds, as
+  `pgcolumnar.vacuum` rewrites them: in the index's order for `CLUSTER` (a sort on
+  the index's key for a btree, an index scan for GiST), with the table's options,
+  its projections recorded under the new storage id and rebuilt, and the storage
+  row pointed at the table. Core swaps the files and rebuilds the indexes; the old
+  storage's catalog rows go when the transient is dropped, so at commit, and a
+  rollback keeps them. A snapshot older than the rewrite is refused with 40001, as
+  after `pgcolumnar.vacuum` (#2298), where heap keeps the old row versions; a
+  `CLUSTER` at REPEATABLE READ refuses with 40001 when the table changed after its
+  snapshot (#2167). `REPACK (CONCURRENTLY)` stays refused, by core. The 40001
+  message's detail now names these commands. docs/limitations.md,
+  design/ROADMAP.md. `test/vacuum_full.sh` and `test_vacuum_full.py`;
+  `native_repack` now asserts REPACK works, and `rewrite_storage_oid` asserts that
+  VACUUM FULL and CLUSTER rewrite and keep the storage row on the table.
+
 - Storage options in `CREATE TABLE ... USING pgcolumnar WITH (...)`,
   `ALTER TABLE ... SET (...)` and `ALTER TABLE ... RESET (...)`, and a
   partitioned parent's defaults for its new partitions (#2115). All nine options
