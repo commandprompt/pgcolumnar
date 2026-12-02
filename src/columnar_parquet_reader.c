@@ -1212,16 +1212,66 @@ pq_check_row_groups(const PqFile *pf, const char *path)
 						   (long) pf->num_rows, (long) total)));
 }
 
+/*
+ * Unpack one bit-packed run of nvals values at bit_width bits from p into
+ * out[produced..count), and return the new produced. With check, also OR into
+ * *anyover whether any value exceeds max_value: branch-free, so the compare
+ * hides behind the per-bit loop. Always inlined with a constant check, so the
+ * unchecked copy is the loop as it was before #2332.
+ */
+static pg_attribute_always_inline int
+bp_unpack(const uint8 *p, int bit_width, uint64 nvals, int produced, int count,
+		  uint32 *out, bool check, uint32 max_value, uint32 *anyover)
+{
+	uint64		v;
+	uint32		flag = 0;
+
+	for (v = 0; v < nvals && produced < count; v++)
+	{
+		uint32		val = 0;
+		int			bit;
+
+		for (bit = 0; bit < bit_width; bit++)
+		{
+			size_t		abs = (size_t) v * (size_t) bit_width + (size_t) bit;
+
+			if (p[abs >> 3] & (1 << (abs & 7)))
+				val |= (1u << bit);
+		}
+		if (check)
+			flag |= (val > max_value);
+		out[produced++] = val;
+	}
+	if (check)
+		*anyover = flag;
+	return produced;
+}
+
 /* -------------------------------------------------------------------------
  * RLE / bit-packing hybrid decoder (Parquet). Decodes `count` values of
- * bit_width bits into out[]. Used for definition levels and dictionary indices.
+ * bit_width bits into out[]. Used for levels, dictionary indices and RLE
+ * booleans.
+ *
+ * max_value bounds every decoded value (#2332). A level's bit width is the one
+ * its maximum implies, so a width holds values above the maximum whenever the
+ * maximum is not 2^width - 1 (a maximum definition level of 2 is 2 bits wide, and
+ * 3 fits), and an RLE run stores its value in whole bytes, so any level up to
+ * 255 fits in a run of a 1-bit column. A value above max_value fails the decode,
+ * and *over is then set to that value (which is at least 1, so 0 means the
+ * stream was malformed some other way). The bound is tested once per run: an
+ * RLE run has one value, and a bit-packed run ORs a branch-free "above the
+ * bound" flag per value as it unpacks (bp_unpack), then looks for the value only
+ * when the flag is set. A width that cannot hold a value above the bound (a
+ * 1-bit level of maximum 1) unpacks with no flag at all.
  * ------------------------------------------------------------------------- */
 static bool
-rle_bitpack_decode(const uint8 *buf, size_t len, int bit_width,
-				   int count, uint32 *out)
+rle_bitpack_decode_bounded(const uint8 *buf, size_t len, int bit_width,
+						   int count, uint32 *out, uint32 max_value,
+						   uint32 *over)
 {
 	size_t		pos = 0;
 	int			produced = 0;
+	bool		bounded;
 
 	if (bit_width == 0)
 	{
@@ -1240,6 +1290,10 @@ rle_bitpack_decode(const uint8 *buf, size_t len, int bit_width,
 	 */
 	if (bit_width < 0 || bit_width > 32)
 		return false;
+
+	/* can a value of this width exceed the bound? (bit_width is 1..32 here) */
+	bounded = (bit_width < 32 ? ((uint64) 1 << bit_width) - 1 : (uint64) PG_UINT32_MAX)
+		> (uint64) max_value;
 
 	while (produced < count)
 	{
@@ -1271,26 +1325,30 @@ rle_bitpack_decode(const uint8 *buf, size_t len, int bit_width,
 			 */
 			uint64		ngroups = header >> 1;
 			size_t		bytes;
-			uint64		v,
-						nvals;
+			uint64		nvals;
+			int			first = produced;
 
 			if (ngroups > (len - pos) / (uint64) bit_width)
 				return false;
 			bytes = (size_t) ngroups * (uint64) bit_width;	/* <= len - pos */
 			nvals = ngroups * 8;
-			for (v = 0; v < nvals && produced < count; v++)
+			if (!bounded)
+				produced = bp_unpack(buf + pos, bit_width, nvals, produced, count,
+									 out, false, 0, NULL);
+			else
 			{
-				uint32		val = 0;
-				int			bit;
+				uint32		anyover = 0;
+				int			k;
 
-				for (bit = 0; bit < bit_width; bit++)
-				{
-					size_t		abs = (size_t) v * (size_t) bit_width + (size_t) bit;
-
-					if (buf[pos + (abs >> 3)] & (1 << (abs & 7)))
-						val |= (1u << bit);
-				}
-				out[produced++] = val;
+				produced = bp_unpack(buf + pos, bit_width, nvals, produced, count,
+									 out, true, max_value, &anyover);
+				if (unlikely(anyover))
+					for (k = first; k < produced; k++)
+						if (out[k] > max_value)
+						{
+							*over = out[k];
+							return false;
+						}
 			}
 			pos += bytes;
 		}
@@ -1306,6 +1364,11 @@ rle_bitpack_decode(const uint8 *buf, size_t len, int bit_width,
 			for (i = 0; i < nbytes; i++)
 				val |= (uint32) buf[pos + i] << (8 * i);
 			pos += nbytes;
+			if (unlikely(val > max_value))
+			{
+				*over = val;
+				return false;
+			}
 			while (runlen > 0 && produced < count)
 			{
 				out[produced++] = val;
@@ -1314,6 +1377,48 @@ rle_bitpack_decode(const uint8 *buf, size_t len, int bit_width,
 		}
 	}
 	return true;
+}
+
+/* The unbounded decode: dictionary indices (bounded by the dictionary after) and
+ * RLE booleans. */
+static inline bool
+rle_bitpack_decode(const uint8 *buf, size_t len, int bit_width,
+				   int count, uint32 *out)
+{
+	uint32		over = 0;
+
+	return rle_bitpack_decode_bounded(buf, len, bit_width, count, out,
+									  PG_UINT32_MAX, &over);
+}
+
+/*
+ * pq_decode_levels
+ *		Decode `count` repetition or definition levels of a column whose maximum
+ *		level is max_level, at the width that maximum implies.
+ *
+ *		A level above the maximum is not a level the column can have (#2332). A
+ *		definition level above it fails the "== max_def" test that marks a value
+ *		present, so the entry read as NULL and the page's values were matched to
+ *		the wrong rows; a repetition level above it was taken for a continuation.
+ *		Either way the file read without error and gave wrong rows, where pyarrow
+ *		refuses it ("Malformed levels"). False, with *why naming the level, the
+ *		maximum and the page's version, for the caller's XX001.
+ */
+static bool
+pq_decode_levels(const uint8 *buf, size_t len, int max_level, int count,
+				 uint32 *out, bool is_rep, bool is_v2, const char **why)
+{
+	uint32		over = 0;
+
+	if (rle_bitpack_decode_bounded(buf, len, pq_bits_for(max_level), count, out,
+								   (uint32) max_level, &over))
+		return true;
+	if (over > 0)
+		*why = psprintf("A %s page holds %s level %u, above the column's maximum %s level of %d.",
+						is_v2 ? "DATA_PAGE_V2" : "DATA_PAGE",
+						is_rep ? "repetition" : "definition", over,
+						is_rep ? "repetition" : "definition", max_level);
+	return false;
 }
 
 
@@ -3469,16 +3574,16 @@ decode_leaf_entries(PqSource *src, PqChunk *ch,
 				if (max_rep > 0)
 				{
 					preps = palloc(sizeof(uint32) * npage);
-					if (!rle_bitpack_decode(levels, h.rep_levels_len,
-											pq_bits_for(max_rep), npage, preps))
+					if (!pq_decode_levels(levels, h.rep_levels_len, max_rep,
+										  npage, preps, true, true, why))
 						return false;
 				}
 				if (max_def > 0)
 				{
 					pdefs = palloc(sizeof(uint32) * npage);
-					if (!rle_bitpack_decode(levels + h.rep_levels_len,
-											h.def_levels_len, pq_bits_for(max_def),
-											npage, pdefs))
+					if (!pq_decode_levels(levels + h.rep_levels_len,
+										  h.def_levels_len, max_def,
+										  npage, pdefs, false, true, why))
 						return false;
 				}
 				if (h.is_compressed)
@@ -3521,8 +3626,8 @@ decode_leaf_entries(PqSource *src, PqChunk *ch,
 					if (off + llen > pblen)
 						return false;
 					preps = palloc(sizeof(uint32) * npage);
-					if (!rle_bitpack_decode(pb + off, llen, pq_bits_for(max_rep),
-											npage, preps))
+					if (!pq_decode_levels(pb + off, llen, max_rep,
+										  npage, preps, true, false, why))
 						return false;
 					off += llen;
 				}
@@ -3537,8 +3642,8 @@ decode_leaf_entries(PqSource *src, PqChunk *ch,
 					if (off + llen > pblen)
 						return false;
 					pdefs = palloc(sizeof(uint32) * npage);
-					if (!rle_bitpack_decode(pb + off, llen, pq_bits_for(max_def),
-											npage, pdefs))
+					if (!pq_decode_levels(pb + off, llen, max_def,
+										  npage, pdefs, false, false, why))
 						return false;
 					off += llen;
 				}
@@ -6704,6 +6809,15 @@ decode_group:
 									 &l->nEntries, &l->nPresent, ps,
 									 i, rg, &why))
 			{
+				const char *att = "?";
+				int			tp;
+
+				/* the target column this leaf feeds, to name it (#2332) */
+				for (tp = 0; tp < ntops; tp++)
+					if (i >= tops[tp].firstLeaf &&
+						i < tops[tp].firstLeaf + tops[tp].nleaves)
+						att = NameStr(TupleDescAttr(slot->tts_tupleDescriptor,
+													tops[tp].attno)->attname);
 				MemoryContextSwitchTo(oldCtx);
 
 				/*
@@ -6720,7 +6834,10 @@ decode_group:
 				ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
 								errmsg("could not decode Parquet column %d in row group %d",
 									   i, rg),
-								why ? errdetail("%s", why) : 0));
+								why ? errdetail("Column \"%s\" (Parquet leaf \"%s\"): %s",
+												att,
+												l->plan.colname ? l->plan.colname : "?",
+												why) : 0));
 			}
 		}
 		MemoryContextSwitchTo(oldCtx);

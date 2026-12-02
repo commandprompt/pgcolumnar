@@ -3119,4 +3119,8 @@ guard_tests 931
 # cluster_tests 8057 -> 8063 for #2120's review round: text bounds on both sides of 0x80 (jdatcmd's mutant S1, a
 # signed pq_bytes_cmp), a premise, three answers compared with a full scan, a skip count and a bloom count, by
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 8063
+# cluster_tests 8063 -> 8095 for #2332: 32 tests in the new test_parquet_level_bounds.py (six premises, six reads
+# of the intact and REQUIRED files against pyarrow, ten malformed files refused through read_parquet, three
+# import_parquet, three foreign-table and two iceberg_scan tests, and two survival checks), by collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 8095

@@ -931,6 +931,23 @@ true until the next version shipped.
 
 ### Fixed
 
+- A Parquet data page whose definition or repetition levels exceed the column's
+  maximum is refused as corrupt (XX001) (#2332). The level decoder never compared
+  a level with the maximum: a definition level above it read as NULL, or for a
+  list column as a list of whatever the page held, and a repetition level above
+  it read as a continuation, so `read_parquet`, `import_parquet`, the
+  `pgcolumnar_parquet` foreign table and `iceberg_scan` returned wrong rows with
+  no error, where pyarrow refuses the file. The error is `could not decode
+  Parquet column N in row group M`, and its detail names the target column, the
+  Parquet leaf, the page version, the level and the maximum. The bound is tested
+  once per RLE run, and as a branch-free flag per value in a bit-packed run,
+  only where the bit width can hold a value above the maximum. A REQUIRED
+  column's DATA_PAGE_V2 page that carries a level section still reads, as
+  pyarrow reads it: its 0-bit level width holds no level above 0.
+  `test/parquet_level_bounds.sh` and `test_parquet_level_bounds.py` cover flat
+  and list columns, RLE and bit-packed runs, DATA_PAGE and DATA_PAGE_V2, and
+  every read path.
+
 - A publication can no longer take a pgcolumnar table in silently (#2106).
   Logical decoding emits no change for a pgcolumnar table, so a subscriber got
   the initial table sync and then missed every INSERT, UPDATE and DELETE, with
