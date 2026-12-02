@@ -39,6 +39,9 @@
 #include "commands/trigger.h"
 #include "catalog/dependency.h"
 #include "access/htup_details.h"
+#include "access/brin_internal.h"
+#include "nodes/tidbitmap.h"
+#include "pgstat.h"
 #include "access/tsmapi.h"
 #include "utils/datum.h"
 #include "utils/acl.h"
@@ -428,6 +431,26 @@ typedef struct PgColumnarScanDescData
 	uint64		maxRow;
 	uint64	   *rangeGroups;
 	int			numRangeGroups;
+
+	/*
+	 * A bitmap heap scan (#2108): the block of the bitmap being returned and
+	 * how far into it the scan is. A block is 291 row numbers, the ones
+	 * PgColumnarRowNumberToItemPointer gives that block. An exact block names
+	 * some of them in bmOffsets; a lossy one stands for all of them, and the
+	 * executor rechecks each. bmNext is the index into bmOffsets for an exact
+	 * block and the next offset to try for a lossy one.
+	 */
+	bool		bmHaveBlock;
+	int			bmCount;		/* candidate rows of the block */
+	int			bmNext;			/* the next of them to return */
+	uint64		bmStorageId;	/* 0 until the first block */
+	PgColumnarGroupMarks bmMarks;	/* the last group's delete marks */
+	uint64		bmRows[MaxHeapTuplesPerPage];
+	bool		bmLive[MaxHeapTuplesPerPage];
+#if PG_VERSION_NUM >= 180000
+	bool		bmRecheck;
+	bool		bmDone;			/* the iterator returned no more blocks */
+#endif
 } PgColumnarScanDescData;
 typedef struct PgColumnarScanDescData *PgColumnarScanDesc;
 
@@ -528,6 +551,13 @@ typedef struct PgColumnarSlot
 	bool		narrowed;
 	Bitmapset  *wanted;
 	bool		sparse;
+
+	/*
+	 * #2108: a bitmap scan settled this row's visibility for its whole block
+	 * (PgColumnarRowsLive), in this storage, so the decode does not decide it
+	 * again. 0 when the decode must, as for an index fetch.
+	 */
+	uint64		settledStorageId;
 } PgColumnarSlot;
 
 /*
@@ -603,7 +633,11 @@ pgcolumnar_slot_decode_upto(TupleTableSlot *slot, int natts, bool all)
 	 * reconstructs the whole row, which is correct if not lazy, and it is bounded
 	 * by what one transaction has buffered.
 	 */
-	if (!PgColumnarReadRowByNumberCols(cslot->rel, cslot->snapshot,
+	if (cslot->settledStorageId != 0 ?
+		!PgColumnarDecodeLiveRowCols(cslot->rel, cslot->snapshot,
+									 cslot->settledStorageId, cslot->rowNumber,
+									 slot->tts_values, slot->tts_isnull, needed) :
+		!PgColumnarReadRowByNumberCols(cslot->rel, cslot->snapshot,
 									 cslot->rowNumber, slot->tts_values,
 									 slot->tts_isnull, needed))
 		(void) PgColumnarBufferedRowByNumber(cslot->rel, cslot->rowNumber,
@@ -686,6 +720,7 @@ pgcolumnar_slot_init(TupleTableSlot *slot)
 	cslot->narrowed = false;
 	cslot->wanted = NULL;
 	cslot->sparse = false;
+	cslot->settledStorageId = 0;
 }
 
 static void
@@ -700,6 +735,7 @@ pgcolumnar_slot_clear(TupleTableSlot *slot)
 	cslot->rowNumber = 0;
 	cslot->xmin = InvalidTransactionId;
 	cslot->sparse = false;		/* narrowed and wanted describe the slot: kept */
+	cslot->settledStorageId = 0;
 	TTSOpsVirtual.clear(slot);
 }
 
@@ -763,6 +799,7 @@ PgColumnarSlotStoreDeferred(TupleTableSlot *slot, Relation rel,
 	cslot->rel = rel;
 	cslot->snapshot = snapshot;
 	cslot->rowNumber = rowNumber;
+	cslot->settledStorageId = 0;
 
 	slot->tts_flags &= ~TTS_FLAG_EMPTY;
 	slot->tts_nvalid = 0;
@@ -890,6 +927,9 @@ pgcolumnar_scan_end(TableScanDesc sscan)
 	if (scan->readState != NULL)
 		PgColumnarEndRead(scan->readState);
 
+	if (scan->bmMarks.cx != NULL)
+		MemoryContextDelete(scan->bmMarks.cx);
+
 	if (scan->analyzeState != NULL)
 	{
 		if (scan->analyzeState->rs != NULL)
@@ -921,6 +961,13 @@ pgcolumnar_scan_rescan(TableScanDesc sscan, ScanKey key, bool set_params,
 	 * block starts the sample over.
 	 */
 	pgcolumnar_sample_free(scan);
+
+	/* a bitmap rescan starts again from a new bitmap (#2108) */
+	scan->bmHaveBlock = false;
+	scan->bmMarks.valid = false;
+#if PG_VERSION_NUM >= 180000
+	scan->bmDone = false;
+#endif
 }
 
 static bool
@@ -1796,10 +1843,44 @@ pgcolumnar_relation_nontransactional_truncate(Relation rel)
  * miscellaneous callbacks
  * ------------------------------------------------------------------------- */
 
+/*
+ * The table a BRIN bitmap is being built for, while it is (#2108). See
+ * pgcolumnar_brin_getbitmap.
+ */
+static Oid	pgcolumnar_brin_scan_relid = InvalidOid;
+static bool pgcolumnar_relation_is_columnar(Oid relid);
+
 static uint64
 pgcolumnar_relation_size(Relation rel, ForkNumber forkNumber)
 {
 	SMgrRelation srel = RelationGetSmgr(rel);
+
+	/*
+	 * A BRIN bitmap covers the blocks 0 .. RelationGetNumberOfBlocks - 1, and
+	 * a columnar table's item pointers address synthetic blocks, a block per
+	 * 291 row numbers, not the pages of its file. Compressed, the file is far
+	 * smaller: 100,000 rows in 3 pages against 344 synthetic blocks. Answered
+	 * with the file's size, BRIN would leave every row past the third block
+	 * out of the bitmap, and the scan would miss them. While BRIN builds a
+	 * bitmap for this table the answer is the synthetic count instead, the
+	 * blocks of every row number handed out (pgcolumnar_brin_getbitmap). It
+	 * is that count even where the file is larger: a block past it holds no
+	 * row, and through PG 16, which does not mark empty ranges at build, BRIN
+	 * would hand each such block over whole.
+	 */
+	if (forkNumber == MAIN_FORKNUM &&
+		OidIsValid(pgcolumnar_brin_scan_relid) &&
+		RelationGetRelid(rel) == pgcolumnar_brin_scan_relid)
+	{
+		PgColumnarMetapage meta;
+		uint64		rowBlocks;
+
+		PgColumnarReadMetapage(rel, &meta);
+		rowBlocks = (meta.reservedRowNumber + COLUMNAR_VALID_ITEMPOINTER_OFFSETS - 1) /
+			COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
+		rowBlocks = Min(rowBlocks, (uint64) MaxBlockNumber + 1);
+		return rowBlocks * BLCKSZ;
+	}
 
 	/*
 	 * Compute size from smgr directly. We must not call
@@ -2592,6 +2673,45 @@ pgcolumnar_tuple_get_latest_tid(TableScanDesc scan, ItemPointer tid)
 }
 
 /*
+ * pgcolumnar_moved_row_visible
+ *		Whether a row that an online rewrite moved is, for `snapshot`, the row it
+ *		was copied from (#2166). The snapshot cannot see the moved copy's group,
+ *		which the rewrite's transaction wrote, so core would take the row for one
+ *		another transaction changed: INSERT ... ON CONFLICT DO NOTHING at REPEATABLE
+ *		READ or SERIALIZABLE raised 40001 for a row that had not changed.
+ *
+ *		The answer is yes only when all of these hold:
+ *		- the snapshot is an MVCC snapshot (RI_FKey_check's SnapshotSelf never
+ *		  gets here: it sees the committed rewrite);
+ *		- the group's own xmin, the rewrite's transaction, committed and is the
+ *		  one thing the snapshot cannot see;
+ *		- every row the rewrite copied into the group was committed before the
+ *		  snapshot: source_xmin, the newest of their xmins, precedes the
+ *		  snapshot's xmin. A row committed after the snapshot makes it too new,
+ *		  and the answer stays no;
+ *		- the copy is live under SnapshotSelf, so a delete mark is never the
+ *		  reason it is not visible.
+ *
+ *		Only this callback answers so. Scans read the old group, which the
+ *		snapshot still sees, so they return each row once.
+ */
+static bool
+pgcolumnar_moved_row_visible(Relation rel, uint64 rowNumber, Snapshot snapshot,
+							 TransactionId groupXmin, FullTransactionId sourceXmin)
+{
+	if (!IsMVCCSnapshot(snapshot) || !TransactionIdIsNormal(snapshot->xmin))
+		return false;
+	if (!TransactionIdIsNormal(groupXmin) ||
+		TransactionIdIsCurrentTransactionId(groupXmin) ||
+		!TransactionIdDidCommit(groupXmin) ||
+		!XidInMVCCSnapshot(groupXmin, snapshot))
+		return false;
+	if (!FullTransactionIdPrecedes(sourceXmin, PgColumnarFullXid(snapshot->xmin)))
+		return false;
+	return PgColumnarRowIsLive(rel, SnapshotSelf, rowNumber);
+}
+
+/*
  * pgcolumnar_tuple_satisfies_snapshot
  *		Can snapshot see the row the slot holds? (#2060)
  *
@@ -2648,9 +2768,24 @@ pgcolumnar_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
 	pfree(values);
 	pfree(nulls);
 
-	if (slot->tts_ops == &PgColumnarSlotOps)
-		((PgColumnarSlot *) slot)->xmin =
-			PgColumnarRowGroupXmin(PgColumnarStorageId(rel), rowNumber);
+	{
+		TransactionId groupXmin;
+		bool		hasSource;
+		FullTransactionId sourceXmin;
+
+		if (PgColumnarRowGroupMoveInfo(PgColumnarStorageId(rel), rowNumber,
+									   &groupXmin, &hasSource, &sourceXmin))
+		{
+			if (hasSource &&
+				pgcolumnar_moved_row_visible(rel, rowNumber, snapshot, groupXmin, sourceXmin))
+				return true;
+		}
+		else
+			groupXmin = InvalidTransactionId;
+
+		if (slot->tts_ops == &PgColumnarSlotOps)
+			((PgColumnarSlot *) slot)->xmin = groupXmin;
+	}
 
 	return false;
 }
@@ -2946,10 +3081,59 @@ pgcolumnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 	return TM_Ok;
 }
 
+/*
+ * pgcolumnar_relation_copy_data
+ *		ALTER TABLE ... SET TABLESPACE (#2102): copy the relation's storage to a
+ *		new file, as heapam_relation_copy_data does.
+ *
+ *		A byte copy is enough because nothing columnar names the file. The
+ *		storage id is in the metapage, which is copied with the rest of the main
+ *		fork, and every catalog row is keyed by that id or by the relation's oid.
+ *		A projection has a storage id of its own but writes its pages into this
+ *		relation's main fork, so it moves with it. So the storage id is kept,
+ *		unlike relation_set_new_filelocator, which starts empty storage under a
+ *		new one, and no catalog row changes.
+ *
+ *		The shared buffers are flushed first because the copy reads the file.
+ *		RelationCopyStorage WAL-logs every page with log_newpage when the
+ *		relation is permanent and WAL is needed, and syncs the file otherwise.
+ *		The old file is unlinked at commit, the new one at abort.
+ *
+ *		Rows still buffered in this backend's write state are not flushed here:
+ *		they are written at their next flush through the relation as it is then,
+ *		which is the new file after the move and the old one after a rollback.
+ *		Every fork that exists is copied, as heap does, though columnar writes
+ *		only the main fork.
+ */
 static void
 pgcolumnar_relation_copy_data(Relation rel, const RelFileLocator *newrlocator)
 {
-	COLUMNAR_UNSUPPORTED("relation copy (ALTER TABLE SET TABLESPACE)");
+	SMgrRelation dstrel;
+	ForkNumber	forkNum;
+
+	FlushRelationBuffers(rel);
+
+	dstrel = PgColumnarRelationCreateStorage(*newrlocator, rel->rd_rel->relpersistence);
+
+	RelationCopyStorage(RelationGetSmgr(rel), dstrel, MAIN_FORKNUM,
+						rel->rd_rel->relpersistence);
+
+	for (forkNum = MAIN_FORKNUM + 1; forkNum <= MAX_FORKNUM; forkNum++)
+	{
+		if (smgrexists(RelationGetSmgr(rel), forkNum))
+		{
+			smgrcreate(dstrel, forkNum, false);
+			if (RelationIsPermanent(rel) ||
+				(rel->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED &&
+				 forkNum == INIT_FORKNUM))
+				log_smgrcreate(newrlocator, forkNum);
+			RelationCopyStorage(RelationGetSmgr(rel), dstrel, forkNum,
+								rel->rd_rel->relpersistence);
+		}
+	}
+
+	RelationDropStorage(rel);
+	smgrclose(dstrel);
 }
 
 static void
@@ -3623,6 +3807,206 @@ pgcolumnar_scan_sample_next_tuple(TableScanDesc scan,
 }
 
 /* -------------------------------------------------------------------------
+ * bitmap heap scans (#2108)
+ *
+ * A TID bitmap names blocks, and a block of a columnar table is the run of 291
+ * row numbers PgColumnarRowNumberToItemPointer maps to it: row r is offset
+ * r % 291 + 1 of block r / 291. So a bitmap's block is a slice of one row
+ * group, or of two where a group boundary falls inside it, and each of its
+ * rows is fetched exactly as an index scan fetches a row:
+ *
+ *   - visibility first, without decoding anything, through PgColumnarRowIsLive,
+ *     which applies the scan's snapshot, the delete vector and the registry of
+ *     which command wrote a row (#2247); then a deferred slot, which decodes
+ *     the columns the executor asks for when it asks (#157, #2057);
+ *   - a row still in this transaction's write buffer is read from there.
+ *
+ * Decoding is per group, not per row: the deferred decode goes through the
+ * statement's fetch cache, which keeps a group's decoded columns for every
+ * later fetch in that group, and a bitmap hands the rows over in row-number
+ * order, so a group is decoded once while the scan is in it.
+ *
+ * An exact block returns the live rows among its listed offsets. A lossy block
+ * stands for every row of the block: all 291 are tried, the live ones returned,
+ * and the executor rechecks each against the original conditions, which is how
+ * heap treats a lossy page.
+ *
+ * PG 15 to 17 have two callbacks: the executor iterates the bitmap and hands
+ * each block to scan_bitmap_next_block, then calls scan_bitmap_next_tuple for
+ * its rows. PG 18 moved the iteration into the access method: one callback,
+ * reading the iterator the executor leaves in the scan descriptor, and
+ * counting exact and lossy blocks for EXPLAIN ANALYZE itself. Every callback
+ * a major declares is set, or none: a NULL one is a null function-pointer call
+ * in the executor, not an error.
+ * ------------------------------------------------------------------------- */
+
+/*
+ * pgcolumnar_bitmap_begin_block
+ *		Make block `block` the current one: its candidate rows -- every row of
+ *		the block when lossy, else the rows at the listed offsets -- and which
+ *		of them the scan's snapshot sees, settled for the whole block at once.
+ */
+static void
+pgcolumnar_bitmap_begin_block(PgColumnarScanDesc scan, BlockNumber block,
+							  bool lossy, const OffsetNumber *offsets,
+							  int noffsets)
+{
+	Relation	rel = scan->rs_base.rs_rd;
+	uint64		base = (uint64) block * COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
+	int			n = 0;
+	int			i;
+
+	/* refuses a snapshot older than a whole-table rewrite (#2298), once */
+	if (scan->bmStorageId == 0)
+	{
+		scan->bmStorageId = PgColumnarStorageIdForSnapshot(rel,
+														   scan->rs_base.rs_snapshot);
+		scan->bmMarks.parent = scan->scanContext;
+	}
+
+	if (lossy)
+	{
+		for (i = 0; i < (int) COLUMNAR_VALID_ITEMPOINTER_OFFSETS; i++)
+			if (base + i >= COLUMNAR_FIRST_ROW_NUMBER)
+				scan->bmRows[n++] = base + i;
+	}
+	else
+	{
+		for (i = 0; i < noffsets; i++)
+		{
+			OffsetNumber off = offsets[i];
+
+			/* an offset no columnar item pointer has (#2058) */
+			if (off < FirstOffsetNumber ||
+				off > COLUMNAR_VALID_ITEMPOINTER_OFFSETS ||
+				base + (off - FirstOffsetNumber) < COLUMNAR_FIRST_ROW_NUMBER)
+				continue;
+			scan->bmRows[n++] = base + (off - FirstOffsetNumber);
+		}
+	}
+
+	PgColumnarRowsLive(rel, scan->rs_base.rs_snapshot, scan->bmStorageId,
+					   scan->bmRows, n, scan->bmLive, &scan->bmMarks);
+	scan->bmCount = n;
+	scan->bmNext = 0;
+	scan->bmHaveBlock = true;
+}
+
+/*
+ * pgcolumnar_bitmap_next_in_block
+ *		The next row of the current block the snapshot sees, or false when the
+ *		block has no more. A live row goes into the slot deferred, its
+ *		visibility marked settled; a row the catalog does not hold may still be
+ *		in this transaction's write buffer, read from there as an index fetch
+ *		reads it.
+ */
+static bool
+pgcolumnar_bitmap_next_in_block(PgColumnarScanDesc scan, TupleTableSlot *slot)
+{
+	Relation	rel = scan->rs_base.rs_rd;
+	Snapshot	snapshot = scan->rs_base.rs_snapshot;
+
+	while (scan->bmNext < scan->bmCount)
+	{
+		int			i = scan->bmNext++;
+		uint64		rowNumber = scan->bmRows[i];
+
+		if (scan->bmLive[i])
+		{
+			PgColumnarSlotStoreDeferred(slot, rel, snapshot, rowNumber);
+			((PgColumnarSlot *) slot)->settledStorageId = scan->bmStorageId;
+		}
+		else
+		{
+			ExecClearTuple(slot);
+			if (!PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
+											   slot->tts_values, slot->tts_isnull))
+				continue;
+			ExecStoreVirtualTuple(slot);
+		}
+
+		PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
+		slot->tts_tableOid = RelationGetRelid(rel);
+		pgstat_count_heap_fetch(rel);
+		return true;
+	}
+
+	ExecClearTuple(slot);
+	return false;
+}
+
+#if PG_VERSION_NUM < 180000
+static bool
+pgcolumnar_scan_bitmap_next_block(TableScanDesc sscan,
+								  struct TBMIterateResult *tbmres)
+{
+	PgColumnarScanDesc scan = (PgColumnarScanDesc) sscan;
+
+	pgcolumnar_bitmap_begin_block(scan, tbmres->blockno, tbmres->ntuples < 0,
+								  tbmres->offsets, Max(tbmres->ntuples, 0));
+	return scan->bmCount > 0;
+}
+
+static bool
+pgcolumnar_scan_bitmap_next_tuple(TableScanDesc sscan,
+								  struct TBMIterateResult *tbmres,
+								  TupleTableSlot *slot)
+{
+	PgColumnarScanDesc scan = (PgColumnarScanDesc) sscan;
+
+	if (!scan->bmHaveBlock)
+		return false;
+	return pgcolumnar_bitmap_next_in_block(scan, slot);
+}
+#else
+static bool
+pgcolumnar_scan_bitmap_next_tuple(TableScanDesc sscan, TupleTableSlot *slot,
+								  bool *recheck, uint64 *lossy_pages,
+								  uint64 *exact_pages)
+{
+	PgColumnarScanDesc scan = (PgColumnarScanDesc) sscan;
+
+	for (;;)
+	{
+		TBMIterateResult tbmres;
+		OffsetNumber offsets[TBM_MAX_TUPLES_PER_PAGE];
+		int			noffsets = 0;
+
+		CHECK_FOR_INTERRUPTS();
+
+		if (scan->bmHaveBlock)
+		{
+			*recheck = scan->bmRecheck;
+			if (pgcolumnar_bitmap_next_in_block(scan, slot))
+				return true;
+			scan->bmHaveBlock = false;
+		}
+
+		if (scan->bmDone || tbm_exhausted(&sscan->st.rs_tbmiterator) ||
+			!tbm_iterate(&sscan->st.rs_tbmiterator, &tbmres))
+		{
+			scan->bmDone = true;
+			ExecClearTuple(slot);
+			return false;
+		}
+
+		if (!tbmres.lossy)
+			noffsets = tbm_extract_page_tuple(&tbmres, offsets,
+											  TBM_MAX_TUPLES_PER_PAGE);
+		scan->bmRecheck = tbmres.recheck;
+		pgcolumnar_bitmap_begin_block(scan, tbmres.blockno, tbmres.lossy,
+									  offsets, noffsets);
+
+		/* counted as heap counts them: every block the bitmap hands over */
+		if (tbmres.lossy)
+			(*lossy_pages)++;
+		else
+			(*exact_pages)++;
+	}
+}
+#endif
+
+/* -------------------------------------------------------------------------
  * the routine
  * ------------------------------------------------------------------------- */
 
@@ -3682,22 +4066,19 @@ static const TableAmRoutine pgcolumnar_am_methods = {
 	.relation_estimate_size = pgcolumnar_relation_estimate_size,
 
 	/*
-	 * NO BITMAP-SCAN CALLBACK IS SET, AND THE PLANNER IS WHAT MAKES THAT SAFE.
-	 * GIN and BRIN are bitmap-only, so with no callback here no bitmap path is
-	 * generated and neither index can be chosen (#1143). Measured: with
-	 * enable_seqscan off on 200,000 rows the plan is a Seq Scan reported
-	 * "Disabled: true", while the same data on heap gives a Bitmap Heap Scan.
-	 *
-	 * ANYONE IMPLEMENTING THIS MUST SET EVERY CALLBACK THE MAJOR DEFINES, and
-	 * the set is not the same on all of them: 15 to 17 declare
-	 * scan_bitmap_next_block and scan_bitmap_next_tuple, 18 removed the former
-	 * in the read-stream rework and declares only the latter.
-	 *
-	 * A HALF-IMPLEMENTATION CRASHES RATHER THAN ERRORS. table_scan_bitmap_*
-	 * guards only against logical decoding and then calls through the pointer,
-	 * so a NULL member is a null function-pointer call in the executor.
-	 * Reported by @jdatcmd.
+	 * Bitmap heap scans (#2108), every callback the major declares: 15 to 17
+	 * have scan_bitmap_next_block and scan_bitmap_next_tuple, 18 removed the
+	 * former in the read-stream rework and changed the latter. Setting only
+	 * some of them would be a null function-pointer call in the executor, not
+	 * an error, because table_scan_bitmap_* call through the pointer. With
+	 * them set, the planner builds bitmap paths, so GIN and BRIN indexes and
+	 * BitmapOr/BitmapAnd become usable.
 	 */
+#if PG_VERSION_NUM < 180000
+	.scan_bitmap_next_block = pgcolumnar_scan_bitmap_next_block,
+#endif
+	.scan_bitmap_next_tuple = pgcolumnar_scan_bitmap_next_tuple,
+
 	.scan_sample_next_block = pgcolumnar_scan_sample_next_block,
 	.scan_sample_next_tuple = pgcolumnar_scan_sample_next_tuple,
 };
@@ -3909,6 +4290,58 @@ pgcolumnar_narrow_index_scan(IndexScanState *node)
 	cslot->narrowed = true;
 }
 
+/*
+ * pgcolumnar_narrow_bitmap_scan
+ *		The same for a bitmap heap scan (#2108), whose rows are fetched through
+ *		the same deferred slot. The argument above holds unchanged; the node
+ *		evaluates three expressions against its scan slot: its target list,
+ *		its filter, and the original index conditions it rechecks a lossy
+ *		block's rows against (bitmapqualorig).
+ */
+static void
+pgcolumnar_narrow_bitmap_scan(BitmapHeapScanState *node)
+{
+	BitmapHeapScan *plan = (BitmapHeapScan *) node->ss.ps.plan;
+	TupleTableSlot *slot = node->ss.ss_ScanTupleSlot;
+	Index		scanrelid = plan->scan.scanrelid;
+	PgColumnarSlot *cslot;
+	Bitmapset  *attrs = NULL;
+	Bitmapset  *wanted = NULL;
+	MemoryContext oldContext;
+	int			x = -1;
+
+	if (slot == NULL || slot->tts_ops != &PgColumnarSlotOps)
+		return;
+	if (node->ss.ps.ps_ProjInfo == NULL)
+		return;
+
+	oldContext = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+	pull_varattnos((Node *) plan->scan.plan.targetlist, scanrelid, &attrs);
+	pull_varattnos((Node *) plan->scan.plan.qual, scanrelid, &attrs);
+	pull_varattnos((Node *) plan->bitmapqualorig, scanrelid, &attrs);
+
+	while ((x = bms_next_member(attrs, x)) >= 0)
+	{
+		AttrNumber	att = x + FirstLowInvalidHeapAttributeNumber;
+
+		if (att == InvalidAttrNumber)
+		{
+			bms_free(wanted);
+			bms_free(attrs);
+			MemoryContextSwitchTo(oldContext);
+			return;
+		}
+		if (att > 0)
+			wanted = bms_add_member(wanted, att - 1);
+	}
+	bms_free(attrs);
+	MemoryContextSwitchTo(oldContext);
+
+	cslot = (PgColumnarSlot *) slot;
+	cslot->wanted = wanted;
+	cslot->narrowed = true;
+}
+
 static bool
 pgcolumnar_narrow_index_scans(PlanState *ps, void *context)
 {
@@ -3916,7 +4349,108 @@ pgcolumnar_narrow_index_scans(PlanState *ps, void *context)
 		return false;
 	if (IsA(ps, IndexScanState))
 		pgcolumnar_narrow_index_scan((IndexScanState *) ps);
+	else if (IsA(ps, BitmapHeapScanState))
+		pgcolumnar_narrow_bitmap_scan((BitmapHeapScanState *) ps);
 	return planstate_tree_walker(ps, pgcolumnar_narrow_index_scans, context);
+}
+
+/* -------------------------------------------------------------------------
+ * bitmap scans at executor start (#2108)
+ * ------------------------------------------------------------------------- */
+
+/*
+ * pgcolumnar_brin_getbitmap
+ *		bringetbitmap, with the table's block count taken from its row numbers
+ *		(see pgcolumnar_relation_size). BRIN asks RelationGetNumberOfBlocks of
+ *		the table once, to bound its walk over the block ranges, and that is
+ *		the only question it asks of the table's size.
+ */
+static int64
+pgcolumnar_brin_getbitmap(IndexScanDesc scan, TIDBitmap *tbm)
+{
+	Oid			heapOid = scan->indexRelation->rd_index->indrelid;
+	Oid			saved = pgcolumnar_brin_scan_relid;
+	int64		n;
+
+	if (!pgcolumnar_relation_is_columnar(heapOid))
+		return bringetbitmap(scan, tbm);
+
+	pgcolumnar_brin_scan_relid = heapOid;
+	PG_TRY();
+	{
+		n = bringetbitmap(scan, tbm);
+	}
+	PG_FINALLY();
+	{
+		pgcolumnar_brin_scan_relid = saved;
+	}
+	PG_END_TRY();
+
+	return n;
+}
+
+/*
+ * pgcolumnar_route_brin_index
+ *		Route a BRIN index on a columnar table to pgcolumnar_brin_getbitmap.
+ *
+ *		The relcache entry's rd_indam is pointed at a copy of BRIN's routine,
+ *		allocated in the entry's own rd_indexcxt, so this changes that one
+ *		index in this backend and nothing else. A relcache rebuild brings back
+ *		BRIN's own routine, which is why this runs when every plan starts:
+ *		each BitmapIndexScan node of a starting plan is routed before any of
+ *		them runs, and the index stays open, so not rebuilt, until the plan
+ *		ends. A parallel worker starts its plan through the same hook.
+ */
+static void
+pgcolumnar_route_brin_index(Relation indexRel)
+{
+	IndexAmRoutine *routine;
+
+	if (indexRel == NULL || indexRel->rd_indam == NULL ||
+		indexRel->rd_index == NULL)
+		return;
+	if (indexRel->rd_indam->amgetbitmap != bringetbitmap)
+		return;
+	if (!pgcolumnar_relation_is_columnar(indexRel->rd_index->indrelid))
+		return;
+
+	/*
+	 * A copy, never the struct itself: from PG 19 rd_indam points at BRIN's
+	 * own const routine, shared by every BRIN index.
+	 */
+	routine = MemoryContextAlloc(indexRel->rd_indexcxt, sizeof(IndexAmRoutine));
+	memcpy(routine, indexRel->rd_indam, sizeof(IndexAmRoutine));
+	routine->amgetbitmap = pgcolumnar_brin_getbitmap;
+	indexRel->rd_indam = routine;
+}
+
+static bool
+pgcolumnar_prepare_bitmap_scans(PlanState *ps, void *context)
+{
+	if (ps == NULL)
+		return false;
+	if (IsA(ps, BitmapIndexScanState))
+		pgcolumnar_route_brin_index(((BitmapIndexScanState *) ps)->biss_RelationDesc);
+#if PG_VERSION_NUM < 180000
+	else if (IsA(ps, BitmapHeapScanState))
+	{
+		BitmapHeapScanState *node = (BitmapHeapScanState *) ps;
+		Relation	rel = node->ss.ss_currentRelation;
+
+		/*
+		 * No prefetching through 17. The executor prefetches the blocks the
+		 * bitmap names with PrefetchBuffer, as if they were pages of the
+		 * file, and a columnar block is not: past the first segment's 131,072
+		 * blocks (38,141,952 row numbers) mdprefetch opens a segment that does
+		 * not exist and raises an error. Prefetching the file's pages at those
+		 * numbers would be wasted I/O anyway. Read before the first row, and
+		 * the same in every parallel worker, which runs this hook too.
+		 */
+		if (rel != NULL && pgcolumnar_relation_is_columnar(RelationGetRelid(rel)))
+			node->prefetch_maximum = 0;
+	}
+#endif
+	return planstate_tree_walker(ps, pgcolumnar_prepare_bitmap_scans, context);
 }
 
 /* -------------------------------------------------------------------------
@@ -3988,6 +4522,10 @@ pgcolumnar_executor_start(QueryDesc *queryDesc, int eflags)
 	 */
 	if (pgcolumnar_enable_column_projection && queryDesc->planstate != NULL)
 		pgcolumnar_narrow_index_scans(queryDesc->planstate, NULL);
+
+	/* #2108: BRIN on a columnar table, and no executor prefetch through 17 */
+	if (queryDesc->planstate != NULL)
+		pgcolumnar_prepare_bitmap_scans(queryDesc->planstate, NULL);
 }
 
 /* -------------------------------------------------------------------------

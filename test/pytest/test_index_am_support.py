@@ -213,7 +213,8 @@ def test_every_access_method_the_page_claims_builds_and_answers(pgc_conn, expect
         # THE OTHER HALF OF THE PAGE'S CLAIM, and why the range methods are on
         # it. An overlap query has no scan-side pruning, so the index is not an
         # optimisation here, it is the only fast path. The plan is asserted, not
-        # the timing.
+        # the timing. Since #2108 the planner may reach it through a bitmap scan of
+        # the same index.
         c.execute("CREATE INDEX ias_probe ON ias USING gist (span)")
         c.execute("SET pgcolumnar.enable_custom_scan = off")
         c.execute("SET enable_seqscan = off")
@@ -224,6 +225,6 @@ def test_every_access_method_the_page_claims_builds_and_answers(pgc_conn, expect
         plan = [row[0] for row in c.fetchall()]
         expect.num(
             sum(1 for line in plan
-                if re.search(r"Index (Only )?Scan using ias_probe", line)), 1,
+                if re.search(r"Index (Only )?Scan using ias_probe|Bitmap Index Scan on ias_probe", line)), 1,
             "an overlap query reaches the row through a GiST index",
         )

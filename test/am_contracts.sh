@@ -168,15 +168,14 @@ check "at REPEATABLE READ, DO NOTHING skips a key its own statement wrote to an 
 	"$(state "BEGIN ISOLATION LEVEL REPEATABLE READ; INSERT INTO ocv_own SELECT CASE WHEN g <= 1500 THEN 1000 + g ELSE 1001 END, g FROM generate_series(1, 1501) g ON CONFLICT DO NOTHING; COMMIT;")|$(q "SELECT count(*) || '|' || min(v) FILTER (WHERE id = 1001) FROM ocv_own WHERE id > 1000")" \
 	"ok|1500|1"
 
-# ---- known limitation: a row an online rewrite moved reads as changed (#2060) --------
+# ---- a row an online rewrite moved: DO NOTHING skips it, as heap does (#2060, #2166) ----
 #
 # compact_rewrite and recluster run while other sessions read and write. They copy live
-# rows to new row numbers and add index entries for them. A REPEATABLE READ snapshot
-# taken before the rewrite cannot see the new copy, and the copy's row group was written
-# by the rewrite's transaction, so core raises 40001 although the row did not change.
-# Heap does not: VACUUM moves no row. A retry succeeds, because its new snapshot sees
-# the copy. docs/limitations.md states this. When a fix links a moved row to its source,
-# these two checks go red and must change to "ok", with the limitation removed.
+# rows to new row numbers, in row groups their own transaction writes, so a REPEATABLE
+# READ snapshot taken before the rewrite cannot see the copy. Until #2166 core then read
+# the row as changed and raised 40001. Each rewritten group now records the newest xmin
+# among the rows it copied, and the copy counts as its source for this snapshot when that
+# xmin precedes it. test/moved_row_conflict.sh holds the rest of the arms.
 #
 # Same gate as ocv_race: the racer takes its snapshot, then waits while the rewrite runs.
 ocm_race() {	# ocm_race AM VERB -> the racer's outcome|v of row 5|what the rewrite returned
@@ -212,10 +211,10 @@ ocm_race() {	# ocm_race AM VERB -> the racer's outcome|v of row 5|what the rewri
 }
 check "heap control: a concurrent VACUUM does not make DO NOTHING at REPEATABLE READ fail" \
 	"$(ocm_race heap vacuum)" "ok|5|0"
-check "known limitation: DO NOTHING at REPEATABLE READ raises 40001 for a row a concurrent compact_rewrite moved" \
-	"$(ocm_race pgcolumnar compact)" "40001|5|1"
-check "known limitation: DO NOTHING at REPEATABLE READ raises 40001 for a row a concurrent recluster moved" \
-	"$(ocm_race pgcolumnar recluster)" "40001|5|1"
+check "DO NOTHING at REPEATABLE READ skips a row a concurrent compact_rewrite moved, as heap does (#2166)" \
+	"$(ocm_race pgcolumnar compact)" "ok|5|1"
+check "DO NOTHING at REPEATABLE READ skips a row a concurrent recluster moved, as heap does (#2166)" \
+	"$(ocm_race pgcolumnar recluster)" "ok|5|1"
 
 # ---- a TRUNCATE that rolls back restores every row (#1341) -------------------------
 #
@@ -489,10 +488,7 @@ check "REINDEX after a committed delete of most rows reclaims their entries, as 
 rf_count() { q "SELECT count(*) || '|' || sum(a) FROM rf"; }
 psql_run "CREATE TABLE rf (a int) USING pgcolumnar; INSERT INTO rf SELECT g FROM generate_series(1, 5000) g;"
 # Unlogged tables were refused here too, until #2105; test/unlogged.sh has them.
-pgc_pg "mkdir -p -m 700 '$PGC_WORKDIR/rf_ts'"
-psql_run "CREATE TABLESPACE rf_ts LOCATION '$PGC_WORKDIR/rf_ts';"
-check "ALTER TABLE ... SET TABLESPACE is refused (0A000), and the table stays where it was with its rows" \
-	"$(state "ALTER TABLE rf SET TABLESPACE rf_ts")|$(q "SELECT reltablespace FROM pg_class WHERE relname = 'rf'")|$(rf_count)" "0A000|0|5000|12502500"
+# ALTER TABLE ... SET TABLESPACE moves a columnar table since #2102: set_tablespace.sh.
 # A failed concurrent build leaves its index behind, marked invalid, as core does for
 # any CREATE INDEX CONCURRENTLY that fails after its first phase.
 check "CREATE INDEX CONCURRENTLY is refused (0A000), and the index it leaves is marked invalid" \

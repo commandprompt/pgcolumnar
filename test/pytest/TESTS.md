@@ -425,6 +425,9 @@ behaviour, the source of that number is named.
 - [377. test_row_group_merge.py: merge_small_groups merges runs of small row groups online](#377-test_row_group_mergepy-merge_small_groups-merges-runs-of-small-row-groups-online)
 - [378. test_cursor_table_in_use.py: an open cursor over a vectorized aggregate holds its table in use](#378-test_cursor_table_in_usepy-an-open-cursor-over-a-vectorized-aggregate-holds-its-table-in-use)
 - [379. test_unlogged.py: unlogged columnar tables, and what a crash leaves of them](#379-test_unloggedpy-unlogged-columnar-tables-and-what-a-crash-leaves-of-them)
+- [380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved](#380-test_moved_row_conflictpy-do-nothing-skips-a-row-an-online-rewrite-moved)
+- [381. test_set_tablespace.py: SET TABLESPACE moves a columnar table](#381-test_set_tablespacepy-set-tablespace-moves-a-columnar-table)
+- [382. test_bitmap_scan.py: bitmap heap scans on a columnar table](#382-test_bitmap_scanpy-bitmap-heap-scans-on-a-columnar-table)
 
 ## 1. How to read a test in here
 
@@ -7656,14 +7659,14 @@ THE WITHDRAWAL IS REACHED ONLY BY A RACE. When one session holds a key uncommitt
 | `test_insert_on_conflict_racing_sessions_leave_each_key_once` | eight sessions racing `DO NOTHING` on the same keys leave each key once, with no error; a premise requires that they contended |
 | `test_on_conflict_do_nothing_against_a_row_its_snapshot_cannot_see` | at REPEATABLE READ and SERIALIZABLE, a `DO NOTHING` whose conflicting row was committed by another session after the snapshot was taken raises `40001`, as heap does (a premise checks heap); at READ COMMITTED it still skips the row and commits; through a partitioned parent onto a pgcolumnar partition it raises `40001` too. Before #2060's fix pgcolumnar skipped the row and committed at every level |
 | `test_on_conflict_do_nothing_does_not_fail_on_rows_its_snapshot_may_skip` | at REPEATABLE READ, `DO NOTHING` does not raise `40001` for a row the snapshot sees, for a key the transaction inserted in an earlier statement, for a key twice in one statement, or for a key its own statement wrote to a stripe it already flushed (#2060) |
-| `test_on_conflict_do_nothing_after_an_online_rewrite_known_limitation` | known limitation (#2060): at REPEATABLE READ, a `DO NOTHING` conflict with a row that a concurrent `compact_rewrite` or `recluster` moved raises `40001`, because the moved copy has a new row number the snapshot cannot see; heap with a concurrent `VACUUM` commits (control). A fix that links a moved row to its source turns the two pgcolumnar checks red, and `docs/limitations.md` changes with them |
+| `test_on_conflict_do_nothing_after_an_online_rewrite` | at REPEATABLE READ, a `DO NOTHING` conflict with a row that a concurrent `compact_rewrite` or `recluster` moved skips the insert, as heap with a concurrent `VACUUM` does (control). Until #2166 it raised `40001`: the moved copy has a new row number in a group the snapshot cannot see. `test_moved_row_conflict.py` holds the rest of the arms |
 | `test_a_truncate_that_rolls_back_restores_every_row` | a `TRUNCATE` rolled back at transaction level, and one rolled back to a savepoint, restore every row, with the primary key still answering and refusing; rows the parent buffered before the savepoint survive too |
 | `test_an_aborted_inner_block_keeps_the_outer_statements_rows` | an outer `INSERT` and an outer `DELETE` whose expression calls a function with an aborted EXCEPTION block keep heap's answer. Before #1341's fix the INSERT kept 1 row of 5000. The same loss through a read inside the block is #1360 |
 | `test_a_read_inside_an_aborted_inner_block_keeps_the_outer_statements_rows` | a read of the table inside an EXCEPTION block writes out the enclosing INSERT's or DELETE's buffered rows and marks, and keeps them until the block resolves (#1360). On abort the rows, the read's own count and the index's view all match heap; so do a read in a nested block that commits into an aborted one, and a block that deletes a row by index before its read. A block that commits keeps every outer row once. The cost is linear: at twice the rows, the file is under 2.5 times the size; and one read early in a 5000-row insert leaves at most 3 row groups |
 | `test_an_insert_racing_an_uncommitted_delete_of_its_key` | an insert of a key whose delete (or key-changing update) is uncommitted waits, then fails with 23505 if the delete rolls back and succeeds if it commits: never two rows with the key. Before #1341's fix the rollback left two |
 | `test_an_index_built_after_a_delete_serves_an_older_snapshot` | a REPEATABLE READ snapshot from before a committed DELETE still finds the row through an index built after it (an Index Scan, asserted), and a new snapshot does not; a UNIQUE index still builds over a key whose other holder is deleted. Before #1341's fix the old snapshot's lookup found 0 |
 | `test_reindex_reclaims_the_entries_of_rows_no_snapshot_sees` | after a committed delete of 9 rows in 10, with no older snapshot, `REINDEX` takes the index under half its size, as it does on heap, and the index still finds the 10,000 live rows (#1407) |
-| `test_the_documented_refusals_change_nothing` | `SET TABLESPACE` is refused and the table stays where it was; `CREATE INDEX CONCURRENTLY` is refused and leaves its index marked invalid, as core does (#1341 items 44, 51, 77) |
+| `test_the_documented_refusals_change_nothing` | `CREATE INDEX CONCURRENTLY` is refused and leaves its index marked invalid, as core does (#1341 items 44, 51, 77). The unlogged refusals went with #2105 and the SET TABLESPACE refusal with #2102 |
 
 ## 111. test_objstore_credentials.py: object-store credentials live on a user mapping, and the environment is a privilege
 
@@ -16384,3 +16387,159 @@ Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 
 | `test_concurrent_first_writers_all_commit` | eight sessions, held behind an advisory lock and released together, write first into the reset table; every one commits and none errors. Without the reset lock (advisory class 111) 7 of 8 failed |
 | `test_concurrent_first_writers_keep_every_row` | all 8000 rows of the eight sessions are there exactly once; without the reset lock none were |
 | `test_concurrent_first_writers_make_one_storage_row` | the table ends with one `pgcolumnar.storage` row |
+
+## 380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved
+The twin of `test/moved_row_conflict.sh`, with the same 36 check names (#2166). `compact_rewrite`, `recluster` and `merge_small_groups` copy live rows to new row numbers, in row groups their own transaction writes, so a snapshot taken before the rewrite cannot see the copy. Core then read the conflicting row of an `INSERT ... ON CONFLICT DO NOTHING` at REPEATABLE READ or SERIALIZABLE as changed and raised 40001, where heap skips the insert. Each group a rewrite writes now records the newest xmin among the rows it copied (`row_group.source_xmin`), and `pgcolumnar_tuple_satisfies_snapshot` treats a moved row as its source when that xmin precedes the snapshot. One thread orders every step, so the twin needs no barrier. The arms answer OffgridwithJD's challenges on #2166.
+
+Removal proof, on PG 17 in the shell suite: dropping the "sources before the snapshot" test reddens seven checks, taking the oldest source instead of the newest two, dropping the epoch from the comparison one (across the wraparound), not carrying `source_xmin` through a second rewrite one, reading `row_group` on every call instead of only on the path that fails today one (the cost check: 5 scans where main makes 4), `merge_run` writing its groups without the stamp one, and never clearing the stamp after a rewrite one (a key the same transaction inserts afterwards is skipped; OffgridwithJD's review of #2323). Two guards in the rule have no arm that can redden them, because the only caller that reaches them already guarantees them: the group's own xmin being the only reason the row is invisible, and the copy being live under SnapshotSelf.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_heap_control_vacuum_does_not_fail_do_nothing[REPEATABLE READ]` | heap control (REPEATABLE READ): a concurrent VACUUM does not make DO NOTHING fail |
+| `test_heap_control_vacuum_does_not_fail_do_nothing[SERIALIZABLE]` | heap control (SERIALIZABLE): a concurrent VACUUM does not make DO NOTHING fail |
+| `test_rewrite_moved_row_five[REPEATABLE READ-compact]` | premise (REPEATABLE READ): compact moved row 5 to a new row number |
+| `test_rewrite_moved_row_five[REPEATABLE READ-recluster]` | premise (REPEATABLE READ): recluster moved row 5 to a new row number |
+| `test_rewrite_moved_row_five[SERIALIZABLE-compact]` | premise (SERIALIZABLE): compact moved row 5 to a new row number |
+| `test_rewrite_moved_row_five[SERIALIZABLE-recluster]` | premise (SERIALIZABLE): recluster moved row 5 to a new row number |
+| `test_do_nothing_skips_a_moved_row[REPEATABLE READ-compact]` | REPEATABLE READ: DO NOTHING on a row a concurrent compact moved skips, as heap does |
+| `test_do_nothing_skips_a_moved_row[REPEATABLE READ-recluster]` | REPEATABLE READ: DO NOTHING on a row a concurrent recluster moved skips, as heap does |
+| `test_do_nothing_skips_a_moved_row[SERIALIZABLE-compact]` | SERIALIZABLE: DO NOTHING on a row a concurrent compact moved skips, as heap does |
+| `test_do_nothing_skips_a_moved_row[SERIALIZABLE-recluster]` | SERIALIZABLE: DO NOTHING on a row a concurrent recluster moved skips, as heap does |
+| `test_serializable_runs_skip_a_moved_row[1]` | SERIALIZABLE run 1: DO NOTHING on a row compact_rewrite moved skips |
+| `test_serializable_runs_skip_a_moved_row[2]` | SERIALIZABLE run 2: DO NOTHING on a row compact_rewrite moved skips |
+| `test_serializable_runs_skip_a_moved_row[3]` | SERIALIZABLE run 3: DO NOTHING on a row compact_rewrite moved skips |
+| `test_heap_control_late_row_fails` | heap control: a row committed after the snapshot fails DO NOTHING (40001) |
+| `test_late_row_moved_still_fails` | a row committed after the snapshot and then moved still fails DO NOTHING (40001), not skipped |
+| `test_serializable_runs_late_row_still_fails[1]` | SERIALIZABLE run 1: a row committed after the snapshot and then moved still fails (40001) |
+| `test_serializable_runs_late_row_still_fails[2]` | SERIALIZABLE run 2: a row committed after the snapshot and then moved still fails (40001) |
+| `test_serializable_runs_late_row_still_fails[3]` | SERIALIZABLE run 3: a row committed after the snapshot and then moved still fails (40001) |
+| `test_late_row_moved_by_recluster_still_fails` | a row committed after the snapshot and moved by recluster with older rows still fails (40001) |
+| `test_old_row_beside_a_late_row_fails_conservatively` | an old row recluster moved beside a row committed after the snapshot fails too (40001), conservatively |
+| `test_merge_small_groups_moved_row_five` | premise: merge_small_groups moved row 5 to a new row number |
+| `test_do_nothing_skips_a_row_merge_small_groups_moved` | DO NOTHING on a row a concurrent merge_small_groups moved skips, as heap does |
+| `test_row_moved_twice_skips` | a row moved twice (compact_rewrite, then recluster) before the insert skips |
+| `test_old_snapshot_scan_returns_each_row_once` | a scan under the old snapshot returns each row once after the rewrite |
+| `test_reindex_left_one_entry_per_live_row` | premise: REINDEX left one index entry per live row (the moved rows' old entries are gone) |
+| `test_do_nothing_skips_after_reindex` | with the old entries reindexed away, DO NOTHING on the moved row still skips |
+| `test_rewrites_own_insert_fails_another_snapshot` | a key the rewrite's own transaction inserted and moved fails another snapshot's DO NOTHING (40001) |
+| `test_heap_control_key_inserted_after_other_work_fails` | heap control: a key inserted in a transaction after its other work fails an older snapshot's DO NOTHING (40001) |
+| `test_key_inserted_after_the_rewrite_in_its_transaction_fails` | a key the rewrite's own transaction inserts after the rewrite fails an older snapshot's DO NOTHING (40001), as on heap |
+| `test_source_group_catalog_row_frozen` | premise: VACUUM (FREEZE) froze the source group's catalog row (its xmin precedes relfrozenxid) |
+| `test_frozen_sources_skip` | DO NOTHING on a moved row whose sources are frozen skips |
+| `test_deleted_after_rewrite_ends_as_heap` | )],
+                 |
+| `test_wrap_cluster_wrote_in_epoch_zero` | ,
+                     |
+| `test_wrap_cluster_reached_epoch_one` | ,
+                     |
+| `test_do_nothing_skips_across_the_wraparound` | ,
+                     |
+| `test_unmoved_conflict_reads_no_more_catalog` | DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3) |
+
+## 381. test_set_tablespace.py: SET TABLESPACE moves a columnar table
+
+The twin of `test/set_tablespace.sh`, with the same 32 check names (#2102). `relation_copy_data` refused every columnar table, so `ALTER TABLE ... SET TABLESPACE` and `ALTER TABLE ALL IN TABLESPACE` failed. It now copies the forks as `heapam_relation_copy_data` does: flush the shared buffers, `RelationCopyStorage` per fork (WAL-logged with `log_newpage`), and `RelationDropStorage` on the old file. The storage id lives in the metapage and no catalog row names the relfilenode, so nothing else changes. A private primary, and a streaming standby whose tablespaces are mapped to its own directories, so the moved table reaches it only through the copy's WAL; an immediate stop alone cannot show that, because the copied file survives in the page cache.
+
+Removal proof, in both harnesses: on main's source 15 checks are red on PG 17 and 18 (every move, and the files the first move leaves in its tablespace). On PG 18, with the main fork not copied, the same 15 are red. Copied without WAL, only the standby check is red. Without the buffer flush, 16 are red: the copy reads stale pages, so the md5, index, projection and later-write checks fail. Without `RelationDropStorage`, the two old-file checks are red.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_an_empty_table_moves` | an empty table moves to another tablespace |
+| `test_the_empty_table_takes_rows_after_the_move` | the moved empty table takes 1000 rows |
+| `test_the_empty_table_moves_back` | and moves back to `pg_default` with them |
+| `test_premise_six_row_groups_with_deletes` | premise: 60000 rows at `stripe_row_limit` 10000 make six row groups, and every seventh row is deleted |
+| `test_premise_the_heap_copy` | premise: the heap copy has the same md5 |
+| `test_a_multi_group_table_moves_with_its_rows` | the move succeeds with dirty buffers and the table reads the heap copy's md5 in its new tablespace |
+| `test_the_move_keeps_the_storage_id` | the relfilenode changes and the storage id does not |
+| `test_a_filtered_read_after_the_move` | a filtered read matches heap |
+| `test_the_index_stays_and_answers` | the index stays in `pg_default` and an index scan matches heap |
+| `test_the_index_moves_where_asked` | `ALTER INDEX ... SET TABLESPACE` moves the index and it still answers |
+| `test_the_first_move_leaves_files_in_its_tablespace` | the first move leaves the table's files in the tablespace it moved to |
+| `test_a_second_move_keeps_the_rows` | a move between two tablespaces keeps the md5 |
+| `test_the_old_files_are_empty_at_commit` | at commit the files left in the old tablespace hold 0 bytes (core truncates the main fork at commit) |
+| `test_the_old_files_are_gone_after_a_checkpoint` | after a checkpoint the old tablespace holds no files |
+| `test_premise_the_projection_holds_rows` | premise: the projection reads 20000 rows before the move |
+| `test_a_projection_reads_after_the_move` | the projection reads the same rows, by md5, after the move |
+| `test_the_projection_keeps_up_after_the_move` | the projection and the table both take rows written after the move |
+| `test_all_in_tablespace_moves_columnar_and_heap` | `ALTER TABLE ALL IN TABLESPACE` moves a columnar table and a heap table with their rows |
+| `test_premise_vacuum_sets_the_visibility_map` | premise: VACUUM leaves blocks 1 to 9 of a 3000-row table all-visible (`pgcolumnar.vm_is_visible`) |
+| `test_the_visibility_map_moves_with_the_table` | the visibility-map fork moves too: the same 9 blocks read all-visible after the move. With only the main fork copied, every answer stays right but 0 bits survive, so only this check notices |
+| `test_the_moving_transaction_reads_the_new_file` | inside the moving transaction the table is in the new tablespace and reads its md5 |
+| `test_a_rolled_back_move_leaves_the_table` | after ROLLBACK the table keeps its tablespace, file path and md5 |
+| `test_rows_around_a_move_in_one_transaction` | rows buffered before the move and written after it, in one transaction, are all kept |
+| `test_a_move_rolled_back_to_a_savepoint` | a move rolled back to a savepoint, with a read inside it that writes out the buffered rows, keeps the rows written around it |
+| `test_truncate_after_the_move` | TRUNCATE after the move leaves an empty table in its tablespace that takes rows |
+| `test_writes_after_the_move_match_heap` | INSERT, UPDATE, DELETE and VACUUM after the move read heap's md5 |
+| `test_the_index_answers_after_writes` | an index scan over rows written after the move matches heap |
+| `test_a_rewrite_keeps_the_tablespace` | `pgcolumnar.vacuum()` after the move writes a new relfilenode in the table's tablespace, with heap's md5 |
+| `test_premise_the_standby` | premise: the standby is in recovery and its tablespace links to its own directory (`pg_basebackup -T`) |
+| `test_a_standby_replays_the_move` | the standby replays the move and reads the primary's md5 in the new tablespace |
+| `test_premise_the_restart_recovered` | premise: the restart after the immediate stop ran crash recovery |
+| `test_the_move_survives_an_immediate_stop` | a move followed at once by `pg_ctl stop -m immediate` reads the same rows after the restart |
+
+## 382. test_bitmap_scan.py: bitmap heap scans on a columnar table
+
+The twin of `test/bitmap_scan.sh`, with the same 50 check names (#2108). The access method set no bitmap-scan callback, so the planner never built a Bitmap Heap Scan on a columnar table: GIN and BRIN indexes built but were never read, and btree conditions joined by `OR` or `AND` could not combine. The callbacks are now set for every major. A bitmap block is 291 row numbers; the scan settles a block's visibility at once with `PgColumnarRowsLive` and decodes live rows through the statement's fetch cache. BRIN is told the table's synthetic block count, the blocks of its row numbers, while it builds a bitmap, and through PG 17 the executor's prefetch of bitmap blocks is off for columnar tables.
+
+Every answer is compared with a heap copy by md5, and each plan a comparison relies on is asserted first. The buffer arms count buffers, never time.
+
+Removal proof, the same failing checks in both harnesses, each mutant a `make clean` build. On main, 16 checks on PG 17 and 18: every plan, both block counts and the selective-buffer check. Liveness under the latest snapshot instead of the scan's: the cursor, REPEATABLE READ, SERIALIZABLE and the two parallel checks. Every row a group covers taken as live: 17. Recheck reported false (PG 18) or cleared in the iterator's result (PG 17): the three BRIN answers, the lossy answer and the buffer arm's plan. BRIN told the file's pages: the three BRIN answers. BRIN told the larger of the file's pages and the rows' blocks (PG 16): the buffer arm's two plans and the selective check. The executor's prefetch left on (PG 17): the `effective_io_concurrency` 64 check. Narrowing without `bitmapqualorig`: 7, the decode counter among them. A lossy block offering no rows: 6. The command registry ignored: the cursor. A rescan keeping the old block (PG 18): the semi-join; through 17 the executor hands every block over afresh. Offsets one row too far: 16. No skip past row numbers no group holds: the last-block buffer check. Decoding per row (the fetch cache released before each row) on PG 18: the selective and per-group buffer checks, 14,339 buffers for 291 rows against 1,585 for one; measured with a 120 s statement timeout, because the 900,000-row lossy arm then runs for hours, so it is not in the ledger and the per-group check stays never observed red there.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_bitmap_fixture` | premise: `bm` (pgcolumnar, row groups of 10,000) and `bmh` (heap) each hold 59,295 live rows after 63,000 inserts, a DELETE of `id % 17 = 0` and an UPDATE of `id % 23 = 0`; `bm` has 8 row groups |
+| `test_bitmap_group_boundary_in_block` | premise: a row group's first row number is not a multiple of 291, so a bitmap block spans a group boundary |
+| `test_bitmap_file_smaller_than_blocks` | premise: `bm`'s file has fewer pages than the highest block its item pointers use (15 against 217) |
+| `test_bitmap_brin_plan` | the BRIN range query plans `Bitmap Heap Scan on bm` over `Bitmap Index Scan on bm_ts`. On main: a sequential scan |
+| `test_bitmap_brin` | four BRIN ranges (the start, across a group boundary, the middle, past the file's last page) return heap's rows. Without the block-count fix BRIN stops at the file's 15th page |
+| `test_bitmap_brin_unsummarised` | rows written after the index was built, in a range never summarised, are found |
+| `test_bitmap_brin_last_column` | a BRIN query returning only `pad` rechecks `ts` on every lossy row and returns heap's rows; without `bitmapqualorig` in the scan's column set `ts` reads null |
+| `test_bitmap_gin_plan` | `tags @> ARRAY['t3']` plans a Bitmap Index Scan on the GIN index `bm_tags` |
+| `test_bitmap_gin` | GIN array containment returns heap's rows |
+| `test_bitmap_gin_pending` | rows in GIN's pending list (written after the build) are found |
+| `test_bitmap_fts_plan` | a `tsvector @@ tsquery` query plans a Bitmap Index Scan on `bm_doc` |
+| `test_bitmap_fts` | the full-text query returns heap's rows |
+| `test_bitmap_or_plan` | `a = 1 OR b = 2` plans a BitmapOr of Bitmap Index Scans on `bm_a` and `bm_b` |
+| `test_bitmap_or` | it returns heap's rows |
+| `test_bitmap_and_plan` | `a = 5 AND b = 7` plans a BitmapAnd of the two |
+| `test_bitmap_and` | `(a = 5 AND b = 7) OR (a < 3 AND b < 3)` returns heap's rows |
+| `test_bitmap_decodes` | reading `pad` where `b = 7` logs `decodes 2 of 7 columns` once per row: the recheck column and the one read (#2057's counter) |
+| `test_bitmap_exact_blocks` | EXPLAIN ANALYZE's `Heap Blocks: exact=N` equals the number of distinct blocks of the matching rows' item pointers |
+| `test_bitmap_goes_lossy` | on `lz` (900,000 rows, 3,093 blocks) with `work_mem` 64kB the bitmap reports lossy blocks |
+| `test_bitmap_lossy` | the lossy bitmap returns heap's rows: every row of a lossy block is tried and rechecked |
+| `test_bitmap_lossy_block_sum` | exact plus lossy blocks equal the distinct blocks of the matching rows |
+| `test_bitmap_nl_plan` | a join plans a Nested Loop over a parameterized Bitmap Heap Scan on `bm` |
+| `test_bitmap_nl` | the rescanned bitmap scan returns heap's rows |
+| `test_bitmap_semi_plan` | an EXISTS plans a Nested Loop Semi Join over a parameterized Bitmap Heap Scan, which stops at its first match |
+| `test_bitmap_semi_rescan` | the semi-join finds exactly keys 1 to 9, not 500 and 501, which match nothing: a rescan after a stop part-way through a block returns nothing of the old block |
+| `test_bitmap_parallel_plan` | with parallel costs at 0 and the custom scan off the plan is a Parallel Bitmap Heap Scan and workers are launched |
+| `test_bitmap_parallel` | the parallel bitmap heap scan returns heap's rows |
+| `test_bitmap_prefetch_premise` | premise: 3,000 of `pf`'s rows lie past block 131,072 (`reserve_row_numbers_test` to 45,000,000) |
+| `test_bitmap_prefetch_on` | with `effective_io_concurrency` 64 a bitmap scan over them returns heap's rows. Through PG 17, without turning the executor's prefetch off: `could not open file ... .1 (target block ...)` |
+| `test_bitmap_prefetch_off` | the same with `effective_io_concurrency` 0 |
+| `test_bitmap_prefetch_in_a_scalar_subquery` | the prefetch arm's scan inside a scalar subquery, `effective_io_concurrency` 64, returns heap's rows. The executor-start walk reaches a subplan only through `planstate_tree_walker`'s initPlan and subPlan lists; walking only the outer and inner children failed here with `could not open file ... (target block 154639)` through PG 17 |
+| `test_bitmap_prefetch_in_a_materialized_cte` | the same inside a `MATERIALIZED` CTE |
+| `test_bitmap_own_writes` | in one transaction a bitmap scan sees the transaction's earlier INSERT, UPDATE and DELETE as heap does |
+| `test_bitmap_cursor_plan` | the cursor's query plans a Bitmap Heap Scan |
+| `test_bitmap_cursor` | a cursor declared before those writes and fetched after them does not see them, as heap's does (#2247's registry) |
+| `test_bitmap_cursor_differs` | premise: on heap the cursor's answer differs from the answer after the writes |
+| `test_bitmap_iso_plan` | the isolation arm's read plans a Bitmap Heap Scan on `iv` |
+| `test_bitmap_iso_premise[READ COMMITTED]` | premise: heap's second read inside the open transaction sees the other session's committed DELETE and UPDATEs |
+| `test_bitmap_iso_premise[REPEATABLE READ]` | premise: heap's second read does not see them |
+| `test_bitmap_iso_premise[SERIALIZABLE]` | premise: the same at SERIALIZABLE |
+| `test_bitmap_iso[READ COMMITTED]` | the three reads (before the other session's commit, after it in the same transaction, in a new transaction) equal heap's |
+| `test_bitmap_iso[REPEATABLE READ]` | the same at REPEATABLE READ |
+| `test_bitmap_iso[SERIALIZABLE]` | the same at SERIALIZABLE |
+| `test_bitmap_buffers_plan` | the one-block and one-row queries on `bw` (200,000 rows, an incompressible payload, BRIN with one block per range) are Bitmap Heap Scans of one lossy block returning 291 and 1 rows |
+| `test_bitmap_full_scan_buffers` | premise: the full scan reads more than 400 buffers |
+| `test_bitmap_selective_buffers` | the 291-row BRIN query reads fewer than a tenth of the full scan's buffers |
+| `test_bitmap_last_block_plan` | the query for the last block, which holds rows only to 200,000 of its row numbers up to 200,207, is one lossy block returning 84 rows |
+| `test_bitmap_last_block_buffers` | it reads at most twice the buffers of a full block: a row number no row group holds skips to the next group's first row instead of a catalog read per row |
+| `test_bitmap_per_group_buffers` | 291 rows of one group read at most twice the buffers of one row of it; decoding per row instead of per group fails it |
+| `test_bitmap_no_crash` | no `terminated by signal` in the server log during the module |

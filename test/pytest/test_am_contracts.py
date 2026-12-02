@@ -238,14 +238,14 @@ def test_on_conflict_do_nothing_does_not_fail_on_rows_its_snapshot_may_skip(pgc_
                 "at REPEATABLE READ, DO NOTHING skips a key its own statement wrote to an already flushed stripe")
 
 
-def test_on_conflict_do_nothing_after_an_online_rewrite_known_limitation(pgc_cluster, pgc_conn, expect):
-    """Known limitation (#2060, docs/limitations.md): at REPEATABLE READ, a DO NOTHING
-    conflict with a row that a concurrent compact_rewrite or recluster moved raises 40001.
+def test_on_conflict_do_nothing_after_an_online_rewrite(pgc_cluster, pgc_conn, expect):
+    """At REPEATABLE READ, a DO NOTHING conflict with a row that a concurrent compact_rewrite or
+    recluster moved skips the insert, as heap does (#2060, #2166).
 
-    The rewrite gives the row a new row number in a row group its own transaction wrote,
-    so the older snapshot cannot see that copy, and core reads the row as changed. Heap
-    moves no row on VACUUM, so heap commits. A retry succeeds. When a fix links a moved
-    row to its source, the two pgcolumnar checks go red and must change to "ok".
+    The rewrite gives the row a new row number in a row group its own transaction wrote, so the
+    older snapshot cannot see that copy. The group records the newest xmin among the rows it
+    copied, and the copy counts as its source when that xmin precedes the snapshot.
+    test_moved_row_conflict.py holds the rest of the arms.
     """
     schema = _one(pgc_conn, "SELECT current_schema()")
     dsn = pgc_cluster.dsn()
@@ -286,10 +286,10 @@ def test_on_conflict_do_nothing_after_an_online_rewrite_known_limitation(pgc_clu
 
     expect.text(race("heap", "vacuum"), "ok|5|0",
                 "heap control: a concurrent VACUUM does not make DO NOTHING at REPEATABLE READ fail")
-    expect.text(race("pgcolumnar", "compact"), "40001|5|1",
-                "known limitation: DO NOTHING at REPEATABLE READ raises 40001 for a row a concurrent compact_rewrite moved")
-    expect.text(race("pgcolumnar", "recluster"), "40001|5|1",
-                "known limitation: DO NOTHING at REPEATABLE READ raises 40001 for a row a concurrent recluster moved")
+    expect.text(race("pgcolumnar", "compact"), "ok|5|1",
+                "DO NOTHING at REPEATABLE READ skips a row a concurrent compact_rewrite moved, as heap does (#2166)")
+    expect.text(race("pgcolumnar", "recluster"), "ok|5|1",
+                "DO NOTHING at REPEATABLE READ skips a row a concurrent recluster moved, as heap does (#2166)")
 
 
 def test_a_truncate_that_rolls_back_restores_every_row(pgc_conn, expect):
@@ -611,10 +611,6 @@ def test_the_documented_refusals_change_nothing(pgc_conn, expect):
     """Each is refused where it is chosen, as limitations.md says, and nothing is left
     changed by the attempt (#1341 items 44, 51, 77). A failed concurrent build leaves
     its index behind, marked invalid, as core does for any such failure."""
-    import os
-    import shutil
-    import tempfile
-
     def state(sql):
         try:
             with pgc_conn.cursor() as cur:
@@ -629,22 +625,7 @@ def test_the_documented_refusals_change_nothing(pgc_conn, expect):
         cur.execute("INSERT INTO rf SELECT g FROM generate_series(1, 5000) g")
     # Unlogged tables were refused here too, until #2105; test_unlogged.py has them.
 
-    # A tablespace directory the server's own user owns, outside any root-only parent.
-    ts = tempfile.mkdtemp(prefix="pgc-rf-ts-", dir="/tmp")
-    os.chmod(ts, 0o700)
-    if os.geteuid() == 0:
-        shutil.chown(ts, user="postgres")
-    try:
-        with pgc_conn.cursor() as cur:
-            cur.execute(f"CREATE TABLESPACE rf_ts_py LOCATION '{ts}'")
-        expect.text(f"{state('ALTER TABLE rf SET TABLESPACE rf_ts_py')}|"
-                    f"{_one(pgc_conn, 'SELECT reltablespace FROM pg_class WHERE relname = ' + repr('rf'))}|"
-                    f"{_one(pgc_conn, count)}",
-                    "0A000|0|5000|12502500", "ALTER TABLE ... SET TABLESPACE is refused (0A000), and the table stays where it was with its rows")
-    finally:
-        with pgc_conn.cursor() as cur:
-            cur.execute("DROP TABLESPACE IF EXISTS rf_ts_py")
-        shutil.rmtree(ts, ignore_errors=True)
+    # ALTER TABLE ... SET TABLESPACE moves a columnar table since #2102: test_set_tablespace.py.
 
     expect.text(f"{state('CREATE INDEX CONCURRENTLY rf_cic ON rf (a)')}|"
                 f"{_one(pgc_conn, 'SELECT indisvalid FROM pg_index WHERE indexrelid = ' + repr('rf_cic') + '::regclass')}",

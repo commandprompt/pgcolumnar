@@ -63,6 +63,7 @@ SUITES=(
 	base_scan_io
 	batch_fold_explain
 	bench_guards
+	bitmap_scan
 	bloom_lazy
 	bloom_setting
 	bloom_sizing
@@ -151,6 +152,7 @@ SUITES=(
 	maintenance_crash
 	maintenance_due
 	maintenance_rollback
+	moved_row_conflict
 	native_agg
 	native_agg_addcolumn
 	native_agg_collation
@@ -327,6 +329,7 @@ SUITES=(
 	scan_self_visibility
 	serializable
 	server_file_privilege
+	set_tablespace
 	settings_reference
 	smoke
 	sort_status

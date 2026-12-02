@@ -43,6 +43,8 @@
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
+#include "utils/xid8.h"
+#include "access/transam.h"
 #include "storage/latch.h"
 #include "storage/proc.h"
 
@@ -103,7 +105,8 @@
 #define Anum_row_group_byte_length 5
 #define Anum_row_group_first_row_number 6
 #define Anum_row_group_sort_key 7
-#define Natts_row_group 7
+#define Anum_row_group_source_xmin 8
+#define Natts_row_group 8
 
 #define Anum_column_chunk_storage_id 1
 #define Anum_column_chunk_group_number 2
@@ -3534,6 +3537,112 @@ PgColumnarCheckNativeFormatVersion(uint64 storageId, const char *relName)
 						   COLUMNAR_NATIVE_FORMAT_VERSION)));
 }
 
+/*
+ * The rewrite stamp (#2166). An online rewrite verb sets it before it writes the
+ * groups that hold the rows it moves, and clears it once they are flushed. Every
+ * row_group row inserted for that storage meanwhile records `sourceXmin`, the
+ * newest xmin among the rows the rewrite copied, in row_group.source_xmin.
+ *
+ * It applies only in the transaction that set it, so a stamp an error left behind
+ * can never mark a later transaction's new group as moved. The verbs clear it in
+ * PG_FINALLY, so a caught error does not leave it on within the transaction either.
+ */
+static struct
+{
+	bool		active;
+	uint64		storageId;
+	FullTransactionId xact;
+	FullTransactionId sourceXmin;
+}			rewriteStamp;
+
+void
+PgColumnarSetRewriteStamp(uint64 storageId, FullTransactionId sourceXmin)
+{
+	rewriteStamp.active = true;
+	rewriteStamp.storageId = storageId;
+	rewriteStamp.xact = GetTopFullTransactionId();
+	rewriteStamp.sourceXmin = sourceXmin;
+}
+
+void
+PgColumnarClearRewriteStamp(void)
+{
+	rewriteStamp.active = false;
+}
+
+/*
+ * PgColumnarFullXid
+ *		Widen a normal xid that is not in the future to a FullTransactionId, with
+ *		the epoch of the next xid: FullXidRelativeTo in PG 15 and 16's procarray.c,
+ *		which is static there, and FullTransactionIdFromAllowableAt from PG 17.
+ */
+FullTransactionId
+PgColumnarFullXid(TransactionId xid)
+{
+	FullTransactionId next = ReadNextFullTransactionId();
+	TransactionId nextXid = XidFromFullTransactionId(next);
+
+	Assert(TransactionIdIsNormal(xid));
+	return FullTransactionIdFromU64(U64FromFullTransactionId(next) +
+									(int64) (int32) (xid - nextXid));
+}
+
+/* a row_group tuple's own source: its source_xmin, else its xmin (#2166) */
+static FullTransactionId
+row_group_tuple_source(HeapTuple tuple, TupleDesc tupdesc)
+{
+	bool		isnull;
+	Datum		d = heap_getattr(tuple, Anum_row_group_source_xmin, tupdesc, &isnull);
+
+	if (!isnull)
+		return DatumGetFullTransactionId(d);
+	/* frozen: committed before every snapshot that can exist */
+	if (HeapTupleHeaderXminFrozen(tuple->t_data) ||
+		!TransactionIdIsNormal(HeapTupleHeaderGetRawXmin(tuple->t_data)))
+		return FirstNormalFullTransactionId;
+	return PgColumnarFullXid(HeapTupleHeaderGetRawXmin(tuple->t_data));
+}
+
+/*
+ * PgColumnarGroupsSourceXmin
+ *		The newest source among `groups` (#2166): for each, its source_xmin when a
+ *		rewrite wrote it, else the xmin of its row_group row, a frozen one counting
+ *		as older than any snapshot. Read under SnapshotSelf, so this transaction's
+ *		own groups count with this transaction's xids, the newest there can be.
+ */
+FullTransactionId
+PgColumnarGroupsSourceXmin(uint64 storageId, const uint64 *groups, int nGroups)
+{
+	Relation	rel = open_columnar_table("row_group", AccessShareLock);
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	FullTransactionId newest = FirstNormalFullTransactionId;
+	Oid			rgIdx = pgcolumnar_index_oid("row_group_pkey");
+	int			i;
+
+	for (i = 0; i < nGroups; i++)
+	{
+		ScanKeyData key[2];
+		SysScanDesc scan;
+		HeapTuple	tuple;
+
+		ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
+					F_INT8EQ, Int64GetDatum((int64) storageId));
+		ScanKeyInit(&key[1], Anum_row_group_group_number, BTEqualStrategyNumber,
+					F_INT8EQ, Int64GetDatum((int64) groups[i]));
+		scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), SnapshotSelf, 2, key);
+		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		{
+			FullTransactionId src = row_group_tuple_source(tuple, tupdesc);
+
+			if (FullTransactionIdFollows(src, newest))
+				newest = src;
+		}
+		systable_endscan(scan);
+	}
+	table_close(rel, AccessShareLock);
+	return newest;
+}
+
 void
 PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg)
 {
@@ -3552,6 +3661,12 @@ PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg)
 	values[Anum_row_group_first_row_number - 1] = Int64GetDatum((int64) rg->firstRowNumber);
 	values[Anum_row_group_sort_key - 1] =
 		PointerGetDatum(construct_empty_array(INT2OID));
+	if (rewriteStamp.active && rewriteStamp.storageId == rg->storageId &&
+		FullTransactionIdEquals(rewriteStamp.xact, GetTopFullTransactionIdIfAny()))
+		values[Anum_row_group_source_xmin - 1] =
+			FullTransactionIdGetDatum(rewriteStamp.sourceXmin);
+	else
+		nulls[Anum_row_group_source_xmin - 1] = true;
 
 	tuple = heap_form_tuple(tupdesc, values, nulls);
 	metadata_flush_insert(rel, tuple);
@@ -4112,6 +4227,56 @@ PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
  *		No tested path reaches it for an own group today: the snapshot check
  *		finds this transaction's rows live first, and returns before asking.
  */
+/*
+ * PgColumnarRowGroupMoveInfo
+ *		For the group holding `rowNumber`, read under SnapshotSelf: its row_group
+ *		row's raw xmin, and, when a rewrite wrote it, its source_xmin (#2166).
+ *		Returns false when no committed or own group holds the row.
+ */
+bool
+PgColumnarRowGroupMoveInfo(uint64 storageId, uint64 rowNumber, TransactionId *xmin,
+						   bool *hasSource, FullTransactionId *sourceXmin)
+{
+	Relation	rel = open_columnar_table("row_group", AccessShareLock);
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	bool		found = false;
+	Oid			rgIdx = pgcolumnar_index_oid("row_group_pkey");
+
+	*xmin = InvalidTransactionId;
+	*hasSource = false;
+	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), SnapshotSelf, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		uint64		firstRow = (uint64) DatumGetInt64(
+			heap_getattr(tuple, Anum_row_group_first_row_number, tupdesc, &isnull));
+		uint64		rowCount = (uint64) DatumGetInt64(
+			heap_getattr(tuple, Anum_row_group_row_count, tupdesc, &isnull));
+
+		if (rowNumber >= firstRow && rowNumber - firstRow < rowCount)
+		{
+			Datum		d = heap_getattr(tuple, Anum_row_group_source_xmin, tupdesc, &isnull);
+
+			*xmin = HeapTupleHeaderGetXmin(tuple->t_data);
+			if (!isnull)
+			{
+				*hasSource = true;
+				*sourceXmin = DatumGetFullTransactionId(d);
+			}
+			found = true;
+			break;
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return found;
+}
+
 TransactionId
 PgColumnarRowGroupXmin(uint64 storageId, uint64 rowNumber)
 {

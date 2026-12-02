@@ -18,6 +18,19 @@ true until the next version shipped.
 
 ### Added
 
+- `ALTER TABLE ... SET TABLESPACE` moves a columnar table (#2102). It raised
+  `relation copy (ALTER TABLE SET TABLESPACE) is not supported yet` for every
+  columnar table, even an empty one, so `ALTER TABLE ALL IN TABLESPACE` failed too
+  and left the heap tables beside it unmoved. The table access method now copies
+  the relation's storage as heap does: it flushes the shared buffers, copies each
+  fork with `RelationCopyStorage`, which WAL-logs every page with `log_newpage`,
+  and drops the old file at commit. The storage id is in the metapage and every
+  catalog row is keyed by it or by the relation's oid, so the copy keeps the rows,
+  the options and the projections, whose pages are in the table's own file, and
+  the indexes still find their rows. A physical standby replays the move. As on
+  heap, the indexes stay where they are; `ALTER INDEX ... SET TABLESPACE` moves
+  one. docs/limitations.md. `test/set_tablespace.sh` and
+  `test_set_tablespace.py`; `am_contracts` no longer pins the refusal.
 - Unlogged columnar tables (#2105). `CREATE UNLOGGED TABLE ... USING pgcolumnar`,
   `ALTER TABLE ... SET UNLOGGED` and `SET LOGGED`, and `SET ACCESS METHOD
   pgcolumnar` on an unlogged heap table raised `unlogged columnar tables are not
@@ -52,6 +65,24 @@ true until the next version shipped.
   merges nothing. `compact_rewrite` and its return value are unchanged. The
   maintenance daemon does not run it yet. docs/administration.md and
   docs/best-practices.md. `test/row_group_merge.sh` and `test_row_group_merge.py`.
+- Bitmap heap scans on columnar tables (#2108). GIN and BRIN indexes, which are
+  bitmap-only, were built and maintained on every insert but no plan could read
+  them, and btree conditions joined by `OR` or `AND` could not combine with
+  BitmapOr or BitmapAnd. The access method now sets every bitmap callback its
+  major declares (`scan_bitmap_next_block` and `scan_bitmap_next_tuple` on 15 to
+  17, `scan_bitmap_next_tuple` on 18 and 19). A bitmap block is 291 row numbers;
+  the scan settles a block's visibility in one pass, reading each row group's
+  delete marks once and applying the snapshot and #2247's command registry, and
+  decodes live rows through the statement's fetch cache, once per group. Exact and
+  lossy blocks, recheck, rescans and parallel bitmap heap scans work. Two
+  columnar-specific fixes ride with it: BRIN bounds its walk by the table's block
+  count, which for a columnar table is now its row numbers' while BRIN builds a
+  bitmap (a compressed file has 15 pages where its rows fill 217 blocks, and BRIN
+  missed every row past the 15th), and through PostgreSQL 17 the executor's
+  prefetch of bitmap blocks as file pages is off for columnar tables (past row
+  number 38,141,952 it opened a segment that does not exist and failed the query).
+  docs/limitations.md, docs/features.md, docs/ARCHITECTURE.md.
+  `test/bitmap_scan.sh` and `test_bitmap_scan.py`.
 - `TABLESAMPLE` works on a columnar table (#2104). `SYSTEM`, `BERNOULLI`,
   `REPEATABLE`, `tsm_system_rows` and `tsm_system_time` all used to raise `0A000
   TABLESAMPLE is not supported yet`. A block's rows are defined by their item
@@ -760,6 +791,22 @@ true until the next version shipped.
   metadata fold, the scan fold, the join fold and the approx_count_distinct
   sketch) and the grouped node. `test/cursor_table_in_use.sh` and
   `test_cursor_table_in_use.py`.
+- `INSERT ... ON CONFLICT DO NOTHING` at `REPEATABLE READ` and `SERIALIZABLE` no
+  longer fails with 40001 on a row that an online rewrite moved after the
+  transaction took its snapshot (#2166). The online rewrites are `compact_rewrite`,
+  `recluster` and `merge_small_groups`. The rewrite copies the row to a
+  new row number, in a row group the older snapshot cannot see. So PostgreSQL read
+  the row as changed. Heap skips the insert, because `VACUUM` moves no row. Each
+  row group a rewrite writes now records the newest xmin among the rows it copied,
+  in the new column `row_group.source_xmin`. A moved row counts as its source for
+  that check when every source row was committed before the snapshot. A row
+  committed after the snapshot still fails with 40001, as on heap. Scans are
+  unchanged. The autovacuum daemon runs the first two, so upsert workloads at those
+  isolation levels no longer retry because of it. The entry in
+  docs/limitations.md is gone. `test/moved_row_conflict.sh` and
+  `test_moved_row_conflict.py`; the two checks in `am_contracts` now expect the
+  insert to be skipped.
+
 - A sequential scan no longer sees rows or delete marks written by its own or a
   later command of the same transaction (#2267, #2247 part B). A cursor declared
   before an `INSERT`, `UPDATE` or `DELETE` and fetched after it returned the
