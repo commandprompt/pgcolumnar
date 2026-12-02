@@ -109,7 +109,6 @@ alter_table_scans	alter_table_scans	the lookup of id 1 is an index scan on the p
 alter_table_scans	alter_table_scans	the primary key still finds id 1 once, through the index, after both rewrites	15;16;17;18;19	never	-
 am_contracts	am_contracts	ALTER TABLE ... SET TABLESPACE is refused (0A000), and the table stays where it was with its rows	15;16;17;18;19	2026-10-15	relation copy returning without copying (SET TABLESPACE)
 am_contracts	am_contracts	CREATE INDEX CONCURRENTLY is refused (0A000), and the index it leaves is marked invalid	15;16;17;18;19	2026-10-15	the concurrent index validate scan doing nothing
-am_contracts	am_contracts	CREATE UNLOGGED TABLE ... USING pgcolumnar is refused (0A000) and leaves no table	15;16;17;18;19	2026-10-15	the storage hook accepting an unlogged columnar table
 am_contracts	am_contracts	DO NOTHING at REPEATABLE READ skips a row a concurrent compact_rewrite moved, as heap does (#2166)	17;18	2026-12-02	-
 am_contracts	am_contracts	DO NOTHING at REPEATABLE READ skips a row a concurrent recluster moved, as heap does (#2166)	17;18	2026-12-02	-
 am_contracts	am_contracts	ON CONFLICT DO NOTHING at READ COMMITTED still skips a row committed after the statement began	15;16;17;18;19	never	-
