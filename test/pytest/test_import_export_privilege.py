@@ -145,9 +145,10 @@ def test_a_table_the_caller_holds_no_grant_on_is_refused(pgc_conn, pgc_cluster, 
 
 
 def test_a_remote_url_is_refused_only_after_the_insert_check(pgc_cluster, iep, expect):
-    """#1886: import_arrow and parallel_copy refuse a URL with 0A000, but only after
-    the table ACL. A caller with no INSERT gets 42501 for a URL, as for a local
-    path, so both loaders report the same error first."""
+    """#1886: parallel_copy refuses a URL with 0A000, but only after the table ACL;
+    import_arrow reads one through the object-store module since #2121, also only
+    after it. A caller with no INSERT gets 42501 for a URL, as for a local path, so
+    both loaders report the same error first, and no object is fetched for it."""
     schema, _ = iep
 
     def outcome(sql):

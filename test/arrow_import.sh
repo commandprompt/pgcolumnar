@@ -24,6 +24,10 @@ set -uo pipefail
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
+# The remote-URL arms want the object-store module's own refusals (#2121), so an
+# ambient AWS_* must not reach the postmaster.
+unset AWS_ENDPOINT_URL AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN \
+	AWS_REGION AWS_DEFAULT_REGION
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
 # Run one statement under a HARD wall-clock cap. A cancel-resistant open (a FIFO)
@@ -1179,50 +1183,49 @@ check "import_arrow on a FIFO is refused, not a hang (XX001)" \
 check "backend still up after the import_arrow FIFO refusal" "$(q 'SELECT 1')" "1"
 
 
-# --- #1886: a remote URL is refused up front, not opened as a local file -------
-# import_arrow reads local files only. Before #1886 an s3:// or http:// URL went
-# to open(2) and failed with ENOENT ("could not open file "s3://..."), which says
-# the object does not exist -- even right after export_arrow wrote it there. It
-# now refuses every scheme PgColumnarPathIsRemote recognises with 0A000, naming
-# itself and the URL, with a hint that it reads local files only. It refuses
-# after the INSERT check (test/import_export_privilege.sh pins that order) and
-# before it checks the target's kind, so a heap target gets the refusal, not
-# 42809. The control holds the other side: a LOCAL path that carries "s3://"
-# past its first byte is still read.
-echo "-- remote URL refusal"
-remote_refusal() {	# SQL -> "SQLSTATE message | hint" of its error, or "no error (...)"
-	local out msg hint
+# --- #2121: a remote URL goes to the object-store module ------------------------
+# import_arrow refused every URL with 0A000 "import_arrow does not read" (#1886,
+# #1918), because it opened its path with open(2), and an s3:// URL failed there
+# with ENOENT before that. It now reads an object-store URL through the module, as
+# the Parquet readers do. This cluster has no AWS_* in its environment (cleared
+# above pgc_setup) and the default allow-list, so each URL meets the module's own
+# refusal, which names what is missing: an s3:// URL AWS_ENDPOINT_URL, a gs:// URL
+# its key, an http(s):// endpoint the allow-list, az:// the scheme. That is the
+# evidence the URL reached the module. The reads that succeed are in
+# test/arrow_remote.sh, against a SigV4 fixture store. The target's kind is checked
+# before the object is fetched, so a heap target gets 42809. The control holds the
+# other side: a LOCAL path that carries "s3://" past its first byte is still read.
+echo "-- remote URLs go to the object-store module"
+remote_error() {	# SQL -> "SQLSTATE message" of its error, or "no error (...)"
+	local out
 	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
 		-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "$1" 2>&1)"
 	case "$out" in
-		*ERROR:*)
-			msg="$(sed -n '/^ERROR:/{s/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p;q;}' <<<"$out")"
-			hint="$(sed -n '/^HINT:/{s/^HINT: *//p;q;}' <<<"$out")"
-			printf '%s | %s\n' "$msg" "${hint:-no hint}";;
+		*ERROR:*) sed -n '/^ERROR:/{s/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p;q;}' <<<"$out";;
 		*) printf 'no error (%s)\n' "$out";;
 	esac
 }
-want_refusal() {	# URL -> the refusal #1886 promises
-	printf '0A000 columnar: import_arrow does not read "%s" | import_arrow reads local files only. Use a local filesystem path.\n' "$1"
+joined_errors() {	# URL... -> remote_error of import_arrow per URL, joined by " ; "
+	local u acc=""
+	for u in "$@"; do acc="$acc${acc:+ ; }$(remote_error "SELECT pgcolumnar.import_arrow('ia_rem', '$u')")"; done
+	printf '%s\n' "$acc"
 }
+no_endpoint() { printf '28000 columnar: reading "%s" requires AWS_ENDPOINT_URL in the server environment\n' "$1"; }
 REMOTE_S3="s3://pgc-test/f1886/m.arrow"
 REMOTE_HTTP="http://127.0.0.1:9/f1886/m.arrow"
-REMOTE_OTHER="https://127.0.0.1:9/f1886/m.arrow gs://pgc-test/f1886/m.arrow az://pgc-test/f1886/m.arrow S3://pgc-test/f1886/m.arrow"
 psql_run "CREATE TABLE ia_rem (a int) USING pgcolumnar;"
 psql_run "CREATE TABLE ia_rem_heap (a int) USING heap;"
-other_refusals="" other_wants=""
-for u in $REMOTE_OTHER; do
-	other_refusals="$other_refusals${other_refusals:+ ; }$(remote_refusal "SELECT pgcolumnar.import_arrow('ia_rem', '$u')")"
-	other_wants="$other_wants${other_wants:+ ; }$(want_refusal "$u")"
-done
-check "import_arrow refuses an s3:// URL with 0A000, naming itself and the URL (#1886)" \
-	"$(remote_refusal "SELECT pgcolumnar.import_arrow('ia_rem', '$REMOTE_S3')")" "$(want_refusal "$REMOTE_S3")"
-check "import_arrow refuses an http:// URL with 0A000, naming itself and the URL (#1886)" \
-	"$(remote_refusal "SELECT pgcolumnar.import_arrow('ia_rem', '$REMOTE_HTTP')")" "$(want_refusal "$REMOTE_HTTP")"
-check "import_arrow refuses https://, gs://, az:// and S3:// URLs with 0A000 too (#1886)" \
-	"$other_refusals" "$other_wants"
-check "import_arrow refuses a remote URL before it looks at the target: a heap target gets 0A000 (#1886)" \
-	"$(remote_refusal "SELECT pgcolumnar.import_arrow('ia_rem_heap', '$REMOTE_S3')")" "$(want_refusal "$REMOTE_S3")"
+check "import_arrow takes an s3:// URL to the object-store module, which asks for AWS_ENDPOINT_URL (#2121)" \
+	"$(remote_error "SELECT pgcolumnar.import_arrow('ia_rem', '$REMOTE_S3')")" "$(no_endpoint "$REMOTE_S3")"
+check "import_arrow takes an http:// URL to the object-store module, whose allow-list refuses the endpoint (#2121)" \
+	"$(remote_error "SELECT pgcolumnar.import_arrow('ia_rem', '$REMOTE_HTTP')")" \
+	'42501 columnar: endpoint "127.0.0.1:9" is not in pgcolumnar.objstore_allowed_endpoints'
+check "import_arrow takes https://, gs:// and S3:// URLs to the module, which refuses az:// as unhandled (#2121)" \
+	"$(joined_errors "https://127.0.0.1:9/f1886/m.arrow" "gs://pgc-test/f1886/m.arrow" "az://pgc-test/f1886/m.arrow" "S3://pgc-test/f1886/m.arrow")" \
+	'42501 columnar: endpoint "127.0.0.1:9" is not in pgcolumnar.objstore_allowed_endpoints ; 28000 columnar: reading "gs://pgc-test/f1886/m.arrow" requires AWS_ACCESS_KEY_ID in the server environment ; 0A000 columnar: reading "az://pgc-test/f1886/m.arrow" is not supported ; 28000 columnar: reading "S3://pgc-test/f1886/m.arrow" requires AWS_ENDPOINT_URL in the server environment'
+check "import_arrow checks the target's kind before it reads a remote URL: a heap target gets 42809 (#2121)" \
+	"$(remote_error "SELECT pgcolumnar.import_arrow('ia_rem_heap', '$REMOTE_S3')")" \
+	'42809 relation "ia_rem_heap" is not a columnar table'
 
 # "$PGC_WORKDIR/s3:" is a directory, so "$PGC_WORKDIR/s3://ctl.arrows" is a local
 # file whose path holds "s3://" past its start.
@@ -1234,30 +1237,19 @@ psql_run "SELECT pgcolumnar.export_arrow('ia_ctl_src', '$PGC_WORKDIR/s3://ctl.ar
 check "control: import_arrow still reads a local path that holds s3:// past its start (#1886)" \
 	"$(q "SELECT pgcolumnar.import_arrow('ia_rem', '$PGC_WORKDIR/s3://ctl.arrows')")" 300
 
-# --- #1918: s3a:// and s3n:// are refused too ----------------------------------
-# s3a:// and s3n:// are the Hadoop names for S3, and the Iceberg reader accepts
-# them (#1825). PgColumnarPathIsRemote does not list them, so before #1918 they
-# went to open(2) and failed with 58P01. The refusal now covers them in any
-# case. The control: a LOCAL path with "s3a://" past its start is still read.
-echo "-- s3a:// and s3n:// refusal"
-joined_refusals() {	# URL... -> remote_refusal per URL, joined by " ; "
-	local u acc=""
-	for u in "$@"; do acc="$acc${acc:+ ; }$(remote_refusal "SELECT pgcolumnar.import_arrow('ia_rem', '$u')")"; done
-	printf '%s\n' "$acc"
-}
-joined_wants() {	# URL... -> want_refusal per URL, joined by " ; "
-	local u acc=""
-	for u in "$@"; do acc="$acc${acc:+ ; }$(want_refusal "$u")"; done
-	printf '%s\n' "$acc"
-}
-HADOOP="s3a://pgc-test/f1918/m.arrow s3n://pgc-test/f1918/m.arrow"
-HADOOP_CASE="S3A://pgc-test/f1918/m.arrow S3n://pgc-test/f1918/m.arrow"
-# shellcheck disable=SC2086
-check "import_arrow refuses s3a:// and s3n:// URLs with 0A000, naming itself and the URL (#1918)" \
-	"$(joined_refusals $HADOOP)" "$(joined_wants $HADOOP)"
-# shellcheck disable=SC2086
-check "import_arrow refuses S3A:// and S3n:// URLs too: the scheme match ignores case (#1918)" \
-	"$(joined_refusals $HADOOP_CASE)" "$(joined_wants $HADOOP_CASE)"
+# --- #2121: s3a:// and s3n:// are read as s3:// ------------------------------------
+# s3a:// and s3n:// are the Hadoop names for S3, and the Parquet and Iceberg readers
+# read them as s3:// (#1825, #1930). import_arrow refused them with 0A000 (#1918). It
+# now rewrites them too, in any case, so the module's refusal names the s3:// URL.
+# The control: a LOCAL path with "s3a://" past its start is still read.
+echo "-- s3a:// and s3n:// read as s3://"
+H="s3://pgc-test/f1918/m.arrow"
+check "import_arrow reads s3a:// and s3n:// URLs as s3:// (#2121)" \
+	"$(joined_errors "s3a://pgc-test/f1918/m.arrow" "s3n://pgc-test/f1918/m.arrow")" \
+	"$(no_endpoint "$H") ; $(no_endpoint "$H")"
+check "import_arrow reads S3A:// and S3n:// URLs as s3:// too: the scheme match ignores case (#2121)" \
+	"$(joined_errors "S3A://pgc-test/f1918/m.arrow" "S3n://pgc-test/f1918/m.arrow")" \
+	"$(no_endpoint "$H") ; $(no_endpoint "$H")"
 mkdir -p "$PGC_WORKDIR/s3a:"; chmod 777 "$PGC_WORKDIR/s3a:"
 if [ "$(id -u)" = "0" ]; then chown postgres "$PGC_WORKDIR/s3a:"; fi
 psql_run "SELECT pgcolumnar.export_arrow('ia_ctl_src', '$PGC_WORKDIR/s3a://ctl.arrows');" >/dev/null

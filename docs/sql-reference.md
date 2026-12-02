@@ -721,24 +721,38 @@ granted.
 ## Import and export
 
 These functions read and write Arrow IPC files and Parquet files. `export_arrow`
-writes the IPC stream format; `import_arrow` reads the stream format and the IPC
-file format. They read
+writes the IPC stream format, or the IPC file format on request; `import_arrow`
+and `read_arrow` read both. They read
 and write files on the server host, so a reader needs the `pg_read_server_files`
 role and a writer needs the `pg_write_server_files` role. Superusers hold both.
-The Parquet functions also read from and write to object storage. See
+The Parquet and Arrow functions also read from and write to object storage. See
 [Object storage](#object-storage).
 They run on little-endian hosts only. They support scalar column types, one-dimensional
 arrays, and composite types, with nulls at every level. The functions refuse multi-dimensional arrays
 and types that they do not support. See
 [Limitations and compatibility](limitations.md).
 
-### pgcolumnar.export_arrow(rel regclass, path text) returns bigint
+### pgcolumnar.export_arrow(rel regclass, path text, format text DEFAULT 'stream') returns bigint
 
-Writes the live rows of `rel` to an Arrow IPC stream file at `path`. Returns the
-number of rows written. The file has no `ARROW1` header or footer, so pyarrow
-reads it with `pyarrow.ipc.open_stream`, not `open_file`. `path` can be a local
+Writes the live rows of `rel` to an Arrow IPC file at `path`. Returns the
+number of rows written. `path` can be a local
 file or an `s3://`, `gs://`, `http://` or `https://` URL. See
-[Object storage](#object-storage). A record batch
+[Object storage](#object-storage).
+
+`format` chooses the IPC format, matched in any case (#2121):
+
+- `'stream'`, the default, writes the IPC stream format. The file has no
+  `ARROW1` header or footer, so pyarrow reads it with `pyarrow.ipc.open_stream`,
+  not `open_file`. The two-argument call writes the same bytes.
+- `'file'` writes the IPC file format, which is also Feather v2. It holds
+  `ARROW1` padded to 8 bytes, then the same stream with its end-of-stream marker.
+  A footer follows with the schema and the offset and lengths of each record
+  batch, then the footer's length and `ARROW1` again. `pyarrow.ipc.open_file` and
+  `pyarrow.feather.read_table` read it, and so do readers that need random
+  access to the record batches.
+
+Any other value is refused with `22023`, and a NULL one with `22004`, before
+anything is written. A record batch
 holds at most 16384 rows and at most `pgcolumnar.export_group_bytes` of buffered
 data, 256 MiB by default, unless one row alone is larger. See
 [Export size limits](limitations.md#export-size-limits).
@@ -1079,13 +1093,16 @@ Inserts the rows of an Arrow IPC file at `path` into the existing table
 `rel`. The column types of the table define the types that the function accepts. Returns the number of
 rows inserted.
 
-`path` is a local file. An object-storage URL is refused with `0A000`; see
-[Object storage](#object-storage). The function checks INSERT on `rel` first, so
-a caller without INSERT gets `42501` for a URL too.
+`path` can be a local file or an `s3://`, `gs://`, `http://` or `https://` URL
+(#2121); see [Object storage](#object-storage). An object is fetched whole
+before it is read, and one larger than 1 GB is refused with `54000` before it
+is fetched. The function checks INSERT on `rel` first, so a caller without
+INSERT gets `42501` for a URL too, and nothing is fetched.
 
-The file can be in the IPC stream format, which `export_arrow` writes, or in the
-IPC file format, which starts and ends with `ARROW1`. Feather v2 is the IPC file
-format. The function reads the stream inside an IPC file and ignores its footer.
+The file can be in the IPC stream format or in the IPC file format, which
+starts and ends with `ARROW1`; `export_arrow` writes both. Feather v2 is the
+IPC file format. The function reads the stream inside an IPC file and ignores
+its footer.
 A message or body length larger than the rest of the file is refused with
 `XX001` before any memory is allocated for it.
 
@@ -1154,6 +1171,31 @@ where the column, or an array's element type, is a scalar. A large list,
 fixed-size list, list view, union or run-end encoded column is refused for every
 column type. A file whose offsets run past
 its buffers is still refused with `XX001`.
+
+### pgcolumnar.read_arrow(path text) returns setof record
+
+Returns the rows of an Arrow IPC file at `path` without loading them into a
+table (#2121). The call needs a column definition list, as `read_parquet`'s
+does. The list binds to the file's fields by position, not by name: the
+first column reads the first field, whatever either is called. The list must
+have exactly as many columns as the file has fields; a different count is
+refused with `42804`. Each column's type follows the rules of `import_arrow`
+above for the matching field. A type that `import_arrow` does not read is
+refused with `0A000`. A field whose type the column cannot hold is refused
+with `42804`. A call without a column definition list is refused with `42601`.
+
+`path` can be a local file or an object-storage URL, as for `import_arrow`.
+The file can be in the stream or the file format, compressed or
+dictionary-encoded. The caller needs the `pg_read_server_files` role, as for
+`read_parquet`. The rows are collected before the first one is returned, in a
+tuplestore that spills to disk past `work_mem`. The function is `STRICT`.
+
+```sql
+SELECT pgcolumnar.export_arrow('events', '/tmp/events.arrow', 'file');
+SELECT count(*), max(amount)
+FROM pgcolumnar.read_arrow('/tmp/events.arrow')
+     AS t(id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz);
+```
 
 ### pgcolumnar.import_parquet(rel regclass, path text) returns bigint
 
@@ -2330,20 +2372,21 @@ SELECT sum(amount) FROM events WHERE region = 'eu';
 
 ## Object storage
 
-The Parquet read and export functions, `export_arrow` and the Iceberg reader
-accept an object-storage URL wherever they accept a local path. So do the
+The Parquet read and export functions, `export_arrow`, `import_arrow`,
+`read_arrow` and the Iceberg reader accept an object-storage URL wherever they
+accept a local path. So do the
 `pgcolumnar_parquet` and `pgcolumnar_iceberg` foreign-data wrappers. The third
-wrapper, `pgcolumnar_iceberg_catalog`, takes no path. `import_arrow`,
+wrapper, `pgcolumnar_iceberg_catalog`, takes no path.
 `file_split_offsets`, `parallel_copy`, `read_avro_manifest` and
 `read_manifest_list` read local files only. Each of them refuses a URL in any of
 the schemes below with SQLSTATE 0A000 before it reads anything, for example
-`columnar: import_arrow does not read "s3://bucket/m.arrow"`. These URL schemes
+`columnar: parallel_copy does not read "s3://bucket/data.txt"`. These URL schemes
 are recognized:
 
 | Scheme | Meaning |
 | --- | --- |
 | `s3://bucket/key` | An S3 or S3-compatible object. The request is signed with AWS Signature Version 4. |
-| `s3a://bucket/key`, `s3n://bucket/key` | The Hadoop names for S3, matched in any case. The readers read them as `s3://bucket/key`: the Parquet functions, the `pgcolumnar_parquet` wrapper and the Iceberg reader. The exports refuse them with SQLSTATE 0A000, for example `columnar: export_parquet does not write "s3a://bucket/t.parquet"`, with a hint that names the `s3://` URL. The local-only functions above refuse them too. |
+| `s3a://bucket/key`, `s3n://bucket/key` | The Hadoop names for S3, matched in any case. The readers read them as `s3://bucket/key`: the Parquet functions, `import_arrow`, `read_arrow`, the `pgcolumnar_parquet` wrapper and the Iceberg reader. The exports refuse them with SQLSTATE 0A000, for example `columnar: export_parquet does not write "s3a://bucket/t.parquet"`, with a hint that names the `s3://` URL. The local-only functions above refuse them too. |
 | `gs://bucket/key` | A Google Cloud Storage object, read and written through the interoperable XML API. It signs with the same Signature Version 4 as `s3://`, so a GCS HMAC key is given as `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`. The endpoint defaults to `https://storage.googleapis.com` and the region to `auto`; set `AWS_ENDPOINT_URL` to override. |
 | `http://host[:port]/path` | A plain-HTTP object. The request carries no credential, but the data crosses the network in clear, so use it on a trusted network only. |
 | `https://host[:port]/path` | An HTTPS object. Available when the object-store module was built with OpenSSL. The server certificate is verified. |

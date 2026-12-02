@@ -51,10 +51,13 @@ SUITES=(
 	analyze_stats
 	approx_aggregates
 	arrow_export
+	arrow_file_format
 	arrow_import
 	arrow_import_codec
 	arrow_nested
 	arrow_nested_import
+	arrow_read
+	arrow_remote
 	audit
 	autovacuum
 	autovacuum_expire

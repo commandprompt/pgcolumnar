@@ -2535,3 +2535,31 @@ COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
 -- READ reads it to tell a moved row from one another transaction changed. Groups
 -- that exist at upgrade stay NULL, as every group a normal write makes.
 ALTER TABLE pgcolumnar.row_group ADD COLUMN IF NOT EXISTS source_xmin xid8;
+
+-- #2121: export_arrow takes a format, 'stream' (the default) or 'file', the
+-- Arrow IPC file format. A new argument, so the old signature is dropped
+-- rather than replaced; the two-argument call resolves to the default. import_arrow
+-- reads an object-store URL, and read_arrow reads an Arrow file in place. The
+-- definitions and comments match pgcolumnar--1.0-alpha5.sql, so a fresh install
+-- and an upgraded one converge.
+DROP FUNCTION IF EXISTS pgcolumnar.export_arrow(regclass, text);
+
+CREATE FUNCTION pgcolumnar.export_arrow(rel regclass, path text,
+										format text DEFAULT 'stream')
+	RETURNS bigint
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_export_arrow';
+
+COMMENT ON FUNCTION pgcolumnar.export_arrow(regclass, text, text)
+	IS 'export a columnar table to an Arrow IPC stream file, or with format ''file'' to an Arrow IPC file (Feather v2); returns rows written (#2121)';
+
+COMMENT ON FUNCTION pgcolumnar.import_arrow(regclass, text)
+	IS 'insert rows from an Arrow IPC stream or file, a local path or an object-store URL, into a columnar table; returns rows inserted (#2121)';
+
+CREATE FUNCTION pgcolumnar.read_arrow(path text)
+	RETURNS SETOF record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_read_arrow';
+
+COMMENT ON FUNCTION pgcolumnar.read_arrow(text)
+	IS 'read an Arrow IPC stream or file, a local path or an object-store URL, in place as a set of rows; requires a column definition list bound to the file''s columns by position, e.g. SELECT * FROM pgcolumnar.read_arrow(path) AS t(id int, name text) (#2121)';

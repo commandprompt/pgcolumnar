@@ -21,6 +21,7 @@ matrix. Gap specifications are in [gaps/](gaps/).
 | Corrupt-input decode/reader hardening | SECURITY_AUDIT.md |
 | Arrow/Parquet export type coverage (date/time/timestamp/uuid/numeric/json) | gaps/27-IMPL-export-type-coverage.md |
 | Arrow IPC import (`pgcolumnar.import_arrow`) | gap 27 |
+| Arrow IPC file format export, Arrow read in place (`pgcolumnar.read_arrow`), Arrow import from object storage | #2121 |
 | PG18/19 coverage: generated columns, temporal constraints. REPACK investigated, and the conclusion was wrong: it did not work (#399); it works since #2103 | POSTGRESQL_VERSION_ADOPTION.md |
 | Full index-only scan (visibility-map fork, lazy vacuum, default on) | gap 28 |
 | Multiple projections (C-Store): catalog, write fan-out, planner scan, vacuum, back-fill | gap 26 piece 2 |

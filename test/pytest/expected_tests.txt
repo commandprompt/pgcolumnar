@@ -3087,4 +3087,13 @@ guard_tests 931
 # crash count; and 2 in test_arrow_import.py, whose two refusal arms now assert the values import, each in a test of
 # its own so one red cannot hide the other. By collection over the cluster files (the complement of NO_CLUSTER, as
 # ci.yml derives it).
-cluster_tests 7765
+# cluster_tests 7765 -> 7844 for #2121: 72 tests in three new files, one per check, 20 in test_arrow_file_format.py
+# (the IPC file format export: magic, footer schema and Blocks against the messages, pyarrow open_file and feather
+# with the stream's md5, the two-argument call unchanged, format refusals), 28 in test_arrow_read.py (read_arrow on
+# stream, file, compressed and dictionary files, binding by position with an exact count, the pg_read_server_files
+# gate, a file past work_mem) and 24 in test_arrow_remote.py (import_arrow and read_arrow over the SigV4 fixture
+# store: s3, s3a, s3n, gs, one HEAD and one GET, 404, 403, the allow-list, the 1 GB bound, the module absent); 4 more
+# in test_arrow_import.py, whose remote-URL test is split into one test per check (four that each URL reaches the
+# object-store module, and the local-path control); and 3 in test_server_file_privilege.py for read_arrow's gate and
+# coverage rows. By collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7844

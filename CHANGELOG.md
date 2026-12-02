@@ -18,6 +18,35 @@ true until the next version shipped.
 
 ### Added
 
+- `export_arrow` writes the Arrow IPC file format, `read_arrow` reads an Arrow
+  file in place, and `import_arrow` and `read_arrow` read from object storage
+  (#2121). The export wrote the stream format only, which
+  `pyarrow.ipc.open_file`, Feather readers and any reader that wants random
+  access to the record batches refuse. `export_arrow` takes a third argument,
+  `format text DEFAULT 'stream'`: `'file'` writes `ARROW1` and its padding, the
+  same stream with its end-of-stream marker, a footer with the schema and one
+  Block per record batch, the footer's length and `ARROW1`. Any other value is
+  refused with 22023 and NULL with 22004, before anything is written; the
+  two-argument call writes the same bytes as before. `read_arrow(path text)`
+  returns `setof record` through a column definition list bound by position,
+  with exactly as many columns as the file has fields (42804 otherwise), the
+  type rules of `import_arrow`, and `read_parquet`'s `pg_read_server_files`
+  gate. It reads the stream and file formats, compressed and dictionary-encoded,
+  into a tuplestore that spills past `work_mem`. `import_arrow` refused every
+  URL with 0A000 (#1886, #1918); both functions now read `s3://`, `gs://` and
+  `http(s)://` URLs, and `s3a://` and `s3n://` as `s3://`, through the
+  object-store module with the endpoint, credential and allow-list rules of the
+  Parquet readers. A missing module is 0A000 with `read_parquet`'s message. An
+  object is fetched whole with one HEAD and one GET, and one larger than 1 GB is
+  refused with 54000 before the GET. The upgrade script from `1.0-alpha4`
+  replaces `export_arrow` and adds `read_arrow`. docs/sql-reference.md,
+  docs/how-to.md, docs/limitations.md, docs/roadmap.md, design/ROADMAP.md.
+  `test/arrow_file_format.sh`, `test/arrow_read.sh` and `test/arrow_remote.sh`
+  with their twins, the remote reads against the SigV4 fixture store, whose
+  `/hugelen/` path now answers HEAD with 2^30 bytes; `arrow_import`'s six
+  remote-URL refusal arms now assert that each URL reaches the module, and
+  `server_file_privilege` covers `read_arrow`.
+
 - `import_arrow` reads Arrow files whose record-batch bodies are compressed with
   `LZ4_FRAME` or `ZSTD`, and dictionary-encoded columns (#2117). Both were refused
   with 0A000, so the default output of `pyarrow.feather.write_feather`
