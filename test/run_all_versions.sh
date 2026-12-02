@@ -329,6 +329,7 @@ SUITES=(
 	scan_self_visibility
 	serializable
 	server_file_privilege
+	set_tablespace
 	settings_reference
 	smoke
 	sort_status

@@ -1182,8 +1182,6 @@ therefore still be cheaper as a scan.
   block-range index builds are not supported. A refused `CREATE INDEX
   CONCURRENTLY` leaves its index behind, marked invalid, as PostgreSQL does for any
   concurrent build that fails. Drop that index before you build it again.
-- `ALTER TABLE ... SET TABLESPACE` is not supported on a columnar table. It is
-  refused, and the table stays where it was.
 
 ## Constraints on the import path
 

@@ -611,10 +611,6 @@ def test_the_documented_refusals_change_nothing(pgc_conn, expect):
     """Each is refused where it is chosen, as limitations.md says, and nothing is left
     changed by the attempt (#1341 items 44, 51, 77). A failed concurrent build leaves
     its index behind, marked invalid, as core does for any such failure."""
-    import os
-    import shutil
-    import tempfile
-
     def state(sql):
         try:
             with pgc_conn.cursor() as cur:
@@ -629,22 +625,7 @@ def test_the_documented_refusals_change_nothing(pgc_conn, expect):
         cur.execute("INSERT INTO rf SELECT g FROM generate_series(1, 5000) g")
     # Unlogged tables were refused here too, until #2105; test_unlogged.py has them.
 
-    # A tablespace directory the server's own user owns, outside any root-only parent.
-    ts = tempfile.mkdtemp(prefix="pgc-rf-ts-", dir="/tmp")
-    os.chmod(ts, 0o700)
-    if os.geteuid() == 0:
-        shutil.chown(ts, user="postgres")
-    try:
-        with pgc_conn.cursor() as cur:
-            cur.execute(f"CREATE TABLESPACE rf_ts_py LOCATION '{ts}'")
-        expect.text(f"{state('ALTER TABLE rf SET TABLESPACE rf_ts_py')}|"
-                    f"{_one(pgc_conn, 'SELECT reltablespace FROM pg_class WHERE relname = ' + repr('rf'))}|"
-                    f"{_one(pgc_conn, count)}",
-                    "0A000|0|5000|12502500", "ALTER TABLE ... SET TABLESPACE is refused (0A000), and the table stays where it was with its rows")
-    finally:
-        with pgc_conn.cursor() as cur:
-            cur.execute("DROP TABLESPACE IF EXISTS rf_ts_py")
-        shutil.rmtree(ts, ignore_errors=True)
+    # ALTER TABLE ... SET TABLESPACE moves a columnar table since #2102: test_set_tablespace.py.
 
     expect.text(f"{state('CREATE INDEX CONCURRENTLY rf_cic ON rf (a)')}|"
                 f"{_one(pgc_conn, 'SELECT indisvalid FROM pg_index WHERE indexrelid = ' + repr('rf_cic') + '::regclass')}",
