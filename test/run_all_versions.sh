@@ -266,21 +266,27 @@ SUITES=(
 	parallel
 	parallel_am_scan
 	parallel_copy
+	parallel_copy_csv
 	parallel_copy_dedup
 	parallel_degree
 	parallel_export_parquet
 	parallel_flush_optin
 	parallel_scan_cost
 	parallel_vector_agg
+	parquet_bind_by_name
 	parquet_count_bounds
+	parquet_encodings
 	parquet_export
+	parquet_export_codecs
 	parquet_export_stats
+	parquet_float16
 	parquet_import
 	parquet_level_width
 	parquet_nested
 	parquet_nested_import
 	parquet_skip_cross_type
 	parquet_skip_index
+	parquet_text_types
 	parquet_timestamp_zone
 	partition_lifecycle
 	partition_rows
@@ -305,6 +311,7 @@ SUITES=(
 	projection_scan_io
 	projection_update
 	projections
+	publication_guard
 	pushdown_report
 	qual_order_selectivity
 	range_pruning
