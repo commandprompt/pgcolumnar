@@ -232,7 +232,10 @@ CREATE TABLE pgcolumnar.row_group (
 	row_count bigint NOT NULL,
 	byte_length bigint NOT NULL,
 	first_row_number bigint NOT NULL, -- row number of the group's first row
-	sort_key smallint[] NOT NULL DEFAULT '{}'  -- attnums the group is sorted on
+	sort_key smallint[] NOT NULL DEFAULT '{}',  -- attnums the group is sorted on
+	-- #2166: set on a group an online rewrite (compact_rewrite, recluster) wrote:
+	-- the newest xmin among the rows it copied there. NULL for any other group.
+	source_xmin xid8
 );
 CREATE UNIQUE INDEX row_group_pkey
 	ON pgcolumnar.row_group USING btree (storage_id, group_number);

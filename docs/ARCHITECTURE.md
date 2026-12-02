@@ -180,8 +180,11 @@ groups, decodes each projected column's per-vector encoded chunk into a per-grou
 context, applies the row group's row mask so deleted rows are skipped, and
 reconstructs rows. It has two entry shapes: the scalar sequential scan
 (`ColumnarReadNextRow`, one tuple at a time) and a fetch-by-row-number path
-(`ColumnarReadRowByNumber`, used by index and bitmap scans and by UPDATE to
-refill unchanged columns and by unique enforcement). Both honor column
+(`ColumnarReadRowByNumber`, used by index scans and by UPDATE to
+refill unchanged columns and by unique enforcement). A bitmap heap scan (#2108)
+settles the visibility of a whole bitmap block at once with `ColumnarRowsLive`,
+which reads each row group's delete marks once, and decodes its live rows through
+the same fetch path with `ColumnarDecodeLiveRowCols`. Both honor column
 projection, zone-map row-group and per-vector skipping, the per-chunk bloom
 filter for equality predicates, and the row mask, and both yield a column's
 missing value (from `getmissingattr`) for a row group written before an

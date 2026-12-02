@@ -345,7 +345,9 @@ check "vi count after vacuum" "$(q "SELECT count(*) FROM vi;")" "15099"
 # custom scan, so with it alone the point lookup planned as a PgColumnarScan and never
 # read vi_a_idx: with the reindex after the rewrite dropped, "vi index point" stayed
 # green. The custom scan is taken out of the running too, and the plan is asserted.
-VI_IDX="SET enable_seqscan=off; SET pgcolumnar.enable_custom_scan=off;"
+# So are bitmap scans (#2108): with no ANALYZE after the rewrite the estimate
+# favours a Bitmap Heap Scan, and this arm is about the plain index scan.
+VI_IDX="SET enable_seqscan=off; SET enable_bitmapscan=off; SET pgcolumnar.enable_custom_scan=off;"
 vi_plan="$(run_pg "$PSQL -c \"$VI_IDX EXPLAIN (COSTS OFF) SELECT b FROM vi WHERE a = 12345;\"")"
 check "the vi point lookup really uses the index" \
 	"$(grep -q 'Index Scan using vi_a_idx' <<<"$vi_plan" && echo yes || echo "no: $(tr '\n' ' ' <<<"$vi_plan")")" "yes"

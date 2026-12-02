@@ -63,7 +63,9 @@ q1() {
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
 		-c "$1" 2>&1 | tail -1
 }
-SETS="SET enable_seqscan=off; SET max_parallel_workers_per_gather=0; SET random_page_cost=1.1;"
+# No bitmap scans (#2108): the property is the per-row index fetch's penalty, and
+# a Bitmap Heap Scan both carries the words "Index Scan" and is priced apart.
+SETS="SET enable_seqscan=off; SET enable_bitmapscan=off; SET max_parallel_workers_per_gather=0; SET random_page_cost=1.1;"
 plan_of() {
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
 		-c "$SETS $1" 2>&1

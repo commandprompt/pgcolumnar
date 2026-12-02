@@ -16,9 +16,10 @@ index scan is reached, and compare with a heap copy by md5. The deterministic me
 of the speed-up is the DEBUG2 line each deferred decode logs, "decodes N of M
 columns", collected here from the connection's notices.
 
-Not reachable on a columnar table: a bitmap heap scan, an EvalPlanQual recheck (row
-locks are refused, pinned by a premise; a concurrent writer gets 40001) and a BEFORE
-UPDATE row trigger (it locks the row).
+Not here: a bitmap heap scan, which since #2108 fetches through the same deferred slot
+and is narrowed the same way (test_bitmap_scan.py covers it). Not reachable on a
+columnar table: an EvalPlanQual recheck (row locks are refused, pinned by a premise; a
+concurrent writer gets 40001) and a BEFORE UPDATE row trigger (it locks the row).
 
 ON A PRIVATE DATABASE, built once by a module fixture in the shell's order. Each query
 runs on a connection of its own with the plan settings in its startup options.
