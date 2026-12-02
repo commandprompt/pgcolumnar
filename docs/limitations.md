@@ -1682,6 +1682,25 @@ need the same libraries as the native codecs. A page whose codec the build did
 not include fails with an explicit decode error. LZO, BROTLI, and the deprecated
 Hadoop-framed LZ4 (codec 5, as distinct from LZ4_RAW) are not read.
 
+The reader decodes these value encodings, in DATA_PAGE (v1) and DATA_PAGE_V2
+pages (#2125):
+
+- PLAIN, and PLAIN_DICTIONARY or RLE_DICTIONARY with a dictionary page.
+- RLE, for BOOLEAN columns.
+- DELTA_BINARY_PACKED, for INT32 and INT64 columns.
+- DELTA_LENGTH_BYTE_ARRAY, for BYTE_ARRAY columns.
+- DELTA_BYTE_ARRAY, for BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY columns.
+- BYTE_STREAM_SPLIT, for FLOAT, DOUBLE, INT32, INT64 and FIXED_LEN_BYTE_ARRAY
+  columns.
+
+DuckDB writes the DELTA encodings and BYTE_STREAM_SPLIT when you set
+`parquet_version 'v2'`. pyarrow writes them when you ask for them. A page in an
+encoding that is not listed, such as the deprecated BIT_PACKED, is refused with
+SQLSTATE 0A000. The message names the encoding, and the detail names the column
+and the row group. The reader refuses a page whose encoded values are malformed as
+corrupt, with SQLSTATE XX001. It refuses a page whose encoding does not apply to
+the column's physical type in the same way. The detail gives the reason.
+
 ## Reading external Parquet
 
 The read-in-place surface (`read_parquet`, `parquet_schema`, and the

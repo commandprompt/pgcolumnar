@@ -7,7 +7,9 @@
  * parses the Thrift compact-protocol file metadata, decompresses Snappy (and
  * handles uncompressed) data pages, and decodes PLAIN and dictionary
  * (RLE_DICTIONARY / PLAIN_DICTIONARY) encodings from both DATA_PAGE (v1) and
- * DATA_PAGE_V2 pages -- the combination pyarrow writes by default. Rows are
+ * DATA_PAGE_V2 pages -- the combination pyarrow writes by default -- and the
+ * DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY and
+ * BYTE_STREAM_SPLIT encodings, which DuckDB writes for parquet_version 'v2'. Rows are
  * inserted into an existing target table (its tuple descriptor defines the
  * expected columns and types), mirroring pgcolumnar.import_arrow.
  *
@@ -129,9 +131,15 @@ PG_FUNCTION_INFO_V1(pgcolumnar_path_glob_matches);
 
 /* Encodings (parquet.thrift Encoding) */
 #define PQE_PLAIN		0
+#define PQE_GROUP_VAR_INT 1		/* deprecated, never written: not decoded */
 #define PQE_PLAIN_DICTIONARY 2
 #define PQE_RLE			3
+#define PQE_BIT_PACKED	4		/* deprecated, levels only: not decoded for values */
+#define PQE_DELTA_BINARY_PACKED 5
+#define PQE_DELTA_LENGTH_BYTE_ARRAY 6
+#define PQE_DELTA_BYTE_ARRAY 7
 #define PQE_RLE_DICTIONARY 8
+#define PQE_BYTE_STREAM_SPLIT 9
 
 
 /* -------------------------------------------------------------------------
@@ -2148,6 +2156,469 @@ decode_plain_bools(const uint8 *buf, size_t buflen, int n, Datum *out)
 	return true;
 }
 
+/* -------------------------------------------------------------------------
+ * The DELTA and BYTE_STREAM_SPLIT value encodings (#2125).
+ *
+ * Each decoder re-encodes a page's present values as PLAIN, into a buffer the
+ * PLAIN path then reads with plain_value_to_datum. So every type conversion, range
+ * check and typmod rule stays in one place, and a new encoding adds only the
+ * byte layout. The cost is one copy of a page's values, which is freed with the
+ * page.
+ *
+ * Every count, length, width and offset below comes from the file. Each is
+ * bounded against the bytes actually present before it is used, in 64-bit
+ * arithmetic, so a malformed page is refused (the caller raises XX001 with the
+ * reason in *why) and never read past.
+ * ------------------------------------------------------------------------- */
+
+/* The largest DELTA_BINARY_PACKED block accepted: writers use 128 to 2048. */
+#define PQ_DELTA_MAX_BLOCK		((uint64) 1 << 31)
+
+static const char *
+pq_encoding_name(int enc)
+{
+	switch (enc)
+	{
+		case PQE_PLAIN:
+			return "PLAIN";
+		case PQE_GROUP_VAR_INT:
+			return "GROUP_VAR_INT";
+		case PQE_PLAIN_DICTIONARY:
+			return "PLAIN_DICTIONARY";
+		case PQE_RLE:
+			return "RLE";
+		case PQE_BIT_PACKED:
+			return "BIT_PACKED";
+		case PQE_DELTA_BINARY_PACKED:
+			return "DELTA_BINARY_PACKED";
+		case PQE_DELTA_LENGTH_BYTE_ARRAY:
+			return "DELTA_LENGTH_BYTE_ARRAY";
+		case PQE_DELTA_BYTE_ARRAY:
+			return "DELTA_BYTE_ARRAY";
+		case PQE_RLE_DICTIONARY:
+			return "RLE_DICTIONARY";
+		case PQE_BYTE_STREAM_SPLIT:
+			return "BYTE_STREAM_SPLIT";
+	}
+	return NULL;
+}
+
+static const char *
+pq_phys_name(int phys)
+{
+	switch (phys)
+	{
+		case PQ_BOOLEAN:
+			return "BOOLEAN";
+		case PQ_INT32:
+			return "INT32";
+		case PQ_INT64:
+			return "INT64";
+		case PQ_INT96:
+			return "INT96";
+		case PQ_FLOAT:
+			return "FLOAT";
+		case PQ_DOUBLE:
+			return "DOUBLE";
+		case PQ_BYTE_ARRAY:
+			return "BYTE_ARRAY";
+		case PQ_FIXED_LEN_BYTE_ARRAY:
+			return "FIXED_LEN_BYTE_ARRAY";
+	}
+	return "unknown";
+}
+
+/* An unsigned LEB128 varint of at most 64 bits at buf[*pos]; false past len or 64 bits. */
+static bool
+pq_uleb128(const uint8 *buf, size_t len, size_t *pos, uint64 *out)
+{
+	uint64		v = 0;
+	int			shift = 0;
+
+	while (*pos < len)
+	{
+		uint8		b = buf[(*pos)++];
+
+		/* the tenth byte may carry only bit 63 */
+		if (shift == 63 && (b & 0x7e) != 0)
+			return false;
+		v |= (uint64) (b & 0x7f) << shift;
+		if ((b & 0x80) == 0)
+		{
+			*out = v;
+			return true;
+		}
+		shift += 7;
+		if (shift > 63)
+			return false;
+	}
+	return false;
+}
+
+static inline uint64
+pq_unzigzag(uint64 v)
+{
+	return (v >> 1) ^ (~(v & 1) + 1);
+}
+
+/*
+ * bw bits (0..64), least significant first, starting bitoff bits into p. The
+ * caller has proven that every byte up to (bitoff + bw - 1) / 8 is in bounds.
+ */
+static inline uint64
+pq_unpack_bits(const uint8 *p, uint64 bitoff, int bw)
+{
+	const uint8 *b = p + (bitoff >> 3);
+	int			sh = (int) (bitoff & 7);
+	int			got = 0;
+	uint64		v = 0;
+
+	while (got < bw)
+	{
+		v |= ((uint64) (*b++ >> sh)) << got;
+		got += 8 - sh;
+		sh = 0;
+	}
+	if (bw < 64)
+		v &= (((uint64) 1) << bw) - 1;
+	return v;
+}
+
+/*
+ * DELTA_BINARY_PACKED: decode the whole stream at buf[0..len) into a palloc'd
+ * array of int64, `width` 32 or 64 bits wide (a 32-bit value is sign-extended).
+ * The header's value count must be at most maxcount. *consumed is the stream's
+ * length, which DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY need to find what
+ * follows it.
+ *
+ *   header:  <block size> <miniblocks per block> <total values> <first value, zigzag>
+ *   block:   <min delta, zigzag> <one bit-width byte per miniblock> <miniblocks>
+ *
+ * Each miniblock holds block/miniblocks values, bit-packed at its width and
+ * padded to a whole miniblock. A value is the previous one plus the min delta
+ * plus the packed number, in two's complement at the type's width, so a delta
+ * that overflows the type wraps as the writer wrapped it. The last block stops
+ * after its last value: the bit-width bytes of its unused miniblocks are present,
+ * their miniblocks are not.
+ */
+static bool
+pq_delta_bp_decode(const uint8 *buf, size_t len, int width, int64 maxcount,
+				   int64 **valsOut, int64 *countOut, size_t *consumed,
+				   const char **why)
+{
+	size_t		pos = 0;
+	uint64		block,
+				nmini,
+				total,
+				first;
+	uint64		vpm;
+	uint64		remaining;
+	uint64		last;
+	int64	   *vals;
+	int64		n = 0;
+
+	if (!pq_uleb128(buf, len, &pos, &block) ||
+		!pq_uleb128(buf, len, &pos, &nmini) ||
+		!pq_uleb128(buf, len, &pos, &total) ||
+		!pq_uleb128(buf, len, &pos, &first))
+	{
+		*why = "The DELTA_BINARY_PACKED header ends before its four varints do.";
+		return false;
+	}
+	if (block == 0 || block % 128 != 0 || block > PQ_DELTA_MAX_BLOCK)
+	{
+		*why = "The DELTA_BINARY_PACKED block size is not a positive multiple of 128.";
+		return false;
+	}
+	if (nmini == 0 || nmini > block || block % nmini != 0 ||
+		(block / nmini) % 32 != 0)
+	{
+		*why = "The DELTA_BINARY_PACKED miniblock count does not divide the block into multiples of 32 values.";
+		return false;
+	}
+	vpm = block / nmini;
+	if (total > (uint64) maxcount)
+	{
+		*why = "The DELTA_BINARY_PACKED header declares more values than the page holds.";
+		return false;
+	}
+
+	vals = palloc(sizeof(int64) * Max(total, 1));
+	last = pq_unzigzag(first);
+	if (total > 0)
+		vals[n++] = (width == 32) ? (int64) (int32) (uint32) last : (int64) last;
+	remaining = total > 0 ? total - 1 : 0;
+
+	while (remaining > 0)
+	{
+		uint64		mindelta;
+		const uint8 *widths;
+		uint64		m;
+
+		if (!pq_uleb128(buf, len, &pos, &mindelta))
+		{
+			*why = "A DELTA_BINARY_PACKED block ends before its minimum delta.";
+			return false;
+		}
+		mindelta = pq_unzigzag(mindelta);
+		if (nmini > len - pos)
+		{
+			*why = "A DELTA_BINARY_PACKED block's miniblock bit widths run past the page.";
+			return false;
+		}
+		widths = buf + pos;
+		pos += nmini;
+
+		for (m = 0; m < nmini && remaining > 0; m++)
+		{
+			int			bw = widths[m];
+			uint64		bytes;
+			uint64		take;
+			uint64		j;
+
+			if (bw > width)
+			{
+				*why = "A DELTA_BINARY_PACKED miniblock is wider than its type.";
+				return false;
+			}
+			bytes = vpm * (uint64) bw / 8;	/* vpm is a multiple of 32: exact */
+			if (bytes > len - pos)
+			{
+				*why = "A DELTA_BINARY_PACKED miniblock runs past the page.";
+				return false;
+			}
+			take = Min(vpm, remaining);
+			for (j = 0; j < take; j++)
+			{
+				last = last + mindelta + pq_unpack_bits(buf + pos, j * (uint64) bw, bw);
+				vals[n++] = (width == 32) ? (int64) (int32) (uint32) last : (int64) last;
+			}
+			pos += bytes;
+			remaining -= take;
+		}
+		CHECK_FOR_INTERRUPTS();
+	}
+
+	*valsOut = vals;
+	*countOut = n;
+	*consumed = pos;
+	return true;
+}
+
+/*
+ * Re-encode `nnn` present values of a page in `enc` as PLAIN into out. npage is
+ * the page's entry count, NULLs included, which bounds every count the encoded
+ * stream declares. False, with *why set, when the values are malformed or the
+ * encoding does not apply to the column's physical type.
+ */
+static bool
+pq_values_to_plain(int enc, const PqColPlan *plan, const uint8 *buf, size_t len,
+				   int nnn, int npage, StringInfo out, const char **why)
+{
+	int			phys = plan->expect_phys;
+	int64		i;
+
+	if (enc == PQE_DELTA_BINARY_PACKED)
+	{
+		int64	   *v;
+		int64		n;
+		size_t		used;
+
+		if (phys != PQ_INT32 && phys != PQ_INT64)
+		{
+			*why = "DELTA_BINARY_PACKED applies only to INT32 and INT64 columns.";
+			return false;
+		}
+		if (!pq_delta_bp_decode(buf, len, phys == PQ_INT32 ? 32 : 64, npage,
+								&v, &n, &used, why))
+			return false;
+		if (n < nnn)
+		{
+			*why = "The DELTA_BINARY_PACKED stream holds fewer values than the page has present.";
+			return false;
+		}
+		for (i = 0; i < nnn; i++)
+		{
+			if (phys == PQ_INT32)
+			{
+				int32		x = (int32) v[i];
+
+				appendBinaryStringInfo(out, (const char *) &x, 4);
+			}
+			else
+				appendBinaryStringInfo(out, (const char *) &v[i], 8);
+		}
+		return true;
+	}
+
+	if (enc == PQE_DELTA_LENGTH_BYTE_ARRAY)
+	{
+		int64	   *lens;
+		int64		n;
+		size_t		used;
+		size_t		dpos;
+
+		if (phys != PQ_BYTE_ARRAY)
+		{
+			*why = "DELTA_LENGTH_BYTE_ARRAY applies only to BYTE_ARRAY columns.";
+			return false;
+		}
+		if (!pq_delta_bp_decode(buf, len, 32, npage, &lens, &n, &used, why))
+			return false;
+		if (n < nnn)
+		{
+			*why = "The DELTA_LENGTH_BYTE_ARRAY lengths are fewer than the page's present values.";
+			return false;
+		}
+		dpos = used;
+		for (i = 0; i < nnn; i++)
+		{
+			uint32		l;
+
+			if (lens[i] < 0 || (uint64) lens[i] > len - dpos)
+			{
+				*why = "A DELTA_LENGTH_BYTE_ARRAY length runs past the page.";
+				return false;
+			}
+			l = (uint32) lens[i];
+			appendBinaryStringInfo(out, (const char *) &l, 4);
+			appendBinaryStringInfo(out, (const char *) buf + dpos, l);
+			dpos += l;
+		}
+		return true;
+	}
+
+	if (enc == PQE_DELTA_BYTE_ARRAY)
+	{
+		int64	   *pre;
+		int64	   *suf;
+		int64		npre,
+					nsuf;
+		size_t		used1,
+					used2;
+		size_t		dpos;
+		int			prevoff = 0;	/* the previous value's bytes in out */
+		int			prevlen = 0;
+
+		if (phys != PQ_BYTE_ARRAY && phys != PQ_FIXED_LEN_BYTE_ARRAY)
+		{
+			*why = "DELTA_BYTE_ARRAY applies only to BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY columns.";
+			return false;
+		}
+		if (!pq_delta_bp_decode(buf, len, 32, npage, &pre, &npre, &used1, why))
+			return false;
+		if (!pq_delta_bp_decode(buf + used1, len - used1, 32, npage,
+								&suf, &nsuf, &used2, why))
+			return false;
+		if (npre < nnn || nsuf < nnn)
+		{
+			*why = "The DELTA_BYTE_ARRAY prefix or suffix lengths are fewer than the page's present values.";
+			return false;
+		}
+		dpos = used1 + used2;
+		for (i = 0; i < nnn; i++)
+		{
+			int64		vlen;
+
+			if (pre[i] < 0 || pre[i] > prevlen)
+			{
+				*why = "A DELTA_BYTE_ARRAY prefix is longer than the value before it.";
+				return false;
+			}
+			if (suf[i] < 0 || (uint64) suf[i] > len - dpos)
+			{
+				*why = "A DELTA_BYTE_ARRAY suffix runs past the page.";
+				return false;
+			}
+			vlen = pre[i] + suf[i];
+			if (phys == PQ_FIXED_LEN_BYTE_ARRAY && vlen != plan->type_length)
+			{
+				*why = "A DELTA_BYTE_ARRAY value is not the column's FIXED_LEN_BYTE_ARRAY width.";
+				return false;
+			}
+			if (vlen > (int64) (MaxAllocSize / 2))
+			{
+				*why = "A DELTA_BYTE_ARRAY value is too long.";
+				return false;
+			}
+
+			/*
+			 * Enlarge first: the prefix is copied out of this same buffer, which
+			 * enlargeStringInfo may move. It raises its own error past
+			 * MaxAllocSize, so a page whose prefixes multiply its size is refused
+			 * rather than allowed to grow without bound.
+			 */
+			enlargeStringInfo(out, (int) vlen + 4);
+			if (phys == PQ_BYTE_ARRAY)
+			{
+				uint32		l = (uint32) vlen;
+
+				memcpy(out->data + out->len, &l, 4);
+				out->len += 4;
+			}
+			memcpy(out->data + out->len, out->data + prevoff, pre[i]);
+			memcpy(out->data + out->len + pre[i], buf + dpos, suf[i]);
+			prevoff = out->len;
+			prevlen = (int) vlen;
+			out->len += (int) vlen;
+			out->data[out->len] = '\0';
+			dpos += suf[i];
+		}
+		return true;
+	}
+
+	if (enc == PQE_BYTE_STREAM_SPLIT)
+	{
+		size_t		k;
+		size_t		stride;
+		size_t		j;
+
+		/*
+		 * K streams of `stride` bytes each: byte j of value i is at
+		 * buf[j * stride + i]. stride is the number of values ENCODED, which is
+		 * the page's present values; it comes from the length, so the length
+		 * must divide into K whole streams.
+		 */
+		switch (phys)
+		{
+			case PQ_FLOAT:
+			case PQ_INT32:
+				k = 4;
+				break;
+			case PQ_DOUBLE:
+			case PQ_INT64:
+				k = 8;
+				break;
+			case PQ_FIXED_LEN_BYTE_ARRAY:
+				if (plan->type_length <= 0)
+				{
+					*why = "A BYTE_STREAM_SPLIT FIXED_LEN_BYTE_ARRAY column has no width.";
+					return false;
+				}
+				k = (size_t) plan->type_length;
+				break;
+			default:
+				*why = "BYTE_STREAM_SPLIT applies only to FLOAT, DOUBLE, INT32, INT64 and FIXED_LEN_BYTE_ARRAY columns.";
+				return false;
+		}
+		if (len % k != 0 || len / k < (size_t) nnn)
+		{
+			*why = "The BYTE_STREAM_SPLIT streams do not hold the page's present values.";
+			return false;
+		}
+		stride = len / k;
+		enlargeStringInfo(out, (int) (k * (size_t) nnn));
+		for (i = 0; i < nnn; i++)
+			for (j = 0; j < k; j++)
+				out->data[out->len++] = (char) buf[j * stride + (size_t) i];
+		out->data[out->len] = '\0';
+		return true;
+	}
+
+	*why = "The encoding is not one this reader decodes.";
+	return false;
+}
+
 /*
  * An open Parquet file, read on demand, behind a byte source (#393).
  *
@@ -2572,12 +3043,18 @@ pq_read_page_header(PqSource *src, int64 off, PqPageHeader *h, size_t *hdrlenOut
  * packed in order). The caller pre-allocates the arrays to ch->num_values. A
  * flat scalar (max_rep 0, max_def <= 1) yields one entry per row; nested leaves
  * carry rep/def levels the assembler groups into arrays/composites.
+ *
+ * False means the chunk is malformed; *why then names the reason when one is
+ * known, for the caller's XX001. A value encoding the reader does not decode is
+ * not corruption, and raises 0A000 here with the encoding's name (#2125); ci and
+ * rg are the column and row group for that message.
  */
 static bool
 decode_leaf_entries(PqSource *src, PqChunk *ch,
 					PqColPlan *plan, int max_def, int max_rep,
 					uint32 *defs, uint32 *reps, Datum *vals,
-					int64 *nEntriesOut, int64 *nPresentOut)
+					int64 *nEntriesOut, int64 *nPresentOut,
+					int ci, int rg, const char **why)
 {
 	int64		pos = ch->dict_page_offset ? ch->dict_page_offset
 		: ch->data_page_offset;
@@ -2759,6 +3236,15 @@ decode_leaf_entries(PqSource *src, PqChunk *ch,
 			int			nnn;
 			Datum	   *pv;
 
+			/*
+			 * The page's entries must fit in what the chunk declared. Checked
+			 * again below, after decoding; checked here too so that npage, which
+			 * bounds every count an encoded value stream declares, is already
+			 * bounded by ch->num_values when the decoders size anything by it.
+			 */
+			if (npage < 0 || nEntries + (int64) npage > ch->num_values)
+				return false;
+
 			if (h.is_v2)
 			{
 				const uint8 *levels = praw;
@@ -2932,8 +3418,64 @@ decode_leaf_entries(PqSource *src, PqChunk *ch,
 				for (i = 0; i < nnn; i++)
 					pv[i] = BoolGetDatum(bits[i] != 0);
 			}
+			else if (h.encoding == PQE_DELTA_BINARY_PACKED ||
+					 h.encoding == PQE_DELTA_LENGTH_BYTE_ARRAY ||
+					 h.encoding == PQE_DELTA_BYTE_ARRAY ||
+					 h.encoding == PQE_BYTE_STREAM_SPLIT)
+			{
+				/*
+				 * Re-encoded as PLAIN and read by the PLAIN path (#2125). An
+				 * all-null page has no encoded values to decode, as for the
+				 * dictionary encodings above.
+				 */
+				if (nnn > 0)
+				{
+					StringInfoData pl;
+					const uint8 *p;
+					const uint8 *end;
+
+					initStringInfo(&pl);
+					if (!pq_values_to_plain(h.encoding, plan, valbuf, vallen,
+											nnn, npage, &pl, why))
+						return false;
+					p = (const uint8 *) pl.data;
+					end = p + pl.len;
+					for (i = 0; i < nnn; i++)
+					{
+						bool		ok;
+
+						pv[i] = plain_value_to_datum(plan, &p, end, true, &ok);
+						if (!ok)
+						{
+							*why = psprintf("A %s value does not decode as the column's type.",
+											pq_encoding_name(h.encoding));
+							return false;
+						}
+					}
+					pfree(pl.data);
+				}
+			}
+			else if (pq_encoding_name(h.encoding) == NULL ||
+					 h.encoding == PQE_BIT_PACKED ||
+					 h.encoding == PQE_GROUP_VAR_INT)
+			{
+				const char *en = pq_encoding_name(h.encoding);
+
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 en ? errmsg("Parquet encoding %s is not supported", en)
+						 : errmsg("Parquet encoding %d is not supported", h.encoding),
+						 errdetail("Column %d (\"%s\") in row group %d uses it for its values. The reader decodes PLAIN, PLAIN_DICTIONARY, RLE_DICTIONARY, RLE (booleans), DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY and BYTE_STREAM_SPLIT.",
+								   ci, plan->colname ? plan->colname : "?", rg)));
+			}
 			else
-				return false;	/* unsupported value encoding */
+			{
+				/* a known encoding on a type it does not apply to */
+				*why = psprintf("The page's values use %s, which does not apply to a %s column.",
+								pq_encoding_name(h.encoding),
+								pq_phys_name(plan->expect_phys));
+				return false;
+			}
 
 			/*
 			 * A page's value count must fit within what the chunk declared: the
@@ -5911,6 +6453,7 @@ pq_read_rows(PqFile *pf, PqSource *src,
 			ImpLeaf    *l = &leaves[i];
 			PqChunk    *ch = &g->chunks[i];
 			int64		cap = Max(ch->num_values, 1);
+			const char *why = NULL;
 
 			if (!needLeaf[i])
 				continue;		/* projected out: never decode this chunk */
@@ -5923,12 +6466,14 @@ pq_read_rows(PqFile *pf, PqSource *src,
 			if (!decode_leaf_entries(src, ch, &l->plan,
 									 l->max_def, l->max_rep,
 									 l->defs, l->reps, l->vals,
-									 &l->nEntries, &l->nPresent))
+									 &l->nEntries, &l->nPresent,
+									 i, rg, &why))
 			{
 				MemoryContextSwitchTo(oldCtx);
 				ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
 								errmsg("could not decode Parquet column %d in row group %d",
-									   i, rg)));
+									   i, rg),
+								why ? errdetail("%s", why) : 0));
 			}
 		}
 		MemoryContextSwitchTo(oldCtx);

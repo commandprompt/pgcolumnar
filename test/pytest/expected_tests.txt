@@ -3097,4 +3097,9 @@ guard_tests 931
 # parquet_schema advises real; literal edge values, NULLs and a list into real[]; integer is refused with 42804 and
 # bytea still reads the raw bytes, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
 # derives it).
-cluster_tests 7812
+# cluster_tests 7812 -> 7865 for #2125: 51 tests in the new test_parquet_encodings.py (three premises, 26
+# encoding x physical type x page version reads against pyarrow, the wide file through read_parquet,
+# import_parquet and the foreign table, four DuckDB v2 tests, a hand-built control page, eleven malformed pages,
+# the 0A000 refusal and two survival checks) and two in test_fuzz_parquet.py (the encoding seeds read, and the
+# payload sweep ran), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7865
