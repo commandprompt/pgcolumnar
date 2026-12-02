@@ -171,6 +171,23 @@ old_opts="$(oq "SELECT stripe_row_limit || '/' || chunk_group_row_limit || '/' |
 check "old cluster has rows to preserve" "$([ -n "$old_count" ] && [ "$old_count" -gt 0 ] && echo yes || echo no)" "yes"
 check "old cluster recorded non-default options" "$old_opts" "4000/800/zstd"
 
+# A publication that already holds a pgcolumnar table (#2106, review of #2325). The
+# guard refuses a pgcolumnar table named in CREATE/ALTER PUBLICATION, but a published
+# heap table converted with SET ACCESS METHOD stays published (a documented gap), and
+# so does a member an earlier version accepted. pg_upgrade replays that membership as
+# `ALTER PUBLICATION ... ADD TABLE ONLY`, so without the guard's binary-upgrade
+# exemption the whole upgrade fails on it. No wal_level=logical here: CREATE
+# PUBLICATION only warns without it, and nothing below decodes.
+oq "CREATE TABLE pub_t (id int PRIMARY KEY, v text)" >/dev/null
+oq "INSERT INTO pub_t SELECT g, 'r' || g FROM generate_series(1, 100) g" >/dev/null
+oq "CREATE PUBLICATION pub_up FOR TABLE pub_t" >/dev/null
+oq "ALTER TABLE pub_t SET ACCESS METHOD pgcolumnar" >/dev/null
+check "premise: before the upgrade a publication lists the converted pgcolumnar table" \
+	"$(oq "SELECT p.pubname || ':' || p.tablename || ':' || a.amname FROM pg_publication_tables p
+		JOIN pg_class c ON c.oid = format('%I.%I', p.schemaname, p.tablename)::regclass
+		JOIN pg_am a ON a.oid = c.relam WHERE p.pubname = 'pub_up'")" \
+	"pub_up:pub_t:pgcolumnar"
+
 pg "$OLD_BIN/pg_ctl -D '$OLD_DATA' stop -m fast -w" >/dev/null 2>&1
 
 # ---------------------------------------------------------------------------
@@ -228,6 +245,12 @@ check "per-table options preserved" \
 	"$(nq "SELECT stripe_row_limit || '/' || chunk_group_row_limit || '/' || compression
 		FROM pgcolumnar.options WHERE regclass = 'c'::regclass")" \
 	"$old_opts"
+check "the publication still lists the converted pgcolumnar table" \
+	"$(nq "SELECT p.pubname || ':' || p.tablename || ':' || a.amname FROM pg_publication_tables p
+		JOIN pg_class c ON c.oid = format('%I.%I', p.schemaname, p.tablename)::regclass
+		JOIN pg_am a ON a.oid = c.relam WHERE p.pubname = 'pub_up'")" \
+	"pub_up:pub_t:pgcolumnar"
+check "and the published table keeps its rows" "$(nq 'SELECT count(*) FROM pub_t')" "100"
 # Compared against the value captured on the OLD cluster, not against another
 # query on the new one -- the first version of this line compared the new answer
 # with itself and would have passed whatever the index did.

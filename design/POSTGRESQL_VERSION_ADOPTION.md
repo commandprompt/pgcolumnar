@@ -21,7 +21,7 @@ date it was written. A note without one has not been checked.
 | 2. Virtual generated columns | **done**, read and storage both, `test/generated_columns.sh` |
 | 3. Temporal constraints | **done** on 18 and 19, `test/temporal.sh`. Needs contrib `btree_gist`; without it the suite fails rather than passing quietly (#447, #448) |
 | 4. btree skip scan | open, no measurement |
-| 5. REPACK | **investigated and the conclusion was wrong**, see below (#399) |
+| 5. REPACK | **investigated and the conclusion was wrong**, see below (#399); works since #2103 |
 | 6. Statistics injection | open, no measurement |
 | 7. Partial-path startup costs (19) | **measured, changes nothing for us** (#397) |
 | 8. Parallel autovacuum (19) | **measured, parameter accepted and ignored** (#398) |
@@ -139,6 +139,14 @@ our handler directly.
   test that a multicolumn index on a columnar table plans a skip scan on 18+.
 
 ## 5. REPACK, concurrent (PostgreSQL 19) -- CONCLUSION WAS WRONG
+
+**Implemented 2026-12-01 (#2103). REPACK, CLUSTER and VACUUM FULL now rewrite a
+columnar table.** `relation_copy_for_cluster` copies the live rows into the transient
+core builds, in the index's order when there is one, as `pgcolumnar.vacuum` rewrites
+them; core then swaps the files and rebuilds the indexes. `REPACK (CONCURRENTLY)` is
+refused by core for every access method but heap (19beta4 and later). The history
+below is kept because its lesson still holds. `test/native_repack.sh` now asserts that
+REPACK works, and `test/vacuum_full.sh` covers CLUSTER and VACUUM FULL.
 
 **Corrected 2026-08-05 (#399). REPACK does not work on a columnar table.**
 

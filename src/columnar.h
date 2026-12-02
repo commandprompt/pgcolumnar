@@ -577,7 +577,8 @@ extern uint64 PgColumnarItemPointerToRowNumber(ItemPointer tid);
 extern void PgColumnarVMClearForRow(Relation rel, uint64 rowNumber);
 extern void PgColumnarVMClearForRowRange(Relation rel, uint64 firstRowNumber,
 										 uint64 rowCount);
-extern uint64 PgColumnarVMSetVisibleForRelation(Relation rel);
+extern uint64 PgColumnarVMSetVisibleForRelation(Relation rel, BlockNumber *truncateTo);
+extern void PgColumnarTruncateVMFork(Relation rel, BlockNumber limitPages);
 
 /* index maintenance for callers that insert rows without an executor (#153) */
 typedef struct PgColumnarIndexInsertState
@@ -642,6 +643,9 @@ extern bool pgcolumnar_enable_end_truncation;
 /* error unless the current user owns the relation (maintenance/DDL gate) */
 extern void PgColumnarRequireTableOwner(Relation rel);
 extern void PgColumnarRequireTableOwnerByOid(Oid relid);
+extern void PgColumnarCopyForCluster(Relation OldTable, Relation NewTable,
+									 Relation OldIndex, double *num_tuples,
+									 double *tups_vacuumed);
 extern void PgColumnarRequireNoRowSecurity(Oid relid);
 /* refuse when this transaction holds a lock its workers would wait on (#2183) */
 extern void PgColumnarRefuseOwnLockConflict(const char *funcname, Oid relid,
@@ -796,6 +800,7 @@ typedef struct PgColumnarProjectionDeclaration
 
 extern void PgColumnarRerecordProjectionsAfterRewrite(Oid relid);
 extern void PgColumnarRetargetStorageRelation(Oid relid);
+extern void PgColumnarSetStorageRelation(uint64 storageId, Oid relid);
 extern void PgColumnarInsertProjectionRow(const PgColumnarProjection *proj);
 /* The dumpable declaration behind a projection, keyed by regclass and stored as
  * column names so a dump and restore can carry it (#266). */
@@ -907,19 +912,50 @@ extern void PgColumnarReadRestrictToGroups(PgColumnarReadState *readState,
 										 const uint64 *groupNumbers,
 										 int ngroups);
 
+/*
+ * How the Parquet writer encodes its pages (#2116): the column-chunk codec (a
+ * parquet.thrift CompressionCodec), the codec's level or 0 for its default, and
+ * whether a column chunk may be dictionary-encoded.
+ */
+typedef struct PgColumnarParquetWriteOptions
+{
+	int			codec;
+	int			level;
+	bool		dictionary;
+} PgColumnarParquetWriteOptions;
+
+/* the defaults: snappy, which every build writes and reads, with dictionaries */
+extern void PgColumnarParquetWriteOptionsInit(PgColumnarParquetWriteOptions *opts);
+/*
+ * Fill opts from the SQL arguments, refusing an unknown codec, a level out of
+ * range and a level for a codec that has none (22023), and a codec this build
+ * does not carry (0A000). levelIsNull means the codec's default level.
+ */
+extern void PgColumnarParquetParseWriteOptions(const char *codec, bool levelIsNull,
+											   int32 level, bool dictionary,
+											   PgColumnarParquetWriteOptions *opts);
+/*
+ * The same, from a call's (compression, compression_level, dictionary)
+ * arguments at argument `first` onward; the defaults when the call has none.
+ */
+extern void PgColumnarParquetOptionsFromArgs(FunctionCallInfo fcinfo, int first,
+											 PgColumnarParquetWriteOptions *opts);
+
 /* Parquet export helpers, shared by the serial and parallel exporters
- * (src/pgcolumnar_parquet.c). */
+ * (src/pgcolumnar_parquet.c). A NULL opts writes with the defaults. */
 extern int64 PgColumnarWriteParquetFile(Relation rel, Snapshot snapshot,
 									  const char *filepath,
 									  const uint64 *restrictGroups,
-									  int nRestrictGroups);
+									  int nRestrictGroups,
+									  const PgColumnarParquetWriteOptions *opts);
 struct PgColumnarObjStoreConfig;
 /* The same, writing a remote path with cfg (#1795); NULL is the environment. */
 extern int64 PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot,
 											const char *filepath,
 											const uint64 *restrictGroups,
 											int nRestrictGroups,
-											const struct PgColumnarObjStoreConfig *cfg);
+											const struct PgColumnarObjStoreConfig *cfg,
+											const PgColumnarParquetWriteOptions *opts);
 /*
  * The object-store configuration a pgcolumnar_parquet server gives the current
  * user (#393 M4, #1795): endpoint and region from the server, the credential

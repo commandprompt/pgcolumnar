@@ -311,6 +311,13 @@ supplies this:
   before it marks the group. So a delete that commits while `VACUUM` runs is never
   answered from the index. A delete in a group that `VACUUM` is marking waits
   for it. The wait lasts about as long as marking one block (#2268).
+- The fork's size follows the table's rows, not its highest row number (#2313).
+  `VACUUM` sets bits only below a bound of 64 times the blocks the rows fill.
+  The bound is never less than one 8 kB page of the fork. Rows past the bound
+  are read from the table, so they give heap fetches. `VACUUM` also truncates a fork that is
+  already longer than the bound, unless you run `VACUUM (TRUNCATE false)` or set
+  the `vacuum_truncate` storage parameter to `false`. It skips the truncation,
+  without waiting, while another session uses the table.
 
 Index-only scans are on by default (`pgcolumnar.enable_index_only_scan`). To make a
 covering query use an index-only scan, run `VACUUM` on the table after the last

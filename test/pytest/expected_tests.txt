@@ -397,7 +397,10 @@
 # guard_tests restated after the merge of origin/main 343a1c7c: 910 + 4 (#2093) = 914.
 # guard_tests 914 -> 915 for #2191's test_the_conf_guard_reads_indented_and_upper_case_sql_fences in
 # test_docs_style.py, by collection over NO_CLUSTER on #2159's head b47d956b: 915 tests collected.
-guard_tests 915
+# guard_tests 915 -> 931 for #2313: test_wal_envelope.py reads two direct XLogInserts (the main-fork and the
+# visibility-map truncate) and the envelope around the second: one renamed test, plus the function found, seven
+# steps, six orders and two fork masks, by collection over NO_CLUSTER: 931 tests collected.
+guard_tests 931
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3046,9 +3049,83 @@ guard_tests 915
 # ALTER TABLE ... SET and RESET (15); a partitioned parent without pgcolumnar (2); the server-major premise (1); a
 # pgcolumnar parent's defaults reaching new partitions, PG 17 on (18); and a pg_dump round trip (6), by collection
 # over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7604 -> 7652 for #2111's 48 tests in the new test_cluster_key_types.py: each of cluster,
+# cluster_tests 7604 -> 7645 for #2103's 41 tests in the new test_vacuum_full.py: VACUUM FULL against a heap copy
+# (rows, new storage, dead versions, size, VERBOSE counts, old catalog rows, relfrozenxid, pgcolumnar.vacuum's
+# layout), CLUSTER (order, zone-map pruning, indisclustered, a descending index, a bare CLUSTER, GiST), indexes and
+# a UNIQUE index, a projection, vacuumdb --full and clusterdb, a rollback and failures part way, the pending-trigger
+# and transaction-block controls, older snapshots and an immediate stop. test_native_repack.py stays one test and
+# test_rewrite_storage_oid.py keeps its cases: their VACUUM FULL and CLUSTER arms changed what they assert. By
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7645 -> 7667 for #2313: 22 tests in the new test_vacuum_vm_size.py (seven premises: the gapped
+# table's rows and highest block, three index-only plans, the vm_selftest growth, the writes after VACUUM; three
+# VACUUM retry budgets, the fork's size on the gapped table, its index-only answer, the heap fetches past and below the
+# bound, the dense table's 0 heap fetches, TRUNCATE false, the shrink, the high bit, the shrunk table's 0 heap
+# fetches, and three answers after writes). By collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+# cluster_tests 7667 -> 7669 for #2313's review round: a premise that the server runs at wal_level replica or above,
+# and that no backend is terminated by a signal during the shrinking VACUUM (the truncation, taken under
+# PROC_IN_VACUUM, aborted every cassert build). By collection over the cluster files (the complement of NO_CLUSTER,
+# as ci.yml derives it).
+# cluster_tests 7669 -> 7677 for #2313's second review round: VACUUM (TRUNCATE false) keeps the fork within the
+# bound, and a VACUUM with a reader holding the table open does not wait for the truncation's lock, with their
+# five premises and the shrink once the reader is gone. By collection over the cluster files (the complement of
+# NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7677 -> 7712 for #2114's 35 tests in the new test_parquet_text_types.py: export_parquet then
+# import_parquet, read_parquet and a foreign table read an unconstrained numeric (NaN, both infinities, a 300-digit
+# scale, 40-digit integers), numeric(50,20), numeric(12,4), json (its text exactly), jsonb and numeric[] back equal
+# to the source; a declared typmod rounds or raises 22003; text that is not a value raises 22P02, and a text column
+# into integer is still refused; pyarrow's DECIMAL(38,10), JSON-tagged and plain string columns import, and pyarrow
+# reads the export as strings, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 7712 -> 7717 for jdatcmd's review of #2327: test_parquet_text_types.py's five arms over a BYTE_ARRAY
+# cell with an embedded NUL and one with invalid UTF-8, each into numeric and jsonb (22021, as text gives, the premise),
+# by collection over the cluster files.
+# cluster_tests 7717 -> 7750 for #2106's 33 tests in the new test_publication_guard.py: the test_decoding check, five
+# premises, the refusals of a named pgcolumnar table (CREATE, a heap table beside it, ADD TABLE, SET TABLE, a partitioned
+# parent, an inheritance parent, ONLY accepted), heap tables with no notice, the schema and FOR ALL TABLES warnings with
+# the name cap and the catalog count, and the two pinned gaps, by collection over the cluster files (the complement of
+# NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7750 -> 7794 for #2109's 44 tests in the new test_parquet_bind_by_name.py: read_parquet and the
+# Parquet foreign table bind declared columns by name (swapped same-type names, a subset, another order, a missing
+# name 42703, a shared name 42702, one file column bound twice 42701, a composite's field names 42804, quoted and
+# name_ci case, dotted nested paths, a directory that adds a column, field ids ignored by name, match_by position)
+# and import_parquet stays positional, by collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+# cluster_tests 7794 -> 7812 for #2122's 18 tests in the new test_parquet_float16.py: a pyarrow FLOAT16 column holding
+# all 65536 half-precision bit patterns and 4 NULLs reads into real and double precision through read_parquet (PLAIN
+# and dictionary-encoded), import_parquet and a foreign table, equal by md5 to Python's float16 -> float32 conversion;
+# parquet_schema advises real; literal edge values, NULLs and a list into real[]; integer is refused with 42804 and
+# bytea still reads the raw bytes, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 7812 -> 7865 for #2125: 51 tests in the new test_parquet_encodings.py (three premises, 26
+# encoding x physical type x page version reads against pyarrow, the wide file through read_parquet,
+# import_parquet and the foreign table, four DuckDB v2 tests, a hand-built control page, eleven malformed pages,
+# the 0A000 refusal and two survival checks) and two in test_fuzz_parquet.py (the encoding seeds read, and the
+# payload sweep ran), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7865 -> 7927 for #2116's 62 tests in the new test_parquet_export_codecs.py: each codec's export reads back
+# equal to the source through read_parquet, import_parquet and pyarrow and names its codec in every chunk;
+# zstd and level sizes, dictionary encoding on and off, parallel_export_parquet with the same options, and
+# 22023/22004 refusals, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 7927 -> 7959 for #2110's 32 tests in the new test_parallel_copy_csv.py: parallel_copy reads CSV
+# and takes COPY's options (quoted newlines with the text splitter's cuts inside quotes, NULL and empty strings,
+# force_not_null and force_null, the header with 1 and 4 workers and 'match', a custom delimiter, quote, escape and
+# NULL, text format options, a quoted CR before the first line end, LATIN1 and SJIS, an unterminated quote, dedup
+# and the refusals), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7959 -> 8057 for #2120's 98 tests in the new test_parquet_skip_index.py: 7 premises, 4 DuckDB
+# cross-checks, 18 counters (bloom, text statistics, collation, IS NULL, the page-index fallback), 5 pages-skipped
+# arms, the list-column arm, the rows-removed arm, 44 answers compared with a full scan, 17 malformed indexes and
+# the crash count, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8057 -> 8063 for #2120's review round: text bounds on both sides of 0x80 (jdatcmd's mutant S1, a
+# signed pq_bytes_cmp), a premise, three answers compared with a full scan, a skip count and a bloom count, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8063 -> 8095 for #2332: 32 tests in the new test_parquet_level_bounds.py (six premises, six reads
+# of the intact and REQUIRED files against pyarrow, ten malformed files refused through read_parquet, three
+# import_parquet, three foreign-table and two iceberg_scan tests, and two survival checks), by collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8095 -> 8143 for #2111's 48 tests in the new test_cluster_key_types.py: each of cluster,
 # cluster_hilbert, recluster and recluster_hilbert accepts a text, a uuid and a numeric key, keeps every row and
 # tightens that column; numeric past float8's range, empty and NULL text, char padding, a varchar domain, an
 # all-NULL key, a nondeterministic ICU collation; jsonb still refused, by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7652
+cluster_tests 8143

@@ -74,7 +74,7 @@ FROM generate_series(1, 1000000) g;
 
 A single `COPY` uses one core, and the columnar encode step is the largest part
 of a load. To use more cores, load a text file with
-[`pgcolumnar.parallel_copy`](sql-reference.md#pgcolumnarparallel_copytarget-regclass-filename-text-workers-int-default-null-dedup-boolean-default-false-returns-bigint).
+[`pgcolumnar.parallel_copy`](sql-reference.md#pgcolumnarparallel_copytarget-regclass-filename-text-workers-int-default-null-dedup-boolean-default-false-format-text-default-null-header-any-default-null-delimiter-text-default-null-quote-text-default-null-escape-text-default-null-null_string-text-default-null-force_not_null-text-default-null-force_null-text-default-null-encoding-text-default-null-returns-bigint).
 It fans the file across several background workers and returns the row count. The
 load is atomic, so a failure in any part rolls the whole load back. It commits on
 its own, so a `ROLLBACK` in the caller does not undo it.
@@ -109,7 +109,7 @@ with many cores this loads several times faster than one `COPY`. See
 ### Parallel Parquet export
 
 To write a large columnar table out fast, use
-[`pgcolumnar.parallel_export_parquet`](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-returns-bigint).
+[`pgcolumnar.parallel_export_parquet`](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-compression-text-default-snappy-compression_level-integer-default-null-dictionary-boolean-default-true-returns-bigint).
 It fans the export across several read-only background workers, each writing one
 file into a directory, and returns the row count. Read the directory back with
 `pgcolumnar.read_parquet`.
@@ -247,6 +247,10 @@ SELECT count(*), max(ts)
 FROM pgcolumnar.read_parquet('/data/events.parquet')
   AS t(id int, ts timestamp, amount numeric(12,2));
 ```
+
+Each column of the list binds the file column of the same name (#2109). So the
+list can name any of the file's columns, in any order, and the reader decodes
+only those. A foreign table's columns bind the same way.
 
 For repeated queries, a foreign table is more convenient, and its scans skip row
 groups and columns the query does not need:
@@ -387,7 +391,9 @@ table pgcolumnar.zone_map:     INSERT: ... minimum[bytea]:'\x0100000000000000' .
 table pgcolumnar.delete_vector: UPDATE: ... bitmap[bytea]:'\x03' deleted_count[integer]:2
 ```
 
-Exclude the `pgcolumnar` schema from any publication.
+Exclude the `pgcolumnar` schema from any publication. A `FOR ALL TABLES` publication
+warns that it covers them, and a publication that names a columnar table is
+refused (#2106, see [limitations](limitations.md#replication-and-backup)).
 
 To capture the changes themselves, write them to a heap table with a row trigger
 and decode that table. Row triggers fire on columnar tables and see the same

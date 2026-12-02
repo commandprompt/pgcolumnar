@@ -33,7 +33,9 @@
 #
 # A random mutant rarely lands on a schema field, so after the random mutants the
 # suite also sweeps the schema of the int64 seed: one copy per byte of the footer's
-# schema list and per low-nibble value, the sweep that found #1855.
+# schema list and per low-nibble value, the sweep that found #1855. It sweeps the
+# head of each DELTA and BYTE_STREAM_SPLIT seed's first page the same way (#2125),
+# where those decoders read their headers, counts and bit widths.
 #
 # Every mutant is a pure function of (seed file, seed integer), so a finding
 # reproduces exactly. Findings are saved with the two values that regenerate
@@ -163,6 +165,31 @@ done
 check "the oracle's rewrite of every pristine seed reads the seed's answer" \
 	"$seeds_agree/$seeds_read${seeds_disagree:+ (differ:$seeds_disagree)}" \
 	"$([ "$seeds_read" -gt 0 ] && echo "$seeds_read/$seeds_read" || echo "some seed reads")"
+
+# The DELTA and BYTE_STREAM_SPLIT seeds (#2125) must READ, and read as pyarrow's
+# rewrite of them does. The check above skips a seed the reader refuses, so on its
+# own it would let every one of them be refused, and their mutants would then reach
+# nothing but the refusal.
+enc_n=0
+enc_ok=0
+enc_bad=""
+for idx in "${!SEEDPATH[@]}"; do
+	case "$(basename "${SEEDPATH[$idx]}")" in enc_*) ;; *) continue ;; esac
+	enc_n=$((enc_n + 1))
+	case "${SEEDANS[$idx]}" in
+		ERROR:*) enc_bad+=" $(basename "${SEEDPATH[$idx]}"): ${SEEDANS[$idx]}"; continue ;;
+	esac
+	rm -f "$REWRITE"
+	python3 "$PGC_SRCDIR/test/parquet_oracle.py" "${SEEDPATH[$idx]}" "$REWRITE" >/dev/null 2>&1
+	if [ "$(answer "$REWRITE" "${SEEDCOLS[$idx]}")" = "${SEEDANS[$idx]}" ]; then
+		enc_ok=$((enc_ok + 1))
+	else
+		enc_bad+=" $(basename "${SEEDPATH[$idx]}"): differs from pyarrow's rewrite"
+	fi
+done
+check "every pristine DELTA and BYTE_STREAM_SPLIT seed reads as pyarrow's rewrite does" \
+	"$enc_ok/$enc_n${enc_bad:+ (not:$enc_bad)}" \
+	"$([ "$enc_n" -gt 0 ] && echo "$enc_n/$enc_n" || echo "some encoding seed")"
 
 # Every composite type built from a seed's field list must be created. A type
 # that fails would leave its seed with a column list that cannot be read, and
@@ -477,6 +504,32 @@ if [ -n "$sweep_idx" ]; then
 		[ $((errors + clean + crashes + hangs + sanitizer)) -gt "$before" ] && sweep_ran=$((sweep_ran + 1))
 	done
 fi
+
+# ---------------------------------------------------------------------------
+# The payload sweep (#2125): every byte of the first 24 of each encoding seed's
+# first page body, set to 0xFF and with its high bit flipped. That is where a DELTA
+# stream keeps its header, its first min delta and its miniblock bit widths, and
+# where a random mutant rarely lands. Only the read runs; every clean read is judged.
+# ---------------------------------------------------------------------------
+payload_gen=0
+payload_ran=0
+for idx in "${!SEEDPATH[@]}"; do
+	case "$(basename "${SEEDPATH[$idx]}")" in enc_*) ;; *) continue ;; esac
+	mapfile -t PAYFILES < <(python3 "$PGC_SRCDIR/test/parquet_mutate.py" --payload-sweep \
+		"${SEEDPATH[$idx]}" "$PGC_WORKDIR/payload" 2>/dev/null)
+	payload_gen=$((payload_gen + ${#PAYFILES[@]}))
+	for f in "${PAYFILES[@]}"; do
+		cp "$f" "$MUT"
+		chmod 644 "$MUT"
+		tag="$(basename "$f" .parquet)"
+		before=$((errors + clean + crashes + hangs + sanitizer))
+		stmt="$(answer_sql "$MUT" "${SEEDCOLS[$idx]}")"
+		run_stmt "$stmt" "${SEEDPATH[$idx]}" "$tag" && [ "$LAST_KIND" = clean ] &&
+			judge "$idx" "$tag" "$stmt" "$tag (seed, byte offset, value)"
+		[ $((errors + clean + crashes + hangs + sanitizer)) -gt "$before" ] && payload_ran=$((payload_ran + 1))
+	done
+done
+echo "-- payload sweep: $payload_gen copies of the encoding seeds"
 echo "-- oracle: $same same as the seed, $agree agree with pyarrow, $wrong wrong, $unjudged not judged"
 
 # The suite asserts the property, not the counts. A mutant that is accepted is
@@ -499,6 +552,8 @@ check "every read that differed from the seed was judged" \
 	"$unjudged${UNJUDGED_FIRST:+ (first: $UNJUDGED_FIRST)}" "0"
 check "every schema-sweep copy ran its read" \
 	"$sweep_ran/$sweep_gen" "$([ "$sweep_gen" -gt 0 ] && echo "$sweep_gen/$sweep_gen" || echo "at least one copy")"
+check "every encoding payload-sweep copy ran its read" \
+	"$payload_ran/$payload_gen" "$([ "$payload_gen" -gt 0 ] && echo "$payload_gen/$payload_gen" || echo "at least one copy")"
 # An oracle that never compared an answer passes for the wrong reason.
 check "the result oracle compared some answers" \
 	"$([ $((same + agree)) -gt 0 ] && echo yes || echo "no (same=$same agree=$agree unjudged=$unjudged)")" \
