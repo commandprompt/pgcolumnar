@@ -142,4 +142,177 @@ check_text "the records hold the SHA-256 of each loaded file's bytes" \
 check "no prepared transaction leaked through any of it" \
 	"$(q "SELECT count(*) FROM pg_prepared_xacts")" "0"
 
+# ---- the fingerprints follow the rows (#2318) ------------------------------
+#
+# A fingerprint says "this file's rows are in this table". Before #2318 nothing
+# deleted it, so it outlived the rows: after TRUNCATE a dedup load of the same
+# file loaded 0 rows into an empty table and reported success, and after DROP the
+# rows for the dead oid stayed, for any later table that reuses the oid to trip
+# over. Now TRUNCATE and DROP delete the table's fingerprints, as catalog deletes,
+# so a TRUNCATE or DROP that rolls back keeps them. A rewrite that keeps the rows
+# (pgcolumnar.vacuum, pgcolumnar.cluster, compact_rewrite, an ALTER TYPE) keeps
+# them too, because the claim is still true. A partition's TRUNCATE or DROP also
+# deletes its ancestors' fingerprints, whose rows it removed, and not its
+# siblings'.
+FP="$DATADIR/fp2318.txt"
+HALF=$(( ROWS / 2 ))
+LO="$DATADIR/fp2318_lo.txt"
+HI="$DATADIR/fp2318_hi.txt"
+psql_run "COPY (SELECT g AS id, 'v'||g AS txt FROM generate_series(1,$ROWS) g)
+          TO '$FP' WITH (FORMAT text);" >/dev/null
+psql_run "COPY (SELECT g AS id, 'v'||g AS txt FROM generate_series(1,$HALF) g)
+          TO '$LO' WITH (FORMAT text);" >/dev/null
+psql_run "COPY (SELECT g AS id, 'v'||g AS txt FROM generate_series($HALF + 1,$ROWS) g)
+          TO '$HI' WITH (FORMAT text);" >/dev/null
+
+ld() { q "SELECT pgcolumnar.parallel_copy('$1','$2',2,true)"; }
+fpn() { q "SELECT count(*) FROM pgcolumnar.load_fingerprint WHERE relation_oid = $1"; }
+cnt() { q "SELECT count(*) FROM $1"; }
+fnode() { q "SELECT pg_relation_filenode('$1')"; }
+
+# TRUNCATE, then the same file again
+mk fp_tr
+t1="$(ld fp_tr "$FP")"
+check "premise: the first dedup load stored its rows and one fingerprint" \
+	"$t1/$(cnt fp_tr)/$(fpn "'fp_tr'::regclass")" "$ROWS/$ROWS/1"
+psql_run "TRUNCATE fp_tr" >/dev/null
+check "TRUNCATE deletes the table's load fingerprints (#2318)" "$(fpn "'fp_tr'::regclass")" "0"
+t2="$(ld fp_tr "$FP")"
+echo "-- after TRUNCATE: dedup reload returned $t2, table $(cnt fp_tr)"
+check "a dedup load after TRUNCATE loads the file again (#2318)" "$(cnt fp_tr)" "$ROWS"
+check "and reports its rows, not 0" "$t2" "$ROWS"
+
+# a TRUNCATE that rolls back leaves the rows, so it leaves the claim
+mk fp_rb
+t1="$(ld fp_rb "$FP")"
+psql_run "BEGIN; TRUNCATE fp_rb; ROLLBACK;" >/dev/null
+check "a TRUNCATE that rolls back keeps the fingerprint (#2318)" "$(fpn "'fp_rb'::regclass")" "1"
+t2="$(ld fp_rb "$FP")"
+check "so a dedup reload after it stores nothing, since the rows are still there" \
+	"$t1/$(cnt fp_rb)" "$ROWS/$ROWS"
+check "and that reload reports 0" "$t2" "0"
+
+# The second TRUNCATE in one transaction takes the non-transactional path
+# (relation_nontransactional_truncate), because the first gave the table its
+# storage in this transaction. parallel_copy cannot run inside a transaction
+# block, so the record between the two is written by hand.
+mk fp_nt
+check "a second TRUNCATE in one transaction deletes a fingerprint recorded after the first (#2318)" \
+	"$(q "BEGIN; TRUNCATE fp_nt;
+	      INSERT INTO pgcolumnar.load_fingerprint (relation_oid, fingerprint, rows)
+	        VALUES ('fp_nt'::regclass, sha256('x'), 1);
+	      TRUNCATE fp_nt; COMMIT;
+	      SELECT count(*) FROM pgcolumnar.load_fingerprint WHERE relation_oid = 'fp_nt'::regclass")" "0"
+
+# DROP, rolled back and then for real
+mk fp_dr
+ld fp_dr "$FP" >/dev/null
+dr_oid="$(q "SELECT 'fp_dr'::regclass::oid")"
+check "premise: the table to drop has a fingerprint" "$(fpn "$dr_oid")" "1"
+psql_run "BEGIN; DROP TABLE fp_dr; ROLLBACK;" >/dev/null
+check "a DROP that rolls back keeps it (#2318)" "$(fpn "$dr_oid")" "1"
+psql_run "DROP TABLE fp_dr" >/dev/null
+check "DROP TABLE deletes the dropped table's load fingerprints (#2318)" "$(fpn "$dr_oid")" "0"
+
+# Rewrites that keep the rows keep the claim. Each verb gets its own table, and
+# the reload must store nothing.
+mk fp_vac
+ld fp_vac "$FP" >/dev/null
+n0="$(fnode fp_vac)"
+psql_run "SELECT pgcolumnar.vacuum('fp_vac')" >/dev/null
+check "premise: pgcolumnar.vacuum gave the table new storage" \
+	"$(q "SELECT (pg_relation_filenode('fp_vac') <> $n0)::int")" "1"
+r="$(ld fp_vac "$FP")"
+check "after pgcolumnar.vacuum the fingerprint stays and a dedup reload stores nothing (#2318)" \
+	"$(fpn "'fp_vac'::regclass")/$(cnt fp_vac)/$r" "1/$ROWS/0"
+
+mk fp_cl
+ld fp_cl "$FP" >/dev/null
+n0="$(fnode fp_cl)"
+psql_run "SELECT pgcolumnar.cluster('fp_cl', 'id')" >/dev/null
+check "premise: pgcolumnar.cluster gave the table new storage" \
+	"$(q "SELECT (pg_relation_filenode('fp_cl') <> $n0)::int")" "1"
+r="$(ld fp_cl "$FP")"
+check "after pgcolumnar.cluster the fingerprint stays and a dedup reload stores nothing (#2318)" \
+	"$(fpn "'fp_cl'::regclass")/$(cnt fp_cl)/$r" "1/$ROWS/0"
+
+# compact_rewrite needs dead rows to rewrite: delete every third row
+mk fp_cr
+ld fp_cr "$FP" >/dev/null
+psql_run "DELETE FROM fp_cr WHERE id % 3 = 0" >/dev/null
+live="$(cnt fp_cr)"
+check "premise: compact_rewrite rewrote at least one row group" \
+	"$(q "SELECT (pgcolumnar.compact_rewrite('fp_cr', 0.2) > 0)::int")" "1"
+r="$(ld fp_cr "$FP")"
+check "after compact_rewrite the fingerprint stays and a dedup reload stores nothing (#2318)" \
+	"$(fpn "'fp_cr'::regclass")/$(cnt fp_cr)/$r" "1/$live/0"
+
+mk fp_at
+ld fp_at "$FP" >/dev/null
+n0="$(fnode fp_at)"
+psql_run "ALTER TABLE fp_at ALTER COLUMN id TYPE bigint" >/dev/null
+check "premise: ALTER COLUMN TYPE rewrote the table into new storage" \
+	"$(q "SELECT (pg_relation_filenode('fp_at') <> $n0)::int")" "1"
+r="$(ld fp_at "$FP")"
+check "after an ALTER COLUMN TYPE rewrite the fingerprint stays and a dedup reload stores nothing (#2318)" \
+	"$(fpn "'fp_at'::regclass")/$(cnt fp_at)/$r" "1/$ROWS/0"
+
+# A partitioned table. Loads into each partition: TRUNCATE of one deletes its own
+# fingerprints and not its sibling's.
+mkpart() {
+	psql_run "DROP TABLE IF EXISTS $1;
+	          CREATE TABLE $1 (id int, txt text) PARTITION BY RANGE (id);
+	          CREATE TABLE ${1}_1 PARTITION OF $1 FOR VALUES FROM (1) TO ($HALF + 1) USING pgcolumnar;
+	          CREATE TABLE ${1}_2 PARTITION OF $1 FOR VALUES FROM ($HALF + 1) TO (MAXVALUE) USING pgcolumnar;" >/dev/null
+}
+mkpart fp_pt
+ld fp_pt_1 "$LO" >/dev/null
+ld fp_pt_2 "$HI" >/dev/null
+check "premise: each partition has a fingerprint and its half of the rows" \
+	"$(fpn "'fp_pt_1'::regclass")/$(fpn "'fp_pt_2'::regclass")/$(cnt fp_pt)" "1/1/$ROWS"
+psql_run "TRUNCATE fp_pt_1" >/dev/null
+check "TRUNCATE of one partition deletes that partition's fingerprints (#2318)" \
+	"$(fpn "'fp_pt_1'::regclass")" "0"
+check "and keeps its sibling's" "$(fpn "'fp_pt_2'::regclass")" "1"
+r1="$(ld fp_pt_1 "$LO")"
+r2="$(ld fp_pt_2 "$HI")"
+check "a dedup reload into the truncated partition loads its rows again" "$r1/$(cnt fp_pt_1)" "$HALF/$HALF"
+check "and one into its sibling still stores nothing" "$r2/$(cnt fp_pt_2)" "0/$(( ROWS - HALF ))"
+
+# Loads into the partitioned table itself: its fingerprints go with a TRUNCATE of
+# it, which reaches only its partitions' storage, and with a TRUNCATE of any one
+# partition, which removes some of the rows they claim.
+mkpart fp_pp
+ld fp_pp "$FP" >/dev/null
+check "premise: a load into the partitioned table recorded a fingerprint on it" \
+	"$(fpn "'fp_pp'::regclass")/$(cnt fp_pp)" "1/$ROWS"
+psql_run "TRUNCATE fp_pp" >/dev/null
+check "TRUNCATE of a partitioned table deletes the fingerprints of loads into it (#2318)" \
+	"$(fpn "'fp_pp'::regclass")" "0"
+r="$(ld fp_pp "$FP")"
+check "and a dedup reload into it loads every row again" "$r/$(cnt fp_pp)" "$ROWS/$ROWS"
+psql_run "TRUNCATE fp_pp_1" >/dev/null
+check "TRUNCATE of one partition also deletes its parent's fingerprints, whose rows it removed" \
+	"$(fpn "'fp_pp'::regclass")" "0"
+ld fp_pp "$FP" >/dev/null
+pp_oid="$(q "SELECT 'fp_pp'::regclass::oid")"
+check "premise: the partitioned table to drop has a fingerprint" "$(fpn "$pp_oid")" "1"
+psql_run "DROP TABLE fp_pp" >/dev/null
+check "DROP of a partitioned table deletes its load fingerprints (#2318)" "$(fpn "$pp_oid")" "0"
+
+# A partitioned table with no partitions left. Dropping a parent drops its
+# partitions too, and each of those deletes its ancestors' fingerprints, so only a
+# parent whose partitions were detached first reaches the parent's own DROP.
+mkpart fp_pd
+ld fp_pd "$FP" >/dev/null
+psql_run "ALTER TABLE fp_pd DETACH PARTITION fp_pd_1; ALTER TABLE fp_pd DETACH PARTITION fp_pd_2;" >/dev/null
+pd_oid="$(q "SELECT 'fp_pd'::regclass::oid")"
+check "premise: a partitioned table with every partition detached keeps the fingerprint of a load into it" \
+	"$(fpn "$pd_oid")/$(q "SELECT count(*) FROM pg_inherits WHERE inhparent = $pd_oid")" "1/0"
+psql_run "DROP TABLE fp_pd" >/dev/null
+check "DROP of a partitioned table with no partitions deletes its load fingerprints (#2318)" "$(fpn "$pd_oid")" "0"
+
+check "no prepared transaction leaked through the #2318 arms" \
+	"$(q "SELECT count(*) FROM pg_prepared_xacts")" "0"
+
 pgc_summary

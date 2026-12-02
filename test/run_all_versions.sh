@@ -63,6 +63,7 @@ SUITES=(
 	base_scan_io
 	batch_fold_explain
 	bench_guards
+	bitmap_scan
 	bloom_lazy
 	bloom_setting
 	bloom_sizing
@@ -79,6 +80,7 @@ SUITES=(
 	concurrent_diff
 	corruption
 	cost_written_geometry
+	create_with_options
 	cursor_table_in_use
 	debug_hook_privilege
 	decode_interrupts
@@ -279,6 +281,7 @@ SUITES=(
 	parquet_nested
 	parquet_nested_import
 	parquet_skip_cross_type
+	parquet_text_types
 	parquet_timestamp_zone
 	partition_lifecycle
 	partition_rows
@@ -303,6 +306,7 @@ SUITES=(
 	projection_scan_io
 	projection_update
 	projections
+	publication_guard
 	pushdown_report
 	qual_order_selectivity
 	range_pruning
@@ -329,6 +333,7 @@ SUITES=(
 	scan_self_visibility
 	serializable
 	server_file_privilege
+	set_tablespace
 	settings_reference
 	smoke
 	sort_status
@@ -351,12 +356,14 @@ SUITES=(
 	unique_conc
 	unlogged
 	update_conc
+	vacuum_full
 	vacuum_lock_privilege
 	vacuum_retire_snapshot
 	vacuum_retire_visibility
 	vacuum_sorted_gate
 	vacuum_stripe_count
 	vacuum_unique_recheck
+	vacuum_vm_size
 	validity_elision
 	vector_agg_rescan_memory
 	vector_agg_tlist_shape

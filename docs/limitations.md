@@ -522,11 +522,25 @@ sample sees exactly the rows a sequential scan sees.
   by hand: `DELETE FROM pgcolumnar.<catalog> WHERE storage_id =
   pgcolumnar.get_storage_id('t') AND group_number = N` for `zone_map`, `bloom`,
   `delete_vector` and then `row_group`.
-- `REPACK`, `VACUUM FULL` and `CLUSTER` are not supported on a columnar table; the
-  copy-for-cluster path raises an error. `REPACK` arrives in PostgreSQL 19 and
-  replaces the other two, and it dispatches through the same path, so it is
-  refused for the same reason. Use `pgcolumnar.vacuum` or
-  `pgcolumnar.vacuum_full` instead.
+- `VACUUM FULL`, `CLUSTER` and, on PostgreSQL 19, `REPACK` rewrite a columnar
+  table as `pgcolumnar.vacuum` does (#2103). The live rows go into new storage,
+  in the index's order for `CLUSTER` and `REPACK ... USING INDEX`. The deleted
+  rows are dropped, and the indexes and projections are rebuilt. Until #2103
+  they raised an error, so `vacuumdb --full` and `clusterdb` stopped at the first
+  columnar table. Four differences from heap remain:
+  - A snapshot older than the rewrite cannot read the table afterwards. It
+    fails with SQLSTATE 40001, as after `pgcolumnar.vacuum` (see below). Heap
+    keeps every row version such a snapshot may still see. So `VACUUM FULL
+    VERBOSE` never reports dead row versions that "cannot be removed yet" on a
+    columnar table.
+  - A `CLUSTER` run inside a `REPEATABLE READ` or `SERIALIZABLE` transaction
+    fails with 40001 when another session changed the table after the
+    transaction's snapshot (#2167). Heap's `CLUSTER` keeps each row's xmin and
+    xmax instead.
+  - The order a `CLUSTER` leaves is not recorded as the table's sort order,
+    as `pgcolumnar.vacuum_sorted` records it. The zone maps still prune by it.
+  - `REPACK (CONCURRENTLY)` is refused by PostgreSQL itself on every access
+    method but heap.
 - `pgcolumnar.vacuum` always rewrites the whole relation into full row groups. It
   accepts a `stripe_count` argument for compatibility with the interface, but it
   does the full rewrite. It gives the rows new numbers, so it also builds the
@@ -761,6 +775,17 @@ snapshot serves data that a load wrote recently. This continues until autovacuum
 or an explicit `VACUUM` marks the group. Turn the feature off with
 `pgcolumnar.enable_index_only_scan = off`.
 
+The visibility map is indexed by row number, and row numbers are not dense.
+Some writes use up row numbers that no row takes. Examples are a rolled-back
+write, and writers whose row groups overlap in time. Before #2180 every short
+transaction did too. So `VACUUM` marks only the blocks below a bound (#2313). The
+bound is 64 times the blocks the table's rows fill, and at least one 8 kB page of
+the fork. Before #2313, 1300 rows past such gaps gave a 529 MB fork. An
+index-only scan fetches each row past the bound from the table. On PG 17, 100,000
+such rows took 152 ms, against 9.5 ms with the bits set. `VACUUM` truncates a
+longer fork to the bound. `pgcolumnar.vacuum` renumbers the rows, and after it
+`VACUUM` marks every block again.
+
 ## Projections
 
 A transaction does not use a projection whose storage was written by a
@@ -885,7 +910,8 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `test/rewrite_snapshot.sh` checks this behavior (#2167).
 - A transaction whose snapshot is older than `pgcolumnar.vacuum`,
   `vacuum_sorted`, `cluster` or `cluster_hilbert` cannot read the table
-  afterwards (`pgcolumnar.vacuum_full` runs `vacuum`). Its reads fail with
+  afterwards (`pgcolumnar.vacuum_full` runs `vacuum`). Since #2103 the same
+  holds after `VACUUM FULL`, `CLUSTER` and `REPACK`. Its reads fail with
   `serialization_failure` (40001): `could not read table "...": it was rewritten
   after this transaction's snapshot`. These verbs copy the live rows into new
   storage, in row groups the rewriting transaction writes, and the old storage is
@@ -1100,72 +1126,73 @@ empty range contributes no bound in either direction. Both are recorded
 distinctly from "no summary at all". A table written before this existed keeps
 today's behaviour, rather than being pruned on a statistic nobody wrote.
 
-### GIN and BRIN build, and no plan can use them
+### GIN and BRIN are read through bitmap heap scans
 
-`CREATE INDEX` accepts `gin` and `brin` on a columnar table and the build
-succeeds. Neither index can ever be chosen.
+Since #2108 a columnar table has bitmap heap scans, on PostgreSQL 15 to 19. The
+planner chooses GIN and BRIN indexes, which are bitmap-only. Btree conditions
+joined by `OR` or `AND` combine with BitmapOr and BitmapAnd. Before it, both
+indexes were built and maintained on every insert, and no plan could read them.
+`test/bitmap_scan.sh` compares every answer with heap.
 
-Both are bitmap-only access methods. A GIN index has no `amgettuple` at all. So
-the only path either one can produce is a bitmap index scan feeding a bitmap heap
-scan. The columnar table access method implements no bitmap-scan callback. The
-planner therefore generates no such path, and this is not a cost the row count can
-change.
+A bitmap names blocks. A columnar block is the run of 291 row numbers its item
+pointers give it, not a page of the file. The scan decides in one pass which rows
+of a block its snapshot sees. It then fetches them through the statement's
+row-group cache. So each column of a row group is decoded once while the scan is
+in that group. Measured on 200,000 rows in groups of 10,000, on PostgreSQL 17:
 
-Measured on 200,000 rows, with the same data and the same two indexes on both
-storages, and with `enable_seqscan`, `enable_indexscan` and `enable_indexonlyscan`
-turned off:
+| query | buffers |
+| --- | ---: |
+| one BRIN block of 291 rows | 122 |
+| one row of the same block | 128 |
+| a full scan | 3,001 |
 
-| storage | GIN plan | BRIN plan |
-| --- | --- | --- |
-| heap | Bitmap Heap Scan | Bitmap Heap Scan |
-| columnar | Seq Scan | Seq Scan |
+What is different from heap:
 
-The only difference between the two rows is the table access method. Both return
-the same rows.
+- **A BRIN range written after the index is not summarized.** The block ranges
+  that hold rows when `CREATE INDEX` runs are summarized. Rows written later into
+  new ranges are not. Summarizing them later does not work either.
+  `brin_summarize_new_values` and `brin_summarize_range` bound their walk by the
+  size of the file, not by the table's row numbers. A range past the file's pages
+  returns 0. A range inside them that holds rows is refused:
 
-On PostgreSQL 18 the columnar plan is reported with `Disabled: true`. The planner
-used a node it had been told not to use, because the alternative did not exist.
+  ```
+  SELECT brin_summarize_new_values('cr_brin');
+  ERROR:  columnar: partial-range index build is not supported
+  ```
 
-Queries still answer correctly, through a sequential scan or the custom scan. A
-`gin` or `brin` index on a columnar table is simply never read.
+  A second call returns 0 and the range is still unsummarized. Do not read that 0
+  as a repair. A bitmap scan includes every unsummarized range whole and rechecks
+  its rows. So answers stay correct, but those ranges are read in full. In one
+  measurement, 40,000 rows were written after an empty table's BRIN index was
+  built. A query for 100 rows read 134 lossy blocks, and 4 after `REINDEX`.
+- **BRIN sees the table's row numbers, not its file.** BRIN bounds a bitmap by
+  the table's block count. A compressed columnar file is far smaller than its row
+  numbers: 15 pages against 217 blocks in the test fixture. So while BRIN builds
+  a bitmap for a columnar table, the access method reports the blocks of its row
+  numbers instead. No range is left out.
+- **No prefetching.** Through PostgreSQL 17 the executor prefetches the blocks a
+  bitmap names, as pages of the file. For a columnar table they are not. Past
+  block 131,072 (row number 38,141,952) of a file under 1 GB, the prefetch opened
+  a segment that does not exist and failed the query. So it is turned off for
+  columnar tables, and `effective_io_concurrency` does not affect their bitmap
+  scans. From PostgreSQL 18 prefetching belongs to the access method, and this
+  one does none.
+- **A Parallel Bitmap Heap Scan only with the custom scan off.** The columnar
+  custom scan replaces a columnar table's partial paths with its own. So with
+  `pgcolumnar.enable_custom_scan` on (the default) a parallel plan is the parallel
+  custom scan. With it off, a Parallel Bitmap Heap Scan is planned and returns
+  heap's rows.
+- **Maintenance still costs what it cost.** A columnar insert touches very few
+  buffers, so index maintenance is a large multiple of it. Measured on 100,000
+  rows, shared buffer hits on the `INSERT` itself:
 
-It is still maintained on every insert, and that cost is not small in proportion.
-A columnar insert touches very few buffers, so any index maintenance is a large
-multiple of it. Measured on 100,000 rows, shared buffer hits on the `INSERT`
-itself:
+  | table | no index | with BRIN |
+  | --- | ---: | ---: |
+  | columnar | 202 | 37,484 |
+  | heap | 101,468 | 118,923 |
 
-| table | no index | with BRIN |
-| --- | ---: | ---: |
-| columnar | 202 | 37,484 |
-| heap | 101,468 | 118,923 |
-
-The index is also essentially the same size on both storages: on this fixture,
-24,576 bytes for BRIN and 5,726,208 for GIN on each. Read that as "the storage
-does not change what the index costs", not as a byte-for-byte identity. A second
-run on a different fixture put the two GIN indexes about 0.5% apart rather than
-exactly equal. The work is real and the bytes are real. On a columnar table they
-buy an index that cannot be chosen.
-
-A BRIN index also never summarizes. `brin_summarize_new_values` returns 0 on a
-columnar table where it returns a count on heap, because it finds no range to
-summarize. Asking it to summarize one range directly reaches a path that refuses:
-
-```
-SELECT brin_summarize_range('cr_brin', 2);
-ERROR:  columnar: partial-range index build is not supported
-```
-
-Ranges with nothing to summarize return 0, so the error appears only for a range
-that has work. **It also appears only once.** Sweeping the same ranges three times:
-
-| pass | ranges 0 to 6 | index size |
-| --- | --- | ---: |
-| 1 | 0 0 E 0 0 0 0 | 24,576 |
-| 2 | 0 0 0 0 0 0 0 | 24,576 |
-| 3 | 0 0 0 0 0 0 0 | 24,576 |
-
-So a second call reports 0 over an index that is still empty. Do not read that 0 as
-a repair. The index never grew, and nothing was ever summarized into it.
+  The index is also essentially the same size on both storages: 24,576 bytes for
+  BRIN and 5,726,208 for GIN on that fixture.
 
 **Use a GiST or an SP-GiST index for a selective overlap or containment query.**
 Both build on a columnar table and both answer the query. A columnar index scan
@@ -1182,8 +1209,6 @@ therefore still be cheaper as a scan.
   block-range index builds are not supported. A refused `CREATE INDEX
   CONCURRENTLY` leaves its index behind, marked invalid, as PostgreSQL does for any
   concurrent build that fails. Drop that index before you build it again.
-- `ALTER TABLE ... SET TABLESPACE` is not supported on a columnar table. It is
-  refused, and the table stays where it was.
 
 ## Constraints on the import path
 
@@ -1346,6 +1371,37 @@ columnar table, unlogged or not (#2102).
   of the table. Filter
   the `pgcolumnar` schema out of any publication.
 
+  pgColumnar enforces this at the publication (#2106). PostgreSQL itself would
+  accept a columnar table in a publication. The subscriber's initial table sync
+  would copy its rows. Every later INSERT, UPDATE and DELETE would then be
+  missing, with no error on either side.
+
+  - Naming a columnar table in `CREATE PUBLICATION ... FOR TABLE`,
+    `ALTER PUBLICATION ... ADD TABLE` or `ALTER PUBLICATION ... SET TABLE` is
+    refused with SQLSTATE 0A000, `cannot add relation "t" to publication`. The
+    same holds for a partitioned table with a columnar partition. It also holds
+    for an inheritance parent with a columnar child, unless the parent is named
+    with `ONLY`. The error's detail names the columnar table.
+  - `FOR ALL TABLES` and `FOR TABLES IN SCHEMA` (including
+    `ALTER PUBLICATION ... ADD TABLES IN SCHEMA`) are accepted with a WARNING
+    that names each columnar table the statement brought in. Refusing them would
+    make `FOR ALL TABLES` unusable in any database that holds one columnar
+    table. `FOR ALL TABLES` also warns that it covers the tables of the
+    `pgcolumnar` catalog, which PostgreSQL before 19 cannot exclude from it.
+  - Removing a table with `ALTER PUBLICATION ... DROP TABLE` is never refused.
+
+  Two routes still put a columnar table into a publication without any notice.
+  The first is to create the table after a `FOR ALL TABLES` or
+  `FOR TABLES IN SCHEMA` publication that covers it. The second is to convert a
+  table that is already published with
+  `ALTER TABLE ... SET ACCESS METHOD pgcolumnar`. Check
+  `pg_publication_tables` after either. A publication that an earlier version
+  accepted keeps its columnar members; drop them with
+  `ALTER PUBLICATION ... DROP TABLE`. A plain dump of such a publication
+  replays its `ALTER PUBLICATION ... ADD TABLE` for the columnar table, which
+  now fails, while `pg_upgrade` skips the check (`test/pg_upgrade.sh` holds
+  that).
+
   A columnar table can be the **target** of logical replication, with one
   restriction. An INSERT-only publication works end to end. The initial table
   sync and streamed inserts both use paths that take no row lock. A heap table
@@ -1433,8 +1489,8 @@ as `numeric(p,s)` with `p` up to 38, or cast the column to string first.
 | `bytea` | yes | yes | yes | yes |
 | `date`, `time`, `timestamp`, `timestamptz` | yes | yes | yes | yes |
 | `uuid` | yes | yes | yes | yes |
-| `numeric` | yes | yes (`numeric(p,s)`, `p` <= 38) | yes (decimal into `numeric(p,s)`, `p` <= 38) | yes (DECIMAL, or UINT_64) |
-| `json`, `jsonb` | yes | yes | yes | no |
+| `numeric` | yes | yes (DECIMAL for `numeric(p,s)`, `p` <= 38; otherwise text) | yes (decimal into `numeric(p,s)`, `p` <= 38) | yes (DECIMAL, UINT_64, or text) |
+| `json`, `jsonb` | yes | yes (text) | yes | yes (text) |
 | one-dimensional array of the above | yes | yes | yes | yes |
 | composite of the above | yes | yes | yes | yes |
 
@@ -1456,15 +1512,19 @@ Examples are 2^31 or more read into `integer`, and 2^63 or more read into `bigin
 `UINT_8` and `UINT_16` read into `integer`, and into `smallint` while each value
 fits.
 
-`numeric` needs a declared precision for a Parquet round trip. The exporter writes DECIMAL only for a column that you
-declare as `numeric(p,s)`, with `p` up to 38. It writes a `numeric` column with
-no precision as text, and it does the same for a column with `p` above 38. The
-reader cannot import a text column back into `numeric`. Declare
-`numeric(p,s)` with `p` up to 38 when the file has to read back into a `numeric`
-column. Arrow export and import carry `numeric` in either form.
-The exporter can write `json` and `jsonb` to Parquet, and other tools can read
-them. pgColumnar cannot import them from Parquet at this time. Arrow supports
-both types in each direction.
+`numeric`, `json` and `jsonb` round-trip through Parquet in every form (#2114).
+The exporter writes DECIMAL only for a column that you declare as
+`numeric(p,s)`, with `p` up to 38. It writes a `numeric` column with no
+precision as text, and a column with `p` above 38 too. A DECIMAL holds at most
+38 digits, and no `NaN` or infinity. It writes `json` and
+`jsonb` as text. The reader parses a text column into `numeric`, `json` or
+`jsonb` with the type's input function, as a cast from `text` does. So an
+unconstrained `numeric` comes back exactly, `NaN`, `Infinity` and `-Infinity`
+included, `json` keeps its text, and `jsonb` comes back equal. A declared
+`numeric(p,s)` rounds a text value as the cast does. A value that is not one of
+the type raises SQLSTATE 22P02. pyarrow and other tools read these columns as
+strings. Arrow export and import carry `numeric` in either form, and both JSON
+types.
 
 `export_arrow` refuses a `timestamp` or `timestamptz` after
 294247-01-10 04:00:54.775807. Arrow stores a timestamp as 64-bit microseconds since
@@ -1506,8 +1566,8 @@ give other readers an ordinary, far-off date, so the export does not.
 
 Some special values do round-trip. `NaN`, `Infinity`, `-Infinity` and `-0`
 do in `real` and `double precision`. An unconstrained `numeric` keeps `NaN`,
-`Infinity` and `-Infinity` too. It is written as text, so read it back into a
-`text` column and cast it. The first and last finite
+`Infinity` and `-Infinity` too. It is written as text and reads back into
+`numeric` (#2114). The first and last finite
 `date`, and the first finite `timestamp`, round-trip too. The last finite
 timestamp that Parquet holds is 294247-01-10 04:00:54.775807 (see above).
 

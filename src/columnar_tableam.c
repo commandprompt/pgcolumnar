@@ -21,6 +21,7 @@
 #include "columnar_reader.h"
 #include "columnar_storage.h"
 #include "columnar_write_state.h"
+#include "columnar_reloptions.h"
 #include "access/multixact.h"
 #include "access/genam.h"
 #include "access/table.h"
@@ -39,11 +40,15 @@
 #include "commands/trigger.h"
 #include "catalog/dependency.h"
 #include "access/htup_details.h"
+#include "access/brin_internal.h"
+#include "nodes/tidbitmap.h"
+#include "pgstat.h"
 #include "access/tsmapi.h"
 #include "utils/datum.h"
 #include "utils/acl.h"
 #include "commands/vacuum.h"
 #include "executor/executor.h"
+#include "executor/spi.h"
 #include "executor/tuptable.h"
 #include "miscadmin.h"
 #include "replication/logicalworker.h"
@@ -217,6 +222,7 @@ pgcolumnar_rewritten_xact_callback(XactEvent event, void *arg)
 	/* Any transaction end, committed or not: the list belongs to one statement. */
 	pgcolumnar_forget_rewritten();
 	pgcolumnar_utility_depth = 0;
+	PgColumnarOptionsReset();
 }
 
 static void
@@ -428,6 +434,26 @@ typedef struct PgColumnarScanDescData
 	uint64		maxRow;
 	uint64	   *rangeGroups;
 	int			numRangeGroups;
+
+	/*
+	 * A bitmap heap scan (#2108): the block of the bitmap being returned and
+	 * how far into it the scan is. A block is 291 row numbers, the ones
+	 * PgColumnarRowNumberToItemPointer gives that block. An exact block names
+	 * some of them in bmOffsets; a lossy one stands for all of them, and the
+	 * executor rechecks each. bmNext is the index into bmOffsets for an exact
+	 * block and the next offset to try for a lossy one.
+	 */
+	bool		bmHaveBlock;
+	int			bmCount;		/* candidate rows of the block */
+	int			bmNext;			/* the next of them to return */
+	uint64		bmStorageId;	/* 0 until the first block */
+	PgColumnarGroupMarks bmMarks;	/* the last group's delete marks */
+	uint64		bmRows[MaxHeapTuplesPerPage];
+	bool		bmLive[MaxHeapTuplesPerPage];
+#if PG_VERSION_NUM >= 180000
+	bool		bmRecheck;
+	bool		bmDone;			/* the iterator returned no more blocks */
+#endif
 } PgColumnarScanDescData;
 typedef struct PgColumnarScanDescData *PgColumnarScanDesc;
 
@@ -528,6 +554,13 @@ typedef struct PgColumnarSlot
 	bool		narrowed;
 	Bitmapset  *wanted;
 	bool		sparse;
+
+	/*
+	 * #2108: a bitmap scan settled this row's visibility for its whole block
+	 * (PgColumnarRowsLive), in this storage, so the decode does not decide it
+	 * again. 0 when the decode must, as for an index fetch.
+	 */
+	uint64		settledStorageId;
 } PgColumnarSlot;
 
 /*
@@ -603,7 +636,11 @@ pgcolumnar_slot_decode_upto(TupleTableSlot *slot, int natts, bool all)
 	 * reconstructs the whole row, which is correct if not lazy, and it is bounded
 	 * by what one transaction has buffered.
 	 */
-	if (!PgColumnarReadRowByNumberCols(cslot->rel, cslot->snapshot,
+	if (cslot->settledStorageId != 0 ?
+		!PgColumnarDecodeLiveRowCols(cslot->rel, cslot->snapshot,
+									 cslot->settledStorageId, cslot->rowNumber,
+									 slot->tts_values, slot->tts_isnull, needed) :
+		!PgColumnarReadRowByNumberCols(cslot->rel, cslot->snapshot,
 									 cslot->rowNumber, slot->tts_values,
 									 slot->tts_isnull, needed))
 		(void) PgColumnarBufferedRowByNumber(cslot->rel, cslot->rowNumber,
@@ -686,6 +723,7 @@ pgcolumnar_slot_init(TupleTableSlot *slot)
 	cslot->narrowed = false;
 	cslot->wanted = NULL;
 	cslot->sparse = false;
+	cslot->settledStorageId = 0;
 }
 
 static void
@@ -700,6 +738,7 @@ pgcolumnar_slot_clear(TupleTableSlot *slot)
 	cslot->rowNumber = 0;
 	cslot->xmin = InvalidTransactionId;
 	cslot->sparse = false;		/* narrowed and wanted describe the slot: kept */
+	cslot->settledStorageId = 0;
 	TTSOpsVirtual.clear(slot);
 }
 
@@ -763,6 +802,7 @@ PgColumnarSlotStoreDeferred(TupleTableSlot *slot, Relation rel,
 	cslot->rel = rel;
 	cslot->snapshot = snapshot;
 	cslot->rowNumber = rowNumber;
+	cslot->settledStorageId = 0;
 
 	slot->tts_flags &= ~TTS_FLAG_EMPTY;
 	slot->tts_nvalid = 0;
@@ -890,6 +930,9 @@ pgcolumnar_scan_end(TableScanDesc sscan)
 	if (scan->readState != NULL)
 		PgColumnarEndRead(scan->readState);
 
+	if (scan->bmMarks.cx != NULL)
+		MemoryContextDelete(scan->bmMarks.cx);
+
 	if (scan->analyzeState != NULL)
 	{
 		if (scan->analyzeState->rs != NULL)
@@ -921,6 +964,13 @@ pgcolumnar_scan_rescan(TableScanDesc sscan, ScanKey key, bool set_params,
 	 * block starts the sample over.
 	 */
 	pgcolumnar_sample_free(scan);
+
+	/* a bitmap rescan starts again from a new bitmap (#2108) */
+	scan->bmHaveBlock = false;
+	scan->bmMarks.valid = false;
+#if PG_VERSION_NUM >= 180000
+	scan->bmDone = false;
+#endif
 }
 
 static bool
@@ -1485,6 +1535,40 @@ pgcolumnar_delete_storage_tree(uint64 storageId)
 }
 
 static void pgcolumnar_forget_unlogged_storage(Oid relid, uint64 keep);
+/*
+ * Set while pgcolumnar's own rewrites replace a table's storage (#2318).
+ *
+ * relation_set_new_filelocator below is reached with the old storage attached
+ * by two kinds of caller. TRUNCATE empties the table, so the table's load
+ * fingerprints (pgcolumnar.parallel_copy dedup) must go: they say a file's rows
+ * are there, and a dedup load would skip a file whose rows the TRUNCATE removed.
+ * pgcolumnar.vacuum, vacuum_sorted and cluster rewrite every live row into the
+ * new storage, so the fingerprints are still true and must stay. Core's other
+ * rewrites (ALTER TYPE, VACUUM FULL, CLUSTER) write a transient relation and
+ * never take that branch.
+ */
+static bool pgcolumnar_new_storage_keeps_rows = false;
+
+/*
+ * PgColumnarSetNewStorageKeepingRows (#2318)
+ *		RelationSetNewRelfilenumber for a rewrite that copies every live row into
+ *		the new storage, so the table's load fingerprints stay. Reset on error
+ *		too, or a later TRUNCATE in this session would keep them.
+ */
+void
+PgColumnarSetNewStorageKeepingRows(Relation rel)
+{
+	pgcolumnar_new_storage_keeps_rows = true;
+	PG_TRY();
+	{
+		RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence);
+	}
+	PG_FINALLY();
+	{
+		pgcolumnar_new_storage_keeps_rows = false;
+	}
+	PG_END_TRY();
+}
 
 static void
 pgcolumnar_relation_set_new_filelocator(Relation rel,
@@ -1550,6 +1634,13 @@ pgcolumnar_relation_set_new_filelocator(Relation rel,
 		 * rows the rewrite is discarding.
 		 */
 		PgColumnarForgetWriteStateForRelation(RelationGetRelid(rel));
+
+		/*
+		 * A TRUNCATE leaves no rows, so no file is loaded any more (#2318). A
+		 * pgcolumnar rewrite copies them all and keeps the fingerprints.
+		 */
+		if (!pgcolumnar_new_storage_keeps_rows)
+			PgColumnarForgetLoadFingerprints(RelationGetRelid(rel));
 	}
 
 	srel = PgColumnarRelationCreateStorage(*newrlocator, persistence);
@@ -1744,6 +1835,9 @@ pgcolumnar_relation_nontransactional_truncate(Relation rel)
 	 */
 	PgColumnarForgetWriteStateForRelation(RelationGetRelid(rel));
 
+	/* the rows are gone, so the load fingerprints go too (#2318) */
+	PgColumnarForgetLoadFingerprints(RelationGetRelid(rel));
+
 	RelationTruncate(rel, 2);
 	PgColumnarResetMetapage(rel);
 }
@@ -1752,10 +1846,44 @@ pgcolumnar_relation_nontransactional_truncate(Relation rel)
  * miscellaneous callbacks
  * ------------------------------------------------------------------------- */
 
+/*
+ * The table a BRIN bitmap is being built for, while it is (#2108). See
+ * pgcolumnar_brin_getbitmap.
+ */
+static Oid	pgcolumnar_brin_scan_relid = InvalidOid;
+static bool pgcolumnar_relation_is_columnar(Oid relid);
+
 static uint64
 pgcolumnar_relation_size(Relation rel, ForkNumber forkNumber)
 {
 	SMgrRelation srel = RelationGetSmgr(rel);
+
+	/*
+	 * A BRIN bitmap covers the blocks 0 .. RelationGetNumberOfBlocks - 1, and
+	 * a columnar table's item pointers address synthetic blocks, a block per
+	 * 291 row numbers, not the pages of its file. Compressed, the file is far
+	 * smaller: 100,000 rows in 3 pages against 344 synthetic blocks. Answered
+	 * with the file's size, BRIN would leave every row past the third block
+	 * out of the bitmap, and the scan would miss them. While BRIN builds a
+	 * bitmap for this table the answer is the synthetic count instead, the
+	 * blocks of every row number handed out (pgcolumnar_brin_getbitmap). It
+	 * is that count even where the file is larger: a block past it holds no
+	 * row, and through PG 16, which does not mark empty ranges at build, BRIN
+	 * would hand each such block over whole.
+	 */
+	if (forkNumber == MAIN_FORKNUM &&
+		OidIsValid(pgcolumnar_brin_scan_relid) &&
+		RelationGetRelid(rel) == pgcolumnar_brin_scan_relid)
+	{
+		PgColumnarMetapage meta;
+		uint64		rowBlocks;
+
+		PgColumnarReadMetapage(rel, &meta);
+		rowBlocks = (meta.reservedRowNumber + COLUMNAR_VALID_ITEMPOINTER_OFFSETS - 1) /
+			COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
+		rowBlocks = Min(rowBlocks, (uint64) MaxBlockNumber + 1);
+		return rowBlocks * BLCKSZ;
+	}
 
 	/*
 	 * Compute size from smgr directly. We must not call
@@ -2264,8 +2392,17 @@ pgcolumnar_relation_vacuum(Relation rel, COLUMNAR_VACUUM_PARAMS params,
 	 * fine under the ShareUpdateExclusiveLock a plain VACUUM/autovacuum holds,
 	 * concurrent with readers and writers. The space-reclaiming rewrite stays in
 	 * columnar.vacuum (AccessExclusiveLock, the VACUUM-FULL analog).
+	 *
+	 * The fork is bounded by the table's rows, not its highest row number, and
+	 * a fork past the bound is truncated unless VACUUM (TRUNCATE false) or the
+	 * vacuum_truncate reloption says not to, as for heap's trailing pages
+	 * (#2313). core resolved params->truncate from the reloption already.
 	 */
-	uint64		visibleRows = PgColumnarVMSetVisibleForRelation(rel);
+	BlockNumber vmTruncateTo = InvalidBlockNumber;
+	uint64		visibleRows =
+		PgColumnarVMSetVisibleForRelation(rel,
+										  params->truncate != VACOPTVALUE_DISABLED
+										  ? &vmTruncateTo : NULL);
 
 	/*
 	 * Record the result where the planner can see it (#507).
@@ -2343,6 +2480,16 @@ pgcolumnar_relation_vacuum(Relation rel, COLUMNAR_VACUUM_PARAMS params,
 	 */
 	pgcolumnar_leave_lazy_vacuum();
 	PgColumnarRetireFullyDeletedGroups(rel);
+
+	/*
+	 * Shrink an oversized VM fork (#2313) only now, out of PROC_IN_VACUUM:
+	 * its AccessExclusiveLock is WAL-logged for standbys at wal_level >=
+	 * replica, which assigns an xid, and an xid hidden by PROC_IN_VACUUM is
+	 * the hazard pgcolumnar_leave_lazy_vacuum describes. The bound was taken
+	 * before the retirement, so it still covers every bit set above.
+	 */
+	if (vmTruncateTo != InvalidBlockNumber)
+		PgColumnarTruncateVMFork(rel, vmTruncateTo);
 }
 
 /* -------------------------------------------------------------------------
@@ -2956,38 +3103,86 @@ pgcolumnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 	return TM_Ok;
 }
 
+/*
+ * pgcolumnar_relation_copy_data
+ *		ALTER TABLE ... SET TABLESPACE (#2102): copy the relation's storage to a
+ *		new file, as heapam_relation_copy_data does.
+ *
+ *		A byte copy is enough because nothing columnar names the file. The
+ *		storage id is in the metapage, which is copied with the rest of the main
+ *		fork, and every catalog row is keyed by that id or by the relation's oid.
+ *		A projection has a storage id of its own but writes its pages into this
+ *		relation's main fork, so it moves with it. So the storage id is kept,
+ *		unlike relation_set_new_filelocator, which starts empty storage under a
+ *		new one, and no catalog row changes.
+ *
+ *		The shared buffers are flushed first because the copy reads the file.
+ *		RelationCopyStorage WAL-logs every page with log_newpage when the
+ *		relation is permanent and WAL is needed, and syncs the file otherwise.
+ *		The old file is unlinked at commit, the new one at abort.
+ *
+ *		Rows still buffered in this backend's write state are not flushed here:
+ *		they are written at their next flush through the relation as it is then,
+ *		which is the new file after the move and the old one after a rollback.
+ *		Every fork that exists is copied, as heap does, though columnar writes
+ *		only the main fork.
+ */
 static void
 pgcolumnar_relation_copy_data(Relation rel, const RelFileLocator *newrlocator)
 {
-	COLUMNAR_UNSUPPORTED("relation copy (ALTER TABLE SET TABLESPACE)");
+	SMgrRelation dstrel;
+	ForkNumber	forkNum;
+
+	FlushRelationBuffers(rel);
+
+	dstrel = PgColumnarRelationCreateStorage(*newrlocator, rel->rd_rel->relpersistence);
+
+	RelationCopyStorage(RelationGetSmgr(rel), dstrel, MAIN_FORKNUM,
+						rel->rd_rel->relpersistence);
+
+	for (forkNum = MAIN_FORKNUM + 1; forkNum <= MAX_FORKNUM; forkNum++)
+	{
+		if (smgrexists(RelationGetSmgr(rel), forkNum))
+		{
+			smgrcreate(dstrel, forkNum, false);
+			if (RelationIsPermanent(rel) ||
+				(rel->rd_rel->relpersistence == RELPERSISTENCE_UNLOGGED &&
+				 forkNum == INIT_FORKNUM))
+				log_smgrcreate(newrlocator, forkNum);
+			RelationCopyStorage(RelationGetSmgr(rel), dstrel, forkNum,
+								rel->rd_rel->relpersistence);
+		}
+	}
+
+	RelationDropStorage(rel);
+	smgrclose(dstrel);
 }
 
 static void
 pgcolumnar_relation_copy_for_cluster(COLUMNAR_COPY_FOR_CLUSTER_ARGS)
 {
 	/*
-	 * Name every command that reaches here, and name them per major (#399).
+	 * CLUSTER and VACUUM FULL on 15 through 19, and REPACK on 19 (#2103). This
+	 * raised "not supported yet" until then, so vacuumdb --full and clusterdb
+	 * stopped at the first columnar table. See PgColumnarCopyForCluster.
 	 *
-	 * PostgreSQL 19 adds REPACK, which replaces CLUSTER and VACUUM FULL and
-	 * dispatches through this same callback. A 19 user who types REPACK was
-	 * previously told "CLUSTER / VACUUM FULL is not supported yet", naming two
-	 * commands they did not type and, on 19, the superseded ones. The error
-	 * should describe what the user asked for.
-	 *
-	 * The hint matters more than the message: the operation is available, under
-	 * a different name. pgcolumnar.vacuum() reclaims space and the ordering
-	 * functions cluster, so this is a spelling difference rather than a missing
-	 * capability, and the error is where someone will look for that.
+	 * use_sort is not consulted: a btree order is always rebuilt by a sort.
+	 * OldestXmin is not either, because no deleted row is kept for an older
+	 * snapshot; the rewrite xid in the new metapage refuses such a snapshot.
 	 */
-	ereport(ERROR,
-			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 #if PG_VERSION_NUM >= 190000
-			 errmsg("columnar: REPACK, CLUSTER and VACUUM FULL are not supported yet"),
-#else
-			 errmsg("columnar: CLUSTER and VACUUM FULL are not supported yet"),
+	/* set only for REPACK (CONCURRENTLY), which core allows on heap alone */
+	if (snapshot != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("columnar: REPACK (CONCURRENTLY) is not supported")));
 #endif
-			 errhint("Use pgcolumnar.vacuum() to reclaim space, or "
-					 "pgcolumnar.vacuum_sorted() to rewrite in sorted order.")));
+
+	PgColumnarCopyForCluster(OldTable, NewTable, OldIndex, num_tuples,
+							 tups_vacuumed);
+	*tups_recently_dead = 0;
+	*xid_cutoff = InvalidTransactionId;
+	*multi_cutoff = InvalidMultiXactId;
 }
 
 /*
@@ -3633,6 +3828,206 @@ pgcolumnar_scan_sample_next_tuple(TableScanDesc scan,
 }
 
 /* -------------------------------------------------------------------------
+ * bitmap heap scans (#2108)
+ *
+ * A TID bitmap names blocks, and a block of a columnar table is the run of 291
+ * row numbers PgColumnarRowNumberToItemPointer maps to it: row r is offset
+ * r % 291 + 1 of block r / 291. So a bitmap's block is a slice of one row
+ * group, or of two where a group boundary falls inside it, and each of its
+ * rows is fetched exactly as an index scan fetches a row:
+ *
+ *   - visibility first, without decoding anything, through PgColumnarRowIsLive,
+ *     which applies the scan's snapshot, the delete vector and the registry of
+ *     which command wrote a row (#2247); then a deferred slot, which decodes
+ *     the columns the executor asks for when it asks (#157, #2057);
+ *   - a row still in this transaction's write buffer is read from there.
+ *
+ * Decoding is per group, not per row: the deferred decode goes through the
+ * statement's fetch cache, which keeps a group's decoded columns for every
+ * later fetch in that group, and a bitmap hands the rows over in row-number
+ * order, so a group is decoded once while the scan is in it.
+ *
+ * An exact block returns the live rows among its listed offsets. A lossy block
+ * stands for every row of the block: all 291 are tried, the live ones returned,
+ * and the executor rechecks each against the original conditions, which is how
+ * heap treats a lossy page.
+ *
+ * PG 15 to 17 have two callbacks: the executor iterates the bitmap and hands
+ * each block to scan_bitmap_next_block, then calls scan_bitmap_next_tuple for
+ * its rows. PG 18 moved the iteration into the access method: one callback,
+ * reading the iterator the executor leaves in the scan descriptor, and
+ * counting exact and lossy blocks for EXPLAIN ANALYZE itself. Every callback
+ * a major declares is set, or none: a NULL one is a null function-pointer call
+ * in the executor, not an error.
+ * ------------------------------------------------------------------------- */
+
+/*
+ * pgcolumnar_bitmap_begin_block
+ *		Make block `block` the current one: its candidate rows -- every row of
+ *		the block when lossy, else the rows at the listed offsets -- and which
+ *		of them the scan's snapshot sees, settled for the whole block at once.
+ */
+static void
+pgcolumnar_bitmap_begin_block(PgColumnarScanDesc scan, BlockNumber block,
+							  bool lossy, const OffsetNumber *offsets,
+							  int noffsets)
+{
+	Relation	rel = scan->rs_base.rs_rd;
+	uint64		base = (uint64) block * COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
+	int			n = 0;
+	int			i;
+
+	/* refuses a snapshot older than a whole-table rewrite (#2298), once */
+	if (scan->bmStorageId == 0)
+	{
+		scan->bmStorageId = PgColumnarStorageIdForSnapshot(rel,
+														   scan->rs_base.rs_snapshot);
+		scan->bmMarks.parent = scan->scanContext;
+	}
+
+	if (lossy)
+	{
+		for (i = 0; i < (int) COLUMNAR_VALID_ITEMPOINTER_OFFSETS; i++)
+			if (base + i >= COLUMNAR_FIRST_ROW_NUMBER)
+				scan->bmRows[n++] = base + i;
+	}
+	else
+	{
+		for (i = 0; i < noffsets; i++)
+		{
+			OffsetNumber off = offsets[i];
+
+			/* an offset no columnar item pointer has (#2058) */
+			if (off < FirstOffsetNumber ||
+				off > COLUMNAR_VALID_ITEMPOINTER_OFFSETS ||
+				base + (off - FirstOffsetNumber) < COLUMNAR_FIRST_ROW_NUMBER)
+				continue;
+			scan->bmRows[n++] = base + (off - FirstOffsetNumber);
+		}
+	}
+
+	PgColumnarRowsLive(rel, scan->rs_base.rs_snapshot, scan->bmStorageId,
+					   scan->bmRows, n, scan->bmLive, &scan->bmMarks);
+	scan->bmCount = n;
+	scan->bmNext = 0;
+	scan->bmHaveBlock = true;
+}
+
+/*
+ * pgcolumnar_bitmap_next_in_block
+ *		The next row of the current block the snapshot sees, or false when the
+ *		block has no more. A live row goes into the slot deferred, its
+ *		visibility marked settled; a row the catalog does not hold may still be
+ *		in this transaction's write buffer, read from there as an index fetch
+ *		reads it.
+ */
+static bool
+pgcolumnar_bitmap_next_in_block(PgColumnarScanDesc scan, TupleTableSlot *slot)
+{
+	Relation	rel = scan->rs_base.rs_rd;
+	Snapshot	snapshot = scan->rs_base.rs_snapshot;
+
+	while (scan->bmNext < scan->bmCount)
+	{
+		int			i = scan->bmNext++;
+		uint64		rowNumber = scan->bmRows[i];
+
+		if (scan->bmLive[i])
+		{
+			PgColumnarSlotStoreDeferred(slot, rel, snapshot, rowNumber);
+			((PgColumnarSlot *) slot)->settledStorageId = scan->bmStorageId;
+		}
+		else
+		{
+			ExecClearTuple(slot);
+			if (!PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
+											   slot->tts_values, slot->tts_isnull))
+				continue;
+			ExecStoreVirtualTuple(slot);
+		}
+
+		PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
+		slot->tts_tableOid = RelationGetRelid(rel);
+		pgstat_count_heap_fetch(rel);
+		return true;
+	}
+
+	ExecClearTuple(slot);
+	return false;
+}
+
+#if PG_VERSION_NUM < 180000
+static bool
+pgcolumnar_scan_bitmap_next_block(TableScanDesc sscan,
+								  struct TBMIterateResult *tbmres)
+{
+	PgColumnarScanDesc scan = (PgColumnarScanDesc) sscan;
+
+	pgcolumnar_bitmap_begin_block(scan, tbmres->blockno, tbmres->ntuples < 0,
+								  tbmres->offsets, Max(tbmres->ntuples, 0));
+	return scan->bmCount > 0;
+}
+
+static bool
+pgcolumnar_scan_bitmap_next_tuple(TableScanDesc sscan,
+								  struct TBMIterateResult *tbmres,
+								  TupleTableSlot *slot)
+{
+	PgColumnarScanDesc scan = (PgColumnarScanDesc) sscan;
+
+	if (!scan->bmHaveBlock)
+		return false;
+	return pgcolumnar_bitmap_next_in_block(scan, slot);
+}
+#else
+static bool
+pgcolumnar_scan_bitmap_next_tuple(TableScanDesc sscan, TupleTableSlot *slot,
+								  bool *recheck, uint64 *lossy_pages,
+								  uint64 *exact_pages)
+{
+	PgColumnarScanDesc scan = (PgColumnarScanDesc) sscan;
+
+	for (;;)
+	{
+		TBMIterateResult tbmres;
+		OffsetNumber offsets[TBM_MAX_TUPLES_PER_PAGE];
+		int			noffsets = 0;
+
+		CHECK_FOR_INTERRUPTS();
+
+		if (scan->bmHaveBlock)
+		{
+			*recheck = scan->bmRecheck;
+			if (pgcolumnar_bitmap_next_in_block(scan, slot))
+				return true;
+			scan->bmHaveBlock = false;
+		}
+
+		if (scan->bmDone || tbm_exhausted(&sscan->st.rs_tbmiterator) ||
+			!tbm_iterate(&sscan->st.rs_tbmiterator, &tbmres))
+		{
+			scan->bmDone = true;
+			ExecClearTuple(slot);
+			return false;
+		}
+
+		if (!tbmres.lossy)
+			noffsets = tbm_extract_page_tuple(&tbmres, offsets,
+											  TBM_MAX_TUPLES_PER_PAGE);
+		scan->bmRecheck = tbmres.recheck;
+		pgcolumnar_bitmap_begin_block(scan, tbmres.blockno, tbmres.lossy,
+									  offsets, noffsets);
+
+		/* counted as heap counts them: every block the bitmap hands over */
+		if (tbmres.lossy)
+			(*lossy_pages)++;
+		else
+			(*exact_pages)++;
+	}
+}
+#endif
+
+/* -------------------------------------------------------------------------
  * the routine
  * ------------------------------------------------------------------------- */
 
@@ -3692,22 +4087,19 @@ static const TableAmRoutine pgcolumnar_am_methods = {
 	.relation_estimate_size = pgcolumnar_relation_estimate_size,
 
 	/*
-	 * NO BITMAP-SCAN CALLBACK IS SET, AND THE PLANNER IS WHAT MAKES THAT SAFE.
-	 * GIN and BRIN are bitmap-only, so with no callback here no bitmap path is
-	 * generated and neither index can be chosen (#1143). Measured: with
-	 * enable_seqscan off on 200,000 rows the plan is a Seq Scan reported
-	 * "Disabled: true", while the same data on heap gives a Bitmap Heap Scan.
-	 *
-	 * ANYONE IMPLEMENTING THIS MUST SET EVERY CALLBACK THE MAJOR DEFINES, and
-	 * the set is not the same on all of them: 15 to 17 declare
-	 * scan_bitmap_next_block and scan_bitmap_next_tuple, 18 removed the former
-	 * in the read-stream rework and declares only the latter.
-	 *
-	 * A HALF-IMPLEMENTATION CRASHES RATHER THAN ERRORS. table_scan_bitmap_*
-	 * guards only against logical decoding and then calls through the pointer,
-	 * so a NULL member is a null function-pointer call in the executor.
-	 * Reported by @jdatcmd.
+	 * Bitmap heap scans (#2108), every callback the major declares: 15 to 17
+	 * have scan_bitmap_next_block and scan_bitmap_next_tuple, 18 removed the
+	 * former in the read-stream rework and changed the latter. Setting only
+	 * some of them would be a null function-pointer call in the executor, not
+	 * an error, because table_scan_bitmap_* call through the pointer. With
+	 * them set, the planner builds bitmap paths, so GIN and BRIN indexes and
+	 * BitmapOr/BitmapAnd become usable.
 	 */
+#if PG_VERSION_NUM < 180000
+	.scan_bitmap_next_block = pgcolumnar_scan_bitmap_next_block,
+#endif
+	.scan_bitmap_next_tuple = pgcolumnar_scan_bitmap_next_tuple,
+
 	.scan_sample_next_block = pgcolumnar_scan_sample_next_block,
 	.scan_sample_next_tuple = pgcolumnar_scan_sample_next_tuple,
 };
@@ -3919,6 +4311,58 @@ pgcolumnar_narrow_index_scan(IndexScanState *node)
 	cslot->narrowed = true;
 }
 
+/*
+ * pgcolumnar_narrow_bitmap_scan
+ *		The same for a bitmap heap scan (#2108), whose rows are fetched through
+ *		the same deferred slot. The argument above holds unchanged; the node
+ *		evaluates three expressions against its scan slot: its target list,
+ *		its filter, and the original index conditions it rechecks a lossy
+ *		block's rows against (bitmapqualorig).
+ */
+static void
+pgcolumnar_narrow_bitmap_scan(BitmapHeapScanState *node)
+{
+	BitmapHeapScan *plan = (BitmapHeapScan *) node->ss.ps.plan;
+	TupleTableSlot *slot = node->ss.ss_ScanTupleSlot;
+	Index		scanrelid = plan->scan.scanrelid;
+	PgColumnarSlot *cslot;
+	Bitmapset  *attrs = NULL;
+	Bitmapset  *wanted = NULL;
+	MemoryContext oldContext;
+	int			x = -1;
+
+	if (slot == NULL || slot->tts_ops != &PgColumnarSlotOps)
+		return;
+	if (node->ss.ps.ps_ProjInfo == NULL)
+		return;
+
+	oldContext = MemoryContextSwitchTo(node->ss.ps.state->es_query_cxt);
+	pull_varattnos((Node *) plan->scan.plan.targetlist, scanrelid, &attrs);
+	pull_varattnos((Node *) plan->scan.plan.qual, scanrelid, &attrs);
+	pull_varattnos((Node *) plan->bitmapqualorig, scanrelid, &attrs);
+
+	while ((x = bms_next_member(attrs, x)) >= 0)
+	{
+		AttrNumber	att = x + FirstLowInvalidHeapAttributeNumber;
+
+		if (att == InvalidAttrNumber)
+		{
+			bms_free(wanted);
+			bms_free(attrs);
+			MemoryContextSwitchTo(oldContext);
+			return;
+		}
+		if (att > 0)
+			wanted = bms_add_member(wanted, att - 1);
+	}
+	bms_free(attrs);
+	MemoryContextSwitchTo(oldContext);
+
+	cslot = (PgColumnarSlot *) slot;
+	cslot->wanted = wanted;
+	cslot->narrowed = true;
+}
+
 static bool
 pgcolumnar_narrow_index_scans(PlanState *ps, void *context)
 {
@@ -3926,7 +4370,108 @@ pgcolumnar_narrow_index_scans(PlanState *ps, void *context)
 		return false;
 	if (IsA(ps, IndexScanState))
 		pgcolumnar_narrow_index_scan((IndexScanState *) ps);
+	else if (IsA(ps, BitmapHeapScanState))
+		pgcolumnar_narrow_bitmap_scan((BitmapHeapScanState *) ps);
 	return planstate_tree_walker(ps, pgcolumnar_narrow_index_scans, context);
+}
+
+/* -------------------------------------------------------------------------
+ * bitmap scans at executor start (#2108)
+ * ------------------------------------------------------------------------- */
+
+/*
+ * pgcolumnar_brin_getbitmap
+ *		bringetbitmap, with the table's block count taken from its row numbers
+ *		(see pgcolumnar_relation_size). BRIN asks RelationGetNumberOfBlocks of
+ *		the table once, to bound its walk over the block ranges, and that is
+ *		the only question it asks of the table's size.
+ */
+static int64
+pgcolumnar_brin_getbitmap(IndexScanDesc scan, TIDBitmap *tbm)
+{
+	Oid			heapOid = scan->indexRelation->rd_index->indrelid;
+	Oid			saved = pgcolumnar_brin_scan_relid;
+	int64		n;
+
+	if (!pgcolumnar_relation_is_columnar(heapOid))
+		return bringetbitmap(scan, tbm);
+
+	pgcolumnar_brin_scan_relid = heapOid;
+	PG_TRY();
+	{
+		n = bringetbitmap(scan, tbm);
+	}
+	PG_FINALLY();
+	{
+		pgcolumnar_brin_scan_relid = saved;
+	}
+	PG_END_TRY();
+
+	return n;
+}
+
+/*
+ * pgcolumnar_route_brin_index
+ *		Route a BRIN index on a columnar table to pgcolumnar_brin_getbitmap.
+ *
+ *		The relcache entry's rd_indam is pointed at a copy of BRIN's routine,
+ *		allocated in the entry's own rd_indexcxt, so this changes that one
+ *		index in this backend and nothing else. A relcache rebuild brings back
+ *		BRIN's own routine, which is why this runs when every plan starts:
+ *		each BitmapIndexScan node of a starting plan is routed before any of
+ *		them runs, and the index stays open, so not rebuilt, until the plan
+ *		ends. A parallel worker starts its plan through the same hook.
+ */
+static void
+pgcolumnar_route_brin_index(Relation indexRel)
+{
+	IndexAmRoutine *routine;
+
+	if (indexRel == NULL || indexRel->rd_indam == NULL ||
+		indexRel->rd_index == NULL)
+		return;
+	if (indexRel->rd_indam->amgetbitmap != bringetbitmap)
+		return;
+	if (!pgcolumnar_relation_is_columnar(indexRel->rd_index->indrelid))
+		return;
+
+	/*
+	 * A copy, never the struct itself: from PG 19 rd_indam points at BRIN's
+	 * own const routine, shared by every BRIN index.
+	 */
+	routine = MemoryContextAlloc(indexRel->rd_indexcxt, sizeof(IndexAmRoutine));
+	memcpy(routine, indexRel->rd_indam, sizeof(IndexAmRoutine));
+	routine->amgetbitmap = pgcolumnar_brin_getbitmap;
+	indexRel->rd_indam = routine;
+}
+
+static bool
+pgcolumnar_prepare_bitmap_scans(PlanState *ps, void *context)
+{
+	if (ps == NULL)
+		return false;
+	if (IsA(ps, BitmapIndexScanState))
+		pgcolumnar_route_brin_index(((BitmapIndexScanState *) ps)->biss_RelationDesc);
+#if PG_VERSION_NUM < 180000
+	else if (IsA(ps, BitmapHeapScanState))
+	{
+		BitmapHeapScanState *node = (BitmapHeapScanState *) ps;
+		Relation	rel = node->ss.ss_currentRelation;
+
+		/*
+		 * No prefetching through 17. The executor prefetches the blocks the
+		 * bitmap names with PrefetchBuffer, as if they were pages of the
+		 * file, and a columnar block is not: past the first segment's 131,072
+		 * blocks (38,141,952 row numbers) mdprefetch opens a segment that does
+		 * not exist and raises an error. Prefetching the file's pages at those
+		 * numbers would be wasted I/O anyway. Read before the first row, and
+		 * the same in every parallel worker, which runs this hook too.
+		 */
+		if (rel != NULL && pgcolumnar_relation_is_columnar(RelationGetRelid(rel)))
+			node->prefetch_maximum = 0;
+	}
+#endif
+	return planstate_tree_walker(ps, pgcolumnar_prepare_bitmap_scans, context);
 }
 
 /* -------------------------------------------------------------------------
@@ -3998,6 +4543,10 @@ pgcolumnar_executor_start(QueryDesc *queryDesc, int eflags)
 	 */
 	if (pgcolumnar_enable_column_projection && queryDesc->planstate != NULL)
 		pgcolumnar_narrow_index_scans(queryDesc->planstate, NULL);
+
+	/* #2108: BRIN on a columnar table, and no executor prefetch through 17 */
+	if (queryDesc->planstate != NULL)
+		pgcolumnar_prepare_bitmap_scans(queryDesc->planstate, NULL);
 }
 
 /* -------------------------------------------------------------------------
@@ -4725,6 +5274,18 @@ pgcolumnar_follow_column_rename(Oid relid, const char *oldName, const char *newN
 	{
 		Oid			kid = lfirst_oid(lc);
 
+		/*
+		 * A pgcolumnar partitioned parent has no mark and no projections, but
+		 * its defaults name columns too (#2115), and a new partition copies
+		 * them.
+		 */
+		if (get_rel_relkind(kid) == RELKIND_PARTITIONED_TABLE &&
+			OidIsValid(PgColumnarAmOid()) && get_rel_relam(kid) == PgColumnarAmOid())
+		{
+			PgColumnarRenameDeclaredSortByColumn(kid, oldName, newName);
+			continue;
+		}
+
 		if (!PgColumnarIsColumnarRelation(kid))
 			continue;
 
@@ -4777,6 +5338,216 @@ pgcolumnar_typed_tables(Oid typeOid)
 	return result;
 }
 
+/*
+ * A publication cannot carry a pgcolumnar table's changes (#2106).
+ *
+ * Logical decoding emits no change for a pgcolumnar table: its data reaches WAL
+ * as full-page images, which carry no tuple structure (#754, docs/limitations.md,
+ * test/logical_decoding_source.sh). PostgreSQL nevertheless admits the table to a
+ * publication, and the subscriber's initial COPY makes it look replicated. Every
+ * later INSERT, UPDATE and DELETE is then missing on the subscriber, and neither
+ * side logs anything. Core refuses an unlogged table for the same kind of reason.
+ *
+ * How the table got in decides refuse or warn:
+ *
+ *   - NAMED, in FOR TABLE, ADD TABLE or SET TABLE: refused, before the statement
+ *     runs. That covers the partitions of a named partitioned table, and the
+ *     inheritance children of a parent named without ONLY, because core publishes
+ *     those as well. The user asked for exactly this, and it cannot work.
+ *   - COVERED, by FOR ALL TABLES or TABLES IN SCHEMA: a WARNING after the
+ *     statement, naming what it brought in. Refusing would make FOR ALL TABLES
+ *     unusable in any database that holds one pgcolumnar table, and before PG 19
+ *     core has no way to leave a table out of it.
+ *
+ * "Brought in" is measured, not inferred from the parse tree: the publication's
+ * membership is read before and after the statement through
+ * pg_get_publication_tables, which is core's own answer, so PG 19's EXCEPT and
+ * publish_via_partition_root are honoured without re-implementing them, and
+ * re-adding a schema the publication already covers warns about nothing.
+ *
+ * Skipped under binary upgrade: pg_upgrade replays a publication that an older
+ * version admitted, and refusing it there would fail the whole upgrade.
+ *
+ * Known gaps, stated in docs/limitations.md and pinned in
+ * test/publication_guard.sh: a pgcolumnar table created after a FOR ALL TABLES or
+ * TABLES IN SCHEMA publication exists, and a published table converted with SET
+ * ACCESS METHOD, enter the publication with no notice.
+ */
+#define PGC_PUBLICATION_HINT \
+	"Use physical replication for pgcolumnar tables, or capture their changes " \
+	"into a heap table with a row trigger and publish that table."
+
+/* names listed in a coverage warning before the rest are only counted */
+#define PGC_PUBLICATION_NAMES_SHOWN 20
+
+static void
+pgcolumnar_reject_publishing_columnar(List *pubobjects)
+{
+	ListCell   *lc;
+
+	if (IsBinaryUpgrade)
+		return;
+
+	foreach(lc, pubobjects)
+	{
+		PublicationObjSpec *obj = lfirst_node(PublicationObjSpec, lc);
+		RangeVar   *rv;
+		Oid			relid;
+		List	   *kin;
+		ListCell   *lc2;
+
+		/* the parser has already resolved CONTINUATION entries to a type */
+		if (obj->pubobjtype != PUBLICATIONOBJ_TABLE || obj->pubtable == NULL ||
+			obj->pubtable->relation == NULL)
+			continue;
+		rv = obj->pubtable->relation;
+
+		/* a missing relation is core's to report */
+		relid = RangeVarGetRelid(rv, NoLock, true);
+		if (!OidIsValid(relid))
+			continue;
+
+		/*
+		 * Core publishes every partition of a partitioned table, ONLY or not,
+		 * and every inheritance child of a parent named without ONLY. Reading
+		 * pg_inherits takes no lock of its own; core locks them all next.
+		 */
+		if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE || rv->inh)
+			kin = find_all_inheritors(relid, NoLock, NULL);
+		else
+			kin = list_make1_oid(relid);
+
+		foreach(lc2, kin)
+		{
+			Oid			kid = lfirst_oid(lc2);
+
+			/*
+			 * Permanent ordinary tables only: core refuses a materialized view,
+			 * an unlogged and a temporary table itself, with its own message.
+			 */
+			if (get_rel_relkind(kid) != RELKIND_RELATION ||
+				get_rel_persistence(kid) != RELPERSISTENCE_PERMANENT ||
+				!PgColumnarIsColumnarRelation(kid))
+				continue;
+
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot add relation \"%s\" to publication",
+							get_rel_name(relid)),
+					 errdetail("Relation \"%s\" is a pgcolumnar table. Logical decoding "
+							   "emits no change for a pgcolumnar table, so a subscriber "
+							   "would receive its initial copy and no later change.",
+							   get_rel_name(kid)),
+					 errhint(PGC_PUBLICATION_HINT)));
+		}
+		list_free(kin);
+	}
+}
+
+/*
+ * The publication's members that matter here, as SQL: every pgcolumnar table it
+ * publishes (kind 'c', partitions of a published root included) and every table
+ * of the pgcolumnar catalog (kind 'k'). Catalog-qualified throughout, so a
+ * search_path cannot redirect it.
+ */
+static char *
+pgcolumnar_publication_members_sql(const char *pubname)
+{
+	return psprintf("SELECT c.oid, c.oid::pg_catalog.regclass::pg_catalog.text AS name, "
+					"       CASE WHEN c.relam = %u THEN 'c' ELSE 'k' END AS kind "
+					"FROM pg_catalog.pg_publication p "
+					"CROSS JOIN LATERAL pg_catalog.pg_get_publication_tables(p.pubname::pg_catalog.text) g "
+					"CROSS JOIN LATERAL (SELECT g.relid UNION "
+					"                    SELECT t.relid FROM pg_catalog.pg_partition_tree(g.relid) t "
+					"                    WHERE t.isleaf) x(relid) "
+					"JOIN pg_catalog.pg_class c ON c.oid = x.relid "
+					"WHERE p.pubname = %s AND c.relkind = 'r' AND "
+					"      (c.relam = %u OR c.relnamespace = "
+					"       (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = 'pgcolumnar'))",
+					PgColumnarAmOid(), quote_literal_cstr(pubname), PgColumnarAmOid());
+}
+
+/* -> the members above as an oid[] literal, "{}" when there are none */
+static char *
+pgcolumnar_publication_members(const char *pubname)
+{
+	MemoryContext callerCxt = CurrentMemoryContext;
+	char	   *result = "{}";
+
+	if (IsBinaryUpgrade || !OidIsValid(PgColumnarAmOid()))
+		return result;
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "pgcolumnar: SPI_connect failed");
+	if (SPI_execute(psprintf("SELECT pg_catalog.array_agg(m.oid)::pg_catalog.text FROM (%s) m",
+							 pgcolumnar_publication_members_sql(pubname)),
+					false, 1) == SPI_OK_SELECT && SPI_processed == 1)
+	{
+		char	   *v = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+
+		if (v != NULL)
+			result = MemoryContextStrdup(callerCxt, v);
+	}
+	SPI_finish();
+	return result;
+}
+
+/* warn about the pgcolumnar tables the statement brought into the publication */
+static void
+pgcolumnar_warn_publication_coverage(const char *pubname, const char *before)
+{
+	uint64		i;
+
+	if (IsBinaryUpgrade || !OidIsValid(PgColumnarAmOid()))
+		return;
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "pgcolumnar: SPI_connect failed");
+	if (SPI_execute(psprintf("SELECT z.kind, pg_catalog.count(*), "
+							 "       pg_catalog.string_agg(z.name, ', ' ORDER BY z.name) "
+							 "         FILTER (WHERE z.rn <= %d) "
+							 "FROM (SELECT m.*, pg_catalog.row_number() OVER "
+							 "        (PARTITION BY m.kind ORDER BY m.name) AS rn "
+							 "      FROM (%s) m WHERE NOT (m.oid = ANY (%s::pg_catalog.oid[]))) z "
+							 "GROUP BY z.kind ORDER BY z.kind",
+							 PGC_PUBLICATION_NAMES_SHOWN,
+							 pgcolumnar_publication_members_sql(pubname),
+							 quote_literal_cstr(before)),
+					false, 0) != SPI_OK_SELECT)
+		elog(ERROR, "pgcolumnar: reading the members of publication \"%s\" failed", pubname);
+
+	for (i = 0; i < SPI_processed; i++)
+	{
+		HeapTuple	tup = SPI_tuptable->vals[i];
+		TupleDesc	desc = SPI_tuptable->tupdesc;
+		char	   *kind = SPI_getvalue(tup, desc, 1);
+		long		n = strtol(SPI_getvalue(tup, desc, 2), NULL, 10);
+		char	   *names = SPI_getvalue(tup, desc, 3);
+
+		if (strcmp(kind, "c") == 0)
+		{
+			char	   *more = n > PGC_PUBLICATION_NAMES_SHOWN
+				? psprintf(", and %ld more", n - PGC_PUBLICATION_NAMES_SHOWN) : "";
+
+			ereport(WARNING,
+					(errmsg("publication \"%s\" covers pgcolumnar tables, whose changes "
+							"logical decoding does not emit", pubname),
+					 errdetail("Covered: %s%s. A subscriber receives their initial copy "
+							   "and no later change.", names, more),
+					 errhint(PGC_PUBLICATION_HINT)));
+		}
+		else
+			ereport(WARNING,
+					(errmsg("publication \"%s\" covers the %ld tables of the pgcolumnar catalog",
+							pubname, n),
+					 errdetail("They hold pgcolumnar's internal metadata, so a subscriber "
+							   "receives internal records rather than rows of any table."),
+					 errhint("To leave them out, list the published tables explicitly or "
+							 "with FOR TABLES IN SCHEMA.")));
+	}
+	SPI_finish();
+}
+
 static void
 pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 						 bool readOnlyTree, ProcessUtilityContext context,
@@ -4785,6 +5556,10 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 {
 	Node	   *parsetree = pstmt->utilityStmt;
 	List	   *collationsBefore = NIL;
+	const char *pubName = NULL;
+	char	   *pubBefore = NULL;
+	PgColumnarOptionsWork *optWork;
+	bool		optSkip = false;
 
 	/*
 	 * Start from empty, but only for the OUTERMOST statement: a statement that
@@ -4794,6 +5569,28 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 	if (pgcolumnar_utility_depth == 0)
 		pgcolumnar_forget_rewritten();
 	pgcolumnar_utility_depth++;
+
+	/*
+	 * pgcolumnar's storage options in CREATE TABLE ... WITH and ALTER TABLE ...
+	 * SET/RESET (#2115). Core would refuse the names, so they are taken out of
+	 * a COPY of the statement here and stored through set_options after it; see
+	 * columnar_reloptions.c. The copy is fresh, so core may scribble on it.
+	 */
+	{
+		Node	   *stripped = parsetree;
+
+		optWork = PgColumnarOptionsBefore(&stripped, &optSkip);
+		if (stripped != parsetree)
+		{
+			PlannedStmt *copy = makeNode(PlannedStmt);
+
+			memcpy(copy, pstmt, sizeof(PlannedStmt));
+			copy->utilityStmt = stripped;
+			pstmt = copy;
+			parsetree = stripped;
+			readOnlyTree = false;
+		}
+	}
 
 	/* read-only inspection, so readOnlyTree needs no copy of the tree */
 	if (parsetree != NULL && IsA(parsetree, AlterTableStmt))
@@ -4805,21 +5602,53 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 		collationsBefore = pgcolumnar_collations_before(stmt);
 	}
 
+	/*
+	 * #2106: a named pgcolumnar table is refused before the statement runs, and
+	 * the membership is read now so the warning below names only what the
+	 * statement brought in. A DROP brings nothing in.
+	 */
+	if (parsetree != NULL && IsA(parsetree, CreatePublicationStmt))
+	{
+		CreatePublicationStmt *stmt = (CreatePublicationStmt *) parsetree;
+
+		pgcolumnar_reject_publishing_columnar(stmt->pubobjects);
+		pubName = stmt->pubname;
+		pubBefore = "{}";
+	}
+	else if (parsetree != NULL && IsA(parsetree, AlterPublicationStmt) &&
+			 ((AlterPublicationStmt *) parsetree)->action != AP_DropObjects)
+	{
+		AlterPublicationStmt *stmt = (AlterPublicationStmt *) parsetree;
+
+		pgcolumnar_reject_publishing_columnar(stmt->pubobjects);
+		pubName = stmt->pubname;
+		pubBefore = pgcolumnar_publication_members(pubName);
+	}
+
 	PG_TRY();
 	{
-		if (prev_process_utility_hook)
+		/* an ALTER TABLE whose every subcommand was a pgcolumnar option */
+		if (optSkip)
+			;
+		else if (prev_process_utility_hook)
 			prev_process_utility_hook(pstmt, queryString, readOnlyTree, context,
 									  params, queryEnv, dest, qc);
 		else
 			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
 									params, queryEnv, dest, qc);
+		PgColumnarOptionsAfter(optWork);
 	}
 	PG_CATCH();
 	{
+		PgColumnarOptionsAbort(optWork);
 		pgcolumnar_utility_depth--;
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	/* #2106: after the statement, so a publication that errored warns about nothing */
+	if (pubName != NULL)
+		pgcolumnar_warn_publication_coverage(pubName, pubBefore);
 
 	/* #1327: after the statement, so a change that errored leaves nothing */
 	pgcolumnar_forget_changed_collations(collationsBefore);
@@ -5221,6 +6050,10 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 	if (access == OAT_POST_CREATE && classId == ConstraintRelationId)
 		pgcolumnar_reject_fk_to_columnar(objectId);
 
+	/* the relation a CREATE TABLE ... WITH (...) made (#2115) */
+	if (access == OAT_POST_CREATE && classId == RelationRelationId && subId == 0)
+		PgColumnarNoteCreatedRelation(objectId);
+
 	/*
 	 * A dropped column frees its name, so the ordering mark must stop naming
 	 * it (#2069), and so must the declared retention (#2070). See
@@ -5235,6 +6068,21 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 	{
 		char		relkind = get_rel_relkind(objectId);
 		char	   *attname;
+
+		/*
+		 * A pgcolumnar partitioned parent holds no storage, but may hold
+		 * defaults for its new partitions (#2115), and their ttl_column is a
+		 * name like any other: the drop must not leave it for a partition
+		 * created later to inherit.
+		 */
+		if (relkind == RELKIND_PARTITIONED_TABLE &&
+			OidIsValid(PgColumnarAmOid()) && get_rel_relam(objectId) == PgColumnarAmOid())
+		{
+			attname = get_attname(objectId, (AttrNumber) subId, true);
+			if (attname != NULL)
+				PgColumnarForgetRetentionColumn(objectId, attname);
+			return;
+		}
 
 		if ((relkind != RELKIND_RELATION && relkind != RELKIND_MATVIEW) ||
 			!PgColumnarIsColumnarRelation(objectId))
@@ -5294,14 +6142,27 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 		 * RELKIND_HAS_STORAGE. That macro also admits indexes, sequences and
 		 * toast relations, none of which can carry pgcolumnar options or
 		 * storage, and widening to them would be a claim this change has not
-		 * measured. A partitioned table is excluded by both, and must stay
-		 * excluded: it has no storage, so an options row on one could never be
-		 * read.
+		 * measured.
+		 *
+		 * And a PARTITIONED table (#2115). It has no storage, but a pgcolumnar
+		 * parent may hold an options row: the defaults its new partitions
+		 * take. Its relcache entry has no table AM (rd_tableam is set only for
+		 * relkinds with one), so the storage branch below passes it by and
+		 * only the options cleanup runs -- for any partitioned table, whatever
+		 * its access method now is, for the reason that cleanup gives about SET
+		 * ACCESS METHOD.
 		 */
 		{
 			char		relkind = get_rel_relkind(objectId);
 
-			if (relkind != RELKIND_RELATION && relkind != RELKIND_MATVIEW)
+			/*
+			 * A load into a partitioned table records its fingerprint on that
+			 * table (#2318). The partitioned table goes on to the options
+			 * cleanup below, which forgets that fingerprint along with its
+			 * options row (#2115), under the same catalog gating.
+			 */
+			if (relkind != RELKIND_RELATION && relkind != RELKIND_MATVIEW &&
+				relkind != RELKIND_PARTITIONED_TABLE)
 				return;
 		}
 
@@ -5384,6 +6245,8 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 			{
 				PgColumnarDeleteOptions(objectId);
 				PgColumnarDeleteProjectionDeclarationsForRel(objectId);
+				/* and the files parallel_copy loaded into it (#2318) */
+				PgColumnarForgetLoadFingerprints(objectId);
 			}
 		}
 

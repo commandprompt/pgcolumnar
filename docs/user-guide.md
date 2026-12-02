@@ -391,7 +391,9 @@ table pgcolumnar.zone_map:     INSERT: ... minimum[bytea]:'\x0100000000000000' .
 table pgcolumnar.delete_vector: UPDATE: ... bitmap[bytea]:'\x03' deleted_count[integer]:2
 ```
 
-Exclude the `pgcolumnar` schema from any publication.
+Exclude the `pgcolumnar` schema from any publication. A `FOR ALL TABLES` publication
+warns that it covers them, and a publication that names a columnar table is
+refused (#2106, see [limitations](limitations.md#replication-and-backup)).
 
 To capture the changes themselves, write them to a heap table with a row trigger
 and decode that table. Row triggers fire on columnar tables and see the same
