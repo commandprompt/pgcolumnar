@@ -3026,10 +3026,19 @@ guard_tests 915
 # cluster_tests 7424 -> 7426 for #2102's review round: the visibility-map fork moves with the table (vm_is_visible
 # on blocks 1 to 9 of a vacuumed table, the same after the move) and its premise. By collection over the cluster
 # files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7426 -> 7444 for #2122's 18 tests in the new test_parquet_float16.py: a pyarrow FLOAT16 column holding
+# cluster_tests 7426 -> 7474 for #2108's 48 tests in the new test_bitmap_scan.py: 9 premises, 13 plans (BRIN, GIN
+# twice, BitmapOr, BitmapAnd, lossy, nested loop, semi-join, parallel, cursor, isolation, and the buffer arm's two
+# lossy blocks), 19 answers compared with heap (BRIN three ways, GIN three ways, BitmapOr, BitmapAnd, lossy, two
+# rescans, parallel, prefetch on and off, writes in the transaction, a cursor, three isolation levels), 2 block
+# counts, the decode counter, 3 buffer checks and the crash count, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7474 -> 7476 for #2108's review round: the prefetch arm again inside a scalar subquery and a
+# MATERIALIZED CTE, which the executor-start walk reaches only through initPlans and subPlans. By collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7476 -> 7494 for #2122's 18 tests in the new test_parquet_float16.py: a pyarrow FLOAT16 column holding
 # all 65536 half-precision bit patterns and 4 NULLs reads into real and double precision through read_parquet (PLAIN
 # and dictionary-encoded), import_parquet and a foreign table, equal by md5 to Python's float16 -> float32 conversion;
 # parquet_schema advises real; literal edge values, NULLs and a list into real[]; integer is refused with 42804 and
 # bytea still reads the raw bytes, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
 # derives it).
-cluster_tests 7444
+cluster_tests 7494

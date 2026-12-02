@@ -264,7 +264,8 @@ def p5(pgc_cluster):
                   "SELECT pgcolumnar.vacuum('vi')")
             # enable_seqscan alone leaves the custom scan cheapest, so the lookups would
             # never read vi_a_idx: the custom scan is switched off too, and the plan read
-            idx = ("SET enable_seqscan = off", "SET pgcolumnar.enable_custom_scan = off")
+            idx = ("SET enable_seqscan = off", "SET enable_bitmapscan = off",
+                   "SET pgcolumnar.enable_custom_scan = off")
             r["vi_count"] = _qn(conn, "SELECT count(*) FROM vi")
             vi_plan = _lines(conn, "EXPLAIN (COSTS OFF) SELECT b FROM vi WHERE a = 12345", idx)
             r["vi_plan"] = vi_plan if isinstance(vi_plan, str) else (

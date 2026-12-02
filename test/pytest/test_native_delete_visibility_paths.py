@@ -107,6 +107,7 @@ def test_native_delete_visibility_paths(pgc_conn, expect):
     expect.num(got, LIVE, "sequential scan sees the live set (row-emitting path)")
 
     types, got = _run(pgc_conn, schema, [NO_COLUMNAR, "SET enable_seqscan=off",
+                                 "SET enable_bitmapscan=off",
                                  "SET enable_indexonlyscan=off"],
                       "SELECT count(*) FROM t WHERE id >= 0")
     print(f"-- index/bitmap: {' > '.join(types)}")
@@ -114,6 +115,7 @@ def test_native_delete_visibility_paths(pgc_conn, expect):
     expect.num(got, LIVE, "index / bitmap scan sees the live set")
 
     types, got = _run(pgc_conn, schema, [NO_COLUMNAR, "SET enable_seqscan=off",
+                                 "SET enable_bitmapscan=off",
                                  "SET enable_indexonlyscan=on"],
                       "SELECT count(id) FROM t WHERE id >= 0")
     print(f"-- index-only: {' > '.join(types)}")
