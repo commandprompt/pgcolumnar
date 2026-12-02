@@ -3001,11 +3001,56 @@ guard_tests 915
 # (96), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
 # cluster_tests 7312 -> 7316 for the review of #2321: per node, a cursor closed before COMMIT and one open at COMMIT
 # leave no relcache reference leak warning (4), by collection over the cluster files.
-# cluster_tests 7316 -> 7357 for #2103's 41 tests in the new test_vacuum_full.py: VACUUM FULL against a heap copy
+# cluster_tests 7316 -> 7321 for #2104: test_tablesample.py's 8 tests, which pinned the 0A000 refusal, become 13 that
+# pin the sample, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7321 -> 7354 for #2105's 33 tests in the new test_unlogged.py: CREATE UNLOGGED TABLE and its init
+# fork, the WAL of a load against a logged table's, DML, an index and a projection against heap, SET LOGGED, SET
+# UNLOGGED and SET ACCESS METHOD, a clean restart, a dedup parallel_copy, partitions, an immediate stop and what the
+# table reads and takes after it, and a second one. test_am_contracts.py keeps its test count: the two unlogged
+# refusals were assertions inside test_the_documented_refusals_change_nothing. By collection over the cluster files
+# (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7354 -> 7358 for #2105's review round: concurrent first writers after a crash in
+# test_unlogged.py (its premise, every session committing, every row once, one storage row). By collection over
+# the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7358 -> 7394 for #2166's 36 tests in the new test_moved_row_conflict.py: DO NOTHING at REPEATABLE
+# READ and SERIALIZABLE on a row compact_rewrite or recluster moved skips, as heap does; a row committed after the
+# snapshot still fails; a row merge_small_groups moved; a row moved twice; a scan under the old snapshot; the stale index entry reindexed away; the
+# rewrite's own inserts; frozen sources; a copy deleted afterwards; across the xid wraparound; and the catalog reads
+# of one DO NOTHING, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7394 -> 7424 for #2102's 30 tests in the new test_set_tablespace.py: an empty table moved and back,
+# a multi-group table with deletes against its heap copy, its storage id, its indexes, a second move and the files it
+# leaves, a projection, ALTER TABLE ALL IN TABLESPACE, a rollback inside and around the move, TRUNCATE, writes and a
+# rewrite after it, a standby and an immediate stop. test_am_contracts.py keeps its test count: the SET TABLESPACE
+# refusal was one assertion inside test_the_documented_refusals_change_nothing. By collection over the cluster files
+# (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7424 -> 7426 for #2102's review round: the visibility-map fork moves with the table (vm_is_visible
+# on blocks 1 to 9 of a vacuumed table, the same after the move) and its premise. By collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7426 -> 7474 for #2108's 48 tests in the new test_bitmap_scan.py: 9 premises, 13 plans (BRIN, GIN
+# twice, BitmapOr, BitmapAnd, lossy, nested loop, semi-join, parallel, cursor, isolation, and the buffer arm's two
+# lossy blocks), 19 answers compared with heap (BRIN three ways, GIN three ways, BitmapOr, BitmapAnd, lossy, two
+# rescans, parallel, prefetch on and off, writes in the transaction, a cursor, three isolation levels), 2 block
+# counts, the decode counter, 3 buffer checks and the crash count, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7474 -> 7476 for #2108's review round: the prefetch arm again inside a scalar subquery and a
+# MATERIALIZED CTE, which the executor-start walk reaches only through initPlans and subPlans. By collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7476 -> 7509 for #2318's 33 tests in test_parallel_copy_dedup.py: TRUNCATE, DROP, their
+# rollbacks, the non-transactional TRUNCATE, rewrites that keep the rows, and partitions. By collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7509 -> 7604 for #2115's 95 tests in the new test_create_with_options.py, one per check so a build
+# without the feature reports every red by name: the reader (2); each of the nine options given in CREATE TABLE ...
+# WITH, with its effect on the next write beside a control table (26); the row WITH writes equals set_options' and
+# stays out of pg_class.reloptions, default_table_access_method, a temporary table, IF NOT EXISTS and CREATE TABLE AS
+# (9); the refusals (8) and each of eight bad values refused alike by WITH, ALTER TABLE ... SET and set_options (8);
+# ALTER TABLE ... SET and RESET (15); a partitioned parent without pgcolumnar (2); the server-major premise (1); a
+# pgcolumnar parent's defaults reaching new partitions, PG 17 on (18); and a pg_dump round trip (6), by collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7604 -> 7645 for #2103's 41 tests in the new test_vacuum_full.py: VACUUM FULL against a heap copy
 # (rows, new storage, dead versions, size, VERBOSE counts, old catalog rows, relfrozenxid, pgcolumnar.vacuum's
 # layout), CLUSTER (order, zone-map pruning, indisclustered, a descending index, a bare CLUSTER, GiST), indexes and
 # a UNIQUE index, a projection, vacuumdb --full and clusterdb, a rollback and failures part way, the pending-trigger
 # and transaction-block controls, older snapshots and an immediate stop. test_native_repack.py stays one test and
 # test_rewrite_storage_oid.py keeps its cases: their VACUUM FULL and CLUSTER arms changed what they assert. By
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7357
+cluster_tests 7645

@@ -77,21 +77,17 @@ pgcolumnar_read_stream_next(ReadStream *stream, void *private_data,
 #endif
 
 /*
- * PgColumnarWriteNewMetapage
- *		Initialize a freshly created relation's storage: block 0 holds the
- *		metapage with the initial reserved values from spec 3, block 1 is
- *		reserved and left empty. Written with a WAL full-page image and an
- *		immediate sync because the new storage does not pass through shared
- *		buffers here.
+ * write_new_metapage
+ *		Write block 0 (the metapage) and block 1 (reserved, empty) of a fresh
+ *		fork, with a WAL full-page image of each when needsWAL, and sync it,
+ *		because the new storage does not pass through shared buffers here.
  */
-void
-PgColumnarWriteNewMetapage(const RelFileLocator *newrlocator,
-						 SMgrRelation srel, char persistence,
-						 uint64 storageId)
+static void
+write_new_metapage(SMgrRelation srel, ForkNumber forkNum, uint64 storageId,
+				   bool unloggedReset, bool needsWAL)
 {
 	Page		page = PgColumnarAllocPage();
 	PgColumnarMetapage *meta;
-	bool		needsWAL = (persistence == RELPERSISTENCE_PERMANENT);
 
 	/* block 0: metapage */
 	PageInit(page, BLCKSZ, 0);
@@ -102,27 +98,102 @@ PgColumnarWriteNewMetapage(const RelFileLocator *newrlocator,
 	meta->reservedStripeId = 1;
 	meta->reservedRowNumber = COLUMNAR_FIRST_ROW_NUMBER;
 	meta->reservedOffset = COLUMNAR_FIRST_LOGICAL_OFFSET;
-	meta->unloggedReset = false;
+	meta->unloggedReset = unloggedReset;
 	((PageHeader) page)->pd_lower =
 		((char *) meta - (char *) page) + sizeof(PgColumnarMetapage);
 
 	if (needsWAL)
-		log_newpage(&COLUMNAR_SMGR_LOCATOR(srel), MAIN_FORKNUM,
+		log_newpage(&COLUMNAR_SMGR_LOCATOR(srel), forkNum,
 					COLUMNAR_METAPAGE_BLOCKNO, page, true);
 	PageSetChecksumInplace(page, COLUMNAR_METAPAGE_BLOCKNO);
-	smgrextend(srel, MAIN_FORKNUM, COLUMNAR_METAPAGE_BLOCKNO, page, true);
+	smgrextend(srel, forkNum, COLUMNAR_METAPAGE_BLOCKNO, page, true);
 
 	/* block 1: reserved, empty */
 	PageInit(page, BLCKSZ, 0);
 	if (needsWAL)
-		log_newpage(&COLUMNAR_SMGR_LOCATOR(srel), MAIN_FORKNUM,
+		log_newpage(&COLUMNAR_SMGR_LOCATOR(srel), forkNum,
 					COLUMNAR_EMPTY_BLOCKNO, page, true);
 	PageSetChecksumInplace(page, COLUMNAR_EMPTY_BLOCKNO);
-	smgrextend(srel, MAIN_FORKNUM, COLUMNAR_EMPTY_BLOCKNO, page, true);
+	smgrextend(srel, forkNum, COLUMNAR_EMPTY_BLOCKNO, page, true);
 
-	smgrimmedsync(srel, MAIN_FORKNUM);
+	smgrimmedsync(srel, forkNum);
 
 	pfree(page);
+}
+
+/*
+ * PgColumnarWriteNewMetapage
+ *		Initialize a freshly created relation's main fork: block 0 holds the
+ *		metapage with the initial reserved values from spec 3, block 1 is
+ *		reserved and left empty. WAL-logged only for a permanent relation.
+ */
+void
+PgColumnarWriteNewMetapage(const RelFileLocator *newrlocator,
+						 SMgrRelation srel, char persistence,
+						 uint64 storageId)
+{
+	write_new_metapage(srel, MAIN_FORKNUM, storageId, false,
+					   persistence == RELPERSISTENCE_PERMANENT);
+}
+
+/*
+ * PgColumnarWriteInitForkMetapage (#2105)
+ *		Write an unlogged relation's init fork: the same two blocks as a new
+ *		main fork, but naming NO storage id (0) and with unloggedReset set.
+ *
+ * Crash recovery replaces an unlogged relation's main fork with a copy of its
+ * init fork (ResetUnloggedRelations). The catalog rows keyed by the storage id
+ * the main fork named are ordinary logged heap rows, so they survive that, and
+ * they point at data that is gone. A reset metapage names storage id 0, which
+ * no catalog row is ever keyed by (the sequence starts at 10000000000, and the
+ * catalog writers refuse 0), so the reset table reads empty with no other step.
+ * The flag tells the first writer to move the table to a fresh storage id
+ * before it writes anything: PgColumnarPrepareUnloggedWrite.
+ *
+ * Always WAL-logged, like any init fork, whatever the relation's persistence:
+ * recovery has to be able to rebuild it.
+ */
+void
+PgColumnarWriteInitForkMetapage(SMgrRelation srel)
+{
+	write_new_metapage(srel, INIT_FORKNUM, 0, true, true);
+}
+
+/*
+ * PgColumnarSetUnloggedStorage (#2105)
+ *		Point a reset unlogged relation's metapage at storageId, keeping or
+ *		clearing unloggedReset. Only the two fields change; the reserved
+ *		high-water marks stay as the writers left them.
+ *
+ * Not WAL-logged: the relation is unlogged, so its main fork is not, and a
+ * crash replaces this page with the init fork's anyway. RelationNeedsWAL is
+ * still asked, so a mistaken call on a permanent relation stays crash-safe.
+ */
+void
+PgColumnarSetUnloggedStorage(Relation rel, uint64 storageId, bool unloggedReset)
+{
+	Buffer		buffer;
+	Page		page;
+	PgColumnarMetapage *meta;
+
+	buffer = ReadBuffer(rel, COLUMNAR_METAPAGE_BLOCKNO);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	page = BufferGetPage(buffer);
+	meta = PgColumnarMetapagePointer(page);
+
+	START_CRIT_SECTION();
+	meta->storageId = storageId;
+	meta->unloggedReset = unloggedReset;
+	MarkBufferDirty(buffer);
+	if (RelationNeedsWAL(rel))
+	{
+		XLogRecPtr	recptr = log_newpage_buffer(buffer, true);
+
+		PageSetLSN(page, recptr);
+	}
+	END_CRIT_SECTION();
+
+	UnlockReleaseBuffer(buffer);
 }
 
 /*

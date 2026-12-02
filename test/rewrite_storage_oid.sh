@@ -215,10 +215,11 @@ check "and a rewrite through the parent still repoints every partition's storage
 #             changed is there: the new column, filled for every row, the new
 #             type, the access method after the round trip.
 #
-# Two forms are REFUSED today and rewrite nothing: SET UNLOGGED, and so SET
-# UNLOGGED then SET LOGGED. Their arms accept exactly two outcomes per statement:
-# the exact refusal (0A000 and its message), or success. VACUUM FULL and CLUSTER
-# were refused the same way until #2103, and now must rewrite like the others. Both read "refused or ok"; anything else, a crash or another error,
+# Since #2105 SET UNLOGGED succeeds, and since #2103 VACUUM FULL and CLUSTER
+# must rewrite like the others. The SET UNLOGGED arms (and SET UNLOGGED then SET
+# LOGGED) still accept exactly two outcomes per statement: the exact refusal
+# (0A000 and its message), or success. Both read "refused or ok"; anything
+# else, a crash or another error,
 # reads as itself. Either way the rest of the value must hold, so the day a form
 # is allowed, the arm says the rewrite it then does keeps every row and value.
 #

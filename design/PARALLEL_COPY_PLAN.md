@@ -243,8 +243,9 @@ lands in one logical target and either all commit or none do.
 > only**; staging is future work with its own plan and crash-safety proof.
 
 WAL: neither mode skips WAL in v1 (the measured profile showed WAL is not the
-pole — encode is — so unlogged staging is deferred; it is also blocked today by
-"unlogged columnar tables are not supported").
+pole — encode is — so unlogged staging is deferred. It was also blocked by
+"unlogged columnar tables are not supported" until #2105, which allows unlogged
+columnar tables).
 
 ## Correctness & tests (`test/parallel_copy.sh`)
 
