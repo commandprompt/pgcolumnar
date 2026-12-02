@@ -63,6 +63,7 @@ SUITES=(
 	base_scan_io
 	batch_fold_explain
 	bench_guards
+	bitmap_scan
 	bloom_lazy
 	bloom_setting
 	bloom_sizing

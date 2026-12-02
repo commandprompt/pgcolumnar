@@ -2995,4 +2995,10 @@ guard_tests 915
 # deadlock a writer; inside REPEATABLE READ it refuses past its snapshot (40001); it works around an open DELETE;
 # it refuses with a pending deferred trigger (55006); and the argument checks, by collection over the cluster files
 # (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7214
+# cluster_tests 7214 -> 7262 for #2108's 48 tests in the new test_bitmap_scan.py: 9 premises, 13 plans (BRIN, GIN
+# twice, BitmapOr, BitmapAnd, lossy, nested loop, semi-join, parallel, cursor, isolation, and the buffer arm's two
+# lossy blocks), 19 answers compared with heap (BRIN three ways, GIN three ways, BitmapOr, BitmapAnd, lossy, two
+# rescans, parallel, prefetch on and off, writes in the transaction, a cursor, three isolation levels), 2 block
+# counts, the decode counter, 3 buffer checks and the crash count, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7262

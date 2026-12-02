@@ -199,13 +199,14 @@ psql_run "DROP INDEX IF EXISTS iam_probe;"
 # THE OTHER HALF OF THE PAGE'S CLAIM, and the reason the range methods are on it.
 # An overlap query has no scan-side pruning, so the index is not an optimisation
 # here, it is the only fast path. This asserts the plan rather than the timing.
+# Since #2108 the planner may reach it through a bitmap scan of the same index.
 check "an overlap query reaches the row through a GiST index" \
 	"$(q "SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off;
 		DROP INDEX IF EXISTS iam_probe;
 		CREATE INDEX iam_probe ON iam USING gist (span);
 		EXPLAIN (COSTS OFF) SELECT count(*) FROM iam
 		 WHERE span && tstzrange('2020-01-01 02:00','2020-01-01 03:00');" |
-		grep -cE 'Index (Only )?Scan using iam_probe')" \
+		grep -cE 'Index (Only )?Scan using iam_probe|Bitmap Index Scan on iam_probe')" \
 	"1"
 
 pgc_summary

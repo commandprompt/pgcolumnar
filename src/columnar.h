@@ -981,6 +981,29 @@ extern bool PgColumnarReadRowByNumberCols(Relation rel, Snapshot snapshot,
 										bool *nulls, Bitmapset *needed);
 
 /* Is the row visible? Decodes nothing. */
+/*
+ * The delete_vector rows of the last row group a bitmap scan's blocks were in
+ * (#2108), so the blocks of one group read them once. Zeroed by the caller.
+ */
+typedef struct PgColumnarGroupMarks
+{
+	MemoryContext parent;		/* the caller's: outlives every block */
+	MemoryContext cx;			/* holds marks; NULL until first used */
+	bool		valid;
+	uint64		storageId;
+	uint64		groupNumber;
+	uint64		firstRowNumber;
+	uint64		rowCount;
+	List	   *marks;			/* DeleteVectorMetadata *, in cx */
+} PgColumnarGroupMarks;
+
+extern void PgColumnarRowsLive(Relation rel, Snapshot snapshot, uint64 storageId,
+							   const uint64 *rows, int nrows, bool *live,
+							   PgColumnarGroupMarks *memo);
+extern bool PgColumnarDecodeLiveRowCols(Relation rel, Snapshot snapshot,
+										uint64 storageId, uint64 rowNumber,
+										Datum *values, bool *nulls,
+										Bitmapset *needed);
 extern bool PgColumnarRowIsLive(Relation rel, Snapshot snapshot,
 							  uint64 rowNumber);
 

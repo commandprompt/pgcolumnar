@@ -90,7 +90,8 @@ default changes and the silent-wrong-results gaps cannot hide.
 - Add a native row-group branch to `ColumnarReadRowByNumber`: map a row number to
   its row group (via `first_row_number` / `row_count` in `pgcolumnar.row_group`),
   load the group, and reconstruct the row, reusing the D3/D4 decode. This unlocks
-  index scan, bitmap scan, and unique / primary-key enforcement on native.
+  index scan and unique / primary-key enforcement on native. (It did not unlock
+  bitmap scans: the access method set no bitmap callback until #2108.)
 - No default change yet. Validated by the native-mode index and unique suites.
 
 ### D6b. Native delete and update (interim row mask by row group)
