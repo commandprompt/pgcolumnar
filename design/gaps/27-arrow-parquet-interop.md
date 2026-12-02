@@ -18,7 +18,9 @@ libarrow/libparquet build or link dependency; pyarrow/DuckDB are test oracles
 only). What shipped:
 
 - **Export** — `columnar.export_arrow` (hand-rolled Arrow IPC / FlatBuffers) and
-  `columnar.export_parquet` (hand-rolled Thrift + Snappy). Scalars (int2/4/8,
+  `columnar.export_parquet` (hand-rolled Thrift; Snappy, the default, or
+  gzip, zstd or lz4_raw pages, dictionary-encoded where smaller, since #2116).
+  Before #2116 the export wrote uncompressed PLAIN pages only. Scalars (int2/4/8,
   float4/8, bool, text/varchar, bytea, date/time/timestamp[tz], uuid, numeric,
   json), **1-D arrays** (Arrow List / Parquet LIST), and **composites** (Arrow
   Struct / Parquet group), with nulls at every level.

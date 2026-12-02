@@ -34,4 +34,16 @@ extern bool PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srcl
 									  size_t usize, StringInfo scratch,
 									  const uint8 **out, size_t *outlen);
 
+/*
+ * Compress one page body for the writer (#2116), appending the result to out.
+ * level is the codec's own level, already validated by the caller, or 0 for
+ * the codec's default. Ereports when the build does not carry the codec's
+ * library, which PgColumnarParquetCodecBuilt answers in advance.
+ */
+extern void PgColumnarParquetCompress(int codec, int level, const char *src,
+									  size_t srclen, StringInfo out);
+
+/* true when this build can write (and read) the codec */
+extern bool PgColumnarParquetCodecBuilt(int codec);
+
 #endif							/* PGCOLUMNAR_PARQUET_CODEC_H */

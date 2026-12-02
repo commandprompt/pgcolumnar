@@ -432,7 +432,15 @@ behaviour, the source of that number is named.
 - [384. test_vacuum_full.py: VACUUM FULL and CLUSTER rewrite a columnar table](#384-test_vacuum_fullpy-vacuum-full-and-cluster-rewrite-a-columnar-table)
 - [385. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows](#385-test_vacuum_vm_sizepy-vacuum-bounds-the-visibility-map-by-the-tables-rows)
 - [386. test_parquet_text_types.py: numeric, json and jsonb held as text read back from Parquet](#386-test_parquet_text_typespy-numeric-json-and-jsonb-held-as-text-read-back-from-parquet)
-- [387. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table](#387-test_index_concurrentlypy-create-index-concurrently-and-reindex-concurrently-on-a-columnar-table)
+- [387. test_publication_guard.py: a publication that names a pgcolumnar table is refused, and one that covers one warns](#387-test_publication_guardpy-a-publication-that-names-a-pgcolumnar-table-is-refused-and-one-that-covers-one-warns)
+- [388. test_parquet_bind_by_name.py: read_parquet and the Parquet foreign table bind columns by name](#388-test_parquet_bind_by_namepy-read_parquet-and-the-parquet-foreign-table-bind-columns-by-name)
+- [389. test_parquet_float16.py: a Parquet FLOAT16 column reads as real or double precision](#389-test_parquet_float16py-a-parquet-float16-column-reads-as-real-or-double-precision)
+- [390. test_parquet_encodings.py: the DELTA and BYTE_STREAM_SPLIT value encodings read as pyarrow reads them](#390-test_parquet_encodingspy-the-delta-and-byte_stream_split-value-encodings-read-as-pyarrow-reads-them)
+- [391. test_parquet_export_codecs.py: compression and dictionary encoding in the Parquet files we export](#391-test_parquet_export_codecspy-compression-and-dictionary-encoding-in-the-parquet-files-we-export)
+- [392. test_parallel_copy_csv.py: parallel_copy reads CSV and takes COPY's options](#392-test_parallel_copy_csvpy-parallel_copy-reads-csv-and-takes-copys-options)
+- [393. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index](#393-test_parquet_skip_indexpy-the-parquet-foreign-table-skips-by-text-statistics-bloom-filters-and-the-page-index)
+- [394. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#394-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
+- [395. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table](#395-test_index_concurrentlypy-create-index-concurrently-and-reindex-concurrently-on-a-columnar-table)
 
 ## 1. How to read a test in here
 
@@ -8361,7 +8369,7 @@ The pytest twin of `test/pg_dump_roundtrip.sh` (ported for #1341), every check b
 
 ## 151. test_pg_upgrade.py: a columnar table survives pg_upgrade
 
-The pytest twin of `test/pg_upgrade.sh` (ported for #1341), every check by the shell's name. A cluster on an older major gets a columnar table with non-default options, deletes and an index; it is upgraded with pg_upgrade into an empty cluster on the new major, and the row count, the content byte for byte, the options, the index and writability must all survive. The index arm runs with the columnar scan off and must take the index: right after pg_upgrade there are no planner statistics, the planner took the columnar scan for the range, and the arm passed with the index dropped.
+The pytest twin of `test/pg_upgrade.sh` (ported for #1341), every check by the shell's name. A cluster on an older major gets a columnar table with non-default options, deletes and an index; it is upgraded with pg_upgrade into an empty cluster on the new major, and the row count, the content byte for byte, the options, the index and writability must all survive. The index arm runs with the columnar scan off and must take the index: right after pg_upgrade there are no planner statistics, the planner took the columnar scan for the range, and the arm passed with the index dropped. The old cluster also holds a publication whose heap member was converted with `SET ACCESS METHOD pgcolumnar` (#2106, review of #2325). pg_upgrade replays that membership as `ALTER PUBLICATION ... ADD TABLE ONLY`, so with the publication guard's `IsBinaryUpgrade` exemption removed the upgrade fails and the arm goes red.
 
 Like the shell it needs TWO majors: the new one is `--pg-config`, the old one `PGC_UPGRADE_FROM_PG_CONFIG`, and the test builds and installs the extension for the old one from a copy of the tree. The matrix runs one major at a time, so there it declines, and `expected_unrunnable.txt` lists it for every major.
 
@@ -8369,7 +8377,7 @@ Like the shell it needs TWO majors: the new one is `--pg-config`, the old one `P
 
 | test | what it holds |
 | --- | --- |
-| `test_pg_upgrade_preserves_a_columnar_table` | pg_upgrade exits 0, and the upgraded table keeps its rows, content, options and index, and takes writes |
+| `test_pg_upgrade_preserves_a_columnar_table` | pg_upgrade exits 0, and the upgraded table keeps its rows, content, options and index, and takes writes; a publication holding a published heap table converted to pgcolumnar still lists it, with its rows (#2106: the guard's binary-upgrade exemption) |
 
 ## 152. test_replication.py: physical replication and standby redo
 
@@ -12302,7 +12310,7 @@ Every test makes one check, by the shell's name. Readings are computed once, in 
 | `test_no_sql_block_holds_a_postgresql_conf_line` | no sql block in the documents holds a postgresql.conf line: a setting name and `=` at the fence's own indent, or a `-- postgresql.conf` comment (#2093). A fence opens at any indent and `sql` matches in any case (#2191) |
 | `test_the_conf_guard_reads_indented_and_upper_case_sql_fences` | the guard on a fixture whose answer is known: it finds the setting lines under a column-one ```` ```sql ````, an indented ```` ```sql ```` and a ```` ```SQL ````, and not a continuation line indented past its fence or a setting under an indented ```` ```conf ```` (#2191) |
 | `test_the_how_to_load_section_names_both_files` | premise: the how-to's load section names a CSV file and a parallel_copy file |
-| `test_the_how_to_parallel_copy_does_not_read_the_csv` | the how-to's parallel_copy example does not read the CSV file its COPY example loads, because parallel_copy reads text format only (#2093) |
+| `test_the_how_to_parallel_copy_reads_the_csv_with_its_options` | the how-to's parallel_copy example reads the CSV file its COPY example loads, with `format => 'csv'` and `header => true`, now that parallel_copy takes COPY's options (#2110; it read text format only, #2093) |
 | `test_every_parallel_copy_section_names_both_settings` | the parallel_copy sections of the how-to, the user guide and the SQL reference each name `max_prepared_transactions` and `max_worker_processes` (#2093) |
 
 ## 280. test_audit.py: the bug-audit regressions hold, and each refusal is its own guard's
@@ -12435,6 +12443,8 @@ Every test makes one check under the shell's name, over counts the module fixtur
 
 The twin of `test/fuzz_parquet.sh`. Seeds from `test/parquet_corpus.py` are kept only when `parquet_schema` renders their column list; each iteration mutates one with `test/parquet_mutate.py` and feeds it to parquet_schema, read_parquet and import_parquet, classified from the server log first and the client's error second. A column that `parquet_schema` reports as `composite (...)` is declared with a composite type created from that field list (#1920), and the struct seed must then read the answer computed from the values the corpus writes. Every such type must be created; a failure is a named check that shows the error.
 
+Six seeds store their column in DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY or BYTE_STREAM_SPLIT, uncompressed (#2125). Each must read as pyarrow's rewrite of it does. After the schema sweep, the first 24 bytes of each one's encoded values (past the levels) are swept: one copy per byte, set to 0xFF and with its high bit flipped. Every read is classified and every clean read judged, as for the random mutants.
+
 ### Every test
 
 Every test makes one check under the shell's name, over counts the module fixture gathers in one run, and declines under the shell's pgc_skip name without pyarrow.
@@ -12455,6 +12465,8 @@ Every test makes one check under the shell's name, over counts the module fixtur
 | `test_every_read_that_differed_from_the_seed_was_judged` | every read that differed from the seed was judged |
 | `test_every_schema_sweep_copy_ran_its_read` | every schema-sweep copy ran its read |
 | `test_the_result_oracle_compared_some_answers` | the result oracle compared some answers |
+| `test_every_pristine_encoding_seed_reads_as_pyarrows_rewrite_does` | every pristine DELTA and BYTE_STREAM_SPLIT seed reads as pyarrow's rewrite does (#2125); red on main, which refuses all six |
+| `test_every_encoding_payload_sweep_copy_ran_its_read` | every encoding payload-sweep copy ran its read (#2125) |
 
 ## 286. test_native_compact.py: online compaction retires only what every snapshot agrees is dead
 
@@ -16719,7 +16731,371 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, 
 | `test_pyarrow_bad_utf8_into_numeric` | a cell with an invalid UTF-8 sequence raises 22021 when read into numeric. Under T2 it raised 22P02 |
 | `test_pyarrow_bad_utf8_into_jsonb` | a cell with an invalid UTF-8 sequence raises 22021 when read into jsonb |
 
-## 387. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table
+## 387. test_publication_guard.py: a publication that names a pgcolumnar table is refused, and one that covers one warns
+
+The twin of `test/publication_guard.sh`, with the same 32 check names, plus `test_pubg_test_decoding_is_installed`, which passes where the shell's `pgc_skip` records nothing (#2106). Logical decoding emits no change for a pgcolumnar table, and PostgreSQL still admitted one to a publication: the subscriber's initial sync copied its rows, and every later change was missing with no error. pgcolumnar's ProcessUtility hook now refuses a pgcolumnar table NAMED in `FOR TABLE`, `ADD TABLE` or `SET TABLE` (0A000, before the statement runs), including a partition of a named partitioned table and an inheritance child of a parent named without `ONLY`. For `FOR ALL TABLES` and `TABLES IN SCHEMA` it reads the publication's membership through `pg_get_publication_tables` before and after the statement, and warns about the pgcolumnar tables, and the pgcolumnar catalog tables, that the statement brought in.
+
+A private cluster at `wal_level=logical`. Every message is read from the server's diagnostics and laid out as psql prints it at `VERBOSITY verbose`, so both harnesses compare the same strings. The premise measures the gap with the test_decoding plugin: the heap control's insert decodes, the pgcolumnar table's INSERT, UPDATE and DELETE do not. Two gaps are pinned as assertions (a table created after `FOR ALL TABLES`, and `SET ACCESS METHOD` on a published table).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, with the same checks red in each: on main the 17 checks of the refusals and warnings are red; with the partition and inheritance walk removed, the two parent refusals; with the walk taken even for `ONLY`, the `ONLY` arm; with the membership before an ALTER taken as empty, the two no-notice ALTER arms; with the catalog warning removed, the two FOR ALL TABLES warning-count and catalog arms; with the pre-check skipped for ALTER, the ADD TABLE and SET TABLE refusals and the membership after them; with the name cap lifted, the 21-table arm.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_pubg_test_decoding_is_installed` | test_decoding.so is not installed; build contrib/test_decoding |
+| `test_pubg_server_runs_at_wal_level_logical` | premise: the server is running at wal_level=logical |
+| `test_pubg_fixture_access_methods` | premise: col_t, s_mix.col_s, pp_col and ih_col are pgcolumnar, heap_t and pp_heap are heap |
+| `test_pubg_heap_control_decodes` | premise: decoding carries the heap control's insert |
+| `test_pubg_columnar_changes_do_not_decode` | premise: decoding carries no INSERT, UPDATE or DELETE of the pgcolumnar table |
+| `test_pubg_create_for_table_refused` | CREATE PUBLICATION FOR TABLE a pgcolumnar table is refused with 0A000, naming the table |
+| `test_pubg_refusal_detail` | the refusal says a subscriber would get the initial copy and no later change |
+| `test_pubg_refusal_hint` | the refusal's hint names the documented alternatives |
+| `test_pubg_refused_create_leaves_nothing` | the refused CREATE PUBLICATION leaves no publication behind |
+| `test_pubg_heap_beside_columnar_still_refused` | a heap table listed beside the pgcolumnar table does not carry it past the refusal |
+| `test_pubg_add_table_refused` | ALTER PUBLICATION ADD TABLE a pgcolumnar table is refused with 0A000, naming the table |
+| `test_pubg_add_table_leaves_members` | and the publication keeps only its heap table |
+| `test_pubg_set_table_refused` | ALTER PUBLICATION SET TABLE a pgcolumnar table is refused with 0A000, naming the table |
+| `test_pubg_partitioned_parent_refused` | FOR TABLE a partitioned table with a pgcolumnar partition is refused, naming the partition |
+| `test_pubg_inheritance_parent_refused` | FOR TABLE an inheritance parent with a pgcolumnar child is refused, naming the child |
+| `test_pubg_inheritance_parent_only_accepted` | FOR TABLE ONLY that inheritance parent is accepted with no notice, and publishes the parent alone |
+| `test_pubg_heap_tables_accepted` | FOR TABLE heap tables alone is accepted with no notice |
+| `test_pubg_heap_schema_accepted` | FOR TABLES IN SCHEMA a schema of heap tables is accepted with no notice |
+| `test_pubg_schema_accepted_with_warning` | FOR TABLES IN SCHEMA a schema holding a pgcolumnar table is accepted with one warning |
+| `test_pubg_schema_warning_text` | the schema warning names the pgcolumnar table and the documented alternatives |
+| `test_pubg_add_schema_warns` | ALTER PUBLICATION ADD TABLES IN SCHEMA warns, naming the pgcolumnar table it brings in |
+| `test_pubg_set_same_schema_is_quiet` | setting the schema a publication already covers brings nothing in, and gives no notice |
+| `test_pubg_warning_caps_the_names` | a schema of 21 pgcolumnar tables warns naming the first 20 and counting the rest |
+| `test_pubg_catalog_has_tables` | premise: the pgcolumnar catalog has tables |
+| `test_pubg_all_tables_accepted_with_two_warnings` | FOR ALL TABLES is accepted with two warnings |
+| `test_pubg_all_tables_names_columnar_tables` | the FOR ALL TABLES warning names every pgcolumnar table it covers |
+| `test_pubg_all_tables_catalog_warning` | the second warning says FOR ALL TABLES covers the pgcolumnar catalog tables |
+| `test_pubg_catalog_count_is_real` | the catalog count is what the publication really carries |
+| `test_pubg_all_tables_keeps_heap` | the heap tables are still in the FOR ALL TABLES publication |
+| `test_pubg_gap_late_table` | known gap: a pgcolumnar table created after FOR ALL TABLES joins it with no notice |
+| `test_pubg_gap_set_access_method` | known gap: SET ACCESS METHOD pgcolumnar on a published heap table gives no notice |
+| `test_pubg_add_heap_beside_columnar_member` | adding a heap table to a publication that already holds a pgcolumnar table is accepted with no notice |
+| `test_pubg_drop_table_allowed` | ALTER PUBLICATION DROP TABLE takes a pgcolumnar table out with no notice |
+
+## 388. test_parquet_bind_by_name.py: read_parquet and the Parquet foreign table bind columns by name
+
+The twin of `test/parquet_bind_by_name.sh`, with the same 44 check names (#2109). `build_imp_targets` bound the declared columns to the file's leaf columns by position, so a subset failed, another order failed when the types differed, and two same-typed columns declared in the other order came back swapped with no error. Each declared column now binds the file column of the same name (`pq_match_column`): a top-level column, or a nested element by the dotted path `parquet_schema` lists. A missing name raises 42703, a name two columns share 42702, a file column two declared columns bind 42701, and a composite whose field names differ from its struct's leaves 42804. `match_by 'name_ci'` folds ASCII case and `match_by 'position'` keeps the old binding, for `read_parquet(path, match_by)` and the foreign table option alike. `import_parquet` and `read_parquet(path, field_ids)` are unchanged, and each has a control arm. Every read is an md5 of its rows against the source table, or against the VALUES a pyarrow file was written from. The pyarrow arms run pyarrow as a subprocess and decline by their own names without it, as the shell skips them (#1215).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, the same names in each: main's `src` reddens 35, the headline among them (it reads the names swapped, with no error); with by-name binding never taken (M1) 30; with the ambiguity refusal dropped, the last match winning (M2) 3, the 42702 arms; with a composite field not checked against its struct field's name (M3) 1; with a leaf bound twice not refused (M4) 2, which then fail as XX001 deep in the decode, blaming the file; with `name_ci` compared case-sensitively (M5) 3; with the foreign table ignoring its `match_by` option (M6) 1; with names matched against top-level columns only (M7) 3. The 9 that nothing reddens are the 6 premises and the three controls: `import_parquet` stays positional, a declared list of lists is still refused, and `read_parquet(path, field_ids)` still binds by id.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_export_parquet_writes_every_row` | premise: export_parquet writes every source row |
+| `test_premise_schema_lists_six_columns` | premise: parquet_schema lists the source's six columns in table order |
+| `test_premise_first_and_last_names_differ` | premise: first_name differs from last_name on every source row |
+| `test_premise_names_file` | premise: export_parquet writes the two-column names file |
+| `test_swapped_same_type_names` | read_parquet binds swapped same-type names by name |
+| `test_subset` | read_parquet reads a subset of the columns |
+| `test_every_column_in_another_order` | read_parquet reads every column in another order |
+| `test_match_by_name_is_the_default` | match_by => 'name' binds as the default does |
+| `test_missing_column_sqlstate` | a declared column missing from the file raises 42703 |
+| `test_missing_column_message` | the missing-column error names the column |
+| `test_default_refuses_renamed_columns` | the default refuses names the file lacks, which position would have read (42703) |
+| `test_match_by_position` | match_by => 'position' keeps the positional binding |
+| `test_unknown_match_by` | an unknown match_by value raises 22023 |
+| `test_untyped_field_id_literal` | an untyped field-id literal is refused as a match_by value |
+| `test_unquoted_name_misses_mixed_case` | an unquoted name does not bind a mixed-case file column (42703) |
+| `test_quoted_name_binds_mixed_case` | a quoted name binds the mixed-case file column |
+| `test_name_ci` | match_by => 'name_ci' binds an unquoted name to the mixed-case column |
+| `test_case_sensitive_tells_apart` | case-sensitive binding tells apart two columns that differ only in case |
+| `test_name_ci_ambiguous` | name_ci refuses a name two file columns share apart from case (42702) |
+| `test_two_declared_bind_one` | two declared columns that bind one file column raise 42701 |
+| `test_premise_nested_schema` | premise: parquet_schema lists the struct, the top-level id, the list and the second struct |
+| `test_top_level_name_not_struct_field` | a top-level name binds the top-level column, not a struct field of that name |
+| `test_composite_and_list_by_name` | a composite and a list bind by name in another order |
+| `test_dotted_path_scalar` | a dotted path binds one struct field as a scalar |
+| `test_composite_field_names` | a composite whose field names differ from the struct's raises 42804 |
+| `test_composite_and_path_one_leaf` | a composite and a dotted path that bind one leaf raise 42701 |
+| `test_directory_shared_columns` | a directory whose files add a column reads the shared columns by name |
+| `test_directory_added_column` | a directory read declaring the added column raises 42703 on the file that lacks it |
+| `test_fdw_swapped_names` | a foreign table binds swapped same-type names by name |
+| `test_fdw_subset` | a foreign table reads a subset in another order |
+| `test_fdw_predicate` | a predicate on a foreign table's by-name column returns the source's rows |
+| `test_fdw_explain` | EXPLAIN reads one of a subset foreign table's two columns |
+| `test_fdw_position` | a foreign table with match_by 'position' binds by position |
+| `test_fdw_bogus_option` | an unknown match_by option value is refused (HV024) |
+| `test_import_still_positional` | import_parquet still binds by position into differently named columns |
+| `test_pyarrow_premise` | premise: pyarrow wrote the duplicate name, the list of lists, the field ids and the dotted name |
+| `test_pyarrow_duplicate_name` | a declared name two file columns share raises 42702 |
+| `test_pyarrow_duplicate_other_columns` | a file with a duplicate name still reads its other columns |
+| `test_pyarrow_list_of_lists_undeclared` | an undeclared list of lists does not stop the other columns being read |
+| `test_pyarrow_list_of_lists_declared` | a declared list of lists is still refused (42804) |
+| `test_pyarrow_field_ids_ignored_by_name` | by-name binding ignores field ids that disagree with the names |
+| `test_pyarrow_field_id_binding` | read_parquet by field id still binds by id |
+| `test_pyarrow_fdw_field_ids` | a foreign table binds by name on a file with field ids |
+| `test_pyarrow_dotted_name_ambiguous` | a top-level name and a nested path that spell the same raise 42702 |
+
+## 389. test_parquet_float16.py: a Parquet FLOAT16 column reads as real or double precision
+
+The twin of `test/parquet_float16.sh`, with the same 18 check names (#2122). `FLOAT16` is a half-precision float on a 2-byte FIXED_LEN_BYTE_ARRAY, little-endian, which pyarrow writes for `pa.float16()`. The reader ignored the annotation, so `parquet_schema` advised `bytea` and every read into `real` was refused with 42804. It now converts each half to a float4 by re-encoding its bits (sign, rebiased exponent, mantissa; a subnormal normalized; the infinities and NaN keep their sign and payload), which is exact because a float4 holds every half. The fixture is written by pyarrow from raw bytes: all 65536 bit patterns (the id is the pattern) and 4 NULLs, once PLAIN and once dictionary-encoded. The oracle is Python's: numpy's float16 -> float32 cast where numpy is importable, else the standard library's `struct` `<e` (measured equal on all 65536). Both sides print each value in a form neither can round -- `NaN`, the infinities, or a sign and the value times 2^24 as an integer -- and compare md5s of the `id|value` lines. Every arm needs pyarrow and declines by its own name without it, as the shell skips them (#1215).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, the same names in each: main's `src` reddens 12; subnormal halves decoded as if normal (M1) 8; the sign bit dropped (M2) 10; an infinite half decoded as NaN (M3) 10; the half read big-endian (M4) 10; a FLOAT16 column bound to any type but bytea (M5) 1, the integer refusal. The 5 that nothing reddens are the 4 premises and the bytea control.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_float16_on_flba2` | premise: pyarrow wrote the column as Float16 on a 2-byte FIXED_LEN_BYTE_ARRAY |
+| `test_premise_encodings` | premise: all.parquet is PLAIN and all_dict.parquet is dictionary-encoded |
+| `test_premise_oracle_classes` | premise: the oracle holds 2046 NaN patterns, both infinities, 2046 subnormals, both zeros and 4 NULLs |
+| `test_premise_bytea_patterns` | premise: read as bytea, the full file holds 65536 distinct 2-byte values and 4 NULLs |
+| `test_parquet_schema_advises_real` | parquet_schema advises real for a FLOAT16 column |
+| `test_read_real_all_patterns` | read_parquet into real: all 65536 bit patterns and the NULLs match the oracle. Red under every conversion mutant (M1 to M4) |
+| `test_read_real_dictionary` | read_parquet into real from a dictionary-encoded file matches the oracle |
+| `test_read_double` | read_parquet into double precision matches the oracle |
+| `test_import_real` | import_parquet into real matches the oracle |
+| `test_import_double` | import_parquet into double precision matches the oracle |
+| `test_foreign_table_real` | a foreign table with a real column matches the oracle |
+| `test_foreign_table_double` | a foreign table with a double precision column matches the oracle |
+| `test_issue_values` | read_parquet into real gives the issue's 1.5, -2.25, Infinity and NULL |
+| `test_edge_values` | read_parquet into real gives -0, the subnormal bounds, the normal bounds, -Infinity and NaN. Under M1 the subnormals read as normals |
+| `test_null_rows` | the four NULL rows read as NULL into real |
+| `test_list_into_real_array` | a list of FLOAT16 reads into real[], with its NULL list, empty list and NULL element |
+| `test_integer_target_refused` | a FLOAT16 column is refused for an integer target with 42804. Red only under M5, which binds the column to any type but bytea |
+| `test_still_reads_as_bytea` | a FLOAT16 column still reads as bytea, its raw little-endian bytes. A control: green on main and under every mutant |
+
+## 390. test_parquet_encodings.py: the DELTA and BYTE_STREAM_SPLIT value encodings read as pyarrow reads them
+
+The twin of `test/parquet_encodings.sh`, with the same 51 check names (#2125). The reader decoded only PLAIN, the dictionary encodings and RLE booleans. It refused a valid file in DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY or BYTE_STREAM_SPLIT as `could not decode Parquet column 0 in row group 0` (XX001), and it reported every other encoding the same way. Each new decoder re-encodes a page's present values as PLAIN, and the PLAIN path reads them, so the type conversions stay in one place.
+
+The files come from `test/craft_parquet_encodings.py`, run as a subprocess. Each of 13 cases (DELTA_BINARY_PACKED for INT32, INT64, a date and a list of INT64; DELTA_LENGTH_BYTE_ARRAY for text; DELTA_BYTE_ARRAY for text, a uuid and a FIXED_LEN_BYTE_ARRAY decimal; BYTE_STREAM_SPLIT for FLOAT, DOUBLE, INT32, INT64 and a decimal) is written twice, with DATA_PAGE and with DATA_PAGE_V2 pages, 3000 rows in several pages, with NULLs, negatives, the INT32 and INT64 extremes side by side, empty strings and long shared prefixes. The expected side is what pyarrow reads from the same file, written as COPY text and loaded into a heap table, so it never passes through the reader under test. The two sides are compared by an md5 over every row.
+
+The malformed files are valid uncompressed files with their one data page damaged in place, so only the encoded values are wrong.
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build with the same checks red in each harness. On main's source, 34 of the 51 are red: every read, the three surfaces, the hand-built page, the DuckDB reads and the 0A000 refusal. The premises, the malformed refusals (main refuses every page in these encodings) and the survival checks stay green. The mutants, on the fix:
+
+| mutant | red |
+| --- | --- |
+| an off-by-one in the miniblock width (bw+1 bits) | 23 |
+| the block min delta used without undoing its zigzag | 23 |
+| DELTA_BYTE_ARRAY ignores the prefix length | 10 |
+| BYTE_STREAM_SPLIT reads the streams in value order (byte j of value i at i*K+j) | 15 |
+| the DELTA_BYTE_ARRAY prefix bound dropped | 1, the too-long prefix (the copy reads past the value before it, and the bytes fail UTF-8 validation, 22021) |
+| the DELTA_BINARY_PACKED value count not bounded by the page | 1, the count of 2^40 (an allocation error, XX000) |
+| DELTA_LENGTH_BYTE_ARRAY reads its bytes from the start of the page | 8 |
+| the first value used without undoing its zigzag | 23 |
+| an unsupported encoding reported as corruption again | 1, the 0A000 refusal |
+
+### Every test
+
+Every test makes one check under the shell's name, over readings the module fixture takes once, on a private database. It declines under the shell's pgc_skip name without pyarrow. The four DuckDB tests also decline by name without the duckdb module.
+
+| test | what it holds |
+| --- | --- |
+| `test_every_case_file_carries_its_encoding_page_version_and_pages` | premise: all 26 case files carry their encoding (from the column chunk's metadata), their page version and more than one data page (from a walk of their page headers) |
+| `test_every_wide_column_carries_its_encoding` | premise: the 8 columns of the wide file carry their encodings and DATA_PAGE_V2 pages |
+| `test_every_oracle_table_holds_the_rows_pyarrow_read` | premise: the 27 heap tables loaded from pyarrow's reading hold 3000 rows each |
+| `test_each_encoding_reads_as_pyarrow_reads_it[<case> <v1 or v2>]` | `read_parquet` of each of the 26 case files gives the md5 of the heap table loaded from pyarrow's reading of it |
+| `test_read_parquet_reads_the_wide_file` | `read_parquet` of the wide file (one column of each kind, ZSTD, DATA_PAGE_V2) gives pyarrow's rows |
+| `test_import_parquet_loads_the_wide_file` | `import_parquet` loads 3000 rows of it into a pgcolumnar table, and the table holds pyarrow's rows |
+| `test_the_foreign_table_reads_the_wide_file` | a `pgcolumnar_parquet` foreign table over it gives pyarrow's rows |
+| `test_duckdb_wrote_the_v2_encodings` | premise: DuckDB's `parquet_version 'v2'` file stores id, f and s as DELTA_BINARY_PACKED, BYTE_STREAM_SPLIT and DELTA_LENGTH_BYTE_ARRAY |
+| `test_the_duckdb_v2_file_reads_as_pyarrow_reads_it` | `read_parquet` of it gives pyarrow's rows |
+| `test_the_duckdb_v2_file_gives_duckdbs_count_and_sum` | its count and sum(id) are DuckDB's, `1000|499500` |
+| `test_import_parquet_loads_the_duckdb_v2_file` | `import_parquet` loads its 1000 rows as pyarrow reads them |
+| `test_a_hand_built_delta_byte_array_page_reads` | control: a valid DELTA_BYTE_ARRAY stream, spliced into a page the way the malformed ones are, reads the values it encodes |
+| `test_a_miniblock_bit_width_wider_than_int64_is_refused` | a miniblock bit width of 65 in an INT64 column is refused with XX001 |
+| `test_a_miniblock_count_past_the_page_is_refused` | 2^26 miniblocks per block, whose bit-width bytes the page cannot hold, is refused with XX001 |
+| `test_a_delta_value_count_past_the_page_is_refused` | a header value count of 2^40 is refused with XX001, before anything is sized by it |
+| `test_a_delta_block_size_not_a_multiple_of_128_is_refused` | a block size of 100 is refused with XX001 |
+| `test_a_delta_header_varint_that_never_ends_is_refused` | a page of 0xFF bytes is refused with XX001 |
+| `test_a_truncated_delta_binary_packed_page_is_refused` | a DELTA_BINARY_PACKED page whose declared size is cut in half is refused with XX001 |
+| `test_a_truncated_delta_length_byte_array_page_is_refused` | the same for a DELTA_LENGTH_BYTE_ARRAY page |
+| `test_a_delta_length_past_the_page_is_refused` | string lengths of 10^6 bytes are refused with XX001 |
+| `test_a_delta_byte_array_prefix_too_long_is_refused` | a 1000-byte prefix of a 3-byte value is refused with XX001 |
+| `test_a_delta_byte_array_value_of_the_wrong_width_is_refused` | 15-byte values in a 16-byte FIXED_LEN_BYTE_ARRAY column are refused with XX001 |
+| `test_a_truncated_byte_stream_split_page_is_refused` | a BYTE_STREAM_SPLIT page cut in half is refused with XX001 |
+| `test_an_encoding_the_reader_does_not_decode_is_refused_by_name` | a page that declares BIT_PACKED is refused with 0A000, and the message names BIT_PACKED |
+| `test_no_malformed_page_crashed_the_backend` | the server answers and no backend was terminated by a signal during the malformed reads |
+| `test_no_read_in_this_suite_crashed_the_backend` | the same over the whole suite |
+
+## 391. test_parquet_export_codecs.py: compression and dictionary encoding in the Parquet files we export
+
+The pytest twin of `test/parquet_export_codecs.sh` (#2116), every check by the shell's name. export_parquet and parallel_export_parquet take `compression` (none, snappy, gzip, zstd, lz4_raw), `compression_level` and `dictionary`, and default to snappy with dictionary encoding. A 70003-row table of every exported type, with NULLs, an all-NULL column, an array and a composite, spans two row groups.
+
+### Every test
+
+Every test declines by the shell's pyarrow skip name first, then reads one value from a module fixture built once in the shell's order on a private database. Each codec's file must read back equal to the source through read_parquet and import_parquet (md5 of the rows) and through pyarrow (md5 of the rows rendered as SQL renders the source, and equal whole to an uncompressed PLAIN reference file); every column chunk must name the codec. Sizes are compared on a compressible table: each codec below none, zstd at most a third of none, level 19 below level 1 for zstd and gzip, dictionary alone below PLAIN. The set of dictionary-encoded leaves is pinned exactly. parallel_export_parquet is held to the same options, and bad options to 22023 or 22004 with no file left behind.
+
+| test | what it holds |
+| --- | --- |
+| `test_ec_premise_source_rows` | premise: the source holds the generator's rows |
+| `test_ec_premise_reference_reads_equal` | premise: the reference file reads equal to the source through pyarrow |
+| `test_ec_premise_reference_has_no_dictionary` | premise: the reference file holds no dictionary page |
+| `test_ec_codec_named_in_every_chunk[none]` | compression none: every column chunk of both row groups names the codec |
+| `test_ec_codec_named_in_every_chunk[snappy]` | compression snappy: every column chunk of both row groups names the codec |
+| `test_ec_codec_named_in_every_chunk[gzip]` | compression gzip: every column chunk of both row groups names the codec |
+| `test_ec_codec_named_in_every_chunk[zstd]` | compression zstd: every column chunk of both row groups names the codec |
+| `test_ec_codec_named_in_every_chunk[lz4_raw]` | compression lz4_raw: every column chunk of both row groups names the codec |
+| `test_ec_codec_read_parquet[none]` | compression none: read_parquet returns the source rows |
+| `test_ec_codec_read_parquet[snappy]` | compression snappy: read_parquet returns the source rows |
+| `test_ec_codec_read_parquet[gzip]` | compression gzip: read_parquet returns the source rows |
+| `test_ec_codec_read_parquet[zstd]` | compression zstd: read_parquet returns the source rows |
+| `test_ec_codec_read_parquet[lz4_raw]` | compression lz4_raw: read_parquet returns the source rows |
+| `test_ec_codec_import_parquet[none]` | compression none: import_parquet loads the source rows |
+| `test_ec_codec_import_parquet[snappy]` | compression snappy: import_parquet loads the source rows |
+| `test_ec_codec_import_parquet[gzip]` | compression gzip: import_parquet loads the source rows |
+| `test_ec_codec_import_parquet[zstd]` | compression zstd: import_parquet loads the source rows |
+| `test_ec_codec_import_parquet[lz4_raw]` | compression lz4_raw: import_parquet loads the source rows |
+| `test_ec_codec_pyarrow[none]` | compression none: pyarrow reads the source rows |
+| `test_ec_codec_pyarrow[snappy]` | compression snappy: pyarrow reads the source rows |
+| `test_ec_codec_pyarrow[gzip]` | compression gzip: pyarrow reads the source rows |
+| `test_ec_codec_pyarrow[zstd]` | compression zstd: pyarrow reads the source rows |
+| `test_ec_codec_pyarrow[lz4_raw]` | compression lz4_raw: pyarrow reads the source rows |
+| `test_ec_default_is_snappy` | with no compression argument every column chunk is SNAPPY |
+| `test_ec_default_reads_back` | with no compression argument read_parquet returns the source rows |
+| `test_ec_dictionary_on_low_cardinality_leaves` | dictionary on: exactly the low-cardinality leaves carry a dictionary page and RLE_DICTIONARY data |
+| `test_ec_dictionary_default_on` | with no dictionary argument the same leaves are dictionary-encoded |
+| `test_ec_dictionary_off` | dictionary off: no column chunk carries a dictionary page |
+| `test_ec_dictionary_off_zstd_reads_back` | dictionary off with zstd: pyarrow reads the source rows |
+| `test_ec_codec_smaller_than_none[snappy]` | compression snappy writes a smaller file than none |
+| `test_ec_codec_smaller_than_none[gzip]` | compression gzip writes a smaller file than none |
+| `test_ec_codec_smaller_than_none[zstd]` | compression zstd writes a smaller file than none |
+| `test_ec_codec_smaller_than_none[lz4_raw]` | compression lz4_raw writes a smaller file than none |
+| `test_ec_zstd_ratio` | zstd writes at most a third of the uncompressed bytes of a compressible table |
+| `test_ec_dictionary_alone_smaller` | dictionary encoding alone writes a smaller file than PLAIN |
+| `test_ec_zstd_level` | zstd level 19 writes a smaller file than level 1 |
+| `test_ec_gzip_level` | gzip level 9 writes a smaller file than level 1 |
+| `test_ec_zstd_level_reads_back` | zstd level 19 reads back the compressible table |
+| `test_ec_text_types` | numeric, json and jsonb written as text with zstd read back through pyarrow as their text |
+| `test_ec_codec_case_insensitive` | a codec name is read in any case: ZSTD writes ZSTD chunks |
+| `test_ec_server_form_codec` | through a server, compression gzip: every column chunk is GZIP |
+| `test_ec_server_form_reads_back` | through a server, compression gzip: read_parquet returns the source rows |
+| `test_ec_refusals[brotli-22023-an unknown codec is refused (22023)]` | an unknown codec is refused (22023) |
+| `test_ec_refusals[lz4-22023-lz4 without _raw is refused (22023)]` | lz4 without _raw is refused (22023) |
+| `test_ec_refusals[zstd 0-22023-zstd level 0 is refused (22023)]` | zstd level 0 is refused (22023) |
+| `test_ec_refusals[zstd 23-22023-zstd level 23 is refused (22023)]` | zstd level 23 is refused (22023) |
+| `test_ec_refusals[gzip 10-22023-gzip level 10 is refused (22023)]` | gzip level 10 is refused (22023) |
+| `test_ec_refusals[snappy 3-22023-a level for snappy, which has none, is refused (22023)]` | a level for snappy, which has none, is refused (22023) |
+| `test_ec_refusals[null codec-22004-a null compression is refused (22004)]` | a null compression is refused (22004) |
+| `test_ec_refusals[null dict-22004-a null dictionary is refused (22004)]` | a null dictionary is refused (22004) |
+| `test_ec_refusals[p brotli-22023-parallel_export_parquet refuses an unknown codec (22023)]` | parallel_export_parquet refuses an unknown codec (22023) |
+| `test_ec_refusals[p zstd 23-22023-parallel_export_parquet refuses zstd level 23 (22023)]` | parallel_export_parquet refuses zstd level 23 (22023) |
+| `test_ec_refusals_leave_no_file` | no refused export left a file behind |
+| `test_ec_positional_server` | a positional third argument still names a server (42704) |
+| `test_ec_null_server` | a null server is still refused (22004) |
+| `test_ec_parallel_zstd_codec` | parallel_export_parquet with zstd: every column chunk of every part is ZSTD |
+| `test_ec_parallel_zstd_reads_back` | parallel_export_parquet with zstd: read_parquet over the parts returns the source rows |
+| `test_ec_parallel_default_snappy` | parallel_export_parquet with no compression argument writes SNAPPY parts |
+| `test_ec_parallel_default_dictionary` | parallel_export_parquet with no dictionary argument dictionary-encodes the low-cardinality leaves |
+| `test_ec_parallel_dictionary_off` | parallel_export_parquet with dictionary off writes no dictionary page |
+| `test_ec_parallel_lz4_reads_back` | parallel_export_parquet with lz4_raw: read_parquet over the parts returns the source rows |
+| `test_ec_parallel_level` | parallel_export_parquet applies the level: zstd level 19 parts are smaller than level 1 |
+
+## 392. test_parallel_copy_csv.py: parallel_copy reads CSV and takes COPY's options
+
+The twin of `test/parallel_copy_csv.sh`, with the same 32 check names (#2110). `pgcolumnar.parallel_copy` read COPY text format only. It now takes `COPY`'s format, header, delimiter, quote, escape, NULL (`null_string`), FORCE_NOT_NULL, FORCE_NULL and encoding options, and in CSV it splits the file at record boundaries found by one pass from byte 0 that follows quotes and escapes as core's `CopyReadLineText` does. Every load is compared by md5 with the same file loaded by core `COPY` with the same options into a heap table, and every refusal by SQLSTATE with `COPY`'s. The fixtures are built so that the text splitter's cut points fall inside quoted fields, which the premises prove by having `COPY` refuse each prefix as an unterminated quoted field. On a private UTF8 database, so the SJIS arm is converted as in any database that is not SQL_ASCII.
+
+Removal proof, the same failing checks in both harnesses on PG 17 and 18, each mutant a `make clean` build. On main's source 22 checks are red: every load (the function has no such arguments) and every refusal. The CSV split cut as text format (quotes ignored): 15. The header given to every worker: 4 (each 4-worker header load, and text format with a header). The header given to none: 6, the 1-worker load and `'match'`'s refusal too. The split ignoring the escape character: the custom-options load. The newline style read as text: the quoted-carriage-return load. The CSV split not stepping over multibyte characters: the SJIS load, whose fields end with 表 (95 5C) right before the closing quote. The loaders ignoring the options: 19.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_pcsv_premise_fixture` | premise: the CSV fixture has quoted fields holding newlines, delimiters and quotes |
+| `test_pcsv_premise_cuts_inside_quotes` | premise: each of the text splitter's 3 cut points falls inside a quoted CSV field |
+| `test_pcsv_quoted_newlines_load_as_copy` | a CSV with quoted newlines loads with 4 workers, row for row as COPY loads it (#2110) |
+| `test_pcsv_returns_copys_row_count` | and returns COPY's row count |
+| `test_pcsv_four_workers_each_loaded_a_range` | and its 4 workers each loaded a range |
+| `test_pcsv_premise_null_and_empty` | premise: the fixture holds both NULL and empty strings |
+| `test_pcsv_null_and_empty_load_as_copy` | NULL and empty strings load as COPY loads them |
+| `test_pcsv_force_not_null` | force_not_null loads as COPY loads it, with 4 workers |
+| `test_pcsv_force_null` | force_null loads as COPY loads it, with 4 workers |
+| `test_pcsv_header_one_worker` | a header line is skipped with 1 worker, as COPY skips it |
+| `test_pcsv_header_four_workers` | a header line is skipped once with 4 workers, as COPY skips it |
+| `test_pcsv_header_four_workers_count` | and the 4-worker header load returns COPY's row count |
+| `test_pcsv_header_match_loads` | header => 'match' loads a file whose header names the columns, with 4 workers |
+| `test_pcsv_header_match_refuses` | header => 'match' refuses a header that does not name the columns, with COPY's SQLSTATE |
+| `test_pcsv_premise_custom_cuts_inside_quotes` | premise: each of the text splitter's 3 cut points falls inside a quoted field of the custom file |
+| `test_pcsv_custom_options` | custom delimiter, quote, escape and NULL load with 4 workers, row for row as COPY loads them |
+| `test_pcsv_text_format_options` | text format with a header line, a custom delimiter and NULL loads with 4 workers as COPY loads it |
+| `test_pcsv_premise_quoted_cr_first` | premise: a quoted carriage return comes before the CSV file's first line end |
+| `test_pcsv_quoted_cr_first` | a CSV whose first record holds a quoted carriage return loads with 4 workers as COPY loads it |
+| `test_pcsv_latin1` | encoding => 'LATIN1' reads the file as COPY's ENCODING does, with 4 workers |
+| `test_pcsv_premise_sjis_5c` | premise: in the SJIS file a character whose second byte is 0x5C comes right before a closing quote |
+| `test_pcsv_sjis` | an SJIS CSV whose characters end in 0x5C loads with ESCAPE and 4 workers, as COPY loads it |
+| `test_pcsv_premise_copy_refuses_unterminated` | premise: COPY refuses the file with the unterminated quote with 22P04 |
+| `test_pcsv_unterminated_quote_sqlstate` | an unterminated quote is refused with COPY's SQLSTATE |
+| `test_pcsv_unterminated_quote_atomic` | and the refused load is atomic: 0 rows |
+| `test_pcsv_unterminated_quote_no_prepared` | and leaves no prepared transaction |
+| `test_pcsv_dedup_first` | a dedup CSV load stores every row and reports them |
+| `test_pcsv_dedup_second` | the second dedup CSV load of the same file stores nothing and reports 0 |
+| `test_pcsv_partitioned_refused` | a CSV load into a partitioned target is refused with 0A000 |
+| `test_pcsv_binary_refused` | format => 'binary' is refused with 0A000 |
+| `test_pcsv_bad_option_refused` | an option COPY refuses is refused with COPY's SQLSTATE |
+| `test_pcsv_no_prepared_left` | no prepared transaction is left after the suite |
+
+## 393. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index
+
+The twin of `test/parquet_skip_index.sh`, with the same 104 check names (#2120). The reader skipped row groups only by the min/max of INT32, INT64, FLOAT and DOUBLE columns and read no bloom filter and no page index, so `s = 'k05000'` decoded all 10 row groups of a file whose filters each excluded the key, and `id = 5` decoded all 50,000 rows of its row group. Now text, varchar and bytea skip by min_value/max_value as bytes (equality under a deterministic collation, ordering only under C or text_pattern_ops; never by the deprecated min/max, a bound flagged inexact, or without column_orders), IN lists and IS [NOT] NULL skip, an equality or IN skips a row group whose split-block bloom filter holds none of its values, and a column index with an offset index skips pages in every decoded flat column. The fixtures come from `test/craft_parquet_skip_index.py` (pyarrow writes the page index; the crafter adds bloom filters to the specification); DuckDB's `parquet_bloom_probe` cross-checks the crafted filters and DuckDB writes a file with its own.
+
+Every answer is compared, by md5, with a heap copy made by a full scan. The effectiveness arms read EXPLAIN (ANALYZE)'s counters: Row Groups Skipped, Row Groups Skipped by Bloom Filter, Pages Skipped and Rows Removed by Filter. No timing.
+
+Removal proof, the same failing checks in both harnesses. On main's source, 22 checks on PG 17 and 18: every counter arm. Each mutant a `make clean` build on PG 18: the xxHash64 seeded with 1, 13 (every present-key bloom answer goes empty); the page-index exclusion inverted, 32; the collation ignored, 4 (the und-x-icu and case-insensitive answers); is_max_value_exact ignored, 1; the deprecated min/max used for a byte array, 2; the page walk trusting the offset index (neither first row nor row count checked), 2; IS NULL by a nonzero null count, 5; the bloom block taken from the hash's low bits, 13. Removing only the first-row check is caught by the row-count check, so it reddens nothing. Review round (jdatcmd's mutant S1, `pq_bytes_cmp` comparing bytes as signed, which passed every earlier check because no text bound reached 0x80): a file whose middle row group holds e-acute and o-umlaut keys between two ASCII groups. Under S1, PG 17 and 18, both harnesses: 3 red, `s >= 'z'` and `s < 'é'` under C return no rows and `s >= 'z'` skips 3 groups. The point lookup `s = 'ö007'` stays green under S1, and must: a constant inside a group's unsigned bounds has, at the first byte where it differs from them, a byte of the same sign as theirs, and a group whose bounds straddle 0x80 reads as inverted under signed order, which refuses the skip. It guards the non-ASCII bloom hash with the absent-key bloom count.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_psi_premise_bloom_file` | premise: 10 row groups, a bloom filter on each of their 6 columns |
+| `test_psi_premise_crafter_probe` | premise: the crafter's own probe finds k05000 in no filter and k05001 in one |
+| `test_psi_premise_unsorted_minmax` | premise: the unsorted file's min/max span k05000 in every row group |
+| `test_psi_premise_page_index_present` | premise: pyarrow reports both indexes on every chunk |
+| `test_psi_premise_page_index_shape` | premise: 2 row groups, more than one page per chunk |
+| `test_psi_premise_heaps` | premise: the heap copies hold every row |
+| `test_psi_premise_non_ascii_file` | premise: the non-ASCII file holds 3 row groups, only the middle one's bounds at or above 0x80 |
+| `test_psi_premise_collations` | premise: und-x-icu and the nondeterministic ci exist |
+| `test_psi_duckdb_reads_the_crafted_filters_absent` | DuckDB's probe excludes k05000 from all 10 crafted filters |
+| `test_psi_duckdb_reads_the_crafted_filters_present` | DuckDB's probe keeps exactly one row group for k05001 |
+| `test_psi_duckdb_written_filters_skip` | a DuckDB-written file: an absent key is skipped in every row group by bloom filter |
+| `test_psi_duckdb_written_filters_rows` | a DuckDB-written file: a present key returns the full scan's rows |
+| `test_psi_counts` | parametrized over 20: row groups skipped by bloom filter, text statistics (non-ASCII bounds among them), collation, IS NULL, and the fallback that skips no page |
+| `test_psi_pages_skipped` | parametrized over 5: the page index skips pages for int, text, IS NULL, version 2 pages and a list file without the list column |
+| `test_psi_list_column_no_selection` | a list column in the projection makes no page selection |
+| `test_psi_page_index_removes_fewer_rows` | id = 5 removes fewer than 5000 rows by filter |
+| `test_psi_rows` | parametrized over 47: every predicate shape returns the full scan's rows, non-ASCII ranges and a point lookup among them |
+| `test_psi_malformed` | parametrized over 17 malformed offset indexes, column indexes and bloom filters: the full scan's rows |
+| `test_psi_no_crash` | no `terminated by signal` in the server log during the module |
+
+## 394. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt
+
+The twin of `test/parquet_level_bounds.sh`, with the same check names (#2332). The level decoder never compared a decoded definition or repetition level with the column's maximum. A definition level above it failed the `== max_def` test that marks a value present, so the entry read as NULL, or for a list column as a list of whatever the page held, and a repetition level above it read as a continuation: `read_parquet`, `import_parquet`, the foreign table and `iceberg_scan` returned wrong rows with no error, where pyarrow refuses the file. Each level run is now bounded, and a level above the maximum raises XX001 whose detail names the target column, the Parquet leaf, the page version, the level and the maximum.
+
+The files come from `test/craft_parquet_level_bounds.py`: each malformed file is a pyarrow file with one run of levels rewritten in place, keeping the count of entries at the maximum, so the level is the only fault. The cases are a flat optional column's RLE run (a 1-bit bit-packed run cannot hold a level above 1), a list column's RLE and bit-packed definition runs, and two RLE repetition runs, one at a record's start and one inside a list, each in DATA_PAGE and DATA_PAGE_V2 pages; and the committed Iceberg warehouse with one data file rewritten uncompressed, intact and with its `id` levels set to 2. The premises read each file's runs back with the crafter's own decoder. The intact files hold levels AT the maximum, so a bound one too tight refuses them. A hand-built REQUIRED column's DATA_PAGE_V2 page with a level section reads as pyarrow reads it, since a 0-bit width holds no level above 0.
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, with the same names red in both: on main (97986f74) 15 checks are red, every refusal arm. Five mutants on PG 18: repetition levels unbounded, 6 red; the bound skipped on DATA_PAGE_V2 pages, 7; `>=` for `>`, 12 (the six intact reads and the Iceberg read among them); the bit-packed flag never set, 2; the RLE-run bound removed, 13.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_each_malformed_file_holds_a_level_one_above_its_maximum` | premise: the ten malformed files hold a level one above the maximum, in the stream, run kind and page version each names |
+| `test_the_malformed_iceberg_data_file_holds_level_2` | premise: the Iceberg data file's `id` RLE run holds level 2 where the maximum is 1 |
+| `test_every_intact_level_stream_reaches_its_maximum` | premise: the intact flat, list (both streams) and Iceberg files reach their maximum and never pass it |
+| `test_the_list_file_holds_rle_and_bit_packed_runs` | premise: the list file's definition levels hold both run kinds |
+| `test_the_required_page_carries_level_bytes` | premise: the REQUIRED file's page carries 3 level bytes, its control none |
+| `test_every_level_oracle_table_holds_the_rows_pyarrow_read` | premise: five heap tables hold the 200 rows pyarrow read |
+| `test_each_intact_file_reads_as_pyarrow_reads_it[<file>]` | the intact flat and list files in both page versions, the REQUIRED control, and the REQUIRED page with a level section, by an md5 over every row |
+| `test_each_level_above_the_maximum_is_refused[<file>]` | each of the ten malformed files through `read_parquet`: XX001, row group 0, the target column, and the level and maximum named |
+| `test_import_parquet_loads_the_intact_flat_file` | `import_parquet` loads the intact file as pyarrow reads it |
+| `test_import_parquet_refuses_a_definition_level_above_the_maximum` | XX001 naming the level, and no row loaded |
+| `test_import_parquet_refuses_a_repetition_level_above_the_maximum` | the same for a repetition level, DATA_PAGE_V2 |
+| `test_the_foreign_table_reads_the_intact_list_file` | the foreign table reads the intact list file as pyarrow reads it |
+| `test_the_foreign_table_refuses_a_definition_level_above_the_maximum` | XX001 naming the level |
+| `test_the_foreign_table_refuses_a_repetition_level_above_the_maximum` | XX001 naming the level |
+| `test_iceberg_scan_reads_the_rewritten_table` | `iceberg_scan` reads the five rows with the uncompressed data file |
+| `test_iceberg_scan_refuses_a_definition_level_above_the_maximum` | XX001 naming column `id` and the level |
+| `test_no_backend_died_reading_the_malformed_files` | the server answers and its log's "terminated by signal" count did not move |
+| `test_no_backend_died_in_the_whole_suite` | the same from the fixture's start |
+
+## 395. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table
 
 The twin of `test/index_concurrently.sh`, with the same 52 check names (#2099). `index_validate_scan` raised `columnar: concurrent index validate is not supported yet`, so every `CREATE INDEX CONCURRENTLY` and `REINDEX CONCURRENTLY` failed and left an invalid index (or a `_ccnew` one) behind. It now inserts every row visible to core's reference snapshot that the index lacks, in two passes because a columnar scan promises no row-number order: the visible rows' synthetic TIDs are sorted and merged with the index's, and each missing row is fetched under the same snapshot and inserted. The indexes are on `(k, cic_gate(k))`; `cic_gate` blocks on advisory lock 2099 only in the DDL's session, so a gate connection stops the build (phase 1) or validate (phase 3) at a known point, and an open writer holds phase 2. One arm pauses validate after the reference snapshot and before its first row group with the developer setting `pgcolumnar.validate_hold_ms` (wait event Extension), and commits a delete there: a reader older than the delete must still find the rows through the index. A partial index whose predicate column (`v`) is not an index column makes validate's fetch return that column. The unique arms hold the unique-key lock, which now covers an index that is ready but not valid, the validate pass's wait for an inserter holding the key it inserts, the invalid index a failed build leaves (still enforced, still locked), and the lock order across two unique indexes while the second is built (one inserter fails 23505, neither deadlocks), and an inserter that waits for one unique index's key lock across an ANALYZE and then computes a plpgsql key for the next one: the cache entry it walked was freed under it. REINDEX TABLE CONCURRENTLY also runs on a partitioned table with two columnar partitions and a heap one. Each hold is polled in `pg_locks` or `pg_stat_activity`, and the DDL and every blocking statement run in a thread. Every scenario runs on heap too, through the same code, except the validate pause, which heap's validate does not have. A private database.
 
