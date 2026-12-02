@@ -3046,4 +3046,9 @@ guard_tests 915
 # ALTER TABLE ... SET and RESET (15); a partitioned parent without pgcolumnar (2); the server-major premise (1); a
 # pgcolumnar parent's defaults reaching new partitions, PG 17 on (18); and a pg_dump round trip (6), by collection
 # over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7604
+# cluster_tests 7604 -> 7652 for #2111's 48 tests in the new test_cluster_key_types.py: each of cluster,
+# cluster_hilbert, recluster and recluster_hilbert accepts a text, a uuid and a numeric key, keeps every row and
+# tightens that column; numeric past float8's range, empty and NULL text, char padding, a varchar domain, an
+# all-NULL key, a nondeterministic ICU collation; jsonb still refused, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7652

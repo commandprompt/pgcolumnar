@@ -1066,6 +1066,54 @@ catalog_scan_index	catalog_scan_index	the truncating a projected table target: c
 catalog_scan_index	catalog_scan_index	truncating a projected table does not read pgcolumnar.projection_declaration whole	15;16;17;18;19	2026-10-12	the twelve converted sites reverted to InvalidOid, so each reads its catalog whole
 catalog_scan_index	catalog_scan_index	truncating a projected table reached pgcolumnar.projection_declaration	15;16;17;18;19	never	-
 catalog_scan_index	catalog_scan_index	truncating a projected table took effect	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	a jsonb key is still refused (0A000)	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	a text key under a nondeterministic ICU collation clusters, keeping every row	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	a varchar domain key clusters through its base type, keeping every row	15;16;17;18;19	2026-12-02	D1 columnar_vacuum.c cluster_type_ordinal without the domain base-type fallback
+cluster_key_types	cluster_key_types	after cluster, a 5% range on n opens at most half the row groups it did unclustered	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	after cluster, a 5% range on t opens at most half the row groups it did unclustered	15;16;17;18;19	2026-12-02	T1 columnar_vacuum.c the text ordinal read little-endian
+cluster_key_types	cluster_key_types	after cluster, a 5% range on u opens at most half the row groups it did unclustered	15;16;17;18;19	2026-12-02	U1 columnar_vacuum.c the uuid ordinal read little-endian
+cluster_key_types	cluster_key_types	after cluster_hilbert, a 5% range on n opens at most half the row groups it did unclustered	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	after cluster_hilbert, a 5% range on t opens at most half the row groups it did unclustered	15;16;17;18;19	2026-12-02	T1 columnar_vacuum.c the text ordinal read little-endian
+cluster_key_types	cluster_key_types	after cluster_hilbert, a 5% range on u opens at most half the row groups it did unclustered	15;16;17;18;19	2026-12-02	U1 columnar_vacuum.c the uuid ordinal read little-endian
+cluster_key_types	cluster_key_types	after recluster, a 5% range on n opens at most half the row groups it did unclustered	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	after recluster, a 5% range on t opens at most half the row groups it did unclustered	15;16;17;18;19	2026-12-02	T1 columnar_vacuum.c the text ordinal read little-endian
+cluster_key_types	cluster_key_types	after recluster, a 5% range on u opens at most half the row groups it did unclustered	15;16;17;18;19	2026-12-02	U1 columnar_vacuum.c the uuid ordinal read little-endian
+cluster_key_types	cluster_key_types	after recluster_hilbert, a 5% range on n opens at most half the row groups it did unclustered	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	after recluster_hilbert, a 5% range on t opens at most half the row groups it did unclustered	15;16;17;18;19	2026-12-02	T1 columnar_vacuum.c the text ordinal read little-endian
+cluster_key_types	cluster_key_types	after recluster_hilbert, a 5% range on u opens at most half the row groups it did unclustered	15;16;17;18;19	2026-12-02	U1 columnar_vacuum.c the uuid ordinal read little-endian
+cluster_key_types	cluster_key_types	an all-NULL text key clusters, keeping every row	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	an empty string and NULL among text keys cluster, keeping every row	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	and each numeric comes back unchanged	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	and every row is kept	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	char(4) keys that differ only in trailing spaces cluster, keeping every row	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	cluster accepts a numeric key beside an int key	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	cluster accepts a text key beside an int key	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	cluster accepts a uuid key beside an int key	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	cluster on the n key keeps every row	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	cluster on the t key keeps every row	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	cluster on the u key keeps every row	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	cluster_hilbert accepts a numeric key beside an int key	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	cluster_hilbert accepts a text key beside an int key	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	cluster_hilbert accepts a uuid key beside an int key	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	cluster_hilbert on the n key keeps every row	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	cluster_hilbert on the t key keeps every row	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	cluster_hilbert on the u key keeps every row	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	numeric keys past float8's range (1e400, -1e400, 1e-400), NaN and both infinities cluster without an error	15;16;17;18;19	2026-12-02	N1 columnar_vacuum.c numeric converted with numeric_float8, no clamp at the float8 range
+cluster_key_types	cluster_key_types	premise: unclustered, a 5% range on n opens most of the 20 row groups	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	premise: unclustered, a 5% range on t opens most of the 20 row groups	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	premise: unclustered, a 5% range on u opens most of the 20 row groups	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	recluster accepts a numeric key beside an int key	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	recluster accepts a text key beside an int key	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	recluster accepts a uuid key beside an int key	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	recluster on the n key keeps every row	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	recluster on the t key keeps every row	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	recluster on the u key keeps every row	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	recluster_hilbert accepts a numeric key beside an int key	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	recluster_hilbert accepts a text key beside an int key	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	recluster_hilbert accepts a uuid key beside an int key	15;16;17;18;19	2026-12-02	-
+cluster_key_types	cluster_key_types	recluster_hilbert on the n key keeps every row	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	recluster_hilbert on the t key keeps every row	15;16;17;18;19	never	-
+cluster_key_types	cluster_key_types	recluster_hilbert on the u key keeps every row	15;16;17;18;19	never	-
 collation_change	collation_change	a collation change made through a partitioned parent reaches the columnar partition	15;16;17;18;19	2026-10-13	nothing forgotten after a collation change (main's behaviour);only the named relation, not its inheritors
 collation_change	collation_change	a projection sorted on the column answers a range as heap does	15;16;17;18;19	2026-10-13	nothing forgotten after a collation change (main's behaviour);the projection column forgotten at its list position, without the rownumber column's offset;the projection storages' bounds not forgotten
 collation_change	collation_change	a projection sorted on the int column answers a range as heap does after int4 to oid	15;16;17;18;19	2026-10-15	the tree before #1341 item 19: the ALTER hook compares collations only, so int4 to oid keeps int4's zone maps, extent and sorted claim
