@@ -18,6 +18,61 @@ true until the next version shipped.
 
 ### Added
 
+- `VACUUM FULL` and `CLUSTER` rewrite a columnar table, and so does `REPACK` on
+  PostgreSQL 19 (#2103). The `relation_copy_for_cluster` callback raised
+  `columnar: CLUSTER and VACUUM FULL are not supported yet`, so `vacuumdb --full`
+  stopped at the first columnar table it reached and left every relation after it
+  unvacuumed, and `clusterdb` failed once a columnar table had a clustered index.
+  The callback now copies the live rows into the transient core builds, as
+  `pgcolumnar.vacuum` rewrites them: in the index's order for `CLUSTER` (a sort on
+  the index's key for a btree, an index scan for GiST), with the table's options,
+  its projections recorded under the new storage id and rebuilt, and the storage
+  row pointed at the table. Core swaps the files and rebuilds the indexes; the old
+  storage's catalog rows go when the transient is dropped, so at commit, and a
+  rollback keeps them. A snapshot older than the rewrite is refused with 40001, as
+  after `pgcolumnar.vacuum` (#2298), where heap keeps the old row versions; a
+  `CLUSTER` at REPEATABLE READ refuses with 40001 when the table changed after its
+  snapshot (#2167). `REPACK (CONCURRENTLY)` stays refused, by core. The 40001
+  message's detail now names these commands. docs/limitations.md,
+  design/ROADMAP.md. `test/vacuum_full.sh` and `test_vacuum_full.py`;
+  `native_repack` now asserts REPACK works, and `rewrite_storage_oid` asserts that
+  VACUUM FULL and CLUSTER rewrite and keep the storage row on the table.
+
+- Storage options in `CREATE TABLE ... USING pgcolumnar WITH (...)`,
+  `ALTER TABLE ... SET (...)` and `ALTER TABLE ... RESET (...)`, and a
+  partitioned parent's defaults for its new partitions (#2115). All nine options
+  of `pgcolumnar.set_options` are accepted. Core checks storage parameters
+  against heap's list for every table access method, so each name failed with
+  `unrecognized parameter` (22023). The utility hook now takes pgcolumnar's
+  names out of the statement when the target uses pgcolumnar and stores them
+  through `set_options`, so a bad value gets the same SQLSTATE by every route.
+  They are stored in `pgcolumnar.options` only, never in `pg_class.reloptions`,
+  so `pg_dump` carries them once. `RESET` also clears `ttl_column` and
+  `ttl_interval`, which `reset_options` cannot. On PostgreSQL 17 and later a
+  partitioned table using pgcolumnar may hold options: `set_options`,
+  `reset_options` and the drop hook now accept it, and `CREATE TABLE ...
+  PARTITION OF`, `ATTACH PARTITION` and so `partition_create_ahead` copy its
+  options into each new pgcolumnar partition, filling only what the partition
+  did not set. A column rename or drop on the parent follows into its options.
+  `set_options` now raises 22023, not P0001, for an unknown `compression` or
+  `encode_effort` and for an out-of-range limit or level. `CREATE TABLE ... AS`
+  and `CREATE MATERIALIZED VIEW` still refuse the names. docs/configuration.md,
+  docs/sql-reference.md, docs/how-to.md. `test/create_with_options.sh` and
+  `test_create_with_options.py`.
+
+- `ALTER TABLE ... SET TABLESPACE` moves a columnar table (#2102). It raised
+  `relation copy (ALTER TABLE SET TABLESPACE) is not supported yet` for every
+  columnar table, even an empty one, so `ALTER TABLE ALL IN TABLESPACE` failed too
+  and left the heap tables beside it unmoved. The table access method now copies
+  the relation's storage as heap does: it flushes the shared buffers, copies each
+  fork with `RelationCopyStorage`, which WAL-logs every page with `log_newpage`,
+  and drops the old file at commit. The storage id is in the metapage and every
+  catalog row is keyed by it or by the relation's oid, so the copy keeps the rows,
+  the options and the projections, whose pages are in the table's own file, and
+  the indexes still find their rows. A physical standby replays the move. As on
+  heap, the indexes stay where they are; `ALTER INDEX ... SET TABLESPACE` moves
+  one. docs/limitations.md. `test/set_tablespace.sh` and
+  `test_set_tablespace.py`; `am_contracts` no longer pins the refusal.
 - Unlogged columnar tables (#2105). `CREATE UNLOGGED TABLE ... USING pgcolumnar`,
   `ALTER TABLE ... SET UNLOGGED` and `SET LOGGED`, and `SET ACCESS METHOD
   pgcolumnar` on an unlogged heap table raised `unlogged columnar tables are not
@@ -52,6 +107,24 @@ true until the next version shipped.
   merges nothing. `compact_rewrite` and its return value are unchanged. The
   maintenance daemon does not run it yet. docs/administration.md and
   docs/best-practices.md. `test/row_group_merge.sh` and `test_row_group_merge.py`.
+- Bitmap heap scans on columnar tables (#2108). GIN and BRIN indexes, which are
+  bitmap-only, were built and maintained on every insert but no plan could read
+  them, and btree conditions joined by `OR` or `AND` could not combine with
+  BitmapOr or BitmapAnd. The access method now sets every bitmap callback its
+  major declares (`scan_bitmap_next_block` and `scan_bitmap_next_tuple` on 15 to
+  17, `scan_bitmap_next_tuple` on 18 and 19). A bitmap block is 291 row numbers;
+  the scan settles a block's visibility in one pass, reading each row group's
+  delete marks once and applying the snapshot and #2247's command registry, and
+  decodes live rows through the statement's fetch cache, once per group. Exact and
+  lossy blocks, recheck, rescans and parallel bitmap heap scans work. Two
+  columnar-specific fixes ride with it: BRIN bounds its walk by the table's block
+  count, which for a columnar table is now its row numbers' while BRIN builds a
+  bitmap (a compressed file has 15 pages where its rows fill 217 blocks, and BRIN
+  missed every row past the 15th), and through PostgreSQL 17 the executor's
+  prefetch of bitmap blocks as file pages is off for columnar tables (past row
+  number 38,141,952 it opened a segment that does not exist and failed the query).
+  docs/limitations.md, docs/features.md, docs/ARCHITECTURE.md.
+  `test/bitmap_scan.sh` and `test_bitmap_scan.py`.
 - `TABLESAMPLE` works on a columnar table (#2104). `SYSTEM`, `BERNOULLI`,
   `REPEATABLE`, `tsm_system_rows` and `tsm_system_time` all used to raise `0A000
   TABLESAMPLE is not supported yet`. A block's rows are defined by their item
@@ -754,6 +827,36 @@ true until the next version shipped.
   whose publication already holds a pgcolumnar table still upgrades.
   `test/publication_guard.sh` and `test_publication_guard.py`, and an arm in
   `test/pg_upgrade.sh` and `test_pg_upgrade.py`.
+- `import_parquet`, `read_parquet` and the Parquet foreign table read back an
+  unconstrained `numeric`, a `numeric(p,s)` with `p` above 38, `json` and
+  `jsonb` from the file `export_parquet` wrote (#2114). The exporter writes
+  these columns as UTF8 strings, and the reader refused a string for those
+  types with SQLSTATE 42804, so a Parquet round trip of a table with a plain
+  `numeric` failed at the import. The reader now parses a string (a
+  BYTE_ARRAY that is not a DECIMAL) with the target type's input function,
+  as a cast from `text` does, and applies a declared typmod afterwards as it
+  does for every other value. `numeric` comes back exactly, `NaN`, `Infinity`,
+  `-Infinity` and any scale included. `json` keeps its text, whitespace and
+  duplicate keys included, and `jsonb` comes back equal. The same holds for an
+  array element or a composite field. A string that is not a value of the type
+  raises the type's own error (22P02), and one too wide for a declared
+  `numeric(p,s)` raises 22003. Files from other writers with numbers as
+  strings, or JSON as a string tagged JSON, import the same way. The writer is
+  unchanged. docs/limitations.md and docs/sql-reference.md.
+  `test/parquet_text_types.sh` and `test_parquet_text_types.py`.
+- `pgcolumnar.parallel_copy(..., dedup => true)` loads a file again after the
+  table is truncated (#2318). The table's load fingerprints in
+  `pgcolumnar.load_fingerprint` survived `TRUNCATE` and `DROP TABLE`, so a dedup
+  load of the same file into the truncated table loaded 0 rows and reported
+  success, and the rows for a dropped table's oid stayed for any later table that
+  reused it. `TRUNCATE` (including a second one in the same transaction, and a
+  partition reached through its parent) and `DROP TABLE` now delete them, as
+  catalog deletes, so a `TRUNCATE` or `DROP` that rolls back keeps them. A
+  partition's `TRUNCATE` or `DROP` also deletes its partition ancestors'
+  fingerprints, since it removed some of the rows they claim, and not its
+  siblings'. Rewrites that keep the rows keep them: `pgcolumnar.vacuum`,
+  `vacuum_sorted`, `cluster`, `compact_rewrite` and `ALTER TABLE ... TYPE`.
+  `test/parallel_copy_dedup.sh` and `test_parallel_copy_dedup.py`.
 - An open cursor over a vectorized aggregate holds its table in use, as one
   over a Seq Scan does (#2317). The aggregate nodes closed their table in their
   Begin callback, so `CheckTableNotInUse` did not count the cursor: TRUNCATE,
@@ -764,6 +867,22 @@ true until the next version shipped.
   metadata fold, the scan fold, the join fold and the approx_count_distinct
   sketch) and the grouped node. `test/cursor_table_in_use.sh` and
   `test_cursor_table_in_use.py`.
+- `INSERT ... ON CONFLICT DO NOTHING` at `REPEATABLE READ` and `SERIALIZABLE` no
+  longer fails with 40001 on a row that an online rewrite moved after the
+  transaction took its snapshot (#2166). The online rewrites are `compact_rewrite`,
+  `recluster` and `merge_small_groups`. The rewrite copies the row to a
+  new row number, in a row group the older snapshot cannot see. So PostgreSQL read
+  the row as changed. Heap skips the insert, because `VACUUM` moves no row. Each
+  row group a rewrite writes now records the newest xmin among the rows it copied,
+  in the new column `row_group.source_xmin`. A moved row counts as its source for
+  that check when every source row was committed before the snapshot. A row
+  committed after the snapshot still fails with 40001, as on heap. Scans are
+  unchanged. The autovacuum daemon runs the first two, so upsert workloads at those
+  isolation levels no longer retry because of it. The entry in
+  docs/limitations.md is gone. `test/moved_row_conflict.sh` and
+  `test_moved_row_conflict.py`; the two checks in `am_contracts` now expect the
+  insert to be skipped.
+
 - A sequential scan no longer sees rows or delete marks written by its own or a
   later command of the same transaction (#2267, #2247 part B). A cursor declared
   before an `INSERT`, `UPDATE` or `DELETE` and fetched after it returned the
@@ -797,6 +916,20 @@ true until the next version shipped.
   table's next row number forward so the #2073 tests can start near the end.
   docs/limitations.md. `test/row_number_giveback.sh` and
   `test_row_number_giveback.py`; the #2073 arms of `native_writer` use the hook.
+- Lazy `VACUUM` no longer grows a columnar table's visibility map with its highest
+  row number (#2313). The fork holds two bits per synthetic block (row number /
+  291), so it reached the highest block an all-visible row group covers. Row
+  numbers are not dense: 1300 rows past gaps left by short transactions (before
+  #2180) gave a 529 MB fork after one `VACUUM`, and rolled-back writes still
+  leave such gaps. `VACUUM` now sets bits only
+  below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) pages of the fork, and
+  truncates a longer fork to that bound, WAL-logged as `RelationTruncate` logs a
+  VM truncation, under an AccessExclusiveLock it takes only if it is free.
+  `VACUUM (TRUNCATE false)` and the `vacuum_truncate` storage parameter skip the
+  truncation. That fork is 8 kB after the next `VACUUM`. An index-only scan
+  fetches the rows past the bound: 100,000 such rows took 152 ms against 9.5 ms
+  with their bits set. A dense table keeps every bit.
+  `test/vacuum_vm_size.sh` and `test_vacuum_vm_size.py`.
 - Every SQL example in docs/how-to.md, docs/user-guide.md and
   docs/sql-reference.md now runs as written on a fresh database, or says what
   it needs (#2093). A new suite, `test/docs_sql_blocks.sh`, and its twin

@@ -47,6 +47,9 @@ extern void PgColumnarReconcileFreeList(Relation dataRel);
 
 extern List *PgColumnarComputeAllVisibleGroups(uint64 storageId,
 											 TransactionId oldestXmin);
+extern List *PgColumnarComputeAllVisibleGroupsEx(uint64 storageId,
+											   TransactionId oldestXmin,
+											   uint64 *totalRows);
 extern bool PgColumnarGroupHasDeleteDirty(uint64 storageId, uint64 groupNumber);
 
 extern void PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s);

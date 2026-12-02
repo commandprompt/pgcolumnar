@@ -149,14 +149,66 @@ apply to the data that the writer writes after the change. The data that is
 already on disk does not change. It changes only when a command rewrites the
 table, for example `pgcolumnar.vacuum`.
 
-The relation must already use the `pgcolumnar` access method, and must be either
-an ordinary table or a materialized view. Both hold rows of their own, so the
-writer reads their options. Setting options on anything else raises
-`relation "..." is not a columnar table`.
+You can also give the same options as storage parameters, when you create the
+table or later (#2115):
 
-A partitioned table is rejected. It holds no rows of its own, so options set on
-it would never be read. Set them on each partition, which is where the writer
-writes. To use options on a table that is not columnar yet, convert it first:
+```sql
+CREATE TABLE events (ts timestamptz, customer_id int, payload text)
+    USING pgcolumnar
+    WITH (compression = 'zstd', compression_level = 6, stripe_row_limit = 300000,
+          sort_by = 'customer_id, ts', ttl_column = 'ts', ttl_interval = '90 days');
+
+ALTER TABLE events SET (compression = 'lz4');
+ALTER TABLE events RESET (compression, ttl_column, ttl_interval);
+```
+
+Each value goes through `set_options`, so it is checked the same way and
+refused with the same SQLSTATE. A value outside a limit's range, or an unknown
+codec or effort, raises `22023`. `sort_by`, `sketch_columns` and `ttl_column`
+take column names in a string, separated by commas. The names follow SQL
+identifier rules: a name in double quotes keeps its case, and any other name is
+folded to lower case. `RESET` sets an option back to `NULL`, as `reset_options`
+does. It also clears `ttl_column` and `ttl_interval`, which `reset_options`
+cannot. `ALTER TABLE ... SET` needs the same ownership as any `ALTER TABLE`.
+
+The options are stored in `pgcolumnar.options` only, never in
+`pg_class.reloptions`. `pg_dump` carries that catalog, so a restored table keeps
+its options. A dump has no `WITH (...)` clause for them, because the restore
+would then write each row twice. Other storage parameters, such as `fillfactor`,
+can share the same `WITH` or `SET` list and go to `pg_class.reloptions` as
+usual. On a relation that does not use `pgcolumnar`, core refuses the names as
+before, as it refuses any unknown storage parameter there.
+
+`CREATE TABLE ... AS` and `CREATE MATERIALIZED VIEW` do not take these options
+in `WITH`. They write their rows in the statement that creates the relation.
+Create the table first, or set the options afterwards and rewrite.
+
+The relation must already use the `pgcolumnar` access method, and must be an
+ordinary table, a materialized view or a partitioned table. Setting options on
+anything else raises `relation "..." is not a columnar table`.
+
+A partitioned table that uses `pgcolumnar` holds no rows of its own. Its options
+are **defaults for its new partitions**. This needs PostgreSQL 17 or later,
+because only then can a partitioned table carry an access method. When a
+`pgcolumnar` partition is created with `CREATE TABLE ... PARTITION OF`, or
+attached with `ALTER TABLE ... ATTACH PARTITION`, it gets each option it has
+not set itself from the parent. `pgcolumnar.partition_create_ahead` attaches
+the partitions it creates, so they get the defaults too. A sub-partitioned
+partition gets them and passes them on. A later change to the parent does not
+reach the partitions that already exist, and a heap partition gets nothing:
+
+```sql
+CREATE TABLE metrics (ts timestamptz NOT NULL, device int, value float8)
+    PARTITION BY RANGE (ts) USING pgcolumnar
+    WITH (compression = 'zstd', ttl_column = 'ts', ttl_interval = '7 days');
+
+SELECT pgcolumnar.partition_create_ahead('metrics', '1 day', 3);
+-- each new partition: compression zstd, a seven-day retention
+```
+
+A partitioned table without the `pgcolumnar` access method is still rejected.
+On PostgreSQL 15 and 16, set the options on each partition. To use options on a
+table that is not columnar yet, convert it first:
 
 ```sql
 ALTER TABLE events SET ACCESS METHOD pgcolumnar;
@@ -174,7 +226,7 @@ SELECT pgcolumnar.set_options(
 
 | Argument | Type | Description |
 | --- | --- | --- |
-| `table_name` | regclass | The columnar relation to change: an ordinary table or a materialized view using the `pgcolumnar` access method. Anything else is rejected, including a partitioned table. |
+| `table_name` | regclass | The columnar relation to change: an ordinary table, a materialized view or a partitioned table using the `pgcolumnar` access method. On a partitioned table the options are defaults for its new partitions. Anything else is rejected. |
 | `chunk_group_row_limit` | integer | Per-table override of `pgcolumnar.chunk_group_row_limit`. |
 | `stripe_row_limit` | integer | Per-table override of `pgcolumnar.stripe_row_limit`. See the note below: a value under 1024 costs text compression. |
 | `compression` | name | One of `none`, `pglz`, `lz4`, `zstd`. |
@@ -206,8 +258,8 @@ The function does not change an argument that keeps its default value of
 limit or a level.
 
 `pgcolumnar.reset_options` has no `ttl_column` or `ttl_interval` argument. To
-clear a declared retention, set `ttl_interval` to a value long enough that no
-row reaches it, or recreate the table.
+clear a declared retention, use
+`ALTER TABLE t RESET (ttl_column, ttl_interval)`.
 
 ### How the grouped path stays safe on by default
 
