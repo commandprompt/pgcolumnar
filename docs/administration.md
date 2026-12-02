@@ -265,7 +265,12 @@ writes continue during them:
   full ones. Each statement that writes a few rows ends its own row group, so a
   table filled by single-row INSERTs holds one row group per row. The function
   merges adjacent groups that each hold fewer rows than `min_fill` (default 0.5)
-  times `stripe_row_limit`, and returns how many groups it retired. It waits for
+  times `stripe_row_limit`, and returns how many groups it retired. Each merged
+  run keeps its rows in order. It moves to the end of the table: its rows get
+  new row numbers after every other row. Inside a `REPEATABLE READ` or
+  `SERIALIZABLE` transaction it refuses in two cases. It raises SQLSTATE 40001
+  when a row it would move changed after the transaction's snapshot. It raises
+  55006 when the transaction has pending deferred triggers. It waits for
   open writers of the table, up to `pgcolumnar.rewrite_lock_timeout`, and then
   stops with SQLSTATE 55P03, having changed nothing. Writers wait for it as they
   wait for `compact_rewrite`; see
