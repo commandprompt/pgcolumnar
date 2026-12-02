@@ -18,6 +18,28 @@ true until the next version shipped.
 
 ### Added
 
+- Storage options in `CREATE TABLE ... USING pgcolumnar WITH (...)`,
+  `ALTER TABLE ... SET (...)` and `ALTER TABLE ... RESET (...)`, and a
+  partitioned parent's defaults for its new partitions (#2115). All nine options
+  of `pgcolumnar.set_options` are accepted. Core checks storage parameters
+  against heap's list for every table access method, so each name failed with
+  `unrecognized parameter` (22023). The utility hook now takes pgcolumnar's
+  names out of the statement when the target uses pgcolumnar and stores them
+  through `set_options`, so a bad value gets the same SQLSTATE by every route.
+  They are stored in `pgcolumnar.options` only, never in `pg_class.reloptions`,
+  so `pg_dump` carries them once. `RESET` also clears `ttl_column` and
+  `ttl_interval`, which `reset_options` cannot. On PostgreSQL 17 and later a
+  partitioned table using pgcolumnar may hold options: `set_options`,
+  `reset_options` and the drop hook now accept it, and `CREATE TABLE ...
+  PARTITION OF`, `ATTACH PARTITION` and so `partition_create_ahead` copy its
+  options into each new pgcolumnar partition, filling only what the partition
+  did not set. A column rename or drop on the parent follows into its options.
+  `set_options` now raises 22023, not P0001, for an unknown `compression` or
+  `encode_effort` and for an out-of-range limit or level. `CREATE TABLE ... AS`
+  and `CREATE MATERIALIZED VIEW` still refuse the names. docs/configuration.md,
+  docs/sql-reference.md, docs/how-to.md. `test/create_with_options.sh` and
+  `test_create_with_options.py`.
+
 - `pgcolumnar.merge_small_groups(table, min_fill)`, a new function, merges runs
   of small row groups into full ones online (#2254). Each statement that writes a
   few rows ends its own row group: 2000 autocommit single-row INSERTs made 2000

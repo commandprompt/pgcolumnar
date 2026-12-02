@@ -21,6 +21,7 @@
 #include "columnar_reader.h"
 #include "columnar_storage.h"
 #include "columnar_write_state.h"
+#include "columnar_reloptions.h"
 #include "access/multixact.h"
 #include "access/genam.h"
 #include "access/table.h"
@@ -216,6 +217,7 @@ pgcolumnar_rewritten_xact_callback(XactEvent event, void *arg)
 	/* Any transaction end, committed or not: the list belongs to one statement. */
 	pgcolumnar_forget_rewritten();
 	pgcolumnar_utility_depth = 0;
+	PgColumnarOptionsReset();
 }
 
 static void
@@ -4518,6 +4520,18 @@ pgcolumnar_follow_column_rename(Oid relid, const char *oldName, const char *newN
 	{
 		Oid			kid = lfirst_oid(lc);
 
+		/*
+		 * A pgcolumnar partitioned parent has no mark and no projections, but
+		 * its defaults name columns too (#2115), and a new partition copies
+		 * them.
+		 */
+		if (get_rel_relkind(kid) == RELKIND_PARTITIONED_TABLE &&
+			OidIsValid(PgColumnarAmOid()) && get_rel_relam(kid) == PgColumnarAmOid())
+		{
+			PgColumnarRenameDeclaredSortByColumn(kid, oldName, newName);
+			continue;
+		}
+
 		if (!PgColumnarIsColumnarRelation(kid))
 			continue;
 
@@ -4578,6 +4592,8 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 {
 	Node	   *parsetree = pstmt->utilityStmt;
 	List	   *collationsBefore = NIL;
+	PgColumnarOptionsWork *optWork;
+	bool		optSkip = false;
 
 	/*
 	 * Start from empty, but only for the OUTERMOST statement: a statement that
@@ -4587,6 +4603,28 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 	if (pgcolumnar_utility_depth == 0)
 		pgcolumnar_forget_rewritten();
 	pgcolumnar_utility_depth++;
+
+	/*
+	 * pgcolumnar's storage options in CREATE TABLE ... WITH and ALTER TABLE ...
+	 * SET/RESET (#2115). Core would refuse the names, so they are taken out of
+	 * a COPY of the statement here and stored through set_options after it; see
+	 * columnar_reloptions.c. The copy is fresh, so core may scribble on it.
+	 */
+	{
+		Node	   *stripped = parsetree;
+
+		optWork = PgColumnarOptionsBefore(&stripped, &optSkip);
+		if (stripped != parsetree)
+		{
+			PlannedStmt *copy = makeNode(PlannedStmt);
+
+			memcpy(copy, pstmt, sizeof(PlannedStmt));
+			copy->utilityStmt = stripped;
+			pstmt = copy;
+			parsetree = stripped;
+			readOnlyTree = false;
+		}
+	}
 
 	/* read-only inspection, so readOnlyTree needs no copy of the tree */
 	if (parsetree != NULL && IsA(parsetree, AlterTableStmt))
@@ -4600,15 +4638,20 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 
 	PG_TRY();
 	{
-		if (prev_process_utility_hook)
+		/* an ALTER TABLE whose every subcommand was a pgcolumnar option */
+		if (optSkip)
+			;
+		else if (prev_process_utility_hook)
 			prev_process_utility_hook(pstmt, queryString, readOnlyTree, context,
 									  params, queryEnv, dest, qc);
 		else
 			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
 									params, queryEnv, dest, qc);
+		PgColumnarOptionsAfter(optWork);
 	}
 	PG_CATCH();
 	{
+		PgColumnarOptionsAbort(optWork);
 		pgcolumnar_utility_depth--;
 		PG_RE_THROW();
 	}
@@ -5014,6 +5057,10 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 	if (access == OAT_POST_CREATE && classId == ConstraintRelationId)
 		pgcolumnar_reject_fk_to_columnar(objectId);
 
+	/* the relation a CREATE TABLE ... WITH (...) made (#2115) */
+	if (access == OAT_POST_CREATE && classId == RelationRelationId && subId == 0)
+		PgColumnarNoteCreatedRelation(objectId);
+
 	/*
 	 * A dropped column frees its name, so the ordering mark must stop naming
 	 * it (#2069), and so must the declared retention (#2070). See
@@ -5028,6 +5075,21 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 	{
 		char		relkind = get_rel_relkind(objectId);
 		char	   *attname;
+
+		/*
+		 * A pgcolumnar partitioned parent holds no storage, but may hold
+		 * defaults for its new partitions (#2115), and their ttl_column is a
+		 * name like any other: the drop must not leave it for a partition
+		 * created later to inherit.
+		 */
+		if (relkind == RELKIND_PARTITIONED_TABLE &&
+			OidIsValid(PgColumnarAmOid()) && get_rel_relam(objectId) == PgColumnarAmOid())
+		{
+			attname = get_attname(objectId, (AttrNumber) subId, true);
+			if (attname != NULL)
+				PgColumnarForgetRetentionColumn(objectId, attname);
+			return;
+		}
 
 		if ((relkind != RELKIND_RELATION && relkind != RELKIND_MATVIEW) ||
 			!PgColumnarIsColumnarRelation(objectId))
@@ -5087,14 +5149,21 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 		 * RELKIND_HAS_STORAGE. That macro also admits indexes, sequences and
 		 * toast relations, none of which can carry pgcolumnar options or
 		 * storage, and widening to them would be a claim this change has not
-		 * measured. A partitioned table is excluded by both, and must stay
-		 * excluded: it has no storage, so an options row on one could never be
-		 * read.
+		 * measured.
+		 *
+		 * And a PARTITIONED table (#2115). It has no storage, but a pgcolumnar
+		 * parent may hold an options row: the defaults its new partitions
+		 * take. Its relcache entry has no table AM (rd_tableam is set only for
+		 * relkinds with one), so the storage branch below passes it by and
+		 * only the options cleanup runs -- for any partitioned table, whatever
+		 * its access method now is, for the reason that cleanup gives about SET
+		 * ACCESS METHOD.
 		 */
 		{
 			char		relkind = get_rel_relkind(objectId);
 
-			if (relkind != RELKIND_RELATION && relkind != RELKIND_MATVIEW)
+			if (relkind != RELKIND_RELATION && relkind != RELKIND_MATVIEW &&
+				relkind != RELKIND_PARTITIONED_TABLE)
 				return;
 		}
 
