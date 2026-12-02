@@ -185,6 +185,24 @@ check "a key the rewrite's own transaction inserted and moved fails another snap
 	"$(race ow 'REPEATABLE READ' "INSERT INTO ow VALUES (70, 700) ON CONFLICT DO NOTHING" \
 		"BEGIN; INSERT INTO ow VALUES (70, 70), (71, 71); DELETE FROM ow WHERE id = 71; SELECT pgcolumnar.compact_rewrite('ow', 0.2); COMMIT;")" "40001"
 
+# ---- a write after the rewrite, in the rewrite's own transaction --------------------------
+#
+# The stamp is cleared once the rewrite has written its groups. A row the same
+# transaction inserts afterwards is new to an older snapshot, as on heap, and must
+# not inherit the moved rows' source_xmin (OffgridwithJD's review of #2323).
+
+after_write() {	# after_write AM -> the racer's outcome on key 80 | key 80's count:min(v)
+	local t="oa_$1" work
+	fresh "$t" "$1"
+	if [ "$1" = heap ]; then work="SELECT 1"; else work="$(rewrite_of pgcolumnar compact "$t")"; fi
+	echo "$(race "$t" 'REPEATABLE READ' "INSERT INTO $t VALUES (80, 800) ON CONFLICT DO NOTHING" \
+		"BEGIN; $work; INSERT INTO $t VALUES (80, 80); COMMIT;")|$(q "SELECT count(*) || ':' || min(v) FROM $t WHERE id = 80")"
+}
+oa_heap="$(after_write heap)"
+oa_pgcolumnar="$(after_write pgcolumnar)"
+check "heap control: a key inserted in a transaction after its other work fails an older snapshot's DO NOTHING (40001)" "$oa_heap" "40001|1:80"
+check "a key the rewrite's own transaction inserts after the rewrite fails an older snapshot's DO NOTHING (40001), as on heap" "$oa_pgcolumnar" "40001|1:80"
+
 # ---- frozen sources ---------------------------------------------------------------------
 
 fresh fz pgcolumnar

@@ -172,6 +172,14 @@ def _others(dsn, r):
                      ["BEGIN; INSERT INTO ow VALUES (70, 70), (71, 71); DELETE FROM ow WHERE id = 71; "
                       "SELECT pgcolumnar.compact_rewrite('ow', 0.2); COMMIT;"])
 
+    for am in ("heap", "pgcolumnar"):
+        t = f"oa_{am}"
+        _fresh(dsn, t, am)
+        work = "SELECT 1" if am == "heap" else _rewrite_of("pgcolumnar", "compact", t)
+        r[("after write", am)] = (_race(dsn, "REPEATABLE READ", f"INSERT INTO {t} VALUES (80, 800) ON CONFLICT DO NOTHING",
+                                        [f"BEGIN; {work}; INSERT INTO {t} VALUES (80, 80); COMMIT;"])
+                                  + "|" + _one(dsn, f"SELECT count(*) || ':' || min(v) FROM {t} WHERE id = 80"))
+
     _fresh(dsn, "fz", "pgcolumnar")
     _run(dsn, "VACUUM (FREEZE) pgcolumnar.row_group")
     r["frozen premise"] = _one(dsn, "SELECT bool_and(age(r.xmin) > age(c.relfrozenxid))::text FROM pgcolumnar.row_group r, "
@@ -360,6 +368,16 @@ def test_do_nothing_skips_after_reindex(mr, expect):
 def test_rewrites_own_insert_fails_another_snapshot(mr, expect):
     expect.text(mr["own"], "40001",
                 "a key the rewrite's own transaction inserted and moved fails another snapshot's DO NOTHING (40001)")
+
+
+def test_heap_control_key_inserted_after_other_work_fails(mr, expect):
+    expect.text(mr[("after write", "heap")], "40001|1:80",
+                "heap control: a key inserted in a transaction after its other work fails an older snapshot's DO NOTHING (40001)")
+
+
+def test_key_inserted_after_the_rewrite_in_its_transaction_fails(mr, expect):
+    expect.text(mr[("after write", "pgcolumnar")], "40001|1:80",
+                "a key the rewrite's own transaction inserts after the rewrite fails an older snapshot's DO NOTHING (40001), as on heap")
 
 
 def test_source_group_catalog_row_frozen(mr, expect):

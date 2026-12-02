@@ -4839,6 +4839,7 @@ moved_row_conflict	moved_row_conflict	SERIALIZABLE run 3: a row committed after 
 moved_row_conflict	moved_row_conflict	SERIALIZABLE: DO NOTHING on a row a concurrent compact moved skips, as heap does	15;16;17;18;19	2026-12-02	-
 moved_row_conflict	moved_row_conflict	SERIALIZABLE: DO NOTHING on a row a concurrent recluster moved skips, as heap does	15;16;17;18;19	2026-12-02	-
 moved_row_conflict	moved_row_conflict	a key the rewrite's own transaction inserted and moved fails another snapshot's DO NOTHING (40001)	15;16;17;18;19	2026-12-02	M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
+moved_row_conflict	moved_row_conflict	a key the rewrite's own transaction inserts after the rewrite fails an older snapshot's DO NOTHING (40001), as on heap	15;16;17;18;19	2026-12-02	M10 columnar_metadata.c PgColumnarClearRewriteStamp does nothing, so a later write in the rewrite's transaction is stamped
 moved_row_conflict	moved_row_conflict	a row committed after the snapshot and moved by recluster with older rows still fails (40001)	15;16;17;18;19	2026-12-02	M2 columnar_metadata.c PgColumnarGroupsSourceXmin keeps the oldest source, not the newest;M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
 moved_row_conflict	moved_row_conflict	a row committed after the snapshot and then moved still fails DO NOTHING (40001), not skipped	15;16;17;18;19	2026-12-02	M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
 moved_row_conflict	moved_row_conflict	a row deleted after the rewrite: DO NOTHING ends as on heap	15;16;17;18;19	never	-
@@ -4848,6 +4849,7 @@ moved_row_conflict	moved_row_conflict	across the xid wraparound, DO NOTHING on a
 moved_row_conflict	moved_row_conflict	an old row recluster moved beside a row committed after the snapshot fails too (40001), conservatively	15;16;17;18;19	2026-12-02	M2 columnar_metadata.c PgColumnarGroupsSourceXmin keeps the oldest source, not the newest;M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
 moved_row_conflict	moved_row_conflict	heap control (REPEATABLE READ): a concurrent VACUUM does not make DO NOTHING fail	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	heap control (SERIALIZABLE): a concurrent VACUUM does not make DO NOTHING fail	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	heap control: a key inserted in a transaction after its other work fails an older snapshot's DO NOTHING (40001)	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	heap control: a row committed after the snapshot fails DO NOTHING (40001)	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	premise (REPEATABLE READ): compact moved row 5 to a new row number	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	premise (REPEATABLE READ): recluster moved row 5 to a new row number	15;16;17;18;19	never	-
