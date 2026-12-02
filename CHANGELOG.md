@@ -17,6 +17,23 @@ true until the next version shipped.
 ## [Unreleased]
 
 ### Added
+- The Parquet foreign table skips by text statistics, bloom filters and the page
+  index (#2120). A point lookup used to decode every row group and every page:
+  `s = 'k05000'` read all 10 row groups of a file whose bloom filters each said the
+  key was absent, and `id = 5` read all 100,000 rows of a file whose page index
+  bounded each page. Now a `text`, `varchar` or `bytea` column skips by its
+  min_value and max_value compared as bytes (equality under a deterministic
+  collation, ordering under `C` or `text_pattern_ops` only, never by the
+  deprecated min and max, a bound flagged inexact, or in a file with no
+  column_orders). `IN` lists skip as their equalities do, `IS NULL` and
+  `IS NOT NULL` by the null count. An equality or `IN` skips a row group whose
+  split-block bloom filter holds none of its values. A column index and offset
+  index skip, in every decoded flat column, the pages whose bounds exclude the
+  clause, and each page is checked against the offset index as it is reached,
+  with a whole decode of the row group on any disagreement. `EXPLAIN ANALYZE`
+  prints `Row Groups Skipped by Bloom Filter` and `Pages Skipped` when a filter
+  or a page index was read. docs/limitations.md, docs/sql-reference.md.
+  `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
 
 - `pgcolumnar.parallel_copy` reads CSV and takes `COPY`'s options (#2110). It
   read COPY text format only, so a CSV file that `COPY ... (FORMAT csv)` loads

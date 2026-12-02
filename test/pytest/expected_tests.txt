@@ -3112,4 +3112,11 @@ guard_tests 931
 # force_not_null and force_null, the header with 1 and 4 workers and 'match', a custom delimiter, quote, escape and
 # NULL, text format options, a quoted CR before the first line end, LATIN1 and SJIS, an unterminated quote, dedup
 # and the refusals), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7959
+# cluster_tests 7959 -> 8057 for #2120's 98 tests in the new test_parquet_skip_index.py: 7 premises, 4 DuckDB
+# cross-checks, 18 counters (bloom, text statistics, collation, IS NULL, the page-index fallback), 5 pages-skipped
+# arms, the list-column arm, the rows-removed arm, 44 answers compared with a full scan, 17 malformed indexes and
+# the crash count, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8057 -> 8063 for #2120's review round: text bounds on both sides of 0x80 (jdatcmd's mutant S1, a
+# signed pq_bytes_cmp), a premise, three answers compared with a full scan, a skip count and a bloom count, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 8063

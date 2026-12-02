@@ -438,6 +438,7 @@ behaviour, the source of that number is named.
 - [390. test_parquet_encodings.py: the DELTA and BYTE_STREAM_SPLIT value encodings read as pyarrow reads them](#390-test_parquet_encodingspy-the-delta-and-byte_stream_split-value-encodings-read-as-pyarrow-reads-them)
 - [391. test_parquet_export_codecs.py: compression and dictionary encoding in the Parquet files we export](#391-test_parquet_export_codecspy-compression-and-dictionary-encoding-in-the-parquet-files-we-export)
 - [392. test_parallel_copy_csv.py: parallel_copy reads CSV and takes COPY's options](#392-test_parallel_copy_csvpy-parallel_copy-reads-csv-and-takes-copys-options)
+- [393. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index](#393-test_parquet_skip_indexpy-the-parquet-foreign-table-skips-by-text-statistics-bloom-filters-and-the-page-index)
 
 ## 1. How to read a test in here
 
@@ -17028,3 +17029,35 @@ Removal proof, the same failing checks in both harnesses on PG 17 and 18, each m
 | `test_pcsv_binary_refused` | format => 'binary' is refused with 0A000 |
 | `test_pcsv_bad_option_refused` | an option COPY refuses is refused with COPY's SQLSTATE |
 | `test_pcsv_no_prepared_left` | no prepared transaction is left after the suite |
+
+## 393. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index
+
+The twin of `test/parquet_skip_index.sh`, with the same 104 check names (#2120). The reader skipped row groups only by the min/max of INT32, INT64, FLOAT and DOUBLE columns and read no bloom filter and no page index, so `s = 'k05000'` decoded all 10 row groups of a file whose filters each excluded the key, and `id = 5` decoded all 50,000 rows of its row group. Now text, varchar and bytea skip by min_value/max_value as bytes (equality under a deterministic collation, ordering only under C or text_pattern_ops; never by the deprecated min/max, a bound flagged inexact, or without column_orders), IN lists and IS [NOT] NULL skip, an equality or IN skips a row group whose split-block bloom filter holds none of its values, and a column index with an offset index skips pages in every decoded flat column. The fixtures come from `test/craft_parquet_skip_index.py` (pyarrow writes the page index; the crafter adds bloom filters to the specification); DuckDB's `parquet_bloom_probe` cross-checks the crafted filters and DuckDB writes a file with its own.
+
+Every answer is compared, by md5, with a heap copy made by a full scan. The effectiveness arms read EXPLAIN (ANALYZE)'s counters: Row Groups Skipped, Row Groups Skipped by Bloom Filter, Pages Skipped and Rows Removed by Filter. No timing.
+
+Removal proof, the same failing checks in both harnesses. On main's source, 22 checks on PG 17 and 18: every counter arm. Each mutant a `make clean` build on PG 18: the xxHash64 seeded with 1, 13 (every present-key bloom answer goes empty); the page-index exclusion inverted, 32; the collation ignored, 4 (the und-x-icu and case-insensitive answers); is_max_value_exact ignored, 1; the deprecated min/max used for a byte array, 2; the page walk trusting the offset index (neither first row nor row count checked), 2; IS NULL by a nonzero null count, 5; the bloom block taken from the hash's low bits, 13. Removing only the first-row check is caught by the row-count check, so it reddens nothing. Review round (jdatcmd's mutant S1, `pq_bytes_cmp` comparing bytes as signed, which passed every earlier check because no text bound reached 0x80): a file whose middle row group holds e-acute and o-umlaut keys between two ASCII groups. Under S1, PG 17 and 18, both harnesses: 3 red, `s >= 'z'` and `s < 'é'` under C return no rows and `s >= 'z'` skips 3 groups. The point lookup `s = 'ö007'` stays green under S1, and must: a constant inside a group's unsigned bounds has, at the first byte where it differs from them, a byte of the same sign as theirs, and a group whose bounds straddle 0x80 reads as inverted under signed order, which refuses the skip. It guards the non-ASCII bloom hash with the absent-key bloom count.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_psi_premise_bloom_file` | premise: 10 row groups, a bloom filter on each of their 6 columns |
+| `test_psi_premise_crafter_probe` | premise: the crafter's own probe finds k05000 in no filter and k05001 in one |
+| `test_psi_premise_unsorted_minmax` | premise: the unsorted file's min/max span k05000 in every row group |
+| `test_psi_premise_page_index_present` | premise: pyarrow reports both indexes on every chunk |
+| `test_psi_premise_page_index_shape` | premise: 2 row groups, more than one page per chunk |
+| `test_psi_premise_heaps` | premise: the heap copies hold every row |
+| `test_psi_premise_non_ascii_file` | premise: the non-ASCII file holds 3 row groups, only the middle one's bounds at or above 0x80 |
+| `test_psi_premise_collations` | premise: und-x-icu and the nondeterministic ci exist |
+| `test_psi_duckdb_reads_the_crafted_filters_absent` | DuckDB's probe excludes k05000 from all 10 crafted filters |
+| `test_psi_duckdb_reads_the_crafted_filters_present` | DuckDB's probe keeps exactly one row group for k05001 |
+| `test_psi_duckdb_written_filters_skip` | a DuckDB-written file: an absent key is skipped in every row group by bloom filter |
+| `test_psi_duckdb_written_filters_rows` | a DuckDB-written file: a present key returns the full scan's rows |
+| `test_psi_counts` | parametrized over 20: row groups skipped by bloom filter, text statistics (non-ASCII bounds among them), collation, IS NULL, and the fallback that skips no page |
+| `test_psi_pages_skipped` | parametrized over 5: the page index skips pages for int, text, IS NULL, version 2 pages and a list file without the list column |
+| `test_psi_list_column_no_selection` | a list column in the projection makes no page selection |
+| `test_psi_page_index_removes_fewer_rows` | id = 5 removes fewer than 5000 rows by filter |
+| `test_psi_rows` | parametrized over 47: every predicate shape returns the full scan's rows, non-ASCII ranges and a point lookup among them |
+| `test_psi_malformed` | parametrized over 17 malformed offset indexes, column indexes and bloom filters: the full scan's rows |
+| `test_psi_no_crash` | no `terminated by signal` in the server log during the module |

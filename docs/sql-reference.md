@@ -2377,7 +2377,8 @@ CREATE FOREIGN TABLE events_p (id int, amount numeric(12,2), dt date, region tex
 SELECT sum(amount) FROM events_parquet WHERE ts >= '2026-01-01';
 
 -- EXPLAIN ANALYZE reports Row Groups, Row Groups Skipped, Row Groups Decoded,
--- Columns Read, Columns Total, and Files.
+-- Columns Read, Columns Total, and Files. It adds Row Groups Skipped by Bloom
+-- Filter when a bloom filter was read, and Pages Skipped when a page index was.
 EXPLAIN (ANALYZE, COSTS OFF) SELECT id FROM events_parquet WHERE ts >= '2026-01-01';
 ```
 
