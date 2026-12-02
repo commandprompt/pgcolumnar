@@ -2995,13 +2995,19 @@ guard_tests 915
 # deadlock a writer; inside REPEATABLE READ it refuses past its snapshot (40001); it works around an open DELETE;
 # it refuses with a pending deferred trigger (55006); and the argument checks, by collection over the cluster files
 # (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7214 -> 7247 for #2105's 33 tests in the new test_unlogged.py: CREATE UNLOGGED TABLE and its init
+# cluster_tests 7214 -> 7312 for #2317's 98 tests in the new test_cursor_table_in_use.py: two premises, and for
+# each of twelve arms (six cursor shapes, the custom scan on and off) a plan premise, TRUNCATE, ALTER COLUMN TYPE,
+# CREATE INDEX and CLUSTER under an open cursor, TRUNCATE after FETCH ALL, the cursor's answer, and DDL after CLOSE
+# (96), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7312 -> 7316 for the review of #2321: per node, a cursor closed before COMMIT and one open at COMMIT
+# leave no relcache reference leak warning (4), by collection over the cluster files.
+# cluster_tests 7316 -> 7349 for #2105's 33 tests in the new test_unlogged.py: CREATE UNLOGGED TABLE and its init
 # fork, the WAL of a load against a logged table's, DML, an index and a projection against heap, SET LOGGED, SET
 # UNLOGGED and SET ACCESS METHOD, a clean restart, a dedup parallel_copy, partitions, an immediate stop and what the
 # table reads and takes after it, and a second one. test_am_contracts.py keeps its test count: the two unlogged
 # refusals were assertions inside test_the_documented_refusals_change_nothing. By collection over the cluster files
 # (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7247 -> 7251 for #2105's review round: concurrent first writers after a crash in
+# cluster_tests 7349 -> 7353 for #2105's review round: concurrent first writers after a crash in
 # test_unlogged.py (its premise, every session committing, every row once, one storage row). By collection over
 # the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7251
+cluster_tests 7353
