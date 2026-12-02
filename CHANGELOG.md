@@ -782,6 +782,22 @@ true until the next version shipped.
   metadata fold, the scan fold, the join fold and the approx_count_distinct
   sketch) and the grouped node. `test/cursor_table_in_use.sh` and
   `test_cursor_table_in_use.py`.
+- `INSERT ... ON CONFLICT DO NOTHING` at `REPEATABLE READ` and `SERIALIZABLE` no
+  longer fails with 40001 on a row that an online rewrite moved after the
+  transaction took its snapshot (#2166). The online rewrites are `compact_rewrite`,
+  `recluster` and `merge_small_groups`. The rewrite copies the row to a
+  new row number, in a row group the older snapshot cannot see. So PostgreSQL read
+  the row as changed. Heap skips the insert, because `VACUUM` moves no row. Each
+  row group a rewrite writes now records the newest xmin among the rows it copied,
+  in the new column `row_group.source_xmin`. A moved row counts as its source for
+  that check when every source row was committed before the snapshot. A row
+  committed after the snapshot still fails with 40001, as on heap. Scans are
+  unchanged. The autovacuum daemon runs the first two, so upsert workloads at those
+  isolation levels no longer retry because of it. The entry in
+  docs/limitations.md is gone. `test/moved_row_conflict.sh` and
+  `test_moved_row_conflict.py`; the two checks in `am_contracts` now expect the
+  insert to be skipped.
+
 - A sequential scan no longer sees rows or delete marks written by its own or a
   later command of the same transaction (#2267, #2247 part B). A cursor declared
   before an `INSERT`, `UPDATE` or `DELETE` and fetched after it returned the

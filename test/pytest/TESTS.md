@@ -425,7 +425,8 @@ behaviour, the source of that number is named.
 - [377. test_row_group_merge.py: merge_small_groups merges runs of small row groups online](#377-test_row_group_mergepy-merge_small_groups-merges-runs-of-small-row-groups-online)
 - [378. test_cursor_table_in_use.py: an open cursor over a vectorized aggregate holds its table in use](#378-test_cursor_table_in_usepy-an-open-cursor-over-a-vectorized-aggregate-holds-its-table-in-use)
 - [379. test_unlogged.py: unlogged columnar tables, and what a crash leaves of them](#379-test_unloggedpy-unlogged-columnar-tables-and-what-a-crash-leaves-of-them)
-- [380. test_parquet_bind_by_name.py: read_parquet and the Parquet foreign table bind columns by name](#380-test_parquet_bind_by_namepy-read_parquet-and-the-parquet-foreign-table-bind-columns-by-name)
+- [380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved](#380-test_moved_row_conflictpy-do-nothing-skips-a-row-an-online-rewrite-moved)
+- [381. test_parquet_bind_by_name.py: read_parquet and the Parquet foreign table bind columns by name](#381-test_parquet_bind_by_namepy-read_parquet-and-the-parquet-foreign-table-bind-columns-by-name)
 
 ## 1. How to read a test in here
 
@@ -7657,7 +7658,7 @@ THE WITHDRAWAL IS REACHED ONLY BY A RACE. When one session holds a key uncommitt
 | `test_insert_on_conflict_racing_sessions_leave_each_key_once` | eight sessions racing `DO NOTHING` on the same keys leave each key once, with no error; a premise requires that they contended |
 | `test_on_conflict_do_nothing_against_a_row_its_snapshot_cannot_see` | at REPEATABLE READ and SERIALIZABLE, a `DO NOTHING` whose conflicting row was committed by another session after the snapshot was taken raises `40001`, as heap does (a premise checks heap); at READ COMMITTED it still skips the row and commits; through a partitioned parent onto a pgcolumnar partition it raises `40001` too. Before #2060's fix pgcolumnar skipped the row and committed at every level |
 | `test_on_conflict_do_nothing_does_not_fail_on_rows_its_snapshot_may_skip` | at REPEATABLE READ, `DO NOTHING` does not raise `40001` for a row the snapshot sees, for a key the transaction inserted in an earlier statement, for a key twice in one statement, or for a key its own statement wrote to a stripe it already flushed (#2060) |
-| `test_on_conflict_do_nothing_after_an_online_rewrite_known_limitation` | known limitation (#2060): at REPEATABLE READ, a `DO NOTHING` conflict with a row that a concurrent `compact_rewrite` or `recluster` moved raises `40001`, because the moved copy has a new row number the snapshot cannot see; heap with a concurrent `VACUUM` commits (control). A fix that links a moved row to its source turns the two pgcolumnar checks red, and `docs/limitations.md` changes with them |
+| `test_on_conflict_do_nothing_after_an_online_rewrite` | at REPEATABLE READ, a `DO NOTHING` conflict with a row that a concurrent `compact_rewrite` or `recluster` moved skips the insert, as heap with a concurrent `VACUUM` does (control). Until #2166 it raised `40001`: the moved copy has a new row number in a group the snapshot cannot see. `test_moved_row_conflict.py` holds the rest of the arms |
 | `test_a_truncate_that_rolls_back_restores_every_row` | a `TRUNCATE` rolled back at transaction level, and one rolled back to a savepoint, restore every row, with the primary key still answering and refusing; rows the parent buffered before the savepoint survive too |
 | `test_an_aborted_inner_block_keeps_the_outer_statements_rows` | an outer `INSERT` and an outer `DELETE` whose expression calls a function with an aborted EXCEPTION block keep heap's answer. Before #1341's fix the INSERT kept 1 row of 5000. The same loss through a read inside the block is #1360 |
 | `test_a_read_inside_an_aborted_inner_block_keeps_the_outer_statements_rows` | a read of the table inside an EXCEPTION block writes out the enclosing INSERT's or DELETE's buffered rows and marks, and keeps them until the block resolves (#1360). On abort the rows, the read's own count and the index's view all match heap; so do a read in a nested block that commits into an aborted one, and a block that deletes a row by index before its read. A block that commits keeps every outer row once. The cost is linear: at twice the rows, the file is under 2.5 times the size; and one read early in a 5000-row insert leaves at most 3 row groups |
@@ -16353,7 +16354,57 @@ Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 
 | `test_concurrent_first_writers_keep_every_row` | all 8000 rows of the eight sessions are there exactly once; without the reset lock none were |
 | `test_concurrent_first_writers_make_one_storage_row` | the table ends with one `pgcolumnar.storage` row |
 
-## 380. test_parquet_bind_by_name.py: read_parquet and the Parquet foreign table bind columns by name
+## 380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved
+The twin of `test/moved_row_conflict.sh`, with the same 36 check names (#2166). `compact_rewrite`, `recluster` and `merge_small_groups` copy live rows to new row numbers, in row groups their own transaction writes, so a snapshot taken before the rewrite cannot see the copy. Core then read the conflicting row of an `INSERT ... ON CONFLICT DO NOTHING` at REPEATABLE READ or SERIALIZABLE as changed and raised 40001, where heap skips the insert. Each group a rewrite writes now records the newest xmin among the rows it copied (`row_group.source_xmin`), and `pgcolumnar_tuple_satisfies_snapshot` treats a moved row as its source when that xmin precedes the snapshot. One thread orders every step, so the twin needs no barrier. The arms answer OffgridwithJD's challenges on #2166.
+
+Removal proof, on PG 17 in the shell suite: dropping the "sources before the snapshot" test reddens seven checks, taking the oldest source instead of the newest two, dropping the epoch from the comparison one (across the wraparound), not carrying `source_xmin` through a second rewrite one, reading `row_group` on every call instead of only on the path that fails today one (the cost check: 5 scans where main makes 4), `merge_run` writing its groups without the stamp one, and never clearing the stamp after a rewrite one (a key the same transaction inserts afterwards is skipped; OffgridwithJD's review of #2323). Two guards in the rule have no arm that can redden them, because the only caller that reaches them already guarantees them: the group's own xmin being the only reason the row is invisible, and the copy being live under SnapshotSelf.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_heap_control_vacuum_does_not_fail_do_nothing[REPEATABLE READ]` | heap control (REPEATABLE READ): a concurrent VACUUM does not make DO NOTHING fail |
+| `test_heap_control_vacuum_does_not_fail_do_nothing[SERIALIZABLE]` | heap control (SERIALIZABLE): a concurrent VACUUM does not make DO NOTHING fail |
+| `test_rewrite_moved_row_five[REPEATABLE READ-compact]` | premise (REPEATABLE READ): compact moved row 5 to a new row number |
+| `test_rewrite_moved_row_five[REPEATABLE READ-recluster]` | premise (REPEATABLE READ): recluster moved row 5 to a new row number |
+| `test_rewrite_moved_row_five[SERIALIZABLE-compact]` | premise (SERIALIZABLE): compact moved row 5 to a new row number |
+| `test_rewrite_moved_row_five[SERIALIZABLE-recluster]` | premise (SERIALIZABLE): recluster moved row 5 to a new row number |
+| `test_do_nothing_skips_a_moved_row[REPEATABLE READ-compact]` | REPEATABLE READ: DO NOTHING on a row a concurrent compact moved skips, as heap does |
+| `test_do_nothing_skips_a_moved_row[REPEATABLE READ-recluster]` | REPEATABLE READ: DO NOTHING on a row a concurrent recluster moved skips, as heap does |
+| `test_do_nothing_skips_a_moved_row[SERIALIZABLE-compact]` | SERIALIZABLE: DO NOTHING on a row a concurrent compact moved skips, as heap does |
+| `test_do_nothing_skips_a_moved_row[SERIALIZABLE-recluster]` | SERIALIZABLE: DO NOTHING on a row a concurrent recluster moved skips, as heap does |
+| `test_serializable_runs_skip_a_moved_row[1]` | SERIALIZABLE run 1: DO NOTHING on a row compact_rewrite moved skips |
+| `test_serializable_runs_skip_a_moved_row[2]` | SERIALIZABLE run 2: DO NOTHING on a row compact_rewrite moved skips |
+| `test_serializable_runs_skip_a_moved_row[3]` | SERIALIZABLE run 3: DO NOTHING on a row compact_rewrite moved skips |
+| `test_heap_control_late_row_fails` | heap control: a row committed after the snapshot fails DO NOTHING (40001) |
+| `test_late_row_moved_still_fails` | a row committed after the snapshot and then moved still fails DO NOTHING (40001), not skipped |
+| `test_serializable_runs_late_row_still_fails[1]` | SERIALIZABLE run 1: a row committed after the snapshot and then moved still fails (40001) |
+| `test_serializable_runs_late_row_still_fails[2]` | SERIALIZABLE run 2: a row committed after the snapshot and then moved still fails (40001) |
+| `test_serializable_runs_late_row_still_fails[3]` | SERIALIZABLE run 3: a row committed after the snapshot and then moved still fails (40001) |
+| `test_late_row_moved_by_recluster_still_fails` | a row committed after the snapshot and moved by recluster with older rows still fails (40001) |
+| `test_old_row_beside_a_late_row_fails_conservatively` | an old row recluster moved beside a row committed after the snapshot fails too (40001), conservatively |
+| `test_merge_small_groups_moved_row_five` | premise: merge_small_groups moved row 5 to a new row number |
+| `test_do_nothing_skips_a_row_merge_small_groups_moved` | DO NOTHING on a row a concurrent merge_small_groups moved skips, as heap does |
+| `test_row_moved_twice_skips` | a row moved twice (compact_rewrite, then recluster) before the insert skips |
+| `test_old_snapshot_scan_returns_each_row_once` | a scan under the old snapshot returns each row once after the rewrite |
+| `test_reindex_left_one_entry_per_live_row` | premise: REINDEX left one index entry per live row (the moved rows' old entries are gone) |
+| `test_do_nothing_skips_after_reindex` | with the old entries reindexed away, DO NOTHING on the moved row still skips |
+| `test_rewrites_own_insert_fails_another_snapshot` | a key the rewrite's own transaction inserted and moved fails another snapshot's DO NOTHING (40001) |
+| `test_heap_control_key_inserted_after_other_work_fails` | heap control: a key inserted in a transaction after its other work fails an older snapshot's DO NOTHING (40001) |
+| `test_key_inserted_after_the_rewrite_in_its_transaction_fails` | a key the rewrite's own transaction inserts after the rewrite fails an older snapshot's DO NOTHING (40001), as on heap |
+| `test_source_group_catalog_row_frozen` | premise: VACUUM (FREEZE) froze the source group's catalog row (its xmin precedes relfrozenxid) |
+| `test_frozen_sources_skip` | DO NOTHING on a moved row whose sources are frozen skips |
+| `test_deleted_after_rewrite_ends_as_heap` | )],
+                 |
+| `test_wrap_cluster_wrote_in_epoch_zero` | ,
+                     |
+| `test_wrap_cluster_reached_epoch_one` | ,
+                     |
+| `test_do_nothing_skips_across_the_wraparound` | ,
+                     |
+| `test_unmoved_conflict_reads_no_more_catalog` | DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3) |
+
+## 381. test_parquet_bind_by_name.py: read_parquet and the Parquet foreign table bind columns by name
 
 The twin of `test/parquet_bind_by_name.sh`, with the same 44 check names (#2109). `build_imp_targets` bound the declared columns to the file's leaf columns by position, so a subset failed, another order failed when the types differed, and two same-typed columns declared in the other order came back swapped with no error. Each declared column now binds the file column of the same name (`pq_match_column`): a top-level column, or a nested element by the dotted path `parquet_schema` lists. A missing name raises 42703, a name two columns share 42702, a file column two declared columns bind 42701, and a composite whose field names differ from its struct's leaves 42804. `match_by 'name_ci'` folds ASCII case and `match_by 'position'` keeps the old binding, for `read_parquet(path, match_by)` and the foreign table option alike. `import_parquet` and `read_parquet(path, field_ids)` are unchanged, and each has a control arm. Every read is an md5 of its rows against the source table, or against the VALUES a pyarrow file was written from. The pyarrow arms run pyarrow as a subprocess and decline by their own names without it, as the shell skips them (#1215).
 

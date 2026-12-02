@@ -151,6 +151,7 @@ SUITES=(
 	maintenance_crash
 	maintenance_due
 	maintenance_rollback
+	moved_row_conflict
 	native_agg
 	native_agg_addcolumn
 	native_agg_collation
