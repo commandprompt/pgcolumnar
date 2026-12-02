@@ -73,6 +73,7 @@ BAR_ASSERTED_IN = {
     **{f: "test_import_export_privilege.py" for f in ("export_arrow", "export_parquet", "import_arrow",
                                                       "import_parquet", "parallel_copy",
                                                       "parallel_export_parquet")},
+    "merge_small_groups": "test_row_group_merge.py",
     "expire": "test_ttl_expire.py",
     "column_extent": "test_column_extent.py",
     "maintenance_due": NO_TWIN_YET + "maintenance_due.sh",

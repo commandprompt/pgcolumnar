@@ -422,6 +422,7 @@ behaviour, the source of that number is named.
 - [374. test_docs_sql_blocks.py: every sql block in the how-to, user guide and SQL reference runs as written](#374-test_docs_sql_blockspy-every-sql-block-in-the-how-to-user-guide-and-sql-reference-runs-as-written)
 - [375. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use](#375-test_row_number_givebackpy-a-short-transaction-gives-back-the-row-numbers-it-did-not-use)
 - [376. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes](#376-test_scan_self_visibilitypy-a-sequential-scan-does-not-see-its-own-or-a-later-commands-writes)
+- [377. test_row_group_merge.py: merge_small_groups merges runs of small row groups online](#377-test_row_group_mergepy-merge_small_groups-merges-runs-of-small-row-groups-online)
 
 ## 1. How to read a test in here
 
@@ -16204,3 +16205,63 @@ Removal proof, in both harnesses on PG 17, the same counts in each: main's `src`
 | `test_scan_writable_cte_scalar_subquery_update[off]` | the same, custom scan off |
 | `test_scan_nested_loop_premise_rescans_the_updated_table` | premise: the UPDATE plans a Nested Loop whose inner Seq Scan is the table it updates |
 | `test_scan_nested_loop_rescan_updates_each_row_once` | regression: that UPDATE, flushing 1000-row groups as it goes, updates each row once, as heap. Also true on main |
+
+## 377. test_row_group_merge.py: merge_small_groups merges runs of small row groups online
+The twin of `test/row_group_merge.sh`, with the same 50 check names (#2254). Each statement that writes a few rows ends its own row group, so 2500 autocommit single-row INSERTs make 2500 row groups. `pgcolumnar.merge_small_groups(t, min_fill)` merges runs of adjacent, all-visible groups that each hold fewer than `min_fill` times `stripe_row_limit` rows, online, and returns the groups it retired. It chooses every run first, locks all their groups at once in group order, and only then rewrites them. The arms answer OffgridwithJD's challenges on #2254: an open writer, an older snapshot, a concurrent DELETE, a projection, a second call, `compact_rewrite`'s count, adjacency, a writer that would deadlock with a merge locking one run at a time, a merge inside a REPEATABLE READ transaction, an open DELETE, a pending deferred trigger, and the `min_fill` bounds.
+
+Removal proof, in both harnesses on PG 17, with the same checks red in each (19 mutants, all red): locking each run as the merge reaches it reddens "and the merge finishes", because the server kills the merge in a deadlock with the writer; no own-snapshot refusal, no pending-trigger refusal, an inclusive threshold, `compact_rewrite` also merging, no projection fan-out, no visibility-map clear, and `min_fill` 1 refused each redden one; no run-total threshold two; skipping a non-candidate group two; full groups qualifying four; no index entries four; no group locks six; a function that merges nothing ten; not retiring the merged groups eleven; the owner, NULL-name and columnar-table checks one each; and the `min_fill` bounds two.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_single_row_inserts_make_one_group_each` | premise: 2500 autocommit single-row INSERTs make 2500 row groups |
+| `test_merge_retires_the_small_groups` | `merge_small_groups` retires all 2500 groups. On main the function does not exist |
+| `test_merge_leaves_full_groups` | and leaves at most ceil(2500 / 1000) + 1 = 4 row groups |
+| `test_merge_keeps_every_row_once` | the count and an md5 of every `id/v` are the same before and after |
+| `test_merge_index_only_finds_every_row` | an index-only scan counts all 2500 rows. Without index entries for the moved rows it counts 0 |
+| `test_merge_gives_every_row_its_own_item_pointer` | no two rows share a ctid |
+| `test_second_merge_retires_nothing` | a second call on the unchanged table returns 0. If full groups qualify it returns 3 |
+| `test_merge_trickle_retires_nothing` | one row at a time after a merge, then a merge, three times over: each merge retires nothing, because one new small group has no neighbour to merge with |
+| `test_compact_rewrite_count_is_unchanged` | `compact_rewrite(t, 0.0, 0)` on 50 clean small groups still returns 0 |
+| `test_open_writer_sees_its_own_group` | premise: the open writer sees 601 groups, everyone else 600 |
+| `test_merge_beside_open_writer_stops_with_55p03` | beside an open writer the merge stops with 55P03 once `rewrite_lock_timeout` (2 s) runs out. Without the group locks it runs |
+| `test_merge_beside_open_writer_changes_nothing` | and the 600 committed groups are still there |
+| `test_merge_after_writer_commits_retires_all_groups` | after the writer commits, the merge retires all 601 groups |
+| `test_writers_row_appears_once_after_merge` | the writer's row is there once, beside the other 600 |
+| `test_merge_table_has_its_projection` | premise: the table has one declared projection |
+| `test_merge_under_old_snapshot_retires_the_groups` | with a REPEATABLE READ snapshot open, the merge retires all 600 groups |
+| `test_old_snapshot_read_the_rows_before_the_merge` | premise: the snapshot read 600 rows before the merge |
+| `test_old_snapshot_reads_the_same_rows_after_the_merge[sequential scan]` | the snapshot reads the same count and md5 after the merge, by a sequential scan |
+| `test_old_snapshot_reads_the_same_rows_after_the_merge[custom scan]` | the same, by the custom scan |
+| `test_old_snapshot_reads_the_same_rows_after_the_merge[index scan]` | the same, by an index scan |
+| `test_old_snapshot_reads_the_same_rows_after_the_merge[index-only scan]` | the same, by an index-only scan |
+| `test_old_snapshot_reads_the_same_rows_through_the_projection` | the same, through the projection scan |
+| `test_merge_range_query_plans_the_projection` | premise: the range query plans `Columnar Projection: os_p` |
+| `test_projection_scan_answers_as_the_plain_scan_after_merge` | after the merge the projection scan's count and md5 equal the plain scan's. Without the projection fan-out it returns nothing |
+| `test_delete_ran_during_the_merge_hold` | premise: the DELETE started during `merge_hold_ms`, after the runs were chosen, and both finished |
+| `test_delete_during_merge_is_neither_lost_nor_doubled` | 550 rows remain and none of the 50 deleted. Without the group locks the deleted rows come back |
+| `test_delete_during_merge_index_only_agrees` | an index-only scan counts 550 |
+| `test_vacuum_marked_the_merge_groups_blocks` | premise: VACUUM marked blocks of four 700-row groups all-visible |
+| `test_merge_retired_the_four_groups` | the merge retires the four groups |
+| `test_index_only_counts_every_merged_row_once` | an index-only scan counts 2800. Without clearing the old blocks' bits it counts 4837 |
+| `test_merge_adjacency_retires_both_runs` | the merge retires both runs of 600 small groups, 1200 in all |
+| `test_merge_leaves_the_full_group_untouched` | the 1000-row group between the two runs keeps its group number and first row, and no other group of 1000 rows appears. If a run skips over it, it is rewritten |
+| `test_merge_keeps_order_within_each_merged_group` | within each merged group, item-pointer order follows id |
+| `test_merge_deadlock_premise_writer_deleted` | premise: a writer deleted a row of the second run while the merge held (`merge_hold_ms` 3000) |
+| `test_merge_does_not_deadlock_a_writer` | that writer then inserts and is not killed by a deadlock with the merge |
+| `test_merge_beside_the_writer_finishes` | and the merge finishes. With each run locked as the merge reaches it, the merge waits for the writer's group while the writer's INSERT waits for a group the merge holds, and the server kills the merge: "deadlock detected" |
+| `test_merge_beside_the_writer_keeps_every_row_once` | and every row is there once: the deleted row gone, the inserted row present |
+| `test_merge_own_snapshot_premise` | premise: the REPEATABLE READ transaction read 600 rows before the merge |
+| `test_merge_refuses_past_its_own_snapshot` | a merge in a REPEATABLE READ transaction refuses with 40001 when a DELETE committed after its snapshot. Without the refusal it merges the newest rows, and its own snapshot sees the deleted row again |
+| `test_merge_refusal_leaves_the_delete` | and the DELETE stands: 590 rows remain |
+| `test_merge_works_around_an_open_delete` | beside an open DELETE, the merge retires the other 597 groups without waiting for it |
+| `test_merge_open_delete_commits` | and once the DELETE commits, 599 rows remain |
+| `test_merge_refuses_a_pending_deferred_trigger` | a merge in a transaction with a pending deferred unique check refuses with 55006, as the other rewrite verbs do |
+| `test_merge_role_can_read_the_table` | premise: a role with SELECT can read the table |
+| `test_merge_refuses_a_role_that_does_not_own_the_table` | that role may not merge it: 42501 |
+| `test_merge_refuses_a_null_table_name` | a NULL table name: 22004 (it was XX000 before the check) |
+| `test_merge_refuses_min_fill_zero` | `min_fill` 0: 22023 |
+| `test_merge_accepts_min_fill_one` | `min_fill` 1, the upper bound, is accepted |
+| `test_merge_refuses_min_fill_above_one` | `min_fill` 1.5: 22023 |
+| `test_merge_refuses_a_table_that_is_not_columnar` | a heap table: 42809 |
