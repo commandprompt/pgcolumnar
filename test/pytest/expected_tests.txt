@@ -3003,4 +3003,13 @@ guard_tests 915
 # leave no relcache reference leak warning (4), by collection over the cluster files.
 # cluster_tests 7316 -> 7321 for #2104: test_tablesample.py's 8 tests, which pinned the 0A000 refusal, become 13 that
 # pin the sample, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7321
+# cluster_tests 7321 -> 7354 for #2105's 33 tests in the new test_unlogged.py: CREATE UNLOGGED TABLE and its init
+# fork, the WAL of a load against a logged table's, DML, an index and a projection against heap, SET LOGGED, SET
+# UNLOGGED and SET ACCESS METHOD, a clean restart, a dedup parallel_copy, partitions, an immediate stop and what the
+# table reads and takes after it, and a second one. test_am_contracts.py keeps its test count: the two unlogged
+# refusals were assertions inside test_the_documented_refusals_change_nothing. By collection over the cluster files
+# (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7354 -> 7358 for #2105's review round: concurrent first writers after a crash in
+# test_unlogged.py (its premise, every session committing, every row once, one storage row). By collection over
+# the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7358

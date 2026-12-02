@@ -18,6 +18,22 @@ true until the next version shipped.
 
 ### Added
 
+- Unlogged columnar tables (#2105). `CREATE UNLOGGED TABLE ... USING pgcolumnar`,
+  `ALTER TABLE ... SET UNLOGGED` and `SET LOGGED`, and `SET ACCESS METHOD
+  pgcolumnar` on an unlogged heap table raised `unlogged columnar tables are not
+  supported`. The table access method now creates an init fork, WAL-logged, as
+  heap does. The table's file writes no WAL; its catalog rows, which live in
+  logged tables, still do. Loading 1,000,000 rows of `(int, md5 text)` wrote 21 MB
+  of WAL into a logged columnar table and 3.7 MB into an unlogged one. After a
+  crash PostgreSQL replaces the file with the init fork, while the catalog rows
+  that described the old file survive. The init fork's metapage names no storage
+  id, so the table reads empty. Its first write moves it to a new storage id, under
+  a lock, and in its own transaction deletes the old catalog rows and the
+  table's `parallel_copy` load fingerprints, and records the declared projections
+  again. A move that rolls back is done again by the next write. A catalog writer
+  handed the reset table's storage id 0 now raises an error. docs/limitations.md.
+  `test/unlogged.sh` and `test_unlogged.py`; `am_contracts` no longer pins the
+  refusal.
 - `pgcolumnar.merge_small_groups(table, min_fill)`, a new function, merges runs
   of small row groups into full ones online (#2254). Each statement that writes a
   few rows ends its own row group: 2000 autocommit single-row INSERTs made 2000
