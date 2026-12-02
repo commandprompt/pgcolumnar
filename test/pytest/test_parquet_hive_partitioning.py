@@ -265,6 +265,9 @@ def hive(pgc_cluster):
         r["above root"] = _refused(dsn, f"SELECT count(*) FROM pgcolumnar.read_parquet("
                                         f"'{w}/top/region=zz/sub/*.parquet', hive_partitioning => true) "
                                         f"AS t(id bigint, region text)", "42804", "42703")
+        r["above escaped root"] = _refused(dsn, f"SELECT count(*) FROM pgcolumnar.read_parquet("
+                                                f"'{w}/top/region=zz/s\\ub/*.parquet', hive_partitioning => true) "
+                                                f"AS t(id bigint, region text)", "42804", "42703")
 
         # ---- the foreign table
         try:
@@ -479,6 +482,13 @@ def test_a_key_above_the_globs_root_is_not_a_partition_value(request, expect):
     r = _readings(request, expect)
     if r is not None:
         expect.text(r["above root"], "refused", "a key=value component above the glob's root is not a partition value")
+
+
+def test_a_key_above_an_escaped_globs_root_is_not_a_partition_value(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["above escaped root"], "refused",
+                    "a key=value component above a glob's root is not a partition value when the root has a backslash escape")
 
 
 def test_a_foreign_table_with_hive_partitioning_matches_pyarrow(request, expect):

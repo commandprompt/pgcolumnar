@@ -3075,4 +3075,7 @@ guard_tests 931
 # decoding, the null marker, a bad cast naming the file, a missing key, a key colliding with a file column, a key above
 # the glob's root, pruning on inferred columns, the s3:// prefix and glob), by collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7718
+# cluster_tests 7718 -> 7719 for #2107's review: a key=value component above a local glob's root with a backslash
+# escape is not a partition value (glob(3) unquotes the names it returns, so the root is taken unquoted too), by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7719

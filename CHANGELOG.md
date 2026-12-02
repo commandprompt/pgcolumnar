@@ -35,8 +35,9 @@ true until the next version shipped.
   option. On the foreign table a predicate on an inferred column prunes whole
   files before they open (`Files`, `Files Pruned`), as on a declared one, locally
   and over s3://. The option conflicts with `partition_columns` (HV021). The
-  foreign table's partition root for a glob path is now its literal head, so a
-  `key=value` component above it no longer sets a column. docs/sql-reference.md,
+  foreign table's partition root for a glob path is now its literal head (with
+  any backslash quoting removed, as glob(3) removes it from the names it
+  returns), so a `key=value` component above it no longer sets a column. docs/sql-reference.md,
   docs/limitations.md, docs/how-to.md, docs/features.md, the roadmaps.
   `test/parquet_hive_partitioning.sh` and `test_parquet_hive_partitioning.py`,
   compared by md5 with pyarrow's own dataset read of the tree.

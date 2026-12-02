@@ -185,6 +185,9 @@ check "a declared column neither in the file nor a partition key gets the existi
 check "a key=value component above the glob's root is not a partition value" \
 	"$(refused "SELECT count(*) FROM pgcolumnar.read_parquet('$W/top/region=zz/sub/*.parquet', hive_partitioning => true)
 	            AS t(id bigint, region text)" 42804 42703)" "refused"
+check "a key=value component above a glob's root is not a partition value when the root has a backslash escape" \
+	"$(refused "SELECT count(*) FROM pgcolumnar.read_parquet('$W/top/region=zz/s\\ub/*.parquet', hive_partitioning => true)
+	            AS t(id bigint, region text)" 42804 42703)" "refused"
 
 # ---- the foreign table -------------------------------------------------------
 psql_run "CREATE SERVER pq FOREIGN DATA WRAPPER pgcolumnar_parquet;"

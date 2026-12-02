@@ -6724,12 +6724,20 @@ static char *
 pq_partition_dirs(const char *root, const char *file)
 {
 	size_t		rootlen = strlen(root);
-	const char *rel = file;
+	const char *rel;
 	char	   *work;
 	char	   *base;
 
-	if (strncmp(file, root, rootlen) == 0)
-		rel = file + rootlen;
+	/*
+	 * Every file comes from listing the root (pq_resolve_paths and
+	 * pq_partition_root fold, alias and unescape the path the same way), so
+	 * each starts with it. Should one not, its whole path would count, and a
+	 * key=value above the root would silently change the rows: refuse instead.
+	 */
+	if (strncmp(file, root, rootlen) != 0)
+		elog(ERROR, "file \"%s\" is not under the partition root \"%s\"",
+			 file, root);
+	rel = file + rootlen;
 	work = pstrdup(rel);
 	base = strrchr(work, '/');
 	if (base != NULL)
@@ -6759,11 +6767,57 @@ pq_partition_root(const char *path)
 
 	path = PgColumnarS3Alias(path);
 	if (PgColumnarPathIsRemote(path))
+	{
+		/* the scheme matches in any case, and the listed keys spell it lowercase */
+		char	   *lc = pstrdup(path);
+		char	   *c;
+
+		for (c = lc; *c != '\0' && *c != ':'; c++)
+			*c = pg_tolower((unsigned char) *c);
+		path = lc;
 		meta = pq_remote_glob_start(path);
+	}
 	else if (pq_has_glob_meta(path))
 	{
+		/*
+		 * glob(3) reads a backslash as quoting the next character and returns
+		 * the names unquoted, so the root is the head before the first
+		 * unquoted metacharacter, with its quoting removed: the files of
+		 * a\b/*.parquet start with ab/, not a\b/.
+		 */
+		const char *c;
+		char	   *head;
+		char	   *o;
+
 		path = pq_local_glob_fold(path);
-		meta = strpbrk(path, "*?[");
+		meta = NULL;
+		for (c = path; *c != '\0'; c++)
+		{
+			if (*c == '\\' && c[1] != '\0')
+				c++;
+			else if (strchr("*?[", *c) != NULL)
+			{
+				meta = c;
+				break;
+			}
+		}
+		if (meta != NULL)
+		{
+			for (p = meta; p > path && *p != '/'; p--)
+				;
+			meta = (*p == '/') ? p + 1 : path;
+		}
+		else
+			meta = path + strlen(path);
+		head = o = palloc(meta - path + 1);
+		for (c = path; c < meta; c++)
+		{
+			if (*c == '\\' && c + 1 < meta)
+				c++;
+			*o++ = *c;
+		}
+		*o = '\0';
+		return head;
 	}
 	else
 		meta = NULL;
