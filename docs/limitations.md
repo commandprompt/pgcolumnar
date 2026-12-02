@@ -298,16 +298,20 @@ write path either way.
 
 Work on load throughput is tracked in
 [issue #155](https://github.com/commandprompt/pgcolumnar/issues/155). One realized lever
-is [`pgcolumnar.parallel_copy`](#parallel-bulk-ingest). It loads a text file
-across several cores at once.
+is [`pgcolumnar.parallel_copy`](#parallel-bulk-ingest). It loads a text or CSV
+file across several cores at once.
 
 ## Parallel bulk ingest
 
-`pgcolumnar.parallel_copy` loads a text file with several workers at once. It has
-these constraints.
+`pgcolumnar.parallel_copy` loads a text or CSV file with several workers at once.
+It has these constraints.
 
-- The file must use COPY text format. The function does not accept CSV or binary
-  format.
+- The file must use COPY text or CSV format. The function refuses binary format,
+  which has no line boundaries to split at. It takes `COPY`'s HEADER, DELIMITER,
+  QUOTE, ESCAPE, NULL, FORCE_NOT_NULL, FORCE_NULL and ENCODING options (#2110),
+  and not FREEZE, DEFAULT, ON_ERROR, LOG_VERBOSITY or a column list.
+- A RANGE-partitioned target takes only text format with the default delimiter
+  and NULL string and no header line. Other options are refused with `0A000`.
 - The target is a single columnar table or a RANGE-partitioned table with
   columnar partitions. The function rejects any other target, such as a heap
   table.
@@ -449,7 +453,7 @@ these constraints.
   target writes. If no row was ever committed to that table, the load fails with
   40P01 after `deadlock_timeout` (#2216).
 
-See the [SQL reference](sql-reference.md#pgcolumnarparallel_copytarget-regclass-filename-text-workers-int-default-null-dedup-boolean-default-false-returns-bigint)
+See the [SQL reference](sql-reference.md#pgcolumnarparallel_copytarget-regclass-filename-text-workers-int-default-null-dedup-boolean-default-false-format-text-default-null-header-any-default-null-delimiter-text-default-null-quote-text-default-null-escape-text-default-null-null_string-text-default-null-force_not_null-text-default-null-force_null-text-default-null-encoding-text-default-null-returns-bigint)
 and [Benchmarks](benchmarks.md#parallel-bulk-ingest).
 
 ## Planner statistics
@@ -1388,6 +1392,37 @@ columnar table, unlogged or not (#2102).
   of the table. Filter
   the `pgcolumnar` schema out of any publication.
 
+  pgColumnar enforces this at the publication (#2106). PostgreSQL itself would
+  accept a columnar table in a publication. The subscriber's initial table sync
+  would copy its rows. Every later INSERT, UPDATE and DELETE would then be
+  missing, with no error on either side.
+
+  - Naming a columnar table in `CREATE PUBLICATION ... FOR TABLE`,
+    `ALTER PUBLICATION ... ADD TABLE` or `ALTER PUBLICATION ... SET TABLE` is
+    refused with SQLSTATE 0A000, `cannot add relation "t" to publication`. The
+    same holds for a partitioned table with a columnar partition. It also holds
+    for an inheritance parent with a columnar child, unless the parent is named
+    with `ONLY`. The error's detail names the columnar table.
+  - `FOR ALL TABLES` and `FOR TABLES IN SCHEMA` (including
+    `ALTER PUBLICATION ... ADD TABLES IN SCHEMA`) are accepted with a WARNING
+    that names each columnar table the statement brought in. Refusing them would
+    make `FOR ALL TABLES` unusable in any database that holds one columnar
+    table. `FOR ALL TABLES` also warns that it covers the tables of the
+    `pgcolumnar` catalog, which PostgreSQL before 19 cannot exclude from it.
+  - Removing a table with `ALTER PUBLICATION ... DROP TABLE` is never refused.
+
+  Two routes still put a columnar table into a publication without any notice.
+  The first is to create the table after a `FOR ALL TABLES` or
+  `FOR TABLES IN SCHEMA` publication that covers it. The second is to convert a
+  table that is already published with
+  `ALTER TABLE ... SET ACCESS METHOD pgcolumnar`. Check
+  `pg_publication_tables` after either. A publication that an earlier version
+  accepted keeps its columnar members; drop them with
+  `ALTER PUBLICATION ... DROP TABLE`. A plain dump of such a publication
+  replays its `ALTER PUBLICATION ... ADD TABLE` for the columnar table, which
+  now fails, while `pg_upgrade` skips the check (`test/pg_upgrade.sh` holds
+  that).
+
   A columnar table can be the **target** of logical replication, with one
   restriction. An INSERT-only publication works end to end. The initial table
   sync and streamed inserts both use paths that take no row lock. A heap table
@@ -1440,10 +1475,11 @@ listed are rejected.
 cannot read a file that holds a list of lists or a list of maps. They fail with
 SQLSTATE 42804, even for a query that does not use that column. Such a column
 has two repeated levels, and a one-dimensional array holds only one, so a read
-would lose the inner lists. The readers bind every Parquet column by position,
-so you cannot leave the column out, and declaring it as a scalar fails too
-(#1917). To read the other columns, rewrite the file without that column, for
-example with pyarrow.
+would lose the inner lists. Declaring it as a scalar fails too (#1917).
+`read_parquet` and the foreign table bind by name, so leave the column out of
+the list to read the others (#2109). `import_parquet`, and a read with `match_by 'position'`, bind every column by
+position, so they cannot leave it out. For those, rewrite the file without that
+column, for example with pyarrow.
 `import_arrow` refuses a list of lists or a list of maps for an array column
 too. The error has SQLSTATE 42804 and names the column (#1932). It also refuses
 a large list, which it does not read. For the same reason it refuses a large
@@ -1483,7 +1519,14 @@ The reader imports `uuid` from a fixed-length binary column of 16 bytes. It
 refuses `uuid` over a fixed-length column of any other width. It imports
 `bytea` from a binary column of variable or fixed length. Iceberg writes
 `fixed(L)` as a fixed-length column. `parquet_schema` reports one as
-`bytea`, or as `uuid` when it is 16 bytes wide. It imports `numeric` from a
+`bytea`, or as `uuid` when it is 16 bytes wide. A `FLOAT16` column, a
+half-precision float on a 2-byte fixed-length column, imports into `real` or
+`double precision`, and `parquet_schema` reports it as `real`. Each value converts
+exactly: `real` holds every half-precision value, including subnormals, both
+zeros, both infinities and NaN. The column still imports into `bytea` as its two
+raw bytes, little-endian. Any other type, such as `integer`, is refused with
+SQLSTATE 42804. pgColumnar does not
+write `FLOAT16`: it exports `real` as FLOAT. It imports `numeric` from a
 DECIMAL column with a precision up to 38. That column holds big-endian
 bytes, of fixed or variable length. The reader also imports `numeric` from
 an INT32 or an INT64 that holds the unscaled integer. Writers use that form
@@ -1660,6 +1703,30 @@ need the same libraries as the native codecs. A page whose codec the build did
 not include fails with an explicit decode error. LZO, BROTLI, and the deprecated
 Hadoop-framed LZ4 (codec 5, as distinct from LZ4_RAW) are not read.
 
+`export_parquet` and `parallel_export_parquet` write the same five codecs
+(#2116). Snappy, the default, is part of every build. GZIP, ZSTD and LZ4_RAW need
+the same libraries as the reader. A request for one that the build lacks is
+refused with SQLSTATE 0A000. It is not written in another codec.
+
+The reader decodes these value encodings, in DATA_PAGE (v1) and DATA_PAGE_V2
+pages (#2125):
+
+- PLAIN, and PLAIN_DICTIONARY or RLE_DICTIONARY with a dictionary page.
+- RLE, for BOOLEAN columns.
+- DELTA_BINARY_PACKED, for INT32 and INT64 columns.
+- DELTA_LENGTH_BYTE_ARRAY, for BYTE_ARRAY columns.
+- DELTA_BYTE_ARRAY, for BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY columns.
+- BYTE_STREAM_SPLIT, for FLOAT, DOUBLE, INT32, INT64 and FIXED_LEN_BYTE_ARRAY
+  columns.
+
+DuckDB writes the DELTA encodings and BYTE_STREAM_SPLIT when you set
+`parquet_version 'v2'`. pyarrow writes them when you ask for them. A page in an
+encoding that is not listed, such as the deprecated BIT_PACKED, is refused with
+SQLSTATE 0A000. The message names the encoding, and the detail names the column
+and the row group. The reader refuses a page whose encoded values are malformed as
+corrupt, with SQLSTATE XX001. It refuses a page whose encoding does not apply to
+the column's physical type in the same way. The detail gives the reason.
+
 ## Reading external Parquet
 
 The read-in-place surface (`read_parquet`, `parquet_schema`, and the
@@ -1784,8 +1851,14 @@ The read-in-place surface (`read_parquet`, `parquet_schema`, and the
   of that group. A file
   written with larger row groups therefore costs more memory than the same data
   written with smaller ones.
-- The column definition list, or a foreign table's column list, must cover every
-  leaf column in the file. A shorter list is an error rather than a projection.
+- The column definition list, or a foreign table's column list, binds by name
+  (#2109). A name matches a top-level column, or a nested column by its dotted
+  path. A composite binds a whole struct, and its fields must name the struct's
+  leaf columns in order. A composite over part of a struct, or over leaves of two structs, needs
+  `match_by 'position'`. There the list must cover every leaf column in the
+  file, and a shorter list is an error rather than a projection.
+  Names are compared byte for byte, or with ASCII case folded under
+  `match_by 'name_ci'`, never with Unicode case folding.
 - An object-storage URL cannot name its host as an IPv6 literal, such as
   `http://[::1]:9000/key`. The reader refuses it with SQLSTATE 0A000. Name the
   endpoint by a host name or an IPv4 address.
@@ -1846,14 +1919,32 @@ Row-group skipping is narrower than the general statement that a group is skippe
 when its statistics exclude the predicate. A scan that skips nothing still returns
 correct rows; these are the conditions under which it can skip at all:
 
-- The clause must be `column op constant` with a btree comparison operator.
-  A parameterized qual, such as one inside a PL/pgSQL function or a generic plan
-  from `PREPARE`, does not drive skipping. This is deliberate: the skip set is
-  computed once when the scan starts and reused across rescans.
-- The column must be stored as a Parquet INT32, INT64, FLOAT, or DOUBLE. Text,
-  bytea, uuid, and boolean columns are filtered but never skipped, whatever their
-  statistics. A `numeric` column follows its storage: one written as an INT32 or
+- The clause must be `column op constant` with a btree comparison operator,
+  `column IN (constants)`, or `column IS [NOT] NULL`. A parameterized qual, such
+  as one inside a PL/pgSQL function or a generic plan from `PREPARE`, does not
+  drive skipping. This is deliberate: the skip set is computed once when the
+  scan starts and reused across rescans.
+- The column must be a top-level column that is not a list, a map or a
+  composite.
+- To skip by its minimum and maximum, a column must be stored as a Parquet
+  INT32, INT64, FLOAT, or DOUBLE. A byte array read as `text`, `varchar` or
+  `bytea` skips too. uuid and boolean columns are filtered but never skipped by their
+  bounds. A `numeric` column follows its storage: one written as an INT32 or
   INT64 DECIMAL does skip, one written as a byte-array DECIMAL does not.
+- A byte array's bounds are compared as bytes, which is the order Parquet
+  defines for them. So `text` equality skips only under a deterministic
+  collation. `<`, `<=`, `>` and `>=` skip only under the `C` (or `POSIX`)
+  collation, or with the `text_pattern_ops` operators such as `~<~`. Under any
+  other collation 'a' sorts before 'B' while the bytes put 'B' first, so the
+  bounds would not bound the rows. A `varchar(n)` column does not skip.
+- A byte array's bounds are used only under three conditions. The file names
+  the column's order (`column_orders`). The bounds are the current `min_value`
+  and `max_value` fields. The writer did not flag them inexact. Old writers compared the
+  deprecated `min` and `max` as signed bytes, and a truncated maximum is below the
+  values it was cut from.
+- `IS NULL` skips a row group whose null count is 0, and any row group of a
+  `REQUIRED` column. `IS NOT NULL` and every comparison skip a row group that
+  holds only NULLs.
 - The constant may be of another type in the operator's family. So
   `bigint_col > 5` skips, though `5` is an `int4`. So do `real_col < 0.4` and
   `ts >= DATE '2026-01-01'` on a `timestamp` column. A comparison that casts the
@@ -1881,16 +1972,67 @@ correct rows; these are the conditions under which it can skip at all:
 The `Row Groups Skipped` counter in `EXPLAIN ANALYZE` reports what was actually
 skipped.
 
+#### Bloom filters
+
+A file can carry a split-block bloom filter for each column chunk. For an
+equality or `IN` clause, the reader reads the filter of each row group that the
+bounds did not exclude. It skips the row group when the filter holds none of the
+clause's values. `EXPLAIN ANALYZE` then prints `Row Groups Skipped by Bloom
+Filter`, the part of `Row Groups Skipped` that only a filter excluded. It is
+printed only when a filter was read.
+
+- The filter is used for `text`, `varchar` and `bytea`, under the collation rules
+  above for equality. It is used for `integer` and `bigint` stored as INT32 or
+  INT64, and for `date`. It is used for `timestamp` and `timestamp with time
+  zone` stored in micro or milliseconds of the same kind. A floating-point column never uses it: -0 and +0
+  are equal and hash apart. An unsigned column, a DECIMAL and a column with a type
+  modifier that can change a value do not use it either.
+- An `integer` column compared with a `bigint` constant beyond its range does not
+  read the filter.
+- A filter is not read when it lies outside the file's body or is larger than
+  16 MB. Nor is one that is not a whole number of 32-byte blocks, or that names
+  another algorithm, hash or compression than the specification's. The row group is then read as if it had no
+  filter.
+
+pyarrow 23 does not write bloom filters. DuckDB writes them for columns it
+dictionary-encodes.
+
+#### The page index
+
+A file can carry a column index (each page's bounds and null count) and an offset
+index (where each page starts and its first row). pyarrow writes both with
+`write_page_index=True`. When a clause's column has both, the reader drops each
+page whose bounds exclude the clause, under the same rules as a row group. It
+then decodes, in every column the query reads, only the pages that hold a row no
+clause excluded. Rows of a skipped page are never returned, and the scan still
+rechecks every clause on the rows it does return. `EXPLAIN ANALYZE` prints
+`Pages Skipped`, the data pages not decoded over every decoded column, when a
+page index was read.
+
+- Pages are skipped only when every column the query reads is a top-level scalar
+  column. A list, map or composite column in the query turns it off for the scan.
+- Each page is checked against the offset index as it is reached: where it
+  starts, the row it starts at, and its row count. At the first disagreement the
+  row group is decoded again from its start with no page skipped. An offset
+  index is not read when its pages do not start at row 0, do not ascend, or lie
+  outside the column chunk. A column index is not read when its lists do not
+  have one entry per page.
+- A skipped page's bytes are not decompressed or decoded. A remote file still
+  reads its column chunks in one request each, so the page index saves work on
+  the server and not requests.
+
 From 1.0-alpha3, `pgcolumnar.export_parquet` writes per-row-group statistics, so
 a file pgColumnar wrote can be skipped. Two limits apply to what those files
 carry:
 
-- Bounds are written for the columns stored as INT32, INT64, FLOAT or DOUBLE.
-  That is the set the reader can skip on: `smallint`, `integer`, `bigint`,
-  `real`, `double precision`, `date`, `time`, `timestamp` and
-  `timestamp with time zone`. A `text`, `bytea`, `uuid`, `boolean` or
-  byte-array `numeric` column carries a null count and no bounds. A predicate on
-  one of those filters, but it never skips.
+- Bounds are written for the columns stored as INT32, INT64, FLOAT or DOUBLE:
+  `smallint`, `integer`, `bigint`, `real`, `double precision`, `date`, `time`,
+  `timestamp` and `timestamp with time zone`. A `text`, `bytea`, `uuid`,
+  `boolean` or byte-array `numeric` column carries a null count and no bounds. A
+  comparison on one of those filters, but it never skips by bounds. The reader
+  can skip on the bounds of a `text` or `bytea` column that another writer
+  wrote. `IS NULL` can skip by the null count.
+- The export writes no bloom filter and no page index.
 - A file exported by 1.0-alpha2 or earlier carries no statistics. Nothing
   rewrites it in place. Export it again to make it skippable.
 

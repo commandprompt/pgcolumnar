@@ -758,10 +758,24 @@ def test_the_how_to_load_section_names_both_files(expect):
                 "premise: the how-to's load section names a CSV file and a parallel_copy file")
 
 
-def test_the_how_to_parallel_copy_does_not_read_the_csv(expect):
-    csv, pc = _howto_load_paths()
-    expect.text(" ".join(f"'{p}'" for p in sorted(csv & pc)) or NONE, NONE,
-                "the how-to's parallel_copy example does not read the CSV file its COPY example loads")
+def test_the_how_to_parallel_copy_reads_the_csv_with_its_options(expect):
+    """#2110: the example reads the CSV file the COPY example loads, with the same
+    format and header, or its header row fails as data. A call runs from
+    parallel_copy( to its semicolon, across lines."""
+    csv, _ = _howto_load_paths()
+    sec = " ".join((_doc_section("how-to.md", "## Load data efficiently") or "").split("\n"))
+    ok, bad = 0, []
+    for call in re.findall(r"parallel_copy\([^;]*;", sec):
+        paths = re.findall(r"'(/[^']*)'", call)
+        if not paths or paths[0] not in csv:
+            continue
+        if "format => 'csv'" in call and "header => true" in call:
+            ok += 1
+        else:
+            bad.append(paths[0])
+    expect.text(f"without format csv and header: {' '.join(bad)}" if bad else f"ok {ok}", "ok 1",
+                "the how-to's parallel_copy example reads the CSV file its COPY example loads, "
+                "with format => 'csv' and header => true (#2110)")
 
 
 def test_every_parallel_copy_section_names_both_settings(expect):
