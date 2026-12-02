@@ -431,6 +431,7 @@ behaviour, the source of that number is named.
 - [383. test_create_with_options.py: storage options in CREATE TABLE ... WITH and ALTER TABLE ... SET, and a partitioned parent's defaults](#383-test_create_with_optionspy-storage-options-in-create-table--with-and-alter-table--set-and-a-partitioned-parents-defaults)
 - [384. test_vacuum_full.py: VACUUM FULL and CLUSTER rewrite a columnar table](#384-test_vacuum_fullpy-vacuum-full-and-cluster-rewrite-a-columnar-table)
 - [385. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows](#385-test_vacuum_vm_sizepy-vacuum-bounds-the-visibility-map-by-the-tables-rows)
+- [386. test_parquet_text_types.py: numeric, json and jsonb held as text read back from Parquet](#386-test_parquet_text_typespy-numeric-json-and-jsonb-held-as-text-read-back-from-parquet)
 
 ## 1. How to read a test in here
 
@@ -16665,3 +16666,54 @@ Removal proof, in both harnesses on PG 17 and 18: on main the fork-size, past-th
 | `test_premise_a_reader_holds_wv` | premise: a REPEATABLE READ reader holds `wv` open (a granted lock) |
 | `test_vacuum_does_not_wait_behind_a_reader` | with the reader holding `wv`, VACUUM returns within its 10 s `statement_timeout` and leaves the fork, as heap's `lazy_truncate_heap` gives up its conditional lock. With an unconditional `LockRelation` (W2) it waited and was cancelled, 57014 |
 | `test_next_vacuum_shrinks_once_the_reader_is_gone` | once the reader is gone, the next VACUUM shrinks `wv`'s fork to one page |
+
+## 386. test_parquet_text_types.py: numeric, json and jsonb held as text read back from Parquet
+
+The twin of `test/parquet_text_types.sh`, with the same 40 check names (#2114). `export_parquet` writes an unconstrained `numeric`, a `numeric(p,s)` with `p` above 38, `json` and `jsonb` as UTF8 strings, and the reader refused a string for those types with 42804, so `import_parquet` and `read_parquet` could not read back the file the exporter had just written. The reader now parses a string (a BYTE_ARRAY that is not a DECIMAL) with the target type's input function and applies a declared typmod afterwards. Each round-trip comparison is an md5 of (id, column) rows against the source table, which never went through the reader. A string cell is checked against the server encoding before it is parsed (#1821), so a cell with an embedded NUL or an invalid UTF-8 sequence raises 22021 in `numeric` and `jsonb`, as in `text`, rather than being truncated at the NUL or reported as 22P02. The pyarrow arms run pyarrow as a subprocess and decline by their own names without it, as the shell skips them (#1215).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, the same names in each: main's `src` reddens 29; with the bind rule never taken (M1) 25; with `json` left out of it (M2) 18; with a text column bound to any type (M3) 1, the integer refusal; with the input function handed each value less its last byte (M4) 21; with the typmod not applied to a text-held value (M5) 2; with `pq_text_cell_ok` skipped for a text-held leaf (jdatcmd's T2, review of #2327) 4, the NUL and invalid UTF-8 arms, which it had passed before they were added. M1 to M5 were measured before those five arms existed. The 10 that nothing reddens are the 7 premises, the pyarrow DECIMAL(38,10) control (that path predates #2114) and the two arms where pyarrow reads the export, whose writer is unchanged.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_the_source_holds_the_special_values` | premise: the source holds NaN, both infinities, a 300-digit scale, 40-digit integers and NULLs |
+| `test_premise_export_writes_every_row` | premise: export_parquet writes every source row |
+| `test_premise_parquet_schema_reports_text` | premise: parquet_schema reports the unconstrained numeric, numeric(50,20), json and jsonb columns as text |
+| `test_import_returns_every_row` | import_parquet into (LIKE source) returns every row |
+| `test_import_unconstrained_numeric` | import_parquet: unconstrained numeric equals the source |
+| `test_import_numeric_50_20` | import_parquet: numeric(50,20) equals the source |
+| `test_import_numeric_12_4` | import_parquet: numeric(12,4) equals the source |
+| `test_import_json` | import_parquet: json keeps its text, whitespace and duplicate keys |
+| `test_import_jsonb` | import_parquet: jsonb equals the source |
+| `test_import_numeric_array` | import_parquet: numeric[] equals the source |
+| `test_import_specials` | import_parquet: NaN and both infinities come back as themselves |
+| `test_read_unconstrained_numeric` | read_parquet: unconstrained numeric equals the source |
+| `test_read_numeric_50_20` | read_parquet: numeric(50,20) equals the source |
+| `test_read_numeric_12_4` | read_parquet: numeric(12,4) equals the source |
+| `test_read_json` | read_parquet: json keeps its text, whitespace and duplicate keys |
+| `test_read_jsonb` | read_parquet: jsonb equals the source |
+| `test_read_numeric_array` | read_parquet: numeric[] equals the source |
+| `test_read_specials` | read_parquet: NaN and both infinities come back as themselves |
+| `test_foreign_table_reads_the_source_rows` | a foreign table over the export reads the same rows as the source |
+| `test_typmod_rounds` | read_parquet rounds a text-held numeric to a declared numeric(6,2) |
+| `test_typmod_overflow` | a text-held numeric too wide for a declared numeric(3,1) raises 22003 |
+| `test_not_a_number` | text that is not a number raises 22P02 when read into numeric |
+| `test_not_json_into_jsonb` | text that is not JSON raises 22P02 when read into jsonb |
+| `test_not_json_into_json` | text that is not JSON raises 22P02 when read into json |
+| `test_text_into_integer_still_refused` | a text column is still refused for an integer target with 42804 |
+| `test_pyarrow_premise_tags` | premise: pyarrow tagged the JSON column JSON and the decimal column DECIMAL(38,10) |
+| `test_pyarrow_decimal_into_numeric` | a pyarrow DECIMAL(38,10) column imports into unconstrained numeric |
+| `test_pyarrow_json_into_jsonb` | a pyarrow string column tagged JSON imports into jsonb |
+| `test_pyarrow_json_into_json` | a pyarrow string column tagged JSON reads into json with its text unchanged |
+| `test_pyarrow_string_into_numeric` | a pyarrow string column imports into unconstrained numeric |
+| `test_pyarrow_premise_groups` | premise: the pyarrow string file has two row groups with min and max statistics |
+| `test_pyarrow_predicate_on_text_numeric` | a predicate on a text-held numeric returns every matching row |
+| `test_pyarrow_reads_export_as_strings` | pyarrow reads the exported numeric, json and jsonb columns as strings |
+| `test_pyarrow_reads_export_numeric_text` | pyarrow reads the exported unconstrained numeric as the source's text |
+| `test_pyarrow_reads_export_json_text` | pyarrow reads the exported json as the source's exact text |
+| `test_pyarrow_premise_bad_cells_into_text` | premise: the NUL and invalid UTF-8 cells each raise 22021 when read into text |
+| `test_pyarrow_nul_into_numeric` | a cell with an embedded NUL raises 22021 when read into numeric. Under T2 it read as 12 with no error |
+| `test_pyarrow_nul_into_jsonb` | a cell with an embedded NUL raises 22021 when read into jsonb. Under T2 it read as the JSON 12 |
+| `test_pyarrow_bad_utf8_into_numeric` | a cell with an invalid UTF-8 sequence raises 22021 when read into numeric. Under T2 it raised 22P02 |
+| `test_pyarrow_bad_utf8_into_jsonb` | a cell with an invalid UTF-8 sequence raises 22021 when read into jsonb |

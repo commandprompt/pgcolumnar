@@ -3070,4 +3070,14 @@ guard_tests 931
 # bound, and a VACUUM with a reader holding the table open does not wait for the truncation's lock, with their
 # five premises and the shrink once the reader is gone. By collection over the cluster files (the complement of
 # NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7677
+# cluster_tests 7677 -> 7712 for #2114's 35 tests in the new test_parquet_text_types.py: export_parquet then
+# import_parquet, read_parquet and a foreign table read an unconstrained numeric (NaN, both infinities, a 300-digit
+# scale, 40-digit integers), numeric(50,20), numeric(12,4), json (its text exactly), jsonb and numeric[] back equal
+# to the source; a declared typmod rounds or raises 22003; text that is not a value raises 22P02, and a text column
+# into integer is still refused; pyarrow's DECIMAL(38,10), JSON-tagged and plain string columns import, and pyarrow
+# reads the export as strings, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 7712 -> 7717 for jdatcmd's review of #2327: test_parquet_text_types.py's five arms over a BYTE_ARRAY
+# cell with an embedded NUL and one with invalid UTF-8, each into numeric and jsonb (22021, as text gives, the premise),
+# by collection over the cluster files.
+cluster_tests 7717
