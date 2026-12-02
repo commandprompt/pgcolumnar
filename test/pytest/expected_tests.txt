@@ -2978,4 +2978,6 @@ guard_tests 915
 # restated after the merge of origin/main e063722a (#2297): 6975 + 21 = 6996.
 # restated after the merge of origin/main 8483d495 (#2300, #2302, #2308): 7032 + 21 = 7053.
 # restated after the merge of origin/main 19866895 (#2303, #2304, #2305, #2307, #2312): 7092 + 21 = 7113.
-cluster_tests 7113
+# cluster_tests 7113 -> 7114 for #2073: test_rows_near_the_end_of_the_row_numbers_stay_reachable in test_native_writer.py, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7114
