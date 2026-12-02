@@ -2511,3 +2511,9 @@ CREATE FUNCTION pgcolumnar.merge_small_groups(tablename regclass, min_fill float
 
 COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
 	IS 'merge runs of small, all-visible, adjacent row groups into full ones online; returns the groups retired (#2254)';
+
+-- #2166: an online rewrite records, on each row group it writes, the newest xmin
+-- among the rows it copied there. INSERT ... ON CONFLICT DO NOTHING at REPEATABLE
+-- READ reads it to tell a moved row from one another transaction changed. Groups
+-- that exist at upgrade stay NULL, as every group a normal write makes.
+ALTER TABLE pgcolumnar.row_group ADD COLUMN IF NOT EXISTS source_xmin xid8;

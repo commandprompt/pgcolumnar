@@ -2302,6 +2302,45 @@ pgcolumnar_tuple_get_latest_tid(TableScanDesc scan, ItemPointer tid)
 }
 
 /*
+ * pgcolumnar_moved_row_visible
+ *		Whether a row that an online rewrite moved is, for `snapshot`, the row it
+ *		was copied from (#2166). The snapshot cannot see the moved copy's group,
+ *		which the rewrite's transaction wrote, so core would take the row for one
+ *		another transaction changed: INSERT ... ON CONFLICT DO NOTHING at REPEATABLE
+ *		READ or SERIALIZABLE raised 40001 for a row that had not changed.
+ *
+ *		The answer is yes only when all of these hold:
+ *		- the snapshot is an MVCC snapshot (RI_FKey_check's SnapshotSelf never
+ *		  gets here: it sees the committed rewrite);
+ *		- the group's own xmin, the rewrite's transaction, committed and is the
+ *		  one thing the snapshot cannot see;
+ *		- every row the rewrite copied into the group was committed before the
+ *		  snapshot: source_xmin, the newest of their xmins, precedes the
+ *		  snapshot's xmin. A row committed after the snapshot makes it too new,
+ *		  and the answer stays no;
+ *		- the copy is live under SnapshotSelf, so a delete mark is never the
+ *		  reason it is not visible.
+ *
+ *		Only this callback answers so. Scans read the old group, which the
+ *		snapshot still sees, so they return each row once.
+ */
+static bool
+pgcolumnar_moved_row_visible(Relation rel, uint64 rowNumber, Snapshot snapshot,
+							 TransactionId groupXmin, FullTransactionId sourceXmin)
+{
+	if (!IsMVCCSnapshot(snapshot) || !TransactionIdIsNormal(snapshot->xmin))
+		return false;
+	if (!TransactionIdIsNormal(groupXmin) ||
+		TransactionIdIsCurrentTransactionId(groupXmin) ||
+		!TransactionIdDidCommit(groupXmin) ||
+		!XidInMVCCSnapshot(groupXmin, snapshot))
+		return false;
+	if (!FullTransactionIdPrecedes(sourceXmin, PgColumnarFullXid(snapshot->xmin)))
+		return false;
+	return PgColumnarRowIsLive(rel, SnapshotSelf, rowNumber);
+}
+
+/*
  * pgcolumnar_tuple_satisfies_snapshot
  *		Can snapshot see the row the slot holds? (#2060)
  *
@@ -2358,9 +2397,24 @@ pgcolumnar_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
 	pfree(values);
 	pfree(nulls);
 
-	if (slot->tts_ops == &PgColumnarSlotOps)
-		((PgColumnarSlot *) slot)->xmin =
-			PgColumnarRowGroupXmin(PgColumnarStorageId(rel), rowNumber);
+	{
+		TransactionId groupXmin;
+		bool		hasSource;
+		FullTransactionId sourceXmin;
+
+		if (PgColumnarRowGroupMoveInfo(PgColumnarStorageId(rel), rowNumber,
+									   &groupXmin, &hasSource, &sourceXmin))
+		{
+			if (hasSource &&
+				pgcolumnar_moved_row_visible(rel, rowNumber, snapshot, groupXmin, sourceXmin))
+				return true;
+		}
+		else
+			groupXmin = InvalidTransactionId;
+
+		if (slot->tts_ops == &PgColumnarSlotOps)
+			((PgColumnarSlot *) slot)->xmin = groupXmin;
+	}
 
 	return false;
 }

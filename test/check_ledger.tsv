@@ -111,6 +111,8 @@ am_contracts	am_contracts	ALTER TABLE ... SET TABLESPACE is refused (0A000), and
 am_contracts	am_contracts	ALTER TABLE ... SET UNLOGGED is refused (0A000), and the table stays logged with its rows	15;16;17;18;19	2026-10-15	the storage hook accepting an unlogged columnar table
 am_contracts	am_contracts	CREATE INDEX CONCURRENTLY is refused (0A000), and the index it leaves is marked invalid	15;16;17;18;19	2026-10-15	the concurrent index validate scan doing nothing
 am_contracts	am_contracts	CREATE UNLOGGED TABLE ... USING pgcolumnar is refused (0A000) and leaves no table	15;16;17;18;19	2026-10-15	the storage hook accepting an unlogged columnar table
+am_contracts	am_contracts	DO NOTHING at REPEATABLE READ skips a row a concurrent compact_rewrite moved, as heap does (#2166)	17;18	2026-12-02	-
+am_contracts	am_contracts	DO NOTHING at REPEATABLE READ skips a row a concurrent recluster moved, as heap does (#2166)	17;18	2026-12-02	-
 am_contracts	am_contracts	ON CONFLICT DO NOTHING at READ COMMITTED still skips a row committed after the statement began	15;16;17;18;19	never	-
 am_contracts	am_contracts	ON CONFLICT DO NOTHING at REPEATABLE READ raises 40001 for a row committed after the snapshot	15;16;17;18;19	2026-11-24	tuple_satisfies_snapshot always true, as before #2060
 am_contracts	am_contracts	ON CONFLICT DO NOTHING at REPEATABLE READ raises 40001 through a partitioned parent onto a pgcolumnar partition	15;16;17;18;19	2026-11-24	tuple_satisfies_snapshot always true, as before #2060
@@ -150,8 +152,6 @@ am_contracts	am_contracts	at REPEATABLE READ, DO NOTHING skips a key its own sta
 am_contracts	am_contracts	at REPEATABLE READ, DO NOTHING skips a key this transaction inserted in an earlier statement	15;16;17;18;19	never	-
 am_contracts	am_contracts	at REPEATABLE READ, a key twice in one DO NOTHING statement is inserted once, without error	15;16;17;18;19	never	-
 am_contracts	am_contracts	heap control: a concurrent VACUUM does not make DO NOTHING at REPEATABLE READ fail	15;16;17;18;19	never	-
-am_contracts	am_contracts	known limitation: DO NOTHING at REPEATABLE READ raises 40001 for a row a concurrent compact_rewrite moved	15;16;17;18;19	2026-11-24	tuple_satisfies_snapshot always true, as before #2060
-am_contracts	am_contracts	known limitation: DO NOTHING at REPEATABLE READ raises 40001 for a row a concurrent recluster moved	15;16;17;18;19	2026-11-24	tuple_satisfies_snapshot always true, as before #2060
 am_contracts	am_contracts	premise: heap raises 40001 for a DO NOTHING conflict its REPEATABLE READ snapshot cannot see	15;16;17;18;19	never	-
 am_contracts	am_contracts	premise: the conflict table holds ten rows	15;16;17;18;19	never	-
 am_contracts	am_contracts	premise: the index exists and is valid	15;16;17;18;19	never	-
@@ -4825,6 +4825,40 @@ maintenance_rollback	maintenance_rollback	premise: the table holds the rows it w
 maintenance_rollback	maintenance_rollback	recluster changed the row groups inside its transaction	15;16;17;18;19	never	-
 maintenance_rollback	maintenance_rollback	vacuum changed the row groups inside its transaction	15;16;17;18;19	never	-
 maintenance_rollback	maintenance_rollback	vacuum_sorted changed the row groups inside its transaction	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	DO NOTHING on a moved row whose sources are frozen skips	15;16;17;18;19	2026-12-02	-
+moved_row_conflict	moved_row_conflict	DO NOTHING on a row a concurrent merge_small_groups moved skips, as heap does	15;16;17;18;19	2026-12-02	M9 columnar_vacuum.c merge_run writes its groups without the rewrite stamp
+moved_row_conflict	moved_row_conflict	DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3)	15;16;17;18;19	2026-12-02	M8 columnar_tableam.c tuple_satisfies_snapshot reads row_group before its first early return, on every call
+moved_row_conflict	moved_row_conflict	REPEATABLE READ: DO NOTHING on a row a concurrent compact moved skips, as heap does	15;16;17;18;19	2026-12-02	-
+moved_row_conflict	moved_row_conflict	REPEATABLE READ: DO NOTHING on a row a concurrent recluster moved skips, as heap does	15;16;17;18;19	2026-12-02	-
+moved_row_conflict	moved_row_conflict	SERIALIZABLE run 1: DO NOTHING on a row compact_rewrite moved skips	15;16;17;18;19	2026-12-02	-
+moved_row_conflict	moved_row_conflict	SERIALIZABLE run 1: a row committed after the snapshot and then moved still fails (40001)	15;16;17;18;19	2026-12-02	M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
+moved_row_conflict	moved_row_conflict	SERIALIZABLE run 2: DO NOTHING on a row compact_rewrite moved skips	15;16;17;18;19	2026-12-02	-
+moved_row_conflict	moved_row_conflict	SERIALIZABLE run 2: a row committed after the snapshot and then moved still fails (40001)	15;16;17;18;19	2026-12-02	M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
+moved_row_conflict	moved_row_conflict	SERIALIZABLE run 3: DO NOTHING on a row compact_rewrite moved skips	15;16;17;18;19	2026-12-02	-
+moved_row_conflict	moved_row_conflict	SERIALIZABLE run 3: a row committed after the snapshot and then moved still fails (40001)	15;16;17;18;19	2026-12-02	M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
+moved_row_conflict	moved_row_conflict	SERIALIZABLE: DO NOTHING on a row a concurrent compact moved skips, as heap does	15;16;17;18;19	2026-12-02	-
+moved_row_conflict	moved_row_conflict	SERIALIZABLE: DO NOTHING on a row a concurrent recluster moved skips, as heap does	15;16;17;18;19	2026-12-02	-
+moved_row_conflict	moved_row_conflict	a key the rewrite's own transaction inserted and moved fails another snapshot's DO NOTHING (40001)	15;16;17;18;19	2026-12-02	M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
+moved_row_conflict	moved_row_conflict	a row committed after the snapshot and moved by recluster with older rows still fails (40001)	15;16;17;18;19	2026-12-02	M2 columnar_metadata.c PgColumnarGroupsSourceXmin keeps the oldest source, not the newest;M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
+moved_row_conflict	moved_row_conflict	a row committed after the snapshot and then moved still fails DO NOTHING (40001), not skipped	15;16;17;18;19	2026-12-02	M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
+moved_row_conflict	moved_row_conflict	a row deleted after the rewrite: DO NOTHING ends as on heap	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	a row moved twice (compact_rewrite, then recluster) before the insert skips	15;16;17;18;19	2026-12-02	M7 columnar_metadata.c row_group_tuple_source ignores source_xmin, so a second rewrite forgets the first
+moved_row_conflict	moved_row_conflict	a scan under the old snapshot returns each row once after the rewrite	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	across the xid wraparound, DO NOTHING on a row moved from an epoch-0 group skips	15;16;17;18;19	2026-12-02	M3 columnar_metadata.c PgColumnarFullXid drops the epoch (epoch 0 for every xid)
+moved_row_conflict	moved_row_conflict	an old row recluster moved beside a row committed after the snapshot fails too (40001), conservatively	15;16;17;18;19	2026-12-02	M2 columnar_metadata.c PgColumnarGroupsSourceXmin keeps the oldest source, not the newest;M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
+moved_row_conflict	moved_row_conflict	heap control (REPEATABLE READ): a concurrent VACUUM does not make DO NOTHING fail	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	heap control (SERIALIZABLE): a concurrent VACUUM does not make DO NOTHING fail	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	heap control: a row committed after the snapshot fails DO NOTHING (40001)	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	premise (REPEATABLE READ): compact moved row 5 to a new row number	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	premise (REPEATABLE READ): recluster moved row 5 to a new row number	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	premise (SERIALIZABLE): compact moved row 5 to a new row number	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	premise (SERIALIZABLE): recluster moved row 5 to a new row number	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	premise: REINDEX left one index entry per live row (the moved rows' old entries are gone)	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	premise: VACUUM (FREEZE) froze the source group's catalog row (its xmin precedes relfrozenxid)	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	premise: merge_small_groups moved row 5 to a new row number	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	premise: the wraparound cluster is in epoch 1 and still reads the table	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	premise: the wraparound cluster wrote the table in epoch 0, just below 2^32	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	with the old entries reindexed away, DO NOTHING on the moved row still skips	15;16;17;18;19	2026-12-02	-
 native_agg	native_agg	a WHERE (SELECT false) with no column in it gives heap's answer	15;16;17;18;19	2026-10-15	the ungrouped vectorized aggregate takes a query with a gating qual and answers from the zone maps (the tree before #1435)
 native_agg	native_agg	a WHERE on current_user with no column in it gives heap's answer	15;16;17;18;19	2026-10-15	the ungrouped vectorized aggregate takes a query with a gating qual and answers from the zone maps (the tree before #1435)
 native_agg	native_agg	a WHERE on now() with no column in it gives heap's answer	15;16;17;18;19	2026-10-15	the ungrouped vectorized aggregate takes a query with a gating qual and answers from the zone maps (the tree before #1435)
