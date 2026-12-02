@@ -305,6 +305,7 @@ cluster:vacuum_lock_privilege
 recluster:vacuum_lock_privilege
 compact:vacuum_lock_privilege
 compact_rewrite:vacuum_lock_privilege
+merge_small_groups:row_group_merge
 export_arrow:import_export_privilege
 export_parquet:import_export_privilege
 import_arrow:import_export_privilege
