@@ -348,6 +348,7 @@ SUITES=(
 	type_matrix
 	ungrouped_vector_agg
 	unique_conc
+	unlogged
 	update_conc
 	vacuum_lock_privilege
 	vacuum_retire_snapshot
