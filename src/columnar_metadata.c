@@ -2571,6 +2571,27 @@ storage_row_lock_for_write(Relation rel, uint64 storageId, int32 formatVersion,
 	return state;
 }
 
+/*
+ * refuse_reset_storage_id (#2105)
+ *		Storage 0 is what the metapage of every unlogged table a crash reset
+ *		names until its first writer moves it (PgColumnarPrepareUnloggedWrite).
+ *		A row filed under it would be read by every such table, so a writer
+ *		that reaches a catalog insert with it is a bug, and fails loudly.
+ *
+ *		Defence in depth: no write path is known to reach a catalog insert
+ *		with storage id 0. Every one found (INSERT, COPY, parallel_copy's
+ *		coordinator, the projection build, the vacuum-family rewrites) calls
+ *		PgColumnarPrepareUnloggedWrite first, so no test can make this fire;
+ *		jdatcmd's review of #2314 probed eleven such paths on a reset table.
+ */
+static void
+refuse_reset_storage_id(uint64 storageId, const char *catalog)
+{
+	if (storageId == 0)
+		elog(ERROR, "pgcolumnar: refusing to record a %s row under storage id 0, the storage of an unlogged table reset by crash recovery",
+			 catalog);
+}
+
 void
 PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s)
 {
@@ -2584,6 +2605,8 @@ PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s)
 	ScanKeyData key[1];
 	SysScanDesc scan;
 	bool		exists;
+
+	refuse_reset_storage_id(s->storageId, "storage");
 
 	/*
 	 * The storage row is written once per storage id, but the native writer
@@ -5229,11 +5252,15 @@ projection_cmp(const ListCell *a, const ListCell *b)
 void
 PgColumnarInsertProjectionRow(const PgColumnarProjection *proj)
 {
-	Relation	rel = open_columnar_table("projection", RowExclusiveLock);
-	TupleDesc	tupdesc = RelationGetDescr(rel);
+	Relation	rel;
+	TupleDesc	tupdesc;
 	Datum		values[Natts_projection];
 	bool		nulls[Natts_projection];
 	HeapTuple	tuple;
+
+	refuse_reset_storage_id(proj->storageId, "projection");
+	rel = open_columnar_table("projection", RowExclusiveLock);
+	tupdesc = RelationGetDescr(rel);
 
 	memset(nulls, false, sizeof(nulls));
 	values[Anum_projection_storage_id - 1] = Int64GetDatum((int64) proj->storageId);
@@ -5824,6 +5851,105 @@ PgColumnarForgetColumnOrdering(uint64 storageId, int columnIndex)
 		UnregisterSnapshot(snap);
 	}
 	CommandCounterIncrement();
+}
+
+/*
+ * PgColumnarStorageIdsOfRelation (#2105)
+ *		Every storage id pgcolumnar.storage records for relid: its base storage
+ *		and each projection's, which name the base relation too.
+ *
+ * relation_oid has no index, so this is a sequential scan of the catalog. Its
+ * one caller runs once per crash per unlogged table, under the table's reset
+ * lock (PgColumnarPrepareUnloggedWrite), so the cost is paid where it is rare.
+ */
+List *
+PgColumnarStorageIdsOfRelation(Oid relid)
+{
+	Relation	rel = open_columnar_table("storage", AccessShareLock);
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Snapshot	snap;
+	List	   *ids = NIL;
+
+	CommandCounterIncrement();
+	snap = RegisterSnapshot(GetLatestSnapshot());
+	ScanKeyInit(&key[0], Anum_native_storage_relation_oid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(rel, InvalidOid, false, snap, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		d = heap_getattr(tuple, Anum_native_storage_storage_id,
+									 RelationGetDescr(rel), &isnull);
+		uint64	   *id;
+
+		if (isnull)
+			continue;
+		id = palloc(sizeof(uint64));
+		*id = (uint64) DatumGetInt64(d);
+		ids = lappend(ids, id);
+	}
+	systable_endscan(scan);
+	UnregisterSnapshot(snap);
+	table_close(rel, AccessShareLock);
+	return ids;
+}
+
+/*
+ * PgColumnarStorageRowState (#2105)
+ *		Whether pgcolumnar.storage holds a row for storageId: absent, inserted
+ *		by this transaction, or committed by another one.
+ *
+ * Read with SnapshotSelf, which sees every committed row and this
+ * transaction's own, from every command. A row another transaction has
+ * inserted and not yet committed reads as absent; the caller holds a lock that
+ * makes that impossible for the storage it asks about.
+ */
+PgColumnarStorageRowStateKind
+PgColumnarStorageRowState(uint64 storageId)
+{
+	Relation	rel = open_columnar_table("storage", AccessShareLock);
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Oid			idx;
+	PgColumnarStorageRowStateKind state = PGCOLUMNAR_STORAGE_ROW_ABSENT;
+
+	ScanKeyInit(&key[0], Anum_native_storage_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	idx = pgcolumnar_scan_index_oid(rel, "storage_pkey");
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), SnapshotSelf, 1, key);
+	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		state = TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tuple->t_data))
+			? PGCOLUMNAR_STORAGE_ROW_OWN : PGCOLUMNAR_STORAGE_ROW_COMMITTED;
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return state;
+}
+
+/*
+ * PgColumnarDeleteLoadFingerprints (#2105)
+ *		Forget every file pgcolumnar.parallel_copy recorded as loaded into
+ *		relid. A crash empties an unlogged table, so a fingerprint that said a
+ *		file's rows are there would make a dedup load skip rows that are gone.
+ */
+void
+PgColumnarDeleteLoadFingerprints(Oid relid)
+{
+	Relation	rel = open_columnar_table("load_fingerprint", RowExclusiveLock);
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Oid			idx = pgcolumnar_index_oid("load_fingerprint_idx");
+
+	ScanKeyInit(&key[0], Anum_load_fingerprint_relation_oid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		CatalogTupleDelete(rel, &tuple->t_self);
+	systable_endscan(scan);
+	table_close(rel, RowExclusiveLock);
 }
 
 /*

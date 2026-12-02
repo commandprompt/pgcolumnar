@@ -627,13 +627,7 @@ def test_the_documented_refusals_change_nothing(pgc_conn, expect):
     with pgc_conn.cursor() as cur:
         cur.execute("CREATE TABLE rf (a int) USING pgcolumnar")
         cur.execute("INSERT INTO rf SELECT g FROM generate_series(1, 5000) g")
-    expect.text(f"{state('CREATE UNLOGGED TABLE rf_u (a int) USING pgcolumnar')}|"
-                f"{_one(pgc_conn, 'SELECT count(*) FROM pg_class WHERE relname = ' + repr('rf_u'))}",
-                "0A000|0", "CREATE UNLOGGED TABLE ... USING pgcolumnar is refused (0A000) and leaves no table")
-    expect.text(f"{state('ALTER TABLE rf SET UNLOGGED')}|"
-                f"{_one(pgc_conn, 'SELECT relpersistence FROM pg_class WHERE relname = ' + repr('rf'))}|"
-                f"{_one(pgc_conn, count)}",
-                "0A000|p|5000|12502500", "ALTER TABLE ... SET UNLOGGED is refused (0A000), and the table stays logged with its rows")
+    # Unlogged tables were refused here too, until #2105; test_unlogged.py has them.
 
     # A tablespace directory the server's own user owns, outside any root-only parent.
     ts = tempfile.mkdtemp(prefix="pgc-rf-ts-", dir="/tmp")

@@ -2248,6 +2248,11 @@ pgcolumnar_compact_relation(Relation rel, int nsortkeys, AttrNumber *sortAtts)
 	PgColumnarFlushWriteStateForRelation(relid);
 	PgColumnarFlushDeleteVectorForRelation(rel);
 
+	/*
+	 * A table a crash reset names storage 0, under which no projection is
+	 * recorded; move it first, so the rewrite carries its projections (#2105).
+	 */
+	(void) PgColumnarPrepareUnloggedWrite(rel);
 	oldStorageId = PgColumnarStorageId(rel);
 
 	/*
@@ -2503,6 +2508,11 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 	PgColumnarFlushWriteStateForRelation(relid);
 	PgColumnarFlushDeleteVectorForRelation(rel);
 
+	/*
+	 * A table a crash reset names storage 0, under which no projection is
+	 * recorded; move it first, so the rewrite carries its projections (#2105).
+	 */
+	(void) PgColumnarPrepareUnloggedWrite(rel);
 	oldStorageId = PgColumnarStorageId(rel);
 	oldProjs = PgColumnarListProjections(oldStorageId);
 	/* fresh snapshot AFTER the AccessExclusiveLock, not the caller's pre-lock one,
