@@ -3080,4 +3080,9 @@ guard_tests 931
 # cluster_tests 7712 -> 7717 for jdatcmd's review of #2327: test_parquet_text_types.py's five arms over a BYTE_ARRAY
 # cell with an embedded NUL and one with invalid UTF-8, each into numeric and jsonb (22021, as text gives, the premise),
 # by collection over the cluster files.
-cluster_tests 7717
+# cluster_tests 7717 -> 7750 for #2106's 33 tests in the new test_publication_guard.py: the test_decoding check, five
+# premises, the refusals of a named pgcolumnar table (CREATE, a heap table beside it, ADD TABLE, SET TABLE, a partitioned
+# parent, an inheritance parent, ONLY accepted), heap tables with no notice, the schema and FOR ALL TABLES warnings with
+# the name cap and the catalog count, and the two pinned gaps, by collection over the cluster files (the complement of
+# NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7750

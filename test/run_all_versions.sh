@@ -305,6 +305,7 @@ SUITES=(
 	projection_scan_io
 	projection_update
 	projections
+	publication_guard
 	pushdown_report
 	qual_order_selectivity
 	range_pruning
