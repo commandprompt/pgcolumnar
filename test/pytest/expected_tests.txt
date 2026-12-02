@@ -3012,4 +3012,7 @@ guard_tests 915
 # cluster_tests 7354 -> 7358 for #2105's review round: concurrent first writers after a crash in
 # test_unlogged.py (its premise, every session committing, every row once, one storage row). By collection over
 # the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7358
+# cluster_tests 7358 -> 7391 for #2318's 33 tests in test_parallel_copy_dedup.py: TRUNCATE, DROP, their
+# rollbacks, the non-transactional TRUNCATE, rewrites that keep the rows, and partitions. By collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7391

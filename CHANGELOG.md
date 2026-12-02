@@ -737,6 +737,19 @@ true until the next version shipped.
 
 ### Fixed
 
+- `pgcolumnar.parallel_copy(..., dedup => true)` loads a file again after the
+  table is truncated (#2318). The table's load fingerprints in
+  `pgcolumnar.load_fingerprint` survived `TRUNCATE` and `DROP TABLE`, so a dedup
+  load of the same file into the truncated table loaded 0 rows and reported
+  success, and the rows for a dropped table's oid stayed for any later table that
+  reused it. `TRUNCATE` (including a second one in the same transaction, and a
+  partition reached through its parent) and `DROP TABLE` now delete them, as
+  catalog deletes, so a `TRUNCATE` or `DROP` that rolls back keeps them. A
+  partition's `TRUNCATE` or `DROP` also deletes its partition ancestors'
+  fingerprints, since it removed some of the rows they claim, and not its
+  siblings'. Rewrites that keep the rows keep them: `pgcolumnar.vacuum`,
+  `vacuum_sorted`, `cluster`, `compact_rewrite` and `ALTER TABLE ... TYPE`.
+  `test/parallel_copy_dedup.sh` and `test_parallel_copy_dedup.py`.
 - An open cursor over a vectorized aggregate holds its table in use, as one
   over a Seq Scan does (#2317). The aggregate nodes closed their table in their
   Begin callback, so `CheckTableNotInUse` did not count the cursor: TRUNCATE,

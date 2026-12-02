@@ -969,6 +969,10 @@ extern bool PgColumnarLoadFingerprintSeen(Oid relationOid,
 extern void PgColumnarRecordLoadFingerprint(Oid relationOid,
 											const uint8 *fingerprint,
 											int fingerprintLen, int64 rows);
+/* TRUNCATE and DROP: relid's and its partition ancestors' (#2318) */
+extern void PgColumnarForgetLoadFingerprints(Oid relid);
+/* a pgcolumnar rewrite's new storage, keeping the fingerprints: columnar_tableam.c */
+extern void PgColumnarSetNewStorageKeepingRows(Relation rel);
 
 /*
  * How many of the scan keys the reader was handed became skip predicates it can

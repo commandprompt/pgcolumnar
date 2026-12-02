@@ -22,6 +22,7 @@
 #include "access/xact.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
+#include "catalog/partition.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
@@ -5950,6 +5951,39 @@ PgColumnarDeleteLoadFingerprints(Oid relid)
 		CatalogTupleDelete(rel, &tuple->t_self);
 	systable_endscan(scan);
 	table_close(rel, RowExclusiveLock);
+}
+
+/*
+ * PgColumnarForgetLoadFingerprints (#2318)
+ *		A TRUNCATE or DROP removed relid's rows, so no file is loaded into it any
+ *		more. Delete its load fingerprints, and its partition ancestors' too: a
+ *		load into a partitioned table records the fingerprint on that table, and
+ *		this partition held some of the rows it claims. Siblings keep theirs.
+ *
+ *		A catalog delete, so it is undone with the statement that called it: a
+ *		TRUNCATE or DROP that rolls back keeps the rows and keeps the claim.
+ *
+ *		Nothing to do where the catalog does not resolve: a database without the
+ *		extension (the object-access hook runs in every database), and DROP
+ *		EXTENSION ... CASCADE once it has dropped the catalog itself.
+ */
+void
+PgColumnarForgetLoadFingerprints(Oid relid)
+{
+	Oid			nsp = get_namespace_oid(COLUMNAR_SCHEMA_NAME, true);
+	List	   *ancestors = NIL;
+	ListCell   *lc;
+
+	if (!OidIsValid(nsp) || !OidIsValid(get_relname_relid("load_fingerprint", nsp)))
+		return;
+
+	PgColumnarDeleteLoadFingerprints(relid);
+
+	if (get_rel_relispartition(relid))
+		ancestors = get_partition_ancestors(relid);
+	foreach(lc, ancestors)
+		PgColumnarDeleteLoadFingerprints(lfirst_oid(lc));
+	list_free(ancestors);
 }
 
 /*
