@@ -195,6 +195,13 @@ struct PgColumnarReadState
 	 */
 	MemoryContext groupListContext;
 	int			rowGroupIndex;		/* next row group to load */
+	int			groupIndexEnd;		/* > 0: a serial scan stops before this index
+									 * (PgColumnarReadRestartAtGroup, #2104) */
+	char	  **nativeGroupStartCursor;	/* [natts] value cursors as the group
+										 * load left them: a rewind (#2104) */
+	char	  **nativeCheckpoints;	/* PgColumnarReadSkipTo's saved cursors,
+									 * [(row / stride) * natts + c] (#2104) */
+	bool	   *nativeCheckpointSet;
 	NativeRowGroupMetadata *nativeGroup;
 	char	   *nativeBuffer;		/* whole current row group; points into nativeBufferMem */
 
@@ -656,6 +663,14 @@ PgColumnarBeginReadWithStorage(Relation rel, Snapshot snapshot,
 	 * stamp, catching a future encoding change that keeps the metapage layout.
 	 */
 	PgColumnarCheckNativeFormatVersion(storageId, RelationGetRelationName(rel));
+
+	/*
+	 * Refuse a snapshot older than a whole-table rewrite of this relation
+	 * (#2298): it would read none of the rewritten rows. Here rather than in
+	 * PgColumnarBeginRead, so a projection scan, which names its own storage
+	 * id, is judged by the base relation's rewrite too.
+	 */
+	PgColumnarCheckRewriteSnapshot(rel, snapshot);
 
 	/*
 	 * Resolve each column's missing value once, for stripes that predate an
@@ -2919,6 +2934,10 @@ pgcolumnar_native_load_group(PgColumnarReadState *rs)
 		if (rs->restrictGroups != NULL &&
 			!pgcolumnar_group_is_restricted_in(rs, rg->groupNumber))
 			match = false;
+		else if (rs->deadHorizon == NULL &&
+				 PgColumnarCidGroupHidden(rs->storageId, rg->firstRowNumber,
+										  rg->rowCount, rs->snapshot))
+			match = false;		/* a later command's group: absent (#2267) */
 		else if (rs->numPredicates > 0)
 		{
 			MemoryContext old = MemoryContextSwitchTo(rs->skipContext);
@@ -2964,6 +2983,25 @@ pgcolumnar_native_load_group(PgColumnarReadState *rs)
 		pgcolumnar_merge_delete_vectors(maskList, want,
 										&rs->nativeDeleteMask,
 										&rs->nativeDeleteMaskLen);
+
+		/*
+		 * The catalog read sees every flush of this transaction, including
+		 * ones a later command made than the scan's snapshot: a cursor's scan
+		 * outlives the DELETE run after its DECLARE. Hide those as the fetch
+		 * path does (#2267, #2247).
+		 *
+		 * Not for an index build (deadHorizon set). It indexes every row not
+		 * dead to every transaction, and a row its own command wrote is live
+		 * to it, as heap's build treats its own transaction's rows. Hiding
+		 * them marked them "recently dead": ALTER COLUMN ... TYPE then built
+		 * a unique index that never checked them, and accepted duplicates
+		 * (OffgridwithJD, review of #2309).
+		 */
+		if (rs->deadHorizon == NULL)
+			PgColumnarCidAdjustGroupMask(rs->storageId, rg->firstRowNumber,
+										 rg->rowCount, rs->snapshot,
+										 &rs->nativeDeleteMask,
+										 &rs->nativeDeleteMaskLen);
 	}
 	rs->deadMask = NULL;
 	rs->deadMaskLen = 0;
@@ -3389,6 +3427,13 @@ pgcolumnar_native_load_group(PgColumnarReadState *rs)
 	rs->groupRowCount = rg->rowCount;
 	rs->rowInGroup = 0;
 
+	/* where each column starts, so the group can be read again without a load */
+	rs->nativeGroupStartCursor = (char **) palloc(sizeof(char *) * Max(rs->natts, 1));
+	memcpy(rs->nativeGroupStartCursor, rs->nativeValueCursor,
+		   sizeof(char *) * rs->natts);
+	rs->nativeCheckpoints = NULL;	/* PgColumnarReadSkipTo builds them */
+	rs->nativeCheckpointSet = NULL;
+
 	MemoryContextSwitchTo(oldContext);
 	return true;
 }
@@ -3793,9 +3838,182 @@ pgcolumnar_next_group_index(PgColumnarReadState *readState)
 		gi = pg_atomic_fetch_add_u64(&bpscan->phs_nallocated, 1);
 	}
 	else
+	{
+		if (readState->groupIndexEnd > 0 &&
+			readState->rowGroupIndex >= readState->groupIndexEnd)
+			return -1;
 		gi = (uint64) readState->rowGroupIndex++;
+	}
 
 	return (gi < (uint64) ngroups) ? (int64) gi : -1;
+}
+
+/*
+ * PgColumnarReadGroupList
+ *		The row groups this reader reads, in its own order: the list it loads
+ *		from the catalog at its snapshot when it starts (#2104).
+ *
+ *		The sample scan takes its block numbers from these groups' row ranges,
+ *		so they must be the groups the reader will produce rows from, read under
+ *		the same snapshot. Asking the reader for its list, rather than reading
+ *		the catalog a second time, makes that true by construction. The list and
+ *		its elements belong to the reader and live until it is rescanned or
+ *		ended.
+ */
+List *
+PgColumnarReadGroupList(PgColumnarReadState *readState)
+{
+	pgcolumnar_read_start(readState);
+	return readState->rowGroupList;
+}
+
+/*
+ * PgColumnarReadRestartAtGroup
+ *		Make the next PgColumnarReadNextRow return the first row of one group of
+ *		the reader's list (the listIndex-th of PgColumnarReadGroupList), and end
+ *		the scan when that group is done (#2104).
+ *
+ *		The sample scan reads the rows of each block it picks through this, so
+ *		every row it returns has passed the same delete-vector and snapshot
+ *		tests a sequential scan applies. Moving a started reader to another group
+ *		keeps its group list, which a fresh reader would read from the catalog
+ *		again on every move. Serial scans only: a parallel scan claims its groups
+ *		from a shared counter instead.
+ */
+void
+PgColumnarReadRestartAtGroup(PgColumnarReadState *readState, int listIndex)
+{
+	NativeRowGroupMetadata *want;
+
+	pgcolumnar_read_start(readState);
+	Assert(readState->parallelCounter == NULL && readState->parallelScan == NULL);
+	Assert(listIndex >= 0 && listIndex < list_length(readState->rowGroupList));
+	want = (NativeRowGroupMetadata *) list_nth(readState->rowGroupList, listIndex);
+
+	readState->groupIndexEnd = listIndex + 1;
+	readState->exhausted = false;
+
+	/*
+	 * The group is the one already loaded: rewind it rather than read and
+	 * decode it again. Its decoded values stay in groupContext until the next
+	 * load, and a row's place in them is rowInGroup plus each column's value
+	 * cursor, so putting those back where the load left them reads the group
+	 * from its first row. Only without a skip mask: a skipped vector moves the
+	 * cursors by a mask this path does not replay.
+	 */
+	if (readState->nativeGroup == want && readState->nativeSkipVec == NULL &&
+		readState->nativeGroupStartCursor != NULL)
+	{
+		memcpy(readState->nativeValueCursor, readState->nativeGroupStartCursor,
+			   sizeof(char *) * readState->natts);
+		readState->rowInGroup = 0;
+		readState->nativeCurVec = 0;
+		readState->rowGroupIndex = listIndex + 1;
+		return;
+	}
+
+	readState->rowGroupIndex = listIndex;
+	readState->nativeGroup = NULL;
+	readState->rowInGroup = 0;
+	readState->groupRowCount = 0;
+}
+
+/* rows between two of PgColumnarReadSkipTo's checkpoints */
+#define PGCOLUMNAR_SKIP_STRIDE 1024
+
+/*
+ * PgColumnarReadSkipTo
+ *		Pass over the rows of the current group below rowNumber without building
+ *		them (#2104), loading the next group first when none is loaded or the
+ *		current one is done. The rows passed are not returned whatever their
+ *		visibility, so this only saves the work of building rows the caller would
+ *		have dropped. It does nothing under a skip mask, whose vectors move the
+ *		cursors on their own, and the caller filters by row number as before.
+ */
+void
+PgColumnarReadSkipTo(PgColumnarReadState *readState, uint64 rowNumber)
+{
+	PgColumnarReadState *rs = readState;
+	uint64		target;
+	int			c;
+
+	pgcolumnar_read_start(rs);
+	if (rs->exhausted)
+		return;
+	if (rs->nativeGroup == NULL || rs->rowInGroup >= rs->groupRowCount)
+	{
+		if (!pgcolumnar_native_load_group(rs))
+		{
+			rs->exhausted = true;
+			return;
+		}
+	}
+	if (rs->nativeSkipVec != NULL || rowNumber <= rs->nativeGroup->firstRowNumber)
+		return;
+
+	target = Min(rowNumber - rs->nativeGroup->firstRowNumber, rs->groupRowCount);
+	if (target <= rs->rowInGroup)
+		return;
+
+	/*
+	 * Checkpoints: the cursors at every SKIP_STRIDE-th row this has passed, so a
+	 * caller that rewinds the group (a sample method visiting blocks out of
+	 * order) starts from the nearest one rather than the group's first row. A
+	 * row's cursors are the same however the row was reached, so any checkpoint
+	 * at or below the target will do.
+	 */
+	if (rs->nativeCheckpoints == NULL)
+	{
+		MemoryContext old = MemoryContextSwitchTo(rs->groupContext);
+		uint64		n = rs->groupRowCount / PGCOLUMNAR_SKIP_STRIDE + 1;
+
+		rs->nativeCheckpoints = (char **) palloc(sizeof(char *) * n * Max(rs->natts, 1));
+		rs->nativeCheckpointSet = (bool *) palloc0(sizeof(bool) * n);
+		memcpy(rs->nativeCheckpoints, rs->nativeGroupStartCursor,
+			   sizeof(char *) * rs->natts);
+		rs->nativeCheckpointSet[0] = true;
+		MemoryContextSwitchTo(old);
+	}
+	{
+		uint64		k = target / PGCOLUMNAR_SKIP_STRIDE;
+
+		while (k > 0 && !rs->nativeCheckpointSet[k])
+			k--;
+		if (k * PGCOLUMNAR_SKIP_STRIDE > rs->rowInGroup)
+		{
+			memcpy(rs->nativeValueCursor, &rs->nativeCheckpoints[k * rs->natts],
+				   sizeof(char *) * rs->natts);
+			rs->rowInGroup = k * PGCOLUMNAR_SKIP_STRIDE;
+		}
+	}
+
+	while (rs->rowInGroup < target)
+	{
+		if (rs->rowInGroup % PGCOLUMNAR_SKIP_STRIDE == 0)
+		{
+			uint64		k = rs->rowInGroup / PGCOLUMNAR_SKIP_STRIDE;
+
+			CHECK_FOR_INTERRUPTS();
+			if (!rs->nativeCheckpointSet[k])
+			{
+				memcpy(&rs->nativeCheckpoints[k * rs->natts], rs->nativeValueCursor,
+					   sizeof(char *) * rs->natts);
+				rs->nativeCheckpointSet[k] = true;
+			}
+		}
+		for (c = 0; c < rs->natts; c++)
+		{
+			char	   *vbits = rs->nativeValidity[c];
+
+			if (!rs->colWanted[c] || vbits == NULL)
+				continue;
+			if ((vbits[rs->rowInGroup >> 3] >> (rs->rowInGroup & 7)) & 1)
+				pgcolumnar_skip_value(TupleDescAttr(rs->tupdesc, c),
+									  &rs->nativeValueCursor[c],
+									  rs->nativeValueEnd[c]);
+		}
+		rs->rowInGroup++;
+	}
 }
 
 void
@@ -3987,8 +4205,32 @@ PgColumnarBuildLivenessCache(Relation rel, Snapshot snapshot)
 		e->masks = palloc0(sizeof(char *) * 1);
 		e->maskLens = palloc0(sizeof(uint32) * 1);
 
+		/*
+		 * A group a later command of this transaction wrote is absent to
+		 * `snapshot` whole: every row reads as deleted, with no catalog read
+		 * of its marks. A statement whose function scans a projection builds
+		 * this cache once per call, over every small group the statement has
+		 * flushed so far (#2267; OffgridwithJD, review of #2309).
+		 */
+		if (PgColumnarCidGroupHidden(storageId, rg->firstRowNumber, rg->rowCount,
+									 snapshot))
+		{
+			e->masks[0] = palloc(want);
+			memset(e->masks[0], 0xFF, want);
+			e->maskLens[0] = want;
+			continue;
+		}
 		rml = PgColumnarReadDeleteVectorList(storageId, rg->groupNumber, metaSnapshot);
 		pgcolumnar_merge_delete_vectors(rml, want, &e->masks[0], &e->maskLens[0]);
+
+		/*
+		 * A projection scan started inside a writing statement, by a function
+		 * the statement calls, finds the base groups and marks the statement
+		 * flushed so far. Hide those from `snapshot` as the reader does for the
+		 * base table (#2267; OffgridwithJD, review of #2309).
+		 */
+		PgColumnarCidAdjustGroupMask(storageId, rg->firstRowNumber, rg->rowCount,
+									 snapshot, &e->masks[0], &e->maskLens[0]);
 	}
 
 	if (cache->nstripes > 1)
@@ -4883,6 +5125,50 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 }
 
 /*
+ * pgcolumnar_next_group_start
+ *		After pgcolumnar_lookup_row_group found no group for rowNumber: the first
+ *		row number above it that a group in the same memo starts at, or
+ *		UINT64_MAX when none does (#2108). The lookup refreshed the memo on its
+ *		miss, so this reads the list it just read. A bitmap scan's lossy block
+ *		past the last row, or over the row numbers an aborted transaction left
+ *		unused, then costs one refresh rather than one per row. Without an MVCC
+ *		memo for the key, rowNumber + 1: no row is skipped.
+ */
+static uint64
+pgcolumnar_next_group_start(uint64 storageId, Snapshot metaSnapshot,
+							uint64 rowNumber)
+{
+	CommandId	cid;
+	int			i;
+
+	if (metaSnapshot == NULL || metaSnapshot->snapshot_type != SNAPSHOT_MVCC)
+		return rowNumber + 1;
+
+	cid = GetCurrentCommandId(false);
+	for (i = 0; i < COLUMNAR_GROUP_MEMO_ENTRIES; i++)
+	{
+		PgColumnarGroupMemo *e = &columnarGroupMemo[i];
+
+		if (e->cx != NULL && e->storageId == storageId && e->cid == cid &&
+			pgcolumnar_snapshot_same_read(e->snap, metaSnapshot))
+		{
+			uint64		next = UINT64_MAX;
+			ListCell   *lc;
+
+			foreach(lc, e->groups)
+			{
+				NativeRowGroupMetadata *g = (NativeRowGroupMetadata *) lfirst(lc);
+
+				if (g->firstRowNumber > rowNumber && g->firstRowNumber < next)
+					next = g->firstRowNumber;
+			}
+			return next;
+		}
+	}
+	return rowNumber + 1;
+}
+
+/*
  * PgColumnarLookupRowGroup
  *		The row group covering rowNumber under metaSnapshot, or NULL, through the
  *		same memo the fetch path uses. For the update path's single-row conflict
@@ -4976,23 +5262,6 @@ pgcolumnar_fetch_group_slot(uint64 storageId, uint64 groupNumber, bool *hit)
 	return victim;
 }
 
-/*
- * pgcolumnar_fetch_row
- *		Shared worker behind the three fetch entry points below.
- *
- *		Which columns to decode is said two ways, and deliberately not one.
- *		allColumns is an explicit flag; needed is a set of 0-based attribute
- *		numbers consulted only when it is false.
- *
- *		The obvious single-argument form -- a set where NULL means "all" -- cannot
- *		be made safe, because a Bitmapset does not distinguish empty from NULL: an
- *		empty one *is* NULL. A caller that computes its set and finds nothing in it
- *		would then silently ask for every column, which is the exact opposite, and
- *		no assertion can catch it because the two cases are the same value.
- *		A column outside it is not read, not decoded and not indexed, and comes
- *		back null. wantValues == false stops as soon as liveness is settled,
- *		without touching the group's bytes at all.
- */
 
 /*
  * pgcolumnar_fetch_coalesce_read
@@ -5164,12 +5433,237 @@ pgcolumnar_fetch_coalesce_read(Relation rel, PgColumnarFetchGroup *entry,
 	pfree(ranges);
 }
 
+static void pgcolumnar_group_marks_keep(PgColumnarGroupMarks *memo,
+										NativeRowGroupMetadata *rg, List *marks);
+static bool pgcolumnar_fetch_row(Relation rel, Snapshot snapshot,
+								 uint64 storageIdIn, bool checkVisibility,
+								 uint64 rowNumber, Datum *values, bool *nulls,
+								 bool allColumns, Bitmapset *needed,
+								 bool wantValues);
+
+/*
+ * pgcolumnar_row_visible
+ *		Does snapshot see row rowNumber of group rg? The one definition of a
+ *		row's visibility on the by-row-number paths: pgcolumnar_fetch_row asks
+ *		it for one row, PgColumnarRowsLive for a run of rows of the same
+ *		group (#2108). *maskList holds the group's delete_vector rows once
+ *		*masksRead is set, so a caller looping over one group reads them once.
+ */
 static bool
-pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 rowNumber,
-				   Datum *values, bool *nulls, bool allColumns,
-				   Bitmapset *needed, bool wantValues)
+pgcolumnar_row_visible(Relation rel, uint64 storageId, Snapshot snapshot,
+					   Snapshot metaSnapshot, NativeRowGroupMetadata *rg,
+					   List **maskList, bool *masksRead, uint64 rowNumber)
 {
-	uint64		storageId = PgColumnarStorageId(rel);
+	uint64		rowInGrp = rowNumber - rg->firstRowNumber;
+	ListCell   *mlc;
+	bool		deleted;
+	bool		flushed = false;
+
+	/*
+	 * metaSnapshot sees every group this transaction flushed, including the
+	 * ones its own command flushed a moment ago. The registry knows which
+	 * command wrote the row, and hides it from a snapshot of that command or
+	 * an earlier one, as heap's cmin does (#2247).
+	 */
+	if (PgColumnarCidRowHidden(storageId, rowNumber, snapshot))
+		return false;
+
+	/*
+	 * SnapshotAny asks for the row whatever its visibility, so the delete vector
+	 * is not consulted for it. That is not a loophole, it is the contract: core
+	 * uses SnapshotAny to re-fetch a row it already knows the fate of.
+	 *
+	 * An AFTER UPDATE ... FOR EACH ROW trigger is the case that needs it (#179).
+	 * The update marks the old row deleted and the trigger then asks for that
+	 * same row to hand the user OLD -- so honouring the delete mark here answered
+	 * "no such row" to a question about a row the caller had just deleted itself,
+	 * and the statement died with "failed to fetch tuple for trigger".
+	 */
+	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_ANY)
+		return true;
+
+	deleted = PgColumnarDeleteVectorBufferedDeleted(rel, rowNumber, snapshot);
+
+	if (!*masksRead)
+	{
+		/* under SnapshotSelf, from the memo the group came from (#2168) */
+		if (metaSnapshot != NULL && metaSnapshot->snapshot_type == SNAPSHOT_SELF)
+			*maskList = pgcolumnar_self_memo_marks(storageId, rg->groupNumber);
+		else
+			*maskList = PgColumnarReadDeleteVectorList(storageId, rg->groupNumber,
+													   metaSnapshot);
+		*masksRead = true;
+	}
+
+	foreach(mlc, *maskList)
+	{
+		DeleteVectorMetadata *rm = (DeleteVectorMetadata *) lfirst(mlc);
+
+		if (dv_row_deleted(rm->bitmap, rm->bitmapLen, rowInGrp))
+			flushed = true;
+	}
+
+	/*
+	 * A flushed mark that this snapshot's own command, or a later one, made
+	 * does not delete the row for it (#2247).
+	 */
+	if (flushed && !PgColumnarCidMarkHidden(storageId, rowNumber, snapshot))
+		deleted = true;
+
+	return !deleted;
+}
+
+/*
+ * PgColumnarRowsLive
+ *		live[i] = does snapshot see row rows[i], for rows given in ascending
+ *		order (#2108). The decision is pgcolumnar_row_visible's, row by row,
+ *		but the row group and its delete_vector rows are looked up once per
+ *		group rather than once per row, so a bitmap block of 291 rows costs one
+ *		catalog read of its group's marks, not 291. storageId is the caller's,
+ *		from PgColumnarStorageIdForSnapshot once per scan.
+ */
+void
+PgColumnarRowsLive(Relation rel, Snapshot snapshot, uint64 storageId,
+				   const uint64 *rows, int nrows, bool *live,
+				   PgColumnarGroupMarks *memo)
+{
+	MemoryContext tmp = AllocSetContextCreate(CurrentMemoryContext,
+											  "columnar rows live",
+											  ALLOCSET_SMALL_SIZES);
+	MemoryContext oldContext = MemoryContextSwitchTo(tmp);
+	Snapshot	metaSnapshot = PgColumnarCatalogSnapshot(snapshot);
+	NativeRowGroupMetadata *rg = NULL;
+	List	   *maskList = NIL;
+	bool		masksRead = false;
+	uint64		noGroupBelow = 0;	/* rows below this have no group */
+	int			i;
+
+	for (i = 0; i < nrows; i++)
+	{
+		uint64		r = rows[i];
+
+		CHECK_FOR_INTERRUPTS();
+		if (r < noGroupBelow)
+		{
+			live[i] = false;
+			continue;
+		}
+		if (rg == NULL || r < rg->firstRowNumber ||
+			r >= rg->firstRowNumber + rg->rowCount)
+		{
+			/* leaving a group whose marks were read: keep them for the next block */
+			if (rg != NULL && masksRead && memo != NULL &&
+				!(memo->valid && memo->groupNumber == rg->groupNumber))
+				pgcolumnar_group_marks_keep(memo, rg, maskList);
+			rg = pgcolumnar_lookup_row_group(storageId, metaSnapshot, r);
+			maskList = NIL;
+			masksRead = false;
+			if (rg != NULL && memo != NULL && memo->valid &&
+				memo->storageId == storageId &&
+				memo->groupNumber == rg->groupNumber &&
+				memo->firstRowNumber == rg->firstRowNumber &&
+				memo->rowCount == rg->rowCount)
+			{
+				maskList = memo->marks;
+				masksRead = true;
+			}
+			if (rg == NULL)
+				noGroupBelow = pgcolumnar_next_group_start(storageId, metaSnapshot, r);
+		}
+		live[i] = rg != NULL &&
+			pgcolumnar_row_visible(rel, storageId, snapshot, metaSnapshot, rg,
+								   &maskList, &masksRead, r);
+	}
+	if (rg != NULL && masksRead && memo != NULL &&
+		!(memo->valid && memo->groupNumber == rg->groupNumber))
+		pgcolumnar_group_marks_keep(memo, rg, maskList);
+
+	MemoryContextSwitchTo(oldContext);
+	MemoryContextDelete(tmp);
+}
+
+/*
+ * pgcolumnar_group_marks_keep
+ *		Copy a group's delete_vector rows into the caller's memo (#2108), so the
+ *		next block of the same group reads them from there.
+ *
+ *		Holding them across the blocks of one scan gives the answer a fresh read
+ *		would. The scan's snapshot is fixed, so a read under it cannot see
+ *		marks committed since; the scan began by flushing this backend's marks
+ *		for the table (scan_begin), so a mark buffered then by an earlier
+ *		command cannot move from the buffer into the catalog behind the memo;
+ *		and a mark flushed since was made by this command or a later one, which
+ *		PgColumnarCidMarkHidden hides from this snapshot whether or not it is
+ *		read.
+ */
+static void
+pgcolumnar_group_marks_keep(PgColumnarGroupMarks *memo,
+							NativeRowGroupMetadata *rg, List *marks)
+{
+	MemoryContext cx = AllocSetContextCreate(memo->parent,
+											 "columnar bitmap group marks",
+											 ALLOCSET_SMALL_SIZES);
+	MemoryContext old = MemoryContextSwitchTo(cx);
+	List	   *copy = NIL;
+	ListCell   *lc;
+
+	foreach(lc, marks)
+	{
+		DeleteVectorMetadata *rm = (DeleteVectorMetadata *) lfirst(lc);
+		DeleteVectorMetadata *c = palloc(sizeof(DeleteVectorMetadata));
+
+		memcpy(c, rm, sizeof(DeleteVectorMetadata));
+		if (rm->bitmap != NULL && rm->bitmapLen > 0)
+		{
+			c->bitmap = palloc(rm->bitmapLen);
+			memcpy(c->bitmap, rm->bitmap, rm->bitmapLen);
+		}
+		copy = lappend(copy, c);
+	}
+	MemoryContextSwitchTo(old);
+
+	if (memo->cx != NULL)
+		MemoryContextDelete(memo->cx);
+	memo->cx = cx;
+	memo->marks = copy;
+	memo->valid = true;
+	memo->storageId = rg->storageId;
+	memo->groupNumber = rg->groupNumber;
+	memo->firstRowNumber = rg->firstRowNumber;
+	memo->rowCount = rg->rowCount;
+}
+
+/*
+ * pgcolumnar_fetch_row
+ *		Shared worker behind the three fetch entry points below.
+ *
+ *		Which columns to decode is said two ways, and deliberately not one.
+ *		allColumns is an explicit flag; needed is a set of 0-based attribute
+ *		numbers consulted only when it is false.
+ *
+ *		The obvious single-argument form -- a set where NULL means "all" -- cannot
+ *		be made safe, because a Bitmapset does not distinguish empty from NULL: an
+ *		empty one *is* NULL. A caller that computes its set and finds nothing in it
+ *		would then silently ask for every column, which is the exact opposite, and
+ *		no assertion can catch it because the two cases are the same value.
+ *		A column outside it is not read, not decoded and not indexed, and comes
+ *		back null. wantValues == false stops as soon as liveness is settled,
+ *		without touching the group's bytes at all.
+ *
+ *		storageIdIn is the caller's storage id, or 0 to look it up here.
+ *		checkVisibility false is for a caller that has already settled the
+ *		row's visibility: a bitmap scan's deferred decode (#2108), whose block
+ *		was checked whole by PgColumnarRowsLive.
+ */
+static bool
+pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
+					 bool checkVisibility, uint64 rowNumber,
+					 Datum *values, bool *nulls, bool allColumns,
+					 Bitmapset *needed, bool wantValues)
+{
+	/* refuses a snapshot older than a whole-table rewrite (#2298) */
+	uint64		storageId = storageIdIn != 0 ? storageIdIn :
+		PgColumnarStorageIdForSnapshot(rel, snapshot);
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	int			natts = tupdesc->natts;
 	MemoryContext target = CurrentMemoryContext;
@@ -5242,14 +5736,7 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 rowNumber,
 	 * the reset events that keep a memo HIT sound.
 	 */
 	rg = pgcolumnar_lookup_row_group(storageId, metaSnapshot, rowNumber);
-
-	/*
-	 * metaSnapshot sees every group this transaction flushed, including the
-	 * ones its own command flushed a moment ago. The registry knows which
-	 * command wrote the row, and hides it from a snapshot of that command or
-	 * an earlier one, as heap's cmin does (#2247).
-	 */
-	if (rg == NULL || PgColumnarCidRowHidden(storageId, rowNumber, snapshot))
+	if (rg == NULL)
 	{
 		MemoryContextSwitchTo(oldContext);
 		MemoryContextDelete(tmp);
@@ -5257,50 +5744,13 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 rowNumber,
 	}
 	rowInGrp = rowNumber - rg->firstRowNumber;
 
-	/*
-	 * SnapshotAny asks for the row whatever its visibility, so the delete vector
-	 * is not consulted for it. That is not a loophole, it is the contract: core
-	 * uses SnapshotAny to re-fetch a row it already knows the fate of.
-	 *
-	 * An AFTER UPDATE ... FOR EACH ROW trigger is the case that needs it (#179).
-	 * The update marks the old row deleted and the trigger then asks for that
-	 * same row to hand the user OLD -- so honouring the delete mark here answered
-	 * "no such row" to a question about a row the caller had just deleted itself,
-	 * and the statement died with "failed to fetch tuple for trigger".
-	 */
-	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_ANY)
+	if (checkVisibility)
 	{
-		/* no visibility filtering at all */
-	}
-	else
-	{
-		List	   *maskList;
-		ListCell   *mlc;
-		bool		deleted = PgColumnarDeleteVectorBufferedDeleted(rel, rowNumber, snapshot);
-		bool		flushed = false;
+		List	   *maskList = NIL;
+		bool		masksRead = false;
 
-		/* under SnapshotSelf, from the memo the group came from (#2168) */
-		if (metaSnapshot != NULL && metaSnapshot->snapshot_type == SNAPSHOT_SELF)
-			maskList = pgcolumnar_self_memo_marks(storageId, rg->groupNumber);
-		else
-			maskList = PgColumnarReadDeleteVectorList(storageId, rg->groupNumber,
-												  metaSnapshot);
-
-		foreach(mlc, maskList)
-		{
-			DeleteVectorMetadata *rm = (DeleteVectorMetadata *) lfirst(mlc);
-
-			if (dv_row_deleted(rm->bitmap, rm->bitmapLen, rowInGrp))
-				flushed = true;
-		}
-
-		/*
-		 * A flushed mark that this snapshot's own command, or a later one, made
-		 * does not delete the row for it (#2247).
-		 */
-		if (flushed && !PgColumnarCidMarkHidden(storageId, rowNumber, snapshot))
-			deleted = true;
-		if (deleted)
+		if (!pgcolumnar_row_visible(rel, storageId, snapshot, metaSnapshot, rg,
+									&maskList, &masksRead, rowNumber))
 		{
 			MemoryContextSwitchTo(oldContext);
 			MemoryContextDelete(tmp);
@@ -5765,7 +6215,7 @@ bool
 PgColumnarReadRowByNumber(Relation rel, Snapshot snapshot, uint64 rowNumber,
 						Datum *values, bool *nulls)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, rowNumber, values, nulls,
+	return pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, values, nulls,
 							  true, NULL, true);
 }
 
@@ -5786,8 +6236,25 @@ bool
 PgColumnarReadRowByNumberCols(Relation rel, Snapshot snapshot, uint64 rowNumber,
 							Datum *values, bool *nulls, Bitmapset *needed)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, rowNumber, values, nulls,
+	return pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, values, nulls,
 							  false, needed, true);
+}
+
+/*
+ * PgColumnarDecodeLiveRowCols
+ *		PgColumnarReadRowByNumberCols for a row the caller has already found
+ *		live under snapshot with PgColumnarRowsLive, in storage storageId
+ *		(#2108). The visibility is not decided again, so the decode costs no
+ *		catalog read of the group's marks. False only when no group covers the
+ *		row, which a live row always has.
+ */
+bool
+PgColumnarDecodeLiveRowCols(Relation rel, Snapshot snapshot, uint64 storageId,
+							uint64 rowNumber, Datum *values, bool *nulls,
+							Bitmapset *needed)
+{
+	return pgcolumnar_fetch_row(rel, snapshot, storageId, false, rowNumber,
+								values, nulls, false, needed, true);
 }
 
 /*
@@ -5801,7 +6268,7 @@ PgColumnarReadRowByNumberCols(Relation rel, Snapshot snapshot, uint64 rowNumber,
 bool
 PgColumnarRowIsLive(Relation rel, Snapshot snapshot, uint64 rowNumber)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, rowNumber, NULL, NULL,
+	return pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, NULL, NULL,
 							  false, NULL, false);
 }
 
@@ -5825,6 +6292,7 @@ PgColumnarRescanRead(PgColumnarReadState *readState)
 	/* native format cursors */
 	readState->rowGroupList = NIL;
 	readState->rowGroupIndex = 0;
+	readState->groupIndexEnd = 0;
 	readState->nativeGroup = NULL;
 	readState->nativeBuffer = NULL;
 	readState->nativeValidity = NULL;

@@ -863,15 +863,51 @@ check "no documented query tests pg_extension while listing databases" \
 # snippets as ```sql, so a reader who pasted them into psql got `syntax error at or
 # near "pgcolumnar"`. A setting line starts in column one with a setting name and an
 # `=`; no SQL statement in these pages starts that way. Configuration goes in ```conf.
-_conf_in_sql="$(for f in $docs; do
-	awk -v f="$(basename "$f")" '/^```/ {if (b) {b=0} else if (/^```sql[[:space:]]*$/) {b=1}; next}
-		b && (/^[a-z0-9_]+(\.[a-z0-9_]+)?[[:space:]]*=/ || /^--[[:space:]]*postgresql\.conf/) {print f ":" FNR}' "$f"
-done | tr '\n' ' ' | sed 's/ $//')"
+#
+# A fence can be indented, as a list item's is (limitations.md has one), and its
+# info string can be upper case. The guard first read only a column-one, lower-case
+# ```sql, so a setting line under either kind passed (#2191). Now a fence opens at
+# any indent, `sql` matches in any case, and a line inside is read with the fence's
+# own indent taken off: a setting line at the fence's indent is found, and a
+# continuation line indented past it is not.
+conf_in_sql() {	# conf_in_sql FILE... -> "file:line" per postgresql.conf line in a sql fence
+	local f
+	for f in "$@"; do
+		awk -v f="$(basename "$f")" '
+		/^[[:space:]]*```/ {
+			if (inf) { inf = 0; sql = 0; next }
+			inf = 1; ind = index($0, "```") - 1
+			info = tolower(substr($0, ind + 4)); gsub(/^[[:space:]]+|[[:space:]]+$/, "", info)
+			sql = (info == "sql"); next
+		}
+		sql {
+			l = $0; k = 0
+			while (k < ind && substr(l, 1, 1) ~ /[[:space:]]/) { l = substr(l, 2); k++ }
+			if (l ~ /^[a-z0-9_]+(\.[a-z0-9_]+)?[[:space:]]*=/ || l ~ /^--[[:space:]]*postgresql\.conf/) print f ":" FNR
+		}' "$f"
+	done | tr '\n' ' ' | sed 's/ $//'
+}
+# The guard on a page whose answer is known: setting lines under a column-one
+# ```sql (3), an indented ```sql (8) and a ```SQL (13); not the continuation line
+# indented past its fence (9), and not the setting under an indented ```conf (17).
+_conf_tmp="$(mktemp -d)"
+printf '%s\n' '# fixture' '```sql' 'work_mem = 64MB' '```' '- item' '' \
+	'  ```sql' '  max_worker_processes = 16' '      id = 1' '  ```' '' \
+	'```SQL' 'shared_buffers = 1GB' '```' '' \
+	'  ```conf' '  max_parallel_workers = 8' '  ```' > "$_conf_tmp/fence.md"
+check "the conf-in-sql guard reads indented and upper-case sql fences, and only sql fences at their own indent" \
+	"$(conf_in_sql "$_conf_tmp/fence.md")" "fence.md:3 fence.md:8 fence.md:13"
+[ -n "$_conf_tmp" ] && rm -rf "$_conf_tmp"
+# shellcheck disable=SC2086 # $docs is a list of paths without spaces
+_conf_in_sql="$(conf_in_sql $docs)"
 check "no sql block in the documents holds a postgresql.conf line" "${_conf_in_sql:-none}" "none"
 
-# THE FILE parallel_copy READS IS COPY TEXT FORMAT (#2093). The how-to loaded
-# /data/events.csv with COPY (FORMAT csv, HEADER true) and then gave the same file to
-# parallel_copy, which reads text format only, so the header row failed as data.
+# THE FILE parallel_copy READS (#2093, #2110). The how-to loaded /data/events.csv
+# with COPY (FORMAT csv, HEADER true) and then gave the same file to parallel_copy,
+# which read text format only, so the header row failed as data. parallel_copy now
+# takes COPY's options, so the example reads that CSV file, and it must pass the same
+# format and header the COPY example does: without them the header fails as data
+# again. A call is everything from parallel_copy( to its semicolon, across lines.
 # _section_of FILE HEADING: the rendered text from that heading to the next one.
 _section_of() {
 	_md "$1" | awk -v h="$2" 'index($0, h) == 1 {f=1; print; next} f && /^#/ && !c {exit} /^```/ {c=!c} f {print}'
@@ -881,9 +917,22 @@ _csv_paths="$(printf '%s\n' "$_howto_load" | grep -i 'FORMAT csv' | grep -o "'/[
 _pc_paths="$(printf '%s\n' "$_howto_load" | grep 'parallel_copy(' | grep -o "'/[^']*'" | LC_ALL=C sort -u)"
 check "premise: the how-to's load section names a CSV file and a parallel_copy file" \
 	"$([ -n "$_csv_paths" ] && [ -n "$_pc_paths" ] && echo yes || echo "no (csv [$_csv_paths] parallel_copy [$_pc_paths])")" "yes"
-_shared="$(LC_ALL=C comm -12 <(printf '%s\n' "$_csv_paths") <(printf '%s\n' "$_pc_paths") | tr '\n' ' ' | sed 's/ $//')"
-check "the how-to's parallel_copy example does not read the CSV file its COPY example loads" \
-	"${_shared:-none}" "none"
+_pc_csv_calls() {	# -> "ok N" for N calls that read a CSV path with both options, else the bad paths
+	local call path n=0 bad=""
+	while IFS= read -r call; do
+		path="$(grep -o "'/[^']*'" <<<"$call")"
+		path="${path%%$'\n'*}"
+		[ -n "$path" ] && grep -qxF -- "$path" <<<"$_csv_paths" || continue
+		if [[ $call == *"format => 'csv'"* && $call == *"header => true"* ]]; then
+			n=$((n + 1))
+		else
+			bad="$bad $path"
+		fi
+	done < <(printf '%s\n' "$_howto_load" | tr '\n' ' ' | grep -o "parallel_copy([^;]*;")
+	if [ -n "$bad" ]; then echo "without format csv and header:$bad"; else echo "ok $n"; fi
+}
+check "the how-to's parallel_copy example reads the CSV file its COPY example loads, with format => 'csv' and header => true (#2110)" \
+	"$(_pc_csv_calls)" "ok 1"
 
 # THE TWO SERVER SETTINGS parallel_copy NEEDS, NAMED TOGETHER (#2093). Each load
 # prepares one transaction per worker, and it takes one background worker slot per

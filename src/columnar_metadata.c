@@ -22,6 +22,7 @@
 #include "access/xact.h"
 #include "catalog/indexing.h"
 #include "catalog/namespace.h"
+#include "catalog/partition.h"
 #include "catalog/pg_class.h"
 #include "catalog/pg_type.h"
 #include "commands/defrem.h"
@@ -42,6 +43,8 @@
 #include "utils/syscache.h"
 #include "utils/timestamp.h"
 #include "utils/wait_event.h"
+#include "utils/xid8.h"
+#include "access/transam.h"
 #include "storage/latch.h"
 #include "storage/proc.h"
 
@@ -102,7 +105,8 @@
 #define Anum_row_group_byte_length 5
 #define Anum_row_group_first_row_number 6
 #define Anum_row_group_sort_key 7
-#define Natts_row_group 7
+#define Anum_row_group_source_xmin 8
+#define Natts_row_group 8
 
 #define Anum_column_chunk_storage_id 1
 #define Anum_column_chunk_group_number 2
@@ -614,6 +618,20 @@ PgColumnarGroupHasDeleteDirty(uint64 storageId, uint64 groupNumber)
 List *
 PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 {
+	return PgColumnarComputeAllVisibleGroupsEx(storageId, oldestXmin, NULL);
+}
+
+/*
+ * PgColumnarComputeAllVisibleGroupsEx
+ *		The same, and when totalRows is not NULL it is set to the row count of
+ *		every row group the scan sees, all-visible or not, deleted rows
+ *		included: the rows that hold row numbers. Lazy VACUUM bounds the
+ *		visibility map by it (#2313), from the same catalog scan.
+ */
+List *
+PgColumnarComputeAllVisibleGroupsEx(uint64 storageId, TransactionId oldestXmin,
+									uint64 *totalRows)
+{
 	Relation	grel = open_columnar_table("row_group", AccessShareLock);
 	Oid			rgIdx = pgcolumnar_scan_index_oid(grel, "row_group_pkey");
 	TupleDesc	gtd = RelationGetDescr(grel);
@@ -622,6 +640,7 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 	HeapTuple	gtuple;
 	Snapshot	snap;
 	List	   *ranges = NIL;
+	uint64		rows = 0;
 
 	/*
 	 * Register the MVCC snapshot: PG18 asserts that a snapshot used for heap
@@ -648,14 +667,16 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 					rowCount;
 		PgColumnarRowRange *r;
 
+		rowCount = (uint64) DatumGetInt64(
+			heap_getattr(gtuple, Anum_row_group_row_count, gtd, &isnull));
+		rows += rowCount;
+
 		if (TransactionIdIsNormal(xmin) &&
 			!TransactionIdPrecedes(xmin, oldestXmin))
 			continue;
 
 		groupNumber = (uint64) DatumGetInt64(
 			heap_getattr(gtuple, Anum_row_group_group_number, gtd, &isnull));
-		rowCount = (uint64) DatumGetInt64(
-			heap_getattr(gtuple, Anum_row_group_row_count, gtd, &isnull));
 		firstRow = (uint64) DatumGetInt64(
 			heap_getattr(gtuple, Anum_row_group_first_row_number, gtd, &isnull));
 		if (rowCount == 0)
@@ -674,6 +695,8 @@ PgColumnarComputeAllVisibleGroups(uint64 storageId, TransactionId oldestXmin)
 	table_close(grel, AccessShareLock);
 	UnregisterSnapshot(snap);
 
+	if (totalRows != NULL)
+		*totalRows = rows;
 	return ranges;
 }
 
@@ -2571,6 +2594,27 @@ storage_row_lock_for_write(Relation rel, uint64 storageId, int32 formatVersion,
 	return state;
 }
 
+/*
+ * refuse_reset_storage_id (#2105)
+ *		Storage 0 is what the metapage of every unlogged table a crash reset
+ *		names until its first writer moves it (PgColumnarPrepareUnloggedWrite).
+ *		A row filed under it would be read by every such table, so a writer
+ *		that reaches a catalog insert with it is a bug, and fails loudly.
+ *
+ *		Defence in depth: no write path is known to reach a catalog insert
+ *		with storage id 0. Every one found (INSERT, COPY, parallel_copy's
+ *		coordinator, the projection build, the vacuum-family rewrites) calls
+ *		PgColumnarPrepareUnloggedWrite first, so no test can make this fire;
+ *		jdatcmd's review of #2314 probed eleven such paths on a reset table.
+ */
+static void
+refuse_reset_storage_id(uint64 storageId, const char *catalog)
+{
+	if (storageId == 0)
+		elog(ERROR, "pgcolumnar: refusing to record a %s row under storage id 0, the storage of an unlogged table reset by crash recovery",
+			 catalog);
+}
+
 void
 PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s)
 {
@@ -2584,6 +2628,8 @@ PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s)
 	ScanKeyData key[1];
 	SysScanDesc scan;
 	bool		exists;
+
+	refuse_reset_storage_id(s->storageId, "storage");
 
 	/*
 	 * The storage row is written once per storage id, but the native writer
@@ -2790,13 +2836,7 @@ void
 PgColumnarRetargetStorageRelation(Oid relid)
 {
 	Relation	userRel;
-	Relation	rel;
-	TupleDesc	tupdesc;
-	ScanKeyData key[1];
-	SysScanDesc scan;
-	HeapTuple	tuple;
 	uint64		storageId;
-	Oid			storIdx;
 
 	if (!OidIsValid(relid) || !PgColumnarIsColumnarRelation(relid))
 		return;
@@ -2824,6 +2864,30 @@ PgColumnarRetargetStorageRelation(Oid relid)
 	table_close(userRel, NoLock);
 	if (storageId == 0)
 		return;
+
+	PgColumnarSetStorageRelation(storageId, relid);
+}
+
+/*
+ * PgColumnarSetStorageRelation
+ *		Make the storage row of storageId name relid, when it names another
+ *		relation. A no-op when there is no storage row yet.
+ *
+ *		CLUSTER and VACUUM FULL (#2103) call it directly: they write the new
+ *		storage through the transient make_new_heap builds, as ALTER COLUMN TYPE
+ *		does, but in a callback that knows both relations, and CLUSTER of every
+ *		clustered table runs each table in a transaction of its own, which the
+ *		statement-end repair of PgColumnarRetargetStorageRelation cannot reach.
+ */
+void
+PgColumnarSetStorageRelation(uint64 storageId, Oid relid)
+{
+	Relation	rel;
+	TupleDesc	tupdesc;
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Oid			storIdx;
 
 	/*
 	 * The storage row was inserted earlier in this statement. Advance the
@@ -3510,6 +3574,112 @@ PgColumnarCheckNativeFormatVersion(uint64 storageId, const char *relName)
 						   COLUMNAR_NATIVE_FORMAT_VERSION)));
 }
 
+/*
+ * The rewrite stamp (#2166). An online rewrite verb sets it before it writes the
+ * groups that hold the rows it moves, and clears it once they are flushed. Every
+ * row_group row inserted for that storage meanwhile records `sourceXmin`, the
+ * newest xmin among the rows the rewrite copied, in row_group.source_xmin.
+ *
+ * It applies only in the transaction that set it, so a stamp an error left behind
+ * can never mark a later transaction's new group as moved. The verbs clear it in
+ * PG_FINALLY, so a caught error does not leave it on within the transaction either.
+ */
+static struct
+{
+	bool		active;
+	uint64		storageId;
+	FullTransactionId xact;
+	FullTransactionId sourceXmin;
+}			rewriteStamp;
+
+void
+PgColumnarSetRewriteStamp(uint64 storageId, FullTransactionId sourceXmin)
+{
+	rewriteStamp.active = true;
+	rewriteStamp.storageId = storageId;
+	rewriteStamp.xact = GetTopFullTransactionId();
+	rewriteStamp.sourceXmin = sourceXmin;
+}
+
+void
+PgColumnarClearRewriteStamp(void)
+{
+	rewriteStamp.active = false;
+}
+
+/*
+ * PgColumnarFullXid
+ *		Widen a normal xid that is not in the future to a FullTransactionId, with
+ *		the epoch of the next xid: FullXidRelativeTo in PG 15 and 16's procarray.c,
+ *		which is static there, and FullTransactionIdFromAllowableAt from PG 17.
+ */
+FullTransactionId
+PgColumnarFullXid(TransactionId xid)
+{
+	FullTransactionId next = ReadNextFullTransactionId();
+	TransactionId nextXid = XidFromFullTransactionId(next);
+
+	Assert(TransactionIdIsNormal(xid));
+	return FullTransactionIdFromU64(U64FromFullTransactionId(next) +
+									(int64) (int32) (xid - nextXid));
+}
+
+/* a row_group tuple's own source: its source_xmin, else its xmin (#2166) */
+static FullTransactionId
+row_group_tuple_source(HeapTuple tuple, TupleDesc tupdesc)
+{
+	bool		isnull;
+	Datum		d = heap_getattr(tuple, Anum_row_group_source_xmin, tupdesc, &isnull);
+
+	if (!isnull)
+		return DatumGetFullTransactionId(d);
+	/* frozen: committed before every snapshot that can exist */
+	if (HeapTupleHeaderXminFrozen(tuple->t_data) ||
+		!TransactionIdIsNormal(HeapTupleHeaderGetRawXmin(tuple->t_data)))
+		return FirstNormalFullTransactionId;
+	return PgColumnarFullXid(HeapTupleHeaderGetRawXmin(tuple->t_data));
+}
+
+/*
+ * PgColumnarGroupsSourceXmin
+ *		The newest source among `groups` (#2166): for each, its source_xmin when a
+ *		rewrite wrote it, else the xmin of its row_group row, a frozen one counting
+ *		as older than any snapshot. Read under SnapshotSelf, so this transaction's
+ *		own groups count with this transaction's xids, the newest there can be.
+ */
+FullTransactionId
+PgColumnarGroupsSourceXmin(uint64 storageId, const uint64 *groups, int nGroups)
+{
+	Relation	rel = open_columnar_table("row_group", AccessShareLock);
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	FullTransactionId newest = FirstNormalFullTransactionId;
+	Oid			rgIdx = pgcolumnar_index_oid("row_group_pkey");
+	int			i;
+
+	for (i = 0; i < nGroups; i++)
+	{
+		ScanKeyData key[2];
+		SysScanDesc scan;
+		HeapTuple	tuple;
+
+		ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
+					F_INT8EQ, Int64GetDatum((int64) storageId));
+		ScanKeyInit(&key[1], Anum_row_group_group_number, BTEqualStrategyNumber,
+					F_INT8EQ, Int64GetDatum((int64) groups[i]));
+		scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), SnapshotSelf, 2, key);
+		while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		{
+			FullTransactionId src = row_group_tuple_source(tuple, tupdesc);
+
+			if (FullTransactionIdFollows(src, newest))
+				newest = src;
+		}
+		systable_endscan(scan);
+	}
+	table_close(rel, AccessShareLock);
+	return newest;
+}
+
 void
 PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg)
 {
@@ -3528,6 +3698,12 @@ PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg)
 	values[Anum_row_group_first_row_number - 1] = Int64GetDatum((int64) rg->firstRowNumber);
 	values[Anum_row_group_sort_key - 1] =
 		PointerGetDatum(construct_empty_array(INT2OID));
+	if (rewriteStamp.active && rewriteStamp.storageId == rg->storageId &&
+		FullTransactionIdEquals(rewriteStamp.xact, GetTopFullTransactionIdIfAny()))
+		values[Anum_row_group_source_xmin - 1] =
+			FullTransactionIdGetDatum(rewriteStamp.sourceXmin);
+	else
+		nulls[Anum_row_group_source_xmin - 1] = true;
 
 	tuple = heap_form_tuple(tupdesc, values, nulls);
 	metadata_flush_insert(rel, tuple);
@@ -4088,6 +4264,56 @@ PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
  *		No tested path reaches it for an own group today: the snapshot check
  *		finds this transaction's rows live first, and returns before asking.
  */
+/*
+ * PgColumnarRowGroupMoveInfo
+ *		For the group holding `rowNumber`, read under SnapshotSelf: its row_group
+ *		row's raw xmin, and, when a rewrite wrote it, its source_xmin (#2166).
+ *		Returns false when no committed or own group holds the row.
+ */
+bool
+PgColumnarRowGroupMoveInfo(uint64 storageId, uint64 rowNumber, TransactionId *xmin,
+						   bool *hasSource, FullTransactionId *sourceXmin)
+{
+	Relation	rel = open_columnar_table("row_group", AccessShareLock);
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	bool		found = false;
+	Oid			rgIdx = pgcolumnar_index_oid("row_group_pkey");
+
+	*xmin = InvalidTransactionId;
+	*hasSource = false;
+	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), SnapshotSelf, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		uint64		firstRow = (uint64) DatumGetInt64(
+			heap_getattr(tuple, Anum_row_group_first_row_number, tupdesc, &isnull));
+		uint64		rowCount = (uint64) DatumGetInt64(
+			heap_getattr(tuple, Anum_row_group_row_count, tupdesc, &isnull));
+
+		if (rowNumber >= firstRow && rowNumber - firstRow < rowCount)
+		{
+			Datum		d = heap_getattr(tuple, Anum_row_group_source_xmin, tupdesc, &isnull);
+
+			*xmin = HeapTupleHeaderGetXmin(tuple->t_data);
+			if (!isnull)
+			{
+				*hasSource = true;
+				*sourceXmin = DatumGetFullTransactionId(d);
+			}
+			found = true;
+			break;
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return found;
+}
+
 TransactionId
 PgColumnarRowGroupXmin(uint64 storageId, uint64 rowNumber)
 {
@@ -5229,11 +5455,15 @@ projection_cmp(const ListCell *a, const ListCell *b)
 void
 PgColumnarInsertProjectionRow(const PgColumnarProjection *proj)
 {
-	Relation	rel = open_columnar_table("projection", RowExclusiveLock);
-	TupleDesc	tupdesc = RelationGetDescr(rel);
+	Relation	rel;
+	TupleDesc	tupdesc;
 	Datum		values[Natts_projection];
 	bool		nulls[Natts_projection];
 	HeapTuple	tuple;
+
+	refuse_reset_storage_id(proj->storageId, "projection");
+	rel = open_columnar_table("projection", RowExclusiveLock);
+	tupdesc = RelationGetDescr(rel);
 
 	memset(nulls, false, sizeof(nulls));
 	values[Anum_projection_storage_id - 1] = Int64GetDatum((int64) proj->storageId);
@@ -5824,6 +6054,138 @@ PgColumnarForgetColumnOrdering(uint64 storageId, int columnIndex)
 		UnregisterSnapshot(snap);
 	}
 	CommandCounterIncrement();
+}
+
+/*
+ * PgColumnarStorageIdsOfRelation (#2105)
+ *		Every storage id pgcolumnar.storage records for relid: its base storage
+ *		and each projection's, which name the base relation too.
+ *
+ * relation_oid has no index, so this is a sequential scan of the catalog. Its
+ * one caller runs once per crash per unlogged table, under the table's reset
+ * lock (PgColumnarPrepareUnloggedWrite), so the cost is paid where it is rare.
+ */
+List *
+PgColumnarStorageIdsOfRelation(Oid relid)
+{
+	Relation	rel = open_columnar_table("storage", AccessShareLock);
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Snapshot	snap;
+	List	   *ids = NIL;
+
+	CommandCounterIncrement();
+	snap = RegisterSnapshot(GetLatestSnapshot());
+	ScanKeyInit(&key[0], Anum_native_storage_relation_oid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(rel, InvalidOid, false, snap, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		d = heap_getattr(tuple, Anum_native_storage_storage_id,
+									 RelationGetDescr(rel), &isnull);
+		uint64	   *id;
+
+		if (isnull)
+			continue;
+		id = palloc(sizeof(uint64));
+		*id = (uint64) DatumGetInt64(d);
+		ids = lappend(ids, id);
+	}
+	systable_endscan(scan);
+	UnregisterSnapshot(snap);
+	table_close(rel, AccessShareLock);
+	return ids;
+}
+
+/*
+ * PgColumnarStorageRowState (#2105)
+ *		Whether pgcolumnar.storage holds a row for storageId: absent, inserted
+ *		by this transaction, or committed by another one.
+ *
+ * Read with SnapshotSelf, which sees every committed row and this
+ * transaction's own, from every command. A row another transaction has
+ * inserted and not yet committed reads as absent; the caller holds a lock that
+ * makes that impossible for the storage it asks about.
+ */
+PgColumnarStorageRowStateKind
+PgColumnarStorageRowState(uint64 storageId)
+{
+	Relation	rel = open_columnar_table("storage", AccessShareLock);
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Oid			idx;
+	PgColumnarStorageRowStateKind state = PGCOLUMNAR_STORAGE_ROW_ABSENT;
+
+	ScanKeyInit(&key[0], Anum_native_storage_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	idx = pgcolumnar_scan_index_oid(rel, "storage_pkey");
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), SnapshotSelf, 1, key);
+	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		state = TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetXmin(tuple->t_data))
+			? PGCOLUMNAR_STORAGE_ROW_OWN : PGCOLUMNAR_STORAGE_ROW_COMMITTED;
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return state;
+}
+
+/*
+ * PgColumnarDeleteLoadFingerprints (#2105)
+ *		Forget every file pgcolumnar.parallel_copy recorded as loaded into
+ *		relid. A crash empties an unlogged table, so a fingerprint that said a
+ *		file's rows are there would make a dedup load skip rows that are gone.
+ */
+void
+PgColumnarDeleteLoadFingerprints(Oid relid)
+{
+	Relation	rel = open_columnar_table("load_fingerprint", RowExclusiveLock);
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Oid			idx = pgcolumnar_index_oid("load_fingerprint_idx");
+
+	ScanKeyInit(&key[0], Anum_load_fingerprint_relation_oid, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(relid));
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		CatalogTupleDelete(rel, &tuple->t_self);
+	systable_endscan(scan);
+	table_close(rel, RowExclusiveLock);
+}
+
+/*
+ * PgColumnarForgetLoadFingerprints (#2318)
+ *		A TRUNCATE or DROP removed relid's rows, so no file is loaded into it any
+ *		more. Delete its load fingerprints, and its partition ancestors' too: a
+ *		load into a partitioned table records the fingerprint on that table, and
+ *		this partition held some of the rows it claims. Siblings keep theirs.
+ *
+ *		A catalog delete, so it is undone with the statement that called it: a
+ *		TRUNCATE or DROP that rolls back keeps the rows and keeps the claim.
+ *
+ *		Nothing to do where the catalog does not resolve: a database without the
+ *		extension (the object-access hook runs in every database), and DROP
+ *		EXTENSION ... CASCADE once it has dropped the catalog itself.
+ */
+void
+PgColumnarForgetLoadFingerprints(Oid relid)
+{
+	Oid			nsp = get_namespace_oid(COLUMNAR_SCHEMA_NAME, true);
+	List	   *ancestors = NIL;
+	ListCell   *lc;
+
+	if (!OidIsValid(nsp) || !OidIsValid(get_relname_relid("load_fingerprint", nsp)))
+		return;
+
+	PgColumnarDeleteLoadFingerprints(relid);
+
+	if (get_rel_relispartition(relid))
+		ancestors = get_partition_ancestors(relid);
+	foreach(lc, ancestors)
+		PgColumnarDeleteLoadFingerprints(lfirst_oid(lc));
+	list_free(ancestors);
 }
 
 /*

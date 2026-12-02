@@ -20,6 +20,9 @@ answer pgColumnar gives for pyarrow's rewrite of the mutant (`test/parquet_oracl
 Any other answer is a wrong answer, including a different answer from a mutant pyarrow
 refuses, which is how #1855 looked. After the random mutants, the schema of the int64
 seed is swept: one copy per byte of the footer's schema list and per low-nibble value.
+Then the head of each DELTA and BYTE_STREAM_SPLIT seed's first page (#2125): one copy
+per byte of its first 24, set to 0xFF and with its high bit flipped. Those seeds must
+also read, as pyarrow's rewrite of them does, or their mutants reach only a refusal.
 
 PGC_SEED and PGC_ITERS are the shell's knobs, with its defaults.
 """
@@ -262,6 +265,23 @@ def fz(pgc_cluster, server_dir):
                 differ.append(f"{pathlib.Path(path).name}: [{ans}] vs [{rw}]")
         r["seeds agree"] = f"{agree}/{nread}" + (f" (differ: {' '.join(differ)})" if differ else "")
         r["seeds read"] = nread
+        # (#2125) the DELTA and BYTE_STREAM_SPLIT seeds must read, as pyarrow's rewrite does
+        enc_n, enc_ok, enc_bad = 0, 0, []
+        for (path, cols), ans in zip(seeds, seedans):
+            name = pathlib.Path(path).name
+            if not name.startswith("enc_"):
+                continue
+            enc_n += 1
+            if ans.startswith(QUERY_ERROR):
+                enc_bad.append(f"{name}: {ans}")
+                continue
+            _oracle(pathlib.Path(path), rewrite)
+            if _answer(dsn, rewrite, cols) == ans:
+                enc_ok += 1
+            else:
+                enc_bad.append(f"{name}: differs from pyarrow's rewrite")
+        r["enc seeds"] = f"{enc_ok}/{enc_n}" + (f" (not: {' '.join(enc_bad)})" if enc_bad else "")
+        r["enc seeds want"] = f"{enc_n}/{enc_n}" if enc_n > 0 else "some encoding seed"
         # (#1920) the struct seed's own answer, or its refusal
         r["struct ans"] = next((a for (p, _c), a in zip(seeds, seedans) if pathlib.Path(p).name == "struct.parquet"),
                                "(not in the corpus)")
@@ -352,6 +372,32 @@ def fz(pgc_cluster, server_dir):
                     judge(sweep_idx, pathlib.Path(f), ans, f"{tag} of int64.parquet (byte offset, low nibble)")
         r["sweep"] = f"{sweep_ran}/{sweep_gen}"
         r["sweep want"] = f"{sweep_gen}/{sweep_gen}" if sweep_gen > 0 else "at least one copy"
+
+        # the payload sweep of the encoding seeds (#2125)
+        payload_gen = payload_ran = 0
+        for k, (p, cols) in enumerate(seeds):
+            if gone or not pathlib.Path(p).name.startswith("enc_"):
+                continue
+            out = subprocess.run([sys.executable, str(TEST / "parquet_mutate.py"), "--payload-sweep",
+                                  p, str(server_dir / "payload")], capture_output=True, text=True)
+            files = [l for l in out.stdout.splitlines() if l.strip()]
+            payload_gen += len(files)
+            for f in files:
+                pathlib.Path(f).chmod(0o644)
+                kind, message, ans = _outcome(dsn, log, _answer_sql(f, cols))
+                if kind == "gone":
+                    gone = True
+                    break
+                payload_ran += 1
+                tag = pathlib.Path(f).stem
+                if kind in ("crash", "hang", "san"):
+                    print(f"  FINDING [{kind}] {tag}: {message}")
+                    r[kind] += 1
+                if kind == "clean":
+                    judge(k, pathlib.Path(f), ans, f"{tag} (seed, byte offset, value)")
+        print(f"-- payload sweep: {payload_gen} copies of the encoding seeds")
+        r["payload"] = f"{payload_ran}/{payload_gen}"
+        r["payload want"] = f"{payload_gen}/{payload_gen}" if payload_gen > 0 else "at least one copy"
         print(f"-- oracle: {o['same']} same as the seed, {o['agree']} agree with pyarrow, "
               f"{o['wrong']} wrong, {o['unjudged']} not judged")
         r["oracle"] = o
@@ -474,3 +520,18 @@ def test_the_result_oracle_compared_some_answers(request, expect):
     expect.text("yes" if o["same"] + o["agree"] > 0
                 else f"no (same={o['same']} agree={o['agree']} unjudged={o['unjudged']})", "yes",
                 "the result oracle compared some answers")
+
+
+def test_every_pristine_encoding_seed_reads_as_pyarrows_rewrite_does(request, expect):
+    if expect.require_module("pyarrow.parquet", name="pyarrow not available; the Parquet fuzzer needs it to build seeds") is None:
+        return
+    fz = request.getfixturevalue("fz")  # after the decline: the seeds need pyarrow
+    expect.text(fz["enc seeds"], fz["enc seeds want"],
+                "every pristine DELTA and BYTE_STREAM_SPLIT seed reads as pyarrow's rewrite does")
+
+
+def test_every_encoding_payload_sweep_copy_ran_its_read(request, expect):
+    if expect.require_module("pyarrow.parquet", name="pyarrow not available; the Parquet fuzzer needs it to build seeds") is None:
+        return
+    fz = request.getfixturevalue("fz")  # after the decline: the seeds need pyarrow
+    expect.text(fz["payload"], fz["payload want"], "every encoding payload-sweep copy ran its read")

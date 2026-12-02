@@ -73,6 +73,7 @@ BAR_ASSERTED_IN = {
     **{f: "test_import_export_privilege.py" for f in ("export_arrow", "export_parquet", "import_arrow",
                                                       "import_parquet", "parallel_copy",
                                                       "parallel_export_parquet")},
+    "merge_small_groups": "test_row_group_merge.py",
     "expire": "test_ttl_expire.py",
     "column_extent": "test_column_extent.py",
     "maintenance_due": NO_TWIN_YET + "maintenance_due.sh",
@@ -80,6 +81,7 @@ BAR_ASSERTED_IN = {
                                      "rollup_source_retired")},
     "tier_partition": "test_tier_partition.py",
     "partition_create_ahead": "test_partition_lifecycle.py",
+    "reserve_row_numbers_test": "test_row_number_giveback.py",
 }
 # Relation-taking, with no bar to assert: they return what pg_inherits and the
 # partition bounds already tell any role, and the plan's statements run as their caller.

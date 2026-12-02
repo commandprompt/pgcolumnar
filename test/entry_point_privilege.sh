@@ -305,6 +305,7 @@ cluster:vacuum_lock_privilege
 recluster:vacuum_lock_privilege
 compact:vacuum_lock_privilege
 compact_rewrite:vacuum_lock_privilege
+merge_small_groups:row_group_merge
 export_arrow:import_export_privilege
 export_parquet:import_export_privilege
 import_arrow:import_export_privilege
@@ -320,6 +321,7 @@ rollup_source_groups:rollup
 rollup_source_retired:rollup
 tier_partition:tier_partition
 partition_create_ahead:partition_lifecycle
+reserve_row_numbers_test:row_number_giveback
 "
 # Relation-taking, with no bar to assert, each for its reason:
 #   partition_drop_candidates, partition_drop_plan  return what pg_inherits and the

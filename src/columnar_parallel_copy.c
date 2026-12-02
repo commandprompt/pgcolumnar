@@ -25,9 +25,12 @@
  *     the loaders skip its creation lock, each writing via pgcolumnar_bulk_parallel_writer.
  *   - a standalone byte splitter (pgcolumnar_file_split_offsets) exposed to SQL: N+1
  *     line-aligned offsets, a diagnostic the parallel load itself no longer calls.
- * Text format only for now, numeric/date-time partition keys only; the splitter
- * reads the fields up to the key with core COPY's text escapes (#2202). CSV and
- * other key types are later phases (see the plan). The file is read in the
+ * The single-table load takes COPY's options, CSV included (#2110): the loaders
+ * run core COPY with them, and the split follows CSV quotes as core does
+ * (PcopyFormat). A partitioned target takes text format with the default
+ * delimiter and NULL string only, and numeric/date-time keys only; the splitter
+ * reads the fields up to the key with core COPY's text escapes (#2202). CSV for
+ * it and other key types are later phases (see the plan). The file is read in the
  * caller's client_encoding, as COPY FROM reads it, and the byte scans, the key
  * field reader included, step over whole characters where that encoding lets a
  * character's second byte be a backslash (#2188, PcopyScan).
@@ -225,7 +228,34 @@ typedef struct PcopyScan
 	int			mb_left;		/* trailing bytes of the current character still to pass */
 	bool		escaped;		/* the previous character is a backslash that no
 								 * backslash escapes */
+	/* CSV (#2110), see PcopyFormat; all false or '\0' for text format */
+	bool		csv;
+	char		quotec;
+	char		escapec;		/* '\0' when it is the quote character */
+	bool		in_quote;		/* inside a quoted field */
+	bool		last_was_esc;	/* the previous character is an escape */
 } PcopyScan;
+
+/*
+ * PcopyFormat
+ *		The file format a byte scan reads (#2110). Text format when csv is false:
+ *		a backslash escapes the character after it. In CSV format a backslash is
+ *		an ordinary character, and a CR or LF inside a quoted field is data, so a
+ *		record ends only at a CR or LF outside quotes. The scan tracks the quotes
+ *		with core's own rule (CopyReadLineText, the same on PG 15 to 19): inside a
+ *		quoted field the escape character toggles "the previous character was an
+ *		escape"; a quote character not escaped that way opens or closes the field;
+ *		any other character clears the escape. When the escape is the quote
+ *		character, core ignores the escape and the quote is a plain toggle, so
+ *		escapec is '\0' then, as in core. The scan starts at byte 0, so its quote
+ *		state at every byte is core's.
+ */
+typedef struct PcopyFormat
+{
+	bool		csv;
+	char		quotec;
+	char		escapec;
+} PcopyFormat;
 
 static void
 pcopy_scan_init(PcopyScan *scan, int encoding)
@@ -235,6 +265,24 @@ pcopy_scan_init(PcopyScan *scan, int encoding)
 		GetDatabaseEncoding() != PG_SQL_ASCII;
 	scan->mb_left = 0;
 	scan->escaped = false;
+	scan->csv = false;
+	scan->quotec = '\0';
+	scan->escapec = '\0';
+	scan->in_quote = false;
+	scan->last_was_esc = false;
+}
+
+/* a scan of a file in fmt, or in text format when fmt is NULL (#2110) */
+static void
+pcopy_scan_init_format(PcopyScan *scan, int encoding, const PcopyFormat *fmt)
+{
+	pcopy_scan_init(scan, encoding);
+	if (fmt != NULL && fmt->csv)
+	{
+		scan->csv = true;
+		scan->quotec = fmt->quotec;
+		scan->escapec = (fmt->escapec == fmt->quotec) ? '\0' : fmt->escapec;
+	}
 }
 
 /*
@@ -260,6 +308,9 @@ pcopy_char_trail(const PcopyScan *scan, char c)
  *		whole character that no backslash escapes and is not itself a backslash,
  *		and '\0' otherwise: a trailing byte of a character, an escaped character
  *		(a multibyte one escaped as a whole), or a backslash that escapes the next.
+ *		In CSV format (#2110) it returns the byte when it is a whole character
+ *		outside quotes, and '\0' for a trailing byte or a character inside a
+ *		quoted field, where a CR or LF is data.
  */
 static char
 pcopy_scan_byte(PcopyScan *scan, char c)
@@ -274,7 +325,20 @@ pcopy_scan_byte(PcopyScan *scan, char c)
 		/* the lead byte of a character: data, escaped or not */
 		scan->mb_left = pcopy_char_trail(scan, c);
 		scan->escaped = false;
+		/* core sees a converted character, which is not the escape */
+		scan->last_was_esc = false;
 		return '\0';
+	}
+	if (scan->csv)
+	{
+		/* core's CopyReadLineText, step for step */
+		if (scan->in_quote && c == scan->escapec)
+			scan->last_was_esc = !scan->last_was_esc;
+		if (c == scan->quotec && !scan->last_was_esc)
+			scan->in_quote = !scan->in_quote;
+		if (c != scan->escapec)
+			scan->last_was_esc = false;
+		return scan->in_quote ? '\0' : c;
 	}
 	if (scan->escaped)
 	{
@@ -304,17 +368,30 @@ pcopy_scan_byte(PcopyScan *scan, char c)
  *		two. The scan starts at byte 0, so the backslash-run parity is exact, and
  *		it carries across chunk reads, as does a character that a chunk read ends
  *		inside. `encoding` is the file's (PcopyScan, #2188).
+ *
+ *		`fmt` is the file's format, text when NULL. In CSV (#2110) a newline ends
+ *		a record only outside quotes, which the same single pass from byte 0
+ *		decides exactly as core COPY does (PcopyFormat), so a cut never falls
+ *		inside a quoted field however long it is. A quote that never closes keeps
+ *		the scan inside it to the end of the file, so every later cut is the end
+ *		of the file, and the one range holding that record raises core's error.
+ *
+ *		No interior cut comes before the end of record `skip_records`, so the
+ *		first range holds every line a header skips (#2110): only its loader
+ *		skips them.
  */
 static int64 *
-pcopy_line_offsets(int fd, off_t size, int nranges, const char *path, int encoding)
+pcopy_line_offsets(int fd, off_t size, int nranges, const char *path, int encoding,
+				   const PcopyFormat *fmt, int skip_records)
 {
 	int64	   *offs = (int64 *) palloc(sizeof(int64) * (nranges + 1));
 	char	   *buf = (char *) palloc(COLUMNAR_SPLIT_SCAN_CHUNK);
 	int64		bufbase = 0;		/* absolute file offset of buf[0] */
 	int			next = 1;
+	int64		records = 0;	/* records ended so far */
 	PcopyScan	scan;
 
-	pcopy_scan_init(&scan, encoding);
+	pcopy_scan_init_format(&scan, encoding, fmt);
 	offs[0] = 0;
 	offs[nranges] = (int64) size;
 
@@ -336,8 +413,12 @@ pcopy_line_offsets(int fd, off_t size, int nranges, const char *path, int encodi
 			break;
 		for (j = 0; j < got && next < nranges; j++)
 		{
-			/* an escaped newline, or a byte inside a character, is data */
-			if (pcopy_scan_byte(&scan, buf[j]) == '\n')
+			/*
+			 * an escaped newline, a quoted one in CSV, or a byte inside a
+			 * character, is data
+			 */
+			if (pcopy_scan_byte(&scan, buf[j]) == '\n' &&
+				++records >= skip_records)
 			{
 				int64		boundary = bufbase + j + 1;
 
@@ -378,10 +459,12 @@ pcopy_line_offsets(int fd, off_t size, int nranges, const char *path, int encodi
  *		COPY with this style instead, and core refuses such a file with its own
  *		SQLSTATE and message. A backslash escapes the character after it whatever
  *		it is, as in core's CopyReadLineText and in pcopy_line_offsets, and the
- *		file is read as characters of `encoding` (PcopyScan, #2188).
+ *		file is read as characters of `encoding` (PcopyScan, #2188). In CSV
+ *		(`fmt`, #2110) a CR or LF inside a quoted field is data, as in core, so
+ *		the style is that of the first line end outside quotes.
  */
 static int
-pcopy_file_eol_type(const char *path, int encoding)
+pcopy_file_eol_type(const char *path, int encoding, const PcopyFormat *fmt)
 {
 	char	   *buf = (char *) palloc(COLUMNAR_SPLIT_SCAN_CHUNK);
 	int			fd = pcopy_open_regular_file(path, NULL);
@@ -389,7 +472,7 @@ pcopy_file_eol_type(const char *path, int encoding)
 	PcopyScan	scan;
 	bool		after_cr = false;	/* the previous byte was an unescaped \r */
 
-	pcopy_scan_init(&scan, encoding);
+	pcopy_scan_init_format(&scan, encoding, fmt);
 
 	while (eol == EOL_UNKNOWN)
 	{
@@ -566,18 +649,20 @@ pcopy_refuse_more_workers(Relation rel, LOCKMODE close_lockmode)
  *		Line-aligned byte offsets partitioning `path` into `workers` even ranges,
  *		for the single-table load where every worker writes the one storage and any
  *		record-aligned split is correct (no partition key, so no ordering
- *		requirement). `encoding` is the file's (#2188). Returns a palloc'd
+ *		requirement). `encoding` is the file's (#2188), `fmt` its format and
+ *		`skip_records` its header lines (#2110). Returns a palloc'd
  *		int64[workers+1].
  */
 static int64 *
-pcopy_naive_offsets(const char *path, int workers, int encoding)
+pcopy_naive_offsets(const char *path, int workers, int encoding,
+					const PcopyFormat *fmt, int skip_records)
 {
 	int			fd;
 	off_t		size;
 	int64	   *offs;
 
 	fd = pcopy_open_regular_file(path, &size);
-	offs = pcopy_line_offsets(fd, size, workers, path, encoding);
+	offs = pcopy_line_offsets(fd, size, workers, path, encoding, fmt, skip_records);
 	CloseTransientFile(fd);
 	return offs;
 }
@@ -594,9 +679,9 @@ PG_FUNCTION_INFO_V1(pgcolumnar_file_split_offsets);
  * filesize*i/workers. This is a record boundary only for COPY *text* format,
  * where a raw newline ends a record unless an odd run of backslashes comes right
  * before it: a backslash followed by a raw newline is data (#2084). It is NOT
- * safe for CSV, whose quoted fields may contain literal newlines -- quote-aware
- * splitting is a later phase; callers holding a CSV must not use these
- * offsets. The file is read in the session's client_encoding, as COPY FROM
+ * safe for CSV, whose quoted fields may contain literal newlines: parallel_copy
+ * splits a CSV with its own quote-aware scan (#2110), and this diagnostic stays
+ * text-only. The file is read in the session's client_encoding, as COPY FROM
  * reads it (#2188). Ranges may be empty (equal consecutive offsets) when the file has
  * fewer records than workers -- that worker then loads nothing, which is
  * harmless. `workers` is capped at PCOPY_MAX_WORKERS.
@@ -646,7 +731,8 @@ pgcolumnar_file_split_offsets(PG_FUNCTION_ARGS)
 
 	/* read the file as COPY FROM in this session would: in its client_encoding */
 	fd = pcopy_open_regular_file(path, &size);
-	offs = pcopy_line_offsets(fd, size, workers, path, pg_get_client_encoding());
+	offs = pcopy_line_offsets(fd, size, workers, path, pg_get_client_encoding(),
+							  NULL, 0);
 	CloseTransientFile(fd);
 
 	elems = (Datum *) palloc(sizeof(Datum) * (workers + 1));
@@ -692,6 +778,7 @@ pgcolumnar_file_split_offsets(PG_FUNCTION_ARGS)
 #define PCOPY_MAGIC			0x50434f50	/* 'PCOP' */
 #define PCOPY_KEY_HEADER	0
 #define PCOPY_KEY_WORKERS	1
+#define PCOPY_KEY_OPTIONS	2	/* the caller's COPY options, serialized (#2110) */
 
 /* per-loader outcome, reported through the slot's atomic state word */
 typedef enum PcopyState
@@ -741,7 +828,8 @@ typedef struct PcopyHeader
 	char		filename[MAXPGPATH];
 	int			eol_type;		/* EolType of the file's first line (#2189) */
 	int			file_encoding;	/* the caller's client_encoding, which the loaders
-								 * read the file in, as COPY FROM does (#2188) */
+								 * read the file in, as COPY FROM does (#2188), or
+								 * the encoding option (#2110) */
 	/* coordinator -> function result channel */
 	pg_atomic_uint32 coord_state;	/* PcopyCoordState */
 	int64		total_rows;		/* valid when coord_state == PCOPY_COORD_DONE */
@@ -1717,6 +1805,97 @@ pcopy_caller_wait_for_workers(PcopyHeader *hdr, PcopyWorkerSlot *slots,
 }
 
 /*
+ * The caller's COPY options, passed to the loaders (#2110).
+ *
+ * Each loader runs core COPY with the options the caller gave, so parsing is
+ * core's. They travel in the shared segment as a flat byte string: for each
+ * option its name and a NUL, then 's' and the string value and a NUL, 'i' and
+ * the decimal integer and a NUL, or 'l', the item count and a NUL, and each
+ * item and a NUL; an empty name ends the list. These are the only node shapes
+ * pgcolumnar_parallel_copy builds.
+ */
+static void
+pcopy_serialize_options(List *options, StringInfo out)
+{
+	ListCell   *lc;
+
+	foreach(lc, options)
+	{
+		DefElem    *def = lfirst_node(DefElem, lc);
+
+		appendBinaryStringInfo(out, def->defname, strlen(def->defname) + 1);
+		if (IsA(def->arg, String))
+		{
+			appendStringInfoChar(out, 's');
+			appendBinaryStringInfo(out, strVal(def->arg), strlen(strVal(def->arg)) + 1);
+		}
+		else if (IsA(def->arg, Integer))
+		{
+			appendStringInfo(out, "i%d", intVal(def->arg));
+			appendStringInfoChar(out, '\0');
+		}
+		else
+		{
+			List	   *items = castNode(List, def->arg);
+			ListCell   *ic;
+
+			appendStringInfo(out, "l%d", list_length(items));
+			appendStringInfoChar(out, '\0');
+			foreach(ic, items)
+				appendBinaryStringInfo(out, strVal(lfirst(ic)), strlen(strVal(lfirst(ic))) + 1);
+		}
+	}
+	appendStringInfoChar(out, '\0');
+}
+
+/*
+ * pcopy_deserialize_options
+ *		The options pcopy_serialize_options wrote, as DefElems. The header option
+ *		only when with_header: only the loader whose range starts the file skips
+ *		the header lines (#2110), since no other range holds them.
+ */
+static List *
+pcopy_deserialize_options(const char *p, bool with_header)
+{
+	List	   *options = NIL;
+
+	while (*p != '\0')
+	{
+		const char *name = p;
+		Node	   *arg;
+
+		p += strlen(p) + 1;
+		if (*p == 's')
+		{
+			arg = (Node *) makeString(pstrdup(p + 1));
+			p += strlen(p) + 1;
+		}
+		else if (*p == 'i')
+		{
+			arg = (Node *) makeInteger(atoi(p + 1));
+			p += strlen(p) + 1;
+		}
+		else
+		{
+			int			n = atoi(p + 1);
+			List	   *items = NIL;
+
+			p += strlen(p) + 1;
+			while (n-- > 0)
+			{
+				items = lappend(items, makeString(pstrdup(p)));
+				p += strlen(p) + 1;
+			}
+			arg = (Node *) items;
+		}
+		if (strcmp(name, "header") == 0 && !with_header)
+			continue;
+		options = lappend(options, makeDefElem(pstrdup(name), arg, -1));
+	}
+	return options;
+}
+
+/*
  * pgcolumnar_parallel_copy_worker (loader)
  *		Background-worker entry: attach the DSM, connect, run core COPY over this
  *		worker's byte range into the target, then PREPARE TRANSACTION 'gid' rather
@@ -1731,6 +1910,7 @@ pgcolumnar_parallel_copy_worker(Datum main_arg)
 	PcopyHeader *hdr;
 	PcopyWorkerSlot *slots;
 	PcopyWorkerSlot *me;
+	const char *copy_options;
 	int			widx;
 
 	memcpy(&widx, MyBgworkerEntry->bgw_extra, sizeof(int));
@@ -1750,6 +1930,7 @@ pgcolumnar_parallel_copy_worker(Datum main_arg)
 				 errmsg("pgcolumnar parallel_copy worker found a bad shared segment")));
 	hdr = (PcopyHeader *) shm_toc_lookup(toc, PCOPY_KEY_HEADER, false);
 	slots = (PcopyWorkerSlot *) shm_toc_lookup(toc, PCOPY_KEY_WORKERS, false);
+	copy_options = (const char *) shm_toc_lookup(toc, PCOPY_KEY_OPTIONS, false);
 	me = &slots[widx];
 
 	columnar_worker_connect_as(hdr->dbid, hdr->authid, hdr->roleid,
@@ -1876,11 +2057,14 @@ pgcolumnar_parallel_copy_worker(Datum main_arg)
 		 * or the role's default, which is not the caller's, so the loaders
 		 * converted the same bytes to other text, or refused them.
 		 */
-		options = list_make2(makeDefElem("format",
-										 (Node *) makeString("text"), -1),
-							 makeDefElem("encoding",
-										 (Node *) makeString(pstrdup(pg_encoding_to_char(hdr->file_encoding))),
-										 -1));
+		/*
+		 * And with the caller's COPY options (#2110), the header only in the
+		 * range that starts the file: the split keeps every header line there.
+		 */
+		options = lappend(pcopy_deserialize_options(copy_options, widx == 0),
+						  makeDefElem("encoding",
+									  (Node *) makeString(pstrdup(pg_encoding_to_char(hdr->file_encoding))),
+									  -1));
 		/*
 		 * Core runs COPY FROM inside a portal that pushes an active snapshot
 		 * (PortalRunUtility) before CopyFrom. We call CopyFrom directly, so we
@@ -2242,6 +2426,8 @@ pgcolumnar_parallel_copy_coordinator(Datum main_arg)
 			 */
 			PushActiveSnapshot(GetTransactionSnapshot());
 			rel = table_open(hdr->relid, RowExclusiveLock);
+			/* a reset unlogged target moves to a fresh storage id first (#2105) */
+			(void) PgColumnarPrepareUnloggedWrite(rel);
 			PgColumnarEnsureStorageRow(rel);
 			table_close(rel, NoLock);
 			PopActiveSnapshot();
@@ -2547,11 +2733,157 @@ pgcolumnar_parallel_copy_coordinator(Datum main_arg)
 	proc_exit(0);
 }
 
+/*
+ * The COPY options pgcolumnar.parallel_copy takes (#2110), after its first four
+ * arguments, in this order. Each is NULL when not given, and then COPY's own
+ * default applies.
+ */
+#define PCOPY_ARG_FORMAT		4
+#define PCOPY_ARG_HEADER		5	/* "any": a boolean, an integer or 'match' */
+#define PCOPY_ARG_DELIMITER		6
+#define PCOPY_ARG_QUOTE			7
+#define PCOPY_ARG_ESCAPE		8
+#define PCOPY_ARG_NULL			9
+#define PCOPY_ARG_FORCE_NOT_NULL 10
+#define PCOPY_ARG_FORCE_NULL	11
+#define PCOPY_ARG_ENCODING		12
+
+#if PG_VERSION_NUM >= 190000
+#define PCOPY_OPTS_CSV(o)		((o)->format == COPY_FORMAT_CSV)
+#define PCOPY_OPTS_BINARY(o)	((o)->format == COPY_FORMAT_BINARY)
+#else
+#define PCOPY_OPTS_CSV(o)		((o)->csv_mode)
+#define PCOPY_OPTS_BINARY(o)	((o)->binary)
+#endif
+
+/* how many lines the parsed HEADER option skips: PG 19 takes a count too */
+static int
+pcopy_header_lines(const CopyFormatOptions *opts)
+{
+#if PG_VERSION_NUM >= 190000
+	return opts->header_line == COPY_HEADER_MATCH ? 1 : opts->header_line;
+#else
+	return opts->header_line == COPY_HEADER_FALSE ? 0 : 1;
+#endif
+}
+
+/* the text argument argno as a DefElem named name, appended to options */
+static List *
+pcopy_text_option(FunctionCallInfo fcinfo, int argno, const char *name, List *options)
+{
+	if (PG_NARGS() <= argno || PG_ARGISNULL(argno))
+		return options;
+	return lappend(options,
+				   makeDefElem(pstrdup(name),
+							   (Node *) makeString(text_to_cstring(PG_GETARG_TEXT_PP(argno))),
+							   -1));
+}
+
+/* the text[] argument argno, a list of column names, as a DefElem */
+static List *
+pcopy_names_option(FunctionCallInfo fcinfo, int argno, const char *name, List *options)
+{
+	ArrayType  *arr;
+	Datum	   *elems;
+	bool	   *nulls;
+	int			n;
+	int			i;
+	List	   *names = NIL;
+
+	if (PG_NARGS() <= argno || PG_ARGISNULL(argno))
+		return options;
+	arr = PG_GETARG_ARRAYTYPE_P(argno);
+	deconstruct_array(arr, TEXTOID, -1, false, TYPALIGN_INT, &elems, &nulls, &n);
+	for (i = 0; i < n; i++)
+	{
+		if (nulls[i])
+			ereport(ERROR,
+					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+					 errmsg("%s must not contain a null column name", name)));
+		names = lappend(names, makeString(TextDatumGetCString(elems[i])));
+	}
+	return lappend(options, makeDefElem(pstrdup(name), (Node *) names, -1));
+}
+
+/*
+ * pcopy_build_options
+ *		The caller's COPY options as the DefElem list COPY FROM takes, checked by
+ *		core's ProcessCopyOptions here, before any worker starts, so an option
+ *		COPY refuses is refused with COPY's own SQLSTATE and message (#2110). The
+ *		encoding option is not in the list: it sets *file_encoding, which every
+ *		loader passes as its encoding, as before. *opts receives the parsed form.
+ */
+static List *
+pcopy_build_options(FunctionCallInfo fcinfo, CopyFormatOptions *opts, int *file_encoding)
+{
+	List	   *options = NIL;
+	List	   *checked;
+	ParseState *pstate;
+
+	options = pcopy_text_option(fcinfo, PCOPY_ARG_FORMAT, "format", options);
+
+	/*
+	 * HEADER takes a boolean, 'match', or on PG 19 a line count, as COPY does,
+	 * so the argument is "any". A boolean and an integer keep their node types;
+	 * anything else goes as its text, which COPY reads as it reads HEADER's.
+	 */
+	if (PG_NARGS() > PCOPY_ARG_HEADER && !PG_ARGISNULL(PCOPY_ARG_HEADER))
+	{
+		Oid			t = get_fn_expr_argtype(fcinfo->flinfo, PCOPY_ARG_HEADER);
+		Datum		d = PG_GETARG_DATUM(PCOPY_ARG_HEADER);
+		Node	   *arg;
+
+		if (!OidIsValid(t))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("could not determine the type of the header argument")));
+		if (t == BOOLOID)
+			arg = (Node *) makeString(pstrdup(DatumGetBool(d) ? "true" : "false"));
+		else if (t == INT2OID)
+			arg = (Node *) makeInteger(DatumGetInt16(d));
+		else if (t == INT4OID)
+			arg = (Node *) makeInteger(DatumGetInt32(d));
+		else
+		{
+			Oid			outfn;
+			bool		isvarlena;
+
+			getTypeOutputInfo(t, &outfn, &isvarlena);
+			arg = (Node *) makeString(OidOutputFunctionCall(outfn, d));
+		}
+		options = lappend(options, makeDefElem(pstrdup("header"), arg, -1));
+	}
+	options = pcopy_text_option(fcinfo, PCOPY_ARG_DELIMITER, "delimiter", options);
+	options = pcopy_text_option(fcinfo, PCOPY_ARG_QUOTE, "quote", options);
+	options = pcopy_text_option(fcinfo, PCOPY_ARG_ESCAPE, "escape", options);
+	options = pcopy_text_option(fcinfo, PCOPY_ARG_NULL, "null", options);
+	options = pcopy_names_option(fcinfo, PCOPY_ARG_FORCE_NOT_NULL, "force_not_null", options);
+	options = pcopy_names_option(fcinfo, PCOPY_ARG_FORCE_NULL, "force_null", options);
+
+	/* core checks the whole set, encoding included */
+	checked = pcopy_text_option(fcinfo, PCOPY_ARG_ENCODING, "encoding", list_copy(options));
+	pstate = make_parsestate(NULL);
+	memset(opts, 0, sizeof(*opts));
+	ProcessCopyOptions(pstate, opts, true, checked);
+	free_parsestate(pstate);
+
+	if (PCOPY_OPTS_BINARY(opts))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pgcolumnar.parallel_copy does not read binary format"),
+				 errdetail("A binary file has no line boundaries to split it at."),
+				 errhint("Load a binary file with COPY.")));
+	if (opts->file_encoding >= 0)
+		*file_encoding = opts->file_encoding;
+	return options;
+}
+
 PG_FUNCTION_INFO_V1(pgcolumnar_parallel_copy);
 
 /*
- * pgcolumnar_parallel_copy(target regclass, filename text, workers int)
- *		-> rows loaded.
+ * pgcolumnar_parallel_copy(target regclass, filename text, workers int,
+ *						  dedup boolean, COPY options...) -> rows loaded.
+ *		The COPY options are described at pcopy_build_options (#2110).
  *
  * Atomic bulk load: launches the coordinator bgworker (which spawns the loaders,
  * 2-phase-commits them all or rolls them all back) and returns its total.
@@ -2569,6 +2901,12 @@ pgcolumnar_parallel_copy(PG_FUNCTION_ARGS)
 	int64	   *offs;
 	int			eol_type;
 	int			file_encoding = pg_get_client_encoding();
+	List	   *copy_options;
+	CopyFormatOptions copy_opts;
+	PcopyFormat fmt;
+	int			header_lines;
+	StringInfoData copy_options_buf;
+	char	   *copy_options_shm;
 	shm_toc_estimator est;
 	Size		segsize;
 	dsm_segment *seg;
@@ -2602,6 +2940,23 @@ pgcolumnar_parallel_copy(PG_FUNCTION_ARGS)
 				 errmsg("workers must be at least 1")));
 	if (workers > PCOPY_MAX_WORKERS)
 		workers = PCOPY_MAX_WORKERS;
+
+	/*
+	 * The COPY options (#2110), checked by core before anything is opened. The
+	 * split reads the file in the same format: in CSV, quoted line ends are
+	 * data. A quote or escape that is a CR, an LF, or not an ASCII byte is not
+	 * one the scan can follow as core does after converting the file, so such a
+	 * file is not split: one range, read by one loader.
+	 */
+	copy_options = pcopy_build_options(fcinfo, &copy_opts, &file_encoding);
+	header_lines = pcopy_header_lines(&copy_opts);
+	memset(&fmt, 0, sizeof(fmt));
+	fmt.csv = PCOPY_OPTS_CSV(&copy_opts);
+	if (fmt.csv)
+	{
+		fmt.quotec = copy_opts.quote[0];
+		fmt.escapec = copy_opts.escape[0];
+	}
 
 	/*
 	 * The target is one of two shapes that pgcolumnar can load in parallel AND
@@ -2712,6 +3067,24 @@ pgcolumnar_parallel_copy(PG_FUNCTION_ARGS)
 
 		if (target->rd_rel->relkind == RELKIND_PARTITIONED_TABLE)
 		{
+			/*
+			 * The partition splitter reads each row's key with text format's
+			 * TAB and \N (#2202), so it takes no other format or option (#2110).
+			 */
+			if (fmt.csv || header_lines != 0 || strcmp(copy_opts.delim, "\t") != 0 ||
+				strcmp(copy_opts.null_print, "\\N") != 0)
+			{
+				char		nm[NAMEDATALEN];
+
+				strlcpy(nm, RelationGetRelationName(target), NAMEDATALEN);
+				table_close(target, AccessShareLock);
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("pgcolumnar.parallel_copy loads a partitioned table only from COPY text format with the default delimiter and NULL string and no header"),
+						 errdetail("\"%s\" is partitioned, and the split reads each row's partition key as text format.",
+								   nm),
+						 errhint("Load the file into a single columnar table, or with COPY.")));
+			}
 			/* each worker loads a DISTINCT partition (distinct storage) */
 			offs = pcopy_partition_aligned_offsets(target, path, &workers,
 													   file_encoding);
@@ -2733,9 +3106,14 @@ pgcolumnar_parallel_copy(PG_FUNCTION_ARGS)
 			 * lock. A partitioned target is not affected by the index, because
 			 * each worker loads distinct partitions, and so distinct indexes.
 			 */
+			if (fmt.csv &&
+				(fmt.quotec == '\n' || fmt.quotec == '\r' || IS_HIGHBIT_SET(fmt.quotec) ||
+				 fmt.escapec == '\n' || fmt.escapec == '\r' || IS_HIGHBIT_SET(fmt.escapec)))
+				workers = 1;	/* one range: see "The COPY options" above */
 			if (workers > 1)
 				pcopy_refuse_more_workers(target, AccessShareLock);
-			offs = pcopy_naive_offsets(path, workers, file_encoding);
+			offs = pcopy_naive_offsets(path, workers, file_encoding, &fmt,
+									   header_lines);
 			single_table = true;
 		}
 		else
@@ -2772,7 +3150,7 @@ pgcolumnar_parallel_copy(PG_FUNCTION_ARGS)
 				 errhint("Atomic parallel_copy prepares one transaction per worker; raise max_prepared_transactions (requires a restart) or reduce workers.")));
 
 	/* the newline style every range is held to, read before any worker starts */
-	eol_type = pcopy_file_eol_type(path, file_encoding);
+	eol_type = pcopy_file_eol_type(path, file_encoding, &fmt);
 
 	/*
 	 * Take the workers' lock first (#2229): ROW EXCLUSIVE on the target and on
@@ -2795,7 +3173,10 @@ pgcolumnar_parallel_copy(PG_FUNCTION_ARGS)
 	shm_toc_initialize_estimator(&est);
 	shm_toc_estimate_chunk(&est, sizeof(PcopyHeader));
 	shm_toc_estimate_chunk(&est, mul_size(sizeof(PcopyWorkerSlot), workers));
-	shm_toc_estimate_keys(&est, 2);
+	initStringInfo(&copy_options_buf);
+	pcopy_serialize_options(copy_options, &copy_options_buf);
+	shm_toc_estimate_chunk(&est, copy_options_buf.len);
+	shm_toc_estimate_keys(&est, 3);
 	segsize = shm_toc_estimate(&est);
 
 	seg = dsm_create(segsize, 0);
@@ -2805,6 +3186,9 @@ pgcolumnar_parallel_copy(PG_FUNCTION_ARGS)
 	slots = (PcopyWorkerSlot *) shm_toc_allocate(toc,
 												 mul_size(sizeof(PcopyWorkerSlot), workers));
 	shm_toc_insert(toc, PCOPY_KEY_WORKERS, slots);
+	copy_options_shm = (char *) shm_toc_allocate(toc, copy_options_buf.len);
+	memcpy(copy_options_shm, copy_options_buf.data, copy_options_buf.len);
+	shm_toc_insert(toc, PCOPY_KEY_OPTIONS, copy_options_shm);
 	dsmh = dsm_segment_handle(seg);
 	hdr->open_lock_key = (uint32) dsmh;
 

@@ -128,3 +128,25 @@ for _pb_s in native_cluster parquet_import rollup; do
 	done
 done
 check "every suite's run_doc prints psql_block's verdict unchanged" "${_pb_drop:-all}" "all"
+
+# native_cluster's run_doc is the one that takes several block numbers and loops.
+# The relay above hands every block the same verdict, so a loop cut to its first
+# block still printed it: a broken later example stayed green in native_cluster.sh
+# (18 passed) and here (#2204). This stub numbers each block, records the numbers
+# psql_block is handed, and fails only the last one. run_doc must run every block
+# it is given, in order, and print the last block's failure.
+_pb_seen="$(mktemp)"
+_pb_loop="$(
+	body="$(awk '/^run_doc\(\)/ {inb = 1} inb {print} inb && /^}/ {exit}' "$PGC_TESTDIR/native_cluster.sh")"
+	doc_sql() { echo "SELECT 'pb650 doc block $2';"; }
+	eval "$body"
+	psql_block() {
+		local n="${1#*doc block }"; n="${n%%[!0-9]*}"
+		printf '%s ' "$n" >> "$_pb_seen"
+		[ "$n" = 3 ] && echo "psql rc=3: ERROR:  block 3" || echo ok
+	}
+	run_doc '## a heading' 1 2 3 2>&1
+)"
+check "native_cluster's run_doc runs every block it is given and prints the last one's failure" \
+	"$_pb_loop | blocks: $(sed 's/ $//' "$_pb_seen")" "psql rc=3: ERROR:  block 3 | blocks: 1 2 3"
+[ -n "$_pb_seen" ] && rm -f "$_pb_seen"

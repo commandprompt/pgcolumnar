@@ -28,7 +28,12 @@
 #include "storage/proc.h"
 #include "storage/procarray.h"
 #include "storage/smgr.h"
+#include "access/table.h"
+#include "access/transam.h"
+#include "access/xact.h"
+#include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/snapmgr.h"
 
 #if PG_VERSION_NUM >= 170000
 #include "storage/read_stream.h"
@@ -72,21 +77,17 @@ pgcolumnar_read_stream_next(ReadStream *stream, void *private_data,
 #endif
 
 /*
- * PgColumnarWriteNewMetapage
- *		Initialize a freshly created relation's storage: block 0 holds the
- *		metapage with the initial reserved values from spec 3, block 1 is
- *		reserved and left empty. Written with a WAL full-page image and an
- *		immediate sync because the new storage does not pass through shared
- *		buffers here.
+ * write_new_metapage
+ *		Write block 0 (the metapage) and block 1 (reserved, empty) of a fresh
+ *		fork, with a WAL full-page image of each when needsWAL, and sync it,
+ *		because the new storage does not pass through shared buffers here.
  */
-void
-PgColumnarWriteNewMetapage(const RelFileLocator *newrlocator,
-						 SMgrRelation srel, char persistence,
-						 uint64 storageId)
+static void
+write_new_metapage(SMgrRelation srel, ForkNumber forkNum, uint64 storageId,
+				   bool unloggedReset, bool needsWAL)
 {
 	Page		page = PgColumnarAllocPage();
 	PgColumnarMetapage *meta;
-	bool		needsWAL = (persistence == RELPERSISTENCE_PERMANENT);
 
 	/* block 0: metapage */
 	PageInit(page, BLCKSZ, 0);
@@ -97,27 +98,102 @@ PgColumnarWriteNewMetapage(const RelFileLocator *newrlocator,
 	meta->reservedStripeId = 1;
 	meta->reservedRowNumber = COLUMNAR_FIRST_ROW_NUMBER;
 	meta->reservedOffset = COLUMNAR_FIRST_LOGICAL_OFFSET;
-	meta->unloggedReset = false;
+	meta->unloggedReset = unloggedReset;
 	((PageHeader) page)->pd_lower =
 		((char *) meta - (char *) page) + sizeof(PgColumnarMetapage);
 
 	if (needsWAL)
-		log_newpage(&COLUMNAR_SMGR_LOCATOR(srel), MAIN_FORKNUM,
+		log_newpage(&COLUMNAR_SMGR_LOCATOR(srel), forkNum,
 					COLUMNAR_METAPAGE_BLOCKNO, page, true);
 	PageSetChecksumInplace(page, COLUMNAR_METAPAGE_BLOCKNO);
-	smgrextend(srel, MAIN_FORKNUM, COLUMNAR_METAPAGE_BLOCKNO, page, true);
+	smgrextend(srel, forkNum, COLUMNAR_METAPAGE_BLOCKNO, page, true);
 
 	/* block 1: reserved, empty */
 	PageInit(page, BLCKSZ, 0);
 	if (needsWAL)
-		log_newpage(&COLUMNAR_SMGR_LOCATOR(srel), MAIN_FORKNUM,
+		log_newpage(&COLUMNAR_SMGR_LOCATOR(srel), forkNum,
 					COLUMNAR_EMPTY_BLOCKNO, page, true);
 	PageSetChecksumInplace(page, COLUMNAR_EMPTY_BLOCKNO);
-	smgrextend(srel, MAIN_FORKNUM, COLUMNAR_EMPTY_BLOCKNO, page, true);
+	smgrextend(srel, forkNum, COLUMNAR_EMPTY_BLOCKNO, page, true);
 
-	smgrimmedsync(srel, MAIN_FORKNUM);
+	smgrimmedsync(srel, forkNum);
 
 	pfree(page);
+}
+
+/*
+ * PgColumnarWriteNewMetapage
+ *		Initialize a freshly created relation's main fork: block 0 holds the
+ *		metapage with the initial reserved values from spec 3, block 1 is
+ *		reserved and left empty. WAL-logged only for a permanent relation.
+ */
+void
+PgColumnarWriteNewMetapage(const RelFileLocator *newrlocator,
+						 SMgrRelation srel, char persistence,
+						 uint64 storageId)
+{
+	write_new_metapage(srel, MAIN_FORKNUM, storageId, false,
+					   persistence == RELPERSISTENCE_PERMANENT);
+}
+
+/*
+ * PgColumnarWriteInitForkMetapage (#2105)
+ *		Write an unlogged relation's init fork: the same two blocks as a new
+ *		main fork, but naming NO storage id (0) and with unloggedReset set.
+ *
+ * Crash recovery replaces an unlogged relation's main fork with a copy of its
+ * init fork (ResetUnloggedRelations). The catalog rows keyed by the storage id
+ * the main fork named are ordinary logged heap rows, so they survive that, and
+ * they point at data that is gone. A reset metapage names storage id 0, which
+ * no catalog row is ever keyed by (the sequence starts at 10000000000, and the
+ * catalog writers refuse 0), so the reset table reads empty with no other step.
+ * The flag tells the first writer to move the table to a fresh storage id
+ * before it writes anything: PgColumnarPrepareUnloggedWrite.
+ *
+ * Always WAL-logged, like any init fork, whatever the relation's persistence:
+ * recovery has to be able to rebuild it.
+ */
+void
+PgColumnarWriteInitForkMetapage(SMgrRelation srel)
+{
+	write_new_metapage(srel, INIT_FORKNUM, 0, true, true);
+}
+
+/*
+ * PgColumnarSetUnloggedStorage (#2105)
+ *		Point a reset unlogged relation's metapage at storageId, keeping or
+ *		clearing unloggedReset. Only the two fields change; the reserved
+ *		high-water marks stay as the writers left them.
+ *
+ * Not WAL-logged: the relation is unlogged, so its main fork is not, and a
+ * crash replaces this page with the init fork's anyway. RelationNeedsWAL is
+ * still asked, so a mistaken call on a permanent relation stays crash-safe.
+ */
+void
+PgColumnarSetUnloggedStorage(Relation rel, uint64 storageId, bool unloggedReset)
+{
+	Buffer		buffer;
+	Page		page;
+	PgColumnarMetapage *meta;
+
+	buffer = ReadBuffer(rel, COLUMNAR_METAPAGE_BLOCKNO);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	page = BufferGetPage(buffer);
+	meta = PgColumnarMetapagePointer(page);
+
+	START_CRIT_SECTION();
+	meta->storageId = storageId;
+	meta->unloggedReset = unloggedReset;
+	MarkBufferDirty(buffer);
+	if (RelationNeedsWAL(rel))
+	{
+		XLogRecPtr	recptr = log_newpage_buffer(buffer, true);
+
+		PageSetLSN(page, recptr);
+	}
+	END_CRIT_SECTION();
+
+	UnlockReleaseBuffer(buffer);
 }
 
 /*
@@ -150,6 +226,188 @@ PgColumnarStorageId(Relation rel)
 
 	PgColumnarReadMetapage(rel, &meta);
 	return meta.storageId;
+}
+
+/*
+ * A snapshot xmin as a FullTransactionId. A live snapshot's xmin is at most
+ * 2^31 transactions behind the next xid, so it is in the next xid's epoch, or
+ * the one before when it is numerically above the next xid's low 32 bits.
+ */
+static FullTransactionId
+pgcolumnar_widen_snapshot_xmin(TransactionId xmin)
+{
+	FullTransactionId next = ReadNextFullTransactionId();
+	uint32		epoch = EpochFromFullTransactionId(next);
+
+	if (xmin > XidFromFullTransactionId(next) && epoch > 0)
+		epoch--;
+	return FullTransactionIdFromEpochAndXid(epoch, xmin);
+}
+
+/*
+ * PgColumnarStorageIdForSnapshot (#2298)
+ *		The storage id, for a read under `snapshot`. Refuses the read when the
+ *		snapshot cannot see the whole-table rewrite that wrote this storage.
+ *
+ * pgcolumnar.vacuum, vacuum_sorted, cluster and cluster_hilbert copy the live
+ * rows into a new relfilenode, in row groups the rewriting transaction owns,
+ * and the old relfilenode is dropped at commit. A snapshot taken before that
+ * commit finds the new relfilenode through pg_class, which is read with a
+ * fresh catalog snapshot, but none of its row groups: it would count 0 rows,
+ * and the rows it should see are gone. Heap's VACUUM FULL copies each tuple's
+ * xmin and xmax, so the old snapshot keeps its view. A row group has one xmin
+ * for all its rows (see refuse_rewrite_past_snapshot), so a rewrite cannot do
+ * that, and the reader raises a serialization failure instead. A retry takes
+ * a new snapshot, which sees the rewrite.
+ *
+ * Only a plain MVCC snapshot is judged. SnapshotAny, SnapshotDirty and
+ * SnapshotSelf see every committed group anyway, and a historic snapshot's xip
+ * lists committed transactions rather than running ones. The rewriting
+ * transaction itself always reads its own storage.
+ *
+ * The full xid is checked against the snapshot's xmin first. A storage
+ * rewritten more than 2^31 transactions ago would otherwise compare as in the
+ * future, and XidInMVCCSnapshot would look its xid up in pg_subtrans, which no
+ * longer holds it. Any rewrite older than the snapshot's xmin is visible to it.
+ */
+uint64
+PgColumnarStorageIdForSnapshot(Relation rel, Snapshot snapshot)
+{
+	PgColumnarMetapage meta;
+	FullTransactionId rewriter;
+	TransactionId xid;
+
+	PgColumnarReadMetapage(rel, &meta);
+
+	if (snapshot == NULL || snapshot->snapshot_type != SNAPSHOT_MVCC)
+		return meta.storageId;
+
+	rewriter = FullTransactionIdFromU64(meta.rewriteFullXid);
+	if (!FullTransactionIdIsNormal(rewriter))
+		return meta.storageId;
+
+	xid = XidFromFullTransactionId(rewriter);
+	if (TransactionIdIsCurrentTransactionId(xid))
+		return meta.storageId;
+	if (FullTransactionIdPrecedes(rewriter,
+								  pgcolumnar_widen_snapshot_xmin(snapshot->xmin)))
+		return meta.storageId;
+	if (!XidInMVCCSnapshot(xid, snapshot))
+		return meta.storageId;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+			 errmsg("could not read table \"%s\": it was rewritten after this transaction's snapshot",
+					RelationGetRelationName(rel)),
+			 errdetail("VACUUM FULL, CLUSTER and REPACK, like pgcolumnar.vacuum, vacuum_sorted, cluster and cluster_hilbert, write the table into new storage, and this snapshot cannot see the rows in it."),
+			 errhint("Retry the transaction.")));
+	return meta.storageId;		/* keep the compiler quiet */
+}
+
+/* the refusal of PgColumnarStorageIdForSnapshot, for a caller that has the id */
+void
+PgColumnarCheckRewriteSnapshot(Relation rel, Snapshot snapshot)
+{
+	(void) PgColumnarStorageIdForSnapshot(rel, snapshot);
+}
+
+/*
+ * PgColumnarSetRewriteXid (#2298)
+ *		Stamp the current transaction into the metapage of a storage a
+ *		whole-table rewrite just created, so that a snapshot that cannot see
+ *		this transaction refuses to read it (PgColumnarStorageIdForSnapshot).
+ *		The top-level xid, so a rewrite run in a subtransaction is judged by
+ *		the commit that makes it visible. WAL-logged as the other metapage
+ *		updates are.
+ */
+void
+PgColumnarSetRewriteXid(Relation rel)
+{
+	FullTransactionId fxid = GetTopFullTransactionId();
+	Buffer		buffer;
+	Page		page;
+	PgColumnarMetapage *meta;
+
+	buffer = ReadBuffer(rel, COLUMNAR_METAPAGE_BLOCKNO);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	page = BufferGetPage(buffer);
+	meta = PgColumnarMetapagePointer(page);
+
+	START_CRIT_SECTION();
+	meta->rewriteFullXid = U64FromFullTransactionId(fxid);
+	MarkBufferDirty(buffer);
+	if (RelationNeedsWAL(rel))
+	{
+		XLogRecPtr	recptr = log_newpage_buffer(buffer, true);
+
+		PageSetLSN(page, recptr);
+	}
+	END_CRIT_SECTION();
+
+	UnlockReleaseBuffer(buffer);
+}
+
+/*
+ * PgColumnarGiveBackRowNumbers
+ *		Hand back the unused tail of a reservation that ended early (#2180).
+ *		reservationEnd is one past the reservation's last row number, and
+ *		usedEnd one past the last row number the writer handed out. If no other
+ *		reservation has been made since, the metapage's next row number moves
+ *		back from reservationEnd to usedEnd, rounded up to the next block of
+ *		COLUMNAR_VALID_ITEMPOINTER_OFFSETS row numbers.
+ *
+ *		The numbers given back were never handed out as item pointers, so no
+ *		index can hold one, and the metapage write need not be undone if the
+ *		writer's transaction aborts. The next reservation starts in a block that
+ *		held no row. That is defence in depth, not what keeps a new row out of
+ *		an all-visible block today: VACUUM sets a block's bit only when every
+ *		row number in it belongs to a run of all-visible row groups
+ *		(columnar_visibilitymap.c), so a block with a free row number is never
+ *		all-visible, and a reservation starts at a free row number. The rounding
+ *		keeps that true if VACUUM ever marks a partly filled block, since the
+ *		online rewrites do not clear the blocks their new rows land in.
+ *
+ *		"No one reserved since" is reservedRowNumber == reservationEnd. Another
+ *		writer can bring it back to exactly reservationEnd only by giving back a
+ *		reservation that handed out nothing, so the test cannot be fooled into
+ *		giving back numbers someone holds (ABA).
+ */
+void
+PgColumnarGiveBackRowNumbers(Relation rel, uint64 reservationEnd, uint64 usedEnd)
+{
+	Buffer		buffer;
+	Page		page;
+	PgColumnarMetapage *meta;
+	uint64		block = COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
+	uint64		newEnd = ((usedEnd + block - 1) / block) * block;
+
+	if (newEnd >= reservationEnd)
+		return;
+
+	buffer = ReadBuffer(rel, COLUMNAR_METAPAGE_BLOCKNO);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	page = BufferGetPage(buffer);
+	meta = PgColumnarMetapagePointer(page);
+
+	if (meta->reservedRowNumber != reservationEnd)
+	{
+		UnlockReleaseBuffer(buffer);
+		return;
+	}
+
+	meta->reservedRowNumber = newEnd;
+
+	START_CRIT_SECTION();
+	MarkBufferDirty(buffer);
+	if (RelationNeedsWAL(rel))
+	{
+		XLogRecPtr	recptr = log_newpage_buffer(buffer, true);
+
+		PageSetLSN(page, recptr);
+	}
+	END_CRIT_SECTION();
+
+	UnlockReleaseBuffer(buffer);
 }
 
 /*
@@ -748,4 +1006,85 @@ PgColumnarItemPointerToRowNumber(ItemPointer tid)
 
 	return (uint64) blockno * COLUMNAR_VALID_ITEMPOINTER_OFFSETS +
 		(offset - FirstOffsetNumber);
+}
+
+/*
+ * pgcolumnar.reserve_row_numbers_test(rel regclass, next bigint) -> bigint
+ *		TEST HOOK (#2180), superuser only. Move the table's next row number
+ *		forward to "next", under the metapage lock and with the WAL a
+ *		reservation writes, and return it. The #2073 tests use it to start a
+ *		few rows from the end of the row-number space: since #2180 a short
+ *		transaction gives back its unused row numbers, so wasting them no longer
+ *		reaches the end. Never backward, since a number below the mark may
+ *		already be an item pointer; never past COLUMNAR_ROW_NUMBER_LIMIT.
+ */
+PG_FUNCTION_INFO_V1(pgcolumnar_reserve_row_numbers_test);
+Datum
+pgcolumnar_reserve_row_numbers_test(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	int64		next = PG_GETARG_INT64(1);
+	Relation	rel;
+	Buffer		buffer;
+	Page		page;
+	PgColumnarMetapage *meta;
+	uint64		current;
+	XLogRecPtr	recptr = InvalidXLogRecPtr;
+
+	if (!superuser())
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("pgcolumnar.reserve_row_numbers_test is a test hook and requires superuser")));
+	if (!PgColumnarIsColumnarRelation(relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("relation \"%s\" is not a columnar table",
+						get_rel_name(relid))));
+	if (next < 1 || (uint64) next > COLUMNAR_ROW_NUMBER_LIMIT)
+		ereport(ERROR,
+				(errcode(ERRCODE_NUMERIC_VALUE_OUT_OF_RANGE),
+				 errmsg("next row number " INT64_FORMAT " is out of range", next),
+				 errdetail("It must be between 1 and " UINT64_FORMAT ".",
+						   COLUMNAR_ROW_NUMBER_LIMIT)));
+
+	rel = table_open(relid, ShareUpdateExclusiveLock);
+	buffer = ReadBuffer(rel, COLUMNAR_METAPAGE_BLOCKNO);
+	LockBuffer(buffer, BUFFER_LOCK_EXCLUSIVE);
+	page = BufferGetPage(buffer);
+	meta = PgColumnarMetapagePointer(page);
+	current = meta->reservedRowNumber;
+
+	if ((uint64) next < current)
+	{
+		UnlockReleaseBuffer(buffer);
+		table_close(rel, ShareUpdateExclusiveLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("next row number " INT64_FORMAT " is below the table's next row number " UINT64_FORMAT,
+						next, current),
+				 errdetail("The test hook moves the next row number forward only: a number below it may already be an item pointer.")));
+	}
+
+	meta->reservedRowNumber = (uint64) next;
+
+	START_CRIT_SECTION();
+	MarkBufferDirty(buffer);
+	if (RelationNeedsWAL(rel))
+	{
+		recptr = log_newpage_buffer(buffer, true);
+		PageSetLSN(page, recptr);
+	}
+	END_CRIT_SECTION();
+
+	UnlockReleaseBuffer(buffer);
+
+	/*
+	 * The calling transaction usually has no xid, so its commit flushes no WAL,
+	 * and a crash right after would lose the move (OffgridwithJD, review of
+	 * #2299). Flush it here, so a crash test can rely on it.
+	 */
+	if (recptr != InvalidXLogRecPtr)
+		XLogFlush(recptr);
+	table_close(rel, ShareUpdateExclusiveLock);
+	PG_RETURN_INT64(next);
 }

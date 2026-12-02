@@ -196,6 +196,7 @@ rewrites the relation:
 | `pgcolumnar.cluster` | `AccessExclusiveLock` | no |
 | `pgcolumnar.compact` | `ShareUpdateExclusiveLock` | yes |
 | `pgcolumnar.compact_rewrite` | `ShareUpdateExclusiveLock` | yes |
+| `pgcolumnar.merge_small_groups` | `ShareUpdateExclusiveLock` | yes |
 | `pgcolumnar.recluster` | `ShareUpdateExclusiveLock` | yes |
 | `pgcolumnar.truncate` | `ShareUpdateExclusiveLock`, plus a conditional `AccessExclusiveLock` | yes |
 | standard `VACUUM` and autovacuum | `ShareUpdateExclusiveLock` | yes |
@@ -260,6 +261,21 @@ writes continue during them:
 - `pgcolumnar.compact('events')` retires row groups that are fully deleted.
 - `pgcolumnar.compact_rewrite('events', 0.2)` rewrites row groups whose deleted
   fraction is at least the given threshold.
+- `pgcolumnar.merge_small_groups('events')` merges runs of small row groups into
+  full ones. Each statement that writes a few rows ends its own row group, so a
+  table filled by single-row INSERTs holds one row group per row. The function
+  merges adjacent groups that each hold fewer rows than `min_fill` (default 0.5)
+  times `stripe_row_limit`, and returns how many groups it retired. Each merged
+  run keeps its rows in order. It moves to the end of the table: its rows get
+  new row numbers after every other row. Inside a `REPEATABLE READ` or
+  `SERIALIZABLE` transaction it refuses in two cases. It raises SQLSTATE 40001
+  when a row it would move changed after the transaction's snapshot. It raises
+  55006 when the transaction has pending deferred triggers. It waits for
+  open writers of the table, up to `pgcolumnar.rewrite_lock_timeout`, and then
+  stops with SQLSTATE 55P03, having changed nothing. Writers wait for it as they
+  wait for `compact_rewrite`; see
+  [the maintenance daemon](#the-maintenance-daemon-pgcolumnarautovacuum). The
+  daemon does not run it.
 - `pgcolumnar.recluster('events', 'customer_id')` reorders live rows on a column
   without an exclusive lock.
 
@@ -295,6 +311,13 @@ supplies this:
   before it marks the group. So a delete that commits while `VACUUM` runs is never
   answered from the index. A delete in a group that `VACUUM` is marking waits
   for it. The wait lasts about as long as marking one block (#2268).
+- The fork's size follows the table's rows, not its highest row number (#2313).
+  `VACUUM` sets bits only below a bound of 64 times the blocks the rows fill.
+  The bound is never less than one 8 kB page of the fork. Rows past the bound
+  are read from the table, so they give heap fetches. `VACUUM` also truncates a fork that is
+  already longer than the bound, unless you run `VACUUM (TRUNCATE false)` or set
+  the `vacuum_truncate` storage parameter to `false`. It skips the truncation,
+  without waiting, while another session uses the table.
 
 Index-only scans are on by default (`pgcolumnar.enable_index_only_scan`). To make a
 covering query use an index-only scan, run `VACUUM` on the table after the last

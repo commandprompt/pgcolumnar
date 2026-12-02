@@ -7,7 +7,9 @@
  * parses the Thrift compact-protocol file metadata, decompresses Snappy (and
  * handles uncompressed) data pages, and decodes PLAIN and dictionary
  * (RLE_DICTIONARY / PLAIN_DICTIONARY) encodings from both DATA_PAGE (v1) and
- * DATA_PAGE_V2 pages -- the combination pyarrow writes by default. Rows are
+ * DATA_PAGE_V2 pages -- the combination pyarrow writes by default -- and the
+ * DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY and
+ * BYTE_STREAM_SPLIT encodings, which DuckDB writes for parquet_version 'v2'. Rows are
  * inserted into an existing target table (its tuple descriptor defines the
  * expected columns and types), mirroring pgcolumnar.import_arrow.
  *
@@ -82,6 +84,8 @@
 #include "utils/datetime.h"
 #include "pgtime.h"
 #include "utils/varlena.h"
+#include "utils/pg_locale.h"
+#include "catalog/pg_opfamily_d.h"
 #include "utils/tuplestore.h"
 #include "utils/typcache.h"
 #include "utils/uuid.h"
@@ -99,6 +103,7 @@
 PG_FUNCTION_INFO_V1(pgcolumnar_import_parquet);
 PG_FUNCTION_INFO_V1(pgcolumnar_parquet_schema);
 PG_FUNCTION_INFO_V1(pgcolumnar_read_parquet);
+PG_FUNCTION_INFO_V1(pgcolumnar_read_parquet_match);
 PG_FUNCTION_INFO_V1(pgcolumnar_parquet_fdw_handler);
 PG_FUNCTION_INFO_V1(pgcolumnar_parquet_fdw_validator);
 PG_FUNCTION_INFO_V1(pgcolumnar_path_glob_matches);
@@ -128,9 +133,15 @@ PG_FUNCTION_INFO_V1(pgcolumnar_path_glob_matches);
 
 /* Encodings (parquet.thrift Encoding) */
 #define PQE_PLAIN		0
+#define PQE_GROUP_VAR_INT 1		/* deprecated, never written: not decoded */
 #define PQE_PLAIN_DICTIONARY 2
 #define PQE_RLE			3
+#define PQE_BIT_PACKED	4		/* deprecated, levels only: not decoded for values */
+#define PQE_DELTA_BINARY_PACKED 5
+#define PQE_DELTA_LENGTH_BYTE_ARRAY 6
+#define PQE_DELTA_BYTE_ARRAY 7
 #define PQE_RLE_DICTIONARY 8
+#define PQE_BYTE_STREAM_SPLIT 9
 
 
 /* -------------------------------------------------------------------------
@@ -147,6 +158,8 @@ typedef struct PqSchemaCol
 	bool		adjusted_utc;	/* TIMESTAMP isAdjustedToUTC: an instant, not a wall time */
 	bool		is_unsigned;	/* UINT_* or INTEGER(isSigned=false): the INT32/INT64
 								 * bits are an unsigned value (#1814) */
+	bool		is_float16;		/* LogicalType FLOAT16 (#2122); the value is a
+								 * half only on a 2-byte FLBA, see pq_is_float16 */
 	int			type_length;	/* FIXED_LEN_BYTE_ARRAY length */
 	int			scale;			/* DECIMAL scale (0 if none) */
 	int			precision;		/* DECIMAL precision (0 if none) */
@@ -211,6 +224,28 @@ typedef struct PqChunk
 	 */
 	int64		rep_hist_len;
 	int64		def_hist_len;
+
+	/*
+	 * For skipping (#2120). min_new/max_new: the bound came from min_value or
+	 * max_value (fields 6 and 5), which follow the column order, not from the
+	 * deprecated min or max, which old writers compared as signed bytes.
+	 * min_inexact/max_inexact: is_min_value_exact or is_max_value_exact said
+	 * false, so the bound may be a truncated value and is not used.
+	 * null_count is the Statistics field 3, when present.
+	 */
+	bool		min_new;
+	bool		max_new;
+	bool		min_inexact;
+	bool		max_inexact;
+	bool		has_null_count;
+	int64		null_count;
+	/* ColumnMetaData 14/15 and ColumnChunk 4..7, or -1 when absent */
+	int64		bloom_offset;
+	int64		bloom_length;
+	int64		oi_offset;
+	int64		oi_length;
+	int64		ci_offset;
+	int64		ci_length;
 } PqChunk;
 
 typedef struct PqRowGroup
@@ -236,14 +271,50 @@ typedef struct PqFile
 	int64		num_rows;		/* the footer's own total of rows */
 	int			bad_children;	/* schema element whose num_children is negative
 								 * or wider than int, or -1 (#1921) */
+	/*
+	 * FileMetaData.column_orders (field 7): typed_order[leaf] is true when the
+	 * leaf's ColumnOrder is TYPE_ORDER, so its min_value/max_value follow the
+	 * type's own order (unsigned bytes for BYTE_ARRAY). NULL when the file has
+	 * no column_orders, or a list of the wrong length (#2120).
+	 */
+	bool	   *typed_order;
 } PqFile;
 
 /*
+ * A page selection for one leaf of one row group, from its OffsetIndex (#2120).
+ * keep[k] says whether data page k is decoded; a page not kept contributes a
+ * placeholder entry for each of its rows, and those rows are never returned.
+ * The walk checks every data page against the index (its offset, and the row it
+ * starts at), and sets mismatch at the first disagreement: the caller then
+ * decodes the whole row group again without any selection.
+ */
+typedef struct PqPageSel
+{
+	int			npages;
+	const int64 *offset;		/* [npages] page header offsets */
+	const int64 *first_row;		/* [npages] first row of each page */
+	int64		nrows;			/* rows in the row group */
+	bool	   *keep;			/* [npages] */
+	int			next;			/* data pages walked so far */
+	int64		skipped;		/* data pages not decoded */
+	bool		mismatch;		/* the walk disagreed with the index */
+} PqPageSel;
+
+/* the selection of a whole row group: one PqPageSel per leaf, and the rows kept */
+typedef struct PqRowSel
+{
+	PqPageSel **leafSel;		/* [ncols], NULL for a leaf decoded whole */
+	bool	   *rowKeep;		/* [num_rows] */
+	int64		pagesSkipped;	/* out: summed over the leaves, 0 on a fallback */
+	bool		fellBack;		/* out: a mismatch forced a whole decode */
+} PqRowSel;
+
+/*
  * Parse a Statistics struct into *ch. Prefers the current min_value (field 6) /
- * max_value (field 5) over the deprecated min (2) / max (1). Values are kept as
- * raw pointers into the metadata buffer. Other fields, including null_count, are
- * skipped: nothing reads them yet, and an all-NULL skip would additionally need
- * the operator's strictness checked.
+ * max_value (field 5) over the deprecated min (2) / max (1), and records which
+ * one each bound came from. Values are kept as raw pointers into the metadata
+ * buffer. null_count (3) and is_max_value_exact / is_min_value_exact (7, 8) are
+ * recorded for skipping (#2120); the other fields are skipped.
  */
 static void
 parse_statistics(TCReader *r, PqChunk *ch)
@@ -296,6 +367,7 @@ parse_statistics(TCReader *r, PqChunk *ch)
 						ch->stat_max = p;
 						ch->stat_max_len = n;
 						ch->has_max = true;
+						ch->max_new = true;
 					}
 					break;
 				}
@@ -309,9 +381,31 @@ parse_statistics(TCReader *r, PqChunk *ch)
 						ch->stat_min = p;
 						ch->stat_min_len = n;
 						ch->has_min = true;
+						ch->min_new = true;
 					}
 					break;
 				}
+			case 3:				/* null_count */
+				if (ft == TC_I64 || ft == TC_I32)
+				{
+					ch->null_count = PgColumnarThriftZigzag(r);
+					ch->has_null_count = (ch->null_count >= 0);
+				}
+				else
+					PgColumnarThriftSkip(r, ft);
+				break;
+			case 7:				/* is_max_value_exact */
+				if (ft == TC_BOOL_FALSE)
+					ch->max_inexact = true;
+				else
+					PgColumnarThriftSkip(r, ft);
+				break;
+			case 8:				/* is_min_value_exact */
+				if (ft == TC_BOOL_FALSE)
+					ch->min_inexact = true;
+				else
+					PgColumnarThriftSkip(r, ft);
+				break;
 			default:
 				PgColumnarThriftSkip(r, ft);
 				break;
@@ -378,6 +472,14 @@ parse_column_meta(TCReader *r, PqChunk *ch)
 	ch->stat_max_len = 0;
 	ch->rep_hist_len = -1;
 	ch->def_hist_len = -1;
+	ch->min_new = false;
+	ch->max_new = false;
+	ch->min_inexact = false;
+	ch->max_inexact = false;
+	ch->has_null_count = false;
+	ch->null_count = 0;
+	ch->bloom_offset = -1;
+	ch->bloom_length = -1;
 
 	for (;;)
 	{
@@ -410,6 +512,18 @@ parse_column_meta(TCReader *r, PqChunk *ch)
 				else
 					PgColumnarThriftSkip(r, ft);
 				break;
+			case 14:			/* bloom_filter_offset (#2120) */
+				if (ft == TC_I64 || ft == TC_I32)
+					ch->bloom_offset = PgColumnarThriftZigzag(r);
+				else
+					PgColumnarThriftSkip(r, ft);
+				break;
+			case 15:			/* bloom_filter_length (#2120) */
+				if (ft == TC_I32 || ft == TC_I64)
+					ch->bloom_length = PgColumnarThriftZigzag(r);
+				else
+					PgColumnarThriftSkip(r, ft);
+				break;
 			case 16:			/* size_statistics (#1855) */
 				if (ft == TC_STRUCT)
 					parse_size_statistics(r, ch);
@@ -423,11 +537,21 @@ parse_column_meta(TCReader *r, PqChunk *ch)
 	}
 }
 
-/* parse a ColumnChunk struct (field 3 is the ColumnMetaData) */
+/*
+ * parse a ColumnChunk struct (field 3 is the ColumnMetaData; 4 to 7 locate the
+ * offset index and the column index, #2120)
+ */
 static void
 parse_column_chunk(TCReader *r, PqChunk *ch)
 {
 	int			lastId = 0;
+
+	ch->bloom_offset = -1;
+	ch->bloom_length = -1;
+	ch->oi_offset = -1;
+	ch->oi_length = -1;
+	ch->ci_offset = -1;
+	ch->ci_length = -1;
 
 	for (;;)
 	{
@@ -439,6 +563,19 @@ parse_column_chunk(TCReader *r, PqChunk *ch)
 			break;
 		if (fid == 3 && ft == TC_STRUCT)
 			parse_column_meta(r, ch);
+		else if (fid >= 4 && fid <= 7 && (ft == TC_I64 || ft == TC_I32))
+		{
+			int64		v = PgColumnarThriftZigzag(r);
+
+			if (fid == 4)
+				ch->oi_offset = v;
+			else if (fid == 5)
+				ch->oi_length = v;
+			else if (fid == 6)
+				ch->ci_offset = v;
+			else
+				ch->ci_length = v;
+		}
 		else
 			PgColumnarThriftSkip(r, ft);
 	}
@@ -446,7 +583,8 @@ parse_column_chunk(TCReader *r, PqChunk *ch)
 
 /*
  * Parse a LogicalType union into *sc, recording the time unit for TIME and
- * TIMESTAMP, and INTEGER's isSigned. Every other member is skipped: the
+ * TIMESTAMP, INTEGER's isSigned, and FLOAT16 (#2122), which has no ConvertedType
+ * spelling. Every other member is skipped: the
  * ConvertedType path already covers what the reader uses of them. TimeUnit is
  * itself a union of empty structs, so the set field id is the whole answer.
  *
@@ -536,6 +674,12 @@ parse_logical_type(TCReader *r, PqSchemaCol *sc)
 					PgColumnarThriftSkip(r, ift);
 			}
 		}
+		else if (fid == PQ_LT_FLOAT16 && ft == TC_STRUCT)
+		{
+			/* Float16Type is an empty struct: being set is the whole answer */
+			sc->is_float16 = true;
+			PgColumnarThriftSkip(r, ft);
+		}
 		else
 			PgColumnarThriftSkip(r, ft);
 	}
@@ -555,6 +699,7 @@ parse_schema_element(TCReader *r, PqSchemaCol *sc)
 	/* the legacy TIMESTAMP_* converted types are defined as UTC-adjusted */
 	sc->adjusted_utc = true;
 	sc->is_unsigned = false;
+	sc->is_float16 = false;
 	sc->type_length = 0;
 	sc->scale = 0;
 	sc->precision = 0;
@@ -714,8 +859,11 @@ parse_file_metadata(const uint8 *buf, size_t len, PqFile *pf)
 	TCReader	r = {buf, len, 0, false};
 	int			lastId = 0;
 	int			e;
+	bool	   *orders = NULL;
+	int			nOrders = -1;
 
 	pf->ncols = 0;
+	pf->typed_order = NULL;
 	pf->nelems = 0;
 	pf->elems = NULL;
 	pf->leaves = NULL;
@@ -798,6 +946,42 @@ parse_file_metadata(const uint8 *buf, size_t len, PqFile *pf)
 			pf->num_rows = PgColumnarThriftZigzag(&r);
 			pf->has_num_rows = true;
 		}
+		else if (fid == 7 && ft == TC_LIST)		/* column_orders (#2120) */
+		{
+			int			etype;
+			uint32		n = PgColumnarThriftListHeader(&r, &etype);
+			uint32		i;
+
+			nOrders = 0;
+			orders = palloc0(sizeof(bool) * Max(Min(n, (uint32) (len + 1)), 1));
+			for (i = 0; i < n && !r.error; i++)
+			{
+				int			oLast = 0;
+
+				if (etype != TC_STRUCT)
+				{
+					PgColumnarThriftSkip(&r, etype);
+					continue;
+				}
+				/* a ColumnOrder union: field 1 is TYPE_ORDER */
+				for (;;)
+				{
+					int			oft,
+								ofid;
+
+					PgColumnarThriftField(&r, &oft, &ofid, &oLast);
+					if (oft == TC_STOP || r.error)
+						break;
+					if (ofid == 1 && oft == TC_STRUCT && i < (uint32) (len + 1))
+						orders[i] = true;
+					PgColumnarThriftSkip(&r, oft);
+				}
+				if (i < (uint32) (len + 1))
+					nOrders = (int) i + 1;
+			}
+			if (n > (uint32) (len + 1))
+				nOrders = -1;	/* more entries than bytes: not a list we use */
+		}
 		else
 			PgColumnarThriftSkip(&r, ft);
 	}
@@ -849,6 +1033,10 @@ parse_file_metadata(const uint8 *buf, size_t len, PqFile *pf)
 	}
 	if (pf->ncols <= 0)
 		return false;
+
+	/* one ColumnOrder per leaf, or none used at all */
+	if (orders != NULL && nOrders == pf->ncols)
+		pf->typed_order = orders;
 
 	return true;
 }
@@ -1024,16 +1212,66 @@ pq_check_row_groups(const PqFile *pf, const char *path)
 						   (long) pf->num_rows, (long) total)));
 }
 
+/*
+ * Unpack one bit-packed run of nvals values at bit_width bits from p into
+ * out[produced..count), and return the new produced. With check, also OR into
+ * *anyover whether any value exceeds max_value: branch-free, so the compare
+ * hides behind the per-bit loop. Always inlined with a constant check, so the
+ * unchecked copy is the loop as it was before #2332.
+ */
+static pg_attribute_always_inline int
+bp_unpack(const uint8 *p, int bit_width, uint64 nvals, int produced, int count,
+		  uint32 *out, bool check, uint32 max_value, uint32 *anyover)
+{
+	uint64		v;
+	uint32		flag = 0;
+
+	for (v = 0; v < nvals && produced < count; v++)
+	{
+		uint32		val = 0;
+		int			bit;
+
+		for (bit = 0; bit < bit_width; bit++)
+		{
+			size_t		abs = (size_t) v * (size_t) bit_width + (size_t) bit;
+
+			if (p[abs >> 3] & (1 << (abs & 7)))
+				val |= (1u << bit);
+		}
+		if (check)
+			flag |= (val > max_value);
+		out[produced++] = val;
+	}
+	if (check)
+		*anyover = flag;
+	return produced;
+}
+
 /* -------------------------------------------------------------------------
  * RLE / bit-packing hybrid decoder (Parquet). Decodes `count` values of
- * bit_width bits into out[]. Used for definition levels and dictionary indices.
+ * bit_width bits into out[]. Used for levels, dictionary indices and RLE
+ * booleans.
+ *
+ * max_value bounds every decoded value (#2332). A level's bit width is the one
+ * its maximum implies, so a width holds values above the maximum whenever the
+ * maximum is not 2^width - 1 (a maximum definition level of 2 is 2 bits wide, and
+ * 3 fits), and an RLE run stores its value in whole bytes, so any level up to
+ * 255 fits in a run of a 1-bit column. A value above max_value fails the decode,
+ * and *over is then set to that value (which is at least 1, so 0 means the
+ * stream was malformed some other way). The bound is tested once per run: an
+ * RLE run has one value, and a bit-packed run ORs a branch-free "above the
+ * bound" flag per value as it unpacks (bp_unpack), then looks for the value only
+ * when the flag is set. A width that cannot hold a value above the bound (a
+ * 1-bit level of maximum 1) unpacks with no flag at all.
  * ------------------------------------------------------------------------- */
 static bool
-rle_bitpack_decode(const uint8 *buf, size_t len, int bit_width,
-				   int count, uint32 *out)
+rle_bitpack_decode_bounded(const uint8 *buf, size_t len, int bit_width,
+						   int count, uint32 *out, uint32 max_value,
+						   uint32 *over)
 {
 	size_t		pos = 0;
 	int			produced = 0;
+	bool		bounded;
 
 	if (bit_width == 0)
 	{
@@ -1052,6 +1290,10 @@ rle_bitpack_decode(const uint8 *buf, size_t len, int bit_width,
 	 */
 	if (bit_width < 0 || bit_width > 32)
 		return false;
+
+	/* can a value of this width exceed the bound? (bit_width is 1..32 here) */
+	bounded = (bit_width < 32 ? ((uint64) 1 << bit_width) - 1 : (uint64) PG_UINT32_MAX)
+		> (uint64) max_value;
 
 	while (produced < count)
 	{
@@ -1083,26 +1325,30 @@ rle_bitpack_decode(const uint8 *buf, size_t len, int bit_width,
 			 */
 			uint64		ngroups = header >> 1;
 			size_t		bytes;
-			uint64		v,
-						nvals;
+			uint64		nvals;
+			int			first = produced;
 
 			if (ngroups > (len - pos) / (uint64) bit_width)
 				return false;
 			bytes = (size_t) ngroups * (uint64) bit_width;	/* <= len - pos */
 			nvals = ngroups * 8;
-			for (v = 0; v < nvals && produced < count; v++)
+			if (!bounded)
+				produced = bp_unpack(buf + pos, bit_width, nvals, produced, count,
+									 out, false, 0, NULL);
+			else
 			{
-				uint32		val = 0;
-				int			bit;
+				uint32		anyover = 0;
+				int			k;
 
-				for (bit = 0; bit < bit_width; bit++)
-				{
-					size_t		abs = (size_t) v * (size_t) bit_width + (size_t) bit;
-
-					if (buf[pos + (abs >> 3)] & (1 << (abs & 7)))
-						val |= (1u << bit);
-				}
-				out[produced++] = val;
+				produced = bp_unpack(buf + pos, bit_width, nvals, produced, count,
+									 out, true, max_value, &anyover);
+				if (unlikely(anyover))
+					for (k = first; k < produced; k++)
+						if (out[k] > max_value)
+						{
+							*over = out[k];
+							return false;
+						}
 			}
 			pos += bytes;
 		}
@@ -1118,6 +1364,11 @@ rle_bitpack_decode(const uint8 *buf, size_t len, int bit_width,
 			for (i = 0; i < nbytes; i++)
 				val |= (uint32) buf[pos + i] << (8 * i);
 			pos += nbytes;
+			if (unlikely(val > max_value))
+			{
+				*over = val;
+				return false;
+			}
 			while (runlen > 0 && produced < count)
 			{
 				out[produced++] = val;
@@ -1126,6 +1377,48 @@ rle_bitpack_decode(const uint8 *buf, size_t len, int bit_width,
 		}
 	}
 	return true;
+}
+
+/* The unbounded decode: dictionary indices (bounded by the dictionary after) and
+ * RLE booleans. */
+static inline bool
+rle_bitpack_decode(const uint8 *buf, size_t len, int bit_width,
+				   int count, uint32 *out)
+{
+	uint32		over = 0;
+
+	return rle_bitpack_decode_bounded(buf, len, bit_width, count, out,
+									  PG_UINT32_MAX, &over);
+}
+
+/*
+ * pq_decode_levels
+ *		Decode `count` repetition or definition levels of a column whose maximum
+ *		level is max_level, at the width that maximum implies.
+ *
+ *		A level above the maximum is not a level the column can have (#2332). A
+ *		definition level above it fails the "== max_def" test that marks a value
+ *		present, so the entry read as NULL and the page's values were matched to
+ *		the wrong rows; a repetition level above it was taken for a continuation.
+ *		Either way the file read without error and gave wrong rows, where pyarrow
+ *		refuses it ("Malformed levels"). False, with *why naming the level, the
+ *		maximum and the page's version, for the caller's XX001.
+ */
+static bool
+pq_decode_levels(const uint8 *buf, size_t len, int max_level, int count,
+				 uint32 *out, bool is_rep, bool is_v2, const char **why)
+{
+	uint32		over = 0;
+
+	if (rle_bitpack_decode_bounded(buf, len, pq_bits_for(max_level), count, out,
+								   (uint32) max_level, &over))
+		return true;
+	if (over > 0)
+		*why = psprintf("A %s page holds %s level %u, above the column's maximum %s level of %d.",
+						is_v2 ? "DATA_PAGE_V2" : "DATA_PAGE",
+						is_rep ? "repetition" : "definition", over,
+						is_rep ? "repetition" : "definition", max_level);
+	return false;
 }
 
 
@@ -1143,10 +1436,15 @@ typedef struct PqColPlan
 	int			dec_scale;		/* DECIMAL scale, when the target is numeric */
 	bool		is_decimal;		/* the bytes are a DECIMAL unscaled integer */
 	bool		is_unsigned;	/* the INT32/INT64 bits are an unsigned value */
+	bool		is_float16;		/* the 2-byte FLBA is a half, read into real or
+								 * double precision (#2122) */
 	int			ts_shift;		/* PQ_TS_*: a cast between wall time and instant */
 	int32		typmod;			/* declared typmod of the target, or -1 */
 	bool		coerce;			/* apply coerce_fn to each returned value */
 	FmgrInfo	coerce_fn;		/* the type's length coercion function (#1790) */
+	bool		text_input;		/* BYTE_ARRAY text parsed by in_fn (#2114) */
+	FmgrInfo	in_fn;			/* the target type's input function */
+	Oid			in_ioparam;		/* and its typioparam */
 	const char *colname;		/* the leaf's Parquet name, for error messages */
 } PqColPlan;
 
@@ -1426,6 +1724,46 @@ pq_text_cell_ok(const PqColPlan *plan, const char *s, int len, bool strict)
 					GetDatabaseEncodingName(),
 					plan->colname != NULL ? plan->colname : "?", buf)));
 	return false;				/* not reached */
+}
+
+/*
+ * An IEEE 754 half precision value, as its 16 bits, converted to a float4. Every
+ * half is exactly representable in a float4 (11 significant bits against 24, and
+ * exponents -24..15 against -149..127), so this is a re-encoding of the same value
+ * and involves no float arithmetic, hence no rounding: the sign moves up, the
+ * exponent is rebiased from 15 to 127, and the 10 mantissa bits become the top of
+ * the 23. A subnormal half (exponent field 0) is a normal float4, so its mantissa
+ * is shifted up to an implicit leading 1, the exponent falling with each shift.
+ * The infinities and NaN keep their sign and payload (#2122).
+ */
+static float4
+pq_half_to_float4(uint16 h)
+{
+	uint32		sign = (uint32) (h & 0x8000) << 16;
+	uint32		exp = (h >> 10) & 0x1f;
+	uint32		mant = h & 0x3ff;
+	uint32		bits;
+	float4		f;
+
+	if (exp == 0x1f)
+		bits = sign | 0x7f800000 | (mant << 13);	/* infinity or NaN */
+	else if (exp != 0)
+		bits = sign | ((exp + 127 - 15) << 23) | (mant << 13);
+	else if (mant == 0)
+		bits = sign;			/* +0 or -0 */
+	else
+	{
+		/* subnormal: mant * 2^-24, normalized */
+		exp = 127 - 14;
+		while ((mant & 0x400) == 0)
+		{
+			mant <<= 1;
+			exp--;
+		}
+		bits = sign | (exp << 23) | ((mant & 0x3ff) << 13);
+	}
+	memcpy(&f, &bits, sizeof(f));
+	return f;
 }
 
 /*
@@ -1716,6 +2054,29 @@ plain_value_to_datum(const PqColPlan *plan, const uint8 **p, const uint8 *end,
 					*ok = false;
 					return (Datum) 0;
 				}
+				if (plan->text_input)
+				{
+					/*
+					 * numeric, json or jsonb held as text (#2114): the type's own
+					 * input function parses it, exactly as a cast from text would.
+					 * A statistic is never decoded this way (only fixed-width
+					 * leaves skip groups), and a non-strict caller must not raise.
+					 */
+					char	   *str;
+					Datum		d;
+
+					if (!strict)
+					{
+						*ok = false;
+						return (Datum) 0;
+					}
+					str = pnstrdup((const char *) cur, blen);
+					d = InputFunctionCall((FmgrInfo *) &plan->in_fn, str,
+										  plan->in_ioparam, -1);
+					pfree(str);
+					*p = cur + blen;
+					return d;
+				}
 				t = cstring_to_text_with_len((const char *) cur, blen);
 				*p = cur + blen;
 				return PointerGetDatum(t);
@@ -1728,6 +2089,16 @@ plain_value_to_datum(const PqColPlan *plan, const uint8 **p, const uint8 *end,
 				{
 					*ok = false;
 					return (Datum) 0;
+				}
+				if (plan->is_float16)
+				{
+					/* a little-endian half; the bind made flen 2 (#2122) */
+					float4		v = pq_half_to_float4((uint16) (cur[0] | (cur[1] << 8)));
+
+					*p = cur + 2;
+					if (plan->typid == FLOAT8OID)
+						return Float8GetDatum((float8) v);
+					return Float4GetDatum(v);
 				}
 				if (plan->is_decimal)
 				{
@@ -2057,6 +2428,469 @@ decode_plain_bools(const uint8 *buf, size_t buflen, int n, Datum *out)
 	for (i = 0; i < n; i++)
 		out[i] = BoolGetDatum((buf[i >> 3] >> (i & 7)) & 1);
 	return true;
+}
+
+/* -------------------------------------------------------------------------
+ * The DELTA and BYTE_STREAM_SPLIT value encodings (#2125).
+ *
+ * Each decoder re-encodes a page's present values as PLAIN, into a buffer the
+ * PLAIN path then reads with plain_value_to_datum. So every type conversion, range
+ * check and typmod rule stays in one place, and a new encoding adds only the
+ * byte layout. The cost is one copy of a page's values, which is freed with the
+ * page.
+ *
+ * Every count, length, width and offset below comes from the file. Each is
+ * bounded against the bytes actually present before it is used, in 64-bit
+ * arithmetic, so a malformed page is refused (the caller raises XX001 with the
+ * reason in *why) and never read past.
+ * ------------------------------------------------------------------------- */
+
+/* The largest DELTA_BINARY_PACKED block accepted: writers use 128 to 2048. */
+#define PQ_DELTA_MAX_BLOCK		((uint64) 1 << 31)
+
+static const char *
+pq_encoding_name(int enc)
+{
+	switch (enc)
+	{
+		case PQE_PLAIN:
+			return "PLAIN";
+		case PQE_GROUP_VAR_INT:
+			return "GROUP_VAR_INT";
+		case PQE_PLAIN_DICTIONARY:
+			return "PLAIN_DICTIONARY";
+		case PQE_RLE:
+			return "RLE";
+		case PQE_BIT_PACKED:
+			return "BIT_PACKED";
+		case PQE_DELTA_BINARY_PACKED:
+			return "DELTA_BINARY_PACKED";
+		case PQE_DELTA_LENGTH_BYTE_ARRAY:
+			return "DELTA_LENGTH_BYTE_ARRAY";
+		case PQE_DELTA_BYTE_ARRAY:
+			return "DELTA_BYTE_ARRAY";
+		case PQE_RLE_DICTIONARY:
+			return "RLE_DICTIONARY";
+		case PQE_BYTE_STREAM_SPLIT:
+			return "BYTE_STREAM_SPLIT";
+	}
+	return NULL;
+}
+
+static const char *
+pq_phys_name(int phys)
+{
+	switch (phys)
+	{
+		case PQ_BOOLEAN:
+			return "BOOLEAN";
+		case PQ_INT32:
+			return "INT32";
+		case PQ_INT64:
+			return "INT64";
+		case PQ_INT96:
+			return "INT96";
+		case PQ_FLOAT:
+			return "FLOAT";
+		case PQ_DOUBLE:
+			return "DOUBLE";
+		case PQ_BYTE_ARRAY:
+			return "BYTE_ARRAY";
+		case PQ_FIXED_LEN_BYTE_ARRAY:
+			return "FIXED_LEN_BYTE_ARRAY";
+	}
+	return "unknown";
+}
+
+/* An unsigned LEB128 varint of at most 64 bits at buf[*pos]; false past len or 64 bits. */
+static bool
+pq_uleb128(const uint8 *buf, size_t len, size_t *pos, uint64 *out)
+{
+	uint64		v = 0;
+	int			shift = 0;
+
+	while (*pos < len)
+	{
+		uint8		b = buf[(*pos)++];
+
+		/* the tenth byte may carry only bit 63 */
+		if (shift == 63 && (b & 0x7e) != 0)
+			return false;
+		v |= (uint64) (b & 0x7f) << shift;
+		if ((b & 0x80) == 0)
+		{
+			*out = v;
+			return true;
+		}
+		shift += 7;
+		if (shift > 63)
+			return false;
+	}
+	return false;
+}
+
+static inline uint64
+pq_unzigzag(uint64 v)
+{
+	return (v >> 1) ^ (~(v & 1) + 1);
+}
+
+/*
+ * bw bits (0..64), least significant first, starting bitoff bits into p. The
+ * caller has proven that every byte up to (bitoff + bw - 1) / 8 is in bounds.
+ */
+static inline uint64
+pq_unpack_bits(const uint8 *p, uint64 bitoff, int bw)
+{
+	const uint8 *b = p + (bitoff >> 3);
+	int			sh = (int) (bitoff & 7);
+	int			got = 0;
+	uint64		v = 0;
+
+	while (got < bw)
+	{
+		v |= ((uint64) (*b++ >> sh)) << got;
+		got += 8 - sh;
+		sh = 0;
+	}
+	if (bw < 64)
+		v &= (((uint64) 1) << bw) - 1;
+	return v;
+}
+
+/*
+ * DELTA_BINARY_PACKED: decode the whole stream at buf[0..len) into a palloc'd
+ * array of int64, `width` 32 or 64 bits wide (a 32-bit value is sign-extended).
+ * The header's value count must be at most maxcount. *consumed is the stream's
+ * length, which DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY need to find what
+ * follows it.
+ *
+ *   header:  <block size> <miniblocks per block> <total values> <first value, zigzag>
+ *   block:   <min delta, zigzag> <one bit-width byte per miniblock> <miniblocks>
+ *
+ * Each miniblock holds block/miniblocks values, bit-packed at its width and
+ * padded to a whole miniblock. A value is the previous one plus the min delta
+ * plus the packed number, in two's complement at the type's width, so a delta
+ * that overflows the type wraps as the writer wrapped it. The last block stops
+ * after its last value: the bit-width bytes of its unused miniblocks are present,
+ * their miniblocks are not.
+ */
+static bool
+pq_delta_bp_decode(const uint8 *buf, size_t len, int width, int64 maxcount,
+				   int64 **valsOut, int64 *countOut, size_t *consumed,
+				   const char **why)
+{
+	size_t		pos = 0;
+	uint64		block,
+				nmini,
+				total,
+				first;
+	uint64		vpm;
+	uint64		remaining;
+	uint64		last;
+	int64	   *vals;
+	int64		n = 0;
+
+	if (!pq_uleb128(buf, len, &pos, &block) ||
+		!pq_uleb128(buf, len, &pos, &nmini) ||
+		!pq_uleb128(buf, len, &pos, &total) ||
+		!pq_uleb128(buf, len, &pos, &first))
+	{
+		*why = "The DELTA_BINARY_PACKED header ends before its four varints do.";
+		return false;
+	}
+	if (block == 0 || block % 128 != 0 || block > PQ_DELTA_MAX_BLOCK)
+	{
+		*why = "The DELTA_BINARY_PACKED block size is not a positive multiple of 128.";
+		return false;
+	}
+	if (nmini == 0 || nmini > block || block % nmini != 0 ||
+		(block / nmini) % 32 != 0)
+	{
+		*why = "The DELTA_BINARY_PACKED miniblock count does not divide the block into multiples of 32 values.";
+		return false;
+	}
+	vpm = block / nmini;
+	if (total > (uint64) maxcount)
+	{
+		*why = "The DELTA_BINARY_PACKED header declares more values than the page holds.";
+		return false;
+	}
+
+	vals = palloc(sizeof(int64) * Max(total, 1));
+	last = pq_unzigzag(first);
+	if (total > 0)
+		vals[n++] = (width == 32) ? (int64) (int32) (uint32) last : (int64) last;
+	remaining = total > 0 ? total - 1 : 0;
+
+	while (remaining > 0)
+	{
+		uint64		mindelta;
+		const uint8 *widths;
+		uint64		m;
+
+		if (!pq_uleb128(buf, len, &pos, &mindelta))
+		{
+			*why = "A DELTA_BINARY_PACKED block ends before its minimum delta.";
+			return false;
+		}
+		mindelta = pq_unzigzag(mindelta);
+		if (nmini > len - pos)
+		{
+			*why = "A DELTA_BINARY_PACKED block's miniblock bit widths run past the page.";
+			return false;
+		}
+		widths = buf + pos;
+		pos += nmini;
+
+		for (m = 0; m < nmini && remaining > 0; m++)
+		{
+			int			bw = widths[m];
+			uint64		bytes;
+			uint64		take;
+			uint64		j;
+
+			if (bw > width)
+			{
+				*why = "A DELTA_BINARY_PACKED miniblock is wider than its type.";
+				return false;
+			}
+			bytes = vpm * (uint64) bw / 8;	/* vpm is a multiple of 32: exact */
+			if (bytes > len - pos)
+			{
+				*why = "A DELTA_BINARY_PACKED miniblock runs past the page.";
+				return false;
+			}
+			take = Min(vpm, remaining);
+			for (j = 0; j < take; j++)
+			{
+				last = last + mindelta + pq_unpack_bits(buf + pos, j * (uint64) bw, bw);
+				vals[n++] = (width == 32) ? (int64) (int32) (uint32) last : (int64) last;
+			}
+			pos += bytes;
+			remaining -= take;
+		}
+		CHECK_FOR_INTERRUPTS();
+	}
+
+	*valsOut = vals;
+	*countOut = n;
+	*consumed = pos;
+	return true;
+}
+
+/*
+ * Re-encode `nnn` present values of a page in `enc` as PLAIN into out. npage is
+ * the page's entry count, NULLs included, which bounds every count the encoded
+ * stream declares. False, with *why set, when the values are malformed or the
+ * encoding does not apply to the column's physical type.
+ */
+static bool
+pq_values_to_plain(int enc, const PqColPlan *plan, const uint8 *buf, size_t len,
+				   int nnn, int npage, StringInfo out, const char **why)
+{
+	int			phys = plan->expect_phys;
+	int64		i;
+
+	if (enc == PQE_DELTA_BINARY_PACKED)
+	{
+		int64	   *v;
+		int64		n;
+		size_t		used;
+
+		if (phys != PQ_INT32 && phys != PQ_INT64)
+		{
+			*why = "DELTA_BINARY_PACKED applies only to INT32 and INT64 columns.";
+			return false;
+		}
+		if (!pq_delta_bp_decode(buf, len, phys == PQ_INT32 ? 32 : 64, npage,
+								&v, &n, &used, why))
+			return false;
+		if (n < nnn)
+		{
+			*why = "The DELTA_BINARY_PACKED stream holds fewer values than the page has present.";
+			return false;
+		}
+		for (i = 0; i < nnn; i++)
+		{
+			if (phys == PQ_INT32)
+			{
+				int32		x = (int32) v[i];
+
+				appendBinaryStringInfo(out, (const char *) &x, 4);
+			}
+			else
+				appendBinaryStringInfo(out, (const char *) &v[i], 8);
+		}
+		return true;
+	}
+
+	if (enc == PQE_DELTA_LENGTH_BYTE_ARRAY)
+	{
+		int64	   *lens;
+		int64		n;
+		size_t		used;
+		size_t		dpos;
+
+		if (phys != PQ_BYTE_ARRAY)
+		{
+			*why = "DELTA_LENGTH_BYTE_ARRAY applies only to BYTE_ARRAY columns.";
+			return false;
+		}
+		if (!pq_delta_bp_decode(buf, len, 32, npage, &lens, &n, &used, why))
+			return false;
+		if (n < nnn)
+		{
+			*why = "The DELTA_LENGTH_BYTE_ARRAY lengths are fewer than the page's present values.";
+			return false;
+		}
+		dpos = used;
+		for (i = 0; i < nnn; i++)
+		{
+			uint32		l;
+
+			if (lens[i] < 0 || (uint64) lens[i] > len - dpos)
+			{
+				*why = "A DELTA_LENGTH_BYTE_ARRAY length runs past the page.";
+				return false;
+			}
+			l = (uint32) lens[i];
+			appendBinaryStringInfo(out, (const char *) &l, 4);
+			appendBinaryStringInfo(out, (const char *) buf + dpos, l);
+			dpos += l;
+		}
+		return true;
+	}
+
+	if (enc == PQE_DELTA_BYTE_ARRAY)
+	{
+		int64	   *pre;
+		int64	   *suf;
+		int64		npre,
+					nsuf;
+		size_t		used1,
+					used2;
+		size_t		dpos;
+		int			prevoff = 0;	/* the previous value's bytes in out */
+		int			prevlen = 0;
+
+		if (phys != PQ_BYTE_ARRAY && phys != PQ_FIXED_LEN_BYTE_ARRAY)
+		{
+			*why = "DELTA_BYTE_ARRAY applies only to BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY columns.";
+			return false;
+		}
+		if (!pq_delta_bp_decode(buf, len, 32, npage, &pre, &npre, &used1, why))
+			return false;
+		if (!pq_delta_bp_decode(buf + used1, len - used1, 32, npage,
+								&suf, &nsuf, &used2, why))
+			return false;
+		if (npre < nnn || nsuf < nnn)
+		{
+			*why = "The DELTA_BYTE_ARRAY prefix or suffix lengths are fewer than the page's present values.";
+			return false;
+		}
+		dpos = used1 + used2;
+		for (i = 0; i < nnn; i++)
+		{
+			int64		vlen;
+
+			if (pre[i] < 0 || pre[i] > prevlen)
+			{
+				*why = "A DELTA_BYTE_ARRAY prefix is longer than the value before it.";
+				return false;
+			}
+			if (suf[i] < 0 || (uint64) suf[i] > len - dpos)
+			{
+				*why = "A DELTA_BYTE_ARRAY suffix runs past the page.";
+				return false;
+			}
+			vlen = pre[i] + suf[i];
+			if (phys == PQ_FIXED_LEN_BYTE_ARRAY && vlen != plan->type_length)
+			{
+				*why = "A DELTA_BYTE_ARRAY value is not the column's FIXED_LEN_BYTE_ARRAY width.";
+				return false;
+			}
+			if (vlen > (int64) (MaxAllocSize / 2))
+			{
+				*why = "A DELTA_BYTE_ARRAY value is too long.";
+				return false;
+			}
+
+			/*
+			 * Enlarge first: the prefix is copied out of this same buffer, which
+			 * enlargeStringInfo may move. It raises its own error past
+			 * MaxAllocSize, so a page whose prefixes multiply its size is refused
+			 * rather than allowed to grow without bound.
+			 */
+			enlargeStringInfo(out, (int) vlen + 4);
+			if (phys == PQ_BYTE_ARRAY)
+			{
+				uint32		l = (uint32) vlen;
+
+				memcpy(out->data + out->len, &l, 4);
+				out->len += 4;
+			}
+			memcpy(out->data + out->len, out->data + prevoff, pre[i]);
+			memcpy(out->data + out->len + pre[i], buf + dpos, suf[i]);
+			prevoff = out->len;
+			prevlen = (int) vlen;
+			out->len += (int) vlen;
+			out->data[out->len] = '\0';
+			dpos += suf[i];
+		}
+		return true;
+	}
+
+	if (enc == PQE_BYTE_STREAM_SPLIT)
+	{
+		size_t		k;
+		size_t		stride;
+		size_t		j;
+
+		/*
+		 * K streams of `stride` bytes each: byte j of value i is at
+		 * buf[j * stride + i]. stride is the number of values ENCODED, which is
+		 * the page's present values; it comes from the length, so the length
+		 * must divide into K whole streams.
+		 */
+		switch (phys)
+		{
+			case PQ_FLOAT:
+			case PQ_INT32:
+				k = 4;
+				break;
+			case PQ_DOUBLE:
+			case PQ_INT64:
+				k = 8;
+				break;
+			case PQ_FIXED_LEN_BYTE_ARRAY:
+				if (plan->type_length <= 0)
+				{
+					*why = "A BYTE_STREAM_SPLIT FIXED_LEN_BYTE_ARRAY column has no width.";
+					return false;
+				}
+				k = (size_t) plan->type_length;
+				break;
+			default:
+				*why = "BYTE_STREAM_SPLIT applies only to FLOAT, DOUBLE, INT32, INT64 and FIXED_LEN_BYTE_ARRAY columns.";
+				return false;
+		}
+		if (len % k != 0 || len / k < (size_t) nnn)
+		{
+			*why = "The BYTE_STREAM_SPLIT streams do not hold the page's present values.";
+			return false;
+		}
+		stride = len / k;
+		enlargeStringInfo(out, (int) (k * (size_t) nnn));
+		for (i = 0; i < nnn; i++)
+			for (j = 0; j < k; j++)
+				out->data[out->len++] = (char) buf[j * stride + (size_t) i];
+		out->data[out->len] = '\0';
+		return true;
+	}
+
+	*why = "The encoding is not one this reader decodes.";
+	return false;
 }
 
 /*
@@ -2483,12 +3317,18 @@ pq_read_page_header(PqSource *src, int64 off, PqPageHeader *h, size_t *hdrlenOut
  * packed in order). The caller pre-allocates the arrays to ch->num_values. A
  * flat scalar (max_rep 0, max_def <= 1) yields one entry per row; nested leaves
  * carry rep/def levels the assembler groups into arrays/composites.
+ *
+ * False means the chunk is malformed; *why then names the reason when one is
+ * known, for the caller's XX001. A value encoding the reader does not decode is
+ * not corruption, and raises 0A000 here with the encoding's name (#2125); ci and
+ * rg are the column and row group for that message.
  */
 static bool
 decode_leaf_entries(PqSource *src, PqChunk *ch,
 					PqColPlan *plan, int max_def, int max_rep,
 					uint32 *defs, uint32 *reps, Datum *vals,
-					int64 *nEntriesOut, int64 *nPresentOut)
+					int64 *nEntriesOut, int64 *nPresentOut,
+					PqPageSel *sel, int ci, int rg, const char **why)
 {
 	int64		pos = ch->dict_page_offset ? ch->dict_page_offset
 		: ch->data_page_offset;
@@ -2617,6 +3457,51 @@ decode_leaf_entries(PqSource *src, PqChunk *ch,
 			continue;
 		}
 
+		/*
+		 * A page selection (#2120): every data page must be where the offset
+		 * index says, and must start at the row it says. A page not kept is
+		 * stepped over without reading its body, once its row count, from its
+		 * own header, matches the index; its rows get placeholder entries (a
+		 * NULL, or for a REQUIRED column a value never returned), so every
+		 * leaf's entries stay aligned by row. Any disagreement stops the walk,
+		 * and the caller decodes the row group again whole.
+		 */
+		if (sel != NULL && h.type != PQ_PAGE_DICTIONARY)
+		{
+			int			k = sel->next++;
+
+			if (k >= sel->npages || pos != sel->offset[k] ||
+				nEntries != sel->first_row[k])
+			{
+				sel->mismatch = true;
+				return false;
+			}
+			if (!sel->keep[k])
+			{
+				int64		pageRows = (k + 1 < sel->npages ? sel->first_row[k + 1]
+										: sel->nrows) - sel->first_row[k];
+				int64		e;
+
+				if ((int64) h.num_values != pageRows ||
+					nEntries + pageRows > ch->num_values)
+				{
+					sel->mismatch = true;
+					return false;
+				}
+				for (e = 0; e < pageRows; e++)
+				{
+					defs[nEntries] = 0;
+					reps[nEntries] = 0;
+					nEntries++;
+					if (max_def == 0)
+						vals[nPresent++] = (Datum) 0;
+				}
+				sel->skipped++;
+				pos += hdrlen + h.compressed_size;
+				continue;
+			}
+		}
+
 		pagebuf = (uint8 *) palloc(Max(h.compressed_size, 1));
 		pq_source_read(src, pos + (int64) hdrlen, pagebuf,
 					   (size_t) h.compressed_size);
@@ -2670,6 +3555,15 @@ decode_leaf_entries(PqSource *src, PqChunk *ch,
 			int			nnn;
 			Datum	   *pv;
 
+			/*
+			 * The page's entries must fit in what the chunk declared. Checked
+			 * again below, after decoding; checked here too so that npage, which
+			 * bounds every count an encoded value stream declares, is already
+			 * bounded by ch->num_values when the decoders size anything by it.
+			 */
+			if (npage < 0 || nEntries + (int64) npage > ch->num_values)
+				return false;
+
 			if (h.is_v2)
 			{
 				const uint8 *levels = praw;
@@ -2680,16 +3574,16 @@ decode_leaf_entries(PqSource *src, PqChunk *ch,
 				if (max_rep > 0)
 				{
 					preps = palloc(sizeof(uint32) * npage);
-					if (!rle_bitpack_decode(levels, h.rep_levels_len,
-											pq_bits_for(max_rep), npage, preps))
+					if (!pq_decode_levels(levels, h.rep_levels_len, max_rep,
+										  npage, preps, true, true, why))
 						return false;
 				}
 				if (max_def > 0)
 				{
 					pdefs = palloc(sizeof(uint32) * npage);
-					if (!rle_bitpack_decode(levels + h.rep_levels_len,
-											h.def_levels_len, pq_bits_for(max_def),
-											npage, pdefs))
+					if (!pq_decode_levels(levels + h.rep_levels_len,
+										  h.def_levels_len, max_def,
+										  npage, pdefs, false, true, why))
 						return false;
 				}
 				if (h.is_compressed)
@@ -2732,8 +3626,8 @@ decode_leaf_entries(PqSource *src, PqChunk *ch,
 					if (off + llen > pblen)
 						return false;
 					preps = palloc(sizeof(uint32) * npage);
-					if (!rle_bitpack_decode(pb + off, llen, pq_bits_for(max_rep),
-											npage, preps))
+					if (!pq_decode_levels(pb + off, llen, max_rep,
+										  npage, preps, true, false, why))
 						return false;
 					off += llen;
 				}
@@ -2748,8 +3642,8 @@ decode_leaf_entries(PqSource *src, PqChunk *ch,
 					if (off + llen > pblen)
 						return false;
 					pdefs = palloc(sizeof(uint32) * npage);
-					if (!rle_bitpack_decode(pb + off, llen, pq_bits_for(max_def),
-											npage, pdefs))
+					if (!pq_decode_levels(pb + off, llen, max_def,
+										  npage, pdefs, false, false, why))
 						return false;
 					off += llen;
 				}
@@ -2843,8 +3737,64 @@ decode_leaf_entries(PqSource *src, PqChunk *ch,
 				for (i = 0; i < nnn; i++)
 					pv[i] = BoolGetDatum(bits[i] != 0);
 			}
+			else if (h.encoding == PQE_DELTA_BINARY_PACKED ||
+					 h.encoding == PQE_DELTA_LENGTH_BYTE_ARRAY ||
+					 h.encoding == PQE_DELTA_BYTE_ARRAY ||
+					 h.encoding == PQE_BYTE_STREAM_SPLIT)
+			{
+				/*
+				 * Re-encoded as PLAIN and read by the PLAIN path (#2125). An
+				 * all-null page has no encoded values to decode, as for the
+				 * dictionary encodings above.
+				 */
+				if (nnn > 0)
+				{
+					StringInfoData pl;
+					const uint8 *p;
+					const uint8 *end;
+
+					initStringInfo(&pl);
+					if (!pq_values_to_plain(h.encoding, plan, valbuf, vallen,
+											nnn, npage, &pl, why))
+						return false;
+					p = (const uint8 *) pl.data;
+					end = p + pl.len;
+					for (i = 0; i < nnn; i++)
+					{
+						bool		ok;
+
+						pv[i] = plain_value_to_datum(plan, &p, end, true, &ok);
+						if (!ok)
+						{
+							*why = psprintf("A %s value does not decode as the column's type.",
+											pq_encoding_name(h.encoding));
+							return false;
+						}
+					}
+					pfree(pl.data);
+				}
+			}
+			else if (pq_encoding_name(h.encoding) == NULL ||
+					 h.encoding == PQE_BIT_PACKED ||
+					 h.encoding == PQE_GROUP_VAR_INT)
+			{
+				const char *en = pq_encoding_name(h.encoding);
+
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 en ? errmsg("Parquet encoding %s is not supported", en)
+						 : errmsg("Parquet encoding %d is not supported", h.encoding),
+						 errdetail("Column %d (\"%s\") in row group %d uses it for its values. The reader decodes PLAIN, PLAIN_DICTIONARY, RLE_DICTIONARY, RLE (booleans), DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY and BYTE_STREAM_SPLIT.",
+								   ci, plan->colname ? plan->colname : "?", rg)));
+			}
 			else
-				return false;	/* unsupported value encoding */
+			{
+				/* a known encoding on a type it does not apply to */
+				*why = psprintf("The page's values use %s, which does not apply to a %s column.",
+								pq_encoding_name(h.encoding),
+								pq_phys_name(plan->expect_phys));
+				return false;
+			}
 
 			/*
 			 * A page's value count must fit within what the chunk declared: the
@@ -2881,6 +3831,11 @@ decode_leaf_entries(PqSource *src, PqChunk *ch,
 	}
 	*nEntriesOut = nEntries;
 	*nPresentOut = nPresent;
+	if (sel != NULL && sel->next != sel->npages)
+	{
+		sel->mismatch = true;
+		return false;
+	}
 	return nEntries == ch->num_values;
 }
 
@@ -2930,6 +3885,19 @@ pq_leaf_sc(const PqFile *pf, int lf)
 }
 
 /*
+ * Does this leaf hold IEEE 754 half precision values (#2122)? The FLOAT16
+ * annotation is defined on a FIXED_LEN_BYTE_ARRAY of length 2 only. A file that
+ * puts it on anything else is treated as unannotated: it reads as bytea, and real
+ * is refused at the bind rather than decoded from the wrong number of bytes.
+ */
+static bool
+pq_is_float16(const PqSchemaCol *sc)
+{
+	return sc->is_float16 && sc->phys_type == PQ_FIXED_LEN_BYTE_ARRAY &&
+		sc->type_length == 2;
+}
+
+/*
  * Copy the schema-derived decode parameters for one leaf onto its plan. Called at
  * each bind site once plan->typid and expect_phys are set. is_decimal keys off the
  * already-set typid, so the decoder only treats bytes as a DECIMAL when the target
@@ -2945,6 +3913,23 @@ pq_plan_bind_schema(PqColPlan *plan, const PqSchemaCol *sc)
 						sc->converted_type == PQ_CT_DECIMAL);
 	plan->is_unsigned = (sc->is_unsigned &&
 						 (sc->phys_type == PQ_INT32 || sc->phys_type == PQ_INT64));
+	plan->is_float16 = (pq_is_float16(sc) &&
+						(plan->typid == FLOAT4OID || plan->typid == FLOAT8OID));
+	/*
+	 * numeric, json and jsonb bound to a text column (#2114) are parsed by the
+	 * type's input function. The typmod is applied afterwards, by the same
+	 * length coercion as every other value (pq_plan_set_typmod).
+	 */
+	plan->text_input = (plan->expect_phys == PQ_BYTE_ARRAY && !plan->is_decimal &&
+						(plan->typid == NUMERICOID || plan->typid == JSONOID ||
+						 plan->typid == JSONBOID));
+	if (plan->text_input)
+	{
+		Oid			infunc;
+
+		getTypeInputInfo(plan->typid, &infunc, &plan->in_ioparam);
+		fmgr_info(infunc, &plan->in_fn);
+	}
 	plan->ts_shift = PQ_TS_NONE;
 	plan->colname = sc->name != NULL ? pstrdup(sc->name) : NULL;
 	if (sc->is_timestamp && !sc->adjusted_utc && plan->typid == TIMESTAMPTZOID)
@@ -3047,8 +4032,9 @@ pq_ts_shift(int shift, Timestamp in, Timestamp *out)
  * specific source column. `time` is column-dependent: Parquet spells
  * TIME_MILLIS as INT32 and TIME_MICROS/TIME_NANOS as INT64, so the same
  * PostgreSQL type binds to either width depending on the unit the file declares.
- * So are uuid (an FLBA of width 16 only), bytea (a BYTE_ARRAY or any FLBA) and
- * a DECIMAL's numeric. An unsigned integer column also binds wider than its
+ * So are uuid (an FLBA of width 16 only), bytea (a BYTE_ARRAY or any FLBA),
+ * real and double precision (also a FLOAT16 FLBA of width 2) and a DECIMAL's
+ * numeric. An unsigned integer column also binds wider than its
  * physical type (#1814): bigint to a UINT_32 INT32, numeric to a UINT_64 INT64,
  * the types that hold every value. Everything else is a fixed mapping and falls
  * through to pq_want_phys().
@@ -3081,6 +4067,10 @@ pq_want_phys_for(Oid typid, const PqSchemaCol *sc)
 		 * as one, its flen bytes copied as they are (#1792) */
 		if (typid == BYTEAOID && sc->phys_type == PQ_FIXED_LEN_BYTE_ARRAY)
 			return PQ_FIXED_LEN_BYTE_ARRAY;
+		/* a FLOAT16 half reads into real, which holds every half exactly, or
+		 * into double precision (#2122) */
+		if ((typid == FLOAT4OID || typid == FLOAT8OID) && pq_is_float16(sc))
+			return PQ_FIXED_LEN_BYTE_ARRAY;
 		/* DECIMAL as fixed or variable big-endian two's-complement bytes, or as
 		 * an INT32/INT64 holding the unscaled integer (what writers use for small
 		 * precisions). precision and scale come straight from the footer, so they
@@ -3093,6 +4083,19 @@ pq_want_phys_for(Oid typid, const PqSchemaCol *sc)
 			 sc->phys_type == PQ_INT32 ||
 			 sc->phys_type == PQ_INT64))
 			return sc->phys_type;
+		/*
+		 * numeric, json and jsonb from a text column (#2114). export_parquet
+		 * writes an unconstrained numeric, a numeric(p,s) with p above 38, json
+		 * and jsonb as UTF8 strings, and other writers spell JSON as a string
+		 * with the JSON annotation. The values are parsed by the type's input
+		 * function (pq_plan_bind_schema), so NaN, the infinities and any scale
+		 * come back exactly, and a value that is not one raises the type's own
+		 * error. A DECIMAL that failed the rule above stays refused.
+		 */
+		if ((typid == NUMERICOID || typid == JSONOID || typid == JSONBOID) &&
+			sc->phys_type == PQ_BYTE_ARRAY &&
+			sc->converted_type != PQ_CT_DECIMAL)
+			return PQ_BYTE_ARRAY;
 	}
 	return pq_want_phys(typid);
 }
@@ -3224,6 +4227,12 @@ pq_leaf_to_pgtype(const PqSchemaCol *sc, Oid *typid, int32 *typmod)
 				*typmod = pq_decimal_typmod(sc);
 				return true;
 			}
+			if (pq_is_float16(sc))
+			{
+				/* a half: real holds every value exactly (#2122) */
+				*typid = FLOAT4OID;
+				return true;
+			}
 			if (ct < 0 && sc->type_length == 16)
 			{
 				/* the exporter writes uuid as an unannotated 16-byte FLBA */
@@ -3337,6 +4346,146 @@ pq_take_value(ImpLeaf *l, bool coerce)
 }
 
 /*
+ * How build_imp_targets matches declared columns to the file's columns (#2109).
+ *
+ * PQ_MATCH_NAME, the default for read_parquet and the foreign table, binds each
+ * declared column to the file column of the same name, compared byte for byte:
+ * PostgreSQL has already folded an unquoted name to lower case, so a quoted
+ * name keeps its case. PQ_MATCH_NAME_CI compares ASCII letters without case.
+ * PQ_MATCH_POSITION is the binding every reader used before #2109, and
+ * import_parquet still uses it: the declared columns are the file's leaf
+ * columns, in file order, all of them.
+ */
+typedef enum PqMatchBy
+{
+	PQ_MATCH_NAME,
+	PQ_MATCH_NAME_CI,
+	PQ_MATCH_POSITION
+} PqMatchBy;
+
+/*
+ * Parse a match_by value, case-insensitively. Returns false for any other
+ * word, so each caller refuses it with its own SQLSTATE.
+ */
+static bool
+pq_parse_match_by(const char *value, PqMatchBy *out)
+{
+	if (pg_strcasecmp(value, "name") == 0)
+		*out = PQ_MATCH_NAME;
+	else if (pg_strcasecmp(value, "name_ci") == 0)
+		*out = PQ_MATCH_NAME_CI;
+	else if (pg_strcasecmp(value, "position") == 0)
+		*out = PQ_MATCH_POSITION;
+	else
+		return false;
+	return true;
+}
+
+static bool
+pq_name_eq(const char *a, const char *b, PqMatchBy match)
+{
+	if (a == NULL || b == NULL)
+		return false;
+	return match == PQ_MATCH_NAME_CI ? pg_strcasecmp(a, b) == 0 : strcmp(a, b) == 0;
+}
+
+/*
+ * The names a declared column can bind by (#2109), one entry per schema
+ * element: its name for a top-level column, and for a nested element its dotted
+ * path from the top-level column ("s.name", "tags.list.element"), the name
+ * parquet_schema lists for a leaf it lists on its own row. Each element also
+ * records the range of leaves under it, which are consecutive because both the
+ * elements and the leaves are in pre-order.
+ */
+typedef struct PqNameIndex
+{
+	char	  **path;			/* [nelems] the name to match; NULL for the root */
+	int		   *first;			/* [nelems] first leaf under it, or -1 */
+	int		   *nleaves;		/* [nelems] leaves under it */
+} PqNameIndex;
+
+static void
+pq_build_name_index(PqFile *pf, PqNameIndex *ix)
+{
+	int			j;
+	int			i;
+
+	ix->path = palloc0(sizeof(char *) * Max(pf->nelems, 1));
+	ix->first = palloc(sizeof(int) * Max(pf->nelems, 1));
+	ix->nleaves = palloc0(sizeof(int) * Max(pf->nelems, 1));
+	for (j = 0; j < pf->nelems; j++)
+	{
+		int			p = pf->elems[j].parent;
+		const char *nm = pf->elems[j].name != NULL ? pf->elems[j].name : "";
+
+		ix->first[j] = -1;
+		if (j == 0)
+			continue;
+		/* a parent precedes its child in pre-order; anything else reads as top-level */
+		if (p > 0 && p < j && ix->path[p] != NULL)
+			ix->path[j] = psprintf("%s.%s", ix->path[p], nm);
+		else
+			ix->path[j] = pstrdup(nm);
+	}
+	for (i = 0; i < pf->ncols; i++)
+	{
+		int			x = (int) (pf->leaves[i].sc - pf->elems);
+
+		/* stop at the root, as pq_struct_of_leaves does (#2218) */
+		for (; x > 0; x = pf->elems[x].parent)
+		{
+			CHECK_FOR_INTERRUPTS();
+			if (ix->first[x] < 0)
+				ix->first[x] = i;
+			ix->nleaves[x]++;
+		}
+	}
+}
+
+/*
+ * Find the file column a declared name binds (#2109): a top-level column of
+ * that name, or a nested element (a struct, a list, a leaf) whose dotted path is
+ * that name. Sets *first and *nleaves to its leaf range and returns its index in
+ * elems. A name that matches nothing raises 42703, and one that matches two
+ * elements, by a duplicate name, by case under name_ci, or by a top-level name
+ * that spells a nested path, raises 42702: binding either would be a guess.
+ */
+static int
+pq_match_column(PqFile *pf, const PqNameIndex *ix, const char *name,
+				PqMatchBy match, const char *path, int *first, int *nleaves)
+{
+	int			nfound = 0;
+	int			found = -1;
+	int			j;
+
+	for (j = 1; j < pf->nelems; j++)
+	{
+		CHECK_FOR_INTERRUPTS();
+		if (ix->nleaves[j] > 0 && pq_name_eq(ix->path[j], name, match))
+		{
+			nfound++;
+			found = j;
+			*first = ix->first[j];
+			*nleaves = ix->nleaves[j];
+		}
+	}
+	if (nfound == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_UNDEFINED_COLUMN),
+				 errmsg("column \"%s\" is not in the Parquet file", name),
+				 errdetail("The mismatched file is \"%s\".", path),
+				 errhint("pgcolumnar.parquet_schema(path) lists the file's columns. "
+						 "match_by 'position' binds the declared columns by position.")));
+	if (nfound > 1)
+		ereport(ERROR,
+				(errcode(ERRCODE_AMBIGUOUS_COLUMN),
+				 errmsg("column \"%s\" matches %d columns of the Parquet file",
+						name, nfound),
+				 errdetail("The mismatched file is \"%s\".", path)));
+	return found;
+}
+
+/*
  * Build the target tree from the tuple descriptor and bind each leaf to a
  * Parquet leaf column (validating physical type and Dremel level bounds).
  * Returns the tops array; sets the leaves array and top count via out-params.
@@ -3351,11 +4500,20 @@ pq_take_value(ImpLeaf *l, bool coerce)
  * caller names the entry point the user called, for the message that refuses a
  * type: the bind is shared, and a message naming another function sends the
  * reader to the wrong place (#1871).
+ *
+ * match says how a declared column finds its file column (#2109). By position,
+ * the declared columns are every leaf column in file order. By name, each
+ * declared column binds the column pq_match_column finds for its name, so any
+ * subset in any order binds, and a leaf no declared column binds is never
+ * decoded (pq_read_rows decodes only the leaves a top reads). tops[] stays in
+ * declared order and each top's firstLeaf is the leaf's index in the file,
+ * which is all pq_read_rows and the foreign table's skip and projection code
+ * read.
  */
 static ImpTop *
 build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 				  ImpLeaf **pleaves, int *ntops, const bool *skipAtt,
-				  const char *caller)
+				  PqMatchBy match, const char *caller)
 {
 	int			natts = tupdesc->natts;
 	ImpTop	   *tops = palloc0(sizeof(ImpTop) * Max(natts, 1));
@@ -3363,6 +4521,17 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 	int			nt = 0;
 	int			lf = 0;
 	int			i;
+	bool		byName = (match != PQ_MATCH_POSITION);
+	PqNameIndex ix = {0};
+	int		   *boundBy = NULL;	/* by name: the attno binding each leaf, or -1 */
+
+	if (byName)
+	{
+		pq_build_name_index(pf, &ix);
+		boundBy = palloc(sizeof(int) * Max(pf->ncols, 1));
+		for (i = 0; i < pf->ncols; i++)
+			boundBy[i] = -1;
+	}
 
 #define IMP_FAIL(...) \
 	ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), errmsg(__VA_ARGS__), \
@@ -3374,6 +4543,9 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 		Oid			typid;
 		Oid			elemtype;
 		ImpTop	   *t;
+		int			lfEnd = pf->ncols;	/* by name: the end of the column's leaves */
+		int			celem = -1;
+		const char *cname = NULL;
 
 		if (att->attisdropped)
 			continue;
@@ -3388,6 +4560,36 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 		typid = att->atttypid;
 		t = &tops[nt];
 		t->attno = i;
+
+		/*
+		 * By name: find the column, then bind it from its first leaf exactly as
+		 * the positional walk would, inside its own leaf range [lf, lfEnd). A
+		 * leaf two declared columns would bind is refused, since pq_read_rows
+		 * consumes each leaf's values once.
+		 */
+		if (byName)
+		{
+			int			cfirst = 0;
+			int			cn = 0;
+			int			k;
+
+			celem = pq_match_column(pf, &ix, NameStr(att->attname), match,
+									path, &cfirst, &cn);
+			for (k = cfirst; k < cfirst + cn; k++)
+				if (boundBy[k] >= 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_DUPLICATE_COLUMN),
+							 errmsg("columns \"%s\" and \"%s\" both bind Parquet column \"%s\"",
+									NameStr(TupleDescAttr(tupdesc, boundBy[k])->attname),
+									NameStr(att->attname),
+									ix.path[pf->leaves[k].sc - pf->elems]),
+							 errdetail("The mismatched file is \"%s\".", path)));
+			for (k = cfirst; k < cfirst + cn; k++)
+				boundBy[k] = i;
+			lf = cfirst;
+			lfEnd = cfirst + cn;
+			cname = ix.path[celem];
+		}
 		t->firstLeaf = lf;
 
 		elemtype = get_element_type(typid);
@@ -3400,6 +4602,9 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 			if (want < 0)
 				IMP_FAIL("array column \"%s\" has element type %s, which %s does not support",
 						 NameStr(att->attname), format_type_be(elemtype), caller);
+			if (byName && lfEnd - lf != 1)
+				IMP_FAIL("array column \"%s\" binds Parquet column \"%s\", which holds %d leaf columns",
+						 NameStr(att->attname), cname, lfEnd - lf);
 			if (lf >= pf->ncols)
 				IMP_FAIL("Parquet file has fewer columns than the target table");
 			if (pf->leaves[lf].max_rep < 1)
@@ -3441,6 +4646,18 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 			TupleDesc	td = lookup_rowtype_tupdesc(typid, att->atttypmod);
 			int			a;
 
+			/*
+			 * By name, a composite binds a struct, a group and not a leaf, and
+			 * each field must carry the name of the struct field it reads,
+			 * below. Without that, a composite declared with two same-typed
+			 * fields in the other order read them swapped.
+			 */
+			if (byName && pf->elems[celem].num_children <= 0)
+			{
+				ReleaseTupleDesc(td);
+				IMP_FAIL("composite column \"%s\" binds Parquet column \"%s\", which is not a struct",
+						 NameStr(att->attname), cname);
+			}
 			t->kind = IMP_STRUCT;
 			t->structDesc = CreateTupleDescCopy(td);
 			t->fieldLeaf = palloc(sizeof(int) * td->natts);
@@ -3463,10 +4680,24 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 							 NameStr(att->attname), NameStr(fa->attname),
 							 format_type_be(fa->atttypid), caller);
 				}
+				if (byName && lf >= lfEnd)
+				{
+					ReleaseTupleDesc(td);
+					IMP_FAIL("composite column \"%s\" has more fields than Parquet struct \"%s\" has leaf columns",
+							 NameStr(att->attname), cname);
+				}
 				if (lf >= pf->ncols)
 				{
 					ReleaseTupleDesc(td);
 					IMP_FAIL("Parquet file has fewer columns than the target table");
+				}
+				if (byName && !pq_name_eq(NameStr(fa->attname),
+										  pf->leaves[lf].sc->name, match))
+				{
+					ReleaseTupleDesc(td);
+					IMP_FAIL("composite column \"%s\" field \"%s\" does not match Parquet field \"%s\"",
+							 NameStr(att->attname), NameStr(fa->attname),
+							 ix.path[pf->leaves[lf].sc - pf->elems]);
 				}
 				if (pf->leaves[lf].max_rep != 0)
 				{
@@ -3492,6 +4723,12 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 				lf++;
 			}
 			t->nleaves = lf - t->firstLeaf;
+			if (byName && lf != lfEnd)
+			{
+				ReleaseTupleDesc(td);
+				IMP_FAIL("composite column \"%s\" has %d fields, but Parquet struct \"%s\" has %d leaf columns",
+						 NameStr(att->attname), t->nleaves, cname, lfEnd - t->firstLeaf);
+			}
 
 			/*
 			 * The composite is NULL when the struct it stands for is NULL. That
@@ -3524,6 +4761,9 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 			if (want < 0)
 				IMP_FAIL("column \"%s\" has type %s, which %s does not support",
 						 NameStr(att->attname), format_type_be(typid), caller);
+			if (byName && lfEnd - lf != 1)
+				IMP_FAIL("column \"%s\" binds Parquet column \"%s\", a group of %d leaf columns",
+						 NameStr(att->attname), cname, lfEnd - lf);
 			if (lf >= pf->ncols)
 				IMP_FAIL("Parquet file has fewer columns than the target table");
 			if (pf->leaves[lf].max_rep != 0)
@@ -3546,7 +4786,7 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 		nt++;
 	}
 
-	if (lf != pf->ncols)
+	if (!byName && lf != pf->ncols)
 		IMP_FAIL("Parquet file has %d leaf columns, target table expands to %d",
 				 pf->ncols, lf);
 #undef IMP_FAIL
@@ -3648,7 +4888,7 @@ build_imp_targets_by_field_id(TupleDesc tupdesc, PqFile *pf, const char *path,
 				 errmsg("the Parquet file carries no field ids; it cannot be read by field id"),
 				 nm_count > 0
 				 ? errhint("Its column names are not in the table's schema.name-mapping.default mapping.")
-				 : errhint("Provide a schema.name-mapping.default mapping, or read it positionally: SELECT * FROM pgcolumnar.read_parquet(path) AS t(...).")));
+				 : errhint("Provide a schema.name-mapping.default mapping, or read it by column name: SELECT * FROM pgcolumnar.read_parquet(path) AS t(...).")));
 
 	for (i = 0; i < natts; i++)
 		if (!TupleDescAttr(tupdesc, i)->attisdropped)
@@ -5462,7 +6702,7 @@ pq_read_rows(PqFile *pf, PqSource *src,
 			 const bool *skipGroup, const bool *needTop,
 			 const Datum *constVals, const bool *constHas,
 			 const bool *constNull, int rgFrom, int rgTo,
-			 const uint64 *skipPos, int nSkipPos)
+			 const uint64 *skipPos, int nSkipPos, PqRowSel *rsel)
 {
 	int			natts = slot->tts_tupleDescriptor->natts;
 	MemoryContext groupCtx;
@@ -5470,6 +6710,7 @@ pq_read_rows(PqFile *pf, PqSource *src,
 	bool	   *needLeaf;
 	int64		total = 0;
 	int64		grpBase = 0;	/* file ordinal of row 0 of row group rgFrom */
+	const bool *rowKeep;		/* rows kept by a page selection, or NULL */
 	int			skipIdx = 0;	/* moving cursor into the sorted skipPos array */
 	int			i;
 	int			rg;
@@ -5483,6 +6724,12 @@ pq_read_rows(PqFile *pf, PqSource *src,
 	 * groups with a skip set would need grpBase seeded to the ordinal of rgFrom.
 	 */
 	Assert(skipPos == NULL || rgFrom == 0);
+
+	/*
+	 * A row selection (#2120) describes one row group, and is only built for a
+	 * group whose decoded columns are all flat scalars.
+	 */
+	Assert(rsel == NULL || (rgTo == rgFrom + 1 && skipPos == NULL));
 
 	/*
 	 * Projection pushdown: needTop[t] says whether target column t is referenced
@@ -5530,6 +6777,8 @@ pq_read_rows(PqFile *pf, PqSource *src,
 		}
 
 		/* decode every leaf column of this row group into its entry stream */
+		rowKeep = (rsel != NULL) ? rsel->rowKeep : NULL;
+decode_group:
 		MemoryContextReset(groupCtx);
 		oldCtx = MemoryContextSwitchTo(groupCtx);
 		for (i = 0; i < pf->ncols; i++)
@@ -5537,6 +6786,8 @@ pq_read_rows(PqFile *pf, PqSource *src,
 			ImpLeaf    *l = &leaves[i];
 			PqChunk    *ch = &g->chunks[i];
 			int64		cap = Max(ch->num_values, 1);
+			PqPageSel  *ps = (rowKeep != NULL) ? rsel->leafSel[i] : NULL;
+			const char *why = NULL;
 
 			if (!needLeaf[i])
 				continue;		/* projected out: never decode this chunk */
@@ -5546,24 +6797,87 @@ pq_read_rows(PqFile *pf, PqSource *src,
 			l->vals = palloc(sizeof(Datum) * cap);
 			l->ei = 0;
 			l->vi = 0;
+			if (ps != NULL)
+			{
+				ps->next = 0;
+				ps->skipped = 0;
+				ps->mismatch = false;
+			}
 			if (!decode_leaf_entries(src, ch, &l->plan,
 									 l->max_def, l->max_rep,
 									 l->defs, l->reps, l->vals,
-									 &l->nEntries, &l->nPresent))
+									 &l->nEntries, &l->nPresent, ps,
+									 i, rg, &why))
 			{
+				const char *att = "?";
+				int			tp;
+
+				/* the target column this leaf feeds, to name it (#2332) */
+				for (tp = 0; tp < ntops; tp++)
+					if (i >= tops[tp].firstLeaf &&
+						i < tops[tp].firstLeaf + tops[tp].nleaves)
+						att = NameStr(TupleDescAttr(slot->tts_tupleDescriptor,
+													tops[tp].attno)->attname);
 				MemoryContextSwitchTo(oldCtx);
+
+				/*
+				 * The offset index disagreed with the pages (#2120): forget the
+				 * selection and decode the whole group, as a file without a
+				 * page index is read.
+				 */
+				if (ps != NULL && ps->mismatch)
+				{
+					rowKeep = NULL;
+					rsel->fellBack = true;
+					goto decode_group;
+				}
 				ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
 								errmsg("could not decode Parquet column %d in row group %d",
-									   i, rg)));
+									   i, rg),
+								why ? errdetail("Column \"%s\" (Parquet leaf \"%s\"): %s",
+												att,
+												l->plan.colname ? l->plan.colname : "?",
+												why) : 0));
 			}
 		}
 		MemoryContextSwitchTo(oldCtx);
+		if (rowKeep != NULL)
+		{
+			rsel->pagesSkipped = 0;
+			for (i = 0; i < pf->ncols; i++)
+				if (needLeaf[i] && rsel->leafSel[i] != NULL)
+					rsel->pagesSkipped += rsel->leafSel[i]->skipped;
+		}
 
 		for (r = 0; r < n; r++)
 		{
 			MemoryContext rowOld;
 			uint64		ord = (uint64) (grpBase + r);
 			bool		deleted = false;
+
+			/*
+			 * A row the page index excluded (#2120): no predicate can hold for
+			 * it, so it is not assembled. Its entries (placeholders where its
+			 * page was not decoded) are consumed, which every decoded column
+			 * holds as one entry per row, since a selection is only built
+			 * when each of them is a flat scalar.
+			 */
+			if (rowKeep != NULL && !rowKeep[r])
+			{
+				for (t = 0; t < ntops; t++)
+				{
+					ImpLeaf    *l;
+
+					if (needTop != NULL && !needTop[t])
+						continue;
+					l = &leaves[tops[t].firstLeaf];
+					pq_require_entry(l);
+					if (l->defs[l->ei] == (uint32) l->max_def)
+						l->vi++;
+					l->ei++;
+				}
+				continue;
+			}
 
 			/*
 			 * Position deletes (#388 phase 4): the row is dropped if its file
@@ -5798,7 +7112,7 @@ pq_read_file_into(const char *path, TupleDesc tupdesc, TupleTableSlot *slot,
 				  const uint64 *skipPos, int nSkipPos,
 				  const bool *needTop,
 				  const PgColumnarObjStoreConfig *cfg,
-				  const char *caller)
+				  PqMatchBy match, const char *caller)
 {
 	PqSource	src;
 	PqFile		pf;
@@ -5815,10 +7129,10 @@ pq_read_file_into(const char *path, TupleDesc tupdesc, TupleTableSlot *slot,
 											 missing_as_null, &leaves, &ntops, caller);
 	else
 		tops = build_imp_targets(tupdesc, &pf, path, &leaves, &ntops, NULL,
-								 caller);
+								 match, caller);
 	n = pq_read_rows(&pf, &src, tops, ntops, leaves,
 					 slot, sink, sinkarg, NULL, needTop, NULL, NULL, NULL,
-					 0, pf.nrowgroups, skipPos, nSkipPos);
+					 0, pf.nrowgroups, skipPos, nSkipPos, NULL);
 	pq_source_close(&src);
 	return n;
 }
@@ -5840,7 +7154,8 @@ PgColumnarReadParquetByFieldId(const char *path, TupleDesc tupdesc,
 {
 	return pq_read_file_into(path, tupdesc, slot, pq_tuplestore_sink, tupstore,
 							 field_ids, nfield, NULL, NULL, 0, false,
-							 skipPos, nSkipPos, NULL, cfg, caller);
+							 skipPos, nSkipPos, NULL, cfg,
+							 PQ_MATCH_POSITION, caller);
 }
 
 /*
@@ -5866,7 +7181,8 @@ PgColumnarReadParquetByFieldIdNM(const char *path, TupleDesc tupdesc,
 {
 	return pq_read_file_into(path, tupdesc, slot, pq_tuplestore_sink, tupstore,
 							 field_ids, nfield, nm_names, nm_ids, nm_count,
-							 true, skipPos, nSkipPos, needTop, cfg, caller);
+							 true, skipPos, nSkipPos, needTop, cfg,
+							 PQ_MATCH_POSITION, caller);
 }
 
 /*
@@ -5887,7 +7203,8 @@ PgColumnarReadParquetByFieldIdNMStrict(const char *path, TupleDesc tupdesc,
 {
 	return pq_read_file_into(path, tupdesc, slot, pq_tuplestore_sink, tupstore,
 							 field_ids, nfield, nm_names, nm_ids, nm_count,
-							 false, NULL, 0, NULL, cfg, caller);
+							 false, NULL, 0, NULL, cfg,
+							 PQ_MATCH_POSITION, caller);
 }
 
 /*
@@ -5986,7 +7303,7 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 		total += pq_read_file_into((char *) lfirst(lc), tupdesc, slot,
 								   pq_insert_sink, &sinkarg, NULL, 0,
 								   NULL, NULL, 0, false, NULL, 0, NULL, NULL,
-								   "pgcolumnar.import_parquet");
+								   PQ_MATCH_POSITION, "pgcolumnar.import_parquet");
 		MemoryContextSwitchTo(old);
 		MemoryContextReset(fileCtx);
 	}
@@ -6010,6 +7327,9 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 	PG_RETURN_INT64(total);
 }
 
+static Datum pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match,
+								 bool fieldIdArg);
+
 /*
  * pgcolumnar.read_parquet(path text [, field_ids int[]]) returns setof record
  *
@@ -6018,16 +7338,46 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
  *
  *   SELECT * FROM pgcolumnar.read_parquet('/data/f.parquet') AS t(id int, name text);
  *
- * Without field_ids, the declared descriptor is bound against the file's leaf
- * columns by position (same type-compatibility rules and "declared column count
- * must equal the file's" contract as import). With field_ids, output column i is
- * bound to the file column whose Parquet field id equals field_ids[i] -- a
- * projection that reads only those columns, in the given order, regardless of the
- * file's own column order (#388 phase 3c). Superuser only (reads a server-side
- * file); materialize-mode SRF.
+ * Without field_ids, each declared column is bound to the file column of the
+ * same name (#2109): any subset, in any order, and only those columns are read.
+ * With field_ids, output column i is bound to the file column whose Parquet
+ * field id equals field_ids[i] -- a projection that reads only those columns, in
+ * the given order, regardless of the file's own column order (#388 phase 3c).
+ * Superuser only (reads a server-side file); materialize-mode SRF.
  */
 Datum
 pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
+{
+	/* the (path, field_ids) overload shares this entry */
+	return pq_read_parquet_srf(fcinfo, PQ_MATCH_NAME, PG_NARGS() >= 2);
+}
+
+/*
+ * pgcolumnar.read_parquet(path text, match_by text) returns setof record
+ *
+ * match_by is 'name' (the default above), 'name_ci' (ASCII letters compared
+ * without case) or 'position', the binding every reader used before #2109: the
+ * declared columns are all the file's leaf columns, in file order. A second
+ * argument written as an untyped literal resolves to this overload, not to the
+ * field_ids one, so '{1,2}' arrives here and is refused with a hint rather than
+ * read some other way.
+ */
+Datum
+pgcolumnar_read_parquet_match(PG_FUNCTION_ARGS)
+{
+	char	   *value = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	PqMatchBy	match;
+
+	if (!pq_parse_match_by(value, &match))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("invalid match_by value \"%s\"", value),
+				 errhint("match_by is 'name', 'name_ci' or 'position'. To read by field id, pass an integer array: read_parquet(path, ARRAY[...]).")));
+	return pq_read_parquet_srf(fcinfo, match, false);
+}
+
+static Datum
+pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match, bool fieldIdArg)
 {
 	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
@@ -6041,8 +7391,8 @@ pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
 	int		   *field_ids = NULL;
 	int			nfield = 0;
 
-	/* optional field_ids int[]: switches binding from positional to by-field-id */
-	if (PG_NARGS() >= 2 && !PG_ARGISNULL(1))
+	/* optional field_ids int[]: switches binding from by-name to by-field-id */
+	if (fieldIdArg && !PG_ARGISNULL(1))
 	{
 		ArrayType  *arr = PG_GETARG_ARRAYTYPE_P(1);
 		Datum	   *elems;
@@ -6107,7 +7457,7 @@ pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
 		(void) pq_read_file_into((char *) lfirst(lc), retdesc, slot,
 								 pq_tuplestore_sink, tupstore, field_ids, nfield,
 								 NULL, NULL, 0, false, NULL, 0, NULL, NULL,
-								 "pgcolumnar.read_parquet");
+								 match, "pgcolumnar.read_parquet");
 		MemoryContextSwitchTo(old);
 		MemoryContextReset(fileCtx);
 	}
@@ -6174,8 +7524,9 @@ pq_leaf_read_type(const PqLeafInfo *leaf)
  *     of the composite type to create.
  *
  * Return false for any other nesting: a map, a list of structs, a struct of a
- * struct, a struct holding a list. read_parquet binds leaves by position, so it
- * reads such a column as one declared column per leaf, and parquet_schema lists
+ * struct, a struct holding a list. read_parquet reads such a column as one
+ * declared column per leaf, bound by the leaf's dotted path (#2109) or by
+ * position, and parquet_schema lists
  * it that way (pq_schema_leaf_rows).
  */
 static bool
@@ -6429,6 +7780,8 @@ pgcolumnar_parquet_schema(PG_FUNCTION_ARGS)
  * The whole-file materialize is retained only for read_parquet, which is an
  * SFRM_Materialize SRF (see pq_read_file_into); this cursor is the FDW's.
  */
+typedef struct PqPred PqPred;	/* a compiled restriction clause (#2120) */
+
 typedef struct PqFdwScanState
 {
 	Tuplestorestate *tupstore;	/* holds one decoded row group at a time */
@@ -6440,6 +7793,7 @@ typedef struct PqFdwScanState
 	int			nfiles;
 	char	   *path;			/* the table's declared path option */
 	TupleDesc	tupdesc;
+	PqMatchBy	match;			/* the match_by option (#2109) */
 	PgColumnarObjStoreConfig oscfg;
 	ForeignScanState *node;		/* for projection/skip pushdown helpers */
 	MemoryContext fileCtx;		/* per-file decode buffers; reset per file */
@@ -6472,6 +7826,15 @@ typedef struct PqFdwScanState
 	int			colsRead;		/* decoded after projection pushdown */
 	int			filesRead;		/* files the path resolved to, after pruning */
 	int			filesPruned;	/* dropped by a partition predicate, never opened */
+
+	/* #2120: the open file's compiled predicates, and what they skipped */
+	PqPred	   *preds;
+	int			npreds;
+	MemoryContext selCtx;		/* a row group's page selection; reset per group */
+	int			groupsBloomSkipped; /* of groupsSkipped, by a bloom filter only */
+	int			bloomProbed;	/* bloom filters consulted */
+	int			pageIndexGroups;	/* row groups whose page index was consulted */
+	int64		pagesSkipped;	/* data pages not decoded, over every column */
 }			PqFdwScanState;
 
 /* a named option of a foreign table, or NULL if unset */
@@ -6502,6 +7865,25 @@ static char *
 pqfdw_get_path(Oid foreigntableid)
 {
 	return (char *) PgColumnarS3Alias(pqfdw_get_option(foreigntableid, "path"));
+}
+
+/*
+ * The match_by table option (#2109): 'name' when unset. The validator refused
+ * any other word when the option was set, so a failed parse here means the
+ * catalog was written around it, and it is refused the same way.
+ */
+static PqMatchBy
+pqfdw_match_by(Oid foreigntableid)
+{
+	char	   *raw = pqfdw_get_option(foreigntableid, "match_by");
+	PqMatchBy	match = PQ_MATCH_NAME;
+
+	if (raw != NULL && !pq_parse_match_by(raw, &match))
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+				 errmsg("invalid value for option \"match_by\": \"%s\"", raw),
+				 errhint("Valid values are \"name\", \"name_ci\" and \"position\".")));
+	return match;
 }
 
 /*
@@ -6955,6 +8337,1164 @@ pqfdw_top_for_attno(ImpTop *tops, int ntops, int attno0)
 	return NULL;
 }
 
+/* -------------------------------------------------------------------------
+ * Skipping by text statistics, bloom filters and the page index (#2120).
+ *
+ * Every rule below is one-sided: it may decline to skip a group or a page that
+ * holds no match (reading more), and must never skip one that holds a match.
+ * Anything it cannot prove, it does not skip.
+ * ------------------------------------------------------------------------- */
+
+static bool pqfdw_clause_excludes_group(ImpLeaf *leaf, PqChunk *ch, int strategy,
+										bool varLeft, Const *con, Oid opfamily,
+										Oid collid, bool typedOrder);
+
+/* the largest bloom filter, offset index or column index the reader loads */
+#define PQ_INDEX_MAX_BYTES	(16 * 1024 * 1024)
+
+/* Parquet's order for BYTE_ARRAY: unsigned bytes, then the shorter first */
+static int
+pq_bytes_cmp(const uint8 *a, uint32 alen, const uint8 *b, uint32 blen)
+{
+	int			c = memcmp(a, b, Min(alen, blen));
+
+	if (c != 0)
+		return c;
+	return (alen < blen) ? -1 : (alen > blen) ? 1 : 0;
+}
+
+/*
+ * May a text or bytea comparison under this operator family and collation be
+ * decided by comparing bytes? Parquet orders BYTE_ARRAY statistics as unsigned
+ * bytes, and the reader returns a text cell's bytes unchanged.
+ *
+ * - bytea compares as bytes in every family it has.
+ * - text_pattern_ops compares as bytes whatever the collation.
+ * - text_ops equality, under a deterministic collation, is byte equality.
+ *   Under a nondeterministic one ('a' = 'A' case-insensitively) it is not.
+ * - text_ops ordering is byte order only under the C collation (or POSIX). In
+ *   any other collation 'a' < 'B' while the bytes say 'B' < 'a', so byte bounds
+ *   would skip a group holding matches.
+ */
+static bool
+pq_bytes_decide(const ImpLeaf *leaf, int strategy, Oid opfamily, Oid collid)
+{
+	if (leaf->plan.typid == BYTEAOID)
+		return opfamily == BYTEA_BTREE_FAM_OID;
+	if (leaf->plan.typid != TEXTOID && leaf->plan.typid != VARCHAROID)
+		return false;
+	if (opfamily == TEXT_PATTERN_BTREE_FAM_OID)
+		return true;
+	if (opfamily != TEXT_BTREE_FAM_OID || !OidIsValid(collid))
+		return false;
+	if (strategy == BTEqualStrategyNumber)
+		return get_collation_isdeterministic(collid);
+	return COLUMNAR_COLLATION_IS_C(collid);
+}
+
+/* the constant's bytes, when it is of a type the column's bytes compare with */
+static bool
+pq_const_bytes(const ImpLeaf *leaf, Const *con, const uint8 **b, uint32 *blen)
+{
+	struct varlena *v;
+
+	if (con->constisnull)
+		return false;
+	if (leaf->plan.typid == BYTEAOID ? con->consttype != BYTEAOID
+		: (con->consttype != TEXTOID && con->consttype != VARCHAROID))
+		return false;
+	v = pg_detoast_datum_packed((struct varlena *) DatumGetPointer(con->constvalue));
+	*b = (const uint8 *) VARDATA_ANY(v);
+	*blen = (uint32) VARSIZE_ANY_EXHDR(v);
+	return true;
+}
+
+/*
+ * The byte-order skip for a BYTE_ARRAY column bound to text, varchar or bytea.
+ * A bound is used only when it came from min_value/max_value (the deprecated
+ * min/max were compared as signed bytes by old writers), the file declares the
+ * column's order as TYPE_ORDER, and the writer did not flag it inexact (a
+ * truncated max_value is below the values it was cut from). A typmod that can
+ * change a value (varchar(n)) or a decimal never skips.
+ */
+static bool
+pqfdw_bytes_excludes(ImpLeaf *leaf, PqChunk *ch, int strategy, bool varLeft,
+					 Const *con, Oid opfamily, Oid collid, bool typedOrder)
+{
+	bool		haveMin = ch->has_min && ch->min_new && !ch->min_inexact;
+	bool		haveMax = ch->has_max && ch->max_new && !ch->max_inexact;
+	const uint8 *c;
+	uint32		clen;
+
+	if (!typedOrder || leaf->plan.coerce || leaf->plan.is_decimal)
+		return false;
+	if (!haveMin && !haveMax)
+		return false;
+	if (!pq_bytes_decide(leaf, strategy, opfamily, collid))
+		return false;
+	if (!pq_const_bytes(leaf, con, &c, &clen))
+		return false;
+	if (haveMin && haveMax &&
+		pq_bytes_cmp(ch->stat_min, ch->stat_min_len,
+					 ch->stat_max, ch->stat_max_len) > 0)
+		return false;
+
+	if (!varLeft)
+	{
+		if (strategy == BTLessStrategyNumber)
+			strategy = BTGreaterStrategyNumber;
+		else if (strategy == BTLessEqualStrategyNumber)
+			strategy = BTGreaterEqualStrategyNumber;
+		else if (strategy == BTGreaterStrategyNumber)
+			strategy = BTLessStrategyNumber;
+		else if (strategy == BTGreaterEqualStrategyNumber)
+			strategy = BTLessEqualStrategyNumber;
+	}
+
+#define PQ_MINC() pq_bytes_cmp(ch->stat_min, ch->stat_min_len, c, clen)
+#define PQ_MAXC() pq_bytes_cmp(ch->stat_max, ch->stat_max_len, c, clen)
+	switch (strategy)
+	{
+		case BTLessStrategyNumber:
+			return haveMin && PQ_MINC() >= 0;
+		case BTLessEqualStrategyNumber:
+			return haveMin && PQ_MINC() > 0;
+		case BTEqualStrategyNumber:
+			return (haveMin && PQ_MINC() > 0) || (haveMax && PQ_MAXC() < 0);
+		case BTGreaterEqualStrategyNumber:
+			return haveMax && PQ_MAXC() < 0;
+		case BTGreaterStrategyNumber:
+			return haveMax && PQ_MAXC() <= 0;
+		default:
+			return false;
+	}
+#undef PQ_MINC
+#undef PQ_MAXC
+}
+
+/* ---- xxHash64, as the Parquet bloom filter specification requires (seed 0) */
+#define PQ_XXH_P1 UINT64CONST(11400714785074694791)
+#define PQ_XXH_P2 UINT64CONST(14029467366897019727)
+#define PQ_XXH_P3 UINT64CONST(1609587929392839161)
+#define PQ_XXH_P4 UINT64CONST(9650029242287828579)
+#define PQ_XXH_P5 UINT64CONST(2870177450012600261)
+
+static inline uint64
+pq_rotl64(uint64 x, int r)
+{
+	return (x << r) | (x >> (64 - r));
+}
+
+static inline uint64
+pq_le64(const uint8 *p)
+{
+	return (uint64) p[0] | ((uint64) p[1] << 8) | ((uint64) p[2] << 16) |
+		((uint64) p[3] << 24) | ((uint64) p[4] << 32) | ((uint64) p[5] << 40) |
+		((uint64) p[6] << 48) | ((uint64) p[7] << 56);
+}
+
+static inline uint32
+pq_le32(const uint8 *p)
+{
+	return (uint32) p[0] | ((uint32) p[1] << 8) | ((uint32) p[2] << 16) |
+		((uint32) p[3] << 24);
+}
+
+static inline uint64
+pq_xxh_round(uint64 acc, uint64 lane)
+{
+	acc += lane * PQ_XXH_P2;
+	acc = pq_rotl64(acc, 31);
+	return acc * PQ_XXH_P1;
+}
+
+static inline uint64
+pq_xxh_merge(uint64 acc, uint64 v)
+{
+	acc ^= pq_xxh_round(0, v);
+	return acc * PQ_XXH_P1 + PQ_XXH_P4;
+}
+
+static uint64
+pq_xxhash64(const uint8 *p, size_t len)
+{
+	const uint8 *end = p + len;
+	uint64		h;
+
+	if (len >= 32)
+	{
+		uint64		v1 = PQ_XXH_P1 + PQ_XXH_P2;
+		uint64		v2 = PQ_XXH_P2;
+		uint64		v3 = 0;
+		uint64		v4 = (uint64) 0 - PQ_XXH_P1;
+
+		do
+		{
+			v1 = pq_xxh_round(v1, pq_le64(p));
+			v2 = pq_xxh_round(v2, pq_le64(p + 8));
+			v3 = pq_xxh_round(v3, pq_le64(p + 16));
+			v4 = pq_xxh_round(v4, pq_le64(p + 24));
+			p += 32;
+		} while (p + 32 <= end);
+		h = pq_rotl64(v1, 1) + pq_rotl64(v2, 7) + pq_rotl64(v3, 12) +
+			pq_rotl64(v4, 18);
+		h = pq_xxh_merge(h, v1);
+		h = pq_xxh_merge(h, v2);
+		h = pq_xxh_merge(h, v3);
+		h = pq_xxh_merge(h, v4);
+	}
+	else
+		h = PQ_XXH_P5;
+	h += (uint64) len;
+	while (p + 8 <= end)
+	{
+		h ^= pq_xxh_round(0, pq_le64(p));
+		h = pq_rotl64(h, 27) * PQ_XXH_P1 + PQ_XXH_P4;
+		p += 8;
+	}
+	if (p + 4 <= end)
+	{
+		h ^= (uint64) pq_le32(p) * PQ_XXH_P1;
+		h = pq_rotl64(h, 23) * PQ_XXH_P2 + PQ_XXH_P3;
+		p += 4;
+	}
+	while (p < end)
+	{
+		h ^= (uint64) (*p) * PQ_XXH_P5;
+		h = pq_rotl64(h, 11) * PQ_XXH_P1;
+		p++;
+	}
+	h ^= h >> 33;
+	h *= PQ_XXH_P2;
+	h ^= h >> 29;
+	h *= PQ_XXH_P3;
+	h ^= h >> 32;
+	return h;
+}
+
+/* the split-block filter's eight salts (BloomFilter.md) */
+static const uint32 pq_sbbf_salt[8] = {
+	0x47b6137bU, 0x44974d91U, 0x8824ad5bU, 0xa2b7289dU,
+	0x705495c7U, 0x2df1424bU, 0x9efc4947U, 0x5c6bfb31U
+};
+
+/*
+ * Can the filter hold a value with this hash? The block is chosen by the high
+ * 32 bits, and each of its eight 32-bit words must have the bit the low 32 bits
+ * select with that word's salt. false means the value is certainly absent.
+ */
+static bool
+pq_sbbf_may_contain(const uint8 *bits, uint32 nbytes, uint64 hash)
+{
+	uint64		nblocks = nbytes / 32;
+	uint64		block = ((hash >> 32) * nblocks) >> 32;
+	uint32		key = (uint32) hash;
+	int			i;
+
+	for (i = 0; i < 8; i++)
+	{
+		uint32		word = pq_le32(bits + block * 32 + i * 4);
+		uint32		mask = (uint32) 1 << ((key * pq_sbbf_salt[i]) >> 27);
+
+		if ((word & mask) == 0)
+			return false;
+	}
+	return true;
+}
+
+/* where the footer starts: an index or filter must end at or before it */
+static int64
+pq_footer_start(const PqSource *src)
+{
+	return src->len - 8 - (int64) src->metalen;
+}
+
+/*
+ * Read [off, off+len) of the file into a new buffer, or NULL when the range is
+ * not inside the body (after the leading magic, before the footer) or is larger
+ * than PQ_INDEX_MAX_BYTES. Never an error: a reader that cannot use an index
+ * reads as if the file had none.
+ */
+static uint8 *
+pq_read_region(PqSource *src, int64 off, int64 len)
+{
+	uint8	   *buf;
+
+	if (off < 4 || len <= 0 || len > PQ_INDEX_MAX_BYTES ||
+		off > pq_footer_start(src) - len)
+		return NULL;
+	buf = (uint8 *) palloc(len);
+	pq_source_read(src, off, buf, (size_t) len);
+	return buf;
+}
+
+/* a union struct holding exactly its field 1, an empty struct (BLOCK, XXHASH,
+ * UNCOMPRESSED): anything else is an algorithm this reader does not know */
+static bool
+pq_union_is_first(TCReader *r)
+{
+	int			lastId = 0;
+	int			nfields = 0;
+	bool		ok = true;
+
+	for (;;)
+	{
+		int			ft,
+					fid;
+
+		PgColumnarThriftField(r, &ft, &fid, &lastId);
+		if (ft == TC_STOP || r->error)
+			break;
+		if (fid != 1 || ft != TC_STRUCT)
+			ok = false;
+		nfields++;
+		PgColumnarThriftSkip(r, ft);
+	}
+	return ok && nfields == 1 && !r->error;
+}
+
+/*
+ * Load one column chunk's bloom filter: its BloomFilterHeader, then numBytes of
+ * bitset. Returns false, and the caller probes nothing, when the filter is
+ * absent, out of the file's body, of an algorithm, hash or compression other
+ * than the specification's one, or not a whole number of 32-byte blocks.
+ */
+static bool
+pq_bloom_load(PqSource *src, const PqChunk *ch, const uint8 **bitsOut,
+			  uint32 *nbytesOut)
+{
+	int64		off = ch->bloom_offset;
+	int64		avail;
+	int64		winlen;
+	uint8	   *win;
+	TCReader	r;
+	int			lastId = 0;
+	int64		nbytes = -1;
+	bool		algo = false,
+				hash = false,
+				comp = false;
+
+	if (off < 4 || off >= pq_footer_start(src))
+		return false;
+	avail = pq_footer_start(src) - off;
+
+	/* with a declared length, the whole filter is one read; else the header first */
+	if (ch->bloom_length > 0)
+	{
+		if (ch->bloom_length > avail)
+			return false;
+		winlen = ch->bloom_length;
+	}
+	else
+		winlen = Min(avail, 256);
+	win = pq_read_region(src, off, winlen);
+	if (win == NULL)
+		return false;
+
+	r.buf = win;
+	r.len = (size_t) winlen;
+	r.pos = 0;
+	r.error = false;
+	for (;;)
+	{
+		int			ft,
+					fid;
+
+		PgColumnarThriftField(&r, &ft, &fid, &lastId);
+		if (ft == TC_STOP || r.error)
+			break;
+		if (fid == 1 && ft == TC_I32)
+			nbytes = PgColumnarThriftZigzag(&r);
+		else if (fid == 2 && ft == TC_STRUCT)
+			algo = pq_union_is_first(&r);
+		else if (fid == 3 && ft == TC_STRUCT)
+			hash = pq_union_is_first(&r);
+		else if (fid == 4 && ft == TC_STRUCT)
+			comp = pq_union_is_first(&r);
+		else
+			PgColumnarThriftSkip(&r, ft);
+	}
+	if (r.error || !algo || !hash || !comp)
+		return false;
+	if (nbytes < 32 || nbytes % 32 != 0 || nbytes > PQ_INDEX_MAX_BYTES ||
+		nbytes > avail - (int64) r.pos)
+		return false;
+
+	if (ch->bloom_length > 0)
+	{
+		if ((int64) r.pos + nbytes > winlen)
+			return false;
+		*bitsOut = win + r.pos;
+	}
+	else
+	{
+		uint8	   *bits = pq_read_region(src, off + (int64) r.pos, nbytes);
+
+		if (bits == NULL)
+			return false;
+		*bitsOut = bits;
+	}
+	*nbytesOut = (uint32) nbytes;
+	return true;
+}
+
+/*
+ * The xxHash64 of the PLAIN encoding of a constant, as the column's writer
+ * hashed its values, when the constant's equality with the column is exactly
+ * equality of those encodings. Returns false when the reader cannot say so, and
+ * the bloom filter is then not consulted.
+ *
+ * - text, varchar and bytea: the value's bytes (pq_bytes_decide settles the
+ *   collation).
+ * - int4 or int8 on INT32, int8 on INT64: the integer, when it fits the physical
+ *   type. Unsigned columns are left out.
+ * - date on DATE (INT32): days since 1970-01-01.
+ * - timestamp and timestamptz on a TIMESTAMP of the same kind, in MICROS or
+ *   MILLIS: units since 1970-01-01 00:00 (a constant that is not a whole number
+ *   of milliseconds is not hashed).
+ * Floats never: -0 and +0 are equal and hash differently, and NaN has many
+ * encodings.
+ */
+static bool
+pq_bloom_hash(const ImpLeaf *leaf, const PqSchemaCol *sc, Const *con,
+			  Oid opno, Oid opfamily, Oid collid, uint64 *hashOut)
+{
+	const PqColPlan *plan = &leaf->plan;
+	uint8		buf[8];
+	int64		v;
+
+	if (con->constisnull || plan->coerce || plan->is_decimal ||
+		plan->is_unsigned || plan->ts_shift != PQ_TS_NONE || sc->is_unsigned)
+		return false;
+
+	switch (plan->expect_phys)
+	{
+		case PQ_BYTE_ARRAY:
+			{
+				const uint8 *b;
+				uint32		blen;
+
+				if (!pq_bytes_decide(leaf, BTEqualStrategyNumber, opfamily, collid) ||
+					!pq_const_bytes(leaf, con, &b, &blen))
+					return false;
+				*hashOut = pq_xxhash64(b, blen);
+				return true;
+			}
+		case PQ_INT32:
+		case PQ_INT64:
+			break;
+		default:
+			return false;
+	}
+
+	if (plan->typid == INT4OID || plan->typid == INT8OID)
+	{
+		if (opfamily != INTEGER_BTREE_FAM_OID || sc->time_unit != PQ_TU_NONE ||
+			sc->converted_type == PQ_CT_DATE)
+			return false;
+		if (con->consttype == INT2OID)
+			v = DatumGetInt16(con->constvalue);
+		else if (con->consttype == INT4OID)
+			v = DatumGetInt32(con->constvalue);
+		else if (con->consttype == INT8OID)
+			v = DatumGetInt64(con->constvalue);
+		else
+			return false;
+	}
+	else if (plan->typid == DATEOID && plan->expect_phys == PQ_INT32 &&
+			 sc->converted_type == PQ_CT_DATE)
+	{
+		DateADT		d;
+
+		if (con->consttype != DATEOID ||
+			opno != lookup_type_cache(DATEOID, TYPECACHE_EQ_OPR)->eq_opr)
+			return false;
+		d = DatumGetDateADT(con->constvalue);
+		if (DATE_NOT_FINITE(d))
+			return false;
+		v = (int64) d + (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE);
+	}
+	else if ((plan->typid == TIMESTAMPOID || plan->typid == TIMESTAMPTZOID) &&
+			 plan->expect_phys == PQ_INT64 && sc->is_timestamp &&
+			 (sc->time_unit == PQ_TU_MICROS || sc->time_unit == PQ_TU_MILLIS))
+	{
+		Timestamp	ts;
+		int64		us;
+
+		if (con->consttype != plan->typid ||
+			opno != lookup_type_cache(plan->typid, TYPECACHE_EQ_OPR)->eq_opr)
+			return false;
+		ts = DatumGetTimestamp(con->constvalue);
+		if (TIMESTAMP_NOT_FINITE(ts) ||
+			pg_add_s64_overflow(ts, (int64) (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) *
+								USECS_PER_DAY, &us))
+			return false;
+		if (sc->time_unit == PQ_TU_MILLIS)
+		{
+			if (us % 1000 != 0)
+				return false;
+			us /= 1000;
+		}
+		v = us;
+	}
+	else
+		return false;
+
+	if (plan->expect_phys == PQ_INT32)
+	{
+		uint32		u;
+
+		if (v < PG_INT32_MIN || v > PG_INT32_MAX)
+			return false;
+		u = (uint32) (int32) v;
+		buf[0] = u & 0xff;
+		buf[1] = (u >> 8) & 0xff;
+		buf[2] = (u >> 16) & 0xff;
+		buf[3] = (u >> 24) & 0xff;
+		*hashOut = pq_xxhash64(buf, 4);
+	}
+	else
+	{
+		uint64		u = (uint64) v;
+		int			i;
+
+		for (i = 0; i < 8; i++)
+			buf[i] = (u >> (8 * i)) & 0xff;
+		*hashOut = pq_xxhash64(buf, 8);
+	}
+	return true;
+}
+
+/* one pushable restriction clause on one flat file column, compiled per file */
+typedef enum PqPredKind
+{
+	PQP_CMP,					/* col op const, op a btree comparison */
+	PQP_IN,						/* col = ANY (const array) */
+	PQP_ISNULL,
+	PQP_NOTNULL
+} PqPredKind;
+
+struct PqPred
+{
+	PqPredKind	kind;
+	int			leaf;			/* index into leaves[] and chunks[] */
+	int			strategy;		/* PQP_CMP and PQP_IN (always equality) */
+	bool		varLeft;
+	Oid			opno;
+	Oid			opfamily;
+	Oid			collid;
+	bool		strict;			/* the operator returns NULL for a NULL input */
+	Const	   *con;			/* PQP_CMP */
+	Const	   *vals;			/* PQP_IN: the array's non-NULL elements */
+	int			nvals;
+	uint64	   *hashes;			/* bloom hashes of con / vals, or NULL */
+};
+
+/* strip a binary-compatible relabel (varchar read through text's operators) */
+static Node *
+pq_strip_relabel(Node *n)
+{
+	while (n != NULL && IsA(n, RelabelType))
+		n = (Node *) ((RelabelType *) n)->arg;
+	return n;
+}
+
+/* the first btree comparison interpretation of opno: strategy and family */
+static int
+pq_btree_strategy(Oid opno, Oid *opfamily)
+{
+	List	   *interp = PgColumnarGetOpInterpretation(opno);
+	ListCell   *ic;
+
+	foreach(ic, interp)
+	{
+		PgColumnarOpInterpretation *o = (PgColumnarOpInterpretation *) lfirst(ic);
+		int			s = PgColumnarOpInterpStrategy(o);
+
+		if (s >= BTLessStrategyNumber && s <= BTGreaterStrategyNumber)
+		{
+			*opfamily = o->opfamily_id;
+			return s;
+		}
+	}
+	return 0;
+}
+
+/*
+ * The file leaf a qual's Var reads, when the Var is a top-level column bound
+ * to one flat scalar leaf. A relabel is looked through only on a BYTE_ARRAY
+ * leaf, whose bytes a varchar and a text read alike.
+ */
+static int
+pq_pred_leaf(Node *n, ImpTop *tops, int ntops, ImpLeaf *leaves)
+{
+	Node	   *bare = pq_strip_relabel(n);
+	Var		   *var;
+	ImpTop	   *top;
+
+	if (bare == NULL || !IsA(bare, Var))
+		return -1;
+	var = (Var *) bare;
+	if (var->varattno < 1)
+		return -1;
+	top = pqfdw_top_for_attno(tops, ntops, var->varattno - 1);
+	if (top == NULL || top->kind != IMP_SCALAR)
+		return -1;
+	if (leaves[top->firstLeaf].max_rep != 0)
+		return -1;
+	if (bare != n && leaves[top->firstLeaf].plan.expect_phys != PQ_BYTE_ARRAY)
+		return -1;
+	return top->firstLeaf;
+}
+
+/*
+ * Compile the scan's restriction clauses into the predicates every skip below
+ * reads: col op const, col = ANY (const array), col IS [NOT] NULL. Only Const
+ * operands are pushable, so the list holds for every rescan of this file.
+ */
+static PqPred *
+pqfdw_compile_preds(ForeignScanState *node, PqFile *pf, ImpTop *tops,
+					int ntops, ImpLeaf *leaves, int *npredsOut)
+{
+	ForeignScan *fs = (ForeignScan *) node->ss.ps.plan;
+	List	   *quals = fs->scan.plan.qual;
+	PqPred	   *preds = palloc0(sizeof(PqPred) * Max(list_length(quals), 1));
+	int			np = 0;
+	ListCell   *lc;
+
+	foreach(lc, quals)
+	{
+		Node	   *q = (Node *) lfirst(lc);
+		PqPred	   *pr = &preds[np];
+
+		memset(pr, 0, sizeof(*pr));
+		if (IsA(q, OpExpr) && list_length(((OpExpr *) q)->args) == 2)
+		{
+			OpExpr	   *op = (OpExpr *) q;
+			Node	   *larg = (Node *) linitial(op->args);
+			Node	   *rarg = (Node *) lsecond(op->args);
+
+			if (IsA(rarg, Const) && (pr->leaf = pq_pred_leaf(larg, tops, ntops, leaves)) >= 0)
+			{
+				pr->con = (Const *) rarg;
+				pr->varLeft = true;
+			}
+			else if (IsA(larg, Const) && (pr->leaf = pq_pred_leaf(rarg, tops, ntops, leaves)) >= 0)
+			{
+				pr->con = (Const *) larg;
+				pr->varLeft = false;
+			}
+			else
+				continue;
+			pr->kind = PQP_CMP;
+			pr->opno = op->opno;
+			pr->collid = op->inputcollid;
+			pr->strategy = pq_btree_strategy(op->opno, &pr->opfamily);
+			pr->strict = op_strict(op->opno);
+			if (pr->strategy == 0)
+				continue;
+			np++;
+		}
+		else if (IsA(q, ScalarArrayOpExpr))
+		{
+			ScalarArrayOpExpr *sa = (ScalarArrayOpExpr *) q;
+			Node	   *arr;
+			ArrayType  *at;
+			Oid			etype;
+			int16		elen;
+			bool		ebyval;
+			char		ealign;
+			Datum	   *elems;
+			bool	   *enulls;
+			int			ne;
+			int			k;
+
+			if (!sa->useOr || list_length(sa->args) != 2)
+				continue;
+			arr = (Node *) lsecond(sa->args);
+			if (!IsA(arr, Const) || ((Const *) arr)->constisnull)
+				continue;
+			if ((pr->leaf = pq_pred_leaf((Node *) linitial(sa->args), tops, ntops, leaves)) < 0)
+				continue;
+			pr->strategy = pq_btree_strategy(sa->opno, &pr->opfamily);
+			if (pr->strategy != BTEqualStrategyNumber)
+				continue;
+			at = DatumGetArrayTypeP(((Const *) arr)->constvalue);
+			etype = ARR_ELEMTYPE(at);
+			get_typlenbyvalalign(etype, &elen, &ebyval, &ealign);
+			deconstruct_array(at, etype, elen, ebyval, ealign, &elems, &enulls, &ne);
+			pr->vals = palloc0(sizeof(Const) * Max(ne, 1));
+			for (k = 0; k < ne; k++)
+			{
+				Const	   *c;
+
+				if (enulls[k])
+					continue;	/* col = NULL is never true */
+				c = &pr->vals[pr->nvals++];
+				c->xpr.type = T_Const;
+				c->consttype = etype;
+				c->consttypmod = -1;
+				c->constcollid = ((Const *) arr)->constcollid;
+				c->constlen = elen;
+				c->constvalue = elems[k];
+				c->constisnull = false;
+				c->constbyval = ebyval;
+				c->location = -1;
+			}
+			if (pr->nvals == 0)
+				continue;
+			pr->kind = PQP_IN;
+			pr->varLeft = true;
+			pr->opno = sa->opno;
+			pr->collid = sa->inputcollid;
+			pr->strict = op_strict(sa->opno);
+			np++;
+		}
+		else if (IsA(q, NullTest) && !((NullTest *) q)->argisrow)
+		{
+			NullTest   *nt = (NullTest *) q;
+
+			if ((pr->leaf = pq_pred_leaf((Node *) nt->arg, tops, ntops, leaves)) < 0)
+				continue;
+			pr->kind = (nt->nulltesttype == IS_NULL) ? PQP_ISNULL : PQP_NOTNULL;
+			np++;
+		}
+	}
+
+	/* the bloom hashes, once per file: equality and IN only */
+	for (int i = 0; i < np; i++)
+	{
+		PqPred	   *pr = &preds[i];
+		const PqSchemaCol *sc = pf->leaves[pr->leaf].sc;
+		bool		ok = true;
+
+		if (pr->kind == PQP_CMP && pr->strategy == BTEqualStrategyNumber)
+		{
+			pr->hashes = palloc(sizeof(uint64));
+			ok = pq_bloom_hash(&leaves[pr->leaf], sc, pr->con, pr->opno,
+							   pr->opfamily, pr->collid, &pr->hashes[0]);
+		}
+		else if (pr->kind == PQP_IN)
+		{
+			pr->hashes = palloc(sizeof(uint64) * pr->nvals);
+			for (int k = 0; k < pr->nvals && ok; k++)
+				ok = pq_bloom_hash(&leaves[pr->leaf], sc, &pr->vals[k], pr->opno,
+								   pr->opfamily, pr->collid, &pr->hashes[k]);
+		}
+		else
+			ok = false;
+		if (!ok)
+			pr->hashes = NULL;
+	}
+
+	*npredsOut = np;
+	return preds;
+}
+
+/*
+ * Does the min/max of a group or a page (in *ch) exclude every row the
+ * predicate could match? nullCount and nrows describe the same span when
+ * known (nullCount -1 when not). allNull says the span holds only NULLs.
+ */
+static bool
+pqfdw_pred_excludes(const PqPred *pr, ImpLeaf *leaf, PqChunk *ch, bool typedOrder,
+					int64 nullCount, bool allNull)
+{
+	switch (pr->kind)
+	{
+		case PQP_ISNULL:
+			/* a REQUIRED column holds no NULL; else the writer's count says */
+			return leaf->max_def == 0 || nullCount == 0;
+		case PQP_NOTNULL:
+			return allNull;
+		case PQP_CMP:
+			if (allNull && pr->strict)
+				return true;
+			return pqfdw_clause_excludes_group(leaf, ch, pr->strategy, pr->varLeft,
+											   pr->con, pr->opfamily, pr->collid,
+											   typedOrder);
+		case PQP_IN:
+			if (allNull && pr->strict)
+				return true;
+			for (int k = 0; k < pr->nvals; k++)
+				if (!pqfdw_clause_excludes_group(leaf, ch, BTEqualStrategyNumber, true,
+												 &pr->vals[k], pr->opfamily,
+												 pr->collid, typedOrder))
+					return false;
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Does the chunk's bloom filter prove every value an equality or IN predicate
+ * names absent? *probed is set when a filter was read and consulted.
+ */
+static bool
+pqfdw_bloom_excludes(PqSource *src, const PqPred *pr, const PqChunk *ch,
+					 bool *probed)
+{
+	const uint8 *bits;
+	uint32		nbytes;
+	int			n = (pr->kind == PQP_IN) ? pr->nvals : 1;
+
+	if (pr->hashes == NULL || ch->bloom_offset < 0)
+		return false;
+	if (!pq_bloom_load(src, ch, &bits, &nbytes))
+		return false;
+	*probed = true;
+	for (int k = 0; k < n; k++)
+		if (pq_sbbf_may_contain(bits, nbytes, pr->hashes[k]))
+			return false;
+	return true;
+}
+
+/* a parsed OffsetIndex for one chunk */
+typedef struct PqOffsetIndex
+{
+	int			npages;
+	int64	   *offset;
+	int64	   *size;
+	int64	   *first_row;
+} PqOffsetIndex;
+
+/* a parsed ColumnIndex for one chunk; min/max point into its buffer */
+typedef struct PqColumnIndex
+{
+	int			npages;
+	bool	   *null_page;
+	const uint8 **min;
+	uint32	   *minlen;
+	const uint8 **max;
+	uint32	   *maxlen;
+	int64	   *null_count;		/* NULL when the writer gave none */
+} PqColumnIndex;
+
+/* a list header whose count fits the bytes left: every element takes one */
+static int
+pq_list_count(TCReader *r, int *etype)
+{
+	uint32		n = PgColumnarThriftListHeader(r, etype);
+
+	if (r->error || n > r->len - r->pos)
+	{
+		r->error = true;
+		return -1;
+	}
+	return (int) n;
+}
+
+/*
+ * Load and check a chunk's OffsetIndex. The pages must start at row 0, in
+ * ascending rows below the group's row count and ascending offsets, each inside
+ * the chunk. Returns false for anything else: the leaf is then decoded whole.
+ * The page walk checks each page against this again (PqPageSel).
+ */
+static bool
+pq_offset_index_load(PqSource *src, const PqChunk *ch, int64 nrows, PqOffsetIndex *oi)
+{
+	uint8	   *buf;
+	TCReader	r;
+	int			lastId = 0;
+	int64		cstart;
+	int64		cend;
+
+	oi->npages = -1;
+	if (ch->oi_offset < 0 || ch->oi_length <= 0)
+		return false;
+	buf = pq_read_region(src, ch->oi_offset, ch->oi_length);
+	if (buf == NULL)
+		return false;
+	r.buf = buf;
+	r.len = (size_t) ch->oi_length;
+	r.pos = 0;
+	r.error = false;
+	for (;;)
+	{
+		int			ft,
+					fid;
+
+		PgColumnarThriftField(&r, &ft, &fid, &lastId);
+		if (ft == TC_STOP || r.error)
+			break;
+		if (fid == 1 && ft == TC_LIST && oi->npages < 0)
+		{
+			int			etype;
+			int			n = pq_list_count(&r, &etype);
+
+			if (n < 1 || etype != TC_STRUCT)
+				return false;
+			oi->npages = n;
+			oi->offset = palloc(sizeof(int64) * n);
+			oi->size = palloc(sizeof(int64) * n);
+			oi->first_row = palloc(sizeof(int64) * n);
+			for (int k = 0; k < n && !r.error; k++)
+			{
+				int			pLast = 0;
+				int			have = 0;
+
+				for (;;)
+				{
+					int			pft,
+								pfid;
+
+					PgColumnarThriftField(&r, &pft, &pfid, &pLast);
+					if (pft == TC_STOP || r.error)
+						break;
+					if (pfid >= 1 && pfid <= 3 && (pft == TC_I64 || pft == TC_I32))
+					{
+						int64		v = PgColumnarThriftZigzag(&r);
+
+						if (pfid == 1)
+							oi->offset[k] = v;
+						else if (pfid == 2)
+							oi->size[k] = v;
+						else
+							oi->first_row[k] = v;
+						have |= 1 << pfid;
+					}
+					else
+						PgColumnarThriftSkip(&r, pft);
+				}
+				if (have != 0x0e)
+					return false;
+			}
+		}
+		else
+			PgColumnarThriftSkip(&r, ft);
+	}
+	if (r.error || oi->npages < 1)
+		return false;
+
+	cstart = ch->dict_page_offset > 0 ? Min(ch->dict_page_offset, ch->data_page_offset)
+		: ch->data_page_offset;
+	if (pg_add_s64_overflow(cstart, ch->total_compressed_size, &cend))
+		return false;
+	for (int k = 0; k < oi->npages; k++)
+	{
+		if (oi->offset[k] < cstart || oi->size[k] <= 0 ||
+			oi->offset[k] > cend - oi->size[k])
+			return false;
+		if (oi->first_row[k] < 0 || oi->first_row[k] >= nrows)
+			return false;
+		if (k == 0 ? oi->first_row[k] != 0
+			: (oi->first_row[k] < oi->first_row[k - 1] ||
+			   oi->offset[k] < oi->offset[k - 1] + oi->size[k - 1]))
+			return false;
+	}
+	return true;
+}
+
+/* Load and check a chunk's ColumnIndex against its page count. */
+static bool
+pq_column_index_load(PqSource *src, const PqChunk *ch, int npages, PqColumnIndex *ci)
+{
+	uint8	   *buf;
+	TCReader	r;
+	int			lastId = 0;
+	int			nnull = -1,
+				nmin = -1,
+				nmax = -1,
+				ncnt = -1;
+
+	if (ch->ci_offset < 0 || ch->ci_length <= 0)
+		return false;
+	buf = pq_read_region(src, ch->ci_offset, ch->ci_length);
+	if (buf == NULL)
+		return false;
+	memset(ci, 0, sizeof(*ci));
+	ci->npages = npages;
+	r.buf = buf;
+	r.len = (size_t) ch->ci_length;
+	r.pos = 0;
+	r.error = false;
+	for (;;)
+	{
+		int			ft,
+					fid;
+		int			etype;
+		int			n;
+
+		PgColumnarThriftField(&r, &ft, &fid, &lastId);
+		if (ft == TC_STOP || r.error)
+			break;
+		if (ft != TC_LIST || fid < 1 || fid > 5 || fid == 4)
+		{
+			PgColumnarThriftSkip(&r, ft);
+			continue;
+		}
+		n = pq_list_count(&r, &etype);
+		if (n != npages)
+			return false;
+		if (fid == 1)
+		{
+			/* list<bool>: one byte each, 1 for true (compact protocol) */
+			if (etype != TC_BOOL_TRUE && etype != TC_BOOL_FALSE)
+				return false;
+			ci->null_page = palloc(sizeof(bool) * n);
+			for (int k = 0; k < n; k++)
+			{
+				if (r.pos >= r.len)
+					return false;
+				ci->null_page[k] = (r.buf[r.pos++] == 1);
+			}
+			nnull = n;
+		}
+		else if (fid == 2 || fid == 3)
+		{
+			const uint8 **v = palloc(sizeof(uint8 *) * n);
+			uint32	   *vl = palloc(sizeof(uint32) * n);
+
+			if (etype != TC_BINARY)
+				return false;
+			for (int k = 0; k < n && !r.error; k++)
+				v[k] = PgColumnarThriftBytes(&r, &vl[k]);
+			if (fid == 2)
+			{
+				ci->min = v;
+				ci->minlen = vl;
+				nmin = n;
+			}
+			else
+			{
+				ci->max = v;
+				ci->maxlen = vl;
+				nmax = n;
+			}
+		}
+		else
+		{
+			if (etype != TC_I64 && etype != TC_I32)
+				return false;
+			ci->null_count = palloc(sizeof(int64) * n);
+			for (int k = 0; k < n && !r.error; k++)
+				ci->null_count[k] = PgColumnarThriftZigzag(&r);
+			ncnt = n;
+		}
+	}
+	if (r.error || nnull != npages || nmin != npages || nmax != npages)
+		return false;
+	if (ncnt >= 0 && ncnt != npages)
+		return false;
+	return true;
+}
+
+/*
+ * Build the page selection for row group rg (#2120), or NULL to decode it whole.
+ *
+ * Each predicate on a decoded column whose chunk has both a column index and an
+ * offset index excludes the rows of every page whose bounds exclude it. A row
+ * survives only if no predicate excluded its page. Then each decoded column
+ * with an offset index decodes only the pages that hold a surviving row. Only
+ * row groups whose decoded columns are all flat scalars are selected, so one
+ * entry is one row in every column.
+ *
+ * *consulted is set when a page index was loaded for some predicate.
+ */
+static PqRowSel *
+pqfdw_page_select(PqSource *src, PqFile *pf, int rg, ImpTop *tops, int ntops,
+				  ImpLeaf *leaves, const bool *needTop, const PqPred *preds,
+				  int npreds, bool *consulted)
+{
+	PqRowGroup *g = &pf->rgs[rg];
+	int64		n = g->num_rows;
+	bool	   *needLeaf;
+	bool	   *rowKeep = NULL;
+	bool		dropped = false;
+	PqRowSel   *rsel;
+
+	if (npreds == 0 || n <= 0)
+		return NULL;
+	needLeaf = palloc0(sizeof(bool) * Max(pf->ncols, 1));
+	for (int t = 0; t < ntops; t++)
+	{
+		if (needTop != NULL && !needTop[t])
+			continue;
+		if (tops[t].kind != IMP_SCALAR || leaves[tops[t].firstLeaf].max_rep != 0)
+			return NULL;
+		needLeaf[tops[t].firstLeaf] = true;
+	}
+	for (int i = 0; i < pf->ncols; i++)
+		if (needLeaf[i] && g->chunks[i].num_values != n)
+			return NULL;
+
+	for (int p = 0; p < npreds; p++)
+	{
+		const PqPred *pr = &preds[p];
+		PqChunk    *ch = &g->chunks[pr->leaf];
+		PqOffsetIndex oi;
+		PqColumnIndex ci;
+		bool		typed = pf->typed_order != NULL && pf->typed_order[pr->leaf];
+
+		/* a predicate on a column not decoded cannot have its index checked */
+		if (!needLeaf[pr->leaf])
+			continue;
+		if (!pq_offset_index_load(src, ch, n, &oi) ||
+			!pq_column_index_load(src, ch, oi.npages, &ci))
+			continue;
+		*consulted = true;
+		for (int k = 0; k < oi.npages; k++)
+		{
+			PqChunk		pg;
+			int64		from = oi.first_row[k];
+			int64		to = (k + 1 < oi.npages) ? oi.first_row[k + 1] : n;
+			bool		allNull = ci.null_page[k];
+
+			memset(&pg, 0, sizeof(pg));
+			pg.has_min = pg.has_max = !allNull;
+			pg.min_new = pg.max_new = true;
+			pg.stat_min = ci.min[k];
+			pg.stat_min_len = ci.minlen[k];
+			pg.stat_max = ci.max[k];
+			pg.stat_max_len = ci.maxlen[k];
+			if (pg.stat_min == NULL || pg.stat_max == NULL)
+				pg.has_min = pg.has_max = false;
+			if (!pqfdw_pred_excludes(pr, &leaves[pr->leaf], &pg, typed,
+									 ci.null_count != NULL ? ci.null_count[k] : -1,
+									 allNull))
+				continue;
+			if (rowKeep == NULL)
+			{
+				rowKeep = palloc(sizeof(bool) * n);
+				memset(rowKeep, true, sizeof(bool) * n);
+			}
+			for (int64 r = from; r < to; r++)
+				rowKeep[r] = false;
+			if (to > from)
+				dropped = true;
+		}
+	}
+	if (!dropped)
+		return NULL;
+
+	rsel = palloc0(sizeof(PqRowSel));
+	rsel->rowKeep = rowKeep;
+	rsel->leafSel = palloc0(sizeof(PqPageSel *) * pf->ncols);
+	for (int i = 0; i < pf->ncols; i++)
+	{
+		PqOffsetIndex oi;
+		PqPageSel  *ps;
+
+		if (!needLeaf[i] || !pq_offset_index_load(src, &g->chunks[i], n, &oi))
+			continue;
+		ps = palloc0(sizeof(PqPageSel));
+		ps->npages = oi.npages;
+		ps->offset = oi.offset;
+		ps->first_row = oi.first_row;
+		ps->nrows = n;
+		ps->keep = palloc0(sizeof(bool) * oi.npages);
+		for (int k = 0; k < oi.npages; k++)
+		{
+			int64		to = (k + 1 < oi.npages) ? oi.first_row[k + 1] : n;
+
+			for (int64 r = oi.first_row[k]; r < to && !ps->keep[k]; r++)
+				ps->keep[k] = rowKeep[r];
+		}
+		rsel->leafSel[i] = ps;
+	}
+	return rsel;
+}
+
 /*
  * Decide whether a single row group can be skipped for the qual `col op const`
  * (with the Var on varLeft). Conservative: returns true only when the group's
@@ -6965,7 +9505,8 @@ pqfdw_top_for_attno(ImpTop *tops, int ntops, int attno0)
  */
 static bool
 pqfdw_clause_excludes_group(ImpLeaf *leaf, PqChunk *ch, int strategy,
-							bool varLeft, Const *con, Oid opfamily)
+							bool varLeft, Const *con, Oid opfamily,
+							Oid collid, bool typedOrder)
 {
 	TypeCacheEntry *tce;
 	FmgrInfo	cross;
@@ -6975,6 +9516,11 @@ pqfdw_clause_excludes_group(ImpLeaf *leaf, PqChunk *ch, int strategy,
 	Datum		minD;
 	Datum		maxD;
 	int			phys = leaf->plan.expect_phys;
+
+	/* text and bytea compare as bytes, under the rules in pqfdw_bytes_excludes */
+	if (phys == PQ_BYTE_ARRAY)
+		return pqfdw_bytes_excludes(leaf, ch, strategy, varLeft, con, opfamily,
+									collid, typedOrder);
 
 	if (!ch->has_min || !ch->has_max)
 		return false;
@@ -7143,9 +9689,14 @@ pqfdw_clause_excludes_group(ImpLeaf *leaf, PqChunk *ch, int strategy,
 }
 
 /*
- * Compute the per-row-group skip mask from the scan's restriction clauses and the
- * file's statistics. skipGroup[rg] becomes true when some pushable `col op const`
- * clause proves the group empty. Returns the number of groups marked skippable.
+ * Compute the per-row-group skip mask from the scan's compiled predicates
+ * (pqfdw_compile_preds), the file's statistics and its bloom filters.
+ * skipGroup[rg] becomes true when some predicate proves the group empty.
+ * Returns the number of groups marked skippable; *bloomSkipped counts those
+ * only a bloom filter excluded, and *bloomProbed the filters consulted.
+ *
+ * Statistics first, for every predicate: a bloom filter costs a read, and is
+ * consulted only for a group the statistics could not exclude (#2120).
  *
  * Only Const operands are pushable, so the mask cannot change between rescans;
  * that is what lets BeginForeignScan compute it once and ReScanForeignScan merely
@@ -7153,95 +9704,66 @@ pqfdw_clause_excludes_group(ImpLeaf *leaf, PqChunk *ch, int strategy,
  * mask (and re-reading the file) on each rescan.
  *
  * leaves[] and rgs[rg].chunks[] are both indexed by top->firstLeaf. That is valid
- * because build_imp_targets() binds leaves strictly positionally against
- * pf->leaves[] and errors unless it consumes exactly pf->ncols of them, which is
- * the same identity pq_read_rows() already relies on.
+ * because build_imp_targets() sets firstLeaf to the bound leaf's index in
+ * pf->leaves[], which is its column chunk's index in each row group, whether it
+ * bound by position or by name (#2109).
  */
 static int
-pqfdw_compute_skip(ForeignScanState *node, PqFile *pf,
-				   ImpTop *tops, int ntops, ImpLeaf *leaves, bool *skipGroup)
+pqfdw_compute_skip(PqSource *src, PqFile *pf, ImpLeaf *leaves,
+				   const PqPred *preds, int npreds, bool *skipGroup,
+				   int *bloomSkipped, int *bloomProbed)
 {
-	ForeignScan *fs = (ForeignScan *) node->ss.ps.plan;
-	List	   *quals = fs->scan.plan.qual;
 	int			skipped = 0;
 	int			rg;
+	MemoryContext bloomCtx = NULL;
 
 	for (rg = 0; rg < pf->nrowgroups; rg++)
 	{
-		ListCell   *lc;
+		PqRowGroup *g = &pf->rgs[rg];
+		int			p;
 
 		skipGroup[rg] = false;
-		foreach(lc, quals)
+		for (p = 0; p < npreds && !skipGroup[rg]; p++)
 		{
-			OpExpr	   *op = (OpExpr *) lfirst(lc);
-			Node	   *larg;
-			Node	   *rarg;
-			Var		   *var;
-			Const	   *con;
-			bool		varLeft;
-			ImpTop	   *top;
-			List	   *interp;
-			ListCell   *ic;
-			int			strategy = 0;
-			Oid			opfamily = InvalidOid;
+			const PqPred *pr = &preds[p];
+			PqChunk    *ch = &g->chunks[pr->leaf];
+			bool		typed = pf->typed_order != NULL && pf->typed_order[pr->leaf];
+			bool		allNull = ch->has_null_count && g->num_rows > 0 &&
+				ch->null_count == g->num_rows && ch->num_values == g->num_rows;
 
-			if (!IsA(op, OpExpr) || list_length(op->args) != 2)
-				continue;
-			larg = (Node *) linitial(op->args);
-			rarg = (Node *) lsecond(op->args);
-			if (IsA(larg, Var) && IsA(rarg, Const))
-			{
-				var = (Var *) larg;
-				con = (Const *) rarg;
-				varLeft = true;
-			}
-			else if (IsA(larg, Const) && IsA(rarg, Var))
-			{
-				var = (Var *) rarg;
-				con = (Const *) larg;
-				varLeft = false;
-			}
-			else
-				continue;
-			if (var->varattno < 1)
-				continue;
+			if (pqfdw_pred_excludes(pr, &leaves[pr->leaf], ch, typed,
+									ch->has_null_count ? ch->null_count : -1,
+									allNull))
+				skipGroup[rg] = true;
+		}
+		for (p = 0; p < npreds && !skipGroup[rg]; p++)
+		{
+			const PqPred *pr = &preds[p];
+			bool		probed = false;
+			MemoryContext old;
 
-			top = pqfdw_top_for_attno(tops, ntops, var->varattno - 1);
-			if (top == NULL || top->kind != IMP_SCALAR)
+			if (pr->hashes == NULL)
 				continue;
-
-			/*
-			 * First btree comparison interpretation gives the strategy. Any
-			 * btree family will do: a given operator means the same comparison
-			 * in every family that lists it.
-			 */
-			interp = PgColumnarGetOpInterpretation(op->opno);
-			foreach(ic, interp)
-			{
-				PgColumnarOpInterpretation *o = (PgColumnarOpInterpretation *) lfirst(ic);
-				int			s = PgColumnarOpInterpStrategy(o);
-
-				if (s >= BTLessStrategyNumber && s <= BTGreaterStrategyNumber)
-				{
-					strategy = s;
-					opfamily = o->opfamily_id;
-					break;
-				}
-			}
-			if (strategy == 0)
-				continue;
-
-			if (pqfdw_clause_excludes_group(&leaves[top->firstLeaf],
-											&pf->rgs[rg].chunks[top->firstLeaf],
-											strategy, varLeft, con, opfamily))
+			if (bloomCtx == NULL)
+				bloomCtx = AllocSetContextCreate(CurrentMemoryContext,
+												 "pgcolumnar parquet bloom filter",
+												 ALLOCSET_DEFAULT_SIZES);
+			old = MemoryContextSwitchTo(bloomCtx);
+			if (pqfdw_bloom_excludes(src, pr, &g->chunks[pr->leaf], &probed))
 			{
 				skipGroup[rg] = true;
-				break;
+				(*bloomSkipped)++;
 			}
+			MemoryContextSwitchTo(old);
+			MemoryContextReset(bloomCtx);
+			if (probed)
+				(*bloomProbed)++;
 		}
 		if (skipGroup[rg])
 			skipped++;
 	}
+	if (bloomCtx != NULL)
+		MemoryContextDelete(bloomCtx);
 	return skipped;
 }
 
@@ -7419,7 +9941,7 @@ pqfdw_open_next_file(PqFdwScanState *st)
 		pq_source_open_cfg(file, &st->src, &st->pf, &st->oscfg);
 		pq_check_row_groups(&st->pf, file);
 		st->tops = build_imp_targets(st->tupdesc, &st->pf, file, &st->leaves,
-									 &st->ntops, st->partMask,
+									 &st->ntops, st->partMask, st->match,
 									 "the pgcolumnar_parquet foreign-data wrapper");
 
 		/* projection: decode only referenced columns (same set each file) */
@@ -7429,8 +9951,12 @@ pqfdw_open_next_file(PqFdwScanState *st)
 
 		st->groupsTotal += st->pf.nrowgroups;
 		st->skipGroup = (bool *) palloc0(sizeof(bool) * Max(st->pf.nrowgroups, 1));
-		st->groupsSkipped += pqfdw_compute_skip(st->node, &st->pf, st->tops,
-												st->ntops, st->leaves, st->skipGroup);
+		st->preds = pqfdw_compile_preds(st->node, &st->pf, st->tops, st->ntops,
+										st->leaves, &st->npreds);
+		st->groupsSkipped += pqfdw_compute_skip(&st->src, &st->pf, st->leaves,
+												st->preds, st->npreds, st->skipGroup,
+												&st->groupsBloomSkipped,
+												&st->bloomProbed);
 		st->curRg = 0;
 		st->srcOpen = true;
 		MemoryContextSwitchTo(old);
@@ -7461,10 +9987,22 @@ pqfdw_refill(PqFdwScanState *st)
 		{
 			int			rg = st->curRg++;
 			MemoryContext old;
+			PqRowSel   *rsel;
+			bool		consulted = false;
 
 			/* predicate pushdown: a group that cannot match decodes nothing */
 			if (st->skipGroup != NULL && st->skipGroup[rg])
 				continue;
+
+			/* the page index: which pages of this group can hold a match (#2120) */
+			MemoryContextReset(st->selCtx);
+			old = MemoryContextSwitchTo(st->selCtx);
+			rsel = pqfdw_page_select(&st->src, &st->pf, rg, st->tops, st->ntops,
+									 st->leaves, st->needTop, st->preds,
+									 st->npreds, &consulted);
+			MemoryContextSwitchTo(old);
+			if (consulted)
+				st->pageIndexGroups++;
 
 			tuplestore_clear(st->tupstore);
 			old = MemoryContextSwitchTo(st->fileCtx);
@@ -7472,8 +10010,10 @@ pqfdw_refill(PqFdwScanState *st)
 								st->rowslot, pq_tuplestore_sink, st->tupstore,
 								st->skipGroup, st->needTop,
 								st->partVals, st->partHas, st->partNull,
-								rg, rg + 1, NULL, 0);
+								rg, rg + 1, NULL, 0, rsel);
 			MemoryContextSwitchTo(old);
+			if (rsel != NULL)
+				st->pagesSkipped += rsel->pagesSkipped;
 			st->groupsDecoded++;
 			return true;		/* one group's rows are buffered */
 		}
@@ -7524,6 +10064,7 @@ pqfdwBeginForeignScan(ForeignScanState *node, int eflags)
 
 	partMask = pqfdw_partition_mask(RelationGetRelid(rel), tupdesc, &nPart);
 	st->partMask = partMask;
+	st->match = pqfdw_match_by(RelationGetRelid(rel));
 	st->nPart = nPart;
 	if (partMask != NULL)
 	{
@@ -7544,6 +10085,9 @@ pqfdwBeginForeignScan(ForeignScanState *node, int eflags)
 	st->fileCtx = AllocSetContextCreate(CurrentMemoryContext,
 										"pgcolumnar parquet fdw file",
 										ALLOCSET_DEFAULT_SIZES);
+	st->selCtx = AllocSetContextCreate(CurrentMemoryContext,
+									   "pgcolumnar parquet fdw page selection",
+									   ALLOCSET_DEFAULT_SIZES);
 	st->fileIdx = 0;
 	st->srcOpen = false;
 	st->curRg = 0;
@@ -7625,6 +10169,10 @@ pqfdwReScanForeignScan(ForeignScanState *node)
 	st->groupsDecoded = 0;
 	st->filesRead = 0;
 	st->filesPruned = 0;
+	st->groupsBloomSkipped = 0;
+	st->bloomProbed = 0;
+	st->pageIndexGroups = 0;
+	st->pagesSkipped = 0;
 	/* colsTotal/colsRead are set per opened file; clear them too so a rescan
 	 * that opens zero files (every file partition-pruned on a nested loop's
 	 * inner side) does not leave the prior scan's column counts in EXPLAIN. */
@@ -7686,6 +10234,19 @@ pqfdwExplainForeignScan(ForeignScanState *node, ExplainState *es)
 	ExplainPropertyInteger("Files", NULL, st->filesRead, es);
 	if (st->filesPruned > 0)
 		ExplainPropertyInteger("Files Pruned", NULL, st->filesPruned, es);
+
+	/*
+	 * #2120. Shown only when a scan consulted a bloom filter or a page index,
+	 * so a scan of a file with neither prints what it always printed. The
+	 * bloom count is the part of Row Groups Skipped that only a filter
+	 * excluded; Pages Skipped counts data pages not decoded, over every
+	 * decoded column.
+	 */
+	if (st->bloomProbed > 0)
+		ExplainPropertyInteger("Row Groups Skipped by Bloom Filter", NULL,
+							   st->groupsBloomSkipped, es);
+	if (st->pageIndexGroups > 0)
+		ExplainPropertyInteger("Pages Skipped", NULL, st->pagesSkipped, es);
 }
 
 Datum
@@ -7706,8 +10267,8 @@ pgcolumnar_parquet_fdw_handler(PG_FUNCTION_ARGS)
 }
 
 /*
- * Option validator: the accepted options are "path" and "partition_columns" on a
- * foreign table. Server, wrapper, and user-mapping objects take no options.
+ * Option validator: the accepted options are "path", "partition_columns" and
+ * "match_by" (#2109) on a foreign table. Server, wrapper, and user-mapping objects take no options.
  */
 Datum
 pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
@@ -7726,6 +10287,18 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 						 errmsg("\"path\" option cannot be empty")));
+		}
+		else if (catalog == ForeignTableRelationId &&
+				 strcmp(def->defname, "match_by") == 0)
+		{
+			PqMatchBy	match;
+
+			if (!pq_parse_match_by(defGetString(def), &match))
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+						 errmsg("invalid value for option \"match_by\": \"%s\"",
+								defGetString(def)),
+						 errhint("Valid values are \"name\", \"name_ci\" and \"position\".")));
 		}
 		else if (catalog == ForeignTableRelationId &&
 				 strcmp(def->defname, "partition_columns") == 0)
@@ -7792,7 +10365,7 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 			ereport(ERROR,
 					(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 					 errmsg("invalid option \"%s\"", def->defname),
-					 errhint("Foreign tables accept \"path\" and \"partition_columns\"; "
+					 errhint("Foreign tables accept \"path\", \"partition_columns\" and \"match_by\"; "
 							 "servers accept \"endpoint\" and \"region\"; user mappings "
 							 "accept \"access_key_id\", \"secret_access_key\", "
 							 "\"session_token\", and \"credentials_required\".")));

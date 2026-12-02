@@ -17,6 +17,225 @@ true until the next version shipped.
 ## [Unreleased]
 
 ### Added
+- The Parquet foreign table skips by text statistics, bloom filters and the page
+  index (#2120). A point lookup used to decode every row group and every page:
+  `s = 'k05000'` read all 10 row groups of a file whose bloom filters each said the
+  key was absent, and `id = 5` read all 100,000 rows of a file whose page index
+  bounded each page. Now a `text`, `varchar` or `bytea` column skips by its
+  min_value and max_value compared as bytes (equality under a deterministic
+  collation, ordering under `C` or `text_pattern_ops` only, never by the
+  deprecated min and max, a bound flagged inexact, or in a file with no
+  column_orders). `IN` lists skip as their equalities do, `IS NULL` and
+  `IS NOT NULL` by the null count. An equality or `IN` skips a row group whose
+  split-block bloom filter holds none of its values. A column index and offset
+  index skip, in every decoded flat column, the pages whose bounds exclude the
+  clause, and each page is checked against the offset index as it is reached,
+  with a whole decode of the row group on any disagreement. `EXPLAIN ANALYZE`
+  prints `Row Groups Skipped by Bloom Filter` and `Pages Skipped` when a filter
+  or a page index was read. docs/limitations.md, docs/sql-reference.md.
+  `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
+
+- `pgcolumnar.parallel_copy` reads CSV and takes `COPY`'s options (#2110). It
+  read COPY text format only, so a CSV file that `COPY ... (FORMAT csv)` loads
+  failed on its first row, and a file with a header line could not be loaded.
+  New defaulted arguments after `dedup`: `format`, `header` (`true`, `false`,
+  `'match'`, or on PG 19 a line count), `delimiter`, `quote`, `escape`,
+  `null_string` (`COPY`'s NULL), `force_not_null`, `force_null` and `encoding`.
+  Each worker runs core `COPY` with them, and they are checked by `COPY`'s own
+  code before any worker starts. In CSV a quoted field can hold a line break, so
+  the split finds its cut points in one pass from the file's first byte that
+  follows quotes and escapes as `COPY` does, and cuts only at a line break
+  outside quotes. Only the first worker's range holds the header, and only that
+  worker skips it. The file's newline style is that of its first line end outside
+  quotes. Binary format is refused with `0A000`, and a partitioned target takes
+  only the text format it took before. The how-to's parallel example now loads
+  the CSV file with a header that the line above it loads with `COPY`.
+  docs/sql-reference.md, docs/how-to.md, docs/limitations.md and
+  docs/features.md. `test/parallel_copy_csv.sh` and `test_parallel_copy_csv.py`.
+- `export_parquet` and `parallel_export_parquet` compress what they write and
+  dictionary-encode low-cardinality columns (#2116). Both take `compression`
+  (`none`, `snappy`, `gzip`, `zstd`, `lz4_raw`), `compression_level` (gzip 1 to 9,
+  zstd 1 to 22) and `dictionary`. Every column chunk was UNCOMPRESSED and PLAIN,
+  about 3.1 times pyarrow's zstd file for the issue's table. For
+  `(id int, s text, f float8)`, 1000 rows and 5 distinct `s`, the export was
+  23687 bytes. It is now 8432 by default and 3778 with zstd, against pyarrow's
+  11579 (snappy) and 6907 (zstd). The writer's Snappy is in-tree. Gzip, zstd
+  and lz4_raw use the libraries the reader already links, and a codec the build
+  lacks is refused with 0A000. A chunk is dictionary-encoded (RLE_DICTIONARY)
+  when that is smaller than PLAIN. An unknown codec or a bad level is refused with
+  22023 before a file is written. **Release note: the default output changes.**
+  Every export, and every `tier_partition` move, now writes Snappy pages with
+  dictionaries where smaller, which pyarrow, DuckDB and this reader read on every
+  build. Pass `compression => 'none', dictionary => false` for the old layout.
+  The SQL signatures change in the 1.0-alpha5 script and the 1.0-alpha4 upgrade.
+  `export_parquet` is now one function whose `server` defaults to `''`, so a
+  positional third argument still names a server and a null server is still
+  refused. docs/sql-reference.md. `test/parquet_export_codecs.sh` and
+  `test_parquet_export_codecs.py`.
+- The Parquet reader decodes the DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY,
+  DELTA_BYTE_ARRAY and BYTE_STREAM_SPLIT value encodings, in DATA_PAGE and
+  DATA_PAGE_V2 pages (#2125). `read_parquet`, `import_parquet` and the
+  `pgcolumnar_parquet` foreign table refused a valid file in any of them with
+  `could not decode Parquet column 0 in row group 0` (XX001). `iceberg_scan`
+  reads its data files through the same page decoder, but the new suite has no
+  arm for it.
+  DuckDB writes them by default with `parquet_version 'v2'`, and pyarrow writes
+  them when asked. DELTA_BINARY_PACKED reads INT32 and INT64 columns.
+  DELTA_LENGTH_BYTE_ARRAY reads BYTE_ARRAY columns. DELTA_BYTE_ARRAY reads
+  BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY columns. BYTE_STREAM_SPLIT reads FLOAT,
+  DOUBLE, INT32, INT64 and FIXED_LEN_BYTE_ARRAY columns. Each decoder bounds
+  every count, width, length and prefix against the page, and refuses a
+  malformed page as corrupt (XX001), with the reason in the detail. A page in
+  an encoding that the reader does not decode, such as the deprecated
+  BIT_PACKED, is refused with 0A000, and the message names the encoding. Before
+  this change it was reported as corruption. docs/limitations.md lists the
+  encodings. `test/parquet_encodings.sh` and `test_parquet_encodings.py`
+  compare each encoding, for each physical type, with what pyarrow reads from
+  the same file. fuzz_parquet has six seeds in these encodings and sweeps the
+  head of each seed's encoded values.
+- Parquet `FLOAT16` columns read as `real` or `double precision` (#2122).
+  `FLOAT16` is a half-precision float on a 2-byte fixed-length column, which
+  pyarrow writes for `pa.float16()`. The reader ignored the annotation, so
+  `parquet_schema` advised `bytea`, and `read_parquet`, `import_parquet` and a
+  `pgcolumnar_parquet` foreign table refused `real` with SQLSTATE 42804. They now
+  convert each value exactly, including subnormals, both zeros, both infinities
+  and NaN, and `parquet_schema` advises `real`. Reading the column as `bytea`
+  still returns its raw bytes. `test/parquet_float16.sh` and its pytest twin read
+  all 65536 half-precision bit patterns through each path and compare them with
+  numpy's float16-to-float32 cast, or with the standard library's `struct`
+  decoding where numpy is not installed.
+- `VACUUM FULL` and `CLUSTER` rewrite a columnar table, and so does `REPACK` on
+  PostgreSQL 19 (#2103). The `relation_copy_for_cluster` callback raised
+  `columnar: CLUSTER and VACUUM FULL are not supported yet`, so `vacuumdb --full`
+  stopped at the first columnar table it reached and left every relation after it
+  unvacuumed, and `clusterdb` failed once a columnar table had a clustered index.
+  The callback now copies the live rows into the transient core builds, as
+  `pgcolumnar.vacuum` rewrites them: in the index's order for `CLUSTER` (a sort on
+  the index's key for a btree, an index scan for GiST), with the table's options,
+  its projections recorded under the new storage id and rebuilt, and the storage
+  row pointed at the table. Core swaps the files and rebuilds the indexes; the old
+  storage's catalog rows go when the transient is dropped, so at commit, and a
+  rollback keeps them. A snapshot older than the rewrite is refused with 40001, as
+  after `pgcolumnar.vacuum` (#2298), where heap keeps the old row versions; a
+  `CLUSTER` at REPEATABLE READ refuses with 40001 when the table changed after its
+  snapshot (#2167). `REPACK (CONCURRENTLY)` stays refused, by core. The 40001
+  message's detail now names these commands. docs/limitations.md,
+  design/ROADMAP.md. `test/vacuum_full.sh` and `test_vacuum_full.py`;
+  `native_repack` now asserts REPACK works, and `rewrite_storage_oid` asserts that
+  VACUUM FULL and CLUSTER rewrite and keep the storage row on the table.
+
+- Storage options in `CREATE TABLE ... USING pgcolumnar WITH (...)`,
+  `ALTER TABLE ... SET (...)` and `ALTER TABLE ... RESET (...)`, and a
+  partitioned parent's defaults for its new partitions (#2115). All nine options
+  of `pgcolumnar.set_options` are accepted. Core checks storage parameters
+  against heap's list for every table access method, so each name failed with
+  `unrecognized parameter` (22023). The utility hook now takes pgcolumnar's
+  names out of the statement when the target uses pgcolumnar and stores them
+  through `set_options`, so a bad value gets the same SQLSTATE by every route.
+  They are stored in `pgcolumnar.options` only, never in `pg_class.reloptions`,
+  so `pg_dump` carries them once. `RESET` also clears `ttl_column` and
+  `ttl_interval`, which `reset_options` cannot. On PostgreSQL 17 and later a
+  partitioned table using pgcolumnar may hold options: `set_options`,
+  `reset_options` and the drop hook now accept it, and `CREATE TABLE ...
+  PARTITION OF`, `ATTACH PARTITION` and so `partition_create_ahead` copy its
+  options into each new pgcolumnar partition, filling only what the partition
+  did not set. A column rename or drop on the parent follows into its options.
+  `set_options` now raises 22023, not P0001, for an unknown `compression` or
+  `encode_effort` and for an out-of-range limit or level. `CREATE TABLE ... AS`
+  and `CREATE MATERIALIZED VIEW` still refuse the names. docs/configuration.md,
+  docs/sql-reference.md, docs/how-to.md. `test/create_with_options.sh` and
+  `test_create_with_options.py`.
+- `pgcolumnar.cluster`, `cluster_hilbert`, `recluster` and `recluster_hilbert`
+  accept `text`, `varchar`, `char`, `uuid` and `numeric` key columns, and domains
+  over them (#2111). Before, they refused these with 0A000, so a tenant `uuid`
+  or a region code in `text` couldn't be a Z-order or Hilbert key. A `uuid` orders
+  by its first 8 bytes, which is exact. A `numeric` orders as `double precision`,
+  and a value past its range sorts at the end instead of aborting the cluster. A
+  `text` key orders by its first 8 bytes. That is the C collation's order, and an
+  approximation under any other collation. Rows are never affected, only how
+  tightly a filter on the key skips groups. docs/how-to.md and
+  docs/sql-reference.md. `test/cluster_key_types.sh` and
+  `test_cluster_key_types.py`; `native_cluster` now checks the refusal with a
+  `jsonb` key.
+
+- `ALTER TABLE ... SET TABLESPACE` moves a columnar table (#2102). It raised
+  `relation copy (ALTER TABLE SET TABLESPACE) is not supported yet` for every
+  columnar table, even an empty one, so `ALTER TABLE ALL IN TABLESPACE` failed too
+  and left the heap tables beside it unmoved. The table access method now copies
+  the relation's storage as heap does: it flushes the shared buffers, copies each
+  fork with `RelationCopyStorage`, which WAL-logs every page with `log_newpage`,
+  and drops the old file at commit. The storage id is in the metapage and every
+  catalog row is keyed by it or by the relation's oid, so the copy keeps the rows,
+  the options and the projections, whose pages are in the table's own file, and
+  the indexes still find their rows. A physical standby replays the move. As on
+  heap, the indexes stay where they are; `ALTER INDEX ... SET TABLESPACE` moves
+  one. docs/limitations.md. `test/set_tablespace.sh` and
+  `test_set_tablespace.py`; `am_contracts` no longer pins the refusal.
+- Unlogged columnar tables (#2105). `CREATE UNLOGGED TABLE ... USING pgcolumnar`,
+  `ALTER TABLE ... SET UNLOGGED` and `SET LOGGED`, and `SET ACCESS METHOD
+  pgcolumnar` on an unlogged heap table raised `unlogged columnar tables are not
+  supported`. The table access method now creates an init fork, WAL-logged, as
+  heap does. The table's file writes no WAL; its catalog rows, which live in
+  logged tables, still do. Loading 1,000,000 rows of `(int, md5 text)` wrote 21 MB
+  of WAL into a logged columnar table and 3.7 MB into an unlogged one. After a
+  crash PostgreSQL replaces the file with the init fork, while the catalog rows
+  that described the old file survive. The init fork's metapage names no storage
+  id, so the table reads empty. Its first write moves it to a new storage id, under
+  a lock, and in its own transaction deletes the old catalog rows and the
+  table's `parallel_copy` load fingerprints, and records the declared projections
+  again. A move that rolls back is done again by the next write. A catalog writer
+  handed the reset table's storage id 0 now raises an error. docs/limitations.md.
+  `test/unlogged.sh` and `test_unlogged.py`; `am_contracts` no longer pins the
+  refusal.
+- `pgcolumnar.merge_small_groups(table, min_fill)`, a new function, merges runs
+  of small row groups into full ones online (#2254). Each statement that writes a
+  few rows ends its own row group: 2000 autocommit single-row INSERTs made 2000
+  row groups and 16 MB. Only `pgcolumnar.vacuum` merged them, under
+  `AccessExclusiveLock`. The function takes `ShareUpdateExclusiveLock`. It
+  merges physically adjacent, all-visible groups that each hold fewer than
+  `min_fill` (default 0.5) times `stripe_row_limit` rows, and returns the number
+  of groups it retired. Each merged run keeps its rows in order. It moves to the
+  end of the table: its rows get new row numbers after every other row. It locks
+  all the runs it chose before it rewrites any, so it does not deadlock with a
+  writer. Inside a `REPEATABLE READ` or `SERIALIZABLE` transaction it refuses
+  in two cases, as the other rewrite verbs do. It raises 40001 when a row it would
+  move changed after the snapshot. It raises 55006 when the transaction has
+  pending deferred triggers. It merges a run only when the run
+  holds at least that many rows in all. So a second call on an unchanged table
+  merges nothing. `compact_rewrite` and its return value are unchanged. The
+  maintenance daemon does not run it yet. docs/administration.md and
+  docs/best-practices.md. `test/row_group_merge.sh` and `test_row_group_merge.py`.
+- Bitmap heap scans on columnar tables (#2108). GIN and BRIN indexes, which are
+  bitmap-only, were built and maintained on every insert but no plan could read
+  them, and btree conditions joined by `OR` or `AND` could not combine with
+  BitmapOr or BitmapAnd. The access method now sets every bitmap callback its
+  major declares (`scan_bitmap_next_block` and `scan_bitmap_next_tuple` on 15 to
+  17, `scan_bitmap_next_tuple` on 18 and 19). A bitmap block is 291 row numbers;
+  the scan settles a block's visibility in one pass, reading each row group's
+  delete marks once and applying the snapshot and #2247's command registry, and
+  decodes live rows through the statement's fetch cache, once per group. Exact and
+  lossy blocks, recheck, rescans and parallel bitmap heap scans work. Two
+  columnar-specific fixes ride with it: BRIN bounds its walk by the table's block
+  count, which for a columnar table is now its row numbers' while BRIN builds a
+  bitmap (a compressed file has 15 pages where its rows fill 217 blocks, and BRIN
+  missed every row past the 15th), and through PostgreSQL 17 the executor's
+  prefetch of bitmap blocks as file pages is off for columnar tables (past row
+  number 38,141,952 it opened a segment that does not exist and failed the query).
+  docs/limitations.md, docs/features.md, docs/ARCHITECTURE.md.
+  `test/bitmap_scan.sh` and `test_bitmap_scan.py`.
+- `TABLESAMPLE` works on a columnar table (#2104). `SYSTEM`, `BERNOULLI`,
+  `REPEATABLE`, `tsm_system_rows` and `tsm_system_time` all used to raise `0A000
+  TABLESAMPLE is not supported yet`. A block's rows are defined by their item
+  pointers, 291 rows at most, so `SYSTEM` picks 291-row slices of the row groups.
+  The sampler offers only the blocks that hold row numbers in use, so a gap of
+  billions of blocks in the row numbers costs nothing. It reads each block's rows
+  through the sequential reader under the scan's snapshot, so deleted rows, this
+  transaction's own writes and other sessions' uncommitted writes are treated as
+  a sequential scan treats them. `SYSTEM (1)` reads only the row groups its blocks
+  fall in: 90 buffers against 771 for `SYSTEM (100)` on 100 row groups. A sample
+  method that visits blocks out of order reads a row group again each time it
+  comes back to it, which docs/limitations.md quantifies. `test/tablesample.sh`
+  and `test_tablesample.py`, which used to pin the error, now pin the sample.
 
 - `pgcolumnar.objstore_pin_reads`, a new setting, turns off the version pin of a
   remote read (#1866). It is on by default. Since #1805 a remote read sends the
@@ -282,6 +501,41 @@ true until the next version shipped.
 
 ### Changed
 
+- **`read_parquet` and the `pgcolumnar_parquet` foreign table bind declared
+  columns to file columns by name, not by position (#2109).** Each column of
+  the column definition list, or of the foreign table, binds the file column of
+  the same name, so a query can declare any subset of a file's columns, in any
+  order, and the reader decodes only those. A column the reader cannot decode,
+  such as a list of lists (#1917), no longer stops a read that leaves it out,
+  and a directory whose files add a column reads the columns they share.
+  Release note: a column list whose names the file lacks, which position used
+  to read, now raises SQLSTATE 42703 naming the column. Add `match_by =>
+  'position'` to `read_parquet`, or `OPTIONS (match_by 'position')` to the
+  foreign table, to keep the old binding. A list that named a file's columns
+  in another order, with the same types, used to return each value under the
+  other name with no error (`AS t(last_name text, first_name text)` over
+  `(first_name, last_name)`). It now returns the right columns. Any other read
+  that succeeded before returns the same rows or raises one of the errors
+  below. Names compare byte for byte, as PostgreSQL spells them: an unquoted
+  name is folded to lower case, so a mixed-case file column needs quotes, or
+  `match_by 'name_ci'`, which compares ASCII letters without case. A name
+  matches a top-level column, or a nested column by the dotted path
+  `parquet_schema` lists (`"s.name"`), and never a struct field by its own name.
+  A name that matches two columns raises 42702, two declared columns that bind
+  one file column raise 42701, and a composite binds a struct by name, its
+  fields named as the struct's leaf columns in order, or the read raises 42804.
+  New: `read_parquet(path, match_by text)` and the foreign table's `match_by`
+  option (`name`, the default, `name_ci` or `position`; another value raises
+  22023 or HV024). An untyped literal second argument such as `'{1,2}'` now
+  resolves to `match_by` and is refused; write `ARRAY[1,2]` to read by field id.
+  `read_parquet(path, field_ids)` and `import_parquet` are unchanged.
+  docs/sql-reference.md, docs/how-to.md, docs/user-guide.md and
+  docs/limitations.md. `test/parquet_bind_by_name.sh` and
+  `test_parquet_bind_by_name.py`. The positional pins in `parquet_import`,
+  `native_read_parquet`, `native_parquet_schema`, `objstore_listing` and
+  `parquet_nested_import` now read with `match_by 'position'`, or, for the
+  swapped-columns pin of #2196, assert the columns come back under their own
+  names.
 - `test/parquet_import.sh` and `test_parquet_import.py` read the how-to's two
   `read_parquet` examples back by column name and compare every row with the
   rows exported (#2196). The checks ran each example but read nothing back.
@@ -689,6 +943,163 @@ true until the next version shipped.
 
 ### Fixed
 
+- A Parquet data page whose definition or repetition levels exceed the column's
+  maximum is refused as corrupt (XX001) (#2332). The level decoder never compared
+  a level with the maximum: a definition level above it read as NULL, or for a
+  list column as a list of whatever the page held, and a repetition level above
+  it read as a continuation, so `read_parquet`, `import_parquet`, the
+  `pgcolumnar_parquet` foreign table and `iceberg_scan` returned wrong rows with
+  no error, where pyarrow refuses the file. The error is `could not decode
+  Parquet column N in row group M`, and its detail names the target column, the
+  Parquet leaf, the page version, the level and the maximum. The bound is tested
+  once per RLE run, and as a branch-free flag per value in a bit-packed run,
+  only where the bit width can hold a value above the maximum. A REQUIRED
+  column's DATA_PAGE_V2 page that carries a level section still reads, as
+  pyarrow reads it: its 0-bit level width holds no level above 0.
+  `test/parquet_level_bounds.sh` and `test_parquet_level_bounds.py` cover flat
+  and list columns, RLE and bit-packed runs, DATA_PAGE and DATA_PAGE_V2, and
+  every read path.
+
+- A publication can no longer take a pgcolumnar table in silently (#2106).
+  Logical decoding emits no change for a pgcolumnar table, so a subscriber got
+  the initial table sync and then missed every INSERT, UPDATE and DELETE, with
+  no error on either side. Naming one in `CREATE PUBLICATION ... FOR TABLE`,
+  `ALTER PUBLICATION ... ADD TABLE` or `SET TABLE` is now refused with SQLSTATE
+  0A000 (`cannot add relation "t" to publication`), including through a named
+  partitioned table or an inheritance parent named without `ONLY`. The detail
+  names the pgcolumnar table, and the hint names physical replication and the
+  row-trigger capture recipe. `FOR ALL TABLES` and `FOR TABLES IN SCHEMA` stay
+  accepted, with a WARNING that names the pgcolumnar tables the statement
+  brought in, and `FOR ALL TABLES` also warns that it covers the pgcolumnar
+  catalog tables. A table created after such a publication, and a published
+  table converted with `SET ACCESS METHOD`, still join with no notice;
+  docs/limitations.md says so. `pg_upgrade` skips the check, so a cluster
+  whose publication already holds a pgcolumnar table still upgrades.
+  `test/publication_guard.sh` and `test_publication_guard.py`, and an arm in
+  `test/pg_upgrade.sh` and `test_pg_upgrade.py`.
+- `import_parquet`, `read_parquet` and the Parquet foreign table read back an
+  unconstrained `numeric`, a `numeric(p,s)` with `p` above 38, `json` and
+  `jsonb` from the file `export_parquet` wrote (#2114). The exporter writes
+  these columns as UTF8 strings, and the reader refused a string for those
+  types with SQLSTATE 42804, so a Parquet round trip of a table with a plain
+  `numeric` failed at the import. The reader now parses a string (a
+  BYTE_ARRAY that is not a DECIMAL) with the target type's input function,
+  as a cast from `text` does, and applies a declared typmod afterwards as it
+  does for every other value. `numeric` comes back exactly, `NaN`, `Infinity`,
+  `-Infinity` and any scale included. `json` keeps its text, whitespace and
+  duplicate keys included, and `jsonb` comes back equal. The same holds for an
+  array element or a composite field. A string that is not a value of the type
+  raises the type's own error (22P02), and one too wide for a declared
+  `numeric(p,s)` raises 22003. Files from other writers with numbers as
+  strings, or JSON as a string tagged JSON, import the same way. The writer is
+  unchanged. docs/limitations.md and docs/sql-reference.md.
+  `test/parquet_text_types.sh` and `test_parquet_text_types.py`.
+- `pgcolumnar.parallel_copy(..., dedup => true)` loads a file again after the
+  table is truncated (#2318). The table's load fingerprints in
+  `pgcolumnar.load_fingerprint` survived `TRUNCATE` and `DROP TABLE`, so a dedup
+  load of the same file into the truncated table loaded 0 rows and reported
+  success, and the rows for a dropped table's oid stayed for any later table that
+  reused it. `TRUNCATE` (including a second one in the same transaction, and a
+  partition reached through its parent) and `DROP TABLE` now delete them, as
+  catalog deletes, so a `TRUNCATE` or `DROP` that rolls back keeps them. A
+  partition's `TRUNCATE` or `DROP` also deletes its partition ancestors'
+  fingerprints, since it removed some of the rows they claim, and not its
+  siblings'. Rewrites that keep the rows keep them: `pgcolumnar.vacuum`,
+  `vacuum_sorted`, `cluster`, `compact_rewrite` and `ALTER TABLE ... TYPE`.
+  `test/parallel_copy_dedup.sh` and `test_parallel_copy_dedup.py`.
+- An open cursor over a vectorized aggregate holds its table in use, as one
+  over a Seq Scan does (#2317). The aggregate nodes closed their table in their
+  Begin callback, so `CheckTableNotInUse` did not count the cursor: TRUNCATE,
+  `ALTER TABLE ... ALTER COLUMN ... TYPE`, CREATE INDEX and CLUSTER ran under
+  it in the same transaction, and the cursor then read the emptied or rewritten
+  table (count(*) gave 0 where the snapshot at DECLARE held 5000 rows). They
+  are now refused with SQLSTATE 55006, as on heap, for the ungrouped node (the
+  metadata fold, the scan fold, the join fold and the approx_count_distinct
+  sketch) and the grouped node. `test/cursor_table_in_use.sh` and
+  `test_cursor_table_in_use.py`.
+- `INSERT ... ON CONFLICT DO NOTHING` at `REPEATABLE READ` and `SERIALIZABLE` no
+  longer fails with 40001 on a row that an online rewrite moved after the
+  transaction took its snapshot (#2166). The online rewrites are `compact_rewrite`,
+  `recluster` and `merge_small_groups`. The rewrite copies the row to a
+  new row number, in a row group the older snapshot cannot see. So PostgreSQL read
+  the row as changed. Heap skips the insert, because `VACUUM` moves no row. Each
+  row group a rewrite writes now records the newest xmin among the rows it copied,
+  in the new column `row_group.source_xmin`. A moved row counts as its source for
+  that check when every source row was committed before the snapshot. A row
+  committed after the snapshot still fails with 40001, as on heap. Scans are
+  unchanged. The autovacuum daemon runs the first two, so upsert workloads at those
+  isolation levels no longer retry because of it. The entry in
+  docs/limitations.md is gone. `test/moved_row_conflict.sh` and
+  `test_moved_row_conflict.py`; the two checks in `am_contracts` now expect the
+  insert to be skipped.
+
+- A sequential scan no longer sees rows or delete marks written by its own or a
+  later command of the same transaction (#2267, #2247 part B). A cursor declared
+  before an `INSERT`, `UPDATE` or `DELETE` and fetched after it returned the
+  rows as they were after the change: 2900 rows where heap returns 3000 after
+  deleting 100. A `STABLE` function whose query read the table inside an
+  `UPDATE` saw the `UPDATE`'s own delete marks. The table AM scan, the custom
+  scan and the vector aggregate now hide them as the fetch paths already did,
+  using #2247's registry of writer command ids; a group the registry affects is
+  read rather than answered from its row count and zone maps. #2064's writable
+  CTE, whose outer query read the table in a scalar subquery, saw the CTE's
+  DELETE (750 rows of 1000) and now answers as heap does. So does a STABLE
+  function's query through a projection scan inside a write of more than one
+  stripe, whose flushed groups the projection's base liveness cache now hides.
+  A group a later command wrote whole is skipped unread: before that, a writing
+  statement whose function scans the table read every small group it had
+  flushed on every call, and an UPDATE of 4000 rows calling such a function took
+  101 s; it takes 29 s (main took 52 s, giving 4000 different answers). The outer
+  query reading the table in its FROM clause, and a nested loop rescanning a
+  table the same statement writes, already answered as heap does. The limitation is
+  removed from docs/limitations.md. `test/scan_self_visibility.sh` and
+  `test_scan_self_visibility.py`.
+- A transaction that writes a few rows to a pgcolumnar table no longer uses up a
+  whole `stripe_row_limit` of row numbers (#2180). At its flush the writer gives
+  back the unused row numbers from the next block of 291 on, unless another
+  writer has reserved since. 1000 single-row transactions used row numbers up
+  to 149850001 and now use up to 290709, so the row-number space of #2073 holds
+  about 4.3 billion single-row transactions instead of 8.3 million. No row
+  number that was handed out as an item pointer is handed out again, and the
+  next writer's rows start in a block that held no row.
+  `pgcolumnar.reserve_row_numbers_test`, a superuser-only test hook, moves a
+  table's next row number forward so the #2073 tests can start near the end.
+  docs/limitations.md. `test/row_number_giveback.sh` and
+  `test_row_number_giveback.py`; the #2073 arms of `native_writer` use the hook.
+- Lazy `VACUUM` no longer grows a columnar table's visibility map with its highest
+  row number (#2313). The fork holds two bits per synthetic block (row number /
+  291), so it reached the highest block an all-visible row group covers. Row
+  numbers are not dense: 1300 rows past gaps left by short transactions (before
+  #2180) gave a 529 MB fork after one `VACUUM`, and rolled-back writes still
+  leave such gaps. `VACUUM` now sets bits only
+  below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) pages of the fork, and
+  truncates a longer fork to that bound, WAL-logged as `RelationTruncate` logs a
+  VM truncation, under an AccessExclusiveLock it takes only if it is free.
+  `VACUUM (TRUNCATE false)` and the `vacuum_truncate` storage parameter skip the
+  truncation. That fork is 8 kB after the next `VACUUM`. An index-only scan
+  fetches the rows past the bound: 100,000 such rows took 152 ms against 9.5 ms
+  with their bits set. A dense table keeps every bit.
+  `test/vacuum_vm_size.sh` and `test_vacuum_vm_size.py`.
+- Every SQL example in docs/how-to.md, docs/user-guide.md and
+  docs/sql-reference.md now runs as written on a fresh database, or says what
+  it needs (#2093). A new suite, `test/docs_sql_blocks.sh`, and its twin
+  `test_docs_sql_blocks.py` run every `sql` block of the three pages in page
+  order, each page in its own database. On main, 77 of the 109 blocks failed.
+  A block that needs something a fresh database lacks (an object store, an
+  Iceberg table or REST catalog, hll, pg_partman, a role named `analyst`, an
+  Arrow IPC file) carries `<!-- doc-run: needs: ... -->` above its fence and
+  is not run. The `pgcolumnar.analyze` examples carry `needs: PostgreSQL 18 or
+  later`, and run on 18 and later. A block that reads a table or file the page never makes, such as
+  the how-to's `readings`, `fact` and `h` or a `/data/` file, carries a
+  `<!-- doc-run: fixture ... -->` with the SQL that makes it. The SQL reference
+  now says its examples use the user guide's `events` table. Its
+  `parallel_copy` and `parallel_export_parquet` examples use the user guide's
+  `events_load`, instead of creating a second `events` or reading `events`
+  back with another table's columns. Its `read_parquet` examples name the
+  columns of `events`, and its foreign table is `events_parquet`, not a second
+  `events`. The user guide says that its CDC example creates its own `events`
+  table. The how-to's `import_arrow` of an IPC file is a separate example,
+  because no example writes that file.
 - An `UPDATE` of every row of a table with wide rows is no longer quadratic
   (#2179). An `UPDATE` fetches each old row by its row number. The fetch cache
   keeps at most 32 MB of decoded columns, and a column that did not fit was
@@ -798,6 +1209,35 @@ true until the next version shipped.
   object-storage `read_parquet` example, on a local file.
   The check for a postgresql.conf line in a `sql` block now also matches a
   setting name with a digit. Reported by @OffgridwithJD.
+- A snapshot older than `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` or
+  `cluster_hilbert` no longer reads the rewritten table as empty (#2298). These
+  verbs copy the live rows into a new relfilenode, in row groups the rewriting
+  transaction owns, and drop the old storage at commit. A `REPEATABLE READ`
+  transaction that had not touched the table found the new relfilenode and none
+  of its groups, and counted 0 rows with no error, where heap's `VACUUM FULL`
+  keeps its rows. A row group has one xmin, so a rewrite cannot keep each row's
+  xmin and xmax. The rewrite now stamps its transaction into the new metapage,
+  and a read whose snapshot cannot see that transaction fails with 40001. Every
+  read path checks it: scans, the vectorized aggregates, index and TID fetches,
+  TID range scans and projection scans. The maintenance daemon runs none of these
+  verbs, and its online verbs keep the storage. docs/limitations.md and
+  docs/sql-reference.md. `test/rewrite_snapshot.sh` and
+  `test_rewrite_snapshot.py`.
+
+- docs/best-practices.md and docs/limitations.md now quote both refusals a
+  `parallel_copy` load gets when it cannot get a worker slot (#2204). With no
+  slot free at all, the coordinator fails to register and the message names the
+  coordinator; they quoted only the loader's message. Both pages now give the
+  SQLSTATE, 53000. `test/parallel_copy.sh` and its twin check that a four-worker
+  load at `max_worker_processes = 2` is refused with 53000 and the coordinator
+  message, and their slot checks match SQLSTATE 53000 as well as the text.
+  Selftest part 650 now runs `test/native_cluster.sh`'s `run_doc` on three
+  numbered blocks and fails only the last, so a loop that stops after its first
+  block is caught there too. The docs_style check for a postgresql.conf line in
+  a `sql` block now reads an indented fence and a fence written ```` ```SQL ````
+  (#2191). It used to read only a lower-case fence in column one. A line in an
+  indented fence is read with the fence's indent taken off. Reported by
+  @OffgridwithJD.
 - A statement no longer reads, through an index, the rows it wrote itself
   (#2247). A self-join `UPDATE` through index scans computed each row from
   another row's new value instead of its old one, a self-join `DELETE` deleted
@@ -1967,7 +2407,13 @@ true until the next version shipped.
   until `pgcolumnar.vacuum` renumbers it. The writer refuses to add rows to such
   a table: it checks only where the new run would end, so a table that an older
   version pushed past the end is refused too. The tests also reserve a run that
-  ends exactly at the last row number, and one row number more.
+  ends exactly at the last row number, and one row number more. A later test
+  walks short transactions up to the end, as the issue's reproduction did, and
+  checks each symptom the issue reported on the rows near the end: no row's
+  item pointer lies past the largest one, `(4294967294,291)`; an index
+  scan, a TID scan and a TID range scan find them all; a DELETE through the
+  index or through the columnar scan deletes one; and the primary key stores no
+  duplicate, of a key near the end or of one from the start.
   docs/limitations.md. `test/native_writer.sh` and `test_native_writer.py`.
 - An INSERT into a columnar table after a rewrite in the same transaction now
   keeps its rows (#2067). The rewrite is ALTER COLUMN TYPE, or any ALTER that

@@ -395,7 +395,12 @@
 # guard_tests 897 -> 901 after the merge of main 455e9e38 (#2195's two guards, and #2093's four), by collection
 # over NO_CLUSTER: 901 tests collected.
 # guard_tests restated after the merge of origin/main 343a1c7c: 910 + 4 (#2093) = 914.
-guard_tests 914
+# guard_tests 914 -> 915 for #2191's test_the_conf_guard_reads_indented_and_upper_case_sql_fences in
+# test_docs_style.py, by collection over NO_CLUSTER on #2159's head b47d956b: 915 tests collected.
+# guard_tests 915 -> 931 for #2313: test_wal_envelope.py reads two direct XLogInserts (the main-fork and the
+# visibility-map truncate) and the envelope around the second: one renamed test, plus the function found, seven
+# steps, six orders and two fork masks, by collection over NO_CLUSTER: 931 tests collected.
+guard_tests 931
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -2947,8 +2952,184 @@ guard_tests 914
 # memory ends with its top-level statement, a DO block releases its fetches, a function that fetches per row strands
 # nothing and leaves the outer values intact, and a query per row leaves the outer statement's cache). By collection
 # over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 6916 -> 6918 for #2272 in test_statement_self_visibility.py: with the custom scan off, a premise that
+# cluster_tests 7063 -> 7065 for #2204's two tests in test_parallel_copy.py (the slot refusal pages quote
+# both messages; four workers are refused for the coordinator at max_worker_processes = 2), by collection
+# over the cluster files (the complement of NO_CLUSTER) on #2159's head b47d956b: 6881 tests collected.
+# cluster_tests 7065 -> 7082 for #2298 in test_rewrite_snapshot.py: a snapshot older than a whole-table rewrite,
+# in another session. The two heap controls, one test per verb for vacuum, vacuum_sorted, cluster and
+# cluster_hilbert (4), the delete before the rewrite, the delete in progress, the rewriter's xmin, a newer snapshot
+# with an older transaction open, one test per read path (agg, idx, tid, tidr, proj: 5), the older snapshot's
+# INSERT, and the daemon arm: 17, by collection of that file (18 -> 35).
+# cluster_tests 7082 -> 7092 for #2093: ten tests in test_docs_sql_blocks.py (the server reports its major, and per
+# page of the how-to, the user guide and the SQL reference: the reader finds every sql fence, every doc-run marker is
+# needs or fixture above a sql fence, and every block runs as written or names what it needs). By collection over
+# the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 6819 -> 6833 for #2180's fourteen tests in the new test_row_number_giveback.py (a private cluster,
+# since two tests crash it): the row-number formula, single-row transactions one block each, a savepoint rollback,
+# an aborted transaction, a kept buffer, concurrent writers, five writer paths that put no row in an all-visible
+# block, the test hook's limits, and two crashes, by collection over the cluster files (the complement of
+# NO_CLUSTER, as ci.yml derives it).
+# restated after the merge of origin/main fcf78e7f (#2293, #2292): 6853 + 14 = 6867.
+# cluster_tests 6867 -> 6869: test_row_number_giveback.py gained test_a_flush_after_another_reservation_gives_back_nothing
+# (15 tests), and test_index_only.py the premise test_2170_premise_group_2_spans_68_whole_blocks, by collection.
+# restated after the merge of origin/main 7b41691d (#2289): 6856 + 16 = 6872.
+# restated after the merge of origin/main 3282f02b (#2269): 6916 + 16 = 6932.
+# cluster_tests 6932 -> 6937 for the review of #2299 in test_row_number_giveback.py: an exact block edge, the
+# full-block rule, the next writer's block, the first row after a crash, and the test hook after a crash.
+# restated after the merge of origin/main 47472b73 (#2159): 6942 + 21 = 6963.
+# restated after the merge of origin/main 506e7c40 (#2296): 6958 + 21 = 6979.
+# restated after the merge of origin/main e063722a (#2297): 6975 + 21 = 6996.
+# restated after the merge of origin/main 8483d495 (#2300, #2302, #2308): 7032 + 21 = 7053.
+# restated after the merge of origin/main 19866895 (#2303, #2304, #2305, #2307, #2312): 7092 + 21 = 7113.
+# cluster_tests 7113 -> 7114 for #2073: test_rows_near_the_end_of_the_row_numbers_stay_reachable in test_native_writer.py, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7113 -> 7163 for #2267's 50 tests in the new test_scan_self_visibility.py: cursors declared before
+# or between writes, a STABLE function's query inside a writing statement (serially, in parallel, through a
+# projection inside writes of more than one stripe), #2064's writable CTE read by a scalar subquery, a group holding
+# two commands' rows, another table's later write, indexes rebuilt inside a rewriting command, and three
+# deterministic cost bounds, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# restated after the merge of origin/main 89d94d24 (#2310): 7114 + 50 = 7164.
+# cluster_tests 7164 -> 7214 for #2254's 50 tests in the new test_row_group_merge.py: merge_small_groups merges
+# 2500 single-row groups and keeps every row, index answer and item pointer; a second call retires nothing, and so
+# does a merge after a trickle of rows; beside an open writer it stops with 55P03; an older snapshot reads the same
+# rows by five paths; a projection answers as the plain scan; a DELETE during the merge is neither lost nor doubled;
+# the visibility map is cleared; only adjacent groups merge; it locks every run before rewriting, so it does not
+# deadlock a writer; inside REPEATABLE READ it refuses past its snapshot (40001); it works around an open DELETE;
+# it refuses with a pending deferred trigger (55006); and the argument checks, by collection over the cluster files
+# (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7214 -> 7312 for #2317's 98 tests in the new test_cursor_table_in_use.py: two premises, and for
+# each of twelve arms (six cursor shapes, the custom scan on and off) a plan premise, TRUNCATE, ALTER COLUMN TYPE,
+# CREATE INDEX and CLUSTER under an open cursor, TRUNCATE after FETCH ALL, the cursor's answer, and DDL after CLOSE
+# (96), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7312 -> 7316 for the review of #2321: per node, a cursor closed before COMMIT and one open at COMMIT
+# leave no relcache reference leak warning (4), by collection over the cluster files.
+# cluster_tests 7316 -> 7321 for #2104: test_tablesample.py's 8 tests, which pinned the 0A000 refusal, become 13 that
+# pin the sample, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7321 -> 7354 for #2105's 33 tests in the new test_unlogged.py: CREATE UNLOGGED TABLE and its init
+# fork, the WAL of a load against a logged table's, DML, an index and a projection against heap, SET LOGGED, SET
+# UNLOGGED and SET ACCESS METHOD, a clean restart, a dedup parallel_copy, partitions, an immediate stop and what the
+# table reads and takes after it, and a second one. test_am_contracts.py keeps its test count: the two unlogged
+# refusals were assertions inside test_the_documented_refusals_change_nothing. By collection over the cluster files
+# (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7354 -> 7358 for #2105's review round: concurrent first writers after a crash in
+# test_unlogged.py (its premise, every session committing, every row once, one storage row). By collection over
+# the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7358 -> 7394 for #2166's 36 tests in the new test_moved_row_conflict.py: DO NOTHING at REPEATABLE
+# READ and SERIALIZABLE on a row compact_rewrite or recluster moved skips, as heap does; a row committed after the
+# snapshot still fails; a row merge_small_groups moved; a row moved twice; a scan under the old snapshot; the stale index entry reindexed away; the
+# rewrite's own inserts; frozen sources; a copy deleted afterwards; across the xid wraparound; and the catalog reads
+# of one DO NOTHING, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7394 -> 7424 for #2102's 30 tests in the new test_set_tablespace.py: an empty table moved and back,
+# a multi-group table with deletes against its heap copy, its storage id, its indexes, a second move and the files it
+# leaves, a projection, ALTER TABLE ALL IN TABLESPACE, a rollback inside and around the move, TRUNCATE, writes and a
+# rewrite after it, a standby and an immediate stop. test_am_contracts.py keeps its test count: the SET TABLESPACE
+# refusal was one assertion inside test_the_documented_refusals_change_nothing. By collection over the cluster files
+# (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7424 -> 7426 for #2102's review round: the visibility-map fork moves with the table (vm_is_visible
+# on blocks 1 to 9 of a vacuumed table, the same after the move) and its premise. By collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7426 -> 7474 for #2108's 48 tests in the new test_bitmap_scan.py: 9 premises, 13 plans (BRIN, GIN
+# twice, BitmapOr, BitmapAnd, lossy, nested loop, semi-join, parallel, cursor, isolation, and the buffer arm's two
+# lossy blocks), 19 answers compared with heap (BRIN three ways, GIN three ways, BitmapOr, BitmapAnd, lossy, two
+# rescans, parallel, prefetch on and off, writes in the transaction, a cursor, three isolation levels), 2 block
+# counts, the decode counter, 3 buffer checks and the crash count, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7474 -> 7476 for #2108's review round: the prefetch arm again inside a scalar subquery and a
+# MATERIALIZED CTE, which the executor-start walk reaches only through initPlans and subPlans. By collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7476 -> 7509 for #2318's 33 tests in test_parallel_copy_dedup.py: TRUNCATE, DROP, their
+# rollbacks, the non-transactional TRUNCATE, rewrites that keep the rows, and partitions. By collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7509 -> 7604 for #2115's 95 tests in the new test_create_with_options.py, one per check so a build
+# without the feature reports every red by name: the reader (2); each of the nine options given in CREATE TABLE ...
+# WITH, with its effect on the next write beside a control table (26); the row WITH writes equals set_options' and
+# stays out of pg_class.reloptions, default_table_access_method, a temporary table, IF NOT EXISTS and CREATE TABLE AS
+# (9); the refusals (8) and each of eight bad values refused alike by WITH, ALTER TABLE ... SET and set_options (8);
+# ALTER TABLE ... SET and RESET (15); a partitioned parent without pgcolumnar (2); the server-major premise (1); a
+# pgcolumnar parent's defaults reaching new partitions, PG 17 on (18); and a pg_dump round trip (6), by collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7604 -> 7645 for #2103's 41 tests in the new test_vacuum_full.py: VACUUM FULL against a heap copy
+# (rows, new storage, dead versions, size, VERBOSE counts, old catalog rows, relfrozenxid, pgcolumnar.vacuum's
+# layout), CLUSTER (order, zone-map pruning, indisclustered, a descending index, a bare CLUSTER, GiST), indexes and
+# a UNIQUE index, a projection, vacuumdb --full and clusterdb, a rollback and failures part way, the pending-trigger
+# and transaction-block controls, older snapshots and an immediate stop. test_native_repack.py stays one test and
+# test_rewrite_storage_oid.py keeps its cases: their VACUUM FULL and CLUSTER arms changed what they assert. By
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7645 -> 7667 for #2313: 22 tests in the new test_vacuum_vm_size.py (seven premises: the gapped
+# table's rows and highest block, three index-only plans, the vm_selftest growth, the writes after VACUUM; three
+# VACUUM retry budgets, the fork's size on the gapped table, its index-only answer, the heap fetches past and below the
+# bound, the dense table's 0 heap fetches, TRUNCATE false, the shrink, the high bit, the shrunk table's 0 heap
+# fetches, and three answers after writes). By collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+# cluster_tests 7667 -> 7669 for #2313's review round: a premise that the server runs at wal_level replica or above,
+# and that no backend is terminated by a signal during the shrinking VACUUM (the truncation, taken under
+# PROC_IN_VACUUM, aborted every cassert build). By collection over the cluster files (the complement of NO_CLUSTER,
+# as ci.yml derives it).
+# cluster_tests 7669 -> 7677 for #2313's second review round: VACUUM (TRUNCATE false) keeps the fork within the
+# bound, and a VACUUM with a reader holding the table open does not wait for the truncation's lock, with their
+# five premises and the shrink once the reader is gone. By collection over the cluster files (the complement of
+# NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7677 -> 7712 for #2114's 35 tests in the new test_parquet_text_types.py: export_parquet then
+# import_parquet, read_parquet and a foreign table read an unconstrained numeric (NaN, both infinities, a 300-digit
+# scale, 40-digit integers), numeric(50,20), numeric(12,4), json (its text exactly), jsonb and numeric[] back equal
+# to the source; a declared typmod rounds or raises 22003; text that is not a value raises 22P02, and a text column
+# into integer is still refused; pyarrow's DECIMAL(38,10), JSON-tagged and plain string columns import, and pyarrow
+# reads the export as strings, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 7712 -> 7717 for jdatcmd's review of #2327: test_parquet_text_types.py's five arms over a BYTE_ARRAY
+# cell with an embedded NUL and one with invalid UTF-8, each into numeric and jsonb (22021, as text gives, the premise),
+# by collection over the cluster files.
+# cluster_tests 7717 -> 7750 for #2106's 33 tests in the new test_publication_guard.py: the test_decoding check, five
+# premises, the refusals of a named pgcolumnar table (CREATE, a heap table beside it, ADD TABLE, SET TABLE, a partitioned
+# parent, an inheritance parent, ONLY accepted), heap tables with no notice, the schema and FOR ALL TABLES warnings with
+# the name cap and the catalog count, and the two pinned gaps, by collection over the cluster files (the complement of
+# NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7750 -> 7794 for #2109's 44 tests in the new test_parquet_bind_by_name.py: read_parquet and the
+# Parquet foreign table bind declared columns by name (swapped same-type names, a subset, another order, a missing
+# name 42703, a shared name 42702, one file column bound twice 42701, a composite's field names 42804, quoted and
+# name_ci case, dotted nested paths, a directory that adds a column, field ids ignored by name, match_by position)
+# and import_parquet stays positional, by collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+# cluster_tests 7794 -> 7812 for #2122's 18 tests in the new test_parquet_float16.py: a pyarrow FLOAT16 column holding
+# all 65536 half-precision bit patterns and 4 NULLs reads into real and double precision through read_parquet (PLAIN
+# and dictionary-encoded), import_parquet and a foreign table, equal by md5 to Python's float16 -> float32 conversion;
+# parquet_schema advises real; literal edge values, NULLs and a list into real[]; integer is refused with 42804 and
+# bytea still reads the raw bytes, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 7812 -> 7865 for #2125: 51 tests in the new test_parquet_encodings.py (three premises, 26
+# encoding x physical type x page version reads against pyarrow, the wide file through read_parquet,
+# import_parquet and the foreign table, four DuckDB v2 tests, a hand-built control page, eleven malformed pages,
+# the 0A000 refusal and two survival checks) and two in test_fuzz_parquet.py (the encoding seeds read, and the
+# payload sweep ran), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7865 -> 7927 for #2116's 62 tests in the new test_parquet_export_codecs.py: each codec's export reads back
+# equal to the source through read_parquet, import_parquet and pyarrow and names its codec in every chunk;
+# zstd and level sizes, dictionary encoding on and off, parallel_export_parquet with the same options, and
+# 22023/22004 refusals, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 7927 -> 7959 for #2110's 32 tests in the new test_parallel_copy_csv.py: parallel_copy reads CSV
+# and takes COPY's options (quoted newlines with the text splitter's cuts inside quotes, NULL and empty strings,
+# force_not_null and force_null, the header with 1 and 4 workers and 'match', a custom delimiter, quote, escape and
+# NULL, text format options, a quoted CR before the first line end, LATIN1 and SJIS, an unterminated quote, dedup
+# and the refusals), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7959 -> 8057 for #2120's 98 tests in the new test_parquet_skip_index.py: 7 premises, 4 DuckDB
+# cross-checks, 18 counters (bloom, text statistics, collation, IS NULL, the page-index fallback), 5 pages-skipped
+# arms, the list-column arm, the rows-removed arm, 44 answers compared with a full scan, 17 malformed indexes and
+# the crash count, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8057 -> 8063 for #2120's review round: text bounds on both sides of 0x80 (jdatcmd's mutant S1, a
+# signed pq_bytes_cmp), a premise, three answers compared with a full scan, a skip count and a bloom count, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8063 -> 8095 for #2332: 32 tests in the new test_parquet_level_bounds.py (six premises, six reads
+# of the intact and REQUIRED files against pyarrow, ten malformed files refused through read_parquet, three
+# import_parquet, three foreign-table and two iceberg_scan tests, and two survival checks), by collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8095 -> 8143 for #2111's 48 tests in the new test_cluster_key_types.py: each of cluster,
+# cluster_hilbert, recluster and recluster_hilbert accepts a text, a uuid and a numeric key, keeps every row and
+# tightens that column; numeric past float8's range, empty and NULL text, char padding, a varchar domain, an
+# all-NULL key, a nondeterministic ICU collation; jsonb still refused, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7996 -> 7998 for #2272 in test_statement_self_visibility.py: with the custom scan off, a premise that
 # the function's query is a Parallel Seq Scan in workers, and the UPDATE calling it runs and answers as serially.
 # restated after the merge of origin/main 8483d495 (#2300, #2302, #2308): 7032 + 2 = 7034.
 # restated after the merge of origin/main 4dde928f (#2305, #2307): 7063 + 2 = 7065.
-cluster_tests 7065
+cluster_tests 8145

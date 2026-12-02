@@ -207,7 +207,7 @@ materialize_projection(Relation rel, char *projname, ArrayType *colsArr,
 					   ArrayType *sortArr)
 {
 	Oid			relid = RelationGetRelid(rel);
-	uint64		storageId = PgColumnarStorageId(rel);
+	uint64		storageId;
 	List	   *existing;
 	PgColumnarProjection proj;
 	ListCell   *lc;
@@ -215,6 +215,9 @@ materialize_projection(Relation rel, char *projname, ArrayType *colsArr,
 	int			i,
 				j;
 
+	/* not under the storage 0 of a table a crash reset (#2105) */
+	(void) PgColumnarPrepareUnloggedWrite(rel);
+	storageId = PgColumnarStorageId(rel);
 	existing = PgColumnarListProjections(storageId);
 	record_base_projection(rel, storageId, existing);
 	/* re-read so the base row is included when picking the next id / name check */
@@ -599,6 +602,86 @@ PgColumnarRerecordProjectionsAfterRewrite(Oid relid)
 }
 
 /*
+ * PgColumnarMaterializeDeclaredProjections (#2105)
+ *		Record every declared projection that is not recorded under the
+ *		relation's current storage id, back-filled from the rows it holds.
+ *
+ * For an unlogged table moving off the storage 0 a crash left it with
+ * (PgColumnarPrepareUnloggedWrite). The new storage holds no rows, so the
+ * back-fill reads nothing, and the caller's lock keeps every other writer out
+ * until it commits, which is why this takes no lock on the table itself, unlike
+ * PgColumnarRerecordProjectionsAfterRewrite: its ShareLock would wait on the
+ * ROW EXCLUSIVE lock of a writer queued behind the caller. A declaration that
+ * no longer resolves is skipped with the same WARNING that function gives, and
+ * stays for pgcolumnar.rebuild_projections(). Any other error is the writer's.
+ */
+void
+PgColumnarMaterializeDeclaredProjections(Relation rel)
+{
+	Oid			relid = RelationGetRelid(rel);
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarListProjectionDeclarations(relid))
+	{
+		PgColumnarProjectionDeclaration *d =
+			(PgColumnarProjectionDeclaration *) lfirst(lc);
+		ListCell   *lc2;
+		bool		present = false;
+
+		foreach(lc2, PgColumnarListProjections(PgColumnarStorageId(rel)))
+		{
+			PgColumnarProjection *p = (PgColumnarProjection *) lfirst(lc2);
+
+			if (p->projectionId > 0 && strcmp(p->name, d->name) == 0)
+				present = true;
+		}
+		if (present)
+			continue;
+		if (!declaration_resolves(relid, d->columns) ||
+			!declaration_resolves(relid, d->sortKey))
+		{
+			ereport(WARNING,
+					(errcode(ERRCODE_UNDEFINED_COLUMN),
+					 errmsg("could not restore projection \"%s\" on \"%s\" after crash recovery",
+							d->name, projection_hint_relname(relid)),
+					 errdetail("Its declaration names a column the table no longer has.")));
+			continue;
+		}
+		materialize_projection(rel, d->name, d->columns, d->sortKey);
+		CommandCounterIncrement();
+	}
+}
+
+/*
+ * projection_declared_on_reset_table (#2105)
+ *		Is projname declared on a table that a crash reset and nothing has
+ *		written to since? Its projection rows are under the storage the crash
+ *		emptied, and are recorded again by the first write, so until then the
+ *		projection reads as empty rather than absent.
+ */
+static bool
+projection_declared_on_reset_table(Relation rel, const char *projname)
+{
+	PgColumnarMetapage meta;
+	ListCell   *lc;
+
+	if (rel->rd_rel->relpersistence != RELPERSISTENCE_UNLOGGED)
+		return false;
+	PgColumnarReadMetapage(rel, &meta);
+	if (!meta.unloggedReset)
+		return false;
+	foreach(lc, PgColumnarListProjectionDeclarations(RelationGetRelid(rel)))
+	{
+		PgColumnarProjectionDeclaration *d =
+			(PgColumnarProjectionDeclaration *) lfirst(lc);
+
+		if (strcmp(d->name, projname) == 0)
+			return true;
+	}
+	return false;
+}
+
+/*
  * pgcolumnar.drop_projection(rel, name)
  *		Drop a declared projection. The base projection cannot be dropped.
  */
@@ -653,6 +736,8 @@ pgcolumnar_drop_projection(PG_FUNCTION_ARGS)
 	 * catalog row. Readers are not blocked.
 	 */
 	rel = table_open(relid, ShareRowExclusiveLock);
+	/* a table a crash reset records its projections only once it moves (#2105) */
+	(void) PgColumnarPrepareUnloggedWrite(rel);
 	storageId = PgColumnarStorageId(rel);
 	existing = PgColumnarListProjections(storageId);
 
@@ -925,6 +1010,20 @@ pgcolumnar_read_projection(PG_FUNCTION_ARGS)
 			proj = p;
 			break;
 		}
+	}
+	if (proj == NULL && projection_declared_on_reset_table(rel, projname))
+	{
+		/* empty, as the table is, until the first write records it (#2105) */
+		retdesc = CreateTemplateTupleDesc(1);
+		TupleDescInitEntry(retdesc, 1, "row", TEXTOID, -1, 0);
+		oldContext = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
+		tupstore = tuplestore_begin_heap(true, false, work_mem);
+		rsinfo->returnMode = SFRM_Materialize;
+		rsinfo->setResult = tupstore;
+		rsinfo->setDesc = retdesc;
+		MemoryContextSwitchTo(oldContext);
+		table_close(rel, AccessShareLock);
+		return (Datum) 0;
 	}
 	if (proj == NULL || proj->projectionId == 0)
 		ereport(ERROR,

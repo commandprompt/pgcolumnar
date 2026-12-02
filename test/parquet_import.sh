@@ -82,10 +82,12 @@ check "a narrower numeric in the column list rounds each value as a cast does" \
 	"$(q "SELECT string_agg(amount::text, ',' ORDER BY id) FROM pgcolumnar.read_parquet('$PQ_DOCDIR/events.parquet')
 		AS t(id bigint, ts timestamptz, region text, customer_id bigint, order_id bigint, amount numeric(10,1))
 		WHERE id IN (1, 5)")" "0.0,0.1"
-check "a column list with customer_id and order_id swapped returns each value under the other name" \
+# By name since #2109: before, the reader bound by position and this list
+# returned each value under the other name, with no error (pinned by #2196).
+check "a column list with customer_id and order_id swapped returns each column under its own name" \
 	"$(q "SELECT customer_id || '|' || order_id FROM pgcolumnar.read_parquet('$PQ_DOCDIR/events.parquet')
 		AS t(id bigint, ts timestamptz, region text, order_id bigint, customer_id bigint, amount numeric(12,2))
-		WHERE id = 1")" "100001|1001"
+		WHERE id = 1")" "1001|100001"
 check "the how-to's Parquet read example runs on the file that export wrote" \
 	"$(run_doc how-to.md '## Read and write Parquet' 1)" "ok"
 # The object-storage block reads and writes s3://bucket/events.parquet. run_doc

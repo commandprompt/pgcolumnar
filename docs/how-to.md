@@ -38,17 +38,28 @@ tables on `pgcolumnar`.
 `COPY` and multi-row `INSERT` both work. A bulk load writes best in large
 transactions, because each transaction seals its own row groups.
 
+<!-- doc-run: fixture
+COPY (SELECT g, now() - g * interval '1 minute',
+             (ARRAY['eu', 'us', 'apac'])[1 + g % 3], 1000 + g % 97, 100000 + g, g / 100.0
+        FROM generate_series(1, 5000) g)
+  TO '/data/events.csv' WITH (FORMAT csv, HEADER true);
+COPY (SELECT g, now() - g * interval '1 minute',
+             (ARRAY['eu', 'us', 'apac'])[1 + g % 3], 1000 + g % 97, 100000 + g, g / 100.0
+        FROM generate_series(5001, 10000) g)
+  TO '/data/events.txt';
+-->
 ```sql
 COPY events FROM '/data/events.csv' WITH (FORMAT csv, HEADER true);
 ```
 
 Load a local file in parallel with a pool of background writers.
-`parallel_copy` reads COPY text format only, with no header line, so give it a
-text file rather than the CSV file above.
+`parallel_copy` takes `COPY`'s format options, so it loads the CSV file above
+as `COPY` does, header line and all (#2110).
 
 ```sql
-SELECT pgcolumnar.parallel_copy('events', '/data/events.txt');   -- workers auto
-SELECT pgcolumnar.parallel_copy('events', '/data/events.txt', 4);
+SELECT pgcolumnar.parallel_copy('events', '/data/events.csv', 4,
+                                format => 'csv', header => true);
+SELECT pgcolumnar.parallel_copy('events', '/data/events.txt');   -- text format, workers auto
 ```
 
 Set two server settings first. Both take effect only after a restart.
@@ -136,6 +147,10 @@ curve rather than converting it back.
 
 **A different key reverts to Z-order**, and the column order is part of the key:
 
+<!-- doc-run: fixture
+CREATE TABLE h (a int, b int) USING pgcolumnar;
+INSERT INTO h SELECT g % 100, g / 100 FROM generate_series(1, 10000) g;
+-->
 ```sql
 SELECT pgcolumnar.cluster_hilbert('h', 'a', 'b');   -- sorted_kind: hilbert
 SELECT pgcolumnar.recluster('h', 'a', 'b');         -- sorted_kind: hilbert
@@ -146,10 +161,23 @@ That is what keeps "sticky" from meaning "unescapable". To move a Z-ordered tabl
 onto Hilbert, or to keep Hilbert while changing the key, name the verb:
 `pgcolumnar.recluster_hilbert`.
 
-`cluster` and `recluster` take at most eight key columns, and each must be a
-boolean, an integer, a floating-point, a `date` or a timestamp. They do not take
-`numeric` or `text`. Sort on a `numeric` or `text` column with
-`pgcolumnar.vacuum_sorted` instead.
+`cluster` and `recluster` take at most eight key columns. These key types are
+accepted:
+
+- boolean, integer and floating-point;
+- `numeric`, `date`, timestamp and `uuid`;
+- `text`, `varchar` and `char`;
+- a domain over any of these.
+
+- A `text` key orders by its first 8 bytes. That is the order of the C
+  collation. Under any other collation it places rows close together without
+  following the collation's order, so its filters skip fewer groups than under
+  C. Rows always stay correct.
+- A `numeric` key orders as `double precision`. A value beyond that range sorts
+  at the end, and values that differ only past its precision sort together.
+- A `uuid` key orders by its first 8 bytes, which is exactly how uuids compare.
+
+For other key types, sort with `pgcolumnar.vacuum_sorted` instead.
 
 **Tuning.** Sort on the column your selective queries filter on. A sort is a
 trade-off: it groups one dimension tightly while spreading the others. For a live
@@ -184,6 +212,12 @@ A serial inner Hash Join can push the dimension keys into the fact-table scan.
 The scan drops chunk groups outside the build-side key range.
 It also rejects rows whose keys are absent from a Bloom filter of those keys.
 
+<!-- doc-run: fixture
+CREATE TABLE dim (k int PRIMARY KEY);
+CREATE TABLE fact (k int, amount numeric(12,2)) USING pgcolumnar;
+INSERT INTO dim SELECT g FROM generate_series(1, 100, 10) g;
+INSERT INTO fact SELECT g % 1000, g / 100.0 FROM generate_series(1, 100000) g;
+-->
 ```sql
 EXPLAIN (ANALYZE) SELECT sum(amount) FROM fact JOIN dim ON fact.k = dim.k;
 ```
@@ -232,6 +266,14 @@ Per device, choose one of two forms.
 
 To answer it fast for many devices, add a btree on the device and the timestamp:
 
+<!-- doc-run: fixture
+CREATE TABLE readings (device int, ts timestamptz, v float8) USING pgcolumnar;
+INSERT INTO readings
+SELECT g % 10, timestamptz '2026-10-01 00:00+00' + g * interval '1 minute', g % 50
+  FROM generate_series(1, 1440) g;
+CREATE TABLE devices (device int PRIMARY KEY);
+INSERT INTO devices SELECT generate_series(0, 9);
+-->
 ```sql
 CREATE INDEX readings_device_ts ON readings (device, ts);
 ```
@@ -490,6 +532,18 @@ Every partition that it creates is columnar. It continues from the highest
 existing upper bound, so the partitions stay contiguous, and a second call
 creates nothing.
 
+On PostgreSQL 17 and later, give the parent the `pgcolumnar` access method and
+its storage options, and every new partition starts with them:
+
+<!-- doc-run: needs: PostgreSQL 17 or later -->
+```sql
+CREATE TABLE readings_by_day (ts timestamptz NOT NULL, device int, value float8)
+    PARTITION BY RANGE (ts) USING pgcolumnar
+    WITH (compression = 'zstd', ttl_column = 'ts', ttl_interval = '7 days');
+
+SELECT pgcolumnar.partition_create_ahead('readings_by_day', '1 day', 3);
+```
+
 It takes `SHARE UPDATE EXCLUSIVE` on the parent, not `ACCESS EXCLUSIVE`, so
 queries and inserts on the table continue while it runs.
 
@@ -558,6 +612,7 @@ them as `postgresql-N-hll` and `postgresql-N-tdigest`. Tested with hll 2.19 on
 PostgreSQL 15 to 18 and tdigest 1.4.3 on PostgreSQL 15 to 19. hll 2.19 does not
 build against PostgreSQL 19.
 
+<!-- doc-run: needs: the hll and tdigest extensions -->
 ```sql
 CREATE EXTENSION hll;
 CREATE EXTENSION tdigest;
@@ -584,6 +639,7 @@ so, and without it the partitions it makes are not columnar.
 Before you start: install pg_partman (PGDG ships it as `postgresql-N-partman`),
 and create it in its own schema.
 
+<!-- doc-run: needs: the pg_partman extension -->
 ```sql
 CREATE SCHEMA partman;
 CREATE EXTENSION pg_partman SCHEMA partman;
@@ -592,12 +648,14 @@ CREATE EXTENSION pg_partman SCHEMA partman;
 1. Make columnar the default access method where pg_partman runs. A database
    setting is the simplest place.
 
+<!-- doc-run: needs: the pg_partman extension -->
 ```sql
 ALTER DATABASE mydb SET default_table_access_method = 'pgcolumnar';
 ```
 
 2. Create the parent and hand it to pg_partman.
 
+<!-- doc-run: needs: the pg_partman extension -->
 ```sql
 CREATE TABLE metrics (ts timestamptz NOT NULL, v float8)
     PARTITION BY RANGE (ts);
@@ -606,6 +664,7 @@ SELECT partman.create_parent('public.metrics', 'ts', '1 day', p_premake := 4);
 
 3. Set the retention, and run maintenance on a schedule.
 
+<!-- doc-run: needs: the pg_partman extension -->
 ```sql
 UPDATE partman.part_config
    SET retention = '90 days', retention_keep_table = false
@@ -714,6 +773,7 @@ the move. Some values have no Parquet form, such as `infinity` in a `date` or
 `timestamp` column, or `NaN` in a `numeric(p,s)` column. A partition that holds
 one is not moved: the function fails and the rows stay where they were (#2078). See [Import and export type coverage](limitations.md#import-and-export-type-coverage).
 
+<!-- doc-run: needs: an S3 object store, and the partition pg_partman creates -->
 ```sql
 CREATE SERVER cold FOREIGN DATA WRAPPER pgcolumnar_parquet
   OPTIONS (endpoint 'https://s3.example.com', region 'us-east-1');
@@ -756,6 +816,7 @@ query on the parent would otherwise make every new query wait behind the move.
 When the wait runs out, the move fails with `55P03` and the rows stay where they
 were:
 
+<!-- doc-run: needs: an S3 object store, and the partition pg_partman creates -->
 ```sql
 SELECT pgcolumnar.tier_partition('metrics_2026_01', 'cold',
                                  's3://archive/metrics/2026_01.parquet',
@@ -907,14 +968,18 @@ fast no-op, so the daemon does not churn storage.
 ## Read and write Parquet
 
 Read a Parquet file directly, inspect its schema, or load it into a table.
-`read_parquet` needs every column of the file in its column list, in the file's
-order. `parquet_schema` lists them. It matches columns by position, not by name,
-so a list with two columns of one type swapped returns each value under the other
-name. A narrower `numeric` rounds without an error: `amount numeric(10,1)`
+`read_parquet` matches each column in its list to the file column of the same
+name (#2109). So the list can name any of the file's columns, in any order.
+`parquet_schema` lists them, with the type to declare for each. A name the file
+lacks is an error that names it; `match_by => 'position'` binds the list by
+position instead, as the reader did before. A narrower `numeric` rounds without an error: `amount numeric(10,1)`
 returns `0.0` for a stored `0.01`, as a cast to `numeric(10,1)` does. A
 `varchar(n)` too short for a value refuses it instead. See
 [Reading external Parquet](sql-reference.md#reading-external-parquet).
 
+<!-- doc-run: fixture
+SELECT pgcolumnar.export_parquet('events', '/data/events.parquet');
+-->
 ```sql
 SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet')
   AS t(id bigint, ts timestamptz, region text,
@@ -930,6 +995,14 @@ SELECT pgcolumnar.export_parquet('events', '/data/events.parquet');
 SELECT pgcolumnar.parallel_export_parquet('events', '/data/events_out', 4);
 ```
 
+An export is compressed with Snappy and dictionary-encodes the columns where that
+is smaller. For a smaller file, ask for zstd. A level trades write time for size.
+
+```sql
+SELECT pgcolumnar.export_parquet('events', '/data/events.parquet',
+                                 compression => 'zstd', compression_level => 9);
+```
+
 Expose a Parquet file, directory, or Hive layout as a foreign table.
 
 ```sql
@@ -942,7 +1015,7 @@ CREATE FOREIGN TABLE events_parquet (id bigint, ts timestamptz, region text)
 directory, and `read_parquet` or the foreign table reads the directory back as one
 relation. Each worker takes one background worker slot, so the worker count must
 fit `max_worker_processes`. See
-[the SQL reference](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-returns-bigint)
+[the SQL reference](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-compression-text-default-snappy-compression_level-integer-default-null-dictionary-boolean-default-true-returns-bigint)
 for how many fit.
 
 **Tuning.** Project only the columns you need, because the reader reads only those
@@ -961,14 +1034,20 @@ stream format and the Arrow IPC file format, which includes Feather v2.
 ```sql
 SELECT pgcolumnar.export_arrow('events', '/data/events.arrows');
 SELECT pgcolumnar.import_arrow('events', '/data/events.arrows');
-SELECT pgcolumnar.import_arrow('events', '/data/events.arrow');  -- IPC file or Feather v2
+```
+
+`import_arrow` reads a file in the IPC file format, or Feather v2, the same way:
+
+<!-- doc-run: needs: an Arrow IPC file or Feather v2 file -->
+```sql
+SELECT pgcolumnar.import_arrow('events', '/data/events.arrow');
 ```
 
 To read an export with pyarrow, use `pyarrow.ipc.open_stream`. The export has no
 file footer, so `pyarrow.ipc.open_file` and Feather readers refuse it.
 
 **Tuning.** Use Arrow to exchange data with an in-process analytic engine without
-a Parquet encode step. Use Parquet for durable, compressed files.
+a Parquet encode step. Use Parquet for durable files, which the export compresses.
 
 ## Use object storage
 
@@ -977,6 +1056,7 @@ The Parquet functions, `export_arrow` and the Iceberg reader accept an `s3://`,
 `file_split_offsets` and `parallel_copy` read local files only. Credentials come
 from the server process environment.
 
+<!-- doc-run: needs: an S3 object store -->
 ```sql
 SELECT * FROM pgcolumnar.read_parquet('s3://bucket/events.parquet')
   AS t(id bigint, ts timestamptz, region text,
@@ -1006,6 +1086,7 @@ buckets require.
 
 Read an Iceberg table at its current snapshot from a metadata path.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT region, sum(amount) FROM pgcolumnar.iceberg_scan(
   '/warehouse/db/events/metadata/00042.metadata.json')
@@ -1034,6 +1115,7 @@ same allow-list as every other remote access.
 
 Name a table by catalog, namespace, and table instead of a metadata path.
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 SELECT * FROM pgcolumnar.iceberg_rest_scan(
   'https://catalog.example.com', 'analytics', 'events')
@@ -1055,6 +1137,7 @@ kept in `pg_user_mapping` where it is not world-readable. The role needs `USAGE`
 on the server. On a multi-warehouse catalog, add a `warehouse` server option; it
 is sent on the config request.
 
+<!-- doc-run: needs: an Iceberg REST catalog, and a role named analyst -->
 ```sql
 CREATE SERVER cat FOREIGN DATA WRAPPER pgcolumnar_iceberg_catalog
   OPTIONS (catalog_uri 'https://catalog.example.com', warehouse 'analytics_wh');
@@ -1068,6 +1151,7 @@ SELECT * FROM pgcolumnar.iceberg_rest_scan('cat', 'analytics', 'events')
 A user mapping may carry OAuth2 client credentials rather than a static token.
 The catalog then mints a short-lived bearer.
 
+<!-- doc-run: needs: an Iceberg REST catalog, and a role named analyst -->
 ```sql
 CREATE USER MAPPING FOR analyst SERVER cat OPTIONS (
   oauth_client_id 'app', oauth_client_secret 's3cr3t', oauth_scope 'catalog');
@@ -1084,6 +1168,7 @@ a log line.
 foreign-data wrapper gives Iceberg a predicate-bearing scan that prunes whole
 files.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 CREATE SERVER ice FOREIGN DATA WRAPPER pgcolumnar_iceberg;
 CREATE FOREIGN TABLE events (id bigint, region text, amount int)
@@ -1175,10 +1260,11 @@ Grouped aggregation over a join is not this path.
 
 Inspect physical layout, sort quality, and query plans.
 
+<!-- doc-run: needs: PostgreSQL 18 or later -->
 ```sql
 SELECT * FROM pgcolumnar.stats('events');          -- per-row-group rows, dead rows, size
 SELECT * FROM pgcolumnar.sort_status('events');    -- sorted vs appended groups
-SELECT pgcolumnar.analyze('events');               -- refresh planner statistics
+SELECT pgcolumnar.analyze('events');               -- refresh planner statistics (PostgreSQL 18+)
 EXPLAIN (ANALYZE) SELECT sum(amount) FROM events WHERE region = 'eu';
 ```
 

@@ -319,7 +319,8 @@ def test_the_row_size_limit_under_a_lowered_setting(pgc_conn, expect):
                  f"INSERT INTO lv_sp VALUES ('x', NULL, NULL, NULL), {OVR}", "ROLLBACK TO SAVEPOINT s",
                  "INSERT INTO lv_sp VALUES ('k2', NULL, NULL, NULL)", "COMMIT")
     c = _Session(pgc_conn, LIM, "BEGIN", "INSERT INTO lv_spc VALUES ('k1', NULL, NULL, NULL)", "SAVEPOINT s",
-                 "ROLLBACK TO SAVEPOINT s", "INSERT INTO lv_spc VALUES ('x', NULL, NULL, NULL)",
+                 "ROLLBACK TO SAVEPOINT s",
+                 "INSERT INTO lv_spc VALUES ('x', NULL, NULL, NULL), ('y', NULL, NULL, (1 / (0 * random())::int)::text)",
                  "ROLLBACK TO SAVEPOINT s", "INSERT INTO lv_spc VALUES ('k2', NULL, NULL, NULL)", "COMMIT")
     rows = _one(pgc_conn, "SELECT string_agg(k, ',' ORDER BY k) || ',' || count(a) FROM lv_sp")
     expect.text(f"{','.join(s.states)}|{s.error()}|{rows}",
@@ -328,7 +329,7 @@ def test_the_row_size_limit_under_a_lowered_setting(pgc_conn, expect):
     ctl = _one(pgc_conn, "SELECT string_agg(k, ',' ORDER BY k) FROM lv_spc")
     used = _one(pgc_conn, "SELECT (max(ctid) > '(1,0)'::tid) FROM lv_spc")
     expect.text(f"{c.error()}|{ctl}|{used}",
-                "ok|k1,k2|True", "premise: the control's rows are the same, and its first write in the savepoint used up row numbers")
+                "22012|division by zero|k1,k2|True", "premise: the control's rows are the same, and its first write in the savepoint used up row numbers")
     expect.text(_one(pgc_conn, "SELECT string_agg(k || ctid::text, ',' ORDER BY k) FROM lv_sp"),
                 _one(pgc_conn, "SELECT string_agg(k || ctid::text, ',' ORDER BY k) FROM lv_spc"),
                 "a refused row reserves no row numbers: each row's item pointer equals the control's")

@@ -943,6 +943,15 @@ PgColumnarGetWriteState(Relation rel)
 		break;
 	}
 
+	/*
+	 * An unlogged table that crash recovery reset names storage 0 until a
+	 * writer moves it to a fresh id (#2105). That move records the declared
+	 * projections, which can open write states of its own, so look again
+	 * afterwards rather than add a second state for this relation.
+	 */
+	if (PgColumnarPrepareUnloggedWrite(rel))
+		return PgColumnarGetWriteState(rel);
+
 	if (PgColumnarWriteContext == NULL)
 		PgColumnarWriteContext = AllocSetContextCreate(TopTransactionContext,
 													 "columnar write",
@@ -4330,6 +4339,22 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 				PgColumnarExtentNote(writeState->relid, writeState->storageId,
 									 z->columnIndex, z);
 		}
+
+	/*
+	 * This flush ends the reservation, so hand back the row numbers it did not
+	 * use (#2180). Rows take stripeFirstRowNumber + stripeRowCount in order, and
+	 * stripeRowCount only grows within a reservation, so no number at or past
+	 * that point was handed out as an item pointer. A kept flush (#1360) keeps
+	 * its reservation and may still hand out those numbers, so it gives back
+	 * nothing; a kept buffer later dropped by the subtransaction callback keeps
+	 * its gap.
+	 */
+	if (!keep && writeState->haveReservation)
+		PgColumnarGiveBackRowNumbers(rel,
+									 writeState->stripeFirstRowNumber +
+									 (uint64) writeState->stripeRowLimit,
+									 writeState->stripeFirstRowNumber +
+									 writeState->stripeRowCount);
 
 	table_close(rel, RowExclusiveLock);
 

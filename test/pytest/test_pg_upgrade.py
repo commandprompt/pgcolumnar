@@ -3,9 +3,10 @@
 
 pg_upgrade carries relation files and the pgcolumnar.* catalogs to a new major. A
 cluster on the OLD major gets a columnar table with non-default options, deletes and an
-index; an empty cluster on the NEW major, the extension installed on both, is upgraded
-in place of it; and the rows, their content, the options, the index and writability
-must all survive. The index arm runs with the columnar scan off: right after pg_upgrade
+index, and a publication holding a published heap table converted to pgcolumnar (#2106);
+an empty cluster on the NEW major, the extension installed on both, is upgraded in place
+of it; and the rows, their content, the options, the index, writability and the
+publication's member must all survive. The index arm runs with the columnar scan off: right after pg_upgrade
 there are no planner statistics, and the planner took the columnar scan for the range,
 so without that the arm never touched the index.
 
@@ -140,6 +141,20 @@ def test_pg_upgrade_preserves_a_columnar_table(pgc_cluster, expect):
         expect.text("yes" if isinstance(old_count, int) and old_count > 0 else "no", "yes",
                     "old cluster has rows to preserve")
         expect.text(old_opts, "4000/800/zstd", "old cluster recorded non-default options")
+        # A publication that already holds a pgcolumnar table (#2106, review of #2325): a
+        # published heap table converted with SET ACCESS METHOD stays published, and
+        # pg_upgrade replays the membership as ALTER PUBLICATION ... ADD TABLE ONLY. Without
+        # the guard's binary-upgrade exemption the whole upgrade fails on it. No
+        # wal_level=logical: CREATE PUBLICATION only warns without it.
+        _run(old_port, "CREATE TABLE pub_t (id int PRIMARY KEY, v text)",
+             "INSERT INTO pub_t SELECT g, 'r' || g FROM generate_series(1, 100) g",
+             "CREATE PUBLICATION pub_up FOR TABLE pub_t",
+             "ALTER TABLE pub_t SET ACCESS METHOD pgcolumnar")
+        member = ("SELECT p.pubname || ':' || p.tablename || ':' || a.amname FROM pg_publication_tables p "
+                  "JOIN pg_class c ON c.oid = format('%I.%I', p.schemaname, p.tablename)::regclass "
+                  "JOIN pg_am a ON a.oid = c.relam WHERE p.pubname = 'pub_up'")
+        expect.text(_q(old_port, member), "pub_up:pub_t:pgcolumnar",
+                    "premise: before the upgrade a publication lists the converted pgcolumnar table")
         _ctl(old_bin, old_data, "stop")
 
         _cluster(new_bin, new_data, new_port)
@@ -168,6 +183,9 @@ def test_pg_upgrade_preserves_a_columnar_table(pgc_cluster, expect):
         expect.num(_q(new_port, "SELECT count(*) FROM c"), old_count, "row count preserved")
         expect.text(_q(new_port, content), old_hash, "content preserved byte for byte")
         expect.text(_q(new_port, opts), old_opts, "per-table options preserved")
+        expect.text(_q(new_port, member), "pub_up:pub_t:pgcolumnar",
+                    "the publication still lists the converted pgcolumnar table")
+        expect.num(_q(new_port, "SELECT count(*) FROM pub_t"), 100, "and the published table keeps its rows")
         with psycopg.connect(f"host=127.0.0.1 port={new_port} user=postgres dbname=postgres", autocommit=True) as c:
             c.execute("SET enable_seqscan = off")
             c.execute("SET pgcolumnar.enable_custom_scan = off")
