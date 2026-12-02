@@ -882,6 +882,20 @@ true until the next version shipped.
   table's next row number forward so the #2073 tests can start near the end.
   docs/limitations.md. `test/row_number_giveback.sh` and
   `test_row_number_giveback.py`; the #2073 arms of `native_writer` use the hook.
+- Lazy `VACUUM` no longer grows a columnar table's visibility map with its highest
+  row number (#2313). The fork holds two bits per synthetic block (row number /
+  291), so it reached the highest block an all-visible row group covers. Row
+  numbers are not dense: 1300 rows past gaps left by short transactions (before
+  #2180) gave a 529 MB fork after one `VACUUM`, and rolled-back writes still
+  leave such gaps. `VACUUM` now sets bits only
+  below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) pages of the fork, and
+  truncates a longer fork to that bound, WAL-logged as `RelationTruncate` logs a
+  VM truncation, under an AccessExclusiveLock it takes only if it is free.
+  `VACUUM (TRUNCATE false)` and the `vacuum_truncate` storage parameter skip the
+  truncation. That fork is 8 kB after the next `VACUUM`. An index-only scan
+  fetches the rows past the bound: 100,000 such rows took 152 ms against 9.5 ms
+  with their bits set. A dense table keeps every bit.
+  `test/vacuum_vm_size.sh` and `test_vacuum_vm_size.py`.
 - Every SQL example in docs/how-to.md, docs/user-guide.md and
   docs/sql-reference.md now runs as written on a fresh database, or says what
   it needs (#2093). A new suite, `test/docs_sql_blocks.sh`, and its twin
