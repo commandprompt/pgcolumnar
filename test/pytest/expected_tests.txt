@@ -2999,4 +2999,6 @@ guard_tests 915
 # each of twelve arms (six cursor shapes, the custom scan on and off) a plan premise, TRUNCATE, ALTER COLUMN TYPE,
 # CREATE INDEX and CLUSTER under an open cursor, TRUNCATE after FETCH ALL, the cursor's answer, and DDL after CLOSE
 # (96), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7312
+# cluster_tests 7312 -> 7316 for the review of #2321: per node, a cursor closed before COMMIT and one open at COMMIT
+# leave no relcache reference leak warning (4), by collection over the cluster files.
+cluster_tests 7316

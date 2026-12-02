@@ -125,6 +125,37 @@ def _arm(dsn, arm):
     return r
 
 
+# ---- the End close (jdatcmd, review of #2321) ----------------------------------
+# Begin takes a relcache reference that End must give back. An End that never closes it
+# leaves every answer right and leaks the reference, which the server reports with a
+# WARNING to the client: "relcache reference leak: relation ... not closed" at COMMIT on
+# PG 15 and 16, "resource was not closed: relation ..." when the portal is dropped on
+# PG 17 and later.
+
+NODES = ["ungrouped aggregate", "grouped aggregate"]
+LEAK_QUERIES = {"ungrouped aggregate": ("SELECT count(*) FROM cu_c", 1),
+                "grouped aggregate": ("SELECT g, count(*) FROM cu_c GROUP BY g", 10)}
+
+
+def _leak(dsn, query, fetch, close):
+    """-> "<relcache leak warnings the client received>|<rows fetched>", for a cursor
+    fetched and then closed before COMMIT, or left open at COMMIT."""
+    notices = []
+    with _connect(dsn) as conn:
+        conn.add_notice_handler(lambda d: notices.append(d.message_primary or ""))
+        try:
+            conn.execute(f"{BASE} SET pgcolumnar.enable_custom_scan = on;".encode(), prepare=False)
+            conn.execute(f"DECLARE k CURSOR FOR {query}")
+            rows = conn.execute(fetch).fetchall()
+            if close:
+                conn.execute("CLOSE k")
+            conn.commit()
+        except psycopg.Error as exc:
+            return f"ERROR:{exc.sqlstate}"
+    leaks = sum(1 for m in notices if "relcache reference leak" in m or "resource was not closed" in m)
+    return f"{leaks}|{len(rows)}"
+
+
 @pytest.fixture(scope="module")
 def cu(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -145,6 +176,10 @@ def cu(pgc_cluster):
         r = {"clean": _state(dsn, "SELECT 1", "SELECT 1"), "error": _state(dsn, "SELECT 1", "SELECT 1/0")}
         for arm in ARMS:
             r[arm] = _arm(dsn, arm)
+        for node in NODES:
+            query, nrows = LEAK_QUERIES[node]
+            r[("closed leak", node)] = _leak(dsn, query, "FETCH ALL FROM k", True)
+            r[("open leak", node)] = _leak(dsn, query, "FETCH 1 FROM k", False)
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -208,3 +243,15 @@ def test_the_cursor_reads_heaps_answer(cu, expect, arm):
 def test_ddl_after_close_succeeds(cu, expect, arm):
     expect.text(cu[arm]["closed"], "ok|ok",
                 f"{arm}: after CLOSE, TRUNCATE, ALTER COLUMN TYPE and CREATE INDEX succeed, as on heap")
+
+
+@pytest.mark.parametrize("node", NODES)
+def test_a_closed_cursor_leaks_no_relcache_reference(cu, expect, node):
+    expect.text(cu[("closed leak", node)], f"0|{LEAK_QUERIES[node][1]}",
+                f"{node}: a cursor fetched, closed and committed leaves no relcache reference leak warning")
+
+
+@pytest.mark.parametrize("node", NODES)
+def test_a_cursor_open_at_commit_leaks_no_relcache_reference(cu, expect, node):
+    expect.text(cu[("open leak", node)], "0|1",
+                f"{node}: a cursor still open at COMMIT leaves no relcache reference leak warning")

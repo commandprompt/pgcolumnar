@@ -145,4 +145,36 @@ for cs in on off; do
 	done
 done
 
+# ---- the End close (jdatcmd, review of #2321) ---------------------------------
+#
+# Begin now takes a relcache reference that End must give back. An End that
+# never closes it leaves every answer right and leaks the reference, which the
+# server reports with a WARNING to the client: "relcache reference leak: relation
+# ... not closed" at COMMIT on PG 15 and 16, "resource was not closed: relation
+# ..." when the portal is dropped on PG 17 and later. Per node, a cursor that
+# is fetched, closed and committed, and one still open at COMMIT (portal cleanup
+# runs End), must reach the client with no such warning.
+
+# leak_of SETTINGS QUERY FETCH CLOSE -> "<relcache leak warnings>|<rows fetched>"
+leak_of() {
+	local out err rows steps=(-c "BEGIN" -c "DECLARE k CURSOR FOR $2" -c "$3")
+	[ -n "$4" ] && steps+=(-c "$4")
+	steps+=(-c "COMMIT")
+	err=$(mktemp)
+	out=$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -q -At -c "$1" "${steps[@]}" 2>"$err")
+	rows=$(grep -c . <<<"$out")
+	echo "$(grep -cE 'relcache reference leak|resource was not closed' "$err")|$rows"
+	rm -f "$err"
+}
+
+LS="$BASE SET pgcolumnar.enable_custom_scan = on;"
+for row in "ungrouped aggregate|SELECT count(*) FROM cu_c|1" "grouped aggregate|SELECT g, count(*) FROM cu_c GROUP BY g|10"; do
+	IFS='|' read -r node query nrows <<<"$row"
+	check "$node: a cursor fetched, closed and committed leaves no relcache reference leak warning" \
+		"$(leak_of "$LS" "$query" "FETCH ALL FROM k" "CLOSE k")" "0|$nrows"
+	check "$node: a cursor still open at COMMIT leaves no relcache reference leak warning" \
+		"$(leak_of "$LS" "$query" "FETCH 1 FROM k" "")" "0|1"
+done
+
 pgc_summary

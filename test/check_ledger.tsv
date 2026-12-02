@@ -1265,6 +1265,8 @@ cursor_table_in_use	cursor_table_in_use	grouped aggregate, custom scan on: TRUNC
 cursor_table_in_use	cursor_table_in_use	grouped aggregate, custom scan on: TRUNCATE under an open cursor is refused with 55006, as on heap	15;16;17;18;19	2026-12-02	M0 main 3aa257d3: the aggregate nodes close their table in Begin, so TRUNCATE and ALTER TYPE run under the cursor (main);M2 PgColumnarBeginGroupAggScan closes the relation before it returns again
 cursor_table_in_use	cursor_table_in_use	grouped aggregate, custom scan on: after CLOSE, TRUNCATE, ALTER COLUMN TYPE and CREATE INDEX succeed, as on heap	15;16;17;18;19	never	-
 cursor_table_in_use	cursor_table_in_use	grouped aggregate, custom scan on: the cursor reads heap's answer after TRUNCATE and ALTER TYPE are refused	15;16;17;18;19	2026-12-02	M0 main 3aa257d3: the aggregate nodes close their table in Begin, so TRUNCATE and ALTER TYPE run under the cursor (main);M2 PgColumnarBeginGroupAggScan closes the relation before it returns again
+cursor_table_in_use	cursor_table_in_use	grouped aggregate: a cursor fetched, closed and committed leaves no relcache reference leak warning	15;16;17;18;19	2026-12-02	M5 both End callbacks never close the held relation, which leaks the relcache reference (jdatcmd V3, review of #2321)
+cursor_table_in_use	cursor_table_in_use	grouped aggregate: a cursor still open at COMMIT leaves no relcache reference leak warning	15;16;17;18;19	2026-12-02	M5 both End callbacks never close the held relation, which leaks the relcache reference (jdatcmd V3, review of #2321)
 cursor_table_in_use	cursor_table_in_use	join fold, custom scan off: ALTER COLUMN TYPE under an open cursor is refused with 55006, as on heap	15;16;17;18;19	never	-
 cursor_table_in_use	cursor_table_in_use	join fold, custom scan off: CLUSTER under an open cursor is refused with 55006, as on heap	15;16;17;18;19	never	-
 cursor_table_in_use	cursor_table_in_use	join fold, custom scan off: CREATE INDEX under an open cursor is refused with 55006, as on heap	15;16;17;18;19	never	-
@@ -1307,6 +1309,8 @@ cursor_table_in_use	cursor_table_in_use	premise: plain custom scan, custom scan 
 cursor_table_in_use	cursor_table_in_use	premise: plain custom scan, custom scan on: the cursor's plan has the shape under test	15;16;17;18;19	never	-
 cursor_table_in_use	cursor_table_in_use	premise: sqlstate_of reports a clean call	15;16;17;18;19	never	-
 cursor_table_in_use	cursor_table_in_use	premise: sqlstate_of reports an error's SQLSTATE	15;16;17;18;19	never	-
+cursor_table_in_use	cursor_table_in_use	ungrouped aggregate: a cursor fetched, closed and committed leaves no relcache reference leak warning	15;16;17;18;19	2026-12-02	M5 both End callbacks never close the held relation, which leaks the relcache reference (jdatcmd V3, review of #2321)
+cursor_table_in_use	cursor_table_in_use	ungrouped aggregate: a cursor still open at COMMIT leaves no relcache reference leak warning	15;16;17;18;19	2026-12-02	M5 both End callbacks never close the held relation, which leaks the relcache reference (jdatcmd V3, review of #2321)
 debug_hook_privilege	debug_hook_privilege	and that refusal is the owner gate too	15;16;17;18;19	2026-10-14	the debug set-metapage-version hook without its owner check
 debug_hook_privilege	debug_hook_privilege	and the refusal is the owner gate, not an EXECUTE denial	15;16;17;18;19	2026-10-14	pgcolumnar_debug_advance_reserved_offset without its owner check
 debug_hook_privilege	debug_hook_privilege	backend alive	15;16;17;18;19	never	-
