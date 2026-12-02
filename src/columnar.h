@@ -642,6 +642,9 @@ extern bool pgcolumnar_enable_end_truncation;
 /* error unless the current user owns the relation (maintenance/DDL gate) */
 extern void PgColumnarRequireTableOwner(Relation rel);
 extern void PgColumnarRequireTableOwnerByOid(Oid relid);
+extern void PgColumnarCopyForCluster(Relation OldTable, Relation NewTable,
+									 Relation OldIndex, double *num_tuples,
+									 double *tups_vacuumed);
 extern void PgColumnarRequireNoRowSecurity(Oid relid);
 /* refuse when this transaction holds a lock its workers would wait on (#2183) */
 extern void PgColumnarRefuseOwnLockConflict(const char *funcname, Oid relid,
@@ -796,6 +799,7 @@ typedef struct PgColumnarProjectionDeclaration
 
 extern void PgColumnarRerecordProjectionsAfterRewrite(Oid relid);
 extern void PgColumnarRetargetStorageRelation(Oid relid);
+extern void PgColumnarSetStorageRelation(uint64 storageId, Oid relid);
 extern void PgColumnarInsertProjectionRow(const PgColumnarProjection *proj);
 /* The dumpable declaration behind a projection, keyed by regclass and stored as
  * column names so a dump and restore can carry it (#266). */

@@ -522,11 +522,25 @@ sample sees exactly the rows a sequential scan sees.
   by hand: `DELETE FROM pgcolumnar.<catalog> WHERE storage_id =
   pgcolumnar.get_storage_id('t') AND group_number = N` for `zone_map`, `bloom`,
   `delete_vector` and then `row_group`.
-- `REPACK`, `VACUUM FULL` and `CLUSTER` are not supported on a columnar table; the
-  copy-for-cluster path raises an error. `REPACK` arrives in PostgreSQL 19 and
-  replaces the other two, and it dispatches through the same path, so it is
-  refused for the same reason. Use `pgcolumnar.vacuum` or
-  `pgcolumnar.vacuum_full` instead.
+- `VACUUM FULL`, `CLUSTER` and, on PostgreSQL 19, `REPACK` rewrite a columnar
+  table as `pgcolumnar.vacuum` does (#2103). The live rows go into new storage,
+  in the index's order for `CLUSTER` and `REPACK ... USING INDEX`. The deleted
+  rows are dropped, and the indexes and projections are rebuilt. Until #2103
+  they raised an error, so `vacuumdb --full` and `clusterdb` stopped at the first
+  columnar table. Four differences from heap remain:
+  - A snapshot older than the rewrite cannot read the table afterwards. It
+    fails with SQLSTATE 40001, as after `pgcolumnar.vacuum` (see below). Heap
+    keeps every row version such a snapshot may still see. So `VACUUM FULL
+    VERBOSE` never reports dead row versions that "cannot be removed yet" on a
+    columnar table.
+  - A `CLUSTER` run inside a `REPEATABLE READ` or `SERIALIZABLE` transaction
+    fails with 40001 when another session changed the table after the
+    transaction's snapshot (#2167). Heap's `CLUSTER` keeps each row's xmin and
+    xmax instead.
+  - The order a `CLUSTER` leaves is not recorded as the table's sort order,
+    as `pgcolumnar.vacuum_sorted` records it. The zone maps still prune by it.
+  - `REPACK (CONCURRENTLY)` is refused by PostgreSQL itself on every access
+    method but heap.
 - `pgcolumnar.vacuum` always rewrites the whole relation into full row groups. It
   accepts a `stripe_count` argument for compatibility with the interface, but it
   does the full rewrite. It gives the rows new numbers, so it also builds the
@@ -885,7 +899,8 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `test/rewrite_snapshot.sh` checks this behavior (#2167).
 - A transaction whose snapshot is older than `pgcolumnar.vacuum`,
   `vacuum_sorted`, `cluster` or `cluster_hilbert` cannot read the table
-  afterwards (`pgcolumnar.vacuum_full` runs `vacuum`). Its reads fail with
+  afterwards (`pgcolumnar.vacuum_full` runs `vacuum`). Since #2103 the same
+  holds after `VACUUM FULL`, `CLUSTER` and `REPACK`. Its reads fail with
   `serialization_failure` (40001): `could not read table "...": it was rewritten
   after this transaction's snapshot`. These verbs copy the live rows into new
   storage, in row groups the rewriting transaction writes, and the old storage is

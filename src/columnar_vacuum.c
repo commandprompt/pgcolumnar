@@ -30,6 +30,9 @@
 
 #include "fmgr.h"
 #include "access/genam.h"
+#include "access/htup_details.h"
+#include "access/tableam.h"
+#include "catalog/pg_am.h"
 #include "access/xact.h"
 #include "access/relation.h"
 #include "access/table.h"
@@ -2680,6 +2683,211 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 
 	PopActiveSnapshot();
 	UnregisterSnapshot(snapshot);
+}
+
+/*
+ * PgColumnarCopyForCluster (#2103)
+ *		The work of relation_copy_for_cluster, which CLUSTER and VACUUM FULL
+ *		reach on 15 through 19, and REPACK on 19. Core has made NewTable, an
+ *		empty transient named pg_temp_<oid of OldTable> with a fresh storage id
+ *		(make_new_heap), and holds AccessExclusiveLock on OldTable. This copies
+ *		the live rows of OldTable into it, in OldIndex's order when there is
+ *		one. Core then swaps the two relations' files (finish_heap_swap),
+ *		rebuilds OldTable's indexes over the new file, and drops the transient,
+ *		which now holds the old file.
+ *
+ *		It is pgcolumnar_compact_relation's rewrite, written into the
+ *		transient instead of a new relfilenode of the table itself, and so
+ *		follows its rules:
+ *
+ *		- The rows are read with a snapshot taken now, after the lock, and a
+ *		  transaction at REPEATABLE READ or SERIALIZABLE whose snapshot sees a
+ *		  different table is refused with 40001 (#2167). A single-table CLUSTER
+ *		  can run in a transaction block, so that case is reachable.
+ *		- The new metapage carries this transaction's xid (#2298), so a
+ *		  snapshot taken before the commit refuses the table with 40001 rather
+ *		  than read it empty. Heap's VACUUM FULL keeps every tuple an older
+ *		  snapshot may see, with its xmin. A row group has one xmin for all its
+ *		  rows, so that cannot be matched, and the deleted rows are not kept:
+ *		  tups_recently_dead is always 0.
+ *		- The projections are recorded again under the new storage id and every
+ *		  copied row is fanned out into them, so they are rebuilt aligned to the
+ *		  new row numbers.
+ *
+ *		The old storage's catalog rows, its projections' among them, are not
+ *		deleted here. They go when core drops the transient at the end of the
+ *		statement: the drop hook reads the old storage id from the file the
+ *		transient then holds (pgcolumnar_object_access). So they are dropped
+ *		when the transaction commits and kept when it rolls back.
+ *
+ *		Deferred trigger events on the table are refused by core before this
+ *		is called (CheckTableNotInUse), which #2288 does by hand for the
+ *		rewrite verbs. The unique indexes are rebuilt by core without the
+ *		constraint check, as for heap: the rows are the same rows.
+ *
+ *		The storage row is written by the flush with the transient's oid, so
+ *		it is pointed at OldTable here; the swap gives OldTable this storage.
+ *		The cutoffs go back invalid: columnar freezes nothing, and relfrozenxid
+ *		stays 0, as relation_set_new_filelocator leaves it.
+ */
+void
+PgColumnarCopyForCluster(Relation OldTable, Relation NewTable, Relation OldIndex,
+						 double *num_tuples, double *tups_vacuumed)
+{
+	Oid			oldRelid = RelationGetRelid(OldTable);
+	Oid			newRelid = RelationGetRelid(NewTable);
+	TupleDesc	tupdesc = RelationGetDescr(OldTable);
+	int			natts = tupdesc->natts;
+	uint64		oldStorageId;
+	uint64		newStorageId;
+	uint64		storedRows = 0;
+	double		liveRows = 0;
+	Snapshot	snapshot;
+	List	   *groups;
+	List	   *oldProjs;
+	ListCell   *lc;
+	Tuplesortstate *tsort = NULL;
+	PgColumnarWriteState *writeState;
+	Datum	   *values = palloc(natts * sizeof(Datum));
+	bool	   *isnull = palloc(natts * sizeof(bool));
+
+	/*
+	 * No flush of this transaction's buffered rows and deletes first, unlike
+	 * pgcolumnar_compact_relation. Every statement writes its buffers out when
+	 * it ends (pgcolumnar_executor_end), so none are left when CLUSTER or
+	 * VACUUM FULL starts. Measured: with an explicit flush here removed, a
+	 * CLUSTER after a DELETE and an INSERT in its own transaction kept and
+	 * counted every row.
+	 */
+	oldStorageId = PgColumnarStorageId(OldTable);
+	newStorageId = PgColumnarStorageId(NewTable);
+
+	snapshot = RegisterSnapshot(GetLatestSnapshot());
+	PushActiveSnapshot(snapshot);
+	refuse_rewrite_past_snapshot(OldTable, oldStorageId, snapshot, NULL, 0);
+
+	/* every row version the old storage holds, deleted ones included */
+	groups = PgColumnarReadRowGroupList(oldStorageId,
+										PgColumnarCatalogSnapshot(snapshot));
+	foreach(lc, groups)
+		storedRows += ((NativeRowGroupMetadata *) lfirst(lc))->rowCount;
+
+	/*
+	 * Record the projections under the new storage id before the first write,
+	 * so the fan-out finds them, as pgcolumnar_compact_relation does. The base
+	 * projection (id 0) is the table itself.
+	 */
+	oldProjs = PgColumnarListProjections(oldStorageId);
+	foreach(lc, oldProjs)
+	{
+		PgColumnarProjection *p = (PgColumnarProjection *) lfirst(lc);
+		PgColumnarProjection np = *p;
+
+		np.storageId = newStorageId;
+		np.projStorageId = (p->projectionId == 0) ? newStorageId
+			: PgColumnarNextStorageId();
+		PgColumnarInsertProjectionRow(&np);
+	}
+
+	writeState = PgColumnarGetWriteState(NewTable);
+
+	if (OldIndex != NULL && OldIndex->rd_rel->relam == BTREE_AM_OID)
+	{
+		/*
+		 * A btree order is reproduced by a sort over the index's own key,
+		 * expressions and collations included, as heap does when the planner
+		 * prefers it to an index scan. Here it always does: an index scan
+		 * would fetch each row from its row group on its own.
+		 */
+		PgColumnarReadState *readState;
+		uint64		rowNumber;
+		HeapTuple	tuple;
+
+		tsort = tuplesort_begin_cluster(tupdesc, OldIndex, maintenance_work_mem,
+										NULL, COLUMNAR_TUPLESORT_NONACCESS);
+		readState = PgColumnarBeginRead(OldTable, snapshot, NULL, NULL, 0, NULL);
+		while (PgColumnarReadNextRow(readState, values, isnull, &rowNumber))
+		{
+			CHECK_FOR_INTERRUPTS();
+			tuple = heap_form_tuple(tupdesc, values, isnull);
+			tuplesort_putheaptuple(tsort, tuple);
+			heap_freetuple(tuple);
+			liveRows += 1;
+		}
+		PgColumnarEndRead(readState);
+		tuplesort_performsort(tsort);
+
+		while ((tuple = tuplesort_getheaptuple(tsort, true)) != NULL)
+		{
+			uint64		newRowNumber;
+
+			CHECK_FOR_INTERRUPTS();
+			heap_deform_tuple(tuple, tupdesc, values, isnull);
+			newRowNumber = PgColumnarWriteRow(writeState, NewTable, values, isnull);
+			PgColumnarProjectionFanoutRow(NewTable, writeState, newRowNumber,
+										  values, isnull);
+		}
+		tuplesort_end(tsort);
+	}
+	else if (OldIndex != NULL)
+	{
+		/*
+		 * Any other index CLUSTER accepts (GiST): its order is read by a scan
+		 * of the index, under the same snapshot.
+		 */
+		IndexScanDesc scan;
+		TupleTableSlot *slot = table_slot_create(OldTable, NULL);
+
+		scan = COLUMNAR_INDEX_BEGINSCAN_NOKEYS(OldTable, OldIndex, snapshot);
+		index_rescan(scan, NULL, 0, NULL, 0);
+		while (index_getnext_slot(scan, ForwardScanDirection, slot))
+		{
+			uint64		newRowNumber;
+
+			CHECK_FOR_INTERRUPTS();
+			slot_getallattrs(slot);
+			newRowNumber = PgColumnarWriteRow(writeState, NewTable,
+											  slot->tts_values, slot->tts_isnull);
+			PgColumnarProjectionFanoutRow(NewTable, writeState, newRowNumber,
+										  slot->tts_values, slot->tts_isnull);
+			liveRows += 1;
+		}
+		index_endscan(scan);
+		ExecDropSingleTupleTableSlot(slot);
+	}
+	else
+	{
+		/* VACUUM FULL: the rows in the order they are stored */
+		PgColumnarReadState *readState;
+		uint64		rowNumber;
+
+		readState = PgColumnarBeginRead(OldTable, snapshot, NULL, NULL, 0, NULL);
+		while (PgColumnarReadNextRow(readState, values, isnull, &rowNumber))
+		{
+			uint64		newRowNumber;
+
+			CHECK_FOR_INTERRUPTS();
+			newRowNumber = PgColumnarWriteRow(writeState, NewTable, values, isnull);
+			PgColumnarProjectionFanoutRow(NewTable, writeState, newRowNumber,
+										  values, isnull);
+			liveRows += 1;
+		}
+		PgColumnarEndRead(readState);
+	}
+
+	PgColumnarFlushWriteStateForRelation(newRelid);
+	PgColumnarForgetWriteStateForRelation(newRelid);
+
+	PgColumnarSetStorageRelation(newStorageId, oldRelid);
+	PgColumnarSetRewriteXid(NewTable);
+
+	*num_tuples = liveRows;
+	*tups_vacuumed = (double) storedRows - liveRows;
+
+	PopActiveSnapshot();
+	UnregisterSnapshot(snapshot);
+	pfree(values);
+	pfree(isnull);
 }
 
 /*

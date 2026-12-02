@@ -1,17 +1,14 @@
-"""REPACK on a columnar table is refused, naming what the user typed, and leaves the
-table unharmed; pgcolumnar.vacuum() is the alternative that works (#399, #1341). The
-pytest twin of `test/native_repack.sh`, every check by the shell's name. PostgreSQL 19
-and later only.
+"""REPACK on a columnar table rewrites it (#399, #2103). The pytest twin of
+`test/native_repack.sh`, every check by the shell's name. PostgreSQL 19 and later only.
 
 REPACK replaces CLUSTER and VACUUM FULL in 19 and dispatches through
-relation_copy_for_cluster, which pgColumnar registers as a stub that raises. So every
-spelling errors, the message names REPACK, and the table keeps its rows, content,
-options and access method. REPACK (CONCURRENTLY) needs two fixtures: without an
-identity index core refuses it before the access method is reached, and with one heap
-succeeds while columnar is refused (by core's heap-only check from 19beta4, by ours
-before). The alternative must reclaim, not only return: with vacuum() returning before
-it rewrote anything every arm stayed green, so the deleted rows are counted before and
-after.
+relation_copy_for_cluster. Until #2103 pgColumnar registered that callback as a stub
+that raised, and these checks pinned the refusal; they now assert what REPACK does: it
+rewrites the table into new storage, drops the deleted rows, keeps every live row, the
+options and the access method, and REPACK ... USING INDEX stores the rows in the
+index's order. REPACK (CONCURRENTLY) needs two fixtures: without an identity index core
+refuses it before the access method is reached, and with one heap succeeds while a
+columnar table is refused (by core's heap-only check from 19beta4, by ours before).
 
 A PRIVATE CLUSTER at wal_level=logical, which the concurrent form needs and the session
 cluster does not have.
@@ -28,6 +25,9 @@ OPTS = ("SELECT stripe_row_limit || '/' || compression FROM pgcolumnar.options o
         "JOIN pg_class c ON c.oid = o.regclass WHERE c.relname = 'rp'")
 DEAD = ("SELECT coalesce(sum(deleted_count), 0) FROM pgcolumnar.delete_vector "
         "WHERE storage_id = pgcolumnar.get_storage_id('rp')")
+SID = "SELECT pgcolumnar.get_storage_id('rp')"
+GROUPS = "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('rp')"
+INV_V = "SELECT count(*) FROM (SELECT v, lag(v) OVER (ORDER BY ctid) AS p FROM rp) s WHERE p > v"
 
 
 def _one(conn, sql):
@@ -72,6 +72,7 @@ def test_repack_on_a_columnar_table(pgc_cluster, expect):
                         f"INSERT INTO rp SELECT g, 'x'||g FROM generate_series(1,{ROWS}) g",
                         "DELETE FROM rp WHERE id % 3 = 0",
                         "CREATE INDEX rp_id ON rp (id)",
+                        "CREATE INDEX rp_v ON rp (v)",
                         "CREATE TABLE rp_heap (id int, v text)",
                         f"INSERT INTO rp_heap SELECT g, 'x'||g FROM generate_series(1,{ROWS}) g",
                         "CREATE INDEX rp_heap_id ON rp_heap (id)"):
@@ -79,18 +80,36 @@ def test_repack_on_a_columnar_table(pgc_cluster, expect):
             live, hash_before, opts_before = _one(conn, "SELECT count(*) FROM rp"), _one(conn, HASH.format("rp")), \
                 _one(conn, OPTS)
             # asserted here, before any REPACK can touch the table
-            expect.num(_one(conn, DEAD), ROWS // 3, "premise: the table holds deleted rows for the alternative to reclaim")
+            expect.num(_one(conn, DEAD), ROWS // 3, "premise: the table holds deleted rows for REPACK to reclaim")
+            inv0 = _one(conn, INV_V)
+            expect.text("unordered" if inv0 > 0 else f"ordered:{inv0}", "unordered",
+                        "premise: the rows are not stored in v order before REPACK USING INDEX")
 
-            # every spelling errors, and the message names the command
-            e = _err(conn, "REPACK rp")
-            expect.text("yes" if e else "no (succeeded)", "yes", "REPACK on a columnar table errors (#399)")
-            expect.text("yes" if "REPACK" in e else f"no ({e})", "yes",
-                        "and the error names REPACK, which is what the user typed (#399)")
-            for sql, name in (("REPACK rp USING INDEX rp_id", "REPACK ... USING INDEX errors the same way"),
-                              ("REPACK (VERBOSE) rp", "REPACK (VERBOSE) errors the same way"),
-                              ("CLUSTER rp USING rp_id", "CLUSTER errors the same way"),
-                              ("VACUUM FULL rp", "VACUUM FULL errors the same way")):
-                expect.text("yes" if "not supported" in _err(conn, sql) else "no", "yes", name)
+            # REPACK rewrites the table (#2103)
+            sid0 = _one(conn, SID)
+            e = _err(conn, "REPACK rp") or "ok"
+            sid1 = _one(conn, SID)
+            expect.text(f"{e}|{'new' if sid1 != sid0 else f'same:{sid0}'}|{_one(conn, DEAD)}|"
+                        f"{_one(conn, 'SELECT count(*) FROM rp')}|{_one(conn, HASH.format('rp'))}",
+                        f"ok|new|0|{live}|{hash_before}",
+                        "REPACK on a columnar table rewrites it into new storage, keeps every live row and drops the "
+                        "deleted ones (#2103)")
+            expect.text(f"{_one(conn, OPTS)}|{_one(conn, GROUPS)}|"
+                        f"{_one(conn, 'SELECT amname::text FROM pg_am a JOIN pg_class c ON c.relam = a.oid WHERE c.relname = ' + repr('rp'))}",
+                        f"{opts_before}|{(live + 4999) // 5000}|pgcolumnar",
+                        "and keeps the table's storage options and access method")
+            e = _err(conn, "REPACK rp USING INDEX rp_v") or "ok"
+            expect.text(f"{e}|{_one(conn, INV_V)}|{_one(conn, HASH.format('rp'))}", f"ok|0|{hash_before}",
+                        "REPACK ... USING INDEX stores the rows in the index's order (#2103)")
+            sid0 = _one(conn, SID)
+            e = _err(conn, "REPACK (VERBOSE) rp") or "ok"
+            sid1 = _one(conn, SID)
+            expect.text(f"{e}|{'new' if sid1 != sid0 else f'same:{sid0}'}|{_one(conn, HASH.format('rp'))}",
+                        f"ok|new|{hash_before}", "REPACK (VERBOSE) rewrites it too")
+            e1 = _err(conn, "CLUSTER rp USING rp_id") or "ok"
+            e2 = _err(conn, "VACUUM FULL rp") or "ok"
+            expect.text(f"{e1}|{e2}|{_one(conn, HASH.format('rp'))}", f"ok|ok|{hash_before}",
+                        "CLUSTER and VACUUM FULL, the spellings REPACK replaces, rewrite it too")
 
             # REPACK (CONCURRENTLY): without an identity index core refuses it first
             nopk = _err(conn, "REPACK (CONCURRENTLY) rp")
@@ -107,7 +126,8 @@ def test_repack_on_a_columnar_table(pgc_cluster, expect):
                         "control: with an identity index, REPACK (CONCURRENTLY) succeeds on heap")
             # from 19beta4 core refuses a non-heap AM first (#1337); earlier betas reach ours
             c_pk = _err(conn, "REPACK (CONCURRENTLY) rp_pk")
-            expect.text("yes" if ("not supported yet" in c_pk or 'only supported for the "heap" access method' in c_pk)
+            expect.text("yes" if ("REPACK (CONCURRENTLY) is not supported" in c_pk
+                                  or 'only supported for the "heap" access method' in c_pk)
                         else f"no ({c_pk or 'succeeded'})", "yes",
                         "and on a columnar table it is refused: by core's heap-only check from 19beta4, else by ours")
             expect.num(_one(conn, "SELECT count(*) FROM rp_pk"), pk_rows,
@@ -118,19 +138,6 @@ def test_repack_on_a_columnar_table(pgc_cluster, expect):
             expect.text(_err(conn, "REPACK rp_heap") or "succeeded", "succeeded",
                         "control: REPACK works on a heap table on this build")
 
-            # a failed rewrite must leave the table untouched
-            expect.num(_one(conn, "SELECT count(*) FROM rp"), live, "the columnar table is unharmed: row count")
-            expect.text(_one(conn, HASH.format("rp")), hash_before, "the columnar table is unharmed: content hash")
-            expect.text(_one(conn, OPTS), opts_before, "the columnar table is unharmed: storage options")
-            expect.text(_one(conn, "SELECT amname::text FROM pg_am a JOIN pg_class c ON c.relam = a.oid "
-                                   "WHERE c.relname = 'rp'"), "pgcolumnar", "the columnar table is unharmed: access method")
-
-            # the supported route reclaims, not only returns: the dead rows counted above go
-            expect.text(_err(conn, "SELECT pgcolumnar.vacuum('rp')") or "succeeded", "succeeded",
-                        "pgcolumnar.vacuum is the supported alternative and succeeds")
-            expect.num(_one(conn, DEAD), 0, "and it reclaimed the deleted rows")
-            expect.num(_one(conn, "SELECT count(*) FROM rp"), live, "and it kept every live row")
-            expect.text(_one(conn, HASH.format("rp")), hash_before, "and the content is still identical")
     finally:
         cluster.stop()
         shutil.rmtree(work, ignore_errors=True)
