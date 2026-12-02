@@ -432,6 +432,7 @@ behaviour, the source of that number is named.
 - [384. test_vacuum_full.py: VACUUM FULL and CLUSTER rewrite a columnar table](#384-test_vacuum_fullpy-vacuum-full-and-cluster-rewrite-a-columnar-table)
 - [385. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows](#385-test_vacuum_vm_sizepy-vacuum-bounds-the-visibility-map-by-the-tables-rows)
 - [386. test_parquet_text_types.py: numeric, json and jsonb held as text read back from Parquet](#386-test_parquet_text_typespy-numeric-json-and-jsonb-held-as-text-read-back-from-parquet)
+- [387. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar](#387-test_rollup_partitionedpy-rollups-over-a-partitioned-table-whose-partitions-are-columnar)
 
 ## 1. How to read a test in here
 
@@ -16717,3 +16718,61 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, 
 | `test_pyarrow_nul_into_jsonb` | a cell with an embedded NUL raises 22021 when read into jsonb. Under T2 it read as the JSON 12 |
 | `test_pyarrow_bad_utf8_into_numeric` | a cell with an invalid UTF-8 sequence raises 22021 when read into numeric. Under T2 it raised 22P02 |
 | `test_pyarrow_bad_utf8_into_jsonb` | a cell with an invalid UTF-8 sequence raises 22021 when read into jsonb |
+
+## 387. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar
+
+The twin of `test/rollup_partitioned.sh`, with the same 47 check names (#2112). `create_rollup` took only a single columnar table, and failed late on a partitioned one, with 42809 from inside its catalog insert. A recorded row group is now a (storage id, group number) pair with the leaf that held it, since a partitioned source's leaves number their groups alike. Refresh reads new rows one TID range per group from that leaf, with one arm per leaf that has new groups, and holds the partition set with `LOCK TABLE ONLY ... SHARE UPDATE EXCLUSIVE` on the parent. `pgcolumnar.rollup_leaf` records every leaf tracked: a leaf that leaves the tree is retired and its buckets kept as history; a re-attached retired leaf, a rewritten leaf, a heap leaf and a Parquet leaf the rollup never tracked are refused. `pgcolumnar.rollup_source_leaves`, which lists a source's leaves, carries the bar its siblings `rollup_source_groups` and `rollup_source_retired` carry: the calling role must be able to SELECT the source. A private database.
+
+Removal proof, in both harnesses: on main's SQL the phase-1 arms are red (42809, no hint, from the catalog insert) and every partitioned arm cannot run. On PG 16, each mutant a `make clean` build: groups matched by number alone when finding new ones, 5 red; changed groups matched by number alone, 1 red (11858 rows recomputed for the leaf's 3456: the colliding leaves' groups are recomputed too); a removed leaf's groups not retired, 3 red; a re-attached retired leaf not refused, 1 red; the Parquet bound match ignored, 2 red; a rewritten leaf not refused, 1 red; no lock on the parent, 1 red (the ATTACH to the source with no default partition does not wait); an arm for every leaf, 1 red (500 leaves read for 2). The lock arms first targeted a source with a default partition, where the ATTACH waits on the default's validation lock with or without the parent lock; the arm moved to a source without one. With `require_caller_select` left out of `rollup_source_leaves` (B1), 1 red in both harnesses: another role lists the leaves. On main's SQL both bar arms raise 42883, since the function is new.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_heap_leaf_source_has_two_leaves_holding_rows` | premise: the heap-leaf source has a columnar leaf and a heap leaf, each holding rows |
+| `test_a_heap_source_is_refused_up_front` | a heap source is refused up front: 0A000, a hint, and not from the catalog insert |
+| `test_a_partitioned_source_with_a_heap_leaf_is_refused_up_front` | a partitioned source with a heap leaf is refused up front: 0A000, a hint, and not from the catalog insert |
+| `test_the_refusal_names_the_heap_leaf` | and the refusal names the heap leaf |
+| `test_a_refused_source_leaves_no_rollup_behind` | a refused source leaves no rollup behind: no catalog row, no view, no partials table |
+| `test_every_leaf_holds_more_than_one_row_group` | premise: every leaf holds rows in more than one row group |
+| `test_the_leaves_row_group_numbers_collide` | premise: the leaves' row group numbers collide |
+| `test_create_rollup_accepts_a_partitioned_table` | create_rollup accepts a partitioned table whose partitions are columnar |
+| `test_the_first_refresh_folds_every_row_of_every_leaf` | the first refresh of the partitioned rollup folds every row of every leaf |
+| `test_the_partitioned_rollup_equals_a_recompute` | and the partitioned rollup equals a full recompute over the parent |
+| `test_a_second_refresh_folds_nothing` | a second refresh with nothing new folds nothing |
+| `test_a_refresh_after_appends_folds_the_appended_rows` | a refresh after appends to the old leaves folds exactly the appended rows |
+| `test_after_appends_the_rollup_equals_a_recompute` | and the partitioned rollup still equals a full recompute |
+| `test_the_new_partition_holds_its_rows` | premise: the partition created after the rollup holds the 721 new rows |
+| `test_a_refresh_folds_a_new_partition` | a refresh folds the rows of a partition created after the rollup |
+| `test_with_the_new_partition_the_rollup_equals_a_recompute` | and the rollup with the new partition equals a full recompute |
+| `test_deletes_in_one_leaf_recompute_only_that_leaf` | after deletes in one leaf, a refresh recomputes that leaf's rows and no other leaf's |
+| `test_after_deletes_the_rollup_equals_a_recompute` | after deletes in one leaf, a refresh brings the rollup back to a full recompute |
+| `test_sub_partitions_and_the_default_hold_rows` | premise: both sub-partitions and the default partition hold rows |
+| `test_a_refresh_folds_sub_partitions_and_the_default` | a refresh folds the rows of a sub-partitioned partition's leaves and of the default partition |
+| `test_with_sub_partitions_the_rollup_equals_a_recompute` | and with sub-partitions and a default partition the rollup equals a full recompute |
+| `test_after_a_detach_a_refresh_recomputes_nothing` | after a partition is detached, a refresh recomputes nothing |
+| `test_the_detached_days_buckets_are_kept` | and the detached day's buckets are kept as history |
+| `test_the_days_still_attached_equal_a_recompute` | and the days still attached equal a recompute |
+| `test_reattaching_a_history_partition_is_refused` | re-attaching a partition whose buckets are history is refused, with the rebase hint |
+| `test_after_a_drop_a_refresh_recomputes_nothing` | after a partition is dropped, a refresh recomputes nothing |
+| `test_the_dropped_days_buckets_are_kept` | and the dropped day's buckets are kept as history |
+| `test_vacuum_full_gives_a_new_storage_id` | premise: VACUUM FULL gives the partition a new storage id |
+| `test_a_refresh_after_a_rewrite_is_refused` | a refresh after a partition was rewritten is refused, naming the partition |
+| `test_after_rebase_a_refresh_folds_nothing` | and after rebase_rollup a refresh folds nothing |
+| `test_a_refresh_after_a_heap_attach_is_refused` | a refresh after a heap partition is attached is refused, naming it |
+| `test_the_direct_parquet_partition_holds_rows` | premise: the Parquet partition attached directly holds rows |
+| `test_a_refresh_after_an_untracked_parquet_attach_is_refused` | a refresh after a Parquet partition the rollup never tracked is attached is refused, naming it |
+| `test_tier_partition_moves_a_tracked_partition` | premise: tier_partition moves a tracked partition to Parquet |
+| `test_after_tiering_a_refresh_recomputes_nothing` | after a tracked partition is tiered to Parquet, a refresh recomputes nothing |
+| `test_the_tiered_days_buckets_are_kept` | and the tiered day's buckets are kept |
+| `test_a_later_append_still_folds` | and a later append to another partition still folds |
+| `test_a_drop_during_a_paused_refresh_waits` | a DROP of a tracked partition during a paused refresh waits for it, and neither deadlocks |
+| `test_the_next_refresh_keeps_the_dropped_partitions_buckets` | and the next refresh keeps the dropped partition's buckets, recomputing nothing |
+| `test_the_big_source_has_500_leaves` | premise: the 500-partition source has 500 columnar leaves |
+| `test_the_first_big_refresh_folds_a_row_from_every_leaf` | the first refresh of the 500-partition rollup folds a row from every leaf |
+| `test_a_refresh_reads_only_the_leaves_with_new_rows` | with new rows in 2 of 500 partitions, a refresh reads 2 leaves, not 500 |
+| `test_the_big_rollup_equals_a_recompute` | and the 500-partition rollup equals a full recompute |
+| `test_an_attach_during_a_paused_refresh_waits` | and neither deadlocks |
+| `test_the_next_refresh_folds_the_attached_partition` | and the next refresh folds the attached partition's rows |
+| `test_the_owner_can_list_the_leaves` | the source's owner, not a superuser, can list its leaves |
+| `test_another_role_cannot_list_the_leaves` | another role cannot list them through `rollup_source_leaves` (42501). Under B1 it listed them |

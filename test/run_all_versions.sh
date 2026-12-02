@@ -322,6 +322,7 @@ SUITES=(
 	rls_direct_storage
 	rls_query_paths
 	rollup
+	rollup_partitioned
 	row_group_merge
 	row_number_giveback
 	row_triggers

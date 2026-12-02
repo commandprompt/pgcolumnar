@@ -318,6 +318,7 @@ maintenance_due:maintenance_due
 refresh_rollup:rollup
 rebase_rollup:rollup
 rollup_source_groups:rollup
+rollup_source_leaves:rollup_partitioned
 rollup_source_retired:rollup
 tier_partition:tier_partition
 partition_create_ahead:partition_lifecycle

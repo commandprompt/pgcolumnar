@@ -3080,4 +3080,10 @@ guard_tests 931
 # cluster_tests 7712 -> 7717 for jdatcmd's review of #2327: test_parquet_text_types.py's five arms over a BYTE_ARRAY
 # cell with an embedded NUL and one with invalid UTF-8, each into numeric and jsonb (22021, as text gives, the premise),
 # by collection over the cluster files.
-cluster_tests 7717
+# cluster_tests 7717 -> 7764 for #2112's 47 tests in the new test_rollup_partitioned.py: refusals before anything is
+# created (a heap source, a heap partition, nothing left behind); a partitioned source with colliding group numbers
+# (create, first refresh, appends, a new partition, deletes in one leaf and the rows that recomputes); sub-partitions
+# and the default partition; detach, drop, re-attach, VACUUM FULL, a heap partition, a Parquet partition and
+# tier_partition; DROP and ATTACH beside a paused refresh; a source of 500 partitions; and who may list a source's
+# leaves. By collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7764

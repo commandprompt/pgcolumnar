@@ -1316,6 +1316,23 @@ in substance rather than in wording. The comparison and the summary still agree.
 They agree on the range type's collation rather than on the column's. The results
 never depend on the pushdown either way.
 
+## Rollups over partitioned tables
+
+A rollup's source can be a partitioned table whose partitions are all columnar
+(#2112). These limits apply:
+
+- **Untracked partitions are refused.** A heap partition, or a Parquet
+  partition attached directly rather than by `pgcolumnar.tier_partition`, makes
+  `create_rollup` and `refresh_rollup` refuse (`0A000`).
+- **A copied partition is folded twice.** A partition detached, copied into a
+  new table and attached again is a new partition to the rollup. Its rows are
+  folded again, beside the history the old partition left. No check can see
+  this.
+- **Partition changes wait for a refresh.** A refresh holds the parent with a
+  `SHARE UPDATE EXCLUSIVE` lock until it commits.
+- **`pgcolumnar.stats` and `pgcolumnar.expire` refuse a partitioned parent**
+  (#2337). Call them on each partition.
+
 ## Unlogged tables
 
 `CREATE UNLOGGED TABLE ... USING pgcolumnar`, `ALTER TABLE ... SET UNLOGGED` and

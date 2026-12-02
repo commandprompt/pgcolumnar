@@ -18,6 +18,14 @@ true until the next version shipped.
 
 ### Added
 
+- `pgcolumnar.create_rollup` and `refresh_rollup` accept a partitioned table
+  whose partitions are all columnar (#2112). A refresh folds each partition's
+  new row groups and reads only the partitions that have them. A partition that
+  is detached, dropped or moved to Parquet by `tier_partition` keeps its buckets
+  as history. A source the rollup cannot track, such as a heap table or a
+  partitioned table with a heap partition, is now refused before anything is
+  created (`0A000`, with a hint naming the partition), instead of failing late
+  with `42809`.
 - `VACUUM FULL` and `CLUSTER` rewrite a columnar table, and so does `REPACK` on
   PostgreSQL 19 (#2103). The `relation_copy_for_cluster` callback raised
   `columnar: CLUSTER and VACUUM FULL are not supported yet`, so `vacuumdb --full`

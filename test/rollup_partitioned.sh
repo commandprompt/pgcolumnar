@@ -1,0 +1,263 @@
+#!/usr/bin/env bash
+#
+# Incremental rollups over a partitioned table whose leaves are columnar (#2112).
+#
+# WRITTEN BEFORE THE CODE, against the design agreed on #2112: a recorded row
+# group belongs to a (storage id, group number) pair, so each columnar leaf's
+# groups are tracked apart; a source the rollup cannot track is refused before
+# anything is created, with SQLSTATE 0A000 and a hint.
+#
+# THE ORACLE, as in rollup.sh, is a full recompute of the same GROUP BY over the
+# source, every time.
+#
+# Usage:  test/rollup_partitioned.sh [PG_CONFIG]
+
+set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
+
+errparts() {	# errparts SQL -> SQLSTATE|hint:yes/no|inner-insert:yes/no, or ok
+	local out
+	out=$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "$1" 2>&1 >/dev/null)
+	[ -z "$out" ] && { echo ok; return; }
+	printf '%s|hint:%s|inner-insert:%s\n' \
+		"$(sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1)" \
+		"$(grep -q '^HINT:' <<<"$out" && echo yes || echo no)" \
+		"$(grep -q 'INSERT INTO pgcolumnar.rollup' <<<"$out" && echo yes || echo no)"
+}
+errline() {	# errline SQL -> the ERROR and HINT lines, joined
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -At -v ON_ERROR_STOP=1 -c "$1" 2>&1 >/dev/null | grep '^ERROR:\|^HINT:' | tr '\n' ' '
+}
+at_least_1() { read -r n; [ "${n:-0}" -ge 1 ] && echo 1 || echo "${n:-0}"; }
+CR="'2026-01-01 00:00:00+00', group_by => '{dev}', agg_functions => '{count,sum}', agg_columns => '{*,v}'"
+
+q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
+
+# ---- sources the rollup cannot track are refused up front ----------------
+q "CREATE TABLE h (ts timestamptz, dev int, v bigint);
+   INSERT INTO h SELECT '2026-01-01'::timestamptz + g * interval '1 min', g % 3, g FROM generate_series(1, 100) g;
+   CREATE TABLE ph (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);
+   CREATE TABLE ph_col PARTITION OF ph FOR VALUES FROM ('2026-01-01') TO ('2026-01-02') USING pgcolumnar;
+   CREATE TABLE ph_heap PARTITION OF ph FOR VALUES FROM ('2026-01-02') TO ('2026-01-03') USING heap;
+   INSERT INTO ph SELECT '2026-01-01'::timestamptz + g * interval '30 min', g % 3, g FROM generate_series(0, 95) g;" >/dev/null
+check_num "premise: the heap-leaf source has a columnar leaf and a heap leaf, each holding rows" \
+	"$(q "SELECT count(*) FROM (SELECT tableoid FROM ph GROUP BY 1 HAVING count(*) > 0) s;")" "2"
+
+check "a heap source is refused up front: 0A000, a hint, and not from the catalog insert" \
+	"$(errparts "SELECT pgcolumnar.create_rollup('h_r', 'h', 'ts', '1 hour', $CR);")" "0A000|hint:yes|inner-insert:no"
+check "a partitioned source with a heap leaf is refused up front: 0A000, a hint, and not from the catalog insert" \
+	"$(errparts "SELECT pgcolumnar.create_rollup('ph_r', 'ph', 'ts', '1 hour', $CR);")" "0A000|hint:yes|inner-insert:no"
+check "and the refusal names the heap leaf" \
+	"$(errline "SELECT pgcolumnar.create_rollup('ph_r', 'ph', 'ts', '1 hour', $CR);" | grep -o 'ph_heap' | head -1)" "ph_heap"
+check_num "a refused source leaves no rollup behind: no catalog row, no view, no partials table" \
+	"$(q "SELECT (SELECT count(*) FROM pgcolumnar.rollup)
+	           + (SELECT count(*) FROM pg_class WHERE relname IN ('h_r', 'h_r__partials', 'ph_r', 'ph_r__partials'));")" "0"
+
+# ---- a partitioned source with columnar leaves (#2112 points 1 and 2) ----
+# Three daily columnar partitions. Each leaf numbers its own row groups, so the
+# leaves' group numbers collide: the premise below makes that sure, since only
+# then can a refresh that keys groups by number alone go wrong (#2112 point 4).
+PORIGIN="2026-02-01 00:00:00+00"
+q "CREATE TABLE m (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);
+   CREATE TABLE m_d1 PARTITION OF m FOR VALUES FROM ('2026-02-01') TO ('2026-02-02') USING pgcolumnar;
+   CREATE TABLE m_d2 PARTITION OF m FOR VALUES FROM ('2026-02-02') TO ('2026-02-03') USING pgcolumnar;
+   CREATE TABLE m_d3 PARTITION OF m FOR VALUES FROM ('2026-02-03') TO ('2026-02-04') USING pgcolumnar;" >/dev/null
+for l in m_d1 m_d2 m_d3; do q "SELECT pgcolumnar.set_options('$l', stripe_row_limit => 1000);" >/dev/null; done
+mload() {	# mload FROM TO: rows g in [FROM, TO], 20 s apart from the origin, across the three days
+	q "INSERT INTO m SELECT '$PORIGIN'::timestamptz + g * interval '20 s', g % 5, (g * 7919) % 100003
+	   FROM generate_series($1::bigint, $2) g;" >/dev/null
+}
+mload 0 9999
+MRECOMPUTE="SELECT date_bin('1 hour', ts, '$PORIGIN') AS bucket, dev, count(*) AS count,
+            sum(v)::numeric AS sum_v, min(v) AS min_v, max(v) AS max_v FROM m GROUP BY 1, 2"
+mexact() { q "SELECT count(*) || '|' || md5(string_agg(concat_ws(',', bucket, coalesce(dev::text, '~'), count,
+              sum_v, min_v, max_v), ';' ORDER BY bucket, dev NULLS FIRST)) FROM ($1) x;"; }
+mmatch() { mexact "SELECT bucket, dev, count, sum_v, min_v, max_v FROM m_hourly"; }
+moracle() { mexact "$MRECOMPUTE"; }
+check_num "premise: every leaf holds rows in more than one row group" \
+	"$(q "SELECT count(*) FROM (SELECT tableoid FROM m GROUP BY 1 HAVING count(*) > 1000) s;")" "3"
+check_num "premise: the leaves' row group numbers collide" \
+	"$(q "SELECT count(*) FROM (SELECT g.group_number FROM pgcolumnar.row_group g
+	      WHERE g.storage_id IN (SELECT pgcolumnar.get_storage_id(l) FROM unnest('{m_d1,m_d2,m_d3}'::regclass[]) l)
+	      GROUP BY 1 HAVING count(*) = 3) s;" | at_least_1)" "1"
+
+check "create_rollup accepts a partitioned table whose partitions are columnar" \
+	"$(errparts "SELECT pgcolumnar.create_rollup('m_hourly', 'm', 'ts', '1 hour', '$PORIGIN', '{dev}',
+	             '{count,sum,min,max}', '{*,v,v,v}');")" "ok"
+check_num "the first refresh of the partitioned rollup folds every row of every leaf" \
+	"$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "10000"
+check "and the partitioned rollup equals a full recompute over the parent" "$(mmatch)" "$(moracle)"
+check_num "a second refresh with nothing new folds nothing" "$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "0"
+mload 10000 12000
+check_num "a refresh after appends to the old leaves folds exactly the appended rows" \
+	"$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "2001"
+check "and the partitioned rollup still equals a full recompute" "$(mmatch)" "$(moracle)"
+q "CREATE TABLE m_d4 PARTITION OF m FOR VALUES FROM ('2026-02-04') TO ('2026-02-05') USING pgcolumnar;" >/dev/null
+mload 12960 13680
+check_num "premise: the partition created after the rollup holds the 721 new rows" "$(q "SELECT count(*) FROM m_d4;")" "721"
+check_num "a refresh folds the rows of a partition created after the rollup" \
+	"$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "721"
+check "and the rollup with the new partition equals a full recompute" "$(mmatch)" "$(moracle)"
+q "DELETE FROM m_d2 WHERE dev = 3;" >/dev/null
+# Every group of m_d2 holds dev = 3 rows, so every one changed, and its hourly
+# buckets lie inside m_d2's day: the refresh recomputes exactly m_d2's live rows.
+# The other leaves' groups share m_d2's group numbers, so a refresh that matched
+# groups by number alone would recompute them too, and return more.
+check_num "after deletes in one leaf, a refresh recomputes that leaf's rows and no other leaf's" \
+	"$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "$(q "SELECT count(*) FROM m_d2;")"
+check "after deletes in one leaf, a refresh brings the rollup back to a full recompute" "$(mmatch)" "$(moracle)"
+
+# ---- the partition tree changes (#2112 point 3) ----------------------------
+# A day's buckets in the rollup, hashed, so a kept day can be compared with
+# itself before the change.
+dayhash() { q "SELECT count(*) || '|' || md5(string_agg(concat_ws(',', bucket, dev, count, sum_v, min_v, max_v), ';'
+               ORDER BY bucket, dev)) FROM m_hourly WHERE bucket >= '$1'::timestamptz AND bucket < '$1'::timestamptz + interval '1 day';"; }
+# The rollup and a recompute over the parent, both limited to the days still attached.
+from_day() { mexact "SELECT bucket, dev, count, sum_v, min_v, max_v FROM ($1) x WHERE bucket >= '$2'::timestamptz"; }
+
+q "CREATE TABLE m_d5 PARTITION OF m FOR VALUES FROM ('2026-02-05') TO ('2026-02-07') PARTITION BY RANGE (ts);
+   CREATE TABLE m_d5a PARTITION OF m_d5 FOR VALUES FROM ('2026-02-05') TO ('2026-02-06') USING pgcolumnar;
+   CREATE TABLE m_d5b PARTITION OF m_d5 FOR VALUES FROM ('2026-02-06') TO ('2026-02-07') USING pgcolumnar;
+   CREATE TABLE m_def PARTITION OF m DEFAULT USING pgcolumnar;" >/dev/null
+mload 17280 25919
+mload 40000 40100
+check_num "premise: both sub-partitions and the default partition hold rows" \
+	"$(q "SELECT (SELECT count(*) FROM m_d5a) + (SELECT count(*) FROM m_d5b) + (SELECT count(*) FROM m_def);")" "8741"
+check_num "a refresh folds the rows of a sub-partitioned partition's leaves and of the default partition" \
+	"$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "8741"
+check "and with sub-partitions and a default partition the rollup equals a full recompute" "$(mmatch)" "$(moracle)"
+
+d1="$(dayhash 2026-02-01)"
+q "ALTER TABLE m DETACH PARTITION m_d1;" >/dev/null
+check_num "after a partition is detached, a refresh recomputes nothing" "$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "0"
+check "and the detached day's buckets are kept as history" "$(dayhash 2026-02-01)" "$d1"
+check "and the days still attached equal a recompute" \
+	"$(from_day "SELECT * FROM m_hourly" 2026-02-02)" "$(from_day "$MRECOMPUTE" 2026-02-02)"
+check "re-attaching a partition whose buckets are history is refused, with the rebase hint" \
+	"$(q "ALTER TABLE m ATTACH PARTITION m_d1 FOR VALUES FROM ('2026-02-01') TO ('2026-02-02');" >/dev/null; errparts "SELECT pgcolumnar.refresh_rollup('m_hourly');")|$(errline "SELECT pgcolumnar.refresh_rollup('m_hourly');" | grep -o 'rebase_rollup' | head -1)" \
+	"55000|hint:yes|inner-insert:no|rebase_rollup"
+q "ALTER TABLE m DETACH PARTITION m_d1;" >/dev/null
+
+d3="$(dayhash 2026-02-03)"
+q "DROP TABLE m_d3;" >/dev/null
+check_num "after a partition is dropped, a refresh recomputes nothing" "$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "0"
+check "and the dropped day's buckets are kept as history" "$(dayhash 2026-02-03)" "$d3"
+
+s2="$(q "SELECT pgcolumnar.get_storage_id('m_d2');")"
+q "VACUUM FULL m_d2;" >/dev/null
+check "premise: VACUUM FULL gives the partition a new storage id" \
+	"$([ "$(q "SELECT pgcolumnar.get_storage_id('m_d2');")" != "$s2" ] && echo new || echo same)" "new"
+check "a refresh after a partition was rewritten is refused, naming the partition" \
+	"$(errparts "SELECT pgcolumnar.refresh_rollup('m_hourly');")|$(errline "SELECT pgcolumnar.refresh_rollup('m_hourly');" | grep -o 'm_d2' | head -1)" \
+	"55000|hint:yes|inner-insert:no|m_d2"
+q "SELECT pgcolumnar.rebase_rollup('m_hourly');" >/dev/null
+check_num "and after rebase_rollup a refresh folds nothing" "$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "0"
+
+q "CREATE TABLE m_heap (ts timestamptz NOT NULL, dev int, v bigint) USING heap;
+   ALTER TABLE m ATTACH PARTITION m_heap FOR VALUES FROM ('2026-02-20') TO ('2026-02-21');" >/dev/null
+check "a refresh after a heap partition is attached is refused, naming it" \
+	"$(errparts "SELECT pgcolumnar.refresh_rollup('m_hourly');")|$(errline "SELECT pgcolumnar.refresh_rollup('m_hourly');" | grep -o 'm_heap' | head -1)" \
+	"0A000|hint:yes|inner-insert:no|m_heap"
+q "ALTER TABLE m DETACH PARTITION m_heap;" >/dev/null
+
+PQ="$PGC_WORKDIR/rp_direct.parquet"
+q "CREATE TABLE m_src (ts timestamptz NOT NULL, dev int, v bigint) USING pgcolumnar;
+   INSERT INTO m_src SELECT '2026-02-21'::timestamptz + g * interval '1 min', 1, g FROM generate_series(1, 50) g;
+   SELECT pgcolumnar.export_parquet('m_src', '$PQ');
+   CREATE SERVER rp_srv FOREIGN DATA WRAPPER pgcolumnar_parquet;
+   CREATE FOREIGN TABLE m_pq (ts timestamptz NOT NULL, dev int, v bigint) SERVER rp_srv OPTIONS (path '$PQ');
+   ALTER TABLE m ATTACH PARTITION m_pq FOR VALUES FROM ('2026-02-21') TO ('2026-02-22');" >/dev/null
+check_num "premise: the Parquet partition attached directly holds rows" "$(q "SELECT count(*) FROM m_pq;")" "50"
+check "a refresh after a Parquet partition the rollup never tracked is attached is refused, naming it" \
+	"$(errparts "SELECT pgcolumnar.refresh_rollup('m_hourly');")|$(errline "SELECT pgcolumnar.refresh_rollup('m_hourly');" | grep -o 'm_pq' | head -1)" \
+	"0A000|hint:yes|inner-insert:no|m_pq"
+q "ALTER TABLE m DETACH PARTITION m_pq;" >/dev/null
+
+d4="$(dayhash 2026-02-04)"
+check_num "premise: tier_partition moves a tracked partition to Parquet" \
+	"$(q "SELECT pgcolumnar.tier_partition('m_d4', 'rp_srv', '$PGC_WORKDIR/rp_d4.parquet');")" "721"
+check_num "after a tracked partition is tiered to Parquet, a refresh recomputes nothing" \
+	"$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "0"
+check "and the tiered day's buckets are kept" "$(dayhash 2026-02-04)" "$d4"
+mload 30000 30010
+check_num "and a later append to another partition still folds" "$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "11"
+
+# ---- partition DDL beside a refresh (#2112 point 1) ----------------------
+# A refresh holds its source's partition set with LOCK TABLE ONLY ... SHARE
+# UPDATE EXCLUSIVE. pgcolumnar.rollup_pause holds the refresh's statement open
+# 2 s after it has listed the leaves; the DDL starts during it and must wait for
+# the refresh to commit, and neither may deadlock (40P01).
+paused_refresh_beside() {	# paused_refresh_beside ROLLUP DDL -> refresh result|DDL result|DDL waited
+	local out="$PGC_WORKDIR/rp_pause.out"
+	( env PGOPTIONS="-c pgcolumnar.rollup_pause=on" PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" \
+		-U postgres -d "$PGC_DB" -X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate \
+		-c "SELECT pgcolumnar.refresh_rollup('$1');" > "$out" 2>&1 ) &
+	local bg=$! t0 t1 ddl
+	sleep 0.7
+	t0=$(date +%s%N)
+	ddl=$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -c "$2" 2>&1 | tr '\n' ' ')
+	t1=$(date +%s%N)
+	wait "$bg"
+	printf '%s|%s|%s\n' "$(grep -q 'ERROR' "$out" && sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' "$out" | head -1 || echo ok)" \
+		"$(grep -q 'ERROR' <<<"$ddl" && sed -n 's/.*ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' <<<"$ddl" | head -1 || echo ok)" \
+		"$([ $(( (t1 - t0) / 1000000 )) -ge 900 ] && echo waited || echo "did not wait ($(( (t1 - t0) / 1000000 )) ms)")"
+}
+mload 41000 41100
+check "a DROP of a tracked partition during a paused refresh waits for it, and neither deadlocks" \
+	"$(paused_refresh_beside m_hourly "DROP TABLE m_d5b;")" "ok|ok|waited"
+check "and the next refresh keeps the dropped partition's buckets, recomputing nothing" \
+	"$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")|$(q "SELECT count(*) FROM m_hourly WHERE bucket >= '2026-02-06' AND bucket < '2026-02-07';")" "0|120"
+# ---- a source of 500 partitions (#2112 point 2) ---------------------------
+# One UNION ALL arm per leaf with new row groups, not per leaf: the refresh's
+# DEBUG line counts them, deterministically, where a timing would not be.
+q "CREATE TABLE big (ts timestamptz NOT NULL, v bigint) PARTITION BY RANGE (ts);
+   DO \$\$ BEGIN FOR i IN 0 .. 499 LOOP
+     EXECUTE format('CREATE TABLE big_%s PARTITION OF big FOR VALUES FROM (%L) TO (%L) USING pgcolumnar', i,
+                    '2025-01-01'::timestamptz + i * interval '1 day', '2025-01-01'::timestamptz + (i + 1) * interval '1 day');
+   END LOOP; END \$\$;
+   INSERT INTO big SELECT '2025-01-01'::timestamptz + i * interval '1 day' + interval '1 hour', i FROM generate_series(0, 499) i;" >/dev/null
+# apart from the tables: one implicit transaction would roll them back with a
+# refused create_rollup, and the premise below must hold without the feature
+q "SELECT pgcolumnar.create_rollup('big_daily', 'big', 'ts', '1 day', '2025-01-01 00:00:00+00', '{}', '{count,sum}', '{*,v}');" >/dev/null
+check_num "premise: the 500-partition source has 500 columnar leaves" \
+	"$(q "SELECT count(*) FROM pg_partition_tree('big') WHERE isleaf;")" "500"
+check_num "the first refresh of the 500-partition rollup folds a row from every leaf" "$(q "SELECT pgcolumnar.refresh_rollup('big_daily');")" "500"
+q "INSERT INTO big VALUES ('2025-03-01 05:00+00', 1), ('2025-09-01 05:00+00', 2);" >/dev/null
+arms_line() { env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At \
+	-c "SET client_min_messages = debug1" -c "SELECT pgcolumnar.refresh_rollup('big_daily');" 2>&1 \
+	| sed -n 's/.*refresh_rollup [^:]*: \([0-9]*\) leaves with new row groups.*/\1/p' | head -1; }
+check_num "with new rows in 2 of 500 partitions, a refresh reads 2 leaves, not 500" "$(arms_line)" "2"
+check "and the 500-partition rollup equals a full recompute" \
+	"$(q "SELECT md5(string_agg(bucket || ':' || count || ':' || sum_v, ',' ORDER BY bucket)) FROM big_daily;")" \
+	"$(q "SELECT md5(string_agg(b || ':' || c || ':' || s, ',' ORDER BY b)) FROM (SELECT date_bin('1 day', ts, '2025-01-01 00:00:00+00') b, count(*) c, sum(v)::numeric s FROM big GROUP BY 1) x;")"
+
+# An ATTACH to a source with no default partition touches no leaf the refresh
+# reads, so only the refresh's own lock on the parent makes it wait: m above has
+# a default partition, whose validation lock would make it wait regardless.
+q "CREATE TABLE big_new (ts timestamptz NOT NULL, v bigint) USING pgcolumnar;
+   INSERT INTO big_new SELECT '2026-06-01'::timestamptz + g * interval '1 hour', g FROM generate_series(0, 9) g;
+   INSERT INTO big VALUES ('2025-04-01 05:00+00', 3);" >/dev/null
+check "an ATTACH to a source with no default partition, during a paused refresh, waits for it, and neither deadlocks" \
+	"$(paused_refresh_beside big_daily "ALTER TABLE big ATTACH PARTITION big_new FOR VALUES FROM ('2026-06-01') TO ('2026-06-02');")" "ok|ok|waited"
+check_num "and the next refresh folds the attached partition's rows" "$(q "SELECT pgcolumnar.refresh_rollup('big_daily');")" "10"
+
+# ---- who may list a source's leaves (#2112) --------------------------------
+# rollup_source_leaves takes a relation, so it carries the bar its siblings
+# rollup_source_groups and rollup_source_retired do: the caller must be able to
+# SELECT the source (entry_point_privilege.sh's BAR_ASSERTED_IN names this suite).
+q "CREATE ROLE rpl_a; CREATE ROLE rpl_b; GRANT USAGE, CREATE ON SCHEMA public TO rpl_a, rpl_b;
+   GRANT USAGE ON SCHEMA pgcolumnar TO rpl_a, rpl_b;" >/dev/null
+lrole() { env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At \
+	-v VERBOSITY=sqlstate -c "SET ROLE $1" -c "$2" 2>&1 | grep -v '^SET$' | tail -1 \
+	| sed 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/'; }
+lrole rpl_a "CREATE TABLE lp (ts timestamptz NOT NULL, v int) PARTITION BY RANGE (ts);
+             CREATE TABLE lp_1 PARTITION OF lp FOR VALUES FROM ('2026-01-01') TO ('2026-01-02') USING pgcolumnar;" >/dev/null
+check_num "the source's owner, not a superuser, can list its leaves" \
+	"$(lrole rpl_a "SELECT count(*) FROM pgcolumnar.rollup_source_leaves('lp')")" "1"
+check "another role cannot list them through rollup_source_leaves (42501)" \
+	"$(lrole rpl_b "SELECT count(*) FROM pgcolumnar.rollup_source_leaves('public.lp')")" "42501"
+
+pgc_summary

@@ -847,6 +847,9 @@ per aggregate. Each aggregate is a function from `agg_functions` (`count`,
 The data is kept in a table named `<rollup>__partials`, with access method
 `access_method`. The function refuses a width with months, an unknown function,
 arrays of different lengths, and a column the source does not have (`22023`).
+`source` must be a columnar table, or a partitioned table whose partitions are
+all columnar tables. Any other source, including a partitioned table with a
+heap or Parquet partition, is refused before anything is created (`0A000`).
 See [Keep a rollup up to date](how-to.md#keep-a-rollup-up-to-date).
 
 ### pgcolumnar.refresh_rollup(rollup regclass) returns bigint
@@ -861,6 +864,15 @@ Row groups that `pgcolumnar.expire` retired are dropped from the refresh's
 record, and the rollup keeps their buckets as history. Refuses, changing
 nothing, when a bucket to recompute holds history (`0A000`), and after a rewrite
 of the source (`55000`).
+
+Over a partitioned source it folds the new row groups of every columnar
+partition, and reads only the partitions that have them. A partition that was
+detached, dropped or moved to Parquet by `pgcolumnar.tier_partition` keeps its
+buckets as history. It refuses a re-attached partition whose buckets are history,
+and a rewritten partition (`55000`). It refuses a heap partition, or a Parquet
+partition it never tracked (`0A000`). It holds the parent with a `SHARE UPDATE EXCLUSIVE`
+lock until it commits, so `ATTACH`, `DETACH` and `DROP` of a partition wait for
+it.
 
 ### pgcolumnar.row_tid(row_number bigint) returns tid
 
