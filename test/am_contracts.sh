@@ -488,10 +488,7 @@ check "REINDEX after a committed delete of most rows reclaims their entries, as 
 rf_count() { q "SELECT count(*) || '|' || sum(a) FROM rf"; }
 psql_run "CREATE TABLE rf (a int) USING pgcolumnar; INSERT INTO rf SELECT g FROM generate_series(1, 5000) g;"
 # Unlogged tables were refused here too, until #2105; test/unlogged.sh has them.
-pgc_pg "mkdir -p -m 700 '$PGC_WORKDIR/rf_ts'"
-psql_run "CREATE TABLESPACE rf_ts LOCATION '$PGC_WORKDIR/rf_ts';"
-check "ALTER TABLE ... SET TABLESPACE is refused (0A000), and the table stays where it was with its rows" \
-	"$(state "ALTER TABLE rf SET TABLESPACE rf_ts")|$(q "SELECT reltablespace FROM pg_class WHERE relname = 'rf'")|$(rf_count)" "0A000|0|5000|12502500"
+# ALTER TABLE ... SET TABLESPACE moves a columnar table since #2102: set_tablespace.sh.
 # A failed concurrent build leaves its index behind, marked invalid, as core does for
 # any CREATE INDEX CONCURRENTLY that fails after its first phase.
 check "CREATE INDEX CONCURRENTLY is refused (0A000), and the index it leaves is marked invalid" \

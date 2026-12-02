@@ -3017,9 +3017,18 @@ guard_tests 915
 # snapshot still fails; a row merge_small_groups moved; a row moved twice; a scan under the old snapshot; the stale index entry reindexed away; the
 # rewrite's own inserts; frozen sources; a copy deleted afterwards; across the xid wraparound; and the catalog reads
 # of one DO NOTHING, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7394 -> 7447 for #2125: 51 tests in the new test_parquet_encodings.py (three premises, 26
+# cluster_tests 7394 -> 7424 for #2102's 30 tests in the new test_set_tablespace.py: an empty table moved and back,
+# a multi-group table with deletes against its heap copy, its storage id, its indexes, a second move and the files it
+# leaves, a projection, ALTER TABLE ALL IN TABLESPACE, a rollback inside and around the move, TRUNCATE, writes and a
+# rewrite after it, a standby and an immediate stop. test_am_contracts.py keeps its test count: the SET TABLESPACE
+# refusal was one assertion inside test_the_documented_refusals_change_nothing. By collection over the cluster files
+# (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7424 -> 7426 for #2102's review round: the visibility-map fork moves with the table (vm_is_visible
+# on blocks 1 to 9 of a vacuumed table, the same after the move) and its premise. By collection over the cluster
+# files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7426 -> 7479 for #2125: 51 tests in the new test_parquet_encodings.py (three premises, 26
 # encoding x physical type x page version reads against pyarrow, the wide file through read_parquet,
 # import_parquet and the foreign table, four DuckDB v2 tests, a hand-built control page, eleven malformed pages,
 # the 0A000 refusal and two survival checks) and two in test_fuzz_parquet.py (the encoding seeds read, and the
 # payload sweep ran), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7447
+cluster_tests 7479
