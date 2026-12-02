@@ -3001,4 +3001,6 @@ guard_tests 915
 # (96), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
 # cluster_tests 7312 -> 7316 for the review of #2321: per node, a cursor closed before COMMIT and one open at COMMIT
 # leave no relcache reference leak warning (4), by collection over the cluster files.
-cluster_tests 7316
+# cluster_tests 7316 -> 7321 for #2104: test_tablesample.py's 8 tests, which pinned the 0A000 refusal, become 13 that
+# pin the sample, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7321

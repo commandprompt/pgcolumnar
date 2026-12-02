@@ -476,8 +476,29 @@ sampler offers every row of every block that it visits, so the cost follows the
 rows offered and not the rows kept. It reads those rows with a reader that is
 restricted to one row group, and not through the fetch-by-row-number path.
 
-`TABLESAMPLE` is unsupported and says so: it raises an error rather than
-returning no rows.
+`TABLESAMPLE` works on a columnar table: `SYSTEM`, `BERNOULLI`, `REPEATABLE`,
+and the `tsm_system_rows` and `tsm_system_time` extensions (#2104). Before, it
+raised `0A000`. A columnar block holds encoded column bytes, not rows. So a
+block's rows are defined by their item pointers: block B holds the rows whose
+`ctid` is `(B, n)`, 291 of them at most. `SYSTEM` therefore picks 291-row slices
+of the row groups, and a sampled row has the `ctid` a sequential scan gives it.
+The rows are read through the sequential reader under the scan's snapshot, so a
+sample sees exactly the rows a sequential scan sees.
+
+- The sampler offers only the blocks that hold row numbers in use. A gap in the
+  row numbers costs nothing, and `SYSTEM (p)` returns about p% of the rows
+  whatever the gaps.
+- `SYSTEM` reads only the row groups its blocks fall in, but all of each such
+  group. A table in few large row groups therefore saves less than heap does at a
+  low percentage. On 100 row groups of 1000 rows, `SYSTEM (1)` read 90 buffers
+  against 771 for `SYSTEM (100)`.
+- `tsm_system_rows` and `tsm_system_time` visit blocks out of order. Each time
+  the next block is in another row group, that group is read and decoded again.
+  On 200,000 rows in two row groups, `SYSTEM_ROWS (100)` took about 20 ms against
+  1 ms on heap. `SYSTEM_ROWS (100000)` took 0.3 to 2.4 s against 9 ms. Within
+  one row group a step back is cheap: the reader rewinds the group it holds.
+- The custom scan and the vectorized aggregates still step aside for a sampled
+  scan (#866), so its plan is a plain `Sample Scan`.
 
 ## Vacuum and compaction
 
