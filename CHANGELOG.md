@@ -708,6 +708,21 @@ true until the next version shipped.
 
 ### Fixed
 
+- A publication can no longer take a pgcolumnar table in silently (#2106).
+  Logical decoding emits no change for a pgcolumnar table, so a subscriber got
+  the initial table sync and then missed every INSERT, UPDATE and DELETE, with
+  no error on either side. Naming one in `CREATE PUBLICATION ... FOR TABLE`,
+  `ALTER PUBLICATION ... ADD TABLE` or `SET TABLE` is now refused with SQLSTATE
+  0A000 (`cannot add relation "t" to publication`), including through a named
+  partitioned table or an inheritance parent named without `ONLY`. The detail
+  names the pgcolumnar table, and the hint names physical replication and the
+  row-trigger capture recipe. `FOR ALL TABLES` and `FOR TABLES IN SCHEMA` stay
+  accepted, with a WARNING that names the pgcolumnar tables the statement
+  brought in, and `FOR ALL TABLES` also warns that it covers the pgcolumnar
+  catalog tables. A table created after such a publication, and a published
+  table converted with `SET ACCESS METHOD`, still join with no notice;
+  docs/limitations.md says so. `test/publication_guard.sh` and
+  `test_publication_guard.py`.
 - An open cursor over a vectorized aggregate holds its table in use, as one
   over a Seq Scan does (#2317). The aggregate nodes closed their table in their
   Begin callback, so `CheckTableNotInUse` did not count the cursor: TRUNCATE,

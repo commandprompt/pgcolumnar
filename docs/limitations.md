@@ -1310,6 +1310,36 @@ never depend on the pushdown either way.
   of the table. Filter
   the `pgcolumnar` schema out of any publication.
 
+  pgColumnar enforces this at the publication (#2106). PostgreSQL itself would
+  accept a columnar table in a publication. The subscriber's initial table sync
+  would copy its rows. Every later INSERT, UPDATE and DELETE would then be
+  missing, with no error on either side.
+
+  - Naming a columnar table in `CREATE PUBLICATION ... FOR TABLE`,
+    `ALTER PUBLICATION ... ADD TABLE` or `ALTER PUBLICATION ... SET TABLE` is
+    refused with SQLSTATE 0A000, `cannot add relation "t" to publication`. The
+    same holds for a partitioned table with a columnar partition. It also holds
+    for an inheritance parent with a columnar child, unless the parent is named
+    with `ONLY`. The error's detail names the columnar table.
+  - `FOR ALL TABLES` and `FOR TABLES IN SCHEMA` (including
+    `ALTER PUBLICATION ... ADD TABLES IN SCHEMA`) are accepted with a WARNING
+    that names each columnar table the statement brought in. Refusing them would
+    make `FOR ALL TABLES` unusable in any database that holds one columnar
+    table. `FOR ALL TABLES` also warns that it covers the tables of the
+    `pgcolumnar` catalog, which PostgreSQL before 19 cannot exclude from it.
+  - Removing a table with `ALTER PUBLICATION ... DROP TABLE` is never refused.
+
+  Two routes still put a columnar table into a publication without any notice.
+  The first is to create the table after a `FOR ALL TABLES` or
+  `FOR TABLES IN SCHEMA` publication that covers it. The second is to convert a
+  table that is already published with
+  `ALTER TABLE ... SET ACCESS METHOD pgcolumnar`. Check
+  `pg_publication_tables` after either. A publication that an earlier version
+  accepted keeps its columnar members; drop them with
+  `ALTER PUBLICATION ... DROP TABLE`. A plain dump of such a publication
+  replays its `ALTER PUBLICATION ... ADD TABLE` for the columnar table, which
+  now fails, while `pg_upgrade` skips the check.
+
   A columnar table can be the **target** of logical replication, with one
   restriction. An INSERT-only publication works end to end. The initial table
   sync and streamed inserts both use paths that take no row lock. A heap table

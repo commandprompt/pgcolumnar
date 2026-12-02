@@ -424,6 +424,7 @@ behaviour, the source of that number is named.
 - [376. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes](#376-test_scan_self_visibilitypy-a-sequential-scan-does-not-see-its-own-or-a-later-commands-writes)
 - [377. test_row_group_merge.py: merge_small_groups merges runs of small row groups online](#377-test_row_group_mergepy-merge_small_groups-merges-runs-of-small-row-groups-online)
 - [378. test_cursor_table_in_use.py: an open cursor over a vectorized aggregate holds its table in use](#378-test_cursor_table_in_usepy-an-open-cursor-over-a-vectorized-aggregate-holds-its-table-in-use)
+- [379. test_publication_guard.py: a publication that names a pgcolumnar table is refused, and one that covers one warns](#379-test_publication_guardpy-a-publication-that-names-a-pgcolumnar-table-is-refused-and-one-that-covers-one-warns)
 
 ## 1. How to read a test in here
 
@@ -16291,3 +16292,49 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build: 
 | `test_ddl_after_close_succeeds[<arm>]` | control: after `CLOSE`, `TRUNCATE`, the `ALTER TYPE` and `CREATE INDEX` all succeed, on both tables |
 | `test_a_closed_cursor_leaks_no_relcache_reference[<node>]` | per node (the ungrouped and the grouped aggregate, custom scan on): a cursor fetched, closed and committed brings no `relcache reference leak` (PG 15, 16) or `resource was not closed` (PG 17 on) WARNING to the client (jdatcmd, review of #2321). Red with both End callbacks never closing the relation |
 | `test_a_cursor_open_at_commit_leaks_no_relcache_reference[<node>]` | the same with the cursor still open at COMMIT, so portal cleanup runs End |
+
+## 379. test_publication_guard.py: a publication that names a pgcolumnar table is refused, and one that covers one warns
+
+The twin of `test/publication_guard.sh`, with the same 32 check names, plus `test_pubg_test_decoding_is_installed`, which passes where the shell's `pgc_skip` records nothing (#2106). Logical decoding emits no change for a pgcolumnar table, and PostgreSQL still admitted one to a publication: the subscriber's initial sync copied its rows, and every later change was missing with no error. pgcolumnar's ProcessUtility hook now refuses a pgcolumnar table NAMED in `FOR TABLE`, `ADD TABLE` or `SET TABLE` (0A000, before the statement runs), including a partition of a named partitioned table and an inheritance child of a parent named without `ONLY`. For `FOR ALL TABLES` and `TABLES IN SCHEMA` it reads the publication's membership through `pg_get_publication_tables` before and after the statement, and warns about the pgcolumnar tables, and the pgcolumnar catalog tables, that the statement brought in.
+
+A private cluster at `wal_level=logical`. Every message is read from the server's diagnostics and laid out as psql prints it at `VERBOSITY verbose`, so both harnesses compare the same strings. The premise measures the gap with the test_decoding plugin: the heap control's insert decodes, the pgcolumnar table's INSERT, UPDATE and DELETE do not. Two gaps are pinned as assertions (a table created after `FOR ALL TABLES`, and `SET ACCESS METHOD` on a published table).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, with the same checks red in each: on main the 17 checks of the refusals and warnings are red; with the partition and inheritance walk removed, the two parent refusals; with the walk taken even for `ONLY`, the `ONLY` arm; with the membership before an ALTER taken as empty, the two no-notice ALTER arms; with the catalog warning removed, the two FOR ALL TABLES warning-count and catalog arms; with the pre-check skipped for ALTER, the ADD TABLE and SET TABLE refusals and the membership after them; with the name cap lifted, the 21-table arm.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_pubg_test_decoding_is_installed` | test_decoding.so is not installed; build contrib/test_decoding |
+| `test_pubg_server_runs_at_wal_level_logical` | premise: the server is running at wal_level=logical |
+| `test_pubg_fixture_access_methods` | premise: col_t, s_mix.col_s, pp_col and ih_col are pgcolumnar, heap_t and pp_heap are heap |
+| `test_pubg_heap_control_decodes` | premise: decoding carries the heap control's insert |
+| `test_pubg_columnar_changes_do_not_decode` | premise: decoding carries no INSERT, UPDATE or DELETE of the pgcolumnar table |
+| `test_pubg_create_for_table_refused` | CREATE PUBLICATION FOR TABLE a pgcolumnar table is refused with 0A000, naming the table |
+| `test_pubg_refusal_detail` | the refusal says a subscriber would get the initial copy and no later change |
+| `test_pubg_refusal_hint` | the refusal's hint names the documented alternatives |
+| `test_pubg_refused_create_leaves_nothing` | the refused CREATE PUBLICATION leaves no publication behind |
+| `test_pubg_heap_beside_columnar_still_refused` | a heap table listed beside the pgcolumnar table does not carry it past the refusal |
+| `test_pubg_add_table_refused` | ALTER PUBLICATION ADD TABLE a pgcolumnar table is refused with 0A000, naming the table |
+| `test_pubg_add_table_leaves_members` | and the publication keeps only its heap table |
+| `test_pubg_set_table_refused` | ALTER PUBLICATION SET TABLE a pgcolumnar table is refused with 0A000, naming the table |
+| `test_pubg_partitioned_parent_refused` | FOR TABLE a partitioned table with a pgcolumnar partition is refused, naming the partition |
+| `test_pubg_inheritance_parent_refused` | FOR TABLE an inheritance parent with a pgcolumnar child is refused, naming the child |
+| `test_pubg_inheritance_parent_only_accepted` | FOR TABLE ONLY that inheritance parent is accepted with no notice, and publishes the parent alone |
+| `test_pubg_heap_tables_accepted` | FOR TABLE heap tables alone is accepted with no notice |
+| `test_pubg_heap_schema_accepted` | FOR TABLES IN SCHEMA a schema of heap tables is accepted with no notice |
+| `test_pubg_schema_accepted_with_warning` | FOR TABLES IN SCHEMA a schema holding a pgcolumnar table is accepted with one warning |
+| `test_pubg_schema_warning_text` | the schema warning names the pgcolumnar table and the documented alternatives |
+| `test_pubg_add_schema_warns` | ALTER PUBLICATION ADD TABLES IN SCHEMA warns, naming the pgcolumnar table it brings in |
+| `test_pubg_set_same_schema_is_quiet` | setting the schema a publication already covers brings nothing in, and gives no notice |
+| `test_pubg_warning_caps_the_names` | a schema of 21 pgcolumnar tables warns naming the first 20 and counting the rest |
+| `test_pubg_catalog_has_tables` | premise: the pgcolumnar catalog has tables |
+| `test_pubg_all_tables_accepted_with_two_warnings` | FOR ALL TABLES is accepted with two warnings |
+| `test_pubg_all_tables_names_columnar_tables` | the FOR ALL TABLES warning names every pgcolumnar table it covers |
+| `test_pubg_all_tables_catalog_warning` | the second warning says FOR ALL TABLES covers the pgcolumnar catalog tables |
+| `test_pubg_catalog_count_is_real` | the catalog count is what the publication really carries |
+| `test_pubg_all_tables_keeps_heap` | the heap tables are still in the FOR ALL TABLES publication |
+| `test_pubg_gap_late_table` | known gap: a pgcolumnar table created after FOR ALL TABLES joins it with no notice |
+| `test_pubg_gap_set_access_method` | known gap: SET ACCESS METHOD pgcolumnar on a published heap table gives no notice |
+| `test_pubg_add_heap_beside_columnar_member` | adding a heap table to a publication that already holds a pgcolumnar table is accepted with no notice |
+| `test_pubg_drop_table_allowed` | ALTER PUBLICATION DROP TABLE takes a pgcolumnar table out with no notice |
