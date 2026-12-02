@@ -498,6 +498,25 @@ def main():
                    write_page_index=True, use_dictionary=False)
     add_blooms(f"{w}/col_plain.parquet", f"{w}/col.parquet")
 
+    # ---- text bounds on both sides of 0x80 (jdatcmd's review of #2334). Parquet
+    # orders BYTE_ARRAY bounds as unsigned bytes; signed bytes would put the
+    # middle group's 0xC3 bounds below every ASCII key. Groups: a000..a299,
+    # then e-acute and o-umlaut keys (UTF-8 C3 A9 and C3 B6), then m000..m299.
+    # With the page index and bloom filters.
+    na = (["a%03d" % i for i in range(300)]
+          + ["\u00e9%03d" % i for i in range(150)] + ["\u00f6%03d" % i for i in range(150)]
+          + ["m%03d" % i for i in range(300)])
+    pq.write_table(pa.table({"s": pa.array(na, pa.string()), "id": pa.array(range(900), pa.int64())}),
+                   f"{w}/na_plain.parquet", row_group_size=300, data_page_size=512,
+                   write_page_index=True, use_dictionary=False)
+    add_blooms(f"{w}/na_plain.parquet", f"{w}/na.parquet")
+    nmd = pq.ParquetFile(f"{w}/na.parquet").metadata
+    facts["na_groups"] = nmd.num_row_groups
+    # 1 when exactly the middle group's min and max both start at or above 0x80
+    hi = [nmd.row_group(g).column(0).statistics.min.encode()[0] >= 0x80 and
+          nmd.row_group(g).column(0).statistics.max.encode()[0] >= 0x80 for g in range(nmd.num_row_groups)]
+    facts["na_middle_high"] = int(hi == [False, True, False])
+
     # ---- statistics traps on a text column: 2 groups, k00000..k00099 and k00100..k00199
     tr = pa.table({"s": pa.array(["k%05d" % i for i in range(200)], pa.string())})
     pq.write_table(tr, f"{w}/tr_base.parquet", row_group_size=100, use_dictionary=False)

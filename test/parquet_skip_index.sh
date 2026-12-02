@@ -75,6 +75,7 @@ psql_run "CREATE SERVER pq FOREIGN DATA WRAPPER pgcolumnar_parquet;
           CREATE FOREIGN TABLE noorder (s text COLLATE \"C\") SERVER pq OPTIONS (path '$W/noorder.parquet');
           CREATE FOREIGN TABLE u32 (u int8) SERVER pq OPTIONS (path '$W/u32.parquet');
           CREATE FOREIGN TABLE pil (id int8, tags int4[]) SERVER pq OPTIONS (path '$W/pil.parquet');
+          CREATE FOREIGN TABLE na (s text COLLATE \"C\", id int8) SERVER pq OPTIONS (path '$W/na.parquet');
           CREATE TABLE blh AS SELECT * FROM bl;
           CREATE TABLE bluh AS SELECT * FROM blu;
           CREATE TABLE pih AS SELECT * FROM pi;
@@ -82,7 +83,8 @@ psql_run "CREATE SERVER pq FOREIGN DATA WRAPPER pgcolumnar_parquet;
           CREATE TABLE colh AS SELECT * FROM col;
           CREATE TABLE trh AS SELECT * FROM trunc;
           CREATE TABLE u32h AS SELECT * FROM u32;
-          CREATE TABLE pilh AS SELECT * FROM pil;" >/dev/null
+          CREATE TABLE pilh AS SELECT * FROM pil;
+          CREATE TABLE nah AS SELECT * FROM na;" >/dev/null
 q "CREATE COLLATION IF NOT EXISTS ci (provider = icu, locale = 'und-u-ks-level2', deterministic = false)" >/dev/null
 
 EXA="EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)"
@@ -217,6 +219,23 @@ check_text "text statistics: a max_value flagged inexact is not a bound: s = 'k0
 check_text "text statistics: deprecated signed min and max: s > 'k00190' returns the full scan's rows" \
 	"$(rows depr "s > 'k00190'")" "$(rows trh "s > 'k00190'")"
 check_num "IS NULL on a column with no NULLs skips both row groups" "$(skips "SELECT * FROM pi WHERE id IS NULL")" "2"
+
+# ---- text bounds on both sides of 0x80 (jdatcmd's review of #2334) ----------------
+# Parquet orders BYTE_ARRAY bounds as unsigned bytes. Read as signed, the middle
+# group's bounds (UTF-8 0xC3 ...) fall below every ASCII key: s >= 'z' would skip
+# it and s < 'é' would skip the ASCII groups, and their rows would vanish.
+check_text "premise: the non-ASCII file holds 3 row groups, only the middle one's bounds at or above 0x80" \
+	"$(fact na_groups) $(fact na_middle_high)" "3 1"
+check_text "non-ASCII text: s >= 'z' under C returns the full scan's rows" \
+	"$(rows na "s >= 'z' COLLATE \"C\"")" "$(rows nah "s >= 'z' COLLATE \"C\"")"
+check_text "non-ASCII text: s < 'é' under C returns the full scan's rows" \
+	"$(rows na "s < 'é' COLLATE \"C\"")" "$(rows nah "s < 'é' COLLATE \"C\"")"
+check_text "non-ASCII text: s = 'ö007' returns the full scan's rows" \
+	"$(rows na "s = 'ö007'")" "$(rows nah "s = 'ö007'")"
+check_num "non-ASCII text: s >= 'z' skips the 2 ASCII row groups" \
+	"$(skips "SELECT * FROM na WHERE s >= 'z' COLLATE \"C\"")" "2"
+check_num "non-ASCII text: an absent 'ñ000' is skipped by the bloom filter of the row group its statistics keep" \
+	"$(bloom "SELECT * FROM na WHERE s = 'ñ000'")" "1"
 
 # ---- collation ---------------------------------------------------------------------
 check_text "collation: s < 'C' under und-x-icu returns the full scan's rows" \

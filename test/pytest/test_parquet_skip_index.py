@@ -48,9 +48,11 @@ TABLES = (
     ("u32", "u int8", "u32"),
     ("pil", "id int8, tags int4[]", "pil"),
     ("m_oi_fr_t", PI_COLS, "m_oi_fr"),
+    ("na", 's text COLLATE "C", id int8', "na"),
 )
 HEAPS = (("blh", "bl"), ("bluh", "blu"), ("pih", "pi"), ("pibh", "pib"), ("colh", "col"),
-         ("trh", "trunc"), ("u32h", "u32"), ("pilh", "pil"))
+         ("trh", "trunc"), ("u32h", "u32"), ("pilh", "pil"),
+         ("nah", "na"))
 
 # (foreign table, heap copy, predicate, the shell's check name)
 ROWS = (
@@ -72,6 +74,9 @@ ROWS = (
      "text statistics: a max_value flagged inexact is not a bound: s = 'k00150' returns the full scan's rows"),
     ("depr", "trh", "s > 'k00190'",
      "text statistics: deprecated signed min and max: s > 'k00190' returns the full scan's rows"),
+    ("na", "nah", "s >= 'z' COLLATE \"C\"", "non-ASCII text: s >= 'z' under C returns the full scan's rows"),
+    ("na", "nah", "s < 'é' COLLATE \"C\"", "non-ASCII text: s < 'é' under C returns the full scan's rows"),
+    ("na", "nah", "s = 'ö007'", "non-ASCII text: s = 'ö007' returns the full scan's rows"),
     ("col", "colh", "s < 'C' COLLATE \"und-x-icu\"",
      "collation: s < 'C' under und-x-icu returns the full scan's rows"),
     ("col", "colh", "s = 'A001' COLLATE ci",
@@ -144,6 +149,10 @@ COUNTS = (
      "text statistics: the deprecated min and max alone skip no row group"),
     ("Row Groups Skipped", "SELECT * FROM pi WHERE id IS NULL", 2,
      "IS NULL on a column with no NULLs skips both row groups"),
+    ("Row Groups Skipped", "SELECT * FROM na WHERE s >= 'z' COLLATE \"C\"", 2,
+     "non-ASCII text: s >= 'z' skips the 2 ASCII row groups"),
+    ("Row Groups Skipped by Bloom Filter", "SELECT * FROM na WHERE s = 'ñ000'", 1,
+     "non-ASCII text: an absent 'ñ000' is skipped by the bloom filter of the row group its statistics keep"),
     ("Row Groups Skipped", "SELECT * FROM col WHERE s = 'a001' COLLATE \"C\"", 1,
      "collation: s = 'a001' under C skips the uppercase row group"),
     ("Row Groups Skipped", "SELECT * FROM col WHERE s ~<~ 'C'", 1,
@@ -391,6 +400,13 @@ def test_psi_premise_heaps(request, expect):
     if r is not None:
         expect.text(r["heaps"], "100000 10000 10000 1000",
                     "premise: the heap copies hold every row (100000, 10000, 10000, 1000)")
+
+
+def test_psi_premise_non_ascii_file(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(f"{_fact(r, 'na_groups')} {_fact(r, 'na_middle_high')}", "3 1",
+                    "premise: the non-ASCII file holds 3 row groups, only the middle one's bounds at or above 0x80")
 
 
 def test_psi_premise_collations(request, expect):

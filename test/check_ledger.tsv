@@ -9146,6 +9146,11 @@ parquet_skip_index	parquet_skip_index	malformed offset index: one page's first r
 parquet_skip_index	parquet_skip_index	malformed offset index: one page's offset one byte too far	15;16;17;18;19	never	-
 parquet_skip_index	parquet_skip_index	malformed offset index: two pages' first rows swapped	15;16;17;18;19	never	-
 parquet_skip_index	parquet_skip_index	no backend was terminated by a signal	15;16;17;18;19	never	-
+parquet_skip_index	parquet_skip_index	non-ASCII text: an absent 'ñ000' is skipped by the bloom filter of the row group its statistics keep	15;16;17;18;19	2026-12-02	#2120 reverted (origin/main src: no text-statistics, bloom-filter or page-index skipping)
+parquet_skip_index	parquet_skip_index	non-ASCII text: s < 'é' under C returns the full scan's rows	15;16;17;18;19	2026-12-02	#2120 pq_bytes_cmp compares bytes as signed (jdatcmd's mutant S1)
+parquet_skip_index	parquet_skip_index	non-ASCII text: s = 'ö007' returns the full scan's rows	15;16;17;18;19	never	-
+parquet_skip_index	parquet_skip_index	non-ASCII text: s >= 'z' skips the 2 ASCII row groups	15;16;17;18;19	2026-12-02	#2120 pq_bytes_cmp compares bytes as signed (jdatcmd's mutant S1);#2120 reverted (origin/main src: no text-statistics, bloom-filter or page-index skipping)
+parquet_skip_index	parquet_skip_index	non-ASCII text: s >= 'z' under C returns the full scan's rows	15;16;17;18;19	2026-12-02	#2120 pq_bytes_cmp compares bytes as signed (jdatcmd's mutant S1)
 parquet_skip_index	parquet_skip_index	page index, version 2 pages: f = 'NaN' returns the full scan's rows	15;16;17;18;19	2026-12-02	#2120 page index comparison inverted: a page whose bounds exclude the clause is kept and every other page dropped
 parquet_skip_index	parquet_skip_index	page index, version 2 pages: id = 5 returns the full scan's rows	15;16;17;18;19	2026-12-02	#2120 page index comparison inverted: a page whose bounds exclude the clause is kept and every other page dropped
 parquet_skip_index	parquet_skip_index	page index, version 2 pages: n IS NULL AND id < 13000 returns the full scan's rows	15;16;17;18;19	2026-12-02	#2120 IS NULL skips a group or page whose null count is not 0 instead of 0;#2120 page index comparison inverted: a page whose bounds exclude the clause is kept and every other page dropped
@@ -9186,6 +9191,7 @@ parquet_skip_index	parquet_skip_index	premise: the ICU collations und-x-icu and 
 parquet_skip_index	parquet_skip_index	premise: the crafter wrote 10 row groups with a bloom filter on each of their 6 columns	15;16;17;18;19	never	-
 parquet_skip_index	parquet_skip_index	premise: the crafter's own probe finds k05000 in none of the 10 filters and k05001 in exactly one	15;16;17;18;19	never	-
 parquet_skip_index	parquet_skip_index	premise: the heap copies hold every row (100000, 10000, 10000, 1000)	15;16;17;18;19	never	-
+parquet_skip_index	parquet_skip_index	premise: the non-ASCII file holds 3 row groups, only the middle one's bounds at or above 0x80	15;16;17;18;19	never	-
 parquet_skip_index	parquet_skip_index	premise: the page-index file holds 2 row groups of more than one page per column	15;16;17;18;19	never	-
 parquet_skip_index	parquet_skip_index	text statistics: a max_value flagged inexact is not a bound: s = 'k00150' returns the full scan's rows	15;16;17;18;19	2026-12-02	#2120 is_max_value_exact ignored: a truncated max_value is used as a bound
 parquet_skip_index	parquet_skip_index	text statistics: deprecated signed min and max: s > 'k00190' returns the full scan's rows	15;16;17;18;19	2026-12-02	#2120 the deprecated min and max are used for a byte array
