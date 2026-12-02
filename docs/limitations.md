@@ -1338,7 +1338,8 @@ never depend on the pushdown either way.
   accepted keeps its columnar members; drop them with
   `ALTER PUBLICATION ... DROP TABLE`. A plain dump of such a publication
   replays its `ALTER PUBLICATION ... ADD TABLE` for the columnar table, which
-  now fails, while `pg_upgrade` skips the check.
+  now fails, while `pg_upgrade` skips the check (`test/pg_upgrade.sh` holds
+  that).
 
   A columnar table can be the **target** of logical replication, with one
   restriction. An INSERT-only publication works end to end. The initial table

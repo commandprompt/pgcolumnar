@@ -8353,7 +8353,7 @@ The pytest twin of `test/pg_dump_roundtrip.sh` (ported for #1341), every check b
 
 ## 151. test_pg_upgrade.py: a columnar table survives pg_upgrade
 
-The pytest twin of `test/pg_upgrade.sh` (ported for #1341), every check by the shell's name. A cluster on an older major gets a columnar table with non-default options, deletes and an index; it is upgraded with pg_upgrade into an empty cluster on the new major, and the row count, the content byte for byte, the options, the index and writability must all survive. The index arm runs with the columnar scan off and must take the index: right after pg_upgrade there are no planner statistics, the planner took the columnar scan for the range, and the arm passed with the index dropped.
+The pytest twin of `test/pg_upgrade.sh` (ported for #1341), every check by the shell's name. A cluster on an older major gets a columnar table with non-default options, deletes and an index; it is upgraded with pg_upgrade into an empty cluster on the new major, and the row count, the content byte for byte, the options, the index and writability must all survive. The index arm runs with the columnar scan off and must take the index: right after pg_upgrade there are no planner statistics, the planner took the columnar scan for the range, and the arm passed with the index dropped. The old cluster also holds a publication whose heap member was converted with `SET ACCESS METHOD pgcolumnar` (#2106, review of #2325). pg_upgrade replays that membership as `ALTER PUBLICATION ... ADD TABLE ONLY`, so with the publication guard's `IsBinaryUpgrade` exemption removed the upgrade fails and the arm goes red.
 
 Like the shell it needs TWO majors: the new one is `--pg-config`, the old one `PGC_UPGRADE_FROM_PG_CONFIG`, and the test builds and installs the extension for the old one from a copy of the tree. The matrix runs one major at a time, so there it declines, and `expected_unrunnable.txt` lists it for every major.
 
@@ -8361,7 +8361,7 @@ Like the shell it needs TWO majors: the new one is `--pg-config`, the old one `P
 
 | test | what it holds |
 | --- | --- |
-| `test_pg_upgrade_preserves_a_columnar_table` | pg_upgrade exits 0, and the upgraded table keeps its rows, content, options and index, and takes writes |
+| `test_pg_upgrade_preserves_a_columnar_table` | pg_upgrade exits 0, and the upgraded table keeps its rows, content, options and index, and takes writes; a publication holding a published heap table converted to pgcolumnar still lists it, with its rows (#2106: the guard's binary-upgrade exemption) |
 
 ## 152. test_replication.py: physical replication and standby redo
 
