@@ -18,6 +18,27 @@ true until the next version shipped.
 
 ### Added
 
+- The Parquet reader decodes the DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY,
+  DELTA_BYTE_ARRAY and BYTE_STREAM_SPLIT value encodings, in DATA_PAGE and
+  DATA_PAGE_V2 pages (#2125). `read_parquet`, `import_parquet` and the
+  `pgcolumnar_parquet` foreign table refused a valid file in any of them with
+  `could not decode Parquet column 0 in row group 0` (XX001). `iceberg_scan`
+  reads its data files through the same page decoder, but the new suite has no
+  arm for it.
+  DuckDB writes them by default with `parquet_version 'v2'`, and pyarrow writes
+  them when asked. DELTA_BINARY_PACKED reads INT32 and INT64 columns.
+  DELTA_LENGTH_BYTE_ARRAY reads BYTE_ARRAY columns. DELTA_BYTE_ARRAY reads
+  BYTE_ARRAY and FIXED_LEN_BYTE_ARRAY columns. BYTE_STREAM_SPLIT reads FLOAT,
+  DOUBLE, INT32, INT64 and FIXED_LEN_BYTE_ARRAY columns. Each decoder bounds
+  every count, width, length and prefix against the page, and refuses a
+  malformed page as corrupt (XX001), with the reason in the detail. A page in
+  an encoding that the reader does not decode, such as the deprecated
+  BIT_PACKED, is refused with 0A000, and the message names the encoding. Before
+  this change it was reported as corruption. docs/limitations.md lists the
+  encodings. `test/parquet_encodings.sh` and `test_parquet_encodings.py`
+  compare each encoding, for each physical type, with what pyarrow reads from
+  the same file. fuzz_parquet has six seeds in these encodings and sweeps the
+  head of each seed's encoded values.
 - Unlogged columnar tables (#2105). `CREATE UNLOGGED TABLE ... USING pgcolumnar`,
   `ALTER TABLE ... SET UNLOGGED` and `SET LOGGED`, and `SET ACCESS METHOD
   pgcolumnar` on an unlogged heap table raised `unlogged columnar tables are not

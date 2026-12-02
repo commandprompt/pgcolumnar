@@ -425,6 +425,7 @@ behaviour, the source of that number is named.
 - [377. test_row_group_merge.py: merge_small_groups merges runs of small row groups online](#377-test_row_group_mergepy-merge_small_groups-merges-runs-of-small-row-groups-online)
 - [378. test_cursor_table_in_use.py: an open cursor over a vectorized aggregate holds its table in use](#378-test_cursor_table_in_usepy-an-open-cursor-over-a-vectorized-aggregate-holds-its-table-in-use)
 - [379. test_unlogged.py: unlogged columnar tables, and what a crash leaves of them](#379-test_unloggedpy-unlogged-columnar-tables-and-what-a-crash-leaves-of-them)
+- [380. test_parquet_encodings.py: the DELTA and BYTE_STREAM_SPLIT value encodings read as pyarrow reads them](#380-test_parquet_encodingspy-the-delta-and-byte_stream_split-value-encodings-read-as-pyarrow-reads-them)
 
 ## 1. How to read a test in here
 
@@ -12422,6 +12423,8 @@ Every test makes one check under the shell's name, over counts the module fixtur
 
 The twin of `test/fuzz_parquet.sh`. Seeds from `test/parquet_corpus.py` are kept only when `parquet_schema` renders their column list; each iteration mutates one with `test/parquet_mutate.py` and feeds it to parquet_schema, read_parquet and import_parquet, classified from the server log first and the client's error second. A column that `parquet_schema` reports as `composite (...)` is declared with a composite type created from that field list (#1920), and the struct seed must then read the answer computed from the values the corpus writes. Every such type must be created; a failure is a named check that shows the error.
 
+Six seeds store their column in DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY or BYTE_STREAM_SPLIT, uncompressed (#2125). Each must read as pyarrow's rewrite of it does. After the schema sweep, the first 24 bytes of each one's encoded values (past the levels) are swept: one copy per byte, set to 0xFF and with its high bit flipped. Every read is classified and every clean read judged, as for the random mutants.
+
 ### Every test
 
 Every test makes one check under the shell's name, over counts the module fixture gathers in one run, and declines under the shell's pgc_skip name without pyarrow.
@@ -12442,6 +12445,8 @@ Every test makes one check under the shell's name, over counts the module fixtur
 | `test_every_read_that_differed_from_the_seed_was_judged` | every read that differed from the seed was judged |
 | `test_every_schema_sweep_copy_ran_its_read` | every schema-sweep copy ran its read |
 | `test_the_result_oracle_compared_some_answers` | the result oracle compared some answers |
+| `test_every_pristine_encoding_seed_reads_as_pyarrows_rewrite_does` | every pristine DELTA and BYTE_STREAM_SPLIT seed reads as pyarrow's rewrite does (#2125); red on main, which refuses all six |
+| `test_every_encoding_payload_sweep_copy_ran_its_read` | every encoding payload-sweep copy ran its read (#2125) |
 
 ## 286. test_native_compact.py: online compaction retires only what every snapshot agrees is dead
 
@@ -16351,3 +16356,58 @@ Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 
 | `test_concurrent_first_writers_all_commit` | eight sessions, held behind an advisory lock and released together, write first into the reset table; every one commits and none errors. Without the reset lock (advisory class 111) 7 of 8 failed |
 | `test_concurrent_first_writers_keep_every_row` | all 8000 rows of the eight sessions are there exactly once; without the reset lock none were |
 | `test_concurrent_first_writers_make_one_storage_row` | the table ends with one `pgcolumnar.storage` row |
+
+## 380. test_parquet_encodings.py: the DELTA and BYTE_STREAM_SPLIT value encodings read as pyarrow reads them
+
+The twin of `test/parquet_encodings.sh`, with the same 51 check names (#2125). The reader decoded only PLAIN, the dictionary encodings and RLE booleans. It refused a valid file in DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY, DELTA_BYTE_ARRAY or BYTE_STREAM_SPLIT as `could not decode Parquet column 0 in row group 0` (XX001), and it reported every other encoding the same way. Each new decoder re-encodes a page's present values as PLAIN, and the PLAIN path reads them, so the type conversions stay in one place.
+
+The files come from `test/craft_parquet_encodings.py`, run as a subprocess. Each of 13 cases (DELTA_BINARY_PACKED for INT32, INT64, a date and a list of INT64; DELTA_LENGTH_BYTE_ARRAY for text; DELTA_BYTE_ARRAY for text, a uuid and a FIXED_LEN_BYTE_ARRAY decimal; BYTE_STREAM_SPLIT for FLOAT, DOUBLE, INT32, INT64 and a decimal) is written twice, with DATA_PAGE and with DATA_PAGE_V2 pages, 3000 rows in several pages, with NULLs, negatives, the INT32 and INT64 extremes side by side, empty strings and long shared prefixes. The expected side is what pyarrow reads from the same file, written as COPY text and loaded into a heap table, so it never passes through the reader under test. The two sides are compared by an md5 over every row.
+
+The malformed files are valid uncompressed files with their one data page damaged in place, so only the encoded values are wrong.
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build with the same checks red in each harness. On main's source, 34 of the 51 are red: every read, the three surfaces, the hand-built page, the DuckDB reads and the 0A000 refusal. The premises, the malformed refusals (main refuses every page in these encodings) and the survival checks stay green. The mutants, on the fix:
+
+| mutant | red |
+| --- | --- |
+| an off-by-one in the miniblock width (bw+1 bits) | 23 |
+| the block min delta used without undoing its zigzag | 23 |
+| DELTA_BYTE_ARRAY ignores the prefix length | 10 |
+| BYTE_STREAM_SPLIT reads the streams in value order (byte j of value i at i*K+j) | 15 |
+| the DELTA_BYTE_ARRAY prefix bound dropped | 1, the too-long prefix (the copy reads past the value before it, and the bytes fail UTF-8 validation, 22021) |
+| the DELTA_BINARY_PACKED value count not bounded by the page | 1, the count of 2^40 (an allocation error, XX000) |
+| DELTA_LENGTH_BYTE_ARRAY reads its bytes from the start of the page | 8 |
+| the first value used without undoing its zigzag | 23 |
+| an unsupported encoding reported as corruption again | 1, the 0A000 refusal |
+
+### Every test
+
+Every test makes one check under the shell's name, over readings the module fixture takes once, on a private database. It declines under the shell's pgc_skip name without pyarrow. The four DuckDB tests also decline by name without the duckdb module.
+
+| test | what it holds |
+| --- | --- |
+| `test_every_case_file_carries_its_encoding_page_version_and_pages` | premise: all 26 case files carry their encoding (from the column chunk's metadata), their page version and more than one data page (from a walk of their page headers) |
+| `test_every_wide_column_carries_its_encoding` | premise: the 8 columns of the wide file carry their encodings and DATA_PAGE_V2 pages |
+| `test_every_oracle_table_holds_the_rows_pyarrow_read` | premise: the 27 heap tables loaded from pyarrow's reading hold 3000 rows each |
+| `test_each_encoding_reads_as_pyarrow_reads_it[<case> <v1 or v2>]` | `read_parquet` of each of the 26 case files gives the md5 of the heap table loaded from pyarrow's reading of it |
+| `test_read_parquet_reads_the_wide_file` | `read_parquet` of the wide file (one column of each kind, ZSTD, DATA_PAGE_V2) gives pyarrow's rows |
+| `test_import_parquet_loads_the_wide_file` | `import_parquet` loads 3000 rows of it into a pgcolumnar table, and the table holds pyarrow's rows |
+| `test_the_foreign_table_reads_the_wide_file` | a `pgcolumnar_parquet` foreign table over it gives pyarrow's rows |
+| `test_duckdb_wrote_the_v2_encodings` | premise: DuckDB's `parquet_version 'v2'` file stores id, f and s as DELTA_BINARY_PACKED, BYTE_STREAM_SPLIT and DELTA_LENGTH_BYTE_ARRAY |
+| `test_the_duckdb_v2_file_reads_as_pyarrow_reads_it` | `read_parquet` of it gives pyarrow's rows |
+| `test_the_duckdb_v2_file_gives_duckdbs_count_and_sum` | its count and sum(id) are DuckDB's, `1000|499500` |
+| `test_import_parquet_loads_the_duckdb_v2_file` | `import_parquet` loads its 1000 rows as pyarrow reads them |
+| `test_a_hand_built_delta_byte_array_page_reads` | control: a valid DELTA_BYTE_ARRAY stream, spliced into a page the way the malformed ones are, reads the values it encodes |
+| `test_a_miniblock_bit_width_wider_than_int64_is_refused` | a miniblock bit width of 65 in an INT64 column is refused with XX001 |
+| `test_a_miniblock_count_past_the_page_is_refused` | 2^26 miniblocks per block, whose bit-width bytes the page cannot hold, is refused with XX001 |
+| `test_a_delta_value_count_past_the_page_is_refused` | a header value count of 2^40 is refused with XX001, before anything is sized by it |
+| `test_a_delta_block_size_not_a_multiple_of_128_is_refused` | a block size of 100 is refused with XX001 |
+| `test_a_delta_header_varint_that_never_ends_is_refused` | a page of 0xFF bytes is refused with XX001 |
+| `test_a_truncated_delta_binary_packed_page_is_refused` | a DELTA_BINARY_PACKED page whose declared size is cut in half is refused with XX001 |
+| `test_a_truncated_delta_length_byte_array_page_is_refused` | the same for a DELTA_LENGTH_BYTE_ARRAY page |
+| `test_a_delta_length_past_the_page_is_refused` | string lengths of 10^6 bytes are refused with XX001 |
+| `test_a_delta_byte_array_prefix_too_long_is_refused` | a 1000-byte prefix of a 3-byte value is refused with XX001 |
+| `test_a_delta_byte_array_value_of_the_wrong_width_is_refused` | 15-byte values in a 16-byte FIXED_LEN_BYTE_ARRAY column are refused with XX001 |
+| `test_a_truncated_byte_stream_split_page_is_refused` | a BYTE_STREAM_SPLIT page cut in half is refused with XX001 |
+| `test_an_encoding_the_reader_does_not_decode_is_refused_by_name` | a page that declares BIT_PACKED is refused with 0A000, and the message names BIT_PACKED |
+| `test_no_malformed_page_crashed_the_backend` | the server answers and no backend was terminated by a signal during the malformed reads |
+| `test_no_read_in_this_suite_crashed_the_backend` | the same over the whole suite |

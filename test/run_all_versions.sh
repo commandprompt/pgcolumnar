@@ -270,6 +270,7 @@ SUITES=(
 	parallel_scan_cost
 	parallel_vector_agg
 	parquet_count_bounds
+	parquet_encodings
 	parquet_export
 	parquet_export_stats
 	parquet_import

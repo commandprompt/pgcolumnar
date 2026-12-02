@@ -3012,4 +3012,9 @@ guard_tests 915
 # cluster_tests 7354 -> 7358 for #2105's review round: concurrent first writers after a crash in
 # test_unlogged.py (its premise, every session committing, every row once, one storage row). By collection over
 # the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7358
+# cluster_tests 7358 -> 7411 for #2125: 51 tests in the new test_parquet_encodings.py (three premises, 26
+# encoding x physical type x page version reads against pyarrow, the wide file through read_parquet,
+# import_parquet and the foreign table, four DuckDB v2 tests, a hand-built control page, eleven malformed pages,
+# the 0A000 refusal and two survival checks) and two in test_fuzz_parquet.py (the encoding seeds read, and the
+# payload sweep ran), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7411
