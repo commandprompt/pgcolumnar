@@ -251,7 +251,7 @@ behaviour, the source of that number is named.
 - [203. test_bloom_sizing.py: a bloom filter is sized by its distinct count, and still skips](#203-test_bloom_sizingpy-a-bloom-filter-is-sized-by-its-distinct-count-and-still-skips)
 - [204. test_vacuum_sorted_gate.py: pgcolumnar.vacuum_sorted skips its rewrite only when there is nothing to do](#204-test_vacuum_sorted_gatepy-pgcolumnarvacuum_sorted-skips-its-rewrite-only-when-there-is-nothing-to-do)
 - [205. test_ungrouped_vector_agg.py: the ungrouped vectorized aggregate returns what core Agg returns](#205-test_ungrouped_vector_aggpy-the-ungrouped-vectorized-aggregate-returns-what-core-agg-returns)
-- [206. test_tablesample.py: TABLESAMPLE on a columnar table raises 0A000](#206-test_tablesamplepy-tablesample-on-a-columnar-table-raises-0a000)
+- [206. test_tablesample.py: TABLESAMPLE on a columnar table returns a sample](#206-test_tablesamplepy-tablesample-on-a-columnar-table-returns-a-sample)
 - [207. test_bloom_setting.py: enable_bloom_filter governs the write side too](#207-test_bloom_settingpy-enable_bloom_filter-governs-the-write-side-too)
 - [208. test_sorted_mark_rename.py: a table's ordering mark follows a column rename](#208-test_sorted_mark_renamepy-a-tables-ordering-mark-follows-a-column-rename)
 - [209. test_sort_status_privilege.py: sort_status answers whoever may SELECT the table, and only them](#209-test_sort_status_privilegepy-sort_status-answers-whoever-may-select-the-table-and-only-them)
@@ -421,7 +421,12 @@ behaviour, the source of that number is named.
 - [373. test_fk_self_liveness.py: a foreign-key check's SnapshotSelf liveness answer is memoized](#373-test_fk_self_livenesspy-a-foreign-key-checks-snapshotself-liveness-answer-is-memoized)
 - [374. test_docs_sql_blocks.py: every sql block in the how-to, user guide and SQL reference runs as written](#374-test_docs_sql_blockspy-every-sql-block-in-the-how-to-user-guide-and-sql-reference-runs-as-written)
 - [375. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use](#375-test_row_number_givebackpy-a-short-transaction-gives-back-the-row-numbers-it-did-not-use)
-- [376. test_set_tablespace.py: SET TABLESPACE moves a columnar table](#376-test_set_tablespacepy-set-tablespace-moves-a-columnar-table)
+- [376. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes](#376-test_scan_self_visibilitypy-a-sequential-scan-does-not-see-its-own-or-a-later-commands-writes)
+- [377. test_row_group_merge.py: merge_small_groups merges runs of small row groups online](#377-test_row_group_mergepy-merge_small_groups-merges-runs-of-small-row-groups-online)
+- [378. test_cursor_table_in_use.py: an open cursor over a vectorized aggregate holds its table in use](#378-test_cursor_table_in_usepy-an-open-cursor-over-a-vectorized-aggregate-holds-its-table-in-use)
+- [379. test_unlogged.py: unlogged columnar tables, and what a crash leaves of them](#379-test_unloggedpy-unlogged-columnar-tables-and-what-a-crash-leaves-of-them)
+- [380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved](#380-test_moved_row_conflictpy-do-nothing-skips-a-row-an-online-rewrite-moved)
+- [381. test_set_tablespace.py: SET TABLESPACE moves a columnar table](#381-test_set_tablespacepy-set-tablespace-moves-a-columnar-table)
 
 ## 1. How to read a test in here
 
@@ -7653,14 +7658,14 @@ THE WITHDRAWAL IS REACHED ONLY BY A RACE. When one session holds a key uncommitt
 | `test_insert_on_conflict_racing_sessions_leave_each_key_once` | eight sessions racing `DO NOTHING` on the same keys leave each key once, with no error; a premise requires that they contended |
 | `test_on_conflict_do_nothing_against_a_row_its_snapshot_cannot_see` | at REPEATABLE READ and SERIALIZABLE, a `DO NOTHING` whose conflicting row was committed by another session after the snapshot was taken raises `40001`, as heap does (a premise checks heap); at READ COMMITTED it still skips the row and commits; through a partitioned parent onto a pgcolumnar partition it raises `40001` too. Before #2060's fix pgcolumnar skipped the row and committed at every level |
 | `test_on_conflict_do_nothing_does_not_fail_on_rows_its_snapshot_may_skip` | at REPEATABLE READ, `DO NOTHING` does not raise `40001` for a row the snapshot sees, for a key the transaction inserted in an earlier statement, for a key twice in one statement, or for a key its own statement wrote to a stripe it already flushed (#2060) |
-| `test_on_conflict_do_nothing_after_an_online_rewrite_known_limitation` | known limitation (#2060): at REPEATABLE READ, a `DO NOTHING` conflict with a row that a concurrent `compact_rewrite` or `recluster` moved raises `40001`, because the moved copy has a new row number the snapshot cannot see; heap with a concurrent `VACUUM` commits (control). A fix that links a moved row to its source turns the two pgcolumnar checks red, and `docs/limitations.md` changes with them |
+| `test_on_conflict_do_nothing_after_an_online_rewrite` | at REPEATABLE READ, a `DO NOTHING` conflict with a row that a concurrent `compact_rewrite` or `recluster` moved skips the insert, as heap with a concurrent `VACUUM` does (control). Until #2166 it raised `40001`: the moved copy has a new row number in a group the snapshot cannot see. `test_moved_row_conflict.py` holds the rest of the arms |
 | `test_a_truncate_that_rolls_back_restores_every_row` | a `TRUNCATE` rolled back at transaction level, and one rolled back to a savepoint, restore every row, with the primary key still answering and refusing; rows the parent buffered before the savepoint survive too |
 | `test_an_aborted_inner_block_keeps_the_outer_statements_rows` | an outer `INSERT` and an outer `DELETE` whose expression calls a function with an aborted EXCEPTION block keep heap's answer. Before #1341's fix the INSERT kept 1 row of 5000. The same loss through a read inside the block is #1360 |
 | `test_a_read_inside_an_aborted_inner_block_keeps_the_outer_statements_rows` | a read of the table inside an EXCEPTION block writes out the enclosing INSERT's or DELETE's buffered rows and marks, and keeps them until the block resolves (#1360). On abort the rows, the read's own count and the index's view all match heap; so do a read in a nested block that commits into an aborted one, and a block that deletes a row by index before its read. A block that commits keeps every outer row once. The cost is linear: at twice the rows, the file is under 2.5 times the size; and one read early in a 5000-row insert leaves at most 3 row groups |
 | `test_an_insert_racing_an_uncommitted_delete_of_its_key` | an insert of a key whose delete (or key-changing update) is uncommitted waits, then fails with 23505 if the delete rolls back and succeeds if it commits: never two rows with the key. Before #1341's fix the rollback left two |
 | `test_an_index_built_after_a_delete_serves_an_older_snapshot` | a REPEATABLE READ snapshot from before a committed DELETE still finds the row through an index built after it (an Index Scan, asserted), and a new snapshot does not; a UNIQUE index still builds over a key whose other holder is deleted. Before #1341's fix the old snapshot's lookup found 0 |
 | `test_reindex_reclaims_the_entries_of_rows_no_snapshot_sees` | after a committed delete of 9 rows in 10, with no older snapshot, `REINDEX` takes the index under half its size, as it does on heap, and the index still finds the 10,000 live rows (#1407) |
-| `test_the_documented_refusals_change_nothing` | `CREATE UNLOGGED TABLE` and `SET UNLOGGED` are refused (`0A000`) and leave nothing changed; `CREATE INDEX CONCURRENTLY` is refused and leaves its index marked invalid, as core does (#1341 items 44, 51, 77) |
+| `test_the_documented_refusals_change_nothing` | `CREATE INDEX CONCURRENTLY` is refused and leaves its index marked invalid, as core does (#1341 items 44, 51, 77). The unlogged refusals went with #2105 and the SET TABLESPACE refusal with #2102 |
 
 ## 111. test_objstore_credentials.py: object-store credentials live on a user mapping, and the environment is a privilege
 
@@ -8445,7 +8450,7 @@ The pytest twin of `test/native_join_vector_agg.sh` (ported for #1341), every ch
 
 ## 158. test_native_writer.py: the native writer by its catalog rows
 
-The pytest twin of `test/native_writer.sh` (ported for #1341), every check by the shell's name. A columnar table writes the native format, judged by the catalog rows it produces. 5000 rows, a quarter of them NULL, under a 1000-row stripe limit give one storage row at format version 2 with 1024-value vectors, five row groups holding 5000 rows, and ten column chunks counting 10000 values. DROP clears the storage, row-group and column-chunk rows for its storage id. The second test is #2073: the writer refuses row numbers past the item-pointer range instead of wrapping the block number, and `pgcolumnar.row_tid` refuses them too. Unlike the first test it reads the table back, to show that no item pointer wrapped. The third test reserves a run that ends exactly at the largest row number, and one row number more, so a refusal that is off by one is caught.
+The pytest twin of `test/native_writer.sh` (ported for #1341), every check by the shell's name. A columnar table writes the native format, judged by the catalog rows it produces. 5000 rows, a quarter of them NULL, under a 1000-row stripe limit give one storage row at format version 2 with 1024-value vectors, five row groups holding 5000 rows, and ten column chunks counting 10000 values. DROP clears the storage, row-group and column-chunk rows for its storage id. The second test is #2073: the writer refuses row numbers past the item-pointer range instead of wrapping the block number, and `pgcolumnar.row_tid` refuses them too. Unlike the first test it reads the table back, to show that no item pointer wrapped. The third test reserves a run that ends exactly at the largest row number, and one row number more, so a refusal that is off by one is caught. The fourth walks single-row transactions up to the end, as the issue's reproduction did, and checks every path that finds a row by its item pointer, and the primary key, on the rows near the end.
 
 ### Every test
 
@@ -8454,6 +8459,7 @@ The pytest twin of `test/native_writer.sh` (ported for #1341), every check by th
 | `test_the_native_writer_by_its_catalog_rows` | the writer's storage, row-group and column-chunk rows match the fixture, and DROP deletes all three |
 | `test_row_numbers_past_the_item_pointer_range_are_refused` | at stripe_row_limit 2147483647 the 583rd single-row transaction is refused with 54000 instead of wrapping its item pointer (#2073); the 582 rows before it keep ordered item pointers and an index scan finds them all; `pgcolumnar.vacuum` renumbers the rows so inserts work again; `pgcolumnar.row_tid` maps the largest row number to `(4294967294,291)` and refuses the next one and the largest bigint with 22003 |
 | `test_a_reservation_that_ends_exactly_at_the_last_row_number_fits` | with exactly 1000 row numbers left, a reservation of 1001 is refused with 54000 and uses up nothing; a reservation of 1000 fits and its last row gets item pointer `(4294967294,291)`, which an index scan finds; the next insert is refused with 54000 (#2073) |
+| `test_rows_near_the_end_of_the_row_numbers_stay_reachable` | the test hook leaves 20 blocks of row numbers; single-row transactions at stripe_row_limit 1000 take one block each until the next reservation is refused with 54000 (#2073); no row's item pointer lies past `(4294967294,291)`; over the rows near the end an index scan, a TID range scan and a TID scan find what a scan that reads no item pointer finds; duplicates of a key near the end and of id 5 are refused and no key is stored twice; a DELETE through the index and one through the columnar scan each delete their row |
 
 ## 159. test_native_batch_fold_projection.py: the batch fold's column lists on a wide table
 
@@ -9483,19 +9489,30 @@ A module fixture runs the shell's steps in order. An on/off pair reads `same (VA
 | `test_the_vectorized_node_count` | premise: float8 takes the node; sum(numeric), avg(numeric) and a mixed query do not (#785) |
 | `test_a_refused_numeric_aggregate_matches_heap` | the refused queries still equal the heap mirror |
 
-## 206. test_tablesample.py: TABLESAMPLE on a columnar table raises 0A000
+## 206. test_tablesample.py: TABLESAMPLE on a columnar table returns a sample
 
-The pytest twin of `test/tablesample.sh` (ported for #1341), every check by the shell's name. The planner hooks used to replace Sample Scan with the custom scan or a vectorized aggregate, which answered every row; the contract is the error. On a private database, with serial planning pinned as the shell's cluster pins it.
+The pytest twin of `test/tablesample.sh`, with the same 41 check names (#2104). The access method's sample callbacks used to raise 0A000 "TABLESAMPLE is not supported yet". A block's rows are now the rows whose synthetic item pointer `(r / 291, r % 291 + 1)` names it; the sampler offers only the blocks some row group's row range reaches, and reads their rows through the sequential reader under the scan's snapshot. On a private database, with serial planning pinned as the shell's cluster pins it. The other session is a second connection holding its transaction open, where the shell backgrounds a psql that sleeps until it is cancelled.
+
+Red on main's code (every sampled query raises 0A000). Removal proof, in both harnesses on PG 17 and 18: the reader told to return rows the snapshot sees as deleted reddens the delete checks; ignoring the method's block choice reddens the SYSTEM count, the second-seed premise and the buffer ratio; ignoring the per-tuple test reddens the BERNOULLI counts and the #866 shapes; offering every item-pointer block up to the last row's instead of only the used ones makes the gap queries hit their 60 s statement timeout; the planner hooks taking a sampled scan again reddens the #866 shapes; the reader under SnapshotAny shows another session's uncommitted rows; removing the reader's own-command correction of the delete mask (#2267) reddens the cursor check.
 
 ### Every test
 
-A statement reads as the SQLSTATE it raised, `00000` when it ran, or `no reading` when the server could not be reached.
-
 | test | what it holds |
 | --- | --- |
-| `test_the_table_holds_its_rows` | premise: `n` has 10,000 rows |
-| `test_a_sampled_shape_raises_0a000` | count, sum, SYSTEM, a projection and a grouped query over `TABLESAMPLE` each raise 0A000 |
-| `test_a_control_raises_nothing` | an unsampled count, and the same sample on a heap table, raise nothing |
+| `test_the_sample_fixture` | premise: `tsc` (100,000 rows in 10 row groups) equals its heap copy, and SYSTEM and BERNOULLI plan a Sample Scan on it |
+| `test_a_full_sample_is_the_whole_table` | SYSTEM (100) and BERNOULLI (100) return exactly the heap copy's rows (md5), and every row SYSTEM (100) returns has the item pointer a sequential scan gives it |
+| `test_repeatable_gives_the_same_sample` | REPEATABLE (11) gives the same rows twice for SYSTEM and for BERNOULLI, and seed 12 gives other rows |
+| `test_sample_counts_and_blocks` | SYSTEM (30) returns 21,000..39,000 rows and BERNOULLI (10) 9,000..11,000, with fixed seeds; every block SYSTEM picks comes back whole; BERNOULLI (10) draws rows from every block |
+| `test_a_sample_never_shows_a_deleted_row` | after a DELETE of every seventh id, SYSTEM (100) and BERNOULLI (100) equal the heap copy and SYSTEM (50) and BERNOULLI (50) hold no deleted id; inside a transaction that deletes ids 1..1000, its samples count what its sequential scan counts, 84,857; a cursor over a SYSTEM and a BERNOULLI sample, declared before such a DELETE and fetched after it, still returns 85,715 rows (#2267) |
+| `test_an_insert_never_samples_its_own_rows` | `INSERT INTO tsi SELECT * FROM tsi TABLESAMPLE SYSTEM (100)`, then the same with BERNOULLI (100), at `stripe_row_limit` 1000: 3000 rows become 6000, then 12000 |
+| `test_a_sample_ignores_another_sessions_uncommitted_writes` | another connection inserts 1000 rows and deletes the multiples of 11, flushes them by reading the table, and stays open: no inserted row appears in SYSTEM (100) or BERNOULLI (100), both still equal the committed rows, and the holder itself sees 78,832 |
+| `test_a_sample_over_a_gap_in_the_row_numbers_finishes` | `tsg` holds 50,000 rows below block 1000 and 50,000 past block 3,000,000,000 (`reserve_row_numbers_test`): SYSTEM (100) and BERNOULLI (100) return exactly its rows, and SYSTEM (30) and BERNOULLI (10) sane counts, each under a 60 s statement timeout |
+| `test_an_empty_table_samples_nothing` | SYSTEM (100) and BERNOULLI (100) return no rows from an empty table, nor from one whose 2000 rows are all deleted |
+| `test_a_low_system_percentage_reads_fewer_buffers` | premise: `tsb` spans 100 row groups; SYSTEM (1) REPEATABLE (4) reads the same number of buffers twice, and under a quarter of SYSTEM (100)'s |
+| `test_planner_hooks_leave_a_sample_to_sample_scan` | a sampled count, sum, projection and grouping each plan a Sample Scan with no custom scan (#866), and each answers about 1000 of `n`'s 10,000 rows |
+| `test_analyze_is_unaffected_by_sampling` | ANALYZE of `tsb` records 100,000 rows and `n_distinct` -1, before and after sample scans of it |
+| `test_tsm_system_rows_returns_exactly_n_rows` | SYSTEM_ROWS (500) returns 500 distinct live rows; SYSTEM_ROWS (200000) returns every live row; SYSTEM_ROWS (500) over the gap returns 500; SYSTEM_ROWS (10) on an empty table returns none. Declared unrunnable when the major has no `tsm_system_rows` |
+
 ## 207. test_bloom_setting.py: enable_bloom_filter governs the write side too
 
 The pytest twin of `test/bloom_setting.sh` (ported for #1341), every check by the shell's name. The setting was consulted only by the reader, so turning it off still hashed every value and stored a filter for every chunk. With it off nothing is written, a chunk written with no filter still answers equality in both directions, and a projection, written through its own write state, gets its own filters.
@@ -16142,7 +16159,252 @@ A private cluster, because two tests crash it. Removal proof, in both harnesses 
 | `test_the_first_row_after_a_crash_lands_where_the_give_backs_left_it` | after ten committed single-row transactions and a crash, row 11 lands at 2910, where their WAL-logged give-backs left the next row number |
 | `test_the_test_hooks_move_survives_a_crash` | the test hook's move to 5000, killed at once with kill -9, survives recovery: the hook flushes its own WAL |
 
-## 376. test_set_tablespace.py: SET TABLESPACE moves a columnar table
+## 376. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes
+The twin of `test/scan_self_visibility.sh`, with the same 50 check names (#2267, #2247 part B). A cursor's scan runs under the snapshot taken at DECLARE, and a query inside a writing statement runs under that statement's snapshot, so neither may see rows or delete marks a command at or after its snapshot's command id wrote. The sequential paths -- the table AM scan, the custom scan and the vector aggregate -- read every flushed row and mark. They now correct each group's delete mask from #2247's registry (`PgColumnarCidAdjustGroupMask`), and the vector aggregate reads a registry-affected group instead of answering from its row count and zone maps (`PgColumnarCidGroupAffected`). Every answer is compared with the same statements on a heap copy. `same` refuses two identical errors, so a statement failing on both tables compares nothing.
+
+A group that one hidden run covers whole is skipped unread (`PgColumnarCidGroupHidden`), by the reader and the projection scan's base liveness cache, which also gets the mask correction. Neither the correction nor the skip applies in an index build, which indexes every row not dead to every transaction (round 3 of the review: the skip emptied indexes rebuilt by ALTER COLUMN ... TYPE, and the correction let a UNIQUE constraint added with the rewrite accept duplicates) (OffgridwithJD, review of #2309: a write of more than one stripe flushes groups mid-statement, and reading every one of them on every function call made the statement quadratic).
+
+Removal proof, in both harnesses on PG 17, the same counts in each: main's `src` reddens 28; without the reader's correction 20; without the vector aggregate's rerouting 2; with marks not cleared 19; with rows not hidden 2; without the liveness cache's correction 1; with the whole-group test ignoring visibility 4; without the reader's skip 1 and without the liveness cache's skip 1 (the cost bounds); with the skip or the correction applied in index builds 4 and 1; with the storage ignored 2.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_scan_cursor_premise_plans_the_scan_node[on]` | premise: with the custom scan on, the cursor's row query plans the custom scan |
+| `test_scan_cursor_before_a_delete_reads_rows_as_at_declare[on]` | a cursor declared before a DELETE of 100 rows returns the count and sum heap does (3000). On main 2900 (custom scan on) |
+| `test_scan_cursor_before_an_insert_does_not_read_them[on]` | a cursor declared before an INSERT of 2500 rows does not count them. On main 5500 (custom scan on) |
+| `test_scan_cursor_before_an_update_reads_old_versions[on]` | a cursor declared before an UPDATE reads the old values only. On main the new versions' sum (custom scan on) |
+| `test_scan_row_cursor_before_a_delete_returns_deleted_rows[on]` | a cursor of rows, fetched one by one after a DELETE, returns heap's rows by md5 (custom scan on) |
+| `test_scan_cursor_between_two_inserts[on]` | a cursor declared after one INSERT and before another reads the first and not the second, as heap (custom scan on). Red when the whole-group skip ignores visibility |
+| `test_scan_cursor_between_two_inserts[off]` | the same, custom scan off |
+| `test_scan_cursor_reads_a_group_of_two_commands[on]` | the same, with a VOLATILE function that also inserts, so one group holds rows of a command the cursor sees and of one it does not (custom scan on) |
+| `test_scan_cursor_reads_a_group_of_two_commands[off]` | the same, custom scan off. Red without the mask's per-row hiding |
+| `test_scan_projection_long_write_premise_plans_the_projection` | premise: the function's range query plans `Columnar Projection: p` |
+| `test_scan_projection_function_inside_a_long_delete` | a STABLE function's query through the projection, inside a DELETE of 2500 rows (two and a half stripes), answers once, as heap. On main 506 distinct answers |
+| `test_scan_projection_function_inside_a_long_insert` | the same inside an INSERT of 1500 rows, which still flushes a stripe mid-statement |
+| `test_scan_cursor_does_not_lose_rows_to_another_table[on]` | a cursor on one table reads what heap reads after another table's later INSERT of 2500 rows, whose row numbers overlap (custom scan on). Red when the whole-group test ignores the storage |
+| `test_scan_cursor_does_not_lose_rows_to_another_table[off]` | the same, custom scan off |
+| `test_scan_function_inside_an_update_reads_bounded_buffers[on-8]` | an UPDATE of 300 rows whose STABLE function scans the table fetches at most 8x the buffers of 300 plain scans (about 2.4x; 32x without the skips), custom scan on |
+| `test_scan_function_inside_an_update_reads_bounded_buffers[off-2]` | the same with the custom scan off: at most 2x (about 1.1x; 4.7x without the reader's skip) |
+| `test_scan_projection_function_reads_bounded_delete_marks` | an INSERT of 300 rows whose function reads a projection does at most 6x the delete_vector index scans of 300 plain projection queries (about 3.4x; 10.6x without the liveness cache's skip) |
+| `test_scan_index_after_alter_column_type` | after ALTER COLUMN ... TYPE, an index scan finds all 20000 rows. With the skip in index builds it found 0 |
+| `test_scan_index_after_set_access_method` | the same after SET ACCESS METHOD pgcolumnar from heap |
+| `test_scan_unique_index_after_alter_column_type` | after ALTER COLUMN ... TYPE, a unique index still refuses a duplicate with 23505 |
+| `test_scan_unique_constraint_added_with_a_rewrite` | ALTER COLUMN ... TYPE, ADD CONSTRAINT UNIQUE over 5000 rows with 100 distinct values refuses with 23505, as heap and main do. With the mask correction in index builds it was accepted |
+| `test_scan_cursor_before_a_rolled_back_delete_reads_every_row[on]` | control: a DELETE rolled back to a savepoint changes nothing the cursor reads (custom scan on) |
+| `test_scan_cursor_premise_plans_the_scan_node[off]` | premise: with the custom scan off, the cursor's row query plans a Seq Scan |
+| `test_scan_cursor_before_a_delete_reads_rows_as_at_declare[off]` | a cursor declared before a DELETE of 100 rows returns the count and sum heap does (3000). On main 2900 (custom scan off) |
+| `test_scan_cursor_before_an_insert_does_not_read_them[off]` | a cursor declared before an INSERT of 2500 rows does not count them. On main 5500 (custom scan off) |
+| `test_scan_cursor_before_an_update_reads_old_versions[off]` | a cursor declared before an UPDATE reads the old values only. On main the new versions' sum (custom scan off) |
+| `test_scan_row_cursor_before_a_delete_returns_deleted_rows[off]` | a cursor of rows, fetched one by one after a DELETE, returns heap's rows by md5 (custom scan off) |
+| `test_scan_cursor_before_a_rolled_back_delete_reads_every_row[off]` | control: a DELETE rolled back to a savepoint changes nothing the cursor reads (custom scan off) |
+| `test_scan_projection_cursor_premise_plans_the_projection` | premise: the range query plans `Columnar Projection: p` |
+| `test_scan_projection_cursor_before_a_delete` | regression: a cursor through the projection scan, declared before a DELETE, answers as heap. Also true on main: the scan builds its liveness at DECLARE |
+| `test_scan_projection_cursor_before_an_insert` | regression: the same before an INSERT |
+| `test_scan_stable_function_inside_an_update[on-serially]` | a STABLE function's `count(*)` inside an UPDATE of 5 rows answers as heap, 34286 each time. On main the later calls see the UPDATE's marks (custom scan on, serially) |
+| `test_scan_stable_function_inside_an_update[on-in parallel]` | a STABLE function's `count(*)` inside an UPDATE of 5 rows answers as heap, 34286 each time. On main the later calls see the UPDATE's marks (custom scan on, in parallel) |
+| `test_scan_stable_function_inside_an_update[off-serially]` | a STABLE function's `count(*)` inside an UPDATE of 5 rows answers as heap, 34286 each time. On main the later calls see the UPDATE's marks (custom scan off, serially) |
+| `test_scan_stable_function_inside_an_update[off-in parallel]` | a STABLE function's `count(*)` inside an UPDATE of 5 rows answers as heap, 34286 each time. On main the later calls see the UPDATE's marks (custom scan off, in parallel) |
+| `test_scan_stable_function_inside_a_with_delete[on-serially]` | the same function in a `WITH ... DELETE ... RETURNING` (custom scan on, serially) |
+| `test_scan_stable_function_inside_a_with_delete[on-in parallel]` | the same function in a `WITH ... DELETE ... RETURNING` (custom scan on, in parallel) |
+| `test_scan_stable_function_inside_a_with_delete[off-serially]` | the same function in a `WITH ... DELETE ... RETURNING` (custom scan off, serially) |
+| `test_scan_stable_function_inside_a_with_delete[off-in parallel]` | the same function in a `WITH ... DELETE ... RETURNING` (custom scan off, in parallel) |
+| `test_scan_stable_function_premise_parallel_seq_scan` | premise: with costs at 0 the function's query plans a Parallel Seq Scan |
+| `test_scan_writable_cte_delete_across_groups[on]` | regression: a writable CTE's DELETE of 15000 rows across groups is not seen by the outer query (custom scan on). Also true on main |
+| `test_scan_writable_cte_delete_across_groups[off]` | the same, custom scan off |
+| `test_scan_writable_cte_update_across_groups[on]` | regression: the same for an UPDATE (custom scan on) |
+| `test_scan_writable_cte_update_across_groups[off]` | the same, custom scan off |
+| `test_scan_writable_cte_scalar_subquery_delete[on]` | #2064's form: a scalar subquery of the outer query counts the table after the CTE deletes 250 of 1000 rows, and sees 1000 as heap does. On main 750 (custom scan on) |
+| `test_scan_writable_cte_scalar_subquery_delete[off]` | the same, custom scan off |
+| `test_scan_writable_cte_scalar_subquery_update[on]` | the same for an UPDATE in the CTE: the scalar subquery reads the old values (custom scan on) |
+| `test_scan_writable_cte_scalar_subquery_update[off]` | the same, custom scan off |
+| `test_scan_nested_loop_premise_rescans_the_updated_table` | premise: the UPDATE plans a Nested Loop whose inner Seq Scan is the table it updates |
+| `test_scan_nested_loop_rescan_updates_each_row_once` | regression: that UPDATE, flushing 1000-row groups as it goes, updates each row once, as heap. Also true on main |
+
+## 377. test_row_group_merge.py: merge_small_groups merges runs of small row groups online
+The twin of `test/row_group_merge.sh`, with the same 50 check names (#2254). Each statement that writes a few rows ends its own row group, so 2500 autocommit single-row INSERTs make 2500 row groups. `pgcolumnar.merge_small_groups(t, min_fill)` merges runs of adjacent, all-visible groups that each hold fewer than `min_fill` times `stripe_row_limit` rows, online, and returns the groups it retired. It chooses every run first, locks all their groups at once in group order, and only then rewrites them. The arms answer OffgridwithJD's challenges on #2254: an open writer, an older snapshot, a concurrent DELETE, a projection, a second call, `compact_rewrite`'s count, adjacency, a writer that would deadlock with a merge locking one run at a time, a merge inside a REPEATABLE READ transaction, an open DELETE, a pending deferred trigger, and the `min_fill` bounds.
+
+Removal proof, in both harnesses on PG 17, with the same checks red in each (19 mutants, all red): locking each run as the merge reaches it reddens "and the merge finishes", because the server kills the merge in a deadlock with the writer; no own-snapshot refusal, no pending-trigger refusal, an inclusive threshold, `compact_rewrite` also merging, no projection fan-out, no visibility-map clear, and `min_fill` 1 refused each redden one; no run-total threshold two; skipping a non-candidate group two; full groups qualifying four; no index entries four; no group locks six; a function that merges nothing ten; not retiring the merged groups eleven; the owner, NULL-name and columnar-table checks one each; and the `min_fill` bounds two.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_single_row_inserts_make_one_group_each` | premise: 2500 autocommit single-row INSERTs make 2500 row groups |
+| `test_merge_retires_the_small_groups` | `merge_small_groups` retires all 2500 groups. On main the function does not exist |
+| `test_merge_leaves_full_groups` | and leaves at most ceil(2500 / 1000) + 1 = 4 row groups |
+| `test_merge_keeps_every_row_once` | the count and an md5 of every `id/v` are the same before and after |
+| `test_merge_index_only_finds_every_row` | an index-only scan counts all 2500 rows. Without index entries for the moved rows it counts 0 |
+| `test_merge_gives_every_row_its_own_item_pointer` | no two rows share a ctid |
+| `test_second_merge_retires_nothing` | a second call on the unchanged table returns 0. If full groups qualify it returns 3 |
+| `test_merge_trickle_retires_nothing` | one row at a time after a merge, then a merge, three times over: each merge retires nothing, because one new small group has no neighbour to merge with |
+| `test_compact_rewrite_count_is_unchanged` | `compact_rewrite(t, 0.0, 0)` on 50 clean small groups still returns 0 |
+| `test_open_writer_sees_its_own_group` | premise: the open writer sees 601 groups, everyone else 600 |
+| `test_merge_beside_open_writer_stops_with_55p03` | beside an open writer the merge stops with 55P03 once `rewrite_lock_timeout` (2 s) runs out. Without the group locks it runs |
+| `test_merge_beside_open_writer_changes_nothing` | and the 600 committed groups are still there |
+| `test_merge_after_writer_commits_retires_all_groups` | after the writer commits, the merge retires all 601 groups |
+| `test_writers_row_appears_once_after_merge` | the writer's row is there once, beside the other 600 |
+| `test_merge_table_has_its_projection` | premise: the table has one declared projection |
+| `test_merge_under_old_snapshot_retires_the_groups` | with a REPEATABLE READ snapshot open, the merge retires all 600 groups |
+| `test_old_snapshot_read_the_rows_before_the_merge` | premise: the snapshot read 600 rows before the merge |
+| `test_old_snapshot_reads_the_same_rows_after_the_merge[sequential scan]` | the snapshot reads the same count and md5 after the merge, by a sequential scan |
+| `test_old_snapshot_reads_the_same_rows_after_the_merge[custom scan]` | the same, by the custom scan |
+| `test_old_snapshot_reads_the_same_rows_after_the_merge[index scan]` | the same, by an index scan |
+| `test_old_snapshot_reads_the_same_rows_after_the_merge[index-only scan]` | the same, by an index-only scan |
+| `test_old_snapshot_reads_the_same_rows_through_the_projection` | the same, through the projection scan |
+| `test_merge_range_query_plans_the_projection` | premise: the range query plans `Columnar Projection: os_p` |
+| `test_projection_scan_answers_as_the_plain_scan_after_merge` | after the merge the projection scan's count and md5 equal the plain scan's. Without the projection fan-out it returns nothing |
+| `test_delete_ran_during_the_merge_hold` | premise: the DELETE started during `merge_hold_ms`, after the runs were chosen, and both finished |
+| `test_delete_during_merge_is_neither_lost_nor_doubled` | 550 rows remain and none of the 50 deleted. Without the group locks the deleted rows come back |
+| `test_delete_during_merge_index_only_agrees` | an index-only scan counts 550 |
+| `test_vacuum_marked_the_merge_groups_blocks` | premise: VACUUM marked blocks of four 700-row groups all-visible |
+| `test_merge_retired_the_four_groups` | the merge retires the four groups |
+| `test_index_only_counts_every_merged_row_once` | an index-only scan counts 2800. Without clearing the old blocks' bits it counts 4837 |
+| `test_merge_adjacency_retires_both_runs` | the merge retires both runs of 600 small groups, 1200 in all |
+| `test_merge_leaves_the_full_group_untouched` | the 1000-row group between the two runs keeps its group number and first row, and no other group of 1000 rows appears. If a run skips over it, it is rewritten |
+| `test_merge_keeps_order_within_each_merged_group` | within each merged group, item-pointer order follows id |
+| `test_merge_deadlock_premise_writer_deleted` | premise: a writer deleted a row of the second run while the merge held (`merge_hold_ms` 3000) |
+| `test_merge_does_not_deadlock_a_writer` | that writer then inserts and is not killed by a deadlock with the merge |
+| `test_merge_beside_the_writer_finishes` | and the merge finishes. With each run locked as the merge reaches it, the merge waits for the writer's group while the writer's INSERT waits for a group the merge holds, and the server kills the merge: "deadlock detected" |
+| `test_merge_beside_the_writer_keeps_every_row_once` | and every row is there once: the deleted row gone, the inserted row present |
+| `test_merge_own_snapshot_premise` | premise: the REPEATABLE READ transaction read 600 rows before the merge |
+| `test_merge_refuses_past_its_own_snapshot` | a merge in a REPEATABLE READ transaction refuses with 40001 when a DELETE committed after its snapshot. Without the refusal it merges the newest rows, and its own snapshot sees the deleted row again |
+| `test_merge_refusal_leaves_the_delete` | and the DELETE stands: 590 rows remain |
+| `test_merge_works_around_an_open_delete` | beside an open DELETE, the merge retires the other 597 groups without waiting for it |
+| `test_merge_open_delete_commits` | and once the DELETE commits, 599 rows remain |
+| `test_merge_refuses_a_pending_deferred_trigger` | a merge in a transaction with a pending deferred unique check refuses with 55006, as the other rewrite verbs do |
+| `test_merge_role_can_read_the_table` | premise: a role with SELECT can read the table |
+| `test_merge_refuses_a_role_that_does_not_own_the_table` | that role may not merge it: 42501 |
+| `test_merge_refuses_a_null_table_name` | a NULL table name: 22004 (it was XX000 before the check) |
+| `test_merge_refuses_min_fill_zero` | `min_fill` 0: 22023 |
+| `test_merge_accepts_min_fill_one` | `min_fill` 1, the upper bound, is accepted |
+| `test_merge_refuses_min_fill_above_one` | `min_fill` 1.5: 22023 |
+| `test_merge_refuses_a_table_that_is_not_columnar` | a heap table: 42809 |
+
+## 378. test_cursor_table_in_use.py: an open cursor over a vectorized aggregate holds its table in use
+
+The twin of `test/cursor_table_in_use.sh`, with the same 102 check names (#2317). `CheckTableNotInUse` refuses TRUNCATE, `ALTER TABLE ... TYPE`, CREATE INDEX and CLUSTER on a table that an open cursor of the session still reads, and it counts relcache references. The vectorized aggregate nodes have scanrelid 0, so core never opens their base relation, and `PgColumnarBeginAggScan` and `PgColumnarBeginGroupAggScan` closed the one reference they took before returning. Both now keep it open until End.
+
+Each test runs over twelve arms, `<arm>` = one of six cursor shapes with `pgcolumnar.enable_custom_scan` on or off: the count(*) metadata fold, the filtered scan fold, the grouped aggregate, the join fold, the approx_count_distinct sketch, and the plain custom scan (which core opens, and was never affected). Each measurement runs the same statement on a pgcolumnar table and on a heap table with the same 5000 rows and asserts both. VACUUM FULL has no arm: it cannot run in a transaction block (25001), and a cursor without WITH HOLD lives only in one. CLUSTER is not asserted after CLOSE, because pgcolumnar refuses it with 0A000 on its own (#2103).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build: on main the 30 checks of the five aggregate arms with the custom scan on are red (every one but the premise and the after-CLOSE control); with `PgColumnarBeginAggScan` closing the relation again, the 24 of the four ungrouped shapes are red; with `PgColumnarBeginGroupAggScan` closing it again, the grouped aggregate's 6; with the ungrouped node dropping the reference once it is exhausted, the four ungrouped after-`FETCH ALL` checks; with the grouped node doing the same, the grouped one; with both End callbacks never closing the relation, the four relcache-leak checks.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_cursor_suites_reader_reports_a_clean_call` | premise: the reader reads `ok` for `SELECT 1` |
+| `test_the_cursor_suites_reader_reports_an_errors_sqlstate` | premise: the reader reads 22012 for `SELECT 1/0` |
+| `test_the_cursor_has_the_shape_under_test[<arm>]` | premise, per arm: with the custom scan on, `EXPLAIN DECLARE` of the cursor shows the shape's own line (`Columnar Vectorized Aggregates`, `Columnar Batch Fold: yes`, `Columnar Vectorized Group Keys`, `Columnar Join Fold: yes`, or the plain `PgColumnarScan on cu_c`); with it off, no `PgColumnarScan` at all |
+| `test_truncate_under_an_open_cursor_is_refused[<arm>]` | `TRUNCATE` in the transaction of an open cursor is refused with 55006 on the pgcolumnar table and on heap. On main, with the custom scan on, the five aggregate arms run it (CLUSTER reaches pgcolumnar's own 0A000 refusal instead) |
+| `test_alter_column_type_under_an_open_cursor_is_refused[<arm>]` | `ALTER TABLE ... ALTER COLUMN v TYPE bigint` in the transaction of an open cursor is refused with 55006 on the pgcolumnar table and on heap. On main, with the custom scan on, the five aggregate arms run it (CLUSTER reaches pgcolumnar's own 0A000 refusal instead) |
+| `test_create_index_under_an_open_cursor_is_refused[<arm>]` | `CREATE INDEX` in the transaction of an open cursor is refused with 55006 on the pgcolumnar table and on heap. On main, with the custom scan on, the five aggregate arms run it (CLUSTER reaches pgcolumnar's own 0A000 refusal instead) |
+| `test_cluster_under_an_open_cursor_is_refused[<arm>]` | `CLUSTER ... USING` the id index in the transaction of an open cursor is refused with 55006 on the pgcolumnar table and on heap. On main, with the custom scan on, the five aggregate arms run it (CLUSTER reaches pgcolumnar's own 0A000 refusal instead) |
+| `test_truncate_after_the_cursor_fetched_every_row_is_refused[<arm>]` | after `FETCH ALL`, the cursor is still open and `TRUNCATE` is still refused with 55006, as on heap |
+| `test_the_cursor_reads_heaps_answer[<arm>]` | with `TRUNCATE` and the `ALTER TYPE` each tried under the cursor in a `DO` block that catches 55006, `FETCH ALL` returns heap's rows, the snapshot at DECLARE. On main the count(*) arm reads 0, the grouped arm no rows |
+| `test_ddl_after_close_succeeds[<arm>]` | control: after `CLOSE`, `TRUNCATE`, the `ALTER TYPE` and `CREATE INDEX` all succeed, on both tables |
+| `test_a_closed_cursor_leaks_no_relcache_reference[<node>]` | per node (the ungrouped and the grouped aggregate, custom scan on): a cursor fetched, closed and committed brings no `relcache reference leak` (PG 15, 16) or `resource was not closed` (PG 17 on) WARNING to the client (jdatcmd, review of #2321). Red with both End callbacks never closing the relation |
+| `test_a_cursor_open_at_commit_leaks_no_relcache_reference[<node>]` | the same with the cursor still open at COMMIT, so portal cleanup runs End |
+
+## 379. test_unlogged.py: unlogged columnar tables, and what a crash leaves of them
+
+The twin of `test/unlogged.sh`, with the same 37 check names (#2105). `set_new_filelocator` refused `RELPERSISTENCE_UNLOGGED`, so `CREATE UNLOGGED TABLE ... USING pgcolumnar`, `SET UNLOGGED` and `SET ACCESS METHOD pgcolumnar` on an unlogged heap table failed. It now writes an init fork whose metapage names storage id 0 with `unloggedReset` set, WAL-logged. After a crash the main fork is that page, so the table reads empty although its old catalog rows survive in the logged catalogs, and its first write moves it to a fresh storage id (`PgColumnarPrepareUnloggedWrite`): it deletes the old rows and load fingerprints and records the declared projections again. A private primary, because the arms stop it cleanly and immediately. WAL is counted with `pg_waldump --relation --fork` over the table's own file.
+
+Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 are red; the two premises and the logged-table control stay green. With no init fork, 14 are red; with an init fork that names the main fork's storage id and no reset flag, 12; with the move keeping the old storage and load fingerprints, 3 (the old rows, the dedup reload and the second cycle); with an aborted move taken as finished, 2 (the projection after the rolled-back first write, and the old rows); with page writes that skip WAL for a relation created in the transaction, 1 (the table made `SET LOGGED` loses its rows in the crash).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_create_unlogged` | `CREATE UNLOGGED TABLE ... USING pgcolumnar` succeeds and the table is `relpersistence = u`, access method pgcolumnar |
+| `test_init_fork` | the table has an init fork of 16384 bytes: a metapage and the reserved block |
+| `test_init_fork_wal` | `pg_waldump` finds a record for the init fork in the CREATE's WAL |
+| `test_premise_logged_load_writes_wal` | premise: 60000 rows into a logged columnar table write at least 6 WAL records for its file |
+| `test_unlogged_load_writes_no_wal` | the same load into the unlogged table writes 0 records for its file, and the rows are there |
+| `test_several_groups` | the unlogged table spans at least 6 row groups (`stripe_row_limit` 10000) |
+| `test_dml_matches_heap` | INSERT, UPDATE and DELETE read the same count and md5 as a heap copy |
+| `test_index_matches_heap` | an index scan (asserted in the plan) matches heap |
+| `test_projection_holds_rows` | `read_projection` of a projection matches the heap copy's columns by md5 |
+| `test_set_logged` | `SET LOGGED` keeps the md5, makes the table permanent and leaves no init fork |
+| `test_set_unlogged` | `SET UNLOGGED` keeps the md5, makes it unlogged and writes an init fork |
+| `test_set_access_method` | `SET ACCESS METHOD pgcolumnar` converts an unlogged heap table with its rows |
+| `test_round_trip` | a logged columnar table goes to `SET UNLOGGED` and back with its rows |
+| `test_clean_restart` | a fast shutdown and restart keeps the rows, the index and the projection |
+| `test_dedup_loads_once` | a `dedup` `parallel_copy` into an unlogged table loads 20000 rows once and skips the repeat |
+| `test_partitions_hold_the_load` | unlogged columnar partitions of a logged parent hold the load |
+| `test_catalog_rows_before_crash` | before the crash the table has at least 6 `row_group` rows |
+| `test_premise_recovered` | premise: the restart after `pg_ctl stop -m immediate` ran crash recovery, and an unlogged heap table is empty |
+| `test_empty_after_crash` | after the crash the table reads 0 rows and its storage has no row groups |
+| `test_index_empty_after_crash` | an index scan finds nothing |
+| `test_projection_empty_after_crash` | `read_projection` of the declared projection returns no rows rather than 42704 |
+| `test_logged_table_keeps_rows` | a logged columnar table in the same cluster keeps its md5 |
+| `test_set_logged_survives_crash` | a table made `SET LOGGED` after the last checkpoint keeps its rows through the crash |
+| `test_partitions_empty` | the unlogged partitions are empty and still attached |
+| `test_dedup_after_crash` | a `dedup` `parallel_copy` of the same file after the crash loads it again |
+| `test_rolled_back_first_write` | a first write after the crash that rolls back leaves the table empty |
+| `test_new_rows_match_heap` | rows written after the crash match a heap copy |
+| `test_new_rows_index` | an index scan over them matches heap |
+| `test_new_rows_projection` | the projection holds exactly those rows, after the rolled-back first write |
+| `test_old_rows_deleted` | the storage of before the crash has no `row_group` or `storage` row left |
+| `test_partitions_take_rows` | the parent takes rows into the partitions after the crash |
+| `test_second_crash` | a second immediate stop empties the table again |
+| `test_second_crash_takes_rows` | it takes rows again, with its index and projection, and the storage of the first cycle is deleted |
+| `test_premise_the_crash_emptied_uc` | premise: the second crash emptied `uc` before anything wrote to it |
+| `test_concurrent_first_writers_all_commit` | eight sessions, held behind an advisory lock and released together, write first into the reset table; every one commits and none errors. Without the reset lock (advisory class 111) 7 of 8 failed |
+| `test_concurrent_first_writers_keep_every_row` | all 8000 rows of the eight sessions are there exactly once; without the reset lock none were |
+| `test_concurrent_first_writers_make_one_storage_row` | the table ends with one `pgcolumnar.storage` row |
+
+## 380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved
+The twin of `test/moved_row_conflict.sh`, with the same 36 check names (#2166). `compact_rewrite`, `recluster` and `merge_small_groups` copy live rows to new row numbers, in row groups their own transaction writes, so a snapshot taken before the rewrite cannot see the copy. Core then read the conflicting row of an `INSERT ... ON CONFLICT DO NOTHING` at REPEATABLE READ or SERIALIZABLE as changed and raised 40001, where heap skips the insert. Each group a rewrite writes now records the newest xmin among the rows it copied (`row_group.source_xmin`), and `pgcolumnar_tuple_satisfies_snapshot` treats a moved row as its source when that xmin precedes the snapshot. One thread orders every step, so the twin needs no barrier. The arms answer OffgridwithJD's challenges on #2166.
+
+Removal proof, on PG 17 in the shell suite: dropping the "sources before the snapshot" test reddens seven checks, taking the oldest source instead of the newest two, dropping the epoch from the comparison one (across the wraparound), not carrying `source_xmin` through a second rewrite one, reading `row_group` on every call instead of only on the path that fails today one (the cost check: 5 scans where main makes 4), `merge_run` writing its groups without the stamp one, and never clearing the stamp after a rewrite one (a key the same transaction inserts afterwards is skipped; OffgridwithJD's review of #2323). Two guards in the rule have no arm that can redden them, because the only caller that reaches them already guarantees them: the group's own xmin being the only reason the row is invisible, and the copy being live under SnapshotSelf.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_heap_control_vacuum_does_not_fail_do_nothing[REPEATABLE READ]` | heap control (REPEATABLE READ): a concurrent VACUUM does not make DO NOTHING fail |
+| `test_heap_control_vacuum_does_not_fail_do_nothing[SERIALIZABLE]` | heap control (SERIALIZABLE): a concurrent VACUUM does not make DO NOTHING fail |
+| `test_rewrite_moved_row_five[REPEATABLE READ-compact]` | premise (REPEATABLE READ): compact moved row 5 to a new row number |
+| `test_rewrite_moved_row_five[REPEATABLE READ-recluster]` | premise (REPEATABLE READ): recluster moved row 5 to a new row number |
+| `test_rewrite_moved_row_five[SERIALIZABLE-compact]` | premise (SERIALIZABLE): compact moved row 5 to a new row number |
+| `test_rewrite_moved_row_five[SERIALIZABLE-recluster]` | premise (SERIALIZABLE): recluster moved row 5 to a new row number |
+| `test_do_nothing_skips_a_moved_row[REPEATABLE READ-compact]` | REPEATABLE READ: DO NOTHING on a row a concurrent compact moved skips, as heap does |
+| `test_do_nothing_skips_a_moved_row[REPEATABLE READ-recluster]` | REPEATABLE READ: DO NOTHING on a row a concurrent recluster moved skips, as heap does |
+| `test_do_nothing_skips_a_moved_row[SERIALIZABLE-compact]` | SERIALIZABLE: DO NOTHING on a row a concurrent compact moved skips, as heap does |
+| `test_do_nothing_skips_a_moved_row[SERIALIZABLE-recluster]` | SERIALIZABLE: DO NOTHING on a row a concurrent recluster moved skips, as heap does |
+| `test_serializable_runs_skip_a_moved_row[1]` | SERIALIZABLE run 1: DO NOTHING on a row compact_rewrite moved skips |
+| `test_serializable_runs_skip_a_moved_row[2]` | SERIALIZABLE run 2: DO NOTHING on a row compact_rewrite moved skips |
+| `test_serializable_runs_skip_a_moved_row[3]` | SERIALIZABLE run 3: DO NOTHING on a row compact_rewrite moved skips |
+| `test_heap_control_late_row_fails` | heap control: a row committed after the snapshot fails DO NOTHING (40001) |
+| `test_late_row_moved_still_fails` | a row committed after the snapshot and then moved still fails DO NOTHING (40001), not skipped |
+| `test_serializable_runs_late_row_still_fails[1]` | SERIALIZABLE run 1: a row committed after the snapshot and then moved still fails (40001) |
+| `test_serializable_runs_late_row_still_fails[2]` | SERIALIZABLE run 2: a row committed after the snapshot and then moved still fails (40001) |
+| `test_serializable_runs_late_row_still_fails[3]` | SERIALIZABLE run 3: a row committed after the snapshot and then moved still fails (40001) |
+| `test_late_row_moved_by_recluster_still_fails` | a row committed after the snapshot and moved by recluster with older rows still fails (40001) |
+| `test_old_row_beside_a_late_row_fails_conservatively` | an old row recluster moved beside a row committed after the snapshot fails too (40001), conservatively |
+| `test_merge_small_groups_moved_row_five` | premise: merge_small_groups moved row 5 to a new row number |
+| `test_do_nothing_skips_a_row_merge_small_groups_moved` | DO NOTHING on a row a concurrent merge_small_groups moved skips, as heap does |
+| `test_row_moved_twice_skips` | a row moved twice (compact_rewrite, then recluster) before the insert skips |
+| `test_old_snapshot_scan_returns_each_row_once` | a scan under the old snapshot returns each row once after the rewrite |
+| `test_reindex_left_one_entry_per_live_row` | premise: REINDEX left one index entry per live row (the moved rows' old entries are gone) |
+| `test_do_nothing_skips_after_reindex` | with the old entries reindexed away, DO NOTHING on the moved row still skips |
+| `test_rewrites_own_insert_fails_another_snapshot` | a key the rewrite's own transaction inserted and moved fails another snapshot's DO NOTHING (40001) |
+| `test_heap_control_key_inserted_after_other_work_fails` | heap control: a key inserted in a transaction after its other work fails an older snapshot's DO NOTHING (40001) |
+| `test_key_inserted_after_the_rewrite_in_its_transaction_fails` | a key the rewrite's own transaction inserts after the rewrite fails an older snapshot's DO NOTHING (40001), as on heap |
+| `test_source_group_catalog_row_frozen` | premise: VACUUM (FREEZE) froze the source group's catalog row (its xmin precedes relfrozenxid) |
+| `test_frozen_sources_skip` | DO NOTHING on a moved row whose sources are frozen skips |
+| `test_deleted_after_rewrite_ends_as_heap` | )],
+                 |
+| `test_wrap_cluster_wrote_in_epoch_zero` | ,
+                     |
+| `test_wrap_cluster_reached_epoch_one` | ,
+                     |
+| `test_do_nothing_skips_across_the_wraparound` | ,
+                     |
+| `test_unmoved_conflict_reads_no_more_catalog` | DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3) |
+
+## 381. test_set_tablespace.py: SET TABLESPACE moves a columnar table
 
 The twin of `test/set_tablespace.sh`, with the same 32 check names (#2102). `relation_copy_data` refused every columnar table, so `ALTER TABLE ... SET TABLESPACE` and `ALTER TABLE ALL IN TABLESPACE` failed. It now copies the forks as `heapam_relation_copy_data` does: flush the shared buffers, `RelationCopyStorage` per fork (WAL-logged with `log_newpage`), and `RelationDropStorage` on the old file. The storage id lives in the metapage and no catalog row names the relfilenode, so nothing else changes. A private primary, and a streaming standby whose tablespaces are mapped to its own directories, so the moved table reaches it only through the copy's WAL; an immediate stop alone cannot show that, because the copied file survives in the page cache.
 

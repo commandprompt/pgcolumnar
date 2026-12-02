@@ -275,6 +275,7 @@ def test_the_repair_gate_leaves_untouched_partitions_alone(pgc_conn, pgc_cluster
 #             it changed is there: the new column, filled for every row, the
 #             new type, the access method after the round trip.
 #
+# Since #2105 SET UNLOGGED succeeds, so its two arms take the success outcome.
 # Four forms are REFUSED today and rewrite nothing: SET UNLOGGED (and so SET
 # UNLOGGED then SET LOGGED), VACUUM FULL and CLUSTER. Their cases accept exactly
 # two outcomes per statement: the exact refusal (0A000 and its message), or

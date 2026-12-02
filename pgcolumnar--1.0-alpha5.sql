@@ -232,7 +232,10 @@ CREATE TABLE pgcolumnar.row_group (
 	row_count bigint NOT NULL,
 	byte_length bigint NOT NULL,
 	first_row_number bigint NOT NULL, -- row number of the group's first row
-	sort_key smallint[] NOT NULL DEFAULT '{}'  -- attnums the group is sorted on
+	sort_key smallint[] NOT NULL DEFAULT '{}',  -- attnums the group is sorted on
+	-- #2166: set on a group an online rewrite (compact_rewrite, recluster) wrote:
+	-- the newest xmin among the rows it copied there. NULL for any other group.
+	source_xmin xid8
 );
 CREATE UNIQUE INDEX row_group_pkey
 	ON pgcolumnar.row_group USING btree (storage_id, group_number);
@@ -3557,3 +3560,13 @@ COMMENT ON FUNCTION pgcolumnar.reserve_row_numbers_test(regclass, bigint)
 	IS 'test hook (#2180): move the table''s next row number forward to next; superuser only, never backward';
 
 REVOKE ALL ON FUNCTION pgcolumnar.reserve_row_numbers_test(regclass, bigint) FROM PUBLIC;
+-- Merge runs of small, settled row groups online (#2254): each a group of fewer
+-- than min_fill * stripe_row_limit rows, all-visible to every transaction, with
+-- no other live group between them. Returns the number of groups retired.
+CREATE FUNCTION pgcolumnar.merge_small_groups(tablename regclass, min_fill float8 DEFAULT 0.5)
+	RETURNS bigint
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_merge_small_groups';
+
+COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
+	IS 'merge runs of small, all-visible, adjacent row groups into full ones online; returns the groups retired (#2254)';

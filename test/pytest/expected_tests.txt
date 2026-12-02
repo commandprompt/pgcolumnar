@@ -2978,13 +2978,52 @@ guard_tests 915
 # restated after the merge of origin/main e063722a (#2297): 6975 + 21 = 6996.
 # restated after the merge of origin/main 8483d495 (#2300, #2302, #2308): 7032 + 21 = 7053.
 # restated after the merge of origin/main 19866895 (#2303, #2304, #2305, #2307, #2312): 7092 + 21 = 7113.
-# cluster_tests 7113 -> 7143 for #2102's 30 tests in the new test_set_tablespace.py: an empty table moved and back,
+# cluster_tests 7113 -> 7114 for #2073: test_rows_near_the_end_of_the_row_numbers_stay_reachable in test_native_writer.py, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7113 -> 7163 for #2267's 50 tests in the new test_scan_self_visibility.py: cursors declared before
+# or between writes, a STABLE function's query inside a writing statement (serially, in parallel, through a
+# projection inside writes of more than one stripe), #2064's writable CTE read by a scalar subquery, a group holding
+# two commands' rows, another table's later write, indexes rebuilt inside a rewriting command, and three
+# deterministic cost bounds, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# restated after the merge of origin/main 89d94d24 (#2310): 7114 + 50 = 7164.
+# cluster_tests 7164 -> 7214 for #2254's 50 tests in the new test_row_group_merge.py: merge_small_groups merges
+# 2500 single-row groups and keeps every row, index answer and item pointer; a second call retires nothing, and so
+# does a merge after a trickle of rows; beside an open writer it stops with 55P03; an older snapshot reads the same
+# rows by five paths; a projection answers as the plain scan; a DELETE during the merge is neither lost nor doubled;
+# the visibility map is cleared; only adjacent groups merge; it locks every run before rewriting, so it does not
+# deadlock a writer; inside REPEATABLE READ it refuses past its snapshot (40001); it works around an open DELETE;
+# it refuses with a pending deferred trigger (55006); and the argument checks, by collection over the cluster files
+# (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7214 -> 7312 for #2317's 98 tests in the new test_cursor_table_in_use.py: two premises, and for
+# each of twelve arms (six cursor shapes, the custom scan on and off) a plan premise, TRUNCATE, ALTER COLUMN TYPE,
+# CREATE INDEX and CLUSTER under an open cursor, TRUNCATE after FETCH ALL, the cursor's answer, and DDL after CLOSE
+# (96), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7312 -> 7316 for the review of #2321: per node, a cursor closed before COMMIT and one open at COMMIT
+# leave no relcache reference leak warning (4), by collection over the cluster files.
+# cluster_tests 7316 -> 7321 for #2104: test_tablesample.py's 8 tests, which pinned the 0A000 refusal, become 13 that
+# pin the sample, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7321 -> 7354 for #2105's 33 tests in the new test_unlogged.py: CREATE UNLOGGED TABLE and its init
+# fork, the WAL of a load against a logged table's, DML, an index and a projection against heap, SET LOGGED, SET
+# UNLOGGED and SET ACCESS METHOD, a clean restart, a dedup parallel_copy, partitions, an immediate stop and what the
+# table reads and takes after it, and a second one. test_am_contracts.py keeps its test count: the two unlogged
+# refusals were assertions inside test_the_documented_refusals_change_nothing. By collection over the cluster files
+# (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7354 -> 7358 for #2105's review round: concurrent first writers after a crash in
+# test_unlogged.py (its premise, every session committing, every row once, one storage row). By collection over
+# the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7358 -> 7394 for #2166's 36 tests in the new test_moved_row_conflict.py: DO NOTHING at REPEATABLE
+# READ and SERIALIZABLE on a row compact_rewrite or recluster moved skips, as heap does; a row committed after the
+# snapshot still fails; a row merge_small_groups moved; a row moved twice; a scan under the old snapshot; the stale index entry reindexed away; the
+# rewrite's own inserts; frozen sources; a copy deleted afterwards; across the xid wraparound; and the catalog reads
+# of one DO NOTHING, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7394 -> 7424 for #2102's 30 tests in the new test_set_tablespace.py: an empty table moved and back,
 # a multi-group table with deletes against its heap copy, its storage id, its indexes, a second move and the files it
 # leaves, a projection, ALTER TABLE ALL IN TABLESPACE, a rollback inside and around the move, TRUNCATE, writes and a
 # rewrite after it, a standby and an immediate stop. test_am_contracts.py keeps its test count: the SET TABLESPACE
 # refusal was one assertion inside test_the_documented_refusals_change_nothing. By collection over the cluster files
 # (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7143 -> 7145 for #2102's review round: the visibility-map fork moves with the table (vm_is_visible
+# cluster_tests 7424 -> 7426 for #2102's review round: the visibility-map fork moves with the table (vm_is_visible
 # on blocks 1 to 9 of a vacuumed table, the same after the move) and its premise. By collection over the cluster
 # files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7145
+cluster_tests 7426

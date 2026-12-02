@@ -79,6 +79,7 @@ SUITES=(
 	concurrent_diff
 	corruption
 	cost_written_geometry
+	cursor_table_in_use
 	debug_hook_privilege
 	decode_interrupts
 	decode_skip_interrupts
@@ -150,6 +151,7 @@ SUITES=(
 	maintenance_crash
 	maintenance_due
 	maintenance_rollback
+	moved_row_conflict
 	native_agg
 	native_agg_addcolumn
 	native_agg_collation
@@ -317,11 +319,13 @@ SUITES=(
 	rls_direct_storage
 	rls_query_paths
 	rollup
+	row_group_merge
 	row_number_giveback
 	row_triggers
 	savepoint_flush
 	scan_decode_cost
 	scan_direction
+	scan_self_visibility
 	serializable
 	server_file_privilege
 	set_tablespace
@@ -345,6 +349,7 @@ SUITES=(
 	type_matrix
 	ungrouped_vector_agg
 	unique_conc
+	unlogged
 	update_conc
 	vacuum_lock_privilege
 	vacuum_retire_snapshot
