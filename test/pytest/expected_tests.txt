@@ -3038,9 +3038,17 @@ guard_tests 915
 # cluster_tests 7476 -> 7509 for #2318's 33 tests in test_parallel_copy_dedup.py: TRUNCATE, DROP, their
 # rollbacks, the non-transactional TRUNCATE, rewrites that keep the rows, and partitions. By collection over the
 # cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7509 -> 7541 for #2110's 32 tests in the new test_parallel_copy_csv.py: parallel_copy reads CSV
+# cluster_tests 7509 -> 7604 for #2115's 95 tests in the new test_create_with_options.py, one per check so a build
+# without the feature reports every red by name: the reader (2); each of the nine options given in CREATE TABLE ...
+# WITH, with its effect on the next write beside a control table (26); the row WITH writes equals set_options' and
+# stays out of pg_class.reloptions, default_table_access_method, a temporary table, IF NOT EXISTS and CREATE TABLE AS
+# (9); the refusals (8) and each of eight bad values refused alike by WITH, ALTER TABLE ... SET and set_options (8);
+# ALTER TABLE ... SET and RESET (15); a partitioned parent without pgcolumnar (2); the server-major premise (1); a
+# pgcolumnar parent's defaults reaching new partitions, PG 17 on (18); and a pg_dump round trip (6), by collection
+# over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7604 -> 7636 for #2110's 32 tests in the new test_parallel_copy_csv.py: parallel_copy reads CSV
 # and takes COPY's options (quoted newlines with the text splitter's cuts inside quotes, NULL and empty strings,
 # force_not_null and force_null, the header with 1 and 4 workers and 'match', a custom delimiter, quote, escape and
 # NULL, text format options, a quoted CR before the first line end, LATIN1 and SJIS, an unterminated quote, dedup
 # and the refusals), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7541
+cluster_tests 7636

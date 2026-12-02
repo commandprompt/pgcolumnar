@@ -519,6 +519,18 @@ Every partition that it creates is columnar. It continues from the highest
 existing upper bound, so the partitions stay contiguous, and a second call
 creates nothing.
 
+On PostgreSQL 17 and later, give the parent the `pgcolumnar` access method and
+its storage options, and every new partition starts with them:
+
+<!-- doc-run: needs: PostgreSQL 17 or later -->
+```sql
+CREATE TABLE readings_by_day (ts timestamptz NOT NULL, device int, value float8)
+    PARTITION BY RANGE (ts) USING pgcolumnar
+    WITH (compression = 'zstd', ttl_column = 'ts', ttl_interval = '7 days');
+
+SELECT pgcolumnar.partition_create_ahead('readings_by_day', '1 day', 3);
+```
+
 It takes `SHARE UPDATE EXCLUSIVE` on the parent, not `ACCESS EXCLUSIVE`, so
 queries and inserts on the table continue while it runs.
 

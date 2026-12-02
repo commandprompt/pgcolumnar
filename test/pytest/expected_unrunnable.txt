@@ -123,6 +123,43 @@
 16 test_inheritance.py::test_a_partitioned_parent_is_refused_and_its_leaf_is_not
 15 test_parquet_import.py::test_a_partitioned_parent_is_refused
 16 test_parquet_import.py::test_a_partitioned_parent_is_refused
+# And #2115: a pgcolumnar partitioned parent's defaults for its new partitions.
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[parent_am]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[parent_with]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[parent_row]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[cp1_row]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[cp1_effect]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[cp2_row]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[cpa_row]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[made]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[made_rows]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[heap_part]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[set_parent]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[alter_parent]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[reset_parent]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[reset_options_parent]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[rename]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[drop_col]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[sub]
+15 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[drop]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[parent_am]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[parent_with]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[parent_row]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[cp1_row]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[cp1_effect]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[cp2_row]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[cpa_row]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[made]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[made_rows]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[heap_part]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[set_parent]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[alter_parent]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[reset_parent]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[reset_options_parent]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[rename]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[drop_col]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[sub]
+16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[drop]
 
 # Every major: pg_upgrade needs a SECOND, older major, named by
 # PGC_UPGRADE_FROM_PG_CONFIG, and the matrix runs one major at a time. A run that
@@ -270,12 +307,12 @@
 # PostgreSQL 15 and 16 refuse PARTITION BY ... USING pgcolumnar, so audit.sh's
 # partitioned-parent arm declines there under its check_skip name (#1341).
 15 test_audit.py::test_audit_a_partitioned_parent_carries_the_am
-15 test_audit.py::test_audit_reject_set_options_on_a_partitioned_parent
-15 test_audit.py::test_audit_nothing_was_recorded_for_the_partitioned_parent
+15 test_audit.py::test_audit_set_options_on_a_partitioned_parent_records_its_defaults
+15 test_audit.py::test_audit_drop_leaves_no_options_row_for_the_partitioned_parent
 15 test_audit.py::test_audit_the_partition_itself_is_still_accepted
 16 test_audit.py::test_audit_a_partitioned_parent_carries_the_am
-16 test_audit.py::test_audit_reject_set_options_on_a_partitioned_parent
-16 test_audit.py::test_audit_nothing_was_recorded_for_the_partitioned_parent
+16 test_audit.py::test_audit_set_options_on_a_partitioned_parent_records_its_defaults
+16 test_audit.py::test_audit_drop_leaves_no_options_row_for_the_partitioned_parent
 16 test_audit.py::test_audit_the_partition_itself_is_still_accepted
 
 # Every major: test_large_values.py's incompressible over-1-GB arm needs PGC_RUN_OVER_1GB=1 and

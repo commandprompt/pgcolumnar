@@ -331,11 +331,14 @@ if [ "$audit_srv" -ge 170000 ]; then
 	check "premise: this major really lets a partitioned parent carry the AM" \
 		"$(q "SELECT c.relkind::text || '/' || a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.relname = 'opt_part';")" \
 		"p/pgcolumnar"
-	expect_error "reject set_options on a partitioned parent" \
-		"SELECT pgcolumnar.set_options('opt_part'::regclass, chunk_group_row_limit => 1000);" \
-		"is not a columnar table"
-	check "nothing was recorded for the partitioned parent" \
-		"$(q "SELECT count(*) FROM pgcolumnar.options WHERE regclass = 'opt_part'::regclass;")" "0"
+	# #2115 lets that parent hold an options row on purpose -- the defaults its
+	# new partitions take -- and closes the leak instead: the drop hook now clears
+	# a partitioned table's row. So the arm asserts the row is recorded, and that
+	# DROP takes it, which is the property the refusal stood in for.
+	q "SELECT pgcolumnar.set_options('opt_part'::regclass, chunk_group_row_limit => 1000);" >/dev/null || true
+	check "set_options on a pgcolumnar partitioned parent records its defaults (#2115)" \
+		"$(q "SELECT count(*) FROM pgcolumnar.options WHERE regclass = 'opt_part'::regclass;")" "1"
+	opt_part_oid="$(q "SELECT 'opt_part'::regclass::oid;")"
 	# And the leaf, which is an ordinary table, must still be accepted -- the guard
 	# has to refuse the parent without refusing the thing that actually stores rows.
 	q "CREATE TABLE opt_part_1 PARTITION OF opt_part FOR VALUES FROM (0) TO (100);" >/dev/null
@@ -345,6 +348,9 @@ if [ "$audit_srv" -ge 170000 ]; then
 	check "the partition itself is still accepted" \
 		"$(q "SELECT count(*) FROM pgcolumnar.options WHERE regclass = 'opt_part_1'::regclass;")" "1"
 	q "DROP TABLE opt_part;" >/dev/null
+	check "and DROP TABLE leaves no options row behind for the partitioned parent" \
+		"$(q "SELECT count(*) FROM pgcolumnar.options WHERE regclass::oid = ${opt_part_oid:-0};")|${opt_part_oid:-no oid read}" \
+		"0|${opt_part_oid:-an oid}"
 else
 	# ONE SKIP FOR THE BLOCK, not one per gated check, which is the shape
 	# unique_conc.sh:546 already uses for its own version gate. Naming each of the
