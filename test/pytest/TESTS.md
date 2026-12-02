@@ -423,6 +423,7 @@ behaviour, the source of that number is named.
 - [375. test_row_number_giveback.py: a short transaction gives back the row numbers it did not use](#375-test_row_number_givebackpy-a-short-transaction-gives-back-the-row-numbers-it-did-not-use)
 - [376. test_scan_self_visibility.py: a sequential scan does not see its own or a later command's writes](#376-test_scan_self_visibilitypy-a-sequential-scan-does-not-see-its-own-or-a-later-commands-writes)
 - [377. test_row_group_merge.py: merge_small_groups merges runs of small row groups online](#377-test_row_group_mergepy-merge_small_groups-merges-runs-of-small-row-groups-online)
+- [378. test_cursor_table_in_use.py: an open cursor over a vectorized aggregate holds its table in use](#378-test_cursor_table_in_usepy-an-open-cursor-over-a-vectorized-aggregate-holds-its-table-in-use)
 
 ## 1. How to read a test in here
 
@@ -16276,3 +16277,28 @@ Removal proof, in both harnesses on PG 17, with the same checks red in each (19 
 | `test_merge_accepts_min_fill_one` | `min_fill` 1, the upper bound, is accepted |
 | `test_merge_refuses_min_fill_above_one` | `min_fill` 1.5: 22023 |
 | `test_merge_refuses_a_table_that_is_not_columnar` | a heap table: 42809 |
+
+## 378. test_cursor_table_in_use.py: an open cursor over a vectorized aggregate holds its table in use
+
+The twin of `test/cursor_table_in_use.sh`, with the same 102 check names (#2317). `CheckTableNotInUse` refuses TRUNCATE, `ALTER TABLE ... TYPE`, CREATE INDEX and CLUSTER on a table that an open cursor of the session still reads, and it counts relcache references. The vectorized aggregate nodes have scanrelid 0, so core never opens their base relation, and `PgColumnarBeginAggScan` and `PgColumnarBeginGroupAggScan` closed the one reference they took before returning. Both now keep it open until End.
+
+Each test runs over twelve arms, `<arm>` = one of six cursor shapes with `pgcolumnar.enable_custom_scan` on or off: the count(*) metadata fold, the filtered scan fold, the grouped aggregate, the join fold, the approx_count_distinct sketch, and the plain custom scan (which core opens, and was never affected). Each measurement runs the same statement on a pgcolumnar table and on a heap table with the same 5000 rows and asserts both. VACUUM FULL has no arm: it cannot run in a transaction block (25001), and a cursor without WITH HOLD lives only in one. CLUSTER is not asserted after CLOSE, because pgcolumnar refuses it with 0A000 on its own (#2103).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build: on main the 30 checks of the five aggregate arms with the custom scan on are red (every one but the premise and the after-CLOSE control); with `PgColumnarBeginAggScan` closing the relation again, the 24 of the four ungrouped shapes are red; with `PgColumnarBeginGroupAggScan` closing it again, the grouped aggregate's 6; with the ungrouped node dropping the reference once it is exhausted, the four ungrouped after-`FETCH ALL` checks; with the grouped node doing the same, the grouped one; with both End callbacks never closing the relation, the four relcache-leak checks.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_cursor_suites_reader_reports_a_clean_call` | premise: the reader reads `ok` for `SELECT 1` |
+| `test_the_cursor_suites_reader_reports_an_errors_sqlstate` | premise: the reader reads 22012 for `SELECT 1/0` |
+| `test_the_cursor_has_the_shape_under_test[<arm>]` | premise, per arm: with the custom scan on, `EXPLAIN DECLARE` of the cursor shows the shape's own line (`Columnar Vectorized Aggregates`, `Columnar Batch Fold: yes`, `Columnar Vectorized Group Keys`, `Columnar Join Fold: yes`, or the plain `PgColumnarScan on cu_c`); with it off, no `PgColumnarScan` at all |
+| `test_truncate_under_an_open_cursor_is_refused[<arm>]` | `TRUNCATE` in the transaction of an open cursor is refused with 55006 on the pgcolumnar table and on heap. On main, with the custom scan on, the five aggregate arms run it (CLUSTER reaches pgcolumnar's own 0A000 refusal instead) |
+| `test_alter_column_type_under_an_open_cursor_is_refused[<arm>]` | `ALTER TABLE ... ALTER COLUMN v TYPE bigint` in the transaction of an open cursor is refused with 55006 on the pgcolumnar table and on heap. On main, with the custom scan on, the five aggregate arms run it (CLUSTER reaches pgcolumnar's own 0A000 refusal instead) |
+| `test_create_index_under_an_open_cursor_is_refused[<arm>]` | `CREATE INDEX` in the transaction of an open cursor is refused with 55006 on the pgcolumnar table and on heap. On main, with the custom scan on, the five aggregate arms run it (CLUSTER reaches pgcolumnar's own 0A000 refusal instead) |
+| `test_cluster_under_an_open_cursor_is_refused[<arm>]` | `CLUSTER ... USING` the id index in the transaction of an open cursor is refused with 55006 on the pgcolumnar table and on heap. On main, with the custom scan on, the five aggregate arms run it (CLUSTER reaches pgcolumnar's own 0A000 refusal instead) |
+| `test_truncate_after_the_cursor_fetched_every_row_is_refused[<arm>]` | after `FETCH ALL`, the cursor is still open and `TRUNCATE` is still refused with 55006, as on heap |
+| `test_the_cursor_reads_heaps_answer[<arm>]` | with `TRUNCATE` and the `ALTER TYPE` each tried under the cursor in a `DO` block that catches 55006, `FETCH ALL` returns heap's rows, the snapshot at DECLARE. On main the count(*) arm reads 0, the grouped arm no rows |
+| `test_ddl_after_close_succeeds[<arm>]` | control: after `CLOSE`, `TRUNCATE`, the `ALTER TYPE` and `CREATE INDEX` all succeed, on both tables |
+| `test_a_closed_cursor_leaks_no_relcache_reference[<node>]` | per node (the ungrouped and the grouped aggregate, custom scan on): a cursor fetched, closed and committed brings no `relcache reference leak` (PG 15, 16) or `resource was not closed` (PG 17 on) WARNING to the client (jdatcmd, review of #2321). Red with both End callbacks never closing the relation |
+| `test_a_cursor_open_at_commit_leaks_no_relcache_reference[<node>]` | the same with the cursor still open at COMMIT, so portal cleanup runs End |
