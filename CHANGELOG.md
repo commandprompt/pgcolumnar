@@ -403,6 +403,41 @@ true until the next version shipped.
 
 ### Changed
 
+- **`read_parquet` and the `pgcolumnar_parquet` foreign table bind declared
+  columns to file columns by name, not by position (#2109).** Each column of
+  the column definition list, or of the foreign table, binds the file column of
+  the same name, so a query can declare any subset of a file's columns, in any
+  order, and the reader decodes only those. A column the reader cannot decode,
+  such as a list of lists (#1917), no longer stops a read that leaves it out,
+  and a directory whose files add a column reads the columns they share.
+  Release note: a column list whose names the file lacks, which position used
+  to read, now raises SQLSTATE 42703 naming the column. Add `match_by =>
+  'position'` to `read_parquet`, or `OPTIONS (match_by 'position')` to the
+  foreign table, to keep the old binding. A list that named a file's columns
+  in another order, with the same types, used to return each value under the
+  other name with no error (`AS t(last_name text, first_name text)` over
+  `(first_name, last_name)`). It now returns the right columns. Any other read
+  that succeeded before returns the same rows or raises one of the errors
+  below. Names compare byte for byte, as PostgreSQL spells them: an unquoted
+  name is folded to lower case, so a mixed-case file column needs quotes, or
+  `match_by 'name_ci'`, which compares ASCII letters without case. A name
+  matches a top-level column, or a nested column by the dotted path
+  `parquet_schema` lists (`"s.name"`), and never a struct field by its own name.
+  A name that matches two columns raises 42702, two declared columns that bind
+  one file column raise 42701, and a composite binds a struct by name, its
+  fields named as the struct's leaf columns in order, or the read raises 42804.
+  New: `read_parquet(path, match_by text)` and the foreign table's `match_by`
+  option (`name`, the default, `name_ci` or `position`; another value raises
+  22023 or HV024). An untyped literal second argument such as `'{1,2}'` now
+  resolves to `match_by` and is refused; write `ARRAY[1,2]` to read by field id.
+  `read_parquet(path, field_ids)` and `import_parquet` are unchanged.
+  docs/sql-reference.md, docs/how-to.md, docs/user-guide.md and
+  docs/limitations.md. `test/parquet_bind_by_name.sh` and
+  `test_parquet_bind_by_name.py`. The positional pins in `parquet_import`,
+  `native_read_parquet`, `native_parquet_schema`, `objstore_listing` and
+  `parquet_nested_import` now read with `match_by 'position'`, or, for the
+  swapped-columns pin of #2196, assert the columns come back under their own
+  names.
 - `test/parquet_import.sh` and `test_parquet_import.py` read the how-to's two
   `read_parquet` examples back by column name and compare every row with the
   rows exported (#2196). The checks ran each example but read nothing back.

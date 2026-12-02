@@ -565,10 +565,11 @@ def test_the_how_to_parquet_reads_return_the_exported_rows_by_name(pq_docs, expe
 def test_a_narrower_or_swapped_column_list_as_the_how_to_says(pq_docs, expect):
     """#2196 item 2, as the how-to now states it: a narrower numeric rounds as a cast
     to it does, with no error (0.01 -> 0.0, 0.05 -> 0.1), and columns match by
-    position, so a swapped list returns each value under the other name."""
+    name (#2109), so a swapped list returns each column under its own name. By
+    position, before #2109, it returned each value under the other name."""
     expect.text(pq_docs["narrow"], "0.0,0.1", "a narrower numeric in the column list rounds each value as a cast does")
-    expect.text(pq_docs["swapped"], "100001|1001",
-                "a column list with customer_id and order_id swapped returns each value under the other name")
+    expect.text(pq_docs["swapped"], "1001|100001",
+                "a column list with customer_id and order_id swapped returns each column under its own name")
 
 
 def test_the_how_to_parquet_read_runs(pq_docs, expect):

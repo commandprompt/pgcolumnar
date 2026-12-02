@@ -433,6 +433,7 @@ behaviour, the source of that number is named.
 - [385. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows](#385-test_vacuum_vm_sizepy-vacuum-bounds-the-visibility-map-by-the-tables-rows)
 - [386. test_parquet_text_types.py: numeric, json and jsonb held as text read back from Parquet](#386-test_parquet_text_typespy-numeric-json-and-jsonb-held-as-text-read-back-from-parquet)
 - [387. test_publication_guard.py: a publication that names a pgcolumnar table is refused, and one that covers one warns](#387-test_publication_guardpy-a-publication-that-names-a-pgcolumnar-table-is-refused-and-one-that-covers-one-warns)
+- [388. test_parquet_bind_by_name.py: read_parquet and the Parquet foreign table bind columns by name](#388-test_parquet_bind_by_namepy-read_parquet-and-the-parquet-foreign-table-bind-columns-by-name)
 
 ## 1. How to read a test in here
 
@@ -16764,3 +16765,58 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, 
 | `test_pubg_gap_set_access_method` | known gap: SET ACCESS METHOD pgcolumnar on a published heap table gives no notice |
 | `test_pubg_add_heap_beside_columnar_member` | adding a heap table to a publication that already holds a pgcolumnar table is accepted with no notice |
 | `test_pubg_drop_table_allowed` | ALTER PUBLICATION DROP TABLE takes a pgcolumnar table out with no notice |
+
+## 388. test_parquet_bind_by_name.py: read_parquet and the Parquet foreign table bind columns by name
+
+The twin of `test/parquet_bind_by_name.sh`, with the same 44 check names (#2109). `build_imp_targets` bound the declared columns to the file's leaf columns by position, so a subset failed, another order failed when the types differed, and two same-typed columns declared in the other order came back swapped with no error. Each declared column now binds the file column of the same name (`pq_match_column`): a top-level column, or a nested element by the dotted path `parquet_schema` lists. A missing name raises 42703, a name two columns share 42702, a file column two declared columns bind 42701, and a composite whose field names differ from its struct's leaves 42804. `match_by 'name_ci'` folds ASCII case and `match_by 'position'` keeps the old binding, for `read_parquet(path, match_by)` and the foreign table option alike. `import_parquet` and `read_parquet(path, field_ids)` are unchanged, and each has a control arm. Every read is an md5 of its rows against the source table, or against the VALUES a pyarrow file was written from. The pyarrow arms run pyarrow as a subprocess and decline by their own names without it, as the shell skips them (#1215).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, the same names in each: main's `src` reddens 35, the headline among them (it reads the names swapped, with no error); with by-name binding never taken (M1) 30; with the ambiguity refusal dropped, the last match winning (M2) 3, the 42702 arms; with a composite field not checked against its struct field's name (M3) 1; with a leaf bound twice not refused (M4) 2, which then fail as XX001 deep in the decode, blaming the file; with `name_ci` compared case-sensitively (M5) 3; with the foreign table ignoring its `match_by` option (M6) 1; with names matched against top-level columns only (M7) 3. The 9 that nothing reddens are the 6 premises and the three controls: `import_parquet` stays positional, a declared list of lists is still refused, and `read_parquet(path, field_ids)` still binds by id.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_export_parquet_writes_every_row` | premise: export_parquet writes every source row |
+| `test_premise_schema_lists_six_columns` | premise: parquet_schema lists the source's six columns in table order |
+| `test_premise_first_and_last_names_differ` | premise: first_name differs from last_name on every source row |
+| `test_premise_names_file` | premise: export_parquet writes the two-column names file |
+| `test_swapped_same_type_names` | read_parquet binds swapped same-type names by name |
+| `test_subset` | read_parquet reads a subset of the columns |
+| `test_every_column_in_another_order` | read_parquet reads every column in another order |
+| `test_match_by_name_is_the_default` | match_by => 'name' binds as the default does |
+| `test_missing_column_sqlstate` | a declared column missing from the file raises 42703 |
+| `test_missing_column_message` | the missing-column error names the column |
+| `test_default_refuses_renamed_columns` | the default refuses names the file lacks, which position would have read (42703) |
+| `test_match_by_position` | match_by => 'position' keeps the positional binding |
+| `test_unknown_match_by` | an unknown match_by value raises 22023 |
+| `test_untyped_field_id_literal` | an untyped field-id literal is refused as a match_by value |
+| `test_unquoted_name_misses_mixed_case` | an unquoted name does not bind a mixed-case file column (42703) |
+| `test_quoted_name_binds_mixed_case` | a quoted name binds the mixed-case file column |
+| `test_name_ci` | match_by => 'name_ci' binds an unquoted name to the mixed-case column |
+| `test_case_sensitive_tells_apart` | case-sensitive binding tells apart two columns that differ only in case |
+| `test_name_ci_ambiguous` | name_ci refuses a name two file columns share apart from case (42702) |
+| `test_two_declared_bind_one` | two declared columns that bind one file column raise 42701 |
+| `test_premise_nested_schema` | premise: parquet_schema lists the struct, the top-level id, the list and the second struct |
+| `test_top_level_name_not_struct_field` | a top-level name binds the top-level column, not a struct field of that name |
+| `test_composite_and_list_by_name` | a composite and a list bind by name in another order |
+| `test_dotted_path_scalar` | a dotted path binds one struct field as a scalar |
+| `test_composite_field_names` | a composite whose field names differ from the struct's raises 42804 |
+| `test_composite_and_path_one_leaf` | a composite and a dotted path that bind one leaf raise 42701 |
+| `test_directory_shared_columns` | a directory whose files add a column reads the shared columns by name |
+| `test_directory_added_column` | a directory read declaring the added column raises 42703 on the file that lacks it |
+| `test_fdw_swapped_names` | a foreign table binds swapped same-type names by name |
+| `test_fdw_subset` | a foreign table reads a subset in another order |
+| `test_fdw_predicate` | a predicate on a foreign table's by-name column returns the source's rows |
+| `test_fdw_explain` | EXPLAIN reads one of a subset foreign table's two columns |
+| `test_fdw_position` | a foreign table with match_by 'position' binds by position |
+| `test_fdw_bogus_option` | an unknown match_by option value is refused (HV024) |
+| `test_import_still_positional` | import_parquet still binds by position into differently named columns |
+| `test_pyarrow_premise` | premise: pyarrow wrote the duplicate name, the list of lists, the field ids and the dotted name |
+| `test_pyarrow_duplicate_name` | a declared name two file columns share raises 42702 |
+| `test_pyarrow_duplicate_other_columns` | a file with a duplicate name still reads its other columns |
+| `test_pyarrow_list_of_lists_undeclared` | an undeclared list of lists does not stop the other columns being read |
+| `test_pyarrow_list_of_lists_declared` | a declared list of lists is still refused (42804) |
+| `test_pyarrow_field_ids_ignored_by_name` | by-name binding ignores field ids that disagree with the names |
+| `test_pyarrow_field_id_binding` | read_parquet by field id still binds by id |
+| `test_pyarrow_fdw_field_ids` | a foreign table binds by name on a file with field ids |
+| `test_pyarrow_dotted_name_ambiguous` | a top-level name and a nested path that spell the same raise 42702 |

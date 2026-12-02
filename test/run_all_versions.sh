@@ -272,6 +272,7 @@ SUITES=(
 	parallel_flush_optin
 	parallel_scan_cost
 	parallel_vector_agg
+	parquet_bind_by_name
 	parquet_count_bounds
 	parquet_export
 	parquet_export_stats

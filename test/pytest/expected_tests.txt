@@ -3085,4 +3085,10 @@ guard_tests 931
 # parent, an inheritance parent, ONLY accepted), heap tables with no notice, the schema and FOR ALL TABLES warnings with
 # the name cap and the catalog count, and the two pinned gaps, by collection over the cluster files (the complement of
 # NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7750
+# cluster_tests 7750 -> 7794 for #2109's 44 tests in the new test_parquet_bind_by_name.py: read_parquet and the
+# Parquet foreign table bind declared columns by name (swapped same-type names, a subset, another order, a missing
+# name 42703, a shared name 42702, one file column bound twice 42701, a composite's field names 42804, quoted and
+# name_ci case, dotted nested paths, a directory that adds a column, field ids ignored by name, match_by position)
+# and import_parquet stays positional, by collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+cluster_tests 7794

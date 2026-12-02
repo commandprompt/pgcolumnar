@@ -248,6 +248,10 @@ FROM pgcolumnar.read_parquet('/data/events.parquet')
   AS t(id int, ts timestamp, amount numeric(12,2));
 ```
 
+Each column of the list binds the file column of the same name (#2109). So the
+list can name any of the file's columns, in any order, and the reader decodes
+only those. A foreign table's columns bind the same way.
+
 For repeated queries, a foreign table is more convenient, and its scans skip row
 groups and columns the query does not need:
 
