@@ -3012,4 +3012,9 @@ guard_tests 915
 # cluster_tests 7354 -> 7358 for #2105's review round: concurrent first writers after a crash in
 # test_unlogged.py (its premise, every session committing, every row once, one storage row). By collection over
 # the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7358
+# cluster_tests 7358 -> 7394 for #2166's 36 tests in the new test_moved_row_conflict.py: DO NOTHING at REPEATABLE
+# READ and SERIALIZABLE on a row compact_rewrite or recluster moved skips, as heap does; a row committed after the
+# snapshot still fails; a row merge_small_groups moved; a row moved twice; a scan under the old snapshot; the stale index entry reindexed away; the
+# rewrite's own inserts; frozen sources; a copy deleted afterwards; across the xid wraparound; and the catalog reads
+# of one DO NOTHING, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7394
