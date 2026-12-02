@@ -74,7 +74,7 @@ FROM generate_series(1, 1000000) g;
 
 A single `COPY` uses one core, and the columnar encode step is the largest part
 of a load. To use more cores, load a text file with
-[`pgcolumnar.parallel_copy`](sql-reference.md#pgcolumnarparallel_copytarget-regclass-filename-text-workers-int-default-null-dedup-boolean-default-false-returns-bigint).
+[`pgcolumnar.parallel_copy`](sql-reference.md#pgcolumnarparallel_copytarget-regclass-filename-text-workers-int-default-null-dedup-boolean-default-false-format-text-default-null-header-any-default-null-delimiter-text-default-null-quote-text-default-null-escape-text-default-null-null_string-text-default-null-force_not_null-text-default-null-force_null-text-default-null-encoding-text-default-null-returns-bigint).
 It fans the file across several background workers and returns the row count. The
 load is atomic, so a failure in any part rolls the whole load back. It commits on
 its own, so a `ROLLBACK` in the caller does not undo it.

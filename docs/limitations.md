@@ -298,16 +298,20 @@ write path either way.
 
 Work on load throughput is tracked in
 [issue #155](https://github.com/commandprompt/pgcolumnar/issues/155). One realized lever
-is [`pgcolumnar.parallel_copy`](#parallel-bulk-ingest). It loads a text file
-across several cores at once.
+is [`pgcolumnar.parallel_copy`](#parallel-bulk-ingest). It loads a text or CSV
+file across several cores at once.
 
 ## Parallel bulk ingest
 
-`pgcolumnar.parallel_copy` loads a text file with several workers at once. It has
-these constraints.
+`pgcolumnar.parallel_copy` loads a text or CSV file with several workers at once.
+It has these constraints.
 
-- The file must use COPY text format. The function does not accept CSV or binary
-  format.
+- The file must use COPY text or CSV format. The function refuses binary format,
+  which has no line boundaries to split at. It takes `COPY`'s HEADER, DELIMITER,
+  QUOTE, ESCAPE, NULL, FORCE_NOT_NULL, FORCE_NULL and ENCODING options (#2110),
+  and not FREEZE, DEFAULT, ON_ERROR, LOG_VERBOSITY or a column list.
+- A RANGE-partitioned target takes only text format with the default delimiter
+  and NULL string and no header line. Other options are refused with `0A000`.
 - The target is a single columnar table or a RANGE-partitioned table with
   columnar partitions. The function rejects any other target, such as a heap
   table.
@@ -449,7 +453,7 @@ these constraints.
   target writes. If no row was ever committed to that table, the load fails with
   40P01 after `deadlock_timeout` (#2216).
 
-See the [SQL reference](sql-reference.md#pgcolumnarparallel_copytarget-regclass-filename-text-workers-int-default-null-dedup-boolean-default-false-returns-bigint)
+See the [SQL reference](sql-reference.md#pgcolumnarparallel_copytarget-regclass-filename-text-workers-int-default-null-dedup-boolean-default-false-format-text-default-null-header-any-default-null-delimiter-text-default-null-quote-text-default-null-escape-text-default-null-null_string-text-default-null-force_not_null-text-default-null-force_null-text-default-null-encoding-text-default-null-returns-bigint)
 and [Benchmarks](benchmarks.md#parallel-bulk-ingest).
 
 ## Planner statistics

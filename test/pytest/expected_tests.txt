@@ -3107,4 +3107,9 @@ guard_tests 931
 # zstd and level sizes, dictionary encoding on and off, parallel_export_parquet with the same options, and
 # 22023/22004 refusals, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
 # derives it).
-cluster_tests 7927
+# cluster_tests 7927 -> 7959 for #2110's 32 tests in the new test_parallel_copy_csv.py: parallel_copy reads CSV
+# and takes COPY's options (quoted newlines with the text splitter's cuts inside quotes, NULL and empty strings,
+# force_not_null and force_null, the header with 1 and 4 workers and 'match', a custom delimiter, quote, escape and
+# NULL, text format options, a quoted CR before the first line end, LATIN1 and SJIS, an unterminated quote, dedup
+# and the refusals), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7959

@@ -437,6 +437,7 @@ behaviour, the source of that number is named.
 - [389. test_parquet_float16.py: a Parquet FLOAT16 column reads as real or double precision](#389-test_parquet_float16py-a-parquet-float16-column-reads-as-real-or-double-precision)
 - [390. test_parquet_encodings.py: the DELTA and BYTE_STREAM_SPLIT value encodings read as pyarrow reads them](#390-test_parquet_encodingspy-the-delta-and-byte_stream_split-value-encodings-read-as-pyarrow-reads-them)
 - [391. test_parquet_export_codecs.py: compression and dictionary encoding in the Parquet files we export](#391-test_parquet_export_codecspy-compression-and-dictionary-encoding-in-the-parquet-files-we-export)
+- [392. test_parallel_copy_csv.py: parallel_copy reads CSV and takes COPY's options](#392-test_parallel_copy_csvpy-parallel_copy-reads-csv-and-takes-copys-options)
 
 ## 1. How to read a test in here
 
@@ -12306,7 +12307,7 @@ Every test makes one check, by the shell's name. Readings are computed once, in 
 | `test_no_sql_block_holds_a_postgresql_conf_line` | no sql block in the documents holds a postgresql.conf line: a setting name and `=` at the fence's own indent, or a `-- postgresql.conf` comment (#2093). A fence opens at any indent and `sql` matches in any case (#2191) |
 | `test_the_conf_guard_reads_indented_and_upper_case_sql_fences` | the guard on a fixture whose answer is known: it finds the setting lines under a column-one ```` ```sql ````, an indented ```` ```sql ```` and a ```` ```SQL ````, and not a continuation line indented past its fence or a setting under an indented ```` ```conf ```` (#2191) |
 | `test_the_how_to_load_section_names_both_files` | premise: the how-to's load section names a CSV file and a parallel_copy file |
-| `test_the_how_to_parallel_copy_does_not_read_the_csv` | the how-to's parallel_copy example does not read the CSV file its COPY example loads, because parallel_copy reads text format only (#2093) |
+| `test_the_how_to_parallel_copy_reads_the_csv_with_its_options` | the how-to's parallel_copy example reads the CSV file its COPY example loads, with `format => 'csv'` and `header => true`, now that parallel_copy takes COPY's options (#2110; it read text format only, #2093) |
 | `test_every_parallel_copy_section_names_both_settings` | the parallel_copy sections of the how-to, the user guide and the SQL reference each name `max_prepared_transactions` and `max_worker_processes` (#2093) |
 
 ## 280. test_audit.py: the bug-audit regressions hold, and each refusal is its own guard's
@@ -16984,3 +16985,46 @@ Every test declines by the shell's pyarrow skip name first, then reads one value
 | `test_ec_parallel_dictionary_off` | parallel_export_parquet with dictionary off writes no dictionary page |
 | `test_ec_parallel_lz4_reads_back` | parallel_export_parquet with lz4_raw: read_parquet over the parts returns the source rows |
 | `test_ec_parallel_level` | parallel_export_parquet applies the level: zstd level 19 parts are smaller than level 1 |
+
+## 392. test_parallel_copy_csv.py: parallel_copy reads CSV and takes COPY's options
+
+The twin of `test/parallel_copy_csv.sh`, with the same 32 check names (#2110). `pgcolumnar.parallel_copy` read COPY text format only. It now takes `COPY`'s format, header, delimiter, quote, escape, NULL (`null_string`), FORCE_NOT_NULL, FORCE_NULL and encoding options, and in CSV it splits the file at record boundaries found by one pass from byte 0 that follows quotes and escapes as core's `CopyReadLineText` does. Every load is compared by md5 with the same file loaded by core `COPY` with the same options into a heap table, and every refusal by SQLSTATE with `COPY`'s. The fixtures are built so that the text splitter's cut points fall inside quoted fields, which the premises prove by having `COPY` refuse each prefix as an unterminated quoted field. On a private UTF8 database, so the SJIS arm is converted as in any database that is not SQL_ASCII.
+
+Removal proof, the same failing checks in both harnesses on PG 17 and 18, each mutant a `make clean` build. On main's source 22 checks are red: every load (the function has no such arguments) and every refusal. The CSV split cut as text format (quotes ignored): 15. The header given to every worker: 4 (each 4-worker header load, and text format with a header). The header given to none: 6, the 1-worker load and `'match'`'s refusal too. The split ignoring the escape character: the custom-options load. The newline style read as text: the quoted-carriage-return load. The CSV split not stepping over multibyte characters: the SJIS load, whose fields end with 表 (95 5C) right before the closing quote. The loaders ignoring the options: 19.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_pcsv_premise_fixture` | premise: the CSV fixture has quoted fields holding newlines, delimiters and quotes |
+| `test_pcsv_premise_cuts_inside_quotes` | premise: each of the text splitter's 3 cut points falls inside a quoted CSV field |
+| `test_pcsv_quoted_newlines_load_as_copy` | a CSV with quoted newlines loads with 4 workers, row for row as COPY loads it (#2110) |
+| `test_pcsv_returns_copys_row_count` | and returns COPY's row count |
+| `test_pcsv_four_workers_each_loaded_a_range` | and its 4 workers each loaded a range |
+| `test_pcsv_premise_null_and_empty` | premise: the fixture holds both NULL and empty strings |
+| `test_pcsv_null_and_empty_load_as_copy` | NULL and empty strings load as COPY loads them |
+| `test_pcsv_force_not_null` | force_not_null loads as COPY loads it, with 4 workers |
+| `test_pcsv_force_null` | force_null loads as COPY loads it, with 4 workers |
+| `test_pcsv_header_one_worker` | a header line is skipped with 1 worker, as COPY skips it |
+| `test_pcsv_header_four_workers` | a header line is skipped once with 4 workers, as COPY skips it |
+| `test_pcsv_header_four_workers_count` | and the 4-worker header load returns COPY's row count |
+| `test_pcsv_header_match_loads` | header => 'match' loads a file whose header names the columns, with 4 workers |
+| `test_pcsv_header_match_refuses` | header => 'match' refuses a header that does not name the columns, with COPY's SQLSTATE |
+| `test_pcsv_premise_custom_cuts_inside_quotes` | premise: each of the text splitter's 3 cut points falls inside a quoted field of the custom file |
+| `test_pcsv_custom_options` | custom delimiter, quote, escape and NULL load with 4 workers, row for row as COPY loads them |
+| `test_pcsv_text_format_options` | text format with a header line, a custom delimiter and NULL loads with 4 workers as COPY loads it |
+| `test_pcsv_premise_quoted_cr_first` | premise: a quoted carriage return comes before the CSV file's first line end |
+| `test_pcsv_quoted_cr_first` | a CSV whose first record holds a quoted carriage return loads with 4 workers as COPY loads it |
+| `test_pcsv_latin1` | encoding => 'LATIN1' reads the file as COPY's ENCODING does, with 4 workers |
+| `test_pcsv_premise_sjis_5c` | premise: in the SJIS file a character whose second byte is 0x5C comes right before a closing quote |
+| `test_pcsv_sjis` | an SJIS CSV whose characters end in 0x5C loads with ESCAPE and 4 workers, as COPY loads it |
+| `test_pcsv_premise_copy_refuses_unterminated` | premise: COPY refuses the file with the unterminated quote with 22P04 |
+| `test_pcsv_unterminated_quote_sqlstate` | an unterminated quote is refused with COPY's SQLSTATE |
+| `test_pcsv_unterminated_quote_atomic` | and the refused load is atomic: 0 rows |
+| `test_pcsv_unterminated_quote_no_prepared` | and leaves no prepared transaction |
+| `test_pcsv_dedup_first` | a dedup CSV load stores every row and reports them |
+| `test_pcsv_dedup_second` | the second dedup CSV load of the same file stores nothing and reports 0 |
+| `test_pcsv_partitioned_refused` | a CSV load into a partitioned target is refused with 0A000 |
+| `test_pcsv_binary_refused` | format => 'binary' is refused with 0A000 |
+| `test_pcsv_bad_option_refused` | an option COPY refuses is refused with COPY's SQLSTATE |
+| `test_pcsv_no_prepared_left` | no prepared transaction is left after the suite |

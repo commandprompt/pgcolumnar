@@ -18,6 +18,23 @@ true until the next version shipped.
 
 ### Added
 
+- `pgcolumnar.parallel_copy` reads CSV and takes `COPY`'s options (#2110). It
+  read COPY text format only, so a CSV file that `COPY ... (FORMAT csv)` loads
+  failed on its first row, and a file with a header line could not be loaded.
+  New defaulted arguments after `dedup`: `format`, `header` (`true`, `false`,
+  `'match'`, or on PG 19 a line count), `delimiter`, `quote`, `escape`,
+  `null_string` (`COPY`'s NULL), `force_not_null`, `force_null` and `encoding`.
+  Each worker runs core `COPY` with them, and they are checked by `COPY`'s own
+  code before any worker starts. In CSV a quoted field can hold a line break, so
+  the split finds its cut points in one pass from the file's first byte that
+  follows quotes and escapes as `COPY` does, and cuts only at a line break
+  outside quotes. Only the first worker's range holds the header, and only that
+  worker skips it. The file's newline style is that of its first line end outside
+  quotes. Binary format is refused with `0A000`, and a partitioned target takes
+  only the text format it took before. The how-to's parallel example now loads
+  the CSV file with a header that the line above it loads with `COPY`.
+  docs/sql-reference.md, docs/how-to.md, docs/limitations.md and
+  docs/features.md. `test/parallel_copy_csv.sh` and `test_parallel_copy_csv.py`.
 - `export_parquet` and `parallel_export_parquet` compress what they write and
   dictionary-encode low-cardinality columns (#2116). Both take `compression`
   (`none`, `snappy`, `gzip`, `zstd`, `lz4_raw`), `compression_level` (gzip 1 to 9,

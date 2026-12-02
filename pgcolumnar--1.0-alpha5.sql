@@ -1584,8 +1584,17 @@ COMMENT ON FUNCTION pgcolumnar.file_split_offsets(text, int)
 -- columnar table (workers write its one storage concurrently) or a RANGE-partitioned
 -- table (each worker loads a distinct partition; requires a single-column
 -- numeric/date-time key, no DEFAULT partition, and the file sorted ascending by that
--- key). COPY text format, and max_prepared_transactions >= workers. workers => NULL
--- derives a default from max_parallel_workers.
+-- key). max_prepared_transactions >= workers. workers => NULL derives a default from
+-- max_parallel_workers.
+--
+-- The COPY options (#2110) mirror COPY FROM's: format ('text' or 'csv'), header
+-- (true, false, 'match', or on PG 19 a line count), delimiter, quote, escape,
+-- null_string (COPY's NULL), force_not_null, force_null and encoding. NULL means
+-- COPY's default. Each worker runs core COPY with them; only the first worker's
+-- range holds the header, and only it skips it. In CSV the file is split at record
+-- boundaries found by one pass that follows quotes as COPY does, so a quoted field
+-- holding newlines is never cut. A partitioned target takes text format with the
+-- default delimiter and NULL string and no header only.
 --
 -- Two behaviors to know: (1) the load commits in background workers, INDEPENDENTLY
 -- of the calling transaction, so its rows survive a subsequent ROLLBACK of the
@@ -1595,13 +1604,22 @@ COMMENT ON FUNCTION pgcolumnar.file_split_offsets(text, int)
 -- detector. See design/PARALLEL_COPY_PLAN.md.
 CREATE FUNCTION pgcolumnar.parallel_copy(target regclass, filename text,
 										 workers int DEFAULT NULL,
-										 dedup boolean DEFAULT false)
+										 dedup boolean DEFAULT false,
+										 format text DEFAULT NULL,
+										 header "any" DEFAULT NULL,
+										 delimiter text DEFAULT NULL,
+										 quote text DEFAULT NULL,
+										 escape text DEFAULT NULL,
+										 null_string text DEFAULT NULL,
+										 force_not_null text[] DEFAULT NULL,
+										 force_null text[] DEFAULT NULL,
+										 encoding text DEFAULT NULL)
 	RETURNS bigint
 	LANGUAGE C
 	AS 'MODULE_PATHNAME', 'pgcolumnar_parallel_copy';
 
-COMMENT ON FUNCTION pgcolumnar.parallel_copy(regclass, text, int, boolean)
-	IS 'atomic parallel bulk load of a COPY text file into a columnar table using background workers: a single columnar table (any row order), or a RANGE-partitioned columnar table sorted by the partition key with one distinct partition set per worker (#300). With dedup, a file already loaded into this table is refused rather than loaded twice (#403)';
+COMMENT ON FUNCTION pgcolumnar.parallel_copy(regclass, text, int, boolean, text, "any", text, text, text, text, text[], text[], text)
+	IS 'atomic parallel bulk load of a COPY text or CSV file, with COPY''s options (#2110), into a columnar table using background workers: a single columnar table (any row order), or a RANGE-partitioned columnar table sorted by the partition key with one distinct partition set per worker (#300). With dedup, a file already loaded into this table is refused rather than loaded twice (#403)';
 
 /*
  * Per-column statistics without reading the whole table (#414).
