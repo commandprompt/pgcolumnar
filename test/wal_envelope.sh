@@ -12,10 +12,12 @@
 # a server, because what matters is the shape of the code that emits WAL:
 #
 #  1. The only WAL this extension emits is core's own: log_newpage and
-#     log_newpage_buffer, plus exactly one direct XLogInsert that writes core's
-#     existing XLOG_SMGR_TRUNCATE record. No custom rmgr, no new record types.
+#     log_newpage_buffer, plus exactly two direct XLogInserts, each writing core's
+#     existing XLOG_SMGR_TRUNCATE record: PgColumnarTruncateMainFork for the main
+#     fork, and PgColumnarTruncateVMFork for the visibility-map fork (#2313).
+#     No custom rmgr, no new record types.
 #
-#  2. That one direct site keeps RelationTruncate's crash-safety envelope, in
+#  2. Each direct site keeps RelationTruncate's crash-safety envelope, in
 #     order: checkpoint delay set, critical section entered, record inserted,
 #     WAL flushed, physical truncate, delay cleared, critical section left. Each
 #     step is load-bearing. Flushing after the truncate, or truncating outside
@@ -70,14 +72,14 @@ check "no custom resource manager is registered" \
 check "no rmgr id other than the smgr truncate is used" \
 	"$(scanned "$(grep -rhoE 'XLogInsert\([[:space:]]*RM_[A-Z_]+' "$SRC" | sort -u | grep -cv 'RM_SMGR_ID')")" "0"
 
-check "exactly one direct XLogInsert in the tree" \
-	"$(grep -rc 'XLogInsert(' "$SRC"/*.c | awk -F: '{n += $2} END {print n}')" "1"
+check "exactly two direct XLogInserts in the tree, one per truncate site" \
+	"$(grep -rc 'XLogInsert(' "$SRC"/*.c | awk -F: '{n += $2} END {print n}')" "2"
 
 check "every other WAL emitter is a core full-page-image helper" \
 	"$(scanned "$(grep -rhoE '\b(log_newpage|log_newpage_buffer|XLogInsert|GenericXLogFinish|XLogRegisterBuffer)\b' "$SRC"/*.c \
 		| sort -u | grep -cvE '^(log_newpage|log_newpage_buffer|XLogInsert)$')")" "0"
 
-# ---- 2. the envelope around the one direct record ---------------------------
+# ---- 2. the envelope around each direct record -------------------------------
 
 FN="$SRC/columnar_storage.c"
 # line range of PgColumnarTruncateMainFork: its header to the next top-level function
@@ -143,5 +145,57 @@ check "no fork mask other than the heap fork is used here" \
 	"$([ -n "$start" ] \
 		&& awk -v s="$start" -v e="$end" 'NR >= s && NR <= e && /SMGR_TRUNCATE_(VM|FSM|ALL)/ {n++} END {print n+0}' "$FN" \
 		|| echo "PgColumnarTruncateMainFork not found")" "0"
+
+# ---- 3. the same envelope around the visibility-map truncate (#2313) ---------
+#
+# Lazy VACUUM truncates a visibility-map fork past its bound. The record must be
+# WAL-logged and flushed first for the reason above, and also because a standby
+# that kept the pages would keep bits that a writer's clear, a no-op on the
+# primary past its end, never reaches. Named checks again, so the twin can be
+# graded by name.
+
+VFN="$SRC/columnar_visibilitymap.c"
+vstart="$(grep -n '^PgColumnarTruncateVMFork(' "$VFN" | cut -d: -f1)"
+vend="$(awk -v s="$vstart" 'NR > s && /^[A-Za-z_][A-Za-z0-9_]*\(/ {print NR; exit}' "$VFN")"
+[ -z "$vend" ] && vend="$(wc -l < "$VFN")"
+
+check "PgColumnarTruncateVMFork was found" "$([ -n "$vstart" ] && echo yes || echo no)" "yes"
+
+vat() {
+	awk -v s="$vstart" -v e="$vend" -v pat="$1" \
+		'NR >= s && NR <= e && index($0, pat) { print NR; exit }' "$VFN"
+}
+
+v_delay_set="$(vat 'delayChkptFlags |= DELAY_CHKPT_COMPLETE')"
+v_crit_in="$(vat 'START_CRIT_SECTION()')"
+v_insert="$(vat 'XLogInsert(RM_SMGR_ID')"
+v_flush="$(vat 'XLogFlush(')"
+v_trunc="$(vat 'COLUMNAR_SMGRTRUNCATE(')"
+v_delay_clear="$(vat 'delayChkptFlags &= ~DELAY_CHKPT_COMPLETE')"
+v_crit_out="$(vat 'END_CRIT_SECTION()')"
+
+check "VM fork envelope step present: delay_set" "$(present "$v_delay_set")" "yes"
+check "VM fork envelope step present: crit_in" "$(present "$v_crit_in")" "yes"
+check "VM fork envelope step present: insert" "$(present "$v_insert")" "yes"
+check "VM fork envelope step present: flush" "$(present "$v_flush")" "yes"
+check "VM fork envelope step present: trunc" "$(present "$v_trunc")" "yes"
+check "VM fork envelope step present: delay_clear" "$(present "$v_delay_clear")" "yes"
+check "VM fork envelope step present: crit_out" "$(present "$v_crit_out")" "yes"
+
+ordered "VM fork: checkpoint delay is set before the critical section" "$v_delay_set" "$v_crit_in"
+ordered "VM fork: the record is written inside the critical section" "$v_crit_in" "$v_insert"
+ordered "VM fork: the WAL record precedes the flush" "$v_insert" "$v_flush"
+ordered "VM fork: the WAL is flushed before the physical truncate" "$v_flush" "$v_trunc"
+ordered "VM fork: the delay is cleared after the truncate" "$v_trunc" "$v_delay_clear"
+ordered "VM fork: the critical section ends last" "$v_delay_clear" "$v_crit_out"
+
+# The record must truncate the visibility-map fork alone: replaying a HEAP flag
+# would cut the columnar data, which is not indexed by these blocks.
+check "the VM truncate record covers the visibility-map fork only" \
+	"$(awk -v s="$vstart" -v e="$vend" 'NR >= s && NR <= e && /SMGR_TRUNCATE_VM/ {n++} END {print n+0}' "$VFN")" "1"
+check "no fork mask other than the VM fork is used in the VM truncate" \
+	"$([ -n "$vstart" ] \
+		&& awk -v s="$vstart" -v e="$vend" 'NR >= s && NR <= e && /SMGR_TRUNCATE_(HEAP|FSM|ALL)/ {n++} END {print n+0}' "$VFN" \
+		|| echo "PgColumnarTruncateVMFork not found")" "0"
 
 pgc_summary

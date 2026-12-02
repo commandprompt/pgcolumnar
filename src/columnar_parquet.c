@@ -3,12 +3,18 @@
  * pgcolumnar_parquet.c
  *		Parquet file export for pgColumnar (gap 27, piece 2).
  *
- *		pgcolumnar.export_parquet(rel regclass, path text) writes a columnar table
- *		to a Parquet file. The writer is self-contained -- it emits the Thrift
- *		compact-protocol metadata and PLAIN-encoded, UNCOMPRESSED data pages
- *		directly -- so there is no libparquet build or run-time dependency. Rows
- *		are read in physical order via the scalar reader; one row group is
- *		emitted per PARQUET_ROWGROUP_ROWS rows, with one DATA_PAGE per column.
+ *		pgcolumnar.export_parquet(rel regclass, path text, ...) writes a columnar
+ *		table to a Parquet file. The writer is self-contained -- it emits the
+ *		Thrift compact-protocol metadata and the data pages directly -- so there
+ *		is no libparquet build or run-time dependency. Rows are read in physical
+ *		order via the scalar reader; one row group is emitted per
+ *		PARQUET_ROWGROUP_ROWS rows, with one DATA_PAGE per column chunk, after a
+ *		DICTIONARY_PAGE when the chunk is dictionary-encoded.
+ *
+ *		Pages are compressed with the codec the caller names (#2116): none,
+ *		snappy (in-tree, so every build has it, and the default), or gzip, zstd
+ *		and lz4_raw where the build links the library. A chunk is
+ *		dictionary-encoded (RLE_DICTIONARY) when that is smaller than PLAIN.
  *
  *		First-slice type mapping (matches pgcolumnar.export_arrow): int2/int4 ->
  *		INT32 (int2 tagged INT_16), int8 -> INT64, float4 -> FLOAT, float8 ->
@@ -23,6 +29,7 @@
  */
 #include "columnar.h"
 #include "columnar_objstore.h"
+#include "columnar_parquet_codec.h"
 #include "columnar_parquet_format.h"
 #include "columnar_sink.h"
 #include "columnar_thrift.h"
@@ -37,6 +44,7 @@
 #include "access/relation.h"
 #include "access/table.h"
 #include "catalog/pg_type.h"
+#include "common/hashfn.h"
 #include "common/int.h"
 #include "lib/stringinfo.h"
 #include "catalog/pg_authid_d.h"
@@ -226,8 +234,10 @@ typedef struct TopColumn
 
 typedef struct PqColMeta
 {
+	int64		dictPageOffset; /* the dictionary page, or 0 when there is none */
 	int64		dataPageOffset;
-	int64		totalSize;		/* page header + body */
+	int64		totalSize;		/* page headers + bodies, as written */
+	int64		uncompressedSize;	/* page headers + bodies before compression */
 	int64		numValues;		/* rows */
 	PqStats		st;				/* this group's statistics, taken at flush */
 }			PqColMeta;
@@ -752,36 +762,69 @@ build_values(StringInfo out, PqLeaf *c)
 		appendBinaryStringInfo(out, c->values.data, c->values.len);
 }
 
-/* build a data page body for a leaf: [rep levels][def levels][values] */
+/*
+ * Build a data page body for a leaf: [rep levels][def levels][values], the
+ * values PLAIN, or the dictionary indices when d is not NULL.
+ */
+struct PqDict;
+static void build_dict_indices(StringInfo out, const struct PqDict *d);
+
 static void
-build_leaf_body(StringInfo body, PqLeaf *c)
+build_leaf_body(StringInfo body, PqLeaf *c, const struct PqDict *d)
 {
 	if (c->max_rep > 0)
 		build_rle_levels(body, (const uint8 *) c->reps.data, c->nEntries,
 						 pq_bits_for(c->max_rep));
 	build_rle_levels(body, (const uint8 *) c->defs.data, c->nEntries,
 					 pq_bits_for(c->max_def));
-	build_values(body, c);
+	if (d != NULL)
+		build_dict_indices(body, d);
+	else
+		build_values(body, c);
 }
 
-/* write a DATA_PAGE PageHeader (Thrift) for a page of body_size bytes */
+/*
+ * Write a DATA_PAGE PageHeader (Thrift) for a page whose body is usize bytes
+ * before compression and csize as written, its values in `encoding`.
+ */
 static void
-write_page_header(StringInfo out, int64 nrows, int32 body_size)
+write_page_header(StringInfo out, int64 nrows, int32 usize, int32 csize, int encoding)
 {
 	int16		last = 0;
 	int16		dlast = 0;
 
 	/* PageHeader */
-	PgColumnarThriftPutI32Field(out, &last, 1, 0);			/* type = DATA_PAGE */
-	PgColumnarThriftPutI32Field(out, &last, 2, body_size); /* uncompressed_page_size */
-	PgColumnarThriftPutI32Field(out, &last, 3, body_size); /* compressed_page_size */
+	PgColumnarThriftPutI32Field(out, &last, 1, PQ_PAGE_DATA);	/* type */
+	PgColumnarThriftPutI32Field(out, &last, 2, usize);	/* uncompressed_page_size */
+	PgColumnarThriftPutI32Field(out, &last, 3, csize);	/* compressed_page_size */
 	/* field 5: data_page_header (struct) */
 	PgColumnarThriftPutField(out, &last, 5, TC_STRUCT);
 	PgColumnarThriftPutI32Field(out, &dlast, 1, (int32) nrows); /* num_values */
-	PgColumnarThriftPutI32Field(out, &dlast, 2, PQ_ENC_PLAIN);	/* encoding */
+	PgColumnarThriftPutI32Field(out, &dlast, 2, encoding);		/* encoding */
 	PgColumnarThriftPutI32Field(out, &dlast, 3, PQ_ENC_RLE);	/* def level encoding */
 	PgColumnarThriftPutI32Field(out, &dlast, 4, PQ_ENC_RLE);	/* rep level encoding */
 	PgColumnarThriftPutStop(out);								/* end data_page_header */
+	PgColumnarThriftPutStop(out);								/* end PageHeader */
+}
+
+/*
+ * Write a DICTIONARY_PAGE PageHeader for ndict PLAIN values, usize bytes before
+ * compression and csize as written.
+ */
+static void
+write_dict_page_header(StringInfo out, int32 ndict, int32 usize, int32 csize)
+{
+	int16		last = 0;
+	int16		dlast = 0;
+
+	PgColumnarThriftPutI32Field(out, &last, 1, PQ_PAGE_DICTIONARY);	/* type */
+	PgColumnarThriftPutI32Field(out, &last, 2, usize);	/* uncompressed_page_size */
+	PgColumnarThriftPutI32Field(out, &last, 3, csize);	/* compressed_page_size */
+	/* field 7: dictionary_page_header (struct) */
+	PgColumnarThriftPutField(out, &last, 7, TC_STRUCT);
+	PgColumnarThriftPutI32Field(out, &dlast, 1, ndict);			/* num_values */
+	PgColumnarThriftPutI32Field(out, &dlast, 2, PQ_ENC_PLAIN);	/* encoding */
+	PgColumnarThriftPutStop(out);								/* end dictionary_page_header */
 	PgColumnarThriftPutStop(out);								/* end PageHeader */
 }
 
@@ -989,21 +1032,30 @@ write_statistics(StringInfo b, PqLeaf *c, PqColMeta *m)
 	PgColumnarThriftPutStop(b);									/* end Statistics */
 }
 
-/* one column chunk for a leaf (path_in_schema is the full leaf path) */
+/*
+ * One column chunk for a leaf (path_in_schema is the full leaf path). codec is
+ * the chunk's CompressionCodec, which every page of the chunk was written with.
+ */
 static void
-write_column_chunk(StringInfo b, PqLeaf *c, PqColMeta *m)
+write_column_chunk(StringInfo b, PqLeaf *c, PqColMeta *m, int codec)
 {
 	int16		last = 0;
 	int16		mlast = 0;
 	int			p;
+	bool		dict = (m->dictPageOffset > 0);
 
-	PgColumnarThriftPutI64Field(b, &last, 2, m->dataPageOffset);	/* file_offset */
+	/* file_offset: where the chunk starts, its dictionary page when it has one */
+	PgColumnarThriftPutI64Field(b, &last, 2, dict ? m->dictPageOffset : m->dataPageOffset);
 	PgColumnarThriftPutField(b, &last, 3, TC_STRUCT);				/* meta_data */
 	PgColumnarThriftPutI32Field(b, &mlast, 1, c->ptype);			/* type */
-	PgColumnarThriftPutField(b, &mlast, 2, TC_LIST);				/* encodings [PLAIN, RLE] */
-	PgColumnarThriftPutListHeader(b, 2, TC_I32);
+	/* encodings: PLAIN (the values, or the dictionary), RLE (the levels), and
+	 * RLE_DICTIONARY (the data page's indices) when dictionary-encoded */
+	PgColumnarThriftPutField(b, &mlast, 2, TC_LIST);
+	PgColumnarThriftPutListHeader(b, dict ? 3 : 2, TC_I32);
 	PgColumnarThriftPutZigzag32(b, PQ_ENC_PLAIN);
 	PgColumnarThriftPutZigzag32(b, PQ_ENC_RLE);
+	if (dict)
+		PgColumnarThriftPutZigzag32(b, PQ_ENC_RLE_DICTIONARY);
 	PgColumnarThriftPutField(b, &mlast, 3, TC_LIST);				/* path_in_schema */
 	PgColumnarThriftPutListHeader(b, c->pathlen, TC_BINARY);
 	for (p = 0; p < c->pathlen; p++)
@@ -1011,11 +1063,13 @@ write_column_chunk(StringInfo b, PqLeaf *c, PqColMeta *m)
 		PgColumnarThriftPutVarint(b, (uint64) strlen(c->path[p]));
 		appendBinaryStringInfo(b, c->path[p], strlen(c->path[p]));
 	}
-	PgColumnarThriftPutI32Field(b, &mlast, 4, 0);					/* codec = UNCOMPRESSED */
+	PgColumnarThriftPutI32Field(b, &mlast, 4, codec);				/* codec */
 	PgColumnarThriftPutI64Field(b, &mlast, 5, m->numValues);		/* num_values */
-	PgColumnarThriftPutI64Field(b, &mlast, 6, m->totalSize);		/* total_uncompressed_size */
+	PgColumnarThriftPutI64Field(b, &mlast, 6, m->uncompressedSize); /* total_uncompressed_size */
 	PgColumnarThriftPutI64Field(b, &mlast, 7, m->totalSize);		/* total_compressed_size */
 	PgColumnarThriftPutI64Field(b, &mlast, 9, m->dataPageOffset);	/* data_page_offset */
+	if (dict)
+		PgColumnarThriftPutI64Field(b, &mlast, 11, m->dictPageOffset);	/* dictionary_page_offset */
 	PgColumnarThriftPutField(b, &mlast, 12, TC_STRUCT);				/* statistics */
 	write_statistics(b, c, m);
 	PgColumnarThriftPutStop(b);										/* end ColumnMetaData */
@@ -1023,7 +1077,7 @@ write_column_chunk(StringInfo b, PqLeaf *c, PqColMeta *m)
 }
 
 static void
-write_row_group(StringInfo b, PqLeaf *leaves, int nleaves, PqRowGroup *rg)
+write_row_group(StringInfo b, PqLeaf *leaves, int nleaves, PqRowGroup *rg, int codec)
 {
 	int16		last = 0;
 	int			i;
@@ -1031,7 +1085,7 @@ write_row_group(StringInfo b, PqLeaf *leaves, int nleaves, PqRowGroup *rg)
 	PgColumnarThriftPutField(b, &last, 1, TC_LIST);					/* columns */
 	PgColumnarThriftPutListHeader(b, nleaves, TC_STRUCT);
 	for (i = 0; i < nleaves; i++)
-		write_column_chunk(b, &leaves[i], &rg->cols[i]);
+		write_column_chunk(b, &leaves[i], &rg->cols[i], codec);
 	PgColumnarThriftPutI64Field(b, &last, 2, rg->totalByteSize);
 	PgColumnarThriftPutI64Field(b, &last, 3, rg->numRows);
 	PgColumnarThriftPutStop(b);
@@ -1422,6 +1476,202 @@ pq_group_bytes(const PqLeaf *leaves, int nleaves)
 }
 
 /*
+ * A chunk's dictionary (#2116): its distinct values, PLAIN-encoded in the order
+ * they first appear, and for each non-null value its index among them.
+ */
+typedef struct PqDict
+{
+	StringInfoData plain;		/* the distinct values, PLAIN-encoded */
+	uint32	   *index;			/* per non-null value, its dictionary index */
+	int64		nvalues;		/* non-null values */
+	int32		ndict;			/* distinct values */
+	int			bitWidth;		/* bits per index in the data page */
+} PqDict;
+
+/* one distinct value: where its PLAIN form sits in PqDict.plain */
+typedef struct PqDictEntry
+{
+	int32		off;
+	int32		len;			/* the value's bytes, without a BYTE_ARRAY's length */
+	uint32		hash;
+} PqDictEntry;
+
+/* bits to hold the indices 0 .. n-1; at least 1, which every reader takes */
+static int
+pq_index_bits(uint32 n)
+{
+	int			b = 1;
+
+	while (b < 32 && ((n - 1) >> b) != 0)
+		b++;
+	return b;
+}
+
+/*
+ * Dictionary-encode a leaf's buffered values when that is smaller than PLAIN.
+ * Returns false, with nothing left allocated, for BOOLEAN (Parquet writes it
+ * bit-packed already), a chunk with no non-null value, a chunk whose
+ * dictionary would take more than half the PLAIN bytes, and one whose
+ * dictionary and indices together would take at least the PLAIN bytes: a
+ * column of unique values stays PLAIN. The decision is a function of the bytes only, so
+ * an export is deterministic.
+ */
+static bool
+pq_build_dict(PqLeaf *c, PqDict *d)
+{
+	int			width = pq_value_width(c);
+	const char *buf = c->values.data;
+	int64		len = c->values.len;
+	int64		nvalues = c->nEntries - c->st.nulls;
+	int64		pos = 0;
+	int64		k = 0;
+	int32		cap = 1024;
+	int32	   *slots;
+	PqDictEntry *ents;
+	int32		entcap = 256;
+	int64		est;
+
+	if (c->kind == P_BOOL || len == 0 || nvalues <= 0)
+		return false;
+
+	initStringInfo(&d->plain);
+	d->index = MemoryContextAllocHuge(CurrentMemoryContext, sizeof(uint32) * nvalues);
+	d->ndict = 0;
+	d->nvalues = nvalues;
+	slots = palloc(sizeof(int32) * cap);
+	memset(slots, -1, sizeof(int32) * cap);
+	ents = palloc(sizeof(PqDictEntry) * entcap);
+
+	while (pos < len)
+	{
+		const char *vp;
+		int32		vlen;
+		int32		plainLen;
+		uint32		h;
+		int32		slot;
+		int32		id = -1;
+
+		if (width > 0)
+		{
+			vp = buf + pos;
+			vlen = width;
+			plainLen = width;
+		}
+		else
+		{
+			memcpy(&vlen, buf + pos, 4);
+			vp = buf + pos + 4;
+			plainLen = 4 + vlen;
+		}
+		h = hash_bytes((const unsigned char *) vp, vlen);
+		for (slot = h & (cap - 1); slots[slot] >= 0; slot = (slot + 1) & (cap - 1))
+		{
+			PqDictEntry *e = &ents[slots[slot]];
+
+			if (e->hash == h && e->len == vlen &&
+				memcmp(d->plain.data + e->off + (width > 0 ? 0 : 4), vp, vlen) == 0)
+			{
+				id = slots[slot];
+				break;
+			}
+		}
+		if (id < 0)
+		{
+			/*
+			 * A dictionary past half the PLAIN bytes is given up: it cannot
+			 * win by much, and a column of unique values then stops after
+			 * copying half its bytes, not all of them.
+			 */
+			if ((int64) d->plain.len + plainLen > len / 2)
+			{
+				pfree(slots);
+				pfree(ents);
+				pfree(d->plain.data);
+				pfree(d->index);
+				return false;
+			}
+			if (d->ndict == entcap)
+			{
+				entcap *= 2;
+				ents = repalloc(ents, sizeof(PqDictEntry) * entcap);
+			}
+			id = d->ndict++;
+			ents[id].off = d->plain.len;
+			ents[id].len = vlen;
+			ents[id].hash = h;
+			appendBinaryStringInfo(&d->plain, buf + pos, plainLen);
+			slots[slot] = id;
+			/* keep the table at most half full */
+			if (d->ndict * 2 > cap)
+			{
+				int32		i;
+
+				cap *= 2;
+				slots = repalloc(slots, sizeof(int32) * cap);
+				memset(slots, -1, sizeof(int32) * cap);
+				for (i = 0; i < d->ndict; i++)
+				{
+					int32		s2 = ents[i].hash & (cap - 1);
+
+					while (slots[s2] >= 0)
+						s2 = (s2 + 1) & (cap - 1);
+					slots[s2] = i;
+				}
+			}
+		}
+		d->index[k++] = (uint32) id;
+		pos += plainLen;
+	}
+	pfree(slots);
+	pfree(ents);
+	Assert(k == nvalues);
+
+	d->bitWidth = pq_index_bits((uint32) d->ndict);
+	/* the dictionary, the bit-width byte, a run header, and the packed indices */
+	est = (int64) d->plain.len + 1 + 10 + (nvalues * d->bitWidth + 7) / 8;
+	if (est >= len)
+	{
+		pfree(d->plain.data);
+		pfree(d->index);
+		return false;
+	}
+	return true;
+}
+
+/*
+ * The RLE_DICTIONARY values of a data page: one byte of bit width, then the
+ * indices as one bit-packed run of the RLE/bit-packed hybrid, with no length
+ * prefix (the values run to the end of the page).
+ */
+static void
+build_dict_indices(StringInfo out, const PqDict *d)
+{
+	int64		ngroups = (d->nvalues + 7) / 8;
+	int64		nbytes = ngroups * d->bitWidth;
+	uint8	   *packed = MemoryContextAllocHuge(CurrentMemoryContext, Max(nbytes, 1));
+	int64		i;
+
+	memset(packed, 0, Max(nbytes, 1));
+	appendStringInfoChar(out, (char) d->bitWidth);
+	PgColumnarThriftPutVarint(out, (uint64) ((ngroups << 1) | 1));
+	for (i = 0; i < d->nvalues; i++)
+	{
+		uint32		v = d->index[i];
+		int			b;
+
+		for (b = 0; b < d->bitWidth; b++)
+			if (v & (1u << b))
+			{
+				int64		abs = i * d->bitWidth + b;
+
+				packed[abs >> 3] |= (1 << (abs & 7));
+			}
+	}
+	appendBinaryStringInfo(out, (char *) packed, nbytes);
+	pfree(packed);
+}
+
+/*
  * pq_flush_row_group
  *		Write the buffered rows as one row group: a data page per leaf, then
  *		record the group for the footer and reset the leaves.
@@ -1429,7 +1679,7 @@ pq_group_bytes(const PqLeaf *leaves, int nleaves)
 static void
 pq_flush_row_group(PqSink *snk, PqLeaf *leaves, int nleaves, int64 groupRows,
 				   int64 *offset, PqRowGroup **rgs, int *nrgs, int *rgCap,
-				   MemoryContext rgCtx)
+				   MemoryContext rgCtx, const PgColumnarParquetWriteOptions *opts)
 {
 	PqRowGroup *rg;
 	int			i;
@@ -1448,31 +1698,71 @@ pq_flush_row_group(PqSink *snk, PqLeaf *leaves, int nleaves, int64 groupRows,
 	for (i = 0; i < nleaves; i++)
 	{
 		StringInfoData body;
+		StringInfoData cbody;
 		StringInfoData ph;
-		int64		pageStart = *offset;
+		StringInfo	out;
+		PqDict		dict;
+		bool		useDict = opts->dictionary && pq_build_dict(&leaves[i], &dict);
+		PqColMeta  *m = &rg->cols[i];
+
+		m->dictPageOffset = 0;
+		m->totalSize = 0;
+		m->uncompressedSize = 0;
+		initStringInfo(&ph);
+		initStringInfo(&cbody);
+
+		/*
+		 * The dictionary page comes first in the chunk and is compressed with
+		 * the chunk's codec, as every page of the chunk is.
+		 */
+		if (useDict)
+		{
+			PgColumnarParquetCompress(opts->codec, opts->level, dict.plain.data,
+									  dict.plain.len, &cbody);
+			write_dict_page_header(&ph, dict.ndict, dict.plain.len, cbody.len);
+			m->dictPageOffset = *offset;
+			PgColumnarSinkWrite(snk, ph.data, ph.len);
+			PgColumnarSinkWrite(snk, cbody.data, cbody.len);
+			*offset += ph.len + cbody.len;
+			m->totalSize += ph.len + cbody.len;
+			m->uncompressedSize += ph.len + dict.plain.len;
+			pfree(dict.plain.data);
+			resetStringInfo(&ph);
+			resetStringInfo(&cbody);
+		}
 
 		initStringInfo(&body);
-		build_leaf_body(&body, &leaves[i]);
+		build_leaf_body(&body, &leaves[i], useDict ? &dict : NULL);
+		if (useDict)
+			pfree(dict.index);
+		/* an uncompressed page is written from the body itself, not a copy */
+		out = &body;
+		if (opts->codec != PQC_UNCOMPRESSED)
+		{
+			PgColumnarParquetCompress(opts->codec, opts->level, body.data, body.len, &cbody);
+			out = &cbody;
+		}
+		write_page_header(&ph, leaves[i].nEntries, (int32) body.len, (int32) out->len,
+						  useDict ? PQ_ENC_RLE_DICTIONARY : PQ_ENC_PLAIN);
 
-		initStringInfo(&ph);
-		write_page_header(&ph, leaves[i].nEntries, (int32) body.len);
-
+		m->dataPageOffset = *offset;
 		PgColumnarSinkWrite(snk, ph.data, ph.len);
-		PgColumnarSinkWrite(snk, body.data, body.len);
-		*offset += ph.len + body.len;
-
-		rg->cols[i].dataPageOffset = pageStart;
-		rg->cols[i].totalSize = ph.len + body.len;
-		rg->cols[i].numValues = leaves[i].nEntries;
+		PgColumnarSinkWrite(snk, out->data, out->len);
+		*offset += ph.len + out->len;
+		m->totalSize += ph.len + out->len;
+		m->uncompressedSize += ph.len + body.len;
+		m->numValues = leaves[i].nEntries;
 		/*
 		 * Take the statistics before pqleaf_reset() below clears them. The
 		 * footer is written after every row group has been flushed, so by
 		 * then the leaf holds only the last group's accumulator.
 		 */
 		rg->cols[i].st = leaves[i].st;
-		rg->totalByteSize += ph.len + body.len;
+		/* parquet.thrift: the uncompressed size of the group's column data */
+		rg->totalByteSize += m->uncompressedSize;
 
 		pfree(body.data);
+		pfree(cbody.data);
 		pfree(ph.data);
 		pqleaf_reset(&leaves[i]);
 	}
@@ -1489,16 +1779,18 @@ pq_flush_row_group(PqSink *snk, PqLeaf *leaves, int nleaves, int64 groupRows,
  */
 int64
 PgColumnarWriteParquetFile(Relation rel, Snapshot snapshot, const char *filepath,
-						   const uint64 *restrictGroups, int nRestrictGroups)
+						   const uint64 *restrictGroups, int nRestrictGroups,
+						   const PgColumnarParquetWriteOptions *opts)
 {
 	return PgColumnarWriteParquetFileWith(rel, snapshot, filepath, restrictGroups,
-										  nRestrictGroups, NULL);
+										  nRestrictGroups, NULL, opts);
 }
 
 int64
 PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *filepath,
 							   const uint64 *restrictGroups, int nRestrictGroups,
-							   const PgColumnarObjStoreConfig *cfg)
+							   const PgColumnarObjStoreConfig *cfg,
+							   const PgColumnarParquetWriteOptions *opts)
 {
 	TupleDesc	tupdesc;
 	int			ntop;
@@ -1522,6 +1814,13 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 	int		   *live;
 	Datum	   *liveValues;
 	bool	   *liveNulls;
+	PgColumnarParquetWriteOptions defaults;
+
+	if (opts == NULL)
+	{
+		PgColumnarParquetWriteOptionsInit(&defaults);
+		opts = &defaults;
+	}
 
 	tupdesc = RelationGetDescr(rel);
 
@@ -1604,7 +1903,7 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 				(int64) pgcolumnar_export_group_bytes)
 			{
 				pq_flush_row_group(snk, leaves, nleaves, groupRows, &offset,
-								   &rgs, &nrgs, &rgCap, rgCtx);
+								   &rgs, &nrgs, &rgCap, rgCtx, opts);
 				groupRows = 0;
 			}
 			for (i = 0; i < ntop; i++)
@@ -1617,7 +1916,7 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 		if ((groupRows == PARQUET_ROWGROUP_ROWS) || (!got && groupRows > 0))
 		{
 			pq_flush_row_group(snk, leaves, nleaves, groupRows, &offset,
-							   &rgs, &nrgs, &rgCap, rgCtx);
+							   &rgs, &nrgs, &rgCap, rgCtx, opts);
 			groupRows = 0;
 		}
 
@@ -1649,7 +1948,7 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 		PgColumnarThriftPutField(&fmd, &last, 4, TC_LIST);
 		PgColumnarThriftPutListHeader(&fmd, nrgs, TC_STRUCT);
 		for (i = 0; i < nrgs; i++)
-			write_row_group(&fmd, leaves, nleaves, &rgs[i]);
+			write_row_group(&fmd, leaves, nleaves, &rgs[i], opts->codec);
 		PgColumnarThriftPutStringField(&fmd, &last, 6, "pgColumnar", 10);	/* created_by */
 
 		/*
@@ -1700,15 +1999,134 @@ PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot, const char *file
 }
 
 /*
+ * PgColumnarParquetWriteOptionsInit
+ *		The writer's defaults (#2116): snappy, compiled into every build so
+ *		that every build's reader reads the default file, at its only level,
+ *		with dictionary encoding where it is smaller.
+ */
+void
+PgColumnarParquetWriteOptionsInit(PgColumnarParquetWriteOptions *opts)
+{
+	opts->codec = PQC_SNAPPY;
+	opts->level = 0;
+	opts->dictionary = true;
+}
+
+/* the SQL names of the codecs the writer takes, with their CompressionCodec */
+static const struct
+{
+	const char *name;
+	int			codec;
+	int			minLevel;		/* 0 when the codec takes no level */
+	int			maxLevel;
+}			pq_codec_names[] =
+{
+	{"none", PQC_UNCOMPRESSED, 0, 0},
+	{"snappy", PQC_SNAPPY, 0, 0},
+	{"gzip", PQC_GZIP, 1, 9},
+	{"zstd", PQC_ZSTD, 1, 22},	/* ZSTD_maxCLevel() of every libzstd since 1.0 */
+	{"lz4_raw", PQC_LZ4_RAW, 0, 0},
+};
+
+void
+PgColumnarParquetParseWriteOptions(const char *codec, bool levelIsNull, int32 level,
+								   bool dictionary, PgColumnarParquetWriteOptions *opts)
+{
+	int			i;
+
+	for (i = 0; i < (int) lengthof(pq_codec_names); i++)
+		if (pg_strcasecmp(codec, pq_codec_names[i].name) == 0)
+			break;
+	if (i == (int) lengthof(pq_codec_names))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: unrecognized Parquet compression \"%s\"", codec),
+				 errhint("Valid values are none, snappy, gzip, zstd and lz4_raw.")));
+	if (!PgColumnarParquetCodecBuilt(pq_codec_names[i].codec))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("columnar: this build of pgcolumnar cannot write Parquet compression \"%s\"",
+						pq_codec_names[i].name),
+				 errhint("Rebuild pgcolumnar with the codec's development library installed, or use compression => 'snappy'.")));
+	if (!levelIsNull)
+	{
+		if (pq_codec_names[i].minLevel == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("columnar: Parquet compression \"%s\" takes no compression_level",
+							pq_codec_names[i].name),
+					 errhint("Only gzip and zstd take a compression_level.")));
+		if (level < pq_codec_names[i].minLevel || level > pq_codec_names[i].maxLevel)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("columnar: compression_level %d is out of range for Parquet compression \"%s\"",
+							level, pq_codec_names[i].name),
+					 errdetail("Valid levels are %d to %d.",
+							   pq_codec_names[i].minLevel, pq_codec_names[i].maxLevel)));
+	}
+	opts->codec = pq_codec_names[i].codec;
+	opts->level = levelIsNull ? 0 : level;
+	opts->dictionary = dictionary;
+}
+
+/*
+ * pq_options_from_args
+ *		The write options from a call's (compression, compression_level,
+ *		dictionary) arguments at argument `first` onward. A call through an SQL
+ *		definition older than #2116 has none of them, and gets the defaults.
+ */
+static void
+pq_options_from_args(FunctionCallInfo fcinfo, int first,
+					 PgColumnarParquetWriteOptions *opts)
+{
+	char	   *codec;
+
+	PgColumnarParquetWriteOptionsInit(opts);
+	if (PG_NARGS() < first + 3)
+		return;
+	if (PG_ARGISNULL(first))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("compression must not be null")));
+	if (PG_ARGISNULL(first + 2))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("dictionary must not be null")));
+	codec = text_to_cstring(PG_GETARG_TEXT_PP(first));
+	PgColumnarParquetParseWriteOptions(codec, PG_ARGISNULL(first + 1),
+									   PG_ARGISNULL(first + 1) ? 0 : PG_GETARG_INT32(first + 1),
+									   PG_GETARG_BOOL(first + 2), opts);
+	pfree(codec);
+}
+
+/*
+ * PgColumnarParquetOptionsFromArgs
+ *		pq_options_from_args for the parallel exporter.
+ */
+void
+PgColumnarParquetOptionsFromArgs(FunctionCallInfo fcinfo, int first,
+								 PgColumnarParquetWriteOptions *opts)
+{
+	pq_options_from_args(fcinfo, first, opts);
+}
+
+/*
  * pgcolumnar_export_parquet
- *		SQL: pgcolumnar.export_parquet(rel regclass, path text) -> bigint.
+ *		SQL: pgcolumnar.export_parquet(rel regclass, path text,
+ *			server name DEFAULT '', compression text DEFAULT 'snappy',
+ *			compression_level integer DEFAULT NULL, dictionary boolean DEFAULT true)
+ *			-> bigint.
  *		Thin wrapper over PgColumnarWriteParquetFile for the whole table.
  *
- *		SQL: pgcolumnar.export_parquet(rel regclass, path text, server name)
- *		writes a remote path with that Parquet server's endpoint and
+ *		A server writes a remote path with that Parquet server's endpoint and
  *		region and the caller's user mapping, the configuration a foreign table
- *		of that server reads with (#1795). The two-argument form writes with the
- *		server process environment.
+ *		of that server reads with (#1795). With no server ('', the default) it
+ *		writes with the server process environment. The default is an empty
+ *		name and not NULL so that an explicit NULL server is still refused, and
+ *		so that a positional third argument still names a server: a text
+ *		parameter there would take an unknown literal first (#2116).
+ *		The definitions before #2116, (rel, path) and (rel, path, server), reach
+ *		this function too, and write with the default options.
  */
 Datum
 pgcolumnar_export_parquet(PG_FUNCTION_ARGS)
@@ -1720,6 +2138,7 @@ pgcolumnar_export_parquet(PG_FUNCTION_ARGS)
 	int64		total;
 	PgColumnarObjStoreConfig cfg;
 	PgColumnarObjStoreConfig *cfgp = NULL;
+	PgColumnarParquetWriteOptions opts;
 
 	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
 		ereport(ERROR,
@@ -1734,22 +2153,25 @@ pgcolumnar_export_parquet(PG_FUNCTION_ARGS)
 	path = text_to_cstring(PG_GETARG_TEXT_PP(1));
 	PgColumnarRefuseS3AliasWrite("export_parquet", path);
 
+	/* the codec and the level, refused before anything is opened (#2116) */
+	pq_options_from_args(fcinfo, 3, &opts);
+
 	/*
 	 * The server is resolved before the file is opened, so a missing server,
 	 * a missing USAGE grant or half a credential stops the call with nothing
 	 * written.
 	 */
-	if (PG_NARGS() > 2)
+	if (PG_NARGS() > 2 && PG_ARGISNULL(2))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("server must not be null")));
+	if (PG_NARGS() > 2 && NameStr(*PG_GETARG_NAME(2))[0] != '\0')
 	{
 		ForeignServer *server;
 		ForeignDataWrapper *fdw;
 		Oid			handler;
 		AclResult	ac;
 
-		if (PG_ARGISNULL(2))
-			ereport(ERROR,
-					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-					 errmsg("server must not be null")));
 		server = GetForeignServerByName(NameStr(*PG_GETARG_NAME(2)), false);
 		fdw = GetForeignDataWrapper(server->fdwid);
 
@@ -1805,7 +2227,7 @@ pgcolumnar_export_parquet(PG_FUNCTION_ARGS)
 	}
 
 	snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : GetTransactionSnapshot();
-	total = PgColumnarWriteParquetFileWith(rel, snapshot, path, NULL, 0, cfgp);
+	total = PgColumnarWriteParquetFileWith(rel, snapshot, path, NULL, 0, cfgp, &opts);
 
 	table_close(rel, AccessShareLock);
 	PG_RETURN_INT64(total);

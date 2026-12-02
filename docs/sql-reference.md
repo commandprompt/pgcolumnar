@@ -752,7 +752,7 @@ value. A `timestamp` after 294247-01-10 04:00:54.775807 also raises 22008
 those of an unconstrained `numeric`, which is written as text. See
 [Import and export type coverage](limitations.md#import-and-export-type-coverage).
 
-### pgcolumnar.export_parquet(rel regclass, path text) returns bigint
+### pgcolumnar.export_parquet(rel regclass, path text, server name DEFAULT '', compression text DEFAULT 'snappy', compression_level integer DEFAULT NULL, dictionary boolean DEFAULT true) returns bigint
 
 Writes the live rows of `rel` to a Parquet file at `path`. Returns the number of
 rows written. `path` can be a local file or an `s3://`, `gs://`, `http://` or
@@ -770,14 +770,41 @@ column raise SQLSTATE 22008. `NaN` in a `numeric(p,s)` column that is written
 as DECIMAL raises SQLSTATE 0A000. The error names the table column and the
 value. A `timestamp` after 294247-01-10 04:00:54.775807 also raises 22008
 (#2160). Float `NaN` and `±Infinity` are written and read back exactly. So are
-those of an unconstrained `numeric`, which is written as text and reads back as
-text. See
+those of an unconstrained `numeric`, which is written as text and reads back
+into `numeric` (#2114). See
 [Parquet types](limitations.md#import-and-export-type-coverage).
 
-### pgcolumnar.export_parquet(rel regclass, path text, server name) returns bigint
+#### Compression and dictionary encoding
 
-Writes the file as the two-argument form does, but a remote `path` is written
-with the settings of `server`. These are the settings that a foreign table of
+`compression` names the codec of every column chunk (#2116):
+
+| `compression` | Codec in the file | `compression_level` |
+|---|---|---|
+| `snappy` (the default) | SNAPPY | none |
+| `zstd` | ZSTD | 1 to 22, default 3 |
+| `gzip` | GZIP | 1 to 9, default 6 |
+| `lz4_raw` | LZ4_RAW | none |
+| `none` | UNCOMPRESSED | none |
+
+The name is read in any case. Snappy is part of every build. ZSTD, GZIP and
+LZ4_RAW need libzstd, zlib and liblz4 when the extension is built, the same
+libraries the reader needs for them. A codec that the build lacks is refused
+with `0A000`. These are refused with `22023` before anything is written:
+an unknown codec, a level out of range, and a level for a codec without levels. A null `compression` or `dictionary` is refused with `22004`.
+
+With `dictionary` true, the default, a column chunk is dictionary-encoded when
+its dictionary and indices are smaller than its PLAIN values. It then gets a
+dictionary page and RLE_DICTIONARY data. A column of few distinct values gets
+one, and a column of unique values stays PLAIN. `false` writes every chunk
+PLAIN. `boolean` columns are always PLAIN.
+
+Before #2116 every chunk was uncompressed and PLAIN. Pass
+`compression => 'none', dictionary => false` for that layout.
+
+#### Writing through a server
+
+With `server`, a remote `path` is written with the settings of `server`. The
+default `''` names no server. These are the settings that a foreign table of
 `server` reads with, so a foreign table on `path` can read the file back.
 
 - The endpoint and region come from the server's `endpoint` and `region`
@@ -791,7 +818,8 @@ with the settings of `server`. These are the settings that a foreign table of
 
 The function refuses these before it writes anything:
 
-- a null `server` (`22004`);
+- a null `server` (`22004`). The default is `''` and not null for this reason,
+  and so that a third argument given by position still names a server;
 - a `server` that does not exist (`42704`);
 - a `server` whose wrapper does not have pgcolumnar's Parquet handler,
   `pgcolumnar.parquet_fdw_handler` (`42809`). A wrapper made with that
@@ -1148,9 +1176,10 @@ A partitioned table is refused with `42809`, because it has no storage of its
 own. Import into each partition instead.
 
 The example below uses the `events` table of the
-[user guide](user-guide.md#create-a-columnar-table). A round trip needs every
-column type to be one that `import_parquet` reads back. A `numeric` column needs
-a declared precision, as `numeric(12,2)` there does; see
+[user guide](user-guide.md#create-a-columnar-table). Every column type that
+`export_parquet` writes reads back into the same type (#2114). The exporter
+writes some types as strings: an unconstrained `numeric`, a `numeric(p,s)` with
+`p` above 38, `json` and `jsonb`. They read back too; see
 [Import and export type coverage](limitations.md#import-and-export-type-coverage).
 
 ```sql
@@ -1163,13 +1192,41 @@ SELECT pgcolumnar.import_parquet('events_copy', '/tmp/events.parquet');
 SELECT pgcolumnar.import_parquet('events_copy', '/data/events/');
 ```
 
-### pgcolumnar.parallel_copy(target regclass, filename text, workers int DEFAULT NULL, dedup boolean DEFAULT false) returns bigint
+### pgcolumnar.parallel_copy(target regclass, filename text, workers int DEFAULT NULL, dedup boolean DEFAULT false, format text DEFAULT NULL, header "any" DEFAULT NULL, delimiter text DEFAULT NULL, quote text DEFAULT NULL, escape text DEFAULT NULL, null_string text DEFAULT NULL, force_not_null text[] DEFAULT NULL, force_null text[] DEFAULT NULL, encoding text DEFAULT NULL) returns bigint
 
-Loads a text file into a columnar table with several background workers at once,
-as one atomic operation. Returns the number of rows loaded. The caller needs
-membership in the `pg_read_server_files` role, which superusers hold, and INSERT
-on the target. The file uses COPY text format. Each worker runs core `COPY` over
-a byte range of the file, so parse and write behavior match `COPY FROM` exactly.
+Loads a text or CSV file into a columnar table with several background workers
+at once, as one atomic operation. Returns the number of rows loaded. The caller
+needs membership in the `pg_read_server_files` role, which superusers hold, and
+INSERT on the target. Each worker runs core `COPY` over a byte range of the
+file, so parse and write behavior match `COPY FROM` exactly.
+
+The arguments after `dedup` are `COPY FROM`'s options, and take the same values
+(#2110). NULL, the default, means `COPY`'s own default.
+
+- `format` is `'text'` (the default) or `'csv'`. Binary format is refused with
+  `0A000`, because a binary file cannot be split at line boundaries.
+- `header` is `true`, `false` or `'match'`, as `COPY`'s HEADER, and on
+  PostgreSQL 19 also a number of lines to skip. Only the first worker's range
+  holds the header lines, and only that worker skips them.
+- `delimiter`, `quote`, `escape` and `null_string` are `COPY`'s DELIMITER,
+  QUOTE, ESCAPE and NULL. The parameter is `null_string` because `null` is a
+  reserved word.
+- `force_not_null` and `force_null` are arrays of column names, as `COPY`'s
+  FORCE_NOT_NULL and FORCE_NULL lists.
+- `encoding` is the file's encoding, as `COPY`'s ENCODING. Without it the
+  workers read the file in the calling session's `client_encoding`.
+
+The function checks the options with `COPY`'s own code before it starts any
+worker. An option `COPY` refuses is refused with `COPY`'s SQLSTATE and message.
+
+In CSV a quoted field can hold a line break, so the first line break after a
+split point can be inside a record. The function therefore reads the file once
+from its first byte to find the split points. It follows the quote and escape
+characters as `COPY` does, and cuts only at a line break outside quotes. A quote
+that never closes moves every later split point to the end of the file. The one
+range that holds it then raises `COPY`'s error (`22P04`), and the load rolls
+back. A file whose quote or escape character is a carriage return, a line
+feed or a non-ASCII byte is loaded by one worker.
 Every worker holds its range to the newline style (LF, CRLF or CR) of the file's
 first line, as `COPY FROM` does. A file that changes style is refused with
 `22P04` wherever the split falls. So is a `\.\r\n` end-of-data line in a file
@@ -1205,6 +1262,9 @@ The target may be one of two kinds:
   distinct set of partitions. The file must be sorted ascending by the partition
   key. The key column may sit anywhere in the row, and its type must be numeric
   or a date/time type. The function reports an error when the file is not sorted.
+  The split reads each row's key in text format. So the file must use text
+  format, with the default delimiter and NULL string and no header line. Other
+  options are refused with `0A000` (#2110).
 
 The load is atomic. Each worker prepares its transaction rather than committing,
 and a coordinator commits them together only if every worker succeeded. A bad
@@ -1233,7 +1293,9 @@ With `dedup`, the function records the SHA-256 of the file after a successful
 load, in `pgcolumnar.load_fingerprint`. A later load of a file with the same
 contents into the same table stores nothing, returns 0, and raises a `NOTICE`
 saying why. It does not fail. A file whose contents changed is a different load
-and is stored, even at the same path.
+and is stored, even at the same path. The fingerprint is of the file's bytes
+alone, whatever the format and options, so the same file loaded again with other
+options is refused too.
 
 `dedup` is off by default. Discarding rows a caller asked to store is not
 ordinary `INSERT` behavior, so it happens only when asked for, and only on this
@@ -1271,6 +1333,8 @@ SELECT pgcolumnar.parallel_copy('events', '/data/events.txt', 4, true);
 <!-- doc-run: fixture
 COPY (SELECT g, now() - g * interval '1 second', g / 8.0 FROM generate_series(1, 5000) g)
   TO '/data/events.txt';
+COPY (SELECT g, now() - g * interval '1 second', g / 8.0 FROM generate_series(1, 5000) g)
+  TO '/data/events.csv' WITH (FORMAT csv, HEADER true);
 CREATE TABLE events_by_day (id bigint, ts timestamptz, val double precision)
   PARTITION BY RANGE (ts);
 CREATE TABLE events_by_day_all PARTITION OF events_by_day
@@ -1284,14 +1348,20 @@ COPY (SELECT g, timestamptz '2026-01-01 00:00+00' + g * interval '1 second', g /
 CREATE TABLE events_load (id bigint, ts timestamptz, val double precision) USING pgcolumnar;
 SELECT pgcolumnar.parallel_copy('events_load', '/data/events.txt', 4);   -- returns row count
 
+-- a CSV file with a header line
+SELECT pgcolumnar.parallel_copy('events_load', '/data/events.csv', 4,
+                                format => 'csv', header => true);
+
 -- RANGE-partitioned target, file sorted ascending by the partition key
 SELECT pgcolumnar.parallel_copy('events_by_day', '/data/events_sorted.txt', 4);
 ```
 
-### pgcolumnar.parallel_export_parquet(target regclass, path text, workers int DEFAULT NULL) returns bigint
+### pgcolumnar.parallel_export_parquet(target regclass, path text, workers int DEFAULT NULL, compression text DEFAULT 'snappy', compression_level integer DEFAULT NULL, dictionary boolean DEFAULT true) returns bigint
 
 Writes a columnar table to a directory of Parquet files with several read-only
-background workers at once. Returns the number of rows written. The caller needs
+background workers at once. Returns the number of rows written. `compression`,
+`compression_level` and `dictionary` are those of `export_parquet`, and every
+part is written with them (#2116). The caller needs
 membership in the `pg_write_server_files` role, which superusers hold, and SELECT
 on the target. The output directory must be empty. It is created if it does not exist. Each worker writes
 its own `part-NNNN.parquet` file, and `pgcolumnar.read_parquet` reads the whole
@@ -1496,21 +1566,35 @@ attempts the read fails with error 57014,
 ### pgcolumnar.read_parquet(path text) returns setof record
 
 Returns the rows of a Parquet file. You must supply a column definition list. It
-gives the names of the output columns and their types. The reader connects the
-list to the leaf columns of the file by position. It uses the same rules for type
-compatibility as the import functions.
+gives the names of the output columns and their types. Each column binds the
+file column of the same name (#2109), so the list can name any subset of the
+file's columns, in any order. The reader decodes only the columns it binds. It
+uses the same rules for type compatibility as the import functions.
 
-The list must contain each leaf column in the file. A list with fewer columns is
-an error and not a projection. The read stops and gives a message. The message
-contains the number of leaf columns in the file and the number that the target
-expands to. Its DETAIL names the file, so a read of a directory, a prefix or a
-glob says which of its files does not match. Every other error about a file that
-does not match the list has the same DETAIL. The same rule applies to a foreign
-table's column definitions. Projection pushdown selects the declared columns
-that the reader decodes. This is a separate question from the number of columns
-that you must declare. Use
-`parquet_schema` to generate the full list: declare one column for each row it
-reports. A composite column covers all the leaves of its struct. It stands for
+A name is matched as PostgreSQL spells it, byte for byte. An unquoted name is
+folded to lower case, so a file column named `Region` needs `"Region"` in the
+list, or `match_by => 'name_ci'` (below). A name matches a top-level column of the file. It also matches a nested column
+by the dotted path `parquet_schema` lists for it. For example, `"s.name"` reads
+field `name` of struct `s` as a scalar. A struct
+field is never bound by its own name alone: `id` binds a top-level `id`, not
+`s.id`.
+
+- A name the file lacks raises SQLSTATE 42703, `column "x" is not in the
+  Parquet file`.
+- A name that matches two columns raises 42702. Two columns of one name do,
+  and so do two that differ only in case under `name_ci`. So does a top-level
+  column named `s.id` beside struct `s` with a field `id`.
+- Two list columns that bind the same file column, such as `region` and
+  `"REGION"` under `name_ci`, or a composite `s` and `"s.id"`, raise 42701.
+- A composite column binds a struct by name. Its fields bind the struct's leaf columns in order. Each field must have the
+  name of the leaf it binds, or the read raises 42804. Without that check a composite with two fields of one
+  type in the other order would read them swapped.
+
+Each error's DETAIL names the file, so a read of a directory, a prefix or a
+glob says which of its files does not match. A directory whose files add or
+reorder columns reads by name, as long as every file has the columns in the
+list. Use `parquet_schema` to see a file's columns and the type to declare for
+each. A composite column covers all the leaves of its struct. It stands for
 the deepest struct that holds all the leaves it binds. It is NULL only when that
 struct, or a struct around it, is NULL. For example, a composite `(b int, c int)`
 over `s struct<inner struct<b, c>>` stands for `inner`, so it is NULL when
@@ -1524,20 +1608,73 @@ server encoding (#1821). A cell with an invalid byte sequence or an embedded
 NUL byte stops the read with SQLSTATE `22021`, as COPY does. The message names
 the Parquet column and the first bad bytes. This applies to the foreign table,
 the import functions and `iceberg_scan` too, because they share the reader.
+The same check applies to a string read into `numeric`, `json` or `jsonb`.
+
+A string column, a BYTE_ARRAY that is not a DECIMAL, reads into `numeric`,
+`json` and `jsonb` (#2114). The type's input function parses each value, as a
+cast from `text` does. So `numeric` keeps `NaN`, `Infinity`, `-Infinity` and
+its scale, and `json` keeps its text exactly. A declared `numeric(p,s)` rounds
+the value as the cast does. A value that is not one of the type raises the
+type's own error, `invalid input syntax` (SQLSTATE `22P02`). A value too wide
+for a declared `numeric(p,s)` raises `numeric field overflow` (`22003`).
+This is how `export_parquet` writes an unconstrained `numeric`, a
+`numeric(p,s)` with `p` above 38, `json` and `jsonb`. Other writers' numbers
+held as strings, and JSON written as a string with the JSON annotation, read
+the same way. Other target types still refuse a string column with `42804`.
 
 ```sql
 SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet')
   AS t(id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz);
+
+-- two of the columns, in another order
+SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet')
+  AS t(kind text, amount numeric(12,2));
 
 -- read a whole directory
 SELECT count(*) FROM pgcolumnar.read_parquet('/data/events/')
   AS t(id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz);
 ```
 
+**Changed in #2109.** Before, the reader bound the list to the file's leaf
+columns by position. The list had to hold every leaf column in file order.
+A list whose names the file does not have now raises 42703 where it used to read
+by position. Add `match_by => 'position'` to keep the old binding. Take a list that named the file's columns in another order, with the same
+types. It used to return each value under the other name with no error. It now returns the right columns.
+Any other read that succeeded before returns the same rows, or raises one of
+the errors above. Those are a name the file lacks, a name two file columns
+share, and a composite field named unlike its struct field.
+
+### pgcolumnar.read_parquet(path text, match_by text) returns setof record
+
+Returns the rows of a Parquet file, binding the column definition list as
+`match_by` says:
+
+- `name`, the default of `read_parquet(path)`: each column binds the file column
+  of the same name, compared byte for byte.
+- `name_ci`: the same, with ASCII letters compared without case. A name that
+  then matches two columns raises 42702.
+- `position`: the binding before #2109. The list must hold every leaf column of
+  the file, in file order, and the names are not compared. A list with fewer
+  columns is an error whose message gives the file's leaf column count and the
+  count the list expands to.
+
+Any other value raises 22023. An untyped literal as the second argument, such as `'{1,2}'`, resolves to this
+form, not to the field-id form below. So it is refused as a `match_by` value. Write `ARRAY[1,2]` or `'{1,2}'::int[]` to read
+by field id.
+
+```sql
+SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet', match_by => 'name_ci')
+  AS t(kind text, amount numeric(12,2));
+
+-- any names, every column in file order
+SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet', match_by => 'position')
+  AS t(c1 bigint, c2 int, c3 numeric(12,2), c4 text, c5 timestamptz);
+```
+
 ### pgcolumnar.read_parquet(path text, field_ids integer[]) returns setof record
 
 Returns the rows of a Parquet file, binding output columns to file columns by
-Parquet field id rather than by position. Output column `i` is bound to the file
+Parquet field id rather than by name. Output column `i` is bound to the file
 column whose field id equals `field_ids[i]`. The reader decodes only those
 columns, in the order given, whatever their order in the file. The array length
 must equal the column definition list length. This is the projection form Apache
@@ -1545,10 +1682,10 @@ Iceberg uses (#388). A data file written before a column rename still carries th
 old name, and columns are selected by id.
 
 The file must carry field ids. A file written without them is an error that
-directs you to the positional form above. Each requested id must match exactly
+directs you to the by-name form above. Each requested id must match exactly
 one scalar column of a compatible type. A compatible type includes Iceberg's two
 exact widenings: an integer `INT32` column reads as `bigint`, and a `FLOAT`
-column as `double precision`. The positional form above does not widen. An
+column as `double precision`. The by-name form above does not widen. An
 absent id is an error. So is an id that matches more than one column, or an
 array or composite output column. An id that belongs to a struct, list or map is
 refused as nested, whatever the output column's type (#1788). None is a silent
@@ -1571,6 +1708,8 @@ to, without reading the data. Useful for writing the column definition list for
 `read_parquet` or a foreign table. For a directory or glob it describes the first
 file. The type it reports holds every value the column can store. So an unsigned
 `UINT_32` column reports `bigint`, and a `UINT_64` column reports `numeric(20,0)`.
+A `FLOAT16` (half-precision) column reports `real`, which holds each of its values
+exactly. It also reads into `double precision`, and into `bytea` as its raw bytes.
 
 A millisecond or microsecond timestamp column that holds instants
 (`isAdjustedToUTC=true`, or the older `TIMESTAMP_MILLIS` or `TIMESTAMP_MICROS`
@@ -1605,19 +1744,21 @@ that holds a list are examples. Each row is named by the leaf's path in the file
 joined with dots, for example `m.key_value.key`. Its type is an array type when
 the leaf repeats. So a map with string keys and bigint values reports
 `m.key_value.key` as `text[]` and `m.key_value.value` as `bigint[]`. A dotted name
-must be quoted in a column definition list, or you can use any other name: the
-reader matches columns by position.
+must be quoted in a column definition list, because the reader binds it by that
+name.
 Two rows can share a name, for example when the file also has a top-level column
-named `s.t.list.element`. Give one of them another name in your list.
+named `s.t.list.element`. That name raises 42702 by name; read such a file with
+`match_by => 'position'`.
 
 `data_type` is NULL for a leaf that no column type reads correctly. A leaf under
 two repeated levels, such as the elements of a list of lists, is one example.
 `read_parquet` cannot read a file that holds such a leaf. Declared as an array,
 the leaf fails with SQLSTATE 42804, because a one-dimensional array would lose
 the inner lists. Declared as a scalar, it fails as unexpectedly repeated.
-`read_parquet` binds every column by position, so you cannot leave it out
-either. `import_parquet` and the `pgcolumnar_parquet` foreign table refuse the
-file the same way, even for a query that does not use that column (#1917).
+`read_parquet` and the `pgcolumnar_parquet` foreign table bind by name, so leave
+the column out of the list to read the others (#2109). `import_parquet`, and a
+read with `match_by 'position'`, bind every column by position and refuse the
+file (#1917).
 
 `nullable` for a nested column says whether the column itself can be NULL. A
 NULL list element or struct field does not make it true. On a leaf row it is true
@@ -2212,9 +2353,12 @@ or a pattern, expanded the same way as a local path. For a remote server the
 endpoint and credentials come from the server and user-mapping options described
 in [Object storage](#object-storage).
 
-Table options: `path`, and `partition_columns` for a Hive-style layout. The
-latter names the columns whose values come from `col=value` directory components
-rather than from the files. You declare these columns. pgColumnar does not infer
+Table options: `path`, `match_by`, and `partition_columns` for a Hive-style
+layout. `match_by` is `name` (the default), `name_ci` or `position`, as for
+`read_parquet(path, match_by)`. By name, the table declares any subset of the
+file's columns, in any order (#2109). Any other value is refused with SQLSTATE
+HV024. `partition_columns` names the columns whose values come from `col=value`
+directory components rather than from the files. You declare these columns. pgColumnar does not infer
 them, because an incorrect value would change the rows that a query returns, with
 no message. A predicate on a partition column removes complete files before the
 reader opens them. The plan shows this as
@@ -2233,7 +2377,8 @@ CREATE FOREIGN TABLE events_p (id int, amount numeric(12,2), dt date, region tex
 SELECT sum(amount) FROM events_parquet WHERE ts >= '2026-01-01';
 
 -- EXPLAIN ANALYZE reports Row Groups, Row Groups Skipped, Row Groups Decoded,
--- Columns Read, Columns Total, and Files.
+-- Columns Read, Columns Total, and Files. It adds Row Groups Skipped by Bloom
+-- Filter when a bloom filter was read, and Pages Skipped when a page index was.
 EXPLAIN (ANALYZE, COSTS OFF) SELECT id FROM events_parquet WHERE ts >= '2026-01-01';
 ```
 
