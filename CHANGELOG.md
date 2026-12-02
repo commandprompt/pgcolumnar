@@ -726,6 +726,16 @@ true until the next version shipped.
 
 ### Fixed
 
+- An open cursor over a vectorized aggregate holds its table in use, as one
+  over a Seq Scan does (#2317). The aggregate nodes closed their table in their
+  Begin callback, so `CheckTableNotInUse` did not count the cursor: TRUNCATE,
+  `ALTER TABLE ... ALTER COLUMN ... TYPE`, CREATE INDEX and CLUSTER ran under
+  it in the same transaction, and the cursor then read the emptied or rewritten
+  table (count(*) gave 0 where the snapshot at DECLARE held 5000 rows). They
+  are now refused with SQLSTATE 55006, as on heap, for the ungrouped node (the
+  metadata fold, the scan fold, the join fold and the approx_count_distinct
+  sketch) and the grouped node. `test/cursor_table_in_use.sh` and
+  `test_cursor_table_in_use.py`.
 - A sequential scan no longer sees rows or delete marks written by its own or a
   later command of the same transaction (#2267, #2247 part B). A cursor declared
   before an `INSERT`, `UPDATE` or `DELETE` and fetched after it returned the
