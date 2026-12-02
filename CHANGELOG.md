@@ -36,6 +36,19 @@ true until the next version shipped.
   merges nothing. `compact_rewrite` and its return value are unchanged. The
   maintenance daemon does not run it yet. docs/administration.md and
   docs/best-practices.md. `test/row_group_merge.sh` and `test_row_group_merge.py`.
+- `TABLESAMPLE` works on a columnar table (#2104). `SYSTEM`, `BERNOULLI`,
+  `REPEATABLE`, `tsm_system_rows` and `tsm_system_time` all used to raise `0A000
+  TABLESAMPLE is not supported yet`. A block's rows are defined by their item
+  pointers, 291 rows at most, so `SYSTEM` picks 291-row slices of the row groups.
+  The sampler offers only the blocks that hold row numbers in use, so a gap of
+  billions of blocks in the row numbers costs nothing. It reads each block's rows
+  through the sequential reader under the scan's snapshot, so deleted rows, this
+  transaction's own writes and other sessions' uncommitted writes are treated as
+  a sequential scan treats them. `SYSTEM (1)` reads only the row groups its blocks
+  fall in: 90 buffers against 771 for `SYSTEM (100)` on 100 row groups. A sample
+  method that visits blocks out of order reads a row group again each time it
+  comes back to it, which docs/limitations.md quantifies. `test/tablesample.sh`
+  and `test_tablesample.py`, which used to pin the error, now pin the sample.
 
 - `pgcolumnar.objstore_pin_reads`, a new setting, turns off the version pin of a
   remote read (#1866). It is on by default. Since #1805 a remote read sends the

@@ -3149,10 +3149,9 @@ PgColumnarSetRelPathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION)
 		return;
 	/*
-	 * TABLESAMPLE must reach the AM sample callbacks, which raise 0A000.
-	 * Without this, the custom scan replaces Sample Scan and returns every
-	 * row. docs/limitations.md states the error; the AM already implements
-	 * it. The hook was the hole.
+	 * TABLESAMPLE must reach Sample Scan and the AM sample callbacks
+	 * (#866, #2104). The custom scan has no sampling of its own, so
+	 * replacing Sample Scan with it returned every row.
 	 */
 	if (rte->tablesample != NULL)
 		return;

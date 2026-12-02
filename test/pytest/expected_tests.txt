@@ -2995,4 +2995,6 @@ guard_tests 915
 # deadlock a writer; inside REPEATABLE READ it refuses past its snapshot (40001); it works around an open DELETE;
 # it refuses with a pending deferred trigger (55006); and the argument checks, by collection over the cluster files
 # (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7214
+# cluster_tests 7214 -> 7219 for #2104: test_tablesample.py's 8 tests, which pinned the 0A000 refusal, become 13 that
+# pin the sample, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 7219
