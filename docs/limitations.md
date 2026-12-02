@@ -233,25 +233,37 @@ check that could refuse such a move. See
   in its group. Heap is still faster for a single-row fetch. Bloom filters make an
   equality scan faster, because they skip row groups. They do not help a fetch by
   item pointer.
-- **The cost of a fetch does increase with the width of the table.** There are two
-  causes and both are easy to meet. An index fetch decodes the columns from the
-  first one up to the highest-numbered column that the query reads. It does not
-  decode only the columns that it reads. A query that reads one late column
-  therefore decodes every column before it. The second cause is the size limit on
-  the decoded columns that the statement keeps. The columns that do not fit are
-  decoded again on each fetch. A table of many wide text columns meets both
-  conditions. One measurement shows the effect. On a table of ten text columns,
-  with the same rows and the same plan, a query on the first column took 975 ms.
-  A query on the tenth column took 194,798 ms.
+- **The cost of a fetch can still grow with the width of the table.** A fetch
+  decodes only the columns its scan reads (#2057). These are
+  the output columns, the filter columns, and the columns of the index
+  condition, which a lossy index checks again. Before #2057, a fetch decoded
+  every column from the first one up to the last one that the query read. One
+  test used a table of an int key and 40 text columns. There, 300 fetches of
+  the last column took about 3 s. They now take about 4 ms. Two cases still
+  decode every column up to the last one read. The first is a whole-row
+  reference, such as `SELECT t FROM t` or `row_to_json(t)`. The second is
+  `pgcolumnar.enable_column_projection = off`.
 
-  The planner accounts for this. It charges the decode by the width of the columns
-  it must decode, not by their number. A wide table therefore moves to a full scan
-  at a lower row count than a narrow one. That is the order the measured times
-  follow.
+  A second cause remains. The statement keeps decoded columns only up to a size
+  limit. The columns that do not fit are kept only while fetches stay in one
+  row group (#2179). A fetch that comes back to their row group from another
+  one decodes them again. So an index scan whose rows alternate between row
+  groups still slows down as the columns get wider.
+
+  The planner charges the decode by the width of the columns, not by their
+  number. But it still charges for every column up to the last one read, as
+  before #2057. So it overprices an index fetch of a late column. A wide table
+  can then move to a full scan sooner than it needs to.
 - A bulk `UPDATE` or `DELETE` through an index no longer costs the number of rows
   multiplied by the row group size. It still costs several times more than heap.
   The reason is that each changed row is marked and written again, and not
   changed in place.
+- An `UPDATE` of every row of a table with wide rows no longer costs the number of
+  rows multiplied by the row group size (#2179). An `UPDATE` fetches each old row
+  by its row number. A column can decode to more than 32 MB in one row group.
+  Such a column was decoded again for every row, so 40,000 rows of 8 KB did not
+  finish in ten minutes. It is now decoded once per row group, and the same `UPDATE` takes
+  about 2 seconds on PostgreSQL 18. Heap takes under 0.1 seconds for it.
 
 ## Bulk load and import throughput
 
@@ -360,8 +372,10 @@ these constraints.
   PostgreSQL 15 to 19 with pgcolumnar preloaded, the server's own workers hold two
   slots, so four workers need 7. Any parallel query holds slots too. At the
   default of 8, four workers fit while no parallel query runs. A load that
-  cannot get a slot fails with "could not register pgcolumnar parallel_copy
-  loader".
+  cannot get a slot fails with SQLSTATE 53000. With no slot free for the
+  coordinator, the message is "could not register pgcolumnar parallel_copy
+  coordinator". When a loader finds no slot, it is "could not register
+  pgcolumnar parallel_copy loader".
 - The speedup is bounded by the physical core count. The columnar encode step is
   CPU bound, so workers past the physical cores add little.
 - The load commits on its own. It runs in background workers, so it is not part
@@ -503,14 +517,18 @@ returning no rows.
   foreign key queues such events. Run `SET CONSTRAINTS ALL IMMEDIATE` first,
   or run the rewrite in a transaction of its own. PostgreSQL's `CLUSTER` and
   `VACUUM FULL` refuse the same case.
-- The writer reserves row numbers one whole row group at a time. A row group that
-  it flushes with fewer than `stripe_row_limit` rows therefore leaves a gap in
-  the row-number space. The space is finite. A row number maps to an item
-  pointer, so about 1.25 trillion row numbers exist at the default 8 kB block
-  size. Every transaction that writes to the table uses up at least
-  `stripe_row_limit` of them, however few rows it writes. At the default 150000
-  that is about 8.3 million writing transactions; at the largest
-  `stripe_row_limit`, 2147483647, it is 582. When the next reservation would
+- The writer reserves row numbers one whole row group at a time. A row group
+  may hold fewer than `stripe_row_limit` rows. Its flush then gives back the
+  unused row numbers from the next block on, unless another writer has
+  reserved since (#2180). A statement that fails after it reserved, or a
+  savepoint rolled back over it, gives back nothing, and leaves a gap of a whole
+  `stripe_row_limit`. A block holds 291 row numbers at the default 8 kB block
+  size. The space is finite. A row number maps to an item pointer, so
+  about 1.25 trillion row numbers exist at the default block size. A
+  transaction that writes alone uses up at least one block, however few rows it
+  writes: room for about 4.3 billion single-row transactions. Writers whose
+  row groups overlap in time can each leave a gap of up to `stripe_row_limit`
+  row numbers. When the next reservation would
   pass the end, the write fails with SQLSTATE 54000 ("has run out of row
   numbers"). Run `pgcolumnar.vacuum` on the table to renumber its rows and free
   the space again (#2073). A table written by an older version may already hold
@@ -854,6 +872,26 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   a new snapshot anyway. The maintenance daemon runs at `READ COMMITTED` whatever
   `default_transaction_isolation` says, as PostgreSQL's autovacuum does.
   `test/rewrite_snapshot.sh` checks this behavior (#2167).
+- A transaction whose snapshot is older than `pgcolumnar.vacuum`,
+  `vacuum_sorted`, `cluster` or `cluster_hilbert` cannot read the table
+  afterwards (`pgcolumnar.vacuum_full` runs `vacuum`). Its reads fail with
+  `serialization_failure` (40001): `could not read table "...": it was rewritten
+  after this transaction's snapshot`. These verbs copy the live rows into new
+  storage, in row groups the rewriting transaction writes, and the old storage is
+  removed at commit. A row group carries one xmin for all its rows. So the copies
+  cannot keep each row's own xmin and xmax, as heap's `VACUUM FULL` and `CLUSTER`
+  do, and the older snapshot sees none of them. Before #2298 such a read returned
+  no rows and no error. This reaches a `REPEATABLE READ` or `SERIALIZABLE`
+  transaction that did not touch the table before the rewrite. Touching it would
+  have made the rewrite wait. It also reaches any reader of an exported snapshot,
+  such as `pg_dump --snapshot`. A snapshot taken while the rewrite was running counts as
+  older. The refusal is per table, so it also reaches a snapshot that would have
+  found the table empty anyway, where heap returns no rows. An `INSERT` reads
+  nothing and is not refused. Retry the transaction: the retry takes a new
+  snapshot, which sees the rewritten rows. The maintenance daemon never runs these
+  four verbs. Its `compact_rewrite` and `recluster` keep the table's storage, and
+  an older snapshot still reads through them. `test/rewrite_snapshot.sh` checks
+  this behavior (#2298).
 - Concurrent inserts of the same unique key go in sequence. The server therefore
   always finds the conflict. Before a new row reaches the uniqueness check, the
   access method takes an advisory lock with the scope of the transaction. The key

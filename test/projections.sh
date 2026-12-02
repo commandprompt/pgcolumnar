@@ -378,6 +378,13 @@ BEGIN
 	END LOOP;
 	RETURN r;
 END $f$;
+CREATE FUNCTION osn_state(stmt text) RETURNS text LANGUAGE plpgsql AS $f$
+BEGIN
+	EXECUTE stmt;
+	RETURN 'ok';
+EXCEPTION WHEN OTHERS THEN
+	RETURN SQLSTATE;
+END $f$;
 CREATE FUNCTION osn_probe(t regclass) RETURNS text STABLE LANGUAGE plpgsql AS $f$
 DECLARE
 	q text := format('SELECT count(*) || '':'' || coalesce(md5(string_agg(a || ''|'' || c, '','' ORDER BY a, c)), ''-'') FROM %s WHERE c BETWEEN 100 AND 200', t);
@@ -625,9 +632,10 @@ check "a REPEATABLE READ snapshot older than an ALTER TABLE that materialized a 
 
 # pgcolumnar.vacuum rewrites the base and every projection under new storage
 # ids. It takes ACCESS EXCLUSIVE, so the old snapshot is taken without touching
-# the table. The base rewrite is not visible to that snapshot either: it reads no
-# rows with projection scans on or off. That is pinned below as it stands, and
-# is not what #2291 is about; the planner arm is.
+# the table. The base rewrite is not visible to that snapshot either, so since
+# #2298 a read of the table from it is refused with 40001 rather than answered
+# with no rows, with projection scans on or off. The planner arm is #2291's; the
+# refusal is #2298's (test/rewrite_snapshot.sh covers its other paths).
 osn_mk osn_vac
 osn_addp osn_vac
 psql_run "DELETE FROM osn_vac WHERE a <= 3000;" >/dev/null
@@ -635,7 +643,11 @@ osn_open vac
 osn_send vac "BEGIN ISOLATION LEVEL REPEATABLE READ;"
 osn_vac_snap="$(osn_ask vac VACSNAP "SELECT 'VACSNAP=' || 1")"
 psql_run "SELECT pgcolumnar.vacuum('osn_vac');" >/dev/null
-IFS='|' read -r osn_vac_plan osn_vac_on osn_vac_off <<<"$(osn_answers vac osn_vac VAC)"
+osn_vac_plan="$(osn_ask vac VACPLAN "SELECT 'VACPLAN=' || osn_plan(\$\$$(osn_q X osn_vac)\$\$)")"
+osn_vac_on="$(osn_ask vac VACON "SELECT 'VACON=' || osn_state(\$\$$(osn_q X osn_vac)\$\$)")"
+osn_send vac "SET LOCAL pgcolumnar.enable_projection_scan = off;"
+osn_vac_off="$(osn_ask vac VACOFF "SELECT 'VACOFF=' || osn_state(\$\$$(osn_q X osn_vac)\$\$)")"
+osn_send vac "SET LOCAL pgcolumnar.enable_projection_scan = on;"
 osn_send vac "COMMIT;"
 osn_close vac
 check "#2291 premise: the old snapshot was open before pgcolumnar.vacuum" \
@@ -644,10 +656,8 @@ check "control: after pgcolumnar.vacuum a new session plans Columnar Projection:
 	"$(osn_fresh osn_vac | cut -d'|' -f1)" "p"
 check "a snapshot older than pgcolumnar.vacuum does not plan the projection the vacuum rewrote (#2291)" \
 	"$osn_vac_plan" "none"
-check "a snapshot older than pgcolumnar.vacuum answers as with projection scans off (#2291)" \
-	"$osn_vac_on" "$osn_vac_off"
-check "known, not #2291: a snapshot older than pgcolumnar.vacuum reads no rows of the rewritten table, with projection scans off" \
-	"$osn_vac_off" "0:-"
+check "a snapshot older than pgcolumnar.vacuum is refused with 40001, with projection scans on and off (#2291, #2298)" \
+	"$osn_vac_on|$osn_vac_off" "40001|40001"
 
 # --- DROP TABLE must not orphan a declaration (#304) -------------------------
 #

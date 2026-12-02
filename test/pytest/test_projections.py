@@ -744,6 +744,13 @@ BEGIN
     END LOOP;
     RETURN r;
 END $f$;
+CREATE FUNCTION osn_state(stmt text) RETURNS text LANGUAGE plpgsql AS $f$
+BEGIN
+    EXECUTE stmt;
+    RETURN 'ok';
+EXCEPTION WHEN OTHERS THEN
+    RETURN SQLSTATE;
+END $f$;
 CREATE FUNCTION osn_probe(t regclass) RETURNS text STABLE LANGUAGE plpgsql AS $f$
 DECLARE
     q text := format('SELECT count(*) || '':'' || coalesce(md5(string_agg(a || ''|'' || c, '','' ORDER BY a, c)), ''-'') FROM %s WHERE c BETWEEN 100 AND 200', t);
@@ -1071,9 +1078,10 @@ def test_a_snapshot_older_than_an_alter_table_that_materializes_a_projection(pgc
 def test_a_snapshot_older_than_pgcolumnar_vacuum(pgc_conn, expect):
     """pgcolumnar.vacuum rewrites the base and every projection under new storage ids.
     It takes ACCESS EXCLUSIVE, so the old snapshot is taken without touching the
-    table. The base rewrite is not visible to that snapshot either: it reads no rows
-    with projection scans on or off. That is pinned as it stands, and is not what
-    #2291 is about; the planner arm is."""
+    table. The base rewrite is not visible to that snapshot either, so since #2298 a
+    read of the table from it is refused with 40001 rather than answered with no
+    rows, with projection scans on or off. The planner arm is #2291's; the refusal
+    is #2298's (test_rewrite_snapshot.py covers its other paths)."""
     dsn, schema = _osn_setup(pgc_conn, "osn_vac")
     _osn_addp(pgc_conn, "osn_vac")
     with pgc_conn.cursor() as cur:
@@ -1084,7 +1092,12 @@ def test_a_snapshot_older_than_pgcolumnar_vacuum(pgc_conn, expect):
         snap = _osn_one(a, "SELECT 1")
         with pgc_conn.cursor() as cur:
             cur.execute("SELECT pgcolumnar.vacuum('osn_vac')")
-        plan, on, off = _osn_answers(a, "osn_vac")
+        q = _OSN_Q.format(t="osn_vac")
+        plan = _osn_one(a, "SELECT osn_plan(%s)", (q,))
+        on = _osn_one(a, "SELECT osn_state(%s)", (q,))
+        a.execute("SET LOCAL pgcolumnar.enable_projection_scan = off")
+        off = _osn_one(a, "SELECT osn_state(%s)", (q,))
+        a.execute("SET LOCAL pgcolumnar.enable_projection_scan = on")
         a.execute("COMMIT")
     finally:
         a.close()
@@ -1093,11 +1106,9 @@ def test_a_snapshot_older_than_pgcolumnar_vacuum(pgc_conn, expect):
     expect.text(fplan, "p", "control: after pgcolumnar.vacuum a new session plans Columnar Projection: p (#2291)")
     expect.text(plan, "none",
                 "a snapshot older than pgcolumnar.vacuum does not plan the projection the vacuum rewrote (#2291)")
-    expect.text(on, off,
-                "a snapshot older than pgcolumnar.vacuum answers as with projection scans off (#2291)")
-    expect.text(off, "0:-",
-                "known, not #2291: a snapshot older than pgcolumnar.vacuum reads no rows of the rewritten table,"
-                " with projection scans off")
+    expect.text(f"{on}|{off}", "40001|40001",
+                "a snapshot older than pgcolumnar.vacuum is refused with 40001, with projection scans on and off"
+                " (#2291, #2298)")
 
 
 # ==================== LIFECYCLE: a dropped table must not orphan its declaration

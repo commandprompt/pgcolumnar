@@ -85,6 +85,7 @@ SUITES=(
 	dependency_estimate
 	differential
 	doc_parallel_premise
+	docs_sql_blocks
 	docs_style
 	drop_cleanup
 	eager_ordering_record
@@ -96,6 +97,7 @@ SUITES=(
 	export_sink
 	fdw_plan_privilege
 	fk_referencing
+	fk_self_liveness
 	fsst_margin
 	fsst_verdict_cache
 	fuzz
@@ -132,6 +134,7 @@ SUITES=(
 	import_export_privilege
 	index_am_support
 	index_delete_liveness
+	index_fetch_needed_columns
 	index_fetch_penalty_crossover
 	index_fetch_penalty_width
 	index_only
@@ -315,6 +318,7 @@ SUITES=(
 	rls_query_paths
 	rollup
 	row_group_merge
+	row_number_giveback
 	row_triggers
 	savepoint_flush
 	scan_decode_cost

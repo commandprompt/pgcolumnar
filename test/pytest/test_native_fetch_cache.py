@@ -142,10 +142,14 @@ def test_the_scoping_guards_are_in_the_source(expect):
                     f"a hit re-checks the group's {f} against the row group")
     expect.text("yes" if "entry->natts != natts" in row else "no", "yes",
                 "a hit re-checks the group's natts against the scan's column count")
-    for fn in ("pgcolumnar_executor_end", "pgcolumnar_xact_callback"):
+    # each by the call it must make (#2179 review): statement end frees the still-live
+    # contexts, the transaction callback only clears descriptors the transaction frees.
+    # The call with its parentheses: a comment naming the function is not one.
+    for fn, call in (("pgcolumnar_executor_end", "PgColumnarReleaseFetchCache"),
+                     ("pgcolumnar_xact_callback", "PgColumnarDiscardFetchCache")):
         body = _fn("columnar_tableam.c", fn)
         expect.text("yes" if body else "no", "yes", f"premise: {fn} was extracted, not an empty range")
-        expect.text("yes" if "PgColumnarDiscardFetchCache" in body else "no", "yes",
+        expect.text("yes" if f"{call}();" in body else f"no ({call} not called)", "yes",
                     f"the fetch cache is discarded from {fn}")
 
 

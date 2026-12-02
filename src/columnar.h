@@ -364,6 +364,18 @@ typedef struct PgColumnarMetapage
 	uint64		reservedRowNumber;
 	uint64		reservedOffset;
 	bool		unloggedReset;
+
+	/*
+	 * The transaction that wrote this storage as a whole-table rewrite, as a
+	 * FullTransactionId (U64FromFullTransactionId), or 0 (#2298). Set by
+	 * pgcolumnar.vacuum, vacuum_sorted, cluster and cluster_hilbert, which move
+	 * the table to a new relfilenode. A snapshot taken before that transaction
+	 * committed cannot see the rows it wrote, and the old storage is gone, so
+	 * PgColumnarStorageIdForSnapshot refuses such a snapshot instead of letting
+	 * it read an empty table. A metapage written before this field existed
+	 * reads 0 here: PageInit zeroed the page past the struct.
+	 */
+	uint64		rewriteFullXid;
 } PgColumnarMetapage;
 
 
@@ -544,6 +556,9 @@ struct SMgrRelationData;
 
 extern void PgColumnarReadMetapage(Relation rel, PgColumnarMetapage *meta);
 extern uint64 PgColumnarStorageId(Relation rel);
+extern uint64 PgColumnarStorageIdForSnapshot(Relation rel, Snapshot snapshot);
+extern void PgColumnarCheckRewriteSnapshot(Relation rel, Snapshot snapshot);
+extern void PgColumnarSetRewriteXid(Relation rel);
 
 /* row number <-> item pointer (spec 6) */
 extern void PgColumnarRowNumberToItemPointer(uint64 rowNumber, ItemPointer tid);

@@ -2347,6 +2347,14 @@ pgcolumnar_compact_relation(Relation rel, int nsortkeys, AttrNumber *sortAtts)
 	PgColumnarDeleteMetadata(oldStorageId);
 
 	/*
+	 * Stamp this transaction into the new metapage (#2298). A snapshot taken
+	 * before it commits will find the new relfilenode but none of the row
+	 * groups written below, and the old storage goes at commit, so such a
+	 * snapshot must be refused rather than read an empty table.
+	 */
+	PgColumnarSetRewriteXid(rel);
+
+	/*
 	 * Realign projections to the compacted base (gap 26): drop each old
 	 * projection's storage and its now-stale catalog row (keyed by the old base
 	 * storage id), then re-record the definitions under the new base storage id
@@ -2553,6 +2561,8 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 	RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence);
 	PgColumnarForgetWriteStateForRelation(relid);
 	PgColumnarDeleteMetadata(oldStorageId);
+	/* an older snapshot is refused, not shown an empty table (#2298) */
+	PgColumnarSetRewriteXid(rel);
 
 	/* realign projections to the compacted base (as in compact_relation) */
 	if (oldProjs != NIL)

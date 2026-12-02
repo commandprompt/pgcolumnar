@@ -268,14 +268,22 @@ check "a hit re-checks the group's natts against the scan's column count" \
 # cache" and "the awk range matched nothing" are different answers. Without the
 # premise a renamed function reads as a missing call, which is the both-readings
 # problem a literal match always has.
-for _fn in pgcolumnar_executor_end pgcolumnar_xact_callback; do
+#
+# Each by the call it must make (#2179 review). The end of a top-level statement
+# frees the cache's memory, PgColumnarReleaseFetchCache, because its contexts are
+# still live there. The transaction callback clears the descriptors only,
+# PgColumnarDiscardFetchCache, because the contexts fall with the transaction.
+# The call, with its parentheses: a comment that names the function is not one.
+for _fn in pgcolumnar_executor_end:PgColumnarReleaseFetchCache \
+           pgcolumnar_xact_callback:PgColumnarDiscardFetchCache; do
+	_call="${_fn#*:}"; _fn="${_fn%%:*}"
 	_nfc_fn="$(awk "/^$_fn\\(/,/^}/" "$SRC/columnar_tableam.c")"
 
 	check "premise: $_fn was extracted, not an empty range" \
 		"$([ -n "$_nfc_fn" ] && echo yes || echo no)" "yes"
 
 	check "the fetch cache is discarded from $_fn" \
-		"$(case "$_nfc_fn" in *PgColumnarDiscardFetchCache*) echo yes ;; *) echo no ;; esac)" "yes"
+		"$(case "$_nfc_fn" in *"$_call();"*) echo yes ;; *) echo "no ($_call not called)" ;; esac)" "yes"
 done
 
 # The SETs every fetch-path guard below runs under, defined once because the

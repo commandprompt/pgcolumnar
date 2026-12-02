@@ -670,15 +670,26 @@ def test_no_documented_query_tests_pg_extension_across_databases(ds, expect):
 # ---- the examples a reader pastes (#2093) ---------------------------------------------
 # Written apart from the shell's awk: Python walks the fences itself and reads a section
 # with its own heading rule.
+# A fence can be indented, as a list item's is, and its info string can be upper case
+# (#2191). A line inside is returned with the fence's own indent taken off, so a setting
+# line at the fence's indent starts in column one and a deeper continuation line does not.
+_FENCE = re.compile(r"^(\s*)```(.*)$")
+
+
 def _sql_fence_lines(text):
-    """-> (line number, line) for every line inside a ```sql fence."""
-    out, fence = [], None
+    """-> (line number, line less its fence's indent) for every line inside a sql fence."""
+    out, fence, indent = [], None, 0
     for n, line in enumerate(text.split("\n"), 1):
-        if line.startswith("```"):
-            fence = None if fence is not None else line[3:].strip()
+        m = _FENCE.match(line)
+        if m:
+            if fence is not None:
+                fence = None
+            else:
+                fence, indent = m.group(2).strip().lower(), len(m.group(1))
             continue
         if fence == "sql":
-            out.append((n, line))
+            lead = len(line) - len(line.lstrip())
+            out.append((n, line[min(indent, lead):]))
     return out
 
 
@@ -704,6 +715,23 @@ def _doc_section(name, heading):
 
 
 _CONF_LINE = re.compile(r"^(?:[a-z0-9_]+(?:\.[a-z0-9_]+)?\s*=|--\s*postgresql\.conf)")
+
+
+# The guard on a page whose answer is known: setting lines under a column-one ```sql
+# (3), an indented ```sql (8) and a ```SQL (13); not the continuation line indented past
+# its fence (9), and not the setting under an indented ```conf (17).
+_FENCE_FIXTURE = "\n".join([
+    "# fixture", "```sql", "work_mem = 64MB", "```", "- item", "",
+    "  ```sql", "  max_worker_processes = 16", "      id = 1", "  ```", "",
+    "```SQL", "shared_buffers = 1GB", "```", "",
+    "  ```conf", "  max_parallel_workers = 8", "  ```", ""])
+
+
+def test_the_conf_guard_reads_indented_and_upper_case_sql_fences(expect):
+    hits = [f"fence.md:{n}" for n, line in _sql_fence_lines(_FENCE_FIXTURE) if _CONF_LINE.match(line)]
+    expect.text(" ".join(hits) or NONE, "fence.md:3 fence.md:8 fence.md:13",
+                "the conf-in-sql guard reads indented and upper-case sql fences, and only sql fences at"
+                " their own indent")
 
 
 def test_no_sql_block_holds_a_postgresql_conf_line(expect):
