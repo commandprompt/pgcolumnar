@@ -830,6 +830,23 @@ true until the next version shipped.
 
 ### Fixed
 
+- `import_parquet`, `read_parquet` and the Parquet foreign table read back an
+  unconstrained `numeric`, a `numeric(p,s)` with `p` above 38, `json` and
+  `jsonb` from the file `export_parquet` wrote (#2114). The exporter writes
+  these columns as UTF8 strings, and the reader refused a string for those
+  types with SQLSTATE 42804, so a Parquet round trip of a table with a plain
+  `numeric` failed at the import. The reader now parses a string (a
+  BYTE_ARRAY that is not a DECIMAL) with the target type's input function,
+  as a cast from `text` does, and applies a declared typmod afterwards as it
+  does for every other value. `numeric` comes back exactly, `NaN`, `Infinity`,
+  `-Infinity` and any scale included. `json` keeps its text, whitespace and
+  duplicate keys included, and `jsonb` comes back equal. The same holds for an
+  array element or a composite field. A string that is not a value of the type
+  raises the type's own error (22P02), and one too wide for a declared
+  `numeric(p,s)` raises 22003. Files from other writers with numbers as
+  strings, or JSON as a string tagged JSON, import the same way. The writer is
+  unchanged. docs/limitations.md and docs/sql-reference.md.
+  `test/parquet_text_types.sh` and `test_parquet_text_types.py`.
 - `pgcolumnar.parallel_copy(..., dedup => true)` loads a file again after the
   table is truncated (#2318). The table's load fingerprints in
   `pgcolumnar.load_fingerprint` survived `TRUNCATE` and `DROP TABLE`, so a dedup
@@ -902,6 +919,20 @@ true until the next version shipped.
   table's next row number forward so the #2073 tests can start near the end.
   docs/limitations.md. `test/row_number_giveback.sh` and
   `test_row_number_giveback.py`; the #2073 arms of `native_writer` use the hook.
+- Lazy `VACUUM` no longer grows a columnar table's visibility map with its highest
+  row number (#2313). The fork holds two bits per synthetic block (row number /
+  291), so it reached the highest block an all-visible row group covers. Row
+  numbers are not dense: 1300 rows past gaps left by short transactions (before
+  #2180) gave a 529 MB fork after one `VACUUM`, and rolled-back writes still
+  leave such gaps. `VACUUM` now sets bits only
+  below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) pages of the fork, and
+  truncates a longer fork to that bound, WAL-logged as `RelationTruncate` logs a
+  VM truncation, under an AccessExclusiveLock it takes only if it is free.
+  `VACUUM (TRUNCATE false)` and the `vacuum_truncate` storage parameter skip the
+  truncation. That fork is 8 kB after the next `VACUUM`. An index-only scan
+  fetches the rows past the bound: 100,000 such rows took 152 ms against 9.5 ms
+  with their bits set. A dense table keeps every bit.
+  `test/vacuum_vm_size.sh` and `test_vacuum_vm_size.py`.
 - Every SQL example in docs/how-to.md, docs/user-guide.md and
   docs/sql-reference.md now runs as written on a fresh database, or says what
   it needs (#2093). A new suite, `test/docs_sql_blocks.sh`, and its twin

@@ -397,7 +397,10 @@
 # guard_tests restated after the merge of origin/main 343a1c7c: 910 + 4 (#2093) = 914.
 # guard_tests 914 -> 915 for #2191's test_the_conf_guard_reads_indented_and_upper_case_sql_fences in
 # test_docs_style.py, by collection over NO_CLUSTER on #2159's head b47d956b: 915 tests collected.
-guard_tests 915
+# guard_tests 915 -> 931 for #2313: test_wal_envelope.py reads two direct XLogInserts (the main-fork and the
+# visibility-map truncate) and the envelope around the second: one renamed test, plus the function found, seven
+# steps, six orders and two fork masks, by collection over NO_CLUSTER: 931 tests collected.
+guard_tests 931
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3053,11 +3056,35 @@ guard_tests 915
 # and transaction-block controls, older snapshots and an immediate stop. test_native_repack.py stays one test and
 # test_rewrite_storage_oid.py keeps its cases: their VACUUM FULL and CLUSTER arms changed what they assert. By
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 7645 -> 7693 for #2117's 46 tests in the new test_arrow_import_codec.py, one per check: eight
+# cluster_tests 7645 -> 7667 for #2313: 22 tests in the new test_vacuum_vm_size.py (seven premises: the gapped
+# table's rows and highest block, three index-only plans, the vm_selftest growth, the writes after VACUUM; three
+# VACUUM retry budgets, the fork's size on the gapped table, its index-only answer, the heap fetches past and below the
+# bound, the dense table's 0 heap fetches, TRUNCATE false, the shrink, the high bit, the shrunk table's 0 heap
+# fetches, and three answers after writes). By collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+# cluster_tests 7667 -> 7669 for #2313's review round: a premise that the server runs at wal_level replica or above,
+# and that no backend is terminated by a signal during the shrinking VACUUM (the truncation, taken under
+# PROC_IN_VACUUM, aborted every cassert build). By collection over the cluster files (the complement of NO_CLUSTER,
+# as ci.yml derives it).
+# cluster_tests 7669 -> 7677 for #2313's second review round: VACUUM (TRUNCATE false) keeps the fork within the
+# bound, and a VACUUM with a reader holding the table open does not wait for the truncation's lock, with their
+# five premises and the shrink once the reader is gone. By collection over the cluster files (the complement of
+# NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7677 -> 7712 for #2114's 35 tests in the new test_parquet_text_types.py: export_parquet then
+# import_parquet, read_parquet and a foreign table read an unconstrained numeric (NaN, both infinities, a 300-digit
+# scale, 40-digit integers), numeric(50,20), numeric(12,4), json (its text exactly), jsonb and numeric[] back equal
+# to the source; a declared typmod rounds or raises 22003; text that is not a value raises 22P02, and a text column
+# into integer is still refused; pyarrow's DECIMAL(38,10), JSON-tagged and plain string columns import, and pyarrow
+# reads the export as strings, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 7712 -> 7717 for jdatcmd's review of #2327: test_parquet_text_types.py's five arms over a BYTE_ARRAY
+# cell with an embedded NUL and one with invalid UTF-8, each into numeric and jsonb (22021, as text gives, the premise),
+# by collection over the cluster files.
+# cluster_tests 7717 -> 7765 for #2117's 46 tests in the new test_arrow_import_codec.py, one per check: eight
 # premises on the fixtures, LZ4_FRAME and ZSTD bodies in the stream and file formats with buffers stored raw behind
 # -1, a ZSTD frame without a content size, pyarrow's default Feather output, dictionaries of strings, int64s and dates
 # with NULLs, every index type, a delta and a replacement, nested dictionaries, the fourteen malformed files and the
 # crash count; and 2 in test_arrow_import.py, whose two refusal arms now assert the values import, each in a test of
 # its own so one red cannot hide the other. By collection over the cluster files (the complement of NO_CLUSTER, as
 # ci.yml derives it).
-cluster_tests 7693
+cluster_tests 7765

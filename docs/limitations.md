@@ -775,6 +775,17 @@ snapshot serves data that a load wrote recently. This continues until autovacuum
 or an explicit `VACUUM` marks the group. Turn the feature off with
 `pgcolumnar.enable_index_only_scan = off`.
 
+The visibility map is indexed by row number, and row numbers are not dense.
+Some writes use up row numbers that no row takes. Examples are a rolled-back
+write, and writers whose row groups overlap in time. Before #2180 every short
+transaction did too. So `VACUUM` marks only the blocks below a bound (#2313). The
+bound is 64 times the blocks the table's rows fill, and at least one 8 kB page of
+the fork. Before #2313, 1300 rows past such gaps gave a 529 MB fork. An
+index-only scan fetches each row past the bound from the table. On PG 17, 100,000
+such rows took 152 ms, against 9.5 ms with the bits set. `VACUUM` truncates a
+longer fork to the bound. `pgcolumnar.vacuum` renumbers the rows, and after it
+`VACUUM` marks every block again.
+
 ## Projections
 
 A transaction does not use a projection whose storage was written by a
@@ -1451,8 +1462,8 @@ or build the extension with the library.
 | `bytea` | yes | yes | yes | yes |
 | `date`, `time`, `timestamp`, `timestamptz` | yes | yes | yes | yes |
 | `uuid` | yes | yes | yes | yes |
-| `numeric` | yes | yes (`numeric(p,s)`, `p` <= 38) | yes (decimal into `numeric(p,s)`, `p` <= 38) | yes (DECIMAL, or UINT_64) |
-| `json`, `jsonb` | yes | yes | yes | no |
+| `numeric` | yes | yes (DECIMAL for `numeric(p,s)`, `p` <= 38; otherwise text) | yes (decimal into `numeric(p,s)`, `p` <= 38) | yes (DECIMAL, UINT_64, or text) |
+| `json`, `jsonb` | yes | yes (text) | yes | yes (text) |
 | one-dimensional array of the above | yes | yes | yes | yes |
 | composite of the above | yes | yes | yes | yes |
 
@@ -1474,15 +1485,19 @@ Examples are 2^31 or more read into `integer`, and 2^63 or more read into `bigin
 `UINT_8` and `UINT_16` read into `integer`, and into `smallint` while each value
 fits.
 
-`numeric` needs a declared precision for a Parquet round trip. The exporter writes DECIMAL only for a column that you
-declare as `numeric(p,s)`, with `p` up to 38. It writes a `numeric` column with
-no precision as text, and it does the same for a column with `p` above 38. The
-reader cannot import a text column back into `numeric`. Declare
-`numeric(p,s)` with `p` up to 38 when the file has to read back into a `numeric`
-column. Arrow export and import carry `numeric` in either form.
-The exporter can write `json` and `jsonb` to Parquet, and other tools can read
-them. pgColumnar cannot import them from Parquet at this time. Arrow supports
-both types in each direction.
+`numeric`, `json` and `jsonb` round-trip through Parquet in every form (#2114).
+The exporter writes DECIMAL only for a column that you declare as
+`numeric(p,s)`, with `p` up to 38. It writes a `numeric` column with no
+precision as text, and a column with `p` above 38 too. A DECIMAL holds at most
+38 digits, and no `NaN` or infinity. It writes `json` and
+`jsonb` as text. The reader parses a text column into `numeric`, `json` or
+`jsonb` with the type's input function, as a cast from `text` does. So an
+unconstrained `numeric` comes back exactly, `NaN`, `Infinity` and `-Infinity`
+included, `json` keeps its text, and `jsonb` comes back equal. A declared
+`numeric(p,s)` rounds a text value as the cast does. A value that is not one of
+the type raises SQLSTATE 22P02. pyarrow and other tools read these columns as
+strings. Arrow export and import carry `numeric` in either form, and both JSON
+types.
 
 `export_arrow` refuses a `timestamp` or `timestamptz` after
 294247-01-10 04:00:54.775807. Arrow stores a timestamp as 64-bit microseconds since
@@ -1524,8 +1539,8 @@ give other readers an ordinary, far-off date, so the export does not.
 
 Some special values do round-trip. `NaN`, `Infinity`, `-Infinity` and `-0`
 do in `real` and `double precision`. An unconstrained `numeric` keeps `NaN`,
-`Infinity` and `-Infinity` too. It is written as text, so read it back into a
-`text` column and cast it. The first and last finite
+`Infinity` and `-Infinity` too. It is written as text and reads back into
+`numeric` (#2114). The first and last finite
 `date`, and the first finite `timestamp`, round-trip too. The last finite
 timestamp that Parquet holds is 294247-01-10 04:00:54.775807 (see above).
 

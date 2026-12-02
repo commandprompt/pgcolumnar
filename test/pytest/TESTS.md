@@ -430,7 +430,9 @@ behaviour, the source of that number is named.
 - [382. test_bitmap_scan.py: bitmap heap scans on a columnar table](#382-test_bitmap_scanpy-bitmap-heap-scans-on-a-columnar-table)
 - [383. test_create_with_options.py: storage options in CREATE TABLE ... WITH and ALTER TABLE ... SET, and a partitioned parent's defaults](#383-test_create_with_optionspy-storage-options-in-create-table--with-and-alter-table--set-and-a-partitioned-parents-defaults)
 - [384. test_vacuum_full.py: VACUUM FULL and CLUSTER rewrite a columnar table](#384-test_vacuum_fullpy-vacuum-full-and-cluster-rewrite-a-columnar-table)
-- [385. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files](#385-test_arrow_import_codecpy-import_arrow-reads-compressed-and-dictionary-encoded-arrow-files)
+- [385. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows](#385-test_vacuum_vm_sizepy-vacuum-bounds-the-visibility-map-by-the-tables-rows)
+- [386. test_parquet_text_types.py: numeric, json and jsonb held as text read back from Parquet](#386-test_parquet_text_typespy-numeric-json-and-jsonb-held-as-text-read-back-from-parquet)
+- [387. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files](#387-test_arrow_import_codecpy-import_arrow-reads-compressed-and-dictionary-encoded-arrow-files)
 
 ## 1. How to read a test in here
 
@@ -9061,7 +9063,7 @@ Each check is its own test over a module fixture that runs every step in the she
 
 ## 193. test_wal_envelope.py: pgColumnar emits only core's WAL, inside RelationTruncate's envelope
 
-The pytest twin of `test/wal_envelope.sh` (ported for #1341), every check by the shell's name. An extension that registers a resource manager or record type of its own ties the WAL stream to its build, so a standby or recovery without that build cannot replay it. Both halves read the source and run no server: the shell with grep and awk, the twin with Python's `re`. The one direct record, `XLOG_SMGR_TRUNCATE` in `PgColumnarTruncateMainFork`, must keep core's crash-safety order.
+The pytest twin of `test/wal_envelope.sh` (ported for #1341), every check by the shell's name. An extension that registers a resource manager or record type of its own ties the WAL stream to its build, so a standby or recovery without that build cannot replay it. Both halves read the source and run no server: the shell with grep and awk, the twin with Python's `re`. The two direct records, `XLOG_SMGR_TRUNCATE` in `PgColumnarTruncateMainFork` and in `PgColumnarTruncateVMFork` (#2313), must each keep core's crash-safety order.
 
 ### Every test
 
@@ -9071,13 +9073,18 @@ Each check is its own test. Every "none found" count reads `no .c files under ..
 | --- | --- |
 | `test_no_custom_resource_manager_is_registered` | no file under `src/` calls `RegisterCustomRmgr` or defines an `RmgrData` |
 | `test_no_rmgr_id_other_than_the_smgr_truncate_is_used` | every `XLogInsert(RM_...` names `RM_SMGR_ID` |
-| `test_exactly_one_direct_xloginsert_in_the_tree` | one line of `src/*.c` calls `XLogInsert(` |
+| `test_exactly_two_direct_xloginserts_in_the_tree` | two lines of `src/*.c` call `XLogInsert(`, one per truncate site (one until #2313) |
 | `test_every_other_wal_emitter_is_a_core_full_page_image_helper` | no `GenericXLogFinish` or `XLogRegisterBuffer` in `src/*.c` |
 | `test_pgcolumnartruncatemainfork_was_found` | the function the envelope checks read is there |
 | `test_envelope_step_present` | parametrized by the shell's seven names: each step of the envelope is in the function |
 | `test_envelope_steps_are_ordered` | parametrized by the shell's six names: delay set, critical section entered, record, flush, truncate, delay cleared, critical section left, in that order |
 | `test_the_truncate_record_covers_the_main_fork_only` | the record's flags are `SMGR_TRUNCATE_HEAP`, once |
 | `test_no_fork_mask_other_than_the_heap_fork_is_used_here` | no `SMGR_TRUNCATE_VM`, `_FSM` or `_ALL` in the function |
+| `test_pgcolumnartruncatevmfork_was_found` | the visibility-map truncate the next checks read is there (#2313) |
+| `test_vm_envelope_step_present` | parametrized by the shell's seven `VM fork envelope step present` names: each step is in `PgColumnarTruncateVMFork` |
+| `test_vm_envelope_steps_are_ordered` | parametrized by the shell's six `VM fork:` names: the same order as the main-fork site |
+| `test_the_vm_truncate_record_covers_the_visibility_map_fork_only` | the record's flags are `SMGR_TRUNCATE_VM`, once |
+| `test_no_fork_mask_other_than_the_vm_fork_is_used_in_the_vm_truncate` | no `SMGR_TRUNCATE_HEAP`, `_FSM` or `_ALL` in that function: a HEAP flag would cut the columnar data on replay |
 
 ## 194. test_arrow_nested_import.py: arrays and composites round-trip through Arrow
 
@@ -16618,7 +16625,103 @@ Removal proof, in both harnesses with the same red sets: on main's source 27 che
 | `test_premise_the_vacuum_full_restart_recovered` | premise: the restart after the immediate stop ran crash recovery |
 | `test_the_rewrite_survives_an_immediate_stop` | VACUUM FULL and CLUSTER followed at once by `pg_ctl stop -m immediate` read the same rows, in order and through the index, after the restart |
 
-## 385. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files
+## 385. test_vacuum_vm_size.py: VACUUM bounds the visibility map by the table's rows
+
+The twin of `test/vacuum_vm_size.sh`, with the same 32 check names (#2313). The fork holds two bits per synthetic block (row number / 291), so before #2313 it reached the highest block an all-visible row group covers: 1300 rows past a gap of row numbers gave a 529 MB fork. Lazy VACUUM now sets bits only below max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) VM pages, and truncates a longer fork unless `VACUUM (TRUNCATE false)` says not to.
+
+A missing bit is safe and a wrong bit is not, so the fixture reads four things on a private database: the fork's size on the issue's table, index-only answers against a sequential scan by md5, 0 heap fetches on dense blocks, and a fork already past the bound (grown by `pgcolumnar.vm_selftest` at block 100,000,000) shrinking while it keeps its low bits. The gap is made by #2299's test hook `pgcolumnar.reserve_row_numbers_test`, which moves the next row number to block 2,200,000,000: since #2299 a writer gives back what it did not use, so ordinary writes no longer leave a gap on demand. Each VACUUM a reading depends on is retried until the measured blocks are all-visible (#1875).
+
+Removal proof, in both harnesses on PG 17 and 18: on main the fork-size, past-the-bound, shrink and high-bit checks are red. With no bound, the fork-size and past-the-bound checks are red. With a bound of 0 pages, every heap-fetch and size check is red, and so are the three VACUUM retry checks, which is why they are not premises. Without the truncation, the shrink and high-bit checks are red. With `VACUUM (TRUNCATE false)` ignored, its check is red. With a writer's clear removed, the three after-writes checks are red.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_gapped_table_holds_3000_rows` | premise: 2000 dense rows and 1000 past the gap |
+| `test_the_gapped_tables_highest_row_lies_past_block_1000000000` | premise: the highest ctid's block is past 1,000,000,000 |
+| `test_a_vacuum_of_gv_set_its_low_blocks_all_visible` | VACUUM set blocks 1 and 5, in the dense row group, within the retry budget. Not a premise: a bound of 0 pages (M2) reddens it |
+| `test_vacuum_leaves_the_gapped_tables_vm_fork_at_one_page` | the fork is 8192 bytes after VACUUM. On main about 557 MB |
+| `test_the_gapped_tables_reads_use_an_index_only_scan` | premise: the ids query runs as an Index Only Scan |
+| `test_an_index_only_scan_of_the_gapped_table_returns_what_a_sequential_scan_returns` | the ids by index-only scan and by sequential scan have the same md5 |
+| `test_the_gapped_tables_rows_past_the_bound_are_fetched` | the 1000 rows past the bound give 1000 heap fetches: the cost of the bound, pinned. On main 127 |
+| `test_the_gapped_tables_low_blocks_keep_their_bits` | ids 300 to 1700, in blocks below the bound, give 0 heap fetches |
+| `test_a_vacuum_of_dv_set_its_blocks_all_visible` | VACUUM set the dense table's measured blocks within the retry budget (red under M2) |
+| `test_the_dense_tables_reads_use_an_index_only_scan` | premise: the dense table's ids query runs as an Index Only Scan |
+| `test_a_dense_tables_index_only_scan_makes_0_heap_fetches_after_vacuum` | 28001 rows of a 30000-row table give 0 heap fetches: the bound does not switch the VM off |
+| `test_a_vacuum_of_sv_set_its_blocks_all_visible` | VACUUM set the shrink table's measured blocks within the retry budget (red under M2) |
+| `test_a_bit_set_at_block_100000000_grew_svs_vm_fork` | premise: `vm_selftest` at block 100,000,000 returns true and the fork is 3061 pages |
+| `test_vacuum_truncate_false_leaves_the_oversized_fork_alone` | `VACUUM (TRUNCATE false)` leaves the 3061 pages |
+| `test_premise_the_server_runs_at_wal_level_replica` | premise: `wal_level` is replica or logical, so the shrink's AccessExclusiveLock is WAL-logged for standbys and assigns an xid |
+| `test_no_backend_terminated_during_the_shrinking_vacuum` | no backend is terminated by a signal during the shrinking VACUUM, and the server still answers. With the truncation taken under PROC_IN_VACUUM (before #2313's review round), an `--enable-cassert` build aborted on `pgcolumnar_leave_lazy_vacuum`'s assert here; a release build has no assert, so this reads the server log |
+| `test_vacuum_shrinks_the_oversized_fork_to_one_page` | `VACUUM` truncates the fork to 8192 bytes |
+| `test_the_shrunk_fork_no_longer_reports_block_100000000_all_visible` | `vm_is_visible` at block 100,000,000 reads `f` |
+| `test_the_shrunk_tables_reads_use_an_index_only_scan` | premise: the shrunk table's ids query runs as an Index Only Scan |
+| `test_the_shrunk_tables_index_only_scan_still_makes_0_heap_fetches` | the truncation kept the low bits: 0 heap fetches over 28001 rows |
+| `test_the_writes_after_vacuum_changed_the_three_tables` | premise: the deletes and inserts committed after VACUUM give 30399, 3149 and 30449 rows |
+| `test_after_writes_the_dense_tables_index_only_scan_is_right` | after them, the dense table's ids by index-only scan and by sequential scan have the same md5 |
+| `test_after_writes_the_gapped_tables_index_only_scan_is_right` | the same for the gapped table |
+| `test_after_writes_the_shrunk_tables_index_only_scan_is_right` | the same for the shrunk table |
+| `test_premise_tv_high_rows_lie_past_one_vm_page` | premise: `tv`'s 500 rows past `reserve_row_numbers_test(..., 20000000)` lie past block 32672, one VM page |
+| `test_premise_vacuum_truncate_false_sets_tv_low_blocks` | premise: `VACUUM (TRUNCATE false)` sets `tv`'s low blocks all-visible within the retry budget |
+| `test_vacuum_truncate_false_keeps_the_fork_within_the_bound` | `VACUUM (TRUNCATE false)` leaves `tv`'s fork at one page: the setter stops at the bound. With no bound in the setter (W13) a plain VACUUM still cut the fork back, so only this arm sees it; the fork was 3 pages |
+| `test_premise_wv_vacuumed` | premise: a VACUUM of `wv` set its blocks all-visible |
+| `test_premise_wv_fork_grew` | premise: `vm_selftest` at block 100,000,000 grew `wv`'s fork to 3061 pages |
+| `test_premise_a_reader_holds_wv` | premise: a REPEATABLE READ reader holds `wv` open (a granted lock) |
+| `test_vacuum_does_not_wait_behind_a_reader` | with the reader holding `wv`, VACUUM returns within its 10 s `statement_timeout` and leaves the fork, as heap's `lazy_truncate_heap` gives up its conditional lock. With an unconditional `LockRelation` (W2) it waited and was cancelled, 57014 |
+| `test_next_vacuum_shrinks_once_the_reader_is_gone` | once the reader is gone, the next VACUUM shrinks `wv`'s fork to one page |
+
+## 386. test_parquet_text_types.py: numeric, json and jsonb held as text read back from Parquet
+
+The twin of `test/parquet_text_types.sh`, with the same 40 check names (#2114). `export_parquet` writes an unconstrained `numeric`, a `numeric(p,s)` with `p` above 38, `json` and `jsonb` as UTF8 strings, and the reader refused a string for those types with 42804, so `import_parquet` and `read_parquet` could not read back the file the exporter had just written. The reader now parses a string (a BYTE_ARRAY that is not a DECIMAL) with the target type's input function and applies a declared typmod afterwards. Each round-trip comparison is an md5 of (id, column) rows against the source table, which never went through the reader. A string cell is checked against the server encoding before it is parsed (#1821), so a cell with an embedded NUL or an invalid UTF-8 sequence raises 22021 in `numeric` and `jsonb`, as in `text`, rather than being truncated at the NUL or reported as 22P02. The pyarrow arms run pyarrow as a subprocess and decline by their own names without it, as the shell skips them (#1215).
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, the same names in each: main's `src` reddens 29; with the bind rule never taken (M1) 25; with `json` left out of it (M2) 18; with a text column bound to any type (M3) 1, the integer refusal; with the input function handed each value less its last byte (M4) 21; with the typmod not applied to a text-held value (M5) 2; with `pq_text_cell_ok` skipped for a text-held leaf (jdatcmd's T2, review of #2327) 4, the NUL and invalid UTF-8 arms, which it had passed before they were added. M1 to M5 were measured before those five arms existed. The 10 that nothing reddens are the 7 premises, the pyarrow DECIMAL(38,10) control (that path predates #2114) and the two arms where pyarrow reads the export, whose writer is unchanged.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_the_source_holds_the_special_values` | premise: the source holds NaN, both infinities, a 300-digit scale, 40-digit integers and NULLs |
+| `test_premise_export_writes_every_row` | premise: export_parquet writes every source row |
+| `test_premise_parquet_schema_reports_text` | premise: parquet_schema reports the unconstrained numeric, numeric(50,20), json and jsonb columns as text |
+| `test_import_returns_every_row` | import_parquet into (LIKE source) returns every row |
+| `test_import_unconstrained_numeric` | import_parquet: unconstrained numeric equals the source |
+| `test_import_numeric_50_20` | import_parquet: numeric(50,20) equals the source |
+| `test_import_numeric_12_4` | import_parquet: numeric(12,4) equals the source |
+| `test_import_json` | import_parquet: json keeps its text, whitespace and duplicate keys |
+| `test_import_jsonb` | import_parquet: jsonb equals the source |
+| `test_import_numeric_array` | import_parquet: numeric[] equals the source |
+| `test_import_specials` | import_parquet: NaN and both infinities come back as themselves |
+| `test_read_unconstrained_numeric` | read_parquet: unconstrained numeric equals the source |
+| `test_read_numeric_50_20` | read_parquet: numeric(50,20) equals the source |
+| `test_read_numeric_12_4` | read_parquet: numeric(12,4) equals the source |
+| `test_read_json` | read_parquet: json keeps its text, whitespace and duplicate keys |
+| `test_read_jsonb` | read_parquet: jsonb equals the source |
+| `test_read_numeric_array` | read_parquet: numeric[] equals the source |
+| `test_read_specials` | read_parquet: NaN and both infinities come back as themselves |
+| `test_foreign_table_reads_the_source_rows` | a foreign table over the export reads the same rows as the source |
+| `test_typmod_rounds` | read_parquet rounds a text-held numeric to a declared numeric(6,2) |
+| `test_typmod_overflow` | a text-held numeric too wide for a declared numeric(3,1) raises 22003 |
+| `test_not_a_number` | text that is not a number raises 22P02 when read into numeric |
+| `test_not_json_into_jsonb` | text that is not JSON raises 22P02 when read into jsonb |
+| `test_not_json_into_json` | text that is not JSON raises 22P02 when read into json |
+| `test_text_into_integer_still_refused` | a text column is still refused for an integer target with 42804 |
+| `test_pyarrow_premise_tags` | premise: pyarrow tagged the JSON column JSON and the decimal column DECIMAL(38,10) |
+| `test_pyarrow_decimal_into_numeric` | a pyarrow DECIMAL(38,10) column imports into unconstrained numeric |
+| `test_pyarrow_json_into_jsonb` | a pyarrow string column tagged JSON imports into jsonb |
+| `test_pyarrow_json_into_json` | a pyarrow string column tagged JSON reads into json with its text unchanged |
+| `test_pyarrow_string_into_numeric` | a pyarrow string column imports into unconstrained numeric |
+| `test_pyarrow_premise_groups` | premise: the pyarrow string file has two row groups with min and max statistics |
+| `test_pyarrow_predicate_on_text_numeric` | a predicate on a text-held numeric returns every matching row |
+| `test_pyarrow_reads_export_as_strings` | pyarrow reads the exported numeric, json and jsonb columns as strings |
+| `test_pyarrow_reads_export_numeric_text` | pyarrow reads the exported unconstrained numeric as the source's text |
+| `test_pyarrow_reads_export_json_text` | pyarrow reads the exported json as the source's exact text |
+| `test_pyarrow_premise_bad_cells_into_text` | premise: the NUL and invalid UTF-8 cells each raise 22021 when read into text |
+| `test_pyarrow_nul_into_numeric` | a cell with an embedded NUL raises 22021 when read into numeric. Under T2 it read as 12 with no error |
+| `test_pyarrow_nul_into_jsonb` | a cell with an embedded NUL raises 22021 when read into jsonb. Under T2 it read as the JSON 12 |
+| `test_pyarrow_bad_utf8_into_numeric` | a cell with an invalid UTF-8 sequence raises 22021 when read into numeric. Under T2 it raised 22P02 |
+| `test_pyarrow_bad_utf8_into_jsonb` | a cell with an invalid UTF-8 sequence raises 22021 when read into jsonb |
+
+## 387. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files
 
 The twin of `test/arrow_import_codec.sh`, with the same 46 check names, one test per check (#2117). `import_arrow` refused a record batch whose body was compressed with LZ4_FRAME or ZSTD, and every DictionaryBatch, with 0A000, so `pyarrow.feather.write_feather`'s default output and a pandas categorical column could not be imported. It now decompresses each buffer by the length it claims (a length of -1 is a buffer stored raw) and decodes each DictionaryBatch into the fields that use its id, a delta appending and a later batch replacing. The fixtures come from `test/arrow_codec_fixtures.py`: pyarrow writes each well-formed file, and the generator patches pyarrow's output for the raw buffers inside a compressed body, for a ZSTD frame that states no content size, and for every malformed file. A claimed length is checked against what the compressed bytes could produce before the output is allocated: an LZ4 frame expands at most 256 times and a ZSTD frame 32768 times, whether or not the frame states its size. The oracle is this file's own: pyarrow reads each fixture back, and the md5 of every row rendered as text in file order is compared with the md5 of the imported table rendered the same way. Every test declines by the shell's skip name without pyarrow.
 
