@@ -2391,8 +2391,17 @@ pgcolumnar_relation_vacuum(Relation rel, COLUMNAR_VACUUM_PARAMS params,
 	 * fine under the ShareUpdateExclusiveLock a plain VACUUM/autovacuum holds,
 	 * concurrent with readers and writers. The space-reclaiming rewrite stays in
 	 * columnar.vacuum (AccessExclusiveLock, the VACUUM-FULL analog).
+	 *
+	 * The fork is bounded by the table's rows, not its highest row number, and
+	 * a fork past the bound is truncated unless VACUUM (TRUNCATE false) or the
+	 * vacuum_truncate reloption says not to, as for heap's trailing pages
+	 * (#2313). core resolved params->truncate from the reloption already.
 	 */
-	uint64		visibleRows = PgColumnarVMSetVisibleForRelation(rel);
+	BlockNumber vmTruncateTo = InvalidBlockNumber;
+	uint64		visibleRows =
+		PgColumnarVMSetVisibleForRelation(rel,
+										  params->truncate != VACOPTVALUE_DISABLED
+										  ? &vmTruncateTo : NULL);
 
 	/*
 	 * Record the result where the planner can see it (#507).
@@ -2470,6 +2479,16 @@ pgcolumnar_relation_vacuum(Relation rel, COLUMNAR_VACUUM_PARAMS params,
 	 */
 	pgcolumnar_leave_lazy_vacuum();
 	PgColumnarRetireFullyDeletedGroups(rel);
+
+	/*
+	 * Shrink an oversized VM fork (#2313) only now, out of PROC_IN_VACUUM:
+	 * its AccessExclusiveLock is WAL-logged for standbys at wal_level >=
+	 * replica, which assigns an xid, and an xid hidden by PROC_IN_VACUUM is
+	 * the hazard pgcolumnar_leave_lazy_vacuum describes. The bound was taken
+	 * before the retirement, so it still covers every bit set above.
+	 */
+	if (vmTruncateTo != InvalidBlockNumber)
+		PgColumnarTruncateVMFork(rel, vmTruncateTo);
 }
 
 /* -------------------------------------------------------------------------
