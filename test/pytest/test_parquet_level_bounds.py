@@ -311,7 +311,7 @@ def test_the_required_page_carries_level_bytes(request, expect):
                 "premise: the REQUIRED page carries 3 level bytes, and its control none")
 
 
-def test_every_oracle_table_holds_the_rows_pyarrow_read(request, expect):
+def test_every_level_oracle_table_holds_the_rows_pyarrow_read(request, expect):
     r = _lvl(request, expect)
     if r is None:
         return
