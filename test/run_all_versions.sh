@@ -52,6 +52,7 @@ SUITES=(
 	approx_aggregates
 	arrow_export
 	arrow_import
+	arrow_import_codec
 	arrow_nested
 	arrow_nested_import
 	audit

@@ -18,6 +18,26 @@ true until the next version shipped.
 
 ### Added
 
+- `import_arrow` reads Arrow files whose record-batch bodies are compressed with
+  `LZ4_FRAME` or `ZSTD`, and dictionary-encoded columns (#2117). Both were refused
+  with 0A000, so the default output of `pyarrow.feather.write_feather`
+  (LZ4_FRAME), and a pandas categorical or an R factor column, could not be
+  imported. Each buffer is decompressed by the length it claims. A buffer stored
+  raw behind a length of -1 is read as it is, and a ZSTD frame need not state
+  its content size. A length below -1 or above 1 GB, one the compressed
+  bytes cannot produce (an LZ4 frame expands at most 256 times, a ZSTD frame 32768
+  times), or an output of another length is refused with XX001 before the value is
+  read. A codec the build has no library for is refused with 0A000, naming the
+  codec. A DictionaryBatch is decoded once into the fields that use its id, nested
+  ones included, with int8 to int64 indices, signed or unsigned; in the stream
+  format a delta appends to the dictionary and a later batch replaces it. An index
+  outside the dictionary, and a DictionaryBatch for an id no field uses, are
+  refused with XX001. docs/sql-reference.md, docs/how-to.md, docs/limitations.md.
+  `test/arrow_import_codec.sh` and `test_arrow_import_codec.py`, with fixtures
+  from `test/arrow_codec_fixtures.py`; `arrow_import`'s two refusal arms now
+  assert the values import; the Arrow fuzzer's corpus gains compressed and
+  dictionary seeds.
+
 - `VACUUM FULL` and `CLUSTER` rewrite a columnar table, and so does `REPACK` on
   PostgreSQL 19 (#2103). The `relation_copy_for_cluster` callback raised
   `columnar: CLUSTER and VACUUM FULL are not supported yet`, so `vacuumdb --full`

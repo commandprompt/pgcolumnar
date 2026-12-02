@@ -1089,6 +1089,26 @@ format. The function reads the stream inside an IPC file and ignores its footer.
 A message or body length larger than the rest of the file is refused with
 `XX001` before any memory is allocated for it.
 
+A record batch body compressed with `LZ4_FRAME` or `ZSTD` is decompressed, so
+the default output of `pyarrow.feather.write_feather`, which uses `LZ4_FRAME`,
+imports (#2117). A buffer stored uncompressed inside a compressed body, behind
+a length of `-1`, is read as it is. Each codec needs its library in the build,
+as the `lz4` and `zstd` table codecs do. A build without one refuses a file
+compressed with that codec with `0A000`, and the message names the codec. A
+buffer is refused with `XX001` when it claims an uncompressed length below `-1`
+or above 1 GB. It is refused too when its compressed bytes cannot produce the
+length it claims, or do not decompress to exactly that length.
+
+A dictionary-encoded column is decoded to its values, for any value type the
+target column accepts. The index can be an `int8`, `int16`, `int32` or
+`int64`, signed or unsigned. pandas writes a categorical column this way, and
+R a factor. A dictionary can sit inside a list, and a dictionary's values can
+themselves be dictionary-encoded. In the stream format a dictionary can be
+extended by a delta or replaced by a later `DictionaryBatch`. A NULL index, or
+an index of a NULL dictionary value, stores NULL. An index outside the
+dictionary, and a `DictionaryBatch` whose id no field uses, are refused with
+`XX001`.
+
 Temporal columns are read in the unit the file declares, not the unit
 `export_arrow` writes. A `date` column accepts `date32` and `date64`. A `time`
 column accepts `time32` in seconds or milliseconds, and `time64` in microseconds

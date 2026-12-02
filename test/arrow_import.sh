@@ -478,12 +478,14 @@ PY
 			-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "$1" 2>&1)"
 		case "$out" in *ERROR:*) sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p' <<<"$out" | head -1;; *) echo ok;; esac
 	}
-	check "reject dictionary-encoded file" \
-		"$(ai_refusal "SELECT pgcolumnar.import_arrow('ri_d', '$DICTF')")" \
-		"0A000 columnar.import_arrow does not support dictionary-encoded Arrow files"
+	# The reader refused a DictionaryBatch with 0A000 until #2117. It decodes the
+	# dictionary now, so the file imports its values.
+	check "a dictionary-encoded file imports its values, where it was refused with 0A000 (#2117)" \
+		"$(ai_refusal "SELECT pgcolumnar.import_arrow('ri_d', '$DICTF')")|$(q "SELECT string_agg(c, ',' ORDER BY c) FROM ri_d")" \
+		"ok|a,a,b,b"
 
-	# A compressed record-batch body (#1341): the reader takes uncompressed bodies
-	# only, and must say so rather than decode compressed bytes as values.
+	# A compressed record-batch body (#1341). The reader refused it with 0A000
+	# until #2117, and decompresses it now.
 	ZIPF="$PGC_WORKDIR/compressed.arrows"
 	ZIPCODEC="$(python3 - "$ZIPF" <<'PY'
 import sys, pyarrow as pa, pyarrow.ipc as ipc
@@ -499,9 +501,9 @@ PY
 	psql_run "CREATE TABLE ri_z (a bigint) USING pgcolumnar;"
 	check "premise: this pyarrow writes a compressed body (zstd or lz4)" \
 		"$(case "$ZIPCODEC" in zstd|lz4) echo codec;; *) echo "none ($ZIPCODEC)";; esac)" "codec"
-	check "reject a compressed record-batch body" \
-		"$(ai_refusal "SELECT pgcolumnar.import_arrow('ri_z', '$ZIPF')")|$(q 'SELECT count(*) FROM ri_z')" \
-		"0A000 columnar.import_arrow does not support compressed Arrow bodies|0"
+	check "a compressed record-batch body imports its values, where it was refused with 0A000 (#2117)" \
+		"$(ai_refusal "SELECT pgcolumnar.import_arrow('ri_z', '$ZIPF')")|$(q 'SELECT count(*) || '"'/'"' || sum(a) FROM ri_z')" \
+		"ok|1000/499500"
 
 	# ---- temporal carriers and units (#864, #865) -----------------------------
 	#
@@ -1003,9 +1005,9 @@ PY
 		"$(tu_value tu_struct_ns tu_st)" "(7,\"2000-01-01 00:00:00\")"
 else
 	for _ai_types in \
-			"reject dictionary-encoded file" \
+			"a dictionary-encoded file imports its values, where it was refused with 0A000 (#2117)" \
 			"premise: this pyarrow writes a compressed body (zstd or lz4)" \
-			"reject a compressed record-batch body" \
+			"a compressed record-batch body imports its values, where it was refused with 0A000 (#2117)" \
 			"premise: the exporter's own timestamp unit still imports correctly" \
 			"premise: and its own time unit does too" \
 			"premise: and a date32 carrier, which shares Arrow's tag 8 with date64" \

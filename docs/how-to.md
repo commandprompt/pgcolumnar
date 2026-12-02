@@ -1013,7 +1013,10 @@ SELECT pgcolumnar.export_arrow('events', '/data/events.arrows');
 SELECT pgcolumnar.import_arrow('events', '/data/events.arrows');
 ```
 
-`import_arrow` reads a file in the IPC file format, or Feather v2, the same way:
+`import_arrow` reads a file in the IPC file format, or Feather v2, the same way.
+It reads a body compressed with LZ4 or ZSTD, and a dictionary-encoded column.
+So the default output of `pyarrow.feather.write_feather` imports as written, and
+so does a pandas categorical column:
 
 <!-- doc-run: needs: an Arrow IPC file or Feather v2 file -->
 ```sql

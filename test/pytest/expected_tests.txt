@@ -3053,4 +3053,11 @@ guard_tests 915
 # and transaction-block controls, older snapshots and an immediate stop. test_native_repack.py stays one test and
 # test_rewrite_storage_oid.py keeps its cases: their VACUUM FULL and CLUSTER arms changed what they assert. By
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7645
+# cluster_tests 7645 -> 7693 for #2117's 46 tests in the new test_arrow_import_codec.py, one per check: eight
+# premises on the fixtures, LZ4_FRAME and ZSTD bodies in the stream and file formats with buffers stored raw behind
+# -1, a ZSTD frame without a content size, pyarrow's default Feather output, dictionaries of strings, int64s and dates
+# with NULLs, every index type, a delta and a replacement, nested dictionaries, the fourteen malformed files and the
+# crash count; and 2 in test_arrow_import.py, whose two refusal arms now assert the values import, each in a test of
+# its own so one red cannot hide the other. By collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+cluster_tests 7693
