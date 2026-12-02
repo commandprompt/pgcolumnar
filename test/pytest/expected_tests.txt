@@ -2995,4 +2995,10 @@ guard_tests 915
 # deadlock a writer; inside REPEATABLE READ it refuses past its snapshot (40001); it works around an open DELETE;
 # it refuses with a pending deferred trigger (55006); and the argument checks, by collection over the cluster files
 # (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7214
+# cluster_tests 7214 -> 7312 for #2317's 98 tests in the new test_cursor_table_in_use.py: two premises, and for
+# each of twelve arms (six cursor shapes, the custom scan on and off) a plan premise, TRUNCATE, ALTER COLUMN TYPE,
+# CREATE INDEX and CLUSTER under an open cursor, TRUNCATE after FETCH ALL, the cursor's answer, and DDL after CLOSE
+# (96), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7312 -> 7316 for the review of #2321: per node, a cursor closed before COMMIT and one open at COMMIT
+# leave no relcache reference leak warning (4), by collection over the cluster files.
+cluster_tests 7316

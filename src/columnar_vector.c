@@ -612,6 +612,7 @@ typedef struct PgColumnarAggScanState
 	Oid			relid;			/* base relation to scan */
 	List	   *quals;			/* restriction clauses (original varnos) */
 	Index		scanrelid;		/* their range-table index */
+	Relation	heldRel;		/* relid, open from Begin to End (#2317) */
 
 	PgColumnarAggSpec *specs;
 	int			naggs;
@@ -774,6 +775,7 @@ typedef struct PgColumnarGroupAggScanState
 	Oid			relid;			/* base relation to scan */
 	List	   *quals;			/* WHERE clauses (original varnos) */
 	Index		scanrelid;		/* their range-table index */
+	Relation	heldRel;		/* relid, open from Begin to End (#2317) */
 
 	int			nkeys;
 	PgColumnarGroupKey *keys;
@@ -3413,7 +3415,18 @@ PgColumnarBeginAggScan(CustomScanState *node, EState *estate, int eflags)
 	state->done = false;
 	state->haveStats = false;
 
+	/*
+	 * The relation stays open until End, as a Seq Scan's does (#2317). This
+	 * node has scanrelid 0, so core never opens its base relation, and this
+	 * reference is the only one the portal holds. CheckTableNotInUse counts
+	 * relcache references: Begin used to close the relation before returning,
+	 * so an open cursor over this node did not count as a user of the table,
+	 * and TRUNCATE, ALTER TABLE ... TYPE, CREATE INDEX and CLUSTER ran under
+	 * it in the same transaction. End closes it with NoLock, leaving the lock
+	 * to the transaction, as core does.
+	 */
 	rel = table_open(state->relid, AccessShareLock);
+	state->heldRel = rel;
 	tupdesc = RelationGetDescr(rel);
 
 	/*
@@ -3529,10 +3542,7 @@ PgColumnarBeginAggScan(CustomScanState *node, EState *estate, int eflags)
 	}
 
 	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
-	{
-		table_close(rel, AccessShareLock);
 		return;
-	}
 
 	/*
 	 * Guard the native format version before folding any aggregate (#240). The
@@ -3600,8 +3610,6 @@ PgColumnarBeginAggScan(CustomScanState *node, EState *estate, int eflags)
 			: NULL;
 
 	}
-
-	table_close(rel, AccessShareLock);
 }
 
 /*
@@ -5505,6 +5513,11 @@ PgColumnarEndAggScan(CustomScanState *node)
 		MemoryContextDelete(state->joinFoldContext);
 		state->joinFoldContext = NULL;
 	}
+	if (state->heldRel != NULL)
+	{
+		table_close(state->heldRel, NoLock);
+		state->heldRel = NULL;
+	}
 	/* the reader is ended inside PgColumnarExecAggScan; the memory contexts are
 	 * children of es_query_cxt and freed with it */
 }
@@ -5850,7 +5863,9 @@ PgColumnarBeginGroupAggScan(CustomScanState *node, EState *estate, int eflags)
 	state->entries = NULL;
 	state->haveStats = false;
 
+	/* open until End, as in PgColumnarBeginAggScan (#2317) */
 	rel = table_open(state->relid, AccessShareLock);
+	state->heldRel = rel;
 	basedesc = RelationGetDescr(rel);
 
 	/*
@@ -5937,10 +5952,7 @@ PgColumnarBeginGroupAggScan(CustomScanState *node, EState *estate, int eflags)
 	state->batchFolded = false;
 
 	if (eflags & EXEC_FLAG_EXPLAIN_ONLY)
-	{
-		table_close(rel, AccessShareLock);
 		return;
-	}
 
 	/* guard the native format before decoding any value (#240) */
 	PgColumnarCheckNativeFormatVersion(PgColumnarStorageId(rel),
@@ -5990,8 +6002,6 @@ PgColumnarBeginGroupAggScan(CustomScanState *node, EState *estate, int eflags)
 			spec->typlen = att->attlen;
 		}
 	}
-
-	table_close(rel, AccessShareLock);
 }
 
 /*
@@ -7528,6 +7538,11 @@ PgColumnarEndGroupAggScan(CustomScanState *node)
 	if (state->mergePending != NULL)
 		ExecDropSingleTupleTableSlot(state->mergePending);
 	state->mergeInSlot = state->mergePending = NULL;
+	if (state->heldRel != NULL)
+	{
+		table_close(state->heldRel, NoLock);
+		state->heldRel = NULL;
+	}
 	/* the memory contexts are children of es_query_cxt and freed with it */
 }
 
