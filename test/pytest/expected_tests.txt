@@ -3141,4 +3141,7 @@ guard_tests 931
 # inferred partition column under name binding with the list in another order, match_by name_ci and position with
 # hive_partitioning, the foreign table with both options, and the partition-key collision under name and name_ci,
 # by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 8197
+# cluster_tests 8197 -> 8201 for #2338 B1: 4 in test_objstore_listing.py, an exact S3:// key read through
+# read_parquet (one more parameter), with hive_partitioning on, through a foreign table, and the HV004 refusal of an
+# exact-key root's own dt= under S3:// as under s3://. By collection.
+cluster_tests 8201

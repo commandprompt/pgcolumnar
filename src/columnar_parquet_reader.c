@@ -8104,8 +8104,33 @@ pq_percent_decode(const char *src, const char *file)
 }
 
 /*
+ * The part of a file's path after the partition root, or NULL when the file
+ * does not start with the root. A remote scheme is compared without case: the
+ * root folds it (pq_partition_root), and so does every key a listing returns,
+ * but an exact key is read as written, with no LIST (pq_resolve_paths), so its
+ * path can keep S3:// or HTTPS:// while its root is s3:// or https://. After
+ * the scheme the comparison keeps case, as S3 keys and local paths do.
+ */
+static const char *
+pq_partition_rel(const char *root, const char *file)
+{
+	size_t		rootlen = strlen(root);
+	const char *colon = strstr(root, "://");
+	size_t		schemelen = 0;
+
+	if (colon != NULL && PgColumnarPathIsRemote(root))
+		schemelen = (colon - root) + 3;
+	if (strlen(file) < rootlen ||
+		pg_strncasecmp(file, root, schemelen) != 0 ||
+		strncmp(file + schemelen, root + schemelen, rootlen - schemelen) != 0)
+		return NULL;
+	return file + rootlen;
+}
+
+/*
  * The directory part of a file's path below the partition root, as a palloc'd
- * string of '/'-separated components (possibly empty).
+ * string of '/'-separated components (possibly empty), or NULL when the file
+ * is not under the root and `strict` is false.
  *
  * Only the directory components between the declared root and the file are
  * partition components. Scanning the whole absolute path would let a component
@@ -8114,23 +8139,28 @@ pq_percent_decode(const char *src, const char *file)
  * dt=2026-01-02.parquet set "dt" from its own basename.
  */
 static char *
-pq_partition_dirs(const char *root, const char *file)
+pq_partition_dirs(const char *root, const char *file, bool strict)
 {
-	size_t		rootlen = strlen(root);
-	const char *rel;
+	const char *rel = pq_partition_rel(root, file);
 	char	   *work;
 	char	   *base;
 
 	/*
-	 * Every file comes from listing the root (pq_resolve_paths and
-	 * pq_partition_root fold, alias and unescape the path the same way), so
-	 * each starts with it. Should one not, its whole path would count, and a
-	 * key=value above the root would silently change the rows: refuse instead.
+	 * Every file comes from listing the root or is the root itself
+	 * (pq_resolve_paths and pq_partition_root fold, alias and unescape the
+	 * path the same way), so each starts with it. Should one not, its whole
+	 * path would count, and a key=value above the root would silently change
+	 * the rows: refuse when the columns are read from the path. The hint with
+	 * hive_partitioning off passes strict = false, as a hint must never fail
+	 * a read that would succeed without it.
 	 */
-	if (strncmp(file, root, rootlen) != 0)
+	if (rel == NULL)
+	{
+		if (!strict)
+			return NULL;
 		elog(ERROR, "file \"%s\" is not under the partition root \"%s\"",
 			 file, root);
-	rel = file + rootlen;
+	}
 	work = pstrdup(rel);
 	base = strrchr(work, '/');
 	if (base != NULL)
@@ -8244,7 +8274,7 @@ pq_hive_partition_mask(List *files, const char *root, TupleDesc tupdesc,
 	*ncols = 0;
 	foreach(lc, files)
 	{
-		char	   *work = pq_partition_dirs(root, (const char *) lfirst(lc));
+		char	   *work = pq_partition_dirs(root, (const char *) lfirst(lc), true);
 		char	   *save = NULL;
 		char	   *comp;
 
@@ -8320,7 +8350,7 @@ pqfdw_partition_values(const char *root, const char *file, TupleDesc tupdesc,
 					   const bool *partMask, Datum *vals, bool *have,
 					   bool *isnull, bool inferred)
 {
-	char	   *work = pq_partition_dirs(root, file);
+	char	   *work = pq_partition_dirs(root, file, true);
 	char	   *comp;
 	char	   *save = NULL;
 	int			i;
@@ -8456,9 +8486,12 @@ static const char *
 pq_hive_hint_column(const PqFile *pf, TupleDesc tupdesc, const char *root,
 					const char *file, PqMatchBy match)
 {
-	char	   *work = pq_partition_dirs(root, file);
+	char	   *work = pq_partition_dirs(root, file, false);
 	char	   *save = NULL;
 	char	   *comp;
+
+	if (work == NULL)
+		return NULL;
 
 	for (comp = strtok_r(work, "/", &save); comp != NULL;
 		 comp = strtok_r(NULL, "/", &save))

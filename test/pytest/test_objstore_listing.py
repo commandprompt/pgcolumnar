@@ -492,9 +492,15 @@ def osl(pgc_cluster):
                     "glb/*.parquet", "glb/_*.parquet", "glb/.*.parquet", "glb/"):
             r["named " + sub] = _row(dsn, f"SELECT count(*), sum(id) FROM pgcolumnar.read_parquet("
                                           f"'s3://{BUCKET}/{sub}') AS t(id int8)")
-        for sub in ("_landing/", "_landing/*.parquet", "glb/[A_]*.parquet"):
+        for sub in ("_landing/", "_landing/*.parquet", "glb/[A_]*.parquet", "_landing/a.parquet"):
             r["named S3://" + sub] = _row(dsn, f"SELECT count(*), sum(id) FROM pgcolumnar.read_parquet("
                                                f"'S3://{BUCKET}/{sub}') AS t(id int8)")
+        # an exact key keeps its upper-case scheme; with hive on, its root is compared strictly
+        r["hive exact"] = ", ".join(
+            f"{sch} " + _row(dsn, f"SELECT count(*), sum(id) FROM pgcolumnar.read_parquet("
+                                  f"'{sch}://{BUCKET}/hive/dt=2026-01-01/part.parquet', hive_partitioning => true) "
+                                  "AS t(id int8)")
+            for sch in ("s3", "S3"))
 
         # #1785: an exact key that holds *, ? or [ is looked up literally first
         for scheme, sub in LITERAL_READS:
@@ -512,6 +518,10 @@ def osl(pgc_cluster):
         n = _list_requests(s3log)
         r["exact lists"] = str(n) if isinstance(n, int) else n
         r["exact logged"] = _key_fetched(s3log, f"/{BUCKET}/lst/part-0000.parquet")
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(f"CREATE FOREIGN TABLE fexact_uc (id int8) SERVER s3srv "
+                      f"OPTIONS (path 'S3://{BUCKET}/_landing/a.parquet')")
+        r["exact uc fdw"] = _row(dsn, "SELECT count(*), sum(id) FROM fexact_uc")
 
         with psycopg.connect(dsn, autocommit=True) as c:
             c.execute(f"CREATE FOREIGN TABLE fhive (id int8, dt date) SERVER s3srv "
@@ -548,6 +558,15 @@ def osl(pgc_cluster):
         r["alias hive root"] = _refusal(dsn, "SELECT count(*) FROM fhive_root",
                                         f'file "s3://{BUCKET}/hive/dt=2026-01-01/part.parquet" has no "dt=" '
                                         'directory component', " naming the s3:// file")
+        with psycopg.connect(dsn, autocommit=True) as c:
+            # two names: an unquoted fhive_exact_S3 would fold to fhive_exact_s3
+            for sch, tag in (("s3", "lc"), ("S3", "uc")):
+                c.execute(f"CREATE FOREIGN TABLE fhive_exact_{tag} (id int8, dt date) SERVER s3srv "
+                          f"OPTIONS (path '{sch}://{BUCKET}/hive/dt=2026-01-01/part.parquet', partition_columns 'dt')")
+        r["hive exact fdw"] = ", ".join(
+            f"{sch} " + _refusal(dsn, f"SELECT count(*) FROM fhive_exact_{tag}", 'has no "dt=" directory component',
+                                 " naming dt")
+            for sch, tag in (("s3", "lc"), ("S3", "uc")))
         r["alias missing"] = _refusal(dsn, f"SELECT count(*) FROM pgcolumnar.read_parquet("
                                            f"'s3a://{BUCKET}/lst/nope.parquet') AS t(id int8)",
                                       f'"s3://{BUCKET}/lst/nope.parquet" does not exist', " by its s3:// URL")
@@ -707,6 +726,7 @@ def test_a_remote_glob_matches_only_the_top_level_parts(request, expect):
      "an upper-case scheme glob S3://.../_landing/*.parquet matches as s3:// does"),
     ("S3://glb/[A_]*.parquet", "5 60",
      "an upper-case scheme glob S3://.../glb/[A_]*.parquet is case-sensitive after the scheme"),
+    ("S3://_landing/a.parquet", "3 6", "an upper-case scheme exact key S3://.../_landing/a.parquet reads as s3:// does"),
 ])
 def test_hidden_names_are_judged_below_the_named_prefix_and_globs_match_as_local(request, expect, sub, want, name):
     """#1784: a prefix or glob the user names may itself start with '_' or '.'."""
@@ -849,6 +869,30 @@ def test_hive_over_an_upper_case_s3a_prefix_stamps_the_partition_column(request,
     if r is not None:
         expect.text(r["alias hive"], "2026-01-01 3\n2026-01-02 3",
                     "Hive over an S3A:// prefix stamps the partition column")
+
+
+def test_with_hive_on_an_upper_case_scheme_exact_key_reads_as_lower_case_does(request, expect):
+    """#2338 B1: an exact key is read as written, so its file keeps S3:// while the
+    root folds to s3://; with hive on the root is compared strictly."""
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["hive exact"], "s3 3 6, S3 3 6",
+                    "with hive_partitioning on, an upper-case scheme exact key "
+                    "S3://.../hive/dt=2026-01-01/part.parquet reads as s3:// does")
+
+
+def test_a_foreign_table_on_an_upper_case_scheme_exact_key_reads(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["exact uc fdw"], "3 6",
+                    "a foreign table on an upper-case scheme exact key S3://.../_landing/a.parquet reads as s3:// does")
+
+
+def test_an_upper_case_exact_key_fdw_roots_own_component_is_refused_hv004(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["hive exact fdw"], "s3 HV004 naming dt, S3 HV004 naming dt",
+                    "an upper-case S3:// exact-key FDW root's own dt= component is refused HV004, as with s3://")
 
 
 def test_an_s3a_fdw_roots_own_component_is_not_a_partition_value(request, expect):
