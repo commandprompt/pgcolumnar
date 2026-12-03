@@ -318,8 +318,8 @@ check_text "premise: parallelism is off, so a scan order is a fact about the lay
 # that is not made to cluster_hilbert()'s reddens here.
 
 psql_run "CREATE TABLE sur (c1 int, c2 int, c3 int, c4 int, c5 int,
-                            c6 int, c7 int, c8 int, c9 int, txt text) USING pgcolumnar;"
-psql_run "INSERT INTO sur SELECT g,g,g,g,g,g,g,g,g,'t'||g FROM generate_series(1,2000) g;"
+                            c6 int, c7 int, c8 int, c9 int, txt text, js jsonb) USING pgcolumnar;"
+psql_run "INSERT INTO sur SELECT g,g,g,g,g,g,g,g,g,'t'||g,'{}' FROM generate_series(1,2000) g;"
 check_num "premise: the refusal fixture holds rows, so a refusal is not an empty-table artifact" \
 	"$(q 'SELECT count(*) FROM sur;')" "2000"
 
@@ -358,7 +358,8 @@ check_text "premise: h_other holds EXECUTE on all four verbs, so a 42501 below c
 # given byte-identical arguments; two hand-written call sites are how a "same
 # input" comparison stops being one.
 ARGS_OK="'sur','c1','c2'"
-ARGS_TEXT="'sur','txt'"
+# jsonb, not text: text became a clustering key in #2111.
+ARGS_UNSUP="'sur','js'"
 ARGS_NINE="'sur','c1','c2','c3','c4','c5','c6','c7','c8','c9'"
 # Zero columns is spelled with an explicit empty array. Bare
 # pgcolumnar.cluster('sur') does not resolve at all -- measured 42883, not
@@ -373,7 +374,7 @@ ARGS_ZERO="'sur', VARIADIC ARRAY[]::name[]"
 #   22023  ERRCODE_INVALID_PARAMETER_VALUE, too many / no clustering columns
 for _case in \
 	"non-owner|h_other|$ARGS_OK|42501" \
-	"a text clustering column|postgres|$ARGS_TEXT|0A000" \
+	"a jsonb clustering column|postgres|$ARGS_UNSUP|0A000" \
 	"nine clustering columns|postgres|$ARGS_NINE|22023" \
 	"zero clustering columns|postgres|$ARGS_ZERO|22023"
 do

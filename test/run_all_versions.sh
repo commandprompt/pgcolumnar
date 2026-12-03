@@ -74,6 +74,7 @@ SUITES=(
 	catalog_natts
 	catalog_plan_index
 	catalog_scan_index
+	cluster_key_types
 	collation_change
 	column_extent
 	column_projection
