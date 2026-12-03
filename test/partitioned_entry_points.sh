@@ -25,6 +25,8 @@ psql_run "CREATE TABLE p (ts timestamptz, v int) PARTITION BY RANGE (ts);
 CREATE TABLE p1 PARTITION OF p FOR VALUES FROM ('2026-01-01') TO ('2026-02-01') USING pgcolumnar;
 INSERT INTO p SELECT '2026-01-01'::timestamptz + g * interval '1 minute', g FROM generate_series(1, 1000) g;
 SELECT pgcolumnar.set_options('p1', ttl_column => 'ts', ttl_interval => '1 day');
+CREATE INDEX p_v ON p (v);
+CREATE VIEW vv AS SELECT 1 AS x;
 CREATE ROLE pep_peon LOGIN;
 GRANT USAGE ON SCHEMA pgcolumnar TO pep_peon;"
 
@@ -51,6 +53,19 @@ refusal() {
 		*"each partition"*"pg_partition_tree('public.$rel')"*) hint=yes ;;
 	esac
 	echo "${state:-none}|partitioned:$part|hint:$hint"
+}
+
+# not_columnar SQL REL -> SQLSTATE|not-columnar:yes/no|partition-hint:yes/no
+# not-columnar: the message is the old 'relation "REL" is not a columnar table'.
+# partition-hint: any HINT naming pg_partition_tree.
+not_columnar() {
+	local out state nc=no ph=no
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -qtA -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "$1" 2>&1)" && { echo ok; return; }
+	state="$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\):.*/\1/p' <<<"$out" | head -1)"
+	grep -q "^ERROR:  [0-9A-Z]\{5\}: relation \"$2\" is not a columnar table" <<<"$out" && nc=yes
+	case "$(sed -n 's/^HINT:  //p' <<<"$out")" in *pg_partition_tree*) ph=yes ;; esac
+	echo "${state:-none}|not-columnar:$nc|partition-hint:$ph"
 }
 
 # --- premises: the leaf is a columnar table these functions accept ----------------
@@ -97,6 +112,17 @@ check "a role that may not read the partitioned table gets 42501 from get_storag
 	"$(refusal pep_peon "SELECT pgcolumnar.get_storage_id('p');")" "42501|partitioned:no|hint:no"
 check "a role that does not own the partitioned table gets 42501 from expire, not the partition hint" \
 	"$(refusal pep_peon "SELECT pgcolumnar.expire('p');")" "42501|partitioned:no|hint:no"
+
+# --- only a partitioned table is called one ------------------------------------
+# A partitioned index and a view have no storage of their own either, but they are
+# not partitioned tables: they keep the old refusal, with no partition hint.
+check "premise: p_v is a partitioned index and vv a view" \
+	"$(q "SELECT string_agg(relname || ':' || relkind::text, ',' ORDER BY relname) FROM pg_class WHERE relname IN ('p_v', 'vv');")" \
+	"p_v:I,vv:v"
+check "a partitioned index keeps get_storage_id's 42809 refusal as not a columnar table, with no partition hint" \
+	"$(not_columnar "SELECT pgcolumnar.get_storage_id('p_v');" p_v)" "42809|not-columnar:yes|partition-hint:no"
+check "a view keeps the 42809 refusal of stats as not a columnar table, with no partition hint" \
+	"$(not_columnar "SELECT * FROM pgcolumnar.stats('vv');" vv)" "42809|not-columnar:yes|partition-hint:no"
 
 # The partition's rows are all past its retention of 1 day, so a refusal that came
 # after the work would have dropped them.

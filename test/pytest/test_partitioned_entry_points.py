@@ -30,6 +30,20 @@ def _hint(dsn, sql):
         return e.diag.message_hint or ""
 
 
+def _not_columnar(dsn, sql, rel):
+    """-> SQLSTATE|not-columnar:yes/no|partition-hint:yes/no, or "ok" when sql ran.
+    not-columnar: the message is the old 'relation "REL" is not a columnar table'.
+    partition-hint: any HINT naming pg_partition_tree."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(sql)
+        return "ok"
+    except psycopg.Error as e:
+        nc = "yes" if (e.diag.message_primary or "") == f'relation "{rel}" is not a columnar table' else "no"
+        ph = "yes" if "pg_partition_tree" in (e.diag.message_hint or "") else "no"
+        return f"{e.sqlstate or 'none'}|not-columnar:{nc}|partition-hint:{ph}"
+
+
 def _refusal(dsn, sql, rel="p"):
     """-> SQLSTATE|partitioned:yes/no|hint:yes/no, or "ok" when sql ran.
     partitioned: the message says the relation is a partitioned table.
@@ -65,6 +79,8 @@ def pep(pgc_cluster):
             c.execute("INSERT INTO p SELECT '2026-01-01'::timestamptz + g * interval '1 minute', g "
                       "FROM generate_series(1, 1000) g")
             c.execute("SELECT pgcolumnar.set_options('p1', ttl_column => 'ts', ttl_interval => '1 day')")
+            c.execute("CREATE INDEX p_v ON p (v)")
+            c.execute("CREATE VIEW vv AS SELECT 1 AS x")
             c.execute(f"GRANT USAGE ON SCHEMA pgcolumnar TO {PEON}")
             r["rows"] = c.execute("SELECT count(*) FROM p1").fetchone()[0]
             vals = c.execute("SELECT (SELECT count(*) > 0 FROM pgcolumnar.stats('p1')),"
@@ -87,6 +103,11 @@ def pep(pgc_cluster):
             r["peon stats"] = _refusal(peon, "SELECT * FROM pgcolumnar.stats('p')")
             r["peon storage id"] = _refusal(peon, "SELECT pgcolumnar.get_storage_id('p')")
             r["peon expire"] = _refusal(peon, "SELECT pgcolumnar.expire('p')")
+            r["no storage kinds"] = c.execute(
+                "SELECT string_agg(relname || ':' || relkind::text, ',' ORDER BY relname) FROM pg_class"
+                " WHERE relname IN ('p_v', 'vv')").fetchone()[0]
+            r["index storage id"] = _not_columnar(dsn, "SELECT pgcolumnar.get_storage_id('p_v')", "p_v")
+            r["view stats"] = _not_columnar(dsn, "SELECT * FROM pgcolumnar.stats('vv')", "vv")
             r["p1 kept"] = c.execute("SELECT count(*) FROM p1").fetchone()[0]
             r["leaf expire"] = (_refusal(dsn, "SELECT pgcolumnar.expire('p1')") + "|"
                                 + str(c.execute("SELECT count(*) FROM p1").fetchone()[0]))
@@ -197,6 +218,22 @@ def test_get_storage_id_privilege_comes_first(pep, expect):
 def test_expire_privilege_comes_first(pep, expect):
     expect.text(pep["peon expire"], "42501|partitioned:no|hint:no",
                 "a role that does not own the partitioned table gets 42501 from expire, not the partition hint")
+
+
+# ---- only a partitioned table is called one: a partitioned index and a view
+# have no storage of their own either, and keep the old refusal with no hint
+def test_the_no_storage_relations_are_an_index_and_a_view(pep, expect):
+    expect.text(pep["no storage kinds"], "p_v:I,vv:v", "premise: p_v is a partitioned index and vv a view")
+
+
+def test_a_partitioned_index_is_not_called_a_partitioned_table(pep, expect):
+    expect.text(pep["index storage id"], "42809|not-columnar:yes|partition-hint:no",
+                "a partitioned index keeps get_storage_id's 42809 refusal as not a columnar table, with no partition hint")
+
+
+def test_a_view_is_not_called_a_partitioned_table(pep, expect):
+    expect.text(pep["view stats"], "42809|not-columnar:yes|partition-hint:no",
+                "a view keeps the 42809 refusal of stats as not a columnar table, with no partition hint")
 
 
 # ---- the partition's rows are all past its retention of 1 day, so a refusal that
