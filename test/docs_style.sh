@@ -902,9 +902,12 @@ check "the conf-in-sql guard reads indented and upper-case sql fences, and only 
 _conf_in_sql="$(conf_in_sql $docs)"
 check "no sql block in the documents holds a postgresql.conf line" "${_conf_in_sql:-none}" "none"
 
-# THE FILE parallel_copy READS IS COPY TEXT FORMAT (#2093). The how-to loaded
-# /data/events.csv with COPY (FORMAT csv, HEADER true) and then gave the same file to
-# parallel_copy, which reads text format only, so the header row failed as data.
+# THE FILE parallel_copy READS (#2093, #2110). The how-to loaded /data/events.csv
+# with COPY (FORMAT csv, HEADER true) and then gave the same file to parallel_copy,
+# which read text format only, so the header row failed as data. parallel_copy now
+# takes COPY's options, so the example reads that CSV file, and it must pass the same
+# format and header the COPY example does: without them the header fails as data
+# again. A call is everything from parallel_copy( to its semicolon, across lines.
 # _section_of FILE HEADING: the rendered text from that heading to the next one.
 _section_of() {
 	_md "$1" | awk -v h="$2" 'index($0, h) == 1 {f=1; print; next} f && /^#/ && !c {exit} /^```/ {c=!c} f {print}'
@@ -914,9 +917,22 @@ _csv_paths="$(printf '%s\n' "$_howto_load" | grep -i 'FORMAT csv' | grep -o "'/[
 _pc_paths="$(printf '%s\n' "$_howto_load" | grep 'parallel_copy(' | grep -o "'/[^']*'" | LC_ALL=C sort -u)"
 check "premise: the how-to's load section names a CSV file and a parallel_copy file" \
 	"$([ -n "$_csv_paths" ] && [ -n "$_pc_paths" ] && echo yes || echo "no (csv [$_csv_paths] parallel_copy [$_pc_paths])")" "yes"
-_shared="$(LC_ALL=C comm -12 <(printf '%s\n' "$_csv_paths") <(printf '%s\n' "$_pc_paths") | tr '\n' ' ' | sed 's/ $//')"
-check "the how-to's parallel_copy example does not read the CSV file its COPY example loads" \
-	"${_shared:-none}" "none"
+_pc_csv_calls() {	# -> "ok N" for N calls that read a CSV path with both options, else the bad paths
+	local call path n=0 bad=""
+	while IFS= read -r call; do
+		path="$(grep -o "'/[^']*'" <<<"$call")"
+		path="${path%%$'\n'*}"
+		[ -n "$path" ] && grep -qxF -- "$path" <<<"$_csv_paths" || continue
+		if [[ $call == *"format => 'csv'"* && $call == *"header => true"* ]]; then
+			n=$((n + 1))
+		else
+			bad="$bad $path"
+		fi
+	done < <(printf '%s\n' "$_howto_load" | tr '\n' ' ' | grep -o "parallel_copy([^;]*;")
+	if [ -n "$bad" ]; then echo "without format csv and header:$bad"; else echo "ok $n"; fi
+}
+check "the how-to's parallel_copy example reads the CSV file its COPY example loads, with format => 'csv' and header => true (#2110)" \
+	"$(_pc_csv_calls)" "ok 1"
 
 # THE TWO SERVER SETTINGS parallel_copy NEEDS, NAMED TOGETHER (#2093). Each load
 # prepares one transaction per worker, and it takes one background worker slot per
