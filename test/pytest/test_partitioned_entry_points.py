@@ -1,0 +1,197 @@
+"""Entry points that need a columnar table refuse a partitioned one clearly (#2337):
+the pytest twin of `test/partitioned_entry_points.sh`, with the same check names.
+
+A partitioned table has no storage of its own. pgcolumnar.stats, sort_status,
+maintenance_due and analyze reach its storage id from inside a PL/pgSQL body and
+failed there with 42809 and no hint. pgcolumnar.expire looked for a retention first
+and failed with 55000 "has no declared retention", whose hint sends the caller to
+set_options, which refuses a partitioned table in its turn. Each now refuses with
+42809, says the relation is a partitioned table, and hints to call it on each
+partition, which pg_partition_tree lists. The privilege checks still run first, so
+a role that may not read the table is refused for that, as before.
+pgcolumnar.analyze needs PostgreSQL 18 and refuses older servers before it looks at
+the table, so its two checks run from 18.
+"""
+import psycopg
+import pytest
+
+DB = "pep_py"
+PEON = "pep_peon_py"
+NOT_BEFORE_17 = "a partitioned table cannot carry an access method before PostgreSQL 17; this server is {}"
+
+
+def _refusal(dsn, sql, rel="p"):
+    """-> SQLSTATE|partitioned:yes/no|hint:yes/no, or "ok" when sql ran.
+    partitioned: the message says the relation is a partitioned table.
+    hint: the HINT says to call it on each partition and names pg_partition_tree
+    over the table, schema-qualified."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(sql)
+        return "ok"
+    except psycopg.Error as e:
+        msg = e.diag.message_primary or ""
+        hint = e.diag.message_hint or ""
+        part = "yes" if msg == f'relation "{rel}" is a partitioned table' else "no"
+        hinted = "yes" if ("each partition" in hint and f"pg_partition_tree('public.{rel}')" in hint) else "no"
+        return f"{e.sqlstate or 'none'}|partitioned:{part}|hint:{hinted}"
+
+
+@pytest.fixture(scope="module")
+def pep(pgc_cluster):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+        a.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+        a.execute(f"CREATE DATABASE {DB}")
+        a.execute(f"DROP ROLE IF EXISTS {PEON}")
+        a.execute(f"CREATE ROLE {PEON} LOGIN")
+    r = {}
+    try:
+        dsn = pgc_cluster.dsn(dbname=DB)
+        peon = f"host=127.0.0.1 port={pgc_cluster.port} user={PEON} dbname={DB}"
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+            c.execute("CREATE TABLE p (ts timestamptz, v int) PARTITION BY RANGE (ts)")
+            c.execute("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM ('2026-01-01') TO ('2026-02-01') USING pgcolumnar")
+            c.execute("INSERT INTO p SELECT '2026-01-01'::timestamptz + g * interval '1 minute', g "
+                      "FROM generate_series(1, 1000) g")
+            c.execute("SELECT pgcolumnar.set_options('p1', ttl_column => 'ts', ttl_interval => '1000 years')")
+            c.execute(f"GRANT USAGE ON SCHEMA pgcolumnar TO {PEON}")
+            r["rows"] = c.execute("SELECT count(*) FROM p1").fetchone()[0]
+            vals = c.execute("SELECT (SELECT count(*) > 0 FROM pgcolumnar.stats('p1')),"
+                             " (SELECT total_groups > 0 FROM pgcolumnar.sort_status('p1')),"
+                             " (SELECT total_rows = 1000 FROM pgcolumnar.maintenance_due('p1'))").fetchone()
+            r["leaf runs"] = "|".join("t" if v else "f" for v in vals)
+            vnum = c.execute("SHOW server_version_num").fetchone()[0]
+            r["major"] = int(vnum) // 10000
+            if r["major"] >= 18:
+                r["leaf analyze"] = _refusal(dsn, "SELECT pgcolumnar.analyze('p1')")
+                r["analyze"] = _refusal(dsn, "SELECT pgcolumnar.analyze('p')")
+            r["leaf expire"] = _refusal(dsn, "SELECT pgcolumnar.expire('p1')")
+            r["peon runs"] = _refusal(peon, "SELECT 1")
+
+            r["stats"] = _refusal(dsn, "SELECT * FROM pgcolumnar.stats('p')")
+            r["sort_status"] = _refusal(dsn, "SELECT * FROM pgcolumnar.sort_status('p')")
+            r["maintenance_due"] = _refusal(dsn, "SELECT * FROM pgcolumnar.maintenance_due('p')")
+            r["expire"] = _refusal(dsn, "SELECT pgcolumnar.expire('p')")
+
+            r["peon stats"] = _refusal(peon, "SELECT * FROM pgcolumnar.stats('p')")
+            r["peon storage id"] = _refusal(peon, "SELECT pgcolumnar.get_storage_id('p')")
+            r["peon expire"] = _refusal(peon, "SELECT pgcolumnar.expire('p')")
+
+            if r["major"] >= 17:
+                c.execute("CREATE TABLE pu (ts timestamptz, v int) PARTITION BY RANGE (ts) USING pgcolumnar")
+                c.execute("SELECT pgcolumnar.set_options('pu', ttl_column => 'ts', ttl_interval => '1 day')")
+                c.execute("CREATE TABLE pu1 PARTITION OF pu FOR VALUES FROM ('2000-01-01') TO ('2000-02-01')")
+                c.execute("INSERT INTO pu SELECT '2000-01-01'::timestamptz + g * interval '1 minute', g "
+                          "FROM generate_series(1, 500) g")
+                r["pu default"] = c.execute(
+                    "SELECT string_agg(c.relname || ':' || coalesce(o.ttl_column, '-'), ',' ORDER BY c.relname)"
+                    " FROM pg_class c LEFT JOIN pgcolumnar.options o ON o.regclass = c.oid"
+                    " WHERE c.relname IN ('pu', 'pu1')").fetchone()[0]
+                r["pu expire"] = _refusal(dsn, "SELECT pgcolumnar.expire('pu')", rel="pu")
+                r["pu1 rows"] = c.execute("SELECT count(*) FROM pu1").fetchone()[0]
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+            a.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+            a.execute(f"DROP ROLE IF EXISTS {PEON}")
+
+
+REFUSED = "42809|partitioned:yes|hint:yes"
+
+
+# ---- premises: the leaf is a columnar table these functions accept
+def test_the_partition_holds_rows(pep, expect):
+    expect.num(pep["rows"], 1000, "premise: the columnar partition p1 holds 1000 rows")
+
+
+def test_the_functions_run_on_the_partition(pep, expect):
+    expect.text(pep["leaf runs"], "t|t|t",
+                "premise: on the partition, stats, sort_status and maintenance_due run")
+
+
+def test_expire_runs_on_the_partition(pep, expect):
+    expect.text(pep["leaf expire"], "ok",
+                "premise: on the partition, expire runs its declared retention (1000 years, so it drops nothing)")
+
+
+def test_the_peon_runs_its_own_statements(pep, expect):
+    expect.text(pep["peon runs"], "ok", "premise: the peon role runs its own statements")
+
+
+# ---- the refusals
+def test_stats_refuses_a_partitioned_table(pep, expect):
+    expect.text(pep["stats"], REFUSED,
+                "stats on a partitioned table is refused with 42809, naming it partitioned, "
+                "with a hint to call it on each partition")
+
+
+def test_sort_status_refuses_a_partitioned_table(pep, expect):
+    expect.text(pep["sort_status"], REFUSED, "sort_status on a partitioned table is refused the same way")
+
+
+def test_maintenance_due_refuses_a_partitioned_table(pep, expect):
+    expect.text(pep["maintenance_due"], REFUSED, "maintenance_due on a partitioned table is refused the same way")
+
+
+def test_analyze_runs_on_the_partition(pep, expect):
+    if pep["major"] < 18:
+        expect.cannot_run("UNSUPPORTED_MAJOR", f"pgcolumnar.analyze needs PostgreSQL 18; this server is {pep['major']}",
+                          name="premise: on the partition, analyze runs (PostgreSQL 18 and later)")
+        return
+    expect.text(pep["leaf analyze"], "ok", "premise: on the partition, analyze runs (PostgreSQL 18 and later)")
+
+
+def test_analyze_refuses_a_partitioned_table(pep, expect):
+    if pep["major"] < 18:
+        expect.cannot_run("UNSUPPORTED_MAJOR", f"pgcolumnar.analyze needs PostgreSQL 18; this server is {pep['major']}",
+                          name="analyze on a partitioned table is refused the same way")
+        return
+    expect.text(pep["analyze"], REFUSED, "analyze on a partitioned table is refused the same way")
+
+
+def test_expire_refuses_a_partitioned_table(pep, expect):
+    expect.text(pep["expire"], REFUSED,
+                "expire on a partitioned table is refused the same way, not as a table with no declared retention")
+
+
+# ---- the privilege checks still come first
+def test_stats_privilege_comes_first(pep, expect):
+    expect.text(pep["peon stats"], "42501|partitioned:no|hint:no",
+                "a role that may not read the partitioned table gets 42501 from stats, not the partition hint")
+
+
+def test_get_storage_id_privilege_comes_first(pep, expect):
+    expect.text(pep["peon storage id"], "42501|partitioned:no|hint:no",
+                "a role that may not read the partitioned table gets 42501 from get_storage_id itself, "
+                "not the partition hint")
+
+
+def test_expire_privilege_comes_first(pep, expect):
+    expect.text(pep["peon expire"], "42501|partitioned:no|hint:no",
+                "a role that does not own the partitioned table gets 42501 from expire, not the partition hint")
+
+
+# ---- a parent USING pgcolumnar holds option defaults, a retention among them
+def test_the_parent_holds_a_retention_default(pep, expect):
+    if pep["major"] < 17:
+        expect.cannot_run("UNSUPPORTED_MAJOR", NOT_BEFORE_17.format(pep["major"]),
+                          name="premise: the parent USING pgcolumnar holds a retention default, and its partition inherited it")
+        return
+    expect.text(pep["pu default"], "pu:ts,pu1:ts", "premise: the parent USING pgcolumnar holds a retention default, and its partition inherited it")
+
+
+def test_expire_refuses_a_parent_with_a_retention_default(pep, expect):
+    if pep["major"] < 17:
+        expect.cannot_run("UNSUPPORTED_MAJOR", NOT_BEFORE_17.format(pep["major"]),
+                          name="expire on a parent USING pgcolumnar with a retention default is refused too, not run as a retention")
+        return
+    expect.text(pep["pu expire"], REFUSED, "expire on a parent USING pgcolumnar with a retention default is refused too, not run as a retention")
+
+
+def test_the_partition_keeps_its_rows(pep, expect):
+    if pep["major"] < 17:
+        expect.cannot_run("UNSUPPORTED_MAJOR", NOT_BEFORE_17.format(pep["major"]),
+                          name="and its partition, whose rows are all past that retention, keeps every row")
+        return
+    expect.num(pep["pu1 rows"], 500, "and its partition, whose rows are all past that retention, keeps every row")

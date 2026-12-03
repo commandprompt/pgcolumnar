@@ -1,0 +1,116 @@
+#!/usr/bin/env bash
+#
+# Entry points that need a columnar table refuse a partitioned one clearly (#2337).
+#
+# A partitioned table has no storage of its own. pgcolumnar.stats, sort_status,
+# maintenance_due and analyze reach its storage id from inside a PL/pgSQL body and
+# failed there with 42809 and no hint. pgcolumnar.expire looked for a retention
+# first and failed with 55000 "has no declared retention", whose hint sends the
+# caller to set_options, which refuses a partitioned table in its turn. Each now
+# refuses with 42809, says the relation is a partitioned table, and hints to call
+# it on each partition, which pg_partition_tree lists. The privilege checks still
+# run first, so a role that may not read the table is refused for that, as before.
+# pgcolumnar.analyze needs PostgreSQL 18 and refuses older servers before it looks
+# at the table, so its two checks run from 18.
+#
+# Usage:  test/partitioned_entry_points.sh [PG_CONFIG]
+# Written fresh for pgColumnar.
+
+set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
+
+q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
+psql_run "CREATE TABLE p (ts timestamptz, v int) PARTITION BY RANGE (ts);
+CREATE TABLE p1 PARTITION OF p FOR VALUES FROM ('2026-01-01') TO ('2026-02-01') USING pgcolumnar;
+INSERT INTO p SELECT '2026-01-01'::timestamptz + g * interval '1 minute', g FROM generate_series(1, 1000) g;
+SELECT pgcolumnar.set_options('p1', ttl_column => 'ts', ttl_interval => '1000 years');
+CREATE ROLE pep_peon LOGIN;
+GRANT USAGE ON SCHEMA pgcolumnar TO pep_peon;"
+
+# refusal ROLE SQL [REL] -> SQLSTATE|partitioned:yes/no|hint:yes/no, or "ok" when SQL ran.
+# REL (default p) is the relation the refusal must name.
+# partitioned: the message says the relation is a partitioned table.
+# hint: the HINT says to call it on each partition and names pg_partition_tree
+# over the table, schema-qualified, as a definer function with a pinned search_path
+# needs it.
+refusal() {
+	local out
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U "$1" -d "$PGC_DB" \
+		-X -qtA -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "$2" 2>&1)" && { echo ok; return; }
+	local rel="${3:-p}" state part=no hint=no
+	state="$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\):.*/\1/p' <<<"$out" | head -1)"
+	grep -q "^ERROR:  [0-9A-Z]\\{5\\}: relation \"$rel\" is a partitioned table" <<<"$out" && part=yes
+	grep '^HINT:' <<<"$out" | grep -q 'each partition' \
+		&& grep '^HINT:' <<<"$out" | grep -qF "pg_partition_tree('public.$rel')" && hint=yes
+	echo "${state:-none}|partitioned:$part|hint:$hint"
+}
+
+# --- premises: the leaf is a columnar table these functions accept ----------------
+check_num "premise: the columnar partition p1 holds 1000 rows" \
+	"$(q "SELECT count(*) FROM p1;")" "1000"
+check "premise: on the partition, stats, sort_status and maintenance_due run" \
+	"$(q "SELECT (SELECT count(*) > 0 FROM pgcolumnar.stats('p1')),
+	             (SELECT total_groups > 0 FROM pgcolumnar.sort_status('p1')),
+	             (SELECT total_rows = 1000 FROM pgcolumnar.maintenance_due('p1'));")" "t|t|t"
+check "premise: on the partition, expire runs its declared retention (1000 years, so it drops nothing)" \
+	"$(refusal postgres "SELECT pgcolumnar.expire('p1');")" "ok"
+check "premise: the peon role runs its own statements" \
+	"$(refusal pep_peon "SELECT 1;")" "ok"
+
+# --- the refusals ---------------------------------------------------------------
+check "stats on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition" \
+	"$(refusal postgres "SELECT * FROM pgcolumnar.stats('p');")" "42809|partitioned:yes|hint:yes"
+check "sort_status on a partitioned table is refused the same way" \
+	"$(refusal postgres "SELECT * FROM pgcolumnar.sort_status('p');")" "42809|partitioned:yes|hint:yes"
+check "maintenance_due on a partitioned table is refused the same way" \
+	"$(refusal postgres "SELECT * FROM pgcolumnar.maintenance_due('p');")" "42809|partitioned:yes|hint:yes"
+if [ "$PGC_MAJOR" -ge 18 ]; then
+	check "premise: on the partition, analyze runs (PostgreSQL 18 and later)" \
+		"$(refusal postgres "SELECT pgcolumnar.analyze('p1');")" "ok"
+	check "analyze on a partitioned table is refused the same way" \
+		"$(refusal postgres "SELECT pgcolumnar.analyze('p');")" "42809|partitioned:yes|hint:yes"
+else
+	for arm in "premise: on the partition, analyze runs (PostgreSQL 18 and later)" \
+		"analyze on a partitioned table is refused the same way"; do
+		check_skip "$arm" "SKIP  $arm (pgcolumnar.analyze needs PostgreSQL 18; this server is $PGC_MAJOR)" \
+			"analyze needs PG18+"
+	done
+fi
+check "expire on a partitioned table is refused the same way, not as a table with no declared retention" \
+	"$(refusal postgres "SELECT pgcolumnar.expire('p');")" "42809|partitioned:yes|hint:yes"
+
+# --- the privilege checks still come first --------------------------------------
+check "a role that may not read the partitioned table gets 42501 from stats, not the partition hint" \
+	"$(refusal pep_peon "SELECT * FROM pgcolumnar.stats('p');")" "42501|partitioned:no|hint:no"
+check "a role that may not read the partitioned table gets 42501 from get_storage_id itself, not the partition hint" \
+	"$(refusal pep_peon "SELECT pgcolumnar.get_storage_id('p');")" "42501|partitioned:no|hint:no"
+check "a role that does not own the partitioned table gets 42501 from expire, not the partition hint" \
+	"$(refusal pep_peon "SELECT pgcolumnar.expire('p');")" "42501|partitioned:no|hint:no"
+
+# --- a parent USING pgcolumnar holds option defaults, a retention among them ------
+if [ "$PGC_MAJOR" -ge 17 ]; then
+	psql_run "CREATE TABLE pu (ts timestamptz, v int) PARTITION BY RANGE (ts) USING pgcolumnar;
+SELECT pgcolumnar.set_options('pu', ttl_column => 'ts', ttl_interval => '1 day');
+CREATE TABLE pu1 PARTITION OF pu FOR VALUES FROM ('2000-01-01') TO ('2000-02-01');
+INSERT INTO pu SELECT '2000-01-01'::timestamptz + g * interval '1 minute', g FROM generate_series(1, 500) g;"
+	check "premise: the parent USING pgcolumnar holds a retention default, and its partition inherited it" \
+		"$(q "SELECT string_agg(c.relname || ':' || coalesce(o.ttl_column, '-'), ',' ORDER BY c.relname)
+		      FROM pg_class c LEFT JOIN pgcolumnar.options o ON o.regclass = c.oid
+		      WHERE c.relname IN ('pu', 'pu1');" 2>&1)" "pu:ts,pu1:ts"
+	check "expire on a parent USING pgcolumnar with a retention default is refused too, not run as a retention" \
+		"$(refusal postgres "SELECT pgcolumnar.expire('pu');" pu)" "42809|partitioned:yes|hint:yes"
+	check_num "and its partition, whose rows are all past that retention, keeps every row" \
+		"$(q "SELECT count(*) FROM pu1;")" "500"
+else
+	for arm in \
+		"premise: the parent USING pgcolumnar holds a retention default, and its partition inherited it" \
+		"expire on a parent USING pgcolumnar with a retention default is refused too, not run as a retention" \
+		"and its partition, whose rows are all past that retention, keeps every row"; do
+		check_skip "$arm" \
+			"SKIP  $arm (a partitioned table cannot carry an access method before PG17; this server is $PGC_MAJOR)" \
+			"partitioned relam needs PG17+"
+	done
+fi
+
+pgc_summary

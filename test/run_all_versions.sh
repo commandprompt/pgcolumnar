@@ -292,6 +292,7 @@ SUITES=(
 	parquet_timestamp_zone
 	partition_lifecycle
 	partition_rows
+	partitioned_entry_points
 	partman_columnar
 	pg19_vacuum_options
 	pg_dump_roundtrip

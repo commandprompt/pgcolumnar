@@ -942,6 +942,13 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- `pgcolumnar.stats`, `sort_status`, `maintenance_due`, `analyze` and `expire`
+  refuse a partitioned table with `42809`, say it is a partitioned table, and hint
+  to call them on each partition, naming `pg_partition_tree` (#2337). The first
+  four failed with `42809` from inside their PL/pgSQL body with no hint. `expire`
+  said the table had no declared retention and hinted to declare one, which
+  `set_options` refuses on a partitioned table. A parent `USING pgcolumnar` that
+  holds a retention default is refused too, rather than read as a retention.
 
 - A Parquet data page whose definition or repetition levels exceed the column's
   maximum is refused as corrupt (XX001) (#2332). The level decoder never compared

@@ -324,6 +324,11 @@ The retention column must be `date`, `timestamp` or `timestamptz`. The table
 must have both `ttl_column` and `ttl_interval` declared, or the function raises
 an error rather than reporting that it did nothing.
 
+A partitioned table is refused with `42809` and a hint to call `expire` on each
+partition (#2337). That includes a parent `USING pgcolumnar` that holds a
+retention as a default for its new partitions. `pg_partition_tree` lists the
+partitions.
+
 On a `date` column the cutoff is the day containing `now() - ttl_interval`. A row
 dated exactly on that day is kept, so a `date` retention keeps a row up to a day
 longer than the interval asks. That is the same direction the group boundary errs
@@ -477,6 +482,10 @@ Returns one row per row group, with these columns:
 | `deletedrows` | bigint | Rows in the row group marked deleted. |
 | `chunkcount` | integer | Vectors in the row group. |
 | `datalength` | bigint | On-disk length of the row group in bytes. |
+
+A partitioned table has no storage of its own. `stats`, `sort_status`,
+`maintenance_due` and `analyze` refuse one with `42809` and a hint to call them
+on each partition, which `pg_partition_tree` lists (#2337).
 
 ```sql
 -- total live rows, deleted rows, and size

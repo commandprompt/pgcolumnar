@@ -2087,6 +2087,40 @@ cluster_key_fn(const char *curve)
 
 
 /*
+ * pgcolumnar_refuse_partitioned
+ *		A partitioned table has no storage of its own, so a verb that needs a
+ *		columnar table's storage refuses it here (#2337). Each caller runs its
+ *		privilege check first, so a role that may not read the table is refused
+ *		by that check and learns nothing about the table's layout. The code is
+ *		42809, as every other refusal of a table that is not columnar.
+ */
+static void
+pgcolumnar_refuse_partitioned(Oid relid)
+{
+	char	   *name;
+	char	   *qualified;
+
+	if (get_rel_relkind(relid) != RELKIND_PARTITIONED_TABLE)
+		return;
+
+	/*
+	 * The hint names the table schema-qualified always: stats and the other
+	 * definer functions run with search_path pinned to pg_catalog, where an
+	 * unqualified name would not resolve, and a hint should read the same
+	 * whoever calls it.
+	 */
+	name = get_rel_name(relid);
+	qualified = quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)),
+										   name);
+	ereport(ERROR,
+			(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+			 errmsg("relation \"%s\" is a partitioned table", name),
+			 errdetail("A partitioned table has no storage of its own."),
+			 errhint("Call it on each partition; pg_partition_tree(%s) lists them.",
+					 quote_literal_cstr(qualified))));
+}
+
+/*
  * pgcolumnar_relation_storageid
  *		SQL: columnar.get_storage_id(regclass) -> bigint. Reads the relation's
  *		metapage and returns its storage id (spec 3), so SQL-level functions
@@ -2116,6 +2150,8 @@ pgcolumnar_relation_storageid(PG_FUNCTION_ARGS)
 	rel = try_relation_open(relid, AccessShareLock);
 	if (rel == NULL)
 		PG_RETURN_NULL();
+
+	pgcolumnar_refuse_partitioned(relid);
 
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
@@ -3449,6 +3485,13 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	int			i;
 
 	PgColumnarRequireTableOwnerByOid(relid);
+
+	/*
+	 * Before the retention: a partitioned parent USING pgcolumnar may hold a
+	 * retention as a default for its new partitions, and one that does not was
+	 * told it has none, with a hint to declare one that set_options refuses.
+	 */
+	pgcolumnar_refuse_partitioned(relid);
 
 	if (!PgColumnarReadTtl(relid, &ttlColumn, &ttlInterval))
 		ereport(ERROR,
