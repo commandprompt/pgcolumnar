@@ -7374,6 +7374,7 @@ pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
 
 /*
  * pgcolumnar.read_parquet(path text, match_by text) returns setof record
+ * pgcolumnar.read_parquet(path text, match_by text, hive_partitioning boolean)
  *
  * match_by is 'name' (the default above), 'name_ci' (ASCII letters compared
  * without case) or 'position', the binding every reader used before #2109: the
@@ -7381,6 +7382,10 @@ pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
  * argument written as an untyped literal resolves to this overload, not to the
  * field_ids one, so '{1,2}' arrives here and is refused with a hint rather than
  * read some other way.
+ *
+ * The three-argument form combines a binding with hive_partitioning (#2107):
+ * the partition columns are skipped by every binding, and the others bind as
+ * match_by says.
  */
 Datum
 pgcolumnar_read_parquet_match(PG_FUNCTION_ARGS)
@@ -7393,7 +7398,8 @@ pgcolumnar_read_parquet_match(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("invalid match_by value \"%s\"", value),
 				 errhint("match_by is 'name', 'name_ci' or 'position'. To read by field id, pass an integer array: read_parquet(path, ARRAY[...]).")));
-	return pq_read_parquet_srf(fcinfo, match, false, false);
+	return pq_read_parquet_srf(fcinfo, match, false,
+							   PG_NARGS() >= 3 && PG_GETARG_BOOL(2));
 }
 
 static Datum

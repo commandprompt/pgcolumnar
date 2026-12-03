@@ -54,7 +54,13 @@ true until the next version shipped.
   and over s3://. The option conflicts with `partition_columns` (HV021). The
   foreign table's partition root for a glob path is now its literal head (with
   any backslash quoting removed, as glob(3) removes it from the names it
-  returns), so a `key=value` component above it no longer sets a column. docs/sql-reference.md,
+  returns), so a `key=value` component above it no longer sets a column. With
+  #2109's by-name binding, a partition column has no file column, so every
+  `match_by` skips it: by name it is never refused as missing, and by position it
+  is not counted among the leaf columns. `read_parquet(path, match_by,
+  hive_partitioning)` and a foreign table with both options combine the two.
+  Under `name_ci` a file column whose name differs from a key only in case
+  clashes with it (42702), since the key's column would bind it. docs/sql-reference.md,
   docs/limitations.md, docs/how-to.md, docs/features.md, the roadmaps.
   `test/parquet_hive_partitioning.sh` and `test_parquet_hive_partitioning.py`,
   compared by md5 with pyarrow's own dataset read of the tree.

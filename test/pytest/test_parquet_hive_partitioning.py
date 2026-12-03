@@ -10,8 +10,10 @@ Hive key and the option; on, the values are percent-decoded, __HIVE_DEFAULT_PART
 is NULL, and the text is cast to the declared type, a bad cast naming the file; a file
 missing a key, or holding a column of a key's name, is refused; a predicate on an
 inferred column prunes whole files on the foreign table, read from EXPLAIN's Files and
-Files Pruned counters. Every md5 is compared with pyarrow's own dataset read of the
-tree (partitioning="hive"), which never went through this reader.
+Files Pruned counters. Under #2109's binding (match_by name, name_ci or position) every
+binding skips a partition column, and under name_ci a file column whose name differs
+from a key only in case clashes. Every md5 is compared with pyarrow's own dataset read
+of the tree (partitioning="hive"), which never went through this reader.
 
 A PRIVATE CLUSTER, as test_objstore_listing.py runs: the object-store arms restart it
 with AWS_* in its environment, pointing at the local SigV4 fixture server
@@ -72,6 +74,10 @@ one(os.path.join(W, "col/region=eu/a.parquet"),
 one(os.path.join(W, "mix/year=2024/region=eu/a.parquet"), ids(0, 3))
 one(os.path.join(W, "mix/year=2024/b.parquet"), ids(3, 6))
 one(os.path.join(W, "top/region=zz/sub/a.parquet"), ids(0, 3))
+one(os.path.join(W, "ci/year=2024/region=eu/a.parquet"),
+    {"ID": pa.array([10, 11, 12], pa.int64()), "Amount": pa.array([5, 6, 7], pa.int32())})
+one(os.path.join(W, "cicol/region=eu/a.parquet"),
+    {"id": pa.array([1, 2], pa.int64()), "Region": pa.array(["us", "us"])})
 shutil.copytree(os.path.join(W, "t"), os.path.join(B, "t"))
 '''
 
@@ -299,6 +305,39 @@ def hive(pgc_cluster):
         r["range"] = _counter(dsn, "d > DATE '2024-03-01'", "Files")
         r["is null"] = _counter(dsn, "region IS NULL", "Files")
         r["null rows"] = _row(dsn, f"SELECT {MD5} FROM hv WHERE region IS NULL")
+        # ---- with #2109's binding: every binding skips a partition column
+        r["by name order"] = _row(dsn, f"SELECT {MD5} FROM pgcolumnar.read_parquet('{glob}', hive_partitioning => true) "
+                                       f"AS t(amount int, region text, id bigint, d date, year int)")
+        r["name_ci"] = _row(dsn, f"SELECT sum(id) || ' ' || sum(amount) || ' ' || min(year) || ' ' || min(region) "
+                                 f"FROM pgcolumnar.read_parquet('{w}/ci', match_by => 'name_ci', hive_partitioning => true) "
+                                 f"AS t(amount int, region text, id bigint, year int)")
+        r["position"] = _row(dsn, f"SELECT {MD5} FROM (SELECT k AS id, v AS amount, year, region, d "
+                                  f"FROM pgcolumnar.read_parquet('{glob}', match_by => 'position', hive_partitioning => true) "
+                                  f"AS t(year int, k bigint, region text, v int, d date)) s")
+        r["case no clash"] = _row(dsn, f"SELECT string_agg(id || ' ' || region, ',' ORDER BY id) "
+                                       f"FROM pgcolumnar.read_parquet('{w}/cicol', hive_partitioning => true) "
+                                       f"AS t(id bigint, region text)")
+        r["case clash"] = _sqlstate(dsn, f"SELECT count(*) FROM pgcolumnar.read_parquet('{w}/cicol', match_by => 'name_ci', "
+                                         f"hive_partitioning => true) AS t(id bigint, region text)")
+        r["clash alone"] = _sqlstate(dsn, f"SELECT count(*) FROM pgcolumnar.read_parquet('{w}/col', hive_partitioning => true) "
+                                          f"AS t(region text)")
+        try:
+            with psycopg.connect(dsn, autocommit=True) as c:
+                c.execute(f"CREATE FOREIGN TABLE hvord (amount int, year int, id bigint, d date, region text) "
+                          f"SERVER pq OPTIONS (path '{t}', hive_partitioning 'true')")
+                c.execute(f"CREATE FOREIGN TABLE hvci (amount int, region text, id bigint, year int) "
+                          f"SERVER pq OPTIONS (path '{w}/ci', match_by 'name_ci', hive_partitioning 'true')")
+                c.execute(f"CREATE FOREIGN TABLE hvpos (year int, k bigint, region text, v int, d date) "
+                          f"SERVER pq OPTIONS (path '{t}', match_by 'position', hive_partitioning 'true')")
+                c.execute(f"CREATE FOREIGN TABLE hvcol (region text, id bigint) "
+                          f"SERVER pq OPTIONS (path '{w}/col', hive_partitioning 'true')")
+        except psycopg.Error as exc:
+            r["bind setup"] = query_error(_message(exc))
+        r["fdw order"] = _row(dsn, f"SELECT {MD5} FROM hvord")
+        r["fdw name_ci"] = _row(dsn, "SELECT sum(id) || ' ' || sum(amount) || ' ' || min(year) || ' ' || min(region) "
+                                     "FROM hvci")
+        r["fdw position"] = _row(dsn, f"SELECT {MD5} FROM (SELECT k AS id, v AS amount, year, region, d FROM hvpos) s")
+        r["fdw clash"] = _sqlstate(dsn, "SELECT count(*) FROM hvcol")
 
         # ---- the same tree in object storage
         s3_port = pick_port(31)
@@ -574,6 +613,76 @@ def test_and_returns_pyarrows_null_region_rows(request, expect):
     r = _readings(request, expect)
     if r is not None:
         expect.text(r["null rows"], r["exp"]["nullregion"], "and returns exactly pyarrow's NULL-region rows")
+
+
+def test_hive_partitioning_under_name_binding_reads_another_order(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["by name order"], r["exp"]["all"],
+                    "hive_partitioning under name binding reads a column list in another order than the file")
+
+
+def test_match_by_name_ci_with_hive_partitioning(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["name_ci"], "33 18 2024 eu",
+                    "match_by name_ci with hive_partitioning binds file columns that differ in case")
+
+
+def test_match_by_position_with_hive_partitioning(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["position"], r["exp"]["all"],
+                    "match_by position with hive_partitioning leaves the partition columns out of the positional count")
+
+
+def test_under_name_binding_region_does_not_clash_with_the_key(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["case no clash"], "1 eu,2 eu",
+                    "under name binding a file column Region does not clash with the key region")
+
+
+def test_match_by_name_ci_refuses_region_named_like_the_key(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["case clash"], "42702",
+                    "match_by name_ci refuses a file column Region named like the key region (42702)")
+
+
+def test_under_name_binding_a_key_named_file_column_is_refused_alone(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["clash alone"], "42702",
+                    "under name binding a file column named like a key is refused even as the only declared column (42702)")
+
+
+def test_a_foreign_table_with_hive_partitioning_binds_another_order(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["fdw order"], r["exp"]["all"],
+                    "a foreign table with hive_partitioning binds a column list in another order than the file by name")
+
+
+def test_a_foreign_table_with_match_by_name_ci_and_hive_partitioning(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["fdw name_ci"], "33 18 2024 eu",
+                    "a foreign table with match_by 'name_ci' and hive_partitioning 'true' reads both")
+
+
+def test_a_foreign_table_with_match_by_position_and_hive_partitioning(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["fdw position"], r["exp"]["all"],
+                    "a foreign table with match_by 'position' and hive_partitioning 'true' binds the file columns by position")
+
+
+def test_a_foreign_table_with_hive_partitioning_refuses_a_key_named_file_column(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["fdw clash"], "42702",
+                    "a foreign table with hive_partitioning refuses a file column named like a key under name binding (42702)")
 
 
 def test_premise_the_object_store_fixture_server_is_up(request, expect):

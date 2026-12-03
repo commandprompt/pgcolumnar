@@ -1710,6 +1710,11 @@ carries two column values in its directory names, and the files hold only the
 other columns. With `hive_partitioning` false the call reads as the one-argument
 form.
 
+`read_parquet(path text, match_by text, hive_partitioning boolean)` combines
+the two options: the partition columns read from the path, and the other
+columns bind as `match_by` says. Name the arguments, as in
+`read_parquet(path, match_by => 'name_ci', hive_partitioning => true)`.
+
 A declared column is a partition column when its name is the key of a
 `key=value` directory component below the path's root. The root is the path
 itself for a file, a directory or a prefix. For a glob it is the part before the
@@ -1728,12 +1733,12 @@ function. A value that does not convert raises that type's error, such as
 
 A partition column has no file column, so the binding skips it. By name, it is
 never refused as missing (`42703`). By position, it does not count among the
-file's leaf columns. The other columns bind as in the one-argument form: by
-name, so they may come in any order.
+file's leaf columns. The other columns bind as in the one-argument form, by name
+unless `match_by` says otherwise, so they may come in any order.
 
 A partition column that the file also holds as a top-level column is refused
 with `42702`, naming the column and the file. The reader does not choose one of
-the two values. Under `match_by` `name_ci` the names compare without case, so
+the two values. Under `match_by => 'name_ci'` the names compare without case, so
 a file column `Region` clashes with the key `region`, since `region` would bind
 it. The keys themselves match the declared names exactly. A declared column that
 is neither in the file nor a partition key gets the error it gets without

@@ -25,6 +25,10 @@
 #     a key gets the reader's existing column error.
 #   - On the foreign table, a predicate on an inferred column prunes whole files
 #     before they are opened, counted by EXPLAIN's Files and Files Pruned.
+#   - Under #2109's binding (match_by name, the default, name_ci or position, on
+#     read_parquet(path, match_by, hive_partitioning) and the foreign table) a
+#     partition column has no file column and every binding skips it. Under
+#     name_ci a file column whose name differs from a key only in case clashes.
 #
 # Every md5 below is checked against pyarrow's own dataset read of the same tree
 # (pyarrow.dataset with partitioning="hive"), which never went through this reader.
@@ -54,6 +58,7 @@ chmod 777 "$W"
 #     (__HIVE_DEFAULT_PARTITION__). The writer prints pyarrow's md5 of the rows.
 # bad/: year=20x4 does not cast to int.       col/: the file also holds region.
 # mix/: one file lacks the region= level.      top/region=zz/sub/: a key above a glob.
+# ci/: the file's columns are "ID" and "Amount". cicol/: the file also holds "Region".
 python3 - "$W" "$W/$BUCKET" > "$W/expect.txt" <<'PY'
 import datetime, hashlib, os, shutil, sys
 import pyarrow as pa, pyarrow.dataset as ds, pyarrow.parquet as pq
@@ -90,6 +95,10 @@ one(os.path.join(W, "col/region=eu/a.parquet"),
 one(os.path.join(W, "mix/year=2024/region=eu/a.parquet"), ids(0, 3))
 one(os.path.join(W, "mix/year=2024/b.parquet"), ids(3, 6))
 one(os.path.join(W, "top/region=zz/sub/a.parquet"), ids(0, 3))
+one(os.path.join(W, "ci/year=2024/region=eu/a.parquet"),
+    {"ID": pa.array([10, 11, 12], pa.int64()), "Amount": pa.array([5, 6, 7], pa.int32())})
+one(os.path.join(W, "cicol/region=eu/a.parquet"),
+    {"id": pa.array([1, 2], pa.int64()), "Region": pa.array(["us", "us"])})
 shutil.copytree(os.path.join(W, "t"), os.path.join(B, "t"))
 PY
 for _d in "$W" "$W"/*; do [ -d "$_d" ] && chmod -R a+rwX "$_d"; done
@@ -237,6 +246,52 @@ check "region IS NULL opens only the 4 default-partition files" \
 	"$(counter "region IS NULL" Files)" "4"
 check "and returns exactly pyarrow's NULL-region rows" \
 	"$(q "SELECT $MD5 FROM hv WHERE region IS NULL")" "$(expect nullregion)"
+
+# ---- with #2109's binding ---------------------------------------------------
+# read_parquet and the foreign table bind the column list by name by default
+# (#2109). A partition column has no file column, so every binding must skip it:
+# by name it is never refused as missing, and by position it does not count among
+# the leaf columns. A file column named like a key still clashes, and under
+# name_ci a name that differs only in case clashes too, since the key's column
+# would bind it.
+check "hive_partitioning under name binding reads a column list in another order than the file" \
+	"$(q "SELECT $MD5 FROM pgcolumnar.read_parquet('$GLOB', hive_partitioning => true)
+	      AS t(amount int, region text, id bigint, d date, year int)")" "$(expect all)"
+check "match_by name_ci with hive_partitioning binds file columns that differ in case" \
+	"$(q "SELECT sum(id) || ' ' || sum(amount) || ' ' || min(year) || ' ' || min(region)
+	      FROM pgcolumnar.read_parquet('$W/ci', match_by => 'name_ci', hive_partitioning => true)
+	      AS t(amount int, region text, id bigint, year int)")" "33 18 2024 eu"
+check "match_by position with hive_partitioning leaves the partition columns out of the positional count" \
+	"$(q "SELECT $MD5 FROM (SELECT k AS id, v AS amount, year, region, d
+	      FROM pgcolumnar.read_parquet('$GLOB', match_by => 'position', hive_partitioning => true)
+	      AS t(year int, k bigint, region text, v int, d date)) s")" "$(expect all)"
+check "under name binding a file column Region does not clash with the key region" \
+	"$(q "SELECT string_agg(id || ' ' || region, ',' ORDER BY id)
+	      FROM pgcolumnar.read_parquet('$W/cicol', hive_partitioning => true) AS t(id bigint, region text)")" \
+	"1 eu,2 eu"
+check "match_by name_ci refuses a file column Region named like the key region (42702)" \
+	"$(sqlstate "SELECT count(*) FROM pgcolumnar.read_parquet('$W/cicol', match_by => 'name_ci', hive_partitioning => true)
+	             AS t(id bigint, region text)")" "42702"
+check "under name binding a file column named like a key is refused even as the only declared column (42702)" \
+	"$(sqlstate "SELECT count(*) FROM pgcolumnar.read_parquet('$W/col', hive_partitioning => true) AS t(region text)")" \
+	"42702"
+psql_run "CREATE FOREIGN TABLE hvord (amount int, year int, id bigint, d date, region text)
+          SERVER pq OPTIONS (path '$T', hive_partitioning 'true');"
+psql_run "CREATE FOREIGN TABLE hvci (amount int, region text, id bigint, year int)
+          SERVER pq OPTIONS (path '$W/ci', match_by 'name_ci', hive_partitioning 'true');"
+psql_run "CREATE FOREIGN TABLE hvpos (year int, k bigint, region text, v int, d date)
+          SERVER pq OPTIONS (path '$T', match_by 'position', hive_partitioning 'true');"
+psql_run "CREATE FOREIGN TABLE hvcol (region text, id bigint)
+          SERVER pq OPTIONS (path '$W/col', hive_partitioning 'true');"
+check "a foreign table with hive_partitioning binds a column list in another order than the file by name" \
+	"$(q "SELECT $MD5 FROM hvord")" "$(expect all)"
+check "a foreign table with match_by 'name_ci' and hive_partitioning 'true' reads both" \
+	"$(q "SELECT sum(id) || ' ' || sum(amount) || ' ' || min(year) || ' ' || min(region) FROM hvci")" \
+	"33 18 2024 eu"
+check "a foreign table with match_by 'position' and hive_partitioning 'true' binds the file columns by position" \
+	"$(q "SELECT $MD5 FROM (SELECT k AS id, v AS amount, year, region, d FROM hvpos) s")" "$(expect all)"
+check "a foreign table with hive_partitioning refuses a file column named like a key under name binding (42702)" \
+	"$(sqlstate "SELECT count(*) FROM hvcol")" "42702"
 
 # ---- the same tree in object storage -----------------------------------------
 S3_PORT="$(pgc_pick_free_port "$PGC_AUX_PORT_LO" "$PGC_AUX_PORT_HI")"
