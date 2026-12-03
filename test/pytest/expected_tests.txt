@@ -3080,14 +3080,57 @@ guard_tests 931
 # cluster_tests 7712 -> 7717 for jdatcmd's review of #2327: test_parquet_text_types.py's five arms over a BYTE_ARRAY
 # cell with an embedded NUL and one with invalid UTF-8, each into numeric and jsonb (22021, as text gives, the premise),
 # by collection over the cluster files.
-# cluster_tests 7717 -> 7765 for #2117's 46 tests in the new test_arrow_import_codec.py, one per check: eight
+# cluster_tests 7717 -> 7750 for #2106's 33 tests in the new test_publication_guard.py: the test_decoding check, five
+# premises, the refusals of a named pgcolumnar table (CREATE, a heap table beside it, ADD TABLE, SET TABLE, a partitioned
+# parent, an inheritance parent, ONLY accepted), heap tables with no notice, the schema and FOR ALL TABLES warnings with
+# the name cap and the catalog count, and the two pinned gaps, by collection over the cluster files (the complement of
+# NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7750 -> 7794 for #2109's 44 tests in the new test_parquet_bind_by_name.py: read_parquet and the
+# Parquet foreign table bind declared columns by name (swapped same-type names, a subset, another order, a missing
+# name 42703, a shared name 42702, one file column bound twice 42701, a composite's field names 42804, quoted and
+# name_ci case, dotted nested paths, a directory that adds a column, field ids ignored by name, match_by position)
+# and import_parquet stays positional, by collection over the cluster files (the complement of NO_CLUSTER, as
+# ci.yml derives it).
+# cluster_tests 7794 -> 7812 for #2122's 18 tests in the new test_parquet_float16.py: a pyarrow FLOAT16 column holding
+# all 65536 half-precision bit patterns and 4 NULLs reads into real and double precision through read_parquet (PLAIN
+# and dictionary-encoded), import_parquet and a foreign table, equal by md5 to Python's float16 -> float32 conversion;
+# parquet_schema advises real; literal edge values, NULLs and a list into real[]; integer is refused with 42804 and
+# bytea still reads the raw bytes, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 7812 -> 7865 for #2125: 51 tests in the new test_parquet_encodings.py (three premises, 26
+# encoding x physical type x page version reads against pyarrow, the wide file through read_parquet,
+# import_parquet and the foreign table, four DuckDB v2 tests, a hand-built control page, eleven malformed pages,
+# the 0A000 refusal and two survival checks) and two in test_fuzz_parquet.py (the encoding seeds read, and the
+# payload sweep ran), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7865 -> 7927 for #2116's 62 tests in the new test_parquet_export_codecs.py: each codec's export reads back
+# equal to the source through read_parquet, import_parquet and pyarrow and names its codec in every chunk;
+# zstd and level sizes, dictionary encoding on and off, parallel_export_parquet with the same options, and
+# 22023/22004 refusals, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml
+# derives it).
+# cluster_tests 7927 -> 7959 for #2110's 32 tests in the new test_parallel_copy_csv.py: parallel_copy reads CSV
+# and takes COPY's options (quoted newlines with the text splitter's cuts inside quotes, NULL and empty strings,
+# force_not_null and force_null, the header with 1 and 4 workers and 'match', a custom delimiter, quote, escape and
+# NULL, text format options, a quoted CR before the first line end, LATIN1 and SJIS, an unterminated quote, dedup
+# and the refusals), by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 7959 -> 8057 for #2120's 98 tests in the new test_parquet_skip_index.py: 7 premises, 4 DuckDB
+# cross-checks, 18 counters (bloom, text statistics, collation, IS NULL, the page-index fallback), 5 pages-skipped
+# arms, the list-column arm, the rows-removed arm, 44 answers compared with a full scan, 17 malformed indexes and
+# the crash count, by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8057 -> 8063 for #2120's review round: text bounds on both sides of 0x80 (jdatcmd's mutant S1, a
+# signed pq_bytes_cmp), a premise, three answers compared with a full scan, a skip count and a bloom count, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8063 -> 8095 for #2332: 32 tests in the new test_parquet_level_bounds.py (six premises, six reads
+# of the intact and REQUIRED files against pyarrow, ten malformed files refused through read_parquet, three
+# import_parquet, three foreign-table and two iceberg_scan tests, and two survival checks), by collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8095 -> 8143 for #2117's 46 tests in the new test_arrow_import_codec.py, one per check: eight
 # premises on the fixtures, LZ4_FRAME and ZSTD bodies in the stream and file formats with buffers stored raw behind
 # -1, a ZSTD frame without a content size, pyarrow's default Feather output, dictionaries of strings, int64s and dates
 # with NULLs, every index type, a delta and a replacement, nested dictionaries, the fourteen malformed files and the
 # crash count; and 2 in test_arrow_import.py, whose two refusal arms now assert the values import, each in a test of
 # its own so one red cannot hide the other. By collection over the cluster files (the complement of NO_CLUSTER, as
 # ci.yml derives it).
-# cluster_tests 7765 -> 7844 for #2121: 72 tests in three new files, one per check, 20 in test_arrow_file_format.py
+# cluster_tests 8143 -> 8222 for #2121: 72 tests in three new files, one per check, 20 in test_arrow_file_format.py
 # (the IPC file format export: magic, footer schema and Blocks against the messages, pyarrow open_file and feather
 # with the stream's md5, the two-argument call unchanged, format refusals), 28 in test_arrow_read.py (read_arrow on
 # stream, file, compressed and dictionary files, binding by position with an exact count, the pg_read_server_files
@@ -3096,4 +3139,4 @@ guard_tests 931
 # in test_arrow_import.py, whose remote-URL test is split into one test per check (four that each URL reaches the
 # object-store module, and the local-path control); and 3 in test_server_file_privilege.py for read_arrow's gate and
 # coverage rows. By collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 7844
+cluster_tests 8222

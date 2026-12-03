@@ -53,12 +53,13 @@ COPY events FROM '/data/events.csv' WITH (FORMAT csv, HEADER true);
 ```
 
 Load a local file in parallel with a pool of background writers.
-`parallel_copy` reads COPY text format only, with no header line, so give it a
-text file rather than the CSV file above.
+`parallel_copy` takes `COPY`'s format options, so it loads the CSV file above
+as `COPY` does, header line and all (#2110).
 
 ```sql
-SELECT pgcolumnar.parallel_copy('events', '/data/events.txt');   -- workers auto
-SELECT pgcolumnar.parallel_copy('events', '/data/events.txt', 4);
+SELECT pgcolumnar.parallel_copy('events', '/data/events.csv', 4,
+                                format => 'csv', header => true);
+SELECT pgcolumnar.parallel_copy('events', '/data/events.txt');   -- text format, workers auto
 ```
 
 Set two server settings first. Both take effect only after a restart.
@@ -954,10 +955,11 @@ fast no-op, so the daemon does not churn storage.
 ## Read and write Parquet
 
 Read a Parquet file directly, inspect its schema, or load it into a table.
-`read_parquet` needs every column of the file in its column list, in the file's
-order. `parquet_schema` lists them. It matches columns by position, not by name,
-so a list with two columns of one type swapped returns each value under the other
-name. A narrower `numeric` rounds without an error: `amount numeric(10,1)`
+`read_parquet` matches each column in its list to the file column of the same
+name (#2109). So the list can name any of the file's columns, in any order.
+`parquet_schema` lists them, with the type to declare for each. A name the file
+lacks is an error that names it; `match_by => 'position'` binds the list by
+position instead, as the reader did before. A narrower `numeric` rounds without an error: `amount numeric(10,1)`
 returns `0.0` for a stored `0.01`, as a cast to `numeric(10,1)` does. A
 `varchar(n)` too short for a value refuses it instead. See
 [Reading external Parquet](sql-reference.md#reading-external-parquet).
@@ -980,6 +982,14 @@ SELECT pgcolumnar.export_parquet('events', '/data/events.parquet');
 SELECT pgcolumnar.parallel_export_parquet('events', '/data/events_out', 4);
 ```
 
+An export is compressed with Snappy and dictionary-encodes the columns where that
+is smaller. For a smaller file, ask for zstd. A level trades write time for size.
+
+```sql
+SELECT pgcolumnar.export_parquet('events', '/data/events.parquet',
+                                 compression => 'zstd', compression_level => 9);
+```
+
 Expose a Parquet file, directory, or Hive layout as a foreign table.
 
 ```sql
@@ -992,7 +1002,7 @@ CREATE FOREIGN TABLE events_parquet (id bigint, ts timestamptz, region text)
 directory, and `read_parquet` or the foreign table reads the directory back as one
 relation. Each worker takes one background worker slot, so the worker count must
 fit `max_worker_processes`. See
-[the SQL reference](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-returns-bigint)
+[the SQL reference](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-compression-text-default-snappy-compression_level-integer-default-null-dictionary-boolean-default-true-returns-bigint)
 for how many fit.
 
 **Tuning.** Project only the columns you need, because the reader reads only those
@@ -1045,7 +1055,7 @@ GROUP BY kind;
 ```
 
 **Tuning.** Use Arrow to exchange data with an in-process analytic engine without
-a Parquet encode step. Use Parquet for durable, compressed files.
+a Parquet encode step. Use Parquet for durable files, which the export compresses.
 
 ## Use object storage
 

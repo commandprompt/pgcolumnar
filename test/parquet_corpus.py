@@ -121,6 +121,27 @@ def main():
             pa.field("b", pa.string(), metadata={b"PARQUET:field_id": b"0"}),
         ])))
 
+    # --- the DELTA and BYTE_STREAM_SPLIT value encodings (#2125), uncompressed so
+    # that a mutation lands in the encoded values rather than in a codec's frame.
+    # The "enc_" prefix is how fuzz_parquet finds them for the payload sweep.
+    def enc(name, arr, encoding, **kw):
+        bss = encoding == "BYTE_STREAM_SPLIT"
+        w(outdir, "enc_" + name, pa.table({"a": arr}), use_dictionary=False, compression="none",
+          column_encoding=None if bss else {"a": encoding}, use_byte_stream_split=bss, **kw)
+
+    enc("dbp", pa.array([None if i % 7 == 0 else (i * 2654435761) % 2**40 - 2**39 for i in range(n)],
+                        pa.int64()), "DELTA_BINARY_PACKED")
+    enc("dbp_v2", pa.array([i * (-1) ** i for i in range(n)], pa.int32()), "DELTA_BINARY_PACKED",
+        data_page_version="2.0")
+    enc("dlba", pa.array([None if i % 9 == 0 else "s" * (i % 11) + str(i) for i in range(n)]),
+        "DELTA_LENGTH_BYTE_ARRAY")
+    enc("dba", pa.array(["prefix/%04d/%s" % (i // 4, "x" * (i % 3)) for i in range(n)]),
+        "DELTA_BYTE_ARRAY")
+    enc("bss", pa.array([None if i % 5 == 0 else i * 0.75 for i in range(n)], pa.float64()),
+        "BYTE_STREAM_SPLIT")
+    enc("bss_v2", pa.array([i * 0.5 for i in range(n)], pa.float32()), "BYTE_STREAM_SPLIT",
+        data_page_version="2.0")
+
 
 if __name__ == "__main__":
     main()

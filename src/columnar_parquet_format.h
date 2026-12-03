@@ -59,11 +59,13 @@
 /* Encoding (parquet.thrift Encoding) */
 #define PQ_ENC_PLAIN			0
 #define PQ_ENC_RLE				3
+#define PQ_ENC_RLE_DICTIONARY	8
 
 /* LogicalType union field ids (parquet.thrift LogicalType) */
 #define PQ_LT_TIME				7
 #define PQ_LT_TIMESTAMP			8
 #define PQ_LT_INTEGER			10
+#define PQ_LT_FLOAT16			15	/* IEEE 754 half precision on FLBA(2) (#2122) */
 
 /* TimeUnit union field ids (parquet.thrift TimeUnit) */
 #define PQ_TUNIT_MILLIS			1
