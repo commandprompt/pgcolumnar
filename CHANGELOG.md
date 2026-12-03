@@ -153,6 +153,18 @@ true until the next version shipped.
   and `CREATE MATERIALIZED VIEW` still refuse the names. docs/configuration.md,
   docs/sql-reference.md, docs/how-to.md. `test/create_with_options.sh` and
   `test_create_with_options.py`.
+- `pgcolumnar.cluster`, `cluster_hilbert`, `recluster` and `recluster_hilbert`
+  accept `text`, `varchar`, `char`, `uuid` and `numeric` key columns, and domains
+  over them (#2111). Before, they refused these with 0A000, so a tenant `uuid`
+  or a region code in `text` couldn't be a Z-order or Hilbert key. A `uuid` orders
+  by its first 8 bytes, which is exact. A `numeric` orders as `double precision`,
+  and a value past its range sorts at the end instead of aborting the cluster. A
+  `text` key orders by its first 8 bytes. That is the C collation's order, and an
+  approximation under any other collation. Rows are never affected, only how
+  tightly a filter on the key skips groups. docs/how-to.md and
+  docs/sql-reference.md. `test/cluster_key_types.sh` and
+  `test_cluster_key_types.py`; `native_cluster` now checks the refusal with a
+  `jsonb` key.
 
 - `ALTER TABLE ... SET TABLESPACE` moves a columnar table (#2102). It raised
   `relation copy (ALTER TABLE SET TABLESPACE) is not supported yet` for every

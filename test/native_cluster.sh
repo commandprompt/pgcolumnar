@@ -155,11 +155,13 @@ check "single-column cluster parity" \
 	"$(pgc_set_hash 'SELECT id, x, y, payload FROM n ORDER BY id')" \
 	"$(pgc_set_hash 'SELECT id, x, y, payload FROM h ORDER BY id')"
 
-# An unsupported clustering type (text) must be refused by its own guard, not crash,
-# and a non-existent column likewise. Each reads the guard's SQLSTATE and words.
+# An unsupported clustering type (jsonb; text became a key in #2111) must be refused
+# by its own guard, not crash, and a non-existent column likewise. Each reads the
+# guard's SQLSTATE and words.
+psql_run "ALTER TABLE n ADD COLUMN j jsonb;" >/dev/null
 crashes_before="$(crashes)"
 check "unsupported type errors cleanly" \
-	"$(refusal "SELECT pgcolumnar.cluster('n', 'payload')" 'column "payload" of type text cannot be used as a clustering key')" "0A000"
+	"$(refusal "SELECT pgcolumnar.cluster('n', 'j')" 'column "j" of type jsonb cannot be used as a clustering key')" "0A000"
 check "missing column errors cleanly" \
 	"$(refusal "SELECT pgcolumnar.cluster('n', 'nope')" 'column "nope" does not exist in table "n"')" "42703"
 check "backend still up after the refusals" "$(survived "$crashes_before")" "1"
