@@ -3136,4 +3136,6 @@ guard_tests 931
 # maintenance_due, analyze and expire on a partitioned table refused with 42809 and a hint, their premises on the
 # partition, the privilege checks first, and a parent USING pgcolumnar with a retention default. By collection over
 # the cluster files (the complement of NO_CLUSTER): 8161 tests collected.
-cluster_tests 8161
+# cluster_tests 8161 -> 8166 for the review of #2347: test_partitioned_entry_points.py collects 21 (was 16), a
+# verb-free hint, an expired row under every refused expire, and a parent USING pgcolumnar with no retention default.
+cluster_tests 8166

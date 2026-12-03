@@ -20,6 +20,16 @@ PEON = "pep_peon_py"
 NOT_BEFORE_17 = "a partitioned table cannot carry an access method before PostgreSQL 17; this server is {}"
 
 
+def _hint(dsn, sql):
+    """-> the HINT of sql's error, as the user reads it ("" when it ran)."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(sql)
+        return ""
+    except psycopg.Error as e:
+        return e.diag.message_hint or ""
+
+
 def _refusal(dsn, sql, rel="p"):
     """-> SQLSTATE|partitioned:yes/no|hint:yes/no, or "ok" when sql ran.
     partitioned: the message says the relation is a partitioned table.
@@ -54,7 +64,7 @@ def pep(pgc_cluster):
             c.execute("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM ('2026-01-01') TO ('2026-02-01') USING pgcolumnar")
             c.execute("INSERT INTO p SELECT '2026-01-01'::timestamptz + g * interval '1 minute', g "
                       "FROM generate_series(1, 1000) g")
-            c.execute("SELECT pgcolumnar.set_options('p1', ttl_column => 'ts', ttl_interval => '1000 years')")
+            c.execute("SELECT pgcolumnar.set_options('p1', ttl_column => 'ts', ttl_interval => '1 day')")
             c.execute(f"GRANT USAGE ON SCHEMA pgcolumnar TO {PEON}")
             r["rows"] = c.execute("SELECT count(*) FROM p1").fetchone()[0]
             vals = c.execute("SELECT (SELECT count(*) > 0 FROM pgcolumnar.stats('p1')),"
@@ -66,17 +76,20 @@ def pep(pgc_cluster):
             if r["major"] >= 18:
                 r["leaf analyze"] = _refusal(dsn, "SELECT pgcolumnar.analyze('p1')")
                 r["analyze"] = _refusal(dsn, "SELECT pgcolumnar.analyze('p')")
-            r["leaf expire"] = _refusal(dsn, "SELECT pgcolumnar.expire('p1')")
             r["peon runs"] = _refusal(peon, "SELECT 1")
 
             r["stats"] = _refusal(dsn, "SELECT * FROM pgcolumnar.stats('p')")
             r["sort_status"] = _refusal(dsn, "SELECT * FROM pgcolumnar.sort_status('p')")
             r["maintenance_due"] = _refusal(dsn, "SELECT * FROM pgcolumnar.maintenance_due('p')")
+            r["maintenance_due hint"] = _hint(dsn, "SELECT * FROM pgcolumnar.maintenance_due('p')")
             r["expire"] = _refusal(dsn, "SELECT pgcolumnar.expire('p')")
 
             r["peon stats"] = _refusal(peon, "SELECT * FROM pgcolumnar.stats('p')")
             r["peon storage id"] = _refusal(peon, "SELECT pgcolumnar.get_storage_id('p')")
             r["peon expire"] = _refusal(peon, "SELECT pgcolumnar.expire('p')")
+            r["p1 kept"] = c.execute("SELECT count(*) FROM p1").fetchone()[0]
+            r["leaf expire"] = (_refusal(dsn, "SELECT pgcolumnar.expire('p1')") + "|"
+                                + str(c.execute("SELECT count(*) FROM p1").fetchone()[0]))
 
             if r["major"] >= 17:
                 c.execute("CREATE TABLE pu (ts timestamptz, v int) PARTITION BY RANGE (ts) USING pgcolumnar")
@@ -90,6 +103,18 @@ def pep(pgc_cluster):
                     " WHERE c.relname IN ('pu', 'pu1')").fetchone()[0]
                 r["pu expire"] = _refusal(dsn, "SELECT pgcolumnar.expire('pu')", rel="pu")
                 r["pu1 rows"] = c.execute("SELECT count(*) FROM pu1").fetchone()[0]
+
+                c.execute("CREATE TABLE pn (ts timestamptz, v int) PARTITION BY RANGE (ts) USING pgcolumnar")
+                c.execute("CREATE TABLE pn1 PARTITION OF pn FOR VALUES FROM ('2000-01-01') TO ('2000-02-01')")
+                c.execute("SELECT pgcolumnar.set_options('pn1', ttl_column => 'ts', ttl_interval => '1 day')")
+                c.execute("INSERT INTO pn SELECT '2000-01-01'::timestamptz + g * interval '1 minute', g "
+                          "FROM generate_series(1, 500) g")
+                r["pn default"] = c.execute(
+                    "SELECT string_agg(c.relname || ':' || coalesce(o.ttl_column, '-'), ',' ORDER BY c.relname)"
+                    " FROM pg_class c LEFT JOIN pgcolumnar.options o ON o.regclass = c.oid"
+                    " WHERE c.relname IN ('pn', 'pn1')").fetchone()[0]
+                r["pn expire"] = _refusal(dsn, "SELECT pgcolumnar.expire('pn')", rel="pn")
+                r["pn1 rows"] = c.execute("SELECT count(*) FROM pn1").fetchone()[0]
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -108,11 +133,6 @@ def test_the_partition_holds_rows(pep, expect):
 def test_the_functions_run_on_the_partition(pep, expect):
     expect.text(pep["leaf runs"], "t|t|t",
                 "premise: on the partition, stats, sort_status and maintenance_due run")
-
-
-def test_expire_runs_on_the_partition(pep, expect):
-    expect.text(pep["leaf expire"], "ok",
-                "premise: on the partition, expire runs its declared retention (1000 years, so it drops nothing)")
 
 
 def test_the_peon_runs_its_own_statements(pep, expect):
@@ -155,6 +175,13 @@ def test_expire_refuses_a_partitioned_table(pep, expect):
                 "expire on a partitioned table is refused the same way, not as a table with no declared retention")
 
 
+def test_the_maintenance_due_hint_names_no_function(pep, expect):
+    """maintenance_due reaches get_storage_id through a nested pgcolumnar.stats, so a
+    hint that named a function would name stats. The hint names none."""
+    expect.text(pep["maintenance_due hint"], "Call it on each partition; pg_partition_tree('public.p') lists them.",
+                "the hint of the maintenance_due refusal names no function, only the partitions")
+
+
 # ---- the privilege checks still come first
 def test_stats_privilege_comes_first(pep, expect):
     expect.text(pep["peon stats"], "42501|partitioned:no|hint:no",
@@ -170,6 +197,17 @@ def test_get_storage_id_privilege_comes_first(pep, expect):
 def test_expire_privilege_comes_first(pep, expect):
     expect.text(pep["peon expire"], "42501|partitioned:no|hint:no",
                 "a role that does not own the partitioned table gets 42501 from expire, not the partition hint")
+
+
+# ---- the partition's rows are all past its retention of 1 day, so a refusal that
+# came after the work would have dropped them
+def test_the_partition_keeps_its_expired_rows(pep, expect):
+    expect.num(pep["p1 kept"], 1000, "after the refusals of expire on p, its partition still holds its 1000 expired rows")
+
+
+def test_expire_runs_on_the_partition(pep, expect):
+    expect.text(pep["leaf expire"], "ok|0",
+                "premise: on the partition, expire runs its declared retention and drops its 1000 expired rows")
 
 
 # ---- a parent USING pgcolumnar holds option defaults, a retention among them
@@ -195,3 +233,27 @@ def test_the_partition_keeps_its_rows(pep, expect):
                           name="and its partition, whose rows are all past that retention, keeps every row")
         return
     expect.num(pep["pu1 rows"], 500, "and its partition, whose rows are all past that retention, keeps every row")
+
+
+def test_the_parent_holds_no_retention_default(pep, expect):
+    if pep["major"] < 17:
+        expect.cannot_run("UNSUPPORTED_MAJOR", NOT_BEFORE_17.format(pep["major"]),
+                          name="premise: the parent USING pgcolumnar holds no retention default, and its partition holds its own")
+        return
+    expect.text(pep["pn default"], "pn:-,pn1:ts", "premise: the parent USING pgcolumnar holds no retention default, and its partition holds its own")
+
+
+def test_expire_refuses_a_parent_with_no_retention_default(pep, expect):
+    if pep["major"] < 17:
+        expect.cannot_run("UNSUPPORTED_MAJOR", NOT_BEFORE_17.format(pep["major"]),
+                          name="expire on a parent USING pgcolumnar with no retention default is refused the same way, not as a table with no declared retention")
+        return
+    expect.text(pep["pn expire"], REFUSED, "expire on a parent USING pgcolumnar with no retention default is refused the same way, not as a table with no declared retention")
+
+
+def test_that_partition_keeps_its_rows(pep, expect):
+    if pep["major"] < 17:
+        expect.cannot_run("UNSUPPORTED_MAJOR", NOT_BEFORE_17.format(pep["major"]),
+                          name="and its partition, whose rows are all past its own retention, keeps every row")
+        return
+    expect.num(pep["pn1 rows"], 500, "and its partition, whose rows are all past its own retention, keeps every row")
