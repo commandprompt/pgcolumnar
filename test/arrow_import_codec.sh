@@ -42,7 +42,7 @@ while IFS=$'\t' read -r _n _p _c _r _m _f; do
 	F_MD5[$_n]="$_m"
 	F_FACTS[$_n]="$_f"
 done < <(python3 "$PGC_SRCDIR/test/arrow_codec_fixtures.py" "$FX" 2>"$PGC_WORKDIR/codec_fixtures.err")
-check "premise: the fixture generator wrote all 37 files" "${#F_PATH[@]}" "37"
+check "premise: the fixture generator wrote all 44 files" "${#F_PATH[@]}" "44"
 
 # fact NAME KEY -> the value of KEY in the facts the generator read from the file
 fact() {
@@ -150,6 +150,36 @@ ci_arm "an IPC file with a delta dictionary imports every row (#2117)" delta_fil
 ci_arm "an LZ4_FRAME stream with a delta and a replacement dictionary imports every row (#2117)" delta_lz4
 ci_arm "a list of dictionary-encoded strings, and a dictionary of such lists, import every row (#2117)" dict_nested
 
+# ---- padding ---------------------------------------------------------------------
+ci_arm "a ZSTD body whose every buffer is padded to a multiple of 64 bytes imports every row" padded64
+
+# ---- a buffer no field reads -------------------------------------------------------
+# ci_peak FIXTURE -> "<rows> rows, peak under 64 MB" when the import's backend
+# grew its peak resident memory (VmHWM) by less than 64 MB over the import, or
+# the rows and the growth in kB, or the error. One session reads the peak,
+# imports, and reads it again.
+ci_peak() {
+	local t="cp_$1" out hwm
+	hwm="SELECT substring(pg_read_file('/proc/self/status') from 'VmHWM:\s*(\d+)')"
+	psql_run "DROP TABLE IF EXISTS $t; CREATE TABLE $t (${F_COLS[$1]:-x int}) USING pgcolumnar;"
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -At -v ON_ERROR_STOP=1 -c "$hwm" -c "SELECT pgcolumnar.import_arrow('$t', '${F_PATH[$1]:-}')" \
+		-c "$hwm" 2>&1)"
+	local base rows peak
+	{ read -r base; read -r rows; read -r peak; } <<<"$out"
+	if pgc_is_number "$base" && pgc_is_number "$rows" && pgc_is_number "$peak"; then
+		if [ $((peak - base)) -lt 65536 ]; then echo "$rows rows, peak under 64 MB"
+		else echo "$rows rows, peak rose $((peak - base)) kB"; fi
+	else
+		echo "(no reading: $(tr '\n' ' ' <<<"$out"))"
+	fi
+}
+check "premise: extra_buffer's batch holds 5 buffers, the fifth a ZSTD frame that states no content size" \
+	"$(fact extra_buffer buffers) $(fact extra_buffer codec) $(fact extra_buffer nofcs)" "5 ZSTD 1"
+ci_arm "a batch with a fifth buffer that no field reads, claiming 2^28 bytes, imports its 4 rows" extra_buffer
+check "importing that batch raises the backend's peak memory by less than 64 MB: the unread buffer is not decompressed" \
+	"$(ci_peak extra_buffer)" "4 rows, peak under 64 MB"
+
 # ---- malformed files: XX001, no row stored, no crash ------------------------------
 ci_crashes() {	# a number, or why the log could not be read
 	local n
@@ -159,8 +189,8 @@ ci_crashes() {	# a number, or why the log could not be read
 CRASH0="$(ci_crashes)"
 M="columnar: malformed Arrow IPC file:"
 
-check "a compressed buffer that claims 100 bytes more than it holds is refused with XX001 (#2117)" \
-	"$(ci_import bad_claim_long)" "XX001 $M compressed buffer 1 does not decompress to the 8100 bytes it claims|0"
+check "a compressed buffer that claims 3 bytes more than it holds is refused with XX001 (#2117)" \
+	"$(ci_import bad_claim_long)" "XX001 $M compressed buffer 2 does not decompress to the 128 bytes it claims|0"
 check "a compressed buffer that claims one byte less than it holds is refused with XX001 (#2117)" \
 	"$(ci_import bad_claim_short)" "XX001 $M compressed buffer 1 does not decompress to the 7999 bytes it claims|0"
 check "a compressed buffer that claims 2^40 uncompressed bytes is refused with XX001 (#2117)" \
@@ -187,6 +217,24 @@ check "a dictionary index one past the end of its dictionary is refused with XX0
 	"$(ci_import bad_index_past)" "XX001 $M dictionary index 5 is out of range for dictionary id 0 of 5 values|0"
 check "a negative int8 dictionary index is refused with XX001, not read as unsigned (#2117)" \
 	"$(ci_import bad_index_neg)" "XX001 $M dictionary index -1 is out of range for dictionary id 0 of 256 values|0"
+
+# Each over_* buffer claims 2^28 bytes behind a ZSTD frame of RLE blocks: under
+# the 1 GB limit and within what the frame can expand to, so only what its
+# field can read bounds it. The batch declares 4 rows.
+OVER="claims an uncompressed length of 268435456 bytes, more than its field can use"
+check "premise: the over_* files are ZSTD frames that state no content size, 16 of them in the 8-column one" \
+	"$(fact over_int64 codec) $(fact over_int64 nofcs) $(fact over_wide nofcs) $(fact over_utf8 nofcs) $(fact over_list nofcs) $(fact over_dict nofcs)/$(fact over_dict dicts)" \
+	"ZSTD 1 16 1 1 1/1"
+check "a 4-row int64 column whose data buffer claims 2^28 bytes is refused with XX001 before it is decompressed" \
+	"$(ci_import over_int64)" "XX001 $M compressed buffer 3 $OVER|0"
+check "a 4-row batch of 8 int64 columns whose 16 buffers each claim 2^28 bytes is refused with XX001 at its first buffer" \
+	"$(ci_import over_wide)" "XX001 $M compressed buffer 0 $OVER|0"
+check "a 4-row string column whose data buffer claims 2^28 bytes, past its last offset, is refused with XX001" \
+	"$(ci_import over_utf8)" "XX001 $M compressed buffer 4 $OVER|0"
+check "a list column of 4 elements whose element buffer claims 2^28 bytes is refused with XX001" \
+	"$(ci_import over_list)" "XX001 $M compressed buffer 5 $OVER|0"
+check "a DictionaryBatch whose string data buffer claims 2^28 bytes for 2 values is refused with XX001" \
+	"$(ci_import over_dict)" "XX001 $M compressed buffer 2 $OVER|0"
 CRASH1="$(ci_crashes)"
 check "no malformed compressed or dictionary file crashed the server (#2117)" \
 	"$(pgc_is_number "$CRASH0" && pgc_is_number "$CRASH1" && echo "$((CRASH1 - CRASH0)) crashes, $(q 'SELECT 1;')" || echo "$CRASH0 / $CRASH1")" \

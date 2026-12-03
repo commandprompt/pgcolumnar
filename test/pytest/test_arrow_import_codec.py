@@ -134,7 +134,7 @@ def test_generator_wrote_every_file(fixtures, expect):
     if expect.require_module(
         "pyarrow", name="pyarrow not available; the Arrow codec and dictionary suite builds its files with it") is None:
         return
-    expect.text(str(len(fixtures)), "37", "premise: the fixture generator wrote all 37 files")
+    expect.text(str(len(fixtures)), "44", "premise: the fixture generator wrote all 44 files")
 
 
 def test_premise_lz4(fixtures, expect):
@@ -370,10 +370,74 @@ def test_dict_nested(pgc_conn, fixtures, expect):
                     "a list of dictionary-encoded strings, and a dictionary of such lists, import every row (#2117)")
 
 
+# ---- padding ---------------------------------------------------------------------------
+def test_padded64(pgc_conn, fixtures, expect):
+    r = _arm(pgc_conn, fixtures, expect, "padded64")
+    if r:
+        expect.text(r[0], r[1], "a ZSTD body whose every buffer is padded to a multiple of 64 bytes imports every row")
+
+
+# ---- a buffer no field reads ---------------------------------------------------------------
+HWM = r"SELECT substring(pg_read_file('/proc/self/status') from 'VmHWM:\s*(\d+)')"
+
+
+def _peak(pgc_cluster, fixtures, name):
+    """-> "<rows> rows, peak under 64 MB" when the import's backend grew its peak
+    resident memory (VmHWM) by less than 64 MB over the import, or the rows and the
+    growth in kB, or the error. One session reads the peak, imports, and reads it again."""
+    if name not in fixtures:
+        return f"(no fixture {name})"
+    path, cols, _ = fixtures[name]
+    t = f"cp_{name}"
+    try:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
+            conn.execute(f"DROP TABLE IF EXISTS {t}")
+            conn.execute(f"CREATE TABLE {t} ({cols}) USING pgcolumnar")
+            base = int(_one(conn, HWM))
+            rows = _one(conn, f"SELECT pgcolumnar.import_arrow('{t}', '{path}')")
+            peak = int(_one(conn, HWM))
+    except (psycopg.Error, TypeError, ValueError) as e:
+        return f"(no reading: {e})"
+    if peak - base < 65536:
+        return f"{rows} rows, peak under 64 MB"
+    return f"{rows} rows, peak rose {peak - base} kB"
+
+
+def test_extra_buffer_premise(fixtures, expect):
+    if expect.require_module(
+        "pyarrow", name="pyarrow not available; the Arrow codec and dictionary suite builds its files with it") is None:
+        return
+    got = (f"{_fact(fixtures, 'extra_buffer', 'buffers')} {_fact(fixtures, 'extra_buffer', 'codec')} "
+           f"{_fact(fixtures, 'extra_buffer', 'nofcs')}")
+    expect.text(got, "5 ZSTD 1",
+                "premise: extra_buffer's batch holds 5 buffers, the fifth a ZSTD frame that states no content size")
+
+
+def test_extra_buffer(pgc_conn, fixtures, expect):
+    r = _arm(pgc_conn, fixtures, expect, "extra_buffer")
+    if r:
+        expect.text(r[0], r[1],
+                    "a batch with a fifth buffer that no field reads, claiming 2^28 bytes, imports its 4 rows")
+
+
+def test_extra_buffer_peak(pgc_cluster, fixtures, expect):
+    if expect.require_module(
+        "pyarrow", name="pyarrow not available; the Arrow codec and dictionary suite builds its files with it") is None:
+        return
+    expect.text(_peak(pgc_cluster, fixtures, "extra_buffer"), "4 rows, peak under 64 MB",
+                "importing that batch raises the backend's peak memory by less than 64 MB:"
+                " the unread buffer is not decompressed")
+
+
 # ---- malformed files ---------------------------------------------------------------------
+# Each over_* buffer claims 2^28 bytes behind a ZSTD frame of RLE blocks: under the 1 GB
+# limit and within what the frame can expand to, so only what its field can read bounds
+# it. The batch declares 4 rows.
+OVER = "claims an uncompressed length of 268435456 bytes, more than its field can use"
+
 # fixture -> the refusal it must get, "SQLSTATE message|rows stored"
 BAD = {
-    "bad_claim_long": f"XX001 {M} compressed buffer 1 does not decompress to the 8100 bytes it claims|0",
+    "bad_claim_long": f"XX001 {M} compressed buffer 2 does not decompress to the 128 bytes it claims|0",
     "bad_claim_short": f"XX001 {M} compressed buffer 1 does not decompress to the 7999 bytes it claims|0",
     "bad_claim_huge": f"XX001 {M} compressed buffer 1 claims an uncompressed length of 1099511627776 bytes|0",
     "bad_claim_neg": f"XX001 {M} compressed buffer 1 claims an uncompressed length of -2 bytes|0",
@@ -387,6 +451,11 @@ BAD = {
     "bad_dict_claim": f"XX001 {M} compressed buffer 0 does not decompress to the 4 bytes it claims|0",
     "bad_index_past": f"XX001 {M} dictionary index 5 is out of range for dictionary id 0 of 5 values|0",
     "bad_index_neg": f"XX001 {M} dictionary index -1 is out of range for dictionary id 0 of 256 values|0",
+    "over_int64": f"XX001 {M} compressed buffer 3 {OVER}|0",
+    "over_wide": f"XX001 {M} compressed buffer 0 {OVER}|0",
+    "over_utf8": f"XX001 {M} compressed buffer 4 {OVER}|0",
+    "over_list": f"XX001 {M} compressed buffer 5 {OVER}|0",
+    "over_dict": f"XX001 {M} compressed buffer 2 {OVER}|0",
 }
 
 
@@ -401,7 +470,7 @@ def test_bad_claim_long(pgc_conn, fixtures, expect):
     r = _bad(pgc_conn, fixtures, expect, "bad_claim_long")
     if r:
         expect.text(r[0], r[1],
-                    "a compressed buffer that claims 100 bytes more than it holds is refused with XX001 (#2117)")
+                    "a compressed buffer that claims 3 bytes more than it holds is refused with XX001 (#2117)")
 
 
 def test_bad_claim_short(pgc_conn, fixtures, expect):
@@ -486,6 +555,52 @@ def test_bad_index_neg(pgc_conn, fixtures, expect):
     if r:
         expect.text(r[0], r[1],
                     "a negative int8 dictionary index is refused with XX001, not read as unsigned (#2117)")
+
+
+def test_over_premise(fixtures, expect):
+    if expect.require_module(
+        "pyarrow", name="pyarrow not available; the Arrow codec and dictionary suite builds its files with it") is None:
+        return
+    got = (f"{_fact(fixtures, 'over_int64', 'codec')} {_fact(fixtures, 'over_int64', 'nofcs')} "
+           f"{_fact(fixtures, 'over_wide', 'nofcs')} {_fact(fixtures, 'over_utf8', 'nofcs')} "
+           f"{_fact(fixtures, 'over_list', 'nofcs')} {_fact(fixtures, 'over_dict', 'nofcs')}/"
+           f"{_fact(fixtures, 'over_dict', 'dicts')}")
+    expect.text(got, "ZSTD 1 16 1 1 1/1",
+                "premise: the over_* files are ZSTD frames that state no content size, 16 of them in the 8-column one")
+
+
+def test_over_int64(pgc_conn, fixtures, expect):
+    r = _bad(pgc_conn, fixtures, expect, "over_int64")
+    if r:
+        expect.text(r[0], r[1], "a 4-row int64 column whose data buffer claims 2^28 bytes is refused with XX001"
+                    " before it is decompressed")
+
+
+def test_over_wide(pgc_conn, fixtures, expect):
+    r = _bad(pgc_conn, fixtures, expect, "over_wide")
+    if r:
+        expect.text(r[0], r[1], "a 4-row batch of 8 int64 columns whose 16 buffers each claim 2^28 bytes is refused"
+                    " with XX001 at its first buffer")
+
+
+def test_over_utf8(pgc_conn, fixtures, expect):
+    r = _bad(pgc_conn, fixtures, expect, "over_utf8")
+    if r:
+        expect.text(r[0], r[1], "a 4-row string column whose data buffer claims 2^28 bytes, past its last offset,"
+                    " is refused with XX001")
+
+
+def test_over_list(pgc_conn, fixtures, expect):
+    r = _bad(pgc_conn, fixtures, expect, "over_list")
+    if r:
+        expect.text(r[0], r[1], "a list column of 4 elements whose element buffer claims 2^28 bytes is refused with XX001")
+
+
+def test_over_dict(pgc_conn, fixtures, expect):
+    r = _bad(pgc_conn, fixtures, expect, "over_dict")
+    if r:
+        expect.text(r[0], r[1], "a DictionaryBatch whose string data buffer claims 2^28 bytes for 2 values"
+                    " is refused with XX001")
 
 
 def _crashes(pgc_cluster):

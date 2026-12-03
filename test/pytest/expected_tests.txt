@@ -3139,4 +3139,10 @@ guard_tests 931
 # crash count; and 2 in test_arrow_import.py, whose two refusal arms now assert the values import, each in a test of
 # its own so one red cannot hide the other. By collection over the cluster files (the complement of NO_CLUSTER, as
 # ci.yml derives it).
-cluster_tests 8193
+# cluster_tests 8193 -> 8203 for the #2340 review's 10 tests in test_arrow_import_codec.py: a buffer that claims more
+# than its field can read for the batch's row count is refused before anything is decompressed (a 4-row int64
+# column, 8 columns whose 16 buffers each claim 2^28 bytes, a string's data past its last offset, a list's elements,
+# a DictionaryBatch's values) with their premise; a body padded to 64 bytes, a zero-row batch included, imports; a
+# fifth buffer no field reads is not decompressed (its premise, the import, and the backend's peak memory). By
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 8203

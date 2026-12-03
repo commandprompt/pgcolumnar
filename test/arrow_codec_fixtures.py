@@ -14,7 +14,10 @@
 #   - the malformed variants: a claimed uncompressed length that is wrong,
 #     negative or huge, or more than the compressed bytes could produce, a
 #     compressed buffer cut short, a buffer too short for its length prefix, an
-#     unknown codec, and a DictionaryBatch for an id that no field uses.
+#     unknown codec, a DictionaryBatch for an id that no field uses, and
+#     buffers that claim far more than their field can use, the over_* files;
+#   - a buffer that no field reads, appended to the batch, extra_buffer;
+#   - every buffer padded to a multiple of 64 bytes, padded64.
 #
 # The oracle for a well-formed file is pyarrow reading that same file back:
 # every row rendered as text, in file order, joined, and hashed with md5. A
@@ -344,6 +347,41 @@ def zstd_rle_frame(byte, n):
             + struct.pack("<I", (n << 3) | (1 << 1) | 1)[:3] + bytes([byte]))
 
 
+def add_buffer(m, chunk):
+    """Append one buffer to the message's buffer list and its chunk to the
+    body. The list is copied to the end of the metadata, one entry longer, and
+    the RecordBatch's offset to it is moved there: a FlatBuffers offset points
+    forward, so a vector appended after it is always reachable."""
+    meta = m.meta
+    p = _field(meta, m.rb, 2)
+    entries = [(off, ln) for _, off, ln in m.buffers()]
+    body = bytearray(m.body)
+    body += bytes((-len(body)) % 8)
+    entries.append((len(body), len(chunk)))
+    body += chunk
+    body += bytes((-len(body)) % 8)
+    meta += bytes((4 - len(meta)) % 8)     # the length sits 4 bytes before 8-aligned entries
+    vec = len(meta)
+    meta += struct.pack("<I", len(entries))
+    for off, ln in entries:
+        meta += struct.pack("<qq", off, ln)
+    meta += bytes((-len(meta)) % 8)
+    struct.pack_into("<I", meta, p, vec - p)
+    m.set_body(body)
+
+
+def zstd_rle_frames(byte, n):
+    """-> a ZSTD frame of RLE blocks of at most 128 KiB each, n copies of byte
+    in all, whose header states no content size."""
+    out = bytearray(b"\x28\xb5\x2f\xfd" + bytes([0x00, 0x38]))
+    while True:
+        k = min(n, 1 << 17)
+        n -= k
+        out += struct.pack("<I", (k << 3) | (1 << 1) | (1 if n == 0 else 0))[:3] + bytes([byte])
+        if n == 0:
+            return bytes(out)
+
+
 def relay(m, chunks):
     """Lay the message body out again from one chunk per buffer, 8-aligned."""
     body = bytearray()
@@ -464,9 +502,13 @@ def main():
         write_messages(p(name), msgs)
         emit(name, p(name), PLAIN_COLS if "dict" not in name else DICT_COLS, malformed=True)
 
-    def claim(delta=None, value=None, codec_src="lz4"):
+    def claim(delta=None, value=None, codec_src="lz4", buf=None):
         def fn(msgs):
-            m, _, off, _ = first_compressed(msgs)
+            if buf is None:
+                m, _, off, _ = first_compressed(msgs)
+            else:
+                m = [m for m in msgs if m.htype == 3][0]
+                off = m.buffers()[buf][1]
             v = _i64(m.body, off) + delta if delta is not None else value
             struct.pack_into("<q", m.body, off, v)
         return fn
@@ -492,7 +534,9 @@ def main():
     write_messages(p("zstd_nofcs"), msgs)
     emit("zstd_nofcs", p("zstd_nofcs"), "rid bigint, z bigint")
 
-    patched("bad_claim_long", p("lz4_stream"), claim(delta=100))
+    # buffer 2 is a's validity bitmap, 125 bytes for 1000 rows: 3 bytes more
+    # stays within the 128 its field may hold, so the decompression refuses it
+    patched("bad_claim_long", p("lz4_stream"), claim(delta=3, buf=2))
     patched("bad_claim_short", p("zstd_stream"), claim(delta=-1))
     patched("bad_claim_huge", p("lz4_stream"), claim(value=2**40))
     patched("bad_claim_neg", p("zstd_stream"), claim(value=-2))
@@ -551,6 +595,88 @@ def main():
         struct.pack_into("<q", m.body, off, _i64(m.body, off) + 3)
 
     patched("bad_dict_claim", p("dict_zstd"), dict_claim)
+
+    # -- a buffer that claims more than its field can use (#2340 review): each
+    # claim is within the 1 GB limit and within what its ZSTD frame of RLE
+    # blocks can expand to, so only the field's own need bounds it
+    def overclaim(name, batch, cols, which, size, htype=3):
+        write_stream(p(name), batch.schema, [batch], compression="zstd")
+        msgs = read_messages(open(p(name), "rb").read())
+        hit = False
+        for m in msgs:
+            if m.htype != htype:
+                continue
+            chunks = [bytes(m.body[off:off + ln]) for _, off, ln in m.buffers()]
+            for k in (range(len(chunks)) if which is None else [which]):
+                chunks[k] = struct.pack("<q", size) + zstd_rle_frames(1, size)
+            relay(m, chunks)
+            hit = True
+            break
+        if not hit:
+            raise SystemExit("no message to patch for " + name)
+        write_messages(p(name), msgs)
+        emit(name, p(name), cols, malformed=True)
+
+    four = pa.array(range(4), pa.int64())
+    overclaim("over_int64", pa.record_batch({"rid": four, "x": four}),
+              "rid bigint, x bigint", 3, 2**28)
+    overclaim("over_wide", pa.record_batch({("c%d" % i if i else "rid"): four for i in range(8)}),
+              "rid bigint, " + ", ".join("c%d bigint" % i for i in range(1, 8)), None, 2**28)
+    overclaim("over_utf8", pa.record_batch({"rid": four, "s": pa.array(["a", "bb", "ccc", "dddd"])}),
+              "rid bigint, s text", 4, 2**28)
+    overclaim("over_list", pa.record_batch({"rid": four, "l": pa.array([[1], [2], [3], [4]], pa.list_(pa.int64()))}),
+              "rid bigint, l bigint[]", 5, 2**28)
+    overclaim("over_dict", pa.record_batch({"rid": four, "s": pa.DictionaryArray.from_arrays(
+        pa.array([0, 1, 0, 1], pa.int32()), pa.array(["a", "bb"]))}),
+              "rid bigint, s text", 2, 2**28, htype=2)
+
+    # -- a writer that pads every buffer to a multiple of 64 bytes, as Arrow's
+    # own allocators round, and states the padded length as the uncompressed one
+    pb = pa.record_batch({"rid": pa.array(range(5), pa.int64()),
+                          "v": pa.array([1, None, 3, 4, None], pa.int32()),
+                          "s": pa.array(["a", None, "ccc", "", "eeeee"]),
+                          "l": pa.array([[1], None, [2, 3], [], [4]], pa.list_(pa.int64()))})
+    # The second batch has no rows, and every buffer of it, absent ones too,
+    # becomes 64 bytes.
+    write_stream(p("padded64"), pb.schema, [pb, pb.slice(0, 0)], compression="zstd")
+    msgs = read_messages(open(p("padded64"), "rb").read())
+    nb = 0
+    for m in msgs:
+        if m.htype != 3:
+            continue
+        chunks = []
+        for _, off, ln in m.buffers():
+            chunk = bytes(m.body[off:off + ln])
+            if ln >= 8 and _i64(chunk, 0) > 0:
+                raw = pa.decompress(chunk[8:], decompressed_size=_i64(chunk, 0),
+                                    codec="zstd", asbytes=True)
+            elif nb == 1:
+                raw = b""
+            else:
+                chunks.append(chunk)
+                continue
+            raw += bytes((-len(raw)) % 64 if raw else 64)
+            chunks.append(struct.pack("<q", len(raw)) + pa.compress(raw, codec="zstd", asbytes=True))
+        relay(m, chunks)
+        nb += 1
+    write_messages(p("padded64"), msgs)
+    emit("padded64", p("padded64"), "rid bigint, v int, s text, l bigint[]")
+
+    # -- a buffer that no field reads, appended to a batch's buffer list and
+    # claiming 2^28 bytes: the import must not decompress it. pyarrow writes no
+    # such file, so the oracle is the batch as pyarrow wrote it, before the patch
+    xb = pa.record_batch({"rid": four, "x": four})
+    write_stream(p("extra_buffer"), xb.schema, [xb], compression="zstd")
+    msgs = read_messages(open(p("extra_buffer"), "rb").read())
+    for m in msgs:
+        if m.htype == 3:
+            add_buffer(m, struct.pack("<q", 2**28) + zstd_rle_frames(1, 2**28))
+            break
+    write_messages(p("extra_buffer"), msgs)
+    print("\t".join(["extra_buffer", p("extra_buffer"), "rid bigint, x bigint", "4",
+                     table_md5(pa.Table.from_batches([xb])),
+                     facts_of(p("extra_buffer")) + " buffers=%d" % len(
+                         [m for m in msgs if m.htype == 3][0].buffers())]))
 
     # index out of range: one past the dictionary, and a negative int8
     b = index_batch(pa.int32(), 5, [0, 1, 5, 2], safe=False)

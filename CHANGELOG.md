@@ -44,7 +44,9 @@ true until the next version shipped.
   its content size. A length below -1 or above 1 GB, one the compressed
   bytes cannot produce (an LZ4 frame expands at most 256 times, a ZSTD frame 32768
   times), or an output of another length is refused with XX001 before the value is
-  read. A codec the build has no library for is refused with 0A000, naming the
+  read. So is a claim longer than its column can read for the batch's row count,
+  up to the next multiple of 64 bytes. This is checked for every buffer before any
+  is decompressed, and a buffer that no column reads is skipped. A codec the build has no library for is refused with 0A000, naming the
   codec. A DictionaryBatch is decoded once into the fields that use its id, nested
   ones included, with int8 to int64 indices, signed or unsigned; in the stream
   format a delta appends to the dictionary and a later batch replaces it. An index
