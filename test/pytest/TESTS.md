@@ -442,8 +442,8 @@ behaviour, the source of that number is named.
 - [394. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#394-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
 - [395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys](#395-test_cluster_key_typespy-cluster-and-recluster-accept-text-uuid-and-numeric-keys)
 - [396. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files](#396-test_arrow_import_codecpy-import_arrow-reads-compressed-and-dictionary-encoded-arrow-files)
-- [399. test_arrow_file_format.py: export_arrow writes the Arrow IPC file format](#399-test_arrow_file_formatpy-export_arrow-writes-the-arrow-ipc-file-format)
-- [399. test_arrow_read.py: read_arrow reads an Arrow file in place](#399-test_arrow_readpy-read_arrow-reads-an-arrow-file-in-place)
+- [397. test_arrow_file_format.py: export_arrow writes the Arrow IPC file format](#397-test_arrow_file_formatpy-export_arrow-writes-the-arrow-ipc-file-format)
+- [398. test_arrow_read.py: read_arrow reads an Arrow file in place](#398-test_arrow_readpy-read_arrow-reads-an-arrow-file-in-place)
 - [399. test_arrow_remote.py: import_arrow and read_arrow read from object storage](#399-test_arrow_remotepy-import_arrow-and-read_arrow-read-from-object-storage)
 
 ## 1. How to read a test in here
@@ -17204,7 +17204,7 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build w
 | `test_bad_dict_claim` | a ZSTD DictionaryBatch buffer whose claim is wrong: XX001 |
 | `test_bad_index_past`, `test_bad_index_neg` | an index one past the dictionary, and an int8 index of -1 into a 256-entry dictionary: XX001 |
 | `test_no_malformed_file_crashed_the_server` | every malformed file again, each on a fresh connection: no "terminated by signal" in the server log over them, and the server answers |
-## 399. test_arrow_file_format.py: export_arrow writes the Arrow IPC file format
+## 397. test_arrow_file_format.py: export_arrow writes the Arrow IPC file format
 
 The twin of `test/arrow_file_format.sh`, with the same 20 check names, one test per check (#2121). `export_arrow` wrote the IPC stream format only, which `pyarrow.ipc.open_file` and Feather readers refuse. Its third argument, `format text DEFAULT 'stream'`, now takes `'file'`: `ARROW1` and its padding, the same stream with its end-of-stream marker, a footer with the schema and one Block per record batch, the footer's length and `ARROW1`. A module fixture on a private database exports a 16-column table of every exported type, 40001 rows with a NULL row, in both formats, and a table of `json`, `jsonb`, `varchar` and `text[]`. The oracle is the stream export, read by pyarrow: the file export must read back through `open_file` and `feather.read_table` with the stream's md5. The test also parses the footer itself, and walks the messages between header and footer, to check every Block's offset, metadata length and body length against the message it points at. Every test declines by the shell's skip name without pyarrow.
 
@@ -17235,7 +17235,7 @@ Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in 
 | `test_signature` | `export_arrow(rel regclass, path text, format text DEFAULT 'stream')` in the catalog |
 | `test_file_format_no_crash` | no "terminated by signal" in the server log over the suite, and the server answers |
 
-## 399. test_arrow_read.py: read_arrow reads an Arrow file in place
+## 398. test_arrow_read.py: read_arrow reads an Arrow file in place
 
 The twin of `test/arrow_read.sh`, with the same 28 check names, one test per check (#2121). `read_arrow(path text)` returns `setof record` through a column definition list that binds to the file's fields by position, with exactly as many columns, under `read_parquet`'s `pg_read_server_files` gate. A module fixture on a private database exports an 8-column source table (int, text, int[], a composite, timestamptz, numeric, bytea, float8; 5000 rows and a NULL row) as a stream and as a file, runs the fixture generator `test/arrow_codec_fixtures.py` for the compressed and dictionary files, and creates a role with and one without `pg_read_server_files`. A table export's oracle is the source table's row set; a pyarrow-written file's oracle is pyarrow's own reading of it, rendered and hashed in this file. Every test declines by the shell's skip name without pyarrow.
 
