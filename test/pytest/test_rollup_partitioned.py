@@ -739,8 +739,8 @@ def test_the_next_refresh_keeps_the_sub_detached_buckets(rp, expect):
                 "and the next refresh keeps its buckets as history, recomputing nothing")
 
 
-def test_the_refresh_waited_for_the_attach_under_m_d5(rp, expect):
-    expect.text(*rp["relist waited"], "premise: the refresh waited for the ATTACH under m_d5 to commit")
+def test_a_refresh_waits_for_an_attach_under_m_d5(rp, expect):
+    expect.text(*rp["relist waited"], "a refresh waits for an ATTACH under m_d5 that took m_d5's lock first")
 
 
 def test_a_member_attached_while_the_refresh_waits_is_locked_too(rp, expect):

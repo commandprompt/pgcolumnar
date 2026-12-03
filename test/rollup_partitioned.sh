@@ -268,7 +268,7 @@ t0=$(date +%s%N)
 relisted="$(held_by "SELECT pgcolumnar.refresh_rollup('m_hourly');")"
 t1=$(date +%s%N)
 wait "$att"
-check "premise: the refresh waited for the ATTACH under m_d5 to commit" \
+check "a refresh waits for an ATTACH under m_d5 that took m_d5's lock first" \
 	"$([ $(( (t1 - t0) / 1000000 )) -ge 900 ] && echo waited || echo "did not wait ($(( (t1 - t0) / 1000000 )) ms)")" "waited"
 check "a partitioned partition attached under a parent while the refresh waits for that parent is locked too" \
 	"$relisted" "m,m_d5,m_d5x"
