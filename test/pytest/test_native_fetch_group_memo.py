@@ -140,6 +140,27 @@ def _measured(dsn):
     return r
 
 
+def _sqlstate_of(dsn, statements, settings=()):
+    """-> the SQLSTATE the last of `statements` raised in one transaction (rolled
+    back), "no error" when none did, or a connection failure as a query_error()."""
+    try:
+        with psycopg.connect(dsn, connect_timeout=10) as conn:
+            for s in settings:
+                conn.execute(s)
+            try:
+                for s in statements:
+                    conn.execute(s)
+            except psycopg.Error as exc:
+                if not exc.sqlstate:
+                    return _failed(exc)
+                return exc.sqlstate
+            finally:
+                conn.rollback()
+    except psycopg.Error as exc:
+        return _failed(exc)
+    return "no error"
+
+
 def _in_tx(dsn, statements, settings=(), commit=False):
     """-> the first column of the LAST statement's first row, all in one transaction
     (the shell's single `psql -c`), or the failure as a query_error()."""
@@ -279,11 +300,13 @@ def fm(pgc_cluster):
                                "INSERT INTO r SELECT g, 'r'||g FROM generate_series(1,10000) g",
                                "CREATE INDEX r_id ON r (id)",
                                "DELETE FROM r WHERE id <= 1000"])
-        r["retire"] = r_setup or _in_tx(dsn, [
+        # #2319: the online rewrite refuses a table the statement's own scan holds (55006)
+        r["retire"] = r_setup or (_sqlstate_of(dsn, [
             "SELECT (SELECT count(*) FROM generate_series(1001,1500) g, LATERAL (SELECT v FROM r WHERE r.id = g) x), "
             "(SELECT pgcolumnar.compact_rewrite('r'::regclass, 0.1, 0) = 1), "
             "(SELECT count(*) FROM generate_series(1001,1500) g, LATERAL (SELECT v FROM r WHERE r.id = g) x)"],
-            ("SET pgcolumnar.reclaim_coalesce=off",) + FORCE, commit=True)
+            ("SET pgcolumnar.reclaim_coalesce=off",) + FORCE)
+            + "|" + str(_in_tx(dsn, ["SELECT count(*) FROM r"])))
         _await_up(dsn)
         fd_setup = _setup(dsn, ["SET pgcolumnar.stripe_row_limit=2000",
                                 "CREATE TABLE fd (id int, v text) USING pgcolumnar WITH (autovacuum_enabled = false)",
@@ -346,8 +369,10 @@ def test_fgm_aborted_savepoint_rows_do_not_resurrect(fm, expect):
                 "rows flushed under an aborted savepoint do not resurrect through the cursor")
 
 
-def test_fgm_same_statement_retire_neither_loses_nor_doubles(fm, expect):
-    expect.text(fm["retire"], "500|t|500", "a same-statement retire neither loses nor doubles rows (500|t|500)")
+def test_fgm_same_statement_compact_rewrite_is_refused(fm, expect):
+    expect.text(fm["retire"], "55006|9000",
+                "a same-statement compact_rewrite is refused 55006 while the statement's own scan holds r (#2319), "
+                "and r keeps its 9000 rows")
 
 
 def test_fgm_no_transaction_older_than_the_delete_before_compact(fm, expect):

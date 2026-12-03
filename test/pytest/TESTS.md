@@ -5792,10 +5792,12 @@ invisible to the rewrite and was destroyed by the relfilenode swap (#295). Cover
 `vacuum()`, `vacuum_sorted()` and `cluster()`.
 
 Session A inserts 100 rows and holds its transaction open. Session B runs one READ
-COMMITTED statement that counts the table and then calls the maintenance op. The count
-runs at once under the statement snapshot, and the op waits for its AccessExclusiveLock.
-Once B is seen waiting, A commits. No sleeps decide the order: the premise asserts that
-B's statement counted 50 and that B was waiting.
+COMMITTED statement that asks whether A's xid (read from `pg_stat_activity` while A
+waits, widened to xid8) is visible to its statement snapshot, and then calls the
+maintenance op, which waits for its AccessExclusiveLock. Once B is seen waiting, A
+commits. No sleeps decide the order: the premise asserts that A's xid was invisible to
+B's statement snapshot and that B was waiting. Until #2319 B counted the table instead
+(50); the op now refuses a table a scan of the same statement holds open (55006).
 
 Until #2167 this pinned B's snapshot at REPEATABLE READ before A's commit and ran the op
 inside that transaction. That is #2167's case, where the op made A's rows visible to B's
@@ -5814,7 +5816,7 @@ three literal names the shell suite states.
 
 | test | what it holds |
 | --- | --- |
-| `test_native_vacuum_race` | every arm: per maintenance call, that B's statement counted 50 and B waited for its lock while A's transaction was open, then that all 150 rows survive; and that each op preserves the exact row set rather than only the count |
+| `test_native_vacuum_race` | every arm: per maintenance call, that A's xid was invisible to B's statement snapshot and B waited for its lock while A's transaction was open, then that all 150 rows survive; and that each op preserves the exact row set rather than only the count |
 
 ## 64. test_native_delete_vector_index.py: reading the delete vector uses its index
 
@@ -12754,7 +12756,7 @@ Every test makes one check under the shell's name, on a private database built o
 
 ## 295. test_native_fetch_group_memo.py: the by-row-number fetch resolves its row group from a memo, and the memo never serves a group it should not
 
-The twin of `test/native_fetch_group_memo.sh` (#709). 3000 index-probe fetches cost a bounded number of row_group index reads and no heap scan of row_group; scattered fetches are exact; and a group flushed under an aborted savepoint, or retired mid-statement by compact_rewrite() or compact(), never resurrects through a stale memo. Unique checks, an AFTER UPDATE trigger's OLD row, a fresh DELETE and a same-transaction TRUNCATE keep their behaviour.
+The twin of `test/native_fetch_group_memo.sh` (#709). 3000 index-probe fetches cost a bounded number of row_group index reads and no heap scan of row_group; scattered fetches are exact; and a group flushed under an aborted savepoint, or retired mid-statement by compact(), never resurrects through a stale memo; compact_rewrite() mid-statement is refused 55006 since #2319, while the statement's own scan holds the table. Unique checks, an AFTER UPDATE trigger's OLD row, a fresh DELETE and a same-transaction TRUNCATE keep their behaviour.
 
 The compact() arm calls compact once, inside the checked statement, and compact retires nothing while a transaction older than the `DELETE` is open (#1993). So both harnesses first wait up to 30 s until nothing holds the horizon at that `DELETE`, and check the count of what still holds it, which must be 0. Table `fd` has autovacuum off, so an autovacuum cannot retire the group first.
 
@@ -12771,7 +12773,7 @@ Every test makes one check under the shell's name, on a private database built o
 | `test_fgm_scattered_fetched_values_are_exact` | scattered index-fetched values are exact |
 | `test_fgm_same_transaction_flush_then_fetch` | same-transaction flush then fetch sees the new rows |
 | `test_fgm_aborted_savepoint_rows_do_not_resurrect` | rows flushed under an aborted savepoint do not resurrect through the cursor |
-| `test_fgm_same_statement_retire_neither_loses_nor_doubles` | a same-statement retire neither loses nor doubles rows (500|t|500) |
+| `test_fgm_same_statement_compact_rewrite_is_refused` | a same-statement compact_rewrite is refused 55006 while the statement's own scan holds r (#2319), and r keeps its 9000 rows; until #2319 the statement ran and read 500|t|500 (the memo reset's removal proof on PG18, which arm 3's `compact()` keeps) |
 | `test_fgm_no_transaction_older_than_the_delete_before_compact` | no transaction older than the DELETE from fd was open before the same-statement compact |
 | `test_fgm_same_statement_compact_resurrects_nothing` | a same-statement compact() of a fully deleted group resurrects nothing (10|t|0) |
 | `test_fgm_table_is_exact_after_the_rewrite` | the table is exact after the in-statement rewrite |

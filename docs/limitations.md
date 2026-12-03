@@ -561,7 +561,9 @@ sample sees exactly the rows a sequential scan sees.
   (#2319). Each one retires row groups, and a cursor opened earlier in the
   transaction could not read past that correctly. Close the cursor first.
   PostgreSQL's `CLUSTER`, `VACUUM FULL` and `TRUNCATE` refuse an open cursor
-  the same way.
+  the same way. A scan of the table in the same statement is refused too,
+  even one that has finished, as core's `TRUNCATE` refuses it. Call the verb
+  in a statement of its own.
 - The writer reserves row numbers one whole row group at a time. A row group
   may hold fewer than `stripe_row_limit` rows. Its flush then gives back the
   unused row numbers from the next block on, unless another writer has

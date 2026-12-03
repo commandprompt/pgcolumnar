@@ -952,8 +952,17 @@ true until the next version shipped.
   returned 2726 of 3000 rows and a Bitmap Heap Scan cursor returned one row
   218 times. After `vacuum` a Seq Scan cursor failed with XX001. PostgreSQL's
   `CLUSTER`, `VACUUM FULL` and `TRUNCATE` refuse an open cursor the same way.
-  Close the cursor first. docs/limitations.md.
-  `test/cursor_rewrite_in_use.sh` and `test_cursor_rewrite_in_use.py`.
+  Close the cursor first. A scan of the same statement counts as well, since
+  one still running when a group retires reads wrong rows too (2729 of 3000
+  through an Index Scan on main, with the verb called from a WHERE clause).
+  As with core's `TRUNCATE`, a statement whose scan of the table has already
+  finished, such as `SELECT (SELECT count(*) FROM t), pgcolumnar.vacuum('t')`,
+  is refused as well: run the verb as its own statement.
+  `pgcolumnar.compact()` is not refused: it retires only fully deleted groups,
+  and a cursor reads the same rows across it. docs/limitations.md.
+  `test/cursor_rewrite_in_use.sh` and `test_cursor_rewrite_in_use.py`;
+  `native_fetch_group_memo` and `native_vacuum_race` no longer call a verb in
+  a statement that reads the table.
 - A Parquet data page whose definition or repetition levels exceed the column's
   maximum is refused as corrupt (XX001) (#2332). The level decoder never compared
   a level with the maximum: a definition level above it read as NULL, or for a
