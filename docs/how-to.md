@@ -161,10 +161,23 @@ That is what keeps "sticky" from meaning "unescapable". To move a Z-ordered tabl
 onto Hilbert, or to keep Hilbert while changing the key, name the verb:
 `pgcolumnar.recluster_hilbert`.
 
-`cluster` and `recluster` take at most eight key columns, and each must be a
-boolean, an integer, a floating-point, a `date` or a timestamp. They do not take
-`numeric` or `text`. Sort on a `numeric` or `text` column with
-`pgcolumnar.vacuum_sorted` instead.
+`cluster` and `recluster` take at most eight key columns. These key types are
+accepted:
+
+- boolean, integer and floating-point;
+- `numeric`, `date`, timestamp and `uuid`;
+- `text`, `varchar` and `char`;
+- a domain over any of these.
+
+- A `text` key orders by its first 8 bytes. That is the order of the C
+  collation. Under any other collation it places rows close together without
+  following the collation's order, so its filters skip fewer groups than under
+  C. Rows always stay correct.
+- A `numeric` key orders as `double precision`. A value beyond that range sorts
+  at the end, and values that differ only past its precision sort together.
+- A `uuid` key orders by its first 8 bytes, which is exactly how uuids compare.
+
+For other key types, sort with `pgcolumnar.vacuum_sorted` instead.
 
 **Tuning.** Sort on the column your selective queries filter on. A sort is a
 trade-off: it groups one dimension tightly while spreading the others. For a live

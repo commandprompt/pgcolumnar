@@ -65,6 +65,9 @@
 #include "utils/tuplesort.h"
 #include "utils/tuplestore.h"
 #include "utils/typcache.h"
+#include "utils/lsyscache.h"
+#include "utils/uuid.h"
+#include "utils/builtins.h"
 
 PG_FUNCTION_INFO_V1(pgcolumnar_relation_storageid);
 PG_FUNCTION_INFO_V1(pgcolumnar_vacuum);
@@ -1402,8 +1405,8 @@ cluster_verb_validate(FunctionCallInfo fcinfo, const char *curve,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("column \"%s\" of type %s cannot be used as a clustering key",
 							colname, format_type_be(att->atttypid)),
-					 errhint("%s clustering supports integer, date/time, boolean, and floating-point columns. "
-							 "For a text or other btree-orderable key, use pgcolumnar.vacuum_sorted() "
+					 errhint("%s clustering supports integer, date/time, boolean, floating-point, numeric, uuid and text columns. "
+							 "For another btree-orderable key, use pgcolumnar.vacuum_sorted() "
 							 "(lexicographic sort on the given columns), optionally declared via set_options(..., sort_by => ...).",
 							 cluster_curve_label(curve))));
 		}
@@ -1859,11 +1862,59 @@ pgcolumnar_merge_small_groups(PG_FUNCTION_ARGS)
  * bits when negative (the standard radix-sort float transform). NULL is mapped
  * by the caller to 0 (sorts first).
  */
+/*
+ * The first 8 bytes of a string, big-endian, zero-padded: the byte-prefix
+ * ordinal of a text key (#2111). It orders as memcmp orders, which is the C
+ * collation's order. Under any other collation it is a locality heuristic, not
+ * the collation's order. Clustering only places rows, so a key that orders
+ * differently costs zone-map tightness, never a row.
+ */
+static uint64
+cluster_prefix_ordinal(const char *p, int len)
+{
+	uint64		v = 0;
+	int			k;
+
+	for (k = 0; k < 8; k++)
+		v = (v << 8) | (uint64) (k < len ? (unsigned char) p[k] : 0);
+	return v;
+}
+
 static uint64
 cluster_type_ordinal(Datum value, Oid typid)
 {
 	switch (typid)
 	{
+		case TEXTOID:
+		case VARCHAROID:
+			{
+				text	   *t = DatumGetTextPP(value);
+
+				return cluster_prefix_ordinal(VARDATA_ANY(t), VARSIZE_ANY_EXHDR(t));
+			}
+		case BPCHAROID:
+			{
+				/* without the padding, so equal char(n) values map alike */
+				BpChar	   *b = DatumGetBpCharPP(value);
+				int			len = VARSIZE_ANY_EXHDR(b);
+				const char *p = VARDATA_ANY(b);
+
+				while (len > 0 && p[len - 1] == ' ')
+					len--;
+				return cluster_prefix_ordinal(p, len);
+			}
+		case UUIDOID:
+			/* uuids compare bytewise, so the first 8 bytes order exactly */
+			return cluster_prefix_ordinal((const char *) DatumGetUUIDP(value)->data, UUID_LEN);
+		case NUMERICOID:
+			/*
+			 * As float8, then the float transform below. A numeric past
+			 * float8's range clamps to +/-Infinity instead of raising, so
+			 * one huge value can't abort the whole cluster; one too small
+			 * becomes 0. NaN and the infinities sort where numeric sorts them.
+			 */
+			return cluster_type_ordinal(DirectFunctionCall1(numeric_float8_no_overflow, value),
+										FLOAT8OID);
 		case BOOLOID:
 			return DatumGetBool(value) ? 1 : 0;
 		case INT2OID:
@@ -1895,11 +1946,18 @@ cluster_type_ordinal(Datum value, Oid typid)
 				return ((uint64) o) << 32;	/* keep the ordering in the high bits */
 			}
 		default:
+			{
+				/* a domain orders as its base type */
+				Oid			base = getBaseType(typid);
+
+				if (base != typid)
+					return cluster_type_ordinal(value, base);
+			}
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("column type %s cannot be used as a clustering key",
 							format_type_be(typid)),
-					 errhint("Z-order clustering supports integer, date/time, boolean, and floating-point columns.")));
+					 errhint("Z-order clustering supports integer, date/time, boolean, floating-point, numeric, uuid and text columns.")));
 			return 0;				/* keep the compiler happy */
 	}
 }
@@ -1908,8 +1966,13 @@ cluster_type_ordinal(Datum value, Oid typid)
 static bool
 cluster_type_supported(Oid typid)
 {
-	switch (typid)
+	switch (getBaseType(typid))
 	{
+		case TEXTOID:
+		case VARCHAROID:
+		case BPCHAROID:
+		case UUIDOID:
+		case NUMERICOID:
 		case BOOLOID:
 		case INT2OID:
 		case INT4OID:

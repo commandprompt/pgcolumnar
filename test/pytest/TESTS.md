@@ -440,7 +440,8 @@ behaviour, the source of that number is named.
 - [392. test_parallel_copy_csv.py: parallel_copy reads CSV and takes COPY's options](#392-test_parallel_copy_csvpy-parallel_copy-reads-csv-and-takes-copys-options)
 - [393. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index](#393-test_parquet_skip_indexpy-the-parquet-foreign-table-skips-by-text-statistics-bloom-filters-and-the-page-index)
 - [394. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#394-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
-- [395. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path](#395-test_parquet_hive_partitioningpy-hive-partition-columns-inferred-from-the-path)
+- [395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys](#395-test_cluster_key_typespy-cluster-and-recluster-accept-text-uuid-and-numeric-keys)
+- [396. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path](#396-test_parquet_hive_partitioningpy-hive-partition-columns-inferred-from-the-path)
 
 ## 1. How to read a test in here
 
@@ -7810,6 +7811,8 @@ The pytest twin of `test/statement_self_visibility.sh` (#1341), every check by t
 | `test_a_stable_function_parallel_index_scan_inside_an_update` | a STABLE function's parallel index scan inside an UPDATE that moves rows out of its range sees the rows as they were, as heap does |
 | `test_a_stable_function_parallel_index_scan_inside_a_cte_delete` | the same inside a DELETE in a WITH clause |
 | `test_a_stable_function_parallel_index_scan_in_a_cursor` | the same in a cursor fetched after a later DELETE |
+| `test_premise_custom_scan_off_parallel_seq_scan_runs_in_workers` | premise: with the custom scan off and parallel costs at 0, the function's query is a `Parallel Seq Scan` on the table, and workers launch (#2272) |
+| `test_custom_scan_off_parallel_seq_scan_inside_an_update_runs` | with the custom scan off, an UPDATE calling a STABLE function whose query is a `Parallel Seq Scan` of the same table runs, and answers as it does serially. Before #2269 it failed with "cannot update SecondarySnapshot during a parallel operation" (#2272). Compared with serial, not heap: both still see the statement's own writes (#2267) |
 | `test_premise_the_function_sequential_query_runs_in_parallel[setting]` | premise: the STABLE function's sequential query launches parallel workers, with parallel costs at 0 and with PostgreSQL's default settings on a 3,000,000-row table |
 | `test_a_stable_function_parallel_sequential_scan_inside_an_update[setting]` | a STABLE function's parallel sequential scan inside an UPDATE answers as it does serially (the heap answer is #2267's) |
 | `test_a_stable_function_parallel_sequential_scan_inside_a_cte_delete[setting]` | the same inside a DELETE in a WITH clause |
@@ -17095,7 +17098,65 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, 
 | `test_no_backend_died_reading_the_malformed_files` | the server answers and its log's "terminated by signal" count did not move |
 | `test_no_backend_died_in_the_whole_suite` | the same from the fixture's start |
 
-## 395. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path
+## 395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys
+The twin of `test/cluster_key_types.sh`, with the same 48 check names (#2111). The Z-order and Hilbert curves interleave one order-preserving 64-bit value per key column. A `uuid` gives its first 8 bytes, which order exactly. A `numeric` goes through `numeric_float8_no_overflow`, so a value past float8's range clamps to infinity instead of aborting the cluster. A `text`, `varchar` or `char` key gives its first 8 bytes (`char` without its trailing spaces): the C collation's order, and a locality heuristic under any other. Clustering only places rows, so every arm checks that every row is kept. The tightness arms measure "Columnar Chunk Groups Read" for a 5% range on each key column, before and after: 20 of 20 row groups unclustered, 1 of 20 after each verb.
+
+Removal proof, on PG 17 in the shell suite: reading the uuid ordinal little-endian reddens the uuid tightness arms, reading the text ordinal little-endian the text ones, converting numeric with `numeric_float8` (no clamp) raises 22003 on `1e400`, and dropping the domain fallback refuses the domain key. One change is not detectable by a tightness arm: dropping numeric's float sign transform keeps every value range contiguous, so it costs no group, and no arm claims it. The ordinal's order within a contiguous range is not measured.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_unclustered_range_opens_most_groups[t]` | premise: unclustered, a 5% range on t opens most of the 20 row groups |
+| `test_unclustered_range_opens_most_groups[u]` | premise: unclustered, a 5% range on u opens most of the 20 row groups |
+| `test_unclustered_range_opens_most_groups[n]` | premise: unclustered, a 5% range on n opens most of the 20 row groups |
+| `test_verb_accepts_the_key_type[cluster-t]` | cluster accepts a text key beside an int key |
+| `test_verb_accepts_the_key_type[cluster-u]` | cluster accepts a uuid key beside an int key |
+| `test_verb_accepts_the_key_type[cluster-n]` | cluster accepts a numeric key beside an int key |
+| `test_verb_accepts_the_key_type[cluster_hilbert-t]` | cluster_hilbert accepts a text key beside an int key |
+| `test_verb_accepts_the_key_type[cluster_hilbert-u]` | cluster_hilbert accepts a uuid key beside an int key |
+| `test_verb_accepts_the_key_type[cluster_hilbert-n]` | cluster_hilbert accepts a numeric key beside an int key |
+| `test_verb_accepts_the_key_type[recluster-t]` | recluster accepts a text key beside an int key |
+| `test_verb_accepts_the_key_type[recluster-u]` | recluster accepts a uuid key beside an int key |
+| `test_verb_accepts_the_key_type[recluster-n]` | recluster accepts a numeric key beside an int key |
+| `test_verb_accepts_the_key_type[recluster_hilbert-t]` | recluster_hilbert accepts a text key beside an int key |
+| `test_verb_accepts_the_key_type[recluster_hilbert-u]` | recluster_hilbert accepts a uuid key beside an int key |
+| `test_verb_accepts_the_key_type[recluster_hilbert-n]` | recluster_hilbert accepts a numeric key beside an int key |
+| `test_verb_keeps_every_row[cluster-t]` | cluster on the t key keeps every row |
+| `test_verb_keeps_every_row[cluster-u]` | cluster on the u key keeps every row |
+| `test_verb_keeps_every_row[cluster-n]` | cluster on the n key keeps every row |
+| `test_verb_keeps_every_row[cluster_hilbert-t]` | cluster_hilbert on the t key keeps every row |
+| `test_verb_keeps_every_row[cluster_hilbert-u]` | cluster_hilbert on the u key keeps every row |
+| `test_verb_keeps_every_row[cluster_hilbert-n]` | cluster_hilbert on the n key keeps every row |
+| `test_verb_keeps_every_row[recluster-t]` | recluster on the t key keeps every row |
+| `test_verb_keeps_every_row[recluster-u]` | recluster on the u key keeps every row |
+| `test_verb_keeps_every_row[recluster-n]` | recluster on the n key keeps every row |
+| `test_verb_keeps_every_row[recluster_hilbert-t]` | recluster_hilbert on the t key keeps every row |
+| `test_verb_keeps_every_row[recluster_hilbert-u]` | recluster_hilbert on the u key keeps every row |
+| `test_verb_keeps_every_row[recluster_hilbert-n]` | recluster_hilbert on the n key keeps every row |
+| `test_verb_tightens_the_key_column[cluster-t]` | after cluster, a 5% range on t opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[cluster-u]` | after cluster, a 5% range on u opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[cluster-n]` | after cluster, a 5% range on n opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[cluster_hilbert-t]` | after cluster_hilbert, a 5% range on t opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[cluster_hilbert-u]` | after cluster_hilbert, a 5% range on u opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[cluster_hilbert-n]` | after cluster_hilbert, a 5% range on n opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[recluster-t]` | after recluster, a 5% range on t opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[recluster-u]` | after recluster, a 5% range on u opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[recluster-n]` | after recluster, a 5% range on n opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[recluster_hilbert-t]` | after recluster_hilbert, a 5% range on t opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[recluster_hilbert-u]` | after recluster_hilbert, a 5% range on u opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[recluster_hilbert-n]` | after recluster_hilbert, a 5% range on n opens at most half the row groups it did unclustered |
+| `test_numeric_edges_cluster` | numeric keys past float8's range (1e400, -1e400, 1e-400), NaN and both infinities cluster without an error |
+| `test_numeric_edges_keep_every_row` | and every row is kept |
+| `test_numeric_edges_come_back_unchanged` | and each numeric comes back unchanged |
+| `test_text_edges_cluster` | an empty string and NULL among text keys cluster, keeping every row |
+| `test_bpchar_trailing_spaces_cluster` | char(4) keys that differ only in trailing spaces cluster, keeping every row |
+| `test_domain_key_clusters` | a varchar domain key clusters through its base type, keeping every row |
+| `test_all_null_key_clusters` | an all-NULL text key clusters, keeping every row |
+| `test_nondeterministic_icu_key_clusters` | a text key under a nondeterministic ICU collation clusters, keeping every row (declared unrunnable without ICU) |
+| `test_jsonb_key_still_refused` | a jsonb key is still refused (0A000) |
+
+## 396. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path
 
 The twin of `test/parquet_hive_partitioning.sh`, with the same 52 check names (#2107). Over a tree written as `year=2024/region=eu/d=2024-03-01/part-0.parquet`, a declared partition column failed as a column the file lacks: `read_parquet` could not read it, and the foreign table read it only through `partition_columns`. `read_parquet(path, hive_partitioning => true)` and the table option `hive_partitioning 'true'` now read every declared column whose name is a `key=value` directory below the path's root (for a glob, its literal head, unquoted as glob(3) unquotes the names it returns). The value is percent-decoded, `__HIVE_DEFAULT_PARTITION__` is NULL, and a bad cast names the file. A file missing a key is refused (HV004), and a file column with a key's name too (42702). Off, the refusal names the key and the option. On the foreign table a predicate on an inferred column prunes files, read from EXPLAIN's `Files` and `Files Pruned`. Every md5 is checked against pyarrow's own dataset read of the tree, and the object-store arms read the same tree through the local SigV4 fixture server on a private cluster.
 
