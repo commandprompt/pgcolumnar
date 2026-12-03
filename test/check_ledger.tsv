@@ -9631,6 +9631,22 @@ partition_rows	partition_rows	and the parent holds the same rows as heap's	15;16
 partition_rows	partition_rows	each keyed table's group carries delete marks before its UPDATE	15;16;17;18;19	never	-
 partition_rows	partition_rows	premise: the columnar key lookup reads the primary key	15;16;17;18;19	never	-
 partition_rows	partition_rows	the primary key finds a moved row at its new key, and not at its old one, as on heap	15;16;17;18;19	2026-10-16	a row moving to another partition is not marked deleted in the partition it leaves (src/columnar_tableam.c tuple_delete);columnar_tableam.c: pgcolumnar_index_fetch_tuple finds no row
+partitioned_entry_points	partitioned_entry_points	a role that does not own the partitioned table gets 42501 from expire, not the partition hint	15;16;17;18;19	2026-12-03	expire refuses before its owner check
+partitioned_entry_points	partitioned_entry_points	a role that may not read the partitioned table gets 42501 from get_storage_id itself, not the partition hint	15;16;17;18;19	2026-12-03	get_storage_id refuses before its SELECT check
+partitioned_entry_points	partitioned_entry_points	a role that may not read the partitioned table gets 42501 from stats, not the partition hint	15;16;17;18;19	never	-
+partitioned_entry_points	partitioned_entry_points	analyze on a partitioned table is refused the same way	15;16;17;18;19	2026-12-03	main's source: no partitioned refusal;no refusal in get_storage_id;the hint names the table unqualified
+partitioned_entry_points	partitioned_entry_points	and its partition, whose rows are all past that retention, keeps every row	15;16;17;18;19	never	-
+partitioned_entry_points	partitioned_entry_points	expire on a parent USING pgcolumnar with a retention default is refused too, not run as a retention	15;16;17;18;19	2026-12-03	main's source: no partitioned refusal;no refusal in expire;the hint names the table unqualified
+partitioned_entry_points	partitioned_entry_points	expire on a partitioned table is refused the same way, not as a table with no declared retention	15;16;17;18;19	2026-12-03	main's source: no partitioned refusal;no refusal in expire;the hint names the table unqualified
+partitioned_entry_points	partitioned_entry_points	maintenance_due on a partitioned table is refused the same way	15;16;17;18;19	2026-12-03	main's source: no partitioned refusal;no refusal in get_storage_id;the hint names the table unqualified
+partitioned_entry_points	partitioned_entry_points	premise: on the partition, analyze runs (PostgreSQL 18 and later)	15;16;17;18;19	never	-
+partitioned_entry_points	partitioned_entry_points	premise: on the partition, expire runs its declared retention (1000 years, so it drops nothing)	15;16;17;18;19	never	-
+partitioned_entry_points	partitioned_entry_points	premise: on the partition, stats, sort_status and maintenance_due run	15;16;17;18;19	never	-
+partitioned_entry_points	partitioned_entry_points	premise: the columnar partition p1 holds 1000 rows	15;16;17;18;19	never	-
+partitioned_entry_points	partitioned_entry_points	premise: the parent USING pgcolumnar holds a retention default, and its partition inherited it	15;16;17;18;19	never	-
+partitioned_entry_points	partitioned_entry_points	premise: the peon role runs its own statements	15;16;17;18;19	never	-
+partitioned_entry_points	partitioned_entry_points	sort_status on a partitioned table is refused the same way	15;16;17;18;19	2026-12-03	main's source: no partitioned refusal;no refusal in get_storage_id;the hint names the table unqualified
+partitioned_entry_points	partitioned_entry_points	stats on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition	15;16;17;18;19	2026-12-03	main's source: no partitioned refusal;no refusal in get_storage_id;the hint names the table unqualified
 partman_columnar	partman_columnar	and no row-group row behind	15;16;17;18;19	2026-10-12	the drop hook stops deleting row_group rows, so they outlive their deleted storage row
 partman_columnar	partman_columnar	and read back as heap does	15;16;17;18;19	2026-10-12	a sequential scan drops the last row group from its list, so every one-group partition reads empty
 partman_columnar	partman_columnar	and the rows land in columnar partitions	15;16;17;18;19	2026-10-12	a sequential scan drops the last row group from its list, so every one-group partition reads empty

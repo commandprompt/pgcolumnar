@@ -441,6 +441,7 @@ behaviour, the source of that number is named.
 - [393. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index](#393-test_parquet_skip_indexpy-the-parquet-foreign-table-skips-by-text-statistics-bloom-filters-and-the-page-index)
 - [394. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#394-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
 - [395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys](#395-test_cluster_key_typespy-cluster-and-recluster-accept-text-uuid-and-numeric-keys)
+- [396. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly](#396-test_partitioned_entry_pointspy-entry-points-that-need-a-columnar-table-refuse-a-partitioned-one-clearly)
 
 ## 1. How to read a test in here
 
@@ -17154,3 +17155,30 @@ Removal proof, on PG 17 in the shell suite: reading the uuid ordinal little-endi
 | `test_all_null_key_clusters` | an all-NULL text key clusters, keeping every row |
 | `test_nondeterministic_icu_key_clusters` | a text key under a nondeterministic ICU collation clusters, keeping every row (declared unrunnable without ICU) |
 | `test_jsonb_key_still_refused` | a jsonb key is still refused (0A000) |
+
+## 396. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly
+
+The twin of `test/partitioned_entry_points.sh`, with the same 16 check names (#2337). A partitioned table has no storage of its own. `pgcolumnar.stats`, `sort_status`, `maintenance_due` and `analyze` failed with 42809 from inside a PL/pgSQL body, with no hint. `pgcolumnar.expire` failed with 55000 "has no declared retention", with a hint to declare one that `set_options` refuses. Each now refuses with 42809, says the relation is a partitioned table, and hints to call it on each partition, naming `pg_partition_tree` over the schema-qualified table. The privilege checks still run first. `analyze` needs PostgreSQL 18, so its two checks run from 18. The checks on a parent `USING pgcolumnar` run from 17.
+
+Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's source reddens the 6 refusals. With no refusal in `get_storage_id`, the 4 that reach it go red. With no refusal in `expire`, its 2 go red. A refusal ahead of `expire`'s owner check reddens that privilege arm. A refusal ahead of `get_storage_id`'s SELECT check reddens its privilege arm. An unqualified table name in the hint reddens the 6 refusals.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_partition_holds_rows` | premise: the columnar partition p1 holds 1000 rows |
+| `test_the_functions_run_on_the_partition` | premise: on the partition, stats, sort_status and maintenance_due run |
+| `test_expire_runs_on_the_partition` | premise: on the partition, expire runs its declared retention (1000 years, so it drops nothing) |
+| `test_the_peon_runs_its_own_statements` | premise: the peon role runs its own statements |
+| `test_stats_refuses_a_partitioned_table` | stats on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition |
+| `test_sort_status_refuses_a_partitioned_table` | sort_status on a partitioned table is refused the same way |
+| `test_maintenance_due_refuses_a_partitioned_table` | maintenance_due on a partitioned table is refused the same way |
+| `test_analyze_runs_on_the_partition` | premise: on the partition, analyze runs (PostgreSQL 18 and later) |
+| `test_analyze_refuses_a_partitioned_table` | analyze on a partitioned table is refused the same way |
+| `test_expire_refuses_a_partitioned_table` | expire on a partitioned table is refused the same way, not as a table with no declared retention |
+| `test_stats_privilege_comes_first` | a role that may not read the partitioned table gets 42501 from stats, not the partition hint |
+| `test_get_storage_id_privilege_comes_first` | a role that may not read the partitioned table gets 42501 from get_storage_id itself, not the partition hint |
+| `test_expire_privilege_comes_first` | a role that does not own the partitioned table gets 42501 from expire, not the partition hint |
+| `test_the_parent_holds_a_retention_default` | premise: the parent USING pgcolumnar holds a retention default, and its partition inherited it |
+| `test_expire_refuses_a_parent_with_a_retention_default` | expire on a parent USING pgcolumnar with a retention default is refused too, not run as a retention |
+| `test_the_partition_keeps_its_rows` | and its partition, whose rows are all past that retention, keeps every row |
