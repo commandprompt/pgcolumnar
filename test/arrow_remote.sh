@@ -250,6 +250,66 @@ check "with the object-store module absent, read_arrow and import_arrow refuse a
 check "premise: read_parquet names the missing module" \
 	"${ABS_PQ:-?}" "0A000: columnar: reading \"s3://$BUCKET/x.parquet\" requires the object-store module"
 
+# ---- optional: a real S3 implementation (Garage), as the sibling suites (#1798) ----
+# The fixture above is one Python handler. These arms put the same files on a real
+# S3 implementation under a per-run prefix and read them through the same calls, so
+# a request the fixture accepts and a real store refuses (signing, a header, the
+# length of a whole-object GET) shows here. They run when PGC_S3_INTEGRATION_ENDPOINT
+# names one, with PGC_S3_INTEGRATION_KEY, _SECRET, _REGION (default garage) and
+# _BUCKET (default pgcolumnar-test); the virtual-host arm also needs
+# PGC_S3_INTEGRATION_VHOST_ENDPOINT, whose bucket subdomain resolves. The objects are
+# uploaded and fetched with curl's own SigV4, not through pgcolumnar.
+if [ -n "${PGC_S3_INTEGRATION_ENDPOINT:-}" ]; then
+	IEP="${PGC_S3_INTEGRATION_ENDPOINT%/}"
+	IB="${PGC_S3_INTEGRATION_BUCKET:-pgcolumnar-test}"
+	IR="${PGC_S3_INTEGRATION_REGION:-garage}"
+	IHOST="$(echo "${IEP#*://}" | cut -d/ -f1 | cut -d: -f1)"
+	IP="pgc-arrow-remote-$$-$RANDOM"
+	icurl() { curl -sS --aws-sigv4 "aws:amz:$IR:s3" --user "$PGC_S3_INTEGRATION_KEY:$PGC_S3_INTEGRATION_SECRET" "$@"; }
+	iput() { icurl -o /dev/null -w '%{http_code}' -T "$1" "$IEP/$IB/$IP/$2" 2>&1; }
+	check "integration: the fixtures upload to the real S3 implementation" \
+		"$(iput "$PGC_WORKDIR/$BUCKET/rm.arrows" rm.arrows) $(iput "$PGC_WORKDIR/$BUCKET/lz4.arrow" lz4.arrow)" "200 200"
+	pgc_pg "echo \"pgcolumnar.objstore_allowed_endpoints='127.0.0.1,$IHOST'\" >> '$PGC_PGDATA/postgresql.conf'"
+	if pg_restart_env "AWS_ENDPOINT_URL='$IEP'" \
+		"AWS_ACCESS_KEY_ID='$PGC_S3_INTEGRATION_KEY'" \
+		"AWS_SECRET_ACCESS_KEY='$PGC_S3_INTEGRATION_SECRET'" "AWS_REGION='$IR'"
+	then int_up=yes; else int_up="no (the cluster did not answer SELECT 1 within 15 s of the restart)"; fi
+	check "integration: the cluster restarts with the real S3 credentials" "$int_up" "yes"
+	psql_run "TRUNCATE rm_back; TRUNCATE rm_lz4;"
+	check "integration: import_arrow reads an s3:// stream from a real S3 implementation with the exported rows" \
+		"$(refusal_of "SELECT pgcolumnar.import_arrow('rm_back', 's3://$IB/$IP/rm.arrows')" "" "")|$(pgc_set_hash "SELECT * FROM rm_back")" \
+		"no error (3001)|$(pgc_set_hash "SELECT * FROM rm_src")"
+	check "integration: import_arrow reads pyarrow's LZ4_FRAME IPC file from a real S3 implementation with pyarrow's md5" \
+		"$(refusal_of "SELECT pgcolumnar.import_arrow('rm_lz4', 's3://$IB/$IP/lz4.arrow')" "" "")|$(fx_md5 lz4_file rm_lz4)" \
+		"no error (${F_ROWS[lz4_file]:-?})|${F_ROWS[lz4_file]:-?}|${F_MD5[lz4_file]:-?}"
+	q "SELECT pgcolumnar.export_arrow('rm_src', 's3://$IB/$IP/out.arrow', 'file')" >/dev/null
+	icurl -o "$PGC_WORKDIR/int_out.arrow" "$IEP/$IB/$IP/out.arrow" 2>/dev/null
+	check "integration: export_arrow writes an IPC file to a real S3 implementation that is the local file export, byte for byte" \
+		"$(cmp -s "$PGC_WORKDIR/int_out.arrow" "$PGC_WORKDIR/local_out.arrow" && echo identical || echo "differs ($(stat -c %s "$PGC_WORKDIR/int_out.arrow" 2>&1))")" \
+		"identical"
+	psql_run "TRUNCATE rm_back;"
+	check "integration: a missing object on a real S3 implementation is refused 58P01 naming the HTTP 404, and imports no row" \
+		"$(refusal_of "SELECT pgcolumnar.import_arrow('rm_back', 's3://$IB/$IP/no_such.arrows')" "does not exist (HTTP 404)" " as a 404"), rows $(q "SELECT count(*) FROM rm_back")" \
+		"58P01 as a 404, rows 0"
+	VEP="${PGC_S3_INTEGRATION_VHOST_ENDPOINT:-}"
+	VHOST="$(echo "${VEP#*://}" | cut -d/ -f1 | cut -d: -f1)"
+	if [ -n "$VEP" ] && getent hosts "$IB.$VHOST" >/dev/null 2>&1; then
+		pgc_pg "echo \"pgcolumnar.objstore_allowed_endpoints='127.0.0.1,$IHOST,$VHOST'\" >> '$PGC_PGDATA/postgresql.conf'"
+		if pg_restart_env "AWS_ENDPOINT_URL='$VEP'" \
+			"AWS_ACCESS_KEY_ID='$PGC_S3_INTEGRATION_KEY'" \
+			"AWS_SECRET_ACCESS_KEY='$PGC_S3_INTEGRATION_SECRET'" "AWS_REGION='$IR'"
+		then v_up=yes; else v_up="no (the cluster did not answer SELECT 1 within 15 s of the restart)"; fi
+		check "integration: the cluster restarts with the virtual-host endpoint" "$v_up" "yes"
+		VSQL="SELECT count(*) || ' ' || sum(id) FROM pgcolumnar.read_arrow('s3://$IB/$IP/rm.arrows') AS t($RM_COLS)"
+		check_text "integration: read_arrow reads the same rows from a real S3 implementation with virtual-host addressing as with path-style" \
+			"$(q "SET pgcolumnar.objstore_s3_addressing = 'virtual'; $VSQL" | grep -v '^SET$')" \
+			"$(q "SET pgcolumnar.objstore_s3_addressing = 'path'; $VSQL" | grep -v '^SET$')"
+	else
+		echo "note: PGC_S3_INTEGRATION_VHOST_ENDPOINT unset, or $IB.<its host> does not resolve: no virtual-host arm"
+	fi
+	for o in rm.arrows lz4.arrow out.arrow; do icurl -o /dev/null -X DELETE "$IEP/$IB/$IP/$o" 2>/dev/null; done
+fi
+
 CRASH1="$(crashes)"
 wait_up
 check "no remote Arrow read crashed the server (#2121)" \

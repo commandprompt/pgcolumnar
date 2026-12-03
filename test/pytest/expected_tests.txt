@@ -3148,4 +3148,7 @@ guard_tests 931
 # in test_arrow_import.py, whose remote-URL test is split into one test per check (four that each URL reaches the
 # object-store module, and the local-path control); and 3 in test_server_file_privilege.py for read_arrow's gate and
 # coverage rows. By collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 8272
+# cluster_tests 8272 -> 8280: 8 real-S3 arms in test_arrow_remote.py (#1798's PGC_S3_INTEGRATION_* store, Garage):
+# upload, restart, an s3:// stream and pyarrow's LZ4 file imported, export_arrow byte for byte, a 404, and the
+# virtual-host pair. They decline without the store, as expected_unrunnable.txt lists. By collection.
+cluster_tests 8280

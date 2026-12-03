@@ -25,7 +25,9 @@ import datetime
 import hashlib
 import os
 import pathlib
+import random
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -192,6 +194,91 @@ def _restart(cluster, datadir, log, env):
     raise RuntimeError(f"cluster did not come back after env restart: {started.stderr.strip()}")
 
 
+def _resolves(host):
+    try:
+        socket.getaddrinfo(host, None)
+        return True
+    except OSError:
+        return False
+
+
+def _integration(cluster, datadir, log, dsn, work, lz4_cols):
+    """The shell's real-S3 arms: the same files under a per-run prefix of
+    PGC_S3_INTEGRATION_BUCKET, uploaded and fetched with curl's own SigV4, read
+    through the same calls. -> readings by key; the virtual-host pair is absent
+    unless PGC_S3_INTEGRATION_VHOST_ENDPOINT is set and its bucket subdomain resolves."""
+    ep = os.environ["PGC_S3_INTEGRATION_ENDPOINT"].rstrip("/")
+    ib = os.environ.get("PGC_S3_INTEGRATION_BUCKET", "pgcolumnar-test")
+    ir = os.environ.get("PGC_S3_INTEGRATION_REGION", "garage")
+    key, secret = os.environ.get("PGC_S3_INTEGRATION_KEY", ""), os.environ.get("PGC_S3_INTEGRATION_SECRET", "")
+    host = ep.split("://", 1)[-1].split("/")[0].split(":")[0]
+    prefix = f"pgc-arrow-remote-{os.getpid()}-{random.randrange(1 << 30)}"
+    bucket = work / BUCKET
+
+    def curl(*args):
+        return subprocess.run(["curl", "-sS", "--aws-sigv4", f"aws:amz:{ir}:s3", "--user", f"{key}:{secret}", *args],
+                              capture_output=True, text=True)
+
+    def put(src, name):
+        res = curl("-o", "/dev/null", "-w", "%{http_code}", "-T", str(src), f"{ep}/{ib}/{prefix}/{name}")
+        return res.stdout.strip() or res.stderr.strip()
+
+    i = {"upload": f"{put(bucket / 'rm.arrows', 'rm.arrows')} {put(bucket / 'lz4.arrow', 'lz4.arrow')}"}
+    with open(datadir / "postgresql.conf", "a") as fh:
+        fh.write(f"\npgcolumnar.objstore_allowed_endpoints='127.0.0.1,{host}'\n")
+    env = {"AWS_ENDPOINT_URL": ep, "AWS_ACCESS_KEY_ID": key, "AWS_SECRET_ACCESS_KEY": secret, "AWS_REGION": ir}
+    try:
+        _restart(cluster, datadir, log, env)
+        i["restart"] = "yes"
+    except RuntimeError:
+        i["restart"] = "no (the cluster did not answer SELECT 1 within 15 s of the restart)"
+    _value(dsn, "TRUNCATE rm_back")
+    _value(dsn, "TRUNCATE rm_lz4")
+    i["import"] = (_refusal(dsn, [f"SELECT pgcolumnar.import_arrow('rm_back', 's3://{ib}/{prefix}/rm.arrows')"], "", "")
+                   + "|" + _set_hash(dsn, "SELECT * FROM rm_back"),
+                   "no error (3001)|" + _set_hash(dsn, "SELECT * FROM rm_src"))
+    i["lz4"] = (_refusal(dsn, [f"SELECT pgcolumnar.import_arrow('rm_lz4', 's3://{ib}/{prefix}/lz4.arrow')"], "", "")
+                + "|" + _value(dsn, _md5_sql("rm_lz4", lz4_cols)))
+    _value(dsn, f"SELECT pgcolumnar.export_arrow('rm_src', 's3://{ib}/{prefix}/out.arrow', 'file')")
+    fetched = work / "int_out.arrow"
+    curl("-o", str(fetched), f"{ep}/{ib}/{prefix}/out.arrow")
+    local = work / "local_out.arrow"
+    i["export"] = "identical" if fetched.is_file() and local.is_file() and fetched.read_bytes() == local.read_bytes() \
+        else f"differs ({fetched.stat().st_size if fetched.is_file() else 'missing'})"
+    _value(dsn, "TRUNCATE rm_back")
+    i["missing"] = (_refusal(dsn, [f"SELECT pgcolumnar.import_arrow('rm_back', 's3://{ib}/{prefix}/no_such.arrows')"],
+                             "does not exist (HTTP 404)", " as a 404")
+                    + f", rows {_value(dsn, 'SELECT count(*) FROM rm_back')}")
+    vep = os.environ.get("PGC_S3_INTEGRATION_VHOST_ENDPOINT", "")
+    vhost = vep.split("://", 1)[-1].split("/")[0].split(":")[0]
+    if vep and _resolves(f"{ib}.{vhost}"):
+        with open(datadir / "postgresql.conf", "a") as fh:
+            fh.write(f"\npgcolumnar.objstore_allowed_endpoints='127.0.0.1,{host},{vhost}'\n")
+        try:
+            _restart(cluster, datadir, log, dict(env, AWS_ENDPOINT_URL=vep))
+            i["vrestart"] = "yes"
+        except RuntimeError:
+            i["vrestart"] = "no (the cluster did not answer SELECT 1 within 15 s of the restart)"
+        vsql = f"SELECT count(*) || ' ' || sum(id) FROM pgcolumnar.read_arrow('s3://{ib}/{prefix}/rm.arrows') AS t({RM_COLS})"
+        i["vhost"] = tuple(_refusal_free(dsn, f"SET pgcolumnar.objstore_s3_addressing = '{m}'", vsql)
+                           for m in ("virtual", "path"))
+    for name in ("rm.arrows", "lz4.arrow", "out.arrow"):
+        curl("-o", "/dev/null", "-X", "DELETE", f"{ep}/{ib}/{prefix}/{name}")
+    return i
+
+
+def _refusal_free(dsn, setting, sql):
+    """-> the value `sql` returns after `setting` on one connection, or the error."""
+    _wait_up(dsn)
+    try:
+        with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+            conn.execute(setting)
+            row = conn.execute(sql).fetchone()
+    except psycopg.Error as exc:
+        return query_error(_message(exc))
+    return "" if row is None or row[0] is None else str(row[0])
+
+
 @pytest.fixture(scope="module")
 def rmt(pgc_cluster):
     from pgc_cluster import Cluster, pick_port
@@ -333,6 +420,10 @@ def rmt(pgc_cluster):
                     mod.unlink(missing_ok=True)
                     away.rename(mod)
         r["back"] = "back" if _valid(mod) else "missing"
+
+        # optional: a real S3 implementation (Garage), as the shell does
+        r["int"] = _integration(cluster, datadir, log, dsn, work, lz4[1]) \
+            if os.environ.get("PGC_S3_INTEGRATION_ENDPOINT") else None
 
         _wait_up(dsn)
         r["crash1"] = _crashes(log)
@@ -519,6 +610,91 @@ def test_premise_read_parquet_absent(request, expect):
         expect.text(r.get("abs pq", "?"),
                     f'0A000: columnar: reading "s3://{BUCKET}/x.parquet" requires the object-store module',
                     "premise: read_parquet names the missing module")
+
+
+_NO_REAL_S3 = ("PGC_S3_INTEGRATION_ENDPOINT names no real S3 implementation, so the shell "
+               "records nothing for these arms either")
+_NO_VHOST = ("PGC_S3_INTEGRATION_VHOST_ENDPOINT is unset, or the bucket's subdomain of it does not "
+             "resolve, so the shell records nothing for the virtual-host arms either")
+
+
+def _real_s3(request, expect, key, name, absent):
+    """-> the integration reading `key`, or None after declining (as the shell skips,
+    or as it records nothing without the real store)."""
+    r = _readings(request, expect)
+    if r is None:
+        return None
+    if r["int"] is None or key not in r["int"]:
+        expect.cannot_run("UNMET_PRECONDITION", absent, name=name)
+        return None
+    return r["int"][key]
+
+
+def test_integration_the_fixtures_upload_to_a_real_s3_implementation(request, expect):
+    got = _real_s3(request, expect, "upload",
+                   "integration: the fixtures upload to the real S3 implementation", _NO_REAL_S3)
+    if got is not None:
+        expect.text(got, "200 200",
+                    "integration: the fixtures upload to the real S3 implementation")
+
+
+def test_integration_the_arrow_cluster_restarts_with_the_real_s3_credentials(request, expect):
+    got = _real_s3(request, expect, "restart",
+                   "integration: the cluster restarts with the real S3 credentials", _NO_REAL_S3)
+    if got is not None:
+        expect.text(got, "yes",
+                    "integration: the cluster restarts with the real S3 credentials")
+
+
+def test_integration_import_arrow_reads_a_stream_from_a_real_s3_implementation(request, expect):
+    got = _real_s3(request, expect, "import",
+                   "integration: import_arrow reads an s3:// stream from a real S3 implementation with the exported rows", _NO_REAL_S3)
+    if got is not None:
+        expect.text(got[0], got[1],
+                    "integration: import_arrow reads an s3:// stream from a real S3 implementation with the exported rows")
+
+
+def test_integration_import_arrow_reads_the_lz4_file_from_a_real_s3_implementation(request, expect):
+    got = _real_s3(request, expect, "lz4",
+                   "integration: import_arrow reads pyarrow's LZ4_FRAME IPC file from a real S3 implementation with pyarrow's md5", _NO_REAL_S3)
+    if got is not None:
+        r = request.getfixturevalue("rmt")
+        path = r["lz4"][1]
+        want = _oracle(expect.require_module("pyarrow", name=SKIP), path) if path else "(no lz4_file fixture)"
+        expect.text(got, f"no error ({want.split('|')[0]})|{want}",
+                    "integration: import_arrow reads pyarrow's LZ4_FRAME IPC file from a real S3 implementation with pyarrow's md5")
+
+
+def test_integration_export_arrow_to_a_real_s3_implementation_is_the_local_export(request, expect):
+    got = _real_s3(request, expect, "export",
+                   "integration: export_arrow writes an IPC file to a real S3 implementation that is the local file export," " byte for byte", _NO_REAL_S3)
+    if got is not None:
+        expect.text(got, "identical",
+                    "integration: export_arrow writes an IPC file to a real S3 implementation that is the local file export," " byte for byte")
+
+
+def test_integration_a_missing_object_on_a_real_s3_implementation_is_a_404(request, expect):
+    got = _real_s3(request, expect, "missing",
+                   "integration: a missing object on a real S3 implementation is refused 58P01 naming the HTTP 404," " and imports no row", _NO_REAL_S3)
+    if got is not None:
+        expect.text(got, "58P01 as a 404, rows 0",
+                    "integration: a missing object on a real S3 implementation is refused 58P01 naming the HTTP 404," " and imports no row")
+
+
+def test_integration_the_arrow_cluster_restarts_with_the_virtual_host_endpoint(request, expect):
+    got = _real_s3(request, expect, "vrestart",
+                   "integration: the cluster restarts with the virtual-host endpoint", _NO_VHOST)
+    if got is not None:
+        expect.text(got, "yes",
+                    "integration: the cluster restarts with the virtual-host endpoint")
+
+
+def test_integration_read_arrow_virtual_host_equals_path_style(request, expect):
+    got = _real_s3(request, expect, "vhost",
+                   "integration: read_arrow reads the same rows from a real S3 implementation with virtual-host addressing" " as with path-style", _NO_VHOST)
+    if got is not None:
+        expect.text(got[0], got[1],
+                    "integration: read_arrow reads the same rows from a real S3 implementation with virtual-host addressing" " as with path-style")
 
 
 def test_remote_no_crash(request, expect):
