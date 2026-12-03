@@ -17158,9 +17158,11 @@ Removal proof, on PG 17 in the shell suite: reading the uuid ordinal little-endi
 
 ## 396. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar
 
-The twin of `test/rollup_partitioned.sh`, with the same 47 check names (#2112). `create_rollup` took only a single columnar table, and failed late on a partitioned one, with 42809 from inside its catalog insert. A recorded row group is now a (storage id, group number) pair with the leaf that held it, since a partitioned source's leaves number their groups alike. Refresh reads new rows one TID range per group from that leaf, with one arm per leaf that has new groups, and holds the partition set with `LOCK TABLE ONLY ... SHARE UPDATE EXCLUSIVE` on the parent. `pgcolumnar.rollup_leaf` records every leaf tracked: a leaf that leaves the tree is retired and its buckets kept as history; a re-attached retired leaf, a rewritten leaf, a heap leaf and a Parquet leaf the rollup never tracked are refused. `pgcolumnar.rollup_source_leaves`, which lists a source's leaves, carries the bar its siblings `rollup_source_groups` and `rollup_source_retired` carry: the calling role must be able to SELECT the source. A private database.
+The twin of `test/rollup_partitioned.sh`, with the same 65 check names (#2112). `create_rollup` took only a single columnar table, and failed late on a partitioned one, with 42809 from inside its catalog insert. A recorded row group is now a (storage id, group number) pair with the leaf that held it, since a partitioned source's leaves number their groups alike. Refresh reads new rows one TID range per group from that leaf, with one arm per leaf that has new groups, and holds the partition set with `LOCK TABLE ONLY ... SHARE UPDATE EXCLUSIVE` on the parent. `pgcolumnar.rollup_leaf` records every leaf tracked: a leaf that leaves the tree is retired and its buckets kept as history; a re-attached retired leaf, a rewritten leaf, a heap leaf and a Parquet leaf the rollup never tracked are refused. `pgcolumnar.rollup_source_leaves`, which lists a source's leaves, carries the bar its siblings `rollup_source_groups` and `rollup_source_retired` carry: the calling role must be able to SELECT the source. A private database.
 
 Removal proof, in both harnesses: on main's SQL the phase-1 arms are red (42809, no hint, from the catalog insert) and every partitioned arm cannot run. On PG 16, each mutant a `make clean` build: groups matched by number alone when finding new ones, 5 red; changed groups matched by number alone, 1 red (11858 rows recomputed for the leaf's 3456: the colliding leaves' groups are recomputed too); a removed leaf's groups not retired, 3 red; a re-attached retired leaf not refused, 1 red; the Parquet bound match ignored, 2 red; a rewritten leaf not refused, 1 red; no lock on the parent, 1 red (the ATTACH to the source with no default partition does not wait); an arm for every leaf, 1 red (500 leaves read for 2). The lock arms first targeted a source with a default partition, where the ATTACH waits on the default's validation lock with or without the parent lock; the arm moved to a source without one. With `require_caller_select` left out of `rollup_source_leaves` (B1), 1 red in both harnesses: another role lists the leaves. On main's SQL both bar arms raise 42883, since the function is new.
+
+Review round (B2, B3 and the privilege point on #2339): 18 checks more. On `03b39c9b`'s SQL, 11 of them are red in both harnesses, the same names. `make clean` mutants on PG 17, each red in both harnesses under the same names: the refresh locks only the root (6 red), rebase_rollup takes no tree lock (1), rebase forgets retired leaves (1), create_rollup tries no lock (3), one locking pass without relisting (1). The sub-level DETACH CONCURRENTLY arm is green on `03b39c9b` too: DETACH CONCURRENTLY already waits for the AccessShare that listing the tree takes, so it guards against a regression and does not show B2.
 
 ### Every test
 
@@ -17196,6 +17198,7 @@ Removal proof, in both harnesses: on main's SQL the phase-1 arms are red (42809,
 | `test_vacuum_full_gives_a_new_storage_id` | premise: VACUUM FULL gives the partition a new storage id |
 | `test_a_refresh_after_a_rewrite_is_refused` | a refresh after a partition was rewritten is refused, naming the partition |
 | `test_after_rebase_a_refresh_folds_nothing` | and after rebase_rollup a refresh folds nothing |
+| `test_after_rebase_a_history_partition_reattached_is_still_refused` | after rebase_rollup, re-attaching a partition whose buckets are history is still refused, naming it |
 | `test_a_refresh_after_a_heap_attach_is_refused` | a refresh after a heap partition is attached is refused, naming it |
 | `test_the_direct_parquet_partition_holds_rows` | premise: the Parquet partition attached directly holds rows |
 | `test_a_refresh_after_an_untracked_parquet_attach_is_refused` | a refresh after a Parquet partition the rollup never tracked is attached is refused, naming it |
@@ -17205,6 +17208,19 @@ Removal proof, in both harnesses: on main's SQL the phase-1 arms are red (42809,
 | `test_a_later_append_still_folds` | and a later append to another partition still folds |
 | `test_a_drop_during_a_paused_refresh_waits` | a DROP of a tracked partition during a paused refresh waits for it, and neither deadlocks |
 | `test_the_next_refresh_keeps_the_dropped_partitions_buckets` | and the next refresh keeps the dropped partition's buckets, recomputing nothing |
+| `test_m_d5_is_a_partitioned_member` | premise: m_d5 is a partitioned member of the source, not a leaf |
+| `test_a_refresh_holds_every_partitioned_member` | a refresh holds every partitioned member of its source until commit, the sub-partitioned one too |
+| `test_rebase_holds_every_partitioned_member` | and so does rebase_rollup |
+| `test_an_attach_into_a_sub_partition_during_a_paused_refresh_waits` | an ATTACH into a sub-partitioned partition during a paused refresh waits for it, and neither deadlocks |
+| `test_the_next_refresh_folds_the_partition_attached_one_level_down` | and the next refresh folds the rows of the partition attached one level down |
+| `test_a_detach_concurrently_out_of_a_sub_partition_during_a_paused_refresh_waits` | a DETACH CONCURRENTLY out of a sub-partitioned partition during a paused refresh waits for it, and neither deadlocks |
+| `test_the_next_refresh_keeps_the_sub_detached_buckets` | and the next refresh keeps its buckets as history, recomputing nothing |
+| `test_a_refresh_waits_for_an_attach_under_m_d5` | a refresh waits for an ATTACH under m_d5 that took m_d5's lock first |
+| `test_a_member_attached_while_the_refresh_waits_is_locked_too` | a partitioned partition attached under a parent while the refresh waits for that parent is locked too |
+| `test_a_second_rollup_over_the_sub_tree_folds` | premise: a second rollup, over the sub-tree m_d5, folds its leaf's rows |
+| `test_overlapping_refreshes_m_first` | a paused refresh over m and a refresh over its sub-tree m_d5 beside it: the second waits, and neither deadlocks |
+| `test_overlapping_refreshes_m5_first` | and the other way round: a paused refresh over m_d5 and a refresh over m beside it |
+| `test_no_backend_crashed_in_the_overlapping_refreshes` | and no backend was terminated by a signal during the overlapping refreshes |
 | `test_the_big_source_has_500_leaves` | premise: the 500-partition source has 500 columnar leaves |
 | `test_the_first_big_refresh_folds_a_row_from_every_leaf` | the first refresh of the 500-partition rollup folds a row from every leaf |
 | `test_a_refresh_reads_only_the_leaves_with_new_rows` | with new rows in 2 of 500 partitions, a refresh reads 2 leaves, not 500 |
@@ -17213,3 +17229,7 @@ Removal proof, in both harnesses: on main's SQL the phase-1 arms are red (42809,
 | `test_the_next_refresh_folds_the_attached_partition` | and the next refresh folds the attached partition's rows |
 | `test_the_owner_can_list_the_leaves` | the source's owner, not a superuser, can list its leaves |
 | `test_another_role_cannot_list_the_leaves` | another role cannot list them through `rollup_source_leaves` (42501). Under B1 it listed them |
+| `test_a_select_only_role_rolls_up_a_single_table` | premise: a role that may only SELECT a columnar table creates and refreshes a rollup over it |
+| `test_a_select_only_role_is_refused_a_partitioned_rollup` | a role that may only SELECT a partitioned source is refused by create_rollup up front (42501, with a hint) |
+| `test_the_refused_partitioned_rollup_leaves_nothing` | and the refused partitioned rollup leaves nothing behind |
+| `test_the_owner_rolls_up_the_partitioned_source` | and the source's owner creates and refreshes it |

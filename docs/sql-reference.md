@@ -885,9 +885,9 @@ arrays of different lengths, and a column the source does not have (`22023`).
 all columnar tables. Any other source, including a partitioned table with a
 heap or Parquet partition, is refused before anything is created (`0A000`).
 Over a partitioned source, the caller must be allowed to lock its partition set,
-as `refresh_rollup` does: `UPDATE`, `DELETE`, `TRUNCATE` or, from PostgreSQL 17,
-`MAINTAIN` on each partitioned table in it. `SELECT` alone is refused before
-anything is created (`42501`).
+as `refresh_rollup` does. That needs `UPDATE`, `DELETE`, `TRUNCATE` or
+`MAINTAIN` on each partitioned table in it, and `MAINTAIN` exists from
+PostgreSQL 17. `SELECT` alone is refused before anything is created (`42501`).
 See [Keep a rollup up to date](how-to.md#keep-a-rollup-up-to-date).
 
 ### pgcolumnar.refresh_rollup(rollup regclass) returns bigint

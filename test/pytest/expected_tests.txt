@@ -3138,4 +3138,9 @@ guard_tests 931
 # and the default partition; detach, drop, re-attach, VACUUM FULL, a heap partition, a Parquet partition and
 # tier_partition; DROP and ATTACH beside a paused refresh; a source of 500 partitions; and who may list a source's
 # leaves. By collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 8192
+# cluster_tests 8192 -> 8210 for the review round of #2112 (#2339): 18 tests more in test_rollup_partitioned.py.
+# The refresh's and rebase_rollup's locks on every partitioned member, read from pg_locks; ATTACH and DETACH
+# CONCURRENTLY one level down during a paused refresh; a member attached while the refresh waits, locked too;
+# overlapping refreshes in both orders; rebase then re-attach still refused; create_rollup's 42501. Counted by
+# pytest --collect-only over every file outside NO_CLUSTER: 8210 tests collected.
+cluster_tests 8210

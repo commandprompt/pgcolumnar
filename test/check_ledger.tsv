@@ -10936,42 +10936,60 @@ rollup	rollup	the second refresh folds new rows into the existing bucket	15;16;1
 rollup	rollup	the second refresh of the NULL-key rollup folded the append	15;16;17;18;19	2026-10-14	refresh_rollup folding every group, ignoring the recorded snapshot;refresh_rollup folding only the first new group;refresh_rollup returns one more than it folded;row_tid mapping 290 rows a block instead of the AM's
 rollup	rollup	the zone rollups hold a row per key of the recompute	15;16;17;18;19	2026-10-13	refresh_rollup folding only the first new group;row_tid mapping 290 rows a block instead of the AM's
 rollup	rollup	two refreshes started together fold the new rows once between them	15;16;17;18;19	2026-10-14	refresh_rollup folding every group, ignoring the recorded snapshot;refresh_rollup folding only the first new group;refresh_rollup returns one more than it folded;refresh_rollup without the self-conflicting lock;row_tid mapping 290 rows a block instead of the AM's
+rollup_partitioned	rollup_partitioned	a DETACH CONCURRENTLY out of a sub-partitioned partition during a paused refresh waits for it, and neither deadlocks	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	a DROP of a tracked partition during a paused refresh waits for it, and neither deadlocks	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	a heap source is refused up front: 0A000, a hint, and not from the catalog insert	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	a partitioned partition attached under a parent while the refresh waits for that parent is locked too	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: one locking pass, no relisting;B2: the refresh locks only the root
 rollup_partitioned	rollup_partitioned	a partitioned source with a heap leaf is refused up front: 0A000, a hint, and not from the catalog insert	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	a paused refresh over m and a refresh over its sub-tree m_d5 beside it: the second waits, and neither deadlocks	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: the refresh locks only the root
 rollup_partitioned	rollup_partitioned	a refresh after a Parquet partition the rollup never tracked is attached is refused, naming it	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	a refresh after a heap partition is attached is refused, naming it	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	a refresh after a partition was rewritten is refused, naming the partition	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	a refresh after appends to the old leaves folds exactly the appended rows	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	a refresh folds the rows of a partition created after the rollup	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	a refresh folds the rows of a sub-partitioned partition's leaves and of the default partition	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	a refresh holds every partitioned member of its source until commit, the sub-partitioned one too	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: the refresh locks only the root
+rollup_partitioned	rollup_partitioned	a refresh waits for an ATTACH under m_d5 that took m_d5's lock first	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: the refresh locks only the root
 rollup_partitioned	rollup_partitioned	a refused source leaves no rollup behind: no catalog row, no view, no partials table	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	a role that may only SELECT a partitioned source is refused by create_rollup up front (42501, with a hint)	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;point 1: create_rollup tries no lock
 rollup_partitioned	rollup_partitioned	a second refresh with nothing new folds nothing	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	after a partition is detached, a refresh recomputes nothing	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	after a partition is dropped, a refresh recomputes nothing	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	after a tracked partition is tiered to Parquet, a refresh recomputes nothing	15;16;17;18;19	2026-12-02	R1: a removed partition's groups not retired
 rollup_partitioned	rollup_partitioned	after deletes in one leaf, a refresh brings the rollup back to a full recompute	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	after deletes in one leaf, a refresh recomputes that leaf's rows and no other leaf's	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	after rebase_rollup, re-attaching a partition whose buckets are history is still refused, naming it	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B3: rebase forgets retired leaves
+rollup_partitioned	rollup_partitioned	an ATTACH into a sub-partitioned partition during a paused refresh waits for it, and neither deadlocks	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: the refresh locks only the root
 rollup_partitioned	rollup_partitioned	an ATTACH to a source with no default partition, during a paused refresh, waits for it, and neither deadlocks	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	and a later append to another partition still folds	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	and after rebase_rollup a refresh folds nothing	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	and no backend was terminated by a signal during the overlapping refreshes	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	and so does rebase_rollup	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: rebase_rollup takes no lock on the tree
 rollup_partitioned	rollup_partitioned	and the 500-partition rollup equals a full recompute	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	and the days still attached equal a recompute	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	and the detached day's buckets are kept as history	15;16;17;18;19	2026-12-02	R1: a removed partition's groups not retired
 rollup_partitioned	rollup_partitioned	and the dropped day's buckets are kept as history	15;16;17;18;19	2026-12-02	R1: a removed partition's groups not retired
 rollup_partitioned	rollup_partitioned	and the next refresh folds the attached partition's rows	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	and the next refresh folds the rows of the partition attached one level down	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	and the next refresh keeps its buckets as history, recomputing nothing	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	and the next refresh keeps the dropped partition's buckets, recomputing nothing	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	and the other way round: a paused refresh over m_d5 and a refresh over m beside it	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: the refresh locks only the root
 rollup_partitioned	rollup_partitioned	and the partitioned rollup equals a full recompute over the parent	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	and the partitioned rollup still equals a full recompute	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	and the refusal names the heap leaf	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	and the refused partitioned rollup leaves nothing behind	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;point 1: create_rollup tries no lock
 rollup_partitioned	rollup_partitioned	and the rollup with the new partition equals a full recompute	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	and the source's owner creates and refreshes it	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;point 1: create_rollup tries no lock
 rollup_partitioned	rollup_partitioned	and the tiered day's buckets are kept	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	and with sub-partitions and a default partition the rollup equals a full recompute	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	another role cannot list them through rollup_source_leaves (42501)	15;16;17;18;19	2026-12-02	B1: rollup_source_leaves without require_caller_select
 rollup_partitioned	rollup_partitioned	create_rollup accepts a partitioned table whose partitions are columnar	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	premise: VACUUM FULL gives the partition a new storage id	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	premise: a role that may only SELECT a columnar table creates and refreshes a rollup over it	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	premise: a second rollup, over the sub-tree m_d5, folds its leaf's rows	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: both sub-partitions and the default partition hold rows	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: every leaf holds rows in more than one row group	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	premise: m_d5 is a partitioned member of the source, not a leaf	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: the 500-partition source has 500 columnar leaves	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: the Parquet partition attached directly holds rows	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: the heap-leaf source has a columnar leaf and a heap leaf, each holding rows	15;16;17;18;19	never	-
