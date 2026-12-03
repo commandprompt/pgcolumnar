@@ -7810,6 +7810,8 @@ The pytest twin of `test/statement_self_visibility.sh` (#1341), every check by t
 | `test_a_stable_function_parallel_index_scan_inside_an_update` | a STABLE function's parallel index scan inside an UPDATE that moves rows out of its range sees the rows as they were, as heap does |
 | `test_a_stable_function_parallel_index_scan_inside_a_cte_delete` | the same inside a DELETE in a WITH clause |
 | `test_a_stable_function_parallel_index_scan_in_a_cursor` | the same in a cursor fetched after a later DELETE |
+| `test_premise_custom_scan_off_parallel_seq_scan_runs_in_workers` | premise: with the custom scan off and parallel costs at 0, the function's query is a `Parallel Seq Scan` on the table, and workers launch (#2272) |
+| `test_custom_scan_off_parallel_seq_scan_inside_an_update_runs` | with the custom scan off, an UPDATE calling a STABLE function whose query is a `Parallel Seq Scan` of the same table runs, and answers as it does serially. Before #2269 it failed with "cannot update SecondarySnapshot during a parallel operation" (#2272). Compared with serial, not heap: both still see the statement's own writes (#2267) |
 | `test_premise_the_function_sequential_query_runs_in_parallel[setting]` | premise: the STABLE function's sequential query launches parallel workers, with parallel costs at 0 and with PostgreSQL's default settings on a 3,000,000-row table |
 | `test_a_stable_function_parallel_sequential_scan_inside_an_update[setting]` | a STABLE function's parallel sequential scan inside an UPDATE answers as it does serially (the heap answer is #2267's) |
 | `test_a_stable_function_parallel_sequential_scan_inside_a_cte_delete[setting]` | the same inside a DELETE in a WITH clause |
