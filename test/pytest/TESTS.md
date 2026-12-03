@@ -441,6 +441,7 @@ behaviour, the source of that number is named.
 - [393. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index](#393-test_parquet_skip_indexpy-the-parquet-foreign-table-skips-by-text-statistics-bloom-filters-and-the-page-index)
 - [394. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#394-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
 - [395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys](#395-test_cluster_key_typespy-cluster-and-recluster-accept-text-uuid-and-numeric-keys)
+- [396. test_cursor_rewrite_in_use.py: a verb that moves or retires row groups refuses a table an open cursor reads](#396-test_cursor_rewrite_in_usepy-a-verb-that-moves-or-retires-row-groups-refuses-a-table-an-open-cursor-reads)
 
 ## 1. How to read a test in here
 
@@ -16043,7 +16044,7 @@ The fixture makes that state directly: 1000 rows and a second row with `id` 500,
 
 ## 371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events
 
-The twin of `test/rewrite_pending_triggers.sh`, with the same 20 check names (#2288). `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` give every row a new row number. A deferred AFTER trigger event queued earlier in the same transaction held the old item pointer, so COMMIT failed with XX000 "failed to fetch tuple1 for AFTER trigger". Each rewrite now refuses such a table with 55006, as PostgreSQL's `CLUSTER` and `VACUUM FULL` do. An open cursor is not refused, because it reads the old storage under its own snapshot and returns every row. The online rewrites (`compact_rewrite`, `recluster`, `recluster_hilbert`) refuse too (OffgridwithJD, review of #2297): they move rows and mark the old versions deleted by this transaction, so a pending deferred foreign-key or unique check skipped the moved row and COMMIT stored the violation with no error.
+The twin of `test/rewrite_pending_triggers.sh`, with the same 20 check names (#2288). `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` give every row a new row number. A deferred AFTER trigger event queued earlier in the same transaction held the old item pointer, so COMMIT failed with XX000 "failed to fetch tuple1 for AFTER trigger". Each rewrite now refuses such a table with 55006, as PostgreSQL's `CLUSTER` and `VACUUM FULL` do. An open cursor is refused too, with 55006 (#2319): this file's control for it said the opposite and could not see the defect, because its cursor's sort read every row at the first FETCH; section 396 covers every rewrite under each cursor shape. The online rewrites (`compact_rewrite`, `recluster`, `recluster_hilbert`) refuse too (OffgridwithJD, review of #2297): they move rows and mark the old versions deleted by this transaction, so a pending deferred foreign-key or unique check skipped the moved row and COMMIT stored the violation with no error.
 
 The fixture is 1000 rows with a `DEFERRABLE INITIALLY DEFERRED` constraint trigger that logs each row it fetches into a heap table. Removal proof, in both harnesses on PG 18: on main the five refusal checks are red (XX000); without the call in `pgcolumnar_compact_relation_curve` the two `cluster` checks are red; without the call in `pgcolumnar_compact_relation` the two `vacuum` checks and the foreign-key check are red.
 
@@ -16063,7 +16064,7 @@ The fixture is 1000 rows with a `DEFERRABLE INITIALLY DEFERRED` constraint trigg
 | `test_the_rewrite_succeeds_after_set_constraints_immediate[cluster]` | control: the same for `cluster` |
 | `test_the_rewrite_succeeds_after_set_constraints_immediate[cluster_hilbert]` | control: the same for `cluster_hilbert` |
 | `test_a_pending_foreign_key_check_is_refused` | a child row inserted under a `DEFERRABLE INITIALLY DEFERRED` foreign key, then `vacuum` of the child table: refused with 55006, 100 rows remain. On main COMMIT fails with XX000 |
-| `test_an_open_cursor_does_not_block_vacuum` | control: a cursor that fetched two rows, then `vacuum`, then `MOVE FORWARD ALL` moves over the other 998 rows |
+| `test_an_open_cursor_blocks_vacuum` | a cursor that fetched two rows blocks `vacuum` with 55006 (#2319), and the table keeps its 1000 rows |
 | `test_an_online_rewrite_refuses_a_pending_foreign_key_check[recluster]` | premise: `recluster` moves a row (its ctid changes) once `SET CONSTRAINTS ALL IMMEDIATE` fired the events; with a deferred foreign key's check pending for an orphan row, `recluster` refuses with 55006 and no orphan is stored. Without the check COMMIT stores the orphan |
 | `test_an_online_rewrite_refuses_a_pending_foreign_key_check[recluster_hilbert]` | the same for `recluster_hilbert` |
 | `test_recluster_refuses_a_pending_unique_check` | with a deferred unique constraint's check pending for a duplicate, `recluster` refuses with 55006 and the key stays unique. Without the check COMMIT stores the duplicate |
@@ -17154,3 +17155,142 @@ Removal proof, on PG 17 in the shell suite: reading the uuid ordinal little-endi
 | `test_all_null_key_clusters` | an all-NULL text key clusters, keeping every row |
 | `test_nondeterministic_icu_key_clusters` | a text key under a nondeterministic ICU collation clusters, keeping every row (declared unrunnable without ICU) |
 | `test_jsonb_key_still_refused` | a jsonb key is still refused (0A000) |
+
+## 396. test_cursor_rewrite_in_use.py: a verb that moves or retires row groups refuses a table an open cursor reads
+The twin of `test/cursor_rewrite_in_use.sh`, with the same 129 check names (#2319). The online rewrites (`compact_rewrite`, `recluster`, `recluster_hilbert`, `merge_small_groups`) and `expire` retire row groups by deleting their catalog rows in the current transaction. The by-row-number read paths read the catalog with curcid moved up to the current command, so an older snapshot of the same transaction sees the retirement: a cursor opened before the verb read through its index wrong, with no error (an Index Scan returned 2726 of 3000 rows after `compact_rewrite`, a Bitmap Heap Scan one row 218 times). After a whole-table rewrite (`vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`) a Seq Scan cursor failed with XX001, and with an index on the table core's REINDEX refused with 55006 only after the rewrite had run, naming the index. Each verb now refuses with 55006, naming the table, while a query of the session still reads it, as PostgreSQL's `CLUSTER`, `VACUUM FULL` and `TRUNCATE` do. Each refusal arm is one verb under a cursor of one plan shape (Index Scan, Index Only Scan, Bitmap Heap Scan, Seq Scan), with a premise for the shape; an arm per verb shows it runs and moves or drops rows with no cursor open, and another shows it runs after `CLOSE` in the same transaction.
+
+Removal proof, in both harnesses on PG 18, with the same checks red in each: main's code reddens 60 (no verb refuses; the whole-table verbs under an index cursor fail later, from REINDEX, naming the index), dropping the check from the rewrite path 52, dropping `expire`'s call 8, and refusing whatever the reference count 18 (the no-cursor arms and the `CLOSE` arms). Where the check sits inside a verb is not observable: a refusal aborts the transaction, which rolls back whatever ran before it.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_steps_reader_reports_a_clean_step` | premise: steps reports a clean step |
+| `test_the_steps_reader_reports_a_failed_steps_sqlstate` | premise: steps reports a failed step's SQLSTATE and runs the next |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[compact_rewrite]` | with no cursor open, pgcolumnar.compact_rewrite runs and moves row 1 |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[recluster]` | with no cursor open, pgcolumnar.recluster runs and moves row 1 |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[recluster_hilbert]` | with no cursor open, pgcolumnar.recluster_hilbert runs and moves row 1 |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[merge_small_groups]` | with no cursor open, pgcolumnar.merge_small_groups runs and moves row 1 |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[expire]` | with no cursor open, pgcolumnar.expire runs and drops the expired rows |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[vacuum]` | with no cursor open, pgcolumnar.vacuum runs and gives t a new storage id |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[vacuum_sorted]` | with no cursor open, pgcolumnar.vacuum_sorted runs and gives t a new storage id |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[cluster]` | with no cursor open, pgcolumnar.cluster runs and gives t a new storage id |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[cluster_hilbert]` | with no cursor open, pgcolumnar.cluster_hilbert runs and gives t a new storage id |
+| `test_the_cursor_has_the_plan_shape[compact_rewrite-index]` | premise: for pgcolumnar.compact_rewrite, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[compact_rewrite-indexonly]` | premise: for pgcolumnar.compact_rewrite, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[compact_rewrite-bitmap]` | premise: for pgcolumnar.compact_rewrite, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[compact_rewrite-seq]` | premise: for pgcolumnar.compact_rewrite, the cursor over t plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[recluster-index]` | premise: for pgcolumnar.recluster, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[recluster-indexonly]` | premise: for pgcolumnar.recluster, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[recluster-bitmap]` | premise: for pgcolumnar.recluster, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[recluster-seq]` | premise: for pgcolumnar.recluster, the cursor over t plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[recluster_hilbert-index]` | premise: for pgcolumnar.recluster_hilbert, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[recluster_hilbert-indexonly]` | premise: for pgcolumnar.recluster_hilbert, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[recluster_hilbert-bitmap]` | premise: for pgcolumnar.recluster_hilbert, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[recluster_hilbert-seq]` | premise: for pgcolumnar.recluster_hilbert, the cursor over t plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[merge_small_groups-index]` | premise: for pgcolumnar.merge_small_groups, the cursor over m plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[merge_small_groups-indexonly]` | premise: for pgcolumnar.merge_small_groups, the cursor over m plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[merge_small_groups-bitmap]` | premise: for pgcolumnar.merge_small_groups, the cursor over m plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[merge_small_groups-seq]` | premise: for pgcolumnar.merge_small_groups, the cursor over m plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[expire-index]` | premise: for pgcolumnar.expire, the cursor over e plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[expire-indexonly]` | premise: for pgcolumnar.expire, the cursor over e plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[expire-bitmap]` | premise: for pgcolumnar.expire, the cursor over e plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[expire-seq]` | premise: for pgcolumnar.expire, the cursor over e plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum-index]` | premise: for pgcolumnar.vacuum, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum-indexonly]` | premise: for pgcolumnar.vacuum, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum-bitmap]` | premise: for pgcolumnar.vacuum, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum-seq]` | premise: for pgcolumnar.vacuum, the cursor over t plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum_sorted-index]` | premise: for pgcolumnar.vacuum_sorted, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum_sorted-indexonly]` | premise: for pgcolumnar.vacuum_sorted, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum_sorted-bitmap]` | premise: for pgcolumnar.vacuum_sorted, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum_sorted-seq]` | premise: for pgcolumnar.vacuum_sorted, the cursor over t plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[cluster-index]` | premise: for pgcolumnar.cluster, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[cluster-indexonly]` | premise: for pgcolumnar.cluster, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[cluster-bitmap]` | premise: for pgcolumnar.cluster, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[cluster-seq]` | premise: for pgcolumnar.cluster, the cursor over t plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[cluster_hilbert-index]` | premise: for pgcolumnar.cluster_hilbert, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[cluster_hilbert-indexonly]` | premise: for pgcolumnar.cluster_hilbert, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[cluster_hilbert-bitmap]` | premise: for pgcolumnar.cluster_hilbert, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[cluster_hilbert-seq]` | premise: for pgcolumnar.cluster_hilbert, the cursor over t plans as Seq Scan |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[compact_rewrite-index]` | pgcolumnar.compact_rewrite refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[compact_rewrite-indexonly]` | pgcolumnar.compact_rewrite refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[compact_rewrite-bitmap]` | pgcolumnar.compact_rewrite refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[compact_rewrite-seq]` | pgcolumnar.compact_rewrite refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster-index]` | pgcolumnar.recluster refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster-indexonly]` | pgcolumnar.recluster refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster-bitmap]` | pgcolumnar.recluster refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster-seq]` | pgcolumnar.recluster refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster_hilbert-index]` | pgcolumnar.recluster_hilbert refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster_hilbert-indexonly]` | pgcolumnar.recluster_hilbert refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster_hilbert-bitmap]` | pgcolumnar.recluster_hilbert refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster_hilbert-seq]` | pgcolumnar.recluster_hilbert refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[merge_small_groups-index]` | pgcolumnar.merge_small_groups refuses m with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[merge_small_groups-indexonly]` | pgcolumnar.merge_small_groups refuses m with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[merge_small_groups-bitmap]` | pgcolumnar.merge_small_groups refuses m with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[merge_small_groups-seq]` | pgcolumnar.merge_small_groups refuses m with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[expire-index]` | pgcolumnar.expire refuses e with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[expire-indexonly]` | pgcolumnar.expire refuses e with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[expire-bitmap]` | pgcolumnar.expire refuses e with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[expire-seq]` | pgcolumnar.expire refuses e with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum-index]` | pgcolumnar.vacuum refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum-indexonly]` | pgcolumnar.vacuum refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum-bitmap]` | pgcolumnar.vacuum refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum-seq]` | pgcolumnar.vacuum refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum_sorted-index]` | pgcolumnar.vacuum_sorted refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum_sorted-indexonly]` | pgcolumnar.vacuum_sorted refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum_sorted-bitmap]` | pgcolumnar.vacuum_sorted refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum_sorted-seq]` | pgcolumnar.vacuum_sorted refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster-index]` | pgcolumnar.cluster refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster-indexonly]` | pgcolumnar.cluster refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster-bitmap]` | pgcolumnar.cluster refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster-seq]` | pgcolumnar.cluster refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster_hilbert-index]` | pgcolumnar.cluster_hilbert refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster_hilbert-indexonly]` | pgcolumnar.cluster_hilbert refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster_hilbert-bitmap]` | pgcolumnar.cluster_hilbert refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster_hilbert-seq]` | pgcolumnar.cluster_hilbert refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_cursor_refusal_names_the_table[compact_rewrite-index]` | the refusal of pgcolumnar.compact_rewrite under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[compact_rewrite-indexonly]` | the refusal of pgcolumnar.compact_rewrite under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[compact_rewrite-bitmap]` | the refusal of pgcolumnar.compact_rewrite under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[compact_rewrite-seq]` | the refusal of pgcolumnar.compact_rewrite under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster-index]` | the refusal of pgcolumnar.recluster under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster-indexonly]` | the refusal of pgcolumnar.recluster under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster-bitmap]` | the refusal of pgcolumnar.recluster under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster-seq]` | the refusal of pgcolumnar.recluster under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster_hilbert-index]` | the refusal of pgcolumnar.recluster_hilbert under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster_hilbert-indexonly]` | the refusal of pgcolumnar.recluster_hilbert under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster_hilbert-bitmap]` | the refusal of pgcolumnar.recluster_hilbert under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster_hilbert-seq]` | the refusal of pgcolumnar.recluster_hilbert under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[merge_small_groups-index]` | the refusal of pgcolumnar.merge_small_groups under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[merge_small_groups-indexonly]` | the refusal of pgcolumnar.merge_small_groups under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[merge_small_groups-bitmap]` | the refusal of pgcolumnar.merge_small_groups under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[merge_small_groups-seq]` | the refusal of pgcolumnar.merge_small_groups under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[expire-index]` | the refusal of pgcolumnar.expire under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[expire-indexonly]` | the refusal of pgcolumnar.expire under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[expire-bitmap]` | the refusal of pgcolumnar.expire under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[expire-seq]` | the refusal of pgcolumnar.expire under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum-index]` | the refusal of pgcolumnar.vacuum under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum-indexonly]` | the refusal of pgcolumnar.vacuum under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum-bitmap]` | the refusal of pgcolumnar.vacuum under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum-seq]` | the refusal of pgcolumnar.vacuum under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum_sorted-index]` | the refusal of pgcolumnar.vacuum_sorted under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum_sorted-indexonly]` | the refusal of pgcolumnar.vacuum_sorted under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum_sorted-bitmap]` | the refusal of pgcolumnar.vacuum_sorted under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum_sorted-seq]` | the refusal of pgcolumnar.vacuum_sorted under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster-index]` | the refusal of pgcolumnar.cluster under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster-indexonly]` | the refusal of pgcolumnar.cluster under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster-bitmap]` | the refusal of pgcolumnar.cluster under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster-seq]` | the refusal of pgcolumnar.cluster under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster_hilbert-index]` | the refusal of pgcolumnar.cluster_hilbert under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster_hilbert-indexonly]` | the refusal of pgcolumnar.cluster_hilbert under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster_hilbert-bitmap]` | the refusal of pgcolumnar.cluster_hilbert under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster_hilbert-seq]` | the refusal of pgcolumnar.cluster_hilbert under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[compact_rewrite]` | after CLOSE, pgcolumnar.compact_rewrite runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[recluster]` | after CLOSE, pgcolumnar.recluster runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[recluster_hilbert]` | after CLOSE, pgcolumnar.recluster_hilbert runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[merge_small_groups]` | after CLOSE, pgcolumnar.merge_small_groups runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[expire]` | after CLOSE, pgcolumnar.expire runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[vacuum]` | after CLOSE, pgcolumnar.vacuum runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[vacuum_sorted]` | after CLOSE, pgcolumnar.vacuum_sorted runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[cluster]` | after CLOSE, pgcolumnar.cluster runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[cluster_hilbert]` | after CLOSE, pgcolumnar.cluster_hilbert runs in the same transaction and keeps the live rows |
+| `test_no_backend_crashed_under_the_cursor_refusals` | no backend terminated by signal during the scenarios |

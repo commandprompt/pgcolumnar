@@ -556,6 +556,12 @@ sample sees exactly the rows a sequential scan sees.
   foreign key queues such events. Run `SET CONSTRAINTS ALL IMMEDIATE` first,
   or run the rewrite in a transaction of its own. PostgreSQL's `CLUSTER` and
   `VACUUM FULL` refuse the same case.
+- The same verbs, and `merge_small_groups` and `expire`, refuse a table that
+  an open cursor of the same session still reads, with SQLSTATE 55006
+  (#2319). Each one retires row groups, and a cursor opened earlier in the
+  transaction could not read past that correctly. Close the cursor first.
+  PostgreSQL's `CLUSTER`, `VACUUM FULL` and `TRUNCATE` refuse an open cursor
+  the same way.
 - The writer reserves row numbers one whole row group at a time. A row group
   may hold fewer than `stripe_row_limit` rows. Its flush then gives back the
   unused row numbers from the next block on, unless another writer has
