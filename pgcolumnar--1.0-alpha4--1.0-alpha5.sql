@@ -1791,16 +1791,44 @@ $rb$;
 COMMENT ON FUNCTION pgcolumnar.rebase_rollup(regclass)
 	IS 'record a rollup''s source row groups as folded without touching the rollup, after the source was rewritten; the caller asserts the rollup is current (#1294)';
 
--- #1795: the same export, writing a remote path with a pgcolumnar_parquet
--- server's endpoint and region and the caller's user mapping, as a foreign table
--- of that server reads. tier_partition writes through it.
-CREATE FUNCTION pgcolumnar.export_parquet(rel regclass, path text, server name)
+-- #2116: export_parquet and parallel_export_parquet take a codec, a level and
+-- a dictionary switch. Adding defaulted parameters beside the old definitions
+-- would make every old call ambiguous, so the old ones are dropped first.
+DROP FUNCTION pgcolumnar.export_parquet(regclass, text);
+DROP FUNCTION pgcolumnar.parallel_export_parquet(regclass, text, int);
+
+-- #1795 and #2116: one definition for the local and the server form. A server
+-- writes a remote path with that pgcolumnar_parquet server's endpoint and region
+-- and the caller's user mapping, as a foreign table of that server reads;
+-- tier_partition writes through it. The server defaults to '' (none) and not to
+-- NULL, so an explicit NULL server is still refused, and a positional third
+-- argument still names a server: with a text parameter third, an unknown literal
+-- would bind to it first. compression is none, snappy, gzip, zstd or lz4_raw;
+-- compression_level applies to gzip (1 to 9) and zstd (1 to 22); dictionary lets
+-- a column chunk be dictionary-encoded where that is smaller.
+CREATE FUNCTION pgcolumnar.export_parquet(rel regclass, path text,
+										  server name DEFAULT '',
+										  compression text DEFAULT 'snappy',
+										  compression_level integer DEFAULT NULL,
+										  dictionary boolean DEFAULT true)
 	RETURNS bigint
 	LANGUAGE C
 	AS 'MODULE_PATHNAME', 'pgcolumnar_export_parquet';
 
-COMMENT ON FUNCTION pgcolumnar.export_parquet(regclass, text, name)
-	IS 'export a columnar table to a Parquet file, writing a remote path with the named pgcolumnar_parquet server and the caller''s user mapping (#1795); returns rows written';
+COMMENT ON FUNCTION pgcolumnar.export_parquet(regclass, text, name, text, integer, boolean)
+	IS 'export a columnar table to a Parquet file, compressed with the named codec (snappy by default) and dictionary-encoded where smaller (#2116), writing a remote path with the named pgcolumnar_parquet server and the caller''s user mapping when a server is given (#1795); returns rows written';
+
+CREATE FUNCTION pgcolumnar.parallel_export_parquet(target regclass, path text,
+												   workers int DEFAULT NULL,
+												   compression text DEFAULT 'snappy',
+												   compression_level integer DEFAULT NULL,
+												   dictionary boolean DEFAULT true)
+	RETURNS bigint
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_parallel_export_parquet';
+
+COMMENT ON FUNCTION pgcolumnar.parallel_export_parquet(regclass, text, int, text, integer, boolean)
+	IS 'parallel Parquet export using read-only background workers into a directory readable by pgcolumnar.read_parquet: a single columnar table split by row-group ranges, or a partitioned columnar table one file per partition, each part compressed and encoded as export_parquet does (#2116); returns rows written (#300)';
 
 -- #1957: does a foreign table whose path is `pattern` read `path`, as one of
 -- the names the glob expands to? It matches with the reader's own code:
@@ -2536,6 +2564,46 @@ COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
 -- that exist at upgrade stay NULL, as every group a normal write makes.
 ALTER TABLE pgcolumnar.row_group ADD COLUMN IF NOT EXISTS source_xmin xid8;
 
+-- read_parquet binds the column definition list by name (#2109), and
+-- read_parquet(path, match_by) chooses the binding. The comments in
+-- pgcolumnar--1.0-alpha5.sql say so too, so a fresh install and an upgraded one
+-- converge.
+COMMENT ON FUNCTION pgcolumnar.read_parquet(text)
+	IS 'read a Parquet file, directory, or glob in place as a set of rows; each column of the column definition list binds the file column of the same name, so any subset in any order, e.g. SELECT * FROM pgcolumnar.read_parquet(path) AS t(name text, id int) (Phase G, #2109)';
+
+CREATE FUNCTION pgcolumnar.read_parquet(path text, match_by text)
+	RETURNS SETOF record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_read_parquet_match';
+
+COMMENT ON FUNCTION pgcolumnar.read_parquet(text, text)
+	IS 'read a Parquet file, directory, or glob, binding the column definition list by match_by: name (the default), name_ci (ASCII letters without case) or position (every leaf column, in file order), e.g. SELECT * FROM pgcolumnar.read_parquet(path, match_by => ''position'') AS t(a int, b text) (#2109)';
+
+-- #2110: parallel_copy takes COPY's options: format, header, delimiter, quote,
+-- escape, null_string, force_not_null, force_null and encoding. Adding defaulted
+-- parameters beside the old definition would make every old call ambiguous, so
+-- the old one is dropped first. Calls with the first four arguments are unchanged.
+DROP FUNCTION pgcolumnar.parallel_copy(regclass, text, int, boolean);
+
+CREATE FUNCTION pgcolumnar.parallel_copy(target regclass, filename text,
+										 workers int DEFAULT NULL,
+										 dedup boolean DEFAULT false,
+										 format text DEFAULT NULL,
+										 header "any" DEFAULT NULL,
+										 delimiter text DEFAULT NULL,
+										 quote text DEFAULT NULL,
+										 escape text DEFAULT NULL,
+										 null_string text DEFAULT NULL,
+										 force_not_null text[] DEFAULT NULL,
+										 force_null text[] DEFAULT NULL,
+										 encoding text DEFAULT NULL)
+	RETURNS bigint
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_parallel_copy';
+
+COMMENT ON FUNCTION pgcolumnar.parallel_copy(regclass, text, int, boolean, text, "any", text, text, text, text, text[], text[], text)
+	IS 'atomic parallel bulk load of a COPY text or CSV file, with COPY''s options (#2110), into a columnar table using background workers: a single columnar table (any row order), or a RANGE-partitioned columnar table sorted by the partition key with one distinct partition set per worker (#300). With dedup, a file already loaded into this table is refused rather than loaded twice (#403)';
+
 -- read_parquet(path, hive_partitioning) reads Hive partition columns from the
 -- path (#2107). pgcolumnar--1.0-alpha5.sql defines it too, so a fresh install and
 -- an upgraded one converge.
@@ -2545,4 +2613,4 @@ CREATE FUNCTION pgcolumnar.read_parquet(path text, hive_partitioning boolean)
 	AS 'MODULE_PATHNAME', 'pgcolumnar_read_parquet';
 
 COMMENT ON FUNCTION pgcolumnar.read_parquet(text, boolean)
-	IS 'read a Parquet file, directory, or glob in place as a set of rows; with hive_partitioning true, a declared column whose name is a key=value directory below the path reads its value from the path (percent-decoded, __HIVE_DEFAULT_PARTITION__ as NULL), e.g. SELECT * FROM pgcolumnar.read_parquet(''/data/t/*/*.parquet'', hive_partitioning => true) AS t(id int, year int) (#2107)';
+	IS 'read a Parquet file, directory, or glob in place as a set of rows; with hive_partitioning true, a declared column whose name is a key=value directory below the path reads its value from the path (percent-decoded, __HIVE_DEFAULT_PARTITION__ as NULL), and the other columns bind by name, e.g. SELECT * FROM pgcolumnar.read_parquet(''/data/t/*/*.parquet'', hive_partitioning => true) AS t(id int, year int) (#2107)';
