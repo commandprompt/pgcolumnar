@@ -79,6 +79,7 @@ BAR_ASSERTED_IN = {
     "maintenance_due": NO_TWIN_YET + "maintenance_due.sh",
     **{f: "test_rollup.py" for f in ("refresh_rollup", "rebase_rollup", "rollup_source_groups",
                                      "rollup_source_retired")},
+    "rollup_source_leaves": "test_rollup_partitioned.py",
     "tier_partition": "test_tier_partition.py",
     "partition_create_ahead": "test_partition_lifecycle.py",
     "reserve_row_numbers_test": "test_row_number_giveback.py",
