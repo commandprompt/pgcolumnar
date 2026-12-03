@@ -7,8 +7,10 @@ the row's old item pointer, so at COMMIT the trigger could not fetch its row and
 transaction failed with XX000 "failed to fetch tuple1 for AFTER trigger". PostgreSQL's
 CLUSTER and VACUUM FULL refuse such a table with 55006. The rewrites now refuse it the
 same way. After SET CONSTRAINTS ALL IMMEDIATE the events have fired and each rewrite
-succeeds. A deferred foreign key queues the same kind of event. An open cursor is not
-refused: it reads the old storage under its own snapshot and returns every row.
+succeeds. A deferred foreign key queues the same kind of event. An open cursor is refused
+too, with 55006 (#2319): the control this file had said the opposite and could not see the
+defect, because its cursor's sort read every row at the first FETCH. test_cursor_rewrite_in_use.py
+covers every rewrite under each cursor shape.
 
 ON A PRIVATE DATABASE, built by a module fixture in the shell's order, each statement
 list on a connection of its own. A call reads "ok", "connfail" or the SQLSTATE.
@@ -157,16 +159,9 @@ def rp(pgc_cluster):
         fk = _state(dsn, "BEGIN; INSERT INTO rp_child VALUES (101, 7); SELECT pgcolumnar.vacuum('rp_child'); COMMIT;")
         r["fk"] = f"{fk}|{_value(dsn, 'SELECT count(*) FROM rp_child')}"
         _build(dsn)
-        with psycopg.connect(dsn) as conn:
-            try:
-                conn.execute("DECLARE c CURSOR FOR SELECT id FROM rp ORDER BY id")
-                first = [row[0] for row in conn.execute("FETCH 2 FROM c").fetchall()]
-                conn.execute("SELECT pgcolumnar.vacuum('rp')")
-                moved = conn.execute("MOVE FORWARD ALL IN c").rowcount
-                conn.commit()
-                r["cursor"] = f"BEGIN DECLARE CURSOR {first[0]} {first[1]}  MOVE {moved} COMMIT"
-            except psycopg.Error as exc:
-                r["cursor"] = f"SQLSTATE {exc.sqlstate}"
+        st = _state(dsn, "BEGIN; DECLARE c CURSOR FOR SELECT id FROM rp ORDER BY id; FETCH 2 FROM c; "
+                         "SELECT pgcolumnar.vacuum('rp'); COMMIT;")
+        r["cursor"] = f"{st}|{_value(dsn, 'SELECT count(*) FROM rp')}"
         _online(dsn, r)
         yield r
     finally:
@@ -210,9 +205,9 @@ def test_a_pending_foreign_key_check_is_refused(rp, expect):
                 "pgcolumnar.vacuum refuses a table with a pending deferred foreign-key check, with 55006")
 
 
-def test_an_open_cursor_does_not_block_vacuum(rp, expect):
-    expect.text(rp["cursor"], "BEGIN DECLARE CURSOR 1 2  MOVE 998 COMMIT",
-                "an open cursor does not block pgcolumnar.vacuum, and it reads the rest of its rows")
+def test_an_open_cursor_blocks_vacuum(rp, expect):
+    expect.text(rp["cursor"], "55006|1000",
+                "an open cursor blocks pgcolumnar.vacuum with 55006, and the table keeps its rows")
 
 
 @pytest.mark.parametrize("verb", ONLINE, ids=ONLINE_IDS)
