@@ -440,6 +440,7 @@ behaviour, the source of that number is named.
 - [392. test_parallel_copy_csv.py: parallel_copy reads CSV and takes COPY's options](#392-test_parallel_copy_csvpy-parallel_copy-reads-csv-and-takes-copys-options)
 - [393. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index](#393-test_parquet_skip_indexpy-the-parquet-foreign-table-skips-by-text-statistics-bloom-filters-and-the-page-index)
 - [394. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#394-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
+- [395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys](#395-test_cluster_key_typespy-cluster-and-recluster-accept-text-uuid-and-numeric-keys)
 
 ## 1. How to read a test in here
 
@@ -17093,3 +17094,61 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, 
 | `test_iceberg_scan_refuses_a_definition_level_above_the_maximum` | XX001 naming column `id` and the level |
 | `test_no_backend_died_reading_the_malformed_files` | the server answers and its log's "terminated by signal" count did not move |
 | `test_no_backend_died_in_the_whole_suite` | the same from the fixture's start |
+
+## 395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys
+The twin of `test/cluster_key_types.sh`, with the same 48 check names (#2111). The Z-order and Hilbert curves interleave one order-preserving 64-bit value per key column. A `uuid` gives its first 8 bytes, which order exactly. A `numeric` goes through `numeric_float8_no_overflow`, so a value past float8's range clamps to infinity instead of aborting the cluster. A `text`, `varchar` or `char` key gives its first 8 bytes (`char` without its trailing spaces): the C collation's order, and a locality heuristic under any other. Clustering only places rows, so every arm checks that every row is kept. The tightness arms measure "Columnar Chunk Groups Read" for a 5% range on each key column, before and after: 20 of 20 row groups unclustered, 1 of 20 after each verb.
+
+Removal proof, on PG 17 in the shell suite: reading the uuid ordinal little-endian reddens the uuid tightness arms, reading the text ordinal little-endian the text ones, converting numeric with `numeric_float8` (no clamp) raises 22003 on `1e400`, and dropping the domain fallback refuses the domain key. One change is not detectable by a tightness arm: dropping numeric's float sign transform keeps every value range contiguous, so it costs no group, and no arm claims it. The ordinal's order within a contiguous range is not measured.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_unclustered_range_opens_most_groups[t]` | premise: unclustered, a 5% range on t opens most of the 20 row groups |
+| `test_unclustered_range_opens_most_groups[u]` | premise: unclustered, a 5% range on u opens most of the 20 row groups |
+| `test_unclustered_range_opens_most_groups[n]` | premise: unclustered, a 5% range on n opens most of the 20 row groups |
+| `test_verb_accepts_the_key_type[cluster-t]` | cluster accepts a text key beside an int key |
+| `test_verb_accepts_the_key_type[cluster-u]` | cluster accepts a uuid key beside an int key |
+| `test_verb_accepts_the_key_type[cluster-n]` | cluster accepts a numeric key beside an int key |
+| `test_verb_accepts_the_key_type[cluster_hilbert-t]` | cluster_hilbert accepts a text key beside an int key |
+| `test_verb_accepts_the_key_type[cluster_hilbert-u]` | cluster_hilbert accepts a uuid key beside an int key |
+| `test_verb_accepts_the_key_type[cluster_hilbert-n]` | cluster_hilbert accepts a numeric key beside an int key |
+| `test_verb_accepts_the_key_type[recluster-t]` | recluster accepts a text key beside an int key |
+| `test_verb_accepts_the_key_type[recluster-u]` | recluster accepts a uuid key beside an int key |
+| `test_verb_accepts_the_key_type[recluster-n]` | recluster accepts a numeric key beside an int key |
+| `test_verb_accepts_the_key_type[recluster_hilbert-t]` | recluster_hilbert accepts a text key beside an int key |
+| `test_verb_accepts_the_key_type[recluster_hilbert-u]` | recluster_hilbert accepts a uuid key beside an int key |
+| `test_verb_accepts_the_key_type[recluster_hilbert-n]` | recluster_hilbert accepts a numeric key beside an int key |
+| `test_verb_keeps_every_row[cluster-t]` | cluster on the t key keeps every row |
+| `test_verb_keeps_every_row[cluster-u]` | cluster on the u key keeps every row |
+| `test_verb_keeps_every_row[cluster-n]` | cluster on the n key keeps every row |
+| `test_verb_keeps_every_row[cluster_hilbert-t]` | cluster_hilbert on the t key keeps every row |
+| `test_verb_keeps_every_row[cluster_hilbert-u]` | cluster_hilbert on the u key keeps every row |
+| `test_verb_keeps_every_row[cluster_hilbert-n]` | cluster_hilbert on the n key keeps every row |
+| `test_verb_keeps_every_row[recluster-t]` | recluster on the t key keeps every row |
+| `test_verb_keeps_every_row[recluster-u]` | recluster on the u key keeps every row |
+| `test_verb_keeps_every_row[recluster-n]` | recluster on the n key keeps every row |
+| `test_verb_keeps_every_row[recluster_hilbert-t]` | recluster_hilbert on the t key keeps every row |
+| `test_verb_keeps_every_row[recluster_hilbert-u]` | recluster_hilbert on the u key keeps every row |
+| `test_verb_keeps_every_row[recluster_hilbert-n]` | recluster_hilbert on the n key keeps every row |
+| `test_verb_tightens_the_key_column[cluster-t]` | after cluster, a 5% range on t opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[cluster-u]` | after cluster, a 5% range on u opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[cluster-n]` | after cluster, a 5% range on n opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[cluster_hilbert-t]` | after cluster_hilbert, a 5% range on t opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[cluster_hilbert-u]` | after cluster_hilbert, a 5% range on u opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[cluster_hilbert-n]` | after cluster_hilbert, a 5% range on n opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[recluster-t]` | after recluster, a 5% range on t opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[recluster-u]` | after recluster, a 5% range on u opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[recluster-n]` | after recluster, a 5% range on n opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[recluster_hilbert-t]` | after recluster_hilbert, a 5% range on t opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[recluster_hilbert-u]` | after recluster_hilbert, a 5% range on u opens at most half the row groups it did unclustered |
+| `test_verb_tightens_the_key_column[recluster_hilbert-n]` | after recluster_hilbert, a 5% range on n opens at most half the row groups it did unclustered |
+| `test_numeric_edges_cluster` | numeric keys past float8's range (1e400, -1e400, 1e-400), NaN and both infinities cluster without an error |
+| `test_numeric_edges_keep_every_row` | and every row is kept |
+| `test_numeric_edges_come_back_unchanged` | and each numeric comes back unchanged |
+| `test_text_edges_cluster` | an empty string and NULL among text keys cluster, keeping every row |
+| `test_bpchar_trailing_spaces_cluster` | char(4) keys that differ only in trailing spaces cluster, keeping every row |
+| `test_domain_key_clusters` | a varchar domain key clusters through its base type, keeping every row |
+| `test_all_null_key_clusters` | an all-NULL text key clusters, keeping every row |
+| `test_nondeterministic_icu_key_clusters` | a text key under a nondeterministic ICU collation clusters, keeping every row (declared unrunnable without ICU) |
+| `test_jsonb_key_still_refused` | a jsonb key is still refused (0A000) |

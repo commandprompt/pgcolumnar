@@ -3123,4 +3123,9 @@ guard_tests 931
 # of the intact and REQUIRED files against pyarrow, ten malformed files refused through read_parquet, three
 # import_parquet, three foreign-table and two iceberg_scan tests, and two survival checks), by collection over the
 # cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 8095
+# cluster_tests 8095 -> 8143 for #2111's 48 tests in the new test_cluster_key_types.py: each of cluster,
+# cluster_hilbert, recluster and recluster_hilbert accepts a text, a uuid and a numeric key, keeps every row and
+# tightens that column; numeric past float8's range, empty and NULL text, char padding, a varchar domain, an
+# all-NULL key, a nondeterministic ICU collation; jsonb still refused, by collection over the cluster files (the
+# complement of NO_CLUSTER, as ci.yml derives it).
+cluster_tests 8143
