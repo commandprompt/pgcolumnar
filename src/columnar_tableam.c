@@ -48,6 +48,7 @@
 #include "utils/acl.h"
 #include "commands/vacuum.h"
 #include "executor/executor.h"
+#include "executor/spi.h"
 #include "executor/tuptable.h"
 #include "miscadmin.h"
 #include "replication/logicalworker.h"
@@ -5337,6 +5338,216 @@ pgcolumnar_typed_tables(Oid typeOid)
 	return result;
 }
 
+/*
+ * A publication cannot carry a pgcolumnar table's changes (#2106).
+ *
+ * Logical decoding emits no change for a pgcolumnar table: its data reaches WAL
+ * as full-page images, which carry no tuple structure (#754, docs/limitations.md,
+ * test/logical_decoding_source.sh). PostgreSQL nevertheless admits the table to a
+ * publication, and the subscriber's initial COPY makes it look replicated. Every
+ * later INSERT, UPDATE and DELETE is then missing on the subscriber, and neither
+ * side logs anything. Core refuses an unlogged table for the same kind of reason.
+ *
+ * How the table got in decides refuse or warn:
+ *
+ *   - NAMED, in FOR TABLE, ADD TABLE or SET TABLE: refused, before the statement
+ *     runs. That covers the partitions of a named partitioned table, and the
+ *     inheritance children of a parent named without ONLY, because core publishes
+ *     those as well. The user asked for exactly this, and it cannot work.
+ *   - COVERED, by FOR ALL TABLES or TABLES IN SCHEMA: a WARNING after the
+ *     statement, naming what it brought in. Refusing would make FOR ALL TABLES
+ *     unusable in any database that holds one pgcolumnar table, and before PG 19
+ *     core has no way to leave a table out of it.
+ *
+ * "Brought in" is measured, not inferred from the parse tree: the publication's
+ * membership is read before and after the statement through
+ * pg_get_publication_tables, which is core's own answer, so PG 19's EXCEPT and
+ * publish_via_partition_root are honoured without re-implementing them, and
+ * re-adding a schema the publication already covers warns about nothing.
+ *
+ * Skipped under binary upgrade: pg_upgrade replays a publication that an older
+ * version admitted, and refusing it there would fail the whole upgrade.
+ *
+ * Known gaps, stated in docs/limitations.md and pinned in
+ * test/publication_guard.sh: a pgcolumnar table created after a FOR ALL TABLES or
+ * TABLES IN SCHEMA publication exists, and a published table converted with SET
+ * ACCESS METHOD, enter the publication with no notice.
+ */
+#define PGC_PUBLICATION_HINT \
+	"Use physical replication for pgcolumnar tables, or capture their changes " \
+	"into a heap table with a row trigger and publish that table."
+
+/* names listed in a coverage warning before the rest are only counted */
+#define PGC_PUBLICATION_NAMES_SHOWN 20
+
+static void
+pgcolumnar_reject_publishing_columnar(List *pubobjects)
+{
+	ListCell   *lc;
+
+	if (IsBinaryUpgrade)
+		return;
+
+	foreach(lc, pubobjects)
+	{
+		PublicationObjSpec *obj = lfirst_node(PublicationObjSpec, lc);
+		RangeVar   *rv;
+		Oid			relid;
+		List	   *kin;
+		ListCell   *lc2;
+
+		/* the parser has already resolved CONTINUATION entries to a type */
+		if (obj->pubobjtype != PUBLICATIONOBJ_TABLE || obj->pubtable == NULL ||
+			obj->pubtable->relation == NULL)
+			continue;
+		rv = obj->pubtable->relation;
+
+		/* a missing relation is core's to report */
+		relid = RangeVarGetRelid(rv, NoLock, true);
+		if (!OidIsValid(relid))
+			continue;
+
+		/*
+		 * Core publishes every partition of a partitioned table, ONLY or not,
+		 * and every inheritance child of a parent named without ONLY. Reading
+		 * pg_inherits takes no lock of its own; core locks them all next.
+		 */
+		if (get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE || rv->inh)
+			kin = find_all_inheritors(relid, NoLock, NULL);
+		else
+			kin = list_make1_oid(relid);
+
+		foreach(lc2, kin)
+		{
+			Oid			kid = lfirst_oid(lc2);
+
+			/*
+			 * Permanent ordinary tables only: core refuses a materialized view,
+			 * an unlogged and a temporary table itself, with its own message.
+			 */
+			if (get_rel_relkind(kid) != RELKIND_RELATION ||
+				get_rel_persistence(kid) != RELPERSISTENCE_PERMANENT ||
+				!PgColumnarIsColumnarRelation(kid))
+				continue;
+
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot add relation \"%s\" to publication",
+							get_rel_name(relid)),
+					 errdetail("Relation \"%s\" is a pgcolumnar table. Logical decoding "
+							   "emits no change for a pgcolumnar table, so a subscriber "
+							   "would receive its initial copy and no later change.",
+							   get_rel_name(kid)),
+					 errhint(PGC_PUBLICATION_HINT)));
+		}
+		list_free(kin);
+	}
+}
+
+/*
+ * The publication's members that matter here, as SQL: every pgcolumnar table it
+ * publishes (kind 'c', partitions of a published root included) and every table
+ * of the pgcolumnar catalog (kind 'k'). Catalog-qualified throughout, so a
+ * search_path cannot redirect it.
+ */
+static char *
+pgcolumnar_publication_members_sql(const char *pubname)
+{
+	return psprintf("SELECT c.oid, c.oid::pg_catalog.regclass::pg_catalog.text AS name, "
+					"       CASE WHEN c.relam = %u THEN 'c' ELSE 'k' END AS kind "
+					"FROM pg_catalog.pg_publication p "
+					"CROSS JOIN LATERAL pg_catalog.pg_get_publication_tables(p.pubname::pg_catalog.text) g "
+					"CROSS JOIN LATERAL (SELECT g.relid UNION "
+					"                    SELECT t.relid FROM pg_catalog.pg_partition_tree(g.relid) t "
+					"                    WHERE t.isleaf) x(relid) "
+					"JOIN pg_catalog.pg_class c ON c.oid = x.relid "
+					"WHERE p.pubname = %s AND c.relkind = 'r' AND "
+					"      (c.relam = %u OR c.relnamespace = "
+					"       (SELECT n.oid FROM pg_catalog.pg_namespace n WHERE n.nspname = 'pgcolumnar'))",
+					PgColumnarAmOid(), quote_literal_cstr(pubname), PgColumnarAmOid());
+}
+
+/* -> the members above as an oid[] literal, "{}" when there are none */
+static char *
+pgcolumnar_publication_members(const char *pubname)
+{
+	MemoryContext callerCxt = CurrentMemoryContext;
+	char	   *result = "{}";
+
+	if (IsBinaryUpgrade || !OidIsValid(PgColumnarAmOid()))
+		return result;
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "pgcolumnar: SPI_connect failed");
+	if (SPI_execute(psprintf("SELECT pg_catalog.array_agg(m.oid)::pg_catalog.text FROM (%s) m",
+							 pgcolumnar_publication_members_sql(pubname)),
+					false, 1) == SPI_OK_SELECT && SPI_processed == 1)
+	{
+		char	   *v = SPI_getvalue(SPI_tuptable->vals[0], SPI_tuptable->tupdesc, 1);
+
+		if (v != NULL)
+			result = MemoryContextStrdup(callerCxt, v);
+	}
+	SPI_finish();
+	return result;
+}
+
+/* warn about the pgcolumnar tables the statement brought into the publication */
+static void
+pgcolumnar_warn_publication_coverage(const char *pubname, const char *before)
+{
+	uint64		i;
+
+	if (IsBinaryUpgrade || !OidIsValid(PgColumnarAmOid()))
+		return;
+
+	if (SPI_connect() != SPI_OK_CONNECT)
+		elog(ERROR, "pgcolumnar: SPI_connect failed");
+	if (SPI_execute(psprintf("SELECT z.kind, pg_catalog.count(*), "
+							 "       pg_catalog.string_agg(z.name, ', ' ORDER BY z.name) "
+							 "         FILTER (WHERE z.rn <= %d) "
+							 "FROM (SELECT m.*, pg_catalog.row_number() OVER "
+							 "        (PARTITION BY m.kind ORDER BY m.name) AS rn "
+							 "      FROM (%s) m WHERE NOT (m.oid = ANY (%s::pg_catalog.oid[]))) z "
+							 "GROUP BY z.kind ORDER BY z.kind",
+							 PGC_PUBLICATION_NAMES_SHOWN,
+							 pgcolumnar_publication_members_sql(pubname),
+							 quote_literal_cstr(before)),
+					false, 0) != SPI_OK_SELECT)
+		elog(ERROR, "pgcolumnar: reading the members of publication \"%s\" failed", pubname);
+
+	for (i = 0; i < SPI_processed; i++)
+	{
+		HeapTuple	tup = SPI_tuptable->vals[i];
+		TupleDesc	desc = SPI_tuptable->tupdesc;
+		char	   *kind = SPI_getvalue(tup, desc, 1);
+		long		n = strtol(SPI_getvalue(tup, desc, 2), NULL, 10);
+		char	   *names = SPI_getvalue(tup, desc, 3);
+
+		if (strcmp(kind, "c") == 0)
+		{
+			char	   *more = n > PGC_PUBLICATION_NAMES_SHOWN
+				? psprintf(", and %ld more", n - PGC_PUBLICATION_NAMES_SHOWN) : "";
+
+			ereport(WARNING,
+					(errmsg("publication \"%s\" covers pgcolumnar tables, whose changes "
+							"logical decoding does not emit", pubname),
+					 errdetail("Covered: %s%s. A subscriber receives their initial copy "
+							   "and no later change.", names, more),
+					 errhint(PGC_PUBLICATION_HINT)));
+		}
+		else
+			ereport(WARNING,
+					(errmsg("publication \"%s\" covers the %ld tables of the pgcolumnar catalog",
+							pubname, n),
+					 errdetail("They hold pgcolumnar's internal metadata, so a subscriber "
+							   "receives internal records rather than rows of any table."),
+					 errhint("To leave them out, list the published tables explicitly or "
+							 "with FOR TABLES IN SCHEMA.")));
+	}
+	SPI_finish();
+}
+
 static void
 pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 						 bool readOnlyTree, ProcessUtilityContext context,
@@ -5345,6 +5556,8 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 {
 	Node	   *parsetree = pstmt->utilityStmt;
 	List	   *collationsBefore = NIL;
+	const char *pubName = NULL;
+	char	   *pubBefore = NULL;
 	PgColumnarOptionsWork *optWork;
 	bool		optSkip = false;
 
@@ -5389,6 +5602,29 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 		collationsBefore = pgcolumnar_collations_before(stmt);
 	}
 
+	/*
+	 * #2106: a named pgcolumnar table is refused before the statement runs, and
+	 * the membership is read now so the warning below names only what the
+	 * statement brought in. A DROP brings nothing in.
+	 */
+	if (parsetree != NULL && IsA(parsetree, CreatePublicationStmt))
+	{
+		CreatePublicationStmt *stmt = (CreatePublicationStmt *) parsetree;
+
+		pgcolumnar_reject_publishing_columnar(stmt->pubobjects);
+		pubName = stmt->pubname;
+		pubBefore = "{}";
+	}
+	else if (parsetree != NULL && IsA(parsetree, AlterPublicationStmt) &&
+			 ((AlterPublicationStmt *) parsetree)->action != AP_DropObjects)
+	{
+		AlterPublicationStmt *stmt = (AlterPublicationStmt *) parsetree;
+
+		pgcolumnar_reject_publishing_columnar(stmt->pubobjects);
+		pubName = stmt->pubname;
+		pubBefore = pgcolumnar_publication_members(pubName);
+	}
+
 	PG_TRY();
 	{
 		/* an ALTER TABLE whose every subcommand was a pgcolumnar option */
@@ -5409,6 +5645,10 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+
+	/* #2106: after the statement, so a publication that errored warns about nothing */
+	if (pubName != NULL)
+		pgcolumnar_warn_publication_coverage(pubName, pubBefore);
 
 	/* #1327: after the statement, so a change that errored leaves nothing */
 	pgcolumnar_forget_changed_collations(collationsBefore);

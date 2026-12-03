@@ -343,16 +343,21 @@ dlast = pa.array([{"a": 1, "p": {"q": {"b": 2}}}, {"a": 3, "p": None}, None, {"a
 pq.write_table(pa.table({"id": pa.array([0, 1, 2, 3], I), "s": dlast}), sys.argv[18])
 PY
 then
+	# These arms pin how the POSITIONAL binder reads a composite over any run of
+	# leaves (#2079): part of a struct, a struct two levels down, leaves from two
+	# structs. Binding by name, the default since #2109, binds a composite to one
+	# struct by name and cannot spell those shapes, so every read here passes
+	# match_by 'position'. parquet_bind_by_name.sh covers the by-name binder.
 	lvl_run "CREATE TYPE lvl_ab AS (a int, b text);"
 	# One line per file: each row as id:value, NULL spelled out.
 	REQ_ROWS="string_agg(id || ':' || coalesce(rl::text, 'NULL') || ':' || coalesce(rlr::text, 'NULL') || ':' || coalesce(s::text, 'NULL'), ' ' ORDER BY id)"
 	REQ_WANT='0:{}:{}:(,x) 1:{NULL}:{5}:(5,y) 2:{1,NULL}:{1,2}:(,)'
 	check "list in a nullable struct reads like pyarrow" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(sa::text, 'NULL') || ':' || coalesce(sl::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_STL') AS t(id int, sa int, sl bigint[]);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_STL', match_by => 'position') AS t(id int, sa int, sl bigint[]);")" \
 		'0:1:{1,2} 1:NULL:NULL 2:2:{} 3:3:{NULL} 4:NULL:NULL'
 	check "required lists and struct read like pyarrow" \
-		"$(lvl_q "SELECT $REQ_ROWS FROM pgcolumnar.read_parquet('$LVL_REQ') AS t(id int, rl int[], rlr int[], s lvl_ab);")" \
+		"$(lvl_q "SELECT $REQ_ROWS FROM pgcolumnar.read_parquet('$LVL_REQ', match_by => 'position') AS t(id int, rl int[], rlr int[], s lvl_ab);")" \
 		"$REQ_WANT"
 	lvl_run "CREATE TABLE lvl_heap (id int, rl int[], rlr int[], s lvl_ab);"
 	lvl_run "SELECT pgcolumnar.import_parquet('lvl_heap', '$LVL_REQ');"
@@ -360,7 +365,7 @@ then
 		"$(lvl_q "SELECT $REQ_ROWS FROM lvl_heap;")" "$REQ_WANT"
 	lvl_run "CREATE SERVER lvl_srv FOREIGN DATA WRAPPER pgcolumnar_parquet;"
 	lvl_run "CREATE FOREIGN TABLE lvl_f (id int, rl int[], rlr int[], s lvl_ab)
-		SERVER lvl_srv OPTIONS (path '$LVL_REQ');"
+		SERVER lvl_srv OPTIONS (path '$LVL_REQ', match_by 'position');"
 	check "required lists and struct read like pyarrow through the FDW" \
 		"$(lvl_q "SELECT $REQ_ROWS FROM lvl_f;")" "$REQ_WANT"
 	# The list inside a nullable struct, through the other two read paths.
@@ -371,7 +376,7 @@ then
 		"$(lvl_q "SELECT $STL_ROWS FROM lvl_stl_heap;")" \
 		'0:1:{1,2} 1:NULL:NULL 2:2:{} 3:3:{NULL} 4:NULL:NULL'
 	lvl_run "CREATE FOREIGN TABLE lvl_stl_f (id int, sa int, sl bigint[])
-		SERVER lvl_srv OPTIONS (path '$LVL_STL');"
+		SERVER lvl_srv OPTIONS (path '$LVL_STL', match_by 'position');"
 	check "list in a nullable struct reads like pyarrow through the FDW" \
 		"$(lvl_q "SELECT $STL_ROWS FROM lvl_stl_f;")" \
 		'0:1:{1,2} 1:NULL:NULL 2:2:{} 3:3:{NULL} 4:NULL:NULL'
@@ -380,108 +385,108 @@ then
 	lvl_run "CREATE TYPE lvl_ii AS (a int, b int);"
 	check "a NULL sub-struct keeps its sibling field" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(s::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_SUB') AS t(id int, s lvl_ii);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_SUB', match_by => 'position') AS t(id int, s lvl_ii);")" \
 		'0:(1,2) 1:(3,) 2:NULL 3:(,4)'
 	# A composite over two top-level columns stands for no struct in the file, so
 	# the reader cannot tell when it is NULL. It must refuse, not guess.
 	check "a composite over top-level columns is refused" \
-		"$(lvl_refusal "SELECT * FROM pgcolumnar.read_parquet('$LVL_FLAT') AS t(id int, c lvl_ii);")" \
+		"$(lvl_refusal "SELECT * FROM pgcolumnar.read_parquet('$LVL_FLAT', match_by => 'position') AS t(id int, c lvl_ii);")" \
 		"refused: not inside one struct"
 	# The deep leaf first. The composite stands for s, the group holding both
 	# leaves, not for inner, the first leaf's parent.
 	lvl_run "CREATE TYPE lvl_ba AS (b int, a int);"
 	check "a composite finds its struct when the deep leaf comes first" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(s::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_MIR') AS t(id int, s lvl_ba);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_MIR', match_by => 'position') AS t(id int, s lvl_ba);")" \
 		'0:(2,1) 1:(,3) 2:NULL 3:(4,)'
 	# One field. The composite stands for s, the field's parent, so a NULL a
 	# is (), not NULL. Over a top-level column it stands for no struct.
 	lvl_run "CREATE TYPE lvl_one AS (a int);"
 	check "a one-field composite is NULL only when its struct is" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(s::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_ONE') AS t(id int, s lvl_one, a1 int);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_ONE', match_by => 'position') AS t(id int, s lvl_one, a1 int);")" \
 		'0:() 1:NULL 2:(7)'
 	check "a one-field composite over a top-level column is refused" \
-		"$(lvl_refusal "SELECT * FROM pgcolumnar.read_parquet('$LVL_ONE') AS t(id int, s lvl_one, c lvl_one);")" \
+		"$(lvl_refusal "SELECT * FROM pgcolumnar.read_parquet('$LVL_ONE', match_by => 'position') AS t(id int, s lvl_one, c lvl_one);")" \
 		"refused: not inside one struct"
 	# A list is NULL when the list or any parent struct is NULL, not only at
 	# the list's own level.
 	check "a list two structs deep is NULL under a NULL outer struct" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(l::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_DEEP') AS t(id int, l int[]);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_DEEP', match_by => 'position') AS t(id int, l int[]);")" \
 		'0:NULL 1:NULL 2:NULL 3:{} 4:{1,NULL}'
 	# A composite over inner, one level down. It is NULL when inner or o is.
 	check "a composite over a nested struct is NULL only when that struct is" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(x::text, 'NULL') || ':' || coalesce(c::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_NEST') AS t(id int, x int, c lvl_ab);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_NEST', match_by => 'position') AS t(id int, x int, c lvl_ab);")" \
 		'0:NULL:NULL 1:1:NULL 2:2:(,) 3:3:(5,q)'
 	lvl_run "CREATE TYPE lvl_lt AS (a bigint, b text);"
 	check "a composite over a struct inside a struct reads like pyarrow" \
 		"$(lvl_q "SELECT string_agg(coalesce(c::text, 'NULL'), ' ' ORDER BY n)
-		      FROM pgcolumnar.read_parquet('$LVL_SOS') AS t(c lvl_lt, n int);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_SOS', match_by => 'position') AS t(c lvl_lt, n int);")" \
 		'(1,x) (2,y)'
 	# A composite over q, three structs down. It is NULL when q, p or o is,
 	# so every def below q's own def 3 is a NULL row, not only 0 and 2.
 	check "a composite three structs deep is NULL under every NULL parent" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(c::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_DEEP3') AS t(id int, c lvl_ii);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_DEEP3', match_by => 'position') AS t(id int, c lvl_ii);")" \
 		'0:NULL 1:NULL 2:NULL 3:(,) 4:(1,2)'
 	# Leaves from two top-level structs, or from a struct and a top-level
 	# column, sit in no one struct. Both must be refused, not only a composite
 	# whose first leaf is top-level.
 	check "a composite over two top-level structs is refused" \
-		"$(lvl_refusal "SELECT * FROM pgcolumnar.read_parquet('$LVL_TWO') AS t(id int, c lvl_ii, b int);")" \
+		"$(lvl_refusal "SELECT * FROM pgcolumnar.read_parquet('$LVL_TWO', match_by => 'position') AS t(id int, c lvl_ii, b int);")" \
 		"refused: not inside one struct"
 	check "a composite over a struct and a top-level column is refused" \
-		"$(lvl_refusal "SELECT * FROM pgcolumnar.read_parquet('$LVL_TWO') AS t(id int, a int, c lvl_ii);")" \
+		"$(lvl_refusal "SELECT * FROM pgcolumnar.read_parquet('$LVL_TWO', match_by => 'position') AS t(id int, a int, c lvl_ii);")" \
 		"refused: not inside one struct"
 	# inner is REQUIRED, but o is not. A NULL o makes inner NULL, as it makes x.
 	check "a REQUIRED struct is NULL under a NULL parent" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(x::text, 'NULL') || ':' || coalesce(c::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_REQIN') AS t(id int, x int, c lvl_ab);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_REQIN', match_by => 'position') AS t(id int, x int, c lvl_ab);")" \
 		'0:NULL:NULL 1:1:(,) 2:2:(5,q)'
 	# x binds s.a and the composite binds s.b alone. It still stands for s.
 	lvl_run "CREATE TYPE lvl_b AS (b int);"
 	check "a composite over part of a struct is NULL only when that struct is" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(x::text, 'NULL') || ':' || coalesce(c::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_PART') AS t(id int, x int, c lvl_b);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_PART', match_by => 'position') AS t(id int, x int, c lvl_b);")" \
 		'0:1:(2) 1:NULL:NULL 2:3:()'
 	# The composite binds s.a alone and y binds s.b after it. The next leaf is
 	# still inside s, but the composite's own leaves are, too: it stands for s.
 	check "a composite over the leading part of a struct is NULL only when that struct is" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(c::text, 'NULL') || ':' || coalesce(y::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_PRE') AS t(id int, c lvl_one, y int);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_PRE', match_by => 'position') AS t(id int, c lvl_one, y int);")" \
 		'0:(1):2 1:NULL:NULL 2:():3'
 	# In s struct<inner struct<b>, a>, a composite over inner.b alone stands for
 	# inner, its own leaves' struct, not for s, which also holds the next leaf a.
 	# A NULL inner is a NULL composite.
 	check "a composite over a deep leaf stands for its own struct, not the next leaf's" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(c::text, 'NULL') || ':' || coalesce(a::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_MIR') AS t(id int, c lvl_b, a int);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_MIR', match_by => 'position') AS t(id int, c lvl_b, a int);")" \
 		'0:(2):1 1:NULL:3 2:NULL:NULL 3:(4):NULL'
 	# The struct that holds both leaves is two levels above each of them, or
 	# there is none. Each check reads like pyarrow only if every walk up the
 	# tree runs to the end (#2146 fifth review).
 	check "a composite over two structs two levels down is refused" \
-		"$(lvl_refusal "SELECT * FROM pgcolumnar.read_parquet('$LVL_TDEEP') AS t(id int, c lvl_ii);")" \
+		"$(lvl_refusal "SELECT * FROM pgcolumnar.read_parquet('$LVL_TDEEP', match_by => 'position') AS t(id int, c lvl_ii);")" \
 		"refused: not inside one struct"
 	check "a composite finds a struct two levels above both its leaves" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(c::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_FAR') AS t(id int, c lvl_ii);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_FAR', match_by => 'position') AS t(id int, c lvl_ii);")" \
 		'0:(1,2) 1:(,5) 2:NULL 3:(,)'
 	check "a composite finds its struct when a leaf two levels down comes first" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(c::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_DFIRST') AS t(id int, c lvl_ba);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_DFIRST', match_by => 'position') AS t(id int, c lvl_ba);")" \
 		'0:(2,1) 1:(,3) 2:NULL 3:(,)'
 	check "a composite finds its struct when a leaf two levels down comes last" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(c::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_DLAST') AS t(id int, c lvl_ii);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_DLAST', match_by => 'position') AS t(id int, c lvl_ii);")" \
 		'0:(1,2) 1:(3,) 2:NULL 3:(,)'
 	# The first leaf is top-level (id) and the last is inside s, so the walk
 	# from the first leaf starts at the root. It must stop there and refuse,
 	# not step past the root (#2218).
 	check "a composite over a top-level column and then a struct is refused" \
-		"$(lvl_refusal "SELECT * FROM pgcolumnar.read_parquet('$LVL_ONE') AS t(c lvl_ii, a1 int);")" \
+		"$(lvl_refusal "SELECT * FROM pgcolumnar.read_parquet('$LVL_ONE', match_by => 'position') AS t(c lvl_ii, a1 int);")" \
 		"refused: not inside one struct"
 	# A dropped attribute binds no leaf, so the struct NULL test never sees it.
 	# Every live field must still mark the composite NULL, not only field 0 or
@@ -491,13 +496,13 @@ then
 	lvl_run "ALTER TYPE lvl_dropfirst DROP ATTRIBUTE z;"
 	check "a composite whose first attribute was dropped is NULL when its struct is" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(c::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_PART') AS t(id int, c lvl_dropfirst);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_PART', match_by => 'position') AS t(id int, c lvl_dropfirst);")" \
 		'0:(1,2) 1:NULL 2:(3,)'
 	lvl_run "CREATE TYPE lvl_droplast AS (a int, b int, z int);"
 	lvl_run "ALTER TYPE lvl_droplast DROP ATTRIBUTE z;"
 	check "a composite whose last attribute was dropped is NULL when its struct is" \
 		"$(lvl_q "SELECT string_agg(id || ':' || coalesce(c::text, 'NULL'), ' ' ORDER BY id)
-		      FROM pgcolumnar.read_parquet('$LVL_PART') AS t(id int, c lvl_droplast);")" \
+		      FROM pgcolumnar.read_parquet('$LVL_PART', match_by => 'position') AS t(id int, c lvl_droplast);")" \
 		'0:(1,2) 1:NULL 2:(3,)'
 else
 	rc=$?
