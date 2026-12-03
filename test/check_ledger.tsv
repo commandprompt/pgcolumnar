@@ -10938,6 +10938,7 @@ rollup	rollup	the zone rollups hold a row per key of the recompute	15;16;17;18;1
 rollup	rollup	two refreshes started together fold the new rows once between them	15;16;17;18;19	2026-10-14	refresh_rollup folding every group, ignoring the recorded snapshot;refresh_rollup folding only the first new group;refresh_rollup returns one more than it folded;refresh_rollup without the self-conflicting lock;row_tid mapping 290 rows a block instead of the AM's
 rollup_partitioned	rollup_partitioned	a DETACH CONCURRENTLY out of a sub-partitioned partition during a paused refresh waits for it, and neither deadlocks	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	a DROP of a tracked partition during a paused refresh waits for it, and neither deadlocks	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	a VACUUM of a leaf during a paused refresh runs at once (no lock_timeout, 55P03)	15;16;17;18;19	2026-12-03	the tree lock without ONLY, so every leaf is locked too
 rollup_partitioned	rollup_partitioned	a heap source is refused up front: 0A000, a hint, and not from the catalog insert	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	a partitioned partition attached under a parent while the refresh waits for that parent is locked too	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: one locking pass, no relisting;B2: the refresh locks only the root
 rollup_partitioned	rollup_partitioned	a partitioned source with a heap leaf is refused up front: 0A000, a hint, and not from the catalog insert	15;16;17;18;19	2026-12-02	-
@@ -10953,6 +10954,7 @@ rollup_partitioned	rollup_partitioned	a refresh waits for an ATTACH under m_d5 t
 rollup_partitioned	rollup_partitioned	a refused source leaves no rollup behind: no catalog row, no view, no partials table	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	a role that may only SELECT a partitioned source is refused by create_rollup up front (42501, with a hint)	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;point 1: create_rollup tries no lock
 rollup_partitioned	rollup_partitioned	a second refresh with nothing new folds nothing	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	a session holding m, then asking for m_d5 while a refresh waits for m, gets it, and neither deadlocks (40P01)	15;16;17;18;19	2026-12-03	the tree locked children before parents (ORDER BY t.level DESC)
 rollup_partitioned	rollup_partitioned	after a partition is detached, a refresh recomputes nothing	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	after a partition is dropped, a refresh recomputes nothing	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	after a tracked partition is tiered to Parquet, a refresh recomputes nothing	15;16;17;18;19	2026-12-02	R1: a removed partition's groups not retired
@@ -10976,6 +10978,7 @@ rollup_partitioned	rollup_partitioned	and the next refresh keeps the dropped par
 rollup_partitioned	rollup_partitioned	and the other way round: a paused refresh over m_d5 and a refresh over m beside it	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: the refresh locks only the root
 rollup_partitioned	rollup_partitioned	and the partitioned rollup equals a full recompute over the parent	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	and the partitioned rollup still equals a full recompute	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	and the paused refresh beside it succeeds	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	and the refusal names the heap leaf	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	and the refused partitioned rollup leaves nothing behind	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;point 1: create_rollup tries no lock
 rollup_partitioned	rollup_partitioned	and the rollup with the new partition equals a full recompute	15;16;17;18;19	2026-12-02	-
@@ -10989,6 +10992,7 @@ rollup_partitioned	rollup_partitioned	premise: a role that may only SELECT a col
 rollup_partitioned	rollup_partitioned	premise: a second rollup, over the sub-tree m_d5, folds its leaf's rows	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: both sub-partitions and the default partition hold rows	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: every leaf holds rows in more than one row group	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	premise: m_d2 is a leaf of m	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: m_d5 is a partitioned member of the source, not a leaf	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: the 500-partition source has 500 columnar leaves	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: the Parquet partition attached directly holds rows	15;16;17;18;19	never	-
@@ -10999,6 +11003,7 @@ rollup_partitioned	rollup_partitioned	premise: tier_partition moves a tracked pa
 rollup_partitioned	rollup_partitioned	re-attaching a partition whose buckets are history is refused, with the rebase hint	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	the first refresh of the 500-partition rollup folds a row from every leaf	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	the first refresh of the partitioned rollup folds every row of every leaf	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	the paused refresh holds the partitioned members of m and no leaf	15;16;17;18;19	2026-12-03	the tree lock without ONLY, so every leaf is locked too
 rollup_partitioned	rollup_partitioned	the source's owner, not a superuser, can list its leaves	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	with new rows in 2 of 500 partitions, a refresh reads 2 leaves, not 500	15;16;17;18;19	2026-12-02	-
 row_group_merge	row_group_merge	a DELETE that starts after the merge chose its runs is neither lost nor applied twice	15;16;17;18;19	2026-12-02	MM8 columnar_vacuum.c merge_run does not retire the merged groups;X13 columnar_vacuum.c merge_small_groups takes no lock_rewrite_groups

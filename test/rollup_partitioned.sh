@@ -291,6 +291,68 @@ mload 17306 17310
 check "and the other way round: a paused refresh over m_d5 and a refresh over m beside it" \
 	"$(paused_refresh_beside m5_hourly "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "ok|ok|waited"
 check_num "and no backend was terminated by a signal during the overlapping refreshes" "$(( $(crashes) - c0 ))" "0"
+# ---- what the tree lock leaves open, and the order it takes (review of #2339, B4) ----
+# ONLY: the refresh locks the partitioned members, never the leaves, so VACUUM
+# of a leaf runs beside a long refresh. A session holding the paused refresh's
+# locks is read from pg_locks by its application_name, then the leaf is vacuumed
+# under a short lock_timeout: it must not wait at all.
+check "premise: m_d2 is a leaf of m" \
+	"$(q "SELECT isleaf FROM pg_partition_tree('m') WHERE relid = 'm_d2'::regclass;")" "t"
+mload 17311 17315
+( env PGAPPNAME=rp_paused PGOPTIONS="-c pgcolumnar.rollup_pause=on" PATH="$PGC_BINDIR:$PATH" \
+	psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At -v ON_ERROR_STOP=1 \
+	-c "SELECT pgcolumnar.refresh_rollup('m_hourly');" > "$PGC_WORKDIR/rp_vac.out" 2>&1 ) &
+bg=$!
+sleep 0.7
+held="$(q "SELECT coalesce(string_agg(l.relation::regclass::text, ',' ORDER BY l.relation::regclass::text), '')
+           FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
+           WHERE a.application_name = 'rp_paused' AND l.locktype = 'relation' AND l.granted
+             AND l.mode = 'ShareUpdateExclusiveLock'
+             AND l.relation IN (SELECT relid FROM pg_partition_tree('m'));")"
+vac="$(env PGOPTIONS="-c lock_timeout=300" PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+	-d "$PGC_DB" -X -At -v VERBOSITY=sqlstate -c "VACUUM m_d2;" 2>&1 | sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' | head -1)"
+wait "$bg"
+check "the paused refresh holds the partitioned members of m and no leaf" "$held" "m,m_d5"
+check "a VACUUM of a leaf during a paused refresh runs at once (no lock_timeout, 55P03)" "${vac:-ok}" "ok"
+check "and the paused refresh beside it succeeds" "$(grep -c ERROR "$PGC_WORKDIR/rp_vac.out")" "0"
+
+# Root first, each parent before its children, as core's DDL takes them. A
+# session holds m, the refresh waits for m, then the session asks for m_d5. With
+# the refresh still waiting on m, it holds nothing below m, so the session gets
+# m_d5 and neither side deadlocks (40P01). The session asks only once the
+# refresh is seen waiting on m, so the order is fixed, not timed.
+tree_order() {	# -> "session:<granted|SQLSTATE>|refresh:<ok|SQLSTATE>"
+	local sess="$PGC_WORKDIR/rp_order_sess.out" ref="$PGC_WORKDIR/rp_order_ref.out" sp rp
+	( env PGOPTIONS="-c deadlock_timeout=200ms" PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" \
+		-U postgres -d "$PGC_DB" -X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate > "$sess" 2>&1 <<'SQL'
+BEGIN;
+LOCK TABLE ONLY m IN SHARE UPDATE EXCLUSIVE MODE;
+DO $$BEGIN
+  FOR i IN 1..200 LOOP
+    PERFORM 1 FROM pg_locks WHERE locktype = 'relation' AND relation = 'm'::regclass
+       AND NOT granted AND pid <> pg_backend_pid();
+    EXIT WHEN FOUND;
+    PERFORM pg_sleep(0.05);
+  END LOOP;
+END$$;
+LOCK TABLE ONLY m_d5 IN SHARE UPDATE EXCLUSIVE MODE;
+SELECT 'granted';
+SELECT pg_sleep(0.5);
+COMMIT;
+SQL
+	) &
+	sp=$!
+	sleep 0.3
+	env PGOPTIONS="-c deadlock_timeout=200ms" PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" \
+		-U postgres -d "$PGC_DB" -X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate \
+		-c "SELECT pgcolumnar.refresh_rollup('m_hourly');" > "$ref" 2>&1
+	wait "$sp"
+	printf 'session:%s|refresh:%s\n' \
+		"$(grep -q '^granted$' "$sess" && echo granted || sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' "$sess" | head -1)" \
+		"$(grep -q ERROR "$ref" && sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' "$ref" | head -1 || echo ok)"
+}
+check "a session holding m, then asking for m_d5 while a refresh waits for m, gets it, and neither deadlocks (40P01)" \
+	"$(tree_order)" "session:granted|refresh:ok"
 # ---- a source of 500 partitions (#2112 point 2) ---------------------------
 # One UNION ALL arm per leaf with new row groups, not per leaf: the refresh's
 # DEBUG line counts them, deterministically, where a timing would not be.

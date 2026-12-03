@@ -190,6 +190,79 @@ def _paused_refresh_beside(dsn, rollup, ddl):
     return f"{out.get('refresh', '?')}|{got_ddl}|{waited}"
 
 
+def _vacuum_beside_paused(dsn):
+    """-> (members the paused refresh holds, VACUUM m_d2 result, refresh result).
+
+    The shell's arm: a paused refresh named rp_paused, read from pg_locks by
+    another session 0.7 s in, then VACUUM of a leaf under lock_timeout = 300 ms, well inside the 2 s pause.
+    """
+    out = {}
+
+    def paused():
+        try:
+            with psycopg.connect(dsn, autocommit=True, application_name="rp_paused") as conn:
+                conn.execute("SET pgcolumnar.rollup_pause = on")
+                conn.execute("SELECT pgcolumnar.refresh_rollup('m_hourly')")
+            out["refresh"] = "0"
+        except psycopg.Error as exc:
+            out["refresh"] = exc.sqlstate or "?"
+
+    th = threading.Thread(target=paused)
+    th.start()
+    time.sleep(0.7)
+    held = _text(dsn, "SELECT coalesce(string_agg(l.relation::regclass::text, ',' ORDER BY l.relation::regclass::text), '')"
+                      " FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid"
+                      " WHERE a.application_name = 'rp_paused' AND l.locktype = 'relation' AND l.granted"
+                      " AND l.mode = 'ShareUpdateExclusiveLock'"
+                      " AND l.relation IN (SELECT relid FROM pg_partition_tree('m'))")
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("SET lock_timeout = 300")
+            conn.execute("VACUUM m_d2")
+        vac = "ok"
+    except psycopg.Error as exc:
+        vac = exc.sqlstate or "?"
+    th.join(120)
+    return held, vac, out.get("refresh", "still running after 120 s")
+
+
+def _tree_order(dsn):
+    """-> session:<granted|SQLSTATE>|refresh:<ok|SQLSTATE>. The shell's tree_order.
+
+    A session holds m; a refresh starts and waits for m; once the session sees it
+    waiting, it asks for m_d5. deadlock_timeout is 200 ms on both sides.
+    """
+    out = {}
+
+    def session():
+        try:
+            with psycopg.connect(dsn, options="-c deadlock_timeout=200ms") as conn:	# one transaction
+                conn.execute("LOCK TABLE ONLY m IN SHARE UPDATE EXCLUSIVE MODE")
+                for _ in range(200):
+                    if conn.execute("SELECT 1 FROM pg_locks WHERE locktype = 'relation' AND relation = 'm'::regclass"
+                                    " AND NOT granted AND pid <> pg_backend_pid()").fetchone():
+                        break
+                    time.sleep(0.05)
+                conn.execute("LOCK TABLE ONLY m_d5 IN SHARE UPDATE EXCLUSIVE MODE")
+                out["session"] = "granted"
+                time.sleep(0.5)
+                conn.commit()
+        except psycopg.Error as exc:
+            out["session"] = exc.sqlstate or "?"
+
+    th = threading.Thread(target=session)
+    th.start()
+    time.sleep(0.3)
+    try:
+        with psycopg.connect(dsn, autocommit=True, options="-c deadlock_timeout=200ms") as conn:
+            conn.execute("SELECT pgcolumnar.refresh_rollup('m_hourly')")
+        ref = "ok"
+    except psycopg.Error as exc:
+        ref = exc.sqlstate or "?"
+    th.join(120)
+    return f"session:{out.get('session', 'still running after 120 s')}|refresh:{ref}"
+
+
 def _crashes(cluster):
     """Backends terminated by a signal so far, from the server log."""
     return (cluster.datadir / "server.log").read_text(errors="replace").count("terminated by signal")
@@ -446,6 +519,15 @@ def rp(pgc_cluster, server_dir):
         r["overlap m5 first"] = (_paused_refresh_beside(dsn, "m5_hourly", "SELECT pgcolumnar.refresh_rollup('m_hourly')"),
                                  "ok|ok|waited")
         r["overlap crashes"] = (_crashes(pgc_cluster) - c0, 0)
+
+        # ---- what the tree lock leaves open, and the order it takes (B4) -------
+        r["m_d2 leaf"] = (_text(dsn, "SELECT CASE WHEN isleaf THEN 't' ELSE 'f' END FROM pg_partition_tree('m') WHERE relid = 'm_d2'::regclass"), "t")
+        _mload(dsn, 17311, 17315)
+        held, vac, ref = _vacuum_beside_paused(dsn)
+        r["paused holds"] = (held, "m,m_d5")
+        r["leaf vacuum"] = (vac, "ok")
+        r["paused beside vacuum"] = (ref, "0")
+        r["tree order"] = (_tree_order(dsn), "session:granted|refresh:ok")
 
         # ---- a source of 500 partitions (#2112 point 2) ----------------------
         _run(dsn, "CREATE TABLE big (ts timestamptz NOT NULL, v bigint) PARTITION BY RANGE (ts);"
@@ -767,6 +849,29 @@ def test_overlapping_refreshes_m5_first(rp, expect):
 def test_no_backend_crashed_in_the_overlapping_refreshes(rp, expect):
     expect.num(*rp["overlap crashes"],
                "and no backend was terminated by a signal during the overlapping refreshes")
+
+
+# ---- what the tree lock leaves open, and the order it takes (review of #2339, B4)
+def test_m_d2_is_a_leaf(rp, expect):
+    expect.text(*rp["m_d2 leaf"], "premise: m_d2 is a leaf of m")
+
+
+def test_the_paused_refresh_holds_the_partitioned_members(rp, expect):
+    expect.text(*rp["paused holds"], "the paused refresh holds the partitioned members of m and no leaf")
+
+
+def test_a_leaf_vacuum_runs_beside_a_paused_refresh(rp, expect):
+    expect.text(*rp["leaf vacuum"], "a VACUUM of a leaf during a paused refresh runs at once (no lock_timeout, 55P03)")
+
+
+def test_the_paused_refresh_beside_the_vacuum_succeeds(rp, expect):
+    expect.text(*rp["paused beside vacuum"], "and the paused refresh beside it succeeds")
+
+
+def test_root_first_order_does_not_deadlock(rp, expect):
+    expect.text(*rp["tree order"],
+                "a session holding m, then asking for m_d5 while a refresh waits for m, gets it, "
+                "and neither deadlocks (40P01)")
 
 
 # ---- a source of 500 partitions ------------------------------------------

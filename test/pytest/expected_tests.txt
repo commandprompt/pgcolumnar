@@ -3143,4 +3143,6 @@ guard_tests 931
 # CONCURRENTLY one level down during a paused refresh; a member attached while the refresh waits, locked too;
 # overlapping refreshes in both orders; rebase then re-attach still refused; create_rollup's 42501. Counted by
 # pytest --collect-only over every file outside NO_CLUSTER: 8210 tests collected.
-cluster_tests 8210
+# cluster_tests 8210 -> 8215 for review round B4 on #2339: test_rollup_partitioned.py collects 70 (was 65), the leaf
+# VACUUM beside a paused refresh and the root-first lock order, with their premises.
+cluster_tests 8215
