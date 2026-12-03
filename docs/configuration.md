@@ -36,7 +36,7 @@ pgColumnar has two kinds of settings:
 | `pgcolumnar.fsst_min_gain_percent` | integer | `5` | Minimum size reduction, in percent, for FSST string encoding to be kept for a column chunk. Range 0 to 99. See below. |
 | `pgcolumnar.enable_post_codec_encoding_choice` | boolean | `on` | Keep a lightweight encoding only when the encoded column chunk is smaller than the raw one AFTER the block codec has run. The encoders choose on uncompressed bytes, but what is stored is compressed, and bit-packing can whiten a stream the codec was exploiting; measured on ClickBench `hits`, 16 of 77 fixed-width columns were stored larger encoded than raw. Turning this off restores the pre-1132 behaviour of trusting the pre-codec choice. See [Compression and the encoding cascade](administration.md#compression-and-the-encoding-cascade). |
 | `pgcolumnar.fsst_verdict_reuse` | integer | `16` | How many later row groups may reuse a column's FSST keep-or-drop verdict before it is decided again. Range 0 to INT_MAX. |
-| `pgcolumnar.parallel_flush` | boolean | `off` | Opt-in. When on, a stripe flush of two or more columns fans the per-column encode and compress work out to background workers. The stored bytes match the serial path. It helps one large flush of many numeric columns by up to 14 percent. A wide text-heavy flush regresses, because it copies the buffered bytes through shared memory. Frequent small flushes regress too, so it is off by default. Enable it for a wide numeric bulk load in the session that runs it. |
+| `pgcolumnar.parallel_flush` | boolean | `off` | Opt-in. When on, a stripe flush of two or more columns fans the per-column encode and compress work out to background workers. The stored bytes match the serial path. It helps one large flush of many numeric columns by up to 14 percent. A wide text-heavy flush regresses, because it copies the buffered bytes through shared memory. Frequent small flushes regress too, so it is off by default. Enable it for a wide numeric bulk load in the session that runs it. A flush stays serial when a column's type or collation was created in the same transaction, or is or contains a composite whose table the transaction holds in ACCESS EXCLUSIVE mode, because a worker could not read that type or collation without waiting on the transaction or at all (#2182). The backend waits for its workers on advisory locks of class 110, so a lock cycle through a worker ends in `deadlock_detected` (40P01) after `deadlock_timeout`, not at `statement_timeout` (#2256). A worker picked as the victim is reported as a WARNING with its SQLSTATE, and the backend encodes its columns itself. Each worker waits for a lock no longer than the session's `lock_timeout`; one that gives up is reported as a WARNING with SQLSTATE `55P03`, and the backend encodes its columns itself too (#2271); see [limitations](limitations.md#concurrency). |
 
 To build the FSST codes for each vector is one of the larger costs of a load of
 text data. A value of `0` keeps FSST if it makes any reduction after the block
@@ -70,7 +70,7 @@ disk. It never changes the values that a table returns.
 | `pgcolumnar.enable_read_stream` | boolean | `on` | Prefetch block reads with the read stream API. Effective on PostgreSQL 17 and later. |
 | `pgcolumnar.enable_ungrouped_vector_agg` | boolean | `off` | Answer an ungrouped aggregate (`count`, `sum`, `avg`, `min`, `max` with no `GROUP BY`) with a batch fold over decoded vectors instead of row-at-a-time. A unique-key inner Hash Join can keep that fold. Off by default. |
 | `pgcolumnar.enable_parallel_vector_agg` | boolean | `off` | Let the ungrouped batch fold run as a parallel partial aggregate under `Gather`, each worker folding its own row groups. Requires `pgcolumnar.enable_ungrouped_vector_agg`. Off by default. |
-| `pgcolumnar.enable_column_projection` | boolean | `on` | Read only the columns a query references rather than every column of the row group. |
+| `pgcolumnar.enable_column_projection` | boolean | `on` | Read only the columns a query references rather than every column of the row group. An index fetch then decodes only the columns its index scan reads, rather than every column up to the last one it reads (#2057). |
 | `pgcolumnar.enable_index_fetch_penalty` | boolean | `on` | Charge a columnar index scan for the row-group decode its per-row heap fetches force, so the planner does not treat a columnar fetch as if it were a heap page read. Set to `off` to restore the pre-1.0-alpha planner behaviour. |
 | `pgcolumnar.enable_late_materialization` | boolean | `on` | Evaluate the scan qualifier before building the columns it does not read, so decode cost scales with rows emitted rather than rows scanned. |
 | `pgcolumnar.qual_skipvec_min_payload_cols` | integer | `20` | Minimum projected non-qual columns before per-vector qual gating skips a no-match 1024-row vector's payload decode. Range 0 to 100000. |
@@ -95,7 +95,7 @@ disk. It never changes the values that a table returns.
 | `pgcolumnar.autovacuum_naptime` | integer | `60` | Seconds between daemon sweeps. Each sweep starts one worker per database. Range 1 to 86400. Reloadable. |
 | `pgcolumnar.autovacuum_compact_threshold` | float | `0.2` | Deleted fraction at which the daemon rewrites a table with `compact_rewrite`. Range 0.0 to 1.0. Reloadable. |
 | `pgcolumnar.autovacuum_recluster_threshold` | float | `0.05` | Appended fraction at which the daemon reclusters a table that has a recorded clustering key. Range 0.0 to 1.0. Reloadable. |
-| `pgcolumnar.rewrite_lock_timeout` | integer (ms) | `10000` | How long `pgcolumnar.recluster` and `pgcolumnar.compact_rewrite` try to take their locks before they stop. Before it writes, a rewrite needs the storage-row lock and the lock of every row group it rewrites, all at once. It waits for each busy lock alone, holding none, and tries again, so it never closes a deadlock with a writer. A steady stream of writers can still keep one lock busy at every try. When this time runs out, the verb stops with SQLSTATE `55P03` (`lock_not_available`) and changes nothing; run it again later. The maintenance daemon logs a skip and tries at its next sweep. Each single wait also ends at this limit. `0` waits without limit. Range 0 to INT_MAX. Per session. |
+| `pgcolumnar.rewrite_lock_timeout` | integer (ms) | `10000` | How long `pgcolumnar.recluster` and `pgcolumnar.compact_rewrite` try to take their locks before they stop. Before it writes, a rewrite needs the storage-row lock and the lock of every row group it rewrites, all at once. It waits for each busy lock alone, holding none, and tries again, so it never closes a deadlock with a writer. From then until its transaction commits, a DELETE, UPDATE or MERGE planned in a READ COMMITTED transaction that has not yet written waits up to `deadlock_timeout`, so the writers already running finish, and a writer that waited reads the rewritten row groups. Writers at REPEATABLE READ or SERIALIZABLE do not wait, so steady deletes at those levels can still keep a rewrite from its locks. Writer transactions longer than that can still keep one lock busy at every try. A writer that read a row group before the rewrite retired it can fail with SQLSTATE `40001`; see [limitations](limitations.md). When this time runs out, the verb stops with SQLSTATE `55P03` (`lock_not_available`) and changes nothing; run it again later. The maintenance daemon logs a skip and tries at its next sweep. Each single wait also ends at this limit. `0` waits without limit. Range 0 to INT_MAX. Per session. |
 
 ### Object storage
 
@@ -120,7 +120,7 @@ credential model.
 | `pgcolumnar.enable_unique_insert_lock` | boolean | `on` | Serialize concurrent inserts of the same unique-index key with a transaction-scoped advisory lock, so overlapping same-key inserts conflict correctly. |
 | `pgcolumnar.unique_lock_buckets` | integer | `128` | Advisory-lock buckets per unique index. Bounds how many advisory locks a transaction holds per unique index. Equal keys always share a bucket; unrelated keys may share one, which only over-serializes. Range 1 to 1048576. Settable only at server start: the bucket is part of the lock tag, so backends that disagree on this value would not serialize against each other. |
 | `pgcolumnar.enable_row_update_lock` | boolean | `on` | Serialize a concurrent `UPDATE` or `DELETE` of the same row on the row identity, so the losing writer gets a retryable `serialization_failure` instead of duplicating the row and losing an update. Off restores the prior behavior. |
-| `pgcolumnar.row_lock_buckets` | integer | `1024` | Advisory-lock buckets per storage for same-row `UPDATE`/`DELETE` serialization. Bounds the row locks a transaction holds, so a bulk update cannot exhaust the lock table. Unrelated rows may share a bucket, which only over-serializes. Range 1 to 1048576. Settable only at server start: the bucket is part of the lock tag. |
+| `pgcolumnar.row_lock_buckets` | integer | `1024` | Advisory-lock buckets per storage for same-row `UPDATE`/`DELETE` serialization. Bounds the row locks a transaction holds, so a bulk update cannot exhaust the lock table. Unrelated rows may share a bucket; that makes an `UPDATE` on a table with a unique index wait when it need not, and a flush skips a bucket another transaction holds (#2184). Range 1 to 1048576. Settable only at server start: the bucket is part of the lock tag. |
 
 ### Internal settings
 
@@ -133,6 +133,10 @@ answer.
 | `pgcolumnar.bulk_parallel_writer` | boolean | `off` | Internal. Set by `pgcolumnar.parallel_copy` loader workers so they skip the storage-row creation lock when the row already exists committed, which is what lets several atomic writers load one table at once. Marked `GUC_NOT_IN_SAMPLE`; leave it alone. Setting it by hand is safe but pointless: the skip only fires when the storage row is already committed, which is exactly when the lock guards nothing. |
 | `pgcolumnar.maintenance_hold_ms` | integer | `0` | Internal, for tests. A maintenance verb holds `ShareUpdateExclusiveLock` this many milliseconds, interruptibly, so a test can observe the daemon yield to a stronger lock. `recluster` also waits, after it has listed the groups it will rewrite and before it locks them, so a test can write while it runs. `0` disables it. Range 0 to 600000. Leave it at `0`. |
 | `pgcolumnar.vm_set_hold_ms` | integer | `0` | Internal, for tests. Lazy `VACUUM` waits this many milliseconds, interruptibly, after it finds the all-visible blocks and before it marks them, so a test can commit a delete in that gap. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
+| `pgcolumnar.flush_hold_ms` | integer | `0` | Internal, for tests. A row-group flush waits this many milliseconds, interruptibly, after it writes the group's column chunk rows and before it writes the group's `row_group` row, so a test can run a reader in that gap. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
+| `pgcolumnar.row_bytes_limit_test` | integer | `0` | Internal, for tests. Above `0`, a row whose values take more than this many bytes uncompressed is refused, in place of the built-in limit of 1056964608 bytes, and a value in a column whose zone map keeps a minimum and a maximum may take half as many (see [Write size limits](limitations.md#write-size-limits)). It lets a test reach both sides of the limit without a row of 1 GB. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` uses the built-in limit. Range 0 to 1056964608, so it can lower the limit but never raise it. Leave it at `0`. |
+| `pgcolumnar.vm_set_release_hold_ms` | integer | `0` | Internal, for tests. Lazy `VACUUM` locks each row group whose blocks it marks all-visible, and waits this many milliseconds, interruptibly, before it gives each one back, so a test can read the visibility map, or try a delete, while `VACUUM` holds the group. The wait reports wait event `Timeout`/`PgSleep`, where `pgcolumnar.vm_set_hold_ms` reports `Extension`. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
+| `pgcolumnar.delete_flush_hold_ms` | integer | `0` | Internal, for tests. A flush of delete marks waits this many milliseconds, interruptibly, after it takes its row groups' locks and before it writes their `delete_vector` rows, so a test can run a lazy `VACUUM` while a writer holds a group's lock and its delete is not in the catalog yet. The wait reports wait event `Extension`. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
 | `pgcolumnar.parallel_copy_open_hold_ms` | integer | `0` | Internal, for tests. Every `pgcolumnar.parallel_copy` loader but the first waits this many milliseconds, interruptibly, before it opens the target, so a test can queue a lock request between the first loader's lock and the others'. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
 | `pgcolumnar.sink_fail_after` | integer | `-1` | Internal, for tests. A fault-injection point that fails an export write after this many bytes, by the path a full disk takes. `-1` disables it. Range -1 to INT_MAX. Leave it at `-1`. |
 | `pgcolumnar.rollup_pause` | boolean | `off` | Internal, for tests. A developer pause: `pgcolumnar.refresh_rollup` sleeps two seconds inside its statement, after it takes its snapshot. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. Leave it `off`. |
@@ -145,14 +149,66 @@ apply to the data that the writer writes after the change. The data that is
 already on disk does not change. It changes only when a command rewrites the
 table, for example `pgcolumnar.vacuum`.
 
-The relation must already use the `pgcolumnar` access method, and must be either
-an ordinary table or a materialized view. Both hold rows of their own, so the
-writer reads their options. Setting options on anything else raises
-`relation "..." is not a columnar table`.
+You can also give the same options as storage parameters, when you create the
+table or later (#2115):
 
-A partitioned table is rejected. It holds no rows of its own, so options set on
-it would never be read. Set them on each partition, which is where the writer
-writes. To use options on a table that is not columnar yet, convert it first:
+```sql
+CREATE TABLE events (ts timestamptz, customer_id int, payload text)
+    USING pgcolumnar
+    WITH (compression = 'zstd', compression_level = 6, stripe_row_limit = 300000,
+          sort_by = 'customer_id, ts', ttl_column = 'ts', ttl_interval = '90 days');
+
+ALTER TABLE events SET (compression = 'lz4');
+ALTER TABLE events RESET (compression, ttl_column, ttl_interval);
+```
+
+Each value goes through `set_options`, so it is checked the same way and
+refused with the same SQLSTATE. A value outside a limit's range, or an unknown
+codec or effort, raises `22023`. `sort_by`, `sketch_columns` and `ttl_column`
+take column names in a string, separated by commas. The names follow SQL
+identifier rules: a name in double quotes keeps its case, and any other name is
+folded to lower case. `RESET` sets an option back to `NULL`, as `reset_options`
+does. It also clears `ttl_column` and `ttl_interval`, which `reset_options`
+cannot. `ALTER TABLE ... SET` needs the same ownership as any `ALTER TABLE`.
+
+The options are stored in `pgcolumnar.options` only, never in
+`pg_class.reloptions`. `pg_dump` carries that catalog, so a restored table keeps
+its options. A dump has no `WITH (...)` clause for them, because the restore
+would then write each row twice. Other storage parameters, such as `fillfactor`,
+can share the same `WITH` or `SET` list and go to `pg_class.reloptions` as
+usual. On a relation that does not use `pgcolumnar`, core refuses the names as
+before, as it refuses any unknown storage parameter there.
+
+`CREATE TABLE ... AS` and `CREATE MATERIALIZED VIEW` do not take these options
+in `WITH`. They write their rows in the statement that creates the relation.
+Create the table first, or set the options afterwards and rewrite.
+
+The relation must already use the `pgcolumnar` access method, and must be an
+ordinary table, a materialized view or a partitioned table. Setting options on
+anything else raises `relation "..." is not a columnar table`.
+
+A partitioned table that uses `pgcolumnar` holds no rows of its own. Its options
+are **defaults for its new partitions**. This needs PostgreSQL 17 or later,
+because only then can a partitioned table carry an access method. When a
+`pgcolumnar` partition is created with `CREATE TABLE ... PARTITION OF`, or
+attached with `ALTER TABLE ... ATTACH PARTITION`, it gets each option it has
+not set itself from the parent. `pgcolumnar.partition_create_ahead` attaches
+the partitions it creates, so they get the defaults too. A sub-partitioned
+partition gets them and passes them on. A later change to the parent does not
+reach the partitions that already exist, and a heap partition gets nothing:
+
+```sql
+CREATE TABLE metrics (ts timestamptz NOT NULL, device int, value float8)
+    PARTITION BY RANGE (ts) USING pgcolumnar
+    WITH (compression = 'zstd', ttl_column = 'ts', ttl_interval = '7 days');
+
+SELECT pgcolumnar.partition_create_ahead('metrics', '1 day', 3);
+-- each new partition: compression zstd, a seven-day retention
+```
+
+A partitioned table without the `pgcolumnar` access method is still rejected.
+On PostgreSQL 15 and 16, set the options on each partition. To use options on a
+table that is not columnar yet, convert it first:
 
 ```sql
 ALTER TABLE events SET ACCESS METHOD pgcolumnar;
@@ -170,7 +226,7 @@ SELECT pgcolumnar.set_options(
 
 | Argument | Type | Description |
 | --- | --- | --- |
-| `table_name` | regclass | The columnar relation to change: an ordinary table or a materialized view using the `pgcolumnar` access method. Anything else is rejected, including a partitioned table. |
+| `table_name` | regclass | The columnar relation to change: an ordinary table, a materialized view or a partitioned table using the `pgcolumnar` access method. On a partitioned table the options are defaults for its new partitions. Anything else is rejected. |
 | `chunk_group_row_limit` | integer | Per-table override of `pgcolumnar.chunk_group_row_limit`. |
 | `stripe_row_limit` | integer | Per-table override of `pgcolumnar.stripe_row_limit`. See the note below: a value under 1024 costs text compression. |
 | `compression` | name | One of `none`, `pglz`, `lz4`, `zstd`. |
@@ -202,8 +258,8 @@ The function does not change an argument that keeps its default value of
 limit or a level.
 
 `pgcolumnar.reset_options` has no `ttl_column` or `ttl_interval` argument. To
-clear a declared retention, set `ttl_interval` to a value long enough that no
-row reaches it, or recreate the table.
+clear a declared retention, use
+`ALTER TABLE t RESET (ttl_column, ttl_interval)`.
 
 ### How the grouped path stays safe on by default
 

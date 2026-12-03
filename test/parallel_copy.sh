@@ -27,7 +27,12 @@ set -uo pipefail
 # bgworker plus N loader bgworkers, so the cluster needs 2PC capacity and enough
 # worker slots. max_prepared_transactions is PGC_POSTMASTER, so it must be set
 # before the cluster starts (pgc_setup reads PGC_EXTRA_CONF into postgresql.conf).
-export PGC_EXTRA_CONF=$'max_prepared_transactions=8\nmax_worker_processes=16'
+#
+# max_worker_processes STAYS AT ITS DEFAULT OF 8 (#2093). It was 16 here, which
+# hid that the documented examples asked for 8 workers: with the coordinator and
+# the server's own background workers, 8 loaders do not fit a default server. No
+# check here uses more than 4 loaders, which fit.
+export PGC_EXTRA_CONF=$'max_prepared_transactions=8'
 
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
@@ -1408,6 +1413,43 @@ check "#2202 a date key written with octal and lowercase hex escapes / partition
 	"$(esc_pcopy dateesc "$F_DATEESC" 2)" "$ESC_HEAP_dateesc"
 check "#2202 a date key written with octal and lowercase hex escapes / partitioned, 4 workers: outcome, rows per partition and rows == heap COPY's" \
 	"$(esc_pcopy dateesc "$F_DATEESC" 4)" "$ESC_HEAP_dateesc"
+# ---- #2093: the documented worker counts fit a default server ---------------
+# Each load takes one background worker slot per loader plus one for its
+# coordinator, and the server's own background workers hold slots too. The docs
+# asked for 8 workers, which failed at the default max_worker_processes = 8 with
+# "could not register pgcolumnar parallel_copy loader 6 of 8". Every explicit
+# worker count in a page's parallel_copy calls is read from the page and loaded
+# with, into a single columnar table, on this cluster at the default setting.
+check "premise: the cluster runs at the default max_worker_processes" \
+	"$(q "SELECT setting = boot_val FROM pg_settings WHERE name = 'max_worker_processes'")" "t"
+psql_run "CREATE TABLE t_doc (id int, txt text) USING pgcolumnar;"
+F_DOC="$(make_file 5000)"
+doc_counts() {	# doc_counts PAGE -> every explicit worker count in its parallel_copy calls
+	grep -oE "parallel_copy\('[^']*', *'[^']*', *[0-9]+" "$PGC_SRCDIR/docs/$1" | grep -oE '[0-9]+$'
+}
+doc_loads() {	# doc_loads PAGE -> "N=rows" per count, the error for a failed load
+	local n out acc=""
+	for n in $(doc_counts "$1"); do
+		psql_run "TRUNCATE t_doc;"
+		out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -At -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+			-c "SELECT pgcolumnar.parallel_copy('t_doc'::regclass, '$F_DOC', $n)" 2>&1 | grep -m1 -E '^[0-9]+$|ERROR')"
+		acc="$acc${acc:+ }$n=$out"
+	done
+	echo "${acc:-no worker count found}"
+}
+doc_wants() {	# doc_wants PAGE -> "N=5000" per count
+	local n acc=""
+	for n in $(doc_counts "$1"); do acc="$acc${acc:+ }$n=5000"; done
+	echo "${acc:-at least one worker count}"
+}
+check "the how-to's parallel_copy worker counts load at the default max_worker_processes" \
+	"$(doc_loads how-to.md)" "$(doc_wants how-to.md)"
+check "the user guide's parallel_copy worker counts load at the default max_worker_processes" \
+	"$(doc_loads user-guide.md)" "$(doc_wants user-guide.md)"
+check "the SQL reference's parallel_copy worker counts load at the default max_worker_processes" \
+	"$(doc_loads sql-reference.md)" "$(doc_wants sql-reference.md)"
+check "no prepared transaction is left after the documented loads" \
+	"$(q "SELECT count(*) FROM pg_prepared_xacts")" "0"
 
 # ---- #2080: a single table with a unique index needs one worker ------------
 # Each loader keeps its unique-key locks in a prepared transaction until every
@@ -1774,6 +1816,17 @@ check "parallel_copy refuses a single table with a BEFORE INSERT row trigger and
 check "parallel_copy refuses a single table with an AFTER INSERT statement trigger and 4 workers with 0A000, not a hang (#2187)" \
 	"$(PGOPTIONS='-c statement_timeout=10s' remote_refusal "SELECT pgcolumnar.parallel_copy('t_tgs'::regclass, '$F', 4)")" \
 	"$(want_trigger t_tgs t_tgs_k)"
+# The trigger refusal comes before the file is opened, like the unique-index one
+# (#2252, #2209): it depends only on the table and the worker count, so a missing
+# file on a table with an INSERT trigger gets 0A000, not 58P01. With 1 worker the
+# same call opens the file and gets 58P01, which shows that the path is really
+# missing.
+check "parallel_copy refuses a missing file for a single table with an INSERT row trigger and 2 workers with 0A000, before it opens the file (#2252)" \
+	"$(PGOPTIONS='-c statement_timeout=10s' remote_refusal "SELECT pgcolumnar.parallel_copy('t_tga'::regclass, '$DATADIR/nope.txt', 2)")" \
+	"$(want_trigger t_tga t_tga_k)"
+check "control: parallel_copy gives a missing file for a single table with an INSERT row trigger and 1 worker 58P01 (#2252)" \
+	"$(PGOPTIONS='-c statement_timeout=10s' remote_refusal "SELECT pgcolumnar.parallel_copy('t_tga'::regclass, '$DATADIR/nope.txt', 1)")" \
+	"58P01 could not open file \"$DATADIR/nope.txt\" for reading: No such file or directory | no hint"
 # A trigger that writes a columnar table with no index and no storage row yet
 # hung the load instead (issue #2187, comment of 2026-11-27): the first loader
 # took that table's storage-row lock and prepared, and the second waited on it.
@@ -1860,9 +1913,8 @@ fi
 # a projection at statement end with no active snapshot. It does not: on main's
 # code, too, both cases below load and no backend dies. The check keeps that true.
 # Each table gets an options row (set_options), because the crash needed one.
-# Not covered: 2 or more workers into a projection that holds no rows yet. That
-# load hangs until cancelled, on another cause (#2161). So the 2-worker case
-# fills its projection first, and every load runs under a statement_timeout.
+# The 2-worker case fills its projection first. A projection that holds no rows
+# yet is #2161's case, checked in its own section at the end of this suite.
 proj_load() {	# proj_load WORKERS PRELOAD -> "wWORKERS:returned/rows/projection rows"
 	local t="t_proj_w$1"
 	psql_run "CREATE TABLE $t (id int, txt text) USING pgcolumnar;
@@ -2072,6 +2124,190 @@ check "parallel_copy into a primary-key table after the caller's own INSERT with
 check "parallel_copy after LOCK TABLE IN ACCESS EXCLUSIVE MODE and an INSERT into the same table gets the #2183 lock refusal first (#2211)" \
 	"$(self_lock_copy "LOCK TABLE t_ownw IN ACCESS EXCLUSIVE MODE; INSERT INTO t_ownw VALUES (0, 'pre')" t_ownw)" \
 	'55000|pgcolumnar.parallel_copy cannot run while this transaction holds AccessExclusiveLock on "t_ownw"'
+
+# ---- #2161: 2 or more workers into a projection that holds no rows yet ---------
+# A projection's flush records the projection's own storage row, and a projection
+# that holds no rows yet has none. The coordinator pre-created only the TABLE's
+# row, so the first loader to flush the projection created its row under the
+# storage-row lock (class 102), and its PREPARE TRANSACTION kept that lock. The
+# next loader to flush the projection waited for the prepared transaction, and the
+# coordinator waited for that loader before it would COMMIT PREPARED. The deadlock
+# detector cannot see a prepared transaction's side of the cycle, so the load ran
+# until cancelled. The coordinator now pre-creates each projection's row too.
+# Controls: 1 worker into the same shape, 2 workers into a projection that already
+# holds rows, 2 workers into a table with no projection. Every table gets
+# stripe_row_limit 1000, so the 5000 rows make several row groups and the
+# projection's storage row must carry the table's limit, not the default.
+# Every load runs under a 10s statement_timeout, so the old wait reads 57014.
+#
+# ep_load TABLE WORKERS PRELOAD PROJECTION(yes|no)
+#   -> "returned|table rows|projection rows|projection = table" or "SQLSTATE|message"
+ep_load() {
+	local t="$1" out rc
+	psql_run "CREATE TABLE $t (id int, txt text) USING pgcolumnar;
+		SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000);" >/dev/null
+	[ "$3" -gt 0 ] && psql_run "INSERT INTO $t SELECT g, 'pre'||g FROM generate_series(1, $3) g;" >/dev/null
+	[ "$4" = yes ] && psql_run "SELECT pgcolumnar.add_projection('$t', 'p', columns => ARRAY['txt','id'], sort_key => ARRAY['id']);" >/dev/null
+	out="$(timeout -s KILL 60 env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" \
+		-U postgres -d "$PGC_DB" -qtA -v ON_ERROR_STOP=1 \
+		-c "SET statement_timeout = '10s'" -c '\set VERBOSITY verbose' \
+		-c "SELECT pgcolumnar.parallel_copy('$t'::regclass, '$F', $2)" 2>&1)"
+	rc=$?
+	if grep -q '^ERROR:' <<<"$out"; then
+		sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\): \(.*\)$/\1|\2/p' <<<"$out" | head -1
+		return
+	elif [ "$rc" -ne 0 ]; then
+		echo "no reading (psql exit $rc: $(head -1 <<<"$out"))"
+		return
+	fi
+	if [ "$4" = yes ]; then
+		printf '%s|%s|%s|%s\n' "$(tail -1 <<<"$out")" "$(q "SELECT count(*) FROM $t")" \
+			"$(q "SELECT count(*) FROM pgcolumnar.read_projection('$t', 'p')")" \
+			"$(q "SELECT CASE WHEN (SELECT md5(string_agg(x, E'\n' ORDER BY x)) FROM pgcolumnar.read_projection('$t', 'p') x)
+			                     = (SELECT md5(string_agg(txt||'|'||id, E'\n' ORDER BY txt||'|'||id)) FROM $t)
+			                  THEN 'projection = table' ELSE 'projection != table' END")"
+	else
+		printf '%s|%s|no projection\n' "$(tail -1 <<<"$out")" "$(q "SELECT count(*) FROM $t")"
+	fi
+}
+# ep_storage TABLE -> the projection's storage row: whose it is, its row group
+# limit, and whether its format and vector length are the 1-worker load's (t_ep1)
+ep_storage() {
+	q "WITH r AS (SELECT s.* FROM pgcolumnar.storage s JOIN pgcolumnar.projection p
+	                ON p.proj_storage_id = s.storage_id
+	              WHERE p.storage_id = pgcolumnar.get_storage_id('$1') AND p.name = 'p'),
+	        w1 AS (SELECT s.* FROM pgcolumnar.storage s JOIN pgcolumnar.projection p
+	                ON p.proj_storage_id = s.storage_id
+	              WHERE p.storage_id = pgcolumnar.get_storage_id('t_ep1') AND p.name = 'p')
+	   SELECT coalesce((SELECT CASE WHEN r.relation_oid = '$1'::regclass THEN 'own table'
+	                               ELSE 'relation ' || r.relation_oid END
+	                      || '|rgl ' || r.row_group_limit || '|'
+	                      || CASE WHEN (r.format_version, r.vector_length)
+	                                   = (SELECT format_version, vector_length FROM w1)
+	                              THEN 'format as 1 worker' ELSE 'format differs' END
+	                    FROM r), 'no storage row')"
+}
+check "parallel_copy with 1 worker into a table whose projection holds no rows yet loads every row and fills the projection (#2161)" \
+	"$(ep_load t_ep1 1 0 yes)" "5000|5000|5000|projection = table"
+check "parallel_copy with 2 workers into a table whose projection holds no rows yet loads every row and fills the projection, not 57014 (#2161)" \
+	"$(ep_load t_ep2 2 0 yes)" "5000|5000|5000|projection = table"
+check "parallel_copy with 4 workers into a table whose projection holds no rows yet loads every row and fills the projection, not 57014 (#2161)" \
+	"$(ep_load t_ep4 4 0 yes)" "5000|5000|5000|projection = table"
+check "parallel_copy with 2 workers into a table whose projection already holds rows loads every row and fills the projection (#2161)" \
+	"$(ep_load t_ep2p 2 1000 yes)" "5000|6000|6000|projection = table"
+check "parallel_copy with 2 workers into a table with no projection loads every row (#2161)" \
+	"$(ep_load t_ep2n 2 0 no)" "5000|5000|no projection"
+check "parallel_copy with 2 and 4 workers records the empty projection's storage row as a 1-worker load does (#2161)" \
+	"$(ep_storage t_ep2) ; $(ep_storage t_ep4)" \
+	"own table|rgl 1000|format as 1 worker ; own table|rgl 1000|format as 1 worker"
+# More than one empty projection: the coordinator must create EVERY projection's
+# storage row, not the first one's (#2213 review: a `break;` after the first
+# insert passed every check above, each of which has one projection).
+psql_run "CREATE TABLE t_ep3 (id int, txt text) USING pgcolumnar;
+	SELECT pgcolumnar.set_options('t_ep3', stripe_row_limit => 1000);
+	SELECT pgcolumnar.add_projection('t_ep3', 'pa', columns => ARRAY['txt','id'], sort_key => ARRAY['id']);
+	SELECT pgcolumnar.add_projection('t_ep3', 'pb', columns => ARRAY['id'], sort_key => ARRAY['id']);
+	SELECT pgcolumnar.add_projection('t_ep3', 'pc', columns => ARRAY['txt'], sort_key => ARRAY['txt']);" >/dev/null
+ep3_load="$(PGOPTIONS='-c statement_timeout=10s' q "SELECT pgcolumnar.parallel_copy('t_ep3'::regclass, '$F', 2)" 2>&1 | tail -1)"
+ep3_rows() {	# -> "pa N/own pb N/own pc N/own": each projection's rows and whose storage row it has
+	q "SELECT string_agg(p.name || ' ' || (SELECT count(*) FROM pgcolumnar.read_projection('t_ep3', p.name))
+	                     || '/' || coalesce((SELECT CASE WHEN s.relation_oid = 't_ep3'::regclass THEN 'own' ELSE 'other' END
+	                                           FROM pgcolumnar.storage s WHERE s.storage_id = p.proj_storage_id), 'none'),
+	                     ' ' ORDER BY p.name)
+	     FROM pgcolumnar.projection p
+	    WHERE p.storage_id = pgcolumnar.get_storage_id('t_ep3') AND p.projection_id <> 0"
+}
+check "parallel_copy with 2 workers into a table with three empty projections fills every projection and records each one's storage row (#2161)" \
+	"$ep3_load|$(q "SELECT count(*) FROM t_ep3")|$(ep3_rows)" "5000|5000|pa 5000/own pb 5000/own pc 5000/own"
+
+# A projection created in an earlier, committed transaction can also have lost
+# its storage row: TRUNCATE gives the table new storage and records each
+# projection again under a new storage id, with no row until something is
+# written to it. That is a second way into the state above, after rows have been
+# loaded, and the coordinator must create both projections' rows again.
+psql_run "CREATE TABLE t_eptt (id int, txt text) USING pgcolumnar;
+	SELECT pgcolumnar.set_options('t_eptt', stripe_row_limit => 1000);
+	SELECT pgcolumnar.add_projection('t_eptt', 'pa', columns => ARRAY['txt','id'], sort_key => ARRAY['id']);
+	SELECT pgcolumnar.add_projection('t_eptt', 'pb', columns => ARRAY['id'], sort_key => ARRAY['id']);
+	INSERT INTO t_eptt SELECT g, 'pre'||g FROM generate_series(1, 100) g;" >/dev/null
+eptt_rows() {	# -> "pa N/own pb N/own": each projection's rows and whose storage row it has
+	q "SELECT string_agg(p.name || ' ' || (SELECT count(*) FROM pgcolumnar.read_projection('t_eptt', p.name))
+	                     || '/' || coalesce((SELECT CASE WHEN s.relation_oid = 't_eptt'::regclass THEN 'own' ELSE 'other' END
+	                                           FROM pgcolumnar.storage s WHERE s.storage_id = p.proj_storage_id), 'none'),
+	                     ' ' ORDER BY p.name)
+	     FROM pgcolumnar.projection p
+	    WHERE p.storage_id = pgcolumnar.get_storage_id('t_eptt') AND p.projection_id <> 0"
+}
+eptt_before="$(eptt_rows)"
+psql_run "TRUNCATE t_eptt;" >/dev/null
+check "premise: TRUNCATE of a table whose two projections held rows leaves both projections without a storage row" \
+	"before $eptt_before | after $(eptt_rows)" "before pa 100/own pb 100/own | after pa 0/none pb 0/none"
+eptt_load="$(PGOPTIONS='-c statement_timeout=10s' q "SELECT pgcolumnar.parallel_copy('t_eptt'::regclass, '$F', 2)" 2>&1 | tail -1)"
+check "parallel_copy with 2 workers after TRUNCATE of a table whose two projections held rows fills both projections and records each one's storage row (#2161)" \
+	"$eptt_load|$(q "SELECT count(*) FROM t_eptt")|$(eptt_rows)" "5000|5000|pa 5000/own pb 5000/own"
+
+# A loader that finds a storage row of its TARGET absent fails with 55000, and
+# the coordinator rolls every range back. The coordinator created every such row
+# before the loaders started, and since #2215 and #2229 no DDL can add one during
+# the load: add_projection and drop_projection hold their table locks to the end
+# of their transactions, and the caller holds ROW EXCLUSIVE on the target from
+# before the coordinator starts, so either the load waits for the DDL to commit
+# (and the coordinator then sees its projection) or the DDL waits for the load.
+# Creating the row would take the storage-row lock, which PREPARE TRANSACTION
+# keeps, and the next loader would wait on it until statement_timeout, which is
+# #2161 again. The one way left to reach that state is to delete the row from the
+# catalog, so this forces it that way: a CHECK constraint holds both loaders on an
+# advisory lock after the coordinator's pre-create, a third session deletes the
+# projection's storage row and commits, and only then do the loaders insert, which
+# is when a loader lists the projections. COPY checks the constraint before it
+# hands the row to the table. (A BEFORE INSERT trigger did this until #2187
+# refused a table with an INSERT trigger with more than one worker.)
+psql_run "CREATE TABLE epr_go (step int);
+	CREATE FUNCTION epr_gate(int) RETURNS boolean LANGUAGE plpgsql
+	  AS \$\$ BEGIN PERFORM pg_advisory_xact_lock_shared(2161); RETURN true; END \$\$;
+	CREATE TABLE t_epr (id int CONSTRAINT epr_gate CHECK (epr_gate(id)), txt text) USING pgcolumnar;
+	SELECT pgcolumnar.add_projection('t_epr', 'p', columns => ARRAY['txt','id'], sort_key => ARRAY['id']);" >/dev/null
+epr_psql() { timeout -s KILL 60 env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA "$@"; }
+epr_psql -c "SELECT pg_advisory_lock(2161); SET application_name = 'epr_gate';
+	DO \$\$ BEGIN WHILE NOT EXISTS (SELECT 1 FROM epr_go WHERE step >= 2) LOOP PERFORM pg_sleep(0.05); END LOOP; END \$\$;
+	SELECT pg_advisory_unlock(2161);" >/dev/null 2>&1 &
+epr_bg_gate=$!
+epr_named() { local i; for i in $(seq 1 200); do [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE $1")" = "$2" ] && { echo yes; return; }; sleep 0.05; done; echo no; }
+epr_ready="gate $(epr_named "application_name = 'epr_gate'" 1)"
+epr_psql -v ON_ERROR_STOP=1 -c "SET statement_timeout = '10s'" -c '\set VERBOSITY verbose' \
+	-c "SELECT pgcolumnar.parallel_copy('t_epr'::regclass, '$F', 2)" >"$PGC_WORKDIR/epr_load.out" 2>&1 &
+epr_bg_load=$!
+epr_held="$(epr_named "backend_type = 'pgcolumnar parallel_copy loader' AND wait_event = 'advisory'" 2)"
+epr_deleted="$(PGOPTIONS='-c lock_timeout=5s' q "WITH d AS (DELETE FROM pgcolumnar.storage WHERE storage_id =
+	(SELECT proj_storage_id FROM pgcolumnar.projection WHERE storage_id = pgcolumnar.get_storage_id('t_epr') AND name = 'p')
+	RETURNING 1) SELECT count(*) FROM d" 2>&1 | tail -1)"
+psql_run "INSERT INTO epr_go VALUES (2);" >/dev/null	# the loaders go on
+wait "$epr_bg_load"; wait "$epr_bg_gate"
+check "premise: both loaders waited at the gate while the projection's storage row was deleted" \
+	"$epr_ready | held $epr_held" "gate yes | held yes"
+epr_got="$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\): \(.*\)$/\1|\2/p' "$PGC_WORKDIR/epr_load.out" | head -1 \
+	| sed -E 's/worker [0-9]+ failed/worker N failed/; s/storage [0-9]+ of/storage N of/')"
+check "parallel_copy fails with 55000, not 57014, when a storage row of the target is gone by the time the loaders reach it, and loads nothing (#2161)" \
+	"deleted $epr_deleted | ${epr_got:-no error: $(head -1 "$PGC_WORKDIR/epr_load.out")} | rows $(q "SELECT count(*) FROM t_epr") | prepared $(q "SELECT count(*) FROM pg_prepared_xacts")" \
+	'deleted 1 | 55000|pgcolumnar.parallel_copy worker N failed: storage N of "t_epr" has no storage row that was committed before the load started; a projection added during the load cannot be loaded in parallel, so run the load again | rows 0 | prepared 0'
+# The loader refuses an absent storage row of its TARGET only. A trigger may write
+# another columnar table, whose row the coordinator never pre-created; with one
+# worker that load must still go through. (Two or more workers into such a
+# trigger are refused before the load starts, by #2187's trigger refusal.)
+psql_run "CREATE TABLE t_ept (id int, txt text) USING pgcolumnar;
+	CREATE TABLE t_ept_side (id int, txt text) USING pgcolumnar;
+	CREATE FUNCTION t_ept_copy() RETURNS trigger LANGUAGE plpgsql
+	  AS \$\$ BEGIN INSERT INTO t_ept_side VALUES (NEW.id, NEW.txt); RETURN NEW; END \$\$;
+	CREATE TRIGGER t_ept_copy AFTER INSERT ON t_ept FOR EACH ROW EXECUTE FUNCTION t_ept_copy();" >/dev/null
+ept_got="$(epr_psql -v ON_ERROR_STOP=1 -c "SET statement_timeout = '10s'" -c '\set VERBOSITY verbose' \
+	-c "SELECT pgcolumnar.parallel_copy('t_ept'::regclass, '$F', 1)" 2>&1)"
+ept_got="$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\): \(.*\)$/\1|\2/p' <<<"$ept_got" | head -1 | grep . || tail -1 <<<"$ept_got")"
+check "parallel_copy with 1 worker into a table whose trigger writes another empty columnar table still loads (#2161)" \
+	"$ept_got|$(q "SELECT count(*) FROM t_ept")|$(q "SELECT count(*) FROM t_ept_side")" "5000|5000|5000"
+check "parallel_copy into an empty projection leaves no prepared transaction and keeps the server up (#2161)" \
+	"leak $(q "SELECT count(*) FROM pg_prepared_xacts") | survived $(survived "$CRASHES_BEFORE")" \
+	"leak 0 | survived 1"
+
 # The trigger refusal (#2187) comes after this one too: the caller's own INSERT
 # into a table with an INSERT trigger, then 2 workers, gets 55000. The caller's
 # INSERT runs the trigger itself, which writes to t_tgk.
@@ -2291,6 +2527,399 @@ other_lock_record_probe() {	# -> "error | time | rows | fingerprints | retry"
 check "a dedup load cancelled while another session holds load_fingerprint for 16 s returns within 6 s, records the fingerprint when the lock frees, and its retry is skipped (#2187)" \
 	"$(other_lock_record_probe)" \
 	"57014 canceling statement due to statement timeout | under 6 s | 1 fingerprint | retry skipped | 5000 rows"
+
+# ---- #2229: the caller takes the workers' lock, and waits in the lock manager --
+# Another session that holds SHARE on the target (LOCK TABLE ... IN SHARE MODE,
+# CREATE INDEX) and then waits for a lock the caller holds made a cycle with one
+# latch edge: the coordinator waited for the session in the lock manager, the
+# caller waited for the coordinator on a latch. The deadlock detector follows
+# lock waits only, so both waited until statement_timeout. The caller now takes
+# ROW EXCLUSIVE on the target and each partition before it starts the
+# coordinator, and waits for its workers on their run locks, so one side gets
+# 40P01 within deadlock_timeout (1 s here) and the caller's lock_timeout bounds
+# the wait. Every wait below is bounded by a statement_timeout.
+dk_sess() {	# APPNAME PSQL-ARGS... -> psql's output, errors with their SQLSTATE
+	local app="$1"; shift
+	env PGAPPNAME="$app" PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -At -v VERBOSITY=verbose "$@" 2>&1
+}
+dk_state() {	# FILE -> the SQLSTATE of the first ERROR in a dk_sess output, or nothing
+	sed -n '/^ERROR:/{s/^ERROR: *\([0-9A-Z]\{5\}\):.*$/\1/p;q;}' "$1"
+}
+dk_err() {	# FILE -> "SQLSTATE message" of the first ERROR in a dk_sess output, or nothing
+	sed -n '/^ERROR:/{s/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p;q;}' "$1"
+}
+dk_wait_lock() {	# APPNAME TABLE MODE -> returns once that session holds MODE on TABLE (up to 5 s)
+	for _ in $(seq 100); do
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+		        WHERE a.application_name = '$1' AND l.relation = '$2'::regclass AND l.mode = '$3' AND l.granted")" = 1 ] && return
+		sleep 0.05
+	done
+}
+dk_ms() { echo $(( ($(date +%s%N) - $1) / 1000000 )); }
+dk_under() {	# MS LIMIT-S -> "under LIMIT s" or "took MS ms"
+	if [ "$1" -lt $(( $2 * 1000 )) ]; then echo "under $2 s"; else echo "took $1 ms"; fi
+}
+dk_cycle() {	# HOLD INDEX -> "outcome | time | consistency | prepared". A runs HOLD on t_dk,
+	# waits until a lock request on t_dk queues, then asks for SHARE on t_dk4, which
+	# B wrote before its parallel_copy into t_dk. INDEX names the index HOLD builds.
+	local t0 ms ea eb rows rows4 idx want
+	psql_run "DROP TABLE IF EXISTS t_dk, t_dk4; CREATE TABLE t_dk (id int, txt text) USING pgcolumnar;
+	          CREATE TABLE t_dk4 (id int, txt text) USING pgcolumnar; INSERT INTO t_dk4 VALUES (1, 'a');" >/dev/null
+	dk_sess pcopy_dk_a -c "SET statement_timeout = '20s'" -c "BEGIN" -c "$1" \
+		-c "DO \$\$ BEGIN FOR i IN 1..400 LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_locks WHERE relation = 't_dk'::regclass AND NOT granted); PERFORM pg_sleep(0.02); END LOOP; END \$\$" \
+		-c "LOCK TABLE t_dk4 IN SHARE MODE" -c "COMMIT" >"$DATADIR/dk_a.out" &
+	local ap=$!
+	dk_wait_lock pcopy_dk_a t_dk ShareLock
+	t0=$(date +%s%N)
+	dk_sess pcopy_dk_b -c "BEGIN" -c "INSERT INTO t_dk4 VALUES (2, 'b')" -c "SET statement_timeout = '10s'" \
+		-c "SELECT pgcolumnar.parallel_copy('t_dk'::regclass, '$F', 2)" -c "COMMIT" >"$DATADIR/dk_b.out"
+	wait "$ap"
+	ms=$(dk_ms "$t0")
+	ea="$(dk_state "$DATADIR/dk_a.out")"; eb="$(dk_state "$DATADIR/dk_b.out")"
+	rows="$(q "SELECT count(*) FROM t_dk")"; rows4="$(q "SELECT count(*) FROM t_dk4")"
+	idx="$(q "SELECT count(*) FROM pg_index WHERE indrelid = 't_dk'::regclass AND indisvalid")"
+	# B's rows, B's insert into t_dk4 and A's index are there exactly when their side committed
+	want="$([ -z "$eb" ] && echo "5000 2" || echo "0 1") $([ -z "$ea" ] && [ -n "$2" ] && echo 1 || echo 0)"
+	printf '%s | %s | %s | %s prepared\n' \
+		"$(if { [ "$ea" = 40P01 ] && [ -z "$eb" ]; } || { [ "$eb" = 40P01 ] && [ -z "$ea" ]; }; then
+			echo "one side 40P01, the other committed"; else echo "A ${ea:-committed}, B ${eb:-committed}"; fi)" \
+		"$(dk_under "$ms" 5)" \
+		"$([ "$rows $rows4 $idx" = "$want" ] && echo consistent || echo "rows $rows, t_dk4 $rows4, index $idx; want $want")" \
+		"$(q "SELECT count(*) FROM pg_prepared_xacts")"
+}
+check "a session holding SHARE on the target (LOCK TABLE) that then waits for a lock the parallel_copy caller holds gets 40P01 on one side within 5 s, not a wait until statement_timeout, and both tables stay consistent (#2229)" \
+	"$(dk_cycle "LOCK TABLE t_dk IN SHARE MODE" "")" \
+	"one side 40P01, the other committed | under 5 s | consistent | 0 prepared"
+check "a session in CREATE INDEX on the target that then waits for a lock the parallel_copy caller holds gets 40P01 on one side within 5 s, not a wait until statement_timeout, and both tables stay consistent (#2229)" \
+	"$(dk_cycle "CREATE INDEX t_dk_id ON t_dk (id)" t_dk_id)" \
+	"one side 40P01, the other committed | under 5 s | consistent | 0 prepared"
+
+psql_run "DROP TABLE IF EXISTS t_dl, t_dlp; CREATE TABLE t_dl (id int, txt text) USING pgcolumnar;
+          CREATE TABLE t_dlp (id int, txt text) PARTITION BY RANGE (id);
+          CREATE TABLE t_dlp_1 PARTITION OF t_dlp FOR VALUES FROM (MINVALUE) TO (2501) USING pgcolumnar;
+          CREATE TABLE t_dlp_2 PARTITION OF t_dlp FOR VALUES FROM (2501) TO (MAXVALUE) USING pgcolumnar;" >/dev/null
+dk_hold() {	# TABLE SECONDS -> background: another session holds SHARE on TABLE for SECONDS; echoes nothing
+	dk_sess pcopy_dk_h -c "BEGIN" -c "LOCK TABLE $1 IN SHARE MODE" -c "SELECT pg_sleep($2)" -c "COMMIT" >/dev/null &
+	dk_wait_lock pcopy_dk_h "$1" ShareLock
+}
+dk_lock_timeout() {	# TARGET LOCKED -> "error | time | rows | prepared": another session holds
+	# SHARE on LOCKED for 6 s; the caller's lock_timeout is 1 s
+	local t0 ms out
+	dk_hold "$2" 6
+	t0=$(date +%s%N)
+	out="$(PGOPTIONS='-c statement_timeout=10s -c lock_timeout=1s' remote_refusal "SELECT pgcolumnar.parallel_copy('$1'::regclass, '$F', 2)")"
+	ms=$(dk_ms "$t0")
+	wait
+	printf '%s | %s | %s rows | %s prepared\n' "${out%% | *}" "$(dk_under "$ms" 4)" \
+		"$(q "SELECT count(*) FROM $1")" "$(q "SELECT count(*) FROM pg_prepared_xacts")"
+}
+check "the caller's lock_timeout of 1 s ends a parallel_copy that waits for another session's SHARE on the target with 55P03 within 4 s (#2229)" \
+	"$(dk_lock_timeout t_dl t_dl)" "55P03 canceling statement due to lock timeout | under 4 s | 0 rows | 0 prepared"
+check "the caller's lock_timeout of 1 s ends a parallel_copy that waits for another session's SHARE on a partition with 55P03 within 4 s (#2229)" \
+	"$(dk_lock_timeout t_dlp t_dlp_2)" "55P03 canceling statement due to lock timeout | under 4 s | 0 rows | 0 prepared"
+dk_early() {	# TARGET LOCKED -> "what the caller waited on || load | rows | prepared": another
+	# session holds SHARE on LOCKED for 6 s, with no cycle; the caller has no lock_timeout
+	local seen="" lp t1 now
+	psql_run "TRUNCATE $1" >/dev/null
+	dk_hold "$2" 6
+	( PGAPPNAME=pcopy_dk_e PGOPTIONS='-c statement_timeout=15s' remote_refusal \
+		"SELECT pgcolumnar.parallel_copy('$1'::regclass, '$F', 2)" >"$DATADIR/dk_e.out" ) &
+	lp=$!
+	dk_seen() {	# one query: the caller's wait and the number of parallel_copy workers
+		q "SELECT 'caller ' || coalesce((SELECT coalesce(wait_event_type, '') || ':' || coalesce(wait_event, '')
+		     FROM pg_stat_activity WHERE application_name = 'pcopy_dk_e'), '') || ', workers ' ||
+		     (SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'pgcolumnar parallel_copy%')"
+	}
+	for _ in $(seq 40); do
+		seen="$(dk_seen)"
+		case "$seen" in "caller Lock:relation, workers 0") break ;; esac
+		sleep 0.05
+	done
+	# and it stays so for a second, well inside the 6 s hold: no worker starts while
+	# the caller waits (a caller that locked after starting the coordinator could
+	# read the first sample before the coordinator had started)
+	if [ "$seen" = "caller Lock:relation, workers 0" ]; then
+		t1=$(date +%s%N)
+		while [ $(( ($(date +%s%N) - t1) / 1000000 )) -lt 1000 ]; do
+			now="$(dk_seen)"
+			[ "$now" = "$seen" ] || { seen="then $now"; break; }
+			sleep 0.05
+		done
+	fi
+	wait "$lp"; wait
+	printf '%s || %s | %s rows | %s prepared\n' "$seen" "$(cat "$DATADIR/dk_e.out")" \
+		"$(q "SELECT count(*) FROM $1")" "$(q "SELECT count(*) FROM pg_prepared_xacts")"
+}
+de_got="$(dk_early t_dl t_dl)"
+check "a parallel_copy waiting for another session's SHARE on the target waits in the lock manager, with no worker started, for a second (#2229)" \
+	"${de_got%% || *}" "caller Lock:relation, workers 0"
+check "control: a parallel_copy that only waits for another session's SHARE on the target, with no cycle, loads once the lock is released (#2229)" \
+	"${de_got#* || }" "no error (5000) | 5000 rows | 0 prepared"
+de_got="$(dk_early t_dlp t_dlp_2)"
+check "a parallel_copy waiting for another session's SHARE on a partition waits in the lock manager, with no worker started, for a second (#2229)" \
+	"${de_got%% || *}" "caller Lock:relation, workers 0"
+check "control: a parallel_copy that only waits for another session's SHARE on a partition, with no cycle, loads once the lock is released (#2229)" \
+	"${de_got#* || }" "no error (5000) | 5000 rows | 0 prepared"
+# The refusals of #2183 and #2211 hold whatever another session does, so they
+# come before the caller waits for anyone: refused at once, not after the other
+# session's 5 s.
+dk_refusal() {	# SETUP TARGET LOCKED -> "error | time"
+	local t0 ms
+	dk_hold "$3" 5
+	t0=$(date +%s%N)
+	dk_sess pcopy_dk_r -c "BEGIN" -c "$1" -c "SET statement_timeout = '10s'" \
+		-c "SELECT pgcolumnar.parallel_copy('$2'::regclass, '$F', 2)" -c "ROLLBACK" >"$DATADIR/dk_r.out"
+	ms=$(dk_ms "$t0")
+	wait
+	printf '%s | %s\n' "$(dk_err "$DATADIR/dk_r.out")" "$(dk_under "$ms" 3)"
+}
+check "control: the caller's own SHARE on the target is refused (55000, #2183) at once while another session holds SHARE on it, not after waiting for that session (#2229)" \
+	"$(dk_refusal "LOCK TABLE t_dl IN SHARE MODE" t_dl t_dl)" \
+	'55000 pgcolumnar.parallel_copy cannot run while this transaction holds ShareLock on "t_dl" | under 3 s'
+check "control: the caller's own write to a partition is refused (55000, #2211) at once while another session holds SHARE on another partition, not after waiting for that session (#2229)" \
+	"$(dk_refusal "INSERT INTO t_dlp VALUES (1, 'pre')" t_dlp t_dlp_2)" \
+	'55000 pgcolumnar.parallel_copy cannot run after this transaction has written to "t_dlp_1" | under 3 s'
+# A lock request that queues behind the caller's lock, while the caller waits for
+# its workers, must not hang the load: a worker queued behind it closes a cycle
+# through the caller's wait on the worker's run lock, and the deadlock detector
+# moves the worker ahead. 1. The caller already holds ROW EXCLUSIVE (LOCK TABLE)
+# and CREATE INDEX queues behind it before the call; on main the coordinator
+# queued behind CREATE INDEX and the load waited until statement_timeout.
+dk_queue() {	# -> "load | ddl | rows | index valid | prepared | time"
+	local t0 ms bp
+	psql_run "DROP TABLE IF EXISTS t_dq; CREATE TABLE t_dq (id int, txt text) USING pgcolumnar;" >/dev/null
+	t0=$(date +%s%N)
+	dk_sess pcopy_dk_q -c "BEGIN" -c "LOCK TABLE t_dq IN ROW EXCLUSIVE MODE" \
+		-c "DO \$\$ BEGIN FOR i IN 1..400 LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_locks WHERE relation = 't_dq'::regclass AND mode = 'ShareLock' AND NOT granted); PERFORM pg_sleep(0.02); END LOOP; END \$\$" \
+		-c "SET statement_timeout = '10s'" -c "SELECT pgcolumnar.parallel_copy('t_dq'::regclass, '$F', 2)" -c "COMMIT" >"$DATADIR/dk_q.out" &
+	bp=$!
+	dk_wait_lock pcopy_dk_q t_dq RowExclusiveLock
+	PGOPTIONS='-c statement_timeout=20s' remote_refusal "CREATE INDEX t_dq_id ON t_dq (id)" >"$DATADIR/dk_q.ddl"
+	wait "$bp"
+	ms=$(dk_ms "$t0")
+	printf '%s | %s | %s | valid %s | %s prepared | %s\n' \
+		"$(e="$(dk_err "$DATADIR/dk_q.out")"; [ -n "$e" ] && echo "$e" || echo "no error ($(grep -x '[0-9]*' "$DATADIR/dk_q.out" | tail -1))")" \
+		"$(cat "$DATADIR/dk_q.ddl")" "$(q "SELECT count(*) FROM t_dq")" \
+		"$(q "SELECT indisvalid FROM pg_index WHERE indexrelid = 't_dq_id'::regclass")" \
+		"$(q "SELECT count(*) FROM pg_prepared_xacts")" "$(dk_under "$ms" 8)"
+}
+check "a parallel_copy whose caller holds ROW EXCLUSIVE on the target, with CREATE INDEX queued behind it, loads within 8 s instead of hanging behind the index, and the index builds after it (#2229)" \
+	"$(dk_queue)" "no error (5000) | no error (CREATE INDEX) | 5000 | valid t | 0 prepared | under 8 s"
+# 2. CREATE INDEX on a partition no loader has reached yet queues behind the
+#    caller's lock on it; the loader that reaches the partition queues behind
+#    the index. The second loader is held 3 s before it opens the table.
+psql_run "DROP TABLE IF EXISTS t_dpi; CREATE TABLE t_dpi (id int, txt text) PARTITION BY RANGE (id);
+          CREATE TABLE t_dpi_1 PARTITION OF t_dpi FOR VALUES FROM (MINVALUE) TO (2501) USING pgcolumnar;
+          CREATE TABLE t_dpi_2 PARTITION OF t_dpi FOR VALUES FROM (2501) TO (MAXVALUE) USING pgcolumnar;" >/dev/null
+dk_part_index() {	# -> "load | ddl | rows | index valid | prepared"
+	local lp
+	pcopy_hold 3000 >/dev/null
+	( PGOPTIONS='-c statement_timeout=15s' remote_refusal "SELECT pgcolumnar.parallel_copy('t_dpi'::regclass, '$F', 2)" >"$DATADIR/dk_pi.load" ) &
+	lp=$!
+	for _ in $(seq 100); do
+		case "$(loaders_on t_dpi)" in "0 held"*|"") sleep 0.05 ;; *) break ;; esac
+	done
+	PGOPTIONS='-c statement_timeout=20s' remote_refusal "CREATE INDEX t_dpi_2_id ON t_dpi_2 (id)" >"$DATADIR/dk_pi.ddl"
+	wait "$lp"
+	pcopy_hold 0 >/dev/null
+	printf '%s | %s | %s | valid %s | %s prepared\n' "$(cat "$DATADIR/dk_pi.load")" "$(cat "$DATADIR/dk_pi.ddl")" \
+		"$(q "SELECT count(*) FROM t_dpi")" "$(q "SELECT indisvalid FROM pg_index WHERE indexrelid = 't_dpi_2_id'::regclass")" \
+		"$(q "SELECT count(*) FROM pg_prepared_xacts")"
+}
+check "control: CREATE INDEX on a partition the loaders have not reached yet does not hang a parallel_copy that holds ROW EXCLUSIVE on it, and builds after the load (#2229)" \
+	"$(dk_part_index)" "no error (5000) | no error (CREATE INDEX) | 5000 | valid t | 0 prepared"
+# The run locks are waits for the load, not lock contention: a 1 ms lock_timeout
+# does not end an uncontended load, and with deadlock_timeout 1 ms and
+# log_lock_waits on, the caller's waits on them are not logged.
+psql_run "DROP TABLE IF EXISTS t_dlt; CREATE TABLE t_dlt (id int, txt text) USING pgcolumnar;" >/dev/null
+lock_waits_logged() { pgc_pg "grep -c 'still waiting for ShareLock on advisory lock' '$PGC_LOGFILE'" 2>/dev/null; }
+lw_before="$(lock_waits_logged)"
+dlt_got="$(PGOPTIONS='-c statement_timeout=30s -c lock_timeout=1ms -c deadlock_timeout=1ms -c log_lock_waits=on' \
+	remote_refusal "SELECT pgcolumnar.parallel_copy('t_dlt'::regclass, '$F', 2)")"
+check "a parallel_copy under lock_timeout 1 ms, deadlock_timeout 1 ms and log_lock_waits on still loads, and logs no wait for its workers (#2229)" \
+	"$dlt_got | $(q "SELECT count(*) FROM t_dlt") rows | $(( $(lock_waits_logged) - lw_before )) lock waits logged" \
+	"no error (5000) | 5000 rows | 0 lock waits logged"
+# #2216: a lock of the caller's own on a table the loaders reach through a
+# foreign key, a trigger or a sequence. The loader waits for the caller in the
+# lock manager and the caller waits for the loader's run lock, a cycle of lock
+# waits, so one of them gets 40P01 within deadlock_timeout instead of a wait
+# until statement_timeout. Which one varies, so the check reads the SQLSTATE.
+psql_run "DROP TABLE IF EXISTS t_dfk, t_dfk_ref, t_dtg, t_dtg_log, t_dsq, t_dcw, t_dcw_log CASCADE; DROP SEQUENCE IF EXISTS t_dsq_seq;
+          CREATE TABLE t_dfk_ref (id int PRIMARY KEY); INSERT INTO t_dfk_ref SELECT generate_series(0, 5000);
+          CREATE TABLE t_dfk (id int REFERENCES t_dfk_ref, txt text) USING pgcolumnar;
+          CREATE TABLE t_dtg_log (id int); CREATE TABLE t_dtg (id int, txt text) USING pgcolumnar;
+          CREATE FUNCTION t_dtg_row() RETURNS trigger LANGUAGE plpgsql
+            AS \$\$ BEGIN INSERT INTO t_dtg_log VALUES (NEW.id); RETURN NEW; END \$\$;
+          CREATE TRIGGER t_dtg_k AFTER INSERT ON t_dtg FOR EACH ROW EXECUTE FUNCTION t_dtg_row();
+          CREATE SEQUENCE t_dsq_seq; CREATE TABLE t_dsq (id int, txt text) USING pgcolumnar;
+          CREATE FUNCTION t_dsq_row() RETURNS trigger LANGUAGE plpgsql
+            AS \$\$ BEGIN NEW.txt := NEW.txt || ':' || nextval('t_dsq_seq'); RETURN NEW; END \$\$;
+          CREATE TRIGGER t_dsq_k BEFORE INSERT ON t_dsq FOR EACH ROW EXECUTE FUNCTION t_dsq_row();
+          CREATE TABLE t_dcw_log (id int) USING pgcolumnar; CREATE TABLE t_dcw (id int, txt text) USING pgcolumnar;
+          CREATE FUNCTION t_dcw_row() RETURNS trigger LANGUAGE plpgsql
+            AS \$\$ BEGIN INSERT INTO t_dcw_log VALUES (NEW.id); RETURN NEW; END \$\$;
+          CREATE TRIGGER t_dcw_k AFTER INSERT ON t_dcw FOR EACH ROW EXECUTE FUNCTION t_dcw_row();" >/dev/null
+dk_own() {	# SETUP TABLE WORKERS -> "SQLSTATE | time | rows | prepared"
+	local t0 ms
+	t0=$(date +%s%N)
+	dk_sess pcopy_dk_o -c "BEGIN" -c "$1" -c "SET statement_timeout = '10s'" \
+		-c "SELECT pgcolumnar.parallel_copy('$2'::regclass, '$F', $3)" -c "ROLLBACK" >"$DATADIR/dk_o.out"
+	ms=$(dk_ms "$t0")
+	printf '%s | %s | %s rows | %s prepared\n' "$(dk_state "$DATADIR/dk_o.out")" "$(dk_under "$ms" 5)" \
+		"$(q "SELECT count(*) FROM $2")" "$(q "SELECT count(*) FROM pg_prepared_xacts")"
+}
+check "parallel_copy whose caller holds EXCLUSIVE on a table the target references gets 40P01 within 5 s, not a wait until statement_timeout (#2216, #2229)" \
+	"$(dk_own "LOCK TABLE t_dfk_ref IN EXCLUSIVE MODE" t_dfk 2)" "40P01 | under 5 s | 0 rows | 0 prepared"
+check "parallel_copy whose caller holds ACCESS EXCLUSIVE on a table its INSERT trigger writes gets 40P01 within 5 s, not a wait until statement_timeout (#2216, #2229)" \
+	"$(dk_own "LOCK TABLE t_dtg_log IN ACCESS EXCLUSIVE MODE" t_dtg 1)" "40P01 | under 5 s | 0 rows | 0 prepared"
+check "parallel_copy whose caller restarted the sequence its INSERT trigger calls gets 40P01 within 5 s, not a wait until statement_timeout (#2216, #2229)" \
+	"$(dk_own "ALTER SEQUENCE t_dsq_seq RESTART" t_dsq 1)" "40P01 | under 5 s | 0 rows | 0 prepared"
+# The write #2211 does not see: the caller's first write to a columnar table that
+# never had a committed row holds its storage-row lock, which the trigger's
+# insert in the loader then waits for.
+check "parallel_copy whose caller wrote a fresh columnar table its INSERT trigger writes gets 40P01 within 5 s, not a wait until statement_timeout (#2216, #2229)" \
+	"$(dk_own "INSERT INTO t_dcw_log VALUES (0)" t_dcw 1)" "40P01 | under 5 s | 0 rows | 0 prepared"
+# Only the second loader's rows reach row 4000 of the referenced table, which the
+# caller holds FOR UPDATE: the caller must wait on every loader's run lock, not
+# only the first one's (the review of #2244: a mutant that waited for loader 0
+# only hung here until statement_timeout).
+check "parallel_copy whose caller holds FOR UPDATE a referenced row only the second loader's rows reach gets 40P01 within 5 s, not a wait until statement_timeout (#2216, #2229)" \
+	"$(dk_own "SELECT 1 FROM t_dfk_ref WHERE id = 4000 FOR UPDATE" t_dfk 2)" "40P01 | under 5 s | 0 rows | 0 prepared"
+# #2216 is answered by that 40P01, not by a refusal up front: the tables a
+# loader reaches through a trigger, the sequences it calls and the columnar
+# storage it writes cannot be listed before the load. Two things make 40P01 an
+# answer and not only an end to the wait, and these checks pin both. The error's
+# DETAIL is the deadlock report, and it names the lock the loader waits for and
+# the table it is on. When the caller is the victim, core writes that DETAIL; when
+# a loader is, the caller relays the loader's. With 1 worker the first load runs
+# with the caller's deadlock_timeout at 3 s, so the loader (1 s) is the victim
+# and the relayed DETAIL is the one read. With 2 workers either side can be
+# picked at the default 1 s, so that check reads the SQLSTATE only: both
+# DETAILs name the loader's wait. The retry runs with the default. And the lock stays the
+# caller's to the end of its transaction, so a retry after ROLLBACK TO SAVEPOINT
+# gets 40P01 again, and a load after ROLLBACK loads. Each of the three loads
+# runs under a 10 s statement_timeout.
+dk_lock_named() {	# FILE REACHED -> "MODE on TABLE": the first lock in the first
+	# error's DETAIL that is not a run lock (class 107). A relation is named by
+	# its name; a storage-row lock (class 102) as "the storage of REACHED" when
+	# its key is REACHED's storage id.
+	local w mode rel k
+	w="$(sed -n '/^ERROR:/,/^\(HINT\|LOCATION\|ROLLBACK\)/p' "$1" |
+		grep -o 'waits for [A-Za-z]* on \(relation [0-9]*\|advisory lock \[[0-9,]*\]\)' | grep -v ',107\]$' | head -1)"
+	[ -z "$w" ] && { echo "no lock named"; return; }
+	mode="$(sed 's/^waits for \([A-Za-z]*\) on .*/\1/' <<<"$w")"
+	case "$w" in
+	*relation*)
+		rel="$(sed 's/.* relation //' <<<"$w")"
+		echo "$mode on $(q "SELECT coalesce((SELECT relname::text FROM pg_class WHERE oid = $rel), 'relation $rel')")" ;;
+	*",102]")
+		k="$(sed 's/.*\[[0-9]*,\([0-9]*\),\([0-9]*\),102\]/\1 * 4294967296 + \2/' <<<"$w")"
+		echo "$mode on $(q "SELECT CASE WHEN pgcolumnar.get_storage_id('$2') = $k THEN 'the storage of $2' ELSE 'storage ' || ($k) END")" ;;
+	*) echo "$mode on $(sed 's/.* on //' <<<"$w")" ;;
+	esac
+}
+dk_retry() {	# KEY SETUP TABLE WORKERS REACHED DEADLOCK-TIMEOUT: runs the three loads, and writes
+	# "names LOCK | first SQLSTATE" to dk_t_KEY.names, the first error's message to dk_t_KEY.msg and "retry SQLSTATE | after
+	# ROLLBACK result | rows | prepared | time" to dk_t_KEY.retry.
+	local t0 ms o="$DATADIR/dk_t_$1"
+	t0=$(date +%s%N)
+	dk_sess pcopy_dk_t -c "SET statement_timeout = '10s'" -c "BEGIN" -c "$2" -c "SET deadlock_timeout = '$6'" -c "SAVEPOINT s" \
+		-c "SELECT pgcolumnar.parallel_copy('$3'::regclass, '$F', $4)" -c "ROLLBACK TO SAVEPOINT s" -c "RESET deadlock_timeout" \
+		-c "SELECT 'retry'" -c "SELECT pgcolumnar.parallel_copy('$3'::regclass, '$F', $4)" -c "ROLLBACK" \
+		-c "SELECT 'after'" -c "SELECT pgcolumnar.parallel_copy('$3'::regclass, '$F', $4)" >"$o.out"
+	ms=$(dk_ms "$t0")
+	sed -n '/^retry$/q;p' "$o.out" >"$o.first"
+	sed -n '/^retry$/,/^after$/p' "$o.out" >"$o.second"
+	sed -n '/^after$/,$p' "$o.out" >"$o.after"
+	printf 'names %s | %s\n' "$(dk_lock_named "$o.first" "$5")" "$(dk_state "$o.first")" >"$o.names"
+	dk_err "$o.first" | sed 's/^[0-9A-Z]\{5\} //; s/worker [0-9]* failed/worker N failed/' >"$o.msg"
+	printf 'retry %s | after ROLLBACK %s | %s rows | %s prepared | %s\n' "$(dk_state "$o.second")" \
+		"$(e="$(dk_err "$o.after")"; [ -n "$e" ] && echo "$e" || grep -x '[0-9]*' "$o.after" | tail -1)" \
+		"$(q "SELECT count(*) FROM $3")" "$(q "SELECT count(*) FROM pg_prepared_xacts")" "$(dk_under "$ms" 10)" >"$o.retry"
+}
+dk_retry fk2 "LOCK TABLE t_dfk_ref IN EXCLUSIVE MODE" t_dfk 2 t_dfk_ref 1s
+psql_run "TRUNCATE t_dfk" >/dev/null
+dk_retry fk1 "LOCK TABLE t_dfk_ref IN EXCLUSIVE MODE" t_dfk 1 t_dfk_ref 3s
+dk_retry tg "LOCK TABLE t_dtg_log IN ACCESS EXCLUSIVE MODE" t_dtg 1 t_dtg_log 3s
+dk_retry sq "ALTER SEQUENCE t_dsq_seq RESTART" t_dsq 1 t_dsq_seq 3s
+dk_retry cw "INSERT INTO t_dcw_log VALUES (0)" t_dcw 1 t_dcw_log 3s
+DK_RETRY_WANT="retry 40P01 | after ROLLBACK 5000 | 5000 rows | 0 prepared | under 10 s"
+check "the 40P01 of a 2-worker parallel_copy whose caller holds EXCLUSIVE on the table the target references names a loader's RowShareLock on that table in its DETAIL, whichever side is the victim (#2216)" \
+	"$(cat "$DATADIR/dk_t_fk2.names")" "names RowShareLock on t_dfk_ref | 40P01"
+check "a 2-worker parallel_copy whose caller holds EXCLUSIVE on the table the target references gets 40P01 again after ROLLBACK TO SAVEPOINT, and loads after ROLLBACK (#2216)" \
+	"$(cat "$DATADIR/dk_t_fk2.retry")" "$DK_RETRY_WANT"
+check "the 40P01 of a 1-worker parallel_copy whose caller holds EXCLUSIVE on the table the target references names the loader's RowShareLock on that table in the DETAIL it relays from the loader (#2216)" \
+	"$(cat "$DATADIR/dk_t_fk1.names") | $(cat "$DATADIR/dk_t_fk1.msg")" "names RowShareLock on t_dfk_ref | 40P01 | pgcolumnar.parallel_copy worker N failed: deadlock detected"
+check "a 1-worker parallel_copy whose caller holds EXCLUSIVE on the table the target references gets 40P01 again after ROLLBACK TO SAVEPOINT, and loads after ROLLBACK (#2216)" \
+	"$(cat "$DATADIR/dk_t_fk1.retry")" "$DK_RETRY_WANT"
+check "the 40P01 of a parallel_copy whose caller holds ACCESS EXCLUSIVE on the table its INSERT trigger writes names the loader's RowExclusiveLock on that table in the DETAIL it relays from the loader (#2216)" \
+	"$(cat "$DATADIR/dk_t_tg.names") | $(cat "$DATADIR/dk_t_tg.msg")" "names RowExclusiveLock on t_dtg_log | 40P01 | pgcolumnar.parallel_copy worker N failed: deadlock detected"
+check "a parallel_copy whose caller holds ACCESS EXCLUSIVE on the table its INSERT trigger writes gets 40P01 again after ROLLBACK TO SAVEPOINT, and loads after ROLLBACK (#2216)" \
+	"$(cat "$DATADIR/dk_t_tg.retry")" "$DK_RETRY_WANT"
+check "the 40P01 of a parallel_copy whose caller restarted the sequence its INSERT trigger calls names the loader's RowExclusiveLock on that sequence in the DETAIL it relays from the loader (#2216)" \
+	"$(cat "$DATADIR/dk_t_sq.names") | $(cat "$DATADIR/dk_t_sq.msg")" "names RowExclusiveLock on t_dsq_seq | 40P01 | pgcolumnar.parallel_copy worker N failed: deadlock detected"
+check "a parallel_copy whose caller restarted the sequence its INSERT trigger calls gets 40P01 again after ROLLBACK TO SAVEPOINT, and loads after ROLLBACK (#2216)" \
+	"$(cat "$DATADIR/dk_t_sq.retry")" "$DK_RETRY_WANT"
+check "the 40P01 of a parallel_copy whose caller wrote the fresh columnar table its INSERT trigger writes names the loader's wait for that table's storage-row lock in the DETAIL it relays from the loader (#2216)" \
+	"$(cat "$DATADIR/dk_t_cw.names") | $(cat "$DATADIR/dk_t_cw.msg")" "names ExclusiveLock on the storage of t_dcw_log | 40P01 | pgcolumnar.parallel_copy worker N failed: deadlock detected"
+check "a parallel_copy whose caller wrote the fresh columnar table its INSERT trigger writes gets 40P01 again after ROLLBACK TO SAVEPOINT, and loads after ROLLBACK (#2216)" \
+	"$(cat "$DATADIR/dk_t_cw.retry")" "$DK_RETRY_WANT"
+
+# The coordinator can be the victim too (the review of #2244). On a fresh
+# target its storage-row step waits for another writer's storage-row lock;
+# that writer then waits for a lock the caller holds. Whichever of the caller
+# and the coordinator checks first is chosen. The coordinator's error used to
+# end it before anything was recorded, and the caller reported XX000 "coordinator
+# exited without reporting a result" in 4 of 6 runs. A inserts into t_df3 (no
+# storage row yet), waits until a storage-row lock request queues (class 102),
+# then asks for SHARE on t_df4, which B wrote before its load into t_df3.
+dk_fresh() {	# SESSIONS-DEADLOCK-TIMEOUT (A's and B's) -> "B's error | A's error | time | consistency | prepared"
+	local t0 ms ea eb rows rows4
+	psql_run "DROP TABLE IF EXISTS t_df3, t_df4; CREATE TABLE t_df3 (id int, txt text) USING pgcolumnar;
+	          CREATE TABLE t_df4 (id int, txt text) USING pgcolumnar; INSERT INTO t_df4 VALUES (1, 'a');" >/dev/null
+	dk_sess pcopy_dk_f -c "SET statement_timeout = '20s'" -c "SET deadlock_timeout = '$1'" -c "BEGIN" -c "INSERT INTO t_df3 VALUES (0, 'a')" \
+		-c "DO \$\$ BEGIN FOR i IN 1..400 LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND objsubid = 102 AND NOT granted); PERFORM pg_sleep(0.02); END LOOP; END \$\$" \
+		-c "LOCK TABLE t_df4 IN SHARE MODE" -c "COMMIT" >"$DATADIR/dk_fa.out" &
+	local ap=$!
+	for _ in $(seq 100); do	# A holds t_df3's storage-row lock (class 102)
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+		        WHERE a.application_name = 'pcopy_dk_f' AND l.locktype = 'advisory' AND l.objsubid = 102 AND l.granted")" -ge 1 ] && break
+		sleep 0.05
+	done
+	t0=$(date +%s%N)
+	dk_sess pcopy_dk_g -c "BEGIN" -c "INSERT INTO t_df4 VALUES (2, 'b')" -c "SET deadlock_timeout = '$1'" \
+		-c "SET statement_timeout = '10s'" -c "SELECT pgcolumnar.parallel_copy('t_df3'::regclass, '$F', 2)" -c "COMMIT" >"$DATADIR/dk_fb.out"
+	wait "$ap"
+	ms=$(dk_ms "$t0")
+	ea="$(dk_err "$DATADIR/dk_fa.out")"; eb="$(dk_err "$DATADIR/dk_fb.out")"
+	rows="$(q "SELECT count(*) FROM t_df3")"; rows4="$(q "SELECT count(*) FROM t_df4")"
+	printf 'B %s | A %s | %s | %s | %s prepared\n' "${eb:-committed}" "${ea:-committed}" "$(dk_under "$ms" 5)" \
+		"$(if [ -z "$eb" ] && [ "$rows $rows4" = "5000 2" ]; then echo consistent
+		   elif [ -n "$eb" ] && [ "$rows $rows4" = "1 1" ]; then echo consistent
+		   else echo "t_df3 $rows, t_df4 $rows4"; fi)" "$(q "SELECT count(*) FROM pg_prepared_xacts")"
+}
+dk_fresh_runs() {	# -> one word per run: ok, or what the run read
+	local r got res=""
+	for r in 1 2 3; do
+		got="$(dk_fresh 1s)"
+		case "$got" in
+			"B committed | A 40P01 deadlock detected | under 5 s | consistent | 0 prepared"|\
+			"B 40P01 "*" | A committed | under 5 s | consistent | 0 prepared") res="$res ok" ;;
+			*) res="$res [$got]" ;;
+		esac
+	done
+	echo "${res# }"
+}
+check "a cycle through the coordinator's storage-row step on a fresh target gives 40P01 on one side in each of 3 runs, never XX000, and both tables stay consistent (#2229)" \
+	"$(dk_fresh_runs)" "ok ok ok"
+# With deadlock_timeout at 5 s in both sessions the coordinator's 1 s check runs
+# first, so the coordinator is the victim every time.
+check "when the coordinator is the victim of that cycle (deadlock_timeout 5 s in both sessions), the caller reports its 40P01, not XX000 (#2229)" \
+	"$(dk_fresh 5s)" "B 40P01 pgcolumnar.parallel_copy failed: deadlock detected | A committed | under 5 s | consistent | 0 prepared"
+psql_run "DROP TABLE IF EXISTS t_dsto; CREATE TABLE t_dsto (id int, txt text) USING pgcolumnar;" >/dev/null
+check "parallel_copy into a fresh target whose caller holds ACCESS EXCLUSIVE on pgcolumnar.storage gets 40P01 within 5 s, not XX000 (#2229)" \
+	"$(dk_own "LOCK pgcolumnar.storage IN ACCESS EXCLUSIVE MODE" t_dsto 2)" "40P01 | under 5 s | 0 rows | 0 prepared"
 
 # ---- #2189: every range keeps the file's newline style -----------------------
 # COPY FROM takes the newline style (LF or CRLF) from the file's first line and
@@ -2550,6 +3179,89 @@ check "#2189 probe P5b, a CRLF file whose first byte is a backslash escaping a C
 check "#2189 probe P5b, a CRLF file whose first byte is a backslash escaping a CR / partitioned, 2, 3 and 4 workers: heap COPY's outcome, message and rows" \
 	"$(nl_same "$NL/p5b.txt" part 'txt text, id int')" "2:ok 3:ok 4:ok"
 
+# ---- #2215: projection DDL in the caller's transaction -------------------------
+# add_projection released its SHARE lock before its transaction committed, and
+# drop_projection took only SHARE UPDATE EXCLUSIVE, which no writer waits for. So
+# parallel_copy after either in the same transaction loaded: its loaders run in
+# their own transactions, cannot see the uncommitted projection (or its
+# uncommitted drop), and wrote past it. After add_projection the projection stayed
+# empty and a projection scan answered 0 where the table holds 500; after
+# drop_projection the loaders wrote into storage the caller was deleting. Both now
+# hold their lock to transaction end (SHARE, SHARE ROW EXCLUSIVE), so #2183's
+# own-lock refusal stops the load with 55000 at any worker count, and its HINT
+# names the projection functions. rebuild_projections calls add_projection, so it
+# is refused the same way. Controls: a projection committed before the load, and
+# the refusal's own way out (COPY in the same transaction, after a savepoint),
+# both give the projection every row and the same answer with projection scans
+# on and off. Every load runs under self_lock_copy's 5s statement_timeout.
+#
+# apx_table NAME [PRELOAD] -> a table with stripe_row_limit 1000, so a projection
+# on id plans for a narrow id range; PRELOAD committed rows
+apx_table() {
+	psql_run "DROP TABLE IF EXISTS $1; CREATE TABLE $1 (id int, txt text) USING pgcolumnar;
+		SELECT pgcolumnar.set_options('$1', stripe_row_limit => 1000, chunk_group_row_limit => 500);" >/dev/null
+	[ "${2:-0}" -gt 0 ] && psql_run "INSERT INTO $1 SELECT g, 'pre'||g FROM generate_series(1, $2) g;" >/dev/null
+	return 0
+}
+APX_ADD="SELECT pgcolumnar.add_projection('%s', 'p', columns => ARRAY['id'], sort_key => ARRAY['id'])"
+# apx_answers TABLE -> "plan P|table N|projection N|on N|off N": whether the
+# id-range count plans as a scan of projection p, the table's and projection's row
+# counts, and that count with projection scans on and off
+apx_answers() {
+	psql_run "ANALYZE $1;" >/dev/null
+	pgc_wait_older_xacts	# a plan scans a new projection only past older xids (#2291)
+	local qy="SELECT count(*) FROM $1 WHERE id BETWEEN 1000 AND 1499"
+	printf 'plan %s|table %s|projection %s|on %s|off %s\n' \
+		"$(q "SET pgcolumnar.enable_projection_scan = on; EXPLAIN (COSTS OFF) $qy" | grep -c 'Columnar Projection: p$')" \
+		"$(q "SELECT count(*) FROM $1")" \
+		"$(q "SELECT count(*) FROM pgcolumnar.read_projection('$1', 'p')" 2>&1 | tail -1)" \
+		"$(q "SET pgcolumnar.enable_projection_scan = on; $qy" | tail -1)" \
+		"$(q "SET pgcolumnar.enable_projection_scan = off; $qy" | tail -1)"
+}
+apx_table t_apx2; apx_table t_apx1; apx_table t_apxh; apx_table t_dpx 1000; apx_table t_rbx; apx_table t_apc; apx_table t_apk
+psql_run "$(printf "$APX_ADD" t_dpx);" >/dev/null
+psql_run "INSERT INTO pgcolumnar.projection_declaration VALUES ('t_rbx'::regclass, 'p', ARRAY['id'], ARRAY['id']);" >/dev/null
+check "#2215 premise: t_dpx has a committed projection holding its 1000 rows, and t_rbx a declared projection with no storage, which rebuild_projections materializes" \
+	"$(q "SELECT count(*) FROM pgcolumnar.read_projection('t_dpx', 'p')") $(q "SELECT count(*) FROM pgcolumnar.projection_declaration WHERE rel = 't_rbx'::regclass")/$(q "SELECT count(*) FROM pgcolumnar.projection WHERE storage_id = pgcolumnar.get_storage_id('t_rbx') AND projection_id > 0")" \
+	"1000 1/0"
+apx_hint="$(timeout -s KILL 60 env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" \
+	-U postgres -d "$PGC_DB" -qtA -v ON_ERROR_STOP=1 -c "SET statement_timeout = '5s'" \
+	-c "BEGIN; $(printf "$APX_ADD" t_apxh); SELECT pgcolumnar.parallel_copy('t_apxh'::regclass, '$F', 2); COMMIT;" 2>&1)"
+check "parallel_copy after add_projection in the same transaction is refused with 55000, not loaded past the uncommitted projection (#2215)" \
+	"$(self_lock_copy "$(printf "$APX_ADD" t_apx2)" t_apx2)" \
+	'55000|pgcolumnar.parallel_copy cannot run while this transaction holds ShareLock on "t_apx2"'
+check "parallel_copy with workers => 1 after add_projection in the same transaction is refused with 55000 (#2215)" \
+	"$(self_lock_copy "$(printf "$APX_ADD" t_apx1)" t_apx1 1)" \
+	'55000|pgcolumnar.parallel_copy cannot run while this transaction holds ShareLock on "t_apx1"'
+check "parallel_copy refused after add_projection gives a HINT that names add_projection and drop_projection (#2215)" \
+	"$(sed -n 's/^HINT:  //p' <<<"$apx_hint" | head -1)" \
+	'Run it in a transaction that does not hold that lock, for example before the LOCK TABLE, TRUNCATE, pgcolumnar.add_projection or pgcolumnar.drop_projection, or after COMMIT.'
+check "parallel_copy after drop_projection in the same transaction is refused with 55000, not loaded into the storage being dropped (#2215)" \
+	"$(self_lock_copy "SELECT pgcolumnar.drop_projection('t_dpx', 'p')" t_dpx)" \
+	'55000|pgcolumnar.parallel_copy cannot run while this transaction holds ShareRowExclusiveLock on "t_dpx"'
+check "parallel_copy after rebuild_projections materialized a projection in the same transaction is refused with 55000 (#2215)" \
+	"$(self_lock_copy "SELECT pgcolumnar.rebuild_projections('t_rbx')" t_rbx)" \
+	'55000|pgcolumnar.parallel_copy cannot run while this transaction holds ShareLock on "t_rbx"'
+check "parallel_copy refused after projection DDL loads nothing, leaves t_dpx's projection whole and no prepared transaction (#2215)" \
+	"$(q "SELECT (SELECT count(*) FROM t_apx2) + (SELECT count(*) FROM t_apx1) + (SELECT count(*) FROM t_apxh) + (SELECT count(*) FROM t_rbx)") rows, t_dpx $(q "SELECT count(*) FROM t_dpx")/$(q "SELECT count(*) FROM pgcolumnar.read_projection('t_dpx', 'p')"), $(q "SELECT count(*) FROM pg_prepared_xacts") prepared" \
+	"0 rows, t_dpx 1000/1000, 0 prepared"
+# The issue's own sequence, with the refusal's way out: a savepoint around the
+# parallel_copy, then COPY in the same transaction. Before the fix the load went
+# through in the loaders' own transactions, so ROLLBACK TO did not undo it, the
+# COPY added a second copy of the file, and the projection held only the COPY's.
+apx_seq="$(timeout -s KILL 60 env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" \
+	-U postgres -d "$PGC_DB" -qtA -c "SET statement_timeout = '5s'" -c '\set VERBOSITY verbose' \
+	-c "BEGIN" -c "$(printf "$APX_ADD" t_apc)" -c "SAVEPOINT s" \
+	-c "SELECT pgcolumnar.parallel_copy('t_apc'::regclass, '$F', 2)" \
+	-c "ROLLBACK TO s" -c "COPY t_apc FROM '$F'" -c "COMMIT" 2>&1)"
+check "add_projection then parallel_copy then COPY in one transaction: the load is refused, and the projection holds every row and answers as the table does with projection scans on and off (#2215)" \
+	"$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\): .*$/\1/p' <<<"$apx_seq" | head -1 | grep . || echo "loaded $(grep -m1 -E '^[0-9]+$' <<<"$apx_seq")")|$(apx_answers t_apc)" \
+	"55000|plan 1|table 5000|projection 5000|on 500|off 500"
+psql_run "$(printf "$APX_ADD" t_apk);" >/dev/null
+check "parallel_copy into a table whose projection was committed before the load fills the projection, and answers as the table does with projection scans on and off (#2215)" \
+	"$(self_lock_copy "SELECT 1" t_apk 1)|$(apx_answers t_apk)" \
+	"none|5000|plan 1|table 5000|projection 5000|on 500|off 500"
+
 # ---- #2188: the caller's client_encoding, and characters that hold 0x5C -------
 # COPY FROM reads a server file in the caller's client_encoding. When that is SJIS,
 # BIG5, GBK, GB18030, UHC or JOHAB (the client-only encodings) and the database is
@@ -2754,4 +3466,401 @@ check "#2188 control: a SQL_ASCII database under client_encoding SJIS, 83 5c bef
 	"$(enc_same $ENC_ASCII SJIS "$ENC/ascii.txt" single)" "2:ok 3:ok 4:ok"
 check "#2188 control: a SQL_ASCII database under client_encoding SJIS, 83 5c before a newline, which COPY reads as an escaped newline / partitioned, 2, 3 and 4 workers: heap COPY's outcome, rows and content" \
 	"$(enc_same $ENC_ASCII SJIS "$ENC/ascii.txt" part)" "2:ok 3:ok 4:ok"
+# ---- #2222: a row core COPY refuses before it reads a value ------------------
+# The partitioned splitter reads every row's key before any loader runs. Core COPY
+# checks three things before it reads any column's value: the encoding of the raw
+# bytes (a NUL is never valid), the end-of-data marker \., and the number of
+# fields. A row that breaks one of them used to be refused by the splitter, on its
+# key, with a different SQLSTATE and message than COPY gives. Now the splitter
+# leaves such a row in the current range, and that range's loader raises core's
+# own error. Each file below is 2000 rows, kt (id TAB x<id>) or tk (a<id> TAB id),
+# with row 1200 replaced, and is compared with heap COPY of the same file in the
+# UTF8 database ($ENC_DB): outcome (SQLSTATE and message, with "worker N failed: "
+# taken out), rows, prepared transactions and row hash, with 1, 2 and 4 workers.
+#   bseol   tk  a TAB 1200 backslash LF: the record goes on into row 1201, so it
+#               has 3 fields (22P04 extra data)
+#   extragk kt  1200x TAB x TAB extra: 3 fields, and the key is not a number
+#   eodkey  kt  1200\. TAB x: \. inside the key (22P04)
+#   mbraw   kt  12, a raw c3, 00: not UTF-8 (22021)
+#   mbsplit kt  1200\xc3, then a raw a9: not UTF-8 (22021)
+#   nulpre  tk  a NUL b TAB 1200: a raw NUL before the key (22021)
+#   nulkey  kt  12 NUL 00: a raw NUL inside the key, whose 12 is out of order (22021)
+#   toofew  tk  a: 1 field (22P04 missing data for column "id")
+#   eodgk   kt  12x TAB foo\. LF: PG 17 and older end the line at \., so they
+#               read the key and refuse it (22P02); PG 18 refuses the \. (22P04)
+#
+# The rule must not fire on a row COPY loads. Each control below is a file COPY
+# loads whole, sorted but for one row, key 0, in place of row 1200, which has the
+# shape named. The splitter must read that row's key and refuse the order (22000);
+# a row it wrongly left for core would load instead. 1 worker.
+#   cesctab  0 TAB a backslash TAB b: an escaped TAB is not a field end
+#   cbsdot   0 TAB a, two backslashes, .b: an escaped backslash before a dot is
+#            not \.
+#   ccont    0 TAB a backslash LF b: one record over two lines
+#   clatin1  0 TAB caf e9 under client_encoding LATIN1: valid there, not in UTF8
+#   cgen     plain, into a table with a stored generated column, which COPY skips
+#   cdrop    plain, into a table with a dropped column
+#   ceodlf   0 TAB x\. LF: PG 17 and older end the line at the \. and load the
+#            row, so the splitter must read its key; PG 18 refuses the \., and
+#            the outcome is heap COPY's
+#   ceodcrlf the same in a file with CRLF line ends, the row ending x\. CR LF
+MAL="$DATADIR/mal"; mkdir -p "$MAL"; chmod 755 "$MAL"
+mal_gen() {	# NAME kt|ktcrlf|tk|tkcrlf ROW: writes $MAL/NAME.txt, 2000 rows of the shape with row 1200 printf ROW
+	local f="$MAL/$1.txt" fmt
+	case "$2" in kt) fmt='%d\tx%d\n' ;; ktcrlf) fmt='%d\tx%d\r\n' ;; tkcrlf) fmt='a%d\t%d\r\n' ;; *) fmt='a%d\t%d\n' ;; esac
+	{ awk -v fmt="$fmt" 'BEGIN { for (i = 1; i < 1200; i++) printf fmt, i, i }'
+	  printf "$3"
+	  awk -v fmt="$fmt" 'BEGIN { for (i = 1201; i <= 2000; i++) printf fmt, i, i }'; } >"$f"
+	chmod 644 "$f"
+}
+mal_gen bseol tk 'a\t1200\\\n'
+mal_gen extragk kt '1200x\tx\textra\n'
+mal_gen eodkey kt '1200\\.\tx\n'
+mal_gen mbraw kt '12\xc300\tx\n'
+mal_gen mbsplit kt '1200\\xc3\xa9\tx\n'
+mal_gen nulpre tk 'a\x00b\t1200\n'
+mal_gen nulkey kt '12\x0000\tx\n'
+mal_gen toofew tk 'a\n'
+mal_gen eodgk kt '12x\tfoo\\.\n'
+mal_gen cesctab kt '0\ta\\\tb\n'
+mal_gen cbsdot kt '0\ta\\\\.b\n'
+mal_gen ccont kt '0\ta\\\nb\n'
+mal_gen clatin1 kt '0\tcaf\xe9\n'
+mal_gen cplain kt '0\tx\n'
+mal_gen ceodlf kt '0\tx\\.\n'
+mal_gen ceodcrlf ktcrlf '0\tx\\.\r\n'
+[ "$(id -u)" = "0" ] && chown -R postgres "$MAL"
+mal_cols() {	# kt|tk -> the column list for that shape
+	if [ "$1" = kt ]; then echo "id int, txt text"; else echo "txt text, id int"; fi
+}
+mal_order() {	# CLIENT_ENCODING PATH [SQL] -> enc_outcome of a 1-worker load of PATH into t_enc,
+	# 8 partitions of $ENC_COLS, after SQL (run on the new t_enc)
+	enc_target "$ENC_DB" part
+	[ -n "${3:-}" ] && PGC_DB=$ENC_DB psql_run "$3" >/dev/null
+	enc_outcome "$ENC_DB" "$1" "SELECT pgcolumnar.parallel_copy('t_enc'::regclass, '$2', 1)" t_enc
+}
+if [ "${_srv:-0}" -ge 180000 ]; then _eodgk_want="22P04"; else _eodgk_want="22P02"; fi
+_mal_heap=""
+for _m in bseol:tk extragk:kt eodkey:kt mbraw:kt mbsplit:kt nulpre:tk nulkey:kt toofew:tk eodgk:kt; do
+	_mal_heap="$_mal_heap $(ENC_COLS="$(mal_cols "${_m#*:}")" enc_heap "$ENC_DB" UTF8 "$MAL/${_m%%:*}.txt" | cut -d'|' -f1)"
+done
+check "#2222 premise: heap COPY in a UTF8 database refuses bseol, extragk and eodkey with 22P04, mbraw, mbsplit, nulpre and nulkey with 22021, toofew with 22P04, and eodgk with 22P02 on PG 17 and older and 22P04 on PG 18 and newer; the database is UTF8 and nulkey's row 1200 is 31 32 00 30 30" \
+	"${_mal_heap# } $(PGC_DB=$ENC_DB q "SELECT pg_encoding_to_char(encoding) FROM pg_database WHERE datname = current_database()") $(od -An -tx1 -j "$(( $(head -n 1199 "$MAL/nulkey.txt" | wc -c) ))" -N 5 "$MAL/nulkey.txt" | tr -d ' ')" \
+	"22P04 22P04 22P04 22021 22021 22021 22021 22P04 $_eodgk_want UTF8 3132003030"
+check "#2222 a record that runs on into the next line and so has an extra field, its key unreadable / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+	"$(ENC_COLS="txt text, id int" enc_same "$ENC_DB" UTF8 "$MAL/bseol.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+check "#2222 an extra field and a key that is not a number / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+	"$(enc_same "$ENC_DB" UTF8 "$MAL/extragk.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+check "#2222 an end-of-data marker inside the key / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+	"$(enc_same "$ENC_DB" UTF8 "$MAL/eodkey.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+check "#2222 a raw byte that is not UTF-8 inside the key / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+	"$(enc_same "$ENC_DB" UTF8 "$MAL/mbraw.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+check "#2222 a hex escape then a raw byte that is not UTF-8 in the key / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+	"$(enc_same "$ENC_DB" UTF8 "$MAL/mbsplit.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+check "#2222 a raw NUL in the field before the key / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+	"$(ENC_COLS="txt text, id int" enc_same "$ENC_DB" UTF8 "$MAL/nulpre.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+check "#2222 a raw NUL inside the key, before which the key is out of order / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+	"$(enc_same "$ENC_DB" UTF8 "$MAL/nulkey.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+check "#2222 a row with too few fields to reach the key / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+	"$(ENC_COLS="txt text, id int" enc_same "$ENC_DB" UTF8 "$MAL/toofew.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+check "#2222 an end-of-data marker then LF after the last field, the key not a number / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+	"$(enc_same "$ENC_DB" UTF8 "$MAL/eodgk.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+
+if [ "${_srv:-0}" -ge 180000 ]; then _ceodlf_heap="22P04"; else _ceodlf_heap="loaded"; fi
+_mal_c=""
+for _m in cesctab:UTF8 cbsdot:UTF8 ccont:UTF8 clatin1:LATIN1 cplain:UTF8; do
+	_mal_c="$_mal_c $(enc_heap "$ENC_DB" "${_m#*:}" "$MAL/${_m%%:*}.txt" | cut -d'|' -f1,2) $(enc_row "$ENC_DB" 0)"
+done
+_mal_c="$_mal_c $(enc_heap "$ENC_DB" UTF8 "$MAL/ceodlf.txt" | cut -d'|' -f1) $(enc_heap "$ENC_DB" UTF8 "$MAL/ceodcrlf.txt" | cut -d'|' -f1)"
+check "#2222 premise: heap COPY loads cesctab, cbsdot, ccont, clatin1 (under LATIN1) and cplain 2000 rows each, storing row 0's txt as 61 09 62, 61 5c 2e 62, 61 0a 62, 63 61 66 c3 a9 and 78; on ceodlf and ceodcrlf it loads on PG 17 and older and refuses with 22P04 on PG 18 and newer" \
+	"${_mal_c# }" "loaded|2000 rows 610962 loaded|2000 rows 615c2e62 loaded|2000 rows 610a62 loaded|2000 rows 636166c3a9 loaded|2000 rows 78 $_ceodlf_heap $_ceodlf_heap"
+_mal_sorted="22000|input file is not sorted ascending by the partition key|0 rows|0 prepared"
+check "#2222 control: an escaped TAB in the field after the key, on a row out of order / partitioned, 1 worker: the splitter reads the key and refuses the order (22000)" \
+	"$(mal_order UTF8 "$MAL/cesctab.txt")" "$_mal_sorted"
+check "#2222 control: an escaped backslash before a dot, on a row out of order / partitioned, 1 worker: the splitter reads the key and refuses the order (22000)" \
+	"$(mal_order UTF8 "$MAL/cbsdot.txt")" "$_mal_sorted"
+check "#2222 control: a record over two lines, out of order / partitioned, 1 worker: the splitter reads the key and refuses the order (22000)" \
+	"$(mal_order UTF8 "$MAL/ccont.txt")" "$_mal_sorted"
+check "#2222 control: a byte valid in the caller's LATIN1 but not in the UTF8 database, on a row out of order / partitioned, 1 worker: the splitter reads the key and refuses the order (22000)" \
+	"$(mal_order LATIN1 "$MAL/clatin1.txt")" "$_mal_sorted"
+check "#2222 control: a stored generated column, which COPY skips, and a row out of order / partitioned, 1 worker: the splitter reads the key and refuses the order (22000)" \
+	"$(ENC_COLS="id int, txt text, g int GENERATED ALWAYS AS (id * 2) STORED" mal_order UTF8 "$MAL/cplain.txt")" "$_mal_sorted"
+check "#2222 control: a dropped column, which COPY skips, and a row out of order / partitioned, 1 worker: the splitter reads the key and refuses the order (22000)" \
+	"$(ENC_COLS="id int, gone int, txt text" mal_order UTF8 "$MAL/cplain.txt" "ALTER TABLE t_enc DROP COLUMN gone")" "$_mal_sorted"
+if [ "${_srv:-0}" -ge 180000 ]; then _ceodlf_want="22P04|end-of-copy marker is not alone on its line|0 rows|0 prepared"; else _ceodlf_want="$_mal_sorted"; fi
+check "#2222 control: an end-of-data marker then LF after the last field, on a row out of order / partitioned, 1 worker: on PG 17 and older, where COPY loads the row, the splitter reads the key and refuses the order (22000); on PG 18, COPY's 22P04" \
+	"$(mal_order UTF8 "$MAL/ceodlf.txt")" "$_ceodlf_want"
+check "#2222 control: an end-of-data marker then CR LF after the last field, in a file with CRLF line ends, on a row out of order / partitioned, 1 worker: on PG 17 and older, where COPY loads the row, the splitter reads the key and refuses the order (22000); on PG 18, COPY's 22P04" \
+	"$(mal_order UTF8 "$MAL/ceodcrlf.txt")" "$_ceodlf_want"
+# A row COPY refuses must not stop the sort check for the rows after it (review of
+# #2259, mutant N4 there). badunsorted.txt: rows 1 to 2000 of id TAB x<id>, sorted,
+# but row 1200 is 1200 with no TAB (COPY refuses it before it reads a value) and
+# row 1600 is 0 TAB x, out of order. The splitter leaves row 1200 for its loader
+# and must still refuse row 1600 (22000), before any loader runs. Loaded with 1, 2
+# and 4 workers into 4 partitions at 500, 1000 and 1500. A splitter that stopped
+# checking would put row 1600 in a range that does not own its partition: with 4
+# workers two loaders then write one partition and the load waits on itself, so
+# enc_outcome's 60 s statement_timeout bounds it.
+awk 'BEGIN { for (i = 1; i <= 2000; i++) if (i == 1200) printf "1200\n"; else if (i == 1600) printf "0\tx\n"; else printf "%d\tx%d\n", i, i }' >"$MAL/badunsorted.txt"
+chmod 644 "$MAL/badunsorted.txt"
+[ "$(id -u)" = "0" ] && chown postgres "$MAL/badunsorted.txt"
+mal_bu_target() {	# -> (re)creates t_bu (id int, txt text), 4 columnar partitions at 500, 1000 and 1500, empty
+	PGC_DB=$ENC_DB psql_run "DROP TABLE IF EXISTS t_bu CASCADE; CREATE TABLE t_bu (id int, txt text) PARTITION BY RANGE (id);
+	  CREATE TABLE t_bu_a PARTITION OF t_bu FOR VALUES FROM (MINVALUE) TO (500) USING pgcolumnar;
+	  CREATE TABLE t_bu_b PARTITION OF t_bu FOR VALUES FROM (500) TO (1000) USING pgcolumnar;
+	  CREATE TABLE t_bu_c PARTITION OF t_bu FOR VALUES FROM (1000) TO (1500) USING pgcolumnar;
+	  CREATE TABLE t_bu_d PARTITION OF t_bu FOR VALUES FROM (1500) TO (MAXVALUE) USING pgcolumnar;" >/dev/null
+}
+_bu_res=""
+for _w in 1 2 4; do
+	mal_bu_target
+	_bu_res="$_bu_res $_w:$(enc_outcome "$ENC_DB" UTF8 "SELECT pgcolumnar.parallel_copy('t_bu'::regclass, '$MAL/badunsorted.txt', $_w)" t_bu)"
+done
+check "#2222 premise: heap COPY refuses badunsorted.txt with 22P04 missing data for column txt (row 1200 has no TAB); its row 1600 is 30 09 78" \
+	"$(enc_heap "$ENC_DB" UTF8 "$MAL/badunsorted.txt" | cut -d'|' -f1,2) $(sed -n 1600p "$MAL/badunsorted.txt" | od -An -tx1 -N 3 | tr -d ' ')" \
+	"22P04|missing data for column \"txt\" 300978"
+check "#2222 a row COPY refuses, then a row out of order / partitioned at 500, 1000 and 1500, 1, 2 and 4 workers: the splitter still refuses the order (22000), 0 rows, no prepared transaction" \
+	"${_bu_res# }" "1:$_mal_sorted 2:$_mal_sorted 4:$_mal_sorted"
+# ---- #2260: a key followed by \. and a line end, on PG 15 to 17 -----------------
+# PG 15 to 17 end a line at an unescaped \. that a CR or LF follows, keep what came
+# before it, and go on reading the next line (copyfromparse.c, CopyReadLineText).
+# So a row a TAB 1200\. LF loads with key 1200. The splitter's key reader read the
+# key as 1200. (the \. as an escaped dot) and refused the load with 22P02, where
+# heap COPY loads it. With the wrong line end for the file, core refuses the \.
+# (22P04), and the splitter gave 22P02 there too. Each file is tk (a<id> TAB id),
+# 2000 rows, row 1200 replaced, compared with heap COPY in the UTF8 database with
+# 1, 2 and 4 workers (outcome, message, rows, prepared transactions, row hash):
+#   eodlfk    a TAB 1200\. LF, LF line ends: COPY loads it
+#   eodcrlfk  a TAB 1200\. CR LF, CRLF line ends: COPY loads it
+#   eodcrk    a TAB 1200\. CR LF, LF line ends: COPY refuses the \. (22P04)
+#   eodlfcrlf a TAB 1200\. LF, CRLF line ends: COPY refuses the \. (22P04)
+#   eodnullk  a TAB \N\. LF: COPY reads a NULL key, which no partition takes
+#             (23514); the key reader must end the field before the \., or it
+#             reads \N\. as a value and refuses it with 22P02
+#   ceodk     a TAB 0\. LF in place of row 1200, a control: the splitter must read
+#             the key and refuse the order (22000), 1 worker. Leaving every such
+#             row for the loader would pass the checks above, and would put a row
+#             in a range that may not own its partition (#2222's N4)
+# PG 18 refuses \. anywhere but alone on its line, and #2222's checks cover that,
+# so these checks are SKIPs on 18 and later. The major is asserted first.
+if ! pgc_is_number "${PGC_MAJOR:-}"; then
+	for _n in "#2260 premise: heap COPY loads eodlfk and eodcrlfk 2000 rows each, row a with id 1200, refuses eodcrk and eodlfcrlf with 22P04 end-of-copy marker does not match previous newline style, and loads eodnullk 2000 rows, row a with a NULL id; row 1200 of each file is the bytes named" \
+		"#2260 an end-of-data marker then LF after the key, the last field / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+		"#2260 an end-of-data marker then CR LF after the key, the last field, in a file with CRLF line ends / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+		"#2260 an end-of-data marker then CR LF after the key, in a file with LF line ends / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+		"#2260 an end-of-data marker then LF after the key, in a file with CRLF line ends / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+		"#2260 a NULL marker then an end-of-data marker and LF as the key / partitioned, 1, 2 and 4 workers: the key is NULL, as COPY reads it, and the loader refuses the row (23514), 0 rows, no prepared transaction" \
+		"#2260 control: an end-of-data marker then LF after the key, on a row out of order / partitioned, 1 worker: the splitter reads the key, 0, and refuses the order (22000)"; do
+		check "$_n" "unreadable server major [${PGC_MAJOR:-<none>}]" "a server major to gate on"
+	done
+elif [ "$PGC_MAJOR" -lt 18 ]; then
+	mal_gen eodlfk tk 'a\t1200\\.\n'
+	mal_gen eodcrlfk tkcrlf 'a\t1200\\.\r\n'
+	mal_gen eodcrk tk 'a\t1200\\.\r\n'
+	mal_gen eodlfcrlf tkcrlf 'a\t1200\\.\n'
+	mal_gen eodnullk tk 'a\t\\N\\.\n'
+	mal_gen ceodk tk 'a\t0\\.\n'
+	[ "$(id -u)" = "0" ] && chown postgres "$MAL"/eod*k.txt "$MAL"/eodlfcrlf.txt "$MAL"/ceodk.txt
+	_e2260_row() {	# NAME -> row 1200 of $MAL/NAME.txt as hex bytes, its line end included
+		head -n 1200 "$MAL/$1.txt" | tail -n 1 | od -An -tx1 | tr -d ' \n'
+	}
+	_e2260_p=""
+	for _m in eodlfk eodcrlfk; do
+		_e2260_p="$_e2260_p $(ENC_COLS="txt text, id int" enc_heap "$ENC_DB" UTF8 "$MAL/$_m.txt" | cut -d'|' -f1,2) $(PGC_DB=$ENC_DB q "SELECT id FROM h_enc WHERE txt = 'a'")"
+	done
+	for _m in eodcrk eodlfcrlf; do
+		_e2260_p="$_e2260_p $(ENC_COLS="txt text, id int" enc_heap "$ENC_DB" UTF8 "$MAL/$_m.txt" | cut -d'|' -f1,2)"
+	done
+	_e2260_p="$_e2260_p $(ENC_COLS="txt text, id int" enc_heap "$ENC_DB" UTF8 "$MAL/eodnullk.txt" | cut -d'|' -f1,2) $(PGC_DB=$ENC_DB q "SELECT count(*) FROM h_enc WHERE txt = 'a' AND id IS NULL")"
+	for _m in eodlfk eodcrlfk eodcrk eodlfcrlf eodnullk; do
+		_e2260_p="$_e2260_p $(_e2260_row "$_m")"
+	done
+	_e2260_m='22P04|end-of-copy marker does not match previous newline style'
+	check "#2260 premise: heap COPY loads eodlfk and eodcrlfk 2000 rows each, row a with id 1200, refuses eodcrk and eodlfcrlf with 22P04 end-of-copy marker does not match previous newline style, and loads eodnullk 2000 rows, row a with a NULL id; row 1200 of each file is the bytes named" "${_e2260_p# }" \
+		"loaded|2000 rows 1200 loaded|2000 rows 1200 $_e2260_m $_e2260_m loaded|2000 rows 1 6109313230305c2e0a 6109313230305c2e0d0a 6109313230305c2e0d0a 6109313230305c2e0a 61095c4e5c2e0a"
+	check "#2260 an end-of-data marker then LF after the key, the last field / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" "$(ENC_COLS="txt text, id int" enc_same "$ENC_DB" UTF8 "$MAL/eodlfk.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+	check "#2260 an end-of-data marker then CR LF after the key, the last field, in a file with CRLF line ends / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" "$(ENC_COLS="txt text, id int" enc_same "$ENC_DB" UTF8 "$MAL/eodcrlfk.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+	check "#2260 an end-of-data marker then CR LF after the key, in a file with LF line ends / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" "$(ENC_COLS="txt text, id int" enc_same "$ENC_DB" UTF8 "$MAL/eodcrk.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+	check "#2260 an end-of-data marker then LF after the key, in a file with CRLF line ends / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" "$(ENC_COLS="txt text, id int" enc_same "$ENC_DB" UTF8 "$MAL/eodlfcrlf.txt" part 1 2 4)" "1:ok 2:ok 4:ok"
+	_e2260_n=""
+	for _w in 1 2 4; do
+		ENC_COLS="txt text, id int" enc_target "$ENC_DB" part
+		_e2260_n="$_e2260_n $_w:$(enc_outcome "$ENC_DB" UTF8 "SELECT pgcolumnar.parallel_copy('t_enc'::regclass, '$MAL/eodnullk.txt', $_w)" t_enc)"
+	done
+	_e2260_w='23514|no partition of relation "t_enc" found for row|0 rows|0 prepared'
+	check "#2260 a NULL marker then an end-of-data marker and LF as the key / partitioned, 1, 2 and 4 workers: the key is NULL, as COPY reads it, and the loader refuses the row (23514), 0 rows, no prepared transaction" "${_e2260_n# }" "1:$_e2260_w 2:$_e2260_w 4:$_e2260_w"
+	check "#2260 control: an end-of-data marker then LF after the key, on a row out of order / partitioned, 1 worker: the splitter reads the key, 0, and refuses the order (22000)" \
+		"$(ENC_COLS="txt text, id int" mal_order UTF8 "$MAL/ceodk.txt")" "$_mal_sorted"
+else
+	for _n in "#2260 premise: heap COPY loads eodlfk and eodcrlfk 2000 rows each, row a with id 1200, refuses eodcrk and eodlfcrlf with 22P04 end-of-copy marker does not match previous newline style, and loads eodnullk 2000 rows, row a with a NULL id; row 1200 of each file is the bytes named" \
+		"#2260 an end-of-data marker then LF after the key, the last field / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+		"#2260 an end-of-data marker then CR LF after the key, the last field, in a file with CRLF line ends / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+		"#2260 an end-of-data marker then CR LF after the key, in a file with LF line ends / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+		"#2260 an end-of-data marker then LF after the key, in a file with CRLF line ends / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content" \
+		"#2260 a NULL marker then an end-of-data marker and LF as the key / partitioned, 1, 2 and 4 workers: the key is NULL, as COPY reads it, and the loader refuses the row (23514), 0 rows, no prepared transaction" \
+		"#2260 control: an end-of-data marker then LF after the key, on a row out of order / partitioned, 1 worker: the splitter reads the key, 0, and refuses the order (22000)"; do
+		check_skip "$_n" "SKIP  $_n (PostgreSQL $PGC_MAJOR refuses \\. anywhere but alone on its line; 15 to 17 end the line there)" \
+			"PostgreSQL $PGC_MAJOR refuses \\. anywhere but alone on its line"
+	done
+fi
+# ---- #2093: the documented slot figure is the smallest that loads ---------------
+# Each page that covers parallel_copy gives the slot rule ("the worker count plus
+# one, plus the slots the server's own background workers hold") and a figure:
+# "four workers need 7". The figure is read from every page. Then this cluster is
+# restarted one slot short of it, where a four-worker load must fail to register a
+# loader, and at the figure, where it must load. Measured by hand on PG15 to PG19:
+# 6 fails, 7 loads (OffgridwithJD's review of #2159, mutant M10). These checks
+# restart the cluster, so they run last.
+SLOT_PAGES="how-to.md user-guide.md sql-reference.md limitations.md best-practices.md"
+slot_figure() {	# slot_figure PAGE -> its four-worker figure, "no-rule" or "no-figure"
+	local t f
+	t="$(tr -s '\n ' '  ' < "$PGC_SRCDIR/docs/$1")"
+	case "$t" in *"the worker count plus one, plus the slots"*) ;; *) echo "no-rule"; return ;; esac
+	f="$(grep -oE 'four workers need [0-9]+' <<<"$t" | grep -oE '[0-9]+$' | sort -u | paste -sd, -)"
+	echo "${f:-no-figure}"
+}
+SLOT_FIG="$(slot_figure how-to.md)"
+_slot_got="" _slot_want=""
+for _p in $SLOT_PAGES; do
+	_slot_got="$_slot_got${_slot_got:+ }$_p:$(slot_figure "$_p")"
+	if [[ "$SLOT_FIG" =~ ^[0-9]+$ ]]; then _slot_want="$_slot_want${_slot_want:+ }$_p:$SLOT_FIG"
+	else _slot_want="$_slot_want${_slot_want:+ }$_p:a-figure"; fi
+done
+check "every page that covers parallel_copy gives the slot rule and the same four-worker figure" \
+	"$_slot_got" "$_slot_want"
+# The figure is the sum the pages give: four loaders, one coordinator, and the
+# slots the server's own workers "hold". A page that says "hold one slot" and
+# keeps "need 7" adds up to 6, which is refused (OffgridwithJD's note on #2159).
+slot_sum() {	# slot_sum PAGE -> "ok", or the sum the page gives against its figure
+	local t n f
+	t="$(tr -s '\n ' '  ' < "$PGC_SRCDIR/docs/$1")"
+	n="$(sed -nE 's/.*workers hold ([a-z]+) slots?.*/\1/p' <<<"$t")"
+	case "$n" in one) n=1 ;; two) n=2 ;; three) n=3 ;; four) n=4 ;; *) echo "no-hold"; return ;; esac
+	f="$(slot_figure "$1")"
+	[ "$((4 + 1 + n))" = "$f" ] && echo ok || echo "4+1+$n!=$f"
+}
+_sum_got="" _sum_want=""
+for _p in $SLOT_PAGES; do
+	_sum_got="$_sum_got${_sum_got:+ }$_p:$(slot_sum "$_p")"
+	_sum_want="$_sum_want${_sum_want:+ }$_p:ok"
+done
+check "every page's four-worker figure is four loaders plus a coordinator plus the slots it says the server's workers hold" \
+	"$_sum_got" "$_sum_want"
+# Four pages say max_prepared_transactions must be "at least the worker count".
+# Main said "above", and putting that back stayed green while the boundary arms
+# below pinned only the code (OffgridwithJD's B2 on #2159 at 06fd1c10). So read
+# the rule on every page that names the setting. best-practices.md does not.
+prep_rule() {	# prep_rule PAGE -> "at-least", "no-rule", or "not-named"
+	local t
+	t="$(tr -s '\n ' '  ' < "$PGC_SRCDIR/docs/$1")"
+	case "$t" in *'`max_prepared_transactions`'*) ;; *) echo "not-named"; return ;; esac
+	if grep -qE '`max_prepared_transactions` (to )?at least the worker count' <<<"$t"; then echo "at-least"; else echo "no-rule"; fi
+}
+_prep_got=""
+for _p in $SLOT_PAGES; do _prep_got="$_prep_got${_prep_got:+ }$_p:$(prep_rule "$_p")"; done
+check "every page that states the max_prepared_transactions rule says at least the worker count" \
+	"$_prep_got" "how-to.md:at-least user-guide.md:at-least sql-reference.md:at-least limitations.md:at-least best-practices.md:not-named"
+# slots_load SLOTS -> rows a four-worker load returns at max_worker_processes = SLOTS;
+# "refused" for SQLSTATE 53000 with the loader message (the caller reports the
+# coordinator's error as "pgcolumnar.parallel_copy failed: ..."), "coordinator refused" for
+# 53000 with the coordinator message, or "SQLSTATE nnnnn: message" for any other
+# error. The text alone is pgcolumnar's own, so the SQLSTATE is matched too (#2204).
+slots_load() {
+	[[ "$1" =~ ^[0-9]+$ ]] || { echo "no documented figure"; return; }
+	psql_admin "ALTER SYSTEM SET max_worker_processes = $1;" >/dev/null
+	pgc_pg "pg_ctl -D '$PGC_PGDATA' -l '$PGC_LOGFILE' restart -w -o '-p $PGC_PORT'" >/dev/null 2>&1 \
+		|| { echo "restart failed"; return; }
+	local now out
+	now="$(q "SHOW max_worker_processes")"
+	[ "$now" = "$1" ] || { echo "max_worker_processes is [$now], not $1"; return; }
+	psql_run "TRUNCATE t_doc;"
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -At -v VERBOSITY=verbose -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -c "SELECT pgcolumnar.parallel_copy('t_doc'::regclass, '$F_DOC', 4)" 2>&1 | grep -m1 -E '^[0-9]+$|ERROR')"
+	case "$out" in
+	*"ERROR:  53000: pgcolumnar.parallel_copy failed: could not register pgcolumnar parallel_copy loader "[1-4]" of 4") echo "refused" ;;
+	*"ERROR:  53000: could not register pgcolumnar parallel_copy coordinator") echo "coordinator refused" ;;
+	*"ERROR:  "[0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]:*) echo "SQLSTATE ${out#*ERROR:  }" ;;
+	*) echo "${out:-no output}" ;;
+	esac
+}
+# With no slot free at all, the coordinator is the worker that fails to register,
+# and its message names the coordinator, not a loader. The server's own workers
+# hold two slots (the pages' figure: 4 + 1 + 2 = 7), so at max_worker_processes = 2
+# none is left (#2204). The pages quote both messages.
+refusal_quotes() {	# refusal_quotes PAGE -> "both", or which of the two messages it lacks
+	local t m acc=""
+	t="$(tr -s '\n ' '  ' < "$PGC_SRCDIR/docs/$1")"
+	for m in coordinator loader; do
+		case "$t" in *"\"could not register pgcolumnar parallel_copy $m"*) ;; *) acc="$acc${acc:+,}no-$m" ;; esac
+	done
+	case "$t" in *"SQLSTATE 53000"*) ;; *) acc="$acc${acc:+,}no-53000" ;; esac
+	echo "${acc:-both}"
+}
+check "the pages that quote the slot refusal quote the coordinator and the loader message with SQLSTATE 53000" \
+	"best-practices.md:$(refusal_quotes best-practices.md) limitations.md:$(refusal_quotes limitations.md)" \
+	"best-practices.md:both limitations.md:both"
+check "four workers are refused with SQLSTATE 53000 and the coordinator message at max_worker_processes = 2" \
+	"$(slots_load 2)" "coordinator refused"
+_short=""; [[ "$SLOT_FIG" =~ ^[0-9]+$ ]] && _short=$((SLOT_FIG - 1))
+check "four workers fail to register a loader one slot short of the documented figure" \
+	"$(slots_load "$_short")" "refused"
+check "four workers load at the documented figure" \
+	"$(slots_load "$SLOT_FIG")" "5000"
+# conf_load NAME VALUE -> restart with NAME = VALUE (max_worker_processes stays at
+# the documented figure) and load with four workers: the row count, or the error's
+# SQLSTATE as "SQLSTATE nnnnn".
+# A third argument "auto" omits the worker count, so the function picks it.
+conf_load() {
+	local call="'t_doc'::regclass, '$F_DOC', 4"
+	[ "${3:-}" = auto ] && call="'t_doc'::regclass, '$F_DOC'"
+	psql_admin "ALTER SYSTEM SET $1 = $2;" >/dev/null
+	pgc_pg "pg_ctl -D '$PGC_PGDATA' -l '$PGC_LOGFILE' restart -w -o '-p $PGC_PORT'" >/dev/null 2>&1 \
+		|| { echo "restart failed"; return; }
+	local now out
+	now="$(q "SHOW $1")"
+	[ "$now" = "$2" ] || { echo "$1 is [$now], not $2"; return; }
+	psql_run "TRUNCATE t_doc;"
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -At -v VERBOSITY=verbose -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -c "SELECT pgcolumnar.parallel_copy($call)" 2>&1 | grep -m1 -E '^[0-9]+$|ERROR')"
+	case "$out" in
+	*"ERROR:  "[0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z][0-9A-Z]:*) echo "SQLSTATE $(sed -E 's/.*ERROR:  ([0-9A-Z]{5}):.*/\1/' <<<"$out")" ;;
+	*) echo "${out:-no output}" ;;
+	esac
+}
+# best-practices.md says max_parallel_workers does not limit the load. Main said a
+# load needs a slot in it, and a revert of the sentence stayed green (OffgridwithJD's
+# mutant D2 on #2159). So read the sentence, and load at max_parallel_workers = 0.
+_mpw_says="no-sentence"
+case "$(tr -s '\n ' '  ' < "$PGC_SRCDIR/docs/best-practices.md")" in
+*'`max_parallel_workers` does not limit the load'*) _mpw_says="says-so" ;;
+esac
+check "best-practices.md says max_parallel_workers does not limit the load, and four workers load at max_parallel_workers = 0" \
+	"$_mpw_says $(conf_load max_parallel_workers 0)" "says-so 5000"
+# With workers omitted, the count is half of max_parallel_workers, so that setting
+# does limit an auto load (OffgridwithJD's B1 on #2159 at 06fd1c10). The pages say
+# so. max_worker_processes is at the figure, where four workers fit and five do
+# not: an auto load loads at max_parallel_workers = 8 (four workers) and is refused
+# for a slot at 10 (five) and at 16 (eight; max_prepared_transactions is 8).
+AUTO_PAGES="how-to.md sql-reference.md best-practices.md"
+_auto_says=""
+for _p in $AUTO_PAGES; do
+	case "$(tr -s '\n ' '  ' < "$PGC_SRCDIR/docs/$_p")" in
+	*'With `workers` omitted, the worker count is half of `max_parallel_workers`'*) _auto_says="$_auto_says${_auto_says:+ }$_p:says-so" ;;
+	*) _auto_says="$_auto_says${_auto_says:+ }$_p:no-sentence" ;;
+	esac
+done
+check "the pages say an auto load uses half of max_parallel_workers, and it loads at 8 and is refused at 10 and 16" \
+	"$_auto_says | $(conf_load max_parallel_workers 8 auto) $(conf_load max_parallel_workers 10 auto) $(conf_load max_parallel_workers 16 auto)" \
+	"how-to.md:says-so sql-reference.md:says-so best-practices.md:says-so | 5000 SQLSTATE 53000 SQLSTATE 53000"
+psql_admin "ALTER SYSTEM RESET max_parallel_workers;" >/dev/null
+# The pages say max_prepared_transactions must be at least the worker count. The
+# guard is "max_prepared < workers" (src/columnar_parallel_copy.c). Every other
+# check runs at 8, so "<=" stayed green (OffgridwithJD's note S1 on #2159).
+check "four workers load at max_prepared_transactions = 4, the worker count" \
+	"$(conf_load max_prepared_transactions 4)" "5000"
+check "four workers are refused with SQLSTATE 55000 at max_prepared_transactions = 3" \
+	"$(conf_load max_prepared_transactions 3)" "SQLSTATE 55000"
+psql_admin "ALTER SYSTEM RESET max_prepared_transactions;" >/dev/null
+psql_admin "ALTER SYSTEM RESET max_worker_processes;" >/dev/null
+
 pgc_summary

@@ -148,8 +148,9 @@ A method that does not work belongs in limitations.md, with its own evidence.
   fetch that checks the snapshot. An index-only answer therefore never returns a
   row the snapshot cannot see. On by default (`pgcolumnar.enable_index_only_scan`).
 
-Index methods that build but that no plan uses are described in
-[limitations](limitations.md#gin-and-brin-build-and-no-plan-can-use-them).
+GIN and BRIN indexes, and btree conditions combined with BitmapOr and BitmapAnd,
+are read through bitmap heap scans (#2108). How they differ from heap is described
+in [limitations](limitations.md#gin-and-brin-are-read-through-bitmap-heap-scans).
 
 ## Projections
 
@@ -268,8 +269,10 @@ and writes continue.
 
 ## Parallel bulk ingest
 
-- `pgcolumnar.parallel_copy(target, path [, workers [, dedup]])` loads a COPY text
-  file with several background workers at once, as one atomic operation. It
+- `pgcolumnar.parallel_copy(target, path [, workers [, dedup]] [, COPY options])`
+  loads a COPY text or CSV file with several background workers at once, as one
+  atomic operation. It takes `COPY`'s format, header, delimiter, quote, escape,
+  NULL, FORCE_NOT_NULL, FORCE_NULL and encoding options (#2110). It
   returns the row count. With `dedup => true` a repeat load of the same file
   contents into the same table stores nothing and returns zero. A retry after a
   failure therefore cannot double-load. The columnar encode step is CPU bound, so more workers speed up a large
@@ -283,7 +286,7 @@ and writes continue.
   columnar partitions. A single table needs no row order. A partitioned target
   needs the file sorted ascending by the partition key, whose type must be
   numeric or a date/time type.
-- See the [SQL reference](sql-reference.md#pgcolumnarparallel_copytarget-regclass-filename-text-workers-int-default-null-dedup-boolean-default-false-returns-bigint)
+- See the [SQL reference](sql-reference.md#pgcolumnarparallel_copytarget-regclass-filename-text-workers-int-default-null-dedup-boolean-default-false-format-text-default-null-header-any-default-null-delimiter-text-default-null-quote-text-default-null-escape-text-default-null-null_string-text-default-null-force_not_null-text-default-null-force_null-text-default-null-encoding-text-default-null-returns-bigint)
   and [Benchmarks](benchmarks.md#parallel-bulk-ingest).
 
 ## Interoperability

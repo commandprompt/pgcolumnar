@@ -3,6 +3,11 @@
 Every function is in the `pgcolumnar` schema. Types are shown as in the function
 signature. For server settings, see [Configuration reference](configuration.md).
 
+Unless a section says otherwise, the examples use the `events` table of the
+[user guide](user-guide.md#create-a-columnar-table). The file
+`/data/events.parquet` and the directory `/data/events/` hold Parquet exports of
+it.
+
 ## Table management
 
 ### pgcolumnar.alter_table_set_access_method(t text, method text)
@@ -13,6 +18,17 @@ Converts a table to another access method, for example from the default heap to
 It runs `ALTER TABLE ... SET ACCESS METHOD`, which rewrites the table in place
 and preserves its identity and dependents.
 
+<!-- doc-run: fixture
+CREATE TABLE events (id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz)
+  USING pgcolumnar;
+INSERT INTO events
+SELECT g, g % 1000, g / 100.0, 'sale', now() - g * interval '1 second' FROM generate_series(1, 5000) g;
+SELECT pgcolumnar.export_parquet('events', '/data/events.parquet');
+SELECT pgcolumnar.parallel_export_parquet('events', '/data/events', 1);
+COPY (SELECT g, g % 1000, g / 100.0, 'sale', now() - g * interval '1 second'
+        FROM generate_series(5001, 10000) g)
+  TO '/data/events.txt';
+-->
 ```sql
 SELECT pgcolumnar.alter_table_set_access_method('events', 'pgcolumnar');
 ```
@@ -20,7 +36,11 @@ SELECT pgcolumnar.alter_table_set_access_method('events', 'pgcolumnar');
 ### pgcolumnar.set_options(...) and pgcolumnar.reset_options(...)
 
 Set or reset per-table storage options (row group and vector row limits,
-compression codec and level, encode effort, and the declared `sort_by` key). See
+compression codec and level, encode effort, and the declared `sort_by` key). The
+same options can be given in `CREATE TABLE ... USING pgcolumnar WITH (...)`,
+`ALTER TABLE ... SET (...)` and `ALTER TABLE ... RESET (...)`, which store them
+through `set_options`. On a partitioned table that uses `pgcolumnar`
+(PostgreSQL 17 and later), the options are defaults for its new partitions. See
 [Configuration reference](configuration.md#per-table-storage-options).
 
 `sort_by name[]` declares a physical sort key, applied by
@@ -67,6 +87,10 @@ HyperLogLog of 2048 registers. The standard error is about 2.3%, so most answers
 fall within 5% of the exact `count(DISTINCT value)`. It runs on any table, heap
 or columnar, and in parallel plans, where it returns the serial answer exactly.
 
+<!-- doc-run: fixture
+CREATE TABLE readings (device_id int, ts timestamptz, v float8) USING pgcolumnar;
+INSERT INTO readings SELECT g % 100, now() - g * interval '1 second', g FROM generate_series(1, 10000) g;
+-->
 ```sql
 SELECT pgcolumnar.approx_count_distinct(device_id) FROM readings;
 ```
@@ -89,6 +113,17 @@ instead.
 
 ## Maintenance
 
+`vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`,
+`recluster_hilbert` and `compact_rewrite` rewrite row groups. Each reads the
+newest committed rows, and the calling transaction then sees the copies as its
+own. At `REPEATABLE READ` and `SERIALIZABLE`, each one checks first that the
+groups it rewrites are as the transaction's snapshot sees them. Another session
+may have inserted, deleted or rewritten rows in them since. Then the call fails
+with SQLSTATE `40001`, `serialization_failure`, and the message
+`could not rewrite table "t": rows changed after this transaction's snapshot`.
+Retry the transaction, or run the verb at `READ COMMITTED` (#2167). See
+[limitations](limitations.md).
+
 ### pgcolumnar.vacuum(tablename regclass, stripe_count int DEFAULT 0)
 
 Compacts a columnar table by combining small row groups and reclaiming space held
@@ -107,6 +142,10 @@ whose `max_groups` does limit how many row groups are rewritten.
 ```sql
 SELECT pgcolumnar.vacuum('events');
 ```
+
+A transaction whose snapshot is older than the rewrite's commit cannot read the table
+afterwards: its reads fail with `serialization_failure` (40001), and a retry
+succeeds. See [limitations](limitations.md) (#2298).
 
 ### pgcolumnar.vacuum_sorted(tablename regclass, VARIADIC sort_columns name[])
 
@@ -153,6 +192,10 @@ reorder, and no operation maintains it. Read
 [`pgcolumnar.sort_status`](#pgcolumnarsort_statusrel-regclass) to measure how
 much of the order remains.
 
+A transaction whose snapshot is older than the rewrite's commit cannot read the table
+afterwards: its reads fail with `serialization_failure` (40001), and a retry
+succeeds. See [limitations](limitations.md) (#2298).
+
 ### pgcolumnar.cluster(tablename regclass, VARIADIC columns name[])
 
 Rewrites a columnar table with its rows ordered by a Z-order (Morton)
@@ -161,6 +204,12 @@ ascending order. Thus it makes the minimum and maximum of its first column
 tighter. Z-order makes each clustered column tighter at the same time. Range
 filters and point filters on more than one column then skip more vectors and more
 chunk groups. The results do not change. Only the physical order changes.
+
+The key columns can be boolean, integer, floating-point, `numeric`, `date`,
+timestamp, `uuid`, `text`, `varchar` or `char`, or a domain over one of these. A
+`text` key orders by its first 8 bytes. That is the C collation's order, and
+under any other collation an approximation of it.
+Any other type is refused with SQLSTATE 0A000.
 
 **Holds `AccessExclusiveLock` for the duration**, like PostgreSQL's own `CLUSTER`
 and `VACUUM FULL`, because it rewrites the relation and swaps its file. Reads and
@@ -171,6 +220,10 @@ to reorder a live table without an exclusive lock.
 ```sql
 SELECT pgcolumnar.cluster('events', 'customer_id', 'ts');
 ```
+
+A transaction whose snapshot is older than the rewrite's commit cannot read the table
+afterwards: its reads fail with `serialization_failure` (40001), and a retry
+succeeds. See [limitations](limitations.md) (#2298).
 
 ### pgcolumnar.cluster_hilbert(tablename regclass, VARIADIC columns name[])
 
@@ -190,6 +243,10 @@ Hilbert curve, plain `cluster` and `recluster` on the same key maintain that
 curve rather than converting it back. `vacuum_sorted` leaves the table alone,
 and the maintenance daemon re-clusters it with Hilbert. To switch curves, name
 the other verb, or recluster on a different key.
+
+A transaction whose snapshot is older than the rewrite's commit cannot read the table
+afterwards: its reads fail with `serialization_failure` (40001), and a retry
+succeeds. See [limitations](limitations.md) (#2298).
 
 ### pgcolumnar.recluster(tablename regclass, VARIADIC columns name[]) returns bigint
 
@@ -365,6 +422,7 @@ column once instead of sampling whole rows. **PostgreSQL 18 or later.** On 17 an
 below it raises an error. It writes through `pg_restore_attribute_stats`, which does
 not exist before 18.
 
+<!-- doc-run: needs: PostgreSQL 18 or later -->
 ```sql
 SELECT pgcolumnar.analyze('events', ARRAY['customer_id']);   -- one column
 SELECT pgcolumnar.analyze('events');                         -- every column
@@ -580,6 +638,33 @@ than the base table, the planner scans the projection instead. See
 Declares a projection on `rel` named `name`, storing `columns`, sorted on
 `sort_key`. When you add the projection, pgColumnar fills it with the rows that exist.
 
+It takes a SHARE lock on `rel` and holds it until the transaction ends, as
+`CREATE INDEX` does (#2215). Writes from other sessions wait for that
+transaction, and it waits for theirs, so every row reaches the projection. Reads
+do not wait. `pgcolumnar.parallel_copy` into `rel` later in the same transaction
+is refused with `55000`, because its workers could not see the uncommitted
+projection. Load with `COPY` in that transaction, or commit first.
+
+It can wait for another session's write. It then fills the projection with the
+rows that write committed, as well as the rows that were there before (#2273).
+At REPEATABLE READ and SERIALIZABLE it also keeps the rows your transaction
+still sees, such as rows another session deleted after your transaction
+started. So, in that transaction, a query answers the same with and without the
+projection.
+
+Like `CREATE INDEX`, two transactions that each add a projection and then write
+to the other's table can deadlock. PostgreSQL detects the deadlock and rolls one
+of them back.
+
+A transaction whose snapshot is older than the projection does not use it
+(#2291). One example is a `REPEATABLE READ` or `SERIALIZABLE` transaction that
+began before the projection was added. A cursor declared before it, and a statement
+that was already running, are others. Its queries scan the base table, as with
+`pgcolumnar.enable_projection_scan = off`. The transaction that adds the projection
+does use it, because it reads its own writes. The same applies after `rebuild_projections` and after a
+rewrite that rebuilds projections. PostgreSQL treats a new index the same way when
+it sets `indcheckxmin`.
+
 ```sql
 SELECT pgcolumnar.add_projection(
     'events', 'events_by_customer',
@@ -592,9 +677,23 @@ SELECT pgcolumnar.add_projection(
 Drops a projection and frees its storage. It also removes the declaration, so a
 later rebuild does not create the projection again.
 
+It takes a SHARE ROW EXCLUSIVE lock on `rel` and holds it until the transaction
+ends (#2215). Writes from other sessions wait for that transaction, so none of
+them writes into the storage being freed. Reads do not wait. As after
+`add_projection`, `pgcolumnar.parallel_copy` into `rel` later in the same
+transaction is refused with `55000`.
+
 ```sql
 SELECT pgcolumnar.drop_projection('events', 'events_by_customer');
 ```
+
+A column a projection stores cannot be dropped with `ALTER TABLE ... DROP
+COLUMN`, with or without `CASCADE`. It is refused with `2BP01`; drop the
+projection first. A column dropped by a cascade from another object takes the
+projection with it, declaration and storage, with a NOTICE `drop cascades to
+projection "<name>" on table "<table>"` (#2240). That covers `ALTER TYPE ... DROP
+ATTRIBUTE ... CASCADE` on a typed table and `DROP DOMAIN ... CASCADE`. Neither
+runs without `CASCADE`.
 
 ### pgcolumnar.rebuild_projections(rel regclass DEFAULT NULL)
 
@@ -662,7 +761,16 @@ holds at most 16384 rows and at most `pgcolumnar.export_group_bytes` of buffered
 data, 256 MiB by default, unless one row alone is larger. See
 [Export size limits](limitations.md#export-size-limits).
 
-### pgcolumnar.export_parquet(rel regclass, path text) returns bigint
+A value that Arrow cannot represent fails the export, and no file is written
+(#2294). `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`
+column raise SQLSTATE 22008. `NaN` in a `numeric(p,s)` column that is written
+as `decimal128` raises SQLSTATE 0A000. The error names the table column and the
+value. A `timestamp` after 294247-01-10 04:00:54.775807 also raises 22008
+(#2085). Float `NaN` and `±Infinity` are written and read back exactly. So are
+those of an unconstrained `numeric`, which is written as text. See
+[Import and export type coverage](limitations.md#import-and-export-type-coverage).
+
+### pgcolumnar.export_parquet(rel regclass, path text, server name DEFAULT '', compression text DEFAULT 'snappy', compression_level integer DEFAULT NULL, dictionary boolean DEFAULT true) returns bigint
 
 Writes the live rows of `rel` to a Parquet file at `path`. Returns the number of
 rows written. `path` can be a local file or an `s3://`, `gs://`, `http://` or
@@ -674,10 +782,47 @@ column is written with `isAdjustedToUTC=true`, a UTC instant, and the
 `pgcolumnar.export_group_bytes` of buffered data, 256 MiB by default, unless one row
 alone is larger. See [Export size limits](limitations.md#export-size-limits).
 
-### pgcolumnar.export_parquet(rel regclass, path text, server name) returns bigint
+A value that Parquet cannot represent fails the export, and no file is written
+(#2078). `infinity` and `-infinity` in a `date`, `timestamp` or `timestamptz`
+column raise SQLSTATE 22008. `NaN` in a `numeric(p,s)` column that is written
+as DECIMAL raises SQLSTATE 0A000. The error names the table column and the
+value. A `timestamp` after 294247-01-10 04:00:54.775807 also raises 22008
+(#2160). Float `NaN` and `±Infinity` are written and read back exactly. So are
+those of an unconstrained `numeric`, which is written as text and reads back
+into `numeric` (#2114). See
+[Parquet types](limitations.md#import-and-export-type-coverage).
 
-Writes the file as the two-argument form does, but a remote `path` is written
-with the settings of `server`. These are the settings that a foreign table of
+#### Compression and dictionary encoding
+
+`compression` names the codec of every column chunk (#2116):
+
+| `compression` | Codec in the file | `compression_level` |
+|---|---|---|
+| `snappy` (the default) | SNAPPY | none |
+| `zstd` | ZSTD | 1 to 22, default 3 |
+| `gzip` | GZIP | 1 to 9, default 6 |
+| `lz4_raw` | LZ4_RAW | none |
+| `none` | UNCOMPRESSED | none |
+
+The name is read in any case. Snappy is part of every build. ZSTD, GZIP and
+LZ4_RAW need libzstd, zlib and liblz4 when the extension is built, the same
+libraries the reader needs for them. A codec that the build lacks is refused
+with `0A000`. These are refused with `22023` before anything is written:
+an unknown codec, a level out of range, and a level for a codec without levels. A null `compression` or `dictionary` is refused with `22004`.
+
+With `dictionary` true, the default, a column chunk is dictionary-encoded when
+its dictionary and indices are smaller than its PLAIN values. It then gets a
+dictionary page and RLE_DICTIONARY data. A column of few distinct values gets
+one, and a column of unique values stays PLAIN. `false` writes every chunk
+PLAIN. `boolean` columns are always PLAIN.
+
+Before #2116 every chunk was uncompressed and PLAIN. Pass
+`compression => 'none', dictionary => false` for that layout.
+
+#### Writing through a server
+
+With `server`, a remote `path` is written with the settings of `server`. The
+default `''` names no server. These are the settings that a foreign table of
 `server` reads with, so a foreign table on `path` can read the file back.
 
 - The endpoint and region come from the server's `endpoint` and `region`
@@ -691,7 +836,8 @@ with the settings of `server`. These are the settings that a foreign table of
 
 The function refuses these before it writes anything:
 
-- a null `server` (`22004`);
+- a null `server` (`22004`). The default is `''` and not null for this reason,
+  and so that a third argument given by position still names a server;
 - a `server` that does not exist (`42704`);
 - a `server` whose wrapper does not have pgcolumnar's Parquet handler,
   `pgcolumnar.parquet_fdw_handler` (`42809`). A wrapper made with that
@@ -713,7 +859,9 @@ bound. With no partitions, it starts at the width's boundary that holds now.
 column. It must have no DEFAULT partition and no partition bounded by
 `MAXVALUE` (`55000`). A call that would create more than 1000 partitions is
 refused before it creates any (`22023`). The function takes
-`SHARE UPDATE EXCLUSIVE` on the parent, never `ACCESS EXCLUSIVE`. See
+`SHARE UPDATE EXCLUSIVE` on the parent, never `ACCESS EXCLUSIVE`. When the
+parent uses `pgcolumnar` and holds options, each new partition gets them as
+defaults. See
 [Create time partitions ahead](how-to.md#create-time-partitions-ahead).
 
 ### pgcolumnar.partition_drop_plan(parent regclass, cutoff timestamptz | timestamp) returns setof text
@@ -1010,6 +1158,15 @@ reads into `bytea`. A `Binary` column reads into `text`, `varchar`, `json`,
 does not read into a `numeric(p,s)` with `p` up to 38. A `LargeUtf8`,
 `LargeBinary` or `Null` column is refused for every target.
 
+The reader checks a field's type against the target column even when the
+field has no type table (#2186). Such a field is refused with `42804` if the
+column cannot hold its type. It is refused as a damaged file, with `XX001`, if
+its type has parameters in the Arrow schema. Those types are integer, float,
+decimal, date, time, timestamp, duration, fixed-size binary and map. A string,
+binary, boolean, list or struct field with no type table still imports. A list,
+map or struct field with no child fields is refused with `XX001` too. pyarrow
+does not write such files.
+
 A `Decimal` column reads only into a `numeric(p,s)` with `p` up to 38. It is
 refused with `42804` for a `numeric` declared without a precision or with one
 above 38. Declare the target as `numeric(p,s)` with `p` up to 38, or cast the
@@ -1036,6 +1193,13 @@ pattern. Returns the number of rows inserted.
 A partitioned table is refused with `42809`, because it has no storage of its
 own. Import into each partition instead.
 
+The example below uses the `events` table of the
+[user guide](user-guide.md#create-a-columnar-table). Every column type that
+`export_parquet` writes reads back into the same type (#2114). The exporter
+writes some types as strings: an unconstrained `numeric`, a `numeric(p,s)` with
+`p` above 38, `json` and `jsonb`. They read back too; see
+[Import and export type coverage](limitations.md#import-and-export-type-coverage).
+
 ```sql
 -- round-trip a table through Parquet
 SELECT pgcolumnar.export_parquet('events', '/tmp/events.parquet');   -- returns row count
@@ -1046,13 +1210,41 @@ SELECT pgcolumnar.import_parquet('events_copy', '/tmp/events.parquet');
 SELECT pgcolumnar.import_parquet('events_copy', '/data/events/');
 ```
 
-### pgcolumnar.parallel_copy(target regclass, filename text, workers int DEFAULT NULL, dedup boolean DEFAULT false) returns bigint
+### pgcolumnar.parallel_copy(target regclass, filename text, workers int DEFAULT NULL, dedup boolean DEFAULT false, format text DEFAULT NULL, header "any" DEFAULT NULL, delimiter text DEFAULT NULL, quote text DEFAULT NULL, escape text DEFAULT NULL, null_string text DEFAULT NULL, force_not_null text[] DEFAULT NULL, force_null text[] DEFAULT NULL, encoding text DEFAULT NULL) returns bigint
 
-Loads a text file into a columnar table with several background workers at once,
-as one atomic operation. Returns the number of rows loaded. The caller needs
-membership in the `pg_read_server_files` role, which superusers hold, and INSERT
-on the target. The file uses COPY text format. Each worker runs core `COPY` over
-a byte range of the file, so parse and write behavior match `COPY FROM` exactly.
+Loads a text or CSV file into a columnar table with several background workers
+at once, as one atomic operation. Returns the number of rows loaded. The caller
+needs membership in the `pg_read_server_files` role, which superusers hold, and
+INSERT on the target. Each worker runs core `COPY` over a byte range of the
+file, so parse and write behavior match `COPY FROM` exactly.
+
+The arguments after `dedup` are `COPY FROM`'s options, and take the same values
+(#2110). NULL, the default, means `COPY`'s own default.
+
+- `format` is `'text'` (the default) or `'csv'`. Binary format is refused with
+  `0A000`, because a binary file cannot be split at line boundaries.
+- `header` is `true`, `false` or `'match'`, as `COPY`'s HEADER, and on
+  PostgreSQL 19 also a number of lines to skip. Only the first worker's range
+  holds the header lines, and only that worker skips them.
+- `delimiter`, `quote`, `escape` and `null_string` are `COPY`'s DELIMITER,
+  QUOTE, ESCAPE and NULL. The parameter is `null_string` because `null` is a
+  reserved word.
+- `force_not_null` and `force_null` are arrays of column names, as `COPY`'s
+  FORCE_NOT_NULL and FORCE_NULL lists.
+- `encoding` is the file's encoding, as `COPY`'s ENCODING. Without it the
+  workers read the file in the calling session's `client_encoding`.
+
+The function checks the options with `COPY`'s own code before it starts any
+worker. An option `COPY` refuses is refused with `COPY`'s SQLSTATE and message.
+
+In CSV a quoted field can hold a line break, so the first line break after a
+split point can be inside a record. The function therefore reads the file once
+from its first byte to find the split points. It follows the quote and escape
+characters as `COPY` does, and cuts only at a line break outside quotes. A quote
+that never closes moves every later split point to the end of the file. The one
+range that holds it then raises `COPY`'s error (`22P04`), and the load rolls
+back. A file whose quote or escape character is a carriage return, a line
+feed or a non-ASCII byte is loaded by one worker.
 Every worker holds its range to the newline style (LF, CRLF or CR) of the file's
 first line, as `COPY FROM` does. A file that changes style is refused with
 `22P04` wherever the split falls. So is a `\.\r\n` end-of-data line in a file
@@ -1076,30 +1268,39 @@ The target may be one of two kinds:
   function refuses more than one worker with `0A000`. Load such a table with
   `workers => 1` or with `COPY`. Each worker keeps its key locks in its prepared
   transaction until every worker has finished. So two workers would wait on each
-  other, and the load would hang or fail with a deadlock error. The refusal
-  comes before the function opens the file, so a missing file gets `0A000`,
-  not `58P01` (#2209). A heap table gets `42809` before the refusal, even
-  with a primary key.
+  other, and the load would hang or fail with a deadlock error. A heap table
+  gets `42809` before the refusal, even with a primary key (#2209).
   The function also refuses more than one worker when the table has an enabled
   trigger on INSERT, of any timing or level. Each worker runs the trigger in its
   own prepared transaction, so writes the trigger makes could wait on another
   worker in the same way. A foreign key's internal triggers do not count.
+  Both refusals come before the function opens the file, so a missing file gets
+  `0A000`, not `58P01` (#2209, #2252).
 - A RANGE-partitioned table whose partitions are columnar. Each worker loads a
   distinct set of partitions. The file must be sorted ascending by the partition
   key. The key column may sit anywhere in the row, and its type must be numeric
   or a date/time type. The function reports an error when the file is not sorted.
+  The split reads each row's key in text format. So the file must use text
+  format, with the default delimiter and NULL string and no header line. Other
+  options are refused with `0A000` (#2110).
 
 The load is atomic. Each worker prepares its transaction rather than committing,
 and a coordinator commits them together only if every worker succeeded. A bad
 row, a full disk, or a constraint failure in any range rolls the whole load back.
 The target keeps its earlier contents. The load runs in background workers, so it
 commits on its own. It is not part of the calling transaction, and a caller
-`ROLLBACK` does not undo it. Set `max_prepared_transactions` above the worker
-count, because the load prepares one transaction per worker.
+`ROLLBACK` does not undo it. Set `max_prepared_transactions` to at least the
+worker count, because the load prepares one transaction per worker. Set
+`max_worker_processes` to at least the worker count plus one, plus the slots the
+server's own background workers hold. The load takes one background worker slot
+per worker and one for its coordinator. On PostgreSQL 15 to 19 with pgcolumnar
+preloaded, the server's own workers hold two slots, so four workers need 7. Four
+workers fit in the default of 8 while no parallel query runs. A parallel query's workers take slots too. Both
+settings take effect only after a restart.
 
-When `workers` is omitted the function derives a value from the target. For a
-partitioned target it lowers `workers` to the partition count when the count is
-smaller.
+With `workers` omitted, the worker count is half of `max_parallel_workers`, at
+least 1, and both settings above must fit that figure. For a partitioned target
+the function lowers `workers` to the partition count when the count is smaller.
 
 #### Refusing a load this table has already taken
 
@@ -1110,11 +1311,21 @@ With `dedup`, the function records the SHA-256 of the file after a successful
 load, in `pgcolumnar.load_fingerprint`. A later load of a file with the same
 contents into the same table stores nothing, returns 0, and raises a `NOTICE`
 saying why. It does not fail. A file whose contents changed is a different load
-and is stored, even at the same path.
+and is stored, even at the same path. The fingerprint is of the file's bytes
+alone, whatever the format and options, so the same file loaded again with other
+options is refused too.
 
 `dedup` is off by default. Discarding rows a caller asked to store is not
 ordinary `INSERT` behavior, so it happens only when asked for, and only on this
 function.
+
+The record follows the rows (#2318). `TRUNCATE` and `DROP TABLE` delete the
+table's records, so a dedup load after `TRUNCATE` stores the file again. A
+`TRUNCATE` or `DROP` that rolls back keeps them. A load into a partitioned table
+is recorded on that table. A `TRUNCATE` or `DROP` of one of its partitions
+deletes that record too, because it removed some of the rows. Rewrites that keep
+the rows keep the record: `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster`,
+`compact_rewrite`, and `ALTER TABLE ... TYPE`.
 
 Three limits apply.
 
@@ -1134,22 +1345,41 @@ load, while the fingerprint as implemented has no measurable cost.
 
 ```sql
 -- refuse a repeat of a load this table has already taken
-SELECT pgcolumnar.parallel_copy('events', '/data/events.txt', 8, true);
+SELECT pgcolumnar.parallel_copy('events', '/data/events.txt', 4, true);
 ```
 
+<!-- doc-run: fixture
+COPY (SELECT g, now() - g * interval '1 second', g / 8.0 FROM generate_series(1, 5000) g)
+  TO '/data/events.txt';
+COPY (SELECT g, now() - g * interval '1 second', g / 8.0 FROM generate_series(1, 5000) g)
+  TO '/data/events.csv' WITH (FORMAT csv, HEADER true);
+CREATE TABLE events_by_day (id bigint, ts timestamptz, val double precision)
+  PARTITION BY RANGE (ts);
+CREATE TABLE events_by_day_all PARTITION OF events_by_day
+  FOR VALUES FROM (MINVALUE) TO (MAXVALUE) USING pgcolumnar;
+COPY (SELECT g, timestamptz '2026-01-01 00:00+00' + g * interval '1 second', g / 8.0
+        FROM generate_series(1, 5000) g ORDER BY 2)
+  TO '/data/events_sorted.txt';
+-->
 ```sql
 -- single columnar table, any row order
-CREATE TABLE events (id bigint, ts timestamptz, val double precision) USING pgcolumnar;
-SELECT pgcolumnar.parallel_copy('events', '/data/events.txt', 8);   -- returns row count
+CREATE TABLE events_load (id bigint, ts timestamptz, val double precision) USING pgcolumnar;
+SELECT pgcolumnar.parallel_copy('events_load', '/data/events.txt', 4);   -- returns row count
+
+-- a CSV file with a header line
+SELECT pgcolumnar.parallel_copy('events_load', '/data/events.csv', 4,
+                                format => 'csv', header => true);
 
 -- RANGE-partitioned target, file sorted ascending by the partition key
-SELECT pgcolumnar.parallel_copy('events_by_day', '/data/events_sorted.txt', 8);
+SELECT pgcolumnar.parallel_copy('events_by_day', '/data/events_sorted.txt', 4);
 ```
 
-### pgcolumnar.parallel_export_parquet(target regclass, path text, workers int DEFAULT NULL) returns bigint
+### pgcolumnar.parallel_export_parquet(target regclass, path text, workers int DEFAULT NULL, compression text DEFAULT 'snappy', compression_level integer DEFAULT NULL, dictionary boolean DEFAULT true) returns bigint
 
 Writes a columnar table to a directory of Parquet files with several read-only
-background workers at once. Returns the number of rows written. The caller needs
+background workers at once. Returns the number of rows written. `compression`,
+`compression_level` and `dictionary` are those of `export_parquet`, and every
+part is written with them (#2116). The caller needs
 membership in the `pg_write_server_files` role, which superusers hold, and SELECT
 on the target. The output directory must be empty. It is created if it does not exist. Each worker writes
 its own `part-NNNN.parquet` file, and `pgcolumnar.read_parquet` reads the whole
@@ -1177,6 +1407,21 @@ The target may be one of two kinds:
   worker writes a distinct part of the table.
 - A partitioned table whose partitions are columnar. Each worker takes a distinct
   set of partitions and writes one file per partition.
+
+The dispatcher takes ACCESS SHARE on the table and on every leaf partition. It
+does so before any worker starts, and holds the lock to the end of the
+transaction. Each worker takes ACCESS SHARE again in its own transaction. The
+caller waits for its workers in the lock manager (#2245). Each worker holds an
+advisory lock of class 108 while it runs, and these show in `pg_locks`. Another
+session's ACCESS EXCLUSIVE request can queue behind the caller's lock, for
+example from `LOCK TABLE`, `TRUNCATE` or `ALTER TABLE`. The workers then queue
+behind that request. The deadlock detector moves them ahead of it after
+`deadlock_timeout`, and the export goes on. Before, the export waited until
+`statement_timeout`. The caller's waits on its workers are not limited by
+`lock_timeout`, and `log_lock_waits` does not report them. Its wait for the
+table itself is, as before. A worker's error reaches the caller with its
+SQLSTATE, detail and hint. So a worker that the deadlock detector picks as the
+victim gives the caller `40P01`.
 
 The export is read-only and consistent. The dispatcher exports one snapshot and
 every worker imports it. The files together are the committed image of the table
@@ -1227,9 +1472,17 @@ with an underscore.
 
 When `workers` is omitted the function derives a value from the target.
 
+Each worker takes one background worker slot, and there is no coordinator. Set
+`max_worker_processes` to at least the worker count plus the slots the server's
+own background workers hold. On PostgreSQL 15 to 19 with pgcolumnar preloaded,
+the server's own workers hold two slots. So the default of 8 fits six workers
+while no parallel query runs. A parallel query's workers take slots too. A call
+that cannot get a slot fails with SQLSTATE 53000, "could not register pgcolumnar
+parallel_export worker".
+
 ```sql
--- single columnar table, split across 8 workers
-SELECT pgcolumnar.parallel_export_parquet('events', '/data/events_out', 8);
+-- single columnar table, split across 4 workers
+SELECT pgcolumnar.parallel_export_parquet('events_load', '/data/events_out', 4);
 -- read the whole directory back as one relation
 SELECT count(*) FROM pgcolumnar.read_parquet('/data/events_out')
   AS t(id bigint, ts timestamptz, val double precision);
@@ -1331,21 +1584,35 @@ attempts the read fails with error 57014,
 ### pgcolumnar.read_parquet(path text) returns setof record
 
 Returns the rows of a Parquet file. You must supply a column definition list. It
-gives the names of the output columns and their types. The reader connects the
-list to the leaf columns of the file by position. It uses the same rules for type
-compatibility as the import functions.
+gives the names of the output columns and their types. Each column binds the
+file column of the same name (#2109), so the list can name any subset of the
+file's columns, in any order. The reader decodes only the columns it binds. It
+uses the same rules for type compatibility as the import functions.
 
-The list must contain each leaf column in the file. A list with fewer columns is
-an error and not a projection. The read stops and gives a message. The message
-contains the number of leaf columns in the file and the number that the target
-expands to. Its DETAIL names the file, so a read of a directory, a prefix or a
-glob says which of its files does not match. Every other error about a file that
-does not match the list has the same DETAIL. The same rule applies to a foreign
-table's column definitions. Projection pushdown selects the declared columns
-that the reader decodes. This is a separate question from the number of columns
-that you must declare. Use
-`parquet_schema` to generate the full list: declare one column for each row it
-reports. A composite column covers all the leaves of its struct. It stands for
+A name is matched as PostgreSQL spells it, byte for byte. An unquoted name is
+folded to lower case, so a file column named `Region` needs `"Region"` in the
+list, or `match_by => 'name_ci'` (below). A name matches a top-level column of the file. It also matches a nested column
+by the dotted path `parquet_schema` lists for it. For example, `"s.name"` reads
+field `name` of struct `s` as a scalar. A struct
+field is never bound by its own name alone: `id` binds a top-level `id`, not
+`s.id`.
+
+- A name the file lacks raises SQLSTATE 42703, `column "x" is not in the
+  Parquet file`.
+- A name that matches two columns raises 42702. Two columns of one name do,
+  and so do two that differ only in case under `name_ci`. So does a top-level
+  column named `s.id` beside struct `s` with a field `id`.
+- Two list columns that bind the same file column, such as `region` and
+  `"REGION"` under `name_ci`, or a composite `s` and `"s.id"`, raise 42701.
+- A composite column binds a struct by name. Its fields bind the struct's leaf columns in order. Each field must have the
+  name of the leaf it binds, or the read raises 42804. Without that check a composite with two fields of one
+  type in the other order would read them swapped.
+
+Each error's DETAIL names the file, so a read of a directory, a prefix or a
+glob says which of its files does not match. A directory whose files add or
+reorder columns reads by name, as long as every file has the columns in the
+list. Use `parquet_schema` to see a file's columns and the type to declare for
+each. A composite column covers all the leaves of its struct. It stands for
 the deepest struct that holds all the leaves it binds. It is NULL only when that
 struct, or a struct around it, is NULL. For example, a composite `(b int, c int)`
 over `s struct<inner struct<b, c>>` stands for `inner`, so it is NULL when
@@ -1359,20 +1626,73 @@ server encoding (#1821). A cell with an invalid byte sequence or an embedded
 NUL byte stops the read with SQLSTATE `22021`, as COPY does. The message names
 the Parquet column and the first bad bytes. This applies to the foreign table,
 the import functions and `iceberg_scan` too, because they share the reader.
+The same check applies to a string read into `numeric`, `json` or `jsonb`.
+
+A string column, a BYTE_ARRAY that is not a DECIMAL, reads into `numeric`,
+`json` and `jsonb` (#2114). The type's input function parses each value, as a
+cast from `text` does. So `numeric` keeps `NaN`, `Infinity`, `-Infinity` and
+its scale, and `json` keeps its text exactly. A declared `numeric(p,s)` rounds
+the value as the cast does. A value that is not one of the type raises the
+type's own error, `invalid input syntax` (SQLSTATE `22P02`). A value too wide
+for a declared `numeric(p,s)` raises `numeric field overflow` (`22003`).
+This is how `export_parquet` writes an unconstrained `numeric`, a
+`numeric(p,s)` with `p` above 38, `json` and `jsonb`. Other writers' numbers
+held as strings, and JSON written as a string with the JSON annotation, read
+the same way. Other target types still refuse a string column with `42804`.
 
 ```sql
 SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet')
-  AS t(id int, ts timestamp, amount numeric(12,2));
+  AS t(id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz);
+
+-- two of the columns, in another order
+SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet')
+  AS t(kind text, amount numeric(12,2));
 
 -- read a whole directory
 SELECT count(*) FROM pgcolumnar.read_parquet('/data/events/')
-  AS t(id int, ts timestamp, amount numeric(12,2));
+  AS t(id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz);
+```
+
+**Changed in #2109.** Before, the reader bound the list to the file's leaf
+columns by position. The list had to hold every leaf column in file order.
+A list whose names the file does not have now raises 42703 where it used to read
+by position. Add `match_by => 'position'` to keep the old binding. Take a list that named the file's columns in another order, with the same
+types. It used to return each value under the other name with no error. It now returns the right columns.
+Any other read that succeeded before returns the same rows, or raises one of
+the errors above. Those are a name the file lacks, a name two file columns
+share, and a composite field named unlike its struct field.
+
+### pgcolumnar.read_parquet(path text, match_by text) returns setof record
+
+Returns the rows of a Parquet file, binding the column definition list as
+`match_by` says:
+
+- `name`, the default of `read_parquet(path)`: each column binds the file column
+  of the same name, compared byte for byte.
+- `name_ci`: the same, with ASCII letters compared without case. A name that
+  then matches two columns raises 42702.
+- `position`: the binding before #2109. The list must hold every leaf column of
+  the file, in file order, and the names are not compared. A list with fewer
+  columns is an error whose message gives the file's leaf column count and the
+  count the list expands to.
+
+Any other value raises 22023. An untyped literal as the second argument, such as `'{1,2}'`, resolves to this
+form, not to the field-id form below. So it is refused as a `match_by` value. Write `ARRAY[1,2]` or `'{1,2}'::int[]` to read
+by field id.
+
+```sql
+SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet', match_by => 'name_ci')
+  AS t(kind text, amount numeric(12,2));
+
+-- any names, every column in file order
+SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet', match_by => 'position')
+  AS t(c1 bigint, c2 int, c3 numeric(12,2), c4 text, c5 timestamptz);
 ```
 
 ### pgcolumnar.read_parquet(path text, field_ids integer[]) returns setof record
 
 Returns the rows of a Parquet file, binding output columns to file columns by
-Parquet field id rather than by position. Output column `i` is bound to the file
+Parquet field id rather than by name. Output column `i` is bound to the file
 column whose field id equals `field_ids[i]`. The reader decodes only those
 columns, in the order given, whatever their order in the file. The array length
 must equal the column definition list length. This is the projection form Apache
@@ -1380,10 +1700,10 @@ Iceberg uses (#388). A data file written before a column rename still carries th
 old name, and columns are selected by id.
 
 The file must carry field ids. A file written without them is an error that
-directs you to the positional form above. Each requested id must match exactly
+directs you to the by-name form above. Each requested id must match exactly
 one scalar column of a compatible type. A compatible type includes Iceberg's two
 exact widenings: an integer `INT32` column reads as `bigint`, and a `FLOAT`
-column as `double precision`. The positional form above does not widen. An
+column as `double precision`. The by-name form above does not widen. An
 absent id is an error. So is an id that matches more than one column, or an
 array or composite output column. An id that belongs to a struct, list or map is
 refused as nested, whatever the output column's type (#1788). None is a silent
@@ -1391,6 +1711,7 @@ wrong column. Read the ids a file carries with `parquet_schema`. It does not
 list the ids of a struct's fields; the `parquet_schema` section below says how
 to find them.
 
+<!-- doc-run: needs: a Parquet file that carries field ids -->
 ```sql
 -- the file has columns alpha (id 7), beta (id 3), gamma (id 12);
 -- read gamma then alpha, by id, in that order
@@ -1405,6 +1726,8 @@ to, without reading the data. Useful for writing the column definition list for
 `read_parquet` or a foreign table. For a directory or glob it describes the first
 file. The type it reports holds every value the column can store. So an unsigned
 `UINT_32` column reports `bigint`, and a `UINT_64` column reports `numeric(20,0)`.
+A `FLOAT16` (half-precision) column reports `real`, which holds each of its values
+exactly. It also reads into `double precision`, and into `bytea` as its raw bytes.
 
 A millisecond or microsecond timestamp column that holds instants
 (`isAdjustedToUTC=true`, or the older `TIMESTAMP_MILLIS` or `TIMESTAMP_MICROS`
@@ -1439,19 +1762,21 @@ that holds a list are examples. Each row is named by the leaf's path in the file
 joined with dots, for example `m.key_value.key`. Its type is an array type when
 the leaf repeats. So a map with string keys and bigint values reports
 `m.key_value.key` as `text[]` and `m.key_value.value` as `bigint[]`. A dotted name
-must be quoted in a column definition list, or you can use any other name: the
-reader matches columns by position.
+must be quoted in a column definition list, because the reader binds it by that
+name.
 Two rows can share a name, for example when the file also has a top-level column
-named `s.t.list.element`. Give one of them another name in your list.
+named `s.t.list.element`. That name raises 42702 by name; read such a file with
+`match_by => 'position'`.
 
 `data_type` is NULL for a leaf that no column type reads correctly. A leaf under
 two repeated levels, such as the elements of a list of lists, is one example.
 `read_parquet` cannot read a file that holds such a leaf. Declared as an array,
 the leaf fails with SQLSTATE 42804, because a one-dimensional array would lose
 the inner lists. Declared as a scalar, it fails as unexpectedly repeated.
-`read_parquet` binds every column by position, so you cannot leave it out
-either. `import_parquet` and the `pgcolumnar_parquet` foreign table refuse the
-file the same way, even for a query that does not use that column (#1917).
+`read_parquet` and the `pgcolumnar_parquet` foreign table bind by name, so leave
+the column out of the list to read the others (#2109). `import_parquet`, and a
+read with `match_by 'position'`, bind every column by position and refuse the
+file (#1917).
 
 `nullable` for a nested column says whether the column itself can be NULL. A
 NULL list element or struct field does not make it true. On a leaf row it is true
@@ -1495,6 +1820,7 @@ file. An object-storage URL is refused with `0A000`; see
 `42501` for a URL too. It does not resolve a table's snapshot or apply delete
 files. To read a whole table, use `iceberg_scan`.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT file_path, record_count, partition
   FROM pgcolumnar.read_avro_manifest('/data/warehouse/db/events/metadata/abc.avro');
@@ -1515,6 +1841,7 @@ a local file. An object-storage URL is refused with `0A000`; see
 `42501` for a URL too. It does not resolve a table's current snapshot or open the
 manifests it names. To read a whole table, use `iceberg_scan`.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT manifest_path, added_files_count, added_rows_count
   FROM pgcolumnar.read_manifest_list('/data/warehouse/db/events/metadata/snap-123.avro');
@@ -1536,6 +1863,7 @@ function reports the `manifest_list` path as the file records it, without
 opening it. Decode that file with `read_manifest_list`, or read the table with
 `iceberg_scan`.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT snapshot_id, operation, manifest_list
   FROM pgcolumnar.iceberg_current_snapshot('/data/warehouse/db/events/metadata/v3.metadata.json');
@@ -1590,6 +1918,7 @@ not UTF8 or SQL_ASCII, a non-ASCII string is also percent-encoded, byte by byte
 of its UTF-8 form (`city=caf%C3%A9`). So is a string that is not valid UTF-8.
 Field names follow the string rule.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT file_path, record_count, partition
   FROM pgcolumnar.iceberg_data_files('/data/warehouse/db/events/metadata/v3.metadata.json');
@@ -1703,6 +2032,7 @@ schema is not well formed. An enum value outside the Iceberg spec is refused wit
 `XX001` and the value in the message. A data file `content` or an entry
 `status` must be 0, 1 or 2. A manifest list `content` must be 0 or 1.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 SELECT id, region, sum(amount)
   FROM pgcolumnar.iceberg_scan('/data/warehouse/db/events/metadata/v3.metadata.json')
@@ -1838,6 +2168,7 @@ follows it:
 - A key can be set in more than one place. The value in `overrides` wins.
   Next comes a top-level key of the same name, and last the value in `defaults`.
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 -- URI form: the token, if any, comes from the server environment, not the query
 SELECT pgcolumnar.iceberg_rest_table_location(
@@ -1912,6 +2243,7 @@ Vended credentials do not bypass the allow-list. The endpoint is still checked.
 A table that vends no credentials is read with the ambient environment, as
 before.
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 SELECT region, sum(amount)
   FROM pgcolumnar.iceberg_rest_scan('https://catalog.example.com',
@@ -1971,6 +2303,7 @@ with SQLSTATE 22023 (#1948). The function asks for their children with
 `?parent=.` or `?parent=..`. A query value is not a path segment, so a
 normaliser leaves it alone.
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 SELECT ns, t
   FROM pgcolumnar.iceberg_rest_namespace_levels('https://catalog.example.com') AS ns,
@@ -1982,6 +2315,7 @@ SELECT ns, t
 > 0x1F. Some catalogs use `.`, such as the Apache Iceberg REST catalog. Skip
 > those rows first. On a catalog whose separator is `.`:
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 SELECT ns, t
   FROM pgcolumnar.iceberg_rest_namespace_levels('https://catalog.example.com') AS ns,
@@ -2007,6 +2341,7 @@ Lists the table names in a namespace, one per row.
 Both list functions follow the catalog's `next-page-token`, so a catalog that
 splits a list into pages is read to the end.
 
+<!-- doc-run: needs: an Iceberg REST catalog -->
 ```sql
 SELECT * FROM pgcolumnar.iceberg_rest_namespaces('https://catalog.example.com');
 SELECT * FROM pgcolumnar.iceberg_rest_tables('https://catalog.example.com', 'analytics');
@@ -2036,9 +2371,12 @@ or a pattern, expanded the same way as a local path. For a remote server the
 endpoint and credentials come from the server and user-mapping options described
 in [Object storage](#object-storage).
 
-Table options: `path`, and `partition_columns` for a Hive-style layout. The
-latter names the columns whose values come from `col=value` directory components
-rather than from the files. You declare these columns. pgColumnar does not infer
+Table options: `path`, `match_by`, and `partition_columns` for a Hive-style
+layout. `match_by` is `name` (the default), `name_ci` or `position`, as for
+`read_parquet(path, match_by)`. By name, the table declares any subset of the
+file's columns, in any order (#2109). Any other value is refused with SQLSTATE
+HV024. `partition_columns` names the columns whose values come from `col=value`
+directory components rather than from the files. You declare these columns. pgColumnar does not infer
 them, because an incorrect value would change the rows that a query returns, with
 no message. A predicate on a partition column removes complete files before the
 reader opens them. The plan shows this as
@@ -2046,18 +2384,20 @@ reader opens them. The plan shows this as
 
 ```sql
 CREATE SERVER pq FOREIGN DATA WRAPPER pgcolumnar_parquet;
-CREATE FOREIGN TABLE events (id int, ts timestamp, amount numeric(12,2))
+CREATE FOREIGN TABLE events_parquet (id bigint, customer_id int, amount numeric(12,2),
+                             kind text, ts timestamptz)
   SERVER pq OPTIONS (path '/data/events/');
 
 -- events/dt=2026-01-01/region=eu/part-0.parquet
 CREATE FOREIGN TABLE events_p (id int, amount numeric(12,2), dt date, region text)
   SERVER pq OPTIONS (path '/data/events', partition_columns 'dt,region');
 
-SELECT sum(amount) FROM events WHERE ts >= '2026-01-01';
+SELECT sum(amount) FROM events_parquet WHERE ts >= '2026-01-01';
 
 -- EXPLAIN ANALYZE reports Row Groups, Row Groups Skipped, Row Groups Decoded,
--- Columns Read, Columns Total, and Files.
-EXPLAIN (ANALYZE, COSTS OFF) SELECT id FROM events WHERE ts >= '2026-01-01';
+-- Columns Read, Columns Total, and Files. It adds Row Groups Skipped by Bloom
+-- Filter when a bloom filter was read, and Pages Skipped when a page index was.
+EXPLAIN (ANALYZE, COSTS OFF) SELECT id FROM events_parquet WHERE ts >= '2026-01-01';
 ```
 
 ### The pgcolumnar_iceberg foreign-data wrapper
@@ -2107,6 +2447,7 @@ are `varchar(2)`, which reads a stored `'eu  '` as `'eu'`, and `timestamp(0)`,
 which reads `00:59:59.7` as `01:00:00`. The manifest holds the stored value, so
 it does not describe the value the scan returns.
 
+<!-- doc-run: needs: an Iceberg table -->
 ```sql
 CREATE SERVER ice FOREIGN DATA WRAPPER pgcolumnar_iceberg;
 CREATE FOREIGN TABLE events (id bigint, region text, amount int)
@@ -2269,6 +2610,7 @@ For the `pgcolumnar_parquet` foreign-data wrapper the endpoint and credentials
 come from the catalog, which keeps them out of a world-readable place. The
 non-secret settings go on the server and the secret ones go on a user mapping:
 
+<!-- doc-run: needs: an S3 object store, and a role named analyst -->
 ```sql
 CREATE SERVER s3 FOREIGN DATA WRAPPER pgcolumnar_parquet
   OPTIONS (endpoint 'https://s3.example.com', region 'us-east-1');

@@ -31,6 +31,12 @@ prepared transactions are gone, so the caller's next statement sees none. A sing
 table with an enabled user trigger on INSERT is refused with more than one worker,
 by the calling backend and by each loader, and a loader's refusal carries its HINT.
 
+THE DOCUMENTED WORKER COUNTS FIT A DEFAULT SERVER (#2093). Each load takes one
+background worker slot per loader plus one for its coordinator, and the docs asked
+for 8 workers, which failed at the default max_worker_processes of 8. Every explicit
+worker count in a page's parallel_copy calls is read with this file's own regex and
+loaded with, on the session cluster, which keeps that setting at its default.
+
 THREE FIXES THE SHELL SHARES. The per-range loads are compared with the generator
 that wrote the file, not with a single columnar COPY of it, which shares every defect
 of the COPY path. A failed load must carry the loader's own message, not any message
@@ -55,13 +61,17 @@ import os
 import pathlib
 import random
 import re
+import shutil
+import tempfile
 import threading
 import time
 
 import psycopg
 import pytest
 
+from pgc_cluster import Cluster, pick_port
 from pgc_vacuity import query_error
+from pgc_horizon import wait_older_xacts
 
 DB = "pgc_parallel_copy"
 DB_UTF8 = "pgc_parallel_copy_utf8"
@@ -69,6 +79,7 @@ GEN_F = "SELECT g AS id, 'host_'||(g%97)||'_x'||g AS txt FROM generate_series(1,
 GEN_BIG = "SELECT g AS id, 'h'||g||'_'||repeat('x', 70000) AS txt FROM generate_series(1, 20) g"
 GEN_NONL = "SELECT g AS id, 'r'||g AS txt FROM generate_series(1,1000) g"
 LEAK = "SELECT count(*) FROM pg_prepared_xacts WHERE database = current_database()"
+DK_RETRY_WANT = "retry 40P01 | after ROLLBACK 5000 | 5000 rows | 0 prepared | under 10 s"
 LOADER = "backend_type = 'pgcolumnar parallel_copy loader'"
 ROW_WAIT = f"SELECT count(*) FROM pg_stat_activity WHERE {LOADER} AND wait_event = 'transactionid'"
 REMOTE_S3 = "s3://pgc-test/f1886/data.txt"
@@ -599,6 +610,307 @@ class _Db:
                 f"retry {'skipped' if skip else f'not skipped ({again})'} | "
                 f"{self.value(f'SELECT count(*) FROM {table}')} rows")
 
+    # ---- #2229: the caller takes the workers' lock, and waits in the lock manager ----
+
+    def _session(self, app, stmts):
+        """Run `stmts` in order on one connection named `app`, as psql -c does: an error
+        is recorded and the rest still run, so a failed transaction rolls back at its
+        COMMIT. -> ("SQLSTATE message" of the first error or "", the last value read)."""
+        err, last = "", None
+        try:
+            with psycopg.connect(self.dsn, autocommit=True, application_name=app) as conn:
+                for stmt in stmts:
+                    try:
+                        cur = conn.execute(stmt)
+                        if cur.description:
+                            row = cur.fetchone()
+                            last = row[0] if row else None
+                    except psycopg.Error as exc:
+                        if not exc.sqlstate:
+                            return query_error(_message(exc)), last
+                        err = err or f"{exc.sqlstate} {exc.diag.message_primary}"
+        except psycopg.Error as exc:
+            return query_error(_message(exc)), last
+        return err, last
+
+    def _wait_lock(self, app, table, mode):
+        """Return once the session named `app` holds `mode` on `table` (up to 5 s)."""
+        self._poll("SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) "
+                   f"WHERE a.application_name = '{app}' AND l.relation = '{table}'::regclass "
+                   f"AND l.mode = '{mode}' AND l.granted", lambda g: g == 1)
+
+    def _holder(self, table, seconds):
+        """-> a started thread in which another session holds SHARE on `table` for
+        `seconds`; returns once it holds it."""
+        t = threading.Thread(target=lambda: self._session("pcopy_dk_h", [
+            "BEGIN", f"LOCK TABLE {table} IN SHARE MODE", f"SELECT pg_sleep({seconds})", "COMMIT"]))
+        t.start()
+        self._wait_lock("pcopy_dk_h", table, "ShareLock")
+        return t
+
+    @staticmethod
+    def _under(took, limit):
+        return f"under {limit} s" if took < limit else f"took {int(took * 1000)} ms"
+
+    @staticmethod
+    def _queued(table, mode=None):
+        """A DO block that returns once a lock request on `table` (in `mode`) queues."""
+        cond = f" AND mode = '{mode}'" if mode else ""
+        return ("DO $$ BEGIN FOR i IN 1..400 LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_locks "
+                f"WHERE relation = '{table}'::regclass{cond} AND NOT granted); "
+                "PERFORM pg_sleep(0.02); END LOOP; END $$")
+
+    def dk_cycle(self, path, hold, index):
+        """-> "outcome | time | consistency | prepared": A runs `hold` on t_dk, waits until
+        a lock request on t_dk queues, then asks for SHARE on t_dk4, which B wrote before
+        its parallel_copy into t_dk. `index` is true when `hold` builds an index."""
+        self.run("DROP TABLE IF EXISTS t_dk, t_dk4; CREATE TABLE t_dk (id int, txt text) USING pgcolumnar; "
+                 "CREATE TABLE t_dk4 (id int, txt text) USING pgcolumnar; INSERT INTO t_dk4 VALUES (1, 'a')")
+        out = {}
+        a = threading.Thread(target=lambda: out.setdefault("a", self._session("pcopy_dk_a", [
+            "SET statement_timeout = '20s'", "BEGIN", hold, self._queued("t_dk"),
+            "LOCK TABLE t_dk4 IN SHARE MODE", "COMMIT"])))
+        a.start()
+        self._wait_lock("pcopy_dk_a", "t_dk", "ShareLock")
+        t0 = time.monotonic()
+        out["b"] = self._session("pcopy_dk_b", [
+            "BEGIN", "INSERT INTO t_dk4 VALUES (2, 'b')", "SET statement_timeout = '10s'",
+            f"SELECT pgcolumnar.parallel_copy('t_dk'::regclass, '{path}', 2)", "COMMIT"])
+        a.join()
+        took = time.monotonic() - t0
+        ea, eb = (str(out[k][0]).split(" ")[0] for k in ("a", "b"))
+        if (ea == "40P01" and not eb) or (eb == "40P01" and not ea):
+            outcome = "one side 40P01, the other committed"
+        else:
+            outcome = f"A {ea or 'committed'}, B {eb or 'committed'}"
+        got = (self.value("SELECT count(*) FROM t_dk"), self.value("SELECT count(*) FROM t_dk4"),
+               self.value("SELECT count(*) FROM pg_index WHERE indrelid = 't_dk'::regclass AND indisvalid"))
+        want = ((5000, 2) if not eb else (0, 1)) + ((1,) if index and not ea else (0,))
+        same = "consistent" if got == want else f"rows {got[0]}, t_dk4 {got[1]}, index {got[2]}; want {want}"
+        return f"{outcome} | {self._under(took, 5)} | {same} | {self.value(LEAK)} prepared"
+
+    def dk_lock_timeout(self, path, target, locked):
+        """-> "error | time | rows | prepared": another session holds SHARE on `locked`
+        for 6 s; the caller's lock_timeout is 1 s."""
+        holder = self._holder(locked, 6)
+        t0 = time.monotonic()
+        got = self.remote_refusal(f"SELECT pgcolumnar.parallel_copy('{target}'::regclass, '{path}', 2)",
+                                  timeout="10s", options="-c lock_timeout=1s")
+        took = time.monotonic() - t0
+        holder.join()
+        return (f"{str(got).split(' | ')[0]} | {self._under(took, 4)} | "
+                f"{self.value(f'SELECT count(*) FROM {target}')} rows | {self.value(LEAK)} prepared")
+
+    def dk_early(self, path, target, locked):
+        """-> (what the caller waited on, "load | rows | prepared"): another session holds
+        SHARE on `locked` for 6 s, with no cycle; the caller has no lock_timeout. The
+        reading must hold for a second after it is first seen."""
+        self.run(f"TRUNCATE {target}")
+        holder = self._holder(locked, 6)
+        out = {}
+
+        def load():
+            try:
+                with psycopg.connect(self.dsn, autocommit=True, application_name="pcopy_dk_e",
+                                     **_timeout("15s")) as conn:
+                    sql = f"SELECT pgcolumnar.parallel_copy('{target}'::regclass, '{path}', 2)"
+                    out["load"] = f"no error ({conn.execute(sql).fetchone()[0]})"
+            except psycopg.Error as exc:
+                out["load"] = (f"{exc.sqlstate} {exc.diag.message_primary} | {exc.diag.message_hint or 'no hint'}"
+                               if exc.sqlstate else query_error(_message(exc)))
+
+        def sample():
+            return self.value(
+                "SELECT 'caller ' || coalesce((SELECT coalesce(wait_event_type, '') || ':' || coalesce(wait_event, '') "
+                "FROM pg_stat_activity WHERE application_name = 'pcopy_dk_e'), '') || ', workers ' || "
+                "(SELECT count(*) FROM pg_stat_activity WHERE backend_type LIKE 'pgcolumnar parallel_copy%')")
+
+        t = threading.Thread(target=load)
+        t.start()
+        want = "caller Lock:relation, workers 0"
+        seen = None
+        for _ in range(40):
+            seen = sample()
+            if seen == want:
+                break
+            time.sleep(0.05)
+        if seen == want:
+            t1 = time.monotonic()
+            while time.monotonic() - t1 < 1.0:
+                now = sample()
+                if now != seen:
+                    seen = f"then {now}"
+                    break
+                time.sleep(0.05)
+        t.join()
+        holder.join()
+        return seen, (f"{out.get('load', 'no result')} | {self.value(f'SELECT count(*) FROM {target}')} rows | "
+                      f"{self.value(LEAK)} prepared")
+
+    def dk_refusal(self, path, setup, target, locked):
+        """-> "error | time": the caller runs `setup`, then parallel_copy into `target`,
+        while another session holds SHARE on `locked` for 5 s."""
+        holder = self._holder(locked, 5)
+        t0 = time.monotonic()
+        err, _ = self._session("pcopy_dk_r", [
+            "BEGIN", setup, "SET statement_timeout = '10s'",
+            f"SELECT pgcolumnar.parallel_copy('{target}'::regclass, '{path}', 2)", "ROLLBACK"])
+        took = time.monotonic() - t0
+        holder.join()
+        return f"{err} | {self._under(took, 3)}"
+
+    def dk_queue(self, path):
+        """-> "load | ddl | rows | index valid | prepared | time": the caller holds ROW
+        EXCLUSIVE on t_dq and waits until CREATE INDEX queues behind it, then loads."""
+        self.run("DROP TABLE IF EXISTS t_dq; CREATE TABLE t_dq (id int, txt text) USING pgcolumnar")
+        out = {}
+        t0 = time.monotonic()
+        b = threading.Thread(target=lambda: out.setdefault("b", self._session("pcopy_dk_q", [
+            "BEGIN", "LOCK TABLE t_dq IN ROW EXCLUSIVE MODE", self._queued("t_dq", "ShareLock"),
+            "SET statement_timeout = '10s'", f"SELECT pgcolumnar.parallel_copy('t_dq'::regclass, '{path}', 2)",
+            "COMMIT"])))
+        b.start()
+        self._wait_lock("pcopy_dk_q", "t_dq", "RowExclusiveLock")
+        ddl = self.ddl_outcome("CREATE INDEX t_dq_id ON t_dq (id)", timeout="20s")
+        b.join()
+        took = time.monotonic() - t0
+        err, last = out["b"]
+        valid = self.value("SELECT indisvalid::text FROM pg_index WHERE indexrelid = 't_dq_id'::regclass")
+        valid = {"true": "t", "false": "f"}.get(valid, valid)
+        return (f"{err or f'no error ({last})'} | {ddl} | {self.value('SELECT count(*) FROM t_dq')} | "
+                f"valid {valid} | {self.value(LEAK)} prepared | {self._under(took, 8)}")
+
+    def dk_part_index(self, path):
+        """-> "load | ddl | rows | index valid | prepared": the second loader is held 3 s;
+        once the first has the parent, CREATE INDEX on the second partition runs."""
+        out = {}
+        self._hold(3000)
+        try:
+            load = threading.Thread(target=lambda: out.setdefault("load", self.remote_refusal(
+                f"SELECT pgcolumnar.parallel_copy('t_dpi'::regclass, '{path}', 2)", timeout="15s")))
+            load.start()
+            for _ in range(100):
+                got = self._loaders_on("t_dpi")
+                if isinstance(got, str) and not got.startswith("0 held"):
+                    break
+                time.sleep(0.05)
+            ddl = self.ddl_outcome("CREATE INDEX t_dpi_2_id ON t_dpi_2 (id)", timeout="20s")
+            load.join()
+        finally:
+            self._hold(0)
+        valid = self.value("SELECT indisvalid::text FROM pg_index WHERE indexrelid = 't_dpi_2_id'::regclass")
+        valid = {"true": "t", "false": "f"}.get(valid, valid)
+        return (f"{out.get('load', 'no result')} | {ddl} | {self.value('SELECT count(*) FROM t_dpi')} | "
+                f"valid {valid} | {self.value(LEAK)} prepared")
+
+    def dk_own(self, path, setup, table, workers):
+        """-> "SQLSTATE | time | rows | prepared": the caller runs `setup`, then
+        parallel_copy into `table` under a 10 s statement_timeout (#2216)."""
+        t0 = time.monotonic()
+        err, _ = self._session("pcopy_dk_o", [
+            "BEGIN", setup, "SET statement_timeout = '10s'",
+            f"SELECT pgcolumnar.parallel_copy('{table}'::regclass, '{path}', {workers})", "ROLLBACK"])
+        took = time.monotonic() - t0
+        return (f"{str(err).split(' ')[0]} | {self._under(took, 5)} | "
+                f"{self.value(f'SELECT count(*) FROM {table}')} rows | {self.value(LEAK)} prepared")
+
+    def _lock_named(self, detail, reached):
+        """-> "MODE on TABLE": the first lock in a deadlock DETAIL that is not a run
+        lock (class 107). A relation by its name; a storage-row lock (class 102) as
+        "the storage of `reached`" when its key is `reached`'s storage id (#2216)."""
+        for m in re.finditer(r"waits for (\w+) on (?:relation (\d+)|advisory lock \[(\d+),(\d+),(\d+),(\d+)\])",
+                             detail or ""):
+            mode, rel, _db, hi, lo, cls = m.groups()
+            if rel:
+                name = self.value(f"SELECT coalesce((SELECT relname::text FROM pg_class WHERE oid = {rel}),"
+                                  f" 'relation {rel}')")
+                return f"{mode} on {name}"
+            if cls == "107":
+                continue
+            if cls == "102":
+                key = int(hi) * 4294967296 + int(lo)
+                sid = self.value(f"SELECT pgcolumnar.get_storage_id('{reached}')")
+                return f"{mode} on " + (f"the storage of {reached}" if sid == key else f"storage {key}")
+            return f"{mode} on advisory lock [{_db},{hi},{lo},{cls}]"
+        return "no lock named"
+
+    def dk_retry(self, path, setup, table, workers, reached, deadlock_timeout):
+        """-> ("names LOCK | first SQLSTATE", first message, "retry SQLSTATE | after ROLLBACK result |
+        rows | prepared | time"): in one transaction the caller runs `setup`, then
+        parallel_copy into `table` with its deadlock_timeout at `deadlock_timeout` (3 s
+        makes a lone loader, at 1 s, the victim, so the caller relays its DETAIL; with 2
+        workers at 1 s the caller is the victim), then again after ROLLBACK TO SAVEPOINT
+        with the default; after ROLLBACK it loads once more. Each load
+        under a 10 s statement_timeout (#2216)."""
+        load = f"SELECT pgcolumnar.parallel_copy('{table}'::regclass, '{path}', {workers})"
+        got = []    # per load: (SQLSTATE, message, DETAIL) or ("", value, "")
+        t0 = time.monotonic()
+        try:
+            with psycopg.connect(self.dsn, autocommit=True, application_name="pcopy_dk_t") as conn:
+                for stmt in ["SET statement_timeout = '10s'", "BEGIN", setup, f"SET deadlock_timeout = '{deadlock_timeout}'",
+                             "SAVEPOINT s", load, "ROLLBACK TO SAVEPOINT s", "RESET deadlock_timeout", load,
+                             "ROLLBACK", load]:
+                    try:
+                        cur = conn.execute(stmt)
+                        if stmt == load:
+                            row = cur.fetchone()
+                            got.append(("", row[0] if row else None, ""))
+                    except psycopg.Error as exc:
+                        if not exc.sqlstate:
+                            raise
+                        if stmt == load:
+                            got.append((exc.sqlstate, exc.diag.message_primary, exc.diag.message_detail))
+        except psycopg.Error as exc:
+            return query_error(_message(exc)), "", query_error(_message(exc))
+        took = time.monotonic() - t0
+        if len(got) != 3:
+            return f"{len(got)} loads ran", "", f"{len(got)} loads ran"
+        (s1, _m1, d1), (s2, _m2, _d2), (s3, m3, _d3) = got
+        after = f"{s3} {m3}" if s3 else m3
+        msg = re.sub(r"worker \d+ failed", "worker N failed", str(_m1))
+        return (f"names {self._lock_named(d1, reached)} | {s1}", msg,
+                f"retry {s2} | after ROLLBACK {after} | {self.value(f'SELECT count(*) FROM {table}')} rows | "
+                f"{self.value(LEAK)} prepared | {self._under(took, 10)}")
+
+    def dk_fresh(self, path, caller_deadlock_timeout):
+        """-> "B's error | A's error | time | consistency | prepared": A inserts into the
+        fresh t_df3, waits until a storage-row lock request (class 102) queues, then
+        asks for SHARE on t_df4, which B wrote before its 2-worker load into t_df3."""
+        self.run("DROP TABLE IF EXISTS t_df3, t_df4; CREATE TABLE t_df3 (id int, txt text) USING pgcolumnar; "
+                 "CREATE TABLE t_df4 (id int, txt text) USING pgcolumnar; INSERT INTO t_df4 VALUES (1, 'a')")
+        out = {}
+        a = threading.Thread(target=lambda: out.setdefault("a", self._session("pcopy_dk_f", [
+            "SET statement_timeout = '20s'", f"SET deadlock_timeout = '{caller_deadlock_timeout}'", "BEGIN",
+            "INSERT INTO t_df3 VALUES (0, 'a')",
+            "DO $$ BEGIN FOR i IN 1..400 LOOP EXIT WHEN EXISTS (SELECT 1 FROM pg_locks WHERE locktype = 'advisory' "
+            "AND objsubid = 102 AND NOT granted); PERFORM pg_sleep(0.02); END LOOP; END $$",
+            "LOCK TABLE t_df4 IN SHARE MODE", "COMMIT"])))
+        a.start()
+        self._poll("SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) "
+                   "WHERE a.application_name = 'pcopy_dk_f' AND l.locktype = 'advisory' AND l.objsubid = 102 "
+                   "AND l.granted", lambda g: isinstance(g, int) and g >= 1)
+        t0 = time.monotonic()
+        out["b"] = self._session("pcopy_dk_g", [
+            "BEGIN", "INSERT INTO t_df4 VALUES (2, 'b')", f"SET deadlock_timeout = '{caller_deadlock_timeout}'",
+            "SET statement_timeout = '10s'", f"SELECT pgcolumnar.parallel_copy('t_df3'::regclass, '{path}', 2)",
+            "COMMIT"])
+        a.join()
+        took = time.monotonic() - t0
+        ea, eb = str(out["a"][0]), str(out["b"][0])
+        got = (self.value("SELECT count(*) FROM t_df3"), self.value("SELECT count(*) FROM t_df4"))
+        same = "consistent" if got == ((5000, 2) if not eb else (1, 1)) else f"t_df3 {got[0]}, t_df4 {got[1]}"
+        return f"B {eb or 'committed'} | A {ea or 'committed'} | {self._under(took, 5)} | {same} | {self.value(LEAK)} prepared"
+
+    def dk_fresh_runs(self, path):
+        """-> one word per run of dk_fresh at the default deadlock_timeout: ok, or what it read."""
+        res = []
+        for _ in range(3):
+            got = self.dk_fresh(path, "1s")
+            ok = (got == "B committed | A 40P01 deadlock detected | under 5 s | consistent | 0 prepared"
+                  or (got.startswith("B 40P01 ") and got.endswith(" | A committed | under 5 s | consistent | 0 prepared")))
+            res.append("ok" if ok else f"[{got}]")
+        return " ".join(res)
+
     def copy_in(self, table, data):
         try:
             with psycopg.connect(self.dsn, autocommit=True) as conn:
@@ -682,6 +994,16 @@ def _double_closes(cluster):
     try:
         return (cluster.datadir / "server.log").read_text(errors="replace").count(
             "CloseTransientFile was not obtained")
+    except OSError as exc:
+        return query_error(f"server log unreadable: {exc}")
+
+
+def _lock_waits_logged(cluster):
+    """-> how many times the server log says a process still waits for SHARE on an
+    advisory lock, which is what a logged wait on a run lock reads (#2229)."""
+    try:
+        return (cluster.datadir / "server.log").read_text(errors="replace").count(
+            "still waiting for ShareLock on advisory lock")
     except OSError as exc:
         return query_error(f"server log unreadable: {exc}")
 
@@ -803,9 +1125,8 @@ def _projection_load(db, path, workers, preload):
     """-> 'wWORKERS:returned/rows/projection rows' for a parallel_copy into a fresh table
     with an options row and a projection, which holds `preload` rows first.
 
-    The load runs under a statement_timeout: 2 or more workers into a projection that
-    holds no rows yet hang until cancelled (#2161), so a regression must not hang the
-    module."""
+    The load runs under a statement_timeout, so a regression cannot hang the module. A
+    projection that holds no rows yet is #2161's case, read by _empty_projection_load."""
     t = f"t_proj_w{workers}"
     db.run(f"CREATE TABLE {t} (id int, txt text) USING pgcolumnar")
     db.run(f"SELECT pgcolumnar.set_options('{t}', compression => 'zstd')")
@@ -820,6 +1141,197 @@ def _projection_load(db, path, workers, preload):
     rows = db.value(f"SELECT count(*) FROM {t}")
     prows = db.value(f"SELECT count(*) FROM pgcolumnar.read_projection('{t}', 'p')")
     return f"w{workers}:{got}/{rows}/{prows}"
+
+
+def _empty_projection_load(db, table, path, workers, preload, projection):
+    """-> "returned|table rows|projection rows|projection = table" (or
+    "returned|table rows|no projection") for a parallel_copy into a fresh table with
+    stripe_row_limit 1000 that holds `preload` rows, and a projection when `projection`
+    is set (#2161). The load runs under a 10 s statement_timeout, so the old wait reads
+    "57014|<message>"; any other error reads "SQLSTATE|message"."""
+    db.run(f"CREATE TABLE {table} (id int, txt text) USING pgcolumnar")
+    db.run(f"SELECT pgcolumnar.set_options('{table}', stripe_row_limit => 1000)")
+    if preload:
+        db.run(f"INSERT INTO {table} SELECT g, 'pre'||g FROM generate_series(1, {preload}) g")
+    if projection:
+        db.run(f"SELECT pgcolumnar.add_projection('{table}', 'p', columns => ARRAY['txt','id'],"
+               " sort_key => ARRAY['id'])")
+    try:
+        with psycopg.connect(db.dsn, autocommit=True, options="-c statement_timeout=10s") as conn:
+            got = conn.execute(f"SELECT pgcolumnar.parallel_copy('{table}'::regclass, '{path}', {workers})"
+                               ).fetchone()[0]
+    except psycopg.Error as exc:
+        if exc.sqlstate is None:
+            return query_error(_message(exc))
+        return f"{exc.sqlstate}|{exc.diag.message_primary or ''}"
+    rows = db.value(f"SELECT count(*) FROM {table}")
+    if not projection:
+        return f"{got}|{rows}|no projection"
+    prows = db.value(f"SELECT count(*) FROM pgcolumnar.read_projection('{table}', 'p')")
+    proj = db.value(f"SELECT md5(string_agg(x, chr(10) ORDER BY x)) FROM pgcolumnar.read_projection('{table}', 'p') x")
+    base = db.value(f"SELECT md5(string_agg(txt||'|'||id, chr(10) ORDER BY txt||'|'||id)) FROM {table}")
+    same = "projection = table" if isinstance(proj, str) and proj == base else "projection != table"
+    return f"{got}|{rows}|{prows}|{same}"
+
+
+def _projection_storage(db, table, w1_table):
+    """-> "own table|rgl N|format as 1 worker" for the storage row of `table`'s
+    projection p: whose row it is, its row group limit, and whether its format version
+    and vector length are those of `w1_table`'s projection row (#2161). "no storage row"
+    when it has none."""
+    def row(t):
+        return db.value(
+            "SELECT array[s.relation_oid::bigint, s.row_group_limit, s.format_version, s.vector_length]"
+            " FROM pgcolumnar.storage s JOIN pgcolumnar.projection p ON p.proj_storage_id = s.storage_id"
+            f" WHERE p.storage_id = pgcolumnar.get_storage_id('{t}') AND p.name = 'p'")
+    mine, ref = row(table), row(w1_table)
+    if not isinstance(mine, list):
+        return "no storage row"
+    oid = db.value(f"SELECT '{table}'::regclass::oid::bigint")
+    who = "own table" if mine[0] == oid else f"relation {mine[0]}"
+    fmt = "format as 1 worker" if isinstance(ref, list) and mine[2:] == ref[2:] else "format differs"
+    return f"{who}|rgl {mine[1]}|{fmt}"
+
+
+def _three_projection_load(db, path):
+    """-> "returned|table rows|pa N/own pb N/own pc N/own" for a 2-worker parallel_copy into
+    a fresh table with three empty projections: each projection's rows and whose storage
+    row it has (#2161, #2213 review: a `break;` after the first projection passed every
+    one-projection check)."""
+    db.run("CREATE TABLE t_ep3 (id int, txt text) USING pgcolumnar")
+    db.run("SELECT pgcolumnar.set_options('t_ep3', stripe_row_limit => 1000)")
+    for name, cols, key in (("pa", "'txt','id'", "'id'"), ("pb", "'id'", "'id'"), ("pc", "'txt'", "'txt'")):
+        db.run(f"SELECT pgcolumnar.add_projection('t_ep3', '{name}', columns => ARRAY[{cols}], sort_key => ARRAY[{key}])")
+    try:
+        with psycopg.connect(db.dsn, autocommit=True, options="-c statement_timeout=10s") as conn:
+            got = conn.execute(f"SELECT pgcolumnar.parallel_copy('t_ep3'::regclass, '{path}', 2)").fetchone()[0]
+    except psycopg.Error as exc:
+        if exc.sqlstate is None:
+            return query_error(_message(exc))
+        got = f"{exc.sqlstate}|{exc.diag.message_primary or ''}"
+    parts = []
+    for name in ("pa", "pb", "pc"):
+        n = db.value(f"SELECT count(*) FROM pgcolumnar.read_projection('t_ep3', '{name}')")
+        who = db.value(
+            "SELECT coalesce((SELECT CASE WHEN s.relation_oid = 't_ep3'::regclass THEN 'own' ELSE 'other' END"
+            " FROM pgcolumnar.storage s WHERE s.storage_id = p.proj_storage_id), 'none')"
+            " FROM pgcolumnar.projection p"
+            f" WHERE p.storage_id = pgcolumnar.get_storage_id('t_ep3') AND p.name = '{name}'")
+        parts.append(f"{name} {n}/{who}")
+    return f"{got}|{db.value('SELECT count(*) FROM t_ep3')}|{' '.join(parts)}"
+
+
+def _wait_count(db, where, want, tries=200):
+    """-> "yes" once pg_stat_activity has `want` rows matching `where`, else "no"."""
+    for _ in range(tries):
+        if db.value(f"SELECT count(*) FROM pg_stat_activity WHERE {where}") == want:
+            return "yes"
+        time.sleep(0.05)
+    return "no"
+
+
+def _projection_rows(db, table):
+    """-> "pa N/own pb N/own": each of `table`'s projections (but the base), its rows,
+    and whose storage row it has ("none" when it has none)."""
+    return db.value(
+        f"SELECT string_agg(p.name || ' ' || (SELECT count(*) FROM pgcolumnar.read_projection('{table}', p.name))"
+        f" || '/' || coalesce((SELECT CASE WHEN s.relation_oid = '{table}'::regclass THEN 'own' ELSE 'other' END"
+        " FROM pgcolumnar.storage s WHERE s.storage_id = p.proj_storage_id), 'none'), ' ' ORDER BY p.name)"
+        f" FROM pgcolumnar.projection p WHERE p.storage_id = pgcolumnar.get_storage_id('{table}')"
+        " AND p.projection_id <> 0")
+
+
+def _truncated_projections_load(db, path):
+    """-> (premise, outcome) for a 2-worker parallel_copy after TRUNCATE of a table whose
+    two projections held rows (#2161). TRUNCATE gives the table new storage and records
+    each projection again under a new storage id, with no row until something is written
+    to it, so the coordinator must create both rows again. The premise is "before ... |
+    after ..." around the TRUNCATE; the outcome "returned|table rows|pa N/own pb N/own"."""
+    db.run("CREATE TABLE t_eptt (id int, txt text) USING pgcolumnar")
+    db.run("SELECT pgcolumnar.set_options('t_eptt', stripe_row_limit => 1000)")
+    for name, cols in (("pa", "'txt','id'"), ("pb", "'id'")):
+        db.run(f"SELECT pgcolumnar.add_projection('t_eptt', '{name}', columns => ARRAY[{cols}], sort_key => ARRAY['id'])")
+    db.run("INSERT INTO t_eptt SELECT g, 'pre'||g FROM generate_series(1, 100) g")
+    before = _projection_rows(db, "t_eptt")
+    db.run("TRUNCATE t_eptt")
+    premise = f"before {before} | after {_projection_rows(db, 't_eptt')}"
+    try:
+        with psycopg.connect(db.dsn, autocommit=True, options="-c statement_timeout=10s") as conn:
+            got = conn.execute(f"SELECT pgcolumnar.parallel_copy('t_eptt'::regclass, '{path}', 2)").fetchone()[0]
+    except psycopg.Error as exc:
+        if exc.sqlstate is None:
+            return premise, query_error(_message(exc))
+        got = f"{exc.sqlstate}|{exc.diag.message_primary or ''}"
+    return premise, f"{got}|{db.value('SELECT count(*) FROM t_eptt')}|{_projection_rows(db, 't_eptt')}"
+
+
+def _storage_row_gone_during_load(db, path):
+    """-> (premise, outcome) for a 2-worker parallel_copy whose loaders reach a storage row
+    of the target that is gone (#2161, #2213 review). The coordinator creates every such
+    row before the loaders start, and since #2215 and #2229 no DDL can add one during the
+    load, so the row is deleted from the catalog: a CHECK constraint holds both loaders on
+    an advisory lock after the pre-create, the projection's storage row is deleted and
+    committed, and then they insert, which is when a loader lists the projections. (A
+    BEFORE INSERT trigger did this until #2187 refused an INSERT trigger with more than
+    one worker.) The premise is "held yes|no"; the outcome "deleted N | SQLSTATE|message |
+    rows N | prepared N", with the worker number and storage id replaced by N. The deleted
+    count is in the outcome, not the premise: the row exists only if the coordinator
+    pre-created it, which is the fix."""
+    db.run("CREATE FUNCTION epr_gate(int) RETURNS boolean LANGUAGE plpgsql "
+           "AS $$ BEGIN PERFORM pg_advisory_xact_lock_shared(2161); RETURN true; END $$")
+    db.run("CREATE TABLE t_epr (id int CONSTRAINT epr_gate CHECK (epr_gate(id)), txt text) USING pgcolumnar")
+    db.run("SELECT pgcolumnar.add_projection('t_epr', 'p', columns => ARRAY['txt','id'], sort_key => ARRAY['id'])")
+    out = {}
+
+    def load():
+        sql = f"SELECT pgcolumnar.parallel_copy('t_epr'::regclass, '{path}', 2)"
+        try:
+            with psycopg.connect(db.dsn, autocommit=True, options="-c statement_timeout=10s") as conn:
+                out["r"] = f"none|{conn.execute(sql).fetchone()[0]}"
+        except psycopg.Error as exc:
+            out["r"] = f"{exc.sqlstate}|{exc.diag.message_primary or ''}"
+
+    try:
+        with psycopg.connect(db.dsn, autocommit=True) as gate, \
+                psycopg.connect(db.dsn, autocommit=True, options="-c lock_timeout=5s") as side:
+            gate.execute("SELECT pg_advisory_lock(2161)")
+            th = threading.Thread(target=load)
+            th.start()
+            held = _wait_count(db, "backend_type = 'pgcolumnar parallel_copy loader' AND wait_event = 'advisory'", 2)
+            try:
+                deleted = side.execute(
+                    "WITH d AS (DELETE FROM pgcolumnar.storage WHERE storage_id ="
+                    " (SELECT proj_storage_id FROM pgcolumnar.projection"
+                    "   WHERE storage_id = pgcolumnar.get_storage_id('t_epr') AND name = 'p')"
+                    " RETURNING 1) SELECT count(*) FROM d").fetchone()[0]
+            except psycopg.Error as exc:
+                deleted = f"{exc.sqlstate}"
+            gate.execute("SELECT pg_advisory_unlock(2161)")
+            th.join(60)
+    except psycopg.Error as exc:
+        return f"setup failed: {_message(exc)}", query_error(_message(exc))
+    got = re.sub(r"storage [0-9]+ of", "storage N of", re.sub(r"worker [0-9]+ failed", "worker N failed", out.get("r", "no reading")))
+    return (f"held {held}",
+            f"deleted {deleted} | {got} | rows {db.value('SELECT count(*) FROM t_epr')} | prepared {db.value(LEAK)}")
+
+
+def _trigger_side_load(db, path):
+    """-> "returned|target rows|side rows" for a 1-worker parallel_copy into a table whose
+    AFTER INSERT trigger writes another, empty, columnar table (#2161): a loader refuses
+    an absent storage row of its target only, and nobody pre-created the other table's."""
+    db.run("CREATE TABLE t_ept (id int, txt text) USING pgcolumnar; "
+           "CREATE TABLE t_ept_side (id int, txt text) USING pgcolumnar; "
+           "CREATE FUNCTION t_ept_copy() RETURNS trigger LANGUAGE plpgsql "
+           "AS $$ BEGIN INSERT INTO t_ept_side VALUES (NEW.id, NEW.txt); RETURN NEW; END $$; "
+           "CREATE TRIGGER t_ept_copy AFTER INSERT ON t_ept FOR EACH ROW EXECUTE FUNCTION t_ept_copy()")
+    try:
+        with psycopg.connect(db.dsn, autocommit=True, options="-c statement_timeout=10s") as conn:
+            got = conn.execute(f"SELECT pgcolumnar.parallel_copy('t_ept'::regclass, '{path}', 1)").fetchone()[0]
+    except psycopg.Error as exc:
+        if exc.sqlstate is None:
+            return query_error(_message(exc))
+        got = f"{exc.sqlstate}|{exc.diag.message_primary or ''}"
+    return f"{got}|{db.value('SELECT count(*) FROM t_ept')}|{db.value('SELECT count(*) FROM t_ept_side')}"
 
 
 def _self_lock_copy(dsn, setup, table, path, workers=2):
@@ -858,6 +1370,76 @@ def _own_write_copy(dsn, setup, table, path):
     return f"none|{row[0] if row else None}"
 
 
+def _apx_table(db, t, preload=0):
+    """#2215: a table with stripe_row_limit 1000, so a projection on id plans for a
+    narrow id range, holding `preload` committed rows."""
+    db.run(f"DROP TABLE IF EXISTS {t}; CREATE TABLE {t} (id int, txt text) USING pgcolumnar; "
+           f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000, chunk_group_row_limit => 500)")
+    if preload:
+        db.run(f"INSERT INTO {t} SELECT g, 'pre'||g FROM generate_series(1, {preload}) g")
+
+
+def _apx_add(t):
+    return f"SELECT pgcolumnar.add_projection('{t}', 'p', columns => ARRAY['id'], sort_key => ARRAY['id'])"
+
+
+def _apx_answers(db, t):
+    """-> "plan P|table N|projection N|on N|off N": whether the id-range count plans as
+    a scan of projection p, the table's and the projection's row counts, and that
+    count with projection scans on and off."""
+    qy = f"SELECT count(*) FROM {t} WHERE id BETWEEN 1000 AND 1499"
+    try:
+        with psycopg.connect(db.dsn, autocommit=True) as conn:
+            conn.execute(f"ANALYZE {t}")
+            wait_older_xacts(conn)  # a plan scans a new projection only past older xids (#2291)
+            conn.execute("SET pgcolumnar.enable_projection_scan = on")
+            plan = [r[0] for r in conn.execute(f"EXPLAIN (COSTS OFF) {qy}").fetchall()]
+            on = conn.execute(qy).fetchone()[0]
+            conn.execute("SET pgcolumnar.enable_projection_scan = off")
+            off = conn.execute(qy).fetchone()[0]
+    except psycopg.Error as exc:
+        return query_error(_message(exc))
+    proj = db.value(f"SELECT count(*) FROM pgcolumnar.read_projection('{t}', 'p')")
+    return (f"plan {sum(1 for ln in plan if re.search(r'Columnar Projection: p$', ln))}"
+            f"|table {db.value(f'SELECT count(*) FROM {t}')}|projection {proj}|on {on}|off {off}")
+
+
+def _apx_hint(dsn, setup, table, path):
+    """-> the HINT of the error BEGIN; setup; a 2-worker parallel_copy raised, under a
+    5 s statement_timeout (#2215), or "no error"."""
+    try:
+        with psycopg.connect(dsn) as conn:
+            conn.execute("SET statement_timeout = '5s'")
+            conn.execute(setup)
+            conn.execute(f"SELECT pgcolumnar.parallel_copy('{table}'::regclass, '{path}', 2)").fetchone()
+            conn.commit()
+    except psycopg.Error as exc:
+        if exc.sqlstate is None:
+            return query_error(_message(exc))
+        return exc.diag.message_hint or "no hint"
+    return "no error"
+
+
+def _apx_sequence(dsn, table, path):
+    """-> the SQLSTATE parallel_copy raised, or "loaded N", for #2215's own sequence:
+    BEGIN; add_projection; SAVEPOINT; a 2-worker parallel_copy; ROLLBACK TO the
+    savepoint; COPY of the same file; COMMIT."""
+    try:
+        with psycopg.connect(dsn) as conn:
+            conn.execute("SET statement_timeout = '5s'")
+            conn.execute(_apx_add(table))
+            conn.execute("SAVEPOINT s")
+            try:
+                row = conn.execute(f"SELECT pgcolumnar.parallel_copy('{table}'::regclass, '{path}', 2)").fetchone()
+                head = f"loaded {row[0]}"
+            except psycopg.Error as exc:
+                head = exc.sqlstate or query_error(_message(exc))
+            conn.execute("ROLLBACK TO s")
+            conn.execute(f"COPY {table} FROM '{path}'")
+            conn.commit()
+    except psycopg.Error as exc:
+        return query_error(_message(exc))
+    return head
 def _esc_reading(db, sql, table, msg=False):
     """-> "outcome | rows per partition bound | hash of the rows with their bound" once
     `sql` has loaded the RANGE-partitioned `table` (#2202). The outcome is db.outcome()'s:
@@ -990,6 +1572,7 @@ def _nl_same(db, path, target, cols):
 # ---- #2188: the caller's client_encoding, and characters that hold 0x5C ----------
 ENC_DB = "pgc_pcopy_enc"
 ENC_ASCII = "pgc_pcopy_ascii"
+MAL_SORTED = "22000|input file is not sorted ascending by the partition key|0 rows|0 prepared"
 
 
 def _enc_rows(kind, n):
@@ -1995,6 +2578,13 @@ def pcopy(pgc_cluster, server_dir):
         r["trigger after"] = db.remote_refusal(f"SELECT pgcolumnar.parallel_copy('t_tga'::regclass, '{f}', 2)", timeout="10s")
         r["trigger before"] = db.remote_refusal(f"SELECT pgcolumnar.parallel_copy('t_tgb'::regclass, '{f}', 2)", timeout="10s")
         r["trigger stmt"] = db.remote_refusal(f"SELECT pgcolumnar.parallel_copy('t_tgs'::regclass, '{f}', 4)", timeout="10s")
+        # The trigger refusal comes before the file is opened, like the
+        # unique-index one (#2252, #2209), so a missing file on a table with an
+        # INSERT trigger gets 0A000. With 1 worker the same call gets 58P01.
+        r["trigger missing"] = db.remote_refusal(
+            f"SELECT pgcolumnar.parallel_copy('t_tga'::regclass, '{d / 'nope.txt'}', 2)", timeout="10s")
+        r["trigger missing 1"] = db.remote_refusal(
+            f"SELECT pgcolumnar.parallel_copy('t_tga'::regclass, '{d / 'nope.txt'}', 1)", timeout="10s")
         # A trigger that writes a columnar table with no index and no storage row yet.
         db.run("CREATE TABLE t_tgn_log (id int) USING pgcolumnar; "
                "CREATE FUNCTION t_tg_fresh() RETURNS trigger LANGUAGE plpgsql "
@@ -2110,6 +2700,19 @@ def pcopy(pgc_cluster, server_dir):
                 ("ownw order lock",
                  "LOCK TABLE t_ownw IN ACCESS EXCLUSIVE MODE; INSERT INTO t_ownw VALUES (0, 'pre')", "t_ownw")):
             r[key] = _self_lock_copy(db.dsn, setup, table, f)
+        # ---- #2161: 2 or more workers into a projection that holds no rows yet -----
+        for key, table, workers, preload, projection in (
+                ("ep w1", "t_ep1", 1, 0, True), ("ep w2", "t_ep2", 2, 0, True),
+                ("ep w4", "t_ep4", 4, 0, True), ("ep w2 rows", "t_ep2p", 2, 1000, True),
+                ("ep w2 none", "t_ep2n", 2, 0, False)):
+            r[key] = _empty_projection_load(db, table, f, workers, preload, projection)
+        r["ep storage"] = (f"{_projection_storage(db, 't_ep2', 't_ep1')} ; "
+                           f"{_projection_storage(db, 't_ep4', 't_ep1')}")
+        r["ep three"] = _three_projection_load(db, f)
+        r["ep truncate premise"], r["ep truncate"] = _truncated_projections_load(db, f)
+        r["ep gone premise"], r["ep gone"] = _storage_row_gone_during_load(db, f)
+        r["ep trigger"] = _trigger_side_load(db, f)
+        r["ep after"] = f"leak {db.value(LEAK)} | survived {_survived(db, pgc_cluster, before)}"
         # the trigger refusal (#2187) after the own-write refusal too
         db.run("CREATE TABLE t_owntg (id int, txt text) USING pgcolumnar; "
                "CREATE TRIGGER t_owntg_k AFTER INSERT ON t_owntg FOR EACH ROW EXECUTE FUNCTION t_tg_row()")
@@ -2146,6 +2749,66 @@ def pcopy(pgc_cluster, server_dir):
                "CREATE TABLE t_ra (id int, txt text) USING pgcolumnar")
         r["record caller lock"] = db.caller_lock_record_probe(f, "t_rb")
         r["record other lock"] = db.other_lock_record_probe(f, "t_ra")
+
+        # ---- #2229: the caller takes the workers' lock, and waits in the lock manager ----
+        r["2229 cycle share"] = db.dk_cycle(f, "LOCK TABLE t_dk IN SHARE MODE", False)
+        r["2229 cycle index"] = db.dk_cycle(f, "CREATE INDEX t_dk_id ON t_dk (id)", True)
+        db.run("DROP TABLE IF EXISTS t_dl, t_dlp; CREATE TABLE t_dl (id int, txt text) USING pgcolumnar; "
+               "CREATE TABLE t_dlp (id int, txt text) PARTITION BY RANGE (id); "
+               "CREATE TABLE t_dlp_1 PARTITION OF t_dlp FOR VALUES FROM (MINVALUE) TO (2501) USING pgcolumnar; "
+               "CREATE TABLE t_dlp_2 PARTITION OF t_dlp FOR VALUES FROM (2501) TO (MAXVALUE) USING pgcolumnar")
+        r["2229 lock_timeout"] = db.dk_lock_timeout(f, "t_dl", "t_dl")
+        r["2229 lock_timeout partition"] = db.dk_lock_timeout(f, "t_dlp", "t_dlp_2")
+        r["2229 early"] = db.dk_early(f, "t_dl", "t_dl")
+        r["2229 early partition"] = db.dk_early(f, "t_dlp", "t_dlp_2")
+        r["2229 refusal lock"] = db.dk_refusal(f, "LOCK TABLE t_dl IN SHARE MODE", "t_dl", "t_dl")
+        r["2229 refusal write"] = db.dk_refusal(f, "INSERT INTO t_dlp VALUES (1, 'pre')", "t_dlp", "t_dlp_2")
+        r["2229 queue"] = db.dk_queue(f)
+        db.run("DROP TABLE IF EXISTS t_dpi; CREATE TABLE t_dpi (id int, txt text) PARTITION BY RANGE (id); "
+               "CREATE TABLE t_dpi_1 PARTITION OF t_dpi FOR VALUES FROM (MINVALUE) TO (2501) USING pgcolumnar; "
+               "CREATE TABLE t_dpi_2 PARTITION OF t_dpi FOR VALUES FROM (2501) TO (MAXVALUE) USING pgcolumnar")
+        r["2229 partition index"] = db.dk_part_index(f)
+        db.run("DROP TABLE IF EXISTS t_dlt; CREATE TABLE t_dlt (id int, txt text) USING pgcolumnar")
+        lw_before = _lock_waits_logged(pgc_cluster)
+        dlt = db.remote_refusal(f"SELECT pgcolumnar.parallel_copy('t_dlt'::regclass, '{f}', 2)", timeout="30s",
+                                options="-c lock_timeout=1ms -c deadlock_timeout=1ms -c log_lock_waits=on")
+        lw_after = _lock_waits_logged(pgc_cluster)
+        logged = lw_after - lw_before if isinstance(lw_before, int) and isinstance(lw_after, int) else "?"
+        r["2229 run lock waits"] = f"{dlt} | {db.value('SELECT count(*) FROM t_dlt')} rows | {logged} lock waits logged"
+        db.run("DROP TABLE IF EXISTS t_dfk, t_dfk_ref, t_dtg, t_dtg_log, t_dsq, t_dcw, t_dcw_log CASCADE; "
+               "DROP SEQUENCE IF EXISTS t_dsq_seq; "
+               "CREATE TABLE t_dfk_ref (id int PRIMARY KEY); INSERT INTO t_dfk_ref SELECT generate_series(0, 5000); "
+               "CREATE TABLE t_dfk (id int REFERENCES t_dfk_ref, txt text) USING pgcolumnar; "
+               "CREATE TABLE t_dtg_log (id int); CREATE TABLE t_dtg (id int, txt text) USING pgcolumnar; "
+               "CREATE FUNCTION t_dtg_row() RETURNS trigger LANGUAGE plpgsql "
+               "AS $$ BEGIN INSERT INTO t_dtg_log VALUES (NEW.id); RETURN NEW; END $$; "
+               "CREATE TRIGGER t_dtg_k AFTER INSERT ON t_dtg FOR EACH ROW EXECUTE FUNCTION t_dtg_row(); "
+               "CREATE SEQUENCE t_dsq_seq; CREATE TABLE t_dsq (id int, txt text) USING pgcolumnar; "
+               "CREATE FUNCTION t_dsq_row() RETURNS trigger LANGUAGE plpgsql "
+               "AS $$ BEGIN NEW.txt := NEW.txt || ':' || nextval('t_dsq_seq'); RETURN NEW; END $$; "
+               "CREATE TRIGGER t_dsq_k BEFORE INSERT ON t_dsq FOR EACH ROW EXECUTE FUNCTION t_dsq_row(); "
+               "CREATE TABLE t_dcw_log (id int) USING pgcolumnar; CREATE TABLE t_dcw (id int, txt text) USING pgcolumnar; "
+               "CREATE FUNCTION t_dcw_row() RETURNS trigger LANGUAGE plpgsql "
+               "AS $$ BEGIN INSERT INTO t_dcw_log VALUES (NEW.id); RETURN NEW; END $$; "
+               "CREATE TRIGGER t_dcw_k AFTER INSERT ON t_dcw FOR EACH ROW EXECUTE FUNCTION t_dcw_row()")
+        r["2216 fk"] = db.dk_own(f, "LOCK TABLE t_dfk_ref IN EXCLUSIVE MODE", "t_dfk", 2)
+        r["2216 trigger"] = db.dk_own(f, "LOCK TABLE t_dtg_log IN ACCESS EXCLUSIVE MODE", "t_dtg", 1)
+        r["2216 sequence"] = db.dk_own(f, "ALTER SEQUENCE t_dsq_seq RESTART", "t_dsq", 1)
+        r["2216 fresh columnar"] = db.dk_own(f, "INSERT INTO t_dcw_log VALUES (0)", "t_dcw", 1)
+        r["2216 loader 1 row"] = db.dk_own(f, "SELECT 1 FROM t_dfk_ref WHERE id = 4000 FOR UPDATE", "t_dfk", 2)
+        r["2216 names fk2"], r["2216 msg fk2"], r["2216 retry fk2"] = db.dk_retry(
+            f, "LOCK TABLE t_dfk_ref IN EXCLUSIVE MODE", "t_dfk", 2, "t_dfk_ref", "1s")
+        db.run("TRUNCATE t_dfk")
+        r["2216 names fk1"], r["2216 msg fk1"], r["2216 retry fk1"] = db.dk_retry(
+            f, "LOCK TABLE t_dfk_ref IN EXCLUSIVE MODE", "t_dfk", 1, "t_dfk_ref", "3s")
+        r["2216 names tg"], r["2216 msg tg"], r["2216 retry tg"] = db.dk_retry(
+            f, "LOCK TABLE t_dtg_log IN ACCESS EXCLUSIVE MODE", "t_dtg", 1, "t_dtg_log", "3s")
+        r["2216 names sq"], r["2216 msg sq"], r["2216 retry sq"] = db.dk_retry(f, "ALTER SEQUENCE t_dsq_seq RESTART", "t_dsq", 1, "t_dsq_seq", "3s")
+        r["2216 names cw"], r["2216 msg cw"], r["2216 retry cw"] = db.dk_retry(f, "INSERT INTO t_dcw_log VALUES (0)", "t_dcw", 1, "t_dcw_log", "3s")
+        r["2229 fresh runs"] = db.dk_fresh_runs(f)
+        r["2229 fresh coordinator"] = db.dk_fresh(f, "5s")
+        db.run("DROP TABLE IF EXISTS t_dsto; CREATE TABLE t_dsto (id int, txt text) USING pgcolumnar")
+        r["2229 storage lock"] = db.dk_own(f, "LOCK pgcolumnar.storage IN ACCESS EXCLUSIVE MODE", "t_dsto", 2)
 
         # ---- #2189: every range keeps the file's newline style ---------------------
         # The shell gives the layout: each file puts its event on a range start of the
@@ -2213,6 +2876,29 @@ def pcopy(pgc_cluster, server_dir):
                                    ("p5", "single", "t text"),
                                    ("p5b", "single", "txt text, id int"), ("p5b", "part", "txt text, id int")):
             r[f"2189 probe {kind} {target}"] = _nl_same(db, pr[kind], target, cols)
+        # ---- #2215: projection DDL in the caller's transaction ----------------------
+        for t in ("t_apx2", "t_apx1", "t_apxh", "t_rbx", "t_apc", "t_apk"):
+            _apx_table(db, t)
+        _apx_table(db, "t_dpx", 1000)
+        db.run(_apx_add("t_dpx"))
+        db.run("INSERT INTO pgcolumnar.projection_declaration VALUES ('t_rbx'::regclass, 'p', ARRAY['id'], ARRAY['id'])")
+        rp_dpx = "SELECT count(*) FROM pgcolumnar.read_projection('t_dpx', 'p')"
+        rbx_decl = "SELECT count(*) FROM pgcolumnar.projection_declaration WHERE rel = 't_rbx'::regclass"
+        rbx_proj = ("SELECT count(*) FROM pgcolumnar.projection "
+                    "WHERE storage_id = pgcolumnar.get_storage_id('t_rbx') AND projection_id > 0")
+        r["2215 premise"] = f"{db.value(rp_dpx)} {db.value(rbx_decl)}/{db.value(rbx_proj)}"
+        r["2215 hint"] = _apx_hint(db.dsn, _apx_add("t_apxh"), "t_apxh", f)
+        r["2215 add"] = _self_lock_copy(db.dsn, _apx_add("t_apx2"), "t_apx2", f)
+        r["2215 add one"] = _self_lock_copy(db.dsn, _apx_add("t_apx1"), "t_apx1", f, 1)
+        r["2215 drop"] = _self_lock_copy(db.dsn, "SELECT pgcolumnar.drop_projection('t_dpx', 'p')", "t_dpx", f)
+        r["2215 rebuild"] = _self_lock_copy(db.dsn, "SELECT pgcolumnar.rebuild_projections('t_rbx')", "t_rbx", f)
+        r["2215 after"] = (
+            f"{db.value('SELECT (SELECT count(*) FROM t_apx2) + (SELECT count(*) FROM t_apx1) + (SELECT count(*) FROM t_apxh) + (SELECT count(*) FROM t_rbx)')} rows, "
+            f"t_dpx {db.value('SELECT count(*) FROM t_dpx')}/{db.value(rp_dpx)}, "
+            f"{db.value(LEAK)} prepared")
+        r["2215 sequence"] = f"{_apx_sequence(db.dsn, 't_apc', f)}|{_apx_answers(db, 't_apc')}"
+        db.run(_apx_add("t_apk"))
+        r["2215 control"] = f"{_self_lock_copy(db.dsn, 'SELECT 1', 't_apk', f, 1)}|{_apx_answers(db, 't_apk')}"
 
         # ---- #2188: the caller's client_encoding, and characters that hold 0x5C ------
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -2280,6 +2966,152 @@ def pcopy(pgc_cluster, server_dir):
             r[f"2188 control latin1 {target}"] = _enc_same(edb, "LATIN1", ef["latin1"], target)
             r[f"2188 control utf8 {target}"] = _enc_same(edb, "UTF8", ef["utf8"], target)
             r[f"2188 control ascii {target}"] = _enc_same(adb, "SJIS", ef["ascii"], target)
+
+        # ---- #2222: a row core COPY refuses before it reads a value -------------
+        # Core COPY checks the raw bytes' encoding, the end-of-data marker \. and the
+        # field count before it reads any value. A row that breaks one of them must
+        # get core's SQLSTATE and message, so the splitter leaves it in the current
+        # range for that range's loader. Each file is 2000 rows, kt or tk, with row
+        # 1200 replaced, compared with heap COPY in the UTF8 database with 1, 2 and 4
+        # workers. Then controls: files COPY loads whole, sorted but for one row, key
+        # 0, in place of row 1200; the splitter must read that row's key and refuse the
+        # order (22000), 1 worker. The shell lists what each file holds.
+        srv = db.value("SHOW server_version_num")
+        pg18 = str(srv).isdigit() and int(srv) >= 180000
+
+        def mal_file(name, shape, row):
+            fmt = {"kt": b"%d\tx%d\n", "ktcrlf": b"%d\tx%d\r\n", "tk": b"a%d\t%d\n",
+                   "tkcrlf": b"a%d\t%d\r\n"}[shape]
+            path = d / f"mal_{name}.txt"
+            path.write_bytes(b"".join(row if i == 1200 else fmt % (i, i) for i in range(1, 2001)))
+            os.chmod(path, 0o644)
+            return path
+
+        mal = {
+            "bseol": ("tk", b"a\t1200\\\n"),
+            "extragk": ("kt", b"1200x\tx\textra\n"),
+            "eodkey": ("kt", b"1200\\.\tx\n"),
+            "mbraw": ("kt", b"12\xc300\tx\n"),
+            "mbsplit": ("kt", b"1200\\xc3\xa9\tx\n"),
+            "nulpre": ("tk", b"a\x00b\t1200\n"),
+            "nulkey": ("kt", b"12\x0000\tx\n"),
+            "toofew": ("tk", b"a\n"),
+            "eodgk": ("kt", b"12x\tfoo\\.\n"),
+        }
+        mf = {k: mal_file(k, shape, row) for k, (shape, row) in mal.items()}
+        mcols = {"kt": "id int, txt text", "tk": "txt text, id int"}
+        r["2222 premise"] = " ".join(
+            [str(_enc_heap(edb, "UTF8", mf[k], mcols[mal[k][0]])).split("|")[0] for k in mal]
+            + [_enc_str(edb.value("SELECT pg_encoding_to_char(encoding) FROM pg_database "
+                                  "WHERE datname = current_database()")),
+               _read(mf["nulkey"]).split(b"\n")[1199][:5].hex()])
+        r["2222 eodgk want"] = "22P04" if pg18 else "22P02"
+        for k in mal:
+            r[f"2222 {k}"] = _enc_same(edb, "UTF8", mf[k], "part", (1, 2, 4), mcols[mal[k][0]])
+
+        ctl = {
+            "cesctab": b"0\ta\\\tb\n",
+            "cbsdot": b"0\ta\\\\.b\n",
+            "ccont": b"0\ta\\\nb\n",
+            "clatin1": b"0\tcaf\xe9\n",
+            "cplain": b"0\tx\n",
+            "ceodlf": b"0\tx\\.\n",
+        }
+        cf = {k: mal_file(k, "kt", row) for k, row in ctl.items()}
+        cf["ceodcrlf"] = mal_file("ceodcrlf", "ktcrlf", b"0\tx\\.\r\n")
+        prem = []
+        for k, ce in (("cesctab", "UTF8"), ("cbsdot", "UTF8"), ("ccont", "UTF8"), ("clatin1", "LATIN1"),
+                      ("cplain", "UTF8")):
+            prem.append("|".join(str(_enc_heap(edb, ce, cf[k])).split("|")[:2]))
+            prem.append(_enc_rowhex(edb, 0))
+        prem.append(str(_enc_heap(edb, "UTF8", cf["ceodlf"])).split("|")[0])
+        prem.append(str(_enc_heap(edb, "UTF8", cf["ceodcrlf"])).split("|")[0])
+        r["2222 premise controls"] = " ".join(prem)
+        r["2222 premise controls want"] = ("loaded|2000 rows 610962 loaded|2000 rows 615c2e62 loaded|2000 rows 610a62"
+                                           " loaded|2000 rows 636166c3a9 loaded|2000 rows 78 "
+                                           + ("22P04 22P04" if pg18 else "loaded loaded"))
+
+        def mal_order(ce, path, cols="id int, txt text", sql=None):
+            _enc_target(edb, "part", cols)
+            if sql:
+                edb.run(sql)
+            return _enc_outcome(edb, ce, f"SELECT pgcolumnar.parallel_copy('t_enc'::regclass, '{path}', 1)", "t_enc")
+
+        r["2222 cesctab"] = mal_order("UTF8", cf["cesctab"])
+        r["2222 cbsdot"] = mal_order("UTF8", cf["cbsdot"])
+        r["2222 ccont"] = mal_order("UTF8", cf["ccont"])
+        r["2222 clatin1"] = mal_order("LATIN1", cf["clatin1"])
+        r["2222 cgen"] = mal_order("UTF8", cf["cplain"], "id int, txt text, g int GENERATED ALWAYS AS (id * 2) STORED")
+        r["2222 cdrop"] = mal_order("UTF8", cf["cplain"], "id int, gone int, txt text",
+                                    "ALTER TABLE t_enc DROP COLUMN gone")
+        r["2222 ceodlf"] = mal_order("UTF8", cf["ceodlf"])
+        r["2222 ceodcrlf"] = mal_order("UTF8", cf["ceodcrlf"])
+        # A row COPY refuses, then a row out of order (review of #2259, N4 there): the
+        # splitter must still refuse the order. 4 partitions at 500, 1000 and 1500, 1, 2
+        # and 4 workers; _enc_outcome's 60 s statement_timeout bounds a hang.
+        bu = d / "mal_badunsorted.txt"
+        bu.write_bytes(b"".join(b"1200\n" if i == 1200 else b"0\tx\n" if i == 1600 else b"%d\tx%d\n" % (i, i)
+                                for i in range(1, 2001)))
+        os.chmod(bu, 0o644)
+        r["2222 badunsorted premise"] = " ".join([
+            "|".join(str(_enc_heap(edb, "UTF8", bu)).split("|")[:2]),
+            bu.read_bytes().split(b"\n")[1599][:3].hex()])
+        res = []
+        for w in (1, 2, 4):
+            edb.run("DROP TABLE IF EXISTS t_bu CASCADE; CREATE TABLE t_bu (id int, txt text) PARTITION BY RANGE (id); "
+                    "CREATE TABLE t_bu_a PARTITION OF t_bu FOR VALUES FROM (MINVALUE) TO (500) USING pgcolumnar; "
+                    "CREATE TABLE t_bu_b PARTITION OF t_bu FOR VALUES FROM (500) TO (1000) USING pgcolumnar; "
+                    "CREATE TABLE t_bu_c PARTITION OF t_bu FOR VALUES FROM (1000) TO (1500) USING pgcolumnar; "
+                    "CREATE TABLE t_bu_d PARTITION OF t_bu FOR VALUES FROM (1500) TO (MAXVALUE) USING pgcolumnar")
+            res.append(f"{w}:" + str(_enc_outcome(
+                edb, "UTF8", f"SELECT pgcolumnar.parallel_copy('t_bu'::regclass, '{bu}', {w})", "t_bu")))
+        r["2222 badunsorted"] = " ".join(res)
+        r["2222 ceodlf want"] = ("22P04|end-of-copy marker is not alone on its line|0 rows|0 prepared" if pg18
+                                 else MAL_SORTED)
+
+        # ---- #2260: a key followed by \. and a line end, on PG 15 to 17 ---------
+        # PG 15 to 17 end a line at an unescaped \. that a CR or LF follows and keep
+        # what came before it, so a TAB 1200\. LF loads with key 1200; the splitter
+        # read the key as "1200." and refused the load with 22P02. With the wrong line
+        # end for the file core refuses the \. (22P04). Files are tk, 2000 rows, row
+        # 1200 replaced, compared with heap COPY with 1, 2 and 4 workers; the shell
+        # lists them. PG 18 refuses \. anywhere but alone on its line, so the tests
+        # decline there and nothing is loaded.
+        if isinstance(r["major"], int) and r["major"] < 18:
+            e2260 = {
+                "eodlfk": ("tk", b"a\t1200\\.\n"),
+                "eodcrlfk": ("tkcrlf", b"a\t1200\\.\r\n"),
+                "eodcrk": ("tk", b"a\t1200\\.\r\n"),
+                "eodlfcrlf": ("tkcrlf", b"a\t1200\\.\n"),
+                "eodnullk": ("tk", b"a\t\\N\\.\n"),
+            }
+            ef2260 = {k: mal_file(k, shape, row) for k, (shape, row) in e2260.items()}
+            tk = mcols["tk"]
+            prem = []
+            for k in ("eodlfk", "eodcrlfk"):
+                prem.append("|".join(str(_enc_heap(edb, "UTF8", ef2260[k], tk)).split("|")[:2]))
+                prem.append(str(edb.value("SELECT id FROM h_enc WHERE txt = 'a'")))
+            for k in ("eodcrk", "eodlfcrlf"):
+                prem.append("|".join(str(_enc_heap(edb, "UTF8", ef2260[k], tk)).split("|")[:2]))
+            prem.append("|".join(str(_enc_heap(edb, "UTF8", ef2260["eodnullk"], tk)).split("|")[:2]))
+            prem.append(str(edb.value("SELECT count(*) FROM h_enc WHERE txt = 'a' AND id IS NULL")))
+            for k in e2260:
+                data = _read(ef2260[k])
+                prem.append(data.split(b"\n")[1199].hex() + "0a" if isinstance(data, bytes) else str(data))
+            r["2260 premise"] = " ".join(prem)
+            for k in ("eodlfk", "eodcrlfk", "eodcrk", "eodlfcrlf"):
+                r[f"2260 {k}"] = _enc_same(edb, "UTF8", ef2260[k], "part", (1, 2, 4), tk)
+            res = []
+            for w in (1, 2, 4):
+                _enc_target(edb, "part", tk)
+                res.append(f"{w}:" + str(_enc_outcome(
+                    edb, "UTF8", f"SELECT pgcolumnar.parallel_copy('t_enc'::regclass, '{ef2260['eodnullk']}', {w})",
+                    "t_enc")))
+            r["2260 eodnullk"] = " ".join(res)
+            # A control: a TAB 0\. LF in place of row 1200. The splitter must read the
+            # key and refuse the order (22000), 1 worker; leaving every such row for
+            # the loader would pass the tests above.
+            r["2260 ceodk"] = mal_order("UTF8", mal_file("ceodk", "tk", b"a\t0\\.\n"), tk)
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -2980,6 +3812,71 @@ def test_parallel_copy_rereview_escape_files_load_with_heap_copy(pcopy, expect):
 def test_parallel_copy_reads_key_escapes_as_heap_copy_does(pcopy, expect, key, name):
     expect.text(pcopy[f"2202 {key}"], pcopy[f"2202 {key.split()[0]} heap"], name)
 
+# ---- #2093: the documented worker counts fit a default server ---------------------
+DOCS = pathlib.Path(__file__).resolve().parents[2] / "docs"
+_COUNT = re.compile(r"parallel_copy\('[^']*',\s*'[^']*',\s*(\d+)")
+
+
+@pytest.fixture(scope="module")
+def doc_loads(pgc_cluster, server_dir):
+    db = "pgc_parallel_copy_docs"
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+        a.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+        a.execute(f"CREATE DATABASE {db}")
+    r = {}
+    try:
+        with psycopg.connect(pgc_cluster.dsn(dbname=db), autocommit=True) as c:
+            c.execute("CREATE EXTENSION pgcolumnar")
+            r["default"] = c.execute("SELECT setting = boot_val FROM pg_settings "
+                                     "WHERE name = 'max_worker_processes'").fetchone()[0]
+            path = str(server_dir / "doc_counts.txt")
+            with open(path, "w") as fh:
+                fh.writelines(f"{g}\tdoc_{g}\n" for g in range(1, 5001))
+            os.chmod(path, 0o644)
+            c.execute("CREATE TABLE t_doc (id int, txt text) USING pgcolumnar")
+            for page in ("how-to.md", "user-guide.md", "sql-reference.md"):
+                got, want = [], []
+                for n in _COUNT.findall((DOCS / page).read_text()):
+                    c.execute("TRUNCATE t_doc")
+                    try:
+                        rows = c.execute("SELECT pgcolumnar.parallel_copy('t_doc'::regclass, %s, %s)",
+                                         (path, int(n))).fetchone()[0]
+                        got.append(f"{n}={rows}")
+                    except psycopg.Error as e:
+                        got.append(f"{n}=ERROR:  " + (str(e).splitlines() or ["?"])[0])
+                    want.append(f"{n}=5000")
+                r[page] = (" ".join(got) or "no worker count found",
+                           " ".join(want) or "at least one worker count")
+            r["leak"] = c.execute("SELECT count(*) FROM pg_prepared_xacts").fetchone()[0]
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+            a.execute(f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+
+
+def test_the_cluster_runs_at_the_default_worker_slots(doc_loads, expect):
+    expect.text(str(doc_loads["default"]), "True",
+                "premise: the cluster runs at the default max_worker_processes")
+
+
+def test_the_how_to_worker_counts_fit_a_default_server(doc_loads, expect):
+    got, want = doc_loads["how-to.md"]
+    expect.text(got, want, "the how-to's parallel_copy worker counts load at the default max_worker_processes")
+
+
+def test_the_user_guide_worker_counts_fit_a_default_server(doc_loads, expect):
+    got, want = doc_loads["user-guide.md"]
+    expect.text(got, want, "the user guide's parallel_copy worker counts load at the default max_worker_processes")
+
+
+def test_the_sql_reference_worker_counts_fit_a_default_server(doc_loads, expect):
+    got, want = doc_loads["sql-reference.md"]
+    expect.text(got, want,
+                "the SQL reference's parallel_copy worker counts load at the default max_worker_processes")
+
+
+def test_the_documented_loads_leave_no_prepared_transaction(doc_loads, expect):
+    expect.num(doc_loads["leak"], 0, "no prepared transaction is left after the documented loads")
 
 # ---- #2080: a single table with a unique index needs one worker --------------------
 
@@ -3181,6 +4078,19 @@ def test_parallel_copy_refuses_a_statement_trigger_with_four_workers(pcopy, expe
                 "not a hang (#2187)")
 
 
+def test_parallel_copy_refuses_a_missing_file_for_a_trigger_table_before_opening_it(pcopy, expect):
+    expect.text(pcopy["trigger missing"], _want_trigger("t_tga", "t_tga_k"),
+                "parallel_copy refuses a missing file for a single table with an INSERT row trigger and 2 workers "
+                "with 0A000, before it opens the file (#2252)")
+
+
+def test_parallel_copy_gives_a_missing_file_for_a_trigger_table_with_one_worker_58P01(pcopy, expect):
+    expect.text(pcopy["trigger missing 1"],
+                f'58P01 could not open file "{pcopy["missing path"]}" for reading: No such file or directory | no hint',
+                "control: parallel_copy gives a missing file for a single table with an INSERT row trigger and 1 worker "
+                "58P01 (#2252)")
+
+
 def test_parallel_copy_refuses_a_trigger_that_writes_a_fresh_columnar_table(pcopy, expect):
     expect.text(pcopy["trigger fresh"], f"{_want_trigger('t_tgn', 't_tgn_k')} | 0 0 | leak 0",
                 "parallel_copy refuses a single table whose AFTER INSERT row trigger writes a fresh columnar table "
@@ -3251,9 +4161,8 @@ def test_parallel_copy_into_a_table_with_a_projection_fills_the_projection(pcopy
     a projection at statement end with no active snapshot. It does not: on main's code,
     too, both loads fill the projection and no backend dies. The test keeps that true.
 
-    Not covered: 2 or more workers into a projection that holds no rows yet. That load
-    hangs until cancelled, on another cause (#2161), so the 2-worker case fills its
-    projection first."""
+    The 2-worker case fills its projection first. A projection that holds no rows yet
+    is #2161's case, tested below."""
     expect.text(f"{pcopy['projection']} | leak {pcopy['projection leak']} | survived {pcopy['projection up']}",
                 "w1:5000/5000/5000 w2:5000/6000/6000 | leak 0 | survived 1",
                 "parallel_copy into a table with a projection fills the projection, leaves no prepared transaction"
@@ -3440,6 +4349,104 @@ def test_parallel_copy_own_write_refusal_covers_the_tree_and_keeps_its_order(pco
     expect.text(pcopy[key], want, name)
 
 
+# ---- #2161: 2 or more workers into a projection that holds no rows yet --------------
+
+@pytest.mark.parametrize("key,want,name", [
+    ("ep w1", "5000|5000|5000|projection = table",
+     "parallel_copy with 1 worker into a table whose projection holds no rows yet loads every row and fills the"
+     " projection (#2161)"),
+    ("ep w2", "5000|5000|5000|projection = table",
+     "parallel_copy with 2 workers into a table whose projection holds no rows yet loads every row and fills the"
+     " projection, not 57014 (#2161)"),
+    ("ep w4", "5000|5000|5000|projection = table",
+     "parallel_copy with 4 workers into a table whose projection holds no rows yet loads every row and fills the"
+     " projection, not 57014 (#2161)"),
+    ("ep w2 rows", "5000|6000|6000|projection = table",
+     "parallel_copy with 2 workers into a table whose projection already holds rows loads every row and fills the"
+     " projection (#2161)"),
+    ("ep w2 none", "5000|5000|no projection",
+     "parallel_copy with 2 workers into a table with no projection loads every row (#2161)")])
+def test_parallel_copy_into_an_empty_projection_loads_every_row(pcopy, expect, key, want, name):
+    """#2161: a projection's flush records the projection's own storage row, and a
+    projection that holds no rows yet has none. The first loader to flush it created
+    the row under the storage-row lock, and its PREPARE TRANSACTION kept the lock; the
+    next loader waited for it while the coordinator waited for that loader, so 2 or
+    more workers ran until statement_timeout. The coordinator now pre-creates each
+    projection's row. The table, the projection's row count and its content must all
+    match the file. 1 worker, a projection that already holds rows, and no projection
+    are the controls."""
+    expect.text(pcopy[key], want, name)
+
+
+def test_parallel_copy_records_the_empty_projections_storage_row_as_one_worker_does(pcopy, expect):
+    """#2161: the row the coordinator pre-creates for a projection must be the one a
+    1-worker load records: the table's own, with the table's stripe_row_limit (1000
+    here, not the default), and the same format version and vector length."""
+    expect.text(pcopy["ep storage"], "own table|rgl 1000|format as 1 worker ; own table|rgl 1000|format as 1 worker",
+                "parallel_copy with 2 and 4 workers records the empty projection's storage row as a 1-worker load"
+                " does (#2161)")
+
+
+def test_parallel_copy_into_an_empty_projection_leaves_nothing_behind(pcopy, expect):
+    expect.text(pcopy["ep after"], "leak 0 | survived 1",
+                "parallel_copy into an empty projection leaves no prepared transaction and keeps the server up"
+                " (#2161)")
+
+
+def test_parallel_copy_into_three_empty_projections_fills_each_one(pcopy, expect):
+    """#2161, #2213 review: the coordinator creates EVERY projection's storage row. A
+    mutant that stopped after the first passed every one-projection check; with three
+    empty projections it waits until statement_timeout and its other two have no row."""
+    expect.text(pcopy["ep three"], "5000|5000|pa 5000/own pb 5000/own pc 5000/own",
+                "parallel_copy with 2 workers into a table with three empty projections fills every projection and"
+                " records each one's storage row (#2161)")
+
+
+def test_parallel_copy_truncated_projections_premise(pcopy, expect):
+    expect.text(pcopy["ep truncate premise"], "before pa 100/own pb 100/own | after pa 0/none pb 0/none",
+                "premise: TRUNCATE of a table whose two projections held rows leaves both projections without a"
+                " storage row")
+
+
+def test_parallel_copy_after_truncate_fills_both_projections(pcopy, expect):
+    """#2161: TRUNCATE records each projection again under a new storage id with no
+    storage row, a second way into the empty-projection state from an earlier, committed
+    transaction. The coordinator must create both rows again, or 2 workers wait until
+    statement_timeout (or, with the loader's refusal, fail with 55000)."""
+    expect.text(pcopy["ep truncate"], "5000|5000|pa 5000/own pb 5000/own",
+                "parallel_copy with 2 workers after TRUNCATE of a table whose two projections held rows fills both"
+                " projections and records each one's storage row (#2161)")
+
+
+def test_parallel_copy_storage_row_gone_during_the_load_premise(pcopy, expect):
+    expect.text(pcopy["ep gone premise"], "held yes",
+                "premise: both loaders waited at the gate while the projection's storage row was deleted")
+
+
+def test_parallel_copy_storage_row_gone_during_the_load_fails_cleanly(pcopy, expect):
+    """#2161, #2213 review: a loader that finds a storage row of its target absent would
+    create it under the storage-row lock that PREPARE TRANSACTION keeps, and the load
+    would wait until statement_timeout (57014). A loader now fails with 55000 and the
+    coordinator rolls every range back. Since #2215 and #2229 no DDL can commit such a
+    row during the load, so the test deletes it from the catalog."""
+    expect.text(pcopy["ep gone"],
+                'deleted 1 | 55000|pgcolumnar.parallel_copy worker N failed: storage N of "t_epr" has no storage row that was'
+                " committed before the load started; a projection added during the load cannot be loaded in parallel,"
+                " so run the load again | rows 0 | prepared 0",
+                "parallel_copy fails with 55000, not 57014, when a storage row of the target is gone by the time the"
+                " loaders reach it, and loads nothing (#2161)")
+
+
+def test_parallel_copy_trigger_into_another_empty_columnar_table_still_loads(pcopy, expect):
+    """#2161: the loader refuses an absent storage row of its target only. A trigger that
+    writes another, empty, columnar table needs that table's row created, and with one
+    worker the load must go through. (Two or more workers into such a trigger are refused
+    before the load starts, by #2187's trigger refusal.)"""
+    expect.text(pcopy["ep trigger"], "5000|5000|5000",
+                "parallel_copy with 1 worker into a table whose trigger writes another empty columnar table still"
+                " loads (#2161)")
+
+
 def test_parallel_copy_own_write_refusal_before_the_trigger_refusal(pcopy, expect):
     """#2187 with #2211: the caller's own INSERT into a table with an INSERT trigger, then
     2 workers, gets the own-write refusal (55000), not the trigger refusal."""
@@ -3523,6 +4530,211 @@ def test_parallel_copy_dedup_record_waits_out_a_long_lock(pcopy, expect):
                 "57014 canceling statement due to statement timeout | under 6 s | 1 fingerprint | retry skipped | 5000 rows",
                 "a dedup load cancelled while another session holds load_fingerprint for 16 s returns within 6 s,"
                 " records the fingerprint when the lock frees, and its retry is skipped (#2187)")
+# ---- #2229: the caller takes the workers' lock, and waits in the lock manager -------
+
+def test_parallel_copy_share_holder_cycle_gets_40p01(pcopy, expect):
+    """Another session holds SHARE on the target, then waits for a lock the caller
+    holds. The coordinator waited for it in the lock manager and the caller for the
+    coordinator on a latch, which the deadlock detector cannot see; both waited until
+    statement_timeout. The caller now waits for the session itself."""
+    expect.text(pcopy["2229 cycle share"], "one side 40P01, the other committed | under 5 s | consistent | 0 prepared",
+                "a session holding SHARE on the target (LOCK TABLE) that then waits for a lock the parallel_copy"
+                " caller holds gets 40P01 on one side within 5 s, not a wait until statement_timeout, and both"
+                " tables stay consistent (#2229)")
+
+
+def test_parallel_copy_create_index_cycle_gets_40p01(pcopy, expect):
+    expect.text(pcopy["2229 cycle index"], "one side 40P01, the other committed | under 5 s | consistent | 0 prepared",
+                "a session in CREATE INDEX on the target that then waits for a lock the parallel_copy caller holds"
+                " gets 40P01 on one side within 5 s, not a wait until statement_timeout, and both tables stay"
+                " consistent (#2229)")
+
+
+@pytest.mark.parametrize("key,name", [
+    ("2229 lock_timeout",
+     "the caller's lock_timeout of 1 s ends a parallel_copy that waits for another session's SHARE on the target"
+     " with 55P03 within 4 s (#2229)"),
+    ("2229 lock_timeout partition",
+     "the caller's lock_timeout of 1 s ends a parallel_copy that waits for another session's SHARE on a partition"
+     " with 55P03 within 4 s (#2229)"),
+], ids=["target", "partition"])
+def test_parallel_copy_lock_timeout_bounds_the_wait(pcopy, expect, key, name):
+    expect.text(pcopy[key], "55P03 canceling statement due to lock timeout | under 4 s | 0 rows | 0 prepared", name)
+
+
+@pytest.mark.parametrize("key,name", [
+    ("2229 early",
+     "a parallel_copy waiting for another session's SHARE on the target waits in the lock manager, with no worker"
+     " started, for a second (#2229)"),
+    ("2229 early partition",
+     "a parallel_copy waiting for another session's SHARE on a partition waits in the lock manager, with no"
+     " worker started, for a second (#2229)"),
+], ids=["target", "partition"])
+def test_parallel_copy_waits_in_the_lock_manager_before_any_worker(pcopy, expect, key, name):
+    expect.text(pcopy[key][0], "caller Lock:relation, workers 0", name)
+
+
+@pytest.mark.parametrize("key,name", [
+    ("2229 early",
+     "control: a parallel_copy that only waits for another session's SHARE on the target, with no cycle, loads"
+     " once the lock is released (#2229)"),
+    ("2229 early partition",
+     "control: a parallel_copy that only waits for another session's SHARE on a partition, with no cycle, loads"
+     " once the lock is released (#2229)"),
+], ids=["target", "partition"])
+def test_parallel_copy_waits_for_a_share_holder_then_loads(pcopy, expect, key, name):
+    expect.text(pcopy[key][1], "no error (5000) | 5000 rows | 0 prepared", name)
+
+
+def test_parallel_copy_own_lock_refusal_before_the_wait(pcopy, expect):
+    expect.text(pcopy["2229 refusal lock"],
+                '55000 pgcolumnar.parallel_copy cannot run while this transaction holds ShareLock on "t_dl" | under 3 s',
+                "control: the caller's own SHARE on the target is refused (55000, #2183) at once while another session"
+                " holds SHARE on it, not after waiting for that session (#2229)")
+
+
+def test_parallel_copy_own_write_refusal_before_the_wait(pcopy, expect):
+    expect.text(pcopy["2229 refusal write"],
+                '55000 pgcolumnar.parallel_copy cannot run after this transaction has written to "t_dlp_1" | under 3 s',
+                "control: the caller's own write to a partition is refused (55000, #2211) at once while another"
+                " session holds SHARE on another partition, not after waiting for that session (#2229)")
+
+
+def test_parallel_copy_index_queued_behind_the_callers_lock_does_not_hang_it(pcopy, expect):
+    """The caller holds ROW EXCLUSIVE and CREATE INDEX queues behind it. On main the
+    coordinator queued behind the index and the load waited until statement_timeout;
+    the caller's wait on the workers' run locks closes the cycle the detector resolves."""
+    expect.text(pcopy["2229 queue"],
+                "no error (5000) | no error (CREATE INDEX) | 5000 | valid t | 0 prepared | under 8 s",
+                "a parallel_copy whose caller holds ROW EXCLUSIVE on the target, with CREATE INDEX queued behind it,"
+                " loads within 8 s instead of hanging behind the index, and the index builds after it (#2229)")
+
+
+def test_parallel_copy_index_on_an_unreached_partition_does_not_hang_it(pcopy, expect):
+    expect.text(pcopy["2229 partition index"], "no error (5000) | no error (CREATE INDEX) | 5000 | valid t | 0 prepared",
+                "control: CREATE INDEX on a partition the loaders have not reached yet does not hang a parallel_copy"
+                " that holds ROW EXCLUSIVE on it, and builds after the load (#2229)")
+
+
+def test_parallel_copy_run_lock_waits_are_not_lock_contention(pcopy, expect):
+    expect.text(pcopy["2229 run lock waits"], "no error (5000) | 5000 rows | 0 lock waits logged",
+                "a parallel_copy under lock_timeout 1 ms, deadlock_timeout 1 ms and log_lock_waits on still loads,"
+                " and logs no wait for its workers (#2229)")
+
+
+@pytest.mark.parametrize("key,name", [
+    ("2216 fk",
+     "parallel_copy whose caller holds EXCLUSIVE on a table the target references gets 40P01 within 5 s, not a"
+     " wait until statement_timeout (#2216, #2229)"),
+    ("2216 trigger",
+     "parallel_copy whose caller holds ACCESS EXCLUSIVE on a table its INSERT trigger writes gets 40P01 within"
+     " 5 s, not a wait until statement_timeout (#2216, #2229)"),
+    ("2216 sequence",
+     "parallel_copy whose caller restarted the sequence its INSERT trigger calls gets 40P01 within 5 s, not a"
+     " wait until statement_timeout (#2216, #2229)"),
+    ("2216 fresh columnar",
+     "parallel_copy whose caller wrote a fresh columnar table its INSERT trigger writes gets 40P01 within 5 s,"
+     " not a wait until statement_timeout (#2216, #2229)"),
+    ("2216 loader 1 row",
+     "parallel_copy whose caller holds FOR UPDATE a referenced row only the second loader's rows reach gets 40P01"
+     " within 5 s, not a wait until statement_timeout (#2216, #2229)"),
+], ids=["foreign-key", "trigger", "sequence", "fresh-columnar", "second-loader-row"])
+def test_parallel_copy_own_lock_on_a_reached_table_gets_40p01(pcopy, expect, key, name):
+    """#2216: the loader waits for the caller in the lock manager, the caller for the
+    loader's run lock: a cycle of lock waits, so one side gets 40P01."""
+    expect.text(pcopy[key], "40P01 | under 5 s | 0 rows | 0 prepared", name)
+
+
+def test_parallel_copy_reached_lock_40p01_fk2_names_the_lock(pcopy, expect):
+    """#2216 is answered by 40P01, not by a refusal: its DETAIL is the deadlock
+    report, which names the lock the loader waits for. With 2 workers either side
+    can be the victim; both DETAILs name the loader's wait."""
+    expect.text(pcopy["2216 names fk2"], "names RowShareLock on t_dfk_ref | 40P01",
+                "the 40P01 of a 2-worker parallel_copy whose caller holds EXCLUSIVE on the table the target references"
+                " names a loader's RowShareLock on that table in its DETAIL, whichever side is the victim (#2216)")
+
+
+def test_parallel_copy_reached_lock_40p01_fk2_retry(pcopy, expect):
+    """The caller keeps its lock to transaction end: a retry after ROLLBACK TO
+    SAVEPOINT fails the same way, and a load after ROLLBACK loads (#2216)."""
+    expect.text(pcopy["2216 retry fk2"], DK_RETRY_WANT,
+                "a 2-worker parallel_copy whose caller holds EXCLUSIVE on the table the target references gets 40P01"
+                " again after ROLLBACK TO SAVEPOINT, and loads after ROLLBACK (#2216)")
+
+
+def test_parallel_copy_reached_lock_40p01_fk1_names_the_lock(pcopy, expect):
+    """The loader is made the victim (the caller's deadlock_timeout is 3 s), so the
+    DETAIL read is the one the caller relays."""
+    expect.text(f"{pcopy['2216 names fk1']} | {pcopy['2216 msg fk1']}", "names RowShareLock on t_dfk_ref | 40P01 | pgcolumnar.parallel_copy worker N failed: deadlock detected",
+                "the 40P01 of a 1-worker parallel_copy whose caller holds EXCLUSIVE on the table the target references"
+                " names the loader's RowShareLock on that table in the DETAIL it relays from the loader (#2216)")
+
+
+def test_parallel_copy_reached_lock_40p01_fk1_retry(pcopy, expect):
+    expect.text(pcopy["2216 retry fk1"], DK_RETRY_WANT,
+                "a 1-worker parallel_copy whose caller holds EXCLUSIVE on the table the target references gets 40P01"
+                " again after ROLLBACK TO SAVEPOINT, and loads after ROLLBACK (#2216)")
+
+
+def test_parallel_copy_reached_lock_40p01_trigger_names_the_lock(pcopy, expect):
+    expect.text(f"{pcopy['2216 names tg']} | {pcopy['2216 msg tg']}", "names RowExclusiveLock on t_dtg_log | 40P01 | pgcolumnar.parallel_copy worker N failed: deadlock detected",
+                "the 40P01 of a parallel_copy whose caller holds ACCESS EXCLUSIVE on the table its INSERT trigger writes"
+                " names the loader's RowExclusiveLock on that table in the DETAIL it relays from the loader (#2216)")
+
+
+def test_parallel_copy_reached_lock_40p01_trigger_retry(pcopy, expect):
+    expect.text(pcopy["2216 retry tg"], DK_RETRY_WANT,
+                "a parallel_copy whose caller holds ACCESS EXCLUSIVE on the table its INSERT trigger writes gets 40P01"
+                " again after ROLLBACK TO SAVEPOINT, and loads after ROLLBACK (#2216)")
+
+
+def test_parallel_copy_reached_lock_40p01_sequence_names_the_lock(pcopy, expect):
+    expect.text(f"{pcopy['2216 names sq']} | {pcopy['2216 msg sq']}", "names RowExclusiveLock on t_dsq_seq | 40P01 | pgcolumnar.parallel_copy worker N failed: deadlock detected",
+                "the 40P01 of a parallel_copy whose caller restarted the sequence its INSERT trigger calls names the"
+                " loader's RowExclusiveLock on that sequence in the DETAIL it relays from the loader (#2216)")
+
+
+def test_parallel_copy_reached_lock_40p01_sequence_retry(pcopy, expect):
+    expect.text(pcopy["2216 retry sq"], DK_RETRY_WANT,
+                "a parallel_copy whose caller restarted the sequence its INSERT trigger calls gets 40P01 again after"
+                " ROLLBACK TO SAVEPOINT, and loads after ROLLBACK (#2216)")
+
+
+def test_parallel_copy_reached_lock_40p01_fresh_columnar_names_the_lock(pcopy, expect):
+    expect.text(f"{pcopy['2216 names cw']} | {pcopy['2216 msg cw']}", "names ExclusiveLock on the storage of t_dcw_log | 40P01 | pgcolumnar.parallel_copy worker N failed: deadlock detected",
+                "the 40P01 of a parallel_copy whose caller wrote the fresh columnar table its INSERT trigger writes"
+                " names the loader's wait for that table's storage-row lock in the DETAIL it relays from the loader (#2216)")
+
+
+def test_parallel_copy_reached_lock_40p01_fresh_columnar_retry(pcopy, expect):
+    expect.text(pcopy["2216 retry cw"], DK_RETRY_WANT,
+                "a parallel_copy whose caller wrote the fresh columnar table its INSERT trigger writes gets 40P01 again"
+                " after ROLLBACK TO SAVEPOINT, and loads after ROLLBACK (#2216)")
+
+
+def test_parallel_copy_fresh_target_cycle_never_gives_xx000(pcopy, expect):
+    """The review of #2244: a cycle through the coordinator's storage-row step picks
+    the caller or the coordinator; the coordinator's error used to reach the caller as
+    XX000 "coordinator exited without reporting a result"."""
+    expect.text(pcopy["2229 fresh runs"], "ok ok ok",
+                "a cycle through the coordinator's storage-row step on a fresh target gives 40P01 on one side in each"
+                " of 3 runs, never XX000, and both tables stay consistent (#2229)")
+
+
+def test_parallel_copy_a_coordinator_victim_reports_40p01(pcopy, expect):
+    expect.text(pcopy["2229 fresh coordinator"],
+                "B 40P01 pgcolumnar.parallel_copy failed: deadlock detected | A committed | under 5 s | consistent"
+                " | 0 prepared",
+                "when the coordinator is the victim of that cycle (deadlock_timeout 5 s in both sessions), the caller"
+                " reports its 40P01, not XX000 (#2229)")
+
+
+def test_parallel_copy_callers_storage_lock_gives_40p01(pcopy, expect):
+    expect.text(pcopy["2229 storage lock"], "40P01 | under 5 s | 0 rows | 0 prepared",
+                "parallel_copy into a fresh target whose caller holds ACCESS EXCLUSIVE on pgcolumnar.storage gets"
+                " 40P01 within 5 s, not XX000 (#2229)")
+
+
 # ---- #2189: every range keeps the file's newline style -----------------------------
 
 def test_parallel_copy_newline_premise_marker_files(pcopy, expect):
@@ -3694,6 +4906,65 @@ def test_parallel_copy_newline_probe_matches_heap_copy(pcopy, expect, key, name)
     expect.text(pcopy[key], "2:ok 3:ok 4:ok", name)
 
 
+# ---- #2215: projection DDL in the caller's transaction ---------------------------
+
+def test_parallel_copy_projection_ddl_premise(pcopy, expect):
+    expect.text(pcopy["2215 premise"], "1000 1/0",
+                "#2215 premise: t_dpx has a committed projection holding its 1000 rows, and t_rbx a declared"
+                " projection with no storage, which rebuild_projections materializes")
+
+
+@pytest.mark.parametrize("key,want,name", [
+    ("2215 add", '55000|pgcolumnar.parallel_copy cannot run while this transaction holds ShareLock on "t_apx2"',
+     "parallel_copy after add_projection in the same transaction is refused with 55000, not loaded past the"
+     " uncommitted projection (#2215)"),
+    ("2215 add one", '55000|pgcolumnar.parallel_copy cannot run while this transaction holds ShareLock on "t_apx1"',
+     "parallel_copy with workers => 1 after add_projection in the same transaction is refused with 55000 (#2215)"),
+    ("2215 drop",
+     '55000|pgcolumnar.parallel_copy cannot run while this transaction holds ShareRowExclusiveLock on "t_dpx"',
+     "parallel_copy after drop_projection in the same transaction is refused with 55000, not loaded into the"
+     " storage being dropped (#2215)"),
+    ("2215 rebuild", '55000|pgcolumnar.parallel_copy cannot run while this transaction holds ShareLock on "t_rbx"',
+     "parallel_copy after rebuild_projections materialized a projection in the same transaction is refused with"
+     " 55000 (#2215)")], ids=["add", "add-one-worker", "drop", "rebuild"])
+def test_parallel_copy_after_projection_ddl_in_the_same_transaction_is_refused(pcopy, expect, key, want, name):
+    """#2215: add_projection and drop_projection now hold SHARE and SHARE ROW EXCLUSIVE
+    to transaction end, so #2183's own-lock refusal stops a parallel_copy after either,
+    at any worker count. Before, the load went through, and its loaders, in their own
+    transactions, wrote past the uncommitted projection or into the storage being
+    dropped. rebuild_projections calls add_projection, so it is refused the same way."""
+    expect.text(pcopy[key], want, name)
+
+
+def test_parallel_copy_refused_after_projection_ddl_names_it_in_the_hint(pcopy, expect):
+    expect.text(pcopy["2215 hint"],
+                "Run it in a transaction that does not hold that lock, for example before the LOCK TABLE, TRUNCATE,"
+                " pgcolumnar.add_projection or pgcolumnar.drop_projection, or after COMMIT.",
+                "parallel_copy refused after add_projection gives a HINT that names add_projection and"
+                " drop_projection (#2215)")
+
+
+def test_parallel_copy_refused_after_projection_ddl_loads_nothing(pcopy, expect):
+    expect.text(pcopy["2215 after"], "0 rows, t_dpx 1000/1000, 0 prepared",
+                "parallel_copy refused after projection DDL loads nothing, leaves t_dpx's projection whole and no"
+                " prepared transaction (#2215)")
+
+
+def test_parallel_copy_issue_sequence_answers_the_same_with_projection_scans_on_and_off(pcopy, expect):
+    """#2215's own sequence with the refusal's way out. Before the fix the load went
+    through in the loaders' own transactions, ROLLBACK TO did not undo it, the COPY
+    added a second copy of the file, and the projection held only the COPY's rows, so
+    the projection scan answered 500 where the table holds 1000."""
+    expect.text(pcopy["2215 sequence"], "55000|plan 1|table 5000|projection 5000|on 500|off 500",
+                "add_projection then parallel_copy then COPY in one transaction: the load is refused, and the"
+                " projection holds every row and answers as the table does with projection scans on and off"
+                " (#2215)")
+
+
+def test_parallel_copy_into_a_committed_projection_answers_the_same_with_projection_scans_on_and_off(pcopy, expect):
+    expect.text(pcopy["2215 control"], "none|5000|plan 1|table 5000|projection 5000|on 500|off 500",
+                "parallel_copy into a table whose projection was committed before the load fills the projection,"
+                " and answers as the table does with projection scans on and off (#2215)")
 # ---- #2188: the caller's client_encoding, and characters that hold 0x5C ------------
 
 def test_parallel_copy_encoding_premise_sjis_and_big5(pcopy, expect):
@@ -3839,3 +5110,455 @@ def test_parallel_copy_a_backslash_after_a_high_bit_byte_still_escapes_where_cop
     and SJIS in a SQL_ASCII database, which core does not convert -- the load still
     gives heap COPY's outcome, rows and row hash."""
     expect.text(pcopy[key], "2:ok 3:ok 4:ok", name)
+
+
+# ---- #2222: a row core COPY refuses before it reads a value ----------------------
+# The fixture and the shell list the files. Each refusal is compared with heap COPY in
+# the UTF8 database with 1, 2 and 4 workers: outcome, message (without "worker N
+# failed: "), rows, prepared transactions and row hash.
+
+def test_parallel_copy_malformed_row_premise(pcopy, expect):
+    """#2222 premise: heap COPY refuses each file, with the SQLSTATE the check names."""
+    expect.text(pcopy["2222 premise"],
+                f"22P04 22P04 22P04 22021 22021 22021 22021 22P04 {pcopy['2222 eodgk want']} UTF8 3132003030",
+                "#2222 premise: heap COPY in a UTF8 database refuses bseol, extragk and eodkey with 22P04, mbraw,"
+                " mbsplit, nulpre and nulkey with 22021, toofew with 22P04, and eodgk with 22P02 on PG 17 and older"
+                " and 22P04 on PG 18 and newer; the database is UTF8 and nulkey's row 1200 is 31 32 00 30 30")
+
+
+MALFORMED = (
+    ("2222 bseol", "#2222 a record that runs on into the next line and so has an extra field, its key unreadable"
+     " / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content"),
+    ("2222 extragk", "#2222 an extra field and a key that is not a number / partitioned, 1, 2 and 4 workers:"
+     " heap COPY's outcome, message, rows and content"),
+    ("2222 eodkey", "#2222 an end-of-data marker inside the key / partitioned, 1, 2 and 4 workers: heap COPY's"
+     " outcome, message, rows and content"),
+    ("2222 mbraw", "#2222 a raw byte that is not UTF-8 inside the key / partitioned, 1, 2 and 4 workers: heap"
+     " COPY's outcome, message, rows and content"),
+    ("2222 mbsplit", "#2222 a hex escape then a raw byte that is not UTF-8 in the key / partitioned, 1, 2 and 4"
+     " workers: heap COPY's outcome, message, rows and content"),
+    ("2222 nulpre", "#2222 a raw NUL in the field before the key / partitioned, 1, 2 and 4 workers: heap COPY's"
+     " outcome, message, rows and content"),
+    ("2222 nulkey", "#2222 a raw NUL inside the key, before which the key is out of order / partitioned, 1, 2 and"
+     " 4 workers: heap COPY's outcome, message, rows and content"),
+    ("2222 toofew", "#2222 a row with too few fields to reach the key / partitioned, 1, 2 and 4 workers: heap"
+     " COPY's outcome, message, rows and content"),
+    ("2222 eodgk", "#2222 an end-of-data marker then LF after the last field, the key not a number / partitioned,"
+     " 1, 2 and 4 workers: heap COPY's outcome, message, rows and content"),
+)
+
+
+@pytest.mark.parametrize("key,name", MALFORMED, ids=[k[5:] for k, _ in MALFORMED])
+def test_parallel_copy_malformed_row_gets_copys_error(pcopy, expect, key, name):
+    """#2222: a row core COPY refuses before it reads a value is refused with core's
+    SQLSTATE and message, as heap COPY refuses the file."""
+    expect.text(pcopy[key], "1:ok 2:ok 4:ok", name)
+
+
+def test_parallel_copy_malformed_row_controls_premise(pcopy, expect):
+    """#2222 premise: heap COPY loads each control file, storing row 0 as the shape says."""
+    expect.text(pcopy["2222 premise controls"], pcopy["2222 premise controls want"],
+                "#2222 premise: heap COPY loads cesctab, cbsdot, ccont, clatin1 (under LATIN1) and cplain 2000 rows"
+                " each, storing row 0's txt as 61 09 62, 61 5c 2e 62, 61 0a 62, 63 61 66 c3 a9 and 78; on ceodlf and"
+                " ceodcrlf it loads on PG 17 and older and refuses with 22P04 on PG 18 and newer")
+
+
+MALFORMED_CONTROLS = (
+    ("2222 cesctab", "#2222 control: an escaped TAB in the field after the key, on a row out of order /"
+     " partitioned, 1 worker: the splitter reads the key and refuses the order (22000)"),
+    ("2222 cbsdot", "#2222 control: an escaped backslash before a dot, on a row out of order / partitioned, 1"
+     " worker: the splitter reads the key and refuses the order (22000)"),
+    ("2222 ccont", "#2222 control: a record over two lines, out of order / partitioned, 1 worker: the splitter"
+     " reads the key and refuses the order (22000)"),
+    ("2222 clatin1", "#2222 control: a byte valid in the caller's LATIN1 but not in the UTF8 database, on a row"
+     " out of order / partitioned, 1 worker: the splitter reads the key and refuses the order (22000)"),
+    ("2222 cgen", "#2222 control: a stored generated column, which COPY skips, and a row out of order /"
+     " partitioned, 1 worker: the splitter reads the key and refuses the order (22000)"),
+    ("2222 cdrop", "#2222 control: a dropped column, which COPY skips, and a row out of order / partitioned, 1"
+     " worker: the splitter reads the key and refuses the order (22000)"),
+)
+
+
+@pytest.mark.parametrize("key,name", MALFORMED_CONTROLS, ids=[k[5:] for k, _ in MALFORMED_CONTROLS])
+def test_parallel_copy_row_copy_loads_is_not_left_for_core(pcopy, expect, key, name):
+    """#2222 controls: a row COPY loads keeps going through the splitter, which reads
+    its key and refuses the out-of-order row (22000). A row left for core by mistake
+    would load instead."""
+    expect.text(pcopy[key], MAL_SORTED, name)
+
+
+def test_parallel_copy_eod_marker_after_last_field_follows_the_major(pcopy, expect):
+    """#2222 control: \\. then LF after the last field. PG 17 and older end the line
+    there and load the row, so the splitter must read its key; PG 18 refuses it."""
+    expect.text(pcopy["2222 ceodlf"], pcopy["2222 ceodlf want"],
+                "#2222 control: an end-of-data marker then LF after the last field, on a row out of order /"
+                " partitioned, 1 worker: on PG 17 and older, where COPY loads the row, the splitter reads the key"
+                " and refuses the order (22000); on PG 18, COPY's 22P04")
+
+
+def test_parallel_copy_eod_marker_crlf_after_last_field_follows_the_major(pcopy, expect):
+    """#2222 control: \\. then CR LF after the last field, in a file with CRLF line ends.
+    PG 17 and older end the line there and load the row; PG 18 refuses it."""
+    expect.text(pcopy["2222 ceodcrlf"], pcopy["2222 ceodlf want"],
+                "#2222 control: an end-of-data marker then CR LF after the last field, in a file with CRLF line"
+                " ends, on a row out of order / partitioned, 1 worker: on PG 17 and older, where COPY loads the"
+                " row, the splitter reads the key and refuses the order (22000); on PG 18, COPY's 22P04")
+
+
+def test_parallel_copy_malformed_then_unsorted_premise(pcopy, expect):
+    """#2222 premise: heap COPY refuses badunsorted.txt on row 1200, and row 1600 is 0 TAB x."""
+    expect.text(pcopy["2222 badunsorted premise"], '22P04|missing data for column "txt" 300978',
+                "#2222 premise: heap COPY refuses badunsorted.txt with 22P04 missing data for column txt (row 1200"
+                " has no TAB); its row 1600 is 30 09 78")
+
+
+def test_parallel_copy_sort_check_goes_on_after_a_row_left_for_core(pcopy, expect):
+    """#2222 (review of #2259, mutant N4): a row left for its loader must not stop the
+    sort check, so a later out-of-order row is still refused (22000) before any loader
+    runs. With 4 workers a missing check made two loaders write one partition."""
+    expect.text(pcopy["2222 badunsorted"], f"1:{MAL_SORTED} 2:{MAL_SORTED} 4:{MAL_SORTED}",
+                "#2222 a row COPY refuses, then a row out of order / partitioned at 500, 1000 and 1500, 1, 2 and 4"
+                " workers: the splitter still refuses the order (22000), 0 rows, no prepared transaction")
+
+
+# ---- #2260: a key followed by \. and a line end, on PG 15 to 17 ------------------
+# The fixture and the shell list the files. PG 15 to 17 end a line at an unescaped
+# \. that a CR or LF follows; PG 18 refuses it anywhere but alone on its line, so
+# these tests decline on 18 and later, as the shell records SKIPs under the same
+# names. An unreadable major fails the test rather than being taken for a new one.
+
+def _e2260_gate(pcopy, expect, name):
+    """-> True when the test may run here; otherwise it has declined or failed."""
+    major = pcopy["major"]
+    if not isinstance(major, int):
+        expect.text(f"unreadable server major [{major}]", "a server major to gate on", name)
+        return False
+    if major >= 18:
+        expect.cannot_run(
+            "UNSUPPORTED_MAJOR",
+            f"PostgreSQL {major} refuses \\. anywhere but alone on its line; 15 to 17 end the line there",
+            name=name)
+        return False
+    return True
+
+
+def test_parallel_copy_eod_marker_after_key_premise(pcopy, expect):
+    """#2260 premise: heap COPY loads the files whose line end matches and refuses the
+    others, and reads \\N\\. as a NULL key; row 1200 of each file is as named."""
+    name = ("#2260 premise: heap COPY loads eodlfk and eodcrlfk 2000 rows each, row a with id 1200, refuses"
+            " eodcrk and eodlfcrlf with 22P04 end-of-copy marker does not match previous newline style, and"
+            " loads eodnullk 2000 rows, row a with a NULL id; row 1200 of each file is the bytes named")
+    if not _e2260_gate(pcopy, expect, name):
+        return
+    m = "22P04|end-of-copy marker does not match previous newline style"
+    expect.text(pcopy["2260 premise"],
+                f"loaded|2000 rows 1200 loaded|2000 rows 1200 {m} {m} loaded|2000 rows 1 6109313230305c2e0a"
+                " 6109313230305c2e0d0a 6109313230305c2e0d0a 6109313230305c2e0a 61095c4e5c2e0a",
+                "#2260 premise: heap COPY loads eodlfk and eodcrlfk 2000 rows each, row a with id 1200, refuses"
+                " eodcrk and eodlfcrlf with 22P04 end-of-copy marker does not match previous newline style, and"
+                " loads eodnullk 2000 rows, row a with a NULL id; row 1200 of each file is the bytes named")
+
+
+EOD_AFTER_KEY = (
+    ("2260 eodlfk", "#2260 an end-of-data marker then LF after the key, the last field / partitioned, 1, 2 and 4"
+     " workers: heap COPY's outcome, message, rows and content"),
+    ("2260 eodcrlfk", "#2260 an end-of-data marker then CR LF after the key, the last field, in a file with CRLF"
+     " line ends / partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content"),
+    ("2260 eodcrk", "#2260 an end-of-data marker then CR LF after the key, in a file with LF line ends /"
+     " partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content"),
+    ("2260 eodlfcrlf", "#2260 an end-of-data marker then LF after the key, in a file with CRLF line ends /"
+     " partitioned, 1, 2 and 4 workers: heap COPY's outcome, message, rows and content"),
+)
+
+
+@pytest.mark.parametrize("key,name", EOD_AFTER_KEY, ids=[k[5:] for k, _ in EOD_AFTER_KEY])
+def test_parallel_copy_eod_marker_after_key_reads_the_key_as_copy_does(pcopy, expect, key, name):
+    """#2260: on PG 15 to 17 a key followed by \\. and a line end gives heap COPY's
+    outcome, rows and row hash: the load where COPY loads, 22P04 where COPY refuses
+    the line end. Before the fix the splitter read the key as 1200. (22P02)."""
+    if not _e2260_gate(pcopy, expect, name):
+        return
+    expect.text(pcopy[key], "1:ok 2:ok 4:ok", name)
+
+
+def test_parallel_copy_eod_marker_after_null_key_is_a_null_key(pcopy, expect):
+    """#2260: \\N\\. then LF as the key is the NULL marker, as COPY reads it, so the
+    loader refuses the row (23514). A key reader that ends the value at the \\. but
+    steps over it reads \\N\\. as a value and refuses it with 22P02."""
+    name = ("#2260 a NULL marker then an end-of-data marker and LF as the key / partitioned, 1, 2 and 4 workers:"
+            " the key is NULL, as COPY reads it, and the loader refuses the row (23514), 0 rows, no prepared"
+            " transaction")
+    if not _e2260_gate(pcopy, expect, name):
+        return
+    w = '23514|no partition of relation "t_enc" found for row|0 rows|0 prepared'
+    expect.text(pcopy["2260 eodnullk"], f"1:{w} 2:{w} 4:{w}",
+                "#2260 a NULL marker then an end-of-data marker and LF as the key / partitioned, 1, 2 and 4"
+                " workers: the key is NULL, as COPY reads it, and the loader refuses the row (23514), 0 rows, no"
+                " prepared transaction")
+
+
+def test_parallel_copy_eod_marker_after_key_out_of_order_is_refused(pcopy, expect):
+    """#2260 control: a TAB 0\\. LF in place of row 1200. The splitter reads the key,
+    0, and refuses the order (22000); a splitter that left every row with \\. then a
+    line end for its loader would load the file instead."""
+    name = ("#2260 control: an end-of-data marker then LF after the key, on a row out of order / partitioned, 1"
+            " worker: the splitter reads the key, 0, and refuses the order (22000)")
+    if not _e2260_gate(pcopy, expect, name):
+        return
+    expect.text(pcopy["2260 ceodk"], MAL_SORTED,
+                "#2260 control: an end-of-data marker then LF after the key, on a row out of order / partitioned, 1"
+                " worker: the splitter reads the key, 0, and refuses the order (22000)")
+
+# ---- #2093: the documented slot figure is the smallest that loads -------------------
+# Each page that covers parallel_copy gives the slot rule and a figure, "four workers
+# need 7". The figure is read from every page. A private cluster then runs one slot
+# short of it, where a four-worker load must fail to register a loader, and at the
+# figure, where it must load. Measured by hand on PG15 to PG19: 6 fails, 7 loads
+# (OffgridwithJD's review of #2159, mutant M10). The shared cluster is not restarted.
+SLOT_PAGES = ("how-to.md", "user-guide.md", "sql-reference.md", "limitations.md", "best-practices.md")
+_SLOT_RULE = "the worker count plus one, plus the slots"
+_SLOT_FIG = re.compile(r"four workers need (\d+)")
+
+
+def _slot_figure(page):
+    """-> the page's four-worker figure, "no-rule" or "no-figure"."""
+    t = " ".join((DOCS / page).read_text().split())
+    if _SLOT_RULE not in t:
+        return "no-rule"
+    return ",".join(sorted(set(_SLOT_FIG.findall(t)))) or "no-figure"
+
+
+# The caller reports the coordinator's error as "pgcolumnar.parallel_copy failed: ...".
+_LOADER_REFUSAL = re.compile(r"pgcolumnar\.parallel_copy failed: could not register pgcolumnar parallel_copy loader [1-4] of 4")
+_COORD_REFUSAL = "could not register pgcolumnar parallel_copy coordinator"
+
+
+def _slots_load(cluster, path, slots):
+    """-> rows a four-worker load returns at max_worker_processes = slots; "refused" for
+    SQLSTATE 53000 with the loader message, "coordinator refused" for 53000 with the
+    coordinator message, or "SQLSTATE nnnnn: message" for any other error. The text
+    alone is pgcolumnar's own, so the SQLSTATE is matched too (#2204)."""
+    if not str(slots).isdigit():
+        return "no documented figure"
+    with psycopg.connect(cluster.dsn(), autocommit=True) as c:
+        c.execute(f"ALTER SYSTEM SET max_worker_processes = {int(slots)}")
+    cluster.stop()
+    cluster.start()
+    with psycopg.connect(cluster.dsn(), autocommit=True) as c:
+        now = c.execute("SHOW max_worker_processes").fetchone()[0]
+        if now != str(slots):
+            return f"max_worker_processes is [{now}], not {slots}"
+        c.execute("TRUNCATE t_doc")
+        try:
+            return str(c.execute("SELECT pgcolumnar.parallel_copy('t_doc'::regclass, %s, 4)",
+                                 (path,)).fetchone()[0])
+        except psycopg.Error as e:
+            msg = e.diag.message_primary or (str(e).splitlines() or ["?"])[0]
+            if e.sqlstate == "53000" and _LOADER_REFUSAL.fullmatch(msg):
+                return "refused"
+            if e.sqlstate == "53000" and msg == _COORD_REFUSAL:
+                return "coordinator refused"
+            if e.sqlstate:
+                return f"SQLSTATE {e.sqlstate}: {msg}"
+            return query_error(msg)
+
+
+def _conf_load(cluster, path, name, value, auto=False):
+    """-> rows a four-worker load returns after a restart with name = value, or "SQLSTATE nnnnn".
+
+    With auto, the load omits the worker count, so the function picks it."""
+    with psycopg.connect(cluster.dsn(), autocommit=True) as c:
+        c.execute(f"ALTER SYSTEM SET {name} = {int(value)}")
+        # cluster.stop() is an immediate shutdown. Without a checkpoint, recovery
+        # replays the last load's four PREPAREs, and at max_prepared_transactions = 3
+        # the server refuses to start ("maximum number of prepared transactions reached").
+        c.execute("CHECKPOINT")
+    cluster.stop()
+    cluster.start()
+    with psycopg.connect(cluster.dsn(), autocommit=True) as c:
+        now = c.execute(f"SHOW {name}").fetchone()[0]
+        if now != str(value):
+            return f"{name} is [{now}], not {value}"
+        c.execute("TRUNCATE t_doc")
+        try:
+            sql = ("SELECT pgcolumnar.parallel_copy('t_doc'::regclass, %s)" if auto
+                   else "SELECT pgcolumnar.parallel_copy('t_doc'::regclass, %s, 4)")
+            return str(c.execute(sql, (path,)).fetchone()[0])
+        except psycopg.Error as e:
+            if e.sqlstate:
+                return f"SQLSTATE {e.sqlstate}"
+            return query_error((str(e).splitlines() or ["?"])[0])
+
+
+_HOLD = re.compile(r"workers hold (\w+) slots?")
+_WORDS = {"one": 1, "two": 2, "three": 3, "four": 4}
+
+
+def _slot_sum(page):
+    """-> "ok" when the page's figure is 4 + 1 + the slots it says the server holds."""
+    t = " ".join((DOCS / page).read_text().split())
+    m = _HOLD.search(t)
+    if not m or m.group(1) not in _WORDS:
+        return "no-hold"
+    n, f = _WORDS[m.group(1)], _slot_figure(page)
+    return "ok" if str(4 + 1 + n) == f else f"4+1+{n}!={f}"
+
+
+_MPW_SENTENCE = "`max_parallel_workers` does not limit the load"
+_AUTO_SENTENCE = "With `workers` omitted, the worker count is half of `max_parallel_workers`"
+AUTO_PAGES = ("how-to.md", "sql-reference.md", "best-practices.md")
+_PREP_RULE = re.compile(r"`max_prepared_transactions` (to )?at least the worker count")
+
+
+def _prep_rule(page):
+    """-> "at-least", "no-rule", or "not-named" for the page's max_prepared_transactions rule."""
+    t = " ".join((DOCS / page).read_text().split())
+    if "`max_prepared_transactions`" not in t:
+        return "not-named"
+    return "at-least" if _PREP_RULE.search(t) else "no-rule"
+
+
+@pytest.fixture(scope="module")
+def slot_loads(pgc_cluster):
+    figs = {p: _slot_figure(p) for p in SLOT_PAGES}
+    fig = figs["how-to.md"]
+    r = {"figures": (" ".join(f"{p}:{v}" for p, v in figs.items()),
+                     " ".join(f"{p}:{fig if fig.isdigit() else 'a-figure'}" for p in SLOT_PAGES))}
+    if not fig.isdigit():
+        r["coord"] = r["short"] = r["at"] = r["mpw"] = r["mpt4"] = r["mpt3"] = r["auto"] = "no documented figure"
+        yield r
+        return
+    work = pathlib.Path(tempfile.mkdtemp(prefix="pgc-pcslots-"))
+    work.chmod(0o777)
+    datadir = work / "data"
+    datadir.mkdir()
+    cluster = Cluster(pgc_cluster.pg_config, "pcslots", datadir, pick_port(44))
+    try:
+        cluster.initdb()
+        cluster.start()
+        path = str(work / "rows.txt")
+        with open(path, "w") as fh:
+            fh.writelines(f"{g}\tdoc_{g}\n" for g in range(1, 5001))
+        os.chmod(path, 0o644)
+        with psycopg.connect(cluster.dsn(), autocommit=True) as c:
+            c.execute("ALTER SYSTEM SET max_prepared_transactions = 8")
+            c.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+            c.execute("CREATE TABLE t_doc (id int, txt text) USING pgcolumnar")
+        # No slot free at all: the server's own workers hold two (#2204).
+        r["coord"] = _slots_load(cluster, path, 2)
+        r["short"] = _slots_load(cluster, path, int(fig) - 1)
+        r["at"] = _slots_load(cluster, path, int(fig))
+        # max_worker_processes stays at the figure for the arms below.
+        r["mpw"] = _conf_load(cluster, path, "max_parallel_workers", 0)
+        # An auto load uses half of max_parallel_workers: four workers at 8 fit the
+        # figure, five at 10 and eight at 16 do not.
+        r["auto"] = " ".join(_conf_load(cluster, path, "max_parallel_workers", v, auto=True)
+                             for v in (8, 10, 16))
+        with psycopg.connect(cluster.dsn(), autocommit=True) as c:
+            c.execute("ALTER SYSTEM RESET max_parallel_workers")
+        r["mpt4"] = _conf_load(cluster, path, "max_prepared_transactions", 4)
+        r["mpt3"] = _conf_load(cluster, path, "max_prepared_transactions", 3)
+        yield r
+    finally:
+        cluster.stop()
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def test_every_parallel_copy_page_gives_the_same_slot_figure(slot_loads, expect):
+    got, want = slot_loads["figures"]
+    expect.text(got, want, "every page that covers parallel_copy gives the slot rule and the same four-worker figure")
+
+
+# With no slot free at all, the coordinator is the worker that fails to register, and
+# its message names the coordinator, not a loader. The server's own workers hold two
+# slots (the pages' figure: 4 + 1 + 2 = 7), so at max_worker_processes = 2 none is left
+# (#2204). The pages quote both messages.
+REFUSAL_PAGES = ("best-practices.md", "limitations.md")
+
+
+def _refusal_quotes(page):
+    """-> "both", or which of the two messages and the SQLSTATE the page lacks."""
+    t = " ".join((DOCS / page).read_text().split())
+    lacks = [f"no-{m}" for m in ("coordinator", "loader")
+             if f'"could not register pgcolumnar parallel_copy {m}' not in t]
+    if "SQLSTATE 53000" not in t:
+        lacks.append("no-53000")
+    return ",".join(lacks) or "both"
+
+
+def test_the_slot_refusal_pages_quote_both_messages(expect):
+    expect.text(" ".join(f"{p}:{_refusal_quotes(p)}" for p in REFUSAL_PAGES),
+                " ".join(f"{p}:both" for p in REFUSAL_PAGES),
+                "the pages that quote the slot refusal quote the coordinator and the loader message"
+                " with SQLSTATE 53000")
+
+
+def test_four_workers_are_refused_for_the_coordinator_with_no_slot_free(slot_loads, expect):
+    expect.text(slot_loads["coord"], "coordinator refused",
+                "four workers are refused with SQLSTATE 53000 and the coordinator message at"
+                " max_worker_processes = 2")
+
+
+def test_four_workers_fail_one_slot_short_of_the_documented_figure(slot_loads, expect):
+    expect.text(slot_loads["short"], "refused",
+                "four workers fail to register a loader one slot short of the documented figure")
+
+
+def test_four_workers_load_at_the_documented_figure(slot_loads, expect):
+    expect.text(slot_loads["at"], "5000", "four workers load at the documented figure")
+
+
+# best-practices.md says max_parallel_workers does not limit the load. Main said a load
+# needs a slot in it, and a revert of the sentence stayed green (OffgridwithJD's mutant
+# D2 on #2159). So read the sentence, and load at max_parallel_workers = 0.
+def test_four_workers_load_at_max_parallel_workers_zero(slot_loads, expect):
+    t = " ".join((DOCS / "best-practices.md").read_text().split())
+    says = "says-so" if _MPW_SENTENCE in t else "no-sentence"
+    expect.text(f"{says} {slot_loads['mpw']}", "says-so 5000",
+                "best-practices.md says max_parallel_workers does not limit the load,"
+                " and four workers load at max_parallel_workers = 0")
+
+
+# The figure is the sum the pages give: four loaders, one coordinator, and the slots
+# the server's own workers "hold". "hold one slot" with "need 7" adds up to 6, which is
+# refused (OffgridwithJD's note on #2159).
+def test_every_slot_figure_is_the_sum_the_page_gives(expect):
+    expect.text(" ".join(f"{p}:{_slot_sum(p)}" for p in SLOT_PAGES),
+                " ".join(f"{p}:ok" for p in SLOT_PAGES),
+                "every page's four-worker figure is four loaders plus a coordinator plus the"
+                " slots it says the server's workers hold")
+
+
+# The pages say max_prepared_transactions must be at least the worker count. The guard
+# is "max_prepared < workers" (src/columnar_parallel_copy.c). Every other check runs at
+# 8, so "<=" stayed green (OffgridwithJD's note S1 on #2159).
+def test_four_workers_load_at_max_prepared_transactions_four(slot_loads, expect):
+    expect.text(slot_loads["mpt4"], "5000",
+                "four workers load at max_prepared_transactions = 4, the worker count")
+
+
+def test_four_workers_are_refused_at_max_prepared_transactions_three(slot_loads, expect):
+    expect.text(slot_loads["mpt3"], "SQLSTATE 55000",
+                "four workers are refused with SQLSTATE 55000 at max_prepared_transactions = 3")
+
+
+# With workers omitted, the count is half of max_parallel_workers, so that setting does
+# limit an auto load (OffgridwithJD's B1 on #2159 at 06fd1c10). The pages say so, and
+# at the figure an auto load loads at 8 (four workers) and is refused at 10 and 16.
+def test_an_auto_load_uses_half_of_max_parallel_workers(slot_loads, expect):
+    says = " ".join(f"{p}:{'says-so' if _AUTO_SENTENCE in ' '.join((DOCS / p).read_text().split()) else 'no-sentence'}"
+                    for p in AUTO_PAGES)
+    expect.text(f"{says} | {slot_loads['auto']}",
+                "how-to.md:says-so sql-reference.md:says-so best-practices.md:says-so"
+                " | 5000 SQLSTATE 53000 SQLSTATE 53000",
+                "the pages say an auto load uses half of max_parallel_workers, and it loads at 8"
+                " and is refused at 10 and 16")
+
+
+# Four pages say max_prepared_transactions must be "at least the worker count". Main said
+# "above", and putting that back stayed green (OffgridwithJD's B2 on #2159 at 06fd1c10).
+def test_every_page_says_at_least_the_worker_count_for_max_prepared_transactions(expect):
+    expect.text(" ".join(f"{p}:{_prep_rule(p)}" for p in SLOT_PAGES),
+                "how-to.md:at-least user-guide.md:at-least sql-reference.md:at-least"
+                " limitations.md:at-least best-practices.md:not-named",
+                "every page that states the max_prepared_transactions rule says at least the worker count")

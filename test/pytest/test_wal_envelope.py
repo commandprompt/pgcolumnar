@@ -6,13 +6,16 @@ An extension that registers a resource manager or a record type of its own coupl
 WAL stream to its build, so a standby or a recovery without that build cannot replay
 it. Asserted, by reading the source, not by running a server:
 
-1. The only WAL emitted is core's: `log_newpage`, `log_newpage_buffer`, and exactly one
-   direct `XLogInsert`, of core's `XLOG_SMGR_TRUNCATE` record.
+1. The only WAL emitted is core's: `log_newpage`, `log_newpage_buffer`, and exactly two
+   direct `XLogInsert`s, each of core's `XLOG_SMGR_TRUNCATE` record.
 
-2. That one site, `PgColumnarTruncateMainFork`, keeps the crash-safety envelope in
+2. The main-fork site, `PgColumnarTruncateMainFork`, keeps the crash-safety envelope in
    order: checkpoint delay set, critical section entered, record inserted, WAL flushed,
    physical truncate, delay cleared, critical section left. The record covers the main
    fork only.
+
+3. The visibility-map site, `PgColumnarTruncateVMFork` (#2313), keeps the same envelope,
+   and its record covers the visibility-map fork only.
 
 INDEPENDENT OF THE SHELL. The shell greps and awks; this reads the files in Python and
 matches with `re` and `in`. Both read the same tree, so they agree on a correct one and
@@ -29,6 +32,7 @@ import pytest
 
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 FN = SRC / "columnar_storage.c"
+VFN = SRC / "columnar_visibilitymap.c"
 
 # The envelope's steps as literal C text, in the order they must appear.
 STEPS = [("delay_set", "delayChkptFlags |= DELAY_CHKPT_COMPLETE"),
@@ -51,6 +55,19 @@ ORDER = [("delay_set", "crit_in", "checkpoint delay is set before the critical s
          ("flush", "trunc", "the WAL is flushed before the physical truncate"),
          ("trunc", "delay_clear", "the delay is cleared after the truncate"),
          ("delay_clear", "crit_out", "the critical section ends last")]
+VM_PRESENT = [("delay_set", "VM fork envelope step present: delay_set"),
+              ("crit_in", "VM fork envelope step present: crit_in"),
+              ("insert", "VM fork envelope step present: insert"),
+              ("flush", "VM fork envelope step present: flush"),
+              ("trunc", "VM fork envelope step present: trunc"),
+              ("delay_clear", "VM fork envelope step present: delay_clear"),
+              ("crit_out", "VM fork envelope step present: crit_out")]
+VM_ORDER = [("delay_set", "crit_in", "VM fork: checkpoint delay is set before the critical section"),
+            ("crit_in", "insert", "VM fork: the record is written inside the critical section"),
+            ("insert", "flush", "VM fork: the WAL record precedes the flush"),
+            ("flush", "trunc", "VM fork: the WAL is flushed before the physical truncate"),
+            ("trunc", "delay_clear", "VM fork: the delay is cleared after the truncate"),
+            ("delay_clear", "crit_out", "VM fork: the critical section ends last")]
 
 
 def _top_c():
@@ -68,22 +85,26 @@ def _scanned(count):
     return str(count) if _top_c() else f"no .c files under {SRC}"
 
 
-def _function():
-    """-> (first line number, lines) of PgColumnarTruncateMainFork, its header up to the
+def _function(path=FN, name="PgColumnarTruncateMainFork"):
+    """-> (first line number, lines) of the function `name` in `path`, its header up to the
     next top-level function header, or None when it is not there."""
-    if not FN.is_file():
+    if not path.is_file():
         return None
-    lines = FN.read_text(errors="replace").split("\n")
-    start = next((i for i, l in enumerate(lines) if l.startswith("PgColumnarTruncateMainFork(")), None)
+    lines = path.read_text(errors="replace").split("\n")
+    start = next((i for i, l in enumerate(lines) if l.startswith(name + "(")), None)
     if start is None:
         return None
     end = next((i for i in range(start + 1, len(lines)) if re.match(r"[A-Za-z_]\w*\(", lines[i])), len(lines))
     return start + 1, lines[start:end + 1]
 
 
-def _at(text):
+def _vm_function():
+    return _function(VFN, "PgColumnarTruncateVMFork")
+
+
+def _at(text, fn_of=None):
     """-> line number of the first line in the function that contains `text`, or None."""
-    fn = _function()
+    fn = (fn_of or _function)()
     if fn is None:
         return None
     first, lines = fn
@@ -103,9 +124,9 @@ def test_no_rmgr_id_other_than_the_smgr_truncate_is_used(expect):
     expect.text(_scanned(len(ids - {"RM_SMGR_ID"})), "0", "no rmgr id other than the smgr truncate is used")
 
 
-def test_exactly_one_direct_xloginsert_in_the_tree(expect):
-    expect.text(str(sum(1 for t in _top_c().values() for l in t.split("\n") if "XLogInsert(" in l)), "1",
-                "exactly one direct XLogInsert in the tree")
+def test_exactly_two_direct_xloginserts_in_the_tree(expect):
+    expect.text(str(sum(1 for t in _top_c().values() for l in t.split("\n") if "XLogInsert(" in l)), "2",
+                "exactly two direct XLogInserts in the tree, one per truncate site")
 
 
 def test_every_other_wal_emitter_is_a_core_full_page_image_helper(expect):
@@ -115,7 +136,7 @@ def test_every_other_wal_emitter_is_a_core_full_page_image_helper(expect):
     expect.text(_scanned(len(others)), "0", "every other WAL emitter is a core full-page-image helper")
 
 
-# ---- 2. the envelope around the one direct record ---------------------------
+# ---- 2. the envelope around each direct record -------------------------------
 
 def test_pgcolumnartruncatemainfork_was_found(expect):
     expect.text("yes" if _function() else "no", "yes", "PgColumnarTruncateMainFork was found")
@@ -146,3 +167,37 @@ def test_the_truncate_record_covers_the_main_fork_only(expect):
 
 def test_no_fork_mask_other_than_the_heap_fork_is_used_here(expect):
     expect.text(_masks(r"SMGR_TRUNCATE_(VM|FSM|ALL)"), "0", "no fork mask other than the heap fork is used here")
+
+
+# ---- 3. the same envelope around the visibility-map truncate (#2313) ---------
+
+def test_pgcolumnartruncatevmfork_was_found(expect):
+    expect.text("yes" if _vm_function() else "no", "yes", "PgColumnarTruncateVMFork was found")
+
+
+@pytest.mark.parametrize("step,name", VM_PRESENT)
+def test_vm_envelope_step_present(step, name, expect):
+    expect.text("yes" if _at(dict(STEPS)[step], _vm_function) else "no", "yes", name)
+
+
+@pytest.mark.parametrize("before,after,name", VM_ORDER)
+def test_vm_envelope_steps_are_ordered(before, after, name, expect):
+    a, b = _at(dict(STEPS)[before], _vm_function), _at(dict(STEPS)[after], _vm_function)
+    expect.text("yes" if a is not None and b is not None and a < b
+                else f"no ({before} at line {a}, {after} at line {b})", "yes", name)
+
+
+def _vm_masks(pattern):
+    fn = _vm_function()
+    if fn is None:
+        return "PgColumnarTruncateVMFork not found"
+    return str(sum(1 for l in fn[1] if re.search(pattern, l)))
+
+
+def test_the_vm_truncate_record_covers_the_visibility_map_fork_only(expect):
+    expect.text(_vm_masks(r"SMGR_TRUNCATE_VM"), "1", "the VM truncate record covers the visibility-map fork only")
+
+
+def test_no_fork_mask_other_than_the_vm_fork_is_used_in_the_vm_truncate(expect):
+    expect.text(_vm_masks(r"SMGR_TRUNCATE_(HEAP|FSM|ALL)"), "0",
+                "no fork mask other than the VM fork is used in the VM truncate")

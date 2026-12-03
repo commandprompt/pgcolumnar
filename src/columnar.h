@@ -311,6 +311,19 @@ extern void PgColumnarAutovacuumRegister(void);
 extern int	pgcolumnar_maintenance_hold_ms;	/* dev/test: hold SUEL this long in a maintenance verb */
 extern int	pgcolumnar_rewrite_lock_timeout;	/* ms a rewrite may spend taking its locks (#2074) */
 extern int	pgcolumnar_vm_set_hold_ms;	/* dev/test: pause lazy VACUUM between VM compute and set */
+extern int	pgcolumnar_flush_hold_ms;	/* dev/test: pause a flush before its row_group row */
+extern int	pgcolumnar_merge_hold_ms;	/* dev/test: pause merge_small_groups before its locks */
+extern int	pgcolumnar_vm_set_release_hold_ms;	/* dev/test: pause lazy VACUUM after a set (#2268) */
+extern int	pgcolumnar_delete_flush_hold_ms;	/* dev/test: pause a delete flush holding its group locks (#2268) */
+
+/*
+ * The most bytes one row's values may take, uncompressed (#2178): 16 MiB under
+ * MaxAllocSize. columnar_write_state.c says why. pgcolumnar.row_bytes_limit_test
+ * may lower it, never raise it, so a test can reach both sides of the limit
+ * without a row of 1 GB.
+ */
+#define PGC_WRITE_ROW_BYTES_MAX	((uint64) (1024 - 16) * 1024 * 1024)
+extern int	pgcolumnar_row_bytes_limit_test;	/* dev/test: lower PGC_WRITE_ROW_BYTES_MAX */
 
 /* Phase 6 GUCs (spec 8.3) */
 extern bool pgcolumnar_enable_vectorization;	/* vectorized aggregate path */
@@ -321,6 +334,7 @@ extern int pgcolumnar_groupagg_max_groups;	/* execution-time group-count cap; ov
 extern bool pgcolumnar_enable_read_stream;	/* stream/prefetch block reads (PG17+) */
 extern bool pgcolumnar_enable_index_only_scan;	/* allow index-only scans (gap 28) */
 extern bool pgcolumnar_bulk_parallel_writer;	/* internal: parallel_copy loader skips the storage-row creation lock (#300) */
+extern Oid pgcolumnar_parallel_copy_target;	/* internal: a single-table parallel_copy loader's target, whose absent storage rows it refuses (#2161) */
 extern int pgcolumnar_parallel_copy_open_hold_ms;	/* dev/test: parallel_copy loaders after the first wait before opening the target (#2187) */
 extern bool pgcolumnar_parallel_flush;	/* dispatch the per-column stripe flush across bgworkers (#445 slice 3) */
 extern bool pgcolumnar_enable_projection_scan;	/* scan a covering projection (gap 26) */
@@ -349,7 +363,26 @@ typedef struct PgColumnarMetapage
 	uint64		reservedStripeId;
 	uint64		reservedRowNumber;
 	uint64		reservedOffset;
+	/*
+	 * Set only in an unlogged relation's init fork, so a main fork has it
+	 * after crash recovery copied the init fork over it (#2105). The init fork
+	 * names storage id 0, so the reset table reads empty; the first writer
+	 * moves it to a fresh id and, once that has committed, clears the flag.
+	 * See PgColumnarPrepareUnloggedWrite.
+	 */
 	bool		unloggedReset;
+
+	/*
+	 * The transaction that wrote this storage as a whole-table rewrite, as a
+	 * FullTransactionId (U64FromFullTransactionId), or 0 (#2298). Set by
+	 * pgcolumnar.vacuum, vacuum_sorted, cluster and cluster_hilbert, which move
+	 * the table to a new relfilenode. A snapshot taken before that transaction
+	 * committed cannot see the rows it wrote, and the old storage is gone, so
+	 * PgColumnarStorageIdForSnapshot refuses such a snapshot instead of letting
+	 * it read an empty table. A metapage written before this field existed
+	 * reads 0 here: PageInit zeroed the page past the struct.
+	 */
+	uint64		rewriteFullXid;
 } PgColumnarMetapage;
 
 
@@ -507,6 +540,19 @@ typedef struct PgColumnarProjection
 	int			sortKeyLen;
 	int16	   *columns;			/* stored attnums, columnsLen entries */
 	int			columnsLen;
+
+	/*
+	 * xmin of this catalog row, as PgColumnarListProjections read it (#2291).
+	 * Every path that builds a projection's storage from scratch inserts a new
+	 * row for it under a new proj_storage_id (add_projection,
+	 * rebuild_projections, the re-record after a rewrite, and the vacuum and
+	 * cluster rewrites), so this is the transaction that wrote the storage the
+	 * row names. Later writes only append row groups, each with its own xmin.
+	 * The planner compares it with TransactionXmin, as it compares pg_index's
+	 * xmin when indcheckxmin is set. Not filled in by callers that build a
+	 * PgColumnarProjection to insert.
+	 */
+	TransactionId writerXmin;
 } PgColumnarProjection;
 
 
@@ -517,6 +563,9 @@ struct SMgrRelationData;
 
 extern void PgColumnarReadMetapage(Relation rel, PgColumnarMetapage *meta);
 extern uint64 PgColumnarStorageId(Relation rel);
+extern uint64 PgColumnarStorageIdForSnapshot(Relation rel, Snapshot snapshot);
+extern void PgColumnarCheckRewriteSnapshot(Relation rel, Snapshot snapshot);
+extern void PgColumnarSetRewriteXid(Relation rel);
 
 /* row number <-> item pointer (spec 6) */
 extern void PgColumnarRowNumberToItemPointer(uint64 rowNumber, ItemPointer tid);
@@ -528,7 +577,8 @@ extern uint64 PgColumnarItemPointerToRowNumber(ItemPointer tid);
 extern void PgColumnarVMClearForRow(Relation rel, uint64 rowNumber);
 extern void PgColumnarVMClearForRowRange(Relation rel, uint64 firstRowNumber,
 										 uint64 rowCount);
-extern uint64 PgColumnarVMSetVisibleForRelation(Relation rel);
+extern uint64 PgColumnarVMSetVisibleForRelation(Relation rel, BlockNumber *truncateTo);
+extern void PgColumnarTruncateVMFork(Relation rel, BlockNumber limitPages);
 
 /* index maintenance for callers that insert rows without an executor (#153) */
 typedef struct PgColumnarIndexInsertState
@@ -568,11 +618,13 @@ extern void PgColumnarIndexInsertEnd(PgColumnarIndexInsertState *st);
 extern bool PgColumnarRelationHasIndexes(Relation rel);
 
 
-/* a contiguous run of all-visible row numbers (gap 28 phase 3) */
+/* a contiguous run of all-visible row numbers (gap 28 phase 3), and the row
+ * group that holds it, whose chunk-group lock VACUUM takes to set it (#2268) */
 typedef struct PgColumnarRowRange
 {
 	uint64		firstRowNumber;
 	uint64		rowCount;
+	uint64		groupNumber;
 }			PgColumnarRowRange;
 
 /* row groups every one of whose rows is deleted as-of oldestXmin. Returns a
@@ -591,12 +643,17 @@ extern bool pgcolumnar_enable_end_truncation;
 /* error unless the current user owns the relation (maintenance/DDL gate) */
 extern void PgColumnarRequireTableOwner(Relation rel);
 extern void PgColumnarRequireTableOwnerByOid(Oid relid);
+extern void PgColumnarCopyForCluster(Relation OldTable, Relation NewTable,
+									 Relation OldIndex, double *num_tuples,
+									 double *tups_vacuumed);
 extern void PgColumnarRequireNoRowSecurity(Oid relid);
 /* refuse when this transaction holds a lock its workers would wait on (#2183) */
 extern void PgColumnarRefuseOwnLockConflict(const char *funcname, Oid relid,
 											LOCKMODE workerlock);
 /* does this transaction hold the storage-row lock of storageId? (#2211) */
 extern bool PgColumnarStorageRowLockHeldByMe(uint64 storageId);
+/* raise an older storage row before a delete flush takes a group lock (#2184) */
+extern void PgColumnarRaiseStorageRowBeforeDelete(uint64 storageId);
 
 /*
  * Assert-only invariant: a storage's live row-group footprints and its
@@ -620,6 +677,12 @@ extern uint64 PgColumnarNextStorageId(void);
 extern void PgColumnarCheckNativeFormatVersion(uint64 storageId, const char *relName);
 extern List *PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot);
 extern TransactionId PgColumnarRowGroupXmin(uint64 storageId, uint64 rowNumber);
+extern bool PgColumnarRowGroupMoveInfo(uint64 storageId, uint64 rowNumber, TransactionId *xmin,
+									   bool *hasSource, FullTransactionId *sourceXmin);
+extern FullTransactionId PgColumnarGroupsSourceXmin(uint64 storageId, const uint64 *groups, int nGroups);
+extern FullTransactionId PgColumnarFullXid(TransactionId xid);
+extern void PgColumnarSetRewriteStamp(uint64 storageId, FullTransactionId sourceXmin);
+extern void PgColumnarClearRewriteStamp(void);
 extern List *PgColumnarReadZoneMapList(uint64 storageId, uint64 groupNumber,
 									 Snapshot snapshot);
 /*
@@ -686,6 +749,19 @@ extern void PgColumnarDeleteExtentRow(ItemPointer tid);
 extern void PgColumnarForgetColumnOrdering(uint64 storageId, int columnIndex);
 extern Oid	PgColumnarStorageRelationOid(uint64 storageId, Snapshot snapshot);
 
+/* unlogged tables after a crash (#2105) */
+typedef enum PgColumnarStorageRowStateKind
+{
+	PGCOLUMNAR_STORAGE_ROW_ABSENT,
+	PGCOLUMNAR_STORAGE_ROW_OWN,
+	PGCOLUMNAR_STORAGE_ROW_COMMITTED
+} PgColumnarStorageRowStateKind;
+extern List *PgColumnarStorageIdsOfRelation(Oid relid);
+extern PgColumnarStorageRowStateKind PgColumnarStorageRowState(uint64 storageId);
+extern void PgColumnarDeleteLoadFingerprints(Oid relid);
+extern bool PgColumnarPrepareUnloggedWrite(Relation rel);
+extern void PgColumnarMaterializeDeclaredProjections(Relation rel);
+
 /* the extent's lifecycle: columnar_extent.c */
 extern void PgColumnarExtentNote(Oid relid, uint64 storageId, int columnIndex,
 								 const NativeZoneMapMetadata *z);
@@ -724,6 +800,7 @@ typedef struct PgColumnarProjectionDeclaration
 
 extern void PgColumnarRerecordProjectionsAfterRewrite(Oid relid);
 extern void PgColumnarRetargetStorageRelation(Oid relid);
+extern void PgColumnarSetStorageRelation(uint64 storageId, Oid relid);
 extern void PgColumnarInsertProjectionRow(const PgColumnarProjection *proj);
 /* The dumpable declaration behind a projection, keyed by regclass and stored as
  * column names so a dump and restore can carry it (#266). */
@@ -733,6 +810,8 @@ extern void PgColumnarDeleteProjectionRow(uint64 storageId, int projectionId);
 
 /* whether a relation uses the columnar table access method */
 extern bool PgColumnarIsColumnarRelation(Oid relid);
+extern Oid	PgColumnarAmOid(void);
+extern void PgColumnarAmOidCacheInit(void);
 
 /*
  * A snapshot suitable for reading the columnar metadata catalog during a scan
@@ -761,11 +840,15 @@ typedef struct PgColumnarWriteState PgColumnarWriteState;
 extern PgColumnarWriteState *PgColumnarGetWriteState(Relation rel);
 extern uint64 PgColumnarWriteRow(PgColumnarWriteState *writeState, Relation rel,
 							   Datum *values, bool *nulls);
+extern uint64 PgColumnarWriteRowCid(PgColumnarWriteState *writeState, Relation rel,
+								  Datum *values, bool *nulls, CommandId cid);
 extern void PgColumnarProjectionFanoutRow(Relation rel, PgColumnarWriteState *baseWs,
 										uint64 rowNumber, Datum *values,
 										bool *nulls);
 extern void PgColumnarFlushWriteStateForRelation(Oid relid);
 extern void PgColumnarResetProjectionWritersForRelation(Oid relid);
+extern void PgColumnarDropProjectionsOnColumn(Relation rel, AttrNumber attnum,
+											  const char *attname);
 
 /* -------------------------------------------------------------------------
  * delete vector / delete tracking (pgcolumnar_delete_vector.c, spec 7.5, 9)
@@ -803,6 +886,15 @@ extern bool PgColumnarReadNextRow(PgColumnarReadState *readState,
 typedef bool (*PgColumnarRowFilter) (void *arg);
 
 extern void PgColumnarRescanRead(PgColumnarReadState *readState);
+
+/*
+ * The sample scan's two entry points (#2104): the row groups the reader reads,
+ * and a restart of a started serial reader at one of them, ending after it.
+ */
+extern List *PgColumnarReadGroupList(PgColumnarReadState *readState);
+extern void PgColumnarReadRestartAtGroup(PgColumnarReadState *readState,
+										 int listIndex);
+extern void PgColumnarReadSkipTo(PgColumnarReadState *readState, uint64 rowNumber);
 extern void PgColumnarEndRead(PgColumnarReadState *readState);
 
 /*
@@ -820,19 +912,50 @@ extern void PgColumnarReadRestrictToGroups(PgColumnarReadState *readState,
 										 const uint64 *groupNumbers,
 										 int ngroups);
 
+/*
+ * How the Parquet writer encodes its pages (#2116): the column-chunk codec (a
+ * parquet.thrift CompressionCodec), the codec's level or 0 for its default, and
+ * whether a column chunk may be dictionary-encoded.
+ */
+typedef struct PgColumnarParquetWriteOptions
+{
+	int			codec;
+	int			level;
+	bool		dictionary;
+} PgColumnarParquetWriteOptions;
+
+/* the defaults: snappy, which every build writes and reads, with dictionaries */
+extern void PgColumnarParquetWriteOptionsInit(PgColumnarParquetWriteOptions *opts);
+/*
+ * Fill opts from the SQL arguments, refusing an unknown codec, a level out of
+ * range and a level for a codec that has none (22023), and a codec this build
+ * does not carry (0A000). levelIsNull means the codec's default level.
+ */
+extern void PgColumnarParquetParseWriteOptions(const char *codec, bool levelIsNull,
+											   int32 level, bool dictionary,
+											   PgColumnarParquetWriteOptions *opts);
+/*
+ * The same, from a call's (compression, compression_level, dictionary)
+ * arguments at argument `first` onward; the defaults when the call has none.
+ */
+extern void PgColumnarParquetOptionsFromArgs(FunctionCallInfo fcinfo, int first,
+											 PgColumnarParquetWriteOptions *opts);
+
 /* Parquet export helpers, shared by the serial and parallel exporters
- * (src/pgcolumnar_parquet.c). */
+ * (src/pgcolumnar_parquet.c). A NULL opts writes with the defaults. */
 extern int64 PgColumnarWriteParquetFile(Relation rel, Snapshot snapshot,
 									  const char *filepath,
 									  const uint64 *restrictGroups,
-									  int nRestrictGroups);
+									  int nRestrictGroups,
+									  const PgColumnarParquetWriteOptions *opts);
 struct PgColumnarObjStoreConfig;
 /* The same, writing a remote path with cfg (#1795); NULL is the environment. */
 extern int64 PgColumnarWriteParquetFileWith(Relation rel, Snapshot snapshot,
 											const char *filepath,
 											const uint64 *restrictGroups,
 											int nRestrictGroups,
-											const struct PgColumnarObjStoreConfig *cfg);
+											const struct PgColumnarObjStoreConfig *cfg,
+											const PgColumnarParquetWriteOptions *opts);
 /*
  * The object-store configuration a pgcolumnar_parquet server gives the current
  * user (#393 M4, #1795): endpoint and region from the server, the credential
@@ -888,6 +1011,10 @@ extern bool PgColumnarLoadFingerprintSeen(Oid relationOid,
 extern void PgColumnarRecordLoadFingerprint(Oid relationOid,
 											const uint8 *fingerprint,
 											int fingerprintLen, int64 rows);
+/* TRUNCATE and DROP: relid's and its partition ancestors' (#2318) */
+extern void PgColumnarForgetLoadFingerprints(Oid relid);
+/* a pgcolumnar rewrite's new storage, keeping the fingerprints: columnar_tableam.c */
+extern void PgColumnarSetNewStorageKeepingRows(Relation rel);
 
 /*
  * How many of the scan keys the reader was handed became skip predicates it can
@@ -929,6 +1056,29 @@ extern bool PgColumnarReadRowByNumberCols(Relation rel, Snapshot snapshot,
 										bool *nulls, Bitmapset *needed);
 
 /* Is the row visible? Decodes nothing. */
+/*
+ * The delete_vector rows of the last row group a bitmap scan's blocks were in
+ * (#2108), so the blocks of one group read them once. Zeroed by the caller.
+ */
+typedef struct PgColumnarGroupMarks
+{
+	MemoryContext parent;		/* the caller's: outlives every block */
+	MemoryContext cx;			/* holds marks; NULL until first used */
+	bool		valid;
+	uint64		storageId;
+	uint64		groupNumber;
+	uint64		firstRowNumber;
+	uint64		rowCount;
+	List	   *marks;			/* DeleteVectorMetadata *, in cx */
+} PgColumnarGroupMarks;
+
+extern void PgColumnarRowsLive(Relation rel, Snapshot snapshot, uint64 storageId,
+							   const uint64 *rows, int nrows, bool *live,
+							   PgColumnarGroupMarks *memo);
+extern bool PgColumnarDecodeLiveRowCols(Relation rel, Snapshot snapshot,
+										uint64 storageId, uint64 rowNumber,
+										Datum *values, bool *nulls,
+										Bitmapset *needed);
 extern bool PgColumnarRowIsLive(Relation rel, Snapshot snapshot,
 							  uint64 rowNumber);
 
@@ -1114,6 +1264,43 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  * the lock manager, where the deadlock detector can see the wait (#2187).
  */
 #define PGCOLUMNAR_LOCKCLASS_PCOPY_OPEN		106
+/*
+ * The parallel_copy coordinator, and each loader, holds this from just after it
+ * connects, so the calling backend waits for it in the lock manager rather than
+ * on a latch, and the deadlock detector sees that wait (#2229).
+ */
+#define PGCOLUMNAR_LOCKCLASS_PCOPY_RUN		107
+/*
+ * The rewrite turnstile of one storage (#2185). recluster and compact_rewrite
+ * take it before their row-group locks and keep it to commit; a DELETE or
+ * UPDATE planned in a transaction that holds no row-group or storage-row lock
+ * yet waits a bounded time for it to come free (see
+ * PgColumnarRewriteTurnstileBeforeWrite in columnar_metadata.c). 108 is
+ * taken by #2245.
+ */
+#define PGCOLUMNAR_LOCKCLASS_REWRITE_TURNSTILE	109
+
+/*
+ * Each parallel_export_parquet worker holds this from just after it connects,
+ * so the calling backend waits for it in the lock manager rather than on a
+ * latch, and the deadlock detector sees that wait (#2245).
+ */
+#define PGCOLUMNAR_LOCKCLASS_PEXPORT_RUN	108
+
+/*
+ * Each parallel_flush worker holds this from just before it connects, so the
+ * inserting backend waits for it in the lock manager rather than on a latch,
+ * and the deadlock detector sees that wait (#2256). 109 is kept for the rewrite
+ * turnstile (#2253).
+ */
+#define PGCOLUMNAR_LOCKCLASS_PFLUSH_RUN		110
+
+/*
+ * A reset unlogged table's move to a fresh storage id, keyed by the relation's
+ * oid rather than a storage id: the storage id is what is being replaced. Taken
+ * by PgColumnarPrepareUnloggedWrite and held to transaction end (#2105).
+ */
+#define PGCOLUMNAR_LOCKCLASS_UNLOGGED_RESET	111
 
 /* -------------------------------------------------------------------------
  * concurrent unique-key insert serialization (pgcolumnar_unique.c, issue #5)

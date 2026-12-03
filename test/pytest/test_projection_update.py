@@ -27,6 +27,8 @@ report green for the defect it exists to catch. The premises here pin the affect
 counts, so the fixture has to keep expressing the question.
 """
 
+from pgc_horizon import wait_older_xacts
+
 
 def _set(cur, sql):
     """-> the rows as a sorted list, so the comparison is order-blind like pgc_set_hash."""
@@ -65,6 +67,7 @@ def test_update_fans_the_new_row_number_out_to_projections(pgc_conn, expect):
         expect.text("partial" if 0 < sel < 20000 else f"degenerate ({sel})", "partial",
                     "premise: the sort-key range selects part of the table")
 
+        wait_older_xacts(cur)  # a plan scans a new projection only past older xids (#2291)
         cur.execute("EXPLAIN (COSTS OFF) SELECT a, c FROM pu WHERE c BETWEEN 100 AND 200")
         plan = "\n".join(r[0] for r in cur.fetchall())
         expect.num(plan.count("Columnar Projection: pc"), 1,

@@ -44,6 +44,7 @@ SUITES=(
 	alter_column_type
 	alter_table_scans
 	am_contracts
+	am_oid_reinstall
 	analyze_differential
 	analyze_function
 	analyze_reltuples
@@ -56,11 +57,13 @@ SUITES=(
 	audit
 	autovacuum
 	autovacuum_expire
+	autovacuum_verb_txn
 	autovacuum_yield
 	avro_manifest
 	base_scan_io
 	batch_fold_explain
 	bench_guards
+	bitmap_scan
 	bloom_lazy
 	bloom_setting
 	bloom_sizing
@@ -70,6 +73,7 @@ SUITES=(
 	catalog_natts
 	catalog_plan_index
 	catalog_scan_index
+	cluster_key_types
 	collation_change
 	column_extent
 	column_projection
@@ -77,12 +81,15 @@ SUITES=(
 	concurrent_diff
 	corruption
 	cost_written_geometry
+	create_with_options
+	cursor_table_in_use
 	debug_hook_privilege
 	decode_interrupts
 	decode_skip_interrupts
 	dependency_estimate
 	differential
 	doc_parallel_premise
+	docs_sql_blocks
 	docs_style
 	drop_cleanup
 	eager_ordering_record
@@ -94,6 +101,7 @@ SUITES=(
 	export_sink
 	fdw_plan_privilege
 	fk_referencing
+	fk_self_liveness
 	fsst_margin
 	fsst_verdict_cache
 	fuzz
@@ -130,6 +138,7 @@ SUITES=(
 	import_export_privilege
 	index_am_support
 	index_delete_liveness
+	index_fetch_needed_columns
 	index_fetch_penalty_crossover
 	index_fetch_penalty_width
 	index_only
@@ -145,6 +154,7 @@ SUITES=(
 	maintenance_crash
 	maintenance_due
 	maintenance_rollback
+	moved_row_conflict
 	native_agg
 	native_agg_addcolumn
 	native_agg_collation
@@ -257,20 +267,28 @@ SUITES=(
 	parallel
 	parallel_am_scan
 	parallel_copy
+	parallel_copy_csv
 	parallel_copy_dedup
 	parallel_degree
 	parallel_export_parquet
 	parallel_flush_optin
 	parallel_scan_cost
 	parallel_vector_agg
+	parquet_bind_by_name
 	parquet_count_bounds
+	parquet_encodings
 	parquet_export
+	parquet_export_codecs
 	parquet_export_stats
+	parquet_float16
 	parquet_import
+	parquet_level_bounds
 	parquet_level_width
 	parquet_nested
 	parquet_nested_import
 	parquet_skip_cross_type
+	parquet_skip_index
+	parquet_text_types
 	parquet_timestamp_zone
 	partition_lifecycle
 	partition_rows
@@ -295,6 +313,7 @@ SUITES=(
 	projection_scan_io
 	projection_update
 	projections
+	publication_guard
 	pushdown_report
 	qual_order_selectivity
 	range_pruning
@@ -306,16 +325,22 @@ SUITES=(
 	recovery_minimal_wal
 	replication
 	rewrite_group_scan
+	rewrite_pending_triggers
+	rewrite_snapshot
 	rewrite_storage_oid
 	rls_direct_storage
 	rls_query_paths
 	rollup
+	row_group_merge
+	row_number_giveback
 	row_triggers
 	savepoint_flush
 	scan_decode_cost
 	scan_direction
+	scan_self_visibility
 	serializable
 	server_file_privilege
+	set_tablespace
 	settings_reference
 	smoke
 	sort_status
@@ -336,10 +361,16 @@ SUITES=(
 	type_matrix
 	ungrouped_vector_agg
 	unique_conc
+	unlogged
 	update_conc
+	vacuum_full
 	vacuum_lock_privilege
+	vacuum_retire_snapshot
+	vacuum_retire_visibility
 	vacuum_sorted_gate
 	vacuum_stripe_count
+	vacuum_unique_recheck
+	vacuum_vm_size
 	validity_elision
 	vector_agg_rescan_memory
 	vector_agg_tlist_shape

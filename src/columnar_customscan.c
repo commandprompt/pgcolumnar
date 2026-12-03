@@ -38,6 +38,7 @@
 #include "access/relscan.h"
 #include "access/stratnum.h"
 #include "access/table.h"
+#include "access/transam.h"
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_operator_d.h"
 #include "catalog/pg_statistic.h"
@@ -57,6 +58,7 @@
 #include "nodes/pathnodes.h"
 #include "nodes/plannodes.h"
 #include "nodes/value.h"
+#include "access/sysattr.h"
 #include "optimizer/cost.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
@@ -75,6 +77,7 @@
 #include "utils/lsyscache.h"
 #include "utils/pg_locale.h"
 #include "utils/rel.h"
+#include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/typcache.h"
 
@@ -2045,6 +2048,45 @@ pgcolumnar_choose_projection(PlannerInfo *root, RelOptInfo *rel, Oid relid,
 		if (p->projectionId == 0)
 			continue;
 
+		/*
+		 * A projection whose storage an older snapshot cannot see (#2291).
+		 *
+		 * The catalog row is read with a catalog snapshot, so a transaction
+		 * whose snapshot is older than add_projection (or rebuild_projections,
+		 * or the re-record after a rewrite) still finds it here. The row groups
+		 * behind it were written by that same transaction, which the older
+		 * snapshot does not see, so a scan of it returned no rows and no error
+		 * while the base answered correctly.
+		 *
+		 * Heap has the same problem with a new index and solves it in
+		 * get_relation_info (plancat.c): when indcheckxmin is set, an index is
+		 * not used unless the xmin of its pg_index row precedes TransactionXmin.
+		 * This is that test, on the xmin of the projection's row. TransactionXmin
+		 * and not the current snapshot, because a plan made now can run later
+		 * in this transaction under an older snapshot it still holds: a cursor
+		 * declared before the projection existed, executing a function whose
+		 * plan was cached by a newer statement. TransactionXmin is no later
+		 * than the xmin of any snapshot this transaction holds, so a writer
+		 * that precedes it is visible to all of them.
+		 *
+		 * A plan made without the projection is good only while this
+		 * TransactionXmin lasts, so mark it transient, as plancat.c does: the
+		 * plan cache then replans once TransactionXmin moves on.
+		 *
+		 * One exception, where heap is stricter than this needs: a projection
+		 * this transaction wrote. Its own statements read their own writes,
+		 * and #2273 measured that a projection scan inside the transaction
+		 * that added the projection answers as the base does. A cursor this
+		 * transaction declared before add_projection, planning the table at
+		 * FETCH, answers as the base does too (test/projections.sh).
+		 */
+		if (!TransactionIdPrecedes(p->writerXmin, TransactionXmin) &&
+			!TransactionIdIsCurrentTransactionId(p->writerXmin))
+		{
+			root->glob->transientPlan = true;
+			continue;
+		}
+
 		y = -1;
 		while ((y = bms_next_member(needed, y)) >= 0)
 		{
@@ -3036,6 +3078,52 @@ pgcolumnar_scan_io_run_cost(RelOptInfo *rel, Oid relid)
  *		cost (which already reflects enable_seqscan), so SET enable_seqscan=off
  *		steers the planner to an index scan exactly as before.
  */
+/*
+ * pgcolumnar_exact_scan_tlist
+ *		Give the scans of a columnar table with indexes an exact target list
+ *		(#2057).
+ *
+ *		An index fetch decodes the columns its index scan reads, and the scan
+ *		can only say which those are when its target list names them
+ *		(pgcolumnar_narrow_index_scan, in columnar_tableam.c). Core instead
+ *		gives a base-relation scan a "physical" target list of every column
+ *		whenever the node above does not mind (use_physical_tlist), which on a
+ *		heap saves a projection and here costs the decode of every column.
+ *		Measured on a 41-column table, 300 fetches reading the last column:
+ *		about 3 s against 3 ms on heap.
+ *
+ *		use_physical_tlist declines when a system column is needed by the
+ *		relation. Recording tableoid as needed by the relation itself, as a
+ *		restriction clause naming it would, is the narrowest way to get the
+ *		exact list without a plan node of our own. Nothing reads the mark after
+ *		this hook but use_physical_tlist: the join target lists are built from
+ *		reltarget, which this leaves alone, and join removal ran before
+ *		set_rel_pathlist.
+ *
+ *		Only a base relation (a partition is an other-member rel, which never
+ *		gets a physical list), only with an index, and only while
+ *		pgcolumnar.enable_column_projection is on, which also turns off the
+ *		executor half.
+ */
+static void
+pgcolumnar_exact_scan_tlist(RelOptInfo *rel, RangeTblEntry *rte)
+{
+	int			off = TableOidAttributeNumber - rel->min_attr;
+
+	if (!pgcolumnar_enable_column_projection)
+		return;
+	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION ||
+		rte->inh || rte->tablesample != NULL)
+		return;
+	if (rel->reloptkind != RELOPT_BASEREL || rel->indexlist == NIL)
+		return;
+	if (off < 0 || !OidIsValid(rte->relid) ||
+		!PgColumnarIsColumnarRelation(rte->relid))
+		return;
+	if (bms_is_empty(rel->attr_needed[off]))
+		rel->attr_needed[off] = bms_make_singleton(rel->relid);
+}
+
 static void
 PgColumnarSetRelPathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 					   RangeTblEntry *rte)
@@ -3053,15 +3141,17 @@ PgColumnarSetRelPathlist(PlannerInfo *root, RelOptInfo *rel, Index rti,
 	if (prev_set_rel_pathlist_hook)
 		prev_set_rel_pathlist_hook(root, rel, rti, rte);
 
+	/* not tied to the custom scan: it is the index scans that need it */
+	pgcolumnar_exact_scan_tlist(rel, rte);
+
 	if (!pgcolumnar_enable_custom_scan)
 		return;
 	if (rte->rtekind != RTE_RELATION || rte->relkind != RELKIND_RELATION)
 		return;
 	/*
-	 * TABLESAMPLE must reach the AM sample callbacks, which raise 0A000.
-	 * Without this, the custom scan replaces Sample Scan and returns every
-	 * row. docs/limitations.md states the error; the AM already implements
-	 * it. The hook was the hole.
+	 * TABLESAMPLE must reach Sample Scan and the AM sample callbacks
+	 * (#866, #2104). The custom scan has no sampling of its own, so
+	 * replacing Sample Scan with it returned every row.
 	 */
 	if (rte->tablesample != NULL)
 		return;

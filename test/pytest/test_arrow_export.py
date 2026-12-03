@@ -8,7 +8,10 @@ batch, and every value must equal the heap's; an empty table writes a readable
 schema-only stream; a heap table and an unsupported column type are refused, each by
 its own message; and date, time, timestamps, uuid, numeric and json export to the
 representation each maps to. A table with dropped columns exports its live columns,
-and import_arrow loads into a table with a dropped column (#2076).
+and import_arrow loads into a table with a dropped column (#2076). A date, timestamp or
+timestamptz infinity and a NaN in a numeric(p,s) column, which Arrow cannot represent,
+are refused with 22008 or 0A000 rather than written as NULL, and the special values
+Arrow can hold round-trip byte for byte through import_arrow and pyarrow (#2294).
 
 ON A PRIVATE DATABASE, built once by a module fixture in the shell's order; each test
 asserts one reading, so one red cannot stop the next (#1339). The heap oracle is read
@@ -22,6 +25,8 @@ in `server_dir`, because the backend writes them.
 import hashlib
 import math
 import os
+import re
+import struct
 
 import psycopg
 import pytest
@@ -51,15 +56,16 @@ EXT_INSERT = """INSERT INTO t_ext_heap VALUES
      '00000000-0000-0000-0000-000000000000', -0.0001, -1234567890.5,
      '[1, 2, 3]', '[3, 2, 1]'),
   (3, NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL,NULL),
-  (4,'infinity','23:59:59.999999','infinity','-infinity',
-     'ffffffff-ffff-ffff-ffff-ffffffffffff', 'NaN', 'NaN', 'null', 'true')"""
+  (4,'5874897-12-31','23:59:59.999999','4714-11-24 00:00:00 BC',
+     '1969-12-31 23:59:59.999999+00', 'ffffffff-ffff-ffff-ffff-ffffffffffff',
+     -9999999999999999.9999, 'NaN', 'null', 'true')"""
 EXT_ORACLE = """SELECT id,
-    CASE WHEN dt IS NULL OR NOT isfinite(dt) THEN NULL ELSE (dt - DATE '1970-01-01') END,
+    CASE WHEN dt IS NULL THEN NULL ELSE (dt - DATE '1970-01-01') END,
     CASE WHEN tm IS NULL THEN NULL ELSE (extract(epoch from tm)*1000000)::bigint END,
-    CASE WHEN ts IS NULL OR NOT isfinite(ts) THEN NULL ELSE (extract(epoch from ts)*1000000)::bigint END,
-    CASE WHEN tz IS NULL OR NOT isfinite(tz) THEN NULL ELSE (extract(epoch from tz)*1000000)::bigint END,
+    CASE WHEN ts IS NULL THEN NULL ELSE (extract(epoch from ts)*1000000)::bigint END,
+    CASE WHEN tz IS NULL THEN NULL ELSE (extract(epoch from tz)*1000000)::bigint END,
     CASE WHEN u IS NULL THEN NULL ELSE replace(u::text,'-','') END,
-    CASE WHEN num IS NULL OR num = 'NaN'::numeric THEN NULL ELSE num::text END,
+    CASE WHEN num IS NULL THEN NULL ELSE num::text END,
     CASE WHEN numun IS NULL THEN NULL ELSE numun::text END,
     j::text, jb::text
    FROM t_ext_heap ORDER BY id"""
@@ -924,3 +930,236 @@ def test_a_record_batch_cut_on_a_table_with_a_dropped_column(aed, expect):
         return
     expect.text(f"{aed['bdrop']}|{_reading(_batches, pa, aed['files']['bdrop'])}", "40|40|6,6,6,6,6,6,4",
                 "a record batch is cut at the byte cap on a table with a dropped column before its text column: 40 rows of 10000 bytes make batches of 6,6,6,6,6,6,4")
+
+
+# ---- #2294: a value Arrow cannot represent is refused, not written as NULL ---------
+#
+# Arrow's date32 and timestamp are plain counts of days and microseconds since
+# 1970-01-01, with no infinity, and its decimal128 is a scaled integer with no NaN. The
+# writer wrote date, timestamp and timestamptz +-infinity, and a NaN in a numeric(p,s)
+# column, as NULL and reported success. Now the export fails, names the table column
+# and the value, and leaves no file, as export_parquet does since #2078: 22008 for a
+# datetime, as for #2085, and 0A000 for a decimal, as PostgreSQL's numeric to integer
+# casts refuse NaN. A numeric(p,s) cannot hold +-Infinity at all, so NaN is the one
+# decimal case. Each case is its own table, so one refusal cannot hide a missing other.
+# What Arrow can hold must still round-trip byte for byte through import_arrow, and
+# read exactly in pyarrow. On its own database.
+NF_DB = "pgc_arrow_export_nf"
+NF_CASES = (
+    # key, table, column, value, message tail, SQLSTATE
+    ("dpinf", "ar_nf_dpinf", "d", "infinity", "date", "22008"),
+    ("dninf", "ar_nf_dninf", "d", "-infinity", "date", "22008"),
+    ("tspinf", "ar_nf_tspinf", "ts", "infinity", "timestamp", "22008"),
+    ("tsninf", "ar_nf_tsninf", "ts", "-infinity", "timestamp", "22008"),
+    ("tzpinf", "ar_nf_tzpinf", "tz", "infinity", "timestamp", "22008"),
+    ("tzninf", "ar_nf_tzninf", "tz", "-infinity", "timestamp", "22008"),
+    ("nan", "ar_nf_nan", "n", "NaN", "decimal", "0A000"),
+    ("darr", "ar_nf_darr", "da", "infinity", "date", "22008"),
+    ("ncomp", "ar_nf_ncomp", "nc", "NaN", "decimal", "0A000"),
+    ("aoc", "ar_nf_aoc", "w", "-infinity", "timestamp", "22008"),
+)
+NF_DETAIL = ("Arrow stores a date as a count of days since 1970-01-01, with no infinity.|"
+             "Arrow stores a timestamp as a count of microseconds since 1970-01-01, with no infinity.|"
+             "A numeric(10,2) column is written as an Arrow decimal128, which has no NaN or infinity.")
+NF_HINT = ("Replace the value before the export, for example with NULL or a far-off date.|"
+           "Replace the value before the export, for example with NULL or a far-off timestamp.|"
+           "Replace the value before the export, or declare the column as unconstrained numeric, which is written as text.")
+NF_SETUP = (
+    "CREATE TABLE ar_nf_dpinf (id int, d date) USING pgcolumnar",
+    "INSERT INTO ar_nf_dpinf VALUES (1, '2000-01-01'), (2, 'infinity')",
+    "CREATE TABLE ar_nf_dninf (id int, d date) USING pgcolumnar",
+    "INSERT INTO ar_nf_dninf VALUES (1, '2000-01-01'), (2, '-infinity')",
+    "CREATE TABLE ar_nf_tspinf (id int, ts timestamp) USING pgcolumnar",
+    "INSERT INTO ar_nf_tspinf VALUES (1, '2000-01-01'), (2, 'infinity')",
+    "CREATE TABLE ar_nf_tsninf (id int, ts timestamp) USING pgcolumnar",
+    "INSERT INTO ar_nf_tsninf VALUES (1, '2000-01-01'), (2, '-infinity')",
+    "CREATE TABLE ar_nf_tzpinf (id int, tz timestamptz) USING pgcolumnar",
+    "INSERT INTO ar_nf_tzpinf VALUES (1, '2000-01-01+00'), (2, 'infinity')",
+    "CREATE TABLE ar_nf_tzninf (id int, tz timestamptz) USING pgcolumnar",
+    "INSERT INTO ar_nf_tzninf VALUES (1, '2000-01-01+00'), (2, '-infinity')",
+    "CREATE TABLE ar_nf_nan (id int, n numeric(10,2)) USING pgcolumnar",
+    "INSERT INTO ar_nf_nan VALUES (1, 9.99), (2, 'NaN')",
+    "CREATE TABLE ar_nf_darr (id int, da date[]) USING pgcolumnar",
+    "INSERT INTO ar_nf_darr VALUES (1, ARRAY['2000-01-01', 'infinity']::date[])",
+    "CREATE TYPE ar_nf_amount AS (amt numeric(12,3))",
+    "CREATE TABLE ar_nf_ncomp (id int, nc ar_nf_amount) USING pgcolumnar",
+    "INSERT INTO ar_nf_ncomp VALUES (1, ROW('NaN'))",
+    "CREATE TYPE ar_nf_when AS (a int, at timestamptz)",
+    "CREATE TABLE ar_nf_aoc (id int, w ar_nf_when[]) USING pgcolumnar",
+    "INSERT INTO ar_nf_aoc VALUES (1, ARRAY[ROW(1, '2000-01-01+00'), ROW(2, '-infinity')]::ar_nf_when[])",
+)
+# The round trip: import_arrow reads an unconstrained numeric's text back into numeric,
+# so the target has the source's columns; record_send is each row's binary form, so -0
+# against 0 or a lost digit of scale shows.
+NFRT_COLS = ("id int, d date, ts timestamp, tz timestamptz, n numeric(38,10), nu numeric,"
+             " f4 float4, f8 float8, na numeric[], fa float8[], c ar_nf_amount")
+NFRT_VALUES = (
+    "(1, '4714-11-24 BC', '4714-11-24 00:00:00 BC', '4714-11-24 00:00:00+00 BC',"
+    " '9999999999999999999999999999.9999999999', 'NaN', 'NaN', 'NaN', '{NaN,Infinity}', '{NaN,-Infinity}',"
+    " ROW(999999999.999)),"
+    " (2, '5874897-12-31', '294247-01-10 04:00:54.775807', '294247-01-10 04:00:54.775807+00',"
+    " '-9999999999999999999999999999.9999999999', 'Infinity', 'Infinity', '-Infinity', '{-Infinity,1.5}',"
+    " '{Infinity,-0}', ROW(-999999999.999)),"
+    " (3, '1970-01-01', '1969-12-31 23:59:59.999999', '1969-12-31 23:59:59.999999+00',"
+    " '-0.0000000001', '-Infinity', '-0', '-0', NULL, NULL, ROW(NULL)),"
+    " (4, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL),"
+    " (5, '2000-01-01', '2000-01-01', '2000-01-01+00', 0, '1.000000000000000000000000000000000000000000001',"
+    " '1.4e-45', '4.9e-324', '{}', '{}', ROW(0.001))")
+NFRT_ARROW = (
+    "1 -2440588 -210866803200000000 -210866803200000000 9999999999999999999999999999.9999999999 NaN"
+    " 7fc00000 7ff8000000000000 [NaN,Infinity] [7ff8000000000000,fff0000000000000] 999999999.999"
+    " | 2 2145042905 9223372036854775807 9223372036854775807 -9999999999999999999999999999.9999999999 Infinity"
+    " 7f800000 fff0000000000000 [-Infinity,1.5] [7ff0000000000000,8000000000000000] -999999999.999"
+    " | 3 0 -1 -1 -1E-10 -Infinity 80000000 8000000000000000 - - -"
+    " | 4 - - - - - - - - - -"
+    " | 5 10957 946684800000000 946684800000000 0E-10 1.000000000000000000000000000000000000000000001"
+    " 00000001 0000000000000001 [] [] 0.001")
+
+
+def _nf_msg(col, value, kind):
+    return f'columnar: a value in column "{col}" is {value}, which an Arrow {kind} cannot represent'
+
+
+def _hint(dsn, sql):
+    """-> the HINT of the error `sql` raises, "succeeded", or "no hint"."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql)
+    except psycopg.Error as exc:
+        return exc.diag.message_hint or "no hint"
+    return "succeeded"
+
+
+def _nf_digest(dsn, table):
+    return _value(dsn, f"SELECT md5(string_agg(encode(record_send(t), 'hex'), ',' ORDER BY id)) FROM {table} t")
+
+
+@pytest.fixture(scope="module")
+def aen(pgc_cluster, server_dir):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+        a.execute(f"DROP DATABASE IF EXISTS {NF_DB} WITH (FORCE)")
+        a.execute(f"CREATE DATABASE {NF_DB}")
+    try:
+        dsn = pgc_cluster.dsn(dbname=NF_DB)
+        _run(dsn, "CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+        for st in NF_SETUP:
+            _run(dsn, st)
+        f = {"nfrt": server_dir / "nfrt.arrows"}
+        r = {"files": f}
+        for key, table, col, value, kind, code in NF_CASES:
+            f[key] = server_dir / f"nf_{key}.arrows"
+            r["export", key] = _refusal(dsn, f"SELECT pgcolumnar.export_arrow('{table}', '{f[key]}')",
+                                        _nf_msg(col, value, kind), code)
+        r["dpinf file"] = "present" if f["dpinf"].exists() else "absent"
+        r["detail"] = "|".join(_detail(dsn, f"SELECT pgcolumnar.export_arrow('{t}', '{f[k]}')")
+                               for k, t in (("dpinf", "ar_nf_dpinf"), ("tspinf", "ar_nf_tspinf"),
+                                            ("nan", "ar_nf_nan")))
+        r["hint"] = "|".join(_hint(dsn, f"SELECT pgcolumnar.export_arrow('{t}', '{f[k]}')")
+                             for k, t in (("dninf", "ar_nf_dninf"), ("tzninf", "ar_nf_tzninf"),
+                                          ("nan", "ar_nf_nan")))
+        _run(dsn, f"CREATE TABLE ar_nfrt ({NFRT_COLS}) USING pgcolumnar")
+        _run(dsn, f"INSERT INTO ar_nfrt VALUES {NFRT_VALUES}")
+        _run(dsn, f"CREATE TABLE ar_nfrt_in ({NFRT_COLS}) USING pgcolumnar")
+        r["rt src"] = _nf_digest(dsn, "ar_nfrt")
+        r["rt src rows"] = _value(dsn, "SELECT count(*) FROM ar_nfrt")
+        r["rt rows"] = _value(dsn, f"SELECT pgcolumnar.export_arrow('ar_nfrt', '{f['nfrt']}')")
+        r["rt import"] = _value(dsn, f"SELECT pgcolumnar.import_arrow('ar_nfrt_in', '{f['nfrt']}')")
+        r["rt imported"] = _nf_digest(dsn, "ar_nfrt_in")
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+            a.execute(f"DROP DATABASE IF EXISTS {NF_DB} WITH (FORCE)")
+
+
+NF_EXPORT_NAMES = (
+    ("dpinf", "export_arrow refuses a date of infinity with 22008 and names the column and the value, not writing a NULL (#2294)"),
+    ("dninf", "export_arrow refuses a date of -infinity with 22008 and names the column and the value, not writing a NULL (#2294)"),
+    ("tspinf", "export_arrow refuses a timestamp of infinity with 22008 and names the column and the value, not writing a NULL (#2294)"),
+    ("tsninf", "export_arrow refuses a timestamp of -infinity with 22008 and names the column and the value, not writing a NULL (#2294)"),
+    ("tzpinf", "export_arrow refuses a timestamptz of infinity with 22008 and names the column and the value, not writing a NULL (#2294)"),
+    ("tzninf", "export_arrow refuses a timestamptz of -infinity with 22008 and names the column and the value, not writing a NULL (#2294)"),
+    ("nan", "export_arrow refuses a NaN in a numeric(10,2) column with 0A000 and names the column and the value, not writing a NULL (#2294)"),
+    ("darr", "export_arrow refuses an infinite date[] element, and the error names the table column, not the Arrow element (#2294)"),
+    ("ncomp", "export_arrow refuses a NaN in a numeric(12,3) field of a composite column, and the error names the table column, not the field (#2294)"),
+    ("aoc", "export_arrow refuses a timestamptz of -infinity in a field of an array-of-composites column, and the error names the table column (#2294)"),
+)
+
+
+@pytest.mark.parametrize("key,name", NF_EXPORT_NAMES)
+def test_export_arrow_refuses_a_value_arrow_cannot_represent(aen, expect, key, name):
+    """#2294: each value used to be written as NULL while the export reported success.
+    The refusal must carry its SQLSTATE and name the table column and the value."""
+    if expect.require_module("pyarrow", name="pyarrow not available; skipping Arrow export verification") is None:
+        return
+    expect.text(aen["export", key], "refused", name)
+
+
+def test_a_refused_unrepresentable_arrow_export_leaves_no_file(aen, expect):
+    if expect.require_module("pyarrow", name="pyarrow not available; skipping Arrow export verification") is None:
+        return
+    expect.text(aen["dpinf file"], "absent", "and the refused Arrow date export leaves no file at the target path (#2294)")
+
+
+def test_the_arrow_unrepresentable_value_refusals_say_what_arrow_stores(aen, expect):
+    if expect.require_module("pyarrow", name="pyarrow not available; skipping Arrow export verification") is None:
+        return
+    expect.text(aen["detail"], NF_DETAIL,
+                "the Arrow refusals' DETAIL says what Arrow stores: days or microseconds since 1970-01-01 with no infinity, and a decimal128 with no NaN (#2294)")
+
+
+def test_the_arrow_unrepresentable_value_refusals_say_how_to_proceed(aen, expect):
+    if expect.require_module("pyarrow", name="pyarrow not available; skipping Arrow export verification") is None:
+        return
+    expect.text(aen["hint"], NF_HINT,
+                "and the Arrow refusals' HINT says to replace the value first, or for a decimal to declare the column unconstrained numeric (#2294)")
+
+
+def test_the_arrow_round_trip_source_is_a_real_digest(aen, expect):
+    if expect.require_module("pyarrow", name="pyarrow not available; skipping Arrow export verification") is None:
+        return
+    md5 = 1 if re.fullmatch(r"[0-9a-f]{32}", aen["rt src"]) else 0
+    expect.text(f"{aen['rt src rows']}|{md5}", "5|1",
+                "premise: the Arrow round-trip source holds 5 rows and its byte digest is an md5 (#2294)")
+
+
+def test_import_arrow_loads_representable_special_values_byte_for_byte(aen, expect):
+    if expect.require_module("pyarrow", name="pyarrow not available; skipping Arrow export verification") is None:
+        return
+    expect.text(f"{aen['rt rows']}|{aen['rt import']}|{aen['rt imported']}", f"5|5|{aen['rt src']}",
+                "export_arrow writes the special values Arrow can hold, and import_arrow loads them back byte for byte: float NaN, +-Infinity and -0, the first and last date and timestamp, numeric(38,10) extremes, and unconstrained numeric NaN and +-Infinity (#2294)")
+
+
+def _nf_arrow(pa, path):
+    t = _read(pa, path)
+
+    def s(v):
+        return "-" if v is None else str(v)
+
+    def bits4(v):
+        return "-" if v is None else struct.pack(">f", v).hex()
+
+    def bits8(v):
+        return "-" if v is None else struct.pack(">d", v).hex()
+
+    out = []
+    for k in range(t.num_rows):
+        row = [s(t.column("id")[k].as_py()),
+               s(t.column("d").cast(pa.int32())[k].as_py()),
+               s(t.column("ts").cast(pa.int64())[k].as_py()),
+               s(t.column("tz").cast(pa.int64())[k].as_py()),
+               s(t.column("n")[k].as_py()), s(t.column("nu")[k].as_py()),
+               bits4(t.column("f4")[k].as_py()), bits8(t.column("f8")[k].as_py())]
+        na, fa, c = t.column("na")[k].as_py(), t.column("fa")[k].as_py(), t.column("c")[k].as_py()
+        row.append("-" if na is None else "[" + ",".join(na) + "]")
+        row.append("-" if fa is None else "[" + ",".join(bits8(v) for v in fa) + "]")
+        row.append("-" if c is None else s(c["amt"]))
+        out.append(" ".join(row))
+    return " | ".join(out)
+
+
+def test_pyarrow_reads_representable_arrow_special_values_exactly(aen, expect):
+    pa = expect.require_module("pyarrow", name="pyarrow not available; skipping Arrow export verification")
+    if pa is None or expect.require_module("pyarrow.ipc", name="pyarrow not available; skipping Arrow export verification") is None:
+        return
+    expect.text(_reading(_nf_arrow, pa, aen["files"]["nfrt"]), NFRT_ARROW,
+                "pyarrow reads each special value Arrow can hold in its exact physical form (#2294)")

@@ -367,4 +367,324 @@ check_text "a parallel INSERT that another session's ALTER TABLE waits behind fl
 check_text "premise: the waiting ALTER TABLE completes once the parallel INSERT commits (#2072)" \
 	"$(grep -m1 -oE '^ALTER TABLE|ERROR: .*' "$LAOUT")" "ALTER TABLE"
 
+
+# ---- 8. a column type a worker cannot resolve keeps the flush serial (#2182) -----
+#
+# A flush worker reads the type cache for each column it encodes. For a composite,
+# the type cache opens the composite's table with ACCESS SHARE, and so do record_cmp
+# and hash_record for a composite field. The worker is not in the inserting
+# backend's lock group, so after TRUNCATE or LOCK TABLE on the composite's table in
+# the inserting transaction the INSERT waited until statement_timeout: #2072's wait
+# on another table. A worker also runs on its own snapshot, so a type created in
+# the inserting transaction was invisible to it: it failed with a WARNING and its
+# columns were redone serially. The backend now keeps such a flush serial. Every
+# way a worker reaches a composite is tried: directly, as an array element, under a
+# domain, as a composite's field, as a range's subtype and inside a multirange.
+# tyc and ty_n each carry a dropped column, which the walk must step over.
+#
+# typeflush <table> <setupSql> <insertSql> <sumExpr>: in one session at DEBUG1, with
+# parallel_flush on and a 10s statement_timeout, run BEGIN; <setupSql>; <insertSql>;
+# COMMIT. -> the first ERROR line, or the distinct dispatch decisions, allsplit()'s
+# reading, and the rows read back.
+typeflush() {
+	env PATH="$PGC_BINDIR:$PATH" psql -X -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-c "SET client_min_messages = debug1;" -c "SET pgcolumnar.parallel_flush = on;" \
+		-c "SET statement_timeout = '10s';" \
+		-c "BEGIN; $2; $3; COMMIT;" >"$FLUSHLOG" 2>&1
+	local err dec
+	err="$(grep -m1 -oE 'ERROR: .*' "$FLUSHLOG")"
+	if [ -n "$err" ]; then
+		echo "$err"
+		return
+	fi
+	dec="$(grep -oE 'parallel_flush dispatch: .*-> (parallel|serial)' "$FLUSHLOG" |
+		sed 's/^.*-> //' | LC_ALL=C sort -u | tr '\n' '/' | sed 's#/$##')"
+	echo "${dec:-no dispatch line}, $(allsplit "$FLUSHLOG"), $(q "SELECT count(*) || ' rows, sum ' || sum($4) FROM $1")"
+}
+q "CREATE TABLE ty_c (x int, y int);
+   CREATE TABLE ty_n (x int, gone int, z ty_c);
+   ALTER TABLE ty_n DROP COLUMN gone;
+   CREATE DOMAIN ty_d AS ty_c;
+   CREATE TYPE ty_r AS RANGE (subtype = ty_c);
+   CREATE TABLE tyc (a int, b int, gone int, r ty_c) USING pgcolumnar;
+   ALTER TABLE tyc DROP COLUMN gone;
+   CREATE TABLE tya (a int, b int, r ty_c[]) USING pgcolumnar;
+   CREATE TABLE tyd (a int, b int, r ty_d) USING pgcolumnar;
+   CREATE TABLE tyn (a int, b int, r ty_n) USING pgcolumnar;
+   CREATE TABLE tyr (a int, b int, r ty_r) USING pgcolumnar;
+   CREATE TABLE tym (a int, b int, r ty_r_multirange) USING pgcolumnar;
+   CREATE TABLE tye (a int, b int) USING pgcolumnar;
+   CREATE TABLE tyk (a int, b int) USING pgcolumnar;
+   CREATE TABLE tysr (a int, b int) USING pgcolumnar;
+   CREATE TABLE tyso (a int, b int) USING pgcolumnar;
+   CREATE TABLE tycr (a int, b int) USING pgcolumnar;
+   CREATE TABLE tycp (a int, b int) USING pgcolumnar;
+   CREATE TABLE tyl (a int, b int) USING pgcolumnar;
+   CREATE COLLATION ty_co (provider = icu, locale = 'und');
+   CREATE TABLE tyo (a int, b int, s text COLLATE ty_co) USING pgcolumnar;" >/dev/null
+TYG="FROM generate_series(1,20000) g"
+TYSERIAL="serial, no split line, 20000 rows, sum 200010000"
+TYWORKERS="parallel, every column in workers, 20000 rows, sum 200010000"
+TYLOCK="LOCK TABLE ty_c IN ACCESS EXCLUSIVE MODE"
+check_text "a parallel flush after TRUNCATE of a composite column's table in the same transaction finishes, serially (#2182)" \
+	"$(typeflush tyc "TRUNCATE ty_c, tyc" "INSERT INTO tyc SELECT g, g, row(g, g)::ty_c $TYG" "(r).x")" "$TYSERIAL"
+check_text "a parallel flush of an array-of-composite column whose table the transaction locked finishes, serially (#2182)" \
+	"$(typeflush tya "$TYLOCK" "INSERT INTO tya SELECT g, g, array[row(g, g)::ty_c] $TYG" "(r[1]).x")" "$TYSERIAL"
+check_text "a parallel flush of a domain-over-composite column whose table the transaction locked finishes, serially (#2182)" \
+	"$(typeflush tyd "$TYLOCK" "INSERT INTO tyd SELECT g, g, row(g, g)::ty_c $TYG" "(r).x")" "$TYSERIAL"
+check_text "a parallel flush of a composite whose field's table the transaction locked finishes, serially (#2182)" \
+	"$(typeflush tyn "$TYLOCK" "INSERT INTO tyn SELECT g, g, row(g, row(g, g)::ty_c)::ty_n $TYG" "((r).z).x")" "$TYSERIAL"
+check_text "a parallel flush of a range-over-composite column whose table the transaction locked finishes, serially (#2182)" \
+	"$(typeflush tyr "$TYLOCK" "INSERT INTO tyr SELECT g, g, ty_r(row(g, g)::ty_c, row(g + 1, g)::ty_c) $TYG" "(lower(r)).x")" "$TYSERIAL"
+check_text "a parallel flush of a multirange-over-composite column whose table the transaction locked finishes, serially (#2182)" \
+	"$(typeflush tym "$TYLOCK" "INSERT INTO tym SELECT g, g, ty_r_multirange(ty_r(row(g, g)::ty_c, row(g + 1, g)::ty_c)) $TYG" "(lower(r)).x")" "$TYSERIAL"
+# The type created in the inserting transaction. The reading names a worker that
+# failed on it, so a flush that hands its columns back still reads red.
+check_text "a parallel flush of a column whose type the same transaction created runs serially, with no worker failure (#2182)" \
+	"$(typeflush tye "CREATE TYPE ty_e AS ENUM ('x', 'y'); ALTER TABLE tye ADD COLUMN e ty_e" "INSERT INTO tye SELECT g, g, 'x' $TYG" "a")" "$TYSERIAL"
+# A collation created in the inserting transaction is just as invisible to a worker,
+# which compares and hashes a text column under it: it failed with "cache lookup
+# failed for collation" and its columns were redone serially (#2250 review). Both
+# providers. The control: a collation created in an earlier transaction still flushes
+# in workers.
+check_text "a parallel flush of a column whose ICU collation the same transaction created runs serially, with no worker failure (#2182)" \
+	"$(typeflush tyk "CREATE COLLATION ty_ck (provider = icu, locale = 'und'); ALTER TABLE tyk ADD COLUMN s text COLLATE ty_ck" "INSERT INTO tyk SELECT g, g, 'v' || g $TYG" "a")" "$TYSERIAL"
+check_text "a parallel flush of a column whose libc collation the same transaction created runs serially, with no worker failure (#2182)" \
+	"$(typeflush tyl "CREATE COLLATION ty_cl (provider = libc, locale = 'C'); ALTER TABLE tyl ADD COLUMN s text COLLATE ty_cl" "INSERT INTO tyl SELECT g, g, 'v' || g $TYG" "a")" "$TYSERIAL"
+# The same, created inside a savepoint, released or still open. The row's xmin is
+# then the subtransaction's, not the top-level transaction's, so a test against the
+# top-level transaction ID alone misses it (#2250 review).
+check_text "a parallel flush of a column whose type a released savepoint of the same transaction created runs serially, with no worker failure (#2182)" \
+	"$(typeflush tysr "SAVEPOINT s; CREATE TYPE ty_esr AS ENUM ('x', 'y'); RELEASE SAVEPOINT s; ALTER TABLE tysr ADD COLUMN e ty_esr" "INSERT INTO tysr SELECT g, g, 'x' $TYG" "a")" "$TYSERIAL"
+check_text "a parallel flush of a column whose type a still-open savepoint created runs serially, with no worker failure (#2182)" \
+	"$(typeflush tyso "SAVEPOINT s; CREATE TYPE ty_eso AS ENUM ('x', 'y'); ALTER TABLE tyso ADD COLUMN e ty_eso" "INSERT INTO tyso SELECT g, g, 'x' $TYG" "a")" "$TYSERIAL"
+check_text "a parallel flush of a column whose collation a released savepoint of the same transaction created runs serially, with no worker failure (#2182)" \
+	"$(typeflush tycr "SAVEPOINT s; CREATE COLLATION ty_ccr (provider = icu, locale = 'und'); RELEASE SAVEPOINT s; ALTER TABLE tycr ADD COLUMN s text COLLATE ty_ccr" "INSERT INTO tycr SELECT g, g, 'v' || g $TYG" "a")" "$TYSERIAL"
+check_text "a parallel flush of a column whose collation a still-open savepoint created runs serially, with no worker failure (#2182)" \
+	"$(typeflush tycp "SAVEPOINT s; CREATE COLLATION ty_ccp (provider = icu, locale = 'und'); ALTER TABLE tycp ADD COLUMN s text COLLATE ty_ccp" "INSERT INTO tycp SELECT g, g, 'v' || g $TYG" "a")" "$TYSERIAL"
+check_text "a parallel flush of a column whose non-default collation an earlier transaction created flushes every column in workers (#2182)" \
+	"$(typeflush tyo "TRUNCATE tyo" "INSERT INTO tyo SELECT g, g, 'v' || g $TYG" "a")" "$TYWORKERS"
+# The controls: a composite whose table this transaction does not lock, or holds
+# only in a mode ACCESS SHARE does not conflict with, still flushes in workers. The
+# TRUNCATE of the columnar table itself holds ACCESS EXCLUSIVE on it, which #2072
+# already handles, so a fix that checked that table instead also reads red here.
+check_text "a parallel flush of a composite column whose table the transaction does not lock flushes every column in workers (#2182)" \
+	"$(typeflush tyc "TRUNCATE tyc" "INSERT INTO tyc SELECT g, g, row(g, g)::ty_c $TYG" "(r).x")" "$TYWORKERS"
+check_text "a parallel flush of a composite column whose table the transaction holds in SHARE mode flushes every column in workers (#2182)" \
+	"$(typeflush tyc "TRUNCATE tyc; LOCK TABLE ty_c IN SHARE MODE" "INSERT INTO tyc SELECT g, g, row(g, g)::ty_c $TYG" "(r).x")" "$TYWORKERS"
+
+
+# ---- 9. the backend waits for its flush workers in the lock manager (#2256) ----
+#
+# A worker reads the type cache in its own transaction, so for a composite column it
+# takes ACCESS SHARE on the composite's table. The backend waited for its workers on a
+# latch, which the deadlock detector does not follow. So when another session B held
+# ACCESS EXCLUSIVE on that table and then asked for SHARE on the columnar table, the
+# worker waited for B, B waited for the backend, and the backend waited for the worker
+# unseen: the INSERT waited until statement_timeout. #2182 covers a lock the
+# inserting transaction holds itself; this is one another session holds. Each worker
+# now holds an advisory lock of class 110 from the moment it connects, and the backend
+# waits on those, so the detector sees the cycle and ends it with 40P01.
+#
+# The order is jdatcmd's: A loads cy_c's type cache entry first, so A itself needs no
+# lock on cy_c; B then takes ACCESS EXCLUSIVE on cy_c; A runs a parallel INSERT with
+# one worker; B waits until that worker waits on cy_c, then asks for SHARE on the
+# columnar table. Who ends the cycle depends on whose deadlock_timeout runs out first.
+# The worker runs at the server's 1 s, so A and B pick theirs per case:
+#  - A and B at 30 s: the worker is the victim. A logs its 40P01 as a WARNING with
+#    the cycle in its detail, encodes the worker's columns itself, and commits;
+#  - A at 500 ms: A is the victim, and its INSERT fails with 40P01;
+#  - B at 100 ms: B is the victim, and A's INSERT finishes in its worker;
+#  - all at 1 s, the issue's case: any of the three, well before the timeout.
+# A gets a 10 s statement_timeout and B 20 s; on main every case is A's 57014 at 10 s.
+cy_sess() {	# APPNAME PSQL-ARGS... -> psql's output, errors and warnings with their SQLSTATE
+	local app="$1"; shift
+	env PGAPPNAME="$app" PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -qAt -v VERBOSITY=verbose "$@" 2>&1
+}
+# pg_stat_activity is read once per transaction unless the snapshot is cleared.
+cy_until() {	# CONDITION -> a DO block that polls CONDITION every 20 ms, for up to 8 s
+	echo "DO \$\$ BEGIN FOR i IN 1..400 LOOP PERFORM pg_stat_clear_snapshot(); EXIT WHEN $1; PERFORM pg_sleep(0.02); END LOOP; END \$\$"
+}
+cy_crashes() { pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null; }
+q "CREATE TABLE cy_c (x int, y int);
+   CREATE TABLE cy_w (a int, r cy_c) USING pgcolumnar;
+   CREATE TABLE cy_wa (a int, r cy_c) USING pgcolumnar;
+   CREATE TABLE cy_wb (a int, r cy_c) USING pgcolumnar;
+   CREATE TABLE cy_wd (a int, r cy_c) USING pgcolumnar;
+   CREATE TABLE cy_w2 (r cy_c, s cy_c) USING pgcolumnar;
+   CREATE TABLE cy_wc (a int, b int) USING pgcolumnar;
+   CREATE TABLE cy_lt (a int, b int, c int, d int, e int, f int, g int, h int) USING pgcolumnar;" >/dev/null
+CY_CRASHES_AT_START="$(cy_crashes)"
+# cycle TABLE A-DEADLOCK-TIMEOUT B-DEADLOCK-TIMEOUT [MAX-PARALLEL-WORKERS [SELECT-LIST [B'S TABLE]]]
+# -> "A: <what A's INSERT did> | B: <what B did> | <rows in TABLE> | <does the deadlock
+# report name a run lock> | <time>". max_parallel_workers 2 gives the flush one worker.
+cycle() {
+	local t0 ms ap ae aw be
+	t0=$(date +%s%N)
+	cy_sess pf_cy_a -c "SET deadlock_timeout = '$2'" -c "SET max_parallel_workers = ${4:-2}" \
+		-c "SELECT (row(1, 1)::cy_c).x" \
+		-c "$(cy_until "EXISTS (SELECT 1 FROM pg_locks WHERE relation = '${6:-cy_c}'::regclass AND mode = 'AccessExclusiveLock' AND granted)")" \
+		-c "SET pgcolumnar.parallel_flush = on" -c "SET client_min_messages = debug1" -c "SET statement_timeout = '10s'" \
+		-c "INSERT INTO $1 SELECT ${5:-g, row(g, g)::cy_c} FROM generate_series(1, 20000) g" >"$PGC_WORKDIR/cy_a.out" &
+	ap=$!
+	cy_sess pf_cy_b -c "SET deadlock_timeout = '$3'" -c "SET statement_timeout = '20s'" \
+		-c "$(cy_until "EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = 'pf_cy_a' AND query LIKE 'DO%')")" \
+		-c "BEGIN" -c "LOCK TABLE ${6:-cy_c} IN ACCESS EXCLUSIVE MODE" \
+		-c "$(cy_until "EXISTS (SELECT 1 FROM pg_locks WHERE relation = '${6:-cy_c}'::regclass AND NOT granted)")" \
+		-c "LOCK TABLE $1 IN SHARE MODE" -c "SELECT 'got both'" -c "COMMIT" >"$PGC_WORKDIR/cy_b.out"
+	wait "$ap"
+	ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+	ae="$(sed -n '/^ERROR:/{s/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p;q;}' "$PGC_WORKDIR/cy_a.out")"
+	aw="$(sed -n '/^WARNING:/{s/^WARNING: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p;q;}' "$PGC_WORKDIR/cy_a.out")"
+	be="$(sed -n '/^ERROR:/{s/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p;q;}' "$PGC_WORKDIR/cy_b.out")"
+	printf 'A: %s | B: %s | %s rows | %s | %s\n' \
+		"$(if [ -n "$ae" ]; then echo "$ae"; elif [ -n "$aw" ]; then echo "committed after WARNING $aw"; else echo "committed, $(allsplit "$PGC_WORKDIR/cy_a.out")"; fi)" \
+		"$(if [ -n "$be" ]; then echo "$be"; else grep -qx 'got both' "$PGC_WORKDIR/cy_b.out" && echo "got both" || echo "no result"; fi)" \
+		"$(q "SELECT count(*) FROM $1")" \
+		"$(if grep -q 'waits for ShareLock on advisory lock \[[0-9]*,[0-9]*,[0-9]*,110\]' "$PGC_WORKDIR/cy_a.out" "$PGC_WORKDIR/cy_b.out"; then
+			echo "the deadlock names the run lock"; else echo "no run lock named"; fi)" \
+		"$(if [ "$ms" -lt 6000 ]; then echo "under 6 s"; else echo "took $ms ms"; fi)"
+}
+check_text "a parallel flush worker chosen as the deadlock victim reaches the backend as a 40P01 WARNING naming the run lock, and the INSERT commits its rows serially within 6 s (#2256)" \
+	"$(cycle cy_w 30s 30s)" \
+	"A: committed after WARNING 40P01 pgcolumnar parallel_flush worker 0 failed, completing its columns serially: deadlock detected | B: got both | 20000 rows | the deadlock names the run lock | under 6 s"
+check_text "a backend waiting for its parallel flush worker, chosen as the deadlock victim, fails with 40P01 naming the run lock within 6 s (#2256)" \
+	"$(cycle cy_wa 500ms 30s)" \
+	"A: 40P01 deadlock detected | B: got both | 0 rows | the deadlock names the run lock | under 6 s"
+check_text "the other session chosen as the deadlock victim fails with 40P01 naming the run lock, and the parallel INSERT finishes in its worker within 6 s (#2256)" \
+	"$(cycle cy_wb 30s 100ms)" \
+	"A: committed, every column in workers | B: 40P01 deadlock detected | 20000 rows | the deadlock names the run lock | under 6 s"
+# The issue's case, every deadlock_timeout at 1 s: one side gives way, whichever.
+cy_default="$(cycle cy_wd 1s 1s)"
+case "$cy_default" in
+	"A: committed after WARNING 40P01 pgcolumnar parallel_flush worker 0 failed, completing its columns serially: deadlock detected | B: got both | 20000 rows | "*|\
+	"A: 40P01 deadlock detected | B: got both | 0 rows | "*|\
+	"A: committed, every column in workers | B: 40P01 deadlock detected | 20000 rows | "*)
+		cy_gave="${cy_default##* | }" ;;
+	*) cy_gave="neither gave way:[$cy_default]" ;;
+esac
+check_text "with every deadlock_timeout at 1 s, the ordered two-session cycle through a parallel flush worker ends with one side giving way within 6 s, not at statement_timeout (#2256)" \
+	"$cy_gave" "under 6 s"
+# Two workers, each encoding a composite column, so both wait on cy_c. The backend
+# waits for worker 0 first; at the server's 1 s worker 0 sees the cycle and is the
+# victim. The backend then waits for worker 1, and that wait closes the cycle again:
+# worker 1, if its own check comes after, or the backend at its 2 s, ends it. Either
+# way some report names worker 1's run lock. A backend that waited only for worker 0
+# waited for worker 1 on a latch, unseen, until statement_timeout.
+cy_two="$(cycle cy_w2 2s 30s 4 "row(g, g)::cy_c, row(g, g)::cy_c")"
+case "$cy_two" in
+	"A: 40P01 deadlock detected | B: got both | 0 rows | the deadlock names the run lock | under 6 s"|\
+	"A: committed after WARNING 40P01 pgcolumnar parallel_flush worker "[01]" failed, completing its columns serially: deadlock detected | B: got both | 20000 rows | the deadlock names the run lock | under 6 s")
+		cy_two="$(if grep -q 'waits for ShareLock on advisory lock \[[0-9]*,[0-9]*,1,110\]' "$PGC_WORKDIR/cy_a.out"; then
+			echo "worker 1's run lock named"; else echo "worker 1's run lock not named"; fi), under 6 s" ;;
+	*) cy_two="neither gave way:[$cy_two]" ;;
+esac
+check_text "with two parallel flush workers waiting on the cycle, the backend waits for the second worker's run lock too, and one side gives way within 6 s (#2256)" \
+	"$cy_two" "worker 1's run lock named, under 6 s"
+# The connect phase (#2270 review). A worker reads pg_database with ACCESS SHARE
+# while it connects, so B holds ACCESS EXCLUSIVE on pg_database instead (a
+# superuser can), and A's columns are plain ints. The worker takes its run lock
+# before it connects, so the backend already waits for it in the lock manager.
+# B at 100 ms is the victim; before, the backend waited on a latch until the
+# worker had connected, and A waited until statement_timeout.
+check_text "a cycle that closes while a parallel flush worker connects (another session's ACCESS EXCLUSIVE on pg_database) ends with the other session's 40P01 naming the run lock, and the INSERT finishes in its worker within 6 s (#2256)" \
+	"$(cycle cy_wc 30s 100ms 2 "g, g" pg_database)" \
+	"A: committed, every column in workers | B: 40P01 deadlock detected | 20000 rows | the deadlock names the run lock | under 6 s"
+
+# The waits on the workers are waits for the flush, not lock contention: a 1 ms
+# lock_timeout does not end an uncontended parallel flush, and with deadlock_timeout
+# 1 ms and log_lock_waits on, none is reported. client_min_messages = debug1 sends
+# the LOG lines to the session too.
+cy_lt="$(PGOPTIONS='-c lock_timeout=1ms -c deadlock_timeout=1ms -c log_lock_waits=on' cy_sess pf_cy_lt \
+	-c "SET pgcolumnar.parallel_flush = on" -c "SET client_min_messages = debug1" -c "SET statement_timeout = '60s'" \
+	-c "INSERT INTO cy_lt $WNUM" >"$PGC_WORKDIR/cy_lt.out"
+	e="$(sed -n '/^ERROR:/{s/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p;q;}' "$PGC_WORKDIR/cy_lt.out")"
+	echo "${e:-$(q "SELECT count(*) FROM cy_lt") rows}, $(allsplit "$PGC_WORKDIR/cy_lt.out"), $(grep -c 'still waiting for ShareLock on advisory lock' "$PGC_WORKDIR/cy_lt.out") waits for a worker logged")"
+check_text "a parallel flush under lock_timeout 1 ms, deadlock_timeout 1 ms and log_lock_waits on still flushes every column in workers, and logs no wait for its workers (#2256)" \
+	"$cy_lt" "300000 rows, every column in workers, 0 waits for a worker logged"
+# and the session's settings are its own again once the flush returns
+cy_sess pf_cy_g -c "BEGIN" -c "SET LOCAL lock_timeout = '2s'" -c "SET LOCAL log_lock_waits = on" \
+	-c "SET LOCAL pgcolumnar.parallel_flush = on" -c "SET LOCAL client_min_messages = debug1" \
+	-c "INSERT INTO cy_lt (a, b, c, d, e, f, g, h) $LKROWS" \
+	-c "SHOW lock_timeout" -c "SHOW log_lock_waits" -c "COMMIT" >"$PGC_WORKDIR/cy_g.out"
+check_text "lock_timeout and log_lock_waits read back unchanged after a parallel flush in the same transaction (#2256)" \
+	"$(e="$(sed -n '/^ERROR:/{s/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p;q;}' "$PGC_WORKDIR/cy_g.out")"
+	   echo "${e:-$(allsplit "$PGC_WORKDIR/cy_g.out"), $(grep -vE '^(DEBUG|LOCATION|LOG):' "$PGC_WORKDIR/cy_g.out" | paste -sd'|')}")" \
+	"every column in workers, 2s|on"
+check_text "no backend died during the lock-cycle cases (#2256)" \
+	"$(( $(cy_crashes) - CY_CRASHES_AT_START )) terminated by signal" "0 terminated by signal"
+
+
+# ---- 10. a flush worker waits no longer than the caller's lock_timeout (#2271) ----
+#
+# A worker is a session of its own. For a composite column it opens the composite's
+# table with ACCESS SHARE, and connecting reads pg_database with ACCESS SHARE. It
+# waited as long as the server's or its role's lock_timeout allowed, never the
+# inserting session's. A serial flush needs neither lock (A's type cache already
+# holds the entry), so with parallel_flush on A waited for a lock it did not need,
+# past its own lock_timeout. Each worker now takes the caller's lock_timeout before
+# it connects. After connecting, its 55P03 reaches A as a WARNING and A encodes its
+# columns itself; while connecting the worker ends with no report, and A encodes its
+# columns serially. Either way A commits, in about its lock_timeout.
+#
+# B holds ACCESS EXCLUSIVE on a table and sleeps, A has loaded the type cache entry
+# first, and A then runs a parallel INSERT with one worker (max_parallel_workers 2).
+# A gets a 15 s statement_timeout and B 20 s. The time is psql's timing of A's
+# INSERT, which starts as soon as B holds the lock.
+# lt_case TABLE A-LOCK-TIMEOUT B-TABLE B-HOLD-SECONDS SELECT-LIST
+# -> "A: <what A did> | <rows in TABLE> | <time>"
+lt_case() {
+	local ms bp ae aw
+	cy_sess pf_lt_b -c "SET statement_timeout = '20s'" \
+		-c "$(cy_until "EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = 'pf_lt_a' AND query LIKE 'DO%')")" \
+		-c "BEGIN" -c "LOCK TABLE $3 IN ACCESS EXCLUSIVE MODE" -c "SELECT pg_sleep($4)" -c "COMMIT" >"$PGC_WORKDIR/lt_b.out" &
+	bp=$!
+	cy_sess pf_lt_a -c "SET max_parallel_workers = 2" -c "SELECT (row(1, 1)::cy_c).x" \
+		-c "$(cy_until "EXISTS (SELECT 1 FROM pg_locks WHERE relation = '$3'::regclass AND mode = 'AccessExclusiveLock' AND granted)")" \
+		-c "SET lock_timeout = '$2'" -c "SET pgcolumnar.parallel_flush = on" -c "SET client_min_messages = debug1" \
+		-c "SET statement_timeout = '15s'" -c '\timing on' \
+		-c "INSERT INTO $1 SELECT $5 FROM generate_series(1, 20000) g" >"$PGC_WORKDIR/lt_a.out"
+	# psql's own timing of the INSERT alone: "Time: 1085.688 ms"
+	ms="$(sed -n 's/^Time: \([0-9]*\)\..*$/\1/p' "$PGC_WORKDIR/lt_a.out" | tail -1)"
+	echo "-- lt_case $1: A's INSERT took ${ms:-?} ms" >&2
+	wait "$bp"
+	ae="$(sed -n '/^ERROR:/{s/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p;q;}' "$PGC_WORKDIR/lt_a.out")"
+	aw="$(sed -n '/^WARNING:/{s/^WARNING: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p;q;}' "$PGC_WORKDIR/lt_a.out")"
+	printf 'A: %s | %s rows | %s\n' \
+		"$(if [ -n "$ae" ]; then echo "$ae"; elif [ -n "$aw" ]; then echo "committed after WARNING $aw"; else echo "committed, $(allsplit "$PGC_WORKDIR/lt_a.out")"; fi)" \
+		"$(q "SELECT count(*) FROM $1")" \
+		"$(if [ -z "$ms" ]; then echo "no time"; elif [ "$ms" -lt 3000 ]; then echo "under 3 s"; elif [ "$ms" -lt 10000 ]; then echo "waited for B"; else echo "took $ms ms"; fi)"
+}
+q "CREATE TABLE lt_w (a int, r cy_c) USING pgcolumnar;
+   CREATE TABLE lt_w0 (a int, r cy_c) USING pgcolumnar;
+   CREATE TABLE lt_wl (a int, r cy_c) USING pgcolumnar;
+   CREATE TABLE lt_wc (a int, b int) USING pgcolumnar;" >/dev/null
+LT_CRASHES_AT_START="$(cy_crashes)"
+check_text "a parallel flush worker waiting on a composite column's table gives up at the caller's lock_timeout, and the INSERT commits its rows serially after a 55P03 WARNING within 3 s (#2271)" \
+	"$(lt_case lt_w 1s cy_c 6 "g, row(g, g)::cy_c")" \
+	"A: committed after WARNING 55P03 pgcolumnar parallel_flush worker 0 failed, completing its columns serially: canceling statement due to lock timeout | 20000 rows | under 3 s"
+# The connect phase: B holds pg_database instead, and A's columns are ints. The
+# worker gives up while it connects, so it reports nothing and A encodes both
+# columns itself.
+check_text "a parallel flush worker held up connecting (another session's ACCESS EXCLUSIVE on pg_database) gives up at the caller's lock_timeout, and the INSERT commits its rows serially within 3 s (#2271)" \
+	"$(lt_case lt_wc 1s pg_database 6 "g, g")" \
+	"A: committed, not every column in workers:[parallel_flush: 0 of 2 columns by 1 worker;] | 20000 rows | under 3 s"
+# The controls. A caller's lock_timeout longer than B's hold lets the worker wait,
+# and every column is encoded in the worker: a worker that read the value in the
+# wrong unit, or always gave up, reads red. A caller's 0 means no limit for the
+# worker too, even with a 1 s lock_timeout set for the role in this database, which
+# the worker's connection would otherwise apply.
+check_text "a parallel flush worker waits for a composite column's table while the caller's lock_timeout (20 s) has not run out, and encodes every column (#2271)" \
+	"$(lt_case lt_wl 20s cy_c 5 "g, row(g, g)::cy_c")" \
+	"A: committed, every column in workers | 20000 rows | waited for B"
+q "ALTER ROLE postgres IN DATABASE $PGC_DB SET lock_timeout = '1s'" >/dev/null
+lt_zero="$(lt_case lt_w0 0 cy_c 5 "g, row(g, g)::cy_c")"
+q "ALTER ROLE postgres IN DATABASE $PGC_DB RESET lock_timeout" >/dev/null
+check_text "a caller's lock_timeout 0 is the parallel flush worker's too, over a role's 1 s setting in the database: the worker waits for the composite column's table and encodes every column (#2271)" \
+	"$lt_zero" \
+	"A: committed, every column in workers | 20000 rows | waited for B"
+check_text "no backend died during the lock_timeout cases (#2271)" \
+	"$(( $(cy_crashes) - LT_CRASHES_AT_START )) terminated by signal" "0 terminated by signal"
+
 pgc_summary

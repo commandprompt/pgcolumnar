@@ -38,10 +38,16 @@ unscaled integer is produced by formatting the value (`numeric_out`), splitting 
 the decimal point, and padding the fraction to exactly `s` digits — the stored
 value already carries scale `s`, so no rounding is required. Arrow Decimal128
 values are 16-byte little-endian two's complement; Parquet DECIMAL in a
-FIXED_LEN_BYTE_ARRAY is 16-byte big-endian two's complement. `NaN`/`Infinity`
-(which a decimal cannot represent) and unconstrained or over-precision `numeric`
-fall back to the text representation, matched in both writers so a column's type
-is stable across formats.
+FIXED_LEN_BYTE_ARRAY is 16-byte big-endian two's complement. Unconstrained or
+over-precision `numeric` falls back to the text representation, matched in both
+writers so a column's type is stable across formats.
+
+Correction (#2078): this note said a `NaN` or `Infinity` in a `numeric(p,s)`
+column falls back to text. Neither writer did that: the type of a column is
+chosen before its rows are read, and both wrote the value as null, as they did
+for date and timestamp `±infinity`. The Parquet writer now refuses all of these
+(SQLSTATE 0A000 for the decimal, 22008 for the datetimes). The Arrow writer
+refuses them the same way since #2294.
 
 ## Not in this slice
 

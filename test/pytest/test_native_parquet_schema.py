@@ -354,7 +354,7 @@ def test_read_parquet_refuses_a_list_of_maps_as_one_dimensional_arrays(pgc_conn,
     if w is None:
         return
     expect.text(_nested_refusal(pgc_conn, "SELECT string_agg(t::text, ';') FROM "
-                                          "pgcolumnar.read_parquet(%s) AS t(k text[], v bigint[], n int)",
+                                          "pgcolumnar.read_parquet(%s, match_by => 'position') AS t(k text[], v bigint[], n int)",
                                 (str(w / "lmap.parquet"),)),
                 '42804 Parquet column for array "k" is nested 2 lists deep, '
                 'but pgcolumnar.read_parquet reads one list level into an array',

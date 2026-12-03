@@ -40,14 +40,22 @@
 #include "access/relation.h"
 #include "access/table.h"
 #include "access/visibilitymap.h"
+#include "access/xlog.h"
 #include "access/xloginsert.h"
+#include "access/xlogrecord.h"
+#include "catalog/storage.h"
+#include "catalog/storage_xlog.h"
 #include "miscadmin.h"
 #include "pgstat.h"
 #include "storage/bufmgr.h"
 #include "storage/bufpage.h"
 #include "storage/latch.h"
+#include "storage/lmgr.h"
+#include "storage/proc.h"
 #include "storage/procarray.h"
+#include "storage/smgr.h"
 #include "utils/rel.h"
+#include "utils/wait_event.h"
 
 PG_FUNCTION_INFO_V1(pgcolumnar_vm_selftest);
 PG_FUNCTION_INFO_V1(pgcolumnar_vm_is_visible);
@@ -70,13 +78,24 @@ PG_FUNCTION_INFO_V1(pgcolumnar_vm_is_visible);
 	(((x) % COLUMNAR_VM_BLOCKS_PER_BYTE) * COLUMNAR_VM_BITS_PER_BLOCK)
 
 /*
+ * The bound on the visibility map (#2313): lazy VACUUM sets no bit at or above
+ * COLUMNAR_VM_GAP_RATIO times the table's dense block count, rounded up to a
+ * whole VM page, and never less than one page. See PgColumnarVMPageLimit.
+ */
+#define COLUMNAR_VM_GAP_RATIO		64
+
+/*
  * PgColumnarVMSetVisible
  *		Mark the synthetic block `blk` all-visible in the relation's VM fork,
  *		WAL-logged. Idempotent: a no-op if the bit is already set. This writes
  *		only the VM fork -- there is no heap page to flag -- which is why it does
  *		not go through visibilitymap_set().
+ *
+ *		Returns true when this call flipped the bit from 0 to 1, false when it
+ *		was already set. The test and the set happen under the VM page's
+ *		exclusive lock, the lock a writer's clear takes too (#2170).
  */
-static void
+static bool
 PgColumnarVMSetVisible(Relation rel, BlockNumber blk)
 {
 	Buffer		vmbuf = InvalidBuffer;
@@ -84,6 +103,7 @@ PgColumnarVMSetVisible(Relation rel, BlockNumber blk)
 	char	   *map;
 	uint32		mapByte = COLUMNAR_VM_TO_MAPBYTE(blk);
 	uint8		mapBit = (uint8) (VISIBILITYMAP_ALL_VISIBLE << COLUMNAR_VM_TO_OFFSET(blk));
+	bool		flipped = false;
 
 	/* pin (extending the VM fork as needed) the page that holds blk's bit */
 	visibilitymap_pin(rel, blk, &vmbuf);
@@ -104,10 +124,12 @@ PgColumnarVMSetVisible(Relation rel, BlockNumber blk)
 			PageSetLSN(page, recptr);
 		}
 		END_CRIT_SECTION();
+		flipped = true;
 	}
 
 	LockBuffer(vmbuf, BUFFER_LOCK_UNLOCK);
 	ReleaseBuffer(vmbuf);
+	return flipped;
 }
 
 /*
@@ -226,44 +248,318 @@ rowrange_cmp(const void *a, const void *b)
 	return 0;
 }
 
-/* a run of synthetic blocks [start, end) */
-typedef struct VMBlockRun
-{
-	BlockNumber start;
-	BlockNumber end;
-} VMBlockRun;
-
 /*
- * vm_all_visible_runs
- *		The synthetic blocks that lie *entirely* within a run of all-visible row
- *		groups, as sorted, disjoint runs. Contiguous groups are merged first, so
- *		a block that straddles two all-visible groups counts; a boundary block
- *		that straddles a not-all-visible neighbour does not. Sets *nruns.
+ * vm_all_visible_groups
+ *		The row groups PgColumnarComputeAllVisibleGroups finds all-visible, as
+ *		an array sorted by first row number. Sets *ngroups, and *totalRows to
+ *		the rows of every row group, all-visible or not.
  */
-static VMBlockRun *
-vm_all_visible_runs(uint64 storageId, TransactionId oldestXmin, int *nruns)
+static PgColumnarRowRange *
+vm_all_visible_groups(uint64 storageId, TransactionId oldestXmin, int *ngroups,
+					  uint64 *totalRows)
 {
-	List	   *groups = PgColumnarComputeAllVisibleGroups(storageId, oldestXmin);
-	uint64		K = COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
+	List	   *groups = PgColumnarComputeAllVisibleGroupsEx(storageId, oldestXmin,
+															 totalRows);
 	int			n = list_length(groups);
 	PgColumnarRowRange *arr;
-	VMBlockRun *runs;
 	ListCell   *lc;
-	int			i;
-	int			r = 0;
+	int			i = 0;
 
-	*nruns = 0;
+	*ngroups = n;
 	if (n == 0)
 		return NULL;
 
 	arr = palloc(sizeof(PgColumnarRowRange) * n);
-	runs = palloc(sizeof(VMBlockRun) * n);
-	i = 0;
 	foreach(lc, groups)
 		arr[i++] = *(PgColumnarRowRange *) lfirst(lc);
 	qsort(arr, n, sizeof(PgColumnarRowRange), rowrange_cmp);
+	return arr;
+}
 
-	i = 0;
+/*
+ * vm_set_hold
+ *		Dev/test pause: wait `ms`, interruptibly, reporting `wait_event_info`.
+ *		Zero (the default of both GUCs that drive it) returns at once.
+ *		pgcolumnar.vm_set_hold_ms pauses between the computation and the set
+ *		(#2059) and reports Extension; pgcolumnar.vm_set_release_hold_ms
+ *		pauses before VACUUM releases each row group it locked (#2268) and
+ *		reports Timeout/PgSleep, so a test can tell the two pauses apart in
+ *		pg_stat_activity.
+ */
+static void
+vm_set_hold(int ms, uint32 wait_event_info)
+{
+	long		remaining = (long) ms;
+
+	while (remaining > 0)
+	{
+		long		slice = Min(remaining, 1000L);
+		int			rc;
+
+		rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+					   slice, wait_event_info);
+		if (rc & WL_LATCH_SET)
+			ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+		remaining -= slice;
+	}
+}
+
+/*
+ * vm_take_group
+ *		Lock one row group for the set and judge it again under the lock.
+ *		True when the lock was free and the group still has no delete,
+ *		committed or in progress. *held says whether the lock is now ours.
+ *		The lock is taken without waiting: a writer that holds it has flushed
+ *		marks into the group, so the group is not all-visible anyway, and
+ *		VACUUM must not queue behind a transaction that may stay open.
+ */
+static bool
+vm_take_group(uint64 storageId, const PgColumnarRowRange *g, bool *held)
+{
+	*held = PgColumnarConditionalLockChunkGroup(storageId, g->groupNumber);
+	if (!*held)
+		return false;
+	return !PgColumnarGroupHasDeleteDirty(storageId, g->groupNumber);
+}
+
+/*
+ * PgColumnarVMPageLimit
+ *		How many VM pages lazy VACUUM may use for a table of `rows` rows
+ *		(#2313): max(1, ceil(COLUMNAR_VM_GAP_RATIO * (ceil(rows / K) + 1) /
+ *		COLUMNAR_VM_BLOCKS_PER_PAGE)). VACUUM sets bits only for blocks below
+ *		that many pages' worth, and truncates a fork that is longer.
+ *
+ *		Without it the fork followed the highest row number, not the row
+ *		count: a block's bit lives on VM page block / 32672, and row numbers
+ *		are not dense. A rolled-back write uses up a whole stripe_row_limit of
+ *		them, so 1300 rows with one row group past such gaps gave a 529 MB
+ *		fork (#2313).
+ *
+ *		The bound is safe because a missing bit is: an index-only scan reads a
+ *		block past the bound (or past the fork's end) as not all-visible and
+ *		fetches the row. It is generous because a dense VM costs two bits per
+ *		K rows, so 64 times that is 0.055 bytes a row, and one page (9.5
+ *		million row numbers) is the floor. A table keeps every bit while its
+ *		row numbers stay within 64 times its rows. Past that, the rows above
+ *		the bound are fetched until pgcolumnar.vacuum renumbers the table.
+ */
+static BlockNumber
+PgColumnarVMPageLimit(uint64 rows)
+{
+	uint64		K = COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
+	uint64		blocks = COLUMNAR_VM_GAP_RATIO * ((rows + K - 1) / K + 1);
+	uint64		pages = (blocks + COLUMNAR_VM_BLOCKS_PER_PAGE - 1) /
+		COLUMNAR_VM_BLOCKS_PER_PAGE;
+	uint64		maxPages = (uint64) MaxBlockNumber / COLUMNAR_VM_BLOCKS_PER_PAGE + 1;
+
+	return (BlockNumber) Max(1, Min(pages, maxPages));
+}
+
+/*
+ * PgColumnarTruncateVMFork
+ *		Truncate the VM fork to `limitPages` pages, the bits of blocks below
+ *		`limitPages` * COLUMNAR_VM_BLOCKS_PER_PAGE, when it is longer (#2313).
+ *		This is how a fork that a VACUUM before the bound grew, or one that
+ *		pgcolumnar.vm_selftest extended, comes back to the bound.
+ *
+ *		Dropping VM pages only clears bits, which is always safe. It is done as
+ *		RelationTruncate does it for the VM fork, so a standby drops the same
+ *		pages: otherwise a writer's clear of a block past the primary's end,
+ *		a no-op there, would leave the standby's bit set. An XLOG_SMGR_TRUNCATE
+ *		with SMGR_TRUNCATE_VM only, flushed before the physical truncate,
+ *		inside DELAY_CHKPT_COMPLETE and a critical section, as
+ *		PgColumnarTruncateMainFork does for the main fork. smgr_redo's VM
+ *		branch replays it with visibilitymap_prepare_truncate. The limit is a
+ *		whole number of pages, so no page is split.
+ *
+ *		The physical truncate drops the removed pages' buffers, so no backend
+ *		may hold one: a reader pins VM pages, and a writer clears bits on them.
+ *		VACUUM holds ShareUpdateExclusiveLock, and takes AccessExclusiveLock
+ *		only if it is free, as heap's lazy_truncate_heap does. When it is not,
+ *		this VACUUM leaves the fork alone and a later one tries again.
+ */
+void
+PgColumnarTruncateVMFork(Relation rel, BlockNumber limitPages)
+{
+	BlockNumber limitBlocks = (BlockNumber) Min((uint64) limitPages * COLUMNAR_VM_BLOCKS_PER_PAGE,
+												(uint64) MaxBlockNumber);
+	SMgrRelation srel = RelationGetSmgr(rel);
+	ForkNumber	fork = VISIBILITYMAP_FORKNUM;
+	BlockNumber oldPages;
+	BlockNumber newPages;
+	bool		needs_wal;
+
+	if (!smgrexists(srel, VISIBILITYMAP_FORKNUM) ||
+		smgrnblocks(srel, VISIBILITYMAP_FORKNUM) <= limitPages)
+		return;
+
+	if (!ConditionalLockRelation(rel, AccessExclusiveLock))
+	{
+		ereport(DEBUG1,
+				(errmsg("pgcolumnar: \"%s\": visibility map not truncated, the table is in use",
+						RelationGetRelationName(rel))));
+		return;
+	}
+
+	/* the lock may have processed an invalidation: open the smgr again */
+	srel = RelationGetSmgr(rel);
+	oldPages = smgrnblocks(srel, VISIBILITYMAP_FORKNUM);
+	newPages = visibilitymap_prepare_truncate(rel, limitBlocks);
+	if (BlockNumberIsValid(newPages))
+	{
+		needs_wal = RelationNeedsWAL(rel);
+		RelationPreTruncate(rel);
+
+		if (needs_wal)
+		{
+			Assert((MyProc->delayChkptFlags & DELAY_CHKPT_COMPLETE) == 0);
+			MyProc->delayChkptFlags |= DELAY_CHKPT_COMPLETE;
+		}
+
+		START_CRIT_SECTION();
+
+		if (needs_wal)
+		{
+			xl_smgr_truncate xlrec;
+			XLogRecPtr	lsn;
+
+			xlrec.blkno = limitBlocks;
+			COLUMNAR_XLREC_SET_LOCATOR(xlrec, srel);
+			xlrec.flags = SMGR_TRUNCATE_VM;	/* the VM fork only */
+
+			XLogBeginInsert();
+			XLogRegisterData((char *) &xlrec, sizeof(xlrec));
+			lsn = XLogInsert(RM_SMGR_ID, XLOG_SMGR_TRUNCATE | XLR_SPECIAL_REL_UPDATE);
+			XLogFlush(lsn);
+		}
+
+		COLUMNAR_SMGRTRUNCATE(srel, &fork, 1, &oldPages, &newPages);
+
+		if (needs_wal)
+			MyProc->delayChkptFlags &= ~DELAY_CHKPT_COMPLETE;
+
+		END_CRIT_SECTION();
+	}
+
+	UnlockRelation(rel, AccessExclusiveLock);
+}
+
+/* give back a row group vm_take_group locked */
+static void
+vm_release_group(uint64 storageId, const PgColumnarRowRange *g, bool held)
+{
+	if (!held)
+		return;
+	vm_set_hold(pgcolumnar_vm_set_release_hold_ms, WAIT_EVENT_PG_SLEEP);
+	PgColumnarUnlockChunkGroup(storageId, g->groupNumber);
+}
+
+/*
+ * PgColumnarVMSetVisibleForRelation
+ *		Lazy vacuum step (gap 28 phase 3): mark all-visible row groups in the
+ *		VM fork. A row group is all-visible when its catalog row precedes the
+ *		oldest-xmin horizon and it has no delete, committed or in progress.
+ *		The VM bit is set for every synthetic block that lies entirely within
+ *		a run of contiguous all-visible groups, so a block that straddles two
+ *		all-visible groups counts and one that straddles a not-all-visible
+ *		neighbour does not. Runs under ShareUpdateExclusiveLock, concurrent
+ *		with readers and writers.
+ *
+ *		The rule this keeps is heap's: once a delete is visible to some
+ *		snapshot, no index-only scan under that snapshot finds its block
+ *		all-visible. Heap gets it from the buffer lock. VACUUM checks the
+ *		page's tuples and sets the bit under it, and a deleter clears the bit
+ *		under it before its delete can commit. Here the check reads the
+ *		catalog and the set writes the VM fork, so nothing made the two one
+ *		step. A delete that committed between them got its bit set anyway, and
+ *		an index-only scan counted the deleted row until a later pass cleared
+ *		it (#2268).
+ *
+ *		The chunk-group lock (class 101) is the step here. Every flush of
+ *		delete marks into a group takes it before it writes the group's
+ *		delete_vector row, holds it to commit, and clears the VM bits of its
+ *		rows after the write (delete_vector_flush_buffer). So, for each block,
+ *		VACUUM locks every group covering it, judges each group again under
+ *		the lock, and sets the bit only if all of them are still clean:
+ *
+ *		- a delete committed before VACUUM took the lock is in the catalog,
+ *		  and the judgement sees it, so the bit is not set;
+ *		- a writer that holds the lock has a flush in progress, so VACUUM
+ *		  skips the group without waiting;
+ *		- a writer that flushes later waits for VACUUM to give the lock back,
+ *		  then writes its row and clears the bit before it commits. Until
+ *		  then its delete is visible to no snapshot but its own, and its own
+ *		  index-only scans flush first (#2169).
+ *
+ *		Marks still in a writer's memory are cleared the same way, by its
+ *		flush. A row group can only leave the catalog under a lock that
+ *		conflicts with VACUUM's (expire, recluster, compaction), so the groups
+ *		of the first computation stay put. This replaces the second
+ *		computation of #2059 and #2170, which cleared a bit after the fact and
+ *		left the window open in between.
+ *
+ *		VACUUM holds only the locks of the groups covering the current block:
+ *		a group is locked when the walk reaches its first block and given
+ *		back once the walk passes its last. A group holds at least one row,
+ *		so that is at most COLUMNAR_VALID_ITEMPOINTER_OFFSETS + 1 locks.
+ *
+ *		pgcolumnar.vm_set_hold_ms pauses between the computation and the
+ *		walk, so a test can commit a delete in that window (#2059).
+ *		pgcolumnar.vm_set_release_hold_ms pauses before each group is given
+ *		back, so a test can read the VM, and try a delete, while VACUUM holds
+ *		a group whose bits it has just set (#2268).
+ *
+ *		Only blocks below the bound of PgColumnarVMPageLimit get a bit, so the
+ *		fork follows the table's rows rather than its highest row number
+ *		(#2313), and when `truncate` is true (VACUUM's TRUNCATE option, on by
+ *		default) a longer fork is truncated to the bound.
+ *
+ *		Returns how many ROWS the blocks found all-visible under the lock
+ *		cover, set now or already set, which is what the caller needs to
+ *		record the result in pg_class (#507). Rows and not blocks on purpose:
+ *		these are *synthetic* blocks, rowNumber / K, and relpages counts
+ *		stored pages -- on a 20,000,000-row table that is 68,730 against
+ *		45,994. Handing a synthetic block count to a field core divides by
+ *		relpages produces an all-visible fraction above 1 from arithmetic
+ *		alone.
+ */
+uint64
+PgColumnarVMSetVisibleForRelation(Relation rel, BlockNumber *truncateTo)
+{
+	uint64		visibleRows = 0;
+	uint64		storageId = PgColumnarStorageId(rel);
+	TransactionId oldestXmin = PgColumnarOldestXmin(rel);
+	uint64		K = COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
+	PgColumnarRowRange *arr;
+	bool	   *held;
+	bool	   *clean;
+	uint64		totalRows = 0;
+	BlockNumber limitPages;
+	uint64		limit;
+	int			n;
+	int			i = 0;
+
+	arr = vm_all_visible_groups(storageId, oldestXmin, &n, &totalRows);
+	limitPages = PgColumnarVMPageLimit(totalRows);
+	limit = (uint64) limitPages * COLUMNAR_VM_BLOCKS_PER_PAGE;
+	/*
+	 * The truncation itself is the caller's: it takes AccessExclusiveLock,
+	 * which at wal_level >= replica is WAL-logged for standbys and assigns
+	 * this transaction an xid. That must not happen while the backend still
+	 * carries PROC_IN_VACUUM (#2263, pgcolumnar_leave_lazy_vacuum), so the
+	 * caller truncates after leaving it.
+	 */
+	if (truncateTo != NULL)
+		*truncateTo = limitPages;
+	if (n == 0)
+		return 0;
+
+	held = palloc0(sizeof(bool) * n);
+	clean = palloc0(sizeof(bool) * n);
+
+	vm_set_hold(pgcolumnar_vm_set_hold_ms, PG_WAIT_EXTENSION);
+
 	while (i < n)
 	{
 		uint64		lo = arr[i].firstRowNumber;
@@ -271,8 +567,11 @@ vm_all_visible_runs(uint64 storageId, TransactionId oldestXmin, int *nruns)
 		BlockNumber b,
 					bend;
 		int			m = i + 1;
+		int			taken;
+		int			released;
+		int			unclean = 0;
 
-		/* merge contiguous (adjacent or overlapping) all-visible runs */
+		/* merge contiguous (adjacent or overlapping) all-visible groups */
 		while (m < n && arr[m].firstRowNumber <= hi)
 		{
 			uint64		mhi = arr[m].firstRowNumber + arr[m].rowCount;
@@ -282,124 +581,66 @@ vm_all_visible_runs(uint64 storageId, TransactionId oldestXmin, int *nruns)
 			m++;
 		}
 
-		/* blocks entirely within [lo, hi): ceil(lo/K) .. floor(hi/K) - 1 */
+		/*
+		 * Blocks entirely within [lo, hi): ceil(lo/K) .. floor(hi/K) - 1. The
+		 * window of groups this walk holds is [released, taken), and unclean
+		 * counts the groups in it whose lock was busy or that hold a delete.
+		 */
 		b = (BlockNumber) ((lo + K - 1) / K);
 		bend = (BlockNumber) (hi / K);
-		if (bend > b)
+
+		/*
+		 * No bit at or above the bound (#2313). The runs are in row order,
+		 * so once one starts there, every later one does too.
+		 */
+		if ((uint64) b >= limit)
+			break;
+		if ((uint64) bend > limit)
+			bend = (BlockNumber) limit;
+		taken = released = i;
+		for (; b < bend; b++)
 		{
-			runs[r].start = b;
-			runs[r].end = bend;
-			r++;
+			uint64		bstart = (uint64) b * K;
+			uint64		bnext = bstart + K;
+
+			/* take every group of the run that starts before the block ends */
+			while (taken < m && arr[taken].firstRowNumber < bnext)
+			{
+				clean[taken] = vm_take_group(storageId, &arr[taken], &held[taken]);
+				if (!clean[taken])
+					unclean++;
+				taken++;
+			}
+
+			/* give back every group that ends before the block starts */
+			while (released < taken &&
+				   arr[released].firstRowNumber + arr[released].rowCount <= bstart)
+			{
+				if (!clean[released])
+					unclean--;
+				vm_release_group(storageId, &arr[released], held[released]);
+				released++;
+			}
+
+			if (unclean == 0)
+			{
+				PgColumnarVMSetVisible(rel, b);
+				visibleRows += K;
+			}
+		}
+
+		while (released < taken)
+		{
+			vm_release_group(storageId, &arr[released], held[released]);
+			released++;
 		}
 
 		i = m;
 	}
 
+	pfree(held);
+	pfree(clean);
 	pfree(arr);
-	*nruns = r;
-	return runs;
-}
-
-/*
- * PgColumnarVMSetVisibleForRelation
- *		Lazy vacuum step (gap 28 phase 3): mark all-visible chunk groups in the
- *		VM fork. Computes the all-visible groups (stripe committed past the
- *		oldest-xmin horizon, no committed-or-in-progress deletes) and sets the
- *		VM bit for every synthetic block that lies entirely within a merged
- *		all-visible run. Runs under whatever lock the caller holds; the table-AM
- *		relation_vacuum path holds only ShareUpdateExclusiveLock, so this is
- *		concurrent with readers and writers.
- *
- *		Then it computes the groups again and clears every bit it set for a
- *		block that is no longer all-visible (#2059). A writer clears the bits for
- *		its rows after it writes their delete_vector row, and that row is what
- *		the computation sees. A writer that wrote its row before the second
- *		computation is caught by it; one that wrote it after clears the bit
- *		itself, after this set it. Without the second pass, a writer whose row
- *		landed between the first computation and the set lost its clear.
- *		pgcolumnar.vm_set_hold_ms pauses between the first computation and
- *		the set, so a test can commit a delete in that window.
- *
- *		Returns how many ROWS the surviving bits cover, which is what the caller
- *		needs to record the result in pg_class (#507). Rows and not blocks on
- *		purpose: these are *synthetic* blocks, rowNumber / K, and relpages counts
- *		stored pages -- on a 20,000,000-row table that is 68,730 against 45,994.
- *		Handing a synthetic block count to a field core divides by relpages
- *		produces an all-visible fraction above 1 from arithmetic alone.
- */
-/*
- * vm_set_hold
- *		Dev/test pause (#2059): wait pgcolumnar.vm_set_hold_ms, interruptibly,
- *		between the first computation and the set, so a test can commit a
- *		delete in that window. Zero (the default) returns at once.
- */
-static void
-vm_set_hold(void)
-{
-	long		remaining = (long) pgcolumnar_vm_set_hold_ms;
-
-	while (remaining > 0)
-	{
-		long		slice = Min(remaining, 1000L);
-		int			rc;
-
-		rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-					   slice, PG_WAIT_EXTENSION);
-		if (rc & WL_LATCH_SET)
-			ResetLatch(MyLatch);
-		CHECK_FOR_INTERRUPTS();
-		remaining -= slice;
-	}
-}
-
-uint64
-PgColumnarVMSetVisibleForRelation(Relation rel)
-{
-	uint64		visibleRows = 0;
-	uint64		storageId = PgColumnarStorageId(rel);
-	TransactionId oldestXmin = PgColumnarOldestXmin(rel);
-	uint64		K = COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
-	VMBlockRun *runs;
-	VMBlockRun *again;
-	int			n;
-	int			nagain;
-	int			i;
-	int			j = 0;
-
-	runs = vm_all_visible_runs(storageId, oldestXmin, &n);
-	if (n == 0)
-		return 0;
-
-	vm_set_hold();
-
-	for (i = 0; i < n; i++)
-	{
-		BlockNumber b;
-
-		for (b = runs[i].start; b < runs[i].end; b++)
-			PgColumnarVMSetVisible(rel, b);
-	}
-
-	/* both lists are sorted and disjoint, so one forward walk compares them */
-	again = vm_all_visible_runs(storageId, oldestXmin, &nagain);
-	for (i = 0; i < n; i++)
-	{
-		BlockNumber b;
-
-		for (b = runs[i].start; b < runs[i].end; b++)
-		{
-			while (j < nagain && again[j].end <= b)
-				j++;
-			if (j < nagain && again[j].start <= b)
-				visibleRows += K;
-			else
-				PgColumnarVMClearVisible(rel, b);
-		}
-	}
-
-	pfree(runs);
-	if (again != NULL)
-		pfree(again);
 	return visibleRows;
 }
 

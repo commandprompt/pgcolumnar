@@ -30,6 +30,9 @@
 
 #include "fmgr.h"
 #include "access/genam.h"
+#include "access/htup_details.h"
+#include "access/tableam.h"
+#include "catalog/pg_am.h"
 #include "access/xact.h"
 #include "access/relation.h"
 #include "access/table.h"
@@ -59,9 +62,13 @@
 #include "utils/rls.h"
 #include "utils/rel.h"
 #include "utils/snapmgr.h"
+#include "commands/trigger.h"
 #include "utils/tuplesort.h"
 #include "utils/tuplestore.h"
 #include "utils/typcache.h"
+#include "utils/lsyscache.h"
+#include "utils/uuid.h"
+#include "utils/builtins.h"
 
 PG_FUNCTION_INFO_V1(pgcolumnar_relation_storageid);
 PG_FUNCTION_INFO_V1(pgcolumnar_vacuum);
@@ -211,12 +218,26 @@ void
 PgColumnarRefuseOwnLockConflict(const char *funcname, Oid relid, LOCKMODE workerlock)
 {
 	LOCKMODE	held;
+	const char *hint;
 
 	for (held = MaxLockMode; held > NoLock; held--)
 	{
 		if (!DoLockModesConflict(held, workerlock) ||
 			!CheckRelationOidLockedByMe(relid, held, false))
 			continue;
+
+		/*
+		 * pgcolumnar.add_projection and drop_projection hold SHARE and SHARE ROW
+		 * EXCLUSIVE to transaction end (#2215), so they are a cause too, but only
+		 * for workers whose lock conflicts with them: parallel_copy's, not
+		 * export's.
+		 */
+		hint = DoLockModesConflict(ShareLock, workerlock)
+			? "Run it in a transaction that does not hold that lock, for example "
+			  "before the LOCK TABLE, TRUNCATE, pgcolumnar.add_projection or "
+			  "pgcolumnar.drop_projection, or after COMMIT."
+			: "Run it in a transaction that does not hold that lock, for example "
+			  "before the LOCK TABLE or TRUNCATE, or after COMMIT.";
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 				 errmsg("%s cannot run while this transaction holds %s on \"%s\"",
@@ -227,9 +248,7 @@ PgColumnarRefuseOwnLockConflict(const char *funcname, Oid relid, LOCKMODE worker
 						   "to end.",
 						   GetLockmodeName(DEFAULT_LOCKMETHOD, workerlock),
 						   get_rel_name(relid)),
-				 errhint("Run it in a transaction that does not hold that lock, "
-						 "for example before the LOCK TABLE or TRUNCATE, or after "
-						 "COMMIT.")));
+				 errhint("%s", hint)));
 	}
 }
 
@@ -414,6 +433,120 @@ retired_group_cmp(const void *a, const void *b)
 	return (x < y) ? -1 : (x > y) ? 1 : 0;
 }
 
+/* the deleted-row count of one group, as `snapshot` sees its delete vectors */
+static int64
+group_deleted_count(uint64 storageId, uint64 groupNumber, Snapshot snapshot)
+{
+	List	   *rmList = PgColumnarReadDeleteVectorList(storageId, groupNumber, snapshot);
+	ListCell   *lc;
+	int64		deleted = 0;
+
+	foreach(lc, rmList)
+		deleted += ((DeleteVectorMetadata *) lfirst(lc))->deletedCount;
+	list_free_deep(rmList);
+	return deleted;
+}
+
+/* is groupNumber in `rgList` (as PgColumnarReadRowGroupList returns it)? */
+static bool
+group_listed(List *rgList, uint64 groupNumber)
+{
+	ListCell   *lc;
+
+	foreach(lc, rgList)
+		if (((NativeRowGroupMetadata *) lfirst(lc))->groupNumber == groupNumber)
+			return true;
+	return false;
+}
+
+/*
+ * refuse_rewrite_past_snapshot (#2167)
+ *		Stop a rewrite that would show this transaction rows its snapshot must
+ *		not see, or hide rows it must see.
+ *
+ * Every rewrite reads the newest committed rows (readSnap, taken after its
+ * locks), because a row it skipped would be lost when it retires the old
+ * groups. It writes them into groups this transaction owns, and a transaction
+ * sees its own rows whatever its snapshot. At READ COMMITTED that is
+ * harmless: the next statement takes a newer snapshot anyway. At REPEATABLE
+ * READ and SERIALIZABLE the transaction keeps its first snapshot, so a row
+ * another session inserted after it became visible, and a row another session
+ * deleted after it vanished. Heap's CLUSTER keeps each row's xmin and xmax, so
+ * the transaction sees neither change. A row group has one xmin for all its
+ * rows, so a rewrite cannot do the same.
+ *
+ * So, at those levels, compare what the two snapshots see of the groups the
+ * rewrite reads and retires: `groups` (nGroups of them), or the whole table
+ * when groups is NULL. Each listed group must be visible to the transaction's
+ * snapshot (the caller listed it under a newer one), with the same number of
+ * deleted rows under both. A group's deletions only grow, so equal counts mean
+ * the same rows. For the whole table, the two must list the same groups. When
+ * they agree, the rewrite writes exactly the rows the transaction saw. When
+ * they do not, raise a serialization failure: a retry takes a new snapshot.
+ *
+ * Both sides are read through PgColumnarCatalogSnapshot, as the rewrite's own
+ * reader is, so this transaction's own groups and deletions count alike.
+ */
+static void
+refuse_rewrite_past_snapshot(Relation rel, uint64 storageId, Snapshot readSnap,
+							 const uint64 *groups, int nGroups)
+{
+	Snapshot	xactSnap;
+	Snapshot	xs;
+	Snapshot	rs;
+	List	   *xList;
+	bool		differs = false;
+	int			i;
+
+	if (!IsolationUsesXactSnapshot())
+		return;
+
+	xactSnap = RegisterSnapshot(GetTransactionSnapshot());
+	xs = PgColumnarCatalogSnapshot(xactSnap);
+	rs = PgColumnarCatalogSnapshot(readSnap);
+	xList = PgColumnarReadRowGroupList(storageId, xs);
+
+	if (groups == NULL)
+	{
+		List	   *rList = PgColumnarReadRowGroupList(storageId, rs);
+		ListCell   *lx;
+		ListCell   *lr;
+
+		if (list_length(xList) != list_length(rList))
+			differs = true;
+		else
+			forboth(lx, xList, lr, rList)
+			{
+				uint64		g = ((NativeRowGroupMetadata *) lfirst(lr))->groupNumber;
+
+				if (((NativeRowGroupMetadata *) lfirst(lx))->groupNumber != g ||
+					group_deleted_count(storageId, g, xs) !=
+					group_deleted_count(storageId, g, rs))
+				{
+					differs = true;
+					break;
+				}
+			}
+	}
+	else
+	{
+		for (i = 0; i < nGroups && !differs; i++)
+			differs = !group_listed(xList, groups[i]) ||
+				group_deleted_count(storageId, groups[i], xs) !=
+				group_deleted_count(storageId, groups[i], rs);
+	}
+
+	UnregisterSnapshot(xactSnap);
+
+	if (differs)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("could not rewrite table \"%s\": rows changed after this transaction's snapshot",
+						RelationGetRelationName(rel)),
+				 errdetail("A rewrite copies the newest committed rows into this transaction, which would then see rows its snapshot does not, or stop seeing rows it does."),
+				 errhint("Retry the transaction, or run the rewrite at READ COMMITTED.")));
+}
+
 /* -------------------------------------------------------------------------
  * Online rewrite of partially-deleted row groups (Phase F3b)
  *
@@ -514,14 +647,20 @@ wait_rewrite_lock(Relation rel, uint64 storageId, bool storageRow, uint64 group,
  * One exception remains: a lock this transaction held before the call (its
  * own earlier write to the table, in the same transaction as the rewrite)
  * stays held through the wait, since an unlock undoes only this call's
- * acquisition. The maintenance daemon does not avoid this case: when both
- * verbs are due it runs compact_rewrite and then recluster in one transaction,
- * so the recluster can wait on a busy group while it holds the storage-row
- * lock the compact_rewrite kept, and a writer can deadlock with it (#2194).
+ * acquisition. The maintenance daemon avoids this case: it runs each verb in a
+ * transaction of its own (#2194; see av_maintain_one).
  *
- * The waiting has a bound, pgcolumnar.rewrite_lock_timeout. Writers never
- * queue behind the rewrite, so a steady stream of them can keep one group busy
- * at every try. When the time runs out the rewrite stops with SQLSTATE 55P03
+ * Writers do not queue behind the rewrite in the lock manager, since it never
+ * waits there while it holds a lock they need. So that a steady stream of them
+ * cannot keep some group busy at every try, the rewrite takes its storage's
+ * turnstile first and keeps it to commit; a DELETE or UPDATE planned in a
+ * transaction that holds no lock yet waits a bounded time for it (#2185; see
+ * PgColumnarRewriteTurnstileBeforeWrite in columnar_metadata.c). The writers
+ * already in flight finish, and the rewrite gets every lock. The writers that
+ * waited then read the rewritten groups, so their deletes are not lost to it.
+ *
+ * The waiting has a bound, pgcolumnar.rewrite_lock_timeout. When the time runs
+ * out, behind a writer that stays open, the rewrite stops with SQLSTATE 55P03
  * and has changed nothing; the maintenance daemon logs a skip and moves on.
  * Each wait runs with lock_timeout lowered to the time left, so a writer that
  * stays open cannot hold the rewrite past the limit either.
@@ -536,13 +675,36 @@ lock_rewrite_groups(Relation rel, uint64 storageId, const uint64 *groups, int nG
 	if (pgcolumnar_rewrite_lock_timeout > 0)
 		deadline = TimestampTzPlusMilliseconds(GetCurrentTimestamp(),
 											   pgcolumnar_rewrite_lock_timeout);
+	/* held to commit; writers hold it only for an instant, and another rewrite is excluded by SUEL */
+	PgColumnarLockRewriteTurnstile(storageId);
 	for (;;)
 	{
 		int			i;
 		uint64		busy;
 
 		CHECK_FOR_INTERRUPTS();
-		wait_rewrite_lock(rel, storageId, true, 0, deadline, false);
+
+		/*
+		 * This transaction wrote to the table, so it holds the storage-row lock
+		 * in ShareLock, as every other open writer does (#2184). Waiting for
+		 * ExclusiveLock here, holding that and the relation's
+		 * ShareUpdateExclusiveLock, deadlocks with another such transaction that
+		 * runs a rewrite too: each waits for the other's ShareLock, and the other
+		 * for its relation lock. So it does not wait. While another writer is
+		 * open, it refuses; it has changed nothing.
+		 */
+		if (PgColumnarStorageRowShareHeldByMe(storageId))
+		{
+			if (!PgColumnarConditionalLockStorageRow(storageId))
+				ereport(ERROR,
+						(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+						 errmsg("cannot rewrite table \"%s\" while another open transaction has written to it",
+								RelationGetRelationName(rel)),
+						 errdetail("This transaction has written to the table too, and a rewrite that waited for the other writer could deadlock with it."),
+						 errhint("Commit this transaction's writes, then run the rewrite in a transaction of its own. The table is unchanged.")));
+		}
+		else
+			wait_rewrite_lock(rel, storageId, true, 0, deadline, false);
 		for (i = 0; i < nGroups; i++)
 			if (!PgColumnarConditionalLockChunkGroup(storageId, groups[i]))
 				break;
@@ -560,6 +722,8 @@ lock_rewrite_groups(Relation rel, uint64 storageId, const uint64 *groups, int nG
 }
 
 /* the relation's ready indexes, opened once for a rewrite pass */
+static void refuse_rewrite_with_pending_triggers(Relation rel);
+
 /*
  * Rewrite one group's live rows into a fresh group and retire the old group.
  * Returns the number of live rows moved. Caller holds ShareUpdateExclusiveLock
@@ -577,7 +741,7 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	Snapshot	snap;
 	PgColumnarReadState *rs;
 	uint64		oldRn;
-	int64		moved = 0;
+	volatile int64 moved = 0;
 
 	/*
 	 * The caller already holds this group's chunk-group lock, which serializes
@@ -593,7 +757,15 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	 * provide. */
 	snap = RegisterSnapshot(GetLatestSnapshot());
 	PushActiveSnapshot(snap);
+	refuse_rewrite_past_snapshot(rel, storageId, snap, &groupNumber, 1);
 
+	/*
+	 * Rows this transaction buffered before the rewrite go in groups of their
+	 * own, without the stamp below: their xmin is this transaction's, which the
+	 * stamp, taken from the source group alone, would not say (#2166).
+	 */
+	PgColumnarFlushWriteStateForRelation(relid);
+	PgColumnarSetRewriteStamp(storageId, PgColumnarGroupsSourceXmin(storageId, &groupNumber, 1));
 	ws = PgColumnarGetWriteState(rel);
 
 	/*
@@ -620,23 +792,31 @@ rewrite_one_group(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageI
 	 * ANALYZE's sampler was moved off the same per-row fetch for the same
 	 * reason.
 	 */
-	rs = PgColumnarBeginRead(rel, snap, NULL, NULL, 0, NULL);
-	PgColumnarReadRestrictToGroups(rs, &groupNumber, 1);
-
-	while (PgColumnarReadNextRow(rs, values, isnull, &oldRn))
+	PG_TRY();
 	{
-		uint64		newRn;
+		rs = PgColumnarBeginRead(rel, snap, NULL, NULL, 0, NULL);
+		PgColumnarReadRestrictToGroups(rs, &groupNumber, 1);
 
-		CHECK_FOR_INTERRUPTS();
+		while (PgColumnarReadNextRow(rs, values, isnull, &oldRn))
+		{
+			uint64		newRn;
 
-		newRn = PgColumnarWriteRow(ws, rel, values, isnull);
-		PgColumnarProjectionFanoutRow(rel, ws, newRn, values, isnull);
-		PgColumnarIndexInsertRow(ris, rel, values, isnull, newRn);
-		moved++;
+			CHECK_FOR_INTERRUPTS();
+
+			newRn = PgColumnarWriteRow(ws, rel, values, isnull);
+			PgColumnarProjectionFanoutRow(rel, ws, newRn, values, isnull);
+			PgColumnarIndexInsertRow(ris, rel, values, isnull, newRn);
+			moved++;
+		}
+
+		PgColumnarEndRead(rs);
+		PgColumnarFlushWriteStateForRelation(relid);
 	}
-
-	PgColumnarEndRead(rs);
-	PgColumnarFlushWriteStateForRelation(relid);
+	PG_FINALLY();
+	{
+		PgColumnarClearRewriteStamp();
+	}
+	PG_END_TRY();
 
 	/* atomically (same transaction) the new group is now in the catalog; drop the
 	 * old one. Heap MVCC keeps the old group readable to older snapshots.
@@ -680,6 +860,8 @@ pgcolumnar_rewrite_partial_groups(Relation rel, double minDeletedFraction,
 	List	   *cands = NIL;
 	PgColumnarIndexInsertState *ris;
 	int64		rewritten = 0;
+
+	refuse_rewrite_with_pending_triggers(rel);
 
 	/* persist own pending work so the group list and deletes are current */
 	PgColumnarFlushWriteStateForRelation(relid);
@@ -914,6 +1096,8 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	uint64		rowNumber;
 	int			stripeMark;
 
+	refuse_rewrite_with_pending_triggers(rel);
+
 	/* persist own pending work so the group list and deletes are current */
 	PgColumnarFlushWriteStateForRelation(relid);
 	PgColumnarFlushDeleteVectorForRelation(rel);
@@ -1008,6 +1192,14 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	 * the reader derives satisfy PG18's heap-visibility assertion. */
 	snap = RegisterSnapshot(GetLatestSnapshot());
 	PushActiveSnapshot(snap);
+	{
+		uint64	   *groups = palloc(sizeof(uint64) * nGroups);
+
+		for (i = 0; i < nGroups; i++)
+			groups[i] = oldGroups[i].groupNumber;
+		refuse_rewrite_past_snapshot(rel, storageId, snap, groups, nGroups);
+		pfree(groups);
+	}
 
 	augdesc = CreateTemplateTupleDesc(natts + 1);
 	for (i = 1; i <= natts; i++)
@@ -1068,6 +1260,20 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 
 	/* write the sorted rows back as fresh groups, with online index maintenance */
 	ris = PgColumnarIndexInsertBegin(rel, false);
+
+	/*
+	 * Each group written below records the newest source among every listed
+	 * group (#2166). Rows this transaction buffered earlier were flushed at the
+	 * top, so the groups below hold only the rows read from the listed groups.
+	 */
+	{
+		uint64	   *groups = palloc(sizeof(uint64) * Max(nGroups, 1));
+
+		for (i = 0; i < nGroups; i++)
+			groups[i] = oldGroups[i].groupNumber;
+		PgColumnarSetRewriteStamp(storageId, PgColumnarGroupsSourceXmin(storageId, groups, nGroups));
+		pfree(groups);
+	}
 	writeState = PgColumnarGetWriteState(rel);
 	/*
 	 * Note where this rewrite's own stripe reservations begin (#311). The write
@@ -1075,20 +1281,28 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	 * only the tail from here on belongs to us.
 	 */
 	stripeMark = PgColumnarWriteStateStripeCount(writeState);
-	while (tuplesort_gettupleslot(tsort, true, false, augSlot, NULL))
+	PG_TRY();
 	{
-		uint64		newRn;
+		while (tuplesort_gettupleslot(tsort, true, false, augSlot, NULL))
+		{
+			uint64		newRn;
 
-		CHECK_FOR_INTERRUPTS();
-		slot_getallattrs(augSlot);
-		newRn = PgColumnarWriteRow(writeState, rel, augSlot->tts_values,
-								 augSlot->tts_isnull);
-		PgColumnarProjectionFanoutRow(rel, writeState, newRn, augSlot->tts_values,
-									augSlot->tts_isnull);
-		PgColumnarIndexInsertRow(ris, rel, augSlot->tts_values,
-							   augSlot->tts_isnull, newRn);
+			CHECK_FOR_INTERRUPTS();
+			slot_getallattrs(augSlot);
+			newRn = PgColumnarWriteRow(writeState, rel, augSlot->tts_values,
+									 augSlot->tts_isnull);
+			PgColumnarProjectionFanoutRow(rel, writeState, newRn, augSlot->tts_values,
+										augSlot->tts_isnull);
+			PgColumnarIndexInsertRow(ris, rel, augSlot->tts_values,
+								   augSlot->tts_isnull, newRn);
+		}
+		PgColumnarFlushWriteStateForRelation(relid);
 	}
-	PgColumnarFlushWriteStateForRelation(relid);
+	PG_FINALLY();
+	{
+		PgColumnarClearRewriteStamp();
+	}
+	PG_END_TRY();
 	PgColumnarIndexInsertEnd(ris);
 	tuplesort_end(tsort);
 	ExecDropSingleTupleTableSlot(augSlot);
@@ -1242,8 +1456,8 @@ cluster_verb_validate(FunctionCallInfo fcinfo, const char *curve,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("column \"%s\" of type %s cannot be used as a clustering key",
 							colname, format_type_be(att->atttypid)),
-					 errhint("%s clustering supports integer, date/time, boolean, and floating-point columns. "
-							 "For a text or other btree-orderable key, use pgcolumnar.vacuum_sorted() "
+					 errhint("%s clustering supports integer, date/time, boolean, floating-point, numeric, uuid and text columns. "
+							 "For another btree-orderable key, use pgcolumnar.vacuum_sorted() "
 							 "(lexicographic sort on the given columns), optionally declared via set_options(..., sort_by => ...).",
 							 cluster_curve_label(curve))));
 		}
@@ -1418,6 +1632,273 @@ pgcolumnar_compact_rewrite(PG_FUNCTION_ARGS)
 	PG_RETURN_INT64(rewritten);
 }
 
+/*
+ * merge_run (#2254)
+ *		Rewrite the live rows of a run of physically adjacent row groups into
+ *		fresh, full row groups, and retire the old groups. The caller holds
+ *		every group's chunk-group lock and the storage-row lock
+ *		(lock_rewrite_groups). Returns the number of groups retired.
+ *
+ *		The same path as rewrite_one_group, over several groups: rows read
+ *		under a snapshot taken after the locks, written in row order through
+ *		the writer (which flushes at stripe_row_limit), fanned out to the
+ *		projections, and inserted into the indexes next to the old entries.
+ *		The old groups' visibility-map ranges are cleared before they are
+ *		retired, and heap MVCC keeps them readable to older snapshots.
+ */
+static int64
+merge_run(Relation rel, PgColumnarIndexInsertState *ris, uint64 storageId,
+		  uint64 *groups, uint64 *firstRows, uint64 *rowCounts, int k)
+{
+	Oid			relid = RelationGetRelid(rel);
+	int			natts = RelationGetDescr(rel)->natts;
+	Datum	   *values = palloc(natts * sizeof(Datum));
+	bool	   *isnull = palloc(natts * sizeof(bool));
+	PgColumnarWriteState *ws;
+	Snapshot	snap;
+	PgColumnarReadState *rs;
+	uint64		oldRn;
+	int			i;
+
+	snap = RegisterSnapshot(GetLatestSnapshot());
+	PushActiveSnapshot(snap);
+	refuse_rewrite_past_snapshot(rel, storageId, snap, groups, k);
+
+	/*
+	 * The groups written below record the newest source among the run's groups
+	 * (#2166), as compact_rewrite's and recluster's do. Rows this transaction
+	 * buffered before the merge go in groups of their own, without the stamp.
+	 */
+	PgColumnarFlushWriteStateForRelation(relid);
+	PgColumnarSetRewriteStamp(storageId, PgColumnarGroupsSourceXmin(storageId, groups, k));
+	ws = PgColumnarGetWriteState(rel);
+	PG_TRY();
+	{
+		rs = PgColumnarBeginRead(rel, snap, NULL, NULL, 0, NULL);
+		PgColumnarReadRestrictToGroups(rs, groups, k);
+		while (PgColumnarReadNextRow(rs, values, isnull, &oldRn))
+		{
+			uint64		newRn;
+
+			CHECK_FOR_INTERRUPTS();
+			newRn = PgColumnarWriteRow(ws, rel, values, isnull);
+			PgColumnarProjectionFanoutRow(rel, ws, newRn, values, isnull);
+			PgColumnarIndexInsertRow(ris, rel, values, isnull, newRn);
+		}
+		PgColumnarEndRead(rs);
+		PgColumnarFlushWriteStateForRelation(relid);
+	}
+	PG_FINALLY();
+	{
+		PgColumnarClearRewriteStamp();
+	}
+	PG_END_TRY();
+
+	for (i = 0; i < k; i++)
+	{
+		PgColumnarVMClearForRowRange(rel, firstRows[i], rowCounts[i]);
+		PgColumnarRetireGroup(storageId, groups[i]);
+	}
+
+	PopActiveSnapshot();
+	UnregisterSnapshot(snap);
+	pfree(values);
+	pfree(isnull);
+	return k;
+}
+
+static int
+uint64_cmp_asc(const void *a, const void *b)
+{
+	uint64		x = *(const uint64 *) a;
+	uint64		y = *(const uint64 *) b;
+
+	return (x < y) ? -1 : (x > y) ? 1 : 0;
+}
+
+static int
+rowgroup_first_row_cmp(const ListCell *a, const ListCell *b)
+{
+	uint64		fa = ((NativeRowGroupMetadata *) lfirst(a))->firstRowNumber;
+	uint64		fb = ((NativeRowGroupMetadata *) lfirst(b))->firstRowNumber;
+
+	return (fa < fb) ? -1 : (fa > fb) ? 1 : 0;
+}
+
+/*
+ * pgcolumnar_merge_small_groups_rel (#2254)
+ *		Merge runs of small, settled row groups. A group is a candidate when it
+ *		holds fewer than min_fill * stripe_row_limit rows and VACUUM's own test
+ *		finds it all-visible (PgColumnarComputeAllVisibleGroups): no delete,
+ *		and committed before every running snapshot, so no open transaction
+ *		owns its rows. A run is a stretch of candidates with no other live
+ *		group between them, by first row number, so only physically adjacent
+ *		groups merge and row order is kept. A run is merged only when it has at
+ *		least two groups and at least min_fill * stripe_row_limit rows in all,
+ *		so a merged group is never small enough to qualify again, and an
+ *		unchanged table merges nothing on a second call. Returns the number of
+ *		groups retired.
+ */
+static int64
+pgcolumnar_merge_small_groups_rel(Relation rel, double minFill)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	Oid			relid = RelationGetRelid(rel);
+	uint64		limit = (uint64) pgcolumnar_effective_stripe_row_limit(relid);
+	uint64		threshold = (uint64) (minFill * (double) limit);
+	Snapshot	snap;
+	List	   *rgList;
+	List	   *visible;
+	ListCell   *lc;
+	Bitmapset  *candidate = NULL;
+	PgColumnarIndexInsertState *ris = NULL;
+	int64		retired = 0;
+	int			n;
+	int			i;
+	uint64	   *groups;
+	uint64	   *firstRows;
+	uint64	   *rowCounts;
+	int		   *runStart;
+	int			nruns;
+	int			ngroups;
+
+	refuse_rewrite_with_pending_triggers(rel);
+
+	PgColumnarFlushWriteStateForRelation(relid);
+	PgColumnarFlushDeleteVectorForRelation(rel);
+	PgColumnarReconcileFreeList(rel);
+
+	visible = PgColumnarComputeAllVisibleGroups(storageId, PgColumnarOldestXmin(rel));
+	foreach(lc, visible)
+	{
+		PgColumnarRowRange *r = (PgColumnarRowRange *) lfirst(lc);
+
+		if (r->rowCount < threshold)
+			candidate = bms_add_member(candidate, (int) r->groupNumber);
+	}
+
+	snap = RegisterSnapshot(GetLatestSnapshot());
+	rgList = PgColumnarReadRowGroupList(storageId, snap);
+	UnregisterSnapshot(snap);
+	list_sort(rgList, rowgroup_first_row_cmp);
+
+	n = list_length(rgList);
+	groups = palloc(sizeof(uint64) * (n + 1));
+	firstRows = palloc(sizeof(uint64) * (n + 1));
+	rowCounts = palloc(sizeof(uint64) * (n + 1));
+
+	/* dev/test (#2254): a pause between choosing the runs and locking them */
+	{
+		long		remaining = (long) pgcolumnar_merge_hold_ms;
+
+		while (remaining > 0)
+		{
+			long		slice = Min(remaining, 1000L);
+			int			rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+									   slice, PG_WAIT_EXTENSION);
+
+			if (rc & WL_LATCH_SET)
+				ResetLatch(MyLatch);
+			CHECK_FOR_INTERRUPTS();
+			remaining -= slice;
+		}
+	}
+
+	/*
+	 * Choose every run first, then lock every group of every run in one call,
+	 * and only then write. lock_rewrite_groups never waits for a group lock
+	 * while it holds the storage-row lock; locking run B after writing run A
+	 * would wait for B's groups while holding the storage-row lock A took, and a
+	 * writer that holds a group of B and then inserts deadlocks with it
+	 * (OffgridwithJD, review of #2306).
+	 */
+	nruns = 0;
+	runStart = palloc(sizeof(int) * (n + 1));
+	ngroups = 0;
+	i = 0;
+	while (i < n)
+	{
+		int			k = 0;
+		uint64		rows = 0;
+		int			start = ngroups;
+
+		while (i < n)
+		{
+			NativeRowGroupMetadata *rg = list_nth(rgList, i);
+
+			if (rg->rowCount == 0 || !bms_is_member((int) rg->groupNumber, candidate))
+				break;
+			groups[ngroups + k] = rg->groupNumber;
+			firstRows[ngroups + k] = rg->firstRowNumber;
+			rowCounts[ngroups + k] = rg->rowCount;
+			rows += rg->rowCount;
+			k++;
+			i++;
+		}
+		if (k >= 2 && rows >= threshold)
+		{
+			runStart[nruns++] = start;
+			ngroups += k;
+		}
+		if (k == 0)
+			i++;
+	}
+	runStart[nruns] = ngroups;
+
+	if (nruns > 0)
+	{
+		uint64	   *sorted = palloc(sizeof(uint64) * ngroups);
+		int			r;
+
+		memcpy(sorted, groups, sizeof(uint64) * ngroups);
+		qsort(sorted, ngroups, sizeof(uint64), uint64_cmp_asc);
+		lock_rewrite_groups(rel, storageId, sorted, ngroups);
+		ris = PgColumnarIndexInsertBegin(rel, false);
+		for (r = 0; r < nruns; r++)
+			retired += merge_run(rel, ris, storageId, groups + runStart[r],
+								 firstRows + runStart[r], rowCounts + runStart[r],
+								 runStart[r + 1] - runStart[r]);
+		PgColumnarIndexInsertEnd(ris);
+	}
+
+	COLUMNAR_ASSERT_NO_OVERLAP(storageId);
+	return retired;
+}
+
+PG_FUNCTION_INFO_V1(pgcolumnar_merge_small_groups);
+Datum
+pgcolumnar_merge_small_groups(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	double		minFill = PG_ARGISNULL(1) ? 0.5 : PG_GETARG_FLOAT8(1);
+	Relation	rel;
+	int64		retired;
+
+	if (PG_ARGISNULL(0))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("table name cannot be null")));
+	if (isnan(minFill) || minFill <= 0.0 || minFill > 1.0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("min_fill must be a number above 0 and at most 1")));
+
+	PgColumnarRequireTableOwnerByOid(relid);
+	rel = table_open(relid, ShareUpdateExclusiveLock);
+	if (!PgColumnarIsColumnarRelation(relid))
+	{
+		table_close(rel, ShareUpdateExclusiveLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("relation \"%s\" is not a columnar table",
+						RelationGetRelationName(rel))));
+	}
+	pgcolumnar_maintenance_hold();
+	retired = pgcolumnar_merge_small_groups_rel(rel, minFill);
+	table_close(rel, NoLock);
+	PG_RETURN_INT64(retired);
+}
+
 /* -------------------------------------------------------------------------
  * Z-order (Morton) clustering (Phase F2)
  *
@@ -1438,11 +1919,59 @@ pgcolumnar_compact_rewrite(PG_FUNCTION_ARGS)
  * bits when negative (the standard radix-sort float transform). NULL is mapped
  * by the caller to 0 (sorts first).
  */
+/*
+ * The first 8 bytes of a string, big-endian, zero-padded: the byte-prefix
+ * ordinal of a text key (#2111). It orders as memcmp orders, which is the C
+ * collation's order. Under any other collation it is a locality heuristic, not
+ * the collation's order. Clustering only places rows, so a key that orders
+ * differently costs zone-map tightness, never a row.
+ */
+static uint64
+cluster_prefix_ordinal(const char *p, int len)
+{
+	uint64		v = 0;
+	int			k;
+
+	for (k = 0; k < 8; k++)
+		v = (v << 8) | (uint64) (k < len ? (unsigned char) p[k] : 0);
+	return v;
+}
+
 static uint64
 cluster_type_ordinal(Datum value, Oid typid)
 {
 	switch (typid)
 	{
+		case TEXTOID:
+		case VARCHAROID:
+			{
+				text	   *t = DatumGetTextPP(value);
+
+				return cluster_prefix_ordinal(VARDATA_ANY(t), VARSIZE_ANY_EXHDR(t));
+			}
+		case BPCHAROID:
+			{
+				/* without the padding, so equal char(n) values map alike */
+				BpChar	   *b = DatumGetBpCharPP(value);
+				int			len = VARSIZE_ANY_EXHDR(b);
+				const char *p = VARDATA_ANY(b);
+
+				while (len > 0 && p[len - 1] == ' ')
+					len--;
+				return cluster_prefix_ordinal(p, len);
+			}
+		case UUIDOID:
+			/* uuids compare bytewise, so the first 8 bytes order exactly */
+			return cluster_prefix_ordinal((const char *) DatumGetUUIDP(value)->data, UUID_LEN);
+		case NUMERICOID:
+			/*
+			 * As float8, then the float transform below. A numeric past
+			 * float8's range clamps to +/-Infinity instead of raising, so
+			 * one huge value can't abort the whole cluster; one too small
+			 * becomes 0. NaN and the infinities sort where numeric sorts them.
+			 */
+			return cluster_type_ordinal(DirectFunctionCall1(numeric_float8_no_overflow, value),
+										FLOAT8OID);
 		case BOOLOID:
 			return DatumGetBool(value) ? 1 : 0;
 		case INT2OID:
@@ -1474,11 +2003,18 @@ cluster_type_ordinal(Datum value, Oid typid)
 				return ((uint64) o) << 32;	/* keep the ordering in the high bits */
 			}
 		default:
+			{
+				/* a domain orders as its base type */
+				Oid			base = getBaseType(typid);
+
+				if (base != typid)
+					return cluster_type_ordinal(value, base);
+			}
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 					 errmsg("column type %s cannot be used as a clustering key",
 							format_type_be(typid)),
-					 errhint("Z-order clustering supports integer, date/time, boolean, and floating-point columns.")));
+					 errhint("Z-order clustering supports integer, date/time, boolean, floating-point, numeric, uuid and text columns.")));
 			return 0;				/* keep the compiler happy */
 	}
 }
@@ -1487,8 +2023,13 @@ cluster_type_ordinal(Datum value, Oid typid)
 static bool
 cluster_type_supported(Oid typid)
 {
-	switch (typid)
+	switch (getBaseType(typid))
 	{
+		case TEXTOID:
+		case VARCHAROID:
+		case BPCHAROID:
+		case UUIDOID:
+		case NUMERICOID:
 		case BOOLOID:
 		case INT2OID:
 		case INT4OID:
@@ -1817,6 +2358,37 @@ record_sorted_extent(Relation rel, List *sortByNames, const char *sortedKind)
 }
 
 /*
+ * refuse_rewrite_with_pending_triggers
+ *		Refuse a whole-table rewrite while this transaction has trigger events
+ *		queued for the table (#2288). A rewrite gives every row a new row number,
+ *		and a queued event holds the old item pointer, so at COMMIT its trigger
+ *		could not fetch the row and failed with XX000. PostgreSQL's CLUSTER and
+ *		VACUUM FULL refuse the same way (CheckTableNotInUse). That function also
+ *		refuses an open cursor on the table; a cursor here reads the old storage
+ *		under its own snapshot and returns every row, so it is not refused.
+ *
+ *		The online rewrites (compact_rewrite, recluster, recluster_hilbert) call
+ *		it too (OffgridwithJD, review of #2297). They move rows and mark the old
+ *		versions deleted by this transaction, so a pending deferred check
+ *		fetched the old version, saw it deleted by its own transaction, and
+ *		skipped the check: COMMIT stored an orphan row or a duplicate key with no
+ *		error. Only this transaction's queued events matter, so the session-local
+ *		AfterTriggerPendingOnRel is enough: the maintenance daemon runs each verb
+ *		in a transaction of its own, and another session's uncommitted rows are
+ *		invisible to the rewrite's snapshot, so they are never moved.
+ */
+static void
+refuse_rewrite_with_pending_triggers(Relation rel)
+{
+	if (AfterTriggerPendingOnRel(RelationGetRelid(rel)))
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("cannot rewrite pgcolumnar table \"%s\" because it has pending trigger events",
+						RelationGetRelationName(rel)),
+				 errhint("Run SET CONSTRAINTS ALL IMMEDIATE first, or run the rewrite in a transaction of its own.")));
+}
+
+/*
  * pgcolumnar_compact_relation
  *		Rewrite every live row of a columnar relation into fresh stripes. The
  *		relation is already open with AccessExclusiveLock.
@@ -1845,10 +2417,17 @@ pgcolumnar_compact_relation(Relation rel, int nsortkeys, AttrNumber *sortAtts)
 
 	List	   *oldProjs;
 
+	refuse_rewrite_with_pending_triggers(rel);
+
 	/* persist any pending work so the read below sees it (spec 9) */
 	PgColumnarFlushWriteStateForRelation(relid);
 	PgColumnarFlushDeleteVectorForRelation(rel);
 
+	/*
+	 * A table a crash reset names storage 0, under which no projection is
+	 * recorded; move it first, so the rewrite carries its projections (#2105).
+	 */
+	(void) PgColumnarPrepareUnloggedWrite(rel);
 	oldStorageId = PgColumnarStorageId(rel);
 
 	/*
@@ -1872,6 +2451,7 @@ pgcolumnar_compact_relation(Relation rel, int nsortkeys, AttrNumber *sortAtts)
 	 */
 	snapshot = RegisterSnapshot(GetLatestSnapshot());
 	PushActiveSnapshot(snapshot);
+	refuse_rewrite_past_snapshot(rel, oldStorageId, snapshot, NULL, 0);
 
 	/*
 	 * Read every live row (the reader skips row-mask-deleted rows) and
@@ -1942,9 +2522,17 @@ pgcolumnar_compact_relation(Relation rel, int nsortkeys, AttrNumber *sortAtts)
 	 * storage is discarded at commit. Then forget the cached write state (it
 	 * still points at the old storage id) and remove the old metadata rows.
 	 */
-	RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence);
+	PgColumnarSetNewStorageKeepingRows(rel);
 	PgColumnarForgetWriteStateForRelation(relid);
 	PgColumnarDeleteMetadata(oldStorageId);
+
+	/*
+	 * Stamp this transaction into the new metapage (#2298). A snapshot taken
+	 * before it commits will find the new relfilenode but none of the row
+	 * groups written below, and the old storage goes at commit, so such a
+	 * snapshot must be refused rather than read an empty table.
+	 */
+	PgColumnarSetRewriteXid(rel);
 
 	/*
 	 * Realign projections to the compacted base (gap 26): drop each old
@@ -2033,8 +2621,16 @@ pgcolumnar_compact_relation(Relation rel, int nsortkeys, AttrNumber *sortAtts)
 	 * Rewrite assigned fresh row numbers, so rebuild the indexes to repoint
 	 * their synthetic item pointers (spec 6). A relation with no indexes is a
 	 * no-op here.
+	 *
+	 * REINDEX_REL_CHECK_CONSTRAINTS (#2181): without it PostgreSQL builds each
+	 * unique index as if it were not unique. A table that already held a
+	 * duplicate key, as the row-number wrap of #2073 let in, then came out with
+	 * a valid unique index holding the duplicate, and only a later REINDEX
+	 * noticed. With it the rebuild refuses with 23505 naming the key, and the
+	 * rewrite rolls back.
 	 */
-	PgColumnarReindexRelation(relid, REINDEX_REL_PROCESS_TOAST);
+	PgColumnarReindexRelation(relid, REINDEX_REL_PROCESS_TOAST |
+							  REINDEX_REL_CHECK_CONSTRAINTS);
 
 	PopActiveSnapshot();
 	UnregisterSnapshot(snapshot);
@@ -2081,10 +2677,17 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 	List	   *oldProjs;
 	int			i;
 
+	refuse_rewrite_with_pending_triggers(rel);
+
 	/* persist pending work so the read below sees it (spec 9) */
 	PgColumnarFlushWriteStateForRelation(relid);
 	PgColumnarFlushDeleteVectorForRelation(rel);
 
+	/*
+	 * A table a crash reset names storage 0, under which no projection is
+	 * recorded; move it first, so the rewrite carries its projections (#2105).
+	 */
+	(void) PgColumnarPrepareUnloggedWrite(rel);
 	oldStorageId = PgColumnarStorageId(rel);
 	oldProjs = PgColumnarListProjections(oldStorageId);
 	/* fresh snapshot AFTER the AccessExclusiveLock, not the caller's pre-lock one,
@@ -2093,6 +2696,7 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 	 * reasoning as pgcolumnar_compact_relation. */
 	snapshot = RegisterSnapshot(GetLatestSnapshot());
 	PushActiveSnapshot(snapshot);
+	refuse_rewrite_past_snapshot(rel, oldStorageId, snapshot, NULL, 0);
 
 	/* augmented descriptor: the table's columns plus a trailing bytea curve key */
 	augdesc = CreateTemplateTupleDesc(natts + 1);
@@ -2139,9 +2743,11 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 	tuplesort_performsort(tsort);
 
 	/* swap to fresh storage and drop old metadata (as in compact_relation) */
-	RelationSetNewRelfilenumber(rel, rel->rd_rel->relpersistence);
+	PgColumnarSetNewStorageKeepingRows(rel);
 	PgColumnarForgetWriteStateForRelation(relid);
 	PgColumnarDeleteMetadata(oldStorageId);
+	/* an older snapshot is refused, not shown an empty table (#2298) */
+	PgColumnarSetRewriteXid(rel);
 
 	/* realign projections to the compacted base (as in compact_relation) */
 	if (oldProjs != NIL)
@@ -2191,10 +2797,217 @@ pgcolumnar_compact_relation_curve(Relation rel, int ncols, AttrNumber *atts,
 	tuplesort_end(tsort);
 	ExecDropSingleTupleTableSlot(augSlot);
 
-	PgColumnarReindexRelation(relid, REINDEX_REL_PROCESS_TOAST);
+	/* check unique indexes as they are rebuilt (#2181; see pgcolumnar_compact_relation) */
+	PgColumnarReindexRelation(relid, REINDEX_REL_PROCESS_TOAST |
+							  REINDEX_REL_CHECK_CONSTRAINTS);
 
 	PopActiveSnapshot();
 	UnregisterSnapshot(snapshot);
+}
+
+/*
+ * PgColumnarCopyForCluster (#2103)
+ *		The work of relation_copy_for_cluster, which CLUSTER and VACUUM FULL
+ *		reach on 15 through 19, and REPACK on 19. Core has made NewTable, an
+ *		empty transient named pg_temp_<oid of OldTable> with a fresh storage id
+ *		(make_new_heap), and holds AccessExclusiveLock on OldTable. This copies
+ *		the live rows of OldTable into it, in OldIndex's order when there is
+ *		one. Core then swaps the two relations' files (finish_heap_swap),
+ *		rebuilds OldTable's indexes over the new file, and drops the transient,
+ *		which now holds the old file.
+ *
+ *		It is pgcolumnar_compact_relation's rewrite, written into the
+ *		transient instead of a new relfilenode of the table itself, and so
+ *		follows its rules:
+ *
+ *		- The rows are read with a snapshot taken now, after the lock, and a
+ *		  transaction at REPEATABLE READ or SERIALIZABLE whose snapshot sees a
+ *		  different table is refused with 40001 (#2167). A single-table CLUSTER
+ *		  can run in a transaction block, so that case is reachable.
+ *		- The new metapage carries this transaction's xid (#2298), so a
+ *		  snapshot taken before the commit refuses the table with 40001 rather
+ *		  than read it empty. Heap's VACUUM FULL keeps every tuple an older
+ *		  snapshot may see, with its xmin. A row group has one xmin for all its
+ *		  rows, so that cannot be matched, and the deleted rows are not kept:
+ *		  tups_recently_dead is always 0.
+ *		- The projections are recorded again under the new storage id and every
+ *		  copied row is fanned out into them, so they are rebuilt aligned to the
+ *		  new row numbers.
+ *
+ *		The old storage's catalog rows, its projections' among them, are not
+ *		deleted here. They go when core drops the transient at the end of the
+ *		statement: the drop hook reads the old storage id from the file the
+ *		transient then holds (pgcolumnar_object_access). So they are dropped
+ *		when the transaction commits and kept when it rolls back.
+ *
+ *		Deferred trigger events on the table are refused by core before this
+ *		is called (CheckTableNotInUse), which #2288 does by hand for the
+ *		rewrite verbs. The unique indexes are rebuilt by core without the
+ *		constraint check, as for heap: the rows are the same rows.
+ *
+ *		The storage row is written by the flush with the transient's oid, so
+ *		it is pointed at OldTable here; the swap gives OldTable this storage.
+ *		The cutoffs go back invalid: columnar freezes nothing, and relfrozenxid
+ *		stays 0, as relation_set_new_filelocator leaves it.
+ */
+void
+PgColumnarCopyForCluster(Relation OldTable, Relation NewTable, Relation OldIndex,
+						 double *num_tuples, double *tups_vacuumed)
+{
+	Oid			oldRelid = RelationGetRelid(OldTable);
+	Oid			newRelid = RelationGetRelid(NewTable);
+	TupleDesc	tupdesc = RelationGetDescr(OldTable);
+	int			natts = tupdesc->natts;
+	uint64		oldStorageId;
+	uint64		newStorageId;
+	uint64		storedRows = 0;
+	double		liveRows = 0;
+	Snapshot	snapshot;
+	List	   *groups;
+	List	   *oldProjs;
+	ListCell   *lc;
+	Tuplesortstate *tsort = NULL;
+	PgColumnarWriteState *writeState;
+	Datum	   *values = palloc(natts * sizeof(Datum));
+	bool	   *isnull = palloc(natts * sizeof(bool));
+
+	/*
+	 * No flush of this transaction's buffered rows and deletes first, unlike
+	 * pgcolumnar_compact_relation. Every statement writes its buffers out when
+	 * it ends (pgcolumnar_executor_end), so none are left when CLUSTER or
+	 * VACUUM FULL starts. Measured: with an explicit flush here removed, a
+	 * CLUSTER after a DELETE and an INSERT in its own transaction kept and
+	 * counted every row.
+	 */
+	oldStorageId = PgColumnarStorageId(OldTable);
+	newStorageId = PgColumnarStorageId(NewTable);
+
+	snapshot = RegisterSnapshot(GetLatestSnapshot());
+	PushActiveSnapshot(snapshot);
+	refuse_rewrite_past_snapshot(OldTable, oldStorageId, snapshot, NULL, 0);
+
+	/* every row version the old storage holds, deleted ones included */
+	groups = PgColumnarReadRowGroupList(oldStorageId,
+										PgColumnarCatalogSnapshot(snapshot));
+	foreach(lc, groups)
+		storedRows += ((NativeRowGroupMetadata *) lfirst(lc))->rowCount;
+
+	/*
+	 * Record the projections under the new storage id before the first write,
+	 * so the fan-out finds them, as pgcolumnar_compact_relation does. The base
+	 * projection (id 0) is the table itself.
+	 */
+	oldProjs = PgColumnarListProjections(oldStorageId);
+	foreach(lc, oldProjs)
+	{
+		PgColumnarProjection *p = (PgColumnarProjection *) lfirst(lc);
+		PgColumnarProjection np = *p;
+
+		np.storageId = newStorageId;
+		np.projStorageId = (p->projectionId == 0) ? newStorageId
+			: PgColumnarNextStorageId();
+		PgColumnarInsertProjectionRow(&np);
+	}
+
+	writeState = PgColumnarGetWriteState(NewTable);
+
+	if (OldIndex != NULL && OldIndex->rd_rel->relam == BTREE_AM_OID)
+	{
+		/*
+		 * A btree order is reproduced by a sort over the index's own key,
+		 * expressions and collations included, as heap does when the planner
+		 * prefers it to an index scan. Here it always does: an index scan
+		 * would fetch each row from its row group on its own.
+		 */
+		PgColumnarReadState *readState;
+		uint64		rowNumber;
+		HeapTuple	tuple;
+
+		tsort = tuplesort_begin_cluster(tupdesc, OldIndex, maintenance_work_mem,
+										NULL, COLUMNAR_TUPLESORT_NONACCESS);
+		readState = PgColumnarBeginRead(OldTable, snapshot, NULL, NULL, 0, NULL);
+		while (PgColumnarReadNextRow(readState, values, isnull, &rowNumber))
+		{
+			CHECK_FOR_INTERRUPTS();
+			tuple = heap_form_tuple(tupdesc, values, isnull);
+			tuplesort_putheaptuple(tsort, tuple);
+			heap_freetuple(tuple);
+			liveRows += 1;
+		}
+		PgColumnarEndRead(readState);
+		tuplesort_performsort(tsort);
+
+		while ((tuple = tuplesort_getheaptuple(tsort, true)) != NULL)
+		{
+			uint64		newRowNumber;
+
+			CHECK_FOR_INTERRUPTS();
+			heap_deform_tuple(tuple, tupdesc, values, isnull);
+			newRowNumber = PgColumnarWriteRow(writeState, NewTable, values, isnull);
+			PgColumnarProjectionFanoutRow(NewTable, writeState, newRowNumber,
+										  values, isnull);
+		}
+		tuplesort_end(tsort);
+	}
+	else if (OldIndex != NULL)
+	{
+		/*
+		 * Any other index CLUSTER accepts (GiST): its order is read by a scan
+		 * of the index, under the same snapshot.
+		 */
+		IndexScanDesc scan;
+		TupleTableSlot *slot = table_slot_create(OldTable, NULL);
+
+		scan = COLUMNAR_INDEX_BEGINSCAN_NOKEYS(OldTable, OldIndex, snapshot);
+		index_rescan(scan, NULL, 0, NULL, 0);
+		while (index_getnext_slot(scan, ForwardScanDirection, slot))
+		{
+			uint64		newRowNumber;
+
+			CHECK_FOR_INTERRUPTS();
+			slot_getallattrs(slot);
+			newRowNumber = PgColumnarWriteRow(writeState, NewTable,
+											  slot->tts_values, slot->tts_isnull);
+			PgColumnarProjectionFanoutRow(NewTable, writeState, newRowNumber,
+										  slot->tts_values, slot->tts_isnull);
+			liveRows += 1;
+		}
+		index_endscan(scan);
+		ExecDropSingleTupleTableSlot(slot);
+	}
+	else
+	{
+		/* VACUUM FULL: the rows in the order they are stored */
+		PgColumnarReadState *readState;
+		uint64		rowNumber;
+
+		readState = PgColumnarBeginRead(OldTable, snapshot, NULL, NULL, 0, NULL);
+		while (PgColumnarReadNextRow(readState, values, isnull, &rowNumber))
+		{
+			uint64		newRowNumber;
+
+			CHECK_FOR_INTERRUPTS();
+			newRowNumber = PgColumnarWriteRow(writeState, NewTable, values, isnull);
+			PgColumnarProjectionFanoutRow(NewTable, writeState, newRowNumber,
+										  values, isnull);
+			liveRows += 1;
+		}
+		PgColumnarEndRead(readState);
+	}
+
+	PgColumnarFlushWriteStateForRelation(newRelid);
+	PgColumnarForgetWriteStateForRelation(newRelid);
+
+	PgColumnarSetStorageRelation(newStorageId, oldRelid);
+	PgColumnarSetRewriteXid(NewTable);
+
+	*num_tuples = liveRows;
+	*tups_vacuumed = (double) storedRows - liveRows;
+
+	PopActiveSnapshot();
+	UnregisterSnapshot(snapshot);
+	pfree(values);
+	pfree(isnull);
 }
 
 /*

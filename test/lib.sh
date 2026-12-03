@@ -1346,6 +1346,27 @@ q() {
 		-d "$PGC_DB" -At -c "$1" 2>/dev/null || true
 }
 
+# psql_block SQL -- run SQL as psql runs a script, stop at the first error, and
+# print "ok" or why psql stopped: "psql rc=N: <first error line>" (#2093).
+#
+# The verdict is psql's exit status. The suites that run docs/ examples used to
+# grep psql's stderr for ERROR or FATAL instead, and said "ok" when grep found
+# nothing. A backend crash ("server closed the connection unexpectedly"), a port
+# with no server, and a failed meta-command all print neither word, so each one
+# passed as "ok" (measured by OffgridwithJD on #2159). Selftest part 650 checks
+# this helper. The SQL goes in on a herestring, not a pipe, so no printf writer
+# can take a broken pipe (selftest part 080).
+psql_block() {
+	local out rc msg
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -q -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -v ON_ERROR_STOP=1 2>&1 >/dev/null <<<"$1")"
+	rc=$?
+	[ "$rc" = 0 ] && { echo ok; return; }
+	msg="$(grep -m1 -E 'ERROR|FATAL|error|connection' <<<"$out")"
+	[ -n "$msg" ] || msg="$(grep -m1 . <<<"$out")"
+	echo "psql rc=$rc: $msg"
+}
+
 # pgc_xact_blocks CATLIST SQL -- buffers the listed pgcolumnar catalogs, heap and
 # index, served while SQL ran, as "TOTAL|cat=N cat=N ...", counted by this
 # backend for this transaction alone (#1298).
@@ -2246,6 +2267,39 @@ _pgc_wait_no_blockers() {
 		pgc_horizon_holders | sed 's/^/    /' >&2
 	fi
 	echo "$n/$calls"
+}
+
+# pgc_wait_older_xacts [XID] -- wait, at most 60 s, until no other session of
+# this cluster runs a transaction whose xid is older than XID (#2291). With no
+# XID, the marker is the next xid this call can see, so the wait covers every
+# transaction that had an xid before it. Prints nothing when it did not have to
+# wait, and a NOTE naming the holders when it timed out.
+#
+# For a check that a plan scans a projection. The planner uses a projection only
+# when the transaction that wrote it precedes the planning transaction's
+# TransactionXmin, and that is the oldest xid still running when the planning
+# transaction takes its first snapshot, in any database. So a transaction with an
+# older xid -- an autoanalyze writing pg_statistic, or another test's session --
+# makes a plan taken just after add_projection, rebuild_projections or a rewrite
+# scan the base, and the check reads "0". After the wait no xid older than the
+# marker is left, so a snapshot taken then has an xmin past the projection's
+# writer.
+#
+# backend_xid only, not backend_xmin: GetSnapshotData takes the new snapshot's
+# xmin from the xids still running, never from another session's snapshot, so a
+# session that holds an old snapshot without an xid cannot hold this back. Every
+# database, for the same reason. On a timeout the check after it still runs.
+pgc_wait_older_xacts() {
+	local x="${1:-}" i old
+	[ -n "$x" ] || x="$(q "SELECT txid_snapshot_xmax(txid_current_snapshot()) % 4294967296;")"
+	old="SELECT count(*) FROM pg_stat_activity WHERE pid <> pg_backend_pid()
+	       AND backend_xid IS NOT NULL AND age(backend_xid) > age('$x'::xid)"
+	for i in $(seq 1 600); do
+		[ "$(q "$old;")" = "0" ] && return 0
+		sleep 0.1
+	done
+	echo "NOTE  pgc_wait_older_xacts: after 60 s a transaction older than xid $x is still running:" >&2
+	pgc_horizon_holders | sed 's/^/    /' >&2
 }
 
 # ---- summary ---------------------------------------------------------------

@@ -590,7 +590,7 @@ def osl(pgc_cluster):
         r["mix prefix"] = _refusal_detail(dsn, "SELECT count(*) FROM pgcolumnar.read_parquet("
                                                f"'s3://{BUCKET}/mix/') AS t(id int8)")
         r["wide glob"] = _refusal_detail(dsn, "SELECT count(*) FROM pgcolumnar.read_parquet("
-                                              f"'s3://{BUCKET}/wide/*.parquet') AS t(id int8)")
+                                              f"'s3://{BUCKET}/wide/*.parquet', match_by => 'position') AS t(id int8)")
         r["mix field id"] = _refusal_detail(dsn, "SELECT count(*) FROM pgcolumnar.read_parquet("
                                                  f"'s3://{BUCKET}/mix/', ARRAY[1]) AS t(id int8)")
         with psycopg.connect(dsn, autocommit=True) as c:

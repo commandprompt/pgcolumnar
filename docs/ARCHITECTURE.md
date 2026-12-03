@@ -180,8 +180,11 @@ groups, decodes each projected column's per-vector encoded chunk into a per-grou
 context, applies the row group's row mask so deleted rows are skipped, and
 reconstructs rows. It has two entry shapes: the scalar sequential scan
 (`ColumnarReadNextRow`, one tuple at a time) and a fetch-by-row-number path
-(`ColumnarReadRowByNumber`, used by index and bitmap scans and by UPDATE to
-refill unchanged columns and by unique enforcement). Both honor column
+(`ColumnarReadRowByNumber`, used by index scans and by UPDATE to
+refill unchanged columns and by unique enforcement). A bitmap heap scan (#2108)
+settles the visibility of a whole bitmap block at once with `ColumnarRowsLive`,
+which reads each row group's delete marks once, and decodes its live rows through
+the same fetch path with `ColumnarDecodeLiveRowCols`. Both honor column
 projection, zone-map row-group and per-vector skipping, the per-chunk bloom
 filter for equality predicates, and the row mask, and both yield a column's
 missing value (from `getmissingattr`) for a row group written before an
@@ -198,17 +201,39 @@ accumulate in a per-subtransaction in-memory buffer and are applied to the
 catalog in one upsert per row group at flush time. The reader loads a row group's
 delete vector and skips marked rows.
 
+### columnar_cid_registry.c
+Which command of this transaction wrote each row and delete mark that this
+backend flushed (#2247). A columnar row has no cmin of its own: its row group is
+a catalog row written when the buffer is flushed, under whatever command is
+current then. The write buffer and the delete-mark buffer therefore record the
+writer's command id as runs, and register them here when they flush. A fetch
+under an MVCC snapshot hides a row or a mark that this transaction wrote under a
+command id at or above the snapshot's curcid, as heap does. Non-MVCC snapshots
+see every write. A mark is stored as the rows it marked, not as its row group's
+bitmap. A parallel worker filters as the leader does. At the start of a plan
+that may run in parallel, the leader writes the plan's tables' buffers, copies
+the registry into one DSM segment, and publishes its handle in a shared-memory
+slot of its own. Each worker loads its lock-group leader's copy before it first
+consults the registry. A parallel query writes nothing, so the one copy serves
+all its Gathers and rescans, and the leader detaches it at the end of the query,
+after its workers have finished. The slots exist only under
+`shared_preload_libraries`; without them the leader refuses a parallel plan that
+would need the copy, with SQLSTATE 0A000.
+
 ### columnar_row_lock.c
 Serializes concurrent writers of the same row (issue #5). A columnar update is a
 delete plus an insert, and the table AM takes no row lock, so core never runs
 EvalPlanQual. Without this module, two transactions updating one row would each
-keep a new version. At delete-vector flush, the flushed rows are sorted by lock
-key, and each gets an advisory lock held to commit. The sort gives every
-transaction the same lock order, so no deadlock cycle forms. The flush then
-rereads the latest committed state. A row that a concurrent transaction already
-deleted raises a retryable `serialization_failure`. A hash-bucket collision only
-adds waiting, never a false failure. `pgcolumnar.enable_row_update_lock` turns it
-on, and `pgcolumnar.row_lock_buckets` sets the number of lock buckets.
+keep a new version. At delete-vector flush, the flush first takes the
+chunk-group lock of every group it marks, held to commit, so any other writer of
+those rows has finished. It then rereads the latest committed state. A row that
+a concurrent transaction already deleted raises a retryable
+`serialization_failure`. The flushed rows' bucketed advisory locks are taken
+only when free, never waited for: a transaction flushes more than once, and
+waiting let writers of unrelated rows that share buckets deadlock (#2184). An
+`UPDATE` on a table with a unique index waits on its row's bucket during the
+statement (#1421). `pgcolumnar.enable_row_update_lock` turns it on, and
+`pgcolumnar.row_lock_buckets` sets the number of lock buckets.
 
 ### columnar_customscan.c
 Planner and executor integration. A `set_rel_pathlist_hook` replaces a columnar
@@ -302,6 +327,18 @@ or recluster thresholds, then runs `pgcolumnar.compact_rewrite` and
 that declares a retention, in a transaction of its own. It calls only these
 `ShareUpdateExclusiveLock` verbs, and it registers as an
 autovacuum-kind process so it yields to a stronger lock a session requests.
+
+### columnar_reloptions.c
+Storage options in `CREATE TABLE ... WITH (...)` and `ALTER TABLE ... SET/RESET
+(...)`, and a partitioned parent's defaults for its new partitions (#2115). Core
+checks storage parameters against heap's list for every table access method, so
+the utility hook takes pgcolumnar's option names out of a copy of the statement
+when the target uses pgcolumnar, lets core run what is left, and stores them
+through `pgcolumnar.set_options` (RESET clears the catalog columns). They live in
+`pgcolumnar.options` only, never in `pg_class.reloptions`. The object-access hook
+reports the relation a CREATE TABLE made. On PostgreSQL 17 and later, `CREATE
+TABLE ... PARTITION OF` and `ATTACH PARTITION` copy a pgcolumnar parent's row into
+a new pgcolumnar partition, filling only the columns it left NULL.
 
 ### columnar_unique.c
 Concurrent unique-key insert serialization (issue #5). Before a freshly inserted
@@ -587,6 +624,10 @@ clear are WAL-logged (`log_newpage_buffer`). The core index-only-scan executor
 reads these bits through `visibilitymap_get_status`, so an all-visible group is
 answered from the index tuple and any other block falls back to the
 snapshot-checked fetch. Gated by `pgcolumnar.enable_index_only_scan` (default on).
+The fork is bounded by the table's rows (#2313): VACUUM sets no bit at or above
+max(1, ceil(64 * (ceil(rows / 291) + 1) / 32672)) VM pages, and truncates a longer
+fork with a WAL-logged `XLOG_SMGR_TRUNCATE` (`SMGR_TRUNCATE_VM` only) under a
+conditional AccessExclusiveLock, skipped by `VACUUM (TRUNCATE false)`.
 
 ### columnar_projection.c
 Multiple projections DDL and reader (gap 26). `add_projection` /

@@ -196,6 +196,7 @@ rewrites the relation:
 | `pgcolumnar.cluster` | `AccessExclusiveLock` | no |
 | `pgcolumnar.compact` | `ShareUpdateExclusiveLock` | yes |
 | `pgcolumnar.compact_rewrite` | `ShareUpdateExclusiveLock` | yes |
+| `pgcolumnar.merge_small_groups` | `ShareUpdateExclusiveLock` | yes |
 | `pgcolumnar.recluster` | `ShareUpdateExclusiveLock` | yes |
 | `pgcolumnar.truncate` | `ShareUpdateExclusiveLock`, plus a conditional `AccessExclusiveLock` | yes |
 | standard `VACUUM` and autovacuum | `ShareUpdateExclusiveLock` | yes |
@@ -228,9 +229,15 @@ The daemon calls only the online `ShareUpdateExclusiveLock` verbs. It never
 calls `vacuum`, `vacuum_sorted`, or `cluster`. So it does not block readers.
 Writers wait for a `recluster` or `compact_rewrite` only from the moment it
 holds its locks until it commits. Before that the verb waits for writers, up to
-`pgcolumnar.rewrite_lock_timeout` (default 10 s). If writers keep its locks busy
-that long, the verb stops with SQLSTATE 55P03. The daemon logs a skip and
-tries the table again at the next sweep. It also yields the way autovacuum does: it cancels its own maintenance
+`pgcolumnar.rewrite_lock_timeout` (default 10 s). Until its transaction commits, a
+new READ COMMITTED DELETE or UPDATE waits up to `deadlock_timeout` behind it. So
+a steady stream of short ones does not starve it. Writers at REPEATABLE READ
+or SERIALIZABLE do not wait. A writer that read a row group the verb then retired
+fails with SQLSTATE 40001 and should retry.
+If writers keep its locks busy that long, the verb stops with SQLSTATE 55P03.
+The daemon logs a skip and tries the table again at the next sweep. Each verb
+runs in its own transaction, and a verb that fails or is cancelled ends the
+table's pass. It also yields the way autovacuum does: it cancels its own maintenance
 the moment a statement needs a stronger lock on the table.
 
 ```
@@ -254,6 +261,21 @@ writes continue during them:
 - `pgcolumnar.compact('events')` retires row groups that are fully deleted.
 - `pgcolumnar.compact_rewrite('events', 0.2)` rewrites row groups whose deleted
   fraction is at least the given threshold.
+- `pgcolumnar.merge_small_groups('events')` merges runs of small row groups into
+  full ones. Each statement that writes a few rows ends its own row group, so a
+  table filled by single-row INSERTs holds one row group per row. The function
+  merges adjacent groups that each hold fewer rows than `min_fill` (default 0.5)
+  times `stripe_row_limit`, and returns how many groups it retired. Each merged
+  run keeps its rows in order. It moves to the end of the table: its rows get
+  new row numbers after every other row. Inside a `REPEATABLE READ` or
+  `SERIALIZABLE` transaction it refuses in two cases. It raises SQLSTATE 40001
+  when a row it would move changed after the transaction's snapshot. It raises
+  55006 when the transaction has pending deferred triggers. It waits for
+  open writers of the table, up to `pgcolumnar.rewrite_lock_timeout`, and then
+  stops with SQLSTATE 55P03, having changed nothing. Writers wait for it as they
+  wait for `compact_rewrite`; see
+  [the maintenance daemon](#the-maintenance-daemon-pgcolumnarautovacuum). The
+  daemon does not run it.
 - `pgcolumnar.recluster('events', 'customer_id')` reorders live rows on a column
   without an exclusive lock.
 
@@ -285,6 +307,17 @@ supplies this:
 - `VACUUM` marks a row group all-visible when its inserting transaction is old
   enough and the group has no deletes.
 - Any insert, update, or delete clears the bit for the affected group.
+- `VACUUM` checks a group again, under the lock a delete takes on it, right
+  before it marks the group. So a delete that commits while `VACUUM` runs is never
+  answered from the index. A delete in a group that `VACUUM` is marking waits
+  for it. The wait lasts about as long as marking one block (#2268).
+- The fork's size follows the table's rows, not its highest row number (#2313).
+  `VACUUM` sets bits only below a bound of 64 times the blocks the rows fill.
+  The bound is never less than one 8 kB page of the fork. Rows past the bound
+  are read from the table, so they give heap fetches. `VACUUM` also truncates a fork that is
+  already longer than the bound, unless you run `VACUUM (TRUNCATE false)` or set
+  the `vacuum_truncate` storage parameter to `false`. It skips the truncation,
+  without waiting, while another session uses the table.
 
 Index-only scans are on by default (`pgcolumnar.enable_index_only_scan`). To make a
 covering query use an index-only scan, run `VACUUM` on the table after the last
@@ -364,11 +397,18 @@ decoded columns between fetches.
 
 What a DBA needs to know about it:
 
-- It holds up to four row groups per backend, and it is per statement. The
-  entries are released when the statement ends, not at commit.
-- It caps the decoded bytes it retains at 32 MB. Over the cap a column is
-  released and decodes per fetch from then on. A wide row group therefore
-  degrades one column at a time rather than all at once.
+- It holds up to four row groups per backend, and it is per statement. Its
+  memory is freed when the top-level statement ends, not at commit. Queries
+  that a function or a `DO` block runs share the cache of the statement that
+  runs them. Before the #2179 review, the end of every statement only forgot
+  the entries, and their memory stayed allocated until the transaction ended.
+- It caps the decoded bytes it retains at 32 MB. A column that does not fit is
+  kept only while fetches stay in its row group. Only one row group keeps such
+  columns at a time. A fetch into another row group releases them, and the next
+  visit decodes them again. A wide row group therefore costs one decode per
+  visit. An `UPDATE` fetches every old row in row order, so it decodes each row
+  group once (#2179). Before #2179 such a column was decoded again on every
+  fetch.
 - It is not configurable. There is no setting to size or disable it.
 - The planner knows about the cap. It charges an index scan for the decode its
   per-row fetches force, which is what `pgcolumnar.enable_index_fetch_penalty`

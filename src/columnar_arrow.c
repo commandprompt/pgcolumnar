@@ -508,10 +508,15 @@ arrowcol_append(ArrowCol *c, Datum d, bool isnull)
 	int64		unixUsecs = 0;
 
 	/*
-	 * A few types can carry values with no target representation (±infinity
-	 * dates/timestamps, NaN/Infinity numerics). Fold those to null, computing
-	 * the decimal here so a non-finite value is detected before validity is
-	 * written.
+	 * Refuse a value that has no Arrow representation, before validity is
+	 * written (#2294). Arrow's date32 and timestamp are plain day and
+	 * microsecond counts with no infinity, and decimal128 is a scaled integer
+	 * with no NaN. Writing such a value as a null lost it in silence, and
+	 * writing PostgreSQL's own sentinel would give other readers a real,
+	 * far-off date, so the export fails instead. It names the table column
+	 * (also for an array element or a composite field) and the value, in the
+	 * words export_parquet uses for the same values (#2078). The decimal is
+	 * computed here, so it is ready for the value buffer below.
 	 *
 	 * A finite timestamp after 294247-01-10 04:00:54.775807 does not fit in
 	 * Arrow's int64 microseconds since 1970-01-01. Refuse it rather than
@@ -523,12 +528,24 @@ arrowcol_append(ArrowCol *c, Datum d, bool isnull)
 		{
 			case A_DATE32:
 				if (DATE_NOT_FINITE(DatumGetDateADT(d)))
-					isnull = true;
+					ereport(ERROR,
+							(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+							 errmsg("columnar: a value in column \"%s\" is %s, which an Arrow date cannot represent",
+									c->column ? c->column : "?",
+									DATE_IS_NOBEGIN(DatumGetDateADT(d)) ? "-infinity" : "infinity"),
+							 errdetail("Arrow stores a date as a count of days since 1970-01-01, with no infinity."),
+							 errhint("Replace the value before the export, for example with NULL or a far-off date.")));
 				break;
 			case A_TIMESTAMP:
 			case A_TIMESTAMPTZ:
 				if (TIMESTAMP_NOT_FINITE(DatumGetTimestamp(d)))
-					isnull = true;
+					ereport(ERROR,
+							(errcode(ERRCODE_DATETIME_VALUE_OUT_OF_RANGE),
+							 errmsg("columnar: a value in column \"%s\" is %s, which an Arrow timestamp cannot represent",
+									c->column ? c->column : "?",
+									TIMESTAMP_IS_NOBEGIN(DatumGetTimestamp(d)) ? "-infinity" : "infinity"),
+							 errdetail("Arrow stores a timestamp as a count of microseconds since 1970-01-01, with no infinity."),
+							 errhint("Replace the value before the export, for example with NULL or a far-off timestamp.")));
 				else if (pg_add_s64_overflow((int64) DatumGetTimestamp(d),
 											 PG_TO_UNIX_USECS, &unixUsecs))
 					ereport(ERROR,
@@ -539,7 +556,14 @@ arrowcol_append(ArrowCol *c, Datum d, bool isnull)
 				break;
 			case A_DECIMAL128:
 				if (!numeric_to_int128(d, c->scale, &dec))
-					isnull = true;
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("columnar: a value in column \"%s\" is %s, which an Arrow decimal cannot represent",
+									c->column ? c->column : "?",
+									DatumGetCString(DirectFunctionCall1(numeric_out, d))),
+							 errdetail("A numeric(%d,%d) column is written as an Arrow decimal128, which has no NaN or infinity.",
+									   c->precision, c->scale),
+							 errhint("Replace the value before the export, or declare the column as unconstrained numeric, which is written as text.")));
 				break;
 			default:
 				break;
@@ -1013,9 +1037,9 @@ arrowcol_bytes(const ArrowCol *c)
  *		in the column's written form (#1811, #1843 review): the validity byte,
  *		the fixed width or the offset, and the bytes of a variable-length value.
  *		A numeric or jsonb written as text is measured by its text, which can be
- *		far longer than the stored value. A value that arrowcol_append folds to
- *		null adds less than this. The column keeps that text for arrowcol_append,
- *		which takes the texts in the same order, so each value converts once.
+ *		far longer than the stored value. The column keeps that text for
+ *		arrowcol_append, which takes the texts in the same order, so each value
+ *		converts once.
  */
 static int64
 arrowcol_value_bytes(ArrowCol *c, Datum d, bool isnull)
@@ -2052,6 +2076,38 @@ imp_check_shape(ImpNode *n, uint8 typetag, const uint8 *meta, uint32 metaLen,
 			 errdetail("The mismatched file is \"%s\".", path)));
 }
 
+/*
+ * Whether a type tag's Schema.fbs table has parameters (#2186): a bit width, a
+ * unit, a scale, a byte width or a sort flag. A field with such a tag but no
+ * `type` table is malformed. The reader needs the parameters of Int,
+ * FloatingPoint, Decimal, Date, Time, Timestamp and FixedSizeBinary, and it
+ * once took them from the target column instead. It never reads a Duration's
+ * unit or a Map's keysSorted, but Schema.fbs gives both a table with fields,
+ * and pyarrow refuses either without one. The other tags the reader accepts
+ * (Utf8, Binary, Bool, List, Struct) have empty tables, so a field without one
+ * still gives the reader all it needs. Interval, Union and FixedSizeList have
+ * parameters too, but imp_check_shape refuses them under every node first.
+ */
+static bool
+arrow_tag_has_params(uint8 typetag)
+{
+	switch (typetag)
+	{
+		case ARROW_TYPE_Int:
+		case ARROW_TYPE_FloatingPoint:
+		case ARROW_TYPE_Decimal:
+		case ARROW_TYPE_Date:
+		case ARROW_TYPE_Time:
+		case ARROW_TYPE_Timestamp:
+		case ARROW_TYPE_FixedSizeBinary:
+		case ARROW_TYPE_Duration:
+		case ARROW_TYPE_Map:
+			return true;
+		default:
+			return false;
+	}
+}
+
 static void
 imp_apply_field(ImpNode *n, const uint8 *meta, uint32 metaLen, uint32 field,
 				const char *colname, const char *path, int listDepth)
@@ -2068,10 +2124,20 @@ imp_apply_field(ImpNode *n, const uint8 *meta, uint32 metaLen, uint32 field,
 	pos = pgc_fb_field(meta, metaLen, field, 3);	/* type (offset) */
 	tt = pos ? pgc_fb_indirect(meta, metaLen, pos) : 0;
 
+	/*
+	 * The tag decides whether the column can hold the field, with or without a
+	 * type table. This check once ran only when the table was present, so a
+	 * float64 field with no table imported into bigint as bit patterns (#2186).
+	 */
+	imp_check_shape(n, typetag, meta, metaLen, field, colname, path, listDepth);
+	if (tt == 0 && arrow_tag_has_params(typetag))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: Arrow column \"%s\" holds %s with no type table",
+						colname, arrow_type_tag_desc(typetag))));
+
 	if (tt != 0)
 	{
-		imp_check_shape(n, typetag, meta, metaLen, field, colname, path,
-						listDepth);
 		/*
 		 * imp_check_shape has refused every tag the node's kind cannot hold, so
 		 * each arm below reaches only a node of its own family (or, for Int, a
@@ -2224,9 +2290,17 @@ imp_apply_field(ImpNode *n, const uint8 *meta, uint32 metaLen, uint32 field,
 		uint32		cnt;
 		int			i;
 
+		/*
+		 * A list, map or struct field with no children vector is malformed:
+		 * it once returned here, so a list<float64> element was never checked
+		 * and imported into bigint[] as bit patterns (#2186, review of #2224).
+		 */
 		pos = pgc_fb_field(meta, metaLen, field, 5);
 		if (pos == 0)
-			return;
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("columnar: malformed Arrow IPC file: Arrow column \"%s\" holds %s with no child fields",
+							colname, arrow_type_tag_desc(typetag))));
 		vec = pgc_fb_indirect(meta, metaLen, pos);
 		cnt = fbr_u32(meta, metaLen, vec);
 		if (cnt != (uint32) n->nchildren)

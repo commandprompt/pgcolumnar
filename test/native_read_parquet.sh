@@ -127,9 +127,10 @@ check "premise: reject missing column definition list" \
 	   "a column definition list is required" " (no column list)")" \
 	"42601 (no column list)"
 
-# too few columns declared (the file has 11 leaves)
+# too few columns declared (the file has 11 leaves), by position: by name (#2109)
+# a subset is a projection, so only match_by position keeps the leaf-count guard
 check "reject fewer columns than file" \
-	"$(refusal_of "SELECT * FROM pgcolumnar.read_parquet('$SCALAR') AS t(c_i2 int2)" \
+	"$(refusal_of "SELECT * FROM pgcolumnar.read_parquet('$SCALAR', match_by => 'position') AS t(c_i2 int2)" \
 	   "Parquet file has 11 leaf columns, target table expands to 1" " by the leaf-count guard")" \
 	"42804 by the leaf-count guard"
 
