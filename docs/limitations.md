@@ -1332,8 +1332,17 @@ A rollup's source can be a partitioned table whose partitions are all columnar
   new table and attached again is a new partition to the rollup. Its rows are
   folded again, beside the history the old partition left. No check can see
   this.
-- **Partition changes wait for a refresh.** A refresh holds the parent with a
-  `SHARE UPDATE EXCLUSIVE` lock until it commits.
+- **Partition changes wait for a refresh.** A refresh, and `rebase_rollup`, hold
+  every partitioned table in the tree with a `SHARE UPDATE EXCLUSIVE` lock until
+  they commit, sub-partitioned partitions included.
+- **Creating one takes more than `SELECT`.** That lock needs `UPDATE`, `DELETE`,
+  `TRUNCATE` or, from PostgreSQL 17, `MAINTAIN` on each partitioned table, so
+  `create_rollup` refuses a role that may only read the source (`42501`).
+- **History can cover other partitions' buckets.** A retired partition's whole
+  time range becomes history. On a LIST or HASH partitioned source, or once the
+  DEFAULT partition is retired, that range overlaps the buckets of partitions
+  still attached. A later delete in one of them then makes `refresh_rollup`
+  refuse to recompute history until `rebase_rollup` runs.
 - **`pgcolumnar.stats` and `pgcolumnar.expire` refuse a partitioned parent**
   (#2337). Call them on each partition.
 

@@ -884,6 +884,10 @@ arrays of different lengths, and a column the source does not have (`22023`).
 `source` must be a columnar table, or a partitioned table whose partitions are
 all columnar tables. Any other source, including a partitioned table with a
 heap or Parquet partition, is refused before anything is created (`0A000`).
+Over a partitioned source, the caller must be allowed to lock its partition set,
+as `refresh_rollup` does: `UPDATE`, `DELETE`, `TRUNCATE` or, from PostgreSQL 17,
+`MAINTAIN` on each partitioned table in it. `SELECT` alone is refused before
+anything is created (`42501`).
 See [Keep a rollup up to date](how-to.md#keep-a-rollup-up-to-date).
 
 ### pgcolumnar.refresh_rollup(rollup regclass) returns bigint
@@ -904,9 +908,10 @@ partition, and reads only the partitions that have them. A partition that was
 detached, dropped or moved to Parquet by `pgcolumnar.tier_partition` keeps its
 buckets as history. It refuses a re-attached partition whose buckets are history,
 and a rewritten partition (`55000`). It refuses a heap partition, or a Parquet
-partition it never tracked (`0A000`). It holds the parent with a `SHARE UPDATE EXCLUSIVE`
-lock until it commits, so `ATTACH`, `DETACH` and `DROP` of a partition wait for
-it.
+partition it never tracked (`0A000`). It holds every partitioned table in the
+tree, the parent and any sub-partitioned partition, with a `SHARE UPDATE
+EXCLUSIVE` lock until it commits. So `ATTACH`, `DETACH` (`CONCURRENTLY` too) and
+`DROP` of a partition wait for it, at any level.
 
 ### pgcolumnar.row_tid(row_number bigint) returns tid
 
@@ -917,7 +922,10 @@ number. Row numbers start at 1 (`22003` otherwise).
 
 Records the source's current row groups as folded, without changing the rollup,
 and returns the number of row groups recorded. It reads every row group to
-record the time range of its rows, and keeps the rollup's history. Use it after
+record the time range of its rows, and keeps the rollup's history. A partition
+whose buckets are history and that is out of the tree stays recorded as such, so
+re-attaching it later is still refused. Over a partitioned source it locks the
+partition set as `refresh_rollup` does. Use it after
 a rewrite of the source, or after a refusal to recompute history, when the
 rollup is right as it stands.
 

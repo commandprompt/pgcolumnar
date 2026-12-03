@@ -42,7 +42,11 @@ true until the next version shipped.
   as history. A source the rollup cannot track, such as a heap table or a
   partitioned table with a heap partition, is now refused before anything is
   created (`0A000`, with a hint naming the partition), instead of failing late
-  with `42809`.
+  with `42809`. A refresh and `rebase_rollup` lock every partitioned table in
+  the tree, so a partition attached into or detached from a sub-partitioned
+  partition waits for them. `rebase_rollup` keeps a retired partition retired,
+  so re-attaching it is still refused. `create_rollup` refuses a partitioned
+  source whose partition set the caller cannot lock (`42501`).
 - `pgcolumnar.parallel_copy` reads CSV and takes `COPY`'s options (#2110). It
   read COPY text format only, so a CSV file that `COPY ... (FORMAT csv)` loads
   failed on its first row, and a file with a header line could not be loaded.

@@ -2810,6 +2810,7 @@ DECLARE
 	ptype	text;
 	partials text;
 	view_oid regclass;
+	part	regclass;
 BEGIN
 	IF width IS NULL OR width <= interval '0' OR extract(month FROM width) <> 0
 	   OR extract(year FROM width) <> 0 THEN
@@ -2825,6 +2826,21 @@ BEGIN
 	END IF;
 	-- before anything is created: a source the rollup cannot track (#2112)
 	PERFORM pgcolumnar.rollup_source_leaves(source);
+	-- and a partitioned source whose partition set the caller cannot lock:
+	-- refresh_rollup must lock it, and SELECT alone does not allow that, so the
+	-- rollup could never be refreshed (review of #2339). The locks are taken as
+	-- refresh_rollup takes them, and held until commit.
+	BEGIN
+		FOR part IN SELECT t.relid FROM pg_partition_tree(source) t
+					 WHERE NOT t.isleaf ORDER BY t.level, t.relid LOOP
+			EXECUTE format('LOCK TABLE ONLY %s IN SHARE UPDATE EXCLUSIVE MODE', part);
+		END LOOP;
+	EXCEPTION WHEN insufficient_privilege THEN
+		RAISE EXCEPTION 'permission denied to lock the partition set of %', source
+			USING ERRCODE = 'insufficient_privilege',
+				  DETAIL = 'refresh_rollup locks every partitioned table in the source''s tree, which takes UPDATE, DELETE, TRUNCATE or (from PostgreSQL 17) MAINTAIN on each, not SELECT.',
+				  HINT = 'Create the rollup as the source''s owner, or as a role granted one of those privileges on the partitioned tables.';
+	END;
 	SELECT t.relid INTO view_oid FROM pg_partition_tree(source) t JOIN pg_class c ON c.oid = t.relid
 	 WHERE t.isleaf AND c.relkind = 'f' ORDER BY t.relid LIMIT 1;
 	IF view_oid IS NOT NULL THEN
@@ -2959,6 +2975,8 @@ DECLARE
 	arm_leaves regclass[];
 	moved	regclass;
 	gone	oid[] := '{}';	-- tracked leaves no longer in the tree: retired (#2112)
+	part	regclass;
+	held_parts oid[] := '{}';	-- the partitioned members locked so far
 	wabs	interval;
 BEGIN
 	-- A REPEATABLE READ caller's snapshot predates the lock below, so a refresh
@@ -2987,7 +3005,21 @@ BEGIN
 	-- before the leaf, so they wait and cannot deadlock with this (#2112, measured
 	-- on PG 15 to 19). ONLY: the leaves stay open to VACUUM.
 	IF r.source_storage IS NULL THEN
-		EXECUTE format('LOCK TABLE ONLY %s IN SHARE UPDATE EXCLUSIVE MODE', r.source);
+		-- every partitioned member of the tree, the root first and each parent
+		-- before its children, as core's DDL locks them, so neither deadlocks.
+		-- An ATTACH into a sub-partitioned partition, or a DETACH CONCURRENTLY
+		-- out of one, locks that partition and not the root (#2112, review of
+		-- #2339). Listed again until a pass finds no member it has not locked: one
+		-- could be attached under a parent between its listing and its lock.
+		LOOP
+			FOR part IN SELECT t.relid FROM pg_partition_tree(r.source) t
+						 WHERE NOT t.isleaf AND t.relid <> ALL (held_parts)
+						 ORDER BY t.level, t.relid LOOP
+				EXECUTE format('LOCK TABLE ONLY %s IN SHARE UPDATE EXCLUSIVE MODE', part);
+				held_parts := held_parts || part::oid;
+			END LOOP;
+			EXIT WHEN NOT FOUND;
+		END LOOP;
 		SELECT l.leaf INTO moved
 		  FROM pgcolumnar.rollup_source_leaves(r.source) l
 		  JOIN pgcolumnar.rollup_group rg ON rg.rollup = r.rollup AND rg.leaf = l.leaf::oid
@@ -3305,20 +3337,47 @@ DECLARE
 	n		bigint := 0;
 	k		bigint;
 	lf		regclass;
+	part	regclass;
+	held_parts oid[] := '{}';	-- the partitioned members locked so far
 BEGIN
 	SELECT * INTO r FROM pgcolumnar.rollup x WHERE x.rollup = rebase_rollup.rollup;
 	IF NOT FOUND THEN
 		RAISE EXCEPTION '% is not a rollup', rollup USING ERRCODE = 'undefined_object';
 	END IF;
 	EXECUTE format('LOCK TABLE %s IN SHARE UPDATE EXCLUSIVE MODE', r.partials);
+	-- the partition set held still, as refresh_rollup holds it: the leaves are
+	-- listed by several statements below, and must be the same leaves in each
+	IF r.source_storage IS NULL THEN
+		-- every partitioned member of the tree, the root first and each parent
+		-- before its children, as core's DDL locks them, so neither deadlocks.
+		-- An ATTACH into a sub-partitioned partition, or a DETACH CONCURRENTLY
+		-- out of one, locks that partition and not the root (#2112, review of
+		-- #2339). Listed again until a pass finds no member it has not locked: one
+		-- could be attached under a parent between its listing and its lock.
+		LOOP
+			FOR part IN SELECT t.relid FROM pg_partition_tree(r.source) t
+						 WHERE NOT t.isleaf AND t.relid <> ALL (held_parts)
+						 ORDER BY t.level, t.relid LOOP
+				EXECUTE format('LOCK TABLE ONLY %s IN SHARE UPDATE EXCLUSIVE MODE', part);
+				held_parts := held_parts || part::oid;
+			END LOOP;
+			EXIT WHEN NOT FOUND;
+		END LOOP;
+	END IF;
 	-- The caller asserts the rollup is current: the source's groups are recorded
 	-- as folded, and the rollup's rows are not touched (#1294 point 9).
 	-- Each group's time range is read from its rows, one TID range per group,
 	-- so a rebase reads the whole source. The history stays as it was.
 	DELETE FROM pgcolumnar.rollup_group rg WHERE rg.rollup = r.rollup;
 	-- and the leaves as they are now: every columnar leaf tracked, every
-	-- Parquet leaf accepted, nothing retired (#2112)
-	DELETE FROM pgcolumnar.rollup_leaf rl WHERE rl.rollup = r.rollup;
+	-- Parquet leaf accepted (#2112). A retired leaf still out of the tree stays
+	-- retired: the history keeps its buckets, so if it were forgotten a later
+	-- re-attach would fold its rows a second time (review of #2339, B3). Any
+	-- leaf in the tree now, whatever its kind, is recorded afresh below.
+	DELETE FROM pgcolumnar.rollup_leaf rl
+	 WHERE rl.rollup = r.rollup
+	   AND (rl.kind <> 'retired'
+			OR rl.leaf IN (SELECT t.relid FROM pg_partition_tree(r.source) t WHERE t.isleaf));
 	INSERT INTO pgcolumnar.rollup_leaf
 	SELECT r.rollup, l.leaf, 'columnar', pg_get_expr(c.relpartbound, c.oid)
 	  FROM pgcolumnar.rollup_source_leaves(r.source) l JOIN pg_class c ON c.oid = l.leaf;

@@ -190,6 +190,43 @@ def _paused_refresh_beside(dsn, rollup, ddl):
     return f"{out.get('refresh', '?')}|{got_ddl}|{waited}"
 
 
+def _crashes(cluster):
+    """Backends terminated by a signal so far, from the server log."""
+    return (cluster.datadir / "server.log").read_text(errors="replace").count("terminated by signal")
+
+
+def _held_by(dsn, sql):
+    """-> the partitioned members of m this session holds SHARE UPDATE EXCLUSIVE on after SQL.
+
+    The shell's held_by: SQL and the pg_locks read run in one transaction, which
+    is then rolled back, so the reading is the function's own locks, untimed.
+    """
+    try:
+        with psycopg.connect(dsn) as conn:	# not autocommit: one transaction
+            conn.execute(sql)
+            row = conn.execute(
+                "SELECT coalesce(string_agg(l.relation::regclass::text, ','"
+                " ORDER BY l.relation::regclass::text), '')"
+                " FROM pg_locks l WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation'"
+                " AND l.mode = 'ShareUpdateExclusiveLock'"
+                " AND l.relation IN (SELECT relid FROM pg_partition_tree('m') WHERE NOT isleaf)").fetchone()
+            conn.rollback()
+    except psycopg.Error as exc:
+        return query_error(_message(exc))
+    return row[0]
+
+
+def _rolerr(dsn, role, sql):
+    """-> SQLSTATE|hint:yes/no, or ok|<the value>. The shell's rolerr."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(f"SET ROLE {role}")
+            row = conn.execute(sql).fetchone()
+    except psycopg.Error as exc:
+        return f"{exc.sqlstate or ''}|hint:{'yes' if exc.diag.message_hint else 'no'}"
+    return f"ok|{'' if row is None or row[0] is None else row[0]}"
+
+
 def _arms_line(dsn):
     """-> N from the refresh's DEBUG line 'refresh_rollup ...: N leaves with new row groups'."""
     lines = []
@@ -313,6 +350,11 @@ def rp(pgc_cluster, server_dir):
         r["rewrite refused"] = (_refused(dsn, "m_d2"), "55000|hint:yes|inner-insert:no|m_d2")
         _run(dsn, "SELECT pgcolumnar.rebase_rollup('m_hourly')")
         r["rebase refresh"] = (_refresh(dsn), 0)
+        # m_d1 was retired above, and the rebase ran while it was out of the
+        # tree: its buckets are still history (review of #2339, B3)
+        _run(dsn, "ALTER TABLE m ATTACH PARTITION m_d1 FOR VALUES FROM ('2026-02-01') TO ('2026-02-02')")
+        r["rebase reattach refused"] = (_refused(dsn, "m_d1"), "55000|hint:yes|inner-insert:no|m_d1")
+        _run(dsn, "ALTER TABLE m DETACH PARTITION m_d1")
 
         _run(dsn, "CREATE TABLE m_heap (ts timestamptz NOT NULL, dev int, v bigint) USING heap;"
                   " ALTER TABLE m ATTACH PARTITION m_heap FOR VALUES FROM ('2026-02-20') TO ('2026-02-21');")
@@ -346,6 +388,64 @@ def rp(pgc_cluster, server_dir):
         got = _refresh(dsn)
         kept = _value(dsn, "SELECT count(*) FROM m_hourly WHERE bucket >= '2026-02-06' AND bucket < '2026-02-07'")
         r["after paused drop"] = (f"{got}|{kept}", "0|120")
+
+        # ---- a sub-partitioned partition beside a refresh (review of #2339, B2)
+        r["m_d5 partitioned"] = (_text(dsn, "SELECT (NOT isleaf)::text FROM pg_partition_tree('m')"
+                                            " WHERE relid = 'm_d5'::regclass"), "true")
+        r["refresh holds"] = (_held_by(dsn, "SELECT pgcolumnar.refresh_rollup('m_hourly')"), "m,m_d5")
+        r["rebase holds"] = (_held_by(dsn, "SELECT pgcolumnar.rebase_rollup('m_hourly')"), "m,m_d5")
+        # the paused refresh sleeps only with rows to fold: append to the default
+        # partition, outside m_d5, before each arm
+        _run(dsn, "CREATE TABLE m_d5c (ts timestamptz NOT NULL, dev int, v bigint) USING pgcolumnar;"
+                  " INSERT INTO m_d5c SELECT '2026-02-06'::timestamptz + g * interval '1 min', g % 5, g"
+                  " FROM generate_series(0, 59) g;")
+        _mload(dsn, 41200, 41210)
+        r["paused sub attach"] = (_paused_refresh_beside(
+            dsn, "m_hourly",
+            "ALTER TABLE m_d5 ATTACH PARTITION m_d5c FOR VALUES FROM ('2026-02-06') TO ('2026-02-07')"),
+            "ok|ok|waited")
+        r["after paused sub attach"] = (_refresh(dsn), 60)
+        d6 = _dayhash(dsn, "2026-02-06")
+        _mload(dsn, 41300, 41310)
+        r["paused sub detach"] = (_paused_refresh_beside(
+            dsn, "m_hourly", "ALTER TABLE m_d5 DETACH PARTITION m_d5c CONCURRENTLY"), "ok|ok|waited")
+        got = _refresh(dsn)
+        r["after paused sub detach"] = (f"{got}|{_dayhash(dsn, '2026-02-06')}", f"0|{d6}")
+        # a member attached under m_d5 while the refresh waits for m_d5's lock is
+        # not in the list the refresh started from: it must list the tree again
+        _run(dsn, "CREATE TABLE m_d5x (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts)")
+
+        def attach_and_hold():
+            with psycopg.connect(dsn) as conn:	# one transaction, held open 2 s
+                conn.execute("ALTER TABLE m_d5 ATTACH PARTITION m_d5x"
+                             " FOR VALUES FROM ('2026-02-06') TO ('2026-02-07')")
+                conn.execute("SELECT pg_sleep(2)")
+                conn.commit()
+
+        th = threading.Thread(target=attach_and_hold)
+        th.start()
+        time.sleep(0.7)
+        t0 = time.monotonic()
+        relisted = _held_by(dsn, "SELECT pgcolumnar.refresh_rollup('m_hourly')")
+        ms = int((time.monotonic() - t0) * 1000)
+        th.join(120)
+        r["relist waited"] = ("waited" if ms >= 900 else f"did not wait ({ms} ms)", "waited")
+        r["relist locked"] = (relisted, "m,m_d5,m_d5x")
+        _run(dsn, "ALTER TABLE m_d5 DETACH PARTITION m_d5x")
+
+        # two refreshes over overlapping trees: m_hourly over m, and a second
+        # rollup over the sub-tree m_d5; whichever comes second waits
+        _run(dsn, f"SELECT pgcolumnar.create_rollup('m5_hourly', 'm_d5', 'ts', '1 hour', '{PORIGIN}', '{{dev}}',"
+                  " '{count}', '{*}')")
+        r["m5 premise"] = (_at_least_1(_refresh(dsn, "m5_hourly")), 1)
+        c0 = _crashes(pgc_cluster)
+        _mload(dsn, 17300, 17305)
+        r["overlap m first"] = (_paused_refresh_beside(dsn, "m_hourly", "SELECT pgcolumnar.refresh_rollup('m5_hourly')"),
+                                "ok|ok|waited")
+        _mload(dsn, 17306, 17310)
+        r["overlap m5 first"] = (_paused_refresh_beside(dsn, "m5_hourly", "SELECT pgcolumnar.refresh_rollup('m_hourly')"),
+                                 "ok|ok|waited")
+        r["overlap crashes"] = (_crashes(pgc_cluster) - c0, 0)
 
         # ---- a source of 500 partitions (#2112 point 2) ----------------------
         _run(dsn, "CREATE TABLE big (ts timestamptz NOT NULL, v bigint) PARTITION BY RANGE (ts);"
@@ -404,6 +504,27 @@ def rp(pgc_cluster, server_dir):
         r["leaves owner"] = (lrole("rpl_a", "SELECT count(*) FROM pgcolumnar.rollup_source_leaves('lp')"), 1)
         r["leaves other"] = (str(lrole("rpl_b", "SELECT count(*) FROM pgcolumnar.rollup_source_leaves('public.lp')")),
                              "42501")
+
+        # who may create a partitioned rollup (review of #2339, point 1): a
+        # refresh locks the partition set, which SELECT alone does not allow
+        lrole("rpl_a", "INSERT INTO lp SELECT '2026-01-01'::timestamptz + g * interval '1 min', g"
+                       " FROM generate_series(0, 59) g;"
+                       " CREATE TABLE ls (ts timestamptz NOT NULL, v int) USING pgcolumnar;"
+                       " INSERT INTO ls SELECT '2026-01-01'::timestamptz + g * interval '1 min', g"
+                       " FROM generate_series(0, 59) g;"
+                       " GRANT SELECT ON lp, lp_1, ls TO rpl_b;")
+        _rolerr(dsn, "rpl_b", "SELECT pgcolumnar.create_rollup('ls_r', 'public.ls', 'ts', '1 hour',"
+                              " '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')")
+        r["select single"] = (_rolerr(dsn, "rpl_b", "SELECT pgcolumnar.refresh_rollup('ls_r')"), "ok|60")
+        r["select partitioned refused"] = (
+            _rolerr(dsn, "rpl_b", "SELECT pgcolumnar.create_rollup('lp_r', 'public.lp', 'ts', '1 hour',"
+                                  " '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')"), "42501|hint:yes")
+        r["refused partitioned nothing"] = (
+            _value(dsn, "SELECT (SELECT count(*) FROM pgcolumnar.rollup WHERE rollup::text LIKE '%lp_r%')"
+                        " + (SELECT count(*) FROM pg_class WHERE relname IN ('lp_r', 'lp_r__partials'))"), 0)
+        lrole("rpl_a", "SELECT pgcolumnar.create_rollup('lp_r', 'public.lp', 'ts', '1 hour',"
+                       " '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')")
+        r["owner partitioned"] = (lrole("rpl_a", "SELECT pgcolumnar.refresh_rollup('lp_r')"), 60)
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -537,6 +658,11 @@ def test_after_rebase_a_refresh_folds_nothing(rp, expect):
     expect.num(*rp["rebase refresh"], "and after rebase_rollup a refresh folds nothing")
 
 
+def test_after_rebase_a_history_partition_reattached_is_still_refused(rp, expect):
+    expect.text(*rp["rebase reattach refused"],
+                "after rebase_rollup, re-attaching a partition whose buckets are history is still refused, naming it")
+
+
 def test_a_refresh_after_a_heap_attach_is_refused(rp, expect):
     expect.text(*rp["heap attach refused"], "a refresh after a heap partition is attached is refused, naming it")
 
@@ -577,6 +703,72 @@ def test_the_next_refresh_keeps_the_dropped_partitions_buckets(rp, expect):
                 "and the next refresh keeps the dropped partition's buckets, recomputing nothing")
 
 
+# ---- a sub-partitioned partition beside a refresh -------------------------
+def test_m_d5_is_a_partitioned_member(rp, expect):
+    expect.text(*rp["m_d5 partitioned"], "premise: m_d5 is a partitioned member of the source, not a leaf")
+
+
+def test_a_refresh_holds_every_partitioned_member(rp, expect):
+    expect.text(*rp["refresh holds"],
+                "a refresh holds every partitioned member of its source until commit, the sub-partitioned one too")
+
+
+def test_rebase_holds_every_partitioned_member(rp, expect):
+    expect.text(*rp["rebase holds"], "and so does rebase_rollup")
+
+
+def test_an_attach_into_a_sub_partition_during_a_paused_refresh_waits(rp, expect):
+    expect.text(*rp["paused sub attach"],
+                "an ATTACH into a sub-partitioned partition during a paused refresh waits for it, "
+                "and neither deadlocks")
+
+
+def test_the_next_refresh_folds_the_partition_attached_one_level_down(rp, expect):
+    expect.num(*rp["after paused sub attach"],
+               "and the next refresh folds the rows of the partition attached one level down")
+
+
+def test_a_detach_concurrently_out_of_a_sub_partition_during_a_paused_refresh_waits(rp, expect):
+    expect.text(*rp["paused sub detach"],
+                "a DETACH CONCURRENTLY out of a sub-partitioned partition during a paused refresh waits for it, "
+                "and neither deadlocks")
+
+
+def test_the_next_refresh_keeps_the_sub_detached_buckets(rp, expect):
+    expect.text(*rp["after paused sub detach"],
+                "and the next refresh keeps its buckets as history, recomputing nothing")
+
+
+def test_the_refresh_waited_for_the_attach_under_m_d5(rp, expect):
+    expect.text(*rp["relist waited"], "premise: the refresh waited for the ATTACH under m_d5 to commit")
+
+
+def test_a_member_attached_while_the_refresh_waits_is_locked_too(rp, expect):
+    expect.text(*rp["relist locked"],
+                "a partitioned partition attached under a parent while the refresh waits for that parent "
+                "is locked too")
+
+
+def test_a_second_rollup_over_the_sub_tree_folds(rp, expect):
+    expect.num(*rp["m5 premise"], "premise: a second rollup, over the sub-tree m_d5, folds its leaf's rows")
+
+
+def test_overlapping_refreshes_m_first(rp, expect):
+    expect.text(*rp["overlap m first"],
+                "a paused refresh over m and a refresh over its sub-tree m_d5 beside it: the second waits, "
+                "and neither deadlocks")
+
+
+def test_overlapping_refreshes_m5_first(rp, expect):
+    expect.text(*rp["overlap m5 first"],
+                "and the other way round: a paused refresh over m_d5 and a refresh over m beside it")
+
+
+def test_no_backend_crashed_in_the_overlapping_refreshes(rp, expect):
+    expect.num(*rp["overlap crashes"],
+               "and no backend was terminated by a signal during the overlapping refreshes")
+
+
 # ---- a source of 500 partitions ------------------------------------------
 def test_the_big_source_has_500_leaves(rp, expect):
     expect.num(*rp["big leaves"], "premise: the 500-partition source has 500 columnar leaves")
@@ -610,3 +802,23 @@ def test_the_owner_can_list_the_leaves(rp, expect):
 
 def test_another_role_cannot_list_the_leaves(rp, expect):
     expect.text(*rp["leaves other"], "another role cannot list them through rollup_source_leaves (42501)")
+
+
+# ---- who may create a partitioned rollup ----------------------------------
+def test_a_select_only_role_rolls_up_a_single_table(rp, expect):
+    expect.text(*rp["select single"],
+                "premise: a role that may only SELECT a columnar table creates and refreshes a rollup over it")
+
+
+def test_a_select_only_role_is_refused_a_partitioned_rollup(rp, expect):
+    expect.text(*rp["select partitioned refused"],
+                "a role that may only SELECT a partitioned source is refused by create_rollup up front "
+                "(42501, with a hint)")
+
+
+def test_the_refused_partitioned_rollup_leaves_nothing(rp, expect):
+    expect.num(*rp["refused partitioned nothing"], "and the refused partitioned rollup leaves nothing behind")
+
+
+def test_the_owner_rolls_up_the_partitioned_source(rp, expect):
+    expect.num(*rp["owner partitioned"], "and the source's owner creates and refreshes it")

@@ -154,6 +154,13 @@ check "a refresh after a partition was rewritten is refused, naming the partitio
 	"55000|hint:yes|inner-insert:no|m_d2"
 q "SELECT pgcolumnar.rebase_rollup('m_hourly');" >/dev/null
 check_num "and after rebase_rollup a refresh folds nothing" "$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "0"
+# m_d1 was retired above, and the rebase ran while it was out of the tree. Its
+# buckets are still history, so a rebase must not forget that it was retired, or
+# re-attaching it would fold its rows a second time (review of #2339, B3).
+check "after rebase_rollup, re-attaching a partition whose buckets are history is still refused, naming it" \
+	"$(q "ALTER TABLE m ATTACH PARTITION m_d1 FOR VALUES FROM ('2026-02-01') TO ('2026-02-02');" >/dev/null; errparts "SELECT pgcolumnar.refresh_rollup('m_hourly');")|$(errline "SELECT pgcolumnar.refresh_rollup('m_hourly');" | grep -o 'm_d1' | head -1)" \
+	"55000|hint:yes|inner-insert:no|m_d1"
+q "ALTER TABLE m DETACH PARTITION m_d1;" >/dev/null
 
 q "CREATE TABLE m_heap (ts timestamptz NOT NULL, dev int, v bigint) USING heap;
    ALTER TABLE m ATTACH PARTITION m_heap FOR VALUES FROM ('2026-02-20') TO ('2026-02-21');" >/dev/null
@@ -210,6 +217,80 @@ check "a DROP of a tracked partition during a paused refresh waits for it, and n
 	"$(paused_refresh_beside m_hourly "DROP TABLE m_d5b;")" "ok|ok|waited"
 check "and the next refresh keeps the dropped partition's buckets, recomputing nothing" \
 	"$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")|$(q "SELECT count(*) FROM m_hourly WHERE bucket >= '2026-02-06' AND bucket < '2026-02-07';")" "0|120"
+
+# ---- a sub-partitioned partition beside a refresh (review of #2339, B2) ----
+# An ATTACH into, or a DETACH CONCURRENTLY out of, m_d5 locks m_d5, not m. So
+# the root's lock alone does not hold them off: a refresh and rebase_rollup must
+# hold every partitioned member of the tree. Read from pg_locks inside the
+# function's own transaction, then rolled back: no timing.
+check "premise: m_d5 is a partitioned member of the source, not a leaf" \
+	"$(q "SELECT NOT isleaf FROM pg_partition_tree('m') WHERE relid = 'm_d5'::regclass;")" "t"
+held_by() {	# held_by SQL -> the partitioned members of m this session holds SHARE UPDATE EXCLUSIVE on after SQL
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At -v ON_ERROR_STOP=1 \
+		-c "BEGIN" -c "$1" \
+		-c "SELECT 'held:' || coalesce(string_agg(l.relation::regclass::text, ',' ORDER BY l.relation::regclass::text), '')
+		      FROM pg_locks l WHERE l.pid = pg_backend_pid() AND l.locktype = 'relation'
+		       AND l.mode = 'ShareUpdateExclusiveLock'
+		       AND l.relation IN (SELECT relid FROM pg_partition_tree('m') WHERE NOT isleaf);" \
+		-c "ROLLBACK" 2>&1 | sed -n 's/^held://p'
+}
+check "a refresh holds every partitioned member of its source until commit, the sub-partitioned one too" \
+	"$(held_by "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "m,m_d5"
+check "and so does rebase_rollup" "$(held_by "SELECT pgcolumnar.rebase_rollup('m_hourly');")" "m,m_d5"
+
+# The paused refresh sleeps only when it has rows to fold, so each arm below
+# first appends to the default partition, which is outside m_d5.
+q "CREATE TABLE m_d5c (ts timestamptz NOT NULL, dev int, v bigint) USING pgcolumnar;
+   INSERT INTO m_d5c SELECT '2026-02-06'::timestamptz + g * interval '1 min', g % 5, g FROM generate_series(0, 59) g;" >/dev/null
+mload 41200 41210
+check "an ATTACH into a sub-partitioned partition during a paused refresh waits for it, and neither deadlocks" \
+	"$(paused_refresh_beside m_hourly "ALTER TABLE m_d5 ATTACH PARTITION m_d5c FOR VALUES FROM ('2026-02-06') TO ('2026-02-07');")" "ok|ok|waited"
+check_num "and the next refresh folds the rows of the partition attached one level down" \
+	"$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "60"
+d6="$(dayhash 2026-02-06)"
+mload 41300 41310
+check "a DETACH CONCURRENTLY out of a sub-partitioned partition during a paused refresh waits for it, and neither deadlocks" \
+	"$(paused_refresh_beside m_hourly "ALTER TABLE m_d5 DETACH PARTITION m_d5c CONCURRENTLY;")" "ok|ok|waited"
+check "and the next refresh keeps its buckets as history, recomputing nothing" \
+	"$(q "SELECT pgcolumnar.refresh_rollup('m_hourly');")|$(dayhash 2026-02-06)" "0|$d6"
+
+# A member attached under m_d5 while the refresh waits for m_d5's lock was not
+# in the list the refresh started from: the ATTACH holds m_d5 open, the refresh
+# lists the tree, locks m and waits on m_d5, and the ATTACH then commits. So the
+# refresh lists the tree again until it has locked every member.
+q "CREATE TABLE m_d5x (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);" >/dev/null
+( env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At -v ON_ERROR_STOP=1 \
+	-c "BEGIN" -c "ALTER TABLE m_d5 ATTACH PARTITION m_d5x FOR VALUES FROM ('2026-02-06') TO ('2026-02-07');" \
+	-c "SELECT pg_sleep(2);" -c "COMMIT" >/dev/null 2>&1 ) &
+att=$!
+sleep 0.7
+t0=$(date +%s%N)
+relisted="$(held_by "SELECT pgcolumnar.refresh_rollup('m_hourly');")"
+t1=$(date +%s%N)
+wait "$att"
+check "premise: the refresh waited for the ATTACH under m_d5 to commit" \
+	"$([ $(( (t1 - t0) / 1000000 )) -ge 900 ] && echo waited || echo "did not wait ($(( (t1 - t0) / 1000000 )) ms)")" "waited"
+check "a partitioned partition attached under a parent while the refresh waits for that parent is locked too" \
+	"$relisted" "m,m_d5,m_d5x"
+q "ALTER TABLE m_d5 DETACH PARTITION m_d5x;" >/dev/null
+
+# Two refreshes over overlapping trees: m_hourly over m, and a second rollup
+# over the sub-tree m_d5. Each locks its own root first and goes down, so both
+# take m_d5 after anything above it: whichever comes second waits, and neither
+# deadlocks (40P01) nor crashes. Rows in m_d5a give both refreshes groups to
+# fold, so the paused one sleeps.
+crashes() { grep -c 'terminated by signal' "$PGC_LOGFILE"; }
+q "SELECT pgcolumnar.create_rollup('m5_hourly', 'm_d5', 'ts', '1 hour', '$PORIGIN', '{dev}', '{count}', '{*}');" >/dev/null
+check_num "premise: a second rollup, over the sub-tree m_d5, folds its leaf's rows" \
+	"$(q "SELECT pgcolumnar.refresh_rollup('m5_hourly');" | at_least_1)" "1"
+c0="$(crashes)"
+mload 17300 17305
+check "a paused refresh over m and a refresh over its sub-tree m_d5 beside it: the second waits, and neither deadlocks" \
+	"$(paused_refresh_beside m_hourly "SELECT pgcolumnar.refresh_rollup('m5_hourly');")" "ok|ok|waited"
+mload 17306 17310
+check "and the other way round: a paused refresh over m_d5 and a refresh over m beside it" \
+	"$(paused_refresh_beside m5_hourly "SELECT pgcolumnar.refresh_rollup('m_hourly');")" "ok|ok|waited"
+check_num "and no backend was terminated by a signal during the overlapping refreshes" "$(( $(crashes) - c0 ))" "0"
 # ---- a source of 500 partitions (#2112 point 2) ---------------------------
 # One UNION ALL arm per leaf with new row groups, not per leaf: the refresh's
 # DEBUG line counts them, deterministically, where a timing would not be.
@@ -259,5 +340,36 @@ check_num "the source's owner, not a superuser, can list its leaves" \
 	"$(lrole rpl_a "SELECT count(*) FROM pgcolumnar.rollup_source_leaves('lp')")" "1"
 check "another role cannot list them through rollup_source_leaves (42501)" \
 	"$(lrole rpl_b "SELECT count(*) FROM pgcolumnar.rollup_source_leaves('public.lp')")" "42501"
+
+# ---- who may create a partitioned rollup (review of #2339, point 1) --------
+# A refresh locks the source's partition set, which takes UPDATE, DELETE,
+# TRUNCATE or MAINTAIN, not SELECT. A rollup the creator could never refresh is
+# refused when it is created, with a hint, instead of at every refresh.
+rolerr() {	# rolerr ROLE SQL -> SQLSTATE|hint:yes/no, or ok|<last value>
+	local out
+	out=$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At \
+		-v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "SET ROLE $1" -c "$2" 2>&1)
+	if grep -q '^ERROR:' <<<"$out"; then
+		printf '%s|hint:%s\n' "$(sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1)" \
+			"$(grep -q '^HINT:' <<<"$out" && echo yes || echo no)"
+	else
+		printf 'ok|%s\n' "$(grep -v '^SET$' <<<"$out" | tail -1)"
+	fi
+}
+lrole rpl_a "INSERT INTO lp SELECT '2026-01-01'::timestamptz + g * interval '1 min', g FROM generate_series(0, 59) g;
+             CREATE TABLE ls (ts timestamptz NOT NULL, v int) USING pgcolumnar;
+             INSERT INTO ls SELECT '2026-01-01'::timestamptz + g * interval '1 min', g FROM generate_series(0, 59) g;
+             GRANT SELECT ON lp, lp_1, ls TO rpl_b;" >/dev/null
+check "premise: a role that may only SELECT a columnar table creates and refreshes a rollup over it" \
+	"$(rolerr rpl_b "SELECT pgcolumnar.create_rollup('ls_r', 'public.ls', 'ts', '1 hour', '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')" >/dev/null; rolerr rpl_b "SELECT pgcolumnar.refresh_rollup('ls_r')")" \
+	"ok|60"
+check "a role that may only SELECT a partitioned source is refused by create_rollup up front (42501, with a hint)" \
+	"$(rolerr rpl_b "SELECT pgcolumnar.create_rollup('lp_r', 'public.lp', 'ts', '1 hour', '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')")" \
+	"42501|hint:yes"
+check_num "and the refused partitioned rollup leaves nothing behind" \
+	"$(q "SELECT (SELECT count(*) FROM pgcolumnar.rollup WHERE rollup::text LIKE '%lp_r%')
+	           + (SELECT count(*) FROM pg_class WHERE relname IN ('lp_r', 'lp_r__partials'));")" "0"
+check_num "and the source's owner creates and refreshes it" \
+	"$(lrole rpl_a "SELECT pgcolumnar.create_rollup('lp_r', 'public.lp', 'ts', '1 hour', '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')" >/dev/null; lrole rpl_a "SELECT pgcolumnar.refresh_rollup('lp_r')")" "60"
 
 pgc_summary
