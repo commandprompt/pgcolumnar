@@ -441,6 +441,7 @@ behaviour, the source of that number is named.
 - [393. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index](#393-test_parquet_skip_indexpy-the-parquet-foreign-table-skips-by-text-statistics-bloom-filters-and-the-page-index)
 - [394. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#394-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
 - [395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys](#395-test_cluster_key_typespy-cluster-and-recluster-accept-text-uuid-and-numeric-keys)
+- [396. test_maintenance_runs_as_owner.py: a maintenance verb runs the owner's index code as the owner](#396-test_maintenance_runs_as_ownerpy-a-maintenance-verb-runs-the-owners-index-code-as-the-owner)
 
 ## 1. How to read a test in here
 
@@ -17154,3 +17155,29 @@ Removal proof, on PG 17 in the shell suite: reading the uuid ordinal little-endi
 | `test_all_null_key_clusters` | an all-NULL text key clusters, keeping every row |
 | `test_nondeterministic_icu_key_clusters` | a text key under a nondeterministic ICU collation clusters, keeping every row (declared unrunnable without ICU) |
 | `test_jsonb_key_still_refused` | a jsonb key is still refused (0A000) |
+
+## 396. test_maintenance_runs_as_owner.py: a maintenance verb runs the owner's index code as the owner
+
+A privilege fix, test-first (#2053). An online rewrite puts each moved row back into every index itself (`PgColumnarIndexInsertRow`), so it evaluates the owner's index expressions and partial-index predicates. They ran as the caller. The maintenance daemon calls `compact_rewrite` and `recluster` as the bootstrap superuser, so an unprivileged owner's function ran as a superuser. Core's `cluster_rel` and `index_build` switch to the owner with `SECURITY_RESTRICTED_OPERATION` on every supported major (CVE-2022-1552), and the verbs now do the same.
+
+`pgc_mallory` owns the table and is nothing else. Her function `seen()` is one index's expression and another's predicate. It raises a NOTICE naming `current_user`, whether setting `role` is refused (which is how a security-restricted operation shows from SQL), and the `search_path` it runs under. The setting is always rolled back. A superuser runs each verb in one transaction. Every notice must read `user=pgc_mallory restricted=yes`. Its `search_path` must be `pg_catalog, pg_temp` from PostgreSQL 17, where the switch calls `RestrictSearchPath()` as core's `index_build` does, and the caller's own path on 15 and 16, which have no such call. Afterwards `current_user` and `search_path` must be the caller's again. A premise per verb: the function ran at least once.
+
+On main, `compact_rewrite`, `recluster` and `recluster_hilbert` failed with `user=postgres restricted=no`. `vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` passed, because they rebuild through `index_build`; they stay as controls. `compact` and `expire` evaluate no index code (zero notices), so they are not arms.
+
+Removal proof on PG 18: each mutant fails at least one test.
+
+| mutant | fails |
+| --- | --- |
+| no switch in `compact_rewrite` | `compact_rewrite` |
+| no switch in `recluster_verb` | `recluster`, `recluster_hilbert` |
+| switch without `SECURITY_RESTRICTED_OPERATION` | the three rewrite verbs |
+| switch to the caller instead of the owner | the three rewrite verbs |
+| caller's user id not restored | the three rewrite verbs |
+| GUC nest level not restored (`search_path` stays restricted) | the three rewrite verbs |
+| no `RestrictSearchPath()` (PG 17 and 18) | the three rewrite verbs |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_a_superuser_runs_the_owners_index_code_as_the_owner` | one arm per row-rewriting verb, run by a superuser on mallory's table: the caller is a superuser and mallory's code ran (premises); every evaluation reported `user=pgc_mallory restricted=yes`, under `search_path` `pg_catalog, pg_temp` from 17 and the caller's path on 15/16; `current_user` and `search_path` are the caller's once the verb returns |
