@@ -309,6 +309,26 @@ for setting in "parallel costs at 0" "default parallel settings"; do
 		"$(par_vs_serial "$T" "$S" "DECLARE c CURSOR FOR SELECT cnt_seq('%t', '$C'); DELETE FROM %t WHERE id <= 1000; FETCH ALL FROM c;")" "same"
 done
 
+# #2272: with the custom scan off the function's query is a table-AM Parallel
+# Seq Scan. Its scan_begin flushed the outer UPDATE's buffered rows after
+# parallel mode began, and the flush's storage-row check called
+# GetLatestSnapshot: "cannot update SecondarySnapshot during a parallel
+# operation", from the second row on. #2269 removed that flush from the parallel
+# path. The answer is compared with the serial one, not with heap: both still
+# see the statement's own writes through a sequential scan (#2267).
+par_vs_serial_off() {	# as par_vs_serial, with the custom scan off
+	local a b
+	a="$(answer "$SET BEGIN; SET LOCAL pgcolumnar.enable_custom_scan = off; $2 ${3//%t/$1} ROLLBACK;")"
+	b="$(answer "$SET BEGIN; SET LOCAL pgcolumnar.enable_custom_scan = off; SET LOCAL max_parallel_workers_per_gather = 0; ${3//%t/$1} ROLLBACK;")"
+	[ "$a" = "$b" ] && echo same || echo "parallel=$a serial=$b"
+}
+check "premise: with the custom scan off, the function's sequential query is a Parallel Seq Scan in workers (#2272)" \
+	"$(PS="BEGIN; SET LOCAL pgcolumnar.enable_custom_scan = off; $PAR0 EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) SELECT count(*) FROM sv_pgcolumnar WHERE pad % 7 <> 3; ROLLBACK;"
+	   echo "$(plan_has "$PS" 'Parallel Seq Scan on sv_pgcolumnar')|$(plan_has "$PS" 'Workers Launched: [1-9]')")" "yes|yes"
+check "with the custom scan off, a STABLE function's Parallel Seq Scan inside an UPDATE runs and answers as it does serially (#2272)" \
+	"$(par_vs_serial_off sv_pgcolumnar "$PAR0" "UPDATE %t SET pad = cnt_seq('%t', 'pad') WHERE id <= 5;
+	                          SELECT string_agg(pad::text, ',' ORDER BY id) FROM %t WHERE id <= 5;")" "same"
+
 # ---- shapes that must keep working (#2247 guards) ------------------------------
 # A plan that reads the inner side once, a nested read of earlier rows, and a
 # parallel scan after this transaction's flushed writes. All match heap before the
