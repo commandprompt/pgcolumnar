@@ -47,7 +47,7 @@ CG = 500
 # sibling are given byte-identical arguments. Two hand-written call sites is how
 # a "same input" comparison stops being one.
 ARGS_OK = "'sur','c1','c2'"
-ARGS_TEXT = "'sur','txt'"
+ARGS_UNSUP = "'sur','js'"   # jsonb, not text: text became a clustering key in #2111
 ARGS_NINE = "'sur','c1','c2','c3','c4','c5','c6','c7','c8','c9'"
 # Zero columns is spelled with an explicit empty array. Bare
 # pgcolumnar.cluster('sur') does not resolve at all -- 42883, not 22023 -- so it
@@ -61,7 +61,7 @@ ARGS_ZERO = "'sur', VARIADIC ARRAY[]::name[]"
 #   22023  ERRCODE_INVALID_PARAMETER_VALUE, too many / no clustering columns
 S1_CASES = [
     ("non-owner", "h_other", ARGS_OK, "42501"),
-    ("a text clustering column", "postgres", ARGS_TEXT, "0A000"),
+    ("a jsonb clustering column", "postgres", ARGS_UNSUP, "0A000"),
     ("nine clustering columns", "postgres", ARGS_NINE, "22023"),
     ("zero clustering columns", "postgres", ARGS_ZERO, "22023"),
 ]
@@ -156,10 +156,10 @@ def surface(hc):
     try:
         conn.execute(
             "CREATE TABLE sur (c1 int, c2 int, c3 int, c4 int, c5 int,"
-            "                  c6 int, c7 int, c8 int, c9 int, txt text)"
+            "                  c6 int, c7 int, c8 int, c9 int, txt text, js jsonb)"
             " USING pgcolumnar")
         conn.execute(
-            "INSERT INTO sur SELECT g,g,g,g,g,g,g,g,g,'t'||g"
+            "INSERT INTO sur SELECT g,g,g,g,g,g,g,g,g,'t'||g,'{}'"
             " FROM generate_series(1,2000) g")
 
         for role, opts in (("h_other", "NOSUPERUSER LOGIN"),

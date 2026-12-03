@@ -247,9 +247,10 @@ def nc(pgc_cluster):
         r["single parity"] = (_set_hash(dsn, "SELECT id, x, y, payload FROM n ORDER BY id"),
                               _set_hash(dsn, "SELECT id, x, y, payload FROM h ORDER BY id"))
 
+        _run(dsn, "ALTER TABLE n ADD COLUMN j jsonb")   # text became a key in #2111
         crashes_before = _crashes(pgc_cluster)
-        r["unsupported"] = _refusal(dsn, "SELECT pgcolumnar.cluster('n', 'payload')",
-                                    'column "payload" of type text cannot be used as a clustering key')
+        r["unsupported"] = _refusal(dsn, "SELECT pgcolumnar.cluster('n', 'j')",
+                                    'column "j" of type jsonb cannot be used as a clustering key')
         r["missing"] = _refusal(dsn, "SELECT pgcolumnar.cluster('n', 'nope')",
                                 'column "nope" does not exist in table "n"')
         r["up"] = _survived(dsn, pgc_cluster, crashes_before)
