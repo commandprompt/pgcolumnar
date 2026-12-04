@@ -32,7 +32,6 @@ from pgc_vacuity import query_error
 
 DB = "pgc_parquet_codec_refusal"
 CRAFTER = pathlib.Path(__file__).resolve().parents[1] / "craft_parquet_codec_refusal.py"
-SKIP = "pyarrow not available; codec refusal suite needs it to write the files"
 
 
 def _message(exc):
@@ -122,7 +121,8 @@ def pcr(pgc_cluster, server_dir):
 
 
 def _r(request, expect):
-    if expect.require_module("pyarrow.parquet", name=SKIP) is None:
+    if expect.require_module("pyarrow.parquet",
+                             name="pyarrow not available; codec refusal suite needs it to write the files") is None:
         return None
     return request.getfixturevalue("pcr")  # after the decline: the crafter needs pyarrow
 
