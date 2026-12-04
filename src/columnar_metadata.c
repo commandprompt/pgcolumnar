@@ -3639,7 +3639,9 @@ PgColumnarFullXid(TransactionId xid)
  *		MVCC could see a retired group and its successor both; the active
  *		snapshot answers then, or the catalog snapshot when none is active. The
  *		snapshot must be registered or active (heapam asserts it): the scan's
- *		is. Returns the count; *out is allocated in cxt.
+ *		is. With ownOnly, only the groups this transaction's own row_group rows
+ *		describe, read under SnapshotSelf. Returns the count; *out is allocated
+ *		in cxt.
  */
 static int
 group_xmin_cmp(const void *a, const void *b)
@@ -3651,8 +3653,8 @@ group_xmin_cmp(const void *a, const void *b)
 }
 
 int
-PgColumnarRowGroupXmins(uint64 storageId, Snapshot snapshot, MemoryContext cxt,
-						PgColumnarGroupXmin **out)
+PgColumnarRowGroupXmins(uint64 storageId, Snapshot snapshot, bool ownOnly,
+						MemoryContext cxt, PgColumnarGroupXmin **out)
 {
 	Relation	rel = open_columnar_table("row_group", AccessShareLock);
 	TupleDesc	tupdesc = RelationGetDescr(rel);
@@ -3664,8 +3666,15 @@ PgColumnarRowGroupXmins(uint64 storageId, Snapshot snapshot, MemoryContext cxt,
 	int			cap = 16;
 	PgColumnarGroupXmin *g = MemoryContextAlloc(cxt, sizeof(PgColumnarGroupXmin) * cap);
 
+	/*
+	 * ownOnly: this transaction's own groups, under SnapshotSelf, so a group
+	 * flushed under the current command counts (OffgridwithJD's B2). Only rows
+	 * this transaction wrote can be in them, so their xmin is exactly heap's.
+	 */
+	if (ownOnly)
+		snapshot = SnapshotSelf;
 	/* NULL: systable_beginscan registers the catalog snapshot for the scan */
-	if (snapshot == NULL || !IsMVCCSnapshot(snapshot))
+	else if (snapshot == NULL || !IsMVCCSnapshot(snapshot))
 		snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : NULL;
 	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) storageId));
@@ -3675,6 +3684,9 @@ PgColumnarRowGroupXmins(uint64 storageId, Snapshot snapshot, MemoryContext cxt,
 		bool		isnull;
 		Datum		d;
 
+		if (ownOnly &&
+			!TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetRawXmin(tuple->t_data)))
+			continue;
 		if (n == cap)
 		{
 			cap *= 2;

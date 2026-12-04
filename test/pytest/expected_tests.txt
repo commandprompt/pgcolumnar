@@ -3158,4 +3158,6 @@ guard_tests 931
 # restated by jdatcmd onto e6bd1775: 8453 + 72 (this branch's tests) = 8525.
 # #2101, OffgridwithJD's A2: + 5 in test_system_columns.py (import_arrow, parallel_copy with dedup) and
 # + 2 in test_logical_subscriber.py (the apply worker's xmin) = 8532.
-cluster_tests 8532
+# #2101, OffgridwithJD's B1-B3: + 12 in test_system_columns.py (RETURNING, the trigger's first read, the
+# parallel, sample and DELETE ... RETURNING scans) = 8544.
+cluster_tests 8544

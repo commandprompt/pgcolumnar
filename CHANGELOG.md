@@ -40,8 +40,10 @@ true until the next version shipped.
   through every scan, the custom scan included. `xmin` is the ID of the
   transaction or subtransaction that wrote the row, read from its row group under
   the scan's own snapshot. After a merging rewrite it is the newest `xmin` among
-  the merged rows, and after a full rewrite the rewriter's. `xmax`, `cmin` and
-  `cmax` are 0. A scan that reads `xmin` costs about 0.05 µs a row more than one
+  the merged rows, and after a full rewrite the rewriter's. `INSERT` and `UPDATE
+  ... RETURNING xmin` give the writer's ID, as an ORM's concurrency token needs,
+  and an AFTER ROW trigger finds the row its own statement wrote. `xmax`, `cmin`
+  and `cmax` are 0. A scan that reads `xmin` costs about 0.05 µs a row more than one
   that reads a user column. docs/limitations.md.
   `test/system_columns.sh` and `test_system_columns.py`.
 

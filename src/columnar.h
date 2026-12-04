@@ -687,7 +687,7 @@ typedef struct PgColumnarGroupXmin
 } PgColumnarGroupXmin;
 extern const TupleTableSlotOps *PgColumnarSlotCallbacks(void);
 extern void PgColumnarSlotNoteScan(TupleTableSlot *slot, Relation rel, Snapshot snapshot);
-extern int	PgColumnarRowGroupXmins(uint64 storageId, Snapshot snapshot,
+extern int	PgColumnarRowGroupXmins(uint64 storageId, Snapshot snapshot, bool ownOnly,
 									MemoryContext cxt, PgColumnarGroupXmin **out);
 extern bool PgColumnarRowGroupMoveInfo(uint64 storageId, uint64 rowNumber, TransactionId *xmin,
 									   bool *hasSource, FullTransactionId *sourceXmin);

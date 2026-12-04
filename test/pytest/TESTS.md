@@ -17512,17 +17512,20 @@ After the #2340 review, a claimed length is also compared with what its field ca
 
 ## 400. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table
 
-The twin of `test/system_columns.sh`, with the same 77 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
+The twin of `test/system_columns.sh`, with the same 89 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. `INSERT` and `UPDATE ... RETURNING xmin` give the writer's id, at the top and in a savepoint, as an ORM's concurrency token needs. An AFTER ROW trigger's first read finds the row its own statement wrote. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
 
 Removal proof, measured on PG 18 in both harnesses with the same red sets. Each mutant was a clean build:
 
-- Main's source (M0): 43 red. No premise is among them.
-- Group xmins read under the catalog snapshot, not the scan's: 1 red, the REPEATABLE READ arm.
+- Main's source (M0): 49 red. No premise is among them.
+- Group xmins read under the catalog snapshot, not the scan's: 3 red. They are the REPEATABLE READ arm and the two trigger arms, whose fallback then loses `SnapshotSelf`.
 - `HeapTupleHeaderGetXmin` instead of the raw xmin: 1 red, the frozen row group.
 - `source_xmin` ignored: 5 red, the three merging verbs, `compact_rewrite` and the recluster arm.
-- The custom scan's slot left virtual on PG 16+: 26 red.
-- The same on PG 15, measured on PG 15: 30 red.
-- `xmax`, `cmin` and `cmax` left to the virtual slot: 6 red.
+- The custom scan's slot left virtual on PG 16+: 32 red.
+- The same on PG 15, measured on PG 15: 36 red.
+- `xmax`, `cmin` and `cmax` left to the virtual slot: 8 red.
+- No writer's id on the slot after `tuple_insert`, or after `tuple_update`: 1 red each, the RETURNING arm.
+- No fallback to this transaction's own groups: 2 red, the trigger arms.
+- No scan recorded on the slot in a parallel seq scan, a sample scan or `fetch_row_version`: 1 red each. The arms are Parallel Seq Scan, TABLESAMPLE and DELETE ... RETURNING.
 
 The heap controls, the two tripwires and the crash count are never red, because no change to columnar can redden them.
 
@@ -17568,4 +17571,16 @@ The heap controls, the two tripwires and the crash count are never red, because 
 | `test_columnar_vacuum_guard_changes_nothing` | on columnar, after pgcolumnar.vacuum, an UPDATE guarded by the xmin read before it changes nothing |
 | `test_rewrite_verb_rewrote` | premise: {vname} rewrote the row groups of its table |
 | `test_rewrite_verb_xmin` | on columnar, after {vname}, every row reports {what} |
+| `test_returning_xmin_on_heap_premise` | premise: on heap, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards |
+| `test_returning_xmin_on_columnar` | on columnar, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards, as on heap |
+| `test_trigger_scan_plans_premise` | premise: the trigger's read of tg_c is a Custom Scan by default and a Seq Scan with the custom scan off |
+| `test_trigger_first_read_on_heap_premise` | premise: on heap, an AFTER ROW trigger's first read of xmin gives the inserting transaction's id, the row's xmin afterwards |
+| `test_trigger_first_read_on_columnar_custom_scan` | on columnar, through the custom scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap |
+| `test_trigger_first_read_on_columnar_seq_scan` | on columnar, through a Seq Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap |
+| `test_parallel_seq_scan_premise` | premise: the parallel read of pp_c is a Parallel Seq Scan |
+| `test_parallel_seq_scan_digest` | on columnar, a Parallel Seq Scan gives heap's id:xmin digest |
+| `test_tablesample_premise` | premise: TABLESAMPLE SYSTEM (100) on pp_c is a Sample Scan |
+| `test_tablesample_digest` | on columnar, TABLESAMPLE SYSTEM (100) gives heap's id:xmin digest |
+| `test_delete_returning_on_heap_premise` | premise: on heap, DELETE ... RETURNING xmax gives the deleting transaction's id |
+| `test_delete_returning_on_columnar` | on columnar, DELETE ... RETURNING xmin gives heap's value, and xmax 0 where heap gives the deleter's id |
 | `test_no_backend_crashed_reading_system_columns` | no backend was terminated by a signal while reading system columns |

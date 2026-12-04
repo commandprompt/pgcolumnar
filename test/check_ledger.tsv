@@ -11889,8 +11889,12 @@ storage_row_repair	storage_row_repair	the notes' query finds both rows alpha4 le
 system_columns	system_columns	no backend was terminated by a signal while reading system columns	15;16;17;18;19	never	-
 system_columns	system_columns	on c, an UPDATE guarded by the xmin of a row nobody changed since changes it	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on c, an UPDATE guarded by the xmin read before another transaction updated the row changes nothing	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
+system_columns	system_columns	on columnar, DELETE ... RETURNING xmin gives heap's value, and xmax 0 where heap gives the deleter's id	15;16;17;18;19	2026-12-04	M0;MH;MX0
+system_columns	system_columns	on columnar, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards, as on heap	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15;MW;MWU;MX0
+system_columns	system_columns	on columnar, TABLESAMPLE SYSTEM (100) gives heap's id:xmin digest	15;16;17;18;19	2026-12-04	M0;MG
+system_columns	system_columns	on columnar, a Parallel Seq Scan gives heap's id:xmin digest	15;16;17;18;19	2026-12-04	M0;ME
 system_columns	system_columns	on columnar, a REPEATABLE READ reader reads the same xmin before and after another session's compact_rewrite commits	15;16;17;18;19	2026-12-04	M0;MCAT;MSLOT15
-system_columns	system_columns	on columnar, a repeat parallel_copy with dedup of the same file changes no row's xmin	15;16;17;18;19	2026-12-04	M0
+system_columns	system_columns	on columnar, a repeat parallel_copy with dedup of the same file changes no row's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, a row read in the transaction that wrote it carries that transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, after CLUSTER, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, after VACUUM FULL, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
@@ -11920,19 +11924,22 @@ system_columns	system_columns	on columnar, lm_off, xmax, cmin and cmax are 0 on 
 system_columns	system_columns	on columnar, lm_on, a filter on xmin finds exactly the 1000 rows of the second transaction	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, lm_on, every row's xmin is the xmin heap gives the same id	15;16;17;18;19	2026-12-04	M0;MSLOT15
 system_columns	system_columns	on columnar, lm_on, xmax, cmin and cmax are 0 on every row	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15;MX0
-system_columns	system_columns	on columnar, rows loaded by import_arrow carry the xmin of the transaction that called it, as heap's INSERT rows do	15;16;17;18;19	2026-12-04	M0
+system_columns	system_columns	on columnar, rows loaded by import_arrow carry the xmin of the transaction that called it, as heap's INSERT rows do	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, rows loaded by import_parquet carry the xmin of the transaction that called it, as heap's INSERT rows do	15;16;17;18;19	2026-12-04	M0
 system_columns	system_columns	on columnar, rows loaded by parallel_copy carry the xmins of the worker transactions that committed them, never the aborted caller's	15;16;17;18;19	2026-12-04	M0
-system_columns	system_columns	on columnar, rows loaded by parallel_copy with dedup carry the xmins of committed worker transactions, never the aborted caller's	15;16;17;18;19	2026-12-04	M0
+system_columns	system_columns	on columnar, rows loaded by parallel_copy with dedup carry the xmins of committed worker transactions, never the aborted caller's	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, rows written in released savepoints carry each subtransaction's xmin, as heap's do	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, seq, a filter on xmin finds exactly the 1000 rows of the second transaction	15;16;17;18;19	2026-12-04	M0
 system_columns	system_columns	on columnar, seq, every row's xmin is the xmin heap gives the same id	15;16;17;18;19	2026-12-04	M0
 system_columns	system_columns	on columnar, seq, xmax, cmin and cmax are 0 on every row	15;16;17;18;19	2026-12-04	M0;MX0
 system_columns	system_columns	on columnar, set_options, RENAME COLUMN and a VACUUM FULL of pgcolumnar.row_group leave every row's xmin as it was	15;16;17;18;19	2026-12-04	M0;MRAW;MSLOT15
+system_columns	system_columns	on columnar, through a Seq Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap	15;16;17;18;19	2026-12-04	M0;MCAT;MOWN;MSLOT;MSLOT15
+system_columns	system_columns	on columnar, through the custom scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap	15;16;17;18;19	2026-12-04	M0;MCAT;MOWN;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, with a cursor open in the transaction, compact_rewrite is refused (55006) and the row's xmin read again is unchanged	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on h, an UPDATE guarded by the xmin of a row nobody changed since changes it	15;16;17;18;19	never	-
 system_columns	system_columns	on h, an UPDATE guarded by the xmin read before another transaction updated the row changes nothing	15;16;17;18;19	never	-
 system_columns	system_columns	premise: CLUSTER rewrote the row groups of its table	15;16;17;18;19	never	-
+system_columns	system_columns	premise: TABLESAMPLE SYSTEM (100) on pp_c is a Sample Scan	15;16;17;18;19	never	-
 system_columns	system_columns	premise: VACUUM FULL rewrote the row groups of its table	15;16;17;18;19	never	-
 system_columns	system_columns	premise: another session's compact_rewrite rewrote groups of c while the reader's transaction was open	15;16;17;18;19	never	-
 system_columns	system_columns	premise: cluster rewrote the row groups of its table	15;16;17;18;19	never	-
@@ -11944,8 +11951,11 @@ system_columns	system_columns	premise: import_arrow loaded 100 rows into columna
 system_columns	system_columns	premise: import_parquet loaded 100 rows into columnar	15;16;17;18;19	never	-
 system_columns	system_columns	premise: merge_small_groups rewrote the row groups of its table	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap and on columnar, the row of a rolled-back savepoint is gone	15;16;17;18;19	never	-
+system_columns	system_columns	premise: on heap, DELETE ... RETURNING xmax gives the deleting transaction's id	15;16;17;18;19	never	-
+system_columns	system_columns	premise: on heap, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, VACUUM FULL keeps a row's xmin	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, a filter on xmin finds exactly the 1000 rows of the second transaction	15;16;17;18;19	never	-
+system_columns	system_columns	premise: on heap, an AFTER ROW trigger's first read of xmin gives the inserting transaction's id, the row's xmin afterwards	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, an UPDATE that changes no value still gives the row a new xmin	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, the four rows written at the top, in s, in t after ROLLBACK TO, and in u carry four xmins	15;16;17;18;19	never	-
 system_columns	system_columns	premise: parallel_copy with dedup loaded 2000 rows through more than one worker transaction, and the caller aborted	15;16;17;18;19	never	-
@@ -11959,7 +11969,9 @@ system_columns	system_columns	premise: the custom read of c is: Custom Scan (PgC
 system_columns	system_columns	premise: the index read of c is: Index Scan	15;16;17;18;19	never	-
 system_columns	system_columns	premise: the lm_off read of c is: Custom Scan (PgColumnarScan)	15;16;17;18;19	never	-
 system_columns	system_columns	premise: the lm_on read of c is: Custom Scan (PgColumnarScan)	15;16;17;18;19	never	-
+system_columns	system_columns	premise: the parallel read of pp_c is a Parallel Seq Scan	15;16;17;18;19	never	-
 system_columns	system_columns	premise: the seq read of c is: Seq Scan	15;16;17;18;19	never	-
+system_columns	system_columns	premise: the trigger's read of tg_c is a Custom Scan by default and a Seq Scan with the custom scan off	15;16;17;18;19	never	-
 system_columns	system_columns	premise: vacuum_sorted rewrote the row groups of its table	15;16;17;18;19	never	-
 system_columns	system_columns	tripwire (#2094): INSERT ... ON CONFLICT DO UPDATE on an existing key is refused (0A000); when it is not, xmax must stop being 0 for the updated row, see RETURNING (xmax = 0) AS inserted	15;16;17;18;19	never	-
 system_columns	system_columns	tripwire (#2095): SELECT ... FOR UPDATE is refused (0A000); when it is not, a locked row's xmax must be the locker's xid	15;16;17;18;19	never	-

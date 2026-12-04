@@ -1101,7 +1101,9 @@ group, and no transaction adds rows to another transaction's row group. So:
 - `xmin` is the ID of the transaction that wrote the row. A row written in a
   savepoint reports the subtransaction's ID, as on heap.
 - `xmax`, `cmin` and `cmax` are always 0. Columnar never locks a row version or
-  replaces one in place, and it keeps no command ID for a row.
+  replaces one in place, and it keeps no command ID for a row. So `DELETE ...
+  RETURNING xmax` gives 0, where heap gives the ID of the deleting transaction.
+  `INSERT` and `UPDATE ... RETURNING xmin` give the writer's ID, as on heap.
 
 `xmin` differs from heap's in three cases:
 

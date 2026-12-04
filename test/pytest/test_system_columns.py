@@ -641,6 +641,202 @@ def test_rewrite_verb_xmin(sc, expect, vname, sql, want, what):
                 f"on columnar, after {vname}, every row reports {what}")
 
 
+# ---- B1 (OffgridwithJD, review of #2354): RETURNING xmin from INSERT and UPDATE
+def _session(dsn, stmts):
+    """-> each statement's first value as text, in one transaction; after an error,
+    the error text, then "" for each statement the aborted transaction refused."""
+    out = []
+    with psycopg.connect(dsn) as c:
+        for s in stmts:
+            try:
+                cur = c.execute(s)
+                row = cur.fetchone() if cur.description else None
+                out.append("" if row is None or row[0] is None else str(row[0]))
+            except psycopg.Error as e:
+                out.append(query_error(e.diag.message_primary or ""))
+                break
+        c.rollback() if c.info.transaction_status == psycopg.pq.TransactionStatus.INERROR else c.commit()
+    return out + [""] * (len(stmts) - len(out))
+
+
+@functools.lru_cache(maxsize=None)
+def _ret_case(dsn, t, i):
+    """The shell's ret_case: the four properties of RETURNING xmin."""
+    tx, r1, r2, _, r3, r4, _ = _session(dsn, [
+        "SELECT txid_current()",
+        f"INSERT INTO {t} VALUES ({i}, 1) RETURNING xmin || '|' || xmax",
+        f"UPDATE {t} SET v = 2 WHERE id = {i} RETURNING xmin",
+        "SAVEPOINT s",
+        f"INSERT INTO {t} VALUES ({i + 1}, 1) RETURNING xmin || '|' || xmax",
+        f"UPDATE {t} SET v = 3 WHERE id = {i + 1} RETURNING xmin",
+        "RELEASE s"])
+    a1 = _one(dsn, f"SELECT xmin FROM {t} WHERE id = {i}")
+    a2 = _one(dsn, f"SELECT xmin FROM {t} WHERE id = {i + 1}")
+    ins = r3.split("|")[0]
+    return "|".join([
+        "insert:" + ("ok" if tx and r1 == f"{tx}|0" else f"[{r1}] for txid [{tx}]"),
+        "update:" + ("ok" if tx and r2 == tx and r2 == a1 else f"[{r2}] for txid [{tx}], row [{a1}]"),
+        "sp-insert:" + ("ok" if r3 and ins != tx and r3.partition("|")[2] == "0" else f"[{r3}] for txid [{tx}]"),
+        "sp-update:" + ("ok" if r4 and r4 == ins and r4 == a2 else f"[{r4}], insert [{ins}], row [{a2}]")])
+
+
+RET_OK = "insert:ok|update:ok|sp-insert:ok|sp-update:ok"
+
+
+def test_returning_xmin_on_heap_premise(sc, expect):
+    expect.text(_ret_case(sc["dsn"], "h", 9101), RET_OK,
+                "premise: on heap, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards")
+
+
+def test_returning_xmin_on_columnar(sc, expect):
+    expect.text(_ret_case(sc["dsn"], "c", 9101), RET_OK,
+                "on columnar, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards, as on heap")
+
+
+# ---- B2: an AFTER ROW trigger's first read of xmin for the row its statement wrote
+NOCS = "SET LOCAL pgcolumnar.enable_custom_scan = off"
+
+
+@functools.lru_cache(maxsize=None)
+def _trig_setup(dsn):
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("CREATE TABLE tg_log (t text, id int, x text)")
+        c.execute("CREATE TABLE tg_h (id int, v int) USING heap")
+        c.execute("CREATE TABLE tg_c (id int, v int) USING pgcolumnar")
+        c.execute("""CREATE FUNCTION tg_f() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE x text;
+BEGIN
+  EXECUTE format('SELECT string_agg(xmin::text, '','') FROM %I WHERE id = $1', TG_TABLE_NAME) INTO x USING NEW.id;
+  INSERT INTO tg_log VALUES (TG_TABLE_NAME, NEW.id, x);
+  RETURN NEW;
+END $$""")
+        c.execute("CREATE TRIGGER tg_a AFTER INSERT ON tg_h FOR EACH ROW EXECUTE FUNCTION tg_f()")
+        c.execute("CREATE TRIGGER tg_a AFTER INSERT ON tg_c FOR EACH ROW EXECUTE FUNCTION tg_f()")
+    return True
+
+
+@functools.lru_cache(maxsize=None)
+def _trig_case(dsn, t, i, setting):
+    _trig_setup(dsn)
+    stmts = ([setting] if setting else []) + ["SELECT txid_current()", f"INSERT INTO {t} VALUES ({i}, 1)"]
+    out = _session(dsn, stmts)
+    tx = out[-2]
+    lg = _one(dsn, f"SELECT x FROM tg_log WHERE t = '{t}' AND id = {i}")
+    row = _one(dsn, f"SELECT xmin FROM {t} WHERE id = {i}")
+    if tx and lg == tx and row == tx:
+        return "logged=txid=row"
+    return f"logged [{lg}], txid [{tx}], row [{row}]: {out[-1]}"
+
+
+def test_trigger_scan_plans_premise(sc, expect):
+    _trig_setup(sc["dsn"])
+    with psycopg.connect(sc["dsn"], autocommit=True) as c:
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) SELECT xmin FROM tg_c WHERE id = 1"))
+        custom = str(plan.count("Custom Scan"))
+        c.execute("SET pgcolumnar.enable_custom_scan = off")
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) SELECT xmin FROM tg_c WHERE id = 1"))
+        seq = str(plan.count("Seq Scan on tg_c"))
+    expect.text(f"{custom}|{seq}", "1|1",
+                "premise: the trigger's read of tg_c is a Custom Scan by default and a Seq Scan with the custom scan off")
+
+
+def test_trigger_first_read_on_heap_premise(sc, expect):
+    got = f"{_trig_case(sc['dsn'], 'tg_h', 1, '')}|{_trig_case(sc['dsn'], 'tg_h', 2, NOCS)}"
+    expect.text(got, "logged=txid=row|logged=txid=row",
+                "premise: on heap, an AFTER ROW trigger's first read of xmin gives the inserting transaction's id, the row's xmin afterwards")
+
+
+def test_trigger_first_read_on_columnar_custom_scan(sc, expect):
+    expect.text(_trig_case(sc["dsn"], "tg_c", 1, ""), "logged=txid=row",
+                "on columnar, through the custom scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap")
+
+
+def test_trigger_first_read_on_columnar_seq_scan(sc, expect):
+    expect.text(_trig_case(sc["dsn"], "tg_c", 2, NOCS), "logged=txid=row",
+                "on columnar, through a Seq Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap")
+
+
+# ---- B3: the scans no other arm reads xmin through
+PAR = ["SET pgcolumnar.enable_custom_scan = off", "SET max_parallel_workers_per_gather = 2",
+       "SET parallel_setup_cost = 0", "SET parallel_tuple_cost = 0", "SET min_parallel_table_scan_size = 0"]
+DIG = "SELECT md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) FROM"
+
+
+@functools.lru_cache(maxsize=None)
+def _pp(dsn):
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("CREATE TABLE pp_h (id int, v int) USING heap")
+        c.execute("CREATE TABLE pp_c (id int, v int) USING pgcolumnar")
+    for i in range(3):
+        with psycopg.connect(dsn) as c:
+            for t in ("pp_h", "pp_c"):
+                c.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series({i * 20000 + 1}, {i * 20000 + 20000}) g")
+            c.commit()
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("ANALYZE pp_h")
+        c.execute("ANALYZE pp_c")
+    return True
+
+
+def _par(dsn, sql):
+    """sql's rows as text under PAR; a failed query is one query_error() row."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            for s in PAR:
+                c.execute(s)
+            return [str(r[0]) for r in c.execute(sql)]
+    except psycopg.Error as e:
+        return [query_error(e.diag.message_primary or "")]
+
+
+def test_parallel_seq_scan_premise(sc, expect):
+    _pp(sc["dsn"])
+    plan = "\n".join(_par(sc["dsn"], f"EXPLAIN (COSTS OFF) {DIG} pp_c"))
+    expect.text(str(plan.count("Parallel Seq Scan on pp_c")), "1",
+                "premise: the parallel read of pp_c is a Parallel Seq Scan")
+
+
+def test_parallel_seq_scan_digest(sc, expect):
+    _pp(sc["dsn"])
+    expect.text(_par(sc["dsn"], f"{DIG} pp_c")[-1], _one(sc["dsn"], f"{DIG} pp_h"),
+                "on columnar, a Parallel Seq Scan gives heap's id:xmin digest")
+
+
+def test_tablesample_premise(sc, expect):
+    _pp(sc["dsn"])
+    with psycopg.connect(sc["dsn"], autocommit=True) as c:
+        plan = "\n".join(r[0] for r in c.execute(f"EXPLAIN (COSTS OFF) {DIG} pp_c TABLESAMPLE SYSTEM (100)"))
+    expect.text(str(plan.count("Sample Scan on pp_c")), "1",
+                "premise: TABLESAMPLE SYSTEM (100) on pp_c is a Sample Scan")
+
+
+def test_tablesample_digest(sc, expect):
+    _pp(sc["dsn"])
+    expect.text(_one(sc["dsn"], f"{DIG} pp_c TABLESAMPLE SYSTEM (100)"), _one(sc["dsn"], f"{DIG} pp_h"),
+                "on columnar, TABLESAMPLE SYSTEM (100) gives heap's id:xmin digest")
+
+
+@functools.lru_cache(maxsize=None)
+def _delete(dsn):
+    _pp(dsn)
+    tx, dh, dc = _session(dsn, ["SELECT txid_current()",
+                                "DELETE FROM pp_h WHERE id = 7 RETURNING xmin || '|' || xmax",
+                                "DELETE FROM pp_c WHERE id = 7 RETURNING xmin || '|' || xmax"])
+    return tx, dh, dc
+
+
+def test_delete_returning_on_heap_premise(sc, expect):
+    tx, dh, _ = _delete(sc["dsn"])
+    expect.text(dh.partition("|")[2], tx,
+                "premise: on heap, DELETE ... RETURNING xmax gives the deleting transaction's id")
+
+
+def test_delete_returning_on_columnar(sc, expect):
+    _, dh, dc = _delete(sc["dsn"])
+    expect.text(dc, dh.split("|")[0] + "|0",
+                "on columnar, DELETE ... RETURNING xmin gives heap's value, and xmax 0 where heap gives the deleter's id")
+
+
 def test_no_backend_crashed_reading_system_columns(sc, expect):
     log = (sc["cluster"].datadir / "server.log").read_text(errors="replace")
     expect.num(log.count("terminated by signal"), 0,

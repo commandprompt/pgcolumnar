@@ -799,6 +799,21 @@ PgColumnarSlotNoteScan(TupleTableSlot *slot, Relation rel, Snapshot snapshot)
 }
 
 /*
+ * The row a write just stored in slot is this (sub)transaction's own (#2101,
+ * OffgridwithJD's B1): INSERT and UPDATE ... RETURNING xmin read it straight
+ * from this slot, before any scan. Heap answers GetCurrentTransactionId()
+ * there, and the buffered row is flushed into a group stamped with that same
+ * id, which system_columns checks against the row's later xmin. COPY's
+ * multi_insert has no RETURNING, so no read reaches its slots.
+ */
+static void
+pgcolumnar_slot_note_write(TupleTableSlot *slot)
+{
+	if (slot->tts_ops == &PgColumnarSlotOps)
+		((PgColumnarSlot *) slot)->xmin = GetCurrentTransactionId();
+}
+
+/*
  * The xmin of the row in a slot a scan filled (#2101), into *xmin; false when
  * it cannot be known, and then the caller fails as a virtual slot does rather
  * than guess. The row's group is found among the groups the scan's snapshot
@@ -807,6 +822,27 @@ PgColumnarSlotNoteScan(TupleTableSlot *slot, Relation rel, Snapshot snapshot)
  * returns is in a flushed group; one that is not is refused, never given the
  * current transaction id untested.
  */
+/* the index of the group of g[0..n) (sorted by firstRow) holding rowNumber, or -1 */
+static int
+group_xmin_find(const PgColumnarGroupXmin *g, int n, uint64 rowNumber)
+{
+	int			lo = 0;
+	int			hi = n - 1;
+
+	while (lo <= hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		if (rowNumber < g[mid].firstRow)
+			hi = mid - 1;
+		else if (rowNumber - g[mid].firstRow >= g[mid].rowCount)
+			lo = mid + 1;
+		else
+			return mid;
+	}
+	return -1;
+}
+
 static bool
 pgcolumnar_slot_row_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
 {
@@ -816,7 +852,6 @@ pgcolumnar_slot_row_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
 	uint64		storageId;
 	uint64		rowNumber;
 	int			lo;
-	int			hi;
 
 	if (rel == NULL || !ItemPointerIsValid(&slot->tts_tid))
 		return false;
@@ -829,6 +864,14 @@ pgcolumnar_slot_row_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
 	 */
 	storageId = (rel == cslot->gxRel && cslot->gx != NULL)
 		? cslot->gxStorageId : PgColumnarStorageId(rel);
+	/*
+	 * The key holds the snapshot, its curcid and its xmin too. No SQL reaches a
+	 * slot with a second snapshot today, because an executor's es_snapshot is
+	 * fixed (OffgridwithJD, review of #2354: mutant MC survives), but a stale
+	 * array would answer wrongly and silently, so the key costs three compares
+	 * per row to rule that out. For a snapshot that is not MVCC the key holds
+	 * that snapshot, while the loader reads under the active snapshot.
+	 */
 	if (cslot->gx == NULL || cslot->gxRel != rel || cslot->gxStorageId != storageId ||
 		cslot->gxSnapshot != snap ||
 		(snap != NULL && (cslot->gxCurcid != snap->curcid ||
@@ -837,8 +880,8 @@ pgcolumnar_slot_row_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
 		if (cslot->gx != NULL)
 			pfree(cslot->gx);
 		cslot->gx = NULL;
-		cslot->gxCount = PgColumnarRowGroupXmins(storageId, snap, slot->tts_mcxt,
-												 &cslot->gx);
+		cslot->gxCount = PgColumnarRowGroupXmins(storageId, snap, false,
+												 slot->tts_mcxt, &cslot->gx);
 		cslot->gxRel = rel;
 		cslot->gxStorageId = storageId;
 		cslot->gxSnapshot = snap;
@@ -854,25 +897,33 @@ pgcolumnar_slot_row_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
 		*xmin = cslot->gx[lo].xmin;
 		return true;
 	}
-	lo = 0;
-	hi = cslot->gxCount - 1;
-	while (lo <= hi)
+	lo = group_xmin_find(cslot->gx, cslot->gxCount, rowNumber);
+	if (lo >= 0)
 	{
-		int			mid = lo + (hi - lo) / 2;
-		PgColumnarGroupXmin *g = &cslot->gx[mid];
-
-		if (rowNumber < g->firstRow)
-			hi = mid - 1;
-		else if (rowNumber - g->firstRow >= g->rowCount)
-			lo = mid + 1;
-		else
-		{
-			cslot->gxLast = mid;
-			*xmin = g->xmin;
-			return true;
-		}
+		cslot->gxLast = lo;
+		*xmin = cslot->gx[lo].xmin;
+		return true;
 	}
-	return false;
+
+	/*
+	 * Not among the groups the scan's snapshot sees: a group this transaction
+	 * flushed under the current command, after the snapshot was taken, as when
+	 * an AFTER ROW trigger's first read flushes its own statement's row
+	 * (OffgridwithJD's B2). Look once more among this transaction's own groups
+	 * only. Rare, so not cached.
+	 */
+	{
+		PgColumnarGroupXmin *own;
+		int			n = PgColumnarRowGroupXmins(storageId, snap, true,
+												CurrentMemoryContext, &own);
+		int			k = group_xmin_find(own, n, rowNumber);
+		bool		found = k >= 0;
+
+		if (found)
+			*xmin = own[k].xmin;
+		pfree(own);
+		return found;
+	}
 }
 
 /*
@@ -1632,6 +1683,7 @@ pgcolumnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	 */
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
+	pgcolumnar_slot_note_write(slot);
 }
 
 static void
@@ -3222,6 +3274,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
+	pgcolumnar_slot_note_write(slot);
 
 	*lockmode = LockTupleExclusive;
 	*update_indexes = COLUMNAR_TU_ALL;

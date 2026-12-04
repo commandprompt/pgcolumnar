@@ -373,6 +373,126 @@ for vc in "pgcolumnar.vacuum|SELECT pgcolumnar.vacuum('@')|rewriter|the rewritin
 	check "on columnar, after $vname, every row reports $vwhat" "${got#*|}" "$vwant"
 done
 
+# --- B1 (OffgridwithJD, review of #2354): RETURNING xmin from INSERT and UPDATE,
+# the path an ORM takes to read back an xmin concurrency token (Npgsql's EF Core
+# provider). One session per table, so a columnar error cannot abort heap's
+# statements. The oracle is the property heap shows in the premise: at the top the
+# value is txid_current(), in a savepoint it is another id, and each is the xmin the
+# row has afterwards. Output is captured whole, then split (no `| head`).
+sess() {	# sess <<SQL -> psql -qAt output of one session, stderr included
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt 2>&1
+}
+ret_case() {	# ret_case TABLE ID -> "top:<..>|sp:<..>|upd:<..>|spupd:<..>" as properties
+	local t=$1 id=$2 out tx r1 r2 r3 r4 a1 a2
+	out="$(sess <<SQL
+BEGIN;
+SELECT txid_current();
+INSERT INTO $t VALUES ($id, 1) RETURNING xmin || '|' || xmax;
+UPDATE $t SET v = 2 WHERE id = $id RETURNING xmin;
+SAVEPOINT s;
+INSERT INTO $t VALUES ($id + 1, 1) RETURNING xmin || '|' || xmax;
+UPDATE $t SET v = 3 WHERE id = $id + 1 RETURNING xmin;
+RELEASE s;
+COMMIT;
+SQL
+)"
+	tx="$(sed -n 1p <<<"$out")"; r1="$(sed -n 2p <<<"$out")"; r2="$(sed -n 3p <<<"$out")"
+	r3="$(sed -n 4p <<<"$out")"; r4="$(sed -n 5p <<<"$out")"
+	a1="$(q "SELECT xmin FROM $t WHERE id = $id;")"; a2="$(q "SELECT xmin FROM $t WHERE id = $id + 1;")"
+	printf 'insert:%s|update:%s|sp-insert:%s|sp-update:%s\n' \
+		"$([ -n "$tx" ] && [ "$r1" = "$tx|0" ] && echo ok || echo "[$r1] for txid [$tx]")" \
+		"$([ -n "$tx" ] && [ "$r2" = "$tx" ] && [ "$r2" = "$a1" ] && echo ok || echo "[$r2] for txid [$tx], row [$a1]")" \
+		"$([ -n "$r3" ] && [ "${r3%%|*}" != "$tx" ] && [ "${r3#*|}" = "0" ] && echo ok || echo "[$r3] for txid [$tx]")" \
+		"$([ -n "$r4" ] && [ "$r4" = "${r3%%|*}" ] && [ "$r4" = "$a2" ] && echo ok || echo "[$r4], insert [${r3%%|*}], row [$a2]")"
+}
+RET_OK="insert:ok|update:ok|sp-insert:ok|sp-update:ok"
+check "premise: on heap, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards" \
+	"$(ret_case h 9101)" "$RET_OK"
+check "on columnar, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards, as on heap" \
+	"$(ret_case c 9101)" "$RET_OK"
+
+# --- B2: an AFTER ROW trigger whose first read of the table is the xmin of the row
+# its statement just wrote. The read flushes the statement's buffer under the
+# current command, which the reading query's snapshot does not see, so the group
+# must be found among this transaction's own. One transaction per insert; the
+# oracle, as for B1, is the inserting transaction's id and the row's later xmin.
+psql_run "CREATE TABLE tg_log (t text, id int, x text);
+CREATE TABLE tg_h (id int, v int) USING heap;
+CREATE TABLE tg_c (id int, v int) USING pgcolumnar;
+CREATE FUNCTION tg_f() RETURNS trigger LANGUAGE plpgsql AS \$\$
+DECLARE x text;
+BEGIN
+  EXECUTE format('SELECT string_agg(xmin::text, '','') FROM %I WHERE id = \$1', TG_TABLE_NAME) INTO x USING NEW.id;
+  INSERT INTO tg_log VALUES (TG_TABLE_NAME, NEW.id, x);
+  RETURN NEW;
+END \$\$;
+CREATE TRIGGER tg_a AFTER INSERT ON tg_h FOR EACH ROW EXECUTE FUNCTION tg_f();
+CREATE TRIGGER tg_a AFTER INSERT ON tg_c FOR EACH ROW EXECUTE FUNCTION tg_f();" >/dev/null
+trig_case() {	# trig_case TABLE ID SETTING -> "logged=txid=row" or what differed
+	local t=$1 id=$2 set=$3 out tx lg row
+	out="$(sess <<SQL
+BEGIN;
+$set
+SELECT txid_current();
+INSERT INTO $t VALUES ($id, 1);
+COMMIT;
+SQL
+)"
+	tx="$(sed -n 1p <<<"$out")"
+	lg="$(q "SELECT x FROM tg_log WHERE t = '$t' AND id = $id;")"; row="$(q "SELECT xmin FROM $t WHERE id = $id;")"
+	if [ -n "$tx" ] && [ "$lg" = "$tx" ] && [ "$row" = "$tx" ]; then echo "logged=txid=row"
+	else echo "logged [$lg], txid [$tx], row [$row]: $(grep -m1 ERROR <<<"$out")"; fi
+}
+NOCS="SET LOCAL pgcolumnar.enable_custom_scan = off;"
+check "premise: the trigger's read of tg_c is a Custom Scan by default and a Seq Scan with the custom scan off" \
+	"$(q "EXPLAIN (COSTS OFF) SELECT xmin FROM tg_c WHERE id = 1;" | grep -c 'Custom Scan')|$(sess <<'SQL' | grep -c 'Seq Scan on tg_c'
+SET pgcolumnar.enable_custom_scan = off;
+EXPLAIN (COSTS OFF) SELECT xmin FROM tg_c WHERE id = 1;
+SQL
+)" "1|1"
+check "premise: on heap, an AFTER ROW trigger's first read of xmin gives the inserting transaction's id, the row's xmin afterwards" \
+	"$(trig_case tg_h 1 '')|$(trig_case tg_h 2 "$NOCS")" "logged=txid=row|logged=txid=row"
+check "on columnar, through the custom scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap" \
+	"$(trig_case tg_c 1 '')" "logged=txid=row"
+check "on columnar, through a Seq Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap" \
+	"$(trig_case tg_c 2 "$NOCS")" "logged=txid=row"
+
+# --- B3: the scans no other arm reads xmin through. pp_h and pp_c get the same rows
+# from the same three transactions, so heap's id:xmin digest is the oracle.
+psql_run "CREATE TABLE pp_h (id int, v int) USING heap; CREATE TABLE pp_c (id int, v int) USING pgcolumnar;" >/dev/null
+for i in 0 1 2; do psql_run "BEGIN; INSERT INTO pp_h SELECT g, g FROM generate_series($i * 20000 + 1, $i * 20000 + 20000) g; INSERT INTO pp_c SELECT g, g FROM generate_series($i * 20000 + 1, $i * 20000 + 20000) g; COMMIT;" >/dev/null; done
+psql_run "ANALYZE pp_h; ANALYZE pp_c;" >/dev/null
+PAR="SET pgcolumnar.enable_custom_scan = off; SET max_parallel_workers_per_gather = 2; SET parallel_setup_cost = 0; SET parallel_tuple_cost = 0; SET min_parallel_table_scan_size = 0;"
+DIG="SELECT md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) FROM"
+check "premise: the parallel read of pp_c is a Parallel Seq Scan" \
+	"$(sess <<SQL | grep -c 'Parallel Seq Scan on pp_c'
+$PAR
+EXPLAIN (COSTS OFF) $DIG pp_c;
+SQL
+)" "1"
+check "on columnar, a Parallel Seq Scan gives heap's id:xmin digest" \
+	"$(sess <<SQL | tail -1
+$PAR
+$DIG pp_c;
+SQL
+)" "$(q "$DIG pp_h;")"
+check "premise: TABLESAMPLE SYSTEM (100) on pp_c is a Sample Scan" \
+	"$(q "EXPLAIN (COSTS OFF) $DIG pp_c TABLESAMPLE SYSTEM (100);" | grep -c 'Sample Scan on pp_c')" "1"
+check "on columnar, TABLESAMPLE SYSTEM (100) gives heap's id:xmin digest" \
+	"$(q "$DIG pp_c TABLESAMPLE SYSTEM (100);")" "$(q "$DIG pp_h;")"
+dout="$(sess <<'SQL'
+BEGIN;
+SELECT txid_current();
+DELETE FROM pp_h WHERE id = 7 RETURNING xmin || '|' || xmax;
+DELETE FROM pp_c WHERE id = 7 RETURNING xmin || '|' || xmax;
+COMMIT;
+SQL
+)"
+dx="$(sed -n 1p <<<"$dout")"; dh="$(sed -n 2p <<<"$dout")"; dc="$(sed -n 3p <<<"$dout")"
+check "premise: on heap, DELETE ... RETURNING xmax gives the deleting transaction's id" "${dh#*|}" "$dx"
+check "on columnar, DELETE ... RETURNING xmin gives heap's value, and xmax 0 where heap gives the deleter's id" \
+	"$dc" "${dh%%|*}|0"
+
 check_num "no backend was terminated by a signal while reading system columns" \
 	"$(grep -c 'terminated by signal' "$PGC_LOGFILE")" "0"
 
