@@ -672,6 +672,7 @@ lock_rewrite_groups(Relation rel, uint64 storageId, const uint64 *groups, int nG
 
 /* the relation's ready indexes, opened once for a rewrite pass */
 static void refuse_rewrite_with_pending_triggers(Relation rel);
+static void refuse_table_in_use(Relation rel, const char *what);
 
 /*
  * Rewrite one group's live rows into a fresh group and retire the old group.
@@ -2301,14 +2302,48 @@ record_sorted_extent(Relation rel, List *sortByNames, const char *sortedKind)
 }
 
 /*
+ * refuse_table_in_use
+ *		Refuse a verb that moves or retires row groups while a query of this
+ *		session still reads the table: an open cursor, or the very statement
+ *		calling the verb (#2319). The check is CheckTableNotInUse's, a relcache
+ *		reference count, so it sees exactly the readers that can still fetch.
+ *
+ *		Retiring a group deletes its catalog rows in this transaction. Heap MVCC
+ *		keeps them readable to other sessions' older snapshots, but the
+ *		by-row-number read paths read the catalog with curcid moved up to the
+ *		current command (PgColumnarCatalogSnapshot), so an older snapshot of THIS
+ *		transaction sees the retirement. Measured before this check, with a
+ *		cursor opened before compact_rewrite: an Index Scan returned 2726 of 3000
+ *		rows and a Bitmap Heap Scan returned one row 218 times, with no error;
+ *		after pgcolumnar.vacuum a Seq Scan cursor failed with XX001 "row group 2
+ *		... has no column chunks". PostgreSQL's CLUSTER, VACUUM FULL and TRUNCATE
+ *		refuse an open cursor the same way, with 55006.
+ *
+ *		The verb's own table_open is the one expected reference. The maintenance
+ *		daemon runs each verb in a transaction of its own, with no cursor.
+ */
+static void
+refuse_table_in_use(Relation rel, const char *what)
+{
+	int			expected = rel->rd_isnailed ? 2 : 1;
+
+	if (rel->rd_refcnt != expected)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("cannot %s pgcolumnar table \"%s\" because it is being used by active queries in this session",
+						what, RelationGetRelationName(rel)),
+				 errhint("Close the cursors that read it first, or run it in a transaction of its own.")));
+}
+
+/*
  * refuse_rewrite_with_pending_triggers
  *		Refuse a whole-table rewrite while this transaction has trigger events
  *		queued for the table (#2288). A rewrite gives every row a new row number,
  *		and a queued event holds the old item pointer, so at COMMIT its trigger
  *		could not fetch the row and failed with XX000. PostgreSQL's CLUSTER and
  *		VACUUM FULL refuse the same way (CheckTableNotInUse). That function also
- *		refuses an open cursor on the table; a cursor here reads the old storage
- *		under its own snapshot and returns every row, so it is not refused.
+ *		refuses an open cursor on the table, and so does this one, through
+ *		refuse_table_in_use (#2319).
  *
  *		The online rewrites (compact_rewrite, recluster, recluster_hilbert) call
  *		it too (OffgridwithJD, review of #2297). They move rows and mark the old
@@ -2323,6 +2358,8 @@ record_sorted_extent(Relation rel, List *sortByNames, const char *sortedKind)
 static void
 refuse_rewrite_with_pending_triggers(Relation rel)
 {
+	refuse_table_in_use(rel, "rewrite");
+
 	if (AfterTriggerPendingOnRel(RelationGetRelid(rel)))
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_IN_USE),
@@ -3471,6 +3508,9 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 				 errmsg("relation \"%s\" is not a columnar table",
 						RelationGetRelationName(rel))));
 	}
+
+	/* it retires live groups, as the rewrites do (#2319) */
+	refuse_table_in_use(rel, "expire rows of");
 
 	tupdesc = RelationGetDescr(rel);
 	for (i = 0; i < tupdesc->natts; i++)

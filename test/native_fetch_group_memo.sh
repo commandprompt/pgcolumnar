@@ -162,33 +162,33 @@ COMMIT;" | grep '^MOVE' | tail -1)"
 check "rows flushed under an aborted savepoint do not resurrect through the cursor" \
 	"$sub_move" "MOVE 99990"
 
-# --- hazard arm 2: compact_rewrite retires a group INSIDE one statement -------
-# The removal proof for PgColumnarRetireGroup's memo reset -- on PG18.
-# reclaim_coalesce=off removes the coalesce path's CommandCounterIncrement;
-# on PG17 the flush's storage-row update happens to CCI anyway, which forces
-# a key-mismatch rebuild and masks a missing reset, but on PG18 it does not,
-# and without the reset the FIRST post-rewrite probe hits the stale memo
-# through the old index entry (one doubled row, 501) before refresh-on-miss
-# heals the slot. count(*), deliberately not count(v): the resurrected row
-# decodes all-NULL (stale group metadata, fresh column_chunk read sees
-# nothing), and a value count is blind to it.
+# --- arm 2: compact_rewrite INSIDE one statement is refused (#2319) ---------
+# Until #2319 this was the removal proof for PgColumnarRetireGroup's memo reset
+# on PG18: a statement that index-fetched r, ran compact_rewrite, and fetched
+# again read 500|t|500 only with the reset. Since #2319 the online rewrites
+# refuse a table any scan of this session holds open, the statement's own
+# included, as core's TRUNCATE does (55006), because a scan still running when a
+# group retires loses or repeats rows (2729 of 3000 through an Index Scan on
+# main). A finished scan still holds its reference until the statement ends, so
+# this statement is refused too. The reset keeps its removal proof in arm 3,
+# pgcolumnar.compact(), which retires only fully deleted groups and stays
+# callable mid-statement.
 q "SET pgcolumnar.stripe_row_limit=2000;
    CREATE TABLE r (id int, v text) USING pgcolumnar;
    INSERT INTO r SELECT g, 'r'||g FROM generate_series(1,10000) g;
    CREATE INDEX r_id ON r (id);
    DELETE FROM r WHERE id <= 1000;" >/dev/null
 
-# The middle field asserts the rewrite REALLY rewrote one group (= 1, not the
-# >= 0 tautology this arm first shipped with): a refused rewrite would leave
-# nothing retired and the arm green with the hazard untested.
-retire_out="$(psql_c "SET pgcolumnar.reclaim_coalesce=off;
+retire_err="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At \
+	-v VERBOSITY=verbose -c "SET pgcolumnar.reclaim_coalesce=off;
 $FORCE
 SELECT (SELECT count(*) FROM generate_series(1001,1500) g, LATERAL (SELECT v FROM r WHERE r.id = g) x),
        (SELECT pgcolumnar.compact_rewrite('r'::regclass, 0.1, 0) = 1),
-       (SELECT count(*) FROM generate_series(1001,1500) g, LATERAL (SELECT v FROM r WHERE r.id = g) x);" | tail -1)"
+       (SELECT count(*) FROM generate_series(1001,1500) g, LATERAL (SELECT v FROM r WHERE r.id = g) x);" 2>&1 \
+	| sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\): .*/\1/p' | head -1)"
 
-check "a same-statement retire neither loses nor doubles rows (500|t|500)" \
-	"$retire_out" "500|t|500"
+check "a same-statement compact_rewrite is refused 55006 while the statement's own scan holds r (#2319), and r keeps its 9000 rows" \
+	"${retire_err:-no error}|$(q "SELECT count(*) FROM r")" "55006|9000"
 
 # --- hazard arm 3: pgcolumnar.compact() retires a FULLY deleted group ---------
 # compact() is an ordinary SQL function, callable mid-statement, and reaches
