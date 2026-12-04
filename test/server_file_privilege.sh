@@ -141,6 +141,9 @@ check "the pg_read_server_files role gets past the gate: parquet_schema" "$(gate
 SQL_import_arrow="SELECT pgcolumnar.import_arrow('imp_target'::regclass, '$nope')"
 check "no role is refused by the pg_read_server_files gate: import_arrow" "$(gate t_none pg_read_server_files "$SQL_import_arrow")" "refused"
 check "the pg_read_server_files role gets past the gate: import_arrow" "$(gate t_priv pg_read_server_files "$SQL_import_arrow" "$NOFILE")" "passed"
+SQL_read_arrow="SELECT * FROM pgcolumnar.read_arrow('$nope') AS t(id int)"
+check "no role is refused by the pg_read_server_files gate: read_arrow" "$(gate t_none pg_read_server_files "$SQL_read_arrow")" "refused"
+check "the pg_read_server_files role gets past the gate: read_arrow" "$(gate t_priv pg_read_server_files "$SQL_read_arrow" "$NOFILE")" "passed"
 SQL_file_split_offsets="SELECT pgcolumnar.file_split_offsets('$nope', 2)"
 check "no role is refused by the pg_read_server_files gate: file_split_offsets" "$(gate t_none pg_read_server_files "$SQL_file_split_offsets")" "refused"
 check "the pg_read_server_files role gets past the gate: file_split_offsets" "$(gate t_priv pg_read_server_files "$SQL_file_split_offsets" "$NOFILE")" "passed"
@@ -235,11 +238,12 @@ check "server-file function is covered by the boundary test: import_parquet" "$(
 check "server-file function is covered by the boundary test: parallel_copy" "$(covered parallel_copy)" "yes"
 check "server-file function is covered by the boundary test: parallel_export_parquet" "$(covered parallel_export_parquet)" "yes"
 check "server-file function is covered by the boundary test: parquet_schema" "$(covered parquet_schema)" "yes"
+check "server-file function is covered by the boundary test: read_arrow" "$(covered read_arrow)" "yes"
 check "server-file function is covered by the boundary test: read_avro_manifest" "$(covered read_avro_manifest)" "yes"
 check "server-file function is covered by the boundary test: read_manifest_list" "$(covered read_manifest_list)" "yes"
 check "server-file function is covered by the boundary test: read_parquet" "$(covered read_parquet)" "yes"
 check "server-file function is covered by the boundary test: tier_partition" "$(covered tier_partition)" "yes"
-KNOWN_FILE_FUNCTIONS="export_arrow export_parquet file_split_offsets iceberg_current_snapshot iceberg_data_files iceberg_scan import_arrow import_parquet parallel_copy parallel_export_parquet parquet_schema read_avro_manifest read_manifest_list read_parquet tier_partition"
+KNOWN_FILE_FUNCTIONS="export_arrow export_parquet file_split_offsets iceberg_current_snapshot iceberg_data_files iceberg_scan import_arrow import_parquet parallel_copy parallel_export_parquet parquet_schema read_arrow read_avro_manifest read_manifest_list read_parquet tier_partition"
 # Functions that take a path as text but read and write no file, so they have no
 # gate. Each is named with its reason, and the check after the list asserts it.
 #   path_glob_matches  compares a glob with a path as strings, over a tree in

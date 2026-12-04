@@ -62,13 +62,14 @@ The large pieces that have shipped:
 - **Storage and scan.** Native PGCN v1 format, zone maps and bloom filters for skipping,
   column projection, vectorized execution, delete vectors.
 - **Interoperability.** Arrow and Parquet, import and export, flat and nested, with no
-  libarrow or libparquet dependency. External Parquet read in place, with an FDW surface,
+  libarrow or libparquet dependency. Arrow in the IPC stream and file formats. External
+  Parquet and Arrow files read in place, Parquet with an FDW surface,
   projection and predicate pushdown, multi-file reads and partition pruning.
 - **Maintenance.** Vacuum, compaction, clustering and reclustering, projections. Retention
   through `pgcolumnar.expire`, and an optional background daemon for the online verbs.
 - **Object storage.** Reads and writes over S3-compatible endpoints for the Parquet
-  functions and both foreign-data wrappers, behind an endpoint allow-list that is empty by
-  default.
+  and Arrow functions and both foreign-data wrappers. An endpoint allow-list, empty by
+  default, gates them.
 - **Apache Iceberg.** Read a table at its current snapshot, applying row-level deletes of
   every kind, with an FDW surface and a REST catalog client.
 - **Parallel bulk work.** `pgcolumnar.parallel_copy` loads one file with several background

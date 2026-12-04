@@ -134,7 +134,7 @@ def test_generator_wrote_every_file(fixtures, expect):
     if expect.require_module(
         "pyarrow", name="pyarrow not available; the Arrow codec and dictionary suite builds its files with it") is None:
         return
-    expect.text(str(len(fixtures)), "46", "premise: the fixture generator wrote all 46 files")
+    expect.text(str(len(fixtures)), "48", "premise: the fixture generator wrote all 48 files")
 
 
 def test_premise_lz4(fixtures, expect):
