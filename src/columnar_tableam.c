@@ -7500,9 +7500,11 @@ _PG_init(void)
 	DefineCustomIntVariable("pgcolumnar.row_lock_buckets",
 							"Advisory-lock buckets per storage for same-row "
 							"UPDATE/DELETE serialization.",
-							"Bounds the transaction's held row locks to at most "
-							"this many per storage, so a bulk UPDATE cannot "
-							"exhaust the lock table. The same row always hashes to "
+							"Also bounds the buckets one transaction holds over "
+							"all the storages it writes; past that it takes one "
+							"lock per further storage instead (#2371), so a bulk "
+							"UPDATE over many partitions cannot exhaust the lock "
+							"table. The same row always hashes to "
 							"the same bucket; unrelated rows may share one, which "
 							"only over-serializes. Fixed at server start because "
 							"the bucket is part of the advisory lock tag: two "

@@ -882,8 +882,16 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   deadlock. One of them then gets `deadlock_detected` (40P01), which is also
   retryable. The GUC
   `pgcolumnar.enable_row_update_lock` (default on) controls this serialization.
-  The GUC `pgcolumnar.row_lock_buckets` (default 1024) bounds the held locks per
-  storage, so a bulk update cannot exhaust the lock table. Unrelated rows may
+  The GUC `pgcolumnar.row_lock_buckets` (default 1024) bounds the buckets a
+  transaction holds, over all the tables and partitions it writes. Past that, it
+  takes one lock for each further storage it writes, and no more buckets there.
+  So a bulk `UPDATE` or `DELETE` over many partitions holds at most 1024 of these
+  locks plus one per partition (#2371). Before, the bound applied per storage, and
+  a statement over 14 partitions at default settings failed with
+  `out of shared memory`. Once a transaction is past its bound, an `UPDATE` on a
+  table with a unique index waits for it in each further partition it wrote. It
+  waits even for a row the transaction did not touch, until that transaction ends. Two such transactions that both update
+  rows of one such partition can deadlock (40P01). Unrelated rows may
   share a bucket. At the end of a statement a writer skips a bucket another
   transaction holds. It waits only on the row groups it deletes from, so writers
   of disjoint row groups never wait for each other there (#2184). An `UPDATE` on a
@@ -968,8 +976,13 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `unique_violation`. Both results refuse the duplicate. Turn the serialization off with
   `pgcolumnar.enable_unique_insert_lock = off`. The locks use the shared lock
   table. One statement that inserts into many partitions, each with a unique
-  index, immediate or deferrable, can fail with `out of shared memory`. Raise
-  `max_locks_per_transaction` if it does.
+  index, immediate or deferrable, can fail with `out of shared memory`. So can an
+  `UPDATE` over such partitions, because each new row version takes these locks
+  too. This bound is per index, up to `unique_lock_buckets` per partition, unlike
+  the row-identity bound above. At default settings, measured on PostgreSQL 18, an
+  `INSERT` failed at 115 partitions with a primary key and an `UPDATE` at 105. On
+  PostgreSQL 19 they failed at 135 and 125.
+  Raise `max_locks_per_transaction` if it does.
 - A writer holds the delete lock of each row group it deletes from until
   commit. Two transactions can touch the same two row groups in opposite order,
   in separate statements. They can then deadlock on those locks, and one gets

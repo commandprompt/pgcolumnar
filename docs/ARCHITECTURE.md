@@ -233,7 +233,10 @@ only when free, never waited for: a transaction flushes more than once, and
 waiting let writers of unrelated rows that share buckets deadlock (#2184). An
 `UPDATE` on a table with a unique index waits on its row's bucket during the
 statement (#1421). `pgcolumnar.enable_row_update_lock` turns it on, and
-`pgcolumnar.row_lock_buckets` sets the number of lock buckets.
+`pgcolumnar.row_lock_buckets` sets the number of lock buckets, and also the
+most buckets one transaction takes over all storages. Past that it takes one
+storage-wide lock per further storage it writes, which a same-row wait also
+checks (#2371).
 
 ### columnar_customscan.c
 Planner and executor integration. A `set_rel_pathlist_hook` replaces a columnar

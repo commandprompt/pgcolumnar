@@ -1102,6 +1102,17 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A bulk `DELETE` or `UPDATE` over many columnar partitions no longer runs the
+  server out of lock table (#2371). Each storage held up to
+  `pgcolumnar.row_lock_buckets` (1024) row-identity locks to commit, so 14
+  partitions at default settings failed with `out of shared memory`, and other
+  sessions could too while it ran. A transaction now holds at most
+  `row_lock_buckets` of them in all, and past that one lock per further storage
+  it writes. A same-row `UPDATE` on a table with a unique index waits on that
+  lock, so it still gets 40001. docs/configuration.md and docs/limitations.md
+  said the old bound prevented this. `test/row_lock_table.sh` and
+  `test_row_lock_table.py`.
+
 - `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply `NOT NULL`,
   `CHECK` and the partition constraint to each row, as an `INSERT` does (#2364).
   They stored a row an `INSERT` refuses with 23502 or 23514. A row imported into

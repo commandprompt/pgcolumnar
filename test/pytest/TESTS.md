@@ -459,6 +459,7 @@ behaviour, the source of that number is named.
 - [411. test_import_triggers.py: import_arrow and import_parquet fire the triggers and check the foreign keys COPY FROM does](#411-test_import_triggerspy-import_arrow-and-import_parquet-fire-the-triggers-and-check-the-foreign-keys-copy-from-does)
 - [412. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar](#412-test_rollup_partitionedpy-rollups-over-a-partitioned-table-whose-partitions-are-columnar)
 - [413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned](#413-test_current_ofpy-update-and-delete--where-current-of-change-exactly-the-row-a-columnar-cursor-returned)
+- [414. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks](#414-test_row_lock_tablepy-a-bulk-delete-or-update-over-many-columnar-partitions-holds-a-bounded-number-of-row-locks)
 
 ## 1. How to read a test in here
 
@@ -18192,3 +18193,35 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 | `test_currtid2_heap_after_update` | premise: on heap, currtid2 of an updated row's old ctid returns its new ctid |
 | `test_currtid2_columnar_after_update` | on columnar, currtid2 of an updated row's old ctid returns that old ctid |
 | `test_no_backend_crashed_during_the_cursors` | no backend was terminated by a signal during the cursors |
+
+## 414. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks
+
+The twin of `test/row_lock_table.sh`, with the same 21 check names (#2371). Each flush took one row-identity bucket (advisory class 104) per flushed row and held it to commit, up to `pgcolumnar.row_lock_buckets` (1024) per storage. The bound applied per storage, so a statement over P partitions held up to 1024 x P buckets. At default settings, 14 partitions ran the server out of shared memory, and a heap table with the same rows held none. A transaction now takes at most `row_lock_buckets` buckets in all. Past that it takes one storage lock (class 112) in each storage it writes, held to commit. A same-row probe, an `UPDATE` on a table with a unique index, waits on that lock in `RowExclusiveLock` and releases it at once. The suite runs a private cluster at `max_locks_per_transaction = 24` and `max_prepared_transactions = 8`, with ten partitions of 3000 rows per table, and measures the lock table's capacity instead of assuming it. The heap controls must succeed, and so must the `DELETE` and `UPDATE` over ten columnar partitions, with and without a primary key. Each bulk statement must hold exactly 1024 buckets and 9 storage locks. The next transaction gets the whole bound again. A second session keeps room in the lock table while a bulk transaction is open. Five same-row arms check that a second `UPDATE` waits on the storage lock or the bucket, by class, and then fails with 40001, not 23505; one of them holds the storage lock in a prepared transaction until `COMMIT PREPARED`.
+
+Removal proof, in both harnesses on PG 15, 16, 17, 18 (release and cassert) and 19, each a `make clean` build, with the same names red in each. Main 5c7b5a23 reddens 13 of the 21 checks: the four columnar bulk statements and the three bound checks fail with 53200, so the committed check finds no row changed, the second session's room fails with 53200, and the four storage-lock arms see the second `UPDATE` wait on a bucket (class 104) instead. Mutants of `columnar_row_lock.c`, each red in both harnesses on PG 18: dropping the bound (13 red), `<` to `<=` (3), escalating on every write (5, and 3 more in `advisory_lock_class.sh` and `concurrency.sh`), the probe skipping the storage-lock wait (4), escalation taking no storage lock (7), the probe releasing its bucket inside the bound too (1), a transaction past the bound skipping the bucket wait (1), the count never reset at a new transaction (2), no held-bucket check (1), and counting every bucket attempt instead of every grant (3). Skipping the count past the bound survives, and is equivalent: the count only decides whether the bound is reached, and past it it already is.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_settings` | premise: the cluster runs max_locks_per_transaction 24 and the default row_lock_buckets 1024 |
+| `test_room` | premise: ten partitions of one DELETE's row buckets exceed the lock table, which has room for row_lock_buckets plus 512 |
+| `test_heap_delete` | control: a DELETE over ten heap partitions succeeds |
+| `test_heap_pk_update` | control: an UPDATE over ten heap partitions with a primary key succeeds |
+| `test_columnar_delete` | a DELETE over ten columnar partitions succeeds |
+| `test_columnar_update` | an UPDATE over ten columnar partitions succeeds |
+| `test_columnar_pk_delete` | a DELETE over ten columnar partitions with a primary key succeeds |
+| `test_columnar_pk_update` | an UPDATE over ten columnar partitions with a primary key succeeds |
+| `test_bound_delete` | the bulk DELETE holds row_lock_buckets row buckets and one storage lock in each of the nine partitions past them |
+| `test_bound_pk_update` | the bulk UPDATE with a primary key, which takes its buckets row by row, holds the same |
+| `test_bound_next_transaction` | the next transaction in the same session gets the whole bound again |
+| `test_committed` | and committed, the bulk UPDATEs changed every row once |
+| `test_open` | premise: the DELETE over two columnar partitions is open |
+| `test_room_while_open` | while a DELETE over two columnar partitions is open, another session can still take all but 1536 of the lock table |
+| `test_storage_lock_update` | an UPDATE of a row that a transaction past the bound updated waits on its storage lock, then fails with 40001 |
+| `test_storage_lock_delete` | an UPDATE of a row that a transaction past the bound deleted and re-inserted waits on its storage lock, then fails with 40001 |
+| `test_bucket_past_bound` | a transaction past the bound still waits on the bucket of a row another transaction updated, then fails with 40001 |
+| `test_storage_lock_savepoint` | after a rolled-back savepoint, an UPDATE of a row updated past the bound still waits on its storage lock, then fails with 40001 |
+| `test_storage_lock_prepared` | a prepared transaction past the bound keeps its storage lock: an UPDATE of its row waits until COMMIT PREPARED, then fails with 40001 |
+| `test_versions` | each contested row has one version, the first writer's |
+| `test_no_signal` | no backend was terminated by a signal |
