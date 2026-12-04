@@ -2603,3 +2603,23 @@ CREATE FUNCTION pgcolumnar.parallel_copy(target regclass, filename text,
 
 COMMENT ON FUNCTION pgcolumnar.parallel_copy(regclass, text, int, boolean, text, "any", text, text, text, text, text[], text[], text)
 	IS 'atomic parallel bulk load of a COPY text or CSV file, with COPY''s options (#2110), into a columnar table using background workers: a single columnar table (any row order), or a RANGE-partitioned columnar table sorted by the partition key with one distinct partition set per worker (#300). With dedup, a file already loaded into this table is refused rather than loaded twice (#403)';
+
+-- read_parquet(path, hive_partitioning) reads Hive partition columns from the
+-- path (#2107), and read_parquet(path, match_by, hive_partitioning) combines it
+-- with a binding (#2109). pgcolumnar--1.0-alpha5.sql defines both too, so a
+-- fresh install and an upgraded one converge.
+CREATE FUNCTION pgcolumnar.read_parquet(path text, hive_partitioning boolean)
+	RETURNS SETOF record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_read_parquet';
+
+COMMENT ON FUNCTION pgcolumnar.read_parquet(text, boolean)
+	IS 'read a Parquet file, directory, or glob in place as a set of rows; with hive_partitioning true, a declared column whose name is a key=value directory below the path reads its value from the path (percent-decoded, __HIVE_DEFAULT_PARTITION__ as NULL), and the other columns bind by name, e.g. SELECT * FROM pgcolumnar.read_parquet(''/data/t/*/*.parquet'', hive_partitioning => true) AS t(id int, year int) (#2107)';
+
+CREATE FUNCTION pgcolumnar.read_parquet(path text, match_by text, hive_partitioning boolean)
+	RETURNS SETOF record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_read_parquet_match';
+
+COMMENT ON FUNCTION pgcolumnar.read_parquet(text, text, boolean)
+	IS 'read a Parquet file, directory, or glob with both a match_by binding and hive_partitioning: the partition columns read from the path and the others bind as match_by says, e.g. SELECT * FROM pgcolumnar.read_parquet(''/data/t/*/*.parquet'', match_by => ''name_ci'', hive_partitioning => true) AS t(id int, year int) (#2107, #2109)';

@@ -1755,9 +1755,14 @@ The read-in-place surface (`read_parquet`, `parquet_schema`, and the
   walks hold more than about 1,000,000 names in all. The count includes names that
   do not match. Read such a tree as a directory instead. Refer to
   [Glob patterns too large to match](sql-reference.md#glob-patterns-too-large-to-match).
-- Hive-style partitioning is available on the foreign-data wrapper only, through
-  the `partition_columns` table option. The columns are declared, not inferred
-  from the tree, and `read_parquet` has no equivalent. The reader takes a value from the directory name,
+- Hive-style partition columns are declared through the foreign table's
+  `partition_columns` option, or inferred from the path with
+  `hive_partitioning` (#2107): the foreign table option, or
+  `read_parquet(path, hive_partitioning => true)`. Inference is off by default.
+  It infers only declared columns, so the query's column list still names every
+  partition column. `read_parquet` sees no predicate, so it does not prune files.
+  A file column with a partition key's name is refused, not overridden by the
+  path. The reader takes a value from the directory name,
   after it decodes the percent escapes. A value written as `a%3Db` therefore
   reads as `a=b`. Hive and Spark write `__HIVE_DEFAULT_PARTITION__` as the marker
   for a null partition value, and the reader gives NULL for it, not that string.
@@ -1765,8 +1770,9 @@ The read-in-place surface (`read_parquet`, `parquet_schema`, and the
   not, the reader raises an error. It does not give rows with nulls in the
   partition columns.
 - The reader takes the partition values only from the directory components
-  between the declared path and the file. A component above the path does not set
-  a column. A file whose own name has the form `col=value` does not set one
+  between the declared path and the file. For a glob, the path is the part before
+  the directory that holds the first glob character. A component above the path
+  does not set a column. A file whose own name has the form `col=value` does not set one
   either.
 - A predicate that reads only partition columns prunes files, unless it contains
   a volatile function. Pruning decides a clause one time for each file. That

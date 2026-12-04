@@ -442,7 +442,8 @@ behaviour, the source of that number is named.
 - [394. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#394-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
 - [395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys](#395-test_cluster_key_typespy-cluster-and-recluster-accept-text-uuid-and-numeric-keys)
 - [396. test_cursor_rewrite_in_use.py: a verb that moves or retires row groups refuses a table an open cursor reads](#396-test_cursor_rewrite_in_usepy-a-verb-that-moves-or-retires-row-groups-refuses-a-table-an-open-cursor-reads)
-- [397. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table](#397-test_index_concurrentlypy-create-index-concurrently-and-reindex-concurrently-on-a-columnar-table)
+- [397. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path](#397-test_parquet_hive_partitioningpy-hive-partition-columns-inferred-from-the-path)
+- [398. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table](#398-test_index_concurrentlypy-create-index-concurrently-and-reindex-concurrently-on-a-columnar-table)
 
 ## 1. How to read a test in here
 
@@ -14157,7 +14158,7 @@ Every test makes one check under the shell's name, on a private cluster restarte
 | `test_the_fdw_over_a_prefix_reads_what_read_parquet_reads` | FDW over a prefix == read_parquet over the prefix |
 | `test_hidden_and_non_parquet_objects_are_excluded_from_the_listing` | hidden (_SUCCESS) and non-parquet (notes.txt) objects are excluded |
 | `test_a_remote_glob_matches_only_the_top_level_parts` | glob s3://.../lst/*.parquet matches the 3 top-level parts, not sub/ |
-| `test_hidden_names_are_judged_below_the_named_prefix_and_globs_match_as_local` | #1784, eleven parameters, one check each: a prefix the user names may itself start with `_` or `.` (`_landing/`, `.dir/`, and a glob under each) and still reads, with `_temporary/` below it skipped; a glob matches `_` names and a dot name only when it spells the dot (`glb/*.parquet`, `glb/_*.parquet`, `glb/.*.parquet`), as a local glob does; the `glb/` prefix still skips both below it; an upper-case scheme (`S3://.../_landing/` and `S3://.../_landing/*.parquet`) reads as `s3://` does, for a prefix and a pattern; only the scheme ignores case, so `S3://.../glb/[A_]*.parquet` matches `_b.parquet` and not `a.parquet` |
+| `test_hidden_names_are_judged_below_the_named_prefix_and_globs_match_as_local` | #1784, twelve parameters, one check each: a prefix the user names may itself start with `_` or `.` (`_landing/`, `.dir/`, and a glob under each) and still reads, with `_temporary/` below it skipped; a glob matches `_` names and a dot name only when it spells the dot (`glb/*.parquet`, `glb/_*.parquet`, `glb/.*.parquet`), as a local glob does; the `glb/` prefix still skips both below it; an upper-case scheme (`S3://.../_landing/` and `S3://.../_landing/*.parquet`) reads as `s3://` does, for a prefix and a pattern; only the scheme ignores case, so `S3://.../glb/[A_]*.parquet` matches `_b.parquet` and not `a.parquet`; an exact key `S3://.../_landing/a.parquet`, read as written with no LIST, reads as `s3://` does (#2338 B1: the hint's root check refused it XX000) |
 | `test_an_exact_key_with_a_glob_metacharacter_reads_that_object` | #1785, seven parameters, one check each: an exact key holding `?`, `[` or `*` (`lit/q?mark.parquet`, `lit/brack[1].parquet`, `lit/star*x.parquet`) reads that object alone, not the neighbour its pattern also matches; so does `lit/raw[1]`, which has no `.parquet` suffix, and `S3://.../lit/q?mark.parquet` with an upper-case scheme; `lit/q?mar?.parquet`, which names no object exactly, is still a pattern (`q?mark` and `qXmark`, not `Q?mark`); and a backslash before the `?` matches only `q?mark.parquet` |
 | `test_an_ipv6_literal_s3_authority_is_refused` | an IPv6 literal s3 authority s3://[::1]/... is refused as IPv6, not listed |
 | `test_an_exact_key_read_returns_its_rows` | exact-key read returns its rows |
@@ -14180,6 +14181,12 @@ Every test makes one check under the shell's name, on a private cluster restarte
 | `test_import_parquet_through_s3n_loads_the_objects_rows` | import_parquet through s3n:// loads the object's rows (3 rows, sum 33) |
 | `test_the_fdw_over_an_s3a_prefix_reads_what_read_parquet_reads_over_s3` | the FDW over an s3a:// prefix == read_parquet over the s3:// prefix |
 | `test_hive_over_an_upper_case_s3a_prefix_stamps_the_partition_column` | Hive over an S3A:// prefix stamps the partition column |
+| `test_with_hive_on_an_upper_case_scheme_exact_key_reads_as_lower_case_does` | #2338 B1: with `hive_partitioning => true`, an exact key `S3://.../hive/dt=2026-01-01/part.parquet` reads its 3 rows as the `s3://` key does; its root folds the scheme and its file keeps it, so root and file compare the scheme without case |
+| `test_a_foreign_table_on_an_upper_case_scheme_exact_key_reads` | #2338 B1: a foreign table with path `S3://.../_landing/a.parquet` reads its rows, as with `s3://` |
+| `test_an_upper_case_exact_key_fdw_roots_own_component_is_refused_hv004` | an exact-key FDW root's own dt= component is above the root, so `partition_columns 'dt'` is refused HV004 for the missing component under `S3://` as under `s3://`, never XX000 |
+| `test_the_plain_http_fixture_is_up` | premise: a second, unsigned fixture server serves the same directory over plain HTTP |
+| `test_an_upper_case_http_exact_key_reads_as_lower_case_does` | #2338 review, two parameters, hive off and on: an exact key `HTTP://.../hive/dt=2026-01-01/part.parquet`, and `Http://`, reads its 3 rows as `http://` does. A fold limited to `s3://` turns the hive-on one red |
+| `test_an_upper_case_http_exact_key_with_dt_listed_is_refused_as_lower_case` | with hive off and `dt` in the column list, the read is refused 42703 naming `dt` under `HTTP://` and `Http://` as under `http://`, never XX000 |
 | `test_an_s3a_fdw_roots_own_component_is_not_a_partition_value` | an s3a:// FDW root's own dt= component is not a partition value, as with s3:// -- HV004 naming the s3:// file; with the root left as s3a:// it matched no resolved file and the root's dt= stamped every row |
 | `test_a_missing_object_through_s3a_is_reported_under_its_s3_url` | a missing object through s3a:// is reported under its s3:// URL (58P01) |
 | `test_a_scheme_that_only_resembles_s3a_is_a_local_path` | two parameters, the controls: `control: an s3ax:// URL is a local path, not S3` and `control: an xs3a:// URL is a local path, not S3`, each 58P01 naming the URL as a local file |
@@ -17298,7 +17305,72 @@ Removal proof, in both harnesses on PG 18, with the same checks red in each: mai
 | `test_after_close_the_verb_runs_in_the_same_transaction[cluster_hilbert]` | after CLOSE, pgcolumnar.cluster_hilbert runs in the same transaction and keeps the live rows |
 | `test_no_backend_crashed_under_the_cursor_refusals` | no backend terminated by signal during the scenarios |
 
-## 397. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table
+## 397. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path
+
+The twin of `test/parquet_hive_partitioning.sh`, with the same 52 check names (#2107). Over a tree written as `year=2024/region=eu/d=2024-03-01/part-0.parquet`, a declared partition column failed as a column the file lacks: `read_parquet` could not read it, and the foreign table read it only through `partition_columns`. `read_parquet(path, hive_partitioning => true)` and the table option `hive_partitioning 'true'` now read every declared column whose name is a `key=value` directory below the path's root (for a glob, its literal head, unquoted as glob(3) unquotes the names it returns). The value is percent-decoded, `__HIVE_DEFAULT_PARTITION__` is NULL, and a bad cast names the file. A file missing a key is refused (HV004), and a file column with a key's name too (42702). Off, the refusal names the key and the option. On the foreign table a predicate on an inferred column prunes files, read from EXPLAIN's `Files` and `Files Pruned`. Every md5 is checked against pyarrow's own dataset read of the tree, and the object-store arms read the same tree through the local SigV4 fixture server on a private cluster.
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, the same names in each: main's `src` at 348218a2, before the backslash-escape arm, reddens 33 (on 9f0a0df1 it reddens 44, as below); with partition values not percent-decoded (M1) 12; with `__HIVE_DEFAULT_PARTITION__` read as text (M2) 12; with pruning that also skips the matching files (M3) 8, the counters and the pruned rows; with each key=value assigned to the next partition column rather than the one it names (M4) 1, the arm that declares the columns out of path order; with read_parquet ignoring `hive_partitioning` (M5) 15; with the name collision not refused (M6) 2; with the glob's literal head not taken as the root (M7) 1; with the bad-cast context line dropped (M8) 1; with the Hive-key context line never attached (M9) 1; with the foreign table ignoring its option (M10) 11. The 8 that nothing reddens are the 6 premises and two controls: with the option off, read_parquet and the foreign table still refuse a declared partition column.
+
+Under #2109's binding (by name by default, or `match_by` `name_ci` or `position`, on `read_parquet(path, match_by, hive_partitioning)` and on the foreign table), ten more checks hold that every binding skips a partition column and that the partition-key collision compares names as the binding does. Main's `src` (9f0a0df1) reddens all ten, 44 checks in all. Each mutant below is a `make clean` build, with the same names in both harnesses on PG 17 and PG 18. With the binder not skipping inferred partition columns (N1) 30 red, seven of them new. With the other columns bound by position whenever hive_partitioning is on (N2) 5. With the three-argument read_parquet ignoring `match_by` (N3) 3. With the collision compared exactly under `name_ci` (N4) 1. With the collision not checked when binding by name (N5) 5. With the foreign table ignoring `match_by` when it infers (N6) 2.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_pyarrow_wrote_sixteen_files` | premise: pyarrow wrote 16 files three directory levels deep |
+| `test_premise_the_tree_holds_an_encoded_value_and_the_null_marker` | premise: the tree holds an encoded value and the null marker |
+| `test_premise_the_files_hold_only_id_and_amount` | premise: the files themselves hold only id and amount |
+| `test_premise_pyarrow_gave_an_md5` | premise: pyarrow's dataset read gave an md5 for the whole tree |
+| `test_read_parquet_over_a_hive_glob_matches_pyarrow` | read_parquet over a hive glob with hive_partitioning => true matches pyarrow's dataset read |
+| `test_read_parquet_over_the_directory_reads_the_same_rows` | read_parquet over the tree's directory reads the same rows |
+| `test_an_int_partition_column_is_typed` | an int partition column is typed: year = 2023 counts 240 rows |
+| `test_a_date_partition_column_compares_as_a_date` | a date partition column compares as a date |
+| `test_a_percent_encoded_value_reads_decoded` | a percent-encoded value reads decoded: us%2Fwest is us/west, a%20b%25c is a b%c |
+| `test_the_default_partition_reads_as_null` | __HIVE_DEFAULT_PARTITION__ reads as NULL, not as text |
+| `test_nested_levels_come_from_their_own_directories` | nested levels: each row's year, region and d come from its own directories |
+| `test_the_partition_columns_may_sit_anywhere` | the partition columns may sit anywhere in the column list |
+| `test_hive_partitioning_false_reads_as_the_one_argument_form` | hive_partitioning => false reads as the one-argument form |
+| `test_without_hive_partitioning_a_partition_column_is_still_refused` | without hive_partitioning a partition column is still refused |
+| `test_the_refusal_names_the_hive_key_and_the_option` | the refusal says region is a Hive key of the path and names hive_partitioning |
+| `test_a_partition_value_that_does_not_cast_raises_22p02` | a partition value that does not cast raises the type's own error (22P02) |
+| `test_the_bad_cast_error_names_the_file_and_the_column` | the bad-cast error names the file and the column |
+| `test_a_file_column_named_like_a_partition_key_is_refused` | a file column named like a partition key is refused (42702) |
+| `test_the_name_collision_error_names_the_column_and_the_file` | the name-collision error names the column and the file |
+| `test_a_file_missing_a_partition_level_is_refused_naming_it` | a file missing a partition level the others carry is refused naming it |
+| `test_a_column_neither_in_the_file_nor_a_key_gets_the_existing_error` | a declared column neither in the file nor a partition key gets the existing error |
+| `test_a_key_above_the_globs_root_is_not_a_partition_value` | a key=value component above the glob's root is not a partition value |
+| `test_a_key_above_an_escaped_globs_root_is_not_a_partition_value` | a key=value component above a glob's root is not a partition value when the root has a backslash escape |
+| `test_a_foreign_table_with_hive_partitioning_matches_pyarrow` | a foreign table with hive_partitioning 'true' matches pyarrow's dataset read |
+| `test_a_foreign_table_over_the_glob_reads_the_same_rows` | a foreign table over the glob reads the same rows |
+| `test_hive_partitioning_false_reads_the_file_columns` | hive_partitioning 'false' reads the file columns as with no option |
+| `test_a_foreign_table_without_the_option_still_refuses` | a foreign table without the option still refuses the partition column |
+| `test_hive_partitioning_takes_a_boolean` | hive_partitioning takes a boolean (HV024) |
+| `test_hive_partitioning_with_partition_columns_is_refused` | hive_partitioning with partition_columns is refused (HV021) |
+| `test_with_no_partition_predicate_every_file_opens` | with no partition predicate every file opens (Files 16, Files Pruned 0) |
+| `test_a_point_predicate_opens_only_the_matching_files` | a point predicate year = 2023 opens only the 8 matching files |
+| `test_the_pruned_scan_returns_pyarrows_rows` | the pruned scan returns exactly pyarrow's year = 2023 rows |
+| `test_a_three_column_point_predicate_opens_one_file` | a three-column point predicate opens one file |
+| `test_an_in_list_on_the_decoded_value_prunes` | an IN list on the decoded value prunes to its 8 files |
+| `test_a_range_on_the_date_column_prunes` | a range on the date column prunes to its 8 files |
+| `test_region_is_null_opens_only_the_default_partition_files` | region IS NULL opens only the 4 default-partition files |
+| `test_and_returns_pyarrows_null_region_rows` | and returns exactly pyarrow's NULL-region rows |
+| `test_hive_partitioning_under_name_binding_reads_another_order` | hive_partitioning under name binding reads a column list in another order than the file, equal to pyarrow's md5 |
+| `test_match_by_name_ci_with_hive_partitioning` | match_by name_ci with hive_partitioning binds file columns "ID" and "Amount" that differ in case, beside the keys year and region |
+| `test_match_by_position_with_hive_partitioning` | match_by position with hive_partitioning leaves the partition columns out of the positional count: file columns under other names, in file order, equal to pyarrow's md5 |
+| `test_under_name_binding_region_does_not_clash_with_the_key` | under name binding a file column Region does not clash with the key region, which reads from the path |
+| `test_match_by_name_ci_refuses_region_named_like_the_key` | match_by name_ci refuses a file column Region named like the key region (42702) |
+| `test_under_name_binding_a_key_named_file_column_is_refused_alone` | under name binding a file column named like a key is refused even as the only declared column (42702) |
+| `test_a_foreign_table_with_hive_partitioning_binds_another_order` | a foreign table with hive_partitioning binds a column list in another order than the file by name |
+| `test_a_foreign_table_with_match_by_name_ci_and_hive_partitioning` | a foreign table with match_by 'name_ci' and hive_partitioning 'true' reads both |
+| `test_a_foreign_table_with_match_by_position_and_hive_partitioning` | a foreign table with match_by 'position' and hive_partitioning 'true' binds the file columns by position |
+| `test_a_foreign_table_with_hive_partitioning_refuses_a_key_named_file_column` | a foreign table with hive_partitioning refuses a file column named like a key under name binding (42702) |
+| `test_premise_the_object_store_fixture_server_is_up` | premise: the object-store fixture server is up |
+| `test_premise_the_cluster_answers_after_the_restart` | premise: the cluster answers after the restart with the S3 environment |
+| `test_read_parquet_over_an_s3_prefix_matches_pyarrow` | read_parquet over an s3:// prefix with hive_partitioning matches pyarrow's dataset read |
+| `test_read_parquet_over_an_s3_glob_matches_pyarrow` | read_parquet over an s3:// glob with hive_partitioning matches pyarrow's dataset read |
+| `test_a_remote_foreign_table_prunes_by_an_inferred_column` | a remote foreign table prunes by an inferred column (Files 8, Files Pruned 8) |
+
+## 398. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table
 
 The twin of `test/index_concurrently.sh`, with the same 58 check names (#2099). `index_validate_scan` raised `columnar: concurrent index validate is not supported yet`, so every `CREATE INDEX CONCURRENTLY` and `REINDEX CONCURRENTLY` failed and left an invalid index (or a `_ccnew` one) behind. It now inserts every row visible to core's reference snapshot that the index lacks, in two passes because a columnar scan promises no row-number order: the visible rows' synthetic TIDs are sorted and merged with the index's, and each missing row is fetched under the same snapshot and inserted. The indexes are on `(k, cic_gate(k))`; `cic_gate` blocks on advisory lock 2099 only in the DDL's session, so a gate connection stops the build (phase 1) or validate (phase 3) at a known point, and an open writer holds phase 2. One arm pauses validate after the reference snapshot and before its first row group with the developer setting `pgcolumnar.validate_hold_ms` (wait event Extension), and commits a delete there: a reader older than the delete must still find the rows through the index. A partial index whose predicate column (`v`) is not an index column makes validate's fetch return that column. The unique arms hold the unique-key lock, which now covers an index that is ready but not valid, the validate pass's wait for an inserter holding the key it inserts, the invalid index a failed build leaves (still enforced, still locked), and the lock order across two unique indexes while the second is built (one inserter fails 23505, neither deadlocks), and an inserter that waits for one unique index's key lock across an ANALYZE and then computes a plpgsql key for the next one: the cache entry it walked was freed under it. REINDEX TABLE CONCURRENTLY also runs on a partitioned table with two columnar partitions and a heap one. Each hold is polled in `pg_locks` or `pg_stat_activity`, and the DDL and every blocking statement run in a thread. Every scenario runs on heap too, through the same code, except the validate pause, which heap's validate does not have. A private database.
 

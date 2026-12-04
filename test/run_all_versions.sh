@@ -283,6 +283,7 @@ SUITES=(
 	parquet_export_codecs
 	parquet_export_stats
 	parquet_float16
+	parquet_hive_partitioning
 	parquet_import
 	parquet_level_bounds
 	parquet_level_width
