@@ -35,6 +35,31 @@ true until the next version shipped.
   or a page index was read. docs/limitations.md, docs/sql-reference.md.
   `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
 
+- `CREATE INDEX CONCURRENTLY`, `REINDEX INDEX CONCURRENTLY` and `REINDEX TABLE
+  CONCURRENTLY` work on a columnar table (#2099). Each raised `columnar: concurrent
+  index validate is not supported yet` and left an invalid index behind (a `_ccnew`
+  one for `REINDEX`, one more per attempt), so no index could be built or rebuilt
+  without blocking writes. The `index_validate_scan` callback now does core's third
+  phase: it reads the table under the reference snapshot, sorts the visible rows'
+  synthetic TIDs, merges them with the index's sorted TIDs, and fetches and inserts
+  each row the index lacks, with the unique check for a unique index. Core keeps
+  its own locks and waits. The unique-key lock (#5) now covers an index that is
+  ready but not yet valid, so two inserters of one key serialize during a
+  concurrent unique build, and the validate pass waits out an inserter that holds
+  the key it is inserting. A row's key locks are taken in index OID order in every
+  backend, so a unique index that becomes ready mid-flight cannot deadlock two
+  inserters. An inserter that computed a key through a plpgsql expression after
+  waiting for another index's key lock read the unique-index cache after an
+  invalidation of the table had freed it: `unrecognized node type: 0` (XX000)
+  or a segfault after an `ANALYZE` on main, with two valid unique indexes, and a
+  segfault when a concurrent build made the expression index valid meanwhile. An invalidated
+  cache entry is now freed only once no key-lock loop uses it. A developer setting,
+  `pgcolumnar.validate_hold_ms`, pauses the validate pass before it reads the first
+  row group, so a test can commit a delete the reference snapshot does not see.
+  docs/limitations.md, which now says to drop the invalid index a failed build
+  leaves. `test/index_concurrently.sh` and `test_index_concurrently.py`;
+  `am_contracts` now pins a valid index from `CREATE INDEX CONCURRENTLY` where it
+  pinned the refusal.
 - Hive partition columns are inferred from the path, by `read_parquet` and the
   Parquet foreign table (#2107, the 1.0-alpha6 roadmap item). Over a tree written
   as `year=2024/region=eu/part-0.parquet`, a `region` declared in the column list

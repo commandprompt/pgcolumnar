@@ -443,6 +443,7 @@ behaviour, the source of that number is named.
 - [395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys](#395-test_cluster_key_typespy-cluster-and-recluster-accept-text-uuid-and-numeric-keys)
 - [396. test_cursor_rewrite_in_use.py: a verb that moves or retires row groups refuses a table an open cursor reads](#396-test_cursor_rewrite_in_usepy-a-verb-that-moves-or-retires-row-groups-refuses-a-table-an-open-cursor-reads)
 - [397. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path](#397-test_parquet_hive_partitioningpy-hive-partition-columns-inferred-from-the-path)
+- [398. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table](#398-test_index_concurrentlypy-create-index-concurrently-and-reindex-concurrently-on-a-columnar-table)
 
 ## 1. How to read a test in here
 
@@ -7683,7 +7684,7 @@ THE WITHDRAWAL IS REACHED ONLY BY A RACE. When one session holds a key uncommitt
 | `test_an_insert_racing_an_uncommitted_delete_of_its_key` | an insert of a key whose delete (or key-changing update) is uncommitted waits, then fails with 23505 if the delete rolls back and succeeds if it commits: never two rows with the key. Before #1341's fix the rollback left two |
 | `test_an_index_built_after_a_delete_serves_an_older_snapshot` | a REPEATABLE READ snapshot from before a committed DELETE still finds the row through an index built after it (an Index Scan, asserted), and a new snapshot does not; a UNIQUE index still builds over a key whose other holder is deleted. Before #1341's fix the old snapshot's lookup found 0 |
 | `test_reindex_reclaims_the_entries_of_rows_no_snapshot_sees` | after a committed delete of 9 rows in 10, with no older snapshot, `REINDEX` takes the index under half its size, as it does on heap, and the index still finds the 10,000 live rows (#1407) |
-| `test_the_documented_refusals_change_nothing` | `CREATE INDEX CONCURRENTLY` is refused and leaves its index marked invalid, as core does (#1341 items 44, 51, 77). The unlogged refusals went with #2105 and the SET TABLESPACE refusal with #2102 |
+| `test_create_index_concurrently_leaves_a_valid_index` | `CREATE INDEX CONCURRENTLY` on a columnar table leaves a valid index, and an Index Only Scan through it (plan asserted) counts every live row. It was refused (`0A000`) and left its index invalid until #2099, the last of the documented refusals (#1341 items 44, 51, 77): the unlogged ones went with #2105 and SET TABLESPACE with #2102 |
 
 ## 111. test_objstore_credentials.py: object-store credentials live on a user mapping, and the environment is a privilege
 
@@ -17368,3 +17369,87 @@ Under #2109's binding (by name by default, or `match_by` `name_ci` or `position`
 | `test_read_parquet_over_an_s3_prefix_matches_pyarrow` | read_parquet over an s3:// prefix with hive_partitioning matches pyarrow's dataset read |
 | `test_read_parquet_over_an_s3_glob_matches_pyarrow` | read_parquet over an s3:// glob with hive_partitioning matches pyarrow's dataset read |
 | `test_a_remote_foreign_table_prunes_by_an_inferred_column` | a remote foreign table prunes by an inferred column (Files 8, Files Pruned 8) |
+
+## 398. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table
+
+The twin of `test/index_concurrently.sh`, with the same 58 check names (#2099). `index_validate_scan` raised `columnar: concurrent index validate is not supported yet`, so every `CREATE INDEX CONCURRENTLY` and `REINDEX CONCURRENTLY` failed and left an invalid index (or a `_ccnew` one) behind. It now inserts every row visible to core's reference snapshot that the index lacks, in two passes because a columnar scan promises no row-number order: the visible rows' synthetic TIDs are sorted and merged with the index's, and each missing row is fetched under the same snapshot and inserted. The indexes are on `(k, cic_gate(k))`; `cic_gate` blocks on advisory lock 2099 only in the DDL's session, so a gate connection stops the build (phase 1) or validate (phase 3) at a known point, and an open writer holds phase 2. One arm pauses validate after the reference snapshot and before its first row group with the developer setting `pgcolumnar.validate_hold_ms` (wait event Extension), and commits a delete there: a reader older than the delete must still find the rows through the index. A partial index whose predicate column (`v`) is not an index column makes validate's fetch return that column. The unique arms hold the unique-key lock, which now covers an index that is ready but not valid, the validate pass's wait for an inserter holding the key it inserts, the invalid index a failed build leaves (still enforced, still locked), and the lock order across two unique indexes while the second is built (one inserter fails 23505, neither deadlocks), and an inserter that waits for one unique index's key lock across an ANALYZE and then computes a plpgsql key for the next one: the cache entry it walked was freed under it. REINDEX TABLE CONCURRENTLY also runs on a partitioned table with two columnar partitions and a heap one. Each hold is polled in `pg_locks` or `pg_stat_activity`, and the DDL and every blocking statement run in a thread. Every scenario runs on heap too, through the same code, except the validate pause, which heap's validate does not have. A private database.
+
+Removal proof, measured in both harnesses with the same red sets. On main's source (203d5596), run with these tests, 27 of these checks are red on PG 17 and 26 on PG 18, with the am_contracts check `test_create_index_concurrently_leaves_a_valid_index` red beside them. The red checks are every columnar arm. The cache arm is red on both: an inserter that waited out a key lock across an `ANALYZE` reads a freed unique-index cache entry. Main's backend crashed (signal 11) in that arm on PG 17, which reddens the crash count there too. On PG 18 it failed with XX000 instead, in all three rounds. Two checks stay green on main: the answers after `REINDEX INDEX` and `REINDEX TABLE CONCURRENTLY` on the unpartitioned tables, because main's REINDEX fails and the old index survives. The partitioned arm counts the rebuilt indexes and is red. The premises and the heap controls pass.
+
+On PG 18, each mutant was a clean build, and each red count holds in both harnesses:
+
+- Validate inserting nothing: 16 red.
+- Validate inserting deleted rows, read and fetched under `SnapshotAny`: 2 red, the reclaim and the lock-order arm.
+- The fetch under a fresh snapshot instead of the reference snapshot: 9 red, because the build fails with "row ... is visible to the scan but not to the fetch".
+- Row r encoded as the TID of row r+1: 24 red.
+- `UNIQUE_CHECK_NO`: 3 red.
+- The unique-key lock on valid indexes only: 3 red.
+- No wait for the key lock before a unique insert: 1 red, the validate race.
+- Key locks taken with ready-but-not-valid indexes first instead of in index OID order: 1 red, the lock-order arm, which gets 40P01.
+- Pass 1 applying the delete vector as of a fresh snapshot: 1 red, because the reader older than the delete finds 0 of its 50 rows through the index.
+- `compact_rewrite` opening the table with `RowExclusiveLock` instead of `SHARE UPDATE EXCLUSIVE`: 1 red, its deadlock arm, because the verb runs during the build and the build then succeeds (its premise, that the verb waits, goes red too).
+- `recluster` opening the table with `RowExclusiveLock`: 1 red, its deadlock arm, in the same way.
+
+A rewrite verb run by hand during a build (#2341 review): `compact_rewrite` or `recluster` waits for the build's `SHARE UPDATE EXCLUSIVE` while its statement holds a snapshot, and after validate the build waits for that snapshot, so the two deadlock. The verb began waiting first, while validate was held, and its one deadlock check found no cycle, so the build is the side that fails (`40P01`), and it leaves an invalid index. The table keeps every live row. `docs/limitations.md` states it.
+- The pass-2 fetch returning only the index columns: 1 red, the partial index's answers.
+- An invalidated cache entry freed at once under a running key-lock loop: 3 red, because the lock-order and cache arms crash the backend, and the crash count with them.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_idle_heap_control` | heap control: CREATE INDEX CONCURRENTLY on an idle table leaves a valid index |
+| `test_idle_heap_control_answers` | heap control: on the idle table, an Index Only Scan and an Index Scan through it answer as a seq scan does (md5) |
+| `test_idle_columnar_valid` | CREATE INDEX CONCURRENTLY on an idle columnar table leaves a valid index |
+| `test_idle_same_rows_as_heap` | premise: the idle columnar table holds the same rows as its heap control |
+| `test_idle_columnar_answers` | on the idle columnar table, an Index Only Scan and an Index Scan through it answer as a seq scan does (md5) |
+| `test_phases_held` | the build is held in phase 1, core waits for the open writer in phase 2, and validate is held in phase 3 |
+| `test_phase_writes_landed` | premise: every write landed (phase 1, phase 3, the phase-3 delete, and the open writer's) |
+| `test_phases_heap_control_valid` | heap control: CREATE INDEX CONCURRENTLY with writes in each phase leaves a valid index |
+| `test_phases_columnar_valid` | CREATE INDEX CONCURRENTLY with writes in each phase leaves a valid columnar index |
+| `test_phases_same_rows_as_heap` | premise: the columnar table and its heap control hold the same rows after the writes |
+| `test_phases_heap_control_answers` | heap control: the index built with writes in each phase answers as a seq scan does, index-only and by fetch (md5) |
+| `test_phases_columnar_answers` | the columnar index built with writes in each phase answers as a seq scan does, index-only and by fetch (md5) |
+| `test_phases_fresh_index_agrees` | a fresh non-concurrent index over the same rows gives the same answers as the concurrent one |
+| `test_phases_heap_control_reader` | heap control: a snapshot newer than the reference snapshot finds through the index the rows deleted after it |
+| `test_phases_columnar_reader` | a snapshot newer than the reference snapshot finds through the columnar index the rows deleted after it |
+| `test_delete_after_reference_held` | the build is held in phase 1, and validate is held before its first row group until after the delete has committed |
+| `test_delete_after_reference_writes` | premise: the build-time insert and the delete during the validate hold both committed |
+| `test_delete_after_reference_valid` | a delete committed after the reference snapshot, before validate reads the row group, leaves a valid columnar index |
+| `test_delete_after_reference_reader` | a snapshot older than that delete finds through the columnar index the rows it deleted |
+| `test_delete_after_reference_answers` | the index built across that delete answers as a seq scan does, index-only and by fetch (md5) |
+| `test_partial_heap_control_valid` | heap control: CIC of a partial index whose predicate column is not an index column, with writes during the build, leaves a valid index |
+| `test_partial_columnar_valid` | CIC of a partial columnar index whose predicate column is not an index column, with writes during the build, leaves a valid index |
+| `test_partial_heap_control_answers` | heap control: that partial index answers as a seq scan does (md5) |
+| `test_partial_columnar_answers` | that partial columnar index holds exactly the rows its predicate admits: it answers as a seq scan does (md5) |
+| `test_partial_same_rows_as_heap` | premise: the partial-index columnar table holds the same rows as its heap control |
+| `test_unique_duplicate_heap_control` | heap control: CIC UNIQUE with a duplicate committed during the build fails (23505) and leaves an invalid index |
+| `test_unique_duplicate_columnar` | CIC UNIQUE on columnar with a duplicate committed during the build fails (23505) and leaves an invalid index, as heap does |
+| `test_unique_no_duplicate_heap_control` | heap control: CIC UNIQUE with inserts, updates, an insert then update of one key, and a deleted key reused during the build succeeds |
+| `test_unique_no_duplicate_columnar` | CIC UNIQUE on columnar with inserts, updates, an insert then update of one key, and a deleted key reused during the build succeeds |
+| `test_unique_answers` | the unique index built during those writes answers as a seq scan does (md5) |
+| `test_unique_same_rows_as_heap` | premise: the columnar table and its heap control hold the same rows after the unique-build writes |
+| `test_leftover_heap_control` | heap control: after a failed CIC UNIQUE, the invalid index left behind refuses duplicates (23505) and blocks only an inserter of the same key |
+| `test_leftover_columnar` | after a failed CIC UNIQUE on columnar, the invalid index left behind refuses duplicates (23505) and blocks only an inserter of the same key, as on heap |
+| `test_ready_inserters_heap_control` | heap control: while CIC UNIQUE waits for an older snapshot, a second inserter of a key another inserter holds mid-statement waits (55P03) |
+| `test_ready_inserters_columnar` | while CIC UNIQUE waits for an older snapshot, a second inserter of a key another inserter holds mid-statement waits (55P03), as on heap |
+| `test_validate_race_heap_control` | heap control: validate inserting a key that a mid-statement inserter holds waits for it, then fails (23505) |
+| `test_validate_race_columnar` | validate inserting a key that a mid-statement inserter holds waits for it, then fails (23505), as heap does |
+| `test_lock_order_heap_control` | heap control: two inserters of one row's keys in two unique indexes, one of them built concurrently meanwhile, serialize: one inserts, one fails (23505), no deadlock |
+| `test_lock_order_columnar` | two inserters of one row's keys in two unique columnar indexes, one of them built concurrently meanwhile, serialize: one inserts, one fails (23505), no deadlock |
+| `test_cache_invalidation_heap_control` | heap control: an inserter that waited out a conflict across an ANALYZE of the table inserts, in each of three rounds |
+| `test_cache_invalidation_columnar` | an inserter that waited for one unique index's key lock across an ANALYZE of the table computes the next index's plpgsql key and inserts, in each of three rounds |
+| `test_reindex_index_heap_control` | heap control: REINDEX INDEX CONCURRENTLY with writes in each phase leaves one valid index and no `_ccnew` |
+| `test_reindex_index_columnar` | REINDEX INDEX CONCURRENTLY with writes in each phase leaves one valid columnar index and no `_ccnew` |
+| `test_reindex_index_answers` | the index REINDEX INDEX CONCURRENTLY rebuilt answers as a seq scan does (md5) |
+| `test_reindex_table_heap_control` | heap control: REINDEX TABLE CONCURRENTLY with writes in each phase leaves both indexes valid and no `_ccnew` |
+| `test_reindex_table_columnar` | REINDEX TABLE CONCURRENTLY with writes in each phase leaves both columnar indexes valid and no `_ccnew` |
+| `test_reindex_table_answers` | both indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a seq scan does (md5) |
+| `test_reindexed_same_rows_as_heap` | premise: the reindexed columnar tables hold the same rows as their heap controls |
+| `test_reindex_concurrently_reclaims` | REINDEX INDEX CONCURRENTLY after a committed delete of most rows reclaims their entries, as heap's does |
+| `test_reindex_partitioned` | REINDEX TABLE CONCURRENTLY on a partitioned table with columnar and heap partitions leaves every index valid and no `_ccnew` |
+| `test_reindex_partitioned_answers` | the partition indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a seq scan does, index-only and by fetch (md5) |
+| `test_rewrite_during_build_waits` | two parameters, `compact_rewrite` and `recluster`: premise: the build is held in validate while the verb, run by hand, waits for the table's lock |
+| `test_rewrite_during_build_deadlocks` | two parameters: the verb run by hand during a concurrent build deadlocks with it; the build fails (40P01) and leaves its index invalid, and the verb succeeds |
+| `test_rewrite_during_build_keeps_rows` | two parameters: the table keeps its 17143 live rows across the verb |
+| `test_no_crash_during_the_concurrent_builds` | no backend terminated by signal during the scenarios |

@@ -3152,4 +3152,6 @@ guard_tests 931
 # the 55006 refusal and the refusal naming the table (108), a CLOSE control per verb (9) and the crash count, by
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
 # restated after the merge of origin/main adff2e31 (#2346): 8205 + 129 = 8334.
-cluster_tests 8334
+# restated after the merge of origin/main 6c098a75 (#2338): 8334 + 58 (#2341's test_index_concurrently.py and the
+# tests it adds to existing files; no cluster test file changed on both sides) = 8392.
+cluster_tests 8392
