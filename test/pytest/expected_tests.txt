@@ -402,7 +402,7 @@
 # steps, six orders and two fork masks, by collection over NO_CLUSTER: 931 tests collected.
 # guard_tests 931 -> 932 for #2343's CI: test_suite_accounting.py checks that every suite that moves
 # pgcolumnar_objstore.so is in runs_alone, by collection over NO_CLUSTER: 932 tests collected.
-guard_tests 932
+guard_tests 934
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
