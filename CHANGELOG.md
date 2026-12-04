@@ -57,6 +57,61 @@ true until the next version shipped.
   assert the values import; the Arrow fuzzer's corpus gains compressed and
   dictionary seeds.
 
+- `CREATE INDEX CONCURRENTLY`, `REINDEX INDEX CONCURRENTLY` and `REINDEX TABLE
+  CONCURRENTLY` work on a columnar table (#2099). Each raised `columnar: concurrent
+  index validate is not supported yet` and left an invalid index behind (a `_ccnew`
+  one for `REINDEX`, one more per attempt), so no index could be built or rebuilt
+  without blocking writes. The `index_validate_scan` callback now does core's third
+  phase: it reads the table under the reference snapshot, sorts the visible rows'
+  synthetic TIDs, merges them with the index's sorted TIDs, and fetches and inserts
+  each row the index lacks, with the unique check for a unique index. Core keeps
+  its own locks and waits. The unique-key lock (#5) now covers an index that is
+  ready but not yet valid, so two inserters of one key serialize during a
+  concurrent unique build, and the validate pass waits out an inserter that holds
+  the key it is inserting. A row's key locks are taken in index OID order in every
+  backend, so a unique index that becomes ready mid-flight cannot deadlock two
+  inserters. An inserter that computed a key through a plpgsql expression after
+  waiting for another index's key lock read the unique-index cache after an
+  invalidation of the table had freed it: `unrecognized node type: 0` (XX000)
+  or a segfault after an `ANALYZE` on main, with two valid unique indexes, and a
+  segfault when a concurrent build made the expression index valid meanwhile. An invalidated
+  cache entry is now freed only once no key-lock loop uses it. A developer setting,
+  `pgcolumnar.validate_hold_ms`, pauses the validate pass before it reads the first
+  row group, so a test can commit a delete the reference snapshot does not see.
+  docs/limitations.md, which now says to drop the invalid index a failed build
+  leaves. `test/index_concurrently.sh` and `test_index_concurrently.py`;
+  `am_contracts` now pins a valid index from `CREATE INDEX CONCURRENTLY` where it
+  pinned the refusal.
+- Hive partition columns are inferred from the path, by `read_parquet` and the
+  Parquet foreign table (#2107, the 1.0-alpha6 roadmap item). Over a tree written
+  as `year=2024/region=eu/part-0.parquet`, a `region` declared in the column list
+  failed as a column the file lacks, and `read_parquet` could not read it at all;
+  only the foreign table's `partition_columns` option read it. Now
+  `read_parquet(path, hive_partitioning => true)` and the table option
+  `hive_partitioning 'true'` read every declared column whose name is a
+  `key=value` directory below the path's root (for a glob, the literal part before
+  it). The value is percent-decoded, `__HIVE_DEFAULT_PARTITION__` is NULL, and the
+  text is cast to the declared type; a bad value raises the type's error with a
+  context line naming the column, the value and the file. A file missing a key
+  another file has is refused (HV004), and a file column with a key's name is
+  refused (42702), never silently overridden. It is opt-in, and off, the refusal
+  of a declared partition column now says the column is a Hive key and names the
+  option. On the foreign table a predicate on an inferred column prunes whole
+  files before they open (`Files`, `Files Pruned`), as on a declared one, locally
+  and over s3://. The option conflicts with `partition_columns` (HV021). The
+  foreign table's partition root for a glob path is now its literal head (with
+  any backslash quoting removed, as glob(3) removes it from the names it
+  returns), so a `key=value` component above it no longer sets a column. With
+  #2109's by-name binding, a partition column has no file column, so every
+  `match_by` skips it: by name it is never refused as missing, and by position it
+  is not counted among the leaf columns. `read_parquet(path, match_by,
+  hive_partitioning)` and a foreign table with both options combine the two.
+  Under `name_ci` a file column whose name differs from a key only in case
+  clashes with it (42702), since the key's column would bind it. docs/sql-reference.md,
+  docs/limitations.md, docs/how-to.md, docs/features.md, the roadmaps.
+  `test/parquet_hive_partitioning.sh` and `test_parquet_hive_partitioning.py`,
+  compared by md5 with pyarrow's own dataset read of the tree.
+
 - `pgcolumnar.parallel_copy` reads CSV and takes `COPY`'s options (#2110). It
   read COPY text format only, so a CSV file that `COPY ... (FORMAT csv)` loads
   failed on its first row, and a file with a header line could not be loaded.

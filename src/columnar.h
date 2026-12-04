@@ -315,6 +315,7 @@ extern int	pgcolumnar_flush_hold_ms;	/* dev/test: pause a flush before its row_g
 extern int	pgcolumnar_merge_hold_ms;	/* dev/test: pause merge_small_groups before its locks */
 extern int	pgcolumnar_vm_set_release_hold_ms;	/* dev/test: pause lazy VACUUM after a set (#2268) */
 extern int	pgcolumnar_delete_flush_hold_ms;	/* dev/test: pause a delete flush holding its group locks (#2268) */
+extern int	pgcolumnar_validate_hold_ms;	/* dev/test: pause a concurrent build's validate before its first group (#2099) */
 
 /*
  * The most bytes one row's values may take, uncompressed (#2178): 16 MiB under
@@ -1313,6 +1314,7 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  * uniqueness check catches the duplicate. See pgcolumnar_unique.c.
  * ------------------------------------------------------------------------- */
 extern void PgColumnarLockUniqueKeys(Relation rel, TupleTableSlot *slot);
+extern void PgColumnarWaitUniqueKey(Relation rel, Oid indexOid, TupleTableSlot *slot);
 extern void PgColumnarUniqueInit(void);
 
 /* -------------------------------------------------------------------------
