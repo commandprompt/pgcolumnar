@@ -35,6 +35,19 @@ true until the next version shipped.
   or a page index was read. docs/limitations.md, docs/sql-reference.md.
   `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
 
+- `pgcolumnar.create_rollup` and `refresh_rollup` accept a partitioned table
+  whose partitions are all columnar (#2112). A refresh folds each partition's
+  new row groups and reads only the partitions that have them. A partition that
+  is detached, dropped or moved to Parquet by `tier_partition` keeps its buckets
+  as history. A source the rollup cannot track, such as a heap table or a
+  partitioned table with a heap partition, is now refused before anything is
+  created (`0A000`, with a hint naming the partition), instead of failing late
+  with `42809`. A refresh and `rebase_rollup` lock every partitioned table in
+  the tree, so a partition attached into or detached from a sub-partitioned
+  partition waits for them. `rebase_rollup` keeps a retired partition retired,
+  so re-attaching it is still refused. `create_rollup` refuses a partitioned
+  source whose partition set the caller cannot lock, or a partition the caller
+  may not `SELECT` (`42501`).
 - `xmin`, `xmax`, `cmin` and `cmax` can be read from a columnar table (#2101).
   Each read failed with 0A000 "cannot retrieve a system column in this context",
   through every scan, the custom scan included. `xmin` is the ID of the
@@ -1097,9 +1110,34 @@ true until the next version shipped.
   133 ms for 4,000. The cache is now scoped to the top-level statement, and a
   wipe of a storage's metadata (the non-transactional `TRUNCATE` of a table
   created in the same transaction) retires it early. At 8,000 rows in one group
-  the writing trigger fetched 151,986 blocks of the table against 8,022 for a
-  body that does not write; it now fetches the same 8,022.
+  the writing trigger fetched 151,986 blocks of the table against 8,004 for an
+  empty trigger body; it now fetches 8,022.
   `test/nested_write_fetch_cache.sh` and `test_nested_write_fetch_cache.py`.
+- `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply `NOT NULL`,
+  `CHECK` and the partition constraint to each row, as an `INSERT` does (#2364).
+  They stored a row an `INSERT` refuses with 23502 or 23514. A row imported into
+  a partition outside its bound was then pruned from every query through the
+  parent. A stored generated column kept the file's value; it is now computed
+  from its expression. A violating row fails the call with the `INSERT`'s error
+  and DETAIL, and nothing from the call is stored. A `NOT ENFORCED` `CHECK` is
+  not applied. docs/limitations.md. `test/import_constraints.sh` and
+  `test_import_constraints.py`.
+
+- `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` fire the triggers and
+  check the foreign keys that `COPY FROM` fires and checks (#2367). With no index
+  on the target they checked no foreign key and fired no `AFTER` row trigger, so
+  a row an `INSERT` refuses with 23503 was stored. No target fired a `BEFORE` row
+  trigger or a statement trigger. `BEFORE` row triggers now run first and may
+  change or skip a row. A skipped row is not stored and not counted in the
+  result. The generated columns and the constraints are applied to the row the
+  trigger returns. `AFTER` row triggers, the foreign key checks, statement
+  triggers and transition tables behave as for `COPY FROM`, index or not. A
+  deferred foreign key is checked at commit. `WHEN`, `DISABLE TRIGGER` and
+  `session_replication_role` apply as they do for `COPY FROM`. An import into a
+  table with an index and a row trigger no longer ends with the WARNING
+  `resource was not closed: TupleDesc`. docs/limitations.md.
+  `test/import_triggers.sh` and `test_import_triggers.py`.
+
 - `pgcolumnar.stats`, `sort_status`, `maintenance_due`, `analyze` and `expire`
   refuse a partitioned table with `42809`, say it is a partitioned table, and hint
   to call them on each partition, naming `pg_partition_tree` (#2337). The first
@@ -1168,6 +1206,12 @@ true until the next version shipped.
   `test/iceberg_fdw_projection.sh` and `test_iceberg_fdw_projection.py`,
   `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
 
+- `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a
+  columnar table, and so does `currtid2()` (#2100). They failed with `0A000`
+  "get latest tid is not supported yet". The statement changes exactly the row the
+  cursor last returned, on every scan path. A columnar row keeps no link to its
+  updated version, so a second positioned update at one position, or one after a
+  concurrent committed update, changes nothing; `docs/limitations.md` lists these.
 - `pgcolumnar.compact_rewrite`, `recluster`, `recluster_hilbert`,
   `merge_small_groups`, `expire`, `vacuum`, `vacuum_sorted`, `cluster` and
   `cluster_hilbert` refuse a table that an open cursor of the same session

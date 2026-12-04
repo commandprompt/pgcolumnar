@@ -868,7 +868,7 @@ pgcolumnar_rewrite_partial_groups(Relation rel, double minDeletedFraction,
 		pfree(groups);
 	}
 
-	ris = PgColumnarIndexInsertBegin(rel, false);
+	ris = PgColumnarIndexInsertBegin(rel);
 	foreach(lc, cands)
 	{
 		RewriteCandidate *c = (RewriteCandidate *) lfirst(lc);
@@ -1209,7 +1209,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	tuplesort_performsort(tsort);
 
 	/* write the sorted rows back as fresh groups, with online index maintenance */
-	ris = PgColumnarIndexInsertBegin(rel, false);
+	ris = PgColumnarIndexInsertBegin(rel);
 
 	/*
 	 * Each group written below records the newest source among every listed
@@ -1799,7 +1799,7 @@ pgcolumnar_merge_small_groups_rel(Relation rel, double minFill)
 		memcpy(sorted, groups, sizeof(uint64) * ngroups);
 		qsort(sorted, ngroups, sizeof(uint64), uint64_cmp_asc);
 		lock_rewrite_groups(rel, storageId, sorted, ngroups);
-		ris = PgColumnarIndexInsertBegin(rel, false);
+		ris = PgColumnarIndexInsertBegin(rel);
 		for (r = 0; r < nruns; r++)
 			retired += merge_run(rel, ris, storageId, groups + runStart[r],
 								 firstRows + runStart[r], rowCounts + runStart[r],

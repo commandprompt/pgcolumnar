@@ -6631,7 +6631,8 @@ typedef struct PqInsertSinkArg
 {
 	Relation	rel;
 	CommandId	cid;
-	PgColumnarIndexInsertState *indexes;	/* NULL when the table has none */
+	PgColumnarImportState *ins; /* COPY FROM's INSERT path (#2364, #2367) */
+	int64		stored;			/* rows written: a BEFORE trigger may skip one */
 }			PqInsertSinkArg;
 
 static void
@@ -6639,19 +6640,14 @@ pq_insert_sink(TupleTableSlot *slot, void *arg)
 {
 	PqInsertSinkArg *a = (PqInsertSinkArg *) arg;
 
-	table_tuple_insert(a->rel, slot, a->cid, 0, NULL);
-
 	/*
-	 * table_tuple_insert writes the row and nothing else: index maintenance is
-	 * the executor's job, and there is no executor here. Without this the
-	 * imported rows are invisible to every index scan and a unique index accepts
-	 * duplicates (issue #153). tts_tid carries the row number the insert
-	 * assigned.
+	 * What COPY FROM does with the row (#2364, #2367): the BEFORE ROW triggers,
+	 * the stored generated columns and the constraints, then the write, the
+	 * index entries (#153) and the AFTER ROW triggers and foreign key checks.
+	 * table_tuple_insert alone does only the write.
 	 */
-	if (a->indexes != NULL)
-		PgColumnarIndexInsertRow(a->indexes, a->rel, slot->tts_values,
-							   slot->tts_isnull,
-							   PgColumnarItemPointerToRowNumber(&slot->tts_tid));
+	if (PgColumnarImportRow(a->ins, a->rel, slot, a->cid))
+		a->stored++;
 }
 
 static void
@@ -7292,8 +7288,8 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 
 	sinkarg.rel = rel;
 	sinkarg.cid = GetCurrentCommandId(true);
-	sinkarg.indexes = PgColumnarRelationHasIndexes(rel)
-		? PgColumnarIndexInsertBegin(rel, true) : NULL;
+	sinkarg.stored = 0;
+	sinkarg.ins = PgColumnarImportBegin(rel);
 	/* insert every resolved file's rows; the per-file decode is bounded by
 	 * fileCtx. Each file is bound against the target's descriptor, so a directory
 	 * whose files disagree with the table errors rather than importing garbage. */
@@ -7304,7 +7300,7 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 	{
 		MemoryContext old = MemoryContextSwitchTo(fileCtx);
 
-		total += pq_read_file_into((char *) lfirst(lc), tupdesc, slot,
+		(void) pq_read_file_into((char *) lfirst(lc), tupdesc, slot,
 								   pq_insert_sink, &sinkarg, NULL, 0,
 								   NULL, NULL, 0, false, NULL, 0, NULL, NULL,
 								   PQ_MATCH_POSITION, "pgcolumnar.import_parquet");
@@ -7313,8 +7309,10 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 	}
 	MemoryContextDelete(fileCtx);
 
-	if (sinkarg.indexes != NULL)
-		PgColumnarIndexInsertEnd(sinkarg.indexes);
+	PgColumnarImportEnd(sinkarg.ins);
+
+	/* the rows written, as COPY counts them: not those a BEFORE trigger skipped */
+	total = sinkarg.stored;
 
 	ExecDropSingleTupleTableSlot(slot);
 	/*

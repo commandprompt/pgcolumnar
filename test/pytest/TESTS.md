@@ -455,7 +455,11 @@ behaviour, the source of that number is named.
 - [407. test_utility_aborted_block.py: COMMIT or ROLLBACK of an aborted transaction block passes through the utility hook](#407-test_utility_aborted_blockpy-commit-or-rollback-of-an-aborted-transaction-block-passes-through-the-utility-hook)
 - [408. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table](#408-test_system_columnspy-xmin-xmax-cmin-and-cmax-on-a-columnar-table)
 - [409. test_partitioned_entry_points.py: read_projection, reconstruct_via_projection and import_arrow refuse a partitioned table with a hint](#409-test_partitioned_entry_pointspy-read_projection-reconstruct_via_projection-and-import_arrow-refuse-a-partitioned-table-with-a-hint)
-- [410. test_nested_write_fetch_cache.py: a row trigger whose body writes keeps its statement linear](#410-test_nested_write_fetch_cachepy-a-row-trigger-whose-body-writes-keeps-its-statement-linear)
+- [410. test_import_constraints.py: import_arrow and import_parquet apply NOT NULL, CHECK and the partition constraint](#410-test_import_constraintspy-import_arrow-and-import_parquet-apply-not-null-check-and-the-partition-constraint)
+- [411. test_import_triggers.py: import_arrow and import_parquet fire the triggers and check the foreign keys COPY FROM does](#411-test_import_triggerspy-import_arrow-and-import_parquet-fire-the-triggers-and-check-the-foreign-keys-copy-from-does)
+- [412. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar](#412-test_rollup_partitionedpy-rollups-over-a-partitioned-table-whose-partitions-are-columnar)
+- [413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned](#413-test_current_ofpy-update-and-delete--where-current-of-change-exactly-the-row-a-columnar-cursor-returned)
+- [414. test_nested_write_fetch_cache.py: a row trigger whose body writes keeps its statement linear](#414-test_nested_write_fetch_cachepy-a-row-trigger-whose-body-writes-keeps-its-statement-linear)
 
 ## 1. How to read a test in here
 
@@ -1467,6 +1471,8 @@ many times.
 | `test_a_name_defined_in_two_files_is_caught` | **removal proof**: the shape that defeats the argument, on a fixture |
 | `test_no_row_appears_twice_in_the_document` | a row that appears twice, name and description alike, is a copy a restate can leave behind. Every row whose first cell starts with a backticked name counts: one name, several, a name and a note, a file or a helper. One row per check under a repeated name is the layout, not a copy |
 | `test_a_row_that_appears_twice_is_caught` | **removal proof**: an identical row named, a cell of several names included; the one-row-per-check layout, a repeated table header and prose as **control** |
+| `test_every_table_row_is_whole` | every line that starts a table row ends one: it ends with `|` and has a cell, so no row is split over two lines with a fragment of code where its description should be (four rows of section 380 were) |
+| `test_a_split_row_is_caught` | **removal proof**: a row cut after a fragment and closed by a lone `|` on the next line is named, both lines; a fenced code block holding such lines, a one-column row and a separator as **control** |
 | `test_the_corpus_counts_are_reported_rather_than_written` | the counts move to the run's output, where they cannot go stale |
 | `test_a_fully_documented_corpus_reports_nothing_missing` | **control**: no false positive on a complete document |
 | `test_an_undocumented_test_is_named_rather_than_passed_over` | the exact shape that shipped: file named, one test inside it not |
@@ -16470,9 +16476,11 @@ Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 
 | `test_concurrent_first_writers_make_one_storage_row` | the table ends with one `pgcolumnar.storage` row |
 
 ## 380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved
-The twin of `test/moved_row_conflict.sh`, with the same 36 check names (#2166). `compact_rewrite`, `recluster` and `merge_small_groups` copy live rows to new row numbers, in row groups their own transaction writes, so a snapshot taken before the rewrite cannot see the copy. Core then read the conflicting row of an `INSERT ... ON CONFLICT DO NOTHING` at REPEATABLE READ or SERIALIZABLE as changed and raised 40001, where heap skips the insert. Each group a rewrite writes now records the newest xmin among the rows it copied (`row_group.source_xmin`), and `pgcolumnar_tuple_satisfies_snapshot` treats a moved row as its source when that xmin precedes the snapshot. One thread orders every step, so the twin needs no barrier. The arms answer OffgridwithJD's challenges on #2166.
+The twin of `test/moved_row_conflict.sh`, with the same 40 check names (#2166). `compact_rewrite`, `recluster` and `merge_small_groups` copy live rows to new row numbers, in row groups their own transaction writes, so a snapshot taken before the rewrite cannot see the copy. Core then read the conflicting row of an `INSERT ... ON CONFLICT DO NOTHING` at REPEATABLE READ or SERIALIZABLE as changed and raised 40001, where heap skips the insert. Each group a rewrite writes now records the newest xmin among the rows it copied (`row_group.source_xmin`), and `pgcolumnar_tuple_satisfies_snapshot` treats a moved row as its source when that xmin precedes the snapshot. One thread orders every step, so the twin needs no barrier. The arms answer OffgridwithJD's challenges on #2166.
 
 Removal proof, on PG 17 in the shell suite: dropping the "sources before the snapshot" test reddens seven checks, taking the oldest source instead of the newest two, dropping the epoch from the comparison one (across the wraparound), not carrying `source_xmin` through a second rewrite one, reading `row_group` on every call instead of only on the path that fails today one (the cost check: 5 scans where main makes 4), `merge_run` writing its groups without the stamp one, and never clearing the stamp after a rewrite one (a key the same transaction inserts afterwards is skipped; OffgridwithJD's review of #2323). Two guards in the rule have no arm that can redden them, because the only caller that reaches them already guarantees them: the group's own xmin being the only reason the row is invisible, and the copy being live under SnapshotSelf.
+
+A kept flush's rows (#2360, OffgridwithJD's S8 on #2354), measured on PG 18 cassert in both harnesses with the same names. A trigger's EXCEPTION block that counts the table flushes the writer's buffer under the block (#1360), and the block takes its id after a transaction that is still running at the snapshot. Main's source before #2354 raises a false 40001 on the moved row: the moved rows' source was the block's id, newer than the snapshot's xmin. Recording the block's id (`GetCurrentTransactionId()`) in place of the writer's, passing no writer id to the row group, or recording no writer id at append: 1 red each, the DO NOTHING arm. The two premises hold the order (writer < snapshot xmin <= the running transaction < block) and the move, so the arm cannot pass without them: with the running transaction ended before the snapshot, or with no trigger, the order premise is red.
 
 ### Every test
 
@@ -16498,6 +16506,10 @@ Removal proof, on PG 17 in the shell suite: dropping the "sources before the sna
 | `test_serializable_runs_late_row_still_fails[3]` | SERIALIZABLE run 3: a row committed after the snapshot and then moved still fails (40001) |
 | `test_late_row_moved_by_recluster_still_fails` | a row committed after the snapshot and moved by recluster with older rows still fails (40001) |
 | `test_old_row_beside_a_late_row_fails_conservatively` | an old row recluster moved beside a row committed after the snapshot fails too (40001), conservatively |
+| `test_heap_control_kept_flush_row_vacuum_does_not_fail` | heap control (kept flush): a concurrent VACUUM does not make DO NOTHING on a row from a kept flush fail |
+| `test_kept_flush_ids_are_ordered_around_the_snapshot` | premise (kept flush): the writer took its id before a transaction still running at the snapshot, and the flush's block took a newer one (writer < snapshot xmin <= that transaction < block) |
+| `test_kept_flush_row_moved` | premise (kept flush): compact_rewrite moved row 302 to a new row number |
+| `test_do_nothing_skips_a_moved_kept_flush_row` | REPEATABLE READ: DO NOTHING on a row from a kept flush that compact_rewrite moved skips, as heap does, though the flush's block took its id after the snapshot's xmin |
 | `test_merge_small_groups_moved_row_five` | premise: merge_small_groups moved row 5 to a new row number |
 | `test_do_nothing_skips_a_row_merge_small_groups_moved` | DO NOTHING on a row a concurrent merge_small_groups moved skips, as heap does |
 | `test_row_moved_twice_skips` | a row moved twice (compact_rewrite, then recluster) before the insert skips |
@@ -16509,14 +16521,10 @@ Removal proof, on PG 17 in the shell suite: dropping the "sources before the sna
 | `test_key_inserted_after_the_rewrite_in_its_transaction_fails` | a key the rewrite's own transaction inserts after the rewrite fails an older snapshot's DO NOTHING (40001), as on heap |
 | `test_source_group_catalog_row_frozen` | premise: VACUUM (FREEZE) froze the source group's catalog row (its xmin precedes relfrozenxid) |
 | `test_frozen_sources_skip` | DO NOTHING on a moved row whose sources are frozen skips |
-| `test_deleted_after_rewrite_ends_as_heap` | )],
-                 |
-| `test_wrap_cluster_wrote_in_epoch_zero` | ,
-                     |
-| `test_wrap_cluster_reached_epoch_one` | ,
-                     |
-| `test_do_nothing_skips_across_the_wraparound` | ,
-                     |
+| `test_deleted_after_rewrite_ends_as_heap` | a row deleted after the rewrite: DO NOTHING ends as on heap |
+| `test_wrap_cluster_wrote_in_epoch_zero` | premise: the wraparound cluster wrote the table in epoch 0, just below 2^32 |
+| `test_wrap_cluster_reached_epoch_one` | premise: the wraparound cluster is in epoch 1 and still reads the table |
+| `test_do_nothing_skips_across_the_wraparound` | across the xid wraparound, DO NOTHING on a row moved from an epoch-0 group skips |
 | `test_unmoved_conflict_reads_no_more_catalog` | DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3) |
 
 ## 381. test_set_tablespace.py: SET TABLESPACE moves a columnar table
@@ -17826,7 +17834,7 @@ Removal proof on PG 18 with assertions, the same names red in both harnesses: th
 
 ## 408. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table
 
-The twin of `test/system_columns.sh`, with the same 103 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. `INSERT` and `UPDATE ... RETURNING xmin` give the writer's id, at the top and in a savepoint, as an ORM's concurrency token needs. An AFTER ROW trigger's first read finds the row its own statement wrote. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
+The twin of `test/system_columns.sh`, with the same 105 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. `INSERT` and `UPDATE ... RETURNING xmin` give the writer's id, at the top and in a savepoint, as an ORM's concurrency token needs. An AFTER ROW trigger's first read finds the row its own statement wrote. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
 
 Removal proof, measured on PG 18 in both harnesses with the same red sets. Each mutant was a clean build:
 
@@ -17844,6 +17852,7 @@ Removal proof, measured on PG 18 in both harnesses with the same red sets. Each 
 - The reader's id, or the top transaction's, in place of the owner's: 1 red each, the EXCEPTION-block arm and the savepoint arm.
 - No id assigned before the append in `tuple_insert`, `multi_insert` or `tuple_update`: 1 red each, the savepoint, COPY and UPDATE arms. In `tuple_insert` the two kept-flush arms redden too, 3 red.
 - A kept flush (#1360) whose row group does not record the writer's id: 4 red, the kept-flush arms. Recording the top transaction's id instead: 2 red, the two whose writer is a savepoint. A trigger's EXCEPTION block that counts the table flushes the writer's buffer under the block, so the group's own xmin is the block's.
+- A writer in savepoint b inside savepoint a (#2362, OffgridwithJD's S9 on #2354): recording the outermost savepoint below the top transaction in place of the writer reads a's id, 1 red, the nested arm. Recording the top transaction's id, or the block's, or no writer id: it reddens too. Each savepoint writes a heap marker row, and the arm requires b, a and the top transaction to differ, so it is red if b writes no marker or a's marker is written at the top.
 
 The heap controls, the two tripwires and the crash count are never red, because no change to columnar can redden them.
 
@@ -17909,6 +17918,8 @@ The heap controls, the two tripwires and the crash count are never red, because 
 | `test_trigger_kept_flush_savepoint_writer_on_heap_premise` | premise: on heap, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table gives the savepoint's id, not the top transaction's, in a block that commits and in one that rolls back, each the row's later xmin |
 | `test_trigger_kept_flush_savepoint_writer_block_commits_on_columnar` | on columnar, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table, flushing the buffer under the block, gives the savepoint's id, not the top transaction's or the block's, and so does the row's later xmin |
 | `test_trigger_kept_flush_savepoint_writer_block_rolls_back_on_columnar` | on columnar, the same savepoint writer's row read in an EXCEPTION block that then rolls back gives the savepoint's id, not the top transaction's or the aborted block's, and so does the row's later xmin |
+| `test_trigger_kept_flush_nested_savepoint_writer_on_heap_premise` | premise: on heap, the row of a writer in savepoint b inside savepoint a, read in a trigger's EXCEPTION block that counts the table, gives b's id, not a's or the top transaction's, and so does the row's later xmin |
+| `test_trigger_kept_flush_nested_savepoint_writer_block_commits_on_columnar` | on columnar, the row of a writer in savepoint b inside savepoint a, read in a trigger's EXCEPTION block that counts the table, flushing the buffer under the block, gives b's id, not a's, the top transaction's or the block's, and so does the row's later xmin |
 | `test_parallel_seq_scan_premise` | premise: the parallel read of pp_c is a Parallel Seq Scan |
 | `test_parallel_seq_scan_digest` | on columnar, a Parallel Seq Scan gives heap's id:xmin digest |
 | `test_tablesample_premise` | premise: TABLESAMPLE SYSTEM (100) on pp_c is a Sample Scan |
@@ -17938,7 +17949,252 @@ Removal proof, in both harnesses on PG 18 with assertions, with the same names r
 | `test_read_arrow_routes_the_rows` | premise: read_arrow routes the file's rows to the partition of q, as the hint says |
 | `test_import_arrow_refuses_a_parent_using_pgcolumnar` | import_arrow on a parent USING pgcolumnar is refused the same way |
 
-## 410. test_nested_write_fetch_cache.py: a row trigger whose body writes keeps its statement linear
+## 410. test_import_constraints.py: import_arrow and import_parquet apply NOT NULL, CHECK and the partition constraint
+
+The twin of `test/import_constraints.sh`, by the same names (#2364). Both importers wrote each row with `table_tuple_insert` and nothing before it, so a row an ordinary `INSERT` refuses with 23502 or 23514 was stored: a NULL in a `NOT NULL` column, a value outside a `CHECK`, a row outside the bound of the partition it was imported into, which queries through the parent then prune. A stored generated column kept the file's value. Each row now goes through `ExecComputeStoredGenerated`, `ExecConstraints` and `ExecPartitionCheck` on a `ResultRelInfo` of the target, on the conditions `CopyFrom` uses, before it is written.
+
+The bad file's first row satisfies every constraint and its second breaks each one, so a check of the first row only passes it, and a refused import that kept the first row shows it. For each kind the oracle is an ordinary `INSERT` of the second row into the same table, compared as SQLSTATE, message, DETAIL and the table's row count after: `NOT NULL`, a column `CHECK`, a two-column `CHECK`, a `CHECK` added `NOT VALID`, a `NO INHERIT` `CHECK`, a partition, a partition whose own bound admits the row and whose parent's does not, and (`import_parquet` only) a heap table. A role that may insert into the table and not read it gets the same DETAIL. A domain-typed column is refused by both importers before a row is read. On PostgreSQL 18 a `NOT ENFORCED` `CHECK` is not applied and a `NOT NULL ... NOT VALID` is; those six checks decline on 15 to 17. The good file then imports into every table, and its rows in the two partitions are visible through their parents.
+
+Removal proof, PG 18, both harnesses, the same names red: main's importers (d7956d1a) redden 23 checks (21 on PG 15). Mutants of `PgColumnarImportCheckRow`, each red by the same names in both harnesses: `ExecPartitionCheck` dropped reddens the four partition refusals and the two parent-visibility arms. `ExecConstraints` replaced by a NOT NULL-only loop reddens the 13 `CHECK` and `NOT VALID` refusals and the two DETAIL arms. The checks applied to the first row of each call only reddens all 23. Every `CHECK` evaluated, `NOT ENFORCED` ones too, reddens the two `ne` arms. `ExecComputeStoredGenerated` dropped reddens the two generated-column arms. The inserted columns not set in the range table reddens the two DETAIL arms. The partition check inverted reddens the four partition refusals, the two good-file arms and the two parent-visibility arms.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_bad_file_rows` | premise: the bad file's first row satisfies every constraint and its second breaks them |
+| `test_nv_holds_a_row_its_constraint_does_not` | premise: nv holds a row its NOT VALID constraint does not hold for, and the constraint is not validated |
+| `test_ni_is_no_inherit` | premise: ni's constraint is NO INHERIT |
+| `test_an_insert_of_the_bad_row_is_refused[t]` | premise: an ordinary INSERT of the bad row into T is refused (nn, ck, mc, nv, ni, b1, s11, hp) |
+| `test_s11_is_refused_by_its_parents_bound` | premise: an ordinary INSERT into s11 is refused by the bound of its parent s1, not its own |
+| `test_import_refuses_the_bad_row_as_insert_does[t-imp]` | import_IMP into T refuses the bad row as an INSERT does, and stores nothing |
+| `test_import_parquet_into_a_heap_table_refuses_the_bad_row` | import_parquet into a heap table refuses the bad row as an INSERT does, and stores nothing |
+| `test_an_insert_by_an_insert_only_role_shows_the_row` | premise: an INSERT by a role that may insert into nn and not read it shows the failing row |
+| `test_import_by_an_insert_only_role_shows_the_same_detail[imp]` | import_IMP by that role refuses the bad row with the same DETAIL as its INSERT |
+| `test_a_domain_typed_column_is_refused[imp]` | import_IMP refuses a domain-typed column before reading a row |
+| `test_an_insert_into_a_not_enforced_check_succeeds` | premise: an ordinary INSERT of the bad row into ne, whose CHECK is NOT ENFORCED, succeeds |
+| `test_an_insert_into_a_not_valid_not_null_is_refused` | premise: an ordinary INSERT of the bad row into nnv, whose NOT NULL is NOT VALID, is refused |
+| `test_import_into_a_not_enforced_check_stores_both_rows[imp]` | import_IMP into ne stores both rows, as its CHECK is NOT ENFORCED |
+| `test_import_into_a_not_valid_not_null_refuses_the_bad_row[imp]` | import_IMP into nnv refuses the bad row as an INSERT does, and stores nothing |
+| `test_an_insert_computes_the_generated_column` | premise: an ordinary INSERT of the bad file's rows into gh computes w as 50 and -99 |
+| `test_import_computes_the_generated_column[imp]` | import_IMP into g computes the stored generated column, as INSERT does |
+| `test_the_good_file_imports_into_every_table[imp]` | import_IMP of the good file stores both rows in every constrained table |
+| `test_the_partition_rows_are_visible_through_the_parents[imp]` | the rows import_IMP stored in b1 and s11 are visible through their parents b and s |
+| `test_the_good_file_imports_into_a_heap_table` | import_parquet of the good file into a heap table with a CHECK stores both rows |
+
+## 411. test_import_triggers.py: import_arrow and import_parquet fire the triggers and check the foreign keys COPY FROM does
+
+The twin of `test/import_triggers.sh`, by the same names (#2367). The importers called `ExecARInsertTriggers` only from their index maintenance, so with no index on the target no foreign key was checked and no `AFTER` row trigger fired, and a row an `INSERT` refuses with 23503 was stored. Nothing called `ExecBRInsertTriggers`, `ExecBSInsertTriggers` or `ExecASInsertTriggers`. With an index and a row trigger the transaction ended with `WARNING: resource was not closed: TupleDesc`. Each row now goes through what `CopyFrom` does with it, in its order: the `BEFORE` row triggers, the stored generated columns, the constraints, the write, the index entries and `ExecARInsertTriggers`, between the statement triggers and inside an after-trigger query level of the import's own.
+
+The file holds four rows. The `BEFORE` row trigger skips id 2 and multiplies v by 100 for id 3, so a correct load stores 1=10, 3=3000 and 4=40 and returns 3. The oracle for each behaviour is `COPY FROM` of the same rows into a heap table of the same shape with the same triggers, compared as the count, the trigger events in order and the rows stored, and each oracle is asserted as a premise. The arms cover every trigger kind (statement, `BEFORE` and `AFTER` row, a transition table) on a target with no index and on one with an index, an empty file, a directory of two Parquet files as one statement, an immediate foreign key with and without an index, a deferred one checked at commit, a `BEFORE` trigger that breaks a `CHECK` and one that skips the row a `CHECK` refuses, a generated column computed from the trigger's row, a text column the trigger rewrote, a partition named directly, a partition whose own `BEFORE` trigger moves a row outside its bound, `WHEN`, `DISABLE TRIGGER`, `ENABLE ALWAYS` and `ENABLE REPLICA` with and without `session_replication_role = replica`, and the absence of any WARNING to the client or in the server log. A refusal is compared with an ordinary `INSERT` of the refused row into the same table, as SQLSTATE, message, DETAIL and the row count after.
+
+Removal proof, PG 18 with cassert, both harnesses, the same names red: #2365's head (`c9cfc853`) reddens 31 of the 54 checks. Mutants, each red by the same names in both harnesses: `ExecARInsertTriggers` called only when the target has an index (the shape before #2367) reddens 15. `ExecBRInsertTriggers` not called reddens 15. `ExecARInsertTriggers` called twice with an index reddens the two `ati` arms. A row the trigger skipped still written reddens 10. The constraints applied before the `BEFORE` triggers reddens the six `ckb`, `cks` and `gb` arms. The statement triggers not called reddens 9. No transition capture reddens 5. `ExecResetTupleTable` dropped reddens the two WARNING arms. The skipped row counted reddens 9. No state for a target that has only triggers reddens 15. The partition constraint checked before the `BEFORE` triggers reddens the two `pm1` arms. The per-tuple memory reset after the `BEFORE` triggers, before the row is written, reddens the two `tb` arms on an assert build, which stored empty strings.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_copy_into_a_heap_table_fires_every_trigger` | premise: COPY FROM into a heap table fires the statement, row and transition-table triggers, skipping row 2 and storing row 3 as the trigger changed it |
+| `test_import_without_an_index_fires_every_trigger[i]` | import_IMP into at, with no index, fires every trigger as COPY FROM does and returns the rows it stored |
+| `test_import_with_an_index_fires_every_trigger_once[i]` | import_IMP into ati, with an index, fires every trigger as COPY FROM does, each AFTER ROW trigger once |
+| `test_copy_of_an_empty_file_fires_the_statement_triggers` | premise: COPY FROM an empty file into a heap table fires each statement trigger once |
+| `test_import_of_an_empty_file_fires_the_statement_triggers[i]` | import_IMP of an empty file fires each statement trigger once, as COPY FROM does |
+| `test_insert_select_fires_each_statement_trigger_once` | premise: an INSERT ... SELECT of two copies of the rows into a heap table fires each statement trigger once and each row trigger per row |
+| `test_import_parquet_of_a_directory_is_one_statement` | import_parquet of a directory of two files fires each statement trigger once, as one INSERT does |
+| `test_copy_into_a_heap_table_checks_the_foreign_key` | premise: COPY FROM into a heap table refuses the row whose key is not in the referenced table |
+| `test_import_checks_the_foreign_key[t-i]` | import_IMP into T refuses the row with no referenced key as an INSERT does, and stores nothing (fk, fki) |
+| `test_import_stores_rows_that_satisfy_the_foreign_key[i]` | import_IMP into fk4, whose foreign key every row satisfies, stores every row |
+| `test_copy_into_a_heap_table_defers_the_foreign_key` | premise: a heap table's deferred foreign key refuses COPY FROM at COMMIT, and not when the key arrives before it |
+| `test_import_defers_the_foreign_key_to_commit[i]` | import_IMP into fkd, whose foreign key is deferred, is refused at COMMIT as an INSERT is |
+| `test_import_commits_when_the_key_arrives_before_commit[i]` | import_IMP into fkd commits when the missing key is inserted before COMMIT |
+| `test_copy_refuses_the_row_the_before_trigger_broke` | premise: COPY FROM into a heap table refuses the row its BEFORE trigger raised past the CHECK |
+| `test_copy_stores_the_file_when_the_before_trigger_skips_the_bad_row` | premise: COPY FROM into a heap table stores the file when its BEFORE trigger skips the one row the CHECK refuses |
+| `test_copy_computes_the_generated_column_after_the_before_trigger` | premise: COPY FROM into a heap table computes the generated column from the row the BEFORE trigger returned |
+| `test_import_refuses_the_row_the_before_trigger_broke[i]` | import_IMP into ckb refuses the row its BEFORE trigger raised past the CHECK, as an INSERT does |
+| `test_import_checks_after_the_before_trigger_skips[i]` | import_IMP into cks stores the file, its BEFORE trigger skipping the one row the CHECK refuses |
+| `test_import_computes_the_generated_column_after_the_before_trigger[i]` | import_IMP into gb computes the generated column from the row the BEFORE trigger returned, as COPY FROM does |
+| `test_copy_stores_the_text_the_before_trigger_rewrote` | premise: COPY FROM into a heap table stores the text its BEFORE trigger rewrote |
+| `test_import_stores_the_text_the_before_trigger_rewrote[i]` | import_IMP into tb stores the text its BEFORE trigger rewrote, as COPY FROM does |
+| `test_copy_into_a_partition_fires_its_triggers` | premise: COPY FROM into a heap partition fires its own statement trigger and the row triggers it inherited, and not its parent's statement trigger |
+| `test_import_into_a_partition_fires_its_triggers[i]` | import_IMP into the partition pp1 fires the triggers COPY FROM into it fires |
+| `test_copy_refuses_the_row_the_before_trigger_moved_out_of_the_partition` | premise: COPY FROM into a heap partition refuses the row its BEFORE trigger moved outside the bound of the partition |
+| `test_import_refuses_the_row_the_before_trigger_moved_out_of_the_partition[i]` | import_IMP into the partition pm1 refuses the row its BEFORE trigger moved outside the bound, as an INSERT does |
+| `test_copy_honours_when` | premise: COPY FROM into a heap table fires a row trigger only for the rows its WHEN condition holds for |
+| `test_copy_skips_disabled_and_replica_triggers` | premise: COPY FROM into a heap table fires neither the disabled trigger nor the REPLICA one |
+| `test_copy_under_replica_fires_always_and_replica_triggers` | premise: COPY FROM into a heap table under session_replication_role replica fires the ALWAYS and REPLICA triggers only |
+| `test_copy_under_replica_skips_the_foreign_key` | premise: COPY FROM into a heap table under session_replication_role replica does not check the foreign key |
+| `test_import_honours_when[i]` | import_IMP into wt fires a row trigger only where its WHEN condition holds, as COPY FROM does |
+| `test_import_skips_disabled_and_replica_triggers[i]` | import_IMP into dt fires neither the disabled trigger nor the REPLICA one, as COPY FROM does |
+| `test_import_under_replica_fires_what_copy_fires[i]` | import_IMP into dt under session_replication_role replica fires the triggers COPY FROM fires |
+| `test_import_under_replica_skips_the_foreign_key[i]` | import_IMP into fk under session_replication_role replica does not check the foreign key, as COPY FROM does not |
+| `test_import_leaves_no_resource_unclosed[i]` | import_IMP into a table with an index and a row trigger raises no WARNING, to the client or in the server log |
+
+## 412. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar
+
+The twin of `test/rollup_partitioned.sh`, with the same 87 check names (#2112). `create_rollup` took only a single columnar table, and failed late on a partitioned one, with 42809 from inside its catalog insert. A recorded row group is now a (storage id, group number) pair with the leaf that held it, since a partitioned source's leaves number their groups alike. Refresh reads new rows one TID range per group from that leaf, with one arm per leaf that has new groups, and holds the partition set with `LOCK TABLE ONLY ... SHARE UPDATE EXCLUSIVE` on the parent. `pgcolumnar.rollup_leaf` records every leaf tracked: a leaf that leaves the tree is retired and its buckets kept as history; a re-attached retired leaf, a rewritten leaf, a heap leaf and a Parquet leaf the rollup never tracked are refused. `pgcolumnar.rollup_source_leaves`, which lists a source's leaves, carries the bar its siblings `rollup_source_groups` and `rollup_source_retired` carry: the calling role must be able to SELECT the source. A private database.
+
+Removal proof, in both harnesses: on main's SQL the phase-1 arms are red (42809, no hint, from the catalog insert) and every partitioned arm cannot run. On PG 16, each mutant a `make clean` build: groups matched by number alone when finding new ones, 5 red; changed groups matched by number alone, 1 red (11858 rows recomputed for the leaf's 3456: the colliding leaves' groups are recomputed too); a removed leaf's groups not retired, 3 red; a re-attached retired leaf not refused, 1 red; the Parquet bound match ignored, 2 red; a rewritten leaf not refused, 1 red; no lock on the parent, 1 red (the ATTACH to the source with no default partition does not wait); an arm for every leaf, 1 red (500 leaves read for 2). The lock arms first targeted a source with a default partition, where the ATTACH waits on the default's validation lock with or without the parent lock; the arm moved to a source without one. With `require_caller_select` left out of `rollup_source_leaves` (B1), 1 red in both harnesses: another role lists the leaves. On main's SQL both bar arms raise 42883, since the function is new.
+
+Review round (B2, B3 and the privilege point on #2339): 18 checks more. On `03b39c9b`'s SQL, 11 of them are red in both harnesses, the same names. `make clean` mutants on PG 17, each red in both harnesses under the same names: the refresh locks only the root (6 red), rebase_rollup takes no tree lock (1), rebase forgets retired leaves (1), create_rollup tries no lock (3), one locking pass without relisting (1). The sub-level DETACH CONCURRENTLY arm is green on `03b39c9b` too: DETACH CONCURRENTLY already waits for the AccessShare that listing the tree takes, so it guards against a regression and does not show B2.
+
+Review round B4 on #2339: 5 checks more. The refresh locks its tree with `LOCK TABLE ONLY`, so a `VACUUM` of a leaf during a paused refresh runs at once under a 300 ms `lock_timeout`; with `ONLY` removed (N1), it and the check that the paused refresh holds no leaf go red. A session holds `m`, the refresh waits for `m`, then the session asks for `m_d5` and gets it, with `deadlock_timeout` at 200 ms on both sides; with the children locked before the parents (N2), that arm goes red with 40P01. Both mutants are `make clean` builds on PG 18, each red in sh and py under the same names.
+
+Review rounds B5 to B7 on #2339: 8 checks more. The partitioned member `n_old` is created before `o` and attached to it, so it has the lower OID, and its name sorts before `o`'s; a premise holds both. The same handshake then runs against `refresh_rollup`, `rebase_rollup` and `create_rollup` of a second rollup over `o`, each with its own "saw it waiting" premise, since each function has its own copy of the lock loop. `make clean` mutants on PG 18, each red in sh and py under the same names: the lock ordered by relid alone, its level dropped, in `refresh_rollup` only (1 red), in `create_rollup` only (1), in `rebase_rollup` only (1); all three ordered by the member's name, `relid::text` (3). Each RELID mutant reddens only its own function's arm.
+
+Review rounds B8 and B9 on #2339: 5 checks more. `rebase_rollup` lists the tree again while an ATTACH under `m_d5` holds it, as the refresh does. It waits, and then holds `m`, `m_d5` and `m_d5x`. With its loop taking one pass, the last check goes red. `create_rollup` now also requires `SELECT` on each partition, because a refresh reads each partition's row groups, which takes `SELECT` on the table. A role with `SELECT` and `UPDATE` on `lp` and nothing on `lp_1` is refused up front (42501, with a hint), and refreshes once granted `SELECT` on `lp_1`. A role with `SELECT` on only `lp_1`'s `ts` column is refused too. Mutants on PG 18, red in both harnesses under the same names: no partition check, or a check on the parent only, turn 2 red each. A column-level or any-column check turns 1 red each, the column-only role.
+
+Review round B10 on #2339: 4 checks more. `lp` has one partition, so a check of only the first partition, or of only those directly under the source, passed every arm. `lq` has two, the second a partitioned table holding `lq_2a`, and a premise holds that shape. A role with every grant but SELECT on `lq_2a` is refused up front, and the message names `lq_2a`; once granted, it creates and refreshes. The source's owner is refused too once `lq_2a` belongs to another role that grants it nothing. On PG 18, `make clean` each, in both harnesses under the same names: only the first partition (MFIRST) and only level 1 (MLEVEL1) each turn 2 red, skipping the check for the source owner's role (MOWNERSKIP) 1, and UPDATE in place of SELECT (MUPD) 4. MUPD reddened what was a premise, "a role that may only SELECT a columnar table creates and refreshes a rollup over it": a plain table's own leaf is checked too, so it reads the code under test and is now a check.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_heap_leaf_source_has_two_leaves_holding_rows` | premise: the heap-leaf source has a columnar leaf and a heap leaf, each holding rows |
+| `test_a_heap_source_is_refused_up_front` | a heap source is refused up front: 0A000, a hint, and not from the catalog insert |
+| `test_a_partitioned_source_with_a_heap_leaf_is_refused_up_front` | a partitioned source with a heap leaf is refused up front: 0A000, a hint, and not from the catalog insert |
+| `test_the_refusal_names_the_heap_leaf` | and the refusal names the heap leaf |
+| `test_a_refused_source_leaves_no_rollup_behind` | a refused source leaves no rollup behind: no catalog row, no view, no partials table |
+| `test_every_leaf_holds_more_than_one_row_group` | premise: every leaf holds rows in more than one row group |
+| `test_the_leaves_row_group_numbers_collide` | premise: the leaves' row group numbers collide |
+| `test_create_rollup_accepts_a_partitioned_table` | create_rollup accepts a partitioned table whose partitions are columnar |
+| `test_the_first_refresh_folds_every_row_of_every_leaf` | the first refresh of the partitioned rollup folds every row of every leaf |
+| `test_the_partitioned_rollup_equals_a_recompute` | and the partitioned rollup equals a full recompute over the parent |
+| `test_a_second_refresh_folds_nothing` | a second refresh with nothing new folds nothing |
+| `test_a_refresh_after_appends_folds_the_appended_rows` | a refresh after appends to the old leaves folds exactly the appended rows |
+| `test_after_appends_the_rollup_equals_a_recompute` | and the partitioned rollup still equals a full recompute |
+| `test_the_new_partition_holds_its_rows` | premise: the partition created after the rollup holds the 721 new rows |
+| `test_a_refresh_folds_a_new_partition` | a refresh folds the rows of a partition created after the rollup |
+| `test_with_the_new_partition_the_rollup_equals_a_recompute` | and the rollup with the new partition equals a full recompute |
+| `test_deletes_in_one_leaf_recompute_only_that_leaf` | after deletes in one leaf, a refresh recomputes that leaf's rows and no other leaf's |
+| `test_after_deletes_the_rollup_equals_a_recompute` | after deletes in one leaf, a refresh brings the rollup back to a full recompute |
+| `test_sub_partitions_and_the_default_hold_rows` | premise: both sub-partitions and the default partition hold rows |
+| `test_a_refresh_folds_sub_partitions_and_the_default` | a refresh folds the rows of a sub-partitioned partition's leaves and of the default partition |
+| `test_with_sub_partitions_the_rollup_equals_a_recompute` | and with sub-partitions and a default partition the rollup equals a full recompute |
+| `test_after_a_detach_a_refresh_recomputes_nothing` | after a partition is detached, a refresh recomputes nothing |
+| `test_the_detached_days_buckets_are_kept` | and the detached day's buckets are kept as history |
+| `test_the_days_still_attached_equal_a_recompute` | and the days still attached equal a recompute |
+| `test_reattaching_a_history_partition_is_refused` | re-attaching a partition whose buckets are history is refused, with the rebase hint |
+| `test_after_a_drop_a_refresh_recomputes_nothing` | after a partition is dropped, a refresh recomputes nothing |
+| `test_the_dropped_days_buckets_are_kept` | and the dropped day's buckets are kept as history |
+| `test_vacuum_full_gives_a_new_storage_id` | premise: VACUUM FULL gives the partition a new storage id |
+| `test_a_refresh_after_a_rewrite_is_refused` | a refresh after a partition was rewritten is refused, naming the partition |
+| `test_after_rebase_a_refresh_folds_nothing` | and after rebase_rollup a refresh folds nothing |
+| `test_after_rebase_a_history_partition_reattached_is_still_refused` | after rebase_rollup, re-attaching a partition whose buckets are history is still refused, naming it |
+| `test_a_refresh_after_a_heap_attach_is_refused` | a refresh after a heap partition is attached is refused, naming it |
+| `test_the_direct_parquet_partition_holds_rows` | premise: the Parquet partition attached directly holds rows |
+| `test_a_refresh_after_an_untracked_parquet_attach_is_refused` | a refresh after a Parquet partition the rollup never tracked is attached is refused, naming it |
+| `test_tier_partition_moves_a_tracked_partition` | premise: tier_partition moves a tracked partition to Parquet |
+| `test_after_tiering_a_refresh_recomputes_nothing` | after a tracked partition is tiered to Parquet, a refresh recomputes nothing |
+| `test_the_tiered_days_buckets_are_kept` | and the tiered day's buckets are kept |
+| `test_a_later_append_still_folds` | and a later append to another partition still folds |
+| `test_a_drop_during_a_paused_refresh_waits` | a DROP of a tracked partition during a paused refresh waits for it, and neither deadlocks |
+| `test_the_next_refresh_keeps_the_dropped_partitions_buckets` | and the next refresh keeps the dropped partition's buckets, recomputing nothing |
+| `test_m_d5_is_a_partitioned_member` | premise: m_d5 is a partitioned member of the source, not a leaf |
+| `test_a_refresh_holds_every_partitioned_member` | a refresh holds every partitioned member of its source until commit, the sub-partitioned one too |
+| `test_rebase_holds_every_partitioned_member` | and so does rebase_rollup |
+| `test_an_attach_into_a_sub_partition_during_a_paused_refresh_waits` | an ATTACH into a sub-partitioned partition during a paused refresh waits for it, and neither deadlocks |
+| `test_the_next_refresh_folds_the_partition_attached_one_level_down` | and the next refresh folds the rows of the partition attached one level down |
+| `test_a_detach_concurrently_out_of_a_sub_partition_during_a_paused_refresh_waits` | a DETACH CONCURRENTLY out of a sub-partitioned partition during a paused refresh waits for it, and neither deadlocks |
+| `test_the_next_refresh_keeps_the_sub_detached_buckets` | and the next refresh keeps its buckets as history, recomputing nothing |
+| `test_a_refresh_waits_for_an_attach_under_m_d5` | a refresh waits for an ATTACH under m_d5 that took m_d5's lock first |
+| `test_a_member_attached_while_the_refresh_waits_is_locked_too` | a partitioned partition attached under a parent while the refresh waits for that parent is locked too |
+| `test_rebase_waits_for_an_attach_under_m_d5` | rebase_rollup waits for an ATTACH under m_d5 that took m_d5's lock first |
+| `test_a_member_attached_while_rebase_waits_is_locked_too` | a partitioned partition attached under a parent while rebase_rollup waits for that parent is locked too |
+| `test_a_second_rollup_over_the_sub_tree_folds` | premise: a second rollup, over the sub-tree m_d5, folds its leaf's rows |
+| `test_overlapping_refreshes_m_first` | a paused refresh over m and a refresh over its sub-tree m_d5 beside it: the second waits, and neither deadlocks |
+| `test_overlapping_refreshes_m5_first` | and the other way round: a paused refresh over m_d5 and a refresh over m beside it |
+| `test_no_backend_crashed_in_the_overlapping_refreshes` | and no backend was terminated by a signal during the overlapping refreshes |
+| `test_m_d2_is_a_leaf` | premise: m_d2 is a leaf of m |
+| `test_the_paused_refresh_holds_the_partitioned_members` | the paused refresh holds the partitioned members of m and no leaf |
+| `test_a_leaf_vacuum_runs_beside_a_paused_refresh` | a VACUUM of a leaf during a paused refresh runs at once (no lock_timeout, 55P03) |
+| `test_the_paused_refresh_beside_the_vacuum_succeeds` | and the paused refresh beside it succeeds |
+| `test_root_first_order_does_not_deadlock` | a session holding m, then asking for m_d5 while a refresh waits for m, gets it, and neither deadlocks (40P01) |
+| `test_the_session_saw_the_refresh_waiting_for_m` | premise: the session holding m saw the refresh waiting for m before it asked for m_d5 |
+| `test_n_old_is_older_than_its_parent_and_sorts_first` | premise: n_old, a partitioned member of o, is older than o (a lower OID) and its name sorts before o's, as a table staged and then attached may |
+| `test_the_session_saw_the_refresh_waiting_for_o` | premise: the session holding o saw the refresh waiting for o before it asked for n_old |
+| `test_root_first_order_holds_for_a_member_older_than_its_parent` | a session holding o, then asking for n_old, a member older than o whose name sorts first, while a refresh waits for o, gets it, and neither deadlocks (40P01) |
+| `test_the_session_saw_rebase_rollup_waiting_for_o` | premise: the session holding o saw rebase_rollup waiting for o before it asked for n_old |
+| `test_root_first_order_holds_for_rebase_rollup` | a session holding o, then asking for n_old while rebase_rollup waits for o, gets it, and neither deadlocks (40P01) |
+| `test_the_session_saw_create_rollup_waiting_for_o` | premise: the session holding o saw create_rollup waiting for o before it asked for n_old |
+| `test_root_first_order_holds_for_create_rollup` | a session holding o, then asking for n_old while create_rollup of a second rollup over o waits for o, gets it, and neither deadlocks (40P01) |
+| `test_the_big_source_has_500_leaves` | premise: the 500-partition source has 500 columnar leaves |
+| `test_the_first_big_refresh_folds_a_row_from_every_leaf` | the first refresh of the 500-partition rollup folds a row from every leaf |
+| `test_a_refresh_reads_only_the_leaves_with_new_rows` | with new rows in 2 of 500 partitions, a refresh reads 2 leaves, not 500 |
+| `test_the_big_rollup_equals_a_recompute` | and the 500-partition rollup equals a full recompute |
+| `test_an_attach_during_a_paused_refresh_waits` | an ATTACH to a source with no default partition, during a paused refresh, waits for it, and neither deadlocks |
+| `test_the_next_refresh_folds_the_attached_partition` | and the next refresh folds the attached partition's rows |
+| `test_the_owner_can_list_the_leaves` | the source's owner, not a superuser, can list its leaves |
+| `test_another_role_cannot_list_the_leaves` | another role cannot list them through rollup_source_leaves (42501) |
+| `test_a_select_only_role_rolls_up_a_single_table` | a role that may only SELECT a columnar table creates and refreshes a rollup over it |
+| `test_a_select_only_role_is_refused_a_partitioned_rollup` | a role that may only SELECT a partitioned source is refused by create_rollup up front (42501, with a hint) |
+| `test_the_refused_partitioned_rollup_leaves_nothing` | and the refused partitioned rollup leaves nothing behind |
+| `test_the_owner_rolls_up_the_partitioned_source` | and the source's owner creates and refreshes it |
+| `test_a_role_without_select_on_the_partition_is_refused` | a role with SELECT and UPDATE on a partitioned source but no SELECT on its partition is refused by create_rollup up front (42501, with a hint) |
+| `test_select_on_the_partition_lets_it_refresh` | and once granted SELECT on the partition it creates and refreshes the rollup |
+| `test_select_on_the_columns_read_alone_is_refused` | a role granted SELECT only on the partition's column the rollup reads is refused up front too: a refresh reads the partition's row groups, which takes SELECT on the table (42501, with a hint) |
+| `test_lq_has_two_partitions_one_level_down` | premise: lq has two partitions, the second one level down, each holding rows |
+| `test_a_role_without_select_on_a_deeper_partition_is_refused_up_front` | a role with every grant but SELECT on the source's later partition one level down is refused by create_rollup up front, naming that partition (42501, with a hint) |
+| `test_once_granted_select_on_the_deeper_partition_it_refreshes` | and once granted SELECT on that partition too it creates and refreshes the rollup |
+| `test_the_owner_is_refused_when_another_owns_the_deeper_partition` | the source's owner is refused up front too when another role owns that partition and grants it no SELECT (42501, with a hint) |
+
+## 413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned
+
+The twin of `test/current_of.sh`, with the same 105 check names (#2100). `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` on a columnar table failed with 0A000 "get latest tid is not supported yet", and `currtid2()` failed the same way: the access method's `tuple_get_latest_tid` callback was unimplemented, and a TID scan for `CURRENT OF` calls it. The callback now leaves the TID where it is, because a columnar row keeps no link to its updated version. The danger is the wrong row, not the error. So each plan shape (the custom scan, Seq Scan, Index Scan, Index Only Scan, Bitmap Heap Scan) runs one cursor over a heap table and a columnar table, with a premise for the plan, and the row the cursor last returned must be the row that changed, and only it, after 1, 1500 and ABSOLUTE 2345 fetches. Under the index shapes it must also be heap's row. Backward fetches, DELETE, two expressions, late materialization on and off, a cursor over a projection scan, a `TABLESAMPLE` Sample Scan, a cursor not on a row, and a PL/pgSQL loop are covered too. A cursor forced to a Tid Range Scan is materialized on columnar and refused (24000), where heap's updates the row. Four differences from heap are pinned, each against a heap premise: a second positioned UPDATE, or a positioned DELETE after a positioned UPDATE, at one position changes nothing; at READ COMMITTED, one after another session updated the row and committed changes nothing; at READ COMMITTED, one after another session's `compact_rewrite` or `recluster` committed changes nothing and the row keeps its value, while heap's VACUUM FULL waits for the cursor (55P03 under a 2 s lock_timeout); and `currtid2()` returns the TID it is given. At REPEATABLE READ the concurrent cases refuse with 40001.
+
+Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's source reddens 41 checks, every positioned change on columnar and every `currtid2` arm that returns a row. A callback that moves the TID to the next row number reddens 37 of them. A projection scan that leaves the TID of the next base row (`baseRow + 1`) reddens 1, the projection arm, and a Sample Scan that leaves the TID of the next row (`off + 1`) reddens 1, the columnar `TABLESAMPLE` arm; before those two arms both mutants left all 84 checks green, updating the wrong row. A `tuple_tid_valid` without its offset cap (`return ItemPointerIsValid(tid);`) reddens 1, the `currtid2` arm for an offset past a block's last. A callback that makes the TID invalid crashes the backend on an assertion, which the crash-count check catches in both.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_plan_over_columnar` | premise: the {shape} cursor over columnar is: {want} |
+| `test_plan_over_heap` | premise: the {shape} cursor over heap is: {want} |
+| `test_forward_heap` | premise: on heap, {shape}, after '{f}', UPDATE ... WHERE CURRENT OF changes exactly the row last fetched |
+| `test_forward_columnar` | on columnar, {shape}, after '{f}', UPDATE ... WHERE CURRENT OF changes exactly the row last fetched |
+| `test_forward_heaps_row` | on columnar, {shape}, after '{f}', it is heap's row too |
+| `test_backward_heap` | premise: on heap, index, after '{f}', UPDATE ... WHERE CURRENT OF changes exactly the row last fetched |
+| `test_backward_columnar_index` | on columnar, index, after '{f}', UPDATE ... WHERE CURRENT OF changes heap's row, and only it |
+| `test_backward_custom_scroll` | on columnar, the custom scan under SCROLL, after '{f}', the cursor is not updatable (24000) |
+| `test_backward_seq` | on columnar, a plain Seq Scan, after '{f}', refuses the backward fetch (0A000) |
+| `test_no_row_changed_by_the_refused_cursors` | after the refused cursors, no columnar row was changed |
+| `test_delete_heap` | premise: on heap, {shape}, DELETE ... WHERE CURRENT OF deletes exactly the row last fetched |
+| `test_delete_columnar` | on columnar, {shape}, DELETE ... WHERE CURRENT OF deletes exactly the row last fetched |
+| `test_rows_restored_after_the_deletes` | after the DELETE arms and their restore, columnar holds 3000 rows, each id once |
+| `test_two_expressions` | on columnar, a cursor reading two expressions, after 1234 rows, updates exactly the row last fetched |
+| `test_late_materialization` | on columnar, with late materialization {lm}, a cursor filtering on v, after 500 rows, updates exactly the row last fetched |
+| `test_projection_plan` | premise: the cursor over ps reads through the projection p1 |
+| `test_projection_scan` | on columnar, a cursor over a projection scan, after 5 rows, updates exactly the row last fetched |
+| `test_tablesample_plan` | premise: the cursor over {t} TABLESAMPLE SYSTEM (100) is a Sample Scan |
+| `test_tablesample` | on {t}, a cursor over TABLESAMPLE, after 1701 rows, updates exactly the row last fetched |
+| `test_tid_range_plan_heap` | premise: the cursor over a TID range of h is a Tid Range Scan, not materialized |
+| `test_tid_range_heap` | premise: on heap, a cursor over a TID range, after 3 rows, updates exactly the row last fetched |
+| `test_tid_range_plan_columnar` | premise: the cursor over a TID range of c is a Tid Range Scan under a Materialize |
+| `test_tid_range_columnar` | on columnar, a cursor over a TID range refuses UPDATE ... WHERE CURRENT OF (24000) |
+| `test_before_the_first_fetch` | on {t}, UPDATE ... WHERE CURRENT OF before the first FETCH is refused (24000) |
+| `test_after_the_last_row` | on {t}, UPDATE ... WHERE CURRENT OF after the last row is refused (24000) |
+| `test_plpgsql_loop` | on {t}, a PL/pgSQL loop over a cursor updates exactly rows 10, 11 and 12 through WHERE CURRENT OF |
+| `test_second_update_heap` | premise: on heap, a second UPDATE ... WHERE CURRENT OF at one position changes the new version again |
+| `test_second_update_columnar` | on columnar, a second UPDATE ... WHERE CURRENT OF at one position changes nothing, without an error |
+| `test_update_then_delete_heap` | premise: on heap, a positioned DELETE after a positioned UPDATE at one position deletes the new version |
+| `test_update_then_delete_columnar` | on columnar, a positioned DELETE after a positioned UPDATE at one position deletes nothing, without an error |
+| `test_concurrent_heap` | premise: on heap, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF changes its new version |
+| `test_concurrent_columnar` | on columnar, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF changes nothing, and the other session's value stays |
+| `test_concurrent_repeatable_read` | on {t}, at REPEATABLE READ, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the other session's value stays |
+| `test_rewrite_beside_heap` | premise: on heap, another session's VACUUM FULL waits for the open cursor and times out (55P03), and UPDATE ... WHERE CURRENT OF changes the fetched row |
+| `test_rewrite_beside_ran` | premise: another session's pgcolumnar.{verb} runs beside the open cursor without waiting, and rewrites |
+| `test_rewrite_beside_columnar` | on columnar, at READ COMMITTED, after another session's pgcolumnar.{verb} commits, UPDATE ... WHERE CURRENT OF changes nothing, without an error, and the row keeps its value |
+| `test_rewrite_beside_repeatable_read_ran` | premise: at REPEATABLE READ too, another session's pgcolumnar.{verb} runs beside the open cursor and rewrites |
+| `test_rewrite_beside_repeatable_read` | on columnar, at REPEATABLE READ, after another session's pgcolumnar.{verb} commits, UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the row keeps its value |
+| `test_currtid2_heap_live` | premise: on heap, currtid2 returns a live row's own ctid |
+| `test_currtid2_columnar_live` | on columnar, currtid2 returns a live row's own ctid |
+| `test_currtid2_heap_offset_0` | premise: on heap, currtid2 refuses a ctid with offset 0, which is no row (22023) |
+| `test_currtid2_columnar_offset_0` | on columnar, currtid2 refuses a ctid with offset 0 the same way (22023) |
+| `test_currtid2_columnar_offset_past_the_block` | on columnar, currtid2 refuses an offset past the last a columnar block holds (22023) |
+| `test_currtid2_privilege` | on columnar, currtid2 by a role that may not read the table is refused (42501) |
+| `test_currtid2_heap_after_update` | premise: on heap, currtid2 of an updated row's old ctid returns its new ctid |
+| `test_currtid2_columnar_after_update` | on columnar, currtid2 of an updated row's old ctid returns that old ctid |
+| `test_no_backend_crashed_during_the_cursors` | no backend was terminated by a signal during the cursors |
+
+## 414. test_nested_write_fetch_cache.py: a row trigger whose body writes keeps its statement linear
 
 The twin of `test/nested_write_fetch_cache.sh`, with the same 30 check names, one test per check (#2369). An AFTER row trigger re-fetches its row by number through the decoded-group fetch cache. The cache was scoped to the command, and a nested statement that writes advances the command id, so with a writing trigger body every firing missed and decoded its row's whole group again: an AFTER INSERT trigger logging each row to a heap table took 1,075 ms for 16,000 rows against 133 ms for 4,000 on PG 18. The cache is now scoped to the top-level statement, and `PgColumnarDeleteMetadata` (the non-transactional TRUNCATE's wipe) advances a generation that retires it early. Measured by blocks, not time: `pg_stat_get_xact_blocks_fetched` of the table for one statement in its own transaction, a writing trigger body against an empty one, over 8,000 rows of md5 text in one row group, bound 2 times. Then one function per event that could give a cached (storage id, group number) different bytes inside one statement, each fetching the same item pointer by Tid Scan before and after it, with a premise that the shape a stale hit needs is there: a non-transactional and a transactional TRUNCATE, a rolled-back plpgsql block after its insert flushed a group, `pgcolumnar.compact_rewrite`, an ALTER TABLE rewrite, ADD COLUMN, flushes with an UPDATE and a DELETE between fetches, DROP and CREATE, and `pgcolumnar.vacuum_sorted`. On a private database, `pgc_nested_write_fetch_cache`.
 

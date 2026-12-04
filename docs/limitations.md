@@ -1089,6 +1089,50 @@ The foreign-key cases follow one rule. This access method refuses a configuratio
 support at the point where you choose it. It does not refuse it at each later
 use.
 
+## Positioned updates (WHERE CURRENT OF)
+
+`UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a columnar
+table through a cursor declared without `FOR UPDATE`. A cursor with `FOR UPDATE`
+takes a row lock, so it raises the error in [Row locking](#row-locking).
+
+The statement changes the row the cursor last returned, and only that row. This
+holds on the custom scan, including a scan that reads a projection. It also holds
+on a plain Seq Scan, an Index Scan, an Index Only Scan, a Bitmap Heap Scan and a
+`TABLESAMPLE` Sample Scan.
+
+A cursor whose scan is the columnar custom scan or a Seq Scan cannot run backward.
+Under `SCROLL` the custom scan is materialized, and a materialized cursor is not
+updatable (`24000`). With `pgcolumnar.enable_custom_scan` off, a backward fetch
+raises `0A000`. Neither changes a row. An Index Scan cursor runs backward, and its
+positioned update changes the row it returned, as on heap.
+
+A cursor planned as a Tid Range Scan (`WHERE ctid >= ...`) is also materialized, so
+its positioned update is refused (`24000`) and changes no row. Heap's Tid Range Scan
+is updatable. Left to the planner, such a cursor often reads the range with the
+custom scan and a `ctid` filter instead, which is updatable.
+
+A heap row records where its updated version went. A columnar row does not, and
+an online rewrite moves columnar rows without leaving a forward pointer either.
+Four cases differ from heap because of that:
+
+- A second positioned `UPDATE` or `DELETE` after a positioned `UPDATE`, at the same
+  cursor position, changes nothing. Heap changes or deletes the new version.
+- At `READ COMMITTED`, if another session updates the row after the `FETCH` and
+  commits, the positioned `UPDATE` changes nothing. Heap changes the committed
+  version. At `REPEATABLE READ` both raise `40001`.
+- Another session, or the maintenance daemon, can rewrite the table while the
+  cursor is open. `pgcolumnar.compact_rewrite` and `pgcolumnar.recluster` do not
+  wait for an open cursor, and they move every row they rewrite. At
+  `READ COMMITTED` the positioned `UPDATE` then changes nothing, and the row keeps
+  its value. At `REPEATABLE READ` it raises `40001`. Heap's `VACUUM FULL` waits for
+  the cursor instead. In the cursor's own session these verbs are refused while
+  the cursor is open.
+- `currtid2()` returns the row ID it is given. Heap returns the ID of the newest
+  version.
+
+At `READ COMMITTED` none of these raises an error. Check the command's row count
+where it matters, especially for a cursor held open for a long time.
+
 ## System columns
 
 You can read `xmin`, `xmax`, `cmin` and `cmax` from a columnar table (#2101).
@@ -1273,9 +1317,36 @@ therefore still be cheaper as a scan.
 
 ## Constraints on the import path
 
-`pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` maintain each index on
-the target. They also apply the unique constraints and the exclusion constraints.
-An import therefore cannot reach a state that an ordinary `INSERT` would refuse.
+`pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply to each row the
+checks an ordinary `INSERT` applies before it writes the row, as `COPY FROM` does.
+They compute each stored generated column from its expression, so the file's
+value for that column is not used. They then apply `NOT NULL` and each `CHECK`
+constraint. When the target is a partition, they apply its partition constraint,
+which includes the bounds of the partitions above it. A row that breaks one of
+them fails the whole call with the `INSERT`'s error, 23502 or 23514, and the same
+DETAIL naming the row. Nothing from the call is stored. A `CHECK` declared
+`NOT ENFORCED` (PostgreSQL 18) is not applied, and a constraint added `NOT VALID`
+is applied to the new rows, as for an `INSERT` (#2364).
+
+The importers also maintain each index on the target, and they apply the unique
+constraints and the exclusion constraints. A column of a domain type is refused
+by both importers before a row is read, so no domain constraint is bypassed.
+
+The importers fire triggers and check foreign keys as `COPY FROM` does, whether
+or not the target has an index (#2367). Each call is one statement, even when
+`import_parquet` reads a directory of files. Its `BEFORE` and `AFTER` statement
+triggers fire once, and a transition table (`REFERENCING NEW TABLE`) holds the
+rows the call stored. A `BEFORE` row trigger runs before the generated columns
+and the constraints, so they apply to the row it returns. A row the trigger
+skips is not stored and is not counted in the result. `AFTER` row triggers and
+the foreign key checks fire for each stored row when the call ends. A deferred
+foreign key is checked at commit. A trigger's `WHEN` condition,
+`ALTER TABLE ... DISABLE TRIGGER` and `session_replication_role` apply as they do
+for `COPY FROM`. Under `session_replication_role = replica` no foreign key is
+checked, as for `COPY FROM`. An import into a partition fires the partition's
+own triggers and the row triggers it inherits from its parent. The parent's
+statement triggers do not fire.
+
 The import path defers a deferrable constraint to the commit, as ordinary DML
 does. An import can therefore break uniqueness for a short time in the middle and
 still be correct at the end. Such an import commits, and the server does not
@@ -1376,6 +1447,33 @@ under the same one when it decides whether to skip a unit. So the rule above hol
 in substance rather than in wording. The comparison and the summary still agree.
 They agree on the range type's collation rather than on the column's. The results
 never depend on the pushdown either way.
+
+## Rollups over partitioned tables
+
+A rollup's source can be a partitioned table whose partitions are all columnar
+(#2112). These limits apply:
+
+- **Untracked partitions are refused.** A heap partition, or a Parquet
+  partition attached directly rather than by `pgcolumnar.tier_partition`, makes
+  `create_rollup` and `refresh_rollup` refuse (`0A000`).
+- **A copied partition is folded twice.** A partition detached, copied into a
+  new table and attached again is a new partition to the rollup. Its rows are
+  folded again, beside the history the old partition left. No check can see
+  this.
+- **Partition changes wait for a refresh.** A refresh and `rebase_rollup` each
+  lock every partitioned table in the tree until they commit. The lock is
+  `SHARE UPDATE EXCLUSIVE`, and sub-partitioned partitions are locked too.
+- **Creating one takes more than `SELECT`.** The lock needs `UPDATE`, `DELETE`,
+  `TRUNCATE` or `MAINTAIN` on each partitioned table. `MAINTAIN` exists from
+  PostgreSQL 17. `create_rollup` refuses a role that may only read the source
+  (`42501`).
+- **History can cover other partitions' buckets.** A retired partition's whole
+  time range becomes history. On a LIST or HASH partitioned source, or once the
+  DEFAULT partition is retired, that range overlaps the buckets of partitions
+  still attached. A later delete in one of them then makes `refresh_rollup`
+  refuse to recompute history until `rebase_rollup` runs.
+- **`pgcolumnar.stats` and `pgcolumnar.expire` refuse a partitioned parent**
+  (#2337). Call them on each partition.
 
 ## Unlogged tables
 
