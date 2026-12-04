@@ -1089,6 +1089,16 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply `NOT NULL`,
+  `CHECK` and the partition constraint to each row, as an `INSERT` does (#2364).
+  They stored a row an `INSERT` refuses with 23502 or 23514. A row imported into
+  a partition outside its bound was then pruned from every query through the
+  parent. A stored generated column kept the file's value; it is now computed
+  from its expression. A violating row fails the call with the `INSERT`'s error
+  and DETAIL, and nothing from the call is stored. A `NOT ENFORCED` `CHECK` is
+  not applied. docs/limitations.md. `test/import_constraints.sh` and
+  `test_import_constraints.py`.
+
 - `pgcolumnar.stats`, `sort_status`, `maintenance_due`, `analyze` and `expire`
   refuse a partitioned table with `42809`, say it is a partitioned table, and hint
   to call them on each partition, naming `pg_partition_tree` (#2337). The first
