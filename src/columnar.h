@@ -659,6 +659,7 @@ extern bool pgcolumnar_enable_end_truncation;
 extern void PgColumnarRequireTableOwner(Relation rel);
 extern void PgColumnarRequireTableOwnerByOid(Oid relid);
 extern void PgColumnarRefusePartitioned(Oid relid);
+extern void PgColumnarRefusePartitionedImport(Oid relid);
 extern void PgColumnarCopyForCluster(Relation OldTable, Relation NewTable,
 									 Relation OldIndex, double *num_tuples,
 									 double *tups_vacuumed);
@@ -693,6 +694,17 @@ extern uint64 PgColumnarNextStorageId(void);
 extern void PgColumnarCheckNativeFormatVersion(uint64 storageId, const char *relName);
 extern List *PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot);
 extern TransactionId PgColumnarRowGroupXmin(uint64 storageId, uint64 rowNumber);
+/* #2101: a visible row group's row range, and the xmin its rows report */
+typedef struct PgColumnarGroupXmin
+{
+	uint64		firstRow;
+	uint64		rowCount;
+	TransactionId xmin;
+} PgColumnarGroupXmin;
+extern const TupleTableSlotOps *PgColumnarSlotCallbacks(void);
+extern void PgColumnarSlotNoteScan(TupleTableSlot *slot, Relation rel, Snapshot snapshot);
+extern int	PgColumnarRowGroupXmins(uint64 storageId, Snapshot snapshot, bool ownOnly,
+									MemoryContext cxt, PgColumnarGroupXmin **out);
 extern bool PgColumnarRowGroupMoveInfo(uint64 storageId, uint64 rowNumber, TransactionId *xmin,
 									   bool *hasSource, FullTransactionId *sourceXmin);
 extern FullTransactionId PgColumnarGroupsSourceXmin(uint64 storageId, const uint64 *groups, int nGroups);

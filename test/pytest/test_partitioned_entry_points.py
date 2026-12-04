@@ -18,6 +18,7 @@ import pytest
 DB = "pep_py"
 PEON = "pep_peon_py"
 WRITER = "pep_writer_py"
+READER = "pep_reader_py"
 NOT_BEFORE_17 = "a partitioned table cannot carry an access method before PostgreSQL 17; this server is {}"
 
 
@@ -72,6 +73,9 @@ def pep(pgc_cluster):
         a.execute(f"DROP ROLE IF EXISTS {WRITER}")
         a.execute(f"CREATE ROLE {WRITER} LOGIN")
         a.execute(f"GRANT pg_write_server_files TO {WRITER}")
+        a.execute(f"DROP ROLE IF EXISTS {READER}")
+        a.execute(f"CREATE ROLE {READER} LOGIN")
+        a.execute(f"GRANT pg_read_server_files TO {READER}")
     r = {}
     try:
         dsn = pgc_cluster.dsn(dbname=DB)
@@ -146,6 +150,7 @@ def pep(pgc_cluster):
             a.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
             a.execute(f"DROP ROLE IF EXISTS {PEON}")
             a.execute(f"DROP ROLE IF EXISTS {WRITER}")
+            a.execute(f"DROP ROLE IF EXISTS {READER}")
 
 
 REFUSED = "42809|partitioned:yes|hint:yes"
@@ -308,6 +313,10 @@ def test_that_partition_keeps_its_rows(pep, expect):
 # or ownership check first. Their own table, so the rows above stay as they are.
 # drop_projection, the sibling of add_projection, joined them in #2348's review: it
 # checks ownership first and then refuses a partitioned table the same way.
+# read_projection and reconstruct_via_projection joined them in #2352. They checked
+# the relation's type before SELECT, so a partitioned table never reached the hint;
+# SELECT comes first now. Their EXECUTE is revoked from PUBLIC, so PEON is granted
+# it: its refusal is then the SELECT check, not the function's own.
 VERBS = [
     ("compact", "SELECT pgcolumnar.compact('{r}')"),
     ("compact_rewrite", "SELECT pgcolumnar.compact_rewrite('{r}')"),
@@ -324,6 +333,8 @@ VERBS = [
     ("add_projection", "SELECT pgcolumnar.add_projection('{r}', 'pj_{r}', ARRAY['v'])"),
     ("drop_projection", "SELECT pgcolumnar.drop_projection('{r}', 'pj_{r}')"),
     ("column_extent", "SELECT * FROM pgcolumnar.column_extent('{r}', 'v')"),
+    ("read_projection", "SELECT * FROM pgcolumnar.read_projection('{r}', 'pj_{r}')"),
+    ("reconstruct_via_projection", "SELECT * FROM pgcolumnar.reconstruct_via_projection('{r}', 'pj_{r}')"),
 ]
 
 
@@ -338,6 +349,8 @@ def verbs(pep, pgc_cluster, server_dir):
     r = {}
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute(f"GRANT USAGE ON SCHEMA pgcolumnar TO {WRITER}")
+        c.execute(f"GRANT EXECUTE ON FUNCTION pgcolumnar.read_projection(regclass, text) TO {PEON}")
+        c.execute(f"GRANT EXECUTE ON FUNCTION pgcolumnar.reconstruct_via_projection(regclass, text) TO {PEON}")
         c.execute("CREATE TABLE q (ts timestamptz, v int, w int) PARTITION BY RANGE (ts)")
         c.execute("CREATE TABLE q1 PARTITION OF q FOR VALUES FROM ('2026-01-01') TO ('2026-02-01') USING pgcolumnar")
         c.execute("INSERT INTO q SELECT '2026-01-01'::timestamptz + g * interval '1 minute', g, g % 7 "
@@ -394,3 +407,90 @@ def test_verb_refuses_a_parent_using_pgcolumnar(verbs, expect, verb):
                           name=f"{verb} on a parent USING pgcolumnar is refused the same way")
         return
     expect.text(verbs[("relam", verb)], REFUSED, f"{verb} on a parent USING pgcolumnar is refused the same way")
+
+
+# ---- import_arrow (#2352)
+# import_arrow called a partitioned table "not a columnar table". It now refuses it as
+# import_parquet does, 42809 "cannot import into relation" with the detail that it has
+# no storage of its own, and hints at its partitions and at the INSERT from read_arrow
+# that routes each row to its partition. It checks pg_read_server_files and then INSERT
+# first: READER holds the role and may not insert into q, so its refusal is the INSERT
+# check, which must come before the hint.
+IMPORT_REFUSED = "42809|cannot-import:yes|no-storage:yes|hint:yes"
+
+
+def _import_refusal(dsn, sql, rel):
+    """-> SQLSTATE|cannot-import:yes/no|no-storage:yes/no|hint:yes/no, or "ok" when sql ran.
+    cannot-import: the message is import_parquet's 'cannot import into relation "REL"'.
+    no-storage: the DETAIL is import_parquet's "It has no storage of its own."
+    hint: the HINT says to import into each partition, names pg_partition_tree over the
+    table, schema-qualified, and names pgcolumnar.read_arrow."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(sql)
+        return "ok"
+    except psycopg.Error as e:
+        ci = "yes" if (e.diag.message_primary or "") == f'cannot import into relation "{rel}"' else "no"
+        ns = "yes" if (e.diag.message_detail or "") == "It has no storage of its own." else "no"
+        hint = e.diag.message_hint or ""
+        i = hint.find("each partition")
+        j = hint.find(f"pg_partition_tree('public.{rel}')", i + 1) if i >= 0 else -1
+        k = hint.find("pgcolumnar.read_arrow", j + 1) if j >= 0 else -1
+        hinted = "yes" if k >= 0 else "no"
+        return f"{e.sqlstate or 'none'}|cannot-import:{ci}|no-storage:{ns}|hint:{hinted}"
+
+
+@pytest.fixture(scope="module")
+def imports(verbs, pgc_cluster, server_dir):
+    dsn = pgc_cluster.dsn(dbname=DB)
+    reader = f"host=127.0.0.1 port={pgc_cluster.port} user={READER} dbname={DB}"
+    arrow = f"{server_dir}/q1.arrow"
+    sql = "SELECT pgcolumnar.import_arrow('{r}', '" + arrow + "')"
+    r = {}
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"GRANT USAGE ON SCHEMA pgcolumnar TO {READER}")
+        c.execute(f"SELECT pgcolumnar.export_arrow('q1', '{arrow}')")
+        c.execute("CREATE TABLE qa (ts timestamptz, v int, w int) USING pgcolumnar")
+        r["leaf"] = c.execute(sql.format(r="qa")).fetchone()[0]
+        r["heap"] = _import_refusal(dsn, sql.format(r="q"), "q")
+        r["peon"] = _import_refusal(reader, sql.format(r="q"), "q")
+        r["plain"] = _not_columnar(dsn, sql.format(r="h"), "h")
+        c.execute(f"INSERT INTO q SELECT * FROM pgcolumnar.read_arrow('{arrow}') AS t(ts timestamptz, v int, w int)")
+        r["routed"] = c.execute("SELECT count(*) FROM q1").fetchone()[0]
+        if verbs["major"] >= 17:
+            r["relam"] = _import_refusal(dsn, sql.format(r="qu"), "qu")
+    r["major"] = verbs["major"]
+    return r
+
+
+def test_import_arrow_reads_the_partition_file(imports, expect):
+    expect.num(imports["leaf"], 1000,
+               "premise: the Arrow file of the partition q1 imports its 1000 rows into a columnar table")
+
+
+def test_import_arrow_refuses_a_partitioned_table(imports, expect):
+    expect.text(imports["heap"], IMPORT_REFUSED,
+                "import_arrow on a partitioned table is refused as import_parquet refuses it, 42809 with no storage of its own, with a hint at its partitions and read_arrow")
+
+
+def test_import_arrow_privilege_comes_first(imports, expect):
+    expect.text(imports["peon"], "42501|cannot-import:no|no-storage:no|hint:no",
+                "a role that may read server files but not insert into the partitioned table gets 42501 from import_arrow, not the partition hint")
+
+
+def test_import_arrow_keeps_its_refusal_of_a_plain_heap_table(imports, expect):
+    expect.text(imports["plain"], "42809|not-columnar:yes|partition-hint:no",
+                "import_arrow on a plain heap table keeps its 42809 refusal as not a columnar table, with no partition hint")
+
+
+def test_read_arrow_routes_the_rows(imports, expect):
+    expect.num(imports["routed"], 2000,
+               "premise: read_arrow routes the file's rows to the partition of q, as the hint says")
+
+
+def test_import_arrow_refuses_a_parent_using_pgcolumnar(imports, expect):
+    if imports["major"] < 17:
+        expect.cannot_run("UNSUPPORTED_MAJOR", NOT_BEFORE_17.format(imports["major"]),
+                          name="import_arrow on a parent USING pgcolumnar is refused the same way")
+        return
+    expect.text(imports["relam"], IMPORT_REFUSED, "import_arrow on a parent USING pgcolumnar is refused the same way")

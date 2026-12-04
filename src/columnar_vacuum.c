@@ -2098,32 +2098,56 @@ cluster_key_fn(const char *curve)
  *		by that check and learns nothing about the table's layout. The code is
  *		42809, as every other refusal of a table that is not columnar. The
  *		verbs and exports of #2348 call it too, each after its own check, and
- *		so does drop_projection.
+ *		so do drop_projection, read_projection and reconstruct_via_projection
+ *		(#2352).
  */
+/*
+ * The pg_partition_tree argument a partition hint names: the table
+ * schema-qualified always. stats and the other definer functions run with
+ * search_path pinned to pg_catalog, where an unqualified name would not
+ * resolve, and a hint should read the same whoever calls it.
+ */
+static char *
+partition_tree_argument(Oid relid)
+{
+	return quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)),
+														 get_rel_name(relid)));
+}
+
 void
 PgColumnarRefusePartitioned(Oid relid)
 {
-	char	   *name;
-	char	   *qualified;
-
 	if (get_rel_relkind(relid) != RELKIND_PARTITIONED_TABLE)
 		return;
 
-	/*
-	 * The hint names the table schema-qualified always: stats and the other
-	 * definer functions run with search_path pinned to pg_catalog, where an
-	 * unqualified name would not resolve, and a hint should read the same
-	 * whoever calls it.
-	 */
-	name = get_rel_name(relid);
-	qualified = quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)),
-										   name);
 	ereport(ERROR,
 			(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-			 errmsg("relation \"%s\" is a partitioned table", name),
+			 errmsg("relation \"%s\" is a partitioned table", get_rel_name(relid)),
 			 errdetail("A partitioned table has no storage of its own."),
 			 errhint("Call it on each partition; pg_partition_tree(%s) lists them.",
-					 quote_literal_cstr(qualified))));
+					 partition_tree_argument(relid))));
+}
+
+/*
+ * PgColumnarRefusePartitionedImport
+ *		import_arrow's refusal of a partitioned table (#2352). It reads as
+ *		import_parquet's refusal of a relation with no storage, the same
+ *		SQLSTATE, message and detail, and adds the hint that names the
+ *		partitions and the INSERT that routes rows to them. The caller runs its
+ *		privilege checks first, as for PgColumnarRefusePartitioned.
+ */
+void
+PgColumnarRefusePartitionedImport(Oid relid)
+{
+	if (get_rel_relkind(relid) != RELKIND_PARTITIONED_TABLE)
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+			 errmsg("cannot import into relation \"%s\"", get_rel_name(relid)),
+			 errdetail("It has no storage of its own."),
+			 errhint("Import into each partition, which pg_partition_tree(%s) lists, or INSERT into it from pgcolumnar.read_arrow, which routes each row to its partition.",
+					 partition_tree_argument(relid))));
 }
 
 /*

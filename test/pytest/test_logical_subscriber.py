@@ -177,6 +177,24 @@ def ls(pgc_cluster):
         r["apply errors"] = after_sentinel(
             _q(sub, "SELECT coalesce(sum(apply_error_count),0)::text FROM pg_stat_subscription_stats"))
 
+        # ---- 1b. the apply worker's xmin (#2101): xh heap, xc columnar on the subscriber ----
+        _run(pub, "CREATE TABLE xh (id int PRIMARY KEY, v text)",
+             "CREATE TABLE xc (id int PRIMARY KEY, v text)",
+             "CREATE PUBLICATION p_x FOR TABLE xh, xc WITH (publish = 'insert')")
+        _run(sub, "CREATE TABLE xh (id int PRIMARY KEY, v text)",
+             "CREATE TABLE xc (id int PRIMARY KEY, v text) USING pgcolumnar")
+        _run(sub, f"CREATE SUBSCRIPTION s_x CONNECTION '{conninfo}' PUBLICATION p_x")
+        _wait(sub, "SELECT count(*) FROM pg_subscription_rel WHERE srsubstate <> 'r'", "0")
+        _run(pub, "BEGIN; INSERT INTO xh VALUES (1, 'a'), (2, 'b'); INSERT INTO xc VALUES (1, 'a'), (2, 'b'); COMMIT")
+        _run(pub, "BEGIN; INSERT INTO xh VALUES (3, 'c'); INSERT INTO xc VALUES (3, 'c'); COMMIT")
+        _wait(sub, "SELECT count(*) FROM xc", "3")
+        _wait(sub, "SELECT count(*) FROM xh", "3")
+        r["x heap"] = _q(sub, "SELECT count(*) || '|' || count(DISTINCT xmin::text) || '|' || "
+                              "(count(DISTINCT xmin::text) FILTER (WHERE id <= 2) = 1) FROM xh")
+        r["x columnar"] = _q(sub, "SELECT string_agg(c.id || ':' || (c.xmin::text = h.xmin::text), ',' ORDER BY c.id) "
+                                  "FROM xc c JOIN xh h USING (id)")
+        _run(sub, "DROP SUBSCRIPTION s_x")
+
         # ---- 2. the wedge: a publication carrying UPDATE ----
         _run(pub, "CREATE TABLE upd (id int PRIMARY KEY, v text)",
              "INSERT INTO upd SELECT g, 'v'||g FROM generate_series(1,5) g",
@@ -262,6 +280,18 @@ def test_insert_only_the_update_is_skipped_by_design(ls, expect):
 def test_insert_only_no_apply_errors(ls, expect):
     if _runnable(ls, expect):
         expect.text(ls["apply errors"], "0", "insert-only: no apply errors")
+
+
+def test_the_subscribers_heap_rows_carry_one_xmin_per_remote_transaction(ls, expect):
+    if _runnable(ls, expect):
+        expect.text(ls["x heap"], "3|2|true",
+                    "premise: on the subscriber, heap rows from two remote transactions carry two xmins, one per transaction")
+
+
+def test_an_applied_columnar_row_carries_the_xmin_of_its_heap_twin(ls, expect):
+    if _runnable(ls, expect):
+        expect.text(ls["x columnar"], "1:true,2:true,3:true",
+                    "on the subscriber, a columnar row applied by logical replication carries the xmin of the heap row applied with it")
 
 
 def test_the_second_subscription_synced_before_the_update(ls, expect):
