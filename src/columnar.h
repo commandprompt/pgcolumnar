@@ -644,6 +644,7 @@ extern bool pgcolumnar_enable_end_truncation;
 /* error unless the current user owns the relation (maintenance/DDL gate) */
 extern void PgColumnarRequireTableOwner(Relation rel);
 extern void PgColumnarRequireTableOwnerByOid(Oid relid);
+extern void PgColumnarRefusePartitioned(Oid relid);
 extern void PgColumnarCopyForCluster(Relation OldTable, Relation NewTable,
 									 Relation OldIndex, double *num_tuples,
 									 double *tups_vacuumed);
