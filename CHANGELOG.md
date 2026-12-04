@@ -1074,6 +1074,22 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- `pgcolumnar.stats`, `sort_status`, `maintenance_due`, `analyze` and `expire`
+  refuse a partitioned table with `42809`, say it is a partitioned table, and hint
+  to call them on each partition, naming `pg_partition_tree` (#2337). The first
+  four failed with `42809` from inside their PL/pgSQL body with no hint. `expire`
+  said the table had no declared retention and hinted to declare one, which
+  `set_options` refuses on a partitioned table. A parent `USING pgcolumnar` that
+  holds a retention default is refused too, rather than read as a retention.
+
+- `pgcolumnar.compact`, `compact_rewrite`, `merge_small_groups`, `vacuum`,
+  `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`, `recluster_hilbert`,
+  `truncate`, `export_parquet`, `export_arrow`, `add_projection`,
+  `drop_projection` and `column_extent` refuse a partitioned table the same way
+  (#2348). Each said only that the relation was "not a columnar table", although
+  every partition of it may be one. `add_projection` now checks ownership before
+  the relation's type, as `drop_projection` does: a role that does not own the
+  table was told whether it was columnar.
 
 - An Iceberg foreign table read a referenced column as NULL, and a filter on it
   dropped every row, when a column declared before it was dropped or has no

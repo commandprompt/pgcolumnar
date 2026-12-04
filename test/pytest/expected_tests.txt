@@ -3183,9 +3183,6 @@ guard_tests 932
 # restated for #2343's over-claim arms (#2340's bound through the IPC file format and object storage):
 # 8422 + 5 (test_arrow_read.py) + 9 (test_arrow_remote.py, 4 of them opt-in real-S3 arms) = 8436.
 # restated after the merge of origin/main cbd34ea2 (#2342): 8500 + 101 (this branch's tests: 72 + 4 + 3 + 8 + 5 + 9) = 8601.
-# cluster_tests 8453 -> 8465 for #2353: 8 in test_iceberg_fdw_projection.py (two premises, the added column before
-# the referenced one read alone, filtered and joined, the dropped column before it read alone and by select-star,
-# and the Parquet FDW past a dropped column) and 4 in test_parquet_skip_index.py (one more test_psi_pages_skipped
-# parameter and three tests: the page index past a dropped column, and past one before a list column). By collection.
-# restated after the merge of origin/main 0bf0fc13 (#2343): 8601 + 12 (this branch's tests) = 8613.
-cluster_tests 8613
+# restated by jdatcmd onto 0bf0fc13: 8601 + 89 (this branch's tests) = 8690.
+# restated by jdatcmd onto e79e3ee5: 8690 + 12 (this branch's tests) = 8702.
+cluster_tests 8702

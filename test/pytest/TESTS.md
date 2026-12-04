@@ -449,7 +449,8 @@ behaviour, the source of that number is named.
 - [401. test_arrow_file_format.py: export_arrow writes the Arrow IPC file format](#401-test_arrow_file_formatpy-export_arrow-writes-the-arrow-ipc-file-format)
 - [402. test_arrow_read.py: read_arrow reads an Arrow file in place](#402-test_arrow_readpy-read_arrow-reads-an-arrow-file-in-place)
 - [403. test_arrow_remote.py: import_arrow and read_arrow read from object storage](#403-test_arrow_remotepy-import_arrow-and-read_arrow-read-from-object-storage)
-- [404. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute](#404-test_iceberg_fdw_projectionpy-and-test_parquet_skip_indexpy-the-projection-mask-is-indexed-by-attribute)
+- [404. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly](#404-test_partitioned_entry_pointspy-entry-points-that-need-a-columnar-table-refuse-a-partitioned-one-clearly)
+- [405. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute](#405-test_iceberg_fdw_projectionpy-and-test_parquet_skip_indexpy-the-projection-mask-is-indexed-by-attribute)
 
 ## 1. How to read a test in here
 
@@ -4296,6 +4297,9 @@ the SQLSTATE through `psql -v VERBOSITY=sqlstate`.
 | `test_a_role_with_select_still_reads` | THE CONTROL: a bar that refused everyone is not a fix |
 | `test_a_policy_restricted_caller_is_refused` | RLS, as `0A000` rather than a phrase |
 | `test_the_acl_is_checked_before_rls_so_no_privilege_discloses_no_rls_state` | the second ordering |
+| `test_the_write_helpers_premises` | premise, run by the role itself: `t_prjdml` holds SELECT, INSERT, UPDATE and DELETE on its table and does not own it, and the table declares one projection |
+| `test_a_non_owner_with_full_dml_grants_is_refused` | `add_projection` and `drop_projection` refuse that role with `42501`: their owner check, which no DML grant satisfies |
+| `test_the_refused_write_helper_did_no_work` | and the refused call declared no projection, or left the declared one in place |
 
 The second is a correction `src/columnar_vacuum.c` records being made in review. Neither
 had a test in either harness.
@@ -4314,6 +4318,13 @@ Five mutations, each asserted to apply at both call sites before the run:
 
 The fourth row is the one that says the ordering arms measure an ordering rather than the
 presence of a check. The fifth is the disclosure itself, printed.
+
+The write helpers' arms came with #2348's review. That change moved `add_projection`'s
+owner check ahead of its type check, and no arm on an ordinary columnar table held the
+check. Removal proof, a `make clean` build on PG 18 with assertions, the same names red in
+both harnesses: without `add_projection`'s `PgColumnarRequireTableOwnerByOid` call, its two
+arms go red, and the role declares a projection. Without `drop_projection`'s, its two go
+red, and the role drops one.
 
 ## 36. test_compare_to_bash.py: the parity tool reads the NAME
 
@@ -17681,7 +17692,48 @@ Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in 
 | `test_integration_the_arrow_cluster_restarts_with_the_virtual_host_endpoint` | opt-in: integration: the cluster restarts with `PGC_S3_INTEGRATION_VHOST_ENDPOINT` |
 | `test_integration_read_arrow_virtual_host_equals_path_style` | opt-in: integration: `read_arrow` gives the same count and sum under `objstore_s3_addressing` virtual and path |
 
-## 404. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute
+## 404. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly
+
+The twin of `test/partitioned_entry_points.sh`, with the same 84 check names (#2337, #2348). A partitioned table has no storage of its own. `pgcolumnar.stats`, `sort_status`, `maintenance_due` and `analyze` failed with 42809 from inside a PL/pgSQL body, with no hint. `pgcolumnar.expire` failed with 55000 "has no declared retention", with a hint to declare one that `set_options` refuses. Each now refuses with 42809, says the relation is a partitioned table, and hints to call it on each partition, naming `pg_partition_tree` over the schema-qualified table and no function. The privilege checks still run first. A partitioned index and a view, which have no storage either but are not partitioned tables, keep the old 42809 "is not a columnar table" with no partition hint. Every partition `expire` is refused over holds rows past its own retention, so a refusal that came after the work would drop them. `analyze` needs PostgreSQL 18, so its two checks run from 18. The checks on a parent `USING pgcolumnar`, with and without a retention default, run from 17.
+
+Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's source reddens the 7 refusals and the hint check. With no refusal in `get_storage_id`, the 4 that reach it and the hint check go red. With no refusal in `expire`, its 3 go red. A refusal that spares a parent with an access method of its own reddens the 2 `USING pgcolumnar` arms. A refusal ahead of `expire`'s owner check reddens that privilege arm. A refusal ahead of `get_storage_id`'s SELECT check reddens its privilege arm. An unqualified table name in the hint reddens the 7 refusals and the hint check. A helper that refuses everything but a plain table or a matview reddens the partitioned-index and view arms.
+
+#2348 adds the 14 verbs and exports that called a partitioned table only "not a columnar table": `compact`, `compact_rewrite`, `merge_small_groups`, `vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`, `recluster_hilbert`, `truncate`, `export_parquet`, `export_arrow`, `add_projection` and `column_extent`, and `drop_projection`, which joined them in review. Each is checked four ways: on a heap parent, on a parent `USING pgcolumnar` (from 17), for a role refused by the verb's own privilege or ownership check, and on a plain heap table, which keeps its old 42809 with no partition hint. The exports check `pg_write_server_files` before the table, so their privilege arms use a role that holds it and may not read the table, which reaches their SELECT check. Removal proof, in both harnesses on PG 18 with assertions: with each verb's refusal removed, its 28 refusal arms go red. With each refusal moved ahead of the verb's privilege check, all 14 privilege arms go red, and among them `add_projection`'s, whose type check main ran before its ownership check. A helper that refuses every non-columnar relation reddens the 14 plain-heap arms and the partitioned-index and view arms. For `drop_projection`: the source before its refusal reddens its 2 refusal arms, its refusal moved ahead of its ownership check reddens its privilege arm, and the over-refusing helper reddens its plain-heap arm too.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_partition_holds_rows` | premise: the columnar partition p1 holds 1000 rows |
+| `test_the_functions_run_on_the_partition` | premise: on the partition, stats, sort_status and maintenance_due run |
+| `test_the_peon_runs_its_own_statements` | premise: the peon role runs its own statements |
+| `test_stats_refuses_a_partitioned_table` | stats on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition |
+| `test_sort_status_refuses_a_partitioned_table` | sort_status on a partitioned table is refused the same way |
+| `test_maintenance_due_refuses_a_partitioned_table` | maintenance_due on a partitioned table is refused the same way |
+| `test_analyze_runs_on_the_partition` | premise: on the partition, analyze runs (PostgreSQL 18 and later) |
+| `test_analyze_refuses_a_partitioned_table` | analyze on a partitioned table is refused the same way |
+| `test_expire_refuses_a_partitioned_table` | expire on a partitioned table is refused the same way, not as a table with no declared retention |
+| `test_the_maintenance_due_hint_names_no_function` | the hint of the maintenance_due refusal names no function, only the partitions |
+| `test_stats_privilege_comes_first` | a role that may not read the partitioned table gets 42501 from stats, not the partition hint |
+| `test_get_storage_id_privilege_comes_first` | a role that may not read the partitioned table gets 42501 from get_storage_id itself, not the partition hint |
+| `test_expire_privilege_comes_first` | a role that does not own the partitioned table gets 42501 from expire, not the partition hint |
+| `test_the_no_storage_relations_are_an_index_and_a_view` | premise: p_v is a partitioned index and vv a view |
+| `test_a_partitioned_index_is_not_called_a_partitioned_table` | a partitioned index keeps get_storage_id's 42809 refusal as not a columnar table, with no partition hint |
+| `test_a_view_is_not_called_a_partitioned_table` | a view keeps the 42809 refusal of stats as not a columnar table, with no partition hint |
+| `test_the_partition_keeps_its_expired_rows` | after the refusals of expire on p, its partition still holds its 1000 expired rows |
+| `test_expire_runs_on_the_partition` | premise: on the partition, expire runs its declared retention and drops its 1000 expired rows |
+| `test_the_parent_holds_a_retention_default` | premise: the parent USING pgcolumnar holds a retention default, and its partition inherited it |
+| `test_expire_refuses_a_parent_with_a_retention_default` | expire on a parent USING pgcolumnar with a retention default is refused too, not run as a retention |
+| `test_the_partition_keeps_its_rows` | and its partition, whose rows are all past that retention, keeps every row |
+| `test_the_parent_holds_no_retention_default` | premise: the parent USING pgcolumnar holds no retention default, and its partition holds its own |
+| `test_expire_refuses_a_parent_with_no_retention_default` | expire on a parent USING pgcolumnar with no retention default is refused the same way, not as a table with no declared retention |
+| `test_that_partition_keeps_its_rows` | and its partition, whose rows are all past its own retention, keeps every row |
+| `test_verb_refuses_a_partitioned_table[verb]` | VERB on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition |
+| `test_verb_privilege_comes_first[verb]` | a role that may not use the partitioned table gets 42501 from VERB, not the partition hint; for the exports, a role that may write server files but not read it |
+| `test_verb_keeps_its_refusal_of_a_plain_heap_table[verb]` | VERB on a plain heap table keeps its 42809 refusal, with no partition hint |
+| `test_verb_refuses_a_parent_using_pgcolumnar[verb]` | VERB on a parent USING pgcolumnar is refused the same way |
+
+## 405. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute
 
 Eight tests added to `test_iceberg_fdw_projection.py`, and three tests plus one parameter of `test_psi_pages_skipped` to `test_parquet_skip_index.py`, the twins of the checks the same change adds to `test/iceberg_fdw_projection.sh` and `test/parquet_skip_index.sh`, by the same names (#2353). The two suites now hold 15 and 108 checks. The Iceberg foreign table built its projection mask by tupdesc attribute, and the Parquet reader read it by bound-target position. The reader leaves no target for a dropped column or for a field the data file lacks (a column added after the file was written), so past such a column the two disagreed: the referenced column read NULL, and a filter on it dropped every row. `SELECT *` of the added-column table referenced every column and stayed right. Now the mask is indexed by attribute everywhere: the reader looks each target up by `tops[t].attno`, and the Parquet foreign table builds its mask by attribute too.
 
