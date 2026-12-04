@@ -8,6 +8,15 @@ varying-length columns make it O(1). Values first, against a heap mirror over fi
 varying-length and heavily-null columns, through an index scan; then two timing ratios
 (far end against near end, and a doubled group), each the median of three passes; then
 the two indexes in pgcolumnar_fetch_row's source.
+
+PGC_SKIP_TIMING, AS lib.sh READS IT (#2370). With PGC_SKIP_TIMING=1 the two ratios are
+declared unrunnable under the shell's names and nothing is timed; their plan premises,
+the values and the source checks still run. The pytest-cluster jobs set the flag, because
+a shared runner cannot hold these ratios still: the doubled-group one failed a nightly at
+1.82 against 1.8 on a tree that measures 1.02-1.16 idle. The shell twin,
+test/native_fetch_position.sh, still measures both: run_all_versions.sh runs it alone.
+expected_unrunnable.txt lists the two tests `if-env PGC_SKIP_TIMING=1`, so a run with
+the flag whose ratio ran anyway is refused as a stale row.
 """
 import os
 import pathlib
@@ -22,6 +31,9 @@ from pgc_vacuity import query_error
 
 # the shell reads PGC_FETCHPOS_ROWS, and so does this
 ROWS = int(os.environ.get("PGC_FETCHPOS_ROWS", "120000"))
+MEASURING = os.environ.get("PGC_SKIP_TIMING", "0") != "1"
+SKIP_RATIO = ("PGC_SKIP_TIMING: wall-clock ratio; test/native_fetch_position.sh measures it, "
+              "run alone by run_all_versions.sh")
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 # enable_seqscan=off leaves the columnar custom scan on, and with only that every query
 # here scanned rather than fetched by row number; each measurement asserts its plan
@@ -129,6 +141,10 @@ def test_the_cost_does_not_depend_on_the_position(fpos, expect):
     read = "SELECT sum(fixed), sum(length(txt)) FROM fp_c WHERE id BETWEEN {} AND {}"
     expect.text(_reads_index(c, read.format(ROWS - n + 1, ROWS), "fp_c_id"), "yes",
                 "premise: the timed reads fetch through the index")
+    if not MEASURING:
+        expect.cannot_run("UNMET_PRECONDITION", SKIP_RATIO,
+                          name="fetching from the far end of a group costs about what the near end does")
+        return
     near = _median_ms(c, read.format(1, n))
     far = _median_ms(c, read.format(ROWS - n + 1, ROWS))
     print(f"-- {n} fetches, median of three: first tenth {near:.0f} ms, last tenth {far:.0f} ms")
@@ -151,6 +167,10 @@ def test_a_bigger_group_does_not_cost_more_per_fetch(fpos, expect):
     read = "SELECT sum(v), sum(length(t)) FROM {} WHERE id > {}"
     expect.text(_reads_index(c, read.format("fp_big", ROWS - k), "fp_big_id"), "yes",
                 "premise: the doubled group's reads fetch through its index")
+    if not MEASURING:
+        expect.cannot_run("UNMET_PRECONDITION", SKIP_RATIO,
+                          name="doubling the row group does not double the cost of the same fetches")
+        return
     small = _median_ms(c, read.format("fp_small", ROWS // 2 - k))
     big = _median_ms(c, read.format("fp_big", ROWS - k))
     print(f"-- {k} fetches at the far end, median of three: {ROWS // 2} rows took {small:.0f} ms, {ROWS} took {big:.0f} ms")

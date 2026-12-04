@@ -1612,9 +1612,16 @@ def expected_unrunnable(major, path=EXPECTED_UNRUNNABLE, env=None):
     A ROW MAY CARRY A CONDITION, `MAJOR NODEID unless-env VAR=VALUE` (#1767
     review), for an opt-in arm: the row applies only while VAR does not have
     VALUE, or, written `unless-env VAR`, while VAR is unset or empty. An opted-in run therefore expects the arm to RUN, and refuses it if it
-    declines, instead of reading the run as a stale list. Any other suffix is an
-    error: read as part of the nodeid it would never match, and the row would be
-    dead without a word.
+    declines, instead of reading the run as a stale list.
+
+    ITS MIRROR, `MAJOR NODEID if-env VAR=VALUE` (#2370), for an arm that runs by
+    default and declines while VAR opts it OUT -- a timing check under
+    PGC_SKIP_TIMING=1. The row applies only while VAR has VALUE (a bare VAR: while
+    it is set and non-empty), so a run without the variable expects the arm to RUN,
+    and a run with it whose arm ran anyway is a stale row.
+
+    Any other suffix is an error: read as part of the nodeid it would never match,
+    and the row would be dead without a word.
     """
     env = os.environ if env is None else env
     found = set()
@@ -1629,15 +1636,17 @@ def expected_unrunnable(major, path=EXPECTED_UNRUNNABLE, env=None):
         parts = line.split()
         if len(parts) < 2 or parts[0] != str(major):
             continue
-        if len(parts) == 4 and parts[2] == "unless-env":
+        if len(parts) == 4 and parts[2] in ("unless-env", "if-env"):
             var, eq, value = parts[3].partition("=")
             # VAR=VALUE is met by that value; a bare VAR by any non-empty one, for
             # an opt-in variable that carries an endpoint rather than a flag
-            if (env.get(var) == value) if eq else bool(env.get(var)):
+            met = (env.get(var) == value) if eq else bool(env.get(var))
+            if met == (parts[2] == "unless-env"):
                 continue
         elif len(parts) != 2:
-            raise ValueError(f"{path}: {line!r} is not 'MAJOR NODEID' or "
-                             "'MAJOR NODEID unless-env VAR[=VALUE]'")
+            raise ValueError(f"{path}: {line!r} is not 'MAJOR NODEID', "
+                             "'MAJOR NODEID unless-env VAR[=VALUE]' or "
+                             "'MAJOR NODEID if-env VAR[=VALUE]'")
         found.add(parts[1])
     return found
 

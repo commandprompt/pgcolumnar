@@ -676,7 +676,9 @@ mirror at 500000 rows, and nothing ran it. It is in the list now, and its pytest
 twin runs in the pytest-cluster job. The nightly runs the suite on 15 to 18 on
 x86_64 and on 18 on aarch64. The twin runs at 200000 rows in CI
 (`SCALE_N=200000` in the pytest-cluster jobs), because those jobs run close to
-their time limit. The suite checks that every `recluster` and
+their time limit. The pytest-cluster jobs also set `PGC_SKIP_TIMING=1`, so a
+twin's wall-clock ratio declines there and the shell twin measures it when run by
+hand (#2370). The suite checks that every `recluster` and
 `compact_rewrite` call returned a group count. A failed call rolls back, so
 parity still holds and the file stops growing, and only that check sees it.
 Each of the four reclaim rounds also has two checks. The delete must remove its

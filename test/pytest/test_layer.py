@@ -419,6 +419,76 @@ def test_optin_endpoint(expect):
                "an opted-in run of a bare-variable row exits green, not stale")
 
 
+# ---------------------------------------------------------------------------
+# THE OTHER CONDITION: `MAJOR NODEID if-env VAR=VALUE` (#2370).
+#
+# `unless-env` lists an arm that declines until a variable opts it IN. A timing
+# check is the mirror image: it runs by default and declines while a variable
+# opts it OUT, which is what PGC_SKIP_TIMING does on a shared runner. Listed
+# unconditionally, every local run without the flag would read the list as stale;
+# listed `unless-env`, it would apply exactly when it must not. So the row applies
+# only while the variable has the value, and the run without it must RUN the arm.
+# ---------------------------------------------------------------------------
+
+_OPTOUT_BODY = """
+import os
+
+
+def test_optout_flag(expect):
+    if os.environ.get("PGC_OPTOUT_PROBE") == "1":
+        expect.cannot_run("UNMET_PRECONDITION", "PGC_OPTOUT_PROBE is 1")
+        return
+    expect.num(1, 1, "the measured arm ran")
+"""
+
+
+def _optout_row(request, arm="test_optout_flag"):
+    # pytester names the module after the test that made it
+    return f"17 {request.node.name}.py::{arm} if-env PGC_OPTOUT_PROBE=1\n"
+
+
+def test_an_if_env_row_lets_the_arm_decline_while_its_condition_is_met(pytester, monkeypatch, request, expect):
+    monkeypatch.setenv("PGC_OPTOUT_PROBE", "1")
+    listing = _optin_fixture(pytester, _OPTOUT_BODY, _optout_row(request))
+    expect.num(_optin_run(pytester, listing).ret, 0,
+               "an if-env row covers the decline while its condition is met")
+
+
+def test_an_if_env_row_lets_the_arm_run_while_its_condition_is_unmet(pytester, monkeypatch, request, expect):
+    monkeypatch.delenv("PGC_OPTOUT_PROBE", raising=False)
+    listing = _optin_fixture(pytester, _OPTOUT_BODY, _optout_row(request))
+    expect.num(_optin_run(pytester, listing).ret, 0,
+               "a run without the opt-out runs the arm, and the list is not stale")
+
+
+def test_an_if_env_row_refuses_a_decline_while_its_condition_is_unmet(pytester, monkeypatch, request, expect):
+    """The control: without the variable the row does not apply, so a decline is the
+    unlisted decline it would be anywhere."""
+    monkeypatch.delenv("PGC_OPTOUT_PROBE", raising=False)
+    body = """
+def test_optout_declines(expect):
+    expect.cannot_run("UNMET_PRECONDITION", "declines without the opt-out")
+"""
+    listing = _optin_fixture(pytester, body, _optout_row(request, "test_optout_declines"))
+    expect.num(_optin_run(pytester, listing).ret, 67,
+               "a decline the opt-out does not cover is refused")
+
+
+def test_an_if_env_row_whose_arm_runs_anyway_is_stale(pytester, monkeypatch, request, expect):
+    """With the variable set the arm is expected to decline. One that runs anyway has
+    lost its switch, and the list says so: this is what notices a timing check whose
+    PGC_SKIP_TIMING branch was removed."""
+    monkeypatch.setenv("PGC_OPTOUT_PROBE", "1")
+    body = """
+def test_optout_runs_anyway(expect):
+    expect.num(1, 1, "the measured arm ran regardless")
+"""
+    listing = _optin_fixture(pytester, body, _optout_row(request, "test_optout_runs_anyway"))
+    result = _optin_run(pytester, listing)
+    expect.num(result.ret, 67, "an opted-out arm that ran anyway is a stale row")
+    result.stderr.fnmatch_lines(["*RAN, so the list is stale*"])
+
+
 def test_a_row_with_any_other_suffix_is_refused(tmp_path, expect):
     """Fail closed. A suffix the parser does not know would otherwise be read as
     part of the nodeid, never match, and leave the row silently dead."""
