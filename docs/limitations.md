@@ -1521,11 +1521,15 @@ the list to read the others (#2109). `import_parquet`, and a read with `match_by
 position, so they cannot leave it out. For those, rewrite the file without that
 column, for example with pyarrow.
 `import_arrow` refuses a list of lists or a list of maps for an array column
-too. The error has SQLSTATE 42804 and names the column (#1932). It also refuses
-a large list, which it does not read. For the same reason it refuses a large
-binary, a large string, a binary view and a string view, at any depth (#2097).
-To import such a column, cast it to binary or string first, for example with
-pyarrow.
+too. The error has SQLSTATE 42804 and names the column (#1932).
+`import_arrow` does not read some Arrow layouts, at any depth. They are a
+fixed-size list, a list view, a large list view, a union, an interval and a
+null-type column. Each is refused with SQLSTATE 42804, and the message names
+the column and the Arrow type. It does read a large string, a large binary, a
+large list, a string view, a binary view and a run-end encoded column (#2119).
+To import a column of an unread layout, convert it first, for example with
+pyarrow. Cast a list view or a fixed-size list to a list, and an interval to a
+string.
 `import_arrow` reads an Arrow column only into a column of the same type family.
 For example, it refuses a float64 for a `bigint` column and a string for a
 `bigint` column, with SQLSTATE 42804 (#2082). It does not convert the values.
@@ -1539,7 +1543,6 @@ A decimal reads only into a `numeric(p,s)` with `p` up to 38. `import_arrow`
 refuses a decimal for a `numeric` declared without a precision or with one
 above 38, with SQLSTATE 42804. To import such a column, declare the target
 as `numeric(p,s)` with `p` up to 38, or cast the column to string first.
-`import_arrow` does not read a Null-type column into any column.
 `import_arrow` reads an Arrow body compressed with LZ4 or ZSTD only when the
 extension was built with that library. Without it, a file compressed with
 that codec is refused with SQLSTATE 0A000, and the message names the codec

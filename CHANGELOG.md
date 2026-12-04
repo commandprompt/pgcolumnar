@@ -47,6 +47,30 @@ true until the next version shipped.
   that reads a user column. docs/limitations.md.
   `test/system_columns.sh` and `test_system_columns.py`.
 
+- `import_arrow` reads the large, view and run-end encoded Arrow layouts (#2119):
+  `large_string` into `text`, `large_binary` into `bytea`, `large_list<T>` into
+  `T[]`, `string_view` into `text`, `binary_view` into `bytea`, and a run-end
+  encoded column into whatever its values read into, at any depth. polars writes
+  the large layouts by default and recent pyarrow and DuckDB write the views, and
+  each was refused with 42804 (#2097). The large layouts are read by their 64-bit
+  offsets. A view is read inline when it is 12 bytes or shorter, otherwise from
+  the variadic buffer and offset it names, as many buffers as the record batch's
+  `variadicBufferCounts` gives its column. A run-end encoded value is the value of
+  its run, with `int16`, `int32` or `int64` run ends. Before any value is read, the
+  reader refuses with XX001 an offset past its buffer or decreasing, a view with a
+  negative length, a buffer out of range, bytes past a buffer's end or a prefix
+  unlike its data, a negative variadic buffer count, run ends that are not positive
+  and strictly increasing or end below the array's length, and a run-end encoded
+  array whose length is not its parent's, so a batch's declared length bounds the
+  rows a tiny file expands to. A fixed-size list, list view, large list view, union
+  or interval is still refused with 42804, naming the type. docs/sql-reference.md,
+  docs/limitations.md, design/ROADMAP.md. `test/arrow_import_layouts.sh` and
+  `test_arrow_import_layouts.py`, with fixtures from `test/arrow_layout_fixtures.py`,
+  each layout compared by md5 with its 32-bit baseline; `arrow_import`'s six
+  refusal arms for these layouts now assert the values import, and its type matrix
+  expects the large layouts where it expects their 32-bit ones; the Arrow fuzzer's
+  corpus gains large, view and run-end encoded seeds.
+
 - `import_arrow` reads Arrow files whose record-batch bodies are compressed with
   `LZ4_FRAME` or `ZSTD`, and dictionary-encoded columns (#2117). Both were refused
   with 0A000, so the default output of `pyarrow.feather.write_feather`
@@ -57,8 +81,11 @@ true until the next version shipped.
   bytes cannot produce (an LZ4 frame expands at most 256 times, a ZSTD frame 32768
   times), or an output of another length is refused with XX001 before the value is
   read. So is a claim longer than its column can read for the batch's row count,
-  up to the next multiple of 64 bytes. This is checked for every buffer before any
-  is decompressed, and a buffer that no column reads is skipped. A codec the build has no library for is refused with 0A000, naming the
+  up to the next multiple of 64 bytes. Each buffer's claim is checked before
+  that buffer is decompressed. An offsets or views buffer is decompressed while
+  the bounds are computed, because the bound on the buffer after it is read from
+  it. Every other buffer is decompressed only after every claim in the batch has
+  passed, and a buffer that no column reads is skipped. A codec the build has no library for is refused with 0A000, naming the
   codec. A DictionaryBatch is decoded once into the fields that use its id, nested
   ones included, with int8 to int64 indices, signed or unsigned; in the stream
   format a delta appends to the dictionary and a later batch replaces it. An index
