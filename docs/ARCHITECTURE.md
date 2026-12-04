@@ -110,8 +110,8 @@ buffer manager.
 Access to the `pgcolumnar` catalog tables and the storage-id sequence: the
 `storage`, `row_group`, `column_chunk`, `zone_map`, `bloom`, `sketch`,
 `column_extent`, `delete_vector`, `retired_group`, `projection`,
-`projection_declaration`, `free_space`, `options`, `load_fingerprint`, `rollup`
-and `rollup_group` tables. Metadata are ordinary heap tables keyed by storage id, read and
+`projection_declaration`, `free_space`, `options`, `load_fingerprint`, `rollup`,
+`rollup_group` and `rollup_leaf` tables. Metadata are ordinary heap tables keyed by storage id, read and
 written with direct catalog access (heap opens, index scans, and inserts) rather
 than SPI, so metadata access does not depend on SPI reentrancy from inside a scan
 or write. Catalog reads use a snapshot whose command id is advanced so a
@@ -650,7 +650,9 @@ Rollups have no C file. `create_rollup`, `refresh_rollup` and `rebase_rollup` ar
 PL/pgSQL functions in the install script. A rollup is a view over a partials
 table, which holds the parts each aggregate combines from, per bucket and group.
 The `rollup` catalog records each rollup's definition, and `rollup_group` records
-each row group a refresh has folded. A refresh folds the groups that are new, and
+each row group a refresh has folded, keyed by storage id and group number. Over a
+partitioned source, `rollup_leaf` records each partition the rollup has tracked,
+and whether it left the tree (#2112). A refresh folds the groups that are new, and
 recomputes the buckets of groups that were deleted from or rewritten. It does
 both in one statement, from one snapshot. `pgcolumnar.expire` records each group
 it retires in `retired_group`. The refresh keeps those buckets as history rather

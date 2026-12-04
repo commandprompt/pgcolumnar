@@ -307,6 +307,46 @@ def test_a_row_that_appears_twice_is_caught(tmp_path, expect):
                 "control: one row per check under a repeated name, a repeated table header, and prose naming a test again, are clean")
 
 
+def split_rows(doc_path):
+    """-> each line, outside fenced code, that starts a table row and does not end one.
+
+    A row must end with `|` and hold at least one cell. A table tool once cut four
+    rows of section 380 after a fragment of code (`)],`, `,`) and closed each with a
+    lone `|` on the next line. Name-based guards passed them: the name was there.
+    """
+    bad, fenced = [], False
+    for line in pathlib.Path(doc_path).read_text().split("\n"):
+        if line.startswith("```"):
+            fenced = not fenced
+            continue
+        text = line.strip()
+        if fenced or not text.startswith("|"):
+            continue
+        if not text.endswith("|") or text.count("|") < 2:
+            bad.append(text)
+    return bad
+
+
+def test_every_table_row_is_whole(expect):
+    """No table row is split over two lines (section 380 had four)."""
+    expect.at_least(len(table_rows(DOC)), 20, "premise: the document's table rows were found")
+    expect.text(" / ".join(split_rows(DOC)) or "none", "none",
+                "every table row in TESTS.md ends with | and holds a cell")
+
+
+def test_a_split_row_is_caught(tmp_path, expect):
+    """The removal proof, through the same helper as the real arm."""
+    doc = tmp_path / "DOC.md"
+    control = ("| name | asserts |\n| --- | --- |\n| `test_alpha` | one |\n| `test_solo` |\n"
+               "\n```\n| `test_in_code` | ,\n     |\n```\n")
+    doc.write_text(control + "| `test_beta` | )],\n                 |\n")
+    expect.text(" / ".join(split_rows(doc)), "| `test_beta` | )], / |",
+                "a row cut after a fragment, and the lone | that closes it, are both named")
+    doc.write_text(control)
+    expect.text(" / ".join(split_rows(doc)) or "none", "none",
+                "control: a fenced block holding such lines, a one-column row and a separator are clean")
+
+
 def test_the_document_states_no_totals_for_a_merge_to_get_wrong(expect):
     """TESTS.md must NOT carry a totals line (#908, step 2).
 

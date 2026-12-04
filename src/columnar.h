@@ -581,23 +581,19 @@ extern void PgColumnarVMClearForRowRange(Relation rel, uint64 firstRowNumber,
 extern uint64 PgColumnarVMSetVisibleForRelation(Relation rel, BlockNumber *truncateTo);
 extern void PgColumnarTruncateVMFork(Relation rel, BlockNumber limitPages);
 
-/* index maintenance for callers that insert rows without an executor (#153) */
+/*
+ * index maintenance for a rewrite, which inserts rows that already satisfied
+ * every constraint and checks nothing (#153); the importers use
+ * PgColumnarImportBegin below
+ */
 typedef struct PgColumnarIndexInsertState
 {
 	EState	   *estate;
 	TupleTableSlot *slot;
 
 	/*
-	 * Enforcing (import) mode: the executor's own index maintenance, bracketed
-	 * by an after-trigger query level so deferred constraints reach commit.
-	 */
-	bool		enforcing;
-	ResultRelInfo *rri;
-	bool		queryLevel;		/* the after-trigger level is open */
-
-	/*
-	 * Non-enforcing (rewrite) mode only: the executor has no "insert without
-	 * checking" mode, so this path opens the indexes itself.
+	 * The executor has no "insert without checking" mode, so this path opens
+	 * the indexes itself.
 	 */
 	int			n;
 	Relation   *rels;
@@ -605,18 +601,36 @@ typedef struct PgColumnarIndexInsertState
 	ExprState **predicates;		/* partial-index predicate, or NULL */
 } PgColumnarIndexInsertState;
 
-/*
- * enforceConstraints is fixed for the life of the state rather than passed per
- * row, because it selects which of the two routes above is built: an importer
- * enforces for every row it inserts and a rewrite enforces for none.
- */
-extern PgColumnarIndexInsertState *PgColumnarIndexInsertBegin(Relation rel,
-														  bool enforceConstraints);
+extern PgColumnarIndexInsertState *PgColumnarIndexInsertBegin(Relation rel);
 extern void PgColumnarIndexInsertRow(PgColumnarIndexInsertState *st, Relation rel,
 								   Datum *values, bool *isnull,
 								   uint64 rowNumber);
 extern void PgColumnarIndexInsertEnd(PgColumnarIndexInsertState *st);
-extern bool PgColumnarRelationHasIndexes(Relation rel);
+
+/*
+ * The INSERT path of the importers, as COPY FROM does it (#2364, #2367): the
+ * statement and row triggers, the stored generated columns, NOT NULL and CHECK,
+ * the partition constraint, the index entries, unique and exclusion
+ * constraints and the foreign keys, by the executor on a ResultRelInfo of the
+ * target. Begin returns NULL for a relation with none of these, and Row and
+ * End accept that NULL. Row returns false for a row a BEFORE trigger skipped.
+ */
+struct TransitionCaptureState;
+typedef struct PgColumnarImportState
+{
+	EState	   *estate;
+	ResultRelInfo *rri;
+	struct TransitionCaptureState *transition;	/* REFERENCING NEW TABLE */
+	bool		beforeRow;		/* has a BEFORE ROW INSERT trigger */
+	bool		generated;		/* has a stored generated column */
+	bool		constraints;	/* has a constraint, as CopyFrom tests it */
+	bool		partition;		/* is a partition */
+}			PgColumnarImportState;
+
+extern PgColumnarImportState *PgColumnarImportBegin(Relation rel);
+extern bool PgColumnarImportRow(PgColumnarImportState *st, Relation rel,
+								TupleTableSlot *slot, CommandId cid);
+extern void PgColumnarImportEnd(PgColumnarImportState *st);
 
 
 /* a contiguous run of all-visible row numbers (gap 28 phase 3), and the row

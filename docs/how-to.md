@@ -696,8 +696,10 @@ folds in the rows added since the last refresh, and recomputes only the buckets
 whose rows were deleted or updated. Queries read the rollup instead of the raw
 table.
 
-The source must be a columnar table. A partitioned table, such as `metrics`
-above, is refused.
+The source must be a columnar table, or a partitioned table whose partitions
+are all columnar, such as `metrics` above. Any other source is refused before
+anything is created (`0A000`), and so is a partitioned table with a heap or
+Parquet partition. The refusal names the partition.
 
 ```sql
 CREATE TABLE sensor_data (ts timestamptz NOT NULL, device int, value float8)
@@ -748,6 +750,34 @@ the source as it is now.
 If the source is rewritten, for example by `pgcolumnar.vacuum`, `refresh_rollup`
 refuses with `55000`. If the rollup was current before the rewrite, run
 `pgcolumnar.rebase_rollup` to record the rewritten table and continue.
+
+**Partitions can come and go.** Over a partitioned table, a refresh folds the
+new rows of every columnar partition, including sub-partitions and the default
+partition. It reads only the partitions that have new rows:
+
+- A partition created or attached later is folded like any other.
+- A partition that is detached or dropped, for example by
+  `pgcolumnar.partition_drop_plan` or pg_partman retention, keeps its buckets
+  as history, as `pgcolumnar.expire` does.
+- A partition that `pgcolumnar.tier_partition` moves to Parquet keeps its
+  buckets too.
+- Re-attaching a partition whose buckets are history is refused (`55000`),
+  because its rows would be counted twice.
+- A heap partition, or a Parquet partition attached directly, is refused
+  (`0A000`): the rollup could never fold its rows.
+- A rewritten partition, for example by `VACUUM FULL`, is refused (`55000`),
+  naming the partition.
+
+After any of these refusals, if the rollup is right as it stands, run
+`pgcolumnar.rebase_rollup` to record the source as it is now.
+
+**Warning:** no check can see a partition detached, copied into a new table and
+attached again. The new table is a new partition, so its rows are folded a
+second time, beside the history the old partition left.
+
+A refresh holds the parent table with a `SHARE UPDATE EXCLUSIVE` lock until it
+commits. While it runs, `ATTACH PARTITION`, `DETACH PARTITION` and `DROP
+TABLE` of a partition wait for it. Inserts, updates, deletes and queries do not.
 
 A logical restore from `pg_dump` does not carry the row groups that a rollup
 folded. After the restore, `refresh_rollup` refuses with `55000`. If the rollup
