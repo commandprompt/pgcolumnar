@@ -3628,8 +3628,9 @@ PgColumnarFullXid(TransactionId xid)
  * PgColumnarRowGroupXmins
  *		Every row group of storageId that `snapshot` sees, sorted by first row,
  *		each with the xmin its rows report as a system column (#2101). That is
- *		the group's source_xmin when a rewrite stamped one (#2166), the newest
- *		xmin among the rows it copied, else the group row's own raw xmin: the
+ *		the group's source_xmin when one is set: the newest xmin among the rows
+ *		a rewrite copied (#2166), or the writer of a kept flush's rows (#1360).
+ *		Else it is the group row's own raw xmin: the
  *		transaction, or subtransaction, whose statement flushed the group. Raw,
  *		as heap reports a frozen tuple's xmin.
  *
@@ -3764,8 +3765,26 @@ PgColumnarGroupsSourceXmin(uint64 storageId, const uint64 *groups, int nGroups)
 	return newest;
 }
 
+/*
+ * PgColumnarInsertRowGroupRow
+ *		Insert the row_group row of a group just written. writerXid is the
+ *		(sub)transaction whose appends filled the buffer, or invalid when not
+ *		known. A buffer never holds rows of two subtransactions.
+ *
+ *		source_xmin is set when the rows' writer is not the transaction that
+ *		inserts this row, so that the rows' xmin (#2101) is still their writer:
+ *		- an online rewrite (#2166) records the newest xmin among the rows it
+ *		  copied;
+ *		- a kept flush (#1360) runs under a child subtransaction, such as an
+ *		  EXCEPTION block in a trigger that reads the table, so this row's own
+ *		  xmin is the block's. It records the writer's id (OffgridwithJD's B4
+ *		  on #2354). That cannot change pgcolumnar_moved_row_visible's answer:
+ *		  the writer and the block commit together, so no snapshot sees one
+ *		  committed and not the other, and a source that does not precede the
+ *		  snapshot's xmin answers no, as the group's own xmin would.
+ */
 void
-PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg)
+PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg, TransactionId writerXid)
 {
 	Relation	rel = open_columnar_table("row_group", RowExclusiveLock);
 	TupleDesc	tupdesc = RelationGetDescr(rel);
@@ -3786,6 +3805,10 @@ PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg)
 		FullTransactionIdEquals(rewriteStamp.xact, GetTopFullTransactionIdIfAny()))
 		values[Anum_row_group_source_xmin - 1] =
 			FullTransactionIdGetDatum(rewriteStamp.sourceXmin);
+	else if (TransactionIdIsNormal(writerXid) &&
+			 !TransactionIdEquals(writerXid, GetCurrentTransactionIdIfAny()))
+		values[Anum_row_group_source_xmin - 1] =
+			FullTransactionIdGetDatum(PgColumnarFullXid(writerXid));
 	else
 		nulls[Anum_row_group_source_xmin - 1] = true;
 

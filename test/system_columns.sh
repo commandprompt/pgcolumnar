@@ -540,6 +540,51 @@ check "on columnar, the trigger's Index Scan read of a row COPY wrote, before th
 check "on columnar, an AFTER UPDATE trigger's Index Scan read of the new version, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap" \
 	"$(first_case ix_c 7 upd)" "logged=row=top"
 
+# --- B4 (OffgridwithJD, #2354): a trigger's EXCEPTION block that counts the
+# table flushes the writer's buffer under the block, keeping it (#1360). The
+# group's catalog row is then the block's, and without the writer's id stamped
+# on it xmin read the block's id: for good when the block committed, and an
+# aborted subtransaction's id when it rolled back. Heap gives the writer's id.
+psql_run "CREATE TABLE kp_log (t text, id int, tag text, x text);
+CREATE TABLE kp_h (id int PRIMARY KEY, v int) USING heap;
+CREATE TABLE kp_c (id int PRIMARY KEY, v int) USING pgcolumnar;
+CREATE FUNCTION kp_f() RETURNS trigger LANGUAGE plpgsql AS \$f\$
+DECLARE n bigint; x text;
+BEGIN
+  BEGIN
+    EXECUTE format('SELECT count(*) FROM %I', TG_TABLE_NAME) INTO n;
+    EXECUTE format('SELECT xmin::text FROM %I WHERE id = \$1', TG_TABLE_NAME) INTO x USING NEW.id;
+    INSERT INTO kp_log VALUES (TG_TABLE_NAME, NEW.id, 'in block', x);
+    IF NEW.v < 0 THEN RAISE EXCEPTION 'undo'; END IF;
+  EXCEPTION WHEN raise_exception THEN
+    INSERT INTO kp_log VALUES (TG_TABLE_NAME, NEW.id, 'in rolled-back block', x);
+  END;
+  RETURN NEW;
+END \$f\$;
+CREATE TRIGGER kp AFTER INSERT ON kp_h FOR EACH ROW EXECUTE FUNCTION kp_f();
+CREATE TRIGGER kp AFTER INSERT ON kp_c FOR EACH ROW EXECUTE FUNCTION kp_f();" >/dev/null
+kept_case() {	# kept_case TABLE ID V -> "TAG: read=ins, later=ins" or what differed
+	local t=$1 id=$2 v=$3 out tx tag x row
+	out="$(sess <<SQL
+BEGIN;
+INSERT INTO $t VALUES ($id, $v);
+SELECT txid_current();
+COMMIT;
+SQL
+)"
+	tx="$(grep -E '^[0-9]+$' <<<"$out" | tail -1)"
+	tag="$(q "SELECT tag FROM kp_log WHERE t = '$t' AND id = $id;")"; x="$(q "SELECT x FROM kp_log WHERE t = '$t' AND id = $id;")"
+	row="$(q "SELECT xmin FROM $t WHERE id = $id;")"
+	if [ -n "$tx" ] && [ "$x" = "$tx" ] && [ "$row" = "$tx" ]; then echo "$tag: read=ins, later=ins"
+	else echo "$tag: inserting [$tx], read [$x], later [$row]: $(grep -m1 ERROR <<<"$out")"; fi
+}
+check "premise: on heap, a trigger's EXCEPTION block that counts the table and then reads the row's xmin gives the inserting transaction's id, in a block that commits and in one that rolls back, each the row's later xmin" \
+	"$(kept_case kp_h 1 1)|$(kept_case kp_h 2 -1)" "in block: read=ins, later=ins|in rolled-back block: read=ins, later=ins"
+check "on columnar, a trigger's EXCEPTION block that counts the table, flushing the writer's buffer under the block, and its read of the row's xmin gives the inserting transaction's id, not the block's, and so does the row's later xmin" \
+	"$(kept_case kp_c 1 1)" "in block: read=ins, later=ins"
+check "on columnar, the same read in an EXCEPTION block that then rolls back gives the inserting transaction's id, not the aborted block's, and so does the row's later xmin" \
+	"$(kept_case kp_c 2 -1)" "in rolled-back block: read=ins, later=ins"
+
 # --- B3: the scans no other arm reads xmin through. pp_h and pp_c get the same rows
 # from the same three transactions, so heap's id:xmin digest is the oracle.
 psql_run "CREATE TABLE pp_h (id int, v int) USING heap; CREATE TABLE pp_c (id int, v int) USING pgcolumnar;" >/dev/null

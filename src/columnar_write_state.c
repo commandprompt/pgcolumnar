@@ -4333,7 +4333,7 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 			rg.rowCount = rowCount;
 			rg.byteLength = dataLength;
 			rg.firstRowNumber = writeState->stripeFirstRowNumber;
-			PgColumnarInsertRowGroupRow(&rg);
+			PgColumnarInsertRowGroupRow(&rg, writeState->xid);
 		}
 
 		PgColumnarEndMetadataFlush();

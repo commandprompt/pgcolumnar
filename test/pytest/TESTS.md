@@ -17688,7 +17688,7 @@ Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in 
 
 ## 404. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table
 
-The twin of `test/system_columns.sh`, with the same 97 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. `INSERT` and `UPDATE ... RETURNING xmin` give the writer's id, at the top and in a savepoint, as an ORM's concurrency token needs. An AFTER ROW trigger's first read finds the row its own statement wrote. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
+The twin of `test/system_columns.sh`, with the same 100 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. `INSERT` and `UPDATE ... RETURNING xmin` give the writer's id, at the top and in a savepoint, as an ORM's concurrency token needs. An AFTER ROW trigger's first read finds the row its own statement wrote. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
 
 Removal proof, measured on PG 18 in both harnesses with the same red sets. Each mutant was a clean build:
 
@@ -17702,9 +17702,10 @@ Removal proof, measured on PG 18 in both harnesses with the same red sets. Each 
 - No writer's id on the slot after `tuple_insert`, or after `tuple_update`: 1 red each, the RETURNING arm.
 - No fallback to this transaction's own groups: 2 red, the trigger arms.
 - No scan recorded on the slot in a parallel seq scan, a sample scan or `fetch_row_version`: 1 red each. The arms are Parallel Seq Scan, TABLESAMPLE and DELETE ... RETURNING.
-- An index fetch of a still-buffered row that does not set the buffer owner's id on the slot: 4 red, the Index Scan trigger arms. The owner's id not recorded at append: 5 red, those and the UPDATE arm.
+- An index fetch of a still-buffered row that does not set the buffer owner's id on the slot: 5 red, the Index Scan trigger arms and the UPDATE arm, which reads through an index fetch too. The owner's id not recorded at append: 7 red, those and the two kept-flush arms.
 - The reader's id, or the top transaction's, in place of the owner's: 1 red each, the EXCEPTION-block arm and the savepoint arm.
-- No id assigned before the append in `tuple_insert`, `multi_insert` or `tuple_update`: 1 red each, the savepoint, COPY and UPDATE arms.
+- No id assigned before the append in `tuple_insert`, `multi_insert` or `tuple_update`: 1 red each, the savepoint, COPY and UPDATE arms. In `tuple_insert` the two kept-flush arms redden too, 3 red.
+- A kept flush (#1360) whose row group does not record the writer's id: 2 red, the kept-flush arms. A trigger's EXCEPTION block that counts the table flushes the writer's buffer under the block, so the group's own xmin is the block's.
 
 The heap controls, the two tripwires and the crash count are never red, because no change to columnar can redden them.
 
@@ -17764,6 +17765,9 @@ The heap controls, the two tripwires and the crash count are never red, because 
 | `test_trigger_index_scan_first_row_of_savepoint_on_columnar` | on columnar, the trigger's Index Scan read of the first row a savepoint wrote, before it had an id, gives the savepoint's id, the row's later xmin, as on heap |
 | `test_trigger_index_scan_copy_row_on_columnar` | on columnar, the trigger's Index Scan read of a row COPY wrote, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap |
 | `test_trigger_index_scan_update_new_version_on_columnar` | on columnar, an AFTER UPDATE trigger's Index Scan read of the new version, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap |
+| `test_trigger_kept_flush_on_heap_premise` | premise: on heap, a trigger's EXCEPTION block that counts the table and then reads the row's xmin gives the inserting transaction's id, in a block that commits and in one that rolls back, each the row's later xmin |
+| `test_trigger_kept_flush_block_commits_on_columnar` | on columnar, a trigger's EXCEPTION block that counts the table, flushing the writer's buffer under the block, and its read of the row's xmin gives the inserting transaction's id, not the block's, and so does the row's later xmin |
+| `test_trigger_kept_flush_block_rolls_back_on_columnar` | on columnar, the same read in an EXCEPTION block that then rolls back gives the inserting transaction's id, not the aborted block's, and so does the row's later xmin |
 | `test_parallel_seq_scan_premise` | premise: the parallel read of pp_c is a Parallel Seq Scan |
 | `test_parallel_seq_scan_digest` | on columnar, a Parallel Seq Scan gives heap's id:xmin digest |
 | `test_tablesample_premise` | premise: TABLESAMPLE SYSTEM (100) on pp_c is a Sample Scan |

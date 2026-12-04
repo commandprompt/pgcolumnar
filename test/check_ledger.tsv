@@ -12026,6 +12026,7 @@ system_columns	system_columns	on columnar, a Parallel Seq Scan gives heap's id:x
 system_columns	system_columns	on columnar, a REPEATABLE READ reader reads the same xmin before and after another session's compact_rewrite commits	15;16;17;18;19	2026-12-04	M0;MCAT;MSLOT15
 system_columns	system_columns	on columnar, a repeat parallel_copy with dedup of the same file changes no row's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, a row read in the transaction that wrote it carries that transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
+system_columns	system_columns	on columnar, a trigger's EXCEPTION block that counts the table, flushing the writer's buffer under the block, and its read of the row's xmin gives the inserting transaction's id, not the block's, and so does the row's later xmin	15;16;17;18;19	2026-12-04	MKEEP;MNA_INS;MNOAPP
 system_columns	system_columns	on columnar, after CLUSTER, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, after VACUUM FULL, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, after cluster, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
@@ -12039,7 +12040,7 @@ system_columns	system_columns	on columnar, after recluster merged three transact
 system_columns	system_columns	on columnar, after recluster, every row reports the newest xmin among the rows merged into its group	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15;MSRC
 system_columns	system_columns	on columnar, after recluster_hilbert, every row reports the newest xmin among the rows merged into its group	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15;MSRC
 system_columns	system_columns	on columnar, after vacuum_sorted, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
-system_columns	system_columns	on columnar, an AFTER UPDATE trigger's Index Scan read of the new version, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap	15;16;17;18;19	2026-12-04	MNA_UPD;MNOAPP
+system_columns	system_columns	on columnar, an AFTER UPDATE trigger's Index Scan read of the new version, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap	15;16;17;18;19	2026-12-04	MNA_UPD;MNOAPP;MNOIX
 system_columns	system_columns	on columnar, an UPDATE that changes no value gives the row the updater's xmin, as heap does	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, an aggregate over xmin through the default plan counts the three transactions	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, bitmap, every row's xmin is the xmin heap gives the same id	15;16;17;18;19	2026-12-04	M0
@@ -12064,6 +12065,7 @@ system_columns	system_columns	on columnar, seq, a filter on xmin finds exactly t
 system_columns	system_columns	on columnar, seq, every row's xmin is the xmin heap gives the same id	15;16;17;18;19	2026-12-04	M0
 system_columns	system_columns	on columnar, seq, xmax, cmin and cmax are 0 on every row	15;16;17;18;19	2026-12-04	M0;MX0
 system_columns	system_columns	on columnar, set_options, RENAME COLUMN and a VACUUM FULL of pgcolumnar.row_group leave every row's xmin as it was	15;16;17;18;19	2026-12-04	M0;MRAW;MSLOT15
+system_columns	system_columns	on columnar, the same read in an EXCEPTION block that then rolls back gives the inserting transaction's id, not the aborted block's, and so does the row's later xmin	15;16;17;18;19	2026-12-04	MKEEP;MNA_INS;MNOAPP
 system_columns	system_columns	on columnar, the trigger's Index Scan read of a row COPY wrote, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap	15;16;17;18;19	2026-12-04	MNA_MULTI;MNOAPP;MNOIX
 system_columns	system_columns	on columnar, the trigger's Index Scan read of the first row a savepoint wrote, before it had an id, gives the savepoint's id, the row's later xmin, as on heap	15;16;17;18;19	2026-12-04	MNA_INS;MNOAPP;MNOIX;MTOP
 system_columns	system_columns	on columnar, through a Seq Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap	15;16;17;18;19	2026-12-04	M0;MCAT;MOWN;MSLOT;MSLOT15
@@ -12090,6 +12092,7 @@ system_columns	system_columns	premise: on heap, DELETE ... RETURNING xmax gives 
 system_columns	system_columns	premise: on heap, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, VACUUM FULL keeps a row's xmin	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, a filter on xmin finds exactly the 1000 rows of the second transaction	15;16;17;18;19	never	-
+system_columns	system_columns	premise: on heap, a trigger's EXCEPTION block that counts the table and then reads the row's xmin gives the inserting transaction's id, in a block that commits and in one that rolls back, each the row's later xmin	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, an AFTER ROW trigger's first read of xmin gives the inserting transaction's id, the row's xmin afterwards	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, an AFTER ROW trigger's first read of xmin through an Index Scan gives the inserting transaction's id, inside an EXCEPTION block too	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, an UPDATE that changes no value still gives the row a new xmin	15;16;17;18;19	never	-
