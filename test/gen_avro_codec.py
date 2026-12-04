@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+#
+# Avro object-container files in every codec, for test/avro_codecs.sh and its
+# twin test/pytest/test_avro_codecs.py (#2124). Both harnesses call this script
+# the same way, as fuzz_avro.sh and its twin call avro_corpus.py, so each
+# fixture is byte-for-byte the same in both.
+#
+#   gen_avro_codec.py transcode SRC CODEC OUT [VARIANT]
+#       Rewrite SRC (a real Iceberg manifest or manifest list) with every data
+#       block re-encoded in CODEC. The schema, the other metadata, the sync
+#       marker and each block's object count are kept. CODEC is null, deflate,
+#       snappy, zstandard or bzip2. VARIANT changes one thing:
+#         snappy:    badcrc  (the CRC's last byte flipped)
+#                    crcle   (the right CRC, written little-endian)
+#                    crccomp (a CRC of the COMPRESSED bytes)
+#         zstandard: frames  (each block is two concatenated frames)
+#                    nosize  (a frame that states no content size, raw blocks)
+#       Prints "roundtrip ok N" after decoding every block it wrote back to the
+#       source block with an independent decoder (pyarrow, zlib, bz2, or the
+#       format rules below for the hand-built frames).
+#
+#   gen_avro_codec.py bomb KIND OUT
+#       A minimal container (an empty record schema) whose data blocks each hold
+#       no object, built by hand so that no library decides their shape:
+#         snappy-claim   one snappy block whose length header claims 200 MiB
+#                        from 9 bytes, past the format's 64/3 expansion bound and
+#                        below AV_MAX_BLOCK (256 MiB)
+#         snappy-total   9 snappy blocks of 128 MiB each, 1152 MiB in all,
+#                        past AV_MAX_TOTAL (1 GiB)
+#         zstd-fcs-huge  one zstd frame stating a content size of 1 TiB, with 8
+#                        bytes of content
+#         zstd-fcs-short one zstd frame stating 100 bytes, with 50
+#         zstd-over      one zstd frame stating no size whose RLE blocks expand
+#                        to AV_MAX_BLOCK + 128 KiB
+#         zstd-total     9 zstd blocks of 128 MiB each (RLE, no stated size)
+#       Prints "bomb KIND BYTES".
+import bz2
+import struct
+import sys
+import zlib
+
+AV_MAX_BLOCK = 256 * 1024 * 1024
+MIB = 1024 * 1024
+ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
+
+
+# ---- Avro primitives --------------------------------------------------------
+def varint(u):
+    out = bytearray()
+    while True:
+        b = u & 0x7F
+        u >>= 7
+        out.append(b | 0x80 if u else b)
+        if not u:
+            return bytes(out)
+
+
+def zz(n):
+    return varint(((n << 1) ^ (n >> 63)) & 0xFFFFFFFFFFFFFFFF)
+
+
+def read_long(buf, pos):
+    shift = 0
+    acc = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        acc |= (b & 0x7F) << shift
+        shift += 7
+        if not b & 0x80:
+            break
+    return (acc >> 1) ^ -(acc & 1), pos
+
+
+def read_bytes(buf, pos):
+    n, pos = read_long(buf, pos)
+    return bytes(buf[pos:pos + n]), pos + n
+
+
+def read_ocf(path):
+    """-> (metadata [(key, value)], codec, sync, [(count, decoded block)])"""
+    buf = open(path, "rb").read()
+    assert buf[:4] == b"Obj\x01", "not an Avro container: " + path
+    pos = 4
+    meta = []
+    while True:
+        n, pos = read_long(buf, pos)
+        if n == 0:
+            break
+        if n < 0:
+            n = -n
+            _, pos = read_long(buf, pos)
+        for _ in range(n):
+            k, pos = read_bytes(buf, pos)
+            v, pos = read_bytes(buf, pos)
+            meta.append((k, v))
+    sync = buf[pos:pos + 16]
+    pos += 16
+    codec = dict(meta).get(b"avro.codec", b"null").decode()
+    blocks = []
+    while pos < len(buf):
+        count, pos = read_long(buf, pos)
+        size, pos = read_long(buf, pos)
+        data = buf[pos:pos + size]
+        pos += size
+        assert buf[pos:pos + 16] == sync, "bad sync marker in " + path
+        pos += 16
+        blocks.append((count, decode(codec, data)))
+    return meta, codec, sync, blocks
+
+
+def write_ocf(path, meta, codec, sync, blocks):
+    """blocks: [(count, encoded bytes)]"""
+    meta = [(k, v) for k, v in meta if k != b"avro.codec"]
+    meta.append((b"avro.codec", codec.encode()))
+    out = bytearray(b"Obj\x01")
+    out += zz(len(meta))
+    for k, v in meta:
+        out += zz(len(k)) + k + zz(len(v)) + v
+    out += zz(0) + sync
+    for count, data in blocks:
+        out += zz(count) + zz(len(data)) + data + sync
+    with open(path, "wb") as f:
+        f.write(out)
+    return len(out)
+
+
+# ---- codecs -----------------------------------------------------------------
+def crc_be(data):
+    return struct.pack(">I", zlib.crc32(data) & 0xFFFFFFFF)
+
+
+def pa():
+    import pyarrow
+    return pyarrow
+
+
+def raw_deflate(data):
+    co = zlib.compressobj(9, zlib.DEFLATED, -15)
+    return co.compress(data) + co.flush()
+
+
+def zstd_frame_nosize(data):
+    """A zstd frame stating no content size, holding data in raw blocks.
+    RFC 8878: Frame_Header_Descriptor 0x00 (no content size, not single
+    segment, no checksum, no dictionary), Window_Descriptor 0x38 (2^17 bytes,
+    so each block may hold 128 KiB), then 3-byte block headers: bit 0
+    Last_Block, bits 1-2 Block_Type (0 raw), bits 3-23 Block_Size."""
+    out = bytearray(ZSTD_MAGIC + b"\x00\x38")
+    step = 128 * 1024
+    chunks = [data[i:i + step] for i in range(0, len(data), step)] or [b""]
+    for i, c in enumerate(chunks):
+        last = 1 if i == len(chunks) - 1 else 0
+        out += (last | (0 << 1) | (len(c) << 3)).to_bytes(3, "little") + c
+    return bytes(out)
+
+
+def zstd_frame_rle_nosize(total):
+    """A zstd frame stating no content size whose RLE blocks (Block_Type 1)
+    each regenerate 128 KiB of zero bytes from one byte, `total` bytes in all."""
+    step = 128 * 1024
+    assert total % step == 0
+    n = total // step
+    out = bytearray(ZSTD_MAGIC + b"\x00\x38")
+    for i in range(n):
+        last = 1 if i == n - 1 else 0
+        out += (last | (1 << 1) | (step << 3)).to_bytes(3, "little") + b"\x00"
+    return bytes(out)
+
+
+def zstd_frame_stated(stated, content):
+    """A single-segment zstd frame (Frame_Header_Descriptor 0xE0: an 8-byte
+    Frame_Content_Size, Single_Segment set) stating `stated` bytes and holding
+    `content` in one raw block."""
+    return (ZSTD_MAGIC + b"\xe0" + struct.pack("<Q", stated)
+            + (1 | (0 << 1) | (len(content) << 3)).to_bytes(3, "little") + content)
+
+
+def snappy_zeros(total):
+    """A raw snappy stream of `total` zero bytes, built from the format's own
+    elements (google/snappy format_description.txt): the varint length, one
+    1-byte literal (tag 0x00), then copies with a 2-byte offset (tag type 10,
+    length-1 in the upper six bits) of 64 bytes from offset 1."""
+    out = bytearray(varint(total))
+    out += b"\x00\x00"                      # literal of length 1: one zero byte
+    left = total - 1
+    while left:
+        n = min(64, left)
+        out += bytes([((n - 1) << 2) | 2]) + struct.pack("<H", 1)
+        left -= n
+    return bytes(out)
+
+
+def crc_zeros(total):
+    crc = 0
+    chunk = bytes(MIB)
+    left = total
+    while left:
+        n = min(left, MIB)
+        crc = zlib.crc32(chunk[:n], crc)
+        left -= n
+    return struct.pack(">I", crc & 0xFFFFFFFF)
+
+
+def encode(codec, data, variant=None):
+    if codec == "null":
+        return data
+    if codec == "deflate":
+        return raw_deflate(data)
+    if codec == "bzip2":
+        return bz2.compress(data)
+    if codec == "snappy":
+        comp = pa().compress(data, codec="snappy", asbytes=True)
+        if variant == "badcrc":
+            c = bytearray(crc_be(data))
+            c[3] ^= 0x01
+            return comp + bytes(c)
+        if variant == "crcle":
+            le = struct.pack("<I", zlib.crc32(data) & 0xFFFFFFFF)
+            assert le != crc_be(data), "this block's CRC reads the same both ways"
+            return comp + le
+        if variant == "crccomp":
+            assert crc_be(comp) != crc_be(data)
+            return comp + crc_be(comp)
+        assert variant is None, variant
+        return comp + crc_be(data)
+    if codec == "zstandard":
+        if variant == "nosize":
+            return zstd_frame_nosize(data)
+        if variant == "frames":
+            half = len(data) // 2
+            return (pa().compress(data[:half], codec="zstd", asbytes=True)
+                    + pa().compress(data[half:], codec="zstd", asbytes=True))
+        assert variant is None, variant
+        return pa().compress(data, codec="zstd", asbytes=True)
+    raise SystemExit("unknown codec " + codec)
+
+
+def decode(codec, data):
+    """The independent decoder each round trip checks against."""
+    if codec == "null":
+        return data
+    if codec == "deflate":
+        return zlib.decompress(data, -15)
+    if codec == "bzip2":
+        return bz2.decompress(data)
+    if codec == "snappy":
+        body, crc = data[:-4], data[-4:]
+        n, _ = read_uvarint(body, 0)
+        out = pa().decompress(body, decompressed_size=n, codec="snappy", asbytes=True)
+        assert crc == crc_be(out), "snappy CRC mismatch"
+        return out
+    if codec == "zstandard":
+        return zstd_decode(data)
+    raise SystemExit("unknown codec " + codec)
+
+
+def read_uvarint(buf, pos):
+    shift = acc = 0
+    while True:
+        b = buf[pos]
+        pos += 1
+        acc |= (b & 0x7F) << shift
+        shift += 7
+        if not b & 0x80:
+            return acc, pos
+
+
+def zstd_decode(data):
+    """Decode concatenated zstd frames. pyarrow's one-shot decoder needs the
+    output size and reads one frame, so each frame is split out first: a frame
+    this script built (raw blocks) is walked by the format rules, and a frame
+    pyarrow wrote states its size, which pyarrow then decodes."""
+    out = bytearray()
+    pos = 0
+    while pos < len(data):
+        assert data[pos:pos + 4] == ZSTD_MAGIC, "not a zstd frame at %d" % pos
+        start = pos
+        fhd = data[pos + 4]
+        fcs_flag, single = fhd >> 6, (fhd >> 5) & 1
+        did = [0, 1, 2, 4][fhd & 3]
+        checksum = (fhd >> 2) & 1
+        pos += 5
+        if not single:
+            pos += 1                         # Window_Descriptor
+        pos += did
+        fcs_len = [1 if single else 0, 2, 4, 8][fcs_flag]
+        fcs = int.from_bytes(data[pos:pos + fcs_len], "little") if fcs_len else None
+        if fcs_len == 2:
+            fcs += 256
+        pos += fcs_len
+        raw_only = True
+        body = bytearray()
+        while True:
+            h = int.from_bytes(data[pos:pos + 3], "little")
+            last, btype, bsize = h & 1, (h >> 1) & 3, h >> 3
+            pos += 3
+            if btype == 0:
+                body += data[pos:pos + bsize]
+                pos += bsize
+            elif btype == 1:
+                body += data[pos:pos + 1] * bsize
+                pos += 1
+            else:
+                raw_only = False
+                pos += bsize
+            if last:
+                break
+        if checksum:
+            pos += 4
+        if raw_only:
+            out += body
+        else:
+            assert fcs is not None, "a compressed frame with no stated size"
+            out += pa().decompress(data[start:pos], decompressed_size=fcs,
+                                   codec="zstd", asbytes=True)
+    return bytes(out)
+
+
+# ---- commands ---------------------------------------------------------------
+def transcode(src, codec, out, variant=None):
+    meta, _, sync, blocks = read_ocf(src)
+    enc = [(count, encode(codec, data, variant)) for count, data in blocks]
+    write_ocf(out, meta, codec, sync, enc)
+    # Round trip: read what was written with the independent decoder. A broken
+    # CRC variant is meant not to decode, so its compressed body is checked.
+    if variant in ("badcrc", "crcle", "crccomp"):
+        for (_, data), (_, e) in zip(blocks, enc):
+            body = e[:-4]
+            n, _ = read_uvarint(body, 0)
+            assert pa().decompress(body, decompressed_size=n, codec="snappy",
+                                   asbytes=True) == data
+    else:
+        _, wcodec, wsync, back = read_ocf(out)
+        assert wcodec == codec and wsync == sync
+        assert [(c, d) for c, d in back] == blocks, "round trip differs"
+    print("roundtrip ok %d" % len(blocks))
+
+
+def bomb(kind, out):
+    sync = b"\x5a" * 16
+    meta = [(b"avro.schema", b'{"type":"record","name":"x","fields":[]}')]
+    if kind == "snappy-claim":
+        body = varint(200 * MIB) + b"\x1c" + b"\x00" * 8   # literal of 8 bytes
+        assert 200 * MIB > -(-(len(body) * 64) // 3) and 200 * MIB < AV_MAX_BLOCK
+        blocks, codec = [(0, body + b"\x00" * 4)], "snappy"
+    elif kind == "snappy-total":
+        body = snappy_zeros(128 * MIB)
+        blk = body + crc_zeros(128 * MIB)
+        blocks, codec = [(0, blk)] * 9, "snappy"
+    elif kind == "zstd-fcs-huge":
+        blocks, codec = [(0, zstd_frame_stated(1 << 40, b"\x00" * 8))], "zstandard"
+    elif kind == "zstd-fcs-short":
+        blocks, codec = [(0, zstd_frame_stated(100, b"\x00" * 50))], "zstandard"
+    elif kind == "zstd-over":
+        blocks, codec = [(0, zstd_frame_rle_nosize(AV_MAX_BLOCK + 128 * 1024))], "zstandard"
+    elif kind == "zstd-total":
+        blocks, codec = [(0, zstd_frame_rle_nosize(128 * MIB))] * 9, "zstandard"
+    else:
+        raise SystemExit("unknown bomb " + kind)
+    n = write_ocf(out, meta, codec, sync, blocks)
+    print("bomb %s %d" % (kind, n))
+
+
+def main():
+    if len(sys.argv) >= 5 and sys.argv[1] == "transcode":
+        transcode(sys.argv[2], sys.argv[3], sys.argv[4],
+                  sys.argv[5] if len(sys.argv) > 5 else None)
+    elif len(sys.argv) == 4 and sys.argv[1] == "bomb":
+        bomb(sys.argv[2], sys.argv[3])
+    else:
+        raise SystemExit(__doc__ if __doc__ else "usage: see the header")
+
+
+main()

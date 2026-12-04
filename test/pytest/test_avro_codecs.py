@@ -1,0 +1,333 @@
+"""Avro codecs in Iceberg manifests and manifest lists (#2124).
+The pytest twin of `test/avro_codecs.sh`, every check by the shell's name.
+
+Iceberg writers compress manifests with the Avro codec the table names:
+"deflate", "zstandard" or "snappy" (and "bzip2" from pyiceberg). The reader decoded
+only "null" and "deflate". Every fixture comes from `test/gen_avro_codec.py`, called
+exactly as the shell calls it: it re-encodes the committed real manifest block by
+block and checks each file by decoding it back with an independent decoder, and it
+builds the hostile files by hand from the formats' own rules.
+
+Decoding is judged by md5 over every column against the committed file's rows.
+snappy's CRC (big-endian, over the uncompressed bytes) is checked three wrong ways.
+No allocation is sized from a claim the bytes cannot back: a snappy length past the
+64/3 expansion bound, a zstd frame stating more than AV_MAX_BLOCK, a frame stating
+no size that grows past it, and blocks holding no object that add up past
+AV_MAX_TOTAL are each refused. bzip2 stays refused with 0A000, naming the codec and
+the file, and a build without libzstd refuses zstandard the same way.
+
+A BACKEND THAT DIED DOES NOT PASS AS ONE THAT SURVIVED: survival also reads the
+server log's count of killed backends. ON A PRIVATE DATABASE.
+"""
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+
+import psycopg
+import pytest
+
+from pgc_vacuity import query_error
+
+DB = "pgc_avro_codecs"
+TEST = pathlib.Path(__file__).resolve().parents[1]
+FX = TEST / "fixtures" / "iceberg"
+GEN = TEST / "gen_avro_codec.py"
+
+TRANSCODES = ("null", "deflate", "snappy", "zstandard", "bzip2")
+VARIANTS = (("snappy", "badcrc"), ("snappy", "crcle"), ("snappy", "crccomp"),
+            ("zstandard", "frames"), ("zstandard", "nosize"))
+BOMBS = ("snappy-claim", "snappy-total", "zstd-fcs-huge", "zstd-fcs-short", "zstd-over", "zstd-total")
+GEN_WANT = ("null:roundtrip ok 2 deflate:roundtrip ok 2 snappy:roundtrip ok 2 zstandard:roundtrip ok 2 "
+            "bzip2:roundtrip ok 2 snappy-badcrc:roundtrip ok 2 snappy-crcle:roundtrip ok 2 "
+            "snappy-crccomp:roundtrip ok 2 zstandard-frames:roundtrip ok 2 zstandard-nosize:roundtrip ok 2 ")
+
+
+def _gen(*args):
+    """-> the generator's last line of output, stdout and stderr together."""
+    p = subprocess.run([sys.executable, str(GEN), *map(str, args)], capture_output=True, text=True)
+    lines = (p.stdout + p.stderr).strip().splitlines()
+    return lines[-1] if lines else ""
+
+
+def _err_of(dsn, sql):
+    """-> "SQLSTATE message" of the statement's error, or "ok" when it ran."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("SET statement_timeout = '120s'")
+            cur = conn.execute(sql)
+            if cur.description is not None:     # a statement with no rows has nothing to fetch
+                cur.fetchall()
+    except psycopg.Error as exc:
+        return f"{exc.sqlstate} {exc.diag.message_primary}"
+    return "ok"
+
+
+def _refusal(dsn, sql, want, *words):
+    """-> "STATE|words:yes" when the error has that SQLSTATE and its message holds
+    every word, else what it got."""
+    e = _err_of(dsn, sql)
+    ok = e.split(" ", 1)[0] == want and all(w in e for w in words)
+    return f"{want}|words:yes" if ok else f"got [{e}]"
+
+
+def _rows(dsn, sql):
+    """-> the statement's one value, or "error: SQLSTATE message"."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("SET statement_timeout = '120s'")
+            row = conn.execute(sql).fetchone()
+    except psycopg.Error as exc:
+        return f"error: {exc.sqlstate} {exc.diag.message_primary}"
+    return query_error(f"no value from {sql}") if row is None or row[0] is None else row[0]
+
+
+def _md5_of(source):
+    return f"SELECT count(*) || '|' || md5(string_agg(t::text, ';' ORDER BY t::text)) FROM {source} t"
+
+
+def _crashes(cluster):
+    try:
+        return (cluster.datadir / "server.log").read_text(errors="replace").count("terminated by signal")
+    except OSError as exc:
+        return query_error(f"crash count unreadable: {exc}")
+
+
+@pytest.fixture(scope="module")
+def avc(pgc_cluster, server_dir):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+        a.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+        a.execute(f"CREATE DATABASE {DB}")
+    dsn = pgc_cluster.dsn(dbname=DB)
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+        c.execute("CREATE TABLE avc_zprobe (a int) USING pgcolumnar WITH (compression = 'zstd')")
+    before = _crashes(pgc_cluster)
+    w = server_dir / "avc"
+    shutil.rmtree(w, ignore_errors=True)
+    w.mkdir()
+    w.chmod(0o777)
+    r = {"zstd": "yes" if _err_of(dsn, "INSERT INTO avc_zprobe VALUES (1)") == "ok" else "no"}
+
+    m, ml = w / "m.avro", w / "l.avro"
+    shutil.copyfile(FX / "manifest-0.avro", m)
+    shutil.copyfile(FX / "manifest-list.avro", ml)
+    rows_m = lambda p: _rows(dsn, _md5_of(f"pgcolumnar.read_avro_manifest('{p}')"))
+    rows_l = lambda p: _rows(dsn, _md5_of(f"pgcolumnar.read_manifest_list('{p}')"))
+    r["oracle m"], r["oracle l"] = rows_m(m), rows_l(ml)
+    r["n want"] = str(len(json.loads((FX / "expected.json").read_text())["entries"]))
+
+    gen = ""
+    for c in TRANSCODES:
+        gen += f"{c}:{_gen('transcode', m, c, w / f'm-{c}.avro')} "
+        _gen("transcode", ml, c, w / f"l-{c}.avro")
+    for c, v in VARIANTS:
+        gen += f"{c}-{v}:{_gen('transcode', m, c, w / f'm-{c}-{v}.avro', v)} "
+    r["gen"] = gen
+    r["null deflate"] = f"{rows_m(w / 'm-null.avro')} {rows_m(w / 'm-deflate.avro')}"
+    for name in ("snappy", "zstandard", "zstandard-frames", "zstandard-nosize"):
+        r[f"m {name}"] = rows_m(w / f"m-{name}.avro")
+    for name in ("snappy", "zstandard"):
+        r[f"l {name}"] = rows_l(w / f"l-{name}.avro")
+    for fn, name in (("read_avro_manifest", "m-zstandard"), ("read_manifest_list", "l-zstandard"),
+                     ("read_avro_manifest", "m-zstandard-frames"), ("read_avro_manifest", "m-zstandard-nosize")):
+        p = w / f"{name}.avro"
+        r[f"refuse {name}"] = _refusal(dsn, f"SELECT count(*) FROM pgcolumnar.{fn}('{p}')", "0A000", "zstandard", str(p))
+
+    md = {}
+    for c in ("deflate", "snappy", "zstandard"):
+        dest = w / f"wh-{c}"
+        shutil.copytree(FX / "warehouse_day" / "db", dest / "db")
+        for f in sorted((dest / "db" / "byday" / "metadata").glob("*.avro")):
+            new = f.with_name(f.name + ".new")
+            _gen("transcode", f, c, new)
+            new.replace(f)
+        md[c] = sorted((dest / "db" / "byday" / "metadata").glob("*.metadata.json"))[-1]
+    scan = lambda c: f"pgcolumnar.iceberg_scan('{md[c]}') AS t(id bigint, dt date)"
+    for c in ("deflate", "snappy", "zstandard"):
+        r[f"t {c}"] = _rows(dsn, f"SELECT count(*) || '|' || md5(string_agg(t::text, ';' ORDER BY t::text)) FROM {scan(c)}")
+    r["t refuse zstandard"] = _refusal(dsn, f"SELECT count(*) FROM {scan('zstandard')}", "0A000", "zstandard", ".avro")
+
+    for v in ("badcrc", "crcle", "crccomp"):
+        r[f"crc {v}"] = _refusal(dsn, f"SELECT count(*) FROM pgcolumnar.read_avro_manifest('{w / f'm-snappy-{v}.avro'}')",
+                                 "XX001", "CRC")
+    for b in BOMBS:
+        _gen("bomb", b, w / f"bomb-{b}.avro")
+    rd = lambda b: f"SELECT count(*) FROM pgcolumnar.read_avro_manifest('{w / f'bomb-{b}.avro'}')"
+    r["snappy-claim"] = _refusal(dsn, rd("snappy-claim"), "XX001", "snappy", "claims")
+    r["snappy-total"] = _refusal(dsn, rd("snappy-total"), "54000", "decompresses past")
+    for b, state, word in (("zstd-fcs-huge", "54000", "states"), ("zstd-fcs-short", "XX001", "zstd"),
+                           ("zstd-over", "54000", "exceeds"), ("zstd-total", "54000", "decompresses past")):
+        r[b] = _refusal(dsn, rd(b), state, word)
+        r[f"{b} nolib"] = _refusal(dsn, rd(b), "0A000", "zstandard", str(w / f"bomb-{b}.avro"))
+
+    r["bzip2 m"] = _refusal(dsn, f"SELECT count(*) FROM pgcolumnar.read_avro_manifest('{w / 'm-bzip2.avro'}')",
+                            "0A000", "bzip2", str(w / "m-bzip2.avro"))
+    r["bzip2 l"] = _refusal(dsn, f"SELECT count(*) FROM pgcolumnar.read_manifest_list('{w / 'l-bzip2.avro'}')",
+                            "0A000", "bzip2", str(w / "l-bzip2.avro"))
+
+    now = _crashes(pgc_cluster)
+    if isinstance(before, int) and isinstance(now, int):
+        r["survived"] = f"{_rows(dsn, 'SELECT 1')}|{now - before}"
+    else:
+        r["survived"] = "crash count unreadable"
+    shutil.rmtree(w, ignore_errors=True)
+    return r
+
+
+# ---- what the shell needs before it starts ------------------------------------
+def test_the_committed_fixtures_are_present(expect):
+    """The shell skips the whole suite without the committed fixtures, under this name."""
+    if not (FX / "manifest-0.avro").is_file():
+        expect.cannot_run("MISSING_DEPENDENCY", "the committed Iceberg manifest fixtures are not in this tree",
+                          name="iceberg manifest fixtures are missing")
+        return
+    expect.at_least((FX / "manifest-0.avro").stat().st_size, 1,
+                    "premise: the committed manifest fixture is not empty")
+
+
+def test_pyarrow_is_present(expect):
+    """The shell skips the whole suite without pyarrow, under this name."""
+    try:
+        import pyarrow  # noqa: F401
+    except ImportError:
+        expect.cannot_run("MISSING_DEPENDENCY", "pyarrow is not installed",
+                          name="pyarrow writes the snappy and zstd fixtures")
+        return
+    expect.text(str(pyarrow.Codec.is_available("snappy")), "True",
+                "premise: pyarrow has the snappy codec the generator uses")
+
+
+# ---- the source and its controls ---------------------------------------------
+def test_the_committed_manifest_decodes_to_the_oracle_count(avc, expect):
+    expect.text(str(avc["oracle m"]).split("|")[0], avc["n want"],
+                "premise: the committed deflate manifest decodes to the oracle's entry count")
+
+
+def test_the_generator_round_trips_every_manifest(avc, expect):
+    expect.text(avc["gen"], GEN_WANT,
+                "premise: the generator wrote every re-encoded manifest and decoded each back to the source blocks")
+
+
+def test_re_encoding_keeps_the_content(avc, expect):
+    expect.text(avc["null deflate"], f"{avc['oracle m']} {avc['oracle m']}",
+                "premise: the re-encoded null and deflate copies read as the committed manifest, so re-encoding keeps the content")
+
+
+# ---- decoding ----------------------------------------------------------------
+def test_a_snappy_manifest_reads(avc, expect):
+    expect.text(avc["m snappy"], avc["oracle m"], "a snappy manifest reads as the deflate one")
+
+
+def test_a_snappy_manifest_list_reads(avc, expect):
+    expect.text(avc["l snappy"], avc["oracle l"], "a snappy manifest list reads as the deflate one")
+
+
+def _zstd(avc, got_key, oracle_key, refuse_key):
+    """-> (got, want): the decode with libzstd, the 0A000 refusal without it."""
+    if avc["zstd"] == "yes":
+        return avc[got_key], avc[oracle_key]
+    return avc[refuse_key], "0A000|words:yes"
+
+
+def test_a_zstandard_manifest_reads(avc, expect):
+    expect.text(*_zstd(avc, "m zstandard", "oracle m", "refuse m-zstandard"),
+                "a zstandard manifest reads as the deflate one (refused 0A000 naming the codec and file without libzstd)")
+
+
+def test_a_zstandard_manifest_list_reads(avc, expect):
+    expect.text(*_zstd(avc, "l zstandard", "oracle l", "refuse l-zstandard"),
+                "a zstandard manifest list reads as the deflate one (refused 0A000 naming the codec and file without libzstd)")
+
+
+def test_a_zstandard_block_of_two_frames_reads(avc, expect):
+    expect.text(*_zstd(avc, "m zstandard-frames", "oracle m", "refuse m-zstandard-frames"),
+                "a zstandard block of two concatenated frames reads as one block (refused without libzstd)")
+
+
+def test_a_zstandard_frame_with_no_stated_size_reads(avc, expect):
+    expect.text(*_zstd(avc, "m zstandard-nosize", "oracle m", "refuse m-zstandard-nosize"),
+                "a zstandard frame that states no content size reads as the deflate one (refused without libzstd)")
+
+
+def test_the_deflate_table_reads_its_rows(avc, expect):
+    expect.text(str(avc["t deflate"]).split("|")[0], "3",
+                "premise: the deflate table reads its 3 rows through iceberg_scan")
+
+
+def test_a_snappy_table_reads(avc, expect):
+    expect.text(avc["t snappy"], avc["t deflate"],
+                "a table whose manifest list and manifest are snappy reads as the deflate table")
+
+
+def test_a_zstandard_table_reads(avc, expect):
+    expect.text(*_zstd(avc, "t zstandard", "t deflate", "t refuse zstandard"),
+                "a table whose manifest list and manifest are zstandard reads as the deflate table (refused without libzstd)")
+
+
+# ---- snappy's CRC -------------------------------------------------------------
+def test_a_flipped_snappy_crc_is_refused(avc, expect):
+    expect.text(avc["crc badcrc"], "XX001|words:yes", "a snappy block whose CRC is flipped is refused XX001")
+
+
+def test_a_little_endian_snappy_crc_is_refused(avc, expect):
+    expect.text(avc["crc crcle"], "XX001|words:yes", "a snappy block whose CRC is written little-endian is refused XX001")
+
+
+def test_a_snappy_crc_of_the_compressed_bytes_is_refused(avc, expect):
+    expect.text(avc["crc crccomp"], "XX001|words:yes",
+                "a snappy block whose CRC covers the compressed bytes is refused XX001")
+
+
+# ---- bounds -------------------------------------------------------------------
+def test_a_snappy_claim_past_the_format_bound_is_refused(avc, expect):
+    expect.text(avc["snappy-claim"], "XX001|words:yes",
+                "a snappy length header claiming more than 64/3 of its compressed bytes is refused XX001 before decoding")
+
+
+def test_empty_snappy_blocks_count_toward_the_total(avc, expect):
+    expect.text(avc["snappy-total"], "54000|words:yes",
+                "snappy blocks holding no object still count toward the 1 GiB total and are refused 54000")
+
+
+def _bound(avc, key, state):
+    """-> (got, want): the bound's refusal with libzstd, the 0A000 refusal without it."""
+    if avc["zstd"] == "yes":
+        return avc[key], f"{state}|words:yes"
+    return avc[f"{key} nolib"], "0A000|words:yes"
+
+
+def test_a_zstd_frame_stating_a_huge_size_is_refused(avc, expect):
+    expect.text(*_bound(avc, "zstd-fcs-huge", "54000"),
+                "a zstd frame stating 1 TiB is refused 54000 before decoding, not sized from the frame (0A000 without libzstd)")
+
+
+def test_a_zstd_frame_shorter_than_it_states_is_refused(avc, expect):
+    expect.text(*_bound(avc, "zstd-fcs-short", "XX001"),
+                "a zstd frame stating 100 bytes and holding 50 is refused XX001 (0A000 without libzstd)")
+
+
+def test_a_zstd_frame_with_no_size_past_the_block_cap_is_refused(avc, expect):
+    expect.text(*_bound(avc, "zstd-over", "54000"),
+                "a zstd frame stating no size that expands past AV_MAX_BLOCK is refused 54000 (0A000 without libzstd)")
+
+
+def test_empty_zstd_blocks_count_toward_the_total(avc, expect):
+    expect.text(*_bound(avc, "zstd-total", "54000"),
+                "zstd blocks holding no object still count toward the 1 GiB total and are refused 54000 (0A000 without libzstd)")
+
+
+# ---- refusals -----------------------------------------------------------------
+def test_a_bzip2_manifest_is_refused(avc, expect):
+    expect.text(avc["bzip2 m"], "0A000|words:yes", "a bzip2 manifest is refused 0A000, naming the codec and the file")
+
+
+def test_a_bzip2_manifest_list_is_refused(avc, expect):
+    expect.text(avc["bzip2 l"], "0A000|words:yes",
+                "a bzip2 manifest list is refused 0A000, naming the codec and the file")
+
+
+# ---- survival -----------------------------------------------------------------
+def test_no_backend_died(avc, expect):
+    expect.text(avc["survived"], "1|0", "no backend died on any of these files")
