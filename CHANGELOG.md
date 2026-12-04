@@ -1102,6 +1102,18 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- `REINDEX CONCURRENTLY` and `CREATE INDEX CONCURRENTLY` on a columnar table drop
+  the entries of deleted rows while another session holds an older snapshot, as on
+  heap (#2379). A concurrent build kept a deleted row's entry unless the row was
+  dead to every running snapshot, so one idle `REPEATABLE READ` session anywhere
+  made `REINDEX CONCURRENTLY` reclaim nothing: with 90% of 100,000 rows deleted the
+  index stayed at 2,260,992 bytes where heap's went to 245,760. A concurrent build
+  now indexes exactly the rows its own snapshot sees, as heap's does, in the
+  parallel build too. A plain `CREATE INDEX` or `REINDEX` still keeps the rows an
+  older snapshot sees. The extra entries were filtered at fetch, so no query
+  returned a wrong row. docs/limitations.md. `test/index_concurrently.sh` and
+  `test_index_concurrently.py`.
+
 - `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply `NOT NULL`,
   `CHECK` and the partition constraint to each row, as an `INSERT` does (#2364).
   They stored a row an `INSERT` refuses with 23502 or 23514. A row imported into

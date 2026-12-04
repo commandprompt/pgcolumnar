@@ -13,6 +13,9 @@ holds 2099, so the DDL stops inside the build (phase 1) or inside validate (phas
 writes land there. Phase 2 is held by a writer whose transaction is open. The DDL and every
 statement that blocks run in a thread; each hold is polled in pg_locks. Every scenario
 runs on heap too, through the same code, and the heap control must give the same answer.
+The #2379 arms hold a REPEATABLE READ snapshot older than a delete in another connection
+while the concurrent build runs: the build must index what its own snapshot sees, as heap's
+does, and reclaim the deleted rows' entries; a plain REINDEX must keep them.
 ON A PRIVATE DATABASE.
 """
 import threading
@@ -529,27 +532,238 @@ def _pt_answer(dsn, settings, query):
     return f"{nodes}|{_one(dsn, query, settings)}"
 
 
-def _reclaim(dsn, am):
-    """REINDEX CONCURRENTLY after a committed delete of 90% of the rows: "reclaimed" when the
-    index comes out under half its size, as the plain REINDEX does (#1407)."""
-    t = f"rc_{am}"
+def _crashes(cluster):
+    return (cluster.datadir / "server.log").read_text(errors="replace").count("terminated by signal")
+
+
+BMS = ["SET enable_seqscan = off", "SET enable_indexscan = off", "SET enable_indexonlyscan = off",
+       "SET pgcolumnar.enable_custom_scan = off"]
+PAR_HZ = ["SET max_parallel_maintenance_workers = 4", "SET min_parallel_table_scan_size = '0'",
+          "SET maintenance_work_mem = '256MB'", "SET client_min_messages = debug1"]
+
+
+def _bitmap_plan(dsn, query):
+    """The index a bitmap scan of QUERY reads, as "Bitmap Index Scan on <index>"."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            for s in BMS:
+                conn.execute(s)
+            lines = [r[0] for r in conn.execute(f"EXPLAIN (COSTS OFF) {query}").fetchall()]
+    except psycopg.Error as exc:
+        return query_error(str(exc).splitlines()[0])
+    for line in lines:
+        at = line.find("Bitmap Index Scan on ")
+        if at >= 0:
+            return " ".join(line[at:].split()[:5])
+    return ""
+
+
+def _size_verdict(before, after):
+    """reclaimed, when AFTER is under half BEFORE"""
+    if before and after and int(after) < int(before) // 2:
+        return "reclaimed"
+    return f"kept:{before}->{after}"
+
+
+def _size(dsn, index):
+    return _one(dsn, f"SELECT pg_relation_size('{index}')")
+
+
+def _hz_count(sess, sql):
+    """Under SESS's open snapshot, SQL's one value with the seq-scan settings."""
+    try:
+        for s in SEQ:
+            sess.conn.execute(s)
+        return str(sess.conn.execute(sql).fetchone()[0])
+    except psycopg.Error as exc:
+        return exc.sqlstate or query_error(str(exc))
+
+
+def _hz_table(dsn, t, am):
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute(f"DROP TABLE IF EXISTS {t}")
         conn.execute(f"CREATE TABLE {t} (a int) USING {am}")
         conn.execute(f"INSERT INTO {t} SELECT g FROM generate_series(1, 100000) g")
         conn.execute(f"CREATE INDEX {t}_a ON {t} (a)")
-        conn.execute(f"DELETE FROM {t} WHERE a > 10000")
-        before = conn.execute(f"SELECT pg_relation_size('{t}_a')").fetchone()[0]
+
+
+def _hz_build(dsn, t, kind, settings=()):
+    """The shell's hz_build(): hz takes a REPEATABLE READ snapshot, a > 10000 is deleted, and
+    REINDEX INDEX CONCURRENTLY (or CREATE INDEX CONCURRENTLY, after a drop) runs while hz is
+    open. -> (hz's count|DDL waited for hz|DDL outcome|validity|size verdict, DEBUG lines)"""
+    hz, hzd = Sess(dsn, "hz"), Sess(dsn, "hzd")
+    notices = []
+    hzd.conn.add_notice_handler(lambda d: notices.append(d.message_primary or ""))
+    try:
+        hz.run("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        hz.run("SELECT 1")
+        _block(dsn, f"DELETE FROM {t} WHERE a > 10000")
+        before = _size(dsn, f"{t}_a")
+        if kind == "reindex":
+            ddl = f"REINDEX INDEX CONCURRENTLY {t}_a"
+        else:
+            _block(dsn, f"DROP INDEX {t}_a")
+            ddl = f"CREATE INDEX CONCURRENTLY {t}_a ON {t} (a)"
+        for s in settings:
+            hzd.run(s)
+        hzd.start(ddl)
+        wt = _waiting(dsn, "vxid", "hzd")
+        hc = _hz_count(hz, f"SELECT count(*) FROM {t}")
+        hz.run("COMMIT")
+        hzd.join()
+        out = (f"{hc}|{wt}|{hzd.outcome()}|{_indexes_of(dsn, t)}|"
+               f"{_size_verdict(before, _size(dsn, f'{t}_a'))}")
+        return out, notices
+    finally:
+        hz.close()
+        hzd.close()
+
+
+def _a_query(t):
+    return f"SELECT count(*) || ':' || md5(string_agg(a::text, ',' ORDER BY a)) FROM {t} WHERE a > 0"
+
+
+def _a_answers(dsn, t):
+    """IOS plan|answer|bitmap plan|answer|index scan plan|answer, over a"""
+    qa = _a_query(t)
+    return (f"{_plan(dsn, IOS, qa)}|{_one(dsn, qa, IOS)}|{_bitmap_plan(dsn, qa)}|{_one(dsn, qa, BMS)}|"
+            f"{_plan(dsn, IXS, qa)}|{_one(dsn, qa, IXS)}")
+
+
+def _a_seq_as(dsn, t):
+    s = _one(dsn, _a_query(t), SEQ)
+    return f"Index Only Scan using {t}_a|{s}|Bitmap Index Scan on {t}_a|{s}|Index Scan using {t}_a|{s}"
+
+
+def _hz_part(dsn, am):
+    """The shell's hz_part(): REINDEX TABLE CONCURRENTLY of a two-partition table while hz
+    is open. -> hz's count|waited|DDL|first partition's verdict|second's"""
+    p = f"hq_{am}"
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"DROP TABLE IF EXISTS {p}")
+        conn.execute(f"CREATE TABLE {p} (a int) PARTITION BY RANGE (a)")
+        conn.execute(f"CREATE TABLE {p}_1 PARTITION OF {p} FOR VALUES FROM (1) TO (50001) USING {am}")
+        conn.execute(f"CREATE TABLE {p}_2 PARTITION OF {p} FOR VALUES FROM (50001) TO (100001) USING {am}")
+        conn.execute(f"INSERT INTO {p} SELECT g FROM generate_series(1, 100000) g")
+        conn.execute(f"CREATE INDEX {p}_a ON {p} (a)")
+    hz, hzd = Sess(dsn, "hz"), Sess(dsn, "hzd")
+    try:
+        hz.run("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        hz.run("SELECT 1")
+        _block(dsn, f"DELETE FROM {p} WHERE a % 10 <> 0")
+        b1, b2 = _size(dsn, f"{p}_1_a_idx"), _size(dsn, f"{p}_2_a_idx")
+        hzd.start(f"REINDEX TABLE CONCURRENTLY {p}")
+        wt = _waiting(dsn, "vxid", "hzd")
+        hc = _hz_count(hz, f"SELECT count(*) FROM {p}")
+        hz.run("COMMIT")
+        hzd.join()
+        return (f"{hc}|{wt}|{hzd.outcome()}|{_size_verdict(b1, _size(dsn, f'{p}_1_a_idx'))}|"
+                f"{_size_verdict(b2, _size(dsn, f'{p}_2_a_idx'))}")
+    finally:
+        hz.close()
+        hzd.close()
+
+
+def _hz_writes(dsn, t, ddl):
+    """The shell's hz_writes(): hz holds a snapshot older than a delete; the build is held at
+    the gate while reader hr takes a snapshot and a writer deletes, inserts and updates.
+    -> holds|writes|hr's and hz's counts|DDL|validity"""
+    gate_ = None
+    hz, hzd, hr = Sess(dsn, "hz"), Sess(dsn, "hzd"), Sess(dsn, "hr")
+    try:
+        hz.run("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        hz.run("SELECT 1")
+        _block(dsn, f"DELETE FROM {t} WHERE k > 15000")
+        gate_ = _gate(dsn)
+        hzd.run("SET cic.gate = 'on'")
+        hzd.start(ddl)
+        h1 = _waiting(dsn, "gate", "hzd")
+        hr.run("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        hr.run("SELECT 1")
+        w1 = _block(dsn, f"DELETE FROM {t} WHERE k BETWEEN 1001 AND 1050; "
+                         f"INSERT INTO {t} SELECT g, g FROM generate_series(100001, 100200) g; "
+                         f"UPDATE {t} SET k = k + 200000 WHERE k BETWEEN 2001 AND 2100")
+        gate_.run("SELECT pg_advisory_unlock(2099)")
+        h2 = _waiting(dsn, "vxid", "hzd")
+        rc = _hz_count(hr, f"SELECT count(*) FROM {t} WHERE k BETWEEN 1001 AND 1050")
+        hr.run("COMMIT")
+        h3 = _waiting(dsn, "vxid", "hzd")
+        zc = _hz_count(hz, f"SELECT count(*) FROM {t} WHERE k > 15000")
+        hz.run("COMMIT")
+        hzd.join()
+        return f"{h1}|{h2}|{h3}|{w1}|{rc}|{zc}|{hzd.outcome()}|{_indexes_of(dsn, t)}"
+    finally:
+        for s in (gate_, hz, hzd, hr):
+            if s is not None:
+                s.close()
+
+
+WINDOW = "SELECT count(*) FROM {t} WHERE k BETWEEN 100001 AND 202100"
+
+
+def _k_query(t):
+    return f"SELECT count(*) || ':' || md5(string_agg(k::text, ',' ORDER BY k)) FROM {t} WHERE k > 0"
+
+
+def _k_answers(dsn, t):
+    """IOS|bitmap over k, by fetch over (k, v), and the window's rows by fetch"""
+    qk, qw = _k_query(t), WINDOW.format(t=t)
+    return (f"{_digest(dsn, IOS, t, 'k')}|{_bitmap_plan(dsn, qk)}|{_one(dsn, qk, BMS)}|{_rows_digest(dsn, IXS, t)}|"
+            f"{_plan(dsn, IXS, qw)}|{_one(dsn, qw, IXS)}")
+
+
+def _k_seq_as(dsn, t, idx):
+    k = _value(_digest(dsn, SEQ, t, "k"))
+    return (f"Index Only Scan using {idx}|{k}|Bitmap Index Scan on {idx}|{k}|Index Scan using {idx}|"
+            f"{_value(_rows_digest(dsn, SEQ, t))}|Index Scan using {idx}|{_one(dsn, WINDOW.format(t=t), SEQ)}")
+
+
+def _hz_unique(dsn, t, write):
+    """The shell's hz_unique(): CIC UNIQUE while hz is open, after WRITE.
+    -> waited for hz or finished first|DDL|validity"""
+    hz, hzd = Sess(dsn, "hz"), Sess(dsn, "hzd")
+    try:
+        hz.run("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        hz.run("SELECT 1")
+        _block(dsn, write)
+        hzd.start(f"CREATE UNIQUE INDEX CONCURRENTLY {t}_u ON {t} (k)")
+        st = "finished"
+        for _ in range(300):
+            if not hzd.thread.is_alive():
+                break
+            if _waiting(dsn, "vxid", "hzd", 1) == "waiting":
+                st = "waiting"
+                break
+        hz.run("COMMIT")
+        hzd.join()
+        return f"{st}|{hzd.outcome()}|{_indexes_of(dsn, t)}"
+    finally:
+        hz.close()
+        hzd.close()
+
+
+def _hz_plain(dsn, t):
+    """The shell's hz_plain(): hz's answers over k after a plain REINDEX, under its snapshot.
+    -> IOS|bitmap|by fetch|seq"""
+    qk = _k_query(t)
+    hz = Sess(dsn, "hz")
+    try:
+        hz.run("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        hz.run("SELECT 1")
+        _block(dsn, f"DELETE FROM {t} WHERE k > 15000; REINDEX INDEX {t}_k")
+        out = []
         try:
-            conn.execute(f"REINDEX INDEX CONCURRENTLY {t}_a")
+            for settings in (IOS, BMS, IXS, SEQ):
+                hz.conn.execute("RESET ALL")
+                for s in settings:
+                    hz.conn.execute(s)
+                out.append(str(hz.conn.execute(qk).fetchone()[0]))
+            hz.conn.execute("COMMIT")
         except psycopg.Error as exc:
-            return f"REINDEX failed: {exc.sqlstate}"
-        after = conn.execute(f"SELECT pg_relation_size('{t}_a')").fetchone()[0]
-    return "reclaimed" if after < before // 2 else f"kept:{before}->{after}"
-
-
-def _crashes(cluster):
-    return (cluster.datadir / "server.log").read_text(errors="replace").count("terminated by signal")
+            out.append(exc.sqlstate or query_error(str(exc)))
+        return "|".join(out)
+    finally:
+        hz.close()
 
 
 PART_WHERE = "v % 2 = 0 AND k > 0"
@@ -668,9 +882,59 @@ def ic(pgc_cluster):
         r["reindexed rows"] = {am: f"{_value(_rows_digest(dsn, SEQ, f'ri_{am}'))}|"
                                    f"{_value(_rows_digest(dsn, SEQ, f'rt_{am}'))}"
                                for am in ("heap", "pgcolumnar")}
+        # the reclaim arms hold a snapshot older than the delete (#2379); see the shell
         for am in ("heap", "pgcolumnar"):
-            r[("reclaim", am)] = _reclaim(dsn, am)
+            _hz_table(dsn, f"rc_{am}", am)
+            r[("reclaim", am)] = _hz_build(dsn, f"rc_{am}", "reindex")[0].split("|")
+            _hz_table(dsn, f"hc_{am}", am)
+            r[("hc", am)] = _hz_build(dsn, f"hc_{am}", "cic")[0].split("|")
         r["reclaim rows"] = _one(dsn, "SELECT count(*) FROM rc_pgcolumnar WHERE a > 0", IOS)
+        r["hz ans"] = f"{_a_answers(dsn, 'rc_pgcolumnar')}|{_a_answers(dsn, 'hc_pgcolumnar')}"
+        r["hz seq"] = f"{_a_seq_as(dsn, 'rc_pgcolumnar')}|{_a_seq_as(dsn, 'hc_pgcolumnar')}"
+        for am in ("heap", "pgcolumnar"):
+            _hz_table(dsn, f"hp_{am}", am)
+            out, notices = _hz_build(dsn, f"hp_{am}", "reindex", PAR_HZ)
+            r[("hp", am)] = out.split("|")
+            r[("hp branch", am)] = next((m[len("columnar: "):m.find(" projecting")] for m in notices
+                                         if m.startswith(f'columnar: parallel index build on "hp_{am}_a_ccnew"')), "")
+        r["hp ans"] = _a_answers(dsn, "hp_pgcolumnar")
+        r["hp seq"] = _a_seq_as(dsn, "hp_pgcolumnar")
+        for am in ("heap", "pgcolumnar"):
+            r[("hq", am)] = _hz_part(dsn, am)
+        hq = _a_query("hq_pgcolumnar")
+        r["hq ans"] = f"{_pt_answer(dsn, IOS, hq)}|{_pt_answer(dsn, IXS, hq)}"
+        r["hq seq"] = f"2|{_one(dsn, hq, SEQ)}|2|{_one(dsn, hq, SEQ)}"
+        for am in ("heap", "pgcolumnar"):
+            t = f"hw_{am}"
+            _fresh(dsn, t, am)
+            r[("hw", am)] = _hz_writes(dsn, t, f"CREATE INDEX CONCURRENTLY {t}_i ON {t} (k, (cic_gate(k)))").split("|")
+            r[("hw ans", am)] = _k_answers(dsn, t)
+            r[("hw seq", am)] = _k_seq_as(dsn, t, f"{t}_i")
+            t = f"hx_{am}"
+            _fresh(dsn, t, am)
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute(f"CREATE INDEX {t}_i ON {t} (k, (cic_gate(k)))")
+            r[("hx", am)] = _hz_writes(dsn, t, f"REINDEX INDEX CONCURRENTLY {t}_i").split("|")
+            r[("hx ans", am)] = _k_answers(dsn, t)
+            r[("hx seq", am)] = _k_seq_as(dsn, t, f"{t}_i")
+            r[("hwx rows", am)] = f"{_value(_rows_digest(dsn, SEQ, f'hw_{am}'))}|{_value(_rows_digest(dsn, SEQ, f'hx_{am}'))}"
+        for am in ("heap", "pgcolumnar"):
+            _fresh(dsn, f"hu_{am}", am, 5000)
+            r[("hu", am)] = _hz_unique(dsn, f"hu_{am}", f"DELETE FROM hu_{am} WHERE k BETWEEN 2401 AND 2500; "
+                                                        f"INSERT INTO hu_{am} SELECT g, -g FROM generate_series(2401, 2500) g")
+            _fresh(dsn, f"hd_{am}", am, 5000)
+            r[("hd", am)] = _hz_unique(dsn, f"hd_{am}", f"INSERT INTO hd_{am} VALUES (2500, -1)")
+        r["hu ans"] = f"{_digest(dsn, IOS, 'hu_pgcolumnar', 'k')}|{_rows_digest(dsn, IXS, 'hu_pgcolumnar')}"
+        r["hu seq"] = _seq_as(dsn, "hu_pgcolumnar", "hu_pgcolumnar_u", "hu_pgcolumnar_u")
+        for am in ("heap", "pgcolumnar"):
+            t = f"hn_{am}"
+            _fresh(dsn, t, am)
+            with psycopg.connect(dsn, autocommit=True) as conn:
+                conn.execute(f"CREATE INDEX {t}_k ON {t} (k)")
+            r[("hn", am)] = _hz_plain(dsn, t).split("|")
+            r[("hn plans", am)] = (f"{_plan(dsn, IOS, f'SELECT count(*) FROM {t} WHERE k > 0')}|"
+                                   f"{_bitmap_plan(dsn, f'SELECT count(*) FROM {t} WHERE k > 0')}|"
+                                   f"{_plan(dsn, IXS, f'SELECT k FROM {t} WHERE k > 0')}")
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute("CREATE TABLE pt (k int, v int) PARTITION BY RANGE (k)")
             conn.execute("CREATE TABLE pt_c1 PARTITION OF pt FOR VALUES FROM (1) TO (10001) USING pgcolumnar")
@@ -963,8 +1227,154 @@ def test_reindexed_same_rows_as_heap(ic, expect):
 
 
 def test_reindex_concurrently_reclaims(ic, expect):
-    expect.text(f"{ic[('reclaim', 'pgcolumnar')]}|{ic[('reclaim', 'heap')]}|{ic['reclaim rows']}", "reclaimed|reclaimed|10000",
+    expect.text(f"{ic[('reclaim', 'pgcolumnar')][4]}|{ic[('reclaim', 'heap')][4]}|{ic['reclaim rows']}", "reclaimed|reclaimed|10000",
                 "REINDEX INDEX CONCURRENTLY after a committed delete of most rows reclaims their entries, as heap's does")
+
+
+# ---- a snapshot held elsewhere during a concurrent build (#2379) ------------------------
+
+def test_held_snapshot_premise(ic, expect):
+    got = "|".join("|".join(ic[(arm, am)][0:2]) for am in ("pgcolumnar", "heap") for arm in ("reclaim", "hc"))
+    expect.text(got, "100000|waiting|100000|waiting|100000|waiting|100000|waiting",
+                "premise: the held snapshot is older than the delete, and REINDEX INDEX and CREATE INDEX CONCURRENTLY wait for it after their build, on columnar and heap")
+
+
+def test_held_snapshot_reindex_heap_control_valid(ic, expect):
+    expect.text("|".join(ic[("reclaim", "heap")][2:4]), "ok|rc_heap_a:true",
+                "heap control: with a snapshot older than the delete held elsewhere, REINDEX INDEX CONCURRENTLY leaves a valid index")
+
+
+def test_held_snapshot_reindex_valid(ic, expect):
+    expect.text("|".join(ic[("reclaim", "pgcolumnar")][2:4]), "ok|rc_pgcolumnar_a:true",
+                "with a snapshot older than the delete held elsewhere, REINDEX INDEX CONCURRENTLY leaves a valid columnar index")
+
+
+def test_held_snapshot_cic_heap_control(ic, expect):
+    expect.text("|".join(ic[("hc", "heap")][2:5]), "ok|hc_heap_a:true|reclaimed",
+                "heap control: with a snapshot older than the delete held elsewhere, CREATE INDEX CONCURRENTLY leaves a valid index without the deleted rows' entries")
+
+
+def test_held_snapshot_cic_reclaims(ic, expect):
+    expect.text("|".join(ic[("hc", "pgcolumnar")][2:5]), "ok|hc_pgcolumnar_a:true|reclaimed",
+                "with a snapshot older than the delete held elsewhere, CREATE INDEX CONCURRENTLY leaves a valid columnar index without the deleted rows' entries, as heap's")
+
+
+def test_held_snapshot_answers(ic, expect):
+    expect.text(ic["hz ans"], ic["hz seq"],
+                "the columnar indexes REINDEX INDEX and CREATE INDEX CONCURRENTLY built with that snapshot held answer as a seq scan does: index-only, bitmap and by fetch (md5)")
+
+
+def test_held_snapshot_parallel_premise(ic, expect):
+    expect.text(f"{ic[('hp branch', 'pgcolumnar')]}|{'|'.join(ic[('hp', 'pgcolumnar')][0:2])}",
+                'parallel index build on "hp_pgcolumnar_a_ccnew"|100000|waiting',
+                "premise: with parallel maintenance workers, REINDEX INDEX CONCURRENTLY of the columnar index takes the parallel branch, and waits for the held snapshot")
+
+
+def test_held_snapshot_parallel_heap_control(ic, expect):
+    expect.text("|".join(ic[("hp", "heap")][1:5]), "waiting|ok|hp_heap_a:true|reclaimed",
+                "heap control: a parallel REINDEX INDEX CONCURRENTLY with a snapshot older than the delete held elsewhere reclaims the deleted rows' entries")
+
+
+def test_held_snapshot_parallel_reclaims(ic, expect):
+    expect.text("|".join(ic[("hp", "pgcolumnar")][2:5]), "ok|hp_pgcolumnar_a:true|reclaimed",
+                "a parallel REINDEX INDEX CONCURRENTLY of a columnar index with a snapshot older than the delete held elsewhere reclaims the deleted rows' entries, as heap's does")
+
+
+def test_held_snapshot_parallel_answers(ic, expect):
+    expect.text(ic["hp ans"], ic["hp seq"],
+                "the columnar index the parallel REINDEX INDEX CONCURRENTLY built answers as a seq scan does: index-only, bitmap and by fetch (md5)")
+
+
+def test_held_snapshot_partitioned_heap_control(ic, expect):
+    expect.text(ic[("hq", "heap")], "100000|waiting|ok|reclaimed|reclaimed",
+                "heap control: REINDEX TABLE CONCURRENTLY on a partitioned table, with a snapshot older than the delete held elsewhere, reclaims the deleted rows' entries in each partition")
+
+
+def test_held_snapshot_partitioned_reclaims(ic, expect):
+    expect.text(ic[("hq", "pgcolumnar")], "100000|waiting|ok|reclaimed|reclaimed",
+                "REINDEX TABLE CONCURRENTLY on a partitioned columnar table, with a snapshot older than the delete held elsewhere, reclaims the deleted rows' entries in each partition, as heap's does")
+
+
+def test_held_snapshot_partitioned_answers(ic, expect):
+    expect.text(ic["hq ans"], ic["hq seq"],
+                "the partition indexes it rebuilt answer as a seq scan does, index-only and by fetch (md5)")
+
+
+def test_held_snapshot_writes_premise(ic, expect):
+    expect.text(f"{'|'.join(ic[('hw', 'pgcolumnar')][0:6])}|{'|'.join(ic[('hx', 'pgcolumnar')][0:6])}",
+                "waiting|waiting|waiting|ok|42|4285|waiting|waiting|waiting|ok|42|4285",
+                "premise: the build is held at the gate, then waits for the reader that sees the deleted rows and for the held snapshot; the writes landed; both snapshots saw their rows")
+
+
+def test_held_snapshot_writes_heap_control(ic, expect):
+    expect.text(f"{'|'.join(ic[('hw', 'heap')][0:8])}|{'|'.join(ic[('hx', 'heap')][6:8])}",
+                "waiting|waiting|waiting|ok|42|4285|ok|hw_heap_i:true|ok|hx_heap_i:true",
+                "heap control: CREATE INDEX and REINDEX INDEX CONCURRENTLY with writes during the build and a snapshot older than a delete held elsewhere leave valid indexes")
+
+
+def test_held_snapshot_writes_valid(ic, expect):
+    expect.text(f"{'|'.join(ic[('hw', 'pgcolumnar')][6:8])}|{'|'.join(ic[('hx', 'pgcolumnar')][6:8])}",
+                "ok|hw_pgcolumnar_i:true|ok|hx_pgcolumnar_i:true",
+                "CREATE INDEX and REINDEX INDEX CONCURRENTLY with writes during the build and a snapshot older than a delete held elsewhere leave valid columnar indexes")
+
+
+def test_held_snapshot_writes_heap_control_answers(ic, expect):
+    expect.text(f"{ic[('hw ans', 'heap')]}|{ic[('hx ans', 'heap')]}", f"{ic[('hw seq', 'heap')]}|{ic[('hx seq', 'heap')]}",
+                "heap control: those indexes answer as a seq scan does, and find the rows inserted and updated during the build (md5)")
+
+
+def test_held_snapshot_writes_answers(ic, expect):
+    expect.text(f"{ic[('hw ans', 'pgcolumnar')]}|{ic[('hx ans', 'pgcolumnar')]}",
+                f"{ic[('hw seq', 'pgcolumnar')]}|{ic[('hx seq', 'pgcolumnar')]}",
+                "the columnar indexes built with writes during the build and that snapshot held answer as a seq scan does: index-only, bitmap and by fetch, and find the rows inserted and updated during the build (md5)")
+
+
+def test_held_snapshot_writes_same_rows_as_heap(ic, expect):
+    expect.text(ic[("hwx rows", "pgcolumnar")], ic[("hwx rows", "heap")],
+                "premise: the columnar tables and their heap controls hold the same rows after those writes")
+
+
+def test_held_snapshot_unique_reused_heap_control(ic, expect):
+    expect.text(ic[("hu", "heap")], "waiting|ok|hu_heap_u:true",
+                "heap control: with a snapshot older than a delete held elsewhere, CIC UNIQUE over keys deleted and inserted again succeeds")
+
+
+def test_held_snapshot_unique_reused(ic, expect):
+    expect.text(ic[("hu", "pgcolumnar")], "waiting|ok|hu_pgcolumnar_u:true",
+                "with a snapshot older than a delete held elsewhere, CIC UNIQUE on columnar over keys deleted and inserted again succeeds (no false 23505), as on heap")
+
+
+def test_held_snapshot_unique_duplicate_heap_control(ic, expect):
+    expect.text(ic[("hd", "heap")], "finished|23505|hd_heap_u:false",
+                "heap control: with a snapshot held elsewhere, CIC UNIQUE over a duplicate committed before the build fails in the build (23505)")
+
+
+def test_held_snapshot_unique_duplicate(ic, expect):
+    expect.text(ic[("hd", "pgcolumnar")], "finished|23505|hd_pgcolumnar_u:false",
+                "with a snapshot held elsewhere, CIC UNIQUE on columnar over a duplicate committed before the build fails in the build (23505), as on heap")
+
+
+def test_held_snapshot_unique_answers(ic, expect):
+    expect.text(ic["hu ans"], ic["hu seq"],
+                "the columnar unique index built over the reused keys answers as a seq scan does (md5)")
+
+
+def test_held_snapshot_plain_reindex_premise(ic, expect):
+    expect.text(f"{ic[('hn plans', 'pgcolumnar')]}|{ic[('hn', 'pgcolumnar')][3].split(':')[0]}",
+                "Index Only Scan using hn_pgcolumnar_k|Bitmap Index Scan on hn_pgcolumnar_k|Index Scan using hn_pgcolumnar_k|17143",
+                "premise: the plain REINDEX's index is the one an index-only, a bitmap and an index scan read, and the held snapshot still sees the deleted rows")
+
+
+def test_held_snapshot_plain_reindex_heap_control(ic, expect):
+    hn = ic[("hn", "heap")]
+    expect.text("|".join(hn[0:3]), f"{hn[3]}|{hn[3]}|{hn[3]}",
+                "heap control: after a plain REINDEX, a snapshot older than the delete finds every row it sees through the index, three ways (md5)")
+
+
+def test_held_snapshot_plain_reindex(ic, expect):
+    hn = ic[("hn", "pgcolumnar")]
+    expect.text("|".join(hn[0:3]), f"{hn[3]}|{hn[3]}|{hn[3]}",
+                "after a plain REINDEX of a columnar index, a snapshot older than the delete finds every row it sees through the index: index-only, bitmap and by fetch (md5)")
 
 
 def test_reindex_partitioned(ic, expect):
