@@ -354,6 +354,7 @@ SUITES=(
 	statement_self_visibility
 	stats_privilege
 	storage_row_repair
+	system_columns
 	tablesample
 	temporal
 	tid_range_scan

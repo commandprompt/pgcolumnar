@@ -501,6 +501,79 @@ def test_columnar_vacuum_guard_changes_nothing(sc, expect):
                 "on columnar, after pgcolumnar.vacuum, an UPDATE guarded by the xmin read before it changes nothing")
 
 
+# ---- every rewrite verb, as docs/limitations.md lists it
+REWRITER = "the rewriting transaction's xmin"
+NEWEST = "the newest xmin among the rows merged into its group"
+VERB_CASES = [
+    ("pgcolumnar.vacuum", "SELECT pgcolumnar.vacuum('@')", "rewriter", REWRITER),
+    ("vacuum_sorted", "SELECT pgcolumnar.vacuum_sorted('@', 'k')", "rewriter", REWRITER),
+    ("cluster", "SELECT pgcolumnar.cluster('@', 'k')", "rewriter", REWRITER),
+    ("cluster_hilbert", "SELECT pgcolumnar.cluster_hilbert('@', 'k', 'id')", "rewriter", REWRITER),
+    ("CLUSTER", "CLUSTER @ USING @_id", "rewriter", REWRITER),
+    ("VACUUM FULL", "VACUUM FULL @", "rewriter", REWRITER),
+    ("recluster", "SELECT pgcolumnar.recluster('@', 'k')", "newest", NEWEST),
+    ("recluster_hilbert", "SELECT pgcolumnar.recluster_hilbert('@', 'k', 'id')", "newest", NEWEST),
+    ("merge_small_groups", "SELECT pgcolumnar.merge_small_groups('@')", "newest", NEWEST),
+    ("compact_rewrite", "SELECT pgcolumnar.compact_rewrite('@', 0.0)", "own", "its own xmin, its group rewritten alone"),
+]
+VERB_IDS = [v[0].replace(" ", "_").replace(".", "_") for v in VERB_CASES]
+
+
+@functools.lru_cache(maxsize=None)
+def _verb_case(dsn, vname, sql):
+    """-> (rewrote:<t|f|error:SQLSTATE>, <rewriter|newest|own|other:...|error>). The shell's verb_case."""
+    t = "vm_" + vname.lower().replace(" ", "_").replace(".", "_")
+    groups = f"SELECT string_agg(group_number::text, ',' ORDER BY group_number) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('{t}')"
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"DROP TABLE IF EXISTS {t}")
+        c.execute(f"CREATE TABLE {t} (id int, k int) USING pgcolumnar")
+        c.execute(f"CREATE INDEX {t}_id ON {t} (id)")
+        c.execute(f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
+        for i in range(3):
+            c.execute(f"INSERT INTO {t} SELECT g, g % 7 FROM generate_series({i * 300 + 1}, {i * 300 + 300}) g")
+        # compact_rewrite rewrites only groups with deleted rows; merge_small_groups
+        # merges only groups without them, so the delete is compact_rewrite's alone
+        if "compact_rewrite" in sql:
+            c.execute(f"DELETE FROM {t} WHERE id % 10 = 0")
+    before = _one(dsn, groups)
+    src = _one(dsn, f"SELECT max(xmin::text::bigint) FROM {t}")
+    own = _one(dsn, f"SELECT md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) FROM {t}")
+    stmt = sql.replace("@", t)
+    if stmt.startswith("VACUUM"):
+        x0 = int(_one(dsn, "SELECT txid_current()"))
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(stmt)
+        x1 = int(_one(dsn, "SELECT txid_current()"))
+        rw = _one(dsn, f"SELECT x FROM generate_series({x0 + 1}, {x1 - 1}) x WHERE pg_xact_status(x::text::xid8) = 'committed'")
+    else:
+        try:
+            with psycopg.connect(dsn) as c:
+                rw = str(c.execute("SELECT txid_current()").fetchone()[0])
+                c.execute(stmt)
+                c.commit()
+        except psycopg.Error as e:
+            return f"rewrote:error:{e.sqlstate}", "error"
+    rewrote = "t" if _one(dsn, groups) != before else "f"
+    got = _one(dsn, f"""SELECT CASE
+      WHEN md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) = '{own}' THEN 'own'
+      WHEN count(DISTINCT xmin::text) = 1 AND min(xmin::text) = '{rw}' THEN 'rewriter'
+      WHEN count(DISTINCT xmin::text) = 1 AND min(xmin::text) = '{src}' THEN 'newest'
+      ELSE 'other:' || string_agg(DISTINCT xmin::text, ',') END FROM {t}""")
+    return f"rewrote:{rewrote}", got
+
+
+@pytest.mark.parametrize("vname,sql,want,what", VERB_CASES, ids=VERB_IDS)
+def test_rewrite_verb_rewrote(sc, expect, vname, sql, want, what):
+    expect.text(_verb_case(sc["dsn"], vname, sql)[0], "rewrote:t",
+                f"premise: {vname} rewrote the row groups of its table")
+
+
+@pytest.mark.parametrize("vname,sql,want,what", VERB_CASES, ids=VERB_IDS)
+def test_rewrite_verb_xmin(sc, expect, vname, sql, want, what):
+    expect.text(_verb_case(sc["dsn"], vname, sql)[1], want,
+                f"on columnar, after {vname}, every row reports {what}")
+
+
 def test_no_backend_crashed_reading_system_columns(sc, expect):
     log = (sc["cluster"].datadir / "server.log").read_text(errors="replace")
     expect.num(log.count("terminated by signal"), 0,

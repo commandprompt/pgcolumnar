@@ -163,13 +163,15 @@ check "on columnar, rows written in released savepoints carry each subtransactio
 # caller's, which here aborted (#2101: measured on main, the plan's A2 was wrong).
 seq 5001 7000 | awk '{print $1","$1}' > "$PGC_WORKDIR/sc_pc.csv"
 g0="$(q "SELECT count(DISTINCT xmin::text) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('c');")"
-caller="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt 2>&1 <<SQL | head -1
+# captured whole, then the first line: a `| head -1` would kill psql with SIGPIPE
+pcout="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt 2>&1 <<SQL
 BEGIN;
 SELECT txid_current();
 SELECT pgcolumnar.parallel_copy('c', '$PGC_WORKDIR/sc_pc.csv', 4, false, 'csv');
 ROLLBACK;
 SQL
 )"
+caller="$(sed -n 1p <<<"$pcout")"
 check "premise: parallel_copy's 2000 rows outlive the caller's ROLLBACK, loaded through more than one worker transaction" \
 	"$(q "SELECT count(*) FROM c WHERE id BETWEEN 5001 AND 7000;")|$(q "SELECT count(DISTINCT xmin::text) - $g0 > 1 FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('c');")|$(q "SELECT pg_xact_status('$caller'::xid8);")" "2000|t|aborted"
 check "on columnar, rows loaded by parallel_copy carry the xmins of the worker transactions that committed them, never the aborted caller's" \
@@ -271,6 +273,72 @@ check "on columnar, after pgcolumnar.vacuum, every row's xmin is the rewriting t
 	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM c;")" "$rw"
 check "on columnar, after pgcolumnar.vacuum, an UPDATE guarded by the xmin read before it changes nothing" \
 	"$(q "WITH u AS (UPDATE c SET v = 0 WHERE id = 9 AND xmin = '$x9' RETURNING 1) SELECT count(*) FROM u;")" "0"
+
+# --- every rewrite verb, as docs/limitations.md lists it (#2101). Three single-
+# statement transactions of 300 rows each, under a 1000-row limit, so the groups
+# are small enough for merge_small_groups to merge. A full rewrite gives every row
+# the rewriter's xmin; a merge gives every row the newest xmin among the rows it
+# merged; compact_rewrite rewrites each group alone, so each row keeps its own.
+# Output is captured whole and read afterwards: a `| head -1` on psql's output
+# would kill psql with SIGPIPE before its COMMIT, and the verb would roll back.
+# Each verb runs in a transaction that records its own id first; VACUUM FULL
+# cannot run in one, so its rewriter is the one committed transaction between two
+# txid_current() calls, read back as "newer than every source and committed".
+verb_case() {	# verb_case TABLE VERBSQL -> "rewrote:<t|f>|<rewriter|newest|own|other:...>"
+	local t=$1 sql=$2 rw before src out
+	psql_run "DROP TABLE IF EXISTS $t; CREATE TABLE $t (id int, k int) USING pgcolumnar;
+	  CREATE INDEX ${t}_id ON $t (id);
+	  SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000);" >/dev/null
+	for i in 0 1 2; do psql_run "INSERT INTO $t SELECT g, g % 7 FROM generate_series($i * 300 + 1, $i * 300 + 300) g;" >/dev/null; done
+	# compact_rewrite rewrites only groups with deleted rows; merge_small_groups
+	# merges only groups without them, so the delete is compact_rewrite's alone
+	case "$sql" in *compact_rewrite*) psql_run "DELETE FROM $t WHERE id % 10 = 0;" >/dev/null ;; esac
+	before="$(q "SELECT string_agg(group_number::text, ',' ORDER BY group_number) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('$t');")"
+	src="$(q "SELECT max(xmin::text::bigint) FROM $t;")"
+	own="$(q "SELECT md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) FROM $t;")"
+	case "$sql" in
+	VACUUM*)
+		local x0 x1
+		x0="$(q "SELECT txid_current();")"; psql_run "${sql//@/$t};" >/dev/null; x1="$(q "SELECT txid_current();")"
+		rw="$(q "SELECT x FROM generate_series($x0 + 1, $x1 - 1) x WHERE pg_xact_status(x::text::xid8) = 'committed';")" ;;
+	*)
+		out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt \
+			-v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
+BEGIN;
+SELECT txid_current();
+${sql//@/$t};
+COMMIT;
+SQL
+)"
+		rw="$(sed -n 1p <<<"$out")"
+		if grep -q '^ERROR' <<<"$out"; then
+			printf 'rewrote:error:%s|error\n' "$(sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1)"
+			return
+		fi ;;
+	esac
+	out="$(q "SELECT CASE WHEN string_agg(group_number::text, ',' ORDER BY group_number) <> '$before' THEN 't' ELSE 'f' END FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('$t');")"
+	printf 'rewrote:%s|%s\n' "$out" "$(q "SELECT CASE
+	  WHEN md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) = '$own' THEN 'own'
+	  WHEN count(DISTINCT xmin::text) = 1 AND min(xmin::text) = '$rw' THEN 'rewriter'
+	  WHEN count(DISTINCT xmin::text) = 1 AND min(xmin::text) = '$src' THEN 'newest'
+	  ELSE 'other:' || string_agg(DISTINCT xmin::text, ',') END FROM $t;")"
+}
+for vc in "pgcolumnar.vacuum|SELECT pgcolumnar.vacuum('@')|rewriter|the rewriting transaction's xmin" \
+          "vacuum_sorted|SELECT pgcolumnar.vacuum_sorted('@', 'k')|rewriter|the rewriting transaction's xmin" \
+          "cluster|SELECT pgcolumnar.cluster('@', 'k')|rewriter|the rewriting transaction's xmin" \
+          "cluster_hilbert|SELECT pgcolumnar.cluster_hilbert('@', 'k', 'id')|rewriter|the rewriting transaction's xmin" \
+          "CLUSTER|CLUSTER @ USING @_id|rewriter|the rewriting transaction's xmin" \
+          "VACUUM FULL|VACUUM FULL @|rewriter|the rewriting transaction's xmin" \
+          "recluster|SELECT pgcolumnar.recluster('@', 'k')|newest|the newest xmin among the rows merged into its group" \
+          "recluster_hilbert|SELECT pgcolumnar.recluster_hilbert('@', 'k', 'id')|newest|the newest xmin among the rows merged into its group" \
+          "merge_small_groups|SELECT pgcolumnar.merge_small_groups('@')|newest|the newest xmin among the rows merged into its group" \
+          "compact_rewrite|SELECT pgcolumnar.compact_rewrite('@', 0.0)|own|its own xmin, its group rewritten alone"; do
+	IFS='|' read -r vname vsql vwant vwhat <<<"$vc"
+	vt="vm_$(echo "$vname" | tr 'A-Z .' 'a-z__')"
+	got="$(verb_case "$vt" "$vsql")"
+	check "premise: $vname rewrote the row groups of its table" "${got%%|*}" "rewrote:t"
+	check "on columnar, after $vname, every row reports $vwhat" "${got#*|}" "$vwant"
+done
 
 check_num "no backend was terminated by a signal while reading system columns" \
 	"$(grep -c 'terminated by signal' "$PGC_LOGFILE")" "0"
