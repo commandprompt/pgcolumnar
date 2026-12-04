@@ -35,6 +35,36 @@ true until the next version shipped.
   or a page index was read. docs/limitations.md, docs/sql-reference.md.
   `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
 
+- Hive partition columns are inferred from the path, by `read_parquet` and the
+  Parquet foreign table (#2107, the 1.0-alpha6 roadmap item). Over a tree written
+  as `year=2024/region=eu/part-0.parquet`, a `region` declared in the column list
+  failed as a column the file lacks, and `read_parquet` could not read it at all;
+  only the foreign table's `partition_columns` option read it. Now
+  `read_parquet(path, hive_partitioning => true)` and the table option
+  `hive_partitioning 'true'` read every declared column whose name is a
+  `key=value` directory below the path's root (for a glob, the literal part before
+  it). The value is percent-decoded, `__HIVE_DEFAULT_PARTITION__` is NULL, and the
+  text is cast to the declared type; a bad value raises the type's error with a
+  context line naming the column, the value and the file. A file missing a key
+  another file has is refused (HV004), and a file column with a key's name is
+  refused (42702), never silently overridden. It is opt-in, and off, the refusal
+  of a declared partition column now says the column is a Hive key and names the
+  option. On the foreign table a predicate on an inferred column prunes whole
+  files before they open (`Files`, `Files Pruned`), as on a declared one, locally
+  and over s3://. The option conflicts with `partition_columns` (HV021). The
+  foreign table's partition root for a glob path is now its literal head (with
+  any backslash quoting removed, as glob(3) removes it from the names it
+  returns), so a `key=value` component above it no longer sets a column. With
+  #2109's by-name binding, a partition column has no file column, so every
+  `match_by` skips it: by name it is never refused as missing, and by position it
+  is not counted among the leaf columns. `read_parquet(path, match_by,
+  hive_partitioning)` and a foreign table with both options combine the two.
+  Under `name_ci` a file column whose name differs from a key only in case
+  clashes with it (42702), since the key's column would bind it. docs/sql-reference.md,
+  docs/limitations.md, docs/how-to.md, docs/features.md, the roadmaps.
+  `test/parquet_hive_partitioning.sh` and `test_parquet_hive_partitioning.py`,
+  compared by md5 with pyarrow's own dataset read of the tree.
+
 - `pgcolumnar.parallel_copy` reads CSV and takes `COPY`'s options (#2110). It
   read COPY text format only, so a CSV file that `COPY ... (FORMAT csv)` loads
   failed on its first row, and a file with a header line could not be loaded.
