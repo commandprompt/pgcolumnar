@@ -234,6 +234,64 @@ def test_an_unrunnable_test_names_its_reason_and_its_detail(pytester, expect):
     expect.num(result.ret, 67, "and it is still not a pass")
 
 
+# ONE NAME, ONE OUTCOME, WHEN ONE OF THEM IS UNRUN (#2372 review, B1). A twin that
+# declared a ratio unrunnable and then lost the `return` after it measured anyway:
+# `12 pass + 0 fail + 2 unrun = 14` over 12 checks, exit 0, and the expected-unrunnable
+# row was satisfied because the test did decline. A test may decline one name and
+# still run others; it may not both decline and run the same one.
+
+def test_a_check_under_a_name_the_test_declined_is_refused(pytester, expect):
+    """Measured before the fix: `1 pass + 0 fail + 1 unrun = 2`, one check, exit 67."""
+    pytester.makeconftest("pytest_plugins = ['pgc_vacuity']")
+    pytester.makepyfile(
+        """
+        def test_declined_then_measured(expect):
+            expect.cannot_run("UNMET_PRECONDITION", "a wall-clock ratio", name="the ratio holds")
+            expect.num(1, 1, "the ratio holds")
+        """
+    )
+    result = pytester.runpytest("-p", "pgc_vacuity")
+    expect.outcomes(result, "a check under a declined name fails the test",
+                    passed=0, failed=1)
+    expect.contains(result.stdout.str(), "already declined",
+                    "and it is refused for that reason")
+
+
+def test_a_decline_under_a_name_the_test_already_ran_is_refused(pytester, expect):
+    """The same contradiction in the other order: measured, then declined."""
+    pytester.makeconftest("pytest_plugins = ['pgc_vacuity']")
+    pytester.makepyfile(
+        """
+        def test_measured_then_declined(expect):
+            expect.num(1, 1, "the ratio holds")
+            expect.cannot_run("UNMET_PRECONDITION", "a wall-clock ratio", name="the ratio holds")
+        """
+    )
+    result = pytester.runpytest("-p", "pgc_vacuity")
+    expect.outcomes(result, "a decline under a name already run fails the test",
+                    passed=0, failed=1)
+    expect.contains(result.stdout.str(), "already ran",
+                    "and it is refused for that reason")
+
+
+def test_other_names_still_run_after_a_decline(pytester, expect):
+    """The control: a premise before the decline and a check after it, under other
+    names, are what the timing twins do, and they stay legal."""
+    pytester.makeconftest("pytest_plugins = ['pgc_vacuity']")
+    pytester.makepyfile(
+        """
+        def test_premise_decline_and_more(expect):
+            expect.num(1, 1, "premise: the plan reads the index")
+            expect.cannot_run("UNMET_PRECONDITION", "a wall-clock ratio", name="the ratio holds")
+            expect.num(2, 2, "a structural check")
+        """
+    )
+    result = pytester.runpytest("-p", "pgc_vacuity")
+    expect.outcomes(result, "other names around a decline still pass", passed=1, failed=0)
+    expect.num(result.ret, 67, "and the decline still keeps the run from green")
+    result.stdout.fnmatch_lines(["*2 pass + 0 fail + 1 unrun = 3*"])
+
+
 
 # ---------------------------------------------------------------------------
 # AN UNEXPECTEDLY UNRUNNABLE TEST, which is a narrower claim than the three arms
@@ -487,6 +545,26 @@ def test_optout_runs_anyway(expect):
     result = _optin_run(pytester, listing)
     expect.num(result.ret, 67, "an opted-out arm that ran anyway is a stale row")
     result.stderr.fnmatch_lines(["*RAN, so the list is stale*"])
+
+
+def test_a_bare_variable_if_env_row_is_met_by_any_value(pytester, monkeypatch, request, expect):
+    """`if-env VAR` with no value: the row applies whenever VAR is set and non-empty,
+    as the bare `unless-env VAR` is met (#2372 review, nit MP)."""
+    monkeypatch.setenv("PGC_OPTOUT_ANY", "yes")
+    body = """
+import os
+
+
+def test_optout_any(expect):
+    if os.environ.get("PGC_OPTOUT_ANY"):
+        expect.cannot_run("UNMET_PRECONDITION", "PGC_OPTOUT_ANY is set")
+        return
+    expect.num(1, 1, "the measured arm ran")
+"""
+    listing = _optin_fixture(pytester, body,
+                             f"17 {request.node.name}.py::test_optout_any if-env PGC_OPTOUT_ANY\n")
+    expect.num(_optin_run(pytester, listing).ret, 0,
+               "a bare-variable if-env row covers the decline while VAR is set to anything")
 
 
 def test_a_row_with_any_other_suffix_is_refused(tmp_path, expect):

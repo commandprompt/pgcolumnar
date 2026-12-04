@@ -515,7 +515,10 @@
 
 # All majors, while PGC_SKIP_TIMING=1 (#2370): a wall-clock ratio is declared unrunnable
 # under the flag, which the pytest-cluster jobs set because a shared runner cannot hold
-# a ratio still. The shell twins measure them: run_all_versions.sh runs each alone.
+# a ratio still. NO CI JOB MEASURES THESE RATIOS: the suites jobs run
+# run_all_versions.sh under the same flag, and it skips both shell twins
+# (native_fetch_position, planner_choice_quality) outright. Only a local
+# run_all_versions.sh run without the flag measures them, each suite alone.
 # planner_choice_quality's twin read the flag before any job set it; its measured
 # tests decline under it as the shell's driver drops the whole suite.
 15 test_native_fetch_position.py::test_the_cost_does_not_depend_on_the_position if-env PGC_SKIP_TIMING=1

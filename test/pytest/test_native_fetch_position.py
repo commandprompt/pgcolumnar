@@ -13,10 +13,15 @@ PGC_SKIP_TIMING, AS lib.sh READS IT (#2370). With PGC_SKIP_TIMING=1 the two rati
 declared unrunnable under the shell's names and nothing is timed; their plan premises,
 the values and the source checks still run. The pytest-cluster jobs set the flag, because
 a shared runner cannot hold these ratios still: the doubled-group one failed a nightly at
-1.82 against 1.8 on a tree that measures 1.02-1.16 idle. The shell twin,
-test/native_fetch_position.sh, still measures both: run_all_versions.sh runs it alone.
+1.82 against 1.8 on a tree that measures 1.02-1.16 idle.
+
+SO NO CI JOB MEASURES THESE RATIOS. The suites jobs run run_all_versions.sh under the
+same flag, and it skips the shell twin, test/native_fetch_position.sh, outright. Only a
+local run_all_versions.sh run without the flag measures them, with the suite run alone.
 expected_unrunnable.txt lists the two tests `if-env PGC_SKIP_TIMING=1`, so a run with
-the flag whose ratio ran anyway is refused as a stale row.
+the flag whose ratio ran anyway is refused as a stale row, and the vacuity layer refuses
+a check under a name the test already declined, so a decline that falls through into
+the measurement fails the test.
 """
 import os
 import pathlib
@@ -32,8 +37,9 @@ from pgc_vacuity import query_error
 # the shell reads PGC_FETCHPOS_ROWS, and so does this
 ROWS = int(os.environ.get("PGC_FETCHPOS_ROWS", "120000"))
 MEASURING = os.environ.get("PGC_SKIP_TIMING", "0") != "1"
-SKIP_RATIO = ("PGC_SKIP_TIMING: wall-clock ratio; test/native_fetch_position.sh measures it, "
-              "run alone by run_all_versions.sh")
+SKIP_RATIO = ("PGC_SKIP_TIMING: wall-clock ratio; no CI job measures it (the suites job skips "
+              "test/native_fetch_position.sh under the same flag); only a local "
+              "run_all_versions.sh run without the flag does")
 SRC = pathlib.Path(__file__).resolve().parents[2] / "src"
 # enable_seqscan=off leaves the columnar custom scan on, and with only that every query
 # here scanned rather than fetched by row number; each measurement asserts its plan

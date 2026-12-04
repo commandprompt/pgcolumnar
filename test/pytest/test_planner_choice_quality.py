@@ -20,7 +20,8 @@ two measured checks per query are declared unrunnable under the shell's names.
 expected_unrunnable.txt lists those four `if-env PGC_SKIP_TIMING=1`, which the
 pytest-cluster jobs set (#2370), so a decline anywhere else still fails the run. The
 shell's driver does not run the suite at all under that flag, which is why CI's suites
-job reports it skipped.
+job reports it skipped: no CI job measures the ratio, and only a local
+run_all_versions.sh run without the flag does.
 
 ON A PRIVATE DATABASE, with serial planning, as the shell's cluster runs.
 """

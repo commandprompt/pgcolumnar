@@ -452,6 +452,22 @@ class Expect:
                 f"{name}: a check recorded after this test declined on "
                 f"{self.declined!r}. A decline means the test measured nothing, so it "
                 f"must be the test's only outcome: return right after declines().")
+        # ONE NAME, ONE OUTCOME, WHEN ONE OF THEM IS UNRUN (#2372 review, B1). A test may
+        # decline one check by name and still run checks under other names, which is
+        # what a premise before a timing decline is. It may not decline a name and also
+        # run it, in either order: a twin that lost the `return` after its decline timed
+        # the ratio anyway, counted it twice (`12 pass + 2 unrun = 14` over 12 checks)
+        # and exited as a decline, so the expected-unrunnable row could not see it.
+        if verdict == "UNRUN" and any(r.name == name for r in self._records):
+            raise VacuityError(
+                f"{name}: declared unrunnable after this test already ran a check under "
+                f"that name. One name has one outcome: decline before measuring, and "
+                f"return right after cannot_run().")
+        if verdict != "UNRUN" and any(r.name == name and r.verdict == "UNRUN"
+                                      for r in self._records):
+            raise VacuityError(
+                f"{name}: a check under a name this test already declined as unrunnable. "
+                f"One name has one outcome: return right after cannot_run().")
         self._records.append(_Record(name, verdict, reason))
 
     # -- numbers -----------------------------------------------------------
