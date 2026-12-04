@@ -35,6 +35,19 @@ true until the next version shipped.
   or a page index was read. docs/limitations.md, docs/sql-reference.md.
   `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
 
+- `pgcolumnar.create_rollup` and `refresh_rollup` accept a partitioned table
+  whose partitions are all columnar (#2112). A refresh folds each partition's
+  new row groups and reads only the partitions that have them. A partition that
+  is detached, dropped or moved to Parquet by `tier_partition` keeps its buckets
+  as history. A source the rollup cannot track, such as a heap table or a
+  partitioned table with a heap partition, is now refused before anything is
+  created (`0A000`, with a hint naming the partition), instead of failing late
+  with `42809`. A refresh and `rebase_rollup` lock every partitioned table in
+  the tree, so a partition attached into or detached from a sub-partitioned
+  partition waits for them. `rebase_rollup` keeps a retired partition retired,
+  so re-attaching it is still refused. `create_rollup` refuses a partitioned
+  source whose partition set the caller cannot lock, or a partition the caller
+  may not `SELECT` (`42501`).
 - `xmin`, `xmax`, `cmin` and `cmax` can be read from a columnar table (#2101).
   Each read failed with 0A000 "cannot retrieve a system column in this context",
   through every scan, the custom scan included. `xmin` is the ID of the
