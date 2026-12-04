@@ -9,13 +9,16 @@ top of pgcolumnar_process_utility, and its first act was PgColumnarAmOid(), whic
 access method up in the catalog whenever its cache is empty. On an assert-enabled server
 that aborted the backend (TRAP: failed Assert("IsTransactionState()"), relcache.c) and the
 postmaster restarted every backend through crash recovery. The cache is empty in a database
-where the extension is not created and after a DROP EXTENSION earlier in the same
-transaction. A release build read pg_am in the aborted transaction and carried on.
+where the extension is not created, after a DROP EXTENSION earlier in the same
+transaction, and after another session changed pg_am while the block was open. A release
+build read pg_am in the aborted transaction and carried on.
 
 Each scenario is one session ending an aborted block one way, then a statement that shows
 the session is still alive, in three databases: noext (library preloaded, extension not
-created), ext (extension created, oid cached) and drop (extension dropped inside the block,
-so the cache is empty when the block ends). Then controls that the hook still stores a
+created), ext (extension created; each scenario a fresh backend whose BEGIN caches the oid,
+then the same with another session changing pg_am inside the block) and drop (extension
+dropped inside the block, so the cache is empty when the block ends). PREPARE TRANSACTION
+runs with max_prepared_transactions above zero (pgc_cluster sets 8). Then controls that the hook still stores a
 pgcolumnar option in CREATE TABLE ... WITH and ALTER TABLE ... SET inside a transaction block
 and after an aborted one. Last, no backend terminated by signal and no failed assertion in
 the server log.
@@ -57,6 +60,9 @@ def _steps(dsn, steps):
     out = []
     with psycopg.connect(dsn, autocommit=True) as conn:
         for st in steps:
+            if callable(st):
+                st()
+                continue
             try:
                 cur = conn.execute(st.encode(), prepare=False)
                 while True:
@@ -67,6 +73,16 @@ def _steps(dsn, steps):
             except psycopg.Error as exc:
                 out.append(f"ERROR:{exc.sqlstate}")
     return " ".join(out)
+
+
+def _other(dsn):
+    """-> a step that has ANOTHER session change pg_am, which sends a pg_am invalidation."""
+    def step():
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("SET client_min_messages = warning")
+            conn.execute("DROP ACCESS METHOD IF EXISTS uab_am")
+            conn.execute("CREATE ACCESS METHOD uab_am TYPE TABLE HANDLER heap_tableam_handler")
+    return step
 
 
 def _up(pgc_cluster):
@@ -109,6 +125,7 @@ def uab(pgc_cluster):
             "preload": _steps(dsn["uab_noext"], [
                 "SELECT 'pgcolumnar' = ANY (string_to_array(current_setting('shared_preload_libraries'), ','))"]),
             "am": "|".join(_steps(dsn[db], [AM_COUNT]) for db in DBS),
+            "prepared": _steps(dsn["uab_noext"], ["SELECT current_setting('max_prepared_transactions')::int > 0"]),
         }
         for db in ("noext", "ext"):
             for name, stmt in ENDERS:
@@ -119,6 +136,14 @@ def uab(pgc_cluster):
                 "BEGIN", "SAVEPOINT s", "INSERT INTO uab_nosuch VALUES (1)", "ROLLBACK TO SAVEPOINT s",
                 "SELECT 'alive'", "COMMIT"])
             _up(pgc_cluster)
+        for name, stmt in ENDERS:
+            r[("other", name)] = _steps(dsn["uab_ext"], [
+                "BEGIN", _other(dsn["uab_ext"]), "INSERT INTO uab_nosuch VALUES (1)", stmt, "SELECT 'alive'"])
+            _up(pgc_cluster)
+        r[("other", "savepoint")] = _steps(dsn["uab_ext"], [
+            "BEGIN", "SAVEPOINT s", _other(dsn["uab_ext"]), "INSERT INTO uab_nosuch VALUES (1)",
+            "ROLLBACK TO SAVEPOINT s", "SELECT 'alive'", "COMMIT"])
+        _up(pgc_cluster)
         for name, stmt in ENDERS:
             r[("drop", name)] = _steps(dsn["uab_drop"], [
                 "BEGIN", "DROP EXTENSION pgcolumnar", "SELECT 1/0", stmt, AM_COUNT])
@@ -166,6 +191,10 @@ def test_only_the_extension_databases_have_the_access_method(uab, expect):
                 "premise: uab_noext has no pgcolumnar access method, uab_ext and uab_drop have one")
 
 
+def test_max_prepared_transactions_is_above_zero(uab, expect):
+    expect.text(uab["prepared"], "t", "premise: max_prepared_transactions is above zero")
+
+
 @pytest.mark.parametrize("db", ["noext", "ext"])
 @pytest.mark.parametrize("ender", ENDERS, ids=ENDER_IDS)
 def test_the_statement_ends_an_aborted_block_and_the_session_goes_on(uab, expect, db, ender):
@@ -177,6 +206,19 @@ def test_the_statement_ends_an_aborted_block_and_the_session_goes_on(uab, expect
 def test_rollback_to_savepoint_ends_an_aborted_subtransaction(uab, expect, db):
     expect.text(uab[(db, "savepoint")], "ERROR:42P01 alive",
                 f"in uab_{db}, ROLLBACK TO SAVEPOINT ends an aborted subtransaction and the block goes on")
+
+
+@pytest.mark.parametrize("ender", ENDERS, ids=ENDER_IDS)
+def test_the_statement_ends_a_block_aborted_after_another_session_changed_pg_am(uab, expect, ender):
+    expect.text(uab[("other", ender[0])], "ERROR:42P01 alive",
+                f"in uab_ext, {ender[0]} ends a block aborted after another session changed pg_am, "
+                f"and the session goes on")
+
+
+def test_rollback_to_savepoint_ends_a_subtransaction_aborted_after_another_session_changed_pg_am(uab, expect):
+    expect.text(uab[("other", "savepoint")], "ERROR:42P01 alive",
+                "in uab_ext, ROLLBACK TO SAVEPOINT ends a subtransaction aborted after another session changed "
+                "pg_am, and the block goes on")
 
 
 @pytest.mark.parametrize("ender", ENDERS, ids=ENDER_IDS)

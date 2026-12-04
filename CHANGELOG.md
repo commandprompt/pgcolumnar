@@ -1098,8 +1098,9 @@ true until the next version shipped.
   in an aborted block, where no catalog read is allowed, that failed
   `Assert(IsTransactionState())` and the postmaster restarted every backend.
   It happened in any database without the extension while the library was
-  preloaded (`BEGIN; INSERT INTO nosuch VALUES (1); COMMIT;` was enough), and
-  after a `DROP EXTENSION` earlier in the block. A release build read the
+  preloaded (`BEGIN; INSERT INTO nosuch VALUES (1); COMMIT;` was enough),
+  after a `DROP EXTENSION` earlier in the block, and in a database with the
+  extension when another session changed `pg_am` while the block was open. A release build read the
   catalog in the aborted transaction and went on. The hook now passes a
   statement run outside a live transaction straight through.
   `test/utility_aborted_block.sh` and `test_utility_aborted_block.py`.

@@ -5776,8 +5776,9 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 	 * catalog: PgColumnarOptionsBefore looked the access method up first thing,
 	 * which on an assert build aborted the backend (relcache's
 	 * Assert(IsTransactionState())) and restarted the cluster, whenever the
-	 * cached oid was empty -- in a database without the extension, or after a
-	 * DROP EXTENSION earlier in the block.
+	 * cached oid was empty -- in a database without the extension, after a
+	 * DROP EXTENSION earlier in the block, or after another session changed
+	 * pg_am while the block was open.
 	 */
 	if (!IsTransactionState())
 	{
