@@ -2943,6 +2943,23 @@ pgcolumnar_tuple_complete_speculative(Relation rel, TupleTableSlot *slot,
 }
 
 /*
+ * pgcolumnar_flush_if_buffered
+ *		A delete mark needs the row group that covers its row, and a row this
+ *		backend still buffers has none: an AFTER INSERT trigger that deletes or
+ *		updates NEW through an index scan fetches it from the buffer, since the
+ *		inserting statement's flush comes at its ExecutorEnd, after its
+ *		triggers. Flush first, as a scan's scan_begin and the speculative
+ *		withdrawal do. Only for a buffered row, so an UPDATE whose new versions
+ *		are buffered does not write a row group per updated row.
+ */
+static void
+pgcolumnar_flush_if_buffered(Relation rel, uint64 rowNumber)
+{
+	if (PgColumnarRowIsBuffered(rel, rowNumber))
+		PgColumnarFlushWriteStateForRelation(RelationGetRelid(rel));
+}
+
+/*
  * pgcolumnar_tuple_delete
  *		Mark the row addressed by tid as deleted in the delete vector (spec 9). The
  *		stripe is not rewritten. The tid is the synthetic item pointer the scan
@@ -2953,6 +2970,8 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 {
 	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
 	TM_Result	conflict;
+
+	pgcolumnar_flush_if_buffered(rel, rowNumber);
 
 	/* issue #5: serialize on the row identity before marking it deleted */
 	if (PgColumnarRowWriteConflict(rel, tid, cid, wait, tmfd, &conflict))
@@ -2991,6 +3010,8 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	PgColumnarWriteState *writeState;
 	uint64		rowNumber;
 	TM_Result	conflict;
+
+	pgcolumnar_flush_if_buffered(rel, oldRowNumber);
 
 	/*
 	 * issue #5: serialize on the row identity before marking the old row

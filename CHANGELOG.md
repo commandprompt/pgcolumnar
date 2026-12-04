@@ -1091,6 +1091,21 @@ true until the next version shipped.
   the relation's type, as `drop_projection` does: a role that does not own the
   table was told whether it was columnar.
 
+- A row trigger can delete or update a row its own statement inserted when the
+  trigger's statement reaches it through an Index Scan (#2356). Row triggers run
+  before the inserting statement flushes its write buffer, and the Index Scan
+  found the row in that buffer, but the delete then needed a row group covering
+  it and stopped with XX000 `columnar: cannot delete row N: no row group covers
+  it`. An AFTER INSERT trigger running `DELETE FROM t WHERE id = NEW.id` on a
+  150,000-row table with a primary key failed at default settings, and so did an
+  UPDATE of NEW, an AFTER UPDATE trigger updating NEW, and a BEFORE INSERT
+  trigger deleting an earlier row of the same INSERT. Heap deletes or updates the
+  row. No shape returned wrong rows; each one failed. Seq, bitmap and custom
+  scans flush the buffer when they begin, so they always worked. Delete and
+  update now flush the relation's write state first when their target row is
+  still buffered, including inside a plpgsql EXCEPTION block (#1360).
+  `test/trigger_buffered_rows.sh` and `test_trigger_buffered_rows.py`.
+
 - An Iceberg foreign table read a referenced column as NULL, and a filter on it
   dropped every row, when a column declared before it was dropped or has no
   field in the data file, which is the normal case after a column is added to
