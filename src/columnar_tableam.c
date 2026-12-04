@@ -2940,10 +2940,31 @@ pgcolumnar_tuple_tid_valid(TableScanDesc scan, ItemPointer tid)
 		ItemPointerGetOffsetNumber(tid) <= COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
 }
 
+/*
+ * pgcolumnar_tuple_get_latest_tid
+ *		The newest version of the row at `tid` that the scan's snapshot can see.
+ *		A TID scan asks this for WHERE CURRENT OF, and currtid2() asks it too
+ *		(#2100). Unimplemented, both failed with 0A000.
+ *
+ *		Heap follows the t_ctid chain from an updated row to its new version.
+ *		Columnar keeps no such link: an UPDATE marks the old row number deleted
+ *		and inserts the new row elsewhere. So the TID stays where it is, which is
+ *		also what heap does when no newer version is visible, and the TID scan
+ *		then fetches that row number under its snapshot, as for WHERE ctid = ...
+ *		table_tuple_get_latest_tid has range-checked it with tuple_tid_valid.
+ *
+ *		The cost of having no chain, each pinned by test/current_of.sh: a second
+ *		UPDATE ... WHERE CURRENT OF at one cursor position, or one after another
+ *		session updated the row and committed (READ COMMITTED), finds the old row
+ *		number deleted and changes nothing; currtid2() returns the TID it is
+ *		given. Keeping a forward map would cost memory on every UPDATE to serve a
+ *		cursor that rarely exists.
+ */
 static void
 pgcolumnar_tuple_get_latest_tid(TableScanDesc scan, ItemPointer tid)
 {
-	COLUMNAR_UNSUPPORTED("get latest tid");
+	(void) scan;
+	(void) tid;
 }
 
 /*

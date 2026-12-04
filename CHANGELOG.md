@@ -1195,6 +1195,12 @@ true until the next version shipped.
   `test/iceberg_fdw_projection.sh` and `test_iceberg_fdw_projection.py`,
   `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
 
+- `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a
+  columnar table, and so does `currtid2()` (#2100). They failed with `0A000`
+  "get latest tid is not supported yet". The statement changes exactly the row the
+  cursor last returned, on every scan path. A columnar row keeps no link to its
+  updated version, so a second positioned update at one position, or one after a
+  concurrent committed update, changes nothing; `docs/limitations.md` lists these.
 - `pgcolumnar.compact_rewrite`, `recluster`, `recluster_hilbert`,
   `merge_small_groups`, `expire`, `vacuum`, `vacuum_sorted`, `cluster` and
   `cluster_hilbert` refuse a table that an open cursor of the same session

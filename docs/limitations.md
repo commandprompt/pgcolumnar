@@ -1089,6 +1089,50 @@ The foreign-key cases follow one rule. This access method refuses a configuratio
 support at the point where you choose it. It does not refuse it at each later
 use.
 
+## Positioned updates (WHERE CURRENT OF)
+
+`UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a columnar
+table through a cursor declared without `FOR UPDATE`. A cursor with `FOR UPDATE`
+takes a row lock, so it raises the error in [Row locking](#row-locking).
+
+The statement changes the row the cursor last returned, and only that row. This
+holds on the custom scan, including a scan that reads a projection. It also holds
+on a plain Seq Scan, an Index Scan, an Index Only Scan, a Bitmap Heap Scan and a
+`TABLESAMPLE` Sample Scan.
+
+A cursor whose scan is the columnar custom scan or a Seq Scan cannot run backward.
+Under `SCROLL` the custom scan is materialized, and a materialized cursor is not
+updatable (`24000`). With `pgcolumnar.enable_custom_scan` off, a backward fetch
+raises `0A000`. Neither changes a row. An Index Scan cursor runs backward, and its
+positioned update changes the row it returned, as on heap.
+
+A cursor planned as a Tid Range Scan (`WHERE ctid >= ...`) is also materialized, so
+its positioned update is refused (`24000`) and changes no row. Heap's Tid Range Scan
+is updatable. Left to the planner, such a cursor often reads the range with the
+custom scan and a `ctid` filter instead, which is updatable.
+
+A heap row records where its updated version went. A columnar row does not, and
+an online rewrite moves columnar rows without leaving a forward pointer either.
+Four cases differ from heap because of that:
+
+- A second positioned `UPDATE` or `DELETE` after a positioned `UPDATE`, at the same
+  cursor position, changes nothing. Heap changes or deletes the new version.
+- At `READ COMMITTED`, if another session updates the row after the `FETCH` and
+  commits, the positioned `UPDATE` changes nothing. Heap changes the committed
+  version. At `REPEATABLE READ` both raise `40001`.
+- Another session, or the maintenance daemon, can rewrite the table while the
+  cursor is open. `pgcolumnar.compact_rewrite` and `pgcolumnar.recluster` do not
+  wait for an open cursor, and they move every row they rewrite. At
+  `READ COMMITTED` the positioned `UPDATE` then changes nothing, and the row keeps
+  its value. At `REPEATABLE READ` it raises `40001`. Heap's `VACUUM FULL` waits for
+  the cursor instead. In the cursor's own session these verbs are refused while
+  the cursor is open.
+- `currtid2()` returns the row ID it is given. Heap returns the ID of the newest
+  version.
+
+At `READ COMMITTED` none of these raises an error. Check the command's row count
+where it matters, especially for a cursor held open for a long time.
+
 ## System columns
 
 You can read `xmin`, `xmax`, `cmin` and `cmax` from a columnar table (#2101).
