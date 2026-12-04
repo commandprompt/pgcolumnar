@@ -124,6 +124,15 @@ with SQLSTATE `40001`, `serialization_failure`, and the message
 Retry the transaction, or run the verb at `READ COMMITTED` (#2167). See
 [limitations](limitations.md).
 
+A partitioned table has no storage of its own, so these functions refuse one
+(#2337, #2348). That covers every function in this section that takes one
+table, and `merge_small_groups`, `add_projection`, `drop_projection`,
+`export_arrow` and `export_parquet`. The error is `42809`. It says that the relation is a
+partitioned table, and hints to call the function on each partition, which
+`pg_partition_tree` lists. Each function checks privileges first. So a role that
+may not use the table gets that error, and learns nothing about the table.
+`parallel_export_parquet` is the exception: it exports the columnar partitions.
+
 ### pgcolumnar.vacuum(tablename regclass, stripe_count int DEFAULT 0)
 
 Compacts a columnar table by combining small row groups and reclaiming space held
@@ -324,6 +333,11 @@ The retention column must be `date`, `timestamp` or `timestamptz`. The table
 must have both `ttl_column` and `ttl_interval` declared, or the function raises
 an error rather than reporting that it did nothing.
 
+A partitioned table is refused with `42809` and a hint to call `expire` on each
+partition (#2337). That includes a parent `USING pgcolumnar` that holds a
+retention as a default for its new partitions. `pg_partition_tree` lists the
+partitions.
+
 On a `date` column the cutoff is the day containing `now() - ttl_interval`. A row
 dated exactly on that day is kept, so a `date` retention keeps a row up to a day
 longer than the interval asks. That is the same direction the group boundary errs
@@ -477,6 +491,10 @@ Returns one row per row group, with these columns:
 | `deletedrows` | bigint | Rows in the row group marked deleted. |
 | `chunkcount` | integer | Vectors in the row group. |
 | `datalength` | bigint | On-disk length of the row group in bytes. |
+
+A partitioned table has no storage of its own. `stats`, `sort_status`,
+`maintenance_due` and `analyze` refuse one with `42809` and a hint to call them
+on each partition, which `pg_partition_tree` lists (#2337).
 
 ```sql
 -- total live rows, deleted rows, and size
