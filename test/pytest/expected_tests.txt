@@ -3187,6 +3187,6 @@ guard_tests 934
 # restated by jdatcmd onto e79e3ee5: 8690 + 12 (this branch's tests) = 8702.
 # cluster_tests 8702 -> 8748 for #2364: 46 tests in test_import_constraints.py, one per check of
 # test/import_constraints.sh. By collection over the cluster files (the complement of NO_CLUSTER).
-# cluster_tests 8748 -> 8796 for #2367: 48 tests in test_import_triggers.py, one per check of
+# cluster_tests 8748 -> 8802 for #2367: 54 tests in test_import_triggers.py, one per check of
 # test/import_triggers.sh. By collection over the cluster files (the complement of NO_CLUSTER).
-cluster_tests 8796
+cluster_tests 8802

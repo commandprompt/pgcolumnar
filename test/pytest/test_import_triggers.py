@@ -19,7 +19,10 @@ asserted as a premise first.
 
 The file holds four rows, (1,10) (2,20) (3,30) (4,40). The BEFORE ROW trigger skips id 2
 and multiplies v by 100 for id 3, so a correct load stores three rows, 1=10 3=3000 4=40,
-and returns 3.
+and returns 3. A second file adds a text column, for a BEFORE trigger that rewrites it:
+the rewritten value must be what is stored. A partition's own BEFORE trigger that moves a
+row outside the bound must be refused, as INSERT refuses it, since the partition
+constraint is checked on the row it returned.
 
 ON A PRIVATE DATABASE, built once by a module fixture in the shell's order; each test
 asserts one reading. The files live in `server_dir`, because the backend writes and
@@ -40,6 +43,7 @@ COUNTS = ("SELECT count(*) FILTER (WHERE e = 's_bs') || ' ' || count(*) FILTER (
           "|| ' ' || count(*) FILTER (WHERE e LIKE 'r_ar:%') || ' ' || count(*) FILTER (WHERE e = 's_as') "
           "|| ' ' || string_agg(e, '') FILTER (WHERE e LIKE 's_nt:%') FROM ev")
 GROWS = "SELECT string_agg(id || '=' || v || '=' || g, ',' ORDER BY id) FROM {}"
+TROWS = "SELECT string_agg(id || '=' || s, ',' ORDER BY id) FROM {}"
 
 ALL_TRIGGERS = """
 CREATE TRIGGER s_bs BEFORE INSERT ON {t} FOR EACH STATEMENT EXECUTE FUNCTION it_log();
@@ -64,6 +68,16 @@ BEGIN
     INSERT INTO ev (e) VALUES (TG_NAME || ':' || NEW.id || '=' || NEW.v);
     IF NEW.id = 2 THEN RETURN NULL; END IF;
     IF NEW.id = 3 THEN NEW.v := NEW.v * 100; END IF;
+    RETURN NEW;
+END $$;
+CREATE FUNCTION it_txt() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    NEW.s := upper(NEW.s) || '-' || repeat(NEW.s, 3) || NEW.id;
+    RETURN NEW;
+END $$;
+CREATE FUNCTION it_mv() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.id = 3 THEN NEW.id := NEW.id * 100; END IF;
     RETURN NEW;
 END $$;
 CREATE FUNCTION it_nt() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -143,6 +157,8 @@ def it(pgc_cluster, server_dir):
                 "CREATE TABLE src0 (id int, v int) USING pgcolumnar",
                 "CREATE TABLE src3 (id int, v int, g int) USING pgcolumnar",
                 "INSERT INTO src3 SELECT id, v, 0 FROM src",
+                "CREATE TABLE srct (id int, v int, s text) USING pgcolumnar",
+                "INSERT INTO srct VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c'), (4, 40, 'd')",
                 f"SELECT pgcolumnar.export_arrow('src', '{d}/it_src.arrow')",
                 f"SELECT pgcolumnar.export_parquet('src', '{d}/it_src.parquet')",
                 f"SELECT pgcolumnar.export_parquet('src', '{d}/it_two/a.parquet')",
@@ -151,8 +167,11 @@ def it(pgc_cluster, server_dir):
                 f"SELECT pgcolumnar.export_parquet('src0', '{d}/it_empty.parquet')",
                 f"SELECT pgcolumnar.export_arrow('src3', '{d}/it_src3.arrow')",
                 f"SELECT pgcolumnar.export_parquet('src3', '{d}/it_src3.parquet')",
+                f"SELECT pgcolumnar.export_arrow('srct', '{d}/it_srct.arrow')",
+                f"SELECT pgcolumnar.export_parquet('srct', '{d}/it_srct.parquet')",
                 f"COPY (SELECT * FROM src ORDER BY id) TO '{d}/it_src.csv' CSV",
                 f"COPY src0 TO '{d}/it_empty.csv' CSV",
+                f"COPY (SELECT * FROM srct ORDER BY id) TO '{d}/it_srct.csv' CSV",
                 FUNCTIONS,
                 "CREATE TABLE ip (p int PRIMARY KEY)",
                 "INSERT INTO ip VALUES (10), (20), (30)",
@@ -179,6 +198,16 @@ def it(pgc_cluster, server_dir):
                 for name, am in [(t, " USING pgcolumnar"), ("h" + t, "")]:
                     c.execute(f"CREATE TABLE {name} {cols}{am}")
                     c.execute(f"CREATE TRIGGER r_br BEFORE INSERT ON {name} FOR EACH ROW EXECUTE FUNCTION it_br()")
+            # a BEFORE trigger that rewrites a text column: the new value lives in the
+            # trigger's memory until the row is written
+            for t, am in [("tb", " USING pgcolumnar"), ("htb", "")]:
+                c.execute(f"CREATE TABLE {t} (id int, v int, s text){am}")
+                c.execute(f"CREATE TRIGGER r_bt BEFORE INSERT ON {t} FOR EACH ROW EXECUTE FUNCTION it_txt()")
+            # a partition whose own BEFORE trigger moves id 3 outside its bound
+            for p, am in [("pm", " USING pgcolumnar"), ("hpm", "")]:
+                c.execute(f"CREATE TABLE {p} (id int, v int) PARTITION BY RANGE (id)")
+                c.execute(f"CREATE TABLE {p}1 PARTITION OF {p} FOR VALUES FROM (0) TO (100){am}")
+                c.execute(f"CREATE TRIGGER r_mv BEFORE INSERT ON {p}1 FOR EACH ROW EXECUTE FUNCTION it_mv()")
             # a partition
             for p, am in [("pp", " USING pgcolumnar"), ("hpp", "")]:
                 c.execute(f"CREATE TABLE {p} (id int, v int) PARTITION BY RANGE (id)")
@@ -260,10 +289,25 @@ def it(pgc_cluster, server_dir):
                     n = e.sqlstate
                 r[("gb", i)] = f"{n}|{_scalar(c, GROWS.format('gb'))}"
 
+            c.execute("TRUNCATE htb")
+            c.execute(copy("htb", "it_srct"))
+            r["htb"] = _scalar(c, TROWS.format("htb"))
+            for i in IMPORTERS:
+                c.execute("TRUNCATE tb")
+                try:
+                    n = _scalar(c, imp(i, "tb", "it_srct"))
+                except psycopg.Error as e:
+                    n = e.sqlstate
+                r[("tb", i)] = f"{n}|{_scalar(c, TROWS.format('tb'))}"
+
             # a partition, named directly
             r["hpp"] = load("hpp1", copy("hpp1"))
             for i in IMPORTERS:
                 r[("pp", i)] = load("pp1", imp(i, "pp1"))
+            o = outcome([copy("hpm1")], "hpm1").split("|")
+            r["hpm"] = f"{o[0]}|{o[2]}|{o[3]}"
+            for i in IMPORTERS:
+                r[("pm", i)] = (outcome([imp(i, "pm1")], "pm1"), outcome(["INSERT INTO pm1 VALUES (3, 30)"], "pm1"))
 
             # WHEN, DISABLE TRIGGER, ENABLE ALWAYS and REPLICA, session_replication_role
             r["hwt"] = load("hwt", copy("hwt"))
@@ -416,6 +460,17 @@ def test_import_computes_the_generated_column_after_the_before_trigger(it, expec
                 "as COPY FROM does")
 
 
+def test_copy_stores_the_text_the_before_trigger_rewrote(it, expect):
+    expect.text(it["htb"], "1=A-aaa1,2=B-bbb2,3=C-ccc3,4=D-ddd4",
+                "premise: COPY FROM into a heap table stores the text its BEFORE trigger rewrote")
+
+
+@pytest.mark.parametrize("i", IMPORTERS)
+def test_import_stores_the_text_the_before_trigger_rewrote(it, expect, i):
+    expect.text(it[("tb", i)], f"4|{it['htb']}",
+                f"import_{i} into tb stores the text its BEFORE trigger rewrote, as COPY FROM does")
+
+
 # ---- a partition, named directly
 def test_copy_into_a_partition_fires_its_triggers(it, expect):
     expect.text(it["hpp"], "3|p_bs,r_br:1=10,r_br:2=20,r_br:3=30,r_br:4=40,r_ar:1=10,r_ar:3=3000,r_ar:4=40|"
@@ -428,6 +483,19 @@ def test_copy_into_a_partition_fires_its_triggers(it, expect):
 def test_import_into_a_partition_fires_its_triggers(it, expect, i):
     expect.text(it[("pp", i)], it["hpp"],
                 f"import_{i} into the partition pp1 fires the triggers COPY FROM into it fires")
+
+
+def test_copy_refuses_the_row_the_before_trigger_moved_out_of_the_partition(it, expect):
+    expect.text(it["hpm"], "23514|Failing row contains (300, 30).|rows=0",
+                "premise: COPY FROM into a heap partition refuses the row its BEFORE trigger moved outside the bound "
+                "of the partition")
+
+
+@pytest.mark.parametrize("i", IMPORTERS)
+def test_import_refuses_the_row_the_before_trigger_moved_out_of_the_partition(it, expect, i):
+    got, want = it[("pm", i)]
+    expect.text(got, want, f"import_{i} into the partition pm1 refuses the row its BEFORE trigger moved outside the "
+                           "bound, as an INSERT does")
 
 
 # ---- WHEN, DISABLE TRIGGER, ENABLE ALWAYS and REPLICA, session_replication_role

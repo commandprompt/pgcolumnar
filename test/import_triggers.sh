@@ -22,7 +22,10 @@
 #
 # The file holds four rows, (1,10) (2,20) (3,30) (4,40). The BEFORE ROW trigger
 # skips id 2 and multiplies v by 100 for id 3, so a correct load stores three rows,
-# 1=10 3=3000 4=40, and returns 3.
+# 1=10 3=3000 4=40, and returns 3. A second file adds a text column, for a BEFORE
+# trigger that rewrites it: the rewritten value must be what is stored. A partition's
+# own BEFORE trigger that moves a row outside the bound must be refused, as INSERT
+# refuses it, since the partition constraint is checked on the row it returned.
 #
 # Usage:  test/import_triggers.sh [PG_CONFIG]
 # Written fresh for pgColumnar.
@@ -46,6 +49,8 @@ INSERT INTO src VALUES (1, 10), (2, 20), (3, 30), (4, 40);
 CREATE TABLE src0 (id int, v int) USING pgcolumnar;
 CREATE TABLE src3 (id int, v int, g int) USING pgcolumnar;
 INSERT INTO src3 SELECT id, v, 0 FROM src;
+CREATE TABLE srct (id int, v int, s text) USING pgcolumnar;
+INSERT INTO srct VALUES (1, 10, 'a'), (2, 20, 'b'), (3, 30, 'c'), (4, 40, 'd');
 SELECT pgcolumnar.export_arrow('src', '$DIR/src.arrow');
 SELECT pgcolumnar.export_parquet('src', '$DIR/src.parquet');
 SELECT pgcolumnar.export_parquet('src', '$DIR/two/a.parquet');
@@ -53,9 +58,12 @@ SELECT pgcolumnar.export_parquet('src', '$DIR/two/b.parquet');
 SELECT pgcolumnar.export_arrow('src0', '$DIR/empty.arrow');
 SELECT pgcolumnar.export_arrow('src3', '$DIR/src3.arrow');
 SELECT pgcolumnar.export_parquet('src3', '$DIR/src3.parquet');
+SELECT pgcolumnar.export_arrow('srct', '$DIR/srct.arrow');
+SELECT pgcolumnar.export_parquet('srct', '$DIR/srct.parquet');
 SELECT pgcolumnar.export_parquet('src0', '$DIR/empty.parquet');
 COPY (SELECT * FROM src ORDER BY id) TO '$DIR/src.csv' CSV;
 COPY src0 TO '$DIR/empty.csv' CSV;
+COPY (SELECT * FROM srct ORDER BY id) TO '$DIR/srct.csv' CSV;
 CREATE TABLE ev (seq serial, e text);
 CREATE FUNCTION it_log() RETURNS trigger LANGUAGE plpgsql AS \$\$
 BEGIN
@@ -71,6 +79,16 @@ BEGIN
 	INSERT INTO ev (e) VALUES (TG_NAME || ':' || NEW.id || '=' || NEW.v);
 	IF NEW.id = 2 THEN RETURN NULL; END IF;
 	IF NEW.id = 3 THEN NEW.v := NEW.v * 100; END IF;
+	RETURN NEW;
+END \$\$;
+CREATE FUNCTION it_txt() RETURNS trigger LANGUAGE plpgsql AS \$\$
+BEGIN
+	NEW.s := upper(NEW.s) || '-' || repeat(NEW.s, 3) || NEW.id;
+	RETURN NEW;
+END \$\$;
+CREATE FUNCTION it_mv() RETURNS trigger LANGUAGE plpgsql AS \$\$
+BEGIN
+	IF NEW.id = 3 THEN NEW.id := NEW.id * 100; END IF;
 	RETURN NEW;
 END \$\$;
 CREATE FUNCTION it_nt() RETURNS trigger LANGUAGE plpgsql AS \$\$
@@ -117,6 +135,23 @@ for t in ckb cks gb hckb hcks hgb; do
 	[ "${t#h}" != "$t" ] && am=""
 	psql_run "CREATE TABLE $t $cols $am;
 CREATE TRIGGER r_br BEFORE INSERT ON $t FOR EACH ROW EXECUTE FUNCTION it_br();" >/dev/null
+done
+# a BEFORE trigger that rewrites a text column: the new value lives in the trigger's
+# memory until the row is written, so freeing that memory early stores garbage
+for t in tb htb; do
+	am="USING pgcolumnar"
+	[ $t = htb ] && am=""
+	psql_run "CREATE TABLE $t (id int, v int, s text) $am;
+CREATE TRIGGER r_bt BEFORE INSERT ON $t FOR EACH ROW EXECUTE FUNCTION it_txt();" >/dev/null
+done
+# a partition whose own BEFORE trigger moves id 3 to 300, outside its bound: the
+# partition constraint is checked on the row the trigger returned
+for p in pm hpm; do
+	am="USING pgcolumnar"
+	[ $p = hpm ] && am=""
+	psql_run "CREATE TABLE $p (id int, v int) PARTITION BY RANGE (id);
+CREATE TABLE ${p}1 PARTITION OF $p FOR VALUES FROM (0) TO (100) $am;
+CREATE TRIGGER r_mv BEFORE INSERT ON ${p}1 FOR EACH ROW EXECUTE FUNCTION it_mv();" >/dev/null
 done
 # a partition: row triggers on the parent, inherited by the partition; a statement
 # trigger on the parent and one on the partition
@@ -257,6 +292,15 @@ for i in arrow parquet; do
 		"$(q "$(imp $i gb src3)")|$(q "SELECT string_agg(id || '=' || v || '=' || g, ',' ORDER BY id) FROM gb;")" "3|$HGB"
 done
 
+HTB="$(psql_run "TRUNCATE htb;" >/dev/null; sql "$(copy htb srct)" >/dev/null; q "SELECT string_agg(id || '=' || s, ',' ORDER BY id) FROM htb;")"
+check "premise: COPY FROM into a heap table stores the text its BEFORE trigger rewrote" \
+	"$HTB" "1=A-aaa1,2=B-bbb2,3=C-ccc3,4=D-ddd4"
+for i in arrow parquet; do
+	psql_run "TRUNCATE tb;" >/dev/null
+	check "import_$i into tb stores the text its BEFORE trigger rewrote, as COPY FROM does" \
+		"$(q "$(imp $i tb srct)")|$(q "SELECT string_agg(id || '=' || s, ',' ORDER BY id) FROM tb;")" "4|$HTB"
+done
+
 # --- a partition, named directly ---------------------------------------------------
 HPP="$(load hpp1 "$(copy hpp1)")"
 check "premise: COPY FROM into a heap partition fires its own statement trigger and the row triggers it inherited, and not its parent's statement trigger" \
@@ -264,6 +308,13 @@ check "premise: COPY FROM into a heap partition fires its own statement trigger 
 for i in arrow parquet; do
 	check "import_$i into the partition pp1 fires the triggers COPY FROM into it fires" \
 		"$(load pp1 "$(imp $i pp1)")" "$HPP"
+done
+
+check "premise: COPY FROM into a heap partition refuses the row its BEFORE trigger moved outside the bound of the partition" \
+	"$(outcome "$(copy hpm1)" hpm1 | cut -d'|' -f1,3,4)" "23514|Failing row contains (300, 30).|rows=0"
+for i in arrow parquet; do
+	check "import_$i into the partition pm1 refuses the row its BEFORE trigger moved outside the bound, as an INSERT does" \
+		"$(outcome "$(imp $i pm1)" pm1)" "$(outcome "INSERT INTO pm1 VALUES (3, 30);" pm1)"
 done
 
 # --- WHEN, DISABLE TRIGGER, ENABLE ALWAYS and REPLICA, session_replication_role ---
