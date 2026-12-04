@@ -50,10 +50,13 @@ parallel feature. Reads are #393, writes are #394. It was previously recorded on
 `PHASE_G_EXTERNAL_PARQUET_PLAN.md` under a heading reading "open decisions", which is
 why nobody found it.
 
-Ordered by value-to-effort. **Gap 27 (Arrow/Parquet interop) is fully complete**:
-export and import, flat and nested, for both Arrow and Parquet, all self-contained
-(no libarrow/libparquet dependency) and matrix-gated. See
-[gaps/27-arrow-parquet-interop.md](gaps/27-arrow-parquet-interop.md).
+Ordered by value-to-effort. **Gap 27 (Arrow/Parquet interop) is complete** for the
+types pgColumnar maps: export and import, flat and nested, for both Arrow and Parquet,
+all self-contained (no libarrow/libparquet dependency) and matrix-gated. See
+[gaps/27-arrow-parquet-interop.md](gaps/27-arrow-parquet-interop.md). `import_arrow`
+reads the large, view and run-end encoded layouts (#2119), and still refuses a
+fixed-size list, a list view, a large list view, a union and an interval, as
+docs/limitations.md lists.
 
 The concrete remaining list was complete as of 2026-07-23, and a July 2026
 external audit plus the follow-on work has since added and closed another round.
