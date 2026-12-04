@@ -3624,6 +3624,91 @@ PgColumnarFullXid(TransactionId xid)
 									(int64) (int32) (xid - nextXid));
 }
 
+/*
+ * PgColumnarRowGroupXmins
+ *		Every row group of storageId that `snapshot` sees, sorted by first row,
+ *		each with the xmin its rows report as a system column (#2101). That is
+ *		the group's source_xmin when one is set: the newest xmin among the rows
+ *		a rewrite copied (#2166), or the writer of a kept flush's rows (#1360).
+ *		Else it is the group row's own raw xmin: the
+ *		transaction, or subtransaction, whose statement flushed the group. Raw,
+ *		as heap reports a frozen tuple's xmin.
+ *
+ *		The snapshot is the scan's, never the catalog snapshot: a REPEATABLE READ
+ *		scan that began before a rewrite reads its rows from the old groups, and
+ *		must find the old groups' xmins (#2319's lesson). A snapshot that is not
+ *		MVCC could see a retired group and its successor both; the active
+ *		snapshot answers then, or the catalog snapshot when none is active. The
+ *		snapshot must be registered or active (heapam asserts it): the scan's
+ *		is. With ownOnly, only the groups this transaction's own row_group rows
+ *		describe, read under SnapshotSelf. Returns the count; *out is allocated
+ *		in cxt.
+ */
+static int
+group_xmin_cmp(const void *a, const void *b)
+{
+	uint64		x = ((const PgColumnarGroupXmin *) a)->firstRow;
+	uint64		y = ((const PgColumnarGroupXmin *) b)->firstRow;
+
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+int
+PgColumnarRowGroupXmins(uint64 storageId, Snapshot snapshot, bool ownOnly,
+						MemoryContext cxt, PgColumnarGroupXmin **out)
+{
+	Relation	rel = open_columnar_table("row_group", AccessShareLock);
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Oid			rgIdx = pgcolumnar_index_oid("row_group_pkey");
+	int			n = 0;
+	int			cap = 16;
+	PgColumnarGroupXmin *g = MemoryContextAlloc(cxt, sizeof(PgColumnarGroupXmin) * cap);
+
+	/*
+	 * ownOnly: this transaction's own groups, under SnapshotSelf, so a group
+	 * flushed under the current command counts (OffgridwithJD's B2). Only rows
+	 * this transaction wrote can be in them, so their xmin is exactly heap's.
+	 */
+	if (ownOnly)
+		snapshot = SnapshotSelf;
+	/* NULL: systable_beginscan registers the catalog snapshot for the scan */
+	else if (snapshot == NULL || !IsMVCCSnapshot(snapshot))
+		snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : NULL;
+	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		d;
+
+		if (ownOnly &&
+			!TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetRawXmin(tuple->t_data)))
+			continue;
+		if (n == cap)
+		{
+			cap *= 2;
+			g = repalloc(g, sizeof(PgColumnarGroupXmin) * cap);
+		}
+		g[n].firstRow = (uint64) DatumGetInt64(
+			heap_getattr(tuple, Anum_row_group_first_row_number, tupdesc, &isnull));
+		g[n].rowCount = (uint64) DatumGetInt64(
+			heap_getattr(tuple, Anum_row_group_row_count, tupdesc, &isnull));
+		d = heap_getattr(tuple, Anum_row_group_source_xmin, tupdesc, &isnull);
+		g[n].xmin = isnull ? HeapTupleHeaderGetRawXmin(tuple->t_data)
+			: XidFromFullTransactionId(DatumGetFullTransactionId(d));
+		n++;
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	qsort(g, n, sizeof(PgColumnarGroupXmin), group_xmin_cmp);
+	*out = g;
+	return n;
+}
+
 /* a row_group tuple's own source: its source_xmin, else its xmin (#2166) */
 static FullTransactionId
 row_group_tuple_source(HeapTuple tuple, TupleDesc tupdesc)
@@ -3642,8 +3727,9 @@ row_group_tuple_source(HeapTuple tuple, TupleDesc tupdesc)
 
 /*
  * PgColumnarGroupsSourceXmin
- *		The newest source among `groups` (#2166): for each, its source_xmin when a
- *		rewrite wrote it, else the xmin of its row_group row, a frozen one counting
+ *		The newest source among `groups` (#2166): for each, its source_xmin when
+ *		one is set (by a rewrite, or by a kept flush, #1360), else the xmin of
+ *		its row_group row, a frozen one counting
  *		as older than any snapshot. Read under SnapshotSelf, so this transaction's
  *		own groups count with this transaction's xids, the newest there can be.
  */
@@ -3680,8 +3766,26 @@ PgColumnarGroupsSourceXmin(uint64 storageId, const uint64 *groups, int nGroups)
 	return newest;
 }
 
+/*
+ * PgColumnarInsertRowGroupRow
+ *		Insert the row_group row of a group just written. writerXid is the
+ *		(sub)transaction whose appends filled the buffer, or invalid when not
+ *		known. A buffer never holds rows of two subtransactions.
+ *
+ *		source_xmin is set when the rows' writer is not the transaction that
+ *		inserts this row, so that the rows' xmin (#2101) is still their writer:
+ *		- an online rewrite (#2166) records the newest xmin among the rows it
+ *		  copied;
+ *		- a kept flush (#1360) runs under a child subtransaction, such as an
+ *		  EXCEPTION block in a trigger that reads the table, so this row's own
+ *		  xmin is the block's. It records the writer's id (OffgridwithJD's B4
+ *		  on #2354). That cannot change pgcolumnar_moved_row_visible's answer:
+ *		  the writer and the block commit together, so no snapshot sees one
+ *		  committed and not the other, and a source that does not precede the
+ *		  snapshot's xmin answers no, as the group's own xmin would.
+ */
 void
-PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg)
+PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg, TransactionId writerXid)
 {
 	Relation	rel = open_columnar_table("row_group", RowExclusiveLock);
 	TupleDesc	tupdesc = RelationGetDescr(rel);
@@ -3702,6 +3806,10 @@ PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg)
 		FullTransactionIdEquals(rewriteStamp.xact, GetTopFullTransactionIdIfAny()))
 		values[Anum_row_group_source_xmin - 1] =
 			FullTransactionIdGetDatum(rewriteStamp.sourceXmin);
+	else if (TransactionIdIsNormal(writerXid) &&
+			 !TransactionIdEquals(writerXid, GetCurrentTransactionIdIfAny()))
+		values[Anum_row_group_source_xmin - 1] =
+			FullTransactionIdGetDatum(PgColumnarFullXid(writerXid));
 	else
 		nulls[Anum_row_group_source_xmin - 1] = true;
 
@@ -5265,15 +5373,15 @@ PgColumnarDeleteOptions(Oid relid)
 
 /*
  * PgColumnarForgetRollup
- *		Delete a dropped rollup view's rows from pgcolumnar.rollup and
- *		pgcolumnar.rollup_group (#1376). Both are keyed by the view's OID in their
- *		first column. Before this, DROP VIEW left both behind, keyed to a dead OID
+ *		Delete a dropped rollup view's rows from pgcolumnar.rollup,
+ *		pgcolumnar.rollup_group (#1376) and pgcolumnar.rollup_leaf (#2112). All
+ *		are keyed by the view's OID in their first column. Before this, DROP VIEW left both behind, keyed to a dead OID
  *		that nothing could reach.
  */
 void
 PgColumnarForgetRollup(Oid viewOid)
 {
-	static const char *const catalogs[] = {"rollup", "rollup_group"};
+	static const char *const catalogs[] = {"rollup", "rollup_group", "rollup_leaf"};
 	int			i;
 
 	for (i = 0; i < lengthof(catalogs); i++)

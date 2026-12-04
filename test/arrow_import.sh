@@ -24,6 +24,10 @@ set -uo pipefail
 
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
+# The remote-URL arms want the object-store module's own refusals (#2121), so an
+# ambient AWS_* must not reach the postmaster.
+unset AWS_ENDPOINT_URL AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN \
+	AWS_REGION AWS_DEFAULT_REGION
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
 # Run one statement under a HARD wall-clock cap. A cancel-resistant open (a FIFO)
@@ -478,12 +482,14 @@ PY
 			-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "$1" 2>&1)"
 		case "$out" in *ERROR:*) sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p' <<<"$out" | head -1;; *) echo ok;; esac
 	}
-	check "reject dictionary-encoded file" \
-		"$(ai_refusal "SELECT pgcolumnar.import_arrow('ri_d', '$DICTF')")" \
-		"0A000 columnar.import_arrow does not support dictionary-encoded Arrow files"
+	# The reader refused a DictionaryBatch with 0A000 until #2117. It decodes the
+	# dictionary now, so the file imports its values.
+	check "a dictionary-encoded file imports its values, where it was refused with 0A000 (#2117)" \
+		"$(ai_refusal "SELECT pgcolumnar.import_arrow('ri_d', '$DICTF')")|$(q "SELECT string_agg(c, ',' ORDER BY c) FROM ri_d")" \
+		"ok|a,a,b,b"
 
-	# A compressed record-batch body (#1341): the reader takes uncompressed bodies
-	# only, and must say so rather than decode compressed bytes as values.
+	# A compressed record-batch body (#1341). The reader refused it with 0A000
+	# until #2117, and decompresses it now.
 	ZIPF="$PGC_WORKDIR/compressed.arrows"
 	ZIPCODEC="$(python3 - "$ZIPF" <<'PY'
 import sys, pyarrow as pa, pyarrow.ipc as ipc
@@ -499,9 +505,9 @@ PY
 	psql_run "CREATE TABLE ri_z (a bigint) USING pgcolumnar;"
 	check "premise: this pyarrow writes a compressed body (zstd or lz4)" \
 		"$(case "$ZIPCODEC" in zstd|lz4) echo codec;; *) echo "none ($ZIPCODEC)";; esac)" "codec"
-	check "reject a compressed record-batch body" \
-		"$(ai_refusal "SELECT pgcolumnar.import_arrow('ri_z', '$ZIPF')")|$(q 'SELECT count(*) FROM ri_z')" \
-		"0A000 columnar.import_arrow does not support compressed Arrow bodies|0"
+	check "a compressed record-batch body imports its values, where it was refused with 0A000 (#2117)" \
+		"$(ai_refusal "SELECT pgcolumnar.import_arrow('ri_z', '$ZIPF')")|$(q 'SELECT count(*) || '"'/'"' || sum(a) FROM ri_z')" \
+		"ok|1000/499500"
 
 	# ---- temporal carriers and units (#864, #865) -----------------------------
 	#
@@ -922,13 +928,15 @@ PY
 	# Tags outside the scalar families above. On unpatched main a large string
 	# ['a','b'] into text stored '' and 'a', and a large binary into bytea
 	# stored '\x' and '\x61': the reader took the 64-bit offsets as 32-bit
-	# ones. A duration into a 4-byte int stored 5 and 0, read at half width. A
-	# null-type column failed with XX001, and a binary into numeric(5,2), whose
-	# node is a decimal, did too. Each is now refused by type.
-	check "a large string file is refused for text, not read with short offsets (#2082)" \
-		"$(tu_import_state tu_lstr text)" "42804"
-	check "a large binary file is refused for bytea, not read with short offsets (#2082)" \
-		"$(tu_import_state tu_lbin bytea)" "42804"
+	# ones. #2082 refused both, and #2119 reads their 64-bit offsets, so each
+	# now stores its own values. A duration into a 4-byte int stored 5 and 0,
+	# read at half width. A null-type column failed with XX001, and a binary
+	# into numeric(5,2), whose node is a decimal, did too. Each is refused by
+	# type.
+	check "a large string file imports into text with its values, not read with short offsets (#2119)" \
+		"$(tu_values tu_lstr text)" "a,b"
+	check "a large binary file imports into bytea with its values, not read with short offsets (#2119)" \
+		"$(tu_values tu_lbin bytea)" '\x61,\x62'
 	check "a duration file is refused for a 4-byte int, not read at half width (#2082)" \
 		"$(tu_import_state tu_dur int)" "42804"
 	check "a null-type file is refused for text, not called malformed (#2082)" \
@@ -972,6 +980,10 @@ PY
 		mx_utf8:varchar mx_utf8:json mx_utf8:jsonb
 		mx_bin:text mx_bin:bytea mx_bin:numeric mx_bin:numeric(50,2)
 		mx_bin:varchar mx_bin:json mx_bin:jsonb
+		mx_lutf8:text mx_lutf8:bytea mx_lutf8:numeric mx_lutf8:numeric(50,2)
+		mx_lutf8:varchar mx_lutf8:json mx_lutf8:jsonb
+		mx_lbin:text mx_lbin:bytea mx_lbin:numeric mx_lbin:numeric(50,2)
+		mx_lbin:varchar mx_lbin:json mx_lbin:jsonb
 		mx_d32:date mx_t64:time mx_ts:timestamp mx_ts:timestamptz
 		mx_dur:bigint mx_dec:numeric(10,0) mx_fsb16:uuid "
 	mx_kept=" $(printf '%s ' $mx_kept)"
@@ -1003,9 +1015,9 @@ PY
 		"$(tu_value tu_struct_ns tu_st)" "(7,\"2000-01-01 00:00:00\")"
 else
 	for _ai_types in \
-			"reject dictionary-encoded file" \
+			"a dictionary-encoded file imports its values, where it was refused with 0A000 (#2117)" \
 			"premise: this pyarrow writes a compressed body (zstd or lz4)" \
-			"reject a compressed record-batch body" \
+			"a compressed record-batch body imports its values, where it was refused with 0A000 (#2117)" \
 			"premise: the exporter's own timestamp unit still imports correctly" \
 			"premise: and its own time unit does too" \
 			"premise: and a date32 carrier, which shares Arrow's tag 8 with date64" \
@@ -1070,8 +1082,8 @@ else
 			"control: an int64 file still imports into timestamp as microseconds (#2082)" \
 			"control: a string file still imports into bytea (#2082)" \
 			"control: a binary file still imports into text (#2082)" \
-			"a large string file is refused for text, not read with short offsets (#2082)" \
-			"a large binary file is refused for bytea, not read with short offsets (#2082)" \
+			"a large string file imports into text with its values, not read with short offsets (#2119)" \
+			"a large binary file imports into bytea with its values, not read with short offsets (#2119)" \
 			"a duration file is refused for a 4-byte int, not read at half width (#2082)" \
 			"a null-type file is refused for text, not called malformed (#2082)" \
 			"a binary file is refused for a numeric(5,2) column, not called malformed (#2082)" \
@@ -1177,50 +1189,49 @@ check "import_arrow on a FIFO is refused, not a hang (XX001)" \
 check "backend still up after the import_arrow FIFO refusal" "$(q 'SELECT 1')" "1"
 
 
-# --- #1886: a remote URL is refused up front, not opened as a local file -------
-# import_arrow reads local files only. Before #1886 an s3:// or http:// URL went
-# to open(2) and failed with ENOENT ("could not open file "s3://..."), which says
-# the object does not exist -- even right after export_arrow wrote it there. It
-# now refuses every scheme PgColumnarPathIsRemote recognises with 0A000, naming
-# itself and the URL, with a hint that it reads local files only. It refuses
-# after the INSERT check (test/import_export_privilege.sh pins that order) and
-# before it checks the target's kind, so a heap target gets the refusal, not
-# 42809. The control holds the other side: a LOCAL path that carries "s3://"
-# past its first byte is still read.
-echo "-- remote URL refusal"
-remote_refusal() {	# SQL -> "SQLSTATE message | hint" of its error, or "no error (...)"
-	local out msg hint
+# --- #2121: a remote URL goes to the object-store module ------------------------
+# import_arrow refused every URL with 0A000 "import_arrow does not read" (#1886,
+# #1918), because it opened its path with open(2), and an s3:// URL failed there
+# with ENOENT before that. It now reads an object-store URL through the module, as
+# the Parquet readers do. This cluster has no AWS_* in its environment (cleared
+# above pgc_setup) and the default allow-list, so each URL meets the module's own
+# refusal, which names what is missing: an s3:// URL AWS_ENDPOINT_URL, a gs:// URL
+# its key, an http(s):// endpoint the allow-list, az:// the scheme. That is the
+# evidence the URL reached the module. The reads that succeed are in
+# test/arrow_remote.sh, against a SigV4 fixture store. The target's kind is checked
+# before the object is fetched, so a heap target gets 42809. The control holds the
+# other side: a LOCAL path that carries "s3://" past its first byte is still read.
+echo "-- remote URLs go to the object-store module"
+remote_error() {	# SQL -> "SQLSTATE message" of its error, or "no error (...)"
+	local out
 	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
 		-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "$1" 2>&1)"
 	case "$out" in
-		*ERROR:*)
-			msg="$(sed -n '/^ERROR:/{s/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p;q;}' <<<"$out")"
-			hint="$(sed -n '/^HINT:/{s/^HINT: *//p;q;}' <<<"$out")"
-			printf '%s | %s\n' "$msg" "${hint:-no hint}";;
+		*ERROR:*) sed -n '/^ERROR:/{s/^ERROR: *\([0-9A-Z]\{5\}\): \(.*\)$/\1 \2/p;q;}' <<<"$out";;
 		*) printf 'no error (%s)\n' "$out";;
 	esac
 }
-want_refusal() {	# URL -> the refusal #1886 promises
-	printf '0A000 columnar: import_arrow does not read "%s" | import_arrow reads local files only. Use a local filesystem path.\n' "$1"
+joined_errors() {	# URL... -> remote_error of import_arrow per URL, joined by " ; "
+	local u acc=""
+	for u in "$@"; do acc="$acc${acc:+ ; }$(remote_error "SELECT pgcolumnar.import_arrow('ia_rem', '$u')")"; done
+	printf '%s\n' "$acc"
 }
+no_endpoint() { printf '28000 columnar: reading "%s" requires AWS_ENDPOINT_URL in the server environment\n' "$1"; }
 REMOTE_S3="s3://pgc-test/f1886/m.arrow"
 REMOTE_HTTP="http://127.0.0.1:9/f1886/m.arrow"
-REMOTE_OTHER="https://127.0.0.1:9/f1886/m.arrow gs://pgc-test/f1886/m.arrow az://pgc-test/f1886/m.arrow S3://pgc-test/f1886/m.arrow"
 psql_run "CREATE TABLE ia_rem (a int) USING pgcolumnar;"
 psql_run "CREATE TABLE ia_rem_heap (a int) USING heap;"
-other_refusals="" other_wants=""
-for u in $REMOTE_OTHER; do
-	other_refusals="$other_refusals${other_refusals:+ ; }$(remote_refusal "SELECT pgcolumnar.import_arrow('ia_rem', '$u')")"
-	other_wants="$other_wants${other_wants:+ ; }$(want_refusal "$u")"
-done
-check "import_arrow refuses an s3:// URL with 0A000, naming itself and the URL (#1886)" \
-	"$(remote_refusal "SELECT pgcolumnar.import_arrow('ia_rem', '$REMOTE_S3')")" "$(want_refusal "$REMOTE_S3")"
-check "import_arrow refuses an http:// URL with 0A000, naming itself and the URL (#1886)" \
-	"$(remote_refusal "SELECT pgcolumnar.import_arrow('ia_rem', '$REMOTE_HTTP')")" "$(want_refusal "$REMOTE_HTTP")"
-check "import_arrow refuses https://, gs://, az:// and S3:// URLs with 0A000 too (#1886)" \
-	"$other_refusals" "$other_wants"
-check "import_arrow refuses a remote URL before it looks at the target: a heap target gets 0A000 (#1886)" \
-	"$(remote_refusal "SELECT pgcolumnar.import_arrow('ia_rem_heap', '$REMOTE_S3')")" "$(want_refusal "$REMOTE_S3")"
+check "import_arrow takes an s3:// URL to the object-store module, which asks for AWS_ENDPOINT_URL (#2121)" \
+	"$(remote_error "SELECT pgcolumnar.import_arrow('ia_rem', '$REMOTE_S3')")" "$(no_endpoint "$REMOTE_S3")"
+check "import_arrow takes an http:// URL to the object-store module, whose allow-list refuses the endpoint (#2121)" \
+	"$(remote_error "SELECT pgcolumnar.import_arrow('ia_rem', '$REMOTE_HTTP')")" \
+	'42501 columnar: endpoint "127.0.0.1:9" is not in pgcolumnar.objstore_allowed_endpoints'
+check "import_arrow takes https://, gs:// and S3:// URLs to the module, which refuses az:// as unhandled (#2121)" \
+	"$(joined_errors "https://127.0.0.1:9/f1886/m.arrow" "gs://pgc-test/f1886/m.arrow" "az://pgc-test/f1886/m.arrow" "S3://pgc-test/f1886/m.arrow")" \
+	'42501 columnar: endpoint "127.0.0.1:9" is not in pgcolumnar.objstore_allowed_endpoints ; 28000 columnar: reading "gs://pgc-test/f1886/m.arrow" requires AWS_ACCESS_KEY_ID in the server environment ; 0A000 columnar: reading "az://pgc-test/f1886/m.arrow" is not supported ; 28000 columnar: reading "S3://pgc-test/f1886/m.arrow" requires AWS_ENDPOINT_URL in the server environment'
+check "import_arrow checks the target's kind before it reads a remote URL: a heap target gets 42809 (#2121)" \
+	"$(remote_error "SELECT pgcolumnar.import_arrow('ia_rem_heap', '$REMOTE_S3')")" \
+	'42809 relation "ia_rem_heap" is not a columnar table'
 
 # "$PGC_WORKDIR/s3:" is a directory, so "$PGC_WORKDIR/s3://ctl.arrows" is a local
 # file whose path holds "s3://" past its start.
@@ -1232,30 +1243,19 @@ psql_run "SELECT pgcolumnar.export_arrow('ia_ctl_src', '$PGC_WORKDIR/s3://ctl.ar
 check "control: import_arrow still reads a local path that holds s3:// past its start (#1886)" \
 	"$(q "SELECT pgcolumnar.import_arrow('ia_rem', '$PGC_WORKDIR/s3://ctl.arrows')")" 300
 
-# --- #1918: s3a:// and s3n:// are refused too ----------------------------------
-# s3a:// and s3n:// are the Hadoop names for S3, and the Iceberg reader accepts
-# them (#1825). PgColumnarPathIsRemote does not list them, so before #1918 they
-# went to open(2) and failed with 58P01. The refusal now covers them in any
-# case. The control: a LOCAL path with "s3a://" past its start is still read.
-echo "-- s3a:// and s3n:// refusal"
-joined_refusals() {	# URL... -> remote_refusal per URL, joined by " ; "
-	local u acc=""
-	for u in "$@"; do acc="$acc${acc:+ ; }$(remote_refusal "SELECT pgcolumnar.import_arrow('ia_rem', '$u')")"; done
-	printf '%s\n' "$acc"
-}
-joined_wants() {	# URL... -> want_refusal per URL, joined by " ; "
-	local u acc=""
-	for u in "$@"; do acc="$acc${acc:+ ; }$(want_refusal "$u")"; done
-	printf '%s\n' "$acc"
-}
-HADOOP="s3a://pgc-test/f1918/m.arrow s3n://pgc-test/f1918/m.arrow"
-HADOOP_CASE="S3A://pgc-test/f1918/m.arrow S3n://pgc-test/f1918/m.arrow"
-# shellcheck disable=SC2086
-check "import_arrow refuses s3a:// and s3n:// URLs with 0A000, naming itself and the URL (#1918)" \
-	"$(joined_refusals $HADOOP)" "$(joined_wants $HADOOP)"
-# shellcheck disable=SC2086
-check "import_arrow refuses S3A:// and S3n:// URLs too: the scheme match ignores case (#1918)" \
-	"$(joined_refusals $HADOOP_CASE)" "$(joined_wants $HADOOP_CASE)"
+# --- #2121: s3a:// and s3n:// are read as s3:// ------------------------------------
+# s3a:// and s3n:// are the Hadoop names for S3, and the Parquet and Iceberg readers
+# read them as s3:// (#1825, #1930). import_arrow refused them with 0A000 (#1918). It
+# now rewrites them too, in any case, so the module's refusal names the s3:// URL.
+# The control: a LOCAL path with "s3a://" past its start is still read.
+echo "-- s3a:// and s3n:// read as s3://"
+H="s3://pgc-test/f1918/m.arrow"
+check "import_arrow reads s3a:// and s3n:// URLs as s3:// (#2121)" \
+	"$(joined_errors "s3a://pgc-test/f1918/m.arrow" "s3n://pgc-test/f1918/m.arrow")" \
+	"$(no_endpoint "$H") ; $(no_endpoint "$H")"
+check "import_arrow reads S3A:// and S3n:// URLs as s3:// too: the scheme match ignores case (#2121)" \
+	"$(joined_errors "S3A://pgc-test/f1918/m.arrow" "S3n://pgc-test/f1918/m.arrow")" \
+	"$(no_endpoint "$H") ; $(no_endpoint "$H")"
 mkdir -p "$PGC_WORKDIR/s3a:"; chmod 777 "$PGC_WORKDIR/s3a:"
 if [ "$(id -u)" = "0" ]; then chown postgres "$PGC_WORKDIR/s3a:"; fi
 psql_run "SELECT pgcolumnar.export_arrow('ia_ctl_src', '$PGC_WORKDIR/s3a://ctl.arrows');" >/dev/null
@@ -1269,7 +1269,9 @@ check "control: import_arrow still reads a local path that holds s3a:// past its
 # numeric kinds, so the inner List tag under the bigint element was ignored and
 # the batch was read with the wrong buffer layout. A large list into bigint[]
 # was worse: it IMPORTED, as {} and {1,2} for [[1,2],[3]], because its 64-bit
-# offsets were read as 32-bit ones. Each is now refused with 42804, naming the
+# offsets were read as 32-bit ones; #1932 refused it, and #2119 reads it with
+# its own offsets, so it now stores {1,2} and {3}, and is refused for a scalar
+# column. Each wrong shape is refused with 42804, naming the
 # column, as import_parquet refuses the same shape (#1917). The controls are a
 # list<int64> file and a map file that must still import, and a list<int64>
 # file whose last offset runs past its value buffer, which is genuinely damaged
@@ -1316,9 +1318,9 @@ PY
 	check "import_arrow refuses a list of structs and a list of maps for a bigint[] column with 42804 (#1932)" \
 		"$(nl_import nl_lstruct 'bigint[]') / $(nl_import nl_lmap 'bigint[]')" \
 		'42804 Arrow column "l" holds a struct, which pgcolumnar.import_arrow cannot read into type bigint|0 / 42804 Arrow column "l" holds a map, which pgcolumnar.import_arrow cannot read into type bigint|0'
-	check "import_arrow refuses a large list for a bigint[] or a bigint column with 42804, not read as wrong arrays (#1932)" \
-		"$(nl_import nl_large 'bigint[]') / $(nl_import nl_large bigint nl_t_nl_large_scalar)" \
-		'42804 Arrow column "l" holds a large list, which pgcolumnar.import_arrow cannot read into type bigint[]|0 / 42804 Arrow column "l" holds a large list, which pgcolumnar.import_arrow cannot read into type bigint|0'
+	check "import_arrow reads a large list into a bigint[] column with its values, and refuses it for a bigint column with 42804 (#2119)" \
+		"$(nl_import nl_large 'bigint[]')|$(q "SELECT string_agg(l::text, ';' ORDER BY n) FROM nl_t_nl_large;") / $(nl_import nl_large bigint nl_t_nl_large_scalar)" \
+		'2|2|{1,2};{3} / 42804 Arrow column "l" holds a large list, which pgcolumnar.import_arrow cannot read into type bigint|0'
 	check "import_arrow refuses a plain int64 column for a bigint[] column with 42804 (#1932)" \
 		"$(nl_import nl_int 'bigint[]')" \
 		'42804 Arrow column "l" holds an integer, which pgcolumnar.import_arrow cannot read into type bigint[]|0'
@@ -1334,7 +1336,7 @@ else
 	for _ai_nest in \
 			"import_arrow refuses a list of lists for a bigint[] column with 42804, naming the column (#1932)" \
 			"import_arrow refuses a list of structs and a list of maps for a bigint[] column with 42804 (#1932)" \
-			"import_arrow refuses a large list for a bigint[] or a bigint column with 42804, not read as wrong arrays (#1932)" \
+			"import_arrow reads a large list into a bigint[] column with its values, and refuses it for a bigint column with 42804 (#2119)" \
 			"import_arrow refuses a plain int64 column for a bigint[] column with 42804 (#1932)" \
 			"control: a list<int64> file still imports into a bigint[] column, with its count and sum (#1932)" \
 			"control: a map file still imports into an array of a composite (#1932)" \
@@ -1400,9 +1402,9 @@ check "import_arrow into a table with a projection, with or without set_options,
 # ['hi','there'] imported into text as '' and 'hi'. The reader takes every Binary
 # and Utf8 offset buffer as 32-bit, so the 64-bit offsets [0, 1] read as 0 and 0.
 # The string and binary views have no offset buffer at all and were called
-# malformed (XX001). Until import_arrow reads these layouts it refuses each one
-# with 42804, naming the column and the Arrow type, at any depth. The control is
-# a binary and a string file, which must still import with their values.
+# malformed (XX001). #2097 refused each one with 42804, and #2119 reads each in
+# its own layout, so each now stores its values, at any depth. The control is a
+# binary and a string file, which must still import with their values.
 if [ "$have_pyarrow" = 1 ]; then
 	echo "-- #2097: large and view layouts of binary and string"
 	python3 - "$PGC_WORKDIR" <<'PY'
@@ -1428,23 +1430,26 @@ PY
 		printf '%s|%s\n' "$(ai_outcome "SELECT pgcolumnar.import_arrow('$t', '$PGC_WORKDIR/$1.arrows')")" \
 			"$(q "SELECT count(*) FROM $t;")"
 	}
-	check "import_arrow refuses a large binary for a bytea column with 42804, not stored as an empty bytea (#2097)" \
-		"$(lv_import lv_lb1 bytea) / $(lv_import lv_lb3 bytea)" \
-		'42804 Arrow column "v" holds a large binary, which pgcolumnar.import_arrow cannot read into type bytea|0 / 42804 Arrow column "v" holds a large binary, which pgcolumnar.import_arrow cannot read into type bytea|0'
-	check "import_arrow refuses a large string for a text or a text[] column with 42804, not stored as wrong strings (#2097)" \
-		"$(lv_import lv_ls text) / $(lv_import lv_lls 'text[]')" \
-		'42804 Arrow column "v" holds a large string, which pgcolumnar.import_arrow cannot read into type text|0 / 42804 Arrow column "v" holds a large string, which pgcolumnar.import_arrow cannot read into type text|0'
-	check "import_arrow refuses a string view and a binary view with 42804, not as a malformed file (#2097)" \
-		"$(lv_import lv_sv text) / $(lv_import lv_bv bytea)" \
-		'42804 Arrow column "v" holds a string view, which pgcolumnar.import_arrow cannot read into type text|0 / 42804 Arrow column "v" holds a binary view, which pgcolumnar.import_arrow cannot read into type bytea|0'
+	lv_values() {	# lv_values FIXTURE -> the stored values in n order, NULL as NULL, comma-joined
+		q "SELECT string_agg(coalesce(v::text, 'NULL'), ',' ORDER BY n) FROM lv_t_$1;"
+	}
+	check "import_arrow reads a large binary into a bytea column with its values, not an empty bytea (#2119)" \
+		"$(lv_import lv_lb1 bytea)|$(lv_values lv_lb1) / $(lv_import lv_lb3 bytea)|$(lv_values lv_lb3)" \
+		'1|1|\x78 / 3|3|\x68656c6c6f,\x776f726c6421,NULL'
+	check "import_arrow reads a large string into a text or a text[] column with its values (#2119)" \
+		"$(lv_import lv_ls text)|$(lv_values lv_ls) / $(lv_import lv_lls 'text[]')|$(lv_values lv_lls)" \
+		'2|2|hi,there / 2|2|{hi},{there}'
+	check "import_arrow reads a string view and a binary view into text and bytea with their values, not as a malformed file (#2119)" \
+		"$(lv_import lv_sv text)|$(lv_values lv_sv) / $(lv_import lv_bv bytea)|$(lv_values lv_bv)" \
+		'2|2|hi,there / 1|1|\x6869'
 	check "control: a binary and a string file still import into bytea and text, with their values (#2097)" \
 		"$(lv_import lv_bin bytea)|$(q "SELECT v FROM lv_t_lv_bin;") / $(lv_import lv_str text)|$(q "SELECT string_agg(v, ',' ORDER BY n) FROM lv_t_lv_str;")" \
 		'1|1|\x78 / 2|2|hi,there'
 else
 	for _ai_lv in \
-			"import_arrow refuses a large binary for a bytea column with 42804, not stored as an empty bytea (#2097)" \
-			"import_arrow refuses a large string for a text or a text[] column with 42804, not stored as wrong strings (#2097)" \
-			"import_arrow refuses a string view and a binary view with 42804, not as a malformed file (#2097)" \
+			"import_arrow reads a large binary into a bytea column with its values, not an empty bytea (#2119)" \
+			"import_arrow reads a large string into a text or a text[] column with its values (#2119)" \
+			"import_arrow reads a string view and a binary view into text and bytea with their values, not as a malformed file (#2119)" \
 			"control: a binary and a string file still import into bytea and text, with their values (#2097)"; do
 		check_skip "$_ai_lv" \
 			"SKIP  $_ai_lv (pyarrow not available)" \

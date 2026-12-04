@@ -54,7 +54,10 @@ if [ "$SUB_PORT" = 0 ]; then
 	pgc_summary; exit 0
 fi
 
-pgc_pg "initdb -D '$SUB_DIR' -A trust" >/dev/null 2>&1
+# -U postgres, as lib.sh's own initdb (#1341): every SUB call connects as postgres,
+# and without it the bootstrap role is the OS user, so a run under any other user
+# failed every subscriber reading with "role postgres does not exist".
+pgc_pg "initdb -U postgres -D '$SUB_DIR' -A trust" >/dev/null 2>&1
 { echo "port=$SUB_PORT"; echo "listen_addresses='127.0.0.1'"; echo "wal_level=logical";
   echo "max_locks_per_transaction=256";
   echo "shared_preload_libraries='pgcolumnar'"; } >> "$SUB_DIR/postgresql.conf" 2>/dev/null ||
@@ -112,6 +115,28 @@ check "insert-only: the UPDATE is skipped by design, not applied" \
 	"$(after_sentinel "$(SUB "SELECT v FROM src WHERE id = 1")")" "v1"
 check "insert-only: no apply errors" \
 	"$(after_sentinel "$(SUB "SELECT coalesce(sum(apply_error_count),0)::text FROM pg_stat_subscription_stats" | tail -1)")" "0"
+
+# ---- 1b. the apply worker's xmin (#2101) -------------------------------------
+# One publication carries two tables. On the subscriber, xh is heap and xc is
+# columnar. Each remote transaction writes both, and the apply worker replays it
+# as one local transaction, so each columnar row must carry the xmin of the heap
+# row applied with it. Both tables start empty: the initial sync copies each
+# table in its own transaction, and that would compare nothing.
+psql_run "CREATE TABLE xh (id int PRIMARY KEY, v text);
+	CREATE TABLE xc (id int PRIMARY KEY, v text);
+	CREATE PUBLICATION p_x FOR TABLE xh, xc WITH (publish = 'insert');" >/dev/null 2>&1
+SUB "CREATE TABLE xh (id int PRIMARY KEY, v text);
+	CREATE TABLE xc (id int PRIMARY KEY, v text) USING pgcolumnar;" >/dev/null 2>&1
+SUB "CREATE SUBSCRIPTION s_x CONNECTION 'host=127.0.0.1 port=$PGC_PORT user=postgres dbname=$PGC_DB' PUBLICATION p_x;" >/dev/null 2>&1
+for _ in $(seq 1 30); do [ "$(SUB "SELECT count(*) FROM pg_subscription_rel WHERE srsubstate <> 'r'")" = "0" ] && break; sleep 1; done
+psql_run "BEGIN; INSERT INTO xh VALUES (1, 'a'), (2, 'b'); INSERT INTO xc VALUES (1, 'a'), (2, 'b'); COMMIT;" >/dev/null 2>&1
+psql_run "BEGIN; INSERT INTO xh VALUES (3, 'c'); INSERT INTO xc VALUES (3, 'c'); COMMIT;" >/dev/null 2>&1
+for _ in $(seq 1 30); do [ "$(SUB 'SELECT count(*) FROM xc')" = "3" ] && [ "$(SUB 'SELECT count(*) FROM xh')" = "3" ] && break; sleep 1; done
+check "premise: on the subscriber, heap rows from two remote transactions carry two xmins, one per transaction" \
+	"$(SUB "SELECT count(*) || '|' || count(DISTINCT xmin::text) || '|' || (count(DISTINCT xmin::text) FILTER (WHERE id <= 2) = 1) FROM xh")" "3|2|true"
+check "on the subscriber, a columnar row applied by logical replication carries the xmin of the heap row applied with it" \
+	"$(SUB "SELECT string_agg(c.id || ':' || (c.xmin::text = h.xmin::text), ',' ORDER BY c.id) FROM xc c JOIN xh h USING (id)")" "1:true,2:true,3:true"
+SUB "DROP SUBSCRIPTION s_x;" >/dev/null 2>&1
 
 # ---- 2. the wedge: a publication carrying UPDATE ----------------------------
 # Asserted from the subscriber's log, because the failure happens in the apply worker and

@@ -340,6 +340,10 @@ _MX_KEPT = {
     ("mx_utf8", "varchar"), ("mx_utf8", "json"), ("mx_utf8", "jsonb"),
     ("mx_bin", "text"), ("mx_bin", "bytea"), ("mx_bin", "numeric"), ("mx_bin", "numeric(50,2)"),
     ("mx_bin", "varchar"), ("mx_bin", "json"), ("mx_bin", "jsonb"),
+    ("mx_lutf8", "text"), ("mx_lutf8", "bytea"), ("mx_lutf8", "numeric"), ("mx_lutf8", "numeric(50,2)"),
+    ("mx_lutf8", "varchar"), ("mx_lutf8", "json"), ("mx_lutf8", "jsonb"),
+    ("mx_lbin", "text"), ("mx_lbin", "bytea"), ("mx_lbin", "numeric"), ("mx_lbin", "numeric(50,2)"),
+    ("mx_lbin", "varchar"), ("mx_lbin", "json"), ("mx_lbin", "jsonb"),
     ("mx_d32", "date"), ("mx_t64", "time"), ("mx_ts", "timestamp"), ("mx_ts", "timestamptz"),
     ("mx_dur", "bigint"), ("mx_dec", "numeric(10,0)"), ("mx_fsb16", "uuid"),
 }
@@ -404,18 +408,29 @@ def _temporal_fixtures(pa, out):
     _write_stream(pa, out / "tu_struct_ns.arrows", pa.table({"v": st}))
 
 
-def test_the_refusals_and_every_temporal_carrier(pgc_conn, server_dir, expect):
-    pa = expect.require_module("pyarrow", name="reject dictionary-encoded file")
+def test_a_dictionary_encoded_file_imports(pgc_conn, server_dir, expect):
+    """The reader refused a DictionaryBatch with 0A000 until #2117; it decodes it now.
+    A test of its own, so a red here does not hide the compressed arm's."""
+    pa = expect.require_module(
+        "pyarrow", name="a dictionary-encoded file imports its values, where it was refused with 0A000 (#2117)")
     if pa is None:
         return
     conn = pgc_conn
-
     _write_stream(pa, server_dir / "dict.arrows", pa.table({"c": pa.array(["a", "b", "a", "b"]).dictionary_encode()}))
     _run(conn, "CREATE TABLE ri_d (c text) USING pgcolumnar")
-    expect.text(_refusal(conn, f"SELECT pgcolumnar.import_arrow('ri_d', '{server_dir / 'dict.arrows'}')"),
-                "0A000 columnar.import_arrow does not support dictionary-encoded Arrow files",
-                "reject dictionary-encoded file")
+    expect.text(_refusal(conn, f"SELECT pgcolumnar.import_arrow('ri_d', '{server_dir / 'dict.arrows'}')")
+                + f"|{_one(conn, 'SELECT string_agg(c, chr(44) ORDER BY c) FROM ri_d')}",
+                "ok|a,a,b,b",
+                "a dictionary-encoded file imports its values, where it was refused with 0A000 (#2117)")
 
+
+def test_a_compressed_body_imports(pgc_conn, server_dir, expect):
+    """Refused with 0A000 until #2117; decompressed now."""
+    pa = expect.require_module(
+        "pyarrow", name="a compressed record-batch body imports its values, where it was refused with 0A000 (#2117)")
+    if pa is None:
+        return
+    conn = pgc_conn
     codec = next((c for c in ("zstd", "lz4") if pa.Codec.is_available(c)), None)
     zipf = server_dir / "compressed.arrows"
     if codec:
@@ -425,9 +440,16 @@ def test_the_refusals_and_every_temporal_carrier(pgc_conn, server_dir, expect):
     expect.text("codec" if codec in ("zstd", "lz4") else f"none ({codec})", "codec",
                 "premise: this pyarrow writes a compressed body (zstd or lz4)")
     expect.text(_refusal(conn, f"SELECT pgcolumnar.import_arrow('ri_z', '{zipf}')")
-                + f"|{_one(conn, 'SELECT count(*) FROM ri_z')}",
-                "0A000 columnar.import_arrow does not support compressed Arrow bodies|0",
-                "reject a compressed record-batch body")
+                + f"|{_one(conn, 'SELECT count(*) || chr(47) || sum(a) FROM ri_z')}",
+                "ok|1000/499500",
+                "a compressed record-batch body imports its values, where it was refused with 0A000 (#2117)")
+
+
+def test_the_refusals_and_every_temporal_carrier(pgc_conn, server_dir, expect):
+    pa = expect.require_module("pyarrow", name="premise: the exporter's own timestamp unit still imports correctly")
+    if pa is None:
+        return
+    conn = pgc_conn
 
     _temporal_fixtures(pa, server_dir)
 
@@ -568,13 +590,12 @@ def test_a_file_of_another_type_family_is_refused_by_type(pgc_conn, server_dir, 
                 "control: a string file still imports into bytea (#2082)")
     expect.text(value("tu_bin", "text"), "ab", "control: a binary file still imports into text (#2082)")
 
-    # Tags outside those families: on main a large string ['a','b'] into text
-    # stored '' and 'a', a duration into int stored 5 and 0, and a null-type
-    # column and a binary into numeric(5,2) failed with XX001.
-    expect.text(state("tu_lstr", "text"), "42804",
-                "a large string file is refused for text, not read with short offsets (#2082)")
-    expect.text(state("tu_lbin", "bytea"), "42804",
-                "a large binary file is refused for bytea, not read with short offsets (#2082)")
+    def values(fixture, pgtype):
+        st = state(fixture, pgtype)
+        return _one(conn, "SELECT string_agg(v::text, ',' ORDER BY v) FROM cf_t") if st == "00000" else st
+
+    # Tags outside those families: on main a duration into int stored 5 and 0,
+    # and a null-type column and a binary into numeric(5,2) failed with XX001.
     expect.text(state("tu_dur", "int"), "42804",
                 "a duration file is refused for a 4-byte int, not read at half width (#2082)")
     expect.text(state("tu_null", "text"), "42804",
@@ -587,12 +608,40 @@ def test_a_file_of_another_type_family_is_refused_by_type(pgc_conn, server_dir, 
                 '42804 Arrow column "v" holds a binary, which pgcolumnar.import_arrow cannot read into type '
                 'numeric(5,2)',
                 "the refusal names the target as numeric(5,2), with its typmod (#2082)")
-    def values(fixture, pgtype):
-        st = state(fixture, pgtype)
-        return _one(conn, "SELECT string_agg(v::text, ',' ORDER BY v) FROM cf_t") if st == "00000" else st
-
     expect.text(values("tu_dur", "bigint"), "5,6",
                 "control: a duration file still imports into bigint as its count (#2082)")
+
+
+def _large_values(pgc_conn, server_dir, expect, name, fixture, pgtype):
+    """-> every value `fixture` stores in a `pgtype` column, sorted, comma-joined, or
+    the import's SQLSTATE; None after declining by `name` without pyarrow."""
+    pa = expect.require_module("pyarrow", name=name)
+    if pa is None:
+        return None
+    _temporal_fixtures(pa, server_dir)
+    _run(pgc_conn, "DROP TABLE IF EXISTS lg_t", f"CREATE TABLE lg_t (v {pgtype}) USING pgcolumnar")
+    st = _state(pgc_conn, f"SELECT pgcolumnar.import_arrow('lg_t', '{server_dir / (fixture + '.arrows')}')")
+    return _one(pgc_conn, "SELECT string_agg(v::text, ',' ORDER BY v) FROM lg_t") if st == "00000" else st
+
+
+# On main a large string ['a','b'] into text stored '' and 'a', and a large binary
+# into bytea '\x' and '\x61': the 64-bit offsets were read as 32-bit ones. #2082
+# refused both, and #2119 reads their offsets. One test each, so one red cannot hide
+# the other.
+def test_a_large_string_file_imports_into_text(pgc_conn, server_dir, expect):
+    name = "a large string file imports into text with its values, not read with short offsets (#2119)"
+    got = _large_values(pgc_conn, server_dir, expect, name, "tu_lstr", "text")
+    if got is not None:
+        expect.text(got, "a,b",
+                    "a large string file imports into text with its values, not read with short offsets (#2119)")
+
+
+def test_a_large_binary_file_imports_into_bytea(pgc_conn, server_dir, expect):
+    name = "a large binary file imports into bytea with its values, not read with short offsets (#2119)"
+    got = _large_values(pgc_conn, server_dir, expect, name, "tu_lbin", "bytea")
+    if got is not None:
+        expect.text(got, "\\x61,\\x62",
+                    "a large binary file imports into bytea with its values, not read with short offsets (#2119)")
 
 
 def test_a_struct_field_of_another_type_family_is_refused_by_type(pgc_conn, server_dir, expect):
@@ -744,48 +793,72 @@ REMOTE_S3 = "s3://pgc-test/f1886/m.arrow"
 REMOTE_HTTP = "http://127.0.0.1:9/f1886/m.arrow"
 REMOTE_OTHER = ("https://127.0.0.1:9/f1886/m.arrow", "gs://pgc-test/f1886/m.arrow",
                 "az://pgc-test/f1886/m.arrow", "S3://pgc-test/f1886/m.arrow")
+ENDPOINT_9 = '42501 columnar: endpoint "127.0.0.1:9" is not in pgcolumnar.objstore_allowed_endpoints'
 
 
-def _remote_refusal(conn, sql):
-    """-> 'SQLSTATE message | hint' of the error `sql` raised, or 'no error (...)'."""
+def _remote_error(conn, sql):
+    """-> 'SQLSTATE message' of the error `sql` raised, or 'no error (...)'."""
     import psycopg
     try:
         return f"no error ({_one(conn, sql)})"
     except psycopg.Error as e:
-        return f"{e.sqlstate} {e.diag.message_primary} | {e.diag.message_hint or 'no hint'}"
+        return f"{e.sqlstate} {e.diag.message_primary}"
 
 
-def _want_refusal(url):
-    return (f'0A000 columnar: import_arrow does not read "{url}" | '
-            "import_arrow reads local files only. Use a local filesystem path.")
+def _no_endpoint(url):
+    return f'28000 columnar: reading "{url}" requires AWS_ENDPOINT_URL in the server environment'
 
 
-def test_a_remote_url_is_refused_up_front(pgc_conn, server_dir, expect):
-    """#1886: import_arrow reads local files only. An s3:// or http:// URL went to
-    open(2) and failed with ENOENT, which says the object does not exist. Every scheme
-    PgColumnarPathIsRemote recognises is now refused 0A000, naming the function and the
-    URL, after the INSERT check and before the target's kind is checked (so a heap
-    target gets 0A000, not 42809); a LOCAL path holding "s3://" past its start
-    is still read."""
-    conn = pgc_conn
-    _run(conn, "CREATE TABLE ia_rem (a int) USING pgcolumnar",
-         "CREATE TABLE ia_rem_heap (a int) USING heap")
-    expect.text(_remote_refusal(conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{REMOTE_S3}')"),
-                _want_refusal(REMOTE_S3),
-                "import_arrow refuses an s3:// URL with 0A000, naming itself and the URL (#1886)")
-    expect.text(_remote_refusal(conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{REMOTE_HTTP}')"),
-                _want_refusal(REMOTE_HTTP),
-                "import_arrow refuses an http:// URL with 0A000, naming itself and the URL (#1886)")
-    expect.text(" ; ".join(_remote_refusal(conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{u}')")
+def _remote_tables(conn):
+    _run(conn, "CREATE TABLE IF NOT EXISTS ia_rem (a int) USING pgcolumnar",
+         "CREATE TABLE IF NOT EXISTS ia_rem_heap (a int) USING heap")
+
+
+# #2121: import_arrow refused every URL with 0A000 (#1886, #1918). It now reads an
+# object-store URL through the module, as the Parquet readers do. The cluster has no
+# AWS_* in its environment and the default allow-list, so each URL meets the module's
+# own refusal, which names what is missing: that is the evidence the URL reached the
+# module. Each arm is a test of its own, so one red cannot hide another.
+
+def test_an_s3_url_goes_to_the_object_store_module(pgc_conn, expect):
+    _remote_tables(pgc_conn)
+    expect.text(_remote_error(pgc_conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{REMOTE_S3}')"),
+                _no_endpoint(REMOTE_S3),
+                "import_arrow takes an s3:// URL to the object-store module, which asks for AWS_ENDPOINT_URL (#2121)")
+
+
+def test_an_http_url_meets_the_allow_list(pgc_conn, expect):
+    _remote_tables(pgc_conn)
+    expect.text(_remote_error(pgc_conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{REMOTE_HTTP}')"), ENDPOINT_9,
+                "import_arrow takes an http:// URL to the object-store module, whose allow-list refuses the"
+                " endpoint (#2121)")
+
+
+def test_other_schemes_go_to_the_module(pgc_conn, expect):
+    _remote_tables(pgc_conn)
+    expect.text(" ; ".join(_remote_error(pgc_conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{u}')")
                            for u in REMOTE_OTHER),
-                " ; ".join(_want_refusal(u) for u in REMOTE_OTHER),
-                "import_arrow refuses https://, gs://, az:// and S3:// URLs with 0A000 too (#1886)")
-    expect.text(_remote_refusal(conn, f"SELECT pgcolumnar.import_arrow('ia_rem_heap', '{REMOTE_S3}')"),
-                _want_refusal(REMOTE_S3),
-                "import_arrow refuses a remote URL before it looks at the target: a heap target gets 0A000 (#1886)")
+                f"{ENDPOINT_9} ; "
+                '28000 columnar: reading "gs://pgc-test/f1886/m.arrow" requires AWS_ACCESS_KEY_ID in the server '
+                'environment ; 0A000 columnar: reading "az://pgc-test/f1886/m.arrow" is not supported ; '
+                f"{_no_endpoint('S3://pgc-test/f1886/m.arrow')}",
+                "import_arrow takes https://, gs:// and S3:// URLs to the module, which refuses az:// as unhandled"
+                " (#2121)")
 
-    # server_dir/"s3:" is a directory, so server_dir/"s3://ctl.arrows" is a local file
-    # whose path holds "s3://" past its start.
+
+def test_a_heap_target_is_refused_before_a_remote_read(pgc_conn, expect):
+    """The target's kind is checked before the object is fetched."""
+    _remote_tables(pgc_conn)
+    expect.text(_remote_error(pgc_conn, f"SELECT pgcolumnar.import_arrow('ia_rem_heap', '{REMOTE_S3}')"),
+                '42809 relation "ia_rem_heap" is not a columnar table',
+                "import_arrow checks the target's kind before it reads a remote URL: a heap target gets 42809 (#2121)")
+
+
+def test_a_local_path_holding_s3_is_still_read(pgc_conn, server_dir, expect):
+    """#1886's control: server_dir/"s3:" is a directory, so server_dir/"s3://ctl.arrows"
+    is a local file whose path holds "s3://" past its start."""
+    conn = pgc_conn
+    _remote_tables(conn)
     sub = server_dir / "s3:"
     sub.mkdir()
     os.chmod(sub, 0o777)
@@ -799,28 +872,29 @@ def test_a_remote_url_is_refused_up_front(pgc_conn, server_dir, expect):
 
 HADOOP = ("s3a://pgc-test/f1918/m.arrow", "s3n://pgc-test/f1918/m.arrow")
 HADOOP_CASE = ("S3A://pgc-test/f1918/m.arrow", "S3n://pgc-test/f1918/m.arrow")
+HADOOP_S3 = "s3://pgc-test/f1918/m.arrow"
 
 
-def test_s3a_and_s3n_urls_are_refused_too(pgc_conn, expect):
-    """#1918: s3a:// and s3n:// are the Hadoop names for S3, which the Iceberg reader
-    accepts (#1825). PgColumnarPathIsRemote does not list them, so they went to open(2)
-    and failed with 58P01. They are now refused like s3://."""
+def test_s3a_and_s3n_urls_are_read_as_s3(pgc_conn, expect):
+    """#2121: s3a:// and s3n:// are the Hadoop names for S3, which the Parquet and
+    Iceberg readers read as s3:// (#1825, #1930). import_arrow refused them (#1918); it
+    now rewrites them too, so the module's refusal names the s3:// URL."""
     conn = pgc_conn
     _run(conn, "CREATE TABLE ia_had (a int) USING pgcolumnar")
-    expect.text(" ; ".join(_remote_refusal(conn, f"SELECT pgcolumnar.import_arrow('ia_had', '{u}')")
+    expect.text(" ; ".join(_remote_error(conn, f"SELECT pgcolumnar.import_arrow('ia_had', '{u}')")
                            for u in HADOOP),
-                " ; ".join(_want_refusal(u) for u in HADOOP),
-                "import_arrow refuses s3a:// and s3n:// URLs with 0A000, naming itself and the URL (#1918)")
+                " ; ".join(_no_endpoint(HADOOP_S3) for _ in HADOOP),
+                "import_arrow reads s3a:// and s3n:// URLs as s3:// (#2121)")
 
 
-def test_s3a_and_s3n_are_refused_in_any_case(pgc_conn, expect):
-    """#1918: the s3a:// and s3n:// match ignores case, as PgColumnarPathIsRemote's does."""
+def test_s3a_and_s3n_are_read_as_s3_in_any_case(pgc_conn, expect):
+    """#2121: the s3a:// and s3n:// match ignores case."""
     conn = pgc_conn
     _run(conn, "CREATE TABLE ia_had_case (a int) USING pgcolumnar")
-    expect.text(" ; ".join(_remote_refusal(conn, f"SELECT pgcolumnar.import_arrow('ia_had_case', '{u}')")
+    expect.text(" ; ".join(_remote_error(conn, f"SELECT pgcolumnar.import_arrow('ia_had_case', '{u}')")
                            for u in HADOOP_CASE),
-                " ; ".join(_want_refusal(u) for u in HADOOP_CASE),
-                "import_arrow refuses S3A:// and S3n:// URLs too: the scheme match ignores case (#1918)")
+                " ; ".join(_no_endpoint(HADOOP_S3) for _ in HADOOP_CASE),
+                "import_arrow reads S3A:// and S3n:// URLs as s3:// too: the scheme match ignores case (#2121)")
 
 
 def test_a_local_path_holding_s3a_is_still_read(pgc_conn, server_dir, expect):
@@ -893,9 +967,10 @@ def _nested_pa(expect, name, out):
 # small for the row count"), as though the file were damaged. The schema walk never
 # compared a List or Struct tag with the node the target gave it, so the batch was
 # read with the wrong buffer layout. A large list was worse: it imported, as {} and
-# {1,2} for [[1,2],[3]]. Each is now refused with 42804, naming the column, as
-# import_parquet refuses a list of lists (#1917). One test per check, so each one's
-# red shows on its own.
+# {1,2} for [[1,2],[3]]; #1932 refused it, and #2119 reads it with its own offsets.
+# Each wrong shape is refused with 42804, naming the column, as import_parquet
+# refuses a list of lists (#1917). One test per check, so each one's red shows on
+# its own.
 
 def test_a_list_of_lists_is_refused_by_type_naming_the_column(pgc_conn, server_dir, expect):
     name = "import_arrow refuses a list of lists for a bigint[] column with 42804, naming the column (#1932)"
@@ -918,18 +993,19 @@ def test_a_list_of_structs_or_of_maps_is_refused_by_type(pgc_conn, server_dir, e
                 "import_arrow refuses a list of structs and a list of maps for a bigint[] column with 42804 (#1932)")
 
 
-def test_a_large_list_is_refused_by_type(pgc_conn, server_dir, expect):
-    name = ("import_arrow refuses a large list for a bigint[] or a bigint column with 42804, not read as wrong"
-            " arrays (#1932)")
+def test_a_large_list_is_read_with_its_values(pgc_conn, server_dir, expect):
+    name = ("import_arrow reads a large list into a bigint[] column with its values, and refuses it for a bigint"
+            " column with 42804 (#2119)")
     if _nested_pa(expect, name, server_dir) is None:
         return
-    expect.text(_nl_import(pgc_conn, server_dir, "nl_large", "bigint[]") + " / "
+    got = _nl_import(pgc_conn, server_dir, "nl_large", "bigint[]")
+    vals = _one(pgc_conn, "SELECT string_agg(l::text, ';' ORDER BY n) FROM nl_t_nl_large")
+    expect.text(f"{got}|{vals} / "
                 + _nl_import(pgc_conn, server_dir, "nl_large", "bigint", "nl_t_nl_large_scalar"),
-                '42804 Arrow column "l" holds a large list, which pgcolumnar.import_arrow cannot read into type'
-                ' bigint[]|0 / 42804 Arrow column "l" holds a large list, which pgcolumnar.import_arrow cannot read'
-                " into type bigint|0",
-                "import_arrow refuses a large list for a bigint[] or a bigint column with 42804, not read as wrong"
-                " arrays (#1932)")
+                '2|2|{1,2};{3} / 42804 Arrow column "l" holds a large list, which pgcolumnar.import_arrow cannot'
+                " read into type bigint|0",
+                "import_arrow reads a large list into a bigint[] column with its values, and refuses it for a bigint"
+                " column with 42804 (#2119)")
 
 
 def test_a_plain_int64_is_refused_by_type_for_an_array_column(pgc_conn, server_dir, expect):
@@ -1102,50 +1178,51 @@ def _layout_pa(expect, name, out):
     return pa
 
 
-def _refused(column, arrow_desc, pgtype):
-    return (f'42804 Arrow column "{column}" holds {arrow_desc}, which pgcolumnar.import_arrow cannot'
-            f" read into type {pgtype}|0")
-
-
 # #2097: a large_binary column holding b'x' imported into bytea as an empty value,
 # with no error, and a three-row one failed as malformed. A large_string file
 # ['hi','there'] imported into text as '' and 'hi'. The reader takes every Binary
 # and Utf8 offset buffer as 32-bit, so the 64-bit offsets [0, 1] read as 0 and 0.
-# The views have no offset buffer and were called malformed (XX001). Each is now
-# refused with 42804, naming the column and the Arrow type. One test per check.
+# The views have no offset buffer and were called malformed (XX001). #2097 refused
+# each with 42804, and #2119 reads each in its own layout. One test per check.
 
-def test_a_large_binary_is_refused_by_type(pgc_conn, server_dir, expect):
-    name = "import_arrow refuses a large binary for a bytea column with 42804, not stored as an empty bytea (#2097)"
+def _lv_read(conn, out, fixture, pgtype):
+    """-> _lv_import's "<result>|<rows stored>", then "|" and the stored values in n
+    order, NULL as NULL, comma-joined, as the shell's lv_import and lv_values."""
+    got = _lv_import(conn, out, fixture, pgtype)
+    vals = _one(conn, f"SELECT string_agg(coalesce(v::text, 'NULL'), ',' ORDER BY n) FROM lv_t_{fixture}")
+    return f"{got}|{vals}"
+
+
+def test_a_large_binary_is_read_with_its_values(pgc_conn, server_dir, expect):
+    name = "import_arrow reads a large binary into a bytea column with its values, not an empty bytea (#2119)"
     if _layout_pa(expect, name, server_dir) is None:
         return
-    expect.text(_lv_import(pgc_conn, server_dir, "lv_lb1", "bytea") + " / "
-                + _lv_import(pgc_conn, server_dir, "lv_lb3", "bytea"),
-                _refused("v", "a large binary", "bytea") + " / " + _refused("v", "a large binary", "bytea"),
-                "import_arrow refuses a large binary for a bytea column with 42804, not stored as an empty"
-                " bytea (#2097)")
+    expect.text(_lv_read(pgc_conn, server_dir, "lv_lb1", "bytea") + " / "
+                + _lv_read(pgc_conn, server_dir, "lv_lb3", "bytea"),
+                "1|1|\\x78 / 3|3|\\x68656c6c6f,\\x776f726c6421,NULL",
+                "import_arrow reads a large binary into a bytea column with its values, not an empty bytea (#2119)")
 
 
-def test_a_large_string_is_refused_by_type_at_any_depth(pgc_conn, server_dir, expect):
-    name = ("import_arrow refuses a large string for a text or a text[] column with 42804, not stored as wrong"
-            " strings (#2097)")
+def test_a_large_string_is_read_at_any_depth(pgc_conn, server_dir, expect):
+    name = "import_arrow reads a large string into a text or a text[] column with its values (#2119)"
     if _layout_pa(expect, name, server_dir) is None:
         return
-    expect.text(_lv_import(pgc_conn, server_dir, "lv_ls", "text") + " / "
-                + _lv_import(pgc_conn, server_dir, "lv_lls", "text[]"),
-                _refused("v", "a large string", "text") + " / " + _refused("v", "a large string", "text"),
-                "import_arrow refuses a large string for a text or a text[] column with 42804, not stored as"
-                " wrong strings (#2097)")
+    expect.text(_lv_read(pgc_conn, server_dir, "lv_ls", "text") + " / "
+                + _lv_read(pgc_conn, server_dir, "lv_lls", "text[]"),
+                "2|2|hi,there / 2|2|{hi},{there}",
+                "import_arrow reads a large string into a text or a text[] column with its values (#2119)")
 
 
-def test_a_string_or_binary_view_is_refused_by_type_not_as_malformed(pgc_conn, server_dir, expect):
-    name = "import_arrow refuses a string view and a binary view with 42804, not as a malformed file (#2097)"
+def test_a_string_or_binary_view_is_read_not_called_malformed(pgc_conn, server_dir, expect):
+    name = ("import_arrow reads a string view and a binary view into text and bytea with their values, not as a"
+            " malformed file (#2119)")
     if _layout_pa(expect, name, server_dir) is None:
         return
-    expect.text(_lv_import(pgc_conn, server_dir, "lv_sv", "text") + " / "
-                + _lv_import(pgc_conn, server_dir, "lv_bv", "bytea"),
-                _refused("v", "a string view", "text") + " / " + _refused("v", "a binary view", "bytea"),
-                "import_arrow refuses a string view and a binary view with 42804, not as a malformed file"
-                " (#2097)")
+    expect.text(_lv_read(pgc_conn, server_dir, "lv_sv", "text") + " / "
+                + _lv_read(pgc_conn, server_dir, "lv_bv", "bytea"),
+                "2|2|hi,there / 1|1|\\x6869",
+                "import_arrow reads a string view and a binary view into text and bytea with their values, not as a"
+                " malformed file (#2119)")
 
 
 def test_a_binary_or_string_file_still_imports_with_its_values(pgc_conn, server_dir, expect):

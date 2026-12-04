@@ -1133,6 +1133,41 @@ Four cases differ from heap because of that:
 At `READ COMMITTED` none of these raises an error. Check the command's row count
 where it matters, especially for a cursor held open for a long time.
 
+## System columns
+
+You can read `xmin`, `xmax`, `cmin` and `cmax` from a columnar table (#2101).
+Before, each read failed with `cannot retrieve a system column in this context`
+(0A000). `ctid` and `tableoid` work as on heap.
+
+A columnar table keeps no transaction ID for each row. It keeps one for each row
+group, and no transaction adds rows to another transaction's row group. So:
+
+- `xmin` is the ID of the transaction that wrote the row. A row written in a
+  savepoint reports the subtransaction's ID, as on heap.
+- `xmax`, `cmin` and `cmax` are always 0. Columnar never locks a row version or
+  replaces one in place, and it keeps no command ID for a row. So `DELETE ...
+  RETURNING xmax` gives 0, where heap gives the ID of the deleting transaction.
+  `INSERT` and `UPDATE ... RETURNING xmin` give the writer's ID, as on heap.
+
+`xmin` differs from heap's in three cases:
+
+- After `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`,
+  `VACUUM FULL` or `CLUSTER`, every row reports the ID of the transaction that
+  rewrote the table. Heap keeps each row's own `xmin`.
+- After `recluster`, `recluster_hilbert` or `merge_small_groups`, each row
+  reports the newest `xmin` among the rows merged into its row group. That can be
+  newer than the row's own, never older. `compact_rewrite` rewrites each row
+  group alone, so its rows keep their own `xmin`.
+- Rows that `pgcolumnar.parallel_copy` loads report the IDs of its worker
+  transactions. The load commits on its own, so these transactions committed the
+  rows, and the caller did not.
+
+A row never reports an `xmin` older than the one it was written with. So a check
+for optimistic concurrency, such as `UPDATE ... WHERE id = $1 AND xmin = $2`, can
+report a change that did not happen, but it never misses one. After a rewrite
+such a check matches no row, and the application reads the row again.
+`test/system_columns.sh` checks this behavior.
+
 ## Which predicates prune
 
 A scan prunes chunk groups and vectors by reading zone maps. It can only do that
@@ -1261,16 +1296,57 @@ therefore still be cheaper as a scan.
   reclaimed by `REINDEX`, not removed opportunistically. `REINDEX` keeps the entry
   of a deleted row only while a transaction that began before the delete is still
   running, as it does on heap.
-- `CREATE INDEX CONCURRENTLY` (the concurrent validate path) and partial
-  block-range index builds are not supported. A refused `CREATE INDEX
-  CONCURRENTLY` leaves its index behind, marked invalid, as PostgreSQL does for any
-  concurrent build that fails. Drop that index before you build it again.
+- `CREATE INDEX CONCURRENTLY`, `REINDEX INDEX CONCURRENTLY` and `REINDEX TABLE
+  CONCURRENTLY` work on a columnar table, and writes continue while they run
+  (#2099). PostgreSQL keeps its own locks and waits. The table access method's
+  validate pass reads the table under PostgreSQL's reference snapshot. It inserts
+  each visible row that the index lacks, which is a row written while the index
+  was being built. A unique build that meets a duplicate fails with `23505`, as on
+  heap. Like any concurrent build that fails, it leaves an invalid index behind,
+  and a failed `REINDEX CONCURRENTLY` leaves a `_ccnew` index. That index is still
+  maintained. A leftover unique index still refuses duplicates of its key, and
+  every insert still takes its key lock. PostgreSQL checks uniqueness on such an
+  index on heap too. Drop it with `DROP INDEX CONCURRENTLY`, whether or not you try again.
+  Do not run `compact_rewrite`, `recluster` or another verb that takes `SHARE UPDATE
+  EXCLUSIVE` by hand while a concurrent build runs on the same table. The verb waits
+  for the build's lock while its statement holds a snapshot, and the build then waits
+  for that snapshot, so the two deadlock. One of them fails with `40P01`. When the
+  verb began waiting first, the build is the one that fails, and it leaves an invalid
+  index behind. `VACUUM` and the maintenance daemon do not have this problem.
+  Partial block-range index builds are not supported.
 
 ## Constraints on the import path
 
-`pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` maintain each index on
-the target. They also apply the unique constraints and the exclusion constraints.
-An import therefore cannot reach a state that an ordinary `INSERT` would refuse.
+`pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply to each row the
+checks an ordinary `INSERT` applies before it writes the row, as `COPY FROM` does.
+They compute each stored generated column from its expression, so the file's
+value for that column is not used. They then apply `NOT NULL` and each `CHECK`
+constraint. When the target is a partition, they apply its partition constraint,
+which includes the bounds of the partitions above it. A row that breaks one of
+them fails the whole call with the `INSERT`'s error, 23502 or 23514, and the same
+DETAIL naming the row. Nothing from the call is stored. A `CHECK` declared
+`NOT ENFORCED` (PostgreSQL 18) is not applied, and a constraint added `NOT VALID`
+is applied to the new rows, as for an `INSERT` (#2364).
+
+The importers also maintain each index on the target, and they apply the unique
+constraints and the exclusion constraints. A column of a domain type is refused
+by both importers before a row is read, so no domain constraint is bypassed.
+
+The importers fire triggers and check foreign keys as `COPY FROM` does, whether
+or not the target has an index (#2367). Each call is one statement, even when
+`import_parquet` reads a directory of files. Its `BEFORE` and `AFTER` statement
+triggers fire once, and a transition table (`REFERENCING NEW TABLE`) holds the
+rows the call stored. A `BEFORE` row trigger runs before the generated columns
+and the constraints, so they apply to the row it returns. A row the trigger
+skips is not stored and is not counted in the result. `AFTER` row triggers and
+the foreign key checks fire for each stored row when the call ends. A deferred
+foreign key is checked at commit. A trigger's `WHEN` condition,
+`ALTER TABLE ... DISABLE TRIGGER` and `session_replication_role` apply as they do
+for `COPY FROM`. Under `session_replication_role = replica` no foreign key is
+checked, as for `COPY FROM`. An import into a partition fires the partition's
+own triggers and the row triggers it inherits from its parent. The parent's
+statement triggers do not fire.
+
 The import path defers a deferrable constraint to the commit, as ordinary DML
 does. An import can therefore break uniqueness for a short time in the middle and
 still be correct at the end. Such an import commits, and the server does not
@@ -1371,6 +1447,33 @@ under the same one when it decides whether to skip a unit. So the rule above hol
 in substance rather than in wording. The comparison and the summary still agree.
 They agree on the range type's collation rather than on the column's. The results
 never depend on the pushdown either way.
+
+## Rollups over partitioned tables
+
+A rollup's source can be a partitioned table whose partitions are all columnar
+(#2112). These limits apply:
+
+- **Untracked partitions are refused.** A heap partition, or a Parquet
+  partition attached directly rather than by `pgcolumnar.tier_partition`, makes
+  `create_rollup` and `refresh_rollup` refuse (`0A000`).
+- **A copied partition is folded twice.** A partition detached, copied into a
+  new table and attached again is a new partition to the rollup. Its rows are
+  folded again, beside the history the old partition left. No check can see
+  this.
+- **Partition changes wait for a refresh.** A refresh and `rebase_rollup` each
+  lock every partitioned table in the tree until they commit. The lock is
+  `SHARE UPDATE EXCLUSIVE`, and sub-partitioned partitions are locked too.
+- **Creating one takes more than `SELECT`.** The lock needs `UPDATE`, `DELETE`,
+  `TRUNCATE` or `MAINTAIN` on each partitioned table. `MAINTAIN` exists from
+  PostgreSQL 17. `create_rollup` refuses a role that may only read the source
+  (`42501`).
+- **History can cover other partitions' buckets.** A retired partition's whole
+  time range becomes history. On a LIST or HASH partitioned source, or once the
+  DEFAULT partition is retired, that range overlaps the buckets of partitions
+  still attached. A later delete in one of them then makes `refresh_rollup`
+  refuse to recompute history until `rebase_rollup` runs.
+- **`pgcolumnar.stats` and `pgcolumnar.expire` refuse a partitioned parent**
+  (#2337). Call them on each partition.
 
 ## Unlogged tables
 
@@ -1516,11 +1619,15 @@ the list to read the others (#2109). `import_parquet`, and a read with `match_by
 position, so they cannot leave it out. For those, rewrite the file without that
 column, for example with pyarrow.
 `import_arrow` refuses a list of lists or a list of maps for an array column
-too. The error has SQLSTATE 42804 and names the column (#1932). It also refuses
-a large list, which it does not read. For the same reason it refuses a large
-binary, a large string, a binary view and a string view, at any depth (#2097).
-To import such a column, cast it to binary or string first, for example with
-pyarrow.
+too. The error has SQLSTATE 42804 and names the column (#1932).
+`import_arrow` does not read some Arrow layouts, at any depth. They are a
+fixed-size list, a list view, a large list view, a union, an interval and a
+null-type column. Each is refused with SQLSTATE 42804, and the message names
+the column and the Arrow type. It does read a large string, a large binary, a
+large list, a string view, a binary view and a run-end encoded column (#2119).
+To import a column of an unread layout, convert it first, for example with
+pyarrow. Cast a list view or a fixed-size list to a list, and an interval to a
+string.
 `import_arrow` reads an Arrow column only into a column of the same type family.
 For example, it refuses a float64 for a `bigint` column and a string for a
 `bigint` column, with SQLSTATE 42804 (#2082). It does not convert the values.
@@ -1534,7 +1641,17 @@ A decimal reads only into a `numeric(p,s)` with `p` up to 38. `import_arrow`
 refuses a decimal for a `numeric` declared without a precision or with one
 above 38, with SQLSTATE 42804. To import such a column, declare the target
 as `numeric(p,s)` with `p` up to 38, or cast the column to string first.
-`import_arrow` does not read a Null-type column into any column.
+`import_arrow` reads an Arrow body compressed with LZ4 or ZSTD only when the
+extension was built with that library. Without it, a file compressed with
+that codec is refused with SQLSTATE 0A000, and the message names the codec
+(#2117). To import such a file, rewrite it with `compression='uncompressed'`,
+or build the extension with the library.
+`import_arrow` and `read_arrow` fetch an Arrow file from object storage whole,
+into memory, before they read it (#2121). An object larger than 1 GB is refused
+with SQLSTATE 54000 before it is fetched. Copy a larger file to the server and
+read it from a local path, which is read as it goes. `read_arrow` binds its
+column definition list by position only, with exactly as many columns as the
+file has fields; it cannot skip a field.
 
 | Type | Arrow export | Parquet export | Arrow import | Parquet import |
 | --- | --- | --- | --- | --- |
@@ -1785,9 +1902,14 @@ The read-in-place surface (`read_parquet`, `parquet_schema`, and the
   walks hold more than about 1,000,000 names in all. The count includes names that
   do not match. Read such a tree as a directory instead. Refer to
   [Glob patterns too large to match](sql-reference.md#glob-patterns-too-large-to-match).
-- Hive-style partitioning is available on the foreign-data wrapper only, through
-  the `partition_columns` table option. The columns are declared, not inferred
-  from the tree, and `read_parquet` has no equivalent. The reader takes a value from the directory name,
+- Hive-style partition columns are declared through the foreign table's
+  `partition_columns` option, or inferred from the path with
+  `hive_partitioning` (#2107): the foreign table option, or
+  `read_parquet(path, hive_partitioning => true)`. Inference is off by default.
+  It infers only declared columns, so the query's column list still names every
+  partition column. `read_parquet` sees no predicate, so it does not prune files.
+  A file column with a partition key's name is refused, not overridden by the
+  path. The reader takes a value from the directory name,
   after it decodes the percent escapes. A value written as `a%3Db` therefore
   reads as `a=b`. Hive and Spark write `__HIVE_DEFAULT_PARTITION__` as the marker
   for a null partition value, and the reader gives NULL for it, not that string.
@@ -1795,8 +1917,9 @@ The read-in-place surface (`read_parquet`, `parquet_schema`, and the
   not, the reader raises an error. It does not give rows with nulls in the
   partition columns.
 - The reader takes the partition values only from the directory components
-  between the declared path and the file. A component above the path does not set
-  a column. A file whose own name has the form `col=value` does not set one
+  between the declared path and the file. For a glob, the path is the part before
+  the directory that holds the first glob character. A component above the path
+  does not set a column. A file whose own name has the form `col=value` does not set one
   either.
 - A predicate that reads only partition columns prunes files, unless it contains
   a volatile function. Pruning decides a clause one time for each file. That

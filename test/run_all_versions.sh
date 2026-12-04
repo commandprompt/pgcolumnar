@@ -51,9 +51,14 @@ SUITES=(
 	analyze_stats
 	approx_aggregates
 	arrow_export
+	arrow_file_format
 	arrow_import
+	arrow_import_codec
+	arrow_import_layouts
 	arrow_nested
 	arrow_nested_import
+	arrow_read
+	arrow_remote
 	audit
 	autovacuum
 	autovacuum_expire
@@ -135,10 +140,13 @@ SUITES=(
 	iceberg_rest_server
 	iceberg_rest_vended
 	iceberg_scan
+	import_constraints
 	import_deferred
 	import_exclusion
 	import_export_privilege
+	import_triggers
 	index_am_support
+	index_concurrently
 	index_delete_liveness
 	index_fetch_needed_columns
 	index_fetch_penalty_crossover
@@ -283,6 +291,7 @@ SUITES=(
 	parquet_export_codecs
 	parquet_export_stats
 	parquet_float16
+	parquet_hive_partitioning
 	parquet_import
 	parquet_level_bounds
 	parquet_level_width
@@ -294,6 +303,7 @@ SUITES=(
 	parquet_timestamp_zone
 	partition_lifecycle
 	partition_rows
+	partitioned_entry_points
 	partman_columnar
 	pg19_vacuum_options
 	pg_dump_roundtrip
@@ -333,6 +343,7 @@ SUITES=(
 	rls_direct_storage
 	rls_query_paths
 	rollup
+	rollup_partitioned
 	row_group_merge
 	row_number_giveback
 	row_triggers
@@ -353,11 +364,13 @@ SUITES=(
 	statement_self_visibility
 	stats_privilege
 	storage_row_repair
+	system_columns
 	tablesample
 	temporal
 	tid_range_scan
 	tier_partition
 	timeseries_recipes
+	trigger_buffered_rows
 	truncate_cleanup
 	ttl_expire
 	type_matrix
@@ -365,6 +378,7 @@ SUITES=(
 	unique_conc
 	unlogged
 	update_conc
+	utility_aborted_block
 	vacuum_full
 	vacuum_lock_privilege
 	vacuum_retire_snapshot
@@ -742,6 +756,11 @@ runs_alone() {
 		# an interrupted run leaves behind, and runs objstore_module against each.
 		# It moves the module for the same reason and must be alone for it.
 		objstore_stash_recovery) return 0 ;;
+		# arrow_remote moves the module aside for its module-absent arm (#2121).
+		# Run beside the others it took the module from arrow_import and
+		# objstore_sink_write on #2343's CI (a7c6146f). A guard in
+		# test_suite_accounting.py keeps every such suite in this list.
+		arrow_remote) return 0 ;;
 		*) is_timing_suite "$1" ;;
 	esac
 }

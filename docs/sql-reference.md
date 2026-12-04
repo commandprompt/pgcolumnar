@@ -124,6 +124,15 @@ with SQLSTATE `40001`, `serialization_failure`, and the message
 Retry the transaction, or run the verb at `READ COMMITTED` (#2167). See
 [limitations](limitations.md).
 
+A partitioned table has no storage of its own, so these functions refuse one
+(#2337, #2348). That covers every function in this section that takes one
+table, and `merge_small_groups`, `add_projection`, `drop_projection`,
+`export_arrow` and `export_parquet`. The error is `42809`. It says that the relation is a
+partitioned table, and hints to call the function on each partition, which
+`pg_partition_tree` lists. Each function checks privileges first. So a role that
+may not use the table gets that error, and learns nothing about the table.
+`parallel_export_parquet` is the exception: it exports the columnar partitions.
+
 ### pgcolumnar.vacuum(tablename regclass, stripe_count int DEFAULT 0)
 
 Compacts a columnar table by combining small row groups and reclaiming space held
@@ -324,6 +333,11 @@ The retention column must be `date`, `timestamp` or `timestamptz`. The table
 must have both `ttl_column` and `ttl_interval` declared, or the function raises
 an error rather than reporting that it did nothing.
 
+A partitioned table is refused with `42809` and a hint to call `expire` on each
+partition (#2337). That includes a parent `USING pgcolumnar` that holds a
+retention as a default for its new partitions. `pg_partition_tree` lists the
+partitions.
+
 On a `date` column the cutoff is the day containing `now() - ttl_interval`. A row
 dated exactly on that day is kept, so a `date` retention keeps a row up to a day
 longer than the interval asks. That is the same direction the group boundary errs
@@ -477,6 +491,10 @@ Returns one row per row group, with these columns:
 | `deletedrows` | bigint | Rows in the row group marked deleted. |
 | `chunkcount` | integer | Vectors in the row group. |
 | `datalength` | bigint | On-disk length of the row group in bytes. |
+
+A partitioned table has no storage of its own. `stats`, `sort_status`,
+`maintenance_due` and `analyze` refuse one with `42809` and a hint to call them
+on each partition, which `pg_partition_tree` lists (#2337).
 
 ```sql
 -- total live rows, deleted rows, and size
@@ -724,27 +742,45 @@ Return a projection's stored rows as text, for verification. They are for
 inspection and testing, not for query use. Only superusers can call them unless
 granted.
 
+Each checks SELECT on `rel` before anything else about it. A partitioned table
+is refused with `42809` and a hint to call the function on each partition, as
+the maintenance functions refuse one (#2352).
+
 ## Import and export
 
 These functions read and write Arrow IPC files and Parquet files. `export_arrow`
-writes the IPC stream format; `import_arrow` reads the stream format and the IPC
-file format. They read
+writes the IPC stream format, or the IPC file format on request; `import_arrow`
+and `read_arrow` read both. They read
 and write files on the server host, so a reader needs the `pg_read_server_files`
 role and a writer needs the `pg_write_server_files` role. Superusers hold both.
-The Parquet functions also read from and write to object storage. See
+The Parquet and Arrow functions also read from and write to object storage. See
 [Object storage](#object-storage).
 They run on little-endian hosts only. They support scalar column types, one-dimensional
 arrays, and composite types, with nulls at every level. The functions refuse multi-dimensional arrays
 and types that they do not support. See
 [Limitations and compatibility](limitations.md).
 
-### pgcolumnar.export_arrow(rel regclass, path text) returns bigint
+### pgcolumnar.export_arrow(rel regclass, path text, format text DEFAULT 'stream') returns bigint
 
-Writes the live rows of `rel` to an Arrow IPC stream file at `path`. Returns the
-number of rows written. The file has no `ARROW1` header or footer, so pyarrow
-reads it with `pyarrow.ipc.open_stream`, not `open_file`. `path` can be a local
+Writes the live rows of `rel` to an Arrow IPC file at `path`. Returns the
+number of rows written. `path` can be a local
 file or an `s3://`, `gs://`, `http://` or `https://` URL. See
-[Object storage](#object-storage). A record batch
+[Object storage](#object-storage).
+
+`format` chooses the IPC format, matched in any case (#2121):
+
+- `'stream'`, the default, writes the IPC stream format. The file has no
+  `ARROW1` header or footer, so pyarrow reads it with `pyarrow.ipc.open_stream`,
+  not `open_file`. The two-argument call writes the same bytes.
+- `'file'` writes the IPC file format, which is also Feather v2. It holds
+  `ARROW1` padded to 8 bytes, then the same stream with its end-of-stream marker.
+  A footer follows with the schema and the offset and lengths of each record
+  batch, then the footer's length and `ARROW1` again. `pyarrow.ipc.open_file` and
+  `pyarrow.feather.read_table` read it, and so do readers that need random
+  access to the record batches.
+
+Any other value is refused with `22023`, and a NULL one with `22004`, before
+anything is written. A record batch
 holds at most 16384 rows and at most `pgcolumnar.export_group_bytes` of buffered
 data, 256 MiB by default, unless one row alone is larger. See
 [Export size limits](limitations.md#export-size-limits).
@@ -881,6 +917,17 @@ per aggregate. Each aggregate is a function from `agg_functions` (`count`,
 The data is kept in a table named `<rollup>__partials`, with access method
 `access_method`. The function refuses a width with months, an unknown function,
 arrays of different lengths, and a column the source does not have (`22023`).
+`source` must be a columnar table, or a partitioned table whose partitions are
+all columnar tables. Any other source, including a partitioned table with a
+heap or Parquet partition, is refused before anything is created (`0A000`).
+Over a partitioned source, the caller must be allowed to lock its partition set,
+as `refresh_rollup` does. That needs `UPDATE`, `DELETE`, `TRUNCATE` or
+`MAINTAIN` on each partitioned table in it, and `MAINTAIN` exists from
+PostgreSQL 17. `SELECT` alone is refused before anything is created (`42501`).
+The caller also needs `SELECT` on each partition, because a refresh reads its
+row groups. `SELECT` on the parent, or on some of a partition's columns, is
+not enough, and is refused the same way. A partition attached later needs the
+same grant before the next refresh.
 See [Keep a rollup up to date](how-to.md#keep-a-rollup-up-to-date).
 
 ### pgcolumnar.refresh_rollup(rollup regclass) returns bigint
@@ -896,6 +943,16 @@ record, and the rollup keeps their buckets as history. Refuses, changing
 nothing, when a bucket to recompute holds history (`0A000`), and after a rewrite
 of the source (`55000`).
 
+Over a partitioned source it folds the new row groups of every columnar
+partition, and reads only the partitions that have them. A partition that was
+detached, dropped or moved to Parquet by `pgcolumnar.tier_partition` keeps its
+buckets as history. It refuses a re-attached partition whose buckets are history,
+and a rewritten partition (`55000`). It refuses a heap partition, or a Parquet
+partition it never tracked (`0A000`). It holds every partitioned table in the
+tree, the parent and any sub-partitioned partition, with a `SHARE UPDATE
+EXCLUSIVE` lock until it commits. So `ATTACH`, `DETACH` (`CONCURRENTLY` too) and
+`DROP` of a partition wait for it, at any level.
+
 ### pgcolumnar.row_tid(row_number bigint) returns tid
 
 Returns the item pointer that a columnar table gives the row with this row
@@ -905,7 +962,10 @@ number. Row numbers start at 1 (`22003` otherwise).
 
 Records the source's current row groups as folded, without changing the rollup,
 and returns the number of row groups recorded. It reads every row group to
-record the time range of its rows, and keeps the rollup's history. Use it after
+record the time range of its rows, and keeps the rollup's history. A partition
+whose buckets are history and that is out of the tree stays recorded as such, so
+re-attaching it later is still refused. Over a partitioned source it locks the
+partition set as `refresh_rollup` does. Use it after
 a rewrite of the source, or after a refusal to recompute history, when the
 rollup is right as it stands.
 
@@ -1113,15 +1173,50 @@ Inserts the rows of an Arrow IPC file at `path` into the existing table
 `rel`. The column types of the table define the types that the function accepts. Returns the number of
 rows inserted.
 
-`path` is a local file. An object-storage URL is refused with `0A000`; see
-[Object storage](#object-storage). The function checks INSERT on `rel` first, so
-a caller without INSERT gets `42501` for a URL too.
+`path` can be a local file or an `s3://`, `gs://`, `http://` or `https://` URL
+(#2121); see [Object storage](#object-storage). An object is fetched whole
+before it is read, and one larger than 1 GB is refused with `54000` before it
+is fetched. The function checks INSERT on `rel` first, so a caller without
+INSERT gets `42501` for a URL too, and nothing is fetched.
 
-The file can be in the IPC stream format, which `export_arrow` writes, or in the
-IPC file format, which starts and ends with `ARROW1`. Feather v2 is the IPC file
-format. The function reads the stream inside an IPC file and ignores its footer.
+A partitioned table is refused with `42809`, as `import_parquet` refuses one,
+because it has no storage of its own (#2352). The hint names `pg_partition_tree`,
+and `INSERT INTO` the table from `read_arrow`, which routes each row to its
+partition.
+
+The file can be in the IPC stream format or in the IPC file format, which
+starts and ends with `ARROW1`; `export_arrow` writes both. Feather v2 is the
+IPC file format. The function reads the stream inside an IPC file and ignores
+its footer.
 A message or body length larger than the rest of the file is refused with
 `XX001` before any memory is allocated for it.
+
+A record batch body compressed with `LZ4_FRAME` or `ZSTD` is decompressed, so
+the default output of `pyarrow.feather.write_feather`, which uses `LZ4_FRAME`,
+imports (#2117). A buffer stored uncompressed inside a compressed body, behind
+a length of `-1`, is read as it is. Each codec needs its library in the build,
+as the `lz4` and `zstd` table codecs do. A build without one refuses a file
+compressed with that codec with `0A000`, and the message names the codec. A
+buffer is refused with `XX001` when it claims an uncompressed length below `-1`
+or above 1 GB. It is refused too when its compressed bytes cannot produce the
+length it claims, or do not decompress to exactly that length. A claim is also
+refused when it is longer than what its column can read for the batch's rows.
+The limit is rounded up to a multiple of 64 bytes. Each buffer's claim is
+checked before that buffer is decompressed, so a small file cannot make the
+server allocate gigabytes for a few rows. An offsets or views buffer is
+decompressed while the bounds are computed, because the bound on the buffer
+after it is read from it. Every other buffer is decompressed only after every
+claim in the batch has passed. A buffer that no column reads is not decompressed.
+
+A dictionary-encoded column is decoded to its values, for any value type the
+target column accepts. The index can be an `int8`, `int16`, `int32` or
+`int64`, signed or unsigned. pandas writes a categorical column this way, and
+R a factor. A dictionary can sit inside a list, and a dictionary's values can
+themselves be dictionary-encoded. In the stream format a dictionary can be
+extended by a delta or replaced by a later `DictionaryBatch`. A NULL index, or
+an index of a NULL dictionary value, stores NULL. An index outside the
+dictionary, and a `DictionaryBatch` whose id no field uses, are refused with
+`XX001`.
 
 Temporal columns are read in the unit the file declares, not the unit
 `export_arrow` writes. A `date` column accepts `date32` and `date64`. A `time`
@@ -1143,8 +1238,32 @@ into a `timestamp` or `timestamptz` column as microseconds since 1970-01-01. A
 `Duration` reads into `bigint` as its count, without the unit. A `Utf8` column
 reads into `bytea`. A `Binary` column reads into `text`, `varchar`, `json`,
 `jsonb`, or a `numeric` declared without a precision or with one above 38. It
-does not read into a `numeric(p,s)` with `p` up to 38. A `LargeUtf8`,
-`LargeBinary` or `Null` column is refused for every target.
+does not read into a `numeric(p,s)` with `p` up to 38. A `Null` column is
+refused for every target.
+
+The large and view layouts of strings and binaries read as their 32-bit
+layouts do (#2119). A `large_string` or `string_view` column reads as a `Utf8`
+column does. A `large_binary` or `binary_view` column reads as a `Binary` column
+does. A `large_list` column reads as a `List` column does. The large layouts
+carry 64-bit offsets. A view column holds a 16-byte view per value. A value of
+12 bytes or fewer sits in the view itself. A longer one sits in one of the
+record batch's variadic buffers, and the view names the buffer and the offset.
+A run-end encoded column reads into whatever its values would read into, at any
+depth. Each value is the value of its run, NULL included. The run ends can be
+`int16`, `int32` or `int64`. polars writes the large layouts by default, and
+recent pyarrow and DuckDB write the views.
+
+The reader refuses these with `XX001`:
+
+- an offset that runs past its buffer, or offsets that decrease;
+- a view with a negative length, or one that names a buffer the batch lacks;
+- a view that reads past the end of its buffer, or whose prefix is unlike its
+  data;
+- a negative variadic buffer count;
+- run ends that are not positive and strictly increasing, or a last run end
+  below the array's length;
+- a run-end encoded array whose length is not its parent's. So a batch's
+  declared length bounds the rows a small file can expand to.
 
 The reader checks a field's type against the target column even when the
 field has no type table (#2186). Such a field is refused with `42804` if the
@@ -1164,10 +1283,35 @@ A nested Arrow type the target column cannot hold is refused with `42804`, and
 the message names the column (#1932). An array column reads one `List` level.
 A `Map` reads into an array of a two-field composite. A list of lists, or a
 plain column, is refused for an array column. A list, map or struct is refused
-where the column, or an array's element type, is a scalar. A large list,
-fixed-size list, list view, union or run-end encoded column is refused for every
-column type. A file whose offsets run past
+where the column, or an array's element type, is a scalar. A fixed-size list,
+list view, large list view or union column is refused for every column type,
+and the message names the Arrow type. A file whose offsets run past
 its buffers is still refused with `XX001`.
+
+### pgcolumnar.read_arrow(path text) returns setof record
+
+Returns the rows of an Arrow IPC file at `path` without loading them into a
+table (#2121). The call needs a column definition list, as `read_parquet`'s
+does. The list binds to the file's fields by position, not by name: the
+first column reads the first field, whatever either is called. The list must
+have exactly as many columns as the file has fields; a different count is
+refused with `42804`. Each column's type follows the rules of `import_arrow`
+above for the matching field. A type that `import_arrow` does not read is
+refused with `0A000`. A field whose type the column cannot hold is refused
+with `42804`. A call without a column definition list is refused with `42601`.
+
+`path` can be a local file or an object-storage URL, as for `import_arrow`.
+The file can be in the stream or the file format, compressed or
+dictionary-encoded. The caller needs the `pg_read_server_files` role, as for
+`read_parquet`. The rows are collected before the first one is returned, in a
+tuplestore that spills to disk past `work_mem`. The function is `STRICT`.
+
+```sql
+SELECT pgcolumnar.export_arrow('events', '/tmp/events.arrow', 'file');
+SELECT count(*), max(amount)
+FROM pgcolumnar.read_arrow('/tmp/events.arrow')
+     AS t(id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz);
+```
 
 ### pgcolumnar.import_parquet(rel regclass, path text) returns bigint
 
@@ -1705,6 +1849,67 @@ to find them.
 -- read gamma then alpha, by id, in that order
 SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet', ARRAY[12, 7])
   AS t(g int, a int);
+```
+
+### pgcolumnar.read_parquet(path text, hive_partitioning boolean) returns setof record
+
+Returns the rows of a Parquet file, directory or glob as the one-argument form
+does. With `hive_partitioning` true it also reads Hive-style partition columns
+from the path (#2107). A tree written as `year=2024/region=eu/part-0.parquet`
+carries two column values in its directory names, and the files hold only the
+other columns. With `hive_partitioning` false the call reads as the one-argument
+form.
+
+`read_parquet(path text, match_by text, hive_partitioning boolean)` combines
+the two options: the partition columns read from the path, and the other
+columns bind as `match_by` says. Name the arguments, as in
+`read_parquet(path, match_by => 'name_ci', hive_partitioning => true)`.
+
+A declared column is a partition column when its name is the key of a
+`key=value` directory component below the path's root. The root is the path
+itself for a file, a directory or a prefix. For a glob it is the part before the
+directory that holds the first glob character, so `'/data/t/*/*.parquet'` has the
+root `/data/t/`. A component above the root does not set a column, and neither
+does a file named `col=value.parquet`. Keys are taken from every file the path
+names, and every file must then carry every one of them. A file without one is
+refused with `HV004`, and the message names the file. Keys that no declared
+column names are ignored.
+
+The value is percent-decoded first, so `us%2Fwest` reads as `us/west`.
+`__HIVE_DEFAULT_PARTITION__`, which Hive, Spark and pyarrow write for a null
+value, reads as NULL. The text is then converted with the declared type's input
+function. A value that does not convert raises that type's error, such as
+`22P02`. A context line names the column, the value and the file.
+
+A partition column has no file column, so the binding skips it. By name, it is
+never refused as missing (`42703`). By position, it does not count among the
+file's leaf columns. The other columns bind as in the one-argument form, by name
+unless `match_by` says otherwise, so they may come in any order.
+
+A partition column that the file also holds as a top-level column is refused
+with `42702`, naming the column and the file. The reader does not choose one of
+the two values. Under `match_by => 'name_ci'` the names compare without case, so
+a file column `Region` clashes with the key `region`, since `region` would bind
+it. The keys themselves match the declared names exactly. A declared column that
+is neither in the file nor a partition key gets the error it gets without
+`hive_partitioning`. That is `42703` by name and `42804` by position.
+
+`hive_partitioning` is off unless you turn it on, because a value read from a
+directory name changes the rows a query returns. With it off, a declared
+partition column is refused as a column the file lacks. The error has a context
+line that names the key and says to read it with `hive_partitioning => true`.
+
+`read_parquet` is a function, so it sees no predicate and reads every file. To
+skip the files that a predicate on a partition column excludes, use a foreign
+table with the `hive_partitioning` option.
+
+<!-- doc-run: needs: a Hive-partitioned Parquet tree -->
+```sql
+-- /data/sales/year=2024/region=eu/part-0.parquet holds (id, amount)
+SELECT year, region, sum(amount)
+  FROM pgcolumnar.read_parquet('/data/sales/*/*/*.parquet', hive_partitioning => true)
+       AS t(id bigint, amount int, year int, region text)
+ GROUP BY 1, 2;
 ```
 
 ### pgcolumnar.parquet_schema(path text) returns table(column_name text, data_type text, nullable bool, field_id int)
@@ -2359,16 +2564,23 @@ or a pattern, expanded the same way as a local path. For a remote server the
 endpoint and credentials come from the server and user-mapping options described
 in [Object storage](#object-storage).
 
-Table options: `path`, `match_by`, and `partition_columns` for a Hive-style
-layout. `match_by` is `name` (the default), `name_ci` or `position`, as for
-`read_parquet(path, match_by)`. By name, the table declares any subset of the
-file's columns, in any order (#2109). Any other value is refused with SQLSTATE
-HV024. `partition_columns` names the columns whose values come from `col=value`
-directory components rather than from the files. You declare these columns. pgColumnar does not infer
-them, because an incorrect value would change the rows that a query returns, with
-no message. A predicate on a partition column removes complete files before the
-reader opens them. The plan shows this as
-`Files Pruned`.
+Table options: `path`, `match_by`, and `partition_columns` or `hive_partitioning`
+for a Hive-style layout. `match_by` is `name` (the default), `name_ci` or
+`position`, as for `read_parquet(path, match_by)`. By name, the table declares any
+subset of the file's columns, in any order (#2109). Any other value is refused
+with SQLSTATE HV024. `partition_columns` names the columns whose values come from
+`col=value` directory components rather than from the files.
+`hive_partitioning 'true'` infers them instead (#2107). A declared column is then
+a partition column when its name is a key of a `key=value` directory component
+below the path. The section on `read_parquet(path, hive_partitioning => true)`
+gives the rules for the values, the null marker and the errors. The two options cannot both be set
+(`HV021`), and `hive_partitioning` takes a boolean (`HV024`). It is off by default,
+because an incorrect value would change the rows that a query returns, with no
+message. A partition column, declared or inferred, has no file column, so every
+`match_by` binding skips it, and the other columns bind as `match_by` says. A
+predicate on a partition column removes complete
+files before the reader opens them. The plan shows this as `Files Pruned`, and
+`Files` counts the files that opened.
 
 ```sql
 CREATE SERVER pq FOREIGN DATA WRAPPER pgcolumnar_parquet;
@@ -2379,6 +2591,10 @@ CREATE FOREIGN TABLE events_parquet (id bigint, customer_id int, amount numeric(
 -- events/dt=2026-01-01/region=eu/part-0.parquet
 CREATE FOREIGN TABLE events_p (id int, amount numeric(12,2), dt date, region text)
   SERVER pq OPTIONS (path '/data/events', partition_columns 'dt,region');
+
+-- the same tree, with dt and region inferred from the path
+CREATE FOREIGN TABLE events_h (id int, amount numeric(12,2), dt date, region text)
+  SERVER pq OPTIONS (path '/data/events', hive_partitioning 'true');
 
 SELECT sum(amount) FROM events_parquet WHERE ts >= '2026-01-01';
 
@@ -2447,20 +2663,21 @@ SELECT sum(amount) FROM events WHERE region = 'eu';
 
 ## Object storage
 
-The Parquet read and export functions, `export_arrow` and the Iceberg reader
-accept an object-storage URL wherever they accept a local path. So do the
+The Parquet read and export functions, `export_arrow`, `import_arrow`,
+`read_arrow` and the Iceberg reader accept an object-storage URL wherever they
+accept a local path. So do the
 `pgcolumnar_parquet` and `pgcolumnar_iceberg` foreign-data wrappers. The third
-wrapper, `pgcolumnar_iceberg_catalog`, takes no path. `import_arrow`,
+wrapper, `pgcolumnar_iceberg_catalog`, takes no path.
 `file_split_offsets`, `parallel_copy`, `read_avro_manifest` and
 `read_manifest_list` read local files only. Each of them refuses a URL in any of
 the schemes below with SQLSTATE 0A000 before it reads anything, for example
-`columnar: import_arrow does not read "s3://bucket/m.arrow"`. These URL schemes
+`columnar: parallel_copy does not read "s3://bucket/data.txt"`. These URL schemes
 are recognized:
 
 | Scheme | Meaning |
 | --- | --- |
 | `s3://bucket/key` | An S3 or S3-compatible object. The request is signed with AWS Signature Version 4. |
-| `s3a://bucket/key`, `s3n://bucket/key` | The Hadoop names for S3, matched in any case. The readers read them as `s3://bucket/key`: the Parquet functions, the `pgcolumnar_parquet` wrapper and the Iceberg reader. The exports refuse them with SQLSTATE 0A000, for example `columnar: export_parquet does not write "s3a://bucket/t.parquet"`, with a hint that names the `s3://` URL. The local-only functions above refuse them too. |
+| `s3a://bucket/key`, `s3n://bucket/key` | The Hadoop names for S3, matched in any case. The readers read them as `s3://bucket/key`: the Parquet functions, `import_arrow`, `read_arrow`, the `pgcolumnar_parquet` wrapper and the Iceberg reader. The exports refuse them with SQLSTATE 0A000, for example `columnar: export_parquet does not write "s3a://bucket/t.parquet"`, with a hint that names the `s3://` URL. The local-only functions above refuse them too. |
 | `gs://bucket/key` | A Google Cloud Storage object, read and written through the interoperable XML API. It signs with the same Signature Version 4 as `s3://`, so a GCS HMAC key is given as `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`. The endpoint defaults to `https://storage.googleapis.com` and the region to `auto`; set `AWS_ENDPOINT_URL` to override. |
 | `http://host[:port]/path` | A plain-HTTP object. The request carries no credential, but the data crosses the network in clear, so use it on a trusted network only. |
 | `https://host[:port]/path` | An HTTPS object. Available when the object-store module was built with OpenSSL. The server certificate is verified. |

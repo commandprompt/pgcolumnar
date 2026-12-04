@@ -868,7 +868,7 @@ pgcolumnar_rewrite_partial_groups(Relation rel, double minDeletedFraction,
 		pfree(groups);
 	}
 
-	ris = PgColumnarIndexInsertBegin(rel, false);
+	ris = PgColumnarIndexInsertBegin(rel);
 	foreach(lc, cands)
 	{
 		RewriteCandidate *c = (RewriteCandidate *) lfirst(lc);
@@ -1209,7 +1209,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	tuplesort_performsort(tsort);
 
 	/* write the sorted rows back as fresh groups, with online index maintenance */
-	ris = PgColumnarIndexInsertBegin(rel, false);
+	ris = PgColumnarIndexInsertBegin(rel);
 
 	/*
 	 * Each group written below records the newest source among every listed
@@ -1363,6 +1363,7 @@ cluster_verb_validate(FunctionCallInfo fcinfo, const char *curve,
 
 	rel = table_open(relid, lockmode);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, lockmode);
@@ -1558,6 +1559,7 @@ pgcolumnar_compact_rewrite(PG_FUNCTION_ARGS)
 
 	rel = table_open(relid, ShareUpdateExclusiveLock);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, ShareUpdateExclusiveLock);
@@ -1797,7 +1799,7 @@ pgcolumnar_merge_small_groups_rel(Relation rel, double minFill)
 		memcpy(sorted, groups, sizeof(uint64) * ngroups);
 		qsort(sorted, ngroups, sizeof(uint64), uint64_cmp_asc);
 		lock_rewrite_groups(rel, storageId, sorted, ngroups);
-		ris = PgColumnarIndexInsertBegin(rel, false);
+		ris = PgColumnarIndexInsertBegin(rel);
 		for (r = 0; r < nruns; r++)
 			retired += merge_run(rel, ris, storageId, groups + runStart[r],
 								 firstRows + runStart[r], rowCounts + runStart[r],
@@ -1829,6 +1831,7 @@ pgcolumnar_merge_small_groups(PG_FUNCTION_ARGS)
 
 	PgColumnarRequireTableOwnerByOid(relid);
 	rel = table_open(relid, ShareUpdateExclusiveLock);
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, ShareUpdateExclusiveLock);
@@ -2088,6 +2091,66 @@ cluster_key_fn(const char *curve)
 
 
 /*
+ * PgColumnarRefusePartitioned
+ *		A partitioned table has no storage of its own, so a verb that needs a
+ *		columnar table's storage refuses it here (#2337). Each caller runs its
+ *		privilege check first, so a role that may not read the table is refused
+ *		by that check and learns nothing about the table's layout. The code is
+ *		42809, as every other refusal of a table that is not columnar. The
+ *		verbs and exports of #2348 call it too, each after its own check, and
+ *		so do drop_projection, read_projection and reconstruct_via_projection
+ *		(#2352).
+ */
+/*
+ * The pg_partition_tree argument a partition hint names: the table
+ * schema-qualified always. stats and the other definer functions run with
+ * search_path pinned to pg_catalog, where an unqualified name would not
+ * resolve, and a hint should read the same whoever calls it.
+ */
+static char *
+partition_tree_argument(Oid relid)
+{
+	return quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)),
+														 get_rel_name(relid)));
+}
+
+void
+PgColumnarRefusePartitioned(Oid relid)
+{
+	if (get_rel_relkind(relid) != RELKIND_PARTITIONED_TABLE)
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+			 errmsg("relation \"%s\" is a partitioned table", get_rel_name(relid)),
+			 errdetail("A partitioned table has no storage of its own."),
+			 errhint("Call it on each partition; pg_partition_tree(%s) lists them.",
+					 partition_tree_argument(relid))));
+}
+
+/*
+ * PgColumnarRefusePartitionedImport
+ *		import_arrow's refusal of a partitioned table (#2352). It reads as
+ *		import_parquet's refusal of a relation with no storage, the same
+ *		SQLSTATE, message and detail, and adds the hint that names the
+ *		partitions and the INSERT that routes rows to them. The caller runs its
+ *		privilege checks first, as for PgColumnarRefusePartitioned.
+ */
+void
+PgColumnarRefusePartitionedImport(Oid relid)
+{
+	if (get_rel_relkind(relid) != RELKIND_PARTITIONED_TABLE)
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+			 errmsg("cannot import into relation \"%s\"", get_rel_name(relid)),
+			 errdetail("It has no storage of its own."),
+			 errhint("Import into each partition, which pg_partition_tree(%s) lists, or INSERT into it from pgcolumnar.read_arrow, which routes each row to its partition.",
+					 partition_tree_argument(relid))));
+}
+
+/*
  * pgcolumnar_relation_storageid
  *		SQL: columnar.get_storage_id(regclass) -> bigint. Reads the relation's
  *		metapage and returns its storage id (spec 3), so SQL-level functions
@@ -2117,6 +2180,8 @@ pgcolumnar_relation_storageid(PG_FUNCTION_ARGS)
 	rel = try_relation_open(relid, AccessShareLock);
 	if (rel == NULL)
 		PG_RETURN_NULL();
+
+	PgColumnarRefusePartitioned(relid);
 
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
@@ -3043,6 +3108,7 @@ pgcolumnar_vacuum(PG_FUNCTION_ARGS)
 
 	rel = table_open(relid, AccessExclusiveLock);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, AccessExclusiveLock);
@@ -3223,6 +3289,7 @@ pgcolumnar_vacuum_sorted(PG_FUNCTION_ARGS)
 
 	rel = table_open(relid, AccessExclusiveLock);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, AccessExclusiveLock);
@@ -3486,6 +3553,13 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	int			i;
 
 	PgColumnarRequireTableOwnerByOid(relid);
+
+	/*
+	 * Before the retention: a partitioned parent USING pgcolumnar may hold a
+	 * retention as a default for its new partitions, and one that does not was
+	 * told it has none, with a hint to declare one that set_options refuses.
+	 */
+	PgColumnarRefusePartitioned(relid);
 
 	if (!PgColumnarReadTtl(relid, &ttlColumn, &ttlInterval))
 		ereport(ERROR,
@@ -3831,6 +3905,7 @@ pgcolumnar_compact(PG_FUNCTION_ARGS)
 	/* the lazy lock: concurrent reads and writes are allowed during compaction */
 	rel = table_open(relid, ShareUpdateExclusiveLock);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, ShareUpdateExclusiveLock);
@@ -4046,6 +4121,7 @@ pgcolumnar_truncate(PG_FUNCTION_ARGS)
 
 	/* serialize with other lazy maintenance (compact/recluster also take SUEL) */
 	rel = table_open(relid, ShareUpdateExclusiveLock);
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, ShareUpdateExclusiveLock);

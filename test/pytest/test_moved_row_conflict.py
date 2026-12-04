@@ -132,6 +132,88 @@ def _late_rows(dsn, r):
                      [f"INSERT INTO {t} VALUES (70, 70)", _rewrite_of("pgcolumnar", "recluster", t)])
 
 
+KF_SETUP = """
+CREATE FUNCTION kf_count() RETURNS trigger LANGUAGE plpgsql AS $f$
+DECLARE n bigint;
+BEGIN
+  BEGIN
+    EXECUTE format('SELECT count(*) FROM %I', TG_TABLE_NAME) INTO n;
+  EXCEPTION WHEN raise_exception THEN NULL;
+  END;
+  RETURN NEW;
+END $f$;
+"""
+
+
+def _xid_of(dsn, pid):
+    return _one(dsn, f"SELECT backend_xid FROM pg_stat_activity WHERE pid = {pid}")
+
+
+def _kept(dsn, t, am):
+    """A kept flush's rows, moved (#2360). Writer W takes its id, then O takes one and stays
+    open, then W inserts: the trigger's EXCEPTION block counts the table, which flushes W's
+    buffer under the block (#1360), so the block's id is newer than O's. A REPEATABLE READ
+    snapshot taken while O runs has xmin O; the rows are moved; the snapshot runs DO NOTHING
+    on row 302. -> (outcome|row 302's count:min(v), W, O, block, snapshot xmin, ctid before)."""
+    _fresh(dsn, t, am)
+    _run(dsn, f"CREATE TRIGGER kf AFTER INSERT ON {t} FOR EACH ROW EXECUTE FUNCTION kf_count()")
+    w = psycopg.connect(dsn, autocommit=True)
+    o = psycopg.connect(dsn, autocommit=True)
+    try:
+        w.execute("BEGIN")
+        w.execute("SELECT txid_current()")
+        xw = _xid_of(dsn, w.info.backend_pid)
+        o.execute("BEGIN")
+        o.execute("SELECT txid_current()")
+        xo = _xid_of(dsn, o.info.backend_pid)
+        try:
+            w.execute(f"INSERT INTO {t} SELECT g, g FROM generate_series(301, 310) g")
+            w.execute("COMMIT")
+        except psycopg.Error as exc:
+            print(f"-- writer failed: {str(exc).splitlines()[0]}")
+            w.rollback()
+        blk = ""
+        if am == "pgcolumnar":
+            blk = _one(dsn, "SELECT max(xmin::text::bigint) FROM pgcolumnar.row_group "
+                            f"WHERE storage_id = pgcolumnar.get_storage_id('{t}')")
+        _run(dsn, f"DELETE FROM {t} WHERE id BETWEEN 305 AND 310")
+        c0 = _one(dsn, f"SELECT ctid FROM {t} WHERE id = 302")
+        racer = psycopg.connect(dsn, autocommit=True)
+        try:
+            racer.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            racer.execute("SELECT 1")
+            sx = _one(dsn, f"SELECT backend_xmin FROM pg_stat_activity WHERE pid = {racer.info.backend_pid}")
+            _run(dsn, _rewrite_of(am, "compact", t))
+            try:
+                racer.execute(f"INSERT INTO {t} VALUES (302, 0) ON CONFLICT DO NOTHING")
+                racer.execute("COMMIT")
+                got = "ok"
+            except psycopg.Error as exc:
+                racer.rollback()
+                got = exc.sqlstate or query_error(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
+        finally:
+            racer.close()
+    finally:
+        o.close()
+        w.close()
+    row = _one(dsn, f"SELECT count(*) || ':' || min(v) FROM {t} WHERE id = 302")
+    return f"{got}|{row}", xw, xo, blk, sx, c0
+
+
+def _kept_rows(dsn, r):
+    _run(dsn, KF_SETUP)
+    r["kept heap"] = _kept(dsn, "kh", "heap")[0]
+    got, xw, xo, blk, sx, c0 = _kept(dsn, "kc", "pgcolumnar")
+    try:
+        ordered = int(xw) < int(sx) <= int(xo) < int(blk)
+    except ValueError:
+        ordered = False
+    r["kept order"] = ("ordered" if ordered else
+                       f"writer [{xw}], snapshot xmin [{sx}], open [{xo}], block [{blk}]")
+    r["kept moved"] = "moved" if c0 and _one(dsn, "SELECT ctid FROM kc WHERE id = 302") != c0 else f"not moved: {c0}"
+    r["kept"] = got
+
+
 def _merge_small_groups(dsn, r):
     """600 autocommit single-row INSERTs, VACUUMed all-visible, then merge_small_groups (#2254)."""
     _run(dsn, "DROP TABLE IF EXISTS sg", "CREATE TABLE sg (id int PRIMARY KEY, v int) USING pgcolumnar",
@@ -271,6 +353,7 @@ def mr(pgc_cluster):
         r = {}
         _headline(dsn, r)
         _late_rows(dsn, r)
+        _kept_rows(dsn, r)
         _merge_small_groups(dsn, r)
         _others(dsn, r)
         _wraparound(pgc_cluster, r)
@@ -334,6 +417,27 @@ def test_late_row_moved_by_recluster_still_fails(mr, expect):
 def test_old_row_beside_a_late_row_fails_conservatively(mr, expect):
     expect.text(mr["lr5"], "40001",
                 "an old row recluster moved beside a row committed after the snapshot fails too (40001), conservatively")
+
+
+# ---- a kept flush's rows: the source is the writer, not the flush's block (#2360) -----------
+
+def test_heap_control_kept_flush_row_vacuum_does_not_fail(mr, expect):
+    expect.text(mr["kept heap"], "ok|1:302",
+                "heap control (kept flush): a concurrent VACUUM does not make DO NOTHING on a row from a kept flush fail")
+
+
+def test_kept_flush_ids_are_ordered_around_the_snapshot(mr, expect):
+    expect.text(mr["kept order"], "ordered",
+                "premise (kept flush): the writer took its id before a transaction still running at the snapshot, and the flush's block took a newer one (writer < snapshot xmin <= that transaction < block)")
+
+
+def test_kept_flush_row_moved(mr, expect):
+    expect.text(mr["kept moved"], "moved", "premise (kept flush): compact_rewrite moved row 302 to a new row number")
+
+
+def test_do_nothing_skips_a_moved_kept_flush_row(mr, expect):
+    expect.text(mr["kept"], "ok|1:302",
+                "REPEATABLE READ: DO NOTHING on a row from a kept flush that compact_rewrite moved skips, as heap does, though the flush's block took its id after the snapshot's xmin")
 
 
 # ---- merge_small_groups moves rows too ----------------------------------------------------

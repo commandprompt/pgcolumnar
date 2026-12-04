@@ -607,26 +607,30 @@ def test_reindex_reclaims_the_entries_of_rows_no_snapshot_sees(pgc_conn, expect)
                 "REINDEX after a committed delete of most rows reclaims their entries, as heap's does")
 
 
-def test_the_documented_refusals_change_nothing(pgc_conn, expect):
-    """Each is refused where it is chosen, as limitations.md says, and nothing is left
-    changed by the attempt (#1341 items 44, 51, 77). A failed concurrent build leaves
-    its index behind, marked invalid, as core does for any such failure."""
-    def state(sql):
-        try:
-            with pgc_conn.cursor() as cur:
-                cur.execute(sql)
-            return "ok"
-        except psycopg.Error as e:
-            return e.sqlstate or "?"
-
-    count = "SELECT count(*) || '|' || sum(a) FROM rf"
+def test_create_index_concurrently_leaves_a_valid_index(pgc_conn, expect):
+    """The documented refusals (#1341 items 44, 51, 77) are all gone: unlogged tables until
+    #2105 (test_unlogged.py), ALTER TABLE ... SET TABLESPACE until #2102
+    (test_set_tablespace.py). CREATE INDEX CONCURRENTLY was refused in the
+    index_validate_scan callback until #2099, and left an invalid index behind. Its line
+    is now the contract the callback holds: a valid index that an index-only scan answers
+    through. test_index_concurrently.py has the writes in each phase."""
     with pgc_conn.cursor() as cur:
         cur.execute("CREATE TABLE rf (a int) USING pgcolumnar")
         cur.execute("INSERT INTO rf SELECT g FROM generate_series(1, 5000) g")
-    # Unlogged tables were refused here too, until #2105; test_unlogged.py has them.
-
-    # ALTER TABLE ... SET TABLESPACE moves a columnar table since #2102: test_set_tablespace.py.
-
-    expect.text(f"{state('CREATE INDEX CONCURRENTLY rf_cic ON rf (a)')}|"
-                f"{_one(pgc_conn, 'SELECT indisvalid FROM pg_index WHERE indexrelid = ' + repr('rf_cic') + '::regclass')}",
-                "0A000|False", "CREATE INDEX CONCURRENTLY is refused (0A000), and the index it leaves is marked invalid")
+        cur.execute("DELETE FROM rf WHERE a % 7 = 0")
+    built = _state(pgc_conn, "CREATE INDEX CONCURRENTLY rf_cic ON rf (a)")
+    valid = _one(pgc_conn, "SELECT CASE WHEN indisvalid THEN 't' ELSE 'f' END FROM pg_index "
+                           "WHERE indexrelid = 'rf_cic'::regclass") if built == "ok" else ""
+    ios = ("SET enable_seqscan = off", "SET enable_bitmapscan = off", "SET pgcolumnar.enable_custom_scan = off")
+    with pgc_conn.cursor() as cur:
+        for s in ios:
+            cur.execute(s)
+        cur.execute("EXPLAIN (COSTS OFF) SELECT count(*) FROM rf WHERE a > 0")
+        used = [m.group(0) for (line,) in cur.fetchall()
+                for m in [re.search(r"Index Only Scan using [a-z_]+", line)] if m]
+        cur.execute("SELECT count(*) FROM rf WHERE a > 0")
+        found = cur.fetchone()[0]
+        for s in ("enable_seqscan", "enable_bitmapscan", "pgcolumnar.enable_custom_scan"):
+            cur.execute(f"RESET {s}")
+    expect.text(f"{built}|{valid}|{used[0] if used else ''}|{found}", "ok|t|Index Only Scan using rf_cic|4286",
+                "CREATE INDEX CONCURRENTLY on a columnar table leaves a valid index, and an index-only scan through it counts every row")

@@ -169,6 +169,8 @@ PAGES = (
      "page index: n IS NULL AND id BETWEEN 10000 AND 11999 skips pages"),
     ("SELECT * FROM pi2 WHERE id = 5", "page index: on version 2 data pages compressed with zstd, id = 5 skips pages"),
     ("SELECT id FROM pil WHERE id = 5", "page index: without the list column, id = 5 skips pages"),
+    ("SELECT n, u FROM pid WHERE id BETWEEN 49990 AND 50010",
+     "page index, dropped column before the projection: id BETWEEN 49990 AND 50010 skips pages"),
 )
 
 # the columns, the heap copy and the predicate each broken file is read with
@@ -196,6 +198,12 @@ MALFORMED = (
     ("m_bloom_algo", "bl", "malformed bloom filter: an algorithm other than BLOCK"),
 )
 
+
+# A projection past a dropped column (#2353): the rows above select t::text, a
+# whole-row reference that decodes every column, so these name the columns, and the
+# page selection and the skipped-row walk must find each by its attribute.
+PID_SEL = "string_agg(id || ':' || coalesce(n::text, '-') || ':' || u, ',' ORDER BY id)"
+PILD_SEL = "string_agg(id || ':' || coalesce(tags::text, '-'), ',' ORDER BY id)"
 
 MD5 = "SELECT md5(coalesce(string_agg(t::text, '|' ORDER BY t::text), '')) || ' ' || count(*) FROM {} t WHERE {}"
 
@@ -307,6 +315,12 @@ def psi(pgc_cluster, server_dir):
         _run(dsn, "CREATE SERVER pq FOREIGN DATA WRAPPER pgcolumnar_parquet")
         for name, cols, f in TABLES:
             _run(dsn, f"CREATE FOREIGN TABLE {name} ({cols}) SERVER pq OPTIONS (path '{w}/{f}.parquet')")
+        _run(dsn, f"CREATE FOREIGN TABLE pid (id int8, gone int4, s text COLLATE \"C\", n int8, f float8, "
+                  f"d date, ts timestamp, u int4, pad text) SERVER pq OPTIONS (path '{w}/pi.parquet')")
+        _run(dsn, "ALTER FOREIGN TABLE pid DROP COLUMN gone")
+        _run(dsn, f"CREATE FOREIGN TABLE pild (id int8, gone int4, tags int4[]) "
+                  f"SERVER pq OPTIONS (path '{w}/pil.parquet')")
+        _run(dsn, "ALTER FOREIGN TABLE pild DROP COLUMN gone")
         for heap, src in HEAPS:
             _run(dsn, f"CREATE TABLE {heap} AS SELECT * FROM {src}")
         _run(dsn, "CREATE COLLATION IF NOT EXISTS ci (provider = icu, locale = 'und-u-ks-level2', "
@@ -331,6 +345,11 @@ def psi(pgc_cluster, server_dir):
         r["counts"] = {name: _explain(dsn, q.format(fr5=fr5), label) for label, q, _, name in COUNTS}
         r["pages"] = {name: _explain(dsn, q, "Pages Skipped") for q, name in PAGES}
         r["list pages"] = _explain(dsn, "SELECT * FROM pil WHERE id = 5", "Pages Skipped")
+        r["dropped list pages"] = _explain(dsn, "SELECT id, tags FROM pild WHERE id IN (5, 6)", "Pages Skipped")
+        r["dropped rows"] = (_value(dsn, f"SELECT {PID_SEL} FROM pid WHERE id BETWEEN 49990 AND 50010"),
+                             _value(dsn, f"SELECT {PID_SEL} FROM pih WHERE id BETWEEN 49990 AND 50010"))
+        r["dropped list rows"] = (_value(dsn, f"SELECT {PILD_SEL} FROM pild WHERE id IN (5, 6)"),
+                                  _value(dsn, f"SELECT {PILD_SEL} FROM pilh WHERE id IN (5, 6)"))
         r["removed"] = _explain(dsn, "SELECT * FROM pi WHERE id = 5", "Rows Removed by Filter")
         r["malformed"] = {name: _outcome(dsn, w / f"{f}.parquet", BROKEN[kind][0], BROKEN[kind][1],
                                          BROKEN[kind][2].format(fr5=fr5))
@@ -487,6 +506,37 @@ def test_psi_list_column_no_selection(request, expect):
         got = r["list pages"]
         expect.text("none" if got is None else str(got), "none",
                     "page index: with a list column in the projection, no page selection is made")
+
+
+def _taken(v):
+    return query_error("the query returned no value") if v is None else str(v)
+
+
+def test_psi_dropped_column_rows(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        foreign, heap = r["dropped rows"]
+        expect.text(_taken(foreign), _taken(heap),
+                    "page index, dropped column before the projection: id BETWEEN 49990 AND 50010 "
+                    "reads n and u as the full scan does")
+
+
+def test_psi_dropped_column_list_no_selection(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        got = r["dropped list pages"]
+        expect.text("none" if got is None else str(got), "none",
+                    "page index, dropped column before a list column: with the list in the projection, "
+                    "no page selection is made")
+
+
+def test_psi_dropped_column_list_rows(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        foreign, heap = r["dropped list rows"]
+        expect.text(_taken(foreign), _taken(heap),
+                    "page index, dropped column before a list column: id IN (5, 6) reads the list "
+                    "as the full scan does")
 
 
 def test_psi_page_index_removes_fewer_rows(request, expect):

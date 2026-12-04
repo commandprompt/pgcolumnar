@@ -442,7 +442,23 @@ behaviour, the source of that number is named.
 - [394. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#394-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
 - [395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys](#395-test_cluster_key_typespy-cluster-and-recluster-accept-text-uuid-and-numeric-keys)
 - [396. test_cursor_rewrite_in_use.py: a verb that moves or retires row groups refuses a table an open cursor reads](#396-test_cursor_rewrite_in_usepy-a-verb-that-moves-or-retires-row-groups-refuses-a-table-an-open-cursor-reads)
-- [397. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned](#397-test_current_ofpy-update-and-delete--where-current-of-change-exactly-the-row-a-columnar-cursor-returned)
+- [397. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path](#397-test_parquet_hive_partitioningpy-hive-partition-columns-inferred-from-the-path)
+- [398. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table](#398-test_index_concurrentlypy-create-index-concurrently-and-reindex-concurrently-on-a-columnar-table)
+- [399. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files](#399-test_arrow_import_codecpy-import_arrow-reads-compressed-and-dictionary-encoded-arrow-files)
+- [400. test_arrow_import_layouts.py: import_arrow reads the large, view and run-end encoded Arrow layouts](#400-test_arrow_import_layoutspy-import_arrow-reads-the-large-view-and-run-end-encoded-arrow-layouts)
+- [401. test_arrow_file_format.py: export_arrow writes the Arrow IPC file format](#401-test_arrow_file_formatpy-export_arrow-writes-the-arrow-ipc-file-format)
+- [402. test_arrow_read.py: read_arrow reads an Arrow file in place](#402-test_arrow_readpy-read_arrow-reads-an-arrow-file-in-place)
+- [403. test_arrow_remote.py: import_arrow and read_arrow read from object storage](#403-test_arrow_remotepy-import_arrow-and-read_arrow-read-from-object-storage)
+- [404. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly](#404-test_partitioned_entry_pointspy-entry-points-that-need-a-columnar-table-refuse-a-partitioned-one-clearly)
+- [405. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute](#405-test_iceberg_fdw_projectionpy-and-test_parquet_skip_indexpy-the-projection-mask-is-indexed-by-attribute)
+- [406. test_trigger_buffered_rows.py: a row trigger deletes or updates a row its own statement inserted](#406-test_trigger_buffered_rowspy-a-row-trigger-deletes-or-updates-a-row-its-own-statement-inserted)
+- [407. test_utility_aborted_block.py: COMMIT or ROLLBACK of an aborted transaction block passes through the utility hook](#407-test_utility_aborted_blockpy-commit-or-rollback-of-an-aborted-transaction-block-passes-through-the-utility-hook)
+- [408. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table](#408-test_system_columnspy-xmin-xmax-cmin-and-cmax-on-a-columnar-table)
+- [409. test_partitioned_entry_points.py: read_projection, reconstruct_via_projection and import_arrow refuse a partitioned table with a hint](#409-test_partitioned_entry_pointspy-read_projection-reconstruct_via_projection-and-import_arrow-refuse-a-partitioned-table-with-a-hint)
+- [410. test_import_constraints.py: import_arrow and import_parquet apply NOT NULL, CHECK and the partition constraint](#410-test_import_constraintspy-import_arrow-and-import_parquet-apply-not-null-check-and-the-partition-constraint)
+- [411. test_import_triggers.py: import_arrow and import_parquet fire the triggers and check the foreign keys COPY FROM does](#411-test_import_triggerspy-import_arrow-and-import_parquet-fire-the-triggers-and-check-the-foreign-keys-copy-from-does)
+- [412. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar](#412-test_rollup_partitionedpy-rollups-over-a-partitioned-table-whose-partitions-are-columnar)
+- [413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned](#413-test_current_ofpy-update-and-delete--where-current-of-change-exactly-the-row-a-columnar-cursor-returned)
 
 ## 1. How to read a test in here
 
@@ -903,7 +919,6 @@ the property worth having: it proves the three are distinguishable rather than
 subsumed, which "something went red" cannot.
 | `test_ordered_rows_both_empty_names_its_own_refusal` | the sequence oracle's both-empty refusal, pinned to ITS message |
 | `test_ordering_observable_both_empty_names_its_own_refusal` | the premise check's both-empty refusal, pinned to ITS message |
-| `test_refusal_itself_refuses_an_empty_pattern_list` | the new helper must not become the defect it removes |
 
 The two ordered-oracle rows are the subsumption case in its purest form. Both
 guards refuse a both-empty comparison, and so does `rows()` underneath them, so an
@@ -1453,6 +1468,10 @@ many times.
 | `test_the_document_states_no_totals_for_a_merge_to_get_wrong` | the totals line must not come back; its absence is a decision, not an accident |
 | `test_no_test_name_is_defined_twice_in_the_corpus` | the premise the set-equality argument needs: names must be unique |
 | `test_a_name_defined_in_two_files_is_caught` | **removal proof**: the shape that defeats the argument, on a fixture |
+| `test_no_row_appears_twice_in_the_document` | a row that appears twice, name and description alike, is a copy a restate can leave behind. Every row whose first cell starts with a backticked name counts: one name, several, a name and a note, a file or a helper. One row per check under a repeated name is the layout, not a copy |
+| `test_a_row_that_appears_twice_is_caught` | **removal proof**: an identical row named, a cell of several names included; the one-row-per-check layout, a repeated table header and prose as **control** |
+| `test_every_table_row_is_whole` | every line that starts a table row ends one: it ends with `|` and has a cell, so no row is split over two lines with a fragment of code where its description should be (four rows of section 380 were) |
+| `test_a_split_row_is_caught` | **removal proof**: a row cut after a fragment and closed by a lone `|` on the next line is named, both lines; a fenced code block holding such lines, a one-column row and a separator as **control** |
 | `test_the_corpus_counts_are_reported_rather_than_written` | the counts move to the run's output, where they cannot go stale |
 | `test_a_fully_documented_corpus_reports_nothing_missing` | **control**: no false positive on a complete document |
 | `test_an_undocumented_test_is_named_rather_than_passed_over` | the exact shape that shipped: file named, one test inside it not |
@@ -2050,6 +2069,19 @@ answered "no" for a suite that plainly calls `pgc_summary`. It is a race, so it
 reproduces on long files and not short ones -- it passed every fixture and failed only
 on the real population, naming two of the longest suites. Selftest 040 carries the same
 story from #473 and #476.
+
+
+### `test_every_suite_that_moves_the_object_store_module_runs_alone`
+
+The runner installs once per major and runs the suites in parallel against that one
+install. A suite that moves `pgcolumnar_objstore.so` aside for its module-absent arm
+takes the module from every suite running at that moment, and the failure lands in
+whichever of them loaded it then. On #2343's CI (`a7c6146f`), `arrow_remote` did that,
+and `arrow_import` and `objstore_sink_write` went red. Membership is derived from each
+suite's text (it names the module file and runs `mv` outside a comment), and checked
+through the runner's own `runs_alone`. A premise requires the detector to find
+`objstore_module` and `objstore_stash_recovery`, so a detector that finds nothing
+cannot pass vacuously.
 
 ## 15. test_harness_deps.py: the harness must self-test without a database
 
@@ -4276,6 +4308,9 @@ the SQLSTATE through `psql -v VERBOSITY=sqlstate`.
 | `test_a_role_with_select_still_reads` | THE CONTROL: a bar that refused everyone is not a fix |
 | `test_a_policy_restricted_caller_is_refused` | RLS, as `0A000` rather than a phrase |
 | `test_the_acl_is_checked_before_rls_so_no_privilege_discloses_no_rls_state` | the second ordering |
+| `test_the_write_helpers_premises` | premise, run by the role itself: `t_prjdml` holds SELECT, INSERT, UPDATE and DELETE on its table and does not own it, and the table declares one projection |
+| `test_a_non_owner_with_full_dml_grants_is_refused` | `add_projection` and `drop_projection` refuse that role with `42501`: their owner check, which no DML grant satisfies |
+| `test_the_refused_write_helper_did_no_work` | and the refused call declared no projection, or left the declared one in place |
 
 The second is a correction `src/columnar_vacuum.c` records being made in review. Neither
 had a test in either harness.
@@ -4294,6 +4329,13 @@ Five mutations, each asserted to apply at both call sites before the run:
 
 The fourth row is the one that says the ordering arms measure an ordering rather than the
 presence of a check. The fifth is the disclosure itself, printed.
+
+The write helpers' arms came with #2348's review. That change moved `add_projection`'s
+owner check ahead of its type check, and no arm on an ordinary columnar table held the
+check. Removal proof, a `make clean` build on PG 18 with assertions, the same names red in
+both harnesses: without `add_projection`'s `PgColumnarRequireTableOwnerByOid` call, its two
+arms go red, and the role declares a projection. Without `drop_projection`'s, its two go
+red, and the role drops one.
 
 ## 36. test_compare_to_bash.py: the parity tool reads the NAME
 
@@ -7565,7 +7607,7 @@ The pytest twin of `test/import_export_privilege.sh` (#559, #566), with the para
 
 `parallel_copy` and `parallel_export_parquet` always checked INSERT and SELECT, and nothing asked them. Their loaders and workers skip the executor's permission check, so that check is the only one.
 
-`import_arrow` and `parallel_copy` refuse an object-storage URL with 0A000 (#1886), but only after the INSERT check, so the attacker gets 42501 for an `s3://` URL as for a local path.
+`parallel_copy` refuses an object-storage URL with 0A000 (#1886), and `import_arrow` reads one through the object-store module (#2121), each only after the INSERT check, so the attacker gets 42501 for an `s3://` URL as for a local path.
 
 ### Every test
 
@@ -7573,7 +7615,7 @@ The pytest twin of `test/import_export_privilege.sh` (#559, #566), with the para
 | --- | --- |
 | `test_the_premises_isolate_the_table_acl` | the attacker logs in, holds both server-file roles, schema USAGE and EXECUTE, and nothing on `victim`; `victim` has its rows; the attacker's own source files exist |
 | `test_a_table_the_caller_holds_no_grant_on_is_refused` | the seven deny arms, serial and parallel, in the shell's order; then `victim` keeps exactly its rows and no file of it was written |
-| `test_a_remote_url_is_refused_only_after_the_insert_check` | (#1886) `import_arrow checks INSERT before it refuses a remote URL (#1886)` and `parallel_copy checks INSERT before it refuses a remote URL (#1886)`: the attacker gets "42501 permission denied for table victim" for an `s3://` URL, not 0A000 |
+| `test_a_remote_url_is_refused_only_after_the_insert_check` | (#1886) `import_arrow checks INSERT before it refuses a remote URL (#1886)` and `parallel_copy checks INSERT before it refuses a remote URL (#1886)`: the attacker gets "42501 permission denied for table victim" for an `s3://` URL, not 0A000, and since #2121, when `import_arrow` reads such a URL, nothing is fetched for that caller |
 | `test_the_owner_is_not_refused` | the owner's own exports, storage id and import are not refused |
 | `test_the_owner_runs_the_parallel_twins` | the owner's `parallel_copy` loads its 50 rows, and its `parallel_export_parquet` writes some |
 
@@ -7606,7 +7648,7 @@ The pytest twin of `test/fdw_plan_privilege.sh`. A planner estimate is visible t
 
 ## 108. test_arrow_import.py: import_arrow round trips, reads a foreign file, and refuses what it cannot decode
 
-The pytest twin of `test/arrow_import.sh` (ported for #1341), every check by the shell's name. A 16-column table survives export and import exactly (a set hash on both sides), non-finite dates and NaN numerics arrive as null, and a non-columnar target and a column-count mismatch are refused by SQLSTATE. A pyarrow-written file imports with its values, in the IPC stream format, the IPC file format (also without the optional end-of-stream marker before its footer) and Feather v2 (#1806); lengths larger than the file are refused before they are allocated, and a footer length that is negative or larger than the file is refused, not read as an empty file; nanosecond values are floored to the microsecond and the loss is reported once, counted in VALUES (two columns, so values and rows differ), never refused; a dictionary batch and a compressed body are refused by SQLSTATE and message; every Arrow date, time and timestamp carrier and unit decodes to the instant it holds or is refused 22008, a file whose declared type does not match its column is refused 42804, and nested units are honoured. An import maintains plain, unique (23505 on a second import) and partial indexes, and a FIFO is refused rather than hung. An import into a table with a projection keeps the server up and fills the projection, with and without set_options (#2092); before, the projection flush at the end of the statement read a catalog with no registered snapshot and an assert build aborted. An object-storage URL is refused 0A000, naming the function and the URL, after the INSERT check and before the target's kind is checked (#1886), and so are `s3a://` and `s3n://` URLs in any case (#1918). A nested Arrow type whose shape the target cannot hold is refused 42804, naming the column, before any buffer is bounds-checked (#1932): a list of lists, a list of structs, a list of maps, a large list and a plain int64 into `bigint[]`, and a large list into `bigint`. Before, the first four were refused as malformed (XX001) and the large list imported wrong arrays. The controls are a `list<int64>` into `bigint[]` and a map into an array of a composite, which still import, and a `list<int64>` whose last offset runs past its value buffer, which is still XX001. A binary or string column in a layout the decoders do not read is refused 42804, naming the column and the Arrow type (#2097): a large binary into `bytea`, a large string into `text` or inside a list into `text[]`, and a string view and a binary view. Before, a one-row large binary imported as an empty `bytea`, a large string imported wrong strings, and the views were refused as malformed (XX001). The control is a plain binary and a plain string file, which still import with their values. A scalar Arrow column of another type family than its target is refused 42804 by type (#2082): float64 into `bigint`, int64 into `float8`, a decimal into `uuid`, a string into `bigint` and a list of float64 into `bigint[]`, among others. Before, most imported bit patterns and the rest were called malformed (XX001). A large string into `text`, a large binary into `bytea`, a duration into `int`, a Null-type column into `text` and a binary into `numeric(5,2)` are refused 42804 too; before, the first three stored wrong values and the last two were XX001. The controls are an int64 into `timestamp`, a string into `bytea`, a binary into `text` and a duration into `bigint`, which still import; the duration control compares both rows. The refusal of a binary for `numeric(5,2)` names the type with its typmod, `numeric(5,2)`, by message. A table-driven check then pins every row of the tag table: 19 Arrow files, one per type (with a month_day_nano interval, which has no kept target), each imported into 19 target types (with `varchar`, `json` and `jsonb`), where the documented pairings must import and every other pair must be refused 42804. Four single checks name the rows a one-line change could break unseen: a decimal128(10,0) and a 16-byte fixed-size binary are refused for `bigint`, and an int16 still imports into `smallint` and an int64 into `timestamptz`, each by value. A struct field is refused by its own type too: a struct field of float64, and one of decimal128(10,0), are refused 42804 for a composite whose field is `bigint`. The sixteen pyarrow tests decline by name without pyarrow, and fail where `PGC_REQUIRE` names it.
+The pytest twin of `test/arrow_import.sh` (ported for #1341), every check by the shell's name. A 16-column table survives export and import exactly (a set hash on both sides), non-finite dates and NaN numerics arrive as null, and a non-columnar target and a column-count mismatch are refused by SQLSTATE. A pyarrow-written file imports with its values, in the IPC stream format, the IPC file format (also without the optional end-of-stream marker before its footer) and Feather v2 (#1806); lengths larger than the file are refused before they are allocated, and a footer length that is negative or larger than the file is refused, not read as an empty file; nanosecond values are floored to the microsecond and the loss is reported once, counted in VALUES (two columns, so values and rows differ), never refused; a dictionary-encoded file and a compressed body import their values, where both were refused 0A000 until #2117; every Arrow date, time and timestamp carrier and unit decodes to the instant it holds or is refused 22008, a file whose declared type does not match its column is refused 42804, and nested units are honoured. An import maintains plain, unique (23505 on a second import) and partial indexes, and a FIFO is refused rather than hung. An import into a table with a projection keeps the server up and fills the projection, with and without set_options (#2092); before, the projection flush at the end of the statement read a catalog with no registered snapshot and an assert build aborted. An object-storage URL, refused 0A000 by #1886 and #1918, now reaches the object-store module after the INSERT check and the target's kind check, and the module's own refusal, on a cluster with no AWS_* in its environment, is the evidence (#2121); `s3a://` and `s3n://` URLs in any case are read as `s3://`. The successful remote reads are in `test_arrow_remote.py`. A nested Arrow type whose shape the target cannot hold is refused 42804, naming the column, before any buffer is bounds-checked (#1932): a list of lists, a list of structs, a list of maps, a large list and a plain int64 into `bigint[]`, and a large list into `bigint`. Before, the first four were refused as malformed (XX001) and the large list imported wrong arrays. The controls are a `list<int64>` into `bigint[]` and a map into an array of a composite, which still import, and a `list<int64>` whose last offset runs past its value buffer, which is still XX001. A binary or string column in a layout the decoders do not read is refused 42804, naming the column and the Arrow type (#2097): a large binary into `bytea`, a large string into `text` or inside a list into `text[]`, and a string view and a binary view. Before, a one-row large binary imported as an empty `bytea`, a large string imported wrong strings, and the views were refused as malformed (XX001). The control is a plain binary and a plain string file, which still import with their values. A scalar Arrow column of another type family than its target is refused 42804 by type (#2082): float64 into `bigint`, int64 into `float8`, a decimal into `uuid`, a string into `bigint` and a list of float64 into `bigint[]`, among others. Before, most imported bit patterns and the rest were called malformed (XX001). A large string into `text`, a large binary into `bytea`, a duration into `int`, a Null-type column into `text` and a binary into `numeric(5,2)` are refused 42804 too; before, the first three stored wrong values and the last two were XX001. The controls are an int64 into `timestamp`, a string into `bytea`, a binary into `text` and a duration into `bigint`, which still import; the duration control compares both rows. The refusal of a binary for `numeric(5,2)` names the type with its typmod, `numeric(5,2)`, by message. A table-driven check then pins every row of the tag table: 19 Arrow files, one per type (with a month_day_nano interval, which has no kept target), each imported into 19 target types (with `varchar`, `json` and `jsonb`), where the documented pairings must import and every other pair must be refused 42804. Four single checks name the rows a one-line change could break unseen: a decimal128(10,0) and a 16-byte fixed-size binary are refused for `bigint`, and an int16 still imports into `smallint` and an int64 into `timestamptz`, each by value. A struct field is refused by its own type too: a struct field of float64, and one of decimal128(10,0), are refused 42804 for a composite whose field is `bigint`. The eighteen pyarrow tests decline by name without pyarrow, and fail where `PGC_REQUIRE` names it.
 
 ### Every test
 
@@ -7615,26 +7657,34 @@ The pytest twin of `test/arrow_import.sh` (ported for #1341), every check by the
 | `test_a_round_trip_and_the_documented_lossy_mapping` | export and import counts, the identical round trip, the two argument refusals (the two checks on the non-finite mapping to null are retired: export_arrow refuses those values since #2294), and (#1806) `export_arrow writes the IPC stream format, not the ARROW1 file format (#1806)`, `a metadata length larger than the file is refused before it is allocated (#1806)`, `a body length larger than the rest of the file is refused before it is allocated (#1806)` and `an Arrow IPC file whose footer length is negative or larger than the file is refused as malformed (#1806)` |
 | `test_a_file_pyarrow_wrote` | a foreign file's row count and values, and (#1806) `an Arrow IPC file (ARROW1 magic) imports its rows (#1806)`, `an Arrow IPC file without its trailing magic is refused as malformed (#1806)`, `an Arrow IPC file without an end-of-stream marker before its footer imports its rows (#1806)` and `a Feather v2 file imports its rows too (#1806)` |
 | `test_nanosecond_narrowing_is_reported_never_refused` | every row kept, the loss counted in values (8, then 12 through time64 and a list), no report on the two controls, and the floor |
-| `test_the_refusals_and_every_temporal_carrier` | the dictionary and compressed refusals, every carrier and unit, the 22008 guards, the 42804 type matches with their controls, the Decimal bit width (#2081), an empty target after a refusal, and nested units |
+| `test_a_dictionary_encoded_file_imports` | (#2117) a dictionary-encoded string column imports its values, where it was refused 0A000; a test of its own, so its red cannot hide the next one |
+| `test_a_compressed_body_imports` | (#2117) a ZSTD- or LZ4_FRAME-compressed body imports its 1000 values, where it was refused 0A000, with the premise that this pyarrow writes one |
+| `test_the_refusals_and_every_temporal_carrier` | every carrier and unit, the 22008 guards, the 42804 type matches with their controls, the Decimal bit width (#2081), an empty target after a refusal, and nested units |
 | `test_an_import_maintains_the_tables_indexes` | the plan really uses the index, index and sequential scans agree, the unique violation and its row count, and the partial index |
 | `test_a_fifo_is_refused_not_a_hang` | XX001 within the wall clock, and the backend still up |
-| `test_a_remote_url_is_refused_up_front` | (#1886) `import_arrow refuses an s3:// URL with 0A000, naming itself and the URL (#1886)`, the same for `http://`, then `https://`, `gs://`, `az://` and `S3://` in one check, each by SQLSTATE, message and hint; a heap target gets the refusal too, because it comes before the target's kind is checked; and the control: a local path that holds `s3://` past its start still imports its 300 rows |
-| `test_s3a_and_s3n_urls_are_refused_too` | (#1918) `import_arrow refuses s3a:// and s3n:// URLs with 0A000, naming itself and the URL (#1918)`, both in one check, each by SQLSTATE, message and hint |
-| `test_s3a_and_s3n_are_refused_in_any_case` | (#1918) `import_arrow refuses S3A:// and S3n:// URLs too: the scheme match ignores case (#1918)` |
+| `test_an_s3_url_goes_to_the_object_store_module` | (#2121) `import_arrow takes an s3:// URL to the object-store module, which asks for AWS_ENDPOINT_URL (#2121)`: the cluster has no AWS_* in its environment, so the module's 28000 naming the variable is the evidence the URL reached it; it was 0A000 "import_arrow does not read" (#1886) |
+| `test_an_http_url_meets_the_allow_list` | (#2121) `import_arrow takes an http:// URL to the object-store module, whose allow-list refuses the endpoint (#2121)`: 42501 naming `127.0.0.1:9` under the default, empty allow-list |
+| `test_other_schemes_go_to_the_module` | (#2121) `https://` meets the allow-list, `gs://` asks for AWS_ACCESS_KEY_ID, `az://` is 0A000 "is not supported" and `S3://` asks for AWS_ENDPOINT_URL, in one check by SQLSTATE and message |
+| `test_a_heap_target_is_refused_before_a_remote_read` | (#2121) a heap target gets 42809 for an `s3://` URL: the target's kind is checked before anything is fetched (it was 0A000 before #2121, which refused the URL first) |
+| `test_a_local_path_holding_s3_is_still_read` | (#1886) the control: a local path that holds `s3://` past its start is still read, all 300 rows |
+| `test_s3a_and_s3n_urls_are_read_as_s3` | (#2121) `import_arrow reads s3a:// and s3n:// URLs as s3:// (#2121)`: the module's 28000 names the rewritten `s3://` URL for both; they were 0A000 (#1918) |
+| `test_s3a_and_s3n_are_read_as_s3_in_any_case` | (#2121) `import_arrow reads S3A:// and S3n:// URLs as s3:// too: the scheme match ignores case (#2121)` |
 | `test_a_local_path_holding_s3a_is_still_read` | (#1918) the control: a local path that holds `s3a://` past its start is still read, all 300 rows |
 | `test_a_list_of_lists_is_refused_by_type_naming_the_column` | (#1932) `import_arrow refuses a list of lists for a bigint[] column with 42804, naming the column (#1932)`, by SQLSTATE, message (the column and its depth, worded as import_parquet's) and an empty table |
 | `test_a_list_of_structs_or_of_maps_is_refused_by_type` | (#1932) `import_arrow refuses a list of structs and a list of maps for a bigint[] column with 42804 (#1932)`, both in one check |
-| `test_a_large_list_is_refused_by_type` | (#1932) `import_arrow refuses a large list for a bigint[] or a bigint column with 42804, not read as wrong arrays (#1932)`; unpatched, both imported 2 rows |
+| `test_a_large_list_is_read_with_its_values` | (#2119) `import_arrow reads a large list into a bigint[] column with its values, and refuses it for a bigint column with 42804 (#2119)`: {1,2} and {3}, where #1932 refused it (before that it imported {} and {1,2}); red on 1833e47e, which refused it |
 | `test_a_plain_int64_is_refused_by_type_for_an_array_column` | (#1932) `import_arrow refuses a plain int64 column for a bigint[] column with 42804 (#1932)` |
 | `test_a_list_or_map_the_target_can_hold_still_imports` | (#1932) the controls: `control: a list<int64> file still imports into a bigint[] column, with its count and sum (#1932)` and `control: a map file still imports into an array of a composite (#1932)` |
 | `test_a_list_whose_offset_runs_past_its_values_is_still_malformed` | (#1932) `a list<int64> file whose last offset runs past its value buffer is still refused as malformed with XX001 (#1932)`, led by the count of places the offsets were patched |
-| `test_a_file_of_another_type_family_is_refused_by_type` | (#2082) ten cross-family files refused 42804 by SQLSTATE, from `a float64 file is refused for bigint (#2082)` to `a list of float64 is refused for a bigint[] column (#2082)`; an empty target after a refusal; the three controls, `control: an int64 file still imports into timestamp as microseconds (#2082)`, `control: a string file still imports into bytea (#2082)` and `control: a binary file still imports into text (#2082)`, each by its stored value; five more refusals, from `a large string file is refused for text, not read with short offsets (#2082)` to `a binary file is refused for a numeric(5,2) column, not called malformed (#2082)`; `the refusal names the target as numeric(5,2), with its typmod (#2082)`, by SQLSTATE and message; and `control: a duration file still imports into bigint as its count (#2082)`, by both stored values |
+| `test_a_file_of_another_type_family_is_refused_by_type` | (#2082) ten cross-family files refused 42804 by SQLSTATE, from `a float64 file is refused for bigint (#2082)` to `a list of float64 is refused for a bigint[] column (#2082)`; an empty target after a refusal; the three controls, `control: an int64 file still imports into timestamp as microseconds (#2082)`, `control: a string file still imports into bytea (#2082)` and `control: a binary file still imports into text (#2082)`, each by its stored value; three more refusals, from `a duration file is refused for a 4-byte int, not read at half width (#2082)` to `a binary file is refused for a numeric(5,2) column, not called malformed (#2082)`; `the refusal names the target as numeric(5,2), with its typmod (#2082)`, by SQLSTATE and message; and `control: a duration file still imports into bigint as its count (#2082)`, by both stored values |
+| `test_a_large_string_file_imports_into_text` | (#2119) `a large string file imports into text with its values, not read with short offsets (#2119)`: a,b, where #2082 refused it (before that it stored '' and 'a'); a test of its own, so its red cannot hide the next one |
+| `test_a_large_binary_file_imports_into_bytea` | (#2119) `a large binary file imports into bytea with its values, not read with short offsets (#2119)`: \x61,\x62, where #2082 refused it |
 | `test_a_struct_field_of_another_type_family_is_refused_by_type` | (#2082) `a struct field of float64 is refused for a composite (a bigint) field (#2082)` and `a struct field of decimal128(10,0) is refused for a composite (a bigint) field (#2082)`, each by SQLSTATE |
 | `test_every_arrow_type_meets_its_documented_targets` | (#2082) `a decimal128(10,0) file is refused for bigint (#2082)` and `a 16-byte fixed-size binary is refused for bigint (#2082)` by SQLSTATE; `control: an int16 file still imports into smallint (#2082)` and `control: an int64 file still imports into timestamptz as microseconds (#2082)`, each by its stored values; and `every Arrow type imports into its documented targets and no other (#2082)`, which imports 19 Arrow files (with a month_day_nano interval) into 19 target types and lists every pair whose SQLSTATE differs from the documented one |
 | `test_an_arrow_import_into_a_table_with_a_projection_keeps_the_server_up` | (#2092) `import_arrow into a table with a projection, with or without set_options, keeps the server up and fills the projection (#2092)`: a neighbour table gets an options row first, so the case without set_options can fail too; then four tables, projection crossed with set_options, each imports 1000 rows, holds 2000, a projection holds 2000 too, and the server log shows no backend crash |
-| `test_a_large_binary_is_refused_by_type` | (#2097) `import_arrow refuses a large binary for a bytea column with 42804, not stored as an empty bytea (#2097)`, a one-row and a three-row file; unpatched, the one-row file imported 1 row and the three-row file was XX001 |
-| `test_a_large_string_is_refused_by_type_at_any_depth` | (#2097) `import_arrow refuses a large string for a text or a text[] column with 42804, not stored as wrong strings (#2097)`; unpatched, both imported 2 rows |
-| `test_a_string_or_binary_view_is_refused_by_type_not_as_malformed` | (#2097) `import_arrow refuses a string view and a binary view with 42804, not as a malformed file (#2097)`; unpatched, both were XX001 |
+| `test_a_large_binary_is_read_with_its_values` | (#2119) `import_arrow reads a large binary into a bytea column with its values, not an empty bytea (#2119)`, a one-row and a three-row file with a NULL, by their stored values; #2097 refused them, and before that the one-row file imported an empty bytea and the three-row file was XX001 |
+| `test_a_large_string_is_read_at_any_depth` | (#2119) `import_arrow reads a large string into a text or a text[] column with its values (#2119)`: hi,there and {hi},{there}; #2097 refused both |
+| `test_a_string_or_binary_view_is_read_not_called_malformed` | (#2119) `import_arrow reads a string view and a binary view into text and bytea with their values, not as a malformed file (#2119)`; #2097 refused both, and before that both were XX001 |
 | `test_a_binary_or_string_file_still_imports_with_its_values` | (#2097) the control: `control: a binary and a string file still import into bytea and text, with their values (#2097)` |
 | `test_a_float64_field_with_no_type_table_is_refused_for_bigint` | (#2186) `import_arrow refuses a float64 field with no type table for a bigint column with 42804, not stored as bit patterns (#2186)`, by the patch report, SQLSTATE, message and an empty table; unpatched, 2 rows imported as bit patterns |
 | `test_a_float64_field_with_no_type_table_is_malformed_for_float8` | (#2186) `import_arrow refuses a float64 field with no type table for a float8 column as malformed with XX001 (#2186)`; unpatched, 2 rows imported |
@@ -7683,7 +7733,7 @@ THE WITHDRAWAL IS REACHED ONLY BY A RACE. When one session holds a key uncommitt
 | `test_an_insert_racing_an_uncommitted_delete_of_its_key` | an insert of a key whose delete (or key-changing update) is uncommitted waits, then fails with 23505 if the delete rolls back and succeeds if it commits: never two rows with the key. Before #1341's fix the rollback left two |
 | `test_an_index_built_after_a_delete_serves_an_older_snapshot` | a REPEATABLE READ snapshot from before a committed DELETE still finds the row through an index built after it (an Index Scan, asserted), and a new snapshot does not; a UNIQUE index still builds over a key whose other holder is deleted. Before #1341's fix the old snapshot's lookup found 0 |
 | `test_reindex_reclaims_the_entries_of_rows_no_snapshot_sees` | after a committed delete of 9 rows in 10, with no older snapshot, `REINDEX` takes the index under half its size, as it does on heap, and the index still finds the 10,000 live rows (#1407) |
-| `test_the_documented_refusals_change_nothing` | `CREATE INDEX CONCURRENTLY` is refused and leaves its index marked invalid, as core does (#1341 items 44, 51, 77). The unlogged refusals went with #2105 and the SET TABLESPACE refusal with #2102 |
+| `test_create_index_concurrently_leaves_a_valid_index` | `CREATE INDEX CONCURRENTLY` on a columnar table leaves a valid index, and an Index Only Scan through it (plan asserted) counts every live row. It was refused (`0A000`) and left its index invalid until #2099, the last of the documented refusals (#1341 items 44, 51, 77): the unlogged ones went with #2105 and SET TABLESPACE with #2102 |
 
 ## 111. test_objstore_credentials.py: object-store credentials live on a user mapping, and the environment is a privilege
 
@@ -9808,7 +9858,7 @@ A failed step stops the fixture, as `set -e` stops the shell, and every reading 
 
 ## 213. test_server_file_privilege.py: every server-file function is gated like COPY
 
-The pytest twin of `test/server_file_privilege.sh` (ported for #1341), every check by the shell's name. Each of 25 entry points is called as a role with neither server-file role, which must be refused by the gate its direction needs, and as a role with both, which must get past it. Then every function in the install script that takes a path or filename must be one of them. On a private database.
+The pytest twin of `test/server_file_privilege.sh` (ported for #1341), every check by the shell's name. Each of 26 entry points is called as a role with neither server-file role, which must be refused by the gate its direction needs, and as a role with both, which must get past it. Then every function in the install script that takes a path or filename must be one of them. On a private database.
 
 ### Every test
 
@@ -9816,9 +9866,9 @@ A call reads `refused` when the reply names the gate role, `passed` when it does
 
 | test | what it holds |
 | --- | --- |
-| `test_the_role_with_nothing_is_refused_by_the_gate` | one test per row of `REFUSED` (25 rows, four of them the text[] namespace forms and the level listing of #1865), each by the shell's name |
-| `test_the_privileged_role_gets_past_the_gate` | one test per row of `PASSED` (25 rows, four of them the text[] namespace forms and the level listing of #1865), each by the shell's name |
-| `test_a_file_function_is_covered_by_the_boundary_test` | one test per row of `COVERED` (15 rows), each by the shell's name |
+| `test_the_role_with_nothing_is_refused_by_the_gate` | one test per row of `REFUSED` (26 rows, `read_arrow`'s added by #2121, four of them the text[] namespace forms and the level listing of #1865), each by the shell's name |
+| `test_the_privileged_role_gets_past_the_gate` | one test per row of `PASSED` (26 rows, `read_arrow`'s added by #2121, four of them the text[] namespace forms and the level listing of #1865), each by the shell's name |
+| `test_a_file_function_is_covered_by_the_boundary_test` | one test per row of `COVERED` (16 rows, `read_arrow` added by #2121), each by the shell's name |
 | `test_the_install_script_defines_no_unnamed_file_function` | the install script defines no file function this suite does not name |
 | `test_the_coverage_check_found_the_file_functions` | coverage check found the file functions (not an empty scan) |
 | `test_path_glob_matches_needs_no_server_file_role` | path_glob_matches reads no file, so a role with no server-file role may call it (#1957) |
@@ -11808,6 +11858,8 @@ One check per test, each by the shell's name, every reading a value from a modul
 | `test_insert_only_streamed_inserts_applied` | insert-only: streamed INSERTs applied |
 | `test_insert_only_the_update_is_skipped_by_design` | insert-only: the UPDATE is skipped by design, not applied |
 | `test_insert_only_no_apply_errors` | insert-only: no apply errors |
+| `test_the_subscribers_heap_rows_carry_one_xmin_per_remote_transaction` | premise: on the subscriber, heap rows from two remote transactions carry two xmins, one per transaction |
+| `test_an_applied_columnar_row_carries_the_xmin_of_its_heap_twin` | on the subscriber, a columnar row applied by logical replication carries the xmin of the heap row applied with it (#2101; red on main's source, which raises 0A000) |
 | `test_the_second_subscription_synced_before_the_update` | the second subscription synced before the UPDATE |
 | `test_the_apply_error_names_logical_replication` | the error names logical replication, not row locking |
 | `test_the_apply_error_does_not_say_only_row_locking` | the error does NOT say only 'row locking is not supported' |
@@ -14157,7 +14209,7 @@ Every test makes one check under the shell's name, on a private cluster restarte
 | `test_the_fdw_over_a_prefix_reads_what_read_parquet_reads` | FDW over a prefix == read_parquet over the prefix |
 | `test_hidden_and_non_parquet_objects_are_excluded_from_the_listing` | hidden (_SUCCESS) and non-parquet (notes.txt) objects are excluded |
 | `test_a_remote_glob_matches_only_the_top_level_parts` | glob s3://.../lst/*.parquet matches the 3 top-level parts, not sub/ |
-| `test_hidden_names_are_judged_below_the_named_prefix_and_globs_match_as_local` | #1784, eleven parameters, one check each: a prefix the user names may itself start with `_` or `.` (`_landing/`, `.dir/`, and a glob under each) and still reads, with `_temporary/` below it skipped; a glob matches `_` names and a dot name only when it spells the dot (`glb/*.parquet`, `glb/_*.parquet`, `glb/.*.parquet`), as a local glob does; the `glb/` prefix still skips both below it; an upper-case scheme (`S3://.../_landing/` and `S3://.../_landing/*.parquet`) reads as `s3://` does, for a prefix and a pattern; only the scheme ignores case, so `S3://.../glb/[A_]*.parquet` matches `_b.parquet` and not `a.parquet` |
+| `test_hidden_names_are_judged_below_the_named_prefix_and_globs_match_as_local` | #1784, twelve parameters, one check each: a prefix the user names may itself start with `_` or `.` (`_landing/`, `.dir/`, and a glob under each) and still reads, with `_temporary/` below it skipped; a glob matches `_` names and a dot name only when it spells the dot (`glb/*.parquet`, `glb/_*.parquet`, `glb/.*.parquet`), as a local glob does; the `glb/` prefix still skips both below it; an upper-case scheme (`S3://.../_landing/` and `S3://.../_landing/*.parquet`) reads as `s3://` does, for a prefix and a pattern; only the scheme ignores case, so `S3://.../glb/[A_]*.parquet` matches `_b.parquet` and not `a.parquet`; an exact key `S3://.../_landing/a.parquet`, read as written with no LIST, reads as `s3://` does (#2338 B1: the hint's root check refused it XX000) |
 | `test_an_exact_key_with_a_glob_metacharacter_reads_that_object` | #1785, seven parameters, one check each: an exact key holding `?`, `[` or `*` (`lit/q?mark.parquet`, `lit/brack[1].parquet`, `lit/star*x.parquet`) reads that object alone, not the neighbour its pattern also matches; so does `lit/raw[1]`, which has no `.parquet` suffix, and `S3://.../lit/q?mark.parquet` with an upper-case scheme; `lit/q?mar?.parquet`, which names no object exactly, is still a pattern (`q?mark` and `qXmark`, not `Q?mark`); and a backslash before the `?` matches only `q?mark.parquet` |
 | `test_an_ipv6_literal_s3_authority_is_refused` | an IPv6 literal s3 authority s3://[::1]/... is refused as IPv6, not listed |
 | `test_an_exact_key_read_returns_its_rows` | exact-key read returns its rows |
@@ -14180,6 +14232,12 @@ Every test makes one check under the shell's name, on a private cluster restarte
 | `test_import_parquet_through_s3n_loads_the_objects_rows` | import_parquet through s3n:// loads the object's rows (3 rows, sum 33) |
 | `test_the_fdw_over_an_s3a_prefix_reads_what_read_parquet_reads_over_s3` | the FDW over an s3a:// prefix == read_parquet over the s3:// prefix |
 | `test_hive_over_an_upper_case_s3a_prefix_stamps_the_partition_column` | Hive over an S3A:// prefix stamps the partition column |
+| `test_with_hive_on_an_upper_case_scheme_exact_key_reads_as_lower_case_does` | #2338 B1: with `hive_partitioning => true`, an exact key `S3://.../hive/dt=2026-01-01/part.parquet` reads its 3 rows as the `s3://` key does; its root folds the scheme and its file keeps it, so root and file compare the scheme without case |
+| `test_a_foreign_table_on_an_upper_case_scheme_exact_key_reads` | #2338 B1: a foreign table with path `S3://.../_landing/a.parquet` reads its rows, as with `s3://` |
+| `test_an_upper_case_exact_key_fdw_roots_own_component_is_refused_hv004` | an exact-key FDW root's own dt= component is above the root, so `partition_columns 'dt'` is refused HV004 for the missing component under `S3://` as under `s3://`, never XX000 |
+| `test_the_plain_http_fixture_is_up` | premise: a second, unsigned fixture server serves the same directory over plain HTTP |
+| `test_an_upper_case_http_exact_key_reads_as_lower_case_does` | #2338 review, two parameters, hive off and on: an exact key `HTTP://.../hive/dt=2026-01-01/part.parquet`, and `Http://`, reads its 3 rows as `http://` does. A fold limited to `s3://` turns the hive-on one red |
+| `test_an_upper_case_http_exact_key_with_dt_listed_is_refused_as_lower_case` | with hive off and `dt` in the column list, the read is refused 42703 naming `dt` under `HTTP://` and `Http://` as under `http://`, never XX000 |
 | `test_an_s3a_fdw_roots_own_component_is_not_a_partition_value` | an s3a:// FDW root's own dt= component is not a partition value, as with s3:// -- HV004 naming the s3:// file; with the root left as s3a:// it matched no resolved file and the root's dt= stamped every row |
 | `test_a_missing_object_through_s3a_is_reported_under_its_s3_url` | a missing object through s3a:// is reported under its s3:// URL (58P01) |
 | `test_a_scheme_that_only_resembles_s3a_is_a_local_path` | two parameters, the controls: `control: an s3ax:// URL is a local path, not S3` and `control: an xs3a:// URL is a local path, not S3`, each 58P01 naming the URL as a local file |
@@ -16417,9 +16475,11 @@ Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 
 | `test_concurrent_first_writers_make_one_storage_row` | the table ends with one `pgcolumnar.storage` row |
 
 ## 380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved
-The twin of `test/moved_row_conflict.sh`, with the same 36 check names (#2166). `compact_rewrite`, `recluster` and `merge_small_groups` copy live rows to new row numbers, in row groups their own transaction writes, so a snapshot taken before the rewrite cannot see the copy. Core then read the conflicting row of an `INSERT ... ON CONFLICT DO NOTHING` at REPEATABLE READ or SERIALIZABLE as changed and raised 40001, where heap skips the insert. Each group a rewrite writes now records the newest xmin among the rows it copied (`row_group.source_xmin`), and `pgcolumnar_tuple_satisfies_snapshot` treats a moved row as its source when that xmin precedes the snapshot. One thread orders every step, so the twin needs no barrier. The arms answer OffgridwithJD's challenges on #2166.
+The twin of `test/moved_row_conflict.sh`, with the same 40 check names (#2166). `compact_rewrite`, `recluster` and `merge_small_groups` copy live rows to new row numbers, in row groups their own transaction writes, so a snapshot taken before the rewrite cannot see the copy. Core then read the conflicting row of an `INSERT ... ON CONFLICT DO NOTHING` at REPEATABLE READ or SERIALIZABLE as changed and raised 40001, where heap skips the insert. Each group a rewrite writes now records the newest xmin among the rows it copied (`row_group.source_xmin`), and `pgcolumnar_tuple_satisfies_snapshot` treats a moved row as its source when that xmin precedes the snapshot. One thread orders every step, so the twin needs no barrier. The arms answer OffgridwithJD's challenges on #2166.
 
 Removal proof, on PG 17 in the shell suite: dropping the "sources before the snapshot" test reddens seven checks, taking the oldest source instead of the newest two, dropping the epoch from the comparison one (across the wraparound), not carrying `source_xmin` through a second rewrite one, reading `row_group` on every call instead of only on the path that fails today one (the cost check: 5 scans where main makes 4), `merge_run` writing its groups without the stamp one, and never clearing the stamp after a rewrite one (a key the same transaction inserts afterwards is skipped; OffgridwithJD's review of #2323). Two guards in the rule have no arm that can redden them, because the only caller that reaches them already guarantees them: the group's own xmin being the only reason the row is invisible, and the copy being live under SnapshotSelf.
+
+A kept flush's rows (#2360, OffgridwithJD's S8 on #2354), measured on PG 18 cassert in both harnesses with the same names. A trigger's EXCEPTION block that counts the table flushes the writer's buffer under the block (#1360), and the block takes its id after a transaction that is still running at the snapshot. Main's source before #2354 raises a false 40001 on the moved row: the moved rows' source was the block's id, newer than the snapshot's xmin. Recording the block's id (`GetCurrentTransactionId()`) in place of the writer's, passing no writer id to the row group, or recording no writer id at append: 1 red each, the DO NOTHING arm. The two premises hold the order (writer < snapshot xmin <= the running transaction < block) and the move, so the arm cannot pass without them: with the running transaction ended before the snapshot, or with no trigger, the order premise is red.
 
 ### Every test
 
@@ -16445,6 +16505,10 @@ Removal proof, on PG 17 in the shell suite: dropping the "sources before the sna
 | `test_serializable_runs_late_row_still_fails[3]` | SERIALIZABLE run 3: a row committed after the snapshot and then moved still fails (40001) |
 | `test_late_row_moved_by_recluster_still_fails` | a row committed after the snapshot and moved by recluster with older rows still fails (40001) |
 | `test_old_row_beside_a_late_row_fails_conservatively` | an old row recluster moved beside a row committed after the snapshot fails too (40001), conservatively |
+| `test_heap_control_kept_flush_row_vacuum_does_not_fail` | heap control (kept flush): a concurrent VACUUM does not make DO NOTHING on a row from a kept flush fail |
+| `test_kept_flush_ids_are_ordered_around_the_snapshot` | premise (kept flush): the writer took its id before a transaction still running at the snapshot, and the flush's block took a newer one (writer < snapshot xmin <= that transaction < block) |
+| `test_kept_flush_row_moved` | premise (kept flush): compact_rewrite moved row 302 to a new row number |
+| `test_do_nothing_skips_a_moved_kept_flush_row` | REPEATABLE READ: DO NOTHING on a row from a kept flush that compact_rewrite moved skips, as heap does, though the flush's block took its id after the snapshot's xmin |
 | `test_merge_small_groups_moved_row_five` | premise: merge_small_groups moved row 5 to a new row number |
 | `test_do_nothing_skips_a_row_merge_small_groups_moved` | DO NOTHING on a row a concurrent merge_small_groups moved skips, as heap does |
 | `test_row_moved_twice_skips` | a row moved twice (compact_rewrite, then recluster) before the insert skips |
@@ -16456,14 +16520,10 @@ Removal proof, on PG 17 in the shell suite: dropping the "sources before the sna
 | `test_key_inserted_after_the_rewrite_in_its_transaction_fails` | a key the rewrite's own transaction inserts after the rewrite fails an older snapshot's DO NOTHING (40001), as on heap |
 | `test_source_group_catalog_row_frozen` | premise: VACUUM (FREEZE) froze the source group's catalog row (its xmin precedes relfrozenxid) |
 | `test_frozen_sources_skip` | DO NOTHING on a moved row whose sources are frozen skips |
-| `test_deleted_after_rewrite_ends_as_heap` | )],
-                 |
-| `test_wrap_cluster_wrote_in_epoch_zero` | ,
-                     |
-| `test_wrap_cluster_reached_epoch_one` | ,
-                     |
-| `test_do_nothing_skips_across_the_wraparound` | ,
-                     |
+| `test_deleted_after_rewrite_ends_as_heap` | a row deleted after the rewrite: DO NOTHING ends as on heap |
+| `test_wrap_cluster_wrote_in_epoch_zero` | premise: the wraparound cluster wrote the table in epoch 0, just below 2^32 |
+| `test_wrap_cluster_reached_epoch_one` | premise: the wraparound cluster is in epoch 1 and still reads the table |
+| `test_do_nothing_skips_across_the_wraparound` | across the xid wraparound, DO NOTHING on a row moved from an epoch-0 group skips |
 | `test_unmoved_conflict_reads_no_more_catalog` | DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3) |
 
 ## 381. test_set_tablespace.py: SET TABLESPACE moves a columnar table
@@ -17040,7 +17100,7 @@ Removal proof, the same failing checks in both harnesses on PG 17 and 18, each m
 
 ## 393. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index
 
-The twin of `test/parquet_skip_index.sh`, with the same 104 check names (#2120). The reader skipped row groups only by the min/max of INT32, INT64, FLOAT and DOUBLE columns and read no bloom filter and no page index, so `s = 'k05000'` decoded all 10 row groups of a file whose filters each excluded the key, and `id = 5` decoded all 50,000 rows of its row group. Now text, varchar and bytea skip by min_value/max_value as bytes (equality under a deterministic collation, ordering only under C or text_pattern_ops; never by the deprecated min/max, a bound flagged inexact, or without column_orders), IN lists and IS [NOT] NULL skip, an equality or IN skips a row group whose split-block bloom filter holds none of its values, and a column index with an offset index skips pages in every decoded flat column. The fixtures come from `test/craft_parquet_skip_index.py` (pyarrow writes the page index; the crafter adds bloom filters to the specification); DuckDB's `parquet_bloom_probe` cross-checks the crafted filters and DuckDB writes a file with its own.
+The twin of `test/parquet_skip_index.sh`, with the same 108 check names (#2120; 104 until #2353 added four page-index arms past a dropped column). The reader skipped row groups only by the min/max of INT32, INT64, FLOAT and DOUBLE columns and read no bloom filter and no page index, so `s = 'k05000'` decoded all 10 row groups of a file whose filters each excluded the key, and `id = 5` decoded all 50,000 rows of its row group. Now text, varchar and bytea skip by min_value/max_value as bytes (equality under a deterministic collation, ordering only under C or text_pattern_ops; never by the deprecated min/max, a bound flagged inexact, or without column_orders), IN lists and IS [NOT] NULL skip, an equality or IN skips a row group whose split-block bloom filter holds none of its values, and a column index with an offset index skips pages in every decoded flat column. The fixtures come from `test/craft_parquet_skip_index.py` (pyarrow writes the page index; the crafter adds bloom filters to the specification); DuckDB's `parquet_bloom_probe` cross-checks the crafted filters and DuckDB writes a file with its own.
 
 Every answer is compared, by md5, with a heap copy made by a full scan. The effectiveness arms read EXPLAIN (ANALYZE)'s counters: Row Groups Skipped, Row Groups Skipped by Bloom Filter, Pages Skipped and Rows Removed by Filter. No timing.
 
@@ -17298,7 +17358,784 @@ Removal proof, in both harnesses on PG 18, with the same checks red in each: mai
 | `test_after_close_the_verb_runs_in_the_same_transaction[cluster_hilbert]` | after CLOSE, pgcolumnar.cluster_hilbert runs in the same transaction and keeps the live rows |
 | `test_no_backend_crashed_under_the_cursor_refusals` | no backend terminated by signal during the scenarios |
 
-## 397. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned
+## 397. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path
+
+The twin of `test/parquet_hive_partitioning.sh`, with the same 52 check names (#2107). Over a tree written as `year=2024/region=eu/d=2024-03-01/part-0.parquet`, a declared partition column failed as a column the file lacks: `read_parquet` could not read it, and the foreign table read it only through `partition_columns`. `read_parquet(path, hive_partitioning => true)` and the table option `hive_partitioning 'true'` now read every declared column whose name is a `key=value` directory below the path's root (for a glob, its literal head, unquoted as glob(3) unquotes the names it returns). The value is percent-decoded, `__HIVE_DEFAULT_PARTITION__` is NULL, and a bad cast names the file. A file missing a key is refused (HV004), and a file column with a key's name too (42702). Off, the refusal names the key and the option. On the foreign table a predicate on an inferred column prunes files, read from EXPLAIN's `Files` and `Files Pruned`. Every md5 is checked against pyarrow's own dataset read of the tree, and the object-store arms read the same tree through the local SigV4 fixture server on a private cluster.
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build, the same names in each: main's `src` at 348218a2, before the backslash-escape arm, reddens 33 (on 9f0a0df1 it reddens 44, as below); with partition values not percent-decoded (M1) 12; with `__HIVE_DEFAULT_PARTITION__` read as text (M2) 12; with pruning that also skips the matching files (M3) 8, the counters and the pruned rows; with each key=value assigned to the next partition column rather than the one it names (M4) 1, the arm that declares the columns out of path order; with read_parquet ignoring `hive_partitioning` (M5) 15; with the name collision not refused (M6) 2; with the glob's literal head not taken as the root (M7) 1; with the bad-cast context line dropped (M8) 1; with the Hive-key context line never attached (M9) 1; with the foreign table ignoring its option (M10) 11. The 8 that nothing reddens are the 6 premises and two controls: with the option off, read_parquet and the foreign table still refuse a declared partition column.
+
+Under #2109's binding (by name by default, or `match_by` `name_ci` or `position`, on `read_parquet(path, match_by, hive_partitioning)` and on the foreign table), ten more checks hold that every binding skips a partition column and that the partition-key collision compares names as the binding does. Main's `src` (9f0a0df1) reddens all ten, 44 checks in all. Each mutant below is a `make clean` build, with the same names in both harnesses on PG 17 and PG 18. With the binder not skipping inferred partition columns (N1) 30 red, seven of them new. With the other columns bound by position whenever hive_partitioning is on (N2) 5. With the three-argument read_parquet ignoring `match_by` (N3) 3. With the collision compared exactly under `name_ci` (N4) 1. With the collision not checked when binding by name (N5) 5. With the foreign table ignoring `match_by` when it infers (N6) 2.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_pyarrow_wrote_sixteen_files` | premise: pyarrow wrote 16 files three directory levels deep |
+| `test_premise_the_tree_holds_an_encoded_value_and_the_null_marker` | premise: the tree holds an encoded value and the null marker |
+| `test_premise_the_files_hold_only_id_and_amount` | premise: the files themselves hold only id and amount |
+| `test_premise_pyarrow_gave_an_md5` | premise: pyarrow's dataset read gave an md5 for the whole tree |
+| `test_read_parquet_over_a_hive_glob_matches_pyarrow` | read_parquet over a hive glob with hive_partitioning => true matches pyarrow's dataset read |
+| `test_read_parquet_over_the_directory_reads_the_same_rows` | read_parquet over the tree's directory reads the same rows |
+| `test_an_int_partition_column_is_typed` | an int partition column is typed: year = 2023 counts 240 rows |
+| `test_a_date_partition_column_compares_as_a_date` | a date partition column compares as a date |
+| `test_a_percent_encoded_value_reads_decoded` | a percent-encoded value reads decoded: us%2Fwest is us/west, a%20b%25c is a b%c |
+| `test_the_default_partition_reads_as_null` | __HIVE_DEFAULT_PARTITION__ reads as NULL, not as text |
+| `test_nested_levels_come_from_their_own_directories` | nested levels: each row's year, region and d come from its own directories |
+| `test_the_partition_columns_may_sit_anywhere` | the partition columns may sit anywhere in the column list |
+| `test_hive_partitioning_false_reads_as_the_one_argument_form` | hive_partitioning => false reads as the one-argument form |
+| `test_without_hive_partitioning_a_partition_column_is_still_refused` | without hive_partitioning a partition column is still refused |
+| `test_the_refusal_names_the_hive_key_and_the_option` | the refusal says region is a Hive key of the path and names hive_partitioning |
+| `test_a_partition_value_that_does_not_cast_raises_22p02` | a partition value that does not cast raises the type's own error (22P02) |
+| `test_the_bad_cast_error_names_the_file_and_the_column` | the bad-cast error names the file and the column |
+| `test_a_file_column_named_like_a_partition_key_is_refused` | a file column named like a partition key is refused (42702) |
+| `test_the_name_collision_error_names_the_column_and_the_file` | the name-collision error names the column and the file |
+| `test_a_file_missing_a_partition_level_is_refused_naming_it` | a file missing a partition level the others carry is refused naming it |
+| `test_a_column_neither_in_the_file_nor_a_key_gets_the_existing_error` | a declared column neither in the file nor a partition key gets the existing error |
+| `test_a_key_above_the_globs_root_is_not_a_partition_value` | a key=value component above the glob's root is not a partition value |
+| `test_a_key_above_an_escaped_globs_root_is_not_a_partition_value` | a key=value component above a glob's root is not a partition value when the root has a backslash escape |
+| `test_a_foreign_table_with_hive_partitioning_matches_pyarrow` | a foreign table with hive_partitioning 'true' matches pyarrow's dataset read |
+| `test_a_foreign_table_over_the_glob_reads_the_same_rows` | a foreign table over the glob reads the same rows |
+| `test_hive_partitioning_false_reads_the_file_columns` | hive_partitioning 'false' reads the file columns as with no option |
+| `test_a_foreign_table_without_the_option_still_refuses` | a foreign table without the option still refuses the partition column |
+| `test_hive_partitioning_takes_a_boolean` | hive_partitioning takes a boolean (HV024) |
+| `test_hive_partitioning_with_partition_columns_is_refused` | hive_partitioning with partition_columns is refused (HV021) |
+| `test_with_no_partition_predicate_every_file_opens` | with no partition predicate every file opens (Files 16, Files Pruned 0) |
+| `test_a_point_predicate_opens_only_the_matching_files` | a point predicate year = 2023 opens only the 8 matching files |
+| `test_the_pruned_scan_returns_pyarrows_rows` | the pruned scan returns exactly pyarrow's year = 2023 rows |
+| `test_a_three_column_point_predicate_opens_one_file` | a three-column point predicate opens one file |
+| `test_an_in_list_on_the_decoded_value_prunes` | an IN list on the decoded value prunes to its 8 files |
+| `test_a_range_on_the_date_column_prunes` | a range on the date column prunes to its 8 files |
+| `test_region_is_null_opens_only_the_default_partition_files` | region IS NULL opens only the 4 default-partition files |
+| `test_and_returns_pyarrows_null_region_rows` | and returns exactly pyarrow's NULL-region rows |
+| `test_hive_partitioning_under_name_binding_reads_another_order` | hive_partitioning under name binding reads a column list in another order than the file, equal to pyarrow's md5 |
+| `test_match_by_name_ci_with_hive_partitioning` | match_by name_ci with hive_partitioning binds file columns "ID" and "Amount" that differ in case, beside the keys year and region |
+| `test_match_by_position_with_hive_partitioning` | match_by position with hive_partitioning leaves the partition columns out of the positional count: file columns under other names, in file order, equal to pyarrow's md5 |
+| `test_under_name_binding_region_does_not_clash_with_the_key` | under name binding a file column Region does not clash with the key region, which reads from the path |
+| `test_match_by_name_ci_refuses_region_named_like_the_key` | match_by name_ci refuses a file column Region named like the key region (42702) |
+| `test_under_name_binding_a_key_named_file_column_is_refused_alone` | under name binding a file column named like a key is refused even as the only declared column (42702) |
+| `test_a_foreign_table_with_hive_partitioning_binds_another_order` | a foreign table with hive_partitioning binds a column list in another order than the file by name |
+| `test_a_foreign_table_with_match_by_name_ci_and_hive_partitioning` | a foreign table with match_by 'name_ci' and hive_partitioning 'true' reads both |
+| `test_a_foreign_table_with_match_by_position_and_hive_partitioning` | a foreign table with match_by 'position' and hive_partitioning 'true' binds the file columns by position |
+| `test_a_foreign_table_with_hive_partitioning_refuses_a_key_named_file_column` | a foreign table with hive_partitioning refuses a file column named like a key under name binding (42702) |
+| `test_premise_the_object_store_fixture_server_is_up` | premise: the object-store fixture server is up |
+| `test_premise_the_cluster_answers_after_the_restart` | premise: the cluster answers after the restart with the S3 environment |
+| `test_read_parquet_over_an_s3_prefix_matches_pyarrow` | read_parquet over an s3:// prefix with hive_partitioning matches pyarrow's dataset read |
+| `test_read_parquet_over_an_s3_glob_matches_pyarrow` | read_parquet over an s3:// glob with hive_partitioning matches pyarrow's dataset read |
+| `test_a_remote_foreign_table_prunes_by_an_inferred_column` | a remote foreign table prunes by an inferred column (Files 8, Files Pruned 8) |
+
+## 398. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table
+
+The twin of `test/index_concurrently.sh`, with the same 58 check names (#2099). `index_validate_scan` raised `columnar: concurrent index validate is not supported yet`, so every `CREATE INDEX CONCURRENTLY` and `REINDEX CONCURRENTLY` failed and left an invalid index (or a `_ccnew` one) behind. It now inserts every row visible to core's reference snapshot that the index lacks, in two passes because a columnar scan promises no row-number order: the visible rows' synthetic TIDs are sorted and merged with the index's, and each missing row is fetched under the same snapshot and inserted. The indexes are on `(k, cic_gate(k))`; `cic_gate` blocks on advisory lock 2099 only in the DDL's session, so a gate connection stops the build (phase 1) or validate (phase 3) at a known point, and an open writer holds phase 2. One arm pauses validate after the reference snapshot and before its first row group with the developer setting `pgcolumnar.validate_hold_ms` (wait event Extension), and commits a delete there: a reader older than the delete must still find the rows through the index. A partial index whose predicate column (`v`) is not an index column makes validate's fetch return that column. The unique arms hold the unique-key lock, which now covers an index that is ready but not valid, the validate pass's wait for an inserter holding the key it inserts, the invalid index a failed build leaves (still enforced, still locked), and the lock order across two unique indexes while the second is built (one inserter fails 23505, neither deadlocks), and an inserter that waits for one unique index's key lock across an ANALYZE and then computes a plpgsql key for the next one: the cache entry it walked was freed under it. REINDEX TABLE CONCURRENTLY also runs on a partitioned table with two columnar partitions and a heap one. Each hold is polled in `pg_locks` or `pg_stat_activity`, and the DDL and every blocking statement run in a thread. Every scenario runs on heap too, through the same code, except the validate pause, which heap's validate does not have. A private database.
+
+Removal proof, measured in both harnesses with the same red sets. On main's source (203d5596), run with these tests, 27 of these checks are red on PG 17 and 26 on PG 18, with the am_contracts check `test_create_index_concurrently_leaves_a_valid_index` red beside them. The red checks are every columnar arm. The cache arm is red on both: an inserter that waited out a key lock across an `ANALYZE` reads a freed unique-index cache entry. Main's backend crashed (signal 11) in that arm on PG 17, which reddens the crash count there too. On PG 18 it failed with XX000 instead, in all three rounds. Two checks stay green on main: the answers after `REINDEX INDEX` and `REINDEX TABLE CONCURRENTLY` on the unpartitioned tables, because main's REINDEX fails and the old index survives. The partitioned arm counts the rebuilt indexes and is red. The premises and the heap controls pass.
+
+On PG 18, each mutant was a clean build, and each red count holds in both harnesses:
+
+- Validate inserting nothing: 16 red.
+- Validate inserting deleted rows, read and fetched under `SnapshotAny`: 2 red, the reclaim and the lock-order arm.
+- The fetch under a fresh snapshot instead of the reference snapshot: 9 red, because the build fails with "row ... is visible to the scan but not to the fetch".
+- Row r encoded as the TID of row r+1: 24 red.
+- `UNIQUE_CHECK_NO`: 3 red.
+- The unique-key lock on valid indexes only: 3 red.
+- No wait for the key lock before a unique insert: 1 red, the validate race.
+- Key locks taken with ready-but-not-valid indexes first instead of in index OID order: 1 red, the lock-order arm, which gets 40P01.
+- Pass 1 applying the delete vector as of a fresh snapshot: 1 red, because the reader older than the delete finds 0 of its 50 rows through the index.
+- `compact_rewrite` opening the table with `RowExclusiveLock` instead of `SHARE UPDATE EXCLUSIVE`: 1 red, its deadlock arm, because the verb runs during the build and the build then succeeds (its premise, that the verb waits, goes red too).
+- `recluster` opening the table with `RowExclusiveLock`: 1 red, its deadlock arm, in the same way.
+
+A rewrite verb run by hand during a build (#2341 review): `compact_rewrite` or `recluster` waits for the build's `SHARE UPDATE EXCLUSIVE` while its statement holds a snapshot, and after validate the build waits for that snapshot, so the two deadlock. The verb began waiting first, while validate was held, and its one deadlock check found no cycle, so the build is the side that fails (`40P01`), and it leaves an invalid index. The table keeps every live row. `docs/limitations.md` states it.
+- The pass-2 fetch returning only the index columns: 1 red, the partial index's answers.
+- An invalidated cache entry freed at once under a running key-lock loop: 3 red, because the lock-order and cache arms crash the backend, and the crash count with them.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_idle_heap_control` | heap control: CREATE INDEX CONCURRENTLY on an idle table leaves a valid index |
+| `test_idle_heap_control_answers` | heap control: on the idle table, an Index Only Scan and an Index Scan through it answer as a seq scan does (md5) |
+| `test_idle_columnar_valid` | CREATE INDEX CONCURRENTLY on an idle columnar table leaves a valid index |
+| `test_idle_same_rows_as_heap` | premise: the idle columnar table holds the same rows as its heap control |
+| `test_idle_columnar_answers` | on the idle columnar table, an Index Only Scan and an Index Scan through it answer as a seq scan does (md5) |
+| `test_phases_held` | the build is held in phase 1, core waits for the open writer in phase 2, and validate is held in phase 3 |
+| `test_phase_writes_landed` | premise: every write landed (phase 1, phase 3, the phase-3 delete, and the open writer's) |
+| `test_phases_heap_control_valid` | heap control: CREATE INDEX CONCURRENTLY with writes in each phase leaves a valid index |
+| `test_phases_columnar_valid` | CREATE INDEX CONCURRENTLY with writes in each phase leaves a valid columnar index |
+| `test_phases_same_rows_as_heap` | premise: the columnar table and its heap control hold the same rows after the writes |
+| `test_phases_heap_control_answers` | heap control: the index built with writes in each phase answers as a seq scan does, index-only and by fetch (md5) |
+| `test_phases_columnar_answers` | the columnar index built with writes in each phase answers as a seq scan does, index-only and by fetch (md5) |
+| `test_phases_fresh_index_agrees` | a fresh non-concurrent index over the same rows gives the same answers as the concurrent one |
+| `test_phases_heap_control_reader` | heap control: a snapshot newer than the reference snapshot finds through the index the rows deleted after it |
+| `test_phases_columnar_reader` | a snapshot newer than the reference snapshot finds through the columnar index the rows deleted after it |
+| `test_delete_after_reference_held` | the build is held in phase 1, and validate is held before its first row group until after the delete has committed |
+| `test_delete_after_reference_writes` | premise: the build-time insert and the delete during the validate hold both committed |
+| `test_delete_after_reference_valid` | a delete committed after the reference snapshot, before validate reads the row group, leaves a valid columnar index |
+| `test_delete_after_reference_reader` | a snapshot older than that delete finds through the columnar index the rows it deleted |
+| `test_delete_after_reference_answers` | the index built across that delete answers as a seq scan does, index-only and by fetch (md5) |
+| `test_partial_heap_control_valid` | heap control: CIC of a partial index whose predicate column is not an index column, with writes during the build, leaves a valid index |
+| `test_partial_columnar_valid` | CIC of a partial columnar index whose predicate column is not an index column, with writes during the build, leaves a valid index |
+| `test_partial_heap_control_answers` | heap control: that partial index answers as a seq scan does (md5) |
+| `test_partial_columnar_answers` | that partial columnar index holds exactly the rows its predicate admits: it answers as a seq scan does (md5) |
+| `test_partial_same_rows_as_heap` | premise: the partial-index columnar table holds the same rows as its heap control |
+| `test_unique_duplicate_heap_control` | heap control: CIC UNIQUE with a duplicate committed during the build fails (23505) and leaves an invalid index |
+| `test_unique_duplicate_columnar` | CIC UNIQUE on columnar with a duplicate committed during the build fails (23505) and leaves an invalid index, as heap does |
+| `test_unique_no_duplicate_heap_control` | heap control: CIC UNIQUE with inserts, updates, an insert then update of one key, and a deleted key reused during the build succeeds |
+| `test_unique_no_duplicate_columnar` | CIC UNIQUE on columnar with inserts, updates, an insert then update of one key, and a deleted key reused during the build succeeds |
+| `test_unique_answers` | the unique index built during those writes answers as a seq scan does (md5) |
+| `test_unique_same_rows_as_heap` | premise: the columnar table and its heap control hold the same rows after the unique-build writes |
+| `test_leftover_heap_control` | heap control: after a failed CIC UNIQUE, the invalid index left behind refuses duplicates (23505) and blocks only an inserter of the same key |
+| `test_leftover_columnar` | after a failed CIC UNIQUE on columnar, the invalid index left behind refuses duplicates (23505) and blocks only an inserter of the same key, as on heap |
+| `test_ready_inserters_heap_control` | heap control: while CIC UNIQUE waits for an older snapshot, a second inserter of a key another inserter holds mid-statement waits (55P03) |
+| `test_ready_inserters_columnar` | while CIC UNIQUE waits for an older snapshot, a second inserter of a key another inserter holds mid-statement waits (55P03), as on heap |
+| `test_validate_race_heap_control` | heap control: validate inserting a key that a mid-statement inserter holds waits for it, then fails (23505) |
+| `test_validate_race_columnar` | validate inserting a key that a mid-statement inserter holds waits for it, then fails (23505), as heap does |
+| `test_lock_order_heap_control` | heap control: two inserters of one row's keys in two unique indexes, one of them built concurrently meanwhile, serialize: one inserts, one fails (23505), no deadlock |
+| `test_lock_order_columnar` | two inserters of one row's keys in two unique columnar indexes, one of them built concurrently meanwhile, serialize: one inserts, one fails (23505), no deadlock |
+| `test_cache_invalidation_heap_control` | heap control: an inserter that waited out a conflict across an ANALYZE of the table inserts, in each of three rounds |
+| `test_cache_invalidation_columnar` | an inserter that waited for one unique index's key lock across an ANALYZE of the table computes the next index's plpgsql key and inserts, in each of three rounds |
+| `test_reindex_index_heap_control` | heap control: REINDEX INDEX CONCURRENTLY with writes in each phase leaves one valid index and no `_ccnew` |
+| `test_reindex_index_columnar` | REINDEX INDEX CONCURRENTLY with writes in each phase leaves one valid columnar index and no `_ccnew` |
+| `test_reindex_index_answers` | the index REINDEX INDEX CONCURRENTLY rebuilt answers as a seq scan does (md5) |
+| `test_reindex_table_heap_control` | heap control: REINDEX TABLE CONCURRENTLY with writes in each phase leaves both indexes valid and no `_ccnew` |
+| `test_reindex_table_columnar` | REINDEX TABLE CONCURRENTLY with writes in each phase leaves both columnar indexes valid and no `_ccnew` |
+| `test_reindex_table_answers` | both indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a seq scan does (md5) |
+| `test_reindexed_same_rows_as_heap` | premise: the reindexed columnar tables hold the same rows as their heap controls |
+| `test_reindex_concurrently_reclaims` | REINDEX INDEX CONCURRENTLY after a committed delete of most rows reclaims their entries, as heap's does |
+| `test_reindex_partitioned` | REINDEX TABLE CONCURRENTLY on a partitioned table with columnar and heap partitions leaves every index valid and no `_ccnew` |
+| `test_reindex_partitioned_answers` | the partition indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a seq scan does, index-only and by fetch (md5) |
+| `test_rewrite_during_build_waits` | two parameters, `compact_rewrite` and `recluster`: premise: the build is held in validate while the verb, run by hand, waits for the table's lock |
+| `test_rewrite_during_build_deadlocks` | two parameters: the verb run by hand during a concurrent build deadlocks with it; the build fails (40P01) and leaves its index invalid, and the verb succeeds |
+| `test_rewrite_during_build_keeps_rows` | two parameters: the table keeps its 17143 live rows across the verb |
+| `test_no_crash_during_the_concurrent_builds` | no backend terminated by signal during the scenarios |
+
+## 399. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files
+
+The twin of `test/arrow_import_codec.sh`, with the same 59 check names, one test per check (#2117). `import_arrow` refused a record batch whose body was compressed with LZ4_FRAME or ZSTD, and every DictionaryBatch, with 0A000, so `pyarrow.feather.write_feather`'s default output and a pandas categorical column could not be imported. It now decompresses each buffer by the length it claims (a length of -1 is a buffer stored raw) and decodes each DictionaryBatch into the fields that use its id, a delta appending and a later batch replacing. The fixtures come from `test/arrow_codec_fixtures.py`: pyarrow writes each well-formed file, and the generator patches pyarrow's output for the raw buffers inside a compressed body, for a ZSTD frame that states no content size, and for every malformed file. A claimed length is checked against what the compressed bytes could produce before the output is allocated: an LZ4 frame expands at most 256 times and a ZSTD frame 32768 times, whether or not the frame states its size. The oracle is this file's own: pyarrow reads each fixture back, and the md5 of every row rendered as text in file order is compared with the md5 of the imported table rendered the same way. Every test declines by the shell's skip name without pyarrow.
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build with the same names red in both: on main (348218a2) 37 checks are red, everything but the eight premises and the crash count. Mutants, on PG 18 in both harnesses, each red by the same names: ignoring the LZ4 buffer's 8-byte length prefix reddens the 5 LZ4_FRAME imports (M1); skipping the ZSTD decompression reddens the 5 ZSTD imports and the cut ZSTD buffer (M2); an index bound of `idx > dictN` reads past the dictionary and crashes the server, which reddens the one-past index and the crash count (M3); ignoring isDelta reddens the 3 delta files (M4); refusing the length of -1 reddens the 2 mixed bodies (M5); sending every dictionary to every dictionary field reddens the 2 dictionary files, the ZSTD dictionary stream, the nested file and the unknown id (M6); dropping the ZSTD expansion bound reddens the ZSTD claim of 2^29 (M7); not looking for dictionary fields inside a dictionary's values reddens the nested file (M8); reading an int8 index as unsigned reddens the negative index (M9).
+
+After the #2340 review, a claimed length is also compared with what its field can read for the batch's row count, before anything is allocated: a validity bitmap or bool column `ceil(n/8)` bytes, fixed-width values or dictionary indices `n` times the width, offsets `n + 1` int32s, and a string's data or a list's elements up to the last offset, so an offsets buffer is decompressed first. A claim may exceed that up to the next multiple of 64 bytes, with a floor of 64 for a field that reads nothing. A buffer no field reads is not decompressed. The review's file, 132,304 bytes of 8 int64 columns and 4 rows whose 16 buffers each claim 256 MiB inside their ZSTD ratio bound, took the backend's VmHWM from 18,600 kB to 4,213,076 kB on the previous head (fc8ba039) and imported; it is now refused at its first buffer. Removal proof, PG 18 with cassert, both harnesses, the same names red: fc8ba039's `imp_read_buffers` reddens 6 (the five over-claims and the peak). Mutants: no comparison with the field (5), string data not bounded by its last offset (2), list elements not bounded (1), validity not bounded (1), fixed width not bounded (2), a DictionaryBatch bounded by its fields' index buffers rather than their values (4 dictionary imports), an unread buffer decompressed (1, the peak), no padding allowed (2), padding with no 64-byte floor (1, the zero-row padded batch). `bad_claim_long` now patches a's 125-byte validity bitmap to claim 128, within the padding, so the decompression is what refuses it. The bound does not depend on the codec, and two LZ4_FRAME over-claims pin that: a 1 MiB run of one byte is an LZ4 frame of about 4 KB, inside the 256x ratio bound, so only the field's need refuses it. Mutant L, the field bound skipped for LZ4_FRAME buffers, reddens both, in both harnesses.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_generator_wrote_every_file` | premise: `test/arrow_codec_fixtures.py` wrote all 48 files |
+| `test_premise_lz4` | premise: the LZ4 stream and IPC file are LZ4_FRAME-compressed, no buffer stored raw |
+| `test_premise_zstd` | premise: the same for ZSTD |
+| `test_premise_mixed` | premise: each mixed body stores 12 buffers behind a length of -1 and 12 compressed |
+| `test_premise_feather` | premise: `write_feather`'s default output is an IPC file, LZ4_FRAME, with one dictionary batch |
+| `test_premise_dict` | premise: the dictionary stream holds 3 dictionary batches and 2 record batches, and its ZSTD copy is ZSTD |
+| `test_premise_delta` | premise: the delta stream holds one delta and one replacement (pyarrow's ReadStats agree), the delta file one delta |
+| `test_premise_nested_nofcs` | premise: the nested file holds 3 dictionary batches, and the no-content-size file and its malformed copy each 1 ZSTD frame without a content size |
+| `test_lz4_stream`, `test_zstd_stream` | an LZ4_FRAME, and a ZSTD, IPC stream of 3 batches (int, string, date, with NULLs) imports 3000 rows with pyarrow's md5 |
+| `test_lz4_file`, `test_zstd_file` | the same in the IPC file format |
+| `test_lz4_mixed`, `test_zstd_mixed` | a compressed body with every other buffer stored raw behind -1 imports with pyarrow's md5 |
+| `test_feather_default` | `pyarrow.feather.write_feather` with defaults, with a dictionary column, imports with pyarrow's md5 |
+| `test_zstd_nofcs` | a ZSTD body whose data buffer is an RLE frame that states no content size, as a streaming encoder writes it, imports with pyarrow's md5 |
+| `test_dict_stream`, `test_dict_file` | dictionary-encoded strings, int64s and dates, with NULL indices and NULL dictionary values, over 2 batches, import from a stream and from a file |
+| `test_dict_zstd` | the dictionary stream compressed with ZSTD, dictionary batches included |
+| `test_index_int8`, `test_index_int16`, `test_index_int32`, `test_index_int64`, `test_index_uint8`, `test_index_uint16`, `test_index_uint32`, `test_index_uint64` | each index type, signed and unsigned, 8 to 64 bits; the uint8 file uses index 255 and the uint16 file index 39999, which read negative when taken as signed |
+| `test_delta_stream`, `test_delta_lz4` | a delta that extends the dictionary and then a replacement, plain and LZ4_FRAME-compressed |
+| `test_delta_file` | a delta in the IPC file format |
+| `test_dict_nested` | a list of dictionary-encoded strings, and a dictionary whose values are lists of dictionary-encoded strings, with a NULL list, an empty list and NULL elements, import with pyarrow's md5 |
+| `test_bad_claim_long`, `test_bad_claim_short` | a claimed uncompressed length 3 bytes too long (LZ4_FRAME, a validity bitmap of 125 bytes claiming 128) or 1 byte too short (ZSTD): XX001, no row |
+| `test_bad_claim_huge`, `test_bad_claim_neg` | a claim of 2^40 or of -2: XX001 before anything is allocated |
+| `test_bad_ratio_lz4`, `test_bad_ratio_zstd` | a claim of 2^29 bytes, under the 1 GB limit but beyond what the buffer's bytes can expand to, LZ4_FRAME and a ZSTD frame without a content size: XX001 "is too short to decompress", before anything is allocated |
+| `test_bad_trunc_lz4`, `test_bad_trunc_zstd` | a compressed buffer cut to half its length: XX001 |
+| `test_bad_short` | a compressed buffer of 5 bytes, shorter than its length prefix: XX001 |
+| `test_bad_codec` | codec 9: XX001 |
+| `test_bad_dict_id` | a DictionaryBatch for id 77, which no field uses: XX001 |
+| `test_bad_dict_claim` | a ZSTD DictionaryBatch buffer whose claim is wrong: XX001 |
+| `test_bad_index_past`, `test_bad_index_neg` | an index one past the dictionary, and an int8 index of -1 into a 256-entry dictionary: XX001 |
+| `test_padded64` | a ZSTD body whose every buffer is padded to a multiple of 64 bytes, plus a zero-row batch whose every buffer is 64 bytes, imports with pyarrow's md5 |
+| `test_extra_buffer_premise` | premise: extra_buffer's batch holds 5 buffers, the fifth a ZSTD frame without a content size |
+| `test_extra_buffer` | a fifth buffer that no field reads, claiming 2^28 bytes, is ignored: the 4 rows import with pyarrow's md5 |
+| `test_extra_buffer_peak` | importing that file raises the backend's VmHWM by less than 64 MB, read from `/proc/self/status` in the importing session |
+| `test_over_premise` | premise: the over_* files are ZSTD frames without a content size, 16 of them in the 8-column file |
+| `test_over_lz4_premise` | premise: the over_lz4_* files are LZ4_FRAME, with 16 compressed buffers in the 8-column file |
+| `test_over_lz4_int64`, `test_over_lz4_wide` | the same over-claims under LZ4_FRAME, each buffer claiming 2^20 bytes within the 256x ratio bound: a 4-row int64 column's values, and all 16 buffers of 8 int64 columns. XX001 naming the buffer, no row |
+| `test_over_int64`, `test_over_wide`, `test_over_utf8`, `test_over_list`, `test_over_dict` | a 4-row batch's buffer claims 2^28 bytes, within its ZSTD ratio bound: an int64 column's values, all 16 buffers of 8 int64 columns, a string's data, a list's elements, a DictionaryBatch's string data. XX001 naming the buffer, no row |
+| `test_no_malformed_file_crashed_the_server` | every malformed file again, each on a fresh connection: no "terminated by signal" in the server log over them, and the server answers |
+
+## 400. test_arrow_import_layouts.py: import_arrow reads the large, view and run-end encoded Arrow layouts
+
+The twin of `test/arrow_import_layouts.sh`, with the same 45 check names, one test per check (#2119). `import_arrow` read only the 32-bit offset layouts, and refused `large_string`, `large_binary`, `large_list`, `string_view`, `binary_view` and run-end encoded columns with 42804. It now reads the large layouts by their 64-bit offsets, a view inline when it is 12 bytes or shorter and otherwise from the variadic buffer and offset it names (as many buffers as the batch's `variadicBufferCounts` gives its column), and a run-end encoded value as the value of its run, with int16, int32 or int64 run ends. The fixtures come from `test/arrow_layout_fixtures.py`: pyarrow writes every well-formed file, one string_view file's buffers are laid out by hand, and the malformed files are pyarrow's output patched in place. Each layout file has a baseline, the same values in the matching 32-bit layout, and an arm passes when the layout file imports to the same rows, by md5, as its baseline does; a premise holds each baseline to the md5 of pyarrow's own reading, rendered as PostgreSQL's text output. Every well-formed file has NULLs and three record batches. Every test declines by the shell's skip name without pyarrow.
+
+Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in both: on 1833e47e (#2340's head) 27 checks are red, everything but the eight premises and the crash count. Mutants, on PG 18 in both harnesses, each red by the same names: reading the large offsets as 32-bit reddens the 4 large string and large list imports, the issue's large_string example and the two large offset refusals (M1); an inline threshold of 11 bytes reddens the 5 view and large list imports and 4 view refusals (M2); taking the views buffer as the first variadic buffer reddens the same 5 imports and the past-the-end view (M3); a run search on `end >= i` reddens the 4 run-end encoded imports (M4); reading every run end as 32-bit reddens 3 of them and 4 run-end refusals (M5); dropping the view's end-of-buffer bound crashes the server on the past-the-end view, which reddens it and the crash count (M6); dropping the last-run-end check reddens the short last run (M7); dropping the check of a run-end encoded array's length against its parent reddens the over-long array (M8); accepting a negative variadic count reddens it (M9); dropping the negative view length check crashes the server, which reddens that file and the crash count (M10); dropping the prefix check reddens the bad prefix (M11).
+
+After #2340's field bound was merged in (#2342 review), a compressed body broke on every layout, these and #2340's own: `imp_read_buffers` bounds each buffer by what its field reads, but it ran before the batch's buffers were numbered, and since #2119 that numbering depends on the batch, because a view column's variadic buffer count moves every buffer after it. The buffers are now numbered first, and the bound reads each layout: 8-byte offsets for the large layouts (a large string's data and a large list's elements up to the last int64 offset), 16 bytes per view and each variadic buffer up to the furthest value a view places in it (the views decompressed early), and a run-end encoded field's run ends and values by the counts in its field nodes. Each layout, compressed with ZSTD and with LZ4_FRAME, imports as its baseline does, and one 4-row batch per layout whose buffer over-claims (2^28 bytes under ZSTD, 2^20 under LZ4_FRAME, inside each codec's ratio bound) is refused with XX001 naming the buffer. Removal proof, PG 18 with cassert, both harnesses, the same names red: the merge without the fix reddens 8 here and 30 in `test_arrow_import_codec.py`; buffers numbered after the read again, 8 here and 28 there; large offsets read as 4 bytes, 2 (the compressed large and list files); variadic buffers not bounded, 1 (the view over-claim); run-end values not bounded, 2; list elements not bounded, 2.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_layout_generator_wrote_every_file` | premise: `test/arrow_layout_fixtures.py` wrote all 50 files |
+| `test_premise_baselines` | premise: each 32-bit baseline (strings, hand-laid strings, lists, plain values, a plain struct) imports with the md5 of pyarrow's reading |
+| `test_premise_layouts_match` | premise: pyarrow reads each of the 10 layout files as the same rows as its baseline |
+| `test_premise_variadic` | premise: the view columns span 2 variadic buffers per batch each, the hand-laid file 3, the large list file's string views 4 |
+| `test_premise_ree_types` | premise: the run-end encoded files have int16, int32 and int64 run ends, one is an IPC file, and the struct holds two run-end encoded fields |
+| `test_premise_layout_types` | premise: the layout files really are large_string, large_binary, string_view, binary_view, large_list<int32>, list<large_string> and large_list<string_view> |
+| `test_large_strings`, `test_large_strings_file` | large_string and large_binary, with NULLs, empty, 12- and 13-byte, multibyte, quoting and 660-byte values over 3 batches, import as their 32-bit baseline does, from a stream and from an IPC file |
+| `test_spec_large_string` | the issue's example: a large_string ['hi','there'] imports as hi and there |
+| `test_views`, `test_views_file` | the same values as string_view and binary_view, inline and out of line over several variadic buffers, from a stream and from an IPC file |
+| `test_hand_views` | string views pyarrow did not lay out: out of order over three buffers, at offsets inside a buffer, two rows sharing bytes |
+| `test_large_lists`, `test_large_lists_file` | large_list<int32>, list<large_string> and large_list<string_view>, with NULL and empty lists and NULL elements, import as their list baseline does |
+| `test_ree`, `test_ree_file` | run-end encoded int32, string and int64 values with int16, int32 and int64 run ends and NULL values, over 3 batches, import as their plain baseline does |
+| `test_ree_struct` | a struct, some rows NULL, whose two fields are run-end encoded, imports as its plain baseline does |
+| `test_spec_ree` | the issue's example: a run-end encoded [1,1,2] imports as three rows 1, 1 and 2 |
+| `test_premise_compressed_codecs` | premise: the compressed layout files are ZSTD and LZ4_FRAME, one of each per layout |
+| `test_compressed_large_strings`, `test_compressed_views`, `test_compressed_large_lists`, `test_compressed_ree` | each layout (large strings, views, large lists, run-end encoded) with a ZSTD body and with an LZ4_FRAME body imports as its baseline does |
+| `test_list_view_refused`, `test_large_list_view_refused` | premise: a list_view and a large_list_view, which pyarrow writes, are still refused with 42804, naming the type |
+| `test_bad_large_past`, `test_bad_large_decreasing` | a large_string offset of 2^40, and decreasing offsets: XX001, no row |
+| `test_bad_large_list_past` | a large_list offset of 2^62: XX001, not an overflow |
+| `test_bad_view_index`, `test_bad_view_past` | a view naming data buffer 5 of 1, and one reading 20 bytes at offset 2146435072: XX001 |
+| `test_bad_view_inline13` | an inline 12-byte view whose length is raised to 13 is read as out of line, and its data bytes as a buffer number: XX001 |
+| `test_bad_view_negative`, `test_bad_view_prefix`, `test_bad_view_count` | a view of length -1, a view whose prefix is not its data's, and a variadic buffer count of -1: XX001 |
+| `test_bad_ree_repeat`, `test_bad_ree_zero`, `test_bad_ree_negative` | run ends that repeat, start at 0, or start at -5: XX001 naming the run |
+| `test_bad_ree_short` | a last run end of 5 in an array of 6: XX001 |
+| `test_bad_ree_runs` | 2^40 run ends in a 6-byte buffer: XX001 |
+| `test_bad_ree_length` | a run-end encoded array of 2^40 values in a batch of 6 rows: XX001, so a batch's length bounds the rows a file expands to |
+| `test_over_claim_large`, `test_over_claim_view`, `test_over_claim_large_list`, `test_over_claim_ree` | a 4-row batch whose large string data, string view variadic buffer, large list elements or run-end values buffer claims 2^28 bytes under ZSTD and 2^20 under LZ4_FRAME is refused with XX001 naming the buffer, no row |
+| `test_no_malformed_layout_file_crashed_the_server` | every malformed file again, each on a fresh connection: no "terminated by signal" in the server log over them, and the server answers |
+
+## 401. test_arrow_file_format.py: export_arrow writes the Arrow IPC file format
+
+The twin of `test/arrow_file_format.sh`, with the same 20 check names, one test per check (#2121). `export_arrow` wrote the IPC stream format only, which `pyarrow.ipc.open_file` and Feather readers refuse. Its third argument, `format text DEFAULT 'stream'`, now takes `'file'`: `ARROW1` and its padding, the same stream with its end-of-stream marker, a footer with the schema and one Block per record batch, the footer's length and `ARROW1`. A module fixture on a private database exports a 16-column table of every exported type, 40001 rows with a NULL row, in both formats, and a table of `json`, `jsonb`, `varchar` and `text[]`. The oracle is the stream export, read by pyarrow: the file export must read back through `open_file` and `feather.read_table` with the stream's md5. The test also parses the footer itself, and walks the messages between header and footer, to check every Block's offset, metadata length and body length against the message it points at. Every test declines by the shell's skip name without pyarrow.
+
+Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in both: on 1833e47e (#2340's head), where `export_arrow` takes two arguments, the 17 checks other than the two premises and the crash control are red. Mutants on PG 18, each red in both harnesses with the same names: a footer Block's offset 8 bytes late (6 checks, among them the Block match and pyarrow's open_file), the footer's schema left out (7, among them the V5/schema check and the empty table), the footer length one too long (9, among them the inner-stream byte check), and the format argument ignored, so 'file' writes the stream (10, the magic check first). Each footer mutant also reddens `test_arrow_remote.py`'s s3 export check.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_the_type_table` | premise: the type table holds 40001 rows in 16 columns |
+| `test_file_export_returns_its_rows` | `export_arrow(..., 'file')` returns 40001 |
+| `test_premise_the_stream_reference` | premise: pyarrow reads the two-argument (stream) export, 40001 rows |
+| `test_magic` | the file starts with `ARROW1\0\0` and ends with `ARROW1` |
+| `test_open_file` | `pyarrow.ipc.open_file` reads the file with the stream's md5, every type |
+| `test_feather` | `pyarrow.feather.read_table` reads it with the stream's md5 |
+| `test_more_types` | `json`, `jsonb`, `varchar` and `text[]` read back through `open_file` with the stream's md5 |
+| `test_schema` | the schema `open_file` reads from the footer equals the stream's |
+| `test_block_count` | 3 Blocks for 40001 rows, as many as the messages walked and as pyarrow counts |
+| `test_blocks_match_messages` | each Block's offset, metadata length and body length match its RecordBatch message |
+| `test_footer_version_schema_dicts` | the footer is MetadataVersion V5, with a schema and an empty dictionaries vector |
+| `test_inner_stream` | the bytes between the header and the footer are the stream export, byte for byte, ending in the end-of-stream marker |
+| `test_empty_table` | an empty table's file has its schema and no Block, and pyarrow reads 0 rows |
+| `test_two_argument_call` | the two-argument call and `'stream'` write the same bytes, a stream with no `ARROW1` |
+| `test_format_case` | `'FILE'` writes the file format |
+| `test_import_round_trip` | `import_arrow` reads the file export back to the same row set |
+| `test_bad_format` | `'csv'` is refused 22023 and writes no file |
+| `test_null_format` | a NULL format is refused 22004 |
+| `test_signature` | `export_arrow(rel regclass, path text, format text DEFAULT 'stream')` in the catalog |
+| `test_file_format_no_crash` | no "terminated by signal" in the server log over the suite, and the server answers |
+
+## 402. test_arrow_read.py: read_arrow reads an Arrow file in place
+
+The twin of `test/arrow_read.sh`, with the same 33 check names, one test per check (#2121). `read_arrow(path text)` returns `setof record` through a column definition list that binds to the file's fields by position, with exactly as many columns, under `read_parquet`'s `pg_read_server_files` gate. A module fixture on a private database exports an 8-column source table (int, text, int[], a composite, timestamptz, numeric, bytea, float8; 5000 rows and a NULL row) as a stream and as a file, runs the fixture generator `test/arrow_codec_fixtures.py` for the compressed and dictionary files, and creates a role with and one without `pg_read_server_files`. A table export's oracle is the source table's row set; a pyarrow-written file's oracle is pyarrow's own reading of it, rendered and hashed in this file. Every test declines by the shell's skip name without pyarrow.
+
+Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in both: on 1833e47e (#2340's head), which has no `read_arrow`, the 23 checks other than the four premises and the crash control are red. The mutant that lets a column definition list shorter than the file through (the count check made one-sided) reddens the fewer-columns check in both harnesses on PG 18. #2340's field bound through the IPC file format: on #2343's source before the merge of #2340 (3aff700e's src/columnar_arrow.c), the four over-claim arms are red in both harnesses on PG 18 with assertions, each read or import loading the 4 rows.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_generator` | premise: the generator wrote all 48 files |
+| `test_premise_stream_export` | premise: the stream export holds 5001 rows |
+| `test_stream_export`, `test_file_export` | `read_arrow` returns the source's row set from the stream and from the file export |
+| `test_nulls` | the NULL row reads back NULL in every column |
+| `test_nested` | an `int[]` with a NULL element and a composite read back |
+| `test_read_lz4_file`, `test_read_zstd_stream`, `test_read_feather_default` | pyarrow's LZ4_FRAME file, ZSTD stream and default Feather v2 output, each with pyarrow's md5 |
+| `test_read_dict_file`, `test_read_delta_stream`, `test_read_dict_nested` | dictionary-encoded columns from a file, a delta and a replacement dictionary in a stream, and lists of dictionary-encoded strings, each with pyarrow's md5 |
+| `test_by_position` | columns named unlike the file's fields read by position |
+| `test_type_mismatch` | a list whose types do not match the file's by position: 42804 naming the field |
+| `test_fewer_columns`, `test_more_columns` | a list with one column fewer, or one more, than the file: 42804 |
+| `test_no_column_list` | no column definition list: 42601 |
+| `test_unsupported_type` | a declared type `import_arrow` has no mapping for: 0A000 |
+| `test_privilege_refused` | a role without `pg_read_server_files` is refused as `read_parquet` refuses it |
+| `test_premise_read_parquet_gate` | premise: `read_parquet` refuses that role by the gate |
+| `test_privilege_member` | a member of `pg_read_server_files` reads the file |
+| `test_join` | `read_arrow`'s rows join a columnar table |
+| `test_large_file` | 300000 rows in 19 record batches read under `work_mem = 64kB` |
+| `test_premise_large_batches` | premise: the large export holds 19 record batches |
+| `test_missing_file` | a missing file: 58P01 |
+| `test_malformed` | a malformed file: XX001 |
+| `test_over_file_premise` | premise: `over_file_zstd` and `over_file_lz4` are IPC files, ZSTD and LZ4_FRAME, whose footers `pyarrow.ipc.open_file` reads |
+| `test_read_over_file[zstd]`, `test_read_over_file[lz4]` | `read_arrow` of an IPC file whose 4-row int64 column's data buffer claims 2^28 bytes (ZSTD) or 2^20 (LZ4_FRAME): XX001 "compressed buffer 3 claims ... more than its field can use" (#2340) |
+| `test_import_over_file[zstd]`, `test_import_over_file[lz4]` | `import_arrow` of the same files: the same XX001, and no row loaded (#2340) |
+| `test_descriptor` | `read_arrow(path text)` is STRICT and returns `setof record` |
+| `test_read_no_crash` | no "terminated by signal" in the server log over the suite, and the server answers |
+
+## 403. test_arrow_remote.py: import_arrow and read_arrow read from object storage
+
+The twin of `test/arrow_remote.sh`, with the same 29 check names, one test per check (#2121), and 12 opt-in real-S3 arms by the shell's names that run when `PGC_S3_INTEGRATION_ENDPOINT` names a real S3 implementation, as `test_objstore_listing.py`'s do, and decline otherwise. `import_arrow` refused every URL with 0A000 (#1886, #1918); it and `read_arrow` now read `s3://`, `gs://` and `http(s)://` URLs, and `s3a://` and `s3n://` as `s3://`, through the object-store module with the Parquet readers' endpoint, credential and allow-list rules. An object is fetched whole, with one HEAD and one GET, and one larger than 1 GB is refused 54000 before the GET. A private cluster, because the postmaster is restarted with AWS_* in its environment, and the store is `test/objstore_http_server.py` in SigV4 mode, whose `/hugelen/` path answers HEAD with 2^30 bytes. The module-absent test moves `pgcolumnar_objstore.so` aside for two reads and puts it back, recovering a stash an interrupted run left. Every test declines by the shell's skip name without pyarrow.
+
+Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in both: on 1833e47e (#2340's head), where `import_arrow` refuses every URL with 0A000 and `read_arrow` does not exist, the 18 checks other than the five premises and the crash control are red. Mutants on PG 18, each red in both harnesses with the same names: a zeroed object-store config in place of PgColumnarObjStoreConfigFor (13 checks: every read, the 404, the 403, the allow-list and the size bound), the allow-list check removed from the module's connect (the allow-list check, and two of `test_arrow_import.py`'s), the 1 GB bound dropped (the size-bound check), and s3a:// and s3n:// not rewritten on the read side (the s3a and S3N checks, and two of `test_arrow_import.py`'s). #2340's field bound on the remote path: on #2343's source before the merge of #2340 (3aff700e's src/columnar_arrow.c), the four over-claim arms are red in both harnesses on PG 18 with assertions; the 8-column ZSTD over-claim imports its 4 rows and raises the backend's peak memory by about 4 GB, and the unread 2^28-byte buffer by about 260 MB.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_over_bucket` | premise: `over_wide`, `over_lz4_wide`, `over_file_lz4` and `extra_buffer` are in a bucket of their own |
+| `test_premise_bucket`, `test_premise_export`, `test_premise_server` | premises: the pyarrow-written files and the 3001-row table export are in the bucket, and the fixture server is up |
+| `test_no_env_import`, `test_no_env_read` | before the restart, with no AWS_* in the postmaster's environment: 28000 naming AWS_ENDPOINT_URL, for each function |
+| `test_import_s3` | `import_arrow` reads an `s3://` stream into the table with the exported row set |
+| `test_one_head_one_get` | that read is one HEAD and one GET of bytes `0-(size-1)` |
+| `test_import_lz4` | pyarrow's LZ4_FRAME IPC file from `s3://`, with pyarrow's md5 |
+| `test_read_s3`, `test_read_dict` | `read_arrow` reads the `s3://` stream with the exported row set, and a dictionary-encoded stream with pyarrow's md5 |
+| `test_s3a`, `test_s3n`, `test_gs` | `s3a://` and `S3N://` read as `s3://`, and `gs://` through the configured endpoint |
+| `test_export_file_to_s3`, `test_read_back_export` | `export_arrow(..., 'file')` to `s3://` writes the local file export's bytes, and `read_arrow` reads it back |
+| `test_missing_object` | a missing object: 58P01 naming the HTTP 404, and no row imported |
+| `test_403` | a signed request the store refuses: 28000 naming the HTTP 403 |
+| `test_allow_list` | an endpoint off `objstore_allowed_endpoints`: 42501, for each function |
+| `test_size_bound` | a 2^30-byte object: 54000 naming the size, after one HEAD and no GET |
+| `test_az` | `az://`: 0A000 "is not supported" |
+| `test_premise_module_moved` | premise: the module was absent for those reads and is back |
+| `test_module_absent` | without the module, both functions refuse a URL with `read_parquet`'s 0A000 message |
+| `test_premise_read_parquet_absent` | premise: `read_parquet` names the missing module |
+| `test_over_zstd_s3` | `import_arrow` from `s3://` of the 8-column ZSTD stream whose 16 buffers each claim 2^28 bytes: XX001 at buffer 0, no row, and the backend's peak memory (VmHWM) rising by less than 64 MB (#2340) |
+| `test_over_lz4_s3` | its LZ4_FRAME twin at 2^20: XX001 at buffer 0, no row (#2340) |
+| `test_over_file_s3` | `read_arrow` from `s3://` of the LZ4_FRAME IPC file whose 4-row int64 column claims 2^20 bytes: XX001 at buffer 3 (#2340) |
+| `test_over_extra_s3` | `import_arrow` from `s3://` of a batch carrying a 2^28-byte buffer no field reads: its 4 rows, the peak rising by less than 64 MB (#2340) |
+| `test_remote_no_crash` | no "terminated by signal" in the server log over the suite, and the server answers |
+| `test_integration_the_fixtures_upload_to_a_real_s3_implementation` | opt-in: integration: the fixtures upload to the real S3 implementation (curl's own SigV4, a per-run prefix) |
+| `test_integration_the_arrow_cluster_restarts_with_the_real_s3_credentials` | opt-in: integration: the cluster restarts with the real S3 credentials |
+| `test_integration_import_arrow_reads_a_stream_from_a_real_s3_implementation` | opt-in: integration: `import_arrow` reads the `s3://` stream from the real store with the exported row set |
+| `test_integration_import_arrow_reads_the_lz4_file_from_a_real_s3_implementation` | opt-in: integration: pyarrow's LZ4_FRAME IPC file from the real store, with pyarrow's md5 |
+| `test_integration_export_arrow_to_a_real_s3_implementation_is_the_local_export` | opt-in: integration: `export_arrow(..., 'file')` to the real store, fetched back by curl, is the local file export byte for byte |
+| `test_integration_the_over_claim_files_upload` | opt-in: integration: the over-claim files upload to the real S3 implementation |
+| `test_integration_import_arrow_refuses_the_zstd_over_claim` | opt-in: integration: the 8-column ZSTD over-claim from the real store: XX001 at buffer 0, no row, the peak rising by less than 64 MB |
+| `test_integration_read_arrow_refuses_the_lz4_file_over_claim` | opt-in: integration: the LZ4_FRAME IPC file over-claim from the real store: XX001 at buffer 3 |
+| `test_integration_import_arrow_skips_the_unread_buffer` | opt-in: integration: the unread 2^28-byte buffer from the real store: 4 rows, the peak rising by less than 64 MB |
+| `test_integration_a_missing_object_on_a_real_s3_implementation_is_a_404` | opt-in: integration: a missing object on the real store is 58P01 naming the HTTP 404, and no row is imported |
+| `test_integration_the_arrow_cluster_restarts_with_the_virtual_host_endpoint` | opt-in: integration: the cluster restarts with `PGC_S3_INTEGRATION_VHOST_ENDPOINT` |
+| `test_integration_read_arrow_virtual_host_equals_path_style` | opt-in: integration: `read_arrow` gives the same count and sum under `objstore_s3_addressing` virtual and path |
+
+## 404. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly
+
+The twin of `test/partitioned_entry_points.sh`, with the same 84 check names (#2337, #2348). A partitioned table has no storage of its own. `pgcolumnar.stats`, `sort_status`, `maintenance_due` and `analyze` failed with 42809 from inside a PL/pgSQL body, with no hint. `pgcolumnar.expire` failed with 55000 "has no declared retention", with a hint to declare one that `set_options` refuses. Each now refuses with 42809, says the relation is a partitioned table, and hints to call it on each partition, naming `pg_partition_tree` over the schema-qualified table and no function. The privilege checks still run first. A partitioned index and a view, which have no storage either but are not partitioned tables, keep the old 42809 "is not a columnar table" with no partition hint. Every partition `expire` is refused over holds rows past its own retention, so a refusal that came after the work would drop them. `analyze` needs PostgreSQL 18, so its two checks run from 18. The checks on a parent `USING pgcolumnar`, with and without a retention default, run from 17.
+
+Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's source reddens the 7 refusals and the hint check. With no refusal in `get_storage_id`, the 4 that reach it and the hint check go red. With no refusal in `expire`, its 3 go red. A refusal that spares a parent with an access method of its own reddens the 2 `USING pgcolumnar` arms. A refusal ahead of `expire`'s owner check reddens that privilege arm. A refusal ahead of `get_storage_id`'s SELECT check reddens its privilege arm. An unqualified table name in the hint reddens the 7 refusals and the hint check. A helper that refuses everything but a plain table or a matview reddens the partitioned-index and view arms.
+
+#2348 adds the 14 verbs and exports that called a partitioned table only "not a columnar table": `compact`, `compact_rewrite`, `merge_small_groups`, `vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`, `recluster_hilbert`, `truncate`, `export_parquet`, `export_arrow`, `add_projection` and `column_extent`, and `drop_projection`, which joined them in review. Each is checked four ways: on a heap parent, on a parent `USING pgcolumnar` (from 17), for a role refused by the verb's own privilege or ownership check, and on a plain heap table, which keeps its old 42809 with no partition hint. The exports check `pg_write_server_files` before the table, so their privilege arms use a role that holds it and may not read the table, which reaches their SELECT check. Removal proof, in both harnesses on PG 18 with assertions: with each verb's refusal removed, its 28 refusal arms go red. With each refusal moved ahead of the verb's privilege check, all 14 privilege arms go red, and among them `add_projection`'s, whose type check main ran before its ownership check. A helper that refuses every non-columnar relation reddens the 14 plain-heap arms and the partitioned-index and view arms. For `drop_projection`: the source before its refusal reddens its 2 refusal arms, its refusal moved ahead of its ownership check reddens its privilege arm, and the over-refusing helper reddens its plain-heap arm too.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_partition_holds_rows` | premise: the columnar partition p1 holds 1000 rows |
+| `test_the_functions_run_on_the_partition` | premise: on the partition, stats, sort_status and maintenance_due run |
+| `test_the_peon_runs_its_own_statements` | premise: the peon role runs its own statements |
+| `test_stats_refuses_a_partitioned_table` | stats on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition |
+| `test_sort_status_refuses_a_partitioned_table` | sort_status on a partitioned table is refused the same way |
+| `test_maintenance_due_refuses_a_partitioned_table` | maintenance_due on a partitioned table is refused the same way |
+| `test_analyze_runs_on_the_partition` | premise: on the partition, analyze runs (PostgreSQL 18 and later) |
+| `test_analyze_refuses_a_partitioned_table` | analyze on a partitioned table is refused the same way |
+| `test_expire_refuses_a_partitioned_table` | expire on a partitioned table is refused the same way, not as a table with no declared retention |
+| `test_the_maintenance_due_hint_names_no_function` | the hint of the maintenance_due refusal names no function, only the partitions |
+| `test_stats_privilege_comes_first` | a role that may not read the partitioned table gets 42501 from stats, not the partition hint |
+| `test_get_storage_id_privilege_comes_first` | a role that may not read the partitioned table gets 42501 from get_storage_id itself, not the partition hint |
+| `test_expire_privilege_comes_first` | a role that does not own the partitioned table gets 42501 from expire, not the partition hint |
+| `test_the_no_storage_relations_are_an_index_and_a_view` | premise: p_v is a partitioned index and vv a view |
+| `test_a_partitioned_index_is_not_called_a_partitioned_table` | a partitioned index keeps get_storage_id's 42809 refusal as not a columnar table, with no partition hint |
+| `test_a_view_is_not_called_a_partitioned_table` | a view keeps the 42809 refusal of stats as not a columnar table, with no partition hint |
+| `test_the_partition_keeps_its_expired_rows` | after the refusals of expire on p, its partition still holds its 1000 expired rows |
+| `test_expire_runs_on_the_partition` | premise: on the partition, expire runs its declared retention and drops its 1000 expired rows |
+| `test_the_parent_holds_a_retention_default` | premise: the parent USING pgcolumnar holds a retention default, and its partition inherited it |
+| `test_expire_refuses_a_parent_with_a_retention_default` | expire on a parent USING pgcolumnar with a retention default is refused too, not run as a retention |
+| `test_the_partition_keeps_its_rows` | and its partition, whose rows are all past that retention, keeps every row |
+| `test_the_parent_holds_no_retention_default` | premise: the parent USING pgcolumnar holds no retention default, and its partition holds its own |
+| `test_expire_refuses_a_parent_with_no_retention_default` | expire on a parent USING pgcolumnar with no retention default is refused the same way, not as a table with no declared retention |
+| `test_that_partition_keeps_its_rows` | and its partition, whose rows are all past its own retention, keeps every row |
+| `test_verb_refuses_a_partitioned_table[verb]` | VERB on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition |
+| `test_verb_privilege_comes_first[verb]` | a role that may not use the partitioned table gets 42501 from VERB, not the partition hint; for the exports, a role that may write server files but not read it |
+| `test_verb_keeps_its_refusal_of_a_plain_heap_table[verb]` | VERB on a plain heap table keeps its 42809 refusal, with no partition hint |
+| `test_verb_refuses_a_parent_using_pgcolumnar[verb]` | VERB on a parent USING pgcolumnar is refused the same way |
+
+## 405. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute
+
+Eight tests added to `test_iceberg_fdw_projection.py`, and three tests plus one parameter of `test_psi_pages_skipped` to `test_parquet_skip_index.py`, the twins of the checks the same change adds to `test/iceberg_fdw_projection.sh` and `test/parquet_skip_index.sh`, by the same names (#2353). The two suites now hold 15 and 108 checks. The Iceberg foreign table built its projection mask by tupdesc attribute, and the Parquet reader read it by bound-target position. The reader leaves no target for a dropped column or for a field the data file lacks (a column added after the file was written), so past such a column the two disagreed: the referenced column read NULL, and a filter on it dropped every row. `SELECT *` of the added-column table referenced every column and stayed right. Now the mask is indexed by attribute everywhere: the reader looks each target up by `tops[t].attno`, and the Parquet foreign table builds its mask by attribute too.
+
+The Iceberg arms read a copy of the wide fixture's metadata whose schema 1 adds `added` (field 14), which the data file predates, through `wa (k, added, c0, ...)`, and the original metadata through `wd (k, gone, c0, ...)` with `gone` dropped. Each is compared with bare `iceberg_scan`, which reads every column. The Parquet arms read the page-index file through `pid`, with a dropped column before the projection, and the list file through `pild`, with a dropped column before the list column, compared with the heap copies by named columns, because the existing rows arms select `t::text`, a whole-row reference that decodes every column.
+
+Removal proof, PG 18 with cassert, both harnesses, the same names red: main's reader (e6bd1775) reddens the five Iceberg arms (the two premises and the Parquet FDW arm stay green) (M1). The Parquet foreign table was consistent on main, so its arms guard the new convention. Mutants, each red by the same names in both harnesses: the Parquet foreign table's mask built by target position (`needTop[t] = true`) reddens the Parquet FDW arm in the Iceberg suite and three of the four page-index arms (M2). The per-row assembly loop reading `needTop[t]` reddens the five Iceberg arms, the added-column premise and the Parquet FDW arm (M3). The leaf-selection loop reading `needTop[t0]` reddens the five Iceberg arms and the Parquet FDW arm (M4). The skipped-row walk of a page selection reading `needTop[t]` reddens the page-index "skips pages" and "reads n and u" arms (M5). The page selection's flat-column test reading `needTop[t]` makes a selection with the list column in the projection, which reddens "no page selection is made" (M6).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_added_column_reads_null` | premise: added column before it : the added column reads null on every row |
+| `test_premise_added_column_select_star` | premise: added column before it : select-star matches iceberg_scan |
+| `test_added_column_one_column` | added column before it : one column matches iceberg_scan |
+| `test_added_column_filter` | added column before it : a filter on the column keeps its rows |
+| `test_added_column_join` | added column before it : a join reads the column |
+| `test_dropped_column_one_column` | dropped column before it : one column matches iceberg_scan |
+| `test_dropped_column_select_star` | dropped column before it : select-star matches iceberg_scan |
+| `test_parquet_fdw_dropped_column_one_column` | parquet FDW, dropped column before it : one column matches iceberg_scan |
+| `test_psi_pages_skipped` (one more parameter) | page index, dropped column before the projection: id BETWEEN 49990 AND 50010 skips pages |
+| `test_psi_dropped_column_rows` | page index, dropped column before the projection: id BETWEEN 49990 AND 50010 reads n and u as the full scan does |
+| `test_psi_dropped_column_list_no_selection` | page index, dropped column before a list column: with the list in the projection, no page selection is made |
+| `test_psi_dropped_column_list_rows` | page index, dropped column before a list column: id IN (5, 6) reads the list as the full scan does |
+
+## 406. test_trigger_buffered_rows.py: a row trigger deletes or updates a row its own statement inserted
+
+The twin of `test/trigger_buffered_rows.sh`, with the same 27 check names, one test per check (#2356). Row triggers fire in ExecutorFinish, and the inserting statement flushes its write buffer in ExecutorEnd, after them. So a trigger's DELETE or UPDATE of NEW runs while NEW is still buffered. An Index Scan fetches the row from the buffer, and the delete then looked for the row group covering it, which a buffered row does not have yet: XX000 "columnar: cannot delete row N: no row group covers it". A seq, bitmap or custom scan flushes the relation's buffer when it begins, so it never hit this. Delete and update now flush first when their target row is still buffered. Each shape runs on a columnar table and on heap, each with a primary key, rows 1000..1100 committed and the same trigger. The comparison covers the statement's outcome, the rows, the sum of ids, the sum of values, and how many inserted rows (id < 1000) an Index Scan still finds. A shape counts only when heap's statement succeeded.
+
+Removal proof, in both harnesses on PG 18 with cassert, with the same names red in both: on main cbd34ea2 with these tests, 14 checks are red, every Index Scan shape, the four EXCEPTION-block shapes and the default plan. The premises, the bitmap, seq and custom scan controls, the writable CTE, the two-statement transaction, the row-group count and the crash count pass. Mutants, on PG 18 with cassert in both harnesses, each red by the same names: the fix reverted reddens the same 14 (M0); no flush in update reddens the 3 update shapes (M1); no flush in delete reddens the 11 delete shapes (M2); a flush before every deleted or updated row, buffered or not, reddens the row-group count, the UPDATE writing a row group per row (M3); `PgColumnarRowIsBuffered` counting only buffers the current subtransaction owns reddens the 4 EXCEPTION-block shapes (M4), as does a flush of only the current subtransaction's buffers in place of the relation's (M5); missing the buffer's first row (`rowNumber > stripeFirstRowNumber`) reddens all 14 (M6).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_index_settings`, `test_premise_bitmap_settings`, `test_premise_seq_settings`, `test_premise_custom_settings` | premise: each scan's settings make the trigger's `DELETE ... WHERE id = 1` plan an Index Scan, a Bitmap Heap Scan, a Seq Scan or the custom scan |
+| `test_premise_heap_deletes_new` | premise: on heap the after-insert trigger deletes the row it fired for: 101 rows, none of them inserted |
+| `test_delete_new_index`, `test_update_new_index` | an after-insert trigger deletes NEW, or updates it, through an Index Scan, after a single-row INSERT, as heap does |
+| `test_delete_new_multi`, `test_update_new_multi` | the same after a three-row VALUES |
+| `test_delete_new_insert_select`, `test_delete_new_copy` | delete NEW after an INSERT ... SELECT of 50 rows and after a COPY of 5 |
+| `test_before_delete_previous` | a before-insert trigger deletes the previous row of the same five-row INSERT, which is still buffered |
+| `test_two_inserts_one_transaction` | delete NEW in each of two INSERTs in one transaction |
+| `test_after_update_updates_new` | an after-update trigger updates NEW once (`pg_trigger_depth() = 1`), the new version still buffered |
+| `test_block_deletes_new` | delete NEW inside a plpgsql EXCEPTION block: the flush goes under the block's subtransaction while the enclosing statement owns the buffer (#1360) |
+| `test_block_raises_keeps_row` | a block that deletes NEW and then raises: the rollback takes the delete mark and the flush's catalog rows, and the row stays, as on heap |
+| `test_before_block_then_more_rows`, `test_before_block_raises_then_more_rows` | a before-insert trigger's block deletes the previous row (and in the second, raises), and the INSERT then appends more rows to the buffer the block flushed |
+| `test_bitmap_scan`, `test_seq_scan`, `test_custom_scan` | control: through a Bitmap Heap Scan, a Seq Scan or the custom scan, which flush when they begin, delete or update NEW as heap does |
+| `test_writable_cte` | `WITH i AS (INSERT ... RETURNING id) DELETE ... USING i` deletes nothing, as on heap: the DELETE does not see the CTE's rows |
+| `test_insert_then_delete_one_transaction` | an INSERT then a DELETE as two statements of one transaction |
+| `test_update_adds_one_row_group` | an UPDATE of 2000 rows through an Index Scan adds one row group: the flush is only for a buffered target row, not before each row once new versions are buffered |
+| `test_premise_default_plan` | premise: on 150,000 analyzed rows the trigger's DELETE plans an Index Scan with no setting changed |
+| `test_default_plan_deletes_new` | at that default plan an after-insert trigger deletes NEW: the issue's reproduction |
+| `test_no_backend_crashed_over_the_trigger_shapes` | no "terminated by signal" in the server log over the module |
+
+## 407. test_utility_aborted_block.py: COMMIT or ROLLBACK of an aborted transaction block passes through the utility hook
+
+The twin of `test/utility_aborted_block.sh`, with the same 34 check names, one test per check (#2358). In an aborted transaction block PostgreSQL still runs the statements that end it -- `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `PREPARE TRANSACTION` and `ROLLBACK TO SAVEPOINT` -- through ProcessUtility, with `IsTransactionState()` false. Since #2115 the utility hook looked the access method up first (`PgColumnarOptionsBefore` -> `PgColumnarAmOid`), and whenever the cached oid was empty -- in a database without the extension, after a `DROP EXTENSION` earlier in the block, or after another session changed `pg_am` while the block was open -- that catalog lookup failed relcache's `Assert(IsTransactionState())` on an assert-enabled server, and the postmaster restarted every backend. The hook now passes a statement run outside a live transaction straight through. Three private databases: `uab_noext` (library preloaded, no extension), `uab_ext` (extension created; each scenario a fresh backend, then the same with another session running `CREATE ACCESS METHOD` inside the block) and `uab_drop` (extension dropped inside the block). Controls show a pgcolumnar option in `CREATE TABLE ... WITH` and `ALTER TABLE ... SET` is still stored inside a block, after an aborted block, and after `ROLLBACK TO SAVEPOINT`.
+
+Removal proof on PG 18 with assertions, the same names red in both harnesses: the guard removed, which is main's hook, 20 (every `uab_noext`, `uab_drop` and other-session arm, the crash count and the assertion count); on main 0bf0fc13 the first 27 checks gave 14. Mutants, each red in both harnesses with the same names: the guard narrowed to `COMMIT` and `END` (14), the guard widened to every statement inside a transaction block (2: the in-block controls), the guard placed after `PgColumnarOptionsBefore` (20), and the guard returning without running the statement (26). A release build survives the defect, reading `pg_am` in the aborted transaction, so the arms are red only with assertions; green on PG 15, 16, 17, 18, 18 with assertions and 19.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_aborted_block_reader_reports_a_clean_step`, `test_the_aborted_block_reader_reports_a_failed_steps_sqlstate` | premises: the scenario reader prints a clean step's value, and a failed step's SQLSTATE before running the next |
+| `test_the_library_is_preloaded` | premise: `pgcolumnar` is in `shared_preload_libraries` |
+| `test_max_prepared_transactions_is_above_zero` | premise: `max_prepared_transactions` is above zero, so `PREPARE TRANSACTION` is not refused for want of slots |
+| `test_only_the_extension_databases_have_the_access_method` | premise: `uab_noext` has no pgcolumnar access method, `uab_ext` and `uab_drop` have one |
+| `test_the_statement_ends_an_aborted_block_and_the_session_goes_on` | in `uab_noext` and `uab_ext`, each of `COMMIT`, `END`, `ROLLBACK`, `ABORT` and `PREPARE TRANSACTION` ends a block aborted by 42P01, and the session answers the next query |
+| `test_rollback_to_savepoint_ends_an_aborted_subtransaction` | in `uab_noext` and `uab_ext`, `ROLLBACK TO SAVEPOINT` ends an aborted subtransaction and the block answers the next query |
+| `test_the_statement_ends_a_block_aborted_after_another_session_changed_pg_am` | in `uab_ext`, each of the five ends a block aborted by 42P01 after another session's `CREATE ACCESS METHOD`, whose invalidation empties the cached oid, and the session answers the next query |
+| `test_rollback_to_savepoint_ends_a_subtransaction_aborted_after_another_session_changed_pg_am` | the same for `ROLLBACK TO SAVEPOINT` |
+| `test_the_statement_ends_a_block_aborted_after_drop_extension` | in `uab_drop`, each of the five ends a block aborted by 22012 after a `DROP EXTENSION` that succeeded, and the access method is still there afterwards |
+| `test_rollback_to_savepoint_ends_a_subtransaction_aborted_after_drop_extension` | the same for `ROLLBACK TO SAVEPOINT` over a savepoint holding the `DROP EXTENSION` |
+| `test_create_with_options_inside_a_transaction_block` | inside a transaction block, `CREATE TABLE ... WITH (stripe_row_limit = 1000)` stores the option |
+| `test_create_with_options_after_an_aborted_block` | after an aborted block ends, `CREATE TABLE ... WITH (stripe_row_limit = 2000)` in the same session stores the option |
+| `test_alter_set_after_rollback_to_savepoint` | after `ROLLBACK TO SAVEPOINT`, `ALTER TABLE ... SET (stripe_row_limit = 3000)` in the same block stores the option |
+| `test_no_backend_crashed_ending_aborted_blocks` | no "terminated by signal" in the server log over the scenarios |
+| `test_no_failed_assertion_ending_aborted_blocks` | no "TRAP: failed Assert" in the server log over the scenarios |
+
+## 408. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table
+
+The twin of `test/system_columns.sh`, with the same 105 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. `INSERT` and `UPDATE ... RETURNING xmin` give the writer's id, at the top and in a savepoint, as an ORM's concurrency token needs. An AFTER ROW trigger's first read finds the row its own statement wrote. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
+
+Removal proof, measured on PG 18 in both harnesses with the same red sets. Each mutant was a clean build:
+
+- Main's source (M0): 49 red. No premise is among them.
+- Group xmins read under the catalog snapshot, not the scan's: 3 red. They are the REPEATABLE READ arm and the two trigger arms, whose fallback then loses `SnapshotSelf`.
+- `HeapTupleHeaderGetXmin` instead of the raw xmin: 1 red, the frozen row group.
+- `source_xmin` ignored: 5 red, the three merging verbs, `compact_rewrite` and the recluster arm.
+- The custom scan's slot left virtual on PG 16+: 32 red.
+- The same on PG 15, measured on PG 15: 36 red.
+- `xmax`, `cmin` and `cmax` left to the virtual slot: 8 red.
+- No writer's id on the slot after `tuple_insert`, or after `tuple_update`: 1 red each, the RETURNING arm.
+- No fallback to this transaction's own groups: 2 red, the trigger arms.
+- No scan recorded on the slot in a parallel seq scan, a sample scan or `fetch_row_version`: 1 red each. The arms are Parallel Seq Scan, TABLESAMPLE and DELETE ... RETURNING.
+- An index fetch of a still-buffered row that does not set the buffer owner's id on the slot: 5 red, the Index Scan trigger arms and the UPDATE arm, which reads through an index fetch too. The owner's id not recorded at append: 7 red, those and the two kept-flush arms.
+- The reader's id, or the top transaction's, in place of the owner's: 1 red each, the EXCEPTION-block arm and the savepoint arm.
+- No id assigned before the append in `tuple_insert`, `multi_insert` or `tuple_update`: 1 red each, the savepoint, COPY and UPDATE arms. In `tuple_insert` the two kept-flush arms redden too, 3 red.
+- A kept flush (#1360) whose row group does not record the writer's id: 4 red, the kept-flush arms. Recording the top transaction's id instead: 2 red, the two whose writer is a savepoint. A trigger's EXCEPTION block that counts the table flushes the writer's buffer under the block, so the group's own xmin is the block's.
+- A writer in savepoint b inside savepoint a (#2362, OffgridwithJD's S9 on #2354): recording the outermost savepoint below the top transaction in place of the writer reads a's id, 1 red, the nested arm. Recording the top transaction's id, or the block's, or no writer id: it reddens too. Each savepoint writes a heap marker row, and the arm requires b, a and the top transaction to differ, so it is red if b writes no marker or a's marker is written at the top.
+
+The heap controls, the two tripwires and the crash count are never red, because no change to columnar can redden them.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_heap_has_three_xmins` | premise: heap's rows carry three xmins, one for each writing transaction |
+| `test_heap_statements_of_one_transaction_share_an_xmin` | premise: heap's three single-row statements of one transaction share one xmin |
+| `test_plan_of_the_read` | premise: the {shape} read of c is: {NODE[shape]} |
+| `test_xmin_is_heaps` | on columnar, {shape}, every row's xmin is the xmin heap gives the same id |
+| `test_xmax_cmin_cmax_are_0` | on columnar, {shape}, xmax, cmin and cmax are 0 on every row |
+| `test_filter_on_xmin` | on columnar, {shape}, a filter on xmin finds exactly the 1000 rows of the second transaction |
+| `test_heap_filter_on_xmin` | premise: on heap, a filter on xmin finds exactly the 1000 rows of the second transaction |
+| `test_aggregate_over_xmin` | on columnar, an aggregate over xmin through the default plan counts the three transactions |
+| `test_heap_noop_update_gives_a_new_xmin` | premise: on heap, an UPDATE that changes no value still gives the row a new xmin |
+| `test_columnar_noop_update_gives_the_updaters_xmin` | on columnar, an UPDATE that changes no value gives the row the updater's xmin, as heap does |
+| `test_own_uncommitted_row` | on columnar, a row read in the transaction that wrote it carries that transaction's xmin |
+| `test_guard_after_another_update` | on {t}, an UPDATE guarded by the xmin read before another transaction updated the row changes nothing |
+| `test_guard_on_an_unchanged_row` | on {t}, an UPDATE guarded by the xmin of a row nobody changed since changes it |
+| `test_heap_savepoints_carry_four_xmins` | premise: on heap, the four rows written at the top, in s, in t after ROLLBACK TO, and in u carry four xmins |
+| `test_rolled_back_savepoint_row_is_gone` | premise: on heap and on columnar, the row of a rolled-back savepoint is gone |
+| `test_savepoint_rows_carry_the_subtransactions_xmin` | on columnar, rows written in released savepoints carry each subtransaction's xmin, as heap's do |
+| `test_parallel_copy_premise` | premise: parallel_copy's 2000 rows outlive the caller's ROLLBACK, loaded through more than one worker transaction |
+| `test_parallel_copy_rows_carry_the_workers_xmins` | on columnar, rows loaded by parallel_copy carry the xmins of the worker transactions that committed them, never the aborted caller's |
+| `test_import_parquet_premise` | premise: import_parquet loaded 100 rows into columnar |
+| `test_import_parquet_rows_carry_the_callers_xmin` | on columnar, rows loaded by import_parquet carry the xmin of the transaction that called it, as heap's INSERT rows do |
+| `test_import_arrow_premise` | premise: import_arrow loaded 100 rows into columnar |
+| `test_import_arrow_rows_carry_the_callers_xmin` | on columnar, rows loaded by import_arrow carry the xmin of the transaction that called it, as heap's INSERT rows do |
+| `test_parallel_copy_dedup_premise` | premise: parallel_copy with dedup loaded 2000 rows through more than one worker transaction, and the caller aborted |
+| `test_parallel_copy_dedup_rows_carry_the_workers_xmins` | on columnar, rows loaded by parallel_copy with dedup carry the xmins of committed worker transactions, never the aborted caller's |
+| `test_parallel_copy_dedup_repeat_changes_no_xmin` | on columnar, a repeat parallel_copy with dedup of the same file changes no row's xmin |
+| `test_set_options_and_rename_keep_xmin` | on columnar, set_options, RENAME COLUMN and a VACUUM FULL of pgcolumnar.row_group leave every row's xmin as it was |
+| `test_repeatable_read_premise` | premise: another session's compact_rewrite rewrote groups of c while the reader's transaction was open |
+| `test_repeatable_read_keeps_its_xmin` | on columnar, a REPEATABLE READ reader reads the same xmin before and after another session's compact_rewrite commits |
+| `test_cursor_open_refuses_the_rewrite_and_keeps_xmin` | on columnar, with a cursor open in the transaction, compact_rewrite is refused (55006) and the row's xmin read again is unchanged |
+| `test_recluster_merges_three_groups` | premise: recluster merges mc's three groups, each from its own transaction, into one |
+| `test_merged_group_reports_the_newest_xmin` | on columnar, after recluster merged three transactions' groups, every row reports the newest of their xmins |
+| `test_tripwire_on_conflict_do_update` | tripwire (#2094): INSERT ... ON CONFLICT DO UPDATE on an existing key is refused (0A000); when it is not, xmax must stop being 0 for the updated row, see RETURNING (xmax = 0) AS inserted |
+| `test_tripwire_for_update` | tripwire (#2095): SELECT ... FOR UPDATE is refused (0A000); when it is not, a locked row's xmax must be the locker's xid |
+| `test_heap_vacuum_full_keeps_xmin` | premise: on heap, VACUUM FULL keeps a row's xmin |
+| `test_columnar_vacuum_gives_the_rewriters_xmin` | on columnar, after pgcolumnar.vacuum, every row's xmin is the rewriting transaction's |
+| `test_columnar_vacuum_guard_changes_nothing` | on columnar, after pgcolumnar.vacuum, an UPDATE guarded by the xmin read before it changes nothing |
+| `test_rewrite_verb_rewrote` | premise: {vname} rewrote the row groups of its table |
+| `test_rewrite_verb_xmin` | on columnar, after {vname}, every row reports {what} |
+| `test_returning_xmin_on_heap_premise` | premise: on heap, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards |
+| `test_returning_xmin_on_columnar` | on columnar, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards, as on heap |
+| `test_trigger_scan_plans_premise` | premise: the trigger's read of tg_c is a Custom Scan by default and a Seq Scan with the custom scan off |
+| `test_trigger_first_read_on_heap_premise` | premise: on heap, an AFTER ROW trigger's first read of xmin gives the inserting transaction's id, the row's xmin afterwards |
+| `test_trigger_first_read_on_columnar_custom_scan` | on columnar, through the custom scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap |
+| `test_trigger_first_read_on_columnar_seq_scan` | on columnar, through a Seq Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap |
+| `test_trigger_index_scan_plan_premise` | premise: with the other scans off, as the trigger sets them, its read of ix_c is an Index Scan on the primary key |
+| `test_trigger_index_scan_on_heap_premise` | premise: on heap, an AFTER ROW trigger's first read of xmin through an Index Scan gives the inserting transaction's id, inside an EXCEPTION block too |
+| `test_trigger_index_scan_on_columnar` | on columnar, through an Index Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap |
+| `test_trigger_index_scan_in_exception_block_on_columnar` | on columnar, through an Index Scan inside an EXCEPTION block, that read gives the inserting transaction's id, not the block's own, as on heap |
+| `test_trigger_index_scan_first_rows_on_heap_premise` | premise: on heap, the trigger's Index Scan read of the first row of a savepoint gives the savepoint's id, and of a COPY row and an UPDATE's new version the transaction's, each the row's later xmin |
+| `test_trigger_index_scan_first_row_of_savepoint_on_columnar` | on columnar, the trigger's Index Scan read of the first row a savepoint wrote, before it had an id, gives the savepoint's id, the row's later xmin, as on heap |
+| `test_trigger_index_scan_copy_row_on_columnar` | on columnar, the trigger's Index Scan read of a row COPY wrote, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap |
+| `test_trigger_index_scan_update_new_version_on_columnar` | on columnar, an AFTER UPDATE trigger's Index Scan read of the new version, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap |
+| `test_trigger_kept_flush_on_heap_premise` | premise: on heap, a trigger's EXCEPTION block that counts the table and then reads the row's xmin gives the inserting transaction's id, in a block that commits and in one that rolls back, each the row's later xmin |
+| `test_trigger_kept_flush_block_commits_on_columnar` | on columnar, a trigger's EXCEPTION block that counts the table, flushing the writer's buffer under the block, and its read of the row's xmin gives the inserting transaction's id, not the block's, and so does the row's later xmin |
+| `test_trigger_kept_flush_block_rolls_back_on_columnar` | on columnar, the same read in an EXCEPTION block that then rolls back gives the inserting transaction's id, not the aborted block's, and so does the row's later xmin |
+| `test_trigger_kept_flush_savepoint_writer_on_heap_premise` | premise: on heap, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table gives the savepoint's id, not the top transaction's, in a block that commits and in one that rolls back, each the row's later xmin |
+| `test_trigger_kept_flush_savepoint_writer_block_commits_on_columnar` | on columnar, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table, flushing the buffer under the block, gives the savepoint's id, not the top transaction's or the block's, and so does the row's later xmin |
+| `test_trigger_kept_flush_savepoint_writer_block_rolls_back_on_columnar` | on columnar, the same savepoint writer's row read in an EXCEPTION block that then rolls back gives the savepoint's id, not the top transaction's or the aborted block's, and so does the row's later xmin |
+| `test_trigger_kept_flush_nested_savepoint_writer_on_heap_premise` | premise: on heap, the row of a writer in savepoint b inside savepoint a, read in a trigger's EXCEPTION block that counts the table, gives b's id, not a's or the top transaction's, and so does the row's later xmin |
+| `test_trigger_kept_flush_nested_savepoint_writer_block_commits_on_columnar` | on columnar, the row of a writer in savepoint b inside savepoint a, read in a trigger's EXCEPTION block that counts the table, flushing the buffer under the block, gives b's id, not a's, the top transaction's or the block's, and so does the row's later xmin |
+| `test_parallel_seq_scan_premise` | premise: the parallel read of pp_c is a Parallel Seq Scan |
+| `test_parallel_seq_scan_digest` | on columnar, a Parallel Seq Scan gives heap's id:xmin digest |
+| `test_tablesample_premise` | premise: TABLESAMPLE SYSTEM (100) on pp_c is a Sample Scan |
+| `test_tablesample_digest` | on columnar, TABLESAMPLE SYSTEM (100) gives heap's id:xmin digest |
+| `test_delete_returning_on_heap_premise` | premise: on heap, DELETE ... RETURNING xmax gives the deleting transaction's id |
+| `test_delete_returning_on_columnar` | on columnar, DELETE ... RETURNING xmin gives heap's value, and xmax 0 where heap gives the deleter's id |
+| `test_no_backend_crashed_reading_system_columns` | no backend was terminated by a signal while reading system columns |
+
+## 409. test_partitioned_entry_points.py: read_projection, reconstruct_via_projection and import_arrow refuse a partitioned table with a hint
+
+Fourteen tests added to `test_partitioned_entry_points.py`, two parameters each of the four `test_verb_*` tests and six new tests, the twins of the checks the same change adds to `test/partitioned_entry_points.sh`, by the same names (#2352). The suite now holds 98 checks. `read_projection` and `reconstruct_via_projection` answered a partitioned table with 42809 "is not a columnar table" and no hint, and checked the relation's type before SELECT. They now check SELECT, then refuse a partitioned table with the helper the verbs of #2348 use: 42809, "is a partitioned table", the DETAIL and the `pg_partition_tree` hint. Their EXECUTE is revoked from PUBLIC, so the peon role is granted it, and its refusal is the SELECT check. `import_arrow` answered "is not a columnar table" too. It now refuses a partitioned table as `import_parquet` does, 42809 "cannot import into relation" with the DETAIL "It has no storage of its own.", and a hint that says to import into each partition, names `pg_partition_tree` over the schema-qualified table, and names the `INSERT` from `pgcolumnar.read_arrow` that routes each row to its partition. Its privilege arm uses a role that holds `pg_read_server_files` and may not insert into the table, which reaches its INSERT check. A plain heap table keeps the old refusals with no partition hint. The checks on a parent `USING pgcolumnar` run from 17.
+
+Removal proof, in both harnesses on PG 18 with assertions, with the same names red in each. Main's source reddens the 6 refusal arms and the 2 projection privilege arms. Each projection reader without its refusal reddens its 2 refusal arms, and its refusal moved ahead of its SELECT check reddens its privilege arm. `import_arrow` without its refusal, with the refusal's hint dropped, or with the refusal testing for a partitioned index, reddens its 2 refusal arms. Its refusal moved ahead of its INSERT check reddens its privilege arm. A refusal that refuses every non-columnar relation reddens `import_arrow`'s plain-heap arm, and the shared helper doing the same reddens the 2 projection readers' plain-heap arms.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_verb_refuses_a_partitioned_table[verb]` (two more parameters: read_projection, reconstruct_via_projection) | VERB on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition |
+| `test_verb_privilege_comes_first[verb]` (two more parameters: read_projection, reconstruct_via_projection) | a role that may not use the partitioned table gets 42501 from VERB, not the partition hint |
+| `test_verb_keeps_its_refusal_of_a_plain_heap_table[verb]` (two more parameters: read_projection, reconstruct_via_projection) | VERB on a plain heap table keeps its 42809 refusal, with no partition hint |
+| `test_verb_refuses_a_parent_using_pgcolumnar[verb]` (two more parameters: read_projection, reconstruct_via_projection) | VERB on a parent USING pgcolumnar is refused the same way |
+| `test_import_arrow_reads_the_partition_file` | premise: the Arrow file of the partition q1 imports its 1000 rows into a columnar table |
+| `test_import_arrow_refuses_a_partitioned_table` | import_arrow on a partitioned table is refused as import_parquet refuses it, 42809 with no storage of its own, with a hint at its partitions and read_arrow |
+| `test_import_arrow_privilege_comes_first` | a role that may read server files but not insert into the partitioned table gets 42501 from import_arrow, not the partition hint |
+| `test_import_arrow_keeps_its_refusal_of_a_plain_heap_table` | import_arrow on a plain heap table keeps its 42809 refusal as not a columnar table, with no partition hint |
+| `test_read_arrow_routes_the_rows` | premise: read_arrow routes the file's rows to the partition of q, as the hint says |
+| `test_import_arrow_refuses_a_parent_using_pgcolumnar` | import_arrow on a parent USING pgcolumnar is refused the same way |
+
+## 410. test_import_constraints.py: import_arrow and import_parquet apply NOT NULL, CHECK and the partition constraint
+
+The twin of `test/import_constraints.sh`, by the same names (#2364). Both importers wrote each row with `table_tuple_insert` and nothing before it, so a row an ordinary `INSERT` refuses with 23502 or 23514 was stored: a NULL in a `NOT NULL` column, a value outside a `CHECK`, a row outside the bound of the partition it was imported into, which queries through the parent then prune. A stored generated column kept the file's value. Each row now goes through `ExecComputeStoredGenerated`, `ExecConstraints` and `ExecPartitionCheck` on a `ResultRelInfo` of the target, on the conditions `CopyFrom` uses, before it is written.
+
+The bad file's first row satisfies every constraint and its second breaks each one, so a check of the first row only passes it, and a refused import that kept the first row shows it. For each kind the oracle is an ordinary `INSERT` of the second row into the same table, compared as SQLSTATE, message, DETAIL and the table's row count after: `NOT NULL`, a column `CHECK`, a two-column `CHECK`, a `CHECK` added `NOT VALID`, a `NO INHERIT` `CHECK`, a partition, a partition whose own bound admits the row and whose parent's does not, and (`import_parquet` only) a heap table. A role that may insert into the table and not read it gets the same DETAIL. A domain-typed column is refused by both importers before a row is read. On PostgreSQL 18 a `NOT ENFORCED` `CHECK` is not applied and a `NOT NULL ... NOT VALID` is; those six checks decline on 15 to 17. The good file then imports into every table, and its rows in the two partitions are visible through their parents.
+
+Removal proof, PG 18, both harnesses, the same names red: main's importers (d7956d1a) redden 23 checks (21 on PG 15). Mutants of `PgColumnarImportCheckRow`, each red by the same names in both harnesses: `ExecPartitionCheck` dropped reddens the four partition refusals and the two parent-visibility arms. `ExecConstraints` replaced by a NOT NULL-only loop reddens the 13 `CHECK` and `NOT VALID` refusals and the two DETAIL arms. The checks applied to the first row of each call only reddens all 23. Every `CHECK` evaluated, `NOT ENFORCED` ones too, reddens the two `ne` arms. `ExecComputeStoredGenerated` dropped reddens the two generated-column arms. The inserted columns not set in the range table reddens the two DETAIL arms. The partition check inverted reddens the four partition refusals, the two good-file arms and the two parent-visibility arms.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_bad_file_rows` | premise: the bad file's first row satisfies every constraint and its second breaks them |
+| `test_nv_holds_a_row_its_constraint_does_not` | premise: nv holds a row its NOT VALID constraint does not hold for, and the constraint is not validated |
+| `test_ni_is_no_inherit` | premise: ni's constraint is NO INHERIT |
+| `test_an_insert_of_the_bad_row_is_refused[t]` | premise: an ordinary INSERT of the bad row into T is refused (nn, ck, mc, nv, ni, b1, s11, hp) |
+| `test_s11_is_refused_by_its_parents_bound` | premise: an ordinary INSERT into s11 is refused by the bound of its parent s1, not its own |
+| `test_import_refuses_the_bad_row_as_insert_does[t-imp]` | import_IMP into T refuses the bad row as an INSERT does, and stores nothing |
+| `test_import_parquet_into_a_heap_table_refuses_the_bad_row` | import_parquet into a heap table refuses the bad row as an INSERT does, and stores nothing |
+| `test_an_insert_by_an_insert_only_role_shows_the_row` | premise: an INSERT by a role that may insert into nn and not read it shows the failing row |
+| `test_import_by_an_insert_only_role_shows_the_same_detail[imp]` | import_IMP by that role refuses the bad row with the same DETAIL as its INSERT |
+| `test_a_domain_typed_column_is_refused[imp]` | import_IMP refuses a domain-typed column before reading a row |
+| `test_an_insert_into_a_not_enforced_check_succeeds` | premise: an ordinary INSERT of the bad row into ne, whose CHECK is NOT ENFORCED, succeeds |
+| `test_an_insert_into_a_not_valid_not_null_is_refused` | premise: an ordinary INSERT of the bad row into nnv, whose NOT NULL is NOT VALID, is refused |
+| `test_import_into_a_not_enforced_check_stores_both_rows[imp]` | import_IMP into ne stores both rows, as its CHECK is NOT ENFORCED |
+| `test_import_into_a_not_valid_not_null_refuses_the_bad_row[imp]` | import_IMP into nnv refuses the bad row as an INSERT does, and stores nothing |
+| `test_an_insert_computes_the_generated_column` | premise: an ordinary INSERT of the bad file's rows into gh computes w as 50 and -99 |
+| `test_import_computes_the_generated_column[imp]` | import_IMP into g computes the stored generated column, as INSERT does |
+| `test_the_good_file_imports_into_every_table[imp]` | import_IMP of the good file stores both rows in every constrained table |
+| `test_the_partition_rows_are_visible_through_the_parents[imp]` | the rows import_IMP stored in b1 and s11 are visible through their parents b and s |
+| `test_the_good_file_imports_into_a_heap_table` | import_parquet of the good file into a heap table with a CHECK stores both rows |
+
+## 411. test_import_triggers.py: import_arrow and import_parquet fire the triggers and check the foreign keys COPY FROM does
+
+The twin of `test/import_triggers.sh`, by the same names (#2367). The importers called `ExecARInsertTriggers` only from their index maintenance, so with no index on the target no foreign key was checked and no `AFTER` row trigger fired, and a row an `INSERT` refuses with 23503 was stored. Nothing called `ExecBRInsertTriggers`, `ExecBSInsertTriggers` or `ExecASInsertTriggers`. With an index and a row trigger the transaction ended with `WARNING: resource was not closed: TupleDesc`. Each row now goes through what `CopyFrom` does with it, in its order: the `BEFORE` row triggers, the stored generated columns, the constraints, the write, the index entries and `ExecARInsertTriggers`, between the statement triggers and inside an after-trigger query level of the import's own.
+
+The file holds four rows. The `BEFORE` row trigger skips id 2 and multiplies v by 100 for id 3, so a correct load stores 1=10, 3=3000 and 4=40 and returns 3. The oracle for each behaviour is `COPY FROM` of the same rows into a heap table of the same shape with the same triggers, compared as the count, the trigger events in order and the rows stored, and each oracle is asserted as a premise. The arms cover every trigger kind (statement, `BEFORE` and `AFTER` row, a transition table) on a target with no index and on one with an index, an empty file, a directory of two Parquet files as one statement, an immediate foreign key with and without an index, a deferred one checked at commit, a `BEFORE` trigger that breaks a `CHECK` and one that skips the row a `CHECK` refuses, a generated column computed from the trigger's row, a text column the trigger rewrote, a partition named directly, a partition whose own `BEFORE` trigger moves a row outside its bound, `WHEN`, `DISABLE TRIGGER`, `ENABLE ALWAYS` and `ENABLE REPLICA` with and without `session_replication_role = replica`, and the absence of any WARNING to the client or in the server log. A refusal is compared with an ordinary `INSERT` of the refused row into the same table, as SQLSTATE, message, DETAIL and the row count after.
+
+Removal proof, PG 18 with cassert, both harnesses, the same names red: #2365's head (`c9cfc853`) reddens 31 of the 54 checks. Mutants, each red by the same names in both harnesses: `ExecARInsertTriggers` called only when the target has an index (the shape before #2367) reddens 15. `ExecBRInsertTriggers` not called reddens 15. `ExecARInsertTriggers` called twice with an index reddens the two `ati` arms. A row the trigger skipped still written reddens 10. The constraints applied before the `BEFORE` triggers reddens the six `ckb`, `cks` and `gb` arms. The statement triggers not called reddens 9. No transition capture reddens 5. `ExecResetTupleTable` dropped reddens the two WARNING arms. The skipped row counted reddens 9. No state for a target that has only triggers reddens 15. The partition constraint checked before the `BEFORE` triggers reddens the two `pm1` arms. The per-tuple memory reset after the `BEFORE` triggers, before the row is written, reddens the two `tb` arms on an assert build, which stored empty strings.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_copy_into_a_heap_table_fires_every_trigger` | premise: COPY FROM into a heap table fires the statement, row and transition-table triggers, skipping row 2 and storing row 3 as the trigger changed it |
+| `test_import_without_an_index_fires_every_trigger[i]` | import_IMP into at, with no index, fires every trigger as COPY FROM does and returns the rows it stored |
+| `test_import_with_an_index_fires_every_trigger_once[i]` | import_IMP into ati, with an index, fires every trigger as COPY FROM does, each AFTER ROW trigger once |
+| `test_copy_of_an_empty_file_fires_the_statement_triggers` | premise: COPY FROM an empty file into a heap table fires each statement trigger once |
+| `test_import_of_an_empty_file_fires_the_statement_triggers[i]` | import_IMP of an empty file fires each statement trigger once, as COPY FROM does |
+| `test_insert_select_fires_each_statement_trigger_once` | premise: an INSERT ... SELECT of two copies of the rows into a heap table fires each statement trigger once and each row trigger per row |
+| `test_import_parquet_of_a_directory_is_one_statement` | import_parquet of a directory of two files fires each statement trigger once, as one INSERT does |
+| `test_copy_into_a_heap_table_checks_the_foreign_key` | premise: COPY FROM into a heap table refuses the row whose key is not in the referenced table |
+| `test_import_checks_the_foreign_key[t-i]` | import_IMP into T refuses the row with no referenced key as an INSERT does, and stores nothing (fk, fki) |
+| `test_import_stores_rows_that_satisfy_the_foreign_key[i]` | import_IMP into fk4, whose foreign key every row satisfies, stores every row |
+| `test_copy_into_a_heap_table_defers_the_foreign_key` | premise: a heap table's deferred foreign key refuses COPY FROM at COMMIT, and not when the key arrives before it |
+| `test_import_defers_the_foreign_key_to_commit[i]` | import_IMP into fkd, whose foreign key is deferred, is refused at COMMIT as an INSERT is |
+| `test_import_commits_when_the_key_arrives_before_commit[i]` | import_IMP into fkd commits when the missing key is inserted before COMMIT |
+| `test_copy_refuses_the_row_the_before_trigger_broke` | premise: COPY FROM into a heap table refuses the row its BEFORE trigger raised past the CHECK |
+| `test_copy_stores_the_file_when_the_before_trigger_skips_the_bad_row` | premise: COPY FROM into a heap table stores the file when its BEFORE trigger skips the one row the CHECK refuses |
+| `test_copy_computes_the_generated_column_after_the_before_trigger` | premise: COPY FROM into a heap table computes the generated column from the row the BEFORE trigger returned |
+| `test_import_refuses_the_row_the_before_trigger_broke[i]` | import_IMP into ckb refuses the row its BEFORE trigger raised past the CHECK, as an INSERT does |
+| `test_import_checks_after_the_before_trigger_skips[i]` | import_IMP into cks stores the file, its BEFORE trigger skipping the one row the CHECK refuses |
+| `test_import_computes_the_generated_column_after_the_before_trigger[i]` | import_IMP into gb computes the generated column from the row the BEFORE trigger returned, as COPY FROM does |
+| `test_copy_stores_the_text_the_before_trigger_rewrote` | premise: COPY FROM into a heap table stores the text its BEFORE trigger rewrote |
+| `test_import_stores_the_text_the_before_trigger_rewrote[i]` | import_IMP into tb stores the text its BEFORE trigger rewrote, as COPY FROM does |
+| `test_copy_into_a_partition_fires_its_triggers` | premise: COPY FROM into a heap partition fires its own statement trigger and the row triggers it inherited, and not its parent's statement trigger |
+| `test_import_into_a_partition_fires_its_triggers[i]` | import_IMP into the partition pp1 fires the triggers COPY FROM into it fires |
+| `test_copy_refuses_the_row_the_before_trigger_moved_out_of_the_partition` | premise: COPY FROM into a heap partition refuses the row its BEFORE trigger moved outside the bound of the partition |
+| `test_import_refuses_the_row_the_before_trigger_moved_out_of_the_partition[i]` | import_IMP into the partition pm1 refuses the row its BEFORE trigger moved outside the bound, as an INSERT does |
+| `test_copy_honours_when` | premise: COPY FROM into a heap table fires a row trigger only for the rows its WHEN condition holds for |
+| `test_copy_skips_disabled_and_replica_triggers` | premise: COPY FROM into a heap table fires neither the disabled trigger nor the REPLICA one |
+| `test_copy_under_replica_fires_always_and_replica_triggers` | premise: COPY FROM into a heap table under session_replication_role replica fires the ALWAYS and REPLICA triggers only |
+| `test_copy_under_replica_skips_the_foreign_key` | premise: COPY FROM into a heap table under session_replication_role replica does not check the foreign key |
+| `test_import_honours_when[i]` | import_IMP into wt fires a row trigger only where its WHEN condition holds, as COPY FROM does |
+| `test_import_skips_disabled_and_replica_triggers[i]` | import_IMP into dt fires neither the disabled trigger nor the REPLICA one, as COPY FROM does |
+| `test_import_under_replica_fires_what_copy_fires[i]` | import_IMP into dt under session_replication_role replica fires the triggers COPY FROM fires |
+| `test_import_under_replica_skips_the_foreign_key[i]` | import_IMP into fk under session_replication_role replica does not check the foreign key, as COPY FROM does not |
+| `test_import_leaves_no_resource_unclosed[i]` | import_IMP into a table with an index and a row trigger raises no WARNING, to the client or in the server log |
+
+## 412. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar
+
+The twin of `test/rollup_partitioned.sh`, with the same 87 check names (#2112). `create_rollup` took only a single columnar table, and failed late on a partitioned one, with 42809 from inside its catalog insert. A recorded row group is now a (storage id, group number) pair with the leaf that held it, since a partitioned source's leaves number their groups alike. Refresh reads new rows one TID range per group from that leaf, with one arm per leaf that has new groups, and holds the partition set with `LOCK TABLE ONLY ... SHARE UPDATE EXCLUSIVE` on the parent. `pgcolumnar.rollup_leaf` records every leaf tracked: a leaf that leaves the tree is retired and its buckets kept as history; a re-attached retired leaf, a rewritten leaf, a heap leaf and a Parquet leaf the rollup never tracked are refused. `pgcolumnar.rollup_source_leaves`, which lists a source's leaves, carries the bar its siblings `rollup_source_groups` and `rollup_source_retired` carry: the calling role must be able to SELECT the source. A private database.
+
+Removal proof, in both harnesses: on main's SQL the phase-1 arms are red (42809, no hint, from the catalog insert) and every partitioned arm cannot run. On PG 16, each mutant a `make clean` build: groups matched by number alone when finding new ones, 5 red; changed groups matched by number alone, 1 red (11858 rows recomputed for the leaf's 3456: the colliding leaves' groups are recomputed too); a removed leaf's groups not retired, 3 red; a re-attached retired leaf not refused, 1 red; the Parquet bound match ignored, 2 red; a rewritten leaf not refused, 1 red; no lock on the parent, 1 red (the ATTACH to the source with no default partition does not wait); an arm for every leaf, 1 red (500 leaves read for 2). The lock arms first targeted a source with a default partition, where the ATTACH waits on the default's validation lock with or without the parent lock; the arm moved to a source without one. With `require_caller_select` left out of `rollup_source_leaves` (B1), 1 red in both harnesses: another role lists the leaves. On main's SQL both bar arms raise 42883, since the function is new.
+
+Review round (B2, B3 and the privilege point on #2339): 18 checks more. On `03b39c9b`'s SQL, 11 of them are red in both harnesses, the same names. `make clean` mutants on PG 17, each red in both harnesses under the same names: the refresh locks only the root (6 red), rebase_rollup takes no tree lock (1), rebase forgets retired leaves (1), create_rollup tries no lock (3), one locking pass without relisting (1). The sub-level DETACH CONCURRENTLY arm is green on `03b39c9b` too: DETACH CONCURRENTLY already waits for the AccessShare that listing the tree takes, so it guards against a regression and does not show B2.
+
+Review round B4 on #2339: 5 checks more. The refresh locks its tree with `LOCK TABLE ONLY`, so a `VACUUM` of a leaf during a paused refresh runs at once under a 300 ms `lock_timeout`; with `ONLY` removed (N1), it and the check that the paused refresh holds no leaf go red. A session holds `m`, the refresh waits for `m`, then the session asks for `m_d5` and gets it, with `deadlock_timeout` at 200 ms on both sides; with the children locked before the parents (N2), that arm goes red with 40P01. Both mutants are `make clean` builds on PG 18, each red in sh and py under the same names.
+
+Review rounds B5 to B7 on #2339: 8 checks more. The partitioned member `n_old` is created before `o` and attached to it, so it has the lower OID, and its name sorts before `o`'s; a premise holds both. The same handshake then runs against `refresh_rollup`, `rebase_rollup` and `create_rollup` of a second rollup over `o`, each with its own "saw it waiting" premise, since each function has its own copy of the lock loop. `make clean` mutants on PG 18, each red in sh and py under the same names: the lock ordered by relid alone, its level dropped, in `refresh_rollup` only (1 red), in `create_rollup` only (1), in `rebase_rollup` only (1); all three ordered by the member's name, `relid::text` (3). Each RELID mutant reddens only its own function's arm.
+
+Review rounds B8 and B9 on #2339: 5 checks more. `rebase_rollup` lists the tree again while an ATTACH under `m_d5` holds it, as the refresh does. It waits, and then holds `m`, `m_d5` and `m_d5x`. With its loop taking one pass, the last check goes red. `create_rollup` now also requires `SELECT` on each partition, because a refresh reads each partition's row groups, which takes `SELECT` on the table. A role with `SELECT` and `UPDATE` on `lp` and nothing on `lp_1` is refused up front (42501, with a hint), and refreshes once granted `SELECT` on `lp_1`. A role with `SELECT` on only `lp_1`'s `ts` column is refused too. Mutants on PG 18, red in both harnesses under the same names: no partition check, or a check on the parent only, turn 2 red each. A column-level or any-column check turns 1 red each, the column-only role.
+
+Review round B10 on #2339: 4 checks more. `lp` has one partition, so a check of only the first partition, or of only those directly under the source, passed every arm. `lq` has two, the second a partitioned table holding `lq_2a`, and a premise holds that shape. A role with every grant but SELECT on `lq_2a` is refused up front, and the message names `lq_2a`; once granted, it creates and refreshes. The source's owner is refused too once `lq_2a` belongs to another role that grants it nothing. On PG 18, `make clean` each, in both harnesses under the same names: only the first partition (MFIRST) and only level 1 (MLEVEL1) each turn 2 red, skipping the check for the source owner's role (MOWNERSKIP) 1, and UPDATE in place of SELECT (MUPD) 4. MUPD reddened what was a premise, "a role that may only SELECT a columnar table creates and refreshes a rollup over it": a plain table's own leaf is checked too, so it reads the code under test and is now a check.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_heap_leaf_source_has_two_leaves_holding_rows` | premise: the heap-leaf source has a columnar leaf and a heap leaf, each holding rows |
+| `test_a_heap_source_is_refused_up_front` | a heap source is refused up front: 0A000, a hint, and not from the catalog insert |
+| `test_a_partitioned_source_with_a_heap_leaf_is_refused_up_front` | a partitioned source with a heap leaf is refused up front: 0A000, a hint, and not from the catalog insert |
+| `test_the_refusal_names_the_heap_leaf` | and the refusal names the heap leaf |
+| `test_a_refused_source_leaves_no_rollup_behind` | a refused source leaves no rollup behind: no catalog row, no view, no partials table |
+| `test_every_leaf_holds_more_than_one_row_group` | premise: every leaf holds rows in more than one row group |
+| `test_the_leaves_row_group_numbers_collide` | premise: the leaves' row group numbers collide |
+| `test_create_rollup_accepts_a_partitioned_table` | create_rollup accepts a partitioned table whose partitions are columnar |
+| `test_the_first_refresh_folds_every_row_of_every_leaf` | the first refresh of the partitioned rollup folds every row of every leaf |
+| `test_the_partitioned_rollup_equals_a_recompute` | and the partitioned rollup equals a full recompute over the parent |
+| `test_a_second_refresh_folds_nothing` | a second refresh with nothing new folds nothing |
+| `test_a_refresh_after_appends_folds_the_appended_rows` | a refresh after appends to the old leaves folds exactly the appended rows |
+| `test_after_appends_the_rollup_equals_a_recompute` | and the partitioned rollup still equals a full recompute |
+| `test_the_new_partition_holds_its_rows` | premise: the partition created after the rollup holds the 721 new rows |
+| `test_a_refresh_folds_a_new_partition` | a refresh folds the rows of a partition created after the rollup |
+| `test_with_the_new_partition_the_rollup_equals_a_recompute` | and the rollup with the new partition equals a full recompute |
+| `test_deletes_in_one_leaf_recompute_only_that_leaf` | after deletes in one leaf, a refresh recomputes that leaf's rows and no other leaf's |
+| `test_after_deletes_the_rollup_equals_a_recompute` | after deletes in one leaf, a refresh brings the rollup back to a full recompute |
+| `test_sub_partitions_and_the_default_hold_rows` | premise: both sub-partitions and the default partition hold rows |
+| `test_a_refresh_folds_sub_partitions_and_the_default` | a refresh folds the rows of a sub-partitioned partition's leaves and of the default partition |
+| `test_with_sub_partitions_the_rollup_equals_a_recompute` | and with sub-partitions and a default partition the rollup equals a full recompute |
+| `test_after_a_detach_a_refresh_recomputes_nothing` | after a partition is detached, a refresh recomputes nothing |
+| `test_the_detached_days_buckets_are_kept` | and the detached day's buckets are kept as history |
+| `test_the_days_still_attached_equal_a_recompute` | and the days still attached equal a recompute |
+| `test_reattaching_a_history_partition_is_refused` | re-attaching a partition whose buckets are history is refused, with the rebase hint |
+| `test_after_a_drop_a_refresh_recomputes_nothing` | after a partition is dropped, a refresh recomputes nothing |
+| `test_the_dropped_days_buckets_are_kept` | and the dropped day's buckets are kept as history |
+| `test_vacuum_full_gives_a_new_storage_id` | premise: VACUUM FULL gives the partition a new storage id |
+| `test_a_refresh_after_a_rewrite_is_refused` | a refresh after a partition was rewritten is refused, naming the partition |
+| `test_after_rebase_a_refresh_folds_nothing` | and after rebase_rollup a refresh folds nothing |
+| `test_after_rebase_a_history_partition_reattached_is_still_refused` | after rebase_rollup, re-attaching a partition whose buckets are history is still refused, naming it |
+| `test_a_refresh_after_a_heap_attach_is_refused` | a refresh after a heap partition is attached is refused, naming it |
+| `test_the_direct_parquet_partition_holds_rows` | premise: the Parquet partition attached directly holds rows |
+| `test_a_refresh_after_an_untracked_parquet_attach_is_refused` | a refresh after a Parquet partition the rollup never tracked is attached is refused, naming it |
+| `test_tier_partition_moves_a_tracked_partition` | premise: tier_partition moves a tracked partition to Parquet |
+| `test_after_tiering_a_refresh_recomputes_nothing` | after a tracked partition is tiered to Parquet, a refresh recomputes nothing |
+| `test_the_tiered_days_buckets_are_kept` | and the tiered day's buckets are kept |
+| `test_a_later_append_still_folds` | and a later append to another partition still folds |
+| `test_a_drop_during_a_paused_refresh_waits` | a DROP of a tracked partition during a paused refresh waits for it, and neither deadlocks |
+| `test_the_next_refresh_keeps_the_dropped_partitions_buckets` | and the next refresh keeps the dropped partition's buckets, recomputing nothing |
+| `test_m_d5_is_a_partitioned_member` | premise: m_d5 is a partitioned member of the source, not a leaf |
+| `test_a_refresh_holds_every_partitioned_member` | a refresh holds every partitioned member of its source until commit, the sub-partitioned one too |
+| `test_rebase_holds_every_partitioned_member` | and so does rebase_rollup |
+| `test_an_attach_into_a_sub_partition_during_a_paused_refresh_waits` | an ATTACH into a sub-partitioned partition during a paused refresh waits for it, and neither deadlocks |
+| `test_the_next_refresh_folds_the_partition_attached_one_level_down` | and the next refresh folds the rows of the partition attached one level down |
+| `test_a_detach_concurrently_out_of_a_sub_partition_during_a_paused_refresh_waits` | a DETACH CONCURRENTLY out of a sub-partitioned partition during a paused refresh waits for it, and neither deadlocks |
+| `test_the_next_refresh_keeps_the_sub_detached_buckets` | and the next refresh keeps its buckets as history, recomputing nothing |
+| `test_a_refresh_waits_for_an_attach_under_m_d5` | a refresh waits for an ATTACH under m_d5 that took m_d5's lock first |
+| `test_a_member_attached_while_the_refresh_waits_is_locked_too` | a partitioned partition attached under a parent while the refresh waits for that parent is locked too |
+| `test_rebase_waits_for_an_attach_under_m_d5` | rebase_rollup waits for an ATTACH under m_d5 that took m_d5's lock first |
+| `test_a_member_attached_while_rebase_waits_is_locked_too` | a partitioned partition attached under a parent while rebase_rollup waits for that parent is locked too |
+| `test_a_second_rollup_over_the_sub_tree_folds` | premise: a second rollup, over the sub-tree m_d5, folds its leaf's rows |
+| `test_overlapping_refreshes_m_first` | a paused refresh over m and a refresh over its sub-tree m_d5 beside it: the second waits, and neither deadlocks |
+| `test_overlapping_refreshes_m5_first` | and the other way round: a paused refresh over m_d5 and a refresh over m beside it |
+| `test_no_backend_crashed_in_the_overlapping_refreshes` | and no backend was terminated by a signal during the overlapping refreshes |
+| `test_m_d2_is_a_leaf` | premise: m_d2 is a leaf of m |
+| `test_the_paused_refresh_holds_the_partitioned_members` | the paused refresh holds the partitioned members of m and no leaf |
+| `test_a_leaf_vacuum_runs_beside_a_paused_refresh` | a VACUUM of a leaf during a paused refresh runs at once (no lock_timeout, 55P03) |
+| `test_the_paused_refresh_beside_the_vacuum_succeeds` | and the paused refresh beside it succeeds |
+| `test_root_first_order_does_not_deadlock` | a session holding m, then asking for m_d5 while a refresh waits for m, gets it, and neither deadlocks (40P01) |
+| `test_the_session_saw_the_refresh_waiting_for_m` | premise: the session holding m saw the refresh waiting for m before it asked for m_d5 |
+| `test_n_old_is_older_than_its_parent_and_sorts_first` | premise: n_old, a partitioned member of o, is older than o (a lower OID) and its name sorts before o's, as a table staged and then attached may |
+| `test_the_session_saw_the_refresh_waiting_for_o` | premise: the session holding o saw the refresh waiting for o before it asked for n_old |
+| `test_root_first_order_holds_for_a_member_older_than_its_parent` | a session holding o, then asking for n_old, a member older than o whose name sorts first, while a refresh waits for o, gets it, and neither deadlocks (40P01) |
+| `test_the_session_saw_rebase_rollup_waiting_for_o` | premise: the session holding o saw rebase_rollup waiting for o before it asked for n_old |
+| `test_root_first_order_holds_for_rebase_rollup` | a session holding o, then asking for n_old while rebase_rollup waits for o, gets it, and neither deadlocks (40P01) |
+| `test_the_session_saw_create_rollup_waiting_for_o` | premise: the session holding o saw create_rollup waiting for o before it asked for n_old |
+| `test_root_first_order_holds_for_create_rollup` | a session holding o, then asking for n_old while create_rollup of a second rollup over o waits for o, gets it, and neither deadlocks (40P01) |
+| `test_the_big_source_has_500_leaves` | premise: the 500-partition source has 500 columnar leaves |
+| `test_the_first_big_refresh_folds_a_row_from_every_leaf` | the first refresh of the 500-partition rollup folds a row from every leaf |
+| `test_a_refresh_reads_only_the_leaves_with_new_rows` | with new rows in 2 of 500 partitions, a refresh reads 2 leaves, not 500 |
+| `test_the_big_rollup_equals_a_recompute` | and the 500-partition rollup equals a full recompute |
+| `test_an_attach_during_a_paused_refresh_waits` | an ATTACH to a source with no default partition, during a paused refresh, waits for it, and neither deadlocks |
+| `test_the_next_refresh_folds_the_attached_partition` | and the next refresh folds the attached partition's rows |
+| `test_the_owner_can_list_the_leaves` | the source's owner, not a superuser, can list its leaves |
+| `test_another_role_cannot_list_the_leaves` | another role cannot list them through rollup_source_leaves (42501) |
+| `test_a_select_only_role_rolls_up_a_single_table` | a role that may only SELECT a columnar table creates and refreshes a rollup over it |
+| `test_a_select_only_role_is_refused_a_partitioned_rollup` | a role that may only SELECT a partitioned source is refused by create_rollup up front (42501, with a hint) |
+| `test_the_refused_partitioned_rollup_leaves_nothing` | and the refused partitioned rollup leaves nothing behind |
+| `test_the_owner_rolls_up_the_partitioned_source` | and the source's owner creates and refreshes it |
+| `test_a_role_without_select_on_the_partition_is_refused` | a role with SELECT and UPDATE on a partitioned source but no SELECT on its partition is refused by create_rollup up front (42501, with a hint) |
+| `test_select_on_the_partition_lets_it_refresh` | and once granted SELECT on the partition it creates and refreshes the rollup |
+| `test_select_on_the_columns_read_alone_is_refused` | a role granted SELECT only on the partition's column the rollup reads is refused up front too: a refresh reads the partition's row groups, which takes SELECT on the table (42501, with a hint) |
+| `test_lq_has_two_partitions_one_level_down` | premise: lq has two partitions, the second one level down, each holding rows |
+| `test_a_role_without_select_on_a_deeper_partition_is_refused_up_front` | a role with every grant but SELECT on the source's later partition one level down is refused by create_rollup up front, naming that partition (42501, with a hint) |
+| `test_once_granted_select_on_the_deeper_partition_it_refreshes` | and once granted SELECT on that partition too it creates and refreshes the rollup |
+| `test_the_owner_is_refused_when_another_owns_the_deeper_partition` | the source's owner is refused up front too when another role owns that partition and grants it no SELECT (42501, with a hint) |
+
+## 413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned
 
 The twin of `test/current_of.sh`, with the same 105 check names (#2100). `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` on a columnar table failed with 0A000 "get latest tid is not supported yet", and `currtid2()` failed the same way: the access method's `tuple_get_latest_tid` callback was unimplemented, and a TID scan for `CURRENT OF` calls it. The callback now leaves the TID where it is, because a columnar row keeps no link to its updated version. The danger is the wrong row, not the error. So each plan shape (the custom scan, Seq Scan, Index Scan, Index Only Scan, Bitmap Heap Scan) runs one cursor over a heap table and a columnar table, with a premise for the plan, and the row the cursor last returned must be the row that changed, and only it, after 1, 1500 and ABSOLUTE 2345 fetches. Under the index shapes it must also be heap's row. Backward fetches, DELETE, two expressions, late materialization on and off, a cursor over a projection scan, a `TABLESAMPLE` Sample Scan, a cursor not on a row, and a PL/pgSQL loop are covered too. A cursor forced to a Tid Range Scan is materialized on columnar and refused (24000), where heap's updates the row. Four differences from heap are pinned, each against a heap premise: a second positioned UPDATE, or a positioned DELETE after a positioned UPDATE, at one position changes nothing; at READ COMMITTED, one after another session updated the row and committed changes nothing; at READ COMMITTED, one after another session's `compact_rewrite` or `recluster` committed changes nothing and the row keeps its value, while heap's VACUUM FULL waits for the cursor (55P03 under a 2 s lock_timeout); and `currtid2()` returns the TID it is given. At REPEATABLE READ the concurrent cases refuse with 40001.
 

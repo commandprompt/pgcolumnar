@@ -224,6 +224,41 @@ check "a role WITH SELECT still reads the projection" \
 check "and still reconstructs" \
 	"$(count_as t_prjsel reconstruct_via_projection)" "$ROWS"
 
+# ---- the WRITE helpers are owner-only, and DML grants are not ownership -----
+#
+# add_projection and drop_projection change a table's storage layout: add takes a
+# ShareLock and back-fills a whole projection, drop removes one. Both are owner-only,
+# like CREATE INDEX and DROP INDEX. #2348 moved add_projection's owner check ahead of
+# its type check, and no arm on an ordinary columnar table held that check: with it
+# deleted, a non-owner declared a projection and every ordinary-table suite stayed
+# green (#2351 review). t_prjdml holds every DML privilege on its table and owns
+# nothing, so an owner bar refuses it and any ACL bar lets it through. A refusal here
+# is the owner check and nothing else; the declaration count says no work was done.
+psql_run "DROP ROLE IF EXISTS t_prjdml;"
+psql_run "CREATE ROLE t_prjdml NOSUPERUSER LOGIN;"
+psql_run "GRANT USAGE ON SCHEMA pgcolumnar TO t_prjdml;"
+psql_run "CREATE TABLE prjdml (a int, b int) USING pgcolumnar;"
+psql_run "INSERT INTO prjdml SELECT g, g % 10 FROM generate_series(1, 1000) g;"
+psql_run "SELECT pgcolumnar.add_projection('prjdml', 'keep', ARRAY['a','b'], ARRAY['b']);"
+psql_run "GRANT SELECT, INSERT, UPDATE, DELETE ON prjdml TO t_prjdml;"
+
+# Run BY t_prjdml, so a role that cannot log in fails this premise rather than
+# satisfying the refusals below with a FATAL.
+check "premise: t_prjdml holds SELECT, INSERT, UPDATE and DELETE on prjdml and does not own it" \
+	"$(as t_prjdml "SELECT has_table_privilege('prjdml','SELECT') AND has_table_privilege('prjdml','INSERT') AND has_table_privilege('prjdml','UPDATE') AND has_table_privilege('prjdml','DELETE') AND NOT pg_has_role((SELECT relowner FROM pg_class WHERE oid = 'prjdml'::regclass), 'USAGE');" | head -1)" "t"
+check "premise: prjdml declares exactly one projection, keep" \
+	"$(q "SELECT string_agg(name, ',') FROM pgcolumnar.projection_declaration WHERE rel = 'prjdml'::regclass;")" "keep"
+check "a non-owner with full DML grants is refused add_projection with 42501" \
+	"$(state_as t_prjdml "SELECT pgcolumnar.add_projection('prjdml', 'stolen', ARRAY['a','b'], ARRAY['a']);")" \
+	"42501"
+check "and add_projection declared no projection for it" \
+	"$(q "SELECT count(*) FROM pgcolumnar.projection_declaration WHERE rel = 'prjdml'::regclass AND name = 'stolen';")" "0"
+check "a non-owner with full DML grants is refused drop_projection with 42501" \
+	"$(state_as t_prjdml "SELECT pgcolumnar.drop_projection('prjdml', 'keep');")" \
+	"42501"
+check "and drop_projection left the projection declared" \
+	"$(q "SELECT count(*) FROM pgcolumnar.projection_declaration WHERE rel = 'prjdml'::regclass AND name = 'keep';")" "1"
+
 # ---- row-level security, closed by #563 -------------------------------------
 #
 # These two arms were pinned as assertions of the WRONG value while #563 was
