@@ -17538,6 +17538,9 @@ After the #2340 review, a claimed length is also compared with what its field ca
 | `test_extra_buffer_peak` | importing that file raises the backend's VmHWM by less than 64 MB, read from `/proc/self/status` in the importing session |
 | `test_over_premise` | premise: the over_* files are ZSTD frames without a content size, 16 of them in the 8-column file |
 | `test_over_lz4_premise` | premise: the over_lz4_* files are LZ4_FRAME, with 16 compressed buffers in the 8-column file |
+| `test_over_lz4_int64`, `test_over_lz4_wide` | the same over-claims under LZ4_FRAME, each buffer claiming 2^20 bytes within the 256x ratio bound: a 4-row int64 column's values, and all 16 buffers of 8 int64 columns. XX001 naming the buffer, no row |
+| `test_over_int64`, `test_over_wide`, `test_over_utf8`, `test_over_list`, `test_over_dict` | a 4-row batch's buffer claims 2^28 bytes, within its ZSTD ratio bound: an int64 column's values, all 16 buffers of 8 int64 columns, a string's data, a list's elements, a DictionaryBatch's string data. XX001 naming the buffer, no row |
+| `test_no_malformed_file_crashed_the_server` | every malformed file again, each on a fresh connection: no "terminated by signal" in the server log over them, and the server answers |
 
 ## 400. test_arrow_import_layouts.py: import_arrow reads the large, view and run-end encoded Arrow layouts
 
