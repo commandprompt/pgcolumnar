@@ -163,6 +163,40 @@ def write_messages(path, msgs):
     os.chmod(path, 0o644)
 
 
+def write_file_messages(path, msgs, original):
+    """Write `msgs` as an IPC file: the 8-byte header, the messages, and the
+    footer of `original` (a pyarrow-written file of the same messages) with
+    each Block's offset, metadata length and body length moved to the new
+    layout, so pyarrow.ipc.open_file still reads its index."""
+    old = []
+    pos = 8
+    while pos + 8 <= len(original):
+        cont, mlen = struct.unpack_from("<Ii", original, pos)
+        if cont != 0xFFFFFFFF or mlen <= 0:
+            break
+        m = Msg(original[pos + 8:pos + 8 + mlen], b"")
+        blen = _i64(m.meta, m.body_len_pos) if m.body_len_pos else 0
+        old.append((pos, 8 + mlen, blen))
+        pos += 8 + mlen + blen
+    flen = struct.unpack_from("<i", original, len(original) - 10)[0]
+    footer = bytearray(original[len(original) - 10 - flen:len(original) - 10])
+    out = bytearray(b"ARROW1\0\0")
+    new = []
+    for m in msgs:
+        new.append((len(out), 8 + len(m.meta), len(m.body)))
+        out += struct.pack("<Ii", 0xFFFFFFFF, len(m.meta)) + bytes(m.meta) + bytes(m.body)
+    out += struct.pack("<Ii", 0xFFFFFFFF, 0)
+    for (o, ml, bl), (no, nml, nbl) in zip(old, new):
+        was = struct.pack("<qi4xq", o, ml, bl)
+        if footer.count(was) == 1:
+            at = footer.index(was)
+            footer[at:at + 24] = struct.pack("<qi4xq", no, nml, nbl)
+    out += footer + struct.pack("<i", len(footer)) + b"ARROW1"
+    with open(path, "wb") as f:
+        f.write(out)
+    os.chmod(path, 0o644)
+
+
 def facts_of(path):
     data = open(path, "rb").read()
     msgs = read_messages(data)
@@ -599,9 +633,11 @@ def main():
     # -- a buffer that claims more than its field can use (#2340 review): each
     # claim is within the 1 GB limit and within what its ZSTD frame of RLE
     # blocks can expand to, so only the field's own need bounds it
-    def overclaim(name, batch, cols, which, size, htype=3, codec="zstd"):
-        write_stream(p(name), batch.schema, [batch], compression=codec)
-        msgs = read_messages(open(p(name), "rb").read())
+    def overclaim(name, batch, cols, which, size, htype=3, codec="zstd", ext=".arrows"):
+        path = p(name, ext)
+        (write_file if ext == ".arrow" else write_stream)(path, batch.schema, [batch], compression=codec)
+        original = open(path, "rb").read()
+        msgs = read_messages(original)
         hit = False
         for m in msgs:
             if m.htype != htype:
@@ -616,8 +652,11 @@ def main():
             break
         if not hit:
             raise SystemExit("no message to patch for " + name)
-        write_messages(p(name), msgs)
-        emit(name, p(name), cols, malformed=True)
+        if ext == ".arrow":
+            write_file_messages(path, msgs, original)
+        else:
+            write_messages(path, msgs)
+        emit(name, path, cols, malformed=True)
 
     four = pa.array(range(4), pa.int64())
     overclaim("over_int64", pa.record_batch({"rid": four, "x": four}),
@@ -639,6 +678,12 @@ def main():
               "rid bigint, x bigint", 3, 2**20, codec="lz4")
     overclaim("over_lz4_wide", pa.record_batch({("c%d" % i if i else "rid"): four for i in range(8)}),
               "rid bigint, " + ", ".join("c%d bigint" % i for i in range(1, 8)), None, 2**20, codec="lz4")
+    # The same over-claim in the IPC file format (#2121), whose footer only
+    # indexes the stream it wraps: ZSTD and LZ4_FRAME, a 4-row int64 column.
+    overclaim("over_file_zstd", pa.record_batch({"rid": four, "x": four}),
+              "rid bigint, x bigint", 3, 2**28, ext=".arrow")
+    overclaim("over_file_lz4", pa.record_batch({"rid": four, "x": four}),
+              "rid bigint, x bigint", 3, 2**20, codec="lz4", ext=".arrow")
 
     # -- a writer that pads every buffer to a multiple of 64 bytes, as Arrow's
     # own allocators round, and states the padded length as the uncompressed one

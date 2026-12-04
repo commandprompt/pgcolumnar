@@ -54,14 +54,15 @@ ra_outcome() {
 # ---- fixtures ------------------------------------------------------------------
 FX="$PGC_WORKDIR/codec"
 mkdir -p "$FX" && chmod 755 "$FX"
-declare -A F_PATH F_COLS F_ROWS F_MD5
+declare -A F_PATH F_COLS F_ROWS F_MD5 F_FACTS
 while IFS=$'\t' read -r _n _p _c _r _m _f; do
 	F_PATH[$_n]="$_p"
 	F_COLS[$_n]="$_c"
 	F_ROWS[$_n]="$_r"
 	F_MD5[$_n]="$_m"
+	F_FACTS[$_n]="$_f"
 done < <(python3 "$PGC_SRCDIR/test/arrow_codec_fixtures.py" "$FX" 2>"$PGC_WORKDIR/codec_fixtures.err")
-check "premise: the fixture generator wrote all 37 files" "${#F_PATH[@]}" "37"
+check "premise: the fixture generator wrote all 48 files" "${#F_PATH[@]}" "48"
 
 # A date renders in ISO form on every connection, as the generator renders it.
 psql_run "ALTER DATABASE \"$PGC_DB\" SET datestyle TO ISO;"
@@ -192,6 +193,26 @@ check "read_arrow reports a missing file as 58P01 (#2121)" \
 check "read_arrow refuses a malformed file with XX001 (#2121)" \
 	"$(ra_outcome "SELECT count(*) FROM pgcolumnar.read_arrow('${F_PATH[bad_index_past]:-}') AS t(${F_COLS[bad_index_past]:-x int})")" \
 	"XX001 columnar: malformed Arrow IPC file: dictionary index 5 is out of range for dictionary id 0 of 5 values"
+# An IPC file whose 4-row int64 column's data buffer claims more than the column
+# can use (#2340's bound, through the file format of #2121): 2^28 bytes behind
+# a ZSTD frame of RLE blocks, and 2^20 behind an LZ4 frame of about 4 KB, each
+# inside its codec's ratio bound. The footer indexes the re-laid messages, so
+# pyarrow.ipc.open_file reads it.
+OVERF="columnar: malformed Arrow IPC file: compressed buffer 3 claims an uncompressed length of"
+fx_fact() { local kv; for kv in ${F_FACTS[$1]:-}; do case "$kv" in "$2="*) echo "${kv#*=}"; return;; esac; done; echo "(no $2)"; }
+check "premise: the over_file_* fixtures are IPC files, one ZSTD and one LZ4_FRAME, that pyarrow opens" \
+	"$(fx_fact over_file_zstd format) $(fx_fact over_file_zstd codec) $(fx_fact over_file_lz4 format) $(fx_fact over_file_lz4 codec) $(python3 -c 'import sys, pyarrow.ipc as i; print(sum(i.open_file(p).num_record_batches for p in sys.argv[1:]))' "${F_PATH[over_file_zstd]:-/x}" "${F_PATH[over_file_lz4]:-/x}" 2>&1 | tail -1)" \
+	"file ZSTD file LZ4_FRAME 2"
+for c in zstd lz4; do
+	case "$c" in zstd) n=268435456; cn=ZSTD; e="2^28";; lz4) n=1048576; cn=LZ4_FRAME; e="2^20";; esac
+	check "read_arrow refuses an IPC file whose $cn buffer claims $e bytes for a 4-row int64 column with XX001 (#2340)" \
+		"$(ra_outcome "SELECT count(*) FROM pgcolumnar.read_arrow('${F_PATH[over_file_$c]:-}') AS t(rid bigint, x bigint)")" \
+		"XX001 $OVERF $n bytes, more than its field can use"
+	psql_run "DROP TABLE IF EXISTS ra_over_$c; CREATE TABLE ra_over_$c (rid bigint, x bigint) USING pgcolumnar;"
+	check "import_arrow refuses an IPC file whose $cn buffer claims $e bytes for a 4-row int64 column with XX001, and loads no row (#2340)" \
+		"$(ra_outcome "SELECT pgcolumnar.import_arrow('ra_over_$c', '${F_PATH[over_file_$c]:-}')")|$(q "SELECT count(*) FROM ra_over_$c")" \
+		"XX001 $OVERF $n bytes, more than its field can use|0"
+done
 check "read_arrow is a STRICT function returning setof record from path text (#2121)" \
 	"$(q "SELECT pg_get_function_arguments(p.oid) || ' ' || p.prorettype::regtype || ' ' || p.proretset || ' ' || p.proisstrict
 	      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = 'pgcolumnar' AND p.proname = 'read_arrow'")" \

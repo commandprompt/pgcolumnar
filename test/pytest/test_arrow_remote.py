@@ -44,6 +44,7 @@ SKIP = "pyarrow not available; the remote Arrow suite builds its files with it"
 AKID, SECRET, REGION, TOKEN, BUCKET = ("PGCTESTKEYID", "pgctest-secret-shhh", "pgc-test-1",
                                        "pgctest-session-token", "pgc-bucket")
 RM_COLS = "id int, s text, a int[]"
+OB = "overbkt"  # #2340's over-claims, in a bucket of their own
 ALLOW = "is not in pgcolumnar.objstore_allowed_endpoints"
 
 
@@ -91,6 +92,48 @@ def _refusal(dsn, sqls, phrase, label):
             return query_error(_message(exc))
         return exc.sqlstate + (label if phrase and phrase in str(exc) else "")
     return f"no error ({row[0] if row else ''})"
+
+
+def _peak(dsn, sql):
+    """The shell's peak_of: "peak under 64 MB" when the backend that ran `sql` grew its
+    peak resident memory (VmHWM) by less than 64 MB, the growth in kB otherwise."""
+    hwm = "SELECT substring(pg_read_file('/proc/self/status') from 'VmHWM:\\s*(\\d+)')"
+    _wait_up(dsn)
+    try:
+        with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+            base = int(conn.execute(hwm).fetchone()[0])
+            try:
+                conn.execute(sql)
+            except psycopg.Error:
+                pass
+            peak = int(conn.execute(hwm).fetchone()[0])
+    except (psycopg.Error, TypeError, ValueError) as exc:
+        return f"(no VmHWM: {exc})"
+    return "peak under 64 MB" if peak - base < 65536 else f"peak rose {peak - base} kB"
+
+
+OVC = "claims an uncompressed length of"
+
+
+def _over_readings(dsn, ob, prefix=""):
+    """The over-claim arms of #2340 on the remote path: bucket path `ob` (and an
+    integration prefix). -> {"zstd": ..., "lz4": ..., "file": ...}"""
+    base = f"s3://{ob}/{prefix}"
+    o = {}
+    _value(dsn, "TRUNCATE rm_over")
+    imp = f"SELECT pgcolumnar.import_arrow('rm_over', '{base}over_wide.arrows')"
+    o["zstd"] = (_refusal(dsn, [imp], f"compressed buffer 0 {OVC} 268435456 bytes, more than its field can use",
+                          " at buffer 0")
+                 + f"|rows {_value(dsn, 'SELECT count(*) FROM rm_over')}|{_peak(dsn, imp)}")
+    o["lz4"] = (_refusal(dsn, [f"SELECT pgcolumnar.import_arrow('rm_over', '{base}over_lz4_wide.arrows')"],
+                         f"compressed buffer 0 {OVC} 1048576 bytes, more than its field can use", " at buffer 0")
+                + f"|rows {_value(dsn, 'SELECT count(*) FROM rm_over')}")
+    o["file"] = _refusal(dsn, [f"SELECT count(*) FROM pgcolumnar.read_arrow('{base}over_file_lz4.arrow') "
+                               "AS t(rid bigint, x bigint)"],
+                         f"compressed buffer 3 {OVC} 1048576 bytes, more than its field can use", " at buffer 3")
+    xb = f"SELECT pgcolumnar.import_arrow('rm_xb', '{base}extra_buffer.arrows')"
+    o["extra"] = _refusal(dsn, [xb], "", "") + "|" + _peak(dsn, xb)
+    return o
 
 
 def _error(dsn, sql):
@@ -223,7 +266,10 @@ def _integration(cluster, datadir, log, dsn, work, lz4_cols):
         res = curl("-o", "/dev/null", "-w", "%{http_code}", "-T", str(src), f"{ep}/{ib}/{prefix}/{name}")
         return res.stdout.strip() or res.stderr.strip()
 
-    i = {"upload": f"{put(bucket / 'rm.arrows', 'rm.arrows')} {put(bucket / 'lz4.arrow', 'lz4.arrow')}"}
+    i = {"upload": f"{put(bucket / 'rm.arrows', 'rm.arrows')} {put(bucket / 'lz4.arrow', 'lz4.arrow')}",
+         "over upload": f"{put(work / OB / 'over_wide.arrows', 'over_wide.arrows')} "
+                        f"{put(work / OB / 'over_file_lz4.arrow', 'over_file_lz4.arrow')} "
+                        f"{put(work / OB / 'extra_buffer.arrows', 'extra_buffer.arrows')}"}
     with open(datadir / "postgresql.conf", "a") as fh:
         fh.write(f"\npgcolumnar.objstore_allowed_endpoints='127.0.0.1,{host}'\n")
     env = {"AWS_ENDPOINT_URL": ep, "AWS_ACCESS_KEY_ID": key, "AWS_SECRET_ACCESS_KEY": secret, "AWS_REGION": ir}
@@ -245,6 +291,8 @@ def _integration(cluster, datadir, log, dsn, work, lz4_cols):
     local = work / "local_out.arrow"
     i["export"] = "identical" if fetched.is_file() and local.is_file() and fetched.read_bytes() == local.read_bytes() \
         else f"differs ({fetched.stat().st_size if fetched.is_file() else 'missing'})"
+    ov = _over_readings(dsn, ib, f"{prefix}/")
+    i["over zstd"], i["over file"], i["over extra"] = ov["zstd"], ov["file"], ov["extra"]
     _value(dsn, "TRUNCATE rm_back")
     i["missing"] = (_refusal(dsn, [f"SELECT pgcolumnar.import_arrow('rm_back', 's3://{ib}/{prefix}/no_such.arrows')"],
                              "does not exist (HTTP 404)", " as a 404")
@@ -262,7 +310,8 @@ def _integration(cluster, datadir, log, dsn, work, lz4_cols):
         vsql = f"SELECT count(*) || ' ' || sum(id) FROM pgcolumnar.read_arrow('s3://{ib}/{prefix}/rm.arrows') AS t({RM_COLS})"
         i["vhost"] = tuple(_refusal_free(dsn, f"SET pgcolumnar.objstore_s3_addressing = '{m}'", vsql)
                            for m in ("virtual", "path"))
-    for name in ("rm.arrows", "lz4.arrow", "out.arrow"):
+    for name in ("rm.arrows", "lz4.arrow", "out.arrow", "over_wide.arrows", "over_file_lz4.arrow",
+                 "extra_buffer.arrows"):
         curl("-o", "/dev/null", "-X", "DELETE", f"{ep}/{ib}/{prefix}/{name}")
     return i
 
@@ -312,6 +361,15 @@ def rmt(pgc_cluster):
                 shutil.copyfile(fixtures[name][0], bucket / dest)
                 (bucket / dest).chmod(0o666)
         r["bucket"] = " ".join(sorted(p.name for p in bucket.iterdir())) + " "
+        obd = work / OB
+        obd.mkdir()
+        obd.chmod(0o777)
+        for name, dest in (("over_wide", "over_wide.arrows"), ("over_lz4_wide", "over_lz4_wide.arrows"),
+                           ("over_file_lz4", "over_file_lz4.arrow"), ("extra_buffer", "extra_buffer.arrows")):
+            if name in fixtures:
+                shutil.copyfile(fixtures[name][0], obd / dest)
+                (obd / dest).chmod(0o666)
+        r["over bucket"] = " ".join(sorted(p.name for p in obd.iterdir())) + " "
 
         s3_port = pick_port(46)
         out = work / "s3_server.out"
@@ -347,6 +405,8 @@ def rmt(pgc_cluster):
             c.execute(f"SELECT pgcolumnar.export_arrow('rm_src', '{bucket / 'rm.arrows'}')")
             c.execute("CREATE TABLE rm_back (LIKE rm_src) USING pgcolumnar")
             c.execute(f"CREATE TABLE rm_lz4 ({fixtures.get('lz4_file', ('', 'rid bigint'))[1]}) USING pgcolumnar")
+            c.execute(f"CREATE TABLE rm_over ({fixtures.get('over_wide', ('', 'rid bigint'))[1]}) USING pgcolumnar")
+            c.execute(f"CREATE TABLE rm_xb ({fixtures.get('extra_buffer', ('', 'rid bigint'))[1]}) USING pgcolumnar")
         r["export rows"] = bucket / "rm.arrows"
 
         # phase 1: no AWS environment
@@ -381,6 +441,7 @@ def rmt(pgc_cluster):
         _value(dsn, "TRUNCATE rm_back")
         r["s3n"] = _refusal(dsn, [f"SELECT pgcolumnar.import_arrow('rm_back', 'S3N://{BUCKET}/rm.arrows')"], "", "")
         r["gs"] = _value(dsn, f"SELECT count(*) FROM pgcolumnar.read_arrow('gs://{BUCKET}/rm.arrows') AS t({RM_COLS})")
+        r["over"] = _over_readings(dsn, OB)
 
         _value(dsn, f"SELECT pgcolumnar.export_arrow('rm_src', 's3://{BUCKET}/out.arrow', 'file')")
         _value(dsn, f"SELECT pgcolumnar.export_arrow('rm_src', '{work / 'local_out.arrow'}', 'file')")
@@ -449,6 +510,13 @@ def test_premise_bucket(request, expect):
     r = _readings(request, expect)
     if r is not None:
         expect.text(r["bucket"], "dict.arrows lz4.arrow ", "premise: the pyarrow-written files are in the bucket")
+
+
+def test_premise_over_bucket(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["over bucket"], "extra_buffer.arrows over_file_lz4.arrow over_lz4_wide.arrows over_wide.arrows ",
+                    "premise: the over-claim files are in their own bucket")
 
 
 def test_premise_export(request, expect):
@@ -533,6 +601,38 @@ def test_gs(request, expect):
     r = _readings(request, expect)
     if r is not None:
         expect.text(r["gs"], "3001", "read_arrow reads a gs:// URL through the configured endpoint (#2121)")
+
+
+def test_over_zstd_s3(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["over"]["zstd"], "XX001 at buffer 0|rows 0|peak under 64 MB",
+                    "import_arrow from s3:// refuses a ZSTD stream whose 16 buffers each claim 2^28 bytes with XX001"
+                    " before allocating, and loads no row (#2340)")
+
+
+def test_over_lz4_s3(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["over"]["lz4"], "XX001 at buffer 0|rows 0",
+                    "import_arrow from s3:// refuses an LZ4_FRAME stream whose 16 buffers each claim 2^20 bytes with"
+                    " XX001 at its first buffer (#2340)")
+
+
+def test_over_file_s3(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["over"]["file"], "XX001 at buffer 3",
+                    "read_arrow from s3:// refuses an LZ4_FRAME IPC file whose 4-row int64 column claims 2^20 bytes"
+                    " with XX001 (#2340)")
+
+
+def test_over_extra_s3(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["over"]["extra"], "no error (4)|peak under 64 MB",
+                    "import_arrow from s3:// of a batch carrying a 2^28-byte buffer no field reads loads its 4 rows,"
+                    " its backend's peak memory rising by less than 64 MB (#2340)")
 
 
 def test_export_file_to_s3(request, expect):
@@ -671,6 +771,38 @@ def test_integration_export_arrow_to_a_real_s3_implementation_is_the_local_expor
     if got is not None:
         expect.text(got, "identical",
                     "integration: export_arrow writes an IPC file to a real S3 implementation that is the local file export," " byte for byte")
+
+
+def test_integration_the_over_claim_files_upload(request, expect):
+    got = _real_s3(request, expect, "over upload",
+                   "integration: the over-claim files upload to the real S3 implementation", _NO_REAL_S3)
+    if got is not None:
+        expect.text(got, "200 200 200", 
+                    "integration: the over-claim files upload to the real S3 implementation")
+
+
+def test_integration_import_arrow_refuses_the_zstd_over_claim(request, expect):
+    got = _real_s3(request, expect, "over zstd",
+                   "integration: import_arrow from a real S3 implementation refuses the ZSTD stream whose 16 buffers each" " claim 2^28 bytes with XX001 before allocating, and loads no row", _NO_REAL_S3)
+    if got is not None:
+        expect.text(got, "XX001 at buffer 0|rows 0|peak under 64 MB", 
+                    "integration: import_arrow from a real S3 implementation refuses the ZSTD stream whose 16 buffers each" " claim 2^28 bytes with XX001 before allocating, and loads no row")
+
+
+def test_integration_read_arrow_refuses_the_lz4_file_over_claim(request, expect):
+    got = _real_s3(request, expect, "over file",
+                   "integration: read_arrow from a real S3 implementation refuses the LZ4_FRAME IPC file whose 4-row int64" " column claims 2^20 bytes with XX001", _NO_REAL_S3)
+    if got is not None:
+        expect.text(got, "XX001 at buffer 3", 
+                    "integration: read_arrow from a real S3 implementation refuses the LZ4_FRAME IPC file whose 4-row int64" " column claims 2^20 bytes with XX001")
+
+
+def test_integration_import_arrow_skips_the_unread_buffer(request, expect):
+    got = _real_s3(request, expect, "over extra",
+                   "integration: import_arrow from a real S3 implementation of a batch carrying a 2^28-byte buffer no field" " reads loads its 4 rows, its backend's peak memory rising by less than 64 MB", _NO_REAL_S3)
+    if got is not None:
+        expect.text(got, "no error (4)|peak under 64 MB",
+                    "integration: import_arrow from a real S3 implementation of a batch carrying a 2^28-byte buffer no field" " reads loads its 4 rows, its backend's peak memory rising by less than 64 MB")
 
 
 def test_integration_a_missing_object_on_a_real_s3_implementation_is_a_404(request, expect):

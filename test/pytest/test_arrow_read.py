@@ -130,6 +130,8 @@ def ra(pgc_cluster, server_dir):
                              timeout=300)
         r["fixtures"] = {p[0]: (p[1], p[2]) for p in (l.split("\t") for l in res.stdout.splitlines())
                          if len(p) == 6}
+        r["facts"] = {p[0]: dict(kv.split("=", 1) for kv in p[5].split()) for p in
+                      (l.split("\t") for l in res.stdout.splitlines()) if len(p) == 6}
         with psycopg.connect(dsn, autocommit=True) as c:
             c.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
             c.execute(f"ALTER DATABASE {DB} SET datestyle TO ISO")
@@ -169,7 +171,7 @@ def _fixture_arm(ra, expect, name):
 def test_premise_generator(ra, expect):
     if _pa(expect) is None:
         return
-    expect.text(str(len(ra["fixtures"])), "37", "premise: the fixture generator wrote all 37 files")
+    expect.text(str(len(ra["fixtures"])), "48", "premise: the fixture generator wrote all 48 files")
 
 
 def test_premise_stream_export(ra, expect):
@@ -382,6 +384,53 @@ def test_malformed(ra, expect):
                 "XX001 columnar: malformed Arrow IPC file: dictionary index 5 is out of range for dictionary id 0 "
                 "of 5 values",
                 "read_arrow refuses a malformed file with XX001 (#2121)")
+
+
+OVERF = "columnar: malformed Arrow IPC file: compressed buffer 3 claims an uncompressed length of"
+OVER_FILES = [("zstd", "ZSTD", "2^28", 268435456), ("lz4", "LZ4_FRAME", "2^20", 1048576)]
+
+
+def test_over_file_premise(ra, expect):
+    """#2340's bound through #2121's file format: the fixtures are IPC files pyarrow opens."""
+    pa = _pa(expect)
+    if pa is None:
+        return
+    f = ra["facts"]
+    paths = [ra["fixtures"].get(k, ("/nonexistent",))[0] for k in ("over_file_zstd", "over_file_lz4")]
+    try:
+        n = str(sum(pa.ipc.open_file(p).num_record_batches for p in paths))
+    except (pa.ArrowInvalid, OSError) as exc:  # the premise names what failed
+        n = type(exc).__name__
+    got = (f"{f.get('over_file_zstd', {}).get('format')} {f.get('over_file_zstd', {}).get('codec')} "
+           f"{f.get('over_file_lz4', {}).get('format')} {f.get('over_file_lz4', {}).get('codec')} {n}")
+    expect.text(got, "file ZSTD file LZ4_FRAME 2",
+                "premise: the over_file_* fixtures are IPC files, one ZSTD and one LZ4_FRAME, that pyarrow opens")
+
+
+@pytest.mark.parametrize("c,cn,e,n", OVER_FILES, ids=[f[0] for f in OVER_FILES])
+def test_read_over_file(ra, expect, c, cn, e, n):
+    if _pa(expect) is None:
+        return
+    path = ra["fixtures"].get(f"over_file_{c}", ("(none)",))[0]
+    expect.text(_outcome(ra["dsn"], f"SELECT count(*) FROM pgcolumnar.read_arrow('{path}') AS t(rid bigint, x bigint)"),
+                f"XX001 {OVERF} {n} bytes, more than its field can use",
+                f"read_arrow refuses an IPC file whose {cn} buffer claims {e} bytes for a 4-row int64 column with XX001 "
+                "(#2340)")
+
+
+@pytest.mark.parametrize("c,cn,e,n", OVER_FILES, ids=[f[0] for f in OVER_FILES])
+def test_import_over_file(ra, expect, c, cn, e, n):
+    if _pa(expect) is None:
+        return
+    path = ra["fixtures"].get(f"over_file_{c}", ("(none)",))[0]
+    with psycopg.connect(ra["dsn"], autocommit=True) as conn:
+        conn.execute(f"DROP TABLE IF EXISTS ra_over_{c}")
+        conn.execute(f"CREATE TABLE ra_over_{c} (rid bigint, x bigint) USING pgcolumnar")
+    got = (_outcome(ra["dsn"], f"SELECT pgcolumnar.import_arrow('ra_over_{c}', '{path}')") + "|"
+           + _outcome(ra["dsn"], f"SELECT count(*) FROM ra_over_{c}"))
+    expect.text(got, f"XX001 {OVERF} {n} bytes, more than its field can use|0",
+                f"import_arrow refuses an IPC file whose {cn} buffer claims {e} bytes for a 4-row int64 column with "
+                "XX001, and loads no row (#2340)")
 
 
 def test_descriptor(ra, expect):

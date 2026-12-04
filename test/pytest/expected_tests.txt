@@ -3165,4 +3165,6 @@ guard_tests 931
 # cluster_tests 8332 -> 8335 for the #2340 re-review: 3 in test_arrow_import_codec.py, two LZ4_FRAME over-claims (a
 # 4-row int64 column, and 8 int64 columns) and their premise. By collection.
 # restated after the merge of #2340's head cbb3b02e (main adff2e31): 8280 + 142 = 8422.
-cluster_tests 8422
+# restated for #2343's over-claim arms (#2340's bound through the IPC file format and object storage):
+# 8422 + 5 (test_arrow_read.py) + 9 (test_arrow_remote.py, 4 of them opt-in real-S3 arms) = 8436.
+cluster_tests 8436

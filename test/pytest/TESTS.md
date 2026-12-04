@@ -17319,7 +17319,7 @@ After the #2340 review, a claimed length is also compared with what its field ca
 
 | test | what it holds |
 | --- | --- |
-| `test_generator_wrote_every_file` | premise: `test/arrow_codec_fixtures.py` wrote all 46 files |
+| `test_generator_wrote_every_file` | premise: `test/arrow_codec_fixtures.py` wrote all 48 files |
 | `test_premise_lz4` | premise: the LZ4 stream and IPC file are LZ4_FRAME-compressed, no buffer stored raw |
 | `test_premise_zstd` | premise: the same for ZSTD |
 | `test_premise_mixed` | premise: each mixed body stores 12 buffers behind a length of -1 and 12 compressed |
@@ -17389,15 +17389,15 @@ Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in 
 
 ## 399. test_arrow_read.py: read_arrow reads an Arrow file in place
 
-The twin of `test/arrow_read.sh`, with the same 28 check names, one test per check (#2121). `read_arrow(path text)` returns `setof record` through a column definition list that binds to the file's fields by position, with exactly as many columns, under `read_parquet`'s `pg_read_server_files` gate. A module fixture on a private database exports an 8-column source table (int, text, int[], a composite, timestamptz, numeric, bytea, float8; 5000 rows and a NULL row) as a stream and as a file, runs the fixture generator `test/arrow_codec_fixtures.py` for the compressed and dictionary files, and creates a role with and one without `pg_read_server_files`. A table export's oracle is the source table's row set; a pyarrow-written file's oracle is pyarrow's own reading of it, rendered and hashed in this file. Every test declines by the shell's skip name without pyarrow.
+The twin of `test/arrow_read.sh`, with the same 33 check names, one test per check (#2121). `read_arrow(path text)` returns `setof record` through a column definition list that binds to the file's fields by position, with exactly as many columns, under `read_parquet`'s `pg_read_server_files` gate. A module fixture on a private database exports an 8-column source table (int, text, int[], a composite, timestamptz, numeric, bytea, float8; 5000 rows and a NULL row) as a stream and as a file, runs the fixture generator `test/arrow_codec_fixtures.py` for the compressed and dictionary files, and creates a role with and one without `pg_read_server_files`. A table export's oracle is the source table's row set; a pyarrow-written file's oracle is pyarrow's own reading of it, rendered and hashed in this file. Every test declines by the shell's skip name without pyarrow.
 
-Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in both: on 1833e47e (#2340's head), which has no `read_arrow`, the 23 checks other than the four premises and the crash control are red. The mutant that lets a column definition list shorter than the file through (the count check made one-sided) reddens the fewer-columns check in both harnesses on PG 18.
+Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in both: on 1833e47e (#2340's head), which has no `read_arrow`, the 23 checks other than the four premises and the crash control are red. The mutant that lets a column definition list shorter than the file through (the count check made one-sided) reddens the fewer-columns check in both harnesses on PG 18. #2340's field bound through the IPC file format: on #2343's source before the merge of #2340 (3aff700e's src/columnar_arrow.c), the four over-claim arms are red in both harnesses on PG 18 with assertions, each read or import loading the 4 rows.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_premise_generator` | premise: the generator wrote all 37 files |
+| `test_premise_generator` | premise: the generator wrote all 48 files |
 | `test_premise_stream_export` | premise: the stream export holds 5001 rows |
 | `test_stream_export`, `test_file_export` | `read_arrow` returns the source's row set from the stream and from the file export |
 | `test_nulls` | the NULL row reads back NULL in every column |
@@ -17417,19 +17417,23 @@ Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in 
 | `test_premise_large_batches` | premise: the large export holds 19 record batches |
 | `test_missing_file` | a missing file: 58P01 |
 | `test_malformed` | a malformed file: XX001 |
+| `test_over_file_premise` | premise: `over_file_zstd` and `over_file_lz4` are IPC files, ZSTD and LZ4_FRAME, whose footers `pyarrow.ipc.open_file` reads |
+| `test_read_over_file[zstd]`, `test_read_over_file[lz4]` | `read_arrow` of an IPC file whose 4-row int64 column's data buffer claims 2^28 bytes (ZSTD) or 2^20 (LZ4_FRAME): XX001 "compressed buffer 3 claims ... more than its field can use" (#2340) |
+| `test_import_over_file[zstd]`, `test_import_over_file[lz4]` | `import_arrow` of the same files: the same XX001, and no row loaded (#2340) |
 | `test_descriptor` | `read_arrow(path text)` is STRICT and returns `setof record` |
 | `test_read_no_crash` | no "terminated by signal" in the server log over the suite, and the server answers |
 
 ## 400. test_arrow_remote.py: import_arrow and read_arrow read from object storage
 
-The twin of `test/arrow_remote.sh`, with the same 24 check names, one test per check (#2121), and 8 opt-in real-S3 arms by the shell's names that run when `PGC_S3_INTEGRATION_ENDPOINT` names a real S3 implementation, as `test_objstore_listing.py`'s do, and decline otherwise. `import_arrow` refused every URL with 0A000 (#1886, #1918); it and `read_arrow` now read `s3://`, `gs://` and `http(s)://` URLs, and `s3a://` and `s3n://` as `s3://`, through the object-store module with the Parquet readers' endpoint, credential and allow-list rules. An object is fetched whole, with one HEAD and one GET, and one larger than 1 GB is refused 54000 before the GET. A private cluster, because the postmaster is restarted with AWS_* in its environment, and the store is `test/objstore_http_server.py` in SigV4 mode, whose `/hugelen/` path answers HEAD with 2^30 bytes. The module-absent test moves `pgcolumnar_objstore.so` aside for two reads and puts it back, recovering a stash an interrupted run left. Every test declines by the shell's skip name without pyarrow.
+The twin of `test/arrow_remote.sh`, with the same 29 check names, one test per check (#2121), and 12 opt-in real-S3 arms by the shell's names that run when `PGC_S3_INTEGRATION_ENDPOINT` names a real S3 implementation, as `test_objstore_listing.py`'s do, and decline otherwise. `import_arrow` refused every URL with 0A000 (#1886, #1918); it and `read_arrow` now read `s3://`, `gs://` and `http(s)://` URLs, and `s3a://` and `s3n://` as `s3://`, through the object-store module with the Parquet readers' endpoint, credential and allow-list rules. An object is fetched whole, with one HEAD and one GET, and one larger than 1 GB is refused 54000 before the GET. A private cluster, because the postmaster is restarted with AWS_* in its environment, and the store is `test/objstore_http_server.py` in SigV4 mode, whose `/hugelen/` path answers HEAD with 2^30 bytes. The module-absent test moves `pgcolumnar_objstore.so` aside for two reads and puts it back, recovering a stash an interrupted run left. Every test declines by the shell's skip name without pyarrow.
 
-Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in both: on 1833e47e (#2340's head), where `import_arrow` refuses every URL with 0A000 and `read_arrow` does not exist, the 18 checks other than the five premises and the crash control are red. Mutants on PG 18, each red in both harnesses with the same names: a zeroed object-store config in place of PgColumnarObjStoreConfigFor (13 checks: every read, the 404, the 403, the allow-list and the size bound), the allow-list check removed from the module's connect (the allow-list check, and two of `test_arrow_import.py`'s), the 1 GB bound dropped (the size-bound check), and s3a:// and s3n:// not rewritten on the read side (the s3a and S3N checks, and two of `test_arrow_import.py`'s).
+Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in both: on 1833e47e (#2340's head), where `import_arrow` refuses every URL with 0A000 and `read_arrow` does not exist, the 18 checks other than the five premises and the crash control are red. Mutants on PG 18, each red in both harnesses with the same names: a zeroed object-store config in place of PgColumnarObjStoreConfigFor (13 checks: every read, the 404, the 403, the allow-list and the size bound), the allow-list check removed from the module's connect (the allow-list check, and two of `test_arrow_import.py`'s), the 1 GB bound dropped (the size-bound check), and s3a:// and s3n:// not rewritten on the read side (the s3a and S3N checks, and two of `test_arrow_import.py`'s). #2340's field bound on the remote path: on #2343's source before the merge of #2340 (3aff700e's src/columnar_arrow.c), the four over-claim arms are red in both harnesses on PG 18 with assertions; the 8-column ZSTD over-claim imports its 4 rows and raises the backend's peak memory by about 4 GB, and the unread 2^28-byte buffer by about 260 MB.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
+| `test_premise_over_bucket` | premise: `over_wide`, `over_lz4_wide`, `over_file_lz4` and `extra_buffer` are in a bucket of their own |
 | `test_premise_bucket`, `test_premise_export`, `test_premise_server` | premises: the pyarrow-written files and the 3001-row table export are in the bucket, and the fixture server is up |
 | `test_no_env_import`, `test_no_env_read` | before the restart, with no AWS_* in the postmaster's environment: 28000 naming AWS_ENDPOINT_URL, for each function |
 | `test_import_s3` | `import_arrow` reads an `s3://` stream into the table with the exported row set |
@@ -17446,12 +17450,20 @@ Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in 
 | `test_premise_module_moved` | premise: the module was absent for those reads and is back |
 | `test_module_absent` | without the module, both functions refuse a URL with `read_parquet`'s 0A000 message |
 | `test_premise_read_parquet_absent` | premise: `read_parquet` names the missing module |
+| `test_over_zstd_s3` | `import_arrow` from `s3://` of the 8-column ZSTD stream whose 16 buffers each claim 2^28 bytes: XX001 at buffer 0, no row, and the backend's peak memory (VmHWM) rising by less than 64 MB (#2340) |
+| `test_over_lz4_s3` | its LZ4_FRAME twin at 2^20: XX001 at buffer 0, no row (#2340) |
+| `test_over_file_s3` | `read_arrow` from `s3://` of the LZ4_FRAME IPC file whose 4-row int64 column claims 2^20 bytes: XX001 at buffer 3 (#2340) |
+| `test_over_extra_s3` | `import_arrow` from `s3://` of a batch carrying a 2^28-byte buffer no field reads: its 4 rows, the peak rising by less than 64 MB (#2340) |
 | `test_remote_no_crash` | no "terminated by signal" in the server log over the suite, and the server answers |
 | `test_integration_the_fixtures_upload_to_a_real_s3_implementation` | opt-in: integration: the fixtures upload to the real S3 implementation (curl's own SigV4, a per-run prefix) |
 | `test_integration_the_arrow_cluster_restarts_with_the_real_s3_credentials` | opt-in: integration: the cluster restarts with the real S3 credentials |
 | `test_integration_import_arrow_reads_a_stream_from_a_real_s3_implementation` | opt-in: integration: `import_arrow` reads the `s3://` stream from the real store with the exported row set |
 | `test_integration_import_arrow_reads_the_lz4_file_from_a_real_s3_implementation` | opt-in: integration: pyarrow's LZ4_FRAME IPC file from the real store, with pyarrow's md5 |
 | `test_integration_export_arrow_to_a_real_s3_implementation_is_the_local_export` | opt-in: integration: `export_arrow(..., 'file')` to the real store, fetched back by curl, is the local file export byte for byte |
+| `test_integration_the_over_claim_files_upload` | opt-in: integration: the over-claim files upload to the real S3 implementation |
+| `test_integration_import_arrow_refuses_the_zstd_over_claim` | opt-in: integration: the 8-column ZSTD over-claim from the real store: XX001 at buffer 0, no row, the peak rising by less than 64 MB |
+| `test_integration_read_arrow_refuses_the_lz4_file_over_claim` | opt-in: integration: the LZ4_FRAME IPC file over-claim from the real store: XX001 at buffer 3 |
+| `test_integration_import_arrow_skips_the_unread_buffer` | opt-in: integration: the unread 2^28-byte buffer from the real store: 4 rows, the peak rising by less than 64 MB |
 | `test_integration_a_missing_object_on_a_real_s3_implementation_is_a_404` | opt-in: integration: a missing object on the real store is 58P01 naming the HTTP 404, and no row is imported |
 | `test_integration_the_arrow_cluster_restarts_with_the_virtual_host_endpoint` | opt-in: integration: the cluster restarts with `PGC_S3_INTEGRATION_VHOST_ENDPOINT` |
 | `test_integration_read_arrow_virtual_host_equals_path_style` | opt-in: integration: `read_arrow` gives the same count and sum under `objstore_s3_addressing` virtual and path |

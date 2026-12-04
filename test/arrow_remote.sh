@@ -122,6 +122,34 @@ cp "${F_PATH[lz4_file]:-/nonexistent}" "$PGC_WORKDIR/$BUCKET/lz4.arrow" 2>/dev/n
 cp "${F_PATH[dict_stream]:-/nonexistent}" "$PGC_WORKDIR/$BUCKET/dict.arrows" 2>/dev/null
 check "premise: the pyarrow-written files are in the bucket" \
 	"$(ls "$PGC_WORKDIR/$BUCKET" | tr '\n' ' ')" "dict.arrows lz4.arrow "
+# #2340's over-claims, in a bucket of their own: the 8-column ZSTD stream whose 16
+# buffers each claim 2^28 bytes, its LZ4_FRAME twin at 2^20, and an LZ4_FRAME IPC
+# file whose 4-row int64 column claims 2^20 bytes
+OB="overbkt"
+mkdir -p "$PGC_WORKDIR/$OB" && chmod 777 "$PGC_WORKDIR/$OB"
+cp "${F_PATH[over_wide]:-/nonexistent}" "$PGC_WORKDIR/$OB/over_wide.arrows" 2>/dev/null
+cp "${F_PATH[over_lz4_wide]:-/nonexistent}" "$PGC_WORKDIR/$OB/over_lz4_wide.arrows" 2>/dev/null
+cp "${F_PATH[over_file_lz4]:-/nonexistent}" "$PGC_WORKDIR/$OB/over_file_lz4.arrow" 2>/dev/null
+# and a 4-row batch carrying one more 2^28-byte ZSTD buffer than its fields read,
+# whose import decompressed it before #2340: the peak arm that can go red
+cp "${F_PATH[extra_buffer]:-/nonexistent}" "$PGC_WORKDIR/$OB/extra_buffer.arrows" 2>/dev/null
+check "premise: the over-claim files are in their own bucket" \
+	"$(ls "$PGC_WORKDIR/$OB" | tr '\n' ' ')" "extra_buffer.arrows over_file_lz4.arrow over_lz4_wide.arrows over_wide.arrows "
+OVC="claims an uncompressed length of"
+# peak_of SQL -> "peak under 64 MB" when the backend that ran SQL grew its peak
+# resident memory (VmHWM) by less than 64 MB, the growth in kB otherwise; SQL may fail
+peak_of() {
+	local hwm out base peak
+	hwm="SELECT substring(pg_read_file('/proc/self/status') from 'VmHWM:\s*(\d+)')"
+	wait_up
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -At -c "$hwm" -c "$1" -c "$hwm" 2>/dev/null | grep -E '^[0-9]+$')"
+	# the first and last readings: a successful SQL prints its own number between them
+	base="$(head -1 <<<"$out")"; peak="$(tail -1 <<<"$out")"
+	if pgc_is_number "$base" && pgc_is_number "$peak"; then
+		if [ $((peak - base)) -lt 65536 ]; then echo "peak under 64 MB"; else echo "peak rose $((peak - base)) kB"; fi
+	else echo "(no VmHWM: [$out])"; fi
+}
 psql_run "ALTER DATABASE \"$PGC_DB\" SET datestyle TO ISO;"
 
 psql_run "CREATE TABLE rm_src (id int, s text, a int[]) USING pgcolumnar;
@@ -160,6 +188,8 @@ check "premise: sigv4 fixture server is up" \
 
 psql_run "CREATE TABLE rm_back (LIKE rm_src) USING pgcolumnar;"
 psql_run "CREATE TABLE rm_lz4 (${F_COLS[lz4_file]:-rid bigint}) USING pgcolumnar;"
+psql_run "CREATE TABLE rm_over (${F_COLS[over_wide]:-rid bigint}) USING pgcolumnar;"
+psql_run "CREATE TABLE rm_xb (${F_COLS[extra_buffer]:-rid bigint}) USING pgcolumnar;"
 
 # ---- phase 1: no AWS environment ----------------------------------------------------
 check "import_arrow from s3:// with no AWS environment is refused 28000 naming AWS_ENDPOINT_URL (#2121)" \
@@ -203,6 +233,20 @@ check "import_arrow reads an S3N:// URL as s3:// (#2121)" \
 	"$(refusal_of "SELECT pgcolumnar.import_arrow('rm_back', 'S3N://$BUCKET/rm.arrows')" "" "")" "no error (3001)"
 check "read_arrow reads a gs:// URL through the configured endpoint (#2121)" \
 	"$(q "SELECT count(*) FROM pgcolumnar.read_arrow('gs://$BUCKET/rm.arrows') AS t($RM_COLS)")" "3001"
+# #2340's bound holds on the remote path: the object is read whole into memory,
+# then decoded as a local file is, and refused before its claims are allocated
+check "import_arrow from s3:// refuses a ZSTD stream whose 16 buffers each claim 2^28 bytes with XX001 before allocating, and loads no row (#2340)" \
+	"$(refusal_of "SELECT pgcolumnar.import_arrow('rm_over', 's3://$OB/over_wide.arrows')" "compressed buffer 0 $OVC 268435456 bytes, more than its field can use" " at buffer 0")|rows $(q "SELECT count(*) FROM rm_over")|$(peak_of "SELECT pgcolumnar.import_arrow('rm_over', 's3://$OB/over_wide.arrows')")" \
+	"XX001 at buffer 0|rows 0|peak under 64 MB"
+check "import_arrow from s3:// refuses an LZ4_FRAME stream whose 16 buffers each claim 2^20 bytes with XX001 at its first buffer (#2340)" \
+	"$(refusal_of "SELECT pgcolumnar.import_arrow('rm_over', 's3://$OB/over_lz4_wide.arrows')" "compressed buffer 0 $OVC 1048576 bytes, more than its field can use" " at buffer 0")|rows $(q "SELECT count(*) FROM rm_over")" \
+	"XX001 at buffer 0|rows 0"
+check "read_arrow from s3:// refuses an LZ4_FRAME IPC file whose 4-row int64 column claims 2^20 bytes with XX001 (#2340)" \
+	"$(refusal_of "SELECT count(*) FROM pgcolumnar.read_arrow('s3://$OB/over_file_lz4.arrow') AS t(rid bigint, x bigint)" "compressed buffer 3 $OVC 1048576 bytes, more than its field can use" " at buffer 3")" \
+	"XX001 at buffer 3"
+check "import_arrow from s3:// of a batch carrying a 2^28-byte buffer no field reads loads its 4 rows, its backend's peak memory rising by less than 64 MB (#2340)" \
+	"$(refusal_of "SELECT pgcolumnar.import_arrow('rm_xb', 's3://$OB/extra_buffer.arrows')" "" "")|$(peak_of "SELECT pgcolumnar.import_arrow('rm_xb', 's3://$OB/extra_buffer.arrows')")" \
+	"no error (4)|peak under 64 MB"
 
 # export_arrow's file format to s3://, read back by pyarrow and by read_arrow
 q "SELECT pgcolumnar.export_arrow('rm_src', 's3://$BUCKET/out.arrow', 'file')" >/dev/null
@@ -288,6 +332,18 @@ if [ -n "${PGC_S3_INTEGRATION_ENDPOINT:-}" ]; then
 		"$(cmp -s "$PGC_WORKDIR/int_out.arrow" "$PGC_WORKDIR/local_out.arrow" && echo identical || echo "differs ($(stat -c %s "$PGC_WORKDIR/int_out.arrow" 2>&1))")" \
 		"identical"
 	psql_run "TRUNCATE rm_back;"
+	check "integration: the over-claim files upload to the real S3 implementation" \
+		"$(iput "$PGC_WORKDIR/$OB/over_wide.arrows" over_wide.arrows) $(iput "$PGC_WORKDIR/$OB/over_file_lz4.arrow" over_file_lz4.arrow) $(iput "$PGC_WORKDIR/$OB/extra_buffer.arrows" extra_buffer.arrows)" "200 200 200"
+	psql_run "TRUNCATE rm_over;"
+	check "integration: import_arrow from a real S3 implementation refuses the ZSTD stream whose 16 buffers each claim 2^28 bytes with XX001 before allocating, and loads no row" \
+		"$(refusal_of "SELECT pgcolumnar.import_arrow('rm_over', 's3://$IB/$IP/over_wide.arrows')" "compressed buffer 0 $OVC 268435456 bytes, more than its field can use" " at buffer 0")|rows $(q "SELECT count(*) FROM rm_over")|$(peak_of "SELECT pgcolumnar.import_arrow('rm_over', 's3://$IB/$IP/over_wide.arrows')")" \
+		"XX001 at buffer 0|rows 0|peak under 64 MB"
+	check "integration: read_arrow from a real S3 implementation refuses the LZ4_FRAME IPC file whose 4-row int64 column claims 2^20 bytes with XX001" \
+		"$(refusal_of "SELECT count(*) FROM pgcolumnar.read_arrow('s3://$IB/$IP/over_file_lz4.arrow') AS t(rid bigint, x bigint)" "compressed buffer 3 $OVC 1048576 bytes, more than its field can use" " at buffer 3")" \
+		"XX001 at buffer 3"
+	check "integration: import_arrow from a real S3 implementation of a batch carrying a 2^28-byte buffer no field reads loads its 4 rows, its backend's peak memory rising by less than 64 MB" \
+		"$(refusal_of "SELECT pgcolumnar.import_arrow('rm_xb', 's3://$IB/$IP/extra_buffer.arrows')" "" "")|$(peak_of "SELECT pgcolumnar.import_arrow('rm_xb', 's3://$IB/$IP/extra_buffer.arrows')")" \
+		"no error (4)|peak under 64 MB"
 	check "integration: a missing object on a real S3 implementation is refused 58P01 naming the HTTP 404, and imports no row" \
 		"$(refusal_of "SELECT pgcolumnar.import_arrow('rm_back', 's3://$IB/$IP/no_such.arrows')" "does not exist (HTTP 404)" " as a 404"), rows $(q "SELECT count(*) FROM rm_back")" \
 		"58P01 as a 404, rows 0"
@@ -307,7 +363,7 @@ if [ -n "${PGC_S3_INTEGRATION_ENDPOINT:-}" ]; then
 	else
 		echo "note: PGC_S3_INTEGRATION_VHOST_ENDPOINT unset, or $IB.<its host> does not resolve: no virtual-host arm"
 	fi
-	for o in rm.arrows lz4.arrow out.arrow; do icurl -o /dev/null -X DELETE "$IEP/$IB/$IP/$o" 2>/dev/null; done
+	for o in rm.arrows lz4.arrow out.arrow over_wide.arrows over_file_lz4.arrow extra_buffer.arrows; do icurl -o /dev/null -X DELETE "$IEP/$IB/$IP/$o" 2>/dev/null; done
 fi
 
 CRASH1="$(crashes)"
