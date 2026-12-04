@@ -453,6 +453,7 @@ behaviour, the source of that number is named.
 - [405. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute](#405-test_iceberg_fdw_projectionpy-and-test_parquet_skip_indexpy-the-projection-mask-is-indexed-by-attribute)
 - [406. test_trigger_buffered_rows.py: a row trigger deletes or updates a row its own statement inserted](#406-test_trigger_buffered_rowspy-a-row-trigger-deletes-or-updates-a-row-its-own-statement-inserted)
 - [407. test_utility_aborted_block.py: COMMIT or ROLLBACK of an aborted transaction block passes through the utility hook](#407-test_utility_aborted_blockpy-commit-or-rollback-of-an-aborted-transaction-block-passes-through-the-utility-hook)
+- [408. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table](#408-test_system_columnspy-xmin-xmax-cmin-and-cmax-on-a-columnar-table)
 
 ## 1. How to read a test in here
 
@@ -11850,6 +11851,8 @@ One check per test, each by the shell's name, every reading a value from a modul
 | `test_insert_only_streamed_inserts_applied` | insert-only: streamed INSERTs applied |
 | `test_insert_only_the_update_is_skipped_by_design` | insert-only: the UPDATE is skipped by design, not applied |
 | `test_insert_only_no_apply_errors` | insert-only: no apply errors |
+| `test_the_subscribers_heap_rows_carry_one_xmin_per_remote_transaction` | premise: on the subscriber, heap rows from two remote transactions carry two xmins, one per transaction |
+| `test_an_applied_columnar_row_carries_the_xmin_of_its_heap_twin` | on the subscriber, a columnar row applied by logical replication carries the xmin of the heap row applied with it (#2101; red on main's source, which raises 0A000) |
 | `test_the_second_subscription_synced_before_the_update` | the second subscription synced before the UPDATE |
 | `test_the_apply_error_names_logical_replication` | the error names logical replication, not row locking |
 | `test_the_apply_error_does_not_say_only_row_locking` | the error does NOT say only 'row locking is not supported' |
@@ -17818,3 +17821,96 @@ Removal proof on PG 18 with assertions, the same names red in both harnesses: th
 | `test_alter_set_after_rollback_to_savepoint` | after `ROLLBACK TO SAVEPOINT`, `ALTER TABLE ... SET (stripe_row_limit = 3000)` in the same block stores the option |
 | `test_no_backend_crashed_ending_aborted_blocks` | no "terminated by signal" in the server log over the scenarios |
 | `test_no_failed_assertion_ending_aborted_blocks` | no "TRAP: failed Assert" in the server log over the scenarios |
+
+## 408. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table
+
+The twin of `test/system_columns.sh`, with the same 103 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. `INSERT` and `UPDATE ... RETURNING xmin` give the writer's id, at the top and in a savepoint, as an ORM's concurrency token needs. An AFTER ROW trigger's first read finds the row its own statement wrote. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
+
+Removal proof, measured on PG 18 in both harnesses with the same red sets. Each mutant was a clean build:
+
+- Main's source (M0): 49 red. No premise is among them.
+- Group xmins read under the catalog snapshot, not the scan's: 3 red. They are the REPEATABLE READ arm and the two trigger arms, whose fallback then loses `SnapshotSelf`.
+- `HeapTupleHeaderGetXmin` instead of the raw xmin: 1 red, the frozen row group.
+- `source_xmin` ignored: 5 red, the three merging verbs, `compact_rewrite` and the recluster arm.
+- The custom scan's slot left virtual on PG 16+: 32 red.
+- The same on PG 15, measured on PG 15: 36 red.
+- `xmax`, `cmin` and `cmax` left to the virtual slot: 8 red.
+- No writer's id on the slot after `tuple_insert`, or after `tuple_update`: 1 red each, the RETURNING arm.
+- No fallback to this transaction's own groups: 2 red, the trigger arms.
+- No scan recorded on the slot in a parallel seq scan, a sample scan or `fetch_row_version`: 1 red each. The arms are Parallel Seq Scan, TABLESAMPLE and DELETE ... RETURNING.
+- An index fetch of a still-buffered row that does not set the buffer owner's id on the slot: 5 red, the Index Scan trigger arms and the UPDATE arm, which reads through an index fetch too. The owner's id not recorded at append: 7 red, those and the two kept-flush arms.
+- The reader's id, or the top transaction's, in place of the owner's: 1 red each, the EXCEPTION-block arm and the savepoint arm.
+- No id assigned before the append in `tuple_insert`, `multi_insert` or `tuple_update`: 1 red each, the savepoint, COPY and UPDATE arms. In `tuple_insert` the two kept-flush arms redden too, 3 red.
+- A kept flush (#1360) whose row group does not record the writer's id: 4 red, the kept-flush arms. Recording the top transaction's id instead: 2 red, the two whose writer is a savepoint. A trigger's EXCEPTION block that counts the table flushes the writer's buffer under the block, so the group's own xmin is the block's.
+
+The heap controls, the two tripwires and the crash count are never red, because no change to columnar can redden them.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_heap_has_three_xmins` | premise: heap's rows carry three xmins, one for each writing transaction |
+| `test_heap_statements_of_one_transaction_share_an_xmin` | premise: heap's three single-row statements of one transaction share one xmin |
+| `test_plan_of_the_read` | premise: the {shape} read of c is: {NODE[shape]} |
+| `test_xmin_is_heaps` | on columnar, {shape}, every row's xmin is the xmin heap gives the same id |
+| `test_xmax_cmin_cmax_are_0` | on columnar, {shape}, xmax, cmin and cmax are 0 on every row |
+| `test_filter_on_xmin` | on columnar, {shape}, a filter on xmin finds exactly the 1000 rows of the second transaction |
+| `test_heap_filter_on_xmin` | premise: on heap, a filter on xmin finds exactly the 1000 rows of the second transaction |
+| `test_aggregate_over_xmin` | on columnar, an aggregate over xmin through the default plan counts the three transactions |
+| `test_heap_noop_update_gives_a_new_xmin` | premise: on heap, an UPDATE that changes no value still gives the row a new xmin |
+| `test_columnar_noop_update_gives_the_updaters_xmin` | on columnar, an UPDATE that changes no value gives the row the updater's xmin, as heap does |
+| `test_own_uncommitted_row` | on columnar, a row read in the transaction that wrote it carries that transaction's xmin |
+| `test_guard_after_another_update` | on {t}, an UPDATE guarded by the xmin read before another transaction updated the row changes nothing |
+| `test_guard_on_an_unchanged_row` | on {t}, an UPDATE guarded by the xmin of a row nobody changed since changes it |
+| `test_heap_savepoints_carry_four_xmins` | premise: on heap, the four rows written at the top, in s, in t after ROLLBACK TO, and in u carry four xmins |
+| `test_rolled_back_savepoint_row_is_gone` | premise: on heap and on columnar, the row of a rolled-back savepoint is gone |
+| `test_savepoint_rows_carry_the_subtransactions_xmin` | on columnar, rows written in released savepoints carry each subtransaction's xmin, as heap's do |
+| `test_parallel_copy_premise` | premise: parallel_copy's 2000 rows outlive the caller's ROLLBACK, loaded through more than one worker transaction |
+| `test_parallel_copy_rows_carry_the_workers_xmins` | on columnar, rows loaded by parallel_copy carry the xmins of the worker transactions that committed them, never the aborted caller's |
+| `test_import_parquet_premise` | premise: import_parquet loaded 100 rows into columnar |
+| `test_import_parquet_rows_carry_the_callers_xmin` | on columnar, rows loaded by import_parquet carry the xmin of the transaction that called it, as heap's INSERT rows do |
+| `test_import_arrow_premise` | premise: import_arrow loaded 100 rows into columnar |
+| `test_import_arrow_rows_carry_the_callers_xmin` | on columnar, rows loaded by import_arrow carry the xmin of the transaction that called it, as heap's INSERT rows do |
+| `test_parallel_copy_dedup_premise` | premise: parallel_copy with dedup loaded 2000 rows through more than one worker transaction, and the caller aborted |
+| `test_parallel_copy_dedup_rows_carry_the_workers_xmins` | on columnar, rows loaded by parallel_copy with dedup carry the xmins of committed worker transactions, never the aborted caller's |
+| `test_parallel_copy_dedup_repeat_changes_no_xmin` | on columnar, a repeat parallel_copy with dedup of the same file changes no row's xmin |
+| `test_set_options_and_rename_keep_xmin` | on columnar, set_options, RENAME COLUMN and a VACUUM FULL of pgcolumnar.row_group leave every row's xmin as it was |
+| `test_repeatable_read_premise` | premise: another session's compact_rewrite rewrote groups of c while the reader's transaction was open |
+| `test_repeatable_read_keeps_its_xmin` | on columnar, a REPEATABLE READ reader reads the same xmin before and after another session's compact_rewrite commits |
+| `test_cursor_open_refuses_the_rewrite_and_keeps_xmin` | on columnar, with a cursor open in the transaction, compact_rewrite is refused (55006) and the row's xmin read again is unchanged |
+| `test_recluster_merges_three_groups` | premise: recluster merges mc's three groups, each from its own transaction, into one |
+| `test_merged_group_reports_the_newest_xmin` | on columnar, after recluster merged three transactions' groups, every row reports the newest of their xmins |
+| `test_tripwire_on_conflict_do_update` | tripwire (#2094): INSERT ... ON CONFLICT DO UPDATE on an existing key is refused (0A000); when it is not, xmax must stop being 0 for the updated row, see RETURNING (xmax = 0) AS inserted |
+| `test_tripwire_for_update` | tripwire (#2095): SELECT ... FOR UPDATE is refused (0A000); when it is not, a locked row's xmax must be the locker's xid |
+| `test_heap_vacuum_full_keeps_xmin` | premise: on heap, VACUUM FULL keeps a row's xmin |
+| `test_columnar_vacuum_gives_the_rewriters_xmin` | on columnar, after pgcolumnar.vacuum, every row's xmin is the rewriting transaction's |
+| `test_columnar_vacuum_guard_changes_nothing` | on columnar, after pgcolumnar.vacuum, an UPDATE guarded by the xmin read before it changes nothing |
+| `test_rewrite_verb_rewrote` | premise: {vname} rewrote the row groups of its table |
+| `test_rewrite_verb_xmin` | on columnar, after {vname}, every row reports {what} |
+| `test_returning_xmin_on_heap_premise` | premise: on heap, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards |
+| `test_returning_xmin_on_columnar` | on columnar, INSERT and UPDATE ... RETURNING xmin give the writer's id, a savepoint's own id inside one, and the row's xmin afterwards, as on heap |
+| `test_trigger_scan_plans_premise` | premise: the trigger's read of tg_c is a Custom Scan by default and a Seq Scan with the custom scan off |
+| `test_trigger_first_read_on_heap_premise` | premise: on heap, an AFTER ROW trigger's first read of xmin gives the inserting transaction's id, the row's xmin afterwards |
+| `test_trigger_first_read_on_columnar_custom_scan` | on columnar, through the custom scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap |
+| `test_trigger_first_read_on_columnar_seq_scan` | on columnar, through a Seq Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap |
+| `test_trigger_index_scan_plan_premise` | premise: with the other scans off, as the trigger sets them, its read of ix_c is an Index Scan on the primary key |
+| `test_trigger_index_scan_on_heap_premise` | premise: on heap, an AFTER ROW trigger's first read of xmin through an Index Scan gives the inserting transaction's id, inside an EXCEPTION block too |
+| `test_trigger_index_scan_on_columnar` | on columnar, through an Index Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap |
+| `test_trigger_index_scan_in_exception_block_on_columnar` | on columnar, through an Index Scan inside an EXCEPTION block, that read gives the inserting transaction's id, not the block's own, as on heap |
+| `test_trigger_index_scan_first_rows_on_heap_premise` | premise: on heap, the trigger's Index Scan read of the first row of a savepoint gives the savepoint's id, and of a COPY row and an UPDATE's new version the transaction's, each the row's later xmin |
+| `test_trigger_index_scan_first_row_of_savepoint_on_columnar` | on columnar, the trigger's Index Scan read of the first row a savepoint wrote, before it had an id, gives the savepoint's id, the row's later xmin, as on heap |
+| `test_trigger_index_scan_copy_row_on_columnar` | on columnar, the trigger's Index Scan read of a row COPY wrote, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap |
+| `test_trigger_index_scan_update_new_version_on_columnar` | on columnar, an AFTER UPDATE trigger's Index Scan read of the new version, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap |
+| `test_trigger_kept_flush_on_heap_premise` | premise: on heap, a trigger's EXCEPTION block that counts the table and then reads the row's xmin gives the inserting transaction's id, in a block that commits and in one that rolls back, each the row's later xmin |
+| `test_trigger_kept_flush_block_commits_on_columnar` | on columnar, a trigger's EXCEPTION block that counts the table, flushing the writer's buffer under the block, and its read of the row's xmin gives the inserting transaction's id, not the block's, and so does the row's later xmin |
+| `test_trigger_kept_flush_block_rolls_back_on_columnar` | on columnar, the same read in an EXCEPTION block that then rolls back gives the inserting transaction's id, not the aborted block's, and so does the row's later xmin |
+| `test_trigger_kept_flush_savepoint_writer_on_heap_premise` | premise: on heap, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table gives the savepoint's id, not the top transaction's, in a block that commits and in one that rolls back, each the row's later xmin |
+| `test_trigger_kept_flush_savepoint_writer_block_commits_on_columnar` | on columnar, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table, flushing the buffer under the block, gives the savepoint's id, not the top transaction's or the block's, and so does the row's later xmin |
+| `test_trigger_kept_flush_savepoint_writer_block_rolls_back_on_columnar` | on columnar, the same savepoint writer's row read in an EXCEPTION block that then rolls back gives the savepoint's id, not the top transaction's or the aborted block's, and so does the row's later xmin |
+| `test_parallel_seq_scan_premise` | premise: the parallel read of pp_c is a Parallel Seq Scan |
+| `test_parallel_seq_scan_digest` | on columnar, a Parallel Seq Scan gives heap's id:xmin digest |
+| `test_tablesample_premise` | premise: TABLESAMPLE SYSTEM (100) on pp_c is a Sample Scan |
+| `test_tablesample_digest` | on columnar, TABLESAMPLE SYSTEM (100) gives heap's id:xmin digest |
+| `test_delete_returning_on_heap_premise` | premise: on heap, DELETE ... RETURNING xmax gives the deleting transaction's id |
+| `test_delete_returning_on_columnar` | on columnar, DELETE ... RETURNING xmin gives heap's value, and xmax 0 where heap gives the deleter's id |
+| `test_no_backend_crashed_reading_system_columns` | no backend was terminated by a signal while reading system columns |

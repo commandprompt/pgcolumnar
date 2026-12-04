@@ -35,6 +35,20 @@ true until the next version shipped.
   or a page index was read. docs/limitations.md, docs/sql-reference.md.
   `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
 
+- `xmin`, `xmax`, `cmin` and `cmax` can be read from a columnar table (#2101).
+  Each read failed with 0A000 "cannot retrieve a system column in this context",
+  through every scan, the custom scan included. `xmin` is the ID of the
+  transaction or subtransaction that wrote the row, read from its row group under
+  the scan's own snapshot. After a merging rewrite it is the newest `xmin` among
+  the merged rows, and after a full rewrite the rewriter's. `INSERT` and `UPDATE
+  ... RETURNING xmin` give the writer's ID, as an ORM's concurrency token needs,
+  and an AFTER ROW trigger finds the row its own statement wrote. `xmax`, `cmin`
+  and `cmax` are 0. A scan that reads `xmin` costs about 0.05 µs a row more than one
+  that reads a user column. When a trigger's read below the writer flushes its
+  rows early (#1360), `pgcolumnar.row_group.source_xmin` records the writer, as
+  it records the source of a rewrite's rows (#2166). docs/limitations.md.
+  `test/system_columns.sh` and `test_system_columns.py`.
+
 - `export_arrow` writes the Arrow IPC file format, `read_arrow` reads an Arrow
   file in place, and `import_arrow` and `read_arrow` read from object storage
   (#2121). The export wrote the stream format only, which
@@ -137,6 +151,7 @@ true until the next version shipped.
   leaves. `test/index_concurrently.sh` and `test_index_concurrently.py`;
   `am_contracts` now pins a valid index from `CREATE INDEX CONCURRENTLY` where it
   pinned the refusal.
+
 - Hive partition columns are inferred from the path, by `read_parquet` and the
   Parquet foreign table (#2107, the 1.0-alpha6 roadmap item). Over a tree written
   as `year=2024/region=eu/part-0.parquet`, a `region` declared in the column list

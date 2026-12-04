@@ -70,7 +70,8 @@ extern void PgColumnarGetSortedInfo(uint64 storageId, int64 *firstGroup,
 									int64 *lastGroup, List **sortByNames,
 									char **sortedKind);
 
-extern void PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg);
+extern void PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg,
+										TransactionId writerXid);
 
 extern void PgColumnarInsertColumnChunkRow(const NativeColumnChunkMetadata *cc);
 
