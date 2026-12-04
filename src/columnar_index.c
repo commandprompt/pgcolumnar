@@ -153,12 +153,12 @@ PgColumnarIndexInsertBegin(Relation rel, bool enforceConstraints)
 		 * skipping an indisready index loses them rather than avoiding a
 		 * double insert.
 		 *
-		 * Not reachable through CREATE INDEX CONCURRENTLY today, because
-		 * pgcolumnar_index_validate_scan is unsupported and the build fails
-		 * before the index becomes valid. It is reachable as debris: a failed
-		 * concurrent build leaves the index ready but invalid until someone
-		 * drops or reindexes it, and in that state an ordinary INSERT
-		 * maintains it while this path would not.
+		 * Reachable through CREATE INDEX CONCURRENTLY: from phase 2 the index
+		 * is ready but not yet valid, and a write that validate's reference
+		 * snapshot does not see reaches the index only through this insert.
+		 * Reachable as debris too: a failed concurrent build leaves
+		 * the index ready but invalid until someone drops or reindexes it, and
+		 * in that state an ordinary INSERT maintains it, so this path must.
 		 */
 		if (!irel->rd_index->indisready)
 		{

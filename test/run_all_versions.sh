@@ -138,6 +138,7 @@ SUITES=(
 	import_exclusion
 	import_export_privilege
 	index_am_support
+	index_concurrently
 	index_delete_liveness
 	index_fetch_needed_columns
 	index_fetch_penalty_crossover
@@ -282,6 +283,7 @@ SUITES=(
 	parquet_export_codecs
 	parquet_export_stats
 	parquet_float16
+	parquet_hive_partitioning
 	parquet_import
 	parquet_level_bounds
 	parquet_level_width
