@@ -7,6 +7,11 @@ repo_url: https://github.com/commandprompt/pgcolumnar
 repo_name: commandprompt/pgcolumnar
 edit_uri: edit/main/docs/
 
+# docs/agents/ configures the coding agents' skills (see CLAUDE.md); it is not
+# user documentation, so the site leaves it out.
+exclude_docs: |
+  agents/
+
 copyright: >
   pgColumnar is released under the MIT License. PostgreSQL is a trademark of the
   PostgreSQL Community Association of Canada.

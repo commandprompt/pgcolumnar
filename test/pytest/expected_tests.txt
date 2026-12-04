@@ -3132,17 +3132,29 @@ guard_tests 931
 # the function's query is a Parallel Seq Scan in workers, and the UPDATE calling it runs and answers as serially.
 # restated after the merge of origin/main 8483d495 (#2300, #2302, #2308): 7032 + 2 = 7034.
 # restated after the merge of origin/main 4dde928f (#2305, #2307): 7063 + 2 = 7065.
+# cluster_tests 8145 -> 8187 for #2107's 42 tests in the new test_parquet_hive_partitioning.py: Hive partition columns
+# inferred from the path by read_parquet(path, hive_partitioning) and the foreign table option (pyarrow md5s, percent
+# decoding, the null marker, a bad cast naming the file, a missing key, a key colliding with a file column, a key above
+# the glob's root, with and without a backslash escape, pruning on inferred columns, the s3:// prefix and glob), by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8187 -> 8197 for #2107's 10 tests in test_parquet_hive_partitioning.py under #2109's binding: an
+# inferred partition column under name binding with the list in another order, match_by name_ci and position with
+# hive_partitioning, the foreign table with both options, and the partition-key collision under name and name_ci,
+# by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8197 -> 8201 for #2338 B1: 4 in test_objstore_listing.py, an exact S3:// key read through
+# read_parquet (one more parameter), with hive_partitioning on, through a foreign table, and the HV004 refusal of an
+# exact-key root's own dt= under S3:// as under s3://. By collection.
+# cluster_tests 8201 -> 8205 for the #2338 review: 4 in test_objstore_listing.py, a plain HTTP fixture premise and an
+# exact HTTP:// key read with hive off, with hive on, and refused 42703 with dt listed, under HTTP:// and Http:// as
+# under http://. By collection.
 # cluster_tests 8145 -> 8274 for #2319's 129 tests in the new test_cursor_rewrite_in_use.py: two premises, an
 # arm per verb that it runs and moves or drops rows with no cursor open (9), for each of nine verbs under four cursor shapes a plan premise,
 # the 55006 refusal and the refusal naming the table (108), a CLOSE control per verb (9) and the crash count, by
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 8145 -> 8193 for #2117's 46 tests in the new test_arrow_import_codec.py, one per check: eight
-# premises on the fixtures, LZ4_FRAME and ZSTD bodies in the stream and file formats with buffers stored raw behind
-# -1, a ZSTD frame without a content size, pyarrow's default Feather output, dictionaries of strings, int64s and dates
-# with NULLs, every index type, a delta and a replacement, nested dictionaries, the fourteen malformed files and the
-# crash count; and 2 in test_arrow_import.py, whose two refusal arms now assert the values import, each in a test of
-# its own so one red cannot hide the other. By collection over the cluster files (the complement of NO_CLUSTER, as
-# ci.yml derives it).
+# restated after the merge of origin/main adff2e31 (#2346): 8205 + 129 = 8334.
+# restated after the merge of origin/main 6c098a75 (#2338): 8334 + 58 (#2341's test_index_concurrently.py and the
+# tests it adds to existing files; no cluster test file changed on both sides) = 8392.
+# restated by jdatcmd onto d65b2be2: 8392 + 61 (this branch's tests) = 8453.
 # cluster_tests 8193 -> 8272 for #2121: 72 tests in three new files, one per check, 20 in test_arrow_file_format.py
 # (the IPC file format export: magic, footer schema and Blocks against the messages, pyarrow open_file and feather
 # with the stream's md5, the two-argument call unchanged, format refusals), 28 in test_arrow_read.py (read_arrow on
@@ -3155,16 +3167,7 @@ guard_tests 931
 # cluster_tests 8272 -> 8280: 8 real-S3 arms in test_arrow_remote.py (#1798's PGC_S3_INTEGRATION_* store, Garage):
 # upload, restart, an s3:// stream and pyarrow's LZ4 file imported, export_arrow byte for byte, a 404, and the
 # virtual-host pair. They decline without the store, as expected_unrunnable.txt lists. By collection.
-# cluster_tests 8193 -> 8203 for the #2340 review's 10 tests in test_arrow_import_codec.py: a buffer that claims more
-# than its field can read for the batch's row count is refused before anything is decompressed (a 4-row int64
-# column, 8 columns whose 16 buffers each claim 2^28 bytes, a string's data past its last offset, a list's elements,
-# a DictionaryBatch's values) with their premise; a body padded to 64 bytes, a zero-row batch included, imports; a
-# fifth buffer no field reads is not decompressed (its premise, the import, and the backend's peak memory). By
-# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# restated after the merge of origin/main adff2e31 (#2345, #2346): 8274 + 48 + 10 = 8332.
-# cluster_tests 8332 -> 8335 for the #2340 re-review: 3 in test_arrow_import_codec.py, two LZ4_FRAME over-claims (a
-# 4-row int64 column, and 8 int64 columns) and their premise. By collection.
-# restated after the merge of #2340's head cbb3b02e (main adff2e31): 8280 + 142 = 8422.
 # restated for #2343's over-claim arms (#2340's bound through the IPC file format and object storage):
 # 8422 + 5 (test_arrow_read.py) + 9 (test_arrow_remote.py, 4 of them opt-in real-S3 arms) = 8436.
-cluster_tests 8436
+# restated after the merge of origin/main e6bd1775 (#2340, #2338, #2341): 8453 + 101 (this branch's tests: 72 + 4 + 3 + 8 + 5 + 9) = 8554.
+cluster_tests 8554
