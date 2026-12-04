@@ -452,6 +452,7 @@ behaviour, the source of that number is named.
 - [404. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly](#404-test_partitioned_entry_pointspy-entry-points-that-need-a-columnar-table-refuse-a-partitioned-one-clearly)
 - [405. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute](#405-test_iceberg_fdw_projectionpy-and-test_parquet_skip_indexpy-the-projection-mask-is-indexed-by-attribute)
 - [406. test_trigger_buffered_rows.py: a row trigger deletes or updates a row its own statement inserted](#406-test_trigger_buffered_rowspy-a-row-trigger-deletes-or-updates-a-row-its-own-statement-inserted)
+- [407. test_utility_aborted_block.py: COMMIT or ROLLBACK of an aborted transaction block passes through the utility hook](#407-test_utility_aborted_blockpy-commit-or-rollback-of-an-aborted-transaction-block-passes-through-the-utility-hook)
 
 ## 1. How to read a test in here
 
@@ -17791,3 +17792,29 @@ Removal proof, in both harnesses on PG 18 with cassert, with the same names red 
 | `test_premise_default_plan` | premise: on 150,000 analyzed rows the trigger's DELETE plans an Index Scan with no setting changed |
 | `test_default_plan_deletes_new` | at that default plan an after-insert trigger deletes NEW: the issue's reproduction |
 | `test_no_backend_crashed_over_the_trigger_shapes` | no "terminated by signal" in the server log over the module |
+
+## 407. test_utility_aborted_block.py: COMMIT or ROLLBACK of an aborted transaction block passes through the utility hook
+
+The twin of `test/utility_aborted_block.sh`, with the same 34 check names, one test per check (#2358). In an aborted transaction block PostgreSQL still runs the statements that end it -- `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `PREPARE TRANSACTION` and `ROLLBACK TO SAVEPOINT` -- through ProcessUtility, with `IsTransactionState()` false. Since #2115 the utility hook looked the access method up first (`PgColumnarOptionsBefore` -> `PgColumnarAmOid`), and whenever the cached oid was empty -- in a database without the extension, after a `DROP EXTENSION` earlier in the block, or after another session changed `pg_am` while the block was open -- that catalog lookup failed relcache's `Assert(IsTransactionState())` on an assert-enabled server, and the postmaster restarted every backend. The hook now passes a statement run outside a live transaction straight through. Three private databases: `uab_noext` (library preloaded, no extension), `uab_ext` (extension created; each scenario a fresh backend, then the same with another session running `CREATE ACCESS METHOD` inside the block) and `uab_drop` (extension dropped inside the block). Controls show a pgcolumnar option in `CREATE TABLE ... WITH` and `ALTER TABLE ... SET` is still stored inside a block, after an aborted block, and after `ROLLBACK TO SAVEPOINT`.
+
+Removal proof on PG 18 with assertions, the same names red in both harnesses: the guard removed, which is main's hook, 20 (every `uab_noext`, `uab_drop` and other-session arm, the crash count and the assertion count); on main 0bf0fc13 the first 27 checks gave 14. Mutants, each red in both harnesses with the same names: the guard narrowed to `COMMIT` and `END` (14), the guard widened to every statement inside a transaction block (2: the in-block controls), the guard placed after `PgColumnarOptionsBefore` (20), and the guard returning without running the statement (26). A release build survives the defect, reading `pg_am` in the aborted transaction, so the arms are red only with assertions; green on PG 15, 16, 17, 18, 18 with assertions and 19.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_aborted_block_reader_reports_a_clean_step`, `test_the_aborted_block_reader_reports_a_failed_steps_sqlstate` | premises: the scenario reader prints a clean step's value, and a failed step's SQLSTATE before running the next |
+| `test_the_library_is_preloaded` | premise: `pgcolumnar` is in `shared_preload_libraries` |
+| `test_max_prepared_transactions_is_above_zero` | premise: `max_prepared_transactions` is above zero, so `PREPARE TRANSACTION` is not refused for want of slots |
+| `test_only_the_extension_databases_have_the_access_method` | premise: `uab_noext` has no pgcolumnar access method, `uab_ext` and `uab_drop` have one |
+| `test_the_statement_ends_an_aborted_block_and_the_session_goes_on` | in `uab_noext` and `uab_ext`, each of `COMMIT`, `END`, `ROLLBACK`, `ABORT` and `PREPARE TRANSACTION` ends a block aborted by 42P01, and the session answers the next query |
+| `test_rollback_to_savepoint_ends_an_aborted_subtransaction` | in `uab_noext` and `uab_ext`, `ROLLBACK TO SAVEPOINT` ends an aborted subtransaction and the block answers the next query |
+| `test_the_statement_ends_a_block_aborted_after_another_session_changed_pg_am` | in `uab_ext`, each of the five ends a block aborted by 42P01 after another session's `CREATE ACCESS METHOD`, whose invalidation empties the cached oid, and the session answers the next query |
+| `test_rollback_to_savepoint_ends_a_subtransaction_aborted_after_another_session_changed_pg_am` | the same for `ROLLBACK TO SAVEPOINT` |
+| `test_the_statement_ends_a_block_aborted_after_drop_extension` | in `uab_drop`, each of the five ends a block aborted by 22012 after a `DROP EXTENSION` that succeeded, and the access method is still there afterwards |
+| `test_rollback_to_savepoint_ends_a_subtransaction_aborted_after_drop_extension` | the same for `ROLLBACK TO SAVEPOINT` over a savepoint holding the `DROP EXTENSION` |
+| `test_create_with_options_inside_a_transaction_block` | inside a transaction block, `CREATE TABLE ... WITH (stripe_row_limit = 1000)` stores the option |
+| `test_create_with_options_after_an_aborted_block` | after an aborted block ends, `CREATE TABLE ... WITH (stripe_row_limit = 2000)` in the same session stores the option |
+| `test_alter_set_after_rollback_to_savepoint` | after `ROLLBACK TO SAVEPOINT`, `ALTER TABLE ... SET (stripe_row_limit = 3000)` in the same block stores the option |
+| `test_no_backend_crashed_ending_aborted_blocks` | no "terminated by signal" in the server log over the scenarios |
+| `test_no_failed_assertion_ending_aborted_blocks` | no "TRAP: failed Assert" in the server log over the scenarios |

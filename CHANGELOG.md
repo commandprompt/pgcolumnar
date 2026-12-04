@@ -1091,6 +1091,19 @@ true until the next version shipped.
   the relation's type, as `drop_projection` does: a role that does not own the
   table was told whether it was columnar.
 
+- A `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `PREPARE TRANSACTION` or `ROLLBACK
+  TO SAVEPOINT` that ends an aborted transaction block no longer aborts the
+  backend on a server built with assertions (#2358). Since #2115 the utility
+  hook looked the access method up in the catalog before anything else, and
+  in an aborted block, where no catalog read is allowed, that failed
+  `Assert(IsTransactionState())` and the postmaster restarted every backend.
+  It happened in any database without the extension while the library was
+  preloaded (`BEGIN; INSERT INTO nosuch VALUES (1); COMMIT;` was enough),
+  after a `DROP EXTENSION` earlier in the block, and in a database with the
+  extension when another session changed `pg_am` while the block was open. A release build read the
+  catalog in the aborted transaction and went on. The hook now passes a
+  statement run outside a live transaction straight through.
+  `test/utility_aborted_block.sh` and `test_utility_aborted_block.py`.
 - A row trigger can delete or update a row its own statement inserted when the
   trigger's statement reaches it through an Index Scan (#2356). Row triggers run
   before the inserting statement flushes its write buffer, and the Index Scan
