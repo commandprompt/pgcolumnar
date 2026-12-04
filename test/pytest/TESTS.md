@@ -4276,6 +4276,9 @@ the SQLSTATE through `psql -v VERBOSITY=sqlstate`.
 | `test_a_role_with_select_still_reads` | THE CONTROL: a bar that refused everyone is not a fix |
 | `test_a_policy_restricted_caller_is_refused` | RLS, as `0A000` rather than a phrase |
 | `test_the_acl_is_checked_before_rls_so_no_privilege_discloses_no_rls_state` | the second ordering |
+| `test_the_write_helpers_premises` | premise, run by the role itself: `t_prjdml` holds SELECT, INSERT, UPDATE and DELETE on its table and does not own it, and the table declares one projection |
+| `test_a_non_owner_with_full_dml_grants_is_refused` | `add_projection` and `drop_projection` refuse that role with `42501`: their owner check, which no DML grant satisfies |
+| `test_the_refused_write_helper_did_no_work` | and the refused call declared no projection, or left the declared one in place |
 
 The second is a correction `src/columnar_vacuum.c` records being made in review. Neither
 had a test in either harness.
@@ -4294,6 +4297,13 @@ Five mutations, each asserted to apply at both call sites before the run:
 
 The fourth row is the one that says the ordering arms measure an ordering rather than the
 presence of a check. The fifth is the disclosure itself, printed.
+
+The write helpers' arms came with #2348's review. That change moved `add_projection`'s
+owner check ahead of its type check, and no arm on an ordinary columnar table held the
+check. Removal proof, a `make clean` build on PG 18 with assertions, the same names red in
+both harnesses: without `add_projection`'s `PgColumnarRequireTableOwnerByOid` call, its two
+arms go red, and the role declares a projection. Without `drop_projection`'s, its two go
+red, and the role drops one.
 
 ## 36. test_compare_to_bash.py: the parity tool reads the NAME
 
@@ -17300,9 +17310,11 @@ Removal proof, in both harnesses on PG 18, with the same checks red in each: mai
 
 ## 397. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly
 
-The twin of `test/partitioned_entry_points.sh`, with the same 24 check names (#2337). A partitioned table has no storage of its own. `pgcolumnar.stats`, `sort_status`, `maintenance_due` and `analyze` failed with 42809 from inside a PL/pgSQL body, with no hint. `pgcolumnar.expire` failed with 55000 "has no declared retention", with a hint to declare one that `set_options` refuses. Each now refuses with 42809, says the relation is a partitioned table, and hints to call it on each partition, naming `pg_partition_tree` over the schema-qualified table and no function. The privilege checks still run first. A partitioned index and a view, which have no storage either but are not partitioned tables, keep the old 42809 "is not a columnar table" with no partition hint. Every partition `expire` is refused over holds rows past its own retention, so a refusal that came after the work would drop them. `analyze` needs PostgreSQL 18, so its two checks run from 18. The checks on a parent `USING pgcolumnar`, with and without a retention default, run from 17.
+The twin of `test/partitioned_entry_points.sh`, with the same 84 check names (#2337, #2348). A partitioned table has no storage of its own. `pgcolumnar.stats`, `sort_status`, `maintenance_due` and `analyze` failed with 42809 from inside a PL/pgSQL body, with no hint. `pgcolumnar.expire` failed with 55000 "has no declared retention", with a hint to declare one that `set_options` refuses. Each now refuses with 42809, says the relation is a partitioned table, and hints to call it on each partition, naming `pg_partition_tree` over the schema-qualified table and no function. The privilege checks still run first. A partitioned index and a view, which have no storage either but are not partitioned tables, keep the old 42809 "is not a columnar table" with no partition hint. Every partition `expire` is refused over holds rows past its own retention, so a refusal that came after the work would drop them. `analyze` needs PostgreSQL 18, so its two checks run from 18. The checks on a parent `USING pgcolumnar`, with and without a retention default, run from 17.
 
 Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's source reddens the 7 refusals and the hint check. With no refusal in `get_storage_id`, the 4 that reach it and the hint check go red. With no refusal in `expire`, its 3 go red. A refusal that spares a parent with an access method of its own reddens the 2 `USING pgcolumnar` arms. A refusal ahead of `expire`'s owner check reddens that privilege arm. A refusal ahead of `get_storage_id`'s SELECT check reddens its privilege arm. An unqualified table name in the hint reddens the 7 refusals and the hint check. A helper that refuses everything but a plain table or a matview reddens the partitioned-index and view arms.
+
+#2348 adds the 14 verbs and exports that called a partitioned table only "not a columnar table": `compact`, `compact_rewrite`, `merge_small_groups`, `vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`, `recluster_hilbert`, `truncate`, `export_parquet`, `export_arrow`, `add_projection` and `column_extent`, and `drop_projection`, which joined them in review. Each is checked four ways: on a heap parent, on a parent `USING pgcolumnar` (from 17), for a role refused by the verb's own privilege or ownership check, and on a plain heap table, which keeps its old 42809 with no partition hint. The exports check `pg_write_server_files` before the table, so their privilege arms use a role that holds it and may not read the table, which reaches their SELECT check. Removal proof, in both harnesses on PG 18 with assertions: with each verb's refusal removed, its 28 refusal arms go red. With each refusal moved ahead of the verb's privilege check, all 14 privilege arms go red, and among them `add_projection`'s, whose type check main ran before its ownership check. A helper that refuses every non-columnar relation reddens the 14 plain-heap arms and the partitioned-index and view arms. For `drop_projection`: the source before its refusal reddens its 2 refusal arms, its refusal moved ahead of its ownership check reddens its privilege arm, and the over-refusing helper reddens its plain-heap arm too.
 
 ### Every test
 
@@ -17332,3 +17344,7 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 | `test_the_parent_holds_no_retention_default` | premise: the parent USING pgcolumnar holds no retention default, and its partition holds its own |
 | `test_expire_refuses_a_parent_with_no_retention_default` | expire on a parent USING pgcolumnar with no retention default is refused the same way, not as a table with no declared retention |
 | `test_that_partition_keeps_its_rows` | and its partition, whose rows are all past its own retention, keeps every row |
+| `test_verb_refuses_a_partitioned_table[verb]` | VERB on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition |
+| `test_verb_privilege_comes_first[verb]` | a role that may not use the partitioned table gets 42501 from VERB, not the partition hint; for the exports, a role that may write server files but not read it |
+| `test_verb_keeps_its_refusal_of_a_plain_heap_table[verb]` | VERB on a plain heap table keeps its 42809 refusal, with no partition hint |
+| `test_verb_refuses_a_parent_using_pgcolumnar[verb]` | VERB on a parent USING pgcolumnar is refused the same way |

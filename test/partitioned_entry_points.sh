@@ -173,4 +173,83 @@ else
 	done
 fi
 
+# --- the 14 verbs and exports of #2348 ------------------------------------------
+# They refused a partitioned table with 42809 "is not a columnar table" and no hint.
+# Each now says the relation is a partitioned table and hints at its partitions, for a
+# heap parent and for a parent USING pgcolumnar, and each still runs its own privilege
+# or ownership check first. Their own table, so the rows above stay as they are.
+# drop_projection, the sibling of add_projection, joined them in #2348's review: it
+# checks ownership first and then refuses a partitioned table the same way.
+psql_run "CREATE TABLE q (ts timestamptz, v int, w int) PARTITION BY RANGE (ts);
+CREATE TABLE q1 PARTITION OF q FOR VALUES FROM ('2026-01-01') TO ('2026-02-01') USING pgcolumnar;
+INSERT INTO q SELECT '2026-01-01'::timestamptz + g * interval '1 minute', g, g % 7 FROM generate_series(1, 1000) g;
+CREATE ROLE pep_writer LOGIN;
+GRANT pg_write_server_files TO pep_writer;
+GRANT USAGE ON SCHEMA pgcolumnar TO pep_writer;"
+# The exports check pg_write_server_files before they look at the table, so a role
+# without it never reaches their SELECT check. pep_writer may write server files and
+# may not read q: its refusal is the SELECT check, which must come before the hint.
+VERBS=(
+	"compact|SELECT pgcolumnar.compact('%R')"
+	"compact_rewrite|SELECT pgcolumnar.compact_rewrite('%R')"
+	"merge_small_groups|SELECT pgcolumnar.merge_small_groups('%R')"
+	"vacuum|SELECT pgcolumnar.vacuum('%R')"
+	"vacuum_sorted|SELECT pgcolumnar.vacuum_sorted('%R', 'v')"
+	"cluster|SELECT pgcolumnar.cluster('%R', 'v')"
+	"cluster_hilbert|SELECT pgcolumnar.cluster_hilbert('%R', 'v', 'w')"
+	"recluster|SELECT pgcolumnar.recluster('%R', 'v')"
+	"recluster_hilbert|SELECT pgcolumnar.recluster_hilbert('%R', 'v', 'w')"
+	"truncate|SELECT pgcolumnar.truncate('%R')"
+	"export_parquet|SELECT pgcolumnar.export_parquet('%R', '$PGC_WORKDIR/q_%R.parquet')"
+	"export_arrow|SELECT pgcolumnar.export_arrow('%R', '$PGC_WORKDIR/q_%R.arrow')"
+	"add_projection|SELECT pgcolumnar.add_projection('%R', 'pj_%R', ARRAY['v'])"
+	"drop_projection|SELECT pgcolumnar.drop_projection('%R', 'pj_%R')"
+	"column_extent|SELECT * FROM pgcolumnar.column_extent('%R', 'v')"
+)
+verb_sql() { local t="${1#*|}"; echo "${t//%R/$2}"; }
+for vs in "${VERBS[@]}"; do
+	verb="${vs%%|*}"
+	check "$verb on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition" \
+		"$(refusal postgres "$(verb_sql "$vs" q);" q)" "42809|partitioned:yes|hint:yes"
+done
+for vs in "${VERBS[@]}"; do
+	verb="${vs%%|*}"
+	case "$verb" in
+	export_*)
+		check "a role that may write server files but not read the partitioned table gets 42501 from $verb, not the partition hint" \
+			"$(refusal pep_writer "$(verb_sql "$vs" q);" q)" "42501|partitioned:no|hint:no" ;;
+	*)
+		check "a role that may not use the partitioned table gets 42501 from $verb, not the partition hint" \
+			"$(refusal pep_peon "$(verb_sql "$vs" q);" q)" "42501|partitioned:no|hint:no" ;;
+	esac
+done
+# A plain heap table has storage and is no partitioned table: every verb keeps its
+# old refusal, 42809 with no partition hint. The projection verbs and column_extent word
+# theirs differently, so the message itself is not compared here.
+psql_run "CREATE TABLE h (ts timestamptz, v int, w int);"
+for vs in "${VERBS[@]}"; do
+	verb="${vs%%|*}"
+	out="$(not_columnar "$(verb_sql "$vs" h);" h)"
+	check "$verb on a plain heap table keeps its 42809 refusal, with no partition hint" \
+		"${out%%|*}|${out##*|}" "42809|partition-hint:no"
+done
+if [ "$PGC_MAJOR" -ge 17 ]; then
+	psql_run "CREATE TABLE qu (ts timestamptz, v int, w int) PARTITION BY RANGE (ts) USING pgcolumnar;
+CREATE TABLE qu1 PARTITION OF qu FOR VALUES FROM ('2026-01-01') TO ('2026-02-01');
+INSERT INTO qu SELECT '2026-01-01'::timestamptz + g * interval '1 minute', g, g % 7 FROM generate_series(1, 500) g;"
+	for vs in "${VERBS[@]}"; do
+		verb="${vs%%|*}"
+		check "$verb on a parent USING pgcolumnar is refused the same way" \
+			"$(refusal postgres "$(verb_sql "$vs" qu);" qu)" "42809|partitioned:yes|hint:yes"
+	done
+else
+	for vs in "${VERBS[@]}"; do
+		verb="${vs%%|*}"
+		arm="$verb on a parent USING pgcolumnar is refused the same way"
+		check_skip "$arm" \
+			"SKIP  $arm (a partitioned table cannot carry an access method before PG17; this server is $PGC_MAJOR)" \
+			"partitioned relam needs PG17+"
+	done
+fi
+
 pgc_summary

@@ -3145,4 +3145,8 @@ guard_tests 931
 # cluster_tests 8166 -> 8169 for #2347's B1 round: test_partitioned_entry_points.py collects 24 (a partitioned index
 # and a view keep the old refusal, and a premise on their relkinds).
 # restated after the merge of origin/main adff2e31 (#2346): 8274 + 24 (test_partitioned_entry_points.py) = 8298.
-cluster_tests 8298
+# cluster_tests 8298 -> 8354 for #2348: test_partitioned_entry_points.py collects 80 (was 24), the 14 verbs and
+# exports on a heap parent, on a parent USING pgcolumnar, with a refused role and on a plain heap table.
+# cluster_tests 8354 -> 8363 for #2351's review: test_projection_privilege.py collects 17 (was 12), the write helpers refuse a
+# non-owner holding every DML grant, and test_partitioned_entry_points.py collects 84 (was 80), drop_projection.
+cluster_tests 8363

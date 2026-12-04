@@ -1221,6 +1221,7 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 	PgColumnarRequireNoRowSecurity(relid);
 
 	rel = table_open(relid, AccessShareLock);
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, AccessShareLock);
