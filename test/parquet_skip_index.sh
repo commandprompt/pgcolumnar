@@ -89,9 +89,15 @@ q "CREATE COLLATION IF NOT EXISTS ci (provider = icu, locale = 'und-u-ks-level2'
 
 EXA="EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)"
 # reading LABEL QUERY -> the number EXPLAIN (ANALYZE) prints after "LABEL: ", or "none"
+# A query that fails reads "QUERY_ERROR: <its first ERROR line>", never "none":
+# with q's stderr discarded, a failed EXPLAIN printed nothing, read as "none",
+# and passed every check that wants "none" (no page selection) or, through
+# removed, "0" (#2355 review, B1). The twin reads QUERY_ERROR the same way.
 reading() {
 	local out
-	out="$(q "$EXA $2")"
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -At -v ON_ERROR_STOP=1 -c "$EXA $2" 2>&1)" \
+		|| { printf 'QUERY_ERROR: %s\n' "$(grep -m1 'ERROR:' <<<"$out")"; return; }
 	grep -oE "$1: [0-9]+" <<<"$out" | head -1 | grep -oE '[0-9]+$' || echo "none"
 }
 skips() { reading "Row Groups Skipped" "$1"; }
@@ -295,6 +301,31 @@ check_text "page index: pad = 'p5' AND id < 3000 returns the full scan's rows" \
 	"$(rows pi "pad = 'p5' AND id < 3000")" "$(rows pih "pad = 'p5' AND id < 3000")"
 check_text "page index: a list column beside the predicate, id IN (5, 6), returns the full scan's rows" \
 	"$(rows pil "id IN (5, 6)")" "$(rows pilh "id IN (5, 6)")"
+
+# ---- the page index under a projection past a dropped column (#2353) ------------
+# The rows above select t::text, a whole-row reference that decodes every column.
+# Here the query names n and u, behind a dropped column, so the projection mask
+# is partial and the bound targets stop lining up with attribute numbers after
+# "gone". The page selection and the skipped-row walk must look each target up
+# by its attribute; looked up by target position they pick the wrong columns.
+psql_run "CREATE FOREIGN TABLE pid (id int8, gone int4, s text COLLATE \"C\", n int8, f float8, d date,
+                                    ts timestamp, u int4, pad text) SERVER pq OPTIONS (path '$W/pi.parquet');
+          ALTER FOREIGN TABLE pid DROP COLUMN gone;" >/dev/null
+PID_SEL="string_agg(id || ':' || coalesce(n::text, '-') || ':' || u, ',' ORDER BY id)"
+check_text "page index, dropped column before the projection: id BETWEEN 49990 AND 50010 skips pages" \
+	"$(positive "$(pages "SELECT n, u FROM pid WHERE id BETWEEN 49990 AND 50010")")" "yes"
+check_text "page index, dropped column before the projection: id BETWEEN 49990 AND 50010 reads n and u as the full scan does" \
+	"$(q "SELECT $PID_SEL FROM pid WHERE id BETWEEN 49990 AND 50010")" \
+	"$(q "SELECT $PID_SEL FROM pih WHERE id BETWEEN 49990 AND 50010")"
+# A page selection is made only when every decoded column is a flat scalar, and
+# that test too must find the list column by its attribute, past the dropped one.
+psql_run "CREATE FOREIGN TABLE pild (id int8, gone int4, tags int4[]) SERVER pq OPTIONS (path '$W/pil.parquet');
+          ALTER FOREIGN TABLE pild DROP COLUMN gone;" >/dev/null
+PILD_SEL="string_agg(id || ':' || coalesce(tags::text, '-'), ',' ORDER BY id)"
+check_text "page index, dropped column before a list column: with the list in the projection, no page selection is made" \
+	"$(pages "SELECT id, tags FROM pild WHERE id IN (5, 6)")" "none"
+check_text "page index, dropped column before a list column: id IN (5, 6) reads the list as the full scan does" \
+	"$(q "SELECT $PILD_SEL FROM pild WHERE id IN (5, 6)")" "$(q "SELECT $PILD_SEL FROM pilh WHERE id IN (5, 6)")"
 check_text "unsigned 32-bit read as bigint: u > 3000000000 returns the full scan's rows" \
 	"$(rows u32 "u > 3000000000")" "$(rows u32h "u > 3000000000")"
 
