@@ -3144,4 +3144,7 @@ guard_tests 931
 # cluster_tests 8197 -> 8201 for #2338 B1: 4 in test_objstore_listing.py, an exact S3:// key read through
 # read_parquet (one more parameter), with hive_partitioning on, through a foreign table, and the HV004 refusal of an
 # exact-key root's own dt= under S3:// as under s3://. By collection.
-cluster_tests 8201
+# cluster_tests 8201 -> 8205 for the #2338 review: 4 in test_objstore_listing.py, a plain HTTP fixture premise and an
+# exact HTTP:// key read with hive off, with hive on, and refused 42703 with dt listed, under HTTP:// and Http:// as
+# under http://. By collection.
+cluster_tests 8205

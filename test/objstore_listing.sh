@@ -26,6 +26,8 @@ python3 -c 'import pyarrow' 2>/dev/null || pgc_skip pyarrow "pyarrow is required
 S3_PORT="$(pgc_pick_free_port "$PGC_AUX_PORT_LO" "$PGC_AUX_PORT_HI")"
 S3_LOG="$PGC_WORKDIR/s3.log"
 SRV_PID=""
+HTTP_PORT="$(pgc_pick_free_port "$PGC_AUX_PORT_LO" "$PGC_AUX_PORT_HI")"
+HTTP_SRV_PID=""
 AKID="PGCTESTKEYID"
 SECRET="pgctest-secret-shhh"
 REGION="pgc-test-1"
@@ -33,6 +35,7 @@ BUCKET="pgc-bucket"
 
 listing_teardown() {
 	[ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
+	[ -n "$HTTP_SRV_PID" ] && kill "$HTTP_SRV_PID" 2>/dev/null
 	pgc_teardown
 }
 trap listing_teardown EXIT INT TERM
@@ -179,6 +182,14 @@ for _ in $(seq 1 50); do
 	grep -q READY "$PGC_WORKDIR/s3_server.out" 2>/dev/null && break; sleep 0.1
 done
 check "premise: fixture up" "$(grep -c READY "$PGC_WORKDIR/s3_server.out" 2>/dev/null)" "1"
+# the same directory over plain, unsigned HTTP, for the http:// exact-key arms
+python3 "$(dirname "${BASH_SOURCE[0]}")/objstore_http_server.py" \
+	--dir "$PGC_WORKDIR" --port "$HTTP_PORT" --log "$PGC_WORKDIR/http.log" > "$PGC_WORKDIR/http_server.out" 2>&1 &
+HTTP_SRV_PID=$!
+for _ in $(seq 1 50); do
+	grep -q READY "$PGC_WORKDIR/http_server.out" 2>/dev/null && break; sleep 0.1
+done
+check "premise: the plain HTTP fixture is up" "$(grep -c READY "$PGC_WORKDIR/http_server.out" 2>/dev/null)" "1"
 
 pg_restart_env "AWS_ENDPOINT_URL='http://127.0.0.1:$S3_PORT'" \
 	"AWS_ACCESS_KEY_ID='$AKID'" "AWS_SECRET_ACCESS_KEY='$SECRET'" "AWS_REGION='$REGION'" \
@@ -253,6 +264,22 @@ check "an upper-case scheme exact key S3://.../_landing/a.parquet reads as s3://
 check "with hive_partitioning on, an upper-case scheme exact key S3://.../hive/dt=2026-01-01/part.parquet reads as s3:// does" \
 	"s3 $(qe "SELECT count(*), sum(id) FROM pgcolumnar.read_parquet('s3://$BUCKET/hive/dt=2026-01-01/part.parquet', hive_partitioning => true) AS t(id int8);" | tr '|' ' '), S3 $(rpqu_hive 'hive/dt=2026-01-01/part.parquet')" \
 	"s3 3 6, S3 3 6"
+
+# An http(s):// exact key goes through the same comparison: its scheme folds in
+# the root and not in the file path, so only http:// itself was ever covered.
+HKEY="127.0.0.1:$HTTP_PORT/$BUCKET/hive/dt=2026-01-01/part.parquet"
+rph() {	# rph SCHEME HIVE -> rows and sum of the exact key read through SCHEME
+	qe "SELECT count(*), sum(id) FROM pgcolumnar.read_parquet('$1://$HKEY', hive_partitioning => $2) AS t(id int8);" | tr '|' ' '
+}
+check "an upper-case scheme exact key HTTP://.../hive/dt=2026-01-01/part.parquet reads as http:// does, with hive_partitioning off" \
+	"http $(rph http false), HTTP $(rph HTTP false), Http $(rph Http false)" "http 3 6, HTTP 3 6, Http 3 6"
+check "an upper-case scheme exact key HTTP://.../hive/dt=2026-01-01/part.parquet reads as http:// does, with hive_partitioning on" \
+	"http $(rph http true), HTTP $(rph HTTP true), Http $(rph Http true)" "http 3 6, HTTP 3 6, Http 3 6"
+hhint() {	# hhint SCHEME -> how a hive-off read naming dt in its column list is refused
+	refusal_of "SELECT count(*) FROM pgcolumnar.read_parquet('$1://$HKEY') AS t(id int8, dt date)" "dt" " naming dt"
+}
+check "with hive_partitioning off and dt in the column list, an upper-case HTTP:// exact key is refused as http:// is" \
+	"http $(hhint http), HTTP $(hhint HTTP), Http $(hhint Http)" "http 42703 naming dt, HTTP 42703 naming dt, Http 42703 naming dt"
 
 # ---- #1785: an exact key that holds *, ? or [ reads that object -------------
 # `*`, `?` and `[` are legal in an S3 key. A key that holds one is looked up

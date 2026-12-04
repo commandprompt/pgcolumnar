@@ -427,6 +427,7 @@ def osl(pgc_cluster):
         (bucket / d).mkdir(parents=True)
     r = {}
     srv = None
+    http_srv = None
     cluster = None
     datadir = work / "data"
     try:
@@ -451,6 +452,17 @@ def osl(pgc_cluster):
                 break
             time.sleep(0.1)
         r["fixture up"] = str(out.read_text(errors="replace").count("READY") if out.is_file() else 0)
+        # the same directory over plain, unsigned HTTP, for the http:// exact-key arms
+        http_port = pick_port(30)
+        hout = work / "http_server.out"
+        http_srv = subprocess.Popen([sys.executable, str(TEST / "objstore_http_server.py"), "--dir", str(work),
+                                     "--port", str(http_port), "--log", str(work / "http.log")],
+                                    stdout=open(hout, "w"), stderr=subprocess.STDOUT)
+        for _ in range(50):
+            if hout.is_file() and "READY" in hout.read_text(errors="replace"):
+                break
+            time.sleep(0.1)
+        r["http fixture up"] = str(hout.read_text(errors="replace").count("READY") if hout.is_file() else 0)
 
         datadir.mkdir()
         log = str(work / "server.log")
@@ -501,6 +513,17 @@ def osl(pgc_cluster):
                                   f"'{sch}://{BUCKET}/hive/dt=2026-01-01/part.parquet', hive_partitioning => true) "
                                   "AS t(id int8)")
             for sch in ("s3", "S3"))
+        # an http(s):// exact key goes through the same comparison
+        hkey = f"127.0.0.1:{http_port}/{BUCKET}/hive/dt=2026-01-01/part.parquet"
+        for hive in ("false", "true"):
+            r["http exact " + hive] = ", ".join(
+                f"{sch} " + _row(dsn, f"SELECT count(*), sum(id) FROM pgcolumnar.read_parquet("
+                                      f"'{sch}://{hkey}', hive_partitioning => {hive}) AS t(id int8)")
+                for sch in ("http", "HTTP", "Http"))
+        r["http exact hint"] = ", ".join(
+            f"{sch} " + _refusal(dsn, f"SELECT count(*) FROM pgcolumnar.read_parquet('{sch}://{hkey}') "
+                                      "AS t(id int8, dt date)", "dt", " naming dt")
+            for sch in ("http", "HTTP", "Http"))
 
         # #1785: an exact key that holds *, ? or [ is looked up literally first
         for scheme, sub in LITERAL_READS:
@@ -661,9 +684,10 @@ def osl(pgc_cluster):
     finally:
         if cluster is not None:
             _pg_ctl(cluster, ["-D", str(datadir), "-m", "immediate", "-w", "stop"], {})
-        if srv is not None:
-            srv.kill()
-            srv.wait()
+        for s in (srv, http_srv):
+            if s is not None:
+                s.kill()
+                s.wait()
         shutil.rmtree(work, ignore_errors=True)
 
 
@@ -879,6 +903,31 @@ def test_with_hive_on_an_upper_case_scheme_exact_key_reads_as_lower_case_does(re
         expect.text(r["hive exact"], "s3 3 6, S3 3 6",
                     "with hive_partitioning on, an upper-case scheme exact key "
                     "S3://.../hive/dt=2026-01-01/part.parquet reads as s3:// does")
+
+
+def test_the_plain_http_fixture_is_up(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["http fixture up"], "1", "premise: the plain HTTP fixture is up")
+
+
+@pytest.mark.parametrize("hive", ["off", "on"])
+def test_an_upper_case_http_exact_key_reads_as_lower_case_does(request, expect, hive):
+    """#2338 review: an http(s):// exact key keeps HTTP:// in its file path while the
+    root folds it; a fold limited to s3:// survived every s3 arm."""
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["http exact " + {"off": "false", "on": "true"}[hive]], "http 3 6, HTTP 3 6, Http 3 6",
+                    "an upper-case scheme exact key HTTP://.../hive/dt=2026-01-01/part.parquet reads as "
+                    f"http:// does, with hive_partitioning {hive}")
+
+
+def test_an_upper_case_http_exact_key_with_dt_listed_is_refused_as_lower_case(request, expect):
+    r = _readings(request, expect)
+    if r is not None:
+        expect.text(r["http exact hint"], "http 42703 naming dt, HTTP 42703 naming dt, Http 42703 naming dt",
+                    "with hive_partitioning off and dt in the column list, an upper-case HTTP:// exact key "
+                    "is refused as http:// is")
 
 
 def test_a_foreign_table_on_an_upper_case_scheme_exact_key_reads(request, expect):
