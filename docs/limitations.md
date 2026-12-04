@@ -1505,6 +1505,11 @@ refuses a decimal for a `numeric` declared without a precision or with one
 above 38, with SQLSTATE 42804. To import such a column, declare the target
 as `numeric(p,s)` with `p` up to 38, or cast the column to string first.
 `import_arrow` does not read a Null-type column into any column.
+`import_arrow` reads an Arrow body compressed with LZ4 or ZSTD only when the
+extension was built with that library. Without it, a file compressed with
+that codec is refused with SQLSTATE 0A000, and the message names the codec
+(#2117). To import such a file, rewrite it with `compression='uncompressed'`,
+or build the extension with the library.
 
 | Type | Arrow export | Parquet export | Arrow import | Parquet import |
 | --- | --- | --- | --- | --- |
