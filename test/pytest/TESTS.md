@@ -442,6 +442,7 @@ behaviour, the source of that number is named.
 - [394. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#394-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
 - [395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys](#395-test_cluster_key_typespy-cluster-and-recluster-accept-text-uuid-and-numeric-keys)
 - [396. test_cursor_rewrite_in_use.py: a verb that moves or retires row groups refuses a table an open cursor reads](#396-test_cursor_rewrite_in_usepy-a-verb-that-moves-or-retires-row-groups-refuses-a-table-an-open-cursor-reads)
+- [397. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned](#397-test_current_ofpy-update-and-delete--where-current-of-change-exactly-the-row-a-columnar-cursor-returned)
 
 ## 1. How to read a test in here
 
@@ -17296,3 +17297,46 @@ Removal proof, in both harnesses on PG 18, with the same checks red in each: mai
 | `test_after_close_the_verb_runs_in_the_same_transaction[cluster]` | after CLOSE, pgcolumnar.cluster runs in the same transaction and keeps the live rows |
 | `test_after_close_the_verb_runs_in_the_same_transaction[cluster_hilbert]` | after CLOSE, pgcolumnar.cluster_hilbert runs in the same transaction and keeps the live rows |
 | `test_no_backend_crashed_under_the_cursor_refusals` | no backend terminated by signal during the scenarios |
+
+## 397. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned
+
+The twin of `test/current_of.sh`, with the same 84 check names (#2100). `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` on a columnar table failed with 0A000 "get latest tid is not supported yet", and `currtid2()` failed the same way: the access method's `tuple_get_latest_tid` callback was unimplemented, and a TID scan for `CURRENT OF` calls it. The callback now leaves the TID where it is, because a columnar row keeps no link to its updated version. The danger is the wrong row, not the error. So each plan shape (the custom scan, Seq Scan, Index Scan, Index Only Scan, Bitmap Heap Scan) runs one cursor over a heap table and a columnar table, with a premise for the plan, and the row the cursor last returned must be the row that changed, and only it, after 1, 1500 and ABSOLUTE 2345 fetches. Under the index shapes it must also be heap's row. Backward fetches, DELETE, a projection, late materialization on and off, a cursor not on a row, and a PL/pgSQL loop are covered too. Three differences from heap are pinned, each against a heap premise: a second positioned UPDATE at one position changes nothing; at READ COMMITTED, one after another session updated the row and committed changes nothing; and `currtid2()` returns the TID it is given. At REPEATABLE READ both refuse with 40001.
+
+Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's source reddens 34 checks, every positioned change on columnar and every `currtid2` arm that returns a row. A callback that moves the TID to the next row number reddens the same 34. A callback that makes the TID invalid crashes the backend on an assertion, which the crash-count check catches in both.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_plan_over_columnar` | premise: the {shape} cursor over columnar is: {want} |
+| `test_plan_over_heap` | premise: the {shape} cursor over heap is: {want} |
+| `test_forward_heap` | premise: on heap, {shape}, after '{f}', UPDATE ... WHERE CURRENT OF changes exactly the row last fetched |
+| `test_forward_columnar` | on columnar, {shape}, after '{f}', UPDATE ... WHERE CURRENT OF changes exactly the row last fetched |
+| `test_forward_heaps_row` | on columnar, {shape}, after '{f}', it is heap's row too |
+| `test_backward_heap` | premise: on heap, index, after '{f}', UPDATE ... WHERE CURRENT OF changes exactly the row last fetched |
+| `test_backward_columnar_index` | on columnar, index, after '{f}', UPDATE ... WHERE CURRENT OF changes heap's row, and only it |
+| `test_backward_custom_scroll` | on columnar, the custom scan under SCROLL, after '{f}', the cursor is not updatable (24000) |
+| `test_backward_seq` | on columnar, a plain Seq Scan, after '{f}', refuses the backward fetch (0A000) |
+| `test_no_row_changed_by_the_refused_cursors` | after the refused cursors, no columnar row was changed |
+| `test_delete_heap` | premise: on heap, {shape}, DELETE ... WHERE CURRENT OF deletes exactly the row last fetched |
+| `test_delete_columnar` | on columnar, {shape}, DELETE ... WHERE CURRENT OF deletes exactly the row last fetched |
+| `test_rows_restored_after_the_deletes` | after the DELETE arms and their restore, columnar holds 3000 rows, each id once |
+| `test_two_expressions` | on columnar, a cursor reading two expressions, after 1234 rows, updates exactly the row last fetched |
+| `test_late_materialization` | on columnar, with late materialization {lm}, a cursor filtering on v, after 500 rows, updates exactly the row last fetched |
+| `test_before_the_first_fetch` | on {t}, UPDATE ... WHERE CURRENT OF before the first FETCH is refused (24000) |
+| `test_after_the_last_row` | on {t}, UPDATE ... WHERE CURRENT OF after the last row is refused (24000) |
+| `test_plpgsql_loop` | on {t}, a PL/pgSQL loop over a cursor updates exactly rows 10, 11 and 12 through WHERE CURRENT OF |
+| `test_second_update_heap` | premise: on heap, a second UPDATE ... WHERE CURRENT OF at one position changes the new version again |
+| `test_second_update_columnar` | on columnar, a second UPDATE ... WHERE CURRENT OF at one position changes nothing, without an error |
+| `test_concurrent_heap` | premise: on heap, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF changes its new version |
+| `test_concurrent_columnar` | on columnar, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF changes nothing, and the other session's value stays |
+| `test_concurrent_repeatable_read` | on {t}, at REPEATABLE READ, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the other session's value stays |
+| `test_currtid2_heap_live` | premise: on heap, currtid2 returns a live row's own ctid |
+| `test_currtid2_columnar_live` | on columnar, currtid2 returns a live row's own ctid |
+| `test_currtid2_heap_offset_0` | premise: on heap, currtid2 refuses a ctid with offset 0, which is no row (22023) |
+| `test_currtid2_columnar_offset_0` | on columnar, currtid2 refuses a ctid with offset 0 the same way (22023) |
+| `test_currtid2_columnar_offset_past_the_block` | on columnar, currtid2 refuses an offset past the last a columnar block holds (22023) |
+| `test_currtid2_privilege` | on columnar, currtid2 by a role that may not read the table is refused (42501) |
+| `test_currtid2_heap_after_update` | premise: on heap, currtid2 of an updated row's old ctid returns its new ctid |
+| `test_currtid2_columnar_after_update` | on columnar, currtid2 of an updated row's old ctid returns that old ctid |
+| `test_no_backend_crashed_during_the_cursors` | no backend was terminated by a signal during the cursors |

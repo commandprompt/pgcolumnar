@@ -3136,4 +3136,4 @@ guard_tests 931
 # arm per verb that it runs and moves or drops rows with no cursor open (9), for each of nine verbs under four cursor shapes a plan premise,
 # the 55006 refusal and the refusal naming the table (108), a CLOSE control per verb (9) and the crash count, by
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 8274
+cluster_tests 8358
