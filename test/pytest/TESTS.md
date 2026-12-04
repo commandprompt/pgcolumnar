@@ -454,6 +454,7 @@ behaviour, the source of that number is named.
 - [406. test_trigger_buffered_rows.py: a row trigger deletes or updates a row its own statement inserted](#406-test_trigger_buffered_rowspy-a-row-trigger-deletes-or-updates-a-row-its-own-statement-inserted)
 - [407. test_utility_aborted_block.py: COMMIT or ROLLBACK of an aborted transaction block passes through the utility hook](#407-test_utility_aborted_blockpy-commit-or-rollback-of-an-aborted-transaction-block-passes-through-the-utility-hook)
 - [408. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table](#408-test_system_columnspy-xmin-xmax-cmin-and-cmax-on-a-columnar-table)
+- [409. test_partitioned_entry_points.py: read_projection, reconstruct_via_projection and import_arrow refuse a partitioned table with a hint](#409-test_partitioned_entry_pointspy-read_projection-reconstruct_via_projection-and-import_arrow-refuse-a-partitioned-table-with-a-hint)
 
 ## 1. How to read a test in here
 
@@ -17914,3 +17915,24 @@ The heap controls, the two tripwires and the crash count are never red, because 
 | `test_delete_returning_on_heap_premise` | premise: on heap, DELETE ... RETURNING xmax gives the deleting transaction's id |
 | `test_delete_returning_on_columnar` | on columnar, DELETE ... RETURNING xmin gives heap's value, and xmax 0 where heap gives the deleter's id |
 | `test_no_backend_crashed_reading_system_columns` | no backend was terminated by a signal while reading system columns |
+
+## 409. test_partitioned_entry_points.py: read_projection, reconstruct_via_projection and import_arrow refuse a partitioned table with a hint
+
+Fourteen tests added to `test_partitioned_entry_points.py`, two parameters each of the four `test_verb_*` tests and six new tests, the twins of the checks the same change adds to `test/partitioned_entry_points.sh`, by the same names (#2352). The suite now holds 98 checks. `read_projection` and `reconstruct_via_projection` answered a partitioned table with 42809 "is not a columnar table" and no hint, and checked the relation's type before SELECT. They now check SELECT, then refuse a partitioned table with the helper the verbs of #2348 use: 42809, "is a partitioned table", the DETAIL and the `pg_partition_tree` hint. Their EXECUTE is revoked from PUBLIC, so the peon role is granted it, and its refusal is the SELECT check. `import_arrow` answered "is not a columnar table" too. It now refuses a partitioned table as `import_parquet` does, 42809 "cannot import into relation" with the DETAIL "It has no storage of its own.", and a hint that says to import into each partition, names `pg_partition_tree` over the schema-qualified table, and names the `INSERT` from `pgcolumnar.read_arrow` that routes each row to its partition. Its privilege arm uses a role that holds `pg_read_server_files` and may not insert into the table, which reaches its INSERT check. A plain heap table keeps the old refusals with no partition hint. The checks on a parent `USING pgcolumnar` run from 17.
+
+Removal proof, in both harnesses on PG 18 with assertions, with the same names red in each. Main's source reddens the 6 refusal arms and the 2 projection privilege arms. Each projection reader without its refusal reddens its 2 refusal arms, and its refusal moved ahead of its SELECT check reddens its privilege arm. `import_arrow` without its refusal, with the refusal's hint dropped, or with the refusal testing for a partitioned index, reddens its 2 refusal arms. Its refusal moved ahead of its INSERT check reddens its privilege arm. A refusal that refuses every non-columnar relation reddens `import_arrow`'s plain-heap arm, and the shared helper doing the same reddens the 2 projection readers' plain-heap arms.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_verb_refuses_a_partitioned_table[verb]` (two more parameters: read_projection, reconstruct_via_projection) | VERB on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition |
+| `test_verb_privilege_comes_first[verb]` (two more parameters: read_projection, reconstruct_via_projection) | a role that may not use the partitioned table gets 42501 from VERB, not the partition hint |
+| `test_verb_keeps_its_refusal_of_a_plain_heap_table[verb]` (two more parameters: read_projection, reconstruct_via_projection) | VERB on a plain heap table keeps its 42809 refusal, with no partition hint |
+| `test_verb_refuses_a_parent_using_pgcolumnar[verb]` (two more parameters: read_projection, reconstruct_via_projection) | VERB on a parent USING pgcolumnar is refused the same way |
+| `test_import_arrow_reads_the_partition_file` | premise: the Arrow file of the partition q1 imports its 1000 rows into a columnar table |
+| `test_import_arrow_refuses_a_partitioned_table` | import_arrow on a partitioned table is refused as import_parquet refuses it, 42809 with no storage of its own, with a hint at its partitions and read_arrow |
+| `test_import_arrow_privilege_comes_first` | a role that may read server files but not insert into the partitioned table gets 42501 from import_arrow, not the partition hint |
+| `test_import_arrow_keeps_its_refusal_of_a_plain_heap_table` | import_arrow on a plain heap table keeps its 42809 refusal as not a columnar table, with no partition hint |
+| `test_read_arrow_routes_the_rows` | premise: read_arrow routes the file's rows to the partition of q, as the hint says |
+| `test_import_arrow_refuses_a_parent_using_pgcolumnar` | import_arrow on a parent USING pgcolumnar is refused the same way |

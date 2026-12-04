@@ -971,11 +971,6 @@ pgcolumnar_read_projection(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("set-valued function called in context that cannot accept a set")));
 
-	if (!PgColumnarIsColumnarRelation(relid))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not a columnar table", get_rel_name(relid))));
-
 	/*
 	 * SELECT on the BASE relation, checked before a single row is read (#562).
 	 *
@@ -1003,6 +998,18 @@ pgcolumnar_read_projection(PG_FUNCTION_ARGS)
 
 	/* RLS after the ACL check, matching core's ordering (#563). */
 	PgColumnarRequireNoRowSecurity(relid);
+
+	/*
+	 * The relation's type after the privilege checks, so a role that may not
+	 * read it learns nothing about it. A partitioned table is refused with the
+	 * hint that names its partitions (#2352); before, the type came first and
+	 * called one "not a columnar table".
+	 */
+	PgColumnarRefusePartitioned(relid);
+	if (!PgColumnarIsColumnarRelation(relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is not a columnar table", get_rel_name(relid))));
 
 	rel = table_open(relid, AccessShareLock);
 	/* persist pending base + projection writes so this read sees them */
@@ -1178,11 +1185,6 @@ pgcolumnar_reconstruct_via_projection(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("set-valued function called in context that cannot accept a set")));
 
-	if (!PgColumnarIsColumnarRelation(relid))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not a columnar table", get_rel_name(relid))));
-
 	/*
 	 * SELECT on the BASE relation, checked before a single row is read (#562).
 	 *
@@ -1210,6 +1212,18 @@ pgcolumnar_reconstruct_via_projection(PG_FUNCTION_ARGS)
 
 	/* RLS after the ACL check, matching core's ordering (#563). */
 	PgColumnarRequireNoRowSecurity(relid);
+
+	/*
+	 * The relation's type after the privilege checks, so a role that may not
+	 * read it learns nothing about it. A partitioned table is refused with the
+	 * hint that names its partitions (#2352); before, the type came first and
+	 * called one "not a columnar table".
+	 */
+	PgColumnarRefusePartitioned(relid);
+	if (!PgColumnarIsColumnarRelation(relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is not a columnar table", get_rel_name(relid))));
 
 	rel = table_open(relid, AccessShareLock);
 	PgColumnarFlushWriteStateForRelation(relid);

@@ -211,6 +211,13 @@
 16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[add_projection]
 16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[drop_projection]
 16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[column_extent]
+# And #2352: read_projection, reconstruct_via_projection and import_arrow on a pgcolumnar partitioned parent.
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[read_projection]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[reconstruct_via_projection]
+15 test_partitioned_entry_points.py::test_import_arrow_refuses_a_parent_using_pgcolumnar
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[read_projection]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[reconstruct_via_projection]
+16 test_partitioned_entry_points.py::test_import_arrow_refuses_a_parent_using_pgcolumnar
 
 # Every major: pg_upgrade needs a SECOND, older major, named by
 # PGC_UPGRADE_FROM_PG_CONFIG, and the matrix runs one major at a time. A run that
