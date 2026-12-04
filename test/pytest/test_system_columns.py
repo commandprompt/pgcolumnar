@@ -904,6 +904,7 @@ BEGIN
 END $f$;
 CREATE TRIGGER kp AFTER INSERT ON kp_h FOR EACH ROW EXECUTE FUNCTION kp_f();
 CREATE TRIGGER kp AFTER INSERT ON kp_c FOR EACH ROW EXECUTE FUNCTION kp_f();
+CREATE TABLE kp_mark (t text, id int);
 """
 
 
@@ -949,6 +950,49 @@ def test_trigger_kept_flush_block_commits_on_columnar(sc, expect):
 def test_trigger_kept_flush_block_rolls_back_on_columnar(sc, expect):
     expect.text(_kept_case(sc["dsn"], "kp_c", 2, -1), "in rolled-back block: read=ins, later=ins",
                 "on columnar, the same read in an EXCEPTION block that then rolls back gives the inserting transaction's id, not the aborted block's, and so does the row's later xmin")
+
+
+# B5 (OffgridwithJD, #2354): a savepoint writer, so the top transaction's id
+# cannot stand in for the writer's. Its id comes from a heap marker row.
+@functools.lru_cache(maxsize=None)
+def _kept_sp_case(dsn, t, i, v):
+    _kp_setup(dsn)
+    err = ""
+    top = ""
+    with psycopg.connect(dsn) as c:
+        try:
+            c.execute("SAVEPOINT s")
+            c.execute(f"INSERT INTO kp_mark VALUES ('{t}', {i})")
+            c.execute(f"INSERT INTO {t} VALUES ({i}, {v})")
+            c.execute("RELEASE s")
+            top = str(c.execute("SELECT txid_current()").fetchone()[0])
+            c.commit()
+        except psycopg.Error as e:
+            err = query_error(e.diag.message_primary or "")
+            c.rollback()
+    sp = _one(dsn, f"SELECT xmin FROM kp_mark WHERE t = '{t}' AND id = {i}")
+    tag = _one(dsn, f"SELECT tag FROM kp_log WHERE t = '{t}' AND id = {i}")
+    x = _one(dsn, f"SELECT x FROM kp_log WHERE t = '{t}' AND id = {i}")
+    row = _one(dsn, f"SELECT xmin FROM {t} WHERE id = {i}")
+    if sp and sp != top and x == sp and row == sp:
+        return f"{tag}: read=sp, later=sp, sp not top"
+    return f"{tag}: savepoint [{sp}], top [{top}], read [{x}], later [{row}]: {err}"
+
+
+def test_trigger_kept_flush_savepoint_writer_on_heap_premise(sc, expect):
+    got = f"{_kept_sp_case(sc['dsn'], 'kp_h', 3, 1)}|{_kept_sp_case(sc['dsn'], 'kp_h', 4, -1)}"
+    expect.text(got, "in block: read=sp, later=sp, sp not top|in rolled-back block: read=sp, later=sp, sp not top",
+                "premise: on heap, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table gives the savepoint's id, not the top transaction's, in a block that commits and in one that rolls back, each the row's later xmin")
+
+
+def test_trigger_kept_flush_savepoint_writer_block_commits_on_columnar(sc, expect):
+    expect.text(_kept_sp_case(sc["dsn"], "kp_c", 3, 1), "in block: read=sp, later=sp, sp not top",
+                "on columnar, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table, flushing the buffer under the block, gives the savepoint's id, not the top transaction's or the block's, and so does the row's later xmin")
+
+
+def test_trigger_kept_flush_savepoint_writer_block_rolls_back_on_columnar(sc, expect):
+    expect.text(_kept_sp_case(sc["dsn"], "kp_c", 4, -1), "in rolled-back block: read=sp, later=sp, sp not top",
+                "on columnar, the same savepoint writer's row read in an EXCEPTION block that then rolls back gives the savepoint's id, not the top transaction's or the aborted block's, and so does the row's later xmin")
 
 
 # ---- B3: the scans no other arm reads xmin through

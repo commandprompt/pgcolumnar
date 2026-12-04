@@ -3727,8 +3727,9 @@ row_group_tuple_source(HeapTuple tuple, TupleDesc tupdesc)
 
 /*
  * PgColumnarGroupsSourceXmin
- *		The newest source among `groups` (#2166): for each, its source_xmin when a
- *		rewrite wrote it, else the xmin of its row_group row, a frozen one counting
+ *		The newest source among `groups` (#2166): for each, its source_xmin when
+ *		one is set (by a rewrite, or by a kept flush, #1360), else the xmin of
+ *		its row_group row, a frozen one counting
  *		as older than any snapshot. Read under SnapshotSelf, so this transaction's
  *		own groups count with this transaction's xids, the newest there can be.
  */

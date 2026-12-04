@@ -584,6 +584,35 @@ check "on columnar, a trigger's EXCEPTION block that counts the table, flushing 
 	"$(kept_case kp_c 1 1)" "in block: read=ins, later=ins"
 check "on columnar, the same read in an EXCEPTION block that then rolls back gives the inserting transaction's id, not the aborted block's, and so does the row's later xmin" \
 	"$(kept_case kp_c 2 -1)" "in rolled-back block: read=ins, later=ins"
+# B5 (OffgridwithJD, #2354): with the writer at the top level, the top
+# transaction's id passes the arms above. A savepoint writer tells them apart:
+# its id, read from a heap marker it writes just before the insert, is heap's.
+psql_run "CREATE TABLE kp_mark (t text, id int);" >/dev/null
+kept_sp_case() {	# kept_sp_case TABLE ID V -> "TAG: read=sp, later=sp, sp not top" or what differed
+	local t=$1 id=$2 v=$3 out top sp tag x row
+	out="$(sess <<SQL
+BEGIN;
+SAVEPOINT s;
+INSERT INTO kp_mark VALUES ('$t', $id);
+INSERT INTO $t VALUES ($id, $v);
+RELEASE s;
+SELECT txid_current();
+COMMIT;
+SQL
+)"
+	top="$(grep -E '^[0-9]+$' <<<"$out" | tail -1)"
+	sp="$(q "SELECT xmin FROM kp_mark WHERE t = '$t' AND id = $id;")"
+	tag="$(q "SELECT tag FROM kp_log WHERE t = '$t' AND id = $id;")"; x="$(q "SELECT x FROM kp_log WHERE t = '$t' AND id = $id;")"
+	row="$(q "SELECT xmin FROM $t WHERE id = $id;")"
+	if [ -n "$sp" ] && [ "$sp" != "$top" ] && [ "$x" = "$sp" ] && [ "$row" = "$sp" ]; then echo "$tag: read=sp, later=sp, sp not top"
+	else echo "$tag: savepoint [$sp], top [$top], read [$x], later [$row]: $(grep -m1 ERROR <<<"$out")"; fi
+}
+check "premise: on heap, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table gives the savepoint's id, not the top transaction's, in a block that commits and in one that rolls back, each the row's later xmin" \
+	"$(kept_sp_case kp_h 3 1)|$(kept_sp_case kp_h 4 -1)" "in block: read=sp, later=sp, sp not top|in rolled-back block: read=sp, later=sp, sp not top"
+check "on columnar, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table, flushing the buffer under the block, gives the savepoint's id, not the top transaction's or the block's, and so does the row's later xmin" \
+	"$(kept_sp_case kp_c 3 1)" "in block: read=sp, later=sp, sp not top"
+check "on columnar, the same savepoint writer's row read in an EXCEPTION block that then rolls back gives the savepoint's id, not the top transaction's or the aborted block's, and so does the row's later xmin" \
+	"$(kept_sp_case kp_c 4 -1)" "in rolled-back block: read=sp, later=sp, sp not top"
 
 # --- B3: the scans no other arm reads xmin through. pp_h and pp_c get the same rows
 # from the same three transactions, so heap's id:xmin digest is the oracle.

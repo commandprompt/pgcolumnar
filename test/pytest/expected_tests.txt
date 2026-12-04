@@ -3185,4 +3185,4 @@ guard_tests 932
 # restated after the merge of origin/main cbd34ea2 (#2342): 8500 + 101 (this branch's tests: 72 + 4 + 3 + 8 + 5 + 9) = 8601.
 # restated by jdatcmd onto 0bf0fc13: 8601 + 89 (this branch's tests) = 8690.
 # restated by jdatcmd onto e79e3ee5: 8690 + 102 (this branch's tests) = 8792.
-cluster_tests 8792
+cluster_tests 8795

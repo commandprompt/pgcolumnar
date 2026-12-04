@@ -44,7 +44,9 @@ true until the next version shipped.
   ... RETURNING xmin` give the writer's ID, as an ORM's concurrency token needs,
   and an AFTER ROW trigger finds the row its own statement wrote. `xmax`, `cmin`
   and `cmax` are 0. A scan that reads `xmin` costs about 0.05 µs a row more than one
-  that reads a user column. docs/limitations.md.
+  that reads a user column. When a trigger's read below the writer flushes its
+  rows early (#1360), `pgcolumnar.row_group.source_xmin` records the writer, as
+  it records the source of a rewrite's rows (#2166). docs/limitations.md.
   `test/system_columns.sh` and `test_system_columns.py`.
 
 - `export_arrow` writes the Arrow IPC file format, `read_arrow` reads an Arrow
