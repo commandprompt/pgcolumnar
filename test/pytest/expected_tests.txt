@@ -3147,4 +3147,9 @@ guard_tests 931
 # cluster_tests 8201 -> 8205 for the #2338 review: 4 in test_objstore_listing.py, a plain HTTP fixture premise and an
 # exact HTTP:// key read with hive off, with hive on, and refused 42703 with dt listed, under HTTP:// and Http:// as
 # under http://. By collection.
-cluster_tests 8205
+# cluster_tests 8145 -> 8274 for #2319's 129 tests in the new test_cursor_rewrite_in_use.py: two premises, an
+# arm per verb that it runs and moves or drops rows with no cursor open (9), for each of nine verbs under four cursor shapes a plan premise,
+# the 55006 refusal and the refusal naming the table (108), a CLOSE control per verb (9) and the crash count, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# restated after the merge of origin/main adff2e31 (#2346): 8205 + 129 = 8334.
+cluster_tests 8334

@@ -973,6 +973,26 @@ true until the next version shipped.
 
 ### Fixed
 
+- `pgcolumnar.compact_rewrite`, `recluster`, `recluster_hilbert`,
+  `merge_small_groups`, `expire`, `vacuum`, `vacuum_sorted`, `cluster` and
+  `cluster_hilbert` refuse a table that an open cursor of the same session
+  still reads, with SQLSTATE 55006 (#2319). Each one retires row groups in the
+  transaction, and a cursor opened earlier in that transaction then read
+  wrong rows with no error: after `compact_rewrite` an Index Scan cursor
+  returned 2726 of 3000 rows and a Bitmap Heap Scan cursor returned one row
+  218 times. After `vacuum` a Seq Scan cursor failed with XX001. PostgreSQL's
+  `CLUSTER`, `VACUUM FULL` and `TRUNCATE` refuse an open cursor the same way.
+  Close the cursor first. A scan of the same statement counts as well, since
+  one still running when a group retires reads wrong rows too (2729 of 3000
+  through an Index Scan on main, with the verb called from a WHERE clause).
+  As with core's `TRUNCATE`, a statement whose scan of the table has already
+  finished, such as `SELECT (SELECT count(*) FROM t), pgcolumnar.vacuum('t')`,
+  is refused as well: run the verb as its own statement.
+  `pgcolumnar.compact()` is not refused: it retires only fully deleted groups,
+  and a cursor reads the same rows across it. docs/limitations.md.
+  `test/cursor_rewrite_in_use.sh` and `test_cursor_rewrite_in_use.py`;
+  `native_fetch_group_memo` and `native_vacuum_race` no longer call a verb in
+  a statement that reads the table.
 - A Parquet data page whose definition or repetition levels exceed the column's
   maximum is refused as corrupt (XX001) (#2332). The level decoder never compared
   a level with the maximum: a definition level above it read as NULL, or for a
@@ -1337,7 +1357,7 @@ true until the next version shipped.
   `recluster_hilbert` refuse too: they moved rows, so a deferred foreign-key
   or unique check skipped the moved row, and COMMIT stored an orphan row or a
   duplicate key with no error. `SET CONSTRAINTS ALL IMMEDIATE` fires the events
-  first. An open cursor on the table is still allowed: it reads every row.
+  first. An open cursor on the table is refused as well since #2319.
   docs/limitations.md. `test/rewrite_pending_triggers.sh` and
   `test_rewrite_pending_triggers.py`.
 - A row too big for a pgcolumnar table is refused before anything is written,
