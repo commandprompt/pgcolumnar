@@ -366,6 +366,7 @@ SUITES=(
 	tid_range_scan
 	tier_partition
 	timeseries_recipes
+	trigger_buffered_rows
 	truncate_cleanup
 	ttl_expire
 	type_matrix
@@ -373,6 +374,7 @@ SUITES=(
 	unique_conc
 	unlogged
 	update_conc
+	utility_aborted_block
 	vacuum_full
 	vacuum_lock_privilege
 	vacuum_retire_snapshot

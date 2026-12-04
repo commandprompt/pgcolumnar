@@ -3190,6 +3190,23 @@ pgcolumnar_tuple_complete_speculative(Relation rel, TupleTableSlot *slot,
 }
 
 /*
+ * pgcolumnar_flush_if_buffered
+ *		A delete mark needs the row group that covers its row, and a row this
+ *		backend still buffers has none: an AFTER INSERT trigger that deletes or
+ *		updates NEW through an index scan fetches it from the buffer, since the
+ *		inserting statement's flush comes at its ExecutorEnd, after its
+ *		triggers. Flush first, as a scan's scan_begin and the speculative
+ *		withdrawal do. Only for a buffered row, so an UPDATE whose new versions
+ *		are buffered does not write a row group per updated row.
+ */
+static void
+pgcolumnar_flush_if_buffered(Relation rel, uint64 rowNumber)
+{
+	if (PgColumnarRowIsBuffered(rel, rowNumber))
+		PgColumnarFlushWriteStateForRelation(RelationGetRelid(rel));
+}
+
+/*
  * pgcolumnar_tuple_delete
  *		Mark the row addressed by tid as deleted in the delete vector (spec 9). The
  *		stripe is not rewritten. The tid is the synthetic item pointer the scan
@@ -3200,6 +3217,8 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 {
 	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
 	TM_Result	conflict;
+
+	pgcolumnar_flush_if_buffered(rel, rowNumber);
 
 	/* issue #5: serialize on the row identity before marking it deleted */
 	if (PgColumnarRowWriteConflict(rel, tid, cid, wait, tmfd, &conflict))
@@ -3238,6 +3257,8 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	PgColumnarWriteState *writeState;
 	uint64		rowNumber;
 	TM_Result	conflict;
+
+	pgcolumnar_flush_if_buffered(rel, oldRowNumber);
 
 	/*
 	 * issue #5: serialize on the row identity before marking the old row
@@ -6018,6 +6039,30 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 	char	   *pubBefore = NULL;
 	PgColumnarOptionsWork *optWork;
 	bool		optSkip = false;
+
+	/*
+	 * Outside a live transaction, straight through (#2358). In an aborted
+	 * transaction block PostgreSQL still runs the statements that end it --
+	 * COMMIT, END, ROLLBACK, ABORT, PREPARE TRANSACTION and ROLLBACK TO
+	 * SAVEPOINT -- and only those, with IsTransactionState() false. pgcolumnar
+	 * has nothing to do for any of them, and everything below may read the
+	 * catalog: PgColumnarOptionsBefore looked the access method up first thing,
+	 * which on an assert build aborted the backend (relcache's
+	 * Assert(IsTransactionState())) and restarted the cluster, whenever the
+	 * cached oid was empty -- in a database without the extension, after a
+	 * DROP EXTENSION earlier in the block, or after another session changed
+	 * pg_am while the block was open.
+	 */
+	if (!IsTransactionState())
+	{
+		if (prev_process_utility_hook)
+			prev_process_utility_hook(pstmt, queryString, readOnlyTree, context,
+									  params, queryEnv, dest, qc);
+		else
+			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+									params, queryEnv, dest, qc);
+		return;
+	}
 
 	/*
 	 * Start from empty, but only for the OUTERMOST statement: a statement that
