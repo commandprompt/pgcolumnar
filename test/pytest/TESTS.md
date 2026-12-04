@@ -459,6 +459,7 @@ behaviour, the source of that number is named.
 - [411. test_import_triggers.py: import_arrow and import_parquet fire the triggers and check the foreign keys COPY FROM does](#411-test_import_triggerspy-import_arrow-and-import_parquet-fire-the-triggers-and-check-the-foreign-keys-copy-from-does)
 - [412. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar](#412-test_rollup_partitionedpy-rollups-over-a-partitioned-table-whose-partitions-are-columnar)
 - [413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned](#413-test_current_ofpy-update-and-delete--where-current-of-change-exactly-the-row-a-columnar-cursor-returned)
+- [414. test_parquet_codec_refusal.py: a Parquet codec this build cannot decode is refused by name](#414-test_parquet_codec_refusalpy-a-parquet-codec-this-build-cannot-decode-is-refused-by-name)
 
 ## 1. How to read a test in here
 
@@ -18192,3 +18193,29 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 | `test_currtid2_heap_after_update` | premise: on heap, currtid2 of an updated row's old ctid returns its new ctid |
 | `test_currtid2_columnar_after_update` | on columnar, currtid2 of an updated row's old ctid returns that old ctid |
 | `test_no_backend_crashed_during_the_cursors` | no backend was terminated by a signal during the cursors |
+
+## 414. test_parquet_codec_refusal.py: a Parquet codec this build cannot decode is refused by name
+
+The twin of `test/parquet_codec_refusal.sh`, with the same 15 check names (#2124, part 2). The reader decodes UNCOMPRESSED, SNAPPY, GZIP, ZSTD and LZ4_RAW pages, the last three only with their library. A column chunk in any other codec (BROTLI, LZO, the Hadoop-framed LZ4, or a number parquet.thrift does not define) failed as XX001 "could not decode Parquet column 0 in row group 0", which names neither the codec nor the file. It is now refused with 0A000, and the message names the file, the column and the codec. Only the columns a query reads are checked. So a foreign-table query that reads only `id` from a file whose `s` is BROTLI reads every row, and a SNAPPY file reads as a control. The files come from `test/craft_parquet_codec_refusal.py`. pyarrow writes the BROTLI and SNAPPY files. The LZO, LZ4 and codec 8 files are written uncompressed and their footer codec is rewritten, one byte each. Each premise reads the codec numbers from the file's own footer with the crafter's walker, not with the reader under test. The refusals run through `read_parquet`, the foreign table and `import_parquet`.
+
+Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's source, or the check removed, reddens the 7 refusals. Leaving out the file path reddens the same 7. Checking every leaf, read or not, reddens the `id`-only control. Refusing every codec but UNCOMPRESSED reddens the SNAPPY control. Naming codec 5 `LZ4_RAW` reddens the Hadoop LZ4 arm, and naming an undefined codec `?` reddens the codec 8 arm.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_brotli_column_file_stores_s_as_brotli` | premise: col_brotli.parquet stores id uncompressed and s as BROTLI |
+| `test_the_all_brotli_file_is_brotli_throughout` | premise: all_brotli.parquet stores every column as BROTLI |
+| `test_the_snappy_file_is_snappy` | premise: snappy.parquet stores every column as SNAPPY |
+| `test_the_lzo_files_footer_names_lzo` | premise: lzo.parquet's footer names LZO for every column |
+| `test_the_lz4h_files_footer_names_hadoop_lz4` | premise: lz4h.parquet's footer names the Hadoop-framed LZ4 for every column |
+| `test_the_codec8_files_footer_names_codec_8` | premise: codec8.parquet's footer names codec 8 for every column |
+| `test_a_query_that_leaves_the_brotli_column_unread_reads_every_row` | a query that reads only id from a file whose s is BROTLI reads every row |
+| `test_a_snappy_file_reads_every_row` | a SNAPPY file reads every row |
+| `test_the_brotli_column_is_refused_by_name` | reading the BROTLI column is refused with 0A000 naming BROTLI, the file and the column |
+| `test_a_brotli_file_is_refused_at_its_first_column` | a file that is BROTLI throughout is refused at its first column |
+| `test_an_lzo_file_is_refused_by_name` | an LZO file is refused with 0A000 naming LZO |
+| `test_a_hadoop_lz4_file_is_refused_by_name` | a Hadoop-framed LZ4 file is refused with 0A000 naming LZ4 |
+| `test_an_undefined_codec_is_refused_by_number` | a codec parquet.thrift does not define is refused with 0A000 naming its number |
+| `test_the_foreign_table_refuses_the_brotli_column` | the foreign table refuses the BROTLI column the same way |
+| `test_import_parquet_refuses_the_brotli_file` | import_parquet refuses the BROTLI file the same way |

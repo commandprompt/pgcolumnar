@@ -1851,9 +1851,13 @@ include a codec, a request for it uses a codec that the build does include.
 
 When reading external Parquet files, the reader decodes uncompressed, Snappy,
 GZIP, ZSTD, and LZ4_RAW pages. GZIP needs a build with zlib. ZSTD and LZ4_RAW
-need the same libraries as the native codecs. A page whose codec the build did
-not include fails with an explicit decode error. LZO, BROTLI, and the deprecated
-Hadoop-framed LZ4 (codec 5, as distinct from LZ4_RAW) are not read.
+need the same libraries as the native codecs. LZO, BROTLI, and the deprecated
+Hadoop-framed LZ4 (codec 5, as distinct from LZ4_RAW) are not read. A column the
+query reads whose codec the build cannot decode is refused with SQLSTATE 0A000.
+The message names the file, the column and the codec, for example `Parquet file
+"/data/t.parquet" column "s" is compressed with BROTLI, which this build cannot
+decode`. A column the query does not read is not checked, so a foreign table can
+still read the other columns of such a file (#2124).
 
 `export_parquet` and `parallel_export_parquet` write the same five codecs
 (#2116). Snappy, the default, is part of every build. GZIP, ZSTD and LZ4_RAW need

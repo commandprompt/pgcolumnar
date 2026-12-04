@@ -285,6 +285,7 @@ SUITES=(
 	parallel_scan_cost
 	parallel_vector_agg
 	parquet_bind_by_name
+	parquet_codec_refusal
 	parquet_count_bounds
 	parquet_encodings
 	parquet_export

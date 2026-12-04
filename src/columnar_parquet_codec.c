@@ -393,6 +393,19 @@ snappy_raw_compress(const uint8 *in, size_t inlen, StringInfo out)
 	pfree(table);
 }
 
+const char *
+PgColumnarParquetCodecName(int codec)
+{
+	/* parquet.thrift CompressionCodec; 5 is the Hadoop-framed LZ4, not LZ4_RAW */
+	static const char *const names[] = {
+		"UNCOMPRESSED", "SNAPPY", "GZIP", "LZO", "BROTLI", "LZ4", "ZSTD", "LZ4_RAW"
+	};
+
+	if (codec < 0 || codec >= (int) lengthof(names))
+		return NULL;
+	return names[codec];
+}
+
 bool
 PgColumnarParquetCodecBuilt(int codec)
 {
