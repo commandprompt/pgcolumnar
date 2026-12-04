@@ -474,7 +474,7 @@ lrole rpl_a "INSERT INTO lp SELECT '2026-01-01'::timestamptz + g * interval '1 m
              CREATE TABLE ls (ts timestamptz NOT NULL, v int) USING pgcolumnar;
              INSERT INTO ls SELECT '2026-01-01'::timestamptz + g * interval '1 min', g FROM generate_series(0, 59) g;
              GRANT SELECT ON lp, lp_1, ls TO rpl_b;" >/dev/null
-check "premise: a role that may only SELECT a columnar table creates and refreshes a rollup over it" \
+check "a role that may only SELECT a columnar table creates and refreshes a rollup over it" \
 	"$(rolerr rpl_b "SELECT pgcolumnar.create_rollup('ls_r', 'public.ls', 'ts', '1 hour', '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')" >/dev/null; rolerr rpl_b "SELECT pgcolumnar.refresh_rollup('ls_r')")" \
 	"ok|60"
 check "a role that may only SELECT a partitioned source is refused by create_rollup up front (42501, with a hint)" \
@@ -502,5 +502,44 @@ check "and once granted SELECT on the partition it creates and refreshes the rol
 check "a role granted SELECT only on the partition's column the rollup reads is refused up front too: a refresh reads the partition's row groups, which takes SELECT on the table (42501, with a hint)" \
 	"$(rolerr rpl_d "SELECT pgcolumnar.create_rollup('ld_r', 'public.lp', 'ts', '1 hour', '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')")" \
 	"42501|hint:yes"
+
+# The check must visit every partition, at every level (OffgridwithJD, review of
+# #2339, B10): lp has one partition, so checking only the first, or only those
+# directly under the source, passed every arm above. lq has two, the second a
+# partitioned table holding lq_2a, and the role lacks SELECT only on lq_2a.
+rolerrp() {	# rolerrp ROLE SQL -> SQLSTATE|hint:yes/no|the partition the message names, or ok|<last value>
+	local out
+	out=$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At \
+		-v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "SET ROLE $1" -c "$2" 2>&1)
+	if grep -q '^ERROR:' <<<"$out"; then
+		printf '%s|hint:%s|%s\n' "$(sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1)" \
+			"$(grep -q '^HINT:' <<<"$out" && echo yes || echo no)" \
+			"$(sed -n 's/^ERROR: *[0-9A-Z]\{5\}: permission denied for partition \([^ ]*\) of .*/\1/p' <<<"$out" | head -1)"
+	else
+		printf 'ok|%s\n' "$(grep -v '^SET$' <<<"$out" | tail -1)"
+	fi
+}
+q "CREATE ROLE rpl_e; CREATE ROLE rpl_f; GRANT USAGE, CREATE ON SCHEMA public TO rpl_e;
+   GRANT USAGE ON SCHEMA pgcolumnar TO rpl_e;" >/dev/null
+lrole rpl_a "CREATE TABLE lq (ts timestamptz NOT NULL, v int) PARTITION BY RANGE (ts);
+             CREATE TABLE lq_1 PARTITION OF lq FOR VALUES FROM ('2026-01-01') TO ('2026-01-02') USING pgcolumnar;
+             CREATE TABLE lq_2 PARTITION OF lq FOR VALUES FROM ('2026-01-02') TO ('2026-01-03') PARTITION BY RANGE (ts);
+             CREATE TABLE lq_2a PARTITION OF lq_2 FOR VALUES FROM ('2026-01-02') TO ('2026-01-03') USING pgcolumnar;
+             INSERT INTO lq SELECT '2026-01-01'::timestamptz + g * interval '1 min', g FROM generate_series(0, 29) g;
+             INSERT INTO lq SELECT '2026-01-02'::timestamptz + g * interval '1 min', g FROM generate_series(0, 29) g;
+             GRANT SELECT, UPDATE ON lq, lq_2 TO rpl_e; GRANT SELECT ON lq_1 TO rpl_e;" >/dev/null
+LQ="SELECT pgcolumnar.create_rollup('%s', 'public.lq', 'ts', '1 hour', '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')"
+check "premise: lq has two partitions, the second one level down, each holding rows" \
+	"$(q "SELECT string_agg(t.relid::regclass || ':' || t.level || ':' || (SELECT count(*) FROM pgcolumnar.rollup_source_leaves('lq') l WHERE l.leaf = t.relid), ',' ORDER BY t.relid::regclass::text)
+	      FROM pg_partition_tree('lq') t WHERE t.isleaf")|$(q "SELECT (SELECT count(*) FROM lq_1) || ',' || (SELECT count(*) FROM lq_2a)")" \
+	"lq_1:1:1,lq_2a:2:1|30,30"
+check "a role with every grant but SELECT on the source's later partition one level down is refused by create_rollup up front, naming that partition (42501, with a hint)" \
+	"$(rolerrp rpl_e "$(printf "$LQ" le_r)")" "42501|hint:yes|public.lq_2a"
+lrole rpl_a "GRANT SELECT ON lq_2a TO rpl_e;" >/dev/null
+check "and once granted SELECT on that partition too it creates and refreshes the rollup" \
+	"$(rolerrp rpl_e "$(printf "$LQ" le_r)" >/dev/null; rolerrp rpl_e "SELECT pgcolumnar.refresh_rollup('le_r')")" "ok|60"
+q "ALTER TABLE lq_2a OWNER TO rpl_f;" >/dev/null
+check "the source's owner is refused up front too when another role owns that partition and grants it no SELECT (42501, with a hint)" \
+	"$(rolerrp rpl_a "$(printf "$LQ" lo_r)")" "42501|hint:yes|public.lq_2a"
 
 pgc_summary

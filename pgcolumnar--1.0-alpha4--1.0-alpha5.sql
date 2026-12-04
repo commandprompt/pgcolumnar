@@ -1504,7 +1504,7 @@ BEGIN
 		RAISE EXCEPTION 'permission denied for partition % of %', part, source
 			USING ERRCODE = 'insufficient_privilege',
 				  DETAIL = 'refresh_rollup and rebase_rollup read the row groups of each partition, which takes SELECT on the partition.',
-				  HINT = 'Grant SELECT on each partition of the source to the role, or create the rollup as the source''s owner. A partition attached later needs the same grant before the next refresh.';
+				  HINT = 'Grant SELECT on each partition of the source to the role, or create the rollup as a role that may SELECT every partition. A partition attached later needs the same grant before the next refresh.';
 	END IF;
 	SELECT t.relid INTO view_oid FROM pg_partition_tree(source) t JOIN pg_class c ON c.oid = t.relid
 	 WHERE t.isleaf AND c.relkind = 'f' ORDER BY t.relid LIMIT 1;

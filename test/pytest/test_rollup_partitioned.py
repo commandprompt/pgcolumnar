@@ -302,6 +302,19 @@ def _rolerr(dsn, role, sql):
     return f"ok|{'' if row is None or row[0] is None else row[0]}"
 
 
+def _rolerrp(dsn, role, sql):
+    """-> SQLSTATE|hint:yes/no|the partition the message names, or ok|<the value>. The shell's rolerrp."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(f"SET ROLE {role}")
+            row = conn.execute(sql).fetchone()
+    except psycopg.Error as exc:
+        m = re.match(r"permission denied for partition (\S+) of ", exc.diag.message_primary or "")
+        return (f"{exc.sqlstate or ''}|hint:{'yes' if exc.diag.message_hint else 'no'}"
+                f"|{m.group(1) if m else ''}")
+    return f"ok|{'' if row is None or row[0] is None else row[0]}"
+
+
 def _arms_line(dsn):
     """-> N from the refresh's DEBUG line 'refresh_rollup ...: N leaves with new row groups'."""
     lines = []
@@ -660,6 +673,36 @@ def rp(pgc_cluster, server_dir):
         _rolerr(dsn, "rpl_c", mk.format("lc_r"))
         r["leaf select refreshes"] = (_rolerr(dsn, "rpl_c", "SELECT pgcolumnar.refresh_rollup('lc_r')"), "ok|60")
         r["leaf column select refused"] = (_rolerr(dsn, "rpl_d", mk.format("ld_r")), "42501|hint:yes")
+        # every partition, at every level (review of #2339, B10): lq has two, the
+        # second a partitioned table holding lq_2a, the one partition without SELECT
+        for role in ("rpl_e", "rpl_f"):
+            _run(dsn, f"DO $$ BEGIN CREATE ROLE {role}; EXCEPTION WHEN duplicate_object THEN NULL; END $$")
+        _run(dsn, "GRANT USAGE, CREATE ON SCHEMA public TO rpl_e; GRANT USAGE ON SCHEMA pgcolumnar TO rpl_e;")
+        lrole("rpl_a", "CREATE TABLE lq (ts timestamptz NOT NULL, v int) PARTITION BY RANGE (ts);"
+                       " CREATE TABLE lq_1 PARTITION OF lq FOR VALUES FROM ('2026-01-01') TO ('2026-01-02')"
+                       " USING pgcolumnar;"
+                       " CREATE TABLE lq_2 PARTITION OF lq FOR VALUES FROM ('2026-01-02') TO ('2026-01-03')"
+                       " PARTITION BY RANGE (ts);"
+                       " CREATE TABLE lq_2a PARTITION OF lq_2 FOR VALUES FROM ('2026-01-02') TO ('2026-01-03')"
+                       " USING pgcolumnar;"
+                       " INSERT INTO lq SELECT '2026-01-01'::timestamptz + g * interval '1 min', g"
+                       " FROM generate_series(0, 29) g;"
+                       " INSERT INTO lq SELECT '2026-01-02'::timestamptz + g * interval '1 min', g"
+                       " FROM generate_series(0, 29) g;"
+                       " GRANT SELECT, UPDATE ON lq, lq_2 TO rpl_e; GRANT SELECT ON lq_1 TO rpl_e;")
+        lq = ("SELECT pgcolumnar.create_rollup('{0}', 'public.lq', 'ts', '1 hour',"
+              " '2026-01-01 00:00:00+00', '{{}}', '{{count}}', '{{*}}')")
+        shape = _value(dsn, "SELECT string_agg(t.relid::regclass || ':' || t.level || ':' ||"
+                            " (SELECT count(*) FROM pgcolumnar.rollup_source_leaves('lq') l WHERE l.leaf = t.relid),"
+                            " ',' ORDER BY t.relid::regclass::text) FROM pg_partition_tree('lq') t WHERE t.isleaf")
+        rows = _value(dsn, "SELECT (SELECT count(*) FROM lq_1) || ',' || (SELECT count(*) FROM lq_2a)")
+        r["lq shape"] = (f"{shape}|{rows}", "lq_1:1:1,lq_2a:2:1|30,30")
+        r["deep leaf refused"] = (_rolerrp(dsn, "rpl_e", lq.format("le_r")), "42501|hint:yes|public.lq_2a")
+        lrole("rpl_a", "GRANT SELECT ON lq_2a TO rpl_e;")
+        _rolerrp(dsn, "rpl_e", lq.format("le_r"))
+        r["deep leaf granted"] = (_rolerrp(dsn, "rpl_e", "SELECT pgcolumnar.refresh_rollup('le_r')"), "ok|60")
+        _run(dsn, "ALTER TABLE lq_2a OWNER TO rpl_f;")
+        r["owner deep leaf refused"] = (_rolerrp(dsn, "rpl_a", lq.format("lo_r")), "42501|hint:yes|public.lq_2a")
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -1018,7 +1061,7 @@ def test_another_role_cannot_list_the_leaves(rp, expect):
 # ---- who may create a partitioned rollup ----------------------------------
 def test_a_select_only_role_rolls_up_a_single_table(rp, expect):
     expect.text(*rp["select single"],
-                "premise: a role that may only SELECT a columnar table creates and refreshes a rollup over it")
+                "a role that may only SELECT a columnar table creates and refreshes a rollup over it")
 
 
 def test_a_select_only_role_is_refused_a_partitioned_rollup(rp, expect):
@@ -1050,3 +1093,24 @@ def test_select_on_the_columns_read_alone_is_refused(rp, expect):
     expect.text(*rp["leaf column select refused"],
                 "a role granted SELECT only on the partition's column the rollup reads is refused up front too: "
                 "a refresh reads the partition's row groups, which takes SELECT on the table (42501, with a hint)")
+
+
+def test_lq_has_two_partitions_one_level_down(rp, expect):
+    expect.text(*rp["lq shape"], "premise: lq has two partitions, the second one level down, each holding rows")
+
+
+def test_a_role_without_select_on_a_deeper_partition_is_refused_up_front(rp, expect):
+    expect.text(*rp["deep leaf refused"],
+                "a role with every grant but SELECT on the source's later partition one level down is refused by "
+                "create_rollup up front, naming that partition (42501, with a hint)")
+
+
+def test_once_granted_select_on_the_deeper_partition_it_refreshes(rp, expect):
+    expect.text(*rp["deep leaf granted"],
+                "and once granted SELECT on that partition too it creates and refreshes the rollup")
+
+
+def test_the_owner_is_refused_when_another_owns_the_deeper_partition(rp, expect):
+    expect.text(*rp["owner deep leaf refused"],
+                "the source's owner is refused up front too when another role owns that partition and grants it "
+                "no SELECT (42501, with a hint)")
