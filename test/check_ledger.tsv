@@ -5404,6 +5404,7 @@ moved_row_conflict	moved_row_conflict	DO NOTHING on a row a concurrent merge_sma
 moved_row_conflict	moved_row_conflict	DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3)	15;16;17;18;19	2026-12-02	M8 columnar_tableam.c tuple_satisfies_snapshot reads row_group before its first early return, on every call
 moved_row_conflict	moved_row_conflict	REPEATABLE READ: DO NOTHING on a row a concurrent compact moved skips, as heap does	15;16;17;18;19	2026-12-02	-
 moved_row_conflict	moved_row_conflict	REPEATABLE READ: DO NOTHING on a row a concurrent recluster moved skips, as heap does	15;16;17;18;19	2026-12-02	-
+moved_row_conflict	moved_row_conflict	REPEATABLE READ: DO NOTHING on a row from a kept flush that compact_rewrite moved skips, as heap does, though the flush's block took its id after the snapshot's xmin	15;16;17;18;19	2026-12-04	MINS columnar_metadata.c PgColumnarInsertRowGroupRow records the block's GetCurrentTransactionId() as a kept flush's source, not the writer's;MKEEP columnar_write_state.c flush_row_group passes no writer id, so a kept flush's source is the block's id;MNOAPP columnar_write_state.c the writer's id is not recorded at append;PRE2354 src as on main 950fa719, before #2354
 moved_row_conflict	moved_row_conflict	SERIALIZABLE run 1: DO NOTHING on a row compact_rewrite moved skips	15;16;17;18;19	2026-12-02	-
 moved_row_conflict	moved_row_conflict	SERIALIZABLE run 1: a row committed after the snapshot and then moved still fails (40001)	15;16;17;18;19	2026-12-02	M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
 moved_row_conflict	moved_row_conflict	SERIALIZABLE run 2: DO NOTHING on a row compact_rewrite moved skips	15;16;17;18;19	2026-12-02	-
@@ -5423,12 +5424,15 @@ moved_row_conflict	moved_row_conflict	across the xid wraparound, DO NOTHING on a
 moved_row_conflict	moved_row_conflict	an old row recluster moved beside a row committed after the snapshot fails too (40001), conservatively	15;16;17;18;19	2026-12-02	M2 columnar_metadata.c PgColumnarGroupsSourceXmin keeps the oldest source, not the newest;M5 columnar_tableam.c pgcolumnar_moved_row_visible without the source_xmin before snapshot xmin test
 moved_row_conflict	moved_row_conflict	heap control (REPEATABLE READ): a concurrent VACUUM does not make DO NOTHING fail	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	heap control (SERIALIZABLE): a concurrent VACUUM does not make DO NOTHING fail	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	heap control (kept flush): a concurrent VACUUM does not make DO NOTHING on a row from a kept flush fail	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	heap control: a key inserted in a transaction after its other work fails an older snapshot's DO NOTHING (40001)	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	heap control: a row committed after the snapshot fails DO NOTHING (40001)	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	premise (REPEATABLE READ): compact moved row 5 to a new row number	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	premise (REPEATABLE READ): recluster moved row 5 to a new row number	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	premise (SERIALIZABLE): compact moved row 5 to a new row number	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	premise (SERIALIZABLE): recluster moved row 5 to a new row number	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	premise (kept flush): compact_rewrite moved row 302 to a new row number	15;16;17;18;19	never	-
+moved_row_conflict	moved_row_conflict	premise (kept flush): the writer took its id before a transaction still running at the snapshot, and the flush's block took a newer one (writer < snapshot xmin <= that transaction < block)	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	premise: REINDEX left one index entry per live row (the moved rows' old entries are gone)	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	premise: VACUUM (FREEZE) froze the source group's catalog row (its xmin precedes relfrozenxid)	15;16;17;18;19	never	-
 moved_row_conflict	moved_row_conflict	premise: merge_small_groups moved row 5 to a new row number	15;16;17;18;19	never	-
@@ -12168,6 +12172,7 @@ system_columns	system_columns	on columnar, seq, a filter on xmin finds exactly t
 system_columns	system_columns	on columnar, seq, every row's xmin is the xmin heap gives the same id	15;16;17;18;19	2026-12-04	M0
 system_columns	system_columns	on columnar, seq, xmax, cmin and cmax are 0 on every row	15;16;17;18;19	2026-12-04	M0;MX0
 system_columns	system_columns	on columnar, set_options, RENAME COLUMN and a VACUUM FULL of pgcolumnar.row_group leave every row's xmin as it was	15;16;17;18;19	2026-12-04	M0;MRAW;MSLOT15
+system_columns	system_columns	on columnar, the row of a writer in savepoint b inside savepoint a, read in a trigger's EXCEPTION block that counts the table, flushing the buffer under the block, gives b's id, not a's, the top transaction's or the block's, and so does the row's later xmin	15;16;17;18;19	2026-12-04	MINS;MKEEP;MNOAPP;MOUTER;MTOPX
 system_columns	system_columns	on columnar, the same read in an EXCEPTION block that then rolls back gives the inserting transaction's id, not the aborted block's, and so does the row's later xmin	15;16;17;18;19	2026-12-04	MKEEP;MNA_INS;MNOAPP
 system_columns	system_columns	on columnar, the same savepoint writer's row read in an EXCEPTION block that then rolls back gives the savepoint's id, not the top transaction's or the aborted block's, and so does the row's later xmin	15;16;17;18;19	2026-12-04	MKEEP;MNOAPP;MTOPX
 system_columns	system_columns	on columnar, the trigger's Index Scan read of a row COPY wrote, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap	15;16;17;18;19	2026-12-04	MNA_MULTI;MNOAPP;MNOIX
@@ -12202,6 +12207,7 @@ system_columns	system_columns	premise: on heap, an AFTER ROW trigger's first rea
 system_columns	system_columns	premise: on heap, an AFTER ROW trigger's first read of xmin through an Index Scan gives the inserting transaction's id, inside an EXCEPTION block too	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, an UPDATE that changes no value still gives the row a new xmin	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, the four rows written at the top, in s, in t after ROLLBACK TO, and in u carry four xmins	15;16;17;18;19	never	-
+system_columns	system_columns	premise: on heap, the row of a writer in savepoint b inside savepoint a, read in a trigger's EXCEPTION block that counts the table, gives b's id, not a's or the top transaction's, and so does the row's later xmin	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, the trigger's Index Scan read of the first row of a savepoint gives the savepoint's id, and of a COPY row and an UPDATE's new version the transaction's, each the row's later xmin	15;16;17;18;19	never	-
 system_columns	system_columns	premise: parallel_copy with dedup loaded 2000 rows through more than one worker transaction, and the caller aborted	15;16;17;18;19	never	-
 system_columns	system_columns	premise: parallel_copy's 2000 rows outlive the caller's ROLLBACK, loaded through more than one worker transaction	15;16;17;18;19	never	-
