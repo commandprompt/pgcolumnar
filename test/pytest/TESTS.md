@@ -444,6 +444,7 @@ behaviour, the source of that number is named.
 - [396. test_cursor_rewrite_in_use.py: a verb that moves or retires row groups refuses a table an open cursor reads](#396-test_cursor_rewrite_in_usepy-a-verb-that-moves-or-retires-row-groups-refuses-a-table-an-open-cursor-reads)
 - [397. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path](#397-test_parquet_hive_partitioningpy-hive-partition-columns-inferred-from-the-path)
 - [398. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table](#398-test_index_concurrentlypy-create-index-concurrently-and-reindex-concurrently-on-a-columnar-table)
+- [399. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table](#399-test_system_columnspy-xmin-xmax-cmin-and-cmax-on-a-columnar-table)
 
 ## 1. How to read a test in here
 
@@ -17453,3 +17454,58 @@ A rewrite verb run by hand during a build (#2341 review): `compact_rewrite` or `
 | `test_rewrite_during_build_deadlocks` | two parameters: the verb run by hand during a concurrent build deadlocks with it; the build fails (40P01) and leaves its index invalid, and the verb succeeds |
 | `test_rewrite_during_build_keeps_rows` | two parameters: the table keeps its 17143 live rows across the verb |
 | `test_no_crash_during_the_concurrent_builds` | no backend terminated by signal during the scenarios |
+
+## 399. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table
+
+The twin of `test/system_columns.sh`, with the same 72 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. The `parallel_copy` arm needs `max_prepared_transactions`, which the suite sets.
+
+Removal proof, measured on PG 18 in both harnesses with the same red sets. Each mutant was a clean build:
+
+- Main's source (M0): 40 red.
+- Group xmins read under the catalog snapshot, not the scan's: 1 red, the REPEATABLE READ arm.
+- `HeapTupleHeaderGetXmin` instead of the raw xmin: 1 red, the frozen row group.
+- `source_xmin` ignored: 5 red, the three merging verbs, `compact_rewrite` and the recluster arm.
+- The custom scan's slot left virtual on PG 16+: 26 red.
+- The same on PG 15, measured on PG 15: 30 red.
+- `xmax`, `cmin` and `cmax` left to the virtual slot: 6 red.
+
+The heap controls, the two tripwires and the crash count are never red, because no change to columnar can redden them.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_heap_has_three_xmins` | premise: heap's rows carry three xmins, one for each writing transaction |
+| `test_heap_statements_of_one_transaction_share_an_xmin` | premise: heap's three single-row statements of one transaction share one xmin |
+| `test_plan_of_the_read` | premise: the {shape} read of c is: {NODE[shape]} |
+| `test_xmin_is_heaps` | on columnar, {shape}, every row's xmin is the xmin heap gives the same id |
+| `test_xmax_cmin_cmax_are_0` | on columnar, {shape}, xmax, cmin and cmax are 0 on every row |
+| `test_filter_on_xmin` | on columnar, {shape}, a filter on xmin finds exactly the 1000 rows of the second transaction |
+| `test_heap_filter_on_xmin` | premise: on heap, a filter on xmin finds exactly the 1000 rows of the second transaction |
+| `test_aggregate_over_xmin` | on columnar, an aggregate over xmin through the default plan counts the three transactions |
+| `test_heap_noop_update_gives_a_new_xmin` | premise: on heap, an UPDATE that changes no value still gives the row a new xmin |
+| `test_columnar_noop_update_gives_the_updaters_xmin` | on columnar, an UPDATE that changes no value gives the row the updater's xmin, as heap does |
+| `test_own_uncommitted_row` | on columnar, a row read in the transaction that wrote it carries that transaction's xmin |
+| `test_guard_after_another_update` | on {t}, an UPDATE guarded by the xmin read before another transaction updated the row changes nothing |
+| `test_guard_on_an_unchanged_row` | on {t}, an UPDATE guarded by the xmin of a row nobody changed since changes it |
+| `test_heap_savepoints_carry_four_xmins` | premise: on heap, the four rows written at the top, in s, in t after ROLLBACK TO, and in u carry four xmins |
+| `test_rolled_back_savepoint_row_is_gone` | premise: on heap and on columnar, the row of a rolled-back savepoint is gone |
+| `test_savepoint_rows_carry_the_subtransactions_xmin` | on columnar, rows written in released savepoints carry each subtransaction's xmin, as heap's do |
+| `test_parallel_copy_premise` | premise: parallel_copy's 2000 rows outlive the caller's ROLLBACK, loaded through more than one worker transaction |
+| `test_parallel_copy_rows_carry_the_workers_xmins` | on columnar, rows loaded by parallel_copy carry the xmins of the worker transactions that committed them, never the aborted caller's |
+| `test_import_parquet_premise` | premise: import_parquet loaded 100 rows into columnar |
+| `test_import_parquet_rows_carry_the_callers_xmin` | on columnar, rows loaded by import_parquet carry the xmin of the transaction that called it, as heap's INSERT rows do |
+| `test_set_options_and_rename_keep_xmin` | on columnar, set_options, RENAME COLUMN and a VACUUM FULL of pgcolumnar.row_group leave every row's xmin as it was |
+| `test_repeatable_read_premise` | premise: another session's compact_rewrite rewrote groups of c while the reader's transaction was open |
+| `test_repeatable_read_keeps_its_xmin` | on columnar, a REPEATABLE READ reader reads the same xmin before and after another session's compact_rewrite commits |
+| `test_cursor_open_refuses_the_rewrite_and_keeps_xmin` | on columnar, with a cursor open in the transaction, compact_rewrite is refused (55006) and the row's xmin read again is unchanged |
+| `test_recluster_merges_three_groups` | premise: recluster merges mc's three groups, each from its own transaction, into one |
+| `test_merged_group_reports_the_newest_xmin` | on columnar, after recluster merged three transactions' groups, every row reports the newest of their xmins |
+| `test_tripwire_on_conflict_do_update` | tripwire (#2094): INSERT ... ON CONFLICT DO UPDATE on an existing key is refused (0A000); when it is not, xmax must stop being 0 for the updated row, see RETURNING (xmax = 0) AS inserted |
+| `test_tripwire_for_update` | tripwire (#2095): SELECT ... FOR UPDATE is refused (0A000); when it is not, a locked row's xmax must be the locker's xid |
+| `test_heap_vacuum_full_keeps_xmin` | premise: on heap, VACUUM FULL keeps a row's xmin |
+| `test_columnar_vacuum_gives_the_rewriters_xmin` | on columnar, after pgcolumnar.vacuum, every row's xmin is the rewriting transaction's |
+| `test_columnar_vacuum_guard_changes_nothing` | on columnar, after pgcolumnar.vacuum, an UPDATE guarded by the xmin read before it changes nothing |
+| `test_rewrite_verb_rewrote` | premise: {vname} rewrote the row groups of its table |
+| `test_rewrite_verb_xmin` | on columnar, after {vname}, every row reports {what} |
+| `test_no_backend_crashed_reading_system_columns` | no backend was terminated by a signal while reading system columns |

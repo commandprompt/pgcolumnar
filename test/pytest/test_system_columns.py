@@ -16,6 +16,7 @@ import functools
 
 import psycopg
 import pytest
+from pgc_vacuity import query_error
 
 DB = "sc_py"
 
@@ -203,7 +204,7 @@ def test_own_uncommitted_row(sc, expect):
             c.rollback()
         got = "t" if v else "f"
     except psycopg.Error as e:
-        got = f"ERROR:  {e.diag.message_primary}"
+        got = query_error(e.diag.message_primary or "")
     expect.text(got, "t", "on columnar, a row read in the transaction that wrote it carries that transaction's xmin")
 
 
@@ -552,7 +553,7 @@ def _verb_case(dsn, vname, sql):
                 c.execute(stmt)
                 c.commit()
         except psycopg.Error as e:
-            return f"rewrote:error:{e.sqlstate}", "error"
+            return query_error(e.sqlstate or ""), query_error(e.sqlstate or "")
     rewrote = "t" if _one(dsn, groups) != before else "f"
     got = _one(dsn, f"""SELECT CASE
       WHEN md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) = '{own}' THEN 'own'
