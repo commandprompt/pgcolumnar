@@ -1,0 +1,288 @@
+#!/usr/bin/env bash
+#
+# UPDATE and DELETE ... WHERE CURRENT OF a cursor on a columnar table (#2100).
+#
+# They failed with 0A000 "columnar: get latest tid is not supported yet": the
+# tuple_get_latest_tid callback was unimplemented, and a TID scan for CURRENT OF
+# calls it. currtid2() failed the same way.
+#
+# The danger in making it work is not the error but the wrong row. execCurrentOf
+# reads the cursor's current row from its scan node's scan slot (tts_tid). A scan
+# path that reads ahead, decodes in batches, projects or materializes late could
+# leave a different row's TID there, and the UPDATE would then change a row the
+# cursor never returned, with no error. So each shape below runs the same cursor on
+# a heap table h and on a columnar table c with the same rows, and the columnar
+# result must equal the heap result: the row the cursor last returned is the row
+# that changed, and only that row.
+#
+# Columnar keeps no forward pointer from an updated row to its new version, so the
+# TID stays where it is. Where heap would follow the chain, columnar finds the old
+# row deleted and changes nothing. Those differences are pinned below and listed in
+# docs/limitations.md.
+#
+# Usage:  test/current_of.sh [PG_CONFIG]
+# Written fresh for pgColumnar.
+
+set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
+
+q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
+psql_run "CREATE TABLE h (id int, v text, pad text) USING heap;
+CREATE TABLE c (id int, v text, pad text) USING pgcolumnar;
+SELECT pgcolumnar.set_options('c', stripe_row_limit => 1000);
+INSERT INTO h SELECT g, g::text, repeat('x', 20) FROM generate_series(1, 3000) g;
+INSERT INTO c SELECT g, g::text, repeat('x', 20) FROM generate_series(1, 3000) g;
+CREATE INDEX h_id ON h (id);
+CREATE INDEX c_id ON c (id);
+ANALYZE h; ANALYZE c;
+CREATE ROLE co_peon LOGIN;"
+
+# The plan shapes. Each is a list of SET LOCAL statements.
+declare -A SHAPE=(
+	[custom]="SET LOCAL pgcolumnar.enable_custom_scan = on;"
+	[lm_on]="SET LOCAL pgcolumnar.enable_custom_scan = on; SET LOCAL pgcolumnar.enable_late_materialization = on;"
+	[lm_off]="SET LOCAL pgcolumnar.enable_custom_scan = on; SET LOCAL pgcolumnar.enable_late_materialization = off;"
+	[seq]="SET LOCAL pgcolumnar.enable_custom_scan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexonlyscan = off;"
+	[index]="SET LOCAL pgcolumnar.enable_custom_scan = off; SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexonlyscan = off;"
+	[ios]="SET LOCAL pgcolumnar.enable_custom_scan = off; SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexscan = off;"
+	[bitmap]="SET LOCAL pgcolumnar.enable_custom_scan = off; SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_indexonlyscan = off;"
+)
+
+# positioned TABLE SHAPE SELECT FETCHES OP
+#   Declares a cursor `x` over SELECT (with TABLE substituted for @), runs FETCHES,
+#   then OP ... WHERE CURRENT OF x on TABLE, in one transaction.
+#   -> "fetched:<id of the last row fetched>|changed:<ids OP changed, by RETURNING>"
+#      or "error:<SQLSTATE>" when a statement failed. The table is restored after.
+positioned() {
+	local t=$1 shape=$2 sel=${3//@/$1} fetches=$4 op=$5 out
+	local stmt scroll=""
+	case "$fetches" in *BACKWARD*|*LAST*|*PRIOR*) scroll=SCROLL ;; esac
+	case "$op" in
+		update) stmt="UPDATE $t SET v = 'cur' WHERE CURRENT OF x RETURNING 'R:' || id;" ;;
+		delete) stmt="DELETE FROM $t WHERE CURRENT OF x RETURNING 'R:' || id;" ;;
+		update2) stmt="UPDATE $t SET v = 'cur' WHERE CURRENT OF x RETURNING 'R:' || id;
+UPDATE $t SET v = 'cur2' WHERE CURRENT OF x RETURNING 'R:' || id;" ;;
+	esac
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
+BEGIN;
+${SHAPE[$shape]}
+DECLARE x $scroll CURSOR FOR $sel;
+$fetches
+$stmt
+COMMIT;
+SQL
+)"
+	# restore the rows OP touched, outside the measured transaction
+	q "UPDATE $t SET v = id::text WHERE v IN ('cur', 'cur2');
+	   INSERT INTO $t SELECT g, g::text, repeat('x', 20) FROM generate_series(1, 3000) g
+	   WHERE NOT EXISTS (SELECT 1 FROM $t WHERE id = g);" >/dev/null
+	local err; err="$(grep -oE '^ERROR:  [0-9A-Z]{5}' <<<"$out" | head -1 | cut -c9-)"
+	[ -n "$err" ] && { echo "error:$err"; return; }
+	local fetched changed
+	fetched="$(grep -E '^[0-9]+\|' <<<"$out" | tail -1 | cut -d'|' -f1)"
+	changed="$(grep -E '^R:' <<<"$out" | cut -c3- | paste -sd, -)"
+	echo "fetched:${fetched:-none}|changed:${changed:-none}"
+}
+
+# same_as_heap NAME SHAPE SELECT FETCHES OP
+#   Runs the cursor on h, then on c. Premise: on heap the last fetched row is the
+#   row that changed. The check: columnar gives exactly heap's result.
+same_as_heap() {
+	local name=$1 hres cres
+	hres="$(positioned h "${@:2}")"
+	cres="$(positioned c "${@:2}")"
+	echo "$hres;$cres"
+}
+
+# plan_of TABLE SHAPE SELECT -> the cursor's scan node, as EXPLAIN names it
+plan_of() {
+	local t=$1 sel=${3//@/$1}
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At 2>&1 <<SQL |
+BEGIN;
+${SHAPE[$2]}
+EXPLAIN (COSTS OFF) DECLARE x CURSOR FOR $sel;
+ROLLBACK;
+SQL
+		grep -oE '(Custom Scan \(PgColumnarScan\)|Seq Scan|Index Only Scan|Index Scan|Bitmap Heap Scan)( using [a-z_]+)? on '"$t" |
+		head -1 | sed -E "s/( using [a-z_]+)? on $t\$//"
+}
+declare -A NODE=([custom]="Custom Scan (PgColumnarScan)" [seq]="Seq Scan" [index]="Index Scan"
+	[ios]="Index Only Scan" [bitmap]="Bitmap Heap Scan")
+
+# own_row RESULT -> "fetched=changed" when the one row changed is the row last
+# fetched, else RESULT itself, so a failure shows what happened.
+own_row() {
+	local f="${1#fetched:}"; f="${f%%|*}"
+	if [ "$1" = "fetched:$f|changed:$f" ] && [ "$f" != none ]; then echo "fetched=changed"; else echo "$1"; fi
+}
+
+# --- the plan shapes, forward: the row the cursor returned is the row that changes --
+# Each shape returns rows in its own order (an index scan by id, the others in
+# storage order, which UPDATEs change differently on heap and columnar), so each
+# table is checked against the row ITS cursor returned. The index shape returns id
+# order on both, so there columnar must also change heap's exact row.
+for shape in custom seq index ios bitmap; do
+	sel="SELECT id, v FROM @ WHERE id > 0"
+	[ "$shape" = index ] && sel="$sel ORDER BY id"
+	[ "$shape" = ios ] && sel="SELECT id, id FROM @ WHERE id > 0 ORDER BY id"
+	want="${NODE[$shape]}"
+	check "premise: the $shape cursor over columnar is: $want" "$(plan_of c "$shape" "$sel")" "$want"
+	[ "$shape" = custom ] && want="Seq Scan"
+	check "premise: the $shape cursor over heap is: $want" "$(plan_of h "$shape" "$sel")" "$want"
+	for f in "FETCH 1 FROM x;" "FETCH 1500 FROM x;" "FETCH ABSOLUTE 2345 FROM x;"; do
+		hres="$(positioned h "$shape" "$sel" "$f" update)"
+		cres="$(positioned c "$shape" "$sel" "$f" update)"
+		check "premise: on heap, $shape, after '$f', UPDATE ... WHERE CURRENT OF changes exactly the row last fetched" \
+			"$(own_row "$hres")" "fetched=changed"
+		check "on columnar, $shape, after '$f', UPDATE ... WHERE CURRENT OF changes exactly the row last fetched" \
+			"$(own_row "$cres")" "fetched=changed"
+		case "$shape" in index|ios)
+			check "on columnar, $shape, after '$f', it is heap's row too" "$cres" "$hres" ;;
+		esac
+	done
+done
+
+# --- the plan shapes, backward ---------------------------------------------------
+# An index scan runs backward on both, so the row must be heap's. A columnar scan
+# cannot run backward: under SCROLL the custom scan is materialized, and a
+# materialized cursor is not updatable (24000, as for any Sort or Materialize); with
+# the custom scan off, the plain Seq Scan refuses the backward fetch (0A000). Either
+# way nothing changes, never a wrong row.
+for f in "FETCH 10 FROM x; FETCH BACKWARD 3 FROM x;" "FETCH LAST FROM x;"; do
+	hres="$(positioned h index "SELECT id, v FROM @ WHERE id > 0 ORDER BY id" "$f" update)"
+	cres="$(positioned c index "SELECT id, v FROM @ WHERE id > 0 ORDER BY id" "$f" update)"
+	check "premise: on heap, index, after '$f', UPDATE ... WHERE CURRENT OF changes exactly the row last fetched" \
+		"$(own_row "$hres")" "fetched=changed"
+	check "on columnar, index, after '$f', UPDATE ... WHERE CURRENT OF changes heap's row, and only it" "$cres" "$hres"
+	check "on columnar, the custom scan under SCROLL, after '$f', the cursor is not updatable (24000)" \
+		"$(positioned c custom "SELECT id, v FROM @ WHERE id > 0" "$f" update)" "error:24000"
+	check "on columnar, a plain Seq Scan, after '$f', refuses the backward fetch (0A000)" \
+		"$(positioned c seq "SELECT id, v FROM @ WHERE id > 0" "$f" update)" "error:0A000"
+done
+check_num "after the refused cursors, no columnar row was changed" \
+	"$(q "SELECT count(*) FROM c WHERE v <> id::text;")" "0"
+
+# --- DELETE ... WHERE CURRENT OF -----------------------------------------------------
+for shape in custom index; do
+	sel="SELECT id, v FROM @ WHERE id > 0"; [ "$shape" = index ] && sel="$sel ORDER BY id"
+	hres="$(positioned h "$shape" "$sel" "FETCH 700 FROM x;" delete)"
+	cres="$(positioned c "$shape" "$sel" "FETCH 700 FROM x;" delete)"
+	check "premise: on heap, $shape, DELETE ... WHERE CURRENT OF deletes exactly the row last fetched" \
+		"$(own_row "$hres")" "fetched=changed"
+	check "on columnar, $shape, DELETE ... WHERE CURRENT OF deletes exactly the row last fetched" \
+		"$(own_row "$cres")" "fetched=changed"
+done
+check_num "after the DELETE arms and their restore, columnar holds 3000 rows, each id once" \
+	"$(q "SELECT count(DISTINCT id) FROM c WHERE v = id::text;")" "3000"
+
+# --- the custom scan's own read paths: a projection, late materialization ---------------
+# A cursor that reads only id, and one whose filter on v is decided before the other
+# columns are decoded. Each must still leave the returned row's TID in the slot.
+cres="$(positioned c custom "SELECT id, length(v) FROM @ WHERE id > 0" "FETCH 1234 FROM x;" update)"
+check "on columnar, a cursor reading two expressions, after 1234 rows, updates exactly the row last fetched" \
+	"$(own_row "$cres")" "fetched=changed"
+for lm in on off; do
+	cres="$(positioned c lm_$lm "SELECT id, v FROM @ WHERE v LIKE '2%'" "FETCH 500 FROM x;" update)"
+	check "on columnar, with late materialization $lm, a cursor filtering on v, after 500 rows, updates exactly the row last fetched" \
+		"$(own_row "$cres")" "fetched=changed"
+done
+
+# --- a cursor not on a row ------------------------------------------------------------
+for t in h c; do
+	check "on $t, UPDATE ... WHERE CURRENT OF before the first FETCH is refused (24000)" \
+		"$(positioned $t custom "SELECT id, v FROM @ WHERE id > 0" "" update)" "error:24000"
+	check "on $t, UPDATE ... WHERE CURRENT OF after the last row is refused (24000)" \
+		"$(positioned $t index "SELECT id, v FROM @ WHERE id > 0 ORDER BY id" "MOVE ALL FROM x;" update)" "error:24000"
+done
+
+# --- PL/pgSQL: FOR r IN cursor LOOP UPDATE ... WHERE CURRENT OF ----------------------------
+for t in h c; do
+	q "DO \$\$DECLARE r record; cr CURSOR FOR SELECT * FROM $t WHERE id BETWEEN 10 AND 12;
+	   BEGIN FOR r IN cr LOOP UPDATE $t SET v = 'loop' WHERE CURRENT OF cr; END LOOP; END\$\$;" >/dev/null 2>&1
+	check "on $t, a PL/pgSQL loop over a cursor updates exactly rows 10, 11 and 12 through WHERE CURRENT OF" \
+		"$(q "SELECT string_agg(id::text, ',' ORDER BY id) FROM $t WHERE v = 'loop';")" "10,11,12"
+	q "UPDATE $t SET v = id::text WHERE v = 'loop';" >/dev/null
+done
+
+# --- where columnar differs from heap: it keeps no forward pointer ------------------------
+# D1. A second UPDATE ... WHERE CURRENT OF at the same position. Heap follows the
+# first UPDATE's new version and changes it again; columnar finds the row number it
+# points at deleted, so the second UPDATE changes nothing, without an error.
+check "premise: on heap, a second UPDATE ... WHERE CURRENT OF at one position changes the new version again" \
+	"$(positioned h index "SELECT id, v FROM @ WHERE id > 0 ORDER BY id" "FETCH 42 FROM x;" update2)" \
+	"fetched:42|changed:42,42"
+check "on columnar, a second UPDATE ... WHERE CURRENT OF at one position changes nothing, without an error" \
+	"$(positioned c index "SELECT id, v FROM @ WHERE id > 0 ORDER BY id" "FETCH 42 FROM x;" update2)" \
+	"fetched:42|changed:42"
+
+# D2. Another session updates the fetched row and commits before the positioned
+# UPDATE runs, at READ COMMITTED. Heap follows the committed version. The other
+# session runs from psql's \! between the FETCH and the UPDATE, so the order is
+# fixed, not timed.
+concurrent() {	# concurrent TABLE [ISOLATION] -> "changed:<ids>|rows77:<v of each row with id 77>" or "error:<SQLSTATE>"
+	local t=$1 iso=${2:-READ COMMITTED} out err other
+	other="env PATH='$PGC_BINDIR:$PATH' psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -X -qAt -c \"UPDATE $t SET v = 'other' WHERE id = 77\""
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
+BEGIN ISOLATION LEVEL $iso;
+${SHAPE[index]}
+DECLARE x CURSOR FOR SELECT id, v FROM $t WHERE id > 0 ORDER BY id;
+FETCH 77 FROM x;
+\! $other
+UPDATE $t SET v = 'cur' WHERE CURRENT OF x RETURNING 'R:' || id;
+COMMIT;
+SQL
+)"
+	err="$(grep -oE '^ERROR:  [0-9A-Z]{5}' <<<"$out" | head -1 | cut -c9-)"
+	local rows; rows="$(q "SELECT string_agg(v, ',' ORDER BY v) FROM $t WHERE id = 77;")"
+	q "DELETE FROM $t WHERE id = 77; INSERT INTO $t VALUES (77, '77', repeat('x', 20));" >/dev/null
+	[ -n "$err" ] && { echo "error:$err|rows77:$rows"; return; }
+	echo "changed:$(grep '^R:' <<<"$out" | cut -c3- | paste -sd, -)|rows77:$rows"
+}
+check "premise: on heap, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF changes its new version" \
+	"$(concurrent h)" "changed:77|rows77:cur"
+check "on columnar, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF changes nothing, and the other session's value stays" \
+	"$(concurrent c)" "changed:|rows77:other"
+for t in h c; do
+	check "on $t, at REPEATABLE READ, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the other session's value stays" \
+		"$(concurrent $t 'REPEATABLE READ')" "error:40001|rows77:other"
+done
+
+# --- currtid2(), which the ODBC driver uses --------------------------------------------
+sqlstate() {	# sqlstate ROLE SQL -> the SQLSTATE of the first error, or "ok"
+	local out
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U "$1" -d "$PGC_DB" -X -qAt \
+		-v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -c "$2" 2>&1)" && { echo ok; return; }
+	grep -oE '^ERROR:  [0-9A-Z]{5}' <<<"$out" | head -1 | cut -c9-
+}
+check "premise: on heap, currtid2 returns a live row's own ctid" \
+	"$(q "SELECT currtid2('h', ctid) = ctid FROM h WHERE id = 500;")" "t"
+check "on columnar, currtid2 returns a live row's own ctid" \
+	"$(q "SELECT currtid2('c', ctid) = ctid FROM c WHERE id = 500;" 2>&1)" "t"
+check "premise: on heap, currtid2 refuses a ctid with offset 0, which is no row (22023)" \
+	"$(sqlstate postgres "SELECT currtid2('h', '(0,0)');")" "22023"
+check "on columnar, currtid2 refuses a ctid with offset 0 the same way (22023)" \
+	"$(sqlstate postgres "SELECT currtid2('c', '(0,0)');")" "22023"
+check "on columnar, currtid2 refuses an offset past the last a columnar block holds (22023)" \
+	"$(sqlstate postgres "SELECT currtid2('c', '(0,999)');")" "22023"
+q "GRANT USAGE ON SCHEMA public TO co_peon;" >/dev/null
+check "on columnar, currtid2 by a role that may not read the table is refused (42501)" \
+	"$(sqlstate co_peon "SELECT currtid2('c', '(0,1)');")" "42501"
+# D3. currtid2 does not move forward past an UPDATE: the old ctid comes back.
+q "CREATE TABLE co_old (t text, old tid);
+   INSERT INTO co_old SELECT 'h', ctid FROM h WHERE id = 900;
+   INSERT INTO co_old SELECT 'c', ctid FROM c WHERE id = 900;
+   UPDATE h SET v = 'moved' WHERE id = 900;
+   UPDATE c SET v = 'moved' WHERE id = 900;" >/dev/null
+check "premise: on heap, currtid2 of an updated row's old ctid returns its new ctid" \
+	"$(q "SELECT currtid2('h', old) = (SELECT ctid FROM h WHERE id = 900) FROM co_old WHERE t = 'h';")" "t"
+check "on columnar, currtid2 of an updated row's old ctid returns that old ctid" \
+	"$(q "SELECT currtid2('c', old) = old FROM co_old WHERE t = 'c';" 2>&1)" "t"
+q "UPDATE h SET v = id::text WHERE v = 'moved'; UPDATE c SET v = id::text WHERE v = 'moved';" >/dev/null
+
+check_num "no backend was terminated by a signal during the cursors" \
+	"$(grep -c 'terminated by signal' "$PGC_LOGFILE")" "0"
+
+pgc_summary

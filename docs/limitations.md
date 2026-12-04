@@ -1089,6 +1089,32 @@ The foreign-key cases follow one rule. This access method refuses a configuratio
 support at the point where you choose it. It does not refuse it at each later
 use.
 
+## Positioned updates (WHERE CURRENT OF)
+
+`UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a columnar
+table through a cursor declared without `FOR UPDATE`. A cursor with `FOR UPDATE`
+takes a row lock, so it raises the error in [Row locking](#row-locking).
+
+The statement changes the row the cursor last returned, and only that row. This
+holds on the custom scan, a plain Seq Scan, an Index Scan, an Index Only Scan and a
+Bitmap Heap Scan. A cursor over a columnar table cannot run backward. Under
+`SCROLL` the custom scan is materialized, and a materialized cursor is not
+updatable (`24000`). With `pgcolumnar.enable_custom_scan` off, a backward fetch
+raises `0A000`. Neither changes a row.
+
+A heap row records where its updated version went. A columnar row does not. Three
+cases differ from heap because of that:
+
+- A second `UPDATE ... WHERE CURRENT OF` at the same cursor position changes
+  nothing. Heap changes the new version again.
+- At `READ COMMITTED`, if another session updates the row after the `FETCH` and
+  commits, the positioned `UPDATE` changes nothing. Heap changes the committed
+  version. At `REPEATABLE READ` both raise `40001`.
+- `currtid2()` returns the row ID it is given. Heap returns the ID of the newest
+  version.
+
+None of these raises an error, so check the command's row count where it matters.
+
 ## Which predicates prune
 
 A scan prunes chunk groups and vectors by reading zone maps. It can only do that
