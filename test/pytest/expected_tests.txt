@@ -3155,4 +3155,8 @@ guard_tests 931
 # restated after the merge of origin/main 6c098a75 (#2338): 8334 + 58 (#2341's test_index_concurrently.py and the
 # tests it adds to existing files; no cluster test file changed on both sides) = 8392.
 # restated by jdatcmd onto d65b2be2: 8392 + 61 (this branch's tests) = 8453.
-cluster_tests 8453
+# cluster_tests 8453 -> 8465 for #2353: 8 in test_iceberg_fdw_projection.py (two premises, the added column before
+# the referenced one read alone, filtered and joined, the dropped column before it read alone and by select-star,
+# and the Parquet FDW past a dropped column) and 4 in test_parquet_skip_index.py (one more test_psi_pages_skipped
+# parameter and three tests: the page index past a dropped column, and past one before a list column). By collection.
+cluster_tests 8465

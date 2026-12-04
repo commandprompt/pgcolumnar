@@ -1020,6 +1020,19 @@ true until the next version shipped.
 
 ### Fixed
 
+- An Iceberg foreign table read a referenced column as NULL, and a filter on it
+  dropped every row, when a column declared before it was dropped or has no
+  field in the data file, which is the normal case after a column is added to
+  the table (#2353). After `add_column("b")` on a table `(id, a)`, a foreign
+  table `(id bigint, b int, a int)` answered `SELECT a` with NULL, NULL instead
+  of 10, 20, and `WHERE a = 20` with no row. `SELECT *` was right unless a
+  dropped column came first. The foreign table built its projection mask by
+  attribute and the Parquet reader read it by bound column, which skips the
+  dropped and absent ones. The mask is now indexed by attribute everywhere, the
+  Parquet foreign table's included. `iceberg_scan` was not affected.
+  `test/iceberg_fdw_projection.sh` and `test_iceberg_fdw_projection.py`,
+  `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
+
 - `pgcolumnar.compact_rewrite`, `recluster`, `recluster_hilbert`,
   `merge_small_groups`, `expire`, `vacuum`, `vacuum_sorted`, `cluster` and
   `cluster_hilbert` refuse a table that an open cursor of the same session

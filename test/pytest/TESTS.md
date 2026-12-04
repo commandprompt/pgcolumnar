@@ -445,6 +445,7 @@ behaviour, the source of that number is named.
 - [397. test_parquet_hive_partitioning.py: Hive partition columns inferred from the path](#397-test_parquet_hive_partitioningpy-hive-partition-columns-inferred-from-the-path)
 - [398. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table](#398-test_index_concurrentlypy-create-index-concurrently-and-reindex-concurrently-on-a-columnar-table)
 - [399. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files](#399-test_arrow_import_codecpy-import_arrow-reads-compressed-and-dictionary-encoded-arrow-files)
+- [400. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute](#400-test_iceberg_fdw_projectionpy-and-test_parquet_skip_indexpy-the-projection-mask-is-indexed-by-attribute)
 
 ## 1. How to read a test in here
 
@@ -17506,3 +17507,28 @@ After the #2340 review, a claimed length is also compared with what its field ca
 | `test_over_lz4_int64`, `test_over_lz4_wide` | the same over-claims under LZ4_FRAME, each buffer claiming 2^20 bytes within the 256x ratio bound: a 4-row int64 column's values, and all 16 buffers of 8 int64 columns. XX001 naming the buffer, no row |
 | `test_over_int64`, `test_over_wide`, `test_over_utf8`, `test_over_list`, `test_over_dict` | a 4-row batch's buffer claims 2^28 bytes, within its ZSTD ratio bound: an int64 column's values, all 16 buffers of 8 int64 columns, a string's data, a list's elements, a DictionaryBatch's string data. XX001 naming the buffer, no row |
 | `test_no_malformed_file_crashed_the_server` | every malformed file again, each on a fresh connection: no "terminated by signal" in the server log over them, and the server answers |
+
+## 400. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute
+
+Eight tests added to `test_iceberg_fdw_projection.py`, and three tests plus one parameter of `test_psi_pages_skipped` to `test_parquet_skip_index.py`, the twins of the checks the same change adds to `test/iceberg_fdw_projection.sh` and `test/parquet_skip_index.sh`, by the same names (#2353). The two suites now hold 15 and 108 checks. The Iceberg foreign table built its projection mask by tupdesc attribute, and the Parquet reader read it by bound-target position. The reader leaves no target for a dropped column or for a field the data file lacks (a column added after the file was written), so past such a column the two disagreed: the referenced column read NULL, and a filter on it dropped every row. `SELECT *` of the added-column table referenced every column and stayed right. Now the mask is indexed by attribute everywhere: the reader looks each target up by `tops[t].attno`, and the Parquet foreign table builds its mask by attribute too.
+
+The Iceberg arms read a copy of the wide fixture's metadata whose schema 1 adds `added` (field 14), which the data file predates, through `wa (k, added, c0, ...)`, and the original metadata through `wd (k, gone, c0, ...)` with `gone` dropped. Each is compared with bare `iceberg_scan`, which reads every column. The Parquet arms read the page-index file through `pid`, with a dropped column before the projection, and the list file through `pild`, with a dropped column before the list column, compared with the heap copies by named columns, because the existing rows arms select `t::text`, a whole-row reference that decodes every column.
+
+Removal proof, PG 18 with cassert, both harnesses, the same names red: main's reader (e6bd1775) reddens the five Iceberg arms (the two premises and the Parquet FDW arm stay green) (M1). The Parquet foreign table was consistent on main, so its arms guard the new convention. Mutants, each red by the same names in both harnesses: the Parquet foreign table's mask built by target position (`needTop[t] = true`) reddens the Parquet FDW arm in the Iceberg suite and three of the four page-index arms (M2). The per-row assembly loop reading `needTop[t]` reddens the five Iceberg arms, the added-column premise and the Parquet FDW arm (M3). The leaf-selection loop reading `needTop[t0]` reddens the five Iceberg arms and the Parquet FDW arm (M4). The skipped-row walk of a page selection reading `needTop[t]` reddens the page-index "skips pages" and "reads n and u" arms (M5). The page selection's flat-column test reading `needTop[t]` makes a selection with the list column in the projection, which reddens "no page selection is made" (M6).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_added_column_reads_null` | premise: added column before it : the added column reads null on every row |
+| `test_premise_added_column_select_star` | premise: added column before it : select-star matches iceberg_scan |
+| `test_added_column_one_column` | added column before it : one column matches iceberg_scan |
+| `test_added_column_filter` | added column before it : a filter on the column keeps its rows |
+| `test_added_column_join` | added column before it : a join reads the column |
+| `test_dropped_column_one_column` | dropped column before it : one column matches iceberg_scan |
+| `test_dropped_column_select_star` | dropped column before it : select-star matches iceberg_scan |
+| `test_parquet_fdw_dropped_column_one_column` | parquet FDW, dropped column before it : one column matches iceberg_scan |
+| `test_psi_pages_skipped` (one more parameter) | page index, dropped column before the projection: id BETWEEN 49990 AND 50010 skips pages |
+| `test_psi_dropped_column_rows` | page index, dropped column before the projection: id BETWEEN 49990 AND 50010 reads n and u as the full scan does |
+| `test_psi_dropped_column_list_no_selection` | page index, dropped column before a list column: with the list in the projection, no page selection is made |
+| `test_psi_dropped_column_list_rows` | page index, dropped column before a list column: id IN (5, 6) reads the list as the full scan does |
