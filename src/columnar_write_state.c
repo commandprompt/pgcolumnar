@@ -1745,6 +1745,33 @@ PgColumnarBufferedRowByNumber(Relation rel, uint64 rowNumber, Snapshot snapshot,
 	return false;
 }
 
+/*
+ * PgColumnarRowIsBuffered
+ *		True when rowNumber is still in an unflushed write buffer of rel, so no
+ *		row group covers it yet. A kept buffer (#1360) is on disk under a deeper
+ *		subtransaction and does not count. Reads process-local memory only.
+ */
+bool
+PgColumnarRowIsBuffered(Relation rel, uint64 rowNumber)
+{
+	Oid			relid = RelationGetRelid(rel);
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarWriteStates)
+	{
+		PgColumnarWriteState *ws = (PgColumnarWriteState *) lfirst(lc);
+
+		if (ws->relid != relid || !ws->haveReservation ||
+			ws->flushedUnder != InvalidSubTransactionId)
+			continue;
+		if (rowNumber >= ws->stripeFirstRowNumber &&
+			rowNumber < ws->stripeFirstRowNumber + ws->stripeRowCount)
+			return true;
+	}
+
+	return false;
+}
+
 typedef struct FlushColumnResult
 {
 	StringInfo	chunk;			/* [validity][finalData] column-chunk bytes; NULL if skipped */

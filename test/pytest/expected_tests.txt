@@ -3166,4 +3166,8 @@ guard_tests 931
 # codecs premise, each layout with a ZSTD and an LZ4_FRAME body (4 parameters), and an over-claim per layout under
 # both codecs (4 parameters). By collection.
 # restated after the merge of origin/main e6bd1775 (#2340): 8453 + 47 (this branch's tests: 36 + 2 + 9) = 8500.
-cluster_tests 8500
+# cluster_tests 8500 -> 8527 for #2356's 27 tests in the new test_trigger_buffered_rows.py: a row trigger that
+# deletes or updates a row its own statement inserted, through an Index Scan and the other scans, inside plpgsql
+# EXCEPTION blocks, outside a trigger, the UPDATE row-group count, the default-plan reproduction, the plan and heap
+# premises and the crash count. By collection over the cluster files (the complement of NO_CLUSTER).
+cluster_tests 8527

@@ -1047,6 +1047,21 @@ true until the next version shipped.
 
 ### Fixed
 
+- A row trigger can delete or update a row its own statement inserted when the
+  trigger's statement reaches it through an Index Scan (#2356). Row triggers run
+  before the inserting statement flushes its write buffer, and the Index Scan
+  found the row in that buffer, but the delete then needed a row group covering
+  it and stopped with XX000 `columnar: cannot delete row N: no row group covers
+  it`. An AFTER INSERT trigger running `DELETE FROM t WHERE id = NEW.id` on a
+  150,000-row table with a primary key failed at default settings, and so did an
+  UPDATE of NEW, an AFTER UPDATE trigger updating NEW, and a BEFORE INSERT
+  trigger deleting an earlier row of the same INSERT. Heap deletes or updates the
+  row. No shape returned wrong rows; each one failed. Seq, bitmap and custom
+  scans flush the buffer when they begin, so they always worked. Delete and
+  update now flush the relation's write state first when their target row is
+  still buffered, including inside a plpgsql EXCEPTION block (#1360).
+  `test/trigger_buffered_rows.sh` and `test_trigger_buffered_rows.py`.
+
 - `pgcolumnar.compact_rewrite`, `recluster`, `recluster_hilbert`,
   `merge_small_groups`, `expire`, `vacuum`, `vacuum_sorted`, `cluster` and
   `cluster_hilbert` refuse a table that an open cursor of the same session

@@ -446,6 +446,7 @@ behaviour, the source of that number is named.
 - [398. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table](#398-test_index_concurrentlypy-create-index-concurrently-and-reindex-concurrently-on-a-columnar-table)
 - [399. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files](#399-test_arrow_import_codecpy-import_arrow-reads-compressed-and-dictionary-encoded-arrow-files)
 - [400. test_arrow_import_layouts.py: import_arrow reads the large, view and run-end encoded Arrow layouts](#400-test_arrow_import_layoutspy-import_arrow-reads-the-large-view-and-run-end-encoded-arrow-layouts)
+- [401. test_trigger_buffered_rows.py: a row trigger deletes or updates a row its own statement inserted](#401-test_trigger_buffered_rowspy-a-row-trigger-deletes-or-updates-a-row-its-own-statement-inserted)
 
 ## 1. How to read a test in here
 
@@ -17550,3 +17551,32 @@ After #2340's field bound was merged in (#2342 review), a compressed body broke 
 | `test_bad_ree_length` | a run-end encoded array of 2^40 values in a batch of 6 rows: XX001, so a batch's length bounds the rows a file expands to |
 | `test_over_claim_large`, `test_over_claim_view`, `test_over_claim_large_list`, `test_over_claim_ree` | a 4-row batch whose large string data, string view variadic buffer, large list elements or run-end values buffer claims 2^28 bytes under ZSTD and 2^20 under LZ4_FRAME is refused with XX001 naming the buffer, no row |
 | `test_no_malformed_layout_file_crashed_the_server` | every malformed file again, each on a fresh connection: no "terminated by signal" in the server log over them, and the server answers |
+
+## 401. test_trigger_buffered_rows.py: a row trigger deletes or updates a row its own statement inserted
+
+The twin of `test/trigger_buffered_rows.sh`, with the same 27 check names, one test per check (#2356). Row triggers fire in ExecutorFinish, and the inserting statement flushes its write buffer in ExecutorEnd, after them. So a trigger's DELETE or UPDATE of NEW runs while NEW is still buffered. An Index Scan fetches the row from the buffer, and the delete then looked for the row group covering it, which a buffered row does not have yet: XX000 "columnar: cannot delete row N: no row group covers it". A seq, bitmap or custom scan flushes the relation's buffer when it begins, so it never hit this. Delete and update now flush first when their target row is still buffered. Each shape runs on a columnar table and on heap, each with a primary key, rows 1000..1100 committed and the same trigger. The comparison covers the statement's outcome, the rows, the sum of ids, the sum of values, and how many inserted rows (id < 1000) an Index Scan still finds. A shape counts only when heap's statement succeeded.
+
+Removal proof, in both harnesses on PG 18 with cassert, with the same names red in both: on main cbd34ea2 with these tests, 14 checks are red, every Index Scan shape, the four EXCEPTION-block shapes and the default plan. The premises, the bitmap, seq and custom scan controls, the writable CTE, the two-statement transaction, the row-group count and the crash count pass. Mutants, on PG 18 with cassert in both harnesses, each red by the same names: the fix reverted reddens the same 14 (M0); no flush in update reddens the 3 update shapes (M1); no flush in delete reddens the 11 delete shapes (M2); a flush before every deleted or updated row, buffered or not, reddens the row-group count, the UPDATE writing a row group per row (M3); `PgColumnarRowIsBuffered` counting only buffers the current subtransaction owns reddens the 4 EXCEPTION-block shapes (M4), as does a flush of only the current subtransaction's buffers in place of the relation's (M5); missing the buffer's first row (`rowNumber > stripeFirstRowNumber`) reddens all 14 (M6).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_index_settings`, `test_premise_bitmap_settings`, `test_premise_seq_settings`, `test_premise_custom_settings` | premise: each scan's settings make the trigger's `DELETE ... WHERE id = 1` plan an Index Scan, a Bitmap Heap Scan, a Seq Scan or the custom scan |
+| `test_premise_heap_deletes_new` | premise: on heap the after-insert trigger deletes the row it fired for: 101 rows, none of them inserted |
+| `test_delete_new_index`, `test_update_new_index` | an after-insert trigger deletes NEW, or updates it, through an Index Scan, after a single-row INSERT, as heap does |
+| `test_delete_new_multi`, `test_update_new_multi` | the same after a three-row VALUES |
+| `test_delete_new_insert_select`, `test_delete_new_copy` | delete NEW after an INSERT ... SELECT of 50 rows and after a COPY of 5 |
+| `test_before_delete_previous` | a before-insert trigger deletes the previous row of the same five-row INSERT, which is still buffered |
+| `test_two_inserts_one_transaction` | delete NEW in each of two INSERTs in one transaction |
+| `test_after_update_updates_new` | an after-update trigger updates NEW once (`pg_trigger_depth() = 1`), the new version still buffered |
+| `test_block_deletes_new` | delete NEW inside a plpgsql EXCEPTION block: the flush goes under the block's subtransaction while the enclosing statement owns the buffer (#1360) |
+| `test_block_raises_keeps_row` | a block that deletes NEW and then raises: the rollback takes the delete mark and the flush's catalog rows, and the row stays, as on heap |
+| `test_before_block_then_more_rows`, `test_before_block_raises_then_more_rows` | a before-insert trigger's block deletes the previous row (and in the second, raises), and the INSERT then appends more rows to the buffer the block flushed |
+| `test_bitmap_scan`, `test_seq_scan`, `test_custom_scan` | control: through a Bitmap Heap Scan, a Seq Scan or the custom scan, which flush when they begin, delete or update NEW as heap does |
+| `test_writable_cte` | `WITH i AS (INSERT ... RETURNING id) DELETE ... USING i` deletes nothing, as on heap: the DELETE does not see the CTE's rows |
+| `test_insert_then_delete_one_transaction` | an INSERT then a DELETE as two statements of one transaction |
+| `test_update_adds_one_row_group` | an UPDATE of 2000 rows through an Index Scan adds one row group: the flush is only for a buffered target row, not before each row once new versions are buffered |
+| `test_premise_default_plan` | premise: on 150,000 analyzed rows the trigger's DELETE plans an Index Scan with no setting changed |
+| `test_default_plan_deletes_new` | at that default plan an after-insert trigger deletes NEW: the issue's reproduction |
+| `test_no_backend_crashed_over_the_trigger_shapes` | no "terminated by signal" in the server log over the module |

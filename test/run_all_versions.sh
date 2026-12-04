@@ -361,6 +361,7 @@ SUITES=(
 	tid_range_scan
 	tier_partition
 	timeseries_recipes
+	trigger_buffered_rows
 	truncate_cleanup
 	ttl_expire
 	type_matrix
