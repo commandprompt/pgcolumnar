@@ -3154,5 +3154,6 @@ guard_tests 931
 # restated after the merge of origin/main adff2e31 (#2346): 8205 + 129 = 8334.
 # restated after the merge of origin/main 6c098a75 (#2338): 8334 + 58 (#2341's test_index_concurrently.py and the
 # tests it adds to existing files; no cluster test file changed on both sides) = 8392.
-# #2101: + 72 (test_system_columns.py, the only cluster file it changes) = 8464.
-cluster_tests 8464
+# restated by jdatcmd onto d65b2be2: 8392 + 61 (this branch's tests) = 8453.
+# restated by jdatcmd onto e6bd1775: 8453 + 72 (this branch's tests) = 8525.
+cluster_tests 8525
