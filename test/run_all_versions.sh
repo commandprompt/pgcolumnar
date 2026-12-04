@@ -82,8 +82,8 @@ SUITES=(
 	corruption
 	cost_written_geometry
 	create_with_options
-	cursor_rewrite_in_use
 	current_of
+	cursor_rewrite_in_use
 	cursor_table_in_use
 	debug_hook_privilege
 	decode_interrupts

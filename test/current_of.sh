@@ -98,14 +98,15 @@ same_as_heap() {
 
 # plan_of TABLE SHAPE SELECT -> the cursor's scan node, as EXPLAIN names it
 plan_of() {
-	local t=$1 sel=${3//@/$1}
-	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At 2>&1 <<SQL |
+	local t=$1 sel=${3//@/$1} plan
+	plan="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At 2>&1 <<SQL
 BEGIN;
 ${SHAPE[$2]}
 EXPLAIN (COSTS OFF) DECLARE x CURSOR FOR $sel;
 ROLLBACK;
 SQL
-		grep -oE '(Custom Scan \(PgColumnarScan\)|Seq Scan|Index Only Scan|Index Scan|Bitmap Heap Scan)( using [a-z_]+)? on '"$t" |
+)"
+	grep -oE '(Custom Scan \(PgColumnarScan\)|Seq Scan|Index Only Scan|Index Scan|Bitmap Heap Scan)( using [a-z_]+)? on '"$t" <<<"$plan" |
 		head -1 | sed -E "s/( using [a-z_]+)? on $t\$//"
 }
 declare -A NODE=([custom]="Custom Scan (PgColumnarScan)" [seq]="Seq Scan" [index]="Index Scan"
