@@ -17,6 +17,8 @@
 # xmax, cmin and cmax are always 0) is pinned and documented in
 # docs/limitations.md.
 set -uo pipefail
+# parallel_copy prepares one transaction per worker; the setting is PGC_POSTMASTER
+export PGC_EXTRA_CONF=$'max_prepared_transactions=8'
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
@@ -135,12 +137,118 @@ for t in h c; do
 		"$(q "WITH u AS (UPDATE $t SET v = 0 WHERE id = 8 AND xmin = '$x8' RETURNING 1) SELECT count(*) FROM u;")" "1"
 done
 
+# --- subtransactions: a row written in a savepoint carries the subtransaction's xid,
+# as on heap. Each statement flushes its own group under the current subtransaction,
+# so a group never mixes two writers; a rolled-back savepoint's group is not visible.
+psql_run "BEGIN;
+INSERT INTO h VALUES (4001, 4001); INSERT INTO c VALUES (4001, 4001);
+SAVEPOINT s; INSERT INTO h VALUES (4002, 4002); INSERT INTO c VALUES (4002, 4002); RELEASE s;
+SAVEPOINT t; INSERT INTO h VALUES (4003, 4003); INSERT INTO c VALUES (4003, 4003); ROLLBACK TO t;
+INSERT INTO h VALUES (4004, 4004); INSERT INTO c VALUES (4004, 4004);
+SAVEPOINT u; INSERT INTO h VALUES (4005, 4005); INSERT INTO c VALUES (4005, 4005); RELEASE u;
+COMMIT;"
+SUB="SELECT string_agg(id || ':' || xmin, ',' ORDER BY id) FROM @ WHERE id BETWEEN 4001 AND 4005;"
+# ROLLBACK TO leaves its savepoint open, so 4004 is written in a new subtransaction
+# of t, not at the top: four writers, four xmins on heap.
+check "premise: on heap, the four rows written at the top, in s, in t after ROLLBACK TO, and in u carry four xmins" \
+	"$(q "SELECT count(DISTINCT xmin::text) FROM h WHERE id BETWEEN 4001 AND 4005;")" "4"
+check "premise: on heap and on columnar, the row of a rolled-back savepoint is gone" \
+	"$(q "SELECT count(*) FROM h WHERE id = 4003;")|$(q "SELECT count(*) FROM c WHERE id = 4003;")" "0|0"
+check "on columnar, rows written in released savepoints carry each subtransaction's xmin, as heap's do" \
+	"$(q "${SUB//@/c}")" "$(q "${SUB//@/h}")"
+
+# --- parallel_copy: its workers write under prepared transactions of their own, but
+# the rows are the caller's, as heap's COPY rows are (#2101 plan, A2)
+seq 5001 7000 | awk '{print $1","$1}' > "$PGC_WORKDIR/sc_pc.csv"
+g0="$(q "SELECT count(DISTINCT xmin::text) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('c');")"
+psql_run "BEGIN;
+COPY h FROM '$PGC_WORKDIR/sc_pc.csv' (FORMAT csv);
+SELECT pgcolumnar.parallel_copy('c', '$PGC_WORKDIR/sc_pc.csv', 4, false, 'csv');
+COMMIT;" >/dev/null
+check "premise: parallel_copy loaded 2000 rows into columnar, through more than one worker transaction" \
+	"$(q "SELECT count(*) FROM c WHERE id BETWEEN 5001 AND 7000;")|$(q "SELECT count(DISTINCT xmin::text) - $g0 > 1 FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('c');")" "2000|t"
+check "premise: on heap, the COPY's 2000 rows share one xmin" \
+	"$(q "SELECT count(DISTINCT xmin::text) FROM h WHERE id BETWEEN 5001 AND 7000;")" "1"
+check "on columnar, rows loaded by parallel_copy carry the xmin of the transaction that called it, as heap's COPY rows do" \
+	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM c WHERE id BETWEEN 5001 AND 7000;")" \
+	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM h WHERE id BETWEEN 5001 AND 7000;")"
+
+# --- import_parquet: one statement, so the caller's xid, as heap's INSERT
+psql_run "CREATE TABLE sc_src (id int, v int) USING pgcolumnar;
+INSERT INTO sc_src SELECT g, g FROM generate_series(8001, 8100) g;
+SELECT pgcolumnar.export_parquet('sc_src', '$PGC_WORKDIR/sc_src.parquet');" >/dev/null
+psql_run "BEGIN;
+INSERT INTO h SELECT g, g FROM generate_series(8001, 8100) g;
+SELECT pgcolumnar.import_parquet('c', '$PGC_WORKDIR/sc_src.parquet');
+COMMIT;" >/dev/null
+check "premise: import_parquet loaded 100 rows into columnar" "$(q "SELECT count(*) FROM c WHERE id BETWEEN 8001 AND 8100;")" "100"
+check "on columnar, rows loaded by import_parquet carry the xmin of the transaction that called it, as heap's INSERT rows do" \
+	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM c WHERE id BETWEEN 8001 AND 8100;")" \
+	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM h WHERE id BETWEEN 8001 AND 8100;")"
+
 # --- statements that do not rewrite the rows leave xmin alone ------------------------
 d0="$(q "${XS//@/c}")"
 psql_run "SELECT pgcolumnar.set_options('c', compression => 'lz4'); ALTER TABLE c RENAME COLUMN v TO w; ALTER TABLE c RENAME COLUMN w TO v;"
+# the catalog itself rewritten: heap's VACUUM FULL keeps a tuple's xmin, and so must
+# the group rows the xmin comes from (#2101 plan, (c))
+psql_run "VACUUM FULL pgcolumnar.row_group;"
 # the digest's length rides along, so two failed reads cannot compare equal
-check "on columnar, set_options and RENAME COLUMN leave every row's xmin as it was" \
+check "on columnar, set_options, RENAME COLUMN and a VACUUM FULL of pgcolumnar.row_group leave every row's xmin as it was" \
 	"$(q "${XS//@/c}")|${#d0}" "$d0|32"
+
+# --- A1: the group lookup uses the scan's snapshot. A REPEATABLE READ reader that
+# began before another session's compact_rewrite keeps reading the xmin it read first.
+psql_run "DELETE FROM h WHERE id = 3; DELETE FROM c WHERE id = 3;"
+o="$PGC_WORKDIR/sc_rr_other.out"
+other="env PATH='$PGC_BINDIR:$PATH' psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -X -qAt -c \"SELECT pgcolumnar.compact_rewrite('c', 0.0)\" > $o 2>&1"
+rr="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt 2>&1 <<SQL
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+${XS//@/c}
+\! $other
+${XS//@/c}
+COMMIT;
+SQL
+)"
+check "premise: another session's compact_rewrite rewrote groups of c while the reader's transaction was open" \
+	"$(sed -E 's/^[1-9][0-9]*$/rewrote/' "$o" | tail -1)" "rewrote"
+d1="$(sed -n 1p <<<"$rr")"; d2="$(sed -n 2p <<<"$rr")"
+check "on columnar, a REPEATABLE READ reader reads the same xmin before and after another session's compact_rewrite commits" \
+	"$([ "$d1" = "$d2" ] && [ ${#d1} = 32 ] && echo same || echo "$d1|$d2")" "same"
+# The same through a cursor opened before the rewrite, in the same transaction: #2346
+# refuses the rewrite there, and the value read again is unchanged.
+cur="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt -v VERBOSITY=sqlstate 2>&1 <<'SQL'
+BEGIN;
+DECLARE x CURSOR FOR SELECT id, xmin FROM c WHERE id = 10;
+FETCH 1 FROM x;
+SAVEPOINT p;
+SELECT pgcolumnar.compact_rewrite('c', 0.0);
+ROLLBACK TO p;
+SELECT id || '|' || xmin FROM c WHERE id = 10;
+COMMIT;
+SQL
+)"
+check "on columnar, with a cursor open in the transaction, compact_rewrite is refused (55006) and the row's xmin read again is unchanged" \
+	"$(grep -oE '^ERROR:  [0-9A-Z]{5}' <<<"$cur" | head -1 | cut -c9-)|$(grep -E '^10\|' <<<"$cur" | sort -u | wc -l)|$(grep -cE '^10\|' <<<"$cur")" "55006|1|2"
+
+# --- a rewrite that merges groups from several transactions: the merged group's rows
+# report its newest source (source_xmin), never an older one (#2101 plan, (a))
+psql_run "CREATE TABLE mh (id int) USING heap; CREATE TABLE mc (id int) USING pgcolumnar;" >/dev/null
+for i in 1 2 3; do psql_run "BEGIN; INSERT INTO mh VALUES ($i); INSERT INTO mc VALUES ($i); COMMIT;" >/dev/null; done
+check "premise: recluster merges mc's three groups, each from its own transaction, into one" \
+	"$(q "SELECT pgcolumnar.recluster('mc', 'id');")|$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('mc');")" "3|1"
+check "on columnar, after recluster merged three transactions' groups, every row reports the newest of their xmins" \
+	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM mc;")" "$(q "SELECT xmin FROM mh WHERE id = 3;")"
+
+# --- A4: tripwires. Each is refused today; when one goes green, xmax must stop being
+# 0 for the rows it touches, so this suite must be revisited (#2101).
+psql_run "CREATE TABLE su (id int PRIMARY KEY, v int) USING pgcolumnar; INSERT INTO su VALUES (1, 1);" >/dev/null
+check "tripwire (#2094): INSERT ... ON CONFLICT DO UPDATE on an existing key is refused (0A000); when it is not, xmax must stop being 0 for the updated row, see RETURNING (xmax = 0) AS inserted" \
+	"$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt -v VERBOSITY=sqlstate \
+		-c "INSERT INTO su VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING (xmax = 0) AS inserted;" 2>&1 |
+		grep -oE '^ERROR:  [0-9A-Z]{5}' | cut -c9-)" "0A000"
+check "tripwire (#2095): SELECT ... FOR UPDATE is refused (0A000); when it is not, a locked row's xmax must be the locker's xid" \
+	"$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt -v VERBOSITY=sqlstate \
+		-c "SELECT id FROM su WHERE id = 1 FOR UPDATE;" 2>&1 | grep -oE '^ERROR:  [0-9A-Z]{5}' | cut -c9-)" "0A000"
 
 # --- a whole-table rewrite: xmin becomes the rewriter's (documented). Heap's
 # VACUUM FULL keeps it. A guard on the old xmin then changes nothing: a spurious

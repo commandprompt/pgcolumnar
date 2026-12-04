@@ -229,6 +229,114 @@ def test_guard_on_an_unchanged_row(sc, expect, t):
                 f"on {t}, an UPDATE guarded by the xmin of a row nobody changed since changes it")
 
 
+# ---- subtransactions: a row written in a savepoint carries the subtransaction's xid
+SUB = "SELECT string_agg(id || ':' || xmin, ',' ORDER BY id) FROM {t} WHERE id BETWEEN 4001 AND 4005"
+
+
+@functools.lru_cache(maxsize=None)
+def _savepoints(dsn):
+    with psycopg.connect(dsn) as c:	# one transaction
+        for t in ("h", "c"):
+            c.execute(f"INSERT INTO {t} VALUES (4001, 4001)")
+        c.execute("SAVEPOINT s")
+        for t in ("h", "c"):
+            c.execute(f"INSERT INTO {t} VALUES (4002, 4002)")
+        c.execute("RELEASE s")
+        c.execute("SAVEPOINT t")
+        for t in ("h", "c"):
+            c.execute(f"INSERT INTO {t} VALUES (4003, 4003)")
+        c.execute("ROLLBACK TO t")
+        for t in ("h", "c"):
+            c.execute(f"INSERT INTO {t} VALUES (4004, 4004)")
+        c.execute("SAVEPOINT u")
+        for t in ("h", "c"):
+            c.execute(f"INSERT INTO {t} VALUES (4005, 4005)")
+        c.execute("RELEASE u")
+        c.commit()
+    return True
+
+
+def test_heap_savepoints_carry_four_xmins(sc, expect):
+    _savepoints(sc["dsn"])
+    # ROLLBACK TO leaves its savepoint open, so 4004 is written in a new subtransaction of t
+    expect.text(_one(sc["dsn"], "SELECT count(DISTINCT xmin::text) FROM h WHERE id BETWEEN 4001 AND 4005"), "4",
+                "premise: on heap, the four rows written at the top, in s, in t after ROLLBACK TO, and in u carry four xmins")
+
+
+def test_rolled_back_savepoint_row_is_gone(sc, expect):
+    _savepoints(sc["dsn"])
+    got = f"{_one(sc['dsn'], 'SELECT count(*) FROM h WHERE id = 4003')}|{_one(sc['dsn'], 'SELECT count(*) FROM c WHERE id = 4003')}"
+    expect.text(got, "0|0", "premise: on heap and on columnar, the row of a rolled-back savepoint is gone")
+
+
+def test_savepoint_rows_carry_the_subtransactions_xmin(sc, expect):
+    _savepoints(sc["dsn"])
+    expect.text(_one(sc["dsn"], SUB.format(t="c")), _one(sc["dsn"], SUB.format(t="h")),
+                "on columnar, rows written in released savepoints carry each subtransaction's xmin, as heap's do")
+
+
+# ---- parallel_copy and import_parquet: the caller's xid, as heap's COPY and INSERT
+@pytest.fixture(scope="module")
+def files_dir(tmp_path_factory):
+    return tmp_path_factory.mktemp("sc_files")
+
+
+@functools.lru_cache(maxsize=None)
+def _loads(dsn, d):
+    csv = f"{d}/sc_pc.csv"
+    with open(csv, "w") as fh:
+        fh.write("".join(f"{i},{i}\n" for i in range(5001, 7001)))
+    groups = "SELECT count(DISTINCT xmin::text) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('c')"
+    g0 = int(_one(dsn, groups))
+    with psycopg.connect(dsn) as c:
+        c.execute(f"COPY h FROM '{csv}' (FORMAT csv)")
+        c.execute(f"SELECT pgcolumnar.parallel_copy('c', '{csv}', 4, false, 'csv')")
+        c.commit()
+    g1 = int(_one(dsn, groups))
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("CREATE TABLE sc_src (id int, v int) USING pgcolumnar")
+        c.execute("INSERT INTO sc_src SELECT g, g FROM generate_series(8001, 8100) g")
+        c.execute(f"SELECT pgcolumnar.export_parquet('sc_src', '{d}/sc_src.parquet')")
+    with psycopg.connect(dsn) as c:
+        c.execute("INSERT INTO h SELECT g, g FROM generate_series(8001, 8100) g")
+        c.execute(f"SELECT pgcolumnar.import_parquet('c', '{d}/sc_src.parquet')")
+        c.commit()
+    return "t" if g1 - g0 > 1 else "f"
+
+
+XD = "SELECT string_agg(DISTINCT xmin::text, ',') FROM {t} WHERE id BETWEEN {lo} AND {hi}"
+
+
+def test_parallel_copy_premise(sc, files_dir, expect):
+    more = _loads(sc["dsn"], str(files_dir))
+    expect.text(f"{_one(sc['dsn'], 'SELECT count(*) FROM c WHERE id BETWEEN 5001 AND 7000')}|{more}", "2000|t",
+                "premise: parallel_copy loaded 2000 rows into columnar, through more than one worker transaction")
+
+
+def test_heap_copy_shares_one_xmin(sc, files_dir, expect):
+    _loads(sc["dsn"], str(files_dir))
+    expect.text(_one(sc["dsn"], "SELECT count(DISTINCT xmin::text) FROM h WHERE id BETWEEN 5001 AND 7000"), "1",
+                "premise: on heap, the COPY's 2000 rows share one xmin")
+
+
+def test_parallel_copy_rows_carry_the_callers_xmin(sc, files_dir, expect):
+    _loads(sc["dsn"], str(files_dir))
+    expect.text(_one(sc["dsn"], XD.format(t="c", lo=5001, hi=7000)), _one(sc["dsn"], XD.format(t="h", lo=5001, hi=7000)),
+                "on columnar, rows loaded by parallel_copy carry the xmin of the transaction that called it, as heap's COPY rows do")
+
+
+def test_import_parquet_premise(sc, files_dir, expect):
+    _loads(sc["dsn"], str(files_dir))
+    expect.text(_one(sc["dsn"], "SELECT count(*) FROM c WHERE id BETWEEN 8001 AND 8100"), "100",
+                "premise: import_parquet loaded 100 rows into columnar")
+
+
+def test_import_parquet_rows_carry_the_callers_xmin(sc, files_dir, expect):
+    _loads(sc["dsn"], str(files_dir))
+    expect.text(_one(sc["dsn"], XD.format(t="c", lo=8001, hi=8100)), _one(sc["dsn"], XD.format(t="h", lo=8001, hi=8100)),
+                "on columnar, rows loaded by import_parquet carry the xmin of the transaction that called it, as heap's INSERT rows do")
+
+
 # ---- statements that do not rewrite the rows leave xmin alone
 def test_set_options_and_rename_keep_xmin(sc, expect):
     dsn = sc["dsn"]
@@ -237,9 +345,131 @@ def test_set_options_and_rename_keep_xmin(sc, expect):
         c.execute("SELECT pgcolumnar.set_options('c', compression => 'lz4')")
         c.execute("ALTER TABLE c RENAME COLUMN v TO w")
         c.execute("ALTER TABLE c RENAME COLUMN w TO v")
+        # the catalog itself rewritten: heap's VACUUM FULL keeps a tuple's xmin
+        c.execute("VACUUM FULL pgcolumnar.row_group")
     # the digest's length rides along, so two failed reads cannot compare equal
     expect.text(f"{_one(dsn, XS.format(t='c'))}|{len(d0)}", f"{d0}|32",
-                "on columnar, set_options and RENAME COLUMN leave every row's xmin as it was")
+                "on columnar, set_options, RENAME COLUMN and a VACUUM FULL of pgcolumnar.row_group leave every row's xmin as it was")
+
+
+# ---- A1: the group lookup uses the scan's snapshot
+@functools.lru_cache(maxsize=None)
+def _repeatable_read(dsn):
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("DELETE FROM h WHERE id = 3")
+        c.execute("DELETE FROM c WHERE id = 3")
+    d1 = d2 = other = None
+    with psycopg.connect(dsn) as a:
+        a.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        try:
+            d1 = a.execute(XS.format(t="c")).fetchone()[0]
+        except psycopg.Error as e:
+            d1 = f"error:{e.sqlstate}"
+            a.rollback()
+            a.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            a.execute("SELECT 1")
+        with psycopg.connect(dsn, autocommit=True) as b:
+            try:
+                n = b.execute("SELECT pgcolumnar.compact_rewrite('c', 0.0)").fetchone()[0]
+                other = "rewrote" if n and n > 0 else str(n)
+            except psycopg.Error as e:
+                other = e.sqlstate
+        try:
+            d2 = a.execute(XS.format(t="c")).fetchone()[0]
+        except psycopg.Error as e:
+            d2 = f"error:{e.sqlstate}"
+        a.rollback()
+    same = "same" if d1 == d2 and isinstance(d1, str) and len(d1) == 32 else f"{d1}|{d2}"
+    return other, same
+
+
+def test_repeatable_read_premise(sc, expect):
+    expect.text(_repeatable_read(sc["dsn"])[0], "rewrote",
+                "premise: another session's compact_rewrite rewrote groups of c while the reader's transaction was open")
+
+
+def test_repeatable_read_keeps_its_xmin(sc, expect):
+    expect.text(_repeatable_read(sc["dsn"])[1], "same",
+                "on columnar, a REPEATABLE READ reader reads the same xmin before and after another session's compact_rewrite commits")
+
+
+def test_cursor_open_refuses_the_rewrite_and_keeps_xmin(sc, expect):
+    _repeatable_read(sc["dsn"])
+    state, vals = "", []
+    try:
+        with psycopg.connect(sc["dsn"]) as c:
+            c.execute("DECLARE x CURSOR FOR SELECT id, xmin FROM c WHERE id = 10")
+            vals += [f"{r[0]}|{r[1]}" for r in c.execute("FETCH 1 FROM x").fetchall()]
+            c.execute("SAVEPOINT p")
+            try:
+                c.execute("SELECT pgcolumnar.compact_rewrite('c', 0.0)")
+            except psycopg.Error as e:
+                state = e.sqlstate
+            c.execute("ROLLBACK TO p")
+            vals += [f"{r[0]}|{r[1]}" for r in c.execute("SELECT id, xmin FROM c WHERE id = 10").fetchall()]
+            c.commit()
+    except psycopg.Error as e:
+        state = state or e.sqlstate
+    expect.text(f"{state}|{len(set(vals))}|{len(vals)}", "55006|1|2",
+                "on columnar, with a cursor open in the transaction, compact_rewrite is refused (55006) and the row's xmin read again is unchanged")
+
+
+# ---- a rewrite that merges groups from several transactions: the newest source
+@functools.lru_cache(maxsize=None)
+def _merged(dsn):
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("CREATE TABLE mh (id int) USING heap")
+        c.execute("CREATE TABLE mc (id int) USING pgcolumnar")
+    for i in (1, 2, 3):
+        with psycopg.connect(dsn) as c:
+            c.execute(f"INSERT INTO mh VALUES ({i})")
+            c.execute(f"INSERT INTO mc VALUES ({i})")
+            c.commit()
+    n = _one(dsn, "SELECT pgcolumnar.recluster('mc', 'id')")
+    groups = _one(dsn, "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('mc')")
+    return f"{n}|{groups}"
+
+
+def test_recluster_merges_three_groups(sc, expect):
+    expect.text(_merged(sc["dsn"]), "3|1",
+                "premise: recluster merges mc's three groups, each from its own transaction, into one")
+
+
+def test_merged_group_reports_the_newest_xmin(sc, expect):
+    _merged(sc["dsn"])
+    expect.text(_one(sc["dsn"], "SELECT string_agg(DISTINCT xmin::text, ',') FROM mc"),
+                _one(sc["dsn"], "SELECT xmin FROM mh WHERE id = 3"),
+                "on columnar, after recluster merged three transactions' groups, every row reports the newest of their xmins")
+
+
+# ---- A4: tripwires, refused today; when one goes green this suite must be revisited
+def _state(dsn, sql):
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(sql)
+        return "ok"
+    except psycopg.Error as e:
+        return e.sqlstate
+
+
+@pytest.fixture(scope="module")
+def su(sc):
+    with psycopg.connect(sc["dsn"], autocommit=True) as c:
+        c.execute("CREATE TABLE su (id int PRIMARY KEY, v int) USING pgcolumnar")
+        c.execute("INSERT INTO su VALUES (1, 1)")
+    return sc["dsn"]
+
+
+def test_tripwire_on_conflict_do_update(su, expect):
+    expect.text(_state(su, "INSERT INTO su VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING (xmax = 0) AS inserted"),
+                "0A000",
+                "tripwire (#2094): INSERT ... ON CONFLICT DO UPDATE on an existing key is refused (0A000); when it is not, "
+                "xmax must stop being 0 for the updated row, see RETURNING (xmax = 0) AS inserted")
+
+
+def test_tripwire_for_update(su, expect):
+    expect.text(_state(su, "SELECT id FROM su WHERE id = 1 FOR UPDATE"), "0A000",
+                "tripwire (#2095): SELECT ... FOR UPDATE is refused (0A000); when it is not, a locked row's xmax must be the locker's xid")
 
 
 # ---- a whole-table rewrite: xmin becomes the rewriter's (documented)
