@@ -11,10 +11,13 @@
 # table with 55006 (CheckTableNotInUse). The rewrites now refuse it the same way,
 # before they change anything.
 #
-# An open cursor on the table is not refused: it reads the old storage under its
-# own snapshot and returns every row, so refusing it would take away something
-# that works. The online rewrites (compact_rewrite, recluster) keep pending
-# triggers working and are not changed.
+# An open cursor on the table is refused too, with 55006 (#2319). This suite's
+# control for it said the opposite, and it could not see the defect: its cursor
+# had an ORDER BY, whose sort reads every row at the first FETCH, so nothing was
+# read after the rewrite. A Seq Scan cursor that does read on died with XX001.
+# test/cursor_rewrite_in_use.sh covers every rewrite under each cursor shape. The
+# online rewrites (compact_rewrite, recluster, recluster_hilbert) refuse pending
+# triggers as well, in the last section below.
 #
 # Usage:  test/rewrite_pending_triggers.sh [PG_CONFIG]
 
@@ -74,12 +77,12 @@ check "pgcolumnar.vacuum refuses a table with a pending deferred foreign-key che
 	"$(sqlstate_of "BEGIN; INSERT INTO rp_child VALUES (101, 7); SELECT pgcolumnar.vacuum('rp_child'); COMMIT;")|$(q "SELECT count(*) FROM rp_child;")" \
 	"55006|100"
 
-# Control: an open cursor on the table does not block the rewrite, and it still
-# reads every row it should.
+# An open cursor on the table blocks the rewrite as well (#2319), even one whose
+# sort has already read every row.
 build
-check "an open cursor does not block pgcolumnar.vacuum, and it reads the rest of its rows" \
-	"$(q "BEGIN; DECLARE c CURSOR FOR SELECT id FROM rp ORDER BY id; FETCH 2 FROM c; SELECT pgcolumnar.vacuum('rp'); MOVE FORWARD ALL IN c; COMMIT;" | tr '\n' ' ' | sed 's/ *$//')" \
-	"BEGIN DECLARE CURSOR 1 2  MOVE 998 COMMIT"
+check "an open cursor blocks pgcolumnar.vacuum with 55006, and the table keeps its rows" \
+	"$(sqlstate_of "BEGIN; DECLARE c CURSOR FOR SELECT id FROM rp ORDER BY id; FETCH 2 FROM c; SELECT pgcolumnar.vacuum('rp'); COMMIT;")|$(q "SELECT count(*) FROM rp;")" \
+	"55006|1000"
 
 # ---- the online rewrites (OffgridwithJD, review of #2297) --------------------------
 #

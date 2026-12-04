@@ -11,10 +11,12 @@ functions), own fixture, own observations. Assertion names match the shell suite
 the two can be compared by name, not by importing each other.
 
 THE WINDOW IS THE LOCK WAIT, AT READ COMMITTED. Session A inserts 100 rows and holds
-its transaction open. Session B runs one statement that counts the table and then
-calls the maintenance op; the count runs at once under the statement snapshot, and
-the op waits for its AccessExclusiveLock. Once B is seen waiting, A commits. The
-premise asserts both halves: B's statement counted 50, and B was waiting.
+its transaction open. Session B runs one statement that asks whether A's xid is
+visible to its statement snapshot and then calls the maintenance op, which waits for
+its AccessExclusiveLock. Once B is seen waiting, A commits. The premise asserts both
+halves: A's xid was invisible to B's statement snapshot, and B was waiting. Until
+#2319 B counted the table instead; the op now refuses a table a scan of the same
+statement holds open (55006), as core's TRUNCATE does.
 
 This used to pin B's snapshot at REPEATABLE READ before A's commit and run the op
 inside that transaction. That is #2167's case: the op made A's rows visible to B's
@@ -32,7 +34,7 @@ OPTS = "-c statement_timeout=60s -c lock_timeout=30s"
 
 
 def _race(pgc_cluster, conn, table, call):
-    """-> ("<what B's statement counted>|<B was seen waiting>", rows that survive)."""
+    """-> ("<A's xid invisible to B's statement snapshot>|<B was seen waiting>", rows that survive)."""
     with conn.cursor() as cur:
         cur.execute(f"CREATE TABLE {table} (id int) USING pgcolumnar")
         cur.execute(f"INSERT INTO {table} SELECT g FROM generate_series(1,{BEFORE}) g")
@@ -48,9 +50,20 @@ def _race(pgc_cluster, conn, table, call):
         a.execute(f"INSERT INTO {table} SELECT g FROM generate_series({BEFORE + 1},{AFTER}) g")
         bpid = b.execute("SELECT pg_backend_pid()").fetchone()[0]
 
+        # A's xid, widened to xid8 with the current epoch, read while A holds it open, as
+        # the shell reads it. B's statement asks whether it is visible to its snapshot
+        # rather than counting the table: since #2319 the op refuses a table a scan of
+        # the same statement holds open (55006).
+        apid = a.execute("SELECT pg_backend_pid()").fetchone()[0]
+        axid = conn.execute("SELECT ((pg_snapshot_xmax(pg_current_snapshot())::text::bigint >> 32) << 32)"
+                            " + backend_xid::text::bigint FROM pg_stat_activity"
+                            " WHERE pid = %s AND backend_xid IS NOT NULL", (apid,)).fetchone()
+        axid = str(axid[0]) if axid else "none"
+
         def run_b():
             try:
-                out["count"] = b.execute(f"SELECT (SELECT count(*) FROM {table}), {call}").fetchone()[0]
+                out["count"] = b.execute(f"SELECT (NOT pg_visible_in_snapshot('{axid}'::xid8, "
+                                         f"pg_current_snapshot()))::text, {call}").fetchone()[0]
             except psycopg.Error as e:
                 out["count"] = e.sqlstate
 
@@ -94,7 +107,7 @@ def test_native_vacuum_race(pgc_cluster, pgc_conn, expect):
         seen, got = _race(pgc_cluster, pgc_conn, table, call)
         # _race reads what B's statement counted; it is asserted here, in the loop, so the grader reads
         # each literal name (#1045 class 2).
-        expect.text(seen, f"{BEFORE}|yes", premise)
+        expect.text(seen, "true|yes", premise)
         print(f"-- {label}: {got} rows survive")
         expect.num(got, AFTER, name)
 

@@ -441,8 +441,9 @@ behaviour, the source of that number is named.
 - [393. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index](#393-test_parquet_skip_indexpy-the-parquet-foreign-table-skips-by-text-statistics-bloom-filters-and-the-page-index)
 - [394. test_parquet_level_bounds.py: a Parquet level above the column's maximum is refused as corrupt](#394-test_parquet_level_boundspy-a-parquet-level-above-the-columns-maximum-is-refused-as-corrupt)
 - [395. test_cluster_key_types.py: cluster and recluster accept text, uuid and numeric keys](#395-test_cluster_key_typespy-cluster-and-recluster-accept-text-uuid-and-numeric-keys)
-- [396. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files](#396-test_arrow_import_codecpy-import_arrow-reads-compressed-and-dictionary-encoded-arrow-files)
-- [397. test_arrow_import_layouts.py: import_arrow reads the large, view and run-end encoded Arrow layouts](#397-test_arrow_import_layoutspy-import_arrow-reads-the-large-view-and-run-end-encoded-arrow-layouts)
+- [396. test_cursor_rewrite_in_use.py: a verb that moves or retires row groups refuses a table an open cursor reads](#396-test_cursor_rewrite_in_usepy-a-verb-that-moves-or-retires-row-groups-refuses-a-table-an-open-cursor-reads)
+- [397. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files](#397-test_arrow_import_codecpy-import_arrow-reads-compressed-and-dictionary-encoded-arrow-files)
+- [398. test_arrow_import_layouts.py: import_arrow reads the large, view and run-end encoded Arrow layouts](#398-test_arrow_import_layoutspy-import_arrow-reads-the-large-view-and-run-end-encoded-arrow-layouts)
 
 ## 1. How to read a test in here
 
@@ -5793,10 +5794,12 @@ invisible to the rewrite and was destroyed by the relfilenode swap (#295). Cover
 `vacuum()`, `vacuum_sorted()` and `cluster()`.
 
 Session A inserts 100 rows and holds its transaction open. Session B runs one READ
-COMMITTED statement that counts the table and then calls the maintenance op. The count
-runs at once under the statement snapshot, and the op waits for its AccessExclusiveLock.
-Once B is seen waiting, A commits. No sleeps decide the order: the premise asserts that
-B's statement counted 50 and that B was waiting.
+COMMITTED statement that asks whether A's xid (read from `pg_stat_activity` while A
+waits, widened to xid8) is visible to its statement snapshot, and then calls the
+maintenance op, which waits for its AccessExclusiveLock. Once B is seen waiting, A
+commits. No sleeps decide the order: the premise asserts that A's xid was invisible to
+B's statement snapshot and that B was waiting. Until #2319 B counted the table instead
+(50); the op now refuses a table a scan of the same statement holds open (55006).
 
 Until #2167 this pinned B's snapshot at REPEATABLE READ before A's commit and ran the op
 inside that transaction. That is #2167's case, where the op made A's rows visible to B's
@@ -5815,7 +5818,7 @@ three literal names the shell suite states.
 
 | test | what it holds |
 | --- | --- |
-| `test_native_vacuum_race` | every arm: per maintenance call, that B's statement counted 50 and B waited for its lock while A's transaction was open, then that all 150 rows survive; and that each op preserves the exact row set rather than only the count |
+| `test_native_vacuum_race` | every arm: per maintenance call, that A's xid was invisible to B's statement snapshot and B waited for its lock while A's transaction was open, then that all 150 rows survive; and that each op preserves the exact row set rather than only the count |
 
 ## 64. test_native_delete_vector_index.py: reading the delete vector uses its index
 
@@ -12759,7 +12762,7 @@ Every test makes one check under the shell's name, on a private database built o
 
 ## 295. test_native_fetch_group_memo.py: the by-row-number fetch resolves its row group from a memo, and the memo never serves a group it should not
 
-The twin of `test/native_fetch_group_memo.sh` (#709). 3000 index-probe fetches cost a bounded number of row_group index reads and no heap scan of row_group; scattered fetches are exact; and a group flushed under an aborted savepoint, or retired mid-statement by compact_rewrite() or compact(), never resurrects through a stale memo. Unique checks, an AFTER UPDATE trigger's OLD row, a fresh DELETE and a same-transaction TRUNCATE keep their behaviour.
+The twin of `test/native_fetch_group_memo.sh` (#709). 3000 index-probe fetches cost a bounded number of row_group index reads and no heap scan of row_group; scattered fetches are exact; and a group flushed under an aborted savepoint, or retired mid-statement by compact(), never resurrects through a stale memo; compact_rewrite() mid-statement is refused 55006 since #2319, while the statement's own scan holds the table. Unique checks, an AFTER UPDATE trigger's OLD row, a fresh DELETE and a same-transaction TRUNCATE keep their behaviour.
 
 The compact() arm calls compact once, inside the checked statement, and compact retires nothing while a transaction older than the `DELETE` is open (#1993). So both harnesses first wait up to 30 s until nothing holds the horizon at that `DELETE`, and check the count of what still holds it, which must be 0. Table `fd` has autovacuum off, so an autovacuum cannot retire the group first.
 
@@ -12776,7 +12779,7 @@ Every test makes one check under the shell's name, on a private database built o
 | `test_fgm_scattered_fetched_values_are_exact` | scattered index-fetched values are exact |
 | `test_fgm_same_transaction_flush_then_fetch` | same-transaction flush then fetch sees the new rows |
 | `test_fgm_aborted_savepoint_rows_do_not_resurrect` | rows flushed under an aborted savepoint do not resurrect through the cursor |
-| `test_fgm_same_statement_retire_neither_loses_nor_doubles` | a same-statement retire neither loses nor doubles rows (500|t|500) |
+| `test_fgm_same_statement_compact_rewrite_is_refused` | a same-statement compact_rewrite is refused 55006 while the statement's own scan holds r (#2319), and r keeps its 9000 rows; until #2319 the statement ran and read 500|t|500 (the memo reset's removal proof on PG18, which arm 3's `compact()` keeps) |
 | `test_fgm_no_transaction_older_than_the_delete_before_compact` | no transaction older than the DELETE from fd was open before the same-statement compact |
 | `test_fgm_same_statement_compact_resurrects_nothing` | a same-statement compact() of a fully deleted group resurrects nothing (10|t|0) |
 | `test_fgm_table_is_exact_after_the_rewrite` | the table is exact after the in-statement rewrite |
@@ -16049,7 +16052,7 @@ The fixture makes that state directly: 1000 rows and a second row with `id` 500,
 
 ## 371. test_rewrite_pending_triggers.py: a whole-table rewrite refuses a table with pending trigger events
 
-The twin of `test/rewrite_pending_triggers.sh`, with the same 20 check names (#2288). `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` give every row a new row number. A deferred AFTER trigger event queued earlier in the same transaction held the old item pointer, so COMMIT failed with XX000 "failed to fetch tuple1 for AFTER trigger". Each rewrite now refuses such a table with 55006, as PostgreSQL's `CLUSTER` and `VACUUM FULL` do. An open cursor is not refused, because it reads the old storage under its own snapshot and returns every row. The online rewrites (`compact_rewrite`, `recluster`, `recluster_hilbert`) refuse too (OffgridwithJD, review of #2297): they move rows and mark the old versions deleted by this transaction, so a pending deferred foreign-key or unique check skipped the moved row and COMMIT stored the violation with no error.
+The twin of `test/rewrite_pending_triggers.sh`, with the same 20 check names (#2288). `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` give every row a new row number. A deferred AFTER trigger event queued earlier in the same transaction held the old item pointer, so COMMIT failed with XX000 "failed to fetch tuple1 for AFTER trigger". Each rewrite now refuses such a table with 55006, as PostgreSQL's `CLUSTER` and `VACUUM FULL` do. An open cursor is refused too, with 55006 (#2319): this file's control for it said the opposite and could not see the defect, because its cursor's sort read every row at the first FETCH; section 396 covers every rewrite under each cursor shape. The online rewrites (`compact_rewrite`, `recluster`, `recluster_hilbert`) refuse too (OffgridwithJD, review of #2297): they move rows and mark the old versions deleted by this transaction, so a pending deferred foreign-key or unique check skipped the moved row and COMMIT stored the violation with no error.
 
 The fixture is 1000 rows with a `DEFERRABLE INITIALLY DEFERRED` constraint trigger that logs each row it fetches into a heap table. Removal proof, in both harnesses on PG 18: on main the five refusal checks are red (XX000); without the call in `pgcolumnar_compact_relation_curve` the two `cluster` checks are red; without the call in `pgcolumnar_compact_relation` the two `vacuum` checks and the foreign-key check are red.
 
@@ -16069,7 +16072,7 @@ The fixture is 1000 rows with a `DEFERRABLE INITIALLY DEFERRED` constraint trigg
 | `test_the_rewrite_succeeds_after_set_constraints_immediate[cluster]` | control: the same for `cluster` |
 | `test_the_rewrite_succeeds_after_set_constraints_immediate[cluster_hilbert]` | control: the same for `cluster_hilbert` |
 | `test_a_pending_foreign_key_check_is_refused` | a child row inserted under a `DEFERRABLE INITIALLY DEFERRED` foreign key, then `vacuum` of the child table: refused with 55006, 100 rows remain. On main COMMIT fails with XX000 |
-| `test_an_open_cursor_does_not_block_vacuum` | control: a cursor that fetched two rows, then `vacuum`, then `MOVE FORWARD ALL` moves over the other 998 rows |
+| `test_an_open_cursor_blocks_vacuum` | a cursor that fetched two rows blocks `vacuum` with 55006 (#2319), and the table keeps its 1000 rows |
 | `test_an_online_rewrite_refuses_a_pending_foreign_key_check[recluster]` | premise: `recluster` moves a row (its ctid changes) once `SET CONSTRAINTS ALL IMMEDIATE` fired the events; with a deferred foreign key's check pending for an orphan row, `recluster` refuses with 55006 and no orphan is stored. Without the check COMMIT stores the orphan |
 | `test_an_online_rewrite_refuses_a_pending_foreign_key_check[recluster_hilbert]` | the same for `recluster_hilbert` |
 | `test_recluster_refuses_a_pending_unique_check` | with a deferred unique constraint's check pending for a duplicate, `recluster` refuses with 55006 and the key stays unique. Without the check COMMIT stores the duplicate |
@@ -17161,17 +17164,158 @@ Removal proof, on PG 17 in the shell suite: reading the uuid ordinal little-endi
 | `test_nondeterministic_icu_key_clusters` | a text key under a nondeterministic ICU collation clusters, keeping every row (declared unrunnable without ICU) |
 | `test_jsonb_key_still_refused` | a jsonb key is still refused (0A000) |
 
-## 396. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files
+## 396. test_cursor_rewrite_in_use.py: a verb that moves or retires row groups refuses a table an open cursor reads
+The twin of `test/cursor_rewrite_in_use.sh`, with the same 129 check names (#2319). The online rewrites (`compact_rewrite`, `recluster`, `recluster_hilbert`, `merge_small_groups`) and `expire` retire row groups by deleting their catalog rows in the current transaction. The by-row-number read paths read the catalog with curcid moved up to the current command, so an older snapshot of the same transaction sees the retirement: a cursor opened before the verb read through its index wrong, with no error (an Index Scan returned 2726 of 3000 rows after `compact_rewrite`, a Bitmap Heap Scan one row 218 times). After a whole-table rewrite (`vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`) a Seq Scan cursor failed with XX001, and with an index on the table core's REINDEX refused with 55006 only after the rewrite had run, naming the index. Each verb now refuses with 55006, naming the table, while a query of the session still reads it, as PostgreSQL's `CLUSTER`, `VACUUM FULL` and `TRUNCATE` do. Each refusal arm is one verb under a cursor of one plan shape (Index Scan, Index Only Scan, Bitmap Heap Scan, Seq Scan), with a premise for the shape; an arm per verb shows it runs and moves or drops rows with no cursor open, and another shows it runs after `CLOSE` in the same transaction.
 
-The twin of `test/arrow_import_codec.sh`, with the same 46 check names, one test per check (#2117). `import_arrow` refused a record batch whose body was compressed with LZ4_FRAME or ZSTD, and every DictionaryBatch, with 0A000, so `pyarrow.feather.write_feather`'s default output and a pandas categorical column could not be imported. It now decompresses each buffer by the length it claims (a length of -1 is a buffer stored raw) and decodes each DictionaryBatch into the fields that use its id, a delta appending and a later batch replacing. The fixtures come from `test/arrow_codec_fixtures.py`: pyarrow writes each well-formed file, and the generator patches pyarrow's output for the raw buffers inside a compressed body, for a ZSTD frame that states no content size, and for every malformed file. A claimed length is checked against what the compressed bytes could produce before the output is allocated: an LZ4 frame expands at most 256 times and a ZSTD frame 32768 times, whether or not the frame states its size. The oracle is this file's own: pyarrow reads each fixture back, and the md5 of every row rendered as text in file order is compared with the md5 of the imported table rendered the same way. Every test declines by the shell's skip name without pyarrow.
-
-Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build with the same names red in both: on main (348218a2) 37 checks are red, everything but the eight premises and the crash count. Mutants, on PG 18 in both harnesses, each red by the same names: ignoring the LZ4 buffer's 8-byte length prefix reddens the 5 LZ4_FRAME imports (M1); skipping the ZSTD decompression reddens the 5 ZSTD imports and the cut ZSTD buffer (M2); an index bound of `idx > dictN` reads past the dictionary and crashes the server, which reddens the one-past index and the crash count (M3); ignoring isDelta reddens the 3 delta files (M4); refusing the length of -1 reddens the 2 mixed bodies (M5); sending every dictionary to every dictionary field reddens the 2 dictionary files, the ZSTD dictionary stream, the nested file and the unknown id (M6); dropping the ZSTD expansion bound reddens the ZSTD claim of 2^29 (M7); not looking for dictionary fields inside a dictionary's values reddens the nested file (M8); reading an int8 index as unsigned reddens the negative index (M9).
+Removal proof, in both harnesses on PG 18, with the same checks red in each: main's code reddens 60 (no verb refuses; the whole-table verbs under an index cursor fail later, from REINDEX, naming the index), dropping the check from the rewrite path 52, dropping `expire`'s call 8, and refusing whatever the reference count 18 (the no-cursor arms and the `CLOSE` arms). Where the check sits inside a verb is not observable: a refusal aborts the transaction, which rolls back whatever ran before it.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_generator_wrote_every_file` | premise: `test/arrow_codec_fixtures.py` wrote all 37 files |
+| `test_the_steps_reader_reports_a_clean_step` | premise: steps reports a clean step |
+| `test_the_steps_reader_reports_a_failed_steps_sqlstate` | premise: steps reports a failed step's SQLSTATE and runs the next |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[compact_rewrite]` | with no cursor open, pgcolumnar.compact_rewrite runs and moves row 1 |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[recluster]` | with no cursor open, pgcolumnar.recluster runs and moves row 1 |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[recluster_hilbert]` | with no cursor open, pgcolumnar.recluster_hilbert runs and moves row 1 |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[merge_small_groups]` | with no cursor open, pgcolumnar.merge_small_groups runs and moves row 1 |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[expire]` | with no cursor open, pgcolumnar.expire runs and drops the expired rows |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[vacuum]` | with no cursor open, pgcolumnar.vacuum runs and gives t a new storage id |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[vacuum_sorted]` | with no cursor open, pgcolumnar.vacuum_sorted runs and gives t a new storage id |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[cluster]` | with no cursor open, pgcolumnar.cluster runs and gives t a new storage id |
+| `test_the_verb_moves_or_drops_rows_with_no_cursor_open[cluster_hilbert]` | with no cursor open, pgcolumnar.cluster_hilbert runs and gives t a new storage id |
+| `test_the_cursor_has_the_plan_shape[compact_rewrite-index]` | premise: for pgcolumnar.compact_rewrite, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[compact_rewrite-indexonly]` | premise: for pgcolumnar.compact_rewrite, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[compact_rewrite-bitmap]` | premise: for pgcolumnar.compact_rewrite, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[compact_rewrite-seq]` | premise: for pgcolumnar.compact_rewrite, the cursor over t plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[recluster-index]` | premise: for pgcolumnar.recluster, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[recluster-indexonly]` | premise: for pgcolumnar.recluster, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[recluster-bitmap]` | premise: for pgcolumnar.recluster, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[recluster-seq]` | premise: for pgcolumnar.recluster, the cursor over t plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[recluster_hilbert-index]` | premise: for pgcolumnar.recluster_hilbert, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[recluster_hilbert-indexonly]` | premise: for pgcolumnar.recluster_hilbert, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[recluster_hilbert-bitmap]` | premise: for pgcolumnar.recluster_hilbert, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[recluster_hilbert-seq]` | premise: for pgcolumnar.recluster_hilbert, the cursor over t plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[merge_small_groups-index]` | premise: for pgcolumnar.merge_small_groups, the cursor over m plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[merge_small_groups-indexonly]` | premise: for pgcolumnar.merge_small_groups, the cursor over m plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[merge_small_groups-bitmap]` | premise: for pgcolumnar.merge_small_groups, the cursor over m plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[merge_small_groups-seq]` | premise: for pgcolumnar.merge_small_groups, the cursor over m plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[expire-index]` | premise: for pgcolumnar.expire, the cursor over e plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[expire-indexonly]` | premise: for pgcolumnar.expire, the cursor over e plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[expire-bitmap]` | premise: for pgcolumnar.expire, the cursor over e plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[expire-seq]` | premise: for pgcolumnar.expire, the cursor over e plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum-index]` | premise: for pgcolumnar.vacuum, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum-indexonly]` | premise: for pgcolumnar.vacuum, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum-bitmap]` | premise: for pgcolumnar.vacuum, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum-seq]` | premise: for pgcolumnar.vacuum, the cursor over t plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum_sorted-index]` | premise: for pgcolumnar.vacuum_sorted, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum_sorted-indexonly]` | premise: for pgcolumnar.vacuum_sorted, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum_sorted-bitmap]` | premise: for pgcolumnar.vacuum_sorted, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[vacuum_sorted-seq]` | premise: for pgcolumnar.vacuum_sorted, the cursor over t plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[cluster-index]` | premise: for pgcolumnar.cluster, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[cluster-indexonly]` | premise: for pgcolumnar.cluster, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[cluster-bitmap]` | premise: for pgcolumnar.cluster, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[cluster-seq]` | premise: for pgcolumnar.cluster, the cursor over t plans as Seq Scan |
+| `test_the_cursor_has_the_plan_shape[cluster_hilbert-index]` | premise: for pgcolumnar.cluster_hilbert, the cursor over t plans as Index Scan |
+| `test_the_cursor_has_the_plan_shape[cluster_hilbert-indexonly]` | premise: for pgcolumnar.cluster_hilbert, the cursor over t plans as Index Only Scan |
+| `test_the_cursor_has_the_plan_shape[cluster_hilbert-bitmap]` | premise: for pgcolumnar.cluster_hilbert, the cursor over t plans as Bitmap Heap Scan |
+| `test_the_cursor_has_the_plan_shape[cluster_hilbert-seq]` | premise: for pgcolumnar.cluster_hilbert, the cursor over t plans as Seq Scan |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[compact_rewrite-index]` | pgcolumnar.compact_rewrite refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[compact_rewrite-indexonly]` | pgcolumnar.compact_rewrite refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[compact_rewrite-bitmap]` | pgcolumnar.compact_rewrite refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[compact_rewrite-seq]` | pgcolumnar.compact_rewrite refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster-index]` | pgcolumnar.recluster refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster-indexonly]` | pgcolumnar.recluster refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster-bitmap]` | pgcolumnar.recluster refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster-seq]` | pgcolumnar.recluster refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster_hilbert-index]` | pgcolumnar.recluster_hilbert refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster_hilbert-indexonly]` | pgcolumnar.recluster_hilbert refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster_hilbert-bitmap]` | pgcolumnar.recluster_hilbert refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[recluster_hilbert-seq]` | pgcolumnar.recluster_hilbert refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[merge_small_groups-index]` | pgcolumnar.merge_small_groups refuses m with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[merge_small_groups-indexonly]` | pgcolumnar.merge_small_groups refuses m with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[merge_small_groups-bitmap]` | pgcolumnar.merge_small_groups refuses m with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[merge_small_groups-seq]` | pgcolumnar.merge_small_groups refuses m with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[expire-index]` | pgcolumnar.expire refuses e with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[expire-indexonly]` | pgcolumnar.expire refuses e with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[expire-bitmap]` | pgcolumnar.expire refuses e with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[expire-seq]` | pgcolumnar.expire refuses e with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum-index]` | pgcolumnar.vacuum refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum-indexonly]` | pgcolumnar.vacuum refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum-bitmap]` | pgcolumnar.vacuum refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum-seq]` | pgcolumnar.vacuum refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum_sorted-index]` | pgcolumnar.vacuum_sorted refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum_sorted-indexonly]` | pgcolumnar.vacuum_sorted refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum_sorted-bitmap]` | pgcolumnar.vacuum_sorted refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[vacuum_sorted-seq]` | pgcolumnar.vacuum_sorted refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster-index]` | pgcolumnar.cluster refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster-indexonly]` | pgcolumnar.cluster refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster-bitmap]` | pgcolumnar.cluster refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster-seq]` | pgcolumnar.cluster refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster_hilbert-index]` | pgcolumnar.cluster_hilbert refuses t with 55006 while the session's Index Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster_hilbert-indexonly]` | pgcolumnar.cluster_hilbert refuses t with 55006 while the session's Index Only Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster_hilbert-bitmap]` | pgcolumnar.cluster_hilbert refuses t with 55006 while the session's Bitmap Heap Scan cursor reads it |
+| `test_the_verb_refuses_a_table_an_open_cursor_reads[cluster_hilbert-seq]` | pgcolumnar.cluster_hilbert refuses t with 55006 while the session's Seq Scan cursor reads it |
+| `test_the_cursor_refusal_names_the_table[compact_rewrite-index]` | the refusal of pgcolumnar.compact_rewrite under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[compact_rewrite-indexonly]` | the refusal of pgcolumnar.compact_rewrite under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[compact_rewrite-bitmap]` | the refusal of pgcolumnar.compact_rewrite under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[compact_rewrite-seq]` | the refusal of pgcolumnar.compact_rewrite under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster-index]` | the refusal of pgcolumnar.recluster under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster-indexonly]` | the refusal of pgcolumnar.recluster under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster-bitmap]` | the refusal of pgcolumnar.recluster under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster-seq]` | the refusal of pgcolumnar.recluster under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster_hilbert-index]` | the refusal of pgcolumnar.recluster_hilbert under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster_hilbert-indexonly]` | the refusal of pgcolumnar.recluster_hilbert under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster_hilbert-bitmap]` | the refusal of pgcolumnar.recluster_hilbert under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[recluster_hilbert-seq]` | the refusal of pgcolumnar.recluster_hilbert under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[merge_small_groups-index]` | the refusal of pgcolumnar.merge_small_groups under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[merge_small_groups-indexonly]` | the refusal of pgcolumnar.merge_small_groups under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[merge_small_groups-bitmap]` | the refusal of pgcolumnar.merge_small_groups under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[merge_small_groups-seq]` | the refusal of pgcolumnar.merge_small_groups under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[expire-index]` | the refusal of pgcolumnar.expire under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[expire-indexonly]` | the refusal of pgcolumnar.expire under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[expire-bitmap]` | the refusal of pgcolumnar.expire under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[expire-seq]` | the refusal of pgcolumnar.expire under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum-index]` | the refusal of pgcolumnar.vacuum under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum-indexonly]` | the refusal of pgcolumnar.vacuum under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum-bitmap]` | the refusal of pgcolumnar.vacuum under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum-seq]` | the refusal of pgcolumnar.vacuum under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum_sorted-index]` | the refusal of pgcolumnar.vacuum_sorted under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum_sorted-indexonly]` | the refusal of pgcolumnar.vacuum_sorted under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum_sorted-bitmap]` | the refusal of pgcolumnar.vacuum_sorted under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[vacuum_sorted-seq]` | the refusal of pgcolumnar.vacuum_sorted under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster-index]` | the refusal of pgcolumnar.cluster under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster-indexonly]` | the refusal of pgcolumnar.cluster under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster-bitmap]` | the refusal of pgcolumnar.cluster under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster-seq]` | the refusal of pgcolumnar.cluster under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster_hilbert-index]` | the refusal of pgcolumnar.cluster_hilbert under the session's Index Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster_hilbert-indexonly]` | the refusal of pgcolumnar.cluster_hilbert under the session's Index Only Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster_hilbert-bitmap]` | the refusal of pgcolumnar.cluster_hilbert under the session's Bitmap Heap Scan cursor names the table, and the table keeps its rows |
+| `test_the_cursor_refusal_names_the_table[cluster_hilbert-seq]` | the refusal of pgcolumnar.cluster_hilbert under the session's Seq Scan cursor names the table, and the table keeps its rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[compact_rewrite]` | after CLOSE, pgcolumnar.compact_rewrite runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[recluster]` | after CLOSE, pgcolumnar.recluster runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[recluster_hilbert]` | after CLOSE, pgcolumnar.recluster_hilbert runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[merge_small_groups]` | after CLOSE, pgcolumnar.merge_small_groups runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[expire]` | after CLOSE, pgcolumnar.expire runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[vacuum]` | after CLOSE, pgcolumnar.vacuum runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[vacuum_sorted]` | after CLOSE, pgcolumnar.vacuum_sorted runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[cluster]` | after CLOSE, pgcolumnar.cluster runs in the same transaction and keeps the live rows |
+| `test_after_close_the_verb_runs_in_the_same_transaction[cluster_hilbert]` | after CLOSE, pgcolumnar.cluster_hilbert runs in the same transaction and keeps the live rows |
+| `test_no_backend_crashed_under_the_cursor_refusals` | no backend terminated by signal during the scenarios |
+
+## 397. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files
+
+The twin of `test/arrow_import_codec.sh`, with the same 59 check names, one test per check (#2117). `import_arrow` refused a record batch whose body was compressed with LZ4_FRAME or ZSTD, and every DictionaryBatch, with 0A000, so `pyarrow.feather.write_feather`'s default output and a pandas categorical column could not be imported. It now decompresses each buffer by the length it claims (a length of -1 is a buffer stored raw) and decodes each DictionaryBatch into the fields that use its id, a delta appending and a later batch replacing. The fixtures come from `test/arrow_codec_fixtures.py`: pyarrow writes each well-formed file, and the generator patches pyarrow's output for the raw buffers inside a compressed body, for a ZSTD frame that states no content size, and for every malformed file. A claimed length is checked against what the compressed bytes could produce before the output is allocated: an LZ4 frame expands at most 256 times and a ZSTD frame 32768 times, whether or not the frame states its size. The oracle is this file's own: pyarrow reads each fixture back, and the md5 of every row rendered as text in file order is compared with the md5 of the imported table rendered the same way. Every test declines by the shell's skip name without pyarrow.
+
+Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build with the same names red in both: on main (348218a2) 37 checks are red, everything but the eight premises and the crash count. Mutants, on PG 18 in both harnesses, each red by the same names: ignoring the LZ4 buffer's 8-byte length prefix reddens the 5 LZ4_FRAME imports (M1); skipping the ZSTD decompression reddens the 5 ZSTD imports and the cut ZSTD buffer (M2); an index bound of `idx > dictN` reads past the dictionary and crashes the server, which reddens the one-past index and the crash count (M3); ignoring isDelta reddens the 3 delta files (M4); refusing the length of -1 reddens the 2 mixed bodies (M5); sending every dictionary to every dictionary field reddens the 2 dictionary files, the ZSTD dictionary stream, the nested file and the unknown id (M6); dropping the ZSTD expansion bound reddens the ZSTD claim of 2^29 (M7); not looking for dictionary fields inside a dictionary's values reddens the nested file (M8); reading an int8 index as unsigned reddens the negative index (M9).
+
+After the #2340 review, a claimed length is also compared with what its field can read for the batch's row count, before anything is allocated: a validity bitmap or bool column `ceil(n/8)` bytes, fixed-width values or dictionary indices `n` times the width, offsets `n + 1` int32s, and a string's data or a list's elements up to the last offset, so an offsets buffer is decompressed first. A claim may exceed that up to the next multiple of 64 bytes, with a floor of 64 for a field that reads nothing. A buffer no field reads is not decompressed. The review's file, 132,304 bytes of 8 int64 columns and 4 rows whose 16 buffers each claim 256 MiB inside their ZSTD ratio bound, took the backend's VmHWM from 18,600 kB to 4,213,076 kB on the previous head (fc8ba039) and imported; it is now refused at its first buffer. Removal proof, PG 18 with cassert, both harnesses, the same names red: fc8ba039's `imp_read_buffers` reddens 6 (the five over-claims and the peak). Mutants: no comparison with the field (5), string data not bounded by its last offset (2), list elements not bounded (1), validity not bounded (1), fixed width not bounded (2), a DictionaryBatch bounded by its fields' index buffers rather than their values (4 dictionary imports), an unread buffer decompressed (1, the peak), no padding allowed (2), padding with no 64-byte floor (1, the zero-row padded batch). `bad_claim_long` now patches a's 125-byte validity bitmap to claim 128, within the padding, so the decompression is what refuses it. The bound does not depend on the codec, and two LZ4_FRAME over-claims pin that: a 1 MiB run of one byte is an LZ4 frame of about 4 KB, inside the 256x ratio bound, so only the field's need refuses it. Mutant L, the field bound skipped for LZ4_FRAME buffers, reddens both, in both harnesses.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_generator_wrote_every_file` | premise: `test/arrow_codec_fixtures.py` wrote all 46 files |
 | `test_premise_lz4` | premise: the LZ4 stream and IPC file are LZ4_FRAME-compressed, no buffer stored raw |
 | `test_premise_zstd` | premise: the same for ZSTD |
 | `test_premise_mixed` | premise: each mixed body stores 12 buffers behind a length of -1 and 12 compressed |
@@ -17190,7 +17334,7 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build w
 | `test_delta_stream`, `test_delta_lz4` | a delta that extends the dictionary and then a replacement, plain and LZ4_FRAME-compressed |
 | `test_delta_file` | a delta in the IPC file format |
 | `test_dict_nested` | a list of dictionary-encoded strings, and a dictionary whose values are lists of dictionary-encoded strings, with a NULL list, an empty list and NULL elements, import with pyarrow's md5 |
-| `test_bad_claim_long`, `test_bad_claim_short` | a claimed uncompressed length 100 bytes too long (LZ4_FRAME) or 1 byte too short (ZSTD): XX001, no row |
+| `test_bad_claim_long`, `test_bad_claim_short` | a claimed uncompressed length 3 bytes too long (LZ4_FRAME, a validity bitmap of 125 bytes claiming 128) or 1 byte too short (ZSTD): XX001, no row |
 | `test_bad_claim_huge`, `test_bad_claim_neg` | a claim of 2^40 or of -2: XX001 before anything is allocated |
 | `test_bad_ratio_lz4`, `test_bad_ratio_zstd` | a claim of 2^29 bytes, under the 1 GB limit but beyond what the buffer's bytes can expand to, LZ4_FRAME and a ZSTD frame without a content size: XX001 "is too short to decompress", before anything is allocated |
 | `test_bad_trunc_lz4`, `test_bad_trunc_zstd` | a compressed buffer cut to half its length: XX001 |
@@ -17199,9 +17343,17 @@ Removal proof, in both harnesses on PG 17 and PG 18, each a `make clean` build w
 | `test_bad_dict_id` | a DictionaryBatch for id 77, which no field uses: XX001 |
 | `test_bad_dict_claim` | a ZSTD DictionaryBatch buffer whose claim is wrong: XX001 |
 | `test_bad_index_past`, `test_bad_index_neg` | an index one past the dictionary, and an int8 index of -1 into a 256-entry dictionary: XX001 |
+| `test_padded64` | a ZSTD body whose every buffer is padded to a multiple of 64 bytes, plus a zero-row batch whose every buffer is 64 bytes, imports with pyarrow's md5 |
+| `test_extra_buffer_premise` | premise: extra_buffer's batch holds 5 buffers, the fifth a ZSTD frame without a content size |
+| `test_extra_buffer` | a fifth buffer that no field reads, claiming 2^28 bytes, is ignored: the 4 rows import with pyarrow's md5 |
+| `test_extra_buffer_peak` | importing that file raises the backend's VmHWM by less than 64 MB, read from `/proc/self/status` in the importing session |
+| `test_over_premise` | premise: the over_* files are ZSTD frames without a content size, 16 of them in the 8-column file |
+| `test_over_lz4_premise` | premise: the over_lz4_* files are LZ4_FRAME, with 16 compressed buffers in the 8-column file |
+| `test_over_lz4_int64`, `test_over_lz4_wide` | the same over-claims under LZ4_FRAME, each buffer claiming 2^20 bytes within the 256x ratio bound: a 4-row int64 column's values, and all 16 buffers of 8 int64 columns. XX001 naming the buffer, no row |
+| `test_over_int64`, `test_over_wide`, `test_over_utf8`, `test_over_list`, `test_over_dict` | a 4-row batch's buffer claims 2^28 bytes, within its ZSTD ratio bound: an int64 column's values, all 16 buffers of 8 int64 columns, a string's data, a list's elements, a DictionaryBatch's string data. XX001 naming the buffer, no row |
 | `test_no_malformed_file_crashed_the_server` | every malformed file again, each on a fresh connection: no "terminated by signal" in the server log over them, and the server answers |
 
-## 397. test_arrow_import_layouts.py: import_arrow reads the large, view and run-end encoded Arrow layouts
+## 398. test_arrow_import_layouts.py: import_arrow reads the large, view and run-end encoded Arrow layouts
 
 The twin of `test/arrow_import_layouts.sh`, with the same 36 check names, one test per check (#2119). `import_arrow` read only the 32-bit offset layouts, and refused `large_string`, `large_binary`, `large_list`, `string_view`, `binary_view` and run-end encoded columns with 42804. It now reads the large layouts by their 64-bit offsets, a view inline when it is 12 bytes or shorter and otherwise from the variadic buffer and offset it names (as many buffers as the batch's `variadicBufferCounts` gives its column), and a run-end encoded value as the value of its run, with int16, int32 or int64 run ends. The fixtures come from `test/arrow_layout_fixtures.py`: pyarrow writes every well-formed file, one string_view file's buffers are laid out by hand, and the malformed files are pyarrow's output patched in place. Each layout file has a baseline, the same values in the matching 32-bit layout, and an arm passes when the layout file imports to the same rows, by md5, as its baseline does; a premise holds each baseline to the md5 of pyarrow's own reading, rendered as PostgreSQL's text output. Every well-formed file has NULLs and three record batches. Every test declines by the shell's skip name without pyarrow.
 
