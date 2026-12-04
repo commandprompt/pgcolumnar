@@ -2056,6 +2056,19 @@ reproduces on long files and not short ones -- it passed every fixture and faile
 on the real population, naming two of the longest suites. Selftest 040 carries the same
 story from #473 and #476.
 
+
+### `test_every_suite_that_moves_the_object_store_module_runs_alone`
+
+The runner installs once per major and runs the suites in parallel against that one
+install. A suite that moves `pgcolumnar_objstore.so` aside for its module-absent arm
+takes the module from every suite running at that moment, and the failure lands in
+whichever of them loaded it then. On #2343's CI (`a7c6146f`), `arrow_remote` did that,
+and `arrow_import` and `objstore_sink_write` went red. Membership is derived from each
+suite's text (it names the module file and runs `mv` outside a comment), and checked
+through the runner's own `runs_alone`. A premise requires the detector to find
+`objstore_module` and `objstore_stash_recovery`, so a detector that finds nothing
+cannot pass vacuously.
+
 ## 15. test_harness_deps.py: the harness must self-test without a database
 
 `conftest.py` imported psycopg at module scope, and conftest is imported before
