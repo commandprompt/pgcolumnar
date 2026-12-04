@@ -89,9 +89,15 @@ q "CREATE COLLATION IF NOT EXISTS ci (provider = icu, locale = 'und-u-ks-level2'
 
 EXA="EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF)"
 # reading LABEL QUERY -> the number EXPLAIN (ANALYZE) prints after "LABEL: ", or "none"
+# A query that fails reads "QUERY_ERROR: <its first ERROR line>", never "none":
+# with q's stderr discarded, a failed EXPLAIN printed nothing, read as "none",
+# and passed every check that wants "none" (no page selection) or, through
+# removed, "0" (#2355 review, B1). The twin reads QUERY_ERROR the same way.
 reading() {
 	local out
-	out="$(q "$EXA $2")"
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -At -v ON_ERROR_STOP=1 -c "$EXA $2" 2>&1)" \
+		|| { printf 'QUERY_ERROR: %s\n' "$(grep -m1 'ERROR:' <<<"$out")"; return; }
 	grep -oE "$1: [0-9]+" <<<"$out" | head -1 | grep -oE '[0-9]+$' || echo "none"
 }
 skips() { reading "Row Groups Skipped" "$1"; }

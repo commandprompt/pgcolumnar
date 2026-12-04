@@ -116,7 +116,10 @@ def fp(pgc_cluster, server_dir):
             c.execute("ALTER FOREIGN TABLE pd DROP COLUMN gone")
         scan = f"pgcolumnar.iceberg_scan('{md}') AS t({COLS})"
         r["added null"] = (
-            _value(dsn, "SELECT count(*) FILTER (WHERE added IS NULL) || '/' || count(*) FROM wa"),
+            # through iceberg_scan, the oracle, not wa: a premise must hold for every
+            # mutant of the code under test (#2355 review, B2)
+            _value(dsn, "SELECT count(*) FILTER (WHERE added IS NULL) || '/' || count(*) "
+                        f"FROM pgcolumnar.iceberg_scan('{mda}') AS t({COLSA})"),
             _value(dsn, f"SELECT count(*) || '/' || count(*) FROM {scan}"))
         r["added star"] = (
             _rows(dsn, "SELECT * FROM wa ORDER BY k"),

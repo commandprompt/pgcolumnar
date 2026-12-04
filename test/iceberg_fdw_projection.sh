@@ -80,8 +80,10 @@ q "CREATE SERVER pq FOREIGN DATA WRAPPER pgcolumnar_parquet" >/dev/null
 q "CREATE FOREIGN TABLE pd ($COLSD) SERVER pq OPTIONS (path '$PQF')" >/dev/null
 q "ALTER FOREIGN TABLE pd DROP COLUMN gone" >/dev/null
 
+# Read through iceberg_scan, the oracle, not through wa: a premise must hold for
+# every mutant of the code under test (#2355 review, B2).
 check_text "premise: added column before it : the added column reads null on every row" \
-	"$(q "SELECT count(*) FILTER (WHERE added IS NULL) || '/' || count(*) FROM wa")" \
+	"$(q "SELECT count(*) FILTER (WHERE added IS NULL) || '/' || count(*) FROM pgcolumnar.iceberg_scan('$MDA') AS t($COLSA)")" \
 	"$(scan_of "count(*) || '/' || count(*)")"
 check_text "premise: added column before it : select-star matches iceberg_scan" \
 	"$(q "SELECT * FROM wa ORDER BY k")" \
