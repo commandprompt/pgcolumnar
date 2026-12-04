@@ -561,6 +561,29 @@ typedef struct PgColumnarSlot
 	 * again. 0 when the decode must, as for an index fetch.
 	 */
 	uint64		settledStorageId;
+
+	/*
+	 * #2101: the scan that stored the row, so getsysattr can find its row
+	 * group under the scan's own snapshot. Per row, like rel above; NULL when
+	 * the row did not come from a scan, and then xmin is not answered.
+	 */
+	Relation	scanRel;
+	Snapshot	scanSnapshot;
+
+	/*
+	 * #2101: every row group that snapshot sees, with the xmin its rows report,
+	 * loaded on the first system-column read and kept for the rest of the scan.
+	 * These describe the scan, not the row, so clearing the slot keeps them;
+	 * the key says when they no longer apply.
+	 */
+	Relation	gxRel;
+	uint64		gxStorageId;
+	Snapshot	gxSnapshot;
+	CommandId	gxCurcid;
+	TransactionId gxSnapXmin;
+	int			gxCount;
+	int			gxLast;
+	struct PgColumnarGroupXmin *gx;
 } PgColumnarSlot;
 
 /*
@@ -724,6 +747,16 @@ pgcolumnar_slot_init(TupleTableSlot *slot)
 	cslot->wanted = NULL;
 	cslot->sparse = false;
 	cslot->settledStorageId = 0;
+	cslot->scanRel = NULL;
+	cslot->scanSnapshot = NULL;
+	cslot->gxRel = NULL;
+	cslot->gxStorageId = 0;
+	cslot->gxSnapshot = NULL;
+	cslot->gxCurcid = InvalidCommandId;
+	cslot->gxSnapXmin = InvalidTransactionId;
+	cslot->gxCount = 0;
+	cslot->gxLast = 0;
+	cslot->gx = NULL;
 }
 
 static void
@@ -739,26 +772,146 @@ pgcolumnar_slot_clear(TupleTableSlot *slot)
 	cslot->xmin = InvalidTransactionId;
 	cslot->sparse = false;		/* narrowed and wanted describe the slot: kept */
 	cslot->settledStorageId = 0;
+	cslot->scanRel = NULL;		/* the gx cache describes the scan: kept */
+	cslot->scanSnapshot = NULL;
 	TTSOpsVirtual.clear(slot);
 }
 
 /*
- * xmin, and only xmin, and only once pgcolumnar_tuple_satisfies_snapshot has
- * found it (#2060). Core's ExecCheckTupleVisible reads it straight after that
- * callback answers "not visible", to decide whether the row is this
- * transaction's own. Every other system column, and xmin at any other time,
- * fails as the virtual slot does.
+ * PgColumnarSlotNoteScan
+ *		Record the scan that stored the row in slot (#2101), after the store.
+ *		A slot of another kind is left alone.
+ */
+void
+PgColumnarSlotNoteScan(TupleTableSlot *slot, Relation rel, Snapshot snapshot)
+{
+	PgColumnarSlot *cslot = (PgColumnarSlot *) slot;
+
+	if (slot->tts_ops != &PgColumnarSlotOps)
+		return;
+	cslot->scanRel = rel;
+	cslot->scanSnapshot = snapshot;
+}
+
+/*
+ * The xmin of the row in a slot a scan filled (#2101), into *xmin; false when
+ * it cannot be known, and then the caller fails as a virtual slot does rather
+ * than guess. The row's group is found among the groups the scan's snapshot
+ * sees, loaded once per scan. A scan flushes this transaction's write buffer
+ * before it reads (measured for seq, index and trigger reads), so a row it
+ * returns is in a flushed group; one that is not is refused, never given the
+ * current transaction id untested.
+ */
+static bool
+pgcolumnar_slot_row_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
+{
+	TupleTableSlot *slot = (TupleTableSlot *) cslot;
+	Relation	rel = cslot->scanRel;
+	Snapshot	snap = cslot->scanSnapshot;
+	uint64		storageId;
+	uint64		rowNumber;
+	int			lo;
+	int			hi;
+
+	if (rel == NULL || !ItemPointerIsValid(&slot->tts_tid))
+		return false;
+	rowNumber = PgColumnarItemPointerToRowNumber(&slot->tts_tid);
+	/*
+	 * The storage id is read from the metapage, a buffer read: once per scan,
+	 * not per row. A relation open for the scan keeps its storage, because
+	 * anything that gives it new storage (TRUNCATE, a rewrite) takes a lock
+	 * the scan's lock conflicts with.
+	 */
+	storageId = (rel == cslot->gxRel && cslot->gx != NULL)
+		? cslot->gxStorageId : PgColumnarStorageId(rel);
+	if (cslot->gx == NULL || cslot->gxRel != rel || cslot->gxStorageId != storageId ||
+		cslot->gxSnapshot != snap ||
+		(snap != NULL && (cslot->gxCurcid != snap->curcid ||
+						  cslot->gxSnapXmin != snap->xmin)))
+	{
+		if (cslot->gx != NULL)
+			pfree(cslot->gx);
+		cslot->gx = NULL;
+		cslot->gxCount = PgColumnarRowGroupXmins(storageId, snap, slot->tts_mcxt,
+												 &cslot->gx);
+		cslot->gxRel = rel;
+		cslot->gxStorageId = storageId;
+		cslot->gxSnapshot = snap;
+		cslot->gxCurcid = snap != NULL ? snap->curcid : InvalidCommandId;
+		cslot->gxSnapXmin = snap != NULL ? snap->xmin : InvalidTransactionId;
+		cslot->gxLast = 0;
+	}
+	/* a scan reads groups in order: try the last one first */
+	lo = cslot->gxLast;
+	if (lo < cslot->gxCount && rowNumber >= cslot->gx[lo].firstRow &&
+		rowNumber - cslot->gx[lo].firstRow < cslot->gx[lo].rowCount)
+	{
+		*xmin = cslot->gx[lo].xmin;
+		return true;
+	}
+	lo = 0;
+	hi = cslot->gxCount - 1;
+	while (lo <= hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+		PgColumnarGroupXmin *g = &cslot->gx[mid];
+
+		if (rowNumber < g->firstRow)
+			hi = mid - 1;
+		else if (rowNumber - g->firstRow >= g->rowCount)
+			lo = mid + 1;
+		else
+		{
+			cslot->gxLast = mid;
+			*xmin = g->xmin;
+			return true;
+		}
+	}
+	return false;
+}
+
+/*
+ * The system columns of a columnar row (#2101). Columnar keeps no
+ * transaction id per row, but no transaction appends to another's row group,
+ * so the group's xmin is the xmin of every row in it: pgcolumnar_slot_row_xmin.
+ * xmax, cmin and cmax are 0: no row version is ever locked or replaced in
+ * place, and no command id is kept. They are answered only for a row with a
+ * columnar address.
+ *
+ * An xmin that pgcolumnar_tuple_satisfies_snapshot found comes first (#2060):
+ * core's ExecCheckTupleVisible reads it straight after that callback answers
+ * "not visible", to decide whether the row is this transaction's own.
+ * Anything else fails as the virtual slot does.
  */
 static Datum
 pgcolumnar_slot_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 {
 	PgColumnarSlot *cslot = (PgColumnarSlot *) slot;
+	TransactionId xmin;
 
-	if (attnum == MinTransactionIdAttributeNumber &&
-		TransactionIdIsValid(cslot->xmin))
+	if (attnum == MinTransactionIdAttributeNumber)
+	{
+		if (TransactionIdIsValid(cslot->xmin))
+		{
+			*isnull = false;
+			return TransactionIdGetDatum(cslot->xmin);
+		}
+		if (pgcolumnar_slot_row_xmin(cslot, &xmin))
+		{
+			*isnull = false;
+			return TransactionIdGetDatum(xmin);
+		}
+	}
+	else if ((attnum == MaxTransactionIdAttributeNumber ||
+			  attnum == MinCommandIdAttributeNumber ||
+			  attnum == MaxCommandIdAttributeNumber) &&
+			 (cslot->scanRel != NULL || TransactionIdIsValid(cslot->xmin)) &&
+			 ItemPointerIsValid(&slot->tts_tid))
 	{
 		*isnull = false;
-		return TransactionIdGetDatum(cslot->xmin);
+		return attnum == MaxTransactionIdAttributeNumber
+			? TransactionIdGetDatum(InvalidTransactionId)
+			: CommandIdGetDatum(0);
 	}
 
 	return TTSOpsVirtual.getsysattr(slot, attnum, isnull);
@@ -827,6 +980,13 @@ pgcolumnar_slot_copy_heap_tuple(TupleTableSlot *slot)
 
 static const TupleTableSlotOps *
 pgcolumnar_slot_callbacks(Relation relation)
+{
+	return &PgColumnarSlotOps;
+}
+
+/* the columnar slot's operations, for a scan node that makes its own (#2101) */
+const TupleTableSlotOps *
+PgColumnarSlotCallbacks(void)
 {
 	return &PgColumnarSlotOps;
 }
@@ -1021,6 +1181,7 @@ pgcolumnar_scan_getnextslot(TableScanDesc sscan, ScanDirection direction,
 	ExecStoreVirtualTuple(slot);
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(scan->rs_base.rs_rd);
+	PgColumnarSlotNoteScan(slot, scan->rs_base.rs_rd, scan->rs_base.rs_snapshot);
 
 	return true;
 }
@@ -2621,6 +2782,7 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
+	PgColumnarSlotNoteScan(slot, rel, snapshot);
 
 	return true;
 }
@@ -2669,6 +2831,7 @@ pgcolumnar_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 	ExecStoreVirtualTuple(slot);
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
+	PgColumnarSlotNoteScan(slot, rel, snapshot);
 
 	return true;
 }
@@ -3823,6 +3986,7 @@ pgcolumnar_scan_sample_next_tuple(TableScanDesc scan,
 		ExecStoreVirtualTuple(slot);
 		ItemPointerSet(&slot->tts_tid, st->block, off);
 		slot->tts_tableOid = RelationGetRelid(scan->rs_rd);
+		PgColumnarSlotNoteScan(slot, scan->rs_rd, scan->rs_snapshot);
 		return true;
 	}
 }
@@ -3948,6 +4112,7 @@ pgcolumnar_bitmap_next_in_block(PgColumnarScanDesc scan, TupleTableSlot *slot)
 
 		PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 		slot->tts_tableOid = RelationGetRelid(rel);
+		PgColumnarSlotNoteScan(slot, rel, snapshot);
 		pgstat_count_heap_fetch(rel);
 		return true;
 	}

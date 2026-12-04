@@ -3624,6 +3624,78 @@ PgColumnarFullXid(TransactionId xid)
 									(int64) (int32) (xid - nextXid));
 }
 
+/*
+ * PgColumnarRowGroupXmins
+ *		Every row group of storageId that `snapshot` sees, sorted by first row,
+ *		each with the xmin its rows report as a system column (#2101). That is
+ *		the group's source_xmin when a rewrite stamped one (#2166), the newest
+ *		xmin among the rows it copied, else the group row's own raw xmin: the
+ *		transaction, or subtransaction, whose statement flushed the group. Raw,
+ *		as heap reports a frozen tuple's xmin.
+ *
+ *		The snapshot is the scan's, never the catalog snapshot: a REPEATABLE READ
+ *		scan that began before a rewrite reads its rows from the old groups, and
+ *		must find the old groups' xmins (#2319's lesson). A snapshot that is not
+ *		MVCC could see a retired group and its successor both; the active
+ *		snapshot answers then, or the catalog snapshot when none is active. The
+ *		snapshot must be registered or active (heapam asserts it): the scan's
+ *		is. Returns the count; *out is allocated in cxt.
+ */
+static int
+group_xmin_cmp(const void *a, const void *b)
+{
+	uint64		x = ((const PgColumnarGroupXmin *) a)->firstRow;
+	uint64		y = ((const PgColumnarGroupXmin *) b)->firstRow;
+
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+int
+PgColumnarRowGroupXmins(uint64 storageId, Snapshot snapshot, MemoryContext cxt,
+						PgColumnarGroupXmin **out)
+{
+	Relation	rel = open_columnar_table("row_group", AccessShareLock);
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Oid			rgIdx = pgcolumnar_index_oid("row_group_pkey");
+	int			n = 0;
+	int			cap = 16;
+	PgColumnarGroupXmin *g = MemoryContextAlloc(cxt, sizeof(PgColumnarGroupXmin) * cap);
+
+	/* NULL: systable_beginscan registers the catalog snapshot for the scan */
+	if (snapshot == NULL || !IsMVCCSnapshot(snapshot))
+		snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : NULL;
+	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		d;
+
+		if (n == cap)
+		{
+			cap *= 2;
+			g = repalloc(g, sizeof(PgColumnarGroupXmin) * cap);
+		}
+		g[n].firstRow = (uint64) DatumGetInt64(
+			heap_getattr(tuple, Anum_row_group_first_row_number, tupdesc, &isnull));
+		g[n].rowCount = (uint64) DatumGetInt64(
+			heap_getattr(tuple, Anum_row_group_row_count, tupdesc, &isnull));
+		d = heap_getattr(tuple, Anum_row_group_source_xmin, tupdesc, &isnull);
+		g[n].xmin = isnull ? HeapTupleHeaderGetRawXmin(tuple->t_data)
+			: XidFromFullTransactionId(DatumGetFullTransactionId(d));
+		n++;
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	qsort(g, n, sizeof(PgColumnarGroupXmin), group_xmin_cmp);
+	*out = g;
+	return n;
+}
+
 /* a row_group tuple's own source: its source_xmin, else its xmin (#2166) */
 static FullTransactionId
 row_group_tuple_source(HeapTuple tuple, TupleDesc tupdesc)

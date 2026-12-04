@@ -288,10 +288,11 @@ def _loads(dsn, d):
         fh.write("".join(f"{i},{i}\n" for i in range(5001, 7001)))
     groups = "SELECT count(DISTINCT xmin::text) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('c')"
     g0 = int(_one(dsn, groups))
+    # parallel_copy commits on its own: the caller rolls back, and the rows stay
     with psycopg.connect(dsn) as c:
-        c.execute(f"COPY h FROM '{csv}' (FORMAT csv)")
+        caller = str(c.execute("SELECT txid_current()").fetchone()[0])
         c.execute(f"SELECT pgcolumnar.parallel_copy('c', '{csv}', 4, false, 'csv')")
-        c.commit()
+        c.rollback()
     g1 = int(_one(dsn, groups))
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("CREATE TABLE sc_src (id int, v int) USING pgcolumnar")
@@ -301,28 +302,26 @@ def _loads(dsn, d):
         c.execute("INSERT INTO h SELECT g, g FROM generate_series(8001, 8100) g")
         c.execute(f"SELECT pgcolumnar.import_parquet('c', '{d}/sc_src.parquet')")
         c.commit()
-    return "t" if g1 - g0 > 1 else "f"
+    return "t" if g1 - g0 > 1 else "f", caller
 
 
 XD = "SELECT string_agg(DISTINCT xmin::text, ',') FROM {t} WHERE id BETWEEN {lo} AND {hi}"
 
 
 def test_parallel_copy_premise(sc, files_dir, expect):
-    more = _loads(sc["dsn"], str(files_dir))
-    expect.text(f"{_one(sc['dsn'], 'SELECT count(*) FROM c WHERE id BETWEEN 5001 AND 7000')}|{more}", "2000|t",
-                "premise: parallel_copy loaded 2000 rows into columnar, through more than one worker transaction")
+    more, caller = _loads(sc["dsn"], str(files_dir))
+    got = (f"{_one(sc['dsn'], 'SELECT count(*) FROM c WHERE id BETWEEN 5001 AND 7000')}|{more}|"
+           f"{_one(sc['dsn'], f'SELECT pg_xact_status({caller!r}::xid8)')}")
+    expect.text(got, "2000|t|aborted",
+                "premise: parallel_copy's 2000 rows outlive the caller's ROLLBACK, loaded through more than one worker transaction")
 
 
-def test_heap_copy_shares_one_xmin(sc, files_dir, expect):
-    _loads(sc["dsn"], str(files_dir))
-    expect.text(_one(sc["dsn"], "SELECT count(DISTINCT xmin::text) FROM h WHERE id BETWEEN 5001 AND 7000"), "1",
-                "premise: on heap, the COPY's 2000 rows share one xmin")
-
-
-def test_parallel_copy_rows_carry_the_callers_xmin(sc, files_dir, expect):
-    _loads(sc["dsn"], str(files_dir))
-    expect.text(_one(sc["dsn"], XD.format(t="c", lo=5001, hi=7000)), _one(sc["dsn"], XD.format(t="h", lo=5001, hi=7000)),
-                "on columnar, rows loaded by parallel_copy carry the xmin of the transaction that called it, as heap's COPY rows do")
+def test_parallel_copy_rows_carry_the_workers_xmins(sc, files_dir, expect):
+    _, caller = _loads(sc["dsn"], str(files_dir))
+    got = _one(sc["dsn"], "SELECT bool_and(pg_xact_status(xmin::text::xid8) = 'committed') || '|' || "
+                          f"bool_or(xmin::text = '{caller}') FROM c WHERE id BETWEEN 5001 AND 7000")
+    expect.text(got, "true|false",
+                "on columnar, rows loaded by parallel_copy carry the xmins of the worker transactions that committed them, never the aborted caller's")
 
 
 def test_import_parquet_premise(sc, files_dir, expect):

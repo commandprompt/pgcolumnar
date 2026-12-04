@@ -157,21 +157,23 @@ check "premise: on heap and on columnar, the row of a rolled-back savepoint is g
 check "on columnar, rows written in released savepoints carry each subtransaction's xmin, as heap's do" \
 	"$(q "${SUB//@/c}")" "$(q "${SUB//@/h}")"
 
-# --- parallel_copy: its workers write under prepared transactions of their own, but
-# the rows are the caller's, as heap's COPY rows are (#2101 plan, A2)
+# --- parallel_copy commits on its own (docs/limitations.md): its workers' prepared
+# transactions commit the rows, and a ROLLBACK in the caller leaves them. So the rows
+# are the workers', and their xmins must be those committed transactions, never the
+# caller's, which here aborted (#2101: measured on main, the plan's A2 was wrong).
 seq 5001 7000 | awk '{print $1","$1}' > "$PGC_WORKDIR/sc_pc.csv"
 g0="$(q "SELECT count(DISTINCT xmin::text) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('c');")"
-psql_run "BEGIN;
-COPY h FROM '$PGC_WORKDIR/sc_pc.csv' (FORMAT csv);
+caller="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt 2>&1 <<SQL | head -1
+BEGIN;
+SELECT txid_current();
 SELECT pgcolumnar.parallel_copy('c', '$PGC_WORKDIR/sc_pc.csv', 4, false, 'csv');
-COMMIT;" >/dev/null
-check "premise: parallel_copy loaded 2000 rows into columnar, through more than one worker transaction" \
-	"$(q "SELECT count(*) FROM c WHERE id BETWEEN 5001 AND 7000;")|$(q "SELECT count(DISTINCT xmin::text) - $g0 > 1 FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('c');")" "2000|t"
-check "premise: on heap, the COPY's 2000 rows share one xmin" \
-	"$(q "SELECT count(DISTINCT xmin::text) FROM h WHERE id BETWEEN 5001 AND 7000;")" "1"
-check "on columnar, rows loaded by parallel_copy carry the xmin of the transaction that called it, as heap's COPY rows do" \
-	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM c WHERE id BETWEEN 5001 AND 7000;")" \
-	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM h WHERE id BETWEEN 5001 AND 7000;")"
+ROLLBACK;
+SQL
+)"
+check "premise: parallel_copy's 2000 rows outlive the caller's ROLLBACK, loaded through more than one worker transaction" \
+	"$(q "SELECT count(*) FROM c WHERE id BETWEEN 5001 AND 7000;")|$(q "SELECT count(DISTINCT xmin::text) - $g0 > 1 FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('c');")|$(q "SELECT pg_xact_status('$caller'::xid8);")" "2000|t|aborted"
+check "on columnar, rows loaded by parallel_copy carry the xmins of the worker transactions that committed them, never the aborted caller's" \
+	"$(q "SELECT bool_and(pg_xact_status(xmin::text::xid8) = 'committed') || '|' || bool_or(xmin::text = '$caller') FROM c WHERE id BETWEEN 5001 AND 7000;")" "true|false"
 
 # --- import_parquet: one statement, so the caller's xid, as heap's INSERT
 psql_run "CREATE TABLE sc_src (id int, v int) USING pgcolumnar;
