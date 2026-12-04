@@ -256,6 +256,97 @@ def test_a_name_defined_in_two_files_is_caught(tmp_path, expect):
                 "a name defined in two files is named, not passed over")
 
 
+ROW = re.compile(r"^\| `[^`]+`.*\|.*$", re.M)
+
+
+def table_rows(doc_path):
+    """-> every table row whose first cell starts with a backticked name, whole
+    and in order, repeats kept.
+
+    Any such first cell, not only one `test_` name: a cell may hold several names
+    (`test_over_lz4_int64`, `test_over_lz4_wide`, two of the three rows #2355
+    moved), a name and a note, a file, or a helper's signature. Header and
+    separator lines start with no backtick and are left out; they repeat by
+    design.
+
+    The whole row, not just its name: a test with several checks may take one row
+    per check, its name repeated with a different description (sections 354, 355
+    and 362 do), and that is the layout, not a copy.
+    """
+    return [r.rstrip() for r in ROW.findall(pathlib.Path(doc_path).read_text())]
+
+
+def test_no_row_appears_twice_in_the_document(expect):
+    """A row that appears twice, name and description alike, is a copy.
+
+    A restate can make one without any conflict to show it: patch fuzz moved
+    three rows of #2355 into another PR's section while their originals stayed.
+    `undocumented()` and `documented_but_absent()` were both clean, because they
+    ask whether a name appears, not how often. Main carried one as well, in
+    section 4.
+    """
+    rows = table_rows(DOC)
+    expect.at_least(len(rows), 20, "premise: the document's table rows were found")
+    expect.text(" / ".join(_duplicated_names(rows)) or "none", "none",
+                "no table row appears twice in TESTS.md")
+
+
+def test_a_row_that_appears_twice_is_caught(tmp_path, expect):
+    """The removal proof, through the same helper and rule as the real arm."""
+    doc = tmp_path / "DOC.md"
+    body = ("| name | asserts |\n| --- | --- |\n"
+            "| `test_alpha` | one |\n| `test_beta` | first check |\n| `test_beta` | second check |\n"
+            "| `test_gamma`, `test_delta` | pair |\n"
+            "\nprose about `test_alpha`\n\n| name | asserts |\n| --- | --- |\n")
+    doc.write_text(body + "| `test_alpha` | one |\n| `test_gamma`, `test_delta` | pair |\n")
+    expect.text(" / ".join(_duplicated_names(table_rows(doc))),
+                "| `test_alpha` | one | / | `test_gamma`, `test_delta` | pair |",
+                "a row that appears twice is named, a cell of several names included")
+    doc.write_text(body)
+    expect.text(" / ".join(_duplicated_names(table_rows(doc))) or "none", "none",
+                "control: one row per check under a repeated name, a repeated table header, and prose naming a test again, are clean")
+
+
+def split_rows(doc_path):
+    """-> each line, outside fenced code, that starts a table row and does not end one.
+
+    A row must end with `|` and hold at least one cell. A table tool once cut four
+    rows of section 380 after a fragment of code (`)],`, `,`) and closed each with a
+    lone `|` on the next line. Name-based guards passed them: the name was there.
+    """
+    bad, fenced = [], False
+    for line in pathlib.Path(doc_path).read_text().split("\n"):
+        if line.startswith("```"):
+            fenced = not fenced
+            continue
+        text = line.strip()
+        if fenced or not text.startswith("|"):
+            continue
+        if not text.endswith("|") or text.count("|") < 2:
+            bad.append(text)
+    return bad
+
+
+def test_every_table_row_is_whole(expect):
+    """No table row is split over two lines (section 380 had four)."""
+    expect.at_least(len(table_rows(DOC)), 20, "premise: the document's table rows were found")
+    expect.text(" / ".join(split_rows(DOC)) or "none", "none",
+                "every table row in TESTS.md ends with | and holds a cell")
+
+
+def test_a_split_row_is_caught(tmp_path, expect):
+    """The removal proof, through the same helper as the real arm."""
+    doc = tmp_path / "DOC.md"
+    control = ("| name | asserts |\n| --- | --- |\n| `test_alpha` | one |\n| `test_solo` |\n"
+               "\n```\n| `test_in_code` | ,\n     |\n```\n")
+    doc.write_text(control + "| `test_beta` | )],\n                 |\n")
+    expect.text(" / ".join(split_rows(doc)), "| `test_beta` | )], / |",
+                "a row cut after a fragment, and the lone | that closes it, are both named")
+    doc.write_text(control)
+    expect.text(" / ".join(split_rows(doc)) or "none", "none",
+                "control: a fenced block holding such lines, a one-column row and a separator are clean")
+
+
 def test_the_document_states_no_totals_for_a_merge_to_get_wrong(expect):
     """TESTS.md must NOT carry a totals line (#908, step 2).
 

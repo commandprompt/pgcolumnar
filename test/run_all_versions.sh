@@ -139,9 +139,11 @@ SUITES=(
 	iceberg_rest_server
 	iceberg_rest_vended
 	iceberg_scan
+	import_constraints
 	import_deferred
 	import_exclusion
 	import_export_privilege
+	import_triggers
 	index_am_support
 	index_concurrently
 	index_delete_liveness
@@ -361,11 +363,13 @@ SUITES=(
 	statement_self_visibility
 	stats_privilege
 	storage_row_repair
+	system_columns
 	tablesample
 	temporal
 	tid_range_scan
 	tier_partition
 	timeseries_recipes
+	trigger_buffered_rows
 	truncate_cleanup
 	ttl_expire
 	type_matrix
@@ -373,6 +377,7 @@ SUITES=(
 	unique_conc
 	unlogged
 	update_conc
+	utility_aborted_block
 	vacuum_full
 	vacuum_lock_privilege
 	vacuum_retire_snapshot

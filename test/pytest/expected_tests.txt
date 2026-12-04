@@ -402,7 +402,8 @@
 # steps, six orders and two fork masks, by collection over NO_CLUSTER: 931 tests collected.
 # guard_tests 931 -> 932 for #2343's CI: test_suite_accounting.py checks that every suite that moves
 # pgcolumnar_objstore.so is in runs_alone, by collection over NO_CLUSTER: 932 tests collected.
-guard_tests 932
+# restated by jdatcmd onto aa8ad63f: 934 + 2 (this branch's guard tests) = 936.
+guard_tests 936
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3184,5 +3185,13 @@ guard_tests 932
 # 8422 + 5 (test_arrow_read.py) + 9 (test_arrow_remote.py, 4 of them opt-in real-S3 arms) = 8436.
 # restated after the merge of origin/main cbd34ea2 (#2342): 8500 + 101 (this branch's tests: 72 + 4 + 3 + 8 + 5 + 9) = 8601.
 # restated by jdatcmd onto 0bf0fc13: 8601 + 89 (this branch's tests) = 8690.
-# restated by jdatcmd onto e79e3ee5: 8690 + 87 (this branch's tests) = 8777.
-cluster_tests 8777
+# restated by jdatcmd onto e79e3ee5: 8690 + 12 (this branch's tests) = 8702.
+# restated by jdatcmd onto d7956d1a: 8702 + 27 (this branch's tests) = 8729.
+# restated by jdatcmd onto 94d4f97f: 8729 + 34 (this branch's tests) = 8763.
+# restated by jdatcmd onto 7f7b6222: 8763 + 105 (this branch's tests) = 8868.
+# restated by jdatcmd onto c138fc3e: 8868 + 14 (this branch's tests) = 8882.
+# restated by jdatcmd onto 946ff4bf: 8882 + 46 (this branch's tests) = 8928.
+# restated by jdatcmd onto aa8ad63f: 8928 + 6 (this branch's tests) = 8934.
+# restated by jdatcmd onto 70dde6c3: 8934 + 54 (this branch's tests) = 8988.
+# restated by jdatcmd onto ea043cf5: 8988 + 87 (this branch's tests) = 9075.
+cluster_tests 9075
