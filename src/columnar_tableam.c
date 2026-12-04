@@ -5768,6 +5768,29 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 	bool		optSkip = false;
 
 	/*
+	 * Outside a live transaction, straight through (#2358). In an aborted
+	 * transaction block PostgreSQL still runs the statements that end it --
+	 * COMMIT, END, ROLLBACK, ABORT, PREPARE TRANSACTION and ROLLBACK TO
+	 * SAVEPOINT -- and only those, with IsTransactionState() false. pgcolumnar
+	 * has nothing to do for any of them, and everything below may read the
+	 * catalog: PgColumnarOptionsBefore looked the access method up first thing,
+	 * which on an assert build aborted the backend (relcache's
+	 * Assert(IsTransactionState())) and restarted the cluster, whenever the
+	 * cached oid was empty -- in a database without the extension, or after a
+	 * DROP EXTENSION earlier in the block.
+	 */
+	if (!IsTransactionState())
+	{
+		if (prev_process_utility_hook)
+			prev_process_utility_hook(pstmt, queryString, readOnlyTree, context,
+									  params, queryEnv, dest, qc);
+		else
+			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+									params, queryEnv, dest, qc);
+		return;
+	}
+
+	/*
 	 * Start from empty, but only for the OUTERMOST statement: a statement that
 	 * ERRORED between recording and draining must not leave a relid for the next
 	 * one, while a NESTED statement must not discard what its caller is holding.

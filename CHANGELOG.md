@@ -1075,6 +1075,18 @@ true until the next version shipped.
 
 ### Fixed
 
+- A `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `PREPARE TRANSACTION` or `ROLLBACK
+  TO SAVEPOINT` that ends an aborted transaction block no longer aborts the
+  backend on a server built with assertions (#2358). Since #2115 the utility
+  hook looked the access method up in the catalog before anything else, and
+  in an aborted block, where no catalog read is allowed, that failed
+  `Assert(IsTransactionState())` and the postmaster restarted every backend.
+  It happened in any database without the extension while the library was
+  preloaded (`BEGIN; INSERT INTO nosuch VALUES (1); COMMIT;` was enough), and
+  after a `DROP EXTENSION` earlier in the block. A release build read the
+  catalog in the aborted transaction and went on. The hook now passes a
+  statement run outside a live transaction straight through.
+  `test/utility_aborted_block.sh` and `test_utility_aborted_block.py`.
 - `pgcolumnar.compact_rewrite`, `recluster`, `recluster_hilbert`,
   `merge_small_groups`, `expire`, `vacuum`, `vacuum_sorted`, `cluster` and
   `cluster_hilbert` refuse a table that an open cursor of the same session
