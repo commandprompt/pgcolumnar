@@ -369,6 +369,15 @@ struct PgColumnarWriteState
 	SubTransactionId subid;			/* subtransaction that owns the buffer */
 
 	/*
+	 * The owner's transaction id, set by each append if it has one (#2101). The
+	 * buffer is flushed in its owner, so this is the xmin its row group will
+	 * carry, and an index fetch of a buffered row answers it before the flush.
+	 * Cleared when a commit hands the buffer to the parent, whose id the flush
+	 * will then stamp; the parent's next append sets it again.
+	 */
+	TransactionId xid;
+
+	/*
 	 * Set while the buffer's rows are on disk under a subtransaction BELOW the
 	 * owner, written by a read in that subtransaction (#1360); invalid otherwise.
 	 * The buffer is kept until that subtransaction resolves: committed into the
@@ -1628,6 +1637,13 @@ PgColumnarWriteRow(PgColumnarWriteState *writeState, Relation rel,
 
 	group->rowCount++;
 	writeState->stripeRowCount++;
+	/*
+	 * IfAny: an append never assigns an id, which a parallel worker may not do.
+	 * tuple_insert, multi_insert and tuple_update assign it before they append,
+	 * as heap does; a path that has not leaves this invalid, and a read of the
+	 * row's xmin before the flush then fails as before rather than guess.
+	 */
+	writeState->xid = GetCurrentTransactionIdIfAny();
 	writeState->stripeValueBytes += rowBytes;
 
 	if (writeState->stripeRowCount >= (uint64) writeState->stripeRowLimit)
@@ -1650,6 +1666,32 @@ PgColumnarWriteRow(PgColumnarWriteState *writeState, Relation rel,
  *		It reads only process-local memory, so it acquires no locks and is safe
  *		to call while the caller holds an index buffer lock.
  */
+/*
+ * PgColumnarBufferedRowXmin
+ *		The xmin a row still in this transaction's write buffer will have once it
+ *		is flushed (#2101): its owner's id, since the buffer is flushed in its
+ *		owner. InvalidTransactionId when no buffer holds the row, or when its
+ *		buffer was handed to a parent that has not appended since; the caller
+ *		then has no answer and must not guess.
+ */
+TransactionId
+PgColumnarBufferedRowXmin(Relation rel, uint64 rowNumber)
+{
+	Oid			relid = RelationGetRelid(rel);
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarWriteStates)
+	{
+		PgColumnarWriteState *ws = (PgColumnarWriteState *) lfirst(lc);
+
+		if (ws->relid == relid && ws->haveReservation &&
+			rowNumber >= ws->stripeFirstRowNumber &&
+			rowNumber < ws->stripeFirstRowNumber + ws->stripeRowCount)
+			return ws->xid;
+	}
+	return InvalidTransactionId;
+}
+
 bool
 PgColumnarBufferedRowByNumber(Relation rel, uint64 rowNumber, Snapshot snapshot,
 							Datum *values, bool *nulls)
@@ -5197,7 +5239,10 @@ PgColumnarWriteStatePromoteSubXact(SubTransactionId subid, SubTransactionId pare
 		PgColumnarWriteState *writeState = (PgColumnarWriteState *) lfirst(lc);
 
 		if (writeState->subid == subid)
+		{
 			writeState->subid = parent;
+			writeState->xid = InvalidTransactionId;
+		}
 
 		/*
 		 * A kept buffer (#1360) whose catalog rows now belong to its owner is

@@ -17556,7 +17556,7 @@ After #2340's field bound was merged in (#2342 review), a compressed body broke 
 
 ## 401. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table
 
-The twin of `test/system_columns.sh`, with the same 89 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. `INSERT` and `UPDATE ... RETURNING xmin` give the writer's id, at the top and in a savepoint, as an ORM's concurrency token needs. An AFTER ROW trigger's first read finds the row its own statement wrote. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
+The twin of `test/system_columns.sh`, with the same 97 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. `INSERT` and `UPDATE ... RETURNING xmin` give the writer's id, at the top and in a savepoint, as an ORM's concurrency token needs. An AFTER ROW trigger's first read finds the row its own statement wrote. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
 
 Removal proof, measured on PG 18 in both harnesses with the same red sets. Each mutant was a clean build:
 
@@ -17570,6 +17570,9 @@ Removal proof, measured on PG 18 in both harnesses with the same red sets. Each 
 - No writer's id on the slot after `tuple_insert`, or after `tuple_update`: 1 red each, the RETURNING arm.
 - No fallback to this transaction's own groups: 2 red, the trigger arms.
 - No scan recorded on the slot in a parallel seq scan, a sample scan or `fetch_row_version`: 1 red each. The arms are Parallel Seq Scan, TABLESAMPLE and DELETE ... RETURNING.
+- An index fetch of a still-buffered row that does not set the buffer owner's id on the slot: 4 red, the Index Scan trigger arms. The owner's id not recorded at append: 5 red, those and the UPDATE arm.
+- The reader's id, or the top transaction's, in place of the owner's: 1 red each, the EXCEPTION-block arm and the savepoint arm.
+- No id assigned before the append in `tuple_insert`, `multi_insert` or `tuple_update`: 1 red each, the savepoint, COPY and UPDATE arms.
 
 The heap controls, the two tripwires and the crash count are never red, because no change to columnar can redden them.
 
@@ -17621,6 +17624,14 @@ The heap controls, the two tripwires and the crash count are never red, because 
 | `test_trigger_first_read_on_heap_premise` | premise: on heap, an AFTER ROW trigger's first read of xmin gives the inserting transaction's id, the row's xmin afterwards |
 | `test_trigger_first_read_on_columnar_custom_scan` | on columnar, through the custom scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap |
 | `test_trigger_first_read_on_columnar_seq_scan` | on columnar, through a Seq Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap |
+| `test_trigger_index_scan_plan_premise` | premise: with the other scans off, as the trigger sets them, its read of ix_c is an Index Scan on the primary key |
+| `test_trigger_index_scan_on_heap_premise` | premise: on heap, an AFTER ROW trigger's first read of xmin through an Index Scan gives the inserting transaction's id, inside an EXCEPTION block too |
+| `test_trigger_index_scan_on_columnar` | on columnar, through an Index Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap |
+| `test_trigger_index_scan_in_exception_block_on_columnar` | on columnar, through an Index Scan inside an EXCEPTION block, that read gives the inserting transaction's id, not the block's own, as on heap |
+| `test_trigger_index_scan_first_rows_on_heap_premise` | premise: on heap, the trigger's Index Scan read of the first row of a savepoint gives the savepoint's id, and of a COPY row and an UPDATE's new version the transaction's, each the row's later xmin |
+| `test_trigger_index_scan_first_row_of_savepoint_on_columnar` | on columnar, the trigger's Index Scan read of the first row a savepoint wrote, before it had an id, gives the savepoint's id, the row's later xmin, as on heap |
+| `test_trigger_index_scan_copy_row_on_columnar` | on columnar, the trigger's Index Scan read of a row COPY wrote, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap |
+| `test_trigger_index_scan_update_new_version_on_columnar` | on columnar, an AFTER UPDATE trigger's Index Scan read of the new version, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap |
 | `test_parallel_seq_scan_premise` | premise: the parallel read of pp_c is a Parallel Seq Scan |
 | `test_parallel_seq_scan_digest` | on columnar, a Parallel Seq Scan gives heap's id:xmin digest |
 | `test_tablesample_premise` | premise: TABLESAMPLE SYSTEM (100) on pp_c is a Sample Scan |

@@ -814,13 +814,29 @@ pgcolumnar_slot_note_write(TupleTableSlot *slot)
 }
 
 /*
+ * A row a fetch reconstructed from this transaction's write buffer has no row
+ * group yet, so a lookup among groups cannot find it (OffgridwithJD, review of
+ * #2354: an AFTER ROW trigger reading its own row through an Index Scan). Its
+ * xmin is the buffer owner's id, which the flush will stamp on its group;
+ * invalid when unknown, and then the read fails as it did.
+ */
+static void
+pgcolumnar_slot_note_buffered(TupleTableSlot *slot, Relation rel, uint64 rowNumber)
+{
+	if (slot->tts_ops == &PgColumnarSlotOps)
+		((PgColumnarSlot *) slot)->xmin = PgColumnarBufferedRowXmin(rel, rowNumber);
+}
+
+/*
  * The xmin of the row in a slot a scan filled (#2101), into *xmin; false when
  * it cannot be known, and then the caller fails as a virtual slot does rather
  * than guess. The row's group is found among the groups the scan's snapshot
- * sees, loaded once per scan. A scan flushes this transaction's write buffer
- * before it reads (measured for seq, index and trigger reads), so a row it
- * returns is in a flushed group; one that is not is refused, never given the
- * current transaction id untested.
+ * sees, loaded once per scan. A sequential or custom scan flushes this
+ * transaction's write buffer before it reads, so a row it returns is in a
+ * flushed group. A fetch by row number (an index, bitmap or row-version fetch)
+ * can return a row still in the buffer: it sets the slot's xmin itself, with
+ * pgcolumnar_slot_note_buffered. A row in no group is refused, never given
+ * the current transaction id untested.
  */
 /* the index of the group of g[0..n) (sorted by firstRow) holding rowNumber, or -1 */
 static int
@@ -1661,6 +1677,13 @@ pgcolumnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	 */
 	PgColumnarLockUniqueKeys(rel, slot);
 
+	/*
+	 * Assign this (sub)transaction's id before the row is buffered, as
+	 * heap_insert does (#2101): the buffer records its owner's id at each append,
+	 * and an index fetch of the still-buffered row answers it as the row's xmin.
+	 * Assigned after, the first row a savepoint or a COPY wrote had none.
+	 */
+	(void) GetCurrentTransactionId();
 	rowNumber = PgColumnarWriteRowCid(writeState, rel, slot->tts_values,
 									slot->tts_isnull, cid);
 
@@ -1694,6 +1717,7 @@ pgcolumnar_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 	PgColumnarWriteState *writeState = PgColumnarGetWriteState(rel);
 	int			i;
 
+	(void) GetCurrentTransactionId();	/* as heap_multi_insert does: see tuple_insert */
 	for (i = 0; i < nslots; i++)
 	{
 		uint64		rowNumber;
@@ -2807,7 +2831,10 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 		PgColumnarSlotStoreDeferred(slot, rel, snapshot, rowNumber);
 	else if (PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
 										 slot->tts_values, slot->tts_isnull))
+	{
 		ExecStoreVirtualTuple(slot);
+		pgcolumnar_slot_note_buffered(slot, rel, rowNumber);
+	}
 	else if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY &&
 			 (TransactionIdIsValid(snapshot->xmin) ||
 			  TransactionIdIsValid(snapshot->xmax)) &&
@@ -2879,13 +2906,18 @@ pgcolumnar_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 	 * partial stripe to satisfy a read would fragment storage for the sake of
 	 * data already in hand.
 	 */
-	if (!PgColumnarReadRowByNumber(rel, snapshot, rowNumber,
-								 slot->tts_values, slot->tts_isnull) &&
-		!PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
-									 slot->tts_values, slot->tts_isnull))
+	if (PgColumnarReadRowByNumber(rel, snapshot, rowNumber,
+								slot->tts_values, slot->tts_isnull))
+		ExecStoreVirtualTuple(slot);
+	else if (PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
+										 slot->tts_values, slot->tts_isnull))
+	{
+		ExecStoreVirtualTuple(slot);
+		pgcolumnar_slot_note_buffered(slot, rel, rowNumber);
+	}
+	else
 		return false;
 
-	ExecStoreVirtualTuple(slot);
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
 	PgColumnarSlotNoteScan(slot, rel, snapshot);
@@ -3236,6 +3268,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	/* the new row version is a fresh insert: serialize its unique keys too */
 	PgColumnarLockUniqueKeys(rel, slot);		/* issue #5 */
 
+	(void) GetCurrentTransactionId();	/* as heap_update does: see tuple_insert */
 	rowNumber = PgColumnarWriteRowCid(writeState, rel, slot->tts_values,
 									slot->tts_isnull, cid);
 
@@ -4367,6 +4400,7 @@ pgcolumnar_bitmap_next_in_block(PgColumnarScanDesc scan, TupleTableSlot *slot)
 											   slot->tts_values, slot->tts_isnull))
 				continue;
 			ExecStoreVirtualTuple(slot);
+			pgcolumnar_slot_note_buffered(slot, rel, rowNumber);
 		}
 
 		PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);

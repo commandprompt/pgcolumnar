@@ -457,6 +457,89 @@ check "on columnar, through the custom scan, an AFTER ROW trigger's first read o
 check "on columnar, through a Seq Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap" \
 	"$(trig_case tg_c 2 "$NOCS")" "logged=txid=row"
 
+# The same read through an Index Scan (OffgridwithJD, review of #2354): the index
+# fetch returns the row from the statement's write buffer, which no group holds
+# yet. The trigger looks its row up by primary key, the usual audit shape, with
+# the other scans off. In "exc" mode it reads inside an EXCEPTION block, whose own
+# subtransaction is not the writer: the answer must stay the inserting
+# transaction's id, which rules out answering the reader's id.
+psql_run "CREATE TABLE ix_h (id int PRIMARY KEY, v int) USING heap;
+CREATE TABLE ix_c (id int PRIMARY KEY, v int) USING pgcolumnar;
+INSERT INTO ix_h SELECT g, g FROM generate_series(1, 100) g;
+INSERT INTO ix_c SELECT g, g FROM generate_series(1, 100) g;
+CREATE FUNCTION ix_f() RETURNS trigger LANGUAGE plpgsql AS \$\$
+DECLARE x text;
+BEGIN
+  SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+  SET LOCAL pgcolumnar.enable_custom_scan = off;
+  IF current_setting('sc.ix_mode', true) = 'exc' THEN
+    BEGIN
+      EXECUTE format('SELECT xmin::text FROM %I WHERE id = \$1', TG_TABLE_NAME) INTO x USING NEW.id;
+    EXCEPTION WHEN others THEN
+      x := SQLSTATE;
+    END;
+  ELSE
+    EXECUTE format('SELECT xmin::text FROM %I WHERE id = \$1', TG_TABLE_NAME) INTO x USING NEW.id;
+  END IF;
+  INSERT INTO tg_log VALUES (TG_TABLE_NAME, NEW.id, x);
+  RETURN NEW;
+END \$\$;
+CREATE TRIGGER ix_a AFTER INSERT ON ix_h FOR EACH ROW EXECUTE FUNCTION ix_f();
+CREATE TRIGGER ix_a AFTER INSERT ON ix_c FOR EACH ROW EXECUTE FUNCTION ix_f();
+CREATE TRIGGER ix_u AFTER UPDATE ON ix_h FOR EACH ROW EXECUTE FUNCTION ix_f();
+CREATE TRIGGER ix_u AFTER UPDATE ON ix_c FOR EACH ROW EXECUTE FUNCTION ix_f();" >/dev/null
+IXOFF="SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL pgcolumnar.enable_custom_scan = off;"
+check "premise: with the other scans off, as the trigger sets them, its read of ix_c is an Index Scan on the primary key" \
+	"$(sess <<SQL | grep -c 'Index Scan using ix_c_pkey on ix_c'
+BEGIN; $IXOFF
+EXPLAIN (COSTS OFF) SELECT xmin FROM ix_c WHERE id = 1;
+COMMIT;
+SQL
+)" "1"
+check "premise: on heap, an AFTER ROW trigger's first read of xmin through an Index Scan gives the inserting transaction's id, inside an EXCEPTION block too" \
+	"$(trig_case ix_h 1001 '')|$(trig_case ix_h 1002 "SET LOCAL sc.ix_mode = 'exc';")" "logged=txid=row|logged=txid=row"
+check "on columnar, through an Index Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap" \
+	"$(trig_case ix_c 1001 '')" "logged=txid=row"
+check "on columnar, through an Index Scan inside an EXCEPTION block, that read gives the inserting transaction's id, not the block's own, as on heap" \
+	"$(trig_case ix_c 1002 "SET LOCAL sc.ix_mode = 'exc';")" "logged=txid=row"
+
+# The cases above assign the transaction's id before the insert (txid_current()),
+# which hid a row buffered before its writer had an id. Here nothing does: the
+# first row of a savepoint, whose id must be the savepoint's own, a COPY row, and
+# the new version of an UPDATE (an AFTER UPDATE trigger, same function).
+# The oracle is the row's later xmin, and for the savepoint that it is not the
+# top transaction's id.
+first_case() {	# first_case TABLE ID sp|copy|upd -> "logged=row, not top" / "logged=row=top" or what differed
+	local t=$1 id=$2 how=$3 out tx lg row body
+	if [ "$how" = sp ]; then body="SAVEPOINT s;
+INSERT INTO $t VALUES ($id, 1);
+RELEASE s;"
+	elif [ "$how" = copy ]; then body="COPY $t FROM STDIN;
+$id	1
+\\."
+	else body="UPDATE $t SET v = -1 WHERE id = $id;"; fi
+	out="$(sess <<SQL
+BEGIN;
+$body
+SELECT txid_current();
+COMMIT;
+SQL
+)"
+	tx="$(grep -E '^[0-9]+$' <<<"$out" | tail -1)"
+	lg="$(q "SELECT x FROM tg_log WHERE t = '$t' AND id = $id;")"; row="$(q "SELECT xmin FROM $t WHERE id = $id;")"
+	if [ "$how" = sp ] && [ -n "$lg" ] && [ "$lg" = "$row" ] && [ "$lg" != "$tx" ]; then echo "logged=row, not top"
+	elif [ "$how" != sp ] && [ -n "$tx" ] && [ "$lg" = "$tx" ] && [ "$row" = "$tx" ]; then echo "logged=row=top"
+	else echo "logged [$lg], top [$tx], row [$row]: $(grep -m1 ERROR <<<"$out")"; fi
+}
+check "premise: on heap, the trigger's Index Scan read of the first row of a savepoint gives the savepoint's id, and of a COPY row and an UPDATE's new version the transaction's, each the row's later xmin" \
+	"$(first_case ix_h 1003 sp)|$(first_case ix_h 1004 copy)|$(first_case ix_h 7 upd)" "logged=row, not top|logged=row=top|logged=row=top"
+check "on columnar, the trigger's Index Scan read of the first row a savepoint wrote, before it had an id, gives the savepoint's id, the row's later xmin, as on heap" \
+	"$(first_case ix_c 1003 sp)" "logged=row, not top"
+check "on columnar, the trigger's Index Scan read of a row COPY wrote, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap" \
+	"$(first_case ix_c 1004 copy)" "logged=row=top"
+check "on columnar, an AFTER UPDATE trigger's Index Scan read of the new version, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap" \
+	"$(first_case ix_c 7 upd)" "logged=row=top"
+
 # --- B3: the scans no other arm reads xmin through. pp_h and pp_c get the same rows
 # from the same three transactions, so heap's id:xmin digest is the oracle.
 psql_run "CREATE TABLE pp_h (id int, v int) USING heap; CREATE TABLE pp_c (id int, v int) USING pgcolumnar;" >/dev/null

@@ -756,6 +756,132 @@ def test_trigger_first_read_on_columnar_seq_scan(sc, expect):
                 "on columnar, through a Seq Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap")
 
 
+# The same read through an Index Scan (OffgridwithJD, review of #2354): the index
+# fetch returns the row from the statement's write buffer, which no group holds yet.
+# In "exc" mode the read is inside an EXCEPTION block, whose own subtransaction is
+# not the writer, which rules out answering the reader's id.
+IXOFF = ["SET LOCAL enable_seqscan = off", "SET LOCAL enable_bitmapscan = off",
+         "SET LOCAL pgcolumnar.enable_custom_scan = off"]
+IXEXC = "SET LOCAL sc.ix_mode = 'exc'"
+
+
+@functools.lru_cache(maxsize=None)
+def _ix_setup(dsn):
+    _trig_setup(dsn)
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("CREATE TABLE ix_h (id int PRIMARY KEY, v int) USING heap")
+        c.execute("CREATE TABLE ix_c (id int PRIMARY KEY, v int) USING pgcolumnar")
+        c.execute("INSERT INTO ix_h SELECT g, g FROM generate_series(1, 100) g")
+        c.execute("INSERT INTO ix_c SELECT g, g FROM generate_series(1, 100) g")
+        c.execute("""CREATE FUNCTION ix_f() RETURNS trigger LANGUAGE plpgsql AS $$
+DECLARE x text;
+BEGIN
+  SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+  SET LOCAL pgcolumnar.enable_custom_scan = off;
+  IF current_setting('sc.ix_mode', true) = 'exc' THEN
+    BEGIN
+      EXECUTE format('SELECT xmin::text FROM %I WHERE id = $1', TG_TABLE_NAME) INTO x USING NEW.id;
+    EXCEPTION WHEN others THEN
+      x := SQLSTATE;
+    END;
+  ELSE
+    EXECUTE format('SELECT xmin::text FROM %I WHERE id = $1', TG_TABLE_NAME) INTO x USING NEW.id;
+  END IF;
+  INSERT INTO tg_log VALUES (TG_TABLE_NAME, NEW.id, x);
+  RETURN NEW;
+END $$""")
+        c.execute("CREATE TRIGGER ix_a AFTER INSERT ON ix_h FOR EACH ROW EXECUTE FUNCTION ix_f()")
+        c.execute("CREATE TRIGGER ix_a AFTER INSERT ON ix_c FOR EACH ROW EXECUTE FUNCTION ix_f()")
+        c.execute("CREATE TRIGGER ix_u AFTER UPDATE ON ix_h FOR EACH ROW EXECUTE FUNCTION ix_f()")
+        c.execute("CREATE TRIGGER ix_u AFTER UPDATE ON ix_c FOR EACH ROW EXECUTE FUNCTION ix_f()")
+    return True
+
+
+def test_trigger_index_scan_plan_premise(sc, expect):
+    _ix_setup(sc["dsn"])
+    with psycopg.connect(sc["dsn"]) as c:
+        for s in IXOFF:
+            c.execute(s)
+        plan = "\n".join(r[0] for r in c.execute("EXPLAIN (COSTS OFF) SELECT xmin FROM ix_c WHERE id = 1"))
+        c.rollback()
+    expect.text(str(plan.count("Index Scan using ix_c_pkey on ix_c")), "1",
+                "premise: with the other scans off, as the trigger sets them, its read of ix_c is an Index Scan on the primary key")
+
+
+def test_trigger_index_scan_on_heap_premise(sc, expect):
+    _ix_setup(sc["dsn"])
+    got = f"{_trig_case(sc['dsn'], 'ix_h', 1001, '')}|{_trig_case(sc['dsn'], 'ix_h', 1002, IXEXC)}"
+    expect.text(got, "logged=txid=row|logged=txid=row",
+                "premise: on heap, an AFTER ROW trigger's first read of xmin through an Index Scan gives the inserting transaction's id, inside an EXCEPTION block too")
+
+
+def test_trigger_index_scan_on_columnar(sc, expect):
+    _ix_setup(sc["dsn"])
+    expect.text(_trig_case(sc["dsn"], "ix_c", 1001, ""), "logged=txid=row",
+                "on columnar, through an Index Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap")
+
+
+def test_trigger_index_scan_in_exception_block_on_columnar(sc, expect):
+    _ix_setup(sc["dsn"])
+    expect.text(_trig_case(sc["dsn"], "ix_c", 1002, IXEXC), "logged=txid=row",
+                "on columnar, through an Index Scan inside an EXCEPTION block, that read gives the inserting transaction's id, not the block's own, as on heap")
+
+
+# The cases above assign the transaction's id first (txid_current()), which hid a
+# row buffered before its writer had an id. Here nothing does: the first row of a
+# savepoint, a COPY row, and the new version of an UPDATE.
+@functools.lru_cache(maxsize=None)
+def _first_case(dsn, t, i, how):
+    _ix_setup(dsn)
+    err = ""
+    tx = ""
+    with psycopg.connect(dsn) as c:
+        try:
+            if how == "sp":
+                c.execute("SAVEPOINT s")
+                c.execute(f"INSERT INTO {t} VALUES ({i}, 1)")
+                c.execute("RELEASE s")
+            elif how == "copy":
+                with c.cursor().copy(f"COPY {t} FROM STDIN") as cp:
+                    cp.write(f"{i}\t1\n")
+            else:
+                c.execute(f"UPDATE {t} SET v = -1 WHERE id = {i}")
+            tx = str(c.execute("SELECT txid_current()").fetchone()[0])
+            c.commit()
+        except psycopg.Error as e:
+            err = query_error(e.diag.message_primary or "")
+            c.rollback()
+    lg = _one(dsn, f"SELECT x FROM tg_log WHERE t = '{t}' AND id = {i}")
+    row = _one(dsn, f"SELECT xmin FROM {t} WHERE id = {i}")
+    if how == "sp" and lg and lg == row and lg != tx:
+        return "logged=row, not top"
+    if how != "sp" and tx and lg == tx and row == tx:
+        return "logged=row=top"
+    return f"logged [{lg}], top [{tx}], row [{row}]: {err}"
+
+
+def test_trigger_index_scan_first_rows_on_heap_premise(sc, expect):
+    got = (f"{_first_case(sc['dsn'], 'ix_h', 1003, 'sp')}|{_first_case(sc['dsn'], 'ix_h', 1004, 'copy')}"
+           f"|{_first_case(sc['dsn'], 'ix_h', 7, 'upd')}")
+    expect.text(got, "logged=row, not top|logged=row=top|logged=row=top",
+                "premise: on heap, the trigger's Index Scan read of the first row of a savepoint gives the savepoint's id, and of a COPY row and an UPDATE's new version the transaction's, each the row's later xmin")
+
+
+def test_trigger_index_scan_first_row_of_savepoint_on_columnar(sc, expect):
+    expect.text(_first_case(sc["dsn"], "ix_c", 1003, "sp"), "logged=row, not top",
+                "on columnar, the trigger's Index Scan read of the first row a savepoint wrote, before it had an id, gives the savepoint's id, the row's later xmin, as on heap")
+
+
+def test_trigger_index_scan_copy_row_on_columnar(sc, expect):
+    expect.text(_first_case(sc["dsn"], "ix_c", 1004, "copy"), "logged=row=top",
+                "on columnar, the trigger's Index Scan read of a row COPY wrote, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap")
+
+
+def test_trigger_index_scan_update_new_version_on_columnar(sc, expect):
+    expect.text(_first_case(sc["dsn"], "ix_c", 7, "upd"), "logged=row=top",
+                "on columnar, an AFTER UPDATE trigger's Index Scan read of the new version, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap")
+
+
 # ---- B3: the scans no other arm reads xmin through
 PAR = ["SET pgcolumnar.enable_custom_scan = off", "SET max_parallel_workers_per_gather = 2",
        "SET parallel_setup_cost = 0", "SET parallel_tuple_cost = 0", "SET min_parallel_table_scan_size = 0"]

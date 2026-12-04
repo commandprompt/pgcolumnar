@@ -11954,6 +11954,7 @@ system_columns	system_columns	on columnar, after recluster merged three transact
 system_columns	system_columns	on columnar, after recluster, every row reports the newest xmin among the rows merged into its group	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15;MSRC
 system_columns	system_columns	on columnar, after recluster_hilbert, every row reports the newest xmin among the rows merged into its group	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15;MSRC
 system_columns	system_columns	on columnar, after vacuum_sorted, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
+system_columns	system_columns	on columnar, an AFTER UPDATE trigger's Index Scan read of the new version, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap	15;16;17;18;19	2026-12-04	MNA_UPD;MNOAPP
 system_columns	system_columns	on columnar, an UPDATE that changes no value gives the row the updater's xmin, as heap does	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, an aggregate over xmin through the default plan counts the three transactions	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, bitmap, every row's xmin is the xmin heap gives the same id	15;16;17;18;19	2026-12-04	M0
@@ -11978,7 +11979,11 @@ system_columns	system_columns	on columnar, seq, a filter on xmin finds exactly t
 system_columns	system_columns	on columnar, seq, every row's xmin is the xmin heap gives the same id	15;16;17;18;19	2026-12-04	M0
 system_columns	system_columns	on columnar, seq, xmax, cmin and cmax are 0 on every row	15;16;17;18;19	2026-12-04	M0;MX0
 system_columns	system_columns	on columnar, set_options, RENAME COLUMN and a VACUUM FULL of pgcolumnar.row_group leave every row's xmin as it was	15;16;17;18;19	2026-12-04	M0;MRAW;MSLOT15
+system_columns	system_columns	on columnar, the trigger's Index Scan read of a row COPY wrote, before the transaction had an id, gives the transaction's id, the row's later xmin, as on heap	15;16;17;18;19	2026-12-04	MNA_MULTI;MNOAPP;MNOIX
+system_columns	system_columns	on columnar, the trigger's Index Scan read of the first row a savepoint wrote, before it had an id, gives the savepoint's id, the row's later xmin, as on heap	15;16;17;18;19	2026-12-04	MNA_INS;MNOAPP;MNOIX;MTOP
 system_columns	system_columns	on columnar, through a Seq Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap	15;16;17;18;19	2026-12-04	M0;MCAT;MOWN;MSLOT;MSLOT15
+system_columns	system_columns	on columnar, through an Index Scan inside an EXCEPTION block, that read gives the inserting transaction's id, not the block's own, as on heap	15;16;17;18;19	2026-12-04	MNOAPP;MNOIX;MREADER
+system_columns	system_columns	on columnar, through an Index Scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap	15;16;17;18;19	2026-12-04	MNOAPP;MNOIX
 system_columns	system_columns	on columnar, through the custom scan, an AFTER ROW trigger's first read of xmin for the row its statement wrote gives the inserting transaction's id, as on heap	15;16;17;18;19	2026-12-04	M0;MCAT;MOWN;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, with a cursor open in the transaction, compact_rewrite is refused (55006) and the row's xmin read again is unchanged	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on h, an UPDATE guarded by the xmin of a row nobody changed since changes it	15;16;17;18;19	never	-
@@ -12001,8 +12006,10 @@ system_columns	system_columns	premise: on heap, INSERT and UPDATE ... RETURNING 
 system_columns	system_columns	premise: on heap, VACUUM FULL keeps a row's xmin	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, a filter on xmin finds exactly the 1000 rows of the second transaction	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, an AFTER ROW trigger's first read of xmin gives the inserting transaction's id, the row's xmin afterwards	15;16;17;18;19	never	-
+system_columns	system_columns	premise: on heap, an AFTER ROW trigger's first read of xmin through an Index Scan gives the inserting transaction's id, inside an EXCEPTION block too	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, an UPDATE that changes no value still gives the row a new xmin	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, the four rows written at the top, in s, in t after ROLLBACK TO, and in u carry four xmins	15;16;17;18;19	never	-
+system_columns	system_columns	premise: on heap, the trigger's Index Scan read of the first row of a savepoint gives the savepoint's id, and of a COPY row and an UPDATE's new version the transaction's, each the row's later xmin	15;16;17;18;19	never	-
 system_columns	system_columns	premise: parallel_copy with dedup loaded 2000 rows through more than one worker transaction, and the caller aborted	15;16;17;18;19	never	-
 system_columns	system_columns	premise: parallel_copy's 2000 rows outlive the caller's ROLLBACK, loaded through more than one worker transaction	15;16;17;18;19	never	-
 system_columns	system_columns	premise: pgcolumnar.vacuum rewrote the row groups of its table	15;16;17;18;19	never	-
@@ -12018,6 +12025,7 @@ system_columns	system_columns	premise: the parallel read of pp_c is a Parallel S
 system_columns	system_columns	premise: the seq read of c is: Seq Scan	15;16;17;18;19	never	-
 system_columns	system_columns	premise: the trigger's read of tg_c is a Custom Scan by default and a Seq Scan with the custom scan off	15;16;17;18;19	never	-
 system_columns	system_columns	premise: vacuum_sorted rewrote the row groups of its table	15;16;17;18;19	never	-
+system_columns	system_columns	premise: with the other scans off, as the trigger sets them, its read of ix_c is an Index Scan on the primary key	15;16;17;18;19	never	-
 system_columns	system_columns	tripwire (#2094): INSERT ... ON CONFLICT DO UPDATE on an existing key is refused (0A000); when it is not, xmax must stop being 0 for the updated row, see RETURNING (xmax = 0) AS inserted	15;16;17;18;19	never	-
 system_columns	system_columns	tripwire (#2095): SELECT ... FOR UPDATE is refused (0A000); when it is not, a locked row's xmax must be the locker's xid	15;16;17;18;19	never	-
 tablesample	tablesample	ANALYZE records every row, before and after sample scans of the table	15;16;17;18;19	never	-

@@ -3167,4 +3167,7 @@ guard_tests 931
 # both codecs (4 parameters). By collection.
 # restated after the merge of origin/main e6bd1775 (#2340): 8453 + 47 (this branch's tests: 36 + 2 + 9) = 8500.
 # restated by jdatcmd onto cbd34ea2: 8500 + 91 (this branch's tests) = 8591.
-cluster_tests 8591
+# cluster_tests 8591 -> 8599 for #2101's Index Scan arms (OffgridwithJD, review of #2354): 8 in
+# test_system_columns.py, the plan and two heap premises, the Index Scan read in a trigger and inside an
+# EXCEPTION block, and the first row of a savepoint, a COPY row and an UPDATE's new version. By collection.
+cluster_tests 8599
