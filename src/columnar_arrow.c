@@ -4548,16 +4548,16 @@ arrow_read_rows(ArrowSrc *src, ImpNode *tops, int ncols, char **colnames,
 	return total;
 }
 
-/* import_arrow's row consumer: one INSERT into the target, its indexes too */
+/* import_arrow's row consumer: one row of a COPY FROM into the target */
 typedef struct ArrowInsertArg
 {
 	Relation	rel;
 	TupleTableSlot *slot;
-	PgColumnarIndexInsertState *indexes;
-	PgColumnarImportCheckState *checks; /* INSERT's row checks (#2364) */
+	PgColumnarImportState *ins; /* COPY FROM's INSERT path (#2364, #2367) */
 	CommandId	cid;
 	int		   *live;
 	int			ncols;
+	int64		stored;			/* rows written: a BEFORE trigger may skip one */
 }			ArrowInsertArg;
 
 static void
@@ -4582,22 +4582,13 @@ arrow_insert_row(void *arg, Datum *values, bool *isnull)
 	ExecStoreVirtualTuple(slot);
 
 	/*
-	 * The checks an INSERT makes before it writes the row: NOT NULL, CHECK,
-	 * the partition constraint and the stored generated columns (#2364).
+	 * What COPY FROM does with the row (#2364, #2367): the BEFORE ROW triggers,
+	 * the stored generated columns and the constraints, then the write, the
+	 * index entries (#153) and the AFTER ROW triggers and foreign key checks.
+	 * table_tuple_insert alone does only the write.
 	 */
-	PgColumnarImportCheckRow(ia->checks, slot);
-	table_tuple_insert(ia->rel, slot, ia->cid, 0, NULL);
-
-	/*
-	 * table_tuple_insert writes the row and nothing else: index maintenance
-	 * belongs to the executor and there is none here. Without this the
-	 * imported rows are invisible to every index scan and a unique index
-	 * accepts duplicates (issue #153). tts_tid carries the assigned row number.
-	 */
-	if (ia->indexes != NULL)
-		PgColumnarIndexInsertRow(ia->indexes, ia->rel, slot->tts_values,
-								 slot->tts_isnull,
-								 PgColumnarItemPointerToRowNumber(&slot->tts_tid));
+	if (PgColumnarImportRow(ia->ins, ia->rel, slot, ia->cid))
+		ia->stored++;
 }
 
 /*
@@ -4739,19 +4730,19 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 	ia.rel = rel;
 	ia.slot = table_slot_create(rel, NULL);
 	ia.cid = GetCurrentCommandId(true);
-	ia.indexes = PgColumnarRelationHasIndexes(rel)
-		? PgColumnarIndexInsertBegin(rel, true) : NULL;
 	ia.live = live;
 	ia.ncols = ncols;
-	ia.checks = PgColumnarImportCheckBegin(rel);
+	ia.stored = 0;
+	ia.ins = PgColumnarImportBegin(rel);
 
-	total = arrow_read_rows(&src, tops, ncols, colnames, true,
-							arrow_insert_row, &ia, &nsTrunc);
+	(void) arrow_read_rows(&src, tops, ncols, colnames, true,
+						   arrow_insert_row, &ia, &nsTrunc);
 
 	arrow_src_close(&src);
-	if (ia.indexes != NULL)
-		PgColumnarIndexInsertEnd(ia.indexes);
-	PgColumnarImportCheckEnd(ia.checks);
+	PgColumnarImportEnd(ia.ins);
+
+	/* the rows written, as COPY counts them: not those a BEFORE trigger skipped */
+	total = ia.stored;
 
 	ExecDropSingleTupleTableSlot(ia.slot);
 	/*

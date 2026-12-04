@@ -1084,6 +1084,21 @@ true until the next version shipped.
   not applied. docs/limitations.md. `test/import_constraints.sh` and
   `test_import_constraints.py`.
 
+- `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` fire the triggers and
+  check the foreign keys that `COPY FROM` fires and checks (#2367). With no index
+  on the target they checked no foreign key and fired no `AFTER` row trigger, so
+  a row an `INSERT` refuses with 23503 was stored. No target fired a `BEFORE` row
+  trigger or a statement trigger. `BEFORE` row triggers now run first and may
+  change or skip a row. A skipped row is not stored and not counted in the
+  result. The generated columns and the constraints are applied to the row the
+  trigger returns. `AFTER` row triggers, the foreign key checks, statement
+  triggers and transition tables behave as for `COPY FROM`, index or not. A
+  deferred foreign key is checked at commit. `WHEN`, `DISABLE TRIGGER` and
+  `session_replication_role` apply as they do for `COPY FROM`. An import into a
+  table with an index and a row trigger no longer ends with the WARNING
+  `resource was not closed: TupleDesc`. docs/limitations.md.
+  `test/import_triggers.sh` and `test_import_triggers.py`.
+
 - `pgcolumnar.stats`, `sort_status`, `maintenance_due`, `analyze` and `expire`
   refuse a partitioned table with `42809`, say it is a partitioned table, and hint
   to call them on each partition, naming `pg_partition_tree` (#2337). The first

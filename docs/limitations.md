@@ -1250,12 +1250,23 @@ DETAIL naming the row. Nothing from the call is stored. A `CHECK` declared
 is applied to the new rows, as for an `INSERT` (#2364).
 
 The importers also maintain each index on the target, and they apply the unique
-constraints and the exclusion constraints. A foreign key on the target is
-checked only when the target has an index, because the check is queued by the
-index maintenance. `BEFORE` row triggers do not fire on the import path, and
-`AFTER` row triggers fire only when the target has an index. A column of a
-domain type is refused by both importers before a row is read, so no domain
-constraint is bypassed.
+constraints and the exclusion constraints. A column of a domain type is refused
+by both importers before a row is read, so no domain constraint is bypassed.
+
+The importers fire triggers and check foreign keys as `COPY FROM` does, whether
+or not the target has an index (#2367). Each call is one statement, even when
+`import_parquet` reads a directory of files. Its `BEFORE` and `AFTER` statement
+triggers fire once, and a transition table (`REFERENCING NEW TABLE`) holds the
+rows the call stored. A `BEFORE` row trigger runs before the generated columns
+and the constraints, so they apply to the row it returns. A row the trigger
+skips is not stored and is not counted in the result. `AFTER` row triggers and
+the foreign key checks fire for each stored row when the call ends. A deferred
+foreign key is checked at commit. A trigger's `WHEN` condition,
+`ALTER TABLE ... DISABLE TRIGGER` and `session_replication_role` apply as they do
+for `COPY FROM`. Under `session_replication_role = replica` no foreign key is
+checked, as for `COPY FROM`. An import into a partition fires the partition's
+own triggers and the row triggers it inherits from its parent. The parent's
+statement triggers do not fire.
 
 The import path defers a deferrable constraint to the commit, as ordinary DML
 does. An import can therefore break uniqueness for a short time in the middle and

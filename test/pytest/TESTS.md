@@ -452,6 +452,7 @@ behaviour, the source of that number is named.
 - [404. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly](#404-test_partitioned_entry_pointspy-entry-points-that-need-a-columnar-table-refuse-a-partitioned-one-clearly)
 - [405. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute](#405-test_iceberg_fdw_projectionpy-and-test_parquet_skip_indexpy-the-projection-mask-is-indexed-by-attribute)
 - [406. test_import_constraints.py: import_arrow and import_parquet apply NOT NULL, CHECK and the partition constraint](#406-test_import_constraintspy-import_arrow-and-import_parquet-apply-not-null-check-and-the-partition-constraint)
+- [407. test_import_triggers.py: import_arrow and import_parquet fire the triggers and check the foreign keys COPY FROM does](#407-test_import_triggerspy-import_arrow-and-import_parquet-fire-the-triggers-and-check-the-foreign-keys-copy-from-does)
 
 ## 1. How to read a test in here
 
@@ -17794,3 +17795,46 @@ Removal proof, PG 18, both harnesses, the same names red: main's importers (d795
 | `test_the_good_file_imports_into_every_table[imp]` | import_IMP of the good file stores both rows in every constrained table |
 | `test_the_partition_rows_are_visible_through_the_parents[imp]` | the rows import_IMP stored in b1 and s11 are visible through their parents b and s |
 | `test_the_good_file_imports_into_a_heap_table` | import_parquet of the good file into a heap table with a CHECK stores both rows |
+
+## 407. test_import_triggers.py: import_arrow and import_parquet fire the triggers and check the foreign keys COPY FROM does
+
+The twin of `test/import_triggers.sh`, by the same names (#2367). The importers called `ExecARInsertTriggers` only from their index maintenance, so with no index on the target no foreign key was checked and no `AFTER` row trigger fired, and a row an `INSERT` refuses with 23503 was stored. Nothing called `ExecBRInsertTriggers`, `ExecBSInsertTriggers` or `ExecASInsertTriggers`. With an index and a row trigger the transaction ended with `WARNING: resource was not closed: TupleDesc`. Each row now goes through what `CopyFrom` does with it, in its order: the `BEFORE` row triggers, the stored generated columns, the constraints, the write, the index entries and `ExecARInsertTriggers`, between the statement triggers and inside an after-trigger query level of the import's own.
+
+The file holds four rows. The `BEFORE` row trigger skips id 2 and multiplies v by 100 for id 3, so a correct load stores 1=10, 3=3000 and 4=40 and returns 3. The oracle for each behaviour is `COPY FROM` of the same rows into a heap table of the same shape with the same triggers, compared as the count, the trigger events in order and the rows stored, and each oracle is asserted as a premise. The arms cover every trigger kind (statement, `BEFORE` and `AFTER` row, a transition table) on a target with no index and on one with an index, an empty file, a directory of two Parquet files as one statement, an immediate foreign key with and without an index, a deferred one checked at commit, a `BEFORE` trigger that breaks a `CHECK` and one that skips the row a `CHECK` refuses, a generated column computed from the trigger's row, a partition named directly, `WHEN`, `DISABLE TRIGGER`, `ENABLE ALWAYS` and `ENABLE REPLICA` with and without `session_replication_role = replica`, and the absence of any WARNING to the client or in the server log. A refusal is compared with an ordinary `INSERT` of the refused row into the same table, as SQLSTATE, message, DETAIL and the row count after.
+
+Removal proof, PG 18 with cassert, both harnesses, the same names red: #2365's head (`c9cfc853`) reddens 27 of the 48 checks. Mutants, each red by the same names in both harnesses: `ExecARInsertTriggers` called only when the target has an index (the shape before #2367) reddens 15. `ExecBRInsertTriggers` not called reddens 15. `ExecARInsertTriggers` called twice with an index reddens the two `ati` arms. A row the trigger skipped still written reddens 10. The constraints applied before the `BEFORE` triggers reddens the six `ckb`, `cks` and `gb` arms. The statement triggers not called reddens 9. No transition capture reddens 5. `ExecResetTupleTable` dropped reddens the two WARNING arms. The skipped row counted reddens 9. No state for a target that has only triggers reddens 15.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_copy_into_a_heap_table_fires_every_trigger` | premise: COPY FROM into a heap table fires the statement, row and transition-table triggers, skipping row 2 and storing row 3 as the trigger changed it |
+| `test_import_without_an_index_fires_every_trigger[i]` | import_IMP into at, with no index, fires every trigger as COPY FROM does and returns the rows it stored |
+| `test_import_with_an_index_fires_every_trigger_once[i]` | import_IMP into ati, with an index, fires every trigger as COPY FROM does, each AFTER ROW trigger once |
+| `test_copy_of_an_empty_file_fires_the_statement_triggers` | premise: COPY FROM an empty file into a heap table fires each statement trigger once |
+| `test_import_of_an_empty_file_fires_the_statement_triggers[i]` | import_IMP of an empty file fires each statement trigger once, as COPY FROM does |
+| `test_insert_select_fires_each_statement_trigger_once` | premise: an INSERT ... SELECT of two copies of the rows into a heap table fires each statement trigger once and each row trigger per row |
+| `test_import_parquet_of_a_directory_is_one_statement` | import_parquet of a directory of two files fires each statement trigger once, as one INSERT does |
+| `test_copy_into_a_heap_table_checks_the_foreign_key` | premise: COPY FROM into a heap table refuses the row whose key is not in the referenced table |
+| `test_import_checks_the_foreign_key[t-i]` | import_IMP into T refuses the row with no referenced key as an INSERT does, and stores nothing (fk, fki) |
+| `test_import_stores_rows_that_satisfy_the_foreign_key[i]` | import_IMP into fk4, whose foreign key every row satisfies, stores every row |
+| `test_copy_into_a_heap_table_defers_the_foreign_key` | premise: a heap table's deferred foreign key refuses COPY FROM at COMMIT, and not when the key arrives before it |
+| `test_import_defers_the_foreign_key_to_commit[i]` | import_IMP into fkd, whose foreign key is deferred, is refused at COMMIT as an INSERT is |
+| `test_import_commits_when_the_key_arrives_before_commit[i]` | import_IMP into fkd commits when the missing key is inserted before COMMIT |
+| `test_copy_refuses_the_row_the_before_trigger_broke` | premise: COPY FROM into a heap table refuses the row its BEFORE trigger raised past the CHECK |
+| `test_copy_stores_the_file_when_the_before_trigger_skips_the_bad_row` | premise: COPY FROM into a heap table stores the file when its BEFORE trigger skips the one row the CHECK refuses |
+| `test_copy_computes_the_generated_column_after_the_before_trigger` | premise: COPY FROM into a heap table computes the generated column from the row the BEFORE trigger returned |
+| `test_import_refuses_the_row_the_before_trigger_broke[i]` | import_IMP into ckb refuses the row its BEFORE trigger raised past the CHECK, as an INSERT does |
+| `test_import_checks_after_the_before_trigger_skips[i]` | import_IMP into cks stores the file, its BEFORE trigger skipping the one row the CHECK refuses |
+| `test_import_computes_the_generated_column_after_the_before_trigger[i]` | import_IMP into gb computes the generated column from the row the BEFORE trigger returned, as COPY FROM does |
+| `test_copy_into_a_partition_fires_its_triggers` | premise: COPY FROM into a heap partition fires its own statement trigger and the row triggers it inherited, and not its parent's statement trigger |
+| `test_import_into_a_partition_fires_its_triggers[i]` | import_IMP into the partition pp1 fires the triggers COPY FROM into it fires |
+| `test_copy_honours_when` | premise: COPY FROM into a heap table fires a row trigger only for the rows its WHEN condition holds for |
+| `test_copy_skips_disabled_and_replica_triggers` | premise: COPY FROM into a heap table fires neither the disabled trigger nor the REPLICA one |
+| `test_copy_under_replica_fires_always_and_replica_triggers` | premise: COPY FROM into a heap table under session_replication_role replica fires the ALWAYS and REPLICA triggers only |
+| `test_copy_under_replica_skips_the_foreign_key` | premise: COPY FROM into a heap table under session_replication_role replica does not check the foreign key |
+| `test_import_honours_when[i]` | import_IMP into wt fires a row trigger only where its WHEN condition holds, as COPY FROM does |
+| `test_import_skips_disabled_and_replica_triggers[i]` | import_IMP into dt fires neither the disabled trigger nor the REPLICA one, as COPY FROM does |
+| `test_import_under_replica_fires_what_copy_fires[i]` | import_IMP into dt under session_replication_role replica fires the triggers COPY FROM fires |
+| `test_import_under_replica_skips_the_foreign_key[i]` | import_IMP into fk under session_replication_role replica does not check the foreign key, as COPY FROM does not |
+| `test_import_leaves_no_resource_unclosed[i]` | import_IMP into a table with an index and a row trigger raises no WARNING, to the client or in the server log |
