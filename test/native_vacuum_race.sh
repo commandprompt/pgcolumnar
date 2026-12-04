@@ -7,10 +7,13 @@
 # The fix takes a fresh snapshot after the lock.
 #
 # Here session A inserts 100 rows and holds its transaction open. Session B runs
-# one READ COMMITTED statement that counts the table and then calls the
-# maintenance op: the count runs at once, under the statement snapshot, and the op
-# waits for its AccessExclusiveLock until A commits. So the op starts under a
-# statement snapshot that does not hold A's rows, and all 150 must survive.
+# one READ COMMITTED statement that asks whether A's transaction is visible in its
+# statement snapshot and then calls the maintenance op, which waits for its
+# AccessExclusiveLock until A commits. So the op starts under a statement snapshot
+# that does not hold A's rows, and all 150 must survive. The premise reads the
+# snapshot, not the table: since #2319 the op refuses a table a scan of the same
+# statement holds open (55006), as core's TRUNCATE does, so B's statement must not
+# count the table first, as it did until then.
 #
 # This used to run B at REPEATABLE READ, with its snapshot pinned before A's
 # commit. That is #2167's case: the op then made A's rows visible to B's old
@@ -54,9 +57,15 @@ race() {  # maintenance_call  table
 		[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'nvr_a' AND wait_event_type = 'Lock'")" = 1 ] && break
 		sleep 0.1
 	done
-	# B: count, then the op, in one READ COMMITTED statement; the op waits for A.
+	# A's xid, widened to xid8 with the current epoch, read while A waits with it open
+	axid="$(q "SELECT ((pg_snapshot_xmax(pg_current_snapshot())::text::bigint >> 32) << 32)
+	                  + backend_xid::text::bigint
+	           FROM pg_stat_activity WHERE application_name = 'nvr_a' AND backend_xid IS NOT NULL")"
+	# B: is A's xid visible to its statement snapshot, then the op, in one READ
+	# COMMITTED statement; the op waits for A.
 	PGOPTIONS="$OPTS" raw -c "SET application_name = 'nvr_b'" \
-		-c "SELECT (SELECT count(*) FROM $tbl), $call" > "$PGC_WORKDIR/$tbl.b" 2>&1 &
+		-c "SELECT (NOT pg_visible_in_snapshot('${axid:-none}'::xid8, pg_current_snapshot()))::text, $call" \
+		> "$PGC_WORKDIR/$tbl.b" 2>&1 &
 	b=$!
 	for i in $(seq 1 300); do
 		[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'nvr_b' AND wait_event_type = 'Lock'")" = 1 ] && { waiting=yes; break; }
@@ -67,22 +76,23 @@ race() {  # maintenance_call  table
 	wait "$gate" 2>/dev/null; wait "$a"; wait "$b"
 	q "SELECT count(*) FROM $tbl"
 }
-# The precondition for the defect, checked rather than assumed (#1339): B's statement
-# counted 50, so its snapshot did not hold A's rows, and B was seen waiting for its
-# lock while A's transaction was open. A B that started after A's commit counts 150.
-in_snapshot() {  # table -> "<what B's statement counted>|<B was seen waiting>"
+# The precondition for the defect, checked rather than assumed (#1339): A's xid was
+# not visible to B's statement snapshot, so that snapshot did not hold A's rows, and
+# B was seen waiting for its lock while A's transaction was open. A B that started
+# after A's commit reads false; a missing xid fails the cast.
+in_snapshot() {  # table -> "<A's xid invisible to B's statement snapshot>|<B was seen waiting>"
 	echo "$(grep -v "^SET$" "$PGC_WORKDIR/$1.b" | cut -d'|' -f1 | head -1)|$(cat "$PGC_WORKDIR/$1.waiting")"
 }
 
 check "vacuum() keeps rows committed during its snapshot window (#295)" \
 	"$(race "pgcolumnar.vacuum('r_vac')" r_vac)" "150"
-check "premise: vacuum() -- A's rows are outside B's snapshot" "$(in_snapshot r_vac)" "50|yes"
+check "premise: vacuum() -- A's rows are outside B's snapshot" "$(in_snapshot r_vac)" "true|yes"
 check "vacuum_sorted() keeps rows committed during its snapshot window (#295)" \
 	"$(race "pgcolumnar.vacuum_sorted('r_vsort','id')" r_vsort)" "150"
-check "premise: vacuum_sorted() -- A's rows are outside B's snapshot" "$(in_snapshot r_vsort)" "50|yes"
+check "premise: vacuum_sorted() -- A's rows are outside B's snapshot" "$(in_snapshot r_vsort)" "true|yes"
 check "cluster() keeps rows committed during its snapshot window (#295)" \
 	"$(race "pgcolumnar.cluster('r_clu','id')" r_clu)" "150"
-check "premise: cluster() -- A's rows are outside B's snapshot" "$(in_snapshot r_clu)" "50|yes"
+check "premise: cluster() -- A's rows are outside B's snapshot" "$(in_snapshot r_clu)" "true|yes"
 
 # And the data is actually correct, not just the count: exactly the 150 distinct
 # ids 1..150 are present (no loss, no duplication). For each call, not only

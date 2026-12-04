@@ -1148,7 +1148,11 @@ as the `lz4` and `zstd` table codecs do. A build without one refuses a file
 compressed with that codec with `0A000`, and the message names the codec. A
 buffer is refused with `XX001` when it claims an uncompressed length below `-1`
 or above 1 GB. It is refused too when its compressed bytes cannot produce the
-length it claims, or do not decompress to exactly that length.
+length it claims, or do not decompress to exactly that length. A claim is also
+refused when it is longer than what its column can read for the batch's rows.
+The limit is rounded up to a multiple of 64 bytes. This check runs before anything is
+decompressed, so a small file cannot make the server allocate gigabytes for a
+few rows. A buffer that no column reads is not decompressed.
 
 A dictionary-encoded column is decoded to its values, for any value type the
 target column accepts. The index can be an `int8`, `int16`, `int32` or
