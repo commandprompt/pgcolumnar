@@ -1018,9 +1018,14 @@ fit `max_worker_processes`. See
 [the SQL reference](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-compression-text-default-snappy-compression_level-integer-default-null-dictionary-boolean-default-true-returns-bigint)
 for how many fit.
 
+To read the partition columns of a Hive layout without naming them, set
+`hive_partitioning 'true'` and leave out `partition_columns`. Or call
+`read_parquet(path, hive_partitioning => true)`. Each declared column whose name
+is a `key=value` directory below the path reads its value from there (#2107).
+
 **Tuning.** Project only the columns you need, because the reader reads only those
-columns. A predicate on a `partition_columns` column removes whole files before
-they open. `EXPLAIN (ANALYZE)` reports `Files Pruned` and the row groups read and
+columns. A predicate on a partition column, declared or inferred with
+`hive_partitioning`, removes whole files before they open. `EXPLAIN (ANALYZE)` reports `Files Pruned` and the row groups read and
 skipped.
 
 **Permissions.** Reading needs the `pg_read_server_files` role, and

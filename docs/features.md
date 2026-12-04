@@ -338,8 +338,10 @@ and writes continue.
   Skipping applies to `column op constant` clauses over integer and
   floating-point columns; see [limitations.md](limitations.md) for the exact
   conditions.
-- Hive-style partitioning. A foreign table that declares `partition_columns`
-  reads a `col=value` directory name as a column. A predicate on such a column
+- Hive-style partitioning. A foreign table that declares `partition_columns`,
+  or sets `hive_partitioning 'true'` to infer them, reads a `col=value`
+  directory name as a column, and so does `read_parquet(path,
+  hive_partitioning => true)` (#2107). A predicate on such a column
   removes complete files before the reader opens them. A file that pruning
   removes therefore costs no I/O.
   `EXPLAIN ANALYZE` reports `Files Pruned`.

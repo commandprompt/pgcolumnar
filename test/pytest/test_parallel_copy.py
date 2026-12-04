@@ -2459,12 +2459,17 @@ def pcopy(pgc_cluster, server_dir):
             f"SELECT pgcolumnar.parallel_copy('t_uk'::regclass, '{d / 'nope.txt'}', 2)", timeout="10s")
         r["unique missing 1"] = db.remote_refusal(
             f"SELECT pgcolumnar.parallel_copy('t_uk'::regclass, '{d / 'nope.txt'}', 1)", timeout="10s")
-        # An invalid unique index counts too. CREATE UNIQUE INDEX CONCURRENTLY
-        # fails on a columnar table and leaves the index invalid but ready, and a
-        # ready unique index still checks every insert. The keys are distinct, so
-        # a load that is not refused would succeed.
+        # An invalid unique index counts too. A CREATE UNIQUE INDEX CONCURRENTLY
+        # that fails after its index became ready leaves it invalid but ready,
+        # and a ready unique index still checks every insert. The build is
+        # cancelled by statement_timeout while pgcolumnar.validate_hold_ms holds
+        # its validate pass, which runs once the index is ready (before #2099
+        # every CONCURRENTLY build on a columnar table failed there on its own).
+        # The table is empty and the file's keys are distinct, so a load that is
+        # not refused would succeed.
         db.run("CREATE TABLE t_uv (id int, txt text) USING pgcolumnar")
-        db.run("CREATE UNIQUE INDEX CONCURRENTLY t_uv_id ON t_uv (id)")
+        db.remote_refusal("CREATE UNIQUE INDEX CONCURRENTLY t_uv_id ON t_uv (id)", timeout="1s",
+                          options="-c pgcolumnar.validate_hold_ms=10000")
         r["invalid premise"] = db.value(
             "SELECT concat_ws('|', indisunique, indisvalid, indisready) FROM pg_index "
             "WHERE indrelid = 't_uv'::regclass")

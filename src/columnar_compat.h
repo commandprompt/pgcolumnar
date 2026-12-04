@@ -217,6 +217,28 @@ PgColumnarOpInterpStrategy(const OpBtreeInterpretation *o)
 #define COLUMNAR_INDEX_FETCH_BEGIN_ARGS Relation rel
 #endif
 
+/*
+ * The same flags on the caller's side: table_index_fetch_begin() takes them from
+ * PG19. The concurrent index validate scan (#2099) opens a plain fetch.
+ */
+#if PG_VERSION_NUM >= 190000
+#define COLUMNAR_TABLE_INDEX_FETCH_BEGIN(rel) table_index_fetch_begin((rel), 0)
+#else
+#define COLUMNAR_TABLE_INDEX_FETCH_BEGIN(rel) table_index_fetch_begin(rel)
+#endif
+
+/*
+ * tuplesort_getdatum() gained a "copy" argument in PG16. The validate scan reads
+ * int8 TIDs, which are passed by value, so no copy is needed under either.
+ */
+#if PG_VERSION_NUM >= 160000
+#define COLUMNAR_TUPLESORT_GETDATUM(state, val, isnull) \
+	tuplesort_getdatum((state), true, false, (val), (isnull), NULL)
+#else
+#define COLUMNAR_TUPLESORT_GETDATUM(state, val, isnull) \
+	tuplesort_getdatum((state), true, (val), (isnull), NULL)
+#endif
+
 /* -------------------------------------------------------------------------
  * relation_copy_for_cluster() gained a Snapshot argument in PG19, which is set
  * only for REPACK (CONCURRENTLY). Core refuses that form for any access method

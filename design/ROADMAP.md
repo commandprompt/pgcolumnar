@@ -39,6 +39,7 @@ matrix. Gap specifications are in [gaps/](gaps/).
 | DECIMAL read from INT32/INT64 as well as fixed and variable byte arrays | Phase G |
 | Recursive directory walk, depth-bounded, not following directory symlinks | Phase G |
 | Hive-style partition pruning on the FDW: declared partition_columns, whole-file pruning | Phase G |
+| Hive partition inference: `hive_partitioning` on read_parquet and the FDW, opt-in, pruning on inferred columns | #2107 |
 | **Phase G read surface complete** — external Parquet read, pushdown, multi-file, streaming, all matrix-gated | Phase G |
 
 ## Remaining
@@ -296,10 +297,11 @@ are directions to investigate and spec, not validated recommendations:
 
 - External Parquet read with predicate and projection pushdown is done (Phase G,
   see above). What remains here: ORC, open table formats (Apache Iceberg, Delta
-  Lake, Hudi). Within Parquet the remaining item is partition inference; streaming
+  Lake, Hudi). Within Parquet, partition inference is done (#2107:
+  `hive_partitioning` on read_parquet and the foreign table, opt-in), as are streaming
   reads, INT32/INT64-backed
-  DECIMAL reads, recursive directory walks, and Hive-style partition pruning are
-  done (see Done above).
+  DECIMAL reads, recursive directory walks, and Hive-style partition pruning
+  (see Done above).
 - Arrow C Data Interface zero-copy export, and Arrow Flight SQL or ADBC access.
 - New PostgreSQL 17-19 integration points: read stream and asynchronous IO (partly
   used), `MERGE`, incremental materialized views (pg_ivm), logical decoding of

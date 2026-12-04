@@ -271,7 +271,10 @@ No date moves. alpha6 keeps Parquet partition inference and stays the last alpha
 
 ### 1.0-alpha6, target 2026-10-13. Theme: Parquet partition inference
 
-- **Parquet partition inference**, the one remaining item inside Parquet.
+- **Parquet partition inference**, the one remaining item inside Parquet. Done
+  late, on 2026-12-02, by #2107: `hive_partitioning`, opt-in, on read_parquet and
+  the foreign table. `VERSION` was still `1.0-alpha5` then, so it ships with the
+  next tag rather than being deferred to 2.0.
 
 One item. The Arrow C Data Interface export was cut from this alpha on 2026-08-29,
 and adaptive cascade encoding selection moved up to alpha5 on 2026-09-17 when
