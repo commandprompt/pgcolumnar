@@ -459,6 +459,7 @@ behaviour, the source of that number is named.
 - [411. test_import_triggers.py: import_arrow and import_parquet fire the triggers and check the foreign keys COPY FROM does](#411-test_import_triggerspy-import_arrow-and-import_parquet-fire-the-triggers-and-check-the-foreign-keys-copy-from-does)
 - [412. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar](#412-test_rollup_partitionedpy-rollups-over-a-partitioned-table-whose-partitions-are-columnar)
 - [413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned](#413-test_current_ofpy-update-and-delete--where-current-of-change-exactly-the-row-a-columnar-cursor-returned)
+- [414. test_update_group_scaling.py: an UPDATE re-fetches each old row without reading the whole row-group list](#414-test_update_group_scalingpy-an-update-re-fetches-each-old-row-without-reading-the-whole-row-group-list)
 
 ## 1. How to read a test in here
 
@@ -18192,3 +18193,26 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 | `test_currtid2_heap_after_update` | premise: on heap, currtid2 of an updated row's old ctid returns its new ctid |
 | `test_currtid2_columnar_after_update` | on columnar, currtid2 of an updated row's old ctid returns that old ctid |
 | `test_no_backend_crashed_during_the_cursors` | no backend was terminated by a signal during the cursors |
+
+## 414. test_update_group_scaling.py: an UPDATE re-fetches each old row without reading the whole row-group list
+
+The twin of `test/update_group_scaling.sh`, with the same 12 check names (#2374). Core re-fetches the old version of every row an `UPDATE` changes by its item pointer under SnapshotAny (`ExecModifyTable`), and so do `DELETE ... RETURNING` and an `AFTER ROW` trigger for OLD and NEW. The row-group lookup behind that fetch memoized only MVCC snapshots, so each SnapshotAny fetch read the storage's whole `row_group` list from the catalog, and an `UPDATE` cost O(rows x row groups) while a `DELETE` stayed linear. SnapshotAny now has a slot in the same memo. The work is counted, not timed: the `row_group` catalog tuples, heap and index, that the statement read in its own transaction (`pg_stat_get_xact_tuples_returned`), at 4,000 rows in 4 groups and 16,000 rows in 16, against a bound of 6 on their ratio (linear reads about 4x, rows x groups about 16x). Each arm builds a fresh pair of tables. Last, an `UPDATE` through a partitioned table whose two columnar partitions both number their rows from 1, in groups of different sizes, must keep every row's id, tag and partition.
+
+Removal proof, in both harnesses on PG 18, with the same names red in each: main's source reddens the three re-fetch arms (UPDATE 17.08x, 376,096 against 22,024 tuples; DELETE ... RETURNING 15.99x; UPDATE under the trigger 16.44x), and the DELETE control stays green at 4.00x. The fixed source reads 112 against 28. A SnapshotAny slot that does not refresh on a miss reddens the trigger arm and its answer check (the AFTER trigger's fetch of NEW finds no group, XX000). A SnapshotAny slot that answers for any storage reddens the partition arm: the rows of the second partition come back with the first one's values.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_fixture_has_the_intended_row_groups` | premise: the small table has 4 row groups and the large one 16 |
+| `test_update_reads_the_row_group_catalog_linearly` | UPDATE reads the row-group catalog in proportion to its rows, not rows times groups |
+| `test_delete_returning_reads_the_row_group_catalog_linearly` | DELETE ... RETURNING reads the row-group catalog in proportion to its rows |
+| `test_update_under_a_row_trigger_reads_the_row_group_catalog_linearly` | UPDATE under an AFTER ROW trigger reads the row-group catalog in proportion to its rows |
+| `test_delete_control_reads_the_row_group_catalog_linearly` | control: DELETE reads the row-group catalog in proportion to its rows |
+| `test_update_changed_every_row` | UPDATE changed every row and kept the row count |
+| `test_update_under_the_trigger_changed_every_row` | UPDATE under the trigger changed every row and kept the row count |
+| `test_the_deletes_left_no_row` | DELETE ... RETURNING and DELETE left no row |
+| `test_update_kept_the_original_ids` | after UPDATE, the ids are the original ones |
+| `test_the_partitions_number_their_rows_alike` | premise: the two partitions number their rows alike, in 3 and 2 groups |
+| `test_update_across_two_partitions_keeps_each_rows_values` | UPDATE across two columnar partitions keeps every row's id, tag and partition |
+| `test_no_backend_crashed_in_the_scaling_scenarios` | no backend terminated by signal during the scenarios |

@@ -3195,4 +3195,8 @@ guard_tests 936
 # restated by jdatcmd onto 70dde6c3: 8934 + 54 (this branch's tests) = 8988.
 # restated by jdatcmd onto ea043cf5: 8988 + 87 (this branch's tests) = 9075.
 # restated by jdatcmd onto 671450e0: 9075 + 105 (this branch's tests) = 9180.
-cluster_tests 9180
+# cluster_tests 9180 -> 9192 for #2374's 12 tests in the new test_update_group_scaling.py: four re-fetch work
+# ratios (UPDATE, DELETE ... RETURNING, UPDATE under a row trigger, the DELETE control), four answer checks, the
+# partitioned UPDATE and its premise, the group-count premise and the crash count, by collection over the cluster
+# files (the complement of NO_CLUSTER).
+cluster_tests 9192
