@@ -3138,4 +3138,5 @@ guard_tests 931
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
 # cluster_tests 8358 -> 8377 for review round 1 on #2349: test_current_of.py collects 103 (was 84), the projection
 # scan, TABLESAMPLE, a TID range, a positioned DELETE after a positioned UPDATE, and another session's online rewrite.
-cluster_tests 8377
+# cluster_tests 8377 -> 8379: test_current_of.py's REPEATABLE READ rewrite arm and its premise now run for recluster too (105).
+cluster_tests 8379

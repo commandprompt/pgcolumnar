@@ -374,11 +374,13 @@ for verb in "compact_rewrite('cr', 0.0)" "recluster('cr', 'id')"; do
 	check "on columnar, at READ COMMITTED, after another session's pgcolumnar.${verb%%(*} commits, UPDATE ... WHERE CURRENT OF changes nothing, without an error, and the row keeps its value" \
 		"${rb#*|}" "changed:|row7:7"
 done
-rb="$(rewrite_beside cr pgcolumnar 'REPEATABLE READ' "SELECT pgcolumnar.compact_rewrite('cr', 0.0)")"
-check "premise: at REPEATABLE READ too, another session's pgcolumnar.compact_rewrite runs beside the open cursor and rewrites" \
-	"${rb%%|*}" "other:rewrote"
-check "on columnar, at REPEATABLE READ, after another session's pgcolumnar.compact_rewrite commits, UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the row keeps its value" \
-	"${rb#*|}" "error:40001|row7:7"
+for verb in "compact_rewrite('cr', 0.0)" "recluster('cr', 'id')"; do
+	rb="$(rewrite_beside cr pgcolumnar 'REPEATABLE READ' "SELECT pgcolumnar.$verb")"
+	check "premise: at REPEATABLE READ too, another session's pgcolumnar.${verb%%(*} runs beside the open cursor and rewrites" \
+		"${rb%%|*}" "other:rewrote"
+	check "on columnar, at REPEATABLE READ, after another session's pgcolumnar.${verb%%(*} commits, UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the row keeps its value" \
+		"${rb#*|}" "error:40001|row7:7"
+done
 
 # --- currtid2(), which the ODBC driver uses --------------------------------------------
 sqlstate() {	# sqlstate ROLE SQL -> the SQLSTATE of the first error, or "ok"

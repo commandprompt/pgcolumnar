@@ -544,16 +544,18 @@ def test_rewrite_beside_columnar(co, expect, verb):
                 "UPDATE ... WHERE CURRENT OF changes nothing, without an error, and the row keeps its value")
 
 
-def test_rewrite_beside_repeatable_read_ran(co, expect):
-    other, _ = _rw(co["dsn"], "cr", "pgcolumnar", "REPEATABLE READ", "SELECT pgcolumnar.compact_rewrite('cr', 0.0)")
+@pytest.mark.parametrize("verb", VERBS)
+def test_rewrite_beside_repeatable_read_ran(co, expect, verb):
+    other, _ = _rw(co["dsn"], "cr", "pgcolumnar", "REPEATABLE READ", f"SELECT pgcolumnar.{verb}")
     expect.text(other, "other:rewrote",
-                "premise: at REPEATABLE READ too, another session's pgcolumnar.compact_rewrite runs beside the open cursor and rewrites")
+                f"premise: at REPEATABLE READ too, another session's pgcolumnar.{verb.split('(')[0]} runs beside the open cursor and rewrites")
 
 
-def test_rewrite_beside_repeatable_read(co, expect):
-    _, rest = _rw(co["dsn"], "cr", "pgcolumnar", "REPEATABLE READ", "SELECT pgcolumnar.compact_rewrite('cr', 0.0)")
+@pytest.mark.parametrize("verb", VERBS)
+def test_rewrite_beside_repeatable_read(co, expect, verb):
+    _, rest = _rw(co["dsn"], "cr", "pgcolumnar", "REPEATABLE READ", f"SELECT pgcolumnar.{verb}")
     expect.text(rest, "error:40001|row7:7",
-                "on columnar, at REPEATABLE READ, after another session's pgcolumnar.compact_rewrite commits, "
+                f"on columnar, at REPEATABLE READ, after another session's pgcolumnar.{verb.split('(')[0]} commits, "
                 "UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the row keeps its value")
 
 
