@@ -340,6 +340,10 @@ _MX_KEPT = {
     ("mx_utf8", "varchar"), ("mx_utf8", "json"), ("mx_utf8", "jsonb"),
     ("mx_bin", "text"), ("mx_bin", "bytea"), ("mx_bin", "numeric"), ("mx_bin", "numeric(50,2)"),
     ("mx_bin", "varchar"), ("mx_bin", "json"), ("mx_bin", "jsonb"),
+    ("mx_lutf8", "text"), ("mx_lutf8", "bytea"), ("mx_lutf8", "numeric"), ("mx_lutf8", "numeric(50,2)"),
+    ("mx_lutf8", "varchar"), ("mx_lutf8", "json"), ("mx_lutf8", "jsonb"),
+    ("mx_lbin", "text"), ("mx_lbin", "bytea"), ("mx_lbin", "numeric"), ("mx_lbin", "numeric(50,2)"),
+    ("mx_lbin", "varchar"), ("mx_lbin", "json"), ("mx_lbin", "jsonb"),
     ("mx_d32", "date"), ("mx_t64", "time"), ("mx_ts", "timestamp"), ("mx_ts", "timestamptz"),
     ("mx_dur", "bigint"), ("mx_dec", "numeric(10,0)"), ("mx_fsb16", "uuid"),
 }
@@ -586,13 +590,12 @@ def test_a_file_of_another_type_family_is_refused_by_type(pgc_conn, server_dir, 
                 "control: a string file still imports into bytea (#2082)")
     expect.text(value("tu_bin", "text"), "ab", "control: a binary file still imports into text (#2082)")
 
-    # Tags outside those families: on main a large string ['a','b'] into text
-    # stored '' and 'a', a duration into int stored 5 and 0, and a null-type
-    # column and a binary into numeric(5,2) failed with XX001.
-    expect.text(state("tu_lstr", "text"), "42804",
-                "a large string file is refused for text, not read with short offsets (#2082)")
-    expect.text(state("tu_lbin", "bytea"), "42804",
-                "a large binary file is refused for bytea, not read with short offsets (#2082)")
+    def values(fixture, pgtype):
+        st = state(fixture, pgtype)
+        return _one(conn, "SELECT string_agg(v::text, ',' ORDER BY v) FROM cf_t") if st == "00000" else st
+
+    # Tags outside those families: on main a duration into int stored 5 and 0,
+    # and a null-type column and a binary into numeric(5,2) failed with XX001.
     expect.text(state("tu_dur", "int"), "42804",
                 "a duration file is refused for a 4-byte int, not read at half width (#2082)")
     expect.text(state("tu_null", "text"), "42804",
@@ -605,12 +608,40 @@ def test_a_file_of_another_type_family_is_refused_by_type(pgc_conn, server_dir, 
                 '42804 Arrow column "v" holds a binary, which pgcolumnar.import_arrow cannot read into type '
                 'numeric(5,2)',
                 "the refusal names the target as numeric(5,2), with its typmod (#2082)")
-    def values(fixture, pgtype):
-        st = state(fixture, pgtype)
-        return _one(conn, "SELECT string_agg(v::text, ',' ORDER BY v) FROM cf_t") if st == "00000" else st
-
     expect.text(values("tu_dur", "bigint"), "5,6",
                 "control: a duration file still imports into bigint as its count (#2082)")
+
+
+def _large_values(pgc_conn, server_dir, expect, name, fixture, pgtype):
+    """-> every value `fixture` stores in a `pgtype` column, sorted, comma-joined, or
+    the import's SQLSTATE; None after declining by `name` without pyarrow."""
+    pa = expect.require_module("pyarrow", name=name)
+    if pa is None:
+        return None
+    _temporal_fixtures(pa, server_dir)
+    _run(pgc_conn, "DROP TABLE IF EXISTS lg_t", f"CREATE TABLE lg_t (v {pgtype}) USING pgcolumnar")
+    st = _state(pgc_conn, f"SELECT pgcolumnar.import_arrow('lg_t', '{server_dir / (fixture + '.arrows')}')")
+    return _one(pgc_conn, "SELECT string_agg(v::text, ',' ORDER BY v) FROM lg_t") if st == "00000" else st
+
+
+# On main a large string ['a','b'] into text stored '' and 'a', and a large binary
+# into bytea '\x' and '\x61': the 64-bit offsets were read as 32-bit ones. #2082
+# refused both, and #2119 reads their offsets. One test each, so one red cannot hide
+# the other.
+def test_a_large_string_file_imports_into_text(pgc_conn, server_dir, expect):
+    name = "a large string file imports into text with its values, not read with short offsets (#2119)"
+    got = _large_values(pgc_conn, server_dir, expect, name, "tu_lstr", "text")
+    if got is not None:
+        expect.text(got, "a,b",
+                    "a large string file imports into text with its values, not read with short offsets (#2119)")
+
+
+def test_a_large_binary_file_imports_into_bytea(pgc_conn, server_dir, expect):
+    name = "a large binary file imports into bytea with its values, not read with short offsets (#2119)"
+    got = _large_values(pgc_conn, server_dir, expect, name, "tu_lbin", "bytea")
+    if got is not None:
+        expect.text(got, "\\x61,\\x62",
+                    "a large binary file imports into bytea with its values, not read with short offsets (#2119)")
 
 
 def test_a_struct_field_of_another_type_family_is_refused_by_type(pgc_conn, server_dir, expect):
@@ -911,9 +942,10 @@ def _nested_pa(expect, name, out):
 # small for the row count"), as though the file were damaged. The schema walk never
 # compared a List or Struct tag with the node the target gave it, so the batch was
 # read with the wrong buffer layout. A large list was worse: it imported, as {} and
-# {1,2} for [[1,2],[3]]. Each is now refused with 42804, naming the column, as
-# import_parquet refuses a list of lists (#1917). One test per check, so each one's
-# red shows on its own.
+# {1,2} for [[1,2],[3]]; #1932 refused it, and #2119 reads it with its own offsets.
+# Each wrong shape is refused with 42804, naming the column, as import_parquet
+# refuses a list of lists (#1917). One test per check, so each one's red shows on
+# its own.
 
 def test_a_list_of_lists_is_refused_by_type_naming_the_column(pgc_conn, server_dir, expect):
     name = "import_arrow refuses a list of lists for a bigint[] column with 42804, naming the column (#1932)"
@@ -936,18 +968,19 @@ def test_a_list_of_structs_or_of_maps_is_refused_by_type(pgc_conn, server_dir, e
                 "import_arrow refuses a list of structs and a list of maps for a bigint[] column with 42804 (#1932)")
 
 
-def test_a_large_list_is_refused_by_type(pgc_conn, server_dir, expect):
-    name = ("import_arrow refuses a large list for a bigint[] or a bigint column with 42804, not read as wrong"
-            " arrays (#1932)")
+def test_a_large_list_is_read_with_its_values(pgc_conn, server_dir, expect):
+    name = ("import_arrow reads a large list into a bigint[] column with its values, and refuses it for a bigint"
+            " column with 42804 (#2119)")
     if _nested_pa(expect, name, server_dir) is None:
         return
-    expect.text(_nl_import(pgc_conn, server_dir, "nl_large", "bigint[]") + " / "
+    got = _nl_import(pgc_conn, server_dir, "nl_large", "bigint[]")
+    vals = _one(pgc_conn, "SELECT string_agg(l::text, ';' ORDER BY n) FROM nl_t_nl_large")
+    expect.text(f"{got}|{vals} / "
                 + _nl_import(pgc_conn, server_dir, "nl_large", "bigint", "nl_t_nl_large_scalar"),
-                '42804 Arrow column "l" holds a large list, which pgcolumnar.import_arrow cannot read into type'
-                ' bigint[]|0 / 42804 Arrow column "l" holds a large list, which pgcolumnar.import_arrow cannot read'
-                " into type bigint|0",
-                "import_arrow refuses a large list for a bigint[] or a bigint column with 42804, not read as wrong"
-                " arrays (#1932)")
+                '2|2|{1,2};{3} / 42804 Arrow column "l" holds a large list, which pgcolumnar.import_arrow cannot'
+                " read into type bigint|0",
+                "import_arrow reads a large list into a bigint[] column with its values, and refuses it for a bigint"
+                " column with 42804 (#2119)")
 
 
 def test_a_plain_int64_is_refused_by_type_for_an_array_column(pgc_conn, server_dir, expect):
@@ -1120,50 +1153,51 @@ def _layout_pa(expect, name, out):
     return pa
 
 
-def _refused(column, arrow_desc, pgtype):
-    return (f'42804 Arrow column "{column}" holds {arrow_desc}, which pgcolumnar.import_arrow cannot'
-            f" read into type {pgtype}|0")
-
-
 # #2097: a large_binary column holding b'x' imported into bytea as an empty value,
 # with no error, and a three-row one failed as malformed. A large_string file
 # ['hi','there'] imported into text as '' and 'hi'. The reader takes every Binary
 # and Utf8 offset buffer as 32-bit, so the 64-bit offsets [0, 1] read as 0 and 0.
-# The views have no offset buffer and were called malformed (XX001). Each is now
-# refused with 42804, naming the column and the Arrow type. One test per check.
+# The views have no offset buffer and were called malformed (XX001). #2097 refused
+# each with 42804, and #2119 reads each in its own layout. One test per check.
 
-def test_a_large_binary_is_refused_by_type(pgc_conn, server_dir, expect):
-    name = "import_arrow refuses a large binary for a bytea column with 42804, not stored as an empty bytea (#2097)"
+def _lv_read(conn, out, fixture, pgtype):
+    """-> _lv_import's "<result>|<rows stored>", then "|" and the stored values in n
+    order, NULL as NULL, comma-joined, as the shell's lv_import and lv_values."""
+    got = _lv_import(conn, out, fixture, pgtype)
+    vals = _one(conn, f"SELECT string_agg(coalesce(v::text, 'NULL'), ',' ORDER BY n) FROM lv_t_{fixture}")
+    return f"{got}|{vals}"
+
+
+def test_a_large_binary_is_read_with_its_values(pgc_conn, server_dir, expect):
+    name = "import_arrow reads a large binary into a bytea column with its values, not an empty bytea (#2119)"
     if _layout_pa(expect, name, server_dir) is None:
         return
-    expect.text(_lv_import(pgc_conn, server_dir, "lv_lb1", "bytea") + " / "
-                + _lv_import(pgc_conn, server_dir, "lv_lb3", "bytea"),
-                _refused("v", "a large binary", "bytea") + " / " + _refused("v", "a large binary", "bytea"),
-                "import_arrow refuses a large binary for a bytea column with 42804, not stored as an empty"
-                " bytea (#2097)")
+    expect.text(_lv_read(pgc_conn, server_dir, "lv_lb1", "bytea") + " / "
+                + _lv_read(pgc_conn, server_dir, "lv_lb3", "bytea"),
+                "1|1|\\x78 / 3|3|\\x68656c6c6f,\\x776f726c6421,NULL",
+                "import_arrow reads a large binary into a bytea column with its values, not an empty bytea (#2119)")
 
 
-def test_a_large_string_is_refused_by_type_at_any_depth(pgc_conn, server_dir, expect):
-    name = ("import_arrow refuses a large string for a text or a text[] column with 42804, not stored as wrong"
-            " strings (#2097)")
+def test_a_large_string_is_read_at_any_depth(pgc_conn, server_dir, expect):
+    name = "import_arrow reads a large string into a text or a text[] column with its values (#2119)"
     if _layout_pa(expect, name, server_dir) is None:
         return
-    expect.text(_lv_import(pgc_conn, server_dir, "lv_ls", "text") + " / "
-                + _lv_import(pgc_conn, server_dir, "lv_lls", "text[]"),
-                _refused("v", "a large string", "text") + " / " + _refused("v", "a large string", "text"),
-                "import_arrow refuses a large string for a text or a text[] column with 42804, not stored as"
-                " wrong strings (#2097)")
+    expect.text(_lv_read(pgc_conn, server_dir, "lv_ls", "text") + " / "
+                + _lv_read(pgc_conn, server_dir, "lv_lls", "text[]"),
+                "2|2|hi,there / 2|2|{hi},{there}",
+                "import_arrow reads a large string into a text or a text[] column with its values (#2119)")
 
 
-def test_a_string_or_binary_view_is_refused_by_type_not_as_malformed(pgc_conn, server_dir, expect):
-    name = "import_arrow refuses a string view and a binary view with 42804, not as a malformed file (#2097)"
+def test_a_string_or_binary_view_is_read_not_called_malformed(pgc_conn, server_dir, expect):
+    name = ("import_arrow reads a string view and a binary view into text and bytea with their values, not as a"
+            " malformed file (#2119)")
     if _layout_pa(expect, name, server_dir) is None:
         return
-    expect.text(_lv_import(pgc_conn, server_dir, "lv_sv", "text") + " / "
-                + _lv_import(pgc_conn, server_dir, "lv_bv", "bytea"),
-                _refused("v", "a string view", "text") + " / " + _refused("v", "a binary view", "bytea"),
-                "import_arrow refuses a string view and a binary view with 42804, not as a malformed file"
-                " (#2097)")
+    expect.text(_lv_read(pgc_conn, server_dir, "lv_sv", "text") + " / "
+                + _lv_read(pgc_conn, server_dir, "lv_bv", "bytea"),
+                "2|2|hi,there / 1|1|\\x6869",
+                "import_arrow reads a string view and a binary view into text and bytea with their values, not as a"
+                " malformed file (#2119)")
 
 
 def test_a_binary_or_string_file_still_imports_with_its_values(pgc_conn, server_dir, expect):
