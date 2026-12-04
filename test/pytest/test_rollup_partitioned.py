@@ -226,24 +226,26 @@ def _vacuum_beside_paused(dsn):
     return held, vac, out.get("refresh", "still running after 120 s")
 
 
-def _tree_order(dsn):
-    """-> session:<granted|SQLSTATE>|refresh:<ok|SQLSTATE>. The shell's tree_order.
+def _tree_order(dsn, root, sub, rollup):
+    """-> (seen:<yes|no>, session:<granted|SQLSTATE>|refresh:<ok|SQLSTATE>). The shell's tree_order.
 
-    A session holds m; a refresh starts and waits for m; once the session sees it
-    waiting, it asks for m_d5. deadlock_timeout is 200 ms on both sides.
+    A session holds root; a refresh of rollup starts and waits for root; once the
+    session sees it waiting (seen), it asks for sub. deadlock_timeout is 200 ms on
+    both sides.
     """
-    out = {}
+    out = {"seen": "no"}
 
     def session():
         try:
             with psycopg.connect(dsn, options="-c deadlock_timeout=200ms") as conn:	# one transaction
-                conn.execute("LOCK TABLE ONLY m IN SHARE UPDATE EXCLUSIVE MODE")
+                conn.execute(f"LOCK TABLE ONLY {root} IN SHARE UPDATE EXCLUSIVE MODE")
                 for _ in range(200):
-                    if conn.execute("SELECT 1 FROM pg_locks WHERE locktype = 'relation' AND relation = 'm'::regclass"
+                    if conn.execute(f"SELECT 1 FROM pg_locks WHERE locktype = 'relation' AND relation = '{root}'::regclass"
                                     " AND NOT granted AND pid <> pg_backend_pid()").fetchone():
+                        out["seen"] = "yes"
                         break
                     time.sleep(0.05)
-                conn.execute("LOCK TABLE ONLY m_d5 IN SHARE UPDATE EXCLUSIVE MODE")
+                conn.execute(f"LOCK TABLE ONLY {sub} IN SHARE UPDATE EXCLUSIVE MODE")
                 out["session"] = "granted"
                 time.sleep(0.5)
                 conn.commit()
@@ -255,12 +257,12 @@ def _tree_order(dsn):
     time.sleep(0.3)
     try:
         with psycopg.connect(dsn, autocommit=True, options="-c deadlock_timeout=200ms") as conn:
-            conn.execute("SELECT pgcolumnar.refresh_rollup('m_hourly')")
+            conn.execute(f"SELECT pgcolumnar.refresh_rollup('{rollup}')")
         ref = "ok"
     except psycopg.Error as exc:
         ref = exc.sqlstate or "?"
     th.join(120)
-    return f"session:{out.get('session', 'still running after 120 s')}|refresh:{ref}"
+    return f"seen:{out['seen']}", f"session:{out.get('session', 'still running after 120 s')}|refresh:{ref}"
 
 
 def _crashes(cluster):
@@ -527,7 +529,23 @@ def rp(pgc_cluster, server_dir):
         r["paused holds"] = (held, "m,m_d5")
         r["leaf vacuum"] = (vac, "ok")
         r["paused beside vacuum"] = (ref, "0")
-        r["tree order"] = (_tree_order(dsn), "session:granted|refresh:ok")
+        seen, order = _tree_order(dsn, "m", "m_d5", "m_hourly")
+        r["tree order seen"] = (seen, "seen:yes")
+        r["tree order"] = (order, "session:granted|refresh:ok")
+        # B5: a partitioned member older than its parent, as staging then ATTACH makes it
+        _run(dsn, "CREATE TABLE o_sub (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);"
+                  " CREATE TABLE o_sub1 PARTITION OF o_sub FOR VALUES FROM ('2026-02-01') TO ('2026-02-03') USING pgcolumnar;"
+                  " CREATE TABLE o (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);"
+                  " ALTER TABLE o ATTACH PARTITION o_sub FOR VALUES FROM ('2026-02-01') TO ('2026-02-03');"
+                  f" INSERT INTO o SELECT '{PORIGIN}'::timestamptz + g * interval '20 s', g % 5, g FROM generate_series(0, 999) g;")
+        _run(dsn, f"SELECT pgcolumnar.create_rollup('o_hourly', 'o', 'ts', '1 hour', '{PORIGIN}', '{{dev}}', '{{count}}', '{{*}}');")
+        _run(dsn, f"INSERT INTO o SELECT '{PORIGIN}'::timestamptz + g * interval '20 s', g % 5, g FROM generate_series(1000, 1099) g;")
+        r["old member"] = (_text(dsn, "SELECT CASE WHEN 'o_sub'::regclass::oid < 'o'::regclass::oid AND (SELECT parentrelid"
+                                      " FROM pg_partition_tree('o') WHERE relid = 'o_sub'::regclass) = 'o'::regclass"
+                                      " THEN 't' ELSE 'f' END"), "t")
+        seen, order = _tree_order(dsn, "o", "o_sub", "o_hourly")
+        r["old tree order seen"] = (seen, "seen:yes")
+        r["old tree order"] = (order, "session:granted|refresh:ok")
 
         # ---- a source of 500 partitions (#2112 point 2) ----------------------
         _run(dsn, "CREATE TABLE big (ts timestamptz NOT NULL, v bigint) PARTITION BY RANGE (ts);"
@@ -871,6 +889,27 @@ def test_the_paused_refresh_beside_the_vacuum_succeeds(rp, expect):
 def test_root_first_order_does_not_deadlock(rp, expect):
     expect.text(*rp["tree order"],
                 "a session holding m, then asking for m_d5 while a refresh waits for m, gets it, "
+                "and neither deadlocks (40P01)")
+
+
+def test_the_session_saw_the_refresh_waiting_for_m(rp, expect):
+    expect.text(*rp["tree order seen"],
+                "premise: the session holding m saw the refresh waiting for m before it asked for m_d5")
+
+
+def test_o_sub_is_older_than_its_parent(rp, expect):
+    expect.text(*rp["old member"],
+                "premise: o_sub, a partitioned member of o, is older than o (a lower OID), as a table staged and then attached is")
+
+
+def test_the_session_saw_the_refresh_waiting_for_o(rp, expect):
+    expect.text(*rp["old tree order seen"],
+                "premise: the session holding o saw the refresh waiting for o before it asked for o_sub")
+
+
+def test_root_first_order_holds_for_a_member_older_than_its_parent(rp, expect):
+    expect.text(*rp["old tree order"],
+                "a session holding o, then asking for o_sub, a member older than o, while a refresh waits for o, gets it, "
                 "and neither deadlocks (40P01)")
 
 

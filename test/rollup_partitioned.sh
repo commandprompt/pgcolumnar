@@ -321,21 +321,26 @@ check "and the paused refresh beside it succeeds" "$(grep -c ERROR "$PGC_WORKDIR
 # the refresh still waiting on m, it holds nothing below m, so the session gets
 # m_d5 and neither side deadlocks (40P01). The session asks only once the
 # refresh is seen waiting on m, so the order is fixed, not timed.
-tree_order() {	# -> "session:<granted|SQLSTATE>|refresh:<ok|SQLSTATE>"
+# tree_order ROOT SUB ROLLUP -> "seen:<yes|no>|session:<granted|SQLSTATE>|refresh:<ok|SQLSTATE>"
+# A session holds ROOT; a refresh of ROLLUP starts and waits for ROOT; once the
+# session sees it waiting (seen), it asks for SUB, a partitioned member below ROOT.
+tree_order() {
+	local root=$1 sub=$2 rollup=$3
 	local sess="$PGC_WORKDIR/rp_order_sess.out" ref="$PGC_WORKDIR/rp_order_ref.out" sp rp
 	( env PGOPTIONS="-c deadlock_timeout=200ms" PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" \
-		-U postgres -d "$PGC_DB" -X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate > "$sess" 2>&1 <<'SQL'
+		-U postgres -d "$PGC_DB" -X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate > "$sess" 2>&1 <<SQL
 BEGIN;
-LOCK TABLE ONLY m IN SHARE UPDATE EXCLUSIVE MODE;
-DO $$BEGIN
+LOCK TABLE ONLY $root IN SHARE UPDATE EXCLUSIVE MODE;
+DO \$\$BEGIN
   FOR i IN 1..200 LOOP
-    PERFORM 1 FROM pg_locks WHERE locktype = 'relation' AND relation = 'm'::regclass
+    PERFORM 1 FROM pg_locks WHERE locktype = 'relation' AND relation = '$root'::regclass
        AND NOT granted AND pid <> pg_backend_pid();
-    EXIT WHEN FOUND;
+    IF FOUND THEN PERFORM set_config('rp.seen', 'yes', false); EXIT; END IF;
     PERFORM pg_sleep(0.05);
   END LOOP;
-END$$;
-LOCK TABLE ONLY m_d5 IN SHARE UPDATE EXCLUSIVE MODE;
+END\$\$;
+SELECT 'seen:' || coalesce(current_setting('rp.seen', true), 'no');
+LOCK TABLE ONLY $sub IN SHARE UPDATE EXCLUSIVE MODE;
 SELECT 'granted';
 SELECT pg_sleep(0.5);
 COMMIT;
@@ -345,14 +350,32 @@ SQL
 	sleep 0.3
 	env PGOPTIONS="-c deadlock_timeout=200ms" PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" \
 		-U postgres -d "$PGC_DB" -X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate \
-		-c "SELECT pgcolumnar.refresh_rollup('m_hourly');" > "$ref" 2>&1
+		-c "SELECT pgcolumnar.refresh_rollup('$rollup');" > "$ref" 2>&1
 	wait "$sp"
-	printf 'session:%s|refresh:%s\n' \
+	printf 'seen:%s|session:%s|refresh:%s\n' "$(grep -q '^seen:yes$' "$sess" && echo yes || echo no)" \
 		"$(grep -q '^granted$' "$sess" && echo granted || sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' "$sess" | head -1)" \
 		"$(grep -q ERROR "$ref" && sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' "$ref" | head -1 || echo ok)"
 }
+to="$(tree_order m m_d5 m_hourly)"
+check "premise: the session holding m saw the refresh waiting for m before it asked for m_d5" "${to%%|*}" "seen:yes"
 check "a session holding m, then asking for m_d5 while a refresh waits for m, gets it, and neither deadlocks (40P01)" \
-	"$(tree_order)" "session:granted|refresh:ok"
+	"${to#*|}" "session:granted|refresh:ok"
+# B5: root first must not rest on OIDs. In the stage-then-ATTACH workflow a
+# partitioned member is created before its parent, so it has the lower OID; a
+# tree lock ordered by relid alone would take it before the root and deadlock.
+q "CREATE TABLE o_sub (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);
+   CREATE TABLE o_sub1 PARTITION OF o_sub FOR VALUES FROM ('2026-02-01') TO ('2026-02-03') USING pgcolumnar;
+   CREATE TABLE o (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);
+   ALTER TABLE o ATTACH PARTITION o_sub FOR VALUES FROM ('2026-02-01') TO ('2026-02-03');
+   INSERT INTO o SELECT '$PORIGIN'::timestamptz + g * interval '20 s', g % 5, g FROM generate_series(0, 999) g;" >/dev/null
+q "SELECT pgcolumnar.create_rollup('o_hourly', 'o', 'ts', '1 hour', '$PORIGIN', '{dev}', '{count}', '{*}');" >/dev/null
+q "INSERT INTO o SELECT '$PORIGIN'::timestamptz + g * interval '20 s', g % 5, g FROM generate_series(1000, 1099) g;" >/dev/null
+check "premise: o_sub, a partitioned member of o, is older than o (a lower OID), as a table staged and then attached is" \
+	"$(q "SELECT 'o_sub'::regclass::oid < 'o'::regclass::oid AND (SELECT parentrelid FROM pg_partition_tree('o') WHERE relid = 'o_sub'::regclass) = 'o'::regclass;")" "t"
+to="$(tree_order o o_sub o_hourly)"
+check "premise: the session holding o saw the refresh waiting for o before it asked for o_sub" "${to%%|*}" "seen:yes"
+check "a session holding o, then asking for o_sub, a member older than o, while a refresh waits for o, gets it, and neither deadlocks (40P01)" \
+	"${to#*|}" "session:granted|refresh:ok"
 # ---- a source of 500 partitions (#2112 point 2) ---------------------------
 # One UNION ALL arm per leaf with new row groups, not per leaf: the refresh's
 # DEBUG line counts them, deterministically, where a timing would not be.

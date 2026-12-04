@@ -17370,6 +17370,10 @@ Review round B4 on #2339: 5 checks more. The refresh locks its tree with `LOCK T
 | `test_a_leaf_vacuum_runs_beside_a_paused_refresh` | a VACUUM of a leaf during a paused refresh runs at once (no lock_timeout, 55P03) |
 | `test_the_paused_refresh_beside_the_vacuum_succeeds` | and the paused refresh beside it succeeds |
 | `test_root_first_order_does_not_deadlock` | a session holding m, then asking for m_d5 while a refresh waits for m, gets it, and neither deadlocks (40P01) |
+| `test_the_session_saw_the_refresh_waiting_for_m` | premise: the session holding m saw the refresh waiting for m before it asked for m_d5 |
+| `test_o_sub_is_older_than_its_parent` | premise: o_sub, a partitioned member of o, is older than o (a lower OID), as a table staged and then attached is |
+| `test_the_session_saw_the_refresh_waiting_for_o` | premise: the session holding o saw the refresh waiting for o before it asked for o_sub |
+| `test_root_first_order_holds_for_a_member_older_than_its_parent` | a session holding o, then asking for o_sub, a member older than o, while a refresh waits for o, gets it, and neither deadlocks (40P01) |
 | `test_the_big_source_has_500_leaves` | premise: the 500-partition source has 500 columnar leaves |
 | `test_the_first_big_refresh_folds_a_row_from_every_leaf` | the first refresh of the 500-partition rollup folds a row from every leaf |
 | `test_a_refresh_reads_only_the_leaves_with_new_rows` | with new rows in 2 of 500 partitions, a refresh reads 2 leaves, not 500 |
