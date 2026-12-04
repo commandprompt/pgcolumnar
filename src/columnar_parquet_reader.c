@@ -6732,9 +6732,13 @@ pq_read_rows(PqFile *pf, PqSource *src,
 	Assert(rsel == NULL || (rgTo == rgFrom + 1 && skipPos == NULL));
 
 	/*
-	 * Projection pushdown: needTop[t] says whether target column t is referenced
-	 * by the scan. NULL means every column is needed (import and read_parquet,
-	 * which materialize all declared columns). A leaf is decoded only if some
+	 * Projection pushdown: needTop[a] says whether tupdesc attribute a (0-based)
+	 * is referenced by the scan, so target t is looked up as
+	 * needTop[tops[t].attno], never as needTop[t]. The two differ once a declared
+	 * column binds no target -- a dropped column, or an Iceberg column the data
+	 * file predates -- and indexing by t then skipped the referenced column and
+	 * read it as NULL (#2353). NULL means every column is needed (import and
+	 * read_parquet, which materialize all declared columns). A leaf is decoded only if some
 	 * needed top reads it, so an unreferenced column's chunk is never decompressed
 	 * or decoded. Its slot value stays NULL, which is safe precisely because
 	 * nothing above the scan reads it.
@@ -6744,7 +6748,7 @@ pq_read_rows(PqFile *pf, PqSource *src,
 	{
 		int			li;
 
-		if (needTop != NULL && !needTop[t0])
+		if (needTop != NULL && !needTop[tops[t0].attno])
 			continue;
 		for (li = 0; li < tops[t0].nleaves; li++)
 			needLeaf[tops[t0].firstLeaf + li] = true;
@@ -6868,7 +6872,7 @@ decode_group:
 				{
 					ImpLeaf    *l;
 
-					if (needTop != NULL && !needTop[t])
+					if (needTop != NULL && !needTop[tops[t].attno])
 						continue;
 					l = &leaves[tops[t].firstLeaf];
 					pq_require_entry(l);
@@ -6928,7 +6932,7 @@ decode_group:
 
 				/* projected out: its leaves were not decoded, so it cannot be
 				 * assembled and its slot value stays NULL. */
-				if (needTop != NULL && !needTop[t])
+				if (needTop != NULL && !needTop[tp->attno])
 					continue;
 
 				if (tp->kind == IMP_SCALAR)
@@ -7855,7 +7859,7 @@ typedef struct PqFdwScanState
 	ImpLeaf    *leaves;
 	int			ntops;
 	bool	   *skipGroup;		/* per-group predicate-pushdown skip, this file */
-	bool	   *needTop;		/* projection: which top columns to decode */
+	bool	   *needTop;		/* projection: which attributes to decode */
 	Datum	   *partVals;		/* this file's partition-column values */
 	bool	   *partHas;
 	bool	   *partNull;
@@ -9852,7 +9856,7 @@ pqfdw_page_select(PqSource *src, PqFile *pf, int rg, ImpTop *tops, int ntops,
 	needLeaf = palloc0(sizeof(bool) * Max(pf->ncols, 1));
 	for (int t = 0; t < ntops; t++)
 	{
-		if (needTop != NULL && !needTop[t])
+		if (needTop != NULL && !needTop[tops[t].attno])
 			continue;
 		if (tops[t].kind != IMP_SCALAR || leaves[tops[t].firstLeaf].max_rep != 0)
 			return NULL;
@@ -10213,9 +10217,11 @@ pqfdw_compute_skip(PqSource *src, PqFile *pf, ImpLeaf *leaves,
 
 /*
  * Turn the plan-time needed-attribute list (fdw_private, built in GetForeignPlan)
- * into a per-top bool array for pq_read_rows. A column not in the list is left
- * false and never decoded. A whole-row reference (attno 0) forces every column,
- * and a scan that needs nothing (count(*)) decodes nothing.
+ * into the per-attribute bool array pq_read_rows reads (indexed by tupdesc
+ * attribute, as the Iceberg FDW builds it: #2353). A column not in the list is
+ * left false and never decoded. A whole-row reference (attno 0) forces every
+ * column, and a scan that needs nothing (count(*)) decodes nothing. *nNeeded
+ * counts the bound targets that will be decoded.
  */
 static bool *
 pqfdw_compute_needed(ForeignScanState *node, ImpTop *tops, int ntops,
@@ -10223,7 +10229,8 @@ pqfdw_compute_needed(ForeignScanState *node, ImpTop *tops, int ntops,
 {
 	ForeignScan *fs = (ForeignScan *) node->ss.ps.plan;
 	List	   *needed = (List *) fs->fdw_private;
-	bool	   *needTop = (bool *) palloc0(sizeof(bool) * Max(ntops, 1));
+	int			natts = RelationGetDescr(node->ss.ss_currentRelation)->natts;
+	bool	   *needTop = (bool *) palloc0(sizeof(bool) * Max(natts, 1));
 	bool		wholeRow = list_member_int(needed, 0);
 	int			t;
 	int			cnt = 0;
@@ -10232,7 +10239,7 @@ pqfdw_compute_needed(ForeignScanState *node, ImpTop *tops, int ntops,
 	{
 		if (wholeRow || list_member_int(needed, tops[t].attno + 1))
 		{
-			needTop[t] = true;
+			needTop[tops[t].attno] = true;
 			cnt++;
 		}
 	}

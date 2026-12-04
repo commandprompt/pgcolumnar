@@ -450,7 +450,8 @@ behaviour, the source of that number is named.
 - [402. test_arrow_read.py: read_arrow reads an Arrow file in place](#402-test_arrow_readpy-read_arrow-reads-an-arrow-file-in-place)
 - [403. test_arrow_remote.py: import_arrow and read_arrow read from object storage](#403-test_arrow_remotepy-import_arrow-and-read_arrow-read-from-object-storage)
 - [404. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly](#404-test_partitioned_entry_pointspy-entry-points-that-need-a-columnar-table-refuse-a-partitioned-one-clearly)
-- [405. test_trigger_buffered_rows.py: a row trigger deletes or updates a row its own statement inserted](#405-test_trigger_buffered_rowspy-a-row-trigger-deletes-or-updates-a-row-its-own-statement-inserted)
+- [405. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute](#405-test_iceberg_fdw_projectionpy-and-test_parquet_skip_indexpy-the-projection-mask-is-indexed-by-attribute)
+- [406. test_trigger_buffered_rows.py: a row trigger deletes or updates a row its own statement inserted](#406-test_trigger_buffered_rowspy-a-row-trigger-deletes-or-updates-a-row-its-own-statement-inserted)
 
 ## 1. How to read a test in here
 
@@ -911,7 +912,6 @@ the property worth having: it proves the three are distinguishable rather than
 subsumed, which "something went red" cannot.
 | `test_ordered_rows_both_empty_names_its_own_refusal` | the sequence oracle's both-empty refusal, pinned to ITS message |
 | `test_ordering_observable_both_empty_names_its_own_refusal` | the premise check's both-empty refusal, pinned to ITS message |
-| `test_refusal_itself_refuses_an_empty_pattern_list` | the new helper must not become the defect it removes |
 
 The two ordered-oracle rows are the subsumption case in its purest form. Both
 guards refuse a both-empty comparison, and so does `rows()` underneath them, so an
@@ -1461,6 +1461,8 @@ many times.
 | `test_the_document_states_no_totals_for_a_merge_to_get_wrong` | the totals line must not come back; its absence is a decision, not an accident |
 | `test_no_test_name_is_defined_twice_in_the_corpus` | the premise the set-equality argument needs: names must be unique |
 | `test_a_name_defined_in_two_files_is_caught` | **removal proof**: the shape that defeats the argument, on a fixture |
+| `test_no_row_appears_twice_in_the_document` | a row that appears twice, name and description alike, is a copy a restate can leave behind. Every row whose first cell starts with a backticked name counts: one name, several, a name and a note, a file or a helper. One row per check under a repeated name is the layout, not a copy |
+| `test_a_row_that_appears_twice_is_caught` | **removal proof**: an identical row named, a cell of several names included; the one-row-per-check layout, a repeated table header and prose as **control** |
 | `test_the_corpus_counts_are_reported_rather_than_written` | the counts move to the run's output, where they cannot go stale |
 | `test_a_fully_documented_corpus_reports_nothing_missing` | **control**: no false positive on a complete document |
 | `test_an_undocumented_test_is_named_rather_than_passed_over` | the exact shape that shipped: file named, one test inside it not |
@@ -17085,7 +17087,7 @@ Removal proof, the same failing checks in both harnesses on PG 17 and 18, each m
 
 ## 393. test_parquet_skip_index.py: the Parquet foreign table skips by text statistics, bloom filters and the page index
 
-The twin of `test/parquet_skip_index.sh`, with the same 104 check names (#2120). The reader skipped row groups only by the min/max of INT32, INT64, FLOAT and DOUBLE columns and read no bloom filter and no page index, so `s = 'k05000'` decoded all 10 row groups of a file whose filters each excluded the key, and `id = 5` decoded all 50,000 rows of its row group. Now text, varchar and bytea skip by min_value/max_value as bytes (equality under a deterministic collation, ordering only under C or text_pattern_ops; never by the deprecated min/max, a bound flagged inexact, or without column_orders), IN lists and IS [NOT] NULL skip, an equality or IN skips a row group whose split-block bloom filter holds none of its values, and a column index with an offset index skips pages in every decoded flat column. The fixtures come from `test/craft_parquet_skip_index.py` (pyarrow writes the page index; the crafter adds bloom filters to the specification); DuckDB's `parquet_bloom_probe` cross-checks the crafted filters and DuckDB writes a file with its own.
+The twin of `test/parquet_skip_index.sh`, with the same 108 check names (#2120; 104 until #2353 added four page-index arms past a dropped column). The reader skipped row groups only by the min/max of INT32, INT64, FLOAT and DOUBLE columns and read no bloom filter and no page index, so `s = 'k05000'` decoded all 10 row groups of a file whose filters each excluded the key, and `id = 5` decoded all 50,000 rows of its row group. Now text, varchar and bytea skip by min_value/max_value as bytes (equality under a deterministic collation, ordering only under C or text_pattern_ops; never by the deprecated min/max, a bound flagged inexact, or without column_orders), IN lists and IS [NOT] NULL skip, an equality or IN skips a row group whose split-block bloom filter holds none of its values, and a column index with an offset index skips pages in every decoded flat column. The fixtures come from `test/craft_parquet_skip_index.py` (pyarrow writes the page index; the crafter adds bloom filters to the specification); DuckDB's `parquet_bloom_probe` cross-checks the crafted filters and DuckDB writes a file with its own.
 
 Every answer is compared, by md5, with a heap copy made by a full scan. The effectiveness arms read EXPLAIN (ANALYZE)'s counters: Row Groups Skipped, Row Groups Skipped by Bloom Filter, Pages Skipped and Rows Removed by Filter. No timing.
 
@@ -17736,7 +17738,32 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 | `test_verb_keeps_its_refusal_of_a_plain_heap_table[verb]` | VERB on a plain heap table keeps its 42809 refusal, with no partition hint |
 | `test_verb_refuses_a_parent_using_pgcolumnar[verb]` | VERB on a parent USING pgcolumnar is refused the same way |
 
-## 405. test_trigger_buffered_rows.py: a row trigger deletes or updates a row its own statement inserted
+## 405. test_iceberg_fdw_projection.py and test_parquet_skip_index.py: the projection mask is indexed by attribute
+
+Eight tests added to `test_iceberg_fdw_projection.py`, and three tests plus one parameter of `test_psi_pages_skipped` to `test_parquet_skip_index.py`, the twins of the checks the same change adds to `test/iceberg_fdw_projection.sh` and `test/parquet_skip_index.sh`, by the same names (#2353). The two suites now hold 15 and 108 checks. The Iceberg foreign table built its projection mask by tupdesc attribute, and the Parquet reader read it by bound-target position. The reader leaves no target for a dropped column or for a field the data file lacks (a column added after the file was written), so past such a column the two disagreed: the referenced column read NULL, and a filter on it dropped every row. `SELECT *` of the added-column table referenced every column and stayed right. Now the mask is indexed by attribute everywhere: the reader looks each target up by `tops[t].attno`, and the Parquet foreign table builds its mask by attribute too.
+
+The Iceberg arms read a copy of the wide fixture's metadata whose schema 1 adds `added` (field 14), which the data file predates, through `wa (k, added, c0, ...)`, and the original metadata through `wd (k, gone, c0, ...)` with `gone` dropped. Each is compared with bare `iceberg_scan`, which reads every column. The Parquet arms read the page-index file through `pid`, with a dropped column before the projection, and the list file through `pild`, with a dropped column before the list column, compared with the heap copies by named columns, because the existing rows arms select `t::text`, a whole-row reference that decodes every column.
+
+Removal proof, PG 18 with cassert, both harnesses, the same names red: main's reader (e6bd1775) reddens the five Iceberg arms (the two premises and the Parquet FDW arm stay green) (M1). The Parquet foreign table was consistent on main, so its arms guard the new convention. Mutants, each red by the same names in both harnesses: the Parquet foreign table's mask built by target position (`needTop[t] = true`) reddens the Parquet FDW arm in the Iceberg suite and three of the four page-index arms (M2). The per-row assembly loop reading `needTop[t]` reddens the five Iceberg arms, the added-column premise and the Parquet FDW arm (M3). The leaf-selection loop reading `needTop[t0]` reddens the five Iceberg arms and the Parquet FDW arm (M4). The skipped-row walk of a page selection reading `needTop[t]` reddens the page-index "skips pages" and "reads n and u" arms (M5). The page selection's flat-column test reading `needTop[t]` makes a selection with the list column in the projection, which reddens "no page selection is made" (M6).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_added_column_reads_null` | premise: added column before it : the added column reads null on every row |
+| `test_premise_added_column_select_star` | premise: added column before it : select-star matches iceberg_scan |
+| `test_added_column_one_column` | added column before it : one column matches iceberg_scan |
+| `test_added_column_filter` | added column before it : a filter on the column keeps its rows |
+| `test_added_column_join` | added column before it : a join reads the column |
+| `test_dropped_column_one_column` | dropped column before it : one column matches iceberg_scan |
+| `test_dropped_column_select_star` | dropped column before it : select-star matches iceberg_scan |
+| `test_parquet_fdw_dropped_column_one_column` | parquet FDW, dropped column before it : one column matches iceberg_scan |
+| `test_psi_pages_skipped` (one more parameter) | page index, dropped column before the projection: id BETWEEN 49990 AND 50010 skips pages |
+| `test_psi_dropped_column_rows` | page index, dropped column before the projection: id BETWEEN 49990 AND 50010 reads n and u as the full scan does |
+| `test_psi_dropped_column_list_no_selection` | page index, dropped column before a list column: with the list in the projection, no page selection is made |
+| `test_psi_dropped_column_list_rows` | page index, dropped column before a list column: id IN (5, 6) reads the list as the full scan does |
+
+## 406. test_trigger_buffered_rows.py: a row trigger deletes or updates a row its own statement inserted
 
 The twin of `test/trigger_buffered_rows.sh`, with the same 27 check names, one test per check (#2356). Row triggers fire in ExecutorFinish, and the inserting statement flushes its write buffer in ExecutorEnd, after them. So a trigger's DELETE or UPDATE of NEW runs while NEW is still buffered. An Index Scan fetches the row from the buffer, and the delete then looked for the row group covering it, which a buffered row does not have yet: XX000 "columnar: cannot delete row N: no row group covers it". A seq, bitmap or custom scan flushes the relation's buffer when it begins, so it never hit this. Delete and update now flush first when their target row is still buffered. Each shape runs on a columnar table and on heap, each with a primary key, rows 1000..1100 committed and the same trigger. The comparison covers the statement's outcome, the rows, the sum of ids, the sum of values, and how many inserted rows (id < 1000) an Index Scan still finds. A shape counts only when heap's statement succeeded.
 

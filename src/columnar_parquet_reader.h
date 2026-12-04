@@ -41,6 +41,8 @@ extern int64 PgColumnarReadParquetByFieldId(const char *path, TupleDesc tupdesc,
  * data file whose columns carry no field ids, an id-less column's field id is
  * taken from the (nm_names[k] -> nm_ids[k]) table by the column's name. A file
  * that carries ids ignores the mapping; nm_count 0 behaves like the plain call.
+ * needTop, when not NULL, is indexed by tupdesc attribute (0-based), not by the
+ * file's bound columns, which skip dropped and absent attributes (#2353).
  */
 extern int64 PgColumnarReadParquetByFieldIdNM(const char *path, TupleDesc tupdesc,
 											   const int *field_ids, int nfield,
