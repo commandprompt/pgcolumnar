@@ -63,6 +63,8 @@ positioned() {
 		delete) stmt="DELETE FROM $t WHERE CURRENT OF x RETURNING 'R:' || id;" ;;
 		update2) stmt="UPDATE $t SET v = 'cur' WHERE CURRENT OF x RETURNING 'R:' || id;
 UPDATE $t SET v = 'cur2' WHERE CURRENT OF x RETURNING 'R:' || id;" ;;
+		updel) stmt="UPDATE $t SET v = 'cur' WHERE CURRENT OF x RETURNING 'R:' || id;
+DELETE FROM $t WHERE CURRENT OF x RETURNING 'R:' || id;" ;;
 	esac
 	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
 		-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
@@ -190,6 +192,77 @@ for lm in on off; do
 		"$(own_row "$cres")" "fetched=changed"
 done
 
+# --- the other scan nodes execCurrentOf reads a TID from: a projection, TABLESAMPLE --
+# cursor_on TABLE SETS SELECT FETCHES KEY
+#   Declares x over SELECT under SETS, runs FETCHES, then UPDATE ... WHERE CURRENT OF
+#   x, and rolls back. -> "fetched:<first column of the last row>|changed:<KEY of
+#   each row changed>", or "error:<SQLSTATE>"; own_row reads it.
+cursor_on() {
+	local t=$1 out err fetched changed
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
+BEGIN;
+$2
+DECLARE x CURSOR FOR $3;
+$4
+UPDATE $t SET v = 'cur' WHERE CURRENT OF x RETURNING 'R:' || $5;
+ROLLBACK;
+SQL
+)"
+	err="$(grep -oE '^ERROR:  [0-9A-Z]{5}' <<<"$out" | head -1 | cut -c9-)"
+	[ -n "$err" ] && { echo "error:$err"; return; }
+	fetched="$(grep -E '^[0-9]+\|' <<<"$out" | tail -1 | cut -d'|' -f1)"
+	changed="$(grep -E '^R:' <<<"$out" | cut -c3- | paste -sd, -)"
+	echo "fetched:${fetched:-none}|changed:${changed:-none}"
+}
+# cursor_plan SETS SELECT -> the cursor's plan, one line
+cursor_plan() {
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At 2>&1 <<SQL | paste -sd' ' -
+BEGIN;
+$1
+EXPLAIN (COSTS OFF) DECLARE x CURSOR FOR $2;
+ROLLBACK;
+SQL
+}
+# A projection scan reads the projection's rows, sorted by c, and maps each back to
+# its base row; the TID it leaves must be the base row's, not its neighbour's. The
+# projection is declared before the rows arrive, so the writes fill it, and the wide
+# pad makes reading it the cheaper path.
+psql_run "CREATE TABLE ps (a int, c int, v text, pad text) USING pgcolumnar;
+SELECT pgcolumnar.set_options('ps', stripe_row_limit => 1000, chunk_group_row_limit => 100);
+SELECT pgcolumnar.add_projection('ps', 'p1', ARRAY['a','c'], ARRAY['c']);
+INSERT INTO ps SELECT g, (g * 37) % 1000, g::text, repeat(md5(g::text), 12) FROM generate_series(1, 5000) g;
+ANALYZE ps;" >/dev/null
+PSETS="SET LOCAL pgcolumnar.enable_custom_scan = on; SET LOCAL pgcolumnar.enable_projection_scan = on;"
+PSEL="SELECT a, c FROM ps WHERE c BETWEEN 100 AND 200"
+check "premise: the cursor over ps reads through the projection p1" \
+	"$(cursor_plan "$PSETS" "$PSEL" | grep -oE 'Custom Scan \(PgColumnarScan\) on ps.*Columnar Projection: p1' | grep -oE 'Columnar Projection: p1')" \
+	"Columnar Projection: p1"
+check "on columnar, a cursor over a projection scan, after 5 rows, updates exactly the row last fetched" \
+	"$(own_row "$(cursor_on ps "$PSETS" "$PSEL" "FETCH 5 FROM x;" a)")" "fetched=changed"
+# TABLESAMPLE: search_plan_tree takes a Sample Scan's TID like any scan's
+SSETS="SET LOCAL pgcolumnar.enable_custom_scan = off;"
+for t in h c; do
+	SSEL="SELECT id, v FROM $t TABLESAMPLE SYSTEM (100) REPEATABLE (1)"
+	check "premise: the cursor over $t TABLESAMPLE SYSTEM (100) is a Sample Scan" \
+		"$(cursor_plan "$SSETS" "$SSEL" | grep -oE 'Sample Scan on '"$t" | head -1)" "Sample Scan on $t"
+	check "on $t, a cursor over TABLESAMPLE, after 1701 rows, updates exactly the row last fetched" \
+		"$(own_row "$(cursor_on $t "$SSETS" "$SSEL" "MOVE 1700 FROM x; FETCH 1 FROM x;" id)")" "fetched=changed"
+done
+# A TID range, forced to a Tid Range Scan: heap's is updatable; columnar's is
+# materialized, so the positioned UPDATE is refused (24000) and changes no row. (Left
+# to the planner, columnar may read the range with the custom scan and a ctid filter,
+# which is updatable.)
+TSETS="SET LOCAL pgcolumnar.enable_custom_scan = off; SET LOCAL enable_seqscan = off; SET LOCAL enable_indexscan = off; SET LOCAL enable_bitmapscan = off; SET LOCAL enable_indexonlyscan = off;"
+check "premise: the cursor over a TID range of h is a Tid Range Scan, not materialized" \
+	"$(cursor_plan "$TSETS" "SELECT id, v FROM h WHERE ctid >= '(0,1)'" | grep -oE '(BEGIN|SET) Tid Range Scan on h' | sed 's/^[A-Z]* //')" "Tid Range Scan on h"
+check "premise: on heap, a cursor over a TID range, after 3 rows, updates exactly the row last fetched" \
+	"$(own_row "$(cursor_on h "$TSETS" "SELECT id, v FROM h WHERE ctid >= '(0,1)'" "FETCH 3 FROM x;" id)")" "fetched=changed"
+check "premise: the cursor over a TID range of c is a Tid Range Scan under a Materialize" \
+	"$(cursor_plan "$TSETS" "SELECT id, v FROM c WHERE ctid >= '(0,1)'" | grep -oE 'Materialize +-> +Tid Range Scan on c')" "Materialize   ->  Tid Range Scan on c"
+check "on columnar, a cursor over a TID range refuses UPDATE ... WHERE CURRENT OF (24000)" \
+	"$(cursor_on c "$TSETS" "SELECT id, v FROM c WHERE ctid >= '(0,1)'" "FETCH 3 FROM x;" id)" "error:24000"
+
 # --- a cursor not on a row ------------------------------------------------------------
 for t in h c; do
 	check "on $t, UPDATE ... WHERE CURRENT OF before the first FETCH is refused (24000)" \
@@ -217,6 +290,13 @@ check "premise: on heap, a second UPDATE ... WHERE CURRENT OF at one position ch
 check "on columnar, a second UPDATE ... WHERE CURRENT OF at one position changes nothing, without an error" \
 	"$(positioned c index "SELECT id, v FROM @ WHERE id > 0 ORDER BY id" "FETCH 42 FROM x;" update2)" \
 	"fetched:42|changed:42"
+# The same holds for a positioned DELETE after a positioned UPDATE.
+check "premise: on heap, a positioned DELETE after a positioned UPDATE at one position deletes the new version" \
+	"$(positioned h index "SELECT id, v FROM @ WHERE id > 0 ORDER BY id" "FETCH 43 FROM x;" updel)" \
+	"fetched:43|changed:43,43"
+check "on columnar, a positioned DELETE after a positioned UPDATE at one position deletes nothing, without an error" \
+	"$(positioned c index "SELECT id, v FROM @ WHERE id > 0 ORDER BY id" "FETCH 43 FROM x;" updel)" \
+	"fetched:43|changed:43"
 
 # D2. Another session updates the fetched row and commits before the positioned
 # UPDATE runs, at READ COMMITTED. Heap follows the committed version. The other
@@ -250,6 +330,55 @@ for t in h c; do
 	check "on $t, at REPEATABLE READ, after another session updates the fetched row and commits, UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the other session's value stays" \
 		"$(concurrent $t 'REPEATABLE READ')" "error:40001|rows77:other"
 done
+
+# --- another session's online rewrite, between the FETCH and the UPDATE (D4) ---------
+# compact_rewrite and recluster take SHARE UPDATE EXCLUSIVE, which does not wait for
+# the cursor's ACCESS SHARE, so they move every row under an open cursor; so can the
+# maintenance daemon. #2346 refuses them only in the cursor's own session. Heap's
+# rewrite, VACUUM FULL, waits for the cursor instead.
+# rewrite_beside TABLE AM ISOLATION OTHER
+#   -> "other:<OTHER's last line or SQLSTATE>|changed:<ids>|row7:<v>", or with
+#      "error:<SQLSTATE>" in place of changed when the UPDATE failed
+rewrite_beside() {
+	local t=$1 am=$2 iso=$3 o="$PGC_WORKDIR/co_rewrite_other.out" out err other res
+	psql_run "DROP TABLE IF EXISTS $t; CREATE TABLE $t (id int, v text) USING $am;" >/dev/null
+	[ "$am" = pgcolumnar ] && q "SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000);" >/dev/null
+	# a deleted row in every group, never row 7, so compact_rewrite has every group to rewrite
+	q "INSERT INTO $t SELECT g, g::text FROM generate_series(1, 3000) g; DELETE FROM $t WHERE id % 10 = 0; ANALYZE $t;" >/dev/null
+	other="env PATH='$PGC_BINDIR:$PATH' psql -h 127.0.0.1 -p $PGC_PORT -U postgres -d $PGC_DB -X -qAt -v VERBOSITY=sqlstate -c \"SET lock_timeout = '2s'\" -c \"$4\" > $o 2>&1"
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -qAt -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
+BEGIN ISOLATION LEVEL $iso;
+DECLARE x CURSOR FOR SELECT id, v FROM $t;
+FETCH 7 FROM x;
+\! $other
+UPDATE $t SET v = 'cur' WHERE CURRENT OF x RETURNING 'R:' || id;
+COMMIT;
+SQL
+)"
+	res="$(grep -oE '^ERROR:  [0-9A-Z]{5}' "$o" | head -1 | cut -c9-)"
+	# a verb's group count: "rewrote" when it rewrote any group
+	[ -n "$res" ] || res="$(tail -1 "$o" | sed -E 's/^[1-9][0-9]*$/rewrote/')"
+	err="$(grep -oE '^ERROR:  [0-9A-Z]{5}' <<<"$out" | head -1 | cut -c9-)"
+	local row7; row7="$(q "SELECT string_agg(v, ',') FROM $t WHERE id = 7;")"
+	if [ -n "$err" ]; then echo "other:$res|error:$err|row7:$row7"
+	else echo "other:$res|changed:$(grep '^R:' <<<"$out" | cut -c3- | paste -sd, -)|row7:$row7"; fi
+}
+rb="$(rewrite_beside hr heap 'READ COMMITTED' "VACUUM FULL hr")"
+check "premise: on heap, another session's VACUUM FULL waits for the open cursor and times out (55P03), and UPDATE ... WHERE CURRENT OF changes the fetched row" \
+	"$rb" "other:55P03|changed:7|row7:cur"
+for verb in "compact_rewrite('cr', 0.0)" "recluster('cr', 'id')"; do
+	rb="$(rewrite_beside cr pgcolumnar 'READ COMMITTED' "SELECT pgcolumnar.$verb")"
+	check "premise: another session's pgcolumnar.${verb%%(*} runs beside the open cursor without waiting, and rewrites" \
+		"${rb%%|*}" "other:rewrote"
+	check "on columnar, at READ COMMITTED, after another session's pgcolumnar.${verb%%(*} commits, UPDATE ... WHERE CURRENT OF changes nothing, without an error, and the row keeps its value" \
+		"${rb#*|}" "changed:|row7:7"
+done
+rb="$(rewrite_beside cr pgcolumnar 'REPEATABLE READ' "SELECT pgcolumnar.compact_rewrite('cr', 0.0)")"
+check "premise: at REPEATABLE READ too, another session's pgcolumnar.compact_rewrite runs beside the open cursor and rewrites" \
+	"${rb%%|*}" "other:rewrote"
+check "on columnar, at REPEATABLE READ, after another session's pgcolumnar.compact_rewrite commits, UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the row keeps its value" \
+	"${rb#*|}" "error:40001|row7:7"
 
 # --- currtid2(), which the ODBC driver uses --------------------------------------------
 sqlstate() {	# sqlstate ROLE SQL -> the SQLSTATE of the first error, or "ok"

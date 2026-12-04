@@ -43,6 +43,8 @@ OPS = {
     "delete": ["DELETE FROM {t} WHERE CURRENT OF x RETURNING id"],
     "update2": ["UPDATE {t} SET v = 'cur' WHERE CURRENT OF x RETURNING id",
                 "UPDATE {t} SET v = 'cur2' WHERE CURRENT OF x RETURNING id"],
+    "updel": ["UPDATE {t} SET v = 'cur' WHERE CURRENT OF x RETURNING id",
+              "DELETE FROM {t} WHERE CURRENT OF x RETURNING id"],
 }
 FORWARD = ["FETCH 1 FROM x;", "FETCH 1500 FROM x;", "FETCH ABSOLUTE 2345 FROM x;"]
 BACKWARD = ["FETCH 10 FROM x; FETCH BACKWARD 3 FROM x;", "FETCH LAST FROM x;"]
@@ -138,6 +140,81 @@ def _concurrent(dsn, t, iso="READ COMMITTED"):
     if err:
         return f"error:{err}|rows77:{rows}"
     return f"changed:{','.join(map(str, changed))}|rows77:{rows}"
+
+
+def _cursor_on(dsn, t, sets, sel, fetches, key):
+    """The shell's cursor_on: declare x over sel under sets, run fetches, then UPDATE ...
+    WHERE CURRENT OF x, and roll back. -> "fetched:<first column of the last row>|
+    changed:<key of each row changed>" or "error:<SQLSTATE>"."""
+    fetched, changed = None, []
+    try:
+        with psycopg.connect(dsn) as c:	# one transaction, rolled back
+            for s in sets:
+                c.execute(s)
+            c.execute(f"DECLARE x CURSOR FOR {sel}")
+            for f in [p.strip() for p in fetches.split(";") if p.strip()]:
+                cur = c.execute(f)
+                if cur.description is not None:
+                    for row in cur.fetchall():
+                        fetched = row[0]
+            changed = [r[0] for r in c.execute(f"UPDATE {t} SET v = 'cur' WHERE CURRENT OF x RETURNING {key}").fetchall()]
+            c.rollback()
+    except psycopg.Error as e:
+        return f"error:{e.sqlstate}"
+    return f"fetched:{fetched if fetched is not None else 'none'}|changed:{','.join(map(str, changed)) or 'none'}"
+
+
+def _cursor_plan(dsn, sets, sel):
+    """The cursor's plan, one line per node, joined with spaces."""
+    with psycopg.connect(dsn) as c:
+        for s in sets:
+            c.execute(s)
+        plan = " ".join(r[0] for r in c.execute(f"EXPLAIN (COSTS OFF) DECLARE x CURSOR FOR {sel}"))
+        c.rollback()
+    return plan
+
+
+def _rewrite_beside(dsn, t, am, iso, other):
+    """The shell's rewrite_beside: another session runs `other` (lock_timeout 2s)
+    between the FETCH of row 7 and the positioned UPDATE.
+    -> (other's result: "rewrote", a SQLSTATE, or its value; the rest)."""
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"DROP TABLE IF EXISTS {t}")
+        c.execute(f"CREATE TABLE {t} (id int, v text) USING {am}")
+        if am == "pgcolumnar":
+            c.execute(f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
+        # a deleted row in every group, never row 7, so compact_rewrite has every group to rewrite
+        c.execute(f"INSERT INTO {t} SELECT g, g::text FROM generate_series(1, 3000) g")
+        c.execute(f"DELETE FROM {t} WHERE id % 10 = 0")
+        c.execute(f"ANALYZE {t}")
+    err, changed, res = None, [], None
+    try:
+        with psycopg.connect(dsn) as a:
+            a.execute(f"SET TRANSACTION ISOLATION LEVEL {iso}")
+            a.execute(f"DECLARE x CURSOR FOR SELECT id, v FROM {t}")
+            a.execute("FETCH 7 FROM x").fetchall()
+            try:
+                with psycopg.connect(dsn, autocommit=True) as b:
+                    b.execute("SET lock_timeout = '2s'")
+                    cur = b.execute(other)
+                    v = cur.fetchone()[0] if cur.description is not None else None
+                    res = "rewrote" if isinstance(v, int) and v > 0 else str(v)
+            except psycopg.Error as e:
+                res = e.sqlstate
+            changed = [r[0] for r in a.execute(f"UPDATE {t} SET v = 'cur' WHERE CURRENT OF x RETURNING id").fetchall()]
+            a.commit()
+    except psycopg.Error as e:
+        err = e.sqlstate
+    with psycopg.connect(dsn, autocommit=True) as c:
+        row7 = c.execute(f"SELECT string_agg(v, ',') FROM {t} WHERE id = 7").fetchone()[0]
+    if err:
+        return f"other:{res}", f"error:{err}|row7:{row7}"
+    return f"other:{res}", f"changed:{','.join(map(str, changed))}|row7:{row7}"
+
+
+@functools.lru_cache(maxsize=None)
+def _rw(dsn, t, am, iso, other):
+    return _rewrite_beside(dsn, t, am, iso, other)
 
 
 @functools.lru_cache(maxsize=None)
@@ -305,6 +382,75 @@ def test_late_materialization(co, expect, lm):
 
 
 # ---- a cursor not on a row
+# ---- the other scan nodes execCurrentOf reads a TID from: a projection, TABLESAMPLE
+PSETS = ["SET LOCAL pgcolumnar.enable_custom_scan = on", "SET LOCAL pgcolumnar.enable_projection_scan = on"]
+PSEL = "SELECT a, c FROM ps WHERE c BETWEEN 100 AND 200"
+SSETS = ["SET LOCAL pgcolumnar.enable_custom_scan = off"]
+TSETS = ["SET LOCAL pgcolumnar.enable_custom_scan = off", "SET LOCAL enable_seqscan = off",
+         "SET LOCAL enable_indexscan = off", "SET LOCAL enable_bitmapscan = off", "SET LOCAL enable_indexonlyscan = off"]
+
+
+@pytest.fixture(scope="module")
+def ps(co):
+    """A projection declared before the rows arrive, so the writes fill it; the wide pad
+    makes reading it the cheaper path."""
+    with psycopg.connect(co["dsn"], autocommit=True) as c:
+        c.execute("CREATE TABLE ps (a int, c int, v text, pad text) USING pgcolumnar")
+        c.execute("SELECT pgcolumnar.set_options('ps', stripe_row_limit => 1000, chunk_group_row_limit => 100)")
+        c.execute("SELECT pgcolumnar.add_projection('ps', 'p1', ARRAY['a','c'], ARRAY['c'])")
+        c.execute("INSERT INTO ps SELECT g, (g * 37) % 1000, g::text, repeat(md5(g::text), 12) FROM generate_series(1, 5000) g")
+        c.execute("ANALYZE ps")
+    return co["dsn"]
+
+
+def test_projection_plan(ps, expect):
+    plan = _cursor_plan(ps, PSETS, PSEL)
+    got = "Columnar Projection: p1" if re.search(r"Custom Scan \(PgColumnarScan\) on ps.*Columnar Projection: p1", plan) else ""
+    expect.text(got, "Columnar Projection: p1", "premise: the cursor over ps reads through the projection p1")
+
+
+def test_projection_scan(ps, expect):
+    expect.text(_own_row(_cursor_on(ps, "ps", PSETS, PSEL, "FETCH 5 FROM x;", "a")), "fetched=changed",
+                "on columnar, a cursor over a projection scan, after 5 rows, updates exactly the row last fetched")
+
+
+@pytest.mark.parametrize("t", ["h", "c"])
+def test_tablesample_plan(co, expect, t):
+    m = re.search(r"Sample Scan on " + t + r"\b", _cursor_plan(co["dsn"], SSETS, f"SELECT id, v FROM {t} TABLESAMPLE SYSTEM (100) REPEATABLE (1)"))
+    expect.text(m.group(0) if m else "", f"Sample Scan on {t}",
+                f"premise: the cursor over {t} TABLESAMPLE SYSTEM (100) is a Sample Scan")
+
+
+@pytest.mark.parametrize("t", ["h", "c"])
+def test_tablesample(co, expect, t):
+    res = _cursor_on(co["dsn"], t, SSETS, f"SELECT id, v FROM {t} TABLESAMPLE SYSTEM (100) REPEATABLE (1)",
+                     "MOVE 1700 FROM x; FETCH 1 FROM x;", "id")
+    expect.text(_own_row(res), "fetched=changed",
+                f"on {t}, a cursor over TABLESAMPLE, after 1701 rows, updates exactly the row last fetched")
+
+
+def test_tid_range_plan_heap(co, expect):
+    plan = _cursor_plan(co["dsn"], TSETS, "SELECT id, v FROM h WHERE ctid >= '(0,1)'")
+    expect.text("Tid Range Scan on h" if plan.startswith("Tid Range Scan on h") else plan, "Tid Range Scan on h",
+                "premise: the cursor over a TID range of h is a Tid Range Scan, not materialized")
+
+
+def test_tid_range_heap(co, expect):
+    expect.text(_own_row(_cursor_on(co["dsn"], "h", TSETS, "SELECT id, v FROM h WHERE ctid >= '(0,1)'", "FETCH 3 FROM x;", "id")),
+                "fetched=changed", "premise: on heap, a cursor over a TID range, after 3 rows, updates exactly the row last fetched")
+
+
+def test_tid_range_plan_columnar(co, expect):
+    m = re.search(r"Materialize +-> +Tid Range Scan on c\b", _cursor_plan(co["dsn"], TSETS, "SELECT id, v FROM c WHERE ctid >= '(0,1)'"))
+    expect.text(m.group(0) if m else "", "Materialize   ->  Tid Range Scan on c",
+                "premise: the cursor over a TID range of c is a Tid Range Scan under a Materialize")
+
+
+def test_tid_range_columnar(co, expect):
+    expect.text(_cursor_on(co["dsn"], "c", TSETS, "SELECT id, v FROM c WHERE ctid >= '(0,1)'", "FETCH 3 FROM x;", "id"),
+                "error:24000", "on columnar, a cursor over a TID range refuses UPDATE ... WHERE CURRENT OF (24000)")
+
+
 @pytest.mark.parametrize("t", ["h", "c"])
 def test_before_the_first_fetch(co, expect, t):
     expect.text(_pos(co["dsn"], t, "custom", ANY, "", "update"), "error:24000",
@@ -343,6 +489,16 @@ def test_second_update_columnar(co, expect):
                 "on columnar, a second UPDATE ... WHERE CURRENT OF at one position changes nothing, without an error")
 
 
+def test_update_then_delete_heap(co, expect):
+    expect.text(_pos(co["dsn"], "h", "index", IDX, "FETCH 43 FROM x;", "updel"), "fetched:43|changed:43,43",
+                "premise: on heap, a positioned DELETE after a positioned UPDATE at one position deletes the new version")
+
+
+def test_update_then_delete_columnar(co, expect):
+    expect.text(_pos(co["dsn"], "c", "index", IDX, "FETCH 43 FROM x;", "updel"), "fetched:43|changed:43",
+                "on columnar, a positioned DELETE after a positioned UPDATE at one position deletes nothing, without an error")
+
+
 def test_concurrent_heap(co, expect):
     expect.text(_conc(co["dsn"], "h"), "changed:77|rows77:cur",
                 "premise: on heap, after another session updates the fetched row and commits, "
@@ -360,6 +516,45 @@ def test_concurrent_repeatable_read(co, expect, t):
     expect.text(_conc(co["dsn"], t, "REPEATABLE READ"), "error:40001|rows77:other",
                 f"on {t}, at REPEATABLE READ, after another session updates the fetched row and commits, "
                 "UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the other session's value stays")
+
+
+# ---- another session's online rewrite, between the FETCH and the UPDATE (D4)
+VERBS = ["compact_rewrite('cr', 0.0)", "recluster('cr', 'id')"]
+
+
+def test_rewrite_beside_heap(co, expect):
+    other, rest = _rw(co["dsn"], "hr", "heap", "READ COMMITTED", "VACUUM FULL hr")
+    expect.text(f"{other}|{rest}", "other:55P03|changed:7|row7:cur",
+                "premise: on heap, another session's VACUUM FULL waits for the open cursor and times out (55P03), "
+                "and UPDATE ... WHERE CURRENT OF changes the fetched row")
+
+
+@pytest.mark.parametrize("verb", VERBS)
+def test_rewrite_beside_ran(co, expect, verb):
+    other, _ = _rw(co["dsn"], "cr", "pgcolumnar", "READ COMMITTED", f"SELECT pgcolumnar.{verb}")
+    expect.text(other, "other:rewrote",
+                f"premise: another session's pgcolumnar.{verb.split('(')[0]} runs beside the open cursor without waiting, and rewrites")
+
+
+@pytest.mark.parametrize("verb", VERBS)
+def test_rewrite_beside_columnar(co, expect, verb):
+    _, rest = _rw(co["dsn"], "cr", "pgcolumnar", "READ COMMITTED", f"SELECT pgcolumnar.{verb}")
+    expect.text(rest, "changed:|row7:7",
+                f"on columnar, at READ COMMITTED, after another session's pgcolumnar.{verb.split('(')[0]} commits, "
+                "UPDATE ... WHERE CURRENT OF changes nothing, without an error, and the row keeps its value")
+
+
+def test_rewrite_beside_repeatable_read_ran(co, expect):
+    other, _ = _rw(co["dsn"], "cr", "pgcolumnar", "REPEATABLE READ", "SELECT pgcolumnar.compact_rewrite('cr', 0.0)")
+    expect.text(other, "other:rewrote",
+                "premise: at REPEATABLE READ too, another session's pgcolumnar.compact_rewrite runs beside the open cursor and rewrites")
+
+
+def test_rewrite_beside_repeatable_read(co, expect):
+    _, rest = _rw(co["dsn"], "cr", "pgcolumnar", "REPEATABLE READ", "SELECT pgcolumnar.compact_rewrite('cr', 0.0)")
+    expect.text(rest, "error:40001|row7:7",
+                "on columnar, at REPEATABLE READ, after another session's pgcolumnar.compact_rewrite commits, "
+                "UPDATE ... WHERE CURRENT OF fails to serialize (40001), and the row keeps its value")
 
 
 # ---- currtid2(), which the ODBC driver uses
