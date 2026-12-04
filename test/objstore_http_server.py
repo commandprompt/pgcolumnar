@@ -114,6 +114,12 @@
 #   /hint103/<file>  serve normally, but send a 103 Early Hints head before
 #                    every answer to a HEAD or GET.
 #
+# A size the client must refuse before it allocates (#2121):
+#   /hugelen/<file>  answer HEAD with Content-Length 1073741824 (2^30), one byte
+#                    more than a palloc holds, whatever <file>'s size; serve
+#                    GET normally. A reader that bounds the object first sends
+#                    no GET at all.
+#
 # --reset-all resets every request, of any method and on every connection, once
 # its head is read and before any answer: a read, a LIST, a write and a REST
 # catalog request all fail on a fresh connection with ECONNRESET.
@@ -468,7 +474,7 @@ class Handler(BaseHTTPRequestHandler):
                        "/hswap/", "/vhswap/", "/whswap/",
                        "/closeka/", "/rstka/", "/rsthead/", "/rstbody/", "/rstall/",
                        "/rstfin/", "/finka/", "/finbody/", "/finfresh/", "/garbka/",
-                       "/badmac/", "/fin103/", "/hint103/"):
+                       "/badmac/", "/fin103/", "/hint103/", "/hugelen/"):
             if path.startswith(prefix):
                 mode = prefix.strip("/")
                 path = "/" + path[len(prefix):]
@@ -634,6 +640,8 @@ class Handler(BaseHTTPRequestHandler):
             self._after = "close"
         if mode == "hint103":
             self.wfile.write(EARLY_HINTS)
+        if mode == "hugelen":
+            size = 1 << 30
         self.send_response(200)
         self.send_header("Content-Length", str(size))
         self.send_header("Accept-Ranges", "bytes")

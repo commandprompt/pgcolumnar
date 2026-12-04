@@ -1230,13 +1230,14 @@ CREATE FUNCTION pgcolumnar.recluster_hilbert(
 COMMENT ON FUNCTION pgcolumnar.recluster_hilbert(regclass, name[])
 	IS 'lazy online reclustering on the Hilbert curve: as recluster(), but re-establishes Hilbert clustering over the given columns under ShareUpdateExclusiveLock (concurrent reads and writes). The curve is sticky -- plain recluster() maintains a Hilbert table rather than converting it, and naming this verb is how a Z-ordered table is switched (#889)';
 
-CREATE FUNCTION pgcolumnar.export_arrow(rel regclass, path text)
+CREATE FUNCTION pgcolumnar.export_arrow(rel regclass, path text,
+										format text DEFAULT 'stream')
 	RETURNS bigint
 	LANGUAGE C
 	AS 'MODULE_PATHNAME', 'pgcolumnar_export_arrow';
 
-COMMENT ON FUNCTION pgcolumnar.export_arrow(regclass, text)
-	IS 'export a columnar table to an Arrow IPC stream file; returns rows written';
+COMMENT ON FUNCTION pgcolumnar.export_arrow(regclass, text, text)
+	IS 'export a columnar table to an Arrow IPC stream file, or with format ''file'' to an Arrow IPC file (Feather v2); returns rows written (#2121)';
 
 -- #1795 and #2116: one definition for the local and the server form. A server
 -- writes a remote path with that pgcolumnar_parquet server's endpoint and region
@@ -1277,7 +1278,15 @@ CREATE FUNCTION pgcolumnar.import_arrow(rel regclass, path text)
 	AS 'MODULE_PATHNAME', 'pgcolumnar_import_arrow';
 
 COMMENT ON FUNCTION pgcolumnar.import_arrow(regclass, text)
-	IS 'insert rows from an Arrow IPC stream file into a columnar table; returns rows inserted';
+	IS 'insert rows from an Arrow IPC stream or file, a local path or an object-store URL, into a columnar table; returns rows inserted (#2121)';
+
+CREATE FUNCTION pgcolumnar.read_arrow(path text)
+	RETURNS SETOF record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_read_arrow';
+
+COMMENT ON FUNCTION pgcolumnar.read_arrow(text)
+	IS 'read an Arrow IPC stream or file, a local path or an object-store URL, in place as a set of rows; requires a column definition list bound to the file''s columns by position, e.g. SELECT * FROM pgcolumnar.read_arrow(path) AS t(id int, name text) (#2121)';
 
 CREATE FUNCTION pgcolumnar.import_parquet(rel regclass, path text)
 	RETURNS bigint
