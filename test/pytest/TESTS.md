@@ -1467,6 +1467,8 @@ many times.
 | `test_a_name_defined_in_two_files_is_caught` | **removal proof**: the shape that defeats the argument, on a fixture |
 | `test_no_row_appears_twice_in_the_document` | a row that appears twice, name and description alike, is a copy a restate can leave behind. Every row whose first cell starts with a backticked name counts: one name, several, a name and a note, a file or a helper. One row per check under a repeated name is the layout, not a copy |
 | `test_a_row_that_appears_twice_is_caught` | **removal proof**: an identical row named, a cell of several names included; the one-row-per-check layout, a repeated table header and prose as **control** |
+| `test_every_table_row_is_whole` | every line that starts a table row ends one: it ends with `|` and has a cell, so no row is split over two lines with a fragment of code where its description should be (four rows of section 380 were) |
+| `test_a_split_row_is_caught` | **removal proof**: a row cut after a fragment and closed by a lone `|` on the next line is named, both lines; a fenced code block holding such lines, a one-column row and a separator as **control** |
 | `test_the_corpus_counts_are_reported_rather_than_written` | the counts move to the run's output, where they cannot go stale |
 | `test_a_fully_documented_corpus_reports_nothing_missing` | **control**: no false positive on a complete document |
 | `test_an_undocumented_test_is_named_rather_than_passed_over` | the exact shape that shipped: file named, one test inside it not |
@@ -16470,9 +16472,11 @@ Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 
 | `test_concurrent_first_writers_make_one_storage_row` | the table ends with one `pgcolumnar.storage` row |
 
 ## 380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved
-The twin of `test/moved_row_conflict.sh`, with the same 36 check names (#2166). `compact_rewrite`, `recluster` and `merge_small_groups` copy live rows to new row numbers, in row groups their own transaction writes, so a snapshot taken before the rewrite cannot see the copy. Core then read the conflicting row of an `INSERT ... ON CONFLICT DO NOTHING` at REPEATABLE READ or SERIALIZABLE as changed and raised 40001, where heap skips the insert. Each group a rewrite writes now records the newest xmin among the rows it copied (`row_group.source_xmin`), and `pgcolumnar_tuple_satisfies_snapshot` treats a moved row as its source when that xmin precedes the snapshot. One thread orders every step, so the twin needs no barrier. The arms answer OffgridwithJD's challenges on #2166.
+The twin of `test/moved_row_conflict.sh`, with the same 40 check names (#2166). `compact_rewrite`, `recluster` and `merge_small_groups` copy live rows to new row numbers, in row groups their own transaction writes, so a snapshot taken before the rewrite cannot see the copy. Core then read the conflicting row of an `INSERT ... ON CONFLICT DO NOTHING` at REPEATABLE READ or SERIALIZABLE as changed and raised 40001, where heap skips the insert. Each group a rewrite writes now records the newest xmin among the rows it copied (`row_group.source_xmin`), and `pgcolumnar_tuple_satisfies_snapshot` treats a moved row as its source when that xmin precedes the snapshot. One thread orders every step, so the twin needs no barrier. The arms answer OffgridwithJD's challenges on #2166.
 
 Removal proof, on PG 17 in the shell suite: dropping the "sources before the snapshot" test reddens seven checks, taking the oldest source instead of the newest two, dropping the epoch from the comparison one (across the wraparound), not carrying `source_xmin` through a second rewrite one, reading `row_group` on every call instead of only on the path that fails today one (the cost check: 5 scans where main makes 4), `merge_run` writing its groups without the stamp one, and never clearing the stamp after a rewrite one (a key the same transaction inserts afterwards is skipped; OffgridwithJD's review of #2323). Two guards in the rule have no arm that can redden them, because the only caller that reaches them already guarantees them: the group's own xmin being the only reason the row is invisible, and the copy being live under SnapshotSelf.
+
+A kept flush's rows (#2360, OffgridwithJD's S8 on #2354), measured on PG 18 cassert in both harnesses with the same names. A trigger's EXCEPTION block that counts the table flushes the writer's buffer under the block (#1360), and the block takes its id after a transaction that is still running at the snapshot. Main's source before #2354 raises a false 40001 on the moved row: the moved rows' source was the block's id, newer than the snapshot's xmin. Recording the block's id (`GetCurrentTransactionId()`) in place of the writer's, passing no writer id to the row group, or recording no writer id at append: 1 red each, the DO NOTHING arm. The two premises hold the order (writer < snapshot xmin <= the running transaction < block) and the move, so the arm cannot pass without them: with the running transaction ended before the snapshot, or with no trigger, the order premise is red.
 
 ### Every test
 
@@ -16498,6 +16502,10 @@ Removal proof, on PG 17 in the shell suite: dropping the "sources before the sna
 | `test_serializable_runs_late_row_still_fails[3]` | SERIALIZABLE run 3: a row committed after the snapshot and then moved still fails (40001) |
 | `test_late_row_moved_by_recluster_still_fails` | a row committed after the snapshot and moved by recluster with older rows still fails (40001) |
 | `test_old_row_beside_a_late_row_fails_conservatively` | an old row recluster moved beside a row committed after the snapshot fails too (40001), conservatively |
+| `test_heap_control_kept_flush_row_vacuum_does_not_fail` | heap control (kept flush): a concurrent VACUUM does not make DO NOTHING on a row from a kept flush fail |
+| `test_kept_flush_ids_are_ordered_around_the_snapshot` | premise (kept flush): the writer took its id before a transaction still running at the snapshot, and the flush's block took a newer one (writer < snapshot xmin <= that transaction < block) |
+| `test_kept_flush_row_moved` | premise (kept flush): compact_rewrite moved row 302 to a new row number |
+| `test_do_nothing_skips_a_moved_kept_flush_row` | REPEATABLE READ: DO NOTHING on a row from a kept flush that compact_rewrite moved skips, as heap does, though the flush's block took its id after the snapshot's xmin |
 | `test_merge_small_groups_moved_row_five` | premise: merge_small_groups moved row 5 to a new row number |
 | `test_do_nothing_skips_a_row_merge_small_groups_moved` | DO NOTHING on a row a concurrent merge_small_groups moved skips, as heap does |
 | `test_row_moved_twice_skips` | a row moved twice (compact_rewrite, then recluster) before the insert skips |
@@ -16509,14 +16517,10 @@ Removal proof, on PG 17 in the shell suite: dropping the "sources before the sna
 | `test_key_inserted_after_the_rewrite_in_its_transaction_fails` | a key the rewrite's own transaction inserts after the rewrite fails an older snapshot's DO NOTHING (40001), as on heap |
 | `test_source_group_catalog_row_frozen` | premise: VACUUM (FREEZE) froze the source group's catalog row (its xmin precedes relfrozenxid) |
 | `test_frozen_sources_skip` | DO NOTHING on a moved row whose sources are frozen skips |
-| `test_deleted_after_rewrite_ends_as_heap` | )],
-                 |
-| `test_wrap_cluster_wrote_in_epoch_zero` | ,
-                     |
-| `test_wrap_cluster_reached_epoch_one` | ,
-                     |
-| `test_do_nothing_skips_across_the_wraparound` | ,
-                     |
+| `test_deleted_after_rewrite_ends_as_heap` | a row deleted after the rewrite: DO NOTHING ends as on heap |
+| `test_wrap_cluster_wrote_in_epoch_zero` | premise: the wraparound cluster wrote the table in epoch 0, just below 2^32 |
+| `test_wrap_cluster_reached_epoch_one` | premise: the wraparound cluster is in epoch 1 and still reads the table |
+| `test_do_nothing_skips_across_the_wraparound` | across the xid wraparound, DO NOTHING on a row moved from an epoch-0 group skips |
 | `test_unmoved_conflict_reads_no_more_catalog` | DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3) |
 
 ## 381. test_set_tablespace.py: SET TABLESPACE moves a columnar table
@@ -17826,7 +17830,7 @@ Removal proof on PG 18 with assertions, the same names red in both harnesses: th
 
 ## 408. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table
 
-The twin of `test/system_columns.sh`, with the same 103 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. `INSERT` and `UPDATE ... RETURNING xmin` give the writer's id, at the top and in a savepoint, as an ORM's concurrency token needs. An AFTER ROW trigger's first read finds the row its own statement wrote. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
+The twin of `test/system_columns.sh`, with the same 105 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. `INSERT` and `UPDATE ... RETURNING xmin` give the writer's id, at the top and in a savepoint, as an ORM's concurrency token needs. An AFTER ROW trigger's first read finds the row its own statement wrote. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
 
 Removal proof, measured on PG 18 in both harnesses with the same red sets. Each mutant was a clean build:
 
@@ -17844,6 +17848,7 @@ Removal proof, measured on PG 18 in both harnesses with the same red sets. Each 
 - The reader's id, or the top transaction's, in place of the owner's: 1 red each, the EXCEPTION-block arm and the savepoint arm.
 - No id assigned before the append in `tuple_insert`, `multi_insert` or `tuple_update`: 1 red each, the savepoint, COPY and UPDATE arms. In `tuple_insert` the two kept-flush arms redden too, 3 red.
 - A kept flush (#1360) whose row group does not record the writer's id: 4 red, the kept-flush arms. Recording the top transaction's id instead: 2 red, the two whose writer is a savepoint. A trigger's EXCEPTION block that counts the table flushes the writer's buffer under the block, so the group's own xmin is the block's.
+- A writer in savepoint b inside savepoint a (#2362, OffgridwithJD's S9 on #2354): recording the outermost savepoint below the top transaction in place of the writer reads a's id, 1 red, the nested arm. Recording the top transaction's id, or the block's, or no writer id: it reddens too. Each savepoint writes a heap marker row, and the arm requires b, a and the top transaction to differ, so it is red if b writes no marker or a's marker is written at the top.
 
 The heap controls, the two tripwires and the crash count are never red, because no change to columnar can redden them.
 
@@ -17909,6 +17914,8 @@ The heap controls, the two tripwires and the crash count are never red, because 
 | `test_trigger_kept_flush_savepoint_writer_on_heap_premise` | premise: on heap, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table gives the savepoint's id, not the top transaction's, in a block that commits and in one that rolls back, each the row's later xmin |
 | `test_trigger_kept_flush_savepoint_writer_block_commits_on_columnar` | on columnar, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table, flushing the buffer under the block, gives the savepoint's id, not the top transaction's or the block's, and so does the row's later xmin |
 | `test_trigger_kept_flush_savepoint_writer_block_rolls_back_on_columnar` | on columnar, the same savepoint writer's row read in an EXCEPTION block that then rolls back gives the savepoint's id, not the top transaction's or the aborted block's, and so does the row's later xmin |
+| `test_trigger_kept_flush_nested_savepoint_writer_on_heap_premise` | premise: on heap, the row of a writer in savepoint b inside savepoint a, read in a trigger's EXCEPTION block that counts the table, gives b's id, not a's or the top transaction's, and so does the row's later xmin |
+| `test_trigger_kept_flush_nested_savepoint_writer_block_commits_on_columnar` | on columnar, the row of a writer in savepoint b inside savepoint a, read in a trigger's EXCEPTION block that counts the table, flushing the buffer under the block, gives b's id, not a's, the top transaction's or the block's, and so does the row's later xmin |
 | `test_parallel_seq_scan_premise` | premise: the parallel read of pp_c is a Parallel Seq Scan |
 | `test_parallel_seq_scan_digest` | on columnar, a Parallel Seq Scan gives heap's id:xmin digest |
 | `test_tablesample_premise` | premise: TABLESAMPLE SYSTEM (100) on pp_c is a Sample Scan |
