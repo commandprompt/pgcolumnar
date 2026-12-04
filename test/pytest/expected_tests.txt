@@ -3156,4 +3156,6 @@ guard_tests 931
 # tests it adds to existing files; no cluster test file changed on both sides) = 8392.
 # restated by jdatcmd onto d65b2be2: 8392 + 61 (this branch's tests) = 8453.
 # restated by jdatcmd onto e6bd1775: 8453 + 72 (this branch's tests) = 8525.
-cluster_tests 8525
+# #2101, OffgridwithJD's A2: + 5 in test_system_columns.py (import_arrow, parallel_copy with dedup) and
+# + 2 in test_logical_subscriber.py (the apply worker's xmin) = 8532.
+cluster_tests 8532

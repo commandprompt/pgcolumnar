@@ -5176,6 +5176,8 @@ logical_subscriber	logical_subscriber	insert-only: no apply errors	15;16;17;18;1
 logical_subscriber	logical_subscriber	insert-only: streamed INSERTs applied	15;16;17;18;19	2026-10-21	columnar_tableam.c: pgcolumnar_tuple_insert raises in a logical worker, so streamed INSERTs fail
 logical_subscriber	logical_subscriber	insert-only: the UPDATE is skipped by design, not applied	15;16;17;18;19	2026-10-21	columnar_tableam.c: pgcolumnar_tuple_insert raises in a logical worker, so streamed INSERTs fail
 logical_subscriber	logical_subscriber	it retries rather than giving up, so the subscription is wedged	15;16;17;18;19	2026-10-21	columnar_tableam.c: pgcolumnar_tuple_lock never takes the IsLogicalWorker() branch, so the apply worker gets the generic row-locking error
+logical_subscriber	logical_subscriber	on the subscriber, a columnar row applied by logical replication carries the xmin of the heap row applied with it	15;16;17;18;19	2026-12-04	M0
+logical_subscriber	logical_subscriber	premise: on the subscriber, heap rows from two remote transactions carry two xmins, one per transaction	15;16;17;18;19	never	-
 logical_subscriber	logical_subscriber	premise: the lock fixture really is columnar	15;16;17;18;19	never	-
 logical_subscriber	logical_subscriber	premise: the publisher has logical decoding on	15;16;17;18;19	never	-
 logical_subscriber	logical_subscriber	premise: the subscriber cluster answers	15;16;17;18;19	never	-
@@ -11888,6 +11890,7 @@ system_columns	system_columns	no backend was terminated by a signal while readin
 system_columns	system_columns	on c, an UPDATE guarded by the xmin of a row nobody changed since changes it	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on c, an UPDATE guarded by the xmin read before another transaction updated the row changes nothing	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, a REPEATABLE READ reader reads the same xmin before and after another session's compact_rewrite commits	15;16;17;18;19	2026-12-04	M0;MCAT;MSLOT15
+system_columns	system_columns	on columnar, a repeat parallel_copy with dedup of the same file changes no row's xmin	15;16;17;18;19	2026-12-04	M0
 system_columns	system_columns	on columnar, a row read in the transaction that wrote it carries that transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, after CLUSTER, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, after VACUUM FULL, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
@@ -11917,8 +11920,10 @@ system_columns	system_columns	on columnar, lm_off, xmax, cmin and cmax are 0 on 
 system_columns	system_columns	on columnar, lm_on, a filter on xmin finds exactly the 1000 rows of the second transaction	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, lm_on, every row's xmin is the xmin heap gives the same id	15;16;17;18;19	2026-12-04	M0;MSLOT15
 system_columns	system_columns	on columnar, lm_on, xmax, cmin and cmax are 0 on every row	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15;MX0
+system_columns	system_columns	on columnar, rows loaded by import_arrow carry the xmin of the transaction that called it, as heap's INSERT rows do	15;16;17;18;19	2026-12-04	M0
 system_columns	system_columns	on columnar, rows loaded by import_parquet carry the xmin of the transaction that called it, as heap's INSERT rows do	15;16;17;18;19	2026-12-04	M0
 system_columns	system_columns	on columnar, rows loaded by parallel_copy carry the xmins of the worker transactions that committed them, never the aborted caller's	15;16;17;18;19	2026-12-04	M0
+system_columns	system_columns	on columnar, rows loaded by parallel_copy with dedup carry the xmins of committed worker transactions, never the aborted caller's	15;16;17;18;19	2026-12-04	M0
 system_columns	system_columns	on columnar, rows written in released savepoints carry each subtransaction's xmin, as heap's do	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, seq, a filter on xmin finds exactly the 1000 rows of the second transaction	15;16;17;18;19	2026-12-04	M0
 system_columns	system_columns	on columnar, seq, every row's xmin is the xmin heap gives the same id	15;16;17;18;19	2026-12-04	M0
@@ -11935,6 +11940,7 @@ system_columns	system_columns	premise: cluster_hilbert rewrote the row groups of
 system_columns	system_columns	premise: compact_rewrite rewrote the row groups of its table	15;16;17;18;19	never	-
 system_columns	system_columns	premise: heap's rows carry three xmins, one for each writing transaction	15;16;17;18;19	never	-
 system_columns	system_columns	premise: heap's three single-row statements of one transaction share one xmin	15;16;17;18;19	never	-
+system_columns	system_columns	premise: import_arrow loaded 100 rows into columnar	15;16;17;18;19	never	-
 system_columns	system_columns	premise: import_parquet loaded 100 rows into columnar	15;16;17;18;19	never	-
 system_columns	system_columns	premise: merge_small_groups rewrote the row groups of its table	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap and on columnar, the row of a rolled-back savepoint is gone	15;16;17;18;19	never	-
@@ -11942,6 +11948,7 @@ system_columns	system_columns	premise: on heap, VACUUM FULL keeps a row's xmin	1
 system_columns	system_columns	premise: on heap, a filter on xmin finds exactly the 1000 rows of the second transaction	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, an UPDATE that changes no value still gives the row a new xmin	15;16;17;18;19	never	-
 system_columns	system_columns	premise: on heap, the four rows written at the top, in s, in t after ROLLBACK TO, and in u carry four xmins	15;16;17;18;19	never	-
+system_columns	system_columns	premise: parallel_copy with dedup loaded 2000 rows through more than one worker transaction, and the caller aborted	15;16;17;18;19	never	-
 system_columns	system_columns	premise: parallel_copy's 2000 rows outlive the caller's ROLLBACK, loaded through more than one worker transaction	15;16;17;18;19	never	-
 system_columns	system_columns	premise: pgcolumnar.vacuum rewrote the row groups of its table	15;16;17;18;19	never	-
 system_columns	system_columns	premise: recluster merges mc's three groups, each from its own transaction, into one	15;16;17;18;19	never	-

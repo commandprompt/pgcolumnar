@@ -190,6 +190,39 @@ check "on columnar, rows loaded by import_parquet carry the xmin of the transact
 	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM c WHERE id BETWEEN 8001 AND 8100;")" \
 	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM h WHERE id BETWEEN 8001 AND 8100;")"
 
+# --- import_arrow: the same, from an Arrow IPC file
+psql_run "SELECT pgcolumnar.export_arrow('sc_src', '$PGC_WORKDIR/sc_src.arrow');" >/dev/null
+psql_run "CREATE TABLE ca (id int, v int) USING pgcolumnar;" >/dev/null
+psql_run "BEGIN;
+INSERT INTO h SELECT g + 2000, g FROM generate_series(8001, 8100) g;
+SELECT pgcolumnar.import_arrow('ca', '$PGC_WORKDIR/sc_src.arrow');
+COMMIT;" >/dev/null
+check "premise: import_arrow loaded 100 rows into columnar" "$(q "SELECT count(*) FROM ca;")" "100"
+check "on columnar, rows loaded by import_arrow carry the xmin of the transaction that called it, as heap's INSERT rows do" \
+	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM ca;")" \
+	"$(q "SELECT string_agg(DISTINCT xmin::text, ',') FROM h WHERE id BETWEEN 10001 AND 10100;")"
+
+# --- parallel_copy with dedup (#403): the same commit-on-its-own rule, and a repeat
+# load of the same file is skipped, so it changes no row's xmin
+seq 1 2000 | awk '{print $1","$1}' > "$PGC_WORKDIR/sc_pd.csv"
+psql_run "CREATE TABLE cd (id int, v int) USING pgcolumnar;" >/dev/null
+pdout="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt 2>&1 <<SQL
+BEGIN;
+SELECT txid_current();
+SELECT pgcolumnar.parallel_copy('cd', '$PGC_WORKDIR/sc_pd.csv', 4, true, 'csv');
+ROLLBACK;
+SQL
+)"
+pdcaller="$(sed -n 1p <<<"$pdout")"
+pdbefore="$(q "SELECT md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) FROM cd;")"
+psql_run "SELECT pgcolumnar.parallel_copy('cd', '$PGC_WORKDIR/sc_pd.csv', 4, true, 'csv');" >/dev/null 2>&1
+check "premise: parallel_copy with dedup loaded 2000 rows through more than one worker transaction, and the caller aborted" \
+	"$(q "SELECT count(*) FROM cd;")|$(q "SELECT count(DISTINCT xmin::text) > 1 FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('cd');")|$(q "SELECT pg_xact_status('$pdcaller'::xid8);")" "2000|t|aborted"
+check "on columnar, rows loaded by parallel_copy with dedup carry the xmins of committed worker transactions, never the aborted caller's" \
+	"$(q "SELECT bool_and(pg_xact_status(xmin::text::xid8) = 'committed') || '|' || bool_or(xmin::text = '$pdcaller') FROM cd;")" "true|false"
+check "on columnar, a repeat parallel_copy with dedup of the same file changes no row's xmin" \
+	"$(q "SELECT count(*) || '|' || md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) FROM cd;")" "2000|$pdbefore"
+
 # --- statements that do not rewrite the rows leave xmin alone ------------------------
 d0="$(q "${XS//@/c}")"
 psql_run "SELECT pgcolumnar.set_options('c', compression => 'lz4'); ALTER TABLE c RENAME COLUMN v TO w; ALTER TABLE c RENAME COLUMN w TO v;"

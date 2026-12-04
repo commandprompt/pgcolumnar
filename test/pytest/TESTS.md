@@ -11813,6 +11813,8 @@ One check per test, each by the shell's name, every reading a value from a modul
 | `test_insert_only_streamed_inserts_applied` | insert-only: streamed INSERTs applied |
 | `test_insert_only_the_update_is_skipped_by_design` | insert-only: the UPDATE is skipped by design, not applied |
 | `test_insert_only_no_apply_errors` | insert-only: no apply errors |
+| `test_the_subscribers_heap_rows_carry_one_xmin_per_remote_transaction` | premise: on the subscriber, heap rows from two remote transactions carry two xmins, one per transaction |
+| `test_an_applied_columnar_row_carries_the_xmin_of_its_heap_twin` | on the subscriber, a columnar row applied by logical replication carries the xmin of the heap row applied with it (#2101; red on main's source, which raises 0A000) |
 | `test_the_second_subscription_synced_before_the_update` | the second subscription synced before the UPDATE |
 | `test_the_apply_error_names_logical_replication` | the error names logical replication, not row locking |
 | `test_the_apply_error_does_not_say_only_row_locking` | the error does NOT say only 'row locking is not supported' |
@@ -17510,11 +17512,11 @@ After the #2340 review, a claimed length is also compared with what its field ca
 
 ## 400. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table
 
-The twin of `test/system_columns.sh`, with the same 72 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. The `parallel_copy` arm needs `max_prepared_transactions`, which the suite sets.
+The twin of `test/system_columns.sh`, with the same 77 check names (#2101). Reading `xmin`, `xmax`, `cmin` or `cmax` from a columnar table raised 0A000 "cannot retrieve a system column in this context". Every scan raised it, the custom scan too. Each check compares a columnar table with a heap table that went through the same statements. `xmin` must be the transaction or subtransaction that wrote the row, read under the scan's own snapshot. After a full rewrite it must be the rewriter's, after a merge the newest merged `xmin`, and after `compact_rewrite` the row's own. `xmax`, `cmin` and `cmax` must be 0. The writers are compared too: `import_parquet` and `import_arrow` give the caller's `xmin`, and `parallel_copy`, with or without dedup, gives its committed worker transactions'. The `parallel_copy` arms need `max_prepared_transactions`, which the suite sets.
 
 Removal proof, measured on PG 18 in both harnesses with the same red sets. Each mutant was a clean build:
 
-- Main's source (M0): 40 red.
+- Main's source (M0): 43 red. No premise is among them.
 - Group xmins read under the catalog snapshot, not the scan's: 1 red, the REPEATABLE READ arm.
 - `HeapTupleHeaderGetXmin` instead of the raw xmin: 1 red, the frozen row group.
 - `source_xmin` ignored: 5 red, the three merging verbs, `compact_rewrite` and the recluster arm.
@@ -17548,6 +17550,11 @@ The heap controls, the two tripwires and the crash count are never red, because 
 | `test_parallel_copy_rows_carry_the_workers_xmins` | on columnar, rows loaded by parallel_copy carry the xmins of the worker transactions that committed them, never the aborted caller's |
 | `test_import_parquet_premise` | premise: import_parquet loaded 100 rows into columnar |
 | `test_import_parquet_rows_carry_the_callers_xmin` | on columnar, rows loaded by import_parquet carry the xmin of the transaction that called it, as heap's INSERT rows do |
+| `test_import_arrow_premise` | premise: import_arrow loaded 100 rows into columnar |
+| `test_import_arrow_rows_carry_the_callers_xmin` | on columnar, rows loaded by import_arrow carry the xmin of the transaction that called it, as heap's INSERT rows do |
+| `test_parallel_copy_dedup_premise` | premise: parallel_copy with dedup loaded 2000 rows through more than one worker transaction, and the caller aborted |
+| `test_parallel_copy_dedup_rows_carry_the_workers_xmins` | on columnar, rows loaded by parallel_copy with dedup carry the xmins of committed worker transactions, never the aborted caller's |
+| `test_parallel_copy_dedup_repeat_changes_no_xmin` | on columnar, a repeat parallel_copy with dedup of the same file changes no row's xmin |
 | `test_set_options_and_rename_keep_xmin` | on columnar, set_options, RENAME COLUMN and a VACUUM FULL of pgcolumnar.row_group leave every row's xmin as it was |
 | `test_repeatable_read_premise` | premise: another session's compact_rewrite rewrote groups of c while the reader's transaction was open |
 | `test_repeatable_read_keeps_its_xmin` | on columnar, a REPEATABLE READ reader reads the same xmin before and after another session's compact_rewrite commits |

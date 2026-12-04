@@ -337,6 +337,72 @@ def test_import_parquet_rows_carry_the_callers_xmin(sc, files_dir, expect):
                 "on columnar, rows loaded by import_parquet carry the xmin of the transaction that called it, as heap's INSERT rows do")
 
 
+@functools.lru_cache(maxsize=None)
+def _more_loads(dsn, d):
+    """import_arrow, and parallel_copy with dedup (#403) plus its skipped repeat."""
+    _loads(dsn, d)
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"SELECT pgcolumnar.export_arrow('sc_src', '{d}/sc_src.arrow')")
+        c.execute("CREATE TABLE ca (id int, v int) USING pgcolumnar")
+        c.execute("CREATE TABLE cd (id int, v int) USING pgcolumnar")
+    with psycopg.connect(dsn) as c:
+        c.execute("INSERT INTO h SELECT g + 2000, g FROM generate_series(8001, 8100) g")
+        c.execute(f"SELECT pgcolumnar.import_arrow('ca', '{d}/sc_src.arrow')")
+        c.commit()
+    csv = f"{d}/sc_pd.csv"
+    with open(csv, "w") as fh:
+        fh.write("".join(f"{i},{i}\n" for i in range(1, 2001)))
+    with psycopg.connect(dsn) as c:
+        caller = str(c.execute("SELECT txid_current()").fetchone()[0])
+        c.execute(f"SELECT pgcolumnar.parallel_copy('cd', '{csv}', 4, true, 'csv')")
+        c.rollback()
+    before = _one(dsn, "SELECT md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) FROM cd")
+    try:
+        with psycopg.connect(dsn, autocommit=True) as c:
+            c.execute(f"SELECT pgcolumnar.parallel_copy('cd', '{csv}', 4, true, 'csv')")
+    except psycopg.Error:
+        pass    # the shell ignores the repeat's outcome too; the arm reads the rows
+    return caller, before
+
+
+def test_import_arrow_premise(sc, files_dir, expect):
+    _more_loads(sc["dsn"], str(files_dir))
+    expect.text(_one(sc["dsn"], "SELECT count(*) FROM ca"), "100",
+                "premise: import_arrow loaded 100 rows into columnar")
+
+
+def test_import_arrow_rows_carry_the_callers_xmin(sc, files_dir, expect):
+    _more_loads(sc["dsn"], str(files_dir))
+    expect.text(_one(sc["dsn"], "SELECT string_agg(DISTINCT xmin::text, ',') FROM ca"),
+                _one(sc["dsn"], XD.format(t="h", lo=10001, hi=10100)),
+                "on columnar, rows loaded by import_arrow carry the xmin of the transaction that called it, as heap's INSERT rows do")
+
+
+def test_parallel_copy_dedup_premise(sc, files_dir, expect):
+    caller, _ = _more_loads(sc["dsn"], str(files_dir))
+    groups = ("SELECT count(DISTINCT xmin::text) > 1 FROM pgcolumnar.row_group "
+              "WHERE storage_id = pgcolumnar.get_storage_id('cd')")
+    got = (f"{_one(sc['dsn'], 'SELECT count(*) FROM cd')}|{_one(sc['dsn'], groups)}|"
+           f"{_one(sc['dsn'], f'SELECT pg_xact_status({caller!r}::xid8)')}")
+    expect.text(got, "2000|t|aborted",
+                "premise: parallel_copy with dedup loaded 2000 rows through more than one worker transaction, and the caller aborted")
+
+
+def test_parallel_copy_dedup_rows_carry_the_workers_xmins(sc, files_dir, expect):
+    caller, _ = _more_loads(sc["dsn"], str(files_dir))
+    got = _one(sc["dsn"], "SELECT bool_and(pg_xact_status(xmin::text::xid8) = 'committed') || '|' || "
+                          f"bool_or(xmin::text = '{caller}') FROM cd")
+    expect.text(got, "true|false",
+                "on columnar, rows loaded by parallel_copy with dedup carry the xmins of committed worker transactions, never the aborted caller's")
+
+
+def test_parallel_copy_dedup_repeat_changes_no_xmin(sc, files_dir, expect):
+    _, before = _more_loads(sc["dsn"], str(files_dir))
+    expect.text(_one(sc["dsn"], "SELECT count(*) || '|' || md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) FROM cd"),
+                f"2000|{before}",
+                "on columnar, a repeat parallel_copy with dedup of the same file changes no row's xmin")
+
+
 # ---- statements that do not rewrite the rows leave xmin alone
 def test_set_options_and_rename_keep_xmin(sc, expect):
     dsn = sc["dsn"]
