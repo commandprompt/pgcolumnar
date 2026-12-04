@@ -256,11 +256,18 @@ def test_a_name_defined_in_two_files_is_caught(tmp_path, expect):
                 "a name defined in two files is named, not passed over")
 
 
-ROW = re.compile(r"^\| `test_\w+` \|.*$", re.M)
+ROW = re.compile(r"^\| `[^`]+`.*\|.*$", re.M)
 
 
 def table_rows(doc_path):
-    """-> every test's table row in the document, whole and in order, repeats kept.
+    """-> every table row whose first cell starts with a backticked name, whole
+    and in order, repeats kept.
+
+    Any such first cell, not only one `test_` name: a cell may hold several names
+    (`test_over_lz4_int64`, `test_over_lz4_wide`, two of the three rows #2355
+    moved), a name and a note, a file, or a helper's signature. Header and
+    separator lines start with no backtick and are left out; they repeat by
+    design.
 
     The whole row, not just its name: a test with several checks may take one row
     per check, its name repeated with a different description (sections 354, 355
@@ -287,14 +294,17 @@ def test_no_row_appears_twice_in_the_document(expect):
 def test_a_row_that_appears_twice_is_caught(tmp_path, expect):
     """The removal proof, through the same helper and rule as the real arm."""
     doc = tmp_path / "DOC.md"
-    body = ("| `test_alpha` | one |\n| `test_beta` | first check |\n| `test_beta` | second check |\n"
-            "\nprose about `test_alpha`\n")
-    doc.write_text(body + "| `test_alpha` | one |\n")
-    expect.text(" / ".join(_duplicated_names(table_rows(doc))), "| `test_alpha` | one |",
-                "a row that appears twice is named")
+    body = ("| name | asserts |\n| --- | --- |\n"
+            "| `test_alpha` | one |\n| `test_beta` | first check |\n| `test_beta` | second check |\n"
+            "| `test_gamma`, `test_delta` | pair |\n"
+            "\nprose about `test_alpha`\n\n| name | asserts |\n| --- | --- |\n")
+    doc.write_text(body + "| `test_alpha` | one |\n| `test_gamma`, `test_delta` | pair |\n")
+    expect.text(" / ".join(_duplicated_names(table_rows(doc))),
+                "| `test_alpha` | one | / | `test_gamma`, `test_delta` | pair |",
+                "a row that appears twice is named, a cell of several names included")
     doc.write_text(body)
     expect.text(" / ".join(_duplicated_names(table_rows(doc))) or "none", "none",
-                "control: one row per check under a repeated name, and prose naming a test again, are clean")
+                "control: one row per check under a repeated name, a repeated table header, and prose naming a test again, are clean")
 
 
 def test_the_document_states_no_totals_for_a_merge_to_get_wrong(expect):
