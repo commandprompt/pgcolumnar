@@ -481,17 +481,19 @@ check "REINDEX after a committed delete of most rows reclaims their entries, as 
 	"$(ix_reclaim pgcolumnar)|$(ix_reclaim heap)|$(q "SET enable_seqscan = off; SELECT count(*) FROM ix_pgcolumnar WHERE a > 0;" | tail -1)" \
 	"reclaimed|reclaimed|10000"
 
-# ---- documented refusals (#1341 items 44, 51, 77) ----------------------------------
+# ---- CREATE INDEX CONCURRENTLY (#2099) ------------------------------------------------
 #
-# Each is refused where it is chosen, as limitations.md says, and refused cleanly:
-# nothing is left changed by the attempt.
-rf_count() { q "SELECT count(*) || '|' || sum(a) FROM rf"; }
-psql_run "CREATE TABLE rf (a int) USING pgcolumnar; INSERT INTO rf SELECT g FROM generate_series(1, 5000) g;"
-# Unlogged tables were refused here too, until #2105; test/unlogged.sh has them.
-# ALTER TABLE ... SET TABLESPACE moves a columnar table since #2102: set_tablespace.sh.
-# A failed concurrent build leaves its index behind, marked invalid, as core does for
-# any CREATE INDEX CONCURRENTLY that fails after its first phase.
-check "CREATE INDEX CONCURRENTLY is refused (0A000), and the index it leaves is marked invalid" \
-	"$(state "CREATE INDEX CONCURRENTLY rf_cic ON rf (a)")|$(q "SELECT indisvalid FROM pg_index WHERE indexrelid = 'rf_cic'::regclass")" "0A000|f"
+# The documented refusals (#1341 items 44, 51, 77) are all gone: unlogged tables until
+# #2105 (test/unlogged.sh), ALTER TABLE ... SET TABLESPACE until #2102
+# (set_tablespace.sh). CREATE INDEX CONCURRENTLY was refused in the index_validate_scan
+# callback until #2099, and left an invalid index behind. Its line is now the contract
+# that the callback holds: the build leaves a valid index that an index-only scan
+# answers through. test/index_concurrently.sh has the writes in each phase.
+psql_run "CREATE TABLE rf (a int) USING pgcolumnar; INSERT INTO rf SELECT g FROM generate_series(1, 5000) g;
+          DELETE FROM rf WHERE a % 7 = 0;"
+RF_IOS="SET enable_seqscan = off; SET enable_bitmapscan = off; SET pgcolumnar.enable_custom_scan = off;"
+check "CREATE INDEX CONCURRENTLY on a columnar table leaves a valid index, and an index-only scan through it counts every row" \
+	"$(state "CREATE INDEX CONCURRENTLY rf_cic ON rf (a)")|$(q "SELECT indisvalid FROM pg_index WHERE indexrelid = 'rf_cic'::regclass")|$(q "$RF_IOS EXPLAIN (COSTS OFF) SELECT count(*) FROM rf WHERE a > 0" | grep -oE 'Index Only Scan using [a-z_]+' | head -1)|$(q "$RF_IOS SELECT count(*) FROM rf WHERE a > 0" | tail -1)" \
+	"ok|t|Index Only Scan using rf_cic|4286"
 
 pgc_summary

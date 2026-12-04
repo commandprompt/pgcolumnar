@@ -404,18 +404,29 @@ def _temporal_fixtures(pa, out):
     _write_stream(pa, out / "tu_struct_ns.arrows", pa.table({"v": st}))
 
 
-def test_the_refusals_and_every_temporal_carrier(pgc_conn, server_dir, expect):
-    pa = expect.require_module("pyarrow", name="reject dictionary-encoded file")
+def test_a_dictionary_encoded_file_imports(pgc_conn, server_dir, expect):
+    """The reader refused a DictionaryBatch with 0A000 until #2117; it decodes it now.
+    A test of its own, so a red here does not hide the compressed arm's."""
+    pa = expect.require_module(
+        "pyarrow", name="a dictionary-encoded file imports its values, where it was refused with 0A000 (#2117)")
     if pa is None:
         return
     conn = pgc_conn
-
     _write_stream(pa, server_dir / "dict.arrows", pa.table({"c": pa.array(["a", "b", "a", "b"]).dictionary_encode()}))
     _run(conn, "CREATE TABLE ri_d (c text) USING pgcolumnar")
-    expect.text(_refusal(conn, f"SELECT pgcolumnar.import_arrow('ri_d', '{server_dir / 'dict.arrows'}')"),
-                "0A000 columnar.import_arrow does not support dictionary-encoded Arrow files",
-                "reject dictionary-encoded file")
+    expect.text(_refusal(conn, f"SELECT pgcolumnar.import_arrow('ri_d', '{server_dir / 'dict.arrows'}')")
+                + f"|{_one(conn, 'SELECT string_agg(c, chr(44) ORDER BY c) FROM ri_d')}",
+                "ok|a,a,b,b",
+                "a dictionary-encoded file imports its values, where it was refused with 0A000 (#2117)")
 
+
+def test_a_compressed_body_imports(pgc_conn, server_dir, expect):
+    """Refused with 0A000 until #2117; decompressed now."""
+    pa = expect.require_module(
+        "pyarrow", name="a compressed record-batch body imports its values, where it was refused with 0A000 (#2117)")
+    if pa is None:
+        return
+    conn = pgc_conn
     codec = next((c for c in ("zstd", "lz4") if pa.Codec.is_available(c)), None)
     zipf = server_dir / "compressed.arrows"
     if codec:
@@ -425,9 +436,16 @@ def test_the_refusals_and_every_temporal_carrier(pgc_conn, server_dir, expect):
     expect.text("codec" if codec in ("zstd", "lz4") else f"none ({codec})", "codec",
                 "premise: this pyarrow writes a compressed body (zstd or lz4)")
     expect.text(_refusal(conn, f"SELECT pgcolumnar.import_arrow('ri_z', '{zipf}')")
-                + f"|{_one(conn, 'SELECT count(*) FROM ri_z')}",
-                "0A000 columnar.import_arrow does not support compressed Arrow bodies|0",
-                "reject a compressed record-batch body")
+                + f"|{_one(conn, 'SELECT count(*) || chr(47) || sum(a) FROM ri_z')}",
+                "ok|1000/499500",
+                "a compressed record-batch body imports its values, where it was refused with 0A000 (#2117)")
+
+
+def test_the_refusals_and_every_temporal_carrier(pgc_conn, server_dir, expect):
+    pa = expect.require_module("pyarrow", name="premise: the exporter's own timestamp unit still imports correctly")
+    if pa is None:
+        return
+    conn = pgc_conn
 
     _temporal_fixtures(pa, server_dir)
 

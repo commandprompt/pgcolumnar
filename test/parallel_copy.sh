@@ -1567,13 +1567,18 @@ check "parallel_copy refuses a missing file for a single table with a primary ke
 check "control: parallel_copy gives a missing file for a single table with a primary key and 1 worker 58P01 (#2209)" \
 	"$(PGOPTIONS='-c statement_timeout=10s' remote_refusal "SELECT pgcolumnar.parallel_copy('t_uk'::regclass, '$DATADIR/nope.txt', 1)")" \
 	"58P01 could not open file \"$DATADIR/nope.txt\" for reading: No such file or directory | no hint"
-# An invalid unique index counts too. CREATE UNIQUE INDEX CONCURRENTLY fails on
-# a columnar table and leaves the index invalid but ready, and a ready unique
-# index still checks every insert, so two loaders would wait on each other. The
-# keys are distinct, so a load that is not refused would succeed. CONCURRENTLY
-# cannot run in a transaction block, so it runs as a statement of its own.
+# An invalid unique index counts too. A CREATE UNIQUE INDEX CONCURRENTLY that
+# fails after its index became ready leaves it invalid but ready, and a ready
+# unique index still checks every insert, so two loaders would wait on each
+# other. The build is cancelled by statement_timeout while
+# pgcolumnar.validate_hold_ms holds its validate pass, which runs once the index
+# is ready (before #2099 every CONCURRENTLY build on a columnar table failed
+# there on its own). The table is empty and the file's keys are distinct, so a
+# load that is not refused would succeed. CONCURRENTLY cannot run in a
+# transaction block, so it runs as a statement of its own.
 psql_run "CREATE TABLE t_uv (id int, txt text) USING pgcolumnar;" >/dev/null
-q "CREATE UNIQUE INDEX CONCURRENTLY t_uv_id ON t_uv (id)" >/dev/null
+PGOPTIONS='-c pgcolumnar.validate_hold_ms=10000 -c statement_timeout=1s' \
+	q "CREATE UNIQUE INDEX CONCURRENTLY t_uv_id ON t_uv (id)" >/dev/null 2>&1
 check "premise: CREATE UNIQUE INDEX CONCURRENTLY leaves a columnar table an invalid, ready unique index (#2080)" \
 	"$(q "SELECT concat_ws('|', indisunique, indisvalid, indisready) FROM pg_index WHERE indrelid = 't_uv'::regclass")" "t|f|t"
 check "parallel_copy refuses a single table with an invalid unique index and 2 workers with 0A000 (#2080)" \

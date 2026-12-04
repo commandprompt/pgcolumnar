@@ -1018,9 +1018,14 @@ fit `max_worker_processes`. See
 [the SQL reference](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-compression-text-default-snappy-compression_level-integer-default-null-dictionary-boolean-default-true-returns-bigint)
 for how many fit.
 
+To read the partition columns of a Hive layout without naming them, set
+`hive_partitioning 'true'` and leave out `partition_columns`. Or call
+`read_parquet(path, hive_partitioning => true)`. Each declared column whose name
+is a `key=value` directory below the path reads its value from there (#2107).
+
 **Tuning.** Project only the columns you need, because the reader reads only those
-columns. A predicate on a `partition_columns` column removes whole files before
-they open. `EXPLAIN (ANALYZE)` reports `Files Pruned` and the row groups read and
+columns. A predicate on a partition column, declared or inferred with
+`hive_partitioning`, removes whole files before they open. `EXPLAIN (ANALYZE)` reports `Files Pruned` and the row groups read and
 skipped.
 
 **Permissions.** Reading needs the `pg_read_server_files` role, and
@@ -1036,7 +1041,10 @@ SELECT pgcolumnar.export_arrow('events', '/data/events.arrows');
 SELECT pgcolumnar.import_arrow('events', '/data/events.arrows');
 ```
 
-`import_arrow` reads a file in the IPC file format, or Feather v2, the same way:
+`import_arrow` reads a file in the IPC file format, or Feather v2, the same way.
+It reads a body compressed with LZ4 or ZSTD, and a dictionary-encoded column.
+So the default output of `pyarrow.feather.write_feather` imports as written, and
+so does a pandas categorical column:
 
 <!-- doc-run: needs: an Arrow IPC file or Feather v2 file -->
 ```sql

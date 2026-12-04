@@ -3132,21 +3132,28 @@ guard_tests 931
 # the function's query is a Parallel Seq Scan in workers, and the UPDATE calling it runs and answers as serially.
 # restated after the merge of origin/main 8483d495 (#2300, #2302, #2308): 7032 + 2 = 7034.
 # restated after the merge of origin/main 4dde928f (#2305, #2307): 7063 + 2 = 7065.
+# cluster_tests 8145 -> 8187 for #2107's 42 tests in the new test_parquet_hive_partitioning.py: Hive partition columns
+# inferred from the path by read_parquet(path, hive_partitioning) and the foreign table option (pyarrow md5s, percent
+# decoding, the null marker, a bad cast naming the file, a missing key, a key colliding with a file column, a key above
+# the glob's root, with and without a backslash escape, pruning on inferred columns, the s3:// prefix and glob), by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8187 -> 8197 for #2107's 10 tests in test_parquet_hive_partitioning.py under #2109's binding: an
+# inferred partition column under name binding with the list in another order, match_by name_ci and position with
+# hive_partitioning, the foreign table with both options, and the partition-key collision under name and name_ci,
+# by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8197 -> 8201 for #2338 B1: 4 in test_objstore_listing.py, an exact S3:// key read through
+# read_parquet (one more parameter), with hive_partitioning on, through a foreign table, and the HV004 refusal of an
+# exact-key root's own dt= under S3:// as under s3://. By collection.
+# cluster_tests 8201 -> 8205 for the #2338 review: 4 in test_objstore_listing.py, a plain HTTP fixture premise and an
+# exact HTTP:// key read with hive off, with hive on, and refused 42703 with dt listed, under HTTP:// and Http:// as
+# under http://. By collection.
 # cluster_tests 8145 -> 8274 for #2319's 129 tests in the new test_cursor_rewrite_in_use.py: two premises, an
 # arm per verb that it runs and moves or drops rows with no cursor open (9), for each of nine verbs under four cursor shapes a plan premise,
 # the 55006 refusal and the refusal naming the table (108), a CLOSE control per verb (9) and the crash count, by
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 8145 -> 8161 for #2337's 16 tests in the new test_partitioned_entry_points.py: stats, sort_status,
-# maintenance_due, analyze and expire on a partitioned table refused with 42809 and a hint, their premises on the
-# partition, the privilege checks first, and a parent USING pgcolumnar with a retention default. By collection over
-# the cluster files (the complement of NO_CLUSTER): 8161 tests collected.
-# cluster_tests 8161 -> 8166 for the review of #2347: test_partitioned_entry_points.py collects 21 (was 16), a
-# verb-free hint, an expired row under every refused expire, and a parent USING pgcolumnar with no retention default.
-# cluster_tests 8166 -> 8169 for #2347's B1 round: test_partitioned_entry_points.py collects 24 (a partitioned index
-# and a view keep the old refusal, and a premise on their relkinds).
-# restated after the merge of origin/main adff2e31 (#2346): 8274 + 24 (test_partitioned_entry_points.py) = 8298.
-# cluster_tests 8298 -> 8354 for #2348: test_partitioned_entry_points.py collects 80 (was 24), the 14 verbs and
-# exports on a heap parent, on a parent USING pgcolumnar, with a refused role and on a plain heap table.
-# cluster_tests 8354 -> 8363 for #2351's review: test_projection_privilege.py collects 17 (was 12), the write helpers refuse a
-# non-owner holding every DML grant, and test_partitioned_entry_points.py collects 84 (was 80), drop_projection.
-cluster_tests 8363
+# restated after the merge of origin/main adff2e31 (#2346): 8205 + 129 = 8334.
+# restated after the merge of origin/main 6c098a75 (#2338): 8334 + 58 (#2341's test_index_concurrently.py and the
+# tests it adds to existing files; no cluster test file changed on both sides) = 8392.
+# restated by jdatcmd onto d65b2be2: 8392 + 61 (this branch's tests) = 8453.
+# restated by jdatcmd onto e6bd1775: 8453 + 89 (this branch's tests) = 8542.
+cluster_tests 8542

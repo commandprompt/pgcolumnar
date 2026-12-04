@@ -26,6 +26,8 @@ python3 -c 'import pyarrow' 2>/dev/null || pgc_skip pyarrow "pyarrow is required
 S3_PORT="$(pgc_pick_free_port "$PGC_AUX_PORT_LO" "$PGC_AUX_PORT_HI")"
 S3_LOG="$PGC_WORKDIR/s3.log"
 SRV_PID=""
+HTTP_PORT="$(pgc_pick_free_port "$PGC_AUX_PORT_LO" "$PGC_AUX_PORT_HI")"
+HTTP_SRV_PID=""
 AKID="PGCTESTKEYID"
 SECRET="pgctest-secret-shhh"
 REGION="pgc-test-1"
@@ -33,6 +35,7 @@ BUCKET="pgc-bucket"
 
 listing_teardown() {
 	[ -n "$SRV_PID" ] && kill "$SRV_PID" 2>/dev/null
+	[ -n "$HTTP_SRV_PID" ] && kill "$HTTP_SRV_PID" 2>/dev/null
 	pgc_teardown
 }
 trap listing_teardown EXIT INT TERM
@@ -179,6 +182,14 @@ for _ in $(seq 1 50); do
 	grep -q READY "$PGC_WORKDIR/s3_server.out" 2>/dev/null && break; sleep 0.1
 done
 check "premise: fixture up" "$(grep -c READY "$PGC_WORKDIR/s3_server.out" 2>/dev/null)" "1"
+# the same directory over plain, unsigned HTTP, for the http:// exact-key arms
+python3 "$(dirname "${BASH_SOURCE[0]}")/objstore_http_server.py" \
+	--dir "$PGC_WORKDIR" --port "$HTTP_PORT" --log "$PGC_WORKDIR/http.log" > "$PGC_WORKDIR/http_server.out" 2>&1 &
+HTTP_SRV_PID=$!
+for _ in $(seq 1 50); do
+	grep -q READY "$PGC_WORKDIR/http_server.out" 2>/dev/null && break; sleep 0.1
+done
+check "premise: the plain HTTP fixture is up" "$(grep -c READY "$PGC_WORKDIR/http_server.out" 2>/dev/null)" "1"
 
 pg_restart_env "AWS_ENDPOINT_URL='http://127.0.0.1:$S3_PORT'" \
 	"AWS_ACCESS_KEY_ID='$AKID'" "AWS_SECRET_ACCESS_KEY='$SECRET'" "AWS_REGION='$REGION'" \
@@ -233,6 +244,7 @@ check "prefix glb/ still skips _b.parquet and .h.parquet below it" \
 # The module accepts an upper-case scheme and lists keys back as s3://, so the
 # scheme is compared without case, for a prefix and for a pattern alike.
 rpqu() { qe "SELECT count(*), sum(id) FROM pgcolumnar.read_parquet('S3://$BUCKET/$1') AS t(id int8);" | tr '|' ' '; }
+rpqu_hive() { qe "SELECT count(*), sum(id) FROM pgcolumnar.read_parquet('S3://$BUCKET/$1', hive_partitioning => true) AS t(id int8);" | tr '|' ' '; }
 check "an upper-case scheme prefix S3://.../_landing/ reads as s3:// does" \
 	"$(rpqu _landing/)" "3 6"
 check "an upper-case scheme glob S3://.../_landing/*.parquet matches as s3:// does" \
@@ -242,6 +254,32 @@ check "an upper-case scheme glob S3://.../_landing/*.parquet matches as s3:// do
 # not a.parquet.
 check "an upper-case scheme glob S3://.../glb/[A_]*.parquet is case-sensitive after the scheme" \
 	"$(rpqu 'glb/[A_]*.parquet')" "5 60"
+# An exact key is read as written, with no LIST, so its file path keeps the
+# upper-case scheme while the partition root folds it. Root and file must compare
+# on the scheme without case, or a read with hive off fails on the hint's check.
+check "an upper-case scheme exact key S3://.../_landing/a.parquet reads as s3:// does" \
+	"$(rpqu _landing/a.parquet)" "3 6"
+# With hive_partitioning on, the path's root is compared strictly, as a column
+# is read from it: the scheme must still compare without case.
+check "with hive_partitioning on, an upper-case scheme exact key S3://.../hive/dt=2026-01-01/part.parquet reads as s3:// does" \
+	"s3 $(qe "SELECT count(*), sum(id) FROM pgcolumnar.read_parquet('s3://$BUCKET/hive/dt=2026-01-01/part.parquet', hive_partitioning => true) AS t(id int8);" | tr '|' ' '), S3 $(rpqu_hive 'hive/dt=2026-01-01/part.parquet')" \
+	"s3 3 6, S3 3 6"
+
+# An http(s):// exact key goes through the same comparison: its scheme folds in
+# the root and not in the file path, so only http:// itself was ever covered.
+HKEY="127.0.0.1:$HTTP_PORT/$BUCKET/hive/dt=2026-01-01/part.parquet"
+rph() {	# rph SCHEME HIVE -> rows and sum of the exact key read through SCHEME
+	qe "SELECT count(*), sum(id) FROM pgcolumnar.read_parquet('$1://$HKEY', hive_partitioning => $2) AS t(id int8);" | tr '|' ' '
+}
+check "an upper-case scheme exact key HTTP://.../hive/dt=2026-01-01/part.parquet reads as http:// does, with hive_partitioning off" \
+	"http $(rph http false), HTTP $(rph HTTP false), Http $(rph Http false)" "http 3 6, HTTP 3 6, Http 3 6"
+check "an upper-case scheme exact key HTTP://.../hive/dt=2026-01-01/part.parquet reads as http:// does, with hive_partitioning on" \
+	"http $(rph http true), HTTP $(rph HTTP true), Http $(rph Http true)" "http 3 6, HTTP 3 6, Http 3 6"
+hhint() {	# hhint SCHEME -> how a hive-off read naming dt in its column list is refused
+	refusal_of "SELECT count(*) FROM pgcolumnar.read_parquet('$1://$HKEY') AS t(id int8, dt date)" "dt" " naming dt"
+}
+check "with hive_partitioning off and dt in the column list, an upper-case HTTP:// exact key is refused as http:// is" \
+	"http $(hhint http), HTTP $(hhint HTTP), Http $(hhint Http)" "http 42703 naming dt, HTTP 42703 naming dt, Http 42703 naming dt"
 
 # ---- #1785: an exact key that holds *, ? or [ reads that object -------------
 # `*`, `?` and `[` are legal in an S3 key. A key that holds one is looked up
@@ -274,6 +312,10 @@ check "an exact-key read issues no ListObjectsV2" "$(listn)" "0"
 # the 0 above reads the same log: it must hold the exact key's own request
 check "and the request log recorded the exact-key read" \
 	"$(grep -qE '^(GET|HEAD) /'"$BUCKET"'/lst/part-0000\.parquet ' "$S3_LOG" && echo logged || echo "not logged")" "logged"
+
+psql_run "CREATE FOREIGN TABLE fexact_uc (id int8) SERVER s3srv OPTIONS (path 'S3://$BUCKET/_landing/a.parquet');"
+check "a foreign table on an upper-case scheme exact key S3://.../_landing/a.parquet reads as s3:// does" \
+	"$(q "SELECT count(*), sum(id) FROM fexact_uc" | tr '|' ' ')" "3 6"
 
 # ---- Hive partition columns over a remote prefix ----------------------------
 psql_run "CREATE FOREIGN TABLE fhive (id int8, dt date) SERVER s3srv
@@ -327,6 +369,17 @@ check "an s3a:// FDW root's own dt= component is not a partition value, as with 
 	"$(refusal_of "SELECT count(*) FROM fhive_root" \
 		"file \"s3://$BUCKET/hive/dt=2026-01-01/part.parquet\" has no \"dt=\" directory component" \
 		" naming the s3:// file")" "HV004 naming the s3:// file"
+# With hive on, an exact key's root is the key itself, so its own dt= component
+# is above the root: refused HV004 for the missing component, as with s3://, and
+# never XX000 for a file "not under" its own root.
+# (two names, lc and uc: an unquoted fhive_exact_S3 would fold to fhive_exact_s3)
+psql_run "CREATE FOREIGN TABLE fhive_exact_lc (id int8, dt date) SERVER s3srv
+          OPTIONS (path 's3://$BUCKET/hive/dt=2026-01-01/part.parquet', partition_columns 'dt');
+          CREATE FOREIGN TABLE fhive_exact_uc (id int8, dt date) SERVER s3srv
+          OPTIONS (path 'S3://$BUCKET/hive/dt=2026-01-01/part.parquet', partition_columns 'dt');"
+check "an upper-case S3:// exact-key FDW root's own dt= component is refused HV004, as with s3://" \
+	"s3 $(refusal_of "SELECT count(*) FROM fhive_exact_lc" "has no \"dt=\" directory component" " naming dt"), S3 $(refusal_of "SELECT count(*) FROM fhive_exact_uc" "has no \"dt=\" directory component" " naming dt")" \
+	"s3 HV004 naming dt, S3 HV004 naming dt"
 check "a missing object through s3a:// is reported under its s3:// URL" \
 	"$(refusal_of "SELECT count(*) FROM pgcolumnar.read_parquet('s3a://$BUCKET/lst/nope.parquet') AS t(id int8)" \
 		"\"s3://$BUCKET/lst/nope.parquet\" does not exist" " by its s3:// URL")" "58P01 by its s3:// URL"
