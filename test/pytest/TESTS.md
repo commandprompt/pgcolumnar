@@ -910,7 +910,6 @@ the property worth having: it proves the three are distinguishable rather than
 subsumed, which "something went red" cannot.
 | `test_ordered_rows_both_empty_names_its_own_refusal` | the sequence oracle's both-empty refusal, pinned to ITS message |
 | `test_ordering_observable_both_empty_names_its_own_refusal` | the premise check's both-empty refusal, pinned to ITS message |
-| `test_refusal_itself_refuses_an_empty_pattern_list` | the new helper must not become the defect it removes |
 
 The two ordered-oracle rows are the subsumption case in its purest form. Both
 guards refuse a both-empty comparison, and so does `rows()` underneath them, so an
@@ -1460,6 +1459,8 @@ many times.
 | `test_the_document_states_no_totals_for_a_merge_to_get_wrong` | the totals line must not come back; its absence is a decision, not an accident |
 | `test_no_test_name_is_defined_twice_in_the_corpus` | the premise the set-equality argument needs: names must be unique |
 | `test_a_name_defined_in_two_files_is_caught` | **removal proof**: the shape that defeats the argument, on a fixture |
+| `test_no_row_appears_twice_in_the_document` | a row that appears twice, name and description alike, is a copy a restate can leave behind; one row per check under a repeated name is the layout, not a copy |
+| `test_a_row_that_appears_twice_is_caught` | **removal proof**: an identical row named, and the one-row-per-check layout and prose as **control** |
 | `test_the_corpus_counts_are_reported_rather_than_written` | the counts move to the run's output, where they cannot go stale |
 | `test_a_fully_documented_corpus_reports_nothing_missing` | **control**: no false positive on a complete document |
 | `test_an_undocumented_test_is_named_rather_than_passed_over` | the exact shape that shipped: file named, one test inside it not |

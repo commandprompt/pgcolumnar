@@ -256,6 +256,47 @@ def test_a_name_defined_in_two_files_is_caught(tmp_path, expect):
                 "a name defined in two files is named, not passed over")
 
 
+ROW = re.compile(r"^\| `test_\w+` \|.*$", re.M)
+
+
+def table_rows(doc_path):
+    """-> every test's table row in the document, whole and in order, repeats kept.
+
+    The whole row, not just its name: a test with several checks may take one row
+    per check, its name repeated with a different description (sections 354, 355
+    and 362 do), and that is the layout, not a copy.
+    """
+    return [r.rstrip() for r in ROW.findall(pathlib.Path(doc_path).read_text())]
+
+
+def test_no_row_appears_twice_in_the_document(expect):
+    """A row that appears twice, name and description alike, is a copy.
+
+    A restate can make one without any conflict to show it: patch fuzz moved
+    three rows of #2355 into another PR's section while their originals stayed.
+    `undocumented()` and `documented_but_absent()` were both clean, because they
+    ask whether a name appears, not how often. Main carried one as well, in
+    section 4.
+    """
+    rows = table_rows(DOC)
+    expect.at_least(len(rows), 20, "premise: the document's table rows were found")
+    expect.text(" / ".join(_duplicated_names(rows)) or "none", "none",
+                "no table row appears twice in TESTS.md")
+
+
+def test_a_row_that_appears_twice_is_caught(tmp_path, expect):
+    """The removal proof, through the same helper and rule as the real arm."""
+    doc = tmp_path / "DOC.md"
+    body = ("| `test_alpha` | one |\n| `test_beta` | first check |\n| `test_beta` | second check |\n"
+            "\nprose about `test_alpha`\n")
+    doc.write_text(body + "| `test_alpha` | one |\n")
+    expect.text(" / ".join(_duplicated_names(table_rows(doc))), "| `test_alpha` | one |",
+                "a row that appears twice is named")
+    doc.write_text(body)
+    expect.text(" / ".join(_duplicated_names(table_rows(doc))) or "none", "none",
+                "control: one row per check under a repeated name, and prose naming a test again, are clean")
+
+
 def test_the_document_states_no_totals_for_a_merge_to_get_wrong(expect):
     """TESTS.md must NOT carry a totals line (#908, step 2).
 
