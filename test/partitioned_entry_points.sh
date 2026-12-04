@@ -180,12 +180,18 @@ fi
 # or ownership check first. Their own table, so the rows above stay as they are.
 # drop_projection, the sibling of add_projection, joined them in #2348's review: it
 # checks ownership first and then refuses a partitioned table the same way.
+# read_projection and reconstruct_via_projection joined them in #2352. They checked
+# the relation's type before SELECT, so a partitioned table never reached the hint;
+# SELECT comes first now. Their EXECUTE is revoked from PUBLIC, so pep_peon is
+# granted it: its refusal is then the SELECT check, not the function's own.
 psql_run "CREATE TABLE q (ts timestamptz, v int, w int) PARTITION BY RANGE (ts);
 CREATE TABLE q1 PARTITION OF q FOR VALUES FROM ('2026-01-01') TO ('2026-02-01') USING pgcolumnar;
 INSERT INTO q SELECT '2026-01-01'::timestamptz + g * interval '1 minute', g, g % 7 FROM generate_series(1, 1000) g;
 CREATE ROLE pep_writer LOGIN;
 GRANT pg_write_server_files TO pep_writer;
-GRANT USAGE ON SCHEMA pgcolumnar TO pep_writer;"
+GRANT USAGE ON SCHEMA pgcolumnar TO pep_writer;
+GRANT EXECUTE ON FUNCTION pgcolumnar.read_projection(regclass, text) TO pep_peon;
+GRANT EXECUTE ON FUNCTION pgcolumnar.reconstruct_via_projection(regclass, text) TO pep_peon;"
 # The exports check pg_write_server_files before they look at the table, so a role
 # without it never reaches their SELECT check. pep_writer may write server files and
 # may not read q: its refusal is the SELECT check, which must come before the hint.
@@ -205,6 +211,8 @@ VERBS=(
 	"add_projection|SELECT pgcolumnar.add_projection('%R', 'pj_%R', ARRAY['v'])"
 	"drop_projection|SELECT pgcolumnar.drop_projection('%R', 'pj_%R')"
 	"column_extent|SELECT * FROM pgcolumnar.column_extent('%R', 'v')"
+	"read_projection|SELECT * FROM pgcolumnar.read_projection('%R', 'pj_%R')"
+	"reconstruct_via_projection|SELECT * FROM pgcolumnar.reconstruct_via_projection('%R', 'pj_%R')"
 )
 verb_sql() { local t="${1#*|}"; echo "${t//%R/$2}"; }
 for vs in "${VERBS[@]}"; do
@@ -250,6 +258,65 @@ else
 			"SKIP  $arm (a partitioned table cannot carry an access method before PG17; this server is $PGC_MAJOR)" \
 			"partitioned relam needs PG17+"
 	done
+fi
+
+# --- import_arrow (#2352) --------------------------------------------------------
+# import_arrow called a partitioned table "not a columnar table". It now refuses it as
+# import_parquet does, 42809 "cannot import into relation" with the detail that it has
+# no storage of its own, and hints at its partitions and at the INSERT from read_arrow
+# that routes each row to its partition. It checks pg_read_server_files and then INSERT
+# first: pep_reader holds the role and may not insert into q, so its refusal is the
+# INSERT check, which must come before the hint.
+psql_run "CREATE ROLE pep_reader LOGIN;
+GRANT pg_read_server_files TO pep_reader;
+GRANT USAGE ON SCHEMA pgcolumnar TO pep_reader;"
+ARROW="$PGC_WORKDIR/q1.arrow"
+
+# import_refusal ROLE SQL REL -> SQLSTATE|cannot-import:yes/no|no-storage:yes/no|hint:yes/no,
+# or "ok" when SQL ran.
+# cannot-import: the message is import_parquet's 'cannot import into relation "REL"'.
+# no-storage: the DETAIL is import_parquet's "It has no storage of its own."
+# hint: the HINT says to import into each partition, names pg_partition_tree over the
+# table, schema-qualified, and names pgcolumnar.read_arrow.
+import_refusal() {
+	local out
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U "$1" -d "$PGC_DB" \
+		-X -qtA -v ON_ERROR_STOP=1 -v VERBOSITY=verbose -c "$2" 2>&1)" && { echo ok; return; }
+	local rel="$3" state ci=no ns=no hint=no
+	state="$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\):.*/\1/p' <<<"$out" | head -1)"
+	grep -q "^ERROR:  [0-9A-Z]\\{5\\}: cannot import into relation \"$rel\"$" <<<"$out" && ci=yes
+	grep -qx "DETAIL:  It has no storage of its own." <<<"$out" && ns=yes
+	case "$(sed -n 's/^HINT:  //p' <<<"$out")" in
+		*"each partition"*"pg_partition_tree('public.$rel')"*"pgcolumnar.read_arrow"*) hint=yes ;;
+	esac
+	echo "${state:-none}|cannot-import:$ci|no-storage:$ns|hint:$hint"
+}
+
+psql_run "SELECT pgcolumnar.export_arrow('q1', '$ARROW');
+CREATE TABLE qa (ts timestamptz, v int, w int) USING pgcolumnar;"
+check_num "premise: the Arrow file of the partition q1 imports its 1000 rows into a columnar table" \
+	"$(q "SELECT pgcolumnar.import_arrow('qa', '$ARROW');")" "1000"
+check "import_arrow on a partitioned table is refused as import_parquet refuses it, 42809 with no storage of its own, with a hint at its partitions and read_arrow" \
+	"$(import_refusal postgres "SELECT pgcolumnar.import_arrow('q', '$ARROW');" q)" \
+	"42809|cannot-import:yes|no-storage:yes|hint:yes"
+check "a role that may read server files but not insert into the partitioned table gets 42501 from import_arrow, not the partition hint" \
+	"$(import_refusal pep_reader "SELECT pgcolumnar.import_arrow('q', '$ARROW');" q)" \
+	"42501|cannot-import:no|no-storage:no|hint:no"
+out="$(not_columnar "SELECT pgcolumnar.import_arrow('h', '$ARROW');" h)"
+check "import_arrow on a plain heap table keeps its 42809 refusal as not a columnar table, with no partition hint" \
+	"$out" "42809|not-columnar:yes|partition-hint:no"
+psql_run "INSERT INTO q SELECT * FROM pgcolumnar.read_arrow('$ARROW') AS t(ts timestamptz, v int, w int);"
+check_num "premise: read_arrow routes the file's rows to the partition of q, as the hint says" \
+	"$(q "SELECT count(*) FROM q1;")" "2000"
+if [ "$PGC_MAJOR" -ge 17 ]; then
+	check "import_arrow on a parent USING pgcolumnar is refused the same way" \
+		"$(import_refusal postgres "SELECT pgcolumnar.import_arrow('qu', '$ARROW');" qu)" \
+		"42809|cannot-import:yes|no-storage:yes|hint:yes"
+else
+	arm="import_arrow on a parent USING pgcolumnar is refused the same way"
+	check_skip "$arm" \
+		"SKIP  $arm (a partitioned table cannot carry an access method before PG17; this server is $PGC_MAJOR)" \
+		"partitioned relam needs PG17+"
 fi
 
 pgc_summary

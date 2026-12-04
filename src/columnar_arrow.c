@@ -4690,6 +4690,13 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 	 */
 	path = (char *) PgColumnarS3Alias(path);
 
+	/*
+	 * A partitioned table has no storage of its own: refused as import_parquet
+	 * refuses it, with a hint that names its partitions (#2352). It was called
+	 * "not a columnar table".
+	 */
+	PgColumnarRefusePartitionedImport(relid);
+
 	rel = table_open(relid, RowExclusiveLock);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{

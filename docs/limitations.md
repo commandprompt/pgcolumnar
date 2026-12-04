@@ -1089,6 +1089,41 @@ The foreign-key cases follow one rule. This access method refuses a configuratio
 support at the point where you choose it. It does not refuse it at each later
 use.
 
+## System columns
+
+You can read `xmin`, `xmax`, `cmin` and `cmax` from a columnar table (#2101).
+Before, each read failed with `cannot retrieve a system column in this context`
+(0A000). `ctid` and `tableoid` work as on heap.
+
+A columnar table keeps no transaction ID for each row. It keeps one for each row
+group, and no transaction adds rows to another transaction's row group. So:
+
+- `xmin` is the ID of the transaction that wrote the row. A row written in a
+  savepoint reports the subtransaction's ID, as on heap.
+- `xmax`, `cmin` and `cmax` are always 0. Columnar never locks a row version or
+  replaces one in place, and it keeps no command ID for a row. So `DELETE ...
+  RETURNING xmax` gives 0, where heap gives the ID of the deleting transaction.
+  `INSERT` and `UPDATE ... RETURNING xmin` give the writer's ID, as on heap.
+
+`xmin` differs from heap's in three cases:
+
+- After `pgcolumnar.vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert`,
+  `VACUUM FULL` or `CLUSTER`, every row reports the ID of the transaction that
+  rewrote the table. Heap keeps each row's own `xmin`.
+- After `recluster`, `recluster_hilbert` or `merge_small_groups`, each row
+  reports the newest `xmin` among the rows merged into its row group. That can be
+  newer than the row's own, never older. `compact_rewrite` rewrites each row
+  group alone, so its rows keep their own `xmin`.
+- Rows that `pgcolumnar.parallel_copy` loads report the IDs of its worker
+  transactions. The load commits on its own, so these transactions committed the
+  rows, and the caller did not.
+
+A row never reports an `xmin` older than the one it was written with. So a check
+for optimistic concurrency, such as `UPDATE ... WHERE id = $1 AND xmin = $2`, can
+report a change that did not happen, but it never misses one. After a rewrite
+such a check matches no row, and the application reads the row again.
+`test/system_columns.sh` checks this behavior.
+
 ## Which predicates prune
 
 A scan prunes chunk groups and vectors by reading zone maps. It can only do that

@@ -35,6 +35,20 @@ true until the next version shipped.
   or a page index was read. docs/limitations.md, docs/sql-reference.md.
   `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
 
+- `xmin`, `xmax`, `cmin` and `cmax` can be read from a columnar table (#2101).
+  Each read failed with 0A000 "cannot retrieve a system column in this context",
+  through every scan, the custom scan included. `xmin` is the ID of the
+  transaction or subtransaction that wrote the row, read from its row group under
+  the scan's own snapshot. After a merging rewrite it is the newest `xmin` among
+  the merged rows, and after a full rewrite the rewriter's. `INSERT` and `UPDATE
+  ... RETURNING xmin` give the writer's ID, as an ORM's concurrency token needs,
+  and an AFTER ROW trigger finds the row its own statement wrote. `xmax`, `cmin`
+  and `cmax` are 0. A scan that reads `xmin` costs about 0.05 µs a row more than one
+  that reads a user column. When a trigger's read below the writer flushes its
+  rows early (#1360), `pgcolumnar.row_group.source_xmin` records the writer, as
+  it records the source of a rewrite's rows (#2166). docs/limitations.md.
+  `test/system_columns.sh` and `test_system_columns.py`.
+
 - `export_arrow` writes the Arrow IPC file format, `read_arrow` reads an Arrow
   file in place, and `import_arrow` and `read_arrow` read from object storage
   (#2121). The export wrote the stream format only, which
@@ -137,6 +151,7 @@ true until the next version shipped.
   leaves. `test/index_concurrently.sh` and `test_index_concurrently.py`;
   `am_contracts` now pins a valid index from `CREATE INDEX CONCURRENTLY` where it
   pinned the refusal.
+
 - Hive partition columns are inferred from the path, by `read_parquet` and the
   Parquet foreign table (#2107, the 1.0-alpha6 roadmap item). Over a tree written
   as `year=2024/region=eu/part-0.parquet`, a `region` declared in the column list
@@ -1100,6 +1115,44 @@ true until the next version shipped.
   every partition of it may be one. `add_projection` now checks ownership before
   the relation's type, as `drop_projection` does: a role that does not own the
   table was told whether it was columnar.
+
+- `pgcolumnar.read_projection` and `reconstruct_via_projection` refuse a
+  partitioned table the same way, and `import_arrow` refuses one as
+  `import_parquet` does, with `42809`, "cannot import into relation" and the
+  detail that it has no storage of its own, plus a hint that names
+  `pg_partition_tree` and the `INSERT ... SELECT` from `read_arrow` that routes
+  each row to its partition (#2352). Each said only that the relation was "not a
+  columnar table". `read_projection` and `reconstruct_via_projection` now check
+  SELECT before the relation's type, so a role that may not read the table is no
+  longer told whether it is columnar.
+
+- A `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `PREPARE TRANSACTION` or `ROLLBACK
+  TO SAVEPOINT` that ends an aborted transaction block no longer aborts the
+  backend on a server built with assertions (#2358). Since #2115 the utility
+  hook looked the access method up in the catalog before anything else, and
+  in an aborted block, where no catalog read is allowed, that failed
+  `Assert(IsTransactionState())` and the postmaster restarted every backend.
+  It happened in any database without the extension while the library was
+  preloaded (`BEGIN; INSERT INTO nosuch VALUES (1); COMMIT;` was enough),
+  after a `DROP EXTENSION` earlier in the block, and in a database with the
+  extension when another session changed `pg_am` while the block was open. A release build read the
+  catalog in the aborted transaction and went on. The hook now passes a
+  statement run outside a live transaction straight through.
+  `test/utility_aborted_block.sh` and `test_utility_aborted_block.py`.
+- A row trigger can delete or update a row its own statement inserted when the
+  trigger's statement reaches it through an Index Scan (#2356). Row triggers run
+  before the inserting statement flushes its write buffer, and the Index Scan
+  found the row in that buffer, but the delete then needed a row group covering
+  it and stopped with XX000 `columnar: cannot delete row N: no row group covers
+  it`. An AFTER INSERT trigger running `DELETE FROM t WHERE id = NEW.id` on a
+  150,000-row table with a primary key failed at default settings, and so did an
+  UPDATE of NEW, an AFTER UPDATE trigger updating NEW, and a BEFORE INSERT
+  trigger deleting an earlier row of the same INSERT. Heap deletes or updates the
+  row. No shape returned wrong rows; each one failed. Seq, bitmap and custom
+  scans flush the buffer when they begin, so they always worked. Delete and
+  update now flush the relation's write state first when their target row is
+  still buffered, including inside a plpgsql EXCEPTION block (#1360).
+  `test/trigger_buffered_rows.sh` and `test_trigger_buffered_rows.py`.
 
 - An Iceberg foreign table read a referenced column as NULL, and a filter on it
   dropped every row, when a column declared before it was dropped or has no
