@@ -1091,6 +1091,16 @@ true until the next version shipped.
   the relation's type, as `drop_projection` does: a role that does not own the
   table was told whether it was columnar.
 
+- `pgcolumnar.read_projection` and `reconstruct_via_projection` refuse a
+  partitioned table the same way, and `import_arrow` refuses one as
+  `import_parquet` does, with `42809`, "cannot import into relation" and the
+  detail that it has no storage of its own, plus a hint that names
+  `pg_partition_tree` and the `INSERT ... SELECT` from `read_arrow` that routes
+  each row to its partition (#2352). Each said only that the relation was "not a
+  columnar table". `read_projection` and `reconstruct_via_projection` now check
+  SELECT before the relation's type, so a role that may not read the table is no
+  longer told whether it is columnar.
+
 - An Iceberg foreign table read a referenced column as NULL, and a filter on it
   dropped every row, when a column declared before it was dropped or has no
   field in the data file, which is the normal case after a column is added to
