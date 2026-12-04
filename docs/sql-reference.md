@@ -1151,9 +1151,12 @@ buffer is refused with `XX001` when it claims an uncompressed length below `-1`
 or above 1 GB. It is refused too when its compressed bytes cannot produce the
 length it claims, or do not decompress to exactly that length. A claim is also
 refused when it is longer than what its column can read for the batch's rows.
-The limit is rounded up to a multiple of 64 bytes. This check runs before anything is
-decompressed, so a small file cannot make the server allocate gigabytes for a
-few rows. A buffer that no column reads is not decompressed.
+The limit is rounded up to a multiple of 64 bytes. Each buffer's claim is
+checked before that buffer is decompressed, so a small file cannot make the
+server allocate gigabytes for a few rows. An offsets or views buffer is
+decompressed while the bounds are computed, because the bound on the buffer
+after it is read from it. Every other buffer is decompressed only after every
+claim in the batch has passed. A buffer that no column reads is not decompressed.
 
 A dictionary-encoded column is decoded to its values, for any value type the
 target column accepts. The index can be an `int8`, `int16`, `int32` or
@@ -1185,8 +1188,32 @@ into a `timestamp` or `timestamptz` column as microseconds since 1970-01-01. A
 `Duration` reads into `bigint` as its count, without the unit. A `Utf8` column
 reads into `bytea`. A `Binary` column reads into `text`, `varchar`, `json`,
 `jsonb`, or a `numeric` declared without a precision or with one above 38. It
-does not read into a `numeric(p,s)` with `p` up to 38. A `LargeUtf8`,
-`LargeBinary` or `Null` column is refused for every target.
+does not read into a `numeric(p,s)` with `p` up to 38. A `Null` column is
+refused for every target.
+
+The large and view layouts of strings and binaries read as their 32-bit
+layouts do (#2119). A `large_string` or `string_view` column reads as a `Utf8`
+column does. A `large_binary` or `binary_view` column reads as a `Binary` column
+does. A `large_list` column reads as a `List` column does. The large layouts
+carry 64-bit offsets. A view column holds a 16-byte view per value. A value of
+12 bytes or fewer sits in the view itself. A longer one sits in one of the
+record batch's variadic buffers, and the view names the buffer and the offset.
+A run-end encoded column reads into whatever its values would read into, at any
+depth. Each value is the value of its run, NULL included. The run ends can be
+`int16`, `int32` or `int64`. polars writes the large layouts by default, and
+recent pyarrow and DuckDB write the views.
+
+The reader refuses these with `XX001`:
+
+- an offset that runs past its buffer, or offsets that decrease;
+- a view with a negative length, or one that names a buffer the batch lacks;
+- a view that reads past the end of its buffer, or whose prefix is unlike its
+  data;
+- a negative variadic buffer count;
+- run ends that are not positive and strictly increasing, or a last run end
+  below the array's length;
+- a run-end encoded array whose length is not its parent's. So a batch's
+  declared length bounds the rows a small file can expand to.
 
 The reader checks a field's type against the target column even when the
 field has no type table (#2186). Such a field is refused with `42804` if the
@@ -1206,9 +1233,9 @@ A nested Arrow type the target column cannot hold is refused with `42804`, and
 the message names the column (#1932). An array column reads one `List` level.
 A `Map` reads into an array of a two-field composite. A list of lists, or a
 plain column, is refused for an array column. A list, map or struct is refused
-where the column, or an array's element type, is a scalar. A large list,
-fixed-size list, list view, union or run-end encoded column is refused for every
-column type. A file whose offsets run past
+where the column, or an array's element type, is a scalar. A fixed-size list,
+list view, large list view or union column is refused for every column type,
+and the message names the Arrow type. A file whose offsets run past
 its buffers is still refused with `XX001`.
 
 ### pgcolumnar.import_parquet(rel regclass, path text) returns bigint

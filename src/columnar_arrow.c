@@ -1599,10 +1599,41 @@ typedef struct ImpNode
 	TupleDesc	structDesc;
 	struct ImpNode *children;
 	int			nchildren;
-	/* per-schema buffer assignment */
+	/* per-batch buffer and field node assignment */
 	int			validBuf;
 	int			offBuf;			/* list/utf8 offsets, else -1 */
-	int			dataBuf;		/* scalar/utf8 data, or dictionary indices, else -1 */
+	int			dataBuf;		/* scalar/utf8 data, views, or dictionary indices, else -1 */
+	int			nodeIdx;		/* the node's FieldNode in the batch */
+
+	/*
+	 * The file's layout of a string, binary or list node (#2119). offWidth is
+	 * 4 for the 32-bit offsets, 8 for large_string, large_binary and
+	 * large_list. A string or binary view has no offsets: dataBuf holds one
+	 * 16-byte view per value, and a value longer than 12 bytes lives in one
+	 * of the viewNBufs variadic buffers that follow it, starting at
+	 * viewFirstBuf. The count is the batch's, from variadicBufferCounts.
+	 */
+	int			offWidth;
+	bool		isView;
+	int			viewFirstBuf;
+	int			viewNBufs;
+
+	/*
+	 * A run-end encoded field (#2119). It has no buffer of its own: a child of
+	 * signed run ends, reeWidth bytes each, and a child of values, one per
+	 * run. reeValues is the node as its value type, and value i is the value
+	 * of the first run whose end exceeds i. The lengths come from the batch's
+	 * field nodes; reeHint is the run the last lookup found.
+	 */
+	bool		isRee;
+	int			reeWidth;
+	int			reeEndsBuf;
+	struct ImpNode *reeValues;
+	int64		reeLen;
+	int64		reeRuns;
+	int64		reeEndsNulls;
+	int64		reeValuesLen;
+	int64		reeHint;
 
 	/*
 	 * A dictionary-encoded field (#2117). In a RecordBatch the node holds a
@@ -1615,7 +1646,6 @@ typedef struct ImpNode
 	int			idxWidth;		/* index bytes: 1, 2, 4 or 8 */
 	bool		idxSigned;
 	struct ImpNode *dictValues;
-	int			dictBuffers;	/* buffers a DictionaryBatch must hold */
 	MemoryContext dictCtx;
 	Datum	   *dictVals;
 	bool	   *dictNulls;
@@ -1633,6 +1663,7 @@ imp_build_node(ImpNode *n, Oid typid, int32 typmod, bool *ok)
 	n->atttypmod = typmod;
 	n->validBuf = n->offBuf = n->dataBuf = -1;
 	n->srcUnit = -1;
+	n->offWidth = 4;
 
 	elemtype = get_element_type(typid);
 	if (OidIsValid(elemtype))
@@ -1759,43 +1790,284 @@ imp_text_check(const ImpNode *n, const char *s, int len)
 					n->colname != NULL ? n->colname : "?", buf)));
 }
 
-/* assign RecordBatch buffer indices to a node subtree, pre-order */
-static void
-imp_assign_buffers(ImpNode *n, int *bufcur)
+/*
+ * Numbering a node tree's buffers and field nodes for one RecordBatch or
+ * DictionaryBatch. The number of buffers a view column holds is the batch's
+ * own (variadicBufferCounts, one per view column in pre-order), and a
+ * run-end encoded column's lengths are in its field nodes, so the numbering
+ * is redone for every batch (#2119). With meta NULL it numbers from the
+ * schema alone: no variadic buffers, no field node lengths.
+ */
+typedef struct ImpAssign
 {
-	n->validBuf = (*bufcur)++;
+	int			buf;			/* the next buffer */
+	int			node;			/* the next field node */
+	const uint8 *meta;
+	uint32		metaLen;
+	uint32		nbuffers;
+	uint32		nodesVec;
+	uint32		nnodes;
+	uint32		varVec;
+	uint32		nvar;
+	uint32		varNext;
+} ImpAssign;
+
+/* set st up for the RecordBatch table at rb, or for the schema when meta is NULL */
+static void
+imp_assign_init(ImpAssign *st, const uint8 *meta, uint32 metaLen, uint32 rb,
+				uint32 nbuffers)
+{
+	uint32		pos;
+
+	memset(st, 0, sizeof(*st));
+	if (meta == NULL)
+		return;
+	st->meta = meta;
+	st->metaLen = metaLen;
+	st->nbuffers = nbuffers;
+	pos = pgc_fb_field(meta, metaLen, rb, 1);	/* nodes: [FieldNode] */
+	st->nodesVec = pos ? pgc_fb_indirect(meta, metaLen, pos) : 0;
+	st->nnodes = st->nodesVec ? fbr_u32(meta, metaLen, st->nodesVec) : 0;
+	if ((uint64) st->nnodes * 16 > metaLen)
+		IMPORT_CORRUPT("field node count larger than the metadata");
+	pos = pgc_fb_field(meta, metaLen, rb, 4);	/* variadicBufferCounts: [long] */
+	st->varVec = pos ? pgc_fb_indirect(meta, metaLen, pos) : 0;
+	st->nvar = st->varVec ? fbr_u32(meta, metaLen, st->varVec) : 0;
+	if ((uint64) st->nvar * 8 > metaLen)
+		IMPORT_CORRUPT("variadic buffer count larger than the metadata");
+}
+
+/* the length and null count of field node idx; zero when numbering from the schema */
+static void
+imp_field_node(ImpAssign *st, int idx, int64 *len, int64 *nulls)
+{
+	*len = 0;
+	if (nulls)
+		*nulls = 0;
+	if (st->meta == NULL)
+		return;
+	if (idx < 0 || (uint32) idx >= st->nnodes)
+		IMPORT_CORRUPT("too few field nodes for the schema");
+	*len = fbr_i64(st->meta, st->metaLen, st->nodesVec + 4 + (uint32) idx * 16);
+	if (nulls)
+		*nulls = fbr_i64(st->meta, st->metaLen, st->nodesVec + 12 + (uint32) idx * 16);
+}
+
+/* the next view column's variadic buffer count, checked against the buffers left */
+static int
+imp_next_variadic(ImpAssign *st)
+{
+	int64		c;
+
+	if (st->meta == NULL)
+		return 0;
+	if (st->varNext >= st->nvar)
+		IMPORT_CORRUPT("a view column has no variadic buffer count");
+	c = fbr_i64(st->meta, st->metaLen, st->varVec + 4 + st->varNext * 8);
+	st->varNext++;
+	if (c < 0 || c > (int64) st->nbuffers - st->buf)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: variadic buffer count " INT64_FORMAT " is out of range",
+						c)));
+	return (int) c;
+}
+
+/* every variadic buffer count must belong to a view column */
+static void
+imp_assign_finish(ImpAssign *st)
+{
+	if (st->meta != NULL && st->varNext != st->nvar)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: the batch has %u variadic buffer counts for %u view columns",
+						st->nvar, st->varNext)));
+}
+
+/* assign batch buffer and field node indices to a node subtree, pre-order */
+static void
+imp_assign_buffers(ImpNode *n, ImpAssign *st)
+{
+	n->nodeIdx = st->node++;
 	if (n->isDict)
 	{
 		/* a dictionary-encoded field: validity, then the indices (#2117) */
+		n->validBuf = st->buf++;
 		n->offBuf = -1;
-		n->dataBuf = (*bufcur)++;
+		n->dataBuf = st->buf++;
 		return;
 	}
+	if (n->isRee)
+	{
+		/*
+		 * No buffer of its own (#2119). The run ends are a child array, its
+		 * validity bitmap unread (run ends hold no nulls, which its field node
+		 * must say), then the values child.
+		 */
+		n->validBuf = n->offBuf = n->dataBuf = -1;
+		imp_field_node(st, n->nodeIdx, &n->reeLen, NULL);
+		imp_field_node(st, st->node++, &n->reeRuns, &n->reeEndsNulls);
+		st->buf++;
+		n->reeEndsBuf = st->buf++;
+		imp_assign_buffers(n->reeValues, st);
+		imp_field_node(st, n->reeValues->nodeIdx, &n->reeValuesLen, NULL);
+		n->reeHint = 0;
+		return;
+	}
+	n->validBuf = st->buf++;
 	switch (n->kind)
 	{
 		case A_LIST:
-			n->offBuf = (*bufcur)++;
-			imp_assign_buffers(&n->children[0], bufcur);
+			n->offBuf = st->buf++;
+			imp_assign_buffers(&n->children[0], st);
 			break;
 		case A_STRUCT:
 			{
 				int			c;
 
 				for (c = 0; c < n->nchildren; c++)
-					imp_assign_buffers(&n->children[c], bufcur);
+					imp_assign_buffers(&n->children[c], st);
 				break;
 			}
 		case A_UTF8:
 		case A_BINARY:
-			n->offBuf = (*bufcur)++;
-			n->dataBuf = (*bufcur)++;
+			if (n->isView)
+			{
+				n->offBuf = -1;
+				n->dataBuf = st->buf++;
+				n->viewNBufs = imp_next_variadic(st);
+				n->viewFirstBuf = st->buf;
+				st->buf += n->viewNBufs;
+				break;
+			}
+			n->offBuf = st->buf++;
+			n->dataBuf = st->buf++;
 			break;
 		case A_BOOL:
-			n->dataBuf = (*bufcur)++;
+			n->dataBuf = st->buf++;
 			break;
 		default:				/* fixed width */
-			n->dataBuf = (*bufcur)++;
+			n->dataBuf = st->buf++;
 			break;
+	}
+}
+
+/* offset k of an offsets buffer of 4- or 8-byte offsets (#2119) */
+static inline int64
+imp_offset_at(const uint8 *body, int64 oOff, int width, int64 k)
+{
+	if (width == 8)
+	{
+		int64		v;
+
+		memcpy(&v, body + oOff + k * 8, 8);
+		return v;
+	}
+	else
+	{
+		int32		v;
+
+		memcpy(&v, body + oOff + k * 4, 4);
+		return v;
+	}
+}
+
+/* run end k of a run-end encoded node, sign-extended (#2119) */
+static inline int64
+imp_run_end(const ImpNode *n, const uint8 *body, const int64 *bufOff, int64 k)
+{
+	const uint8 *p = body + bufOff[n->reeEndsBuf] + k * n->reeWidth;
+
+	switch (n->reeWidth)
+	{
+		case 2:
+			{
+				int16		v;
+
+				memcpy(&v, p, 2);
+				return v;
+			}
+		case 4:
+			{
+				int32		v;
+
+				memcpy(&v, p, 4);
+				return v;
+			}
+		default:
+			{
+				int64		v;
+
+				memcpy(&v, p, 8);
+				return v;
+			}
+	}
+}
+
+/*
+ * The run that holds logical value i: the first whose end exceeds i.
+ * imp_check_bounds has checked the ends strictly increasing and the last one
+ * past every i read. A sequential read finds its run at the hint or the one
+ * after it, and anything else is a binary search.
+ */
+static int64
+imp_ree_run(ImpNode *n, const uint8 *body, const int64 *bufOff, int64 i)
+{
+	int64		lo = 0;
+	int64		hi = n->reeRuns - 1;
+	int64		h;
+
+	for (h = n->reeHint; h <= n->reeHint + 1 && h < n->reeRuns; h++)
+		if (imp_run_end(n, body, bufOff, h) > i &&
+			(h == 0 || imp_run_end(n, body, bufOff, h - 1) <= i))
+		{
+			n->reeHint = h;
+			return h;
+		}
+	while (lo < hi)
+	{
+		int64		mid = lo + (hi - lo) / 2;
+
+		if (imp_run_end(n, body, bufOff, mid) > i)
+			hi = mid;
+		else
+			lo = mid + 1;
+	}
+	n->reeHint = lo;
+	return lo;
+}
+
+/* where value i of a string or binary node lies, in any of its layouts */
+static void
+imp_varlen_at(const ImpNode *n, const uint8 *body, const int64 *bufOff, int64 i,
+			  const uint8 **src, int64 *vlen)
+{
+	if (n->isView)
+	{
+		const uint8 *v = body + bufOff[n->dataBuf] + i * 16;
+		int32		len;
+		int32		bi;
+		int32		off;
+
+		memcpy(&len, v, 4);
+		*vlen = len;
+		if (len <= 12)
+		{
+			*src = v + 4;		/* inline, after the length */
+			return;
+		}
+		memcpy(&bi, v + 8, 4);
+		memcpy(&off, v + 12, 4);
+		*src = body + bufOff[n->viewFirstBuf + bi] + off;
+		return;
+	}
+	else
+	{
+		int64		start = imp_offset_at(body, bufOff[n->offBuf], n->offWidth, i);
+		int64		end = imp_offset_at(body, bufOff[n->offBuf], n->offWidth, i + 1);
+
+		*src = body + bufOff[n->dataBuf] + start;
+		*vlen = end - start;
 	}
 }
 
@@ -1967,7 +2239,7 @@ arrow_type_tag_desc(uint8 typetag)
 	}
 }
 
-/* how many List levels start at `field`: 1 for list<int64>, 2 for list<list<..>> */
+/* how many List or LargeList levels start at `field`: 1 for list<int64>, 2 for list<list<..>> */
 static int
 arrow_field_list_depth(const uint8 *meta, uint32 metaLen, uint32 field)
 {
@@ -1979,7 +2251,8 @@ arrow_field_list_depth(const uint8 *meta, uint32 metaLen, uint32 field)
 		uint32		pos = pgc_fb_field(meta, metaLen, field, 2);
 		uint32		vec;
 
-		if (pos == 0 || fbr_u8(meta, metaLen, pos) != ARROW_TYPE_List)
+		if (pos == 0 || (fbr_u8(meta, metaLen, pos) != ARROW_TYPE_List &&
+						 fbr_u8(meta, metaLen, pos) != ARROW_TYPE_LargeList))
 			break;
 		depth++;
 		pos = pgc_fb_field(meta, metaLen, field, 5);	/* children */
@@ -2014,9 +2287,11 @@ arrow_field_list_depth(const uint8 *meta, uint32 metaLen, uint32 field)
  *    always writes a duration as 64 bits, so no other integer width can hold
  *    one: under int it was read at half width, storing 5,0 for 5,6.
  * Every other tag is refused, including Interval (raw bytes into bigint
- * before), Null (XX001 before), and LargeUtf8 and LargeBinary, whose 64-bit
- * offsets were read as 32-bit ones: a large string ['a','b'] into text stored
- * '' and 'a' with no error.
+ * before) and Null (XX001 before). LargeUtf8 and LargeBinary, whose 64-bit
+ * offsets were once read as 32-bit ones (a large string ['a','b'] into text
+ * stored '' and 'a' with no error, #2097), and the string and binary views,
+ * are read in their own layouts since #2119, so they pair as Utf8 and Binary
+ * do.
  */
 static bool
 arrow_tag_fits_kind(uint8 typetag, ArrowKind kind)
@@ -2032,6 +2307,10 @@ arrow_tag_fits_kind(uint8 typetag, ArrowKind kind)
 			return kind == A_BOOL;
 		case ARROW_TYPE_Utf8:
 		case ARROW_TYPE_Binary:
+		case ARROW_TYPE_LargeUtf8:
+		case ARROW_TYPE_LargeBinary:
+		case ARROW_TYPE_Utf8View:
+		case ARROW_TYPE_BinaryView:
 			return kind == A_UTF8 || kind == A_BINARY;
 		case ARROW_TYPE_Date:
 			return kind == A_DATE32;
@@ -2058,16 +2337,18 @@ arrow_tag_fits_kind(uint8 typetag, ArrowKind kind)
  * buffer too small for the row count", calling a valid list<list<int64>> file
  * damaged, and a large list's 64-bit offsets read as 32-bit ones imported wrong
  * arrays with no error at all. A Map is a list of key/value structs with the
- * List layout, so it reads into an array of a two-field composite. Tags no
- * target has the layout of (large and fixed-size lists, list views, unions,
- * run-end encoding) are refused under every node. The wording follows
- * import_parquet's for the same shape (#1917).
+ * List layout, so it reads into an array of a two-field composite, and so
+ * does a LargeList, whose offsets are 64-bit (#2119). Tags no target has the
+ * layout of (fixed-size lists, list views, unions) are refused under every
+ * node. The wording follows import_parquet's for the same shape (#1917).
  *
  * Large binary and large string carry 64-bit offsets, and the binary and string
- * views carry no offset buffer at all, but the bytea and text decoders read
- * 32-bit offsets. So a large_binary b'x' imported as an empty bytea, a
- * large_string ['hi','there'] as '' and 'hi', and the views were called
- * malformed. No target reads those layouts yet, so they are refused too (#2097).
+ * views carry no offset buffer at all. They were refused while the bytea and
+ * text decoders read 32-bit offsets only (#2097): a large_binary b'x' had
+ * imported as an empty bytea, a large_string ['hi','there'] as '' and 'hi',
+ * and the views were called malformed. Each is now read in its own layout
+ * (#2119). A run-end encoded field never reaches this check: imp_apply_ree
+ * checks its values child against the node instead.
  * A scalar tag under a scalar node must also be of a family that node can
  * hold; see arrow_tag_fits_kind (#2082).
  */
@@ -2076,18 +2357,13 @@ imp_check_shape(ImpNode *n, uint8 typetag, const uint8 *meta, uint32 metaLen,
 				uint32 field, const char *colname, const char *path,
 				int listDepth)
 {
-	bool		fileList = (typetag == ARROW_TYPE_List || typetag == ARROW_TYPE_Map);
+	bool		fileList = (typetag == ARROW_TYPE_List || typetag == ARROW_TYPE_Map ||
+							typetag == ARROW_TYPE_LargeList);
 	bool		fileStruct = (typetag == ARROW_TYPE_Struct);
 	bool		fileOther = (typetag == ARROW_TYPE_Union ||
 							 typetag == ARROW_TYPE_FixedSizeList ||
-							 typetag == ARROW_TYPE_LargeList ||
-							 typetag == ARROW_TYPE_RunEndEncoded ||
 							 typetag == ARROW_TYPE_ListView ||
-							 typetag == ARROW_TYPE_LargeListView ||
-							 typetag == ARROW_TYPE_LargeBinary ||
-							 typetag == ARROW_TYPE_LargeUtf8 ||
-							 typetag == ARROW_TYPE_BinaryView ||
-							 typetag == ARROW_TYPE_Utf8View);
+							 typetag == ARROW_TYPE_LargeListView);
 
 	if (fileList == (n->kind == A_LIST) && fileStruct == (n->kind == A_STRUCT) &&
 		!fileOther &&
@@ -2095,7 +2371,8 @@ imp_check_shape(ImpNode *n, uint8 typetag, const uint8 *meta, uint32 metaLen,
 		 arrow_tag_fits_kind(typetag, n->kind)))
 		return;
 
-	if (typetag == ARROW_TYPE_List && listDepth > 0 && n->kind != A_LIST)
+	if ((typetag == ARROW_TYPE_List || typetag == ARROW_TYPE_LargeList) &&
+		listDepth > 0 && n->kind != A_LIST)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATATYPE_MISMATCH),
 				 errmsg("Arrow column for array \"%s\" is nested %d lists deep, but pgcolumnar.import_arrow reads one list level into an array",
@@ -2156,7 +2433,6 @@ imp_set_dict(ImpNode *n, const uint8 *meta, uint32 metaLen, uint32 enc,
 	uint32		pos;
 	int32		bitWidth = 32;
 	bool		isSigned = true;
-	int			nbuf = 0;
 
 	if (n->isDict)
 		IMPORT_CORRUPT("a field is dictionary-encoded twice");
@@ -2180,9 +2456,9 @@ imp_set_dict(ImpNode *n, const uint8 *meta, uint32 metaLen, uint32 enc,
 
 	n->dictValues = palloc(sizeof(ImpNode));
 	memcpy(n->dictValues, n, sizeof(ImpNode));
-	imp_assign_buffers(n->dictValues, &nbuf);
-	n->dictBuffers = nbuf;
 	n->isDict = true;
+	n->isRee = false;			/* a dictionary of run-end encoded values */
+	n->reeValues = NULL;
 	n->idxWidth = bitWidth / 8;
 	n->idxSigned = isSigned;
 	n->dictCtx = AllocSetContextCreate(CurrentMemoryContext,
@@ -2191,6 +2467,69 @@ imp_set_dict(ImpNode *n, const uint8 *meta, uint32 metaLen, uint32 enc,
 	n->dictVals = NULL;
 	n->dictNulls = NULL;
 	n->dictN = 0;
+}
+
+static void imp_apply_field(ImpNode *n, const uint8 *meta, uint32 metaLen,
+							uint32 field, const char *colname, const char *path,
+							int listDepth);
+
+/*
+ * A run-end encoded field (#2119): two children, the run ends (a signed 16,
+ * 32 or 64-bit Int) and the values. The node keeps a copy of itself as the
+ * value node, which the values child is applied to with every check a plain
+ * field gets, so a run-end encoded column reads into whatever its values
+ * would read into.
+ */
+static void
+imp_apply_ree(ImpNode *n, const uint8 *meta, uint32 metaLen, uint32 field,
+			  const char *colname, const char *path, int listDepth)
+{
+	uint32		pos;
+	uint32		vec;
+	uint32		ends;
+	uint32		tt;
+	uint8		etag;
+	int32		bits = 0;
+	bool		isSigned = false;
+
+	pos = pgc_fb_field(meta, metaLen, field, 5);	/* children */
+	vec = pos ? pgc_fb_indirect(meta, metaLen, pos) : 0;
+	if (vec == 0 || fbr_u32(meta, metaLen, vec) != 2)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: Arrow column \"%s\" holds a run-end encoded array without its two child fields",
+						colname)));
+	ends = pgc_fb_indirect(meta, metaLen, vec + 4);
+	pos = pgc_fb_field(meta, metaLen, ends, 2);	/* type_type */
+	etag = pos ? fbr_u8(meta, metaLen, pos) : 0;
+	pos = pgc_fb_field(meta, metaLen, ends, 3);	/* type */
+	tt = pos ? pgc_fb_indirect(meta, metaLen, pos) : 0;
+	if (etag == ARROW_TYPE_Int && tt != 0)
+	{
+		pos = pgc_fb_field(meta, metaLen, tt, 0);	/* bitWidth */
+		bits = pos ? fbr_i32(meta, metaLen, pos) : 0;
+		pos = pgc_fb_field(meta, metaLen, tt, 1);	/* is_signed */
+		isSigned = pos ? (fbr_u8(meta, metaLen, pos) != 0) : false;
+	}
+	if (etag != ARROW_TYPE_Int || !isSigned ||
+		(bits != 16 && bits != 32 && bits != 64))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: Arrow column \"%s\" has run ends that are not signed 16, 32 or 64-bit integers",
+						colname)));
+
+	n->reeValues = palloc(sizeof(ImpNode));
+	memcpy(n->reeValues, n, sizeof(ImpNode));
+	n->isRee = true;
+	n->reeWidth = bits / 8;
+	imp_apply_field(n->reeValues, meta, metaLen,
+					pgc_fb_indirect(meta, metaLen, vec + 8),
+					colname, path, listDepth);
+
+	/* Field slot 4: the run-end encoded field itself may be dictionary-encoded */
+	pos = pgc_fb_field(meta, metaLen, field, 4);
+	if (pos != 0)
+		imp_set_dict(n, meta, metaLen, pgc_fb_indirect(meta, metaLen, pos), colname);
 }
 
 static void
@@ -2204,10 +2543,19 @@ imp_apply_field(ImpNode *n, const uint8 *meta, uint32 metaLen, uint32 field,
 	if (field == 0)
 		return;
 
+	/* a crafted file can nest run-end encoded values or lists without end */
+	check_stack_depth();
+
 	pos = pgc_fb_field(meta, metaLen, field, 2);	/* type_type (u8) */
 	typetag = pos ? fbr_u8(meta, metaLen, pos) : 0;
 	pos = pgc_fb_field(meta, metaLen, field, 3);	/* type (offset) */
 	tt = pos ? pgc_fb_indirect(meta, metaLen, pos) : 0;
+
+	if (typetag == ARROW_TYPE_RunEndEncoded)
+	{
+		imp_apply_ree(n, meta, metaLen, field, colname, path, listDepth);
+		return;
+	}
 
 	/*
 	 * The tag decides whether the column can hold the field, with or without a
@@ -2220,6 +2568,13 @@ imp_apply_field(ImpNode *n, const uint8 *meta, uint32 metaLen, uint32 field,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("columnar: malformed Arrow IPC file: Arrow column \"%s\" holds %s with no type table",
 						colname, arrow_type_tag_desc(typetag))));
+
+	/* the file's layout of a string, binary or list (#2119) */
+	if (typetag == ARROW_TYPE_LargeUtf8 || typetag == ARROW_TYPE_LargeBinary ||
+		typetag == ARROW_TYPE_LargeList)
+		n->offWidth = 8;
+	else if (typetag == ARROW_TYPE_Utf8View || typetag == ARROW_TYPE_BinaryView)
+		n->isView = true;
 
 	if (tt != 0)
 	{
@@ -2416,23 +2771,24 @@ imp_scalar_at(ImpNode *n, const uint8 *body, const int64 *bufOff,
 	}
 	if (n->kind == A_UTF8 || n->kind == A_BINARY)
 	{
-		int64		oOff = bufOff[n->offBuf];
-		int64		dOff = bufOff[n->dataBuf];
-		int32		start,
-					end,
-					vlen;
+		const uint8 *src;
+		int64		len64;
+		int			vlen;
 
-		memcpy(&start, body + oOff + i * 4, 4);
-		memcpy(&end, body + oOff + (i + 1) * 4, 4);
-		vlen = end - start;
+		/*
+		 * imp_check_bounds has kept the value inside one buffer of the body,
+		 * and no buffer is longer than MaxAllocSize, so the length fits.
+		 */
+		imp_varlen_at(n, body, bufOff, i, &src, &len64);
+		vlen = (int) len64;
 		if (n->kind == A_UTF8)
-			imp_text_check(n, (const char *) body + dOff + start, vlen);
+			imp_text_check(n, (const char *) src, vlen);
 		if (n->kind == A_BINARY)
 		{
 			bytea	   *out = (bytea *) palloc(vlen + VARHDRSZ);
 
 			SET_VARSIZE(out, vlen + VARHDRSZ);
-			memcpy(VARDATA(out), body + dOff + start, vlen);
+			memcpy(VARDATA(out), src, vlen);
 			return PointerGetDatum(out);
 		}
 		else if (n->needsInput)
@@ -2440,7 +2796,7 @@ imp_scalar_at(ImpNode *n, const uint8 *body, const int64 *bufOff,
 			char	   *str = palloc(vlen + 1);
 			Datum		d;
 
-			memcpy(str, body + dOff + start, vlen);
+			memcpy(str, src, vlen);
 			str[vlen] = '\0';
 			d = InputFunctionCall(&n->inFinfo, str, n->inTypioparam, n->atttypmod);
 			pfree(str);
@@ -2451,7 +2807,7 @@ imp_scalar_at(ImpNode *n, const uint8 *body, const int64 *bufOff,
 			text	   *out = (text *) palloc(vlen + VARHDRSZ);
 
 			SET_VARSIZE(out, vlen + VARHDRSZ);
-			memcpy(VARDATA(out), body + dOff + start, vlen);
+			memcpy(VARDATA(out), src, vlen);
 			return PointerGetDatum(out);
 		}
 	}
@@ -2615,6 +2971,11 @@ static Datum
 imp_value_at(ImpNode *n, const uint8 *body, const int64 *bufOff,
 			 const int64 *bufLen, int64 i, bool *isnull, int64 *nsTrunc)
 {
+	/* a run-end encoded value is its run's value, nulls included (#2119) */
+	if (n->isRee && !n->isDict)
+		return imp_value_at(n->reeValues, body, bufOff, bufLen,
+							imp_ree_run(n, body, bufOff, i), isnull, nsTrunc);
+
 	*isnull = imp_is_null(body, bufOff[n->validBuf], bufLen[n->validBuf], i);
 	if (*isnull)
 		return (Datum) 0;
@@ -2672,7 +3033,7 @@ imp_value_at(ImpNode *n, const uint8 *body, const int64 *bufOff,
 	if (n->kind == A_LIST)
 	{
 		int64		oOff = bufOff[n->offBuf];
-		int32		start,
+		int64		start,
 					end,
 					k,
 					nelem;
@@ -2682,15 +3043,25 @@ imp_value_at(ImpNode *n, const uint8 *body, const int64 *bufOff,
 		int			dims[1],
 					lbs[1] = {1};
 
-		memcpy(&start, body + oOff + i * 4, 4);
-		memcpy(&end, body + oOff + (i + 1) * 4, 4);
+		start = imp_offset_at(body, oOff, n->offWidth, i);
+		end = imp_offset_at(body, oOff, n->offWidth, i + 1);
 		nelem = end - start;
+
+		/*
+		 * A large list's offsets, or a run-end encoded element array, can
+		 * claim more elements than the body holds bytes (#2119).
+		 */
+		if (nelem > (int64) MaxArraySize)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("Arrow column \"%s\" holds a list of " INT64_FORMAT " elements, more than an array can hold",
+							n->colname != NULL ? n->colname : "?", nelem)));
 		elems = (nelem > 0) ? palloc(sizeof(Datum) * nelem) : NULL;
 		enulls = (nelem > 0) ? palloc(sizeof(bool) * nelem) : NULL;
 		for (k = 0; k < nelem; k++)
 			elems[k] = imp_value_at(&n->children[0], body, bufOff, bufLen,
 									start + k, &enulls[k], nsTrunc);
-		dims[0] = nelem;
+		dims[0] = (int) nelem;
 		arr = construct_md_array(elems, enulls, 1, dims, lbs, n->elemtype,
 								 n->elemlen, n->elembyval, n->elemalign);
 		return PointerGetDatum(arr);
@@ -2747,6 +3118,56 @@ imp_check_bounds(ImpNode *n, const uint8 *body, const int64 *bufOff,
 	if (count < 0)
 		IMPORT_CORRUPT("negative element count");
 
+	/*
+	 * A run-end encoded node (#2119): its field node must give the length its
+	 * parent implies, so a batch's declared length bounds the rows it expands
+	 * to. The run ends must fit their buffer, be positive and strictly
+	 * increasing, and the last must reach the length; the values child then
+	 * holds one value per run.
+	 */
+	if (n->isRee && !n->isDict)
+	{
+		int64		k;
+		int64		prev = 0;
+
+		if (n->reeLen != count)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("columnar: malformed Arrow IPC file: a run-end encoded array of " INT64_FORMAT " values where its parent holds " INT64_FORMAT,
+							n->reeLen, count)));
+		if (n->reeRuns < 0)
+			IMPORT_CORRUPT("negative run count");
+		if (n->reeEndsNulls != 0)
+			IMPORT_CORRUPT("run ends hold nulls");
+		if (n->reeEndsBuf < 0 || n->reeEndsBuf >= nbuffers)
+			IMPORT_CORRUPT("run end buffer index out of range");
+		if (n->reeRuns > bufLen[n->reeEndsBuf] / n->reeWidth)
+			IMPORT_CORRUPT("run end buffer too small for the run count");
+		if (n->reeValuesLen != n->reeRuns)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("columnar: malformed Arrow IPC file: a run-end encoded array has " INT64_FORMAT " run ends but " INT64_FORMAT " values",
+							n->reeRuns, n->reeValuesLen)));
+		for (k = 0; k < n->reeRuns; k++)
+		{
+			int64		e = imp_run_end(n, body, bufOff, k);
+
+			if (e <= prev)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("columnar: malformed Arrow IPC file: run " INT64_FORMAT " ends at " INT64_FORMAT ", not after " INT64_FORMAT ": run ends must be positive and strictly increasing",
+								k, e, prev)));
+			prev = e;
+		}
+		if (prev < count)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("columnar: malformed Arrow IPC file: the last run end " INT64_FORMAT " is below the array length " INT64_FORMAT,
+							prev, count)));
+		imp_check_bounds(n->reeValues, body, bufOff, bufLen, nbuffers, n->reeRuns);
+		return;
+	}
+
 	/* validity bitmap: count bits, omitted (length 0) when null_count is 0 */
 	if (n->validBuf >= 0)
 	{
@@ -2781,22 +3202,77 @@ imp_check_bounds(ImpNode *n, const uint8 *body, const int64 *bufOff,
 		return;
 	}
 
+	/*
+	 * A string or binary view (#2119): count 16-byte views. Each non-null
+	 * view of more than 12 bytes names a variadic buffer of its column and an
+	 * offset in it; the bytes must lie inside that buffer, and its 4-byte
+	 * prefix must be their first 4 bytes. A null view is never read.
+	 */
+	if ((n->kind == A_UTF8 || n->kind == A_BINARY) && n->isView)
+	{
+		int64		vOff;
+		int64		k;
+
+		if (n->dataBuf < 0 || n->dataBuf >= nbuffers ||
+			n->viewFirstBuf + n->viewNBufs > nbuffers)
+			IMPORT_CORRUPT("view buffer index out of range");
+		if (count > bufLen[n->dataBuf] / 16)
+			IMPORT_CORRUPT("view buffer too small for the row count");
+		vOff = bufOff[n->dataBuf];
+		for (k = 0; k < count; k++)
+		{
+			const uint8 *v = body + vOff + k * 16;
+			int32		len;
+			int32		bi;
+			int32		off;
+
+			if (imp_is_null(body, bufOff[n->validBuf], bufLen[n->validBuf], k))
+				continue;
+			memcpy(&len, v, 4);
+			if (len < 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("columnar: malformed Arrow IPC file: view " INT64_FORMAT " has a negative length %d",
+								k, len)));
+			if (len <= 12)
+				continue;
+			memcpy(&bi, v + 8, 4);
+			memcpy(&off, v + 12, 4);
+			if (bi < 0 || bi >= n->viewNBufs)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("columnar: malformed Arrow IPC file: view " INT64_FORMAT " names data buffer %d, but its column has %d",
+								k, bi, n->viewNBufs)));
+			if (off < 0 || (int64) off + len > bufLen[n->viewFirstBuf + bi])
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("columnar: malformed Arrow IPC file: view " INT64_FORMAT " reads %d bytes at offset %d, past the end of its " INT64_FORMAT "-byte data buffer",
+								k, len, off, bufLen[n->viewFirstBuf + bi])));
+			if (memcmp(v + 4, body + bufOff[n->viewFirstBuf + bi] + off, 4) != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("columnar: malformed Arrow IPC file: view " INT64_FORMAT " has a prefix that does not match its data",
+								k)));
+		}
+		return;
+	}
+
+	/* offsets, 4 or 8 bytes each (#2119), then the data or the child they index */
 	if (n->kind == A_LIST || n->kind == A_UTF8 || n->kind == A_BINARY)
 	{
 		int64		oOff;
 		int64		k;
-		int32		prev = 0;
+		int64		prev = 0;
 
 		if (n->offBuf < 0 || n->offBuf >= nbuffers)
 			IMPORT_CORRUPT("offset buffer index out of range");
-		if ((uint64) count + 1 > (uint64) (bufLen[n->offBuf] / 4))	/* (count+1) int32 offsets */
+		if ((uint64) count + 1 > (uint64) (bufLen[n->offBuf] / n->offWidth))	/* count+1 offsets */
 			IMPORT_CORRUPT("offset buffer too small for the row count");
 		oOff = bufOff[n->offBuf];
 		for (k = 0; k <= count; k++)
 		{
-			int32		off;
+			int64		off = imp_offset_at(body, oOff, n->offWidth, k);
 
-			memcpy(&off, body + oOff + k * 4, 4);
 			if (off < 0 || off < prev)
 				IMPORT_CORRUPT("offsets are not non-negative and non-decreasing");
 			prev = off;
@@ -2808,7 +3284,7 @@ imp_check_bounds(ImpNode *n, const uint8 *body, const int64 *bufOff,
 		{
 			if (n->dataBuf < 0 || n->dataBuf >= nbuffers)
 				IMPORT_CORRUPT("data buffer index out of range");
-			if ((int64) prev > bufLen[n->dataBuf])
+			if (prev > bufLen[n->dataBuf])
 				IMPORT_CORRUPT("string/binary data runs past its buffer");
 		}
 		return;
@@ -3038,28 +3514,84 @@ imp_decompress(ImpNeed *c, int b, uint8 *dst)
 						b, len)));
 }
 
-/* -> the last of the count + 1 offsets in buffer b, decompressing it early,
- * or 0 when it is too short or negative: imp_check_bounds refuses those */
-static int64
-imp_offsets_last(ImpNeed *c, int b, int64 count)
+/* -> buffer b decompressed early, after its claim is checked, or NULL when
+ * it is absent or empty */
+static const uint8 *
+imp_early(ImpNeed *c, int b, int64 *len)
 {
-	int64		len;
-	int32		last;
-	const uint8 *p;
-
+	*len = 0;
 	if (b < 0 || b >= c->nbuffers)
-		return 0;
-	len = imp_claim(c, b);
-	if (len == 0 || (uint64) count + 1 > (uint64) (len / 4))
-		return 0;
+		return NULL;
+	*len = imp_claim(c, b);
+	if (*len == 0)
+		return NULL;
 	if (c->early[b] == NULL)
 	{
-		c->early[b] = MemoryContextAllocHuge(CurrentMemoryContext, (Size) len);
+		c->early[b] = MemoryContextAllocHuge(CurrentMemoryContext, (Size) *len);
 		imp_decompress(c, b, c->early[b]);
 	}
-	p = c->early[b];
-	memcpy(&last, p + count * 4, 4);
+	return c->early[b];
+}
+
+/* -> the last of the count + 1 offsets, `width` bytes each (4, or 8 for the
+ * large layouts, #2119), in buffer b, decompressing it early; or 0 when it
+ * is too short or negative: imp_check_bounds refuses those */
+static int64
+imp_offsets_last(ImpNeed *c, int b, int64 count, int width)
+{
+	int64		len;
+	int64		last;
+	const uint8 *p = imp_early(c, b, &len);
+
+	if (p == NULL || (uint64) count + 1 > (uint64) (len / width))
+		return 0;
+	if (width == 8)
+		memcpy(&last, p + count * 8, 8);
+	else
+	{
+		int32		v;
+
+		memcpy(&v, p + count * 4, 4);
+		last = v;
+	}
 	return Max(last, 0);
+}
+
+/*
+ * A view column's variadic data buffers (#2119): each is read up to the end
+ * of the furthest value any of the count views places in it. The views
+ * buffer is decompressed early, after its own bound (count x 16). A view
+ * that is inline (12 bytes or fewer), negative, or names a buffer out of
+ * range adds nothing: imp_check_bounds refuses the last two.
+ */
+static void
+imp_need_views(ImpNeed *c, ImpNode *n, int64 count)
+{
+	int64		len;
+	const uint8 *p = imp_early(c, n->dataBuf, &len);
+	int64		i;
+
+	for (i = 0; i < n->viewNBufs; i++)
+		imp_need_add(c, n->viewFirstBuf + (int) i, 0, 1);	/* each is read */
+	if (p == NULL)
+		return;
+	if ((uint64) count > (uint64) (len / 16))
+		count = len / 16;		/* imp_check_bounds refuses the short buffer */
+	for (i = 0; i < count; i++)
+	{
+		int32		vlen;
+		int32		vbuf;
+		int32		voff;
+
+		memcpy(&vlen, p + i * 16, 4);
+		if (vlen <= 12)
+			continue;
+		memcpy(&vbuf, p + i * 16 + 8, 4);
+		memcpy(&voff, p + i * 16 + 12, 4);
+		if (vbuf < 0 || vbuf >= n->viewNBufs || voff < 0)
+			continue;
+		imp_need_add(c, n->viewFirstBuf + vbuf, (int64) voff + vlen, 1);
+	}
 }
 
 /* record what node n reads, count values, from each of its buffers */
@@ -3071,6 +3603,14 @@ imp_need_node(ImpNeed *c, ImpNode *n, int64 count)
 
 	if (count < 0)
 		return;					/* imp_check_bounds refuses it */
+	if (n->isRee)
+	{
+		/* run ends, then one value per run, as the batch's field nodes say
+		 * (#2119); its own length is checked against them later */
+		imp_need_add(c, n->reeEndsBuf, n->reeRuns, n->reeWidth);
+		imp_need_node(c, n->reeValues, n->reeValuesLen);
+		return;
+	}
 	imp_need_add(c, n->validBuf, count, 0);
 	if (n->isDict)
 	{
@@ -3084,14 +3624,20 @@ imp_need_node(ImpNeed *c, ImpNode *n, int64 count)
 				imp_need_node(c, &n->children[k], count);
 			break;
 		case A_LIST:
-			imp_need_add(c, n->offBuf, count < PG_INT64_MAX ? count + 1 : count, 4);
-			last = imp_offsets_last(c, n->offBuf, count);
+			imp_need_add(c, n->offBuf, count < PG_INT64_MAX ? count + 1 : count, n->offWidth);
+			last = imp_offsets_last(c, n->offBuf, count, n->offWidth);
 			imp_need_node(c, &n->children[0], last);
 			break;
 		case A_UTF8:
 		case A_BINARY:
-			imp_need_add(c, n->offBuf, count < PG_INT64_MAX ? count + 1 : count, 4);
-			last = imp_offsets_last(c, n->offBuf, count);
+			if (n->isView)
+			{
+				imp_need_add(c, n->dataBuf, count, 16);
+				imp_need_views(c, n, count);
+				break;
+			}
+			imp_need_add(c, n->offBuf, count < PG_INT64_MAX ? count + 1 : count, n->offWidth);
+			last = imp_offsets_last(c, n->offBuf, count, n->offWidth);
 			imp_need_add(c, n->dataBuf, last, 1);
 			break;
 		case A_BOOL:
@@ -3102,6 +3648,25 @@ imp_need_node(ImpNeed *c, ImpNode *n, int64 count)
 				imp_need_add(c, n->dataBuf, count, n->width);
 			break;
 	}
+}
+
+/*
+ * The number of buffers the RecordBatch or DictionaryBatch table at `rb`
+ * lists. The batch's buffers are numbered (imp_assign_buffers) before
+ * imp_read_buffers runs, because its bound on each compressed buffer reads
+ * those numbers, and since #2119 they depend on the batch: a view column's
+ * variadic buffer count moves every buffer after it.
+ */
+static uint32
+imp_batch_nbuffers(const uint8 *meta, uint32 metaLen, uint32 rb)
+{
+	uint32		pos = pgc_fb_field(meta, metaLen, rb, 2);	/* buffers */
+	uint32		vec = pos ? pgc_fb_indirect(meta, metaLen, pos) : 0;
+	uint32		n = vec ? fbr_u32(meta, metaLen, vec) : 0;
+
+	if ((uint64) n * 16 > metaLen)
+		IMPORT_CORRUPT("buffer count larger than the metadata");
+	return n;
 }
 
 /*
@@ -3263,6 +3828,8 @@ imp_dict_nodes(ImpNode *n, int64 id, List *found)
 			found = lappend(found, n);
 		return imp_dict_nodes(n->dictValues, id, found);
 	}
+	if (n->isRee)
+		return imp_dict_nodes(n->reeValues, id, found);
 	for (c = 0; c < n->nchildren; c++)
 		found = imp_dict_nodes(&n->children[c], id, found);
 	return found;
@@ -3316,7 +3883,19 @@ imp_load_dictionary(ImpNode *tops, int ncols, const uint8 *meta, uint32 metaLen,
 		int			nr = 0;
 
 		foreach(lc, found)
-			roots[nr++] = ((ImpNode *) lfirst(lc))->dictValues;
+		{
+			ImpNode    *vn = ((ImpNode *) lfirst(lc))->dictValues;
+			ImpAssign	st;
+
+			/* number the value tree's buffers for this batch (#2119), before
+			 * imp_read_buffers bounds each buffer by what its field reads */
+			imp_assign_init(&st, meta, metaLen, rb, imp_batch_nbuffers(meta, metaLen, rb));
+			imp_assign_buffers(vn, &st);
+			imp_assign_finish(&st);
+			if ((int) imp_batch_nbuffers(meta, metaLen, rb) < st.buf)
+				IMPORT_CORRUPT("too few buffers for the dictionary's type");
+			roots[nr++] = vn;
+		}
 		dbody = imp_read_buffers(meta, metaLen, rb, body, bodyLength,
 								 roots, nr, length, &bufOff, &bufLen, &nbuffers);
 		pfree(roots);
@@ -3330,8 +3909,7 @@ imp_load_dictionary(ImpNode *tops, int ncols, const uint8 *meta, uint32 metaLen,
 		int64		k;
 		MemoryContext old;
 
-		if ((int) nbuffers < n->dictBuffers)
-			IMPORT_CORRUPT("too few buffers for the dictionary's type");
+		/* its buffers were numbered before imp_read_buffers, above */
 		imp_check_bounds(vn, dbody, bufOff, bufLen, (int) nbuffers, length);
 		if (!isDelta)
 		{
@@ -3474,7 +4052,6 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 							format_type_be(att->atttypid))));
 		}
 		imp_set_colname(&tops[i], NameStr(att->attname));
-		imp_assign_buffers(&tops[i], &totalBuffers);
 	}
 
 	/* refuse a FIFO/non-regular file before the open, same as the Iceberg and
@@ -3635,13 +4212,11 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 								path, 0);
 
 			/*
-			 * Number the buffers again from the file's schema: a
-			 * dictionary-encoded field holds two buffers in a RecordBatch,
-			 * whatever its value type holds (#2117).
+			 * The buffers are numbered for each batch, from the file's schema:
+			 * a dictionary-encoded field holds two buffers in a RecordBatch,
+			 * whatever its value type holds (#2117), and a view column as
+			 * many as the batch says (#2119).
 			 */
-			totalBuffers = 0;
-			for (i = 0; i < ncols; i++)
-				imp_assign_buffers(&tops[i], &totalBuffers);
 			sawSchema = true;
 		}
 		else if (headerType == ARROW_MSG_RecordBatch)
@@ -3670,6 +4245,18 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 
 				for (i = 0; i < ncols; i++)
 					roots[i] = &tops[i];
+				/* number the buffers and field nodes for this batch (#2119),
+				 * before imp_read_buffers bounds each buffer by what its
+				 * field reads */
+				{
+					ImpAssign	st;
+
+					imp_assign_init(&st, meta, metaLen, hdr, imp_batch_nbuffers(meta, metaLen, hdr));
+					for (i = 0; i < ncols; i++)
+						imp_assign_buffers(&tops[i], &st);
+					imp_assign_finish(&st);
+					totalBuffers = st.buf;
+				}
 				rbody = imp_read_buffers(meta, metaLen, hdr, body, bodyLength,
 										 roots, ncols, nrows,
 										 &bufOff, &bufLen, &nbuffers);

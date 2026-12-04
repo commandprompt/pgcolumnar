@@ -28,6 +28,7 @@ import os
 import sys
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 
 # Arrow array type -> the PostgreSQL column type import_arrow maps it back to.
@@ -230,6 +231,28 @@ def main():
         batch([("a", pa.DictionaryArray.from_arrays(pa.array([2, 0, 3], pa.int32()),
                                                     pa.array(["p", "q", "r", "s"])))]),
     ], cols="a text", emit_dictionary_deltas=True)
+
+    # --- large, view and run-end encoded layouts (#2119): a mutation in a
+    # 64-bit offset, a 16-byte view, a variadic buffer count or a run end
+    # reaches the decoders that read them.
+    w(outdir, "large_string", [batch([("a", pa.array(
+        [None if i % 7 == 0 else "l%d" % i for i in range(n)], pa.large_string()))])],
+      cols="a text")
+    w(outdir, "string_view", [batch([("a", pa.array(
+        [None if i % 7 == 0 else ("v%d " % i) * (1 + i % 5) for i in range(n)],
+        pa.string_view()))])], cols="a text")
+    w(outdir, "binary_view", [batch([("a", pa.array(
+        [b"\x00b%d" % i * (1 + i % 4) for i in range(n)], pa.binary_view()))])],
+      cols="a bytea")
+    w(outdir, "large_list", [batch([("a", pa.array(
+        [None if i % 9 == 0 else [i, None, i + 1] for i in range(n)],
+        pa.large_list(pa.int32())))])], cols="a int4[]")
+    w(outdir, "ree_int", [batch([("a", pc.run_end_encode(
+        pa.array([None if i % 50 > 45 else i // 7 for i in range(n)], pa.int32()),
+        run_end_type=pa.int16()))])], cols="a int4")
+    w(outdir, "ree_text", [batch([("a", pc.run_end_encode(
+        pa.array(["r%d" % (i // 11) for i in range(n)]),
+        run_end_type=pa.int64()))])], cols="a text")
 
 
 if __name__ == "__main__":

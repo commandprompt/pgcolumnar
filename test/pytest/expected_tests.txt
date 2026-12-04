@@ -3155,5 +3155,16 @@ guard_tests 931
 # restated after the merge of origin/main 6c098a75 (#2338): 8334 + 58 (#2341's test_index_concurrently.py and the
 # tests it adds to existing files; no cluster test file changed on both sides) = 8392.
 # restated by jdatcmd onto d65b2be2: 8392 + 61 (this branch's tests) = 8453.
-# restated by jdatcmd onto e6bd1775: 8453 + 89 (this branch's tests) = 8542.
-cluster_tests 8542
+# cluster_tests 8193 -> 8231 for #2119's 36 tests in the new test_arrow_import_layouts.py, one per check: eight
+# premises (the fixtures, each 32-bit baseline against pyarrow's md5, list_view and large_list_view still refused),
+# large_string, large_binary, string_view, binary_view, large_list and run-end encoded files each against its 32-bit
+# baseline in the stream and file formats, a struct of run-end encoded fields, the issue's two examples, the fifteen
+# malformed files and the crash count; and 2 in test_arrow_import.py, whose large string and large binary arms now
+# assert the values import, each in a test of its own so one red cannot hide the other. By collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8373 -> 8382 for #2342 after #2340's field bound: 9 in test_arrow_import_layouts.py, the compressed
+# codecs premise, each layout with a ZSTD and an LZ4_FRAME body (4 parameters), and an over-claim per layout under
+# both codecs (4 parameters). By collection.
+# restated after the merge of origin/main e6bd1775 (#2340): 8453 + 47 (this branch's tests: 36 + 2 + 9) = 8500.
+# restated by jdatcmd onto cbd34ea2: 8500 + 89 (this branch's tests) = 8589.
+cluster_tests 8589
