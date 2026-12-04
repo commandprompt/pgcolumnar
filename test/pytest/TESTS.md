@@ -17760,6 +17760,3 @@ Removal proof, PG 18 with cassert, both harnesses, the same names red: main's re
 | `test_psi_dropped_column_rows` | page index, dropped column before the projection: id BETWEEN 49990 AND 50010 reads n and u as the full scan does |
 | `test_psi_dropped_column_list_no_selection` | page index, dropped column before a list column: with the list in the projection, no page selection is made |
 | `test_psi_dropped_column_list_rows` | page index, dropped column before a list column: id IN (5, 6) reads the list as the full scan does |
-| `test_over_lz4_int64`, `test_over_lz4_wide` | the same over-claims under LZ4_FRAME, each buffer claiming 2^20 bytes within the 256x ratio bound: a 4-row int64 column's values, and all 16 buffers of 8 int64 columns. XX001 naming the buffer, no row |
-| `test_over_int64`, `test_over_wide`, `test_over_utf8`, `test_over_list`, `test_over_dict` | a 4-row batch's buffer claims 2^28 bytes, within its ZSTD ratio bound: an int64 column's values, all 16 buffers of 8 int64 columns, a string's data, a list's elements, a DictionaryBatch's string data. XX001 naming the buffer, no row |
-| `test_no_malformed_file_crashed_the_server` | every malformed file again, each on a fresh connection: no "terminated by signal" in the server log over them, and the server answers |
