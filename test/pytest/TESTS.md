@@ -455,6 +455,7 @@ behaviour, the source of that number is named.
 - [407. test_utility_aborted_block.py: COMMIT or ROLLBACK of an aborted transaction block passes through the utility hook](#407-test_utility_aborted_blockpy-commit-or-rollback-of-an-aborted-transaction-block-passes-through-the-utility-hook)
 - [408. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table](#408-test_system_columnspy-xmin-xmax-cmin-and-cmax-on-a-columnar-table)
 - [409. test_partitioned_entry_points.py: read_projection, reconstruct_via_projection and import_arrow refuse a partitioned table with a hint](#409-test_partitioned_entry_pointspy-read_projection-reconstruct_via_projection-and-import_arrow-refuse-a-partitioned-table-with-a-hint)
+- [410. test_nested_write_fetch_cache.py: a row trigger whose body writes keeps its statement linear](#410-test_nested_write_fetch_cachepy-a-row-trigger-whose-body-writes-keeps-its-statement-linear)
 
 ## 1. How to read a test in here
 
@@ -8671,7 +8672,7 @@ The pytest twin of `test/native_fetch_cache.sh` (ported for #1341), every check 
 | test | what it holds |
 | --- | --- |
 | `test_the_cache_makes_one_big_group_cost_what_ten_small_ones_do` | each reading measured the geometry it meant to, one big group costs under three times ten small ones, and the updated rows are right |
-| `test_the_scoping_guards_are_in_the_source` | the cache key includes the storage id, an earlier command's entry is rejected, a hit re-checks four fields, and the cache is freed at executor end (`PgColumnarReleaseFetchCache()`) and its descriptors cleared at transaction end (`PgColumnarDiscardFetchCache()`), each matched as a call (#2179 review) |
+| `test_the_scoping_guards_are_in_the_source` | the cache key includes the storage id, an entry from before a metadata wipe is rejected (an earlier command's entry until #2369), a hit re-checks four fields, and the cache is freed at executor end (`PgColumnarReleaseFetchCache()`) and its descriptors cleared at transaction end (`PgColumnarDiscardFetchCache()`), each matched as a call (#2179 review) |
 | `test_a_wide_groups_decode_scratch_does_not_blow_the_cap` | a wide group's point query drives the fetch path, costs under five times a small group's, and answers the same |
 | `test_crossing_the_cap_costs_per_column` | four and five projected columns drive the fetch path, five costs under twelve times four, and every over-cap column reads back its value |
 
@@ -17936,3 +17937,33 @@ Removal proof, in both harnesses on PG 18 with assertions, with the same names r
 | `test_import_arrow_keeps_its_refusal_of_a_plain_heap_table` | import_arrow on a plain heap table keeps its 42809 refusal as not a columnar table, with no partition hint |
 | `test_read_arrow_routes_the_rows` | premise: read_arrow routes the file's rows to the partition of q, as the hint says |
 | `test_import_arrow_refuses_a_parent_using_pgcolumnar` | import_arrow on a parent USING pgcolumnar is refused the same way |
+
+## 410. test_nested_write_fetch_cache.py: a row trigger whose body writes keeps its statement linear
+
+The twin of `test/nested_write_fetch_cache.sh`, with the same 30 check names, one test per check (#2369). An AFTER row trigger re-fetches its row by number through the decoded-group fetch cache. The cache was scoped to the command, and a nested statement that writes advances the command id, so with a writing trigger body every firing missed and decoded its row's whole group again: an AFTER INSERT trigger logging each row to a heap table took 1,075 ms for 16,000 rows against 133 ms for 4,000 on PG 18. The cache is now scoped to the top-level statement, and `PgColumnarDeleteMetadata` (the non-transactional TRUNCATE's wipe) advances a generation that retires it early. Measured by blocks, not time: `pg_stat_get_xact_blocks_fetched` of the table for one statement in its own transaction, a writing trigger body against an empty one, over 8,000 rows of md5 text in one row group, bound 2 times. Then one function per event that could give a cached (storage id, group number) different bytes inside one statement, each fetching the same item pointer by Tid Scan before and after it, with a premise that the shape a stale hit needs is there: a non-transactional and a transactional TRUNCATE, a rolled-back plpgsql block after its insert flushed a group, `pgcolumnar.compact_rewrite`, an ALTER TABLE rewrite, ADD COLUMN, flushes with an UPDATE and a DELETE between fetches, DROP and CREATE, and `pgcolumnar.vacuum_sorted`. On a private database, `pgc_nested_write_fetch_cache`.
+
+Removal proof on PG 18, the same names red in both harnesses: main 946ff4bf, 4 (the four writing-body block arms: 19.0x the empty body for INSERT and COPY, 8.2x for UPDATE, 7.0x for DELETE; the fix reads 1.0x on each), and the same 4 on PG 15 and on 18 with assertions. Mutants of the fix: the command-id scoping restored, 4 (the writing-body block arms); the generation bump in `PgColumnarDeleteMetadata` dropped, the generation never advanced, or the generation comparison removed, 1 (the non-transactional TRUNCATE arm); the generation advanced at the end of every nested statement, 5 (the four writing-body arms and the nested read, whose empty-body baseline the mutant cannot inflate); the natts re-check dropped, 2 (the ADD COLUMN arm, whose fetch kills the backend, and the crash count). With the bump dropped and the storage id also taken out of the key, the transactional TRUNCATE, ALTER TABLE, DROP and `vacuum_sorted` arms return the old row. Green on PG 15, 16, 17, 18, 18 with assertions and 19.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_insert_logged` | premise: the writing AFTER INSERT trigger logged all 8,000 rows, each with its own values |
+| `test_premise_one_row_group` | premise: the 8,000 rows are one row group |
+| `test_after_insert_blocks` | an AFTER INSERT trigger that writes fetches no more than twice the blocks of one that does not |
+| `test_after_insert_nested_read_blocks` | an AFTER INSERT trigger whose body runs a nested read (`PERFORM 1`) is held to the same bound: the baseline is an empty body because a read is a nested statement too |
+| `test_premise_copy_logged` | premise: the writing trigger logged every row COPY loaded, each with its own values |
+| `test_copy_blocks` | the same bound for COPY |
+| `test_premise_update_logged`, `test_premise_delete_logged` | premises: the writing AFTER UPDATE and AFTER DELETE triggers logged every row, each with its own values |
+| `test_after_update_blocks`, `test_after_delete_blocks` | the same bound for an AFTER UPDATE and an AFTER DELETE trigger over 8,000 rows already on disk |
+| `test_premise_tid_scan` | premise: a ctid equality on a columnar table plans a Tid Scan, the by-number fetch path, with the sequential and custom scans off |
+| `test_premise_truncate_same_shape`, `test_truncate_retires_cache` | after a non-transactional TRUNCATE of a table created in the transaction the new group has the old group's number, rows and offset, and a fetch in the same statement reads the new row |
+| `test_premise_transactional_truncate`, `test_transactional_truncate` | a transactional TRUNCATE gives a new storage id with the old geometry, and the fetch reads the new row |
+| `test_premise_subxact_group_number`, `test_rolled_back_block` | the group a rolled-back block flushed keeps its number, so the next insert takes another; the new row is read and the rolled-back one is gone |
+| `test_premise_compact_rewrite`, `test_compact_rewrite_inside_the_statement` | `compact_rewrite` inside the statement rewrites the group it had fetched from, and every row fetched afterwards is a live row with its own value |
+| `test_premise_alter_rewrite`, `test_alter_rewrite` | an ALTER TABLE rewrite gives a new storage id with the old geometry and item pointer, and the fetch reads the rewritten value |
+| `test_premise_add_column`, `test_add_column` | ADD COLUMN keeps the storage id, and the fetch carries the new columns' defaults |
+| `test_premise_flushes`, `test_flushes_update_delete` | each insert and the UPDATE flush a row group inside the statement, and fetches across them, the UPDATE and a DELETE read the current rows |
+| `test_premise_recreate`, `test_recreate` | a re-created table gets a new storage id with the old geometry, and the fetch reads the new table's row |
+| `test_premise_vacuum_sorted`, `test_vacuum_sorted_inside_the_statement` | `vacuum_sorted` gives a new storage id with the old geometry and swaps two rows' item pointers, and the fetch reads the row now at that item pointer |
+| `test_no_backend_crashed_across_the_arms` | no "terminated by signal" in the server log over the scenarios |
