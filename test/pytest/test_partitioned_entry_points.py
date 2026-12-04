@@ -306,6 +306,8 @@ def test_that_partition_keeps_its_rows(pep, expect):
 # Each now says the relation is a partitioned table and hints at its partitions, for a
 # heap parent and for a parent USING pgcolumnar, and each still runs its own privilege
 # or ownership check first. Their own table, so the rows above stay as they are.
+# drop_projection, the sibling of add_projection, joined them in #2348's review: it
+# checks ownership first and then refuses a partitioned table the same way.
 VERBS = [
     ("compact", "SELECT pgcolumnar.compact('{r}')"),
     ("compact_rewrite", "SELECT pgcolumnar.compact_rewrite('{r}')"),
@@ -320,6 +322,7 @@ VERBS = [
     ("export_parquet", "SELECT pgcolumnar.export_parquet('{r}', '{d}/q_{r}.parquet')"),
     ("export_arrow", "SELECT pgcolumnar.export_arrow('{r}', '{d}/q_{r}.arrow')"),
     ("add_projection", "SELECT pgcolumnar.add_projection('{r}', 'pj_{r}', ARRAY['v'])"),
+    ("drop_projection", "SELECT pgcolumnar.drop_projection('{r}', 'pj_{r}')"),
     ("column_extent", "SELECT * FROM pgcolumnar.column_extent('{r}', 'v')"),
 ]
 
@@ -345,7 +348,7 @@ def verbs(pep, pgc_cluster, server_dir):
             who = writer if verb.startswith("export_") else peon
             r[("peon", verb)] = _refusal(who, sql.format(r="q", d=server_dir), rel="q")
         # A plain heap table has storage and is no partitioned table: every verb keeps
-        # its old refusal, 42809 with no partition hint. add_projection and
+        # its old refusal, 42809 with no partition hint. The projection verbs and
         # column_extent word theirs differently, so the message is not compared.
         c.execute("CREATE TABLE h (ts timestamptz, v int, w int)")
         for verb, sql in VERBS:

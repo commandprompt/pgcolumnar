@@ -717,9 +717,12 @@ pgcolumnar_drop_projection(PG_FUNCTION_ARGS)
 	 * means a non-owner is told only that they are not the owner: asking about
 	 * an arbitrary relation must not report back whether it is columnar. The
 	 * sibling entry points in columnar_vacuum.c and columnar_visibilitymap.c
-	 * are ordered the same way.
+	 * are ordered the same way. A partitioned table is refused after the owner
+	 * check, as add_projection refuses it, with the hint that names its
+	 * partitions (#2348).
 	 */
 	PgColumnarRequireTableOwnerByOid(relid);
+	PgColumnarRefusePartitioned(relid);
 
 	if (!PgColumnarIsColumnarRelation(relid))
 		ereport(ERROR,

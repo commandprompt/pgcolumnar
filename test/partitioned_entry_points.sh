@@ -178,6 +178,8 @@ fi
 # Each now says the relation is a partitioned table and hints at its partitions, for a
 # heap parent and for a parent USING pgcolumnar, and each still runs its own privilege
 # or ownership check first. Their own table, so the rows above stay as they are.
+# drop_projection, the sibling of add_projection, joined them in #2348's review: it
+# checks ownership first and then refuses a partitioned table the same way.
 psql_run "CREATE TABLE q (ts timestamptz, v int, w int) PARTITION BY RANGE (ts);
 CREATE TABLE q1 PARTITION OF q FOR VALUES FROM ('2026-01-01') TO ('2026-02-01') USING pgcolumnar;
 INSERT INTO q SELECT '2026-01-01'::timestamptz + g * interval '1 minute', g, g % 7 FROM generate_series(1, 1000) g;
@@ -201,6 +203,7 @@ VERBS=(
 	"export_parquet|SELECT pgcolumnar.export_parquet('%R', '$PGC_WORKDIR/q_%R.parquet')"
 	"export_arrow|SELECT pgcolumnar.export_arrow('%R', '$PGC_WORKDIR/q_%R.arrow')"
 	"add_projection|SELECT pgcolumnar.add_projection('%R', 'pj_%R', ARRAY['v'])"
+	"drop_projection|SELECT pgcolumnar.drop_projection('%R', 'pj_%R')"
 	"column_extent|SELECT * FROM pgcolumnar.column_extent('%R', 'v')"
 )
 verb_sql() { local t="${1#*|}"; echo "${t//%R/$2}"; }
@@ -221,7 +224,7 @@ for vs in "${VERBS[@]}"; do
 	esac
 done
 # A plain heap table has storage and is no partitioned table: every verb keeps its
-# old refusal, 42809 with no partition hint. add_projection and column_extent word
+# old refusal, 42809 with no partition hint. The projection verbs and column_extent word
 # theirs differently, so the message itself is not compared here.
 psql_run "CREATE TABLE h (ts timestamptz, v int, w int);"
 for vs in "${VERBS[@]}"; do

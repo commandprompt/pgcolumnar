@@ -126,8 +126,8 @@ Retry the transaction, or run the verb at `READ COMMITTED` (#2167). See
 
 A partitioned table has no storage of its own, so these functions refuse one
 (#2337, #2348). That covers every function in this section that takes one
-table, and `merge_small_groups`, `add_projection`, `export_arrow` and
-`export_parquet`. The error is `42809`. It says that the relation is a
+table, and `merge_small_groups`, `add_projection`, `drop_projection`,
+`export_arrow` and `export_parquet`. The error is `42809`. It says that the relation is a
 partitioned table, and hints to call the function on each partition, which
 `pg_partition_tree` lists. Each function checks privileges first. So a role that
 may not use the table gets that error, and learns nothing about the table.

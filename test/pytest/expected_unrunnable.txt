@@ -180,7 +180,7 @@
 16 test_partitioned_entry_points.py::test_the_parent_holds_no_retention_default
 16 test_partitioned_entry_points.py::test_expire_refuses_a_parent_with_no_retention_default
 16 test_partitioned_entry_points.py::test_that_partition_keeps_its_rows
-# And #2348: the 14 verbs and exports on a pgcolumnar partitioned parent.
+# And #2348: the 14 verbs and exports, and drop_projection, on a pgcolumnar partitioned parent.
 15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[compact]
 15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[compact_rewrite]
 15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[merge_small_groups]
@@ -194,6 +194,7 @@
 15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[export_parquet]
 15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[export_arrow]
 15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[add_projection]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[drop_projection]
 15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[column_extent]
 16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[compact]
 16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[compact_rewrite]
@@ -208,6 +209,7 @@
 16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[export_parquet]
 16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[export_arrow]
 16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[add_projection]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[drop_projection]
 16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[column_extent]
 
 # Every major: pg_upgrade needs a SECOND, older major, named by

@@ -2097,7 +2097,8 @@ cluster_key_fn(const char *curve)
  *		privilege check first, so a role that may not read the table is refused
  *		by that check and learns nothing about the table's layout. The code is
  *		42809, as every other refusal of a table that is not columnar. The
- *		verbs and exports of #2348 call it too, each after its own check.
+ *		verbs and exports of #2348 call it too, each after its own check, and
+ *		so does drop_projection.
  */
 void
 PgColumnarRefusePartitioned(Oid relid)
