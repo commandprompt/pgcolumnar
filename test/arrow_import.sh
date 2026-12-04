@@ -928,13 +928,15 @@ PY
 	# Tags outside the scalar families above. On unpatched main a large string
 	# ['a','b'] into text stored '' and 'a', and a large binary into bytea
 	# stored '\x' and '\x61': the reader took the 64-bit offsets as 32-bit
-	# ones. A duration into a 4-byte int stored 5 and 0, read at half width. A
-	# null-type column failed with XX001, and a binary into numeric(5,2), whose
-	# node is a decimal, did too. Each is now refused by type.
-	check "a large string file is refused for text, not read with short offsets (#2082)" \
-		"$(tu_import_state tu_lstr text)" "42804"
-	check "a large binary file is refused for bytea, not read with short offsets (#2082)" \
-		"$(tu_import_state tu_lbin bytea)" "42804"
+	# ones. #2082 refused both, and #2119 reads their 64-bit offsets, so each
+	# now stores its own values. A duration into a 4-byte int stored 5 and 0,
+	# read at half width. A null-type column failed with XX001, and a binary
+	# into numeric(5,2), whose node is a decimal, did too. Each is refused by
+	# type.
+	check "a large string file imports into text with its values, not read with short offsets (#2119)" \
+		"$(tu_values tu_lstr text)" "a,b"
+	check "a large binary file imports into bytea with its values, not read with short offsets (#2119)" \
+		"$(tu_values tu_lbin bytea)" '\x61,\x62'
 	check "a duration file is refused for a 4-byte int, not read at half width (#2082)" \
 		"$(tu_import_state tu_dur int)" "42804"
 	check "a null-type file is refused for text, not called malformed (#2082)" \
@@ -978,6 +980,10 @@ PY
 		mx_utf8:varchar mx_utf8:json mx_utf8:jsonb
 		mx_bin:text mx_bin:bytea mx_bin:numeric mx_bin:numeric(50,2)
 		mx_bin:varchar mx_bin:json mx_bin:jsonb
+		mx_lutf8:text mx_lutf8:bytea mx_lutf8:numeric mx_lutf8:numeric(50,2)
+		mx_lutf8:varchar mx_lutf8:json mx_lutf8:jsonb
+		mx_lbin:text mx_lbin:bytea mx_lbin:numeric mx_lbin:numeric(50,2)
+		mx_lbin:varchar mx_lbin:json mx_lbin:jsonb
 		mx_d32:date mx_t64:time mx_ts:timestamp mx_ts:timestamptz
 		mx_dur:bigint mx_dec:numeric(10,0) mx_fsb16:uuid "
 	mx_kept=" $(printf '%s ' $mx_kept)"
@@ -1076,8 +1082,8 @@ else
 			"control: an int64 file still imports into timestamp as microseconds (#2082)" \
 			"control: a string file still imports into bytea (#2082)" \
 			"control: a binary file still imports into text (#2082)" \
-			"a large string file is refused for text, not read with short offsets (#2082)" \
-			"a large binary file is refused for bytea, not read with short offsets (#2082)" \
+			"a large string file imports into text with its values, not read with short offsets (#2119)" \
+			"a large binary file imports into bytea with its values, not read with short offsets (#2119)" \
 			"a duration file is refused for a 4-byte int, not read at half width (#2082)" \
 			"a null-type file is refused for text, not called malformed (#2082)" \
 			"a binary file is refused for a numeric(5,2) column, not called malformed (#2082)" \
@@ -1263,7 +1269,9 @@ check "control: import_arrow still reads a local path that holds s3a:// past its
 # numeric kinds, so the inner List tag under the bigint element was ignored and
 # the batch was read with the wrong buffer layout. A large list into bigint[]
 # was worse: it IMPORTED, as {} and {1,2} for [[1,2],[3]], because its 64-bit
-# offsets were read as 32-bit ones. Each is now refused with 42804, naming the
+# offsets were read as 32-bit ones; #1932 refused it, and #2119 reads it with
+# its own offsets, so it now stores {1,2} and {3}, and is refused for a scalar
+# column. Each wrong shape is refused with 42804, naming the
 # column, as import_parquet refuses the same shape (#1917). The controls are a
 # list<int64> file and a map file that must still import, and a list<int64>
 # file whose last offset runs past its value buffer, which is genuinely damaged
@@ -1310,9 +1318,9 @@ PY
 	check "import_arrow refuses a list of structs and a list of maps for a bigint[] column with 42804 (#1932)" \
 		"$(nl_import nl_lstruct 'bigint[]') / $(nl_import nl_lmap 'bigint[]')" \
 		'42804 Arrow column "l" holds a struct, which pgcolumnar.import_arrow cannot read into type bigint|0 / 42804 Arrow column "l" holds a map, which pgcolumnar.import_arrow cannot read into type bigint|0'
-	check "import_arrow refuses a large list for a bigint[] or a bigint column with 42804, not read as wrong arrays (#1932)" \
-		"$(nl_import nl_large 'bigint[]') / $(nl_import nl_large bigint nl_t_nl_large_scalar)" \
-		'42804 Arrow column "l" holds a large list, which pgcolumnar.import_arrow cannot read into type bigint[]|0 / 42804 Arrow column "l" holds a large list, which pgcolumnar.import_arrow cannot read into type bigint|0'
+	check "import_arrow reads a large list into a bigint[] column with its values, and refuses it for a bigint column with 42804 (#2119)" \
+		"$(nl_import nl_large 'bigint[]')|$(q "SELECT string_agg(l::text, ';' ORDER BY n) FROM nl_t_nl_large;") / $(nl_import nl_large bigint nl_t_nl_large_scalar)" \
+		'2|2|{1,2};{3} / 42804 Arrow column "l" holds a large list, which pgcolumnar.import_arrow cannot read into type bigint|0'
 	check "import_arrow refuses a plain int64 column for a bigint[] column with 42804 (#1932)" \
 		"$(nl_import nl_int 'bigint[]')" \
 		'42804 Arrow column "l" holds an integer, which pgcolumnar.import_arrow cannot read into type bigint[]|0'
@@ -1328,7 +1336,7 @@ else
 	for _ai_nest in \
 			"import_arrow refuses a list of lists for a bigint[] column with 42804, naming the column (#1932)" \
 			"import_arrow refuses a list of structs and a list of maps for a bigint[] column with 42804 (#1932)" \
-			"import_arrow refuses a large list for a bigint[] or a bigint column with 42804, not read as wrong arrays (#1932)" \
+			"import_arrow reads a large list into a bigint[] column with its values, and refuses it for a bigint column with 42804 (#2119)" \
 			"import_arrow refuses a plain int64 column for a bigint[] column with 42804 (#1932)" \
 			"control: a list<int64> file still imports into a bigint[] column, with its count and sum (#1932)" \
 			"control: a map file still imports into an array of a composite (#1932)" \
@@ -1394,9 +1402,9 @@ check "import_arrow into a table with a projection, with or without set_options,
 # ['hi','there'] imported into text as '' and 'hi'. The reader takes every Binary
 # and Utf8 offset buffer as 32-bit, so the 64-bit offsets [0, 1] read as 0 and 0.
 # The string and binary views have no offset buffer at all and were called
-# malformed (XX001). Until import_arrow reads these layouts it refuses each one
-# with 42804, naming the column and the Arrow type, at any depth. The control is
-# a binary and a string file, which must still import with their values.
+# malformed (XX001). #2097 refused each one with 42804, and #2119 reads each in
+# its own layout, so each now stores its values, at any depth. The control is a
+# binary and a string file, which must still import with their values.
 if [ "$have_pyarrow" = 1 ]; then
 	echo "-- #2097: large and view layouts of binary and string"
 	python3 - "$PGC_WORKDIR" <<'PY'
@@ -1422,23 +1430,26 @@ PY
 		printf '%s|%s\n' "$(ai_outcome "SELECT pgcolumnar.import_arrow('$t', '$PGC_WORKDIR/$1.arrows')")" \
 			"$(q "SELECT count(*) FROM $t;")"
 	}
-	check "import_arrow refuses a large binary for a bytea column with 42804, not stored as an empty bytea (#2097)" \
-		"$(lv_import lv_lb1 bytea) / $(lv_import lv_lb3 bytea)" \
-		'42804 Arrow column "v" holds a large binary, which pgcolumnar.import_arrow cannot read into type bytea|0 / 42804 Arrow column "v" holds a large binary, which pgcolumnar.import_arrow cannot read into type bytea|0'
-	check "import_arrow refuses a large string for a text or a text[] column with 42804, not stored as wrong strings (#2097)" \
-		"$(lv_import lv_ls text) / $(lv_import lv_lls 'text[]')" \
-		'42804 Arrow column "v" holds a large string, which pgcolumnar.import_arrow cannot read into type text|0 / 42804 Arrow column "v" holds a large string, which pgcolumnar.import_arrow cannot read into type text|0'
-	check "import_arrow refuses a string view and a binary view with 42804, not as a malformed file (#2097)" \
-		"$(lv_import lv_sv text) / $(lv_import lv_bv bytea)" \
-		'42804 Arrow column "v" holds a string view, which pgcolumnar.import_arrow cannot read into type text|0 / 42804 Arrow column "v" holds a binary view, which pgcolumnar.import_arrow cannot read into type bytea|0'
+	lv_values() {	# lv_values FIXTURE -> the stored values in n order, NULL as NULL, comma-joined
+		q "SELECT string_agg(coalesce(v::text, 'NULL'), ',' ORDER BY n) FROM lv_t_$1;"
+	}
+	check "import_arrow reads a large binary into a bytea column with its values, not an empty bytea (#2119)" \
+		"$(lv_import lv_lb1 bytea)|$(lv_values lv_lb1) / $(lv_import lv_lb3 bytea)|$(lv_values lv_lb3)" \
+		'1|1|\x78 / 3|3|\x68656c6c6f,\x776f726c6421,NULL'
+	check "import_arrow reads a large string into a text or a text[] column with its values (#2119)" \
+		"$(lv_import lv_ls text)|$(lv_values lv_ls) / $(lv_import lv_lls 'text[]')|$(lv_values lv_lls)" \
+		'2|2|hi,there / 2|2|{hi},{there}'
+	check "import_arrow reads a string view and a binary view into text and bytea with their values, not as a malformed file (#2119)" \
+		"$(lv_import lv_sv text)|$(lv_values lv_sv) / $(lv_import lv_bv bytea)|$(lv_values lv_bv)" \
+		'2|2|hi,there / 1|1|\x6869'
 	check "control: a binary and a string file still import into bytea and text, with their values (#2097)" \
 		"$(lv_import lv_bin bytea)|$(q "SELECT v FROM lv_t_lv_bin;") / $(lv_import lv_str text)|$(q "SELECT string_agg(v, ',' ORDER BY n) FROM lv_t_lv_str;")" \
 		'1|1|\x78 / 2|2|hi,there'
 else
 	for _ai_lv in \
-			"import_arrow refuses a large binary for a bytea column with 42804, not stored as an empty bytea (#2097)" \
-			"import_arrow refuses a large string for a text or a text[] column with 42804, not stored as wrong strings (#2097)" \
-			"import_arrow refuses a string view and a binary view with 42804, not as a malformed file (#2097)" \
+			"import_arrow reads a large binary into a bytea column with its values, not an empty bytea (#2119)" \
+			"import_arrow reads a large string into a text or a text[] column with its values (#2119)" \
+			"import_arrow reads a string view and a binary view into text and bytea with their values, not as a malformed file (#2119)" \
 			"control: a binary and a string file still import into bytea and text, with their values (#2097)"; do
 		check_skip "$_ai_lv" \
 			"SKIP  $_ai_lv (pyarrow not available)" \

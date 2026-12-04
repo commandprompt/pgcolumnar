@@ -54,6 +54,7 @@ SUITES=(
 	arrow_file_format
 	arrow_import
 	arrow_import_codec
+	arrow_import_layouts
 	arrow_nested
 	arrow_nested_import
 	arrow_read
