@@ -534,6 +534,7 @@ pgcolumnar_column_extent(PG_FUNCTION_ARGS)
 	 */
 	PgColumnarRequireNoRowSecurity(relid);
 	rel = relation_open(relid, AccessShareLock);
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 		ereport(ERROR,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),

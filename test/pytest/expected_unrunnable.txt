@@ -43,6 +43,13 @@
 17 test_analyze_function.py::test_null_frac_counts_live_rows_not_ones_a_delete_left
 17 test_analyze_function.py::test_the_documented_statistics_are_the_ones_written
 17 test_analyze_function.py::test_a_covering_projection_does_not_decide_which_columns_get_statistics
+# And #2337: pgcolumnar.analyze on a partition and its refusal on the partitioned parent.
+15 test_partitioned_entry_points.py::test_analyze_runs_on_the_partition
+15 test_partitioned_entry_points.py::test_analyze_refuses_a_partitioned_table
+16 test_partitioned_entry_points.py::test_analyze_runs_on_the_partition
+16 test_partitioned_entry_points.py::test_analyze_refuses_a_partitioned_table
+17 test_partitioned_entry_points.py::test_analyze_runs_on_the_partition
+17 test_partitioned_entry_points.py::test_analyze_refuses_a_partitioned_table
 
 # PostgreSQL 15, 16 and 17: WITHOUT OVERLAPS arrived in PostgreSQL 18, so there
 # is no temporal constraint machinery to compare against.
@@ -160,6 +167,50 @@
 16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[drop_col]
 16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[sub]
 16 test_create_with_options.py::test_a_pgcolumnar_parents_defaults[drop]
+# And #2337: expire on a pgcolumnar partitioned parent, with and without a retention default.
+15 test_partitioned_entry_points.py::test_the_parent_holds_a_retention_default
+15 test_partitioned_entry_points.py::test_expire_refuses_a_parent_with_a_retention_default
+15 test_partitioned_entry_points.py::test_the_partition_keeps_its_rows
+15 test_partitioned_entry_points.py::test_the_parent_holds_no_retention_default
+15 test_partitioned_entry_points.py::test_expire_refuses_a_parent_with_no_retention_default
+15 test_partitioned_entry_points.py::test_that_partition_keeps_its_rows
+16 test_partitioned_entry_points.py::test_the_parent_holds_a_retention_default
+16 test_partitioned_entry_points.py::test_expire_refuses_a_parent_with_a_retention_default
+16 test_partitioned_entry_points.py::test_the_partition_keeps_its_rows
+16 test_partitioned_entry_points.py::test_the_parent_holds_no_retention_default
+16 test_partitioned_entry_points.py::test_expire_refuses_a_parent_with_no_retention_default
+16 test_partitioned_entry_points.py::test_that_partition_keeps_its_rows
+# And #2348: the 14 verbs and exports, and drop_projection, on a pgcolumnar partitioned parent.
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[compact]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[compact_rewrite]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[merge_small_groups]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[vacuum]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[vacuum_sorted]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[cluster]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[cluster_hilbert]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[recluster]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[recluster_hilbert]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[truncate]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[export_parquet]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[export_arrow]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[add_projection]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[drop_projection]
+15 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[column_extent]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[compact]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[compact_rewrite]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[merge_small_groups]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[vacuum]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[vacuum_sorted]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[cluster]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[cluster_hilbert]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[recluster]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[recluster_hilbert]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[truncate]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[export_parquet]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[export_arrow]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[add_projection]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[drop_projection]
+16 test_partitioned_entry_points.py::test_verb_refuses_a_parent_using_pgcolumnar[column_extent]
 
 # Every major: pg_upgrade needs a SECOND, older major, named by
 # PGC_UPGRADE_FROM_PG_CONFIG, and the matrix runs one major at a time. A run that
