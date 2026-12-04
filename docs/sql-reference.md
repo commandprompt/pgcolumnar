@@ -1143,6 +1143,30 @@ format. The function reads the stream inside an IPC file and ignores its footer.
 A message or body length larger than the rest of the file is refused with
 `XX001` before any memory is allocated for it.
 
+A record batch body compressed with `LZ4_FRAME` or `ZSTD` is decompressed, so
+the default output of `pyarrow.feather.write_feather`, which uses `LZ4_FRAME`,
+imports (#2117). A buffer stored uncompressed inside a compressed body, behind
+a length of `-1`, is read as it is. Each codec needs its library in the build,
+as the `lz4` and `zstd` table codecs do. A build without one refuses a file
+compressed with that codec with `0A000`, and the message names the codec. A
+buffer is refused with `XX001` when it claims an uncompressed length below `-1`
+or above 1 GB. It is refused too when its compressed bytes cannot produce the
+length it claims, or do not decompress to exactly that length. A claim is also
+refused when it is longer than what its column can read for the batch's rows.
+The limit is rounded up to a multiple of 64 bytes. This check runs before anything is
+decompressed, so a small file cannot make the server allocate gigabytes for a
+few rows. A buffer that no column reads is not decompressed.
+
+A dictionary-encoded column is decoded to its values, for any value type the
+target column accepts. The index can be an `int8`, `int16`, `int32` or
+`int64`, signed or unsigned. pandas writes a categorical column this way, and
+R a factor. A dictionary can sit inside a list, and a dictionary's values can
+themselves be dictionary-encoded. In the stream format a dictionary can be
+extended by a delta or replaced by a later `DictionaryBatch`. A NULL index, or
+an index of a NULL dictionary value, stores NULL. An index outside the
+dictionary, and a `DictionaryBatch` whose id no field uses, are refused with
+`XX001`.
+
 Temporal columns are read in the unit the file declares, not the unit
 `export_arrow` writes. A `date` column accepts `date32` and `date64`. A `time`
 column accepts `time32` in seconds or milliseconds, and `time64` in microseconds
@@ -1725,6 +1749,67 @@ to find them.
 -- read gamma then alpha, by id, in that order
 SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet', ARRAY[12, 7])
   AS t(g int, a int);
+```
+
+### pgcolumnar.read_parquet(path text, hive_partitioning boolean) returns setof record
+
+Returns the rows of a Parquet file, directory or glob as the one-argument form
+does. With `hive_partitioning` true it also reads Hive-style partition columns
+from the path (#2107). A tree written as `year=2024/region=eu/part-0.parquet`
+carries two column values in its directory names, and the files hold only the
+other columns. With `hive_partitioning` false the call reads as the one-argument
+form.
+
+`read_parquet(path text, match_by text, hive_partitioning boolean)` combines
+the two options: the partition columns read from the path, and the other
+columns bind as `match_by` says. Name the arguments, as in
+`read_parquet(path, match_by => 'name_ci', hive_partitioning => true)`.
+
+A declared column is a partition column when its name is the key of a
+`key=value` directory component below the path's root. The root is the path
+itself for a file, a directory or a prefix. For a glob it is the part before the
+directory that holds the first glob character, so `'/data/t/*/*.parquet'` has the
+root `/data/t/`. A component above the root does not set a column, and neither
+does a file named `col=value.parquet`. Keys are taken from every file the path
+names, and every file must then carry every one of them. A file without one is
+refused with `HV004`, and the message names the file. Keys that no declared
+column names are ignored.
+
+The value is percent-decoded first, so `us%2Fwest` reads as `us/west`.
+`__HIVE_DEFAULT_PARTITION__`, which Hive, Spark and pyarrow write for a null
+value, reads as NULL. The text is then converted with the declared type's input
+function. A value that does not convert raises that type's error, such as
+`22P02`. A context line names the column, the value and the file.
+
+A partition column has no file column, so the binding skips it. By name, it is
+never refused as missing (`42703`). By position, it does not count among the
+file's leaf columns. The other columns bind as in the one-argument form, by name
+unless `match_by` says otherwise, so they may come in any order.
+
+A partition column that the file also holds as a top-level column is refused
+with `42702`, naming the column and the file. The reader does not choose one of
+the two values. Under `match_by => 'name_ci'` the names compare without case, so
+a file column `Region` clashes with the key `region`, since `region` would bind
+it. The keys themselves match the declared names exactly. A declared column that
+is neither in the file nor a partition key gets the error it gets without
+`hive_partitioning`. That is `42703` by name and `42804` by position.
+
+`hive_partitioning` is off unless you turn it on, because a value read from a
+directory name changes the rows a query returns. With it off, a declared
+partition column is refused as a column the file lacks. The error has a context
+line that names the key and says to read it with `hive_partitioning => true`.
+
+`read_parquet` is a function, so it sees no predicate and reads every file. To
+skip the files that a predicate on a partition column excludes, use a foreign
+table with the `hive_partitioning` option.
+
+<!-- doc-run: needs: a Hive-partitioned Parquet tree -->
+```sql
+-- /data/sales/year=2024/region=eu/part-0.parquet holds (id, amount)
+SELECT year, region, sum(amount)
+  FROM pgcolumnar.read_parquet('/data/sales/*/*/*.parquet', hive_partitioning => true)
+       AS t(id bigint, amount int, year int, region text)
+ GROUP BY 1, 2;
 ```
 
 ### pgcolumnar.parquet_schema(path text) returns table(column_name text, data_type text, nullable bool, field_id int)
@@ -2379,16 +2464,23 @@ or a pattern, expanded the same way as a local path. For a remote server the
 endpoint and credentials come from the server and user-mapping options described
 in [Object storage](#object-storage).
 
-Table options: `path`, `match_by`, and `partition_columns` for a Hive-style
-layout. `match_by` is `name` (the default), `name_ci` or `position`, as for
-`read_parquet(path, match_by)`. By name, the table declares any subset of the
-file's columns, in any order (#2109). Any other value is refused with SQLSTATE
-HV024. `partition_columns` names the columns whose values come from `col=value`
-directory components rather than from the files. You declare these columns. pgColumnar does not infer
-them, because an incorrect value would change the rows that a query returns, with
-no message. A predicate on a partition column removes complete files before the
-reader opens them. The plan shows this as
-`Files Pruned`.
+Table options: `path`, `match_by`, and `partition_columns` or `hive_partitioning`
+for a Hive-style layout. `match_by` is `name` (the default), `name_ci` or
+`position`, as for `read_parquet(path, match_by)`. By name, the table declares any
+subset of the file's columns, in any order (#2109). Any other value is refused
+with SQLSTATE HV024. `partition_columns` names the columns whose values come from
+`col=value` directory components rather than from the files.
+`hive_partitioning 'true'` infers them instead (#2107). A declared column is then
+a partition column when its name is a key of a `key=value` directory component
+below the path. The section on `read_parquet(path, hive_partitioning => true)`
+gives the rules for the values, the null marker and the errors. The two options cannot both be set
+(`HV021`), and `hive_partitioning` takes a boolean (`HV024`). It is off by default,
+because an incorrect value would change the rows that a query returns, with no
+message. A partition column, declared or inferred, has no file column, so every
+`match_by` binding skips it, and the other columns bind as `match_by` says. A
+predicate on a partition column removes complete
+files before the reader opens them. The plan shows this as `Files Pruned`, and
+`Files` counts the files that opened.
 
 ```sql
 CREATE SERVER pq FOREIGN DATA WRAPPER pgcolumnar_parquet;
@@ -2399,6 +2491,10 @@ CREATE FOREIGN TABLE events_parquet (id bigint, customer_id int, amount numeric(
 -- events/dt=2026-01-01/region=eu/part-0.parquet
 CREATE FOREIGN TABLE events_p (id int, amount numeric(12,2), dt date, region text)
   SERVER pq OPTIONS (path '/data/events', partition_columns 'dt,region');
+
+-- the same tree, with dt and region inferred from the path
+CREATE FOREIGN TABLE events_h (id int, amount numeric(12,2), dt date, region text)
+  SERVER pq OPTIONS (path '/data/events', hive_partitioning 'true');
 
 SELECT sum(amount) FROM events_parquet WHERE ts >= '2026-01-01';
 

@@ -3132,26 +3132,28 @@ guard_tests 931
 # the function's query is a Parallel Seq Scan in workers, and the UPDATE calling it runs and answers as serially.
 # restated after the merge of origin/main 8483d495 (#2300, #2302, #2308): 7032 + 2 = 7034.
 # restated after the merge of origin/main 4dde928f (#2305, #2307): 7063 + 2 = 7065.
+# cluster_tests 8145 -> 8187 for #2107's 42 tests in the new test_parquet_hive_partitioning.py: Hive partition columns
+# inferred from the path by read_parquet(path, hive_partitioning) and the foreign table option (pyarrow md5s, percent
+# decoding, the null marker, a bad cast naming the file, a missing key, a key colliding with a file column, a key above
+# the glob's root, with and without a backslash escape, pruning on inferred columns, the s3:// prefix and glob), by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8187 -> 8197 for #2107's 10 tests in test_parquet_hive_partitioning.py under #2109's binding: an
+# inferred partition column under name binding with the list in another order, match_by name_ci and position with
+# hive_partitioning, the foreign table with both options, and the partition-key collision under name and name_ci,
+# by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8197 -> 8201 for #2338 B1: 4 in test_objstore_listing.py, an exact S3:// key read through
+# read_parquet (one more parameter), with hive_partitioning on, through a foreign table, and the HV004 refusal of an
+# exact-key root's own dt= under S3:// as under s3://. By collection.
+# cluster_tests 8201 -> 8205 for the #2338 review: 4 in test_objstore_listing.py, a plain HTTP fixture premise and an
+# exact HTTP:// key read with hive off, with hive on, and refused 42703 with dt listed, under HTTP:// and Http:// as
+# under http://. By collection.
 # cluster_tests 8145 -> 8274 for #2319's 129 tests in the new test_cursor_rewrite_in_use.py: two premises, an
 # arm per verb that it runs and moves or drops rows with no cursor open (9), for each of nine verbs under four cursor shapes a plan premise,
 # the 55006 refusal and the refusal naming the table (108), a CLOSE control per verb (9) and the crash count, by
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 8145 -> 8192 for #2112's 47 tests in the new test_rollup_partitioned.py: refusals before anything is
-# created (a heap source, a heap partition, nothing left behind); a partitioned source with colliding group numbers
-# (create, first refresh, appends, a new partition, deletes in one leaf and the rows that recomputes); sub-partitions
-# and the default partition; detach, drop, re-attach, VACUUM FULL, a heap partition, a Parquet partition and
-# tier_partition; DROP and ATTACH beside a paused refresh; a source of 500 partitions; and who may list a source's
-# leaves. By collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
-# cluster_tests 8192 -> 8210 for the review round of #2112 (#2339): 18 tests more in test_rollup_partitioned.py.
-# The refresh's and rebase_rollup's locks on every partitioned member, read from pg_locks; ATTACH and DETACH
-# CONCURRENTLY one level down during a paused refresh; a member attached while the refresh waits, locked too;
-# overlapping refreshes in both orders; rebase then re-attach still refused; create_rollup's 42501. Counted by
-# pytest --collect-only over every file outside NO_CLUSTER: 8210 tests collected.
-# cluster_tests 8210 -> 8215 for review round B4 on #2339: test_rollup_partitioned.py collects 70 (was 65), the leaf
-# VACUUM beside a paused refresh and the root-first lock order, with their premises.
-# restated after the merge of origin/main adff2e31 (#2346): 8274 + 70 (test_rollup_partitioned.py) = 8344.
-# cluster_tests 8344 -> 8348 for review round B5 on #2339: test_rollup_partitioned.py collects 74 (was 70), the
-# root-first order on a partitioned member older than its parent, and a "saw the refresh waiting" premise per arm.
-# cluster_tests 8348 -> 8352 for review round B6/B7 on #2339: test_rollup_partitioned.py collects 78 (was 74),
-# the root-first handshake against rebase_rollup and create_rollup, each with its "saw it waiting" premise.
-cluster_tests 8352
+# restated after the merge of origin/main adff2e31 (#2346): 8205 + 129 = 8334.
+# restated after the merge of origin/main 6c098a75 (#2338): 8334 + 58 (#2341's test_index_concurrently.py and the
+# tests it adds to existing files; no cluster test file changed on both sides) = 8392.
+# restated by jdatcmd onto d65b2be2: 8392 + 61 (this branch's tests) = 8453.
+# restated by jdatcmd onto e6bd1775: 8453 + 78 (this branch's tests) = 8531.
+cluster_tests 8531

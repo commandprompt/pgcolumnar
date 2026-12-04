@@ -30,6 +30,13 @@
 
 #include <unistd.h>
 
+#ifdef HAVE_LIBLZ4
+#include <lz4frame.h>
+#endif
+#ifdef HAVE_LIBZSTD
+#include <zstd.h>
+#endif
+
 #include "fmgr.h"
 #include "funcapi.h"
 #include "access/detoast.h"
@@ -1407,11 +1414,13 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
  * Arrow IPC stream import: pgcolumnar.import_arrow(rel regclass, path text).
  *
  * Reads an Arrow IPC *stream* file (as pgcolumnar.export_arrow writes, and as
- * pyarrow writes for non-dictionary arrays) and inserts its rows into an
+ * pyarrow writes) and inserts its rows into an
  * existing columnar table whose column types match the file's schema, using
- * the reverse of the export type mapping. Uncompressed bodies only; a
- * DictionaryBatch or a compressed RecordBatch is rejected. Because it parses an
- * external file, every metadata and body read is bounds-checked and a
+ * the reverse of the export type mapping. A body compressed with LZ4_FRAME or
+ * ZSTD is decompressed, and a dictionary-encoded field is decoded through its
+ * DictionaryBatch messages, deltas and replacements included (#2117).
+ * Because it parses an external file, every metadata and body read is
+ * bounds-checked, as is every decompressed length and dictionary index, and a
  * malformed file raises ERRCODE_DATA_CORRUPTED rather than reading out of
  * bounds.
  * ========================================================================= */
@@ -1592,7 +1601,24 @@ typedef struct ImpNode
 	/* per-schema buffer assignment */
 	int			validBuf;
 	int			offBuf;			/* list/utf8 offsets, else -1 */
-	int			dataBuf;		/* scalar/utf8 data, else -1 */
+	int			dataBuf;		/* scalar/utf8 data, or dictionary indices, else -1 */
+
+	/*
+	 * A dictionary-encoded field (#2117). In a RecordBatch the node holds a
+	 * validity bitmap and an index buffer (dataBuf) only. dictValues is the
+	 * node as its value type, with buffers numbered for a DictionaryBatch,
+	 * and the dictionary itself is decoded into dictVals/dictNulls.
+	 */
+	bool		isDict;
+	int64		dictId;
+	int			idxWidth;		/* index bytes: 1, 2, 4 or 8 */
+	bool		idxSigned;
+	struct ImpNode *dictValues;
+	int			dictBuffers;	/* buffers a DictionaryBatch must hold */
+	MemoryContext dictCtx;
+	Datum	   *dictVals;
+	bool	   *dictNulls;
+	int64		dictN;
 }			ImpNode;
 
 /* build an import node for a target column type; *ok=false if unsupported */
@@ -1737,6 +1763,13 @@ static void
 imp_assign_buffers(ImpNode *n, int *bufcur)
 {
 	n->validBuf = (*bufcur)++;
+	if (n->isDict)
+	{
+		/* a dictionary-encoded field: validity, then the indices (#2117) */
+		n->offBuf = -1;
+		n->dataBuf = (*bufcur)++;
+		return;
+	}
 	switch (n->kind)
 	{
 		case A_LIST:
@@ -2108,6 +2141,57 @@ arrow_tag_has_params(uint8 typetag)
 	}
 }
 
+/*
+ * Make a node dictionary-encoded, from the DictionaryEncoding table at `enc`
+ * (Schema.fbs): an id, and an Int index type that defaults to signed 32 bits.
+ * The node has already been checked as the field's VALUE type, which is what
+ * the dictionary holds, so a copy of it becomes the value node a
+ * DictionaryBatch is decoded with (#2117).
+ */
+static void
+imp_set_dict(ImpNode *n, const uint8 *meta, uint32 metaLen, uint32 enc,
+			 const char *colname)
+{
+	uint32		pos;
+	int32		bitWidth = 32;
+	bool		isSigned = true;
+	int			nbuf = 0;
+
+	if (n->isDict)
+		IMPORT_CORRUPT("a field is dictionary-encoded twice");
+	pos = pgc_fb_field(meta, metaLen, enc, 0);	/* id (i64) */
+	n->dictId = pos ? fbr_i64(meta, metaLen, pos) : 0;
+	pos = pgc_fb_field(meta, metaLen, enc, 1);	/* indexType (Int) */
+	if (pos != 0)
+	{
+		uint32		it = pgc_fb_indirect(meta, metaLen, pos);
+
+		pos = pgc_fb_field(meta, metaLen, it, 0);	/* bitWidth (i32) */
+		bitWidth = pos ? fbr_i32(meta, metaLen, pos) : 0;
+		pos = pgc_fb_field(meta, metaLen, it, 1);	/* is_signed (bool) */
+		isSigned = pos ? fbr_u8(meta, metaLen, pos) != 0 : false;
+	}
+	if (bitWidth != 8 && bitWidth != 16 && bitWidth != 32 && bitWidth != 64)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: Arrow column \"%s\" has a dictionary index of %d bits",
+						colname, bitWidth)));
+
+	n->dictValues = palloc(sizeof(ImpNode));
+	memcpy(n->dictValues, n, sizeof(ImpNode));
+	imp_assign_buffers(n->dictValues, &nbuf);
+	n->dictBuffers = nbuf;
+	n->isDict = true;
+	n->idxWidth = bitWidth / 8;
+	n->idxSigned = isSigned;
+	n->dictCtx = AllocSetContextCreate(CurrentMemoryContext,
+									   "columnar import dictionary",
+									   ALLOCSET_DEFAULT_SIZES);
+	n->dictVals = NULL;
+	n->dictNulls = NULL;
+	n->dictN = 0;
+}
+
 static void
 imp_apply_field(ImpNode *n, const uint8 *meta, uint32 metaLen, uint32 field,
 				const char *colname, const char *path, int listDepth)
@@ -2312,6 +2396,11 @@ imp_apply_field(ImpNode *n, const uint8 *meta, uint32 metaLen, uint32 field,
 							colname, path,
 							listDepth + (n->kind == A_LIST ? 1 : 0));
 	}
+
+	/* Field slot 4: a DictionaryEncoding, after the value type is applied */
+	pos = pgc_fb_field(meta, metaLen, field, 4);
+	if (pos != 0)
+		imp_set_dict(n, meta, metaLen, pgc_fb_indirect(meta, metaLen, pos), colname);
 }
 
 static Datum
@@ -2529,6 +2618,56 @@ imp_value_at(ImpNode *n, const uint8 *body, const int64 *bufOff,
 	if (*isnull)
 		return (Datum) 0;
 
+	if (n->isDict)
+	{
+		/*
+		 * The value is the dictionary's entry at the index. An index outside
+		 * the dictionary decoded so far is refused, never read: a reader that
+		 * trusts it reads past dictVals (#2117).
+		 */
+		const uint8 *ip = body + bufOff[n->dataBuf] + i * n->idxWidth;
+		int64		idx;
+
+		switch (n->idxWidth)
+		{
+			case 1:
+				idx = n->idxSigned ? (int64) *(const int8 *) ip : (int64) *ip;
+				break;
+			case 2:
+				{
+					uint16		v;
+
+					memcpy(&v, ip, 2);
+					idx = n->idxSigned ? (int64) (int16) v : (int64) v;
+					break;
+				}
+			case 4:
+				{
+					uint32		v;
+
+					memcpy(&v, ip, 4);
+					idx = n->idxSigned ? (int64) (int32) v : (int64) v;
+					break;
+				}
+			default:
+				{
+					uint64		v;
+
+					memcpy(&v, ip, 8);
+					/* an unsigned index past INT64_MAX is out of range either way */
+					idx = (!n->idxSigned && v > (uint64) PG_INT64_MAX) ? -1 : (int64) v;
+					break;
+				}
+		}
+		if (idx < 0 || idx >= n->dictN)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("columnar: malformed Arrow IPC file: dictionary index " INT64_FORMAT " is out of range for dictionary id " INT64_FORMAT " of " INT64_FORMAT " values",
+							idx, n->dictId, n->dictN)));
+		*isnull = n->dictNulls[idx];
+		return n->dictVals[idx];
+	}
+
 	if (n->kind == A_LIST)
 	{
 		int64		oOff = bufOff[n->offBuf];
@@ -2616,6 +2755,16 @@ imp_check_bounds(ImpNode *n, const uint8 *body, const int64 *bufOff,
 			IMPORT_CORRUPT("validity buffer too small for the row count");
 	}
 
+	/* a dictionary-encoded field: count indices of idxWidth bytes (#2117) */
+	if (n->isDict)
+	{
+		if (n->dataBuf < 0 || n->dataBuf >= nbuffers)
+			IMPORT_CORRUPT("index buffer index out of range");
+		if (count > bufLen[n->dataBuf] / n->idxWidth)
+			IMPORT_CORRUPT("index buffer too small for the row count");
+		return;
+	}
+
 	if (n->kind == A_STRUCT)
 	{
 		int			a,
@@ -2677,6 +2826,547 @@ imp_check_bounds(ImpNode *n, const uint8 *body, const int64 *bufOff,
 		IMPORT_CORRUPT("non-positive scalar width");
 	if (count > bufLen[n->dataBuf] / n->width)
 		IMPORT_CORRUPT("value buffer too small for the row count");
+}
+
+/*
+ * Arrow BodyCompression codecs (Message.fbs CompressionType). Each buffer of a
+ * compressed body is an int64 uncompressed length followed by the codec's
+ * frame, or by the bytes themselves when the length is -1 (#2117).
+ */
+#define ARROW_CODEC_LZ4_FRAME	0
+#define ARROW_CODEC_ZSTD		1
+
+/*
+ * Bounds on an uncompressed length that the compressed bytes could produce,
+ * checked before the output is allocated, so a 30-byte buffer cannot claim a
+ * gigabyte. An LZ4 sequence spends at least one byte per 255 bytes of match
+ * length, so an LZ4 frame expands at most 255 times, plus its headers. The
+ * densest ZSTD block is an RLE block, a 3-byte header and one byte standing
+ * for at most 128 KiB, so a ZSTD frame expands at most 32768 times. That bound
+ * applies whether or not the frame states its content size: a frame header is
+ * as file-declared as the claim, and a streaming encoder omits the size. A
+ * stated size must also equal the claim.
+ */
+#define ARROW_LZ4_MAX_RATIO		256
+#define ARROW_LZ4_SLACK			1024
+#define ARROW_ZSTD_MAX_RATIO	32768
+
+#ifdef HAVE_LIBLZ4
+/* -> whether src decompresses to exactly dstLen bytes, written to dst */
+static bool
+imp_lz4_frame_decompress(const uint8 *src, size_t srcLen, uint8 *dst, size_t dstLen)
+{
+	LZ4F_dctx  *dctx;
+	size_t		srcPos = 0;
+	size_t		dstPos = 0;
+	size_t		ret = 1;
+
+	if (LZ4F_isError(LZ4F_createDecompressionContext(&dctx, LZ4F_VERSION)))
+		return false;
+	while (srcPos < srcLen)
+	{
+		size_t		dsz = dstLen - dstPos;
+		size_t		ssz = srcLen - srcPos;
+
+		ret = LZ4F_decompress(dctx, dst + dstPos, &dsz, src + srcPos, &ssz, NULL);
+		if (LZ4F_isError(ret))
+			break;
+		dstPos += dsz;
+		srcPos += ssz;
+		if (dsz == 0 && ssz == 0)
+			break;				/* no progress: the output is full */
+	}
+	LZ4F_freeDecompressionContext(dctx);
+	return !LZ4F_isError(ret) && ret == 0 && srcPos == srcLen && dstPos == dstLen;
+}
+#endif
+
+/*
+ * What a compressed body's buffers may hold (#2340 review). The schema fixes
+ * how many buffers a batch has, so a bound on each buffer alone does not bound
+ * the batch: a 132 KB file whose 16 buffers each claimed 256 MiB, within what
+ * their ZSTD frames could expand to, made the backend allocate 4 GB for 4
+ * rows. So before anything is allocated, each buffer's claim is also compared
+ * with what its field can read of it, given the batch's declared length:
+ *
+ *	- a validity bitmap or a bool column: ceil(n / 8) bytes;
+ *	- fixed-width values, or dictionary indices: n times the width;
+ *	- offsets: n + 1 int32s;
+ *	- string or binary data: the last offset, and a list's elements: as many
+ *	  as its last offset, so the offsets buffer is decompressed first.
+ *
+ * A claim may exceed that by the padding a writer adds: up to the next
+ * multiple of 64 bytes, and 64 bytes for a field that reads none, as Arrow's
+ * allocators round. A buffer no field reads is not decompressed at all. A
+ * claim behind a length of -1 (stored uncompressed) is not bounded here: it
+ * copies bytes the file holds, so it cannot amplify.
+ */
+typedef struct ImpNeed
+{
+	const uint8 *body;
+	const int64 *bufOff;		/* in the file's body */
+	const int64 *bufLen;
+	int			nbuffers;
+	int			codec;
+	int64	   *need;			/* bytes its field reads, -1 if none reads it */
+	bool	   *checked;		/* newLen[b] holds the checked length */
+	int64	   *newLen;			/* the uncompressed length */
+	uint8	  **early;			/* an offsets buffer decompressed early */
+} ImpNeed;
+
+/* -> the bytes a claim may hold when its field reads `need` of them */
+static int64
+imp_need_allowed(int64 need)
+{
+	return Max((need + 63) & ~(int64) 63, 64);
+}
+
+/* record that a field reads `n` values of `width` bytes, or `n` bits when
+ * width is 0, from buffer b */
+static void
+imp_need_add(ImpNeed *c, int b, int64 n, int width)
+{
+	int64		bytes;
+
+	if (b < 0 || b >= c->nbuffers || n < 0)
+		return;					/* the bounds checks that follow refuse it */
+	if (width == 0)
+		bytes = n / 8 + (n % 8 != 0);
+	else if (n > (int64) MaxAllocSize / width)
+		bytes = (int64) MaxAllocSize;	/* every claim is at most that */
+	else
+		bytes = n * width;
+	if (bytes > c->need[b])
+		c->need[b] = bytes;
+}
+
+/* -> buffer b's uncompressed length, checked against its bytes and its need */
+static int64
+imp_claim(ImpNeed *c, int b)
+{
+	int64		claim;
+	int64		clen = c->bufLen[b] - 8;
+
+	if (c->checked[b])
+		return c->newLen[b];
+	c->checked[b] = true;
+	c->newLen[b] = 0;
+	if (c->bufLen[b] == 0)
+		return 0;				/* an absent buffer, such as an omitted bitmap */
+	if (c->bufLen[b] < 8)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: compressed buffer %d is " INT64_FORMAT " bytes, too short for its 8-byte length prefix",
+						b, c->bufLen[b])));
+	memcpy(&claim, c->body + c->bufOff[b], 8);
+	if (claim == -1)
+	{
+		c->newLen[b] = clen;	/* stored uncompressed */
+		return clen;
+	}
+	if (claim < 0 || claim > (int64) MaxAllocSize)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: compressed buffer %d claims an uncompressed length of " INT64_FORMAT " bytes",
+						b, claim)));
+	if (claim > (c->codec == ARROW_CODEC_LZ4_FRAME
+				 ? clen * ARROW_LZ4_MAX_RATIO + ARROW_LZ4_SLACK
+				 : clen * ARROW_ZSTD_MAX_RATIO))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: compressed buffer %d is too short to decompress to the " INT64_FORMAT " bytes it claims",
+						b, claim)));
+#ifdef HAVE_LIBZSTD
+	if (c->codec == ARROW_CODEC_ZSTD)
+	{
+		unsigned long long fcs =
+			ZSTD_getFrameContentSize(c->body + c->bufOff[b] + 8, (size_t) clen);
+
+		if (fcs == ZSTD_CONTENTSIZE_ERROR ||
+			(fcs != ZSTD_CONTENTSIZE_UNKNOWN && fcs != (unsigned long long) claim))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("columnar: malformed Arrow IPC file: compressed buffer %d does not decompress to the " INT64_FORMAT " bytes it claims",
+							b, claim)));
+	}
+#endif
+	if (claim > imp_need_allowed(Max(c->need[b], 0)))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: compressed buffer %d claims an uncompressed length of " INT64_FORMAT " bytes, more than its field can use",
+						b, claim),
+				 errdetail_plural("Its field reads " INT64_FORMAT " byte of it.",
+								  "Its field reads " INT64_FORMAT " bytes of it.",
+								  (unsigned long) Max(c->need[b], 0),
+								  Max(c->need[b], 0))));
+	c->newLen[b] = claim;
+	return claim;
+}
+
+/* decompress, or copy, buffer b into dst, which holds its checked length */
+static void
+imp_decompress(ImpNeed *c, int b, uint8 *dst)
+{
+	const uint8 *src = c->body + c->bufOff[b] + 8;
+	size_t		srcLen = (size_t) (c->bufLen[b] - 8);
+	int64		len = c->newLen[b];
+	int64		claim;
+	bool		ok = true;
+
+	memcpy(&claim, c->body + c->bufOff[b], 8);
+	if (claim == -1)
+		memcpy(dst, src, srcLen);
+	else if (c->codec == ARROW_CODEC_LZ4_FRAME)
+	{
+#ifdef HAVE_LIBLZ4
+		ok = imp_lz4_frame_decompress(src, srcLen, dst, (size_t) len);
+#endif
+	}
+	else
+	{
+#ifdef HAVE_LIBZSTD
+		size_t		got = ZSTD_decompress(dst, (size_t) len, src, srcLen);
+
+		ok = !ZSTD_isError(got) && got == (size_t) len;
+#endif
+	}
+	if (!ok)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: compressed buffer %d does not decompress to the " INT64_FORMAT " bytes it claims",
+						b, len)));
+}
+
+/* -> the last of the count + 1 offsets in buffer b, decompressing it early,
+ * or 0 when it is too short or negative: imp_check_bounds refuses those */
+static int64
+imp_offsets_last(ImpNeed *c, int b, int64 count)
+{
+	int64		len;
+	int32		last;
+	const uint8 *p;
+
+	if (b < 0 || b >= c->nbuffers)
+		return 0;
+	len = imp_claim(c, b);
+	if (len == 0 || (uint64) count + 1 > (uint64) (len / 4))
+		return 0;
+	if (c->early[b] == NULL)
+	{
+		c->early[b] = MemoryContextAllocHuge(CurrentMemoryContext, (Size) len);
+		imp_decompress(c, b, c->early[b]);
+	}
+	p = c->early[b];
+	memcpy(&last, p + count * 4, 4);
+	return Max(last, 0);
+}
+
+/* record what node n reads, count values, from each of its buffers */
+static void
+imp_need_node(ImpNeed *c, ImpNode *n, int64 count)
+{
+	int			k;
+	int64		last;
+
+	if (count < 0)
+		return;					/* imp_check_bounds refuses it */
+	imp_need_add(c, n->validBuf, count, 0);
+	if (n->isDict)
+	{
+		imp_need_add(c, n->dataBuf, count, n->idxWidth);
+		return;
+	}
+	switch (n->kind)
+	{
+		case A_STRUCT:
+			for (k = 0; k < n->nchildren; k++)
+				imp_need_node(c, &n->children[k], count);
+			break;
+		case A_LIST:
+			imp_need_add(c, n->offBuf, count < PG_INT64_MAX ? count + 1 : count, 4);
+			last = imp_offsets_last(c, n->offBuf, count);
+			imp_need_node(c, &n->children[0], last);
+			break;
+		case A_UTF8:
+		case A_BINARY:
+			imp_need_add(c, n->offBuf, count < PG_INT64_MAX ? count + 1 : count, 4);
+			last = imp_offsets_last(c, n->offBuf, count);
+			imp_need_add(c, n->dataBuf, last, 1);
+			break;
+		case A_BOOL:
+			imp_need_add(c, n->dataBuf, count, 0);
+			break;
+		default:				/* fixed width */
+			if (n->width > 0)
+				imp_need_add(c, n->dataBuf, count, n->width);
+			break;
+	}
+}
+
+/*
+ * imp_read_buffers
+ *		Read the buffer (offset, length) pairs of the RecordBatch table at `rb`
+ *		and check each against the body. When the batch says its body is
+ *		compressed, decompress the buffers that the `nroots` field trees in
+ *		`roots` read, `count` values each, into a new body and point the pairs
+ *		at it. Returns the body the pairs index: `body` itself, or the new one,
+ *		which the caller frees.
+ *
+ *		The uncompressed length is file-declared. It is refused when it is
+ *		below -1 or above MaxAllocSize, when the compressed bytes could not
+ *		produce it, or when it is more than its field can read of it (see
+ *		imp_need_node), before anything is allocated; and the output must be
+ *		exactly that long. A codec this build has no library for is refused
+ *		with 0A000, naming it (#2117).
+ */
+static uint8 *
+imp_read_buffers(const uint8 *meta, uint32 metaLen, uint32 rb, uint8 *body,
+				 int64 bodyLength, ImpNode **roots, int nroots, int64 count,
+				 int64 **bufOffOut, int64 **bufLenOut, uint32 *nbuffersOut)
+{
+	uint32		pos;
+	uint32		buffersVec;
+	uint32		nbuffers;
+	int64	   *bufOff;
+	int64	   *bufLen;
+	int			b;
+	uint32		comp;
+	int			codec;
+	int			method;
+	ImpNeed		c;
+	uint64		total = 0;
+	uint8	   *out;
+	int64		cur;
+
+	pos = pgc_fb_field(meta, metaLen, rb, 2);	/* buffers */
+	buffersVec = pos ? pgc_fb_indirect(meta, metaLen, pos) : 0;
+	nbuffers = buffersVec ? fbr_u32(meta, metaLen, buffersVec) : 0;
+	if ((uint64) nbuffers * 16 > metaLen)
+		IMPORT_CORRUPT("buffer count larger than the metadata");
+	bufOff = palloc(sizeof(int64) * Max(nbuffers, 1));
+	bufLen = palloc(sizeof(int64) * Max(nbuffers, 1));
+	for (b = 0; b < (int) nbuffers; b++)
+	{
+		uint32		base = buffersVec + 4 + (uint32) b * 16;
+
+		bufOff[b] = fbr_i64(meta, metaLen, base);
+		bufLen[b] = fbr_i64(meta, metaLen, base + 8);
+		if (bufOff[b] < 0 || bufLen[b] < 0 ||
+			(uint64) bufOff[b] + bufLen[b] > (uint64) bodyLength)
+			IMPORT_CORRUPT("buffer out of range");
+	}
+	*bufOffOut = bufOff;
+	*bufLenOut = bufLen;
+	*nbuffersOut = nbuffers;
+
+	pos = pgc_fb_field(meta, metaLen, rb, 3);	/* compression (BodyCompression) */
+	if (pos == 0)
+		return body;
+	comp = pgc_fb_indirect(meta, metaLen, pos);
+	pos = pgc_fb_field(meta, metaLen, comp, 0);	/* codec (i8), LZ4_FRAME by default */
+	codec = pos ? (int) (int8) fbr_u8(meta, metaLen, pos) : ARROW_CODEC_LZ4_FRAME;
+	pos = pgc_fb_field(meta, metaLen, comp, 1);	/* method (i8), BUFFER by default */
+	method = pos ? (int) (int8) fbr_u8(meta, metaLen, pos) : 0;
+	if (codec != ARROW_CODEC_LZ4_FRAME && codec != ARROW_CODEC_ZSTD)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: unknown body compression codec %d",
+						codec)));
+	if (method != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: unknown body compression method %d",
+						method)));
+#ifndef HAVE_LIBLZ4
+	if (codec == ARROW_CODEC_LZ4_FRAME)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("columnar.import_arrow cannot read an Arrow body compressed with LZ4_FRAME: pgcolumnar was built without lz4")));
+#endif
+#ifndef HAVE_LIBZSTD
+	if (codec == ARROW_CODEC_ZSTD)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("columnar.import_arrow cannot read an Arrow body compressed with ZSTD: pgcolumnar was built without zstd")));
+#endif
+
+	/*
+	 * First pass: what each field reads of each buffer, then every read
+	 * buffer's uncompressed length, checked against that, before the new body
+	 * is allocated. Offsets buffers are decompressed here already, because a
+	 * string's data and a list's elements are bounded by the last offset.
+	 */
+	c.body = body;
+	c.bufOff = bufOff;
+	c.bufLen = bufLen;
+	c.nbuffers = (int) nbuffers;
+	c.codec = codec;
+	c.need = palloc(sizeof(int64) * Max(nbuffers, 1));
+	c.checked = palloc0(sizeof(bool) * Max(nbuffers, 1));
+	c.newLen = palloc0(sizeof(int64) * Max(nbuffers, 1));
+	c.early = palloc0(sizeof(uint8 *) * Max(nbuffers, 1));
+	for (b = 0; b < (int) nbuffers; b++)
+		c.need[b] = -1;
+	for (b = 0; b < nroots; b++)
+		imp_need_node(&c, roots[b], count);
+	for (b = 0; b < (int) nbuffers; b++)
+	{
+		if (c.need[b] < 0)
+		{
+			c.checked[b] = true;	/* no field reads it: not decompressed */
+			c.newLen[b] = 0;
+			continue;
+		}
+		total += ((uint64) imp_claim(&c, b) + 7) & ~(uint64) 7;
+		if (total > (uint64) MaxAllocHugeSize)
+			IMPORT_CORRUPT("the decompressed body is too large");
+	}
+
+	/* second pass: decompress, or copy, each read buffer into the new body */
+	out = MemoryContextAllocHuge(CurrentMemoryContext, (Size) Max(total, 8));
+	cur = 0;
+	for (b = 0; b < (int) nbuffers; b++)
+	{
+		int64		len = c.newLen[b];
+
+		if (len == 0)
+			;					/* nothing to read */
+		else if (c.early[b] != NULL)
+		{
+			memcpy(out + cur, c.early[b], (size_t) len);
+			pfree(c.early[b]);
+		}
+		else
+			imp_decompress(&c, b, out + cur);
+		bufOff[b] = cur;
+		bufLen[b] = len;
+		cur += (len + 7) & ~(int64) 7;
+	}
+	pfree(c.need);
+	pfree(c.checked);
+	pfree(c.newLen);
+	pfree(c.early);
+	return out;
+}
+
+/* -> `found` with every dictionary-encoded node of id `id` in the tree appended,
+ * value trees included: Arrow lets several fields share one dictionary */
+static List *
+imp_dict_nodes(ImpNode *n, int64 id, List *found)
+{
+	int			c;
+
+	if (n->isDict)
+	{
+		if (n->dictId == id)
+			found = lappend(found, n);
+		return imp_dict_nodes(n->dictValues, id, found);
+	}
+	for (c = 0; c < n->nchildren; c++)
+		found = imp_dict_nodes(&n->children[c], id, found);
+	return found;
+}
+
+/*
+ * imp_load_dictionary
+ *		Decode the values of one DictionaryBatch into every field that uses
+ *		its id. A delta appends to the dictionary, and anything else replaces
+ *		it, as the IPC stream format allows (#2117). The values are decoded
+ *		once, here, so each row's index is a lookup.
+ */
+static void
+imp_load_dictionary(ImpNode *tops, int ncols, const uint8 *meta, uint32 metaLen,
+					uint32 hdr, uint8 *body, int64 bodyLength, int64 *nsTrunc)
+{
+	uint32		pos;
+	int64		id;
+	bool		isDelta;
+	uint32		rb;
+	int64		length;
+	int64	   *bufOff;
+	int64	   *bufLen;
+	uint32		nbuffers;
+	uint8	   *dbody;
+	List	   *found = NIL;
+	ListCell   *lc;
+	int			i;
+
+	pos = pgc_fb_field(meta, metaLen, hdr, 0);	/* id (i64) */
+	id = pos ? fbr_i64(meta, metaLen, pos) : 0;
+	pos = pgc_fb_field(meta, metaLen, hdr, 2);	/* isDelta (bool) */
+	isDelta = pos ? fbr_u8(meta, metaLen, pos) != 0 : false;
+	pos = pgc_fb_field(meta, metaLen, hdr, 1);	/* data (RecordBatch) */
+	if (pos == 0)
+		IMPORT_CORRUPT("DictionaryBatch without data");
+	rb = pgc_fb_indirect(meta, metaLen, pos);
+
+	for (i = 0; i < ncols; i++)
+		found = imp_dict_nodes(&tops[i], id, found);
+	if (found == NIL)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: malformed Arrow IPC file: DictionaryBatch for dictionary id " INT64_FORMAT ", which no field of the schema uses",
+						id)));
+
+	pos = pgc_fb_field(meta, metaLen, rb, 0);	/* length */
+	length = pos ? fbr_i64(meta, metaLen, pos) : 0;
+	{
+		ImpNode   **roots = palloc(sizeof(ImpNode *) * list_length(found));
+		int			nr = 0;
+
+		foreach(lc, found)
+			roots[nr++] = ((ImpNode *) lfirst(lc))->dictValues;
+		dbody = imp_read_buffers(meta, metaLen, rb, body, bodyLength,
+								 roots, nr, length, &bufOff, &bufLen, &nbuffers);
+		pfree(roots);
+	}
+
+	foreach(lc, found)
+	{
+		ImpNode    *n = (ImpNode *) lfirst(lc);
+		ImpNode    *vn = n->dictValues;
+		int64		base;
+		int64		k;
+		MemoryContext old;
+
+		if ((int) nbuffers < n->dictBuffers)
+			IMPORT_CORRUPT("too few buffers for the dictionary's type");
+		imp_check_bounds(vn, dbody, bufOff, bufLen, (int) nbuffers, length);
+		if (!isDelta)
+		{
+			MemoryContextReset(n->dictCtx);
+			n->dictVals = NULL;
+			n->dictNulls = NULL;
+			n->dictN = 0;
+		}
+		if (length > (int64) (MaxAllocHugeSize / sizeof(Datum)) - n->dictN)
+			IMPORT_CORRUPT("dictionary too large");
+		base = n->dictN;
+		old = MemoryContextSwitchTo(n->dictCtx);
+		if (n->dictVals == NULL)
+		{
+			n->dictVals = MemoryContextAllocHuge(n->dictCtx, sizeof(Datum) * Max(length, 1));
+			n->dictNulls = MemoryContextAllocHuge(n->dictCtx, sizeof(bool) * Max(length, 1));
+		}
+		else if (length > 0)
+		{
+			n->dictVals = repalloc_huge(n->dictVals, sizeof(Datum) * (base + length));
+			n->dictNulls = repalloc_huge(n->dictNulls, sizeof(bool) * (base + length));
+		}
+		for (k = 0; k < length; k++)
+		{
+			CHECK_FOR_INTERRUPTS();
+			n->dictVals[base + k] = imp_value_at(vn, dbody, bufOff, bufLen, k,
+												 &n->dictNulls[base + k], nsTrunc);
+		}
+		MemoryContextSwitchTo(old);
+		n->dictN = base + length;
+	}
+	if (dbody != body)
+		pfree(dbody);
+	pfree(bufOff);
+	pfree(bufLen);
+	list_free(found);
 }
 
 /*
@@ -2923,6 +3613,8 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 				pgc_fb_indirect(meta, metaLen, fieldsVecPos) : 0;
 			uint32		nfields = fieldsVec ? fbr_u32(meta, metaLen, fieldsVec) : 0;
 
+			if (sawSchema)
+				IMPORT_CORRUPT("a second Schema message");
 			if ((int) nfields != ncols)
 				ereport(ERROR,
 						(errcode(ERRCODE_DATATYPE_MISMATCH),
@@ -2940,55 +3632,55 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 												fieldsVec + 4 + (uint32) i * 4),
 								NameStr(TupleDescAttr(tupdesc, live[i])->attname),
 								path, 0);
+
+			/*
+			 * Number the buffers again from the file's schema: a
+			 * dictionary-encoded field holds two buffers in a RecordBatch,
+			 * whatever its value type holds (#2117).
+			 */
+			totalBuffers = 0;
+			for (i = 0; i < ncols; i++)
+				imp_assign_buffers(&tops[i], &totalBuffers);
 			sawSchema = true;
 		}
 		else if (headerType == ARROW_MSG_RecordBatch)
 		{
 			int64		nrows;
-			uint32		nodesVecPos,
-						buffersVecPos,
-						buffersVec;
 			uint32		nbuffers;
 
 			if (!sawSchema)
 				IMPORT_CORRUPT("RecordBatch before Schema");
 			if (!hdr)
 				IMPORT_CORRUPT("missing RecordBatch header");
-			if (pgc_fb_field(meta, metaLen, hdr, 3) != 0)
-				ereport(ERROR,
-						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("columnar.import_arrow does not support compressed Arrow bodies")));
 
 			pos = pgc_fb_field(meta, metaLen, hdr, 0);	/* length */
 			nrows = pos ? fbr_i64(meta, metaLen, pos) : 0;
-			nodesVecPos = pgc_fb_field(meta, metaLen, hdr, 1);
-			buffersVecPos = pgc_fb_field(meta, metaLen, hdr, 2);
-			buffersVec = buffersVecPos ? pgc_fb_indirect(meta, metaLen, buffersVecPos) : 0;
-			nbuffers = buffersVec ? fbr_u32(meta, metaLen, buffersVec) : 0;
-			(void) nodesVecPos;
 
-			/* read every buffer's (offset,length) once, then reconstruct each
-			 * row's columns from the field tree (handles nested list/struct) */
+			/* read every buffer's (offset,length) once, decompressing a
+			 * compressed body (#2117), then reconstruct each row's columns
+			 * from the field tree (handles nested list/struct) */
 			{
 				int64	   *bufOff;
 				int64	   *bufLen;
-				int			b;
 				int64		r;
+				uint8	   *rbody;
 
+				ImpNode   **roots = palloc(sizeof(ImpNode *) * Max(ncols, 1));
+
+				for (i = 0; i < ncols; i++)
+					roots[i] = &tops[i];
+				rbody = imp_read_buffers(meta, metaLen, hdr, body, bodyLength,
+										 roots, ncols, nrows,
+										 &bufOff, &bufLen, &nbuffers);
+				pfree(roots);
+				if (rbody != body)
+				{
+					if (body)
+						pfree(body);
+					body = rbody;
+				}
 				if ((int) nbuffers < totalBuffers)
 					IMPORT_CORRUPT("too few buffers for the schema");
-				bufOff = palloc(sizeof(int64) * Max(nbuffers, 1));
-				bufLen = palloc(sizeof(int64) * Max(nbuffers, 1));
-				for (b = 0; b < (int) nbuffers; b++)
-				{
-					uint32		base = buffersVec + 4 + (uint32) b * 16;
-
-					bufOff[b] = fbr_i64(meta, metaLen, base);
-					bufLen[b] = fbr_i64(meta, metaLen, base + 8);
-					if (bufOff[b] < 0 || bufLen[b] < 0 ||
-						(uint64) bufOff[b] + bufLen[b] > (uint64) bodyLength)
-						IMPORT_CORRUPT("buffer out of range");
-				}
 
 				/*
 				 * Reject a batch whose row count or offsets overrun its buffers
@@ -3037,13 +3729,18 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 					MemoryContextReset(rowCtx);
 					total++;
 				}
+				pfree(bufOff);
+				pfree(bufLen);
 			}
 		}
 		else if (headerType == ARROW_MSG_DictionaryBatch)
 		{
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("columnar.import_arrow does not support dictionary-encoded Arrow files")));
+			if (!sawSchema)
+				IMPORT_CORRUPT("DictionaryBatch before Schema");
+			if (!hdr)
+				IMPORT_CORRUPT("missing DictionaryBatch header");
+			imp_load_dictionary(tops, ncols, meta, metaLen, hdr, body, bodyLength,
+								&nsTrunc);
 		}
 		/* any other message type is ignored */
 
