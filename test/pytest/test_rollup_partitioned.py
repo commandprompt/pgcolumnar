@@ -226,12 +226,12 @@ def _vacuum_beside_paused(dsn):
     return held, vac, out.get("refresh", "still running after 120 s")
 
 
-def _tree_order(dsn, root, sub, rollup):
-    """-> (seen:<yes|no>, session:<granted|SQLSTATE>|refresh:<ok|SQLSTATE>). The shell's tree_order.
+def _tree_order(dsn, root, sub, call):
+    """-> (seen:<yes|no>, session:<granted|SQLSTATE>|call:<ok|SQLSTATE>). The shell's tree_order.
 
-    A session holds root; a refresh of rollup starts and waits for root; once the
-    session sees it waiting (seen), it asks for sub. deadlock_timeout is 200 ms on
-    both sides.
+    A session holds root; call (refresh_rollup, rebase_rollup or create_rollup, each
+    of which locks the tree root first) starts and waits for root; once the session
+    sees it waiting (seen), it asks for sub. deadlock_timeout is 200 ms on both sides.
     """
     out = {"seen": "no"}
 
@@ -257,12 +257,12 @@ def _tree_order(dsn, root, sub, rollup):
     time.sleep(0.3)
     try:
         with psycopg.connect(dsn, autocommit=True, options="-c deadlock_timeout=200ms") as conn:
-            conn.execute(f"SELECT pgcolumnar.refresh_rollup('{rollup}')")
+            conn.execute(call)
         ref = "ok"
     except psycopg.Error as exc:
         ref = exc.sqlstate or "?"
     th.join(120)
-    return f"seen:{out['seen']}", f"session:{out.get('session', 'still running after 120 s')}|refresh:{ref}"
+    return f"seen:{out['seen']}", f"session:{out.get('session', 'still running after 120 s')}|call:{ref}"
 
 
 def _crashes(cluster):
@@ -529,23 +529,33 @@ def rp(pgc_cluster, server_dir):
         r["paused holds"] = (held, "m,m_d5")
         r["leaf vacuum"] = (vac, "ok")
         r["paused beside vacuum"] = (ref, "0")
-        seen, order = _tree_order(dsn, "m", "m_d5", "m_hourly")
+        seen, order = _tree_order(dsn, "m", "m_d5", "SELECT pgcolumnar.refresh_rollup('m_hourly')")
         r["tree order seen"] = (seen, "seen:yes")
-        r["tree order"] = (order, "session:granted|refresh:ok")
-        # B5: a partitioned member older than its parent, as staging then ATTACH makes it
-        _run(dsn, "CREATE TABLE o_sub (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);"
-                  " CREATE TABLE o_sub1 PARTITION OF o_sub FOR VALUES FROM ('2026-02-01') TO ('2026-02-03') USING pgcolumnar;"
+        r["tree order"] = (order, "session:granted|call:ok")
+        # B5: a partitioned member older than its parent, as staging then ATTACH makes it;
+        # B7: and named to sort before it, so neither OIDs nor names give root first
+        _run(dsn, "CREATE TABLE n_old (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);"
+                  " CREATE TABLE n_old1 PARTITION OF n_old FOR VALUES FROM ('2026-02-01') TO ('2026-02-03') USING pgcolumnar;"
                   " CREATE TABLE o (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);"
-                  " ALTER TABLE o ATTACH PARTITION o_sub FOR VALUES FROM ('2026-02-01') TO ('2026-02-03');"
+                  " ALTER TABLE o ATTACH PARTITION n_old FOR VALUES FROM ('2026-02-01') TO ('2026-02-03');"
                   f" INSERT INTO o SELECT '{PORIGIN}'::timestamptz + g * interval '20 s', g % 5, g FROM generate_series(0, 999) g;")
         _run(dsn, f"SELECT pgcolumnar.create_rollup('o_hourly', 'o', 'ts', '1 hour', '{PORIGIN}', '{{dev}}', '{{count}}', '{{*}}');")
         _run(dsn, f"INSERT INTO o SELECT '{PORIGIN}'::timestamptz + g * interval '20 s', g % 5, g FROM generate_series(1000, 1099) g;")
-        r["old member"] = (_text(dsn, "SELECT CASE WHEN 'o_sub'::regclass::oid < 'o'::regclass::oid AND (SELECT parentrelid"
-                                      " FROM pg_partition_tree('o') WHERE relid = 'o_sub'::regclass) = 'o'::regclass"
+        r["old member"] = (_text(dsn, "SELECT CASE WHEN 'n_old'::regclass::oid < 'o'::regclass::oid"
+                                      " AND 'n_old'::regclass::text < 'o'::regclass::text AND (SELECT parentrelid"
+                                      " FROM pg_partition_tree('o') WHERE relid = 'n_old'::regclass) = 'o'::regclass"
                                       " THEN 't' ELSE 'f' END"), "t")
-        seen, order = _tree_order(dsn, "o", "o_sub", "o_hourly")
+        seen, order = _tree_order(dsn, "o", "n_old", "SELECT pgcolumnar.refresh_rollup('o_hourly')")
         r["old tree order seen"] = (seen, "seen:yes")
-        r["old tree order"] = (order, "session:granted|refresh:ok")
+        r["old tree order"] = (order, "session:granted|call:ok")
+        # B6: rebase_rollup and create_rollup each carry their own copy of the lock loop
+        seen, order = _tree_order(dsn, "o", "n_old", "SELECT pgcolumnar.rebase_rollup('o_hourly')")
+        r["rebase tree order seen"] = (seen, "seen:yes")
+        r["rebase tree order"] = (order, "session:granted|call:ok")
+        seen, order = _tree_order(dsn, "o", "n_old", "SELECT pgcolumnar.create_rollup('o2_hourly', 'o', 'ts', '1 hour', "
+                                                     f"'{PORIGIN}', '{{dev}}', '{{count}}', '{{*}}')")
+        r["create tree order seen"] = (seen, "seen:yes")
+        r["create tree order"] = (order, "session:granted|call:ok")
 
         # ---- a source of 500 partitions (#2112 point 2) ----------------------
         _run(dsn, "CREATE TABLE big (ts timestamptz NOT NULL, v bigint) PARTITION BY RANGE (ts);"
@@ -897,19 +907,41 @@ def test_the_session_saw_the_refresh_waiting_for_m(rp, expect):
                 "premise: the session holding m saw the refresh waiting for m before it asked for m_d5")
 
 
-def test_o_sub_is_older_than_its_parent(rp, expect):
+def test_n_old_is_older_than_its_parent_and_sorts_first(rp, expect):
     expect.text(*rp["old member"],
-                "premise: o_sub, a partitioned member of o, is older than o (a lower OID), as a table staged and then attached is")
+                "premise: n_old, a partitioned member of o, is older than o (a lower OID) and its name sorts before o's, "
+                "as a table staged and then attached may")
 
 
 def test_the_session_saw_the_refresh_waiting_for_o(rp, expect):
     expect.text(*rp["old tree order seen"],
-                "premise: the session holding o saw the refresh waiting for o before it asked for o_sub")
+                "premise: the session holding o saw the refresh waiting for o before it asked for n_old")
 
 
 def test_root_first_order_holds_for_a_member_older_than_its_parent(rp, expect):
     expect.text(*rp["old tree order"],
-                "a session holding o, then asking for o_sub, a member older than o, while a refresh waits for o, gets it, "
+                "a session holding o, then asking for n_old, a member older than o whose name sorts first, while a refresh "
+                "waits for o, gets it, and neither deadlocks (40P01)")
+
+
+def test_the_session_saw_rebase_rollup_waiting_for_o(rp, expect):
+    expect.text(*rp["rebase tree order seen"],
+                "premise: the session holding o saw rebase_rollup waiting for o before it asked for n_old")
+
+
+def test_root_first_order_holds_for_rebase_rollup(rp, expect):
+    expect.text(*rp["rebase tree order"],
+                "a session holding o, then asking for n_old while rebase_rollup waits for o, gets it, and neither deadlocks (40P01)")
+
+
+def test_the_session_saw_create_rollup_waiting_for_o(rp, expect):
+    expect.text(*rp["create tree order seen"],
+                "premise: the session holding o saw create_rollup waiting for o before it asked for n_old")
+
+
+def test_root_first_order_holds_for_create_rollup(rp, expect):
+    expect.text(*rp["create tree order"],
+                "a session holding o, then asking for n_old while create_rollup of a second rollup over o waits for o, gets it, "
                 "and neither deadlocks (40P01)")
 
 

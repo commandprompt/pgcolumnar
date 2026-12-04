@@ -3152,4 +3152,6 @@ guard_tests 931
 # restated after the merge of origin/main adff2e31 (#2346): 8274 + 70 (test_rollup_partitioned.py) = 8344.
 # cluster_tests 8344 -> 8348 for review round B5 on #2339: test_rollup_partitioned.py collects 74 (was 70), the
 # root-first order on a partitioned member older than its parent, and a "saw the refresh waiting" premise per arm.
-cluster_tests 8348
+# cluster_tests 8348 -> 8352 for review round B6/B7 on #2339: test_rollup_partitioned.py collects 78 (was 74),
+# the root-first handshake against rebase_rollup and create_rollup, each with its "saw it waiting" premise.
+cluster_tests 8352

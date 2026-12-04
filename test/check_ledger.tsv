@@ -11093,7 +11093,9 @@ rollup_partitioned	rollup_partitioned	a refused source leaves no rollup behind: 
 rollup_partitioned	rollup_partitioned	a role that may only SELECT a partitioned source is refused by create_rollup up front (42501, with a hint)	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;point 1: create_rollup tries no lock
 rollup_partitioned	rollup_partitioned	a second refresh with nothing new folds nothing	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	a session holding m, then asking for m_d5 while a refresh waits for m, gets it, and neither deadlocks (40P01)	15;16;17;18;19	2026-12-04	the tree locked children before parents (ORDER BY t.level DESC)
-rollup_partitioned	rollup_partitioned	a session holding o, then asking for o_sub, a member older than o, while a refresh waits for o, gets it, and neither deadlocks (40P01)	15;16;17;18;19	2026-12-04	the tree lock ordered by relid alone, its level dropped (OffgridwithJD's RELID);the tree locked children before parents (ORDER BY t.level DESC)
+rollup_partitioned	rollup_partitioned	a session holding o, then asking for n_old while create_rollup of a second rollup over o waits for o, gets it, and neither deadlocks (40P01)	15;16;17;18;19	2026-12-04	create_rollup's tree lock ordered by relid alone, its level dropped, in that copy only (#2339 B6);the tree lock in all three copies ordered by relid::text, the member's name, its level dropped (#2339 B7)
+rollup_partitioned	rollup_partitioned	a session holding o, then asking for n_old while rebase_rollup waits for o, gets it, and neither deadlocks (40P01)	15;16;17;18;19	2026-12-04	rebase_rollup's tree lock ordered by relid alone, its level dropped, in that copy only (#2339 B6);the tree lock in all three copies ordered by relid::text, the member's name, its level dropped (#2339 B7)
+rollup_partitioned	rollup_partitioned	a session holding o, then asking for n_old, a member older than o whose name sorts first, while a refresh waits for o, gets it, and neither deadlocks (40P01)	15;16;17;18;19	2026-12-04	refresh_rollup's tree lock ordered by relid alone, its level dropped, in that copy only (#2339 B5/B7);the tree lock in all three copies ordered by relid::text, the member's name, its level dropped (#2339 B7)
 rollup_partitioned	rollup_partitioned	after a partition is detached, a refresh recomputes nothing	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	after a partition is dropped, a refresh recomputes nothing	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	after a tracked partition is tiered to Parquet, a refresh recomputes nothing	15;16;17;18;19	2026-12-02	R1: a removed partition's groups not retired
@@ -11133,14 +11135,16 @@ rollup_partitioned	rollup_partitioned	premise: both sub-partitions and the defau
 rollup_partitioned	rollup_partitioned	premise: every leaf holds rows in more than one row group	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: m_d2 is a leaf of m	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: m_d5 is a partitioned member of the source, not a leaf	15;16;17;18;19	never	-
-rollup_partitioned	rollup_partitioned	premise: o_sub, a partitioned member of o, is older than o (a lower OID), as a table staged and then attached is	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	premise: n_old, a partitioned member of o, is older than o (a lower OID) and its name sorts before o's, as a table staged and then attached may	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: the 500-partition source has 500 columnar leaves	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: the Parquet partition attached directly holds rows	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: the heap-leaf source has a columnar leaf and a heap leaf, each holding rows	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: the leaves' row group numbers collide	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: the partition created after the rollup holds the 721 new rows	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: the session holding m saw the refresh waiting for m before it asked for m_d5	15;16;17;18;19	never	-
-rollup_partitioned	rollup_partitioned	premise: the session holding o saw the refresh waiting for o before it asked for o_sub	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	premise: the session holding o saw create_rollup waiting for o before it asked for n_old	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	premise: the session holding o saw rebase_rollup waiting for o before it asked for n_old	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	premise: the session holding o saw the refresh waiting for o before it asked for n_old	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: tier_partition moves a tracked partition to Parquet	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	re-attaching a partition whose buckets are history is refused, with the rebase hint	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	the first refresh of the 500-partition rollup folds a row from every leaf	15;16;17;18;19	2026-12-02	-

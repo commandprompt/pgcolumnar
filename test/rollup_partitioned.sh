@@ -321,11 +321,12 @@ check "and the paused refresh beside it succeeds" "$(grep -c ERROR "$PGC_WORKDIR
 # the refresh still waiting on m, it holds nothing below m, so the session gets
 # m_d5 and neither side deadlocks (40P01). The session asks only once the
 # refresh is seen waiting on m, so the order is fixed, not timed.
-# tree_order ROOT SUB ROLLUP -> "seen:<yes|no>|session:<granted|SQLSTATE>|refresh:<ok|SQLSTATE>"
-# A session holds ROOT; a refresh of ROLLUP starts and waits for ROOT; once the
-# session sees it waiting (seen), it asks for SUB, a partitioned member below ROOT.
+# tree_order ROOT SUB CALL -> "seen:<yes|no>|session:<granted|SQLSTATE>|call:<ok|SQLSTATE>"
+# A session holds ROOT; CALL (refresh_rollup, rebase_rollup or create_rollup, each of
+# which locks the tree root first) starts and waits for ROOT; once the session sees
+# it waiting (seen), it asks for SUB, a partitioned member below ROOT.
 tree_order() {
-	local root=$1 sub=$2 rollup=$3
+	local root=$1 sub=$2 call=$3
 	local sess="$PGC_WORKDIR/rp_order_sess.out" ref="$PGC_WORKDIR/rp_order_ref.out" sp rp
 	( env PGOPTIONS="-c deadlock_timeout=200ms" PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" \
 		-U postgres -d "$PGC_DB" -X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate > "$sess" 2>&1 <<SQL
@@ -350,32 +351,44 @@ SQL
 	sleep 0.3
 	env PGOPTIONS="-c deadlock_timeout=200ms" PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" \
 		-U postgres -d "$PGC_DB" -X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate \
-		-c "SELECT pgcolumnar.refresh_rollup('$rollup');" > "$ref" 2>&1
+		-c "$call" > "$ref" 2>&1
 	wait "$sp"
-	printf 'seen:%s|session:%s|refresh:%s\n' "$(grep -q '^seen:yes$' "$sess" && echo yes || echo no)" \
+	printf 'seen:%s|session:%s|call:%s\n' "$(grep -q '^seen:yes$' "$sess" && echo yes || echo no)" \
 		"$(grep -q '^granted$' "$sess" && echo granted || sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' "$sess" | head -1)" \
 		"$(grep -q ERROR "$ref" && sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\).*/\1/p' "$ref" | head -1 || echo ok)"
 }
-to="$(tree_order m m_d5 m_hourly)"
+to="$(tree_order m m_d5 "SELECT pgcolumnar.refresh_rollup('m_hourly');")"
 check "premise: the session holding m saw the refresh waiting for m before it asked for m_d5" "${to%%|*}" "seen:yes"
 check "a session holding m, then asking for m_d5 while a refresh waits for m, gets it, and neither deadlocks (40P01)" \
-	"${to#*|}" "session:granted|refresh:ok"
+	"${to#*|}" "session:granted|call:ok"
 # B5: root first must not rest on OIDs. In the stage-then-ATTACH workflow a
 # partitioned member is created before its parent, so it has the lower OID; a
 # tree lock ordered by relid alone would take it before the root and deadlock.
-q "CREATE TABLE o_sub (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);
-   CREATE TABLE o_sub1 PARTITION OF o_sub FOR VALUES FROM ('2026-02-01') TO ('2026-02-03') USING pgcolumnar;
+# B7: nor on names. n_old sorts before o, so ordering by relid::text, as
+# rollup_source_leaves orders, would take it first too.
+q "CREATE TABLE n_old (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);
+   CREATE TABLE n_old1 PARTITION OF n_old FOR VALUES FROM ('2026-02-01') TO ('2026-02-03') USING pgcolumnar;
    CREATE TABLE o (ts timestamptz NOT NULL, dev int, v bigint) PARTITION BY RANGE (ts);
-   ALTER TABLE o ATTACH PARTITION o_sub FOR VALUES FROM ('2026-02-01') TO ('2026-02-03');
+   ALTER TABLE o ATTACH PARTITION n_old FOR VALUES FROM ('2026-02-01') TO ('2026-02-03');
    INSERT INTO o SELECT '$PORIGIN'::timestamptz + g * interval '20 s', g % 5, g FROM generate_series(0, 999) g;" >/dev/null
 q "SELECT pgcolumnar.create_rollup('o_hourly', 'o', 'ts', '1 hour', '$PORIGIN', '{dev}', '{count}', '{*}');" >/dev/null
 q "INSERT INTO o SELECT '$PORIGIN'::timestamptz + g * interval '20 s', g % 5, g FROM generate_series(1000, 1099) g;" >/dev/null
-check "premise: o_sub, a partitioned member of o, is older than o (a lower OID), as a table staged and then attached is" \
-	"$(q "SELECT 'o_sub'::regclass::oid < 'o'::regclass::oid AND (SELECT parentrelid FROM pg_partition_tree('o') WHERE relid = 'o_sub'::regclass) = 'o'::regclass;")" "t"
-to="$(tree_order o o_sub o_hourly)"
-check "premise: the session holding o saw the refresh waiting for o before it asked for o_sub" "${to%%|*}" "seen:yes"
-check "a session holding o, then asking for o_sub, a member older than o, while a refresh waits for o, gets it, and neither deadlocks (40P01)" \
-	"${to#*|}" "session:granted|refresh:ok"
+check "premise: n_old, a partitioned member of o, is older than o (a lower OID) and its name sorts before o's, as a table staged and then attached may" \
+	"$(q "SELECT 'n_old'::regclass::oid < 'o'::regclass::oid AND 'n_old'::regclass::text < 'o'::regclass::text AND (SELECT parentrelid FROM pg_partition_tree('o') WHERE relid = 'n_old'::regclass) = 'o'::regclass;")" "t"
+to="$(tree_order o n_old "SELECT pgcolumnar.refresh_rollup('o_hourly');")"
+check "premise: the session holding o saw the refresh waiting for o before it asked for n_old" "${to%%|*}" "seen:yes"
+check "a session holding o, then asking for n_old, a member older than o whose name sorts first, while a refresh waits for o, gets it, and neither deadlocks (40P01)" \
+	"${to#*|}" "session:granted|call:ok"
+# B6: rebase_rollup and create_rollup take the tree's locks in the same loop as
+# refresh_rollup, each its own copy, so each gets the same handshake.
+to="$(tree_order o n_old "SELECT pgcolumnar.rebase_rollup('o_hourly');")"
+check "premise: the session holding o saw rebase_rollup waiting for o before it asked for n_old" "${to%%|*}" "seen:yes"
+check "a session holding o, then asking for n_old while rebase_rollup waits for o, gets it, and neither deadlocks (40P01)" \
+	"${to#*|}" "session:granted|call:ok"
+to="$(tree_order o n_old "SELECT pgcolumnar.create_rollup('o2_hourly', 'o', 'ts', '1 hour', '$PORIGIN', '{dev}', '{count}', '{*}');")"
+check "premise: the session holding o saw create_rollup waiting for o before it asked for n_old" "${to%%|*}" "seen:yes"
+check "a session holding o, then asking for n_old while create_rollup of a second rollup over o waits for o, gets it, and neither deadlocks (40P01)" \
+	"${to#*|}" "session:granted|call:ok"
 # ---- a source of 500 partitions (#2112 point 2) ---------------------------
 # One UNION ALL arm per leaf with new row groups, not per leaf: the refresh's
 # DEBUG line counts them, deterministically, where a timing would not be.
