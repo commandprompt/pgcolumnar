@@ -3150,4 +3150,6 @@ guard_tests 931
 # fifth buffer no field reads is not decompressed (its premise, the import, and the backend's peak memory). By
 # collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
 # restated after the merge of origin/main adff2e31 (#2345, #2346): 8274 + 48 + 10 = 8332.
-cluster_tests 8332
+# cluster_tests 8332 -> 8335 for the #2340 re-review: 3 in test_arrow_import_codec.py, two LZ4_FRAME over-claims (a
+# 4-row int64 column, and 8 int64 columns) and their premise. By collection.
+cluster_tests 8335

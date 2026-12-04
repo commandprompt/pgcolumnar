@@ -134,7 +134,7 @@ def test_generator_wrote_every_file(fixtures, expect):
     if expect.require_module(
         "pyarrow", name="pyarrow not available; the Arrow codec and dictionary suite builds its files with it") is None:
         return
-    expect.text(str(len(fixtures)), "44", "premise: the fixture generator wrote all 44 files")
+    expect.text(str(len(fixtures)), "46", "premise: the fixture generator wrote all 46 files")
 
 
 def test_premise_lz4(fixtures, expect):
@@ -434,6 +434,7 @@ def test_extra_buffer_peak(pgc_cluster, fixtures, expect):
 # limit and within what the frame can expand to, so only what its field can read bounds
 # it. The batch declares 4 rows.
 OVER = "claims an uncompressed length of 268435456 bytes, more than its field can use"
+OVER20 = "claims an uncompressed length of 1048576 bytes, more than its field can use"
 
 # fixture -> the refusal it must get, "SQLSTATE message|rows stored"
 BAD = {
@@ -456,6 +457,8 @@ BAD = {
     "over_utf8": f"XX001 {M} compressed buffer 4 {OVER}|0",
     "over_list": f"XX001 {M} compressed buffer 5 {OVER}|0",
     "over_dict": f"XX001 {M} compressed buffer 2 {OVER}|0",
+    "over_lz4_int64": f"XX001 {M} compressed buffer 3 {OVER20}|0",
+    "over_lz4_wide": f"XX001 {M} compressed buffer 0 {OVER20}|0",
 }
 
 
@@ -602,6 +605,30 @@ def test_over_dict(pgc_conn, fixtures, expect):
         expect.text(r[0], r[1], "a DictionaryBatch whose string data buffer claims 2^28 bytes for 2 values"
                     " is refused with XX001")
 
+
+
+def test_over_lz4_premise(fixtures, expect):
+    if expect.require_module(
+        "pyarrow", name="pyarrow not available; the Arrow codec and dictionary suite builds its files with it") is None:
+        return
+    got = (f"{_fact(fixtures, 'over_lz4_int64', 'codec')} {_fact(fixtures, 'over_lz4_wide', 'codec')} "
+           f"{_fact(fixtures, 'over_lz4_wide', 'compressed')}")
+    expect.text(got, "LZ4_FRAME LZ4_FRAME 16",
+                "premise: the over_lz4_* files are LZ4_FRAME, with 16 compressed buffers in the 8-column one")
+
+
+def test_over_lz4_int64(pgc_conn, fixtures, expect):
+    r = _bad(pgc_conn, fixtures, expect, "over_lz4_int64")
+    if r:
+        expect.text(r[0], r[1], "an LZ4_FRAME 4-row int64 column whose data buffer claims 2^20 bytes, within the ratio"
+                    " bound, is refused with XX001")
+
+
+def test_over_lz4_wide(pgc_conn, fixtures, expect):
+    r = _bad(pgc_conn, fixtures, expect, "over_lz4_wide")
+    if r:
+        expect.text(r[0], r[1], "a 4-row LZ4_FRAME batch of 8 int64 columns whose 16 buffers each claim 2^20 bytes is"
+                    " refused with XX001 at its first buffer")
 
 def _crashes(pgc_cluster):
     """-> how many backends the server log says died, or None when it can't be read:

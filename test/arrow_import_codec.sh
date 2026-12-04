@@ -42,7 +42,7 @@ while IFS=$'\t' read -r _n _p _c _r _m _f; do
 	F_MD5[$_n]="$_m"
 	F_FACTS[$_n]="$_f"
 done < <(python3 "$PGC_SRCDIR/test/arrow_codec_fixtures.py" "$FX" 2>"$PGC_WORKDIR/codec_fixtures.err")
-check "premise: the fixture generator wrote all 44 files" "${#F_PATH[@]}" "44"
+check "premise: the fixture generator wrote all 46 files" "${#F_PATH[@]}" "46"
 
 # fact NAME KEY -> the value of KEY in the facts the generator read from the file
 fact() {
@@ -235,6 +235,15 @@ check "a list column of 4 elements whose element buffer claims 2^28 bytes is ref
 	"$(ci_import over_list)" "XX001 $M compressed buffer 5 $OVER|0"
 check "a DictionaryBatch whose string data buffer claims 2^28 bytes for 2 values is refused with XX001" \
 	"$(ci_import over_dict)" "XX001 $M compressed buffer 2 $OVER|0"
+# The same over-claims under LZ4_FRAME: each buffer claims 2^20 bytes behind a
+# frame of about 4 KB, inside the 256x ratio bound (#2340 review).
+OVER20="claims an uncompressed length of 1048576 bytes, more than its field can use"
+check "premise: the over_lz4_* files are LZ4_FRAME, with 16 compressed buffers in the 8-column one" \
+	"$(fact over_lz4_int64 codec) $(fact over_lz4_wide codec) $(fact over_lz4_wide compressed)" "LZ4_FRAME LZ4_FRAME 16"
+check "an LZ4_FRAME 4-row int64 column whose data buffer claims 2^20 bytes, within the ratio bound, is refused with XX001" \
+	"$(ci_import over_lz4_int64)" "XX001 $M compressed buffer 3 $OVER20|0"
+check "a 4-row LZ4_FRAME batch of 8 int64 columns whose 16 buffers each claim 2^20 bytes is refused with XX001 at its first buffer" \
+	"$(ci_import over_lz4_wide)" "XX001 $M compressed buffer 0 $OVER20|0"
 CRASH1="$(ci_crashes)"
 check "no malformed compressed or dictionary file crashed the server (#2117)" \
 	"$(pgc_is_number "$CRASH0" && pgc_is_number "$CRASH1" && echo "$((CRASH1 - CRASH0)) crashes, $(q 'SELECT 1;')" || echo "$CRASH0 / $CRASH1")" \

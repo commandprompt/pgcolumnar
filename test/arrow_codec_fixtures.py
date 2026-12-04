@@ -599,8 +599,8 @@ def main():
     # -- a buffer that claims more than its field can use (#2340 review): each
     # claim is within the 1 GB limit and within what its ZSTD frame of RLE
     # blocks can expand to, so only the field's own need bounds it
-    def overclaim(name, batch, cols, which, size, htype=3):
-        write_stream(p(name), batch.schema, [batch], compression="zstd")
+    def overclaim(name, batch, cols, which, size, htype=3, codec="zstd"):
+        write_stream(p(name), batch.schema, [batch], compression=codec)
         msgs = read_messages(open(p(name), "rb").read())
         hit = False
         for m in msgs:
@@ -608,7 +608,9 @@ def main():
                 continue
             chunks = [bytes(m.body[off:off + ln]) for _, off, ln in m.buffers()]
             for k in (range(len(chunks)) if which is None else [which]):
-                chunks[k] = struct.pack("<q", size) + zstd_rle_frames(1, size)
+                frame = (zstd_rle_frames(1, size) if codec == "zstd"
+                         else pa.compress(b"\x01" * size, codec="lz4", asbytes=True))
+                chunks[k] = struct.pack("<q", size) + frame
             relay(m, chunks)
             hit = True
             break
@@ -629,6 +631,14 @@ def main():
     overclaim("over_dict", pa.record_batch({"rid": four, "s": pa.DictionaryArray.from_arrays(
         pa.array([0, 1, 0, 1], pa.int32()), pa.array(["a", "bb"]))}),
               "rid bigint, s text", 2, 2**28, htype=2)
+    # The bound is the codec's business no more than the field's: LZ4_FRAME, the
+    # codec pyarrow.feather writes by default, gets the same over-claims. A 1 MiB
+    # run of one byte is a frame of about 4 KB, inside the 256x LZ4 ratio bound,
+    # so only the field's need refuses it.
+    overclaim("over_lz4_int64", pa.record_batch({"rid": four, "x": four}),
+              "rid bigint, x bigint", 3, 2**20, codec="lz4")
+    overclaim("over_lz4_wide", pa.record_batch({("c%d" % i if i else "rid"): four for i in range(8)}),
+              "rid bigint, " + ", ".join("c%d bigint" % i for i in range(1, 8)), None, 2**20, codec="lz4")
 
     # -- a writer that pads every buffer to a multiple of 64 bytes, as Arrow's
     # own allocators round, and states the padded length as the uncompressed one
