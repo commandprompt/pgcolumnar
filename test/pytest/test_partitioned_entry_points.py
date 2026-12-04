@@ -17,6 +17,7 @@ import pytest
 
 DB = "pep_py"
 PEON = "pep_peon_py"
+WRITER = "pep_writer_py"
 NOT_BEFORE_17 = "a partitioned table cannot carry an access method before PostgreSQL 17; this server is {}"
 
 
@@ -68,6 +69,9 @@ def pep(pgc_cluster):
         a.execute(f"CREATE DATABASE {DB}")
         a.execute(f"DROP ROLE IF EXISTS {PEON}")
         a.execute(f"CREATE ROLE {PEON} LOGIN")
+        a.execute(f"DROP ROLE IF EXISTS {WRITER}")
+        a.execute(f"CREATE ROLE {WRITER} LOGIN")
+        a.execute(f"GRANT pg_write_server_files TO {WRITER}")
     r = {}
     try:
         dsn = pgc_cluster.dsn(dbname=DB)
@@ -141,6 +145,7 @@ def pep(pgc_cluster):
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
             a.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
             a.execute(f"DROP ROLE IF EXISTS {PEON}")
+            a.execute(f"DROP ROLE IF EXISTS {WRITER}")
 
 
 REFUSED = "42809|partitioned:yes|hint:yes"
@@ -294,3 +299,95 @@ def test_that_partition_keeps_its_rows(pep, expect):
                           name="and its partition, whose rows are all past its own retention, keeps every row")
         return
     expect.num(pep["pn1 rows"], 500, "and its partition, whose rows are all past its own retention, keeps every row")
+
+
+# ---- the 14 verbs and exports of #2348
+# They refused a partitioned table with 42809 "is not a columnar table" and no hint.
+# Each now says the relation is a partitioned table and hints at its partitions, for a
+# heap parent and for a parent USING pgcolumnar, and each still runs its own privilege
+# or ownership check first. Their own table, so the rows above stay as they are.
+VERBS = [
+    ("compact", "SELECT pgcolumnar.compact('{r}')"),
+    ("compact_rewrite", "SELECT pgcolumnar.compact_rewrite('{r}')"),
+    ("merge_small_groups", "SELECT pgcolumnar.merge_small_groups('{r}')"),
+    ("vacuum", "SELECT pgcolumnar.vacuum('{r}')"),
+    ("vacuum_sorted", "SELECT pgcolumnar.vacuum_sorted('{r}', 'v')"),
+    ("cluster", "SELECT pgcolumnar.cluster('{r}', 'v')"),
+    ("cluster_hilbert", "SELECT pgcolumnar.cluster_hilbert('{r}', 'v', 'w')"),
+    ("recluster", "SELECT pgcolumnar.recluster('{r}', 'v')"),
+    ("recluster_hilbert", "SELECT pgcolumnar.recluster_hilbert('{r}', 'v', 'w')"),
+    ("truncate", "SELECT pgcolumnar.truncate('{r}')"),
+    ("export_parquet", "SELECT pgcolumnar.export_parquet('{r}', '{d}/q_{r}.parquet')"),
+    ("export_arrow", "SELECT pgcolumnar.export_arrow('{r}', '{d}/q_{r}.arrow')"),
+    ("add_projection", "SELECT pgcolumnar.add_projection('{r}', 'pj_{r}', ARRAY['v'])"),
+    ("column_extent", "SELECT * FROM pgcolumnar.column_extent('{r}', 'v')"),
+]
+
+
+@pytest.fixture(scope="module")
+def verbs(pep, pgc_cluster, server_dir):
+    dsn = pgc_cluster.dsn(dbname=DB)
+    peon = f"host=127.0.0.1 port={pgc_cluster.port} user={PEON} dbname={DB}"
+    # The exports check pg_write_server_files before they look at the table, so a
+    # role without it never reaches their SELECT check. WRITER may write server files
+    # and may not read q: its refusal is the SELECT check, which must come first.
+    writer = f"host=127.0.0.1 port={pgc_cluster.port} user={WRITER} dbname={DB}"
+    r = {}
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"GRANT USAGE ON SCHEMA pgcolumnar TO {WRITER}")
+        c.execute("CREATE TABLE q (ts timestamptz, v int, w int) PARTITION BY RANGE (ts)")
+        c.execute("CREATE TABLE q1 PARTITION OF q FOR VALUES FROM ('2026-01-01') TO ('2026-02-01') USING pgcolumnar")
+        c.execute("INSERT INTO q SELECT '2026-01-01'::timestamptz + g * interval '1 minute', g, g % 7 "
+                  "FROM generate_series(1, 1000) g")
+        for verb, sql in VERBS:
+            r[("heap", verb)] = _refusal(dsn, sql.format(r="q", d=server_dir), rel="q")
+        for verb, sql in VERBS:
+            who = writer if verb.startswith("export_") else peon
+            r[("peon", verb)] = _refusal(who, sql.format(r="q", d=server_dir), rel="q")
+        # A plain heap table has storage and is no partitioned table: every verb keeps
+        # its old refusal, 42809 with no partition hint. add_projection and
+        # column_extent word theirs differently, so the message is not compared.
+        c.execute("CREATE TABLE h (ts timestamptz, v int, w int)")
+        for verb, sql in VERBS:
+            out = _not_columnar(dsn, sql.format(r="h", d=server_dir), "h").split("|")
+            r[("plain", verb)] = f"{out[0]}|{out[-1]}"
+        if pep["major"] >= 17:
+            c.execute("CREATE TABLE qu (ts timestamptz, v int, w int) PARTITION BY RANGE (ts) USING pgcolumnar")
+            c.execute("CREATE TABLE qu1 PARTITION OF qu FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')")
+            c.execute("INSERT INTO qu SELECT '2026-01-01'::timestamptz + g * interval '1 minute', g, g % 7 "
+                      "FROM generate_series(1, 500) g")
+            for verb, sql in VERBS:
+                r[("relam", verb)] = _refusal(dsn, sql.format(r="qu", d=server_dir), rel="qu")
+    r["major"] = pep["major"]
+    return r
+
+
+@pytest.mark.parametrize("verb", [v for v, _ in VERBS])
+def test_verb_refuses_a_partitioned_table(verbs, expect, verb):
+    expect.text(verbs[("heap", verb)], REFUSED,
+                f"{verb} on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition")
+
+
+@pytest.mark.parametrize("verb", [v for v, _ in VERBS])
+def test_verb_privilege_comes_first(verbs, expect, verb):
+    if verb.startswith("export_"):
+        expect.text(verbs[("peon", verb)], "42501|partitioned:no|hint:no",
+                    f"a role that may write server files but not read the partitioned table gets 42501 from {verb}, not the partition hint")
+    else:
+        expect.text(verbs[("peon", verb)], "42501|partitioned:no|hint:no",
+                    f"a role that may not use the partitioned table gets 42501 from {verb}, not the partition hint")
+
+
+@pytest.mark.parametrize("verb", [v for v, _ in VERBS])
+def test_verb_keeps_its_refusal_of_a_plain_heap_table(verbs, expect, verb):
+    expect.text(verbs[("plain", verb)], "42809|partition-hint:no",
+                f"{verb} on a plain heap table keeps its 42809 refusal, with no partition hint")
+
+
+@pytest.mark.parametrize("verb", [v for v, _ in VERBS])
+def test_verb_refuses_a_parent_using_pgcolumnar(verbs, expect, verb):
+    if verbs["major"] < 17:
+        expect.cannot_run("UNSUPPORTED_MAJOR", NOT_BEFORE_17.format(verbs["major"]),
+                          name=f"{verb} on a parent USING pgcolumnar is refused the same way")
+        return
+    expect.text(verbs[("relam", verb)], REFUSED, f"{verb} on a parent USING pgcolumnar is refused the same way")

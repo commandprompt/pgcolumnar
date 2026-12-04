@@ -950,6 +950,15 @@ true until the next version shipped.
   `set_options` refuses on a partitioned table. A parent `USING pgcolumnar` that
   holds a retention default is refused too, rather than read as a retention.
 
+- `pgcolumnar.compact`, `compact_rewrite`, `merge_small_groups`, `vacuum`,
+  `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`, `recluster_hilbert`,
+  `truncate`, `export_parquet`, `export_arrow`, `add_projection` and
+  `column_extent` refuse a partitioned table the same way (#2348). Each said only
+  that the relation was "not a columnar table", although every partition of it
+  may be one. `add_projection` now checks ownership before the relation's type,
+  as `drop_projection` does: a role that does not own the table was told whether
+  it was columnar.
+
 - `pgcolumnar.compact_rewrite`, `recluster`, `recluster_hilbert`,
   `merge_small_groups`, `expire`, `vacuum`, `vacuum_sorted`, `cluster` and
   `cluster_hilbert` refuse a table that an open cursor of the same session

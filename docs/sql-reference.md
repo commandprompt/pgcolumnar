@@ -124,6 +124,15 @@ with SQLSTATE `40001`, `serialization_failure`, and the message
 Retry the transaction, or run the verb at `READ COMMITTED` (#2167). See
 [limitations](limitations.md).
 
+A partitioned table has no storage of its own, so these functions refuse one
+(#2337, #2348). That covers every function in this section that takes one
+table, and `merge_small_groups`, `add_projection`, `export_arrow` and
+`export_parquet`. The error is `42809`. It says that the relation is a
+partitioned table, and hints to call the function on each partition, which
+`pg_partition_tree` lists. Each function checks privileges first. So a role that
+may not use the table gets that error, and learns nothing about the table.
+`parallel_export_parquet` is the exception: it exports the columnar partitions.
+
 ### pgcolumnar.vacuum(tablename regclass, stripe_count int DEFAULT 0)
 
 Compacts a columnar table by combining small row groups and reclaiming space held

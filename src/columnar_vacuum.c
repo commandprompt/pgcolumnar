@@ -1363,6 +1363,7 @@ cluster_verb_validate(FunctionCallInfo fcinfo, const char *curve,
 
 	rel = table_open(relid, lockmode);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, lockmode);
@@ -1558,6 +1559,7 @@ pgcolumnar_compact_rewrite(PG_FUNCTION_ARGS)
 
 	rel = table_open(relid, ShareUpdateExclusiveLock);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, ShareUpdateExclusiveLock);
@@ -1829,6 +1831,7 @@ pgcolumnar_merge_small_groups(PG_FUNCTION_ARGS)
 
 	PgColumnarRequireTableOwnerByOid(relid);
 	rel = table_open(relid, ShareUpdateExclusiveLock);
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, ShareUpdateExclusiveLock);
@@ -2088,15 +2091,16 @@ cluster_key_fn(const char *curve)
 
 
 /*
- * pgcolumnar_refuse_partitioned
+ * PgColumnarRefusePartitioned
  *		A partitioned table has no storage of its own, so a verb that needs a
  *		columnar table's storage refuses it here (#2337). Each caller runs its
  *		privilege check first, so a role that may not read the table is refused
  *		by that check and learns nothing about the table's layout. The code is
- *		42809, as every other refusal of a table that is not columnar.
+ *		42809, as every other refusal of a table that is not columnar. The
+ *		verbs and exports of #2348 call it too, each after its own check.
  */
-static void
-pgcolumnar_refuse_partitioned(Oid relid)
+void
+PgColumnarRefusePartitioned(Oid relid)
 {
 	char	   *name;
 	char	   *qualified;
@@ -2152,7 +2156,7 @@ pgcolumnar_relation_storageid(PG_FUNCTION_ARGS)
 	if (rel == NULL)
 		PG_RETURN_NULL();
 
-	pgcolumnar_refuse_partitioned(relid);
+	PgColumnarRefusePartitioned(relid);
 
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
@@ -3079,6 +3083,7 @@ pgcolumnar_vacuum(PG_FUNCTION_ARGS)
 
 	rel = table_open(relid, AccessExclusiveLock);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, AccessExclusiveLock);
@@ -3259,6 +3264,7 @@ pgcolumnar_vacuum_sorted(PG_FUNCTION_ARGS)
 
 	rel = table_open(relid, AccessExclusiveLock);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, AccessExclusiveLock);
@@ -3528,7 +3534,7 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	 * retention as a default for its new partitions, and one that does not was
 	 * told it has none, with a hint to declare one that set_options refuses.
 	 */
-	pgcolumnar_refuse_partitioned(relid);
+	PgColumnarRefusePartitioned(relid);
 
 	if (!PgColumnarReadTtl(relid, &ttlColumn, &ttlInterval))
 		ereport(ERROR,
@@ -3874,6 +3880,7 @@ pgcolumnar_compact(PG_FUNCTION_ARGS)
 	/* the lazy lock: concurrent reads and writes are allowed during compaction */
 	rel = table_open(relid, ShareUpdateExclusiveLock);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, ShareUpdateExclusiveLock);
@@ -4089,6 +4096,7 @@ pgcolumnar_truncate(PG_FUNCTION_ARGS)
 
 	/* serialize with other lazy maintenance (compact/recluster also take SUEL) */
 	rel = table_open(relid, ShareUpdateExclusiveLock);
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, ShareUpdateExclusiveLock);

@@ -311,6 +311,14 @@ pgcolumnar_add_projection(PG_FUNCTION_ARGS)
 	colsArr = PG_GETARG_ARRAYTYPE_P(2);
 	sortArr = PG_ARGISNULL(3) ? NULL : PG_GETARG_ARRAYTYPE_P(3);
 
+	/*
+	 * Ownership first, then the relation type, as drop_projection orders them:
+	 * a non-owner is told only that it is not the owner, never whether the
+	 * relation it named is columnar or partitioned (#2348).
+	 */
+	PgColumnarRequireTableOwnerByOid(relid);
+	PgColumnarRefusePartitioned(relid);
+
 	if (!PgColumnarIsColumnarRelation(relid))
 		ereport(ERROR,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
@@ -325,8 +333,6 @@ pgcolumnar_add_projection(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_NAME_TOO_LONG),
 				 errmsg("projection name \"%s\" is too long", projname)));
-
-	PgColumnarRequireTableOwnerByOid(relid);
 
 	/*
 	 * ShareLock: block concurrent INSERT/UPDATE/DELETE (RowExclusiveLock) while
