@@ -793,48 +793,72 @@ REMOTE_S3 = "s3://pgc-test/f1886/m.arrow"
 REMOTE_HTTP = "http://127.0.0.1:9/f1886/m.arrow"
 REMOTE_OTHER = ("https://127.0.0.1:9/f1886/m.arrow", "gs://pgc-test/f1886/m.arrow",
                 "az://pgc-test/f1886/m.arrow", "S3://pgc-test/f1886/m.arrow")
+ENDPOINT_9 = '42501 columnar: endpoint "127.0.0.1:9" is not in pgcolumnar.objstore_allowed_endpoints'
 
 
-def _remote_refusal(conn, sql):
-    """-> 'SQLSTATE message | hint' of the error `sql` raised, or 'no error (...)'."""
+def _remote_error(conn, sql):
+    """-> 'SQLSTATE message' of the error `sql` raised, or 'no error (...)'."""
     import psycopg
     try:
         return f"no error ({_one(conn, sql)})"
     except psycopg.Error as e:
-        return f"{e.sqlstate} {e.diag.message_primary} | {e.diag.message_hint or 'no hint'}"
+        return f"{e.sqlstate} {e.diag.message_primary}"
 
 
-def _want_refusal(url):
-    return (f'0A000 columnar: import_arrow does not read "{url}" | '
-            "import_arrow reads local files only. Use a local filesystem path.")
+def _no_endpoint(url):
+    return f'28000 columnar: reading "{url}" requires AWS_ENDPOINT_URL in the server environment'
 
 
-def test_a_remote_url_is_refused_up_front(pgc_conn, server_dir, expect):
-    """#1886: import_arrow reads local files only. An s3:// or http:// URL went to
-    open(2) and failed with ENOENT, which says the object does not exist. Every scheme
-    PgColumnarPathIsRemote recognises is now refused 0A000, naming the function and the
-    URL, after the INSERT check and before the target's kind is checked (so a heap
-    target gets 0A000, not 42809); a LOCAL path holding "s3://" past its start
-    is still read."""
-    conn = pgc_conn
-    _run(conn, "CREATE TABLE ia_rem (a int) USING pgcolumnar",
-         "CREATE TABLE ia_rem_heap (a int) USING heap")
-    expect.text(_remote_refusal(conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{REMOTE_S3}')"),
-                _want_refusal(REMOTE_S3),
-                "import_arrow refuses an s3:// URL with 0A000, naming itself and the URL (#1886)")
-    expect.text(_remote_refusal(conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{REMOTE_HTTP}')"),
-                _want_refusal(REMOTE_HTTP),
-                "import_arrow refuses an http:// URL with 0A000, naming itself and the URL (#1886)")
-    expect.text(" ; ".join(_remote_refusal(conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{u}')")
+def _remote_tables(conn):
+    _run(conn, "CREATE TABLE IF NOT EXISTS ia_rem (a int) USING pgcolumnar",
+         "CREATE TABLE IF NOT EXISTS ia_rem_heap (a int) USING heap")
+
+
+# #2121: import_arrow refused every URL with 0A000 (#1886, #1918). It now reads an
+# object-store URL through the module, as the Parquet readers do. The cluster has no
+# AWS_* in its environment and the default allow-list, so each URL meets the module's
+# own refusal, which names what is missing: that is the evidence the URL reached the
+# module. Each arm is a test of its own, so one red cannot hide another.
+
+def test_an_s3_url_goes_to_the_object_store_module(pgc_conn, expect):
+    _remote_tables(pgc_conn)
+    expect.text(_remote_error(pgc_conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{REMOTE_S3}')"),
+                _no_endpoint(REMOTE_S3),
+                "import_arrow takes an s3:// URL to the object-store module, which asks for AWS_ENDPOINT_URL (#2121)")
+
+
+def test_an_http_url_meets_the_allow_list(pgc_conn, expect):
+    _remote_tables(pgc_conn)
+    expect.text(_remote_error(pgc_conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{REMOTE_HTTP}')"), ENDPOINT_9,
+                "import_arrow takes an http:// URL to the object-store module, whose allow-list refuses the"
+                " endpoint (#2121)")
+
+
+def test_other_schemes_go_to_the_module(pgc_conn, expect):
+    _remote_tables(pgc_conn)
+    expect.text(" ; ".join(_remote_error(pgc_conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{u}')")
                            for u in REMOTE_OTHER),
-                " ; ".join(_want_refusal(u) for u in REMOTE_OTHER),
-                "import_arrow refuses https://, gs://, az:// and S3:// URLs with 0A000 too (#1886)")
-    expect.text(_remote_refusal(conn, f"SELECT pgcolumnar.import_arrow('ia_rem_heap', '{REMOTE_S3}')"),
-                _want_refusal(REMOTE_S3),
-                "import_arrow refuses a remote URL before it looks at the target: a heap target gets 0A000 (#1886)")
+                f"{ENDPOINT_9} ; "
+                '28000 columnar: reading "gs://pgc-test/f1886/m.arrow" requires AWS_ACCESS_KEY_ID in the server '
+                'environment ; 0A000 columnar: reading "az://pgc-test/f1886/m.arrow" is not supported ; '
+                f"{_no_endpoint('S3://pgc-test/f1886/m.arrow')}",
+                "import_arrow takes https://, gs:// and S3:// URLs to the module, which refuses az:// as unhandled"
+                " (#2121)")
 
-    # server_dir/"s3:" is a directory, so server_dir/"s3://ctl.arrows" is a local file
-    # whose path holds "s3://" past its start.
+
+def test_a_heap_target_is_refused_before_a_remote_read(pgc_conn, expect):
+    """The target's kind is checked before the object is fetched."""
+    _remote_tables(pgc_conn)
+    expect.text(_remote_error(pgc_conn, f"SELECT pgcolumnar.import_arrow('ia_rem_heap', '{REMOTE_S3}')"),
+                '42809 relation "ia_rem_heap" is not a columnar table',
+                "import_arrow checks the target's kind before it reads a remote URL: a heap target gets 42809 (#2121)")
+
+
+def test_a_local_path_holding_s3_is_still_read(pgc_conn, server_dir, expect):
+    """#1886's control: server_dir/"s3:" is a directory, so server_dir/"s3://ctl.arrows"
+    is a local file whose path holds "s3://" past its start."""
+    conn = pgc_conn
+    _remote_tables(conn)
     sub = server_dir / "s3:"
     sub.mkdir()
     os.chmod(sub, 0o777)
@@ -848,28 +872,29 @@ def test_a_remote_url_is_refused_up_front(pgc_conn, server_dir, expect):
 
 HADOOP = ("s3a://pgc-test/f1918/m.arrow", "s3n://pgc-test/f1918/m.arrow")
 HADOOP_CASE = ("S3A://pgc-test/f1918/m.arrow", "S3n://pgc-test/f1918/m.arrow")
+HADOOP_S3 = "s3://pgc-test/f1918/m.arrow"
 
 
-def test_s3a_and_s3n_urls_are_refused_too(pgc_conn, expect):
-    """#1918: s3a:// and s3n:// are the Hadoop names for S3, which the Iceberg reader
-    accepts (#1825). PgColumnarPathIsRemote does not list them, so they went to open(2)
-    and failed with 58P01. They are now refused like s3://."""
+def test_s3a_and_s3n_urls_are_read_as_s3(pgc_conn, expect):
+    """#2121: s3a:// and s3n:// are the Hadoop names for S3, which the Parquet and
+    Iceberg readers read as s3:// (#1825, #1930). import_arrow refused them (#1918); it
+    now rewrites them too, so the module's refusal names the s3:// URL."""
     conn = pgc_conn
     _run(conn, "CREATE TABLE ia_had (a int) USING pgcolumnar")
-    expect.text(" ; ".join(_remote_refusal(conn, f"SELECT pgcolumnar.import_arrow('ia_had', '{u}')")
+    expect.text(" ; ".join(_remote_error(conn, f"SELECT pgcolumnar.import_arrow('ia_had', '{u}')")
                            for u in HADOOP),
-                " ; ".join(_want_refusal(u) for u in HADOOP),
-                "import_arrow refuses s3a:// and s3n:// URLs with 0A000, naming itself and the URL (#1918)")
+                " ; ".join(_no_endpoint(HADOOP_S3) for _ in HADOOP),
+                "import_arrow reads s3a:// and s3n:// URLs as s3:// (#2121)")
 
 
-def test_s3a_and_s3n_are_refused_in_any_case(pgc_conn, expect):
-    """#1918: the s3a:// and s3n:// match ignores case, as PgColumnarPathIsRemote's does."""
+def test_s3a_and_s3n_are_read_as_s3_in_any_case(pgc_conn, expect):
+    """#2121: the s3a:// and s3n:// match ignores case."""
     conn = pgc_conn
     _run(conn, "CREATE TABLE ia_had_case (a int) USING pgcolumnar")
-    expect.text(" ; ".join(_remote_refusal(conn, f"SELECT pgcolumnar.import_arrow('ia_had_case', '{u}')")
+    expect.text(" ; ".join(_remote_error(conn, f"SELECT pgcolumnar.import_arrow('ia_had_case', '{u}')")
                            for u in HADOOP_CASE),
-                " ; ".join(_want_refusal(u) for u in HADOOP_CASE),
-                "import_arrow refuses S3A:// and S3n:// URLs too: the scheme match ignores case (#1918)")
+                " ; ".join(_no_endpoint(HADOOP_S3) for _ in HADOOP_CASE),
+                "import_arrow reads S3A:// and S3n:// URLs as s3:// too: the scheme match ignores case (#2121)")
 
 
 def test_a_local_path_holding_s3a_is_still_read(pgc_conn, server_dir, expect):

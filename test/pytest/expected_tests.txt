@@ -400,7 +400,9 @@
 # guard_tests 915 -> 931 for #2313: test_wal_envelope.py reads two direct XLogInserts (the main-fork and the
 # visibility-map truncate) and the envelope around the second: one renamed test, plus the function found, seven
 # steps, six orders and two fork masks, by collection over NO_CLUSTER: 931 tests collected.
-guard_tests 931
+# guard_tests 931 -> 932 for #2343's CI: test_suite_accounting.py checks that every suite that moves
+# pgcolumnar_objstore.so is in runs_alone, by collection over NO_CLUSTER: 932 tests collected.
+guard_tests 932
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3166,9 +3168,24 @@ guard_tests 931
 # codecs premise, each layout with a ZSTD and an LZ4_FRAME body (4 parameters), and an over-claim per layout under
 # both codecs (4 parameters). By collection.
 # restated after the merge of origin/main e6bd1775 (#2340): 8453 + 47 (this branch's tests: 36 + 2 + 9) = 8500.
+# cluster_tests 8193 -> 8272 for #2121: 72 tests in three new files, one per check, 20 in test_arrow_file_format.py
+# (the IPC file format export: magic, footer schema and Blocks against the messages, pyarrow open_file and feather
+# with the stream's md5, the two-argument call unchanged, format refusals), 28 in test_arrow_read.py (read_arrow on
+# stream, file, compressed and dictionary files, binding by position with an exact count, the pg_read_server_files
+# gate, a file past work_mem) and 24 in test_arrow_remote.py (import_arrow and read_arrow over the SigV4 fixture
+# store: s3, s3a, s3n, gs, one HEAD and one GET, 404, 403, the allow-list, the 1 GB bound, the module absent); 4 more
+# in test_arrow_import.py, whose remote-URL test is split into one test per check (four that each URL reaches the
+# object-store module, and the local-path control); and 3 in test_server_file_privilege.py for read_arrow's gate and
+# coverage rows. By collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8272 -> 8280: 8 real-S3 arms in test_arrow_remote.py (#1798's PGC_S3_INTEGRATION_* store, Garage):
+# upload, restart, an s3:// stream and pyarrow's LZ4 file imported, export_arrow byte for byte, a 404, and the
+# virtual-host pair. They decline without the store, as expected_unrunnable.txt lists. By collection.
+# restated for #2343's over-claim arms (#2340's bound through the IPC file format and object storage):
+# 8422 + 5 (test_arrow_read.py) + 9 (test_arrow_remote.py, 4 of them opt-in real-S3 arms) = 8436.
+# restated after the merge of origin/main cbd34ea2 (#2342): 8500 + 101 (this branch's tests: 72 + 4 + 3 + 8 + 5 + 9) = 8601.
 # cluster_tests 8453 -> 8465 for #2353: 8 in test_iceberg_fdw_projection.py (two premises, the added column before
 # the referenced one read alone, filtered and joined, the dropped column before it read alone and by select-star,
 # and the Parquet FDW past a dropped column) and 4 in test_parquet_skip_index.py (one more test_psi_pages_skipped
 # parameter and three tests: the page index past a dropped column, and past one before a list column). By collection.
-# restated after the merge of origin/main cbd34ea2 (#2342): 8500 + 12 (this branch's tests) = 8512.
-cluster_tests 8512
+# restated after the merge of origin/main 0bf0fc13 (#2343): 8601 + 12 (this branch's tests) = 8613.
+cluster_tests 8613

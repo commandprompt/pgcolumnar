@@ -1033,8 +1033,9 @@ skipped.
 
 ## Import and export Arrow
 
-`export_arrow` writes the Arrow IPC stream format. `import_arrow` reads the
-stream format and the Arrow IPC file format, which includes Feather v2.
+`export_arrow` writes the Arrow IPC stream format, or with `'file'` as its
+third argument the Arrow IPC file format, which is also Feather v2.
+`import_arrow` and `read_arrow` read both formats.
 
 ```sql
 SELECT pgcolumnar.export_arrow('events', '/data/events.arrows');
@@ -1051,16 +1052,34 @@ so does a pandas categorical column:
 SELECT pgcolumnar.import_arrow('events', '/data/events.arrow');
 ```
 
-To read an export with pyarrow, use `pyarrow.ipc.open_stream`. The export has no
-file footer, so `pyarrow.ipc.open_file` and Feather readers refuse it.
+To read a stream export with pyarrow, use `pyarrow.ipc.open_stream`. A stream has
+no file footer, so `pyarrow.ipc.open_file` and Feather readers refuse it. For
+those readers, export in the file format (#2121):
+
+```sql
+SELECT pgcolumnar.export_arrow('events', '/data/events.arrow', 'file');
+```
+
+`read_arrow` returns the rows of an Arrow file as a query result, without a
+table to load them into. Its column definition list binds to the file's fields
+by position, and must have exactly as many columns:
+
+<!-- doc-run: needs: an Arrow IPC file or Feather v2 file -->
+```sql
+SELECT kind, sum(amount)
+FROM pgcolumnar.read_arrow('/data/events.arrow')
+     AS t(id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz)
+GROUP BY kind;
+```
 
 **Tuning.** Use Arrow to exchange data with an in-process analytic engine without
 a Parquet encode step. Use Parquet for durable files, which the export compresses.
 
 ## Use object storage
 
-The Parquet functions, `export_arrow` and the Iceberg reader accept an `s3://`,
-`http://`, or `https://` URL where they accept a local path. `import_arrow`,
+The Parquet and Arrow functions and the Iceberg reader accept an `s3://`,
+`gs://`, `http://`, or `https://` URL where they accept a local path.
+`import_arrow` and `read_arrow` fetch an Arrow object whole, up to 1 GB (#2121).
 `file_split_offsets` and `parallel_copy` read local files only. Credentials come
 from the server process environment.
 
