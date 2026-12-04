@@ -1339,6 +1339,14 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  */
 #define PGCOLUMNAR_LOCKCLASS_ROW_STORAGE	112
 
+/*
+ * The unique-key lock of a whole index (#2377). An insert inside its
+ * transaction's budget of class-103 buckets holds it in RowExclusiveLock to
+ * transaction end; past the budget an insert holds it in ExclusiveLock instead of
+ * a new bucket, so the two exclude each other. See columnar_unique.c.
+ */
+#define PGCOLUMNAR_LOCKCLASS_UNIQUE_INDEX	113
+
 /* -------------------------------------------------------------------------
  * concurrent unique-key insert serialization (pgcolumnar_unique.c, issue #5)
  *

@@ -377,6 +377,7 @@ SUITES=(
 	type_matrix
 	ungrouped_vector_agg
 	unique_conc
+	unique_lock_table
 	unlogged
 	update_conc
 	utility_aborted_block

@@ -460,6 +460,7 @@ behaviour, the source of that number is named.
 - [412. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar](#412-test_rollup_partitionedpy-rollups-over-a-partitioned-table-whose-partitions-are-columnar)
 - [413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned](#413-test_current_ofpy-update-and-delete--where-current-of-change-exactly-the-row-a-columnar-cursor-returned)
 - [414. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks](#414-test_row_lock_tablepy-a-bulk-delete-or-update-over-many-columnar-partitions-holds-a-bounded-number-of-row-locks)
+- [415. test_unique_lock_table.py: a bulk INSERT or UPDATE over many columnar partitions with a unique index holds a bounded number of unique-key locks](#415-test_unique_lock_tablepy-a-bulk-insert-or-update-over-many-columnar-partitions-with-a-unique-index-holds-a-bounded-number-of-unique-key-locks)
 
 ## 1. How to read a test in here
 
@@ -18225,3 +18226,41 @@ Removal proof, in both harnesses on PG 15, 16, 17, 18 (release and cassert) and 
 | `test_storage_lock_prepared` | a prepared transaction past the bound keeps its storage lock: an UPDATE of its row waits until COMMIT PREPARED, then fails with 40001 |
 | `test_versions` | each contested row has one version, the first writer's |
 | `test_no_signal` | no backend was terminated by a signal |
+
+## 415. test_unique_lock_table.py: a bulk INSERT or UPDATE over many columnar partitions with a unique index holds a bounded number of unique-key locks
+
+The twin of `test/unique_lock_table.sh`, with the same 27 check names (#2377). Each insert into a table with a unique index takes the key's bucket (advisory class 103) and holds it to commit, up to `pgcolumnar.unique_lock_buckets` (128) per index. The bound applied per index, so a statement over P partitions with a primary key held up to 128 x P buckets. At default settings an `UPDATE` over 105 partitions ran PG 18 out of shared memory, and a heap table with the same rows held none. A transaction now takes at most the larger of `unique_lock_buckets` and `row_lock_buckets` buckets in all, 1024 here. Past that, an insert into a further index takes that index's lock (class 113) in `ExclusiveLock`, held to commit, and no bucket. An insert inside its budget holds the index lock in `RowExclusiveLock`, so the two exclude each other. The suite runs a private cluster at `max_locks_per_transaction = 24` and `max_prepared_transactions = 8`, with 64 primary-key partitions of 2000 rows, and measures the lock table's capacity instead of assuming it. 2000 rows fill all 128 buckets of each partition's index, so the budget ends exactly after eight partitions. The heap controls must succeed, and so must the columnar `INSERT` and `UPDATE` over 64 partitions. Each bulk statement must hold exactly 1024 buckets, 56 index locks past the budget and 8 inside it. The next transaction gets the whole budget again, and an insert whose bucket the transaction already holds takes no index lock. Ten same-key arms check that the second inserter waits on the index lock, by class, and then fails with 23505: past the budget against inside it, both past, inside against past, after a rolled-back savepoint, in a prepared transaction until `COMMIT PREPARED`, on a deferrable index, an `UPDATE` onto the key, two arms whose first inserter is held mid-statement with its row still buffered, and the validate scan of `CREATE UNIQUE INDEX CONCURRENTLY` against an inserter past its budget held mid-statement. A NULL key takes no lock and does not wait.
+
+Removal proof, in both harnesses on PG 15, 16, 17, 18 (release and cassert) and 19, each a `make clean` build, with the same names red in each. #2376's head 895cc0d3 reddens 17 of the 27 checks: the two columnar bulk statements, the three count checks and the committed check fail with 53200, the held-bucket check holds no index lock, and the ten same-key arms see the second inserter wait on a bucket (class 103) instead. Mutants of `columnar_unique.c`, each red in both harnesses on PG 18: dropping the budget (16 red), `>=` to `>` (12), escalating on every insert (7), an insert inside its budget not taking the index lock (13, with a duplicate key committed), escalation taking no lock (14, with a duplicate key committed), the validate scan skipping the index lock (1, the index goes valid over two rows with one key), no held-bucket check (4), the count never reset at a new transaction (1), counting every bucket attempt instead of every grant (5), an insert inside its budget releasing the index lock at once (7), and a per-transaction cache of the escalated index that skips the lock after a savepoint rollback (1). Taking the bucket before the index lock survives, and is equivalent: both are held to commit, and a transaction past its budget never waits on a bucket it does not hold.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_bucket_settings` | premise: the cluster runs max_locks_per_transaction 24 and the default bucket counts 128 and 1024 |
+| `test_one_partition` | premise: one partition's INSERT fills all 128 buckets of its index |
+| `test_room_for_the_budget` | premise: 64 partitions of those buckets exceed the lock table, which has room for twice 1024 plus 512 |
+| `test_spender` | premise: one pass over a budget spender takes 1024 buckets |
+| `test_heap_insert` | control: an INSERT over 64 heap partitions with a primary key succeeds |
+| `test_heap_update` | control: an UPDATE over 64 heap partitions with a primary key succeeds |
+| `test_columnar_insert` | an INSERT over 64 columnar partitions with a primary key succeeds |
+| `test_columnar_update_over_64_pk_partitions` | an UPDATE over 64 columnar partitions with a primary key succeeds |
+| `test_budget_insert` | the bulk INSERT holds 1024 buckets, an index lock in each of the 56 partitions past them, and 8 inside |
+| `test_budget_update` | the bulk UPDATE, whose new row versions take the same locks, holds the same |
+| `test_budget_next_transaction` | the next transaction in the same session gets the whole budget again |
+| `test_budget_held_bucket` | past the budget, an insert whose bucket the transaction holds takes no index lock |
+| `test_committed_rows_once` | and committed, the bulk INSERT and UPDATE wrote every row once |
+| `test_index_lock_insert` | an insert of a key that a transaction past its budget inserted waits on its index lock, then fails with 23505 |
+| `test_index_lock_both_past` | a transaction past its budget inserting a key that another transaction past its budget inserted waits on the index lock, then fails with 23505 |
+| `test_index_lock_inside_then_past` | a transaction past its budget inserting a key that another transaction inserted inside its budget waits on the index lock, then fails with 23505 |
+| `test_index_lock_savepoint` | after a rolled-back savepoint, an insert of a key inserted past the budget still waits on the index lock, then fails with 23505 |
+| `test_index_lock_prepared` | a prepared transaction past its budget keeps its index lock: an insert of its key waits until COMMIT PREPARED, then fails with 23505 |
+| `test_index_lock_deferrable` | on a deferrable unique index, an insert of a key inserted past the budget waits on the index lock, then fails with 23505 |
+| `test_index_lock_update` | an insert of a key that a transaction past its budget updated a row to waits on the index lock, then fails with 23505 |
+| `test_index_lock_mid_statement` | an insert of a key that a transaction past its budget holds mid-statement waits on its index lock, then fails with 23505 |
+| `test_index_lock_mid_statement_inside` | a transaction past its budget inserting a key that another transaction holds mid-statement inside its budget waits on the index lock, then fails with 23505 |
+| `test_null_key` | past the budget, a NULL key takes no lock on its index, and a second NULL key does not wait |
+| `test_validate_premise` | premise: the concurrent build stopped at the gate twice, and the inserter past its budget mid-statement |
+| `test_validate` | CREATE UNIQUE INDEX CONCURRENTLY validating a key that an inserter past its budget holds mid-statement waits on its index lock, then fails with 23505 |
+| `test_one_row_per_contested_key` | each contested key has one row, the first inserter's |
+| `test_no_backend_signalled` | no backend was terminated by a signal |

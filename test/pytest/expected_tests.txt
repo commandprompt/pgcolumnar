@@ -3196,4 +3196,5 @@ guard_tests 936
 # restated by jdatcmd onto ea043cf5: 8988 + 87 (this branch's tests) = 9075.
 # restated by jdatcmd onto 671450e0: 9075 + 105 (this branch's tests) = 9180.
 # test_row_lock_table.py (#2371): 9180 + 21 = 9201, by collection over the cluster files.
-cluster_tests 9201
+# test_unique_lock_table.py (#2377): 9201 + 27 = 9228, by collection over the cluster files.
+cluster_tests 9228

@@ -7468,8 +7468,11 @@ _PG_init(void)
 	DefineCustomIntVariable("pgcolumnar.unique_lock_buckets",
 							"Advisory-lock buckets per unique index for same-key "
 							"insert serialization.",
-							"Bounds the transaction's held advisory locks to at "
-							"most this many per unique index. Equal keys always "
+							"A transaction holds at most the larger of this and "
+							"row_lock_buckets of them over all unique indexes; "
+							"past that it takes one lock per further unique "
+							"index instead (#2377), so a bulk INSERT over many "
+							"partitions cannot exhaust the lock table. Equal keys always "
 							"share a bucket; unrelated keys may share one, which "
 							"only over-serializes. Fixed at server start because "
 							"the bucket is part of the advisory lock tag: two "

@@ -47,6 +47,7 @@
 #include "executor/executor.h"
 #include "miscadmin.h"
 #include "storage/lock.h"
+#include "storage/proc.h"
 #include "utils/hsearch.h"
 #include "utils/inval.h"
 #include "utils/lsyscache.h"
@@ -378,16 +379,96 @@ pgcolumnar_hash_finalize(uint64 h)
 	return h;
 }
 
+/*
+ * THE BUDGET (#2377). The buckets are keyed by index, so a bound per index let one
+ * statement over many partitions with a unique index hold unique_lock_buckets
+ * locks in each, and fill the shared lock table: an UPDATE over 105 primary-key
+ * partitions at default settings. A transaction now takes at most a budget of
+ * buckets in all, the larger of row_lock_buckets and unique_lock_buckets, so one
+ * index never goes past it. The count is its own, not #2371's row-identity count:
+ * sharing it would let a primary-key UPDATE's unique buckets spend the row budget
+ * inside one storage.
+ *
+ * Every insert inside the budget also holds its index's lock (class 113) in
+ * RowExclusiveLock to transaction end. Past the budget, an insert whose bucket the
+ * transaction does not hold already takes the index lock in ExclusiveLock instead,
+ * held to transaction end, and no bucket. Two inserters of one key into one index
+ * are then ordered either by the bucket, both inside their budgets, or by the
+ * index lock, whose RowExclusive and Exclusive holds conflict, so their holds never
+ * overlap and the second waits for the first to end. A bucket taken inside the
+ * budget stays held, so a key inserted before the transaction went past it is
+ * still covered by its bucket.
+ *
+ * The 104 shape (a ShareLock holder and a probe that releases) does not fit here:
+ * every inserter both holds and waits, so two transactions past their budgets in
+ * one index would each wait for the other's ShareLock, even for disjoint keys.
+ *
+ * The count is of buckets granted (LOCKACQUIRE_OK), so a bucket already held is
+ * not counted again, and a new local transaction id starts it at zero, whichever
+ * way the last one ended, PREPARE included. A rolled-back subtransaction releases
+ * what it took and leaves it counted. That only moves the budget earlier, which
+ * is safe: past it every insert takes the index lock again (LockAcquire, not a
+ * remembered flag), so an index lock the subtransaction took and released is
+ * taken back.
+ */
+static uint64 uniqueLockGranted = 0;
+static LocalTransactionId uniqueLockLxid = InvalidLocalTransactionId;
+
+#if PG_VERSION_NUM >= 170000
+#define PGC_UNIQUE_MY_LXID (MyProc->vxid.lxid)
+#else
+#define PGC_UNIQUE_MY_LXID (MyProc->lxid)
+#endif
+
+/* This transaction's count of granted buckets, reset at a new transaction. */
+static uint64 *
+unique_lock_granted(void)
+{
+	if (uniqueLockLxid != PGC_UNIQUE_MY_LXID)
+	{
+		uniqueLockLxid = PGC_UNIQUE_MY_LXID;
+		uniqueLockGranted = 0;
+	}
+	return &uniqueLockGranted;
+}
+
 static void
 pgcolumnar_acquire_key_lock(Oid indexOid, uint32 bucket)
 {
 	LOCKTAG		tag;
+	LOCKTAG		indexTag;
+	uint64		budget = (uint64) Max(pgcolumnar_unique_lock_buckets,
+									  pgcolumnar_row_lock_buckets);
 
 	SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, (uint32) indexOid, bucket,
 						 PGCOLUMNAR_LOCKCLASS_UNIQUE_KEY);
+	SET_LOCKTAG_ADVISORY(indexTag, MyDatabaseId, (uint32) indexOid, 0,
+						 PGCOLUMNAR_LOCKCLASS_UNIQUE_INDEX);
 
-	(void) LockAcquire(&tag, ExclusiveLock, false /* transaction lock */ ,
+	if (*unique_lock_granted() >= budget &&
+#if PG_VERSION_NUM >= 170000
+		!LockHeldByMe(&tag, ExclusiveLock, false)
+#else
+		!LockHeldByMe(&tag, ExclusiveLock)
+#endif
+		)
+	{
+		(void) LockAcquire(&indexTag, ExclusiveLock, false /* transaction lock */ ,
+						   false /* wait */ );
+		return;
+	}
+
+	/*
+	 * Both are held to transaction end, so their order does not matter to
+	 * correctness, nor to deadlock: a transaction past its budget never waits on
+	 * a bucket it does not hold. Index lock first only means an inserter that
+	 * waits for such a transaction holds no new bucket while it waits.
+	 */
+	(void) LockAcquire(&indexTag, RowExclusiveLock, false /* transaction lock */ ,
 					   false /* wait */ );
+	if (LockAcquire(&tag, ExclusiveLock, false /* transaction lock */ ,
+					false /* wait */ ) == LOCKACQUIRE_OK)
+		(*unique_lock_granted())++;
 }
 
 /*
@@ -506,6 +587,9 @@ pgcolumnar_unique_bucket(RelUniqueCacheEntry *entry, UniqueIndexEntry *uidx,
  *		    equality, or whose key type has no hash proc, falls back to a single
  *		    coarse per-index lock (over-serializes, always correct).
  *
+ *		Past the transaction's budget of buckets, an index's lock replaces its
+ *		bucket (#2377; see THE BUDGET above pgcolumnar_acquire_key_lock).
+ *
  *		The locks are taken in index OID order (the cache keeps
  *		RelationGetIndexList's order), the same in every backend, so two
  *		inserters whose rows share keys in several unique indexes wait for one
@@ -561,7 +645,7 @@ PgColumnarLockUniqueKeys(Relation rel, TupleTableSlot *slot)
 /*
  * PgColumnarWaitUniqueKey
  *		Wait until no transaction holds indexOid's key lock for the row in slot,
- *		without keeping the lock (#2099).
+ *		or its index lock past its budget (#2377), without keeping either (#2099).
  *
  *		The concurrent index validate scan inserts rows the build missed into a
  *		unique index with the btree uniqueness check. A concurrent inserter of
@@ -616,6 +700,17 @@ PgColumnarWaitUniqueKey(Relation rel, Oid indexOid, TupleTableSlot *slot)
 								 PGCOLUMNAR_LOCKCLASS_UNIQUE_KEY);
 			(void) LockAcquire(&tag, ExclusiveLock, false, false);
 			LockRelease(&tag, ExclusiveLock, false);
+
+			/*
+			 * An inserter past its budget holds the index lock, not the bucket
+			 * (#2377). RowShareLock conflicts with its ExclusiveLock and not with
+			 * the RowExclusiveLock of inserters inside their budgets, which the
+			 * bucket above already waited for.
+			 */
+			SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, (uint32) uidx->indexOid, 0,
+								 PGCOLUMNAR_LOCKCLASS_UNIQUE_INDEX);
+			(void) LockAcquire(&tag, RowShareLock, false, false);
+			LockRelease(&tag, RowShareLock, false);
 		}
 	}
 	PG_FINALLY();

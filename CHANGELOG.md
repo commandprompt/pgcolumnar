@@ -1102,6 +1102,18 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A bulk `INSERT` or `UPDATE` over many columnar partitions with a unique index no
+  longer runs the server out of lock table (#2377). Each insert held a unique-key
+  lock to commit, up to `pgcolumnar.unique_lock_buckets` (128) per index, so an
+  `UPDATE` over 105 partitions with a primary key at default settings failed with
+  `out of shared memory`. A transaction now holds at most the larger of
+  `unique_lock_buckets` and `row_lock_buckets` of them in all, and past that one
+  lock per further unique index it inserts into, which a same-key inserter, and
+  the validate scan of `CREATE UNIQUE INDEX CONCURRENTLY`, waits on. Other
+  inserts into that index wait for that transaction too. docs/limitations.md
+  measured the threshold instead of bounding it. `test/unique_lock_table.sh` and
+  `test_unique_lock_table.py`.
+
 - A bulk `DELETE` or `UPDATE` over many columnar partitions no longer runs the
   server out of lock table (#2371). Each storage held up to
   `pgcolumnar.row_lock_buckets` (1024) row-identity locks to commit, so 14

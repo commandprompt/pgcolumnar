@@ -976,13 +976,21 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `unique_violation`. Both results refuse the duplicate. Turn the serialization off with
   `pgcolumnar.enable_unique_insert_lock = off`. The locks use the shared lock
   table. One statement that inserts into many partitions, each with a unique
-  index, immediate or deferrable, can fail with `out of shared memory`. So can an
-  `UPDATE` over such partitions, because each new row version takes these locks
-  too. This bound is per index, up to `unique_lock_buckets` per partition, unlike
-  the row-identity bound above. At default settings, measured on PostgreSQL 18, an
-  `INSERT` failed at 115 partitions with a primary key and an `UPDATE` at 105. On
-  PostgreSQL 19 they failed at 135 and 125.
-  Raise `max_locks_per_transaction` if it does.
+  index, took up to `unique_lock_buckets` of them in each partition. So did an
+  `UPDATE`, whose new row versions take them too.
+  At default settings an `UPDATE` over 105 partitions with a primary key failed
+  with `out of shared memory` (#2377). A transaction now takes at most the larger
+  of `unique_lock_buckets` and `row_lock_buckets` of these buckets in all, 1024 at
+  default settings. Past that, an insert into a further unique index takes one
+  lock on that whole index, held until the transaction ends, and no bucket. An
+  insert into an index whose bucket for its key the transaction already holds
+  takes no such lock. While a transaction holds a whole-index lock, every other
+  insert into that index waits for it, even of a different key. That transaction
+  in turn waits for every open transaction that inserted into that index first.
+  Two transactions that insert into the same unique indexes in opposite order
+  can deadlock (40P01). So can two that are both past their budgets. Two
+  bulk inserts into one index can already deadlock when their keys share buckets. Both results still
+  refuse a duplicate.
 - A writer holds the delete lock of each row group it deletes from until
   commit. Two transactions can touch the same two row groups in opposite order,
   in separate statements. They can then deadlock on those locks, and one gets
