@@ -273,6 +273,22 @@ check "a refresh waits for an ATTACH under m_d5 that took m_d5's lock first" \
 check "a partitioned partition attached under a parent while the refresh waits for that parent is locked too" \
 	"$relisted" "m,m_d5,m_d5x"
 q "ALTER TABLE m_d5 DETACH PARTITION m_d5x;" >/dev/null
+# rebase_rollup lists the tree again the same way: its leaves are read by several
+# statements and must be the same in each (OffgridwithJD, review of #2339, B8).
+( env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At -v ON_ERROR_STOP=1 \
+	-c "BEGIN" -c "ALTER TABLE m_d5 ATTACH PARTITION m_d5x FOR VALUES FROM ('2026-02-06') TO ('2026-02-07');" \
+	-c "SELECT pg_sleep(2);" -c "COMMIT" >/dev/null 2>&1 ) &
+att=$!
+sleep 0.7
+t0=$(date +%s%N)
+relisted="$(held_by "SELECT pgcolumnar.rebase_rollup('m_hourly');")"
+t1=$(date +%s%N)
+wait "$att"
+check "rebase_rollup waits for an ATTACH under m_d5 that took m_d5's lock first" \
+	"$([ $(( (t1 - t0) / 1000000 )) -ge 900 ] && echo waited || echo "did not wait ($(( (t1 - t0) / 1000000 )) ms)")" "waited"
+check "a partitioned partition attached under a parent while rebase_rollup waits for that parent is locked too" \
+	"$relisted" "m,m_d5,m_d5x"
+q "ALTER TABLE m_d5 DETACH PARTITION m_d5x;" >/dev/null
 
 # Two refreshes over overlapping trees: m_hourly over m, and a second rollup
 # over the sub-tree m_d5. Each locks its own root first and goes down, so both
@@ -469,5 +485,22 @@ check_num "and the refused partitioned rollup leaves nothing behind" \
 	           + (SELECT count(*) FROM pg_class WHERE relname IN ('lp_r', 'lp_r__partials'));")" "0"
 check_num "and the source's owner creates and refreshes it" \
 	"$(lrole rpl_a "SELECT pgcolumnar.create_rollup('lp_r', 'public.lp', 'ts', '1 hour', '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')" >/dev/null; lrole rpl_a "SELECT pgcolumnar.refresh_rollup('lp_r')")" "60"
+
+# A refresh also reads each partition's row groups, which takes SELECT on the
+# partition itself; a column grant is not enough (OffgridwithJD, review of #2339, B9). UPDATE on the parent passes
+# the lock above; with nothing on lp_1 the rollup could never be refreshed.
+q "CREATE ROLE rpl_c; CREATE ROLE rpl_d; GRANT USAGE, CREATE ON SCHEMA public TO rpl_c, rpl_d;
+   GRANT USAGE ON SCHEMA pgcolumnar TO rpl_c, rpl_d;" >/dev/null
+lrole rpl_a "GRANT SELECT, UPDATE ON lp TO rpl_c, rpl_d; GRANT SELECT (ts) ON lp_1 TO rpl_d;" >/dev/null
+check "a role with SELECT and UPDATE on a partitioned source but no SELECT on its partition is refused by create_rollup up front (42501, with a hint)" \
+	"$(rolerr rpl_c "SELECT pgcolumnar.create_rollup('lc_r', 'public.lp', 'ts', '1 hour', '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')")" \
+	"42501|hint:yes"
+lrole rpl_a "GRANT SELECT ON lp_1 TO rpl_c;" >/dev/null
+check "and once granted SELECT on the partition it creates and refreshes the rollup" \
+	"$(rolerr rpl_c "SELECT pgcolumnar.create_rollup('lc_r', 'public.lp', 'ts', '1 hour', '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')" >/dev/null; rolerr rpl_c "SELECT pgcolumnar.refresh_rollup('lc_r')")" \
+	"ok|60"
+check "a role granted SELECT only on the partition's column the rollup reads is refused up front too: a refresh reads the partition's row groups, which takes SELECT on the table (42501, with a hint)" \
+	"$(rolerr rpl_d "SELECT pgcolumnar.create_rollup('ld_r', 'public.lp', 'ts', '1 hour', '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')")" \
+	"42501|hint:yes"
 
 pgc_summary

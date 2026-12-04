@@ -3167,4 +3167,6 @@ guard_tests 931
 # both codecs (4 parameters). By collection.
 # restated after the merge of origin/main e6bd1775 (#2340): 8453 + 47 (this branch's tests: 36 + 2 + 9) = 8500.
 # restated by jdatcmd onto cbd34ea2: 8500 + 78 (this branch's tests) = 8578.
-cluster_tests 8578
+# cluster_tests 8578 -> 8583 for #2339's review rounds B8 and B9: 5 in test_rollup_partitioned.py,
+# rebase_rollup's relisting (2) and the per-partition SELECT create_rollup now requires (3). By collection.
+cluster_tests 8583

@@ -1493,8 +1493,19 @@ BEGIN
 		RAISE EXCEPTION 'permission denied to lock the partition set of %', source
 			USING ERRCODE = 'insufficient_privilege',
 				  DETAIL = 'refresh_rollup locks every partitioned table in the source''s tree, which takes UPDATE, DELETE, TRUNCATE or (from PostgreSQL 17) MAINTAIN on each, not SELECT.',
-				  HINT = 'Create the rollup as the source''s owner, or as a role granted one of those privileges on the partitioned tables.';
+				  HINT = 'Create the rollup as the source''s owner, or as a role granted one of those privileges on the partitioned tables and SELECT on each partition.';
 	END;
+	-- and each partition it reads: a refresh reads a partition's row groups, which
+	-- takes SELECT on the partition itself, not only on the parent, and not on
+	-- some of its columns (OffgridwithJD, review of #2339, B9)
+	SELECT l.leaf INTO part FROM pgcolumnar.rollup_source_leaves(source) l
+	 WHERE NOT has_table_privilege(l.leaf, 'SELECT') ORDER BY l.leaf::oid LIMIT 1;
+	IF part IS NOT NULL THEN
+		RAISE EXCEPTION 'permission denied for partition % of %', part, source
+			USING ERRCODE = 'insufficient_privilege',
+				  DETAIL = 'refresh_rollup and rebase_rollup read the row groups of each partition, which takes SELECT on the partition.',
+				  HINT = 'Grant SELECT on each partition of the source to the role, or create the rollup as the source''s owner. A partition attached later needs the same grant before the next refresh.';
+	END IF;
 	SELECT t.relid INTO view_oid FROM pg_partition_tree(source) t JOIN pg_class c ON c.oid = t.relid
 	 WHERE t.isleaf AND c.relkind = 'f' ORDER BY t.relid LIMIT 1;
 	IF view_oid IS NOT NULL THEN

@@ -507,6 +507,17 @@ def rp(pgc_cluster, server_dir):
         r["relist waited"] = ("waited" if ms >= 900 else f"did not wait ({ms} ms)", "waited")
         r["relist locked"] = (relisted, "m,m_d5,m_d5x")
         _run(dsn, "ALTER TABLE m_d5 DETACH PARTITION m_d5x")
+        # rebase_rollup lists the tree again the same way (review of #2339, B8)
+        th = threading.Thread(target=attach_and_hold)
+        th.start()
+        time.sleep(0.7)
+        t0 = time.monotonic()
+        relisted = _held_by(dsn, "SELECT pgcolumnar.rebase_rollup('m_hourly')")
+        ms = int((time.monotonic() - t0) * 1000)
+        th.join(120)
+        r["rebase relist waited"] = ("waited" if ms >= 900 else f"did not wait ({ms} ms)", "waited")
+        r["rebase relist locked"] = (relisted, "m,m_d5,m_d5x")
+        _run(dsn, "ALTER TABLE m_d5 DETACH PARTITION m_d5x")
 
         # two refreshes over overlapping trees: m_hourly over m, and a second
         # rollup over the sub-tree m_d5; whichever comes second waits
@@ -635,6 +646,20 @@ def rp(pgc_cluster, server_dir):
         lrole("rpl_a", "SELECT pgcolumnar.create_rollup('lp_r', 'public.lp', 'ts', '1 hour',"
                        " '2026-01-01 00:00:00+00', '{}', '{count}', '{*}')")
         r["owner partitioned"] = (lrole("rpl_a", "SELECT pgcolumnar.refresh_rollup('lp_r')"), 60)
+        # a refresh also reads each partition's row groups, which takes SELECT on
+        # the partition itself; a column grant is not enough (review of #2339, B9)
+        for role in ("rpl_c", "rpl_d"):
+            _run(dsn, f"DO $$ BEGIN CREATE ROLE {role}; EXCEPTION WHEN duplicate_object THEN NULL; END $$")
+        _run(dsn, "GRANT USAGE, CREATE ON SCHEMA public TO rpl_c, rpl_d;"
+                  " GRANT USAGE ON SCHEMA pgcolumnar TO rpl_c, rpl_d;")
+        lrole("rpl_a", "GRANT SELECT, UPDATE ON lp TO rpl_c, rpl_d; GRANT SELECT (ts) ON lp_1 TO rpl_d;")
+        mk = ("SELECT pgcolumnar.create_rollup('{0}', 'public.lp', 'ts', '1 hour',"
+              " '2026-01-01 00:00:00+00', '{{}}', '{{count}}', '{{*}}')")
+        r["no leaf select refused"] = (_rolerr(dsn, "rpl_c", mk.format("lc_r")), "42501|hint:yes")
+        lrole("rpl_a", "GRANT SELECT ON lp_1 TO rpl_c;")
+        _rolerr(dsn, "rpl_c", mk.format("lc_r"))
+        r["leaf select refreshes"] = (_rolerr(dsn, "rpl_c", "SELECT pgcolumnar.refresh_rollup('lc_r')"), "ok|60")
+        r["leaf column select refused"] = (_rolerr(dsn, "rpl_d", mk.format("ld_r")), "42501|hint:yes")
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -859,6 +884,16 @@ def test_a_member_attached_while_the_refresh_waits_is_locked_too(rp, expect):
                 "is locked too")
 
 
+def test_rebase_waits_for_an_attach_under_m_d5(rp, expect):
+    expect.text(*rp["rebase relist waited"], "rebase_rollup waits for an ATTACH under m_d5 that took m_d5's lock first")
+
+
+def test_a_member_attached_while_rebase_waits_is_locked_too(rp, expect):
+    expect.text(*rp["rebase relist locked"],
+                "a partitioned partition attached under a parent while rebase_rollup waits for that parent "
+                "is locked too")
+
+
 def test_a_second_rollup_over_the_sub_tree_folds(rp, expect):
     expect.num(*rp["m5 premise"], "premise: a second rollup, over the sub-tree m_d5, folds its leaf's rows")
 
@@ -998,3 +1033,20 @@ def test_the_refused_partitioned_rollup_leaves_nothing(rp, expect):
 
 def test_the_owner_rolls_up_the_partitioned_source(rp, expect):
     expect.num(*rp["owner partitioned"], "and the source's owner creates and refreshes it")
+
+
+def test_a_role_without_select_on_the_partition_is_refused(rp, expect):
+    expect.text(*rp["no leaf select refused"],
+                "a role with SELECT and UPDATE on a partitioned source but no SELECT on its partition is refused "
+                "by create_rollup up front (42501, with a hint)")
+
+
+def test_select_on_the_partition_lets_it_refresh(rp, expect):
+    expect.text(*rp["leaf select refreshes"],
+                "and once granted SELECT on the partition it creates and refreshes the rollup")
+
+
+def test_select_on_the_columns_read_alone_is_refused(rp, expect):
+    expect.text(*rp["leaf column select refused"],
+                "a role granted SELECT only on the partition's column the rollup reads is refused up front too: "
+                "a refresh reads the partition's row groups, which takes SELECT on the table (42501, with a hint)")

@@ -46,7 +46,8 @@ true until the next version shipped.
   the tree, so a partition attached into or detached from a sub-partitioned
   partition waits for them. `rebase_rollup` keeps a retired partition retired,
   so re-attaching it is still refused. `create_rollup` refuses a partitioned
-  source whose partition set the caller cannot lock (`42501`).
+  source whose partition set the caller cannot lock, or a partition the caller
+  may not `SELECT` (`42501`).
 - `import_arrow` reads the large, view and run-end encoded Arrow layouts (#2119):
   `large_string` into `text`, `large_binary` into `bytea`, `large_list<T>` into
   `T[]`, `string_view` into `text`, `binary_view` into `bytea`, and a run-end

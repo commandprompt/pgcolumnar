@@ -888,6 +888,10 @@ Over a partitioned source, the caller must be allowed to lock its partition set,
 as `refresh_rollup` does. That needs `UPDATE`, `DELETE`, `TRUNCATE` or
 `MAINTAIN` on each partitioned table in it, and `MAINTAIN` exists from
 PostgreSQL 17. `SELECT` alone is refused before anything is created (`42501`).
+The caller also needs `SELECT` on each partition, because a refresh reads its
+row groups. `SELECT` on the parent, or on some of a partition's columns, is
+not enough, and is refused the same way. A partition attached later needs the
+same grant before the next refresh.
 See [Keep a rollup up to date](how-to.md#keep-a-rollup-up-to-date).
 
 ### pgcolumnar.refresh_rollup(rollup regclass) returns bigint

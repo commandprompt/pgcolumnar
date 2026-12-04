@@ -11300,6 +11300,7 @@ rollup_partitioned	rollup_partitioned	a DETACH CONCURRENTLY out of a sub-partiti
 rollup_partitioned	rollup_partitioned	a DROP of a tracked partition during a paused refresh waits for it, and neither deadlocks	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	a VACUUM of a leaf during a paused refresh runs at once (no lock_timeout, 55P03)	15;16;17;18;19	2026-12-03	the tree lock without ONLY, so every leaf is locked too
 rollup_partitioned	rollup_partitioned	a heap source is refused up front: 0A000, a hint, and not from the catalog insert	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	a partitioned partition attached under a parent while rebase_rollup waits for that parent is locked too	15;16;17;18;19	2026-12-04	MREB1
 rollup_partitioned	rollup_partitioned	a partitioned partition attached under a parent while the refresh waits for that parent is locked too	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: one locking pass, no relisting;B2: the refresh locks only the root
 rollup_partitioned	rollup_partitioned	a partitioned source with a heap leaf is refused up front: 0A000, a hint, and not from the catalog insert	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	a paused refresh over m and a refresh over its sub-tree m_d5 beside it: the second waits, and neither deadlocks	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: the refresh locks only the root
@@ -11312,7 +11313,9 @@ rollup_partitioned	rollup_partitioned	a refresh folds the rows of a sub-partitio
 rollup_partitioned	rollup_partitioned	a refresh holds every partitioned member of its source until commit, the sub-partitioned one too	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: the refresh locks only the root
 rollup_partitioned	rollup_partitioned	a refresh waits for an ATTACH under m_d5 that took m_d5's lock first	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: the refresh locks only the root
 rollup_partitioned	rollup_partitioned	a refused source leaves no rollup behind: no catalog row, no view, no partials table	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	a role granted SELECT only on the partition's column the rollup reads is refused up front too: a refresh reads the partition's row groups, which takes SELECT on the table (42501, with a hint)	15;16;17;18;19	2026-12-04	MANYCOL;MCOLPRIV;MNOLEAF;MPARENT
 rollup_partitioned	rollup_partitioned	a role that may only SELECT a partitioned source is refused by create_rollup up front (42501, with a hint)	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;point 1: create_rollup tries no lock
+rollup_partitioned	rollup_partitioned	a role with SELECT and UPDATE on a partitioned source but no SELECT on its partition is refused by create_rollup up front (42501, with a hint)	15;16;17;18;19	2026-12-04	MNOLEAF;MPARENT
 rollup_partitioned	rollup_partitioned	a second refresh with nothing new folds nothing	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	a session holding m, then asking for m_d5 while a refresh waits for m, gets it, and neither deadlocks (40P01)	15;16;17;18;19	2026-12-04	the tree locked children before parents (ORDER BY t.level DESC)
 rollup_partitioned	rollup_partitioned	a session holding o, then asking for n_old while create_rollup of a second rollup over o waits for o, gets it, and neither deadlocks (40P01)	15;16;17;18;19	2026-12-04	create_rollup's tree lock ordered by relid alone, its level dropped, in that copy only (#2339 B6);the tree lock in all three copies ordered by relid::text, the member's name, its level dropped (#2339 B7)
@@ -11329,6 +11332,7 @@ rollup_partitioned	rollup_partitioned	an ATTACH to a source with no default part
 rollup_partitioned	rollup_partitioned	and a later append to another partition still folds	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	and after rebase_rollup a refresh folds nothing	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	and no backend was terminated by a signal during the overlapping refreshes	15;16;17;18;19	never	-
+rollup_partitioned	rollup_partitioned	and once granted SELECT on the partition it creates and refreshes the rollup	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	and so does rebase_rollup	15;16;17;18;19	2026-12-03	03b39c9b: the PR head before the review fix;B2: rebase_rollup takes no lock on the tree
 rollup_partitioned	rollup_partitioned	and the 500-partition rollup equals a full recompute	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	and the days still attached equal a recompute	15;16;17;18;19	2026-12-02	-
@@ -11369,6 +11373,7 @@ rollup_partitioned	rollup_partitioned	premise: the session holding o saw rebase_
 rollup_partitioned	rollup_partitioned	premise: the session holding o saw the refresh waiting for o before it asked for n_old	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	premise: tier_partition moves a tracked partition to Parquet	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	re-attaching a partition whose buckets are history is refused, with the rebase hint	15;16;17;18;19	2026-12-02	-
+rollup_partitioned	rollup_partitioned	rebase_rollup waits for an ATTACH under m_d5 that took m_d5's lock first	15;16;17;18;19	never	-
 rollup_partitioned	rollup_partitioned	the first refresh of the 500-partition rollup folds a row from every leaf	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	the first refresh of the partitioned rollup folds every row of every leaf	15;16;17;18;19	2026-12-02	-
 rollup_partitioned	rollup_partitioned	the paused refresh holds the partitioned members of m and no leaf	15;16;17;18;19	2026-12-03	the tree lock without ONLY, so every leaf is locked too
