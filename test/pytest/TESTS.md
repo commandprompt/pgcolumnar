@@ -446,7 +446,10 @@ behaviour, the source of that number is named.
 - [398. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table](#398-test_index_concurrentlypy-create-index-concurrently-and-reindex-concurrently-on-a-columnar-table)
 - [399. test_arrow_import_codec.py: import_arrow reads compressed and dictionary-encoded Arrow files](#399-test_arrow_import_codecpy-import_arrow-reads-compressed-and-dictionary-encoded-arrow-files)
 - [400. test_arrow_import_layouts.py: import_arrow reads the large, view and run-end encoded Arrow layouts](#400-test_arrow_import_layoutspy-import_arrow-reads-the-large-view-and-run-end-encoded-arrow-layouts)
-- [401. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly](#401-test_partitioned_entry_pointspy-entry-points-that-need-a-columnar-table-refuse-a-partitioned-one-clearly)
+- [401. test_arrow_file_format.py: export_arrow writes the Arrow IPC file format](#401-test_arrow_file_formatpy-export_arrow-writes-the-arrow-ipc-file-format)
+- [402. test_arrow_read.py: read_arrow reads an Arrow file in place](#402-test_arrow_readpy-read_arrow-reads-an-arrow-file-in-place)
+- [403. test_arrow_remote.py: import_arrow and read_arrow read from object storage](#403-test_arrow_remotepy-import_arrow-and-read_arrow-read-from-object-storage)
+- [404. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly](#404-test_partitioned_entry_pointspy-entry-points-that-need-a-columnar-table-refuse-a-partitioned-one-clearly)
 
 ## 1. How to read a test in here
 
@@ -2054,6 +2057,19 @@ answered "no" for a suite that plainly calls `pgc_summary`. It is a race, so it
 reproduces on long files and not short ones -- it passed every fixture and failed only
 on the real population, naming two of the longest suites. Selftest 040 carries the same
 story from #473 and #476.
+
+
+### `test_every_suite_that_moves_the_object_store_module_runs_alone`
+
+The runner installs once per major and runs the suites in parallel against that one
+install. A suite that moves `pgcolumnar_objstore.so` aside for its module-absent arm
+takes the module from every suite running at that moment, and the failure lands in
+whichever of them loaded it then. On #2343's CI (`a7c6146f`), `arrow_remote` did that,
+and `arrow_import` and `objstore_sink_write` went red. Membership is derived from each
+suite's text (it names the module file and runs `mv` outside a comment), and checked
+through the runner's own `runs_alone`. A premise requires the detector to find
+`objstore_module` and `objstore_stash_recovery`, so a detector that finds nothing
+cannot pass vacuously.
 
 ## 15. test_harness_deps.py: the harness must self-test without a database
 
@@ -7579,7 +7595,7 @@ The pytest twin of `test/import_export_privilege.sh` (#559, #566), with the para
 
 `parallel_copy` and `parallel_export_parquet` always checked INSERT and SELECT, and nothing asked them. Their loaders and workers skip the executor's permission check, so that check is the only one.
 
-`import_arrow` and `parallel_copy` refuse an object-storage URL with 0A000 (#1886), but only after the INSERT check, so the attacker gets 42501 for an `s3://` URL as for a local path.
+`parallel_copy` refuses an object-storage URL with 0A000 (#1886), and `import_arrow` reads one through the object-store module (#2121), each only after the INSERT check, so the attacker gets 42501 for an `s3://` URL as for a local path.
 
 ### Every test
 
@@ -7587,7 +7603,7 @@ The pytest twin of `test/import_export_privilege.sh` (#559, #566), with the para
 | --- | --- |
 | `test_the_premises_isolate_the_table_acl` | the attacker logs in, holds both server-file roles, schema USAGE and EXECUTE, and nothing on `victim`; `victim` has its rows; the attacker's own source files exist |
 | `test_a_table_the_caller_holds_no_grant_on_is_refused` | the seven deny arms, serial and parallel, in the shell's order; then `victim` keeps exactly its rows and no file of it was written |
-| `test_a_remote_url_is_refused_only_after_the_insert_check` | (#1886) `import_arrow checks INSERT before it refuses a remote URL (#1886)` and `parallel_copy checks INSERT before it refuses a remote URL (#1886)`: the attacker gets "42501 permission denied for table victim" for an `s3://` URL, not 0A000 |
+| `test_a_remote_url_is_refused_only_after_the_insert_check` | (#1886) `import_arrow checks INSERT before it refuses a remote URL (#1886)` and `parallel_copy checks INSERT before it refuses a remote URL (#1886)`: the attacker gets "42501 permission denied for table victim" for an `s3://` URL, not 0A000, and since #2121, when `import_arrow` reads such a URL, nothing is fetched for that caller |
 | `test_the_owner_is_not_refused` | the owner's own exports, storage id and import are not refused |
 | `test_the_owner_runs_the_parallel_twins` | the owner's `parallel_copy` loads its 50 rows, and its `parallel_export_parquet` writes some |
 
@@ -7620,7 +7636,7 @@ The pytest twin of `test/fdw_plan_privilege.sh`. A planner estimate is visible t
 
 ## 108. test_arrow_import.py: import_arrow round trips, reads a foreign file, and refuses what it cannot decode
 
-The pytest twin of `test/arrow_import.sh` (ported for #1341), every check by the shell's name. A 16-column table survives export and import exactly (a set hash on both sides), non-finite dates and NaN numerics arrive as null, and a non-columnar target and a column-count mismatch are refused by SQLSTATE. A pyarrow-written file imports with its values, in the IPC stream format, the IPC file format (also without the optional end-of-stream marker before its footer) and Feather v2 (#1806); lengths larger than the file are refused before they are allocated, and a footer length that is negative or larger than the file is refused, not read as an empty file; nanosecond values are floored to the microsecond and the loss is reported once, counted in VALUES (two columns, so values and rows differ), never refused; a dictionary-encoded file and a compressed body import their values, where both were refused 0A000 until #2117; every Arrow date, time and timestamp carrier and unit decodes to the instant it holds or is refused 22008, a file whose declared type does not match its column is refused 42804, and nested units are honoured. An import maintains plain, unique (23505 on a second import) and partial indexes, and a FIFO is refused rather than hung. An import into a table with a projection keeps the server up and fills the projection, with and without set_options (#2092); before, the projection flush at the end of the statement read a catalog with no registered snapshot and an assert build aborted. An object-storage URL is refused 0A000, naming the function and the URL, after the INSERT check and before the target's kind is checked (#1886), and so are `s3a://` and `s3n://` URLs in any case (#1918). A nested Arrow type whose shape the target cannot hold is refused 42804, naming the column, before any buffer is bounds-checked (#1932): a list of lists, a list of structs, a list of maps, a large list and a plain int64 into `bigint[]`, and a large list into `bigint`. Before, the first four were refused as malformed (XX001) and the large list imported wrong arrays. The controls are a `list<int64>` into `bigint[]` and a map into an array of a composite, which still import, and a `list<int64>` whose last offset runs past its value buffer, which is still XX001. A binary or string column in a layout the decoders do not read is refused 42804, naming the column and the Arrow type (#2097): a large binary into `bytea`, a large string into `text` or inside a list into `text[]`, and a string view and a binary view. Before, a one-row large binary imported as an empty `bytea`, a large string imported wrong strings, and the views were refused as malformed (XX001). The control is a plain binary and a plain string file, which still import with their values. A scalar Arrow column of another type family than its target is refused 42804 by type (#2082): float64 into `bigint`, int64 into `float8`, a decimal into `uuid`, a string into `bigint` and a list of float64 into `bigint[]`, among others. Before, most imported bit patterns and the rest were called malformed (XX001). A large string into `text`, a large binary into `bytea`, a duration into `int`, a Null-type column into `text` and a binary into `numeric(5,2)` are refused 42804 too; before, the first three stored wrong values and the last two were XX001. The controls are an int64 into `timestamp`, a string into `bytea`, a binary into `text` and a duration into `bigint`, which still import; the duration control compares both rows. The refusal of a binary for `numeric(5,2)` names the type with its typmod, `numeric(5,2)`, by message. A table-driven check then pins every row of the tag table: 19 Arrow files, one per type (with a month_day_nano interval, which has no kept target), each imported into 19 target types (with `varchar`, `json` and `jsonb`), where the documented pairings must import and every other pair must be refused 42804. Four single checks name the rows a one-line change could break unseen: a decimal128(10,0) and a 16-byte fixed-size binary are refused for `bigint`, and an int16 still imports into `smallint` and an int64 into `timestamptz`, each by value. A struct field is refused by its own type too: a struct field of float64, and one of decimal128(10,0), are refused 42804 for a composite whose field is `bigint`. The eighteen pyarrow tests decline by name without pyarrow, and fail where `PGC_REQUIRE` names it.
+The pytest twin of `test/arrow_import.sh` (ported for #1341), every check by the shell's name. A 16-column table survives export and import exactly (a set hash on both sides), non-finite dates and NaN numerics arrive as null, and a non-columnar target and a column-count mismatch are refused by SQLSTATE. A pyarrow-written file imports with its values, in the IPC stream format, the IPC file format (also without the optional end-of-stream marker before its footer) and Feather v2 (#1806); lengths larger than the file are refused before they are allocated, and a footer length that is negative or larger than the file is refused, not read as an empty file; nanosecond values are floored to the microsecond and the loss is reported once, counted in VALUES (two columns, so values and rows differ), never refused; a dictionary-encoded file and a compressed body import their values, where both were refused 0A000 until #2117; every Arrow date, time and timestamp carrier and unit decodes to the instant it holds or is refused 22008, a file whose declared type does not match its column is refused 42804, and nested units are honoured. An import maintains plain, unique (23505 on a second import) and partial indexes, and a FIFO is refused rather than hung. An import into a table with a projection keeps the server up and fills the projection, with and without set_options (#2092); before, the projection flush at the end of the statement read a catalog with no registered snapshot and an assert build aborted. An object-storage URL, refused 0A000 by #1886 and #1918, now reaches the object-store module after the INSERT check and the target's kind check, and the module's own refusal, on a cluster with no AWS_* in its environment, is the evidence (#2121); `s3a://` and `s3n://` URLs in any case are read as `s3://`. The successful remote reads are in `test_arrow_remote.py`. A nested Arrow type whose shape the target cannot hold is refused 42804, naming the column, before any buffer is bounds-checked (#1932): a list of lists, a list of structs, a list of maps, a large list and a plain int64 into `bigint[]`, and a large list into `bigint`. Before, the first four were refused as malformed (XX001) and the large list imported wrong arrays. The controls are a `list<int64>` into `bigint[]` and a map into an array of a composite, which still import, and a `list<int64>` whose last offset runs past its value buffer, which is still XX001. A binary or string column in a layout the decoders do not read is refused 42804, naming the column and the Arrow type (#2097): a large binary into `bytea`, a large string into `text` or inside a list into `text[]`, and a string view and a binary view. Before, a one-row large binary imported as an empty `bytea`, a large string imported wrong strings, and the views were refused as malformed (XX001). The control is a plain binary and a plain string file, which still import with their values. A scalar Arrow column of another type family than its target is refused 42804 by type (#2082): float64 into `bigint`, int64 into `float8`, a decimal into `uuid`, a string into `bigint` and a list of float64 into `bigint[]`, among others. Before, most imported bit patterns and the rest were called malformed (XX001). A large string into `text`, a large binary into `bytea`, a duration into `int`, a Null-type column into `text` and a binary into `numeric(5,2)` are refused 42804 too; before, the first three stored wrong values and the last two were XX001. The controls are an int64 into `timestamp`, a string into `bytea`, a binary into `text` and a duration into `bigint`, which still import; the duration control compares both rows. The refusal of a binary for `numeric(5,2)` names the type with its typmod, `numeric(5,2)`, by message. A table-driven check then pins every row of the tag table: 19 Arrow files, one per type (with a month_day_nano interval, which has no kept target), each imported into 19 target types (with `varchar`, `json` and `jsonb`), where the documented pairings must import and every other pair must be refused 42804. Four single checks name the rows a one-line change could break unseen: a decimal128(10,0) and a 16-byte fixed-size binary are refused for `bigint`, and an int16 still imports into `smallint` and an int64 into `timestamptz`, each by value. A struct field is refused by its own type too: a struct field of float64, and one of decimal128(10,0), are refused 42804 for a composite whose field is `bigint`. The eighteen pyarrow tests decline by name without pyarrow, and fail where `PGC_REQUIRE` names it.
 
 ### Every test
 
@@ -7634,9 +7650,13 @@ The pytest twin of `test/arrow_import.sh` (ported for #1341), every check by the
 | `test_the_refusals_and_every_temporal_carrier` | every carrier and unit, the 22008 guards, the 42804 type matches with their controls, the Decimal bit width (#2081), an empty target after a refusal, and nested units |
 | `test_an_import_maintains_the_tables_indexes` | the plan really uses the index, index and sequential scans agree, the unique violation and its row count, and the partial index |
 | `test_a_fifo_is_refused_not_a_hang` | XX001 within the wall clock, and the backend still up |
-| `test_a_remote_url_is_refused_up_front` | (#1886) `import_arrow refuses an s3:// URL with 0A000, naming itself and the URL (#1886)`, the same for `http://`, then `https://`, `gs://`, `az://` and `S3://` in one check, each by SQLSTATE, message and hint; a heap target gets the refusal too, because it comes before the target's kind is checked; and the control: a local path that holds `s3://` past its start still imports its 300 rows |
-| `test_s3a_and_s3n_urls_are_refused_too` | (#1918) `import_arrow refuses s3a:// and s3n:// URLs with 0A000, naming itself and the URL (#1918)`, both in one check, each by SQLSTATE, message and hint |
-| `test_s3a_and_s3n_are_refused_in_any_case` | (#1918) `import_arrow refuses S3A:// and S3n:// URLs too: the scheme match ignores case (#1918)` |
+| `test_an_s3_url_goes_to_the_object_store_module` | (#2121) `import_arrow takes an s3:// URL to the object-store module, which asks for AWS_ENDPOINT_URL (#2121)`: the cluster has no AWS_* in its environment, so the module's 28000 naming the variable is the evidence the URL reached it; it was 0A000 "import_arrow does not read" (#1886) |
+| `test_an_http_url_meets_the_allow_list` | (#2121) `import_arrow takes an http:// URL to the object-store module, whose allow-list refuses the endpoint (#2121)`: 42501 naming `127.0.0.1:9` under the default, empty allow-list |
+| `test_other_schemes_go_to_the_module` | (#2121) `https://` meets the allow-list, `gs://` asks for AWS_ACCESS_KEY_ID, `az://` is 0A000 "is not supported" and `S3://` asks for AWS_ENDPOINT_URL, in one check by SQLSTATE and message |
+| `test_a_heap_target_is_refused_before_a_remote_read` | (#2121) a heap target gets 42809 for an `s3://` URL: the target's kind is checked before anything is fetched (it was 0A000 before #2121, which refused the URL first) |
+| `test_a_local_path_holding_s3_is_still_read` | (#1886) the control: a local path that holds `s3://` past its start is still read, all 300 rows |
+| `test_s3a_and_s3n_urls_are_read_as_s3` | (#2121) `import_arrow reads s3a:// and s3n:// URLs as s3:// (#2121)`: the module's 28000 names the rewritten `s3://` URL for both; they were 0A000 (#1918) |
+| `test_s3a_and_s3n_are_read_as_s3_in_any_case` | (#2121) `import_arrow reads S3A:// and S3n:// URLs as s3:// too: the scheme match ignores case (#2121)` |
 | `test_a_local_path_holding_s3a_is_still_read` | (#1918) the control: a local path that holds `s3a://` past its start is still read, all 300 rows |
 | `test_a_list_of_lists_is_refused_by_type_naming_the_column` | (#1932) `import_arrow refuses a list of lists for a bigint[] column with 42804, naming the column (#1932)`, by SQLSTATE, message (the column and its depth, worded as import_parquet's) and an empty table |
 | `test_a_list_of_structs_or_of_maps_is_refused_by_type` | (#1932) `import_arrow refuses a list of structs and a list of maps for a bigint[] column with 42804 (#1932)`, both in one check |
@@ -9826,7 +9846,7 @@ A failed step stops the fixture, as `set -e` stops the shell, and every reading 
 
 ## 213. test_server_file_privilege.py: every server-file function is gated like COPY
 
-The pytest twin of `test/server_file_privilege.sh` (ported for #1341), every check by the shell's name. Each of 25 entry points is called as a role with neither server-file role, which must be refused by the gate its direction needs, and as a role with both, which must get past it. Then every function in the install script that takes a path or filename must be one of them. On a private database.
+The pytest twin of `test/server_file_privilege.sh` (ported for #1341), every check by the shell's name. Each of 26 entry points is called as a role with neither server-file role, which must be refused by the gate its direction needs, and as a role with both, which must get past it. Then every function in the install script that takes a path or filename must be one of them. On a private database.
 
 ### Every test
 
@@ -9834,9 +9854,9 @@ A call reads `refused` when the reply names the gate role, `passed` when it does
 
 | test | what it holds |
 | --- | --- |
-| `test_the_role_with_nothing_is_refused_by_the_gate` | one test per row of `REFUSED` (25 rows, four of them the text[] namespace forms and the level listing of #1865), each by the shell's name |
-| `test_the_privileged_role_gets_past_the_gate` | one test per row of `PASSED` (25 rows, four of them the text[] namespace forms and the level listing of #1865), each by the shell's name |
-| `test_a_file_function_is_covered_by_the_boundary_test` | one test per row of `COVERED` (15 rows), each by the shell's name |
+| `test_the_role_with_nothing_is_refused_by_the_gate` | one test per row of `REFUSED` (26 rows, `read_arrow`'s added by #2121, four of them the text[] namespace forms and the level listing of #1865), each by the shell's name |
+| `test_the_privileged_role_gets_past_the_gate` | one test per row of `PASSED` (26 rows, `read_arrow`'s added by #2121, four of them the text[] namespace forms and the level listing of #1865), each by the shell's name |
+| `test_a_file_function_is_covered_by_the_boundary_test` | one test per row of `COVERED` (16 rows, `read_arrow` added by #2121), each by the shell's name |
 | `test_the_install_script_defines_no_unnamed_file_function` | the install script defines no file function this suite does not name |
 | `test_the_coverage_check_found_the_file_functions` | coverage check found the file functions (not an empty scan) |
 | `test_path_glob_matches_needs_no_server_file_role` | path_glob_matches reads no file, so a role with no server-file role may call it (#1957) |
@@ -17483,7 +17503,7 @@ After the #2340 review, a claimed length is also compared with what its field ca
 
 | test | what it holds |
 | --- | --- |
-| `test_generator_wrote_every_file` | premise: `test/arrow_codec_fixtures.py` wrote all 46 files |
+| `test_generator_wrote_every_file` | premise: `test/arrow_codec_fixtures.py` wrote all 48 files |
 | `test_premise_lz4` | premise: the LZ4 stream and IPC file are LZ4_FRAME-compressed, no buffer stored raw |
 | `test_premise_zstd` | premise: the same for ZSTD |
 | `test_premise_mixed` | premise: each mixed body stores 12 buffers behind a length of -1 and 12 compressed |
@@ -17562,7 +17582,119 @@ After #2340's field bound was merged in (#2342 review), a compressed body broke 
 | `test_over_claim_large`, `test_over_claim_view`, `test_over_claim_large_list`, `test_over_claim_ree` | a 4-row batch whose large string data, string view variadic buffer, large list elements or run-end values buffer claims 2^28 bytes under ZSTD and 2^20 under LZ4_FRAME is refused with XX001 naming the buffer, no row |
 | `test_no_malformed_layout_file_crashed_the_server` | every malformed file again, each on a fresh connection: no "terminated by signal" in the server log over them, and the server answers |
 
-## 401. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly
+## 401. test_arrow_file_format.py: export_arrow writes the Arrow IPC file format
+
+The twin of `test/arrow_file_format.sh`, with the same 20 check names, one test per check (#2121). `export_arrow` wrote the IPC stream format only, which `pyarrow.ipc.open_file` and Feather readers refuse. Its third argument, `format text DEFAULT 'stream'`, now takes `'file'`: `ARROW1` and its padding, the same stream with its end-of-stream marker, a footer with the schema and one Block per record batch, the footer's length and `ARROW1`. A module fixture on a private database exports a 16-column table of every exported type, 40001 rows with a NULL row, in both formats, and a table of `json`, `jsonb`, `varchar` and `text[]`. The oracle is the stream export, read by pyarrow: the file export must read back through `open_file` and `feather.read_table` with the stream's md5. The test also parses the footer itself, and walks the messages between header and footer, to check every Block's offset, metadata length and body length against the message it points at. Every test declines by the shell's skip name without pyarrow.
+
+Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in both: on 1833e47e (#2340's head), where `export_arrow` takes two arguments, the 17 checks other than the two premises and the crash control are red. Mutants on PG 18, each red in both harnesses with the same names: a footer Block's offset 8 bytes late (6 checks, among them the Block match and pyarrow's open_file), the footer's schema left out (7, among them the V5/schema check and the empty table), the footer length one too long (9, among them the inner-stream byte check), and the format argument ignored, so 'file' writes the stream (10, the magic check first). Each footer mutant also reddens `test_arrow_remote.py`'s s3 export check.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_the_type_table` | premise: the type table holds 40001 rows in 16 columns |
+| `test_file_export_returns_its_rows` | `export_arrow(..., 'file')` returns 40001 |
+| `test_premise_the_stream_reference` | premise: pyarrow reads the two-argument (stream) export, 40001 rows |
+| `test_magic` | the file starts with `ARROW1\0\0` and ends with `ARROW1` |
+| `test_open_file` | `pyarrow.ipc.open_file` reads the file with the stream's md5, every type |
+| `test_feather` | `pyarrow.feather.read_table` reads it with the stream's md5 |
+| `test_more_types` | `json`, `jsonb`, `varchar` and `text[]` read back through `open_file` with the stream's md5 |
+| `test_schema` | the schema `open_file` reads from the footer equals the stream's |
+| `test_block_count` | 3 Blocks for 40001 rows, as many as the messages walked and as pyarrow counts |
+| `test_blocks_match_messages` | each Block's offset, metadata length and body length match its RecordBatch message |
+| `test_footer_version_schema_dicts` | the footer is MetadataVersion V5, with a schema and an empty dictionaries vector |
+| `test_inner_stream` | the bytes between the header and the footer are the stream export, byte for byte, ending in the end-of-stream marker |
+| `test_empty_table` | an empty table's file has its schema and no Block, and pyarrow reads 0 rows |
+| `test_two_argument_call` | the two-argument call and `'stream'` write the same bytes, a stream with no `ARROW1` |
+| `test_format_case` | `'FILE'` writes the file format |
+| `test_import_round_trip` | `import_arrow` reads the file export back to the same row set |
+| `test_bad_format` | `'csv'` is refused 22023 and writes no file |
+| `test_null_format` | a NULL format is refused 22004 |
+| `test_signature` | `export_arrow(rel regclass, path text, format text DEFAULT 'stream')` in the catalog |
+| `test_file_format_no_crash` | no "terminated by signal" in the server log over the suite, and the server answers |
+
+## 402. test_arrow_read.py: read_arrow reads an Arrow file in place
+
+The twin of `test/arrow_read.sh`, with the same 33 check names, one test per check (#2121). `read_arrow(path text)` returns `setof record` through a column definition list that binds to the file's fields by position, with exactly as many columns, under `read_parquet`'s `pg_read_server_files` gate. A module fixture on a private database exports an 8-column source table (int, text, int[], a composite, timestamptz, numeric, bytea, float8; 5000 rows and a NULL row) as a stream and as a file, runs the fixture generator `test/arrow_codec_fixtures.py` for the compressed and dictionary files, and creates a role with and one without `pg_read_server_files`. A table export's oracle is the source table's row set; a pyarrow-written file's oracle is pyarrow's own reading of it, rendered and hashed in this file. Every test declines by the shell's skip name without pyarrow.
+
+Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in both: on 1833e47e (#2340's head), which has no `read_arrow`, the 23 checks other than the four premises and the crash control are red. The mutant that lets a column definition list shorter than the file through (the count check made one-sided) reddens the fewer-columns check in both harnesses on PG 18. #2340's field bound through the IPC file format: on #2343's source before the merge of #2340 (3aff700e's src/columnar_arrow.c), the four over-claim arms are red in both harnesses on PG 18 with assertions, each read or import loading the 4 rows.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_generator` | premise: the generator wrote all 48 files |
+| `test_premise_stream_export` | premise: the stream export holds 5001 rows |
+| `test_stream_export`, `test_file_export` | `read_arrow` returns the source's row set from the stream and from the file export |
+| `test_nulls` | the NULL row reads back NULL in every column |
+| `test_nested` | an `int[]` with a NULL element and a composite read back |
+| `test_read_lz4_file`, `test_read_zstd_stream`, `test_read_feather_default` | pyarrow's LZ4_FRAME file, ZSTD stream and default Feather v2 output, each with pyarrow's md5 |
+| `test_read_dict_file`, `test_read_delta_stream`, `test_read_dict_nested` | dictionary-encoded columns from a file, a delta and a replacement dictionary in a stream, and lists of dictionary-encoded strings, each with pyarrow's md5 |
+| `test_by_position` | columns named unlike the file's fields read by position |
+| `test_type_mismatch` | a list whose types do not match the file's by position: 42804 naming the field |
+| `test_fewer_columns`, `test_more_columns` | a list with one column fewer, or one more, than the file: 42804 |
+| `test_no_column_list` | no column definition list: 42601 |
+| `test_unsupported_type` | a declared type `import_arrow` has no mapping for: 0A000 |
+| `test_privilege_refused` | a role without `pg_read_server_files` is refused as `read_parquet` refuses it |
+| `test_premise_read_parquet_gate` | premise: `read_parquet` refuses that role by the gate |
+| `test_privilege_member` | a member of `pg_read_server_files` reads the file |
+| `test_join` | `read_arrow`'s rows join a columnar table |
+| `test_large_file` | 300000 rows in 19 record batches read under `work_mem = 64kB` |
+| `test_premise_large_batches` | premise: the large export holds 19 record batches |
+| `test_missing_file` | a missing file: 58P01 |
+| `test_malformed` | a malformed file: XX001 |
+| `test_over_file_premise` | premise: `over_file_zstd` and `over_file_lz4` are IPC files, ZSTD and LZ4_FRAME, whose footers `pyarrow.ipc.open_file` reads |
+| `test_read_over_file[zstd]`, `test_read_over_file[lz4]` | `read_arrow` of an IPC file whose 4-row int64 column's data buffer claims 2^28 bytes (ZSTD) or 2^20 (LZ4_FRAME): XX001 "compressed buffer 3 claims ... more than its field can use" (#2340) |
+| `test_import_over_file[zstd]`, `test_import_over_file[lz4]` | `import_arrow` of the same files: the same XX001, and no row loaded (#2340) |
+| `test_descriptor` | `read_arrow(path text)` is STRICT and returns `setof record` |
+| `test_read_no_crash` | no "terminated by signal" in the server log over the suite, and the server answers |
+
+## 403. test_arrow_remote.py: import_arrow and read_arrow read from object storage
+
+The twin of `test/arrow_remote.sh`, with the same 29 check names, one test per check (#2121), and 12 opt-in real-S3 arms by the shell's names that run when `PGC_S3_INTEGRATION_ENDPOINT` names a real S3 implementation, as `test_objstore_listing.py`'s do, and decline otherwise. `import_arrow` refused every URL with 0A000 (#1886, #1918); it and `read_arrow` now read `s3://`, `gs://` and `http(s)://` URLs, and `s3a://` and `s3n://` as `s3://`, through the object-store module with the Parquet readers' endpoint, credential and allow-list rules. An object is fetched whole, with one HEAD and one GET, and one larger than 1 GB is refused 54000 before the GET. A private cluster, because the postmaster is restarted with AWS_* in its environment, and the store is `test/objstore_http_server.py` in SigV4 mode, whose `/hugelen/` path answers HEAD with 2^30 bytes. The module-absent test moves `pgcolumnar_objstore.so` aside for two reads and puts it back, recovering a stash an interrupted run left. Every test declines by the shell's skip name without pyarrow.
+
+Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in both: on 1833e47e (#2340's head), where `import_arrow` refuses every URL with 0A000 and `read_arrow` does not exist, the 18 checks other than the five premises and the crash control are red. Mutants on PG 18, each red in both harnesses with the same names: a zeroed object-store config in place of PgColumnarObjStoreConfigFor (13 checks: every read, the 404, the 403, the allow-list and the size bound), the allow-list check removed from the module's connect (the allow-list check, and two of `test_arrow_import.py`'s), the 1 GB bound dropped (the size-bound check), and s3a:// and s3n:// not rewritten on the read side (the s3a and S3N checks, and two of `test_arrow_import.py`'s). #2340's field bound on the remote path: on #2343's source before the merge of #2340 (3aff700e's src/columnar_arrow.c), the four over-claim arms are red in both harnesses on PG 18 with assertions; the 8-column ZSTD over-claim imports its 4 rows and raises the backend's peak memory by about 4 GB, and the unread 2^28-byte buffer by about 260 MB.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_over_bucket` | premise: `over_wide`, `over_lz4_wide`, `over_file_lz4` and `extra_buffer` are in a bucket of their own |
+| `test_premise_bucket`, `test_premise_export`, `test_premise_server` | premises: the pyarrow-written files and the 3001-row table export are in the bucket, and the fixture server is up |
+| `test_no_env_import`, `test_no_env_read` | before the restart, with no AWS_* in the postmaster's environment: 28000 naming AWS_ENDPOINT_URL, for each function |
+| `test_import_s3` | `import_arrow` reads an `s3://` stream into the table with the exported row set |
+| `test_one_head_one_get` | that read is one HEAD and one GET of bytes `0-(size-1)` |
+| `test_import_lz4` | pyarrow's LZ4_FRAME IPC file from `s3://`, with pyarrow's md5 |
+| `test_read_s3`, `test_read_dict` | `read_arrow` reads the `s3://` stream with the exported row set, and a dictionary-encoded stream with pyarrow's md5 |
+| `test_s3a`, `test_s3n`, `test_gs` | `s3a://` and `S3N://` read as `s3://`, and `gs://` through the configured endpoint |
+| `test_export_file_to_s3`, `test_read_back_export` | `export_arrow(..., 'file')` to `s3://` writes the local file export's bytes, and `read_arrow` reads it back |
+| `test_missing_object` | a missing object: 58P01 naming the HTTP 404, and no row imported |
+| `test_403` | a signed request the store refuses: 28000 naming the HTTP 403 |
+| `test_allow_list` | an endpoint off `objstore_allowed_endpoints`: 42501, for each function |
+| `test_size_bound` | a 2^30-byte object: 54000 naming the size, after one HEAD and no GET |
+| `test_az` | `az://`: 0A000 "is not supported" |
+| `test_premise_module_moved` | premise: the module was absent for those reads and is back |
+| `test_module_absent` | without the module, both functions refuse a URL with `read_parquet`'s 0A000 message |
+| `test_premise_read_parquet_absent` | premise: `read_parquet` names the missing module |
+| `test_over_zstd_s3` | `import_arrow` from `s3://` of the 8-column ZSTD stream whose 16 buffers each claim 2^28 bytes: XX001 at buffer 0, no row, and the backend's peak memory (VmHWM) rising by less than 64 MB (#2340) |
+| `test_over_lz4_s3` | its LZ4_FRAME twin at 2^20: XX001 at buffer 0, no row (#2340) |
+| `test_over_file_s3` | `read_arrow` from `s3://` of the LZ4_FRAME IPC file whose 4-row int64 column claims 2^20 bytes: XX001 at buffer 3 (#2340) |
+| `test_over_extra_s3` | `import_arrow` from `s3://` of a batch carrying a 2^28-byte buffer no field reads: its 4 rows, the peak rising by less than 64 MB (#2340) |
+| `test_remote_no_crash` | no "terminated by signal" in the server log over the suite, and the server answers |
+| `test_integration_the_fixtures_upload_to_a_real_s3_implementation` | opt-in: integration: the fixtures upload to the real S3 implementation (curl's own SigV4, a per-run prefix) |
+| `test_integration_the_arrow_cluster_restarts_with_the_real_s3_credentials` | opt-in: integration: the cluster restarts with the real S3 credentials |
+| `test_integration_import_arrow_reads_a_stream_from_a_real_s3_implementation` | opt-in: integration: `import_arrow` reads the `s3://` stream from the real store with the exported row set |
+| `test_integration_import_arrow_reads_the_lz4_file_from_a_real_s3_implementation` | opt-in: integration: pyarrow's LZ4_FRAME IPC file from the real store, with pyarrow's md5 |
+| `test_integration_export_arrow_to_a_real_s3_implementation_is_the_local_export` | opt-in: integration: `export_arrow(..., 'file')` to the real store, fetched back by curl, is the local file export byte for byte |
+| `test_integration_the_over_claim_files_upload` | opt-in: integration: the over-claim files upload to the real S3 implementation |
+| `test_integration_import_arrow_refuses_the_zstd_over_claim` | opt-in: integration: the 8-column ZSTD over-claim from the real store: XX001 at buffer 0, no row, the peak rising by less than 64 MB |
+| `test_integration_read_arrow_refuses_the_lz4_file_over_claim` | opt-in: integration: the LZ4_FRAME IPC file over-claim from the real store: XX001 at buffer 3 |
+| `test_integration_import_arrow_skips_the_unread_buffer` | opt-in: integration: the unread 2^28-byte buffer from the real store: 4 rows, the peak rising by less than 64 MB |
+| `test_integration_a_missing_object_on_a_real_s3_implementation_is_a_404` | opt-in: integration: a missing object on the real store is 58P01 naming the HTTP 404, and no row is imported |
+| `test_integration_the_arrow_cluster_restarts_with_the_virtual_host_endpoint` | opt-in: integration: the cluster restarts with `PGC_S3_INTEGRATION_VHOST_ENDPOINT` |
+| `test_integration_read_arrow_virtual_host_equals_path_style` | opt-in: integration: `read_arrow` gives the same count and sum under `objstore_s3_addressing` virtual and path |
+
+## 404. test_partitioned_entry_points.py: entry points that need a columnar table refuse a partitioned one clearly
 
 The twin of `test/partitioned_entry_points.sh`, with the same 84 check names (#2337, #2348). A partitioned table has no storage of its own. `pgcolumnar.stats`, `sort_status`, `maintenance_due` and `analyze` failed with 42809 from inside a PL/pgSQL body, with no hint. `pgcolumnar.expire` failed with 55000 "has no declared retention", with a hint to declare one that `set_options` refuses. Each now refuses with 42809, says the relation is a partitioned table, and hints to call it on each partition, naming `pg_partition_tree` over the schema-qualified table and no function. The privilege checks still run first. A partitioned index and a view, which have no storage either but are not partitioned tables, keep the old 42809 "is not a columnar table" with no partition hint. Every partition `expire` is refused over holds rows past its own retention, so a refusal that came after the work would drop them. `analyze` needs PostgreSQL 18, so its two checks run from 18. The checks on a parent `USING pgcolumnar`, with and without a retention default, run from 17.
 

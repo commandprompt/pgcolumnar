@@ -3,9 +3,12 @@
  * pgcolumnar_arrow.c
  *		Arrow IPC stream export for pgColumnar (gap 27, piece 1).
  *
- *		pgcolumnar.export_arrow(rel regclass, path text) writes a columnar table
- *		to an Apache Arrow IPC *stream* file: a Schema message, one RecordBatch
- *		message per ARROW_BATCH_ROWS rows, and an end-of-stream marker. The
+ *		pgcolumnar.export_arrow(rel regclass, path text, format text) writes a
+ *		columnar table to an Apache Arrow IPC *stream* file: a Schema message, one
+ *		RecordBatch message per ARROW_BATCH_ROWS rows, and an end-of-stream
+ *		marker. With format 'file' it writes the IPC *file* format (Feather v2)
+ *		instead: the same stream between a leading "ARROW1" and a footer that
+ *		indexes its record batches (#2121). The
  *		writer is self-contained -- it hand-builds the FlatBuffers metadata and
  *		the record-batch body buffers, so there is no libarrow/libparquet build
  *		or run-time dependency. Rows are read in physical order via the scalar
@@ -64,10 +67,12 @@
 #include "utils/array.h"
 #include "utils/timestamp.h"
 #include "utils/typcache.h"
+#include "utils/tuplestore.h"
 #include "utils/uuid.h"
 
 PG_FUNCTION_INFO_V1(pgcolumnar_export_arrow);
 PG_FUNCTION_INFO_V1(pgcolumnar_import_arrow);
+PG_FUNCTION_INFO_V1(pgcolumnar_read_arrow);
 
 /* one RecordBatch per this many rows */
 #define ARROW_BATCH_ROWS 16384
@@ -769,6 +774,65 @@ arrowcol_append(ArrowCol *c, Datum d, bool isnull)
 	}
 }
 
+/*
+ * Where the export writes, and what the IPC file format's footer needs (#2121):
+ * the byte offset of each RecordBatch message, its metadata length (prefix and
+ * padding included) and its body length. The block index lives in `cxt`, which
+ * outlives the per-batch context the messages are built in.
+ */
+typedef struct ArrowOut
+{
+	PqSink	   *snk;
+	int64		pos;			/* bytes written so far */
+	bool		file;			/* the IPC file format: index the batches */
+	int			nblocks;
+	int			maxblocks;
+	int64	   *blkOff;
+	int32	   *blkMeta;
+	int64	   *blkBody;
+	MemoryContext cxt;
+}			ArrowOut;
+
+/* the magic that opens and closes an Arrow IPC file (not a stream) */
+#define ARROW_FILE_MAGIC "ARROW1"
+
+static void
+arrow_out_write(ArrowOut *out, const void *buf, size_t n)
+{
+	PgColumnarSinkWrite(out->snk, buf, n);
+	out->pos += (int64) n;
+}
+
+/* record one RecordBatch message for the footer, when writing the file format */
+static void
+arrow_out_block(ArrowOut *out, int64 off, int32 metaLen, int64 bodyLen)
+{
+	if (!out->file)
+		return;
+	if (out->nblocks == out->maxblocks)
+	{
+		int			newmax = Max(16, out->maxblocks * 2);
+
+		if (out->blkOff == NULL)
+		{
+			out->blkOff = MemoryContextAlloc(out->cxt, sizeof(int64) * newmax);
+			out->blkMeta = MemoryContextAlloc(out->cxt, sizeof(int32) * newmax);
+			out->blkBody = MemoryContextAlloc(out->cxt, sizeof(int64) * newmax);
+		}
+		else
+		{
+			out->blkOff = repalloc(out->blkOff, sizeof(int64) * newmax);
+			out->blkMeta = repalloc(out->blkMeta, sizeof(int32) * newmax);
+			out->blkBody = repalloc(out->blkBody, sizeof(int64) * newmax);
+		}
+		out->maxblocks = newmax;
+	}
+	out->blkOff[out->nblocks] = off;
+	out->blkMeta[out->nblocks] = metaLen;
+	out->blkBody[out->nblocks] = bodyLen;
+	out->nblocks++;
+}
+
 /* append `body` with one buffer of `bytes`/`len`, 8-padded; record Buffer meta */
 static void
 body_add_buffer(StringInfo body, int64 *offsets, int64 *lengths, int *nbuf,
@@ -923,7 +987,7 @@ arrow_build_field(FBB *b, ArrowCol *c)
 
 /* build one RecordBatch (metadata + body) and write it */
 static void
-write_record_batch(PqSink *snk, ArrowCol *cols, int ncols, int64 nrows)
+write_record_batch(ArrowOut *out, ArrowCol *cols, int ncols, int64 nrows)
 {
 	StringInfoData body;
 	FBB			b;
@@ -1007,14 +1071,18 @@ write_record_batch(PqSink *snk, ArrowCol *cols, int ncols, int64 nrows)
 	{
 		uint32		metaLenField = metaLen + metaPad;
 		static const char zeros[8] = {0};
+		int64		start = out->pos;
 
-		PgColumnarSinkWrite(snk, &cont, 4);
-		PgColumnarSinkWrite(snk, &metaLenField, 4);
-		PgColumnarSinkWrite(snk, b.buf + b.cap - b.tail, metaLen);
+		arrow_out_write(out, &cont, 4);
+		arrow_out_write(out, &metaLenField, 4);
+		arrow_out_write(out, b.buf + b.cap - b.tail, metaLen);
 		if (metaPad)
-			PgColumnarSinkWrite(snk, zeros, metaPad);
+			arrow_out_write(out, zeros, metaPad);
 		if (body.len > 0)
-			PgColumnarSinkWrite(snk, body.data, body.len);
+			arrow_out_write(out, body.data, body.len);
+
+		/* the footer's Block counts the 8-byte prefix as metadata (#2121) */
+		arrow_out_block(out, start, (int32) (8 + metaLenField), (int64) body.len);
 	}
 
 	pfree(b.buf);
@@ -1146,13 +1214,13 @@ arrowcol_value_bytes(ArrowCol *c, Datum d, bool isnull)
 
 /* write the buffered rows as one RecordBatch, then reset the columns */
 static void
-arrow_flush_batch(PqSink *snk, ArrowCol *cols, int ncols, int64 nrows,
+arrow_flush_batch(ArrowOut *out, ArrowCol *cols, int ncols, int64 nrows,
 				  MemoryContext batchCtx)
 {
 	MemoryContext oldCtx = MemoryContextSwitchTo(batchCtx);
 	int			i;
 
-	write_record_batch(snk, cols, ncols, nrows);
+	write_record_batch(out, cols, ncols, nrows);
 	MemoryContextSwitchTo(oldCtx);
 	MemoryContextReset(batchCtx);
 	for (i = 0; i < ncols; i++)
@@ -1160,10 +1228,90 @@ arrow_flush_batch(PqSink *snk, ArrowCol *cols, int ncols, int64 nrows,
 }
 
 /*
+ * arrow_build_schema
+ *		Build the Schema table for `cols` into `b` and return its offset. The
+ *		Schema message and the IPC file footer each carry one (#2121).
+ */
+static uint32
+arrow_build_schema(FBB *b, ArrowCol *cols, int ncols)
+{
+	uint32	   *fieldOff = palloc(sizeof(uint32) * Max(ncols, 1));
+	uint32		vec;
+	int			i;
+
+	for (i = 0; i < ncols; i++)
+		fieldOff[i] = arrow_build_field(b, &cols[i]);
+	pgc_fb_start_vector(b, 4, ncols, 4);
+	for (i = ncols - 1; i >= 0; i--)
+		pgc_fb_push_uoffset(b, fieldOff[i]);
+	vec = pgc_fb_end_vector(b, ncols);
+	pfree(fieldOff);
+
+	pgc_fb_start(b, 4);
+	/* endianness Little=0 is the default, so omit slot 0 */
+	pgc_fb_add_offset(b, 1, vec);	/* fields */
+	return pgc_fb_end(b);
+}
+
+/*
+ * arrow_write_footer
+ *		End an IPC file (#2121): the Footer flatbuffer, its int32 length, and
+ *		"ARROW1". The Footer (File.fbs) holds the schema again and one Block per
+ *		RecordBatch message, {offset, metaDataLength, bodyLength}, so a reader
+ *		can find any batch without reading the stream from its start. This
+ *		writer emits no dictionaries, so that vector is empty.
+ */
+static void
+arrow_write_footer(ArrowOut *out, ArrowCol *cols, int ncols)
+{
+	FBB			b;
+	uint32		schemaOff,
+				dictVec,
+				batchVec,
+				footerOff;
+	int32		footerLen;
+	int			i;
+
+	pgc_fb_init(&b);
+	schemaOff = arrow_build_schema(&b, cols, ncols);
+
+	/* Block is a 24-byte struct: offset i64, metaDataLength i32, 4 pad, bodyLength i64 */
+	pgc_fb_start_vector(&b, 24, 0, 8);
+	dictVec = pgc_fb_end_vector(&b, 0);
+
+	pgc_fb_start_vector(&b, 24, out->nblocks, 8);
+	for (i = out->nblocks - 1; i >= 0; i--)
+	{
+		pgc_fb_prep(&b, 8, 0);
+		pgc_fb_place(&b, &out->blkBody[i], 8);	/* bodyLength (highest) */
+		pgc_fb_pad(&b, 4);
+		pgc_fb_place(&b, &out->blkMeta[i], 4);	/* metaDataLength */
+		pgc_fb_place(&b, &out->blkOff[i], 8);	/* offset (lowest) */
+	}
+	batchVec = pgc_fb_end_vector(&b, out->nblocks);
+
+	pgc_fb_start(&b, 4);
+	pgc_fb_add_i16(&b, 0, ARROW_METADATA_V5, 0);	/* version */
+	pgc_fb_add_offset(&b, 1, schemaOff);	/* schema */
+	pgc_fb_add_offset(&b, 2, dictVec);	/* dictionaries */
+	pgc_fb_add_offset(&b, 3, batchVec); /* recordBatches */
+	footerOff = pgc_fb_end(&b);
+	pgc_fb_finish(&b, footerOff);
+
+	footerLen = (int32) b.tail;
+	arrow_out_write(out, b.buf + b.cap - b.tail, b.tail);
+	arrow_out_write(out, &footerLen, 4);
+	arrow_out_write(out, ARROW_FILE_MAGIC, 6);
+	pfree(b.buf);
+}
+
+/*
  * pgcolumnar_export_arrow
- *		SQL: pgcolumnar.export_arrow(rel regclass, path text) -> bigint.
- *		Write a columnar table to an Arrow IPC stream file; returns the number
- *		of rows written.
+ *		SQL: pgcolumnar.export_arrow(rel regclass, path text,
+ *		format text DEFAULT 'stream') -> bigint.
+ *		Write a columnar table to an Arrow IPC stream file, or with format
+ *		'file' to an Arrow IPC file (#2121); returns the number of rows
+ *		written.
  */
 Datum
 pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
@@ -1183,12 +1331,12 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 	int64		total = 0;
 	int64		batchRows = 0;
 	PqSink	   *snk;
+	ArrowOut	out;
+	bool		fileFormat = false;
 	FBB			b;
 	int			i;
-	uint32		vec,
-				schemaOff,
+	uint32		schemaOff,
 				msgOff;
-	uint32	   *fieldOff;
 	MemoryContext batchCtx,
 				oldCtx;
 	int		   *live;
@@ -1209,6 +1357,30 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 	pathText = PG_GETARG_TEXT_PP(1);
 	path = text_to_cstring(pathText);
 	PgColumnarRefuseS3AliasWrite("export_arrow", path);
+
+	/*
+	 * The format (#2121): 'stream', the default, or 'file'. Checked before
+	 * the source or the target is touched. The two-argument call is the
+	 * default's, so it writes what it always wrote.
+	 */
+	if (PG_NARGS() >= 3)
+	{
+		char	   *format;
+
+		if (PG_ARGISNULL(2))
+			ereport(ERROR,
+					(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+					 errmsg("format must not be null"),
+					 errhint("Use 'stream' or 'file'.")));
+		format = text_to_cstring(PG_GETARG_TEXT_PP(2));
+		if (pg_strcasecmp(format, "file") == 0)
+			fileFormat = true;
+		else if (pg_strcasecmp(format, "stream") != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("invalid export_arrow format \"%s\"", format),
+					 errhint("Use 'stream' or 'file'.")));
+	}
 
 	/*
 	 * SELECT on the source, before the file is opened (#559). The server-file
@@ -1280,23 +1452,27 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 	}
 
 	snk = PgColumnarSinkOpen(path);
+	memset(&out, 0, sizeof(out));
+	out.snk = snk;
+	out.file = fileFormat;
+	out.cxt = CurrentMemoryContext;
 	PG_TRY();
 	{
 
-	/* ---- Schema message ---- */
-	fieldOff = palloc(sizeof(uint32) * ncols);
-	pgc_fb_init(&b);
-	for (i = 0; i < ncols; i++)
-		fieldOff[i] = arrow_build_field(&b, &cols[i]);
-	pgc_fb_start_vector(&b, 4, ncols, 4);
-	for (i = ncols - 1; i >= 0; i--)
-		pgc_fb_push_uoffset(&b, fieldOff[i]);
-	vec = pgc_fb_end_vector(&b, ncols);
+	/*
+	 * The IPC file format opens with "ARROW1" padded to 8 bytes; the stream
+	 * follows (#2121).
+	 */
+	if (out.file)
+	{
+		static const char head[8] = {'A', 'R', 'R', 'O', 'W', '1', 0, 0};
 
-	pgc_fb_start(&b, 4);
-	/* endianness Little=0 is the default, so omit slot 0 */
-	pgc_fb_add_offset(&b, 1, vec);	/* fields */
-	schemaOff = pgc_fb_end(&b);
+		arrow_out_write(&out, head, 8);
+	}
+
+	/* ---- Schema message ---- */
+	pgc_fb_init(&b);
+	schemaOff = arrow_build_schema(&b, cols, ncols);
 
 	pgc_fb_start(&b, 5);
 	pgc_fb_add_i16(&b, 0, ARROW_METADATA_V5, 0);
@@ -1312,11 +1488,11 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 		uint32		metaLenField = metaLen + metaPad;
 		static const char zeros[8] = {0};
 
-		PgColumnarSinkWrite(snk, &cont, 4);
-		PgColumnarSinkWrite(snk, &metaLenField, 4);
-		PgColumnarSinkWrite(snk, b.buf + b.cap - b.tail, metaLen);
+		arrow_out_write(&out, &cont, 4);
+		arrow_out_write(&out, &metaLenField, 4);
+		arrow_out_write(&out, b.buf + b.cap - b.tail, metaLen);
 		if (metaPad)
-			PgColumnarSinkWrite(snk, zeros, metaPad);
+			arrow_out_write(&out, zeros, metaPad);
 	}
 	pfree(b.buf);
 
@@ -1361,7 +1537,7 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 		if (batchRows > 0 &&
 			batchBytes + rowBytes > (int64) pgcolumnar_export_group_bytes)
 		{
-			arrow_flush_batch(snk, cols, ncols, batchRows, batchCtx);
+			arrow_flush_batch(&out, cols, ncols, batchRows, batchCtx);
 			batchRows = 0;
 		}
 
@@ -1372,7 +1548,7 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 
 		if (batchRows == ARROW_BATCH_ROWS)
 		{
-			arrow_flush_batch(snk, cols, ncols, batchRows, batchCtx);
+			arrow_flush_batch(&out, cols, ncols, batchRows, batchCtx);
 			batchRows = 0;
 		}
 	}
@@ -1381,7 +1557,7 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 	if (batchRows > 0)
 	{
 		oldCtx = MemoryContextSwitchTo(batchCtx);
-		write_record_batch(snk, cols, ncols, batchRows);
+		write_record_batch(&out, cols, ncols, batchRows);
 		MemoryContextSwitchTo(oldCtx);
 	}
 
@@ -1390,9 +1566,13 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 		uint32		cont = 0xFFFFFFFF;
 		uint32		zero = 0;
 
-		PgColumnarSinkWrite(snk, &cont, 4);
-		PgColumnarSinkWrite(snk, &zero, 4);
+		arrow_out_write(&out, &cont, 4);
+		arrow_out_write(&out, &zero, 4);
 	}
+
+	/* ---- the IPC file format's footer (#2121) ---- */
+	if (out.file)
+		arrow_write_footer(&out, cols, ncols);
 
 	/*
 	 * Commit: the final name appears only here, whole (#394). Any failure
@@ -1412,12 +1592,14 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
 }
 
 /* =========================================================================
- * Arrow IPC stream import: pgcolumnar.import_arrow(rel regclass, path text).
+ * Arrow IPC import: pgcolumnar.import_arrow(rel regclass, path text), and
+ * pgcolumnar.read_arrow(path text), which returns the rows in place (#2121).
  *
- * Reads an Arrow IPC *stream* file (as pgcolumnar.export_arrow writes, and as
- * pyarrow writes) and inserts its rows into an
- * existing columnar table whose column types match the file's schema, using
- * the reverse of the export type mapping. A body compressed with LZ4_FRAME or
+ * Reads an Arrow IPC stream or file (as pgcolumnar.export_arrow writes, and as
+ * pyarrow writes), from a local path or an object-store URL (#2121), and
+ * inserts its rows into an existing columnar table whose column types match
+ * the file's schema, or returns them under the caller's column definition
+ * list, using the reverse of the export type mapping. A body compressed with LZ4_FRAME or
  * ZSTD is decompressed, and a dictionary-encoded field is decoded through its
  * DictionaryBatch messages, deltas and replacements included (#2117).
  * Because it parses an external file, every metadata and body read is
@@ -1425,9 +1607,6 @@ pgcolumnar_export_arrow(PG_FUNCTION_ARGS)
  * malformed file raises ERRCODE_DATA_CORRUPTED rather than reading out of
  * bounds.
  * ========================================================================= */
-
-/* the first 6 bytes, and the last 6, of an Arrow IPC file (not a stream) */
-#define ARROW_FILE_MAGIC "ARROW1"
 
 #define IMPORT_CORRUPT(msg) \
 	ereport(ERROR, \
@@ -3949,117 +4128,167 @@ imp_load_dictionary(ImpNode *tops, int ncols, const uint8 *meta, uint32 metaLen,
 }
 
 /*
- * pgcolumnar_import_arrow
- *		SQL: pgcolumnar.import_arrow(rel regclass, path text) -> bigint.
- *		Insert the rows of an Arrow IPC stream file into a columnar table;
- *		returns the number of rows inserted.
+ * Where import_arrow and read_arrow read an Arrow IPC file from (#2121): a
+ * local file through its descriptor, or an object-store object read whole into
+ * memory. `pos` is the offset of the next byte read.
  */
-Datum
-pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
+typedef struct ArrowSrc
 {
-	Oid			relid;
-	char	   *path;
-	Relation	rel;
-	TupleDesc	tupdesc;
-	int			ncols;
-	ImpNode    *tops;
+	const char *path;
+	int			fd;				/* a local file, or -1 */
+	uint8	   *mem;			/* an object read into memory, or NULL */
+	int64		len;			/* the size of the file or the object */
+	int64		pos;
+}			ArrowSrc;
+
+/*
+ * Read an object whole into memory (#2121). The stream format has no index to
+ * read a range from, so the object is fetched in one piece. It is bounded
+ * before anything is allocated: a palloc holds at most MaxAllocSize bytes,
+ * which is also the most the local reader takes for one message or body. The
+ * module raises on a failed open (no endpoint or credentials, an endpoint the
+ * allow-list does not name, a 403 or a 404) and on a short read. Its handle is
+ * not released at abort, so it is closed on every way out. A function-API
+ * read passes no catalog config, as read_parquet does: the endpoint and the
+ * credentials come from the server's environment.
+ */
+static uint8 *
+arrow_slurp_remote(const char *url, int64 *outlen)
+{
+	const PgColumnarObjStoreApi *api = PgColumnarObjStoreGet();
+	PgColumnarObjHandle *h;
+	int64		len = 0;
+	uint8	   *volatile buf = NULL;
+
+	if (api == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("columnar: reading \"%s\" requires the object-store module",
+						url),
+				 errdetail("Object storage support is a separate library, "
+						   "pgcolumnar_objstore, which is not installed."),
+				 errhint("Install the pgcolumnar object-store package, or "
+						 "use a local filesystem path.")));
+	if (!api->handles_url(url))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("columnar: reading \"%s\" is not supported", url),
+				 errdetail("The installed object-store module handles no "
+						   "such URL scheme."),
+				 errhint("Use a local filesystem path.")));
+
+	h = api->open(url, PgColumnarObjStoreConfigFor(NULL, url), &len);
+	PG_TRY();
+	{
+		if (len < 0 || len > (int64) MaxAllocSize)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("columnar: Arrow object \"%s\" is " INT64_FORMAT " bytes, more than the %zu bytes an Arrow read from object storage takes",
+							url, len, (size_t) MaxAllocSize),
+					 errdetail("An Arrow file in object storage is read whole into memory."),
+					 errhint("Copy the file to the server and read it from a local path.")));
+		buf = (uint8 *) palloc(Max(len, 1));
+		if (len > 0)
+			api->read(h, 0, buf, (size_t) len);	/* a short read raises */
+	}
+	PG_CATCH();
+	{
+		api->close(h);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
+	api->close(h);
+	*outlen = len;
+	return (uint8 *) buf;
+}
+
+/*
+ * Open `path` for reading: an object-store URL through the module, anything
+ * else as a local regular file. The local open is race-free and refuses a FIFO
+ * without a stat-before-open window (#644, #686). Both raise on failure.
+ */
+static void
+arrow_src_open(ArrowSrc *src, const char *path)
+{
+	memset(src, 0, sizeof(*src));
+	src->path = path;
+	src->fd = -1;
+	if (PgColumnarPathIsRemote(path))
+		src->mem = arrow_slurp_remote(path, &src->len);
+	else
+	{
+		off_t		sz = 0;
+
+		src->fd = PgColumnarOpenLocalRegularFile(path, &sz);
+		src->len = (int64) sz;
+	}
+}
+
+static void
+arrow_src_close(ArrowSrc *src)
+{
+	if (src->fd >= 0)
+		CloseTransientFile(src->fd);
+	if (src->mem != NULL)
+		pfree(src->mem);
+	src->fd = -1;
+	src->mem = NULL;
+}
+
+/* read exactly n bytes; false at the end of the source */
+static bool
+arrow_src_read(ArrowSrc *src, void *buf, size_t n)
+{
+	if (src->fd >= 0)
+	{
+		if (!PgColumnarReadExact(src->fd, buf, n))
+			return false;
+	}
+	else
+	{
+		if ((int64) n > src->len - src->pos)
+			return false;
+		memcpy(buf, src->mem + src->pos, n);
+	}
+	src->pos += (int64) n;
+	return true;
+}
+
+static void
+arrow_src_seek(ArrowSrc *src, int64 pos)
+{
+	if (src->fd >= 0 && lseek(src->fd, (off_t) pos, SEEK_SET) < 0)
+		ereport(ERROR,
+				(errcode_for_file_access(),
+				 errmsg("could not seek in file \"%s\": %m", src->path)));
+	src->pos = pos;
+}
+
+/* what each decoded row is handed to: an insert, or a tuplestore */
+typedef void (*ArrowRowFn) (void *arg, Datum *values, bool *isnull);
+
+/*
+ * arrow_read_rows
+ *		Decode every row of the Arrow IPC stream or file in `src` into the
+ *		`ncols` columns `tops` describes, bound by position, and hand each row
+ *		to `rowfn` in a per-row memory context. Returns the number of rows.
+ *		import_arrow and read_arrow share it (#2121). `forTable` picks the
+ *		wording of the column-count error.
+ */
+static int64
+arrow_read_rows(ArrowSrc *src, ImpNode *tops, int ncols, char **colnames,
+				bool forTable, ArrowRowFn rowfn, void *arg, int64 *nsTrunc)
+{
 	int			totalBuffers = 0;
-	int			fd;
-	off_t		fileSize = 0;
 	int64		streamPos;		/* bytes of the file read so far */
 	int64		streamEnd;		/* where the stream ends: EOF, or an IPC file's footer */
-	TupleTableSlot *slot;
-	PgColumnarIndexInsertState *indexes;
-	CommandId	cid;
+	int64		fileSize = src->len;
 	MemoryContext rowCtx;
 	int64		total = 0;
-	int64		nsTrunc = 0;	/* values that lost sub-microsecond digits */
 	bool		sawSchema = false;
+	Datum	   *values = palloc(sizeof(Datum) * Max(ncols, 1));
+	bool	   *isnull = palloc(sizeof(bool) * Max(ncols, 1));
 	int			i;
-	int		   *live;
-
-	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
-		ereport(ERROR,
-				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-				 errmsg("relation and path must not be null")));
-	if (!has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES))
-		ereport(ERROR,
-				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
-				 errmsg("must be superuser or a member of the pg_read_server_files role to read a server file")));
-
-	relid = PG_GETARG_OID(0);
-	path = text_to_cstring(PG_GETARG_TEXT_PP(1));
-
-	/*
-	 * INSERT on the target, before the file is opened (#559). The server-file
-	 * role above governs reading a file; it says nothing about writing this
-	 * relation, so without this a pg_read_server_files member could insert into
-	 * any columnar table it cannot INSERT into.
-	 */
-	{
-		AclResult	ac = pg_class_aclcheck(relid, GetUserId(), ACL_INSERT);
-
-		if (ac != ACLCHECK_OK)
-			aclcheck_error(ac, OBJECT_TABLE, get_rel_name(relid));
-	}
-
-	/* RLS after the ACL check, matching core's ordering (#563). */
-	PgColumnarRequireNoRowSecurity(relid);
-
-	/*
-	 * A local file only (#1886): refuse a URL after the INSERT and RLS checks, so
-	 * a caller who may not write the target gets 42501 for a URL as for a local
-	 * path, and before the target's kind is checked or the file is opened.
-	 */
-	PgColumnarRefuseRemotePath("import_arrow", path);
-
-	rel = table_open(relid, RowExclusiveLock);
-	if (!PgColumnarIsColumnarRelation(relid))
-	{
-		table_close(rel, RowExclusiveLock);
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("relation \"%s\" is not a columnar table",
-						RelationGetRelationName(rel))));
-	}
-
-	tupdesc = RelationGetDescr(rel);
-
-	/*
-	 * The live columns only: Arrow field i loads into attribute live[i], and a
-	 * dropped attribute is stored as null, as import_parquet does (#2076).
-	 */
-	live = palloc(sizeof(int) * Max(tupdesc->natts, 1));
-	ncols = 0;
-	for (i = 0; i < tupdesc->natts; i++)
-		if (!TupleDescAttr(tupdesc, i)->attisdropped)
-			live[ncols++] = i;
-
-	tops = palloc0(sizeof(ImpNode) * Max(ncols, 1));
-	for (i = 0; i < ncols; i++)
-	{
-		Form_pg_attribute att = TupleDescAttr(tupdesc, live[i]);
-		bool		ok = true;
-
-		imp_build_node(&tops[i], att->atttypid, att->atttypmod, &ok);
-		if (!ok)
-		{
-			table_close(rel, RowExclusiveLock);
-			ereport(ERROR,
-					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("column \"%s\" has type %s, which columnar.import_arrow does not support",
-							NameStr(att->attname),
-							format_type_be(att->atttypid))));
-		}
-		imp_set_colname(&tops[i], NameStr(att->attname));
-	}
-
-	/* refuse a FIFO/non-regular file before the open, same as the Iceberg and
-	 * parquet read paths: fopen("rb") on a FIFO blocks in open(2) and the block
-	 * survives a cancel/statement_timeout (a DoS). See #644 / #686. */
-	/* Race-free local open (rejects a FIFO without a stat-before-open window);
-	 * it raises on failure, and the RowExclusiveLock releases at abort. */
-	fd = PgColumnarOpenLocalRegularFile(path, &fileSize);
 
 	/*
 	 * The Arrow IPC file format (#1806) is the stream format wrapped in an
@@ -4072,15 +4301,16 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 	{
 		char		head[8];
 
-		if (fileSize >= 8 && PgColumnarReadExact(fd, head, 8) &&
+		if (fileSize >= 8 && arrow_src_read(src, head, 8) &&
 			memcmp(head, ARROW_FILE_MAGIC, 6) == 0)
 		{
 			char		tail[10];
 			int32		footerLen;
 
-			if (fileSize < 8 + 10 ||
-				lseek(fd, fileSize - 10, SEEK_SET) < 0 ||
-				!PgColumnarReadExact(fd, tail, 10) ||
+			if (fileSize < 8 + 10)
+				IMPORT_CORRUPT("the file starts with ARROW1 but does not end with it");
+			arrow_src_seek(src, fileSize - 10);
+			if (!arrow_src_read(src, tail, 10) ||
 				memcmp(tail + 4, ARROW_FILE_MAGIC, 6) != 0)
 				IMPORT_CORRUPT("the file starts with ARROW1 but does not end with it");
 			memcpy(&footerLen, tail, 4);
@@ -4097,23 +4327,15 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 			streamEnd = (int64) fileSize;
 			streamPos = 0;
 		}
-		if (lseek(fd, (off_t) streamPos, SEEK_SET) < 0)
-			ereport(ERROR,
-					(errcode_for_file_access(),
-					 errmsg("could not seek in file \"%s\": %m", path)));
+		arrow_src_seek(src, streamPos);
 	}
-
-	slot = table_slot_create(rel, NULL);
-	cid = GetCurrentCommandId(true);
-	indexes = PgColumnarRelationHasIndexes(rel)
-		? PgColumnarIndexInsertBegin(rel, true) : NULL;
 
 	/*
 	 * Per-row scratch context. Reconstructing a nested value (array/composite)
 	 * allocates several objects per row; without resetting, a large file would
-	 * accumulate O(rows) transient memory. table_tuple_insert copies the tuple
-	 * into the write state's own context, so the row context is safe to reset
-	 * after each insert.
+	 * accumulate O(rows) transient memory. Both consumers copy the row out
+	 * (table_tuple_insert into the write state's own context, a tuplestore
+	 * into its own), so the row context is safe to reset after each row.
 	 */
 	rowCtx = AllocSetContextCreate(CurrentMemoryContext,
 								   "columnar import row",
@@ -4132,12 +4354,12 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 		uint8		headerType;
 
 		/* message framing: [0xFFFFFFFF] [metaLen] or [metaLen] (legacy) */
-		if (streamPos >= streamEnd || !PgColumnarReadExact(fd, &first, 4))
+		if (streamPos >= streamEnd || !arrow_src_read(src, &first, 4))
 			break;				/* clean EOF, or the start of an IPC file's footer */
 		streamPos += 4;
 		if (first == 0xFFFFFFFF)
 		{
-			if (!PgColumnarReadExact(fd, &metaLen, 4))
+			if (!arrow_src_read(src, &metaLen, 4))
 				IMPORT_CORRUPT("truncated continuation");
 			streamPos += 4;
 		}
@@ -4157,7 +4379,7 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 					 errmsg("columnar: malformed Arrow IPC file: metadata length %u is larger than the " INT64_FORMAT " bytes left in the file",
 							metaLen, Max(streamEnd - streamPos, 0))));
 		meta = palloc(metaLen);
-		if (!PgColumnarReadExact(fd, meta, metaLen))
+		if (!arrow_src_read(src, meta, metaLen))
 			IMPORT_CORRUPT("truncated metadata");
 		streamPos += metaLen;
 
@@ -4179,7 +4401,7 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 		if (bodyLength > 0)
 		{
 			body = palloc((Size) bodyLength);
-			if (!PgColumnarReadExact(fd, body, (size_t) bodyLength))
+			if (!arrow_src_read(src, body, (size_t) bodyLength))
 				IMPORT_CORRUPT("truncated body");
 			streamPos += bodyLength;
 		}
@@ -4193,10 +4415,19 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 
 			if (sawSchema)
 				IMPORT_CORRUPT("a second Schema message");
+
+			/*
+			 * Columns bind by position, so the counts must be equal: a file
+			 * with more columns than the caller declared is refused, not cut
+			 * short (#2121).
+			 */
 			if ((int) nfields != ncols)
 				ereport(ERROR,
 						(errcode(ERRCODE_DATATYPE_MISMATCH),
+						 forTable ?
 						 errmsg("Arrow file has %u columns, target table has %d",
+								nfields, ncols) :
+						 errmsg("Arrow file has %u columns, the column definition list has %d",
 								nfields, ncols)));
 
 			/*
@@ -4208,8 +4439,7 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 				imp_apply_field(&tops[i], meta, metaLen,
 								pgc_fb_indirect(meta, metaLen,
 												fieldsVec + 4 + (uint32) i * 4),
-								NameStr(TupleDescAttr(tupdesc, live[i])->attname),
-								path, 0);
+								colnames[i], src->path, 0);
 
 			/*
 			 * The buffers are numbered for each batch, from the file's schema:
@@ -4283,36 +4513,11 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 					MemoryContext oldCtx;
 
 					CHECK_FOR_INTERRUPTS();
-					ExecClearTuple(slot);
 					oldCtx = MemoryContextSwitchTo(rowCtx);
-					for (i = 0; i < tupdesc->natts; i++)
-					{
-						slot->tts_values[i] = (Datum) 0;
-						slot->tts_isnull[i] = true;
-					}
 					for (i = 0; i < ncols; i++)
-					{
-						bool		isnull;
-
-						slot->tts_values[live[i]] = imp_value_at(&tops[i], body, bufOff,
-																 bufLen, r, &isnull,
-																 &nsTrunc);
-						slot->tts_isnull[live[i]] = isnull;
-					}
-					ExecStoreVirtualTuple(slot);
-					table_tuple_insert(rel, slot, cid, 0, NULL);
-
-					/*
-					 * table_tuple_insert writes the row and nothing else: index
-					 * maintenance belongs to the executor and there is none
-					 * here. Without this the imported rows are invisible to
-					 * every index scan and a unique index accepts duplicates
-					 * (issue #153). tts_tid carries the assigned row number.
-					 */
-					if (indexes != NULL)
-						PgColumnarIndexInsertRow(indexes, rel, slot->tts_values,
-											   slot->tts_isnull,
-											   PgColumnarItemPointerToRowNumber(&slot->tts_tid));
+						values[i] = imp_value_at(&tops[i], body, bufOff, bufLen,
+												 r, &isnull[i], nsTrunc);
+					rowfn(arg, values, isnull);
 					MemoryContextSwitchTo(oldCtx);
 					MemoryContextReset(rowCtx);
 					total++;
@@ -4328,7 +4533,7 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 			if (!hdr)
 				IMPORT_CORRUPT("missing DictionaryBatch header");
 			imp_load_dictionary(tops, ncols, meta, metaLen, hdr, body, bodyLength,
-								&nsTrunc);
+								nsTrunc);
 		}
 		/* any other message type is ignored */
 
@@ -4337,12 +4542,209 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 		pfree(meta);
 	}
 
-	CloseTransientFile(fd);
 	MemoryContextDelete(rowCtx);
-	if (indexes != NULL)
-		PgColumnarIndexInsertEnd(indexes);
+	pfree(values);
+	pfree(isnull);
+	return total;
+}
 
-	ExecDropSingleTupleTableSlot(slot);
+/* import_arrow's row consumer: one INSERT into the target, its indexes too */
+typedef struct ArrowInsertArg
+{
+	Relation	rel;
+	TupleTableSlot *slot;
+	PgColumnarIndexInsertState *indexes;
+	CommandId	cid;
+	int		   *live;
+	int			ncols;
+}			ArrowInsertArg;
+
+static void
+arrow_insert_row(void *arg, Datum *values, bool *isnull)
+{
+	ArrowInsertArg *ia = (ArrowInsertArg *) arg;
+	TupleTableSlot *slot = ia->slot;
+	int			natts = slot->tts_tupleDescriptor->natts;
+	int			i;
+
+	ExecClearTuple(slot);
+	for (i = 0; i < natts; i++)
+	{
+		slot->tts_values[i] = (Datum) 0;
+		slot->tts_isnull[i] = true;
+	}
+	for (i = 0; i < ia->ncols; i++)
+	{
+		slot->tts_values[ia->live[i]] = values[i];
+		slot->tts_isnull[ia->live[i]] = isnull[i];
+	}
+	ExecStoreVirtualTuple(slot);
+	table_tuple_insert(ia->rel, slot, ia->cid, 0, NULL);
+
+	/*
+	 * table_tuple_insert writes the row and nothing else: index maintenance
+	 * belongs to the executor and there is none here. Without this the
+	 * imported rows are invisible to every index scan and a unique index
+	 * accepts duplicates (issue #153). tts_tid carries the assigned row number.
+	 */
+	if (ia->indexes != NULL)
+		PgColumnarIndexInsertRow(ia->indexes, ia->rel, slot->tts_values,
+								 slot->tts_isnull,
+								 PgColumnarItemPointerToRowNumber(&slot->tts_tid));
+}
+
+/*
+ * Report the narrowing rather than refuse it. An import that changed the
+ * data must not be indistinguishable from one that did not: truncation to
+ * the microsecond can make rows that were distinct in the file EQUAL here,
+ * so a later UNIQUE violation or a lost ORDER BY tie-break has its cause
+ * stated where it was introduced instead of surfacing as a mystery.
+ *
+ * NOTICE, not WARNING or ERROR: nothing is malformed and nothing is
+ * refused, and a bulk load must not die on the last row of a large file for
+ * a conversion the caller may well have intended. Counted per VALUE, so a
+ * nanosecond-TYPED file whose values all sit on microsecond boundaries --
+ * which is what pandas produces from second- or millisecond-resolution data
+ * -- says nothing at all.
+ *
+ * No denominator. nsTrunc counts VALUES and total counts ROWS, so "N of M"
+ * divides one population by another: three nanosecond columns over four rows
+ * printed "12 of 4 values", both numbers true and the sentence joining them
+ * false. A correct denominator would need a second counter for temporal
+ * values converted, and the count alone is what the reader acts on.
+ */
+static void
+arrow_report_truncation(const char *funcname, int64 nsTrunc)
+{
+	if (nsTrunc > 0)
+		ereport(NOTICE,
+				(errmsg("%s: " INT64_FORMAT
+						" values lost sub-microsecond precision", funcname, nsTrunc),
+				 errdetail("PostgreSQL timestamps and times hold microseconds; this Arrow file declares nanoseconds."),
+				 errhint("Import the raw nanoseconds into a bigint column if the extra digits are significant.")));
+}
+
+/*
+ * pgcolumnar_import_arrow
+ *		SQL: pgcolumnar.import_arrow(rel regclass, path text) -> bigint.
+ *		Insert the rows of an Arrow IPC stream or file into a columnar table;
+ *		returns the number of rows inserted. The path is a local file or an
+ *		object-store URL (#2121).
+ */
+Datum
+pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
+{
+	Oid			relid;
+	char	   *path;
+	Relation	rel;
+	TupleDesc	tupdesc;
+	int			ncols;
+	ImpNode    *tops;
+	char	  **colnames;
+	ArrowSrc	src;
+	ArrowInsertArg ia;
+	int64		total;
+	int64		nsTrunc = 0;	/* values that lost sub-microsecond digits */
+	int			i;
+	int		   *live;
+
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("relation and path must not be null")));
+	if (!has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES))
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be superuser or a member of the pg_read_server_files role to read a server file")));
+
+	relid = PG_GETARG_OID(0);
+	path = text_to_cstring(PG_GETARG_TEXT_PP(1));
+
+	/*
+	 * INSERT on the target, before the file is opened (#559). The server-file
+	 * role above governs reading a file; it says nothing about writing this
+	 * relation, so without this a pg_read_server_files member could insert into
+	 * any columnar table it cannot INSERT into.
+	 */
+	{
+		AclResult	ac = pg_class_aclcheck(relid, GetUserId(), ACL_INSERT);
+
+		if (ac != ACLCHECK_OK)
+			aclcheck_error(ac, OBJECT_TABLE, get_rel_name(relid));
+	}
+
+	/* RLS after the ACL check, matching core's ordering (#563). */
+	PgColumnarRequireNoRowSecurity(relid);
+
+	/*
+	 * An object-store URL is read through the object-store module (#2121),
+	 * as the Parquet readers read one, and s3a:// and s3n:// as s3:// (#1930).
+	 * import_arrow refused every URL before (#1886, #1918).
+	 */
+	path = (char *) PgColumnarS3Alias(path);
+
+	rel = table_open(relid, RowExclusiveLock);
+	if (!PgColumnarIsColumnarRelation(relid))
+	{
+		table_close(rel, RowExclusiveLock);
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("relation \"%s\" is not a columnar table",
+						RelationGetRelationName(rel))));
+	}
+
+	tupdesc = RelationGetDescr(rel);
+
+	/*
+	 * The live columns only: Arrow field i loads into attribute live[i], and a
+	 * dropped attribute is stored as null, as import_parquet does (#2076).
+	 */
+	live = palloc(sizeof(int) * Max(tupdesc->natts, 1));
+	ncols = 0;
+	for (i = 0; i < tupdesc->natts; i++)
+		if (!TupleDescAttr(tupdesc, i)->attisdropped)
+			live[ncols++] = i;
+
+	tops = palloc0(sizeof(ImpNode) * Max(ncols, 1));
+	colnames = palloc(sizeof(char *) * Max(ncols, 1));
+	for (i = 0; i < ncols; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(tupdesc, live[i]);
+		bool		ok = true;
+
+		imp_build_node(&tops[i], att->atttypid, att->atttypmod, &ok);
+		if (!ok)
+		{
+			table_close(rel, RowExclusiveLock);
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("column \"%s\" has type %s, which columnar.import_arrow does not support",
+							NameStr(att->attname),
+							format_type_be(att->atttypid))));
+		}
+		imp_set_colname(&tops[i], NameStr(att->attname));
+		colnames[i] = NameStr(att->attname);
+	}
+
+	/* A local open raises on failure, and the RowExclusiveLock releases at abort. */
+	arrow_src_open(&src, path);
+
+	ia.rel = rel;
+	ia.slot = table_slot_create(rel, NULL);
+	ia.cid = GetCurrentCommandId(true);
+	ia.indexes = PgColumnarRelationHasIndexes(rel)
+		? PgColumnarIndexInsertBegin(rel, true) : NULL;
+	ia.live = live;
+	ia.ncols = ncols;
+
+	total = arrow_read_rows(&src, tops, ncols, colnames, true,
+							arrow_insert_row, &ia, &nsTrunc);
+
+	arrow_src_close(&src);
+	if (ia.indexes != NULL)
+		PgColumnarIndexInsertEnd(ia.indexes);
+
+	ExecDropSingleTupleTableSlot(ia.slot);
 	/*
 	 * NoLock, not RowExclusiveLock: the lock has to outlive this function. A
 	 * deferred constraint queued by the load is fired at commit, and the
@@ -4354,32 +4756,109 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 	 */
 	table_close(rel, NoLock);
 
-	/*
-	 * Report the narrowing rather than refuse it. An import that changed the
-	 * data must not be indistinguishable from one that did not: truncation to
-	 * the microsecond can make rows that were distinct in the file EQUAL here,
-	 * so a later UNIQUE violation or a lost ORDER BY tie-break has its cause
-	 * stated where it was introduced instead of surfacing as a mystery.
-	 *
-	 * NOTICE, not WARNING or ERROR: nothing is malformed and nothing is
-	 * refused, and a bulk load must not die on the last row of a large file for
-	 * a conversion the caller may well have intended. Counted per VALUE, so a
-	 * nanosecond-TYPED file whose values all sit on microsecond boundaries --
-	 * which is what pandas produces from second- or millisecond-resolution data
-	 * -- says nothing at all.
-	 *
-	 * No denominator. nsTrunc counts VALUES and total counts ROWS, so "N of M"
-	 * divides one population by another: three nanosecond columns over four rows
-	 * printed "12 of 4 values", both numbers true and the sentence joining them
-	 * false. A correct denominator would need a second counter for temporal
-	 * values converted, and the count alone is what the reader acts on.
-	 */
-	if (nsTrunc > 0)
-		ereport(NOTICE,
-				(errmsg("columnar.import_arrow: " INT64_FORMAT
-						" values lost sub-microsecond precision", nsTrunc),
-				 errdetail("PostgreSQL timestamps and times hold microseconds; this Arrow file declares nanoseconds."),
-				 errhint("Import the raw nanoseconds into a bigint column if the extra digits are significant.")));
+	arrow_report_truncation("columnar.import_arrow", nsTrunc);
 
 	PG_RETURN_INT64(total);
+}
+
+/* read_arrow's row consumer: the materialized result set */
+typedef struct ArrowStoreArg
+{
+	Tuplestorestate *tupstore;
+	TupleDesc	desc;
+}			ArrowStoreArg;
+
+static void
+arrow_store_row(void *arg, Datum *values, bool *isnull)
+{
+	ArrowStoreArg *sa = (ArrowStoreArg *) arg;
+
+	tuplestore_putvalues(sa->tupstore, sa->desc, values, isnull);
+}
+
+/*
+ * pgcolumnar_read_arrow
+ *		SQL: pgcolumnar.read_arrow(path text) -> setof record (#2121).
+ *
+ *		Read an Arrow IPC stream or file in place, without importing it. The
+ *		caller supplies a column definition list, as for read_parquet:
+ *
+ *		  SELECT * FROM pgcolumnar.read_arrow('/data/f.arrow') AS t(id int, s text);
+ *
+ *		The declared columns bind to the file's columns by position, with the
+ *		types import_arrow accepts, and their counts must be equal (42804),
+ *		as for import_arrow. The path is a local file or an object-store URL.
+ *		Gated by pg_read_server_files as read_parquet is; materialize-mode SRF.
+ */
+Datum
+pgcolumnar_read_arrow(PG_FUNCTION_ARGS)
+{
+	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	TupleDesc	retdesc;
+	MemoryContext oldContext;
+	ImpNode    *tops;
+	char	  **colnames;
+	ArrowSrc	src;
+	ArrowStoreArg sa;
+	int64		nsTrunc = 0;
+	int			ncols;
+	int			i;
+
+	if (!has_privs_of_role(GetUserId(), ROLE_PG_READ_SERVER_FILES))
+		ereport(ERROR,
+				(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+				 errmsg("must be superuser or a member of the pg_read_server_files role to read a server file")));
+
+	if (rsinfo == NULL || !IsA(rsinfo, ReturnSetInfo) ||
+		!(rsinfo->allowedModes & SFRM_Materialize))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("set-valued function called in context that cannot accept a set")));
+
+	/* the caller's column definition list defines the output columns and types */
+	if (get_call_result_type(fcinfo, NULL, &retdesc) != TYPEFUNC_COMPOSITE)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("pgcolumnar.read_arrow requires a column definition list"),
+				 errhint("Call it as SELECT * FROM pgcolumnar.read_arrow(path) AS t(col1 type1, ...).")));
+
+	path = (char *) PgColumnarS3Alias(path);
+
+	ncols = retdesc->natts;
+	tops = palloc0(sizeof(ImpNode) * Max(ncols, 1));
+	colnames = palloc(sizeof(char *) * Max(ncols, 1));
+	for (i = 0; i < ncols; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(retdesc, i);
+		bool		ok = true;
+
+		imp_build_node(&tops[i], att->atttypid, att->atttypmod, &ok);
+		if (!ok)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("column \"%s\" has type %s, which pgcolumnar.read_arrow does not support",
+							NameStr(att->attname),
+							format_type_be(att->atttypid))));
+		imp_set_colname(&tops[i], NameStr(att->attname));
+		colnames[i] = NameStr(att->attname);
+	}
+
+	oldContext = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
+	retdesc = CreateTupleDescCopy(retdesc);
+	sa.tupstore = tuplestore_begin_heap(true, false, work_mem);
+	sa.desc = retdesc;
+	rsinfo->returnMode = SFRM_Materialize;
+	rsinfo->setResult = sa.tupstore;
+	rsinfo->setDesc = retdesc;
+	MemoryContextSwitchTo(oldContext);
+
+	arrow_src_open(&src, path);
+	(void) arrow_read_rows(&src, tops, ncols, colnames, false,
+						   arrow_store_row, &sa, &nsTrunc);
+	arrow_src_close(&src);
+
+	arrow_report_truncation("pgcolumnar.read_arrow", nsTrunc);
+
+	PG_RETURN_NULL();
 }

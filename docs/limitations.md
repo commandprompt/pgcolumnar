@@ -1513,6 +1513,12 @@ extension was built with that library. Without it, a file compressed with
 that codec is refused with SQLSTATE 0A000, and the message names the codec
 (#2117). To import such a file, rewrite it with `compression='uncompressed'`,
 or build the extension with the library.
+`import_arrow` and `read_arrow` fetch an Arrow file from object storage whole,
+into memory, before they read it (#2121). An object larger than 1 GB is refused
+with SQLSTATE 54000 before it is fetched. Copy a larger file to the server and
+read it from a local path, which is read as it goes. `read_arrow` binds its
+column definition list by position only, with exactly as many columns as the
+file has fields; it cannot skip a field.
 
 | Type | Arrow export | Parquet export | Arrow import | Parquet import |
 | --- | --- | --- | --- | --- |

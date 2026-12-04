@@ -42,7 +42,7 @@ while IFS=$'\t' read -r _n _p _c _r _m _f; do
 	F_MD5[$_n]="$_m"
 	F_FACTS[$_n]="$_f"
 done < <(python3 "$PGC_SRCDIR/test/arrow_codec_fixtures.py" "$FX" 2>"$PGC_WORKDIR/codec_fixtures.err")
-check "premise: the fixture generator wrote all 46 files" "${#F_PATH[@]}" "46"
+check "premise: the fixture generator wrote all 48 files" "${#F_PATH[@]}" "48"
 
 # fact NAME KEY -> the value of KEY in the facts the generator read from the file
 fact() {
