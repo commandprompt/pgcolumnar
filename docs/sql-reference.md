@@ -1133,9 +1133,12 @@ buffer is refused with `XX001` when it claims an uncompressed length below `-1`
 or above 1 GB. It is refused too when its compressed bytes cannot produce the
 length it claims, or do not decompress to exactly that length. A claim is also
 refused when it is longer than what its column can read for the batch's rows.
-The limit is rounded up to a multiple of 64 bytes. This check runs before anything is
-decompressed, so a small file cannot make the server allocate gigabytes for a
-few rows. A buffer that no column reads is not decompressed.
+The limit is rounded up to a multiple of 64 bytes. Each buffer's claim is
+checked before that buffer is decompressed, so a small file cannot make the
+server allocate gigabytes for a few rows. An offsets or views buffer is
+decompressed while the bounds are computed, because the bound on the buffer
+after it is read from it. Every other buffer is decompressed only after every
+claim in the batch has passed. A buffer that no column reads is not decompressed.
 
 A dictionary-encoded column is decoded to its values, for any value type the
 target column accepts. The index can be an `int8`, `int16`, `int32` or
