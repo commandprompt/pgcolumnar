@@ -3142,4 +3142,7 @@ guard_tests 931
 # reclaim, and no crash, each beside its heap control where heap has one. test_am_contracts.py keeps its count: its
 # refusal test becomes test_create_index_concurrently_leaves_a_valid_index. By collection over the cluster files (the
 # complement of NO_CLUSTER, as ci.yml derives it).
-cluster_tests 8197
+# cluster_tests 8197 -> 8203 for the #2341 review: 6 in test_index_concurrently.py, compact_rewrite and recluster
+# run by hand while a concurrent build is held in validate (the verb waits, the build fails 40P01 and leaves its index
+# invalid, the table keeps its rows). By collection.
+cluster_tests 8203

@@ -395,6 +395,27 @@ def _delvis(dsn, t):
             s.close()
 
 
+def _rwcic(dsn, t, verb_sql):
+    """The shell's rwcic(): a rewrite verb run by hand while the build is held in
+    validate. -> held|verb waiting|build|validity|verb|live rows before|after"""
+    before = _one(dsn, f"SELECT count(*) FROM {t}")
+    cic, rw = Sess(dsn, "cic"), Sess(dsn, "rw")
+    try:
+        cic.run("SET pgcolumnar.validate_hold_ms = 4000")
+        cic.err = None  # the shell's session keeps going past a refused SET, as here
+        cic.start(f"CREATE INDEX CONCURRENTLY {t}_i ON {t} (k)")
+        h1 = _held(dsn, "cic")
+        rw.start(verb_sql)
+        w1 = _waiting(dsn, "other", "rw")
+        cic.join()
+        rw.join()
+        return (f"{h1}|{w1}|{cic.outcome()}|{_indexes_of(dsn, t)}|{rw.outcome()}|"
+                f"{before}|{_one(dsn, f'SELECT count(*) FROM {t}')}")
+    finally:
+        cic.close()
+        rw.close()
+
+
 def _gated(dsn, t, ddl, window):
     """The shell's gated(): DDL held in phase 1 while WINDOW commits."""
     gate = _gate(dsn)
@@ -674,6 +695,10 @@ def ic(pgc_cluster):
         r["pt"] = f"{ddl}|{idx}|{cc}"
         r["pt ans"] = (f"rebuilt {new}|{_pt_answer(dsn, IOS, PT_K)}|{_pt_answer(dsn, IOS, PT_V)}|{_pt_answer(dsn, IXS, PT_R)}")
         r["pt seq"] = f"rebuilt 6|3|{_one(dsn, PT_K, SEQ)}|3|{_one(dsn, PT_V, SEQ)}|3|{_one(dsn, PT_R, SEQ)}"
+        for verb, sql in (("compact_rewrite", "SELECT pgcolumnar.compact_rewrite('rw_compact_rewrite', 0.0)"),
+                          ("recluster", "SELECT pgcolumnar.recluster('rw_recluster', 'v')")):
+            _fresh(dsn, f"rw_{verb}", "pgcolumnar")
+            r[("rw", verb)] = _rwcic(dsn, f"rw_{verb}", sql).split("|")
         r["crashes"] = _crashes(pgc_cluster) - crashes_before
         yield r
     finally:
@@ -951,6 +976,30 @@ def test_reindex_partitioned(ic, expect):
 def test_reindex_partitioned_answers(ic, expect):
     expect.text(ic["pt ans"], ic["pt seq"],
                 "the partition indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a seq scan does, index-only and by fetch (md5)")
+
+
+# ---- a rewrite verb run by hand during a concurrent build ----------------------------------
+
+VERBS = ["compact_rewrite", "recluster"]
+
+
+@pytest.mark.parametrize("verb", VERBS)
+def test_rewrite_during_build_waits(ic, expect, verb):
+    expect.text("|".join(ic[("rw", verb)][0:2]), "held|waiting",
+                f"premise: the build is held in validate while a {verb} run by hand waits for the table's lock")
+
+
+@pytest.mark.parametrize("verb", VERBS)
+def test_rewrite_during_build_deadlocks(ic, expect, verb):
+    expect.text("|".join(ic[("rw", verb)][2:5]), f"40P01|rw_{verb}_i:false|ok",
+                f"a {verb} run by hand during a concurrent build deadlocks with it: the build fails (40P01) "
+                f"and leaves its index invalid, and the {verb} succeeds")
+
+
+@pytest.mark.parametrize("verb", VERBS)
+def test_rewrite_during_build_keeps_rows(ic, expect, verb):
+    expect.text("|".join(ic[("rw", verb)][5:7]), "17143|17143",
+                f"the table keeps its live rows across a {verb} that deadlocked with a concurrent build")
 
 
 def test_no_crash_during_the_concurrent_builds(ic, expect):

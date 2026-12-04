@@ -1220,6 +1220,12 @@ therefore still be cheaper as a scan.
   maintained. A leftover unique index still refuses duplicates of its key, and
   every insert still takes its key lock. PostgreSQL checks uniqueness on such an
   index on heap too. Drop it with `DROP INDEX CONCURRENTLY`, whether or not you try again.
+  Do not run `compact_rewrite`, `recluster` or another verb that takes `SHARE UPDATE
+  EXCLUSIVE` by hand while a concurrent build runs on the same table. The verb waits
+  for the build's lock while its statement holds a snapshot, and the build then waits
+  for that snapshot, so the two deadlock. One of them fails with `40P01`. When the
+  verb began waiting first, the build is the one that fails, and it leaves an invalid
+  index behind. `VACUUM` and the maintenance daemon do not have this problem.
   Partial block-range index builds are not supported.
 
 ## Constraints on the import path

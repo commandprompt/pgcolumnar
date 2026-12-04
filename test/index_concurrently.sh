@@ -703,6 +703,44 @@ check_text "the partition indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a
 	"rebuilt $PT_NEW|$(pt_answer "$IOS" "$PT_K")|$(pt_answer "$IOS" "$PT_V")|$(pt_answer "$IXS" "$PT_R")" \
 	"rebuilt 6|3|$(q "$SEQ $PT_K" | tail -1)|3|$(q "$SEQ $PT_V" | tail -1)|3|$(q "$SEQ $PT_R" | tail -1)"
 
+# ---- a rewrite verb run by hand during a concurrent build ----------------------------------
+#
+# compact_rewrite and recluster are function calls: the statement holds a snapshot while
+# it waits for SHARE UPDATE EXCLUSIVE, which the build holds. After validate the build
+# waits for that snapshot (WaitForOlderSnapshots), so the two deadlock. The verb began
+# waiting first, while the build was held in validate, and its one deadlock check found
+# no cycle. The build's check, a deadlock_timeout after it starts waiting, finds one, so
+# the build is the side that fails. VACUUM and the maintenance daemon are left out of
+# that wait by core; a verb run by hand is not. Columnar only: heap has no such verb.
+rwcic() {	# rwcic TABLE VERB_SQL -> held|verb waiting|build|validity|verb|live rows before|after
+	local t="$1" tok before h1 w1
+	before="$(q "SELECT count(*) FROM $t")"
+	sess_open cic; sess_open rw
+	sess_send cic "SET pgcolumnar.validate_hold_ms = 4000; CREATE INDEX CONCURRENTLY ${t}_i ON $t (k);"
+	tok="$(sess_mark cic)"
+	h1="$(held cic)"
+	sess_send rw "$2"
+	w1="$(waiting other rw)"
+	sess_wait cic "$tok" 1200 || echo "-- the DDL did not finish on $t" >&2
+	sess_run rw "SELECT 1;"
+	echo "$h1|$w1|$(sess_err cic)|$(indexes_of "$t")|$(sess_err rw)|$before|$(q "SELECT count(*) FROM $t")"
+	sess_close cic; sess_close rw
+}
+for verb in compact_rewrite recluster; do
+	fresh "rw_$verb" pgcolumnar
+	case "$verb" in
+		compact_rewrite) sql="SELECT pgcolumnar.compact_rewrite('rw_$verb', 0.0);" ;;
+		recluster) sql="SELECT pgcolumnar.recluster('rw_$verb', 'v');" ;;
+	esac
+	RW="$(rwcic "rw_$verb" "$sql")"
+	check "premise: the build is held in validate while a $verb run by hand waits for the table's lock" \
+		"$(cut -d'|' -f1-2 <<<"$RW")" "held|waiting"
+	check "a $verb run by hand during a concurrent build deadlocks with it: the build fails (40P01) and leaves its index invalid, and the $verb succeeds" \
+		"$(cut -d'|' -f3-5 <<<"$RW")" "40P01|rw_${verb}_i:false|ok"
+	check "the table keeps its live rows across a $verb that deadlocked with a concurrent build" \
+		"$(cut -d'|' -f6-7 <<<"$RW")" "17143|17143"
+done
+
 check "no backend terminated by signal during the scenarios" "$(( $(crashes) - crashes_before ))" "0"
 
 pgc_summary
