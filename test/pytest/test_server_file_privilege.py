@@ -51,6 +51,7 @@ ENTRIES = [  # label, the server-file role it must be gated by, the call
     ("read_parquet", "pg_read_server_files", "SELECT * FROM pgcolumnar.read_parquet('{nope}') AS t(id int)"),
     ("parquet_schema", "pg_read_server_files", "SELECT * FROM pgcolumnar.parquet_schema('{nope}')"),
     ("import_arrow", "pg_read_server_files", "SELECT pgcolumnar.import_arrow('imp_target'::regclass, '{nope}')"),
+    ("read_arrow", "pg_read_server_files", "SELECT * FROM pgcolumnar.read_arrow('{nope}') AS t(id int)"),
     ("file_split_offsets", "pg_read_server_files", "SELECT pgcolumnar.file_split_offsets('{nope}', 2)"),
     ("parallel_copy", "pg_read_server_files", "SELECT pgcolumnar.parallel_copy('imp_target'::regclass, '{nope}', 2)"),
     ("parquet_fdw_scan", "pg_read_server_files", "SELECT * FROM ft"),
@@ -78,6 +79,7 @@ REFUSED = [  # name, label: the role with nothing is refused by the gate
     ("no role is refused by the pg_read_server_files gate: read_parquet", "read_parquet"),
     ("no role is refused by the pg_read_server_files gate: parquet_schema", "parquet_schema"),
     ("no role is refused by the pg_read_server_files gate: import_arrow", "import_arrow"),
+    ("no role is refused by the pg_read_server_files gate: read_arrow", "read_arrow"),
     ("no role is refused by the pg_read_server_files gate: file_split_offsets", "file_split_offsets"),
     ("no role is refused by the pg_read_server_files gate: parallel_copy", "parallel_copy"),
     ("no role is refused by the pg_read_server_files gate: parquet_fdw_scan", "parquet_fdw_scan"),
@@ -105,6 +107,7 @@ PASSED = [  # name, label: the role holding both server-file roles gets past it
     ("the pg_read_server_files role gets past the gate: read_parquet", "read_parquet"),
     ("the pg_read_server_files role gets past the gate: parquet_schema", "parquet_schema"),
     ("the pg_read_server_files role gets past the gate: import_arrow", "import_arrow"),
+    ("the pg_read_server_files role gets past the gate: read_arrow", "read_arrow"),
     ("the pg_read_server_files role gets past the gate: file_split_offsets", "file_split_offsets"),
     ("the pg_read_server_files role gets past the gate: parallel_copy", "parallel_copy"),
     ("the pg_read_server_files role gets past the gate: parquet_fdw_scan", "parquet_fdw_scan"),
@@ -139,12 +142,13 @@ COVERED = [  # name, function
     ("server-file function is covered by the boundary test: parallel_copy", "parallel_copy"),
     ("server-file function is covered by the boundary test: parallel_export_parquet", "parallel_export_parquet"),
     ("server-file function is covered by the boundary test: parquet_schema", "parquet_schema"),
+    ("server-file function is covered by the boundary test: read_arrow", "read_arrow"),
     ("server-file function is covered by the boundary test: read_avro_manifest", "read_avro_manifest"),
     ("server-file function is covered by the boundary test: read_manifest_list", "read_manifest_list"),
     ("server-file function is covered by the boundary test: read_parquet", "read_parquet"),
     ("server-file function is covered by the boundary test: tier_partition", "tier_partition"),
 ]
-KNOWN_FILE_FUNCTIONS = "export_arrow export_parquet file_split_offsets iceberg_current_snapshot iceberg_data_files iceberg_scan import_arrow import_parquet parallel_copy parallel_export_parquet parquet_schema read_avro_manifest read_manifest_list read_parquet tier_partition".split()
+KNOWN_FILE_FUNCTIONS = "export_arrow export_parquet file_split_offsets iceberg_current_snapshot iceberg_data_files iceberg_scan import_arrow import_parquet parallel_copy parallel_export_parquet parquet_schema read_arrow read_avro_manifest read_manifest_list read_parquet tier_partition".split()
 # Functions that take a path as text but read and write no file, so they have no
 # gate. Each is named with its reason, and a test below asserts it.
 #   path_glob_matches  compares a glob with a path as strings, over a tree in

@@ -119,9 +119,11 @@ check "parallel_export_parquet refuses SELECT of a table the caller cannot read"
 	"$(denied_as t_files "SELECT pgcolumnar.parallel_export_parquet('victim'::regclass, '$pex_out', 2);")" "denied"
 
 # ---- #1886: the INSERT check runs before the remote-URL refusal ---------------
-# Both loaders refuse a URL (0A000), but only after the table ACL. A caller with
-# no INSERT on the table gets the same 42501 for a URL as for a local path, so the
-# error order is the same in import_arrow and parallel_copy. outcome_as shows the
+# parallel_copy refuses a URL (0A000), and import_arrow reads one through the
+# object-store module (#2121), each only after the table ACL. A caller with no
+# INSERT on the table gets the same 42501 for a URL as for a local path, so the
+# error order is the same in import_arrow and parallel_copy, and import_arrow
+# fetches nothing for such a caller. outcome_as shows the
 # SQLSTATE and message the server gave, or the value when the statement succeeded.
 outcome_as() {	# role sql -> "SQLSTATE message" or the value
 	local out

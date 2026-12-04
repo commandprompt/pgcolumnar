@@ -28,7 +28,7 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 # Functions that take no relation, by name, each with its reason in the shell twin.
 EXEMPT = {"columnar_handler", "parquet_fdw_handler", "parquet_fdw_validator", "iceberg_fdw_handler",
-          "iceberg_fdw_validator", "iceberg_catalog_fdw_validator", "parquet_schema", "read_parquet",
+          "iceberg_fdw_validator", "iceberg_catalog_fdw_validator", "parquet_schema", "read_parquet", "read_arrow",
           "file_split_offsets", "iceberg_current_snapshot", "iceberg_data_files", "iceberg_scan",
           "iceberg_rest_table_location", "iceberg_rest_scan", "iceberg_rest_namespaces", "iceberg_rest_namespace_levels",
           "iceberg_rest_tables", "read_avro_manifest", "read_manifest_list", "row_tid",

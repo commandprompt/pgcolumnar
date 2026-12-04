@@ -51,11 +51,14 @@ SUITES=(
 	analyze_stats
 	approx_aggregates
 	arrow_export
+	arrow_file_format
 	arrow_import
 	arrow_import_codec
 	arrow_import_layouts
 	arrow_nested
 	arrow_nested_import
+	arrow_read
+	arrow_remote
 	audit
 	autovacuum
 	autovacuum_expire
@@ -746,6 +749,11 @@ runs_alone() {
 		# an interrupted run leaves behind, and runs objstore_module against each.
 		# It moves the module for the same reason and must be alone for it.
 		objstore_stash_recovery) return 0 ;;
+		# arrow_remote moves the module aside for its module-absent arm (#2121).
+		# Run beside the others it took the module from arrow_import and
+		# objstore_sink_write on #2343's CI (a7c6146f). A guard in
+		# test_suite_accounting.py keeps every such suite in this list.
+		arrow_remote) return 0 ;;
 		*) is_timing_suite "$1" ;;
 	esac
 }
