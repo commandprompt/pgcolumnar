@@ -139,6 +139,7 @@ SUITES=(
 	iceberg_rest_server
 	iceberg_rest_vended
 	iceberg_scan
+	import_constraints
 	import_deferred
 	import_exclusion
 	import_export_privilege

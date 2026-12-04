@@ -618,6 +618,26 @@ extern void PgColumnarIndexInsertRow(PgColumnarIndexInsertState *st, Relation re
 extern void PgColumnarIndexInsertEnd(PgColumnarIndexInsertState *st);
 extern bool PgColumnarRelationHasIndexes(Relation rel);
 
+/*
+ * The row checks of an INSERT for the importers (#2364): the stored generated
+ * columns, NOT NULL and CHECK, and the partition constraint, applied by the
+ * executor on a ResultRelInfo of the target. Begin returns NULL for a relation
+ * with nothing to check, and Row and End accept that NULL.
+ */
+typedef struct PgColumnarImportCheckState
+{
+	EState	   *estate;
+	ResultRelInfo *rri;
+	bool		generated;		/* has a stored generated column */
+	bool		constraints;	/* has a constraint, as CopyFrom tests it */
+	bool		partition;		/* is a partition */
+}			PgColumnarImportCheckState;
+
+extern PgColumnarImportCheckState *PgColumnarImportCheckBegin(Relation rel);
+extern void PgColumnarImportCheckRow(PgColumnarImportCheckState *st,
+									 TupleTableSlot *slot);
+extern void PgColumnarImportCheckEnd(PgColumnarImportCheckState *st);
+
 
 /* a contiguous run of all-visible row numbers (gap 28 phase 3), and the row
  * group that holds it, whose chunk-group lock VACUUM takes to set it (#2268) */
@@ -645,6 +665,7 @@ extern bool pgcolumnar_enable_end_truncation;
 extern void PgColumnarRequireTableOwner(Relation rel);
 extern void PgColumnarRequireTableOwnerByOid(Oid relid);
 extern void PgColumnarRefusePartitioned(Oid relid);
+extern void PgColumnarRefusePartitionedImport(Oid relid);
 extern void PgColumnarCopyForCluster(Relation OldTable, Relation NewTable,
 									 Relation OldIndex, double *num_tuples,
 									 double *tups_vacuumed);

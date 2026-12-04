@@ -1089,6 +1089,16 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply `NOT NULL`,
+  `CHECK` and the partition constraint to each row, as an `INSERT` does (#2364).
+  They stored a row an `INSERT` refuses with 23502 or 23514. A row imported into
+  a partition outside its bound was then pruned from every query through the
+  parent. A stored generated column kept the file's value; it is now computed
+  from its expression. A violating row fails the call with the `INSERT`'s error
+  and DETAIL, and nothing from the call is stored. A `NOT ENFORCED` `CHECK` is
+  not applied. docs/limitations.md. `test/import_constraints.sh` and
+  `test_import_constraints.py`.
+
 - `pgcolumnar.stats`, `sort_status`, `maintenance_due`, `analyze` and `expire`
   refuse a partitioned table with `42809`, say it is a partitioned table, and hint
   to call them on each partition, naming `pg_partition_tree` (#2337). The first
@@ -1105,6 +1115,16 @@ true until the next version shipped.
   every partition of it may be one. `add_projection` now checks ownership before
   the relation's type, as `drop_projection` does: a role that does not own the
   table was told whether it was columnar.
+
+- `pgcolumnar.read_projection` and `reconstruct_via_projection` refuse a
+  partitioned table the same way, and `import_arrow` refuses one as
+  `import_parquet` does, with `42809`, "cannot import into relation" and the
+  detail that it has no storage of its own, plus a hint that names
+  `pg_partition_tree` and the `INSERT ... SELECT` from `read_arrow` that routes
+  each row to its partition (#2352). Each said only that the relation was "not a
+  columnar table". `read_projection` and `reconstruct_via_projection` now check
+  SELECT before the relation's type, so a role that may not read the table is no
+  longer told whether it is columnar.
 
 - A `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `PREPARE TRANSACTION` or `ROLLBACK
   TO SAVEPOINT` that ends an aborted transaction block no longer aborts the

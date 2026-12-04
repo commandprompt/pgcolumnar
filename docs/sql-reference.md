@@ -742,6 +742,10 @@ Return a projection's stored rows as text, for verification. They are for
 inspection and testing, not for query use. Only superusers can call them unless
 granted.
 
+Each checks SELECT on `rel` before anything else about it. A partitioned table
+is refused with `42809` and a hint to call the function on each partition, as
+the maintenance functions refuse one (#2352).
+
 ## Import and export
 
 These functions read and write Arrow IPC files and Parquet files. `export_arrow`
@@ -1150,6 +1154,11 @@ rows inserted.
 before it is read, and one larger than 1 GB is refused with `54000` before it
 is fetched. The function checks INSERT on `rel` first, so a caller without
 INSERT gets `42501` for a URL too, and nothing is fetched.
+
+A partitioned table is refused with `42809`, as `import_parquet` refuses one,
+because it has no storage of its own (#2352). The hint names `pg_partition_tree`,
+and `INSERT INTO` the table from `read_arrow`, which routes each row to its
+partition.
 
 The file can be in the IPC stream format or in the IPC file format, which
 starts and ends with `ARROW1`; `export_arrow` writes both. Feather v2 is the

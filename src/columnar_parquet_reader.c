@@ -6632,6 +6632,7 @@ typedef struct PqInsertSinkArg
 	Relation	rel;
 	CommandId	cid;
 	PgColumnarIndexInsertState *indexes;	/* NULL when the table has none */
+	PgColumnarImportCheckState *checks; /* INSERT's row checks (#2364) */
 }			PqInsertSinkArg;
 
 static void
@@ -6639,6 +6640,11 @@ pq_insert_sink(TupleTableSlot *slot, void *arg)
 {
 	PqInsertSinkArg *a = (PqInsertSinkArg *) arg;
 
+	/*
+	 * The checks an INSERT makes before it writes the row: NOT NULL, CHECK,
+	 * the partition constraint and the stored generated columns (#2364).
+	 */
+	PgColumnarImportCheckRow(a->checks, slot);
 	table_tuple_insert(a->rel, slot, a->cid, 0, NULL);
 
 	/*
@@ -7294,6 +7300,7 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 	sinkarg.cid = GetCurrentCommandId(true);
 	sinkarg.indexes = PgColumnarRelationHasIndexes(rel)
 		? PgColumnarIndexInsertBegin(rel, true) : NULL;
+	sinkarg.checks = PgColumnarImportCheckBegin(rel);
 	/* insert every resolved file's rows; the per-file decode is bounded by
 	 * fileCtx. Each file is bound against the target's descriptor, so a directory
 	 * whose files disagree with the table errors rather than importing garbage. */
@@ -7315,6 +7322,7 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 
 	if (sinkarg.indexes != NULL)
 		PgColumnarIndexInsertEnd(sinkarg.indexes);
+	PgColumnarImportCheckEnd(sinkarg.checks);
 
 	ExecDropSingleTupleTableSlot(slot);
 	/*

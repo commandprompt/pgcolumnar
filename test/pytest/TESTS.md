@@ -454,6 +454,8 @@ behaviour, the source of that number is named.
 - [406. test_trigger_buffered_rows.py: a row trigger deletes or updates a row its own statement inserted](#406-test_trigger_buffered_rowspy-a-row-trigger-deletes-or-updates-a-row-its-own-statement-inserted)
 - [407. test_utility_aborted_block.py: COMMIT or ROLLBACK of an aborted transaction block passes through the utility hook](#407-test_utility_aborted_blockpy-commit-or-rollback-of-an-aborted-transaction-block-passes-through-the-utility-hook)
 - [408. test_system_columns.py: xmin, xmax, cmin and cmax on a columnar table](#408-test_system_columnspy-xmin-xmax-cmin-and-cmax-on-a-columnar-table)
+- [409. test_partitioned_entry_points.py: read_projection, reconstruct_via_projection and import_arrow refuse a partitioned table with a hint](#409-test_partitioned_entry_pointspy-read_projection-reconstruct_via_projection-and-import_arrow-refuse-a-partitioned-table-with-a-hint)
+- [410. test_import_constraints.py: import_arrow and import_parquet apply NOT NULL, CHECK and the partition constraint](#410-test_import_constraintspy-import_arrow-and-import_parquet-apply-not-null-check-and-the-partition-constraint)
 
 ## 1. How to read a test in here
 
@@ -17921,3 +17923,56 @@ The heap controls, the two tripwires and the crash count are never red, because 
 | `test_delete_returning_on_heap_premise` | premise: on heap, DELETE ... RETURNING xmax gives the deleting transaction's id |
 | `test_delete_returning_on_columnar` | on columnar, DELETE ... RETURNING xmin gives heap's value, and xmax 0 where heap gives the deleter's id |
 | `test_no_backend_crashed_reading_system_columns` | no backend was terminated by a signal while reading system columns |
+
+## 409. test_partitioned_entry_points.py: read_projection, reconstruct_via_projection and import_arrow refuse a partitioned table with a hint
+
+Fourteen tests added to `test_partitioned_entry_points.py`, two parameters each of the four `test_verb_*` tests and six new tests, the twins of the checks the same change adds to `test/partitioned_entry_points.sh`, by the same names (#2352). The suite now holds 98 checks. `read_projection` and `reconstruct_via_projection` answered a partitioned table with 42809 "is not a columnar table" and no hint, and checked the relation's type before SELECT. They now check SELECT, then refuse a partitioned table with the helper the verbs of #2348 use: 42809, "is a partitioned table", the DETAIL and the `pg_partition_tree` hint. Their EXECUTE is revoked from PUBLIC, so the peon role is granted it, and its refusal is the SELECT check. `import_arrow` answered "is not a columnar table" too. It now refuses a partitioned table as `import_parquet` does, 42809 "cannot import into relation" with the DETAIL "It has no storage of its own.", and a hint that says to import into each partition, names `pg_partition_tree` over the schema-qualified table, and names the `INSERT` from `pgcolumnar.read_arrow` that routes each row to its partition. Its privilege arm uses a role that holds `pg_read_server_files` and may not insert into the table, which reaches its INSERT check. A plain heap table keeps the old refusals with no partition hint. The checks on a parent `USING pgcolumnar` run from 17.
+
+Removal proof, in both harnesses on PG 18 with assertions, with the same names red in each. Main's source reddens the 6 refusal arms and the 2 projection privilege arms. Each projection reader without its refusal reddens its 2 refusal arms, and its refusal moved ahead of its SELECT check reddens its privilege arm. `import_arrow` without its refusal, with the refusal's hint dropped, or with the refusal testing for a partitioned index, reddens its 2 refusal arms. Its refusal moved ahead of its INSERT check reddens its privilege arm. A refusal that refuses every non-columnar relation reddens `import_arrow`'s plain-heap arm, and the shared helper doing the same reddens the 2 projection readers' plain-heap arms.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_verb_refuses_a_partitioned_table[verb]` (two more parameters: read_projection, reconstruct_via_projection) | VERB on a partitioned table is refused with 42809, naming it partitioned, with a hint to call it on each partition |
+| `test_verb_privilege_comes_first[verb]` (two more parameters: read_projection, reconstruct_via_projection) | a role that may not use the partitioned table gets 42501 from VERB, not the partition hint |
+| `test_verb_keeps_its_refusal_of_a_plain_heap_table[verb]` (two more parameters: read_projection, reconstruct_via_projection) | VERB on a plain heap table keeps its 42809 refusal, with no partition hint |
+| `test_verb_refuses_a_parent_using_pgcolumnar[verb]` (two more parameters: read_projection, reconstruct_via_projection) | VERB on a parent USING pgcolumnar is refused the same way |
+| `test_import_arrow_reads_the_partition_file` | premise: the Arrow file of the partition q1 imports its 1000 rows into a columnar table |
+| `test_import_arrow_refuses_a_partitioned_table` | import_arrow on a partitioned table is refused as import_parquet refuses it, 42809 with no storage of its own, with a hint at its partitions and read_arrow |
+| `test_import_arrow_privilege_comes_first` | a role that may read server files but not insert into the partitioned table gets 42501 from import_arrow, not the partition hint |
+| `test_import_arrow_keeps_its_refusal_of_a_plain_heap_table` | import_arrow on a plain heap table keeps its 42809 refusal as not a columnar table, with no partition hint |
+| `test_read_arrow_routes_the_rows` | premise: read_arrow routes the file's rows to the partition of q, as the hint says |
+| `test_import_arrow_refuses_a_parent_using_pgcolumnar` | import_arrow on a parent USING pgcolumnar is refused the same way |
+
+## 410. test_import_constraints.py: import_arrow and import_parquet apply NOT NULL, CHECK and the partition constraint
+
+The twin of `test/import_constraints.sh`, by the same names (#2364). Both importers wrote each row with `table_tuple_insert` and nothing before it, so a row an ordinary `INSERT` refuses with 23502 or 23514 was stored: a NULL in a `NOT NULL` column, a value outside a `CHECK`, a row outside the bound of the partition it was imported into, which queries through the parent then prune. A stored generated column kept the file's value. Each row now goes through `ExecComputeStoredGenerated`, `ExecConstraints` and `ExecPartitionCheck` on a `ResultRelInfo` of the target, on the conditions `CopyFrom` uses, before it is written.
+
+The bad file's first row satisfies every constraint and its second breaks each one, so a check of the first row only passes it, and a refused import that kept the first row shows it. For each kind the oracle is an ordinary `INSERT` of the second row into the same table, compared as SQLSTATE, message, DETAIL and the table's row count after: `NOT NULL`, a column `CHECK`, a two-column `CHECK`, a `CHECK` added `NOT VALID`, a `NO INHERIT` `CHECK`, a partition, a partition whose own bound admits the row and whose parent's does not, and (`import_parquet` only) a heap table. A role that may insert into the table and not read it gets the same DETAIL. A domain-typed column is refused by both importers before a row is read. On PostgreSQL 18 a `NOT ENFORCED` `CHECK` is not applied and a `NOT NULL ... NOT VALID` is; those six checks decline on 15 to 17. The good file then imports into every table, and its rows in the two partitions are visible through their parents.
+
+Removal proof, PG 18, both harnesses, the same names red: main's importers (d7956d1a) redden 23 checks (21 on PG 15). Mutants of `PgColumnarImportCheckRow`, each red by the same names in both harnesses: `ExecPartitionCheck` dropped reddens the four partition refusals and the two parent-visibility arms. `ExecConstraints` replaced by a NOT NULL-only loop reddens the 13 `CHECK` and `NOT VALID` refusals and the two DETAIL arms. The checks applied to the first row of each call only reddens all 23. Every `CHECK` evaluated, `NOT ENFORCED` ones too, reddens the two `ne` arms. `ExecComputeStoredGenerated` dropped reddens the two generated-column arms. The inserted columns not set in the range table reddens the two DETAIL arms. The partition check inverted reddens the four partition refusals, the two good-file arms and the two parent-visibility arms.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_bad_file_rows` | premise: the bad file's first row satisfies every constraint and its second breaks them |
+| `test_nv_holds_a_row_its_constraint_does_not` | premise: nv holds a row its NOT VALID constraint does not hold for, and the constraint is not validated |
+| `test_ni_is_no_inherit` | premise: ni's constraint is NO INHERIT |
+| `test_an_insert_of_the_bad_row_is_refused[t]` | premise: an ordinary INSERT of the bad row into T is refused (nn, ck, mc, nv, ni, b1, s11, hp) |
+| `test_s11_is_refused_by_its_parents_bound` | premise: an ordinary INSERT into s11 is refused by the bound of its parent s1, not its own |
+| `test_import_refuses_the_bad_row_as_insert_does[t-imp]` | import_IMP into T refuses the bad row as an INSERT does, and stores nothing |
+| `test_import_parquet_into_a_heap_table_refuses_the_bad_row` | import_parquet into a heap table refuses the bad row as an INSERT does, and stores nothing |
+| `test_an_insert_by_an_insert_only_role_shows_the_row` | premise: an INSERT by a role that may insert into nn and not read it shows the failing row |
+| `test_import_by_an_insert_only_role_shows_the_same_detail[imp]` | import_IMP by that role refuses the bad row with the same DETAIL as its INSERT |
+| `test_a_domain_typed_column_is_refused[imp]` | import_IMP refuses a domain-typed column before reading a row |
+| `test_an_insert_into_a_not_enforced_check_succeeds` | premise: an ordinary INSERT of the bad row into ne, whose CHECK is NOT ENFORCED, succeeds |
+| `test_an_insert_into_a_not_valid_not_null_is_refused` | premise: an ordinary INSERT of the bad row into nnv, whose NOT NULL is NOT VALID, is refused |
+| `test_import_into_a_not_enforced_check_stores_both_rows[imp]` | import_IMP into ne stores both rows, as its CHECK is NOT ENFORCED |
+| `test_import_into_a_not_valid_not_null_refuses_the_bad_row[imp]` | import_IMP into nnv refuses the bad row as an INSERT does, and stores nothing |
+| `test_an_insert_computes_the_generated_column` | premise: an ordinary INSERT of the bad file's rows into gh computes w as 50 and -99 |
+| `test_import_computes_the_generated_column[imp]` | import_IMP into g computes the stored generated column, as INSERT does |
+| `test_the_good_file_imports_into_every_table[imp]` | import_IMP of the good file stores both rows in every constrained table |
+| `test_the_partition_rows_are_visible_through_the_parents[imp]` | the rows import_IMP stored in b1 and s11 are visible through their parents b and s |
+| `test_the_good_file_imports_into_a_heap_table` | import_parquet of the good file into a heap table with a CHECK stores both rows |

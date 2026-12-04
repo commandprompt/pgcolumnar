@@ -402,7 +402,7 @@
 # steps, six orders and two fork masks, by collection over NO_CLUSTER: 931 tests collected.
 # guard_tests 931 -> 932 for #2343's CI: test_suite_accounting.py checks that every suite that moves
 # pgcolumnar_objstore.so is in runs_alone, by collection over NO_CLUSTER: 932 tests collected.
-# guard_tests 934 -> 936: test_every_table_row_is_whole and its removal proof, test_a_split_row_is_caught (#2366).
+# restated by jdatcmd onto aa8ad63f: 934 + 2 (this branch's guard tests) = 936.
 guard_tests 936
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
@@ -3189,4 +3189,7 @@ guard_tests 936
 # restated by jdatcmd onto d7956d1a: 8702 + 27 (this branch's tests) = 8729.
 # restated by jdatcmd onto 94d4f97f: 8729 + 34 (this branch's tests) = 8763.
 # restated by jdatcmd onto 7f7b6222: 8763 + 105 (this branch's tests) = 8868.
-cluster_tests 8874
+# restated by jdatcmd onto c138fc3e: 8868 + 14 (this branch's tests) = 8882.
+# restated by jdatcmd onto 946ff4bf: 8882 + 46 (this branch's tests) = 8928.
+# restated by jdatcmd onto aa8ad63f: 8928 + 6 (this branch's tests) = 8934.
+cluster_tests 8934

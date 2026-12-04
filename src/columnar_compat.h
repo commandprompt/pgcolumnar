@@ -583,6 +583,8 @@ PgColumnarReindexRelation(Oid relid, int flags)
 		(v)->requiredPerms = 0; \
 		(rte)->perminfoindex = 1; \
 	} while (0)
+/* the columns an insert writes, which ExecConstraints shows in its DETAIL (#2364) */
+#define COLUMNAR_RTE_SET_INSERTED_COLS(rte, v, cols) ((v)->insertedCols = (cols))
 #else
 #define COLUMNAR_RTE_PERMINFO_DECL(v) void *v = NULL
 #define COLUMNAR_RTE_PERMINFO_INIT(rte, v, oid) \
@@ -590,6 +592,7 @@ PgColumnarReindexRelation(Oid relid, int flags)
 		(void) (v); \
 		(rte)->requiredPerms = 0; \
 	} while (0)
+#define COLUMNAR_RTE_SET_INSERTED_COLS(rte, v, cols) ((rte)->insertedCols = (cols))
 #endif
 
 #if PG_VERSION_NUM >= 180000
