@@ -4554,6 +4554,7 @@ typedef struct ArrowInsertArg
 	Relation	rel;
 	TupleTableSlot *slot;
 	PgColumnarIndexInsertState *indexes;
+	PgColumnarImportCheckState *checks; /* INSERT's row checks (#2364) */
 	CommandId	cid;
 	int		   *live;
 	int			ncols;
@@ -4579,6 +4580,12 @@ arrow_insert_row(void *arg, Datum *values, bool *isnull)
 		slot->tts_isnull[ia->live[i]] = isnull[i];
 	}
 	ExecStoreVirtualTuple(slot);
+
+	/*
+	 * The checks an INSERT makes before it writes the row: NOT NULL, CHECK,
+	 * the partition constraint and the stored generated columns (#2364).
+	 */
+	PgColumnarImportCheckRow(ia->checks, slot);
 	table_tuple_insert(ia->rel, slot, ia->cid, 0, NULL);
 
 	/*
@@ -4736,6 +4743,7 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 		? PgColumnarIndexInsertBegin(rel, true) : NULL;
 	ia.live = live;
 	ia.ncols = ncols;
+	ia.checks = PgColumnarImportCheckBegin(rel);
 
 	total = arrow_read_rows(&src, tops, ncols, colnames, true,
 							arrow_insert_row, &ia, &nsTrunc);
@@ -4743,6 +4751,7 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 	arrow_src_close(&src);
 	if (ia.indexes != NULL)
 		PgColumnarIndexInsertEnd(ia.indexes);
+	PgColumnarImportCheckEnd(ia.checks);
 
 	ExecDropSingleTupleTableSlot(ia.slot);
 	/*

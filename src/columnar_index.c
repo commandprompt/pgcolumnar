@@ -63,9 +63,11 @@
 #include "columnar.h"
 
 #include "access/genam.h"
+#include "access/sysattr.h"
 #include "access/table.h"
 #include "catalog/index.h"
 #include "executor/executor.h"
+#include "executor/nodeModifyTable.h"
 #include "nodes/execnodes.h"
 #include "utils/rel.h"
 #include "commands/trigger.h"
@@ -287,4 +289,108 @@ bool
 PgColumnarRelationHasIndexes(Relation rel)
 {
 	return RelationGetIndexList(rel) != NIL;
+}
+
+/*
+ * The row checks of an INSERT, for the importers (#2364).
+ *
+ * table_tuple_insert writes the row and checks nothing: NOT NULL, CHECK and the
+ * partition constraint are the executor's, applied by ExecInsert and by CopyFrom
+ * before they call it, and a stored generated column is computed there too. The
+ * importers had none of it, so a row an INSERT refuses with 23502 or 23514 was
+ * stored, and a row imported into a partition outside its bound was pruned from
+ * every query through the parent.
+ *
+ * This applies what CopyFrom applies, in its order and on the same condition:
+ * the generated columns when the relation has a stored one, ExecConstraints when
+ * it has any constraint, and ExecPartitionCheck when it is a partition. The
+ * checks are core's, so a NOT ENFORCED CHECK is skipped, a NOT VALID one is
+ * applied to the new row, and a partition's constraint carries its ancestors'
+ * bounds, each exactly as INSERT does. A relation with none of these gets no
+ * state at all and the import pays nothing per row.
+ *
+ * Unique and exclusion constraints stay with PgColumnarIndexInsertRow, which
+ * runs after the row is written, as ExecInsertIndexTuples does after
+ * table_tuple_insert.
+ */
+PgColumnarImportCheckState *
+PgColumnarImportCheckBegin(Relation rel)
+{
+	TupleConstr *constr = RelationGetDescr(rel)->constr;
+	bool		generated = constr != NULL && constr->has_generated_stored;
+	bool		partition = rel->rd_rel->relispartition;
+	PgColumnarImportCheckState *st;
+	RangeTblEntry *rte;
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	Bitmapset  *cols = NULL;
+	int			i;
+
+	COLUMNAR_RTE_PERMINFO_DECL(perm);
+
+	if (constr == NULL && !partition)
+		return NULL;
+
+	st = palloc0(sizeof(PgColumnarImportCheckState));
+	st->constraints = constr != NULL;
+	st->generated = generated;
+	st->partition = partition;
+	st->estate = CreateExecutorState();
+
+	/*
+	 * The range table is what ExecConstraints reads the inserted columns from
+	 * when it builds the DETAIL: a caller who may insert the columns but not
+	 * read them is shown the row, as an INSERT shows it. Every live column is
+	 * inserted. No permission is requested here; the importer has checked its
+	 * caller's.
+	 */
+	for (i = 0; i < tupdesc->natts; i++)
+		if (!TupleDescAttr(tupdesc, i)->attisdropped)
+			cols = bms_add_member(cols, i + 1 - FirstLowInvalidHeapAttributeNumber);
+
+	rte = makeNode(RangeTblEntry);
+	rte->rtekind = RTE_RELATION;
+	rte->relid = RelationGetRelid(rel);
+	rte->relkind = rel->rd_rel->relkind;
+	rte->rellockmode = RowExclusiveLock;
+	COLUMNAR_RTE_PERMINFO_INIT(rte, perm, RelationGetRelid(rel));
+	COLUMNAR_RTE_SET_INSERTED_COLS(rte, perm, cols);
+	COLUMNAR_EXEC_INIT_RANGE_TABLE(st->estate, rte, perm);
+
+	st->rri = makeNode(ResultRelInfo);
+	InitResultRelInfo(st->rri, rel, 1, NULL, 0);
+	st->estate->es_opened_result_relations =
+		lappend(st->estate->es_opened_result_relations, st->rri);
+
+	return st;
+}
+
+/*
+ * PgColumnarImportCheckRow
+ *		Compute the slot's stored generated columns and refuse it, with INSERT's
+ *		SQLSTATE, message and DETAIL, if it breaks a constraint. Called on every
+ *		row, before table_tuple_insert.
+ */
+void
+PgColumnarImportCheckRow(PgColumnarImportCheckState *st, TupleTableSlot *slot)
+{
+	if (st == NULL)
+		return;
+
+	if (st->generated)
+		ExecComputeStoredGenerated(st->rri, st->estate, slot, CMD_INSERT);
+	if (st->constraints)
+		ExecConstraints(st->rri, slot, st->estate);
+	if (st->partition)
+		ExecPartitionCheck(st->rri, slot, st->estate, true);
+	ResetPerTupleExprContext(st->estate);
+}
+
+void
+PgColumnarImportCheckEnd(PgColumnarImportCheckState *st)
+{
+	if (st == NULL)
+		return;
+	ExecCloseResultRelations(st->estate);
+	FreeExecutorState(st->estate);
+	pfree(st);
 }

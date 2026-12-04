@@ -1238,9 +1238,25 @@ therefore still be cheaper as a scan.
 
 ## Constraints on the import path
 
-`pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` maintain each index on
-the target. They also apply the unique constraints and the exclusion constraints.
-An import therefore cannot reach a state that an ordinary `INSERT` would refuse.
+`pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply to each row the
+checks an ordinary `INSERT` applies before it writes the row, as `COPY FROM` does.
+They compute each stored generated column from its expression, so the file's
+value for that column is not used. They then apply `NOT NULL` and each `CHECK`
+constraint. When the target is a partition, they apply its partition constraint,
+which includes the bounds of the partitions above it. A row that breaks one of
+them fails the whole call with the `INSERT`'s error, 23502 or 23514, and the same
+DETAIL naming the row. Nothing from the call is stored. A `CHECK` declared
+`NOT ENFORCED` (PostgreSQL 18) is not applied, and a constraint added `NOT VALID`
+is applied to the new rows, as for an `INSERT` (#2364).
+
+The importers also maintain each index on the target, and they apply the unique
+constraints and the exclusion constraints. A foreign key on the target is
+checked only when the target has an index, because the check is queued by the
+index maintenance. `BEFORE` row triggers do not fire on the import path, and
+`AFTER` row triggers fire only when the target has an index. A column of a
+domain type is refused by both importers before a row is read, so no domain
+constraint is bypassed.
+
 The import path defers a deferrable constraint to the commit, as ordinary DML
 does. An import can therefore break uniqueness for a short time in the middle and
 still be correct at the end. Such an import commits, and the server does not
