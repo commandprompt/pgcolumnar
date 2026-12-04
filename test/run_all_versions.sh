@@ -143,6 +143,7 @@ SUITES=(
 	import_deferred
 	import_exclusion
 	import_export_privilege
+	import_triggers
 	index_am_support
 	index_concurrently
 	index_delete_liveness

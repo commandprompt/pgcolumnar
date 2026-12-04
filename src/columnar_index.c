@@ -1,7 +1,8 @@
 /*-------------------------------------------------------------------------
  *
  * pgcolumnar_index.c
- *		Index maintenance for callers that insert rows without an executor.
+ *		Index maintenance for callers that insert rows without an executor, and
+ *		the executor's INSERT path for the importers.
  *
  * PostgreSQL puts index maintenance in the executor, not in the table access
  * method: ExecInsertIndexTuples is what puts an entry in each index, and
@@ -16,14 +17,17 @@
  * (issue #153): an index scan over an imported table returned nothing, and a
  * unique index accepted the same key twice.
  *
- * The difference between the two callers is whether constraints are enforced,
- * and it is large enough that they take different routes rather than sharing
- * one with a flag.
+ * The difference between the two callers is whether the row is new, and it is
+ * large enough that they take different routes rather than sharing one with a
+ * flag.
  *
- * An import inserts genuinely new rows, so it enforces constraints, and it does
- * that by using the executor's own index maintenance: a real EState and
- * ResultRelInfo, ExecOpenIndices, ExecInsertIndexTuples and
- * ExecARInsertTriggers, inside an after-trigger query level of its own.
+ * An import inserts genuinely new rows, so it does what COPY FROM does with
+ * each one, through the executor's own functions on a real EState and
+ * ResultRelInfo of the target: the BEFORE ROW triggers, the stored generated
+ * columns, the constraints, the write, ExecInsertIndexTuples and
+ * ExecARInsertTriggers, inside an after-trigger query level of its own and
+ * between the statement triggers. That is PgColumnarImportBegin/Row/End, at
+ * the end of this file.
  *
  * That is not a stylistic preference. This file used to re-implement what the
  * executor does -- which indexes are ready, whether a partial index covers the
@@ -32,9 +36,12 @@
  * both that drift found late. Deferrable constraints (#168) were a third: the
  * hand-rolled path enforced them at insert time where the executor defers them
  * to commit, so an import that transiently collided with a row the same
- * transaction removed failed where an ordinary INSERT succeeded.
+ * transaction removed failed where an ordinary INSERT succeeded. A fourth was
+ * the triggers (#2367): ExecARInsertTriggers was called from the index
+ * maintenance, so a target with no index checked no foreign key and fired no
+ * AFTER ROW trigger, and nothing called the BEFORE ROW or statement triggers.
  *
- * Going through the executor fixes all three by not owning them.
+ * Going through the executor fixes them by not owning them.
  * ExecInsertIndexTuples picks UNIQUE_CHECK_PARTIAL for a non-immediate index by
  * itself and ExecARInsertTriggers queues the recheck, so deferral is core's
  * behaviour rather than ours to reproduce.
@@ -43,7 +50,7 @@
  * than misbehave quietly, which is how they were found:
  *
  *   slot->tts_tableOid   ExecInsertIndexTuples asserts the slot names its
- *                        relation; MakeSingleTupleTableSlot does not set it
+ *                        relation, and a trigger reads tableoid from it
  *   the relation's lock  a queued after-trigger event is fired at commit by
  *                        ExecGetTriggerResultRel, which reopens the relation
  *                        with NoLock on the assumption the queuing statement
@@ -51,10 +58,11 @@
  *
  * A rewrite is the other case: it moves rows that already satisfied every
  * constraint, and the row it is replacing is still visible while it does, so a
- * conflict check there would find the row against itself. It must enforce
- * nothing, and ExecInsertIndexTuples has no mode for that, so it keeps the
- * hand-rolled loop -- index_insert with UNIQUE_CHECK_NO, honouring partial
- * index predicates. That path stays deliberately, not by omission.
+ * conflict check there would find the row against itself, and a trigger must
+ * not see a row that was not inserted. It must enforce nothing, and
+ * ExecInsertIndexTuples has no mode for that, so it keeps the hand-rolled loop
+ * -- index_insert with UNIQUE_CHECK_NO, honouring partial index predicates.
+ * That path stays deliberately, not by omission.
  *
  * Written fresh for pgColumnar from the public PostgreSQL index API.
  *
@@ -75,60 +83,21 @@
 
 /*
  * PgColumnarIndexInsertBegin
- *		Prepare to maintain the relation's indexes for a run of inserted rows.
- *
- * enforceConstraints selects the route: an importer gets the executor's index
- * maintenance and an after-trigger query level, a rewrite gets the hand-rolled
- * loop that checks nothing. The caller must hold a lock on rel that permits
- * insertion, and -- when enforcing -- must keep holding it until commit, since
- * a deferred constraint queued here is fired after the caller has returned.
+ *		Prepare to maintain the relation's indexes for a run of rewritten rows,
+ *		checking nothing. The caller must hold a lock on rel that permits
+ *		insertion. The importers do not come here: PgColumnarImportBegin gives
+ *		them the executor's index maintenance.
  */
 PgColumnarIndexInsertState *
-PgColumnarIndexInsertBegin(Relation rel, bool enforceConstraints)
+PgColumnarIndexInsertBegin(Relation rel)
 {
 	PgColumnarIndexInsertState *st = palloc0(sizeof(PgColumnarIndexInsertState));
 	List	   *oids;
 	int			cap;
 	ListCell   *lc;
 
-	st->enforcing = enforceConstraints;
 	st->estate = CreateExecutorState();
 	st->slot = MakeSingleTupleTableSlot(RelationGetDescr(rel), &TTSOpsVirtual);
-
-	if (st->enforcing)
-	{
-		RangeTblEntry *rte = makeNode(RangeTblEntry);
-		COLUMNAR_RTE_PERMINFO_DECL(perm);
-
-		/*
-		 * The executor resolves a result relation through the range table, so
-		 * it needs one even though there is no query here. No permissions are
-		 * requested: the importer has already checked its caller's.
-		 */
-		rte->rtekind = RTE_RELATION;
-		rte->relid = RelationGetRelid(rel);
-		rte->relkind = rel->rd_rel->relkind;
-		rte->rellockmode = RowExclusiveLock;
-		COLUMNAR_RTE_PERMINFO_INIT(rte, perm, RelationGetRelid(rel));
-		COLUMNAR_EXEC_INIT_RANGE_TABLE(st->estate, rte, perm);
-
-		st->rri = makeNode(ResultRelInfo);
-		InitResultRelInfo(st->rri, rel, 1, NULL, 0);
-		ExecOpenIndices(st->rri, false);
-		st->estate->es_opened_result_relations =
-			lappend(st->estate->es_opened_result_relations, st->rri);
-
-		/*
-		 * The load gets an after-trigger query level of its own. Without one
-		 * there is no level for a deferred constraint's recheck to be queued
-		 * against, which is what made this path enforce deferrable constraints
-		 * immediately (#168).
-		 */
-		AfterTriggerBeginQuery();
-		st->queryLevel = true;
-
-		return st;
-	}
 
 	oids = RelationGetIndexList(rel);
 	cap = Max(list_length(oids), 1);
@@ -193,7 +162,7 @@ PgColumnarIndexInsertRow(PgColumnarIndexInsertState *st, Relation rel,
 	ItemPointerData tid;
 	int			i;
 
-	if (!st->enforcing && st->n == 0)
+	if (st->n == 0)
 		return;
 
 	PgColumnarRowNumberToItemPointer(rowNumber, &tid);
@@ -204,31 +173,6 @@ PgColumnarIndexInsertRow(PgColumnarIndexInsertState *st, Relation rel,
 	ExecStoreVirtualTuple(st->slot);
 	st->slot->tts_tid = tid;
 	econtext->ecxt_scantuple = st->slot;
-
-	if (st->enforcing)
-	{
-		List	   *recheck;
-
-		/*
-		 * ExecInsertIndexTuples asserts the slot names its own relation, and
-		 * MakeSingleTupleTableSlot leaves tts_tableOid invalid. On a non-assert
-		 * build the mismatch is silent rather than absent.
-		 */
-		st->slot->tts_tableOid = RelationGetRelid(rel);
-
-		recheck = COLUMNAR_EXEC_INSERT_INDEX_TUPLES(st->rri, st->slot, st->estate);
-
-		/*
-		 * A non-immediate index comes back in recheck rather than having been
-		 * checked; this is what turns it into a constraint event fired at
-		 * commit. It is also what makes an exclusion constraint and a partial
-		 * index correct here without this file knowing about either.
-		 */
-		ExecARInsertTriggers(st->estate, st->rri, st->slot, recheck, NULL);
-		list_free(recheck);
-		ResetPerTupleExprContext(st->estate);
-		return;
-	}
 
 	for (i = 0; i < st->n; i++)
 	{
@@ -257,20 +201,6 @@ PgColumnarIndexInsertEnd(PgColumnarIndexInsertState *st)
 {
 	int			i;
 
-	/*
-	 * Close the query level before anything it might reach is freed. Deferred
-	 * events survive this: they fire at commit against state the trigger
-	 * machinery builds for itself, which is why the importers must leave the
-	 * relation locked.
-	 */
-	if (st->queryLevel)
-	{
-		AfterTriggerEndQuery(st->estate);
-		st->queryLevel = false;
-	}
-	if (st->rri != NULL)
-		ExecCloseIndices(st->rri);
-
 	for (i = 0; i < st->n; i++)
 		index_close(st->rels[i], RowExclusiveLock);
 
@@ -281,45 +211,50 @@ PgColumnarIndexInsertEnd(PgColumnarIndexInsertState *st)
 }
 
 /*
- * PgColumnarRelationHasIndexes
- *		Does this relation have any index at all? Used by the importers to skip
- *		the machinery entirely on the common bulk-load-into-a-bare-table case.
+ * The INSERT path of the importers: what COPY FROM does with each row (#2364,
+ * #2367).
+ *
+ * table_tuple_insert writes the row and does nothing else. The triggers, the
+ * stored generated columns, NOT NULL, CHECK, the partition constraint, the
+ * index entries and the foreign keys are the executor's, applied by ExecInsert
+ * and by CopyFrom around that call. The importers had none of it but the index
+ * entries, and those came with ExecARInsertTriggers attached, so a target with
+ * no index checked no foreign key and fired no AFTER ROW trigger, and no
+ * target fired a BEFORE ROW or statement trigger.
+ *
+ * This does what CopyFrom does, in its order and on the same conditions:
+ *
+ *   Begin  an after-trigger query level, transition capture for a trigger
+ *          that has a REFERENCING NEW TABLE, ExecBSInsertTriggers
+ *   Row    ExecBRInsertTriggers, which may change the row or skip it;
+ *          ExecComputeStoredGenerated when the relation has a stored
+ *          generated column, ExecConstraints when it has any constraint,
+ *          ExecPartitionCheck when it is a partition; table_tuple_insert;
+ *          ExecInsertIndexTuples when it has an index; ExecARInsertTriggers,
+ *          which queues the AFTER ROW triggers, the foreign keys' checks and
+ *          a deferred unique or exclusion recheck
+ *   End    ExecASInsertTriggers, and the end of the query level, which fires
+ *          what was queued and is not deferred
+ *
+ * The functions are core's, so whatever decides whether a trigger fires -- its
+ * WHEN condition, ALTER TABLE ... DISABLE TRIGGER, session_replication_role --
+ * and whether a constraint applies -- NOT ENFORCED, NOT VALID, DEFERRABLE -- is
+ * decided as it is for COPY. A row a BEFORE trigger skips is not written and
+ * not counted. Importing into a partition names the partition, as COPY into it
+ * does: the row triggers it inherited fire, its parent's statement triggers do
+ * not.
+ *
+ * A relation with no trigger, no constraint and no index that is not a
+ * partition gets no state at all, and the import pays one test per row.
  */
-bool
-PgColumnarRelationHasIndexes(Relation rel)
-{
-	return RelationGetIndexList(rel) != NIL;
-}
-
-/*
- * The row checks of an INSERT, for the importers (#2364).
- *
- * table_tuple_insert writes the row and checks nothing: NOT NULL, CHECK and the
- * partition constraint are the executor's, applied by ExecInsert and by CopyFrom
- * before they call it, and a stored generated column is computed there too. The
- * importers had none of it, so a row an INSERT refuses with 23502 or 23514 was
- * stored, and a row imported into a partition outside its bound was pruned from
- * every query through the parent.
- *
- * This applies what CopyFrom applies, in its order and on the same condition:
- * the generated columns when the relation has a stored one, ExecConstraints when
- * it has any constraint, and ExecPartitionCheck when it is a partition. The
- * checks are core's, so a NOT ENFORCED CHECK is skipped, a NOT VALID one is
- * applied to the new row, and a partition's constraint carries its ancestors'
- * bounds, each exactly as INSERT does. A relation with none of these gets no
- * state at all and the import pays nothing per row.
- *
- * Unique and exclusion constraints stay with PgColumnarIndexInsertRow, which
- * runs after the row is written, as ExecInsertIndexTuples does after
- * table_tuple_insert.
- */
-PgColumnarImportCheckState *
-PgColumnarImportCheckBegin(Relation rel)
+PgColumnarImportState *
+PgColumnarImportBegin(Relation rel)
 {
 	TupleConstr *constr = RelationGetDescr(rel)->constr;
-	bool		generated = constr != NULL && constr->has_generated_stored;
 	bool		partition = rel->rd_rel->relispartition;
-	PgColumnarImportCheckState *st;
+	bool		indexes = RelationGetIndexList(rel) != NIL;
+	TriggerDesc *trigdesc = rel->trigdesc;
+	PgColumnarImportState *st;
 	RangeTblEntry *rte;
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 	Bitmapset  *cols = NULL;
@@ -327,12 +262,12 @@ PgColumnarImportCheckBegin(Relation rel)
 
 	COLUMNAR_RTE_PERMINFO_DECL(perm);
 
-	if (constr == NULL && !partition)
+	if (constr == NULL && !partition && !indexes && trigdesc == NULL)
 		return NULL;
 
-	st = palloc0(sizeof(PgColumnarImportCheckState));
+	st = palloc0(sizeof(PgColumnarImportState));
 	st->constraints = constr != NULL;
-	st->generated = generated;
+	st->generated = constr != NULL && constr->has_generated_stored;
 	st->partition = partition;
 	st->estate = CreateExecutorState();
 
@@ -360,21 +295,54 @@ PgColumnarImportCheckBegin(Relation rel)
 	InitResultRelInfo(st->rri, rel, 1, NULL, 0);
 	st->estate->es_opened_result_relations =
 		lappend(st->estate->es_opened_result_relations, st->rri);
+	if (indexes)
+		ExecOpenIndices(st->rri, false);
+	st->beforeRow = st->rri->ri_TrigDesc != NULL &&
+		st->rri->ri_TrigDesc->trig_insert_before_row;
+
+	/*
+	 * The load gets an after-trigger query level of its own, as COPY does.
+	 * Without one there is no level for a deferred constraint's recheck to be
+	 * queued against, which is what made this path enforce deferrable
+	 * constraints immediately (#168), and the AFTER triggers would fire with
+	 * the statement that called the importer rather than with the import.
+	 */
+	AfterTriggerBeginQuery();
+	st->transition = MakeTransitionCaptureState(rel->trigdesc,
+												RelationGetRelid(rel),
+												CMD_INSERT);
+	ExecBSInsertTriggers(st->estate, st->rri);
 
 	return st;
 }
 
 /*
- * PgColumnarImportCheckRow
- *		Compute the slot's stored generated columns and refuse it, with INSERT's
- *		SQLSTATE, message and DETAIL, if it breaks a constraint. Called on every
- *		row, before table_tuple_insert.
+ * PgColumnarImportRow
+ *		Insert one row as COPY FROM does, the slot holding the file's values.
+ *		Returns false when a BEFORE ROW trigger skipped it: nothing is written
+ *		and the caller does not count it. A row that breaks a constraint is
+ *		refused with INSERT's SQLSTATE, message and DETAIL.
  */
-void
-PgColumnarImportCheckRow(PgColumnarImportCheckState *st, TupleTableSlot *slot)
+bool
+PgColumnarImportRow(PgColumnarImportState *st, Relation rel,
+					TupleTableSlot *slot, CommandId cid)
 {
+	List	   *recheck = NIL;
+
 	if (st == NULL)
-		return;
+	{
+		table_tuple_insert(rel, slot, cid, 0, NULL);
+		return true;
+	}
+
+	/* a trigger reads tableoid from the slot, and the index code asserts it */
+	slot->tts_tableOid = RelationGetRelid(rel);
+
+	if (st->beforeRow && !ExecBRInsertTriggers(st->estate, st->rri, slot))
+	{
+		ResetPerTupleExprContext(st->estate);
+		return false;
+	}
 
 	if (st->generated)
 		ExecComputeStoredGenerated(st->rri, st->estate, slot, CMD_INSERT);
@@ -382,14 +350,49 @@ PgColumnarImportCheckRow(PgColumnarImportCheckState *st, TupleTableSlot *slot)
 		ExecConstraints(st->rri, slot, st->estate);
 	if (st->partition)
 		ExecPartitionCheck(st->rri, slot, st->estate, true);
+
+	table_tuple_insert(rel, slot, cid, 0, NULL);
+
+	/*
+	 * A non-immediate index comes back in recheck rather than having been
+	 * checked; ExecARInsertTriggers turns it into a constraint event fired at
+	 * commit. It is also what makes an exclusion constraint and a partial index
+	 * correct here without this file knowing about either.
+	 */
+	if (st->rri->ri_NumIndices > 0)
+		recheck = COLUMNAR_EXEC_INSERT_INDEX_TUPLES(st->rri, slot, st->estate);
+	ExecARInsertTriggers(st->estate, st->rri, slot, recheck, st->transition);
+	list_free(recheck);
+
+	/*
+	 * Last, not first: a BEFORE trigger's new row lives in the per-tuple
+	 * memory until it has been written, indexed and queued.
+	 */
 	ResetPerTupleExprContext(st->estate);
+	return true;
 }
 
+/*
+ * PgColumnarImportEnd
+ *		Fire the AFTER STATEMENT triggers and what the rows queued, then free
+ *		the state. Deferred events survive this: they fire at commit against
+ *		state the trigger machinery builds for itself, which is why the
+ *		importers leave the relation locked.
+ */
 void
-PgColumnarImportCheckEnd(PgColumnarImportCheckState *st)
+PgColumnarImportEnd(PgColumnarImportState *st)
 {
 	if (st == NULL)
 		return;
+	ExecASInsertTriggers(st->estate, st->rri, st->transition);
+	AfterTriggerEndQuery(st->estate);
+
+	/*
+	 * Firing a row trigger made slots in the tuple table that pin the
+	 * relation's descriptor; without this the transaction ends with "resource
+	 * was not closed: TupleDesc" (#2367). CopyFrom's teardown, in its order.
+	 */
+	ExecResetTupleTable(st->estate->es_tupleTable, false);
 	ExecCloseResultRelations(st->estate);
 	FreeExecutorState(st->estate);
 	pfree(st);
