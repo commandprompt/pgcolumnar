@@ -3513,28 +3513,84 @@ imp_decompress(ImpNeed *c, int b, uint8 *dst)
 						b, len)));
 }
 
-/* -> the last of the count + 1 offsets in buffer b, decompressing it early,
- * or 0 when it is too short or negative: imp_check_bounds refuses those */
-static int64
-imp_offsets_last(ImpNeed *c, int b, int64 count)
+/* -> buffer b decompressed early, after its claim is checked, or NULL when
+ * it is absent or empty */
+static const uint8 *
+imp_early(ImpNeed *c, int b, int64 *len)
 {
-	int64		len;
-	int32		last;
-	const uint8 *p;
-
+	*len = 0;
 	if (b < 0 || b >= c->nbuffers)
-		return 0;
-	len = imp_claim(c, b);
-	if (len == 0 || (uint64) count + 1 > (uint64) (len / 4))
-		return 0;
+		return NULL;
+	*len = imp_claim(c, b);
+	if (*len == 0)
+		return NULL;
 	if (c->early[b] == NULL)
 	{
-		c->early[b] = MemoryContextAllocHuge(CurrentMemoryContext, (Size) len);
+		c->early[b] = MemoryContextAllocHuge(CurrentMemoryContext, (Size) *len);
 		imp_decompress(c, b, c->early[b]);
 	}
-	p = c->early[b];
-	memcpy(&last, p + count * 4, 4);
+	return c->early[b];
+}
+
+/* -> the last of the count + 1 offsets, `width` bytes each (4, or 8 for the
+ * large layouts, #2119), in buffer b, decompressing it early; or 0 when it
+ * is too short or negative: imp_check_bounds refuses those */
+static int64
+imp_offsets_last(ImpNeed *c, int b, int64 count, int width)
+{
+	int64		len;
+	int64		last;
+	const uint8 *p = imp_early(c, b, &len);
+
+	if (p == NULL || (uint64) count + 1 > (uint64) (len / width))
+		return 0;
+	if (width == 8)
+		memcpy(&last, p + count * 8, 8);
+	else
+	{
+		int32		v;
+
+		memcpy(&v, p + count * 4, 4);
+		last = v;
+	}
 	return Max(last, 0);
+}
+
+/*
+ * A view column's variadic data buffers (#2119): each is read up to the end
+ * of the furthest value any of the count views places in it. The views
+ * buffer is decompressed early, after its own bound (count x 16). A view
+ * that is inline (12 bytes or fewer), negative, or names a buffer out of
+ * range adds nothing: imp_check_bounds refuses the last two.
+ */
+static void
+imp_need_views(ImpNeed *c, ImpNode *n, int64 count)
+{
+	int64		len;
+	const uint8 *p = imp_early(c, n->dataBuf, &len);
+	int64		i;
+
+	for (i = 0; i < n->viewNBufs; i++)
+		imp_need_add(c, n->viewFirstBuf + (int) i, 0, 1);	/* each is read */
+	if (p == NULL)
+		return;
+	if ((uint64) count > (uint64) (len / 16))
+		count = len / 16;		/* imp_check_bounds refuses the short buffer */
+	for (i = 0; i < count; i++)
+	{
+		int32		vlen;
+		int32		vbuf;
+		int32		voff;
+
+		memcpy(&vlen, p + i * 16, 4);
+		if (vlen <= 12)
+			continue;
+		memcpy(&vbuf, p + i * 16 + 8, 4);
+		memcpy(&voff, p + i * 16 + 12, 4);
+		if (vbuf < 0 || vbuf >= n->viewNBufs || voff < 0)
+			continue;
+		imp_need_add(c, n->viewFirstBuf + vbuf, (int64) voff + vlen, 1);
+	}
 }
 
 /* record what node n reads, count values, from each of its buffers */
@@ -3546,6 +3602,14 @@ imp_need_node(ImpNeed *c, ImpNode *n, int64 count)
 
 	if (count < 0)
 		return;					/* imp_check_bounds refuses it */
+	if (n->isRee)
+	{
+		/* run ends, then one value per run, as the batch's field nodes say
+		 * (#2119); its own length is checked against them later */
+		imp_need_add(c, n->reeEndsBuf, n->reeRuns, n->reeWidth);
+		imp_need_node(c, n->reeValues, n->reeValuesLen);
+		return;
+	}
 	imp_need_add(c, n->validBuf, count, 0);
 	if (n->isDict)
 	{
@@ -3559,14 +3623,20 @@ imp_need_node(ImpNeed *c, ImpNode *n, int64 count)
 				imp_need_node(c, &n->children[k], count);
 			break;
 		case A_LIST:
-			imp_need_add(c, n->offBuf, count < PG_INT64_MAX ? count + 1 : count, 4);
-			last = imp_offsets_last(c, n->offBuf, count);
+			imp_need_add(c, n->offBuf, count < PG_INT64_MAX ? count + 1 : count, n->offWidth);
+			last = imp_offsets_last(c, n->offBuf, count, n->offWidth);
 			imp_need_node(c, &n->children[0], last);
 			break;
 		case A_UTF8:
 		case A_BINARY:
-			imp_need_add(c, n->offBuf, count < PG_INT64_MAX ? count + 1 : count, 4);
-			last = imp_offsets_last(c, n->offBuf, count);
+			if (n->isView)
+			{
+				imp_need_add(c, n->dataBuf, count, 16);
+				imp_need_views(c, n, count);
+				break;
+			}
+			imp_need_add(c, n->offBuf, count < PG_INT64_MAX ? count + 1 : count, n->offWidth);
+			last = imp_offsets_last(c, n->offBuf, count, n->offWidth);
 			imp_need_add(c, n->dataBuf, last, 1);
 			break;
 		case A_BOOL:
@@ -3577,6 +3647,25 @@ imp_need_node(ImpNeed *c, ImpNode *n, int64 count)
 				imp_need_add(c, n->dataBuf, count, n->width);
 			break;
 	}
+}
+
+/*
+ * The number of buffers the RecordBatch or DictionaryBatch table at `rb`
+ * lists. The batch's buffers are numbered (imp_assign_buffers) before
+ * imp_read_buffers runs, because its bound on each compressed buffer reads
+ * those numbers, and since #2119 they depend on the batch: a view column's
+ * variadic buffer count moves every buffer after it.
+ */
+static uint32
+imp_batch_nbuffers(const uint8 *meta, uint32 metaLen, uint32 rb)
+{
+	uint32		pos = pgc_fb_field(meta, metaLen, rb, 2);	/* buffers */
+	uint32		vec = pos ? pgc_fb_indirect(meta, metaLen, pos) : 0;
+	uint32		n = vec ? fbr_u32(meta, metaLen, vec) : 0;
+
+	if ((uint64) n * 16 > metaLen)
+		IMPORT_CORRUPT("buffer count larger than the metadata");
+	return n;
 }
 
 /*
@@ -3793,7 +3882,19 @@ imp_load_dictionary(ImpNode *tops, int ncols, const uint8 *meta, uint32 metaLen,
 		int			nr = 0;
 
 		foreach(lc, found)
-			roots[nr++] = ((ImpNode *) lfirst(lc))->dictValues;
+		{
+			ImpNode    *vn = ((ImpNode *) lfirst(lc))->dictValues;
+			ImpAssign	st;
+
+			/* number the value tree's buffers for this batch (#2119), before
+			 * imp_read_buffers bounds each buffer by what its field reads */
+			imp_assign_init(&st, meta, metaLen, rb, imp_batch_nbuffers(meta, metaLen, rb));
+			imp_assign_buffers(vn, &st);
+			imp_assign_finish(&st);
+			if ((int) imp_batch_nbuffers(meta, metaLen, rb) < st.buf)
+				IMPORT_CORRUPT("too few buffers for the dictionary's type");
+			roots[nr++] = vn;
+		}
 		dbody = imp_read_buffers(meta, metaLen, rb, body, bodyLength,
 								 roots, nr, length, &bufOff, &bufLen, &nbuffers);
 		pfree(roots);
@@ -3806,14 +3907,8 @@ imp_load_dictionary(ImpNode *tops, int ncols, const uint8 *meta, uint32 metaLen,
 		int64		base;
 		int64		k;
 		MemoryContext old;
-		ImpAssign	st;
 
-		/* number the value tree's buffers for this batch (#2119) */
-		imp_assign_init(&st, meta, metaLen, rb, nbuffers);
-		imp_assign_buffers(vn, &st);
-		imp_assign_finish(&st);
-		if ((int) nbuffers < st.buf)
-			IMPORT_CORRUPT("too few buffers for the dictionary's type");
+		/* its buffers were numbered before imp_read_buffers, above */
 		imp_check_bounds(vn, dbody, bufOff, bufLen, (int) nbuffers, length);
 		if (!isDelta)
 		{
@@ -4149,6 +4244,18 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 
 				for (i = 0; i < ncols; i++)
 					roots[i] = &tops[i];
+				/* number the buffers and field nodes for this batch (#2119),
+				 * before imp_read_buffers bounds each buffer by what its
+				 * field reads */
+				{
+					ImpAssign	st;
+
+					imp_assign_init(&st, meta, metaLen, hdr, imp_batch_nbuffers(meta, metaLen, hdr));
+					for (i = 0; i < ncols; i++)
+						imp_assign_buffers(&tops[i], &st);
+					imp_assign_finish(&st);
+					totalBuffers = st.buf;
+				}
 				rbody = imp_read_buffers(meta, metaLen, hdr, body, bodyLength,
 										 roots, ncols, nrows,
 										 &bufOff, &bufLen, &nbuffers);
@@ -4158,16 +4265,6 @@ pgcolumnar_import_arrow(PG_FUNCTION_ARGS)
 					if (body)
 						pfree(body);
 					body = rbody;
-				}
-				/* number the buffers and field nodes for this batch (#2119) */
-				{
-					ImpAssign	st;
-
-					imp_assign_init(&st, meta, metaLen, hdr, nbuffers);
-					for (i = 0; i < ncols; i++)
-						imp_assign_buffers(&tops[i], &st);
-					imp_assign_finish(&st);
-					totalBuffers = st.buf;
 				}
 				if ((int) nbuffers < totalBuffers)
 					IMPORT_CORRUPT("too few buffers for the schema");

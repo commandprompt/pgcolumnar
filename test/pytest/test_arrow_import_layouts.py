@@ -176,7 +176,7 @@ def _arm(conn, fixtures, expect, fixture):
 def test_layout_generator_wrote_every_file(fixtures, expect):
     if _pyarrow(expect) is None:
         return
-    expect.text(str(len(fixtures)), "34", "premise: the fixture generator wrote all 34 files")
+    expect.text(str(len(fixtures)), "50", "premise: the fixture generator wrote all 50 files")
 
 
 def test_premise_baselines(conn, fixtures, expect):
@@ -328,6 +328,58 @@ def test_spec_ree(conn, fixtures, expect):
                 "a run-end encoded [1,1,2] imports as three rows 1, 1 and 2 (#2119)")
 
 
+# ---- compressed bodies (#2342 after #2340's field bound) -----------------------------------------
+def test_premise_compressed_codecs(fixtures, expect):
+    if _pyarrow(expect) is None:
+        return
+    got = " ".join(f"{_fact(fixtures, f + '_zstd', 'codec')} {_fact(fixtures, f + '_lz4', 'codec')}"
+                   for f in ("large_strings", "views", "large_lists", "ree"))
+    expect.text(got, "ZSTD LZ4_FRAME ZSTD LZ4_FRAME ZSTD LZ4_FRAME ZSTD LZ4_FRAME",
+                "premise: the compressed layout files are ZSTD and LZ4_FRAME, one of each per layout")
+
+
+def _compressed(conn, fixtures, expect, layout):
+    """-> (the ZSTD and LZ4_FRAME files' imports, their baseline's import under each)."""
+    if _pyarrow(expect) is None:
+        return None
+    base = _import(conn, fixtures, _fact(fixtures, layout + "_zstd", "base"))
+    got = (f"zstd {_import(conn, fixtures, layout + '_zstd')} "
+           f"lz4 {_import(conn, fixtures, layout + '_lz4')}")
+    return got, f"zstd {base} lz4 {base}"
+
+
+def test_compressed_large_strings(conn, fixtures, expect):
+    r = _compressed(conn, fixtures, expect, "large_strings")
+    if r:
+        expect.text(r[0], r[1],
+                    "large_string and large_binary columns with a ZSTD or LZ4_FRAME body import as their 32-bit"
+                    " baseline does (#2342)")
+
+
+def test_compressed_views(conn, fixtures, expect):
+    r = _compressed(conn, fixtures, expect, "views")
+    if r:
+        expect.text(r[0], r[1],
+                    "string_view and binary_view columns with a ZSTD or LZ4_FRAME body import as their baseline"
+                    " does (#2342)")
+
+
+def test_compressed_large_lists(conn, fixtures, expect):
+    r = _compressed(conn, fixtures, expect, "large_lists")
+    if r:
+        expect.text(r[0], r[1],
+                    "large_list<int32>, list<large_string> and large_list<string_view> with a ZSTD or LZ4_FRAME"
+                    " body import as their list baseline does (#2342)")
+
+
+def test_compressed_ree(conn, fixtures, expect):
+    r = _compressed(conn, fixtures, expect, "ree")
+    if r:
+        expect.text(r[0], r[1],
+                    "run-end encoded columns with a ZSTD or LZ4_FRAME body import as their plain baseline does"
+                    " (#2342)")
+
+
 # ---- layouts still not read -----------------------------------------------------------------
 def test_list_view_refused(conn, fixtures, expect):
     if _pyarrow(expect) is None:
@@ -365,6 +417,52 @@ BAD = {
     "bad_ree_runs": f"XX001 {M} run end buffer too small for the run count|0",
     "bad_ree_length": f"XX001 {M} a run-end encoded array of 1099511627776 values where its parent holds 6|0",
 }
+
+
+# A compressed buffer that claims more than its field reads: 2^28 bytes under
+# ZSTD, 2^20 under LZ4_FRAME, each within its codec's ratio bound (#2342).
+def _over(conn, fixtures, expect, layout, buf):
+    """-> (both codecs' outcomes, the refusal naming buffer buf under each)."""
+    if _pyarrow(expect) is None:
+        return None
+    want = (f"zstd XX001 {M} compressed buffer {buf} claims an uncompressed length of 268435456 bytes, more than"
+            f" its field can use|0 lz4 XX001 {M} compressed buffer {buf} claims an uncompressed length of 1048576"
+            f" bytes, more than its field can use|0")
+    got = (f"zstd {_import(conn, fixtures, 'over_' + layout + '_zstd')} "
+           f"lz4 {_import(conn, fixtures, 'over_' + layout + '_lz4')}")
+    return got, want
+
+
+def test_over_claim_large(conn, fixtures, expect):
+    r = _over(conn, fixtures, expect, "large", 4)
+    if r:
+        expect.text(r[0], r[1],
+                    "a 4-row large_string column whose data buffer claims more than its last int64 offset is"
+                    " refused with XX001, under ZSTD and LZ4_FRAME (#2342)")
+
+
+def test_over_claim_view(conn, fixtures, expect):
+    r = _over(conn, fixtures, expect, "view", 4)
+    if r:
+        expect.text(r[0], r[1],
+                    "a 4-row string_view column whose variadic data buffer claims more than its views reach is"
+                    " refused with XX001, under ZSTD and LZ4_FRAME (#2342)")
+
+
+def test_over_claim_large_list(conn, fixtures, expect):
+    r = _over(conn, fixtures, expect, "large_list", 5)
+    if r:
+        expect.text(r[0], r[1],
+                    "a 4-row large_list column whose element buffer claims more than its last int64 offset is"
+                    " refused with XX001, under ZSTD and LZ4_FRAME (#2342)")
+
+
+def test_over_claim_ree(conn, fixtures, expect):
+    r = _over(conn, fixtures, expect, "ree", 5)
+    if r:
+        expect.text(r[0], r[1],
+                    "a run-end encoded column whose values buffer claims more than its runs is refused with"
+                    " XX001, under ZSTD and LZ4_FRAME (#2342)")
 
 
 def _bad(conn, fixtures, expect, fixture):

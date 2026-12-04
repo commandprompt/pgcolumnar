@@ -3160,4 +3160,7 @@ guard_tests 931
 # cluster_tests 8332 -> 8335 for the #2340 re-review: 3 in test_arrow_import_codec.py, two LZ4_FRAME over-claims (a
 # 4-row int64 column, and 8 int64 columns) and their premise. By collection.
 # restated after the merge of #2340's head cbb3b02e (main adff2e31): 8335 + 38 = 8373.
-cluster_tests 8373
+# cluster_tests 8373 -> 8382 for #2342 after #2340's field bound: 9 in test_arrow_import_layouts.py, the compressed
+# codecs premise, each layout with a ZSTD and an LZ4_FRAME body (4 parameters), and an over-claim per layout under
+# both codecs (4 parameters). By collection.
+cluster_tests 8382

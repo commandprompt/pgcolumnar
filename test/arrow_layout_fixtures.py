@@ -41,7 +41,8 @@ import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 
 from arrow_codec_fixtures import (_field, _i64, _ind, _u32, read_messages,
-                                  write_messages)
+                                  relay, write_messages, zstd_rle_frames)
+import struct
 
 # the composite type the struct fixtures load into; each harness creates it
 PAIR_TYPE = "ail_pair"
@@ -90,9 +91,10 @@ def read_back(path):
 
 
 # ---- writers ----------------------------------------------------------------
-def write(path, batches, fmt="stream"):
+def write(path, batches, fmt="stream", compression=None):
     opener = ipc.new_file if fmt == "file" else ipc.new_stream
-    with opener(pa.OSFile(path, "wb"), batches[0].schema) as w:
+    opts = ipc.IpcWriteOptions(compression=compression)
+    with opener(pa.OSFile(path, "wb"), batches[0].schema, options=opts) as w:
         for b in batches:
             w.write_batch(b)
     os.chmod(path, 0o644)
@@ -115,7 +117,8 @@ def facts_of(path, base=None):
     t = read_back(path)
     f = ["format=%s" % ("file" if data[:6] == b"ARROW1" else "stream"),
          "batches=%d" % len(rbs),
-         "variadic=%s" % (",".join(str(v) for v in var) if var else "none")]
+         "variadic=%s" % (",".join(str(v) for v in var) if var else "none"),
+         "codec=%s" % ({0: "LZ4_FRAME", 1: "ZSTD"}.get(rbs[0].codec, "none") if rbs and getattr(rbs[0], "codec", None) is not None else "none")]
     for fld in t.schema:
         f.append("type.%s=%s" % (fld.name, str(fld.type).replace(" ", "")))
     if base is not None:
@@ -371,6 +374,19 @@ def main():
     write(p("ree_struct"), ree_struct_batches(True))
     emit("ree_struct", p("ree_struct"), PAIR_COLS, base="pair_plain")
 
+    # -- the same layouts with a compressed body (#2342 after #2340's field
+    # bound): ZSTD and LZ4_FRAME, each against its 32-bit baseline
+    for codec, tag in (("zstd", "zstd"), ("lz4", "lz4")):
+        write(p("large_strings_" + tag), strings_batches(pa.large_string(), pa.large_binary()),
+              compression=codec)
+        emit("large_strings_" + tag, p("large_strings_" + tag), STRINGS_COLS, base="strings")
+        write(p("views_" + tag), strings_batches(pa.string_view(), pa.binary_view()), compression=codec)
+        emit("views_" + tag, p("views_" + tag), STRINGS_COLS, base="strings")
+        write(p("large_lists_" + tag), ll, compression=codec)
+        emit("large_lists_" + tag, p("large_lists_" + tag), LISTS_COLS, base="lists")
+        write(p("ree_" + tag), ree_batches(True), compression=codec)
+        emit("ree_" + tag, p("ree_" + tag), REE_COLS, base="ree_plain")
+
     # -- the issue's two examples
     write(p("spec_large_string"), [pa.record_batch({
         "rid": pa.array([0, 1], pa.int64()),
@@ -380,6 +396,42 @@ def main():
         "rid": pa.array([0, 1, 2], pa.int64()),
         "r": pc.run_end_encode(pa.array([1, 1, 2], pa.int32()))})])
     emit("spec_ree", p("spec_ree"), "rid bigint, r int")
+
+    # -- a compressed buffer that claims more than its field reads (#2342, after
+    # #2340's field bound): one 4-row batch per layout, one buffer replaced by a
+    # frame of one repeated byte. Under ZSTD it claims 2^28 bytes, under
+    # LZ4_FRAME 2^20, each within its codec's ratio bound, so only what the
+    # field reads can refuse it. Buffers: rid validity 0, rid data 1, then:
+    #   large_string     validity 2, int64 offsets 3, data 4         (data, 4)
+    #   string_view      validity 2, views 3, variadic data 4        (variadic, 4)
+    #   large_list<int>  validity 2, int64 offsets 3, child 4, 5     (elements, 5)
+    #   ree<int32,int32> run ends 2, 3; values validity 4, data 5    (values, 5)
+    rid4c = pa.array(range(4), pa.int64())
+    over_src = {
+        "large": (pa.record_batch({"rid": rid4c, "s": pa.array(
+            ["hi", "exactly12chr", "an out-of-line value", "there"], pa.large_string())}),
+            "rid bigint, s text", 4),
+        "view": (pa.record_batch({"rid": rid4c, "s": pa.array(
+            ["hi", "exactly12chr", "an out-of-line value", "there"], pa.string_view())}),
+            "rid bigint, s text", 4),
+        "large_list": (pa.record_batch({"rid": rid4c, "a": pa.array(
+            [[1], [2, 3], [], [4]], pa.large_list(pa.int32()))}), "rid bigint, a int[]", 5),
+        "ree": (pa.record_batch({"rid": rid4c, "r": pc.run_end_encode(
+            pa.array([1, 1, 2, 2], pa.int32()))}), "rid bigint, r int", 5),
+    }
+    for layout, (batch, cols, which) in over_src.items():
+        for codec, size in (("zstd", 2**28), ("lz4", 2**20)):
+            name = "over_%s_%s" % (layout, codec)
+            write(p(name), [batch], compression=codec)
+            msgs = read_messages(open(p(name), "rb").read())
+            m = first_batch(msgs)
+            chunks = [bytes(m.body[off:off + ln]) for _, off, ln in m.buffers()]
+            frame = (zstd_rle_frames(1, size) if codec == "zstd"
+                     else pa.compress(b"\x01" * size, codec="lz4", asbytes=True))
+            chunks[which] = struct.pack("<q", size) + frame
+            relay(m, chunks)
+            write_messages(p(name), msgs)
+            emit(name, p(name), cols, malformed=True)
 
     # -- layouts still not read
     for name, t in (("list_view", pa.list_view(pa.int32())),

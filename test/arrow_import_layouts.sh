@@ -42,7 +42,7 @@ while IFS=$'\t' read -r _n _p _c _r _m _f; do
 	F_MD5[$_n]="$_m"
 	F_FACTS[$_n]="$_f"
 done < <(python3 "$PGC_SRCDIR/test/arrow_layout_fixtures.py" "$FX" 2>"$PGC_WORKDIR/layout_fixtures.err")
-check "premise: the fixture generator wrote all 34 files" "${#F_PATH[@]}" "34"
+check "premise: the fixture generator wrote all 50 files" "${#F_PATH[@]}" "50"
 
 # fact NAME KEY -> the value of KEY in the facts the generator read from the file
 fact() {
@@ -164,6 +164,27 @@ ai_arm "a struct whose fields are run-end encoded imports as its plain baseline 
 check "a run-end encoded [1,1,2] imports as three rows 1, 1 and 2 (#2119)" \
 	"$(ai_values spec_ree r)" "3|1,1,2"
 
+# ---- compressed bodies (#2342 after #2340's field bound) -----------------------------------
+# #2340 bounds each compressed buffer by what its field reads before anything is
+# decompressed. These layouts read their buffers differently: 64-bit offsets, a
+# view per value plus variadic data buffers, run ends and values as children.
+# Each file, compressed with ZSTD and with LZ4_FRAME, imports as its baseline does.
+ai_arm2() {	# ai_arm2 NAME ZSTD_FIXTURE LZ4_FIXTURE
+	local base
+	base="$(fact "$2" base)"
+	check_text "$1" "zstd $(ai_import "$2") lz4 $(ai_import "$3")" "zstd $(ai_import "$base") lz4 $(ai_import "$base")"
+}
+codecs=""
+for f in large_strings views large_lists ree; do
+	codecs="$codecs${codecs:+ }$(fact "${f}_zstd" codec) $(fact "${f}_lz4" codec)"
+done
+check "premise: the compressed layout files are ZSTD and LZ4_FRAME, one of each per layout" \
+	"$codecs" "ZSTD LZ4_FRAME ZSTD LZ4_FRAME ZSTD LZ4_FRAME ZSTD LZ4_FRAME"
+ai_arm2 "large_string and large_binary columns with a ZSTD or LZ4_FRAME body import as their 32-bit baseline does (#2342)" large_strings_zstd large_strings_lz4
+ai_arm2 "string_view and binary_view columns with a ZSTD or LZ4_FRAME body import as their baseline does (#2342)" views_zstd views_lz4
+ai_arm2 "large_list<int32>, list<large_string> and large_list<string_view> with a ZSTD or LZ4_FRAME body import as their list baseline does (#2342)" large_lists_zstd large_lists_lz4
+ai_arm2 "run-end encoded columns with a ZSTD or LZ4_FRAME body import as their plain baseline does (#2342)" ree_zstd ree_lz4
+
 # ---- layouts still not read: 42804 naming the type ---------------------------------------
 check "premise: a list_view column is still refused with 42804 naming the type" \
 	"$(ai_import list_view)" \
@@ -181,6 +202,23 @@ ai_crashes() {	# a number, or why the log could not be read
 CRASH0="$(ai_crashes)"
 M="columnar: malformed Arrow IPC file:"
 
+# A compressed buffer that claims more than its field reads, under each codec:
+# 2^28 bytes behind a ZSTD frame of RLE blocks, 2^20 behind an LZ4 frame of one
+# repeated byte, each within its codec's ratio bound (#2342, after #2340).
+ai_over() {	# ai_over LAYOUT BUFFER -> both codecs' outcomes
+	echo "zstd $(ai_import "over_$1_zstd") lz4 $(ai_import "over_$1_lz4")"
+}
+ai_over_want() {	# ai_over_want BUFFER
+	echo "zstd XX001 $M compressed buffer $1 claims an uncompressed length of 268435456 bytes, more than its field can use|0 lz4 XX001 $M compressed buffer $1 claims an uncompressed length of 1048576 bytes, more than its field can use|0"
+}
+check "a 4-row large_string column whose data buffer claims more than its last int64 offset is refused with XX001, under ZSTD and LZ4_FRAME (#2342)" \
+	"$(ai_over large)" "$(ai_over_want 4)"
+check "a 4-row string_view column whose variadic data buffer claims more than its views reach is refused with XX001, under ZSTD and LZ4_FRAME (#2342)" \
+	"$(ai_over view)" "$(ai_over_want 4)"
+check "a 4-row large_list column whose element buffer claims more than its last int64 offset is refused with XX001, under ZSTD and LZ4_FRAME (#2342)" \
+	"$(ai_over large_list)" "$(ai_over_want 5)"
+check "a run-end encoded column whose values buffer claims more than its runs is refused with XX001, under ZSTD and LZ4_FRAME (#2342)" \
+	"$(ai_over ree)" "$(ai_over_want 5)"
 check "a large_string offset of 2^40, past its data buffer, is refused with XX001 (#2119)" \
 	"$(ai_import bad_large_past)" "XX001 $M string/binary data runs past its buffer|0"
 check "decreasing large_string offsets are refused with XX001 (#2119)" \
