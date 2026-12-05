@@ -14,7 +14,8 @@ they are not in the tested matrix.
 - Optional: the `liblz4` and `libzstd` development libraries. If they are
   available, the build includes the `lz4` and `zstd` codecs. If they are not
   available, the build removes those codecs. A columnar table that requests a
-  removed codec then uses a codec that is available.
+  removed codec then stores its chunks uncompressed. See
+  [Build options](#build-options).
 - Optional: the `zlib` development library. If it is available, the Parquet
   reader decodes GZIP-compressed pages. The native table format does not use
   `zlib`.
@@ -27,7 +28,8 @@ they are not in the tested matrix.
   `pgcolumnar_parquet` foreign-data wrapper. All other parts of the extension
   operate on each host that PostgreSQL supports.
 
-The replacement of a removed codec applies to the native table format only. If an
+Only the native table format stores chunks uncompressed when a codec is
+removed. If an
 external Parquet file contains a column that uses a codec that the build removed,
 the read is refused with SQLSTATE 0A000. The message names the file, the column
 and the codec. The read does not use a different codec. For
@@ -45,6 +47,48 @@ make install PG_CONFIG=/path/to/pg_config
 `make install` copies `pgcolumnar.so`, the object-store module
 `pgcolumnar_objstore.so`, the control file, and the SQL script. It puts them in
 the library directory and the extension directory of the server.
+
+### Build options
+
+The build finds each optional library with `pkg-config`. To build without a
+library that is installed, set its variable on both `make` commands:
+
+| Variable | Leaves out |
+| --- | --- |
+| `PGC_WITHOUT_LZ4=1` | `liblz4`: the `lz4` codec, Parquet LZ4_RAW pages, and Arrow LZ4_FRAME bodies |
+| `PGC_WITHOUT_ZSTD=1` | `libzstd`: the `zstd` codec, Parquet ZSTD pages, and Arrow ZSTD bodies |
+| `PGC_WITHOUT_BROTLI=1` | `libbrotlidec`: Parquet BROTLI pages |
+
+```sh
+make PG_CONFIG=/path/to/pg_config PGC_WITHOUT_ZSTD=1
+make install PG_CONFIG=/path/to/pg_config PGC_WITHOUT_ZSTD=1
+```
+
+Run `make clean PG_CONFIG=/path/to/pg_config` before you change a variable. If
+you do not, `make` keeps the objects that were compiled with the previous
+setting.
+
+A build without `liblz4` or `libzstd` behaves as follows:
+
+- `pgcolumnar.compression` and the `compression` table option still accept
+  `lz4` and `zstd`. New chunks are stored uncompressed, and
+  `pgcolumnar.column_chunk.block_codec` records 0 for them.
+- A chunk that a build with the library wrote is refused with SQLSTATE 0A000.
+  The data is not lost: read it with a build that has the library.
+- A Parquet column, an `export_parquet` compression or an Arrow IPC body that
+  needs the library is refused with SQLSTATE 0A000.
+
+A server configured `--with-zstd` or `--with-lz4` does not decide what the
+extension links. If `pkg-config` cannot find the library, for example because
+its development package is not installed, the extension builds without it.
+
+To check what a build links, list the library's symbols:
+
+```sh
+nm -D --undefined-only "$(pg_config --pkglibdir)/pgcolumnar.so" | grep -c '^ZSTD_'
+```
+
+A count of 0 means the build has no zstd. Use `'^LZ4'` for lz4.
 
 ### Servers built from source
 

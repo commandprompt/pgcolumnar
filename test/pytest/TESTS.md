@@ -462,6 +462,8 @@ behaviour, the source of that number is named.
 - [414. test_parquet_codec_refusal.py: a Parquet codec this build cannot decode is refused by name](#414-test_parquet_codec_refusalpy-a-parquet-codec-this-build-cannot-decode-is-refused-by-name)
 - [415. test_parquet_brotli.py: BROTLI-compressed Parquet pages decode with libbrotlidec, and a build without it refuses them by name](#415-test_parquet_brotlipy-brotli-compressed-parquet-pages-decode-with-libbrotlidec-and-a-build-without-it-refuses-them-by-name)
 - [416. test_ci_builds_without_brotli.py: CI runs the BROTLI suite against a build without libbrotlidec](#416-test_ci_builds_without_brotlipy-ci-runs-the-brotli-suite-against-a-build-without-libbrotlidec)
+- [417. test_zstd_lz4_optional.py: zstd and lz4 are optional, and a build without them stores chunks uncompressed and refuses what needs them](#417-test_zstd_lz4_optionalpy-zstd-and-lz4-are-optional-and-a-build-without-them-stores-chunks-uncompressed-and-refuses-what-needs-them)
+- [418. test_ci_builds_without_zstd_lz4.py: CI runs the zstd/lz4 suite against a build without each library](#418-test_ci_builds_without_zstd_lz4py-ci-runs-the-zstdlz4-suite-against-a-build-without-each-library)
 
 ## 1. How to read a test in here
 
@@ -1010,6 +1012,7 @@ is where a wrong quote would hide.
 | `test_build_once_rebuilds_for_a_different_prefix` | running against two majors in turn rebuilds for each |
 | `test_editing_the_source_rebuilds` | the marker is keyed on the source fingerprint, not just the prefix |
 | `test_changing_the_build_environment_rebuilds` | the marker is keyed on the Makefile overrides too: setting or unsetting `PGC_WITHOUT_BROTLI` rebuilds (#2383 review, B1, where a stale marker made CI test the linked library) |
+| `test_changing_the_zstd_or_lz4_build_environment_rebuilds` | setting `PGC_WITHOUT_ZSTD`, then `PGC_WITHOUT_LZ4` alone, then neither, each rebuilds, so a key missing either variable is caught (#2385) |
 | `test_the_fingerprint_reads_content_not_mtime` | `touch` does not move the fingerprint; an edit does |
 | `test_an_unfingerprintable_tree_always_rebuilds` | no fingerprint means no key, and no key must mean rebuild |
 | `test_a_server_older_than_the_library_is_refused` | `predates` |
@@ -18282,3 +18285,54 @@ Removal proof: `ci.yml` as `a29dc21d` had it reddens both job checks, because ne
 | `test_the_pytest_job_runs_the_twin_without_libbrotlidec` | the PG 18 pytest job runs the BROTLI twin after its corpus, after make clean, with PGC_WITHOUT_BROTLI=1, and refuses a linked library |
 | `test_the_suites_job_runs_the_suite_without_libbrotlidec` | the PG 18 suites job runs parquet_brotli.sh after its matrix, after make clean, with PGC_WITHOUT_BROTLI=1, and refuses a linked library |
 | `test_the_reader_finds_both_jobs` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |
+
+## 417. test_zstd_lz4_optional.py: zstd and lz4 are optional, and a build without them stores chunks uncompressed and refuses what needs them
+
+The twin of `test/zstd_lz4_optional.sh`, with the same 24 check names (#2385). The Makefile links libzstd and liblz4 when pkg-config finds them and defines the extension's own `PGC_HAVE_ZSTD` and `PGC_HAVE_LZ4`; `make PGC_WITHOUT_ZSTD=1` and `PGC_WITHOUT_LZ4=1` leave each out. The sources used to test PostgreSQL's `HAVE_LIBZSTD` and `HAVE_LIBLZ4`, which `pg_config.h` defines on every server configured `--with-zstd`/`--with-lz4`, so no build on such a server could leave them out. Where pkg-config lacked the library, the calls were compiled in anyway and the loader took them from the postgres binary's own libzstd. Every arm runs in both kinds of build. Whether each library is linked is read from the installed `.so`'s undefined dynamic symbols (`nm -D`), and the module must list a library as needed exactly when it references its symbols. A build with the library must decode; one without must store a table that asks for the codec uncompressed (`block_codec` 0) with the same rows, keep accepting the setting and the table option, refuse a chunk recorded with the codec with 0A000, refuse a Parquet ZSTD or LZ4_RAW column by name, refuse `export_parquet`'s codec, and refuse an Arrow IPC body in `read_arrow` and `import_arrow`, each with 0A000. The chunk arms are forged in the catalog: a table written uncompressed has its `pgcolumnar.column_chunk.block_codec` set to 3 or 2, which the reader dispatches on. Premises pin the kind: the module links libzstd unless `PGC_WITHOUT_ZSTD=1`, and liblz4 unless `PGC_WITHOUT_LZ4=1`, which CI's PG 18 steps set one at a time. A sweep fails if any source under `src/` or `objstore/` tests the server's macros on a preprocessor line. The files come from `test/craft_zstd_lz4_optional.py`.
+
+Removal proof, in both harnesses on PG 18 cassert, each a `make clean` build, with the same names red in each. On main's code, `PGC_WITHOUT_ZSTD=1` and `PGC_WITHOUT_LZ4=1` each redden that library's premise and the sweep, and a pkg-config that cannot find libzstd reddens the `NEEDED` check: the module referenced `ZSTD_` symbols and listed no libzstd. A Makefile that ignores the variable, or swaps the two, reddens the premises. Testing `HAVE_LIBZSTD` again in `columnar_compression.c` reddens the sweep, the `NEEDED` check and the four zstd refusal arms. Dropping `-lzstd` or `-llz4` while defining the macro reddens that library's `NEEDED` check. Guarding a codec's compression with the other library's macro reddens its table and forged-chunk arms. A write fallback that records the requested codec over raw bytes reddens the table arms. Reporting a Parquet codec as built under the other macro reddens its read and export arms. Guarding an Arrow refusal with the other macro reddens its `read_arrow` and `import_arrow` arms; the read then fails with XX001 rather than 0A000. Removing `lz4` from the setting's values reddens the options arm.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_parquet_files_are_zstd_and_lz4_raw` | premise: zstd.parquet and lz4.parquet store every column as ZSTD and LZ4_RAW (pyarrow says LZ4) |
+| `test_the_arrow_files_are_zstd_and_lz4_frame` | premise: zstd.arrows and lz4.arrows carry ZSTD and LZ4_FRAME bodies |
+| `test_the_module_links_libzstd_unless_told_not_to` | premise: the module links libzstd unless PGC_WITHOUT_ZSTD=1 |
+| `test_the_module_links_liblz4_unless_told_not_to` | premise: the module links liblz4 unless PGC_WITHOUT_LZ4=1 |
+| `test_zstd_symbols_come_with_libzstd` | the module references ZSTD_ symbols exactly when it lists libzstd as needed |
+| `test_lz4_symbols_come_with_liblz4` | the module references LZ4 symbols exactly when it lists liblz4 as needed |
+| `test_no_source_tests_the_servers_macros` | no source tests PostgreSQL's HAVE_LIBZSTD or HAVE_LIBLZ4 |
+| `test_the_setting_and_option_accept_zstd_and_lz4` | pgcolumnar.compression and the table option still accept zstd and lz4 |
+| `test_a_zstd_tables_chunks` | a zstd table's chunks are zstd (3), or stored uncompressed (0) without libzstd |
+| `test_a_zstd_table_reads_back` | a zstd table reads back its rows either way |
+| `test_an_lz4_tables_chunks` | an lz4 table's chunks are lz4 (2), or stored uncompressed (0) without liblz4 |
+| `test_an_lz4_table_reads_back` | an lz4 table reads back its rows either way |
+| `test_the_tables_to_forge_are_uncompressed` | premise: the tables to forge were written uncompressed |
+| `test_a_chunk_recorded_as_zstd` | a chunk recorded as zstd fails to decompress, or is refused with 0A000 without libzstd |
+| `test_a_chunk_recorded_as_lz4` | a chunk recorded as lz4 fails to decompress, or is refused with 0A000 without liblz4 |
+| `test_read_parquet_zstd` | read_parquet decodes a ZSTD file, or refuses it by name without libzstd |
+| `test_read_parquet_lz4_raw` | read_parquet decodes an LZ4_RAW file, or refuses it by name without liblz4 |
+| `test_export_parquet_zstd` | export_parquet writes ZSTD, or refuses it with 0A000 without libzstd |
+| `test_export_parquet_lz4_raw` | export_parquet writes LZ4_RAW, or refuses it with 0A000 without liblz4 |
+| `test_read_arrow_zstd` | read_arrow reads a ZSTD body, or refuses it with 0A000 without libzstd |
+| `test_read_arrow_lz4_frame` | read_arrow reads an LZ4_FRAME body, or refuses it with 0A000 without liblz4 |
+| `test_import_arrow_zstd` | import_arrow stores a ZSTD body's rows, or refuses it with 0A000 without libzstd |
+| `test_import_arrow_lz4_frame` | import_arrow stores an LZ4_FRAME body's rows, or refuses it with 0A000 without liblz4 |
+| `test_no_backend_crashed_in_the_zstd_lz4_suite` | no backend was terminated by a signal |
+
+## 418. test_ci_builds_without_zstd_lz4.py: CI runs the zstd/lz4 suite against a build without each library
+
+A guard, with no cluster and no driver (#2385). Every other CI step links libzstd and liblz4, so four PG 18 steps in `ci.yml`, one per job and library, are the only place the refusal branch of `zstd_lz4_optional`'s arms runs. A step that lost its variable or its `make clean` would test a linked build that expects linked and stay green; a step that set both variables would hide a build that swapped the two libraries. For each job and variable, exactly one step must set it. That step must run on PG 18 only, after the job's own corpus run, with `make clean` before the variable, must not name the other variable, must run the suite after the variable, and must then refuse a library whose undefined symbols still include the codec's (`^ZSTD_` or `^LZ4`). The suite is matched by its name and the twin by its stem, never by a shell harness file.
+
+Removal proof: main's `ci.yml` reddens all four step checks. Dropping the variable from a step, dropping `make clean`, moving a step to PG 17, letting the library check pass, running the suite before the variable, or checking the other library's symbols each reddens that step's check. Setting both variables in one step reddens both of that job's checks.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_pytest_job_runs_the_twin_without_libzstd` | the PG 18 pytest job runs the zstd/lz4 twin after its corpus, after make clean, with PGC_WITHOUT_ZSTD=1 alone, and refuses a library that references ZSTD_ |
+| `test_the_pytest_job_runs_the_twin_without_liblz4` | the PG 18 pytest job runs the zstd/lz4 twin after its corpus, after make clean, with PGC_WITHOUT_LZ4=1 alone, and refuses a library that references LZ4 |
+| `test_the_suites_job_runs_the_suite_without_libzstd` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_ZSTD=1 alone, and refuses a library that references ZSTD_ |
+| `test_the_suites_job_runs_the_suite_without_liblz4` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_LZ4=1 alone, and refuses a library that references LZ4 |
+| `test_the_step_reader_finds_both_jobs_for_zstd_lz4` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |

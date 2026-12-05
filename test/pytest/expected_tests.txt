@@ -405,7 +405,10 @@
 # restated by jdatcmd onto aa8ad63f: 934 + 2 (this branch's guard tests) = 936.
 # restated by jdatcmd onto 204d4f00: 936 + 10 (this branch's guard tests) = 946.
 # restated by jdatcmd onto 0cfb9627: 946 + 4 (this branch's guard tests) = 950.
-guard_tests 950
+# guard_tests 950 -> 956 for #2385: test_build_refusal.py rebuilds when PGC_WITHOUT_ZSTD or PGC_WITHOUT_LZ4
+# changes (1), and test_ci_builds_without_zstd_lz4.py holds the four PG 18 steps (5), by collection over
+# NO_CLUSTER: 956 tests collected.
+guard_tests 956
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3201,4 +3204,5 @@ guard_tests 950
 # After OffgridwithJD's review of 788cd0f6: 6 arms added and the 2 all_brotli checks dropped: 9195 + 6 - 2 = 9199.
 # restated by jdatcmd onto 204d4f00: 9199 + 1 (this branch's tests) = 9200.
 # restated by jdatcmd onto 0cfb9627: 9200 + 20 (this branch's tests) = 9220.
-cluster_tests 9220
+# zstd_lz4_optional (#2385) on c8f263a4: 9220 + 24 (test_zstd_lz4_optional.py) = 9244.
+cluster_tests 9244

@@ -33,10 +33,10 @@
 
 #include <unistd.h>
 
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 #include <lz4frame.h>
 #endif
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 #include <zstd.h>
 #endif
 
@@ -3507,7 +3507,7 @@ imp_check_bounds(ImpNode *n, const uint8 *body, const int64 *bufOff,
 #define ARROW_LZ4_SLACK			1024
 #define ARROW_ZSTD_MAX_RATIO	32768
 
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 /* -> whether src decompresses to exactly dstLen bytes, written to dst */
 static bool
 imp_lz4_frame_decompress(const uint8 *src, size_t srcLen, uint8 *dst, size_t dstLen)
@@ -3632,7 +3632,7 @@ imp_claim(ImpNeed *c, int b)
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("columnar: malformed Arrow IPC file: compressed buffer %d is too short to decompress to the " INT64_FORMAT " bytes it claims",
 						b, claim)));
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 	if (c->codec == ARROW_CODEC_ZSTD)
 	{
 		unsigned long long fcs =
@@ -3674,16 +3674,21 @@ imp_decompress(ImpNeed *c, int b, uint8 *dst)
 		memcpy(dst, src, srcLen);
 	else if (c->codec == ARROW_CODEC_LZ4_FRAME)
 	{
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 		ok = imp_lz4_frame_decompress(src, srcLen, dst, (size_t) len);
+#else
+		/* refused with 0A000 before this; never hand back undecoded bytes */
+		ok = false;
 #endif
 	}
 	else
 	{
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 		size_t		got = ZSTD_decompress(dst, (size_t) len, src, srcLen);
 
 		ok = !ZSTD_isError(got) && got == (size_t) len;
+#else
+		ok = false;
 #endif
 	}
 	if (!ok)
@@ -3922,17 +3927,17 @@ imp_read_buffers(const uint8 *meta, uint32 metaLen, uint32 rb, uint8 *body,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("columnar: malformed Arrow IPC file: unknown body compression method %d",
 						method)));
-#ifndef HAVE_LIBLZ4
+#ifndef PGC_HAVE_LZ4
 	if (codec == ARROW_CODEC_LZ4_FRAME)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("columnar.import_arrow cannot read an Arrow body compressed with LZ4_FRAME: pgcolumnar was built without lz4")));
+				 errmsg("columnar: this build of pgcolumnar cannot read an Arrow body compressed with LZ4_FRAME: it was built without lz4")));
 #endif
-#ifndef HAVE_LIBZSTD
+#ifndef PGC_HAVE_ZSTD
 	if (codec == ARROW_CODEC_ZSTD)
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("columnar.import_arrow cannot read an Arrow body compressed with ZSTD: pgcolumnar was built without zstd")));
+				 errmsg("columnar: this build of pgcolumnar cannot read an Arrow body compressed with ZSTD: it was built without zstd")));
 #endif
 
 	/*

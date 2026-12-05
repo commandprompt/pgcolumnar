@@ -362,6 +362,60 @@ jobs:
           fi
           echo "rebuilt without libbrotlidec: $SO references no brotli decoder"
 
+      # THE BUILD WITHOUT libzstd (#2385). Every other step links it, so only here does
+      # the zstd/lz4 twin meet a build that stores its chunks uncompressed and refuses
+      # ZSTD with 0A000. One variable per step: a build that swapped the two
+      # libraries then fails the twin's premises. `make clean` first, so make cannot
+      # reuse the objects the steps above compiled; pgc_cluster.BUILD_ENV keys the
+      # build marker on PGC_WITHOUT_ZSTD, so the twin rebuilds rather than reporting
+      # already-built. The last lines show the rebuild. A NO_CLUSTER guard holds this
+      # step's shape.
+      - name: run the zstd/lz4 twin against a build without libzstd (PG 18)
+        if: matrix.pg == '18'
+        run: |
+          set -euo pipefail
+          make clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config >/dev/null
+          export PGC_WITHOUT_ZSTD=1 PGC_REQUIRE=pyarrow
+          cd test/pytest
+          WANT="$(grep -c '^def test_' test_zstd_lz4_optional.py)"
+          PYTHONPATH=. /tmp/pgcvenv/bin/pytest -q \
+            --pg-config /usr/lib/postgresql/18/bin/pg_config \
+            --pgc-expect-tests "$WANT" \
+            test_zstd_lz4_optional.py
+          SO="$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/pgcolumnar.so"
+          if nm -D --undefined-only "$SO" | grep -q '^ZSTD_'; then
+            echo "::error::$SO still references ^ZSTD_ symbols: the step did not rebuild"
+            exit 1
+          fi
+          echo "rebuilt without libzstd: $SO references no ^ZSTD_ symbol"
+
+      # THE BUILD WITHOUT liblz4 (#2385). Every other step links it, so only here does
+      # the zstd/lz4 twin meet a build that stores its chunks uncompressed and refuses
+      # LZ4 with 0A000. One variable per step: a build that swapped the two
+      # libraries then fails the twin's premises. `make clean` first, so make cannot
+      # reuse the objects the steps above compiled; pgc_cluster.BUILD_ENV keys the
+      # build marker on PGC_WITHOUT_LZ4, so the twin rebuilds rather than reporting
+      # already-built. The last lines show the rebuild. A NO_CLUSTER guard holds this
+      # step's shape.
+      - name: run the zstd/lz4 twin against a build without liblz4 (PG 18)
+        if: matrix.pg == '18'
+        run: |
+          set -euo pipefail
+          make clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config >/dev/null
+          export PGC_WITHOUT_LZ4=1 PGC_REQUIRE=pyarrow
+          cd test/pytest
+          WANT="$(grep -c '^def test_' test_zstd_lz4_optional.py)"
+          PYTHONPATH=. /tmp/pgcvenv/bin/pytest -q \
+            --pg-config /usr/lib/postgresql/18/bin/pg_config \
+            --pgc-expect-tests "$WANT" \
+            test_zstd_lz4_optional.py
+          SO="$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/pgcolumnar.so"
+          if nm -D --undefined-only "$SO" | grep -q '^LZ4'; then
+            echo "::error::$SO still references ^LZ4 symbols: the step did not rebuild"
+            exit 1
+          fi
+          echo "rebuilt without liblz4: $SO references no ^LZ4 symbol"
+
   # Build against every supported major. Fast, and it is what an API change
   # between majors trips first.
   # Both architectures, because a build preflight is cheap and the project has
@@ -833,6 +887,42 @@ jobs:
             exit 1
           fi
           echo "rebuilt without libbrotlidec: $SO references no brotli decoder"
+
+      # THE BUILD WITHOUT libzstd (#2385), as in the pytest job: the shell twin of the
+      # zstd/lz4 suite, one variable per step. `make clean` first, so the harness
+      # cannot install the .so the steps above left behind. A NO_CLUSTER guard holds
+      # this step's shape.
+      - name: run the zstd/lz4 suite against a build without libzstd (PG 18)
+        if: matrix.pg == '18'
+        run: |
+          set -euo pipefail
+          sudo make clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config >/dev/null
+          sudo -E env "PATH=$PATH" PGC_WITHOUT_ZSTD=1 \
+            bash test/zstd_lz4_optional.sh /usr/lib/postgresql/18/bin/pg_config
+          SO="$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/pgcolumnar.so"
+          if nm -D --undefined-only "$SO" | grep -q '^ZSTD_'; then
+            echo "::error::$SO still references ^ZSTD_ symbols: the step did not rebuild"
+            exit 1
+          fi
+          echo "rebuilt without libzstd: $SO references no ^ZSTD_ symbol"
+
+      # THE BUILD WITHOUT liblz4 (#2385), as in the pytest job: the shell twin of the
+      # zstd/lz4 suite, one variable per step. `make clean` first, so the harness
+      # cannot install the .so the steps above left behind. A NO_CLUSTER guard holds
+      # this step's shape.
+      - name: run the zstd/lz4 suite against a build without liblz4 (PG 18)
+        if: matrix.pg == '18'
+        run: |
+          set -euo pipefail
+          sudo make clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config >/dev/null
+          sudo -E env "PATH=$PATH" PGC_WITHOUT_LZ4=1 \
+            bash test/zstd_lz4_optional.sh /usr/lib/postgresql/18/bin/pg_config
+          SO="$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/pgcolumnar.so"
+          if nm -D --undefined-only "$SO" | grep -q '^LZ4'; then
+            echo "::error::$SO still references ^LZ4 symbols: the step did not rebuild"
+            exit 1
+          fi
+          echo "rebuilt without liblz4: $SO references no ^LZ4 symbol"
 
       - name: Collect logs on failure
         if: failure()
