@@ -259,6 +259,7 @@ SUITES=(
 	native_zonemap
 	native_zonemap_narrow
 	native_zonemap_session
+	nested_write_fetch_cache
 	nologin_workers
 	objstore_addressing
 	objstore_allowlist

@@ -1110,6 +1110,17 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A row trigger whose body writes no longer makes an `INSERT`, `COPY`, `UPDATE`
+  or `DELETE` on a columnar table quadratic (#2369). The decoded-group fetch cache
+  was scoped to the command, and a nested statement that writes advances the
+  command id, so every firing re-decoded its row's whole group: an `AFTER INSERT`
+  trigger logging each row to a heap table took 1,075 ms for 16,000 rows against
+  133 ms for 4,000. The cache is now scoped to the top-level statement, and a
+  wipe of a storage's metadata (the non-transactional `TRUNCATE` of a table
+  created in the same transaction) retires it early. At 8,000 rows in one group
+  the writing trigger fetched 151,986 blocks of the table against 8,004 for an
+  empty trigger body; it now fetches 8,022.
+  `test/nested_write_fetch_cache.sh` and `test_nested_write_fetch_cache.py`.
 - `iceberg_scan`, `read_avro_manifest` and `read_manifest_list` read Avro
   manifests compressed with `snappy` or `zstandard` (#2124). Java Iceberg writes
   them when `write.manifest.compression-codec` is `snappy` or `zstd`, and the
