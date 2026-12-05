@@ -6792,6 +6792,29 @@ decode_group:
 			if (!needLeaf[i])
 				continue;		/* projected out: never decode this chunk */
 
+			/*
+			 * A codec this build cannot decode is refused by name (#2124): BROTLI,
+			 * LZO, the Hadoop-framed LZ4, a number parquet.thrift does not define,
+			 * or GZIP, ZSTD or LZ4_RAW without their library. It used to reach the
+			 * page decoder and fail as "could not decode", naming neither the codec
+			 * nor the file. Only a leaf the query reads is checked, so a file whose
+			 * other columns use such a codec still reads. The codec is per column
+			 * chunk, so each row group's chunk is checked. The check comes before
+			 * the pallocs below, which are sized from the footer's num_values: a
+			 * refused chunk allocates nothing.
+			 */
+			if (!PgColumnarParquetCodecBuilt(ch->codec))
+			{
+				const char *cname = PgColumnarParquetCodecName(ch->codec);
+
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("Parquet file \"%s\" column \"%s\" is compressed with %s, which this build cannot decode",
+								src->path,
+								l->plan.colname ? l->plan.colname : "?",
+								cname ? cname : psprintf("codec %d", ch->codec))));
+			}
+
 			l->defs = palloc(sizeof(uint32) * cap);
 			l->reps = palloc(sizeof(uint32) * cap);
 			l->vals = palloc(sizeof(Datum) * cap);

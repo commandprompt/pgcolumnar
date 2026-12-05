@@ -1850,10 +1850,16 @@ include a codec, a request for it uses a codec that the build does include.
 `pglz` and `none` are always available.
 
 When reading external Parquet files, the reader decodes uncompressed, Snappy,
-GZIP, ZSTD, and LZ4_RAW pages. GZIP needs a build with zlib. ZSTD and LZ4_RAW
-need the same libraries as the native codecs. A page whose codec the build did
-not include fails with an explicit decode error. LZO, BROTLI, and the deprecated
-Hadoop-framed LZ4 (codec 5, as distinct from LZ4_RAW) are not read.
+GZIP, ZSTD, LZ4_RAW, and BROTLI pages. GZIP needs a build with zlib. ZSTD and
+LZ4_RAW need the same libraries as the native codecs. BROTLI needs libbrotlidec
+(#2124). LZO and the deprecated Hadoop-framed LZ4 (codec 5, as distinct from
+LZ4_RAW) are not read. A column the query reads whose codec the build cannot
+decode is refused with SQLSTATE 0A000. The message names the file, the column
+and the codec, for example `Parquet file "/data/t.parquet" column "s" is
+compressed with LZO, which this build cannot decode`. A column the query does not read is not checked. So the Parquet foreign
+table can still read the other columns of such a file (#2124). `read_parquet`
+and `import_parquet` read every column they declare, so a declared column in
+such a codec is refused.
 
 `export_parquet` and `parallel_export_parquet` write the same five codecs
 (#2116). Snappy, the default, is part of every build. GZIP, ZSTD and LZ4_RAW need
@@ -2239,11 +2245,23 @@ table at its current snapshot. It has these limits:
   and name it `*.gz.metadata.json` or `*.metadata.json.gz`. The reader detects
   gzip by its first two bytes, not by the name. The cap of 64 MiB applies to the
   inflated JSON. A larger file is refused with SQLSTATE 54000.
-- Manifests and manifest lists must use the Avro codec `null` or `deflate`. The
-  reader refuses `zstandard`, `snappy`, `bzip2`, and `xz` with SQLSTATE 0A000.
-  Java Iceberg writes `zstd` or `snappy` manifests when the table property
-  `write.avro.compression-codec` asks for them. Rewrite such a table with
-  `gzip` (deflate) or no compression to read it here.
+- Manifests and manifest lists may use the Avro codec `null`, `deflate`,
+  `snappy` or `zstandard`. Java Iceberg writes `zstd` or `snappy` manifests when
+  the table property `write.manifest.compression-codec` asks for them.
+  `zstandard` needs a build with libzstd. A build without it refuses such a file
+  with SQLSTATE 0A000, and the message names the codec and the file.
+- The reader refuses `bzip2` and `xz` the same way. pyiceberg can write `bzip2`
+  manifests, but Java Iceberg does not offer it. Rewrite such a table with `gzip`
+  (deflate) or no compression to read it here.
+- A manifest block may decompress to at most 256 MiB, and a whole manifest to at
+  most 1 GiB. Past either limit, the read fails with SQLSTATE 54000. A snappy
+  block whose stored CRC32 does not match its decoded bytes fails with XX001.
+- A zstd frame names the window its decoder needs, and libzstd allocates it
+  outside PostgreSQL's memory accounting. The reader allows a window of up to
+  128 MiB (2^27 bytes), libzstd's own default limit. No zstd compression level
+  names more. Only an explicit window setting, such as long-distance matching,
+  can. A frame that names more fails with XX001. So one zstd block can cost up
+  to 256 MiB of output plus a 128 MiB window.
 - The metadata path and every path the table records may be a local path, or an
   `s3://`, `gs://`, `http://`, or `https://` URL. The reader treats `s3a://` and
   `s3n://`, the Hadoop names for S3, as `s3://`. So a table may record its location

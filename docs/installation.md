@@ -18,14 +18,19 @@ they are not in the tested matrix.
 - Optional: the `zlib` development library. If it is available, the Parquet
   reader decodes GZIP-compressed pages. The native table format does not use
   `zlib`.
+- Optional: the `libbrotlidec` development library (`libbrotli-dev` on Debian
+  and Ubuntu). If it is available, the Parquet reader decodes BROTLI-compressed
+  pages. To build without it when it is installed, run
+  `make PGC_WITHOUT_BROTLI=1`. The native table format does not use brotli.
 - A little-endian host, for the Arrow and Parquet functions only. These functions
   are `read_parquet`, `parquet_schema`, the import and export functions, and the
   `pgcolumnar_parquet` foreign-data wrapper. All other parts of the extension
   operate on each host that PostgreSQL supports.
 
 The replacement of a removed codec applies to the native table format only. If an
-external Parquet file contains a page that uses a codec that the build removed,
-the read fails with a decode error. The read does not use a different codec. For
+external Parquet file contains a column that uses a codec that the build removed,
+the read is refused with SQLSTATE 0A000. The message names the file, the column
+and the codec. The read does not use a different codec. For
 the codecs that the reader supports, refer to [limitations.md](limitations.md).
 
 ## Build and install

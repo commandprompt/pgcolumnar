@@ -1035,7 +1035,7 @@ ice_walk_data_files(const char *path, JsonbContainer *root,
 							ice_str_required(sc, "manifest-list", path),
 							"manifest-list", path);
 	mlbuf = ice_slurp_bin(ml_path, &mllen, cfg);
-	mfs = PgColumnarAvroReadManifestList(mlbuf, mllen, &nmf);
+	mfs = PgColumnarAvroReadManifestList(mlbuf, mllen, ml_path, &nmf);
 
 	for (mi = 0; mi < nmf; mi++)
 	{
@@ -1077,7 +1077,7 @@ ice_walk_data_files(const char *path, JsonbContainer *root,
 		m_path = ice_open_path(recorded_root, actual_root, mfs[mi].manifest_path,
 							   "manifest", path);
 		mbuf = ice_slurp_bin(m_path, &mlen, cfg);
-		entries = PgColumnarAvroReadManifest(mbuf, mlen, &ne);
+		entries = PgColumnarAvroReadManifest(mbuf, mlen, m_path, &ne);
 
 		for (ei = 0; ei < ne; ei++)
 		{

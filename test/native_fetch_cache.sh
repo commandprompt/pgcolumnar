@@ -17,14 +17,15 @@
 #
 # 2. The scoping that makes the cache correct is present. This part is a source
 #    assertion, in the style of wal_envelope.sh and decode_interrupts.sh, and the
-#    reason is worth recording: removing the command-id rejection on its own does
-#    not fail any suite, because four other things independently prevent a stale
-#    hit (the storage id is in the key, compaction retires group numbers rather
-#    than rewriting them under the same number, the geometry check rejects a
-#    mismatched entry, and the executor-end hook releases the cache between
-#    statements). A behavioural test for that one guard would have to defeat the
-#    other four, which is not a shape the suite should carry. Asserting the guards
-#    exist is the honest cover for them.
+#    reason is worth recording: removing one guard on its own does not fail this
+#    suite, because the others independently prevent a stale hit (the storage id
+#    is in the key, compaction retires group numbers rather than rewriting them
+#    under the same number, the geometry check rejects a mismatched entry, and the
+#    executor-end hook releases the cache between top-level statements). Asserting
+#    the guards exist is the honest cover for them. The fifth guard was a
+#    command-id rejection until #2369, which made every row trigger that writes
+#    quadratic; it is now a generation that only a wipe of a storage's metadata
+#    advances, and test/nested_write_fetch_cache.sh drives that one by behaviour.
 #
 # Usage:  test/native_fetch_cache.sh [PG_CONFIG]
 # Written fresh for pgColumnar.
@@ -237,8 +238,8 @@ check "every group-number comparison is keyed by the storage id too" \
 # first match and closes the pipe, so the writer can take SIGPIPE -- #486, and
 # selftest/080 refuses it. The same file family already has the answer at
 # native_fetch_projection.sh:155: a `case` needs no subprocess and no pipe.
-check "an entry from an earlier command is rejected" \
-	"$(case "$_nfc_slot" in *'e->cid != cid'*) echo yes ;; *) echo no ;; esac)" "yes"
+check "an entry from before a metadata wipe is rejected" \
+	"$(case "$_nfc_slot" in *'e->generation != columnarFetchGeneration'*) echo yes ;; *) echo no ;; esac)" "yes"
 
 # The recheck compares four fields. Counting one of them asserted nothing about
 # the other three, and a reflow that dropped one would have passed.
