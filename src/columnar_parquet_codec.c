@@ -11,6 +11,7 @@
 #include "postgres.h"
 
 #include "lib/stringinfo.h"
+#include "miscadmin.h"
 #include "utils/memutils.h"
 
 #include "columnar_parquet_codec.h"
@@ -32,13 +33,26 @@
 /* -------------------------------------------------------------------------
  * Snappy raw decompression (format spec: preamble varint uncompressed length,
  * then a stream of literal and copy elements). Clean-room from the format.
+ *
+ * A COPY IS ONE memcpy WHEN IT DOES NOT OVERLAP ITS OWN OUTPUT (#2386). Every
+ * byte used to go through its own appendBinaryStringInfo, which took 2.9 s for
+ * a 256 MiB page of 64-byte copies. A copy whose offset is below its length
+ * repeats the last `offset` bytes, so it is copied in chunks of at most
+ * `offset` bytes, each of which reads only output already written.
+ *
+ * AND IT CAN BE CANCELLED: CHECK_FOR_INTERRUPTS every SNAPPY_INTERRUPT_BYTES of
+ * output. The loop used to run to the end of the block, up to 256 MiB of Avro
+ * or a whole Parquet page, before a cancel took effect.
  * ------------------------------------------------------------------------- */
+#define SNAPPY_INTERRUPT_BYTES	(4 * 1024 * 1024)
+
 static bool
 snappy_raw_uncompress(const uint8 *in, size_t inlen, StringInfo out)
 {
 	size_t		pos = 0;
 	uint32		ulen = 0;
 	int			shift = 0;
+	uint64		next_check = SNAPPY_INTERRUPT_BYTES;
 
 	/* preamble: uncompressed length as a varint */
 	while (pos < inlen)
@@ -87,7 +101,6 @@ snappy_raw_uncompress(const uint8 *in, size_t inlen, StringInfo out)
 		{
 			uint32		len;
 			uint32		offset;
-			int			i;
 
 			if (type == 1)
 			{
@@ -123,13 +136,27 @@ snappy_raw_uncompress(const uint8 *in, size_t inlen, StringInfo out)
 			 */
 			if ((uint64) out->len + len > ulen)
 				return false;
-			/* copies may overlap, so copy byte by byte from the output so far */
-			for (i = 0; i < (int) len; i++)
+			/*
+			 * At most `offset` bytes at a time, so a chunk never reads bytes it
+			 * is writing: a copy with offset >= len is one chunk, and one with
+			 * offset < len repeats its last `offset` bytes chunk by chunk.
+			 * enlargeStringInfo first: the source points into out->data.
+			 */
+			enlargeStringInfo(out, (int) len);
+			while (len > 0)
 			{
-				char		c = out->data[out->len - offset];
+				uint32		n = Min(len, offset);
 
-				appendBinaryStringInfo(out, &c, 1);
+				memcpy(out->data + out->len, out->data + out->len - offset, n);
+				out->len += n;
+				len -= n;
 			}
+			out->data[out->len] = '\0';
+		}
+		if ((uint64) out->len >= next_check)
+		{
+			CHECK_FOR_INTERRUPTS();
+			next_check = (uint64) out->len + SNAPPY_INTERRUPT_BYTES;
 		}
 	}
 	return (uint32) out->len == ulen;

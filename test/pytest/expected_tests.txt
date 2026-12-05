@@ -3210,4 +3210,5 @@ guard_tests 956
 # restated by jdatcmd onto dc26b2c4: 9353 + 24 (this branch's tests) = 9377.
 # restated by jdatcmd onto cb35705b: 9377 + 24 (this branch's tests) = 9401.
 # restated by jdatcmd onto 30e251e8: 9401 + 37 (this branch's tests) = 9438.
-cluster_tests 9438
+# restated by jdatcmd onto 148ff443: 9438 + 24 (this branch's tests) = 9462.
+cluster_tests 9462

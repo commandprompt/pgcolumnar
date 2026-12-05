@@ -362,6 +362,7 @@ SUITES=(
 	set_tablespace
 	settings_reference
 	smoke
+	snappy_copies
 	sort_status
 	sort_status_privilege
 	sorted_mark_rename
