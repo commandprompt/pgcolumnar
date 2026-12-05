@@ -14085,3 +14085,27 @@ zonemap_estimate_sample	zonemap_estimate_sample	the whole-chunk row sorts first,
 zonemap_estimate_sample	zonemap_estimate_sample	w carries the per-table stripe_row_limit, not the session GUC	15;16;17;18;19	never	-
 zonemap_estimate_sample	zonemap_estimate_sample	w has 10 row groups numbered 1..10, so there is no group 0	15;16;17;18;19	never	-
 zonemap_estimate_sample	zonemap_estimate_sample	w loaded 20000 rows	15;16;17;18;19	never	-
+zstd_lz4_optional	zstd_lz4_optional	a chunk recorded as lz4 fails to decompress, or is refused with 0A000 without liblz4	15;16;17;18;19	2026-12-05	columnar_compression.c: lz4 guarded by PGC_HAVE_ZSTD
+zstd_lz4_optional	zstd_lz4_optional	a chunk recorded as zstd fails to decompress, or is refused with 0A000 without libzstd	15;16;17;18;19	2026-12-05	columnar_compression.c: zstd guarded by PGC_HAVE_LZ4
+zstd_lz4_optional	zstd_lz4_optional	a zstd table reads back its rows either way	15;16;17;18;19	2026-12-05	columnar_compression.c: the write fallback records zstd over raw bytes
+zstd_lz4_optional	zstd_lz4_optional	a zstd table's chunks are zstd (3), or stored uncompressed (0) without libzstd	15;16;17;18;19	2026-12-05	columnar_compression.c: zstd guarded by PGC_HAVE_LZ4;columnar_compression.c: the write fallback records zstd over raw bytes
+zstd_lz4_optional	zstd_lz4_optional	an lz4 table reads back its rows either way	15;16;17;18;19	2026-12-05	columnar_compression.c: the write fallback records lz4 over raw bytes
+zstd_lz4_optional	zstd_lz4_optional	an lz4 table's chunks are lz4 (2), or stored uncompressed (0) without liblz4	15;16;17;18;19	2026-12-05	columnar_compression.c: lz4 guarded by PGC_HAVE_ZSTD;columnar_compression.c: the write fallback records lz4 over raw bytes
+zstd_lz4_optional	zstd_lz4_optional	export_parquet writes LZ4_RAW, or refuses it with 0A000 without liblz4	15;16;17;18;19	2026-12-05	columnar_parquet_codec.c: LZ4_RAW reported as built under PGC_HAVE_ZSTD;columnar_compression.c: the write fallback records zstd over raw bytes
+zstd_lz4_optional	zstd_lz4_optional	export_parquet writes ZSTD, or refuses it with 0A000 without libzstd	15;16;17;18;19	2026-12-05	columnar_compression.c: zstd tested by PostgreSQL's HAVE_LIBZSTD again;columnar_parquet_codec.c: ZSTD reported as built under PGC_HAVE_LZ4
+zstd_lz4_optional	zstd_lz4_optional	import_arrow stores a ZSTD body's rows, or refuses it with 0A000 without libzstd	15;16;17;18;19	2026-12-05	columnar_compression.c: zstd tested by PostgreSQL's HAVE_LIBZSTD again;columnar_arrow.c: the ZSTD body refusal guarded by PGC_HAVE_LZ4
+zstd_lz4_optional	zstd_lz4_optional	import_arrow stores an LZ4_FRAME body's rows, or refuses it with 0A000 without liblz4	15;16;17;18;19	2026-12-05	columnar_arrow.c: the LZ4_FRAME body refusal guarded by PGC_HAVE_ZSTD;columnar_compression.c: the write fallback records zstd over raw bytes
+zstd_lz4_optional	zstd_lz4_optional	no backend was terminated by a signal	15;16;17;18;19	never	-
+zstd_lz4_optional	zstd_lz4_optional	no source tests PostgreSQL's HAVE_LIBZSTD or HAVE_LIBLZ4	15;16;17;18;19	2026-12-05	columnar_compression.c: zstd tested by PostgreSQL's HAVE_LIBZSTD again;main's sources (every codec file tested HAVE_LIBZSTD and HAVE_LIBLZ4)
+zstd_lz4_optional	zstd_lz4_optional	pgcolumnar.compression and the table option still accept zstd and lz4	15;16;17;18;19	2026-12-05	columnar_tableam.c: lz4 removed from pgcolumnar.compression's values
+zstd_lz4_optional	zstd_lz4_optional	premise: the module links liblz4 unless PGC_WITHOUT_LZ4=1	15;16;17;18;19	never	-
+zstd_lz4_optional	zstd_lz4_optional	premise: the module links libzstd unless PGC_WITHOUT_ZSTD=1	15;16;17;18;19	never	-
+zstd_lz4_optional	zstd_lz4_optional	premise: the tables to forge were written uncompressed	15;16;17;18;19	never	-
+zstd_lz4_optional	zstd_lz4_optional	premise: zstd.arrows and lz4.arrows carry ZSTD and LZ4_FRAME bodies	15;16;17;18;19	never	-
+zstd_lz4_optional	zstd_lz4_optional	premise: zstd.parquet and lz4.parquet store every column as ZSTD and LZ4_RAW (pyarrow says LZ4)	15;16;17;18;19	never	-
+zstd_lz4_optional	zstd_lz4_optional	read_arrow reads a ZSTD body, or refuses it with 0A000 without libzstd	15;16;17;18;19	2026-12-05	columnar_compression.c: zstd tested by PostgreSQL's HAVE_LIBZSTD again;columnar_arrow.c: the ZSTD body refusal guarded by PGC_HAVE_LZ4
+zstd_lz4_optional	zstd_lz4_optional	read_arrow reads an LZ4_FRAME body, or refuses it with 0A000 without liblz4	15;16;17;18;19	2026-12-05	columnar_arrow.c: the LZ4_FRAME body refusal guarded by PGC_HAVE_ZSTD
+zstd_lz4_optional	zstd_lz4_optional	read_parquet decodes a ZSTD file, or refuses it by name without libzstd	15;16;17;18;19	2026-12-05	columnar_compression.c: zstd tested by PostgreSQL's HAVE_LIBZSTD again;columnar_parquet_codec.c: ZSTD reported as built under PGC_HAVE_LZ4
+zstd_lz4_optional	zstd_lz4_optional	read_parquet decodes an LZ4_RAW file, or refuses it by name without liblz4	15;16;17;18;19	2026-12-05	columnar_parquet_codec.c: LZ4_RAW reported as built under PGC_HAVE_ZSTD
+zstd_lz4_optional	zstd_lz4_optional	the module references LZ4 symbols exactly when it lists liblz4 as needed	15;16;17;18;19	2026-12-05	Makefile: PGC_HAVE_LZ4 defined but -llz4 dropped
+zstd_lz4_optional	zstd_lz4_optional	the module references ZSTD_ symbols exactly when it lists libzstd as needed	15;16;17;18;19	2026-12-05	columnar_compression.c: zstd tested by PostgreSQL's HAVE_LIBZSTD again;Makefile: PGC_HAVE_ZSTD defined but -lzstd dropped;main's sources built with a pkg-config that cannot find libzstd

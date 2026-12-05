@@ -19,10 +19,10 @@
 #ifdef HAVE_LIBZ
 #include <zlib.h>
 #endif
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 #include <zstd.h>
 #endif
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 #include <lz4.h>
 #endif
 #ifdef PGC_HAVE_BROTLI
@@ -141,7 +141,7 @@ PgColumnarSnappyRawUncompress(const uint8 *in, size_t inlen, StringInfo out)
 	return snappy_raw_uncompress(in, inlen, out);
 }
 
-#if defined(HAVE_LIBZ) || defined(HAVE_LIBZSTD) || defined(HAVE_LIBLZ4)
+#if defined(HAVE_LIBZ) || defined(PGC_HAVE_ZSTD) || defined(PGC_HAVE_LZ4)
 /*
  * The empty result for a page whose declared uncompressed size is 0.
  */
@@ -246,7 +246,7 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 			}
 #endif
 
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 		case PQC_ZSTD:
 			{
 				size_t		got;
@@ -264,7 +264,7 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 			}
 #endif
 
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 		case PQC_LZ4_RAW:
 			{
 				int			got;
@@ -473,11 +473,11 @@ PgColumnarParquetCodecBuilt(int codec)
 		case PQC_GZIP:
 			return true;
 #endif
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 		case PQC_ZSTD:
 			return true;
 #endif
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 		case PQC_LZ4_RAW:
 			return true;
 #endif
@@ -538,7 +538,7 @@ PgColumnarParquetCompress(int codec, int level, const char *src, size_t srclen,
 			}
 #endif
 
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 		case PQC_ZSTD:
 			{
 				size_t		bound = ZSTD_compressBound(srclen);
@@ -555,7 +555,7 @@ PgColumnarParquetCompress(int codec, int level, const char *src, size_t srclen,
 			}
 #endif
 
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 		case PQC_LZ4_RAW:
 			{
 				int			bound = LZ4_compressBound((int) srclen);

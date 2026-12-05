@@ -34,8 +34,8 @@ The default codec is `zstd` at level 3. Set the default for new data with
 | --- | --- |
 | `none` | No block codec. Not reliably the cheapest to write or the largest on disk; see below. |
 | `pglz` | Built in, always available. |
-| `lz4` | Available when built with `liblz4`. Fast decompression. |
-| `zstd` | Available when built with `libzstd`. Higher compression at a given speed than `pglz`; the level trades size against write cost. |
+| `lz4` | Available when built with `liblz4`. Fast decompression. Without it, chunks are stored uncompressed. |
+| `zstd` | Available when built with `libzstd`. Without it, chunks are stored uncompressed. Higher compression at a given speed than `pglz`; the level trades size against write cost. |
 
 A codec change applies to data written after the change. To apply it to existing
 data, rewrite the table with [`pgcolumnar.vacuum`](sql-reference.md#pgcolumnarvacuumtablename-regclass-stripe_count-int-default-0).
