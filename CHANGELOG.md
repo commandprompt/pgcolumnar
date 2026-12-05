@@ -1124,6 +1124,20 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- An Avro `deflate` block, the usual codec of Iceberg manifests, can be
+  cancelled, no longer leaks zlib's state when it fails, and its errors name
+  the file (#2400). The inflater let zlib allocate with `malloc`, so an ERROR
+  raised while the stream was open (out of memory as the buffer grew towards
+  the 256 MiB block limit) never freed zlib's state and window: about 40 kB per
+  failed block, for the life of the backend. zlib now allocates through
+  `palloc`, as the gzip `metadata.json` reader's does, so the memory context
+  frees it. It never checked for interrupts, so a `statement_timeout` or cancel
+  waited for the whole block; it now inflates at most 4 MiB per call and checks
+  between calls, so a statement reading a 200 MiB block ends within milliseconds
+  of its timeout rather than about 160 ms later, at the block's end, on PG 18.
+  And `corrupt Avro deflate block`, `truncated Avro deflate block` and
+  `Avro block exceeds 268435456 bytes` now say `in "<file>"`, as the snappy and
+  zstandard codecs' errors do. `test/avro_deflate.sh` and its pytest twin.
 - On a columnar table with a unique index, an `UPDATE` of one key no longer
   waits for every other open transaction that wrote to the table (#2390). The
   unique check fetches the existing row under a dirty snapshot and waits on the
