@@ -16,7 +16,7 @@
 #include "columnar_parquet_codec.h"
 #include "columnar_parquet_format.h"
 
-#ifdef HAVE_LIBZ
+#ifdef PGC_HAVE_ZLIB
 #include <zlib.h>
 #endif
 #ifdef PGC_HAVE_ZSTD
@@ -141,7 +141,7 @@ PgColumnarSnappyRawUncompress(const uint8 *in, size_t inlen, StringInfo out)
 	return snappy_raw_uncompress(in, inlen, out);
 }
 
-#if defined(HAVE_LIBZ) || defined(PGC_HAVE_ZSTD) || defined(PGC_HAVE_LZ4)
+#if defined(PGC_HAVE_ZLIB) || defined(PGC_HAVE_ZSTD) || defined(PGC_HAVE_LZ4)
 /*
  * The empty result for a page whose declared uncompressed size is 0.
  */
@@ -215,7 +215,7 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 			*outlen = scratch->len;
 			return true;
 
-#ifdef HAVE_LIBZ
+#ifdef PGC_HAVE_ZLIB
 		case PQC_GZIP:
 			{
 				z_stream	zs;
@@ -469,7 +469,7 @@ PgColumnarParquetCodecBuilt(int codec)
 		case PQC_UNCOMPRESSED:
 		case PQC_SNAPPY:
 			return true;
-#ifdef HAVE_LIBZ
+#ifdef PGC_HAVE_ZLIB
 		case PQC_GZIP:
 			return true;
 #endif
@@ -507,7 +507,7 @@ PgColumnarParquetCompress(int codec, int level, const char *src, size_t srclen,
 			snappy_raw_compress((const uint8 *) src, srclen, out);
 			return;
 
-#ifdef HAVE_LIBZ
+#ifdef PGC_HAVE_ZLIB
 		case PQC_GZIP:
 			{
 				z_stream	zs;
