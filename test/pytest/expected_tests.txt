@@ -405,7 +405,9 @@
 # restated by jdatcmd onto aa8ad63f: 934 + 2 (this branch's guard tests) = 936.
 # guard_tests restated for #2370 onto 5c7b5a23: 936 + 8 (test_layer.py: four `if-env VAR=VALUE` arms, the bare
 # `if-env VAR` arm, and three one-name-one-outcome arms for cannot_run), by collection over NO_CLUSTER: 944.
-guard_tests 944
+# guard_tests 944 -> 946 for the #2372 review's mutant L (a refusal that compares only the last record):
+# two test_layer.py arms decline or run a name two records back, by collection.
+guard_tests 946
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and

@@ -274,6 +274,45 @@ def test_a_decline_under_a_name_the_test_already_ran_is_refused(pytester, expect
                     "and it is refused for that reason")
 
 
+def test_a_check_under_a_name_declined_earlier_not_last_is_refused(pytester, expect):
+    """Any earlier decline counts, not only the previous record (#2372 review, mutant L).
+    native_fetch_position declines both ratios, then would time both: decline A,
+    decline B, then check A. A refusal that compared only the last record let it
+    through as `2 pass + 0 fail + 2 unrun = 4`."""
+    pytester.makeconftest("pytest_plugins = ['pgc_vacuity']")
+    pytester.makepyfile(
+        """
+        def test_two_declines_then_the_first_measured(expect):
+            expect.cannot_run("UNMET_PRECONDITION", "a wall-clock ratio", name="ratio one holds")
+            expect.cannot_run("UNMET_PRECONDITION", "a wall-clock ratio", name="ratio two holds")
+            expect.num(1, 1, "ratio one holds")
+        """
+    )
+    result = pytester.runpytest("-p", "pgc_vacuity")
+    expect.outcomes(result, "a check under a name declined two records back fails the test",
+                    passed=0, failed=1)
+    expect.contains(result.stdout.str(), "already declined",
+                    "and it is refused for that reason, two records back")
+
+
+def test_a_decline_under_a_name_run_earlier_not_last_is_refused(pytester, expect):
+    """The reverse, two records back: check A, check B, then decline A."""
+    pytester.makeconftest("pytest_plugins = ['pgc_vacuity']")
+    pytester.makepyfile(
+        """
+        def test_two_checks_then_the_first_declined(expect):
+            expect.num(1, 1, "ratio one holds")
+            expect.num(2, 2, "ratio two holds")
+            expect.cannot_run("UNMET_PRECONDITION", "a wall-clock ratio", name="ratio one holds")
+        """
+    )
+    result = pytester.runpytest("-p", "pgc_vacuity")
+    expect.outcomes(result, "a decline under a name run two records back fails the test",
+                    passed=0, failed=1)
+    expect.contains(result.stdout.str(), "already ran",
+                    "and it is refused for that reason, two records back")
+
+
 def test_other_names_still_run_after_a_decline(pytester, expect):
     """The control: a premise before the decline and a check after it, under other
     names, are what the timing twins do, and they stay legal."""

@@ -549,6 +549,8 @@ one of those eight measurements exited 0.
 | `test_an_unrunnable_test_names_its_reason_and_its_detail` | the `UNRUN` line carries reason and detail | nothing was printed at all |
 | `test_a_check_under_a_name_the_test_declined_is_refused` | a check under a name the same test declared unrunnable fails the test (#2372 review, B1) | a twin whose decline fell through timed the ratio anyway: `1 pass + 1 unrun = 2` for one check, exit 67 as a decline |
 | `test_a_decline_under_a_name_the_test_already_ran_is_refused` | the same contradiction in the other order, measured then declined, fails the test | the name is counted twice |
+| `test_a_check_under_a_name_declined_earlier_not_last_is_refused` | decline A, decline B, then check A fails the test: any earlier decline counts, not only the previous record (#2372 review, mutant L) | a refusal that read only the last record let native_fetch_position's shape through as `2 pass + 2 unrun = 4` |
+| `test_a_decline_under_a_name_run_earlier_not_last_is_refused` | check A, check B, then decline A fails the test | the reverse, two records back |
 | `test_other_names_still_run_after_a_decline` | **control**: a premise before a decline and a check after it, under other names, still pass, and the run still exits 67 | — |
 | `test_a_real_failure_outranks_an_unrunnable_test` | a run with both exits 1, not 67 | — |
 | `test_an_expected_unrunnable_test_leaves_the_run_green` | #1163. The same declaration the three arms above exit 67 for, listed for this major, exits 0, so the difference is the list and not the declaration |
