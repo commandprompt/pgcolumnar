@@ -14198,9 +14198,9 @@ zlib_optional	zlib_optional	no source tests PostgreSQL's HAVE_LIBZ	15;16;17;18;1
 zlib_optional	zlib_optional	premise: gzip.parquet stores every column as GZIP	15;16;17;18;19	never	-
 zlib_optional	zlib_optional	premise: the Iceberg copies' manifests were re-encoded and decoded back, their data uncompressed	15;16;17;18;19	never	-
 zlib_optional	zlib_optional	premise: the gzip metadata.json starts with the gzip magic	15;16;17;18;19	never	-
-zlib_optional	zlib_optional	premise: the module links zlib unless PGC_WITHOUT_ZLIB=1	15;16;17;18;19	2026-12-05	Makefile: PGC_WITHOUT_ZLIB ignored;the sources before #2389 (7d3d669b): HAVE_LIBZ tests and an unguarded zlib.h
 zlib_optional	zlib_optional	premise: the table with null-codec manifests reads	15;16;17;18;19	never	-
 zlib_optional	zlib_optional	read_parquet decodes a GZIP file, or refuses it by name without zlib	15;16;17;18;19	2026-12-05	columnar_parquet_codec.c: GZIP reported as built without zlib
+zlib_optional	zlib_optional	the module links zlib unless PGC_WITHOUT_ZLIB=1	15;16;17;18;19	2026-12-05	Makefile: PGC_WITHOUT_ZLIB ignored;the sources before #2389 (7d3d669b): HAVE_LIBZ tests and an unguarded zlib.h
 zlib_optional	zlib_optional	the module references zlib symbols exactly when it lists libz as needed	15;16;17;18;19	2026-12-05	Makefile: PGC_HAVE_ZLIB defined without linking zlib
 zonemap_cost	zonemap_cost	a correlated restriction picks the columnar scan (#434)	15;16;17;18;19	2026-10-19	the reader skips a cross-type scan key again (#477);the zone-map survival estimate gives no discount (survival 1.0)
 zonemap_cost	zonemap_cost	a demonstrably pruning restriction is discounted whatever its correlation (#461)	15;16;17;18;19	2026-10-19	a blanket discount: every restriction's survival is 0.2;the reader skips a cross-type scan key again (#477);the zone-map survival estimate gives no discount (survival 1.0)

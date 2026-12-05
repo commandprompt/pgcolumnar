@@ -222,7 +222,7 @@ def test_the_iceberg_copies_were_reencoded(request, expect):
 def test_the_module_links_zlib_unless_told_not_to(request, expect):
     r = _r(request, expect)
     if r is not None:
-        expect.text(*r["zlib"], "premise: the module links zlib unless PGC_WITHOUT_ZLIB=1")
+        expect.text(*r["zlib"], "the module links zlib unless PGC_WITHOUT_ZLIB=1")
 
 
 def test_zlib_symbols_come_with_libz(request, expect):

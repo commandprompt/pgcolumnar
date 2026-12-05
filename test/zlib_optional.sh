@@ -63,7 +63,7 @@ check "premise: gzip.parquet stores every column as GZIP" "$(fact pq_codecs)" "G
 check "premise: the Iceberg copies' manifests were re-encoded and decoded back, their data uncompressed" \
 	"$(fact day_avro) $(fact day_data_codecs) $(fact del_avro) $(fact del_data_codecs)" \
 	"day-null:2 day-deflate:2 day-snappy:2 day-badcrc:2 UNCOMPRESSED del-null:128 UNCOMPRESSED"
-check "premise: the module links zlib unless PGC_WITHOUT_ZLIB=1" "$ZLIB" "$WANT_ZLIB"
+check "the module links zlib unless PGC_WITHOUT_ZLIB=1" "$ZLIB" "$WANT_ZLIB"
 check "the module references zlib symbols exactly when it lists libz as needed" "$ZLIB $NEEDS" "$ZLIB $ZLIB"
 
 # Preprocessor lines only: prose may name PostgreSQL's macro freely.
