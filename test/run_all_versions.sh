@@ -64,6 +64,7 @@ SUITES=(
 	autovacuum_expire
 	autovacuum_verb_txn
 	autovacuum_yield
+	avro_codecs
 	avro_manifest
 	base_scan_io
 	batch_fold_explain
@@ -135,6 +136,7 @@ SUITES=(
 	iceberg_name_mapping
 	iceberg_name_mapping_memory
 	iceberg_objstore
+	iceberg_pos_delete_memory
 	iceberg_rest
 	iceberg_rest_scan
 	iceberg_rest_server
@@ -258,6 +260,7 @@ SUITES=(
 	native_zonemap
 	native_zonemap_narrow
 	native_zonemap_session
+	nested_write_fetch_cache
 	nologin_workers
 	objstore_addressing
 	objstore_allowlist
@@ -285,6 +288,8 @@ SUITES=(
 	parallel_scan_cost
 	parallel_vector_agg
 	parquet_bind_by_name
+	parquet_brotli
+	parquet_codec_refusal
 	parquet_count_bounds
 	parquet_encodings
 	parquet_export
@@ -345,6 +350,7 @@ SUITES=(
 	rollup
 	rollup_partitioned
 	row_group_merge
+	row_lock_table
 	row_number_giveback
 	row_triggers
 	savepoint_flush
@@ -378,6 +384,7 @@ SUITES=(
 	unique_conc
 	unlogged
 	update_conc
+	update_group_scaling
 	utility_aborted_block
 	vacuum_full
 	vacuum_lock_privilege

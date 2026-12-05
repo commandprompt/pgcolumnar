@@ -2374,6 +2374,15 @@ PgColumnarDeleteMetadata(uint64 storageId)
 	 * PG18). Reset here so the memo's correctness does not depend on it.
 	 */
 	PgColumnarGroupMemoReset(true);
+
+	/*
+	 * The decoded-group cache is scoped to the top-level statement, not to the
+	 * command (#2369), so no command id masks a stale hit for it either. After
+	 * the TRUNCATE path's wipe the metapage hands out the same group numbers,
+	 * row numbers and offsets again, and a group of the same shape would match
+	 * an entry decoded from the old one.
+	 */
+	PgColumnarFetchCacheInvalidate();
 }
 
 /*

@@ -3504,6 +3504,7 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 {
 	SnapshotData deadHorizon;
 	Snapshot	deadHorizonReg;
+	Snapshot	readSnapshot;
 	PgColumnarReadState *readState;
 	bool		ownReadState;
 	Bitmapset  *projected;
@@ -3614,17 +3615,16 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 		 */
 		PgColumnarReadSetProjection(readState, projected);
 		ownReadState = false;
+		readSnapshot = scan->rs_snapshot;
 	}
 	else
 	{
-		Snapshot	snapshot;
-
 		if (ActiveSnapshotSet())
-			snapshot = GetActiveSnapshot();
+			readSnapshot = GetActiveSnapshot();
 		else
-			snapshot = GetTransactionSnapshot();
+			readSnapshot = GetTransactionSnapshot();
 
-		readState = PgColumnarBeginRead(table_rel, snapshot, NULL,
+		readState = PgColumnarBeginRead(table_rel, readSnapshot, NULL,
 									  projected, 0, NULL);
 		ownReadState = true;
 	}
@@ -3641,13 +3641,36 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 	 * its size where heap's shrank to a tenth. curcid 0 keeps this transaction's
 	 * own writes out of it; a row it deleted is not dead to all anyway.
 	 */
-	memset(&deadHorizon, 0, sizeof(deadHorizon));
-	deadHorizon.snapshot_type = SNAPSHOT_MVCC;
-	deadHorizon.xmin = GetOldestNonRemovableTransactionId(table_rel);
-	deadHorizon.xmax = deadHorizon.xmin;
-	deadHorizon.curcid = FirstCommandId;
-	/* registered: a visibility check asserts it (PG 18+), and the copy outlives this frame */
-	deadHorizonReg = RegisterSnapshot(&deadHorizon);
+	/*
+	 * EXCEPT IN A CONCURRENT BUILD, WHERE THE HORIZON IS THE BUILD'S OWN SNAPSHOT
+	 * (#2379). heapam_index_build_range_scan computes OldestXmin only when
+	 * !ii_Concurrent; a concurrent build reads under an MVCC snapshot and indexes
+	 * exactly the rows that snapshot sees, every one as alive. A transaction whose
+	 * snapshot is older and still sees a row deleted before the build's never uses
+	 * the new index: core waits for every such snapshot (WaitForOlderSnapshots)
+	 * before the index is marked valid or swapped in, and validate adds the rows
+	 * written after the build's snapshot. With the dead-to-all horizon instead, one
+	 * idle REPEATABLE READ session anywhere kept every deleted row's entry, so
+	 * REINDEX CONCURRENTLY reclaimed nothing on a busy server, where heap's shrank
+	 * to a tenth. The horizon is the snapshot the reader reads under, the parallel
+	 * scan's in a parallel build, so a row deleted under the one is deleted under
+	 * the other and none is emitted as not alive.
+	 */
+	if (index_info->ii_Concurrent)
+	{
+		Assert(IsMVCCSnapshot(readSnapshot));
+		deadHorizonReg = RegisterSnapshot(readSnapshot);
+	}
+	else
+	{
+		memset(&deadHorizon, 0, sizeof(deadHorizon));
+		deadHorizon.snapshot_type = SNAPSHOT_MVCC;
+		deadHorizon.xmin = GetOldestNonRemovableTransactionId(table_rel);
+		deadHorizon.xmax = deadHorizon.xmin;
+		deadHorizon.curcid = FirstCommandId;
+		/* registered: a visibility check asserts it (PG 18+), and the copy outlives this frame */
+		deadHorizonReg = RegisterSnapshot(&deadHorizon);
+	}
 	PgColumnarReadSetDeadHorizon(readState, deadHorizonReg);
 
 	/*
@@ -7500,9 +7523,11 @@ _PG_init(void)
 	DefineCustomIntVariable("pgcolumnar.row_lock_buckets",
 							"Advisory-lock buckets per storage for same-row "
 							"UPDATE/DELETE serialization.",
-							"Bounds the transaction's held row locks to at most "
-							"this many per storage, so a bulk UPDATE cannot "
-							"exhaust the lock table. The same row always hashes to "
+							"Also bounds the buckets one transaction holds over "
+							"all the storages it writes; past that it takes one "
+							"lock per further storage instead (#2371), so a bulk "
+							"UPDATE over many partitions cannot exhaust the lock "
+							"table. The same row always hashes to "
 							"the same bucket; unrelated rows may share one, which "
 							"only over-serializes. Fixed at server start because "
 							"the bucket is part of the advisory lock tag: two "
@@ -7514,6 +7539,17 @@ _PG_init(void)
 							1, 1048576,
 							PGC_POSTMASTER,
 							0,
+							NULL, NULL, NULL);
+
+	DefineCustomIntVariable("pgcolumnar.row_lock_hold_ms",
+							"Dev/test: wait this many ms inside a same-row "
+							"UPDATE probe, between the row's bucket and the "
+							"storage lock.",
+							NULL,
+							&pgcolumnar_row_lock_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
 							NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("pgcolumnar.autovacuum",

@@ -882,8 +882,22 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   deadlock. One of them then gets `deadlock_detected` (40P01), which is also
   retryable. The GUC
   `pgcolumnar.enable_row_update_lock` (default on) controls this serialization.
-  The GUC `pgcolumnar.row_lock_buckets` (default 1024) bounds the held locks per
-  storage, so a bulk update cannot exhaust the lock table. Unrelated rows may
+  The GUC `pgcolumnar.row_lock_buckets` (default 1024) bounds the buckets a
+  transaction holds, over all the tables and partitions it writes. Past that, it
+  takes one lock for each further storage it writes, and no more buckets there.
+  So a bulk `UPDATE` or `DELETE` over many partitions holds at most 1024 of these
+  locks plus one per partition (#2371). Before, the bound applied per storage, and
+  a statement over 14 partitions at default settings failed with
+  `out of shared memory`. Take a table with a unique index. A transaction past
+  its bound serializes the other transactions' `UPDATE`s of each further
+  partition it wrote, until it ends. They wait for it even on rows it did not
+  touch. So two bulk `UPDATE`s on one such table can deadlock once one of them
+  holds 1024 buckets. One then gets `deadlock_detected` (40P01), which is
+  retryable (#2376). Measured: transaction B has updated a row of a partition and is still
+  open. Transaction A, past its bound, updates another row there and waits for B,
+  as such an `UPDATE` waits for any open writer of the partition. B then updates a
+  third row, which A never touched. B waits for A, and B gets 40P01. With the
+  bound per storage, B did not wait, and both succeeded. Unrelated rows may
   share a bucket. At the end of a statement a writer skips a bucket another
   transaction holds. It waits only on the row groups it deletes from, so writers
   of disjoint row groups never wait for each other there (#2184). An `UPDATE` on a
@@ -968,8 +982,13 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `unique_violation`. Both results refuse the duplicate. Turn the serialization off with
   `pgcolumnar.enable_unique_insert_lock = off`. The locks use the shared lock
   table. One statement that inserts into many partitions, each with a unique
-  index, immediate or deferrable, can fail with `out of shared memory`. Raise
-  `max_locks_per_transaction` if it does.
+  index, immediate or deferrable, can fail with `out of shared memory`. So can an
+  `UPDATE` over such partitions, because each new row version takes these locks
+  too. This bound is per index, up to `unique_lock_buckets` per partition, unlike
+  the row-identity bound above. At default settings, measured on PostgreSQL 18, an
+  `INSERT` failed at 115 partitions with a primary key and an `UPDATE` at 105. On
+  PostgreSQL 19 they failed at 135 and 125.
+  Raise `max_locks_per_transaction` if it does.
 - A writer holds the delete lock of each row group it deletes from until
   commit. Two transactions can touch the same two row groups in opposite order,
   in separate statements. They can then deadlock on those locks, and one gets
@@ -1295,7 +1314,10 @@ therefore still be cheaper as a scan.
 - Stale index entries left by deletes and updates are filtered on fetch and
   reclaimed by `REINDEX`, not removed opportunistically. `REINDEX` keeps the entry
   of a deleted row only while a transaction that began before the delete is still
-  running, as it does on heap.
+  running, as it does on heap. `REINDEX CONCURRENTLY` and `CREATE INDEX
+  CONCURRENTLY` keep none of them, also as on heap (#2379). They index the rows
+  their own snapshot sees. PostgreSQL waits for every older transaction before the
+  new index is used.
 - `CREATE INDEX CONCURRENTLY`, `REINDEX INDEX CONCURRENTLY` and `REINDEX TABLE
   CONCURRENTLY` work on a columnar table, and writes continue while they run
   (#2099). PostgreSQL keeps its own locks and waits. The table access method's
@@ -1850,10 +1872,16 @@ include a codec, a request for it uses a codec that the build does include.
 `pglz` and `none` are always available.
 
 When reading external Parquet files, the reader decodes uncompressed, Snappy,
-GZIP, ZSTD, and LZ4_RAW pages. GZIP needs a build with zlib. ZSTD and LZ4_RAW
-need the same libraries as the native codecs. A page whose codec the build did
-not include fails with an explicit decode error. LZO, BROTLI, and the deprecated
-Hadoop-framed LZ4 (codec 5, as distinct from LZ4_RAW) are not read.
+GZIP, ZSTD, LZ4_RAW, and BROTLI pages. GZIP needs a build with zlib. ZSTD and
+LZ4_RAW need the same libraries as the native codecs. BROTLI needs libbrotlidec
+(#2124). LZO and the deprecated Hadoop-framed LZ4 (codec 5, as distinct from
+LZ4_RAW) are not read. A column the query reads whose codec the build cannot
+decode is refused with SQLSTATE 0A000. The message names the file, the column
+and the codec, for example `Parquet file "/data/t.parquet" column "s" is
+compressed with LZO, which this build cannot decode`. A column the query does not read is not checked. So the Parquet foreign
+table can still read the other columns of such a file (#2124). `read_parquet`
+and `import_parquet` read every column they declare, so a declared column in
+such a codec is refused.
 
 `export_parquet` and `parallel_export_parquet` write the same five codecs
 (#2116). Snappy, the default, is part of every build. GZIP, ZSTD and LZ4_RAW need
@@ -2239,11 +2267,23 @@ table at its current snapshot. It has these limits:
   and name it `*.gz.metadata.json` or `*.metadata.json.gz`. The reader detects
   gzip by its first two bytes, not by the name. The cap of 64 MiB applies to the
   inflated JSON. A larger file is refused with SQLSTATE 54000.
-- Manifests and manifest lists must use the Avro codec `null` or `deflate`. The
-  reader refuses `zstandard`, `snappy`, `bzip2`, and `xz` with SQLSTATE 0A000.
-  Java Iceberg writes `zstd` or `snappy` manifests when the table property
-  `write.avro.compression-codec` asks for them. Rewrite such a table with
-  `gzip` (deflate) or no compression to read it here.
+- Manifests and manifest lists may use the Avro codec `null`, `deflate`,
+  `snappy` or `zstandard`. Java Iceberg writes `zstd` or `snappy` manifests when
+  the table property `write.manifest.compression-codec` asks for them.
+  `zstandard` needs a build with libzstd. A build without it refuses such a file
+  with SQLSTATE 0A000, and the message names the codec and the file.
+- The reader refuses `bzip2` and `xz` the same way. pyiceberg can write `bzip2`
+  manifests, but Java Iceberg does not offer it. Rewrite such a table with `gzip`
+  (deflate) or no compression to read it here.
+- A manifest block may decompress to at most 256 MiB, and a whole manifest to at
+  most 1 GiB. Past either limit, the read fails with SQLSTATE 54000. A snappy
+  block whose stored CRC32 does not match its decoded bytes fails with XX001.
+- A zstd frame names the window its decoder needs, and libzstd allocates it
+  outside PostgreSQL's memory accounting. The reader allows a window of up to
+  128 MiB (2^27 bytes), libzstd's own default limit. No zstd compression level
+  names more. Only an explicit window setting, such as long-distance matching,
+  can. A frame that names more fails with XX001. So one zstd block can cost up
+  to 256 MiB of output plus a 128 MiB window.
 - The metadata path and every path the table records may be a local path, or an
   `s3://`, `gs://`, `http://`, or `https://` URL. The reader treats `s3a://` and
   `s3n://`, the Hadoop names for S3, as `s3://`. So a table may record its location
@@ -2254,6 +2294,12 @@ table at its current snapshot. It has these limits:
 - A scan holds every applicable equality-delete row in memory until it ends.
   The memory is not bounded by `work_mem`, so a table with very many
   equality-delete rows needs memory in proportion to them.
+- A scan also holds its position deletes in memory until it ends (#2126). Each
+  delete row costs about 8 bytes. A data file's own deletes cost 8 bytes more
+  each while that file is read. Each data-file path is held once, not once per
+  row. The memory is not bounded by `work_mem`: 10,000,000 position deletes need
+  about 80 MB. A delete row that names no data file the scan reads costs nothing.
+  So does one for a file that a `pgcolumnar_iceberg` foreign table prunes.
 - Only top-level primitive columns can be read. A column that names a struct,
   list or map field is an error, whatever type it is declared with (#1788).
 - A promoted column (`int` to `long`, `float` to `double`, or a wider `decimal`)
