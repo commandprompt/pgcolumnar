@@ -77,6 +77,18 @@ PG_CPPFLAGS += -DHAVE_LIBZSTD $(shell $(PKG_CONFIG) --cflags libzstd)
 SHLIB_LINK += $(shell $(PKG_CONFIG) --libs libzstd)
 endif
 
+# libbrotlidec, for reading BROTLI-compressed Parquet pages (#2124). Optional
+# like lz4 and zstd: linked when pkg-config finds it, and left out with
+# `make PGC_WITHOUT_BROTLI=1`, as CI's leg without the optional libraries does.
+# PostgreSQL has no brotli macro, so the extension defines its own. Without it,
+# a BROTLI column is refused by name with SQLSTATE 0A000.
+ifneq ($(PGC_WITHOUT_BROTLI),1)
+ifeq ($(shell $(PKG_CONFIG) --exists libbrotlidec && echo yes),yes)
+PG_CPPFLAGS += -DPGC_HAVE_BROTLI $(shell $(PKG_CONFIG) --cflags libbrotlidec)
+SHLIB_LINK += $(shell $(PKG_CONFIG) --libs libbrotlidec)
+endif
+endif
+
 # zlib, for reading GZIP-compressed Parquet pages (the Parquet GZIP codec is a
 # gzip stream). PostgreSQL itself links zlib, but the extension must link it too
 # to call inflate; when absent, GZIP Parquet files error cleanly.

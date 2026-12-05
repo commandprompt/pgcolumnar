@@ -308,7 +308,7 @@ and writes continue.
   constraints and the exclusion constraints. It therefore cannot leave the table
   in a state that ordinary DML would refuse. The Parquet reader parses the Thrift
   metadata. It reads uncompressed pages and pages compressed with Snappy, GZIP,
-  ZSTD, or LZ4_RAW. It decodes the PLAIN encoding and the dictionary encoding, from
+  ZSTD, LZ4_RAW, or BROTLI. It decodes the PLAIN encoding and the dictionary encoding, from
   data-page version 1 and version 2.
 - Both directions cover scalar types, one-dimensional arrays, and composite types
   (Arrow List and Struct, Parquet LIST and group), with nulls at every level. The

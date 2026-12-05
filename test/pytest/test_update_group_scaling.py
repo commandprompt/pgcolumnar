@@ -1,0 +1,218 @@
+"""An UPDATE re-fetches each old row without reading the table's whole row-group list
+again (#2374). The pytest twin of `test/update_group_scaling.sh`, every check by the
+shell's name.
+
+Core fetches the old version of every row an UPDATE changes by its item pointer under
+SnapshotAny (ExecModifyTable), and so does DELETE ... RETURNING for the row it returns
+and an AFTER ROW trigger for OLD and NEW. The row-group lookup behind that fetch memoized
+only MVCC snapshots, so each SnapshotAny fetch read the storage's whole row_group list
+out of the catalog: O(rows x row groups) catalog tuples per statement. A DELETE, which
+re-fetches nothing, stayed linear.
+
+The work is counted, not timed: the row_group catalog tuples, heap and index, that the
+statement read, from this transaction's own statistics
+(pg_stat_get_xact_tuples_returned), at two table sizes with the same group size. LARGE
+has 4 times the rows and the groups of SMALL, so linear work reads about 4 times as many
+tuples and rows x groups work about 16 times. The bound is 6, as check_ratio applies it
+(rounded to two places). Each arm gets a fresh pair of tables, because an UPDATE appends
+its new versions as new groups. Last, an UPDATE through two columnar partitions whose
+row numbers coincide, in groups of different sizes, keeps every row's own values.
+"""
+import psycopg
+import pytest
+
+GROUP = 1000
+SMALL = 4000
+LARGE = 16000
+BOUND = 6
+
+WORK = """SELECT sum(pg_stat_get_xact_tuples_returned(x.r))
+            FROM (SELECT 'pgcolumnar.row_group'::regclass::oid
+                  UNION ALL SELECT indexrelid FROM pg_index
+                            WHERE indrelid = 'pgcolumnar.row_group'::regclass) x(r)"""
+
+ARMS = {
+    "update": ("UPDATE {t} SET s = 'z'", None),
+    "returning": ("WITH d AS (DELETE FROM {t} RETURNING id) SELECT count(*) FROM d", None),
+    "trigger": ("UPDATE {t} SET s = 'z'",
+                "CREATE TRIGGER ugs_t AFTER UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION ugs_noop()"),
+    "delete": ("DELETE FROM {t}", None),
+}
+
+
+# Two storages in one statement: each partition's row numbers start at 1, and the
+# partitions get different group sizes, so a memo slot answering for the wrong storage
+# would decode the wrong row.
+PART_SETUP = [
+    "DROP TABLE IF EXISTS ugs_part",
+    "CREATE TABLE ugs_part (id int, tag text, s text) PARTITION BY RANGE (id)",
+    "CREATE TABLE ugs_part_1 PARTITION OF ugs_part FOR VALUES FROM (1) TO (100000) USING pgcolumnar",
+    "CREATE TABLE ugs_part_2 PARTITION OF ugs_part FOR VALUES FROM (100000) TO (200000) USING pgcolumnar",
+    "SET pgcolumnar.stripe_row_limit = 1000",
+    "INSERT INTO ugs_part SELECT x, 'one', md5(x::text) FROM generate_series(1, 3000) x",
+    "SET pgcolumnar.stripe_row_limit = 1500",
+    "INSERT INTO ugs_part SELECT 100000 + x, 'two', md5(x::text) FROM generate_series(1, 3000) x",
+]
+PART_PREMISE = """SELECT string_agg(r, ' ' ORDER BY r) FROM (
+    SELECT min(first_row_number) || '-' || max(first_row_number + row_count - 1) || ':' || count(*) AS r
+      FROM pgcolumnar.row_group
+     WHERE storage_id IN (pgcolumnar.get_storage_id('ugs_part_1'), pgcolumnar.get_storage_id('ugs_part_2'))
+     GROUP BY storage_id) z"""
+PART_ROWS = """SELECT md5(string_agg(tableoid::regclass || ':' || id || ':' || tag, ',' ORDER BY id))
+    || '|' || count(*) FILTER (WHERE s = 'z') FROM ugs_part"""
+
+
+def _limits(conn):
+    conn.execute(f"SET pgcolumnar.stripe_row_limit = {GROUP}")
+    conn.execute(f"SET pgcolumnar.chunk_group_row_limit = {GROUP}")
+
+
+def _build(dsn, table, rows):
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        _limits(conn)
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
+        conn.execute(f"CREATE TABLE {table} (id int, s text) USING pgcolumnar")
+        conn.execute(f"INSERT INTO {table} SELECT x, md5(x::text) FROM generate_series(1, {rows}) x")
+
+
+def _one(dsn, sql):
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        return conn.execute(sql).fetchone()[0]
+
+
+def _work(dsn, sql):
+    """-> the row_group catalog tuples sql read, in one transaction of its own, or
+    "ERROR:<sqlstate>" when sql fails, which no ratio accepts."""
+    with psycopg.connect(dsn) as conn:
+        _limits(conn)
+        try:
+            conn.execute(sql)
+        except psycopg.Error as exc:
+            return f"ERROR:{exc.sqlstate}"
+        got = conn.execute(WORK).fetchone()[0]
+        conn.commit()
+        return int(got)
+
+
+def _ratio(a, b, bound):
+    """-> 'within' when a/b, rounded to two places, is at most bound, as check_ratio."""
+    if not isinstance(a, int) or not isinstance(b, int):
+        return f"not a measurement, so no ratio was formed: a=[{a}] b=[{b}]"
+    if not a or not b:
+        return f"a side of the ratio is zero, so nothing was measured: a=[{a}] b=[{b}]"
+    r = round(a / b, 2)
+    return "within" if r <= bound else f"{r:.2f}x exceeds the {bound}x bound (a={a} b={b})"
+
+
+def _logcount(pgc_cluster, needle):
+    return (pgc_cluster.datadir / "server.log").read_text(errors="replace").count(needle)
+
+
+@pytest.fixture(scope="module")
+def ugs(pgc_cluster):
+    dsn = pgc_cluster.dsn()
+    crashes = _logcount(pgc_cluster, "terminated by signal")
+    r = {}
+    _build(dsn, "ugs_p_s", SMALL)
+    _build(dsn, "ugs_p_l", LARGE)
+    r["groups"] = "|".join(
+        str(_one(dsn, f"SELECT count(*) FROM pgcolumnar.row_group "
+                      f"WHERE storage_id = pgcolumnar.get_storage_id('{t}')"))
+        for t in ("ugs_p_s", "ugs_p_l"))
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("CREATE OR REPLACE FUNCTION ugs_noop() RETURNS trigger LANGUAGE plpgsql "
+                     "AS $$BEGIN RETURN NULL; END$$")
+    for name, (sql, setup) in ARMS.items():
+        for size, rows in (("s", SMALL), ("l", LARGE)):
+            t = f"ugs_{name}_{size}"
+            _build(dsn, t, rows)
+            if setup:
+                with psycopg.connect(dsn, autocommit=True) as conn:
+                    conn.execute(setup.format(t=t))
+            r[(name, size)] = _work(dsn, sql.format(t=t))
+
+    def answers(name):
+        return "|".join(
+            _one(dsn, f"SELECT count(*) || ',' || count(*) FILTER (WHERE s = 'z') FROM ugs_{name}_{size}")
+            for size in ("s", "l"))
+
+    r["ans_update"] = answers("update")
+    r["ans_trigger"] = answers("trigger")
+    r["ans_deletes"] = answers("returning") + "|" + answers("delete")
+    r["ids"] = _one(dsn, "SELECT count(DISTINCT id) || ',' || min(id) || ',' || max(id) FROM ugs_update_l")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for st in PART_SETUP:
+            conn.execute(st)
+        r["part_premise"] = conn.execute(PART_PREMISE).fetchone()[0]
+        r["part_before"] = conn.execute(PART_ROWS).fetchone()[0]
+        conn.execute(f"SET pgcolumnar.stripe_row_limit = {GROUP}")
+        try:
+            conn.execute("UPDATE ugs_part SET s = 'z'")
+        except psycopg.Error as exc:
+            r["part_error"] = exc.sqlstate
+        r["part_after"] = conn.execute(PART_ROWS).fetchone()[0]
+    r["crashes"] = _logcount(pgc_cluster, "terminated by signal") - crashes
+    yield r
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for name in ["p", *ARMS]:
+            for size in ("s", "l"):
+                conn.execute(f"DROP TABLE IF EXISTS ugs_{name}_{size}")
+        conn.execute("DROP FUNCTION IF EXISTS ugs_noop()")
+        conn.execute("DROP TABLE IF EXISTS ugs_part")
+
+
+def test_the_fixture_has_the_intended_row_groups(ugs, expect):
+    expect.text(ugs["groups"], f"{SMALL // GROUP}|{LARGE // GROUP}",
+                "premise: the small table has 4 row groups and the large one 16")
+
+
+def test_update_reads_the_row_group_catalog_linearly(ugs, expect):
+    expect.text(_ratio(ugs[("update", "l")], ugs[("update", "s")], BOUND), "within",
+                "UPDATE reads the row-group catalog in proportion to its rows, not rows times groups")
+
+
+def test_delete_returning_reads_the_row_group_catalog_linearly(ugs, expect):
+    expect.text(_ratio(ugs[("returning", "l")], ugs[("returning", "s")], BOUND), "within",
+                "DELETE ... RETURNING reads the row-group catalog in proportion to its rows")
+
+
+def test_update_under_a_row_trigger_reads_the_row_group_catalog_linearly(ugs, expect):
+    expect.text(_ratio(ugs[("trigger", "l")], ugs[("trigger", "s")], BOUND), "within",
+                "UPDATE under an AFTER ROW trigger reads the row-group catalog in proportion to its rows")
+
+
+def test_delete_control_reads_the_row_group_catalog_linearly(ugs, expect):
+    expect.text(_ratio(ugs[("delete", "l")], ugs[("delete", "s")], BOUND), "within",
+                "control: DELETE reads the row-group catalog in proportion to its rows")
+
+
+def test_update_changed_every_row(ugs, expect):
+    expect.text(ugs["ans_update"], f"{SMALL},{SMALL}|{LARGE},{LARGE}",
+                "UPDATE changed every row and kept the row count")
+
+
+def test_update_under_the_trigger_changed_every_row(ugs, expect):
+    expect.text(ugs["ans_trigger"], f"{SMALL},{SMALL}|{LARGE},{LARGE}",
+                "UPDATE under the trigger changed every row and kept the row count")
+
+
+def test_the_deletes_left_no_row(ugs, expect):
+    expect.text(ugs["ans_deletes"], "0,0|0,0|0,0|0,0", "DELETE ... RETURNING and DELETE left no row")
+
+
+def test_update_kept_the_original_ids(ugs, expect):
+    expect.text(ugs["ids"], f"{LARGE},1,{LARGE}", "after UPDATE, the ids are the original ones")
+
+
+def test_the_partitions_number_their_rows_alike(ugs, expect):
+    expect.text(ugs["part_premise"], "1-3000:2 1-3000:3",
+                "premise: the two partitions number their rows alike, in 3 and 2 groups")
+
+
+def test_update_across_two_partitions_keeps_each_rows_values(ugs, expect):
+    expect.text(ugs["part_after"], ugs["part_before"].split("|")[0] + "|6000",
+                "UPDATE across two columnar partitions keeps every row's id, tag and partition")
+
+
+def test_no_backend_crashed_in_the_scaling_scenarios(ugs, expect):
+    expect.num(ugs["crashes"], 0, "no backend terminated by signal during the scenarios")
