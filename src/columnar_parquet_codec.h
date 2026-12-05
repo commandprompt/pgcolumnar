@@ -46,4 +46,10 @@ extern void PgColumnarParquetCompress(int codec, int level, const char *src,
 /* true when this build can write (and read) the codec */
 extern bool PgColumnarParquetCodecBuilt(int codec);
 
+/*
+ * The codec's name in parquet.thrift's CompressionCodec (BROTLI, LZO, ...), or NULL
+ * for a number that enum does not define. For messages (#2124).
+ */
+extern const char *PgColumnarParquetCodecName(int codec);
+
 #endif							/* PGCOLUMNAR_PARQUET_CODEC_H */

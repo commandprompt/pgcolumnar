@@ -1102,6 +1102,13 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A Parquet column in a codec this build cannot decode is refused by name (#2124).
+  BROTLI, LZO, the Hadoop-framed LZ4 (codec 5), a codec number parquet.thrift does
+  not define, and GZIP, ZSTD or LZ4_RAW in a build without their library used to
+  fail as XX001 "could not decode Parquet column 0 in row group 0". That message
+  named neither the codec nor the file. `read_parquet`, the Parquet foreign table
+  and `import_parquet` now refuse such a column with SQLSTATE 0A000, naming the
+  file, the column and the codec. Only the columns a query reads are checked.
 - `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply `NOT NULL`,
   `CHECK` and the partition constraint to each row, as an `INSERT` does (#2364).
   They stored a row an `INSERT` refuses with 23502 or 23514. A row imported into
