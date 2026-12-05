@@ -719,13 +719,13 @@ def test_the_time_travel_fixture_is_present(tt, expect):
 
 
 @pytest.mark.parametrize("name", PREMISES)
-def test_premise(tt, expect, name):
+def test_tt_premise(tt, expect, name):
     if not _declined(tt, expect):
         _assert(tt, expect, name)
 
 
 @pytest.mark.parametrize("name", CONTROLS)
-def test_control(tt, expect, name):
+def test_tt_control(tt, expect, name):
     if not _declined(tt, expect):
         _assert(tt, expect, name)
 
@@ -791,7 +791,7 @@ def test_d3_pinning(tt, expect, name):
 
 
 @pytest.mark.parametrize("name", REST)
-def test_rest_path(tt, expect, name):
+def test_tt_rest_path(tt, expect, name):
     if _declined(tt, expect):
         return
     if tt.get("objstore missing"):

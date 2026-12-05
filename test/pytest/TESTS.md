@@ -18791,8 +18791,8 @@ Removal proof, in both harnesses on PG 18, with the same names red in each. On m
 | test | what it holds |
 | --- | --- |
 | `test_the_time_travel_fixture_is_present` | premise: the fixture is present with every data file the oracle names |
-| `test_premise` | premise: the fixture has the shape each arm needs (Sb outside the log, the oracle counts, `gone` only in schema 0, the default spec's sources absent from schema 0, the rollback log, pre2000's instants, stale's schemas, ttpart's bounds, skew's order) |
-| `test_control` | control: what a read with no selector returns, the baseline the arms move |
+| `test_tt_premise` | premise: the fixture has the shape each arm needs (Sb outside the log, the oracle counts, `gone` only in schema 0, the default spec's sources absent from schema 0, the rollback log, pre2000's instants, stale's schemas, ttpart's bounds, skew's order) |
+| `test_tt_control` | control: what a read with no selector returns, the baseline the arms move |
 | `test_d1_sql_surface` | the twelve overloads, none STRICT; a positional bigint and timestamptz resolve; a date, timestamp and timestamptz `as_of`; a `timestamp` read in the session TimeZone; two selectors are 42883 |
 | `test_d4_snapshot_id` | `snapshot_id` reads that snapshot and its files, including the current id on a table whose schema changed since |
 | `test_d4_as_of` | `as_of` resolves from `snapshot-log` as Iceberg Java does: greatest time at or before, first on a tie, floored to the millisecond, a rollback log, an expired entry |
@@ -18803,6 +18803,6 @@ Removal proof, in both harnesses on PG 18, with the same names red in each. On m
 | `test_lister_and_deletes` | position deletes and `iceberg_data_files` follow the selected snapshot |
 | `test_d2_foreign_table` | the foreign-table options: reads, pruning through the bound schema, the estimate, and the validator's refusals |
 | `test_d3_pinning` | a generic plan resolves at each scan's start, and the backend survived the foreign-table arms |
-| `test_rest_path` | `iceberg_rest_scan` against the hermetic catalog, each selector, a text and a text[] namespace |
+| `test_tt_rest_path` | `iceberg_rest_scan` against the hermetic catalog, each selector, a text and a text[] namespace |
 | `test_integration_time_travel_over_s3` | Garage (real S3): S1 by id, `as_of` and tag |
 | `test_integration_rest_catalog_time_travel` | the Apache Iceberg REST catalog over Garage: S1 by id and tag |
