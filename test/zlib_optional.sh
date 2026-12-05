@@ -72,7 +72,8 @@ SWEEP="$(grep -nE '^[[:space:]]*#[[:space:]]*(if|ifdef|ifndef|elif)\b.*\bHAVE_LI
 check "no source tests PostgreSQL's HAVE_LIBZ" "${SWEEP:-none}" "none"
 INC="$(grep -nE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<zlib\.h>' "$PGC_SRCDIR"/src/*.c "$PGC_SRCDIR"/objstore/*.c 2>/dev/null |
 	while IFS=: read -r f n _; do
-		sed -n "$((n - 1))p" "$f" | grep -qE '^[[:space:]]*#[[:space:]]*ifdef[[:space:]]+PGC_HAVE_ZLIB' || echo "${f#"$PGC_SRCDIR"/}:$n"
+		prev="$(sed -n "$((n - 1))p" "$f")"
+		[[ "$prev" =~ ^[[:space:]]*#[[:space:]]*ifdef[[:space:]]+PGC_HAVE_ZLIB ]] || echo "${f#"$PGC_SRCDIR"/}:$n"
 	done)"
 check "every source includes zlib.h only under PGC_HAVE_ZLIB" "${INC:-none}" "none"
 

@@ -469,6 +469,8 @@ behaviour, the source of that number is named.
 - [421. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks](#421-test_row_lock_tablepy-a-bulk-delete-or-update-over-many-columnar-partitions-holds-a-bounded-number-of-row-locks)
 - [422. test_zstd_lz4_optional.py: zstd and lz4 are optional, and a build without them stores chunks uncompressed and refuses what needs them](#422-test_zstd_lz4_optionalpy-zstd-and-lz4-are-optional-and-a-build-without-them-stores-chunks-uncompressed-and-refuses-what-needs-them)
 - [423. test_ci_builds_without_zstd_lz4.py: CI runs the zstd/lz4 suite against a build without each library](#423-test_ci_builds_without_zstd_lz4py-ci-runs-the-zstdlz4-suite-against-a-build-without-each-library)
+- [424. test_zlib_optional.py: zlib is optional, and a build without it refuses what needs inflating and still checks every CRC](#424-test_zlib_optionalpy-zlib-is-optional-and-a-build-without-it-refuses-what-needs-inflating-and-still-checks-every-crc)
+- [425. test_ci_builds_without_zlib.py: CI runs the zlib suite against a build without zlib](#425-test_ci_builds_without_zlibpy-ci-runs-the-zlib-suite-against-a-build-without-zlib)
 
 ## 1. How to read a test in here
 
@@ -18548,3 +18550,46 @@ Removal proof: main's `ci.yml` reddens all four step checks. Dropping the variab
 | `test_the_suites_job_runs_the_suite_without_libzstd` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_ZSTD=1 alone, runs the Avro codec suite too, and refuses a library that references ZSTD_ |
 | `test_the_suites_job_runs_the_suite_without_liblz4` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_LZ4=1 alone, and refuses a library that references LZ4 |
 | `test_the_step_reader_finds_both_jobs_for_zstd_lz4` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |
+
+## 424. test_zlib_optional.py: zlib is optional, and a build without it refuses what needs inflating and still checks every CRC
+
+The twin of `test/zlib_optional.sh`, with the same 18 check names (#2389). The Makefile links zlib when pkg-config finds it and defines the extension's own `PGC_HAVE_ZLIB`; `make PGC_WITHOUT_ZLIB=1` leaves it out. The sources used to test PostgreSQL's `HAVE_LIBZ`, which `pg_config.h` defines on every server built with zlib, and `columnar_avro.c` and `columnar_puffin.c` included `<zlib.h>` with no test at all, so a build without zlib did not compile. The CRC-32s of an Avro snappy block and of a Puffin deletion vector now use PostgreSQL's `TRADITIONAL_CRC32`, which needs no zlib. Every arm runs in both kinds of build: whether the module links zlib is read from the installed `.so`, and a premise ties it to `PGC_WITHOUT_ZLIB`. A snappy manifest, a deletion vector and a run-optimized one read the same in either build, and a wrong snappy or Puffin CRC is refused with XX001 in either. A deflate manifest, a gzip `metadata.json`, a Parquet GZIP file and a GZIP export read or write as in a linked build, or are refused with 0A000 by name without zlib. Two sweeps hold the sources: no preprocessor line tests `HAVE_LIBZ`, and every `#include <zlib.h>` sits directly under `#ifdef PGC_HAVE_ZLIB`. The fixtures come from `test/craft_zlib_optional.py`: copies of the `warehouse_day` and `warehouse_del` Iceberg tables with each manifest re-encoded by `gen_avro_codec.py` and decoded back, and their data files rewritten uncompressed.
+
+Removal proof: see below.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_parquet_file_is_gzip` | premise: gzip.parquet stores every column as GZIP |
+| `test_the_iceberg_copies_were_reencoded` | premise: the Iceberg copies' manifests were re-encoded and decoded back, their data uncompressed |
+| `test_the_module_links_zlib_unless_told_not_to` | premise: the module links zlib unless PGC_WITHOUT_ZLIB=1 |
+| `test_zlib_symbols_come_with_libz` | the module references zlib symbols exactly when it lists libz as needed |
+| `test_no_source_tests_have_libz` | no source tests PostgreSQL's HAVE_LIBZ |
+| `test_zlib_h_is_included_only_under_the_macro` | every source includes zlib.h only under PGC_HAVE_ZLIB |
+| `test_the_null_codec_table_reads` | premise: the table with null-codec manifests reads |
+| `test_a_snappy_manifest_reads_in_either_build` | a snappy manifest reads as the null one in either build: its CRC needs no zlib |
+| `test_a_snappy_manifest_with_a_wrong_crc` | a snappy manifest with a wrong CRC is refused in either build |
+| `test_a_deflate_manifest` | a deflate manifest reads as the null one, or is refused naming the codec and file without zlib |
+| `test_the_gzip_metadata_has_the_magic` | premise: the gzip metadata.json starts with the gzip magic |
+| `test_a_gzip_metadata_json` | a gzip metadata.json reads as the plain one, or is refused by name without zlib |
+| `test_a_deletion_vector_applies` | a deletion vector applies in either build (survivors as the oracle) |
+| `test_a_run_optimized_deletion_vector` | a run-optimized deletion vector decodes in either build |
+| `test_a_deletion_vector_with_a_wrong_crc` | a deletion vector with a wrong CRC is refused in either build |
+| `test_read_parquet_gzip` | read_parquet decodes a GZIP file, or refuses it by name without zlib |
+| `test_export_parquet_gzip` | export_parquet writes GZIP, or refuses it with 0A000 without zlib |
+| `test_no_backend_crashed_in_the_zlib_suite` | no backend was terminated by a signal |
+
+## 425. test_ci_builds_without_zlib.py: CI runs the zlib suite against a build without zlib
+
+A guard, with no cluster and no driver (#2389). Every other CI step links zlib, so two PG 18 steps in `ci.yml`, one per job, are the only place the refusal branch of `zlib_optional`'s arms runs. A step that lost its variable or its `make clean` would test a linked build that expects linked and stay green. For each job, exactly one step must set `PGC_WITHOUT_ZLIB=1`. It must run on PG 18 only, after the job's own corpus run, with `make clean` before the variable, must run the suite after the variable, and must then refuse a library whose undefined symbols still include `inflate`, `deflate` or `crc32`. The suite is matched by its name and the twin by its stem, never by a shell harness file.
+
+Removal proof: the base `ci.yml` (7d3d669b) reddens both step checks. Dropping `make clean` from the suites step reddens its check; dropping `crc32` from the pytest step's symbol check reddens its check.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_pytest_job_runs_the_twin_without_zlib` | the PG 18 pytest job runs the zlib twin after its corpus, after make clean, with PGC_WITHOUT_ZLIB=1, and refuses a library that references zlib symbols |
+| `test_the_suites_job_runs_the_suite_without_zlib` | the PG 18 suites job runs the zlib suite after its matrix, after make clean, with PGC_WITHOUT_ZLIB=1, and refuses a library that references zlib symbols |
+| `test_the_step_reader_finds_both_jobs_for_zlib` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |

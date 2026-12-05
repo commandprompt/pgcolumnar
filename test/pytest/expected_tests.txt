@@ -406,7 +406,8 @@
 # restated by jdatcmd onto 204d4f00: 936 + 10 (this branch's guard tests) = 946.
 # restated by jdatcmd onto 0cfb9627: 946 + 4 (this branch's guard tests) = 950.
 # restated by jdatcmd onto cb35705b: 950 + 6 (this branch's guard tests) = 956.
-guard_tests 956
+# zlib (#2389) on 7d3d669b: 956 + 3 (test_ci_builds_without_zlib.py) = 959.
+guard_tests 959
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3209,4 +3210,5 @@ guard_tests 956
 # restated by jdatcmd onto 85fae885: 9324 + 29 (this branch's tests) = 9353.
 # restated by jdatcmd onto dc26b2c4: 9353 + 24 (this branch's tests) = 9377.
 # restated by jdatcmd onto cb35705b: 9377 + 24 (this branch's tests) = 9401.
-cluster_tests 9401
+# zlib_optional (#2389) on 7d3d669b: 9401 + 18 (test_zlib_optional.py) = 9419.
+cluster_tests 9419
