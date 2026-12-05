@@ -96,6 +96,8 @@ PREMISES = [
     "premise: each crafted nested file holds the fault it claims",
     "premise: crafted nested files read with their nested column left out",
     "premise: corrupted st.b chunk is refused when b is read (read_parquet)",
+    "premise: nested_v1 row 2 is NULL on every list leaf but ls and lsl, which are empty",
+    "premise: every value arm's expected text matches an independent reader of the fixture",
 ]
 CONTROLS = [
     "control: the id column alone reads the nested table before and after evolution",
@@ -171,16 +173,54 @@ S3_ARM = "nested warehouse over the hermetic S3 fixture matches the local oracle
 GARAGE_SCAN = "PGC_S3_INTEGRATION: nested warehouse on Garage reads the local oracle"
 GARAGE_FDW = "PGC_S3_INTEGRATION: foreign table over a nested Garage table reads the local oracle"
 
-ORACLE_ALL = ('(5,x,"(7)");{1,2};{"(a,1)","(b,)"};{"(1,p)"};("{t1,t2}") | N;N;N;N;N | (,,);{};{};{};({}) | '
-              '(1,y,"()");{NULL,3};{"(z,)"};{NULL,"(,)"};()')
 ALLCOLS = ("coalesce(st::text, 'N') || ';' || coalesce(li::text, 'N') || ';' || coalesce(mp::text, 'N') || ';' || "
            "coalesce(ls::text, 'N') || ';' || coalesce(sl::text, 'N')")
 THREE = "coalesce(st::text, 'N') || ';' || coalesce(li::text, 'N') || ';' || coalesce(mp::text, 'N')"
-THREE_WANT = '(5,x,"(7)");{1,2};{"(a,1)","(b,)"} | N;N;N | (,,);{};{} | (1,y,"()");{NULL,3};{"(z,)"}'
 BIGMD5 = "md5(string_agg(id || ':' || coalesce(li::text, 'N') || ':' || coalesce(st::text, 'N'), ';' ORDER BY id))"
 SPAN = ("string_agg(id || ':' || coalesce(cardinality(li)::text, 'N') || ':' || coalesce(li[1:2]::text, 'N') || ':' "
         "|| coalesce(li[cardinality(li)-1:cardinality(li)]::text, 'N'), ' ' ORDER BY id)")
-SPAN_WANT = "1:3000:{0,1}:{2998,2999} 2:2:{7,NULL}:{7,NULL} 3:N:N:N 4:0:{}:{} 5:1:{42}:{42}"
+# ---- every value arm's expected text, in one place ---------------------------------------
+# Each is handed, under its key, to fixtures/iceberg/crosscheck_nested.py, which reads the
+# same tables without pgcolumnar and renders them as record_out and array_out would (the
+# crosscheck premise). Row 2 of nested_v1 was written as {"id": 2}, but the writer stored
+# ls (and lsl) as PRESENT AND EMPTY: def level 1, not 0 (the row-2 level premise pins it).
+# So ls reads '{}' in row 2, not NULL (#2118, B1).
+W = {
+    "A1": '(5,x,"(7)") | NULL | (,,) | (1,y,"()")',
+    "A2": "(7) | NULL | NULL | ()",
+    "A3": "(x,5) | NULL | (,) | (y,1)",
+    "A4": "{1,2} | NULL | {} | {NULL,3}",
+    "A5": '{"(1,p)"} | {} | {} | {NULL,"(,)"}',
+    "A6": '("{t1,t2}") | NULL | ({}) | ()',
+    "A7_MP": '{"(a,1)","(b,)"} | NULL | {} | {"(z,)"}',
+    "A7_MS": '{"(v,k)"} | NULL | {} | {"(,k2)"}',
+    "A42": '{"(\\"(1,a)\\",10)","(\\"(,b)\\",)"} | NULL',
+    "A36": '("(1,2)") | NULL | ("(3,)")',
+    "A37_RL": "{1,2} | NULL | {}",
+    "A37_RM": '{"(a,1)","(b,2)"} | NULL | {}',
+    "A38": "(1) | () | (3)",
+    "A43": "{NULL,3} | {1}",
+    "A17B": "() | NULL | () | ()",
+    "A11": ('(5,x,"(7)");{1,2};{"(a,1)","(b,)"};{"(1,p)"};("{t1,t2}") | N;N;N;{};N | (,,);{};{};{};({}) | '
+            '(1,y,"()");{NULL,3};{"(z,)"};{NULL,"(,)"};()'),
+    "THREE": '(5,x,"(7)");{1,2};{"(a,1)","(b,)"} | N;N;N | (,,);{};{} | (1,y,"()");{NULL,3};{"(z,)"}',
+    "A16": "(5) | NULL | () | (1) | (50) | NULL",
+    "A17": "() | NULL | () | () | (8) | NULL",
+    "A18": "() | NULL | () | () | (nb) | NULL",
+    "A19_LI": "{1,2} | NULL | {} | {NULL,3} | {5000000000} | NULL",
+    "A19_MI": '{"(a,1)"} | NULL | {} | {"(b,)"} | {"(c,5000000000)"} | NULL',
+    "A20": '(5,"(7)") | NULL | (,) | (1,"()") | (50,"(70)") | NULL',
+    "NWANT": 'N;{};N | {};{};{} | {NULL,3};{NULL,"(,)"};{"(z,)"}',
+    "A24_DELETED": "NULL | {} | {b,NULL}",
+    "SPAN": "1:3000:{0,1}:{2998,2999} 2:2:{7,NULL}:{7,NULL} 3:N:N:N 4:0:{}:{} 5:1:{42}:{42}",
+}
+ORACLE_ALL, THREE_WANT, SPAN_WANT = W["A11"], W["THREE"], W["SPAN"]
+ROW2_LEVELS = ("li.list.element=(0,0) mp.key_value.key=(0,0) mp.key_value.value=(0,0) ls.list.element.p=(0,1) "
+               "ls.list.element.q=(0,1) ll.list.element.list.element=(0,0) sl.tags.list.element=(0,0) "
+               "ms.key_value.key=(0,0) ms.key_value.value=(0,0) mi.key_value.key=(0,0) mi.key_value.value=(0,0) "
+               "lv.list.element=(0,0) lm.list.element.key_value.key=(0,0) lm.list.element.key_value.value=(0,0) "
+               "ml.key_value.key=(0,0) ml.key_value.value.list.element=(0,0) lsl.list.element.v.list.element=(0,1)")
+CROSSCHECK = FX / "crosscheck_nested.py"
 
 
 def _message(exc):
@@ -425,6 +465,35 @@ def _premises(r, dsn, D, mdp, cmd, cfile, f1, f2, fbig):
     cb = cfile("corrupt_b")
     put(PREMISES[11], (_state(dsn, f"SELECT * FROM pgcolumnar.read_parquet('{cb}') AS t(id bigint, st sab)") + " " +
                        _rows(dsn, f"SELECT count(*) FROM pgcolumnar.read_parquet('{cb}') AS t(id bigint)"), "XX001 4"))
+    # 13: B1, row 2's levels on every list leaf
+    try:
+        d = _describe(f1)
+        rep_ = {n["path"] for n in d["schema"] if n["max_rep"] >= 1 and not n["children"]}
+        out13 = []
+        for path, col_ in d["row_groups"][0]["columns"].items():
+            if path in rep_:
+                lv = col_["levels"]
+                st0 = [i for i, (rr, _) in enumerate(lv) if rr == 0]
+                out13.append(path + "=" + "".join(f"({a},{b})" for a, b in lv[st0[1]:st0[2]]))
+        put(PREMISES[12], (" ".join(out13), ROW2_LEVELS))
+    except (OSError, ValueError, RuntimeError, KeyError, IndexError) as exc:
+        put(PREMISES[12], (f"unreadable: {exc}", ROW2_LEVELS))
+    # 14: departure 8, every value arm's literal against an independent reader
+    orc = json.loads((WN / "expected_nested.json").read_text())["nested_big"]
+    wants = {k: v for k, v in W.items() if k != "NWANT"}
+    wants.update(NWANT_POS=W["NWANT"], NWANT_EQ=W["NWANT"], NWANT_DV=W["NWANT"],
+                 BIG_MD5_ALL=orc["md5_all"], BIG_MD5_POS=orc["md5_without_99_100"],
+                 BIG_MD5_EQ=orc["md5_without_99_100"], BIG_MD5_DV=orc["md5_without_99_100"],
+                 BIG_ROW_98=orc["row_98"], BIG_ROW_101=orc["row_101"], BIG_ST_98=orc["st_98"],
+                 BIG_ST_101=orc["st_101"])
+    wf = D.parent / "wants.json"
+    wf.write_text(json.dumps(wants))
+    xc = subprocess.run([sys.executable, str(CROSSCHECK), str(wf), str(WN)], capture_output=True, text=True)
+    print("note: " + (xc.stderr.strip().splitlines() or [""])[-1])
+    if xc.returncode == 66:
+        put(PREMISES[13], ("SKIP", xc.stdout.strip().removeprefix("SKIP: ")))
+    else:
+        put(PREMISES[13], (f"{xc.stdout.strip()} (rc {xc.returncode})", "mismatches: none (rc 0)"))
 
 
 def _hwm_growth(dsn, md):
@@ -540,21 +609,21 @@ def nest(pgc_cluster, server_dir):
             "54001 1")
 
         # ---- D3/D4
-        put(MAPPING[0], col(V1, "id bigint, st sfull", "st"), '(5,x,"(7)") | NULL | (,,) | (1,y,"()")')
-        put(MAPPING[1], col(V1, "id bigint, st sfull", '(st)."inner"'), "(7) | NULL | NULL | ()")
-        put(MAPPING[2], col(V1, "id bigint, st sba", "st"), "(x,5) | NULL | (,) | (y,1)")
-        put(MAPPING[3], col(V1, "id bigint, li int[]", "li"), "{1,2} | NULL | {} | {NULL,3}")
-        put(MAPPING[4], col(V1, "id bigint, ls pq[]", "ls"), '{"(1,p)"} | NULL | {} | {NULL,"(,)"}')
-        put(MAPPING[5], col(V1, "id bigint, sl stags", "sl"), '("{t1,t2}") | NULL | ({}) | ()')
+        put(MAPPING[0], col(V1, "id bigint, st sfull", "st"), W["A1"])
+        put(MAPPING[1], col(V1, "id bigint, st sfull", '(st)."inner"'), W["A2"])
+        put(MAPPING[2], col(V1, "id bigint, st sba", "st"), W["A3"])
+        put(MAPPING[3], col(V1, "id bigint, li int[]", "li"), W["A4"])
+        put(MAPPING[4], col(V1, "id bigint, ls pq[]", "ls"), W["A5"])
+        put(MAPPING[5], col(V1, "id bigint, sl stags", "sl"), W["A6"])
         put(MAPPING[6], col(V1, "id bigint, mp kv[]", "mp") + " / " + col(V1, "id bigint, ms vk[]", "ms"),
-            '{"(a,1)","(b,)"} | NULL | {} | {"(z,)"} / {"(v,k)"} | NULL | {} | {"(,k2)"}')
-        put(MAPPING[7], col(SKEY, "id bigint, m kvsk[]", "m"), '{"(\\"(1,a)\\",10)","(\\"(,b)\\",)"} | NULL')
-        put(MAPPING[8], col(REQ, "id bigint, os sos", "os"), '("(1,2)") | NULL | ("(3,)")')
+            W["A7_MP"] + " / " + W["A7_MS"])
+        put(MAPPING[7], col(SKEY, "id bigint, m kvsk[]", "m"), W["A42"])
+        put(MAPPING[8], col(REQ, "id bigint, os sos", "os"), W["A36"])
         put(MAPPING[9], col(REQ, "id bigint, rl int[]", "rl") + " / " + col(REQ, "id bigint, rm kv[]", "rm"),
-            '{1,2} | NULL | {} / {"(a,1)","(b,2)"} | NULL | {}')
-        put(MAPPING[10], col(REQ, "id bigint, rq sx", "rq"), "(1) | () | (3)")
-        put(MAPPING[11], col(RFREQ, "id bigint, li int[]", "li"), "{NULL,3} | {1}")
-        put(MAPPING[12], col(WIT, "id bigint, sl sc", "sl"), "() | NULL | () | ()")
+            W["A37_RL"] + " / " + W["A37_RM"])
+        put(MAPPING[10], col(REQ, "id bigint, rq sx", "rq"), W["A38"])
+        put(MAPPING[11], col(RFREQ, "id bigint, li int[]", "li"), W["A43"])
+        put(MAPPING[12], col(WIT, "id bigint, sl sc", "sl"), W["A17B"])
 
         # ---- D2/D5/D6
         rep = "repeated level"
@@ -611,14 +680,12 @@ def nest(pgc_cluster, server_dir):
         put(CONTROLS[8], _survived(dsn, log, before), "1")
 
         # ---- evolution and ids per file
-        put(EVOLUTION[0], col(EV, "id bigint, st salpha", "st"), "(5) | NULL | () | (1) | (50) | NULL")
-        put(EVOLUTION[1], col(EV, "id bigint, st sc", "st"), "() | NULL | () | () | (8) | NULL")
-        put(EVOLUTION[2], col(EV, "id bigint, st sbonly", "st"), "() | NULL | () | () | (nb) | NULL")
+        put(EVOLUTION[0], col(EV, "id bigint, st salpha", "st"), W["A16"])
+        put(EVOLUTION[1], col(EV, "id bigint, st sc", "st"), W["A17"])
+        put(EVOLUTION[2], col(EV, "id bigint, st sbonly", "st"), W["A18"])
         put(EVOLUTION[3], col(EV, "id bigint, li bigint[]", "li") + " / " + col(EV, "id bigint, mi kv[]", "mi"),
-            '{1,2} | NULL | {} | {NULL,3} | {5000000000} | NULL / '
-            '{"(a,1)"} | NULL | {} | {"(b,)"} | {"(c,5000000000)"} | NULL')
-        put(EVOLUTION[4], col(EV, "id bigint, st salin", "st"),
-            '(5,"(7)") | NULL | (,) | (1,"()") | (50,"(70)") | NULL')
+            W["A19_LI"] + " / " + W["A19_MI"])
+        put(EVOLUTION[4], col(EV, "id bigint, st salin", "st"), W["A20"])
         nm = cfile("nm")
         put(EVOLUTION[5], f"st={_refused(dsn, 'SELECT * FROM ' + _scan(cmd('nm'), 'id bigint, st sab'), '0A000', re.escape(nm.name))} "
                           f"li={col(cmd('nm'), 'id bigint, li int[]', 'li')}",
@@ -629,7 +696,7 @@ def nest(pgc_cluster, server_dir):
         # ---- deletes
         nrows = "coalesce(li::text, 'N') || ';' || coalesce(ls::text, 'N') || ';' || coalesce(mp::text, 'N')"
         ncols = "id bigint, li int[], ls pq[], mp kv[]"
-        nwant = 'N;N;N | {};{};{} | {NULL,3};{NULL,"(,)"};{"(z,)"}'
+        nwant = W["NWANT"]
 
         def big_after(md):
             edge = _rows(dsn, "SELECT string_agg(id || '=' || coalesce(li::text, 'N') || '/' || coalesce(st::text, 'N'), "
@@ -644,7 +711,7 @@ def nest(pgc_cluster, server_dir):
             f"big eq: {bigwant} big dv: {bigwant} nested eq: {nwant} nested dv: {nwant}")
         put(DELETES[2], f"deleted: {col(NPOS, 'id bigint, lv varchar(1)[]', 'lv')} "
                         f"live: {st('SELECT * FROM ' + _scan(V1, 'id bigint, lv varchar(1)[]'))}",
-            "deleted: NULL | {} | {b,NULL} live: 22001")
+            f"deleted: {W['A24_DELETED']} live: 22001")
         put(DELETES[3], _rows(dsn, f"SELECT {BIGMD5} FROM " + _scan(BIG, "id bigint, li int[], st sab")),
             orc["md5_all"])
         put(DELETES[4], _rows(dsn, f"SELECT {SPAN} FROM " + _scan(cmd("span_v1"), "id bigint, li int[]")), SPAN_WANT)
@@ -722,8 +789,13 @@ def test_the_nested_fixture_is_present(nest, expect):
 
 @pytest.mark.parametrize("name", PREMISES[1:])
 def test_premise(nest, expect, name):
-    if not _declined(nest, expect):
-        _assert(nest, expect, name)
+    if _declined(nest, expect):
+        return
+    got, want = nest[name]
+    if got == "SKIP":
+        expect.cannot_run("MISSING_DEPENDENCY", want, name=name)
+        return
+    _assert(nest, expect, name)
 
 
 @pytest.mark.parametrize("name", CONTROLS)

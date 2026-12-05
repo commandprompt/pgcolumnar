@@ -104,6 +104,39 @@ for k in ("md5_all", "md5_without_99_100", "row_98", "row_101", "st_98", "st_101
 PY
 )"
 
+# ---- every value arm's expected text, in one place ----------------------------------
+# Each is handed, under its key, to fixtures/iceberg/crosscheck_nested.py, which reads
+# the same tables without pgcolumnar and renders them as record_out and array_out would
+# (the crosscheck premise below). Row 2 of nested_v1 was written as {"id": 2}, but the
+# writer stored ls (and lsl) as PRESENT AND EMPTY: def level 1, not 0 (the row-2 level
+# premise below pins it). So ls reads '{}' in row 2, not NULL (#2118, B1).
+W_A1='(5,x,"(7)") | NULL | (,,) | (1,y,"()")'
+W_A2='(7) | NULL | NULL | ()'
+W_A3='(x,5) | NULL | (,) | (y,1)'
+W_A4='{1,2} | NULL | {} | {NULL,3}'
+W_A5='{"(1,p)"} | {} | {} | {NULL,"(,)"}'
+W_A6='("{t1,t2}") | NULL | ({}) | ()'
+W_A7_MP='{"(a,1)","(b,)"} | NULL | {} | {"(z,)"}'
+W_A7_MS='{"(v,k)"} | NULL | {} | {"(,k2)"}'
+W_A42='{"(\"(1,a)\",10)","(\"(,b)\",)"} | NULL'
+W_A36='("(1,2)") | NULL | ("(3,)")'
+W_A37_RL='{1,2} | NULL | {}'
+W_A37_RM='{"(a,1)","(b,2)"} | NULL | {}'
+W_A38='(1) | () | (3)'
+W_A43='{NULL,3} | {1}'
+W_A17B='() | NULL | () | ()'
+W_A11='(5,x,"(7)");{1,2};{"(a,1)","(b,)"};{"(1,p)"};("{t1,t2}") | N;N;N;{};N | (,,);{};{};{};({}) | (1,y,"()");{NULL,3};{"(z,)"};{NULL,"(,)"};()'
+W_THREE='(5,x,"(7)");{1,2};{"(a,1)","(b,)"} | N;N;N | (,,);{};{} | (1,y,"()");{NULL,3};{"(z,)"}'
+W_A16='(5) | NULL | () | (1) | (50) | NULL'
+W_A17='() | NULL | () | () | (8) | NULL'
+W_A18='() | NULL | () | () | (nb) | NULL'
+W_A19_LI='{1,2} | NULL | {} | {NULL,3} | {5000000000} | NULL'
+W_A19_MI='{"(a,1)"} | NULL | {} | {"(b,)"} | {"(c,5000000000)"} | NULL'
+W_A20='(5,"(7)") | NULL | (,) | (1,"()") | (50,"(70)") | NULL'
+W_NWANT='N;{};N | {};{};{} | {NULL,3};{NULL,"(,)"};{"(z,)"}'
+W_A24_DELETED='NULL | {} | {b,NULL}'
+W_SPAN='1:3000:{0,1}:{2998,2999} 2:2:{7,NULL}:{7,NULL} 3:N:N:N 4:0:{}:{} 5:1:{42}:{42}'
+
 # psql_v SQL -> psql's output with verbose errors. One session.
 psql_v() {
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
@@ -223,6 +256,40 @@ pq = {n['field_id'] for n in d['schema'] if n['field_id'] is not None}
 rep = [n['path'] for n in d['schema'] if n['repetition'] == 'REPEATED' and n['children'] and n['field_id'] is not None]
 print(len(ice), ice == pq, rep == [])" "$V1")" \
 	"41 True True"
+# B1: row 2 of file 1 was written all-NULL, and every list leaf's row-2 entry is (0,0)
+# but ls's and lsl's, which are (0,1): present lists with no entries
+check "premise: nested_v1 row 2 is NULL on every list leaf but ls and lsl, which are empty" \
+	"$(python3 "$LEVELS" describe "$F1" | python3 -c "
+import json, sys
+d = json.load(sys.stdin)
+rep = {n['path'] for n in d['schema'] if n['max_rep'] >= 1 and not n['children']}
+out = []
+for path, c in d['row_groups'][0]['columns'].items():
+    if path in rep:
+        lv = c['levels']
+        s = [i for i, (r, _) in enumerate(lv) if r == 0]
+        out.append(path + '=' + ''.join(f'({r},{x})' for r, x in lv[s[1]:s[2]]))
+print(' '.join(out))")" \
+	"li.list.element=(0,0) mp.key_value.key=(0,0) mp.key_value.value=(0,0) ls.list.element.p=(0,1) ls.list.element.q=(0,1) ll.list.element.list.element=(0,0) sl.tags.list.element=(0,0) ms.key_value.key=(0,0) ms.key_value.value=(0,0) mi.key_value.key=(0,0) mi.key_value.value=(0,0) lv.list.element=(0,0) lm.list.element.key_value.key=(0,0) lm.list.element.key_value.value=(0,0) ml.key_value.key=(0,0) ml.key_value.value.list.element=(0,0) lsl.list.element.v.list.element=(0,1)"
+# Departure 8: every value arm's literal against an independent reader of the same
+# tables (crosscheck_nested.py: pyarrow, plus pyiceberg's own scan when importable)
+python3 -c 'import json, sys; a = sys.argv[1:]; print(json.dumps(dict(zip(a[::2], a[1::2]))))' \
+	A1 "$W_A1" A2 "$W_A2" A3 "$W_A3" A4 "$W_A4" A5 "$W_A5" A6 "$W_A6" A7_MP "$W_A7_MP" A7_MS "$W_A7_MS" \
+	A42 "$W_A42" A36 "$W_A36" A37_RL "$W_A37_RL" A37_RM "$W_A37_RM" A38 "$W_A38" A43 "$W_A43" A17B "$W_A17B" \
+	A11 "$W_A11" THREE "$W_THREE" A16 "$W_A16" A17 "$W_A17" A18 "$W_A18" A19_LI "$W_A19_LI" A19_MI "$W_A19_MI" \
+	A20 "$W_A20" NWANT_POS "$W_NWANT" NWANT_EQ "$W_NWANT" NWANT_DV "$W_NWANT" A24_DELETED "$W_A24_DELETED" \
+	SPAN "$W_SPAN" BIG_MD5_ALL "$BIG_MD5_ALL" BIG_MD5_POS "$BIG_MD5_WITHOUT_99_100" \
+	BIG_MD5_EQ "$BIG_MD5_WITHOUT_99_100" BIG_MD5_DV "$BIG_MD5_WITHOUT_99_100" BIG_ROW_98 "$BIG_ROW_98" \
+	BIG_ROW_101 "$BIG_ROW_101" BIG_ST_98 "$BIG_ST_98" BIG_ST_101 "$BIG_ST_101" > "$PGC_WORKDIR/wants.json"
+XC="$(python3 "$FX/crosscheck_nested.py" "$PGC_WORKDIR/wants.json" "$WN" 2>"$PGC_WORKDIR/crosscheck.err")"; XRC=$?
+echo "note: $(cat "$PGC_WORKDIR/crosscheck.err" 2>/dev/null | tail -1)"
+if [ "$XRC" = 66 ]; then
+	check_unrunnable "premise: every value arm's expected text matches an independent reader of the fixture" \
+		MISSING_DEPENDENCY "${XC#SKIP: }"
+else
+	check "premise: every value arm's expected text matches an independent reader of the fixture" \
+		"$XC (rc $XRC)" "mismatches: none (rc 0)"
+fi
 # point 1
 check "premise: nested_req holds REQUIRED nodes where it claims" \
 	"$(python3 "$LEVELS" describe "$(ls "$D/nested_req/data/"*.parquet | head -1)" --no-levels | python3 -c "
@@ -333,7 +400,7 @@ check "control: read_parquet reads nested_big's li and st to the pyarrow md5" \
 	"$(rows "SELECT $BIGMD5 FROM pgcolumnar.read_parquet('$FBIG') AS t(id bigint, li int[], st sab)")" "$BIG_MD5_ALL"
 check "control: read_parquet reads span_v1's split row whole" \
 	"$(rows "SELECT string_agg(id || ':' || coalesce(cardinality(li)::text, 'N') || ':' || coalesce(li[1:2]::text, 'N') || ':' || coalesce(li[cardinality(li)-1:cardinality(li)]::text, 'N'), ' ' ORDER BY id) FROM pgcolumnar.read_parquet('$(cfile span_v1)') AS t(id bigint, li int[])")" \
-	"1:3000:{0,1}:{2998,2999} 2:2:{7,NULL}:{7,NULL} 3:N:N:N 4:0:{}:{} 5:1:{42}:{42}"
+	"$W_SPAN"
 q "CREATE FOREIGN TABLE f_rf (id bigint, n int) SERVER ice OPTIONS (metadata_path '$RFREQ')" >/dev/null
 check "control: a top-level NULL under a required flag reads NULL (iceberg_scan and the foreign table)" \
 	"$(col "$(scan "$RFREQ" "id bigint, n int")" "n IS NULL") / $(col f_rf "n IS NULL")" "true | false / true | false"
@@ -346,45 +413,45 @@ check "control: a 100,000-deep schema is refused by the JSON parser (54001) and 
 # ==== D3/D4: the mapping and the nulls ===========================================
 # A1: struct-null at the leaf's own parent; struct-null on def < max_def
 check "struct reads into a composite with NULL struct distinct from all-NULL fields" \
-	"$(col "$(scan "$V1" "id bigint, st sfull")" st)" '(5,x,"(7)") | NULL | (,,) | (1,y,"()")'
+	"$(col "$(scan "$V1" "id bigint, st sfull")" st)" "$W_A1"
 # A2: nullDef taken from the wrong ancestor
 check "struct inside struct reads into a nested composite" \
-	"$(col "$(scan "$V1" "id bigint, st sfull")" '(st)."inner"')" "(7) | NULL | NULL | ()"
+	"$(col "$(scan "$V1" "id bigint, st sfull")" '(st)."inner"')" "$W_A2"
 # A3: bind by position
 check "composite binds struct fields by name in any order and subset" \
-	"$(col "$(scan "$V1" "id bigint, st sba")" st)" "(x,5) | NULL | (,) | (y,1)"
+	"$(col "$(scan "$V1" "id bigint, st sba")" st)" "$W_A3"
 # A4: rep_def off by one (empty becomes NULL); NULL element dropped
 check "list reads into an array: NULL, empty and NULL element distinct" \
-	"$(col "$(scan "$V1" "id bigint, li int[]")" li)" "{1,2} | NULL | {} | {NULL,3}"
+	"$(col "$(scan "$V1" "id bigint, li int[]")" li)" "$W_A4"
 # A5: NULL element vs element with NULL fields conflated
 check "list of struct reads into an array of composites" \
-	"$(col "$(scan "$V1" "id bigint, ls pq[]")" ls)" '{"(1,p)"} | NULL | {} | {NULL,"(,)"}'
+	"$(col "$(scan "$V1" "id bigint, ls pq[]")" ls)" "$W_A5"
 # A6: list-null level taken from the struct
 check "struct holding a list reads into a composite with an array field" \
-	"$(col "$(scan "$V1" "id bigint, sl stags")" sl)" '("{t1,t2}") | NULL | ({}) | ()'
+	"$(col "$(scan "$V1" "id bigint, sl stags")" sl)" "$W_A6"
 # A7: bind key/value by position (ms is map<string,string> declared (value, key))
 check "map reads into key-value composites, bound by attribute name" \
 	"$(col "$(scan "$V1" "id bigint, mp kv[]")" mp) / $(col "$(scan "$V1" "id bigint, ms vk[]")" ms)" \
-	'{"(a,1)","(b,)"} | NULL | {} | {"(z,)"} / {"(v,k)"} | NULL | {} | {"(,k2)"}'
+	"$W_A7_MP / $W_A7_MS"
 # A42: nested_depth_struct on the REQUIRED key group; key fields bound by position
 check "map with a struct key reads into key-value composites" \
-	"$(col "$(scan "$SKEY" "id bigint, m kvsk[]")" m)" '{"(\"(1,a)\",10)","(\"(,b)\",)"} | NULL'
+	"$(col "$(scan "$SKEY" "id bigint, m kvsk[]")" m)" "$W_A42"
 # A36: nested_depth_struct (gives ()); nested_depth_leaf (gives ("(,)"))
 check "REQUIRED struct under an optional struct reads by the file's def levels" \
-	"$(col "$(scan "$REQ" "id bigint, os sos")" os)" '("(1,2)") | NULL | ("(3,)")'
+	"$(col "$(scan "$REQ" "id bigint, os sos")" os)" "$W_A36"
 # A37: nested_depth_leaf (gives {NULL,NULL} and {"(,)","(,)"})
 check "list with a REQUIRED element and map with a REQUIRED value read by def levels" \
 	"$(col "$(scan "$REQ" "id bigint, rl int[]")" rl) / $(col "$(scan "$REQ" "id bigint, rm kv[]")" rm)" \
-	'{1,2} | NULL | {} / {"(a,1)","(b,2)"} | NULL | {}'
+	"$W_A37_RL / $W_A37_RM"
 # A38: nested_depth_struct (row 2 NULL)
 check "REQUIRED struct with no nullable ancestor is never NULL" \
-	"$(col "$(scan "$REQ" "id bigint, rq sx")" rq)" "(1) | () | (3)"
+	"$(col "$(scan "$REQ" "id bigint, rq sx")" rq)" "$W_A38"
 # A43: nested_iceberg_required_flag
 check "a NULL in an OPTIONAL file element reads NULL though the schema says element-required" \
-	"$(col "$(scan "$RFREQ" "id bigint, li int[]")" li)" "{NULL,3} | {1}"
+	"$(col "$(scan "$RFREQ" "id bigint, li int[]")" li)" "$W_A43"
 # A17b: nested_witness_per_row (gives (), (), NULL, ())
 check "witness under a struct whose only leaf is repeated is read once per row" \
-	"$(col "$(scan "$WIT" "id bigint, sl sc")" sl)" "() | NULL | () | ()"
+	"$(col "$(scan "$WIT" "id bigint, sl sc")" sl)" "$W_A17B"
 
 # ==== D2/D5/D6: the shapes refused, from the schema ===============================
 # A8: the check moved into the reader (the data file is gone from this copy)
@@ -426,11 +493,10 @@ check "foreign table refuses an unsupported nested column only when the query re
 	"id=1,2,3,4 count=4 one=1 1 1 1 ll=0A000 whole=0A000 json=0A000"
 q "CREATE FOREIGN TABLE fa (id bigint, st sfull, li int[], mp kv[], ls pq[], sl stags) SERVER ice OPTIONS (metadata_path '$V1')" >/dev/null
 ALLCOLS="coalesce(st::text, 'N') || ';' || coalesce(li::text, 'N') || ';' || coalesce(mp::text, 'N') || ';' || coalesce(ls::text, 'N') || ';' || coalesce(sl::text, 'N')"
-ORACLE_ALL='(5,x,"(7)");{1,2};{"(a,1)","(b,)"};{"(1,p)"};("{t1,t2}") | N;N;N;N;N | (,,);{};{};{};({}) | (1,y,"()");{NULL,3};{"(z,)"};{NULL,"(,)"};()'
 # A11: per-caller divergence
 check "foreign table and iceberg_scan read the same nested rows" \
 	"fdw=$(col fa "$ALLCOLS") scan=$(col "$(scan "$V1" "id bigint, st sfull, li int[], mp kv[], ls pq[], sl stags")" "$ALLCOLS")" \
-	"fdw=$ORACLE_ALL scan=$ORACLE_ALL"
+	"fdw=$W_A11 scan=$W_A11"
 q "CREATE FOREIGN TABLE f_lt (id bigint, st satext) SERVER ice OPTIONS (metadata_path '$V1')" >/dev/null
 # A15: the #2190 check not recursing
 check "foreign table refuses a wrongly typed nested leaf before pruning" \
@@ -452,20 +518,20 @@ check "backend still up after the foreign-table arms" "$(survived "$CRASHES_BEFO
 # ==== D7/D8: ids per file and evolution ==============================================
 # A16: bind child by Parquet name
 check "renamed nested field reads by id in an older file" \
-	"$(col "$(scan "$EV" "id bigint, st salpha")" st)" "(5) | NULL | () | (1) | (50) | NULL"
+	"$(col "$(scan "$EV" "id bigint, st salpha")" st)" "$W_A16"
 # A17: no witness leaf
 check "nested field added later reads NULL in an older file under a present struct" \
-	"$(col "$(scan "$EV" "id bigint, st sc")" st)" "() | NULL | () | () | (8) | NULL"
+	"$(col "$(scan "$EV" "id bigint, st sc")" st)" "$W_A17"
 # A18: bind child by name
 check "nested field dropped and re-added reads NULL in older files" \
-	"$(col "$(scan "$EV" "id bigint, st sbonly")" st)" "() | NULL | () | () | (nb) | NULL"
+	"$(col "$(scan "$EV" "id bigint, st sbonly")" st)" "$W_A18"
 # A19: widening skipped for nested leaves
 check "promoted list element and map value widen in older files" \
 	"$(col "$(scan "$EV" "id bigint, li bigint[]")" li) / $(col "$(scan "$EV" "id bigint, mi kv[]")" mi)" \
-	'{1,2} | NULL | {} | {NULL,3} | {5000000000} | NULL / {"(a,1)"} | NULL | {} | {"(b,)"} | {"(c,5000000000)"} | NULL'
+	"$W_A19_LI / $W_A19_MI"
 # A20: position within the group
 check "reordered struct fields read by id" \
-	"$(col "$(scan "$EV" "id bigint, st salin")" st)" '(5,"(7)") | NULL | (,) | (1,"()") | (50,"(70)") | NULL'
+	"$(col "$(scan "$EV" "id bigint, st salin")" st)" "$W_A20"
 # A32: silent NULL
 check "a nested column in an id-less file is refused under name mapping" \
 	"st=$(refused "SELECT * FROM $(scan "$(cmd nm)" "id bigint, st sab")" 0A000 "$(basename "$(cfile nm)")") li=$(col "$(scan "$(cmd nm)" "id bigint, li int[]")" li)" \
@@ -478,29 +544,28 @@ check "legacy two-level list in a data file is refused" \
 # ==== D9: deletes ===================================================================
 NROWS="coalesce(li::text, 'N') || ';' || coalesce(ls::text, 'N') || ';' || coalesce(mp::text, 'N')"
 NCOLS="id bigint, li int[], ls pq[], mp kv[]"
-NWANT='N;N;N | {};{};{} | {NULL,3};{NULL,"(,)"};{"(z,)"}'
 big_after() {	# big_after METADATA -> rows 98 and 101 and the md5 of the rest
 	echo "$(rows "SELECT string_agg(id || '=' || coalesce(li::text, 'N') || '/' || coalesce(st::text, 'N'), ' ' ORDER BY id) FROM $(scan "$1" "id bigint, li int[], st sab") WHERE id IN (98, 101)") md5=$(rows "SELECT $BIGMD5 FROM $(scan "$1" "id bigint, li int[], st sab")")"
 }
 BIGWANT="98=$BIG_ROW_98/$BIG_ST_98 101=$BIG_ROW_101/$BIG_ST_101 md5=$BIG_MD5_WITHOUT_99_100"
 # A22: deleted row not consumed; nested_ei_carry
 check "position delete at a row-group boundary keeps nested values aligned" \
-	"big: $(big_after "$BPOS") nested: $(col "$(scan "$NPOS" "$NCOLS")" "$NROWS")" "big: $BIGWANT nested: $NWANT"
+	"big: $(big_after "$BPOS") nested: $(col "$(scan "$NPOS" "$NCOLS")" "$NROWS")" "big: $BIGWANT nested: $W_NWANT"
 # A23
 check "equality delete and DV keep later rows' nested values aligned" \
 	"big eq: $(big_after "$BEQ") big dv: $(big_after "$BDV") nested eq: $(col "$(scan "$NEQ" "$NCOLS")" "$NROWS") nested dv: $(col "$(scan "$NDV" "$NCOLS")" "$NROWS")" \
-	"big eq: $BIGWANT big dv: $BIGWANT nested eq: $NWANT nested dv: $NWANT"
+	"big eq: $BIGWANT big dv: $BIGWANT nested eq: $W_NWANT nested dv: $W_NWANT"
 # A24: coerce ignoring deleted (lv's only over-long element, 'long', is in deleted row 1)
 check "a deleted row's nested value is not coerced to the typmod" \
 	"deleted: $(col "$(scan "$NPOS" "id bigint, lv varchar(1)[]")" lv) live: $(state "SELECT * FROM $(scan "$V1" "id bigint, lv varchar(1)[]")")" \
-	"deleted: NULL | {} | {b,NULL} live: 22001"
+	"deleted: $W_A24_DELETED live: 22001"
 # A39: nested_ei_carry (cursor not reset per row group)
 check "nested columns across three row groups match the pyarrow oracle" \
 	"$(rows "SELECT $BIGMD5 FROM $(scan "$BIG" "id bigint, li int[], st sab")")" "$BIG_MD5_ALL"
 # A40: decode_page_entry_reset
 check "a list row spanning a DATA_PAGE boundary reads whole" \
 	"$(rows "SELECT string_agg(id || ':' || coalesce(cardinality(li)::text, 'N') || ':' || coalesce(li[1:2]::text, 'N') || ':' || coalesce(li[cardinality(li)-1:cardinality(li)]::text, 'N'), ' ' ORDER BY id) FROM $(scan "$(cmd span_v1)" "id bigint, li int[]")")" \
-	"1:3000:{0,1}:{2998,2999} 2:2:{7,NULL}:{7,NULL} 3:N:N:N 4:0:{}:{} 5:1:{42}:{42}"
+	"$W_SPAN"
 
 # ==== D10: malformed files ==========================================================
 B="$(crashes)"
@@ -560,11 +625,10 @@ if [ -f "$MODDIR/pgcolumnar_objstore.so" ]; then
 	CAT="http://127.0.0.1:$REST_PORT"
 	ALLOW="SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1';"
 	RC="coalesce(st::text, 'N') || ';' || coalesce(li::text, 'N') || ';' || coalesce(mp::text, 'N')"
-	RWANT='(5,x,"(7)");{1,2};{"(a,1)","(b,)"} | N;N;N | (,,);{};{} | (1,y,"()");{NULL,3};{"(z,)"}'
 	# A12: any per-caller bind divergence
 	check "iceberg_rest_scan reads nested columns through the REST catalog" \
 		"$(rows "$ALLOW SELECT string_agg($RC, ' | ' ORDER BY id) FROM pgcolumnar.iceberg_rest_scan('$CAT', 'db', 'nested') AS t(id bigint, st sfull, li int[], mp kv[])")" \
-		"$RWANT"
+		"$W_THREE"
 	kill "$SRV_PID" 2>/dev/null; SRV_PID=""
 else
 	check_unrunnable "premise: the nested REST fixture server is up" MISSING_DEPENDENCY "pgcolumnar_objstore.so is not installed"
@@ -579,7 +643,6 @@ pg_restart_env() {
 	return 1
 }
 S3C="coalesce(st::text, 'N') || ';' || coalesce(li::text, 'N') || ';' || coalesce(mp::text, 'N')"
-S3WANT='(5,x,"(7)");{1,2};{"(a,1)","(b,)"} | N;N;N | (,,);{};{} | (1,y,"()");{NULL,3};{"(z,)"}'
 s3_reads() {	# s3_reads METADATA_URL ALLOW TABLE -> "scan=<rows> fdw=<rows>"
 	q "DROP FOREIGN TABLE IF EXISTS $3; CREATE FOREIGN TABLE $3 (id bigint, st sfull, li int[], mp kv[]) SERVER ice OPTIONS (metadata_path '$1')" >/dev/null
 	echo "scan=$(rows "$2 SELECT string_agg($S3C, ' | ' ORDER BY id) FROM pgcolumnar.iceberg_scan('$1') AS t(id bigint, st sfull, li int[], mp kv[])") fdw=$(rows "$2 SELECT string_agg($S3C, ' | ' ORDER BY id) FROM $3")"
@@ -600,7 +663,7 @@ if [ -f "$MODDIR/pgcolumnar_objstore.so" ]; then
 		"AWS_SECRET_ACCESS_KEY='$SECRET'" "AWS_REGION='$REGION'"; then
 		check "nested warehouse over the hermetic S3 fixture matches the local oracle" \
 			"$(s3_reads "s3://$BUCKET/db/nested/metadata/nested_v1.metadata.json" "SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1';" f_s3)" \
-			"scan=$S3WANT fdw=$S3WANT"
+			"scan=$W_THREE fdw=$W_THREE"
 	else
 		check "nested warehouse over the hermetic S3 fixture matches the local oracle" "the cluster did not restart" "restarted"
 	fi
@@ -625,9 +688,9 @@ if [ -n "${PGC_S3_INTEGRATION_ENDPOINT:-}" ] && [ -f "$MODDIR/pgcolumnar_objstor
 			"AWS_REGION='${PGC_S3_INTEGRATION_REGION:-garage}'"; then
 		IALLOW="SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1,$IHOST';"
 		g="$(s3_reads "s3://$IB/$IRUN/db/nested/metadata/nested_v1.metadata.json" "$IALLOW" f_garage)"
-		check "PGC_S3_INTEGRATION: nested warehouse on Garage reads the local oracle" "${g%% fdw=*}" "scan=$S3WANT"
+		check "PGC_S3_INTEGRATION: nested warehouse on Garage reads the local oracle" "${g%% fdw=*}" "scan=$W_THREE"
 		check "PGC_S3_INTEGRATION: foreign table over a nested Garage table reads the local oracle" \
-			"$(rows "$IALLOW SELECT string_agg($S3C, ' | ' ORDER BY id) FROM f_garage")" "$S3WANT"
+			"$(rows "$IALLOW SELECT string_agg($S3C, ' | ' ORDER BY id) FROM f_garage")" "$W_THREE"
 		s3cli s3 rm --recursive --only-show-errors "s3://$IB/$IRUN/" >/dev/null 2>&1 \
 			|| echo "note: could not remove s3://$IB/$IRUN/"
 	else
