@@ -3207,5 +3207,5 @@ guard_tests 950
 # restated by jdatcmd onto 2d3d8426: 9309 + 15 (this branch's tests) = 9324.
 # restated by jdatcmd onto 85fae885: 9324 + 29 (this branch's tests) = 9353.
 # restated by jdatcmd onto dc26b2c4: 9353 + 24 (this branch's tests) = 9377.
-# fix/2390-dirty-fetch-xid merged with main cb35705b: 9377 + 67 (test_dirty_fetch_xid.py) = 9444.
-cluster_tests 9444
+# fix/2390-dirty-fetch-xid merged with main cb35705b: 9377 + 72 (test_dirty_fetch_xid.py, with the #2391 review's 5) = 9449.
+cluster_tests 9449

@@ -1125,7 +1125,7 @@ true until the next version shipped.
   insert of a key that another open transaction had inserted didn't wait when a
   later row group had committed. It failed with 23505, and if the other
   transaction then rolled back, the key was lost. A new suite,
-  `dirty_fetch_xid`, compares 32 scenarios with heap.
+  `dirty_fetch_xid`, compares 34 scenarios with heap.
 - A bulk `DELETE` or `UPDATE` over many columnar partitions no longer runs the
   server out of lock table (#2371). Each storage held up to
   `pgcolumnar.row_lock_buckets` (1024) row-identity locks to commit, so 14

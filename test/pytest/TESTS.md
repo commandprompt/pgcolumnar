@@ -18498,7 +18498,7 @@ Removal proof, in both harnesses on PG 15, 16, 17, 18 (release and cassert) and 
 
 ## 422. test_dirty_fetch_xid.py: the unique check's dirty fetch waits only on the row's own writers
 
-The twin of `test/dirty_fetch_xid.sh` (#2390). `_bt_check_unique` waits on the xmin or xmax that its dirty fetch of an existing row leaves in its snapshot. The columnar fetch left the ids of the last catalog row it had read, usually another transaction's row group, so an `UPDATE` of one key waited for every open writer of the table. Each of the 32 scenarios runs on heap as the control and on pgcolumnar with the same SQL: b writes and stays open, a runs one statement, and a's ungranted lock is read from `pg_locks` while b is open. The scenarios cover a different key (no wait, as on heap), the same row group (pinned: the documented delete-vector lock, class 101), and the same key (a waits for b, then ends as heap does or as `docs/limitations.md` documents), at READ COMMITTED, REPEATABLE READ and SERIALIZABLE, with savepoints, aborted writers, ON CONFLICT DO NOTHING, and the per-key insert lock off.
+The twin of `test/dirty_fetch_xid.sh` (#2390). `_bt_check_unique` waits on the xmin or xmax that its dirty fetch of an existing row leaves in its snapshot. The columnar fetch left the ids of the last catalog row it had read, usually another transaction's row group, so an `UPDATE` of one key waited for every open writer of the table. Each of the 34 scenarios runs on heap as the control and on pgcolumnar with the same SQL: b writes and stays open, a runs one statement, and a's ungranted lock is read from `pg_locks` while b is open. The scenarios cover a different key (no wait, as on heap), the same row group (pinned: the documented delete-vector lock, class 101), and the same key (a waits for b, then ends as heap does or as `docs/limitations.md` documents), at READ COMMITTED, REPEATABLE READ and SERIALIZABLE, with savepoints, aborted writers, ON CONFLICT DO NOTHING, and the per-key insert lock off. The last two came from the review of #2391. b runs `compact_rewrite` on row group 1 and stays open, which moves the group's live rows in b's transaction. On heap, b updates the same rows. An insert of live key 8 waits on b and then fails with 23505.
 
 ### Every test
 
@@ -18540,6 +18540,8 @@ Each value is `<a's wait while b is open>|<a's outcome>|<the row after both>`. `
 | `test_dirty_fetch_heap_control[arm29]` | heap control: unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it and succeeds when it rolls back |
 | `test_dirty_fetch_heap_control[arm30]` | heap control: unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and succeeds when it rolls back |
 | `test_dirty_fetch_heap_control[arm31]` | heap control: unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and fails with 23505 when it commits |
+| `test_dirty_fetch_heap_control[arm32]` | heap control: an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it commits |
+| `test_dirty_fetch_heap_control[arm33]` | heap control: an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back |
 | `test_dirty_fetch_pgcolumnar[arm00]` | an UPDATE of key 7 does not wait for an open UPDATE of a key in another row group |
 | `test_dirty_fetch_pgcolumnar[arm01]` | an UPDATE of key 7 does not wait for an open INSERT of a new key |
 | `test_dirty_fetch_pgcolumnar[arm02]` | an UPDATE of key 7 does not wait for an open transaction that inserted, updated and deleted in other row groups |
@@ -18572,4 +18574,7 @@ Each value is `<a's wait while b is open>|<a's outcome>|<the row after both>`. `
 | `test_dirty_fetch_pgcolumnar[arm29]` | unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it and succeeds when it rolls back |
 | `test_dirty_fetch_pgcolumnar[arm30]` | unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and succeeds when it rolls back |
 | `test_dirty_fetch_pgcolumnar[arm31]` | unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and fails with 23505 when it commits |
+| `test_dirty_fetch_pgcolumnar[arm32]` | an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it commits |
+| `test_dirty_fetch_pgcolumnar[arm33]` | an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back |
+| `test_dirty_fetch_premise_rewrite_moves` | premise: compact_rewrite in an open transaction rewrites row group 1 once key 7 is deleted, and moves key 8 to a new row |
 | `test_dirty_fetch_no_backend_crashed` | no backend was terminated by a signal |
