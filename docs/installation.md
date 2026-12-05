@@ -17,9 +17,8 @@ they are not in the tested matrix.
   removed codec then stores its chunks uncompressed. See
   [Build options](#build-options).
 - Optional: the `zlib` development library. If it is available, the build
-  reads Parquet GZIP pages, writes GZIP Parquet exports, and reads Iceberg
-  manifests in the Avro codec `deflate` and gzip-compressed `metadata.json`
-  files. Most Iceberg writers use `deflate` for manifests, so a build without
+  reads and writes Parquet GZIP pages. It also reads Iceberg manifests in the
+  Avro codec `deflate`, and gzip-compressed `metadata.json` files. Most Iceberg writers use `deflate` for manifests, so a build without
   zlib cannot read most Iceberg tables. To build without it when it is installed,
   run `make PGC_WITHOUT_ZLIB=1`. The native table format does not use `zlib`.
 - Optional: the `libbrotlidec` development library (`libbrotli-dev` on Debian
