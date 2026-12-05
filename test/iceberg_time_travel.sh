@@ -6,6 +6,8 @@
 # with the schema that snapshot was written under. The check list follows the
 # revised plan on #2113 (decisions D1 to D8, arms A1 to A48); each arm's comment
 # names its plan number and the mutant it kills.
+# The section for #2404 reads nested columns (db.ttnest) as of a snapshot whose
+# schema differs from the current one.
 #
 # WRITTEN BEFORE THE CODE. On main every behaviour check here is red: the selector
 # overloads do not exist (42883) and the foreign table refuses the options
@@ -559,6 +561,99 @@ check "FDW: a generic plan rescans through a retargeted symlink and reads what t
 		EXECUTE pin")" \
 	"$IDS_S2 $IDS_S4"
 check "backend still up after the foreign-table arms" "$(survived "$CRASHES_BEFORE")" "1"
+
+# ==== #2404: a nested column as of an older schema ===================================
+# db.ttnest (gen_iceberg_timetravel.py): after S2, s.b is renamed b_old, a NEW s.b
+# and s.c are added, y is dropped from l's element struct, and `added` is added.
+# A nested column binds through the snapshot's schema as a primitive one does
+# (ice_field_ids_for_columns passes the bound schema's field to the nested binder).
+# Each arm names the mutant it kills: RESOLVECUR binds every column through the
+# current schema (ice_bound_schema_fields with a NULL bound); NESTCUR binds the
+# top-level column through S2's schema but hands the nested binder the current
+# schema's field; FDWCUR pins the foreign table to the current schema.
+NEST="$DEST/db/ttnest/metadata/ttnest.metadata.json"
+eval "$(python3 - "$NEST" "$WHT/expected_tt.json" <<'PY'
+import datetime, json, sys
+m, orc = json.load(open(sys.argv[1])), json.load(open(sys.argv[2]))["ttnest"]
+log = m["snapshot-log"]
+ms = log[1]["timestamp-ms"]
+d = datetime.datetime(1970, 1, 1, tzinfo=datetime.timezone.utc) + datetime.timedelta(milliseconds=ms)
+print(f"NS2='{log[1]['snapshot-id']}'")
+print("Z_NS2='" + d.strftime("%Y-%m-%dT%H:%M:%S.") + "%03dZ'" % (ms % 1000))
+rows = orc["S2"]["rows"]
+print("ORC_NS2_S='" + ",".join(f"{r['id']}:{r['s']['a']}:{r['s']['b']}" for r in rows) + "'")
+print("ORC_NS2_L='" + ",".join(f"{r['id']}:" + "|".join(e["y"] for e in r["l"]) for r in rows) + "'")
+PY
+)"
+q "CREATE TYPE tn_s2 AS (a bigint, b text);
+CREATE TYPE tn_scur AS (a bigint, b_old text, b text, c bigint);
+CREATE TYPE tn_sac AS (a bigint, c bigint);
+CREATE TYPE tn_xy AS (x bigint, y text);
+CREATE TYPE tn_x AS (x bigint)" >/dev/null
+# FROM-item renderers: id:a:b of s, and id:y|y of l's elements in order
+nest_s() { rows "SELECT string_agg(id || ':' || coalesce((s).a::text, '-') || ':' || coalesce((s).b, '-'), ',' ORDER BY id) FROM $1"; }
+nest_l() { rows "SELECT string_agg(id || ':' || coalesce((SELECT string_agg(coalesce(e.y, '-'), '|' ORDER BY e.o) FROM unnest(l) WITH ORDINALITY AS e(x, y, o)), '-'), ',' ORDER BY id) FROM $1"; }
+NS2_S="1:10:b1,2:20:b2,3:30:b3"
+NS2_L="1:y1a|y1b,2:y2,3:y3"
+
+check "premise: ttnest's S2 is under schema 0 and its current schema is another" \
+	"$(python3 -c "
+import json,sys; m=json.load(open(sys.argv[1])); s=next(x for x in m['snapshots'] if x['snapshot-id']==$NS2)
+print(s['schema-id'], m['current-schema-id'] != 0)" "$NEST")" \
+	"0 True"
+check "premise: ttnest's schema 0 has s(a, b) and element (x, y); its current schema has s(a, b_old, b, c), element (x) and added" \
+	"$(python3 -c "
+import json,sys; m=json.load(open(sys.argv[1])); sc={s['schema-id']:{f['name']:f for f in s['fields']} for s in m['schemas']}
+def shape(s): return 's(%s) element(%s) top(%s)' % (','.join(f['name'] for f in s['s']['type']['fields']), ','.join(f['name'] for f in s['l']['type']['element']['fields']), ','.join(sorted(s)))
+print(shape(sc[0]), '/', shape(sc[m['current-schema-id']]))" "$NEST")" \
+	"s(a,b) element(x,y) top(id,l,s) / s(a,b_old,b,c) element(x) top(added,id,l,s)"
+check "premise: ttnest's current b_old is schema 0's b by id, and its current b and c are ids schema 0 does not have" \
+	"$(python3 -c "
+import json,sys; m=json.load(open(sys.argv[1])); sc={s['schema-id']:s for s in m['schemas']}
+def kids(s): return {f['name']:f['id'] for f in next(f for f in s['fields'] if f['name']=='s')['type']['fields']}
+k0, kc = kids(sc[0]), kids(sc[m['current-schema-id']])
+print(kc['b_old']==k0['b'], kc['b'] not in k0.values() and kc['c'] not in k0.values())" "$NEST")" \
+	"True True"
+check "premise: pyiceberg reads ttnest as of S2 as the values the arms expect" \
+	"$ORC_NS2_S $ORC_NS2_L" "$NS2_S $NS2_L"
+
+check "control: ttnest with no selector reads the current shape: s(a, b_old, b, c), element x and added" \
+	"$(rows "SELECT string_agg(concat_ws(':', id, (s).a, coalesce((s).b_old, '-'), coalesce((s).b, '-'), coalesce((s).c::text, '-'), (SELECT string_agg(e.x::text, '|' ORDER BY e.o) FROM unnest(l) WITH ORDINALITY AS e(x, o)), coalesce(added::text, '-')), ',' ORDER BY id) FROM pgcolumnar.iceberg_scan('$NEST') AS t(id bigint, s tn_scur, l tn_x[], added bigint)")" \
+	"1:10:b1:-:-:1|2:-,2:20:b2:-:-:3:-,3:30:b3:-:-:4:-,4:40:o4:n4:400:5:4000"
+check "control: ttnest with no selector binds b of S2's struct shape to the later child, NULL for S2's rows" \
+	"$(nest_s "pgcolumnar.iceberg_scan('$NEST') AS t(id bigint, s tn_s2)")" \
+	"1:10:-,2:20:-,3:30:-,4:40:n4"
+check "control: ttnest with no selector refuses S2's element shape, whose y was dropped (42703)" \
+	"$(refused "SELECT * FROM pgcolumnar.iceberg_scan('$NEST') AS t(id bigint, l tn_xy[])" 42703 ERROR 'attribute "y"')" \
+	"42703 (ERROR matches)"
+
+# RESOLVECUR, NESTCUR
+check "nested: snapshot_id S2 with S2's struct shape reads S2's values of s" \
+	"$(nest_s "$(scan "$NEST" "snapshot_id => $NS2") AS t(id bigint, s tn_s2)")" "$NS2_S"
+# RESOLVECUR, NESTCUR, and a refusal whose SQLSTATE changed
+check "nested: snapshot_id S2 refuses the current struct shape and one naming only the later child c (42703), as it refuses the later primitive added" \
+	"$(refused "SELECT * FROM $(scan "$NEST" "snapshot_id => $NS2") AS t(id bigint, s tn_scur)" 42703 ERROR 'nested column "s"') / $(refused "SELECT * FROM $(scan "$NEST" "snapshot_id => $NS2") AS t(id bigint, s tn_sac)" 42703 ERROR 'attribute "c"') / $(state "SELECT * FROM $(scan "$NEST" "snapshot_id => $NS2") AS t(id bigint, added bigint)")" \
+	"42703 (ERROR matches) / 42703 (ERROR matches) / 42703"
+# RESOLVECUR, NESTCUR, and a dropped child read as NULL
+check "nested: snapshot_id S2 reads y, a field later dropped from l's element struct" \
+	"$(nest_l "$(scan "$NEST" "snapshot_id => $NS2") AS t(id bigint, l tn_xy[])")" "$NS2_L"
+
+# one foreign table per column, so each arm reddens through its own column
+ft f_ns_id "id bigint, s tn_s2" "metadata_path '$NEST', snapshot_id '$NS2'" >/dev/null
+ft f_ns_asof "id bigint, s tn_s2" "metadata_path '$NEST', as_of '$Z_NS2'" >/dev/null
+ft f_nl_id "id bigint, l tn_xy[]" "metadata_path '$NEST', snapshot_id '$NS2'" >/dev/null
+ft f_nl_asof "id bigint, l tn_xy[]" "metadata_path '$NEST', as_of '$Z_NS2'" >/dev/null
+ft f_ncur_id "id bigint, s tn_scur" "metadata_path '$NEST', snapshot_id '$NS2'" >/dev/null
+ft f_ncur_asof "id bigint, s tn_scur" "metadata_path '$NEST', as_of '$Z_NS2'" >/dev/null
+# RESOLVECUR, NESTCUR, FDWCUR
+check "nested FDW: snapshot_id S2 and as_of at S2's instant each read S2's values of s" \
+	"$(nest_s f_ns_id) / $(nest_s f_ns_asof)" "$NS2_S / $NS2_S"
+check "nested FDW: snapshot_id S2 and as_of at S2's instant each refuse the current struct shape (42703)" \
+	"$(refused "SELECT * FROM f_ncur_id" 42703 ERROR 'nested column "s"') / $(refused "SELECT * FROM f_ncur_asof" 42703 ERROR 'nested column "s"')" \
+	"42703 (ERROR matches) / 42703 (ERROR matches)"
+check "nested FDW: snapshot_id S2 and as_of at S2's instant each read y, the dropped element field" \
+	"$(nest_l f_nl_id) / $(nest_l f_nl_asof)" "$NS2_L / $NS2_L"
+check "backend still up after the nested arms" "$(survived "$CRASHES_BEFORE")" "1"
 
 # ==== the REST path, against the hermetic fixture catalog ==============================
 # A31: the REST path drops the selector

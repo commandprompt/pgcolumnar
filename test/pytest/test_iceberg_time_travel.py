@@ -5,6 +5,8 @@ An Iceberg table is read as it was at a snapshot id, at a point in time, or at a
 branch or tag, through iceberg_scan, iceberg_data_files, iceberg_rest_scan and the
 pgcolumnar_iceberg foreign table, with the schema that snapshot was written under.
 The checks follow the revised plan on #2113 (decisions D1 to D8, arms A1 to A48).
+The #2404 checks read nested columns (db.ttnest) as of a snapshot whose schema
+differs from the current one.
 
 WRITTEN BEFORE THE CODE. On main every behaviour check is red: the selector overloads
 do not exist (42883) and the foreign table refuses the options (HV00D). The premises
@@ -275,6 +277,34 @@ D3_PIN = [
     "FDW: a generic plan rescans through a retargeted symlink and reads what the new file selects",
     "backend still up after the foreign-table arms",
 ]
+# #2404: a nested column as of an older schema, on db.ttnest. Each arm names the
+# mutant it kills, as the shell's comments do: RESOLVECUR binds every column through
+# the current schema, NESTCUR hands the nested binder the current schema's field,
+# FDWCUR pins the foreign table to the current schema.
+NESTED = [
+    "premise: ttnest's S2 is under schema 0 and its current schema is another",
+    "premise: ttnest's schema 0 has s(a, b) and element (x, y); its current schema has s(a, b_old, b, c), element (x) and added",
+    "premise: ttnest's current b_old is schema 0's b by id, and its current b and c are ids schema 0 does not have",
+    "premise: pyiceberg reads ttnest as of S2 as the values the arms expect",
+    "control: ttnest with no selector reads the current shape: s(a, b_old, b, c), element x and added",
+    "control: ttnest with no selector binds b of S2's struct shape to the later child, NULL for S2's rows",
+    "control: ttnest with no selector refuses S2's element shape, whose y was dropped (42703)",
+    "nested: snapshot_id S2 with S2's struct shape reads S2's values of s",
+    "nested: snapshot_id S2 refuses the current struct shape and one naming only the later child c (42703), "
+    "as it refuses the later primitive added",
+    "nested: snapshot_id S2 reads y, a field later dropped from l's element struct",
+    "nested FDW: snapshot_id S2 and as_of at S2's instant each read S2's values of s",
+    "nested FDW: snapshot_id S2 and as_of at S2's instant each refuse the current struct shape (42703)",
+    "nested FDW: snapshot_id S2 and as_of at S2's instant each read y, the dropped element field",
+    "backend still up after the nested arms",
+]
+NEST_TYPES = ("CREATE TYPE tn_s2 AS (a bigint, b text)",
+              "CREATE TYPE tn_scur AS (a bigint, b_old text, b text, c bigint)",
+              "CREATE TYPE tn_sac AS (a bigint, c bigint)",
+              "CREATE TYPE tn_xy AS (x bigint, y text)",
+              "CREATE TYPE tn_x AS (x bigint)")
+NS2_S = "1:10:b1,2:20:b2,3:30:b3"
+NS2_L = "1:y1a|y1b,2:y2,3:y3"
 REST = [
     "premise: the time-travel REST fixture server is up",
     "control: iceberg_rest_scan with no selector reads the current snapshot",
@@ -662,6 +692,75 @@ def tt(pgc_cluster, server_dir):
         put(D3_PIN[0], pin, f"{I2} {I4}")
         put(D3_PIN[1], _survived(dsn, log, before), "1")
 
+        # ---- #2404: a nested column as of an older schema (db.ttnest)
+        NEST = dest / "db/ttnest/metadata/ttnest.metadata.json"
+        nj = json.loads(NEST.read_text())
+        ns2, nt2 = nj["snapshot-log"][1]["snapshot-id"], nj["snapshot-log"][1]["timestamp-ms"]
+        nsch = {x["schema-id"]: x for x in nj["schemas"]}
+        ncur = nsch[nj["current-schema-id"]]
+        for stmt in NEST_TYPES:
+            _state(dsn, stmt)
+
+        def nest_s(from_item):
+            return _rows(dsn, "SELECT string_agg(id || ':' || coalesce((s).a::text, '-') || ':' || "
+                              f"coalesce((s).b, '-'), ',' ORDER BY id) FROM {from_item}")
+
+        def nest_l(from_item):
+            return _rows(dsn, "SELECT string_agg(id || ':' || coalesce((SELECT string_agg(coalesce(e.y, '-'), '|' "
+                              "ORDER BY e.o) FROM unnest(l) WITH ORDINALITY AS e(x, y, o)), '-'), ',' ORDER BY id) "
+                              f"FROM {from_item}")
+
+        def shape(sc):
+            f = {x["name"]: x for x in sc["fields"]}
+            return (f"s({','.join(x['name'] for x in f['s']['type']['fields'])}) "
+                    f"element({','.join(x['name'] for x in f['l']['type']['element']['fields'])}) "
+                    f"top({','.join(sorted(f))})")
+
+        def kids(sc):
+            st = next(x for x in sc["fields"] if x["name"] == "s")
+            return {x["name"]: x["id"] for x in st["type"]["fields"]}
+        snap2 = next(x for x in nj["snapshots"] if x["snapshot-id"] == ns2)
+        put(NESTED[0], f"{snap2['schema-id']} {nj['current-schema-id'] != 0}", "0 True")
+        put(NESTED[1], f"{shape(nsch[0])} / {shape(ncur)}",
+            "s(a,b) element(x,y) top(id,l,s) / s(a,b_old,b,c) element(x) top(added,id,l,s)")
+        k0, kc = kids(nsch[0]), kids(ncur)
+        put(NESTED[2], f"{kc['b_old'] == k0['b']} {kc['b'] not in k0.values() and kc['c'] not in k0.values()}",
+            "True True")
+        orows = orc["ttnest"]["S2"]["rows"]
+        put(NESTED[3], ",".join(f"{x['id']}:{x['s']['a']}:{x['s']['b']}" for x in orows) + " " +
+            ",".join(f"{x['id']}:" + "|".join(e["y"] for e in x["l"]) for x in orows), f"{NS2_S} {NS2_L}")
+        put(NESTED[4], _rows(dsn, "SELECT string_agg(concat_ws(':', id, (s).a, coalesce((s).b_old, '-'), "
+                                  "coalesce((s).b, '-'), coalesce((s).c::text, '-'), (SELECT string_agg(e.x::text, '|' "
+                                  "ORDER BY e.o) FROM unnest(l) WITH ORDINALITY AS e(x, o)), coalesce(added::text, '-')), "
+                                  f"',' ORDER BY id) FROM pgcolumnar.iceberg_scan('{NEST}') "
+                                  "AS t(id bigint, s tn_scur, l tn_x[], added bigint)"),
+            "1:10:b1:-:-:1|2:-,2:20:b2:-:-:3:-,3:30:b3:-:-:4:-,4:40:o4:n4:400:5:4000")
+        put(NESTED[5], nest_s(f"pgcolumnar.iceberg_scan('{NEST}') AS t(id bigint, s tn_s2)"),
+            "1:10:-,2:20:-,3:30:-,4:40:n4")
+        put(NESTED[6], _refused(dsn, f"SELECT * FROM pgcolumnar.iceberg_scan('{NEST}') AS t(id bigint, l tn_xy[])",
+                                "42703", "ERROR", 'attribute "y"'), "42703 (ERROR matches)")
+        at_ns2 = _scan(NEST, f"snapshot_id => {ns2}")
+        put(NESTED[7], nest_s(f"{at_ns2} AS t(id bigint, s tn_s2)"), NS2_S)
+        put(NESTED[8], " / ".join([
+            _refused(dsn, f"SELECT * FROM {at_ns2} AS t(id bigint, s tn_scur)", "42703", "ERROR", 'nested column "s"'),
+            _refused(dsn, f"SELECT * FROM {at_ns2} AS t(id bigint, s tn_sac)", "42703", "ERROR", 'attribute "c"'),
+            _state(dsn, f"SELECT * FROM {at_ns2} AS t(id bigint, added bigint)")]),
+            "42703 (ERROR matches) / 42703 (ERROR matches) / 42703")
+        put(NESTED[9], nest_l(f"{at_ns2} AS t(id bigint, l tn_xy[])"), NS2_L)
+        # one foreign table per column, so each arm reddens through its own column
+        ft("f_ns_id", "id bigint, s tn_s2", f"metadata_path '{NEST}', snapshot_id '{ns2}'")
+        ft("f_ns_asof", "id bigint, s tn_s2", f"metadata_path '{NEST}', as_of '{_iso(nt2)}'")
+        ft("f_nl_id", "id bigint, l tn_xy[]", f"metadata_path '{NEST}', snapshot_id '{ns2}'")
+        ft("f_nl_asof", "id bigint, l tn_xy[]", f"metadata_path '{NEST}', as_of '{_iso(nt2)}'")
+        ft("f_ncur_id", "id bigint, s tn_scur", f"metadata_path '{NEST}', snapshot_id '{ns2}'")
+        ft("f_ncur_asof", "id bigint, s tn_scur", f"metadata_path '{NEST}', as_of '{_iso(nt2)}'")
+        put(NESTED[10], nest_s("f_ns_id") + " / " + nest_s("f_ns_asof"), f"{NS2_S} / {NS2_S}")
+        put(NESTED[11], " / ".join(_refused(dsn, f"SELECT * FROM {t}", "42703", "ERROR", 'nested column "s"')
+                                   for t in ("f_ncur_id", "f_ncur_asof")),
+            "42703 (ERROR matches) / 42703 (ERROR matches)")
+        put(NESTED[12], nest_l("f_nl_id") + " / " + nest_l("f_nl_asof"), f"{NS2_L} / {NS2_L}")
+        put(NESTED[13], _survived(dsn, log, before), "1")
+
         # ---- REST, against the hermetic fixture catalog
         if _objstore_installed(pgc_cluster.pg_config):
             from pgc_cluster import pick_port
@@ -786,6 +885,12 @@ def test_d2_foreign_table(tt, expect, name):
 
 @pytest.mark.parametrize("name", D3_PIN)
 def test_d3_pinning(tt, expect, name):
+    if not _declined(tt, expect):
+        _assert(tt, expect, name)
+
+
+@pytest.mark.parametrize("name", NESTED)
+def test_tt_nested_as_of_an_older_schema(tt, expect, name):
     if not _declined(tt, expect):
         _assert(tt, expect, name)
 
