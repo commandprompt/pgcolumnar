@@ -789,6 +789,36 @@ check "heap control: REINDEX TABLE CONCURRENTLY on a partitioned table, with a s
 	"$HQ_heap" "100000|waiting|ok|reclaimed|reclaimed"
 check "REINDEX TABLE CONCURRENTLY on a partitioned columnar table, with a snapshot older than the delete held elsewhere, reclaims the deleted rows' entries in each partition, as heap's does" \
 	"$HQ_pgcolumnar" "100000|waiting|ok|reclaimed|reclaimed"
+# A TRANSACTION THAT HOLDS AN XID BUT NO SNAPSHOT (#2380 review, B1). A snapshot's
+# xmin is the oldest xid still running, so an idle READ COMMITTED transaction that has
+# written anything becomes the build snapshot's xmin. The delete committed after it is
+# above that xmin and not in xip: committed under the build's full snapshot, in
+# progress under its xmin alone. Core does not wait for such a transaction (it has no
+# snapshot, and holds no lock on the table), so the build runs while it is open. The
+# arms above cannot tell the full snapshot from its xmin alone, because their held
+# snapshot has no xid; this one can.
+# xi_build AM -> X held an xid|DDL outcome|validity|size verdict|rows through the index
+xi_build() {
+	local t="xi_$1" before r
+	hz_table "$t" "$1"
+	psql_run "CREATE TABLE IF NOT EXISTS xi_side (x int);"
+	sess_open xi
+	sess_run xi "BEGIN; INSERT INTO xi_side VALUES (1); SELECT 'XI:' || (txid_current() > 0);"
+	psql_run "DELETE FROM $t WHERE a > 10000;"
+	before="$(q "SELECT pg_relation_size('${t}_a')")"
+	r="$(psql_block "REINDEX INDEX CONCURRENTLY ${t}_a;")"
+	echo "$(hz_sess_out xi XI)|$r|$(indexes_of "$t")|$(size_verdict "$before" "$(q "SELECT pg_relation_size('${t}_a')")")|$(q "$IOS SELECT count(*) FROM $t WHERE a > 0;" | tail -1)"
+	sess_run xi "COMMIT;"
+	sess_close xi
+}
+for am in heap pgcolumnar; do
+	printf -v "XI_$am" '%s' "$(xi_build "$am")"
+done
+check "heap control: REINDEX INDEX CONCURRENTLY while an idle transaction that holds an xid is open reclaims the deleted rows' entries" \
+	"$XI_heap" "true|ok|xi_heap_a:true|reclaimed|10000"
+check "REINDEX INDEX CONCURRENTLY of a columnar index while an idle transaction that holds an xid is open reclaims the deleted rows' entries, as heap's does" \
+	"$XI_pgcolumnar" "true|ok|xi_pgcolumnar_a:true|reclaimed|10000"
+
 HQ_K="SELECT count(*) || ':' || md5(string_agg(a::text, ',' ORDER BY a)) FROM hq_pgcolumnar WHERE a > 0"
 hq_answer() {	# hq_answer SETTINGS -> index nodes in the plan of HQ_K|its answer
 	echo "$(q "$1 EXPLAIN (COSTS OFF) $HQ_K" | grep -cE 'Index (Only )?Scan using')|$(q "$1 $HQ_K" | tail -1)"

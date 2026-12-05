@@ -664,6 +664,29 @@ def _hz_part(dsn, am):
         hzd.close()
 
 
+def _xi_build(dsn, am):
+    """The shell's xi_build() (#2380 review, B1): an idle READ COMMITTED transaction that
+    holds an xid but no snapshot is open while the delete commits and REINDEX INDEX
+    CONCURRENTLY runs. -> X held an xid|DDL outcome|validity|size verdict|rows through the index"""
+    t = f"xi_{am}"
+    _hz_table(dsn, t, am)
+    _block(dsn, "CREATE TABLE IF NOT EXISTS xi_side (x int)")
+    xi = Sess(dsn, "xi")
+    try:
+        xi.run("BEGIN")
+        xi.run("INSERT INTO xi_side VALUES (1)")
+        held = str(xi.conn.execute("SELECT txid_current() > 0").fetchone()[0]).lower()
+        _block(dsn, f"DELETE FROM {t} WHERE a > 10000")
+        before = _size(dsn, f"{t}_a")
+        r = _block(dsn, f"REINDEX INDEX CONCURRENTLY {t}_a")
+        out = (f"{held}|{r}|{_indexes_of(dsn, t)}|{_size_verdict(before, _size(dsn, f'{t}_a'))}|"
+               f"{_one(dsn, f'SELECT count(*) FROM {t} WHERE a > 0', IOS)}")
+        xi.run("COMMIT")
+        return out
+    finally:
+        xi.close()
+
+
 def _hz_writes(dsn, t, ddl):
     """The shell's hz_writes(): hz holds a snapshot older than a delete; the build is held at
     the gate while reader hr takes a snapshot and a writer deletes, inserts and updates.
@@ -901,6 +924,8 @@ def ic(pgc_cluster):
         r["hp seq"] = _a_seq_as(dsn, "hp_pgcolumnar")
         for am in ("heap", "pgcolumnar"):
             r[("hq", am)] = _hz_part(dsn, am)
+        for am in ("heap", "pgcolumnar"):
+            r[("xi", am)] = _xi_build(dsn, am)
         hq = _a_query("hq_pgcolumnar")
         r["hq ans"] = f"{_pt_answer(dsn, IOS, hq)}|{_pt_answer(dsn, IXS, hq)}"
         r["hq seq"] = f"2|{_one(dsn, hq, SEQ)}|2|{_one(dsn, hq, SEQ)}"
@@ -1293,6 +1318,16 @@ def test_held_snapshot_partitioned_heap_control(ic, expect):
 def test_held_snapshot_partitioned_reclaims(ic, expect):
     expect.text(ic[("hq", "pgcolumnar")], "100000|waiting|ok|reclaimed|reclaimed",
                 "REINDEX TABLE CONCURRENTLY on a partitioned columnar table, with a snapshot older than the delete held elsewhere, reclaims the deleted rows' entries in each partition, as heap's does")
+
+
+def test_xid_holder_reindex_heap_control(ic, expect):
+    expect.text(ic[("xi", "heap")], "true|ok|xi_heap_a:true|reclaimed|10000",
+                "heap control: REINDEX INDEX CONCURRENTLY while an idle transaction that holds an xid is open reclaims the deleted rows' entries")
+
+
+def test_xid_holder_reindex_reclaims(ic, expect):
+    expect.text(ic[("xi", "pgcolumnar")], "true|ok|xi_pgcolumnar_a:true|reclaimed|10000",
+                "REINDEX INDEX CONCURRENTLY of a columnar index while an idle transaction that holds an xid is open reclaims the deleted rows' entries, as heap's does")
 
 
 def test_held_snapshot_partitioned_answers(ic, expect):

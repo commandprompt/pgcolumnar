@@ -17516,6 +17516,8 @@ Removal proof for #2379, in both harnesses with the same names: on main's source
 | `test_held_snapshot_parallel_answers` | the columnar index the parallel REINDEX INDEX CONCURRENTLY built answers as a seq scan does: index-only, bitmap and by fetch (md5) |
 | `test_held_snapshot_partitioned_heap_control` | heap control: REINDEX TABLE CONCURRENTLY on a partitioned table, with a snapshot older than the delete held elsewhere, reclaims the deleted rows' entries in each partition |
 | `test_held_snapshot_partitioned_reclaims` | REINDEX TABLE CONCURRENTLY on a partitioned columnar table, with a snapshot older than the delete held elsewhere, reclaims the deleted rows' entries in each partition, as heap's does |
+| `test_xid_holder_reindex_heap_control` | heap control: REINDEX INDEX CONCURRENTLY while an idle transaction that holds an xid is open reclaims the deleted rows' entries |
+| `test_xid_holder_reindex_reclaims` | REINDEX INDEX CONCURRENTLY of a columnar index while an idle transaction that holds an xid is open reclaims the deleted rows' entries, as heap's does |
 | `test_held_snapshot_partitioned_answers` | the partition indexes it rebuilt answer as a seq scan does, index-only and by fetch (md5) |
 | `test_held_snapshot_writes_premise` | premise: the build is held at the gate, then waits for the reader that sees the deleted rows and for the held snapshot; the writes landed; both snapshots saw their rows |
 | `test_held_snapshot_writes_heap_control` | heap control: CREATE INDEX and REINDEX INDEX CONCURRENTLY with writes during the build and a snapshot older than a delete held elsewhere leave valid indexes |

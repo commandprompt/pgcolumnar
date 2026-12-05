@@ -3197,4 +3197,6 @@ guard_tests 936
 # restated by jdatcmd onto 671450e0: 9075 + 105 (this branch's tests) = 9180.
 # cluster_tests 9180 -> 9207 for #2379: test_index_concurrently.py collects 85 tests where main's collects 58
 # (27 held-snapshot tests), by collection of that file.
-cluster_tests 9207
+# cluster_tests 9207 -> 9209 for the #2380 review (B1): two xid-holder arms, a heap control and the
+# columnar check, by collection of test_index_concurrently.py (87 tests).
+cluster_tests 9209
