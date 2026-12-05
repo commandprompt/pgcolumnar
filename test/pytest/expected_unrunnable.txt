@@ -571,3 +571,16 @@
 19 test_planner_choice_quality.py::test_range_aggregate_chosen_plan_is_not_far_slower if-env PGC_SKIP_TIMING=1
 19 test_planner_choice_quality.py::test_wide_range_count_chosen_plan_ran_to_completion if-env PGC_SKIP_TIMING=1
 19 test_planner_choice_quality.py::test_wide_range_count_chosen_plan_is_not_far_slower if-env PGC_SKIP_TIMING=1
+
+# snappy_copies (#2386): its two same-run decode-speed ratios decline under the flag, as the
+# shell twin skips them; its cancel checks run everywhere.
+15 test_snappy_copies.py::test_parquet_copies_decode_about_as_fast_as_a_literal if-env PGC_SKIP_TIMING=1
+15 test_snappy_copies.py::test_avro_copies_decode_within_6x_of_deflate if-env PGC_SKIP_TIMING=1
+16 test_snappy_copies.py::test_parquet_copies_decode_about_as_fast_as_a_literal if-env PGC_SKIP_TIMING=1
+16 test_snappy_copies.py::test_avro_copies_decode_within_6x_of_deflate if-env PGC_SKIP_TIMING=1
+17 test_snappy_copies.py::test_parquet_copies_decode_about_as_fast_as_a_literal if-env PGC_SKIP_TIMING=1
+17 test_snappy_copies.py::test_avro_copies_decode_within_6x_of_deflate if-env PGC_SKIP_TIMING=1
+18 test_snappy_copies.py::test_parquet_copies_decode_about_as_fast_as_a_literal if-env PGC_SKIP_TIMING=1
+18 test_snappy_copies.py::test_avro_copies_decode_within_6x_of_deflate if-env PGC_SKIP_TIMING=1
+19 test_snappy_copies.py::test_parquet_copies_decode_about_as_fast_as_a_literal if-env PGC_SKIP_TIMING=1
+19 test_snappy_copies.py::test_avro_copies_decode_within_6x_of_deflate if-env PGC_SKIP_TIMING=1

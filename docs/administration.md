@@ -385,8 +385,9 @@ A high deleted-row percentage or a large number of small row groups indicates th
 A columnar table can have a unique index. For such a table,
 `pgcolumnar.enable_unique_insert_lock` puts concurrent inserts of the same key in
 sequence. It uses an advisory lock with the scope of the transaction. Thus two
-inserts of the same key conflict correctly. The setting is on by default. `pgcolumnar.unique_lock_buckets` (default 128) bounds how many advisory
-locks a transaction holds per unique index. Leave the lock on unless you have a
+inserts of the same key conflict correctly. The setting is on by default. `pgcolumnar.unique_lock_buckets` (default 128) sets the advisory-lock
+buckets per unique index. A transaction holds at most 1024 of them at default
+settings, and past that one lock per further unique index it inserts into (#2377). Leave the lock on unless you have a
 specific reason to change it.
 
 ## Decoded row-group cache
