@@ -7,9 +7,12 @@ number parquet.thrift does not define used to fail as XX001 "could not decode Pa
 column 0 in row group 0", naming neither the codec nor the file. They are now refused
 with 0A000, and the message names the file, the column and the codec.
 
+LZO stands for a codec no build decodes, so the suite holds whichever optional
+libraries the build links. (#2124 part 3 makes BROTLI decodable.)
+
 Asserted: each file carries the codec numbers its footer claims, as the crafter's own
 Thrift walker reads them back (codecs.txt), so no arm rests on the reader under test; a
-foreign-table query that reads only `id` from a file whose `s` is BROTLI reads every
+foreign-table query that reads only `id` from a file whose `s` is LZO reads every
 row, and a SNAPPY file reads too, so neither a check on unread columns nor a refusal of
 every codec passes; each refusal is 0A000 with the message the reader words, through
 read_parquet, the foreign table and import_parquet.
@@ -90,10 +93,10 @@ def pcr(pgc_cluster, server_dir):
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
             conn.execute("CREATE SERVER pq FOREIGN DATA WRAPPER pgcolumnar_parquet")
-            conn.execute("CREATE FOREIGN TABLE f_brotli (id int, s text) SERVER pq "
-                         f"OPTIONS (path '{w}/col_brotli.parquet')")
+            conn.execute("CREATE FOREIGN TABLE f_lzo (id int, s text) SERVER pq "
+                         f"OPTIONS (path '{w}/col_lzo.parquet')")
             conn.execute("CREATE FOREIGN TABLE fpos (a int, b text) SERVER pq "
-                         f"OPTIONS (path '{w}/col_brotli.parquet', match_by 'position')")
+                         f"OPTIONS (path '{w}/col_lzo.parquet', match_by 'position')")
             conn.execute("CREATE TABLE ip (id int, s text) USING pgcolumnar")
 
         def rp(name, agg):
@@ -104,23 +107,22 @@ def pcr(pgc_cluster, server_dir):
             return f"{w}/{name}.parquet"
 
         r = {}
-        for name in ("col_brotli", "all_brotli", "snappy", "lzo", "lz4h", "codec8", "codecneg", "rg2"):
+        for name in ("col_lzo", "snappy", "lzo", "lz4h", "codec8", "codecneg", "rg2"):
             r[f"codec {name}"] = codecs.get(name, f"unread ({codecs.get('', 'no line')})")
-        r["id only"] = _value(dsn, "SELECT count(*) || '|' || sum(id) FROM f_brotli")
+        r["id only"] = _value(dsn, "SELECT count(*) || '|' || sum(id) FROM f_lzo")
         r["snappy"] = _value(dsn, rp("snappy", "string_agg(s, ',' ORDER BY id)"))
-        r["col brotli"] = _refusal(dsn, rp("col_brotli", "string_agg(s, ',')"), path("col_brotli"), "s", "BROTLI")
-        r["all brotli"] = _refusal(dsn, rp("all_brotli", "sum(id)"), path("all_brotli"), "id", "BROTLI")
+        r["col lzo"] = _refusal(dsn, rp("col_lzo", "string_agg(s, ',')"), path("col_lzo"), "s", "LZO")
         r["lzo"] = _refusal(dsn, rp("lzo", "sum(id)"), path("lzo"), "id", "LZO")
         r["lz4h"] = _refusal(dsn, rp("lz4h", "sum(id)"), path("lz4h"), "id", "LZ4")
         r["codec8"] = _refusal(dsn, rp("codec8", "sum(id)"), path("codec8"), "id", "codec 8")
         r["codecneg"] = _refusal(dsn, rp("codecneg", "sum(id)"), path("codecneg"), "id", "codec -1")
-        r["rg2"] = _refusal(dsn, rp("rg2", "string_agg(s, ',')"), path("rg2"), "s", "BROTLI")
-        r["fpos"] = _refusal(dsn, "SELECT string_agg(b, ',') FROM fpos", path("col_brotli"), "s", "BROTLI")
-        r["fdw"] = _refusal(dsn, "SELECT string_agg(s, ',') FROM f_brotli", path("col_brotli"), "s", "BROTLI")
-        r["import"] = _refusal(dsn, f"SELECT pgcolumnar.import_parquet('ip', '{path('col_brotli')}')",
-                               path("col_brotli"), "s", "BROTLI")
+        r["rg2"] = _refusal(dsn, rp("rg2", "string_agg(s, ',')"), path("rg2"), "s", "LZO")
+        r["fpos"] = _refusal(dsn, "SELECT string_agg(b, ',') FROM fpos", path("col_lzo"), "s", "LZO")
+        r["fdw"] = _refusal(dsn, "SELECT string_agg(s, ',') FROM f_lzo", path("col_lzo"), "s", "LZO")
+        r["import"] = _refusal(dsn, f"SELECT pgcolumnar.import_parquet('ip', '{path('col_lzo')}')",
+                               path("col_lzo"), "s", "LZO")
         r["import rg2"] = _refusal(dsn, f"SELECT pgcolumnar.import_parquet('ip', '{path('rg2')}')",
-                                   path("rg2"), "s", "BROTLI")
+                                   path("rg2"), "s", "LZO")
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -134,17 +136,11 @@ def _r(request, expect):
     return request.getfixturevalue("pcr")  # after the decline: the crafter needs pyarrow
 
 
-def test_the_brotli_column_file_stores_s_as_brotli(request, expect):
+def test_the_col_lzo_files_footer_names_s_as_lzo(request, expect):
     r = _r(request, expect)
     if r is not None:
-        expect.text(r["codec col_brotli"], "0,4",
-                    "premise: col_brotli.parquet stores id uncompressed and s as BROTLI")
-
-
-def test_the_all_brotli_file_is_brotli_throughout(request, expect):
-    r = _r(request, expect)
-    if r is not None:
-        expect.text(r["codec all_brotli"], "4,4", "premise: all_brotli.parquet stores every column as BROTLI")
+        expect.text(r["codec col_lzo"], "0,3",
+                    "premise: col_lzo.parquet's footer names id uncompressed and s as LZO")
 
 
 def test_the_snappy_file_is_snappy(request, expect):
@@ -178,17 +174,17 @@ def test_the_codecneg_files_footer_names_codec_minus_1(request, expect):
         expect.text(r["codec codecneg"], "-1,-1", "premise: codecneg.parquet's footer names codec -1 for every column")
 
 
-def test_the_rg2_file_has_brotli_only_in_its_second_row_group(request, expect):
+def test_the_rg2_file_has_lzo_only_in_its_second_row_group(request, expect):
     r = _r(request, expect)
     if r is not None:
-        expect.text(r["codec rg2"], "0,0,0,4",
-                    "premise: rg2.parquet has two row groups and only row group 1's s is BROTLI")
+        expect.text(r["codec rg2"], "0,0,0,3",
+                    "premise: rg2.parquet has two row groups and only row group 1's s is LZO")
 
 
-def test_a_query_that_leaves_the_brotli_column_unread_reads_every_row(request, expect):
+def test_a_query_that_leaves_the_lzo_column_unread_reads_every_row(request, expect):
     r = _r(request, expect)
     if r is not None:
-        expect.text(r["id only"], "3|6", "a query that reads only id from a file whose s is BROTLI reads every row")
+        expect.text(r["id only"], "3|6", "a query that reads only id from a file whose s is LZO reads every row")
 
 
 def test_a_snappy_file_reads_every_row(request, expect):
@@ -197,17 +193,11 @@ def test_a_snappy_file_reads_every_row(request, expect):
         expect.text(r["snappy"], "3|a,b,c", "a SNAPPY file reads every row")
 
 
-def test_the_brotli_column_is_refused_by_name(request, expect):
+def test_the_lzo_column_is_refused_by_name(request, expect):
     r = _r(request, expect)
     if r is not None:
-        expect.text(r["col brotli"], "0A000|yes",
-                    "reading the BROTLI column is refused with 0A000 naming BROTLI, the file and the column")
-
-
-def test_a_brotli_file_is_refused_at_its_first_column(request, expect):
-    r = _r(request, expect)
-    if r is not None:
-        expect.text(r["all brotli"], "0A000|yes", "a file that is BROTLI throughout is refused at its first column")
+        expect.text(r["col lzo"], "0A000|yes",
+                    "reading the LZO column is refused with 0A000 naming LZO, the file and the column")
 
 
 def test_an_lzo_file_is_refused_by_name(request, expect):
@@ -236,12 +226,12 @@ def test_a_negative_codec_is_refused_by_number(request, expect):
                     "a negative codec from a corrupt footer is refused with 0A000 naming its number")
 
 
-def test_a_brotli_chunk_in_the_second_row_group_is_refused(request, expect):
+def test_an_lzo_chunk_in_the_second_row_group_is_refused(request, expect):
     """The codec is per column chunk: a check made once per column, or on the first
     row group's codec, passes row group 0 and fails later as XX001."""
     r = _r(request, expect)
     if r is not None:
-        expect.text(r["rg2"], "0A000|yes", "a BROTLI chunk in the second row group is refused by name")
+        expect.text(r["rg2"], "0A000|yes", "an LZO chunk in the second row group is refused by name")
 
 
 def test_a_table_bound_by_position_names_the_files_column(request, expect):
@@ -251,19 +241,19 @@ def test_a_table_bound_by_position_names_the_files_column(request, expect):
                     "a table bound by position is refused naming the file's column, not the table's")
 
 
-def test_the_foreign_table_refuses_the_brotli_column(request, expect):
+def test_the_foreign_table_refuses_the_lzo_column(request, expect):
     r = _r(request, expect)
     if r is not None:
-        expect.text(r["fdw"], "0A000|yes", "the foreign table refuses the BROTLI column the same way")
+        expect.text(r["fdw"], "0A000|yes", "the foreign table refuses the LZO column the same way")
 
 
-def test_import_parquet_refuses_the_brotli_file(request, expect):
+def test_import_parquet_refuses_the_lzo_column(request, expect):
     r = _r(request, expect)
     if r is not None:
-        expect.text(r["import"], "0A000|yes", "import_parquet refuses the BROTLI file the same way")
+        expect.text(r["import"], "0A000|yes", "import_parquet refuses the LZO column the same way")
 
 
-def test_import_parquet_refuses_a_brotli_chunk_in_the_second_row_group(request, expect):
+def test_import_parquet_refuses_an_lzo_chunk_in_the_second_row_group(request, expect):
     r = _r(request, expect)
     if r is not None:
-        expect.text(r["import rg2"], "0A000|yes", "import_parquet refuses a BROTLI chunk in the second row group")
+        expect.text(r["import rg2"], "0A000|yes", "import_parquet refuses an LZO chunk in the second row group")

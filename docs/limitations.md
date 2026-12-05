@@ -1856,7 +1856,7 @@ Hadoop-framed LZ4 (codec 5, as distinct from LZ4_RAW) are not read. A column the
 query reads whose codec the build cannot decode is refused with SQLSTATE 0A000.
 The message names the file, the column and the codec, for example `Parquet file
 "/data/t.parquet" column "s" is compressed with BROTLI, which this build cannot
-decode`. A column the query does not read is not checked, so the Parquet foreign
+decode`. A column the query does not read is not checked. So the Parquet foreign
 table can still read the other columns of such a file (#2124). `read_parquet`
 and `import_parquet` read every column they declare, so a declared column in
 such a codec is refused.

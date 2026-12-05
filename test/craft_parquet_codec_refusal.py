@@ -3,8 +3,7 @@
 
 Every file holds the same 3 rows of (id int, s text): (1, 'a'), (2, 'b'), (3, 'c').
 
-  col_brotli.parquet  id uncompressed, s BROTLI (pyarrow's own per-column codec)
-  all_brotli.parquet  every column BROTLI
+  col_lzo.parquet     written uncompressed, then only s's codec set to 3 (LZO)
   snappy.parquet      every column SNAPPY: a codec every build decodes, the control
   lzo.parquet         written uncompressed, then every column chunk's codec in the
   lz4h.parquet        footer rewritten to 3 (LZO), 5 (Hadoop-framed LZ4) or 8 (a
@@ -14,8 +13,11 @@ Every file holds the same 3 rows of (id int, s text): (1, 'a'), (2, 'b'), (3, 'c
                       so the footer keeps its length and every offset stays valid.
   codecneg.parquet    the same with codec -1, a value only a corrupt footer holds.
   rg2.parquet         written uncompressed in two row groups (rows 1-2, then 3),
-                      then only row group 1's `s` chunk set to 4 (BROTLI). The
+                      then only row group 1's `s` chunk set to 3 (LZO). The
                       codec is per column chunk, so the check must be too.
+
+LZO stands for a codec no build decodes, so the suite holds whichever optional
+libraries the build links. (#2124 part 3 makes BROTLI decodable.)
 
 codecs.txt has one line per file, "<file> <codec>,<codec>...", one codec per column
 chunk in footer order (row group 0's id and s, then row group 1's), each codec the
@@ -159,16 +161,15 @@ def patch(name, codec, only=None, **kw):
     open(path, "wb").write(bytes(raw))
 
 
-write("col_brotli", compression={"id": "none", "s": "brotli"})
-write("all_brotli", compression="brotli")
 write("snappy", compression="snappy")
+patch("col_lzo", 3, only=1)
 patch("lzo", 3)
 patch("lz4h", 5)
 patch("codec8", 8)
 patch("codecneg", -1)
-patch("rg2", 4, only=3, row_group_size=2)
+patch("rg2", 3, only=3, row_group_size=2)
 
 with open(f"{W}/codecs.txt", "w") as out:
-    for name in ("col_brotli", "all_brotli", "snappy", "lzo", "lz4h", "codec8", "codecneg", "rg2"):
+    for name in ("col_lzo", "snappy", "lzo", "lz4h", "codec8", "codecneg", "rg2"):
         raw = open(f"{W}/{name}.parquet", "rb").read()
         out.write(f"{name} {','.join(str(c) for _, c in codec_slots(raw))}\n")
