@@ -1128,9 +1128,10 @@ true until the next version shipped.
   and the Avro and Puffin readers used zlib with no test at all, so a build
   without zlib did not compile. The Makefile now defines the extension's own
   `PGC_HAVE_ZLIB`, and `make PGC_WITHOUT_ZLIB=1` leaves zlib out. The CRC-32 of
-  an Avro snappy block and of a Puffin deletion vector now uses PostgreSQL's
-  `TRADITIONAL_CRC32`, which gives the same values as zlib's `crc32`, so both
-  read in either build. Without zlib, an Avro `deflate` file, a gzip
+  an Avro snappy block and of a Puffin deletion vector uses zlib's `crc32` when
+  the build has zlib, and PostgreSQL's `TRADITIONAL_CRC32`, which gives the same
+  values, when it does not, so both read in either build. zlib's is kept where
+  it can be because it is about 8 times faster. Without zlib, an Avro `deflate` file, a gzip
   `metadata.json`, and a Parquet GZIP page or export are refused with 0A000.
   One PG 18 step in each of the pytest and suites jobs runs the new suite
   against a build without zlib.

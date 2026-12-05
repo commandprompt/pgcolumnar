@@ -7,7 +7,8 @@ PostgreSQL's HAVE_LIBZ, which pg_config.h defines on every server built with zli
 the Avro and Puffin readers used zlib with no test at all, so a build without zlib did
 not compile.
 
-THE CRCs NEED NO zlib: they are the standard CRC-32, PostgreSQL's TRADITIONAL_CRC32.
+THE CRCs NEED NO zlib: they are the standard CRC-32, zlib's crc32 when linked and
+PostgreSQL's TRADITIONAL_CRC32 otherwise (src/columnar_crc32.h).
 So a snappy Avro manifest and a Puffin deletion vector read the same in either build,
 and a wrong CRC is refused in either. Without zlib an Avro deflate block, a gzip
 metadata.json, and a Parquet GZIP page or export are refused with 0A000, by name.

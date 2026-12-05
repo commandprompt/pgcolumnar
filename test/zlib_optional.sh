@@ -10,10 +10,10 @@
 # block) and the Puffin reader (the CRC of a deletion vector). So a build without
 # zlib did not compile, and its refusals never ran.
 #
-# THE CRCs NEED NO zlib. They are the standard CRC-32, which PostgreSQL ships as
-# INIT/COMP/FIN_TRADITIONAL_CRC32 (utils/pg_crc.h). So a snappy Avro manifest and a
-# Puffin deletion vector read the same in either build, and a wrong CRC is refused in
-# either. Only real inflating needs zlib: without it an Avro deflate block, a gzip
+# THE CRCs NEED NO zlib. They are the standard CRC-32: zlib's crc32 when the build
+# has zlib, else PostgreSQL's INIT/COMP/FIN_TRADITIONAL_CRC32 (src/columnar_crc32.h).
+# So a snappy Avro manifest and a Puffin deletion vector read the same in either
+# build, and a wrong CRC is refused in either: the same stored CRCs pass both paths. Only real inflating needs zlib: without it an Avro deflate block, a gzip
 # metadata.json, and a Parquet GZIP page or export are refused with 0A000, naming
 # what they could not decode.
 #

@@ -107,8 +107,8 @@ endif
 # like the others: linked when pkg-config finds it, and left out with
 # `make PGC_WITHOUT_ZLIB=1`, as CI's step without it does (#2389). Without it each
 # of those is refused with SQLSTATE 0A000, naming what it could not decode. The
-# CRC-32s of Avro snappy blocks and Puffin deletion vectors need no zlib: they
-# use PostgreSQL's TRADITIONAL_CRC32.
+# CRC-32s of Avro snappy blocks and Puffin deletion vectors need no zlib: without
+# it they use PostgreSQL's TRADITIONAL_CRC32 (src/columnar_crc32.h).
 #
 # THE MACRO IS THE EXTENSION'S OWN, PGC_HAVE_ZLIB. PostgreSQL's HAVE_LIBZ is
 # defined in pg_config.h on every server built with zlib, so never test it in
