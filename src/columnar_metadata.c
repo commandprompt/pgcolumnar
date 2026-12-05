@@ -1700,6 +1700,12 @@ PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId, Snapshot snaps
 		Datum		bitmapDatum;
 
 		rm->groupNumber = stripeId;
+		/*
+		 * HeapTupleSatisfiesDirty judged this tuple just now and left its
+		 * in-progress inserter in the snapshot; the next tuple resets it (#2390).
+		 */
+		if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
+			rm->dirtyXmin = snapshot->xmin;
 		rm->deletedCount = DatumGetInt32(
 			heap_getattr(tuple, Anum_delete_vector_deleted_count, tupdesc, &isnull));
 
@@ -4337,8 +4343,12 @@ PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
 	 * never runs, and the uninitialised out-fields are read as a phantom xact to
 	 * wait on. pgcolumnar_index_fetch_tuple() now resets those fields before the
 	 * fetch, the way HeapTupleSatisfiesDirty() does for a heap row, so the index
-	 * scan is safe: an in-progress group still sets xmin here and the check waits
-	 * on the real inserter.
+	 * scan is safe.
+	 *
+	 * The scan judges EVERY group of the storage, and each judgement overwrites
+	 * the snapshot's xmin/xmax, so what is left there afterwards belongs to the
+	 * last group read, whoever wrote it. Each group records its own pair below,
+	 * and pgcolumnar_fetch_row reports the pair of the row it fetched (#2390).
 	 */
 	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 1, key);
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
@@ -4347,6 +4357,17 @@ PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
 		bool		isnull;
 
 		rg->storageId = storageId;
+		/*
+		 * Under a dirty snapshot, HeapTupleSatisfiesDirty has just judged this
+		 * tuple and left in the snapshot the transactions still inserting and
+		 * deleting it. The next tuple resets them, so they are this group's
+		 * alone only now (#2390).
+		 */
+		if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
+		{
+			rg->dirtyXmin = snapshot->xmin;
+			rg->dirtyXmax = snapshot->xmax;
+		}
 		rg->groupNumber = (uint64) DatumGetInt64(
 			heap_getattr(tuple, Anum_row_group_group_number, tupdesc, &isnull));
 		rg->fileOffset = (uint64) DatumGetInt64(

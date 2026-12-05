@@ -408,6 +408,14 @@ typedef struct NativeRowGroupMetadata
 	uint64		rowCount;
 	uint64		byteLength;
 	uint64		firstRowNumber;
+
+	/*
+	 * Read under a dirty snapshot only, and Invalid otherwise: the transaction
+	 * still inserting this catalog row, and the one still deleting it, as
+	 * HeapTupleSatisfiesDirty reported them for this tuple (#2390).
+	 */
+	TransactionId dirtyXmin;
+	TransactionId dirtyXmax;
 } NativeRowGroupMetadata;
 
 typedef struct NativeColumnChunkMetadata
@@ -506,6 +514,8 @@ typedef struct DeleteVectorMetadata
 	int			deletedCount;
 	char	   *bitmap;			/* bitmapLen bytes, in the caller's context */
 	uint32		bitmapLen;
+	/* under a dirty snapshot: the transaction still writing this version (#2390) */
+	TransactionId dirtyXmin;
 } DeleteVectorMetadata;
 
 /*

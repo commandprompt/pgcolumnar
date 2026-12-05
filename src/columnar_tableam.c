@@ -2806,11 +2806,11 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	 * xact to wait on; InitDirtySnapshot() leaves those fields uninitialised, and
 	 * HeapTupleSatisfiesDirty() -- which never runs on a columnar row -- is what
 	 * would reset and then set them for a heap row. Reset them here exactly as it
-	 * does at entry. The catalog read of the row's containing group below runs
-	 * under this same snapshot, so a group still being inserted by another
-	 * transaction sets xmin to that xact and the unique check waits on it; when
-	 * nothing covers the row the fields stay Invalid and the check does not wait
-	 * on stack garbage.
+	 * does at entry, so the check never waits on stack garbage. The fetch below
+	 * then sets them to THIS row's own writers (pgcolumnar_fetch_row): xmin to
+	 * the transaction still inserting its row group, xmax to the one still
+	 * deleting it. Another transaction's write to some other group of the table
+	 * sets neither, and the check does not wait for it (#2390).
 	 */
 	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
 	{
@@ -2843,8 +2843,8 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 		/*
 		 * A DELETE STILL IN PROGRESS IS NOT A DELETE YET (#1341). The row reads
 		 * as gone only because another transaction's uncommitted delete-vector
-		 * row says so, and the catalog read above recorded that transaction in
-		 * the dirty snapshot. Answering "no such row" let _bt_check_unique insert
+		 * row says so, and the fetch above recorded that transaction in the
+		 * dirty snapshot as the row's xmax. Answering "no such row" let _bt_check_unique insert
 		 * a duplicate without waiting: when the delete then rolled back, the key
 		 * had two live rows. Measured before this change: an INSERT of k racing
 		 * an uncommitted DELETE of k, then a ROLLBACK, committed and left two
@@ -2852,10 +2852,12 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 		 *
 		 * Heap answers such a row as present, with xmax naming the deleter, and
 		 * the caller waits on it and asks again with the outcome known. Report
-		 * the row the same way. The snapshot's xmin/xmax are left as the catalog
-		 * read set them, so the caller waits on that transaction. If the in-progress
-		 * change was not the one that deleted this row, the cost is a wait and a
-		 * re-check, never a wrong answer. The row's values are not needed by the
+		 * the row the same way. The snapshot's xmin/xmax are left as the fetch
+		 * set them, so the caller waits on that transaction. They name only this
+		 * row's own writers (#2390): before, they named whichever catalog tuple
+		 * the fetch had judged last, so this branch also answered "present" for
+		 * a row this transaction had deleted itself, and the check waited on an
+		 * unrelated writer of the table. The row's values are not needed by the
 		 * uniqueness check, so they are fetched under SnapshotAny, as for a row
 		 * the caller already knows the fate of.
 		 */
