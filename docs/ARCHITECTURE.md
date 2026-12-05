@@ -426,14 +426,14 @@ and page metadata. `columnar_parquet_reader.c` reads with it and
 
 ### columnar_parquet_codec.c
 Parquet data-page decompression, behind one entry point that dispatches on the
-file's codec. Snappy is decoded here from its format description. Gzip, zstd and
-`lz4_raw` go to the system libraries when the build has them, and are refused
-cleanly when it does not.
+file's codec. Snappy is decoded here from its format description. Gzip, zstd,
+`lz4_raw` and brotli go to the system libraries when the build has them, and are
+refused cleanly when it does not.
 
 ### columnar_parquet_reader.c
 Parquet import and the external-Parquet read surface (gap 27 and Phase G). A
 self-contained reader: a Thrift compact-protocol decoder for the footer and page
-headers, clean-room Snappy plus GZIP (zlib), ZSTD, and LZ4_RAW page
+headers, clean-room Snappy plus GZIP (zlib), ZSTD, LZ4_RAW, and BROTLI page
 decompression, the RLE/bit-packed hybrid decoder for repetition/definition levels
 and dictionary indices, PLAIN and dictionary value decoding, and both DATA_PAGE
 v1 and v2 (what pyarrow writes). The schema tree is walked to derive each leaf

@@ -109,13 +109,15 @@ typedef struct PgColumnarAvroManifestFile
  * Decode an Avro manifest file, or a manifest LIST file, (already slurped into
  * memory) into a palloc'd array of entries in the current memory context. Raises
  * on any malformed input rather than returning a partial result. *nout is set to
- * the count.
+ * the count. path is the file the bytes came from; refusals name it (#2124).
  */
 extern PgColumnarAvroManifestEntry *PgColumnarAvroReadManifest(const uint8 *buf,
 															   int64 len,
+															   const char *path,
 															   int *nout);
 extern PgColumnarAvroManifestFile *PgColumnarAvroReadManifestList(const uint8 *buf,
 																  int64 len,
+																  const char *path,
 																  int *nout);
 
 #endif							/* COLUMNAR_AVRO_H */
