@@ -93,10 +93,10 @@
 #ifdef HAVE_LIBZ
 #include <zlib.h>
 #endif
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 #include <zstd.h>
 #endif
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 #include <lz4.h>
 #endif
 
