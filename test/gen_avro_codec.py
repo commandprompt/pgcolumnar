@@ -15,6 +15,9 @@
 #                    crccomp (a CRC of the COMPRESSED bytes)
 #         zstandard: frames  (each block is two concatenated frames)
 #                    nosize  (a frame that states no content size, raw blocks)
+#                    window27 (nosize, naming a 2^27-byte window, as libzstd
+#                             streaming at level 22 names)
+#                    window28 (nosize, naming a 2^28-byte window)
 #       Prints "roundtrip ok N" after decoding every block it wrote back to the
 #       source block with an independent decoder (pyarrow, zlib, bz2, or the
 #       format rules below for the hand-built frames).
@@ -22,9 +25,8 @@
 #   gen_avro_codec.py bomb KIND OUT
 #       A minimal container (an empty record schema) whose data blocks each hold
 #       no object, built by hand so that no library decides their shape:
-#         snappy-claim   one snappy block whose length header claims 200 MiB
-#                        from 9 bytes, past the format's 64/3 expansion bound and
-#                        below AV_MAX_BLOCK (256 MiB)
+#         snappy-claim   one snappy block whose length header claims 193 bytes
+#                        from 9, one past the format's 64/3 expansion bound
 #         snappy-total   9 snappy blocks of 128 MiB each, 1152 MiB in all,
 #                        past AV_MAX_TOTAL (1 GiB)
 #         zstd-fcs-huge  one zstd frame stating a content size of 1 TiB, with 8
@@ -41,6 +43,12 @@
 #                        refuses it
 #         snappy-long    one snappy block claiming 1 MiB whose copies write
 #                        200 MiB of zeros: output past its own claim
+#         zstd-over-w27  zstd-over with a 2^27-byte window descriptor
+#         zstd-max       one zstd frame stating, and holding, exactly
+#                        AV_MAX_BLOCK
+#         snappy-max     one snappy block of exactly AV_MAX_BLOCK zero bytes
+#         snappy-longlit one snappy block claiming 1 MiB holding one 100 MiB
+#                        literal
 #         zstd-trunc     one zstd frame stating no size, cut after its first
 #                        raw block of two, so no block carries Last_Block
 #       Prints "bomb KIND BYTES".
@@ -50,7 +58,14 @@
 #       zstandard "zstandard blocks=N frames=F fcs=none|stated", F the most
 #       frames in one block; for snappy "snappy blocks=N crc=be|le|bad
 #       length=decoded|other". Used on Java Iceberg's manifests.
+#
+#   gen_avro_codec.py plain-parquet DIR
+#       Rewrite every .parquet file under DIR uncompressed, keeping its rows,
+#       schema and field ids, so a build without libzstd can read a table whose
+#       data files were ZSTD (#2384 review, B1). Prints "plain N rows=R codecs=C"
+#       after reading every rewritten file back.
 import bz2
+import os
 import struct
 import sys
 import zlib
@@ -158,13 +173,14 @@ def raw_deflate(data):
     return co.compress(data) + co.flush()
 
 
-def zstd_frame_nosize(data):
+def zstd_frame_nosize(data, window=0x38):
     """A zstd frame stating no content size, holding data in raw blocks.
     RFC 8878: Frame_Header_Descriptor 0x00 (no content size, not single
-    segment, no checksum, no dictionary), Window_Descriptor 0x38 (2^17 bytes,
-    so each block may hold 128 KiB), then 3-byte block headers: bit 0
-    Last_Block, bits 1-2 Block_Type (0 raw), bits 3-23 Block_Size."""
-    out = bytearray(ZSTD_MAGIC + b"\x00\x38")
+    segment, no checksum, no dictionary), Window_Descriptor `window` (0x38 is
+    2^17 bytes, so each block may hold 128 KiB; windowLog = 10 + its upper five
+    bits), then 3-byte block headers: bit 0 Last_Block, bits 1-2 Block_Type
+    (0 raw), bits 3-23 Block_Size."""
+    out = bytearray(ZSTD_MAGIC + b"\x00" + bytes([window]))
     step = 128 * 1024
     chunks = [data[i:i + step] for i in range(0, len(data), step)] or [b""]
     for i, c in enumerate(chunks):
@@ -173,13 +189,20 @@ def zstd_frame_nosize(data):
     return bytes(out)
 
 
-def zstd_frame_rle_nosize(total):
+def zstd_frame_rle_nosize(total, window=0x38, state=False):
     """A zstd frame stating no content size whose RLE blocks (Block_Type 1)
-    each regenerate 128 KiB of zero bytes from one byte, `total` bytes in all."""
+    each regenerate 128 KiB of zero bytes from one byte, `total` bytes in all.
+    `window` is the Window_Descriptor: 0x38 is 2^17 bytes, 0x88 is 2^27 (RFC
+    8878: windowLog = 10 + the upper five bits). With `state`, the frame states
+    `total` as its content size instead (Frame_Header_Descriptor 0xC0: an 8-byte
+    Frame_Content_Size, not single segment, so the window stays `window`)."""
     step = 128 * 1024
     assert total % step == 0
     n = total // step
-    out = bytearray(ZSTD_MAGIC + b"\x00\x38")
+    if state:
+        out = bytearray(ZSTD_MAGIC + b"\xc0" + bytes([window]) + struct.pack("<Q", total))
+    else:
+        out = bytearray(ZSTD_MAGIC + b"\x00" + bytes([window]))
     for i in range(n):
         last = 1 if i == n - 1 else 0
         out += (last | (1 << 1) | (step << 3)).to_bytes(3, "little") + b"\x00"
@@ -230,8 +253,10 @@ def encode(codec, data, variant=None):
     if codec == "snappy":
         comp = pa().compress(data, codec="snappy", asbytes=True)
         if variant == "badcrc":
+            # The HIGH bit of the first byte: a comparison of the low 16 bits
+            # alone would miss it (#2384 review, N5).
             c = bytearray(crc_be(data))
-            c[3] ^= 0x01
+            c[0] ^= 0x80
             return comp + bytes(c)
         if variant == "crcle":
             le = struct.pack("<I", zlib.crc32(data) & 0xFFFFFFFF)
@@ -245,6 +270,10 @@ def encode(codec, data, variant=None):
     if codec == "zstandard":
         if variant == "nosize":
             return zstd_frame_nosize(data)
+        if variant == "window27":
+            return zstd_frame_nosize(data, 0x88)
+        if variant == "window28":
+            return zstd_frame_nosize(data, 0x90)
         if variant == "frames":
             half = len(data) // 2
             return (pa().compress(data[:half], codec="zstd", asbytes=True)
@@ -410,9 +439,12 @@ def bomb(kind, out):
     sync = b"\x5a" * 16
     meta = [(b"avro.schema", b'{"type":"record","name":"x","fields":[]}')]
     if kind == "snappy-claim":
-        body = varint(200 * MIB) + b"\x1c" + b"\x00" * 8   # literal of 8 bytes
-        assert 200 * MIB > -(-(len(body) * 64) // 3) and 200 * MIB < AV_MAX_BLOCK
-        blocks, codec = [(0, body + b"\x00" * 4)], "snappy"
+        # ONE BYTE past the bound, so a loosened bound passes it (#2384 review,
+        # N2): 9 bytes after the varint (a literal of 8) back at most 192.
+        stream = b"\x1c" + b"\x00" * 8
+        claim = -(-(len(stream) * 64) // 3) + 1
+        assert claim == 193
+        blocks, codec = [(0, varint(claim) + stream + b"\x00" * 4)], "snappy"
     elif kind == "snappy-total":
         body = snappy_zeros(128 * MIB)
         blk = body + crc_zeros(128 * MIB)
@@ -425,6 +457,20 @@ def bomb(kind, out):
         blocks, codec = [(0, zstd_frame_rle_nosize(AV_MAX_BLOCK + 128 * 1024))], "zstandard"
     elif kind == "zstd-total":
         blocks, codec = [(0, zstd_frame_rle_nosize(128 * MIB))] * 9, "zstandard"
+    elif kind == "zstd-over-w27":
+        # As zstd-over, with a 2^27-byte window: libzstd's buffered decoder
+        # allocates the window the frame names, outside palloc (#2384 review, B2).
+        blocks, codec = [(0, zstd_frame_rle_nosize(AV_MAX_BLOCK + 128 * 1024, 0x88))], "zstandard"
+    elif kind == "zstd-max":
+        blocks, codec = [(0, zstd_frame_rle_nosize(AV_MAX_BLOCK, state=True))], "zstandard"
+    elif kind == "snappy-max":
+        blocks, codec = [(0, snappy_zeros(AV_MAX_BLOCK) + crc_zeros(AV_MAX_BLOCK))], "snappy"
+    elif kind == "snappy-longlit":
+        # One literal of 100 MiB under a claim of 1 MiB: a literal past the
+        # claim (#2384 review, B3).
+        lit = 100 * MIB
+        body = varint(MIB) + b"\xfc" + struct.pack("<I", lit - 1) + b"\x00" * lit
+        blocks, codec = [(0, body + crc_zeros(MIB))], "snappy"
     elif kind == "zstd-trunc":
         whole = zstd_frame_nosize(b"\x07" * (256 * 1024))     # two raw blocks of 128 KiB
         cut = len(ZSTD_MAGIC) + 2 + 3 + 128 * 1024
@@ -451,12 +497,35 @@ def bomb(kind, out):
     print("bomb %s %d" % (kind, n))
 
 
+def plain_parquet(top):
+    import glob
+    import pyarrow.parquet as pq
+    files = sorted(glob.glob(top + "/**/*.parquet", recursive=True))
+    rows = 0
+    codecs = set()
+    for f in files:
+        before = pq.ParquetFile(f).read()
+        pq.write_table(before, f + ".new", compression="none")
+        os.replace(f + ".new", f)
+        after = pq.ParquetFile(f)
+        assert after.read().equals(before), f
+        assert after.schema_arrow.equals(before.schema, check_metadata=True), f
+        md = after.metadata
+        for g in range(md.num_row_groups):
+            for c in range(md.num_columns):
+                codecs.add(md.row_group(g).column(c).compression)
+        rows += md.num_rows
+    print("plain %d rows=%d codecs=%s" % (len(files), rows, ",".join(sorted(codecs))))
+
+
 def main():
     if len(sys.argv) >= 5 and sys.argv[1] == "transcode":
         transcode(sys.argv[2], sys.argv[3], sys.argv[4],
                   sys.argv[5] if len(sys.argv) > 5 else None)
     elif len(sys.argv) == 4 and sys.argv[1] == "bomb":
         bomb(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 3 and sys.argv[1] == "plain-parquet":
+        plain_parquet(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == "facts":
         facts(sys.argv[2])
     else:

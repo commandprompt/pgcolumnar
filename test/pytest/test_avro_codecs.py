@@ -14,7 +14,9 @@ No allocation is sized from a claim the bytes cannot back: a snappy length past 
 64/3 expansion bound, a zstd frame stating more than AV_MAX_BLOCK, a frame stating
 no size that grows past it, and blocks holding no object that add up past
 AV_MAX_TOTAL are each refused. bzip2 stays refused with 0A000, naming the codec and
-the file, and a build without libzstd refuses zstandard the same way.
+the file, and a build without libzstd refuses zstandard the same way. Whether this
+build has libzstd is read from the installed module, and a premise ties that to how
+it reads a ZSTD Parquet page (#2384 review, B1).
 
 A BACKEND THAT DIED DOES NOT PASS AS ONE THAT SURVIVED: survival also reads the
 server log's count of killed backends. ON A PRIVATE DATABASE.
@@ -37,9 +39,11 @@ GEN = TEST / "gen_avro_codec.py"
 
 TRANSCODES = ("null", "deflate", "snappy", "zstandard", "bzip2")
 VARIANTS = (("snappy", "badcrc"), ("snappy", "crcle"), ("snappy", "crccomp"),
-            ("zstandard", "frames"), ("zstandard", "nosize"))
-BOMBS = ("snappy-claim", "snappy-total", "snappy-window", "snappy-long", "zstd-fcs-huge", "zstd-fcs-short",
-         "zstd-fcs-window", "zstd-over", "zstd-total", "zstd-trunc")
+            ("zstandard", "frames"), ("zstandard", "nosize"), ("zstandard", "window27"),
+            ("zstandard", "window28"))
+BOMBS = ("snappy-claim", "snappy-total", "snappy-window", "snappy-long", "snappy-longlit", "snappy-max",
+         "zstd-fcs-huge", "zstd-fcs-short", "zstd-fcs-window", "zstd-over", "zstd-over-w27", "zstd-max",
+         "zstd-total", "zstd-trunc")
 JX = TEST / "fixtures" / "java_avro_codecs"
 JAVA = ("snappy-manifest-700entries-3blocks", "snappy-manifest-1entry-1block",
         "zstd-manifest-700entries-3blocks", "zstd-manifest-1entry-1block")
@@ -48,7 +52,9 @@ JFACTS_WANT = ("snappy blocks=3 crc=be length=decoded; snappy blocks=1 crc=be le
 HWM = r"SELECT substring(pg_read_file('/proc/self/status') from 'VmHWM:\s*(\d+)')"
 GEN_WANT = ("null:roundtrip ok 2 deflate:roundtrip ok 2 snappy:roundtrip ok 2 zstandard:roundtrip ok 2 "
             "bzip2:roundtrip ok 2 snappy-badcrc:roundtrip ok 2 snappy-crcle:roundtrip ok 2 "
-            "snappy-crccomp:roundtrip ok 2 zstandard-frames:roundtrip ok 2 zstandard-nosize:roundtrip ok 2 ")
+            "snappy-crccomp:roundtrip ok 2 zstandard-frames:roundtrip ok 2 zstandard-nosize:roundtrip ok 2 "
+            "zstandard-window27:roundtrip ok 2 zstandard-window28:roundtrip ok 2 ")
+PLAIN_WANT = "plain 3 rows=3 codecs=UNCOMPRESSED " * 3
 
 
 def _gen(*args):
@@ -128,13 +134,19 @@ def avc(pgc_cluster, server_dir):
     dsn = pgc_cluster.dsn(dbname=DB)
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
-        c.execute("CREATE TABLE avc_zprobe (a int) USING pgcolumnar WITH (compression = 'zstd')")
     before = _crashes(pgc_cluster)
     w = server_dir / "avc"
     shutil.rmtree(w, ignore_errors=True)
     w.mkdir()
     w.chmod(0o777)
-    r = {"zstd": "yes" if _err_of(dsn, "INSERT INTO avc_zprobe VALUES (1)") == "ok" else "no"}
+    # From the installed module: a build with libzstd references ZSTD_decompress,
+    # which columnar's own zstd codec calls. A columnar table cannot tell: its
+    # writer falls back to a built-in codec without libzstd (#2384 review, B1).
+    so = pathlib.Path(pgc_cluster.libdir) / "pgcolumnar.so"
+    try:
+        r = {"zstd": "yes" if b"ZSTD_decompress" in so.read_bytes() else "no"}
+    except OSError as exc:
+        r = {"zstd": f"unread: {exc}"}
 
     m, ml = w / "m.avro", w / "l.avro"
     shutil.copyfile(FX / "manifest-0.avro", m)
@@ -152,12 +164,13 @@ def avc(pgc_cluster, server_dir):
         gen += f"{c}-{v}:{_gen('transcode', m, c, w / f'm-{c}-{v}.avro', v)} "
     r["gen"] = gen
     r["null deflate"] = f"{rows_m(w / 'm-null.avro')} {rows_m(w / 'm-deflate.avro')}"
-    for name in ("snappy", "zstandard", "zstandard-frames", "zstandard-nosize"):
+    for name in ("snappy", "zstandard", "zstandard-frames", "zstandard-nosize", "zstandard-window27"):
         r[f"m {name}"] = rows_m(w / f"m-{name}.avro")
     for name in ("snappy", "zstandard"):
         r[f"l {name}"] = rows_l(w / f"l-{name}.avro")
     for fn, name in (("read_avro_manifest", "m-zstandard"), ("read_manifest_list", "l-zstandard"),
-                     ("read_avro_manifest", "m-zstandard-frames"), ("read_avro_manifest", "m-zstandard-nosize")):
+                     ("read_avro_manifest", "m-zstandard-frames"), ("read_avro_manifest", "m-zstandard-nosize"),
+                     ("read_avro_manifest", "m-zstandard-window27")):
         p = w / f"{name}.avro"
         r[f"refuse {name}"] = _refusal(dsn, f"SELECT count(*) FROM pgcolumnar.{fn}('{p}')", "0A000", "zstandard", str(p))
 
@@ -170,6 +183,15 @@ def avc(pgc_cluster, server_dir):
             _gen("transcode", f, c, new)
             new.replace(f)
         md[c] = sorted((dest / "db" / "byday" / "metadata").glob("*.metadata.json"))[-1]
+    # The committed table's data files are ZSTD Parquet: a build with libzstd reads
+    # them, and one without refuses them 0A000 naming ZSTD.
+    shutil.copytree(FX / "warehouse_day" / "db", w / "wh-orig" / "db")
+    md["orig"] = sorted((w / "wh-orig" / "db" / "byday" / "metadata").glob("*.metadata.json"))[-1]
+    pqz = _err_of(dsn, f"SELECT count(*) FROM pgcolumnar.iceberg_scan('{md['orig']}') AS t(id bigint, dt date)")
+    r["pq zstd"] = "yes" if pqz == "ok" else "no" if pqz.startswith("0A000 ") and "ZSTD" in pqz else pqz
+    # So that a build without libzstd reads them, each table's data files are
+    # rewritten uncompressed (#2384 review, B1).
+    r["plain"] = "".join(f"{_gen('plain-parquet', w / f'wh-{c}' / 'db')} " for c in ("deflate", "snappy", "zstandard"))
     scan = lambda c: f"pgcolumnar.iceberg_scan('{md[c]}') AS t(id bigint, dt date)"
     for c in ("deflate", "snappy", "zstandard"):
         r[f"t {c}"] = _rows(dsn, f"SELECT count(*) || '|' || md5(string_agg(t::text, ';' ORDER BY t::text)) FROM {scan(c)}")
@@ -197,9 +219,18 @@ def avc(pgc_cluster, server_dir):
     r["snappy-total"] = _refusal(dsn, rd("snappy-total"), "54000", "decompresses past")
     r["snappy-window"] = _refusal(dsn, rd("snappy-window"), "54000", "exceeds")
     r["peak snappy-long"] = _peak(dsn, rd("snappy-long"), 64)
+    r["peak snappy-longlit"] = _peak(dsn, rd("snappy-longlit"), 170)
     r["peak snappy-total"] = _peak(dsn, rd("snappy-total"), 256)
     r["peak zstd-over"] = _peak(dsn, rd("zstd-over"), 320)
     r["peak zstd-total"] = _peak(dsn, rd("zstd-total"), 256)
+    r["peak zstd-over-w27"] = _peak(dsn, rd("zstd-over-w27"), 448)
+    r["snappy-max"] = _rows(dsn, rd("snappy-max"))
+    r["zstd-max"] = _rows(dsn, rd("zstd-max"))
+    r["zstd-max nolib"] = _refusal(dsn, rd("zstd-max"), "0A000", "zstandard", str(w / "bomb-zstd-max.avro"))
+    w28 = w / "m-zstandard-window28.avro"
+    r["window28"] = _refusal(dsn, f"SELECT count(*) FROM pgcolumnar.read_avro_manifest('{w28}')", "XX001", "zstd")
+    r["window28 nolib"] = _refusal(dsn, f"SELECT count(*) FROM pgcolumnar.read_avro_manifest('{w28}')",
+                                   "0A000", "zstandard", str(w28))
     for b, state, word in (("zstd-fcs-huge", "54000", "states"), ("zstd-fcs-short", "XX001", "zstd"),
                            ("zstd-fcs-window", "54000", "states"), ("zstd-trunc", "XX001", "zstd"),
                            ("zstd-over", "54000", "exceeds"), ("zstd-total", "54000", "decompresses past")):
@@ -292,6 +323,24 @@ def test_a_zstandard_frame_with_no_stated_size_reads(avc, expect):
                 "a zstandard frame that states no content size reads as the deflate one (refused without libzstd)")
 
 
+def test_a_zstandard_frame_naming_a_2_27_window_reads(avc, expect):
+    """libzstd streaming with no stated size, as Java's zstd-jni does, names a 2^27
+    window at level 22: a lower window cap would refuse real files (#2384 review, B2)."""
+    expect.text(*_zstd(avc, "m zstandard-window27", "oracle m", "refuse m-zstandard-window27"),
+                "a zstandard frame naming a 2^27-byte window, as libzstd's level 22 writes, "
+                "reads as the deflate one (refused without libzstd)")
+
+
+def test_the_module_probe_agrees_with_parquet(avc, expect):
+    expect.text(avc["zstd"], avc["pq zstd"],
+                "premise: the module references libzstd exactly when it reads a ZSTD Parquet page")
+
+
+def test_the_table_data_is_rewritten_uncompressed(avc, expect):
+    expect.text(avc["plain"], PLAIN_WANT,
+                "premise: the generator rewrote each table's data files uncompressed and read them back")
+
+
 def test_the_deflate_table_reads_its_rows(avc, expect):
     expect.text(str(avc["t deflate"]).split("|")[0], "3",
                 "premise: the deflate table reads its 3 rows through iceberg_scan")
@@ -359,6 +408,7 @@ def test_a_snappy_crc_of_the_compressed_bytes_is_refused(avc, expect):
 
 # ---- bounds -------------------------------------------------------------------
 def test_a_snappy_claim_past_the_format_bound_is_refused(avc, expect):
+    """One byte past ceil(9 * 64 / 3), so a loosened bound passes it (#2384 review, N2)."""
     expect.text(avc["snappy-claim"], "XX001|words:yes",
                 "a snappy length header claiming more than 64/3 of its compressed bytes is refused XX001 before decoding")
 
@@ -402,6 +452,27 @@ def test_empty_zstd_blocks_count_toward_the_total(avc, expect):
                 "zstd blocks holding no object still count toward the 1 GiB total and are refused 54000 (0A000 without libzstd)")
 
 
+def test_a_zstd_frame_naming_a_2_28_window_is_refused(avc, expect):
+    """Refused before libzstd allocates the window: the real manifest, in raw
+    blocks, under a 2^28 window."""
+    expect.text(*_bound(avc, "window28", "XX001"),
+                "a zstandard frame naming a 2^28-byte window, past the 2^27 limit, is refused XX001 (0A000 without libzstd)")
+
+
+def test_a_snappy_block_of_exactly_the_block_limit_decodes(avc, expect):
+    """Exactly AV_MAX_BLOCK is allowed (#2384 review, N1)."""
+    expect.num(avc["snappy-max"], 0, "a snappy block of exactly AV_MAX_BLOCK bytes decodes")
+
+
+def test_a_zstd_block_of_exactly_the_block_limit_decodes(avc, expect):
+    if avc["zstd"] == "yes":
+        expect.num(avc["zstd-max"], 0,
+                   "a zstd block of exactly AV_MAX_BLOCK bytes decodes (refused 0A000 without libzstd)")
+    else:
+        expect.text(avc["zstd-max nolib"], "0A000|words:yes",
+                    "a zstd block of exactly AV_MAX_BLOCK bytes decodes (refused 0A000 without libzstd)")
+
+
 def test_a_snappy_claim_inside_the_window_is_refused_by_the_block_limit(avc, expect):
     """Between AV_MAX_BLOCK and MaxAllocSize only our bound refuses a claim: without
     it palloc grants 512 MiB untouched and the short output fails later, as XX001."""
@@ -417,6 +488,13 @@ def test_a_zstd_frame_stating_a_size_inside_the_window_is_refused(avc, expect):
 def test_a_snappy_stream_past_its_claim_stops_there(avc, expect):
     expect.text(avc["peak snappy-long"], "XX001 peak under 64 MB",
                 "a snappy stream that writes past its length header is refused XX001 with peak memory under 64 MB")
+
+
+def test_a_snappy_literal_past_its_claim_stops_there(avc, expect):
+    """One 100 MiB literal under a 1 MiB claim (#2384 review, B3). Reading the file
+    costs its 100 MiB; copying the literal past the claim would cost another 128."""
+    expect.text(avc["peak snappy-longlit"], "XX001 peak under 170 MB",
+                "a snappy literal that runs past its length header is refused XX001 with peak memory under 170 MB")
 
 
 def test_empty_snappy_blocks_keep_peak_memory_to_one_block(avc, expect):
@@ -440,6 +518,14 @@ def test_empty_zstd_blocks_keep_peak_memory_to_one_block(avc, expect):
                 "refusing 9 empty zstd blocks of 128 MiB keeps peak memory under 256 MB (0A000 without libzstd)")
 
 
+def test_a_zstd_frame_with_a_2_27_window_keeps_peak_memory_bounded(avc, expect):
+    """libzstd's window, outside palloc, is resident once the output passes it:
+    AV_MAX_BLOCK + 128 MiB + 64 MiB (#2384 review, B2)."""
+    expect.text(avc["peak zstd-over-w27"], f"{_zw(avc)} peak under 448 MB",
+                "refusing a zstd frame naming a 2^27-byte window that grows past AV_MAX_BLOCK "
+                "keeps peak memory under 448 MB (0A000 without libzstd)")
+
+
 # ---- refusals -----------------------------------------------------------------
 def test_a_bzip2_manifest_is_refused(avc, expect):
     expect.text(avc["bzip2 m"], "0A000|words:yes", "a bzip2 manifest is refused 0A000, naming the codec and the file")
@@ -453,3 +539,4 @@ def test_a_bzip2_manifest_list_is_refused(avc, expect):
 # ---- survival -----------------------------------------------------------------
 def test_no_backend_died(avc, expect):
     expect.text(avc["survived"], "1|0", "no backend died on any of these files")
+

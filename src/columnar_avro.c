@@ -43,6 +43,7 @@
 #define AV_MAX_FILE			((int64) 256 * 1024 * 1024)
 #define AV_MAX_BLOCK		((int64) 256 * 1024 * 1024)	/* one block, decompressed */
 #define AV_MAX_TOTAL		((int64) 1024 * 1024 * 1024)	/* all blocks, decompressed */
+#define AV_ZSTD_WINDOW_LOG	27	/* libzstd's window, at most 2^27 (av_zstd) */
 
 /* the Avro codecs this reader decodes (#2124) */
 typedef enum AvCodec
@@ -1480,6 +1481,14 @@ av_snappy(const uint8 *in, int64 inlen, int64 *outlen, const char *path)
  * before failing. The output grows by doubling, only as real output arrives, up
  * to AV_MAX_BLOCK, as av_inflate's does. zstd has no expansion bound to check a
  * stated size against: an RLE block regenerates its whole size from one byte.
+ *
+ * libzstd's window is the other allocation, outside palloc. Its streaming
+ * decoder allocates the window the frame header names, and once the output
+ * passes the window, all of it is resident. AV_ZSTD_WINDOW_LOG caps it at
+ * 2^27, libzstd's own default; a frame naming more is refused. A lower cap
+ * would refuse real files: libzstd streaming with no stated size, as Java's
+ * zstd-jni does, names 2^25, 2^26 and 2^27 at levels 20, 21 and 22. So one
+ * block costs at most AV_MAX_BLOCK plus 128 MiB (#2384 review, B2).
  */
 static uint8 *
 av_zstd(const uint8 *in, int64 inlen, int64 *outlen, const char *path)
@@ -1521,6 +1530,13 @@ av_zstd(const uint8 *in, int64 inlen, int64 *outlen, const char *path)
 		ereport(ERROR,
 				(errcode(ERRCODE_OUT_OF_MEMORY),
 				 errmsg("columnar: could not initialize the Avro zstd codec")));
+	if (ZSTD_isError(ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, AV_ZSTD_WINDOW_LOG)))
+	{
+		ZSTD_freeDCtx(dctx);
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("columnar: could not limit the Avro zstd window")));
+	}
 	ib.src = in;
 	ib.size = (size_t) inlen;
 	ib.pos = 0;
@@ -1558,7 +1574,8 @@ av_zstd(const uint8 *in, int64 inlen, int64 *outlen, const char *path)
 			 * All input read, room left, and the frame still wants more. The
 			 * walk above already refuses a frame cut short (libzstd's
 			 * ZSTD_findFrameCompressedSize reads every block header), so this
-			 * guards the loop against spinning if that walk ever changes.
+			 * guards the loop against spinning if that walk ever changes. Each
+			 * of the two survives alone; the cut-frame test pins the pair.
 			 */
 			if (ib.pos == ib.size && ob.pos < ob.size)
 				ereport(ERROR,

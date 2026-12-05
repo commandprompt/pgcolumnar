@@ -2256,6 +2256,12 @@ table at its current snapshot. It has these limits:
 - A manifest block may decompress to at most 256 MiB, and a whole manifest to at
   most 1 GiB. Past either limit, the read fails with SQLSTATE 54000. A snappy
   block whose stored CRC32 does not match its decoded bytes fails with XX001.
+- A zstd frame names the window its decoder needs, and libzstd allocates it
+  outside PostgreSQL's memory accounting. The reader allows a window of up to
+  128 MiB (2^27 bytes), libzstd's own default limit. No zstd compression level
+  names more. Only an explicit window setting, such as long-distance matching,
+  can. A frame that names more fails with XX001. So one zstd block can cost up
+  to 256 MiB of output plus a 128 MiB window.
 - The metadata path and every path the table records may be a local path, or an
   `s3://`, `gs://`, `http://`, or `https://` URL. The reader treats `s3a://` and
   `s3n://`, the Hadoop names for S3, as `s3://`. So a table may record its location
