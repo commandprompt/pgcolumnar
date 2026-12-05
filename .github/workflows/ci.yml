@@ -416,6 +416,33 @@ jobs:
           fi
           echo "rebuilt without liblz4: $SO references no ^LZ4 symbol"
 
+      # THE BUILD WITHOUT zlib (#2389). Every other step links it, so only here does
+      # the zlib twin meet a build that refuses Avro deflate, gzip metadata and
+      # Parquet GZIP with 0A000, and reads snappy manifests and Puffin deletion
+      # vectors with PostgreSQL's CRC-32. `make clean` first, so make cannot reuse
+      # the objects the steps above compiled; pgc_cluster.BUILD_ENV keys the build
+      # marker on PGC_WITHOUT_ZLIB, so the twin rebuilds rather than reporting
+      # already-built. The last lines show the rebuild. A NO_CLUSTER guard holds
+      # this step's shape.
+      - name: run the zlib twin against a build without zlib (PG 18)
+        if: matrix.pg == '18'
+        run: |
+          set -euo pipefail
+          make clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config >/dev/null
+          export PGC_WITHOUT_ZLIB=1 PGC_REQUIRE=pyarrow
+          cd test/pytest
+          WANT="$(grep -c '^def test_' test_zlib_optional.py)"
+          PYTHONPATH=. /tmp/pgcvenv/bin/pytest -q \
+            --pg-config /usr/lib/postgresql/18/bin/pg_config \
+            --pgc-expect-tests "$WANT" \
+            test_zlib_optional.py
+          SO="$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/pgcolumnar.so"
+          if nm -D --undefined-only "$SO" | grep -qE '^(inflate|deflate|crc32)'; then
+            echo "::error::$SO still references zlib symbols: the step did not rebuild"
+            exit 1
+          fi
+          echo "rebuilt without zlib: $SO references no zlib symbol"
+
   # Build against every supported major. Fast, and it is what an API change
   # between majors trips first.
   # Both architectures, because a build preflight is cheap and the project has
@@ -925,6 +952,23 @@ jobs:
             exit 1
           fi
           echo "rebuilt without liblz4: $SO references no ^LZ4 symbol"
+
+      # THE BUILD WITHOUT zlib (#2389), as in the pytest job: the shell twin of the
+      # zlib suite. `make clean` first, so the harness cannot install the .so the
+      # steps above left behind. A NO_CLUSTER guard holds this step's shape.
+      - name: run the zlib suite against a build without zlib (PG 18)
+        if: matrix.pg == '18'
+        run: |
+          set -euo pipefail
+          sudo make clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config >/dev/null
+          sudo -E env "PATH=$PATH" PGC_WITHOUT_ZLIB=1 \
+            bash test/zlib_optional.sh /usr/lib/postgresql/18/bin/pg_config
+          SO="$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/pgcolumnar.so"
+          if nm -D --undefined-only "$SO" | grep -qE '^(inflate|deflate|crc32)'; then
+            echo "::error::$SO still references zlib symbols: the step did not rebuild"
+            exit 1
+          fi
+          echo "rebuilt without zlib: $SO references no zlib symbol"
 
       - name: Collect logs on failure
         if: failure()

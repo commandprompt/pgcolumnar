@@ -25,7 +25,7 @@
  */
 #include "postgres.h"
 
-#ifdef HAVE_LIBZ
+#ifdef PGC_HAVE_ZLIB
 #include <zlib.h>
 #endif
 
@@ -144,7 +144,7 @@ ice_s3_alias(const char *path)
 	return PgColumnarS3Alias(path);
 }
 
-#ifdef HAVE_LIBZ
+#ifdef PGC_HAVE_ZLIB
 /*
  * zlib's allocator, on palloc: an ERROR raised while the stream is open (a
  * cancel, or out of memory) then frees zlib's state with the memory context,
@@ -178,7 +178,7 @@ ice_zfree(voidpf opaque, voidpf address)
 static char *
 ice_gunzip(const char *path, const uint8 *in, int64 inlen)
 {
-#ifdef HAVE_LIBZ
+#ifdef PGC_HAVE_ZLIB
 	z_stream	zs;
 	int64		cap = Min(Max(inlen * 8, (int64) 64 * 1024), ICE_MAX_METADATA);
 	char	   *out = palloc(cap + 1);

@@ -400,7 +400,9 @@ def _delvis(dsn, t):
 
 def _rwcic(dsn, t, verb_sql):
     """The shell's rwcic(): a rewrite verb run by hand while the build is held in
-    validate. -> held|verb waiting|build|validity|verb|live rows before|after"""
+    validate. -> held|verb waiting|still held|verb's deadlock_timeout|build|validity|verb|live rows before|after
+    The verb's session sets deadlock_timeout past the hold, and reads it back, so the build is the side that
+    detects the cycle, and the build must be still held once the verb waits (#2392)."""
     before = _one(dsn, f"SELECT count(*) FROM {t}")
     cic, rw = Sess(dsn, "cic"), Sess(dsn, "rw")
     try:
@@ -408,11 +410,15 @@ def _rwcic(dsn, t, verb_sql):
         cic.err = None  # the shell's session keeps going past a refused SET, as here
         cic.start(f"CREATE INDEX CONCURRENTLY {t}_i ON {t} (k)")
         h1 = _held(dsn, "cic")
+        rw.run("SET deadlock_timeout = '60s'")
+        rw.run("SELECT current_setting('deadlock_timeout')")
+        dt = rw.rows[-1][0] if rw.err is None and rw.rows else rw.outcome()
         rw.start(verb_sql)
         w1 = _waiting(dsn, "other", "rw")
+        h2 = _held(dsn, "cic", tenths=1)
         cic.join()
         rw.join()
-        return (f"{h1}|{w1}|{cic.outcome()}|{_indexes_of(dsn, t)}|{rw.outcome()}|"
+        return (f"{h1}|{w1}|{h2}|{dt}|{cic.outcome()}|{_indexes_of(dsn, t)}|{rw.outcome()}|"
                 f"{before}|{_one(dsn, f'SELECT count(*) FROM {t}')}")
     finally:
         cic.close()
@@ -1430,20 +1436,21 @@ VERBS = ["compact_rewrite", "recluster"]
 
 @pytest.mark.parametrize("verb", VERBS)
 def test_rewrite_during_build_waits(ic, expect, verb):
-    expect.text("|".join(ic[("rw", verb)][0:2]), "held|waiting",
-                f"premise: the build is held in validate while a {verb} run by hand waits for the table's lock")
+    expect.text("|".join(ic[("rw", verb)][0:4]), "held|waiting|held|1min",
+                f"a {verb} run by hand waits for the table's lock while the build is still held in validate, "
+                f"with the verb's deadlock_timeout read back as 1min")
 
 
 @pytest.mark.parametrize("verb", VERBS)
 def test_rewrite_during_build_deadlocks(ic, expect, verb):
-    expect.text("|".join(ic[("rw", verb)][2:5]), f"40P01|rw_{verb}_i:false|ok",
+    expect.text("|".join(ic[("rw", verb)][4:7]), f"40P01|rw_{verb}_i:false|ok",
                 f"a {verb} run by hand during a concurrent build deadlocks with it: the build fails (40P01) "
                 f"and leaves its index invalid, and the {verb} succeeds")
 
 
 @pytest.mark.parametrize("verb", VERBS)
 def test_rewrite_during_build_keeps_rows(ic, expect, verb):
-    expect.text("|".join(ic[("rw", verb)][5:7]), "17143|17143",
+    expect.text("|".join(ic[("rw", verb)][7:9]), "17143|17143",
                 f"the table keeps its live rows across a {verb} that deadlocked with a concurrent build")
 
 

@@ -73,6 +73,9 @@ NO_CLUSTER = [
     # #2385: reads ci.yml as text to hold the four PG 18 steps that build without
     # libzstd or liblz4. No cluster, no driver.
     "test_ci_builds_without_zstd_lz4.py",
+    # #2389: reads ci.yml as text to hold the two PG 18 steps that build without zlib.
+    # No cluster, no driver.
+    "test_ci_builds_without_zlib.py",
     "test_docs_cover_the_corpus.py",
     "test_guards_pinned.py",
     "test_layer.py",

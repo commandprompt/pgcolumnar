@@ -32,14 +32,13 @@
  */
 #include "postgres.h"
 
-#include <zlib.h>
-
 #include "catalog/pg_type_d.h"
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
 #include "utils/jsonb.h"
 
+#include "columnar_crc32.h"
 #include "columnar_puffin.h"
 
 #define PUFFIN_MAGIC "PFA1"
@@ -419,7 +418,7 @@ PgColumnarPuffinReadDeletionVector(const uint8 *buf, int64 len,
 				 errmsg("iceberg: the deletion vector of \"%s\" has a bad magic sequence",
 						path)));
 	crc_want = pf_be32(bp + 4 + veclen);
-	crc_have = (uint32) crc32(0L, bp + 4, veclen);
+	crc_have = PgColumnarCrc32(bp + 4, veclen);
 	if (crc_want != crc_have)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),

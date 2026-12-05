@@ -102,12 +102,22 @@ SHLIB_LINK += $(shell $(PKG_CONFIG) --libs libbrotlidec)
 endif
 endif
 
-# zlib, for reading GZIP-compressed Parquet pages (the Parquet GZIP codec is a
-# gzip stream). PostgreSQL itself links zlib, but the extension must link it too
-# to call inflate; when absent, GZIP Parquet files error cleanly.
+# zlib, for inflating: Parquet GZIP pages and exports, Avro "deflate" blocks
+# (the usual codec of Iceberg manifests) and gzip metadata.json files. Optional
+# like the others: linked when pkg-config finds it, and left out with
+# `make PGC_WITHOUT_ZLIB=1`, as CI's step without it does (#2389). Without it each
+# of those is refused with SQLSTATE 0A000, naming what it could not decode. The
+# CRC-32s of Avro snappy blocks and Puffin deletion vectors need no zlib: without
+# it they use PostgreSQL's TRADITIONAL_CRC32 (src/columnar_crc32.h).
+#
+# THE MACRO IS THE EXTENSION'S OWN, PGC_HAVE_ZLIB. PostgreSQL's HAVE_LIBZ is
+# defined in pg_config.h on every server built with zlib, so never test it in
+# the sources (the same defect as HAVE_LIBZSTD, #2385).
+ifneq ($(PGC_WITHOUT_ZLIB),1)
 ifeq ($(shell $(PKG_CONFIG) --exists zlib && echo yes),yes)
-PG_CPPFLAGS += -DHAVE_LIBZ $(shell $(PKG_CONFIG) --cflags zlib)
+PG_CPPFLAGS += -DPGC_HAVE_ZLIB $(shell $(PKG_CONFIG) --cflags zlib)
 SHLIB_LINK += $(shell $(PKG_CONFIG) --libs zlib)
+endif
 endif
 
 PG_CONFIG ?= pg_config
