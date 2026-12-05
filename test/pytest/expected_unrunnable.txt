@@ -596,3 +596,15 @@
 17 test_iceberg_time_travel.py::test_integration_rest_catalog_time_travel unless-env PGC_ICEBERG_REST_INTEGRATION_URI
 18 test_iceberg_time_travel.py::test_integration_rest_catalog_time_travel unless-env PGC_ICEBERG_REST_INTEGRATION_URI
 19 test_iceberg_time_travel.py::test_integration_rest_catalog_time_travel unless-env PGC_ICEBERG_REST_INTEGRATION_URI
+
+# Iceberg nested columns (#2118): the Garage arms run only with PGC_S3_INTEGRATION_ENDPOINT set.
+15 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+16 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+17 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+18 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+19 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+15 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+16 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+17 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+18 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+19 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT

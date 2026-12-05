@@ -1,0 +1,106 @@
+{
+ "location": "file:///tmp/pgc_ice_nested/db/nested_big",
+ "table-uuid": "711ef2e6-ee10-47b0-a0ef-1b47f12dc7ac",
+ "last-updated-ms": 1796432453427,
+ "last-column-id": 6,
+ "schemas": [
+  {
+   "type": "struct",
+   "fields": [
+    {
+     "id": 1,
+     "name": "id",
+     "type": "long",
+     "required": true
+    },
+    {
+     "id": 2,
+     "name": "li",
+     "type": {
+      "type": "list",
+      "element-id": 4,
+      "element": "int",
+      "element-required": false
+     },
+     "required": false
+    },
+    {
+     "id": 3,
+     "name": "st",
+     "type": {
+      "type": "struct",
+      "fields": [
+       {
+        "id": 5,
+        "name": "a",
+        "type": "int",
+        "required": false
+       },
+       {
+        "id": 6,
+        "name": "b",
+        "type": "string",
+        "required": false
+       }
+      ]
+     },
+     "required": false
+    }
+   ],
+   "schema-id": 0,
+   "identifier-field-ids": []
+  }
+ ],
+ "current-schema-id": 0,
+ "partition-specs": [
+  {
+   "spec-id": 0,
+   "fields": []
+  }
+ ],
+ "default-spec-id": 0,
+ "last-partition-id": 999,
+ "properties": {
+  "write.parquet.compression-codec": "uncompressed",
+  "write.parquet.row-group-limit": "100",
+  "write.parquet.page-row-limit": "64",
+  "write.parquet.page-size-bytes": "1024"
+ },
+ "current-snapshot-id": 4242000000000013,
+ "snapshots": [
+  {
+   "snapshot-id": 4242000000000013,
+   "sequence-number": 2,
+   "timestamp-ms": 1700000000000,
+   "manifest-list": "file:///tmp/pgc_ice_nested/db/nested_big/metadata/manifest-list-nested_big_eq.avro",
+   "summary": {
+    "operation": "overwrite"
+   },
+   "schema-id": 0
+  }
+ ],
+ "snapshot-log": [
+  {
+   "snapshot-id": 4242000000000013,
+   "timestamp-ms": 1700000000000
+  }
+ ],
+ "metadata-log": [],
+ "sort-orders": [
+  {
+   "order-id": 0,
+   "fields": []
+  }
+ ],
+ "default-sort-order-id": 0,
+ "refs": {
+  "main": {
+   "snapshot-id": 4242000000000013,
+   "type": "branch"
+  }
+ },
+ "statistics": [],
+ "partition-statistics": [],
+ "format-version": 2,
+ "last-sequence-number": 2
+}

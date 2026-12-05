@@ -474,7 +474,8 @@ behaviour, the source of that number is named.
 - [426. test_dirty_fetch_xid.py: the unique check's dirty fetch waits only on the row's own writers](#426-test_dirty_fetch_xidpy-the-unique-checks-dirty-fetch-waits-only-on-the-rows-own-writers)
 - [427. test_zlib_optional.py: zlib is optional, and a build without it refuses what needs inflating and still checks every CRC](#427-test_zlib_optionalpy-zlib-is-optional-and-a-build-without-it-refuses-what-needs-inflating-and-still-checks-every-crc)
 - [428. test_ci_builds_without_zlib.py: CI runs the zlib suite against a build without zlib](#428-test_ci_builds_without_zlibpy-ci-runs-the-zlib-suite-against-a-build-without-zlib)
-- [429. test_iceberg_time_travel.py: Iceberg time travel by snapshot id, time, branch and tag](#429-test_iceberg_time_travelpy-iceberg-time-travel-by-snapshot-id-time-branch-and-tag)
+- [429. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns](#429-test_iceberg_nestedpy-iceberg_scan-and-the-iceberg-foreign-table-read-struct-list-and-map-columns)
+- [430. test_iceberg_time_travel.py: Iceberg time travel by snapshot id, time, branch and tag](#430-test_iceberg_time_travelpy-iceberg-time-travel-by-snapshot-id-time-branch-and-tag)
 
 ## 1. How to read a test in here
 
@@ -18754,7 +18755,30 @@ Removal proof: the base `ci.yml` (7d3d669b) reddens both step checks. Dropping `
 | `test_the_suites_job_runs_the_suite_without_zlib` | the PG 18 suites job runs the zlib suite after its matrix, after make clean, with PGC_WITHOUT_ZLIB=1, and refuses a library that references zlib symbols |
 | `test_the_step_reader_finds_both_jobs_for_zlib` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |
 
-## 429. test_iceberg_time_travel.py: Iceberg time travel by snapshot id, time, branch and tag
+## 429. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns
+
+The twin of `test/iceberg_nested.sh` (#2118). A struct reads into a composite whose attributes bind its fields by name, a list into an array and a map into an array of a `(key, value)` composite, through `iceberg_scan`, `iceberg_rest_scan` and a `pgcolumnar_iceberg` foreign table. Null, present-and-empty and present are judged from each data file's definition levels: the fixture's premises pin every list leaf's (rep, def) in row 2 with the committed level decoder, and every value arm's expected text is cross-checked against an independent reader of the fixture (`test/fixtures/iceberg/crosscheck_nested.py`, declining as `MISSING_DEPENDENCY` without pyarrow). Each check is one parametrized case named by the shell suite's check name; the two harnesses grade the same names.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_nested_fixture_is_present` | the committed nested warehouse is present |
+| `test_premise` | the fixture's premises: its files, levels, ids and the independent cross-check |
+| `test_control` | controls: scalar columns still read, the backend survives every refusal |
+| `test_d3_d4_mapping_and_nulls` | struct, list and map mapping, with NULL, empty and all-NULL kept apart (D3, D4) |
+| `test_d5_d6_refusals` | two repeated levels are 0A000 from the schema; a declaration that does not fit is 42804, an unknown attribute 42703 (D5, D6) |
+| `test_foreign_table` | the foreign table refuses an unsupported column only when a query reads it, and reads what `iceberg_scan` reads |
+| `test_d7_d8_ids_and_evolution` | nested fields bind by id across renames, adds, drops, reorders and promotions (D7, D8) |
+| `test_d9_deletes_and_boundaries` | position, equality and DV deletes and row-group and page boundaries keep nested values aligned (D9) |
+| `test_d10_malformed` | malformed levels, an OPTIONAL map key and a legacy list are refused per file without a crash (D10) |
+| `test_d11_memory` | the peak memory of a long list of composites does not grow with the row count (D11) |
+| `test_rest_path` | `iceberg_rest_scan` reads nested columns through the REST catalog |
+| `test_hermetic_s3` | the nested warehouse over the hermetic S3 fixture matches the local oracle |
+| `test_integration_garage_scan` | `PGC_S3_INTEGRATION_*` only: `iceberg_scan` over a real S3 store |
+| `test_integration_garage_foreign_table` | `PGC_S3_INTEGRATION_*` only: the foreign table over a real S3 store |
+
+## 430. test_iceberg_time_travel.py: Iceberg time travel by snapshot id, time, branch and tag
 
 The twin of `test/iceberg_time_travel.sh`, with the same 86 check names (#2113). `iceberg_scan`, `iceberg_data_files` and both forms of `iceberg_rest_scan` take a last argument that picks the snapshot: `snapshot_id bigint`, `as_of timestamptz` or `ref text`; the `pgcolumnar_iceberg` foreign table takes the same three as options, at most one. The checks follow the plan on #2113 (decisions D1 to D8, arms A1 to A48). The fixture is `test/fixtures/iceberg/warehouse_tt`, written once by `gen_iceberg_timetravel.py` with pyiceberg and committed with its data files: S1 and S2 append, the branch `audit` commits Sb (in `snapshots`, not in `snapshot-log`), a schema change renames `name` and `k`, re-adds both under new field ids, drops `gone` and adds `p`, the default spec becomes identity on the new `p` and `k`, S3 appends and S4 deletes copy-on-write; the tag `v1` is on S1. `gen_iceberg_timetravel_variants.py` writes the hand-edited variants at test time beside the relocated copy: dangling, nolog, norefs, skew (a non-monotonic log with a tie), nomlist, pre2000, a rollback table (log S1, S2, S1), and one variant per XX001 corruption. A column bound through the wrong schema reads another field's values, so the schema arms read values, not only errors.
 

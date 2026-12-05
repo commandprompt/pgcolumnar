@@ -2350,6 +2350,394 @@ ice_refuse_initial_default(JsonbContainer *field, const char *name)
 }
 
 /*
+ * Nested columns (#2118): bind a struct, list or map field's declared
+ * PostgreSQL type against the current schema, before any data file is opened.
+ *
+ * A struct reads into a composite whose attributes bind the struct's fields by
+ * name (exact, case-sensitive), any subset in any order; a list into a
+ * one-dimensional array of its element's mapping; a map into an array of a
+ * composite whose two attributes are named exactly key and value. A leaf takes
+ * the same types a top-level column does. The result says, per node, which
+ * field id to bind in each data file.
+ *
+ * Refused here, from the schema alone, so no filter or pruning can turn a
+ * refusal into rows: a declaration of the wrong kind or any domain (42804), an
+ * attribute that names no field (42703), a field with an initial-default
+ * (0A000, #2087), and two repeated levels on one path (0A000): PostgreSQL
+ * arrays cannot hold ragged lists. The last is an unsupported shape, not a
+ * declaration error, so a column the scan does not read (`needed` false, the
+ * foreign table) is marked UNREAD instead (D5, Q6).
+ */
+static bool ice_nest_leaf_type_refused(const char *ictype, int ilen, Oid typid,
+									   const char **itype, const char **declare);
+
+#define ICE_NEST_TYPE_TEXT_DEPTH 6
+
+/* the Iceberg type as text, "list<struct<v: list<int>>>", for messages */
+static void
+ice_type_text(JsonbValue *t, StringInfo buf, int depth)
+{
+	JsonbValue *k;
+
+	check_stack_depth();
+	if (t == NULL)
+	{
+		appendStringInfoString(buf, "?");
+		return;
+	}
+	if (t->type == jbvString)
+	{
+		appendBinaryStringInfo(buf, t->val.string.val, t->val.string.len);
+		return;
+	}
+	if (t->type != jbvBinary || depth > ICE_NEST_TYPE_TEXT_DEPTH)
+	{
+		appendStringInfoString(buf, "...");
+		return;
+	}
+	k = ice_field(t->val.binary.data, "type");
+	if (k == NULL || k->type != jbvString)
+		appendStringInfoString(buf, "?");
+	else if (k->val.string.len == 4 && strncmp(k->val.string.val, "list", 4) == 0)
+	{
+		appendStringInfoString(buf, "list<");
+		ice_type_text(ice_field(t->val.binary.data, "element"), buf, depth + 1);
+		appendStringInfoChar(buf, '>');
+	}
+	else if (k->val.string.len == 3 && strncmp(k->val.string.val, "map", 3) == 0)
+	{
+		appendStringInfoString(buf, "map<");
+		ice_type_text(ice_field(t->val.binary.data, "key"), buf, depth + 1);
+		appendStringInfoString(buf, ", ");
+		ice_type_text(ice_field(t->val.binary.data, "value"), buf, depth + 1);
+		appendStringInfoChar(buf, '>');
+	}
+	else
+	{
+		JsonbValue *fs = ice_field(t->val.binary.data, "fields");
+		uint32		n = (fs != NULL && fs->type == jbvBinary &&
+						 JsonContainerIsArray(fs->val.binary.data))
+			? JsonContainerSize(fs->val.binary.data) : 0;
+		uint32		j;
+
+		appendStringInfoString(buf, "struct<");
+		for (j = 0; j < n; j++)
+		{
+			JsonbValue *f = getIthJsonbValueFromContainer(fs->val.binary.data, j);
+			JsonbValue *fn;
+
+			if (f == NULL || f->type != jbvBinary)
+				continue;
+			if (j > 0)
+				appendStringInfoString(buf, ", ");
+			if (j >= 4)
+			{
+				appendStringInfoString(buf, "...");
+				break;
+			}
+			fn = ice_field(f->val.binary.data, "name");
+			if (fn != NULL && fn->type == jbvString)
+				appendBinaryStringInfo(buf, fn->val.string.val, fn->val.string.len);
+			appendStringInfoString(buf, ": ");
+			ice_type_text(ice_field(f->val.binary.data, "type"), buf, depth + 1);
+		}
+		appendStringInfoChar(buf, '>');
+	}
+}
+
+/* a required non-negative int id under key, or XX001 naming the node */
+static int
+ice_nest_id(JsonbContainer *c, const char *key, const char *npath)
+{
+	int64		v;
+
+	if (!ice_num_int64(ice_field(c, key), &v) || v < 0 || v > PG_INT32_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: nested field \"%s\" has no valid \"%s\" in the table's schema",
+						npath, key)));
+	return (int) v;
+}
+
+static PgColumnarNestSpec *
+ice_nest_new(PgColumnarNestKind kind, int fid, Oid typid, int32 typmod,
+			 const char *npath, int nchild)
+{
+	PgColumnarNestSpec *sp = palloc0(sizeof(PgColumnarNestSpec));
+
+	sp->kind = kind;
+	sp->field_id = fid;
+	sp->typid = typid;
+	sp->typmod = typmod;
+	sp->path = pstrdup(npath);
+	sp->nchild = nchild;
+	sp->child = palloc0(sizeof(PgColumnarNestSpec *) * Max(nchild, 1));
+	return sp;
+}
+
+#define ICE_NEST_DECL_FAIL(npath, typid, ...) \
+	ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), \
+					errmsg("iceberg: nested field \"%s\" is declared %s, but %s", \
+						   (npath), format_type_be(typid), __VA_ARGS__)))
+
+/*
+ * Build the bind tree for one node: `t` is its Iceberg type (a primitive's
+ * type string or a nested type object), (typid, typmod) its declared type,
+ * `fid` its field id. nrep counts the repeated levels above it. Returns NULL
+ * (and sets *unread) only when a shape is refused and the column is not read.
+ */
+static PgColumnarNestSpec *
+ice_nest_build(JsonbValue *t, int fid, Oid typid, int32 typmod,
+			   const char *col, const char *npath, int nrep, bool needed,
+			   bool *unread)
+{
+	JsonbValue *k;
+	char	   *kind;
+
+	check_stack_depth();
+
+	/*
+	 * No domain is applied by the reader at a nested node: heap_form_tuple and
+	 * construct_md_array run no CHECK, so a violating value would come back.
+	 * Refuse it, as a top-level domain column is refused (point 5).
+	 */
+	if (get_typtype(typid) == TYPTYPE_DOMAIN)
+		ICE_NEST_DECL_FAIL(npath, typid,
+						   "a domain cannot be read inside a nested column");
+
+	if (t == NULL || (t->type != jbvString && t->type != jbvBinary))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: nested field \"%s\" has no valid type in the table's schema",
+						npath)));
+
+	if (t->type == jbvString)
+	{
+		const char *itype = NULL;
+		const char *declare = NULL;
+
+		if (OidIsValid(get_element_type(typid)) || type_is_rowtype(typid))
+			ICE_NEST_DECL_FAIL(npath, typid,
+							   psprintf("the Iceberg field is the primitive %.*s",
+										t->val.string.len, t->val.string.val));
+		if (ice_nest_leaf_type_refused(t->val.string.val, t->val.string.len, typid,
+									   &itype, &declare))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATATYPE_MISMATCH),
+					 errmsg("iceberg: nested field \"%s\" has type %s, which cannot read the Iceberg type %s",
+							npath, format_type_be(typid), itype),
+					 errhint("Declare it as %s.", declare)));
+		return ice_nest_new(PGC_NEST_PRIM, fid, typid, typmod, npath, 0);
+	}
+
+	k = ice_field(t->val.binary.data, "type");
+	if (k == NULL || k->type != jbvString)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: nested field \"%s\" has a type object with no \"type\"",
+						npath)));
+	kind = pnstrdup(k->val.string.val, k->val.string.len);
+
+	if (strcmp(kind, "struct") == 0)
+	{
+		JsonbValue *fs = ice_field(t->val.binary.data, "fields");
+		JsonbContainer *fc;
+		uint32		nf;
+		TupleDesc	td;
+		PgColumnarNestSpec *sp;
+		int			a;
+
+		if (get_typtype(typid) != TYPTYPE_COMPOSITE)
+			ICE_NEST_DECL_FAIL(npath, typid,
+							   "the Iceberg field is a struct, which reads into a composite type");
+		if (fs == NULL || fs->type != jbvBinary || !JsonContainerIsArray(fs->val.binary.data))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("iceberg: struct \"%s\" has no fields array in the table's schema",
+							npath)));
+		fc = fs->val.binary.data;
+		nf = JsonContainerSize(fc);
+		td = lookup_rowtype_tupdesc(typid, typmod);
+		sp = ice_nest_new(PGC_NEST_STRUCT, fid, typid, typmod, npath, td->natts);
+		for (a = 0; a < td->natts; a++)
+		{
+			Form_pg_attribute fa = TupleDescAttr(td, a);
+			const char *an = NameStr(fa->attname);
+			JsonbContainer *found = NULL;
+			char	   *cpath;
+			uint32		j;
+
+			if (fa->attisdropped)
+				continue;
+			for (j = 0; j < nf; j++)
+			{
+				JsonbValue *f = getIthJsonbValueFromContainer(fc, j);
+				JsonbValue *fn;
+
+				if (f == NULL || f->type != jbvBinary)
+					continue;
+				fn = ice_field(f->val.binary.data, "name");
+				if (fn != NULL && fn->type == jbvString &&
+					(int) strlen(an) == fn->val.string.len &&
+					strncmp(an, fn->val.string.val, fn->val.string.len) == 0)
+				{
+					found = f->val.binary.data;
+					break;
+				}
+			}
+			cpath = psprintf("%s.%s", npath, an);
+			if (found == NULL)
+			{
+				ReleaseTupleDesc(td);
+				ereport(ERROR,
+						(errcode(ERRCODE_UNDEFINED_COLUMN),
+						 errmsg("iceberg: attribute \"%s\" of nested column \"%s\" is not a field of struct \"%s\" in the table's current schema",
+								an, col, npath)));
+			}
+			ice_refuse_initial_default(found, cpath);
+			sp->child[a] = ice_nest_build(ice_field(found, "type"),
+										  ice_nest_id(found, "id", cpath),
+										  fa->atttypid, fa->atttypmod, col, cpath,
+										  nrep, needed, unread);
+			if (sp->child[a] == NULL)
+			{
+				ReleaseTupleDesc(td);
+				return NULL;
+			}
+		}
+		ReleaseTupleDesc(td);
+		return sp;
+	}
+
+	if (strcmp(kind, "list") == 0 || strcmp(kind, "map") == 0)
+	{
+		bool		ismap = (kind[0] == 'm');
+		Oid			elemtype = get_element_type(typid);
+		PgColumnarNestSpec *sp;
+
+		/*
+		 * A second repeated level on this path (D2, D5): a list or map inside a
+		 * list or map. Decided before this node's declaration is looked at, so
+		 * a column the scan does not read is never refused for it.
+		 */
+		if (nrep >= 1)
+		{
+			StringInfoData buf;
+
+			if (!needed)
+			{
+				*unread = true;
+				return NULL;
+			}
+			initStringInfo(&buf);
+			ice_type_text(t, &buf, 0);
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("iceberg: column \"%s\" nests two repeated levels: \"%s\" is %s inside a list or map; PostgreSQL arrays cannot hold ragged lists",
+							col, npath, buf.data),
+					 errhint("Leave the column out of the column definition list, or project only the other columns.")));
+		}
+		if (!OidIsValid(elemtype))
+			ICE_NEST_DECL_FAIL(npath, typid, ismap
+							   ? "the Iceberg field is a map, which reads into an array of a composite type with attributes key and value"
+							   : "the Iceberg field is a list, which reads into an array");
+		if (!ismap)
+		{
+			int			eid = ice_nest_id(t->val.binary.data, "element-id", npath);
+			char	   *epath = psprintf("%s.element", npath);
+
+			sp = ice_nest_new(PGC_NEST_LIST, fid, typid, typmod, npath, 1);
+			sp->child[0] = ice_nest_build(ice_field(t->val.binary.data, "element"), eid,
+										  elemtype, typmod, col, epath, nrep + 1,
+										  needed, unread);
+			return sp->child[0] == NULL ? NULL : sp;
+		}
+		else
+		{
+			TupleDesc	td;
+			int			ka = -1;
+			int			va = -1;
+			int			nlive = 0;
+			int			a;
+			int			kid = ice_nest_id(t->val.binary.data, "key-id", npath);
+			int			vid = ice_nest_id(t->val.binary.data, "value-id", npath);
+			Oid			kt = InvalidOid,
+						vt = InvalidOid;
+			int32		km = -1,
+						vm = -1;
+
+			if (get_typtype(elemtype) != TYPTYPE_COMPOSITE)
+				ICE_NEST_DECL_FAIL(npath, typid,
+								   "the Iceberg field is a map, which reads into an array of a composite type with attributes key and value");
+			td = lookup_rowtype_tupdesc(elemtype, -1);
+			for (a = 0; a < td->natts; a++)
+			{
+				Form_pg_attribute fa = TupleDescAttr(td, a);
+
+				if (fa->attisdropped)
+					continue;
+				nlive++;
+				if (strcmp(NameStr(fa->attname), "key") == 0)
+				{
+					ka = a;
+					kt = fa->atttypid;
+					km = fa->atttypmod;
+				}
+				else if (strcmp(NameStr(fa->attname), "value") == 0)
+				{
+					va = a;
+					vt = fa->atttypid;
+					vm = fa->atttypmod;
+				}
+			}
+			ReleaseTupleDesc(td);
+			if (ka < 0 || va < 0 || nlive != 2)
+				ICE_NEST_DECL_FAIL(npath, typid,
+								   "a map reads into an array of a composite type with exactly two attributes, named key and value");
+			sp = ice_nest_new(PGC_NEST_MAP, fid, typid, typmod, npath, 2);
+			sp->key_attno = ka;
+			sp->value_attno = va;
+			sp->child[0] = ice_nest_build(ice_field(t->val.binary.data, "key"), kid,
+										  kt, km, col, psprintf("%s.key", npath),
+										  nrep + 1, needed, unread);
+			if (sp->child[0] == NULL)
+				return NULL;
+			sp->child[1] = ice_nest_build(ice_field(t->val.binary.data, "value"), vid,
+										  vt, vm, col, psprintf("%s.value", npath),
+										  nrep + 1, needed, unread);
+			return sp->child[1] == NULL ? NULL : sp;
+		}
+	}
+
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("iceberg: nested field \"%s\" has type %s, which pgColumnar cannot read",
+					npath, kind)));
+	return NULL;
+}
+
+/*
+ * The bind tree for top-level column `col`, whose current-schema field is f.
+ * A column the scan does not read whose shape is refused gets an UNREAD node.
+ */
+static PgColumnarNestSpec *
+ice_nest_column(JsonbContainer *f, int fid, Form_pg_attribute att, bool needed)
+{
+	bool		unread = false;
+	const char *col = NameStr(att->attname);
+	PgColumnarNestSpec *sp;
+
+	sp = ice_nest_build(ice_field(f, "type"), fid, att->atttypid, att->atttypmod,
+						col, col, 0, needed, &unread);
+	if (sp == NULL)
+	{
+		Assert(unread);
+		sp = ice_nest_new(PGC_NEST_UNREAD, fid, att->atttypid, att->atttypmod, col, 0);
+	}
+	return sp;
+}
+
+/*
  * Build the field id to bind each output column to, by matching the output
  * column name to a field in the table's current schema. Returns a palloc'd array
  * of one id per non-dropped attribute, in attribute order; *nout is its length.
@@ -2357,15 +2745,19 @@ ice_refuse_initial_default(JsonbContainer *field, const char *name)
  * case-sensitive against the schema (quote a mixed-case name in the column
  * definition list to preserve its case).
  *
- * So is a field whose type is nested -- a struct, list or map, written as a JSON
- * object rather than a primitive's type string (#1788). Its id belongs to a
- * Parquet group, not a leaf, so the reader would find no column to bind and
- * return null on every row, whatever the output column's declared type.
+ * A field whose type is nested -- a struct, list or map, written as a JSON
+ * object rather than a primitive's type string -- binds through its declared
+ * type (#2118, ice_nest_column): *nested_out gets, parallel to the ids, the
+ * column's bind tree, or NULL for a primitive column. needTop (indexed by
+ * attribute, or NULL for all) says which columns the scan reads: only a read
+ * column is refused for an unsupported shape.
  */
 static int *
 ice_field_ids_for_columns(JsonbContainer *root, TupleDesc tupdesc,
-						  const char *path, const IceBound *bound, int *nout)
+						  const char *path, const IceBound *bound, int *nout,
+						  const bool *needTop, PgColumnarNestSpec ***nested_out)
 {
+	PgColumnarNestSpec **nested;
 	JsonbContainer *fieldsc = ice_bound_schema_fields(root, path, bound);
 	uint32		nf = JsonContainerSize(fieldsc);
 	int			natts = tupdesc->natts;
@@ -2377,6 +2769,7 @@ ice_field_ids_for_columns(JsonbContainer *root, TupleDesc tupdesc,
 		if (!TupleDescAttr(tupdesc, i)->attisdropped)
 			outn++;
 	ids = (int *) palloc(sizeof(int) * Max(outn, 1));
+	nested = (PgColumnarNestSpec **) palloc0(sizeof(PgColumnarNestSpec *) * Max(outn, 1));
 	*nout = 0;
 
 	for (i = 0; i < natts; i++)
@@ -2405,23 +2798,14 @@ ice_field_ids_for_columns(JsonbContainer *root, TupleDesc tupdesc,
 			{
 				JsonbValue *ft = ice_field(f->val.binary.data, "type");
 
-				if (ft != NULL && ft->type == jbvBinary)
-				{
-					JsonbValue *kind = ice_field(ft->val.binary.data, "type");
-
-					ereport(ERROR,
-							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-							 errmsg("iceberg: output column \"%s\" is a %s field; only top-level primitive columns can be read",
-									nm,
-									kind != NULL && kind->type == jbvString
-									? pnstrdup(kind->val.string.val, kind->val.string.len)
-									: "nested")));
-				}
 				ice_refuse_initial_default(f->val.binary.data, nm);
 				fid = ice_schema_field_id(f->val.binary.data,
 										  fn->val.string.val, fn->val.string.len);
 				if (fid >= 0)
 					found = (int) fid;
+				if (fid >= 0 && ft != NULL && ft->type == jbvBinary)
+					nested[*nout] = ice_nest_column(f->val.binary.data, found, att,
+													needTop == NULL || needTop[i]);
 				break;
 			}
 		}
@@ -2434,6 +2818,7 @@ ice_field_ids_for_columns(JsonbContainer *root, TupleDesc tupdesc,
 							: "table's current schema")));
 		ids[(*nout)++] = found;
 	}
+	*nested_out = nested;
 	return ids;
 }
 
@@ -3232,6 +3617,39 @@ ice_column_phys(Oid typid)
 }
 
 /*
+ * The test PgColumnarIcebergCheckColumnTypes makes for a top-level column, for
+ * one nested leaf (#2118): whether declared type typid is refused for every
+ * data file written under the Iceberg primitive `ictype`. Sets the Iceberg type
+ * name and the declaration to suggest. Made at schema binding, before any file
+ * is pruned, on every entry point.
+ */
+static bool
+ice_nest_leaf_type_refused(const char *ictype, int ilen, Oid typid,
+						   const char **itype, const char **declare)
+{
+	IcePhys		want = ice_column_phys(typid);
+	int			k;
+
+	if (want == ICE_PHYS_UNKNOWN)
+		return false;
+	for (k = 0; k < (int) lengthof(ice_prim_phys); k++)
+	{
+		if ((int) strlen(ice_prim_phys[k].name) != ilen ||
+			strncmp(ice_prim_phys[k].name, ictype, ilen) != 0)
+			continue;
+		if (ice_prim_phys[k].phys == want)
+			return false;
+		/* the reader widens a plain Iceberg int into a bigint */
+		if (typid == INT8OID && strcmp(ice_prim_phys[k].name, "int") == 0)
+			return false;
+		*itype = ice_prim_phys[k].name;
+		*declare = ice_prim_phys[k].declare;
+		return true;
+	}
+	return false;
+}
+
+/*
  * Refuse, before any data file is pruned, a column whose declared type the
  * reader refuses for every data file written under the field's current Iceberg
  * type (#2190). The reader checks each file it opens, and the FDW prunes files
@@ -3753,6 +4171,7 @@ typedef struct IceScanCtx
 	TupleDesc	tupdesc;
 	TupleTableSlot *slot;
 	const int  *field_ids;
+	PgColumnarNestSpec **nested;	/* per field id: the bind tree (#2118) */
 	int			nfield;
 	char	  **nm_names;		/* name mapping: id-less file columns by name */
 	int		   *nm_ids;
@@ -4765,6 +5184,7 @@ PgColumnarIcebergScanCore(const char *path, const PgColumnarIceSnapshotSel *sel,
 	JsonbContainer *root;
 	int		   *field_ids;
 	int			nfield;
+	PgColumnarNestSpec **nested;
 	HTAB	   *posidx;
 	List	   *dvdels;
 	List	   *eqdels;
@@ -4779,7 +5199,8 @@ PgColumnarIcebergScanCore(const char *path, const PgColumnarIceSnapshotSel *sel,
 	 * the schema it binds (the current schema without a selector) */
 	root = ice_load(path, cfg, sel, true, &bound);
 	ctx.bound = &bound;
-	field_ids = ice_field_ids_for_columns(root, tupdesc, path, &bound, &nfield);
+	field_ids = ice_field_ids_for_columns(root, tupdesc, path, &bound, &nfield,
+										  needTop, &nested);
 	ice_name_mapping(root, path, &ctx.nm_names, &ctx.nm_ids, &ctx.nm_count);
 
 	ctx.tupstore = tupstore;
@@ -4787,6 +5208,7 @@ PgColumnarIcebergScanCore(const char *path, const PgColumnarIceSnapshotSel *sel,
 	ctx.slot = MakeSingleTupleTableSlot(tupdesc, &TTSOpsVirtual);
 	ctx.field_ids = field_ids;
 	ctx.nfield = nfield;
+	ctx.nested = nested;
 	ctx.filectx = AllocSetContextCreate(CurrentMemoryContext,
 										"pgcolumnar iceberg_scan file",
 										ALLOCSET_DEFAULT_SIZES);
@@ -5013,8 +5435,9 @@ PgColumnarIcebergScanCore(const char *path, const PgColumnarIceSnapshotSel *sel,
 													(const char *const *) ctx.nm_names,
 													ctx.nm_ids, ctx.nm_count,
 													ctx.tupstore, ctx.slot,
-													skip, nskip, ctx.needTop, ctx.cfg,
-													ctx.caller);
+													skip, nskip, ctx.needTop,
+													(const PgColumnarNestSpec *const *) ctx.nested,
+													ctx.cfg, ctx.caller);
 		MemoryContextSwitchTo(old);
 		MemoryContextReset(ctx.filectx);
 

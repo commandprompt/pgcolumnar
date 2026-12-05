@@ -7,8 +7,8 @@
 # by those ids. The headline property: a column read by a name the schema gives
 # but the data file does NOT physically carry still reads, because Iceberg
 # selects by field id, not name. A struct, list or map column declared with a
-# scalar type is refused, through iceberg_scan and the foreign-data wrapper,
-# instead of reading as null on every row (#1788). And a column after a
+# scalar type is refused with 42804, through iceberg_scan and the foreign-data
+# wrapper, instead of reading as null on every row (#1788, #2118). And a column after a
 # spec-legal type promotion (#1789) reads its pre-promotion files as the current
 # type, through iceberg_scan, equality deletes and the pgcolumnar_iceberg foreign
 # table.
@@ -162,9 +162,9 @@ check "typmod: iceberg_scan rounds 00:59:59.7 to 01:00:00 as timestamp(0)" \
 # map, added after the data files were written (so the files lack them). Their
 # field ids (4, 6, 8) are those of the nested fields themselves. Declared with a
 # scalar type, each read as null on every row instead of being refused; a file
-# that does carry the column read as null the same way. Declared as a record or
-# an array it is refused, and now so is every declaration: only top-level
-# primitive columns can be read.
+# that does carry the column read as null the same way. Since #2118 a nested
+# field reads into a composite or array (iceberg_nested.sh); a scalar
+# declaration does not fit it and is refused with 42804 from the schema.
 NEST="$MDDIR/nested.metadata.json"
 python3 - "$MD" "$NEST" <<'PY'
 import json, sys
@@ -187,21 +187,21 @@ chmod 644 "$NEST"
 check "iceberg_scan still reads the scalar columns beside nested fields" \
 	"$(q "SELECT string_agg(id::text, ',' ORDER BY id)
 	      FROM pgcolumnar.iceberg_scan('$NEST') AS t(id bigint)")" "1,2,3,4,5"
-check "iceberg_scan refuses a struct column declared text (0A000)" \
+check "iceberg_scan refuses a struct column declared text (42804)" \
 	"$(refusal "SELECT * FROM pgcolumnar.iceberg_scan('$NEST') AS t(id bigint, st text)" \
-	   'output column "st" is a struct field' 'struct')" "0A000 (struct)"
-check "iceberg_scan refuses a list column declared int4 (0A000)" \
+	   'nested field "st" is declared text, but the Iceberg field is a struct' 'struct')" "42804 (struct)"
+check "iceberg_scan refuses a list column declared int4 (42804)" \
 	"$(refusal "SELECT * FROM pgcolumnar.iceberg_scan('$NEST') AS t(id bigint, li int4)" \
-	   'output column "li" is a list field' 'list')" "0A000 (list)"
-check "iceberg_scan refuses a map column declared int8 (0A000)" \
+	   'nested field "li" is declared integer, but the Iceberg field is a list' 'list')" "42804 (list)"
+check "iceberg_scan refuses a map column declared int8 (42804)" \
 	"$(refusal "SELECT * FROM pgcolumnar.iceberg_scan('$NEST') AS t(id bigint, mp int8)" \
-	   'output column "mp" is a map field' 'map')" "0A000 (map)"
+	   'nested field "mp" is declared bigint, but the Iceberg field is a map' 'map')" "42804 (map)"
 psql_run "CREATE SERVER icescan_nest FOREIGN DATA WRAPPER pgcolumnar_iceberg;
 	CREATE FOREIGN TABLE icescan_fnest (id bigint, st text)
 	  SERVER icescan_nest OPTIONS (metadata_path '$NEST');"
-check "a pgcolumnar_iceberg foreign table refuses a struct column declared text (0A000)" \
-	"$(refusal "SELECT * FROM icescan_fnest" 'output column "st" is a struct field' 'struct')" \
-	"0A000 (struct)"
+check "a pgcolumnar_iceberg foreign table refuses a struct column declared text (42804)" \
+	"$(refusal "SELECT * FROM icescan_fnest" 'nested field "st" is declared text, but the Iceberg field is a struct' 'struct')" \
+	"42804 (struct)"
 
 # deletes (apply position, refuse equality) are covered by iceberg_deletes.sh
 
