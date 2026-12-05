@@ -20,11 +20,11 @@
 
 #include "common/pg_lzcompress.h"
 
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 #include <lz4.h>
 #endif
 
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 #include <zstd.h>
 #endif
 
@@ -49,7 +49,7 @@ try_pglz(const char *raw, uint32 rawLen, char *dest)
 	return clen;
 }
 
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 static int32
 try_lz4(const char *raw, uint32 rawLen, char *dest, int destCap)
 {
@@ -66,7 +66,7 @@ try_lz4(const char *raw, uint32 rawLen, char *dest, int destCap)
 }
 #endif
 
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 static int32
 try_zstd(const char *raw, uint32 rawLen, char *dest, size_t destCap, int level)
 {
@@ -133,7 +133,7 @@ PgColumnarCompressValueStream(const char *raw, uint32 rawLen,
 			}
 
 		case COLUMNAR_COMPRESSION_LZ4:
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 			{
 				int			cap = LZ4_compressBound((int) rawLen);
 
@@ -156,7 +156,7 @@ PgColumnarCompressValueStream(const char *raw, uint32 rawLen,
 			break;
 
 		case COLUMNAR_COMPRESSION_ZSTD:
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 			{
 				size_t		cap = ZSTD_compressBound((size_t) rawLen);
 
@@ -238,7 +238,7 @@ PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
 			}
 
 		case COLUMNAR_COMPRESSION_LZ4:
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 			{
 				int			dlen = LZ4_decompress_safe(comp, dest, (int) compLen,
 													   (int) rawLen);
@@ -258,7 +258,7 @@ PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
 			break;
 
 		case COLUMNAR_COMPRESSION_ZSTD:
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 			{
 				size_t		dlen = ZSTD_decompress(dest, (size_t) rawLen, comp,
 												   (size_t) compLen);

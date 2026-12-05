@@ -148,9 +148,11 @@ is visible.
 The value-stream codecs: `none`, `pglz` (built into PostgreSQL), `lz4`, and
 `zstd` with a compression level. Each chunk's value stream is compressed
 independently. If a codec does not shrink the data, or was not compiled into
-this binary (lz4 and zstd are linked only when the system libraries are found),
-the raw bytes are stored as `none` instead, and a request for an absent codec
-falls back to one that is present. The exists (null bitmap) stream is never
+this binary (lz4 and zstd are linked only when pkg-config finds the system
+libraries and `PGC_WITHOUT_LZ4`/`PGC_WITHOUT_ZSTD` is not set, which defines the
+extension's own `PGC_HAVE_LZ4`/`PGC_HAVE_ZSTD`, never PostgreSQL's `HAVE_LIBLZ4`/
+`HAVE_LIBZSTD`), the raw bytes are stored as `none` instead. A chunk recorded with
+a codec this binary lacks is refused with 0A000. The exists (null bitmap) stream is never
 compressed.
 
 ### columnar_encoding.c
