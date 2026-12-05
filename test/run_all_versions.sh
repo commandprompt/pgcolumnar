@@ -363,6 +363,7 @@ SUITES=(
 	set_tablespace
 	settings_reference
 	smoke
+	snappy_copies
 	sort_status
 	sort_status_privilege
 	sorted_mark_rename
@@ -383,6 +384,7 @@ SUITES=(
 	type_matrix
 	ungrouped_vector_agg
 	unique_conc
+	unique_lock_table
 	unlogged
 	update_conc
 	update_group_scaling

@@ -1126,6 +1126,32 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- The raw snappy decoder copies a copy element that does not overlap its own
+  output with one `memcpy`, and can be cancelled (#2386). It decodes Parquet
+  SNAPPY pages and Avro snappy manifest blocks, and it copied every copy one byte
+  at a time: a 256 MiB page of 64-byte copies took 2.9 s, and the same Avro block
+  2.4 s, now 0.67 s and 0.22 s on PG 18. A copy whose offset is below its length
+  is copied in chunks of at most `offset` bytes, so the output is unchanged. The
+  decoder now checks for interrupts every 4 MiB of output, so
+  `pg_cancel_backend` lands in milliseconds rather than after the whole block
+  (2.3 s). `test/snappy_copies.sh` and its pytest twin, whose two speed ratios
+  are skipped under `PGC_SKIP_TIMING`.
+- A bulk `INSERT` or `UPDATE` over many columnar partitions with a unique index no
+  longer runs the server out of lock table (#2377). Each insert held a unique-key
+  lock to commit, up to `pgcolumnar.unique_lock_buckets` (128) per index, so an
+  `UPDATE` over 105 partitions with a primary key at default settings failed with
+  `out of shared memory`. A transaction now holds at most the larger of
+  `unique_lock_buckets` and `row_lock_buckets` of them in all, and past that one
+  lock per further unique index it inserts into, which a same-key inserter, and
+  the validate scan of `CREATE UNIQUE INDEX CONCURRENTLY`, waits on. Other
+  inserts into that index wait for that transaction too. An insert inside the
+  budget only probes that lock, and gives back its bucket while it waits for it,
+  so the deadlocks review found between writers of different keys are gone. One
+  new case remains, pinned in the suite and described in docs/limitations.md. A
+  developer setting, `pgcolumnar.unique_lock_hold_ms`, pauses an insert between its
+  two locks for the tests. docs/limitations.md measured the threshold instead of
+  bounding it. `test/unique_lock_table.sh` and `test_unique_lock_table.py`.
+
 - A build can leave out zstd or lz4 on a server that has them (#2385). The
   sources tested PostgreSQL's `HAVE_LIBZSTD` and `HAVE_LIBLZ4`, which
   `pg_config.h` defines on every server configured `--with-zstd`/`--with-lz4`,
