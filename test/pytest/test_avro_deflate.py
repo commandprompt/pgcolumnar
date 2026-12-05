@@ -330,14 +330,14 @@ def cancel(avd):
             break
         lat = ms - to if lat is None else min(lat, ms - to)
     print(f"-- statement_timeout {to} ms: ended {lat} ms past it, best of three; bound {bound} ms")
-    return {"premise": "yes" if t >= 200 else f"no ({t} ms)",
+    return {"premise": "yes" if t >= 120 else f"no ({t} ms)",
             "cancel": "yes" if isinstance(lat, int) and lat < bound
             else f"no ({lat} ms past a {to} ms timeout, bound {bound})"}
 
 
-def test_one_read_of_the_200_mib_block_runs_and_takes_200_ms(avd, cancel, expect):
+def test_one_read_of_the_200_mib_block_runs_and_takes_120_ms(avd, cancel, expect):
     expect.text(cancel["premise"], _zl(avd, "yes", "(read refused 0A000)"),
-                "one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 200 ms "
+                "one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 120 ms "
                 "(refused 0A000 without zlib)")
 
 

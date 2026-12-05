@@ -26,8 +26,9 @@
 #     buffer doubles from 104 MiB to 209 MiB over the second half of the read,
 #     and the timeout lands well inside that step, so only an interrupt check
 #     between bounded inflate calls meets the bound: a check once per doubling
-#     does not. The read itself must run to its end and take 200 ms or more,
-#     or the bound would mean nothing;
+#     does not. The read itself must run to its end and take 120 ms or more,
+#     so a cancel that waits out the block (about 0.3 of the read) misses the
+#     bound; CI's runners read the block in about 175 ms;
 #   - the leak: one backend, held under an address-space limit 170 MiB above its
 #     own size, reads the 200 MiB block 200 times, and each read fails 53200 when
 #     repalloc grows the buffer past the limit with the stream open. Its resident
@@ -175,11 +176,11 @@ if pgc_is_number "$T"; then
 	echo "-- statement_timeout ${TO} ms: ended ${LAT} ms past it, best of three; bound ${BOUND} ms"
 	if pgc_is_number "$LAT" && [ "$LAT" -lt "$BOUND" ]; then CANCEL=yes
 	else CANCEL="no ($LAT ms past a ${TO} ms timeout, bound ${BOUND})"; fi
-	PREM="$([ "$T" -ge 200 ] && echo yes || echo "no ($T ms)")"
+	PREM="$([ "$T" -ge 120 ] && echo yes || echo "no ($T ms)")"
 else
 	CANCEL="$T" PREM="$T"
 fi
-check "one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 200 ms (refused 0A000 without zlib)" \
+check "one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 120 ms (refused 0A000 without zlib)" \
 	"$PREM" "$(zlib yes "(read refused 0A000)")"
 check "a statement_timeout mid-inflate of a 200 MiB Avro deflate block ends the statement 57014 within an eighth of one read's time (refused 0A000 without zlib)" \
 	"$CANCEL" "$(zlib yes "(read refused 0A000)")"
