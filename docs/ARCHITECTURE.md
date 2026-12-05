@@ -359,7 +359,12 @@ the ordinary btree check then catches the duplicate. Equal keys map to one lock
 by hashing each key column with its type's default hash function (consistent
 with the index equality: `numeric` scale, `citext` case, collation-aware text),
 combining columns, and mapping into a bounded number of buckets per index
-(`pgcolumnar.unique_lock_buckets`) to bound the lock budget. Valid unique
+(`pgcolumnar.unique_lock_buckets`). A transaction takes at most the larger of
+`unique_lock_buckets` and `row_lock_buckets` buckets in all; past that an insert
+into a further index holds that index's lock (class 113) in `ExclusiveLock` and
+only probes the key's bucket, while an insert inside the budget holds the bucket
+and probes the index lock in `RowShareLock`. Holding one before probing the other
+orders two inserters of one key across the two paths (#2377). Valid unique
 indexes, immediate or deferrable, are handled, including multi-column, partial
 (predicate evaluated per row), and expression indexes; an index whose operator
 class is not provably the type default, or whose key type has no hash proc, falls
