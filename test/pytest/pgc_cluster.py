@@ -749,8 +749,8 @@ def require_library_unchanged(so_path, recorded):
 
 
 # The environment variables the Makefile reads to change what it builds (#2124 part 3;
-# zstd and lz4, #2385).
-BUILD_ENV = ("PGC_WITHOUT_BROTLI", "PGC_WITHOUT_ZSTD", "PGC_WITHOUT_LZ4")
+# zstd and lz4, #2385; zlib, #2389).
+BUILD_ENV = ("PGC_WITHOUT_BROTLI", "PGC_WITHOUT_ZSTD", "PGC_WITHOUT_LZ4", "PGC_WITHOUT_ZLIB")
 
 
 def build_once(srcdir, pg_config, major, lock_path=None, runner=None):

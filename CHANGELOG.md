@@ -1165,6 +1165,18 @@ true until the next version shipped.
   `columnar.import_arrow`, which `read_arrow` also reached. One PG 18 step per
   library in each of the pytest and suites jobs runs the new suite against a
   build without it; the steps without libzstd also run the Avro codec suite.
+- A build can leave out zlib on a server that has it (#2389). The sources
+  tested PostgreSQL's `HAVE_LIBZ`, which every server built with zlib defines,
+  and the Avro and Puffin readers used zlib with no test at all, so a build
+  without zlib did not compile. The Makefile now defines the extension's own
+  `PGC_HAVE_ZLIB`, and `make PGC_WITHOUT_ZLIB=1` leaves zlib out. The CRC-32 of
+  an Avro snappy block and of a Puffin deletion vector uses zlib's `crc32` when
+  the build has zlib, and PostgreSQL's `TRADITIONAL_CRC32`, which gives the same
+  values, when it does not, so both read in either build. zlib's is kept where
+  it can be because it is about 8 times faster. Without zlib, an Avro `deflate` file, a gzip
+  `metadata.json`, and a Parquet GZIP page or export are refused with 0A000.
+  One PG 18 step in each of the pytest and suites jobs runs the new suite
+  against a build without zlib.
 - A bulk `DELETE` or `UPDATE` over many columnar partitions no longer runs the
   server out of lock table (#2371). Each storage held up to
   `pgcolumnar.row_lock_buckets` (1024) row-identity locks to commit, so 14

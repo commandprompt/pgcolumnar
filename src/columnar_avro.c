@@ -18,7 +18,9 @@
  */
 #include "postgres.h"
 
+#ifdef PGC_HAVE_ZLIB
 #include <zlib.h>
+#endif
 #ifdef PGC_HAVE_ZSTD
 #include <zstd.h>
 #endif
@@ -36,6 +38,7 @@
 #include "utils/tuplestore.h"
 
 #include "columnar_avro.h"
+#include "columnar_crc32.h"
 #include "columnar_objstore.h"
 #include "columnar_parquet_codec.h"
 
@@ -1321,6 +1324,7 @@ av_read_metadata(AvReader *r, char **schema_json, char **codec)
 	}
 }
 
+#ifdef PGC_HAVE_ZLIB
 /* raw-DEFLATE (RFC 1951) inflate of the Avro "deflate" codec into a palloc'd
  * buffer; bounded by AV_MAX_BLOCK. */
 static uint8 *
@@ -1385,6 +1389,7 @@ av_inflate(const uint8 *in, int64 inlen, int64 *outlen)
 	inflateEnd(&zs);
 	return out;
 }
+#endif							/* PGC_HAVE_ZLIB */
 
 /*
  * The Avro "snappy" codec (#2124): a raw snappy stream followed by the
@@ -1457,7 +1462,7 @@ av_snappy(const uint8 *in, int64 inlen, int64 *outlen, const char *path)
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("columnar: corrupt Avro snappy block in \"%s\"", path)));
 
-	crc = (uint32) crc32(crc32(0L, Z_NULL, 0), (const Bytef *) out.data, (uInt) out.len);
+	crc = PgColumnarCrc32(out.data, (uint32) out.len);
 	stored = ((uint32) in[slen] << 24) | ((uint32) in[slen + 1] << 16) |
 		((uint32) in[slen + 2] << 8) | (uint32) in[slen + 3];
 	if (crc != stored)
@@ -1638,8 +1643,10 @@ av_read_ocf(const uint8 *buf, int64 len, const char *path, Size elemsize,
 
 	if (codec == NULL || strcmp(codec, "null") == 0)
 		kind = AV_CODEC_NULL;
+#ifdef PGC_HAVE_ZLIB
 	else if (strcmp(codec, "deflate") == 0)
 		kind = AV_CODEC_DEFLATE;
+#endif
 	else if (strcmp(codec, "snappy") == 0)
 		kind = AV_CODEC_SNAPPY;
 #ifdef PGC_HAVE_ZSTD
@@ -1647,16 +1654,34 @@ av_read_ocf(const uint8 *buf, int64 len, const char *path, Size elemsize,
 		kind = AV_CODEC_ZSTD;
 #endif
 	else
-		/* bzip2, xz, and zstandard in a build without libzstd */
+		/*
+		 * bzip2, xz, and deflate or zstandard in a build without zlib or
+		 * libzstd
+		 */
 		ereport(ERROR,
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("columnar: Avro file \"%s\" uses codec \"%s\", which this build cannot decode",
 						path, codec),
-				 errhint("This build decodes the Avro codecs null, deflate and snappy%s.",
-#ifdef PGC_HAVE_ZSTD
-						 ", zstandard"
+				 errhint("This build decodes the Avro codecs null%s, snappy%s.%s%s",
+#ifdef PGC_HAVE_ZLIB
+						 ", deflate",
 #else
-						 "; zstandard needs a build with libzstd"
+						 "",
+#endif
+#ifdef PGC_HAVE_ZSTD
+						 ", zstandard",
+#else
+						 "",
+#endif
+#ifdef PGC_HAVE_ZLIB
+						 "",
+#else
+						 " deflate needs a build with zlib.",
+#endif
+#ifdef PGC_HAVE_ZSTD
+						 ""
+#else
+						 " zstandard needs a build with libzstd."
 #endif
 						 )));
 
@@ -1696,10 +1721,12 @@ av_read_ocf(const uint8 *buf, int64 len, const char *path, Size elemsize,
 		{
 			int64		dlen;
 
-			if (kind == AV_CODEC_DEFLATE)
-				dfree = av_inflate(block, bsize, &dlen);
-			else if (kind == AV_CODEC_SNAPPY)
+			if (kind == AV_CODEC_SNAPPY)
 				dfree = av_snappy(block, bsize, &dlen, path);
+#ifdef PGC_HAVE_ZLIB
+			else if (kind == AV_CODEC_DEFLATE)
+				dfree = av_inflate(block, bsize, &dlen);
+#endif
 #ifdef PGC_HAVE_ZSTD
 			else if (kind == AV_CODEC_ZSTD)
 				dfree = av_zstd(block, bsize, &dlen, path);

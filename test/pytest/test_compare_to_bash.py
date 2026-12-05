@@ -454,6 +454,7 @@ COMPLETE = ["advisory_lock_class",
             "vacuum_retire_snapshot",
             "validity_elision",
             "vm_privilege",
+            "zlib_optional",
             "zonemap_boundaries",
             "zstd_lz4_optional"]
 
