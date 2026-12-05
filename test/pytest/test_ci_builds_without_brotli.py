@@ -89,7 +89,9 @@ def test_the_pytest_job_runs_the_twin_without_libbrotlidec(expect):
 
 
 def test_the_suites_job_runs_the_suite_without_libbrotlidec(expect):
-    expect.text(shape("suites", "test/parquet_brotli.sh", "run_all_versions.sh"), "none",
+    # The suite's name and the matrix step's name, never the shell harness's files:
+    # the two harnesses must not reference each other (CONTEXT.md, owner's rule).
+    expect.text(shape("suites", "parquet_brotli", "- name: Run the suite matrix"), "none",
                 "the PG 18 suites job runs parquet_brotli.sh after its matrix, "
                 "after make clean, with PGC_WITHOUT_BROTLI=1, and refuses a linked library")
 

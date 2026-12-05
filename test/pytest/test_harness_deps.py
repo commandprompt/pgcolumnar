@@ -1379,10 +1379,6 @@ SHELL_REFERENCES = {
         "names the matrix and coverage runners' file names as data, to recognise a "
         "workflow step that runs the suites (#1382). It reads only the two workflow "
         "files and never reads or executes the runners themselves",
-    "test_ci_builds_without_brotli.py":
-        "names test/parquet_brotli.sh as data, to find the CI step that runs it "
-        "against a build without libbrotlidec (#2383 review, B2). It reads only "
-        "ci.yml and never reads or executes the suite",
 }
 
 _SHELL_NAMES = re.compile(
