@@ -319,10 +319,12 @@ check "on columnar, after pgcolumnar.vacuum, an UPDATE guarded by the xmin read 
 # txid_current() calls. The window is read as a SET: another session can commit
 # inside it (CI's cluster tests share one server), and taking its first committed
 # xid read that session's as the rewriter (#2401). "rewriter" holds when every row
-# carries one xmin and it is one of the window's committed transactions; a third
-# argument commits another transaction inside the window first, so an arm can
-# hold the set to it. The last field counts the window's committed transactions.
-verb_case() {	# verb_case TABLE VERBSQL [interlope] -> "rewrote:<t|f>|<rewriter|newest|own|other:...>|win:N"
+# carries one xmin and it is one of the window's committed transactions. A third
+# argument, before or after, commits another transaction inside the window on that
+# side of the verb, so the arms hold the set reading whichever order the other
+# session takes: the first committed xid fails "before", the last fails "after".
+# The last field counts the window's committed transactions.
+verb_case() {	# verb_case TABLE VERBSQL [before|after] -> "rewrote:<t|f>|<rewriter|newest|own|other:...>|win:N"
 	local t=$1 sql=$2 interlope=${3:-} rw before src out nwin=1
 	psql_run "DROP TABLE IF EXISTS $t; CREATE TABLE $t (id int, k int) USING pgcolumnar;
 	  CREATE INDEX ${t}_id ON $t (id);
@@ -338,8 +340,10 @@ verb_case() {	# verb_case TABLE VERBSQL [interlope] -> "rewrote:<t|f>|<rewriter|
 	VACUUM*)
 		local x0 x1
 		x0="$(q "SELECT txid_current();")"
-		[ -n "$interlope" ] && q "SELECT txid_current();" >/dev/null
-		psql_run "${sql//@/$t};" >/dev/null; x1="$(q "SELECT txid_current();")"
+		[ "$interlope" = before ] && q "SELECT txid_current();" >/dev/null
+		psql_run "${sql//@/$t};" >/dev/null
+		[ "$interlope" = after ] && q "SELECT txid_current();" >/dev/null
+		x1="$(q "SELECT txid_current();")"
 		rw="$(q "SELECT string_agg(x::text, ',' ORDER BY x) FROM generate_series($x0 + 1, $x1 - 1) x WHERE pg_xact_status(x::text::xid8) = 'committed';")"
 		nwin="$(awk -F, '{ print ($0 == "" ? 0 : NF) }' <<<"$rw")" ;;
 	*)
@@ -381,14 +385,17 @@ for vc in "pgcolumnar.vacuum|SELECT pgcolumnar.vacuum('@')|rewriter|the rewritin
 	check "on columnar, after $vname, every row reports $vwhat" "$(cut -d'|' -f2 <<<"$got")" "$vwant"
 done
 # VACUUM FULL with another transaction committed inside its window, as a busy
-# server gives it: the window then holds two committed transactions, and the arm
-# reads the rewriter from the set, not the window's first (#2401).
-got="$(verb_case vm_vacuum_full_busy "VACUUM FULL @" interlope)"
-check "premise: VACUUM FULL with another transaction committed in its window rewrote the row groups of its table" "${got%%|*}" "rewrote:t"
-check "premise: that VACUUM FULL's txid window holds at least two committed transactions" \
-	"$([ "${got##*win:}" -ge 2 ] 2>/dev/null && echo yes || echo "no: ${got##*|}")" "yes"
-check "on columnar, after VACUUM FULL with another transaction committed in its window, every row reports the rewriting transaction's xmin" \
-	"$(cut -d'|' -f2 <<<"$got")" "rewriter"
+# server gives it, once before the verb and once after: each window then holds two
+# committed transactions, and the arms read the rewriter from the set, not the
+# window's first or last (#2401).
+for side in before after; do
+	got="$(verb_case "vm_vacuum_full_busy_$side" "VACUUM FULL @" "$side")"
+	check "premise: VACUUM FULL with another transaction committed $side it in its window rewrote the row groups of its table" "${got%%|*}" "rewrote:t"
+	check "premise: that VACUUM FULL's txid window, another transaction committed $side it, holds at least two committed transactions" \
+		"$([ "${got##*win:}" -ge 2 ] 2>/dev/null && echo yes || echo "no: ${got##*|}")" "yes"
+	check "on columnar, after VACUUM FULL with another transaction committed $side it in its window, every row reports the rewriting transaction's xmin" \
+		"$(cut -d'|' -f2 <<<"$got")" "rewriter"
+done
 
 # --- B1 (OffgridwithJD, review of #2354): RETURNING xmin from INSERT and UPDATE,
 # the path an ORM takes to read back an xmin concurrency token (Npgsql's EF Core

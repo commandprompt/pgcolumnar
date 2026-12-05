@@ -587,15 +587,17 @@ VERB_IDS = [v[0].replace(" ", "_").replace(".", "_") for v in VERB_CASES]
 
 
 @functools.lru_cache(maxsize=None)
-def _verb_case(dsn, vname, sql, interlope=False, table=None):
+def _verb_case(dsn, vname, sql, interlope=None, table=None):
     """-> (rewrote:<t|f|error:SQLSTATE>, <rewriter|newest|own|other:...|error>, committed
     transactions in VACUUM's txid window). The shell's verb_case.
 
     VACUUM FULL cannot run in a transaction, so its rewriter is a committed transaction
     between two txid_current() calls. The window is read as a SET: another session can
     commit inside it (the cluster tests share one server), and taking its first
-    committed xid read that session's as the rewriter (#2401). interlope commits
-    another transaction inside the window first."""
+    committed xid read that session's as the rewriter (#2401). interlope, "before" or
+    "after", commits another transaction inside the window on that side of the verb,
+    so the arms hold the set reading whichever order the other session takes: the
+    first committed xid fails "before", the last fails "after"."""
     t = table or "vm_" + vname.lower().replace(" ", "_").replace(".", "_")
     groups = f"SELECT string_agg(group_number::text, ',' ORDER BY group_number) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('{t}')"
     with psycopg.connect(dsn, autocommit=True) as c:
@@ -615,10 +617,12 @@ def _verb_case(dsn, vname, sql, interlope=False, table=None):
     stmt = sql.replace("@", t)
     if stmt.startswith("VACUUM"):
         x0 = int(_one(dsn, "SELECT txid_current()"))
-        if interlope:
+        if interlope == "before":
             _one(dsn, "SELECT txid_current()")
         with psycopg.connect(dsn, autocommit=True) as c:
             c.execute(stmt)
+        if interlope == "after":
+            _one(dsn, "SELECT txid_current()")
         x1 = int(_one(dsn, "SELECT txid_current()"))
         rw = _one(dsn, f"SELECT string_agg(x::text, ',' ORDER BY x) FROM generate_series({x0 + 1}, {x1 - 1}) x "
                        "WHERE pg_xact_status(x::text::xid8) = 'committed'") or ""
@@ -654,26 +658,35 @@ def test_rewrite_verb_xmin(sc, expect, vname, sql, want, what):
 
 
 # VACUUM FULL with another transaction committed inside its window, as a busy server
-# gives it: the window then holds two committed transactions, and the arm reads the
-# rewriter from the set, not the window's first (#2401).
-def _busy(dsn):
-    return _verb_case(dsn, "VACUUM FULL", "VACUUM FULL @", True, "vm_vacuum_full_busy")
+# gives it, once before the verb and once after: each window then holds two committed
+# transactions, and the arms read the rewriter from the set, not the window's first or
+# last (#2401).
+SIDES = ["before", "after"]
 
 
-def test_vacuum_full_busy_window_rewrote(sc, expect):
-    expect.text(_busy(sc["dsn"])[0], "rewrote:t",
-                "premise: VACUUM FULL with another transaction committed in its window rewrote the row groups of its table")
+def _busy(dsn, side):
+    return _verb_case(dsn, "VACUUM FULL", "VACUUM FULL @", side, f"vm_vacuum_full_busy_{side}")
 
 
-def test_vacuum_full_busy_window_holds_two(sc, expect):
-    n = _busy(sc["dsn"])[2]
+@pytest.mark.parametrize("side", SIDES)
+def test_vacuum_full_busy_window_rewrote(sc, expect, side):
+    expect.text(_busy(sc["dsn"], side)[0], "rewrote:t",
+                f"premise: VACUUM FULL with another transaction committed {side} it in its window "
+                "rewrote the row groups of its table")
+
+
+@pytest.mark.parametrize("side", SIDES)
+def test_vacuum_full_busy_window_holds_two(sc, expect, side):
+    n = _busy(sc["dsn"], side)[2]
     expect.text("yes" if n >= 2 else f"no: win:{n}", "yes",
-                "premise: that VACUUM FULL's txid window holds at least two committed transactions")
+                f"premise: that VACUUM FULL's txid window, another transaction committed {side} it, "
+                "holds at least two committed transactions")
 
 
-def test_vacuum_full_busy_window_xmin(sc, expect):
-    expect.text(_busy(sc["dsn"])[1], "rewriter",
-                "on columnar, after VACUUM FULL with another transaction committed in its window, "
+@pytest.mark.parametrize("side", SIDES)
+def test_vacuum_full_busy_window_xmin(sc, expect, side):
+    expect.text(_busy(sc["dsn"], side)[1], "rewriter",
+                f"on columnar, after VACUUM FULL with another transaction committed {side} it in its window, "
                 "every row reports the rewriting transaction's xmin")
 
 
