@@ -1850,13 +1850,13 @@ include a codec, a request for it uses a codec that the build does include.
 `pglz` and `none` are always available.
 
 When reading external Parquet files, the reader decodes uncompressed, Snappy,
-GZIP, ZSTD, and LZ4_RAW pages. GZIP needs a build with zlib. ZSTD and LZ4_RAW
-need the same libraries as the native codecs. LZO, BROTLI, and the deprecated
-Hadoop-framed LZ4 (codec 5, as distinct from LZ4_RAW) are not read. A column the
-query reads whose codec the build cannot decode is refused with SQLSTATE 0A000.
-The message names the file, the column and the codec, for example `Parquet file
-"/data/t.parquet" column "s" is compressed with BROTLI, which this build cannot
-decode`. A column the query does not read is not checked. So the Parquet foreign
+GZIP, ZSTD, LZ4_RAW, and BROTLI pages. GZIP needs a build with zlib. ZSTD and
+LZ4_RAW need the same libraries as the native codecs. BROTLI needs libbrotlidec
+(#2124). LZO and the deprecated Hadoop-framed LZ4 (codec 5, as distinct from
+LZ4_RAW) are not read. A column the query reads whose codec the build cannot
+decode is refused with SQLSTATE 0A000. The message names the file, the column
+and the codec, for example `Parquet file "/data/t.parquet" column "s" is
+compressed with LZO, which this build cannot decode`. A column the query does not read is not checked. So the Parquet foreign
 table can still read the other columns of such a file (#2124). `read_parquet`
 and `import_parquet` read every column they declare, so a declared column in
 such a codec is refused.
