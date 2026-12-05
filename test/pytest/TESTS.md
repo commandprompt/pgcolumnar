@@ -463,6 +463,7 @@ behaviour, the source of that number is named.
 - [415. test_parquet_brotli.py: BROTLI-compressed Parquet pages decode with libbrotlidec, and a build without it refuses them by name](#415-test_parquet_brotlipy-brotli-compressed-parquet-pages-decode-with-libbrotlidec-and-a-build-without-it-refuses-them-by-name)
 - [416. test_ci_builds_without_brotli.py: CI runs the BROTLI suite against a build without libbrotlidec](#416-test_ci_builds_without_brotlipy-ci-runs-the-brotli-suite-against-a-build-without-libbrotlidec)
 - [417. test_avro_codecs.py: Avro manifests in snappy and zstandard, bounded](#417-test_avro_codecspy-avro-manifests-in-snappy-and-zstandard-bounded)
+- [418. test_snappy_copies.py: the snappy decoder copies at memcpy speed, can be cancelled, and decodes the same bytes](#418-test_snappy_copiespy-the-snappy-decoder-copies-at-memcpy-speed-can-be-cancelled-and-decodes-the-same-bytes)
 
 ## 1. How to read a test in here
 
@@ -18343,3 +18344,28 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 | `test_a_bzip2_manifest_is_refused` | a bzip2 manifest is refused 0A000, naming the codec and the file |
 | `test_a_bzip2_manifest_list_is_refused` | a bzip2 manifest list is refused 0A000, naming the codec and the file |
 | `test_no_backend_died` | no backend died on any of these files |
+
+## 418. test_snappy_copies.py: the snappy decoder copies at memcpy speed, can be cancelled, and decodes the same bytes
+
+The twin of `test/snappy_copies.sh`, with the same 41 check names, plus the shell's skip name and a premise that pyarrow has its snappy codec (#2386). One decoder, `snappy_raw_uncompress`, reads Parquet SNAPPY pages and Avro snappy blocks. It copied every copy element one byte at a time, so a 256 MiB page of 64-byte copies took 2.9 s, and it never checked for interrupts, so a cancel waited for the whole block. `test/gen_snappy_copies.py` builds each stream element by element, applies the elements one byte at a time, and stops unless pyarrow's snappy decoder decodes the stream to the same bytes. Each stream is written as a Parquet page holding one BYTE_ARRAY value, so `read_parquet` returns every decoded byte, and as an Avro block, whose CRC32 covers every decoded byte.
+
+Output is judged by the md5 of the Parquet value and by the Avro CRC, for copies from offset 1, copies whose offset is the length less one (each repeating fresh bytes), offsets below, at and past the length, copies straddling every MiB boundary (the interrupt check runs every 4 MiB), an output of exactly 8 MiB that ends on a copy, 4-byte offsets, seeded random streams, and both 256 MiB blocks. A copy from offset 0, from before the output, or past the stream's length is XX001 in each format, and copies that run 255 MiB past a 1 MiB length stop at it, by peak memory. pg_cancel_backend returns 57014 within 500 ms, the best of three, on a backend decoding 256 MiB of non-overlapping copies (Avro), and of offset-1 copies (Avro and Parquet). Offset-1 copies are still copied a byte at a time, so one such block decodes for over a second: a premise asserts it outlasts the bound, so only an interrupt check inside the copy loop meets it. The two speed ratios, the minimum of three runs each, are a 256 MiB page of non-overlapping copies against the same bytes as one literal (bound 2) and a 256 MiB Avro block of them against the same bytes as one deflate block (bound 6). Under PGC_SKIP_TIMING=1 both are declined unmeasured, and `expected_unrunnable.txt` lists both tests `if-env PGC_SKIP_TIMING=1`.
+
+Removal proof, in both harnesses on PG 18, with the same names red in each. Main's decoder reddens the 3 cancel arms (2300, 2276 and 2555 ms) and the 2 ratios (3.74x and 21.38x). Copying an overlapping copy in one memcpy, or treating offset = length - 1 as non-overlapping, reddens 15, every overlapping stream but the length-less-one one, which gcc's inlined 64-byte copy happens to get right. Chunks of twice the offset redden 17. Dropping the chunk loop's last iteration reddens 22. Dropping the interrupt check, checking only after literals, or checking every 256 MiB reddens the two offset-1 cancel arms (1183 to 1735 ms). Dropping the stop at the stream's length reddens the two peak arms (+275 MB). Moving the offset check after the copy crashes the backend on the 2 GiB offset and spins uninterruptibly on offset 0. Testing the overlap as `offset > len` instead of `offset >= len` survives, correctly: a copy whose offset equals its length is one chunk either way.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_pyarrow_checks_the_snappy_streams` | premise: pyarrow has the snappy codec the generator checks with |
+| `test_the_generator_checked_every_stream` | premise: the generator wrote every stream, and pyarrow decoded each to the generator's own output |
+| `test_a_stream_decodes_to_the_bytes_pyarrow_decodes` | a Parquet SNAPPY page, and an Avro snappy block, of each stream decodes to the bytes pyarrow decodes |
+| `test_a_bad_copy_is_refused` | a Parquet SNAPPY page, and an Avro snappy block, with each bad copy is refused XX001 |
+| `test_copies_past_the_length_stop_at_it` | a Parquet SNAPPY page whose copies run 255 MiB past its 1 MiB length is refused XX001 with peak memory under 64 MB |
+| `test_one_offset_1_read_outlasts_the_cancel_bound` | premise: one read of the 256 MiB offset-1 Avro block outlasts the 500 ms bound |
+| `test_a_cancel_lands_in_avro_copies` | a backend decoding a 256 MiB Avro snappy block of non-overlapping copies is cancelled 57014 within 500 ms |
+| `test_a_cancel_lands_in_avro_offset_1_copies` | a backend decoding a 256 MiB Avro snappy block of offset-1 copies is cancelled 57014 within 500 ms |
+| `test_a_cancel_lands_in_parquet_offset_1_copies` | a backend decoding a 256 MiB Parquet SNAPPY page of offset-1 copies is cancelled 57014 within 500 ms |
+| `test_parquet_copies_decode_about_as_fast_as_a_literal` | a 256 MiB Parquet SNAPPY page of non-overlapping copies decodes in at most twice the time of the same bytes as one literal |
+| `test_avro_copies_decode_within_6x_of_deflate` | a 256 MiB Avro snappy block of non-overlapping copies decodes in at most 6 times the time of the same bytes as one deflate block |
+| `test_no_backend_died_on_a_snappy_stream` | no backend died on any of these streams |

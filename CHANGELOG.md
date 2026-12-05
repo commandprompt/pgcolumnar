@@ -1110,6 +1110,16 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- The raw snappy decoder copies a copy element that does not overlap its own
+  output with one `memcpy`, and can be cancelled (#2386). It decodes Parquet
+  SNAPPY pages and Avro snappy manifest blocks, and it copied every copy one byte
+  at a time: a 256 MiB page of 64-byte copies took 2.9 s, and the same Avro block
+  2.4 s, now 0.67 s and 0.22 s on PG 18. A copy whose offset is below its length
+  is copied in chunks of at most `offset` bytes, so the output is unchanged. The
+  decoder now checks for interrupts every 4 MiB of output, so
+  `pg_cancel_backend` lands in milliseconds rather than after the whole block
+  (2.3 s). `test/snappy_copies.sh` and its pytest twin, whose two speed ratios
+  are skipped under `PGC_SKIP_TIMING`.
 - `iceberg_scan`, `read_avro_manifest` and `read_manifest_list` read Avro
   manifests compressed with `snappy` or `zstandard` (#2124). Java Iceberg writes
   them when `write.manifest.compression-codec` is `snappy` or `zstd`, and the
