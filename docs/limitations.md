@@ -986,11 +986,11 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   insert into an index whose bucket for its key the transaction already holds
   takes no such lock. While a transaction holds a whole-index lock, every other
   insert into that index waits for it, even of a different key. That transaction
-  in turn waits for every open transaction that inserted into that index first.
-  Two transactions that insert into the same unique indexes in opposite order
-  can deadlock (40P01). So can two that are both past their budgets. Two
-  bulk inserts into one index can already deadlock when their keys share buckets. Both results still
-  refuse a duplicate.
+  itself waits only where a bucket would have made it wait. Two transactions past
+  their budgets in the same indexes in opposite order can deadlock (40P01). So can
+  one past its budget that waits on another's bucket, if that other then inserts
+  into the same index. Two bulk inserts into one index can already deadlock when
+  their keys share buckets. Retry on 40P01. Both results still refuse a duplicate.
 - A writer holds the delete lock of each row group it deletes from until
   commit. Two transactions can touch the same two row groups in opposite order,
   in separate statements. They can then deadlock on those locks, and one gets

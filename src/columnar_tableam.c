@@ -7486,6 +7486,16 @@ _PG_init(void)
 							0,
 							NULL, NULL, NULL);
 
+	DefineCustomIntVariable("pgcolumnar.unique_lock_hold_ms",
+							"Dev/test: wait this many ms between the lock a "
+							"unique-key insert holds and the one it probes.",
+							NULL,
+							&pgcolumnar_unique_lock_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
 	DefineCustomBoolVariable("pgcolumnar.enable_row_update_lock",
 							 "Serialize concurrent UPDATE/DELETE of the same "
 							 "columnar row so the losing writer gets a retryable "
