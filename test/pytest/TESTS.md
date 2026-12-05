@@ -17561,7 +17561,7 @@ Removal proof for #2379, in both harnesses with the same names: on main's source
 | `test_held_snapshot_plain_reindex` | after a plain REINDEX of a columnar index, a snapshot older than the delete finds every row it sees through the index: index-only, bitmap and by fetch (md5) |
 | `test_reindex_partitioned` | REINDEX TABLE CONCURRENTLY on a partitioned table with columnar and heap partitions leaves every index valid and no `_ccnew` |
 | `test_reindex_partitioned_answers` | the partition indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a seq scan does, index-only and by fetch (md5) |
-| `test_rewrite_during_build_waits` | two parameters, `compact_rewrite` and `recluster`: premise: the build is held in validate while the verb, run by hand, waits for the table's lock |
+| `test_rewrite_during_build_waits` | two parameters, `compact_rewrite` and `recluster`: the verb, run by hand, waits for the table's lock while the build is still held in validate, with the verb's deadlock_timeout read back as 1min |
 | `test_rewrite_during_build_deadlocks` | two parameters: the verb run by hand during a concurrent build deadlocks with it; the build fails (40P01) and leaves its index invalid, and the verb succeeds |
 | `test_rewrite_during_build_keeps_rows` | two parameters: the table keeps its 17143 live rows across the verb |
 | `test_no_crash_during_the_concurrent_builds` | no backend terminated by signal during the scenarios |

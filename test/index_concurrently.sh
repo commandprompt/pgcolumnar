@@ -1000,18 +1000,27 @@ check_text "the partition indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a
 # no cycle. The build's check, a deadlock_timeout after it starts waiting, finds one, so
 # the build is the side that fails. VACUUM and the maintenance daemon are left out of
 # that wait by core; a verb run by hand is not. Columnar only: heap has no such verb.
-rwcic() {	# rwcic TABLE VERB_SQL -> held|verb waiting|build|validity|verb|live rows before|after
-	local t="$1" tok before h1 w1
+#
+# Two races made that timing-dependent (#2392). If the verb began waiting less than its
+# deadlock_timeout before the hold ended, its own check ran after the build began waiting,
+# and the verb failed. If it took its snapshot after the build's validate transaction ended,
+# there was no cycle at all. So the verb's session sets deadlock_timeout far past the hold and
+# reads it back, and the first check requires the build to be still held once the verb waits.
+rwcic() {	# rwcic TABLE VERB_SQL -> held|verb waiting|still held|verb's deadlock_timeout|build|validity|verb|live rows before|after
+	local t="$1" tok before h1 w1 h2 dt
 	before="$(q "SELECT count(*) FROM $t")"
 	sess_open cic; sess_open rw
 	sess_send cic "SET pgcolumnar.validate_hold_ms = 4000; CREATE INDEX CONCURRENTLY ${t}_i ON $t (k);"
 	tok="$(sess_mark cic)"
 	h1="$(held cic)"
+	sess_run rw "SET deadlock_timeout = '60s'; SELECT 'DT:' || current_setting('deadlock_timeout');"
+	dt="$(sed -n 's/^DT://p' "$PGC_WORKDIR/s_rw.out" | head -1)"
 	sess_send rw "$2"
 	w1="$(waiting other rw)"
+	h2="$(held cic 1)"
 	sess_wait cic "$tok" 1200 || echo "-- the DDL did not finish on $t" >&2
 	sess_run rw "SELECT 1;"
-	echo "$h1|$w1|$(sess_err cic)|$(indexes_of "$t")|$(sess_err rw)|$before|$(q "SELECT count(*) FROM $t")"
+	echo "$h1|$w1|$h2|$dt|$(sess_err cic)|$(indexes_of "$t")|$(sess_err rw)|$before|$(q "SELECT count(*) FROM $t")"
 	sess_close cic; sess_close rw
 }
 for verb in compact_rewrite recluster; do
@@ -1021,12 +1030,12 @@ for verb in compact_rewrite recluster; do
 		recluster) sql="SELECT pgcolumnar.recluster('rw_$verb', 'v');" ;;
 	esac
 	RW="$(rwcic "rw_$verb" "$sql")"
-	check "premise: the build is held in validate while a $verb run by hand waits for the table's lock" \
-		"$(cut -d'|' -f1-2 <<<"$RW")" "held|waiting"
+	check "a $verb run by hand waits for the table's lock while the build is still held in validate, with the verb's deadlock_timeout read back as 1min" \
+		"$(cut -d'|' -f1-4 <<<"$RW")" "held|waiting|held|1min"
 	check "a $verb run by hand during a concurrent build deadlocks with it: the build fails (40P01) and leaves its index invalid, and the $verb succeeds" \
-		"$(cut -d'|' -f3-5 <<<"$RW")" "40P01|rw_${verb}_i:false|ok"
+		"$(cut -d'|' -f5-7 <<<"$RW")" "40P01|rw_${verb}_i:false|ok"
 	check "the table keeps its live rows across a $verb that deadlocked with a concurrent build" \
-		"$(cut -d'|' -f6-7 <<<"$RW")" "17143|17143"
+		"$(cut -d'|' -f8-9 <<<"$RW")" "17143|17143"
 done
 
 check "no backend terminated by signal during the scenarios" "$(( $(crashes) - crashes_before ))" "0"
