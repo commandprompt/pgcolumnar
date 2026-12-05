@@ -167,6 +167,7 @@ def _scenario(dsn, t, am, bsql, bend, asql, opt):
     a = psycopg.connect(dsn, autocommit=True)
     b = psycopg.connect(dsn, autocommit=True)
     watch = psycopg.connect(dsn, autocommit=True)
+    th = threading.Thread(target=lambda: None)
     try:
         a.execute("SET statement_timeout = '30s'")
         if opt.get("pre"):
@@ -189,7 +190,7 @@ def _scenario(dsn, t, am, bsql, bend, asql, opt):
             except psycopg.Error as exc:
                 got["a"] = _err(exc)
 
-        th = threading.Thread(target=run_a)
+        th = threading.Thread(target=run_a, daemon=True)
         th.start()
         wait = "timeout"
         deadline = time.monotonic() + 20
@@ -208,7 +209,12 @@ def _scenario(dsn, t, am, bsql, bend, asql, opt):
             bfail = bfail or f",b failed: {_err(exc)}"
         th.join(60)
         if th.is_alive():
+            # statement_timeout did not end it: a backend spinning with interrupts held
+            # (a mutant that loops in _bt_check_unique) ignores cancels too. Abandon the
+            # connection rather than block on it, as the shell abandons its session.
             wait += ",a never finished"
+            a.cancel_safe()
+            th.join(5)
         out = got.get("a", "no outcome")
         if opt.get("post"):
             try:
@@ -218,7 +224,7 @@ def _scenario(dsn, t, am, bsql, bend, asql, opt):
         row = _one(dsn, opt.get("row", ROW7).format(t=t))
         return f"{wait}|{out}{bfail}|{row}"
     finally:
-        for conn in (a, b, watch):
+        for conn in ((a, b, watch) if not th.is_alive() else (b, watch)):
             conn.close()
 
 
@@ -250,7 +256,11 @@ def dfx(pgc_cluster):
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
-            conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+            try:
+                conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+            except psycopg.Error as exc:
+                # only an abandoned, spinning session (see _scenario) keeps it
+                print(f"-- {DB} left behind: {str(exc).splitlines()[0]}")
 
 
 def test_premise_three_row_groups(dfx, expect):

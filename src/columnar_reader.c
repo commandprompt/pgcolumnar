@@ -5557,11 +5557,12 @@ typedef struct PgColumnarDirtyRow
 	TransactionId xmax;
 } PgColumnarDirtyRow;
 
-static bool pgcolumnar_fetch_row(Relation rel, Snapshot snapshot,
-								 uint64 storageIdIn, bool checkVisibility,
-								 uint64 rowNumber, Datum *values, bool *nulls,
-								 bool allColumns, Bitmapset *needed,
-								 bool wantValues);
+static bool pgcolumnar_fetch_row_reporting(Relation rel, Snapshot snapshot,
+										   uint64 storageIdIn,
+										   bool checkVisibility,
+										   uint64 rowNumber, Datum *values,
+										   bool *nulls, bool allColumns,
+										   Bitmapset *needed, bool wantValues);
 
 /*
  * pgcolumnar_row_visible
@@ -5775,14 +5776,15 @@ pgcolumnar_group_marks_keep(PgColumnarGroupMarks *memo,
  *		storageIdIn is the caller's storage id, or 0 to look it up here.
  *		checkVisibility false is for a caller that has already settled the
  *		row's visibility: a bitmap scan's deferred decode (#2108), whose block
- *		was checked whole by PgColumnarRowsLive.
+ *		was checked whole by PgColumnarRowsLive. dirty is NULL unless snapshot
+ *		is a dirty snapshot; then it receives the row's own writers (#2390),
+ *		which pgcolumnar_fetch_row_reporting hands to the snapshot.
  */
-static bool pgcolumnar_fetch_row_guts(Relation rel, Snapshot snapshot,
-									  uint64 storageIdIn, bool checkVisibility,
-									  uint64 rowNumber, Datum *values,
-									  bool *nulls, bool allColumns,
-									  Bitmapset *needed, bool wantValues,
-									  PgColumnarDirtyRow *dirty);
+static bool pgcolumnar_fetch_row(Relation rel, Snapshot snapshot,
+								 uint64 storageIdIn, bool checkVisibility,
+								 uint64 rowNumber, Datum *values, bool *nulls,
+								 bool allColumns, Bitmapset *needed,
+								 bool wantValues, PgColumnarDirtyRow *dirty);
 
 /*
  * pgcolumnar_dirty_row_state
@@ -5826,8 +5828,8 @@ pgcolumnar_dirty_row_state(PgColumnarDirtyRow *dirty, NativeRowGroupMetadata *rg
 }
 
 /*
- * pgcolumnar_fetch_row
- *		pgcolumnar_fetch_row_guts, and then, for a dirty snapshot, the dirty
+ * pgcolumnar_fetch_row_reporting
+ *		pgcolumnar_fetch_row, and then, for a dirty snapshot, the dirty
  *		snapshot contract: xmin and xmax name the transactions still inserting
  *		and deleting THIS row, or are Invalid (#2390). _bt_check_unique and
  *		check_exclusion_or_unique_constraint wait on them. Every catalog read in
@@ -5835,20 +5837,20 @@ pgcolumnar_dirty_row_state(PgColumnarDirtyRow *dirty, NativeRowGroupMetadata *rg
  *		they are set here, after the last of those reads, on every path.
  */
 static bool
-pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
-					 bool checkVisibility, uint64 rowNumber,
-					 Datum *values, bool *nulls, bool allColumns,
-					 Bitmapset *needed, bool wantValues)
+pgcolumnar_fetch_row_reporting(Relation rel, Snapshot snapshot,
+							   uint64 storageIdIn, bool checkVisibility,
+							   uint64 rowNumber, Datum *values, bool *nulls,
+							   bool allColumns, Bitmapset *needed,
+							   bool wantValues)
 {
 	PgColumnarDirtyRow dirty = {InvalidTransactionId, InvalidTransactionId};
 	bool		isDirty = snapshot != NULL &&
 		snapshot->snapshot_type == SNAPSHOT_DIRTY;
 	bool		result;
 
-	result = pgcolumnar_fetch_row_guts(rel, snapshot, storageIdIn,
-									   checkVisibility, rowNumber, values,
-									   nulls, allColumns, needed, wantValues,
-									   isDirty ? &dirty : NULL);
+	result = pgcolumnar_fetch_row(rel, snapshot, storageIdIn, checkVisibility,
+								  rowNumber, values, nulls, allColumns, needed,
+								  wantValues, isDirty ? &dirty : NULL);
 	if (isDirty)
 	{
 		snapshot->xmin = dirty.xmin;
@@ -5857,13 +5859,12 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 	return result;
 }
 
-/* dirty is NULL unless snapshot is a dirty snapshot */
 static bool
-pgcolumnar_fetch_row_guts(Relation rel, Snapshot snapshot, uint64 storageIdIn,
-						  bool checkVisibility, uint64 rowNumber,
-						  Datum *values, bool *nulls, bool allColumns,
-						  Bitmapset *needed, bool wantValues,
-						  PgColumnarDirtyRow *dirty)
+pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
+					 bool checkVisibility, uint64 rowNumber,
+					 Datum *values, bool *nulls, bool allColumns,
+					 Bitmapset *needed, bool wantValues,
+					 PgColumnarDirtyRow *dirty)
 {
 	/* refuses a snapshot older than a whole-table rewrite (#2298) */
 	uint64		storageId = storageIdIn != 0 ? storageIdIn :
@@ -6431,8 +6432,8 @@ bool
 PgColumnarReadRowByNumber(Relation rel, Snapshot snapshot, uint64 rowNumber,
 						Datum *values, bool *nulls)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, values, nulls,
-							  true, NULL, true);
+	return pgcolumnar_fetch_row_reporting(rel, snapshot, 0, true, rowNumber,
+										  values, nulls, true, NULL, true);
 }
 
 /*
@@ -6452,8 +6453,8 @@ bool
 PgColumnarReadRowByNumberCols(Relation rel, Snapshot snapshot, uint64 rowNumber,
 							Datum *values, bool *nulls, Bitmapset *needed)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, values, nulls,
-							  false, needed, true);
+	return pgcolumnar_fetch_row_reporting(rel, snapshot, 0, true, rowNumber,
+										  values, nulls, false, needed, true);
 }
 
 /*
@@ -6469,8 +6470,9 @@ PgColumnarDecodeLiveRowCols(Relation rel, Snapshot snapshot, uint64 storageId,
 							uint64 rowNumber, Datum *values, bool *nulls,
 							Bitmapset *needed)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, storageId, false, rowNumber,
-								values, nulls, false, needed, true);
+	return pgcolumnar_fetch_row_reporting(rel, snapshot, storageId, false,
+										  rowNumber, values, nulls, false,
+										  needed, true);
 }
 
 /*
@@ -6484,8 +6486,8 @@ PgColumnarDecodeLiveRowCols(Relation rel, Snapshot snapshot, uint64 storageId,
 bool
 PgColumnarRowIsLive(Relation rel, Snapshot snapshot, uint64 rowNumber)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, NULL, NULL,
-							  false, NULL, false);
+	return pgcolumnar_fetch_row_reporting(rel, snapshot, 0, true, rowNumber,
+										  NULL, NULL, false, NULL, false);
 }
 
 void
