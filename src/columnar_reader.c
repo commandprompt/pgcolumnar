@@ -4723,11 +4723,46 @@ PgColumnarFetchCacheInvalidate(void)
  *    cid accident.
  *
  * Cross-transaction deletions cannot invalidate a HIT: they are invisible to
- * the same MVCC snapshot content by definition. Non-MVCC snapshots (the
- * unique check's SnapshotDirty, a trigger re-fetch's SnapshotAny) never use
- * the memo: dirty visibility changes as other transactions commit, and the
- * unique path relies on seeing current state per probe. SnapshotSelf, RI's
- * snapshot, has a memo of its own below (#2168).
+ * the same MVCC snapshot content by definition. The unique check's
+ * SnapshotDirty never uses the memo: dirty visibility changes as other
+ * transactions commit, and the unique path relies on seeing current state per
+ * probe, and on the catalog read recording an in-progress writer in the
+ * snapshot for it to wait on. SnapshotSelf, RI's snapshot, has a memo of its
+ * own below (#2168).
+ *
+ * SnapshotAny has a slot here too, keyed by storage and command alone, with
+ * no snapshot content (#2374). Core re-fetches by SnapshotAny a row it
+ * already knows the fate of: an UPDATE fetches every old row that way
+ * (ExecModifyTable), and so do DELETE ... RETURNING and a row trigger's OLD
+ * and NEW.
+ * Unmemoized, each of those fetches read the storage's whole row-group list,
+ * so an UPDATE cost O(rows x row groups): 80,000 rows in 80 groups took 2.2 s
+ * against 0.2 s for 20,000 rows in 20, while the DELETE of the same rows,
+ * which re-fetches nothing, stayed linear. A HIT is sound for SnapshotAny
+ * because what SnapshotAny sees changes less than what an MVCC snapshot sees,
+ * not more:
+ *
+ *  - visibility plays no part, so a subtransaction abort, a commit elsewhere
+ *    or a deletion of a row_group row changes nothing it reads;
+ *  - a row_group row is never updated in place, only inserted and deleted, so
+ *    a memoized copy is the row as long as the row exists;
+ *  - row numbers are never handed out twice for one storage, short of a
+ *    metadata wipe, which resets the memo, so a group inserted after the
+ *    memo was built covers only row numbers no memoized group covers, and
+ *    refresh-on-miss finds it exactly as the MVCC slot finds a gain;
+ *  - a row_group row disappears only when pruned, which needs it dead to
+ *    every snapshot, and a SnapshotAny re-fetch asks about a row the
+ *    caller's own statement snapshot just returned, which holds it.
+ *
+ * The resets listed above apply to it as they do to the MVCC slots, which
+ * keeps it no more permissive than they are. The command id stays in its key
+ * for the same reason. Inside one statement it changes nothing, because the
+ * executor-end reset already drops the slot before a later command could
+ * meet it; it bounds a slot filled outside any executor to its command.
+ *
+ * The storage id in the key is what test/update_group_scaling.sh's partition
+ * arm defends: every storage numbers its rows from 1, so a slot of another
+ * partition covers the same row numbers with other groups.
  *
  * The snapshot key is compared by CONTENT (xmin, xmax, curcid, xip, subxip,
  * suboverflowed, takenDuringRecovery), never by pointer: equal content means
@@ -4746,6 +4781,7 @@ typedef struct PgColumnarGroupMemo
 	MemoryContext cx;			/* NULL = slot empty; child of TopTransactionContext */
 	uint64		storageId;
 	CommandId	cid;
+	bool		anyRead;		/* read under SnapshotAny; snap is then NULL */
 	Snapshot	snap;			/* content copy incl. xip/subxip, in cx */
 	List	   *groups;			/* NativeRowGroupMetadata nodes, in cx */
 	NativeRowGroupMetadata *lastGroup;	/* last hit, into groups */
@@ -4833,10 +4869,29 @@ pgcolumnar_group_memo_fill(PgColumnarGroupMemo *m, uint64 storageId,
 
 	m->storageId = storageId;
 	m->cid = cid;
-	m->snap = pgcolumnar_snapshot_content_copy(metaSnapshot, m->cx);
+	m->anyRead = metaSnapshot->snapshot_type == SNAPSHOT_ANY;
+	m->snap = m->anyRead ? NULL :
+		pgcolumnar_snapshot_content_copy(metaSnapshot, m->cx);
 	m->groups = PgColumnarReadRowGroupList(storageId, metaSnapshot);
 	m->lastGroup = NULL;
 	MemoryContextSwitchTo(oldcx);
+}
+
+/*
+ * Does memo slot e answer for (storageId, cid, metaSnapshot)? metaSnapshot is
+ * MVCC or SnapshotAny. A SnapshotAny slot answers only a SnapshotAny lookup,
+ * whatever the slot's content, and an MVCC slot only an MVCC lookup with the
+ * same read verdicts (#2374).
+ */
+static bool
+pgcolumnar_group_memo_matches(PgColumnarGroupMemo *e, uint64 storageId,
+							  CommandId cid, Snapshot metaSnapshot)
+{
+	if (e->cx == NULL || e->storageId != storageId || e->cid != cid)
+		return false;
+	if (metaSnapshot->snapshot_type == SNAPSHOT_ANY)
+		return e->anyRead;
+	return !e->anyRead && pgcolumnar_snapshot_same_read(e->snap, metaSnapshot);
 }
 
 /* the group in `groups` covering rowNumber, or NULL; *last is the fast path */
@@ -5062,8 +5117,9 @@ pgcolumnar_self_memo_marks(uint64 storageId, uint64 groupNumber)
 /*
  * pgcolumnar_lookup_row_group
  *		The row group covering rowNumber under metaSnapshot, memoized for MVCC
- *		snapshots, or NULL. The uncached read allocates in the CALLER's current
- *		context (the fetch's scratch), exactly as the old inline read did.
+ *		snapshots and SnapshotAny (#2374), or NULL. The uncached read
+ *		allocates in the CALLER's current context (the fetch's scratch),
+ *		exactly as the old inline read did.
  */
 static NativeRowGroupMetadata *
 pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
@@ -5089,7 +5145,10 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 		return pgcolumnar_groups_walk(s->groups, &s->lastGroup, rowNumber);
 	}
 
-	if (metaSnapshot == NULL || metaSnapshot->snapshot_type != SNAPSHOT_MVCC)
+	/* MVCC and SnapshotAny are memoized; SnapshotAny since #2374 */
+	if (metaSnapshot == NULL ||
+		(metaSnapshot->snapshot_type != SNAPSHOT_MVCC &&
+		 metaSnapshot->snapshot_type != SNAPSHOT_ANY))
 	{
 		List	   *rgList = PgColumnarReadRowGroupList(storageId, metaSnapshot);
 		ListCell   *lc;
@@ -5110,8 +5169,7 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 	{
 		PgColumnarGroupMemo *e = &columnarGroupMemo[i];
 
-		if (e->cx != NULL && e->storageId == storageId && e->cid == cid &&
-			pgcolumnar_snapshot_same_read(e->snap, metaSnapshot))
+		if (pgcolumnar_group_memo_matches(e, storageId, cid, metaSnapshot))
 		{
 			m = e;
 			break;
@@ -5191,8 +5249,7 @@ pgcolumnar_next_group_start(uint64 storageId, Snapshot metaSnapshot,
 	{
 		PgColumnarGroupMemo *e = &columnarGroupMemo[i];
 
-		if (e->cx != NULL && e->storageId == storageId && e->cid == cid &&
-			pgcolumnar_snapshot_same_read(e->snap, metaSnapshot))
+		if (pgcolumnar_group_memo_matches(e, storageId, cid, metaSnapshot))
 		{
 			uint64		next = UINT64_MAX;
 			ListCell   *lc;
