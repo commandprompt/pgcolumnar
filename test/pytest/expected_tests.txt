@@ -3215,4 +3215,6 @@ guard_tests 956
 # cluster_tests 9534 -> 9624 for #2113: 84 tests in the new test_iceberg_time_travel.py, one per check of
 # test/iceberg_time_travel.sh (two of them the Garage and REST-catalog integration arms), and 6 in
 # test_server_file_privilege.py for the new iceberg_snapshots and iceberg_refs.
-cluster_tests 9624
+# cluster_tests 9624 -> 9626 for #2113 (B1 on #2395): two more in test_iceberg_time_travel.py, the as_of grammar
+# arm A49 and its control.
+cluster_tests 9626
