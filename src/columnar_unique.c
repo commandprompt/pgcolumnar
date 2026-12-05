@@ -55,6 +55,7 @@
 #include "utils/lsyscache.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/resowner.h"
 #include "utils/typcache.h"
 
 /* GUCs (spec 8.3): default on, bounded bucket count to bound the lock budget */
@@ -396,8 +397,10 @@ pgcolumnar_hash_finalize(uint64 h)
  * and HOLDS ONE of them to transaction end and PROBES the other (acquires, waits if
  * it must, releases at once). Inside the budget it holds the bucket and probes the
  * index lock in RowShareLock. Past it, it holds the index lock in ExclusiveLock and
- * probes the bucket. So past the budget a transaction holds one lock per index, and
- * the count is bounded whatever other transactions do.
+ * probes the bucket. So past the budget a transaction holds one lock per index, plus,
+ * in an index where it had to wait on a bucket, the buckets its index lock covered
+ * then (see below): at most unique_lock_buckets there, and each such wait outlasts the
+ * transaction it waited for.
  *
  * WHY NO DUPLICATE. Take two inserters of one key into one index, each with its key
  * still buffered, so the btree cannot see it. Both inside: the bucket orders them.
@@ -408,24 +411,54 @@ pgcolumnar_hash_finalize(uint64 h)
  * P's grant came first, I's probe finds it held: I gives its bucket back, waits for
  * P to end, and starts over. Either way the second waits for the first to end, and
  * then the btree sees the first's key. The order of the two steps is what makes this
- * hold, so pgcolumnar.unique_lock_hold_ms pauses between them for the tests.
+ * hold, so pgcolumnar.unique_lock_hold_ms pauses between them for the tests. Before P
+ * gives its index lock back to wait on some other bucket, it holds the bucket of every
+ * key that lock covered, so from then on P is an inside holder for those keys.
+ *
+ * NO WAIT ON A BUCKET WHILE HOLDING THE INDEX LOCK (#2396). Past the budget, an insert
+ * whose bucket probe finds the bucket busy gives the index lock back before it waits
+ * on that bucket, and then starts the key over, taking the index lock again. Kept
+ * while waiting, the index lock made the bucket's holder wait for it as soon as that
+ * holder inserted any other key into the index, and the two deadlocked over disjoint
+ * keys (#2381 review, and the pinned Z2 of #2381). But the index lock may be held
+ * since earlier keys, still in this transaction's private buffer, and it is all that
+ * keeps their inserters out. So the transaction remembers, per index, the buckets it
+ * probed under the index lock since that lock was last granted (THE COVERAGE, below),
+ * and before giving the lock back it takes those buckets as held locks, to
+ * transaction end. Their keys stay serialized without a gap, and the index can flip
+ * back and forth between the two modes.
+ *
+ * Taking a covered bucket can wait only briefly. This transaction held the index lock
+ * from the probe on, so another transaction holds the bucket only between taking it
+ * and its own probe of the index lock, which fails and gives the bucket back without
+ * waiting while it holds it; or in PgColumnarWaitUniqueKey, which also gives it back
+ * before it waits on the index lock. A transaction past its budget in this index
+ * would need the index lock itself. So no one holding a covered bucket waits, and the
+ * order the buckets are taken in cannot close a cycle (ascending, for determinism).
+ *
+ * The index lock and the buckets taken for it belong to the top transaction's
+ * resource owner, and the index lock is taken only when not held, so one release
+ * gives it back. Under the current owner a release in a subtransaction could not drop
+ * a count the parent took, and a rollback to a subtransaction would drop buckets that
+ * protect the parent's keys. An index lock taken in a subtransaction that rolls back
+ * is therefore kept to transaction end: over-serialization, never a missed duplicate.
+ * The buckets taken for it are not counted against the budget: past it the count is
+ * not read again in this transaction.
  *
  * WHY NO NEW DEADLOCK, MOSTLY. An insert inside the budget waits only on a bucket,
  * as before the budget existed, or, holding no bucket of this key, on a transaction
  * past its budget in this index. One past it waits on another such transaction's
- * index lock, holding no bucket of this index except those it took inside its budget,
- * or on a bucket. When it took the index lock just now, it gives the index lock back
- * before it waits on a bucket, so the bucket's holder, perhaps an inserter about to
- * probe that index lock, never waits for it (#2381 review: holding the index lock while
- * waiting on a bucket, or holding RowExclusiveLock to transaction end as an earlier
- * revision did, deadlocked writers of DISJOINT keys). What remains is the price of
- * any escalation: one lock covers every key a transaction inserts past its budget,
- * so an inserter of another key in that index waits for it, and a wait base did not
- * have can close a cycle. A transaction that holds the index lock since an earlier
- * key keeps it while it waits on a bucket, so two writers of disjoint keys deadlock
- * when the bucket's holder then inserts into that index. Before the budget, the same
- * pair deadlocked whenever the escalated transaction's keys there covered the
- * holder's bucket, which a bulk insert's do.
+ * index lock, holding no bucket of this index but those it took inside its budget
+ * and those taken for its own index lock, all of them buckets of keys it inserted, as
+ * base held; or on a bucket, holding no index lock of this index. A holder of an index
+ * lock never waits inside that index, so a cycle inside one index has bucket edges
+ * only, which base had. Z1 is one: a bucket shared by unrelated keys deadlocks there
+ * as it did in base. What remains is the price of any escalation across indexes: a
+ * transaction holding one index's lock can wait on a bucket of ANOTHER index, whose
+ * holder then waits on the first index's lock if it inserts any key there. Taking
+ * every index's coverage before every wait would close that too, but would hold up to
+ * unique_lock_buckets per index across every escalated index again, which is the
+ * lock-table exhaustion the budget exists to stop.
  *
  * The 104 shape (a ShareLock holder and a probe that releases) does not fit here as
  * it is: every inserter both holds and waits, so two transactions past their
@@ -435,10 +468,8 @@ pgcolumnar_hash_finalize(uint64 h)
  * The count is of buckets kept (granted, and the probe after it passed), so a
  * bucket already held is not counted again, and a new local transaction id starts
  * it at zero, whichever way the last one ended, PREPARE included. A rolled-back
- * subtransaction releases what it took and leaves it counted. That only moves the
- * budget earlier, which is safe: past it every insert takes the index lock again
- * (LockAcquire, not a remembered flag), so an index lock the subtransaction took
- * and released is taken back.
+ * subtransaction releases the buckets it took and leaves them counted. That only
+ * moves the budget earlier, which is safe.
  */
 static uint64 uniqueLockGranted = 0;
 static LocalTransactionId uniqueLockLxid = InvalidLocalTransactionId;
@@ -459,6 +490,111 @@ unique_lock_granted(void)
 		uniqueLockGranted = 0;
 	}
 	return &uniqueLockGranted;
+}
+
+/*
+ * THE COVERAGE (#2396): per index, the buckets this transaction probed past its
+ * budget while holding the index lock, since that lock was last granted. Their keys
+ * have no lock but the index lock, so they are taken as held buckets before it is
+ * given back. A hash in TopTransactionContext, made again at a new local transaction
+ * id. An entry is emptied when its buckets are taken, which is the only place the
+ * index lock is given back before transaction end (it belongs to the top transaction,
+ * so no subtransaction rollback releases it), so a newly granted index lock always
+ * starts from an empty entry.
+ */
+typedef struct UniqueCoverEntry
+{
+	Oid			indexOid;		/* hash key (must be first) */
+	Bitmapset  *covered;		/* in TopTransactionContext */
+} UniqueCoverEntry;
+
+static HTAB *uniqueCover = NULL;
+static LocalTransactionId uniqueCoverLxid = InvalidLocalTransactionId;
+
+static UniqueCoverEntry *
+unique_cover_entry(Oid indexOid)
+{
+	UniqueCoverEntry *e;
+	bool		found;
+
+	if (uniqueCover == NULL || uniqueCoverLxid != PGC_UNIQUE_MY_LXID)
+	{
+		HASHCTL		ctl;
+
+		memset(&ctl, 0, sizeof(ctl));
+		ctl.keysize = sizeof(Oid);
+		ctl.entrysize = sizeof(UniqueCoverEntry);
+		ctl.hcxt = TopTransactionContext;
+		uniqueCover = hash_create("pgcolumnar unique-key coverage", 16, &ctl,
+								  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		uniqueCoverLxid = PGC_UNIQUE_MY_LXID;
+	}
+	e = (UniqueCoverEntry *) hash_search(uniqueCover, &indexOid, HASH_ENTER, &found);
+	if (!found)
+		e->covered = NULL;
+	return e;
+}
+
+static bool
+unique_lock_held_by_me(const LOCKTAG *tag, LOCKMODE mode)
+{
+#if PG_VERSION_NUM >= 170000
+	return LockHeldByMe(tag, mode, false);
+#else
+	return LockHeldByMe(tag, mode);
+#endif
+}
+
+/*
+ * Take, under the top transaction's resource owner, an ExclusiveLock this
+ * transaction does not hold: an index lock or a covered bucket.
+ */
+static void
+unique_lock_take_top(const LOCKTAG *tag)
+{
+	ResourceOwner save = CurrentResourceOwner;
+
+	CurrentResourceOwner = TopTransactionResourceOwner;
+	PG_TRY();
+	{
+		(void) LockAcquire(tag, ExclusiveLock, false /* transaction lock */ ,
+						   false /* wait */ );
+	}
+	PG_FINALLY();
+	{
+		CurrentResourceOwner = save;
+	}
+	PG_END_TRY();
+}
+
+/*
+ * Before an insert past its budget waits on a busy bucket of indexOid: take every
+ * bucket its index lock covers as a held lock, in ascending order, then give the
+ * index lock back (see THE BUDGET).
+ */
+static void
+unique_lock_cover_and_release(Oid indexOid, const LOCKTAG *indexTag)
+{
+	UniqueCoverEntry *e = unique_cover_entry(indexOid);
+	int			b = -1;
+	ResourceOwner save;
+
+	while ((b = bms_next_member(e->covered, b)) >= 0)
+	{
+		LOCKTAG		tag;
+
+		SET_LOCKTAG_ADVISORY(tag, MyDatabaseId, (uint32) indexOid, (uint32) b,
+							 PGCOLUMNAR_LOCKCLASS_UNIQUE_KEY);
+		if (!unique_lock_held_by_me(&tag, ExclusiveLock))
+			unique_lock_take_top(&tag);
+	}
+	bms_free(e->covered);
+	e->covered = NULL;
+
+	save = CurrentResourceOwner;
+	CurrentResourceOwner = TopTransactionResourceOwner;
+	LockRelease(indexTag, ExclusiveLock, false);
+	CurrentResourceOwner = save;
 }
 
 /*
@@ -500,14 +636,8 @@ pgcolumnar_acquire_key_lock(Oid indexOid, uint32 bucket)
 
 	for (;;)
 	{
-		LockAcquireResult got;
-
 		/* a bucket this transaction holds already covers the key */
-#if PG_VERSION_NUM >= 170000
-		if (LockHeldByMe(&tag, ExclusiveLock, false))
-#else
-		if (LockHeldByMe(&tag, ExclusiveLock))
-#endif
+		if (unique_lock_held_by_me(&tag, ExclusiveLock))
 			return;
 
 		if (*unique_lock_granted() < budget)
@@ -535,30 +665,30 @@ pgcolumnar_acquire_key_lock(Oid indexOid, uint32 bucket)
 		}
 
 		/* past the budget: hold the index lock, then probe the bucket */
-		got = LockAcquire(&indexTag, ExclusiveLock, false /* transaction lock */ ,
-						  false /* wait */ );
+		if (!unique_lock_held_by_me(&indexTag, ExclusiveLock))
+			unique_lock_take_top(&indexTag);
 		pgcolumnar_unique_lock_hold();
 		if (LockAcquire(&tag, ExclusiveLock, false /* transaction lock */ ,
 						true /* dontWait */ ) != LOCKACQUIRE_NOT_AVAIL)
 		{
+			UniqueCoverEntry *e = unique_cover_entry(indexOid);
+			MemoryContext oldcxt;
+
 			LockRelease(&tag, ExclusiveLock, false);
+			oldcxt = MemoryContextSwitchTo(TopTransactionContext);
+			e->covered = bms_add_member(e->covered, (int) bucket);
+			MemoryContextSwitchTo(oldcxt);
 			return;
 		}
-		if (got == LOCKACQUIRE_OK)
-		{
-			/*
-			 * Taken just now: give the index lock back before waiting on the
-			 * bucket, so the bucket's holder never waits for it, then start over.
-			 */
-			LockRelease(&indexTag, ExclusiveLock, false);
-			(void) LockAcquire(&tag, ExclusiveLock, false, false);
-			LockRelease(&tag, ExclusiveLock, false);
-			continue;
-		}
-		/* held since an earlier key: keep it, and wait on the bucket */
+
+		/*
+		 * Busy: hold the buckets the index lock covers, give it back, wait on
+		 * this bucket without holding it, and start over (#2396). The bucket's
+		 * holder then never waits for this transaction's index lock.
+		 */
+		unique_lock_cover_and_release(indexOid, &indexTag);
 		(void) LockAcquire(&tag, ExclusiveLock, false, false);
 		LockRelease(&tag, ExclusiveLock, false);
-		return;
 	}
 }
 

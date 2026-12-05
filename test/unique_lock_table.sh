@@ -33,6 +33,14 @@
 # costs no deadlock base did not have between those arms' writers of disjoint keys,
 # and holds when another transaction is inserting into the same partitions.
 #
+# Z2 was pinned as a regression (#2396): a transaction past its budget kept its index
+# lock while it waited on a bucket, so the bucket's holder, inserting any other key
+# into that index, waited for it, and the two deadlocked. Now such a transaction holds
+# the buckets of the keys its index lock covered, gives the lock back, and only then
+# waits. Z2 must commit both, as its heap control does. F, S and P prove the covered
+# keys stay locked across the wait, in a savepoint and through PREPARE, and that the
+# index flips back to its lock; C2 that only the index where it waited adds buckets.
+#
 # Usage:  test/unique_lock_table.sh [PG_CONFIG]
 # Written fresh for pgColumnar. The pytest twin is test/pytest/test_unique_lock_table.py,
 # with the same check names.
@@ -90,6 +98,18 @@ psql_run "CREATE TABLE pada (c1 int UNIQUE, c2 int UNIQUE, c3 int UNIQUE, c4 int
           INSERT INTO ku6 VALUES (0, 0);
           CREATE TABLE ku7 (id int PRIMARY KEY, v int) USING pgcolumnar;
           INSERT INTO ku7 VALUES (0, 0);
+          CREATE TABLE ku8 (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO ku8 VALUES (0, 0);
+          CREATE TABLE ku9 (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO ku9 VALUES (0, 0);
+          CREATE TABLE ku10 (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO ku10 VALUES (0, 0);
+          CREATE TABLE ku11 (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO ku11 VALUES (0, 0);
+          CREATE TABLE kd2 (id int UNIQUE DEFERRABLE INITIALLY DEFERRED, v int) USING pgcolumnar;
+          INSERT INTO kd2 VALUES (0, 0);
+          CREATE TABLE hku7 (id int PRIMARY KEY, v int);
+          INSERT INTO hku7 VALUES (0, 0);
           CREATE TABLE kprobe (id int PRIMARY KEY) USING pgcolumnar;
           INSERT INTO kprobe VALUES (-1);
           CREATE TABLE kc (k int, v int) USING pgcolumnar;
@@ -147,7 +167,11 @@ HELD="SELECT count(*) FILTER (WHERE objsubid = 103) || '|' ||
 # probe is granted a bucket, which a transaction counts against its budget even when
 # the probe rolls back, so at most 900 probes run in one transaction.
 psql_run "CREATE TABLE kbk (k int PRIMARY KEY, b int);
-          CREATE FUNCTION kb(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT b FROM kbk WHERE k = \$1';" >/dev/null
+          CREATE FUNCTION kb(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT b FROM kbk WHERE k = \$1';
+          CREATE FUNCTION kother(lo int, VARIADIC ks int[]) RETURNS int LANGUAGE sql STABLE AS
+            'SELECT min(k) FROM kbk WHERE k > \$1 AND b <> ALL (SELECT kb(x) FROM unnest(\$2) x)';
+          CREATE FUNCTION ksame(k0 int) RETURNS int LANGUAGE sql STABLE AS
+            'SELECT min(k) FROM kbk WHERE k > \$1 AND b = kb(\$1)';" >/dev/null
 fill_buckets() { # KEYS_SQL: a query of keys
 	local n
 	n="$(q "SELECT count(*) FROM ($1) s(k)")"
@@ -520,23 +544,25 @@ sess_sync b x4f >/dev/null
 check "an insert past its budget waiting on the bucket of a transaction that then inserts another key into that index does not deadlock it: both commit" \
 	"$_w|$(since a x4)|$(since b x4)|$(q "SELECT count(*) FROM ku5 WHERE id > 0")" "waited:103|ok|ok|3"
 
-# Z1, Z2: PINNED DEADLOCKS, not passes. b (T) inserts key 2 and stays open. a (L),
-# past its budget, inserts k1, which takes ku6's (ku7's) index lock, then kx, another
-# key in key 2's bucket, and waits on that bucket. b then inserts k2. Both arms end in
-# 40P01, one of the two aborted, and the other's two rows committed.
+# Z1, Z2: b (T) inserts key 2 and stays open. a (L), past its budget, inserts k1, which
+# takes ku6's (ku7's) index lock, then kx, another key in key 2's bucket, and waits on
+# that bucket. b then inserts k2.
 # Z1: k2 is in k1's bucket. Before the budget, a held that bucket for k1, so this was
 # already a deadlock there: the same as base, a false deadlock the buckets always had.
+# PINNED: it ends in 40P01, one of the two aborted, and the other's two rows committed.
 # Z2: k2 is in a bucket a never took. Before the budget nothing waited on a and both
-# committed. With the budget a holds the index lock, which covers k2's bucket too, so b
-# waits for a: a REGRESSION this design accepts (docs/limitations.md), pinned here so a
-# change to it is seen.
-zarm() { # TAG TABLE K1 KX K2 PAST_N
+# committed. With the budget a held the index lock, which covers k2's bucket too, so b
+# waited for a and the two deadlocked (#2396). Now, before a waits on a bucket, it takes
+# the buckets its index lock covered (k1's) as held locks and gives the index lock back,
+# so b's k2 does not wait: both commit, as on heap.
+zarm() { # TAG TABLE K1 KX K2 PAST_N [TRIES] -> waited:<class a waited on>|<outcome>|<rows>
+	local w
 	send b "\\echo <<$1>>"
 	send b "BEGIN; INSERT INTO $2 VALUES (2, -2);"
 	sess_sync b "$1d" >/dev/null
 	send a "\\echo <<$1>>"
 	send a "BEGIN; $(past pada "$6") INSERT INTO $2 VALUES (${3:-0}, -1); INSERT INTO $2 VALUES (${4:-0}, -1);"
-	waited a >/dev/null
+	w="$(waited a "${7:-200}")"
 	send b "INSERT INTO $2 VALUES (${5:-0}, -2);"
 	sess_sync b "$1i" >/dev/null
 	send b "COMMIT;"
@@ -547,6 +573,7 @@ zarm() { # TAG TABLE K1 KX K2 PAST_N
 	local ra rb
 	ra="$(since a "$1")"
 	rb="$(since b "$1")"
+	echo -n "$w|"
 	if [ "$ra" = 40P01 ] || [ "$rb" = 40P01 ]; then echo -n 40P01; else echo -n "$ra,$rb"; fi
 	echo "|$(q "SELECT count(*) FROM $2 WHERE id > 0")"
 }
@@ -554,10 +581,172 @@ read -r ZK1 ZKX ZK2A ZK2B <<<"$(q "WITH k AS (SELECT min(k) AS k1 FROM kbk WHERE
 	SELECT k1 || ' ' || (SELECT min(k) FROM kbk WHERE b = kb(2) AND k > 2) || ' ' ||
 	       (SELECT min(k) FROM kbk WHERE b = kb(k1) AND k > k1) || ' ' ||
 	       (SELECT min(k) FROM kbk WHERE b <> kb(2) AND b <> kb(k1) AND k > k1) FROM k")"
+_z="$(zarm z1 ku6 "$ZK1" "$ZKX" "$ZK2A" 19)"
 check "pinned, same as base (a false deadlock the buckets always had): an insert past its budget waiting on a bucket deadlocks with that bucket's holder inserting a key in the bucket of the waiter's earlier key" \
-	"$(zarm z1 ku6 "$ZK1" "$ZKX" "$ZK2A" 19)" "40P01|2"
-check "pinned regression against base: an insert past its budget, holding its index lock since an earlier key and waiting on a bucket, deadlocks with that bucket's holder inserting another key into the index" \
-	"$(zarm z2 ku7 "$ZK1" "$ZKX" "$ZK2B" 20)" "40P01|2"
+	"${_z#*|}" "40P01|2"
+check "an insert past its budget, holding its index lock since an earlier key and waiting on a bucket, does not deadlock with that bucket's holder inserting another key into the index: both commit, all four rows" \
+	"$(zarm z2 ku7 "$ZK1" "$ZKX" "$ZK2B" 20)" "waited:103|ok,ok|4"
+check "control: on heap, the same four inserts both commit, all four rows" \
+	"$(zarm z2h hku7 "$ZK1" "$ZKX" "$ZK2B" 25 30)" "waited:nothing|ok,ok|4"
+check "on a deferrable unique index, the same four inserts both commit, all four rows" \
+	"$(zarm z2d kd2 "$ZK1" "$ZKX" "$ZK2B" 24)" "waited:103|ok,ok|4"
+
+# F: what the index lock protected stays protected across the waits, and the index
+# flips back to its lock. d holds k4's bucket, b key 2's. a, past its budget, inserts
+# f1 and then fx, in key 2's bucket, in ONE statement, so f1's row is still in a's
+# private buffer, where another inserter's btree check cannot see it. fx waits on b.
+# c inserts f1 meanwhile: it must wait, on f1's bucket, which a took before it gave
+# the index lock back. Once b commits, a inserts f3 and must hold the index lock again
+# and no bucket but f1's. Then a inserts f6 and f5, in k4's bucket, in one statement:
+# f5 waits on d, and e, inserting f6 meanwhile, must wait on f6's bucket too, though
+# a took the index lock again after its first wait. Every key is in its own bucket.
+for s in c d e; do sess_open "$s"; done
+read -r F1 FX F3 F4 F6 F5 <<<"$(q "WITH a AS (SELECT kother(2, 2) AS f1, ksame(2) AS fx),
+	b AS (SELECT *, kother(f1, 2, f1) AS f3 FROM a), c AS (SELECT *, kother(f3, 2, f1, f3) AS f4 FROM b),
+	d AS (SELECT *, kother(f4, 2, f1, f3, f4) AS f6 FROM c)
+	SELECT f1 || ' ' || fx || ' ' || f3 || ' ' || f4 || ' ' || f6 || ' ' || ksame(f4) FROM d")"
+ONIDX="SELECT count(*) FILTER (WHERE objsubid = 103) || '|' ||
+              count(*) FILTER (WHERE objsubid = 113 AND mode = 'ExclusiveLock')
+         FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'"
+for s in a b c d e; do send "$s" "\\echo <<f>>"; done
+send b "BEGIN; INSERT INTO ku8 VALUES (2, -2);"
+sess_sync b fb1 >/dev/null
+send d "BEGIN; INSERT INTO ku8 VALUES (${F4:-0}, -4);"
+sess_sync d fd1 >/dev/null
+send a "BEGIN; $(past pada 21) INSERT INTO ku8 VALUES (${F1:-0}, -1), (${FX:-0}, -1);"
+_fa="$(waited a)"
+send c "INSERT INTO ku8 VALUES (${F1:-0}, -3);"
+_fc="$(waited c)"
+send b "COMMIT;"
+sess_sync b fb2 >/dev/null
+sess_sync a fa1 >/dev/null
+send a "INSERT INTO ku8 VALUES (${F3:-0}, -1);"
+send a "SELECT 'held ' || ($ONIDX AND classid = 'ku8_pkey'::regclass::oid);"
+sess_sync a fa2 >/dev/null
+_ff="$(sed -n "/^<<f>>\$/,\$p" "$W/a.out" | sed -n 's/^held //p' | tail -1)"
+send a "INSERT INTO ku8 VALUES (${F6:-0}, -1), (${F5:-0}, -1);"
+_fa2="$(waited a)"
+send e "INSERT INTO ku8 VALUES (${F6:-0}, -5);"
+_fe="$(waited e)"
+send d "COMMIT;"
+sess_sync d fd2 >/dev/null
+sess_sync a fa3 >/dev/null
+send a "COMMIT;"
+send a "SELECT 'after ' || count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory';"
+sess_sync a fa4 >/dev/null
+sess_sync c fc >/dev/null
+sess_sync e fe >/dev/null
+check "while an insert past its budget waits on a bucket, an insert of its earlier key, still in its buffer, waits on that key's bucket, then fails with 23505" \
+	"$_fa|$_fc|$(since c f)" "waited:103|waited:103|23505"
+check "after that wait, the next key past the budget takes the index lock again, and the transaction holds no bucket there but its earlier key's" \
+	"$_ff" "1|1"
+check "a second wait in that index protects the keys inserted under the retaken index lock: an insert of one waits on its bucket, then fails with 23505" \
+	"$_fa2|$_fe|$(since e f)" "waited:103|waited:103|23505"
+_fafter="$(sed -n "/^<<f>>\$/,\$p" "$W/a.out" | sed -n 's/^after //p' | tail -1)"
+check "and all three writers commit, each key once, and after COMMIT the waiter holds no advisory lock" \
+	"$(since a f)|$(since b f)|$(since d f)|$_fafter|$(q "SELECT count(*) || ':' || count(DISTINCT id) FROM ku8 WHERE id > 0")" \
+	"ok|ok|ok|0|7:7"
+
+# S: Z2 with the wait in a savepoint. a inserts s1 (taking ku9's index lock), then in a
+# savepoint sx, in key 2's bucket, and waits on b; b then inserts s2, in a third
+# bucket, and must not wait. After ROLLBACK TO the savepoint, s1's bucket, which a took
+# before its wait, and the index lock, taken again for sx, are both still held.
+read -r S1 SX S2 <<<"$(q "SELECT kother(2, 2) || ' ' || ksame(2) || ' ' || kother(kother(2, 2), 2, kother(2, 2))")"
+for s in a b; do send "$s" "\\echo <<s>>"; done
+send b "BEGIN; INSERT INTO ku9 VALUES (2, -2);"
+sess_sync b sb1 >/dev/null
+send a "BEGIN; $(past pada 22) INSERT INTO ku9 VALUES (${S1:-0}, -1); SAVEPOINT s; INSERT INTO ku9 VALUES (${SX:-0}, -1);"
+_sa="$(waited a)"
+# queued behind a's wait, so if a is the one aborted it lets go of what b waits on
+send b "INSERT INTO ku9 VALUES (${S2:-0}, -2);"
+send b "COMMIT;"
+send a "ROLLBACK TO SAVEPOINT s;"
+send a "SELECT 'held ' || ($ONIDX AND classid = 'ku9_pkey'::regclass::oid);"
+send a "COMMIT;"
+sess_sync b sb3 >/dev/null
+sess_sync a sa2 >/dev/null
+_sheld="$(sed -n "/^<<s>>\$/,\$p" "$W/a.out" | sed -n 's/^held //p' | tail -1)"
+check "in a savepoint, an insert past its budget waiting on a bucket does not deadlock with its holder inserting another key, and after ROLLBACK TO the earlier key's bucket and the index lock are still held" \
+	"$_sa|$(since a s)|$(since b s)|$_sheld|$(q "SELECT count(*) FROM ku9 WHERE id > 0")" \
+	"waited:103|ok|ok|1|1|3"
+
+# P: after such a wait, a prepares. Its earlier key's bucket passes to the prepared
+# transaction: c's insert of p1 waits on it until COMMIT PREPARED, then fails with 23505.
+read -r P1 PX <<<"$(q "SELECT kother(2, 2) || ' ' || ksame(2)")"
+for s in a b c; do send "$s" "\\echo <<p>>"; done
+send b "BEGIN; INSERT INTO ku10 VALUES (2, -2);"
+sess_sync b pb1 >/dev/null
+send a "BEGIN; $(past pada 23) INSERT INTO ku10 VALUES (${P1:-0}, -1), (${PX:-0}, -1);"
+_pa="$(waited a)"
+send b "COMMIT;"
+sess_sync b pb2 >/dev/null
+send a "PREPARE TRANSACTION 'ult_p';"
+sess_sync a pa1 >/dev/null
+send c "SET lock_timeout = '20s'; INSERT INTO ku10 VALUES (${P1:-0}, -3);"
+_pc="$(waited c)"
+psql_run "COMMIT PREPARED 'ult_p';" >/dev/null 2>&1
+sess_sync c pc >/dev/null
+send c "RESET lock_timeout;"
+check "a prepared transaction that waited past its budget keeps its earlier key's bucket: an insert of that key waits on it until COMMIT PREPARED, then fails with 23505" \
+	"$_pa|$(since a p)|$_pc|$(since c p)|$(q "SELECT count(*) FROM ku10 WHERE id = ${P1:-0}")" \
+	"waited:103|ok|waited:103|23505|1"
+
+# W: taking a covered bucket must WAIT for an inserter passing through it (#2399
+# review). a, past its budget, inserts wk under ku11's index lock and is then held
+# mid-statement by ult_hold (2378), wk still in its private buffer. c, inside its
+# budget and paused by pgcolumnar.unique_lock_hold_ms, takes wk's bucket and sits
+# before its probe of the index lock. d holds wm's bucket with another key of it. Released, a inserts wm, finds
+# its bucket busy and converts: it must wait on wk's bucket until c's probe fails and c
+# gives it back. Had it skipped that bucket, c's probe would find the index lock free and
+# c would commit a second wk.
+read -r WK WH WM <<<"$(q "SELECT kother(2, 2) || ' ' || kother(kother(2, 2), 2, kother(2, 2)) || ' ' ||
+	kother(kother(kother(2, 2), 2, kother(2, 2)), 2, kother(2, 2), kother(kother(2, 2), 2, kother(2, 2)))")"
+WKB="$(q "SELECT kb(${WK:-0})")"
+WY="$(q "SELECT ksame(${WM:-0})")"
+for s in a c d; do send "$s" "\\echo <<w>>"; done
+send d "BEGIN; INSERT INTO ku11 VALUES (${WY:-0}, -4);"
+sess_sync d wd1 >/dev/null
+send h "SELECT pg_advisory_lock(2378);"
+sess_sync h wh1 >/dev/null
+send a "BEGIN; $(past pada 27) INSERT INTO ku11 VALUES (${WK:-0}, -1), (${WH:-0}, ult_hold(-1)), (${WM:-0}, -1);"
+_wh="$(holding a 2378)"
+send c "SET pgcolumnar.unique_lock_hold_ms = 6000; INSERT INTO ku11 VALUES (${WK:-0}, -3);"
+_wp="$(pausing c)"
+send h "SELECT pg_advisory_unlock(2378);"
+sess_sync h wh2 >/dev/null
+_wk="no"
+for _i in $(seq 1 100); do
+	if [ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+	          WHERE a.application_name = 'ult_a' AND NOT l.granted AND l.locktype = 'advisory'
+	            AND l.objsubid = 103 AND l.objid = ${WKB:-0}")" = 1 ]; then _wk=yes; break; fi
+	sleep 0.05
+done
+# c, its probe failed, must now wait on wk's bucket, which a holds. Had a skipped
+# that bucket, c's probe would pass. Its unique check would then find a's index entry
+# for wk and wait on a's transaction (#2390), not on the bucket.
+_wc="hung"
+for _i in $(seq 1 300); do
+	_wc="$(q "SELECT CASE WHEN a.state = 'idle' THEN 'done'
+	                  WHEN EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted
+	                                 AND l.locktype = 'advisory' AND l.objsubid = 103
+	                                 AND l.objid = ${WKB:-0}) THEN 'waited:103'
+	                  WHEN EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted
+	                                 AND l.locktype = 'transactionid') THEN 'waited:xid' ELSE 'hung' END
+	          FROM pg_stat_activity a WHERE a.application_name = 'ult_c'")"
+	[ "$_wc" = hung ] || break
+	sleep 0.05
+done
+send d "COMMIT;"
+sess_sync d wd2 >/dev/null
+sess_sync a wa1 >/dev/null
+send a "COMMIT;"
+sess_sync a wa2 >/dev/null
+sess_sync c wc2 >/dev/null
+send c "RESET pgcolumnar.unique_lock_hold_ms;"
+check "premise: the inserter past its budget was held mid-statement, and the inserter inside its budget paused holding the earlier key's bucket" \
+	"$_wh|$_wp" "yes|yes"
+check "converting before a wait, an insert past its budget waits on a covered bucket that an inserter inside its budget holds before its probe, whose probe then fails, and that inserter waits on the bucket and fails with 23505: one row of the key" \
+	"$_wk|$_wc|$(since a w)|$(since c w)|$(q "SELECT count(*) FROM ku11 WHERE id = ${WK:-0}")" "yes|waited:103|ok|23505|1"
 
 # C1: the budget holds under concurrency. b inserts one key into each of the 64
 # partitions of kci (empty, partitioned as ki), inside its budget, and stays open. a spends its budget, then inserts
@@ -583,6 +772,41 @@ sess_sync a c1e >/dev/null
 sess_sync b c1e >/dev/null
 check "an insert past its budget into 64 primary-key partitions that another open transaction inserted into stays within the lock table" \
 	"$_c1" "ok|ok"
+
+# C2: the buckets a wait adds are bounded too. b again holds a key in each partition of
+# kci. a spends its budget and inserts the same keys as C1, all of partition 0's last,
+# then kw, a key in b's bucket there, and waits on b. Only partition 0's index lock is
+# given back for that wait, so only the N0 buckets it covered there are taken, N0 read
+# from kbk. Taking them in every partition a holds the index lock of would take each
+# partition's buckets.
+N0="$(q "SELECT count(DISTINCT b) FROM kbk WHERE k < $ROWS AND k % $ROWS BETWEEN 1 AND 139 AND b <> kb(0)")"
+check "premise: C1's keys in partition 0 cover between 1 and 127 buckets, and partition 0 has another key in the open transaction's key's bucket" \
+	"$(q "SELECT CASE WHEN ${N0:-0} BETWEEN 1 AND 127 THEN 'yes' ELSE 'no: ${N0:-0}' END || '|' ||
+	             CASE WHEN EXISTS (SELECT FROM kbk WHERE k > 0 AND k < $ROWS AND b = kb(0) AND k % $ROWS NOT BETWEEN 1 AND 139)
+	                  THEN 'yes' ELSE 'no' END")" "yes|yes"
+KW="$(q "SELECT min(k) FROM kbk WHERE k > 0 AND k < $ROWS AND b = kb(0) AND k % $ROWS NOT BETWEEN 1 AND 139")"
+send a "\\echo <<c2>>"
+send b "\\echo <<c2>>"
+send b "BEGIN; INSERT INTO kci SELECT p * $ROWS, -2 FROM generate_series(0, $((PARTS - 1))) p;"
+sess_sync b c2b >/dev/null
+send a "BEGIN; $(past pada 26) INSERT INTO kci SELECT k, -1 FROM (
+	SELECT k, (k < $ROWS)::int AS o FROM kbk
+	 WHERE k < $TOTAL AND k % $ROWS BETWEEN 1 AND 139 AND b <> kb((k / $ROWS) * $ROWS)
+	UNION ALL SELECT ${KW:-0}, 2) s ORDER BY o, k;"
+_cw="$(waited a)"
+send b "COMMIT;"
+sess_sync b c2c >/dev/null
+send a "SELECT 'held ' || ($HELD) || '|' || (SELECT count(*) FILTER (WHERE l.classid = 'kci_0_pkey'::regclass::oid) || '|' ||
+	                                         count(*) FILTER (WHERE l.classid <> 'kci_0_pkey'::regclass::oid)
+	   FROM pg_locks l JOIN pg_index i ON i.indexrelid = l.classid
+	  WHERE l.pid = pg_backend_pid() AND l.locktype = 'advisory' AND l.objsubid = 103
+	    AND i.indrelid::regclass::text LIKE 'kci\\_%');"
+send a "ROLLBACK;"
+sess_sync a c2a >/dev/null
+_cheld="$(sed -n "/^<<c2>>\$/,\$p" "$W/a.out" | sed -n 's/^held //p' | tail -1)"
+check "an insert past its budget into 64 partitions that waits in the last one holds, beyond its 1024 buckets, only those its index lock there covered, and one index lock per partition" \
+	"$_cw|$(since a c2)|$_cheld" \
+	"waited:103|ok|$((1024 + ${N0:-0}))|64|0|${N0:-0}|0"
 
 # J8: a NULL key takes no lock, past the budget or not, so a second NULL never waits.
 send a "\\echo <<j8>>"
@@ -651,7 +875,7 @@ check "CREATE UNIQUE INDEX CONCURRENTLY validating a key that an inserter past i
 	"$_w|$(since x j9)|$(since t j9)|$(q "SELECT indisvalid FROM pg_index WHERE indexrelid = 'kc_u'::regclass")|$(q "SELECT count(*) FROM kc WHERE k = 9001")" \
 	"waited:113|23505|ok|f|2"
 
-for s in a b h g x w t; do sess_close "$s"; done
+for s in a b c d e h g x w t; do sess_close "$s"; done
 check "each contested key has one row, the first inserter's" \
 	"$(q "SELECT (SELECT count(*) - count(DISTINCT id) FROM ku) || '|' || (SELECT count(*) - count(DISTINCT id) FROM kd)
 	             || '|' || (SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM ku WHERE id < 10)

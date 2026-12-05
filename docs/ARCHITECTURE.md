@@ -364,7 +364,10 @@ combining columns, and mapping into a bounded number of buckets per index
 into a further index holds that index's lock (class 113) in `ExclusiveLock` and
 only probes the key's bucket, while an insert inside the budget holds the bucket
 and probes the index lock in `RowShareLock`. Holding one before probing the other
-orders two inserters of one key across the two paths (#2377). Valid unique
+orders two inserters of one key across the two paths (#2377). Past the budget, an
+insert never waits on a bucket while holding the index lock: it first holds the
+buckets of the keys that lock covered, gives it back, and takes it again for its
+next key (#2396). Valid unique
 indexes, immediate or deferrable, are handled, including multi-column, partial
 (predicate evaluated per row), and expression indexes; an index whose operator
 class is not provably the type default, or whose key type has no hash proc, falls
