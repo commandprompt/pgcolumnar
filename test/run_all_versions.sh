@@ -136,6 +136,7 @@ SUITES=(
 	iceberg_name_mapping
 	iceberg_name_mapping_memory
 	iceberg_objstore
+	iceberg_pos_delete_memory
 	iceberg_rest
 	iceberg_rest_scan
 	iceberg_rest_server

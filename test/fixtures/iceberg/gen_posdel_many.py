@@ -23,7 +23,8 @@
 #
 # The oracle (expected_posmany.json) is the 256 rows minus posdel-a's deletes of
 # ordinals 0 and k in each file, and the counts the scan's DEBUG1 lines report:
-# one index build over every row, one group per normalized path, and per data
+# one index build over every row, one group per normalized path that names a
+# data file (rows naming none are read and dropped, #2126), and per data
 # file only the rows naming it, found with one group-key comparison.
 import sys, os, json, shutil, hashlib
 import pyarrow as pa, pyarrow.parquet as pq
@@ -196,7 +197,10 @@ oracle = {
     "data_rows": NFILES * NROWS,
     "surviving_ids": [r[0] for r in survivors],
     "surviving_md5": hashlib.md5(surv_text.encode()).hexdigest(),
-    "index": {"builds": 1, "rows": len(all_rows), "paths": len(groups)},
+    # paths: the groups that keep rows, one per data file a row names; the s3://
+    # row and d99's name no data file, so they are read and not kept (#2126)
+    "index": {"builds": 1, "rows": len(all_rows),
+              "paths": len([k for k in groups if k in {bare(f) for f in range(NFILES)}])},
     # compared: group keys compared in the lookups, one per data file that has a
     # group when every key sits in its own bucket
     "probe": {"files": NFILES, "compared": sum(1 for n in per_file if n),
