@@ -56,7 +56,7 @@ library that is installed, set its variable on both `make` commands:
 | Variable | Leaves out |
 | --- | --- |
 | `PGC_WITHOUT_LZ4=1` | `liblz4`: the `lz4` codec, Parquet LZ4_RAW pages, and Arrow LZ4_FRAME bodies |
-| `PGC_WITHOUT_ZSTD=1` | `libzstd`: the `zstd` codec, Parquet ZSTD pages, and Arrow ZSTD bodies |
+| `PGC_WITHOUT_ZSTD=1` | `libzstd`: the `zstd` codec, Parquet ZSTD pages, Arrow ZSTD bodies, and Iceberg Avro files in `zstandard` |
 | `PGC_WITHOUT_BROTLI=1` | `libbrotlidec`: Parquet BROTLI pages |
 
 ```sh
@@ -75,8 +75,8 @@ A build without `liblz4` or `libzstd` behaves as follows:
   `pgcolumnar.column_chunk.block_codec` records 0 for them.
 - A chunk that a build with the library wrote is refused with SQLSTATE 0A000.
   The data is not lost: read it with a build that has the library.
-- A Parquet column, an `export_parquet` compression or an Arrow IPC body that
-  needs the library is refused with SQLSTATE 0A000.
+- A Parquet column, an `export_parquet` compression, an Arrow IPC body or an
+  Iceberg Avro file that needs the library is refused with SQLSTATE 0A000.
 
 A server configured `--with-zstd` or `--with-lz4` does not decide what the
 extension links. If `pkg-config` cannot find the library, for example because

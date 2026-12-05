@@ -12,7 +12,8 @@ These checks read the workflow text, as test_ci_builds_without_brotli.py does, a
 each step's shape: present once in its job, on PG 18 only, after the job's own corpus
 run, cleaning before it builds, setting its variable and not the other, running the
 suite after the variable, and refusing a library that still references the codec's
-symbols. The suite is matched by its name and the twin by its stem, never by a file of
+symbols. The steps without libzstd also run the Avro codec suite (#2384), whose arms
+read the installed module the same way. The suite is matched by its name and the twin by its stem, never by a file of
 the shell harness: the two harnesses must not reference each other (CONTEXT.md).
 
 Needs no cluster and no driver.
@@ -52,10 +53,10 @@ def steps(path=CI):
     return jobs
 
 
-def shape(job, var, runs, corpus):
+def shape(job, var, runs, corpus, also=None):
     """The faults of `job`'s step that sets `var`=1, as one string, or "none". `runs` is
     what the step must run, `corpus` what the job's own corpus step runs (the step must
-    come after it)."""
+    come after it), and `also` a second suite the step must run after the variable."""
     try:
         js = steps()[job]
     except (OSError, KeyError) as exc:
@@ -82,6 +83,11 @@ def shape(job, var, runs, corpus):
         faults.append(f"does not run {runs}")
     elif run < at:
         faults.append(f"runs {runs} before setting the variable")
+    if also is not None:
+        # a line that runs it, after the variable: the twin's count line names it too
+        runs_also = [ln for ln in s[max(at, 0):].splitlines() if also in ln and "WANT=" not in ln]
+        if not runs_also:
+            faults.append(f"does not run {also} after setting the variable")
     tail = s[run:] if run >= 0 else ""
     sym = re.escape(VARS[var])
     if not re.search(r"nm -D --undefined-only .*grep -q '" + sym + r"'.*\n.*\n\s+exit 1\n", tail):
@@ -96,9 +102,10 @@ SUITES_CORPUS = "- name: Run the suite matrix"
 def test_the_pytest_job_runs_the_twin_without_libzstd(expect):
     # The twin's stem, not its file name: this guard reads ci.yml and never runs the
     # twin, so it must not read to the corpus classifier as a file that drives it.
-    expect.text(shape("pytest-cluster", "PGC_WITHOUT_ZSTD", "test_zstd_lz4_optional", PYTEST_CORPUS), "none",
+    expect.text(shape("pytest-cluster", "PGC_WITHOUT_ZSTD", "test_zstd_lz4_optional", PYTEST_CORPUS,
+                      also="test_avro_codecs"), "none",
                 "the PG 18 pytest job runs the zstd/lz4 twin after its corpus, after make clean, "
-                "with PGC_WITHOUT_ZSTD=1 alone, and refuses a library that references ZSTD_")
+                "with PGC_WITHOUT_ZSTD=1 alone, runs the Avro codec twin too, and refuses a library that references ZSTD_")
 
 
 def test_the_pytest_job_runs_the_twin_without_liblz4(expect):
@@ -109,9 +116,10 @@ def test_the_pytest_job_runs_the_twin_without_liblz4(expect):
 
 def test_the_suites_job_runs_the_suite_without_libzstd(expect):
     # The suite's name and the matrix step's name, never the shell harness's files.
-    expect.text(shape("suites", "PGC_WITHOUT_ZSTD", "zstd_lz4_optional", SUITES_CORPUS), "none",
+    expect.text(shape("suites", "PGC_WITHOUT_ZSTD", "zstd_lz4_optional", SUITES_CORPUS,
+                      also="avro_codecs"), "none",
                 "the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, "
-                "with PGC_WITHOUT_ZSTD=1 alone, and refuses a library that references ZSTD_")
+                "with PGC_WITHOUT_ZSTD=1 alone, runs the Avro codec suite too, and refuses a library that references ZSTD_")
 
 
 def test_the_suites_job_runs_the_suite_without_liblz4(expect):

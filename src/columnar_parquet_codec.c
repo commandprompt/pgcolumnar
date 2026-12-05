@@ -77,6 +77,9 @@ snappy_raw_uncompress(const uint8 *in, size_t inlen, StringInfo out)
 			}
 			if (pos + len > inlen)
 				return false;
+			/* never past the stream's own length (#2124): see the copy below */
+			if ((uint64) out->len + len > ulen)
+				return false;
 			appendBinaryStringInfo(out, (const char *) in + pos, len);
 			pos += len;
 		}
@@ -112,6 +115,14 @@ snappy_raw_uncompress(const uint8 *in, size_t inlen, StringInfo out)
 			}
 			if (offset == 0 || offset > (uint32) out->len)
 				return false;
+			/*
+			 * NEVER PAST THE STREAM'S OWN LENGTH (#2124). Copies expand up to 64
+			 * bytes from 3, so a stream that lies about its length could write
+			 * about 21 times its size before the final comparison refused it.
+			 * The caller sized the buffer from that length, so stop there.
+			 */
+			if ((uint64) out->len + len > ulen)
+				return false;
 			/* copies may overlap, so copy byte by byte from the output so far */
 			for (i = 0; i < (int) len; i++)
 			{
@@ -122,6 +133,12 @@ snappy_raw_uncompress(const uint8 *in, size_t inlen, StringInfo out)
 		}
 	}
 	return (uint32) out->len == ulen;
+}
+
+bool
+PgColumnarSnappyRawUncompress(const uint8 *in, size_t inlen, StringInfo out)
+{
+	return snappy_raw_uncompress(in, inlen, out);
 }
 
 #if defined(HAVE_LIBZ) || defined(PGC_HAVE_ZSTD) || defined(PGC_HAVE_LZ4)

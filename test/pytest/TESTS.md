@@ -462,8 +462,9 @@ behaviour, the source of that number is named.
 - [414. test_parquet_codec_refusal.py: a Parquet codec this build cannot decode is refused by name](#414-test_parquet_codec_refusalpy-a-parquet-codec-this-build-cannot-decode-is-refused-by-name)
 - [415. test_parquet_brotli.py: BROTLI-compressed Parquet pages decode with libbrotlidec, and a build without it refuses them by name](#415-test_parquet_brotlipy-brotli-compressed-parquet-pages-decode-with-libbrotlidec-and-a-build-without-it-refuses-them-by-name)
 - [416. test_ci_builds_without_brotli.py: CI runs the BROTLI suite against a build without libbrotlidec](#416-test_ci_builds_without_brotlipy-ci-runs-the-brotli-suite-against-a-build-without-libbrotlidec)
-- [417. test_zstd_lz4_optional.py: zstd and lz4 are optional, and a build without them stores chunks uncompressed and refuses what needs them](#417-test_zstd_lz4_optionalpy-zstd-and-lz4-are-optional-and-a-build-without-them-stores-chunks-uncompressed-and-refuses-what-needs-them)
-- [418. test_ci_builds_without_zstd_lz4.py: CI runs the zstd/lz4 suite against a build without each library](#418-test_ci_builds_without_zstd_lz4py-ci-runs-the-zstdlz4-suite-against-a-build-without-each-library)
+- [417. test_avro_codecs.py: Avro manifests in snappy and zstandard, bounded](#417-test_avro_codecspy-avro-manifests-in-snappy-and-zstandard-bounded)
+- [418. test_zstd_lz4_optional.py: zstd and lz4 are optional, and a build without them stores chunks uncompressed and refuses what needs them](#418-test_zstd_lz4_optionalpy-zstd-and-lz4-are-optional-and-a-build-without-them-stores-chunks-uncompressed-and-refuses-what-needs-them)
+- [419. test_ci_builds_without_zstd_lz4.py: CI runs the zstd/lz4 suite against a build without each library](#419-test_ci_builds_without_zstd_lz4py-ci-runs-the-zstdlz4-suite-against-a-build-without-each-library)
 
 ## 1. How to read a test in here
 
@@ -18286,7 +18287,67 @@ Removal proof: `ci.yml` as `a29dc21d` had it reddens both job checks, because ne
 | `test_the_suites_job_runs_the_suite_without_libbrotlidec` | the PG 18 suites job runs parquet_brotli.sh after its matrix, after make clean, with PGC_WITHOUT_BROTLI=1, and refuses a linked library |
 | `test_the_reader_finds_both_jobs` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |
 
-## 417. test_zstd_lz4_optional.py: zstd and lz4 are optional, and a build without them stores chunks uncompressed and refuses what needs them
+## 417. test_avro_codecs.py: Avro manifests in snappy and zstandard, bounded
+
+The twin of `test/avro_codecs.sh`, with the same 45 check names, plus the shell's two skip names (#2124, part 1). Iceberg writers compress manifests with an Avro codec, and Java Iceberg writes `snappy` or `zstandard` when `write.manifest.compression-codec` asks for them. The reader decoded only `null` and `deflate`, so such a table could not be read. `test/gen_avro_codec.py` re-encodes the committed pyiceberg manifest and manifest list block by block and decodes each file back with an independent decoder. Decoding is judged by md5 over every column against the committed file, for `read_avro_manifest`, `read_manifest_list` and a whole table through `iceberg_scan`. Java Iceberg 1.12's own manifests, from `test/fixtures/java_avro_codecs/`, are judged against their `null` re-encodings. Their zstd frames state no content size, so they take the streamed path. Whether the build has libzstd is read from the installed module, which references `ZSTD_decompress` only then. A premise ties that to how the build reads a ZSTD Parquet page, and the table arms' data files are rewritten uncompressed, so every arm runs in a build without libzstd too (#2384 review, B1).
+
+snappy's CRC32 is big-endian over the decoded bytes, and a flipped CRC, the right CRC little-endian and a CRC of the compressed bytes are each XX001. No buffer is sized from a length the bytes cannot back. A snappy length past the format's 64/3 bound is XX001. A snappy length or a zstd stated size of 512 MiB, past the 256 MiB block limit and below palloc's 1 GiB, is 54000. A snappy stream that writes past its own length stops there, by copy or by literal. A block of exactly 256 MiB decodes in each codec. libzstd allocates the window a frame names, outside palloc: a 2^27 window, as libzstd names at level 22 when streaming, reads, and a 2^28 window is refused XX001. So a zstd block costs at most 256 MiB plus 128 MiB. Blocks holding no object count toward the 1 GiB total, and the peak-memory arms hold one block at a time. `bzip2` is refused with 0A000 naming the codec and the file, and so is `zstandard` without libzstd.
+
+Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's reader reddens 36. Dropping snappy's CRC check reddens the 3 CRC arms, and comparing only its low 16 bits reddens the flipped-CRC arm, which flips a high bit. Comparing it little-endian, or over the compressed bytes, reddens every snappy read and the one wrong-CRC arm it now accepts. Dropping or loosening the 64/3 bound, dropping the snappy block limit, the decoder's stop at the stream length for copies or for literals, or the exact-size snappy buffer each reddens its own arm, the last three by peak memory (+216924 kB, +207300 kB and 318068 kB; head: 11056 kB, 102960 kB and 187400 kB). Refusing exactly 256 MiB, in snappy or in a zstd stated size, reddens that codec's exact-limit arm. Not checking zstd's stated size reddens the 1 TiB and 512 MiB arms, and so does sizing the buffer from the frame. Raising the stated bound to palloc's limit reddens only the 512 MiB arm. Not stopping zstd's output at the block limit reddens the overrun arm and its peak. Capping the window at 2^23 reddens the 2^27 read and the 2^27 overrun, and raising it to 2^31 reddens the 2^28 refusal. Dropping the cap survives, because 2^27 is libzstd's default. Not counting snappy and zstd blocks toward the total reddens the 4 total arms. Keeping each block's buffer reddens the two 9-block peaks (over 1.1 GB). Leaving the file out of the refusal reddens the 2 bzip2 arms. Removing the streamed decoder's own truncation check survives: libzstd's walk over the block headers refuses a cut frame first.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_committed_fixtures_are_present` | premise: the committed manifest fixture is not empty |
+| `test_pyarrow_is_present` | premise: pyarrow has the snappy codec the generator uses |
+| `test_the_committed_manifest_decodes_to_the_oracle_count` | premise: the committed deflate manifest decodes to the oracle's entry count |
+| `test_the_generator_round_trips_every_manifest` | premise: the generator wrote every re-encoded manifest and decoded each back to the source blocks |
+| `test_re_encoding_keeps_the_content` | premise: the re-encoded null and deflate copies read as the committed manifest, so re-encoding keeps the content |
+| `test_a_snappy_manifest_reads` | a snappy manifest reads as the deflate one |
+| `test_a_snappy_manifest_list_reads` | a snappy manifest list reads as the deflate one |
+| `test_a_zstandard_manifest_reads` | a zstandard manifest reads as the deflate one (refused 0A000 naming the codec and file without libzstd) |
+| `test_a_zstandard_manifest_list_reads` | a zstandard manifest list reads as the deflate one (refused 0A000 naming the codec and file without libzstd) |
+| `test_a_zstandard_block_of_two_frames_reads` | a zstandard block of two concatenated frames reads as one block (refused without libzstd) |
+| `test_a_zstandard_frame_with_no_stated_size_reads` | a zstandard frame that states no content size reads as the deflate one (refused without libzstd) |
+| `test_a_zstandard_frame_naming_a_2_27_window_reads` | a zstandard frame naming a 2^27-byte window, as libzstd's level 22 writes, reads as the deflate one (refused without libzstd) |
+| `test_the_module_probe_agrees_with_parquet` | premise: the module references libzstd exactly when it reads a ZSTD Parquet page |
+| `test_the_table_data_is_rewritten_uncompressed` | premise: the generator rewrote each table's data files uncompressed and read them back |
+| `test_the_deflate_table_reads_its_rows` | premise: the deflate table reads its 3 rows through iceberg_scan |
+| `test_a_snappy_table_reads` | a table whose manifest list and manifest are snappy reads as the deflate table |
+| `test_a_zstandard_table_reads` | a table whose manifest list and manifest are zstandard reads as the deflate table (refused without libzstd) |
+| `test_the_java_manifests_hold_their_entries` | premise: Java's manifests re-encode to null with 700, 1, 700 and 1 entries |
+| `test_the_java_frame_facts` | premise: Java's snappy CRCs are big-endian over the decoded bytes, and its zstd blocks are one frame each stating no content size |
+| `test_javas_700_entry_snappy_manifest_reads` | Java Iceberg's 700-entry snappy manifest reads as its null re-encoding |
+| `test_javas_1_entry_snappy_manifest_reads` | Java Iceberg's 1-entry snappy manifest reads as its null re-encoding |
+| `test_javas_700_entry_zstandard_manifest_reads` | Java Iceberg's 700-entry zstandard manifest reads as its null re-encoding (refused without libzstd) |
+| `test_javas_1_entry_zstandard_manifest_reads` | Java Iceberg's 1-entry zstandard manifest reads as its null re-encoding (refused without libzstd) |
+| `test_a_flipped_snappy_crc_is_refused` | a snappy block whose CRC is flipped is refused XX001 |
+| `test_a_little_endian_snappy_crc_is_refused` | a snappy block whose CRC is written little-endian is refused XX001 |
+| `test_a_snappy_crc_of_the_compressed_bytes_is_refused` | a snappy block whose CRC covers the compressed bytes is refused XX001 |
+| `test_a_snappy_claim_past_the_format_bound_is_refused` | a snappy length header claiming more than 64/3 of its compressed bytes is refused XX001 before decoding |
+| `test_empty_snappy_blocks_count_toward_the_total` | snappy blocks holding no object still count toward the 1 GiB total and are refused 54000 |
+| `test_a_zstd_frame_stating_a_huge_size_is_refused` | a zstd frame stating 1 TiB is refused 54000 before decoding, not sized from the frame (0A000 without libzstd) |
+| `test_a_zstd_frame_shorter_than_it_states_is_refused` | a zstd frame stating 100 bytes and holding 50 is refused XX001 (0A000 without libzstd) |
+| `test_a_zstd_frame_cut_before_its_last_block_is_refused` | a zstd frame stating no size that ends before its last block is refused XX001 (0A000 without libzstd) |
+| `test_a_zstd_frame_with_no_size_past_the_block_cap_is_refused` | a zstd frame stating no size that expands past AV_MAX_BLOCK is refused 54000 (0A000 without libzstd) |
+| `test_empty_zstd_blocks_count_toward_the_total` | zstd blocks holding no object still count toward the 1 GiB total and are refused 54000 (0A000 without libzstd) |
+| `test_a_zstd_frame_naming_a_2_28_window_is_refused` | a zstandard frame naming a 2^28-byte window, past the 2^27 limit, is refused XX001 (0A000 without libzstd) |
+| `test_a_snappy_block_of_exactly_the_block_limit_decodes` | a snappy block of exactly AV_MAX_BLOCK bytes decodes |
+| `test_a_zstd_block_of_exactly_the_block_limit_decodes` | a zstd block of exactly AV_MAX_BLOCK bytes decodes (refused 0A000 without libzstd) |
+| `test_a_snappy_claim_inside_the_window_is_refused_by_the_block_limit` | a snappy length header claiming 512 MiB, inside the 64/3 bound, is refused 54000 by the block limit |
+| `test_a_zstd_frame_stating_a_size_inside_the_window_is_refused` | a zstd frame stating 512 MiB, inside palloc's limit, is refused 54000 before decoding (0A000 without libzstd) |
+| `test_a_snappy_stream_past_its_claim_stops_there` | a snappy stream that writes past its length header is refused XX001 with peak memory under 64 MB |
+| `test_a_snappy_literal_past_its_claim_stops_there` | a snappy literal that runs past its length header is refused XX001 with peak memory under 170 MB |
+| `test_empty_snappy_blocks_keep_peak_memory_to_one_block` | refusing 9 empty snappy blocks of 128 MiB keeps peak memory under 256 MB |
+| `test_a_zstd_frame_past_the_block_cap_keeps_peak_memory_low` | refusing a zstd frame that grows past AV_MAX_BLOCK keeps peak memory under 320 MB (0A000 without libzstd) |
+| `test_empty_zstd_blocks_keep_peak_memory_to_one_block` | refusing 9 empty zstd blocks of 128 MiB keeps peak memory under 256 MB (0A000 without libzstd) |
+| `test_a_zstd_frame_with_a_2_27_window_keeps_peak_memory_bounded` | refusing a zstd frame naming a 2^27-byte window that grows past AV_MAX_BLOCK keeps peak memory under 448 MB (0A000 without libzstd) |
+| `test_a_bzip2_manifest_is_refused` | a bzip2 manifest is refused 0A000, naming the codec and the file |
+| `test_a_bzip2_manifest_list_is_refused` | a bzip2 manifest list is refused 0A000, naming the codec and the file |
+| `test_no_backend_died` | no backend died on any of these files |
+
+## 418. test_zstd_lz4_optional.py: zstd and lz4 are optional, and a build without them stores chunks uncompressed and refuses what needs them
 
 The twin of `test/zstd_lz4_optional.sh`, with the same 24 check names (#2385). The Makefile links libzstd and liblz4 when pkg-config finds them and defines the extension's own `PGC_HAVE_ZSTD` and `PGC_HAVE_LZ4`; `make PGC_WITHOUT_ZSTD=1` and `PGC_WITHOUT_LZ4=1` leave each out. The sources used to test PostgreSQL's `HAVE_LIBZSTD` and `HAVE_LIBLZ4`, which `pg_config.h` defines on every server configured `--with-zstd`/`--with-lz4`, so no build on such a server could leave them out. Where pkg-config lacked the library, the calls were compiled in anyway and the loader took them from the postgres binary's own libzstd. Every arm runs in both kinds of build. Whether each library is linked is read from the installed `.so`'s undefined dynamic symbols (`nm -D`), and the module must list a library as needed exactly when it references its symbols. A build with the library must decode; one without must store a table that asks for the codec uncompressed (`block_codec` 0) with the same rows, keep accepting the setting and the table option, refuse a chunk recorded with the codec with 0A000, refuse a Parquet ZSTD or LZ4_RAW column by name, refuse `export_parquet`'s codec, and refuse an Arrow IPC body in `read_arrow` and `import_arrow`, each with 0A000. The chunk arms are forged in the catalog: a table written uncompressed has its `pgcolumnar.column_chunk.block_codec` set to 3 or 2, which the reader dispatches on. Premises pin the kind: the module links libzstd unless `PGC_WITHOUT_ZSTD=1`, and liblz4 unless `PGC_WITHOUT_LZ4=1`, which CI's PG 18 steps set one at a time. A sweep fails if any source under `src/` or `objstore/` tests the server's macros on a preprocessor line. The files come from `test/craft_zstd_lz4_optional.py`.
 
@@ -18321,18 +18382,18 @@ Removal proof, in both harnesses on PG 18 cassert, each a `make clean` build, wi
 | `test_import_arrow_lz4_frame` | import_arrow stores an LZ4_FRAME body's rows, or refuses it with 0A000 without liblz4 |
 | `test_no_backend_crashed_in_the_zstd_lz4_suite` | no backend was terminated by a signal |
 
-## 418. test_ci_builds_without_zstd_lz4.py: CI runs the zstd/lz4 suite against a build without each library
+## 419. test_ci_builds_without_zstd_lz4.py: CI runs the zstd/lz4 suite against a build without each library
 
-A guard, with no cluster and no driver (#2385). Every other CI step links libzstd and liblz4, so four PG 18 steps in `ci.yml`, one per job and library, are the only place the refusal branch of `zstd_lz4_optional`'s arms runs. A step that lost its variable or its `make clean` would test a linked build that expects linked and stay green; a step that set both variables would hide a build that swapped the two libraries. For each job and variable, exactly one step must set it. That step must run on PG 18 only, after the job's own corpus run, with `make clean` before the variable, must not name the other variable, must run the suite after the variable, and must then refuse a library whose undefined symbols still include the codec's (`^ZSTD_` or `^LZ4`). The suite is matched by its name and the twin by its stem, never by a shell harness file.
+A guard, with no cluster and no driver (#2385). Every other CI step links libzstd and liblz4, so four PG 18 steps in `ci.yml`, one per job and library, are the only place the refusal branch of `zstd_lz4_optional`'s arms runs. A step that lost its variable or its `make clean` would test a linked build that expects linked and stay green; a step that set both variables would hide a build that swapped the two libraries. For each job and variable, exactly one step must set it. That step must run on PG 18 only, after the job's own corpus run, with `make clean` before the variable, must not name the other variable, must run the suite after the variable (and, without libzstd, the Avro codec suite of #2384 too), and must then refuse a library whose undefined symbols still include the codec's (`^ZSTD_` or `^LZ4`). The suite is matched by its name and the twin by its stem, never by a shell harness file.
 
-Removal proof: main's `ci.yml` reddens all four step checks. Dropping the variable from a step, dropping `make clean`, moving a step to PG 17, letting the library check pass, running the suite before the variable, or checking the other library's symbols each reddens that step's check. Setting both variables in one step reddens both of that job's checks.
+Removal proof: main's `ci.yml` reddens all four step checks. Dropping the variable from a step, dropping `make clean`, moving a step to PG 17, letting the library check pass, running the suite before the variable, or checking the other library's symbols each reddens that step's check. Setting both variables in one step reddens both of that job's checks. Dropping the Avro codec suite or twin from a step without libzstd reddens that step's check.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_the_pytest_job_runs_the_twin_without_libzstd` | the PG 18 pytest job runs the zstd/lz4 twin after its corpus, after make clean, with PGC_WITHOUT_ZSTD=1 alone, and refuses a library that references ZSTD_ |
+| `test_the_pytest_job_runs_the_twin_without_libzstd` | the PG 18 pytest job runs the zstd/lz4 twin after its corpus, after make clean, with PGC_WITHOUT_ZSTD=1 alone, runs the Avro codec twin too, and refuses a library that references ZSTD_ |
 | `test_the_pytest_job_runs_the_twin_without_liblz4` | the PG 18 pytest job runs the zstd/lz4 twin after its corpus, after make clean, with PGC_WITHOUT_LZ4=1 alone, and refuses a library that references LZ4 |
-| `test_the_suites_job_runs_the_suite_without_libzstd` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_ZSTD=1 alone, and refuses a library that references ZSTD_ |
+| `test_the_suites_job_runs_the_suite_without_libzstd` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_ZSTD=1 alone, runs the Avro codec suite too, and refuses a library that references ZSTD_ |
 | `test_the_suites_job_runs_the_suite_without_liblz4` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_LZ4=1 alone, and refuses a library that references LZ4 |
 | `test_the_step_reader_finds_both_jobs_for_zstd_lz4` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |
