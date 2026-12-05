@@ -352,6 +352,7 @@ extern bool pgcolumnar_enable_index_fetch_penalty;	/* price a columnar index sca
 /* issue #5: concurrent unique-key insert serialization */
 extern bool pgcolumnar_enable_unique_lock;	/* serialize same-key inserters */
 extern int pgcolumnar_unique_lock_buckets;	/* advisory-lock buckets per index */
+extern int	pgcolumnar_unique_lock_hold_ms;	/* dev/test: pause between a key's two locks (#2377) */
 
 /* -------------------------------------------------------------------------
  * Metapage (spec 3)
@@ -1338,6 +1339,15 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  * such transaction and for no other probe. See columnar_row_lock.c.
  */
 #define PGCOLUMNAR_LOCKCLASS_ROW_STORAGE	112
+
+/*
+ * The unique-key lock of a whole index (#2377). Past its transaction's budget of
+ * class-103 buckets, an insert holds it in ExclusiveLock to transaction end instead
+ * of a new bucket, and probes the key's bucket. Inside the budget an insert holds the
+ * bucket and probes this in RowShareLock, as does a waiter for a key. See
+ * columnar_unique.c.
+ */
+#define PGCOLUMNAR_LOCKCLASS_UNIQUE_INDEX	113
 
 /* -------------------------------------------------------------------------
  * concurrent unique-key insert serialization (pgcolumnar_unique.c, issue #5)
