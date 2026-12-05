@@ -469,6 +469,7 @@ behaviour, the source of that number is named.
 - [421. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks](#421-test_row_lock_tablepy-a-bulk-delete-or-update-over-many-columnar-partitions-holds-a-bounded-number-of-row-locks)
 - [422. test_zstd_lz4_optional.py: zstd and lz4 are optional, and a build without them stores chunks uncompressed and refuses what needs them](#422-test_zstd_lz4_optionalpy-zstd-and-lz4-are-optional-and-a-build-without-them-stores-chunks-uncompressed-and-refuses-what-needs-them)
 - [423. test_ci_builds_without_zstd_lz4.py: CI runs the zstd/lz4 suite against a build without each library](#423-test_ci_builds_without_zstd_lz4py-ci-runs-the-zstdlz4-suite-against-a-build-without-each-library)
+- [424. test_iceberg_time_travel.py: Iceberg time travel by snapshot id, time, branch and tag](#424-test_iceberg_time_travelpy-iceberg-time-travel-by-snapshot-id-time-branch-and-tag)
 
 ## 1. How to read a test in here
 
@@ -18548,3 +18549,32 @@ Removal proof: main's `ci.yml` reddens all four step checks. Dropping the variab
 | `test_the_suites_job_runs_the_suite_without_libzstd` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_ZSTD=1 alone, runs the Avro codec suite too, and refuses a library that references ZSTD_ |
 | `test_the_suites_job_runs_the_suite_without_liblz4` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_LZ4=1 alone, and refuses a library that references LZ4 |
 | `test_the_step_reader_finds_both_jobs_for_zstd_lz4` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |
+
+## 424. test_iceberg_time_travel.py: Iceberg time travel by snapshot id, time, branch and tag
+
+The twin of `test/iceberg_time_travel.sh`, with the same 84 check names (#2113). `iceberg_scan`, `iceberg_data_files` and both forms of `iceberg_rest_scan` take a last argument that picks the snapshot: `snapshot_id bigint`, `as_of timestamptz` or `ref text`; the `pgcolumnar_iceberg` foreign table takes the same three as options, at most one. The checks follow the plan on #2113 (decisions D1 to D8, arms A1 to A48). The fixture is `test/fixtures/iceberg/warehouse_tt`, written once by `gen_iceberg_timetravel.py` with pyiceberg and committed with its data files: S1 and S2 append, the branch `audit` commits Sb (in `snapshots`, not in `snapshot-log`), a schema change renames `name` and `k`, re-adds both under new field ids, drops `gone` and adds `p`, the default spec becomes identity on the new `p` and `k`, S3 appends and S4 deletes copy-on-write; the tag `v1` is on S1. `gen_iceberg_timetravel_variants.py` writes the hand-edited variants at test time beside the relocated copy: dangling, nolog, norefs, skew (a non-monotonic log with a tie), nomlist, pre2000, a rollback table (log S1, S2, S1), and one variant per XX001 corruption. A column bound through the wrong schema reads another field's values, so the schema arms read values, not only errors.
+
+The arms pin: the selected snapshot's rows and files (A1, A21, A22); `as_of` from `snapshot-log`, greatest time at or before it, first on a tie, floored to the millisecond toward minus infinity (A3 to A11, A40 to A42); a tag through the snapshot's schema and a branch through the current one (A12 to A14, A44 to A46), a dropped column read and a later column refused (A44, A47); the refusals and their SQLSTATEs, with a crash count after each block (A19, A20, A30, A38, A48); the listing functions (A23); the foreign table's options, pruning and estimate under a selector (A24 to A27, A43); the validator's strict `as_of` grammar (A28, A29, A32 to A36); and pinning, a generic plan over a symlink retargeted between two EXECUTEs (A39). A37, +05:30 read under 12 combinations of DateStyle, TimeZone and abbreviation set, is a control: strict ISO with an offset means one instant even to core's `timestamptz_in`, so it cannot kill a GUC-reading parse; A33 and A34 do (T1 on #2113). A `timestamp` `as_of` under Pacific/Kiritimati pins core's conversion direction (T2). The two integration arms run against Garage and the Apache Iceberg REST catalog when `PGC_S3_INTEGRATION_ENDPOINT` (and, for the catalog, `PGC_ICEBERG_REST_INTEGRATION_URI`) are set, and otherwise decline as UNAVAILABLE_ENDPOINT naming the missing variable.
+
+Removal proof, in both harnesses on PG 18, with the same names red in each. On main's code with this suite added, 62 of the 82 checks that run without an endpoint are red (64 of 84 with Garage and the REST catalog): 48 with 42883, no such overload, 8 with 42P01 because the foreign table's CREATE was refused, 6 with HV00D from the validator, and 2 catalog pins that found no row. The 20 that stay green are the premises, the controls and the liveness checks. 39 mutants of `columnar_iceberg.c` and `columnar_iceberg_fdw.c` were each killed in both harnesses on PG 17 and 18, with the same names red; the ledger carries each one against the checks it reddened. A `timestamptz_in`-based parse of the FDW option reddens A32 to A35 and leaves the A37 control green.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_time_travel_fixture_is_present` | premise: the fixture is present with every data file the oracle names |
+| `test_premise` | premise: the fixture has the shape each arm needs (Sb outside the log, the oracle counts, `gone` only in schema 0, the default spec's sources absent from schema 0, the rollback log, pre2000's instants, stale's schemas, ttpart's bounds, skew's order) |
+| `test_control` | control: what a read with no selector returns, the baseline the arms move |
+| `test_d1_sql_surface` | the twelve overloads, none STRICT; a positional bigint and timestamptz resolve; a date, timestamp and timestamptz `as_of`; a `timestamp` read in the session TimeZone; two selectors are 42883 |
+| `test_d4_snapshot_id` | `snapshot_id` reads that snapshot and its files, including the current id on a table whose schema changed since |
+| `test_d4_as_of` | `as_of` resolves from `snapshot-log` as Iceberg Java does: greatest time at or before, first on a tie, floored to the millisecond, a rollback log, an expired entry |
+| `test_d4_ref` | `ref` reads a tag or a branch, is case-sensitive, synthesizes `main`, and refuses a number or a date with a hint |
+| `test_d5_bound_schema` | the bound schema: a snapshot's own for an id, a time or a tag, the current one for a branch, never a union or a fallback |
+| `test_d6_refusals` | each refusal's SQLSTATE, a NULL path's zero rows, and that the backend survived |
+| `test_d7_listing` | `iceberg_snapshots` and `iceberg_refs`: columns, STRICT, rows, and a synthesized `main` |
+| `test_lister_and_deletes` | position deletes and `iceberg_data_files` follow the selected snapshot |
+| `test_d2_foreign_table` | the foreign-table options: reads, pruning through the bound schema, the estimate, and the validator's refusals |
+| `test_d3_pinning` | a generic plan resolves at each scan's start, and the backend survived the foreign-table arms |
+| `test_rest_path` | `iceberg_rest_scan` against the hermetic catalog, each selector, a text and a text[] namespace |
+| `test_integration_time_travel_over_s3` | Garage (real S3): S1 by id, `as_of` and tag |
+| `test_integration_rest_catalog_time_travel` | the Apache Iceberg REST catalog over Garage: S1 by id and tag |
