@@ -1136,6 +1136,19 @@ true until the next version shipped.
   `pg_cancel_backend` lands in milliseconds rather than after the whole block
   (2.3 s). `test/snappy_copies.sh` and its pytest twin, whose two speed ratios
   are skipped under `PGC_SKIP_TIMING`.
+- A transaction past its unique-key bucket budget no longer deadlocks with the
+  holder of a bucket it waits on when that holder inserts another key into the
+  same index (#2396). It held its whole-index lock while it waited, so the
+  holder's next insert there waited for it, and the deadlock detector aborted one
+  of the two (40P01). Before the budget (#2377) both committed. Now, before it
+  waits on a bucket, it takes the buckets of the keys its whole-index lock
+  covered as held locks, gives that lock back, and takes it again for its next
+  key. Each such wait adds at most `unique_lock_buckets` locks, only in the index
+  where it waits. The whole-index lock now belongs to the top transaction, so a
+  rolled-back savepoint keeps it until commit. `test/unique_lock_table.sh` and
+  `test_unique_lock_table.py`: the pinned check now wants both to commit, with a
+  heap control, and arms for the flip between the two modes, a savepoint, a
+  prepared transaction, a deferrable index and the lock-table bound.
 - A bulk `INSERT` or `UPDATE` over many columnar partitions with a unique index no
   longer runs the server out of lock table (#2377). Each insert held a unique-key
   lock to commit, up to `pgcolumnar.unique_lock_buckets` (128) per index, so an
@@ -1147,7 +1160,7 @@ true until the next version shipped.
   inserts into that index wait for that transaction too. An insert inside the
   budget only probes that lock, and gives back its bucket while it waits for it,
   so the deadlocks review found between writers of different keys are gone. One
-  new case remains, pinned in the suite and described in docs/limitations.md. A
+  new case remained, fixed by #2396 above. A
   developer setting, `pgcolumnar.unique_lock_hold_ms`, pauses an insert between its
   two locks for the tests. docs/limitations.md measured the threshold instead of
   bounding it. `test/unique_lock_table.sh` and `test_unique_lock_table.py`.

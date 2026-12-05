@@ -992,18 +992,22 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   with `out of shared memory` (#2377). A transaction now takes at most the larger
   of `unique_lock_buckets` and `row_lock_buckets` of these buckets in all, 1024 at
   default settings. Past that, an insert into a further unique index takes one
-  lock on that whole index, held until the transaction ends, and no bucket. An
-  insert into an index whose bucket for its key the transaction already holds
-  takes no such lock. While a transaction holds a whole-index lock, every other
-  insert into that index waits for it, even of a different key. That transaction
-  itself waits only where a bucket would have made it wait. Two transactions past
-  their budgets in the same indexes in opposite order can deadlock (40P01). One
-  case is new with the budget. A transaction past its budget in an index can wait
-  on a bucket another transaction holds. If that holder then inserts any other key
-  into the same index, the two deadlock (40P01). Before the budget they deadlocked
-  only when that key's bucket was one the first had already taken. Two bulk inserts
-  into one index can already deadlock when their keys share buckets. Retry on
-  40P01. Both results still refuse a duplicate.
+  lock on that whole index, and no bucket. An insert into an index whose bucket
+  for its key the transaction already holds takes no such lock. While a
+  transaction holds a whole-index lock, every other insert into that index waits
+  for it, even of a different key. That transaction itself waits only where a
+  bucket would have made it wait. Before it waits on a bucket, it takes the
+  buckets of the keys it inserted under the whole-index lock, and gives that lock
+  back (#2396). Its next insert there takes the whole-index lock again. So a
+  transaction never waits inside an index while it holds that index's lock. The
+  holder of the bucket it waits on can go on inserting other keys there. Each such
+  wait adds at most `unique_lock_buckets` held buckets in that index. Two
+  transactions past their budgets in the same indexes in opposite order can
+  deadlock (40P01). So can a transaction that holds one index's whole-index lock
+  and waits on a bucket of another unique index. That happens when the bucket's
+  holder then inserts into the first index. Two inserts into one index can already deadlock
+  when their keys share buckets. Retry on 40P01. Both results still refuse a
+  duplicate.
 - A writer holds the delete lock of each row group it deletes from until
   commit. Two transactions can touch the same two row groups in opposite order,
   in separate statements. They can then deadlock on those locks, and one gets
