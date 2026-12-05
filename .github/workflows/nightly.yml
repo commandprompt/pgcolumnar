@@ -140,7 +140,7 @@ jobs:
           set -euo pipefail
           v=$(apt-cache policy \
                 postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} postgresql-${{ matrix.pg }}-partman postgresql-${{ matrix.pg }}-hll postgresql-${{ matrix.pg }}-tdigest \
-                liblz4-dev libzstd-dev zlib1g-dev python3-pip \
+                liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip \
               | awk '/Candidate:/ {print $2}' | sort)
           # $ImageOS, from the shell, where it actually has a value. Reported
           # rather than only hashed, so an empty one is visible in the log
@@ -170,7 +170,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} postgresql-${{ matrix.pg }}-partman postgresql-${{ matrix.pg }}-hll postgresql-${{ matrix.pg }}-tdigest \
-            liblz4-dev libzstd-dev zlib1g-dev python3-pip 2>&1 | tee /tmp/apt-install.log
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip 2>&1 | tee /tmp/apt-install.log
           # pyarrow for root (the suites run under sudo); the silent-skip trap the
           # per-PR workflow documents applies here too.
           sudo pip3 install --break-system-packages --quiet pyarrow \
@@ -273,7 +273,7 @@ jobs:
           .github/scripts/apt-retry.sh 100 3 update
           .github/scripts/apt-retry.sh 200 3 install -y --no-install-recommends \
             clang llvm bison flex make perl \
-            liblz4-dev libzstd-dev zlib1g-dev python3-pip
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip
           clang --version | head -1
           # A system pip install (root) lands where every user's interpreter finds
           # it, including the postgres user the suites run as.
@@ -460,7 +460,7 @@ jobs:
           set -euo pipefail
           v=$(apt-cache policy \
                 postgresql-18 postgresql-server-dev-18 postgresql-18-partman postgresql-18-hll postgresql-18-tdigest \
-                liblz4-dev libzstd-dev zlib1g-dev python3-pip lcov \
+                liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip lcov \
               | awk '/Candidate:/ {print $2}' | sort)
           # $ImageOS, from the shell, where it actually has a value. Reported
           # rather than only hashed, so an empty one is visible in the log
@@ -490,7 +490,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-18 postgresql-server-dev-18 postgresql-18-partman postgresql-18-hll postgresql-18-tdigest \
-            liblz4-dev libzstd-dev zlib1g-dev python3-pip lcov 2>&1 | tee /tmp/apt-install.log
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip lcov 2>&1 | tee /tmp/apt-install.log
           # Installed with sudo because the suites run under sudo; a plain
           # pip3 install lands in ~/.local where root cannot see it, which is how
           # the Arrow and Parquet suites once reported PASS while skipping.
@@ -683,7 +683,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-18 postgresql-server-dev-18 \
-            liblz4-dev libzstd-dev zlib1g-dev
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev
 
       - name: Stop the packaged cluster
         run: sudo systemctl stop postgresql || true
@@ -784,7 +784,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-18 postgresql-server-dev-18 \
-            liblz4-dev libzstd-dev zlib1g-dev python3-pip
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip
           sudo pip3 install --break-system-packages --quiet pyarrow \
             || sudo pip3 install --quiet pyarrow
 
@@ -892,7 +892,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} postgresql-${{ matrix.pg }}-partman postgresql-${{ matrix.pg }}-hll postgresql-${{ matrix.pg }}-tdigest \
-            liblz4-dev libzstd-dev zlib1g-dev
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev
 
       # ASSERTED, not assumed. A missing pg_config would otherwise surface as a
       # confusing failure inside conftest's build rather than here.

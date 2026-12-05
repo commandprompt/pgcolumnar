@@ -81,6 +81,7 @@
 #define PQC_UNCOMPRESSED		0
 #define PQC_SNAPPY				1
 #define PQC_GZIP				2
+#define PQC_BROTLI				4
 #define PQC_ZSTD				6
 #define PQC_LZ4_RAW				7
 

@@ -17,6 +17,14 @@ true until the next version shipped.
 ## [Unreleased]
 
 ### Added
+- The Parquet reader decodes BROTLI-compressed pages when the build links
+  libbrotlidec (#2124). The Makefile finds it with pkg-config, as it finds lz4
+  and zstd, and `make PGC_WITHOUT_BROTLI=1` leaves it out. A page is
+  decompressed in one shot into the size its header states; a stream that
+  decodes to any other size is refused with XX001, as pyarrow refuses it. A
+  build without libbrotlidec refuses a BROTLI column by name with 0A000. CI
+  installs `libbrotli-dev`, and one PG 18 step in each of the pytest and suites
+  jobs runs the BROTLI twin against a build without it.
 - The Parquet foreign table skips by text statistics, bloom filters and the page
   index (#2120). A point lookup used to decode every row group and every page:
   `s = 'k05000'` read all 10 row groups of a file whose bloom filters each said the

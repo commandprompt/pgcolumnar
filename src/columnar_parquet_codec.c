@@ -25,6 +25,9 @@
 #ifdef HAVE_LIBLZ4
 #include <lz4.h>
 #endif
+#ifdef PGC_HAVE_BROTLI
+#include <brotli/decode.h>
+#endif
 
 /* -------------------------------------------------------------------------
  * Snappy raw decompression (format spec: preamble varint uncompressed length,
@@ -263,6 +266,41 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 			}
 #endif
 
+#ifdef PGC_HAVE_BROTLI
+		case PQC_BROTLI:
+			{
+				size_t		got = usize;
+
+				/*
+				 * BROTLI (#2124): a brotli stream states no total size, so the
+				 * page header's is the only bound. Decompress in one shot into
+				 * exactly usize bytes, which the MaxAllocSize test above bounds.
+				 * Refused, as pyarrow refuses them:
+				 *  - a stream that needs more room: the decoder fails;
+				 *  - one whose output is shorter: got < usize;
+				 *  - one cut off before its end: the result is not SUCCESS, even
+				 *    when every byte was written, as for a stream whose final
+				 *    empty meta-block byte is missing. The one-shot API reports a
+				 *    stream that wants more input as an error; a streaming
+				 *    rewrite must refuse NEEDS_MORE_INPUT the same way.
+				 * Bytes after a complete stream are ignored, as pyarrow ignores
+				 * them. A declared size of 0 has no shortcut, unlike GZIP, ZSTD
+				 * and LZ4_RAW (#1786): the decoder reads pyarrow's empty
+				 * dictionary page into 0 bytes by itself. It refuses a page that
+				 * states 0 but holds a stream with output, which pyarrow and the
+				 * other codecs here accept as empty: stricter, and deliberate.
+				 */
+				enlargeStringInfo(scratch, (int) usize);
+				if (BrotliDecoderDecompress(srclen, src, &got, (uint8_t *) scratch->data) !=
+					BROTLI_DECODER_RESULT_SUCCESS || got != usize)
+					return false;
+				scratch->len = (int) got;
+				*out = (const uint8 *) scratch->data;
+				*outlen = scratch->len;
+				return true;
+			}
+#endif
+
 		default:
 			return false;		/* unknown codec, or its library not built in */
 	}
@@ -424,6 +462,10 @@ PgColumnarParquetCodecBuilt(int codec)
 #endif
 #ifdef HAVE_LIBLZ4
 		case PQC_LZ4_RAW:
+			return true;
+#endif
+#ifdef PGC_HAVE_BROTLI
+		case PQC_BROTLI:
 			return true;
 #endif
 		default:

@@ -460,6 +460,8 @@ behaviour, the source of that number is named.
 - [412. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar](#412-test_rollup_partitionedpy-rollups-over-a-partitioned-table-whose-partitions-are-columnar)
 - [413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned](#413-test_current_ofpy-update-and-delete--where-current-of-change-exactly-the-row-a-columnar-cursor-returned)
 - [414. test_parquet_codec_refusal.py: a Parquet codec this build cannot decode is refused by name](#414-test_parquet_codec_refusalpy-a-parquet-codec-this-build-cannot-decode-is-refused-by-name)
+- [415. test_parquet_brotli.py: BROTLI-compressed Parquet pages decode with libbrotlidec, and a build without it refuses them by name](#415-test_parquet_brotlipy-brotli-compressed-parquet-pages-decode-with-libbrotlidec-and-a-build-without-it-refuses-them-by-name)
+- [416. test_ci_builds_without_brotli.py: CI runs the BROTLI suite against a build without libbrotlidec](#416-test_ci_builds_without_brotlipy-ci-runs-the-brotli-suite-against-a-build-without-libbrotlidec)
 
 ## 1. How to read a test in here
 
@@ -1007,6 +1009,7 @@ is where a wrong quote would hide.
 | `test_build_once_serialises_concurrent_callers` | two callers at once, with a build slow enough to overlap: one builds and the other waits on the lock and finds its marker (without the lock both build; #1339) |
 | `test_build_once_rebuilds_for_a_different_prefix` | running against two majors in turn rebuilds for each |
 | `test_editing_the_source_rebuilds` | the marker is keyed on the source fingerprint, not just the prefix |
+| `test_changing_the_build_environment_rebuilds` | the marker is keyed on the Makefile overrides too: setting or unsetting `PGC_WITHOUT_BROTLI` rebuilds (#2383 review, B1, where a stale marker made CI test the linked library) |
 | `test_the_fingerprint_reads_content_not_mtime` | `touch` does not move the fingerprint; an edit does |
 | `test_an_unfingerprintable_tree_always_rebuilds` | no fingerprint means no key, and no key must mean rebuild |
 | `test_a_server_older_than_the_library_is_refused` | `predates` |
@@ -18234,3 +18237,48 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 | `test_the_foreign_table_refuses_the_lzo_column` | the foreign table refuses the LZO column the same way |
 | `test_import_parquet_refuses_the_lzo_column` | import_parquet refuses the LZO column the same way |
 | `test_import_parquet_refuses_an_lzo_chunk_in_the_second_row_group` | import_parquet refuses an LZO chunk in the second row group |
+
+## 415. test_parquet_brotli.py: BROTLI-compressed Parquet pages decode with libbrotlidec, and a build without it refuses them by name
+
+The twin of `test/parquet_brotli.sh`, with the same 20 check names (#2124, part 3). The Makefile links libbrotlidec when pkg-config finds it, and `make PGC_WITHOUT_BROTLI=1` leaves it out. Every arm runs in both kinds of build. Whether the module links libbrotlidec is read from the installed `.so`: does it reference `BrotliDecoderDecompress`? A build that links it must decode; one that does not must refuse each BROTLI column with 0A000, naming the file, the column and BROTLI. A premise pins the kind: the module links libbrotlidec unless `PGC_WITHOUT_BROTLI=1`, which only CI's PG 18 steps without the library set. The files come from `test/craft_parquet_brotli.py`. pyarrow writes 20000 rows uncompressed and as BROTLI, an all-NULL column whose dictionary page states 0 bytes, and a file in data page v2, where only the values are compressed; read_parquet, the foreign table and import_parquet must give the uncompressed copy's md5. The crafter also builds pages byte by byte: 1, 2, 3 in one BROTLI page that pyarrow reads, the same page stating 13 and 11 bytes, a stream cut before its final empty meta-block byte (03), after which the decoder has written all 12 bytes and only its result refuses it, and a stream that expands to 256 MiB while its page states 12. Each malformed page must give XX001, and the bomb must raise the backend's peak memory (VmHWM) by less than 64 MB.
+
+Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Reporting BROTLI as not built while linked reddens the 11 decode arms. Dropping the output-length comparison reddens the 13-byte arm. Decoding into a buffer that grows with the stream, as a decoder sized by its own estimate would, reddens the memory arm (peak rose 268556 kB). A streaming decode that accepts NEEDS_MORE_INPUT reddens the cut-stream arm, which it reads as three numbers. A Makefile that ignores `PGC_WITHOUT_BROTLI` reddens the premise in the build without the library. A build without the library with the variable unset reddens the same premise.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_brotli_file_is_brotli_throughout` | premise: brotli.parquet stores every column as BROTLI |
+| `test_the_rows_file_is_the_same_rows_uncompressed` | premise: rows.parquet holds the same 20000 rows uncompressed |
+| `test_pyarrow_reads_the_hand_built_page` | premise: pyarrow reads the hand-built BROTLI page as 1,2,3 |
+| `test_the_allnull_files_s_is_brotli_with_a_dictionary_page` | premise: allnull.parquet's s is BROTLI with a dictionary page |
+| `test_the_bomb_page_expands_to_256_mib_and_states_12` | premise: the bomb page's stream expands to 268435456 bytes and its header states 12 |
+| `test_the_cut_page_lost_only_its_last_meta_block_byte` | premise: the cut page lost only its stream's final empty meta-block byte (03), and pyarrow refuses it |
+| `test_the_v2_file_has_v2_pages_and_nulls` | premise: v2.parquet's first data pages are DATA_PAGE_V2 and s holds 1667 NULLs |
+| `test_the_module_links_libbrotlidec_unless_told_not_to` | premise: the module links libbrotlidec unless PGC_WITHOUT_BROTLI=1 |
+| `test_read_parquet_decodes_a_brotli_file` | read_parquet decodes a BROTLI file to its uncompressed copy's rows, or refuses it by name without libbrotlidec |
+| `test_the_foreign_table_decodes_a_brotli_file` | the foreign table decodes the BROTLI file to the same rows, or refuses it by name without libbrotlidec |
+| `test_import_parquet_stores_a_brotli_files_rows` | import_parquet stores the BROTLI file's rows, or refuses it by name without libbrotlidec |
+| `test_an_all_null_brotli_column_reads` | an all-NULL BROTLI column reads as 3 rows, none non-NULL |
+| `test_read_parquet_decodes_a_brotli_v2_file` | read_parquet decodes a BROTLI data page v2 file to its uncompressed copy's rows |
+| `test_the_hand_built_page_reads` | the hand-built BROTLI page reads as 1,2,3 |
+| `test_a_page_stating_one_byte_more_is_refused` | a BROTLI page whose header states one byte more than its stream holds is refused with XX001 |
+| `test_a_page_stating_one_byte_less_is_refused` | a BROTLI page whose header states one byte less than its stream holds is refused with XX001 |
+| `test_a_page_cut_before_its_last_meta_block_is_refused` | a BROTLI page cut before its final empty meta-block byte is refused with XX001 |
+| `test_a_bomb_page_is_refused` | a BROTLI page that expands to 256 MiB while its header states 12 bytes is refused with XX001 |
+| `test_refusing_the_bomb_keeps_peak_memory_low` | refusing that page raises the backend's peak memory by less than 64 MB |
+| `test_no_backend_crashed_reading_brotli` | no backend was terminated by a signal |
+
+## 416. test_ci_builds_without_brotli.py: CI runs the BROTLI suite against a build without libbrotlidec
+
+A guard, with no cluster and no driver (#2383 review, B2). Every other CI step links libbrotlidec, so the two PG 18 steps in `ci.yml` are the only place the 0A000 branch of `parquet_brotli`'s arms runs. Each arm expects the answer the installed library implies, so a step that lost `PGC_WITHOUT_BROTLI=1` or its `make clean` would test a linked build that expects linked and stay green. #2383's first pytest step did exactly that, through a stale build marker. The guard reads the workflow as text, as the other workflow guards do. For each job, exactly one step must set the variable. That step must run on PG 18 only, after the job's own corpus run, with `make clean` before the variable. It must run the suite after setting the variable, then refuse a library that still references `BrotliDecoderDecompress`.
+
+Removal proof: `ci.yml` as `a29dc21d` had it reddens both job checks, because neither step refused a linked library. Dropping the variable, or `make clean`, from either step reddens that job's check. So does moving the pytest step to PG 17, or letting the suites step's library check pass.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_pytest_job_runs_the_twin_without_libbrotlidec` | the PG 18 pytest job runs the BROTLI twin after its corpus, after make clean, with PGC_WITHOUT_BROTLI=1, and refuses a linked library |
+| `test_the_suites_job_runs_the_suite_without_libbrotlidec` | the PG 18 suites job runs parquet_brotli.sh after its matrix, after make clean, with PGC_WITHOUT_BROTLI=1, and refuses a linked library |
+| `test_the_reader_finds_both_jobs` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |
