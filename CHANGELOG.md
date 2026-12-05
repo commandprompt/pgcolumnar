@@ -17,6 +17,14 @@ true until the next version shipped.
 ## [Unreleased]
 
 ### Added
+- The Parquet reader decodes BROTLI-compressed pages when the build links
+  libbrotlidec (#2124). The Makefile finds it with pkg-config, as it finds lz4
+  and zstd, and `make PGC_WITHOUT_BROTLI=1` leaves it out. A page is
+  decompressed in one shot into the size its header states; a stream that
+  decodes to any other size is refused with XX001, as pyarrow refuses it. A
+  build without libbrotlidec refuses a BROTLI column by name with 0A000. CI
+  installs `libbrotli-dev`, and one PG 18 step in each of the pytest and suites
+  jobs runs the BROTLI twin against a build without it.
 - The Parquet foreign table skips by text statistics, bloom filters and the page
   index (#2120). A point lookup used to decode every row group and every page:
   `s = 'k05000'` read all 10 row groups of a file whose bloom filters each said the
@@ -1113,6 +1121,25 @@ true until the next version shipped.
   the writing trigger fetched 151,986 blocks of the table against 8,004 for an
   empty trigger body; it now fetches 8,022.
   `test/nested_write_fetch_cache.sh` and `test_nested_write_fetch_cache.py`.
+- `iceberg_scan`, `read_avro_manifest` and `read_manifest_list` read Avro
+  manifests compressed with `snappy` or `zstandard` (#2124). Java Iceberg writes
+  them when `write.manifest.compression-codec` is `snappy` or `zstd`, and the
+  reader refused both with `0A000 Avro codec "zstandard" is not supported yet`.
+  A snappy block's big-endian CRC32 is checked against its decoded bytes. No
+  buffer is sized from a length the bytes cannot back. A snappy length past the
+  format's 64/3 expansion bound fails with XX001. A zstd frame's stated size is
+  checked against the 256 MiB block limit, and it never sizes the buffer. Every
+  codec counts toward the 1 GiB manifest limit in decompressed bytes. `bzip2`,
+  `xz`, and `zstandard` in a build without libzstd are refused with 0A000, and
+  the message now names the file. `test/avro_codecs.sh` and its pytest twin,
+  with Java Iceberg 1.12's own manifests as fixtures. docs/limitations.md.
+- A Parquet column in a codec this build cannot decode is refused by name (#2124).
+  BROTLI, LZO, the Hadoop-framed LZ4 (codec 5), a codec number parquet.thrift does
+  not define, and GZIP, ZSTD or LZ4_RAW in a build without their library used to
+  fail as XX001 "could not decode Parquet column 0 in row group 0". That message
+  named neither the codec nor the file. `read_parquet`, the Parquet foreign table
+  and `import_parquet` now refuse such a column with SQLSTATE 0A000, naming the
+  file, the column and the codec. Only the columns a query reads are checked.
 - `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply `NOT NULL`,
   `CHECK` and the partition constraint to each row, as an `INSERT` does (#2364).
   They stored a row an `INSERT` refuses with 23502 or 23514. A row imported into
