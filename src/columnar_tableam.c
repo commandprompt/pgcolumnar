@@ -7531,6 +7531,17 @@ _PG_init(void)
 							0,
 							NULL, NULL, NULL);
 
+	DefineCustomIntVariable("pgcolumnar.row_lock_hold_ms",
+							"Dev/test: wait this many ms inside a same-row "
+							"UPDATE probe, between the row's bucket and the "
+							"storage lock.",
+							NULL,
+							&pgcolumnar_row_lock_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
 	DefineCustomBoolVariable("pgcolumnar.autovacuum",
 							 "Run the pgColumnar maintenance daemon (compact_rewrite / recluster, and expire when pgcolumnar.autovacuum_expire is on).",
 							 "Off by default. When on it runs ONLY the online ShareUpdateExclusiveLock "

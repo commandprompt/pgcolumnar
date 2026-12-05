@@ -274,6 +274,94 @@ sess_sync b i5e >/dev/null
 check "a prepared transaction past the bound keeps its storage lock: an UPDATE of its row waits until COMMIT PREPARED, then fails with 40001" \
 	"$_w|$(since a i5)|$(since b i5)" "waited:112|ok|40001"
 
+# I6: the probe's own storage lock is what covers a row between the probe and the
+# flush, because past the bound step 3 gives the row's bucket back. a spends the
+# bound and updates rows 27006 and 27007 in one statement. The CASE calls rlt_wait()
+# for 27007, which waits on an advisory lock c holds, so a has probed and updated
+# 27006 and is parked before its statement flushes. b's UPDATE of 27006 must wait on
+# the storage lock a's probe took. Without it, b reaches a's unique key first and
+# fails with 23505.
+psql_run "CREATE FUNCTION rlt_wait() RETURNS int LANGUAGE plpgsql VOLATILE AS \$\$
+BEGIN PERFORM pg_advisory_lock(424242); RETURN -1; END\$\$;" >/dev/null
+# parked NAME -> parked once NAME waits on advisory lock 424242, else not parked
+parked() {
+	local i
+	for i in $(seq 1 200); do
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+		         WHERE a.application_name = 'rlt_$1' AND NOT l.granted
+		           AND l.locktype = 'advisory' AND l.objid = 424242")" = 1 ] && { echo parked; return; }
+		sleep 0.1
+	done
+	echo "not parked"
+}
+send c "SELECT pg_advisory_lock(424242);"
+sess_sync c i6l >/dev/null
+send a "\\echo <<i6>>"
+send a "BEGIN; $PAST UPDATE pk SET v = CASE WHEN id = 27007 THEN rlt_wait() ELSE -1 END WHERE id IN (27006, 27007);"
+_p="$(parked a)"
+send b "\\echo <<i6>>"
+send b "UPDATE pk SET v = -2 WHERE id = 27006;"
+_w="$(waited b)"
+send c "SELECT pg_advisory_unlock(424242);"
+sess_sync c i6u >/dev/null
+sess_sync a i6d >/dev/null
+send a "COMMIT;"
+sess_sync a i6c >/dev/null
+sess_sync b i6e >/dev/null
+check "an UPDATE of a row that a transaction past the bound updated, while that statement is still running, waits on its storage lock, then fails with 40001" \
+	"$_p|$_w|$(since a i6)|$(since b i6)|$(q "SELECT v FROM pk WHERE id = 27006")" "parked|waited:112|ok|40001|-1"
+
+# I7: the order of the probe's first two steps. pgcolumnar.row_lock_hold_ms pauses b's
+# probe of row 27008 between them, and a, past the bound, updates the row in the pause.
+# Bucket first: b holds the row's bucket in the pause, so a waits on it, and when b
+# goes on to the storage lock a now holds, the two deadlock. a waits with a long
+# deadlock_timeout, so b is the one that detects it and fails with 40P01; a then wins.
+# Storage lock first: b passes the storage lock before a takes it, a takes the bucket
+# and gives it back, and b takes it after: neither waits for the other, and b reaches
+# a's unique key and fails with 23505.
+send a "\\echo <<i7>>"
+send a "BEGIN; SET LOCAL deadlock_timeout = '10min'; $PAST"
+sess_sync a i7p >/dev/null
+send b "\\echo <<i7>>"
+send b "SET pgcolumnar.row_lock_hold_ms = 5000;"
+send b "UPDATE pk SET v = -2 WHERE id = 27008;"
+send b "RESET pgcolumnar.row_lock_hold_ms;"
+_h="$(for i in $(seq 1 200); do
+	[ "$(q "SELECT wait_event_type FROM pg_stat_activity WHERE application_name = 'rlt_b' AND state = 'active'")" = Extension ] && { echo held; break; }
+	sleep 0.1; done)"
+send a "UPDATE pk SET v = -1 WHERE id = 27008;"
+_wa="$(waited a)"
+_wb="$(waited b)"
+send a "COMMIT;"
+sess_sync a i7c >/dev/null
+sess_sync b i7c >/dev/null
+check "a probe takes the row's bucket before the storage lock: a transaction past the bound that updates the row between them waits on the bucket, and the probe then deadlocks with it and fails with 40P01" \
+	"${_h:-not held}|a:$_wa|b:$_wb|$(since a i7)|$(since b i7)|$(q "SELECT v FROM pk WHERE id = 27008")" \
+	"held|a:waited:104|b:waited:112|ok|40P01|-1"
+
+# I8: the price of the storage lock, pinned. b updates row 27008 and stays open. a
+# spends the bound and updates row 27007 in the same partition, which takes that
+# partition's storage lock. a then waits for b, as an UPDATE on a table with a unique
+# index waits for another open writer of the partition (on its transaction id, when
+# it inserts the new key). b updates row 27012, which a never touched: it waits on a's
+# storage lock, and the two deadlock. a waits with a long deadlock_timeout, so b
+# detects it and fails with 40P01, which is retryable; a then goes on.
+send b "\\echo <<i8>>"
+send b "BEGIN; UPDATE pk SET v = -3 WHERE id = 27008;"
+sess_sync b i8p >/dev/null
+send a "\\echo <<i8>>"
+send a "BEGIN; SET LOCAL deadlock_timeout = '10min'; $PAST UPDATE pk SET v = -4 WHERE id = 27007;"
+_wa="$(waited a)"
+send b "UPDATE pk SET v = -5 WHERE id = 27012;"
+_wb="$(waited b)"
+send b "ROLLBACK;"
+sess_sync b i8r >/dev/null
+send a "COMMIT;"
+sess_sync a i8c >/dev/null
+check "pinned: a transaction past the bound that waits for another open writer of the partition deadlocks with that writer's next UPDATE there, even of a row it never touched; the writer fails with 40P01" \
+	"a:$_wa|b:$_wb|$(since a i8)|$(since b i8)|$(q "SELECT string_agg(id || ':' || CASE WHEN v < 0 THEN v::text ELSE 'unchanged' END, ',' ORDER BY id) FROM pk WHERE id IN (27007, 27008, 27012)")" \
+	"a:waited:transactionid|b:waited:112|ok|40P01|27007:-4,27008:-1,27012:unchanged"
+
 sess_close a
 sess_close b
 sess_close c

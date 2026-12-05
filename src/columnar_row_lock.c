@@ -46,6 +46,13 @@
  * on the storage lock, so the storage lock covers each row the transaction writes
  * there. See row_lock_past_bound and PgColumnarSerializeRowNow.
  *
+ * The price (#2376): a probe waits on that storage lock even for rows the holder
+ * never wrote. If the holder also waits for the probe's transaction, on a bucket
+ * it holds or on its transaction id at the unique index (an UPDATE there waits
+ * for any open writer of the storage), the two deadlock, and one gets 40P01,
+ * which is retryable. With the bound per storage the probe did not wait.
+ * row_lock_table.sh pins this (I8).
+ *
  * A conflict is a row whose COMMITTED group still EXISTS and whose bit is set. A
  * row whose group is gone (retired by a concurrent rewrite) is left to the
  * flush-time Phase F3b check in PgColumnarUpsertDeleteVector, which raises its own
@@ -67,6 +74,8 @@
 #include "access/tableam.h"
 #include "access/xact.h"
 #include "miscadmin.h"
+#include "pgstat.h"
+#include "storage/latch.h"
 #include "storage/lock.h"
 #include "storage/proc.h"
 #include "utils/memutils.h"
@@ -82,6 +91,7 @@
  */
 bool		pgcolumnar_enable_row_update_lock = true;
 int			pgcolumnar_row_lock_buckets = 1024;
+int			pgcolumnar_row_lock_hold_ms = 0;	/* dev/test: #2376 pause inside a probe */
 
 /*
  * The class-104 buckets this backend's current top transaction was granted
@@ -152,6 +162,32 @@ row_lock_past_bound(uint64 storageId, uint32 numBuckets, const LOCKTAG *bucketTa
 	(void) LockAcquire(&tag, ShareLock, false /* transaction lock */ ,
 					   false /* wait */ );
 	return true;
+}
+
+/*
+ * row_lock_hold
+ *		Wait pgcolumnar.row_lock_hold_ms, interruptibly, reporting wait event
+ *		Extension, between step 1 and step 2 of PgColumnarSerializeRowNow, so a
+ *		test can run another transaction's write in between and see that the
+ *		order of the two steps matters. Zero (the default) is a no-op.
+ */
+static void
+row_lock_hold(void)
+{
+	long		remaining = (long) pgcolumnar_row_lock_hold_ms;
+
+	while (remaining > 0)
+	{
+		long		slice = Min(remaining, 1000L);
+		int			rc;
+
+		rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+					   slice, PG_WAIT_EXTENSION);
+		if (rc & WL_LATCH_SET)
+			ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+		remaining -= slice;
+	}
 }
 
 /*
@@ -483,7 +519,10 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
  *		or step 2. Two probes of one row at once are ordered by step 1. Step 2
  *		before step 1 would not do: a probe could pass step 2 before the other
  *		transaction went past its bound, then take the bucket after that one
- *		released it in step 3, and wait for neither.
+ *		released it in step 3, and wait for neither. pgcolumnar.row_lock_hold_ms
+ *		pauses between steps 1 and 2 so a test can show it (#2376). In the right
+ *		order, that other transaction instead waits on the bucket, and the probe
+ *		then waits on its storage lock: a deadlock, and one of them gets 40P01.
  *
  *		ONE GROUP, NOT THE LIST. The batch reads every group's committed mask; per
  *		row that would be O(groups). The covering group comes through the fetch
@@ -521,6 +560,8 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 	if (LockAcquire(&tag, ExclusiveLock, false /* transaction lock */ ,
 					false /* wait */ ) == LOCKACQUIRE_OK)
 		(*row_lock_granted())++;
+
+	row_lock_hold();
 
 	SET_LOCKTAG_ADVISORY(storageTag, MyDatabaseId, (uint32) storageId, 0,
 						 PGCOLUMNAR_LOCKCLASS_ROW_STORAGE);

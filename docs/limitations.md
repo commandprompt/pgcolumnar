@@ -888,10 +888,16 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   So a bulk `UPDATE` or `DELETE` over many partitions holds at most 1024 of these
   locks plus one per partition (#2371). Before, the bound applied per storage, and
   a statement over 14 partitions at default settings failed with
-  `out of shared memory`. Once a transaction is past its bound, an `UPDATE` on a
-  table with a unique index waits for it in each further partition it wrote. It
-  waits even for a row the transaction did not touch, until that transaction ends. Two such transactions that both update
-  rows of one such partition can deadlock (40P01). Unrelated rows may
+  `out of shared memory`. Take a table with a unique index. A transaction past
+  its bound serializes the other transactions' `UPDATE`s of each further
+  partition it wrote, until it ends. They wait for it even on rows it did not
+  touch. So two bulk `UPDATE`s on one such table can deadlock once one of them
+  holds 1024 buckets. One then gets `deadlock_detected` (40P01), which is
+  retryable (#2376). Measured: transaction B has updated a row of a partition and is still
+  open. Transaction A, past its bound, updates another row there and waits for B,
+  as such an `UPDATE` waits for any open writer of the partition. B then updates a
+  third row, which A never touched. B waits for A, and B gets 40P01. With the
+  bound per storage, B did not wait, and both succeeded. Unrelated rows may
   share a bucket. At the end of a statement a writer skips a bucket another
   transaction holds. It waits only on the row groups it deletes from, so writers
   of disjoint row groups never wait for each other there (#2184). An `UPDATE` on a

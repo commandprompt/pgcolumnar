@@ -1126,7 +1126,11 @@ true until the next version shipped.
   `row_lock_buckets` of them in all, and past that one lock per further storage
   it writes. A same-row `UPDATE` on a table with a unique index waits on that
   lock, so it still gets 40001. docs/configuration.md and docs/limitations.md
-  said the old bound prevented this. `test/row_lock_table.sh` and
+  said the old bound prevented this. The cost: such a transaction makes other
+  `UPDATE`s of those storages wait until it ends, even on rows it did not touch,
+  so two bulk `UPDATE`s can now meet in a retryable 40P01 (#2376, documented in
+  docs/limitations.md). The internal setting `pgcolumnar.row_lock_hold_ms`
+  pauses inside the same-row wait, for tests. `test/row_lock_table.sh` and
   `test_row_lock_table.py`.
 
 - `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply `NOT NULL`,
