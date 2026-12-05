@@ -191,25 +191,26 @@ def _arm_i7(a, b, admin):
 
 def _arm_i8(a, b, admin):
     """I8: the price of the storage lock, pinned. b updates 27008 and stays open; a,
-    past the bound, updates 27007 in the same partition, taking its storage lock,
-    and waits for b, as an UPDATE on a table with a unique index waits for another
-    open writer of the partition. b's UPDATE of 27012 then waits on a's storage lock:
-    a deadlock. a waits with a long deadlock_timeout, so b detects it."""
+    past the bound, updates 27007 in the same partition, taking its storage lock. a
+    does not wait for b: the unique check's dirty fetch reports only 27007's own
+    writers (#2390); before, a waited and b's next UPDATE closed a deadlock (#2376).
+    b's UPDATE of 27012, a row a never touched, waits on a's storage lock until a
+    commits."""
     b.execute("BEGIN")
     b.execute("UPDATE pk SET v = -3 WHERE id = 27008")
     aout, bout = [], []
     ta = _bg(a, ["BEGIN", "SET LOCAL deadlock_timeout = '10min'", PAST,
                  "UPDATE pk SET v = -4 WHERE id = 27007"], aout)
     wa = _waited(admin, a.info.backend_pid)
+    ra = _join(ta, aout)
     tb = _bg(b, ["UPDATE pk SET v = -5 WHERE id = 27012"], bout)
     wb = _waited(admin, b.info.backend_pid)
-    rb = _join(tb, bout)
-    b.execute("ROLLBACK")
-    ra = _join(ta, aout)
     try:
         a.execute("COMMIT")
     except psycopg.Error as e:
         ra = ra if ra != "ok" else e.sqlstate
+    rb = _join(tb, bout)
+    b.execute("ROLLBACK")
     v = admin.execute("SELECT string_agg(id || ':' || CASE WHEN v < 0 THEN v::text ELSE 'unchanged' END, ',' "
                       "ORDER BY id) FROM pk WHERE id IN (27007, 27008, 27012)").fetchone()[0]
     return f"a:{wa}|b:{wb}|{ra}|{rb}|{v}"
@@ -436,9 +437,10 @@ def test_probe_step_order(rlt, expect):
 
 
 def test_storage_lock_deadlock_pinned(rlt, expect):
-    expect.text(rlt["i8"], "a:waited:transactionid|b:waited:112|ok|40P01|27007:-4,27008:-1,27012:unchanged",
-                "pinned: a transaction past the bound that waits for another open writer of the partition deadlocks "
-                "with that writer's next UPDATE there, even of a row it never touched; the writer fails with 40P01")
+    expect.text(rlt["i8"], "a:waited:nothing|b:waited:112|ok|ok|27007:-4,27008:-1,27012:unchanged",
+                "pinned: a transaction past the bound does not wait at the unique index for another open writer of "
+                "the partition (#2390), so that writer's next UPDATE there, even of a row it never touched, waits on "
+                "its storage lock until it commits, and neither fails")
 
 
 def test_versions(rlt, expect):

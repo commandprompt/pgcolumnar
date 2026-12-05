@@ -341,11 +341,11 @@ check "a probe takes the row's bucket before the storage lock: a transaction pas
 
 # I8: the price of the storage lock, pinned. b updates row 27008 and stays open. a
 # spends the bound and updates row 27007 in the same partition, which takes that
-# partition's storage lock. a then waits for b, as an UPDATE on a table with a unique
-# index waits for another open writer of the partition (on its transaction id, when
-# it inserts the new key). b updates row 27012, which a never touched: it waits on a's
-# storage lock, and the two deadlock. a waits with a long deadlock_timeout, so b
-# detects it and fails with 40P01, which is retryable; a then goes on.
+# partition's storage lock. a does not wait for b: the unique check's dirty fetch of
+# key 27007 reports only that row's own writers (#2390). Before that it reported b,
+# a waited, and b's next UPDATE closed a deadlock (40P01, #2376). b updates row 27012,
+# which a never touched: it waits on a's storage lock, which is the price that remains,
+# and goes on once a commits.
 send b "\\echo <<i8>>"
 send b "BEGIN; UPDATE pk SET v = -3 WHERE id = 27008;"
 sess_sync b i8p >/dev/null
@@ -354,13 +354,13 @@ send a "BEGIN; SET LOCAL deadlock_timeout = '10min'; $PAST UPDATE pk SET v = -4 
 _wa="$(waited a)"
 send b "UPDATE pk SET v = -5 WHERE id = 27012;"
 _wb="$(waited b)"
-send b "ROLLBACK;"
-sess_sync b i8r >/dev/null
 send a "COMMIT;"
 sess_sync a i8c >/dev/null
-check "pinned: a transaction past the bound that waits for another open writer of the partition deadlocks with that writer's next UPDATE there, even of a row it never touched; the writer fails with 40P01" \
+send b "ROLLBACK;"
+sess_sync b i8r >/dev/null
+check "pinned: a transaction past the bound does not wait at the unique index for another open writer of the partition (#2390), so that writer's next UPDATE there, even of a row it never touched, waits on its storage lock until it commits, and neither fails" \
 	"a:$_wa|b:$_wb|$(since a i8)|$(since b i8)|$(q "SELECT string_agg(id || ':' || CASE WHEN v < 0 THEN v::text ELSE 'unchanged' END, ',' ORDER BY id) FROM pk WHERE id IN (27007, 27008, 27012)")" \
-	"a:waited:transactionid|b:waited:112|ok|40P01|27007:-4,27008:-1,27012:unchanged"
+	"a:waited:nothing|b:waited:112|ok|ok|27007:-4,27008:-1,27012:unchanged"
 
 sess_close a
 sess_close b

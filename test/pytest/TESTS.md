@@ -471,7 +471,8 @@ behaviour, the source of that number is named.
 - [423. test_ci_builds_without_zstd_lz4.py: CI runs the zstd/lz4 suite against a build without each library](#423-test_ci_builds_without_zstd_lz4py-ci-runs-the-zstdlz4-suite-against-a-build-without-each-library)
 - [424. test_unique_lock_table.py: a bulk INSERT or UPDATE over many columnar partitions with a unique index holds a bounded number of unique-key locks](#424-test_unique_lock_tablepy-a-bulk-insert-or-update-over-many-columnar-partitions-with-a-unique-index-holds-a-bounded-number-of-unique-key-locks)
 - [425. test_snappy_copies.py: the snappy decoder copies at memcpy speed, can be cancelled, and decodes the same bytes](#425-test_snappy_copiespy-the-snappy-decoder-copies-at-memcpy-speed-can-be-cancelled-and-decodes-the-same-bytes)
-- [426. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns](#426-test_iceberg_nestedpy-iceberg_scan-and-the-iceberg-foreign-table-read-struct-list-and-map-columns)
+- [426. test_dirty_fetch_xid.py: the unique check's dirty fetch waits only on the row's own writers](#426-test_dirty_fetch_xidpy-the-unique-checks-dirty-fetch-waits-only-on-the-rows-own-writers)
+- [427. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns](#427-test_iceberg_nestedpy-iceberg_scan-and-the-iceberg-foreign-table-read-struct-list-and-map-columns)
 
 ## 1. How to read a test in here
 
@@ -17561,7 +17562,7 @@ Removal proof for #2379, in both harnesses with the same names: on main's source
 | `test_held_snapshot_plain_reindex` | after a plain REINDEX of a columnar index, a snapshot older than the delete finds every row it sees through the index: index-only, bitmap and by fetch (md5) |
 | `test_reindex_partitioned` | REINDEX TABLE CONCURRENTLY on a partitioned table with columnar and heap partitions leaves every index valid and no `_ccnew` |
 | `test_reindex_partitioned_answers` | the partition indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a seq scan does, index-only and by fetch (md5) |
-| `test_rewrite_during_build_waits` | two parameters, `compact_rewrite` and `recluster`: premise: the build is held in validate while the verb, run by hand, waits for the table's lock |
+| `test_rewrite_during_build_waits` | two parameters, `compact_rewrite` and `recluster`: the verb, run by hand, waits for the table's lock while the build is still held in validate, with the verb's deadlock_timeout read back as 1min |
 | `test_rewrite_during_build_deadlocks` | two parameters: the verb run by hand during a concurrent build deadlocks with it; the build fails (40P01) and leaves its index invalid, and the verb succeeds |
 | `test_rewrite_during_build_keeps_rows` | two parameters: the table keeps its 17143 live rows across the verb |
 | `test_no_crash_during_the_concurrent_builds` | no backend terminated by signal during the scenarios |
@@ -18468,7 +18469,7 @@ Each peak is VmHWM from /proc for the backend of a connection opened for that on
 
 ## 421. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks
 
-The twin of `test/row_lock_table.sh`, with the same 24 check names (#2371, #2376). Each flush took one row-identity bucket (advisory class 104) per flushed row and held it to commit, up to `pgcolumnar.row_lock_buckets` (1024) per storage. The bound applied per storage, so a statement over P partitions held up to 1024 x P buckets. At default settings, 14 partitions ran the server out of shared memory, and a heap table with the same rows held none. A transaction now takes at most `row_lock_buckets` buckets in all. Past that it takes one storage lock (class 112) in each storage it writes, held to commit. A same-row probe, an `UPDATE` on a table with a unique index, waits on that lock in `RowExclusiveLock` and releases it at once. The suite runs a private cluster at `max_locks_per_transaction = 24` and `max_prepared_transactions = 8`, with ten partitions of 3000 rows per table, and measures the lock table's capacity instead of assuming it. The heap controls must succeed, and so must the `DELETE` and `UPDATE` over ten columnar partitions, with and without a primary key. Each bulk statement must hold exactly 1024 buckets and 9 storage locks. The next transaction gets the whole bound again. A second session keeps room in the lock table while a bulk transaction is open. Five same-row arms check that a second `UPDATE` waits on the storage lock or the bucket, by class, and then fails with 40001, not 23505; one of them holds the storage lock in a prepared transaction until `COMMIT PREPARED`. In a sixth, the first transaction's statement is still running: it has updated the row and is parked on an advisory lock a third session holds, in a function the same `UPDATE` calls for its next row. Past the bound, its probe gave the row's bucket back, so only the storage lock its probe took covers the row until the statement flushes. A seventh pauses a probe between its two lock calls with `pgcolumnar.row_lock_hold_ms`. A transaction past the bound then updates the row and waits on the bucket, the probe waits on its storage lock, and the probe fails with 40P01. An eighth pins a cost of the storage lock: a transaction past the bound waits for another open writer of the partition, and that writer's next `UPDATE` there, of a row the first never touched, waits on the storage lock. The two deadlock, and the writer gets 40P01.
+The twin of `test/row_lock_table.sh`, with the same 24 check names (#2371, #2376). Each flush took one row-identity bucket (advisory class 104) per flushed row and held it to commit, up to `pgcolumnar.row_lock_buckets` (1024) per storage. The bound applied per storage, so a statement over P partitions held up to 1024 x P buckets. At default settings, 14 partitions ran the server out of shared memory, and a heap table with the same rows held none. A transaction now takes at most `row_lock_buckets` buckets in all. Past that it takes one storage lock (class 112) in each storage it writes, held to commit. A same-row probe, an `UPDATE` on a table with a unique index, waits on that lock in `RowExclusiveLock` and releases it at once. The suite runs a private cluster at `max_locks_per_transaction = 24` and `max_prepared_transactions = 8`, with ten partitions of 3000 rows per table, and measures the lock table's capacity instead of assuming it. The heap controls must succeed, and so must the `DELETE` and `UPDATE` over ten columnar partitions, with and without a primary key. Each bulk statement must hold exactly 1024 buckets and 9 storage locks. The next transaction gets the whole bound again. A second session keeps room in the lock table while a bulk transaction is open. Five same-row arms check that a second `UPDATE` waits on the storage lock or the bucket, by class, and then fails with 40001, not 23505; one of them holds the storage lock in a prepared transaction until `COMMIT PREPARED`. In a sixth, the first transaction's statement is still running: it has updated the row and is parked on an advisory lock a third session holds, in a function the same `UPDATE` calls for its next row. Past the bound, its probe gave the row's bucket back, so only the storage lock its probe took covers the row until the statement flushes. A seventh pauses a probe between its two lock calls with `pgcolumnar.row_lock_hold_ms`. A transaction past the bound then updates the row and waits on the bucket, the probe waits on its storage lock, and the probe fails with 40P01. An eighth pins a cost of the storage lock: a transaction past the bound holds it, and another open writer of the partition waits on it, for a row the first never touched, until the first commits. Until #2390 the first also waited for that writer at the unique index, and the writer failed with 40P01. The two deadlock, and the writer gets 40P01.
 
 Removal proof, in both harnesses on PG 15, 16, 17, 18 (release and cassert) and 19, each a `make clean` build, with the same names red in each. Main 5c7b5a23 reddens 13 of the 21 checks: the four columnar bulk statements and the three bound checks fail with 53200, so the committed check finds no row changed, the second session's room fails with 53200, and the four storage-lock arms see the second `UPDATE` wait on a bucket (class 104) instead. Mutants of `columnar_row_lock.c`, each red in both harnesses on PG 18, with the same names, counted over the 24 checks: dropping the bound (16 red), `<` to `<=` (3), escalating on every write (7, and 3 more in `advisory_lock_class.sh` and `concurrency.sh` when first measured), the probe skipping the storage-lock wait (7), escalation taking no storage lock (10), the probe releasing its bucket inside the bound too (1), a transaction past the bound skipping the bucket wait (2), the count never reset at a new transaction (4), no held-bucket check (1), and counting every bucket attempt instead of every grant (3). Skipping the count past the bound survives, and is equivalent: the count only decides whether the bound is reached, and past it it already is. On main 5c7b5a23 the three later arms are red too (16 of 24): the sixth sees the bucket wait (class 104), the seventh has no pause setting, and in the eighth the writer does not wait and both statements succeed. A probe past its own bound that takes no storage lock, deciding only that it is past, reddens all three (3 red): in the sixth the second `UPDATE` waits on the unique key (class 103) and fails with 23505. A probe that takes the storage lock before the bucket reddens the seventh (1 red): the second `UPDATE` waits on the unique key and fails with 23505.
 
@@ -18497,7 +18498,7 @@ Removal proof, in both harnesses on PG 15, 16, 17, 18 (release and cassert) and 
 | `test_storage_lock_prepared` | a prepared transaction past the bound keeps its storage lock: an UPDATE of its row waits until COMMIT PREPARED, then fails with 40001 |
 | `test_storage_lock_mid_statement` | an UPDATE of a row that a transaction past the bound updated, while that statement is still running, waits on its storage lock, then fails with 40001 |
 | `test_probe_step_order` | a probe takes the row's bucket before the storage lock: a transaction past the bound that updates the row between them waits on the bucket, and the probe then deadlocks with it and fails with 40P01 |
-| `test_storage_lock_deadlock_pinned` | pinned: a transaction past the bound that waits for another open writer of the partition deadlocks with that writer's next UPDATE there, even of a row it never touched; the writer fails with 40P01 |
+| `test_storage_lock_deadlock_pinned` | pinned: a transaction past the bound does not wait at the unique index for another open writer of the partition (#2390), so that writer's next UPDATE there, even of a row it never touched, waits on its storage lock until it commits, and neither fails |
 | `test_versions` | each contested row has one version, the first writer's |
 | `test_no_signal` | no backend was terminated by a signal |
 
@@ -18625,7 +18626,90 @@ Removal proof, in both harnesses on PG 18, with the same names red in each. Main
 | `test_avro_copies_decode_within_6x_of_deflate` | a 256 MiB Avro snappy block of non-overlapping copies decodes in at most 6 times the time of the same bytes as one deflate block |
 | `test_no_backend_died_on_a_snappy_stream` | no backend died on any of these streams |
 
-## 426. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns
+## 426. test_dirty_fetch_xid.py: the unique check's dirty fetch waits only on the row's own writers
+
+The twin of `test/dirty_fetch_xid.sh` (#2390). `_bt_check_unique` waits on the xmin or xmax that its dirty fetch of an existing row leaves in its snapshot. The columnar fetch left the ids of the last catalog row it had read, usually another transaction's row group, so an `UPDATE` of one key waited for every open writer of the table. Each of the 34 scenarios runs on heap as the control and on pgcolumnar with the same SQL: b writes and stays open, a runs one statement, and a's ungranted lock is read from `pg_locks` while b is open. The scenarios cover a different key (no wait, as on heap), the same row group (pinned: the documented delete-vector lock, class 101), and the same key (a waits for b, then ends as heap does or as `docs/limitations.md` documents), at READ COMMITTED, REPEATABLE READ and SERIALIZABLE, with savepoints, aborted writers, ON CONFLICT DO NOTHING, and the per-key insert lock off. The last two came from the review of #2391. b runs `compact_rewrite` on row group 1 and stays open, which moves the group's live rows in b's transaction. On heap, b updates the same rows. An insert of live key 8 waits on b and then fails with 23505.
+
+### Every test
+
+Each value is `<a's wait while b is open>|<a's outcome>|<the row after both>`. `none` means a finished while b was still open, and an advisory lock prints as `advisory:<class>`. a gives up after 30 s with `statement_timeout`, so main can't hang the module. The tables live in a private database. Removal proof, in both harnesses on PG 18 cassert: main dc26b2c4 fails the same 12 checks in each.
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_three_row_groups` | premise: the fixture holds 3000 rows in three row groups of 1000 |
+| `test_premise_keys_by_row_group` | premise: keys 7 and 8 are in the first row group and 2500 in the third, by row number |
+| `test_dirty_fetch_heap_control[arm00]` | heap control: an UPDATE of key 7 does not wait for an open UPDATE of a key in another row group |
+| `test_dirty_fetch_heap_control[arm01]` | heap control: an UPDATE of key 7 does not wait for an open INSERT of a new key |
+| `test_dirty_fetch_heap_control[arm02]` | heap control: an UPDATE of key 7 does not wait for an open transaction that inserted, updated and deleted in other row groups |
+| `test_dirty_fetch_heap_control[arm03]` | heap control: an INSERT of a duplicate of committed key 7 fails with 23505 at once, without waiting for an open INSERT of another key |
+| `test_dirty_fetch_heap_control[arm04]` | heap control: ON CONFLICT DO NOTHING on committed key 7 does not wait for an open INSERT of another key |
+| `test_dirty_fetch_heap_control[arm05]` | heap control: REPEATABLE READ: an UPDATE of key 7 does not wait for an open UPDATE in another row group |
+| `test_dirty_fetch_heap_control[arm06]` | heap control: SERIALIZABLE: an UPDATE of key 7 does not wait for an open UPDATE in another row group |
+| `test_dirty_fetch_heap_control[arm07]` | heap control: an UPDATE of key 7 does not wait for an open transaction whose released savepoint inserted a key |
+| `test_dirty_fetch_heap_control[arm08]` | heap control: an UPDATE of key 7 does not wait for an open transaction whose rolled-back savepoint updated another row group |
+| `test_dirty_fetch_heap_control[arm09]` | heap control: an UPDATE of key 7 does not wait for an INSERT that already rolled back |
+| `test_dirty_fetch_heap_control[arm10]` | heap control: an INSERT of key 7, deleted and committed, does not wait for an open DELETE of key 8 in the same row group |
+| `test_dirty_fetch_heap_control[arm11]` | heap control: control: an UPDATE of key 7 on a table with a plain index does not wait for an open UPDATE in another row group |
+| `test_dirty_fetch_heap_control[arm12]` | heap control: control: an UPDATE of key 7 does not wait for an open DELETE in another row group |
+| `test_dirty_fetch_heap_control[arm13]` | heap control: pinned: an UPDATE of key 7 waits for an open UPDATE of key 8 in the same row group on the delete-vector lock, not on b's transaction |
+| `test_dirty_fetch_heap_control[arm14]` | heap control: pinned: an UPDATE of key 7 waits for an open DELETE of key 8 in the same row group on the delete-vector lock, not on b's transaction |
+| `test_dirty_fetch_heap_control[arm15]` | heap control: an INSERT of key 7 waits for an open DELETE of key 7 and succeeds when it commits |
+| `test_dirty_fetch_heap_control[arm16]` | heap control: an INSERT of key 7 waits for an open DELETE of key 7 and fails with 23505 when it rolls back |
+| `test_dirty_fetch_heap_control[arm17]` | heap control: an INSERT of key 7 waits for an open DELETE and re-INSERT of key 7 and fails with 23505 when it commits |
+| `test_dirty_fetch_heap_control[arm18]` | heap control: an INSERT of key 7 waits for an open DELETE of key 7 in a savepoint and succeeds when it commits |
+| `test_dirty_fetch_heap_control[arm19]` | heap control: an INSERT of key 7 waits for an open DELETE of key 7 in a savepoint and fails with 23505 when it rolls back |
+| `test_dirty_fetch_heap_control[arm20]` | heap control: an INSERT of key 7 fails with 23505 at once when b's DELETE of key 7 was rolled back to a savepoint |
+| `test_dirty_fetch_heap_control[arm21]` | heap control: an INSERT of key 7 fails with 23505 at once when a DELETE of key 7 already rolled back |
+| `test_dirty_fetch_heap_control[arm22]` | heap control: an INSERT of key 5000 does not wait for an INSERT of it that already rolled back |
+| `test_dirty_fetch_heap_control[arm23]` | heap control: ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and inserts when it commits |
+| `test_dirty_fetch_heap_control[arm24]` | heap control: ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and does nothing when it rolls back |
+| `test_dirty_fetch_heap_control[arm25]` | heap control: an UPDATE of key 7 waits for an open UPDATE of key 7 and ends as documented when it commits |
+| `test_dirty_fetch_heap_control[arm26]` | heap control: an UPDATE of key 7 waits for an open UPDATE of key 7 and succeeds when it rolls back |
+| `test_dirty_fetch_heap_control[arm27]` | heap control: REPEATABLE READ: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits |
+| `test_dirty_fetch_heap_control[arm28]` | heap control: SERIALIZABLE: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits |
+| `test_dirty_fetch_heap_control[arm29]` | heap control: unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it and succeeds when it rolls back |
+| `test_dirty_fetch_heap_control[arm30]` | heap control: unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and succeeds when it rolls back |
+| `test_dirty_fetch_heap_control[arm31]` | heap control: unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and fails with 23505 when it commits |
+| `test_dirty_fetch_heap_control[arm32]` | heap control: an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it commits |
+| `test_dirty_fetch_heap_control[arm33]` | heap control: an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm00]` | an UPDATE of key 7 does not wait for an open UPDATE of a key in another row group |
+| `test_dirty_fetch_pgcolumnar[arm01]` | an UPDATE of key 7 does not wait for an open INSERT of a new key |
+| `test_dirty_fetch_pgcolumnar[arm02]` | an UPDATE of key 7 does not wait for an open transaction that inserted, updated and deleted in other row groups |
+| `test_dirty_fetch_pgcolumnar[arm03]` | an INSERT of a duplicate of committed key 7 fails with 23505 at once, without waiting for an open INSERT of another key |
+| `test_dirty_fetch_pgcolumnar[arm04]` | ON CONFLICT DO NOTHING on committed key 7 does not wait for an open INSERT of another key |
+| `test_dirty_fetch_pgcolumnar[arm05]` | REPEATABLE READ: an UPDATE of key 7 does not wait for an open UPDATE in another row group |
+| `test_dirty_fetch_pgcolumnar[arm06]` | SERIALIZABLE: an UPDATE of key 7 does not wait for an open UPDATE in another row group |
+| `test_dirty_fetch_pgcolumnar[arm07]` | an UPDATE of key 7 does not wait for an open transaction whose released savepoint inserted a key |
+| `test_dirty_fetch_pgcolumnar[arm08]` | an UPDATE of key 7 does not wait for an open transaction whose rolled-back savepoint updated another row group |
+| `test_dirty_fetch_pgcolumnar[arm09]` | an UPDATE of key 7 does not wait for an INSERT that already rolled back |
+| `test_dirty_fetch_pgcolumnar[arm10]` | an INSERT of key 7, deleted and committed, does not wait for an open DELETE of key 8 in the same row group |
+| `test_dirty_fetch_pgcolumnar[arm11]` | control: an UPDATE of key 7 on a table with a plain index does not wait for an open UPDATE in another row group |
+| `test_dirty_fetch_pgcolumnar[arm12]` | control: an UPDATE of key 7 does not wait for an open DELETE in another row group |
+| `test_dirty_fetch_pgcolumnar[arm13]` | pinned: an UPDATE of key 7 waits for an open UPDATE of key 8 in the same row group on the delete-vector lock, not on b's transaction |
+| `test_dirty_fetch_pgcolumnar[arm14]` | pinned: an UPDATE of key 7 waits for an open DELETE of key 8 in the same row group on the delete-vector lock, not on b's transaction |
+| `test_dirty_fetch_pgcolumnar[arm15]` | an INSERT of key 7 waits for an open DELETE of key 7 and succeeds when it commits |
+| `test_dirty_fetch_pgcolumnar[arm16]` | an INSERT of key 7 waits for an open DELETE of key 7 and fails with 23505 when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm17]` | an INSERT of key 7 waits for an open DELETE and re-INSERT of key 7 and fails with 23505 when it commits |
+| `test_dirty_fetch_pgcolumnar[arm18]` | an INSERT of key 7 waits for an open DELETE of key 7 in a savepoint and succeeds when it commits |
+| `test_dirty_fetch_pgcolumnar[arm19]` | an INSERT of key 7 waits for an open DELETE of key 7 in a savepoint and fails with 23505 when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm20]` | an INSERT of key 7 fails with 23505 at once when b's DELETE of key 7 was rolled back to a savepoint |
+| `test_dirty_fetch_pgcolumnar[arm21]` | an INSERT of key 7 fails with 23505 at once when a DELETE of key 7 already rolled back |
+| `test_dirty_fetch_pgcolumnar[arm22]` | an INSERT of key 5000 does not wait for an INSERT of it that already rolled back |
+| `test_dirty_fetch_pgcolumnar[arm23]` | ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and inserts when it commits |
+| `test_dirty_fetch_pgcolumnar[arm24]` | ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and does nothing when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm25]` | an UPDATE of key 7 waits for an open UPDATE of key 7 and ends as documented when it commits |
+| `test_dirty_fetch_pgcolumnar[arm26]` | an UPDATE of key 7 waits for an open UPDATE of key 7 and succeeds when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm27]` | REPEATABLE READ: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits |
+| `test_dirty_fetch_pgcolumnar[arm28]` | SERIALIZABLE: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits |
+| `test_dirty_fetch_pgcolumnar[arm29]` | unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it and succeeds when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm30]` | unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and succeeds when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm31]` | unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and fails with 23505 when it commits |
+| `test_dirty_fetch_pgcolumnar[arm32]` | an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it commits |
+| `test_dirty_fetch_pgcolumnar[arm33]` | an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back |
+| `test_dirty_fetch_premise_rewrite_moves` | premise: compact_rewrite in an open transaction rewrites row group 1 once key 7 is deleted, and moves key 8 to a new row |
+| `test_dirty_fetch_no_backend_crashed` | no backend was terminated by a signal |
+
+## 427. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns
 
 The twin of `test/iceberg_nested.sh` (#2118). A struct reads into a composite whose attributes bind its fields by name, a list into an array and a map into an array of a `(key, value)` composite, through `iceberg_scan`, `iceberg_rest_scan` and a `pgcolumnar_iceberg` foreign table. Null, present-and-empty and present are judged from each data file's definition levels: the fixture's premises pin every list leaf's (rep, def) in row 2 with the committed level decoder, and every value arm's expected text is cross-checked against an independent reader of the fixture (`test/fixtures/iceberg/crosscheck_nested.py`, declining as `MISSING_DEPENDENCY` without pyarrow). Each check is one parametrized case named by the shell suite's check name; the two harnesses grade the same names.
 
