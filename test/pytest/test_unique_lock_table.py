@@ -338,6 +338,30 @@ def _x4(a, b, admin):
     return f"{w}|{ra}|{rb}|{rows}"
 
 
+def _zarm(a, b, admin, table, k1, kx, k2, n):
+    """PINNED DEADLOCKS. b inserts key 2 and stays open; a, past its budget, inserts k1
+    (taking the index lock) and kx, in key 2's bucket, and waits on it; b inserts k2.
+    -> "40P01|<rows>" when either was aborted, else "<a>,<b>|<rows>"."""
+    rb = _first_error(b, ["BEGIN", f"INSERT INTO {table} VALUES (2, -2)"])
+    out = []
+    t = _bg(a, ["BEGIN", past("pada", n), f"INSERT INTO {table} VALUES ({k1 or 0}, -1)",
+                f"INSERT INTO {table} VALUES ({kx or 0}, -1)"], out)
+    _waited(admin, a.info.backend_pid)
+    if rb == "ok":
+        rb = _first_error(b, [f"INSERT INTO {table} VALUES ({k2 or 0}, -2)"])
+    _first_error(b, ["COMMIT"])
+    t.join(150)
+    ra = out[0] if out else "hung"
+    try:
+        a.execute("COMMIT")
+    except psycopg.Error as e:
+        if ra == "ok":
+            ra = e.sqlstate
+    rows = admin.execute(f"SELECT count(*) FROM {table} WHERE id > 0").fetchone()[0]
+    res = "40P01" if "40P01" in (ra, rb) else f"{ra},{rb}"
+    return f"{res}|{rows}"
+
+
 def _validate_arm(dsn, admin):
     """CREATE UNIQUE INDEX CONCURRENTLY against an inserter past its budget held
     mid-statement. -> (premise reading, arm reading)."""
@@ -421,7 +445,7 @@ def ult(pgc_cluster):
             for t in ("ku2", "ku3"):
                 c.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
                 c.execute(f"INSERT INTO {t} VALUES (0, 0)")
-            for t in ("ku4", "ku5"):
+            for t in ("ku4", "ku5", "ku6", "ku7"):
                 c.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
                 c.execute(f"INSERT INTO {t} VALUES (0, 0)")
             c.execute("CREATE TABLE kprobe (id int PRIMARY KEY) USING pgcolumnar")
@@ -538,6 +562,13 @@ def ult(pgc_cluster):
                 r["x2"] = _x2(a, b, c)
                 r["x3"] = _x3(a, b, c)
                 r["x4"] = _x4(a, b, c)
+                k1, kx, k2a, k2b = c.execute(
+                    "WITH k AS (SELECT min(k) AS k1 FROM kbk WHERE b <> kb(2) AND k > 2) SELECT k1, "
+                    "(SELECT min(k) FROM kbk WHERE b = kb(2) AND k > 2), "
+                    "(SELECT min(k) FROM kbk WHERE b = kb(k1) AND k > k1), "
+                    "(SELECT min(k) FROM kbk WHERE b <> kb(2) AND b <> kb(k1) AND k > k1) FROM k").fetchone()
+                r["z1"] = _zarm(a, b, c, "ku6", k1, kx, k2a, 19)
+                r["z2"] = _zarm(a, b, c, "ku7", k1, kx, k2b, 20)
 
                 # the budget holds under concurrency
                 c.execute("CREATE TABLE kci (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)")
@@ -738,6 +769,18 @@ def test_no_deadlock_holder_inserts_again(ult, expect):
     expect.text(ult["x4"], "waited:103|ok|ok|3",
                 "an insert past its budget waiting on the bucket of a transaction that then inserts another key into "
                 "that index does not deadlock it: both commit")
+
+
+def test_pinned_deadlock_same_as_base(ult, expect):
+    expect.text(ult["z1"], "40P01|2",
+                "pinned, same as base (a false deadlock the buckets always had): an insert past its budget waiting on "
+                "a bucket deadlocks with that bucket's holder inserting a key in the bucket of the waiter's earlier key")
+
+
+def test_pinned_regression_against_base(ult, expect):
+    expect.text(ult["z2"], "40P01|2",
+                "pinned regression against base: an insert past its budget, holding its index lock since an earlier "
+                "key and waiting on a bucket, deadlocks with that bucket's holder inserting another key into the index")
 
 
 def test_budget_under_concurrency(ult, expect):

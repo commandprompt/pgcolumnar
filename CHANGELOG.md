@@ -1112,7 +1112,8 @@ true until the next version shipped.
   the validate scan of `CREATE UNIQUE INDEX CONCURRENTLY`, waits on. Other
   inserts into that index wait for that transaction too. An insert inside the
   budget only probes that lock, and gives back its bucket while it waits for it,
-  so writers of different keys do not deadlock where they did not before. A
+  so the deadlocks review found between writers of different keys are gone. One
+  new case remains, pinned in the suite and described in docs/limitations.md. A
   developer setting, `pgcolumnar.unique_lock_hold_ms`, pauses an insert between its
   two locks for the tests. docs/limitations.md measured the threshold instead of
   bounding it. `test/unique_lock_table.sh` and `test_unique_lock_table.py`.

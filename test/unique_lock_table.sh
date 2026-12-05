@@ -86,6 +86,10 @@ psql_run "CREATE TABLE pada (c1 int UNIQUE, c2 int UNIQUE, c3 int UNIQUE, c4 int
           INSERT INTO ku4 VALUES (0, 0);
           CREATE TABLE ku5 (id int PRIMARY KEY, v int) USING pgcolumnar;
           INSERT INTO ku5 VALUES (0, 0);
+          CREATE TABLE ku6 (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO ku6 VALUES (0, 0);
+          CREATE TABLE ku7 (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO ku7 VALUES (0, 0);
           CREATE TABLE kprobe (id int PRIMARY KEY) USING pgcolumnar;
           INSERT INTO kprobe VALUES (-1);
           CREATE TABLE kc (k int, v int) USING pgcolumnar;
@@ -515,6 +519,45 @@ send b "COMMIT;"
 sess_sync b x4f >/dev/null
 check "an insert past its budget waiting on the bucket of a transaction that then inserts another key into that index does not deadlock it: both commit" \
 	"$_w|$(since a x4)|$(since b x4)|$(q "SELECT count(*) FROM ku5 WHERE id > 0")" "waited:103|ok|ok|3"
+
+# Z1, Z2: PINNED DEADLOCKS, not passes. b (T) inserts key 2 and stays open. a (L),
+# past its budget, inserts k1, which takes ku6's (ku7's) index lock, then kx, another
+# key in key 2's bucket, and waits on that bucket. b then inserts k2. Both arms end in
+# 40P01, one of the two aborted, and the other's two rows committed.
+# Z1: k2 is in k1's bucket. Before the budget, a held that bucket for k1, so this was
+# already a deadlock there: the same as base, a false deadlock the buckets always had.
+# Z2: k2 is in a bucket a never took. Before the budget nothing waited on a and both
+# committed. With the budget a holds the index lock, which covers k2's bucket too, so b
+# waits for a: a REGRESSION this design accepts (docs/limitations.md), pinned here so a
+# change to it is seen.
+zarm() { # TAG TABLE K1 KX K2 PAST_N
+	send b "\\echo <<$1>>"
+	send b "BEGIN; INSERT INTO $2 VALUES (2, -2);"
+	sess_sync b "$1d" >/dev/null
+	send a "\\echo <<$1>>"
+	send a "BEGIN; $(past pada "$6") INSERT INTO $2 VALUES (${3:-0}, -1); INSERT INTO $2 VALUES (${4:-0}, -1);"
+	waited a >/dev/null
+	send b "INSERT INTO $2 VALUES (${5:-0}, -2);"
+	sess_sync b "$1i" >/dev/null
+	send b "COMMIT;"
+	sess_sync b "$1c" >/dev/null
+	sess_sync a "$1e" >/dev/null
+	send a "COMMIT;"
+	sess_sync a "$1f" >/dev/null
+	local ra rb
+	ra="$(since a "$1")"
+	rb="$(since b "$1")"
+	if [ "$ra" = 40P01 ] || [ "$rb" = 40P01 ]; then echo -n 40P01; else echo -n "$ra,$rb"; fi
+	echo "|$(q "SELECT count(*) FROM $2 WHERE id > 0")"
+}
+read -r ZK1 ZKX ZK2A ZK2B <<<"$(q "WITH k AS (SELECT min(k) AS k1 FROM kbk WHERE b <> kb(2) AND k > 2)
+	SELECT k1 || ' ' || (SELECT min(k) FROM kbk WHERE b = kb(2) AND k > 2) || ' ' ||
+	       (SELECT min(k) FROM kbk WHERE b = kb(k1) AND k > k1) || ' ' ||
+	       (SELECT min(k) FROM kbk WHERE b <> kb(2) AND b <> kb(k1) AND k > k1) FROM k")"
+check "pinned, same as base (a false deadlock the buckets always had): an insert past its budget waiting on a bucket deadlocks with that bucket's holder inserting a key in the bucket of the waiter's earlier key" \
+	"$(zarm z1 ku6 "$ZK1" "$ZKX" "$ZK2A" 19)" "40P01|2"
+check "pinned regression against base: an insert past its budget, holding its index lock since an earlier key and waiting on a bucket, deadlocks with that bucket's holder inserting another key into the index" \
+	"$(zarm z2 ku7 "$ZK1" "$ZKX" "$ZK2B" 20)" "40P01|2"
 
 # C1: the budget holds under concurrency. b inserts one key into each of the 64
 # partitions of kci (empty, partitioned as ki), inside its budget, and stays open. a spends its budget, then inserts
