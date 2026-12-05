@@ -17,6 +17,20 @@ true until the next version shipped.
 ## [Unreleased]
 
 ### Added
+- `iceberg_scan`, `iceberg_rest_scan` and the `pgcolumnar_iceberg` foreign table
+  read struct, list and map columns (#2118). A struct reads into a composite
+  whose attributes bind its fields by name, a list into an array and a map into
+  an array of a `(key, value)` composite. Every node binds by field id, so
+  renamed, reordered, promoted and added nested fields read as they do at top
+  level, and deletes keep nested values aligned. Null and empty are judged from
+  the file's definition levels: a null list and an empty one differ. Two
+  repeated levels on one path (a list of lists, say) are refused with 0A000 from
+  the schema, before any file is opened; the foreign table refuses them only
+  when the query reads the column. A declaration that does not fit, or a domain
+  inside a nested column, is 42804, and an attribute naming no field is 42703.
+  Malformed levels, an OPTIONAL map key and a legacy two-level list are refused
+  per file. Before, any nested column was 0A000 whatever its declaration
+  (#1788).
 - The Parquet reader decodes BROTLI-compressed pages when the build links
   libbrotlidec (#2124). The Makefile finds it with pkg-config, as it finds lz4
   and zstd, and `make PGC_WITHOUT_BROTLI=1` leaves it out. A page is

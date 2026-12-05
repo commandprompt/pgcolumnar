@@ -584,3 +584,15 @@
 18 test_snappy_copies.py::test_avro_copies_decode_within_6x_of_deflate if-env PGC_SKIP_TIMING=1
 19 test_snappy_copies.py::test_parquet_copies_decode_about_as_fast_as_a_literal if-env PGC_SKIP_TIMING=1
 19 test_snappy_copies.py::test_avro_copies_decode_within_6x_of_deflate if-env PGC_SKIP_TIMING=1
+
+# Iceberg nested columns (#2118): the Garage arms run only with PGC_S3_INTEGRATION_ENDPOINT set.
+15 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+16 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+17 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+18 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+19 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+15 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+16 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+17 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+18 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+19 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT

@@ -2321,8 +2321,12 @@ table at its current snapshot. It has these limits:
   row. The memory is not bounded by `work_mem`: 10,000,000 position deletes need
   about 80 MB. A delete row that names no data file the scan reads costs nothing.
   So does one for a file that a `pgcolumnar_iceberg` foreign table prunes.
-- Only top-level primitive columns can be read. A column that names a struct,
-  list or map field is an error, whatever type it is declared with (#1788).
+- A struct, list or map column reads into a composite or array type (#2118),
+  with at most one repeated level on any path. A list of lists, a list of maps
+  or a map of lists is refused with SQLSTATE 0A000: a PostgreSQL array cannot
+  hold ragged lists. So are a legacy two-level list in a data file and a nested
+  column in a data file without field ids. A nested column is not used for file
+  pruning, cannot be an equality-delete column and cannot be read as `jsonb`.
 - A promoted column (`int` to `long`, `float` to `double`, or a wider `decimal`)
   reads as its current type. Files from before the promotion are widened.
   Declaring it with a narrower type than a live file stores is refused.
