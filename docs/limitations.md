@@ -1295,7 +1295,10 @@ therefore still be cheaper as a scan.
 - Stale index entries left by deletes and updates are filtered on fetch and
   reclaimed by `REINDEX`, not removed opportunistically. `REINDEX` keeps the entry
   of a deleted row only while a transaction that began before the delete is still
-  running, as it does on heap.
+  running, as it does on heap. `REINDEX CONCURRENTLY` and `CREATE INDEX
+  CONCURRENTLY` keep none of them, also as on heap (#2379). They index the rows
+  their own snapshot sees. PostgreSQL waits for every older transaction before the
+  new index is used.
 - `CREATE INDEX CONCURRENTLY`, `REINDEX INDEX CONCURRENTLY` and `REINDEX TABLE
   CONCURRENTLY` work on a columnar table, and writes continue while they run
   (#2099). PostgreSQL keeps its own locks and waits. The table access method's
