@@ -33,13 +33,30 @@
 #         zstd-over      one zstd frame stating no size whose RLE blocks expand
 #                        to AV_MAX_BLOCK + 128 KiB
 #         zstd-total     9 zstd blocks of 128 MiB each (RLE, no stated size)
+#         zstd-fcs-window one zstd frame stating 512 MiB, with 50 bytes: past
+#                        AV_MAX_BLOCK and below palloc's MaxAllocSize (1 GiB), so
+#                        only our bound refuses it (#2124 review)
+#         snappy-window  one snappy block claiming 512 MiB from a 25 MiB
+#                        literal: inside the 64/3 bound, so only AV_MAX_BLOCK
+#                        refuses it
+#         snappy-long    one snappy block claiming 1 MiB whose copies write
+#                        200 MiB of zeros: output past its own claim
+#         zstd-trunc     one zstd frame stating no size, cut after its first
+#                        raw block of two, so no block carries Last_Block
 #       Prints "bomb KIND BYTES".
+#
+#   gen_avro_codec.py facts FILE
+#       What the file's blocks are, read by the format rules alone: for
+#       zstandard "zstandard blocks=N frames=F fcs=none|stated", F the most
+#       frames in one block; for snappy "snappy blocks=N crc=be|le|bad
+#       length=decoded|other". Used on Java Iceberg's manifests.
 import bz2
 import struct
 import sys
 import zlib
 
 AV_MAX_BLOCK = 256 * 1024 * 1024
+MAX_ALLOC = 0x3FFFFFFF                      # PostgreSQL's MaxAllocSize
 MIB = 1024 * 1024
 ZSTD_MAGIC = b"\x28\xb5\x2f\xfd"
 
@@ -77,8 +94,9 @@ def read_bytes(buf, pos):
     return bytes(buf[pos:pos + n]), pos + n
 
 
-def read_ocf(path):
-    """-> (metadata [(key, value)], codec, sync, [(count, decoded block)])"""
+def read_ocf(path, raw=False):
+    """-> (metadata [(key, value)], codec, sync, [(count, decoded block)]), or each
+    block as stored when `raw`"""
     buf = open(path, "rb").read()
     assert buf[:4] == b"Obj\x01", "not an Avro container: " + path
     pos = 4
@@ -105,7 +123,7 @@ def read_ocf(path):
         pos += size
         assert buf[pos:pos + 16] == sync, "bad sync marker in " + path
         pos += 16
-        blocks.append((count, decode(codec, data)))
+        blocks.append((count, data if raw else decode(codec, data)))
     return meta, codec, sync, blocks
 
 
@@ -311,10 +329,61 @@ def zstd_decode(data):
         if raw_only:
             out += body
         else:
-            assert fcs is not None, "a compressed frame with no stated size"
-            out += pa().decompress(data[start:pos], decompressed_size=fcs,
-                                   codec="zstd", asbytes=True)
+            # A frame stating no size (Java Iceberg writes only these) goes
+            # through pyarrow's streaming reader, which needs no size.
+            out += zstd_stream(data[start:pos]) if fcs is None else pa().decompress(
+                data[start:pos], decompressed_size=fcs, codec="zstd", asbytes=True)
     return bytes(out)
+
+
+def zstd_stream(frame):
+    p = pa()
+    return p.CompressedInputStream(p.BufferReader(frame), "zstd").read()
+
+
+def zstd_frames(data):
+    """-> [(fhd, fcs or None)] for each frame of a block, by the format rules."""
+    frames, pos = [], 0
+    while pos < len(data):
+        assert data[pos:pos + 4] == ZSTD_MAGIC, "not a zstd frame at %d" % pos
+        fhd = data[pos + 4]
+        fcs_flag, single = fhd >> 6, (fhd >> 5) & 1
+        pos += 5 + (0 if single else 1) + [0, 1, 2, 4][fhd & 3]
+        fcs_len = [1 if single else 0, 2, 4, 8][fcs_flag]
+        fcs = int.from_bytes(data[pos:pos + fcs_len], "little") if fcs_len else None
+        pos += fcs_len
+        while True:
+            h = int.from_bytes(data[pos:pos + 3], "little")
+            pos += 3 + (1 if (h >> 1) & 3 == 1 else h >> 3)
+            if h & 1:
+                break
+        pos += 4 if (fhd >> 2) & 1 else 0
+        frames.append((fhd, fcs))
+    return frames
+
+
+def facts(path):
+    _, codec, _, blocks = read_ocf(path, raw=True)
+    if codec == "zstandard":
+        fr = [zstd_frames(d) for _, d in blocks]
+        stated = {f[1] is not None for b in fr for f in b}
+        print("zstandard blocks=%d frames=%d fcs=%s" % (
+            len(blocks), max(len(b) for b in fr),
+            "none" if stated == {False} else "stated"))
+    elif codec == "snappy":
+        crcs, lengths = set(), set()
+        for _, d in blocks:
+            body, crc = d[:-4], d[-4:]
+            n, _ = read_uvarint(body, 0)
+            out = pa().decompress(body, decompressed_size=n, codec="snappy", asbytes=True)
+            v = zlib.crc32(out) & 0xFFFFFFFF
+            crcs.add("be" if crc == struct.pack(">I", v) else
+                     "le" if crc == struct.pack("<I", v) else "bad")
+            lengths.add("decoded" if n == len(out) else "other")
+        print("snappy blocks=%d crc=%s length=%s" % (
+            len(blocks), ",".join(sorted(crcs)), ",".join(sorted(lengths))))
+    else:
+        print("%s blocks=%d" % (codec, len(blocks)))
 
 
 # ---- commands ---------------------------------------------------------------
@@ -356,6 +425,26 @@ def bomb(kind, out):
         blocks, codec = [(0, zstd_frame_rle_nosize(AV_MAX_BLOCK + 128 * 1024))], "zstandard"
     elif kind == "zstd-total":
         blocks, codec = [(0, zstd_frame_rle_nosize(128 * MIB))] * 9, "zstandard"
+    elif kind == "zstd-trunc":
+        whole = zstd_frame_nosize(b"\x07" * (256 * 1024))     # two raw blocks of 128 KiB
+        cut = len(ZSTD_MAGIC) + 2 + 3 + 128 * 1024
+        assert whole[cut] & 1 == 1 and whole[len(ZSTD_MAGIC) + 2] & 1 == 0
+        blocks, codec = [(0, whole[:cut])], "zstandard"
+    elif kind == "zstd-fcs-window":
+        stated = 512 * MIB
+        assert AV_MAX_BLOCK < stated < MAX_ALLOC
+        blocks, codec = [(0, zstd_frame_stated(stated, b"\x00" * 50))], "zstandard"
+    elif kind == "snappy-window":
+        claim, lit = 512 * MIB, 25 * MIB
+        # A literal of `lit` bytes: tag 0xfc (length in the next 4 bytes, minus 1).
+        body = varint(claim) + b"\xfc" + struct.pack("<I", lit - 1) + b"\x00" * lit
+        assert AV_MAX_BLOCK < claim < MAX_ALLOC
+        assert claim <= -(-((len(body) - len(varint(claim))) * 64) // 3)
+        blocks, codec = [(0, body + b"\x00" * 4)], "snappy"
+    elif kind == "snappy-long":
+        body = snappy_zeros(200 * MIB)
+        body = varint(MIB) + body[len(varint(200 * MIB)):]   # claims 1 MiB
+        blocks, codec = [(0, body + crc_zeros(MIB))], "snappy"
     else:
         raise SystemExit("unknown bomb " + kind)
     n = write_ocf(out, meta, codec, sync, blocks)
@@ -368,6 +457,8 @@ def main():
                   sys.argv[5] if len(sys.argv) > 5 else None)
     elif len(sys.argv) == 4 and sys.argv[1] == "bomb":
         bomb(sys.argv[2], sys.argv[3])
+    elif len(sys.argv) == 3 and sys.argv[1] == "facts":
+        facts(sys.argv[2])
     else:
         raise SystemExit(__doc__ if __doc__ else "usage: see the header")
 

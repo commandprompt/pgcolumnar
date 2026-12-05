@@ -87,8 +87,16 @@ echo "-- this build has libzstd: $ZSTD"
 # ---- the source and its controls ---------------------------------------------
 cp "$FX/manifest-0.avro" "$W/m.avro"
 cp "$FX/manifest-list.avro" "$W/l.avro"
-# rows SQL -> its one value, or "error: SQLSTATE message" when it fails.
-rows() { local e; e="$(err_of "$1")"; if [ "$e" = ok ]; then q "$1"; else echo "error: $e"; fi; }
+# rows SQL -> its one value, or, when it fails, lib.sh's QUERY_ERROR.N with the
+# error: unique to this failure, so two failed reads never compare equal.
+rows() {
+	local e seq
+	e="$(err_of "$1")"
+	if [ "$e" = ok ]; then q "$1"; return; fi
+	seq=$(( $(cat "$PGC_WORKDIR/.query_error_seq" 2>/dev/null || echo 0) + 1 ))
+	echo "$seq" > "$PGC_WORKDIR/.query_error_seq"
+	echo "QUERY_ERROR.$seq ($e)"
+}
 rows_m() { rows "SELECT count(*) || '|' || md5(string_agg(t::text, ';' ORDER BY t::text)) FROM pgcolumnar.read_avro_manifest('$1') t"; }
 rows_l() { rows "SELECT count(*) || '|' || md5(string_agg(t::text, ';' ORDER BY t::text)) FROM pgcolumnar.read_manifest_list('$1') t"; }
 ORACLE_M="$(rows_m "$W/m.avro")"
@@ -153,6 +161,33 @@ else
 		"$(refusal "SELECT count(*) FROM pgcolumnar.iceberg_scan('$(md_of zstandard)') AS t(id bigint, dt date)" 0A000 zstandard .avro)" "0A000|words:yes"
 fi
 
+# ---- Java Iceberg's own manifests ---------------------------------------------
+# Written by Java Iceberg 1.12 with write.manifest.compression-codec (#2124 review,
+# B2; test/fixtures/java_avro_codecs/README.md). Java states no zstd content size,
+# so these take the streamed path real files take. Each is judged against its own
+# null re-encoding, which the generator's independent decoder wrote, so no codec
+# path of the reader under test decides the oracle.
+JX="$TESTDIR/fixtures/java_avro_codecs"
+JAVA="snappy-manifest-700entries-3blocks snappy-manifest-1entry-1block zstd-manifest-700entries-3blocks zstd-manifest-1entry-1block"
+JFACTS=""; JCOUNT=""
+for j in $JAVA; do
+	cp "$JX/java-$j.avro" "$W/j-$j.avro"
+	gen transcode "$W/j-$j.avro" null "$W/j-$j-null.avro" >/dev/null
+	JFACTS+="$(gen facts "$W/j-$j.avro"); "
+	JCOUNT+="$(rows_m "$W/j-$j-null.avro" | cut -d'|' -f1) "
+done
+check "premise: Java's manifests re-encode to null with 700, 1, 700 and 1 entries" "$JCOUNT" "700 1 700 1 "
+check "premise: Java's snappy CRCs are big-endian over the decoded bytes, and its zstd blocks are one frame each stating no content size" \
+	"$JFACTS" "snappy blocks=3 crc=be length=decoded; snappy blocks=1 crc=be length=decoded; zstandard blocks=3 frames=1 fcs=none; zstandard blocks=1 frames=1 fcs=none; "
+check "Java Iceberg's 700-entry snappy manifest reads as its null re-encoding" \
+	"$(rows_m "$W/j-snappy-manifest-700entries-3blocks.avro")" "$(rows_m "$W/j-snappy-manifest-700entries-3blocks-null.avro")"
+check "Java Iceberg's 1-entry snappy manifest reads as its null re-encoding" \
+	"$(rows_m "$W/j-snappy-manifest-1entry-1block.avro")" "$(rows_m "$W/j-snappy-manifest-1entry-1block-null.avro")"
+zstd_case "Java Iceberg's 700-entry zstandard manifest reads as its null re-encoding (refused without libzstd)" \
+	"$W/j-zstd-manifest-700entries-3blocks.avro" "$(rows_m "$W/j-zstd-manifest-700entries-3blocks-null.avro")" rows_m read_avro_manifest
+zstd_case "Java Iceberg's 1-entry zstandard manifest reads as its null re-encoding (refused without libzstd)" \
+	"$W/j-zstd-manifest-1entry-1block.avro" "$(rows_m "$W/j-zstd-manifest-1entry-1block-null.avro")" rows_m read_avro_manifest
+
 # ---- snappy's CRC -------------------------------------------------------------
 check "a snappy block whose CRC is flipped is refused XX001" \
 	"$(refusal "SELECT count(*) FROM pgcolumnar.read_avro_manifest('$W/m-snappy-badcrc.avro')" XX001 CRC)" "XX001|words:yes"
@@ -162,7 +197,7 @@ check "a snappy block whose CRC covers the compressed bytes is refused XX001" \
 	"$(refusal "SELECT count(*) FROM pgcolumnar.read_avro_manifest('$W/m-snappy-crccomp.avro')" XX001 CRC)" "XX001|words:yes"
 
 # ---- bounds -------------------------------------------------------------------
-for b in snappy-claim snappy-total zstd-fcs-huge zstd-fcs-short zstd-over zstd-total; do
+for b in snappy-claim snappy-total snappy-window snappy-long zstd-fcs-huge zstd-fcs-short zstd-fcs-window zstd-over zstd-total zstd-trunc; do
 	gen bomb "$b" "$W/bomb-$b.avro" >/dev/null
 done
 check "a snappy length header claiming more than 64/3 of its compressed bytes is refused XX001 before decoding" \
@@ -180,10 +215,59 @@ zstd_bound "a zstd frame stating 1 TiB is refused 54000 before decoding, not siz
 	"$W/bomb-zstd-fcs-huge.avro" 54000 states
 zstd_bound "a zstd frame stating 100 bytes and holding 50 is refused XX001 (0A000 without libzstd)" \
 	"$W/bomb-zstd-fcs-short.avro" XX001 zstd
+# A frame that states no size and ends before its last block. A streaming decoder
+# would wait for more input; the reader's walk over the frame's block headers
+# refuses it before decoding.
+zstd_bound "a zstd frame stating no size that ends before its last block is refused XX001 (0A000 without libzstd)" \
+	"$W/bomb-zstd-trunc.avro" XX001 zstd
 zstd_bound "a zstd frame stating no size that expands past AV_MAX_BLOCK is refused 54000 (0A000 without libzstd)" \
 	"$W/bomb-zstd-over.avro" 54000 "exceeds"
 zstd_bound "zstd blocks holding no object still count toward the 1 GiB total and are refused 54000 (0A000 without libzstd)" \
 	"$W/bomb-zstd-total.avro" 54000 "decompresses past"
+
+# THE WINDOW BETWEEN AV_MAX_BLOCK (256 MiB) AND palloc's MaxAllocSize (1 GiB). A
+# claim past 1 GiB is refused by palloc itself, so only a claim inside the window
+# shows that our bound refuses it (#2124 review). Without the bound, palloc grants
+# 512 MiB untouched and the short output fails later, as XX001.
+check "a snappy length header claiming 512 MiB, inside the 64/3 bound, is refused 54000 by the block limit" \
+	"$(refusal "SELECT count(*) FROM pgcolumnar.read_avro_manifest('$W/bomb-snappy-window.avro')" 54000 exceeds)" "54000|words:yes"
+zstd_bound "a zstd frame stating 512 MiB, inside palloc's limit, is refused 54000 before decoding (0A000 without libzstd)" \
+	"$W/bomb-zstd-fcs-window.avro" 54000 states
+
+# PEAK MEMORY, where the decoder writes real output before it refuses. One session
+# reads the backend's peak resident memory, reads FILE, and reads it again:
+# "<sqlstate> peak under MB MB", or the growth, or why it could not be read.
+peak() {	# peak FILE MB
+	local hwm out base err pk
+	hwm="SELECT substring(pg_read_file('/proc/self/status') from 'VmHWM:\s*(\d+)')"
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-X -At -v VERBOSITY=verbose -c "$hwm" \
+		-c "SELECT count(*) FROM pgcolumnar.read_avro_manifest('$1')" -c "$hwm" 2>&1)"
+	base="$(sed -n 1p <<<"$out")"; pk="$(tail -1 <<<"$out")"
+	err="$(sed -n 's/^ERROR: *\([0-9A-Z]\{5\}\):.*/\1/p' <<<"$out" | head -1)"
+	if pgc_is_number "$base" && pgc_is_number "$pk"; then
+		if [ $((pk - base)) -lt $(($2 * 1024)) ]; then echo "${err:-ok} peak under $2 MB"
+		else echo "${err:-ok} peak rose $((pk - base)) kB"; fi
+	else
+		echo "(no reading: $(tr '\n' ' ' <<<"$out"))"
+	fi
+}
+# A stream that writes past its own length header stops there: decoding on to the
+# end would write 200 MiB.
+check "a snappy stream that writes past its length header is refused XX001 with peak memory under 64 MB" \
+	"$(peak "$W/bomb-snappy-long.avro" 64)" "XX001 peak under 64 MB"
+# 9 empty blocks of 128 MiB: one block's buffer and the file at a time, under
+# AV_MAX_BLOCK (measured: 182 MB snappy, 130 MB zstd). Keeping every block would
+# pass 1 GiB, and a snappy buffer rounded up to 256 MiB, 310 MB.
+check "refusing 9 empty snappy blocks of 128 MiB keeps peak memory under 256 MB" \
+	"$(peak "$W/bomb-snappy-total.avro" 256)" "54000 peak under 256 MB"
+if [ "$ZSTD" = yes ]; then ZW=54000; else ZW=0A000; fi
+# The frame fills one whole block before it is refused: AV_MAX_BLOCK + 64 MiB
+# (measured: 257 MB).
+check "refusing a zstd frame that grows past AV_MAX_BLOCK keeps peak memory under 320 MB (0A000 without libzstd)" \
+	"$(peak "$W/bomb-zstd-over.avro" 320)" "$ZW peak under 320 MB"
+check "refusing 9 empty zstd blocks of 128 MiB keeps peak memory under 256 MB (0A000 without libzstd)" \
+	"$(peak "$W/bomb-zstd-total.avro" 256)" "$ZW peak under 256 MB"
 
 # ---- refusals -----------------------------------------------------------------
 check "a bzip2 manifest is refused 0A000, naming the codec and the file" \

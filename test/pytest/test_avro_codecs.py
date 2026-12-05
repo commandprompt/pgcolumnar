@@ -38,7 +38,14 @@ GEN = TEST / "gen_avro_codec.py"
 TRANSCODES = ("null", "deflate", "snappy", "zstandard", "bzip2")
 VARIANTS = (("snappy", "badcrc"), ("snappy", "crcle"), ("snappy", "crccomp"),
             ("zstandard", "frames"), ("zstandard", "nosize"))
-BOMBS = ("snappy-claim", "snappy-total", "zstd-fcs-huge", "zstd-fcs-short", "zstd-over", "zstd-total")
+BOMBS = ("snappy-claim", "snappy-total", "snappy-window", "snappy-long", "zstd-fcs-huge", "zstd-fcs-short",
+         "zstd-fcs-window", "zstd-over", "zstd-total", "zstd-trunc")
+JX = TEST / "fixtures" / "java_avro_codecs"
+JAVA = ("snappy-manifest-700entries-3blocks", "snappy-manifest-1entry-1block",
+        "zstd-manifest-700entries-3blocks", "zstd-manifest-1entry-1block")
+JFACTS_WANT = ("snappy blocks=3 crc=be length=decoded; snappy blocks=1 crc=be length=decoded; "
+               "zstandard blocks=3 frames=1 fcs=none; zstandard blocks=1 frames=1 fcs=none; ")
+HWM = r"SELECT substring(pg_read_file('/proc/self/status') from 'VmHWM:\s*(\d+)')"
 GEN_WANT = ("null:roundtrip ok 2 deflate:roundtrip ok 2 snappy:roundtrip ok 2 zstandard:roundtrip ok 2 "
             "bzip2:roundtrip ok 2 snappy-badcrc:roundtrip ok 2 snappy-crcle:roundtrip ok 2 "
             "snappy-crccomp:roundtrip ok 2 zstandard-frames:roundtrip ok 2 zstandard-nosize:roundtrip ok 2 ")
@@ -73,14 +80,33 @@ def _refusal(dsn, sql, want, *words):
 
 
 def _rows(dsn, sql):
-    """-> the statement's one value, or "error: SQLSTATE message"."""
+    """-> the statement's one value, or a query_error() naming the failure: unique to
+    it, so two failed reads never compare equal."""
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute("SET statement_timeout = '120s'")
             row = conn.execute(sql).fetchone()
     except psycopg.Error as exc:
-        return f"error: {exc.sqlstate} {exc.diag.message_primary}"
+        return query_error(f"{exc.sqlstate} {exc.diag.message_primary}")
     return query_error(f"no value from {sql}") if row is None or row[0] is None else row[0]
+
+
+def _peak(dsn, sql, mb):
+    """One session reads the backend's peak resident memory, runs `sql`, and reads it
+    again: "<sqlstate> peak under MB MB", or the growth, or why it was not read."""
+    try:
+        with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+            base = int(conn.execute(HWM).fetchone()[0])
+            try:
+                conn.execute(sql).fetchall()
+                state = "ok"
+            except psycopg.Error as exc:
+                state = exc.sqlstate or "?"
+            peak = int(conn.execute(HWM).fetchone()[0])
+    except (psycopg.Error, TypeError, ValueError) as exc:
+        return query_error(f"no reading: {exc}")
+    grew = peak - base
+    return f"{state} peak under {mb} MB" if grew < mb * 1024 else f"{state} peak rose {grew} kB"
 
 
 def _md5_of(source):
@@ -149,6 +175,18 @@ def avc(pgc_cluster, server_dir):
         r[f"t {c}"] = _rows(dsn, f"SELECT count(*) || '|' || md5(string_agg(t::text, ';' ORDER BY t::text)) FROM {scan(c)}")
     r["t refuse zstandard"] = _refusal(dsn, f"SELECT count(*) FROM {scan('zstandard')}", "0A000", "zstandard", ".avro")
 
+    jfacts, jcount = "", ""
+    for j in JAVA:
+        src, null = w / f"j-{j}.avro", w / f"j-{j}-null.avro"
+        shutil.copyfile(JX / f"java-{j}.avro", src)
+        _gen("transcode", src, "null", null)
+        jfacts += f"{_gen('facts', src)}; "
+        jcount += f"{str(rows_m(null)).split('|')[0]} "
+        r[f"j {j}"], r[f"j {j} null"] = rows_m(src), rows_m(null)
+        r[f"j refuse {j}"] = _refusal(dsn, f"SELECT count(*) FROM pgcolumnar.read_avro_manifest('{src}')",
+                                      "0A000", "zstandard", str(src))
+    r["j facts"], r["j count"] = jfacts, jcount
+
     for v in ("badcrc", "crcle", "crccomp"):
         r[f"crc {v}"] = _refusal(dsn, f"SELECT count(*) FROM pgcolumnar.read_avro_manifest('{w / f'm-snappy-{v}.avro'}')",
                                  "XX001", "CRC")
@@ -157,7 +195,13 @@ def avc(pgc_cluster, server_dir):
     rd = lambda b: f"SELECT count(*) FROM pgcolumnar.read_avro_manifest('{w / f'bomb-{b}.avro'}')"
     r["snappy-claim"] = _refusal(dsn, rd("snappy-claim"), "XX001", "snappy", "claims")
     r["snappy-total"] = _refusal(dsn, rd("snappy-total"), "54000", "decompresses past")
+    r["snappy-window"] = _refusal(dsn, rd("snappy-window"), "54000", "exceeds")
+    r["peak snappy-long"] = _peak(dsn, rd("snappy-long"), 64)
+    r["peak snappy-total"] = _peak(dsn, rd("snappy-total"), 256)
+    r["peak zstd-over"] = _peak(dsn, rd("zstd-over"), 320)
+    r["peak zstd-total"] = _peak(dsn, rd("zstd-total"), 256)
     for b, state, word in (("zstd-fcs-huge", "54000", "states"), ("zstd-fcs-short", "XX001", "zstd"),
+                           ("zstd-fcs-window", "54000", "states"), ("zstd-trunc", "XX001", "zstd"),
                            ("zstd-over", "54000", "exceeds"), ("zstd-total", "54000", "decompresses past")):
         r[b] = _refusal(dsn, rd(b), state, word)
         r[f"{b} nolib"] = _refusal(dsn, rd(b), "0A000", "zstandard", str(w / f"bomb-{b}.avro"))
@@ -189,11 +233,8 @@ def test_the_committed_fixtures_are_present(expect):
 
 def test_pyarrow_is_present(expect):
     """The shell skips the whole suite without pyarrow, under this name."""
-    try:
-        import pyarrow  # noqa: F401
-    except ImportError:
-        expect.cannot_run("MISSING_DEPENDENCY", "pyarrow is not installed",
-                          name="pyarrow writes the snappy and zstd fixtures")
+    pyarrow = expect.require_module("pyarrow", name="pyarrow writes the snappy and zstd fixtures")
+    if pyarrow is None:
         return
     expect.text(str(pyarrow.Codec.is_available("snappy")), "True",
                 "premise: pyarrow has the snappy codec the generator uses")
@@ -266,6 +307,42 @@ def test_a_zstandard_table_reads(avc, expect):
                 "a table whose manifest list and manifest are zstandard reads as the deflate table (refused without libzstd)")
 
 
+# ---- Java Iceberg's own manifests ---------------------------------------------
+def test_the_java_manifests_hold_their_entries(avc, expect):
+    expect.text(avc["j count"], "700 1 700 1 ",
+                "premise: Java's manifests re-encode to null with 700, 1, 700 and 1 entries")
+
+
+def test_the_java_frame_facts(avc, expect):
+    expect.text(avc["j facts"], JFACTS_WANT,
+                "premise: Java's snappy CRCs are big-endian over the decoded bytes, "
+                "and its zstd blocks are one frame each stating no content size")
+
+
+def test_javas_700_entry_snappy_manifest_reads(avc, expect):
+    j = "snappy-manifest-700entries-3blocks"
+    expect.text(avc[f"j {j}"], avc[f"j {j} null"],
+                "Java Iceberg's 700-entry snappy manifest reads as its null re-encoding")
+
+
+def test_javas_1_entry_snappy_manifest_reads(avc, expect):
+    j = "snappy-manifest-1entry-1block"
+    expect.text(avc[f"j {j}"], avc[f"j {j} null"],
+                "Java Iceberg's 1-entry snappy manifest reads as its null re-encoding")
+
+
+def test_javas_700_entry_zstandard_manifest_reads(avc, expect):
+    j = "zstd-manifest-700entries-3blocks"
+    expect.text(*_zstd(avc, f"j {j}", f"j {j} null", f"j refuse {j}"),
+                "Java Iceberg's 700-entry zstandard manifest reads as its null re-encoding (refused without libzstd)")
+
+
+def test_javas_1_entry_zstandard_manifest_reads(avc, expect):
+    j = "zstd-manifest-1entry-1block"
+    expect.text(*_zstd(avc, f"j {j}", f"j {j} null", f"j refuse {j}"),
+                "Java Iceberg's 1-entry zstandard manifest reads as its null re-encoding (refused without libzstd)")
+
+
 # ---- snappy's CRC -------------------------------------------------------------
 def test_a_flipped_snappy_crc_is_refused(avc, expect):
     expect.text(avc["crc badcrc"], "XX001|words:yes", "a snappy block whose CRC is flipped is refused XX001")
@@ -308,6 +385,13 @@ def test_a_zstd_frame_shorter_than_it_states_is_refused(avc, expect):
                 "a zstd frame stating 100 bytes and holding 50 is refused XX001 (0A000 without libzstd)")
 
 
+def test_a_zstd_frame_cut_before_its_last_block_is_refused(avc, expect):
+    """A streaming decoder would wait for more input; the reader's walk over the
+    frame's block headers refuses it before decoding."""
+    expect.text(*_bound(avc, "zstd-trunc", "XX001"),
+                "a zstd frame stating no size that ends before its last block is refused XX001 (0A000 without libzstd)")
+
+
 def test_a_zstd_frame_with_no_size_past_the_block_cap_is_refused(avc, expect):
     expect.text(*_bound(avc, "zstd-over", "54000"),
                 "a zstd frame stating no size that expands past AV_MAX_BLOCK is refused 54000 (0A000 without libzstd)")
@@ -316,6 +400,44 @@ def test_a_zstd_frame_with_no_size_past_the_block_cap_is_refused(avc, expect):
 def test_empty_zstd_blocks_count_toward_the_total(avc, expect):
     expect.text(*_bound(avc, "zstd-total", "54000"),
                 "zstd blocks holding no object still count toward the 1 GiB total and are refused 54000 (0A000 without libzstd)")
+
+
+def test_a_snappy_claim_inside_the_window_is_refused_by_the_block_limit(avc, expect):
+    """Between AV_MAX_BLOCK and MaxAllocSize only our bound refuses a claim: without
+    it palloc grants 512 MiB untouched and the short output fails later, as XX001."""
+    expect.text(avc["snappy-window"], "54000|words:yes",
+                "a snappy length header claiming 512 MiB, inside the 64/3 bound, is refused 54000 by the block limit")
+
+
+def test_a_zstd_frame_stating_a_size_inside_the_window_is_refused(avc, expect):
+    expect.text(*_bound(avc, "zstd-fcs-window", "54000"),
+                "a zstd frame stating 512 MiB, inside palloc's limit, is refused 54000 before decoding (0A000 without libzstd)")
+
+
+def test_a_snappy_stream_past_its_claim_stops_there(avc, expect):
+    expect.text(avc["peak snappy-long"], "XX001 peak under 64 MB",
+                "a snappy stream that writes past its length header is refused XX001 with peak memory under 64 MB")
+
+
+def test_empty_snappy_blocks_keep_peak_memory_to_one_block(avc, expect):
+    """One block's buffer and the file at a time (measured: 182 MB). Keeping every
+    block would pass 1 GiB, and a buffer rounded up to 256 MiB, 310 MB."""
+    expect.text(avc["peak snappy-total"], "54000 peak under 256 MB",
+                "refusing 9 empty snappy blocks of 128 MiB keeps peak memory under 256 MB")
+
+
+def _zw(avc):
+    return "54000" if avc["zstd"] == "yes" else "0A000"
+
+
+def test_a_zstd_frame_past_the_block_cap_keeps_peak_memory_low(avc, expect):
+    expect.text(avc["peak zstd-over"], f"{_zw(avc)} peak under 320 MB",
+                "refusing a zstd frame that grows past AV_MAX_BLOCK keeps peak memory under 320 MB (0A000 without libzstd)")
+
+
+def test_empty_zstd_blocks_keep_peak_memory_to_one_block(avc, expect):
+    expect.text(avc["peak zstd-total"], f"{_zw(avc)} peak under 256 MB",
+                "refusing 9 empty zstd blocks of 128 MiB keeps peak memory under 256 MB (0A000 without libzstd)")
 
 
 # ---- refusals -----------------------------------------------------------------

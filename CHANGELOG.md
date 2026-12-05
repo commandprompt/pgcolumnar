@@ -1102,6 +1102,18 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- `iceberg_scan`, `read_avro_manifest` and `read_manifest_list` read Avro
+  manifests compressed with `snappy` or `zstandard` (#2124). Java Iceberg writes
+  them when `write.manifest.compression-codec` is `snappy` or `zstd`, and the
+  reader refused both with `0A000 Avro codec "zstandard" is not supported yet`.
+  A snappy block's big-endian CRC32 is checked against its decoded bytes. No
+  buffer is sized from a length the bytes cannot back. A snappy length past the
+  format's 64/3 expansion bound fails with XX001. A zstd frame's stated size is
+  checked against the 256 MiB block limit, and it never sizes the buffer. Every
+  codec counts toward the 1 GiB manifest limit in decompressed bytes. `bzip2`,
+  `xz`, and `zstandard` in a build without libzstd are refused with 0A000, and
+  the message now names the file. `test/avro_codecs.sh` and its pytest twin,
+  with Java Iceberg 1.12's own manifests as fixtures. docs/limitations.md.
 - A Parquet column in a codec this build cannot decode is refused by name (#2124).
   BROTLI, LZO, the Hadoop-framed LZ4 (codec 5), a codec number parquet.thrift does
   not define, and GZIP, ZSTD or LZ4_RAW in a build without their library used to

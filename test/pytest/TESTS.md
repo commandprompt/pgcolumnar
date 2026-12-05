@@ -460,6 +460,7 @@ behaviour, the source of that number is named.
 - [412. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar](#412-test_rollup_partitionedpy-rollups-over-a-partitioned-table-whose-partitions-are-columnar)
 - [413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned](#413-test_current_ofpy-update-and-delete--where-current-of-change-exactly-the-row-a-columnar-cursor-returned)
 - [414. test_parquet_codec_refusal.py: a Parquet codec this build cannot decode is refused by name](#414-test_parquet_codec_refusalpy-a-parquet-codec-this-build-cannot-decode-is-refused-by-name)
+- [415. test_avro_codecs.py: Avro manifests in snappy and zstandard, bounded](#415-test_avro_codecspy-avro-manifests-in-snappy-and-zstandard-bounded)
 
 ## 1. How to read a test in here
 
@@ -18234,3 +18235,55 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 | `test_the_foreign_table_refuses_the_lzo_column` | the foreign table refuses the LZO column the same way |
 | `test_import_parquet_refuses_the_lzo_column` | import_parquet refuses the LZO column the same way |
 | `test_import_parquet_refuses_an_lzo_chunk_in_the_second_row_group` | import_parquet refuses an LZO chunk in the second row group |
+
+## 415. test_avro_codecs.py: Avro manifests in snappy and zstandard, bounded
+
+The twin of `test/avro_codecs.sh`, with the same 37 check names, plus the shell's two skip names (#2124, part 1). Iceberg writers compress manifests with an Avro codec, and Java Iceberg writes `snappy` or `zstandard` when `write.manifest.compression-codec` asks for them. The reader decoded only `null` and `deflate`, so such a table could not be read. `test/gen_avro_codec.py` re-encodes the committed pyiceberg manifest and manifest list block by block and decodes each file back with an independent decoder. Decoding is judged by md5 over every column against the committed file, for `read_avro_manifest`, `read_manifest_list` and a whole table through `iceberg_scan`. Java Iceberg 1.12's own manifests, from `test/fixtures/java_avro_codecs/`, are judged against their `null` re-encodings. Their zstd frames state no content size, so they take the streamed path.
+
+snappy's CRC32 is big-endian over the decoded bytes, and a flipped CRC, the right CRC little-endian and a CRC of the compressed bytes are each XX001. No buffer is sized from a length the bytes cannot back. A snappy length past the format's 64/3 bound is XX001. A snappy length or a zstd stated size of 512 MiB, past the 256 MiB block limit and below palloc's 1 GiB, is 54000. A snappy stream that writes past its own length stops there. Blocks holding no object count toward the 1 GiB total, and the peak-memory arms hold one block at a time. `bzip2` is refused with 0A000 naming the codec and the file, and so is `zstandard` without libzstd.
+
+Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's reader reddens 30. Dropping snappy's CRC check reddens the 3 CRC arms. Comparing it little-endian, or over the compressed bytes, reddens every snappy read and the one wrong-CRC arm it now accepts. Dropping the 64/3 bound, the snappy block limit, the decoder's stop at the stream length, or the exact-size snappy buffer each reddens its own arm, the last two by peak memory (+216924 kB and 318068 kB). Not checking zstd's stated size reddens the 1 TiB and 512 MiB arms, and so does sizing the buffer from the frame. Raising the stated bound to palloc's limit reddens only the 512 MiB arm. Not stopping zstd's output at the block limit reddens the overrun arm and its peak. Not counting snappy and zstd blocks toward the total reddens the 4 total arms. Keeping each block's buffer reddens the two 9-block peaks (over 1.1 GB). Leaving the file out of the refusal reddens the 2 bzip2 arms. Removing the streamed decoder's own truncation check survives: libzstd's walk over the block headers refuses a cut frame first.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_committed_fixtures_are_present` | premise: the committed manifest fixture is not empty |
+| `test_pyarrow_is_present` | premise: pyarrow has the snappy codec the generator uses |
+| `test_the_committed_manifest_decodes_to_the_oracle_count` | premise: the committed deflate manifest decodes to the oracle's entry count |
+| `test_the_generator_round_trips_every_manifest` | premise: the generator wrote every re-encoded manifest and decoded each back to the source blocks |
+| `test_re_encoding_keeps_the_content` | premise: the re-encoded null and deflate copies read as the committed manifest, so re-encoding keeps the content |
+| `test_a_snappy_manifest_reads` | a snappy manifest reads as the deflate one |
+| `test_a_snappy_manifest_list_reads` | a snappy manifest list reads as the deflate one |
+| `test_a_zstandard_manifest_reads` | a zstandard manifest reads as the deflate one (refused 0A000 naming the codec and file without libzstd) |
+| `test_a_zstandard_manifest_list_reads` | a zstandard manifest list reads as the deflate one (refused 0A000 naming the codec and file without libzstd) |
+| `test_a_zstandard_block_of_two_frames_reads` | a zstandard block of two concatenated frames reads as one block (refused without libzstd) |
+| `test_a_zstandard_frame_with_no_stated_size_reads` | a zstandard frame that states no content size reads as the deflate one (refused without libzstd) |
+| `test_the_deflate_table_reads_its_rows` | premise: the deflate table reads its 3 rows through iceberg_scan |
+| `test_a_snappy_table_reads` | a table whose manifest list and manifest are snappy reads as the deflate table |
+| `test_a_zstandard_table_reads` | a table whose manifest list and manifest are zstandard reads as the deflate table (refused without libzstd) |
+| `test_the_java_manifests_hold_their_entries` | premise: Java's manifests re-encode to null with 700, 1, 700 and 1 entries |
+| `test_the_java_frame_facts` | premise: Java's snappy CRCs are big-endian over the decoded bytes, and its zstd blocks are one frame each stating no content size |
+| `test_javas_700_entry_snappy_manifest_reads` | Java Iceberg's 700-entry snappy manifest reads as its null re-encoding |
+| `test_javas_1_entry_snappy_manifest_reads` | Java Iceberg's 1-entry snappy manifest reads as its null re-encoding |
+| `test_javas_700_entry_zstandard_manifest_reads` | Java Iceberg's 700-entry zstandard manifest reads as its null re-encoding (refused without libzstd) |
+| `test_javas_1_entry_zstandard_manifest_reads` | Java Iceberg's 1-entry zstandard manifest reads as its null re-encoding (refused without libzstd) |
+| `test_a_flipped_snappy_crc_is_refused` | a snappy block whose CRC is flipped is refused XX001 |
+| `test_a_little_endian_snappy_crc_is_refused` | a snappy block whose CRC is written little-endian is refused XX001 |
+| `test_a_snappy_crc_of_the_compressed_bytes_is_refused` | a snappy block whose CRC covers the compressed bytes is refused XX001 |
+| `test_a_snappy_claim_past_the_format_bound_is_refused` | a snappy length header claiming more than 64/3 of its compressed bytes is refused XX001 before decoding |
+| `test_empty_snappy_blocks_count_toward_the_total` | snappy blocks holding no object still count toward the 1 GiB total and are refused 54000 |
+| `test_a_zstd_frame_stating_a_huge_size_is_refused` | a zstd frame stating 1 TiB is refused 54000 before decoding, not sized from the frame (0A000 without libzstd) |
+| `test_a_zstd_frame_shorter_than_it_states_is_refused` | a zstd frame stating 100 bytes and holding 50 is refused XX001 (0A000 without libzstd) |
+| `test_a_zstd_frame_cut_before_its_last_block_is_refused` | a zstd frame stating no size that ends before its last block is refused XX001 (0A000 without libzstd) |
+| `test_a_zstd_frame_with_no_size_past_the_block_cap_is_refused` | a zstd frame stating no size that expands past AV_MAX_BLOCK is refused 54000 (0A000 without libzstd) |
+| `test_empty_zstd_blocks_count_toward_the_total` | zstd blocks holding no object still count toward the 1 GiB total and are refused 54000 (0A000 without libzstd) |
+| `test_a_snappy_claim_inside_the_window_is_refused_by_the_block_limit` | a snappy length header claiming 512 MiB, inside the 64/3 bound, is refused 54000 by the block limit |
+| `test_a_zstd_frame_stating_a_size_inside_the_window_is_refused` | a zstd frame stating 512 MiB, inside palloc's limit, is refused 54000 before decoding (0A000 without libzstd) |
+| `test_a_snappy_stream_past_its_claim_stops_there` | a snappy stream that writes past its length header is refused XX001 with peak memory under 64 MB |
+| `test_empty_snappy_blocks_keep_peak_memory_to_one_block` | refusing 9 empty snappy blocks of 128 MiB keeps peak memory under 256 MB |
+| `test_a_zstd_frame_past_the_block_cap_keeps_peak_memory_low` | refusing a zstd frame that grows past AV_MAX_BLOCK keeps peak memory under 320 MB (0A000 without libzstd) |
+| `test_empty_zstd_blocks_keep_peak_memory_to_one_block` | refusing 9 empty zstd blocks of 128 MiB keeps peak memory under 256 MB (0A000 without libzstd) |
+| `test_a_bzip2_manifest_is_refused` | a bzip2 manifest is refused 0A000, naming the codec and the file |
+| `test_a_bzip2_manifest_list_is_refused` | a bzip2 manifest list is refused 0A000, naming the codec and the file |
+| `test_no_backend_died` | no backend died on any of these files |
