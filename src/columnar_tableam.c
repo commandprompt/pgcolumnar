@@ -7525,9 +7525,11 @@ _PG_init(void)
 	DefineCustomIntVariable("pgcolumnar.row_lock_buckets",
 							"Advisory-lock buckets per storage for same-row "
 							"UPDATE/DELETE serialization.",
-							"Bounds the transaction's held row locks to at most "
-							"this many per storage, so a bulk UPDATE cannot "
-							"exhaust the lock table. The same row always hashes to "
+							"Also bounds the buckets one transaction holds over "
+							"all the storages it writes; past that it takes one "
+							"lock per further storage instead (#2371), so a bulk "
+							"UPDATE over many partitions cannot exhaust the lock "
+							"table. The same row always hashes to "
 							"the same bucket; unrelated rows may share one, which "
 							"only over-serializes. Fixed at server start because "
 							"the bucket is part of the advisory lock tag: two "
@@ -7539,6 +7541,17 @@ _PG_init(void)
 							1, 1048576,
 							PGC_POSTMASTER,
 							0,
+							NULL, NULL, NULL);
+
+	DefineCustomIntVariable("pgcolumnar.row_lock_hold_ms",
+							"Dev/test: wait this many ms inside a same-row "
+							"UPDATE probe, between the row's bucket and the "
+							"storage lock.",
+							NULL,
+							&pgcolumnar_row_lock_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
 							NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("pgcolumnar.autovacuum",

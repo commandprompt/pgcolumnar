@@ -466,7 +466,8 @@ behaviour, the source of that number is named.
 - [418. test_nested_write_fetch_cache.py: a row trigger whose body writes keeps its statement linear](#418-test_nested_write_fetch_cachepy-a-row-trigger-whose-body-writes-keeps-its-statement-linear)
 - [419. test_update_group_scaling.py: an UPDATE re-fetches each old row without reading the whole row-group list](#419-test_update_group_scalingpy-an-update-re-fetches-each-old-row-without-reading-the-whole-row-group-list)
 - [420. test_iceberg_pos_delete_memory.py: iceberg_scan holds position deletes in about 8 bytes a row](#420-test_iceberg_pos_delete_memorypy-iceberg_scan-holds-position-deletes-in-about-8-bytes-a-row)
-- [421. test_dirty_fetch_xid.py: the unique check's dirty fetch waits only on the row's own writers](#421-test_dirty_fetch_xidpy-the-unique-checks-dirty-fetch-waits-only-on-the-rows-own-writers)
+- [421. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks](#421-test_row_lock_tablepy-a-bulk-delete-or-update-over-many-columnar-partitions-holds-a-bounded-number-of-row-locks)
+- [422. test_dirty_fetch_xid.py: the unique check's dirty fetch waits only on the row's own writers](#422-test_dirty_fetch_xidpy-the-unique-checks-dirty-fetch-waits-only-on-the-rows-own-writers)
 
 ## 1. How to read a test in here
 
@@ -18460,7 +18461,42 @@ Each peak is VmHWM from /proc for the backend of a connection opened for that on
 | `test_fdw_pruning_keeps_read_files` | FDW pruning keeps the deletes of the data files it reads |
 | `test_rows_naming_no_read_file_not_kept` | position-delete rows naming no data file the scan reads are not kept (#2126) |
 
-## 421. test_dirty_fetch_xid.py: the unique check's dirty fetch waits only on the row's own writers
+## 421. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks
+
+The twin of `test/row_lock_table.sh`, with the same 24 check names (#2371, #2376). Each flush took one row-identity bucket (advisory class 104) per flushed row and held it to commit, up to `pgcolumnar.row_lock_buckets` (1024) per storage. The bound applied per storage, so a statement over P partitions held up to 1024 x P buckets. At default settings, 14 partitions ran the server out of shared memory, and a heap table with the same rows held none. A transaction now takes at most `row_lock_buckets` buckets in all. Past that it takes one storage lock (class 112) in each storage it writes, held to commit. A same-row probe, an `UPDATE` on a table with a unique index, waits on that lock in `RowExclusiveLock` and releases it at once. The suite runs a private cluster at `max_locks_per_transaction = 24` and `max_prepared_transactions = 8`, with ten partitions of 3000 rows per table, and measures the lock table's capacity instead of assuming it. The heap controls must succeed, and so must the `DELETE` and `UPDATE` over ten columnar partitions, with and without a primary key. Each bulk statement must hold exactly 1024 buckets and 9 storage locks. The next transaction gets the whole bound again. A second session keeps room in the lock table while a bulk transaction is open. Five same-row arms check that a second `UPDATE` waits on the storage lock or the bucket, by class, and then fails with 40001, not 23505; one of them holds the storage lock in a prepared transaction until `COMMIT PREPARED`. In a sixth, the first transaction's statement is still running: it has updated the row and is parked on an advisory lock a third session holds, in a function the same `UPDATE` calls for its next row. Past the bound, its probe gave the row's bucket back, so only the storage lock its probe took covers the row until the statement flushes. A seventh pauses a probe between its two lock calls with `pgcolumnar.row_lock_hold_ms`. A transaction past the bound then updates the row and waits on the bucket, the probe waits on its storage lock, and the probe fails with 40P01. An eighth pins a cost of the storage lock: a transaction past the bound waits for another open writer of the partition, and that writer's next `UPDATE` there, of a row the first never touched, waits on the storage lock. The two deadlock, and the writer gets 40P01.
+
+Removal proof, in both harnesses on PG 15, 16, 17, 18 (release and cassert) and 19, each a `make clean` build, with the same names red in each. Main 5c7b5a23 reddens 13 of the 21 checks: the four columnar bulk statements and the three bound checks fail with 53200, so the committed check finds no row changed, the second session's room fails with 53200, and the four storage-lock arms see the second `UPDATE` wait on a bucket (class 104) instead. Mutants of `columnar_row_lock.c`, each red in both harnesses on PG 18, with the same names, counted over the 24 checks: dropping the bound (16 red), `<` to `<=` (3), escalating on every write (7, and 3 more in `advisory_lock_class.sh` and `concurrency.sh` when first measured), the probe skipping the storage-lock wait (7), escalation taking no storage lock (10), the probe releasing its bucket inside the bound too (1), a transaction past the bound skipping the bucket wait (2), the count never reset at a new transaction (4), no held-bucket check (1), and counting every bucket attempt instead of every grant (3). Skipping the count past the bound survives, and is equivalent: the count only decides whether the bound is reached, and past it it already is. On main 5c7b5a23 the three later arms are red too (16 of 24): the sixth sees the bucket wait (class 104), the seventh has no pause setting, and in the eighth the writer does not wait and both statements succeed. A probe past its own bound that takes no storage lock, deciding only that it is past, reddens all three (3 red): in the sixth the second `UPDATE` waits on the unique key (class 103) and fails with 23505. A probe that takes the storage lock before the bucket reddens the seventh (1 red): the second `UPDATE` waits on the unique key and fails with 23505.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_settings` | premise: the cluster runs max_locks_per_transaction 24 and the default row_lock_buckets 1024 |
+| `test_room` | premise: ten partitions of one DELETE's row buckets exceed the lock table, which has room for row_lock_buckets plus 512 |
+| `test_heap_delete` | control: a DELETE over ten heap partitions succeeds |
+| `test_heap_pk_update` | control: an UPDATE over ten heap partitions with a primary key succeeds |
+| `test_columnar_delete` | a DELETE over ten columnar partitions succeeds |
+| `test_columnar_update` | an UPDATE over ten columnar partitions succeeds |
+| `test_columnar_pk_delete` | a DELETE over ten columnar partitions with a primary key succeeds |
+| `test_columnar_pk_update` | an UPDATE over ten columnar partitions with a primary key succeeds |
+| `test_bound_delete` | the bulk DELETE holds row_lock_buckets row buckets and one storage lock in each of the nine partitions past them |
+| `test_bound_pk_update` | the bulk UPDATE with a primary key, which takes its buckets row by row, holds the same |
+| `test_bound_next_transaction` | the next transaction in the same session gets the whole bound again |
+| `test_committed` | and committed, the bulk UPDATEs changed every row once |
+| `test_open` | premise: the DELETE over two columnar partitions is open |
+| `test_room_while_open` | while a DELETE over two columnar partitions is open, another session can still take all but 1536 of the lock table |
+| `test_storage_lock_update` | an UPDATE of a row that a transaction past the bound updated waits on its storage lock, then fails with 40001 |
+| `test_storage_lock_delete` | an UPDATE of a row that a transaction past the bound deleted and re-inserted waits on its storage lock, then fails with 40001 |
+| `test_bucket_past_bound` | a transaction past the bound still waits on the bucket of a row another transaction updated, then fails with 40001 |
+| `test_storage_lock_savepoint` | after a rolled-back savepoint, an UPDATE of a row updated past the bound still waits on its storage lock, then fails with 40001 |
+| `test_storage_lock_prepared` | a prepared transaction past the bound keeps its storage lock: an UPDATE of its row waits until COMMIT PREPARED, then fails with 40001 |
+| `test_storage_lock_mid_statement` | an UPDATE of a row that a transaction past the bound updated, while that statement is still running, waits on its storage lock, then fails with 40001 |
+| `test_probe_step_order` | a probe takes the row's bucket before the storage lock: a transaction past the bound that updates the row between them waits on the bucket, and the probe then deadlocks with it and fails with 40P01 |
+| `test_storage_lock_deadlock_pinned` | pinned: a transaction past the bound that waits for another open writer of the partition deadlocks with that writer's next UPDATE there, even of a row it never touched; the writer fails with 40P01 |
+| `test_versions` | each contested row has one version, the first writer's |
+| `test_no_signal` | no backend was terminated by a signal |
+
+## 422. test_dirty_fetch_xid.py: the unique check's dirty fetch waits only on the row's own writers
 
 The twin of `test/dirty_fetch_xid.sh` (#2390). `_bt_check_unique` waits on the xmin or xmax that its dirty fetch of an existing row leaves in its snapshot. The columnar fetch left the ids of the last catalog row it had read, usually another transaction's row group, so an `UPDATE` of one key waited for every open writer of the table. Each of the 32 scenarios runs on heap as the control and on pgcolumnar with the same SQL: b writes and stays open, a runs one statement, and a's ungranted lock is read from `pg_locks` while b is open. The scenarios cover a different key (no wait, as on heap), the same row group (pinned: the documented delete-vector lock, class 101), and the same key (a waits for b, then ends as heap does or as `docs/limitations.md` documents), at READ COMMITTED, REPEATABLE READ and SERIALIZABLE, with savepoints, aborted writers, ON CONFLICT DO NOTHING, and the per-key insert lock off.
 

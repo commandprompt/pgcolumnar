@@ -351,6 +351,7 @@ SUITES=(
 	rollup
 	rollup_partitioned
 	row_group_merge
+	row_lock_table
 	row_number_giveback
 	row_triggers
 	savepoint_flush

@@ -1340,6 +1340,15 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  */
 #define PGCOLUMNAR_LOCKCLASS_UNLOGGED_RESET	111
 
+/*
+ * The row-identity lock of a whole storage (#2371), for a transaction that has
+ * already taken pgcolumnar.row_lock_buckets class-104 buckets. It holds this in
+ * ShareLock to transaction end in place of further buckets; a same-row probe
+ * takes it in RowExclusiveLock and releases it at once, so it waits for every
+ * such transaction and for no other probe. See columnar_row_lock.c.
+ */
+#define PGCOLUMNAR_LOCKCLASS_ROW_STORAGE	112
+
 /* -------------------------------------------------------------------------
  * concurrent unique-key insert serialization (pgcolumnar_unique.c, issue #5)
  *
@@ -1362,6 +1371,7 @@ extern void PgColumnarUniqueInit(void);
  * ------------------------------------------------------------------------- */
 extern bool pgcolumnar_enable_row_update_lock;
 extern int	pgcolumnar_row_lock_buckets;
+extern int	pgcolumnar_row_lock_hold_ms;	/* dev/test: pause inside a same-row probe (#2376) */
 extern bool PgColumnarRowWriteConflict(Relation rel, ItemPointer otid,
 									   CommandId cid, bool wait,
 									   TM_FailureData *tmfd, TM_Result *result);
