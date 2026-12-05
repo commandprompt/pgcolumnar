@@ -12285,7 +12285,7 @@ server_file_privilege	server_file_privilege	no role is refused by the pg_read_se
 server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_current_snapshot	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_data_files	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_fdw_scan	15;16;17;18;19	never	-
-server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_refs	18	never	-
+server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_refs	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_rest_namespace_levels	15;16;17;18;19	2026-11-01	the text[] namespace overloads and iceberg_rest_namespace_levels absent, main's src/columnar_iceberg_rest.c and install scripts (#1865)
 server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_rest_namespaces	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_rest_scan	15;16;17;18;19	never	-
@@ -12295,7 +12295,7 @@ server_file_privilege	server_file_privilege	no role is refused by the pg_read_se
 server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_rest_tables	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_rest_tables_text_array	15;16;17;18;19	2026-11-01	the text[] namespace overloads and iceberg_rest_namespace_levels absent, main's src/columnar_iceberg_rest.c and install scripts (#1865)
 server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_scan	15;16;17;18;19	never	-
-server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_snapshots	18	never	-
+server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: iceberg_snapshots	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: import_arrow	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: import_parquet	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	no role is refused by the pg_read_server_files gate: parallel_copy	15;16;17;18;19	never	-
@@ -12315,9 +12315,9 @@ server_file_privilege	server_file_privilege	server-file function is covered by t
 server_file_privilege	server_file_privilege	server-file function is covered by the boundary test: file_split_offsets	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	server-file function is covered by the boundary test: iceberg_current_snapshot	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	server-file function is covered by the boundary test: iceberg_data_files	15;16;17;18;19	never	-
-server_file_privilege	server_file_privilege	server-file function is covered by the boundary test: iceberg_refs	18	never	-
+server_file_privilege	server_file_privilege	server-file function is covered by the boundary test: iceberg_refs	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	server-file function is covered by the boundary test: iceberg_scan	15;16;17;18;19	never	-
-server_file_privilege	server_file_privilege	server-file function is covered by the boundary test: iceberg_snapshots	18	never	-
+server_file_privilege	server_file_privilege	server-file function is covered by the boundary test: iceberg_snapshots	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	server-file function is covered by the boundary test: import_arrow	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	server-file function is covered by the boundary test: import_parquet	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	server-file function is covered by the boundary test: parallel_copy	15;16;17;18;19	never	-
@@ -12333,7 +12333,7 @@ server_file_privilege	server_file_privilege	the pg_read_server_files role gets p
 server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_current_snapshot	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_data_files	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_fdw_scan	15;16;17;18;19	never	-
-server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_refs	18	never	-
+server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_refs	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_rest_namespace_levels	15;16;17;18;19	2026-11-01	the text[] namespace overloads and iceberg_rest_namespace_levels absent, main's src/columnar_iceberg_rest.c and install scripts (#1865)
 server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_rest_namespaces	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_rest_scan	15;16;17;18;19	never	-
@@ -12343,7 +12343,7 @@ server_file_privilege	server_file_privilege	the pg_read_server_files role gets p
 server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_rest_tables	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_rest_tables_text_array	15;16;17;18;19	2026-11-01	the text[] namespace overloads and iceberg_rest_namespace_levels absent, main's src/columnar_iceberg_rest.c and install scripts (#1865)
 server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_scan	15;16;17;18;19	never	-
-server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_snapshots	18	never	-
+server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: iceberg_snapshots	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: import_arrow	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: import_parquet	15;16;17;18;19	never	-
 server_file_privilege	server_file_privilege	the pg_read_server_files role gets past the gate: parallel_copy	15;16;17;18;19	never	-
