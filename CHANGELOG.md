@@ -1102,6 +1102,18 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- `iceberg_scan`, the `pgcolumnar_iceberg` foreign table and the REST catalog
+  scan hold each position delete in about 8 bytes, not one allocation and one
+  copy of its data-file path (#2126). 2,000,000 position deletes peaked 207
+  bytes a row above the delete-free scan, about 100 bytes plus the path length,
+  with no `work_mem` bound. Now the deletes are grouped by data file as they are
+  read, each path is held once, and the index is sized by the data files rather
+  than by the delete rows: the same scan peaks 14 bytes a row above, and runs in
+  1.18 s instead of 1.56 s. A delete row that names no data file the scan
+  reads, or only files the foreign table prunes, is validated and dropped, so it
+  costs nothing. The DEBUG1 line for the index now reports `kept=`. A new suite,
+  `iceberg_pos_delete_memory`, measures the excess over the delete-free control
+  at 2,000,000 deletes.
 - `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply `NOT NULL`,
   `CHECK` and the partition constraint to each row, as an `INSERT` does (#2364).
   They stored a row an `INSERT` refuses with 23502 or 23514. A row imported into

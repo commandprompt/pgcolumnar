@@ -3195,4 +3195,7 @@ guard_tests 936
 # restated by jdatcmd onto 70dde6c3: 8934 + 54 (this branch's tests) = 8988.
 # restated by jdatcmd onto ea043cf5: 8988 + 87 (this branch's tests) = 9075.
 # restated by jdatcmd onto 671450e0: 9075 + 105 (this branch's tests) = 9180.
-cluster_tests 9180
+# cluster_tests 9180 -> 9195: 15 in test_iceberg_pos_delete_memory.py (#2126), the twin of
+# iceberg_pos_delete_memory.sh: position deletes held near the size of their positions, against a
+# delete-free control, and the grouped deletes applied by path, sequence number, DV and FDW pruning. By collection.
+cluster_tests 9195

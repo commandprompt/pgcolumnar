@@ -2254,6 +2254,12 @@ table at its current snapshot. It has these limits:
 - A scan holds every applicable equality-delete row in memory until it ends.
   The memory is not bounded by `work_mem`, so a table with very many
   equality-delete rows needs memory in proportion to them.
+- A scan also holds its position deletes in memory until it ends (#2126). Each
+  delete row costs about 8 bytes. A data file's own deletes cost 8 bytes more
+  each while that file is read. Each data-file path is held once, not once per
+  row. The memory is not bounded by `work_mem`: 10,000,000 position deletes need
+  about 80 MB. A delete row that names no data file the scan reads costs nothing.
+  So does one for a file that a `pgcolumnar_iceberg` foreign table prunes.
 - Only top-level primitive columns can be read. A column that names a struct,
   list or map field is an error, whatever type it is declared with (#1788).
 - A promoted column (`int` to `long`, `float` to `double`, or a wider `decimal`)

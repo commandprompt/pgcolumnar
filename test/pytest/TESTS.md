@@ -459,6 +459,7 @@ behaviour, the source of that number is named.
 - [411. test_import_triggers.py: import_arrow and import_parquet fire the triggers and check the foreign keys COPY FROM does](#411-test_import_triggerspy-import_arrow-and-import_parquet-fire-the-triggers-and-check-the-foreign-keys-copy-from-does)
 - [412. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar](#412-test_rollup_partitionedpy-rollups-over-a-partitioned-table-whose-partitions-are-columnar)
 - [413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned](#413-test_current_ofpy-update-and-delete--where-current-of-change-exactly-the-row-a-columnar-cursor-returned)
+- [414. test_iceberg_pos_delete_memory.py: iceberg_scan holds position deletes in about 8 bytes a row](#414-test_iceberg_pos_delete_memorypy-iceberg_scan-holds-position-deletes-in-about-8-bytes-a-row)
 
 ## 1. How to read a test in here
 
@@ -18192,3 +18193,29 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 | `test_currtid2_heap_after_update` | premise: on heap, currtid2 of an updated row's old ctid returns its new ctid |
 | `test_currtid2_columnar_after_update` | on columnar, currtid2 of an updated row's old ctid returns that old ctid |
 | `test_no_backend_crashed_during_the_cursors` | no backend was terminated by a signal during the cursors |
+
+## 414. test_iceberg_pos_delete_memory.py: iceberg_scan holds position deletes in about 8 bytes a row
+
+The twin of `test/iceberg_pos_delete_memory.sh` (#2126). Over 2,000,000 position deletes generated at test time by `test/fixtures/iceberg/gen_posdel_memory.py`, the scan's peak memory above a delete-free control over the same data file stays under 24 bytes a delete row, and under 4 when every delete names a data file outside the snapshot. Small tables check that the grouped deletes still apply by path and sequence number: interleaved, unsorted and duplicated rows across six delete files, paths that differ only in their last character, deletion vectors mixed with position deletes, a data file listed twice, and FDW pruning. A delete arm whose peak is below the control's is not a measurement (#2199): the two memory tests then decline as `UNMET_PRECONDITION`.
+
+### Every test
+
+Each peak is VmHWM from /proc for the backend of a connection opened for that one statement, at work_mem 64kB, before and after it; a statement that errored has no peak. The tables live in `server_dir`. Without pyarrow every test declines by the shell's skip name.
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_delete_file` | premise: the position-delete file holds 2000000 rows, all naming the data file |
+| `test_premise_the_generator_reports_the_deletes` | premise: the generator reports 2000000 deletes over 2000005 data rows |
+| `test_premise_control_rows` | premise: the delete-free control returns every row of the data file |
+| `test_deletes_naming_the_file` | the deletes naming the data file leave exactly its 5 undeleted rows |
+| `test_deletes_naming_no_file` | deletes naming a data file outside the snapshot remove no row |
+| `test_premise_readings` | premise: the three memory arms each produced a reading |
+| `test_position_deletes_cost_under_24_bytes_a_row` | position deletes cost under 24 bytes a row above the delete-free control (#2126) |
+| `test_deletes_naming_no_data_file_cost_under_4_bytes_a_row` | position deletes naming no data file in the snapshot cost under 4 bytes a row (#2126) |
+| `test_interleaved_deletes` | interleaved, unsorted and duplicated deletes over three data files apply by path and sequence number |
+| `test_deletion_vectors_mixed` | a deletion vector supersedes its data file's position deletes, and an older one does not |
+| `test_data_file_listed_twice` | a data file listed twice takes each listing's own sequence-number deletes |
+| `test_premise_fdw_prunes` | premise: the FDW prunes three listings for id < 100 and two for id >= 200 |
+| `test_fdw_pruning_keeps_surviving_listing` | FDW pruning keeps the deletes of the surviving listing of a data file listed twice |
+| `test_fdw_pruning_keeps_read_files` | FDW pruning keeps the deletes of the data files it reads |
+| `test_rows_naming_no_read_file_not_kept` | position-delete rows naming no data file the scan reads are not kept (#2126) |
