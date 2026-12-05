@@ -25,6 +25,9 @@
 #ifdef HAVE_LIBLZ4
 #include <lz4.h>
 #endif
+#ifdef PGC_HAVE_BROTLI
+#include <brotli/decode.h>
+#endif
 
 /* -------------------------------------------------------------------------
  * Snappy raw decompression (format spec: preamble varint uncompressed length,
@@ -263,6 +266,33 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 			}
 #endif
 
+#ifdef PGC_HAVE_BROTLI
+		case PQC_BROTLI:
+			{
+				size_t		got = usize;
+
+				/*
+				 * BROTLI (#2124): a brotli stream states no total size, so the
+				 * page header's is the only bound. Decompress in one shot into
+				 * exactly usize bytes, which the MaxAllocSize test above bounds.
+				 * A stream that needs more room fails inside the decoder, and
+				 * one that ends short gives got < usize: both are refused, as
+				 * pyarrow refuses them. A declared size of 0 needs no shortcut,
+				 * unlike GZIP, ZSTD and LZ4_RAW (#1786): the decoder reads
+				 * pyarrow's empty dictionary page into 0 bytes, and refuses a
+				 * stream that is not empty.
+				 */
+				enlargeStringInfo(scratch, (int) usize);
+				if (BrotliDecoderDecompress(srclen, src, &got, (uint8_t *) scratch->data) !=
+					BROTLI_DECODER_RESULT_SUCCESS || got != usize)
+					return false;
+				scratch->len = (int) got;
+				*out = (const uint8 *) scratch->data;
+				*outlen = scratch->len;
+				return true;
+			}
+#endif
+
 		default:
 			return false;		/* unknown codec, or its library not built in */
 	}
@@ -424,6 +454,10 @@ PgColumnarParquetCodecBuilt(int codec)
 #endif
 #ifdef HAVE_LIBLZ4
 		case PQC_LZ4_RAW:
+			return true;
+#endif
+#ifdef PGC_HAVE_BROTLI
+		case PQC_BROTLI:
 			return true;
 #endif
 		default:
