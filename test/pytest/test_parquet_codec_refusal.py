@@ -92,6 +92,8 @@ def pcr(pgc_cluster, server_dir):
             conn.execute("CREATE SERVER pq FOREIGN DATA WRAPPER pgcolumnar_parquet")
             conn.execute("CREATE FOREIGN TABLE f_brotli (id int, s text) SERVER pq "
                          f"OPTIONS (path '{w}/col_brotli.parquet')")
+            conn.execute("CREATE FOREIGN TABLE fpos (a int, b text) SERVER pq "
+                         f"OPTIONS (path '{w}/col_brotli.parquet', match_by 'position')")
             conn.execute("CREATE TABLE ip (id int, s text) USING pgcolumnar")
 
         def rp(name, agg):
@@ -102,7 +104,7 @@ def pcr(pgc_cluster, server_dir):
             return f"{w}/{name}.parquet"
 
         r = {}
-        for name in ("col_brotli", "all_brotli", "snappy", "lzo", "lz4h", "codec8"):
+        for name in ("col_brotli", "all_brotli", "snappy", "lzo", "lz4h", "codec8", "codecneg", "rg2"):
             r[f"codec {name}"] = codecs.get(name, f"unread ({codecs.get('', 'no line')})")
         r["id only"] = _value(dsn, "SELECT count(*) || '|' || sum(id) FROM f_brotli")
         r["snappy"] = _value(dsn, rp("snappy", "string_agg(s, ',' ORDER BY id)"))
@@ -111,9 +113,14 @@ def pcr(pgc_cluster, server_dir):
         r["lzo"] = _refusal(dsn, rp("lzo", "sum(id)"), path("lzo"), "id", "LZO")
         r["lz4h"] = _refusal(dsn, rp("lz4h", "sum(id)"), path("lz4h"), "id", "LZ4")
         r["codec8"] = _refusal(dsn, rp("codec8", "sum(id)"), path("codec8"), "id", "codec 8")
+        r["codecneg"] = _refusal(dsn, rp("codecneg", "sum(id)"), path("codecneg"), "id", "codec -1")
+        r["rg2"] = _refusal(dsn, rp("rg2", "string_agg(s, ',')"), path("rg2"), "s", "BROTLI")
+        r["fpos"] = _refusal(dsn, "SELECT string_agg(b, ',') FROM fpos", path("col_brotli"), "s", "BROTLI")
         r["fdw"] = _refusal(dsn, "SELECT string_agg(s, ',') FROM f_brotli", path("col_brotli"), "s", "BROTLI")
         r["import"] = _refusal(dsn, f"SELECT pgcolumnar.import_parquet('ip', '{path('col_brotli')}')",
                                path("col_brotli"), "s", "BROTLI")
+        r["import rg2"] = _refusal(dsn, f"SELECT pgcolumnar.import_parquet('ip', '{path('rg2')}')",
+                                   path("rg2"), "s", "BROTLI")
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -165,6 +172,19 @@ def test_the_codec8_files_footer_names_codec_8(request, expect):
         expect.text(r["codec codec8"], "8,8", "premise: codec8.parquet's footer names codec 8 for every column")
 
 
+def test_the_codecneg_files_footer_names_codec_minus_1(request, expect):
+    r = _r(request, expect)
+    if r is not None:
+        expect.text(r["codec codecneg"], "-1,-1", "premise: codecneg.parquet's footer names codec -1 for every column")
+
+
+def test_the_rg2_file_has_brotli_only_in_its_second_row_group(request, expect):
+    r = _r(request, expect)
+    if r is not None:
+        expect.text(r["codec rg2"], "0,0,0,4",
+                    "premise: rg2.parquet has two row groups and only row group 1's s is BROTLI")
+
+
 def test_a_query_that_leaves_the_brotli_column_unread_reads_every_row(request, expect):
     r = _r(request, expect)
     if r is not None:
@@ -209,6 +229,28 @@ def test_an_undefined_codec_is_refused_by_number(request, expect):
                     "a codec parquet.thrift does not define is refused with 0A000 naming its number")
 
 
+def test_a_negative_codec_is_refused_by_number(request, expect):
+    r = _r(request, expect)
+    if r is not None:
+        expect.text(r["codecneg"], "0A000|yes",
+                    "a negative codec from a corrupt footer is refused with 0A000 naming its number")
+
+
+def test_a_brotli_chunk_in_the_second_row_group_is_refused(request, expect):
+    """The codec is per column chunk: a check made once per column, or on the first
+    row group's codec, passes row group 0 and fails later as XX001."""
+    r = _r(request, expect)
+    if r is not None:
+        expect.text(r["rg2"], "0A000|yes", "a BROTLI chunk in the second row group is refused by name")
+
+
+def test_a_table_bound_by_position_names_the_files_column(request, expect):
+    r = _r(request, expect)
+    if r is not None:
+        expect.text(r["fpos"], "0A000|yes",
+                    "a table bound by position is refused naming the file's column, not the table's")
+
+
 def test_the_foreign_table_refuses_the_brotli_column(request, expect):
     r = _r(request, expect)
     if r is not None:
@@ -219,3 +261,9 @@ def test_import_parquet_refuses_the_brotli_file(request, expect):
     r = _r(request, expect)
     if r is not None:
         expect.text(r["import"], "0A000|yes", "import_parquet refuses the BROTLI file the same way")
+
+
+def test_import_parquet_refuses_a_brotli_chunk_in_the_second_row_group(request, expect):
+    r = _r(request, expect)
+    if r is not None:
+        expect.text(r["import rg2"], "0A000|yes", "import_parquet refuses a BROTLI chunk in the second row group")

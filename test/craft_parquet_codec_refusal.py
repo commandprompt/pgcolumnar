@@ -12,8 +12,13 @@ Every file holds the same 3 rows of (id int, s text): (1, 'a'), (2, 'b'), (3, 'c
                       the first two and nothing writes the third, so the footer is
                       edited: each value is one zigzag byte, as 0 (UNCOMPRESSED) is,
                       so the footer keeps its length and every offset stays valid.
+  codecneg.parquet    the same with codec -1, a value only a corrupt footer holds.
+  rg2.parquet         written uncompressed in two row groups (rows 1-2, then 3),
+                      then only row group 1's `s` chunk set to 4 (BROTLI). The
+                      codec is per column chunk, so the check must be too.
 
-codecs.txt has one line per file, "<file> <codec of id>,<codec of s>", each codec the
+codecs.txt has one line per file, "<file> <codec>,<codec>...", one codec per column
+chunk in footer order (row group 0's id and s, then row group 1's), each codec the
 NUMBER this script reads back out of the file's own footer with the walker below. It
 does not ask pyarrow or the reader under test, so a premise built on it is a fact
 about the bytes.
@@ -138,15 +143,19 @@ def write(name, **kw):
     pq.write_table(ROWS, f"{W}/{name}.parquet", **kw)
 
 
-def patch(name, codec):
-    """Write NAME uncompressed, then set every column chunk's codec to CODEC."""
-    write(name, compression="none")
+def patch(name, codec, only=None, **kw):
+    """Write NAME uncompressed, then set the codec of every column chunk, or only of
+    the chunk at index `only` in footer order, to CODEC."""
+    write(name, compression="none", **kw)
     path = f"{W}/{name}.parquet"
     raw = bytearray(open(path, "rb").read())
     slots = codec_slots(raw)
     assert slots and all(c == 0 for _, c in slots), slots
-    for off, _ in slots:
-        raw[off] = (codec << 1) & 0xFF            # zigzag of a small non-negative
+    zz = (codec << 1) ^ (codec >> 31)             # zigzag; one byte for -64..63
+    assert 0 <= zz < 0x80, codec
+    for k, (off, _) in enumerate(slots):
+        if only is None or k == only:
+            raw[off] = zz
     open(path, "wb").write(bytes(raw))
 
 
@@ -156,8 +165,10 @@ write("snappy", compression="snappy")
 patch("lzo", 3)
 patch("lz4h", 5)
 patch("codec8", 8)
+patch("codecneg", -1)
+patch("rg2", 4, only=3, row_group_size=2)
 
 with open(f"{W}/codecs.txt", "w") as out:
-    for name in ("col_brotli", "all_brotli", "snappy", "lzo", "lz4h", "codec8"):
+    for name in ("col_brotli", "all_brotli", "snappy", "lzo", "lz4h", "codec8", "codecneg", "rg2"):
         raw = open(f"{W}/{name}.parquet", "rb").read()
         out.write(f"{name} {','.join(str(c) for _, c in codec_slots(raw))}\n")
