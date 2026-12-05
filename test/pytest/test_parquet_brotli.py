@@ -264,7 +264,7 @@ def test_refusing_the_bomb_keeps_peak_memory_low(request, expect):
         expect.text(*r["bomb peak"], "refusing that page raises the backend's peak memory by less than 64 MB")
 
 
-def test_no_backend_crashed(request, expect):
+def test_no_backend_crashed_reading_brotli(request, expect):
     r = _r(request, expect)
     if r is not None:
         expect.num(r["crashes"], 0, "no backend was terminated by a signal")

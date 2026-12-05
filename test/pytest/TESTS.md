@@ -18250,4 +18250,4 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 | `test_a_page_stating_one_byte_less_is_refused` | a BROTLI page whose header states one byte less than its stream holds is refused with XX001 |
 | `test_a_bomb_page_is_refused` | a BROTLI page that expands to 256 MiB while its header states 12 bytes is refused with XX001 |
 | `test_refusing_the_bomb_keeps_peak_memory_low` | refusing that page raises the backend's peak memory by less than 64 MB |
-| `test_no_backend_crashed` | no backend was terminated by a signal |
+| `test_no_backend_crashed_reading_brotli` | no backend was terminated by a signal |
