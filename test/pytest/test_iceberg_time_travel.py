@@ -265,9 +265,11 @@ FDW = [
     "FDW: as_of refuses every special word but infinity (HV024)",
     "FDW: as_of refuses a non-ISO date order (HV024)",
     "FDW: as_of refuses a zone name or abbreviation (HV024)",
-    "FDW: as_of refuses out-of-range fields (HV024) and accepts 2024-02-29",
+    "FDW: as_of refuses out-of-range fields (HV024) and accepts 2024-02-29 and 2000-02-29",
     "FDW: as_of at S2's instant written with -07:00 reads S2, as its Z form does",
     "control: FDW as_of at S2's instant with +05:30 reads S2 under 3 DateStyles, 2 TimeZones and 2 abbreviation sets",
+    "FDW: S2's instant with a space for T, as +0530, as +05 and as +15:00 each reads S2, as its Z form does",
+    "control: 30 minutes after S2's instant, what its +0530 form read as +05:00 names, reads S4",
 ]
 D3_PIN = [
     "FDW: a generic plan rescans through a retargeted symlink and reads what the new file selects",
@@ -289,8 +291,9 @@ NONISO = ["01/02/2026 00:00+00", "02.01.2026 00:00+00", "Jan 2 2026 00:00+00", "
           "J2461043 00:00+00", "2026-1-2 00:00+00"]
 ZONES = ["2026-01-02 00:00 EST", "2026-01-02 00:00 IST", "2026-01-02 00:00 UTC",
          "2026-01-02 00:00 America/Denver", "2026-01-02 00:00 +00"]
-RANGE = ["2026-02-30T00:00Z", "2100-02-29T00:00Z", "2026-01-02T24:00Z", "2026-01-02T23:59:60Z",
-         "2026-01-02T00:00+16", "2026-01-02T00:00:00.1234567Z", "0000-01-01T00:00Z"]
+RANGE = ["2026-02-30T00:00Z", "2100-02-29T00:00Z", "1900-02-29T00:00Z", "2026-01-02T24:00Z",
+         "2026-01-02T23:59:60Z", "2026-01-02T00:00+16", "2026-01-02T00:00+16:00", "2026-01-02T00:00+15:01",
+         "2026-01-02T00:00+05:60", "2026-01-02T00:00:00.1234567Z", "0000-01-01T00:00Z"]
 
 D1_OVERLOADS = "; ".join([
     "pgcolumnar.iceberg_data_files(text,bigint) metadata_path,snapshot_id f",
@@ -593,6 +596,13 @@ def tt(pgc_cluster, server_dir):
         ft("f_m7", "id bigint", f"metadata_path '{TT}', as_of '{_iso(T2, -7 * 60)}'")
         ft("f_z", "id bigint", f"metadata_path '{TT}', as_of '{_iso(T2)}'")
         ft("f_p530", "id bigint", f"metadata_path '{TT}', as_of '{_iso(T2, 5 * 60 + 30)}'")
+        # A49 (B1 on #2395): the space separator, colonless +hhmm, +hh alone, the 15-hour bound
+        p530 = _iso(T2, 5 * 60 + 30)
+        ft("f_sp", "id bigint", f"metadata_path '{TT}', as_of '{_iso(T2).replace('T', ' ', 1)}'")
+        ft("f_p0530", "id bigint", f"metadata_path '{TT}', as_of '{p530[:-3] + p530[-2:]}'")
+        ft("f_p05", "id bigint", f"metadata_path '{TT}', as_of '{_iso(T2, 5 * 60)[:-3]}'")
+        ft("f_p15", "id bigint", f"metadata_path '{TT}', as_of '{_iso(T2, 15 * 60)}'")
+        ft("f_late", "id bigint", f"metadata_path '{TT}', as_of '{_iso(T2 + 30 * 60 * 1000)}'")
         put(FDW[0], " ".join(_ids(dsn, t) for t in ("f_id", "f_ref", "f_asof")), f"{I1} {I1} {I1}")
         put(FDW[1], _pruned(dsn, "SELECT * FROM f_prune WHERE k = 100"), str(len(orc["tt"]["S1"]["files"])))
         put(FDW[2], _ids(dsn, "f_prune WHERE k = 10"), "1")
@@ -608,8 +618,12 @@ def tt(pgc_cluster, server_dir):
         put(FDW[7], _try_opts(dsn, "as_of", TT, SPECIAL), _want_all("HV024", SPECIAL))
         put(FDW[8], _try_opts(dsn, "as_of", TT, NONISO), _want_all("HV024", NONISO))
         put(FDW[9], _try_opts(dsn, "as_of", TT, ZONES), _want_all("HV024", ZONES))
-        put(FDW[10], _try_opts(dsn, "as_of", TT, RANGE) + " | " + _try_opts(dsn, "as_of", TT, ["2024-02-29T00:00Z"]),
-            _want_all("HV024", RANGE) + " | 2024-02-29T00:00Z=ok")
+        put(FDW[10], _try_opts(dsn, "as_of", TT, RANGE) + " | " +
+            _try_opts(dsn, "as_of", TT, ["2024-02-29T00:00Z", "2000-02-29T00:00Z"]),
+            _want_all("HV024", RANGE) + " | 2024-02-29T00:00Z=ok | 2000-02-29T00:00Z=ok")
+        put(FDW[13], " / ".join(_ids(dsn, t) for t in ("f_sp", "f_p0530", "f_p05", "f_p15", "f_z")),
+            " / ".join([I2] * 5))
+        put(FDW[14], _ids(dsn, "f_late"), I4)
         put(FDW[11], _ids(dsn, "f_m7") + " / " + _ids(dsn, "f_z"), f"{I2} / {I2}")
         # A37, a CONTROL (T1, jdatcmd on #2113): strict ISO with an explicit offset
         # names one instant under every DateStyle, TimeZone and abbreviation set

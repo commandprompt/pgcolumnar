@@ -1140,7 +1140,7 @@ PgColumnarIcebergParseAsOf(const char *s, TimestampTz *out)
 	if (mo == 2 && y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))
 		days_in_month = 29;
 	if (d < 1 || d > days_in_month || hh > 23 || mi > 59 || ss > 59 ||
-		zh > 15 || zm > 59)
+		zm > 59 || zh * MINS_PER_HOUR + zm > 15 * MINS_PER_HOUR)
 		return false;
 
 	/* the instant: local fields minus the offset east of UTC; no GUC is read */

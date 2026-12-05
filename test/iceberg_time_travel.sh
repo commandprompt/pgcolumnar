@@ -93,6 +93,11 @@ v["Z_S1"] = iso(v["T1"])
 v["Z_S2"] = iso(v["T2"])
 v["Z_S2M7"] = iso(v["T2"], -7 * 60)
 v["Z_S2P530"] = iso(v["T2"], 5 * 60 + 30)
+v["Z_S2SP"] = iso(v["T2"]).replace("T", " ", 1)
+v["Z_S2P0530"] = iso(v["T2"], 5 * 60 + 30)[:-3] + iso(v["T2"], 5 * 60 + 30)[-2:]
+v["Z_S2P05"] = iso(v["T2"], 5 * 60)[:-3]
+v["Z_S2P15"] = iso(v["T2"], 15 * 60)
+v["Z_S2LATE"] = iso(v["T2"] + 30 * 60 * 1000)
 rl = roll["snapshot-log"]
 v["R1"], v["R2"] = rl[0]["snapshot-id"], rl[1]["snapshot-id"]
 v["AS_ROLL_AFTER3"] = fn(ms(rl[2]["timestamp-ms"] + 10))
@@ -439,6 +444,11 @@ ft f_part "id bigint, k bigint" "metadata_path '$PART', snapshot_id '$P1'" >/dev
 ft f_m7 "id bigint" "metadata_path '$TT', as_of '$Z_S2M7'" >/dev/null
 ft f_z "id bigint" "metadata_path '$TT', as_of '$Z_S2'" >/dev/null
 ft f_p530 "id bigint" "metadata_path '$TT', as_of '$Z_S2P530'" >/dev/null
+ft f_sp "id bigint" "metadata_path '$TT', as_of '$Z_S2SP'" >/dev/null
+ft f_p0530 "id bigint" "metadata_path '$TT', as_of '$Z_S2P0530'" >/dev/null
+ft f_p05 "id bigint" "metadata_path '$TT', as_of '$Z_S2P05'" >/dev/null
+ft f_p15 "id bigint" "metadata_path '$TT', as_of '$Z_S2P15'" >/dev/null
+ft f_late "id bigint" "metadata_path '$TT', as_of '$Z_S2LATE'" >/dev/null
 pruned() {	# pruned SELECT -> the Files Pruned figure EXPLAIN ANALYZE reports
 	local out
 	out="$(psql_v "EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) $1;")"
@@ -501,12 +511,22 @@ ZONES=("2026-01-02 00:00 EST" "2026-01-02 00:00 IST" "2026-01-02 00:00 UTC" \
 	"2026-01-02 00:00 America/Denver" "2026-01-02 00:00 +00")
 check "FDW: as_of refuses a zone name or abbreviation (HV024)" \
 	"$(try_opts as_of "${ZONES[@]}")" "$(want_all HV024 "${ZONES[@]}")"
-# A35: field ranges (M-dim31, M-leap4, M-hour24), and one leap day accepted
-RANGE=("2026-02-30T00:00Z" "2100-02-29T00:00Z" "2026-01-02T24:00Z" "2026-01-02T23:59:60Z" \
-	"2026-01-02T00:00+16" "2026-01-02T00:00:00.1234567Z" "0000-01-01T00:00Z")
-check "FDW: as_of refuses out-of-range fields (HV024) and accepts 2024-02-29" \
-	"$(try_opts as_of "${RANGE[@]}") | $(try_opts as_of "2024-02-29T00:00Z")" \
-	"$(want_all HV024 "${RANGE[@]}") | 2024-02-29T00:00Z=ok"
+# A35: field ranges (M-dim31, M-leap4, M-hour24, and B1 on #2395: LEAP400, ZMANY
+# and the 15-hour bound), and two leap days accepted, one of them a 400-year one
+RANGE=("2026-02-30T00:00Z" "2100-02-29T00:00Z" "1900-02-29T00:00Z" "2026-01-02T24:00Z" \
+	"2026-01-02T23:59:60Z" "2026-01-02T00:00+16" "2026-01-02T00:00+16:00" "2026-01-02T00:00+15:01" \
+	"2026-01-02T00:00+05:60" "2026-01-02T00:00:00.1234567Z" "0000-01-01T00:00Z")
+check "FDW: as_of refuses out-of-range fields (HV024) and accepts 2024-02-29 and 2000-02-29" \
+	"$(try_opts as_of "${RANGE[@]}") | $(try_opts as_of "2024-02-29T00:00Z" "2000-02-29T00:00Z")" \
+	"$(want_all HV024 "${RANGE[@]}") | 2024-02-29T00:00Z=ok | 2000-02-29T00:00Z=ok"
+# A49 (B1 on #2395): every documented form reads the instant it names (NOSPACE,
+# NOHOURONLY, NOCOLONLESS, COLONLESSMIN, ZH14). +0530 read as +05:00 is 30 minutes
+# later, which the control after this one shows is S4, not S2.
+check "FDW: S2's instant with a space for T, as +0530, as +05 and as +15:00 each reads S2, as its Z form does" \
+	"$(ids f_sp) / $(ids f_p0530) / $(ids f_p05) / $(ids f_p15) / $(ids f_z)" \
+	"$IDS_S2 / $IDS_S2 / $IDS_S2 / $IDS_S2 / $IDS_S2"
+check "control: 30 minutes after S2's instant, what its +0530 form read as +05:00 names, reads S4" \
+	"$(ids f_late)" "$IDS_S4"
 # A36: the offset added instead of subtracted lands 14 h before S2, before S1
 check "FDW: as_of at S2's instant written with -07:00 reads S2, as its Z form does" \
 	"$(ids f_m7) / $(ids f_z)" "$IDS_S2 / $IDS_S2"
