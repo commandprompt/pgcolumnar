@@ -3211,4 +3211,6 @@ guard_tests 956
 # restated by jdatcmd onto cb35705b: 9377 + 24 (this branch's tests) = 9401.
 # cluster_tests 9401 -> 9485 for #2113: 84 tests in the new test_iceberg_time_travel.py, one per check of
 # test/iceberg_time_travel.sh, two of them the Garage and REST-catalog integration arms.
-cluster_tests 9485
+# cluster_tests 9485 -> 9491 for #2113: 6 in test_server_file_privilege.py, the gate, the role and the coverage
+# arms for the new iceberg_snapshots and iceberg_refs.
+cluster_tests 9491

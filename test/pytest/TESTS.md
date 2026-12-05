@@ -9882,7 +9882,7 @@ A failed step stops the fixture, as `set -e` stops the shell, and every reading 
 
 ## 213. test_server_file_privilege.py: every server-file function is gated like COPY
 
-The pytest twin of `test/server_file_privilege.sh` (ported for #1341), every check by the shell's name. Each of 26 entry points is called as a role with neither server-file role, which must be refused by the gate its direction needs, and as a role with both, which must get past it. Then every function in the install script that takes a path or filename must be one of them. On a private database.
+The pytest twin of `test/server_file_privilege.sh` (ported for #1341), every check by the shell's name. Each of 28 entry points is called as a role with neither server-file role, which must be refused by the gate its direction needs, and as a role with both, which must get past it. Then every function in the install script that takes a path or filename must be one of them. On a private database.
 
 ### Every test
 
