@@ -25,6 +25,13 @@ that a transaction past its budget inserted waits on the index lock and fails wi
 transaction's private buffer, and both commit. Each arm reads, from pg_locks, the class
 of the lock the second session waited on. The fixture runs once, in the shell's order;
 each test asserts one reading.
+
+Z2 was pinned as a regression (#2396): a transaction past its budget kept its index lock
+while it waited on a bucket, so the bucket's holder, inserting any other key into that
+index, waited for it, and the two deadlocked. Now such a transaction holds the buckets of
+the keys its index lock covered, gives the lock back, and only then waits. Z2 must commit
+both, as its heap control does; the flip, savepoint, prepared and bound arms prove the
+covered keys stay locked across the wait and only the index where it waited adds buckets.
 """
 import pathlib
 import shutil
@@ -338,15 +345,15 @@ def _x4(a, b, admin):
     return f"{w}|{ra}|{rb}|{rows}"
 
 
-def _zarm(a, b, admin, table, k1, kx, k2, n):
-    """PINNED DEADLOCKS. b inserts key 2 and stays open; a, past its budget, inserts k1
-    (taking the index lock) and kx, in key 2's bucket, and waits on it; b inserts k2.
-    -> "40P01|<rows>" when either was aborted, else "<a>,<b>|<rows>"."""
+def _zarm(a, b, admin, table, k1, kx, k2, n, tries=200):
+    """b inserts key 2 and stays open; a, past its budget, inserts k1 (taking the index
+    lock) and kx, in key 2's bucket, and waits on it; b inserts k2. -> "waited:<class a
+    waited on>|40P01|<rows>" when either was aborted, else "waited:<class>|<a>,<b>|<rows>"."""
     rb = _first_error(b, ["BEGIN", f"INSERT INTO {table} VALUES (2, -2)"])
     out = []
     t = _bg(a, ["BEGIN", past("pada", n), f"INSERT INTO {table} VALUES ({k1 or 0}, -1)",
                 f"INSERT INTO {table} VALUES ({kx or 0}, -1)"], out)
-    _waited(admin, a.info.backend_pid)
+    w = _waited(admin, a.info.backend_pid, tries)
     if rb == "ok":
         rb = _first_error(b, [f"INSERT INTO {table} VALUES ({k2 or 0}, -2)"])
     _first_error(b, ["COMMIT"])
@@ -359,7 +366,211 @@ def _zarm(a, b, admin, table, k1, kx, k2, n):
             ra = e.sqlstate
     rows = admin.execute(f"SELECT count(*) FROM {table} WHERE id > 0").fetchone()[0]
     res = "40P01" if "40P01" in (ra, rb) else f"{ra},{rb}"
-    return f"{res}|{rows}"
+    return f"{w}|{res}|{rows}"
+
+
+# this session's buckets and exclusive index locks on one index, as "103|113 exclusive"
+ONIDX = ("SELECT count(*) FILTER (WHERE objsubid = 103) || '|' || "
+         "count(*) FILTER (WHERE objsubid = 113 AND mode = 'ExclusiveLock') "
+         "FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory' AND classid = %s::regclass::oid")
+
+
+def _farm(a, b, c, d, e, admin):
+    """What the index lock protected stays protected across the waits, and the index flips
+    back to its lock. d holds k4's bucket, b key 2's. a, past its budget, inserts f1 and fx
+    (key 2's bucket) in one statement, so f1 is still in its private buffer; fx waits on b,
+    and c inserts f1 meanwhile. Once b commits a inserts f3, then f6 and f5 (k4's bucket)
+    in one statement; f5 waits on d, and e inserts f6 meanwhile. -> the four readings."""
+    apid, cpid, epid = a.info.backend_pid, c.info.backend_pid, e.info.backend_pid
+    f1, fx, f3, f4, f6, f5 = admin.execute(
+        "WITH a AS (SELECT kother(2, 2) AS f1, ksame(2) AS fx), "
+        "b AS (SELECT *, kother(f1, 2, f1) AS f3 FROM a), c AS (SELECT *, kother(f3, 2, f1, f3) AS f4 FROM b), "
+        "d AS (SELECT *, kother(f4, 2, f1, f3, f4) AS f6 FROM c) "
+        "SELECT f1, fx, f3, f4, f6, ksame(f4) FROM d").fetchone()
+    rb = _first_error(b, ["BEGIN", "INSERT INTO ku8 VALUES (2, -2)"])
+    rd = _first_error(d, ["BEGIN", f"INSERT INTO ku8 VALUES ({f4 or 0}, -4)"])
+    aout, cout, eout, aout2 = [], [], [], []
+    ta = _bg(a, ["BEGIN", past("pada", 21), f"INSERT INTO ku8 VALUES ({f1 or 0}, -1), ({fx or 0}, -1)"], aout)
+    wa = _waited(admin, apid)
+    tc = _bg(c, [f"INSERT INTO ku8 VALUES ({f1 or 0}, -3)"], cout)
+    wc = _waited(admin, cpid)
+    rb2 = _first_error(b, ["COMMIT"])
+    rb = rb if rb != "ok" else rb2
+    ta.join(150)
+    ra = aout[0] if aout else "hung"
+    held = ""
+    if ra == "ok":
+        ra = _first_error(a, [f"INSERT INTO ku8 VALUES ({f3 or 0}, -1)"])
+    if ra == "ok":
+        held = a.execute(ONIDX, ("ku8_pkey",)).fetchone()[0]
+    ta2 = _bg(a, [f"INSERT INTO ku8 VALUES ({f6 or 0}, -1), ({f5 or 0}, -1)"] if ra == "ok" else [], aout2)
+    wa2 = _waited(admin, apid)
+    te = _bg(e, [f"INSERT INTO ku8 VALUES ({f6 or 0}, -5)"], eout)
+    we = _waited(admin, epid)
+    rd2 = _first_error(d, ["COMMIT"])
+    rd = rd if rd != "ok" else rd2
+    ta2.join(150)
+    if ra == "ok":
+        ra = aout2[0] if aout2 else "hung"
+    ra2 = _first_error(a, ["COMMIT"])
+    ra = ra if ra != "ok" else ra2
+    after = a.execute("SELECT count(*) FROM pg_locks WHERE pid = pg_backend_pid() AND locktype = 'advisory'"
+                      ).fetchone()[0]
+    tc.join(150)
+    te.join(150)
+    rc = cout[0] if cout else "hung"
+    re_ = eout[0] if eout else "hung"
+    rows = admin.execute("SELECT count(*) || ':' || count(DISTINCT id) FROM ku8 WHERE id > 0").fetchone()[0]
+    return {"f1": f"{wa}|{wc}|{rc}", "f2": held, "f3": f"{wa2}|{we}|{re_}",
+            "f4": f"{ra}|{rb}|{rd}|{after}|{rows}"}
+
+
+def _sarm(a, b, admin):
+    """Z2 with the wait in a savepoint: a inserts s1, then in a savepoint sx (key 2's
+    bucket) and waits on b; b inserts s2, in a third bucket. After ROLLBACK TO, a reads its
+    locks on ku9. -> "waited:<class>|<a>|<b>|<103>|<113 exclusive>|<rows>"."""
+    apid = a.info.backend_pid
+    s1, sx, s2 = admin.execute("SELECT kother(2, 2), ksame(2), kother(kother(2, 2), 2, kother(2, 2))").fetchone()
+    rb = _first_error(b, ["BEGIN", "INSERT INTO ku9 VALUES (2, -2)"])
+    aout = []
+    ta = _bg(a, ["BEGIN", past("pada", 22), f"INSERT INTO ku9 VALUES ({s1 or 0}, -1)", "SAVEPOINT s",
+                 f"INSERT INTO ku9 VALUES ({sx or 0}, -1)"], aout)
+    w = _waited(admin, apid)
+    # b in the background, so if a is the one aborted it lets go of what b waits on
+    bout = []
+    tb = _bg(b, [f"INSERT INTO ku9 VALUES ({s2 or 0}, -2)", "COMMIT"] if rb == "ok" else [], bout)
+    ta.join(150)
+    ra = aout[0] if aout else "hung"
+    held = ""
+    if _first_error(a, ["ROLLBACK TO SAVEPOINT s"]) == "ok":
+        held = a.execute(ONIDX, ("ku9_pkey",)).fetchone()[0]
+    ra2 = _first_error(a, ["COMMIT"])
+    ra = ra if ra != "ok" else ra2
+    tb.join(150)
+    rb = rb if rb != "ok" else (bout[0] if bout else "hung")
+    _first_error(b, ["ROLLBACK"])
+    rows = admin.execute("SELECT count(*) FROM ku9 WHERE id > 0").fetchone()[0]
+    return f"{w}|{ra}|{rb}|{held}|{rows}"
+
+
+def _parm(a, b, c, admin):
+    """After a wait past its budget, a prepares; c inserts a's earlier key p1 and waits
+    until COMMIT PREPARED. -> "waited:<a's class>|<a>|waited:<c's class>|<c>|<rows of p1>"."""
+    apid, cpid = a.info.backend_pid, c.info.backend_pid
+    p1, px = admin.execute("SELECT kother(2, 2), ksame(2)").fetchone()
+    _first_error(b, ["BEGIN", "INSERT INTO ku10 VALUES (2, -2)"])
+    aout, cout = [], []
+    ta = _bg(a, ["BEGIN", past("pada", 23), f"INSERT INTO ku10 VALUES ({p1 or 0}, -1), ({px or 0}, -1)"], aout)
+    wa = _waited(admin, apid)
+    _first_error(b, ["COMMIT"])
+    ta.join(150)
+    ra = aout[0] if aout else "hung"
+    if ra == "ok":
+        ra = _first_error(a, ["PREPARE TRANSACTION 'ult_p'"])
+    else:
+        _first_error(a, ["ROLLBACK"])
+    tc = _bg(c, ["SET lock_timeout = '20s'", f"INSERT INTO ku10 VALUES ({p1 or 0}, -3)"], cout)
+    wc = _waited(admin, cpid)
+    try:
+        admin.execute("COMMIT PREPARED 'ult_p'")
+    except psycopg.Error:
+        pass
+    tc.join(150)
+    rc = cout[0] if cout else "hung"
+    _first_error(c, ["RESET lock_timeout"])
+    rows = admin.execute(f"SELECT count(*) FROM ku10 WHERE id = {p1 or 0}").fetchone()[0]
+    return f"{wa}|{ra}|{wc}|{rc}|{rows}"
+
+
+def _warm(a, c, d, h, admin):
+    """Taking a covered bucket must wait for an inserter passing through it (#2399 review).
+    a, past its budget, inserts wk under ku11's index lock and is held mid-statement by
+    ult_hold; c, paused by unique_lock_hold_ms, takes wk's bucket before its probe; d holds
+    wm's bucket with another key of it. Released, a inserts wm and converts. -> (premise, reading)."""
+    apid, cpid = a.info.backend_pid, c.info.backend_pid
+    wk, wh, wm = admin.execute(
+        "SELECT kother(2, 2), kother(kother(2, 2), 2, kother(2, 2)), "
+        "kother(kother(kother(2, 2), 2, kother(2, 2)), 2, kother(2, 2), kother(kother(2, 2), 2, kother(2, 2)))"
+    ).fetchone()
+    wk, wh, wm = wk or 0, wh or 0, wm or 0
+    wkb = admin.execute("SELECT kb(%s)", (wk,)).fetchone()[0] or 0
+    wy = admin.execute("SELECT ksame(%s)", (wm,)).fetchone()[0] or 0
+    rd = _first_error(d, ["BEGIN", f"INSERT INTO ku11 VALUES ({wy}, -4)"])
+    h.execute("SELECT pg_advisory_lock(2378)")
+    aout, cout = [], []
+    ta = _bg(a, ["BEGIN", past("pada", 27),
+                 f"INSERT INTO ku11 VALUES ({wk}, -1), ({wh}, ult_hold(-1)), ({wm}, -1)"], aout)
+    held = "yes" if _until(admin, WAITS_ON, (apid, 2378)) else "no"
+    tc = _bg(c, ["SET pgcolumnar.unique_lock_hold_ms = 6000", f"INSERT INTO ku11 VALUES ({wk}, -3)"], cout)
+    paused = _pausing(admin, cpid)
+    h.execute("SELECT pg_advisory_unlock(2378)")
+    waits_k = "no"
+    for _ in range(100):
+        if admin.execute("SELECT count(*) FROM pg_locks WHERE pid = %s AND NOT granted AND locktype = 'advisory' "
+                         "AND objsubid = 103 AND objid = %s", (apid, wkb)).fetchone()[0] == 1:
+            waits_k = "yes"
+            break
+        time.sleep(0.05)
+    # c, its probe failed, must now wait on wk's bucket, which a holds. Had a skipped that
+    # bucket, c's probe would pass, and its unique check would find a's index entry for wk
+    # and wait on a's transaction (#2390), not on the bucket.
+    waits_c = "hung"
+    for _ in range(300):
+        waits_c = admin.execute(
+            "SELECT CASE WHEN state = 'idle' THEN 'done' "
+            "WHEN EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = %s AND NOT l.granted AND l.locktype = 'advisory' "
+            "AND l.objsubid = 103 AND l.objid = %s) THEN 'waited:103' "
+            "WHEN EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = %s AND NOT l.granted "
+            "AND l.locktype = 'transactionid') THEN 'waited:xid' ELSE 'hung' END "
+            "FROM pg_stat_activity WHERE pid = %s", (cpid, wkb, cpid, cpid)).fetchone()[0]
+        if waits_c != "hung":
+            break
+        time.sleep(0.05)
+    if rd == "ok":
+        _first_error(d, ["COMMIT"])
+    ta.join(150)
+    ra = aout[0] if aout else "hung"
+    ra2 = _first_error(a, ["COMMIT"])
+    ra = ra if ra != "ok" else ra2
+    tc.join(150)
+    rc = cout[0] if cout else "hung"
+    _first_error(c, ["RESET pgcolumnar.unique_lock_hold_ms"])
+    rows = admin.execute(f"SELECT count(*) FROM ku11 WHERE id = {wk}").fetchone()[0]
+    return f"{held}|{paused}", f"{waits_k}|{waits_c}|{ra}|{rc}|{rows}"
+
+
+def _c2arm(a, b, admin):
+    """b holds a key in each partition of kci; a spends its budget and inserts C1's keys,
+    partition 0's last, then kw, in b's bucket there, and waits on b. -> (premise, reading)."""
+    apid = a.info.backend_pid
+    n0 = admin.execute(f"SELECT count(DISTINCT b) FROM kbk WHERE k < {ROWS} AND k % {ROWS} BETWEEN 1 AND 139 "
+                       "AND b <> kb(0)").fetchone()[0]
+    premise = admin.execute(
+        f"SELECT CASE WHEN {n0} BETWEEN 1 AND 127 THEN 'yes' ELSE 'no: {n0}' END || '|' || "
+        f"CASE WHEN EXISTS (SELECT FROM kbk WHERE k > 0 AND k < {ROWS} AND b = kb(0) "
+        f"AND k % {ROWS} NOT BETWEEN 1 AND 139) THEN 'yes' ELSE 'no' END").fetchone()[0]
+    kw = admin.execute(f"SELECT min(k) FROM kbk WHERE k > 0 AND k < {ROWS} AND b = kb(0) "
+                       f"AND k % {ROWS} NOT BETWEEN 1 AND 139").fetchone()[0] or 0
+    _first_error(b, ["BEGIN", f"INSERT INTO kci SELECT p * {ROWS}, -2 FROM generate_series(0, {PARTS - 1}) p"])
+    aout = []
+    ta = _bg(a, ["BEGIN", past("pada", 26),
+                 f"INSERT INTO kci SELECT k, -1 FROM (SELECT k, (k < {ROWS})::int AS o FROM kbk "
+                 f"WHERE k < {TOTAL} AND k % {ROWS} BETWEEN 1 AND 139 AND b <> kb((k / {ROWS}) * {ROWS}) "
+                 f"UNION ALL SELECT {kw}, 2) s ORDER BY o, k"], aout)
+    w = _waited(admin, apid)
+    _first_error(b, ["COMMIT"])
+    ta.join(150)
+    ra = aout[0] if aout else "hung"
+    held = ""
+    if ra == "ok":
+        held = a.execute(
+            f"SELECT ({HELD}) || '|' || (SELECT count(*) FILTER (WHERE l.classid = 'kci_0_pkey'::regclass::oid) "
+            "|| '|' || count(*) FILTER (WHERE l.classid <> 'kci_0_pkey'::regclass::oid) "
+            "FROM pg_locks l JOIN pg_index i ON i.indexrelid = l.classid "
+            "WHERE l.pid = pg_backend_pid() AND l.locktype = 'advisory' AND l.objsubid = 103 "
+            "AND i.indrelid::regclass::text LIKE 'kci\\_%')").fetchone()[0]
+    _first_error(a, ["ROLLBACK"])
+    return premise, f"{w}|{ra}|{held}", n0
 
 
 def _validate_arm(dsn, admin):
@@ -445,9 +656,13 @@ def ult(pgc_cluster):
             for t in ("ku2", "ku3"):
                 c.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
                 c.execute(f"INSERT INTO {t} VALUES (0, 0)")
-            for t in ("ku4", "ku5", "ku6", "ku7"):
+            for t in ("ku4", "ku5", "ku6", "ku7", "ku8", "ku9", "ku10", "ku11"):
                 c.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
                 c.execute(f"INSERT INTO {t} VALUES (0, 0)")
+            c.execute("CREATE TABLE kd2 (id int UNIQUE DEFERRABLE INITIALLY DEFERRED, v int) USING pgcolumnar")
+            c.execute("INSERT INTO kd2 VALUES (0, 0)")
+            c.execute("CREATE TABLE hku7 (id int PRIMARY KEY, v int)")
+            c.execute("INSERT INTO hku7 VALUES (0, 0)")
             c.execute("CREATE TABLE kprobe (id int PRIMARY KEY) USING pgcolumnar")
             c.execute("INSERT INTO kprobe VALUES (-1)")
             # a key's bucket, read from the lock an insert into kprobe takes in a rolled-back
@@ -471,6 +686,11 @@ def ult(pgc_cluster):
             # most 900 probes run in one transaction.
             c.execute("CREATE TABLE kbk (k int PRIMARY KEY, b int)")
             c.execute("CREATE FUNCTION kb(int) RETURNS int LANGUAGE sql STABLE AS 'SELECT b FROM kbk WHERE k = $1'")
+            # the least key above lo in none of the buckets of ks; the least key above k0 in k0's bucket
+            c.execute("CREATE FUNCTION kother(lo int, VARIADIC ks int[]) RETURNS int LANGUAGE sql STABLE AS "
+                      "'SELECT min(k) FROM kbk WHERE k > $1 AND b <> ALL (SELECT kb(x) FROM unnest($2) x)'")
+            c.execute("CREATE FUNCTION ksame(k0 int) RETURNS int LANGUAGE sql STABLE AS "
+                      "'SELECT min(k) FROM kbk WHERE k > $1 AND b = kb($1)'")
             for keys in [f"SELECT p * {ROWS} + g FROM generate_series(0, {PARTS - 1}) p, generate_series(0, 139) g"] + \
                     [f"SELECT generate_series({r0}, {r0 + 400})" for r0 in (1000, 2000, 3000, 100000, 200000)]:
                 n = c.execute(f"SELECT count(*) FROM ({keys}) s(k)").fetchone()[0]
@@ -569,6 +789,15 @@ def ult(pgc_cluster):
                     "(SELECT min(k) FROM kbk WHERE b <> kb(2) AND b <> kb(k1) AND k > k1) FROM k").fetchone()
                 r["z1"] = _zarm(a, b, c, "ku6", k1, kx, k2a, 19)
                 r["z2"] = _zarm(a, b, c, "ku7", k1, kx, k2b, 20)
+                r["z2h"] = _zarm(a, b, c, "hku7", k1, kx, k2b, 25, 30)
+                r["z2d"] = _zarm(a, b, c, "kd2", k1, kx, k2b, 24)
+                with psycopg.connect(dsn, autocommit=True) as cc, psycopg.connect(dsn, autocommit=True) as dd, \
+                        psycopg.connect(dsn, autocommit=True) as ee:
+                    r.update(_farm(a, b, cc, dd, ee, c))
+                    r["s"] = _sarm(a, b, c)
+                    r["p"] = _parm(a, b, cc, c)
+                    with psycopg.connect(dsn, autocommit=True) as hh:
+                        r["w premise"], r["w"] = _warm(a, cc, dd, hh, c)
 
                 # the budget holds under concurrency
                 c.execute("CREATE TABLE kci (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)")
@@ -584,6 +813,7 @@ def ult(pgc_cluster):
                 a.execute("ROLLBACK")
                 b.execute("ROLLBACK")
                 r["c1"] = f"{ra}|{rb}"
+                r["c2 premise"], r["c2"], r["c2 n0"] = _c2arm(a, b, c)
 
                 # a NULL key takes no lock, past the budget or not
                 a.execute("BEGIN")
@@ -772,21 +1002,91 @@ def test_no_deadlock_holder_inserts_again(ult, expect):
 
 
 def test_pinned_deadlock_same_as_base(ult, expect):
-    expect.text(ult["z1"], "40P01|2",
+    expect.text(ult["z1"].partition("|")[2], "40P01|2",
                 "pinned, same as base (a false deadlock the buckets always had): an insert past its budget waiting on "
                 "a bucket deadlocks with that bucket's holder inserting a key in the bucket of the waiter's earlier key")
 
 
-def test_pinned_regression_against_base(ult, expect):
-    expect.text(ult["z2"], "40P01|2",
-                "pinned regression against base: an insert past its budget, holding its index lock since an earlier "
-                "key and waiting on a bucket, deadlocks with that bucket's holder inserting another key into the index")
+def test_no_deadlock_holding_the_index_lock(ult, expect):
+    expect.text(ult["z2"], "waited:103|ok,ok|4",
+                "an insert past its budget, holding its index lock since an earlier key and waiting on a bucket, does "
+                "not deadlock with that bucket's holder inserting another key into the index: both commit, all four rows")
+
+
+def test_no_deadlock_holding_the_index_lock_heap_control(ult, expect):
+    expect.text(ult["z2h"], "waited:nothing|ok,ok|4", "control: on heap, the same four inserts both commit, all four rows")
+
+
+def test_no_deadlock_holding_the_index_lock_deferrable(ult, expect):
+    expect.text(ult["z2d"], "waited:103|ok,ok|4",
+                "on a deferrable unique index, the same four inserts both commit, all four rows")
+
+
+def test_wait_keeps_earlier_key_locked(ult, expect):
+    expect.text(ult["f1"], "waited:103|waited:103|23505",
+                "while an insert past its budget waits on a bucket, an insert of its earlier key, still in its buffer, "
+                "waits on that key's bucket, then fails with 23505")
+
+
+def test_wait_flips_back_to_index_lock(ult, expect):
+    expect.text(ult["f2"], "1|1",
+                "after that wait, the next key past the budget takes the index lock again, and the transaction holds "
+                "no bucket there but its earlier key's")
+
+
+def test_second_wait_keeps_retaken_keys_locked(ult, expect):
+    expect.text(ult["f3"], "waited:103|waited:103|23505",
+                "a second wait in that index protects the keys inserted under the retaken index lock: an insert of one "
+                "waits on its bucket, then fails with 23505")
+
+
+def test_waiter_commits_and_releases(ult, expect):
+    expect.text(ult["f4"], "ok|ok|ok|0|7:7",
+                "and all three writers commit, each key once, and after COMMIT the waiter holds no advisory lock")
+
+
+def test_wait_in_savepoint(ult, expect):
+    expect.text(ult["s"], "waited:103|ok|ok|1|1|3",
+                "in a savepoint, an insert past its budget waiting on a bucket does not deadlock with its holder "
+                "inserting another key, and after ROLLBACK TO the earlier key's bucket and the index lock are still held")
+
+
+def test_wait_then_prepare(ult, expect):
+    expect.text(ult["p"], "waited:103|ok|waited:103|23505|1",
+                "a prepared transaction that waited past its budget keeps its earlier key's bucket: an insert of that "
+                "key waits on it until COMMIT PREPARED, then fails with 23505")
 
 
 def test_budget_under_concurrency(ult, expect):
     expect.text(ult["c1"], "ok|ok",
                 "an insert past its budget into 64 primary-key partitions that another open transaction inserted "
                 "into stays within the lock table")
+
+
+def test_convert_waits_premise(ult, expect):
+    expect.text(ult["w premise"], "yes|yes",
+                "premise: the inserter past its budget was held mid-statement, and the inserter inside its budget "
+                "paused holding the earlier key's bucket")
+
+
+def test_convert_waits_for_passing_inserter(ult, expect):
+    expect.text(ult["w"], "yes|waited:103|ok|23505|1",
+                "converting before a wait, an insert past its budget waits on a covered bucket that an inserter inside "
+                "its budget holds before its probe, whose probe then fails, and that inserter waits on the bucket and "
+                "fails with 23505: one row of the key")
+
+
+def test_wait_bound_premise(ult, expect):
+    expect.text(ult["c2 premise"], "yes|yes",
+                "premise: C1's keys in partition 0 cover between 1 and 127 buckets, and partition 0 has another key in "
+                "the open transaction's key's bucket")
+
+
+def test_wait_bound(ult, expect):
+    n0 = ult["c2 n0"]
+    expect.text(ult["c2"], f"waited:103|ok|{1024 + n0}|64|0|{n0}|0",
+                "an insert past its budget into 64 partitions that waits in the last one holds, beyond its 1024 "
+                "buckets, only those its index lock there covered, and one index lock per partition")
 
 
 def test_null_key(ult, expect):
