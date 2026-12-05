@@ -47,10 +47,11 @@
  * there. See row_lock_past_bound and PgColumnarSerializeRowNow.
  *
  * The price (#2376): a probe waits on that storage lock even for rows the holder
- * never wrote. If the holder also waits for the probe's transaction, on a bucket
- * it holds or on its transaction id at the unique index (an UPDATE there waits
- * for any open writer of the storage), the two deadlock, and one gets 40P01,
- * which is retryable. With the bound per storage the probe did not wait.
+ * never wrote, until the holder commits. If the holder also waits for the probe's
+ * transaction, on a bucket it holds, the two deadlock, and one gets 40P01, which
+ * is retryable. The holder no longer waits for every open writer of the storage
+ * at a unique index, as it did until #2390, so that deadlock is gone. With the
+ * bound per storage the probe did not wait.
  * row_lock_table.sh pins this (I8).
  *
  * A conflict is a row whose COMMITTED group still EXISTS and whose bit is set. A
