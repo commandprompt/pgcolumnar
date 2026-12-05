@@ -43,6 +43,14 @@ extern bool PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srcl
 extern void PgColumnarParquetCompress(int codec, int level, const char *src,
 									  size_t srclen, StringInfo out);
 
+/*
+ * Decode one raw snappy stream (its varint length, then its elements) into out,
+ * which it enlarges to that length first: the caller bounds the length before
+ * calling. True only when the output is exactly that length. Shared with the
+ * Avro reader's "snappy" codec (#2124).
+ */
+extern bool PgColumnarSnappyRawUncompress(const uint8 *in, size_t inlen, StringInfo out);
+
 /* true when this build can write (and read) the codec */
 extern bool PgColumnarParquetCodecBuilt(int codec);
 

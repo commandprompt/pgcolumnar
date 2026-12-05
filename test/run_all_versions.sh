@@ -64,6 +64,7 @@ SUITES=(
 	autovacuum_expire
 	autovacuum_verb_txn
 	autovacuum_yield
+	avro_codecs
 	avro_manifest
 	base_scan_io
 	batch_fold_explain
