@@ -5152,16 +5152,38 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 	{
 		List	   *rgList = PgColumnarReadRowGroupList(storageId, metaSnapshot);
 		ListCell   *lc;
+		NativeRowGroupMetadata *found = NULL;
+		bool		dirty = metaSnapshot != NULL &&
+			metaSnapshot->snapshot_type == SNAPSHOT_DIRTY;
 
 		foreach(lc, rgList)
 		{
 			NativeRowGroupMetadata *g = (NativeRowGroupMetadata *) lfirst(lc);
 
-			if (rowNumber >= g->firstRowNumber &&
-				rowNumber < g->firstRowNumber + g->rowCount)
+			if (rowNumber < g->firstRowNumber ||
+				rowNumber >= g->firstRowNumber + g->rowCount)
+				continue;
+			if (!dirty)
 				return g;
+
+			/*
+			 * Under a dirty snapshot the covering group carries the row's own
+			 * inserter and deleter (#2390), so it must be the only one. A dirty
+			 * read returns two versions of a tuple only along a HOT chain, and
+			 * row_group tuples are only ever inserted and deleted, never updated:
+			 * a rewrite writes its copies as new groups with new row numbers. A
+			 * future writer that updates one in place, or that gives two groups
+			 * overlapping row numbers, would report one version's writers and
+			 * drop the other's, so it stops here instead (#2391 review).
+			 */
+			if (found != NULL)
+				elog(ERROR, "row " UINT64_FORMAT " of storage " UINT64_FORMAT
+					 " is covered by row groups " UINT64_FORMAT " and " UINT64_FORMAT
+					 " under a dirty snapshot",
+					 rowNumber, storageId, found->groupNumber, g->groupNumber);
+			found = g;
 		}
-		return NULL;
+		return found;
 	}
 
 	cid = GetCurrentCommandId(false);
@@ -5534,11 +5556,19 @@ pgcolumnar_fetch_coalesce_read(Relation rel, PgColumnarFetchGroup *entry,
 
 static void pgcolumnar_group_marks_keep(PgColumnarGroupMarks *memo,
 										NativeRowGroupMetadata *rg, List *marks);
-static bool pgcolumnar_fetch_row(Relation rel, Snapshot snapshot,
-								 uint64 storageIdIn, bool checkVisibility,
-								 uint64 rowNumber, Datum *values, bool *nulls,
-								 bool allColumns, Bitmapset *needed,
-								 bool wantValues);
+/* what a dirty fetch reports for one row: its own in-progress writers (#2390) */
+typedef struct PgColumnarDirtyRow
+{
+	TransactionId xmin;
+	TransactionId xmax;
+} PgColumnarDirtyRow;
+
+static bool pgcolumnar_fetch_row_reporting(Relation rel, Snapshot snapshot,
+										   uint64 storageIdIn,
+										   bool checkVisibility,
+										   uint64 rowNumber, Datum *values,
+										   bool *nulls, bool allColumns,
+										   Bitmapset *needed, bool wantValues);
 
 /*
  * pgcolumnar_row_visible
@@ -5752,13 +5782,95 @@ pgcolumnar_group_marks_keep(PgColumnarGroupMarks *memo,
  *		storageIdIn is the caller's storage id, or 0 to look it up here.
  *		checkVisibility false is for a caller that has already settled the
  *		row's visibility: a bitmap scan's deferred decode (#2108), whose block
- *		was checked whole by PgColumnarRowsLive.
+ *		was checked whole by PgColumnarRowsLive. dirty is NULL unless snapshot
+ *		is a dirty snapshot; then it receives the row's own writers (#2390),
+ *		which pgcolumnar_fetch_row_reporting hands to the snapshot.
  */
+static bool pgcolumnar_fetch_row(Relation rel, Snapshot snapshot,
+								 uint64 storageIdIn, bool checkVisibility,
+								 uint64 rowNumber, Datum *values, bool *nulls,
+								 bool allColumns, Bitmapset *needed,
+								 bool wantValues, PgColumnarDirtyRow *dirty);
+
+/*
+ * pgcolumnar_dirty_row_state
+ *		The transactions still writing row rowInGrp of group rg, from the catalog
+ *		tuples a dirty read of the group and its delete_vector returned (#2390).
+ *
+ *		xmin is the transaction still inserting the row's row_group tuple. xmax
+ *		is the one still deleting that tuple, or else the one still writing a
+ *		delete_vector version that marks the row, when no settled version
+ *		(committed, or this transaction's own) marks it already. The bits of a
+ *		group's delete_vector row only ever grow, so a mark that only an
+ *		in-progress version carries is that transaction's delete. A group or a
+ *		delete-vector version that says nothing about this row contributes
+ *		nothing, which is the whole point: before this, the dirty snapshot
+ *		carried whichever catalog tuple had been judged last, and an unrelated
+ *		writer of the table made the unique check wait on it.
+ */
+static void
+pgcolumnar_dirty_row_state(PgColumnarDirtyRow *dirty, NativeRowGroupMetadata *rg,
+						   List *maskList, uint64 rowInGrp)
+{
+	ListCell   *lc;
+	TransactionId deleter = InvalidTransactionId;
+	bool		settled = false;
+
+	dirty->xmin = rg->dirtyXmin;
+	dirty->xmax = rg->dirtyXmax;
+	foreach(lc, maskList)
+	{
+		DeleteVectorMetadata *rm = (DeleteVectorMetadata *) lfirst(lc);
+
+		if (!dv_row_deleted(rm->bitmap, rm->bitmapLen, rowInGrp))
+			continue;
+		if (!TransactionIdIsValid(rm->dirtyXmin))
+			settled = true;
+		else if (!TransactionIdIsValid(deleter))
+			deleter = rm->dirtyXmin;
+	}
+	if (!TransactionIdIsValid(dirty->xmax) && !settled)
+		dirty->xmax = deleter;
+}
+
+/*
+ * pgcolumnar_fetch_row_reporting
+ *		pgcolumnar_fetch_row, and then, for a dirty snapshot, the dirty
+ *		snapshot contract: xmin and xmax name the transactions still inserting
+ *		and deleting THIS row, or are Invalid (#2390). _bt_check_unique and
+ *		check_exclusion_or_unique_constraint wait on them. Every catalog read in
+ *		the fetch runs under the same snapshot and overwrites both fields, so
+ *		they are set here, after the last of those reads, on every path.
+ */
+static bool
+pgcolumnar_fetch_row_reporting(Relation rel, Snapshot snapshot,
+							   uint64 storageIdIn, bool checkVisibility,
+							   uint64 rowNumber, Datum *values, bool *nulls,
+							   bool allColumns, Bitmapset *needed,
+							   bool wantValues)
+{
+	PgColumnarDirtyRow dirty = {InvalidTransactionId, InvalidTransactionId};
+	bool		isDirty = snapshot != NULL &&
+		snapshot->snapshot_type == SNAPSHOT_DIRTY;
+	bool		result;
+
+	result = pgcolumnar_fetch_row(rel, snapshot, storageIdIn, checkVisibility,
+								  rowNumber, values, nulls, allColumns, needed,
+								  wantValues, isDirty ? &dirty : NULL);
+	if (isDirty)
+	{
+		snapshot->xmin = dirty.xmin;
+		snapshot->xmax = dirty.xmax;
+	}
+	return result;
+}
+
 static bool
 pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 					 bool checkVisibility, uint64 rowNumber,
 					 Datum *values, bool *nulls, bool allColumns,
-					 Bitmapset *needed, bool wantValues)
+					 Bitmapset *needed, bool wantValues,
+					 PgColumnarDirtyRow *dirty)
 {
 	/* refuses a snapshot older than a whole-table rewrite (#2298) */
 	uint64		storageId = storageIdIn != 0 ? storageIdIn :
@@ -5847,15 +5959,21 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 	{
 		List	   *maskList = NIL;
 		bool		masksRead = false;
+		bool		visible;
 
-		if (!pgcolumnar_row_visible(rel, storageId, snapshot, metaSnapshot, rg,
-									&maskList, &masksRead, rowNumber))
+		visible = pgcolumnar_row_visible(rel, storageId, snapshot, metaSnapshot,
+										 rg, &maskList, &masksRead, rowNumber);
+		if (dirty != NULL)
+			pgcolumnar_dirty_row_state(dirty, rg, maskList, rowInGrp);
+		if (!visible)
 		{
 			MemoryContextSwitchTo(oldContext);
 			MemoryContextDelete(tmp);
 			return false;
 		}
 	}
+	else if (dirty != NULL)
+		pgcolumnar_dirty_row_state(dirty, rg, NIL, rowInGrp);
 
 	/*
 	 * Liveness is fully settled here: it depends only on the row group covering
@@ -6320,8 +6438,8 @@ bool
 PgColumnarReadRowByNumber(Relation rel, Snapshot snapshot, uint64 rowNumber,
 						Datum *values, bool *nulls)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, values, nulls,
-							  true, NULL, true);
+	return pgcolumnar_fetch_row_reporting(rel, snapshot, 0, true, rowNumber,
+										  values, nulls, true, NULL, true);
 }
 
 /*
@@ -6341,8 +6459,8 @@ bool
 PgColumnarReadRowByNumberCols(Relation rel, Snapshot snapshot, uint64 rowNumber,
 							Datum *values, bool *nulls, Bitmapset *needed)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, values, nulls,
-							  false, needed, true);
+	return pgcolumnar_fetch_row_reporting(rel, snapshot, 0, true, rowNumber,
+										  values, nulls, false, needed, true);
 }
 
 /*
@@ -6358,8 +6476,9 @@ PgColumnarDecodeLiveRowCols(Relation rel, Snapshot snapshot, uint64 storageId,
 							uint64 rowNumber, Datum *values, bool *nulls,
 							Bitmapset *needed)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, storageId, false, rowNumber,
-								values, nulls, false, needed, true);
+	return pgcolumnar_fetch_row_reporting(rel, snapshot, storageId, false,
+										  rowNumber, values, nulls, false,
+										  needed, true);
 }
 
 /*
@@ -6373,8 +6492,8 @@ PgColumnarDecodeLiveRowCols(Relation rel, Snapshot snapshot, uint64 storageId,
 bool
 PgColumnarRowIsLive(Relation rel, Snapshot snapshot, uint64 rowNumber)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, NULL, NULL,
-							  false, NULL, false);
+	return pgcolumnar_fetch_row_reporting(rel, snapshot, 0, true, rowNumber,
+										  NULL, NULL, false, NULL, false);
 }
 
 void
