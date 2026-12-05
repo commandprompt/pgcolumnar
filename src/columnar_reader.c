@@ -5153,6 +5153,8 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 		List	   *rgList = PgColumnarReadRowGroupList(storageId, metaSnapshot);
 		ListCell   *lc;
 		NativeRowGroupMetadata *found = NULL;
+		bool		dirty = metaSnapshot != NULL &&
+			metaSnapshot->snapshot_type == SNAPSHOT_DIRTY;
 
 		foreach(lc, rgList)
 		{
@@ -5161,21 +5163,25 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 			if (rowNumber < g->firstRowNumber ||
 				rowNumber >= g->firstRowNumber + g->rowCount)
 				continue;
-			if (found == NULL)
-			{
-				found = g;
-				continue;
-			}
+			if (!dirty)
+				return g;
 
 			/*
-			 * A dirty snapshot can return two versions of one row_group tuple
-			 * (heapam_index_fetch_tuple walks a HOT chain for any non-MVCC
-			 * snapshot). The row's state is either version's (#2390).
+			 * Under a dirty snapshot the covering group carries the row's own
+			 * inserter and deleter (#2390), so it must be the only one. A dirty
+			 * read returns two versions of a tuple only along a HOT chain, and
+			 * row_group tuples are only ever inserted and deleted, never updated:
+			 * a rewrite writes its copies as new groups with new row numbers. A
+			 * future writer that updates one in place, or that gives two groups
+			 * overlapping row numbers, would report one version's writers and
+			 * drop the other's, so it stops here instead (#2391 review).
 			 */
-			if (!TransactionIdIsValid(found->dirtyXmin))
-				found->dirtyXmin = g->dirtyXmin;
-			if (!TransactionIdIsValid(found->dirtyXmax))
-				found->dirtyXmax = g->dirtyXmax;
+			if (found != NULL)
+				elog(ERROR, "row " UINT64_FORMAT " of storage " UINT64_FORMAT
+					 " is covered by row groups " UINT64_FORMAT " and " UINT64_FORMAT
+					 " under a dirty snapshot",
+					 rowNumber, storageId, found->groupNumber, g->groupNumber);
+			found = g;
 		}
 		return found;
 	}

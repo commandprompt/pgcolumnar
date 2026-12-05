@@ -30,6 +30,21 @@ ROW7 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 7"
 K5 = "SELECT count(*) FROM {t} WHERE id = 5000"
 U7 = "UPDATE {t} SET v = 2 WHERE id = 7"
 I7 = "INSERT INTO {t} VALUES (7, 9)"
+D7 = "DELETE FROM {t} WHERE id = 7"
+K8 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 8"
+# b's open transaction that moves the live rows of row group 1: compact_rewrite on
+# pgcolumnar, which deletes the group's row_group row and writes its live rows to a new
+# group, in b's transaction; on heap, the control, an UPDATE of the same rows
+MOVE = "SELECT dfx_move('{t}')"
+DFX_MOVE = """
+CREATE OR REPLACE FUNCTION dfx_move(t regclass) RETURNS bigint LANGUAGE plpgsql AS $$
+BEGIN
+    IF (SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.oid = t) = 'heap' THEN
+        EXECUTE format('UPDATE %s SET v = v WHERE id BETWEEN 1 AND 1000', t);
+        RETURN 1;
+    END IF;
+    RETURN pgcolumnar.compact_rewrite(t, 0.0);
+END $$"""
 RR = "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t}"
 SER = "BEGIN ISOLATION LEVEL SERIALIZABLE; SELECT count(*) FROM {t} WHERE id = 7"
 NOLOCK = "SET pgcolumnar.enable_unique_insert_lock = off"
@@ -134,6 +149,14 @@ ARMS = [
      "transactionid|23505|1", "transactionid|23505|1", "INSERT INTO {t} VALUES (5000, 1)", "COMMIT",
      "INSERT INTO {t} VALUES (5000, 9)",
      {"pre": NOLOCK, "post": RESET, "row": K5, "c": "INSERT INTO {t} VALUES (5001, 1)"}),
+    # the group's in-progress deleter, the one case it is the row's (#2391 review, A1): b
+    # runs compact_rewrite on row group 1 and stays open, which moves its live rows
+    ("an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it commits",
+     "transactionid|23505|1:0", "transactionid|23505|1:0", MOVE, "COMMIT", "INSERT INTO {t} VALUES (8, 9)",
+     {"pre": D7, "row": K8}),
+    ("an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back",
+     "transactionid|23505|1:0", "transactionid|23505|1:0", MOVE, "ROLLBACK", "INSERT INTO {t} VALUES (8, 9)",
+     {"pre": D7, "row": K8}),
 ]
 
 
@@ -230,6 +253,18 @@ def _scenario(dsn, t, am, bsql, bend, asql, opt):
             conn.close()
 
 
+def _moves(dsn):
+    """compact_rewrite in an open transaction: groups rewritten | did key 8 move"""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("DELETE FROM prw WHERE id = 7")
+        before = conn.execute("SELECT ctid::text FROM prw WHERE id = 8").fetchone()[0]
+        conn.execute("BEGIN")
+        n = conn.execute("SELECT dfx_move('prw')").fetchone()[0]
+        after = conn.execute("SELECT ctid::text FROM prw WHERE id = 8").fetchone()[0]
+        conn.execute("ROLLBACK")
+    return f"{n}|{'true' if before != after else 'false'}"
+
+
 @pytest.fixture(scope="module")
 def dfx(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
@@ -251,6 +286,9 @@ def dfx(pgc_cluster):
                                                AND ((p.ctid::text::point)[0] * 291 + (p.ctid::text::point)[1] - 1)::bigint
                                                    BETWEEN g.first_row_number AND g.first_row_number + g.row_count - 1),
                               ',' ORDER BY id) FROM pre p WHERE id IN (7, 8, 2500)""")
+        _one(dsn, DFX_MOVE)
+        _fresh(dsn, "prw", "pgcolumnar")
+        r["moves"] = _moves(dsn)
         for i, (name, _eh, _ec, bsql, bend, asql, opt) in enumerate(ARMS):
             for am in ("heap", "pgcolumnar"):
                 r[(name, am)] = _scenario(dsn, f"s{i}_{am[0]}", am, bsql, bend, asql, opt)
@@ -284,6 +322,12 @@ def test_dirty_fetch_heap_control(dfx, expect, arm):
 def test_dirty_fetch_pgcolumnar(dfx, expect, arm):
     name, ec = arm[0], arm[2]
     expect.text(dfx[(name, "pgcolumnar")], ec, name)
+
+
+def test_dirty_fetch_premise_rewrite_moves(dfx, expect):
+    expect.text(dfx["moves"], "1|true",
+                "premise: compact_rewrite in an open transaction rewrites row group 1 once key 7 is deleted, "
+                "and moves key 8 to a new row")
 
 
 def test_dirty_fetch_no_backend_crashed(dfx, expect):

@@ -37,6 +37,18 @@ set -uo pipefail
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
 psql_run "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
+# dfx_move(t): b's open transaction that moves the live rows of row group 1. On
+# pgcolumnar that is compact_rewrite, which deletes the group's row_group row and
+# writes its live rows to a new group, in b's transaction. On heap, the control, an
+# UPDATE of the same rows.
+psql_run "CREATE OR REPLACE FUNCTION dfx_move(t regclass) RETURNS bigint LANGUAGE plpgsql AS \$\$
+BEGIN
+	IF (SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.oid = t) = 'heap' THEN
+		EXECUTE format('UPDATE %s SET v = v WHERE id BETWEEN 1 AND 1000', t);
+		RETURN 1;
+	END IF;
+	RETURN pgcolumnar.compact_rewrite(t, 0.0);
+END \$\$;" >/dev/null
 
 # fresh NAME AM [INDEX]: 3000 rows; INDEX "plain" swaps the primary key for a plain index
 fresh() {
@@ -252,6 +264,24 @@ both "unique insert lock off: an INSERT of key 5000 waits for an open INSERT of 
 both "unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and fails with 23505 when it commits" \
 	"transactionid|23505|1" "transactionid|23505|1" "INSERT INTO %s VALUES (5000, 1);" COMMIT "INSERT INTO %s VALUES (5000, 9);" \
 	"$NOLOCK" "RESET pgcolumnar.enable_unique_insert_lock;" "$K5" "INSERT INTO %s VALUES (5001, 1);"
+
+# ---- the group's in-progress deleter, the one case it is the row's (#2391 review, A1) ---
+# b runs compact_rewrite on row group 1 and stays open. That deletes the group's row_group
+# row in b's transaction and moves its live rows, so a live row's in-progress deleter is
+# b, and an INSERT of its key waits for b and then fails with 23505, as on heap when b
+# updates the row. Key 7 is deleted and committed first, so the group qualifies.
+K8="SELECT count(*) || ':' || coalesce(min(v), -1) FROM %s WHERE id = 8"
+D7="DELETE FROM %s WHERE id = 7;"
+fresh prw pgcolumnar
+check "premise: compact_rewrite in an open transaction rewrites row group 1 once key 7 is deleted, and moves key 8 to a new row" \
+	"$(printf '%s\n' "DELETE FROM prw WHERE id = 7;" "CREATE TEMP TABLE prw_before AS SELECT ctid::text AS c FROM prw WHERE id = 8;" \
+	      "BEGIN;" "SELECT dfx_move('prw');" "SELECT ((SELECT c FROM prw_before) <> (SELECT ctid::text FROM prw WHERE id = 8))::text;" "ROLLBACK;" |
+	   env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -At -q 2>&1 | paste -sd '|')" \
+	"1|true"
+both "an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it commits" \
+	"transactionid|23505|1:0" "transactionid|23505|1:0" "SELECT dfx_move('%s');" COMMIT "INSERT INTO %s VALUES (8, 9);" "$D7" "" "$K8"
+both "an INSERT of live key 8 waits for an open transaction that moves its row, and fails with 23505 when it rolls back" \
+	"transactionid|23505|1:0" "transactionid|23505|1:0" "SELECT dfx_move('%s');" ROLLBACK "INSERT INTO %s VALUES (8, 9);" "$D7" "" "$K8"
 
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a
