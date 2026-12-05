@@ -190,6 +190,7 @@ def _scenario(dsn, t, am, bsql, bend, asql, opt):
             except psycopg.Error as exc:
                 got["a"] = _err(exc)
 
+        apid = a.info.backend_pid
         th = threading.Thread(target=run_a, daemon=True)
         th.start()
         wait = "timeout"
@@ -198,7 +199,7 @@ def _scenario(dsn, t, am, bsql, bend, asql, opt):
             if not th.is_alive():
                 wait = "none"
                 break
-            held = watch.execute(LOCKS, (a.info.backend_pid,)).fetchone()[0]
+            held = watch.execute(LOCKS, (apid,)).fetchone()[0]
             if held:
                 wait = held
                 break
@@ -209,12 +210,13 @@ def _scenario(dsn, t, am, bsql, bend, asql, opt):
             bfail = bfail or f",b failed: {_err(exc)}"
         th.join(60)
         if th.is_alive():
-            # statement_timeout did not end it: a backend spinning with interrupts held
-            # (a mutant that loops in _bt_check_unique) ignores cancels too. Abandon the
-            # connection rather than block on it, as the shell abandons its session.
-            wait += ",a never finished"
-            a.cancel_safe()
-            th.join(5)
+            # statement_timeout did not end a's statement: a backend that loops in
+            # _bt_check_unique with the index page locked (a mutant does) ignores
+            # cancels too. Touch neither a's connection, whose lock its thread holds,
+            # nor the table, whose index page that backend holds: abandon both, as the
+            # shell abandons its session.
+            watch.execute("SELECT pg_cancel_backend(%s)", (apid,))
+            return f"{wait},a never finished|no outcome{bfail}|not read"
         out = got.get("a", "no outcome")
         if opt.get("post"):
             try:
@@ -273,16 +275,16 @@ def test_premise_keys_by_row_group(dfx, expect):
 
 
 @pytest.mark.parametrize("arm", ARMS, ids=[f"arm{i:02d}" for i in range(len(ARMS))])
-def test_heap_control(dfx, expect, arm):
+def test_dirty_fetch_heap_control(dfx, expect, arm):
     name, eh = arm[0], arm[1]
     expect.text(dfx[(name, "heap")], eh, f"heap control: {name}")
 
 
 @pytest.mark.parametrize("arm", ARMS, ids=[f"arm{i:02d}" for i in range(len(ARMS))])
-def test_pgcolumnar(dfx, expect, arm):
+def test_dirty_fetch_pgcolumnar(dfx, expect, arm):
     name, ec = arm[0], arm[2]
     expect.text(dfx[(name, "pgcolumnar")], ec, name)
 
 
-def test_no_backend_crashed(dfx, expect):
+def test_dirty_fetch_no_backend_crashed(dfx, expect):
     expect.num(dfx["crashes"], 0, "no backend was terminated by a signal")

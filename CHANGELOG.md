@@ -1110,6 +1110,22 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- On a columnar table with a unique index, an `UPDATE` of one key no longer
+  waits for every other open transaction that wrote to the table (#2390). The
+  unique check fetches the existing row under a dirty snapshot and waits on the
+  transaction ids the fetch reports. The fetch reported the ids of the last
+  catalog row it had read, usually another transaction's row group, and not
+  the ids of the row itself. So two sessions that updated different rows took
+  turns, one whole transaction at a time, where heap doesn't wait. A duplicate
+  of a committed key also waited before it failed with 23505. The ids now come
+  from the row's own row group and delete vector. Two sessions that update rows
+  in different row groups go on at the same time. Deletes in one row group
+  still take turns on that group's delete vector, as documented. The same fix
+  closes the opposite case: with `pgcolumnar.enable_unique_insert_lock` off, an
+  insert of a key that another open transaction had inserted didn't wait when a
+  later row group had committed. It failed with 23505, and if the other
+  transaction then rolled back, the key was lost. A new suite,
+  `dirty_fetch_xid`, compares 32 scenarios with heap.
 - `REINDEX CONCURRENTLY` and `CREATE INDEX CONCURRENTLY` on a columnar table drop
   the entries of deleted rows while another session holds an older snapshot, as on
   heap (#2379). A concurrent build kept a deleted row's entry unless the row was

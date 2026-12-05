@@ -466,6 +466,7 @@ behaviour, the source of that number is named.
 - [418. test_nested_write_fetch_cache.py: a row trigger whose body writes keeps its statement linear](#418-test_nested_write_fetch_cachepy-a-row-trigger-whose-body-writes-keeps-its-statement-linear)
 - [419. test_update_group_scaling.py: an UPDATE re-fetches each old row without reading the whole row-group list](#419-test_update_group_scalingpy-an-update-re-fetches-each-old-row-without-reading-the-whole-row-group-list)
 - [420. test_iceberg_pos_delete_memory.py: iceberg_scan holds position deletes in about 8 bytes a row](#420-test_iceberg_pos_delete_memorypy-iceberg_scan-holds-position-deletes-in-about-8-bytes-a-row)
+- [421. test_dirty_fetch_xid.py: the unique check's dirty fetch waits only on the row's own writers](#421-test_dirty_fetch_xidpy-the-unique-checks-dirty-fetch-waits-only-on-the-rows-own-writers)
 
 ## 1. How to read a test in here
 
@@ -18458,3 +18459,81 @@ Each peak is VmHWM from /proc for the backend of a connection opened for that on
 | `test_fdw_pruning_keeps_surviving_listing` | FDW pruning keeps the deletes of the surviving listing of a data file listed twice |
 | `test_fdw_pruning_keeps_read_files` | FDW pruning keeps the deletes of the data files it reads |
 | `test_rows_naming_no_read_file_not_kept` | position-delete rows naming no data file the scan reads are not kept (#2126) |
+
+## 421. test_dirty_fetch_xid.py: the unique check's dirty fetch waits only on the row's own writers
+
+The twin of `test/dirty_fetch_xid.sh` (#2390). `_bt_check_unique` waits on the xmin or xmax that its dirty fetch of an existing row leaves in its snapshot. The columnar fetch left the ids of the last catalog row it had read, usually another transaction's row group, so an `UPDATE` of one key waited for every open writer of the table. Each of the 32 scenarios runs on heap as the control and on pgcolumnar with the same SQL: b writes and stays open, a runs one statement, and a's ungranted lock is read from `pg_locks` while b is open. The scenarios cover a different key (no wait, as on heap), the same row group (pinned: the documented delete-vector lock, class 101), and the same key (a waits for b, then ends as heap does or as `docs/limitations.md` documents), at READ COMMITTED, REPEATABLE READ and SERIALIZABLE, with savepoints, aborted writers, ON CONFLICT DO NOTHING, and the per-key insert lock off.
+
+### Every test
+
+Each value is `<a's wait while b is open>|<a's outcome>|<the row after both>`. `none` means a finished while b was still open, and an advisory lock prints as `advisory:<class>`. a gives up after 30 s with `statement_timeout`, so main can't hang the module. The tables live in a private database. Removal proof, in both harnesses on PG 18 cassert: main dc26b2c4 fails the same 12 checks in each.
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_three_row_groups` | premise: the fixture holds 3000 rows in three row groups of 1000 |
+| `test_premise_keys_by_row_group` | premise: keys 7 and 8 are in the first row group and 2500 in the third, by row number |
+| `test_dirty_fetch_heap_control[arm00]` | heap control: an UPDATE of key 7 does not wait for an open UPDATE of a key in another row group |
+| `test_dirty_fetch_heap_control[arm01]` | heap control: an UPDATE of key 7 does not wait for an open INSERT of a new key |
+| `test_dirty_fetch_heap_control[arm02]` | heap control: an UPDATE of key 7 does not wait for an open transaction that inserted, updated and deleted in other row groups |
+| `test_dirty_fetch_heap_control[arm03]` | heap control: an INSERT of a duplicate of committed key 7 fails with 23505 at once, without waiting for an open INSERT of another key |
+| `test_dirty_fetch_heap_control[arm04]` | heap control: ON CONFLICT DO NOTHING on committed key 7 does not wait for an open INSERT of another key |
+| `test_dirty_fetch_heap_control[arm05]` | heap control: REPEATABLE READ: an UPDATE of key 7 does not wait for an open UPDATE in another row group |
+| `test_dirty_fetch_heap_control[arm06]` | heap control: SERIALIZABLE: an UPDATE of key 7 does not wait for an open UPDATE in another row group |
+| `test_dirty_fetch_heap_control[arm07]` | heap control: an UPDATE of key 7 does not wait for an open transaction whose released savepoint inserted a key |
+| `test_dirty_fetch_heap_control[arm08]` | heap control: an UPDATE of key 7 does not wait for an open transaction whose rolled-back savepoint updated another row group |
+| `test_dirty_fetch_heap_control[arm09]` | heap control: an UPDATE of key 7 does not wait for an INSERT that already rolled back |
+| `test_dirty_fetch_heap_control[arm10]` | heap control: an INSERT of key 7, deleted and committed, does not wait for an open DELETE of key 8 in the same row group |
+| `test_dirty_fetch_heap_control[arm11]` | heap control: control: an UPDATE of key 7 on a table with a plain index does not wait for an open UPDATE in another row group |
+| `test_dirty_fetch_heap_control[arm12]` | heap control: control: an UPDATE of key 7 does not wait for an open DELETE in another row group |
+| `test_dirty_fetch_heap_control[arm13]` | heap control: pinned: an UPDATE of key 7 waits for an open UPDATE of key 8 in the same row group on the delete-vector lock, not on b's transaction |
+| `test_dirty_fetch_heap_control[arm14]` | heap control: pinned: an UPDATE of key 7 waits for an open DELETE of key 8 in the same row group on the delete-vector lock, not on b's transaction |
+| `test_dirty_fetch_heap_control[arm15]` | heap control: an INSERT of key 7 waits for an open DELETE of key 7 and succeeds when it commits |
+| `test_dirty_fetch_heap_control[arm16]` | heap control: an INSERT of key 7 waits for an open DELETE of key 7 and fails with 23505 when it rolls back |
+| `test_dirty_fetch_heap_control[arm17]` | heap control: an INSERT of key 7 waits for an open DELETE and re-INSERT of key 7 and fails with 23505 when it commits |
+| `test_dirty_fetch_heap_control[arm18]` | heap control: an INSERT of key 7 waits for an open DELETE of key 7 in a savepoint and succeeds when it commits |
+| `test_dirty_fetch_heap_control[arm19]` | heap control: an INSERT of key 7 waits for an open DELETE of key 7 in a savepoint and fails with 23505 when it rolls back |
+| `test_dirty_fetch_heap_control[arm20]` | heap control: an INSERT of key 7 fails with 23505 at once when b's DELETE of key 7 was rolled back to a savepoint |
+| `test_dirty_fetch_heap_control[arm21]` | heap control: an INSERT of key 7 fails with 23505 at once when a DELETE of key 7 already rolled back |
+| `test_dirty_fetch_heap_control[arm22]` | heap control: an INSERT of key 5000 does not wait for an INSERT of it that already rolled back |
+| `test_dirty_fetch_heap_control[arm23]` | heap control: ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and inserts when it commits |
+| `test_dirty_fetch_heap_control[arm24]` | heap control: ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and does nothing when it rolls back |
+| `test_dirty_fetch_heap_control[arm25]` | heap control: an UPDATE of key 7 waits for an open UPDATE of key 7 and ends as documented when it commits |
+| `test_dirty_fetch_heap_control[arm26]` | heap control: an UPDATE of key 7 waits for an open UPDATE of key 7 and succeeds when it rolls back |
+| `test_dirty_fetch_heap_control[arm27]` | heap control: REPEATABLE READ: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits |
+| `test_dirty_fetch_heap_control[arm28]` | heap control: SERIALIZABLE: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits |
+| `test_dirty_fetch_heap_control[arm29]` | heap control: unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it and succeeds when it rolls back |
+| `test_dirty_fetch_heap_control[arm30]` | heap control: unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and succeeds when it rolls back |
+| `test_dirty_fetch_heap_control[arm31]` | heap control: unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and fails with 23505 when it commits |
+| `test_dirty_fetch_pgcolumnar[arm00]` | an UPDATE of key 7 does not wait for an open UPDATE of a key in another row group |
+| `test_dirty_fetch_pgcolumnar[arm01]` | an UPDATE of key 7 does not wait for an open INSERT of a new key |
+| `test_dirty_fetch_pgcolumnar[arm02]` | an UPDATE of key 7 does not wait for an open transaction that inserted, updated and deleted in other row groups |
+| `test_dirty_fetch_pgcolumnar[arm03]` | an INSERT of a duplicate of committed key 7 fails with 23505 at once, without waiting for an open INSERT of another key |
+| `test_dirty_fetch_pgcolumnar[arm04]` | ON CONFLICT DO NOTHING on committed key 7 does not wait for an open INSERT of another key |
+| `test_dirty_fetch_pgcolumnar[arm05]` | REPEATABLE READ: an UPDATE of key 7 does not wait for an open UPDATE in another row group |
+| `test_dirty_fetch_pgcolumnar[arm06]` | SERIALIZABLE: an UPDATE of key 7 does not wait for an open UPDATE in another row group |
+| `test_dirty_fetch_pgcolumnar[arm07]` | an UPDATE of key 7 does not wait for an open transaction whose released savepoint inserted a key |
+| `test_dirty_fetch_pgcolumnar[arm08]` | an UPDATE of key 7 does not wait for an open transaction whose rolled-back savepoint updated another row group |
+| `test_dirty_fetch_pgcolumnar[arm09]` | an UPDATE of key 7 does not wait for an INSERT that already rolled back |
+| `test_dirty_fetch_pgcolumnar[arm10]` | an INSERT of key 7, deleted and committed, does not wait for an open DELETE of key 8 in the same row group |
+| `test_dirty_fetch_pgcolumnar[arm11]` | control: an UPDATE of key 7 on a table with a plain index does not wait for an open UPDATE in another row group |
+| `test_dirty_fetch_pgcolumnar[arm12]` | control: an UPDATE of key 7 does not wait for an open DELETE in another row group |
+| `test_dirty_fetch_pgcolumnar[arm13]` | pinned: an UPDATE of key 7 waits for an open UPDATE of key 8 in the same row group on the delete-vector lock, not on b's transaction |
+| `test_dirty_fetch_pgcolumnar[arm14]` | pinned: an UPDATE of key 7 waits for an open DELETE of key 8 in the same row group on the delete-vector lock, not on b's transaction |
+| `test_dirty_fetch_pgcolumnar[arm15]` | an INSERT of key 7 waits for an open DELETE of key 7 and succeeds when it commits |
+| `test_dirty_fetch_pgcolumnar[arm16]` | an INSERT of key 7 waits for an open DELETE of key 7 and fails with 23505 when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm17]` | an INSERT of key 7 waits for an open DELETE and re-INSERT of key 7 and fails with 23505 when it commits |
+| `test_dirty_fetch_pgcolumnar[arm18]` | an INSERT of key 7 waits for an open DELETE of key 7 in a savepoint and succeeds when it commits |
+| `test_dirty_fetch_pgcolumnar[arm19]` | an INSERT of key 7 waits for an open DELETE of key 7 in a savepoint and fails with 23505 when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm20]` | an INSERT of key 7 fails with 23505 at once when b's DELETE of key 7 was rolled back to a savepoint |
+| `test_dirty_fetch_pgcolumnar[arm21]` | an INSERT of key 7 fails with 23505 at once when a DELETE of key 7 already rolled back |
+| `test_dirty_fetch_pgcolumnar[arm22]` | an INSERT of key 5000 does not wait for an INSERT of it that already rolled back |
+| `test_dirty_fetch_pgcolumnar[arm23]` | ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and inserts when it commits |
+| `test_dirty_fetch_pgcolumnar[arm24]` | ON CONFLICT DO NOTHING on key 7 waits for an open DELETE of key 7 and does nothing when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm25]` | an UPDATE of key 7 waits for an open UPDATE of key 7 and ends as documented when it commits |
+| `test_dirty_fetch_pgcolumnar[arm26]` | an UPDATE of key 7 waits for an open UPDATE of key 7 and succeeds when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm27]` | REPEATABLE READ: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits |
+| `test_dirty_fetch_pgcolumnar[arm28]` | SERIALIZABLE: an UPDATE of key 7 waits for an open UPDATE of key 7 and fails with 40001 when it commits |
+| `test_dirty_fetch_pgcolumnar[arm29]` | unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it and succeeds when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm30]` | unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and succeeds when it rolls back |
+| `test_dirty_fetch_pgcolumnar[arm31]` | unique insert lock off: an INSERT of key 5000 waits for an open INSERT of it, behind a later committed row group, and fails with 23505 when it commits |
+| `test_dirty_fetch_no_backend_crashed` | no backend was terminated by a signal |

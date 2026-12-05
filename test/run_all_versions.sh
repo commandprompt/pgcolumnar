@@ -96,6 +96,7 @@ SUITES=(
 	decode_skip_interrupts
 	dependency_estimate
 	differential
+	dirty_fetch_xid
 	doc_parallel_premise
 	docs_sql_blocks
 	docs_style

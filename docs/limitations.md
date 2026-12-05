@@ -868,6 +868,11 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   commit. It then reads the committed mask again and merges its own bits. Thus
   both sets of delete marks survive. Writes to different row groups continue at
   the same time.
+- The unique check of an `INSERT` or `UPDATE` waits only for an open
+  transaction that wrote the same key, as on a heap. Before #2390, it waited for
+  any open transaction that had written to the table. An `UPDATE` deletes the
+  old row. If another open transaction deleted rows in that row group, the
+  `UPDATE` waits for it on the row-mask entry above, at statement end.
 - A concurrent `UPDATE` or `DELETE` of the same row serializes on the row
   identity. The second writer waits for the first to commit. It then gets a
   retryable `serialization_failure`, so the row is never duplicated and no update
