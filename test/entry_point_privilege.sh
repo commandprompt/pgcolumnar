@@ -60,6 +60,7 @@ SQLFILE="$_epp_root/pgcolumnar--$_epp_ver.sql"
 #   iceberg_current_snapshot reads a metadata.json FILE, server-file role (#388)
 #   iceberg_data_files     reads an Iceberg table's FILES, server-file role (#388)
 #   iceberg_scan           reads an Iceberg table's FILES, server-file role (#388)
+#   iceberg_snapshots / iceberg_refs  read a metadata.json FILE, server-file role (#2113)
 #   read_avro_manifest     reads an Avro FILE, gated by the server-file role (#388)
 #   iceberg_rest_table_location  reads an external REST catalog, server-file role (#388 phase 7)
 #   iceberg_rest_scan      reads a REST-cataloged table's FILES, server-file role (#388 phase 7)
@@ -85,7 +86,7 @@ SQLFILE="$_epp_root/pgcolumnar--$_epp_ver.sql"
 # line end is followed by a newline rather than a space, so it silently fails to
 # match and reads as an unbucketed function. That is not hypothetical: it is what
 # the first run of this suite reported for parquet_fdw_validator.
-EXEMPT="columnar_handler parquet_fdw_handler parquet_fdw_validator iceberg_fdw_handler iceberg_fdw_validator iceberg_catalog_fdw_validator parquet_schema read_parquet read_arrow file_split_offsets iceberg_current_snapshot iceberg_data_files iceberg_scan iceberg_rest_table_location iceberg_rest_scan iceberg_rest_namespaces iceberg_rest_namespace_levels iceberg_rest_tables read_avro_manifest read_manifest_list row_tid path_glob_matches rollup_record_dependencies approx_count_distinct approx_count_distinct_transfn approx_count_distinct_combinefn approx_count_distinct_serialfn approx_count_distinct_deserialfn approx_count_distinct_finalfn"
+EXEMPT="columnar_handler parquet_fdw_handler parquet_fdw_validator iceberg_fdw_handler iceberg_fdw_validator iceberg_catalog_fdw_validator parquet_schema read_parquet read_arrow file_split_offsets iceberg_current_snapshot iceberg_data_files iceberg_scan iceberg_snapshots iceberg_refs iceberg_rest_table_location iceberg_rest_scan iceberg_rest_namespaces iceberg_rest_namespace_levels iceberg_rest_tables read_avro_manifest read_manifest_list row_tid path_glob_matches rollup_record_dependencies approx_count_distinct approx_count_distinct_transfn approx_count_distinct_combinefn approx_count_distinct_serialfn approx_count_distinct_deserialfn approx_count_distinct_finalfn"
 EXEMPT="$(echo $EXEMPT)"
 
 # Relation-taking entry points with NO privilege check of any kind on main.

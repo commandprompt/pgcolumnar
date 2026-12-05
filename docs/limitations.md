@@ -2341,8 +2341,14 @@ table at its current snapshot. It has these limits:
   `iceberg_scan` refuses them. `iceberg_scan` reads every file and keeps the
   per-file check, so it still reads an `int` column over a promoted `long` whose
   files are all INT32.
-- The reader does not write or commit to an Iceberg table, and it reads only the
-  current snapshot. Time travel to an older snapshot is not supported.
+- The reader does not write or commit to an Iceberg table, and it does not
+  create or delete branches or tags. It reads any snapshot by id, time, branch
+  or tag (#2113), but not the changes between two snapshots. It does not prune
+  files written under an older partition spec; it reads them in full. The REST
+  catalog has no `iceberg_snapshots` or `iceberg_refs` form of its own. Pass
+  `iceberg_rest_table_location(...)` as the path instead. That read uses the
+  server's own credentials, not vended ones. There is no REST foreign table, so
+  foreign-table time travel names a `metadata_path`.
 - The foreign-data wrapper does not prune `bucket[N]` files for an equality
   compared under a nondeterministic collation. Two equal values there need not
   share bytes, so they need not share a bucket. The wrapper reads every file, and
