@@ -82,7 +82,7 @@ def _sweep():
 
 def _includes():
     hits = []
-    for f in _sources("*.c"):
+    for f in _sources("*.[ch]"):
         lines = f.read_text(errors="replace").splitlines()
         for n, line in enumerate(lines, 1):
             if INCLUDE.search(line) and not (n >= 2 and GUARD.search(lines[n - 2])):

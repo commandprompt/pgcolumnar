@@ -70,7 +70,7 @@ check "the module references zlib symbols exactly when it lists libz as needed" 
 SWEEP="$(grep -nE '^[[:space:]]*#[[:space:]]*(if|ifdef|ifndef|elif)\b.*\bHAVE_LIBZ\b' \
 	"$PGC_SRCDIR"/src/*.[ch] "$PGC_SRCDIR"/objstore/*.[ch] 2>/dev/null | sed "s|^$PGC_SRCDIR/||")"
 check "no source tests PostgreSQL's HAVE_LIBZ" "${SWEEP:-none}" "none"
-INC="$(grep -nE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<zlib\.h>' "$PGC_SRCDIR"/src/*.c "$PGC_SRCDIR"/objstore/*.c 2>/dev/null |
+INC="$(grep -nE '^[[:space:]]*#[[:space:]]*include[[:space:]]*<zlib\.h>' "$PGC_SRCDIR"/src/*.[ch] "$PGC_SRCDIR"/objstore/*.[ch] 2>/dev/null |
 	while IFS=: read -r f n _; do
 		prev="$(sed -n "$((n - 1))p" "$f")"
 		[[ "$prev" =~ ^[[:space:]]*#[[:space:]]*ifdef[[:space:]]+PGC_HAVE_ZLIB ]] || echo "${f#"$PGC_SRCDIR"/}:$n"

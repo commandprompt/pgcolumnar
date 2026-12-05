@@ -35,10 +35,10 @@
 #include "utils/acl.h"
 #include "utils/builtins.h"
 #include "utils/jsonb.h"
-#include "utils/pg_crc.h"
 #include "utils/tuplestore.h"
 
 #include "columnar_avro.h"
+#include "columnar_crc32.h"
 #include "columnar_objstore.h"
 #include "columnar_parquet_codec.h"
 
@@ -1462,13 +1462,7 @@ av_snappy(const uint8 *in, int64 inlen, int64 *outlen, const char *path)
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("columnar: corrupt Avro snappy block in \"%s\"", path)));
 
-	/*
-	 * The standard CRC-32, as zlib's crc32() computes it. PostgreSQL ships it as
-	 * TRADITIONAL_CRC32, so a build without zlib reads snappy blocks too (#2389).
-	 */
-	INIT_TRADITIONAL_CRC32(crc);
-	COMP_TRADITIONAL_CRC32(crc, out.data, (uint32) out.len);
-	FIN_TRADITIONAL_CRC32(crc);
+	crc = PgColumnarCrc32(out.data, (uint32) out.len);
 	stored = ((uint32) in[slen] << 24) | ((uint32) in[slen + 1] << 16) |
 		((uint32) in[slen + 2] << 8) | (uint32) in[slen + 3];
 	if (crc != stored)

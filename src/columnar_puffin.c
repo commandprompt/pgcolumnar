@@ -36,9 +36,9 @@
 #include "fmgr.h"
 #include "miscadmin.h"
 #include "utils/builtins.h"
-#include "utils/pg_crc.h"
 #include "utils/jsonb.h"
 
+#include "columnar_crc32.h"
 #include "columnar_puffin.h"
 
 #define PUFFIN_MAGIC "PFA1"
@@ -418,10 +418,7 @@ PgColumnarPuffinReadDeletionVector(const uint8 *buf, int64 len,
 				 errmsg("iceberg: the deletion vector of \"%s\" has a bad magic sequence",
 						path)));
 	crc_want = pf_be32(bp + 4 + veclen);
-	/* the standard CRC-32 (zlib's crc32), which needs no zlib (#2389) */
-	INIT_TRADITIONAL_CRC32(crc_have);
-	COMP_TRADITIONAL_CRC32(crc_have, bp + 4, veclen);
-	FIN_TRADITIONAL_CRC32(crc_have);
+	crc_have = PgColumnarCrc32(bp + 4, veclen);
 	if (crc_want != crc_have)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
