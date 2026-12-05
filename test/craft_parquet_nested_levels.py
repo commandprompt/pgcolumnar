@@ -9,10 +9,19 @@
     craft_parquet_nested_levels.py verify DIR         check every file in
                                                       DIR/manifest.json holds the
                                                       fault it claims: NAME=ok lines
+    craft_parquet_nested_levels.py variant NAME FILE  write a test-time variant (below)
 
 The fixture generator (test/fixtures/iceberg/gen_iceberg_nested.py) runs `craft`
 once and wraps each file in an Iceberg table; the files are committed. The suites
-run `describe` and `verify` only, so neither needs pyarrow or pyiceberg.
+run `describe`, `verify` and `variant` only, so neither needs pyarrow or pyiceberg.
+
+The test-time variants, written by the suites into a copy of a crafted table with
+the same schema, so the committed warehouse does not change:
+
+  sibling_null  the schema of sibling. Row 0: p holds one present element (def 4)
+                while q says the list is NULL (def 0): the two leaves disagree on
+                whether the group is NULL, with equal counts, so only the
+                presence check can see it. Row 1: p and q one element each.
 
 THE WRITER. Every file is written here byte by byte: one PAR1 file, DATA_PAGE (v1)
 pages, PLAIN values, RLE levels, no compression, no dictionary and no statistics
@@ -609,6 +618,17 @@ def _check(name, c, ds):
     return "ok" if ok else "mismatch"
 
 
+def variant(name, path):
+    if name != "sibling_null":
+        sys.exit(f"unknown variant {name}")
+    ls = node("ls", OPT, "list", 2, node("list", REP, "group", None, node(
+        "element", OPT, "struct", 3, node("p", OPT, "int32", 4), node("q", OPT, "string", 5))))
+    write_parquet(path, [ID, ls], 2,
+                  {"id": _id_col(2),
+                   "ls.list.element.p": [(0, 4, 1), (0, 4, 3)],
+                   "ls.list.element.q": [(0, 0, None), (0, 4, "d")]})
+
+
 def main():
     if len(sys.argv) < 3:
         sys.exit(__doc__)
@@ -620,6 +640,8 @@ def main():
     elif cmd == "verify":
         for k, v in verify(arg).items():
             print(f"{k}={v}")
+    elif cmd == "variant" and len(sys.argv) == 4:
+        variant(arg, sys.argv[3])
     else:
         sys.exit(__doc__)
 

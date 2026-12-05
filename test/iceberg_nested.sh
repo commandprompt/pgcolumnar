@@ -94,6 +94,12 @@ for depth, name in ((5000, "x_deep5k"), (100000, "x_deep100k")):
     open(f"{mdir}/{name}.metadata.json", "w").write(s)
 PY
 INITDEF="$D/nested/metadata/x_initdef.metadata.json"
+# sibling_null (A27): c_sibling's metadata over a data file of the same name whose
+# leaves disagree on whether row 0's list is NULL, with equal counts
+mkdir -p "$D/c_sibnull/data"
+cp -r "$D/c_sibling/metadata" "$D/c_sibnull/metadata"
+python3 "$LEVELS" variant sibling_null "$D/c_sibnull/data/$(basename "$(cfile sibling)")"
+SIBNULL="$D/c_sibnull/metadata/c_sibling.metadata.json"
 DEEP5K="$D/nested/metadata/x_deep5k.metadata.json"
 DEEP100K="$D/nested/metadata/x_deep100k.metadata.json"
 eval "$(python3 - "$WN/expected_nested.json" <<'PY'
@@ -290,6 +296,12 @@ else
 	check "premise: every value arm's expected text matches an independent reader of the fixture" \
 		"$XC (rc $XRC)" "mismatches: none (rc 0)"
 fi
+check "premise: the sibling_null variant's leaves disagree on row 0's list presence with equal counts" \
+	"$(python3 "$LEVELS" describe "$D/c_sibnull/data/$(basename "$(cfile sibling)")" | python3 -c "
+import json, sys
+c = json.load(sys.stdin)['row_groups'][0]['columns']
+print(' '.join(k + '=' + ','.join('(%d,%d)' % tuple(x) for x in c['ls.list.element.' + k]['levels']) for k in ('p', 'q')))")" \
+	"p=(0,4),(0,4) q=(0,0),(0,4)"
 # point 1
 check "premise: nested_req holds REQUIRED nodes where it claims" \
 	"$(python3 "$LEVELS" describe "$(ls "$D/nested_req/data/"*.parquet | head -1)" --no-levels | python3 -c "
@@ -571,20 +583,23 @@ check "a list row spanning a DATA_PAGE boundary reads whole" \
 B="$(crashes)"
 # A25: phantom element
 check "malformed nested file: continuation at row-group start is refused" \
-	"$(state "SELECT * FROM $(scan "$(cmd rgstart)" "id bigint, li int[]")")" "XX001"
+	"$(refused "SELECT * FROM $(scan "$(cmd rgstart)" "id bigint, li int[]")" XX001 'starts row group 0 with a continuation')" \
+	"XX001 (matches)"
 # A26: a list NULL and non-empty at once
 check "malformed nested file: element of an absent list is refused" \
 	"list=$(state "SELECT * FROM $(scan "$(cmd absent_el)" "id bigint, li int[]")") map-key=$(state "SELECT * FROM $(scan "$(cmd absent_key)" "id bigint, m kv[]")")" \
 	"list=XX001 map-key=XX001"
 # A27: misaligned composites
 check "malformed nested file: sibling leaves that disagree are refused" \
-	"$(state "SELECT * FROM $(scan "$(cmd sibling)" "id bigint, ls pq[]")")" "XX001"
+	"count: $(refused "SELECT * FROM $(scan "$(cmd sibling)" "id bigint, ls pq[]")" XX001 'hold 2 and 3 elements in one row') presence: $(refused "SELECT * FROM $(scan "$SIBNULL" "id bigint, ls pq[]")" XX001 'disagree on whether a group is NULL')" \
+	"count: XX001 (matches) presence: XX001 (matches)"
 # A28: nested_optional_key_read (reads (,v))
 check "a map whose key is OPTIONAL in the file is refused" \
 	"$(refused "SELECT * FROM $(scan "$(cmd optkey)" "id bigint, m kv[]")" XX001 "$(basename "$(cfile optkey)")")" "XX001 (matches)"
 # A29: silently dropped
 check "malformed nested file: leftover entries in a row group are refused" \
-	"$(state "SELECT * FROM $(scan "$(cmd leftover)" "id bigint, li int[]")")" "XX001"
+	"$(refused "SELECT * FROM $(scan "$(cmd leftover)" "id bigint, li int[]")" XX001 'holds 3 rows in row group 0, which has 2')" \
+	"XX001 (matches)"
 # A31 (P4): decoding every leaf of the group
 check "an undeclared struct child is never decoded" \
 	"a only: $(col "$(scan "$(cmd corrupt_b)" "id bigint, st sa")" st) a and b: $(state "SELECT * FROM $(scan "$(cmd corrupt_b)" "id bigint, st sab")")" \
@@ -596,7 +611,11 @@ check "backend still up after the malformed nested files" "$(survived "$B")" "1"
 # leaf in one row group, so everything sized by the row group is the same in both;
 # amp1 builds its million composites in one row, amp50 in 50 rows of 20,000. Each is
 # read in a fresh session and the backend's VmHWM growth is compared: built in the
-# per-row context, amp50's growth stays under a third of amp1's.
+# per-row context, amp50's growth stays under a quarter of amp1's. Measured on the
+# first green run (PG 18 cassert, three runs): amp1 grew 220,580 to 221,220 kB and
+# amp50 38,416 to 38,688 kB, a ratio of 5.70 to 5.76. The threshold 4 leaves about
+# 30% margin under the lowest ratio; built in the row group's context the ratio is
+# near 1.
 hwm_growth() {	# hwm_growth METADATA -> "<kB grown> <elements read>", or the error
 	local out
 	out="$(rows "SELECT count(*) FROM $(scan "$1" "id bigint");
@@ -606,7 +625,8 @@ hwm_growth() {	# hwm_growth METADATA -> "<kB grown> <elements read>", or the err
 	echo "${out#* }"
 }
 g1="$(hwm_growth "$(cmd amp1)")"; g50="$(hwm_growth "$(cmd amp50)")"
-if [[ "$g1" =~ ^[0-9]+\ 1000000$ && "$g50" =~ ^[0-9]+\ 1000000$ ]] && (( ${g1%% *} > 0 && ${g50%% *} * 3 < ${g1%% *} )); then
+echo "A45 measured: amp1 grew ${g1%% *} kB, amp50 grew ${g50%% *} kB"
+if [[ "$g1" =~ ^[0-9]+\ 1000000$ && "$g50" =~ ^[0-9]+\ 1000000$ ]] && (( ${g1%% *} > 0 && ${g50%% *} * 4 < ${g1%% *} )); then
 	a45="yes"
 else a45="no (amp1: $g1; amp50: $g50)"; fi
 check "peak memory of a long list of composites does not grow with the row count" "$a45" "yes"

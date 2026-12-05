@@ -98,6 +98,7 @@ PREMISES = [
     "premise: corrupted st.b chunk is refused when b is read (read_parquet)",
     "premise: nested_v1 row 2 is NULL on every list leaf but ls and lsl, which are empty",
     "premise: every value arm's expected text matches an independent reader of the fixture",
+    "premise: the sibling_null variant's leaves disagree on row 0's list presence with equal counts",
 ]
 CONTROLS = [
     "control: the id column alone reads the nested table before and after evolution",
@@ -239,12 +240,12 @@ def _run(dsn, sql, setup=()):
             cur = conn.execute(sql)
             return "rows", [_cell(r[0]) for r in cur.fetchall()] if cur.description else []
     except psycopg.Error as exc:
-        return "error", exc
+        return "raised", exc
 
 
 def _rows(dsn, sql, setup=()):
     kind, v = _run(dsn, sql, setup)
-    if kind == "error":
+    if kind == "raised":
         if not v.sqlstate:
             return query_error(_message(v))
         return f"ERROR {v.sqlstate}: {v.diag.message_primary}"
@@ -253,7 +254,7 @@ def _rows(dsn, sql, setup=()):
 
 def _state(dsn, sql, setup=()):
     kind, v = _run(dsn, sql, setup)
-    if kind == "error":
+    if kind == "raised":
         return v.sqlstate or query_error(_message(v))
     return "ok"
 
@@ -494,6 +495,15 @@ def _premises(r, dsn, D, mdp, cmd, cfile, f1, f2, fbig):
         put(PREMISES[13], ("SKIP", xc.stdout.strip().removeprefix("SKIP: ")))
     else:
         put(PREMISES[13], (f"{xc.stdout.strip()} (rc {xc.returncode})", "mismatches: none (rc 0)"))
+    # 15: the sibling_null variant
+    sn = next(iter(sorted((D / "c_sibnull" / "data").glob("*.parquet"))), None)
+    try:
+        cols = _describe(sn)["row_groups"][0]["columns"]
+        got = " ".join(f"{k}=" + ",".join(f"({r},{d})" for r, d in cols[f"ls.list.element.{k}"]["levels"])
+                       for k in ("p", "q"))
+    except (OSError, ValueError, RuntimeError, KeyError, IndexError, TypeError) as exc:
+        got = f"unreadable: {exc}"
+    put(PREMISES[14], (got, "p=(0,4),(0,4) q=(0,0),(0,4)"))
 
 
 def _hwm_growth(dsn, md):
@@ -552,6 +562,14 @@ def nest(pgc_cluster, server_dir):
                     c["initial-default"] = 9
     INITDEF = D / "nested" / "metadata" / "x_initdef.metadata.json"
     INITDEF.write_text(json.dumps(m))
+    # sibling_null (A27): c_sibling's metadata over a data file of the same name whose
+    # leaves disagree on whether row 0's list is NULL, with equal counts
+    shutil.copytree(D / "c_sibling" / "metadata", D / "c_sibnull" / "metadata")
+    (D / "c_sibnull" / "data").mkdir()
+    if cfile("sibling") is not None:
+        subprocess.run([sys.executable, str(LEVELS), "variant", "sibling_null",
+                        str(D / "c_sibnull" / "data" / cfile("sibling").name)], check=True)
+    SIBNULL = D / "c_sibnull" / "metadata" / "c_sibling.metadata.json"
     DEEP5K, DEEP100K = D / "nested" / "metadata" / "x_deep5k.metadata.json", \
         D / "nested" / "metadata" / "x_deep100k.metadata.json"
     _deep(V1, 5000, DEEP5K)
@@ -669,7 +687,7 @@ def nest(pgc_cluster, server_dir):
 
         def removed(sql):
             kind, v = _run(dsn, f"EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}")
-            if kind == "error":
+            if kind == "raised":
                 return f"ERROR {v.sqlstate}"
             return next((ln.strip() for ln in v if re.match(r"\s*Rows Removed by Filter: \d+$", ln)), "")
         w1, w2 = "(st).a = 5", "st = ROW(5, 'x', ROW(7)::sin)::sfull"
@@ -718,23 +736,31 @@ def nest(pgc_cluster, server_dir):
 
         # ---- malformed files
         b = _crashes(log)
-        put(MALFORMED[0], st("SELECT * FROM " + _scan(cmd("rgstart"), "id bigint, li int[]")), "XX001")
+        put(MALFORMED[0], _refused(dsn, "SELECT * FROM " + _scan(cmd("rgstart"), "id bigint, li int[]"), "XX001",
+                                   "starts row group 0 with a continuation"), "XX001 (matches)")
         put(MALFORMED[1], f"list={st('SELECT * FROM ' + _scan(cmd('absent_el'), 'id bigint, li int[]'))} "
                           f"map-key={st('SELECT * FROM ' + _scan(cmd('absent_key'), 'id bigint, m kv[]'))}",
             "list=XX001 map-key=XX001")
-        put(MALFORMED[2], st("SELECT * FROM " + _scan(cmd("sibling"), "id bigint, ls pq[]")), "XX001")
+        put(MALFORMED[2], "count: " + _refused(dsn, "SELECT * FROM " + _scan(cmd("sibling"), "id bigint, ls pq[]"),
+                                               "XX001", "hold 2 and 3 elements in one row")
+            + " presence: " + _refused(dsn, "SELECT * FROM " + _scan(SIBNULL, "id bigint, ls pq[]"),
+                                       "XX001", "disagree on whether a group is NULL"),
+            "count: XX001 (matches) presence: XX001 (matches)")
         put(MALFORMED[3], _refused(dsn, "SELECT * FROM " + _scan(cmd("optkey"), "id bigint, m kv[]"), "XX001",
                                    re.escape(cfile("optkey").name)), "XX001 (matches)")
-        put(MALFORMED[4], st("SELECT * FROM " + _scan(cmd("leftover"), "id bigint, li int[]")), "XX001")
+        put(MALFORMED[4], _refused(dsn, "SELECT * FROM " + _scan(cmd("leftover"), "id bigint, li int[]"), "XX001",
+                                   "holds 3 rows in row group 0, which has 2"), "XX001 (matches)")
         put(MALFORMED[5], f"a only: {col(cmd('corrupt_b'), 'id bigint, st sa', 'st')} "
                           f"a and b: {st('SELECT * FROM ' + _scan(cmd('corrupt_b'), 'id bigint, st sab'))}",
             "a only: (5) | NULL | () | (1) a and b: XX001")
         put(CONTROLS[9], _survived(dsn, log, b), "1")
 
-        # ---- memory (A45): same entries per row group, 1 row against 50
+        # ---- memory (A45): same entries per row group, 1 row against 50. Measured
+        # ratio 5.70 to 5.76 (PG 18 cassert); threshold 4, about 30% margin.
         g1, g50 = _hwm_growth(dsn, cmd("amp1")), _hwm_growth(dsn, cmd("amp50"))
+        print(f"A45 measured: amp1 grew {g1.split()[0]} kB, amp50 grew {g50.split()[0]} kB")
         ok = all(re.fullmatch(r"\d+ 1000000", g) for g in (g1, g50)) and \
-            int(g1.split()[0]) > 0 and int(g50.split()[0]) * 3 < int(g1.split()[0])
+            int(g1.split()[0]) > 0 and int(g50.split()[0]) * 4 < int(g1.split()[0])
         put(MEMORY[0], "yes" if ok else f"no (amp1: {g1}; amp50: {g50})", "yes")
 
         # ---- REST

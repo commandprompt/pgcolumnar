@@ -135,6 +135,7 @@ SUITES=(
 	iceberg_malformed
 	iceberg_name_mapping
 	iceberg_name_mapping_memory
+	iceberg_nested
 	iceberg_objstore
 	iceberg_pos_delete_memory
 	iceberg_rest

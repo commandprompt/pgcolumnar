@@ -4257,8 +4257,11 @@ typedef enum
 {
 	IMP_SCALAR,
 	IMP_LIST,
-	IMP_STRUCT
+	IMP_STRUCT,
+	IMP_NESTED					/* an Iceberg struct, list or map column (#2118) */
 }			ImpKind;
+
+struct NestNode;
 
 /* one primitive leaf column: decoding plan + decoded entry stream + cursors */
 typedef struct ImpLeaf
@@ -4294,6 +4297,10 @@ typedef struct ImpTop
 	int			nullDef;		/* present_def of the struct the composite
 								 * stands for: a field def below it means
 								 * that struct, or a parent, is NULL */
+	/* IMP_NESTED: the bind tree, and every leaf it decodes (not a range) */
+	struct NestNode *nest;
+	int		   *nestLeaf;
+	int			nNestLeaf;
 }			ImpTop;
 
 /*
@@ -4796,6 +4803,12 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 	return tops;
 }
 
+static bool nest_bind_column(PqFile *pf, const char *path, ImpLeaf *leaves,
+							 const PgColumnarNestSpec *sp,
+							 const char *const *nm_names, const int *nm_ids,
+							 int nm_count, const char *caller, void **treep,
+							 ImpTop *t);
+
 /*
  * Bind a tuple descriptor to a Parquet file by FIELD ID rather than by position
  * (#388 phase 3c). Each output attribute i is bound to the file leaf whose
@@ -4824,8 +4837,10 @@ build_imp_targets_by_field_id(TupleDesc tupdesc, PqFile *pf, const char *path,
 							  const int *field_ids, int nfield,
 							  const char *const *nm_names, const int *nm_ids,
 							  int nm_count, bool missing_as_null,
+							  const PgColumnarNestSpec *const *nested,
 							  ImpLeaf **pleaves, int *ntops, const char *caller)
 {
+	void	   *ntree = NULL;	/* the file's tree, for nested columns (#2118) */
 	int			natts = tupdesc->natts;
 	ImpTop	   *tops = palloc0(sizeof(ImpTop) * Max(natts, 1));
 	ImpLeaf    *leaves = palloc0(sizeof(ImpLeaf) * Max(pf->ncols, 1));
@@ -4914,6 +4929,24 @@ build_imp_targets_by_field_id(TupleDesc tupdesc, PqFile *pf, const char *path,
 			continue;
 		req = field_ids[fi++];
 		typid = att->atttypid;
+
+		/*
+		 * A struct, list or map column the Iceberg side has bound (#2118). One
+		 * that binds nothing in this file reads NULL, as an absent primitive
+		 * does; an UNREAD one is never assembled (the scan does not read it).
+		 */
+		if (nested != NULL && nested[fi - 1] != NULL)
+		{
+			if (nested[fi - 1]->kind != PGC_NEST_UNREAD &&
+				nest_bind_column(pf, path, leaves, nested[fi - 1],
+								 nm_names, nm_ids, nm_count, caller, &ntree,
+								 &tops[nt]))
+			{
+				tops[nt].attno = i;
+				nt++;
+			}
+			continue;
+		}
 
 		if (OidIsValid(get_element_type(typid)) || type_is_rowtype(typid))
 			ereport(ERROR,
@@ -6691,6 +6724,721 @@ pq_require_entry(const ImpLeaf *l)
 						   (long) l->ei, (long) l->nEntries)));
 }
 
+/* -------------------------------------------------------------------------
+ * Iceberg nested columns (#2118). A struct reads into a composite, a list into a
+ * one-dimensional array and a map into an array of a (key, value) composite,
+ * with at most one repeated level on any leaf's path. The Iceberg side has
+ * already checked each declaration against the current schema and refused the
+ * shapes left out (PgColumnarNestSpec). Here each node is resolved in one data
+ * file by its field id, and each row is assembled from the leaves' Dremel
+ * levels. Whether a group is NULL, present, or (for a list or map) present and
+ * empty comes from the file's own levels only, never from the Iceberg required
+ * flags and never from a node's depth.
+ * ------------------------------------------------------------------------- */
+typedef struct NestNode
+{
+	PgColumnarNestKind kind;
+	const char *path;			/* the column path, for messages */
+	int			leaf;			/* PRIM: index into leaves[] */
+	int			presentDef;		/* STRUCT: present at a def at or above this.
+								 * LIST/MAP: not NULL at a def at or above it */
+	int			elemDef;		/* LIST/MAP: an element exists at or above it */
+	TupleDesc	desc;			/* STRUCT, and a MAP's entry composite */
+	struct NestNode **child;	/* STRUCT: per attribute, NULL = reads NULL */
+	struct NestNode *elem;		/* LIST: the element. MAP: the entry STRUCT */
+	Oid			elemtype;		/* LIST/MAP: the array's element type */
+	int16		elemlen;
+	bool		elembyval;
+	char		elemalign;
+	int			witness;		/* STRUCT: a leaf decoded for its levels only,
+								 * when no attribute binds a leaf; else -1 */
+	int		   *lv;				/* every decoded leaf under this node */
+	int			nlv;
+} NestNode;
+
+/* the file's schema tree as child lists, built once per file */
+typedef struct NestTree
+{
+	PqFile	   *pf;
+	const char *path;			/* the data file, for messages */
+	int		   *kidOff;			/* [nelems + 1] into kids */
+	int		   *kids;
+	int		   *firstLeaf;		/* [nelems] first leaf under the element, or -1 */
+	int		   *nLeaves;		/* [nelems] leaves under it (consecutive) */
+	ImpLeaf    *leaves;
+	bool	   *used;			/* [ncols] leaf already bound */
+	const char *caller;
+} NestTree;
+
+static void
+nest_tree_build(NestTree *nt, PqFile *pf, const char *path, ImpLeaf *leaves,
+				const char *caller)
+{
+	int			n = Max(pf->nelems, 1);
+	int		   *cnt = palloc0(sizeof(int) * (n + 1));
+	int			j;
+	int			i;
+
+	nt->pf = pf;
+	nt->path = path;
+	nt->leaves = leaves;
+	nt->caller = caller;
+	nt->kidOff = palloc0(sizeof(int) * (n + 1));
+	nt->kids = palloc(sizeof(int) * n);
+	nt->firstLeaf = palloc(sizeof(int) * n);
+	nt->nLeaves = palloc0(sizeof(int) * n);
+	nt->used = palloc0(sizeof(bool) * Max(pf->ncols, 1));
+	for (j = 1; j < pf->nelems; j++)
+		if (pf->elems[j].parent >= 0 && pf->elems[j].parent < pf->nelems)
+			nt->kidOff[pf->elems[j].parent + 1]++;
+	for (j = 0; j < pf->nelems; j++)
+		nt->kidOff[j + 1] += nt->kidOff[j];
+	for (j = 1; j < pf->nelems; j++)
+	{
+		int			p = pf->elems[j].parent;
+
+		if (p >= 0 && p < pf->nelems)
+			nt->kids[nt->kidOff[p] + cnt[p]++] = j;
+	}
+	for (j = 0; j < pf->nelems; j++)
+		nt->firstLeaf[j] = -1;
+	for (i = 0; i < pf->ncols; i++)
+	{
+		int			x = (int) (pf->leaves[i].sc - pf->elems);
+
+		/* stop at the root, as pq_struct_of_leaves does (#2218) */
+		for (; x > 0; x = pf->elems[x].parent)
+		{
+			if (nt->firstLeaf[x] < 0)
+				nt->firstLeaf[x] = i;
+			nt->nLeaves[x]++;
+		}
+	}
+	pfree(cnt);
+}
+
+/*
+ * The child of group g carrying field id fid, or -1. Two children carrying it
+ * is 42702, as at top level: binding either would be a guess.
+ */
+static int
+nest_child_by_id(NestTree *nt, int g, int fid, const char *what)
+{
+	int			found = -1;
+	int			k;
+
+	for (k = nt->kidOff[g]; k < nt->kidOff[g + 1]; k++)
+	{
+		int			c = nt->kids[k];
+
+		if (nt->pf->elems[c].field_id == fid)
+		{
+			if (found >= 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_AMBIGUOUS_COLUMN),
+						 errmsg("field id %d of %s is not unique among the Parquet group's children",
+								fid, what),
+						 errdetail("The mismatched file is \"%s\".", nt->path)));
+			found = c;
+		}
+	}
+	return found;
+}
+
+static int
+nest_nkids(NestTree *nt, int g)
+{
+	return nt->kidOff[g + 1] - nt->kidOff[g];
+}
+
+static int
+nest_leaf_of(NestTree *nt, int e)
+{
+	return (nt->pf->elems[e].num_children == 0) ? nt->firstLeaf[e] : -1;
+}
+
+static void
+nest_lv_add(NestNode *n, const int *lv, int nlv)
+{
+	if (nlv <= 0)
+		return;
+	n->lv = (n->lv == NULL) ? palloc(sizeof(int) * nlv)
+		: repalloc(n->lv, sizeof(int) * (n->nlv + nlv));
+	memcpy(n->lv + n->nlv, lv, sizeof(int) * nlv);
+	n->nlv += nlv;
+}
+
+/* bind leaf li for decoding as typid, the way a top-level field-id column is */
+static void
+nest_bind_leaf(NestTree *nt, int li, Oid typid, int32 typmod, const char *npath)
+{
+	PqFile	   *pf = nt->pf;
+	const PqSchemaCol *sc = pf->leaves[li].sc;
+	ImpLeaf    *l = &nt->leaves[li];
+	int			want = pq_want_phys_for(typid, sc);
+
+	if (nt->used[li])
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("a Parquet column is bound twice while reading nested field \"%s\"",
+						npath),
+				 errdetail("The data file is \"%s\".", nt->path)));
+	if (want < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("nested field \"%s\" has type %s, which %s does not support",
+						npath, format_type_be(typid), nt->caller),
+				 errdetail("The mismatched file is \"%s\".", nt->path)));
+	if (pq_field_id_widens(sc, typid))
+		want = sc->phys_type;
+	if (sc->phys_type != want)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("the Parquet column of nested field \"%s\" has a physical type incompatible with %s",
+						npath, format_type_be(typid)),
+				 errdetail("The mismatched file is \"%s\".", nt->path)));
+	l->plan.typid = typid;
+	get_typlenbyval(typid, &l->plan.typlen, &l->plan.typbyval);
+	l->plan.expect_phys = want;
+	pq_plan_bind_schema(&l->plan, sc);
+	pq_plan_set_typmod(&l->plan, typmod, sc);
+	l->max_def = pf->leaves[li].max_def;
+	l->max_rep = pf->leaves[li].max_rep;
+	l->rep_def = pf->leaves[li].rep_def;
+	nt->used[li] = true;
+}
+
+/*
+ * A leaf decoded only for its levels (a witness, D4): the type the file's own
+ * annotation maps to, whose values are never returned.
+ */
+static void
+nest_bind_witness(NestTree *nt, int li, const char *npath)
+{
+	const PqSchemaCol *sc = nt->pf->leaves[li].sc;
+	Oid			typid = InvalidOid;
+	int32		typmod = -1;
+
+	if (!pq_leaf_to_pgtype(sc, &typid, &typmod) ||
+		pq_want_phys_for(typid, sc) != sc->phys_type)
+	{
+		if (sc->phys_type == PQ_BYTE_ARRAY || sc->phys_type == PQ_FIXED_LEN_BYTE_ARRAY)
+			typid = BYTEAOID;
+		else if (sc->phys_type == PQ_INT32)
+			typid = INT4OID;
+		else if (sc->phys_type == PQ_INT64)
+			typid = INT8OID;
+		else
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot tell from the file whether nested field \"%s\" is NULL",
+							npath),
+					 errdetail("None of its declared fields is in the file \"%s\", and the column read for its levels has an unsupported type.",
+							   nt->path)));
+	}
+	nest_bind_leaf(nt, li, typid, -1, npath);
+}
+
+static NestNode *nest_bind_node(NestTree *nt, const PgColumnarNestSpec *sp, int e);
+
+#define NEST_KIND_FAIL(sp, what) \
+	ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), \
+					errmsg("the Parquet column of nested field \"%s\" is not a %s, as the Iceberg schema says", \
+						   (sp)->path, (what)), \
+					errdetail("The mismatched file is \"%s\".", nt->path)))
+
+/*
+ * The repeated group of a list or map at element e, checking the shape: a
+ * group that is not itself repeated, holding exactly one repeated group. A
+ * repeated column or group in the list's own place, or a repeated element, is
+ * the legacy two-level encoding (0A000, Q3): Iceberg writers never emit it.
+ */
+static int
+nest_repeated_child(NestTree *nt, const PgColumnarNestSpec *sp, int e, int elemId)
+{
+	PqSchemaCol *g = &nt->pf->elems[e];
+	int			r;
+
+	if (g->repetition == 2 ||
+		(g->num_children == 1 && nt->pf->elems[nt->kids[nt->kidOff[e]]].repetition == 2 &&
+		 sp->kind == PGC_NEST_LIST &&
+		 (nt->pf->elems[nt->kids[nt->kidOff[e]]].num_children == 0 ||
+		  (elemId >= 0 && nt->pf->elems[nt->kids[nt->kidOff[e]]].field_id == elemId))))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("nested field \"%s\" is a legacy two-level list in a data file; only the three-level list encoding can be read",
+						sp->path),
+				 errdetail("The data file is \"%s\".", nt->path)));
+	if (g->num_children != 1)
+		NEST_KIND_FAIL(sp, sp->kind == PGC_NEST_MAP ? "map" : "list");
+	r = nt->kids[nt->kidOff[e]];
+	if (nt->pf->elems[r].repetition != 2 || nt->pf->elems[r].num_children <= 0)
+		NEST_KIND_FAIL(sp, sp->kind == PGC_NEST_MAP ? "map" : "list");
+	return r;
+}
+
+static NestNode *
+nest_bind_node(NestTree *nt, const PgColumnarNestSpec *sp, int e)
+{
+	PqFile	   *pf = nt->pf;
+	PqSchemaCol *g = &pf->elems[e];
+	NestNode   *n = palloc0(sizeof(NestNode));
+
+	check_stack_depth();
+	n->kind = sp->kind;
+	n->path = sp->path;
+	n->witness = -1;
+	n->leaf = -1;
+
+	switch (sp->kind)
+	{
+		case PGC_NEST_PRIM:
+			{
+				int			li = nest_leaf_of(nt, e);
+
+				if (li < 0 || g->repetition == 2)
+					NEST_KIND_FAIL(sp, "primitive");
+				nest_bind_leaf(nt, li, sp->typid, sp->typmod, sp->path);
+				n->leaf = li;
+				nest_lv_add(n, &li, 1);
+				break;
+			}
+		case PGC_NEST_STRUCT:
+			{
+				TupleDesc	td;
+				int			a;
+
+				if (g->num_children <= 0 || g->repetition == 2)
+					NEST_KIND_FAIL(sp, "struct");
+				td = lookup_rowtype_tupdesc(sp->typid, sp->typmod);
+				n->desc = CreateTupleDescCopy(td);
+				ReleaseTupleDesc(td);
+				n->presentDef = g->present_def;
+				n->child = palloc0(sizeof(NestNode *) * Max(n->desc->natts, 1));
+				for (a = 0; a < n->desc->natts && a < sp->nchild; a++)
+				{
+					const PgColumnarNestSpec *cs = sp->child[a];
+					int			c;
+
+					if (cs == NULL)
+						continue;
+					c = nest_child_by_id(nt, e, cs->field_id, cs->path);
+					if (c < 0)
+						continue;	/* added after this file: NULL (D8) */
+					n->child[a] = nest_bind_node(nt, cs, c);
+					nest_lv_add(n, n->child[a]->lv, n->child[a]->nlv);
+				}
+
+				/*
+				 * No declared field is in this file: one leaf under the group says
+				 * when the struct is NULL (D4). Its first entry in a row carries
+				 * the struct's presence; the row's other entries are skipped by
+				 * rep, never read as more rows.
+				 */
+				if (n->nlv == 0)
+				{
+					if (nt->firstLeaf[e] < 0)
+						NEST_KIND_FAIL(sp, "struct");
+					n->witness = nt->firstLeaf[e];
+					nest_bind_witness(nt, n->witness, sp->path);
+					nest_lv_add(n, &n->witness, 1);
+				}
+				break;
+			}
+		case PGC_NEST_LIST:
+			{
+				const PgColumnarNestSpec *es = sp->child[0];
+				int			r = nest_repeated_child(nt, sp, e, es->field_id);
+				int			el;
+
+				if (nest_nkids(nt, r) != 1)
+					NEST_KIND_FAIL(sp, "list");
+				el = nt->kids[nt->kidOff[r]];
+				if (pf->elems[el].field_id >= 0 && pf->elems[el].field_id != es->field_id)
+					NEST_KIND_FAIL(sp, "list");
+				n->presentDef = g->present_def;
+				n->elemDef = pf->elems[r].present_def;
+				n->elem = nest_bind_node(nt, es, el);
+				n->elemtype = get_element_type(sp->typid);
+				get_typlenbyvalalign(n->elemtype, &n->elemlen, &n->elembyval, &n->elemalign);
+				nest_lv_add(n, n->elem->lv, n->elem->nlv);
+				break;
+			}
+		case PGC_NEST_MAP:
+			{
+				const PgColumnarNestSpec *ks = sp->child[0];
+				const PgColumnarNestSpec *vs = sp->child[1];
+				int			r = nest_repeated_child(nt, sp, e, -1);
+				int			kc;
+				int			vc;
+				NestNode   *ent = palloc0(sizeof(NestNode));
+				TupleDesc	td;
+
+				if (nest_nkids(nt, r) != 2)
+					NEST_KIND_FAIL(sp, "map");
+				kc = nest_child_by_id(nt, r, ks->field_id, ks->path);
+				vc = nest_child_by_id(nt, r, vs->field_id, vs->path);
+				if (kc < 0 || vc < 0 || kc == vc)
+					NEST_KIND_FAIL(sp, "map");
+
+				/*
+				 * A map key is REQUIRED in Parquet's MAP layout (6c). An OPTIONAL
+				 * key breaks that rule whatever the declaration, and its levels
+				 * could hold a NULL key, which no map has: refuse the file before
+				 * any of its levels are read.
+				 */
+				if (pf->elems[kc].repetition != 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_DATA_CORRUPTED),
+							 errmsg("the key of map \"%s\" is not REQUIRED in the Parquet file",
+									sp->path),
+							 errdetail("The data file is \"%s\".", nt->path)));
+				n->presentDef = g->present_def;
+				n->elemDef = pf->elems[r].present_def;
+				n->elemtype = get_element_type(sp->typid);
+				get_typlenbyvalalign(n->elemtype, &n->elemlen, &n->elembyval, &n->elemalign);
+				ent->kind = PGC_NEST_STRUCT;
+				ent->path = sp->path;
+				ent->witness = -1;
+				ent->leaf = -1;
+				td = lookup_rowtype_tupdesc(n->elemtype, -1);
+				ent->desc = CreateTupleDescCopy(td);
+				ReleaseTupleDesc(td);
+				ent->presentDef = n->elemDef;
+				ent->child = palloc0(sizeof(NestNode *) * Max(ent->desc->natts, 1));
+				ent->child[sp->key_attno] = nest_bind_node(nt, ks, kc);
+				ent->child[sp->value_attno] = nest_bind_node(nt, vs, vc);
+				nest_lv_add(ent, ent->child[sp->key_attno]->lv, ent->child[sp->key_attno]->nlv);
+				nest_lv_add(ent, ent->child[sp->value_attno]->lv, ent->child[sp->value_attno]->nlv);
+				n->elem = ent;
+				nest_lv_add(n, ent->lv, ent->nlv);
+				break;
+			}
+		case PGC_NEST_UNREAD:
+			elog(ERROR, "an unread nested column reached the reader");
+	}
+	return n;
+}
+
+/*
+ * Bind one nested top-level column in this file (D7). Its group is found by
+ * the column's field id among the root's children. Absent, the column reads
+ * NULL (an added column), unless the file carries no ids and the name mapping
+ * names the column, which is a nested column in an id-less file: refused, since
+ * nested name mapping is out of scope. Returns NULL when there is nothing to
+ * bind.
+ */
+static NestNode *
+nest_bind_top(NestTree *nt, const PgColumnarNestSpec *sp,
+			  const char *const *nm_names, const int *nm_ids, int nm_count)
+{
+	PqFile	   *pf = nt->pf;
+	int			e = nest_child_by_id(nt, 0, sp->field_id, sp->path);
+	int			k;
+
+	if (e < 0)
+	{
+		for (k = 0; k < nm_count; k++)
+		{
+			int			j;
+
+			if (nm_ids[k] != sp->field_id)
+				continue;
+			for (j = nt->kidOff[0]; j < nt->kidOff[1]; j++)
+			{
+				PqSchemaCol *c = &pf->elems[nt->kids[j]];
+
+				if (c->field_id < 0 && c->name != NULL &&
+					strcmp(c->name, nm_names[k]) == 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("nested column \"%s\" cannot be read from a data file without field ids",
+									sp->path),
+							 errdetail("The data file \"%s\" carries no field ids, and the name mapping binds only top-level primitive columns.",
+									   nt->path)));
+			}
+		}
+		return NULL;
+	}
+	return nest_bind_node(nt, sp, e);
+}
+
+/* ---- assembly ----------------------------------------------------------- */
+
+#define NEST_CORRUPT(n, ...) \
+	ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), \
+					errmsg("Parquet file has inconsistent levels in nested column \"%s\"", (n)->path), \
+					errdetail(__VA_ARGS__)))
+
+/*
+ * Consume one unit of leaf li at repetition depth `depth`: one entry and every
+ * following entry that repeats below it. A present value advances the value
+ * cursor, so the leaf stays aligned whatever is skipped.
+ */
+static void
+nest_skip_unit(ImpLeaf *l, int depth)
+{
+	pq_require_entry(l);
+	do
+	{
+		if (l->defs[l->ei] == (uint32) l->max_def)
+			l->vi++;
+		l->ei++;
+	} while (l->ei < l->nEntries && l->reps[l->ei] > (uint32) depth);
+}
+
+/*
+ * Whether node n is present in the current entry, judged from its first leaf,
+ * with every other leaf under it required to agree (D10): siblings that
+ * disagree on a shared group's presence would assemble misaligned values.
+ */
+static bool
+nest_present(NestNode *n, ImpLeaf *leaves, int threshold)
+{
+	ImpLeaf    *l0 = &leaves[n->lv[0]];
+	bool		p;
+	int			k;
+
+	pq_require_entry(l0);
+	p = l0->defs[l0->ei] >= (uint32) threshold;
+	for (k = 1; k < n->nlv; k++)
+	{
+		ImpLeaf    *l = &leaves[n->lv[k]];
+
+		pq_require_entry(l);
+		if ((l->defs[l->ei] >= (uint32) threshold) != p)
+			NEST_CORRUPT(n, "Sibling Parquet columns \"%s\" and \"%s\" disagree on whether a group is NULL.",
+						 l0->plan.colname ? l0->plan.colname : "?",
+						 l->plan.colname ? l->plan.colname : "?");
+	}
+	return p;
+}
+
+static Datum nest_assemble(NestNode *n, ImpLeaf *leaves, int depth, bool coerce,
+						   bool *isnull);
+
+static Datum
+nest_assemble_list(NestNode *n, ImpLeaf *leaves, int depth, bool coerce,
+				   bool *isnull)
+{
+	ImpLeaf    *l0 = &leaves[n->lv[0]];
+	int64		cnt = 0;
+	int			k;
+	Datum	   *elems;
+	bool	   *enulls;
+	int			dims[1];
+	int			lbs[1] = {1};
+	int64		i;
+
+	if (!nest_present(n, leaves, n->elemDef))
+	{
+		/*
+		 * NULL, or present and empty (D4): one entry on each leaf, with no
+		 * element after it. A continuation here is an element of a list that is
+		 * NULL or empty (D10).
+		 */
+		bool		null = !nest_present(n, leaves, n->presentDef);
+
+		for (k = 0; k < n->nlv; k++)
+		{
+			ImpLeaf    *l = &leaves[n->lv[k]];
+			int64		at = l->ei;
+
+			nest_skip_unit(l, depth);
+			if (l->ei != at + 1)
+				NEST_CORRUPT(n, "Parquet column \"%s\" holds an element of a list that is NULL or empty (row group entry " INT64_FORMAT ").",
+							 l->plan.colname ? l->plan.colname : "?", at + 1);
+		}
+		*isnull = null;
+		return null ? (Datum) 0 : PointerGetDatum(construct_empty_array(n->elemtype));
+	}
+
+	/*
+	 * The row's elements: its first entry and every continuation (rep above
+	 * depth). Every leaf under the list must hold the same count, and every
+	 * continuation must be an element (def at or above elemDef): a continuation
+	 * below it is an element of a list that is NULL or empty (D10). The arrays
+	 * are sized by the elements counted here, which are entries actually decoded
+	 * (D11).
+	 */
+	do
+		cnt++;
+	while (l0->ei + cnt < l0->nEntries && l0->reps[l0->ei + cnt] > (uint32) depth);
+	for (k = 0; k < n->nlv; k++)
+	{
+		ImpLeaf    *l = &leaves[n->lv[k]];
+		int64		c = 0;
+
+		do
+		{
+			if (c > 0 && l->defs[l->ei + c] < (uint32) n->elemDef)
+				NEST_CORRUPT(n, "Parquet column \"%s\" continues a list below its element level (row group entry " INT64_FORMAT ").",
+							 l->plan.colname ? l->plan.colname : "?", l->ei + c + 1);
+			c++;
+		} while (l->ei + c < l->nEntries && l->reps[l->ei + c] > (uint32) depth);
+		if (c != cnt)
+			NEST_CORRUPT(n, "Sibling Parquet columns \"%s\" and \"%s\" hold " INT64_FORMAT " and " INT64_FORMAT " elements in one row.",
+						 l0->plan.colname ? l0->plan.colname : "?",
+						 l->plan.colname ? l->plan.colname : "?", cnt, c);
+	}
+	if (cnt > (int64) MaxArraySize)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("nested column \"%s\" holds " INT64_FORMAT " elements in one row, more than an array can hold",
+						n->path, cnt)));
+	elems = palloc(sizeof(Datum) * cnt);
+	enulls = palloc(sizeof(bool) * cnt);
+	for (i = 0; i < cnt; i++)
+		elems[i] = nest_assemble(n->elem, leaves, depth + 1, coerce, &enulls[i]);
+	dims[0] = (int) cnt;
+	*isnull = false;
+	return PointerGetDatum(construct_md_array(elems, enulls, 1, dims, lbs,
+											  n->elemtype, n->elemlen,
+											  n->elembyval, n->elemalign));
+}
+
+/*
+ * Assemble node n from the current entries, consuming one unit at `depth` on
+ * every leaf under it. coerce is false for a deleted row, which is assembled
+ * only to consume its entries and whose values are not coerced (#1790).
+ */
+static Datum
+nest_assemble(NestNode *n, ImpLeaf *leaves, int depth, bool coerce, bool *isnull)
+{
+	switch (n->kind)
+	{
+		case PGC_NEST_PRIM:
+			{
+				ImpLeaf    *l = &leaves[n->leaf];
+				Datum		d = (Datum) 0;
+
+				pq_require_entry(l);
+				*isnull = (l->defs[l->ei] != (uint32) l->max_def);
+				if (!*isnull)
+					d = pq_take_value(l, coerce);
+				l->ei++;
+				return d;
+			}
+		case PGC_NEST_STRUCT:
+			{
+				int			natts = n->desc->natts;
+				Datum	   *fv;
+				bool	   *fn;
+				int			a;
+
+				if (!nest_present(n, leaves, n->presentDef))
+				{
+					int			k;
+
+					for (k = 0; k < n->nlv; k++)
+						nest_skip_unit(&leaves[n->lv[k]], depth);
+					*isnull = true;
+					return (Datum) 0;
+				}
+				fv = palloc(sizeof(Datum) * Max(natts, 1));
+				fn = palloc(sizeof(bool) * Max(natts, 1));
+				for (a = 0; a < natts; a++)
+				{
+					if (n->child[a] == NULL)
+					{
+						fv[a] = (Datum) 0;
+						fn[a] = true;
+					}
+					else
+						fv[a] = nest_assemble(n->child[a], leaves, depth, coerce, &fn[a]);
+				}
+				if (n->witness >= 0)
+					nest_skip_unit(&leaves[n->witness], depth);
+				*isnull = false;
+				return HeapTupleGetDatum(heap_form_tuple(n->desc, fv, fn));
+			}
+		case PGC_NEST_LIST:
+		case PGC_NEST_MAP:
+			return nest_assemble_list(n, leaves, depth, coerce, isnull);
+		case PGC_NEST_UNREAD:
+			break;
+	}
+	elog(ERROR, "unexpected nested node kind %d", (int) n->kind);
+	return (Datum) 0;
+}
+
+/*
+ * Before a row group of a nested column is assembled (D10): every decoded leaf
+ * starts at rep 0, and holds exactly num_rows rows (entries at rep 0), so no
+ * entry is left over and none is read from a phantom row.
+ */
+static void
+nest_check_group(const ImpTop *tp, ImpLeaf *leaves, int64 nrows, int rg)
+{
+	int			k;
+
+	for (k = 0; k < tp->nNestLeaf; k++)
+	{
+		ImpLeaf    *l = &leaves[tp->nestLeaf[k]];
+		int64		rows = 0;
+		int64		i;
+
+		if (l->nEntries > 0 && l->reps[0] != 0)
+			NEST_CORRUPT(tp->nest, "Parquet column \"%s\" starts row group %d with a continuation (rep %u).",
+						 l->plan.colname ? l->plan.colname : "?", rg, l->reps[0]);
+		for (i = 0; i < l->nEntries; i++)
+			if (l->reps[i] == 0)
+				rows++;
+		if (rows != nrows)
+			NEST_CORRUPT(tp->nest, "Parquet column \"%s\" holds " INT64_FORMAT " rows in row group %d, which has " INT64_FORMAT ".",
+						 l->plan.colname ? l->plan.colname : "?", rows, rg, nrows);
+	}
+}
+
+/* after the row group: every entry and every present value was consumed */
+static void
+nest_check_group_end(const ImpTop *tp, ImpLeaf *leaves, int rg)
+{
+	int			k;
+
+	for (k = 0; k < tp->nNestLeaf; k++)
+	{
+		ImpLeaf    *l = &leaves[tp->nestLeaf[k]];
+
+		if (l->ei != l->nEntries || l->vi != l->nPresent)
+			NEST_CORRUPT(tp->nest, "Parquet column \"%s\" in row group %d: " INT64_FORMAT " of " INT64_FORMAT " entries and " INT64_FORMAT " of " INT64_FORMAT " values were read.",
+						 l->plan.colname ? l->plan.colname : "?", rg,
+						 l->ei, l->nEntries, l->vi, l->nPresent);
+	}
+}
+
+/*
+ * Bind nested column sp into top t for this file. The file's tree is built on
+ * the first nested column and kept in *treep. Returns false when the column
+ * binds nothing in this file (it reads NULL).
+ */
+static bool
+nest_bind_column(PqFile *pf, const char *path, ImpLeaf *leaves,
+				 const PgColumnarNestSpec *sp,
+				 const char *const *nm_names, const int *nm_ids, int nm_count,
+				 const char *caller, void **treep, ImpTop *t)
+{
+	NestTree   *nt = (NestTree *) *treep;
+	NestNode   *n;
+
+	if (nt == NULL)
+	{
+		nt = palloc0(sizeof(NestTree));
+		nest_tree_build(nt, pf, path, leaves, caller);
+		*treep = nt;
+	}
+	n = nest_bind_top(nt, sp, nm_names, nm_ids, nm_count);
+	if (n == NULL)
+		return false;
+	t->kind = IMP_NESTED;
+	t->firstLeaf = -1;
+	t->nleaves = 0;
+	t->nest = n;
+	t->nestLeaf = n->lv;
+	t->nNestLeaf = n->nlv;
+	return true;
+}
+
 static int64
 pq_read_rows(PqFile *pf, PqSource *src,
 			 ImpTop *tops, int ntops, ImpLeaf *leaves,
@@ -6748,6 +7496,8 @@ pq_read_rows(PqFile *pf, PqSource *src,
 			continue;
 		for (li = 0; li < tops[t0].nleaves; li++)
 			needLeaf[tops[t0].firstLeaf + li] = true;
+		for (li = 0; li < tops[t0].nNestLeaf; li++)
+			needLeaf[tops[t0].nestLeaf[li]] = true;
 	}
 
 	groupCtx = AllocSetContextCreate(CurrentMemoryContext,
@@ -6837,10 +7587,18 @@ decode_group:
 
 				/* the target column this leaf feeds, to name it (#2332) */
 				for (tp = 0; tp < ntops; tp++)
+				{
+					int			nk;
+
 					if (i >= tops[tp].firstLeaf &&
 						i < tops[tp].firstLeaf + tops[tp].nleaves)
 						att = NameStr(TupleDescAttr(slot->tts_tupleDescriptor,
 													tops[tp].attno)->attname);
+					for (nk = 0; nk < tops[tp].nNestLeaf; nk++)
+						if (tops[tp].nestLeaf[nk] == i)
+							att = NameStr(TupleDescAttr(slot->tts_tupleDescriptor,
+														tops[tp].attno)->attname);
+				}
 				MemoryContextSwitchTo(oldCtx);
 
 				/*
@@ -6864,6 +7622,10 @@ decode_group:
 			}
 		}
 		MemoryContextSwitchTo(oldCtx);
+		for (t = 0; t < ntops; t++)
+			if (tops[t].kind == IMP_NESTED &&
+				(needTop == NULL || needTop[tops[t].attno]))
+				nest_check_group(&tops[t], leaves, n, rg);
 		if (rowKeep != NULL)
 		{
 			rsel->pagesSkipped = 0;
@@ -6954,7 +7716,15 @@ decode_group:
 				if (needTop != NULL && !needTop[tp->attno])
 					continue;
 
-				if (tp->kind == IMP_SCALAR)
+				if (tp->kind == IMP_NESTED)
+				{
+					bool		isnull;
+
+					slot->tts_values[tp->attno] =
+						nest_assemble(tp->nest, leaves, 0, !deleted, &isnull);
+					slot->tts_isnull[tp->attno] = isnull;
+				}
+				else if (tp->kind == IMP_SCALAR)
 				{
 					ImpLeaf    *l = &leaves[tp->firstLeaf];
 					bool		present;
@@ -7013,7 +7783,8 @@ decode_group:
 							{
 								/*
 								 * deleted is always false here: only the field-id readers pass
-								 * skipPos, and they bind scalars only (#1874).
+								 * skipPos, and they bind scalars and IMP_NESTED tops, never
+								 * IMP_LIST (#1874, #2118).
 								 */
 								elems[k] = pq_take_value(l, !deleted);
 								enulls[k] = false;
@@ -7071,7 +7842,8 @@ decode_group:
 						{
 							/*
 							 * deleted is always false here: only the field-id readers pass
-							 * skipPos, and they bind scalars only (#1874).
+							 * skipPos, and they bind scalars and IMP_NESTED tops, never
+							 * IMP_STRUCT (#1874, #2118).
 							 */
 							fv[a] = pq_take_value(l, !deleted);
 							fn[a] = false;
@@ -7111,6 +7883,10 @@ decode_group:
 			MemoryContextReset(rowCtx);
 			CHECK_FOR_INTERRUPTS();
 		}
+		for (t = 0; t < ntops; t++)
+			if (tops[t].kind == IMP_NESTED &&
+				(needTop == NULL || needTop[tops[t].attno]))
+				nest_check_group_end(&tops[t], leaves, rg);
 		grpBase += n;
 	}
 
@@ -7134,6 +7910,7 @@ pq_read_file_into(const char *path, TupleDesc tupdesc, TupleTableSlot *slot,
 				  bool missing_as_null,
 				  const uint64 *skipPos, int nSkipPos,
 				  const bool *needTop,
+				  const PgColumnarNestSpec *const *nested,
 				  const PgColumnarObjStoreConfig *cfg,
 				  PqMatchBy match, const char *caller)
 {
@@ -7149,7 +7926,8 @@ pq_read_file_into(const char *path, TupleDesc tupdesc, TupleTableSlot *slot,
 	if (field_ids != NULL)
 		tops = build_imp_targets_by_field_id(tupdesc, &pf, path, field_ids, nfield,
 											 nm_names, nm_ids, nm_count,
-											 missing_as_null, &leaves, &ntops, caller);
+											 missing_as_null, nested, &leaves, &ntops,
+											 caller);
 	else
 		tops = build_imp_targets(tupdesc, &pf, path, &leaves, &ntops, NULL,
 								 match, caller);
@@ -7177,7 +7955,7 @@ PgColumnarReadParquetByFieldId(const char *path, TupleDesc tupdesc,
 {
 	return pq_read_file_into(path, tupdesc, slot, pq_tuplestore_sink, tupstore,
 							 field_ids, nfield, NULL, NULL, 0, false,
-							 skipPos, nSkipPos, NULL, cfg,
+							 skipPos, nSkipPos, NULL, NULL, cfg,
 							 PQ_MATCH_POSITION, caller);
 }
 
@@ -7199,12 +7977,13 @@ PgColumnarReadParquetByFieldIdNM(const char *path, TupleDesc tupdesc,
 								 Tuplestorestate *tupstore, TupleTableSlot *slot,
 								 const uint64 *skipPos, int nSkipPos,
 								 const bool *needTop,
+								 const PgColumnarNestSpec *const *nested,
 								 const PgColumnarObjStoreConfig *cfg,
 								 const char *caller)
 {
 	return pq_read_file_into(path, tupdesc, slot, pq_tuplestore_sink, tupstore,
 							 field_ids, nfield, nm_names, nm_ids, nm_count,
-							 true, skipPos, nSkipPos, needTop, cfg,
+							 true, skipPos, nSkipPos, needTop, nested, cfg,
 							 PQ_MATCH_POSITION, caller);
 }
 
@@ -7226,7 +8005,7 @@ PgColumnarReadParquetByFieldIdNMStrict(const char *path, TupleDesc tupdesc,
 {
 	return pq_read_file_into(path, tupdesc, slot, pq_tuplestore_sink, tupstore,
 							 field_ids, nfield, nm_names, nm_ids, nm_count,
-							 false, NULL, 0, NULL, cfg,
+							 false, NULL, 0, NULL, NULL, cfg,
 							 PQ_MATCH_POSITION, caller);
 }
 
@@ -7325,7 +8104,7 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 
 		(void) pq_read_file_into((char *) lfirst(lc), tupdesc, slot,
 								   pq_insert_sink, &sinkarg, NULL, 0,
-								   NULL, NULL, 0, false, NULL, 0, NULL, NULL,
+								   NULL, NULL, 0, false, NULL, 0, NULL, NULL, NULL,
 								   PQ_MATCH_POSITION, "pgcolumnar.import_parquet");
 		MemoryContextSwitchTo(old);
 		MemoryContextReset(fileCtx);
@@ -7515,7 +8294,7 @@ pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match, bool fieldIdArg,
 		if (field_ids != NULL)
 			(void) pq_read_file_into((char *) lfirst(lc), retdesc, slot,
 									 pq_tuplestore_sink, tupstore, field_ids, nfield,
-									 NULL, NULL, 0, false, NULL, 0, NULL, NULL,
+									 NULL, NULL, 0, false, NULL, 0, NULL, NULL, NULL,
 									 match, "pgcolumnar.read_parquet");
 		else
 			(void) pq_read_file_partitioned((char *) lfirst(lc), root, retdesc,
