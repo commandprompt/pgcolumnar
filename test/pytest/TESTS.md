@@ -472,7 +472,9 @@ behaviour, the source of that number is named.
 - [424. test_unique_lock_table.py: a bulk INSERT or UPDATE over many columnar partitions with a unique index holds a bounded number of unique-key locks](#424-test_unique_lock_tablepy-a-bulk-insert-or-update-over-many-columnar-partitions-with-a-unique-index-holds-a-bounded-number-of-unique-key-locks)
 - [425. test_snappy_copies.py: the snappy decoder copies at memcpy speed, can be cancelled, and decodes the same bytes](#425-test_snappy_copiespy-the-snappy-decoder-copies-at-memcpy-speed-can-be-cancelled-and-decodes-the-same-bytes)
 - [426. test_dirty_fetch_xid.py: the unique check's dirty fetch waits only on the row's own writers](#426-test_dirty_fetch_xidpy-the-unique-checks-dirty-fetch-waits-only-on-the-rows-own-writers)
-- [427. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns](#427-test_iceberg_nestedpy-iceberg_scan-and-the-iceberg-foreign-table-read-struct-list-and-map-columns)
+- [427. test_zlib_optional.py: zlib is optional, and a build without it refuses what needs inflating and still checks every CRC](#427-test_zlib_optionalpy-zlib-is-optional-and-a-build-without-it-refuses-what-needs-inflating-and-still-checks-every-crc)
+- [428. test_ci_builds_without_zlib.py: CI runs the zlib suite against a build without zlib](#428-test_ci_builds_without_zlibpy-ci-runs-the-zlib-suite-against-a-build-without-zlib)
+- [429. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns](#429-test_iceberg_nestedpy-iceberg_scan-and-the-iceberg-foreign-table-read-struct-list-and-map-columns)
 
 ## 1. How to read a test in here
 
@@ -18709,7 +18711,50 @@ Each value is `<a's wait while b is open>|<a's outcome>|<the row after both>`. `
 | `test_dirty_fetch_premise_rewrite_moves` | premise: compact_rewrite in an open transaction rewrites row group 1 once key 7 is deleted, and moves key 8 to a new row |
 | `test_dirty_fetch_no_backend_crashed` | no backend was terminated by a signal |
 
-## 427. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns
+## 427. test_zlib_optional.py: zlib is optional, and a build without it refuses what needs inflating and still checks every CRC
+
+The twin of `test/zlib_optional.sh`, with the same 18 check names (#2389). The Makefile links zlib when pkg-config finds it and defines the extension's own `PGC_HAVE_ZLIB`; `make PGC_WITHOUT_ZLIB=1` leaves it out. The sources used to test PostgreSQL's `HAVE_LIBZ`, which `pg_config.h` defines on every server built with zlib, and `columnar_avro.c` and `columnar_puffin.c` included `<zlib.h>` with no test at all, so a build without zlib did not compile. The CRC-32s of an Avro snappy block and of a Puffin deletion vector go through one helper, `src/columnar_crc32.h`: zlib's `crc32` with zlib, and PostgreSQL's `TRADITIONAL_CRC32`, which gives the same values, without it. The same stored CRCs pass in both kinds of build, which is what proves the two paths agree. Every arm runs in both kinds of build: whether the module links zlib is read from the installed `.so`, and a check ties it to `PGC_WITHOUT_ZLIB`. A snappy manifest, a deletion vector and a run-optimized one read the same in either build, and a wrong snappy or Puffin CRC is refused with XX001 in either. A deflate manifest, a gzip `metadata.json`, a Parquet GZIP file and a GZIP export read or write as in a linked build, or are refused with 0A000 by name without zlib. Two sweeps hold the sources: no preprocessor line tests `HAVE_LIBZ`, and every `#include <zlib.h>` sits directly under `#ifdef PGC_HAVE_ZLIB`. The fixtures come from `test/craft_zlib_optional.py`: copies of the `warehouse_day` and `warehouse_del` Iceberg tables with each manifest re-encoded by `gen_avro_codec.py` and decoded back, and their data files rewritten uncompressed.
+
+Removal proof, on PG 19 cassert with `make clean` per arm, in both harnesses with the same names. HEAD passes 18 of 18 in a build with zlib and in one without. The base sources (7d3d669b) with these tests fail the two source sweeps, and the linking check too without zlib. A CRC-32 register started at 0, or a missing final XOR, fails the snappy manifest and both deletion-vector reads, on PostgreSQL's path and on zlib's alike. A Puffin CRC over the vector without its magic fails both deletion-vector reads. A snappy or deletion-vector CRC that is never compared fails its wrong-CRC check. `deflate` recognised without zlib fails the deflate check. A gzip-metadata refusal without the file's name fails its check. GZIP reported as built without zlib fails the Parquet read and export checks. A Makefile that ignores `PGC_WITHOUT_ZLIB` fails the linking check. `PGC_HAVE_ZLIB` defined without linking zlib fails the symbol check.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_parquet_file_is_gzip` | premise: gzip.parquet stores every column as GZIP |
+| `test_the_iceberg_copies_were_reencoded` | premise: the Iceberg copies' manifests were re-encoded and decoded back, their data uncompressed |
+| `test_the_module_links_zlib_unless_told_not_to` | the module links zlib unless PGC_WITHOUT_ZLIB=1 |
+| `test_zlib_symbols_come_with_libz` | the module references zlib symbols exactly when it lists libz as needed |
+| `test_no_source_tests_have_libz` | no source tests PostgreSQL's HAVE_LIBZ |
+| `test_zlib_h_is_included_only_under_the_macro` | every source includes zlib.h only under PGC_HAVE_ZLIB |
+| `test_the_null_codec_table_reads` | premise: the table with null-codec manifests reads |
+| `test_a_snappy_manifest_reads_in_either_build` | a snappy manifest reads as the null one in either build: its CRC needs no zlib |
+| `test_a_snappy_manifest_with_a_wrong_crc` | a snappy manifest with a wrong CRC is refused in either build |
+| `test_a_deflate_manifest` | a deflate manifest reads as the null one, or is refused naming the codec and file without zlib |
+| `test_the_gzip_metadata_has_the_magic` | premise: the gzip metadata.json starts with the gzip magic |
+| `test_a_gzip_metadata_json` | a gzip metadata.json reads as the plain one, or is refused by name without zlib |
+| `test_a_deletion_vector_applies` | a deletion vector applies in either build (survivors as the oracle) |
+| `test_a_run_optimized_deletion_vector` | a run-optimized deletion vector decodes in either build |
+| `test_a_deletion_vector_with_a_wrong_crc` | a deletion vector with a wrong CRC is refused in either build |
+| `test_read_parquet_gzip` | read_parquet decodes a GZIP file, or refuses it by name without zlib |
+| `test_export_parquet_gzip` | export_parquet writes GZIP, or refuses it with 0A000 without zlib |
+| `test_no_backend_crashed_in_the_zlib_suite` | no backend was terminated by a signal |
+
+## 428. test_ci_builds_without_zlib.py: CI runs the zlib suite against a build without zlib
+
+A guard, with no cluster and no driver (#2389). Every other CI step links zlib, so two PG 18 steps in `ci.yml`, one per job, are the only place the refusal branch of `zlib_optional`'s arms runs. A step that lost its variable or its `make clean` would test a linked build that expects linked and stay green. For each job, exactly one step must set `PGC_WITHOUT_ZLIB=1`. It must run on PG 18 only, after the job's own corpus run, with `make clean` before the variable, must run the suite after the variable, and must then refuse a library whose undefined symbols still include `inflate`, `deflate` or `crc32`. The suite is matched by its name and the twin by its stem, never by a shell harness file.
+
+Removal proof: the base `ci.yml` (7d3d669b) reddens both step checks. Dropping `make clean` from the suites step reddens its check; dropping `crc32` from the pytest step's symbol check reddens its check.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_pytest_job_runs_the_twin_without_zlib` | the PG 18 pytest job runs the zlib twin after its corpus, after make clean, with PGC_WITHOUT_ZLIB=1, and refuses a library that references zlib symbols |
+| `test_the_suites_job_runs_the_suite_without_zlib` | the PG 18 suites job runs the zlib suite after its matrix, after make clean, with PGC_WITHOUT_ZLIB=1, and refuses a library that references zlib symbols |
+| `test_the_step_reader_finds_both_jobs_for_zlib` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |
+
+## 429. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns
 
 The twin of `test/iceberg_nested.sh` (#2118). A struct reads into a composite whose attributes bind its fields by name, a list into an array and a map into an array of a `(key, value)` composite, through `iceberg_scan`, `iceberg_rest_scan` and a `pgcolumnar_iceberg` foreign table. Null, present-and-empty and present are judged from each data file's definition levels: the fixture's premises pin every list leaf's (rep, def) in row 2 with the committed level decoder, and every value arm's expected text is cross-checked against an independent reader of the fixture (`test/fixtures/iceberg/crosscheck_nested.py`, declining as `MISSING_DEPENDENCY` without pyarrow). Each check is one parametrized case named by the shell suite's check name; the two harnesses grade the same names.
 
