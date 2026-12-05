@@ -89,8 +89,8 @@ av() { echo "pgcolumnar.read_avro_manifest('$W/$1.avro')"; }
 check "premise: the generator wrote every stream, and pyarrow decoded each to the generator's own output" \
 	"$GEN" "wrote 10 streams, each decoded the same by pyarrow, and 6 to refuse"
 check "premise: fastcopy holds only non-overlapping copies, slowrun only overlapping ones, and fastlit is fastcopy's bytes as one literal" \
-	"$(fact fastcopy copies)/$(fact fastcopy overlapping) $(fact slowrun copies)/$(fact slowrun overlapping) $(fact fastlit copies) $([ -n "$(fact fastlit md5)" ] && [ "$(fact fastlit md5)" = "$(fact fastcopy md5)" ] && echo same)" \
-	"4194240/0 4194304/4194304 0 same"
+	"$(fact fastcopy copies)/$(fact fastcopy overlapping) $(fact slowrun copies)/$(fact slowrun overlapping) $(fact fastlit copies) md5=$(fact fastlit md5)" \
+	"4194240/0 4194304/4194304 0 md5=$(fact fastcopy md5)"
 check "premise: every copy in run1 and lenm1 overlaps, span is 12 MiB and 7 bytes, and exact is 8 MiB" \
 	"$(fact run1 overlapping) $(fact lenm1 overlapping) $(fact span bytes) $(fact exact bytes)" \
 	"16450 134 12582935 8388608"

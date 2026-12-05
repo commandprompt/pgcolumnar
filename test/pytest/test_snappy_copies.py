@@ -256,10 +256,9 @@ def test_the_generator_checked_every_stream(snc, expect):
     f = lambda n, k: _fact(snc, n, k)
     expect.text(snc["gen"], GEN_WANT,
                 "premise: the generator wrote every stream, and pyarrow decoded each to the generator's own output")
-    same = "same" if f("fastlit", "md5") and f("fastlit", "md5") == f("fastcopy", "md5") else ""
     expect.text(f"{f('fastcopy', 'copies')}/{f('fastcopy', 'overlapping')} "
-                f"{f('slowrun', 'copies')}/{f('slowrun', 'overlapping')} {f('fastlit', 'copies')} {same}",
-                "4194240/0 4194304/4194304 0 same",
+                f"{f('slowrun', 'copies')}/{f('slowrun', 'overlapping')} {f('fastlit', 'copies')} md5={f('fastlit', 'md5')}",
+                f"4194240/0 4194304/4194304 0 md5={f('fastcopy', 'md5')}",
                 "premise: fastcopy holds only non-overlapping copies, slowrun only overlapping ones, "
                 "and fastlit is fastcopy's bytes as one literal")
     expect.text(f"{f('run1', 'overlapping')} {f('lenm1', 'overlapping')} {f('span', 'bytes')} {f('exact', 'bytes')}",
