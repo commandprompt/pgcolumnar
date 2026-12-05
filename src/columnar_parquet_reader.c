@@ -6798,7 +6798,10 @@ decode_group:
 			 * or GZIP, ZSTD or LZ4_RAW without their library. It used to reach the
 			 * page decoder and fail as "could not decode", naming neither the codec
 			 * nor the file. Only a leaf the query reads is checked, so a file whose
-			 * other columns use such a codec still reads.
+			 * other columns use such a codec still reads. The codec is per column
+			 * chunk, so each row group's chunk is checked. The check comes before
+			 * the pallocs below, which are sized from the footer's num_values: a
+			 * refused chunk allocates nothing.
 			 */
 			if (!PgColumnarParquetCodecBuilt(ch->codec))
 			{
