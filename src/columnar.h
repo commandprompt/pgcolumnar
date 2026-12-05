@@ -1361,6 +1361,7 @@ extern void PgColumnarUniqueInit(void);
  * ------------------------------------------------------------------------- */
 extern bool pgcolumnar_enable_row_update_lock;
 extern int	pgcolumnar_row_lock_buckets;
+extern int	pgcolumnar_row_lock_hold_ms;	/* dev/test: pause inside a same-row probe (#2376) */
 extern bool PgColumnarRowWriteConflict(Relation rel, ItemPointer otid,
 									   CommandId cid, bool wait,
 									   TM_FailureData *tmfd, TM_Result *result);

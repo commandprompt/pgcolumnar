@@ -115,6 +115,106 @@ def _contest(a, b, admin, a_stmts, b_stmts, b_after=(), finish="COMMIT"):
     return f"{w}|{ra}|{rb}"
 
 
+def _parked(admin, pid):
+    """parked once pid waits on advisory lock 424242."""
+    for _ in range(200):
+        if admin.execute("SELECT count(*) FROM pg_locks WHERE pid = %s AND NOT granted "
+                         "AND locktype = 'advisory' AND objid = 424242", (pid,)).fetchone()[0] == 1:
+            return "parked"
+        time.sleep(0.1)
+    return "not parked"
+
+
+def _held(admin, pid):
+    """held once pid is in pgcolumnar.row_lock_hold_ms's pause."""
+    for _ in range(200):
+        row = admin.execute("SELECT wait_event_type FROM pg_stat_activity WHERE pid = %s AND state = 'active'",
+                            (pid,)).fetchone()
+        if row and row[0] == "Extension":
+            return "held"
+        time.sleep(0.1)
+    return "not held"
+
+
+def _join(t, out):
+    t.join(120)
+    return out[0] if out else "hung"
+
+
+def _arm_i6(a, b, admin, dsn):
+    """I6: the probe's own storage lock covers a row between the probe and the flush.
+    a, past the bound, has probed and updated 27006 and is parked in rlt_wait() on
+    27007, on an advisory lock a third session holds, before its statement flushes."""
+    admin.execute("CREATE FUNCTION rlt_wait() RETURNS int LANGUAGE plpgsql VOLATILE AS $$ "
+                  "BEGIN PERFORM pg_advisory_lock(424242); RETURN -1; END$$")
+    with psycopg.connect(dsn, autocommit=True) as holder:
+        holder.execute("SELECT pg_advisory_lock(424242)")
+        aout, bout = [], []
+        ta = _bg(a, ["BEGIN", PAST, "UPDATE pk SET v = CASE WHEN id = 27007 THEN rlt_wait() ELSE -1 END "
+                     "WHERE id IN (27006, 27007)"], aout)
+        p = _parked(admin, a.info.backend_pid)
+        tb = _bg(b, ["UPDATE pk SET v = -2 WHERE id = 27006"], bout)
+        w = _waited(admin, b.info.backend_pid)
+        holder.execute("SELECT pg_advisory_unlock(424242)")
+        ra = _join(ta, aout)
+        try:
+            a.execute("COMMIT")
+        except psycopg.Error as e:
+            ra = ra if ra != "ok" else e.sqlstate
+        rb = _join(tb, bout)
+    v = admin.execute("SELECT v FROM pk WHERE id = 27006").fetchone()[0]
+    return f"{p}|{w}|{ra}|{rb}|{v}"
+
+
+def _arm_i7(a, b, admin):
+    """I7: the order of the probe's first two steps. row_lock_hold_ms pauses b's probe
+    of 27008 between them; a, past the bound, updates the row in the pause."""
+    a.execute("BEGIN")
+    a.execute("SET LOCAL deadlock_timeout = '10min'")
+    a.execute(PAST)
+    bout, aout = [], []
+    tb = _bg(b, ["SET pgcolumnar.row_lock_hold_ms = 5000", "UPDATE pk SET v = -2 WHERE id = 27008"], bout)
+    h = _held(admin, b.info.backend_pid)
+    ta = _bg(a, ["UPDATE pk SET v = -1 WHERE id = 27008"], aout)
+    wa = _waited(admin, a.info.backend_pid)
+    wb = _waited(admin, b.info.backend_pid)
+    ra = _join(ta, aout)
+    try:
+        a.execute("COMMIT")
+    except psycopg.Error as e:
+        ra = ra if ra != "ok" else e.sqlstate
+    rb = _join(tb, bout)
+    _first_error(b, ["RESET pgcolumnar.row_lock_hold_ms"])
+    v = admin.execute("SELECT v FROM pk WHERE id = 27008").fetchone()[0]
+    return f"{h}|a:{wa}|b:{wb}|{ra}|{rb}|{v}"
+
+
+def _arm_i8(a, b, admin):
+    """I8: the price of the storage lock, pinned. b updates 27008 and stays open; a,
+    past the bound, updates 27007 in the same partition, taking its storage lock,
+    and waits for b, as an UPDATE on a table with a unique index waits for another
+    open writer of the partition. b's UPDATE of 27012 then waits on a's storage lock:
+    a deadlock. a waits with a long deadlock_timeout, so b detects it."""
+    b.execute("BEGIN")
+    b.execute("UPDATE pk SET v = -3 WHERE id = 27008")
+    aout, bout = [], []
+    ta = _bg(a, ["BEGIN", "SET LOCAL deadlock_timeout = '10min'", PAST,
+                 "UPDATE pk SET v = -4 WHERE id = 27007"], aout)
+    wa = _waited(admin, a.info.backend_pid)
+    tb = _bg(b, ["UPDATE pk SET v = -5 WHERE id = 27012"], bout)
+    wb = _waited(admin, b.info.backend_pid)
+    rb = _join(tb, bout)
+    b.execute("ROLLBACK")
+    ra = _join(ta, aout)
+    try:
+        a.execute("COMMIT")
+    except psycopg.Error as e:
+        ra = ra if ra != "ok" else e.sqlstate
+    v = admin.execute("SELECT string_agg(id || ':' || CASE WHEN v < 0 THEN v::text ELSE 'unchanged' END, ',' "
+                      "ORDER BY id) FROM pk WHERE id IN (27007, 27008, 27012)").fetchone()[0]
+    return f"a:{wa}|b:{wb}|{ra}|{rb}|{v}"
+
+
 @pytest.fixture(scope="module")
 def rlt(pgc_cluster):
     from pgc_cluster import Cluster, pick_port
@@ -205,6 +305,10 @@ def rlt(pgc_cluster):
                 r["i5"] = _contest(a, b, c, ["BEGIN", PAST, "UPDATE pk SET v = -9 WHERE id = 27005",
                                              "PREPARE TRANSACTION 'rlt_i5'"],
                                    ["UPDATE pk SET v = -10 WHERE id = 27005"], finish="COMMIT PREPARED 'rlt_i5'")
+
+                r["i6"] = _arm_i6(a, b, c, dsn)
+                r["i7"] = _arm_i7(a, b, c)
+                r["i8"] = _arm_i8(a, b, c)
             finally:
                 a.close()
                 b.close()
@@ -317,6 +421,24 @@ def test_storage_lock_prepared(rlt, expect):
     expect.text(rlt["i5"], "waited:112|ok|40001",
                 "a prepared transaction past the bound keeps its storage lock: an UPDATE of its row waits until "
                 "COMMIT PREPARED, then fails with 40001")
+
+
+def test_storage_lock_mid_statement(rlt, expect):
+    expect.text(rlt["i6"], "parked|waited:112|ok|40001|-1",
+                "an UPDATE of a row that a transaction past the bound updated, while that statement is still "
+                "running, waits on its storage lock, then fails with 40001")
+
+
+def test_probe_step_order(rlt, expect):
+    expect.text(rlt["i7"], "held|a:waited:104|b:waited:112|ok|40P01|-1",
+                "a probe takes the row's bucket before the storage lock: a transaction past the bound that updates "
+                "the row between them waits on the bucket, and the probe then deadlocks with it and fails with 40P01")
+
+
+def test_storage_lock_deadlock_pinned(rlt, expect):
+    expect.text(rlt["i8"], "a:waited:transactionid|b:waited:112|ok|40P01|27007:-4,27008:-1,27012:unchanged",
+                "pinned: a transaction past the bound that waits for another open writer of the partition deadlocks "
+                "with that writer's next UPDATE there, even of a row it never touched; the writer fails with 40P01")
 
 
 def test_versions(rlt, expect):
