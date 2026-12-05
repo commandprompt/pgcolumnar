@@ -19,6 +19,10 @@
 #
 # FORMAT: major<space>nodeid. Comments and blank lines are ignored. A major with
 # no rows expects nothing to decline, which is what 19 claims.
+#
+# A row may end `unless-env VAR[=VALUE]`, applying only while VAR does not have the
+# value (an opt-in arm), or `if-env VAR[=VALUE]`, applying only while it does (an
+# opt-out arm, such as a timing check under PGC_SKIP_TIMING=1, #2370).
 
 # PostgreSQL 15, 16 and 17: pgcolumnar.analyze() writes through
 # pg_restore_attribute_stats, which core added in PostgreSQL 18.
@@ -508,3 +512,62 @@
 17 test_arrow_remote.py::test_integration_import_arrow_skips_the_unread_buffer unless-env PGC_S3_INTEGRATION_ENDPOINT
 18 test_arrow_remote.py::test_integration_import_arrow_skips_the_unread_buffer unless-env PGC_S3_INTEGRATION_ENDPOINT
 19 test_arrow_remote.py::test_integration_import_arrow_skips_the_unread_buffer unless-env PGC_S3_INTEGRATION_ENDPOINT
+
+# PostgreSQL 15, 16 and 17: NOT ENFORCED and NOT NULL ... NOT VALID arrived in PostgreSQL 18 (#2364).
+15 test_import_constraints.py::test_an_insert_into_a_not_enforced_check_succeeds
+15 test_import_constraints.py::test_an_insert_into_a_not_valid_not_null_is_refused
+15 test_import_constraints.py::test_import_into_a_not_enforced_check_stores_both_rows[arrow]
+15 test_import_constraints.py::test_import_into_a_not_enforced_check_stores_both_rows[parquet]
+15 test_import_constraints.py::test_import_into_a_not_valid_not_null_refuses_the_bad_row[arrow]
+15 test_import_constraints.py::test_import_into_a_not_valid_not_null_refuses_the_bad_row[parquet]
+16 test_import_constraints.py::test_an_insert_into_a_not_enforced_check_succeeds
+16 test_import_constraints.py::test_an_insert_into_a_not_valid_not_null_is_refused
+16 test_import_constraints.py::test_import_into_a_not_enforced_check_stores_both_rows[arrow]
+16 test_import_constraints.py::test_import_into_a_not_enforced_check_stores_both_rows[parquet]
+16 test_import_constraints.py::test_import_into_a_not_valid_not_null_refuses_the_bad_row[arrow]
+16 test_import_constraints.py::test_import_into_a_not_valid_not_null_refuses_the_bad_row[parquet]
+17 test_import_constraints.py::test_an_insert_into_a_not_enforced_check_succeeds
+17 test_import_constraints.py::test_an_insert_into_a_not_valid_not_null_is_refused
+17 test_import_constraints.py::test_import_into_a_not_enforced_check_stores_both_rows[arrow]
+17 test_import_constraints.py::test_import_into_a_not_enforced_check_stores_both_rows[parquet]
+17 test_import_constraints.py::test_import_into_a_not_valid_not_null_refuses_the_bad_row[arrow]
+17 test_import_constraints.py::test_import_into_a_not_valid_not_null_refuses_the_bad_row[parquet]
+
+# All majors, while PGC_SKIP_TIMING=1 (#2370): a wall-clock ratio is declared unrunnable
+# under the flag, which the pytest-cluster jobs set because a shared runner cannot hold
+# a ratio still. NO CI JOB MEASURES THESE RATIOS: the suites jobs run
+# run_all_versions.sh under the same flag, and it skips both shell twins
+# (native_fetch_position, planner_choice_quality) outright. Only a local
+# run_all_versions.sh run without the flag measures them, each suite alone.
+# planner_choice_quality's twin read the flag before any job set it; its measured
+# tests decline under it as the shell's driver drops the whole suite.
+15 test_native_fetch_position.py::test_the_cost_does_not_depend_on_the_position if-env PGC_SKIP_TIMING=1
+15 test_native_fetch_position.py::test_a_bigger_group_does_not_cost_more_per_fetch if-env PGC_SKIP_TIMING=1
+16 test_native_fetch_position.py::test_the_cost_does_not_depend_on_the_position if-env PGC_SKIP_TIMING=1
+16 test_native_fetch_position.py::test_a_bigger_group_does_not_cost_more_per_fetch if-env PGC_SKIP_TIMING=1
+17 test_native_fetch_position.py::test_the_cost_does_not_depend_on_the_position if-env PGC_SKIP_TIMING=1
+17 test_native_fetch_position.py::test_a_bigger_group_does_not_cost_more_per_fetch if-env PGC_SKIP_TIMING=1
+18 test_native_fetch_position.py::test_the_cost_does_not_depend_on_the_position if-env PGC_SKIP_TIMING=1
+18 test_native_fetch_position.py::test_a_bigger_group_does_not_cost_more_per_fetch if-env PGC_SKIP_TIMING=1
+19 test_native_fetch_position.py::test_the_cost_does_not_depend_on_the_position if-env PGC_SKIP_TIMING=1
+19 test_native_fetch_position.py::test_a_bigger_group_does_not_cost_more_per_fetch if-env PGC_SKIP_TIMING=1
+15 test_planner_choice_quality.py::test_range_aggregate_chosen_plan_ran_to_completion if-env PGC_SKIP_TIMING=1
+15 test_planner_choice_quality.py::test_range_aggregate_chosen_plan_is_not_far_slower if-env PGC_SKIP_TIMING=1
+15 test_planner_choice_quality.py::test_wide_range_count_chosen_plan_ran_to_completion if-env PGC_SKIP_TIMING=1
+15 test_planner_choice_quality.py::test_wide_range_count_chosen_plan_is_not_far_slower if-env PGC_SKIP_TIMING=1
+16 test_planner_choice_quality.py::test_range_aggregate_chosen_plan_ran_to_completion if-env PGC_SKIP_TIMING=1
+16 test_planner_choice_quality.py::test_range_aggregate_chosen_plan_is_not_far_slower if-env PGC_SKIP_TIMING=1
+16 test_planner_choice_quality.py::test_wide_range_count_chosen_plan_ran_to_completion if-env PGC_SKIP_TIMING=1
+16 test_planner_choice_quality.py::test_wide_range_count_chosen_plan_is_not_far_slower if-env PGC_SKIP_TIMING=1
+17 test_planner_choice_quality.py::test_range_aggregate_chosen_plan_ran_to_completion if-env PGC_SKIP_TIMING=1
+17 test_planner_choice_quality.py::test_range_aggregate_chosen_plan_is_not_far_slower if-env PGC_SKIP_TIMING=1
+17 test_planner_choice_quality.py::test_wide_range_count_chosen_plan_ran_to_completion if-env PGC_SKIP_TIMING=1
+17 test_planner_choice_quality.py::test_wide_range_count_chosen_plan_is_not_far_slower if-env PGC_SKIP_TIMING=1
+18 test_planner_choice_quality.py::test_range_aggregate_chosen_plan_ran_to_completion if-env PGC_SKIP_TIMING=1
+18 test_planner_choice_quality.py::test_range_aggregate_chosen_plan_is_not_far_slower if-env PGC_SKIP_TIMING=1
+18 test_planner_choice_quality.py::test_wide_range_count_chosen_plan_ran_to_completion if-env PGC_SKIP_TIMING=1
+18 test_planner_choice_quality.py::test_wide_range_count_chosen_plan_is_not_far_slower if-env PGC_SKIP_TIMING=1
+19 test_planner_choice_quality.py::test_range_aggregate_chosen_plan_ran_to_completion if-env PGC_SKIP_TIMING=1
+19 test_planner_choice_quality.py::test_range_aggregate_chosen_plan_is_not_far_slower if-env PGC_SKIP_TIMING=1
+19 test_planner_choice_quality.py::test_wide_range_count_chosen_plan_ran_to_completion if-env PGC_SKIP_TIMING=1
+19 test_planner_choice_quality.py::test_wide_range_count_chosen_plan_is_not_far_slower if-env PGC_SKIP_TIMING=1

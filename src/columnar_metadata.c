@@ -5373,15 +5373,15 @@ PgColumnarDeleteOptions(Oid relid)
 
 /*
  * PgColumnarForgetRollup
- *		Delete a dropped rollup view's rows from pgcolumnar.rollup and
- *		pgcolumnar.rollup_group (#1376). Both are keyed by the view's OID in their
- *		first column. Before this, DROP VIEW left both behind, keyed to a dead OID
+ *		Delete a dropped rollup view's rows from pgcolumnar.rollup,
+ *		pgcolumnar.rollup_group (#1376) and pgcolumnar.rollup_leaf (#2112). All
+ *		are keyed by the view's OID in their first column. Before this, DROP VIEW left both behind, keyed to a dead OID
  *		that nothing could reach.
  */
 void
 PgColumnarForgetRollup(Oid viewOid)
 {
-	static const char *const catalogs[] = {"rollup", "rollup_group"};
+	static const char *const catalogs[] = {"rollup", "rollup_group", "rollup_leaf"};
 	int			i;
 
 	for (i = 0; i < lengthof(catalogs); i++)

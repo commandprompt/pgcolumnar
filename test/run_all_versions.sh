@@ -88,6 +88,7 @@ SUITES=(
 	corruption
 	cost_written_geometry
 	create_with_options
+	current_of
 	cursor_rewrite_in_use
 	cursor_table_in_use
 	debug_hook_privilege
@@ -140,9 +141,11 @@ SUITES=(
 	iceberg_rest_server
 	iceberg_rest_vended
 	iceberg_scan
+	import_constraints
 	import_deferred
 	import_exclusion
 	import_export_privilege
+	import_triggers
 	index_am_support
 	index_concurrently
 	index_delete_liveness
@@ -283,6 +286,7 @@ SUITES=(
 	parallel_scan_cost
 	parallel_vector_agg
 	parquet_bind_by_name
+	parquet_codec_refusal
 	parquet_count_bounds
 	parquet_encodings
 	parquet_export
@@ -341,6 +345,7 @@ SUITES=(
 	rls_direct_storage
 	rls_query_paths
 	rollup
+	rollup_partitioned
 	row_group_merge
 	row_number_giveback
 	row_triggers

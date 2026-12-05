@@ -613,6 +613,39 @@ check "on columnar, a savepoint writer's row read in a trigger's EXCEPTION block
 	"$(kept_sp_case kp_c 3 1)" "in block: read=sp, later=sp, sp not top"
 check "on columnar, the same savepoint writer's row read in an EXCEPTION block that then rolls back gives the savepoint's id, not the top transaction's or the aborted block's, and so does the row's later xmin" \
 	"$(kept_sp_case kp_c 4 -1)" "in rolled-back block: read=sp, later=sp, sp not top"
+# S9 (#2362): with one savepoint, the outermost savepoint below the top
+# transaction is the writer, so a stamp that walks up to it passes the arms
+# above. Savepoint b inside savepoint a tells them apart: each writes a heap
+# marker row, and heap gives b's id, not a's.
+psql_run "CREATE TABLE kp_nmark (t text, id int, k text);" >/dev/null
+kept_nest_case() {	# kept_nest_case TABLE ID V -> "TAG: read=b, later=b, b not a, a not top" or what differed
+	local t=$1 id=$2 v=$3 out top a b tag x row
+	out="$(sess <<SQL
+BEGIN;
+SAVEPOINT a;
+INSERT INTO kp_nmark VALUES ('$t', $id, 'A');
+SAVEPOINT b;
+INSERT INTO kp_nmark VALUES ('$t', $id, 'B');
+INSERT INTO $t VALUES ($id, $v);
+RELEASE b;
+RELEASE a;
+SELECT txid_current();
+COMMIT;
+SQL
+)"
+	top="$(grep -E '^[0-9]+$' <<<"$out" | tail -1)"
+	a="$(q "SELECT xmin FROM kp_nmark WHERE t = '$t' AND id = $id AND k = 'A';")"
+	b="$(q "SELECT xmin FROM kp_nmark WHERE t = '$t' AND id = $id AND k = 'B';")"
+	tag="$(q "SELECT tag FROM kp_log WHERE t = '$t' AND id = $id;")"; x="$(q "SELECT x FROM kp_log WHERE t = '$t' AND id = $id;")"
+	row="$(q "SELECT xmin FROM $t WHERE id = $id;")"
+	if [ -n "$a" ] && [ -n "$b" ] && [ -n "$top" ] && [ "$b" != "$a" ] && [ "$a" != "$top" ] && [ "$b" != "$top" ] \
+		&& [ "$x" = "$b" ] && [ "$row" = "$b" ]; then echo "$tag: read=b, later=b, b not a, a not top"
+	else echo "$tag: savepoint a [$a], savepoint b [$b], top [$top], read [$x], later [$row]: $(grep -m1 ERROR <<<"$out")"; fi
+}
+check "premise: on heap, the row of a writer in savepoint b inside savepoint a, read in a trigger's EXCEPTION block that counts the table, gives b's id, not a's or the top transaction's, and so does the row's later xmin" \
+	"$(kept_nest_case kp_h 5 1)" "in block: read=b, later=b, b not a, a not top"
+check "on columnar, the row of a writer in savepoint b inside savepoint a, read in a trigger's EXCEPTION block that counts the table, flushing the buffer under the block, gives b's id, not a's, the top transaction's or the block's, and so does the row's later xmin" \
+	"$(kept_nest_case kp_c 5 1)" "in block: read=b, later=b, b not a, a not top"
 
 # --- B3: the scans no other arm reads xmin through. pp_h and pp_c get the same rows
 # from the same three transactions, so heap's id:xmin digest is the oracle.

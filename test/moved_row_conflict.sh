@@ -142,6 +142,68 @@ lr() {	# lr NAME KEY -> the racer's outcome on KEY after recluster moved a late 
 check "a row committed after the snapshot and moved by recluster with older rows still fails (40001)" "$(lr lr70 70)" "40001"
 check "an old row recluster moved beside a row committed after the snapshot fails too (40001), conservatively" "$(lr lr5 5)" "40001"
 
+# ---- a kept flush's rows: the source is the writer, not the flush's block (#2360) ------
+#
+# An AFTER INSERT trigger whose EXCEPTION block counts the table flushes the writer's
+# buffer under the block (#1360), so the group's catalog row is the block's. Writer W
+# takes its id, then O takes one and stays open, then W inserts: the block's id is
+# newer than O's. A snapshot taken while O runs has xmin O, so W precedes it and the
+# block does not. compact_rewrite then moves the group. The moved rows' source must
+# be W, as heap gives: a source taken from the block's id raised a false 40001 on
+# main before #2354 (OffgridwithJD's S8 on #2354).
+psql_run "CREATE TABLE kf_note (sx text);
+CREATE FUNCTION kf_count() RETURNS trigger LANGUAGE plpgsql AS \$f\$
+DECLARE n bigint;
+BEGIN
+  BEGIN
+    EXECUTE format('SELECT count(*) FROM %I', TG_TABLE_NAME) INTO n;
+  EXCEPTION WHEN raise_exception THEN NULL;
+  END;
+  RETURN NEW;
+END \$f\$;" >/dev/null
+xid_of() { q "SELECT backend_xid FROM pg_stat_activity WHERE pid = ${1:-0}"; }
+kept() {	# kept NAME AM -> "racer outcome|row 302's count:min(v)"; sets kf_w kf_o kf_blk kf_sx kf_c0
+	local t=$1 am=$2 gate gate_pid w w_pid o o_pid
+	fresh "$t" "$am"
+	psql_run "CREATE TRIGGER kf AFTER INSERT ON $t FOR EACH ROW EXECUTE FUNCTION kf_count(); TRUNCATE kf_note;" >/dev/null
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
+		-c "SELECT pg_advisory_lock(2360); SET application_name = 'kf_gate'; SELECT pg_sleep(600);" >/dev/null 2>&1 &
+	gate=$!
+	gate_pid="$(wait_for_app kf_gate)"
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq -v ON_ERROR_STOP=1 \
+		-c "BEGIN; SELECT txid_current(); SET application_name = 'kf_w'; SELECT pg_advisory_lock_shared(2360);
+		    INSERT INTO $t SELECT g, g FROM generate_series(301, 310) g; COMMIT;" >/dev/null 2>&1 &
+	w=$!
+	w_pid="$(wait_for_app kf_w)"; kf_w="$(xid_of "$w_pid")"
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
+		-c "BEGIN; SELECT txid_current(); SET application_name = 'kf_o'; SELECT pg_sleep(600);" >/dev/null 2>&1 &
+	o=$!
+	o_pid="$(wait_for_app kf_o)"; kf_o="$(xid_of "$o_pid")"
+	q "SELECT pg_terminate_backend(${gate_pid:-0})" >/dev/null
+	wait "$gate" 2>/dev/null
+	wait "$w"
+	kf_blk=""
+	[ "$am" = pgcolumnar ] && kf_blk="$(q "SELECT max(xmin::text::bigint) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('$t')")"
+	psql_run "DELETE FROM $t WHERE id BETWEEN 305 AND 310;" >/dev/null
+	kf_c0="$(q "SELECT ctid FROM $t WHERE id = 302")"
+	echo "$(race "$t" 'REPEATABLE READ' "INSERT INTO $t VALUES (302, 0) ON CONFLICT DO NOTHING" \
+		"INSERT INTO kf_note SELECT backend_xmin FROM pg_stat_activity WHERE application_name = 'mrc_snap';;$(rewrite_of "$am" compact "$t")")|$(q "SELECT count(*) || ':' || min(v) FROM $t WHERE id = 302")" > "$PGC_WORKDIR/kept_$t.out"
+	kf_sx="$(q "SELECT sx FROM kf_note")"
+	q "SELECT pg_terminate_backend(${o_pid:-0})" >/dev/null
+	wait "$o" 2>/dev/null
+}
+kept kh heap; kh_got="$(cat "$PGC_WORKDIR/kept_kh.out")"
+check "heap control (kept flush): a concurrent VACUUM does not make DO NOTHING on a row from a kept flush fail" "$kh_got" "ok|1:302"
+kept kc pgcolumnar; kc_got="$(cat "$PGC_WORKDIR/kept_kc.out")"
+check "premise (kept flush): the writer took its id before a transaction still running at the snapshot, and the flush's block took a newer one (writer < snapshot xmin <= that transaction < block)" \
+	"$(if [ -n "$kf_w" ] && [ -n "$kf_sx" ] && [ -n "$kf_o" ] && [ -n "$kf_blk" ] \
+		&& [ "$kf_w" -lt "$kf_sx" ] && [ "$kf_sx" -le "$kf_o" ] && [ "$kf_o" -lt "$kf_blk" ]; then echo ordered
+		else echo "writer [$kf_w], snapshot xmin [$kf_sx], open [$kf_o], block [$kf_blk]"; fi)" "ordered"
+check "premise (kept flush): compact_rewrite moved row 302 to a new row number" \
+	"$([ -n "$kf_c0" ] && [ "$(q "SELECT ctid FROM kc WHERE id = 302")" != "$kf_c0" ] && echo moved || echo "not moved: $kf_c0")" "moved"
+check "REPEATABLE READ: DO NOTHING on a row from a kept flush that compact_rewrite moved skips, as heap does, though the flush's block took its id after the snapshot's xmin" \
+	"$kc_got" "ok|1:302"
+
 # ---- merge_small_groups moves rows too (#2254) -------------------------------------------
 #
 # 600 autocommit single-row INSERTs make 600 small groups; VACUUM marks them
