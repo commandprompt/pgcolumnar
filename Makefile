@@ -63,24 +63,37 @@ ISOLATION_OPTS = --inputdir=test/isolation
 
 # Optional compression codecs. lz4 and zstd are linked when the system
 # development libraries are present (detected with pkg-config); otherwise
-# those codecs are compiled out cleanly and requests for them fall back to a
-# codec that is built in (spec 5). pglz is always available from PostgreSQL.
+# those codecs are compiled out cleanly. A columnar table that asks for one then
+# stores its chunks uncompressed (spec 5), and a Parquet, Arrow or chunk read that
+# needs one is refused with SQLSTATE 0A000. pglz is always available from
+# PostgreSQL. `make PGC_WITHOUT_LZ4=1` or `make PGC_WITHOUT_ZSTD=1` leaves one
+# out even when it is installed, as CI's steps without them do (#2385).
+#
+# THE MACROS ARE THE EXTENSION'S OWN, PGC_HAVE_LZ4 AND PGC_HAVE_ZSTD. PostgreSQL's
+# HAVE_LIBLZ4 and HAVE_LIBZSTD are defined in pg_config.h on every server built
+# --with-lz4/--with-zstd, so a source testing them compiled the codec in whatever
+# pkg-config found, and with no -lzstd the loader resolved the calls from the
+# postgres binary's own libzstd. Never test those names in the sources.
 PKG_CONFIG ?= pkg-config
 
+ifneq ($(PGC_WITHOUT_LZ4),1)
 ifeq ($(shell $(PKG_CONFIG) --exists liblz4 && echo yes),yes)
-PG_CPPFLAGS += -DHAVE_LIBLZ4 $(shell $(PKG_CONFIG) --cflags liblz4)
+PG_CPPFLAGS += -DPGC_HAVE_LZ4 $(shell $(PKG_CONFIG) --cflags liblz4)
 SHLIB_LINK += $(shell $(PKG_CONFIG) --libs liblz4)
 endif
+endif
 
+ifneq ($(PGC_WITHOUT_ZSTD),1)
 ifeq ($(shell $(PKG_CONFIG) --exists libzstd && echo yes),yes)
-PG_CPPFLAGS += -DHAVE_LIBZSTD $(shell $(PKG_CONFIG) --cflags libzstd)
+PG_CPPFLAGS += -DPGC_HAVE_ZSTD $(shell $(PKG_CONFIG) --cflags libzstd)
 SHLIB_LINK += $(shell $(PKG_CONFIG) --libs libzstd)
+endif
 endif
 
 # libbrotlidec, for reading BROTLI-compressed Parquet pages (#2124). Optional
 # like lz4 and zstd: linked when pkg-config finds it, and left out with
 # `make PGC_WITHOUT_BROTLI=1`, as CI's leg without the optional libraries does.
-# PostgreSQL has no brotli macro, so the extension defines its own. Without it,
+# PostgreSQL has no brotli macro; the extension defines its own, as for lz4 and zstd. Without it,
 # a BROTLI column is refused by name with SQLSTATE 0A000.
 ifneq ($(PGC_WITHOUT_BROTLI),1)
 ifeq ($(shell $(PKG_CONFIG) --exists libbrotlidec && echo yes),yes)
