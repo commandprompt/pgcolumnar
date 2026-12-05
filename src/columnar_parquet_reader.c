@@ -90,9 +90,6 @@
 #include "utils/typcache.h"
 #include "utils/uuid.h"
 
-#ifdef HAVE_LIBZ
-#include <zlib.h>
-#endif
 #ifdef PGC_HAVE_ZSTD
 #include <zstd.h>
 #endif

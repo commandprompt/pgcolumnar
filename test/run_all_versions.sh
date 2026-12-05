@@ -405,6 +405,7 @@ SUITES=(
 	wal_envelope
 	write_fsst_compressed
 	write_minmax_fastpath
+	zlib_optional
 	zonemap_boundaries
 	zonemap_cost
 	zonemap_estimate_sample

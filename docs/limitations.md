@@ -2289,8 +2289,10 @@ table at its current snapshot. It has these limits:
 - Manifests and manifest lists may use the Avro codec `null`, `deflate`,
   `snappy` or `zstandard`. Java Iceberg writes `zstd` or `snappy` manifests when
   the table property `write.manifest.compression-codec` asks for them.
-  `zstandard` needs a build with libzstd. A build without it refuses such a file
-  with SQLSTATE 0A000, and the message names the codec and the file.
+  `zstandard` needs a build with libzstd, and `deflate` needs a build with
+  zlib. A build without the library refuses such a file with SQLSTATE 0A000,
+  and the message names the codec and the file. A gzip-compressed metadata file
+  also needs zlib, and is refused the same way without it.
 - The reader refuses `bzip2` and `xz` the same way. pyiceberg can write `bzip2`
   manifests, but Java Iceberg does not offer it. Rewrite such a table with `gzip`
   (deflate) or no compression to read it here.
