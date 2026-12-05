@@ -528,3 +528,15 @@
 17 test_import_constraints.py::test_import_into_a_not_enforced_check_stores_both_rows[parquet]
 17 test_import_constraints.py::test_import_into_a_not_valid_not_null_refuses_the_bad_row[arrow]
 17 test_import_constraints.py::test_import_into_a_not_valid_not_null_refuses_the_bad_row[parquet]
+
+# Iceberg nested columns (#2118): the Garage arms run only with PGC_S3_INTEGRATION_ENDPOINT set.
+15 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+16 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+17 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+18 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+19 test_iceberg_nested.py::test_integration_garage_scan unless-env PGC_S3_INTEGRATION_ENDPOINT
+15 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+16 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+17 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+18 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+19 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
