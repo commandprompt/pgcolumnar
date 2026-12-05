@@ -1005,7 +1005,7 @@ check_text "the partition indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a
 # deadlock_timeout before the hold ended, its own check ran after the build began waiting,
 # and the verb failed. If it took its snapshot after the build's validate transaction ended,
 # there was no cycle at all. So the verb's session sets deadlock_timeout far past the hold and
-# reads it back, and the premise requires the build to be still held once the verb waits.
+# reads it back, and the first check requires the build to be still held once the verb waits.
 rwcic() {	# rwcic TABLE VERB_SQL -> held|verb waiting|still held|verb's deadlock_timeout|build|validity|verb|live rows before|after
 	local t="$1" tok before h1 w1 h2 dt
 	before="$(q "SELECT count(*) FROM $t")"
@@ -1030,7 +1030,7 @@ for verb in compact_rewrite recluster; do
 		recluster) sql="SELECT pgcolumnar.recluster('rw_$verb', 'v');" ;;
 	esac
 	RW="$(rwcic "rw_$verb" "$sql")"
-	check "premise: the build is held in validate while a $verb run by hand waits for the table's lock" \
+	check "a $verb run by hand waits for the table's lock while the build is still held in validate, with the verb's deadlock_timeout read back as 1min" \
 		"$(cut -d'|' -f1-4 <<<"$RW")" "held|waiting|held|1min"
 	check "a $verb run by hand during a concurrent build deadlocks with it: the build fails (40P01) and leaves its index invalid, and the $verb succeeds" \
 		"$(cut -d'|' -f5-7 <<<"$RW")" "40P01|rw_${verb}_i:false|ok"

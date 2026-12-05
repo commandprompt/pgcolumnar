@@ -1437,7 +1437,8 @@ VERBS = ["compact_rewrite", "recluster"]
 @pytest.mark.parametrize("verb", VERBS)
 def test_rewrite_during_build_waits(ic, expect, verb):
     expect.text("|".join(ic[("rw", verb)][0:4]), "held|waiting|held|1min",
-                f"premise: the build is held in validate while a {verb} run by hand waits for the table's lock")
+                f"a {verb} run by hand waits for the table's lock while the build is still held in validate, "
+                f"with the verb's deadlock_timeout read back as 1min")
 
 
 @pytest.mark.parametrize("verb", VERBS)
