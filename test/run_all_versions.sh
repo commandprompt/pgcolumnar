@@ -405,7 +405,8 @@ SUITES=(
 	write_minmax_fastpath
 	zonemap_boundaries
 	zonemap_cost
-	zonemap_estimate_sample)
+	zonemap_estimate_sample
+	zstd_lz4_optional)
 
 
 # ---------------------------------------------------------------------------

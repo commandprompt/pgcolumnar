@@ -1126,6 +1126,19 @@ true until the next version shipped.
   later row group had committed. It failed with 23505, and if the other
   transaction then rolled back, the key was lost. A new suite,
   `dirty_fetch_xid`, compares 34 scenarios with heap.
+- A build can leave out zstd or lz4 on a server that has them (#2385). The
+  sources tested PostgreSQL's `HAVE_LIBZSTD` and `HAVE_LIBLZ4`, which
+  `pg_config.h` defines on every server configured `--with-zstd`/`--with-lz4`,
+  so the codecs were compiled in even when pkg-config could not find the
+  libraries; the module then took the functions from the postgres binary's own
+  libzstd. The Makefile now defines the extension's own `PGC_HAVE_ZSTD` and
+  `PGC_HAVE_LZ4`, and `make PGC_WITHOUT_ZSTD=1` or `PGC_WITHOUT_LZ4=1` leaves
+  each out. Without the library, a table asking for the codec is stored
+  uncompressed, and a chunk, Parquet column, Parquet export, Arrow body or
+  `zstandard` Avro file (#2384) that needs it is refused with 0A000. The Arrow refusal no longer names
+  `columnar.import_arrow`, which `read_arrow` also reached. One PG 18 step per
+  library in each of the pytest and suites jobs runs the new suite against a
+  build without it; the steps without libzstd also run the Avro codec suite.
 - A bulk `DELETE` or `UPDATE` over many columnar partitions no longer runs the
   server out of lock table (#2371). Each storage held up to
   `pgcolumnar.row_lock_buckets` (1024) row-identity locks to commit, so 14

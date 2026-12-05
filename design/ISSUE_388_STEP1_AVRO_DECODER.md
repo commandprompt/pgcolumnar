@@ -45,7 +45,8 @@ own encoder agreeing with itself, which is the property the review required.
    compressed codec our target writers emit" - for pyiceberg the compressed one
    is not optional). Deflate is raw DEFLATE (RFC 1951), which zlib inflates with
    `windowBits = -15`. **zlib and zstd are already linked** (Makefile
-   `HAVE_LIBZSTD`, and zlib for the Parquet GZIP codec), so the plan's "costs us
+   `HAVE_LIBZSTD` at the time, now the extension's own `PGC_HAVE_ZSTD` (#2385), and
+   zlib for the Parquet GZIP codec), so the plan's "costs us
    nothing beyond wiring" holds.
 3. **Decode against the embedded schema, not a hardcoded struct.** Confirmed
    sound and necessary: the file's `avro.schema` metadata is the full

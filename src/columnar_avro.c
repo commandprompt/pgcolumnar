@@ -19,7 +19,7 @@
 #include "postgres.h"
 
 #include <zlib.h>
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 #include <zstd.h>
 #endif
 
@@ -1470,7 +1470,7 @@ av_snappy(const uint8 *in, int64 inlen, int64 *outlen, const char *path)
 	return (uint8 *) out.data;
 }
 
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 /*
  * The Avro "zstandard" codec (#2124): one or more zstd frames.
  *
@@ -1642,7 +1642,7 @@ av_read_ocf(const uint8 *buf, int64 len, const char *path, Size elemsize,
 		kind = AV_CODEC_DEFLATE;
 	else if (strcmp(codec, "snappy") == 0)
 		kind = AV_CODEC_SNAPPY;
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 	else if (strcmp(codec, "zstandard") == 0)
 		kind = AV_CODEC_ZSTD;
 #endif
@@ -1653,7 +1653,7 @@ av_read_ocf(const uint8 *buf, int64 len, const char *path, Size elemsize,
 				 errmsg("columnar: Avro file \"%s\" uses codec \"%s\", which this build cannot decode",
 						path, codec),
 				 errhint("This build decodes the Avro codecs null, deflate and snappy%s.",
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 						 ", zstandard"
 #else
 						 "; zstandard needs a build with libzstd"
@@ -1700,7 +1700,7 @@ av_read_ocf(const uint8 *buf, int64 len, const char *path, Size elemsize,
 				dfree = av_inflate(block, bsize, &dlen);
 			else if (kind == AV_CODEC_SNAPPY)
 				dfree = av_snappy(block, bsize, &dlen, path);
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 			else if (kind == AV_CODEC_ZSTD)
 				dfree = av_zstd(block, bsize, &dlen, path);
 #endif
