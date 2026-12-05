@@ -87,6 +87,8 @@ v["AS_DANG"] = fn(ms((v["T1"] + v["T2"]) // 2))
 v["AS_SKEW1"] = fn(ms(v["T1"] + 2500))
 v["AS_SKEW2"] = fn(ms(v["T1"] + 3500))
 v["AS_S1"] = fn(ms(v["T1"]))
+v["W_S2"] = fn(ms(v["T2"]))[:-3]
+v["W_S2P14"] = fn(ms(v["T2"]) + 14 * 3600 * 1000000)[:-3]
 v["Z_S1"] = iso(v["T1"])
 v["Z_S2"] = iso(v["T2"])
 v["Z_S2M7"] = iso(v["T2"], -7 * 60)
@@ -246,6 +248,14 @@ check "D1: a positional bigint picks snapshot_id and a positional timestamptz pi
 check "D1: as_of takes a date, a timestamp and a timestamptz (each in the future reads S4)" \
 	"$(ids "$(scan "$TT" "as_of => date '2100-01-01'") AS t(id bigint)") $(ids "$(scan "$TT" "as_of => timestamp '2100-01-01 00:00'") AS t(id bigint)") $(ids "$(scan "$TT" "as_of => timestamptz '2100-01-01 00:00+00'") AS t(id bigint)")" \
 	"$IDS_S4 $IDS_S4 $IDS_S4"
+# T2 (jdatcmd on #2113): a timestamp (or date) as_of is wall time in the session's
+# TimeZone, converted by core before the call. At +14 h, S2's UTC wall time is the
+# instant 14 h before S2, before S1 (22023); the same wall time 14 h later is S2's
+# instant exactly. The inverted direction reads S4 for both.
+KIRI="SET timezone = 'Pacific/Kiritimati';"
+check "D1: under TimeZone Pacific/Kiritimati a timestamp as_of is wall time there: S2's UTC wall time is 14 h before S2 (22023), and 14 h later reads S2" \
+	"$(state "$KIRI SELECT * FROM $(scan "$TT" "as_of => timestamp '$W_S2'") AS t(id bigint)") $(rows "$KIRI SELECT string_agg(id::text, ',' ORDER BY id) FROM $(scan "$TT" "as_of => timestamp '$W_S2P14'") AS t(id bigint)")" \
+	"22023 $IDS_S2"
 check "D1: two named selectors are 42883 while either alone reads" \
 	"$(state "SELECT * FROM pgcolumnar.iceberg_scan('$TT', snapshot_id => $S1, ref => 'v1') AS t(id bigint)") $(ids "$(scan "$TT" "ref => 'v1'") AS t(id bigint)")" \
 	"42883 $IDS_S1"
@@ -361,10 +371,15 @@ check "dangling: snapshot_id S1 is refused (42704) with an expired detail" \
 check "a NULL selector with a path is refused (22004) for each of the three forms" \
 	"$(state "SELECT * FROM $(scan "$TT" "snapshot_id => NULL::bigint") AS t(id bigint)") $(state "SELECT * FROM $(scan "$TT" "as_of => NULL::timestamptz") AS t(id bigint)") $(state "SELECT * FROM $(scan "$TT" "ref => NULL::text") AS t(id bigint)")" \
 	"22004 22004 22004"
-# A38 (P1): the selector's NULL check runs before the path's
-check "a NULL metadata_path with each selector returns zero rows" \
-	"$(rows "SELECT count(*) FROM pgcolumnar.iceberg_scan(NULL, snapshot_id => $S1) AS t(id bigint)") $(rows "SELECT count(*) FROM pgcolumnar.iceberg_scan(NULL, as_of => '$AS_S1') AS t(id bigint)") $(rows "SELECT count(*) FROM pgcolumnar.iceberg_scan(NULL, ref => 'v1') AS t(id bigint)")" \
-	"0 0 0"
+# A38 (P1): the selector's NULL check runs before the path's. Only a NULL selector
+# can tell the order apart, so each form is read with a NULL selector as well: a
+# NULL path wins and gives zero rows, as a STRICT function would.
+nullpath=""
+for sel in "snapshot_id => $S1" "as_of => '$AS_S1'" "ref => 'v1'" \
+	"snapshot_id => NULL::bigint" "as_of => NULL::timestamptz" "ref => NULL::text"; do
+	nullpath="$nullpath $(rows "SELECT count(*) FROM pgcolumnar.iceberg_scan(NULL, $sel) AS t(id bigint)")"
+done
+check "a NULL metadata_path with each selector, a NULL selector too, returns zero rows" "${nullpath# }" "0 0 0 0 0 0"
 # A30: liveness
 check "nomlist: snapshot_id S1 is refused (58P01) with a context naming the snapshot" \
 	"$(refused "SELECT * FROM $(scan "$(vpath nomlist)" "snapshot_id => $S1") AS t(id bigint)" 58P01 CONTEXT "$S1")" \
@@ -495,7 +510,10 @@ check "FDW: as_of refuses out-of-range fields (HV024) and accepts 2024-02-29" \
 # A36: the offset added instead of subtracted lands 14 h before S2, before S1
 check "FDW: as_of at S2's instant written with -07:00 reads S2, as its Z form does" \
 	"$(ids f_m7) / $(ids f_z)" "$IDS_S2 / $IDS_S2"
-# A37: a guard; the parse reads no session setting
+# A37, a CONTROL (T1, jdatcmd on #2113): strict ISO with an explicit offset names
+# one instant under every DateStyle, TimeZone and abbreviation set even to core's
+# timestamptz_in, so this cannot kill a GUC-reading parse. A33 (date orders) and
+# A34 (zone names, abbreviations) are what kill it.
 gucs=""
 for ds in "ISO, MDY" "ISO, DMY" "ISO, YMD"; do
 	for tz in UTC Pacific/Kiritimati; do
@@ -505,7 +523,7 @@ for ds in "ISO, MDY" "ISO, DMY" "ISO, YMD"; do
 		done
 	done
 done
-check "FDW: as_of at S2's instant with +05:30 reads S2 under 3 DateStyles, 2 TimeZones and 2 abbreviation sets" \
+check "control: FDW as_of at S2's instant with +05:30 reads S2 under 3 DateStyles, 2 TimeZones and 2 abbreviation sets" \
 	"${gucs# }" "$(for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do printf '%s ' "$IDS_S2"; done | sed 's/ $//')"
 
 # ==== D3: pinning ====================================================================
@@ -600,15 +618,22 @@ if [ -n "${PGC_S3_INTEGRATION_ENDPOINT:-}" ] && [ -f "$MODDIR/pgcolumnar_objstor
 			curl -sS -o /dev/null -X DELETE "$RURI/v1/namespaces/$RNS/tables/tt" 2>/dev/null
 			curl -sS -o /dev/null -X DELETE "$RURI/v1/namespaces/$RNS" 2>/dev/null
 		else
-			echo "note: PGC_ICEBERG_REST_INTEGRATION_URI unset; the real REST catalog arm is not run"
+			echo "note: PGC_ICEBERG_REST_INTEGRATION_URI is unset; the real REST catalog arm is not run"
 		fi
 		s3cli s3 rm --recursive --only-show-errors "s3://$IB/$IRUN/" >/dev/null 2>&1 \
 			|| echo "note: could not remove s3://$IB/$IRUN/"
 	else
 		echo "note: integration endpoint set but the upload or the restart failed; the integration arms are not run"
 	fi
+elif [ -z "${PGC_S3_INTEGRATION_ENDPOINT:-}" ]; then
+	# departure 5 on #2113: say which variable is missing for each arm
+	if [ -n "${PGC_ICEBERG_REST_INTEGRATION_URI:-}" ]; then
+		echo "note: PGC_S3_INTEGRATION_ENDPOINT is unset; the real-S3 arm and the real REST catalog arm (which also needs it) are not run"
+	else
+		echo "note: PGC_S3_INTEGRATION_ENDPOINT and PGC_ICEBERG_REST_INTEGRATION_URI are unset; the integration arms are not run"
+	fi
 else
-	echo "note: PGC_S3_INTEGRATION_ENDPOINT unset (or no object-store module); the integration arms are not run"
+	echo "note: pgcolumnar_objstore.so is not installed; the integration arms are not run"
 fi
 
 pgc_summary

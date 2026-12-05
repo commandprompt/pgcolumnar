@@ -17,6 +17,22 @@ true until the next version shipped.
 ## [Unreleased]
 
 ### Added
+- Iceberg time travel (#2113). `iceberg_scan`, `iceberg_data_files` and both
+  forms of `iceberg_rest_scan` gain three overloads each, whose last argument
+  picks the snapshot: `snapshot_id bigint`, `as_of timestamptz` (the
+  `snapshot-log` entry with the greatest time at or before it, the first on a
+  tie) or `ref text` (a branch or tag; `main` is synthesized for a v1 table).
+  The existing forms are unchanged. A snapshot id, a time and a tag bind
+  columns through the snapshot's own schema; a branch binds the current
+  schema, as Spark and Iceberg Java do. The `pgcolumnar_iceberg` foreign table
+  takes the same three as options, at most one, and refuses two or a bad value
+  with HV024 on CREATE and ALTER. Its `as_of` accepts only a strict ISO 8601
+  instant with an explicit offset, or `infinity`, so a stored option names the
+  same instant under every DateStyle, TimeZone and abbreviation set. A foreign
+  scan resolves the snapshot once at its start and pins it, and its partition
+  and metrics pruning bind through the pinned schema. New
+  `iceberg_snapshots(path)` and `iceberg_refs(path)` list what a selector can
+  name. The upgrade script from 1.0-alpha4 adds the 14 functions.
 - The Parquet reader decodes BROTLI-compressed pages when the build links
   libbrotlidec (#2124). The Makefile finds it with pkg-config, as it finds lz4
   and zstd, and `make PGC_WITHOUT_BROTLI=1` leaves it out. A page is

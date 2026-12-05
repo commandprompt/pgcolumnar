@@ -79,6 +79,7 @@ typedef enum IceTemporalKind
 typedef struct IceFdwState
 {
 	char	   *metadata_path;
+	PgColumnarIceSnapshotSel pin;	/* the snapshot and schema, pinned in Begin */
 	TupleDesc	tupdesc;
 	Tuplestorestate *tupstore;
 	TupleTableSlot *readslot;	/* minimal-tuple slot to drain the tuplestore */
@@ -282,6 +283,103 @@ ice_fdw_get_option(Oid foreigntableid, const char *name)
 	return NULL;
 }
 
+/*
+ * The time-travel options (#2113): snapshot_id, as_of and ref, at most one.
+ * Shared by the validator and by every read, which parse the stored text the
+ * same way: a strict base-10 int64, and the strict as_of grammar of
+ * PgColumnarIcebergParseAsOf, which reads no session setting (DateStyle,
+ * TimeZone, timezone_abbreviations) and no clock, so one foreign table names one
+ * snapshot in every session.
+ */
+static bool
+ice_fdw_parse_int64(const char *s, int64 *out)
+{
+	const char *p = s;
+	bool		neg = false;
+	uint64		v = 0;
+
+	if (*p == '-')
+	{
+		neg = true;
+		p++;
+	}
+	if (*p == '\0')
+		return false;
+	for (; *p; p++)
+	{
+		int			dgt;
+
+		if (*p < '0' || *p > '9')
+			return false;
+		dgt = *p - '0';
+		if (v > (PG_UINT64_MAX - dgt) / 10)
+			return false;
+		v = v * 10 + dgt;
+		if (v > (uint64) PG_INT64_MAX + (neg ? 1 : 0))
+			return false;
+	}
+	if (neg)
+		*out = (v == (uint64) PG_INT64_MAX + 1) ? PG_INT64_MIN : -(int64) v;
+	else
+		*out = (int64) v;
+	return true;
+}
+
+/*
+ * Fill *sel from a foreign table's option list; true when a selector option is
+ * present. Raises HV024 for two selectors or a value that does not parse.
+ */
+static bool
+ice_fdw_selector(List *options, PgColumnarIceSnapshotSel *sel)
+{
+	ListCell   *lc;
+	const char *first = NULL;
+
+	memset(sel, 0, sizeof(*sel));
+	sel->kind = PGC_ICE_SEL_CURRENT;
+	foreach(lc, options)
+	{
+		DefElem    *def = (DefElem *) lfirst(lc);
+		const char *val;
+
+		if (strcmp(def->defname, "snapshot_id") != 0 &&
+			strcmp(def->defname, "as_of") != 0 &&
+			strcmp(def->defname, "ref") != 0)
+			continue;
+		if (first != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+					 errmsg("a pgcolumnar_iceberg foreign table takes at most one of snapshot_id, as_of and ref"),
+					 errdetail("Both \"%s\" and \"%s\" are set.", first, def->defname)));
+		first = def->defname;
+		val = defGetString(def);
+		if (strcmp(def->defname, "snapshot_id") == 0)
+		{
+			sel->kind = PGC_ICE_SEL_SNAPSHOT_ID;
+			if (!ice_fdw_parse_int64(val, &sel->snapshot_id))
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+						 errmsg("invalid value for option \"snapshot_id\": \"%s\"", val),
+						 errhint("A snapshot id is a base-10 64-bit integer, as iceberg_snapshots lists it.")));
+		}
+		else if (strcmp(def->defname, "as_of") == 0)
+		{
+			sel->kind = PGC_ICE_SEL_AS_OF;
+			if (!PgColumnarIcebergParseAsOf(val, &sel->as_of))
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+						 errmsg("invalid value for option \"as_of\": \"%s\"", val),
+						 errhint("Write an ISO 8601 instant with an explicit offset, YYYY-MM-DDThh:mm[:ss[.ffffff]] followed by Z or +hh:mm, or infinity.")));
+		}
+		else
+		{
+			sel->kind = PGC_ICE_SEL_REF;
+			sel->ref = val;
+		}
+	}
+	return first != NULL;
+}
+
 /* ------------------------------------------------------------------ planner */
 
 static void
@@ -290,6 +388,7 @@ icefdwGetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 {
 	char	   *mdpath = ice_fdw_get_option(foreigntableid, "metadata_path");
 	int64		est = 0;
+	PgColumnarIceSnapshotSel sel;
 
 	/*
 	 * Estimate from the manifests the scan reads anyway: the sum of the live
@@ -317,8 +416,15 @@ icefdwGetForeignRelSize(PlannerInfo *root, RelOptInfo *baserel,
 		set_baserel_size_estimates(root, baserel);
 		return;
 	}
+	/*
+	 * The selector is resolved here for the estimate only (#2113). Nothing the
+	 * planner resolves reaches the scan: metadata_path may be a symlink or an
+	 * object key that is replaced between planning and execution, and a cached
+	 * generic plan makes that gap long, so BeginForeignScan resolves again.
+	 */
+	(void) ice_fdw_selector(GetForeignTable(foreigntableid)->options, &sel);
 	if (mdpath != NULL)
-		est = PgColumnarIcebergEstimateRows(mdpath);
+		est = PgColumnarIcebergEstimateRows(mdpath, &sel);
 	baserel->tuples = (est > 0) ? (double) est : 1.0;
 	set_baserel_size_estimates(root, baserel);
 }
@@ -1503,15 +1609,29 @@ icefdwBeginForeignScan(ForeignScanState *node, int eflags)
 						RelationGetRelationName(rel))));
 
 	/*
+	 * Resolve the time-travel option (#2113), or the current snapshot, ONCE,
+	 * and pin the result as a concrete (snapshot id, schema id). Every metadata
+	 * read below, and the scan itself, selects by that pin, so if the file
+	 * behind metadata_path changes during the scan a later read gets the same
+	 * snapshot and schema or fails; it never mixes two table states.
+	 */
+	{
+		PgColumnarIceSnapshotSel sel;
+
+		(void) ice_fdw_selector(GetForeignTable(RelationGetRelid(rel))->options, &sel);
+		PgColumnarIcebergPinSnapshot(st->metadata_path, NULL, &sel, &st->pin);
+	}
+
+	/*
 	 * Refuse a column type the reader refuses for every file of the field's
 	 * current type before any pruning below, so the answer does not depend on
 	 * which files a filter prunes (#2190).
 	 */
-	PgColumnarIcebergCheckColumnTypes(st->metadata_path, NULL, tupdesc,
+	PgColumnarIcebergCheckColumnTypes(st->metadata_path, &st->pin, NULL, tupdesc,
 									  RelationGetRelationName(rel));
 
 	/* the identity-partition -> column map, and the current spec id */
-	PgColumnarIcebergIdentityPartMap(st->metadata_path, NULL, tupdesc,
+	PgColumnarIcebergIdentityPartMap(st->metadata_path, &st->pin, NULL, tupdesc,
 									 &st->partAttno, &st->npart, &st->specid);
 
 	partMask = (bool *) palloc0(sizeof(bool) * tupdesc->natts);
@@ -1544,7 +1664,7 @@ icefdwBeginForeignScan(ForeignScanState *node, int eflags)
 
 	/* metrics pruning: min/max over int/bool columns, keyed by field id */
 	{
-		int		   *attFieldId = PgColumnarIcebergColumnFieldIds(st->metadata_path,
+		int		   *attFieldId = PgColumnarIcebergColumnFieldIds(st->metadata_path, &st->pin,
 																 NULL, tupdesc);
 
 		st->metricQuals = ice_fdw_metric_quals(node, tupdesc, attFieldId);
@@ -1558,7 +1678,7 @@ icefdwBeginForeignScan(ForeignScanState *node, int eflags)
 		int			bcount;
 		int32		bspec;
 
-		PgColumnarIcebergBucketMap(st->metadata_path, NULL, tupdesc,
+		PgColumnarIcebergBucketMap(st->metadata_path, &st->pin, NULL, tupdesc,
 								   &bpos, &battno, &bn, &bcount, &bspec);
 		st->bucketQuals = ice_fdw_bucket_quals(node, tupdesc, bpos, battno, bn, bcount);
 	}
@@ -1571,7 +1691,7 @@ icefdwBeginForeignScan(ForeignScanState *node, int eflags)
 		int			tcount;
 		int32		tspec;
 
-		PgColumnarIcebergTruncateMap(st->metadata_path, NULL, tupdesc,
+		PgColumnarIcebergTruncateMap(st->metadata_path, &st->pin, NULL, tupdesc,
 									 &tpos, &tattno, &tw, &tcount, &tspec);
 		st->truncQuals = ice_fdw_trunc_quals(node, tupdesc, tpos, tattno, tw, tcount);
 	}
@@ -1583,7 +1703,7 @@ icefdwBeginForeignScan(ForeignScanState *node, int eflags)
 		int			dcount;
 		int32		dspec;
 
-		PgColumnarIcebergDayMap(st->metadata_path, NULL, tupdesc,
+		PgColumnarIcebergDayMap(st->metadata_path, &st->pin, NULL, tupdesc,
 								&dpos, &dattno, &dcount, &dspec);
 		st->dayQuals = ice_fdw_day_quals(node, tupdesc, dpos, dattno, dcount);
 	}
@@ -1609,7 +1729,7 @@ icefdwBeginForeignScan(ForeignScanState *node, int eflags)
 			int			tcount;
 			int32		tspec;
 
-			PgColumnarIcebergTemporalMap(st->metadata_path, NULL, tupdesc,
+			PgColumnarIcebergTemporalMap(st->metadata_path, &st->pin, NULL, tupdesc,
 										 kinds[ki].name, &tpos, &tattno,
 										 &tcount, &tspec);
 			st->temporalQuals = list_concat(st->temporalQuals,
@@ -1643,7 +1763,8 @@ icefdwIterateForeignScan(ForeignScanState *node)
 							 st->bucketQuals != NIL || st->truncQuals != NIL ||
 							 st->dayQuals != NIL || st->temporalQuals != NIL);
 
-		st->filesPruned = PgColumnarIcebergScanCore(st->metadata_path, st->tupdesc,
+		st->filesPruned = PgColumnarIcebergScanCore(st->metadata_path, &st->pin,
+													st->tupdesc,
 													NULL, st->tupstore,
 													prune ? ice_fdw_file_excludes : NULL,
 													st, st->needTop,
@@ -1729,6 +1850,7 @@ pgcolumnar_iceberg_fdw_validator(PG_FUNCTION_ARGS)
 	List	   *options = untransformRelOptions(PG_GETARG_DATUM(0));
 	Oid			catalog = PG_GETARG_OID(1);
 	ListCell   *lc;
+	PgColumnarIceSnapshotSel sel;
 
 	foreach(lc, options)
 	{
@@ -1736,12 +1858,15 @@ pgcolumnar_iceberg_fdw_validator(PG_FUNCTION_ARGS)
 
 		if (catalog == ForeignTableRelationId)
 		{
-			if (strcmp(def->defname, "metadata_path") != 0)
+			if (strcmp(def->defname, "metadata_path") != 0 &&
+				strcmp(def->defname, "snapshot_id") != 0 &&
+				strcmp(def->defname, "as_of") != 0 &&
+				strcmp(def->defname, "ref") != 0)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 						 errmsg("invalid option \"%s\" for a pgcolumnar_iceberg foreign table",
 								def->defname),
-						 errhint("Valid table option: metadata_path.")));
+						 errhint("Valid table options: metadata_path, and at most one of snapshot_id, as_of and ref.")));
 		}
 		else if (def->defname != NULL)
 			ereport(ERROR,
@@ -1749,5 +1874,12 @@ pgcolumnar_iceberg_fdw_validator(PG_FUNCTION_ARGS)
 					 errmsg("invalid option \"%s\" for pgcolumnar_iceberg",
 							def->defname)));
 	}
+
+	/*
+	 * The whole list, which on ALTER is the merged result, so ALTER ... ADD
+	 * cannot add a second selector either (#2113).
+	 */
+	if (catalog == ForeignTableRelationId)
+		(void) ice_fdw_selector(options, &sel);
 	PG_RETURN_VOID();
 }

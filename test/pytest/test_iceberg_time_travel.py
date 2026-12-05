@@ -56,7 +56,7 @@ def _cell(v):
 
 
 def _run(dsn, sql, setup=()):
-    """-> ("rows", [first column of each row]) or ("error", exc)."""
+    """-> ("rows", [first column of each row]) or ("raised", exc)."""
     try:
         with psycopg.connect(dsn, autocommit=True) as conn:
             for s in setup:
@@ -64,14 +64,14 @@ def _run(dsn, sql, setup=()):
             cur = conn.execute(sql)
             return "rows", [_cell(r[0]) for r in cur.fetchall()] if cur.description else []
     except psycopg.Error as exc:
-        return "error", exc
+        return "raised", exc
 
 
 def _rows(dsn, sql, setup=()):
     """-> the rows joined by " " ("(empty)" for none or a single empty value), or
     "ERROR <SQLSTATE>: <message>"."""
     kind, v = _run(dsn, sql, setup)
-    if kind == "error":
+    if kind == "raised":
         if not v.sqlstate:
             return query_error(_message(v))
         return f"ERROR {v.sqlstate}: {v.diag.message_primary}"
@@ -80,7 +80,7 @@ def _rows(dsn, sql, setup=()):
 
 def _state(dsn, sql):
     kind, v = _run(dsn, sql)
-    if kind == "error":
+    if kind == "raised":
         return v.sqlstate or query_error(_message(v))
     return "ok"
 
@@ -114,7 +114,7 @@ def _scan(md, sel):
 
 def _pruned(dsn, sql):
     kind, v = _run(dsn, f"EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF, SUMMARY OFF) {sql}")
-    if kind == "error":
+    if kind == "raised":
         return f"ERROR {v.sqlstate}: {v.diag.message_primary}"
     for line in v:
         m = re.match(r"\s*Files Pruned: (\d+)$", line)
@@ -170,8 +170,8 @@ def _objstore_installed(pg_config):
 
 
 # ---- the check list, by plan section, each name as the shell spells it ----------------
+FIXTURE_PREMISE = "premise: the time-travel fixture is present with every data file the oracle names"
 PREMISES = [
-    "premise: the time-travel fixture is present with every data file the oracle names",
     "premise: Sb is in snapshots and absent from snapshot-log",
     "premise: the oracle holds S1 3, S2 5, Sb 7, S3 7, S4 6 rows",
     "premise: gone is in schema 0 and absent from the current schema",
@@ -194,6 +194,7 @@ D1 = [
     "D1: twelve selector overloads with these names and types, none STRICT",
     "D1: a positional bigint picks snapshot_id and a positional timestamptz picks as_of",
     "D1: as_of takes a date, a timestamp and a timestamptz (each in the future reads S4)",
+    "D1: under TimeZone Pacific/Kiritimati a timestamp as_of is wall time there: S2's UTC wall time is 14 h before S2 (22023), and 14 h later reads S2",
     "D1: two named selectors are 42883 while either alone reads",
 ]
 D4_SNAPSHOT_ID = [
@@ -236,7 +237,7 @@ D6 = [
     "an unknown snapshot_id is refused (42704)",
     "dangling: snapshot_id S1 is refused (42704) with an expired detail",
     "a NULL selector with a path is refused (22004) for each of the three forms",
-    "a NULL metadata_path with each selector returns zero rows",
+    "a NULL metadata_path with each selector, a NULL selector too, returns zero rows",
     "nomlist: snapshot_id S1 is refused (58P01) with a context naming the snapshot",
     "each corrupt variant is refused (XX001)",
     "backend still up after the selector refusals",
@@ -266,7 +267,7 @@ FDW = [
     "FDW: as_of refuses a zone name or abbreviation (HV024)",
     "FDW: as_of refuses out-of-range fields (HV024) and accepts 2024-02-29",
     "FDW: as_of at S2's instant written with -07:00 reads S2, as its Z form does",
-    "FDW: as_of at S2's instant with +05:30 reads S2 under 3 DateStyles, 2 TimeZones and 2 abbreviation sets",
+    "control: FDW as_of at S2's instant with +05:30 reads S2 under 3 DateStyles, 2 TimeZones and 2 abbreviation sets",
 ]
 D3_PIN = [
     "FDW: a generic plan rescans through a retargeted symlink and reads what the new file selects",
@@ -392,43 +393,44 @@ def tt(pgc_cluster, server_dir):
         def put(name, got, want):
             r[name] = (got, want)
 
-        def ids(sel, md=TT):
-            return _ids(dsn, f"{_scan(md, sel)} AS t(id bigint)")
+        def ids(sel, md=TT, setup=()):
+            return _ids(dsn, f"{_scan(md, sel)} AS t(id bigint)", setup)
 
         # ---- premises
+        ALL_PREMISES = [FIXTURE_PREMISE] + PREMISES
         names = {f["file_basename"] for lab in orc["tt"] for f in orc["tt"][lab]["files"]}
         present = {p.name for p in (dest / "db/tt").rglob("*.parquet")}
         missing = " ".join(sorted(names - present))
-        put(PREMISES[0], missing or "none missing", "none missing")
-        put(PREMISES[1], f"{any(s['snapshot-id'] == SB for s in tj['snapshots'])} "
+        put(ALL_PREMISES[0], missing or "none missing", "none missing")
+        put(ALL_PREMISES[1], f"{any(s['snapshot-id'] == SB for s in tj['snapshots'])} "
                          f"{any(e['snapshot-id'] == SB for e in tj['snapshot-log'])}", "True False")
-        put(PREMISES[2], " ".join(f"{lab} {len(orc['tt'][lab]['rows'])}" for lab in ("S1", "S2", "Sb", "S3", "S4")),
+        put(ALL_PREMISES[2], " ".join(f"{lab} {len(orc['tt'][lab]['rows'])}" for lab in ("S1", "S2", "Sb", "S3", "S4")),
             "S1 3 S2 5 Sb 7 S3 7 S4 6")
         sc = {s["schema-id"]: s for s in tj["schemas"]}
         cur_names = [f["name"] for f in sc[tj["current-schema-id"]]["fields"]]
-        put(PREMISES[3], f"{'gone' in [f['name'] for f in sc[0]['fields']]} {'gone' in cur_names}", "True False")
+        put(ALL_PREMISES[3], f"{'gone' in [f['name'] for f in sc[0]['fields']]} {'gone' in cur_names}", "True False")
         s0 = {f["id"]: f["name"] for f in sc[0]["fields"]}
         spec = next(p for p in tj["partition-specs"] if p["spec-id"] == tj["default-spec-id"])
-        put(PREMISES[4], f"{sorted(f['source-id'] for f in spec['fields'])} {[i for i in (6, 7) if i in s0]} {s0.get(3)}",
+        put(ALL_PREMISES[4], f"{sorted(f['source-id'] for f in spec['fields'])} {[i for i in (6, 7) if i in s0]} {s0.get(3)}",
             "[6, 7] [] k")
-        put(PREMISES[5], ",".join(map(str, v["R"])), f"{v['R'][0]},{v['R'][1]},{v['R'][0]}")
+        put(ALL_PREMISES[5], ",".join(map(str, v["R"])), f"{v['R'][0]},{v['R'][1]},{v['R'][0]}")
         try:
             pre = json.loads(pathlib.Path(vp("pre2000")).read_text())
-            put(PREMISES[6], str([e["timestamp-ms"] for e in pre["snapshot-log"]]), "[946684798000, 946684799000]")
+            put(ALL_PREMISES[6], str([e["timestamp-ms"] for e in pre["snapshot-log"]]), "[946684798000, 946684799000]")
         except (OSError, ValueError) as exc:
-            put(PREMISES[6], f"unreadable: {exc}", "[946684798000, 946684799000]")
+            put(ALL_PREMISES[6], f"unreadable: {exc}", "[946684798000, 946684799000]")
         st = json.loads(STALE.read_text())
         cs = next(x for x in st["snapshots"] if x["snapshot-id"] == st["current-snapshot-id"])
-        put(PREMISES[7], f"{st['current-snapshot-id']} {cs['schema-id']} {st['current-schema-id'] != 0}", f"{S2} 0 True")
+        put(ALL_PREMISES[7], f"{st['current-snapshot-id']} {cs['schema-id']} {st['current-schema-id'] != 0}", f"{S2} 0 True")
         pspec = next(p for p in pj["partition-specs"] if p["spec-id"] == pj["default-spec-id"])
         bounds = ";".join(",".join(map(str, f["bounds_field_ids"])) for f in orc["ttpart"]["S1"]["files"])
-        put(PREMISES[8], f"{bounds} {[(f['source-id'], f['transform']) for f in pspec['fields']]}",
+        put(ALL_PREMISES[8], f"{bounds} {[(f['source-id'], f['transform']) for f in pspec['fields']]}",
             "1;1;1 [(2, 'identity')]")
         try:
             sk = [e["timestamp-ms"] for e in json.loads(pathlib.Path(vp("skew")).read_text())["snapshot-log"]]
-            put(PREMISES[9], f"{sk != sorted(sk)} {len(sk) != len(set(sk))}", "True True")
+            put(ALL_PREMISES[9], f"{sk != sorted(sk)} {len(sk) != len(set(sk))}", "True True")
         except (OSError, ValueError) as exc:
-            put(PREMISES[9], f"unreadable: {exc}", "True True")
+            put(ALL_PREMISES[9], f"unreadable: {exc}", "True True")
 
         # ---- controls
         put(CONTROLS[0], _ids(dsn, f"pgcolumnar.iceberg_scan('{TT}') AS t(id bigint)"), I4)
@@ -453,7 +455,18 @@ def tt(pgc_cluster, server_dir):
         put(D1[2], " ".join(ids(f"as_of => {lit}") for lit in
                             ("date '2100-01-01'", "timestamp '2100-01-01 00:00'", "timestamptz '2100-01-01 00:00+00'")),
             f"{I4} {I4} {I4}")
-        put(D1[3], _state(dsn, f"SELECT * FROM pgcolumnar.iceberg_scan('{TT}', snapshot_id => {S1}, ref => 'v1') "
+        # T2 (jdatcmd on #2113): a timestamp (or date) as_of is wall time in the
+        # session's TimeZone, converted by core before the call. At +14 h, S2's UTC
+        # wall time is the instant 14 h before S2, before S1 (22023); the same wall
+        # time 14 h later is S2's instant exactly. The inverted direction reads S4
+        # for both.
+        kiri = ("SET timezone = 'Pacific/Kiritimati'",)
+        wall = _fn(T2 * 1000)[:-3]
+        wall14 = _fn(T2 * 1000 + 14 * 3600 * 1000000)[:-3]
+        kind, got = _run(dsn, "SELECT * FROM " + _scan(TT, f"as_of => timestamp '{wall}'") + " AS t(id bigint)", kiri)
+        put(D1[3], (got.sqlstate if kind == "raised" else "rows " + " ".join(got)) + " " +
+            ids(f"as_of => timestamp '{wall14}'", setup=kiri), f"22023 {I2}")
+        put(D1[4], _state(dsn, f"SELECT * FROM pgcolumnar.iceberg_scan('{TT}', snapshot_id => {S1}, ref => 'v1') "
                                "AS t(id bigint)") + " " + ids("ref => 'v1'"), f"42883 {I1}")
 
         # ---- D4
@@ -525,8 +538,10 @@ def tt(pgc_cluster, server_dir):
         put(D6[2], " ".join(_state(dsn, f"SELECT * FROM {_scan(TT, s)} AS t(id bigint)") for s in
                             ("snapshot_id => NULL::bigint", "as_of => NULL::timestamptz", "ref => NULL::text")),
             "22004 22004 22004")
+        # A38: only a NULL selector can tell the order of the two NULL checks apart
         put(D6[3], " ".join(_rows(dsn, f"SELECT count(*) FROM pgcolumnar.iceberg_scan(NULL, {s}) AS t(id bigint)") for s in
-                            (sel1, f"as_of => '{as_s1}'", "ref => 'v1'")), "0 0 0")
+                            (sel1, f"as_of => '{as_s1}'", "ref => 'v1'", "snapshot_id => NULL::bigint",
+                             "as_of => NULL::timestamptz", "ref => NULL::text")), "0 0 0 0 0 0")
         put(D6[4], _refused(dsn, f"SELECT * FROM {_scan(vp('nomlist'), sel1)} AS t(id bigint)", "58P01", "CONTEXT",
                             str(S1)), "58P01 (CONTEXT matches)")
         corrupt = []
@@ -596,6 +611,10 @@ def tt(pgc_cluster, server_dir):
         put(FDW[10], _try_opts(dsn, "as_of", TT, RANGE) + " | " + _try_opts(dsn, "as_of", TT, ["2024-02-29T00:00Z"]),
             _want_all("HV024", RANGE) + " | 2024-02-29T00:00Z=ok")
         put(FDW[11], _ids(dsn, "f_m7") + " / " + _ids(dsn, "f_z"), f"{I2} / {I2}")
+        # A37, a CONTROL (T1, jdatcmd on #2113): strict ISO with an explicit offset
+        # names one instant under every DateStyle, TimeZone and abbreviation set
+        # even to core's timestamptz_in, so this cannot kill a GUC-reading parse.
+        # A33 (date orders) and A34 (zone names, abbreviations) are what kill it.
         gucs = []
         for ds in ("ISO, MDY", "ISO, DMY", "ISO, YMD"):
             for tz in ("UTC", "Pacific/Kiritimati"):
@@ -625,7 +644,7 @@ def tt(pgc_cluster, server_dir):
                 second = _cell(conn.execute("EXECUTE pin").fetchone()[0])
             pin = f"{first} {second}"
         except psycopg.Error as exc:
-            pin = f"ERROR {exc.sqlstate}: {exc.diag.message_primary}"
+            pin = query_error(f"{exc.sqlstate}: {exc.diag.message_primary}")
         put(D3_PIN[0], pin, f"{I2} {I4}")
         put(D3_PIN[1], _survived(dsn, log, before), "1")
 
@@ -681,10 +700,11 @@ def test_the_time_travel_fixture_is_present(tt, expect):
     if tt is None:
         expect.text("missing", "present", "the time-travel warehouse (warehouse_tt) is missing")
         return
-    _assert(tt, expect, PREMISES[0])
+    got, want = tt[FIXTURE_PREMISE]
+    expect.text(str(got), str(want), "premise: the time-travel fixture is present with every data file the oracle names")
 
 
-@pytest.mark.parametrize("name", PREMISES[1:])
+@pytest.mark.parametrize("name", PREMISES)
 def test_premise(tt, expect, name):
     if not _declined(tt, expect):
         _assert(tt, expect, name)
@@ -702,8 +722,20 @@ def test_d1_sql_surface(tt, expect, name):
         _assert(tt, expect, name)
 
 
-@pytest.mark.parametrize("name", D4_SNAPSHOT_ID + D4_AS_OF + D4_REF)
-def test_d4_selector_semantics(tt, expect, name):
+@pytest.mark.parametrize("name", D4_SNAPSHOT_ID)
+def test_d4_snapshot_id(tt, expect, name):
+    if not _declined(tt, expect):
+        _assert(tt, expect, name)
+
+
+@pytest.mark.parametrize("name", D4_AS_OF)
+def test_d4_as_of(tt, expect, name):
+    if not _declined(tt, expect):
+        _assert(tt, expect, name)
+
+
+@pytest.mark.parametrize("name", D4_REF)
+def test_d4_ref(tt, expect, name):
     if not _declined(tt, expect):
         _assert(tt, expect, name)
 
@@ -849,19 +881,28 @@ def test_integration_time_travel_over_s3(tt, integ, expect):
     if _declined(tt, expect):
         return
     if integ is None:
-        expect.cannot_run("UNAVAILABLE_ENDPOINT", "PGC_S3_INTEGRATION_ENDPOINT is unset (or no object-store module)",
-                          name=S3_ARM)
+        expect.cannot_run("UNAVAILABLE_ENDPOINT",
+                          "PGC_S3_INTEGRATION_ENDPOINT is unset" if not os.environ.get("PGC_S3_INTEGRATION_ENDPOINT")
+                          else "the object-store module is not installed",
+                          name="integration time travel over s3 reads S1 by id, as_of and tag")
         return
     got, want = integ.get(S3_ARM, (integ.get("error", "not run"), "run"))
-    expect.text(got, want, S3_ARM)
+    expect.text(got, want, "integration time travel over s3 reads S1 by id, as_of and tag")
 
 
 def test_integration_rest_catalog_time_travel(tt, integ, expect):
     if _declined(tt, expect):
         return
     if integ is None or not os.environ.get("PGC_ICEBERG_REST_INTEGRATION_URI"):
-        expect.cannot_run("UNAVAILABLE_ENDPOINT",
-                          "PGC_S3_INTEGRATION_ENDPOINT or PGC_ICEBERG_REST_INTEGRATION_URI is unset", name=CATALOG_ARM)
+        # name what is missing (departure 5 on #2113): the expected_unrunnable row
+        # can carry one unless-env condition, the URI, so a run with the URI set and
+        # the S3 endpoint unset is refused; its reason must say why
+        missing = [v for v in ("PGC_S3_INTEGRATION_ENDPOINT", "PGC_ICEBERG_REST_INTEGRATION_URI")
+                   if not os.environ.get(v)]
+        why = (" and ".join(missing) + (" is" if len(missing) == 1 else " are") + " unset") if missing \
+            else "the object-store module is not installed"
+        expect.cannot_run("UNAVAILABLE_ENDPOINT", why,
+                          name="integration rest catalog time travel reads S1 by id and tag")
         return
     got, want = integ.get(CATALOG_ARM, (integ.get("error", "not run"), "run"))
-    expect.text(got, want, CATALOG_ARM)
+    expect.text(got, want, "integration rest catalog time travel reads S1 by id and tag")
