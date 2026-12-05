@@ -882,8 +882,22 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   deadlock. One of them then gets `deadlock_detected` (40P01), which is also
   retryable. The GUC
   `pgcolumnar.enable_row_update_lock` (default on) controls this serialization.
-  The GUC `pgcolumnar.row_lock_buckets` (default 1024) bounds the held locks per
-  storage, so a bulk update cannot exhaust the lock table. Unrelated rows may
+  The GUC `pgcolumnar.row_lock_buckets` (default 1024) bounds the buckets a
+  transaction holds, over all the tables and partitions it writes. Past that, it
+  takes one lock for each further storage it writes, and no more buckets there.
+  So a bulk `UPDATE` or `DELETE` over many partitions holds at most 1024 of these
+  locks plus one per partition (#2371). Before, the bound applied per storage, and
+  a statement over 14 partitions at default settings failed with
+  `out of shared memory`. Take a table with a unique index. A transaction past
+  its bound serializes the other transactions' `UPDATE`s of each further
+  partition it wrote, until it ends. They wait for it even on rows it did not
+  touch. So two bulk `UPDATE`s on one such table can deadlock once one of them
+  holds 1024 buckets. One then gets `deadlock_detected` (40P01), which is
+  retryable (#2376). Measured: transaction B has updated a row of a partition and is still
+  open. Transaction A, past its bound, updates another row there and waits for B,
+  as such an `UPDATE` waits for any open writer of the partition. B then updates a
+  third row, which A never touched. B waits for A, and B gets 40P01. With the
+  bound per storage, B did not wait, and both succeeded. Unrelated rows may
   share a bucket. At the end of a statement a writer skips a bucket another
   transaction holds. It waits only on the row groups it deletes from, so writers
   of disjoint row groups never wait for each other there (#2184). An `UPDATE` on a
@@ -968,8 +982,13 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   `unique_violation`. Both results refuse the duplicate. Turn the serialization off with
   `pgcolumnar.enable_unique_insert_lock = off`. The locks use the shared lock
   table. One statement that inserts into many partitions, each with a unique
-  index, immediate or deferrable, can fail with `out of shared memory`. Raise
-  `max_locks_per_transaction` if it does.
+  index, immediate or deferrable, can fail with `out of shared memory`. So can an
+  `UPDATE` over such partitions, because each new row version takes these locks
+  too. This bound is per index, up to `unique_lock_buckets` per partition, unlike
+  the row-identity bound above. At default settings, measured on PostgreSQL 18, an
+  `INSERT` failed at 115 partitions with a primary key and an `UPDATE` at 105. On
+  PostgreSQL 19 they failed at 135 and 125.
+  Raise `max_locks_per_transaction` if it does.
 - A writer holds the delete lock of each row group it deletes from until
   commit. Two transactions can touch the same two row groups in opposite order,
   in separate statements. They can then deadlock on those locks, and one gets
@@ -1295,7 +1314,10 @@ therefore still be cheaper as a scan.
 - Stale index entries left by deletes and updates are filtered on fetch and
   reclaimed by `REINDEX`, not removed opportunistically. `REINDEX` keeps the entry
   of a deleted row only while a transaction that began before the delete is still
-  running, as it does on heap.
+  running, as it does on heap. `REINDEX CONCURRENTLY` and `CREATE INDEX
+  CONCURRENTLY` keep none of them, also as on heap (#2379). They index the rows
+  their own snapshot sees. PostgreSQL waits for every older transaction before the
+  new index is used.
 - `CREATE INDEX CONCURRENTLY`, `REINDEX INDEX CONCURRENTLY` and `REINDEX TABLE
   CONCURRENTLY` work on a columnar table, and writes continue while they run
   (#2099). PostgreSQL keeps its own locks and waits. The table access method's
@@ -2272,6 +2294,12 @@ table at its current snapshot. It has these limits:
 - A scan holds every applicable equality-delete row in memory until it ends.
   The memory is not bounded by `work_mem`, so a table with very many
   equality-delete rows needs memory in proportion to them.
+- A scan also holds its position deletes in memory until it ends (#2126). Each
+  delete row costs about 8 bytes. A data file's own deletes cost 8 bytes more
+  each while that file is read. Each data-file path is held once, not once per
+  row. The memory is not bounded by `work_mem`: 10,000,000 position deletes need
+  about 80 MB. A delete row that names no data file the scan reads costs nothing.
+  So does one for a file that a `pgcolumnar_iceberg` foreign table prunes.
 - Only top-level primitive columns can be read. A column that names a struct,
   list or map field is an error, whatever type it is declared with (#1788).
 - A promoted column (`int` to `long`, `float` to `double`, or a wider `decimal`)

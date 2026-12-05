@@ -405,9 +405,7 @@
 # restated by jdatcmd onto aa8ad63f: 934 + 2 (this branch's guard tests) = 936.
 # restated by jdatcmd onto 204d4f00: 936 + 10 (this branch's guard tests) = 946.
 # restated by jdatcmd onto 0cfb9627: 946 + 4 (this branch's guard tests) = 950.
-# guard_tests 950 -> 956 for #2385: test_build_refusal.py rebuilds when PGC_WITHOUT_ZSTD or PGC_WITHOUT_LZ4
-# changes (1), and test_ci_builds_without_zstd_lz4.py holds the four PG 18 steps (5), by collection over
-# NO_CLUSTER: 956 tests collected.
+# restated by jdatcmd onto cb35705b: 950 + 6 (this branch's guard tests) = 956.
 guard_tests 956
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
@@ -3205,5 +3203,10 @@ guard_tests 956
 # restated by jdatcmd onto 204d4f00: 9199 + 1 (this branch's tests) = 9200.
 # restated by jdatcmd onto 0cfb9627: 9200 + 20 (this branch's tests) = 9220.
 # restated by jdatcmd onto c8f263a4: 9220 + 47 (this branch's tests) = 9267.
-# zstd_lz4_optional (#2385), merged with 1173e140: 9267 + 24 (test_zstd_lz4_optional.py) = 9291.
-cluster_tests 9291
+# restated by jdatcmd onto 1173e140: 9267 + 30 (this branch's tests) = 9297.
+# restated by jdatcmd onto ba16bae6: 9297 + 12 (this branch's tests) = 9309.
+# restated by jdatcmd onto 2d3d8426: 9309 + 15 (this branch's tests) = 9324.
+# restated by jdatcmd onto 85fae885: 9324 + 29 (this branch's tests) = 9353.
+# restated by jdatcmd onto dc26b2c4: 9353 + 24 (this branch's tests) = 9377.
+# restated by jdatcmd onto cb35705b: 9377 + 24 (this branch's tests) = 9401.
+cluster_tests 9401

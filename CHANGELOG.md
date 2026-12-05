@@ -1123,6 +1123,65 @@ true until the next version shipped.
   `columnar.import_arrow`, which `read_arrow` also reached. One PG 18 step per
   library in each of the pytest and suites jobs runs the new suite against a
   build without it; the steps without libzstd also run the Avro codec suite.
+- A bulk `DELETE` or `UPDATE` over many columnar partitions no longer runs the
+  server out of lock table (#2371). Each storage held up to
+  `pgcolumnar.row_lock_buckets` (1024) row-identity locks to commit, so 14
+  partitions at default settings failed with `out of shared memory`, and other
+  sessions could too while it ran. A transaction now holds at most
+  `row_lock_buckets` of them in all, and past that one lock per further storage
+  it writes. A same-row `UPDATE` on a table with a unique index waits on that
+  lock, so it still gets 40001. docs/configuration.md and docs/limitations.md
+  said the old bound prevented this. The cost: such a transaction makes other
+  `UPDATE`s of those storages wait until it ends, even on rows it did not touch,
+  so two bulk `UPDATE`s can now meet in a retryable 40P01 (#2376, documented in
+  docs/limitations.md). The internal setting `pgcolumnar.row_lock_hold_ms`
+  pauses inside the same-row wait, for tests. `test/row_lock_table.sh` and
+  `test_row_lock_table.py`.
+
+- `REINDEX CONCURRENTLY` and `CREATE INDEX CONCURRENTLY` on a columnar table drop
+  the entries of deleted rows while another session holds an older snapshot, as on
+  heap (#2379). A concurrent build kept a deleted row's entry unless the row was
+  dead to every running snapshot, so one idle `REPEATABLE READ` session anywhere
+  made `REINDEX CONCURRENTLY` reclaim nothing: with 90% of 100,000 rows deleted the
+  index stayed at 2,260,992 bytes where heap's went to 245,760. A concurrent build
+  now indexes exactly the rows its own snapshot sees, as heap's does, in the
+  parallel build too. A plain `CREATE INDEX` or `REINDEX` still keeps the rows an
+  older snapshot sees. The extra entries were filtered at fetch, so no query
+  returned a wrong row. docs/limitations.md. `test/index_concurrently.sh` and
+  `test_index_concurrently.py`.
+
+- `iceberg_scan`, the `pgcolumnar_iceberg` foreign table and the REST catalog
+  scan hold each position delete in about 8 bytes, not one allocation and one
+  copy of its data-file path (#2126). 2,000,000 position deletes peaked 207
+  bytes a row above the delete-free scan, about 100 bytes plus the path length,
+  with no `work_mem` bound. Now the deletes are grouped by data file as they are
+  read, each path is held once, and the index is sized by the data files rather
+  than by the delete rows: the same scan peaks 14 bytes a row above, and runs in
+  1.18 s instead of 1.56 s. A delete row that names no data file the scan
+  reads, or only files the foreign table prunes, is validated and dropped, so it
+  costs nothing. The DEBUG1 line for the index now reports `kept=`. A new suite,
+  `iceberg_pos_delete_memory`, measures the excess over the delete-free control
+  at 2,000,000 deletes.
+- An `UPDATE` on a columnar table with many row groups no longer costs
+  O(rows x row groups) (#2374). Core re-fetches each old row by its item pointer
+  under SnapshotAny, and so do `DELETE ... RETURNING` and a row trigger's OLD and
+  NEW. The row-group lookup memoized only MVCC snapshots, so every such fetch read
+  the storage's whole row-group list from the catalog: 80,000 rows in 80 groups
+  took 2.2 s against 0.2 s for 20,000 rows in 20, while the `DELETE` of the same
+  rows stayed linear. SnapshotAny now has a slot in the same memo. At 16,000 rows
+  in 16 groups the `UPDATE` read 376,096 row-group catalog tuples; it now reads
+  112. `test/update_group_scaling.sh` and `test_update_group_scaling.py`.
+- A row trigger whose body writes no longer makes an `INSERT`, `COPY`, `UPDATE`
+  or `DELETE` on a columnar table quadratic (#2369). The decoded-group fetch cache
+  was scoped to the command, and a nested statement that writes advances the
+  command id, so every firing re-decoded its row's whole group: an `AFTER INSERT`
+  trigger logging each row to a heap table took 1,075 ms for 16,000 rows against
+  133 ms for 4,000. The cache is now scoped to the top-level statement, and a
+  wipe of a storage's metadata (the non-transactional `TRUNCATE` of a table
+  created in the same transaction) retires it early. At 8,000 rows in one group
+  the writing trigger fetched 151,986 blocks of the table against 8,004 for an
+  empty trigger body; it now fetches 8,022.
+  `test/nested_write_fetch_cache.sh` and `test_nested_write_fetch_cache.py`.
 - `iceberg_scan`, `read_avro_manifest` and `read_manifest_list` read Avro
   manifests compressed with `snappy` or `zstandard` (#2124). Java Iceberg writes
   them when `write.manifest.compression-codec` is `snappy` or `zstd`, and the

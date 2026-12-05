@@ -136,6 +136,7 @@ SUITES=(
 	iceberg_name_mapping
 	iceberg_name_mapping_memory
 	iceberg_objstore
+	iceberg_pos_delete_memory
 	iceberg_rest
 	iceberg_rest_scan
 	iceberg_rest_server
@@ -259,6 +260,7 @@ SUITES=(
 	native_zonemap
 	native_zonemap_narrow
 	native_zonemap_session
+	nested_write_fetch_cache
 	nologin_workers
 	objstore_addressing
 	objstore_allowlist
@@ -348,6 +350,7 @@ SUITES=(
 	rollup
 	rollup_partitioned
 	row_group_merge
+	row_lock_table
 	row_number_giveback
 	row_triggers
 	savepoint_flush
@@ -381,6 +384,7 @@ SUITES=(
 	unique_conc
 	unlogged
 	update_conc
+	update_group_scaling
 	utility_aborted_block
 	vacuum_full
 	vacuum_lock_privilege
