@@ -1110,6 +1110,21 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A bulk `DELETE` or `UPDATE` over many columnar partitions no longer runs the
+  server out of lock table (#2371). Each storage held up to
+  `pgcolumnar.row_lock_buckets` (1024) row-identity locks to commit, so 14
+  partitions at default settings failed with `out of shared memory`, and other
+  sessions could too while it ran. A transaction now holds at most
+  `row_lock_buckets` of them in all, and past that one lock per further storage
+  it writes. A same-row `UPDATE` on a table with a unique index waits on that
+  lock, so it still gets 40001. docs/configuration.md and docs/limitations.md
+  said the old bound prevented this. The cost: such a transaction makes other
+  `UPDATE`s of those storages wait until it ends, even on rows it did not touch,
+  so two bulk `UPDATE`s can now meet in a retryable 40P01 (#2376, documented in
+  docs/limitations.md). The internal setting `pgcolumnar.row_lock_hold_ms`
+  pauses inside the same-row wait, for tests. `test/row_lock_table.sh` and
+  `test_row_lock_table.py`.
+
 - `REINDEX CONCURRENTLY` and `CREATE INDEX CONCURRENTLY` on a columnar table drop
   the entries of deleted rows while another session holds an older snapshot, as on
   heap (#2379). A concurrent build kept a deleted row's entry unless the row was
