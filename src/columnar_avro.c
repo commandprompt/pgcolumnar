@@ -19,6 +19,9 @@
 #include "postgres.h"
 
 #include <zlib.h>
+#ifdef HAVE_LIBZSTD
+#include <zstd.h>
+#endif
 
 #include "catalog/pg_authid_d.h"
 #include "common/shortest_dec.h"
@@ -34,11 +37,22 @@
 
 #include "columnar_avro.h"
 #include "columnar_objstore.h"
+#include "columnar_parquet_codec.h"
 
 /* Caps so a hostile manifest cannot exhaust memory or spin the backend. */
 #define AV_MAX_FILE			((int64) 256 * 1024 * 1024)
 #define AV_MAX_BLOCK		((int64) 256 * 1024 * 1024)	/* one block, decompressed */
 #define AV_MAX_TOTAL		((int64) 1024 * 1024 * 1024)	/* all blocks, decompressed */
+#define AV_ZSTD_WINDOW_LOG	27	/* libzstd's window, at most 2^27 (av_zstd) */
+
+/* the Avro codecs this reader decodes (#2124) */
+typedef enum AvCodec
+{
+	AV_CODEC_NULL,
+	AV_CODEC_DEFLATE,
+	AV_CODEC_SNAPPY,
+	AV_CODEC_ZSTD
+} AvCodec;
 #define AV_MAX_OBJECTS		((int64) 50 * 1000 * 1000)
 #define AV_MAX_SCHEMA		((int64) 4 * 1024 * 1024)
 #define AV_SYNC_LEN			16
@@ -1373,6 +1387,213 @@ av_inflate(const uint8 *in, int64 inlen, int64 *outlen)
 }
 
 /*
+ * The Avro "snappy" codec (#2124): a raw snappy stream followed by the
+ * big-endian CRC32 of the UNCOMPRESSED bytes (Avro specification, "snappy").
+ *
+ * NO ALLOCATION IS SIZED FROM A CLAIM THE BYTES CANNOT BACK. The stream starts
+ * with its decoded length, and the decoder enlarges its buffer to that length,
+ * so the length is bounded twice first:
+ *  - by the format: google/snappy's format_description.txt makes a copy with a
+ *    2-byte offset the densest element, 64 bytes from 3, so a stream of n bytes
+ *    after its length decodes to at most ceil(n * 64 / 3). More is corrupt.
+ *  - by AV_MAX_BLOCK, as every codec's block is. That needs its own test: a
+ *    25 MiB stream may claim 512 MiB within the format's bound.
+ * The decoder also stops as soon as its output would pass the claim.
+ */
+static uint8 *
+av_snappy(const uint8 *in, int64 inlen, int64 *outlen, const char *path)
+{
+	int64		slen = inlen - 4;
+	int64		pos = 0;
+	uint64		claim = 0;
+	int			shift = 0;
+	StringInfoData out;
+	uint32		crc;
+	uint32		stored;
+
+	if (inlen < 5)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: Avro snappy block in \"%s\" is too short to hold a stream and its CRC",
+						path)));
+	for (;;)
+	{
+		uint8		b;
+
+		if (pos >= slen || shift > 28)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("columnar: corrupt Avro snappy block in \"%s\"", path)));
+		b = in[pos++];
+		claim |= (uint64) (b & 0x7f) << shift;
+		if ((b & 0x80) == 0)
+			break;
+		shift += 7;
+	}
+	if (claim > (uint64) (((slen - pos) * 64 + 2) / 3))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: Avro snappy block in \"%s\" claims %llu bytes from %lld, past the format's 64/3 bound",
+						path, (unsigned long long) claim, (long long) (slen - pos))));
+	if (claim > (uint64) AV_MAX_BLOCK)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("columnar: Avro block in \"%s\" exceeds %lld bytes",
+						path, (long long) AV_MAX_BLOCK)));
+
+	/*
+	 * EXACTLY THE CLAIM, never enlargeStringInfo's next power of two: that is
+	 * 256 MiB for a 128 MiB block, and an assert-enabled build writes all of a
+	 * chunk when freeing it, so the peak doubled. The decoder then finds room
+	 * and does not grow the buffer.
+	 */
+	out.data = (char *) palloc((Size) claim + 1);
+	out.maxlen = (int) claim + 1;
+	out.len = 0;
+	out.cursor = 0;
+	out.data[0] = '\0';
+	if (!PgColumnarSnappyRawUncompress(in, (size_t) slen, &out))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: corrupt Avro snappy block in \"%s\"", path)));
+
+	crc = (uint32) crc32(crc32(0L, Z_NULL, 0), (const Bytef *) out.data, (uInt) out.len);
+	stored = ((uint32) in[slen] << 24) | ((uint32) in[slen + 1] << 16) |
+		((uint32) in[slen + 2] << 8) | (uint32) in[slen + 3];
+	if (crc != stored)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("columnar: Avro snappy block in \"%s\" fails its CRC check", path),
+				 errdetail("The block stores CRC32 %08x; its decoded bytes give %08x.",
+						   stored, crc)));
+	*outlen = out.len;
+	return (uint8 *) out.data;
+}
+
+#ifdef HAVE_LIBZSTD
+/*
+ * The Avro "zstandard" codec (#2124): one or more zstd frames.
+ *
+ * NEVER SIZED FROM THE FRAME. A frame may state its content size; Java
+ * Iceberg's never do. A stated size is checked against AV_MAX_BLOCK before
+ * decoding, and libzstd refuses a frame whose output differs from it, but it
+ * never sizes the buffer: a 20-byte frame stating 256 MiB would cost that much
+ * before failing. The output grows by doubling, only as real output arrives, up
+ * to AV_MAX_BLOCK, as av_inflate's does. zstd has no expansion bound to check a
+ * stated size against: an RLE block regenerates its whole size from one byte.
+ *
+ * libzstd's window is the other allocation, outside palloc. Its streaming
+ * decoder allocates the window the frame header names, and once the output
+ * passes the window, all of it is resident. AV_ZSTD_WINDOW_LOG caps it at
+ * 2^27, libzstd's own default; a frame naming more is refused. A lower cap
+ * would refuse real files: libzstd streaming with no stated size, as Java's
+ * zstd-jni does, names 2^25, 2^26 and 2^27 at levels 20, 21 and 22. So one
+ * block costs at most AV_MAX_BLOCK plus 128 MiB (#2384 review, B2).
+ */
+static uint8 *
+av_zstd(const uint8 *in, int64 inlen, int64 *outlen, const char *path)
+{
+	size_t		pos = 0;
+	uint64		stated = 0;
+	int64		cap;
+	uint8	   *out;
+	ZSTD_DCtx  *volatile dctx;
+	ZSTD_inBuffer ib;
+	ZSTD_outBuffer ob;
+
+	while (pos < (size_t) inlen)
+	{
+		size_t		fsz = ZSTD_findFrameCompressedSize(in + pos, (size_t) inlen - pos);
+		unsigned long long fcs = ZSTD_getFrameContentSize(in + pos, (size_t) inlen - pos);
+
+		if (ZSTD_isError(fsz))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("columnar: corrupt Avro zstd block in \"%s\": %s",
+							path, ZSTD_getErrorName(fsz))));
+		if (fcs != ZSTD_CONTENTSIZE_UNKNOWN && fcs != ZSTD_CONTENTSIZE_ERROR)
+		{
+			stated = fcs > (unsigned long long) AV_MAX_BLOCK ? fcs : stated + fcs;
+			if (stated > (uint64) AV_MAX_BLOCK)
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("columnar: Avro zstd block in \"%s\" states %llu bytes, past the %lld-byte block limit",
+								path, (unsigned long long) stated, (long long) AV_MAX_BLOCK)));
+		}
+		pos += fsz;
+	}
+
+	cap = Min(Max(inlen * 4, 4096), AV_MAX_BLOCK);
+	out = (uint8 *) palloc(cap);
+	dctx = ZSTD_createDCtx();
+	if (dctx == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OUT_OF_MEMORY),
+				 errmsg("columnar: could not initialize the Avro zstd codec")));
+	if (ZSTD_isError(ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, AV_ZSTD_WINDOW_LOG)))
+	{
+		ZSTD_freeDCtx(dctx);
+		ereport(ERROR,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("columnar: could not limit the Avro zstd window")));
+	}
+	ib.src = in;
+	ib.size = (size_t) inlen;
+	ib.pos = 0;
+	ob.dst = out;
+	ob.size = (size_t) cap;
+	ob.pos = 0;
+	PG_TRY();
+	{
+		for (;;)
+		{
+			size_t		ret;
+
+			CHECK_FOR_INTERRUPTS();
+			if (ob.pos == ob.size)
+			{
+				if (cap >= AV_MAX_BLOCK)
+					ereport(ERROR,
+							(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+							 errmsg("columnar: Avro block in \"%s\" exceeds %lld bytes",
+									path, (long long) AV_MAX_BLOCK)));
+				cap = Min(cap * 2, AV_MAX_BLOCK);
+				out = (uint8 *) repalloc(out, cap);
+				ob.dst = out;
+				ob.size = (size_t) cap;
+			}
+			ret = ZSTD_decompressStream(dctx, &ob, &ib);
+			if (ZSTD_isError(ret))
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("columnar: corrupt Avro zstd block in \"%s\": %s",
+								path, ZSTD_getErrorName(ret))));
+			if (ret == 0 && ib.pos == ib.size)
+				break;
+			/*
+			 * All input read, room left, and the frame still wants more. The
+			 * walk above already refuses a frame cut short (libzstd's
+			 * ZSTD_findFrameCompressedSize reads every block header), so this
+			 * guards the loop against spinning if that walk ever changes. Each
+			 * of the two survives alone; the cut-frame test pins the pair.
+			 */
+			if (ib.pos == ib.size && ob.pos < ob.size)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("columnar: truncated Avro zstd block in \"%s\"", path)));
+		}
+	}
+	PG_FINALLY();
+	{
+		ZSTD_freeDCtx(dctx);
+	}
+	PG_END_TRY();
+	*outlen = (int64) ob.pos;
+	return out;
+}
+#endif
+
+/*
  * Read an Avro object-container file, decoding each record with `decode` into a
  * fresh element of an array of `elemsize`-byte elements. Shared by the manifest
  * and manifest-list readers: only the per-record projection differs; the OCF
@@ -1380,13 +1601,14 @@ av_inflate(const uint8 *in, int64 inlen, int64 *outlen)
  * here, in one place. Returns the palloc'd array; *nout is the count.
  */
 static void *
-av_read_ocf(const uint8 *buf, int64 len, Size elemsize,
+av_read_ocf(const uint8 *buf, int64 len, const char *path, Size elemsize,
 			void (*decode) (AvReader *br, AvSchema *schema, void *elem),
 			int *nout)
 {
 	AvReader	r = {buf, len, 0, false};
 	char	   *schema_json;
 	char	   *codec;
+	AvCodec		kind;
 	const uint8 *sync;
 	uint8		syncmark[AV_SYNC_LEN];
 	AvSchema   *schema;
@@ -1414,11 +1636,29 @@ av_read_ocf(const uint8 *buf, int64 len, Size elemsize,
 				 errmsg("columnar: malformed Avro header")));
 	memcpy(syncmark, sync, AV_SYNC_LEN);
 
-	if (codec != NULL && strcmp(codec, "null") != 0 &&
-		strcmp(codec, "deflate") != 0)
+	if (codec == NULL || strcmp(codec, "null") == 0)
+		kind = AV_CODEC_NULL;
+	else if (strcmp(codec, "deflate") == 0)
+		kind = AV_CODEC_DEFLATE;
+	else if (strcmp(codec, "snappy") == 0)
+		kind = AV_CODEC_SNAPPY;
+#ifdef HAVE_LIBZSTD
+	else if (strcmp(codec, "zstandard") == 0)
+		kind = AV_CODEC_ZSTD;
+#endif
+	else
+		/* bzip2, xz, and zstandard in a build without libzstd */
 		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED)),
-				errmsg("columnar: Avro codec \"%s\" is not supported yet", codec));
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("columnar: Avro file \"%s\" uses codec \"%s\", which this build cannot decode",
+						path, codec),
+				 errhint("This build decodes the Avro codecs null, deflate and snappy%s.",
+#ifdef HAVE_LIBZSTD
+						 ", zstandard"
+#else
+						 "; zstandard needs a build with libzstd"
+#endif
+						 )));
 
 	/* parse the embedded schema (jsonb_in raises on bad JSON, a clean ERROR) */
 	j = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(schema_json)));
@@ -1452,15 +1692,25 @@ av_read_ocf(const uint8 *buf, int64 len, Size elemsize,
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("columnar: malformed Avro data block")));
 
-		if (codec != NULL && strcmp(codec, "deflate") == 0)
+		if (kind != AV_CODEC_NULL)
 		{
 			int64		dlen;
 
-			dfree = av_inflate(block, bsize, &dlen);
+			if (kind == AV_CODEC_DEFLATE)
+				dfree = av_inflate(block, bsize, &dlen);
+			else if (kind == AV_CODEC_SNAPPY)
+				dfree = av_snappy(block, bsize, &dlen, path);
+#ifdef HAVE_LIBZSTD
+			else if (kind == AV_CODEC_ZSTD)
+				dfree = av_zstd(block, bsize, &dlen, path);
+#endif
+			else
+				elog(ERROR, "unexpected Avro codec %d", (int) kind);
 			/*
 			 * A cumulative decompressed-bytes cap. A count==0 block decodes no
 			 * entries yet still inflates, so it bypasses the per-entry cap; many
-			 * such blocks in a small compressed file are a deflate zip bomb. The
+			 * such blocks in a small compressed file are a zip bomb, in every
+			 * codec: decompressed bytes count, for snappy and zstd too (#2124). The
 			 * buffer is freed at the end of this iteration, so peak retained
 			 * memory is one block, but the total inflation still needs a bound.
 			 */
@@ -1540,18 +1790,18 @@ av_manifest_file_cb(AvReader *br, AvSchema *s, void *e)
 }
 
 PgColumnarAvroManifestEntry *
-PgColumnarAvroReadManifest(const uint8 *buf, int64 len, int *nout)
+PgColumnarAvroReadManifest(const uint8 *buf, int64 len, const char *path, int *nout)
 {
 	return (PgColumnarAvroManifestEntry *)
-		av_read_ocf(buf, len, sizeof(PgColumnarAvroManifestEntry),
+		av_read_ocf(buf, len, path, sizeof(PgColumnarAvroManifestEntry),
 					av_entry_cb, nout);
 }
 
 PgColumnarAvroManifestFile *
-PgColumnarAvroReadManifestList(const uint8 *buf, int64 len, int *nout)
+PgColumnarAvroReadManifestList(const uint8 *buf, int64 len, const char *path, int *nout)
 {
 	return (PgColumnarAvroManifestFile *)
-		av_read_ocf(buf, len, sizeof(PgColumnarAvroManifestFile),
+		av_read_ocf(buf, len, path, sizeof(PgColumnarAvroManifestFile),
 					av_manifest_file_cb, nout);
 }
 
@@ -1626,7 +1876,7 @@ pgcolumnar_read_avro_manifest(PG_FUNCTION_ARGS)
 	 */
 	PgColumnarRefuseRemotePath("read_avro_manifest", path);
 	buf = av_slurp_file(path, &flen);
-	entries = PgColumnarAvroReadManifest(buf, flen, &n);
+	entries = PgColumnarAvroReadManifest(buf, flen, path, &n);
 
 	for (i = 0; i < n; i++)
 	{
@@ -1679,7 +1929,7 @@ pgcolumnar_read_manifest_list(PG_FUNCTION_ARGS)
 	/* a local file only (#1913), after the gate, as read_avro_manifest does */
 	PgColumnarRefuseRemotePath("read_manifest_list", path);
 	buf = av_slurp_file(path, &flen);
-	files = PgColumnarAvroReadManifestList(buf, flen, &n);
+	files = PgColumnarAvroReadManifestList(buf, flen, path, &n);
 
 	for (i = 0; i < n; i++)
 	{

@@ -1316,7 +1316,7 @@ FROM pgcolumnar.read_arrow('/tmp/events.arrow')
 ### pgcolumnar.import_parquet(rel regclass, path text) returns bigint
 
 Inserts the rows of a Parquet file at `path` into the existing table `rel`. The
-reader handles uncompressed, Snappy, GZIP, ZSTD, and LZ4_RAW pages, PLAIN and
+reader handles uncompressed, Snappy, GZIP, ZSTD, LZ4_RAW, and BROTLI pages, PLAIN and
 dictionary encodings, and data-page versions 1 and 2. `path` may name a single
 file, a directory (every `*.parquet` file below it is imported, at any depth),
   or a glob

@@ -136,7 +136,9 @@ def test_the_scoping_guards_are_in_the_source(expect):
     keyed = sum("e->storageId == storageId && e->groupNumber == groupNumber" in l for l in lines)
     expect.at_least(grp, 1, "premise: there is a group-number comparison to key")
     expect.text(f"keyed {keyed} of {grp}", f"keyed {grp} of {grp}", "every group-number comparison is keyed by the storage id too")
-    expect.text("yes" if "e->cid != cid" in slot else "no", "yes", "an entry from an earlier command is rejected")
+    # the command-id rejection became a metadata-wipe generation (#2369)
+    expect.text("yes" if "e->generation != columnarFetchGeneration" in slot else "no", "yes",
+                "an entry from before a metadata wipe is rejected")
     for f in ("firstRowNumber", "rowCount", "fileOffset"):
         expect.text("yes" if f"entry->{f} != rg->{f}" in row else "no", "yes",
                     f"a hit re-checks the group's {f} against the row group")
