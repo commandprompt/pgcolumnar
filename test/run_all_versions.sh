@@ -136,6 +136,7 @@ SUITES=(
 	iceberg_name_mapping
 	iceberg_name_mapping_memory
 	iceberg_objstore
+	iceberg_pos_delete_memory
 	iceberg_rest
 	iceberg_rest_scan
 	iceberg_rest_server
@@ -383,6 +384,7 @@ SUITES=(
 	unique_conc
 	unlogged
 	update_conc
+	update_group_scaling
 	utility_aborted_block
 	vacuum_full
 	vacuum_lock_privilege

@@ -1314,7 +1314,10 @@ therefore still be cheaper as a scan.
 - Stale index entries left by deletes and updates are filtered on fetch and
   reclaimed by `REINDEX`, not removed opportunistically. `REINDEX` keeps the entry
   of a deleted row only while a transaction that began before the delete is still
-  running, as it does on heap.
+  running, as it does on heap. `REINDEX CONCURRENTLY` and `CREATE INDEX
+  CONCURRENTLY` keep none of them, also as on heap (#2379). They index the rows
+  their own snapshot sees. PostgreSQL waits for every older transaction before the
+  new index is used.
 - `CREATE INDEX CONCURRENTLY`, `REINDEX INDEX CONCURRENTLY` and `REINDEX TABLE
   CONCURRENTLY` work on a columnar table, and writes continue while they run
   (#2099). PostgreSQL keeps its own locks and waits. The table access method's
@@ -2291,6 +2294,12 @@ table at its current snapshot. It has these limits:
 - A scan holds every applicable equality-delete row in memory until it ends.
   The memory is not bounded by `work_mem`, so a table with very many
   equality-delete rows needs memory in proportion to them.
+- A scan also holds its position deletes in memory until it ends (#2126). Each
+  delete row costs about 8 bytes. A data file's own deletes cost 8 bytes more
+  each while that file is read. Each data-file path is held once, not once per
+  row. The memory is not bounded by `work_mem`: 10,000,000 position deletes need
+  about 80 MB. A delete row that names no data file the scan reads costs nothing.
+  So does one for a file that a `pgcolumnar_iceberg` foreign table prunes.
 - Only top-level primitive columns can be read. A column that names a struct,
   list or map field is an error, whatever type it is declared with (#1788).
 - A promoted column (`int` to `long`, `float` to `double`, or a wider `decimal`)

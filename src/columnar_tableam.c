@@ -3504,6 +3504,7 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 {
 	SnapshotData deadHorizon;
 	Snapshot	deadHorizonReg;
+	Snapshot	readSnapshot;
 	PgColumnarReadState *readState;
 	bool		ownReadState;
 	Bitmapset  *projected;
@@ -3614,17 +3615,16 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 		 */
 		PgColumnarReadSetProjection(readState, projected);
 		ownReadState = false;
+		readSnapshot = scan->rs_snapshot;
 	}
 	else
 	{
-		Snapshot	snapshot;
-
 		if (ActiveSnapshotSet())
-			snapshot = GetActiveSnapshot();
+			readSnapshot = GetActiveSnapshot();
 		else
-			snapshot = GetTransactionSnapshot();
+			readSnapshot = GetTransactionSnapshot();
 
-		readState = PgColumnarBeginRead(table_rel, snapshot, NULL,
+		readState = PgColumnarBeginRead(table_rel, readSnapshot, NULL,
 									  projected, 0, NULL);
 		ownReadState = true;
 	}
@@ -3641,13 +3641,36 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 	 * its size where heap's shrank to a tenth. curcid 0 keeps this transaction's
 	 * own writes out of it; a row it deleted is not dead to all anyway.
 	 */
-	memset(&deadHorizon, 0, sizeof(deadHorizon));
-	deadHorizon.snapshot_type = SNAPSHOT_MVCC;
-	deadHorizon.xmin = GetOldestNonRemovableTransactionId(table_rel);
-	deadHorizon.xmax = deadHorizon.xmin;
-	deadHorizon.curcid = FirstCommandId;
-	/* registered: a visibility check asserts it (PG 18+), and the copy outlives this frame */
-	deadHorizonReg = RegisterSnapshot(&deadHorizon);
+	/*
+	 * EXCEPT IN A CONCURRENT BUILD, WHERE THE HORIZON IS THE BUILD'S OWN SNAPSHOT
+	 * (#2379). heapam_index_build_range_scan computes OldestXmin only when
+	 * !ii_Concurrent; a concurrent build reads under an MVCC snapshot and indexes
+	 * exactly the rows that snapshot sees, every one as alive. A transaction whose
+	 * snapshot is older and still sees a row deleted before the build's never uses
+	 * the new index: core waits for every such snapshot (WaitForOlderSnapshots)
+	 * before the index is marked valid or swapped in, and validate adds the rows
+	 * written after the build's snapshot. With the dead-to-all horizon instead, one
+	 * idle REPEATABLE READ session anywhere kept every deleted row's entry, so
+	 * REINDEX CONCURRENTLY reclaimed nothing on a busy server, where heap's shrank
+	 * to a tenth. The horizon is the snapshot the reader reads under, the parallel
+	 * scan's in a parallel build, so a row deleted under the one is deleted under
+	 * the other and none is emitted as not alive.
+	 */
+	if (index_info->ii_Concurrent)
+	{
+		Assert(IsMVCCSnapshot(readSnapshot));
+		deadHorizonReg = RegisterSnapshot(readSnapshot);
+	}
+	else
+	{
+		memset(&deadHorizon, 0, sizeof(deadHorizon));
+		deadHorizon.snapshot_type = SNAPSHOT_MVCC;
+		deadHorizon.xmin = GetOldestNonRemovableTransactionId(table_rel);
+		deadHorizon.xmax = deadHorizon.xmin;
+		deadHorizon.curcid = FirstCommandId;
+		/* registered: a visibility check asserts it (PG 18+), and the copy outlives this frame */
+		deadHorizonReg = RegisterSnapshot(&deadHorizon);
+	}
 	PgColumnarReadSetDeadHorizon(readState, deadHorizonReg);
 
 	/*
