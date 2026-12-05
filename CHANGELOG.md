@@ -1148,7 +1148,9 @@ true until the next version shipped.
   rolled-back savepoint keeps it until commit. `test/unique_lock_table.sh` and
   `test_unique_lock_table.py`: the pinned check now wants both to commit, with a
   heap control, and arms for the flip between the two modes, a savepoint, a
-  prepared transaction, a deferrable index and the lock-table bound.
+  prepared transaction, a deferrable index and the lock-table bound. Another
+  arm pins that taking a covered bucket waits for an inserter passing through it,
+  so that inserter can't commit a second copy of the key.
 - A bulk `INSERT` or `UPDATE` over many columnar partitions with a unique index no
   longer runs the server out of lock table (#2377). Each insert held a unique-key
   lock to commit, up to `pgcolumnar.unique_lock_buckets` (128) per index, so an

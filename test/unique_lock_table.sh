@@ -104,6 +104,8 @@ psql_run "CREATE TABLE pada (c1 int UNIQUE, c2 int UNIQUE, c3 int UNIQUE, c4 int
           INSERT INTO ku9 VALUES (0, 0);
           CREATE TABLE ku10 (id int PRIMARY KEY, v int) USING pgcolumnar;
           INSERT INTO ku10 VALUES (0, 0);
+          CREATE TABLE ku11 (id int PRIMARY KEY, v int) USING pgcolumnar;
+          INSERT INTO ku11 VALUES (0, 0);
           CREATE TABLE kd2 (id int UNIQUE DEFERRABLE INITIALLY DEFERRED, v int) USING pgcolumnar;
           INSERT INTO kd2 VALUES (0, 0);
           CREATE TABLE hku7 (id int PRIMARY KEY, v int);
@@ -688,6 +690,63 @@ send c "RESET lock_timeout;"
 check "a prepared transaction that waited past its budget keeps its earlier key's bucket: an insert of that key waits on it until COMMIT PREPARED, then fails with 23505" \
 	"$_pa|$(since a p)|$_pc|$(since c p)|$(q "SELECT count(*) FROM ku10 WHERE id = ${P1:-0}")" \
 	"waited:103|ok|waited:103|23505|1"
+
+# W: taking a covered bucket must WAIT for an inserter passing through it (#2399
+# review). a, past its budget, inserts wk under ku11's index lock and is then held
+# mid-statement by ult_hold (2378), wk still in its private buffer. c, inside its
+# budget and paused by pgcolumnar.unique_lock_hold_ms, takes wk's bucket and sits
+# before its probe of the index lock. d holds wm's bucket with another key of it. Released, a inserts wm, finds
+# its bucket busy and converts: it must wait on wk's bucket until c's probe fails and c
+# gives it back. Had it skipped that bucket, c's probe would find the index lock free and
+# c would commit a second wk.
+read -r WK WH WM <<<"$(q "SELECT kother(2, 2) || ' ' || kother(kother(2, 2), 2, kother(2, 2)) || ' ' ||
+	kother(kother(kother(2, 2), 2, kother(2, 2)), 2, kother(2, 2), kother(kother(2, 2), 2, kother(2, 2)))")"
+WKB="$(q "SELECT kb(${WK:-0})")"
+WY="$(q "SELECT ksame(${WM:-0})")"
+for s in a c d; do send "$s" "\\echo <<w>>"; done
+send d "BEGIN; INSERT INTO ku11 VALUES (${WY:-0}, -4);"
+sess_sync d wd1 >/dev/null
+send h "SELECT pg_advisory_lock(2378);"
+sess_sync h wh1 >/dev/null
+send a "BEGIN; $(past pada 27) INSERT INTO ku11 VALUES (${WK:-0}, -1), (${WH:-0}, ult_hold(-1)), (${WM:-0}, -1);"
+_wh="$(holding a 2378)"
+send c "SET pgcolumnar.unique_lock_hold_ms = 6000; INSERT INTO ku11 VALUES (${WK:-0}, -3);"
+_wp="$(pausing c)"
+send h "SELECT pg_advisory_unlock(2378);"
+sess_sync h wh2 >/dev/null
+_wk="no"
+for _i in $(seq 1 100); do
+	if [ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+	          WHERE a.application_name = 'ult_a' AND NOT l.granted AND l.locktype = 'advisory'
+	            AND l.objsubid = 103 AND l.objid = ${WKB:-0}")" = 1 ]; then _wk=yes; break; fi
+	sleep 0.05
+done
+# c, its probe failed, must now wait on wk's bucket, which a holds. Had a skipped
+# that bucket, c's probe would pass. Its unique check would then find a's index entry
+# for wk and wait on a's transaction (#2390), not on the bucket.
+_wc="hung"
+for _i in $(seq 1 300); do
+	_wc="$(q "SELECT CASE WHEN a.state = 'idle' THEN 'done'
+	                  WHEN EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted
+	                                 AND l.locktype = 'advisory' AND l.objsubid = 103
+	                                 AND l.objid = ${WKB:-0}) THEN 'waited:103'
+	                  WHEN EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND NOT l.granted
+	                                 AND l.locktype = 'transactionid') THEN 'waited:xid' ELSE 'hung' END
+	          FROM pg_stat_activity a WHERE a.application_name = 'ult_c'")"
+	[ "$_wc" = hung ] || break
+	sleep 0.05
+done
+send d "COMMIT;"
+sess_sync d wd2 >/dev/null
+sess_sync a wa1 >/dev/null
+send a "COMMIT;"
+sess_sync a wa2 >/dev/null
+sess_sync c wc2 >/dev/null
+send c "RESET pgcolumnar.unique_lock_hold_ms;"
+check "premise: the inserter past its budget was held mid-statement, and the inserter inside its budget paused holding the earlier key's bucket" \
+	"$_wh|$_wp" "yes|yes"
+check "converting before a wait, an insert past its budget waits on a covered bucket that an inserter inside its budget holds before its probe, whose probe then fails, and that inserter waits on the bucket and fails with 23505: one row of the key" \
+	"$_wk|$_wc|$(since a w)|$(since c w)|$(q "SELECT count(*) FROM ku11 WHERE id = ${WK:-0}")" "yes|waited:103|ok|23505|1"
 
 # C1: the budget holds under concurrency. b inserts one key into each of the 64
 # partitions of kci (empty, partitioned as ki), inside its budget, and stays open. a spends its budget, then inserts

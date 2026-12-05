@@ -482,6 +482,63 @@ def _parm(a, b, c, admin):
     return f"{wa}|{ra}|{wc}|{rc}|{rows}"
 
 
+def _warm(a, c, d, h, admin):
+    """Taking a covered bucket must wait for an inserter passing through it (#2399 review).
+    a, past its budget, inserts wk under ku11's index lock and is held mid-statement by
+    ult_hold; c, paused by unique_lock_hold_ms, takes wk's bucket before its probe; d holds
+    wm's bucket with another key of it. Released, a inserts wm and converts. -> (premise, reading)."""
+    apid, cpid = a.info.backend_pid, c.info.backend_pid
+    wk, wh, wm = admin.execute(
+        "SELECT kother(2, 2), kother(kother(2, 2), 2, kother(2, 2)), "
+        "kother(kother(kother(2, 2), 2, kother(2, 2)), 2, kother(2, 2), kother(kother(2, 2), 2, kother(2, 2)))"
+    ).fetchone()
+    wk, wh, wm = wk or 0, wh or 0, wm or 0
+    wkb = admin.execute("SELECT kb(%s)", (wk,)).fetchone()[0] or 0
+    wy = admin.execute("SELECT ksame(%s)", (wm,)).fetchone()[0] or 0
+    rd = _first_error(d, ["BEGIN", f"INSERT INTO ku11 VALUES ({wy}, -4)"])
+    h.execute("SELECT pg_advisory_lock(2378)")
+    aout, cout = [], []
+    ta = _bg(a, ["BEGIN", past("pada", 27),
+                 f"INSERT INTO ku11 VALUES ({wk}, -1), ({wh}, ult_hold(-1)), ({wm}, -1)"], aout)
+    held = "yes" if _until(admin, WAITS_ON, (apid, 2378)) else "no"
+    tc = _bg(c, ["SET pgcolumnar.unique_lock_hold_ms = 6000", f"INSERT INTO ku11 VALUES ({wk}, -3)"], cout)
+    paused = _pausing(admin, cpid)
+    h.execute("SELECT pg_advisory_unlock(2378)")
+    waits_k = "no"
+    for _ in range(100):
+        if admin.execute("SELECT count(*) FROM pg_locks WHERE pid = %s AND NOT granted AND locktype = 'advisory' "
+                         "AND objsubid = 103 AND objid = %s", (apid, wkb)).fetchone()[0] == 1:
+            waits_k = "yes"
+            break
+        time.sleep(0.05)
+    # c, its probe failed, must now wait on wk's bucket, which a holds. Had a skipped that
+    # bucket, c's probe would pass, and its unique check would find a's index entry for wk
+    # and wait on a's transaction (#2390), not on the bucket.
+    waits_c = "hung"
+    for _ in range(300):
+        waits_c = admin.execute(
+            "SELECT CASE WHEN state = 'idle' THEN 'done' "
+            "WHEN EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = %s AND NOT l.granted AND l.locktype = 'advisory' "
+            "AND l.objsubid = 103 AND l.objid = %s) THEN 'waited:103' "
+            "WHEN EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = %s AND NOT l.granted "
+            "AND l.locktype = 'transactionid') THEN 'waited:xid' ELSE 'hung' END "
+            "FROM pg_stat_activity WHERE pid = %s", (cpid, wkb, cpid, cpid)).fetchone()[0]
+        if waits_c != "hung":
+            break
+        time.sleep(0.05)
+    if rd == "ok":
+        _first_error(d, ["COMMIT"])
+    ta.join(150)
+    ra = aout[0] if aout else "hung"
+    ra2 = _first_error(a, ["COMMIT"])
+    ra = ra if ra != "ok" else ra2
+    tc.join(150)
+    rc = cout[0] if cout else "hung"
+    _first_error(c, ["RESET pgcolumnar.unique_lock_hold_ms"])
+    rows = admin.execute(f"SELECT count(*) FROM ku11 WHERE id = {wk}").fetchone()[0]
+    return f"{held}|{paused}", f"{waits_k}|{waits_c}|{ra}|{rc}|{rows}"
+
+
 def _c2arm(a, b, admin):
     """b holds a key in each partition of kci; a spends its budget and inserts C1's keys,
     partition 0's last, then kw, in b's bucket there, and waits on b. -> (premise, reading)."""
@@ -599,7 +656,7 @@ def ult(pgc_cluster):
             for t in ("ku2", "ku3"):
                 c.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
                 c.execute(f"INSERT INTO {t} VALUES (0, 0)")
-            for t in ("ku4", "ku5", "ku6", "ku7", "ku8", "ku9", "ku10"):
+            for t in ("ku4", "ku5", "ku6", "ku7", "ku8", "ku9", "ku10", "ku11"):
                 c.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
                 c.execute(f"INSERT INTO {t} VALUES (0, 0)")
             c.execute("CREATE TABLE kd2 (id int UNIQUE DEFERRABLE INITIALLY DEFERRED, v int) USING pgcolumnar")
@@ -739,6 +796,8 @@ def ult(pgc_cluster):
                     r.update(_farm(a, b, cc, dd, ee, c))
                     r["s"] = _sarm(a, b, c)
                     r["p"] = _parm(a, b, cc, c)
+                    with psycopg.connect(dsn, autocommit=True) as hh:
+                        r["w premise"], r["w"] = _warm(a, cc, dd, hh, c)
 
                 # the budget holds under concurrency
                 c.execute("CREATE TABLE kci (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)")
@@ -1002,6 +1061,19 @@ def test_budget_under_concurrency(ult, expect):
     expect.text(ult["c1"], "ok|ok",
                 "an insert past its budget into 64 primary-key partitions that another open transaction inserted "
                 "into stays within the lock table")
+
+
+def test_convert_waits_premise(ult, expect):
+    expect.text(ult["w premise"], "yes|yes",
+                "premise: the inserter past its budget was held mid-statement, and the inserter inside its budget "
+                "paused holding the earlier key's bucket")
+
+
+def test_convert_waits_for_passing_inserter(ult, expect):
+    expect.text(ult["w"], "yes|waited:103|ok|23505|1",
+                "converting before a wait, an insert past its budget waits on a covered bucket that an inserter inside "
+                "its budget holds before its probe, whose probe then fails, and that inserter waits on the bucket and "
+                "fails with 23505: one row of the key")
 
 
 def test_wait_bound_premise(ult, expect):
