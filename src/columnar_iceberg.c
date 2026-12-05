@@ -1035,7 +1035,7 @@ ice_walk_data_files(const char *path, JsonbContainer *root,
 							ice_str_required(sc, "manifest-list", path),
 							"manifest-list", path);
 	mlbuf = ice_slurp_bin(ml_path, &mllen, cfg);
-	mfs = PgColumnarAvroReadManifestList(mlbuf, mllen, &nmf);
+	mfs = PgColumnarAvroReadManifestList(mlbuf, mllen, ml_path, &nmf);
 
 	for (mi = 0; mi < nmf; mi++)
 	{
@@ -1077,7 +1077,7 @@ ice_walk_data_files(const char *path, JsonbContainer *root,
 		m_path = ice_open_path(recorded_root, actual_root, mfs[mi].manifest_path,
 							   "manifest", path);
 		mbuf = ice_slurp_bin(m_path, &mlen, cfg);
-		entries = PgColumnarAvroReadManifest(mbuf, mlen, &ne);
+		entries = PgColumnarAvroReadManifest(mbuf, mlen, m_path, &ne);
 
 		for (ei = 0; ei < ne; ei++)
 		{
@@ -2560,6 +2560,7 @@ typedef struct IceEntry
 	int			nlower;
 	PgColumnarAvroBound *upper_bounds;
 	int			nupper;
+	bool		pruned;			/* a data file the caller's filter skips */
 }			IceEntry;
 
 /* deep-copy a bound map into the current memory context */
@@ -2657,33 +2658,45 @@ ice_part_incomparable(const PgColumnarAvroPartCell *cells, int n)
 	return false;
 }
 
-/* one position-delete row: drop row `pos` of data file `dpath`, if this delete's
- * sequence number is greater than that data file's */
-typedef struct IcePosDel
-{
-	char	   *dpath;
-	int64		pos;
-	int64		seq;
-}			IcePosDel;
-
 /*
- * The position-delete rows grouped by the data file they name (#1868). The scan
- * builds this once, so each data file looks up its own rows instead of walking
- * every row: the walk cost data files x position-delete rows.
+ * The position deletes, grouped by the data file they name (#1868, #2126). The
+ * scan builds this once, before it reads any data file, so each data file
+ * looks up its own deletes instead of walking every row: the walk cost data
+ * files x position-delete rows.
+ *
+ * A group is made for each distinct data file in the snapshot, before any
+ * delete file is read, and it points at that data entry's own file_path: no
+ * path is copied, however many delete rows repeat it. A delete row keeps only
+ * its position, 8 bytes, in the run of its delete file: every row of one delete
+ * file shares that file's sequence number, so the number is kept once per run
+ * rather than once per row, as a deletion vector keeps its ordinals. A row whose
+ * path names no data file, or only data files pruned before the read, is
+ * validated and then dropped, so it costs nothing (#2126).
  *
  * Two paths share a group exactly when ice_path_eq() calls them the same file,
  * the test the walk applied to each row: file:///a and /a share one, s3a://b/k
  * and s3://b/k share one, s3:///a and /a do not, and file://s3://b/k is not
  * s3://b/k. The table is keyed by a 64-bit hash of ice_path_tail() with its s3
  * flag as the seed, which is equal for any two paths ice_path_eq() calls equal.
- * A bucket keeps one group per distinct file, each holding the path of its
- * first row, and a lookup confirms a group with ice_path_eq(), so a hash
- * collision never merges two data files' rows. Nothing is allocated per path.
+ * A bucket keeps one group per distinct file, and a lookup confirms a group with
+ * ice_path_eq(), so a hash collision never merges two data files' deletes.
  */
+typedef struct IcePosRun
+{
+	int64		seq;			/* the delete file's data sequence number */
+	int64		n;
+	int64		cap;
+	uint64	   *pos;			/* ordinals, in read order */
+}			IcePosRun;
+
 typedef struct IcePosGroup
 {
-	const char *path;			/* the first row's file_path */
-	List	   *rows;			/* IcePosDel *, in read order */
+	const char *path;			/* the first data entry's file_path, not a copy */
+	bool		live;			/* some listing of the file survived pruning */
+	int			nruns;
+	int			capruns;
+	IcePosRun  *runs;
+	int64		nrows;
 }			IcePosGroup;
 
 typedef struct IcePosBucket
@@ -2720,73 +2733,54 @@ ice_posdel_group(IcePosBucket *b, const char *path, int *compared)
 	return NULL;
 }
 
-/* index posdels by data-file path, in the current memory context; NULL when
- * there are no rows */
-static HTAB *
-ice_index_pos_deletes(List *posdels)
-{
-	HASHCTL		ctl;
-	HTAB	   *idx;
-	ListCell   *lc;
-	long		ngroups = 0;
-
-	if (posdels == NIL)
-		return NULL;
-	memset(&ctl, 0, sizeof(ctl));
-	ctl.keysize = sizeof(uint64);
-	ctl.entrysize = sizeof(IcePosBucket);
-	ctl.hcxt = CurrentMemoryContext;
-	idx = hash_create("pgcolumnar iceberg_scan position deletes",
-					  list_length(posdels), &ctl,
-					  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
-	foreach(lc, posdels)
-	{
-		IcePosDel  *pd = (IcePosDel *) lfirst(lc);
-		uint64		h = ice_posdel_hash(pd->dpath);
-		IcePosBucket *b;
-		IcePosGroup *g = NULL;
-		bool		found;
-		int			unused = 0;
-
-		b = (IcePosBucket *) hash_search(idx, &h, HASH_ENTER, &found);
-		if (!found)
-			b->groups = NIL;
-		else
-			g = ice_posdel_group(b, pd->dpath, &unused);
-		if (g == NULL)
-		{
-			g = (IcePosGroup *) palloc(sizeof(IcePosGroup));
-			g->path = pd->dpath;
-			g->rows = NIL;
-			b->groups = lappend(b->groups, g);
-			ngroups++;
-		}
-		g->rows = lappend(g->rows, pd);
-	}
-	/* the index's size, for tests and diagnosis (#1868) */
-	elog(DEBUG1, "pgcolumnar iceberg_scan position-delete index: rows=%d paths=%ld",
-		 list_length(posdels), ngroups);
-	return idx;
-}
-
-/* the position-delete rows naming the data file at dp (as recorded, scheme
- * and all); *compared counts the groups compared on the way, for the DEBUG1
- * line */
-static List *
-ice_pos_deletes_for(HTAB *idx, const char *dp, int *compared)
+/* the group naming the same file as path, or NULL; *compared as above */
+static IcePosGroup *
+ice_posdel_find(HTAB *idx, const char *path, int *compared)
 {
 	uint64		h;
 	IcePosBucket *b;
-	IcePosGroup *g;
 
 	if (idx == NULL)
-		return NIL;
-	h = ice_posdel_hash(dp);
+		return NULL;
+	h = ice_posdel_hash(path);
 	b = (IcePosBucket *) hash_search(idx, &h, HASH_FIND, NULL);
-	if (b == NULL)
-		return NIL;
-	g = ice_posdel_group(b, dp, compared);
-	return g != NULL ? g->rows : NIL;
+	return b != NULL ? ice_posdel_group(b, path, compared) : NULL;
+}
+
+/* append pos to g's run for sequence number seq, in the current context. A
+ * delete file's rows arrive together, so its run is g's last one; a run is
+ * opened when the last one belongs to another delete file's number */
+static void
+ice_posdel_add(IcePosGroup *g, int64 seq, uint64 pos)
+{
+	IcePosRun  *r;
+
+	if (g->nruns == 0 || g->runs[g->nruns - 1].seq != seq)
+	{
+		if (g->nruns == g->capruns)
+		{
+			g->capruns = g->capruns ? g->capruns * 2 : 2;
+			g->runs = (g->runs == NULL)
+				? (IcePosRun *) palloc(g->capruns * sizeof(IcePosRun))
+				: (IcePosRun *) repalloc(g->runs, g->capruns * sizeof(IcePosRun));
+		}
+		r = &g->runs[g->nruns++];
+		r->seq = seq;
+		r->n = 0;
+		r->cap = 0;
+		r->pos = NULL;
+	}
+	r = &g->runs[g->nruns - 1];
+	if (r->n == r->cap)
+	{
+		r->cap = r->cap ? r->cap * 2 : 16;
+		r->pos = (r->pos == NULL)
+			? (uint64 *) MemoryContextAllocHuge(CurrentMemoryContext,
+												r->cap * sizeof(uint64))
+			: (uint64 *) repalloc_huge(r->pos, r->cap * sizeof(uint64));
+	}
+	r->pos[r->n++] = pos;
+	g->nrows++;
 }
 
 /* iceberg_scan collects the current snapshot's entries first (data and
@@ -2864,23 +2858,76 @@ ice_scan_cb(void *ctx, PgColumnarAvroManifestEntry *e,
 }
 
 /*
- * Read every collected position-delete file into a flat list of (dpath, pos,
- * seq). Each file is opened through the path boundary and read by the reserved
- * field ids, so column names/order in the file do not matter.
+ * Index the snapshot's position deletes by data file, in the current memory
+ * context; NULL when no Parquet position-delete file is listed. A group is made
+ * per distinct data file first (the table is sized by the data files, not by
+ * the delete rows), live when some listing of it survived pruning. Then every
+ * collected position-delete file is read, opened through the path boundary and
+ * read by the reserved field ids, so column names and order in the file do not
+ * matter. Each row is validated, and its position is kept only when its path
+ * names a live group.
  */
-static List *
-ice_read_pos_deletes(IceScanCtx *c)
+static HTAB *
+ice_index_pos_deletes(IceScanCtx *c)
 {
-	List	   *out = NIL;
+	HASHCTL		ctl;
+	HTAB	   *idx;
 	ListCell   *lc;
 	TupleDesc	dtd;
 	TupleTableSlot *wslot;
 	TupleTableSlot *rslot;
 	MemoryContext filectx;
 	int			fids[2];
+	bool		any = false;
+	int64		nrows = 0;
+	int64		nkept = 0;
+	long		npaths = 0;
+	char	   *last = NULL;	/* the previous row's path, NUL-terminated */
+	int			lastlen = -1;
+	int			lastcap = 0;
+	IcePosGroup *lastg = NULL;	/* its live group, or NULL */
 
-	if (c->posdel == NIL)
-		return NIL;
+	foreach(lc, c->posdel)
+	{
+		IceEntry   *pd = (IceEntry *) lfirst(lc);
+
+		if (pd->file_format == NULL ||
+			pg_strcasecmp(pd->file_format, "PUFFIN") != 0)
+			any = true;
+	}
+	if (!any)
+		return NULL;
+
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(uint64);
+	ctl.entrysize = sizeof(IcePosBucket);
+	ctl.hcxt = CurrentMemoryContext;
+	idx = hash_create("pgcolumnar iceberg_scan position deletes",
+					  Max(list_length(c->data), 1), &ctl,
+					  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	foreach(lc, c->data)
+	{
+		IceEntry   *d = (IceEntry *) lfirst(lc);
+		uint64		h = ice_posdel_hash(d->file_path);
+		IcePosBucket *b;
+		IcePosGroup *g = NULL;
+		bool		found;
+		int			unused = 0;
+
+		b = (IcePosBucket *) hash_search(idx, &h, HASH_ENTER, &found);
+		if (!found)
+			b->groups = NIL;
+		else
+			g = ice_posdel_group(b, d->file_path, &unused);
+		if (g == NULL)
+		{
+			g = (IcePosGroup *) palloc0(sizeof(IcePosGroup));
+			g->path = d->file_path;
+			b->groups = lappend(b->groups, g);
+		}
+		/* a file listed twice is live when EITHER listing survived */
+		g->live = g->live || !d->pruned;
+	}
 
 	dtd = CreateTemplateTupleDesc(2);
 	TupleDescInitEntry(dtd, 1, "file_path", TEXTOID, -1, 0);
@@ -2897,10 +2944,10 @@ ice_read_pos_deletes(IceScanCtx *c)
 	fids[1] = ICE_POSDEL_POS_ID;
 
 	/* each delete file's Parquet footer + metadata (which pq_read_file_into
-	 * leaves for its caller to reclaim) live in this scratch context, reset per
-	 * file so an upsert-heavy table's many delete files do not accumulate
-	 * O(files) footers. The (dpath, pos, seq) rows we keep are allocated in the
-	 * outer context so they survive the reset. */
+	 * leaves for its caller to reclaim) and its rows' detoasted values live in
+	 * this scratch context, reset per file so an upsert-heavy table's many
+	 * delete files do not accumulate O(files) footers. The positions we keep
+	 * are allocated in the outer context so they survive the reset. */
 	filectx = AllocSetContextCreate(CurrentMemoryContext,
 									"pgcolumnar iceberg_scan posdel",
 									ALLOCSET_DEFAULT_SIZES);
@@ -2937,7 +2984,10 @@ ice_read_pos_deletes(IceScanCtx *c)
 			Datum		d1 = slot_getattr(rslot, 1, &n1);
 			Datum		d2 = slot_getattr(rslot, 2, &n2);
 			int64		pos;
-			IcePosDel  *r;
+			text	   *t;
+			int			len;
+
+			CHECK_FOR_INTERRUPTS();
 
 			/*
 			 * Per the Iceberg spec a position-delete row's file_path (field id
@@ -2964,24 +3014,62 @@ ice_read_pos_deletes(IceScanCtx *c)
 						(errcode(ERRCODE_DATA_CORRUPTED),
 						 errmsg("iceberg: position-delete file \"%s\" has a negative pos " INT64_FORMAT,
 								pd->file_path, pos)));
+			nrows++;
 
-			/* keep the row in the outer context, not the per-file scratch */
+			/*
+			 * Writers store the same path on consecutive rows, so the group is
+			 * looked up again only when the path's bytes differ from the
+			 * previous row's. The comparison is of the bytes, never of the
+			 * pointers: the slot reuses its buffer from row to row.
+			 */
+			t = DatumGetTextPP(d1);
+			len = VARSIZE_ANY_EXHDR(t);
+			if (len != lastlen || memcmp(VARDATA_ANY(t), last, len) != 0)
+			{
+				int			unused = 0;
+
+				MemoryContextSwitchTo(old);
+				if (len + 1 > lastcap)
+				{
+					lastcap = Max(len + 1, lastcap * 2);
+					last = (last == NULL) ? (char *) palloc(lastcap)
+						: (char *) repalloc(last, lastcap);
+				}
+				MemoryContextSwitchTo(filectx);
+				memcpy(last, VARDATA_ANY(t), len);
+				last[len] = '\0';
+				lastlen = len;
+				lastg = ice_posdel_find(idx, last, &unused);
+				if (lastg != NULL && !lastg->live)
+					lastg = NULL;
+			}
+			if (lastg == NULL)
+				continue;		/* names no data file the scan reads */
+
+			/* keep the position in the outer context, not the per-file scratch */
 			MemoryContextSwitchTo(old);
-			r = (IcePosDel *) palloc(sizeof(IcePosDel));
-			r->dpath = text_to_cstring(DatumGetTextPP(d1));
-			r->pos = pos;
-			r->seq = pd->seq;
-			out = lappend(out, r);
+			if (lastg->nrows == 0)
+				npaths++;
+			ice_posdel_add(lastg, pd->seq, (uint64) pos);
+			nkept++;
 			MemoryContextSwitchTo(filectx);
 		}
 		tuplestore_end(ts);
 		MemoryContextSwitchTo(old);
 		MemoryContextReset(filectx);
+		/* the reset freed the detoasted values; the cached path is our copy */
 	}
 	MemoryContextDelete(filectx);
 	ExecDropSingleTupleTableSlot(wslot);
 	ExecDropSingleTupleTableSlot(rslot);
-	return out;
+	if (last != NULL)
+		pfree(last);
+	/* the index's size, for tests and diagnosis (#1868, #2126): the rows read,
+	 * the rows kept, and the data files they name */
+	elog(DEBUG1, "pgcolumnar iceberg_scan position-delete index: rows=" INT64_FORMAT
+		 " kept=" INT64_FORMAT " paths=%ld",
+		 nrows, nkept, npaths);
+	return idx;
 }
 
 /* one decoded v3 deletion vector: the sorted ordinals to drop from `dpath`,
@@ -3713,7 +3801,6 @@ PgColumnarIcebergScanCore(const char *path, TupleDesc tupdesc,
 	Jsonb	   *jb;
 	int		   *field_ids;
 	int			nfield;
-	List	   *posdels;
 	HTAB	   *posidx;
 	List	   *dvdels;
 	List	   *eqdels;
@@ -3749,14 +3836,41 @@ PgColumnarIcebergScanCore(const char *path, TupleDesc tupdesc,
 	 * metadata already parsed for the schema, so the file is read once) */
 	ice_walk_data_files(path, &jb->root, true, ice_scan_cb, &ctx, cfg);
 
-	/* read the position-delete files once into (dpath, pos, seq) rows, and the
-	 * applicable equality-delete files once into per-file delete-row sets
-	 * (both kinds are snapshot-global; equality deletes are validated against
-	 * the metadata -- equality_ids present, a present partition_spec_id naming
-	 * an unpartitioned spec, mappable column types -- while a delete no data
-	 * file is strictly older than is skipped as having no effect) */
-	posdels = ice_read_pos_deletes(&ctx);
-	posidx = ice_index_pos_deletes(posdels);
+	/* pruning: a caller-supplied filter may skip a whole data file whose
+	 * partition value or column bounds cannot match the scan's predicate
+	 * (the FDW). Skipping a file never changes correctness -- a false-negative
+	 * just reads a file that would have returned no rows -- so the filter is
+	 * only ever an optimization, never a source of wrong results. It is
+	 * decided here, before any delete file is read, so the position deletes
+	 * of a pruned data file are never kept (#2126). */
+	if (filter != NULL)
+	{
+		foreach(lc, ctx.data)
+		{
+			IceEntry   *d = (IceEntry *) lfirst(lc);
+			PgColumnarIceFileMeta meta;
+
+			meta.cells = d->part_cells;
+			meta.ncells = d->npart_cells;
+			meta.spec_id = d->spec_id;
+			meta.lower = d->lower_bounds;
+			meta.nlower = d->nlower;
+			meta.upper = d->upper_bounds;
+			meta.nupper = d->nupper;
+			d->pruned = filter(filterarg, &meta);
+			if (d->pruned)
+				pruned++;
+		}
+	}
+
+	/* index the position-delete files once by the data file each row names,
+	 * and read the applicable equality-delete files once into per-file
+	 * delete-row sets (both kinds are snapshot-global; equality deletes are
+	 * validated against the metadata -- equality_ids present, a present
+	 * partition_spec_id naming an unpartitioned spec, mappable column types --
+	 * while a delete no data file is strictly older than is skipped as having
+	 * no effect) */
+	posidx = ice_index_pos_deletes(&ctx);
 	{
 		int64		fmtver = 0;
 		int64		min_data_seq = PG_INT64_MAX;
@@ -3789,28 +3903,9 @@ PgColumnarIcebergScanCore(const char *path, TupleDesc tupdesc,
 		MemoryContext old;
 		ListCell   *lc2;
 
-		/* pruning: a caller-supplied filter may skip a whole data file whose
-		 * partition value or column bounds cannot match the scan's predicate
-		 * (the FDW). Skipping a file never changes correctness -- a false-negative
-		 * just reads a file that would have returned no rows -- so the filter is
-		 * only ever an optimization, never a source of wrong results. */
-		if (filter != NULL)
-		{
-			PgColumnarIceFileMeta meta;
-
-			meta.cells = d->part_cells;
-			meta.ncells = d->npart_cells;
-			meta.spec_id = d->spec_id;
-			meta.lower = d->lower_bounds;
-			meta.nlower = d->nlower;
-			meta.upper = d->upper_bounds;
-			meta.nupper = d->nupper;
-			if (filter(filterarg, &meta))
-			{
-				pruned++;
-				continue;
-			}
-		}
+		/* pruned above, before the deletes were indexed */
+		if (d->pruned)
+			continue;
 
 		if (d->file_format != NULL && pg_strcasecmp(d->file_format, "PARQUET") != 0)
 			ereport(ERROR,
@@ -3861,24 +3956,28 @@ PgColumnarIcebergScanCore(const char *path, TupleDesc tupdesc,
 			 * strict < instead. Skipped entirely when a DV applies. Only the
 			 * rows naming this file are visited, through the index (#1868). */
 			if (!dv_applies)
-				foreach(lc2, ice_pos_deletes_for(posidx, dp, &pd_compared))
-				{
-					IcePosDel  *pd = (IcePosDel *) lfirst(lc2);
+			{
+				IcePosGroup *g = ice_posdel_find(posidx, dp, &pd_compared);
+				int			k;
 
-					pd_visited++;
-					if (pd->seq >= d->seq)
-					{
-						pd_applied++;
-						if (nskip == cap)
-						{
-							cap = cap ? cap * 2 : 16;
-							skip = (skip == NULL)
-								? (uint64 *) palloc(cap * sizeof(uint64))
-								: (uint64 *) repalloc(skip, cap * sizeof(uint64));
-						}
-						skip[nskip++] = (uint64) pd->pos;
-					}
+				for (k = 0; g != NULL && k < g->nruns; k++)
+				{
+					IcePosRun  *r = &g->runs[k];
+
+					pd_visited += (int) r->n;
+					if (r->seq < d->seq || r->n == 0)
+						continue;
+					pd_applied += (int) r->n;
+					while (nskip + r->n > cap)
+						cap = cap ? cap * 2 : 16;
+					skip = (skip == NULL)
+						? (uint64 *) MemoryContextAllocHuge(CurrentMemoryContext,
+															cap * sizeof(uint64))
+						: (uint64 *) repalloc_huge(skip, cap * sizeof(uint64));
+					memcpy(skip + nskip, r->pos, r->n * sizeof(uint64));
+					nskip += (int) r->n;
 				}
+			}
 			/* the lookup's cost, for tests and diagnosis (#1868) */
 			elog(DEBUG1, "pgcolumnar iceberg_scan position deletes: compared=%d visited=%d applied=%d",
 				 pd_compared, pd_visited, pd_applied);

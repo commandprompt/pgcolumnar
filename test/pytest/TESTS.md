@@ -459,6 +459,14 @@ behaviour, the source of that number is named.
 - [411. test_import_triggers.py: import_arrow and import_parquet fire the triggers and check the foreign keys COPY FROM does](#411-test_import_triggerspy-import_arrow-and-import_parquet-fire-the-triggers-and-check-the-foreign-keys-copy-from-does)
 - [412. test_rollup_partitioned.py: rollups over a partitioned table whose partitions are columnar](#412-test_rollup_partitionedpy-rollups-over-a-partitioned-table-whose-partitions-are-columnar)
 - [413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned](#413-test_current_ofpy-update-and-delete--where-current-of-change-exactly-the-row-a-columnar-cursor-returned)
+- [414. test_parquet_codec_refusal.py: a Parquet codec this build cannot decode is refused by name](#414-test_parquet_codec_refusalpy-a-parquet-codec-this-build-cannot-decode-is-refused-by-name)
+- [415. test_parquet_brotli.py: BROTLI-compressed Parquet pages decode with libbrotlidec, and a build without it refuses them by name](#415-test_parquet_brotlipy-brotli-compressed-parquet-pages-decode-with-libbrotlidec-and-a-build-without-it-refuses-them-by-name)
+- [416. test_ci_builds_without_brotli.py: CI runs the BROTLI suite against a build without libbrotlidec](#416-test_ci_builds_without_brotlipy-ci-runs-the-brotli-suite-against-a-build-without-libbrotlidec)
+- [417. test_avro_codecs.py: Avro manifests in snappy and zstandard, bounded](#417-test_avro_codecspy-avro-manifests-in-snappy-and-zstandard-bounded)
+- [418. test_nested_write_fetch_cache.py: a row trigger whose body writes keeps its statement linear](#418-test_nested_write_fetch_cachepy-a-row-trigger-whose-body-writes-keeps-its-statement-linear)
+- [419. test_update_group_scaling.py: an UPDATE re-fetches each old row without reading the whole row-group list](#419-test_update_group_scalingpy-an-update-re-fetches-each-old-row-without-reading-the-whole-row-group-list)
+- [420. test_iceberg_pos_delete_memory.py: iceberg_scan holds position deletes in about 8 bytes a row](#420-test_iceberg_pos_delete_memorypy-iceberg_scan-holds-position-deletes-in-about-8-bytes-a-row)
+- [421. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks](#421-test_row_lock_tablepy-a-bulk-delete-or-update-over-many-columnar-partitions-holds-a-bounded-number-of-row-locks)
 
 ## 1. How to read a test in here
 
@@ -547,6 +555,11 @@ one of those eight measurements exited 0.
 | `test_layer_refuses_a_zero_expectation` | `--pgc-expect-tests 0` is refused | it would be satisfied by collecting nothing |
 | `test_an_unrunnable_test_does_not_leave_the_run_green` | a test declaring itself unrunnable exits 67 | **`1 passed`, exit 0** |
 | `test_an_unrunnable_test_names_its_reason_and_its_detail` | the `UNRUN` line carries reason and detail | nothing was printed at all |
+| `test_a_check_under_a_name_the_test_declined_is_refused` | a check under a name the same test declared unrunnable fails the test (#2372 review, B1) | a twin whose decline fell through timed the ratio anyway: `1 pass + 1 unrun = 2` for one check, exit 67 as a decline |
+| `test_a_decline_under_a_name_the_test_already_ran_is_refused` | the same contradiction in the other order, measured then declined, fails the test | the name is counted twice |
+| `test_a_check_under_a_name_declined_earlier_not_last_is_refused` | decline A, decline B, then check A fails the test: any earlier decline counts, not only the previous record (#2372 review, mutant L) | a refusal that read only the last record let native_fetch_position's shape through as `2 pass + 2 unrun = 4` |
+| `test_a_decline_under_a_name_run_earlier_not_last_is_refused` | check A, check B, then decline A fails the test | the reverse, two records back |
+| `test_other_names_still_run_after_a_decline` | **control**: a premise before a decline and a check after it, under other names, still pass, and the run still exits 67 | — |
 | `test_a_real_failure_outranks_an_unrunnable_test` | a run with both exits 1, not 67 | — |
 | `test_an_expected_unrunnable_test_leaves_the_run_green` | #1163. The same declaration the three arms above exit 67 for, listed for this major, exits 0, so the difference is the list and not the declaration |
 | `test_an_unlisted_unrunnable_test_is_named_and_refused` | the control beside it: an empty list refuses the same run, and names the test rather than counting it |
@@ -555,6 +568,11 @@ one of those eight measurements exited 0.
 | `test_a_conditional_row_lets_the_arm_run_once_its_condition_is_met` | with the condition met, the arm runs and the run exits 0, not as a stale list |
 | `test_a_conditional_row_refuses_a_decline_once_its_condition_is_met` | the control: with the condition met, an arm that still declines is refused (67); the inner arm is `test_optin_declines` |
 | `test_a_bare_variable_condition_is_met_by_any_value` | `unless-env VAR` is met by any non-empty value, for an opt-in variable that names an endpoint; the inner arm is `test_optin_endpoint` |
+| `test_an_if_env_row_lets_the_arm_decline_while_its_condition_is_met` | the mirror form, `MAJOR NODEID if-env VAR=VALUE` (#2370), covers an opt-out arm's decline while VAR has VALUE, as a timing check under PGC_SKIP_TIMING=1; the inner arm is `test_optout_flag` |
+| `test_an_if_env_row_lets_the_arm_run_while_its_condition_is_unmet` | without the variable the arm runs and the run exits 0, not as a stale list |
+| `test_an_if_env_row_refuses_a_decline_while_its_condition_is_unmet` | the control: without the variable the row does not apply, so a decline is refused (67); the inner arm is `test_optout_declines` |
+| `test_an_if_env_row_whose_arm_runs_anyway_is_stale` | **removal proof**: with the variable set, an arm that ran anyway is a stale row (67), which is what notices a timing check whose PGC_SKIP_TIMING branch was removed; the inner arm is `test_optout_runs_anyway` |
+| `test_a_bare_variable_if_env_row_is_met_by_any_value` | `if-env VAR` with no value applies whenever VAR is set and non-empty, as the bare `unless-env VAR` is met (#2372 review); the inner arm is `test_optout_any` |
 | `test_a_row_with_any_other_suffix_is_refused` | fail closed: an unknown suffix raises, naming the forms a row may take, rather than leaving the row dead |
 | `test_a_listed_test_the_run_never_collected_is_not_a_stale_row` | and the premise that direction owes (#1204). `allowed - actual` reads as "listed, did not decline", which is only answerable for a test the run COLLECTED. A one-file run on PG 15-17 collected none of the others and exited 67 while its own file passed, telling the reader to edit a list that was correct |
 | `test_a_listed_decliner_under_xdist_leaves_the_run_green` | #1892. Under `-n 2` a listed decline exits 0, as the serial run does, and no process reports it as unexpected or stale. A second listed row names a file the run never collects; mutant M6, which skips the #1204 intersection when the workers report ids, calls it stale (`got 1 want 0`). Before the fix the controller judged against an empty collection and exited 67; the inner arms are `test_xdist_inner_decliner`, `test_xdist_inner_one`, `test_xdist_inner_two` and `test_xdist_inner_three` |
@@ -996,6 +1014,7 @@ is where a wrong quote would hide.
 | `test_build_once_serialises_concurrent_callers` | two callers at once, with a build slow enough to overlap: one builds and the other waits on the lock and finds its marker (without the lock both build; #1339) |
 | `test_build_once_rebuilds_for_a_different_prefix` | running against two majors in turn rebuilds for each |
 | `test_editing_the_source_rebuilds` | the marker is keyed on the source fingerprint, not just the prefix |
+| `test_changing_the_build_environment_rebuilds` | the marker is keyed on the Makefile overrides too: setting or unsetting `PGC_WITHOUT_BROTLI` rebuilds (#2383 review, B1, where a stale marker made CI test the linked library) |
 | `test_the_fingerprint_reads_content_not_mtime` | `touch` does not move the fingerprint; an edit does |
 | `test_an_unfingerprintable_tree_always_rebuilds` | no fingerprint means no key, and no key must mean rebuild |
 | `test_a_server_older_than_the_library_is_refused` | `predates` |
@@ -2145,6 +2164,7 @@ fixtures are read off `conftest.py` rather than named in the classifier.
 | `test_the_job_installs_no_database_driver` | the job asserts psycopg is absent rather than assuming it |
 | `test_the_cluster_job_runs_the_other_half_and_derives_it` | the complement of `NO_CLUSTER` is RUN, derived not listed, and asserts the driver IS present |
 | `test_both_pytest_jobs_assert_how_many_tests_they_collected` | each job, in its own code lines rather than a count over the file, passes `--pgc-expect-tests` from the tracked file and guards the read |
+| `test_both_cluster_jobs_set_pgc_skip_timing` | the pytest-cluster job of `ci.yml` and of `nightly.yml`, each in its own code lines, exports PGC_SKIP_TIMING=1, without which a twin's skip is a switch wired to nothing (#2370) |
 | `test_each_expected_count_is_stated_exactly_once` | `expected_tests.txt` states each key on one line — a keep-both merge duplicates it, `awk` then hands the flag a multi-line value, and the arm above could not see it because it builds a dict |
 | `test_a_duplicated_count_is_caught_and_the_dict_form_is_not` | **removal proof**: the same fixture read both ways, so the dict form is shown keeping the LAST line while the line form names the duplicate |
 | `test_the_shell_reference_detector_sees_code_and_not_prose` | the premise: a docstring is prose, a string passed to bash is a reference, an f-string counts once |
@@ -8657,15 +8677,15 @@ The pytest twin of `test/native_fetch_projection.sh` (ported for #1341), every c
 
 ## 167. test_native_fetch_position.py: a fetch by row number costs the same anywhere in its group
 
-The pytest twin of `test/native_fetch_position.sh` (ported for #1341), every check by the shell's name. A cached row group still walked to the row: it counted the validity bits below the row, then decoded and discarded that many values (#143). A rank prefix over the validity bitmap and an offset table for varying-length columns make each fetch O(1). Every fetch here runs with the columnar custom scan off, and each measurement first asserts that its plan reads the index. With only `enable_seqscan=off`, every query scanned instead and none fetched by row number. The timing ratios read the same ranges three times. An UPDATE would write its rows into a new group, so later passes would fetch elsewhere.
+The pytest twin of `test/native_fetch_position.sh` (ported for #1341), every check by the shell's name. A cached row group still walked to the row: it counted the validity bits below the row, then decoded and discarded that many values (#143). A rank prefix over the validity bitmap and an offset table for varying-length columns make each fetch O(1). Every fetch here runs with the columnar custom scan off, and each measurement first asserts that its plan reads the index. With only `enable_seqscan=off`, every query scanned instead and none fetched by row number. The timing ratios read the same ranges three times. An UPDATE would write its rows into a new group, so later passes would fetch elsewhere. With PGC_SKIP_TIMING=1, which the pytest-cluster jobs set, the two ratios are declared unrunnable under the shell's names after their plan premises run (#2370); `expected_unrunnable.txt` lists them `if-env PGC_SKIP_TIMING=1`. No CI job measures either ratio: the suites jobs skip `native_fetch_position.sh` under the same flag. Only a local `run_all_versions.sh` run without the flag measures them.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
 | `test_every_fetched_value_matches_the_heap_mirror` | the group is one row group, and fixed, varying-length and heavily-null columns fetched through the index match a heap mirror, at every probed position |
-| `test_the_cost_does_not_depend_on_the_position` | fetching the last twentieth of the group costs under three times the first |
-| `test_a_bigger_group_does_not_cost_more_per_fetch` | the same far-end fetches in a group twice the size cost under 1.8 times as much |
+| `test_the_cost_does_not_depend_on_the_position` | fetching the last twentieth of the group costs under three times the first; unrunnable under PGC_SKIP_TIMING=1 |
+| `test_a_bigger_group_does_not_cost_more_per_fetch` | the same far-end fetches in a group twice the size cost under 1.8 times as much; unrunnable under PGC_SKIP_TIMING=1 |
 | `test_the_indexes_that_make_it_constant_are_in_the_fetch` | `pgcolumnar_fetch_row` takes the rank from the prefix and a varying-length value from the offset table |
 
 ## 168. test_native_fetch_cache.py: the fetch-by-row-number cache
@@ -8677,7 +8697,7 @@ The pytest twin of `test/native_fetch_cache.sh` (ported for #1341), every check 
 | test | what it holds |
 | --- | --- |
 | `test_the_cache_makes_one_big_group_cost_what_ten_small_ones_do` | each reading measured the geometry it meant to, one big group costs under three times ten small ones, and the updated rows are right |
-| `test_the_scoping_guards_are_in_the_source` | the cache key includes the storage id, an earlier command's entry is rejected, a hit re-checks four fields, and the cache is freed at executor end (`PgColumnarReleaseFetchCache()`) and its descriptors cleared at transaction end (`PgColumnarDiscardFetchCache()`), each matched as a call (#2179 review) |
+| `test_the_scoping_guards_are_in_the_source` | the cache key includes the storage id, an entry from before a metadata wipe is rejected (an earlier command's entry until #2369), a hit re-checks four fields, and the cache is freed at executor end (`PgColumnarReleaseFetchCache()`) and its descriptors cleared at transaction end (`PgColumnarDiscardFetchCache()`), each matched as a call (#2179 review) |
 | `test_a_wide_groups_decode_scratch_does_not_blow_the_cap` | a wide group's point query drives the fetch path, costs under five times a small group's, and answers the same |
 | `test_crossing_the_cap_costs_per_column` | four and five projected columns drive the fetch path, five costs under twelve times four, and every over-cap column reads back its value |
 
@@ -15260,7 +15280,7 @@ The twin of `test/planner_choice_quality.sh` (#433, #434). On 200,000 wide rows 
 
 ### Every test
 
-Every test makes one check under the shell's name, on a private database with serial planning, as the shell's cluster runs. Each arm runs its EXPLAIN, a warming run and the timed run in one session, so the plan named is the plan timed. An error, a statement-timeout cancel or a lost connection is a failure by name, never a short time. With PGC_SKIP_TIMING=1 nothing executes, the fixture is 20,000 rows, and the two measured tests per query are declared unrunnable under the shell's names, so the session does not end green; the shell's driver does not run the suite at all under that flag.
+Every test makes one check under the shell's name, on a private database with serial planning, as the shell's cluster runs. Each arm runs its EXPLAIN, a warming run and the timed run in one session, so the plan named is the plan timed. An error, a statement-timeout cancel or a lost connection is a failure by name, never a short time. With PGC_SKIP_TIMING=1 nothing executes, the fixture is 20,000 rows, and the two measured tests per query are declared unrunnable under the shell's names; `expected_unrunnable.txt` lists those four `if-env PGC_SKIP_TIMING=1`, which the pytest-cluster jobs set (#2370). The shell's driver does not run the suite at all under that flag, so no CI job measures the ratio; only a local `run_all_versions.sh` run without the flag does.
 
 | test | what it holds |
 | --- | --- |
@@ -17425,7 +17445,7 @@ Under #2109's binding (by name by default, or `match_by` `name_ci` or `position`
 
 ## 398. test_index_concurrently.py: CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY on a columnar table
 
-The twin of `test/index_concurrently.sh`, with the same 58 check names (#2099). `index_validate_scan` raised `columnar: concurrent index validate is not supported yet`, so every `CREATE INDEX CONCURRENTLY` and `REINDEX CONCURRENTLY` failed and left an invalid index (or a `_ccnew` one) behind. It now inserts every row visible to core's reference snapshot that the index lacks, in two passes because a columnar scan promises no row-number order: the visible rows' synthetic TIDs are sorted and merged with the index's, and each missing row is fetched under the same snapshot and inserted. The indexes are on `(k, cic_gate(k))`; `cic_gate` blocks on advisory lock 2099 only in the DDL's session, so a gate connection stops the build (phase 1) or validate (phase 3) at a known point, and an open writer holds phase 2. One arm pauses validate after the reference snapshot and before its first row group with the developer setting `pgcolumnar.validate_hold_ms` (wait event Extension), and commits a delete there: a reader older than the delete must still find the rows through the index. A partial index whose predicate column (`v`) is not an index column makes validate's fetch return that column. The unique arms hold the unique-key lock, which now covers an index that is ready but not valid, the validate pass's wait for an inserter holding the key it inserts, the invalid index a failed build leaves (still enforced, still locked), and the lock order across two unique indexes while the second is built (one inserter fails 23505, neither deadlocks), and an inserter that waits for one unique index's key lock across an ANALYZE and then computes a plpgsql key for the next one: the cache entry it walked was freed under it. REINDEX TABLE CONCURRENTLY also runs on a partitioned table with two columnar partitions and a heap one. Each hold is polled in `pg_locks` or `pg_stat_activity`, and the DDL and every blocking statement run in a thread. Every scenario runs on heap too, through the same code, except the validate pause, which heap's validate does not have. A private database.
+The twin of `test/index_concurrently.sh`, with the same 85 check names (#2099, #2379). `index_validate_scan` raised `columnar: concurrent index validate is not supported yet`, so every `CREATE INDEX CONCURRENTLY` and `REINDEX CONCURRENTLY` failed and left an invalid index (or a `_ccnew` one) behind. It now inserts every row visible to core's reference snapshot that the index lacks, in two passes because a columnar scan promises no row-number order: the visible rows' synthetic TIDs are sorted and merged with the index's, and each missing row is fetched under the same snapshot and inserted. The indexes are on `(k, cic_gate(k))`; `cic_gate` blocks on advisory lock 2099 only in the DDL's session, so a gate connection stops the build (phase 1) or validate (phase 3) at a known point, and an open writer holds phase 2. One arm pauses validate after the reference snapshot and before its first row group with the developer setting `pgcolumnar.validate_hold_ms` (wait event Extension), and commits a delete there: a reader older than the delete must still find the rows through the index. A partial index whose predicate column (`v`) is not an index column makes validate's fetch return that column. The unique arms hold the unique-key lock, which now covers an index that is ready but not valid, the validate pass's wait for an inserter holding the key it inserts, the invalid index a failed build leaves (still enforced, still locked), and the lock order across two unique indexes while the second is built (one inserter fails 23505, neither deadlocks), and an inserter that waits for one unique index's key lock across an ANALYZE and then computes a plpgsql key for the next one: the cache entry it walked was freed under it. REINDEX TABLE CONCURRENTLY also runs on a partitioned table with two columnar partitions and a heap one. Each hold is polled in `pg_locks` or `pg_stat_activity`, and the DDL and every blocking statement run in a thread. Every scenario runs on heap too, through the same code, except the validate pause, which heap's validate does not have. A private database.
 
 Removal proof, measured in both harnesses with the same red sets. On main's source (203d5596), run with these tests, 27 of these checks are red on PG 17 and 26 on PG 18, with the am_contracts check `test_create_index_concurrently_leaves_a_valid_index` red beside them. The red checks are every columnar arm. The cache arm is red on both: an inserter that waited out a key lock across an `ANALYZE` reads a freed unique-index cache entry. Main's backend crashed (signal 11) in that arm on PG 17, which reddens the crash count there too. On PG 18 it failed with XX000 instead, in all three rounds. Two checks stay green on main: the answers after `REINDEX INDEX` and `REINDEX TABLE CONCURRENTLY` on the unpartitioned tables, because main's REINDEX fails and the old index survives. The partitioned arm counts the rebuilt indexes and is red. The premises and the heap controls pass.
 
@@ -17446,6 +17466,10 @@ On PG 18, each mutant was a clean build, and each red count holds in both harnes
 A rewrite verb run by hand during a build (#2341 review): `compact_rewrite` or `recluster` waits for the build's `SHARE UPDATE EXCLUSIVE` while its statement holds a snapshot, and after validate the build waits for that snapshot, so the two deadlock. The verb began waiting first, while validate was held, and its one deadlock check found no cycle, so the build is the side that fails (`40P01`), and it leaves an invalid index. The table keeps every live row. `docs/limitations.md` states it.
 - The pass-2 fetch returning only the index columns: 1 red, the partial index's answers.
 - An invalidated cache entry freed at once under a running key-lock loop: 3 red, because the lock-order and cache arms crash the backend, and the crash count with them.
+
+A snapshot held elsewhere (#2379). Heap's concurrent build indexes exactly the rows its own MVCC snapshot sees, and asks for the horizon of every running snapshot only in a plain build. The columnar build asked for that horizon in a concurrent build too, so one idle `REPEATABLE READ` session anywhere kept every deleted row's entry, and `test_reindex_concurrently_reclaims` flaked in the parallel cluster job whenever another worker had a snapshot open. Each of these arms now holds a `REPEATABLE READ` snapshot, taken before the delete, in another connection while the build runs. Core then waits for that snapshot (a `virtualxid` wait, asserted), and only then does the holder count its rows and commit. Arms: `REINDEX INDEX CONCURRENTLY` (the reclaim test, now deterministic), `CREATE INDEX CONCURRENTLY`, a parallel `REINDEX INDEX CONCURRENTLY` (premise: the DEBUG1 line names the parallel branch), and `REINDEX TABLE CONCURRENTLY` on a partitioned table, each with a heap control and with index-only, bitmap and index-scan answers checked against a seq scan. Further arms: writes during a gated build with the snapshot held, CIC UNIQUE over keys deleted and inserted again (no false 23505) and over a duplicate (23505), and a plain `REINDEX`, whose index must still give the held snapshot every row it sees. No snapshot that sees a row the concurrent build left out can use the new index, because core waits for it first. So the writes arm asserts that wait rather than a reader finding such a row through the index.
+
+Removal proof for #2379, in both harnesses with the same names: on main's source (5c7b5a23), 4 checks are red on PG 15, 16, 17, 18, 19 and 18 cassert: the reclaim test, the CIC, parallel and partitioned reclaim arms. Each mutant was a clean build on PG 17, with the same red set in both harnesses. The horizon taken from the build's snapshot for a plain build too: 1 red, the plain `REINDEX` arm (the held snapshot finds 12858 rows through the index where its seq scan finds 17143). The fix applied to the serial branch only: 1 red, the parallel arm. A concurrent build that keeps the old horizon and indexes every row as live: 6 red, the four reclaim arms and the reused-key unique arm with its answers (false 23505).
 
 ### Every test
 
@@ -17500,6 +17524,35 @@ A rewrite verb run by hand during a build (#2341 review): `compact_rewrite` or `
 | `test_reindex_table_answers` | both indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a seq scan does (md5) |
 | `test_reindexed_same_rows_as_heap` | premise: the reindexed columnar tables hold the same rows as their heap controls |
 | `test_reindex_concurrently_reclaims` | REINDEX INDEX CONCURRENTLY after a committed delete of most rows reclaims their entries, as heap's does |
+| `test_held_snapshot_premise` | premise: the held snapshot is older than the delete, and REINDEX INDEX and CREATE INDEX CONCURRENTLY wait for it after their build, on columnar and heap |
+| `test_held_snapshot_reindex_heap_control_valid` | heap control: with a snapshot older than the delete held elsewhere, REINDEX INDEX CONCURRENTLY leaves a valid index |
+| `test_held_snapshot_reindex_valid` | with a snapshot older than the delete held elsewhere, REINDEX INDEX CONCURRENTLY leaves a valid columnar index |
+| `test_held_snapshot_cic_heap_control` | heap control: with a snapshot older than the delete held elsewhere, CREATE INDEX CONCURRENTLY leaves a valid index without the deleted rows' entries |
+| `test_held_snapshot_cic_reclaims` | with a snapshot older than the delete held elsewhere, CREATE INDEX CONCURRENTLY leaves a valid columnar index without the deleted rows' entries, as heap's |
+| `test_held_snapshot_answers` | the columnar indexes REINDEX INDEX and CREATE INDEX CONCURRENTLY built with that snapshot held answer as a seq scan does: index-only, bitmap and by fetch (md5) |
+| `test_held_snapshot_parallel_premise` | premise: with parallel maintenance workers, REINDEX INDEX CONCURRENTLY of the columnar index takes the parallel branch, and waits for the held snapshot |
+| `test_held_snapshot_parallel_heap_control` | heap control: a parallel REINDEX INDEX CONCURRENTLY with a snapshot older than the delete held elsewhere reclaims the deleted rows' entries |
+| `test_held_snapshot_parallel_reclaims` | a parallel REINDEX INDEX CONCURRENTLY of a columnar index with a snapshot older than the delete held elsewhere reclaims the deleted rows' entries, as heap's does |
+| `test_held_snapshot_parallel_answers` | the columnar index the parallel REINDEX INDEX CONCURRENTLY built answers as a seq scan does: index-only, bitmap and by fetch (md5) |
+| `test_held_snapshot_partitioned_heap_control` | heap control: REINDEX TABLE CONCURRENTLY on a partitioned table, with a snapshot older than the delete held elsewhere, reclaims the deleted rows' entries in each partition |
+| `test_held_snapshot_partitioned_reclaims` | REINDEX TABLE CONCURRENTLY on a partitioned columnar table, with a snapshot older than the delete held elsewhere, reclaims the deleted rows' entries in each partition, as heap's does |
+| `test_xid_holder_reindex_heap_control` | heap control: REINDEX INDEX CONCURRENTLY while an idle transaction that holds an xid is open reclaims the deleted rows' entries |
+| `test_xid_holder_reindex_reclaims` | REINDEX INDEX CONCURRENTLY of a columnar index while an idle transaction that holds an xid is open reclaims the deleted rows' entries, as heap's does |
+| `test_held_snapshot_partitioned_answers` | the partition indexes it rebuilt answer as a seq scan does, index-only and by fetch (md5) |
+| `test_held_snapshot_writes_premise` | premise: the build is held at the gate, then waits for the reader that sees the deleted rows and for the held snapshot; the writes landed; both snapshots saw their rows |
+| `test_held_snapshot_writes_heap_control` | heap control: CREATE INDEX and REINDEX INDEX CONCURRENTLY with writes during the build and a snapshot older than a delete held elsewhere leave valid indexes |
+| `test_held_snapshot_writes_valid` | CREATE INDEX and REINDEX INDEX CONCURRENTLY with writes during the build and a snapshot older than a delete held elsewhere leave valid columnar indexes |
+| `test_held_snapshot_writes_heap_control_answers` | heap control: those indexes answer as a seq scan does, and find the rows inserted and updated during the build (md5) |
+| `test_held_snapshot_writes_answers` | the columnar indexes built with writes during the build and that snapshot held answer as a seq scan does: index-only, bitmap and by fetch, and find the rows inserted and updated during the build (md5) |
+| `test_held_snapshot_writes_same_rows_as_heap` | premise: the columnar tables and their heap controls hold the same rows after those writes |
+| `test_held_snapshot_unique_reused_heap_control` | heap control: with a snapshot older than a delete held elsewhere, CIC UNIQUE over keys deleted and inserted again succeeds |
+| `test_held_snapshot_unique_reused` | with a snapshot older than a delete held elsewhere, CIC UNIQUE on columnar over keys deleted and inserted again succeeds (no false 23505), as on heap |
+| `test_held_snapshot_unique_duplicate_heap_control` | heap control: with a snapshot held elsewhere, CIC UNIQUE over a duplicate committed before the build fails in the build (23505) |
+| `test_held_snapshot_unique_duplicate` | with a snapshot held elsewhere, CIC UNIQUE on columnar over a duplicate committed before the build fails in the build (23505), as on heap |
+| `test_held_snapshot_unique_answers` | the columnar unique index built over the reused keys answers as a seq scan does (md5) |
+| `test_held_snapshot_plain_reindex_premise` | premise: the plain REINDEX's index is the one an index-only, a bitmap and an index scan read, and the held snapshot still sees the deleted rows |
+| `test_held_snapshot_plain_reindex_heap_control` | heap control: after a plain REINDEX, a snapshot older than the delete finds every row it sees through the index, three ways (md5) |
+| `test_held_snapshot_plain_reindex` | after a plain REINDEX of a columnar index, a snapshot older than the delete finds every row it sees through the index: index-only, bitmap and by fetch (md5) |
 | `test_reindex_partitioned` | REINDEX TABLE CONCURRENTLY on a partitioned table with columnar and heap partitions leaves every index valid and no `_ccnew` |
 | `test_reindex_partitioned_answers` | the partition indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a seq scan does, index-only and by fetch (md5) |
 | `test_rewrite_during_build_waits` | two parameters, `compact_rewrite` and `recluster`: premise: the build is held in validate while the verb, run by hand, waits for the table's lock |
@@ -18192,3 +18245,252 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 | `test_currtid2_heap_after_update` | premise: on heap, currtid2 of an updated row's old ctid returns its new ctid |
 | `test_currtid2_columnar_after_update` | on columnar, currtid2 of an updated row's old ctid returns that old ctid |
 | `test_no_backend_crashed_during_the_cursors` | no backend was terminated by a signal during the cursors |
+
+## 414. test_parquet_codec_refusal.py: a Parquet codec this build cannot decode is refused by name
+
+The twin of `test/parquet_codec_refusal.sh`, with the same 19 check names (#2124, part 2). The reader decodes UNCOMPRESSED, SNAPPY, GZIP, ZSTD and LZ4_RAW pages, the last three only with their library. A column chunk in any other codec (LZO, the Hadoop-framed LZ4, or a number parquet.thrift does not define) failed as XX001 "could not decode Parquet column 0 in row group 0", which names neither the codec nor the file. It is now refused with 0A000, and the message names the file, the column and the codec. LZO stands for a codec no build decodes, so the suite holds whichever optional libraries the build links. Only the columns a query reads are checked. So a foreign-table query that reads only `id` from a file whose `s` is LZO reads every row, and a SNAPPY file reads as a control. The files come from `test/craft_parquet_codec_refusal.py`. pyarrow writes the SNAPPY file. The other files are written uncompressed and their footer codec is rewritten, one byte per column chunk. Each premise reads the codec numbers from the file's own footer with the crafter's walker, not with the reader under test. The refusals run through `read_parquet`, the foreign table and `import_parquet`. The codec is per column chunk, so `rg2.parquet` holds two row groups, and only row group 1's `s` is LZO. A foreign table bound by position reads the file's `s` as its `b`, and the message must name `s`, the file's column. A codec of -1, as only a corrupt footer holds, is named by number.
+
+Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's source, or the check removed, reddens the 10 refusals. Leaving out the file path reddens the same 10. Checking every leaf, read or not, reddens the `id`-only control. Refusing every codec but UNCOMPRESSED reddens the SNAPPY control. Naming codec 5 `LZ4_RAW` reddens the Hadoop LZ4 arm, and naming an undefined codec `?` reddens the codec 8 and codec -1 arms. Checking each column only in the first row group read, or checking row group 0's codec for every row group, reddens the 2 `rg2` arms. Naming the table's attribute instead of the file's column reddens the position arm. Dropping the `codec < 0` guard in `PgColumnarParquetCodecName` survives: on this build the out-of-bounds read happens to find NULL.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_col_lzo_files_footer_names_s_as_lzo` | premise: col_lzo.parquet's footer names id uncompressed and s as LZO |
+| `test_the_snappy_file_is_snappy` | premise: snappy.parquet stores every column as SNAPPY |
+| `test_the_lzo_files_footer_names_lzo` | premise: lzo.parquet's footer names LZO for every column |
+| `test_the_lz4h_files_footer_names_hadoop_lz4` | premise: lz4h.parquet's footer names the Hadoop-framed LZ4 for every column |
+| `test_the_codec8_files_footer_names_codec_8` | premise: codec8.parquet's footer names codec 8 for every column |
+| `test_the_codecneg_files_footer_names_codec_minus_1` | premise: codecneg.parquet's footer names codec -1 for every column |
+| `test_the_rg2_file_has_lzo_only_in_its_second_row_group` | premise: rg2.parquet has two row groups and only row group 1's s is LZO |
+| `test_a_query_that_leaves_the_lzo_column_unread_reads_every_row` | a query that reads only id from a file whose s is LZO reads every row |
+| `test_a_snappy_file_reads_every_row` | a SNAPPY file reads every row |
+| `test_the_lzo_column_is_refused_by_name` | reading the LZO column is refused with 0A000 naming LZO, the file and the column |
+| `test_an_lzo_file_is_refused_by_name` | an LZO file is refused with 0A000 naming LZO |
+| `test_a_hadoop_lz4_file_is_refused_by_name` | a Hadoop-framed LZ4 file is refused with 0A000 naming LZ4 |
+| `test_an_undefined_codec_is_refused_by_number` | a codec parquet.thrift does not define is refused with 0A000 naming its number |
+| `test_a_negative_codec_is_refused_by_number` | a negative codec from a corrupt footer is refused with 0A000 naming its number |
+| `test_an_lzo_chunk_in_the_second_row_group_is_refused` | an LZO chunk in the second row group is refused by name |
+| `test_a_table_bound_by_position_names_the_files_column` | a table bound by position is refused naming the file's column, not the table's |
+| `test_the_foreign_table_refuses_the_lzo_column` | the foreign table refuses the LZO column the same way |
+| `test_import_parquet_refuses_the_lzo_column` | import_parquet refuses the LZO column the same way |
+| `test_import_parquet_refuses_an_lzo_chunk_in_the_second_row_group` | import_parquet refuses an LZO chunk in the second row group |
+
+## 415. test_parquet_brotli.py: BROTLI-compressed Parquet pages decode with libbrotlidec, and a build without it refuses them by name
+
+The twin of `test/parquet_brotli.sh`, with the same 20 check names (#2124, part 3). The Makefile links libbrotlidec when pkg-config finds it, and `make PGC_WITHOUT_BROTLI=1` leaves it out. Every arm runs in both kinds of build. Whether the module links libbrotlidec is read from the installed `.so`: does it reference `BrotliDecoderDecompress`? A build that links it must decode; one that does not must refuse each BROTLI column with 0A000, naming the file, the column and BROTLI. A premise pins the kind: the module links libbrotlidec unless `PGC_WITHOUT_BROTLI=1`, which only CI's PG 18 steps without the library set. The files come from `test/craft_parquet_brotli.py`. pyarrow writes 20000 rows uncompressed and as BROTLI, an all-NULL column whose dictionary page states 0 bytes, and a file in data page v2, where only the values are compressed; read_parquet, the foreign table and import_parquet must give the uncompressed copy's md5. The crafter also builds pages byte by byte: 1, 2, 3 in one BROTLI page that pyarrow reads, the same page stating 13 and 11 bytes, a stream cut before its final empty meta-block byte (03), after which the decoder has written all 12 bytes and only its result refuses it, and a stream that expands to 256 MiB while its page states 12. Each malformed page must give XX001, and the bomb must raise the backend's peak memory (VmHWM) by less than 64 MB.
+
+Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Reporting BROTLI as not built while linked reddens the 11 decode arms. Dropping the output-length comparison reddens the 13-byte arm. Decoding into a buffer that grows with the stream, as a decoder sized by its own estimate would, reddens the memory arm (peak rose 268556 kB). A streaming decode that accepts NEEDS_MORE_INPUT reddens the cut-stream arm, which it reads as three numbers. A Makefile that ignores `PGC_WITHOUT_BROTLI` reddens the premise in the build without the library. A build without the library with the variable unset reddens the same premise.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_brotli_file_is_brotli_throughout` | premise: brotli.parquet stores every column as BROTLI |
+| `test_the_rows_file_is_the_same_rows_uncompressed` | premise: rows.parquet holds the same 20000 rows uncompressed |
+| `test_pyarrow_reads_the_hand_built_page` | premise: pyarrow reads the hand-built BROTLI page as 1,2,3 |
+| `test_the_allnull_files_s_is_brotli_with_a_dictionary_page` | premise: allnull.parquet's s is BROTLI with a dictionary page |
+| `test_the_bomb_page_expands_to_256_mib_and_states_12` | premise: the bomb page's stream expands to 268435456 bytes and its header states 12 |
+| `test_the_cut_page_lost_only_its_last_meta_block_byte` | premise: the cut page lost only its stream's final empty meta-block byte (03), and pyarrow refuses it |
+| `test_the_v2_file_has_v2_pages_and_nulls` | premise: v2.parquet's first data pages are DATA_PAGE_V2 and s holds 1667 NULLs |
+| `test_the_module_links_libbrotlidec_unless_told_not_to` | premise: the module links libbrotlidec unless PGC_WITHOUT_BROTLI=1 |
+| `test_read_parquet_decodes_a_brotli_file` | read_parquet decodes a BROTLI file to its uncompressed copy's rows, or refuses it by name without libbrotlidec |
+| `test_the_foreign_table_decodes_a_brotli_file` | the foreign table decodes the BROTLI file to the same rows, or refuses it by name without libbrotlidec |
+| `test_import_parquet_stores_a_brotli_files_rows` | import_parquet stores the BROTLI file's rows, or refuses it by name without libbrotlidec |
+| `test_an_all_null_brotli_column_reads` | an all-NULL BROTLI column reads as 3 rows, none non-NULL |
+| `test_read_parquet_decodes_a_brotli_v2_file` | read_parquet decodes a BROTLI data page v2 file to its uncompressed copy's rows |
+| `test_the_hand_built_page_reads` | the hand-built BROTLI page reads as 1,2,3 |
+| `test_a_page_stating_one_byte_more_is_refused` | a BROTLI page whose header states one byte more than its stream holds is refused with XX001 |
+| `test_a_page_stating_one_byte_less_is_refused` | a BROTLI page whose header states one byte less than its stream holds is refused with XX001 |
+| `test_a_page_cut_before_its_last_meta_block_is_refused` | a BROTLI page cut before its final empty meta-block byte is refused with XX001 |
+| `test_a_bomb_page_is_refused` | a BROTLI page that expands to 256 MiB while its header states 12 bytes is refused with XX001 |
+| `test_refusing_the_bomb_keeps_peak_memory_low` | refusing that page raises the backend's peak memory by less than 64 MB |
+| `test_no_backend_crashed_reading_brotli` | no backend was terminated by a signal |
+
+## 416. test_ci_builds_without_brotli.py: CI runs the BROTLI suite against a build without libbrotlidec
+
+A guard, with no cluster and no driver (#2383 review, B2). Every other CI step links libbrotlidec, so the two PG 18 steps in `ci.yml` are the only place the 0A000 branch of `parquet_brotli`'s arms runs. Each arm expects the answer the installed library implies, so a step that lost `PGC_WITHOUT_BROTLI=1` or its `make clean` would test a linked build that expects linked and stay green. #2383's first pytest step did exactly that, through a stale build marker. The guard reads the workflow as text, as the other workflow guards do. For each job, exactly one step must set the variable. That step must run on PG 18 only, after the job's own corpus run, with `make clean` before the variable. It must run the suite after setting the variable, then refuse a library that still references `BrotliDecoderDecompress`.
+
+Removal proof: `ci.yml` as `a29dc21d` had it reddens both job checks, because neither step refused a linked library. Dropping the variable, or `make clean`, from either step reddens that job's check. So does moving the pytest step to PG 17, or letting the suites step's library check pass.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_pytest_job_runs_the_twin_without_libbrotlidec` | the PG 18 pytest job runs the BROTLI twin after its corpus, after make clean, with PGC_WITHOUT_BROTLI=1, and refuses a linked library |
+| `test_the_suites_job_runs_the_suite_without_libbrotlidec` | the PG 18 suites job runs parquet_brotli.sh after its matrix, after make clean, with PGC_WITHOUT_BROTLI=1, and refuses a linked library |
+| `test_the_reader_finds_both_jobs` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |
+
+## 417. test_avro_codecs.py: Avro manifests in snappy and zstandard, bounded
+
+The twin of `test/avro_codecs.sh`, with the same 45 check names, plus the shell's two skip names (#2124, part 1). Iceberg writers compress manifests with an Avro codec, and Java Iceberg writes `snappy` or `zstandard` when `write.manifest.compression-codec` asks for them. The reader decoded only `null` and `deflate`, so such a table could not be read. `test/gen_avro_codec.py` re-encodes the committed pyiceberg manifest and manifest list block by block and decodes each file back with an independent decoder. Decoding is judged by md5 over every column against the committed file, for `read_avro_manifest`, `read_manifest_list` and a whole table through `iceberg_scan`. Java Iceberg 1.12's own manifests, from `test/fixtures/java_avro_codecs/`, are judged against their `null` re-encodings. Their zstd frames state no content size, so they take the streamed path. Whether the build has libzstd is read from the installed module, which references `ZSTD_decompress` only then. A premise ties that to how the build reads a ZSTD Parquet page, and the table arms' data files are rewritten uncompressed, so every arm runs in a build without libzstd too (#2384 review, B1).
+
+snappy's CRC32 is big-endian over the decoded bytes, and a flipped CRC, the right CRC little-endian and a CRC of the compressed bytes are each XX001. No buffer is sized from a length the bytes cannot back. A snappy length past the format's 64/3 bound is XX001. A snappy length or a zstd stated size of 512 MiB, past the 256 MiB block limit and below palloc's 1 GiB, is 54000. A snappy stream that writes past its own length stops there, by copy or by literal. A block of exactly 256 MiB decodes in each codec. libzstd allocates the window a frame names, outside palloc: a 2^27 window, as libzstd names at level 22 when streaming, reads, and a 2^28 window is refused XX001. So a zstd block costs at most 256 MiB plus 128 MiB. Blocks holding no object count toward the 1 GiB total, and the peak-memory arms hold one block at a time. `bzip2` is refused with 0A000 naming the codec and the file, and so is `zstandard` without libzstd.
+
+Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's reader reddens 36. Dropping snappy's CRC check reddens the 3 CRC arms, and comparing only its low 16 bits reddens the flipped-CRC arm, which flips a high bit. Comparing it little-endian, or over the compressed bytes, reddens every snappy read and the one wrong-CRC arm it now accepts. Dropping or loosening the 64/3 bound, dropping the snappy block limit, the decoder's stop at the stream length for copies or for literals, or the exact-size snappy buffer each reddens its own arm, the last three by peak memory (+216924 kB, +207300 kB and 318068 kB; head: 11056 kB, 102960 kB and 187400 kB). Refusing exactly 256 MiB, in snappy or in a zstd stated size, reddens that codec's exact-limit arm. Not checking zstd's stated size reddens the 1 TiB and 512 MiB arms, and so does sizing the buffer from the frame. Raising the stated bound to palloc's limit reddens only the 512 MiB arm. Not stopping zstd's output at the block limit reddens the overrun arm and its peak. Capping the window at 2^23 reddens the 2^27 read and the 2^27 overrun, and raising it to 2^31 reddens the 2^28 refusal. Dropping the cap survives, because 2^27 is libzstd's default. Not counting snappy and zstd blocks toward the total reddens the 4 total arms. Keeping each block's buffer reddens the two 9-block peaks (over 1.1 GB). Leaving the file out of the refusal reddens the 2 bzip2 arms. Removing the streamed decoder's own truncation check survives: libzstd's walk over the block headers refuses a cut frame first.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_committed_fixtures_are_present` | premise: the committed manifest fixture is not empty |
+| `test_pyarrow_is_present` | premise: pyarrow has the snappy codec the generator uses |
+| `test_the_committed_manifest_decodes_to_the_oracle_count` | premise: the committed deflate manifest decodes to the oracle's entry count |
+| `test_the_generator_round_trips_every_manifest` | premise: the generator wrote every re-encoded manifest and decoded each back to the source blocks |
+| `test_re_encoding_keeps_the_content` | premise: the re-encoded null and deflate copies read as the committed manifest, so re-encoding keeps the content |
+| `test_a_snappy_manifest_reads` | a snappy manifest reads as the deflate one |
+| `test_a_snappy_manifest_list_reads` | a snappy manifest list reads as the deflate one |
+| `test_a_zstandard_manifest_reads` | a zstandard manifest reads as the deflate one (refused 0A000 naming the codec and file without libzstd) |
+| `test_a_zstandard_manifest_list_reads` | a zstandard manifest list reads as the deflate one (refused 0A000 naming the codec and file without libzstd) |
+| `test_a_zstandard_block_of_two_frames_reads` | a zstandard block of two concatenated frames reads as one block (refused without libzstd) |
+| `test_a_zstandard_frame_with_no_stated_size_reads` | a zstandard frame that states no content size reads as the deflate one (refused without libzstd) |
+| `test_a_zstandard_frame_naming_a_2_27_window_reads` | a zstandard frame naming a 2^27-byte window, as libzstd's level 22 writes, reads as the deflate one (refused without libzstd) |
+| `test_the_module_probe_agrees_with_parquet` | premise: the module references libzstd exactly when it reads a ZSTD Parquet page |
+| `test_the_table_data_is_rewritten_uncompressed` | premise: the generator rewrote each table's data files uncompressed and read them back |
+| `test_the_deflate_table_reads_its_rows` | premise: the deflate table reads its 3 rows through iceberg_scan |
+| `test_a_snappy_table_reads` | a table whose manifest list and manifest are snappy reads as the deflate table |
+| `test_a_zstandard_table_reads` | a table whose manifest list and manifest are zstandard reads as the deflate table (refused without libzstd) |
+| `test_the_java_manifests_hold_their_entries` | premise: Java's manifests re-encode to null with 700, 1, 700 and 1 entries |
+| `test_the_java_frame_facts` | premise: Java's snappy CRCs are big-endian over the decoded bytes, and its zstd blocks are one frame each stating no content size |
+| `test_javas_700_entry_snappy_manifest_reads` | Java Iceberg's 700-entry snappy manifest reads as its null re-encoding |
+| `test_javas_1_entry_snappy_manifest_reads` | Java Iceberg's 1-entry snappy manifest reads as its null re-encoding |
+| `test_javas_700_entry_zstandard_manifest_reads` | Java Iceberg's 700-entry zstandard manifest reads as its null re-encoding (refused without libzstd) |
+| `test_javas_1_entry_zstandard_manifest_reads` | Java Iceberg's 1-entry zstandard manifest reads as its null re-encoding (refused without libzstd) |
+| `test_a_flipped_snappy_crc_is_refused` | a snappy block whose CRC is flipped is refused XX001 |
+| `test_a_little_endian_snappy_crc_is_refused` | a snappy block whose CRC is written little-endian is refused XX001 |
+| `test_a_snappy_crc_of_the_compressed_bytes_is_refused` | a snappy block whose CRC covers the compressed bytes is refused XX001 |
+| `test_a_snappy_claim_past_the_format_bound_is_refused` | a snappy length header claiming more than 64/3 of its compressed bytes is refused XX001 before decoding |
+| `test_empty_snappy_blocks_count_toward_the_total` | snappy blocks holding no object still count toward the 1 GiB total and are refused 54000 |
+| `test_a_zstd_frame_stating_a_huge_size_is_refused` | a zstd frame stating 1 TiB is refused 54000 before decoding, not sized from the frame (0A000 without libzstd) |
+| `test_a_zstd_frame_shorter_than_it_states_is_refused` | a zstd frame stating 100 bytes and holding 50 is refused XX001 (0A000 without libzstd) |
+| `test_a_zstd_frame_cut_before_its_last_block_is_refused` | a zstd frame stating no size that ends before its last block is refused XX001 (0A000 without libzstd) |
+| `test_a_zstd_frame_with_no_size_past_the_block_cap_is_refused` | a zstd frame stating no size that expands past AV_MAX_BLOCK is refused 54000 (0A000 without libzstd) |
+| `test_empty_zstd_blocks_count_toward_the_total` | zstd blocks holding no object still count toward the 1 GiB total and are refused 54000 (0A000 without libzstd) |
+| `test_a_zstd_frame_naming_a_2_28_window_is_refused` | a zstandard frame naming a 2^28-byte window, past the 2^27 limit, is refused XX001 (0A000 without libzstd) |
+| `test_a_snappy_block_of_exactly_the_block_limit_decodes` | a snappy block of exactly AV_MAX_BLOCK bytes decodes |
+| `test_a_zstd_block_of_exactly_the_block_limit_decodes` | a zstd block of exactly AV_MAX_BLOCK bytes decodes (refused 0A000 without libzstd) |
+| `test_a_snappy_claim_inside_the_window_is_refused_by_the_block_limit` | a snappy length header claiming 512 MiB, inside the 64/3 bound, is refused 54000 by the block limit |
+| `test_a_zstd_frame_stating_a_size_inside_the_window_is_refused` | a zstd frame stating 512 MiB, inside palloc's limit, is refused 54000 before decoding (0A000 without libzstd) |
+| `test_a_snappy_stream_past_its_claim_stops_there` | a snappy stream that writes past its length header is refused XX001 with peak memory under 64 MB |
+| `test_a_snappy_literal_past_its_claim_stops_there` | a snappy literal that runs past its length header is refused XX001 with peak memory under 170 MB |
+| `test_empty_snappy_blocks_keep_peak_memory_to_one_block` | refusing 9 empty snappy blocks of 128 MiB keeps peak memory under 256 MB |
+| `test_a_zstd_frame_past_the_block_cap_keeps_peak_memory_low` | refusing a zstd frame that grows past AV_MAX_BLOCK keeps peak memory under 320 MB (0A000 without libzstd) |
+| `test_empty_zstd_blocks_keep_peak_memory_to_one_block` | refusing 9 empty zstd blocks of 128 MiB keeps peak memory under 256 MB (0A000 without libzstd) |
+| `test_a_zstd_frame_with_a_2_27_window_keeps_peak_memory_bounded` | refusing a zstd frame naming a 2^27-byte window that grows past AV_MAX_BLOCK keeps peak memory under 448 MB (0A000 without libzstd) |
+| `test_a_bzip2_manifest_is_refused` | a bzip2 manifest is refused 0A000, naming the codec and the file |
+| `test_a_bzip2_manifest_list_is_refused` | a bzip2 manifest list is refused 0A000, naming the codec and the file |
+| `test_no_backend_died` | no backend died on any of these files |
+
+## 418. test_nested_write_fetch_cache.py: a row trigger whose body writes keeps its statement linear
+
+The twin of `test/nested_write_fetch_cache.sh`, with the same 30 check names, one test per check (#2369). An AFTER row trigger re-fetches its row by number through the decoded-group fetch cache. The cache was scoped to the command, and a nested statement that writes advances the command id, so with a writing trigger body every firing missed and decoded its row's whole group again: an AFTER INSERT trigger logging each row to a heap table took 1,075 ms for 16,000 rows against 133 ms for 4,000 on PG 18. The cache is now scoped to the top-level statement, and `PgColumnarDeleteMetadata` (the non-transactional TRUNCATE's wipe) advances a generation that retires it early. Measured by blocks, not time: `pg_stat_get_xact_blocks_fetched` of the table for one statement in its own transaction, a writing trigger body against an empty one, over 8,000 rows of md5 text in one row group, bound 2 times. Then one function per event that could give a cached (storage id, group number) different bytes inside one statement, each fetching the same item pointer by Tid Scan before and after it, with a premise that the shape a stale hit needs is there: a non-transactional and a transactional TRUNCATE, a rolled-back plpgsql block after its insert flushed a group, `pgcolumnar.compact_rewrite`, an ALTER TABLE rewrite, ADD COLUMN, flushes with an UPDATE and a DELETE between fetches, DROP and CREATE, and `pgcolumnar.vacuum_sorted`. On a private database, `pgc_nested_write_fetch_cache`.
+
+Removal proof on PG 18, the same names red in both harnesses: main 946ff4bf, 4 (the four writing-body block arms: 19.0x the empty body for INSERT and COPY, 8.2x for UPDATE, 7.0x for DELETE; the fix reads 1.0x on each), and the same 4 on PG 15 and on 18 with assertions. Mutants of the fix: the command-id scoping restored, 4 (the writing-body block arms); the generation bump in `PgColumnarDeleteMetadata` dropped, the generation never advanced, or the generation comparison removed, 1 (the non-transactional TRUNCATE arm); the generation advanced at the end of every nested statement, 5 (the four writing-body arms and the nested read, whose empty-body baseline the mutant cannot inflate); the natts re-check dropped, 2 (the ADD COLUMN arm, whose fetch kills the backend, and the crash count). With the bump dropped and the storage id also taken out of the key, the transactional TRUNCATE, ALTER TABLE, DROP and `vacuum_sorted` arms return the old row. Green on PG 15, 16, 17, 18, 18 with assertions and 19.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_insert_logged` | premise: the writing AFTER INSERT trigger logged all 8,000 rows, each with its own values |
+| `test_premise_one_row_group` | premise: the 8,000 rows are one row group |
+| `test_after_insert_blocks` | an AFTER INSERT trigger that writes fetches no more than twice the blocks of one that does not |
+| `test_after_insert_nested_read_blocks` | an AFTER INSERT trigger whose body runs a nested read (`PERFORM 1`) is held to the same bound: the baseline is an empty body because a read is a nested statement too |
+| `test_premise_copy_logged` | premise: the writing trigger logged every row COPY loaded, each with its own values |
+| `test_copy_blocks` | the same bound for COPY |
+| `test_premise_update_logged`, `test_premise_delete_logged` | premises: the writing AFTER UPDATE and AFTER DELETE triggers logged every row, each with its own values |
+| `test_after_update_blocks`, `test_after_delete_blocks` | the same bound for an AFTER UPDATE and an AFTER DELETE trigger over 8,000 rows already on disk |
+| `test_premise_tid_scan` | premise: a ctid equality on a columnar table plans a Tid Scan, the by-number fetch path, with the sequential and custom scans off |
+| `test_premise_truncate_same_shape`, `test_truncate_retires_cache` | after a non-transactional TRUNCATE of a table created in the transaction the new group has the old group's number, rows and offset, and a fetch in the same statement reads the new row |
+| `test_premise_transactional_truncate`, `test_transactional_truncate` | a transactional TRUNCATE gives a new storage id with the old geometry, and the fetch reads the new row |
+| `test_premise_subxact_group_number`, `test_rolled_back_block` | the group a rolled-back block flushed keeps its number, so the next insert takes another; the new row is read and the rolled-back one is gone |
+| `test_premise_compact_rewrite`, `test_compact_rewrite_inside_the_statement` | `compact_rewrite` inside the statement rewrites the group it had fetched from, and every row fetched afterwards is a live row with its own value |
+| `test_premise_alter_rewrite`, `test_alter_rewrite` | an ALTER TABLE rewrite gives a new storage id with the old geometry and item pointer, and the fetch reads the rewritten value |
+| `test_premise_add_column`, `test_add_column` | ADD COLUMN keeps the storage id, and the fetch carries the new columns' defaults |
+| `test_premise_flushes`, `test_flushes_update_delete` | each insert and the UPDATE flush a row group inside the statement, and fetches across them, the UPDATE and a DELETE read the current rows |
+| `test_premise_recreate`, `test_recreate` | a re-created table gets a new storage id with the old geometry, and the fetch reads the new table's row |
+| `test_premise_vacuum_sorted`, `test_vacuum_sorted_inside_the_statement` | `vacuum_sorted` gives a new storage id with the old geometry and swaps two rows' item pointers, and the fetch reads the row now at that item pointer |
+| `test_no_backend_crashed_across_the_arms` | no "terminated by signal" in the server log over the scenarios |
+
+## 419. test_update_group_scaling.py: an UPDATE re-fetches each old row without reading the whole row-group list
+
+The twin of `test/update_group_scaling.sh`, with the same 12 check names (#2374). Core re-fetches the old version of every row an `UPDATE` changes by its item pointer under SnapshotAny (`ExecModifyTable`), and so do `DELETE ... RETURNING` and an `AFTER ROW` trigger for OLD and NEW. The row-group lookup behind that fetch memoized only MVCC snapshots, so each SnapshotAny fetch read the storage's whole `row_group` list from the catalog, and an `UPDATE` cost O(rows x row groups) while a `DELETE` stayed linear. SnapshotAny now has a slot in the same memo. The work is counted, not timed: the `row_group` catalog tuples, heap and index, that the statement read in its own transaction (`pg_stat_get_xact_tuples_returned`), at 4,000 rows in 4 groups and 16,000 rows in 16, against a bound of 6 on their ratio (linear reads about 4x, rows x groups about 16x). Each arm builds a fresh pair of tables. Last, an `UPDATE` through a partitioned table whose two columnar partitions both number their rows from 1, in groups of different sizes, must keep every row's id, tag and partition.
+
+Removal proof, in both harnesses on PG 18, with the same names red in each: main's source reddens the three re-fetch arms (UPDATE 17.08x, 376,096 against 22,024 tuples; DELETE ... RETURNING 15.99x; UPDATE under the trigger 16.44x), and the DELETE control stays green at 4.00x. The fixed source reads 112 against 28. A SnapshotAny slot that does not refresh on a miss reddens the trigger arm and its answer check (the AFTER trigger's fetch of NEW finds no group, XX000). A SnapshotAny slot that answers for any storage reddens the partition arm: the rows of the second partition come back with the first one's values.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_fixture_has_the_intended_row_groups` | premise: the small table has 4 row groups and the large one 16 |
+| `test_update_reads_the_row_group_catalog_linearly` | UPDATE reads the row-group catalog in proportion to its rows, not rows times groups |
+| `test_delete_returning_reads_the_row_group_catalog_linearly` | DELETE ... RETURNING reads the row-group catalog in proportion to its rows |
+| `test_update_under_a_row_trigger_reads_the_row_group_catalog_linearly` | UPDATE under an AFTER ROW trigger reads the row-group catalog in proportion to its rows |
+| `test_delete_control_reads_the_row_group_catalog_linearly` | control: DELETE reads the row-group catalog in proportion to its rows |
+| `test_update_changed_every_row` | UPDATE changed every row and kept the row count |
+| `test_update_under_the_trigger_changed_every_row` | UPDATE under the trigger changed every row and kept the row count |
+| `test_the_deletes_left_no_row` | DELETE ... RETURNING and DELETE left no row |
+| `test_update_kept_the_original_ids` | after UPDATE, the ids are the original ones |
+| `test_the_partitions_number_their_rows_alike` | premise: the two partitions number their rows alike, in 3 and 2 groups |
+| `test_update_across_two_partitions_keeps_each_rows_values` | UPDATE across two columnar partitions keeps every row's id, tag and partition |
+| `test_no_backend_crashed_in_the_scaling_scenarios` | no backend terminated by signal during the scenarios |
+
+## 420. test_iceberg_pos_delete_memory.py: iceberg_scan holds position deletes in about 8 bytes a row
+
+The twin of `test/iceberg_pos_delete_memory.sh` (#2126). Over 2,000,000 position deletes generated at test time by `test/fixtures/iceberg/gen_posdel_memory.py`, the scan's peak memory above a delete-free control over the same data file stays under 24 bytes a delete row, and under 4 when every delete names a data file outside the snapshot. Small tables check that the grouped deletes still apply by path and sequence number: interleaved, unsorted and duplicated rows across six delete files, paths that differ only in their last character, deletion vectors mixed with position deletes, a data file listed twice, and FDW pruning. A delete arm whose peak is below the control's is not a measurement (#2199): the two memory tests then decline as `UNMET_PRECONDITION`.
+
+### Every test
+
+Each peak is VmHWM from /proc for the backend of a connection opened for that one statement, at work_mem 64kB, before and after it; a statement that errored has no peak. The tables live in `server_dir`. Without pyarrow every test declines by the shell's skip name.
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_delete_file` | premise: the position-delete file holds 2000000 rows, all naming the data file |
+| `test_premise_the_generator_reports_the_deletes` | premise: the generator reports 2000000 deletes over 2000005 data rows |
+| `test_premise_control_rows` | premise: the delete-free control returns every row of the data file |
+| `test_deletes_naming_the_file` | the deletes naming the data file leave exactly its 5 undeleted rows |
+| `test_deletes_naming_no_file` | deletes naming a data file outside the snapshot remove no row |
+| `test_premise_readings` | premise: the three memory arms each produced a reading |
+| `test_position_deletes_cost_under_24_bytes_a_row` | position deletes cost under 24 bytes a row above the delete-free control (#2126) |
+| `test_deletes_naming_no_data_file_cost_under_4_bytes_a_row` | position deletes naming no data file in the snapshot cost under 4 bytes a row (#2126) |
+| `test_interleaved_deletes` | interleaved, unsorted and duplicated deletes over three data files apply by path and sequence number |
+| `test_deletion_vectors_mixed` | a deletion vector supersedes its data file's position deletes, and an older one does not |
+| `test_data_file_listed_twice` | a data file listed twice takes each listing's own sequence-number deletes |
+| `test_premise_fdw_prunes` | premise: the FDW prunes three listings for id < 100 and two for id >= 200 |
+| `test_fdw_pruning_keeps_surviving_listing` | FDW pruning keeps the deletes of the surviving listing of a data file listed twice |
+| `test_fdw_pruning_keeps_read_files` | FDW pruning keeps the deletes of the data files it reads |
+| `test_rows_naming_no_read_file_not_kept` | position-delete rows naming no data file the scan reads are not kept (#2126) |
+
+## 421. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks
+
+The twin of `test/row_lock_table.sh`, with the same 24 check names (#2371, #2376). Each flush took one row-identity bucket (advisory class 104) per flushed row and held it to commit, up to `pgcolumnar.row_lock_buckets` (1024) per storage. The bound applied per storage, so a statement over P partitions held up to 1024 x P buckets. At default settings, 14 partitions ran the server out of shared memory, and a heap table with the same rows held none. A transaction now takes at most `row_lock_buckets` buckets in all. Past that it takes one storage lock (class 112) in each storage it writes, held to commit. A same-row probe, an `UPDATE` on a table with a unique index, waits on that lock in `RowExclusiveLock` and releases it at once. The suite runs a private cluster at `max_locks_per_transaction = 24` and `max_prepared_transactions = 8`, with ten partitions of 3000 rows per table, and measures the lock table's capacity instead of assuming it. The heap controls must succeed, and so must the `DELETE` and `UPDATE` over ten columnar partitions, with and without a primary key. Each bulk statement must hold exactly 1024 buckets and 9 storage locks. The next transaction gets the whole bound again. A second session keeps room in the lock table while a bulk transaction is open. Five same-row arms check that a second `UPDATE` waits on the storage lock or the bucket, by class, and then fails with 40001, not 23505; one of them holds the storage lock in a prepared transaction until `COMMIT PREPARED`. In a sixth, the first transaction's statement is still running: it has updated the row and is parked on an advisory lock a third session holds, in a function the same `UPDATE` calls for its next row. Past the bound, its probe gave the row's bucket back, so only the storage lock its probe took covers the row until the statement flushes. A seventh pauses a probe between its two lock calls with `pgcolumnar.row_lock_hold_ms`. A transaction past the bound then updates the row and waits on the bucket, the probe waits on its storage lock, and the probe fails with 40P01. An eighth pins a cost of the storage lock: a transaction past the bound waits for another open writer of the partition, and that writer's next `UPDATE` there, of a row the first never touched, waits on the storage lock. The two deadlock, and the writer gets 40P01.
+
+Removal proof, in both harnesses on PG 15, 16, 17, 18 (release and cassert) and 19, each a `make clean` build, with the same names red in each. Main 5c7b5a23 reddens 13 of the 21 checks: the four columnar bulk statements and the three bound checks fail with 53200, so the committed check finds no row changed, the second session's room fails with 53200, and the four storage-lock arms see the second `UPDATE` wait on a bucket (class 104) instead. Mutants of `columnar_row_lock.c`, each red in both harnesses on PG 18, with the same names, counted over the 24 checks: dropping the bound (16 red), `<` to `<=` (3), escalating on every write (7, and 3 more in `advisory_lock_class.sh` and `concurrency.sh` when first measured), the probe skipping the storage-lock wait (7), escalation taking no storage lock (10), the probe releasing its bucket inside the bound too (1), a transaction past the bound skipping the bucket wait (2), the count never reset at a new transaction (4), no held-bucket check (1), and counting every bucket attempt instead of every grant (3). Skipping the count past the bound survives, and is equivalent: the count only decides whether the bound is reached, and past it it already is. On main 5c7b5a23 the three later arms are red too (16 of 24): the sixth sees the bucket wait (class 104), the seventh has no pause setting, and in the eighth the writer does not wait and both statements succeed. A probe past its own bound that takes no storage lock, deciding only that it is past, reddens all three (3 red): in the sixth the second `UPDATE` waits on the unique key (class 103) and fails with 23505. A probe that takes the storage lock before the bucket reddens the seventh (1 red): the second `UPDATE` waits on the unique key and fails with 23505.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_settings` | premise: the cluster runs max_locks_per_transaction 24 and the default row_lock_buckets 1024 |
+| `test_room` | premise: ten partitions of one DELETE's row buckets exceed the lock table, which has room for row_lock_buckets plus 512 |
+| `test_heap_delete` | control: a DELETE over ten heap partitions succeeds |
+| `test_heap_pk_update` | control: an UPDATE over ten heap partitions with a primary key succeeds |
+| `test_columnar_delete` | a DELETE over ten columnar partitions succeeds |
+| `test_columnar_update` | an UPDATE over ten columnar partitions succeeds |
+| `test_columnar_pk_delete` | a DELETE over ten columnar partitions with a primary key succeeds |
+| `test_columnar_pk_update` | an UPDATE over ten columnar partitions with a primary key succeeds |
+| `test_bound_delete` | the bulk DELETE holds row_lock_buckets row buckets and one storage lock in each of the nine partitions past them |
+| `test_bound_pk_update` | the bulk UPDATE with a primary key, which takes its buckets row by row, holds the same |
+| `test_bound_next_transaction` | the next transaction in the same session gets the whole bound again |
+| `test_committed` | and committed, the bulk UPDATEs changed every row once |
+| `test_open` | premise: the DELETE over two columnar partitions is open |
+| `test_room_while_open` | while a DELETE over two columnar partitions is open, another session can still take all but 1536 of the lock table |
+| `test_storage_lock_update` | an UPDATE of a row that a transaction past the bound updated waits on its storage lock, then fails with 40001 |
+| `test_storage_lock_delete` | an UPDATE of a row that a transaction past the bound deleted and re-inserted waits on its storage lock, then fails with 40001 |
+| `test_bucket_past_bound` | a transaction past the bound still waits on the bucket of a row another transaction updated, then fails with 40001 |
+| `test_storage_lock_savepoint` | after a rolled-back savepoint, an UPDATE of a row updated past the bound still waits on its storage lock, then fails with 40001 |
+| `test_storage_lock_prepared` | a prepared transaction past the bound keeps its storage lock: an UPDATE of its row waits until COMMIT PREPARED, then fails with 40001 |
+| `test_storage_lock_mid_statement` | an UPDATE of a row that a transaction past the bound updated, while that statement is still running, waits on its storage lock, then fails with 40001 |
+| `test_probe_step_order` | a probe takes the row's bucket before the storage lock: a transaction past the bound that updates the row between them waits on the bucket, and the probe then deadlocks with it and fails with 40P01 |
+| `test_storage_lock_deadlock_pinned` | pinned: a transaction past the bound that waits for another open writer of the partition deadlocks with that writer's next UPDATE there, even of a row it never touched; the writer fails with 40P01 |
+| `test_versions` | each contested row has one version, the first writer's |
+| `test_no_signal` | no backend was terminated by a signal |

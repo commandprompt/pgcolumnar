@@ -31,7 +31,11 @@
 # one row's keys in two unique indexes while the second is built, and an inserter that
 # waited for a key lock across an invalidation of the table; REINDEX INDEX and
 # REINDEX TABLE CONCURRENTLY, also on a partitioned table with columnar and heap
-# partitions; and no backend terminated by signal.
+# partitions; with a REPEATABLE READ snapshot older than a delete held in another
+# session (#2379), the deleted rows' entries reclaimed by REINDEX INDEX, CREATE INDEX,
+# parallel and partitioned REINDEX CONCURRENTLY, writes during such a build, CIC UNIQUE
+# over reused keys and over a duplicate, and a plain REINDEX that must keep the rows the
+# held snapshot sees; and no backend terminated by signal.
 #
 # Usage:  test/index_concurrently.sh [PG_CONFIG]
 
@@ -655,19 +659,303 @@ check_text "premise: the reindexed columnar tables hold the same rows as their h
 # REINDEX is how a stale entry is reclaimed (docs/limitations.md), and the concurrent
 # form must reclaim as the plain one does (#1407): the build leaves out rows dead to
 # every transaction, and validate must not put them back.
-cc_reclaim() {	# cc_reclaim AM -> reclaimed, when REINDEX CONCURRENTLY takes the index under half its size
-	local before after
-	psql_run "DROP TABLE IF EXISTS rc_$1; CREATE TABLE rc_$1 (a int) USING $1;
-	          INSERT INTO rc_$1 SELECT g FROM generate_series(1, 100000) g; CREATE INDEX rc_${1}_a ON rc_$1 (a);
-	          DELETE FROM rc_$1 WHERE a > 10000;"
-	before="$(q "SELECT pg_relation_size('rc_${1}_a')")"
-	psql_run "REINDEX INDEX CONCURRENTLY rc_${1}_a;"
-	after="$(q "SELECT pg_relation_size('rc_${1}_a')")"
-	[ -n "$before" ] && [ -n "$after" ] && [ "$after" -lt $((before / 2)) ] && echo reclaimed || echo "kept:$before->$after"
+#
+# AND IT MUST WHILE ANOTHER SESSION HOLDS A SNAPSHOT (#2379). Heap's concurrent build
+# indexes exactly the rows its own MVCC snapshot sees; only a plain build asks for the
+# horizon of every running snapshot. pgcolumnar asked for that horizon in both, so one
+# idle REPEATABLE READ session anywhere kept every deleted row's entry, and this check
+# flaked whenever another xdist worker had a snapshot open. Session hz now holds one,
+# taken before the delete, so the arm no longer depends on what else is running. The
+# build runs while hz is open: core then waits for hz (WaitForOlderSnapshots, a wait on
+# its virtual xid), which is when hz counts the rows it still sees and commits.
+#
+# hz_sess_out NAME TAG -> the value the session printed after TAG:
+hz_sess_out() { sed -n "s/^$2://p" "$PGC_WORKDIR/s_$1.out" | head -1; }
+# size_verdict BEFORE AFTER -> reclaimed, when AFTER is under half BEFORE
+size_verdict() {
+	[ -n "$1" ] && [ -n "$2" ] && [ "$2" -lt $(($1 / 2)) ] && echo reclaimed || echo "kept:$1->$2"
 }
+# hz_build TABLE KIND [SETTINGS]: TABLE (a int) holds 1..100000 with index TABLE_a.
+# hz takes its snapshot, a > 10000 is deleted, and KIND (reindex or cic, which drops
+# TABLE_a first and builds it again) runs under SETTINGS while hz is open.
+# -> hz's count|DDL waited for hz|DDL outcome|validity|size verdict
+hz_build() {
+	local t="$1" tok before ddl wt
+	sess_open hz; sess_open hzd
+	sess_run hz "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;"
+	psql_run "DELETE FROM $t WHERE a > 10000;"
+	before="$(q "SELECT pg_relation_size('${t}_a')")"
+	case "$2" in
+		reindex) ddl="REINDEX INDEX CONCURRENTLY ${t}_a;" ;;
+		cic) psql_run "DROP INDEX ${t}_a;"; ddl="CREATE INDEX CONCURRENTLY ${t}_a ON $t (a);" ;;
+	esac
+	sess_send hzd "${3:-} $ddl"
+	tok="$(sess_mark hzd)"
+	wt="$(waiting vxid hzd)"
+	sess_run hz "$SEQ SELECT 'HZ:' || count(*) FROM $t; COMMIT;"
+	sess_wait hzd "$tok" 1200 || echo "-- the DDL did not finish on $t" >&2
+	echo "$(hz_sess_out hz HZ)|$wt|$(sess_err hzd)|$(indexes_of "$t")|$(size_verdict "$before" "$(q "SELECT pg_relation_size('${t}_a')")")"
+	sess_close hz; sess_close hzd
+}
+hz_table() {	# hz_table TABLE AM: (a int) 1..100000 and its index TABLE_a
+	psql_run "DROP TABLE IF EXISTS $1; CREATE TABLE $1 (a int) USING $2;
+	          INSERT INTO $1 SELECT g FROM generate_series(1, 100000) g; CREATE INDEX ${1}_a ON $1 (a);"
+}
+cc_reclaim() {	# cc_reclaim AM -> hz_build's answer for REINDEX INDEX CONCURRENTLY
+	hz_table "rc_$1" "$1"
+	hz_build "rc_$1" reindex
+}
+for am in heap pgcolumnar; do
+	printf -v "RC_$am" '%s' "$(cc_reclaim "$am")"
+	hz_table "hc_$am" "$am"
+	printf -v "HC_$am" '%s' "$(hz_build "hc_$am" cic)"
+done
+check "premise: the held snapshot is older than the delete, and REINDEX INDEX and CREATE INDEX CONCURRENTLY wait for it after their build, on columnar and heap" \
+	"$(cut -d'|' -f1-2 <<<"$RC_pgcolumnar")|$(cut -d'|' -f1-2 <<<"$HC_pgcolumnar")|$(cut -d'|' -f1-2 <<<"$RC_heap")|$(cut -d'|' -f1-2 <<<"$HC_heap")" \
+	"100000|waiting|100000|waiting|100000|waiting|100000|waiting"
 check "REINDEX INDEX CONCURRENTLY after a committed delete of most rows reclaims their entries, as heap's does" \
-	"$(cc_reclaim pgcolumnar)|$(cc_reclaim heap)|$(q "$IOS SELECT count(*) FROM rc_pgcolumnar WHERE a > 0;" | tail -1)" \
+	"$(cut -d'|' -f5 <<<"$RC_pgcolumnar")|$(cut -d'|' -f5 <<<"$RC_heap")|$(q "$IOS SELECT count(*) FROM rc_pgcolumnar WHERE a > 0;" | tail -1)" \
 	"reclaimed|reclaimed|10000"
+check "heap control: with a snapshot older than the delete held elsewhere, REINDEX INDEX CONCURRENTLY leaves a valid index" \
+	"$(cut -d'|' -f3-4 <<<"$RC_heap")" "ok|rc_heap_a:true"
+check "with a snapshot older than the delete held elsewhere, REINDEX INDEX CONCURRENTLY leaves a valid columnar index" \
+	"$(cut -d'|' -f3-4 <<<"$RC_pgcolumnar")" "ok|rc_pgcolumnar_a:true"
+check "heap control: with a snapshot older than the delete held elsewhere, CREATE INDEX CONCURRENTLY leaves a valid index without the deleted rows' entries" \
+	"$(cut -d'|' -f3-5 <<<"$HC_heap")" "ok|hc_heap_a:true|reclaimed"
+check "with a snapshot older than the delete held elsewhere, CREATE INDEX CONCURRENTLY leaves a valid columnar index without the deleted rows' entries, as heap's" \
+	"$(cut -d'|' -f3-5 <<<"$HC_pgcolumnar")" "ok|hc_pgcolumnar_a:true|reclaimed"
+# Answers through each rebuilt index, three ways, against a seq scan of the same rows.
+BMS="SET enable_seqscan = off; SET enable_indexscan = off; SET enable_indexonlyscan = off; SET pgcolumnar.enable_custom_scan = off;"
+a_answers() {	# a_answers TABLE -> IOS plan|answer|bitmap plan|answer|index scan plan|answer, over a
+	local qa="SELECT count(*) || ':' || md5(string_agg(a::text, ',' ORDER BY a)) FROM $1 WHERE a > 0"
+	echo "$(plan_of "$IOS" "$qa")|$(q "$IOS $qa" | tail -1)|$(q "$BMS EXPLAIN (COSTS OFF) $qa" | grep -oE 'Bitmap Index Scan on [a-z0-9_]+' | head -1)|$(q "$BMS $qa" | tail -1)|$(plan_of "$IXS" "$qa")|$(q "$IXS $qa" | tail -1)"
+}
+a_seq_as() {	# a_seq_as TABLE -> a_answers as a seq scan would give them through TABLE_a
+	local s
+	s="$(q "$SEQ SELECT count(*) || ':' || md5(string_agg(a::text, ',' ORDER BY a)) FROM $1 WHERE a > 0" | tail -1)"
+	echo "Index Only Scan using ${1}_a|$s|Bitmap Index Scan on ${1}_a|$s|Index Scan using ${1}_a|$s"
+}
+check_text "the columnar indexes REINDEX INDEX and CREATE INDEX CONCURRENTLY built with that snapshot held answer as a seq scan does: index-only, bitmap and by fetch (md5)" \
+	"$(a_answers rc_pgcolumnar)|$(a_answers hc_pgcolumnar)" "$(a_seq_as rc_pgcolumnar)|$(a_seq_as hc_pgcolumnar)"
+
+# A parallel build reads through the parallel scan's reader, not a private one, and
+# every participant, the leader included, arrives with that scan (see #413): fixing the
+# horizon for the serial branch alone leaves this one keeping every entry. Premise: the
+# DEBUG1 line names the parallel branch.
+# psql prints a DEBUG line's text only at the default verbosity.
+PAR_HZ="\\set VERBOSITY default
+SET max_parallel_maintenance_workers = 4; SET min_parallel_table_scan_size = '0';
+        SET maintenance_work_mem = '256MB'; SET client_min_messages = debug1;"
+for am in heap pgcolumnar; do
+	hz_table "hp_$am" "$am"
+	printf -v "HP_$am" '%s' "$(hz_build "hp_$am" reindex "$PAR_HZ")"
+done
+HP_BRANCH="$(grep -oE 'parallel index build on "hp_pgcolumnar_a_ccnew"' "$PGC_WORKDIR/s_hzd.out" | head -1)"
+check "premise: with parallel maintenance workers, REINDEX INDEX CONCURRENTLY of the columnar index takes the parallel branch, and waits for the held snapshot" \
+	"$HP_BRANCH|$(cut -d'|' -f1-2 <<<"$HP_pgcolumnar")" 'parallel index build on "hp_pgcolumnar_a_ccnew"|100000|waiting'
+check "heap control: a parallel REINDEX INDEX CONCURRENTLY with a snapshot older than the delete held elsewhere reclaims the deleted rows' entries" \
+	"$(cut -d'|' -f2-5 <<<"$HP_heap")" "waiting|ok|hp_heap_a:true|reclaimed"
+check "a parallel REINDEX INDEX CONCURRENTLY of a columnar index with a snapshot older than the delete held elsewhere reclaims the deleted rows' entries, as heap's does" \
+	"$(cut -d'|' -f3-5 <<<"$HP_pgcolumnar")" "ok|hp_pgcolumnar_a:true|reclaimed"
+check_text "the columnar index the parallel REINDEX INDEX CONCURRENTLY built answers as a seq scan does: index-only, bitmap and by fetch (md5)" \
+	"$(a_answers hp_pgcolumnar)" "$(a_seq_as hp_pgcolumnar)"
+
+# REINDEX TABLE CONCURRENTLY on a partitioned table runs core's loop over the partitions,
+# one transaction each, so only the first partition (the lower OID) is built while hz is
+# open: core waits for hz there. Two partitions of one access method; the first is the
+# one asserted.
+hz_part() {	# hz_part AM -> hz's count|waited|DDL|first partition's verdict|second's
+	local p="hq_$1" tok b1 b2 wt
+	psql_run "DROP TABLE IF EXISTS $p; CREATE TABLE $p (a int) PARTITION BY RANGE (a);
+	          CREATE TABLE ${p}_1 PARTITION OF $p FOR VALUES FROM (1) TO (50001) USING $1;
+	          CREATE TABLE ${p}_2 PARTITION OF $p FOR VALUES FROM (50001) TO (100001) USING $1;
+	          INSERT INTO $p SELECT g FROM generate_series(1, 100000) g; CREATE INDEX ${p}_a ON $p (a);"
+	sess_open hz; sess_open hzd
+	sess_run hz "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;"
+	psql_run "DELETE FROM $p WHERE a % 10 <> 0;"
+	b1="$(q "SELECT pg_relation_size('${p}_1_a_idx')")"; b2="$(q "SELECT pg_relation_size('${p}_2_a_idx')")"
+	sess_send hzd "REINDEX TABLE CONCURRENTLY $p;"
+	tok="$(sess_mark hzd)"
+	wt="$(waiting vxid hzd)"
+	sess_run hz "$SEQ SELECT 'HZ:' || count(*) FROM $p; COMMIT;"
+	sess_wait hzd "$tok" 1200 || echo "-- the DDL did not finish on $p" >&2
+	echo "$(hz_sess_out hz HZ)|$wt|$(sess_err hzd)|$(size_verdict "$b1" "$(q "SELECT pg_relation_size('${p}_1_a_idx')")")|$(size_verdict "$b2" "$(q "SELECT pg_relation_size('${p}_2_a_idx')")")"
+	sess_close hz; sess_close hzd
+}
+for am in heap pgcolumnar; do
+	printf -v "HQ_$am" '%s' "$(hz_part "$am")"
+done
+check "heap control: REINDEX TABLE CONCURRENTLY on a partitioned table, with a snapshot older than the delete held elsewhere, reclaims the deleted rows' entries in each partition" \
+	"$HQ_heap" "100000|waiting|ok|reclaimed|reclaimed"
+check "REINDEX TABLE CONCURRENTLY on a partitioned columnar table, with a snapshot older than the delete held elsewhere, reclaims the deleted rows' entries in each partition, as heap's does" \
+	"$HQ_pgcolumnar" "100000|waiting|ok|reclaimed|reclaimed"
+# A TRANSACTION THAT HOLDS AN XID BUT NO SNAPSHOT (#2380 review, B1). A snapshot's
+# xmin is the oldest xid still running, so an idle READ COMMITTED transaction that has
+# written anything becomes the build snapshot's xmin. The delete committed after it is
+# above that xmin and not in xip: committed under the build's full snapshot, in
+# progress under its xmin alone. Core does not wait for such a transaction (it has no
+# snapshot, and holds no lock on the table), so the build runs while it is open. The
+# arms above cannot tell the full snapshot from its xmin alone, because their held
+# snapshot has no xid; this one can.
+# xi_build AM -> X held an xid|DDL outcome|validity|size verdict|rows through the index
+xi_build() {
+	local t="xi_$1" before r
+	hz_table "$t" "$1"
+	psql_run "CREATE TABLE IF NOT EXISTS xi_side (x int);"
+	sess_open xi
+	sess_run xi "BEGIN; INSERT INTO xi_side VALUES (1); SELECT 'XI:' || (txid_current() > 0);"
+	psql_run "DELETE FROM $t WHERE a > 10000;"
+	before="$(q "SELECT pg_relation_size('${t}_a')")"
+	r="$(psql_block "REINDEX INDEX CONCURRENTLY ${t}_a;")"
+	echo "$(hz_sess_out xi XI)|$r|$(indexes_of "$t")|$(size_verdict "$before" "$(q "SELECT pg_relation_size('${t}_a')")")|$(q "$IOS SELECT count(*) FROM $t WHERE a > 0;" | tail -1)"
+	sess_run xi "COMMIT;"
+	sess_close xi
+}
+for am in heap pgcolumnar; do
+	printf -v "XI_$am" '%s' "$(xi_build "$am")"
+done
+check "heap control: REINDEX INDEX CONCURRENTLY while an idle transaction that holds an xid is open reclaims the deleted rows' entries" \
+	"$XI_heap" "true|ok|xi_heap_a:true|reclaimed|10000"
+check "REINDEX INDEX CONCURRENTLY of a columnar index while an idle transaction that holds an xid is open reclaims the deleted rows' entries, as heap's does" \
+	"$XI_pgcolumnar" "true|ok|xi_pgcolumnar_a:true|reclaimed|10000"
+
+HQ_K="SELECT count(*) || ':' || md5(string_agg(a::text, ',' ORDER BY a)) FROM hq_pgcolumnar WHERE a > 0"
+hq_answer() {	# hq_answer SETTINGS -> index nodes in the plan of HQ_K|its answer
+	echo "$(q "$1 EXPLAIN (COSTS OFF) $HQ_K" | grep -cE 'Index (Only )?Scan using')|$(q "$1 $HQ_K" | tail -1)"
+}
+check_text "the partition indexes it rebuilt answer as a seq scan does, index-only and by fetch (md5)" \
+	"$(hq_answer "$IOS")|$(hq_answer "$IXS")" "2|$(q "$SEQ $HQ_K" | tail -1)|2|$(q "$SEQ $HQ_K" | tail -1)"
+
+# Writes during the build, with hz open. The build's snapshot is taken when the gate
+# stops it (phase 1). Then reader hr takes a snapshot, and a writer commits a delete of
+# rows the build's snapshot sees (k 1001 to 1050, 42 live), inserts, and an update. The
+# build indexes the deleted rows as live, because its snapshot sees them. No snapshot that
+# sees them can use the new index: core waits for hr and for hz before it marks the index
+# valid or swaps it in, and that wait is asserted here. That wait is what makes heap's rule
+# safe, and it is also why no reader can be shown finding those rows through the new
+# index. Validate adds the inserted and updated rows, which the build's snapshot missed.
+hz_writes() {	# hz_writes TABLE DDL -> holds|writes|hr's and hz's counts|DDL|validity
+	local t="$1" tok h1 h2 h3 w1
+	sess_open gate; sess_open hz; sess_open hzd; sess_open hr
+	sess_run hz "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;"
+	psql_run "DELETE FROM $t WHERE k > 15000;"
+	g_lock
+	sess_send hzd "SET cic.gate = 'on'; $2"
+	tok="$(sess_mark hzd)"
+	h1="$(waiting gate hzd)"
+	sess_run hr "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;"
+	w1="$(psql_block "DELETE FROM $t WHERE k BETWEEN 1001 AND 1050;
+	                  INSERT INTO $t SELECT g, g FROM generate_series(100001, 100200) g;
+	                  UPDATE $t SET k = k + 200000 WHERE k BETWEEN 2001 AND 2100;")"
+	g_unlock
+	h2="$(waiting vxid hzd)"
+	sess_run hr "$SEQ SELECT 'HR:' || count(*) FROM $t WHERE k BETWEEN 1001 AND 1050; COMMIT;"
+	h3="$(waiting vxid hzd)"
+	sess_run hz "$SEQ SELECT 'HZ:' || count(*) FROM $t WHERE k > 15000; COMMIT;"
+	sess_wait hzd "$tok" 1200 || echo "-- the DDL did not finish on $t" >&2
+	echo "$h1|$h2|$h3|$w1|$(hz_sess_out hr HR)|$(hz_sess_out hz HZ)|$(sess_err hzd)|$(indexes_of "$t")"
+	sess_close gate; sess_close hz; sess_close hzd; sess_close hr
+}
+# k_answers TABLE INDEX -> IOS|bitmap over k, by fetch over (k, v), and the window's rows by fetch
+k_answers() {
+	local qk="SELECT count(*) || ':' || md5(string_agg(k::text, ',' ORDER BY k)) FROM $1 WHERE k > 0"
+	local qw="SELECT count(*) FROM $1 WHERE k BETWEEN 100001 AND 202100"
+	echo "$(digest "$IOS" "$1" k)|$(q "$BMS EXPLAIN (COSTS OFF) $qk" | grep -oE 'Bitmap Index Scan on [a-z0-9_]+' | head -1)|$(q "$BMS $qk" | tail -1)|$(rows_digest "$IXS" "$1")|$(plan_of "$IXS" "$qw")|$(q "$IXS $qw" | tail -1)"
+}
+k_seq_as() {	# k_seq_as TABLE INDEX -> k_answers as a seq scan would give them
+	local k
+	k="$(digest "$SEQ" "$1" k | cut -d'|' -f2)"
+	echo "Index Only Scan using $2|$k|Bitmap Index Scan on $2|$k|Index Scan using $2|$(rows_digest "$SEQ" "$1" | cut -d'|' -f2)|Index Scan using $2|$(q "$SEQ SELECT count(*) FROM $1 WHERE k BETWEEN 100001 AND 202100" | tail -1)"
+}
+for am in heap pgcolumnar; do
+	fresh "hw_$am" "$am"
+	printf -v "HW_$am" '%s' "$(hz_writes "hw_$am" "CREATE INDEX CONCURRENTLY hw_${am}_i ON hw_$am (k, (cic_gate(k)));")"
+	printf -v "HW_ANS_$am" '%s' "$(k_answers "hw_$am" "hw_${am}_i")"
+	printf -v "HW_SEQ_$am" '%s' "$(k_seq_as "hw_$am" "hw_${am}_i")"
+	fresh "hx_$am" "$am"
+	psql_run "CREATE INDEX hx_${am}_i ON hx_$am (k, (cic_gate(k)));"
+	printf -v "HX_$am" '%s' "$(hz_writes "hx_$am" "REINDEX INDEX CONCURRENTLY hx_${am}_i;")"
+	printf -v "HX_ANS_$am" '%s' "$(k_answers "hx_$am" "hx_${am}_i")"
+	printf -v "HX_SEQ_$am" '%s' "$(k_seq_as "hx_$am" "hx_${am}_i")"
+done
+check "premise: the build is held at the gate, then waits for the reader that sees the deleted rows and for the held snapshot; the writes landed; both snapshots saw their rows" \
+	"$(cut -d'|' -f1-6 <<<"$HW_pgcolumnar")|$(cut -d'|' -f1-6 <<<"$HX_pgcolumnar")" \
+	"waiting|waiting|waiting|ok|42|4285|waiting|waiting|waiting|ok|42|4285"
+check "heap control: CREATE INDEX and REINDEX INDEX CONCURRENTLY with writes during the build and a snapshot older than a delete held elsewhere leave valid indexes" \
+	"$(cut -d'|' -f1-8 <<<"$HW_heap")|$(cut -d'|' -f7-8 <<<"$HX_heap")" "waiting|waiting|waiting|ok|42|4285|ok|hw_heap_i:true|ok|hx_heap_i:true"
+check "CREATE INDEX and REINDEX INDEX CONCURRENTLY with writes during the build and a snapshot older than a delete held elsewhere leave valid columnar indexes" \
+	"$(cut -d'|' -f7-8 <<<"$HW_pgcolumnar")|$(cut -d'|' -f7-8 <<<"$HX_pgcolumnar")" "ok|hw_pgcolumnar_i:true|ok|hx_pgcolumnar_i:true"
+check_text "heap control: those indexes answer as a seq scan does, and find the rows inserted and updated during the build (md5)" \
+	"$HW_ANS_heap|$HX_ANS_heap" "$HW_SEQ_heap|$HX_SEQ_heap"
+check_text "the columnar indexes built with writes during the build and that snapshot held answer as a seq scan does: index-only, bitmap and by fetch, and find the rows inserted and updated during the build (md5)" \
+	"$HW_ANS_pgcolumnar|$HX_ANS_pgcolumnar" "$HW_SEQ_pgcolumnar|$HX_SEQ_pgcolumnar"
+check_text "premise: the columnar tables and their heap controls hold the same rows after those writes" \
+	"$(rows_digest "$SEQ" hw_pgcolumnar | cut -d'|' -f2)|$(rows_digest "$SEQ" hx_pgcolumnar | cut -d'|' -f2)" \
+	"$(rows_digest "$SEQ" hw_heap | cut -d'|' -f2)|$(rows_digest "$SEQ" hx_heap | cut -d'|' -f2)"
+
+# CIC UNIQUE with hz open. A key deleted and inserted again before the build is not a
+# duplicate: the build's snapshot sees only the new row (no false 23505). A key inserted
+# twice before the build is one, and the build itself fails (23505), before any wait for
+# hz. -> waited for hz or finished first|DDL|validity
+hz_unique() {	# hz_unique TABLE WRITE_SQL
+	local t="$1" tok i st="finished"
+	sess_open hz; sess_open hzd
+	sess_run hz "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;"
+	psql_run "$2"
+	sess_send hzd "CREATE UNIQUE INDEX CONCURRENTLY ${t}_u ON $t (k);"
+	tok="$(sess_mark hzd)"
+	for i in $(seq 1 300); do
+		grep -qx "$tok" "$PGC_WORKDIR/s_hzd.out" && break
+		[ "$(waiting vxid hzd 1)" = waiting ] && { st=waiting; break; }
+	done
+	sess_run hz "COMMIT;"
+	sess_wait hzd "$tok" 1200 || echo "-- CIC UNIQUE did not finish on $t" >&2
+	echo "$st|$(sess_err hzd)|$(indexes_of "$t")"
+	sess_close hz; sess_close hzd
+}
+for am in heap pgcolumnar; do
+	fresh "hu_$am" "$am" 5000
+	printf -v "HU_$am" '%s' "$(hz_unique "hu_$am" "DELETE FROM hu_$am WHERE k BETWEEN 2401 AND 2500; INSERT INTO hu_$am SELECT g, -g FROM generate_series(2401, 2500) g;")"
+	fresh "hd_$am" "$am" 5000
+	printf -v "HD_$am" '%s' "$(hz_unique "hd_$am" "INSERT INTO hd_$am VALUES (2500, -1);")"
+done
+check "heap control: with a snapshot older than a delete held elsewhere, CIC UNIQUE over keys deleted and inserted again succeeds" \
+	"$HU_heap" "waiting|ok|hu_heap_u:true"
+check "with a snapshot older than a delete held elsewhere, CIC UNIQUE on columnar over keys deleted and inserted again succeeds (no false 23505), as on heap" \
+	"$HU_pgcolumnar" "waiting|ok|hu_pgcolumnar_u:true"
+check "heap control: with a snapshot held elsewhere, CIC UNIQUE over a duplicate committed before the build fails in the build (23505)" \
+	"$HD_heap" "finished|23505|hd_heap_u:false"
+check "with a snapshot held elsewhere, CIC UNIQUE on columnar over a duplicate committed before the build fails in the build (23505), as on heap" \
+	"$HD_pgcolumnar" "finished|23505|hd_pgcolumnar_u:false"
+check_text "the columnar unique index built over the reused keys answers as a seq scan does (md5)" \
+	"$(digest "$IOS" hu_pgcolumnar k)|$(rows_digest "$IXS" hu_pgcolumnar)" "$(seq_as hu_pgcolumnar hu_pgcolumnar_u k hu_pgcolumnar_u)"
+
+# A PLAIN build keeps the rows hz still sees (#1341): only a concurrent build may use its
+# own snapshot, because core waits for nobody before a plain index is used. After a
+# plain REINDEX, hz's index scans must answer as its seq scan does.
+hz_plain() {	# hz_plain TABLE -> hz's IOS|bitmap|by fetch|seq answers over k, under its snapshot
+	local t="$1" qk="SELECT count(*) || ':' || md5(string_agg(k::text, ',' ORDER BY k)) FROM $1 WHERE k > 0"
+	sess_open hz
+	sess_run hz "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT 1;"
+	psql_run "DELETE FROM $t WHERE k > 15000; REINDEX INDEX ${t}_k;"
+	sess_run hz "$IOS SELECT 'IO:' || ($qk); RESET ALL; $BMS SELECT 'BM:' || ($qk); RESET ALL;
+	             $IXS SELECT 'IX:' || ($qk); RESET ALL; $SEQ SELECT 'SQ:' || ($qk); COMMIT;"
+	echo "$(hz_sess_out hz IO)|$(hz_sess_out hz BM)|$(hz_sess_out hz IX)|$(hz_sess_out hz SQ)"
+	sess_close hz
+}
+for am in heap pgcolumnar; do
+	fresh "hn_$am" "$am"
+	psql_run "CREATE INDEX hn_${am}_k ON hn_$am (k);"
+	printf -v "HN_$am" '%s' "$(hz_plain "hn_$am")"
+	printf -v "HN_PLANS_$am" '%s' "$(plan_of "$IOS" "SELECT count(*) FROM hn_$am WHERE k > 0")|$(q "$BMS EXPLAIN (COSTS OFF) SELECT count(*) FROM hn_$am WHERE k > 0" | grep -oE 'Bitmap Index Scan on [a-z0-9_]+' | head -1)|$(plan_of "$IXS" "SELECT k FROM hn_$am WHERE k > 0")"
+done
+HN_SQ="$(cut -d'|' -f4 <<<"$HN_pgcolumnar")"
+check "premise: the plain REINDEX's index is the one an index-only, a bitmap and an index scan read, and the held snapshot still sees the deleted rows" \
+	"$HN_PLANS_pgcolumnar|$(cut -d: -f1 <<<"$HN_SQ")" "Index Only Scan using hn_pgcolumnar_k|Bitmap Index Scan on hn_pgcolumnar_k|Index Scan using hn_pgcolumnar_k|17143"
+check_text "heap control: after a plain REINDEX, a snapshot older than the delete finds every row it sees through the index, three ways (md5)" \
+	"$(cut -d'|' -f1-3 <<<"$HN_heap")" "$(cut -d'|' -f4 <<<"$HN_heap")|$(cut -d'|' -f4 <<<"$HN_heap")|$(cut -d'|' -f4 <<<"$HN_heap")"
+check_text "after a plain REINDEX of a columnar index, a snapshot older than the delete finds every row it sees through the index: index-only, bitmap and by fetch (md5)" \
+	"$(cut -d'|' -f1-3 <<<"$HN_pgcolumnar")" "$HN_SQ|$HN_SQ|$HN_SQ"
 
 # REINDEX TABLE CONCURRENTLY on a partitioned table goes through core's loop over the
 # partitions: two columnar partitions and a heap one beside them, each with two indexes

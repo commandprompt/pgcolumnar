@@ -238,7 +238,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} postgresql-${{ matrix.pg }}-partman postgresql-${{ matrix.pg }}-hll postgresql-${{ matrix.pg }}-tdigest \
-            liblz4-dev libzstd-dev zlib1g-dev
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev
 
       # ASSERTED, not assumed. A missing pg_config would otherwise surface as a
       # confusing failure inside conftest's build rather than here.
@@ -324,10 +324,43 @@ jobs:
           # allocator's missing CommandCounterIncrement and broken free-space
           # reuse. The shell suite keeps its default in the suites job.
           export SCALE_N=200000
+          # PGC_SKIP_TIMING, AS THE SUITES JOB SETS IT (#2370). A wall-clock ratio on a
+          # shared runner flakes: test_native_fetch_position.py failed a nightly at
+          # 1.82 against 1.8. Twins whose timing checks honour the flag declare them
+          # unrunnable, and expected_unrunnable.txt lists them `if-env PGC_SKIP_TIMING=1`.
+          export PGC_SKIP_TIMING=1
           PYTHONPATH=. /tmp/pgcvenv/bin/pytest -q \
             --pg-config /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config \
             --pgc-expect-tests "$WANT" \
             $FILES
+
+      # THE BUILD WITHOUT libbrotlidec (#2124). Every other step links it, so only
+      # here does test_parquet_brotli.py meet a build that refuses BROTLI by name.
+      # Its premise reads the .so: PGC_WITHOUT_BROTLI=1 must leave libbrotlidec
+      # out, or the run fails. `make clean` first, so make cannot reuse the objects
+      # the step above compiled; conftest's build marker also keys on
+      # PGC_WITHOUT_BROTLI (pgc_cluster.BUILD_ENV), so it rebuilds rather than
+      # reporting already-built (#2383 review, B1). The last lines show the rebuild:
+      # the installed library must not reference the brotli decoder.
+      # A NO_CLUSTER guard holds this step's shape (#2383 review, B2).
+      - name: run the BROTLI twin against a build without libbrotlidec (PG 18)
+        if: matrix.pg == '18'
+        run: |
+          set -euo pipefail
+          make clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config >/dev/null
+          export PGC_WITHOUT_BROTLI=1 PGC_REQUIRE=pyarrow
+          cd test/pytest
+          WANT="$(grep -c '^def test_' test_parquet_brotli.py)"
+          PYTHONPATH=. /tmp/pgcvenv/bin/pytest -q \
+            --pg-config /usr/lib/postgresql/18/bin/pg_config \
+            --pgc-expect-tests "$WANT" \
+            test_parquet_brotli.py
+          SO="$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/pgcolumnar.so"
+          if grep -c BrotliDecoderDecompress "$SO" >/dev/null; then
+            echo "::error::$SO still references BrotliDecoderDecompress: the step did not rebuild"
+            exit 1
+          fi
+          echo "rebuilt without libbrotlidec: $SO references no brotli decoder"
 
   # Build against every supported major. Fast, and it is what an API change
   # between majors trips first.
@@ -400,7 +433,7 @@ jobs:
           set -euo pipefail
           v=$(apt-cache policy \
                 postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} \
-                liblz4-dev libzstd-dev zlib1g-dev \
+                liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev \
               | awk '/Candidate:/ {print $2}' | sort)
           # $ImageOS, from the shell, where it actually has a value. Reported
           # rather than only hashed, so an empty one is visible in the log
@@ -448,7 +481,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} \
-            liblz4-dev libzstd-dev zlib1g-dev 2>&1 | tee /tmp/apt-install.log
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev 2>&1 | tee /tmp/apt-install.log
           # apt downloads as _apt, so the debs and partial/ are not owned by the
           # runner user and the post-job save cannot read them. This is not
           # allowed to fail quietly. A failed chown means the save fails, the
@@ -543,7 +576,7 @@ jobs:
           # compiler accepts. See #294.
           .github/scripts/apt-retry.sh 200 3 install -y --no-install-recommends \
             build-essential gcc-14 flex bison libreadline-dev zlib1g-dev \
-            liblz4-dev libzstd-dev pkg-config
+            liblz4-dev libzstd-dev libbrotli-dev pkg-config
 
       - name: Cache the PostgreSQL beta build
         id: cache-beta
@@ -661,7 +694,7 @@ jobs:
           set -euo pipefail
           v=$(apt-cache policy \
                 postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} postgresql-${{ matrix.pg }}-partman postgresql-${{ matrix.pg }}-hll postgresql-${{ matrix.pg }}-tdigest \
-                liblz4-dev libzstd-dev zlib1g-dev python3-pip \
+                liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip \
               | awk '/Candidate:/ {print $2}' | sort)
           # $ImageOS, from the shell, where it actually has a value. Reported
           # rather than only hashed, so an empty one is visible in the log
@@ -709,7 +742,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} postgresql-${{ matrix.pg }}-partman postgresql-${{ matrix.pg }}-hll postgresql-${{ matrix.pg }}-tdigest \
-            liblz4-dev libzstd-dev zlib1g-dev python3-pip 2>&1 | tee /tmp/apt-install.log
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip 2>&1 | tee /tmp/apt-install.log
           # The Arrow and Parquet suites use pyarrow as an independent reader and
           # skip themselves without it, which would be a silent loss of coverage.
           # Installed with sudo on purpose. The suites run under sudo, so the
@@ -782,6 +815,24 @@ jobs:
           sudo -E env "PATH=$PATH" PGC_SKIP_TIMING=1 PGC_JOBS=4 \
             PGC_REQUIRE_ISOLATION=1 "GITHUB_BASE_REF=${GITHUB_BASE_REF:-}" \
             bash test/run_all_versions.sh /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config
+
+      # THE BUILD WITHOUT libbrotlidec (#2124), as in the pytest job: the shell twin
+      # of the BROTLI suite against a build that refuses BROTLI by name. `make clean`
+      # first, so the harness cannot install the .so the matrix above left behind.
+      # A NO_CLUSTER guard holds this step's shape (#2383 review, B2).
+      - name: run the BROTLI suite against a build without libbrotlidec (PG 18)
+        if: matrix.pg == '18'
+        run: |
+          set -euo pipefail
+          sudo make clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config >/dev/null
+          sudo -E env "PATH=$PATH" PGC_WITHOUT_BROTLI=1 \
+            bash test/parquet_brotli.sh /usr/lib/postgresql/18/bin/pg_config
+          SO="$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/pgcolumnar.so"
+          if grep -c BrotliDecoderDecompress "$SO" >/dev/null; then
+            echo "::error::$SO still references BrotliDecoderDecompress: the step did not rebuild"
+            exit 1
+          fi
+          echo "rebuilt without libbrotlidec: $SO references no brotli decoder"
 
       - name: Collect logs on failure
         if: failure()
