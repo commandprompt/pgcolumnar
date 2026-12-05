@@ -405,7 +405,8 @@
 # restated by jdatcmd onto aa8ad63f: 934 + 2 (this branch's guard tests) = 936.
 # restated by jdatcmd onto 204d4f00: 936 + 10 (this branch's guard tests) = 946.
 # restated by jdatcmd onto 0cfb9627: 946 + 4 (this branch's guard tests) = 950.
-guard_tests 950
+# restated by jdatcmd onto cb35705b: 950 + 6 (this branch's guard tests) = 956.
+guard_tests 956
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3208,4 +3209,6 @@ guard_tests 950
 # restated by jdatcmd onto 85fae885: 9324 + 29 (this branch's tests) = 9353.
 # restated by jdatcmd onto dc26b2c4: 9353 + 24 (this branch's tests) = 9377.
 # restated by jdatcmd onto cb35705b: 9377 + 24 (this branch's tests) = 9401.
-cluster_tests 9401
+# restated by jdatcmd onto 30e251e8: 9401 + 37 (this branch's tests) = 9438.
+# restated by jdatcmd onto 148ff443: 9438 + 24 (this branch's tests) = 9462.
+cluster_tests 9462

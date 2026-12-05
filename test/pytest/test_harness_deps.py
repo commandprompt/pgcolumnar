@@ -70,6 +70,9 @@ NO_CLUSTER = [
     # #2383 review, B2: reads ci.yml as text to hold the two PG 18 steps that build
     # without libbrotlidec. No cluster, no driver.
     "test_ci_builds_without_brotli.py",
+    # #2385: reads ci.yml as text to hold the four PG 18 steps that build without
+    # libzstd or liblz4. No cluster, no driver.
+    "test_ci_builds_without_zstd_lz4.py",
     "test_docs_cover_the_corpus.py",
     "test_guards_pinned.py",
     "test_layer.py",

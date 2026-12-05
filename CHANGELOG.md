@@ -1120,6 +1120,35 @@ true until the next version shipped.
   `pg_cancel_backend` lands in milliseconds rather than after the whole block
   (2.3 s). `test/snappy_copies.sh` and its pytest twin, whose two speed ratios
   are skipped under `PGC_SKIP_TIMING`.
+- A bulk `INSERT` or `UPDATE` over many columnar partitions with a unique index no
+  longer runs the server out of lock table (#2377). Each insert held a unique-key
+  lock to commit, up to `pgcolumnar.unique_lock_buckets` (128) per index, so an
+  `UPDATE` over 105 partitions with a primary key at default settings failed with
+  `out of shared memory`. A transaction now holds at most the larger of
+  `unique_lock_buckets` and `row_lock_buckets` of them in all, and past that one
+  lock per further unique index it inserts into, which a same-key inserter, and
+  the validate scan of `CREATE UNIQUE INDEX CONCURRENTLY`, waits on. Other
+  inserts into that index wait for that transaction too. An insert inside the
+  budget only probes that lock, and gives back its bucket while it waits for it,
+  so the deadlocks review found between writers of different keys are gone. One
+  new case remains, pinned in the suite and described in docs/limitations.md. A
+  developer setting, `pgcolumnar.unique_lock_hold_ms`, pauses an insert between its
+  two locks for the tests. docs/limitations.md measured the threshold instead of
+  bounding it. `test/unique_lock_table.sh` and `test_unique_lock_table.py`.
+
+- A build can leave out zstd or lz4 on a server that has them (#2385). The
+  sources tested PostgreSQL's `HAVE_LIBZSTD` and `HAVE_LIBLZ4`, which
+  `pg_config.h` defines on every server configured `--with-zstd`/`--with-lz4`,
+  so the codecs were compiled in even when pkg-config could not find the
+  libraries; the module then took the functions from the postgres binary's own
+  libzstd. The Makefile now defines the extension's own `PGC_HAVE_ZSTD` and
+  `PGC_HAVE_LZ4`, and `make PGC_WITHOUT_ZSTD=1` or `PGC_WITHOUT_LZ4=1` leaves
+  each out. Without the library, a table asking for the codec is stored
+  uncompressed, and a chunk, Parquet column, Parquet export, Arrow body or
+  `zstandard` Avro file (#2384) that needs it is refused with 0A000. The Arrow refusal no longer names
+  `columnar.import_arrow`, which `read_arrow` also reached. One PG 18 step per
+  library in each of the pytest and suites jobs runs the new suite against a
+  build without it; the steps without libzstd also run the Avro codec suite.
 - A bulk `DELETE` or `UPDATE` over many columnar partitions no longer runs the
   server out of lock table (#2371). Each storage held up to
   `pgcolumnar.row_lock_buckets` (1024) row-identity locks to commit, so 14

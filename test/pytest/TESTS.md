@@ -467,7 +467,10 @@ behaviour, the source of that number is named.
 - [419. test_update_group_scaling.py: an UPDATE re-fetches each old row without reading the whole row-group list](#419-test_update_group_scalingpy-an-update-re-fetches-each-old-row-without-reading-the-whole-row-group-list)
 - [420. test_iceberg_pos_delete_memory.py: iceberg_scan holds position deletes in about 8 bytes a row](#420-test_iceberg_pos_delete_memorypy-iceberg_scan-holds-position-deletes-in-about-8-bytes-a-row)
 - [421. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks](#421-test_row_lock_tablepy-a-bulk-delete-or-update-over-many-columnar-partitions-holds-a-bounded-number-of-row-locks)
-- [422. test_snappy_copies.py: the snappy decoder copies at memcpy speed, can be cancelled, and decodes the same bytes](#422-test_snappy_copiespy-the-snappy-decoder-copies-at-memcpy-speed-can-be-cancelled-and-decodes-the-same-bytes)
+- [422. test_zstd_lz4_optional.py: zstd and lz4 are optional, and a build without them stores chunks uncompressed and refuses what needs them](#422-test_zstd_lz4_optionalpy-zstd-and-lz4-are-optional-and-a-build-without-them-stores-chunks-uncompressed-and-refuses-what-needs-them)
+- [423. test_ci_builds_without_zstd_lz4.py: CI runs the zstd/lz4 suite against a build without each library](#423-test_ci_builds_without_zstd_lz4py-ci-runs-the-zstdlz4-suite-against-a-build-without-each-library)
+- [424. test_unique_lock_table.py: a bulk INSERT or UPDATE over many columnar partitions with a unique index holds a bounded number of unique-key locks](#424-test_unique_lock_tablepy-a-bulk-insert-or-update-over-many-columnar-partitions-with-a-unique-index-holds-a-bounded-number-of-unique-key-locks)
+- [425. test_snappy_copies.py: the snappy decoder copies at memcpy speed, can be cancelled, and decodes the same bytes](#425-test_snappy_copiespy-the-snappy-decoder-copies-at-memcpy-speed-can-be-cancelled-and-decodes-the-same-bytes)
 
 ## 1. How to read a test in here
 
@@ -1016,6 +1019,7 @@ is where a wrong quote would hide.
 | `test_build_once_rebuilds_for_a_different_prefix` | running against two majors in turn rebuilds for each |
 | `test_editing_the_source_rebuilds` | the marker is keyed on the source fingerprint, not just the prefix |
 | `test_changing_the_build_environment_rebuilds` | the marker is keyed on the Makefile overrides too: setting or unsetting `PGC_WITHOUT_BROTLI` rebuilds (#2383 review, B1, where a stale marker made CI test the linked library) |
+| `test_changing_the_zstd_or_lz4_build_environment_rebuilds` | setting `PGC_WITHOUT_ZSTD`, then `PGC_WITHOUT_LZ4` alone, then neither, each rebuilds, so a key missing either variable is caught (#2385) |
 | `test_the_fingerprint_reads_content_not_mtime` | `touch` does not move the fingerprint; an edit does |
 | `test_an_unfingerprintable_tree_always_rebuilds` | no fingerprint means no key, and no key must mean rebuild |
 | `test_a_server_older_than_the_library_is_refused` | `predates` |
@@ -18496,7 +18500,106 @@ Removal proof, in both harnesses on PG 15, 16, 17, 18 (release and cassert) and 
 | `test_versions` | each contested row has one version, the first writer's |
 | `test_no_signal` | no backend was terminated by a signal |
 
-## 422. test_snappy_copies.py: the snappy decoder copies at memcpy speed, can be cancelled, and decodes the same bytes
+## 422. test_zstd_lz4_optional.py: zstd and lz4 are optional, and a build without them stores chunks uncompressed and refuses what needs them
+
+The twin of `test/zstd_lz4_optional.sh`, with the same 24 check names (#2385). The Makefile links libzstd and liblz4 when pkg-config finds them and defines the extension's own `PGC_HAVE_ZSTD` and `PGC_HAVE_LZ4`; `make PGC_WITHOUT_ZSTD=1` and `PGC_WITHOUT_LZ4=1` leave each out. The sources used to test PostgreSQL's `HAVE_LIBZSTD` and `HAVE_LIBLZ4`, which `pg_config.h` defines on every server configured `--with-zstd`/`--with-lz4`, so no build on such a server could leave them out. Where pkg-config lacked the library, the calls were compiled in anyway and the loader took them from the postgres binary's own libzstd. Every arm runs in both kinds of build. Whether each library is linked is read from the installed `.so`'s undefined dynamic symbols (`nm -D`), and the module must list a library as needed exactly when it references its symbols. A build with the library must decode; one without must store a table that asks for the codec uncompressed (`block_codec` 0) with the same rows, keep accepting the setting and the table option, refuse a chunk recorded with the codec with 0A000, refuse a Parquet ZSTD or LZ4_RAW column by name, refuse `export_parquet`'s codec, and refuse an Arrow IPC body in `read_arrow` and `import_arrow`, each with 0A000. The chunk arms are forged in the catalog: a table written uncompressed has its `pgcolumnar.column_chunk.block_codec` set to 3 or 2, which the reader dispatches on. Premises pin the kind: the module links libzstd unless `PGC_WITHOUT_ZSTD=1`, and liblz4 unless `PGC_WITHOUT_LZ4=1`, which CI's PG 18 steps set one at a time. A sweep fails if any source under `src/` or `objstore/` tests the server's macros on a preprocessor line. The files come from `test/craft_zstd_lz4_optional.py`.
+
+Removal proof, in both harnesses on PG 18 cassert, each a `make clean` build, with the same names red in each. On main's code, `PGC_WITHOUT_ZSTD=1` and `PGC_WITHOUT_LZ4=1` each redden that library's premise and the sweep, and a pkg-config that cannot find libzstd reddens the `NEEDED` check: the module referenced `ZSTD_` symbols and listed no libzstd. A Makefile that ignores the variable, or swaps the two, reddens the premises. Testing `HAVE_LIBZSTD` again in `columnar_compression.c` reddens the sweep, the `NEEDED` check and the four zstd refusal arms. Dropping `-lzstd` or `-llz4` while defining the macro reddens that library's `NEEDED` check. Guarding a codec's compression with the other library's macro reddens its table and forged-chunk arms. A write fallback that records the requested codec over raw bytes reddens the table arms. Reporting a Parquet codec as built under the other macro reddens its read and export arms. Guarding an Arrow refusal with the other macro reddens its `read_arrow` and `import_arrow` arms; the read then fails with XX001 rather than 0A000. Removing `lz4` from the setting's values reddens the options arm.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_parquet_files_are_zstd_and_lz4_raw` | premise: zstd.parquet and lz4.parquet store every column as ZSTD and LZ4_RAW (pyarrow says LZ4) |
+| `test_the_arrow_files_are_zstd_and_lz4_frame` | premise: zstd.arrows and lz4.arrows carry ZSTD and LZ4_FRAME bodies |
+| `test_the_module_links_libzstd_unless_told_not_to` | premise: the module links libzstd unless PGC_WITHOUT_ZSTD=1 |
+| `test_the_module_links_liblz4_unless_told_not_to` | premise: the module links liblz4 unless PGC_WITHOUT_LZ4=1 |
+| `test_zstd_symbols_come_with_libzstd` | the module references ZSTD_ symbols exactly when it lists libzstd as needed |
+| `test_lz4_symbols_come_with_liblz4` | the module references LZ4 symbols exactly when it lists liblz4 as needed |
+| `test_no_source_tests_the_servers_macros` | no source tests PostgreSQL's HAVE_LIBZSTD or HAVE_LIBLZ4 |
+| `test_the_setting_and_option_accept_zstd_and_lz4` | pgcolumnar.compression and the table option still accept zstd and lz4 |
+| `test_a_zstd_tables_chunks` | a zstd table's chunks are zstd (3), or stored uncompressed (0) without libzstd |
+| `test_a_zstd_table_reads_back` | a zstd table reads back its rows either way |
+| `test_an_lz4_tables_chunks` | an lz4 table's chunks are lz4 (2), or stored uncompressed (0) without liblz4 |
+| `test_an_lz4_table_reads_back` | an lz4 table reads back its rows either way |
+| `test_the_tables_to_forge_are_uncompressed` | premise: the tables to forge were written uncompressed |
+| `test_a_chunk_recorded_as_zstd` | a chunk recorded as zstd fails to decompress, or is refused with 0A000 without libzstd |
+| `test_a_chunk_recorded_as_lz4` | a chunk recorded as lz4 fails to decompress, or is refused with 0A000 without liblz4 |
+| `test_read_parquet_zstd` | read_parquet decodes a ZSTD file, or refuses it by name without libzstd |
+| `test_read_parquet_lz4_raw` | read_parquet decodes an LZ4_RAW file, or refuses it by name without liblz4 |
+| `test_export_parquet_zstd` | export_parquet writes ZSTD, or refuses it with 0A000 without libzstd |
+| `test_export_parquet_lz4_raw` | export_parquet writes LZ4_RAW, or refuses it with 0A000 without liblz4 |
+| `test_read_arrow_zstd` | read_arrow reads a ZSTD body, or refuses it with 0A000 without libzstd |
+| `test_read_arrow_lz4_frame` | read_arrow reads an LZ4_FRAME body, or refuses it with 0A000 without liblz4 |
+| `test_import_arrow_zstd` | import_arrow stores a ZSTD body's rows, or refuses it with 0A000 without libzstd |
+| `test_import_arrow_lz4_frame` | import_arrow stores an LZ4_FRAME body's rows, or refuses it with 0A000 without liblz4 |
+| `test_no_backend_crashed_in_the_zstd_lz4_suite` | no backend was terminated by a signal |
+
+## 423. test_ci_builds_without_zstd_lz4.py: CI runs the zstd/lz4 suite against a build without each library
+
+A guard, with no cluster and no driver (#2385). Every other CI step links libzstd and liblz4, so four PG 18 steps in `ci.yml`, one per job and library, are the only place the refusal branch of `zstd_lz4_optional`'s arms runs. A step that lost its variable or its `make clean` would test a linked build that expects linked and stay green; a step that set both variables would hide a build that swapped the two libraries. For each job and variable, exactly one step must set it. That step must run on PG 18 only, after the job's own corpus run, with `make clean` before the variable, must not name the other variable, must run the suite after the variable (and, without libzstd, the Avro codec suite of #2384 too), and must then refuse a library whose undefined symbols still include the codec's (`^ZSTD_` or `^LZ4`). The suite is matched by its name and the twin by its stem, never by a shell harness file.
+
+Removal proof: main's `ci.yml` reddens all four step checks. Dropping the variable from a step, dropping `make clean`, moving a step to PG 17, letting the library check pass, running the suite before the variable, or checking the other library's symbols each reddens that step's check. Setting both variables in one step reddens both of that job's checks. Dropping the Avro codec suite or twin from a step without libzstd reddens that step's check.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_pytest_job_runs_the_twin_without_libzstd` | the PG 18 pytest job runs the zstd/lz4 twin after its corpus, after make clean, with PGC_WITHOUT_ZSTD=1 alone, runs the Avro codec twin too, and refuses a library that references ZSTD_ |
+| `test_the_pytest_job_runs_the_twin_without_liblz4` | the PG 18 pytest job runs the zstd/lz4 twin after its corpus, after make clean, with PGC_WITHOUT_LZ4=1 alone, and refuses a library that references LZ4 |
+| `test_the_suites_job_runs_the_suite_without_libzstd` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_ZSTD=1 alone, runs the Avro codec suite too, and refuses a library that references ZSTD_ |
+| `test_the_suites_job_runs_the_suite_without_liblz4` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_LZ4=1 alone, and refuses a library that references LZ4 |
+| `test_the_step_reader_finds_both_jobs_for_zstd_lz4` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |
+
+## 424. test_unique_lock_table.py: a bulk INSERT or UPDATE over many columnar partitions with a unique index holds a bounded number of unique-key locks
+
+The twin of `test/unique_lock_table.sh`, with the same 37 check names (#2377). Each insert into a table with a unique index takes the key's bucket (advisory class 103) and holds it to commit, up to `pgcolumnar.unique_lock_buckets` (128) per index. The bound applied per index, so a statement over P partitions with a primary key held up to 128 x P buckets. At default settings an `UPDATE` over 105 partitions ran PG 18 out of shared memory, and a heap table with the same rows held none. A transaction now takes at most the larger of `unique_lock_buckets` and `row_lock_buckets` buckets in all, 1024 here. Past that, an insert into a further index holds that index's lock (class 113) in `ExclusiveLock` to commit and only probes the key's bucket. An insert inside its budget holds the bucket and probes the index lock in `RowShareLock`. The suite runs a private cluster at `max_locks_per_transaction = 24` and `max_prepared_transactions = 8`, with 64 primary-key partitions of 2000 rows, and measures the lock table's capacity instead of assuming it. The heap controls must succeed, and so must the columnar `INSERT` and `UPDATE` over 64 partitions. Each bulk statement must hold exactly 1024 buckets and 56 index locks, and nothing else. Twelve same-key arms check which lock the second inserter waits on, by class, and that it then fails with 23505. Two of them pause an insert between its two locks (`pgcolumnar.unique_lock_hold_ms`) so the other inserter lands in between. Four no-deadlock arms (X1 to X4) pick keys by bucket and require writers of different keys to both commit: an insert waiting on a bucket of a transaction that then passes its budget in that index, two transactions that both pass their budgets in one index, an insert past the budget into the bucket of an inserter waiting for its index lock, and an insert past the budget waiting on a bucket whose holder then inserts again. C1 holds the budget under concurrency: an insert past its budget into 64 partitions that another open transaction inserted into must stay within the lock table. Two arms PIN DEADLOCKS rather than passing. In both, a transaction past its budget holds an index lock since an earlier key and waits on a bucket of another transaction, which then inserts a second key into that index. Z1 puts that key in the bucket of the waiter's earlier key: it deadlocked before the budget too, a false deadlock the buckets always had, so it is pinned as the same as base. Z2 puts it in a bucket the waiter never took: before the budget both committed, and now they deadlock (40P01). Z2 is a REGRESSION this design accepts, pinned as one and described in `docs/limitations.md`. A NULL key takes no lock and does not wait.
+
+Removal proof, in both harnesses on PG 15, 16, 17, 18 (release and cassert) and 19, each a `make clean` build, with the same names red in each. #2376's head 895cc0d3 reddens 19 of the 37 checks: the two columnar bulk statements, the three count checks, the committed check and C1 fail with 53200, the same-key arms see a bucket wait (class 103) where an index-lock wait is due, the two pause arms find no pause, X3 times out, and Z2 commits both transactions, where the head pins 40P01. #2381's first revision 79622bb1, which held the index lock in `RowExclusiveLock` to commit inside the budget and waited for `ExclusiveLock` past it, deadlocks X1 and X2 (40P01) and times out C1 (55P03) on PG 18. A second draft that only tried the index lock and fell back to buckets fails C1 with 53200. Mutants of `columnar_unique.c`, each red on PG 18 against the suite before Z1 and Z2 were added (35 checks): dropping the budget (17 red), `<` to `<=` (12), escalating on every insert (15), an insert inside its budget skipping the index-lock probe (9, a duplicate key committed), escalation taking no lock (14, a duplicate key committed), the bucket probe skipped past the budget (5), the index lock probed before the bucket inside the budget (1, and 2 with a duplicate key committed when there is no second look), the bucket probed before the index lock past the budget (1), keeping the bucket while waiting for the index lock (3, X3 deadlocks), keeping a just-taken index lock while waiting on a bucket (3, X4 deadlocks), returning without the bucket after that wait (1), the validate scan skipping the index lock (1), the count never reset (9), and no held-bucket check (5).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_bucket_settings` | premise: the cluster runs max_locks_per_transaction 24 and the default bucket counts 128 and 1024 |
+| `test_buckets_of_picked_keys` | premise: every key the arms pick from has its bucket, and those buckets are all 128 |
+| `test_one_partition` | premise: one partition's INSERT fills all 128 buckets of its index |
+| `test_room_for_the_budget` | premise: 64 partitions of those buckets exceed the lock table, which has room for twice 1024 plus 512 |
+| `test_spender` | premise: one pass over a budget spender takes 1024 buckets |
+| `test_heap_insert` | control: an INSERT over 64 heap partitions with a primary key succeeds |
+| `test_heap_update` | control: an UPDATE over 64 heap partitions with a primary key succeeds |
+| `test_columnar_insert` | an INSERT over 64 columnar partitions with a primary key succeeds |
+| `test_columnar_update_over_64_pk_partitions` | an UPDATE over 64 columnar partitions with a primary key succeeds |
+| `test_budget_insert` | the bulk INSERT holds 1024 buckets, an index lock in each of the 56 partitions past them, and nothing else |
+| `test_budget_update` | the bulk UPDATE, whose new row versions take the same locks, holds the same |
+| `test_budget_next_transaction` | the next transaction in the same session gets the whole budget again |
+| `test_budget_held_bucket` | past the budget, an insert whose bucket the transaction holds takes no index lock |
+| `test_committed_rows_once` | and committed, the bulk INSERT and UPDATE wrote every row once |
+| `test_index_lock_insert` | an insert of a key that a transaction past its budget inserted waits on its index lock, then fails with 23505 |
+| `test_index_lock_both_past` | a transaction past its budget inserting a key that another transaction past its budget inserted waits on the index lock, then fails with 23505 |
+| `test_index_lock_inside_then_past` | a transaction past its budget inserting a key that another transaction inserted inside its budget takes the bucket and waits on it, then fails with 23505 |
+| `test_index_lock_savepoint` | after a rolled-back savepoint, an insert of a key inserted past the budget still waits on the index lock, then fails with 23505 |
+| `test_index_lock_prepared` | a prepared transaction past its budget keeps its index lock: an insert of its key waits until COMMIT PREPARED, then fails with 23505 |
+| `test_index_lock_deferrable` | on a deferrable unique index, an insert of a key inserted past the budget waits on the index lock, then fails with 23505 |
+| `test_index_lock_update` | an insert of a key that a transaction past its budget updated a row to waits on the index lock, then fails with 23505 |
+| `test_index_lock_mid_statement` | an insert of a key that a transaction past its budget holds mid-statement waits on its index lock, then fails with 23505 |
+| `test_index_lock_mid_statement_inside` | a transaction past its budget inserting a key that another transaction holds mid-statement inside its budget takes the bucket and waits on it, then fails with 23505 |
+| `test_step_order_past` | an insert of a key that a transaction past its budget is inserting, paused after taking the index lock, waits on the index lock, then fails with 23505 |
+| `test_step_order_inside` | a transaction past its budget inserting a key that an insert inside its budget holds the bucket of, paused before probing the index lock, waits on the bucket, then fails with 23505 |
+| `test_no_deadlock_waiting_on_a_bucket` | a single-key insert waiting on a bucket of a transaction that then passes its budget in that index is not deadlocked by it: both commit |
+| `test_no_deadlock_both_past_in_one_index` | two transactions that inserted into one index inside their budgets and then pass them there do not deadlock: both commit |
+| `test_no_deadlock_waiting_for_the_index_lock` | an insert past its budget into the bucket of an inserter waiting for its index lock is not deadlocked by it, and the waiter then holds its bucket: both commit |
+| `test_no_deadlock_holder_inserts_again` | an insert past its budget waiting on the bucket of a transaction that then inserts another key into that index does not deadlock it: both commit |
+| `test_pinned_deadlock_same_as_base` | pinned, same as base (a false deadlock the buckets always had): an insert past its budget waiting on a bucket deadlocks with that bucket's holder inserting a key in the bucket of the waiter's earlier key |
+| `test_pinned_regression_against_base` | pinned regression against base: an insert past its budget, holding its index lock since an earlier key and waiting on a bucket, deadlocks with that bucket's holder inserting another key into the index |
+| `test_budget_under_concurrency` | an insert past its budget into 64 primary-key partitions that another open transaction inserted into stays within the lock table |
+| `test_null_key` | past the budget, a NULL key takes no lock on its index, and a second NULL key does not wait |
+| `test_validate_premise` | premise: the concurrent build stopped at the gate twice, and the inserter past its budget mid-statement |
+| `test_validate` | CREATE UNIQUE INDEX CONCURRENTLY validating a key that an inserter past its budget holds mid-statement waits on its index lock, then fails with 23505 |
+| `test_one_row_per_contested_key` | each contested key has one row, the first inserter's |
+| `test_no_backend_signalled` | no backend was terminated by a signal |
+
+## 425. test_snappy_copies.py: the snappy decoder copies at memcpy speed, can be cancelled, and decodes the same bytes
 
 The twin of `test/snappy_copies.sh`, with the same 41 check names, plus the shell's skip name and a premise that pyarrow has its snappy codec (#2386). One decoder, `snappy_raw_uncompress`, reads Parquet SNAPPY pages and Avro snappy blocks. It copied every copy element one byte at a time, so a 256 MiB page of 64-byte copies took 2.9 s, and it never checked for interrupts, so a cancel waited for the whole block. `test/gen_snappy_copies.py` builds each stream element by element, applies the elements one byte at a time, and stops unless pyarrow's snappy decoder decodes the stream to the same bytes. Each stream is written as a Parquet page holding one BYTE_ARRAY value, so `read_parquet` returns every decoded byte, and as an Avro block, whose CRC32 covers every decoded byte.
 

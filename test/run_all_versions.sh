@@ -383,6 +383,7 @@ SUITES=(
 	type_matrix
 	ungrouped_vector_agg
 	unique_conc
+	unique_lock_table
 	unlogged
 	update_conc
 	update_group_scaling
@@ -405,7 +406,8 @@ SUITES=(
 	write_minmax_fastpath
 	zonemap_boundaries
 	zonemap_cost
-	zonemap_estimate_sample)
+	zonemap_estimate_sample
+	zstd_lz4_optional)
 
 
 # ---------------------------------------------------------------------------

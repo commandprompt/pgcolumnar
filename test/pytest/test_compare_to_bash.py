@@ -443,6 +443,7 @@ COMPLETE = ["advisory_lock_class",
             "ttl_expire",
             "type_matrix",
             "unique_conc",
+            "unique_lock_table",
             "unlogged",
             "update_conc",
             "update_group_scaling",
@@ -452,7 +453,8 @@ COMPLETE = ["advisory_lock_class",
             "vacuum_retire_snapshot",
             "validity_elision",
             "vm_privilege",
-            "zonemap_boundaries"]
+            "zonemap_boundaries",
+            "zstd_lz4_optional"]
 
 # stem -> why it does not yet reach zero. Empty today, and an entry here is a claim
 # about the PORT rather than a licence: the standing arm does not grade it, so the
