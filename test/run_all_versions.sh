@@ -64,6 +64,7 @@ SUITES=(
 	autovacuum_expire
 	autovacuum_verb_txn
 	autovacuum_yield
+	avro_codecs
 	avro_manifest
 	base_scan_io
 	batch_fold_explain
@@ -258,6 +259,7 @@ SUITES=(
 	native_zonemap
 	native_zonemap_narrow
 	native_zonemap_session
+	nested_write_fetch_cache
 	nologin_workers
 	objstore_addressing
 	objstore_allowlist
@@ -285,6 +287,8 @@ SUITES=(
 	parallel_scan_cost
 	parallel_vector_agg
 	parquet_bind_by_name
+	parquet_brotli
+	parquet_codec_refusal
 	parquet_count_bounds
 	parquet_encodings
 	parquet_export
