@@ -382,6 +382,7 @@ SUITES=(
 	unique_conc
 	unlogged
 	update_conc
+	update_group_scaling
 	utility_aborted_block
 	vacuum_full
 	vacuum_lock_privilege

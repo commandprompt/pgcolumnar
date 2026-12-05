@@ -1110,6 +1110,15 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- An `UPDATE` on a columnar table with many row groups no longer costs
+  O(rows x row groups) (#2374). Core re-fetches each old row by its item pointer
+  under SnapshotAny, and so do `DELETE ... RETURNING` and a row trigger's OLD and
+  NEW. The row-group lookup memoized only MVCC snapshots, so every such fetch read
+  the storage's whole row-group list from the catalog: 80,000 rows in 80 groups
+  took 2.2 s against 0.2 s for 20,000 rows in 20, while the `DELETE` of the same
+  rows stayed linear. SnapshotAny now has a slot in the same memo. At 16,000 rows
+  in 16 groups the `UPDATE` read 376,096 row-group catalog tuples; it now reads
+  112. `test/update_group_scaling.sh` and `test_update_group_scaling.py`.
 - A row trigger whose body writes no longer makes an `INSERT`, `COPY`, `UPDATE`
   or `DELETE` on a columnar table quadratic (#2369). The decoded-group fetch cache
   was scoped to the command, and a nested statement that writes advances the
