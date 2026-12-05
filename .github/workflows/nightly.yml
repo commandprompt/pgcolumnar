@@ -969,6 +969,11 @@ jobs:
           # allocator's missing CommandCounterIncrement and broken free-space
           # reuse. The shell suite keeps its default in the suites job.
           export SCALE_N=200000
+          # PGC_SKIP_TIMING, AS THE SUITES JOB SETS IT (#2370). A wall-clock ratio on a
+          # shared runner flakes: test_native_fetch_position.py failed a nightly at
+          # 1.82 against 1.8. Twins whose timing checks honour the flag declare them
+          # unrunnable, and expected_unrunnable.txt lists them `if-env PGC_SKIP_TIMING=1`.
+          export PGC_SKIP_TIMING=1
           PYTHONPATH=. /tmp/pgcvenv/bin/pytest -q \
             --pg-config /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config \
             --pgc-expect-tests "$WANT" \

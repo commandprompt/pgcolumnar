@@ -403,8 +403,9 @@
 # guard_tests 931 -> 932 for #2343's CI: test_suite_accounting.py checks that every suite that moves
 # pgcolumnar_objstore.so is in runs_alone, by collection over NO_CLUSTER: 932 tests collected.
 # restated by jdatcmd onto aa8ad63f: 934 + 2 (this branch's guard tests) = 936.
-# #2383 review: 1 arm in test_build_refusal.py and 3 in test_ci_builds_without_brotli.py: 936 + 4 = 940.
-guard_tests 940
+# restated by jdatcmd onto 204d4f00: 936 + 10 (this branch's guard tests) = 946.
+# restated by jdatcmd onto 0cfb9627: 946 + 4 (this branch's guard tests) = 950.
+guard_tests 950
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3198,6 +3199,6 @@ guard_tests 940
 # restated by jdatcmd onto 671450e0: 9075 + 105 (this branch's tests) = 9180.
 # parquet_codec_refusal (#2124 part 2) on 5c7b5a23: 9180 + 15 (test_parquet_codec_refusal.py) = 9195.
 # After OffgridwithJD's review of 788cd0f6: 6 arms added and the 2 all_brotli checks dropped: 9195 + 6 - 2 = 9199.
-# parquet_brotli (#2124 part 3): 9199 + 16 (test_parquet_brotli.py) = 9215.
-# After OffgridwithJD's review of a29dc21d: 4 arms in test_parquet_brotli.py: 9215 + 4 = 9219.
-cluster_tests 9219
+# restated by jdatcmd onto 204d4f00: 9199 + 1 (this branch's tests) = 9200.
+# restated by jdatcmd onto 0cfb9627: 9200 + 20 (this branch's tests) = 9220.
+cluster_tests 9220

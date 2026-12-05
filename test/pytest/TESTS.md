@@ -550,6 +550,11 @@ one of those eight measurements exited 0.
 | `test_layer_refuses_a_zero_expectation` | `--pgc-expect-tests 0` is refused | it would be satisfied by collecting nothing |
 | `test_an_unrunnable_test_does_not_leave_the_run_green` | a test declaring itself unrunnable exits 67 | **`1 passed`, exit 0** |
 | `test_an_unrunnable_test_names_its_reason_and_its_detail` | the `UNRUN` line carries reason and detail | nothing was printed at all |
+| `test_a_check_under_a_name_the_test_declined_is_refused` | a check under a name the same test declared unrunnable fails the test (#2372 review, B1) | a twin whose decline fell through timed the ratio anyway: `1 pass + 1 unrun = 2` for one check, exit 67 as a decline |
+| `test_a_decline_under_a_name_the_test_already_ran_is_refused` | the same contradiction in the other order, measured then declined, fails the test | the name is counted twice |
+| `test_a_check_under_a_name_declined_earlier_not_last_is_refused` | decline A, decline B, then check A fails the test: any earlier decline counts, not only the previous record (#2372 review, mutant L) | a refusal that read only the last record let native_fetch_position's shape through as `2 pass + 2 unrun = 4` |
+| `test_a_decline_under_a_name_run_earlier_not_last_is_refused` | check A, check B, then decline A fails the test | the reverse, two records back |
+| `test_other_names_still_run_after_a_decline` | **control**: a premise before a decline and a check after it, under other names, still pass, and the run still exits 67 | — |
 | `test_a_real_failure_outranks_an_unrunnable_test` | a run with both exits 1, not 67 | — |
 | `test_an_expected_unrunnable_test_leaves_the_run_green` | #1163. The same declaration the three arms above exit 67 for, listed for this major, exits 0, so the difference is the list and not the declaration |
 | `test_an_unlisted_unrunnable_test_is_named_and_refused` | the control beside it: an empty list refuses the same run, and names the test rather than counting it |
@@ -558,6 +563,11 @@ one of those eight measurements exited 0.
 | `test_a_conditional_row_lets_the_arm_run_once_its_condition_is_met` | with the condition met, the arm runs and the run exits 0, not as a stale list |
 | `test_a_conditional_row_refuses_a_decline_once_its_condition_is_met` | the control: with the condition met, an arm that still declines is refused (67); the inner arm is `test_optin_declines` |
 | `test_a_bare_variable_condition_is_met_by_any_value` | `unless-env VAR` is met by any non-empty value, for an opt-in variable that names an endpoint; the inner arm is `test_optin_endpoint` |
+| `test_an_if_env_row_lets_the_arm_decline_while_its_condition_is_met` | the mirror form, `MAJOR NODEID if-env VAR=VALUE` (#2370), covers an opt-out arm's decline while VAR has VALUE, as a timing check under PGC_SKIP_TIMING=1; the inner arm is `test_optout_flag` |
+| `test_an_if_env_row_lets_the_arm_run_while_its_condition_is_unmet` | without the variable the arm runs and the run exits 0, not as a stale list |
+| `test_an_if_env_row_refuses_a_decline_while_its_condition_is_unmet` | the control: without the variable the row does not apply, so a decline is refused (67); the inner arm is `test_optout_declines` |
+| `test_an_if_env_row_whose_arm_runs_anyway_is_stale` | **removal proof**: with the variable set, an arm that ran anyway is a stale row (67), which is what notices a timing check whose PGC_SKIP_TIMING branch was removed; the inner arm is `test_optout_runs_anyway` |
+| `test_a_bare_variable_if_env_row_is_met_by_any_value` | `if-env VAR` with no value applies whenever VAR is set and non-empty, as the bare `unless-env VAR` is met (#2372 review); the inner arm is `test_optout_any` |
 | `test_a_row_with_any_other_suffix_is_refused` | fail closed: an unknown suffix raises, naming the forms a row may take, rather than leaving the row dead |
 | `test_a_listed_test_the_run_never_collected_is_not_a_stale_row` | and the premise that direction owes (#1204). `allowed - actual` reads as "listed, did not decline", which is only answerable for a test the run COLLECTED. A one-file run on PG 15-17 collected none of the others and exited 67 while its own file passed, telling the reader to edit a list that was correct |
 | `test_a_listed_decliner_under_xdist_leaves_the_run_green` | #1892. Under `-n 2` a listed decline exits 0, as the serial run does, and no process reports it as unexpected or stale. A second listed row names a file the run never collects; mutant M6, which skips the #1204 intersection when the workers report ids, calls it stale (`got 1 want 0`). Before the fix the controller judged against an empty collection and exited 67; the inner arms are `test_xdist_inner_decliner`, `test_xdist_inner_one`, `test_xdist_inner_two` and `test_xdist_inner_three` |
@@ -2149,6 +2159,7 @@ fixtures are read off `conftest.py` rather than named in the classifier.
 | `test_the_job_installs_no_database_driver` | the job asserts psycopg is absent rather than assuming it |
 | `test_the_cluster_job_runs_the_other_half_and_derives_it` | the complement of `NO_CLUSTER` is RUN, derived not listed, and asserts the driver IS present |
 | `test_both_pytest_jobs_assert_how_many_tests_they_collected` | each job, in its own code lines rather than a count over the file, passes `--pgc-expect-tests` from the tracked file and guards the read |
+| `test_both_cluster_jobs_set_pgc_skip_timing` | the pytest-cluster job of `ci.yml` and of `nightly.yml`, each in its own code lines, exports PGC_SKIP_TIMING=1, without which a twin's skip is a switch wired to nothing (#2370) |
 | `test_each_expected_count_is_stated_exactly_once` | `expected_tests.txt` states each key on one line — a keep-both merge duplicates it, `awk` then hands the flag a multi-line value, and the arm above could not see it because it builds a dict |
 | `test_a_duplicated_count_is_caught_and_the_dict_form_is_not` | **removal proof**: the same fixture read both ways, so the dict form is shown keeping the LAST line while the line form names the duplicate |
 | `test_the_shell_reference_detector_sees_code_and_not_prose` | the premise: a docstring is prose, a string passed to bash is a reference, an f-string counts once |
@@ -8661,15 +8672,15 @@ The pytest twin of `test/native_fetch_projection.sh` (ported for #1341), every c
 
 ## 167. test_native_fetch_position.py: a fetch by row number costs the same anywhere in its group
 
-The pytest twin of `test/native_fetch_position.sh` (ported for #1341), every check by the shell's name. A cached row group still walked to the row: it counted the validity bits below the row, then decoded and discarded that many values (#143). A rank prefix over the validity bitmap and an offset table for varying-length columns make each fetch O(1). Every fetch here runs with the columnar custom scan off, and each measurement first asserts that its plan reads the index. With only `enable_seqscan=off`, every query scanned instead and none fetched by row number. The timing ratios read the same ranges three times. An UPDATE would write its rows into a new group, so later passes would fetch elsewhere.
+The pytest twin of `test/native_fetch_position.sh` (ported for #1341), every check by the shell's name. A cached row group still walked to the row: it counted the validity bits below the row, then decoded and discarded that many values (#143). A rank prefix over the validity bitmap and an offset table for varying-length columns make each fetch O(1). Every fetch here runs with the columnar custom scan off, and each measurement first asserts that its plan reads the index. With only `enable_seqscan=off`, every query scanned instead and none fetched by row number. The timing ratios read the same ranges three times. An UPDATE would write its rows into a new group, so later passes would fetch elsewhere. With PGC_SKIP_TIMING=1, which the pytest-cluster jobs set, the two ratios are declared unrunnable under the shell's names after their plan premises run (#2370); `expected_unrunnable.txt` lists them `if-env PGC_SKIP_TIMING=1`. No CI job measures either ratio: the suites jobs skip `native_fetch_position.sh` under the same flag. Only a local `run_all_versions.sh` run without the flag measures them.
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
 | `test_every_fetched_value_matches_the_heap_mirror` | the group is one row group, and fixed, varying-length and heavily-null columns fetched through the index match a heap mirror, at every probed position |
-| `test_the_cost_does_not_depend_on_the_position` | fetching the last twentieth of the group costs under three times the first |
-| `test_a_bigger_group_does_not_cost_more_per_fetch` | the same far-end fetches in a group twice the size cost under 1.8 times as much |
+| `test_the_cost_does_not_depend_on_the_position` | fetching the last twentieth of the group costs under three times the first; unrunnable under PGC_SKIP_TIMING=1 |
+| `test_a_bigger_group_does_not_cost_more_per_fetch` | the same far-end fetches in a group twice the size cost under 1.8 times as much; unrunnable under PGC_SKIP_TIMING=1 |
 | `test_the_indexes_that_make_it_constant_are_in_the_fetch` | `pgcolumnar_fetch_row` takes the rank from the prefix and a varying-length value from the offset table |
 
 ## 168. test_native_fetch_cache.py: the fetch-by-row-number cache
@@ -15264,7 +15275,7 @@ The twin of `test/planner_choice_quality.sh` (#433, #434). On 200,000 wide rows 
 
 ### Every test
 
-Every test makes one check under the shell's name, on a private database with serial planning, as the shell's cluster runs. Each arm runs its EXPLAIN, a warming run and the timed run in one session, so the plan named is the plan timed. An error, a statement-timeout cancel or a lost connection is a failure by name, never a short time. With PGC_SKIP_TIMING=1 nothing executes, the fixture is 20,000 rows, and the two measured tests per query are declared unrunnable under the shell's names, so the session does not end green; the shell's driver does not run the suite at all under that flag.
+Every test makes one check under the shell's name, on a private database with serial planning, as the shell's cluster runs. Each arm runs its EXPLAIN, a warming run and the timed run in one session, so the plan named is the plan timed. An error, a statement-timeout cancel or a lost connection is a failure by name, never a short time. With PGC_SKIP_TIMING=1 nothing executes, the fixture is 20,000 rows, and the two measured tests per query are declared unrunnable under the shell's names; `expected_unrunnable.txt` lists those four `if-env PGC_SKIP_TIMING=1`, which the pytest-cluster jobs set (#2370). The shell's driver does not run the suite at all under that flag, so no CI job measures the ratio; only a local `run_all_versions.sh` run without the flag does.
 
 | test | what it holds |
 | --- | --- |
