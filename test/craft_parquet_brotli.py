@@ -14,6 +14,13 @@
   hb_short.parquet  the same page, with the header stating 11
   hb_bomb.parquet   a page whose BROTLI stream expands to 256 MiB of zeros, with the
                     header stating 12
+  hb_trunc.parquet  3 incompressible ints, whose stream ends with brotli's empty last
+                    meta-block byte (03), with that byte cut off. The decoder has then
+                    written all 12 bytes, so only its result says the stream ended
+                    early (#2383 review, N1).
+  v2.parquet        5000 rows of (id int, s text), s NULL in every third row, BROTLI,
+                    in data page v2, where only the values are compressed and the
+                    levels are not; v2_plain.parquet is the same rows uncompressed in v1
 
 facts.txt has one "<name> <value>" line per fact, each read with pyarrow, never with
 the reader under test:
@@ -23,6 +30,9 @@ the reader under test:
   allnull         s's codec in allnull.parquet, and "dict" when it has a dictionary page
   hb_ok_values    hb_ok.parquet's values, as pyarrow reads them
   bomb            "<bytes the bomb stream expands to> <size its header states>"
+  trunc           "<the cut byte, hex> <what pyarrow says of the cut page>"
+  v2              "<page type of id's first data page>,<of s's> <NULLs in s>", 3 being
+                  DATA_PAGE_V2 in parquet.thrift's PageType
 
 Written fresh for pgColumnar from the public Apache Parquet specification.
 """
@@ -131,6 +141,22 @@ handbuilt("hb_short", brotli(plain), 11)
 BOMB = 256 << 20
 bomb = pa.compress(b"\0" * BOMB, codec="brotli", asbytes=True)
 handbuilt("hb_bomb", bomb, 12)
+whole = brotli(struct.pack("<3i", 0x5bd1e995, -0x2f3c4b5a, 0x1b873593))
+handbuilt("hb_trunc", whole[:-1], 12)
+
+V2 = pa.table({"id": pa.array(range(5000), pa.int32()),
+               "s": pa.array([None if i % 3 == 0 else f"v{i % 37}" for i in range(5000)])})
+pq.write_table(V2, f"{W}/v2.parquet", compression="brotli", data_page_version="2.0")
+pq.write_table(V2, f"{W}/v2_plain.parquet", compression="none")
+
+
+def first_data_page_type(path, col):
+    """The PageHeader.type (field 1, the first field) of `col`'s first data page."""
+    m = pq.ParquetFile(path).metadata.row_group(0).column(col)
+    raw = open(path, "rb").read()
+    pos = m.data_page_offset
+    assert raw[pos] == 0x15, raw[pos]                 # field 1, i32
+    return raw[pos + 1] >> 1                          # one zigzag byte
 
 with open(f"{W}/facts.txt", "w") as out:
     def codecs(name):
@@ -148,3 +174,12 @@ with open(f"{W}/facts.txt", "w") as out:
     except Exception as exc:                          # the fact is then visibly wrong
         out.write(f"hb_ok_values unread: {type(exc).__name__}\n")
     out.write(f"bomb {len(pa.decompress(bomb, BOMB, codec='brotli', asbytes=True))} 12\n")
+    try:
+        pq.read_table(f"{W}/hb_trunc.parquet")
+        verdict = "reads"
+    except Exception:                                 # what pyarrow says: it refuses
+        verdict = "refused"
+    out.write(f"trunc {whole[-1]:02x} {verdict}\n")
+    nulls = pq.read_table(f"{W}/v2.parquet").column("s").null_count
+    out.write(f"v2 {first_data_page_type(f'{W}/v2.parquet', 0)},"
+              f"{first_data_page_type(f'{W}/v2.parquet', 1)} {nulls}\n")

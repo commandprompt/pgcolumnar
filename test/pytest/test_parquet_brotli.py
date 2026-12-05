@@ -129,7 +129,8 @@ def pb(pgc_cluster, server_dir):
             conn.execute(f"CREATE TABLE ip ({COLS}) USING pgcolumnar")
 
         r = {k: facts.get(k, f"unread ({facts.get('', 'no line')})")
-             for k in ("brotli_codecs", "rows_codecs", "rows_count", "allnull", "hb_ok_values", "bomb")}
+             for k in ("brotli_codecs", "rows_codecs", "rows_count", "allnull", "hb_ok_values", "bomb",
+                       "trunc", "v2")}
         r["linked"], r["want linked"] = linked, want_linked
         want = _outcome(dsn, digest(rp("rows")))
         if not want.startswith("ok|"):
@@ -143,6 +144,15 @@ def pb(pgc_cluster, server_dir):
         r["allnull rows"] = (_outcome(dsn, "SELECT count(*) || '|' || count(s) FROM pgcolumnar.read_parquet("
                                        f"'{w}/allnull.parquet') AS t(id bigint, s text)"),
                              either("ok|3|0", "allnull", "id"))
+        def v2d(name):
+            return (f"SELECT md5(string_agg(t::text, '|' ORDER BY id)) FROM "
+                    f"pgcolumnar.read_parquet('{w}/{name}.parquet') AS t(id int, s text)")
+
+        want2 = _outcome(dsn, v2d("v2_plain"))
+        if not want2.startswith("ok|"):
+            want2 = query_error(f"the uncompressed v2 copy did not read: {want2}")
+        r["v2 rows"] = (_outcome(dsn, v2d("v2")), either(want2, "v2", "id"))
+        r["hb trunc"] = (_outcome(dsn, hb("hb_trunc")), either(BAD, "hb_trunc", "a"))
         r["hb ok"] = (_outcome(dsn, hb("hb_ok")), either("ok|1,2,3", "hb_ok", "a"))
         r["hb long"] = (_outcome(dsn, hb("hb_long")), either(BAD, "hb_long", "a"))
         r["hb short"] = (_outcome(dsn, hb("hb_short")), either(BAD, "hb_short", "a"))
@@ -197,6 +207,21 @@ def test_the_bomb_page_expands_to_256_mib_and_states_12(request, expect):
                     "premise: the bomb page's stream expands to 268435456 bytes and its header states 12")
 
 
+def test_the_cut_page_lost_only_its_last_meta_block_byte(request, expect):
+    r = _r(request, expect)
+    if r is not None:
+        expect.text(r["trunc"], "03 refused",
+                    "premise: the cut page lost only its stream's final empty meta-block byte (03), "
+                    "and pyarrow refuses it")
+
+
+def test_the_v2_file_has_v2_pages_and_nulls(request, expect):
+    r = _r(request, expect)
+    if r is not None:
+        expect.text(r["v2"], "3,3 1667",
+                    "premise: v2.parquet's first data pages are DATA_PAGE_V2 and s holds 1667 NULLs")
+
+
 def test_the_module_links_libbrotlidec_unless_told_not_to(request, expect):
     r = _r(request, expect)
     if r is not None:
@@ -231,6 +256,12 @@ def test_an_all_null_brotli_column_reads(request, expect):
         expect.text(*r["allnull rows"], "an all-NULL BROTLI column reads as 3 rows, none non-NULL")
 
 
+def test_read_parquet_decodes_a_brotli_v2_file(request, expect):
+    r = _r(request, expect)
+    if r is not None:
+        expect.text(*r["v2 rows"], "read_parquet decodes a BROTLI data page v2 file to its uncompressed copy's rows")
+
+
 def test_the_hand_built_page_reads(request, expect):
     r = _r(request, expect)
     if r is not None:
@@ -249,6 +280,14 @@ def test_a_page_stating_one_byte_less_is_refused(request, expect):
     if r is not None:
         expect.text(*r["hb short"],
                     "a BROTLI page whose header states one byte less than its stream holds is refused with XX001")
+
+
+def test_a_page_cut_before_its_last_meta_block_is_refused(request, expect):
+    """The decoder has written all 12 bytes when the cut stream runs out, so only its
+    result refuses it: a streaming decode that accepted NEEDS_MORE_INPUT would read it."""
+    r = _r(request, expect)
+    if r is not None:
+        expect.text(*r["hb trunc"], "a BROTLI page cut before its final empty meta-block byte is refused with XX001")
 
 
 def test_a_bomb_page_is_refused(request, expect):

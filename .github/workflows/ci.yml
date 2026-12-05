@@ -332,9 +332,12 @@ jobs:
       # THE BUILD WITHOUT libbrotlidec (#2124). Every other step links it, so only
       # here does test_parquet_brotli.py meet a build that refuses BROTLI by name.
       # Its premise reads the .so: PGC_WITHOUT_BROTLI=1 must leave libbrotlidec
-      # out, or the run fails. `make clean` first, because the harness cleans only
-      # when the objects were built for another major, and an unchanged tree would
-      # install the .so the step above built.
+      # out, or the run fails. `make clean` first, so make cannot reuse the objects
+      # the step above compiled; conftest's build marker also keys on
+      # PGC_WITHOUT_BROTLI (pgc_cluster.BUILD_ENV), so it rebuilds rather than
+      # reporting already-built (#2383 review, B1). The last lines show the rebuild:
+      # the installed library must not reference the brotli decoder.
+      # test_ci_builds_without_brotli.py guards this step's shape.
       - name: run the BROTLI twin against a build without libbrotlidec (PG 18)
         if: matrix.pg == '18'
         run: |
@@ -347,6 +350,12 @@ jobs:
             --pg-config /usr/lib/postgresql/18/bin/pg_config \
             --pgc-expect-tests "$WANT" \
             test_parquet_brotli.py
+          SO="$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/pgcolumnar.so"
+          if grep -c BrotliDecoderDecompress "$SO" >/dev/null; then
+            echo "::error::$SO still references BrotliDecoderDecompress: the step did not rebuild"
+            exit 1
+          fi
+          echo "rebuilt without libbrotlidec: $SO references no brotli decoder"
 
   # Build against every supported major. Fast, and it is what an API change
   # between majors trips first.
@@ -805,6 +814,7 @@ jobs:
       # THE BUILD WITHOUT libbrotlidec (#2124), as in the pytest job: the shell twin
       # of the BROTLI suite against a build that refuses BROTLI by name. `make clean`
       # first, so the harness cannot install the .so the matrix above left behind.
+      # test_ci_builds_without_brotli.py guards this step's shape.
       - name: run the BROTLI suite against a build without libbrotlidec (PG 18)
         if: matrix.pg == '18'
         run: |
@@ -812,6 +822,12 @@ jobs:
           sudo make clean PG_CONFIG=/usr/lib/postgresql/18/bin/pg_config >/dev/null
           sudo -E env "PATH=$PATH" PGC_WITHOUT_BROTLI=1 \
             bash test/parquet_brotli.sh /usr/lib/postgresql/18/bin/pg_config
+          SO="$(/usr/lib/postgresql/18/bin/pg_config --pkglibdir)/pgcolumnar.so"
+          if grep -c BrotliDecoderDecompress "$SO" >/dev/null; then
+            echo "::error::$SO still references BrotliDecoderDecompress: the step did not rebuild"
+            exit 1
+          fi
+          echo "rebuilt without libbrotlidec: $SO references no brotli decoder"
 
       - name: Collect logs on failure
         if: failure()

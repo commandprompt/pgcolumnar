@@ -64,6 +64,9 @@ check "premise: rows.parquet holds the same 20000 rows uncompressed" \
 check "premise: pyarrow reads the hand-built BROTLI page as 1,2,3" "$(fact hb_ok_values)" "1,2,3"
 check "premise: allnull.parquet's s is BROTLI with a dictionary page" "$(fact allnull)" "BROTLI dict"
 check "premise: the bomb page's stream expands to 268435456 bytes and its header states 12" "$(fact bomb)" "268435456 12"
+check "premise: the cut page lost only its stream's final empty meta-block byte (03), and pyarrow refuses it" \
+	"$(fact trunc)" "03 refused"
+check "premise: v2.parquet's first data pages are DATA_PAGE_V2 and s holds 1667 NULLs" "$(fact v2)" "3,3 1667"
 check "premise: the module links libbrotlidec unless PGC_WITHOUT_BROTLI=1" "$LINKED" "$WANT_LINKED"
 
 COLS="id int, grp int, val float8, s text"
@@ -89,6 +92,11 @@ check "an all-NULL BROTLI column reads as 3 rows, none non-NULL" \
 	"$(outcome "SELECT count(*) || '|' || count(s) FROM pgcolumnar.read_parquet('$W/allnull.parquet') AS t(id bigint, s text)")" \
 	"$(either "ok|3|0" "$W/allnull.parquet" id)"
 
+V2COLS="id int, s text"
+v2d() { echo "SELECT md5(string_agg(t::text, '|' ORDER BY id)) FROM pgcolumnar.read_parquet('$W/$1.parquet') AS t($V2COLS)"; }
+check "read_parquet decodes a BROTLI data page v2 file to its uncompressed copy's rows" \
+	"$(outcome "$(v2d v2)")" "$(either "ok|$(q "$(v2d v2_plain)")" "$W/v2.parquet" id)"
+
 hb() { echo "SELECT string_agg(a::text, ',' ORDER BY a) FROM pgcolumnar.read_parquet('$W/$1.parquet') AS t(a int)"; }
 BAD="XX001|could not decode Parquet column 0 in row group 0"
 check "the hand-built BROTLI page reads as 1,2,3" "$(outcome "$(hb hb_ok)")" "$(either "ok|1,2,3" "$W/hb_ok.parquet" a)"
@@ -113,6 +121,10 @@ bomb_peak() {
 		echo "(no reading: $(tr '\n' ' ' <<<"$out"))"
 	fi
 }
+# The decoder has written all 12 bytes when the cut stream runs out, so only its
+# result refuses it: a streaming decode that accepted NEEDS_MORE_INPUT would read it.
+check "a BROTLI page cut before its final empty meta-block byte is refused with XX001" \
+	"$(outcome "$(hb hb_trunc)")" "$(either "$BAD" "$W/hb_trunc.parquet" a)"
 check "a BROTLI page that expands to 256 MiB while its header states 12 bytes is refused with XX001" \
 	"$(outcome "$(hb hb_bomb)")" "$(either "$BAD" "$W/hb_bomb.parquet" a)"
 if [ "$LINKED" = yes ]; then BOMB_WANT="XX001 peak under 64 MB"; else BOMB_WANT="0A000 peak under 64 MB"; fi

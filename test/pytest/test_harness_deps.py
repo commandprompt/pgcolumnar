@@ -67,6 +67,9 @@ NO_CLUSTER = [
     # bench/cb_guards.sh through bash, with a stand-in pg_config: no cluster, no driver.
     "test_bench_guards.py",
     "test_build_refusal.py",
+    # #2383 review, B2: reads ci.yml as text to hold the two PG 18 steps that build
+    # without libbrotlidec. No cluster, no driver.
+    "test_ci_builds_without_brotli.py",
     "test_docs_cover_the_corpus.py",
     "test_guards_pinned.py",
     "test_layer.py",
