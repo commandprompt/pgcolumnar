@@ -587,9 +587,16 @@ VERB_IDS = [v[0].replace(" ", "_").replace(".", "_") for v in VERB_CASES]
 
 
 @functools.lru_cache(maxsize=None)
-def _verb_case(dsn, vname, sql):
-    """-> (rewrote:<t|f|error:SQLSTATE>, <rewriter|newest|own|other:...|error>). The shell's verb_case."""
-    t = "vm_" + vname.lower().replace(" ", "_").replace(".", "_")
+def _verb_case(dsn, vname, sql, interlope=False, table=None):
+    """-> (rewrote:<t|f|error:SQLSTATE>, <rewriter|newest|own|other:...|error>, committed
+    transactions in VACUUM's txid window). The shell's verb_case.
+
+    VACUUM FULL cannot run in a transaction, so its rewriter is a committed transaction
+    between two txid_current() calls. The window is read as a SET: another session can
+    commit inside it (the cluster tests share one server), and taking its first
+    committed xid read that session's as the rewriter (#2401). interlope commits
+    another transaction inside the window first."""
+    t = table or "vm_" + vname.lower().replace(" ", "_").replace(".", "_")
     groups = f"SELECT string_agg(group_number::text, ',' ORDER BY group_number) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('{t}')"
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute(f"DROP TABLE IF EXISTS {t}")
@@ -608,10 +615,14 @@ def _verb_case(dsn, vname, sql):
     stmt = sql.replace("@", t)
     if stmt.startswith("VACUUM"):
         x0 = int(_one(dsn, "SELECT txid_current()"))
+        if interlope:
+            _one(dsn, "SELECT txid_current()")
         with psycopg.connect(dsn, autocommit=True) as c:
             c.execute(stmt)
         x1 = int(_one(dsn, "SELECT txid_current()"))
-        rw = _one(dsn, f"SELECT x FROM generate_series({x0 + 1}, {x1 - 1}) x WHERE pg_xact_status(x::text::xid8) = 'committed'")
+        rw = _one(dsn, f"SELECT string_agg(x::text, ',' ORDER BY x) FROM generate_series({x0 + 1}, {x1 - 1}) x "
+                       "WHERE pg_xact_status(x::text::xid8) = 'committed'") or ""
+        nwin = len(rw.split(",")) if rw else 0
     else:
         try:
             with psycopg.connect(dsn) as c:
@@ -619,14 +630,15 @@ def _verb_case(dsn, vname, sql):
                 c.execute(stmt)
                 c.commit()
         except psycopg.Error as e:
-            return query_error(e.sqlstate or ""), query_error(e.sqlstate or "")
+            return query_error(e.sqlstate or ""), query_error(e.sqlstate or ""), 1
+        nwin = 1
     rewrote = "t" if _one(dsn, groups) != before else "f"
     got = _one(dsn, f"""SELECT CASE
       WHEN md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) = '{own}' THEN 'own'
-      WHEN count(DISTINCT xmin::text) = 1 AND min(xmin::text) = '{rw}' THEN 'rewriter'
+      WHEN count(DISTINCT xmin::text) = 1 AND min(xmin::text) = ANY (string_to_array('{rw}', ',')) THEN 'rewriter'
       WHEN count(DISTINCT xmin::text) = 1 AND min(xmin::text) = '{src}' THEN 'newest'
       ELSE 'other:' || string_agg(DISTINCT xmin::text, ',') END FROM {t}""")
-    return f"rewrote:{rewrote}", got
+    return f"rewrote:{rewrote}", got, nwin
 
 
 @pytest.mark.parametrize("vname,sql,want,what", VERB_CASES, ids=VERB_IDS)
@@ -639,6 +651,30 @@ def test_rewrite_verb_rewrote(sc, expect, vname, sql, want, what):
 def test_rewrite_verb_xmin(sc, expect, vname, sql, want, what):
     expect.text(_verb_case(sc["dsn"], vname, sql)[1], want,
                 f"on columnar, after {vname}, every row reports {what}")
+
+
+# VACUUM FULL with another transaction committed inside its window, as a busy server
+# gives it: the window then holds two committed transactions, and the arm reads the
+# rewriter from the set, not the window's first (#2401).
+def _busy(dsn):
+    return _verb_case(dsn, "VACUUM FULL", "VACUUM FULL @", True, "vm_vacuum_full_busy")
+
+
+def test_vacuum_full_busy_window_rewrote(sc, expect):
+    expect.text(_busy(sc["dsn"])[0], "rewrote:t",
+                "premise: VACUUM FULL with another transaction committed in its window rewrote the row groups of its table")
+
+
+def test_vacuum_full_busy_window_holds_two(sc, expect):
+    n = _busy(sc["dsn"])[2]
+    expect.text("yes" if n >= 2 else f"no: win:{n}", "yes",
+                "premise: that VACUUM FULL's txid window holds at least two committed transactions")
+
+
+def test_vacuum_full_busy_window_xmin(sc, expect):
+    expect.text(_busy(sc["dsn"])[1], "rewriter",
+                "on columnar, after VACUUM FULL with another transaction committed in its window, "
+                "every row reports the rewriting transaction's xmin")
 
 
 # ---- B1 (OffgridwithJD, review of #2354): RETURNING xmin from INSERT and UPDATE

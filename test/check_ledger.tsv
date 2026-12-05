@@ -12808,6 +12808,7 @@ system_columns	system_columns	on columnar, a row read in the transaction that wr
 system_columns	system_columns	on columnar, a savepoint writer's row read in a trigger's EXCEPTION block that counts the table, flushing the buffer under the block, gives the savepoint's id, not the top transaction's or the block's, and so does the row's later xmin	15;16;17;18;19	2026-12-04	MKEEP;MNOAPP;MTOPX
 system_columns	system_columns	on columnar, a trigger's EXCEPTION block that counts the table, flushing the writer's buffer under the block, and its read of the row's xmin gives the inserting transaction's id, not the block's, and so does the row's later xmin	15;16;17;18;19	2026-12-04	MKEEP;MNA_INS;MNOAPP
 system_columns	system_columns	on columnar, after CLUSTER, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
+system_columns	system_columns	on columnar, after VACUUM FULL with another transaction committed in its window, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-05	FIRSTXID
 system_columns	system_columns	on columnar, after VACUUM FULL, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, after cluster, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
 system_columns	system_columns	on columnar, after cluster_hilbert, every row reports the rewriting transaction's xmin	15;16;17;18;19	2026-12-04	M0;MSLOT;MSLOT15
@@ -12860,6 +12861,7 @@ system_columns	system_columns	on h, an UPDATE guarded by the xmin read before an
 system_columns	system_columns	premise: CLUSTER rewrote the row groups of its table	15;16;17;18;19	never	-
 system_columns	system_columns	premise: TABLESAMPLE SYSTEM (100) on pp_c is a Sample Scan	15;16;17;18;19	never	-
 system_columns	system_columns	premise: VACUUM FULL rewrote the row groups of its table	15;16;17;18;19	never	-
+system_columns	system_columns	premise: VACUUM FULL with another transaction committed in its window rewrote the row groups of its table	15;16;17;18;19	never	-
 system_columns	system_columns	premise: another session's compact_rewrite rewrote groups of c while the reader's transaction was open	15;16;17;18;19	never	-
 system_columns	system_columns	premise: cluster rewrote the row groups of its table	15;16;17;18;19	never	-
 system_columns	system_columns	premise: cluster_hilbert rewrote the row groups of its table	15;16;17;18;19	never	-
@@ -12888,6 +12890,7 @@ system_columns	system_columns	premise: pgcolumnar.vacuum rewrote the row groups 
 system_columns	system_columns	premise: recluster merges mc's three groups, each from its own transaction, into one	15;16;17;18;19	never	-
 system_columns	system_columns	premise: recluster rewrote the row groups of its table	15;16;17;18;19	never	-
 system_columns	system_columns	premise: recluster_hilbert rewrote the row groups of its table	15;16;17;18;19	never	-
+system_columns	system_columns	premise: that VACUUM FULL's txid window holds at least two committed transactions	15;16;17;18;19	never	-
 system_columns	system_columns	premise: the bitmap read of c is: Bitmap Heap Scan	15;16;17;18;19	never	-
 system_columns	system_columns	premise: the custom read of c is: Custom Scan (PgColumnarScan)	15;16;17;18;19	never	-
 system_columns	system_columns	premise: the index read of c is: Index Scan	15;16;17;18;19	never	-

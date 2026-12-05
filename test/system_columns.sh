@@ -315,10 +315,15 @@ check "on columnar, after pgcolumnar.vacuum, an UPDATE guarded by the xmin read 
 # Output is captured whole and read afterwards: a `| head -1` on psql's output
 # would kill psql with SIGPIPE before its COMMIT, and the verb would roll back.
 # Each verb runs in a transaction that records its own id first; VACUUM FULL
-# cannot run in one, so its rewriter is the one committed transaction between two
-# txid_current() calls, read back as "newer than every source and committed".
-verb_case() {	# verb_case TABLE VERBSQL -> "rewrote:<t|f>|<rewriter|newest|own|other:...>"
-	local t=$1 sql=$2 rw before src out
+# cannot run in one, so its rewriter is a committed transaction between two
+# txid_current() calls. The window is read as a SET: another session can commit
+# inside it (CI's cluster tests share one server), and taking its first committed
+# xid read that session's as the rewriter (#2401). "rewriter" holds when every row
+# carries one xmin and it is one of the window's committed transactions; a third
+# argument commits another transaction inside the window first, so an arm can
+# hold the set to it. The last field counts the window's committed transactions.
+verb_case() {	# verb_case TABLE VERBSQL [interlope] -> "rewrote:<t|f>|<rewriter|newest|own|other:...>|win:N"
+	local t=$1 sql=$2 interlope=${3:-} rw before src out nwin=1
 	psql_run "DROP TABLE IF EXISTS $t; CREATE TABLE $t (id int, k int) USING pgcolumnar;
 	  CREATE INDEX ${t}_id ON $t (id);
 	  SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000);" >/dev/null
@@ -332,8 +337,11 @@ verb_case() {	# verb_case TABLE VERBSQL -> "rewrote:<t|f>|<rewriter|newest|own|o
 	case "$sql" in
 	VACUUM*)
 		local x0 x1
-		x0="$(q "SELECT txid_current();")"; psql_run "${sql//@/$t};" >/dev/null; x1="$(q "SELECT txid_current();")"
-		rw="$(q "SELECT x FROM generate_series($x0 + 1, $x1 - 1) x WHERE pg_xact_status(x::text::xid8) = 'committed';")" ;;
+		x0="$(q "SELECT txid_current();")"
+		[ -n "$interlope" ] && q "SELECT txid_current();" >/dev/null
+		psql_run "${sql//@/$t};" >/dev/null; x1="$(q "SELECT txid_current();")"
+		rw="$(q "SELECT string_agg(x::text, ',' ORDER BY x) FROM generate_series($x0 + 1, $x1 - 1) x WHERE pg_xact_status(x::text::xid8) = 'committed';")"
+		nwin="$(awk -F, '{ print ($0 == "" ? 0 : NF) }' <<<"$rw")" ;;
 	*)
 		out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -qAt \
 			-v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
@@ -350,11 +358,11 @@ SQL
 		fi ;;
 	esac
 	out="$(q "SELECT CASE WHEN string_agg(group_number::text, ',' ORDER BY group_number) <> '$before' THEN 't' ELSE 'f' END FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('$t');")"
-	printf 'rewrote:%s|%s\n' "$out" "$(q "SELECT CASE
+	printf 'rewrote:%s|%s|win:%s\n' "$out" "$(q "SELECT CASE
 	  WHEN md5(string_agg(id || ':' || xmin, ',' ORDER BY id)) = '$own' THEN 'own'
-	  WHEN count(DISTINCT xmin::text) = 1 AND min(xmin::text) = '$rw' THEN 'rewriter'
+	  WHEN count(DISTINCT xmin::text) = 1 AND min(xmin::text) = ANY (string_to_array('$rw', ',')) THEN 'rewriter'
 	  WHEN count(DISTINCT xmin::text) = 1 AND min(xmin::text) = '$src' THEN 'newest'
-	  ELSE 'other:' || string_agg(DISTINCT xmin::text, ',') END FROM $t;")"
+	  ELSE 'other:' || string_agg(DISTINCT xmin::text, ',') END FROM $t;")" "$nwin"
 }
 for vc in "pgcolumnar.vacuum|SELECT pgcolumnar.vacuum('@')|rewriter|the rewriting transaction's xmin" \
           "vacuum_sorted|SELECT pgcolumnar.vacuum_sorted('@', 'k')|rewriter|the rewriting transaction's xmin" \
@@ -370,8 +378,17 @@ for vc in "pgcolumnar.vacuum|SELECT pgcolumnar.vacuum('@')|rewriter|the rewritin
 	vt="vm_$(echo "$vname" | tr 'A-Z .' 'a-z__')"
 	got="$(verb_case "$vt" "$vsql")"
 	check "premise: $vname rewrote the row groups of its table" "${got%%|*}" "rewrote:t"
-	check "on columnar, after $vname, every row reports $vwhat" "${got#*|}" "$vwant"
+	check "on columnar, after $vname, every row reports $vwhat" "$(cut -d'|' -f2 <<<"$got")" "$vwant"
 done
+# VACUUM FULL with another transaction committed inside its window, as a busy
+# server gives it: the window then holds two committed transactions, and the arm
+# reads the rewriter from the set, not the window's first (#2401).
+got="$(verb_case vm_vacuum_full_busy "VACUUM FULL @" interlope)"
+check "premise: VACUUM FULL with another transaction committed in its window rewrote the row groups of its table" "${got%%|*}" "rewrote:t"
+check "premise: that VACUUM FULL's txid window holds at least two committed transactions" \
+	"$([ "${got##*win:}" -ge 2 ] 2>/dev/null && echo yes || echo "no: ${got##*|}")" "yes"
+check "on columnar, after VACUUM FULL with another transaction committed in its window, every row reports the rewriting transaction's xmin" \
+	"$(cut -d'|' -f2 <<<"$got")" "rewriter"
 
 # --- B1 (OffgridwithJD, review of #2354): RETURNING xmin from INSERT and UPDATE,
 # the path an ORM takes to read back an xmin concurrency token (Npgsql's EF Core
