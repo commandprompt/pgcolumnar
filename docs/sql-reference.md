@@ -2181,9 +2181,9 @@ opened, so no filter can hide the refusal:
   map of lists, raise SQLSTATE `0A000`. A PostgreSQL array cannot hold ragged
   lists. The message names the column and the inner type. The foreign-data
   wrapper raises this only when a query reads the column.
-- A declaration that does not fit the field raises `42804`. Examples are a
-  struct declared as a scalar, a list declared as a composite, or a map composite
-  with an attribute other than `key` and `value`. A domain anywhere inside a
+- A declaration that does not fit the field raises `42804`. A struct declared as
+  a scalar is one, and a list declared as a composite is another. So is a map
+  composite with an attribute other than `key` and `value`. A domain anywhere inside a
   nested column, or a leaf type the field cannot be read as, is refused too.
 - A composite attribute that names no field of the struct raises `42703`.
 - A nested field with an `initial-default` raises `0A000`, as a top-level one

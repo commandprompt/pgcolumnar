@@ -58,8 +58,10 @@ SKEY="$(md nested_skey nested_skey)"; NEG="$(md nested_neg nested_neg)"
 RF="$(md reqflag reqflag)"; RFREQ="$(md reqflag reqflag_req)"
 cmd() { echo "$D/c_$1/metadata/c_$1.metadata.json"; }
 cfile() { ls "$D/c_$1/data/"*.parquet 2>/dev/null | head -1; }
-F1="$(ls -tr "$D/nested/data/"*.parquet | while read -r f; do
-	python3 "$LEVELS" describe "$f" --no-levels | grep -q '"st.a"' && echo "$f"; done | head -1)"
+F1=""
+for f in $(ls -tr "$D/nested/data/"*.parquet); do
+	case "$(python3 "$LEVELS" describe "$f" --no-levels)" in *'"st.a"'*) F1="$f"; break ;; esac
+done
 F2="$(ls "$D/nested/data/"0*.parquet | grep -v "^$F1\$" | head -1)"
 FBIG="$(ls "$D/nested_big/data/"0*.parquet | head -1)"
 
@@ -177,7 +179,7 @@ refused() {
 	out="$(psql_v "$1;")"
 	if ! grep -q '^ERROR:  ' <<<"$out"; then echo "no error: $(tr '\n' ' ' <<<"$out")"; return; fi
 	st="$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\): .*/\1/p' <<<"$out" | head -1)"
-	if [ "$st" = "$2" ] && grep -E '^(ERROR|DETAIL):  ' <<<"$out" | grep -qE -- "$3"; then echo "$2 (matches)"
+	if [ "$st" = "$2" ] && [ "$(grep -E '^(ERROR|DETAIL):  ' <<<"$out" | grep -cE -- "$3")" -gt 0 ]; then echo "$2 (matches)"
 	else echo "$st: [$(sed -n 's/^ERROR:  [0-9A-Z]\{5\}: //p' <<<"$out" | head -1)]"; fi
 }
 scan() { echo "pgcolumnar.iceberg_scan('$1') AS t($2)"; }

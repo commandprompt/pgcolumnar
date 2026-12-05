@@ -83,8 +83,8 @@ TYPES = [
 ]
 
 # ---- the check list, by plan section, each name as the shell spells it ----------------
+PREMISE_FIXTURE = ["premise: the nested warehouse is present with every table's metadata and data file"]
 PREMISES = [
-    "premise: the nested warehouse is present with every table's metadata and data file",
     "premise: nested fixture carries a field id on every nested node",
     "premise: nested_req holds REQUIRED nodes where it claims",
     "premise: nested_big spans three row groups and its long row has one page",
@@ -169,8 +169,9 @@ MALFORMED = [
 MEMORY = ["peak memory of a long list of composites does not grow with the row count"]
 REST = ["premise: the nested REST fixture server is up",
         "iceberg_rest_scan reads nested columns through the REST catalog"]
-S3_PREMISE = "premise: the nested S3 fixture server is up"
-S3_ARM = "nested warehouse over the hermetic S3 fixture matches the local oracle"
+S3_NAMES = ["premise: the nested S3 fixture server is up",
+            "nested warehouse over the hermetic S3 fixture matches the local oracle"]
+S3_PREMISE, S3_ARM = S3_NAMES
 GARAGE_SCAN = "PGC_S3_INTEGRATION: nested warehouse on Garage reads the local oracle"
 GARAGE_FDW = "PGC_S3_INTEGRATION: foreign table over a nested Garage table reads the local oracle"
 
@@ -365,17 +366,17 @@ def _premises(r, dsn, D, mdp, cmd, cfile, f1, f2, fbig):
         pqids = {n["field_id"] for n in d["schema"] if n["field_id"] is not None}
         rep = [n["path"] for n in d["schema"] if n["repetition"] == "REPEATED" and n["children"]
                and n["field_id"] is not None]
-        put(PREMISES[1], (f"{len(ice)} {ice == pqids} {rep == []}", "41 True True"))
+        put(PREMISES[0], (f"{len(ice)} {ice == pqids} {rep == []}", "41 True True"))
     except (OSError, ValueError, RuntimeError, StopIteration) as exc:
-        put(PREMISES[1], (f"unreadable: {exc}", "41 True True"))
+        put(PREMISES[0], (f"unreadable: {exc}", "41 True True"))
     # 3: nested_req max_def
     want3 = "os.rs.a=1 os.rs.b=2 rl.list.element=2 rm.key_value.value=2 rq.x=1"
     try:
         s = {n["path"]: n for n in _describe(next((D / "nested_req" / "data").glob("*.parquet")), False)["schema"]}
-        put(PREMISES[2], (" ".join(f"{p}={s[p]['max_def']}" for p in
+        put(PREMISES[1], (" ".join(f"{p}={s[p]['max_def']}" for p in
                                    ("os.rs.a", "os.rs.b", "rl.list.element", "rm.key_value.value", "rq.x")), want3))
     except (OSError, ValueError, RuntimeError, StopIteration, KeyError) as exc:
-        put(PREMISES[2], (f"unreadable: {exc}", want3))
+        put(PREMISES[1], (f"unreadable: {exc}", want3))
     # 4: nested_big row groups and the long row's page
     want4 = "3 [100, 100, 100] 3000 True"
     try:
@@ -388,17 +389,17 @@ def _premises(r, dsn, D, mdp, cmd, cfile, f1, f2, fbig):
             if p["type"].startswith("DATA_PAGE"):
                 edges.append((n, n + p["num_values"]))
                 n += p["num_values"]
-        put(PREMISES[3], (f"{len(rg)} {[g['num_rows'] for g in rg]} {hi - lo} "
+        put(PREMISES[2], (f"{len(rg)} {[g['num_rows'] for g in rg]} {hi - lo} "
                           f"{any(a <= lo and hi <= b for a, b in edges)}", want4))
     except (OSError, ValueError, RuntimeError, KeyError, IndexError) as exc:
-        put(PREMISES[3], (f"unreadable: {exc}", want4))
+        put(PREMISES[2], (f"unreadable: {exc}", want4))
     # 5: span_v1 pages
     want5 = "[('DATA_PAGE', 0), ('DATA_PAGE', 1)]"
     try:
         c = _describe(cfile("span_v1"))["row_groups"][0]["columns"]["li.list.element"]
-        put(PREMISES[4], (str([(p["type"], p["first_rep"]) for p in c["pages"]]), want5))
+        put(PREMISES[3], (str([(p["type"], p["first_rep"]) for p in c["pages"]]), want5))
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
-        put(PREMISES[4], (f"unreadable: {exc}", want5))
+        put(PREMISES[3], (f"unreadable: {exc}", want5))
     # 6: nested_wit
     want6 = "(0,4)(1,4)(0,0)(0,2)(0,1) True"
     try:
@@ -406,20 +407,20 @@ def _premises(r, dsn, D, mdp, cmd, cfile, f1, f2, fbig):
         lv = d["row_groups"][0]["columns"]["sl.tags.list.element"]["levels"]
         sl = next(f for f in _current(json.loads(WIT.read_text()))["fields"] if f["name"] == "sl")
         c = next(f["id"] for f in sl["type"]["fields"] if f["name"] == "c")
-        put(PREMISES[5], ("".join(f"({a},{b})" for a, b in lv) + f" {c not in {n['field_id'] for n in d['schema']}}",
+        put(PREMISES[4], ("".join(f"({a},{b})" for a, b in lv) + f" {c not in {n['field_id'] for n in d['schema']}}",
                           want6))
     except (OSError, ValueError, RuntimeError, KeyError, StopIteration) as exc:
-        put(PREMISES[5], (f"unreadable: {exc}", want6))
+        put(PREMISES[4], (f"unreadable: {exc}", want6))
     # 7: reqflag
     want7 = "True True OPTIONAL OPTIONAL"
     try:
         s = {n["path"]: n["repetition"] for n in
              _describe(next((D / "reqflag" / "data").glob("*.parquet")), False)["schema"]}
         f = {x["name"]: x for x in _current(json.loads(RFREQ.read_text()))["fields"]}
-        put(PREMISES[6], (f"{f['n']['required']} {f['li']['type']['element-required']} {s['n']} "
+        put(PREMISES[5], (f"{f['n']['required']} {f['li']['type']['element-required']} {s['n']} "
                           f"{s['li.list.element']}", want7))
     except (OSError, ValueError, RuntimeError, KeyError, StopIteration) as exc:
-        put(PREMISES[6], (f"unreadable: {exc}", want7))
+        put(PREMISES[5], (f"unreadable: {exc}", want7))
     # 8: evolution
     want8 = "True True True True True True"
     try:
@@ -438,14 +439,14 @@ def _premises(r, dsn, D, mdp, cmd, cfile, f1, f2, fbig):
                and s0["mi"]["type"]["value"] == "int" and cur["mi"]["type"]["value"] == "long",
                stc["b"]["id"] != st0["b"]["id"] and st0["b"]["id"] in i1,
                cur["st"]["type"]["fields"][0]["name"] == "inner"]
-        put(PREMISES[7], (" ".join(map(str, got)), want8))
+        put(PREMISES[6], (" ".join(map(str, got)), want8))
     except (OSError, ValueError, RuntimeError, KeyError) as exc:
-        put(PREMISES[7], (f"unreadable: {exc}", want8))
+        put(PREMISES[6], (f"unreadable: {exc}", want8))
     # 9: deletes
     n3 = " ".join(_ids(dsn, _scan(mdp("nested", f"nested_{k}"), "id bigint")) for k in ("pos", "eq", "dv"))
     b3 = " ".join(_rows(dsn, "SELECT count(*) || ':' || count(*) FILTER (WHERE id IN (99, 100)) FROM "
                         + _scan(mdp("nested_big", f"nested_big_{k}"), "id bigint")) for k in ("pos", "eq", "dv"))
-    put(PREMISES[8], (f"{n3} / {b3}", "2,3,4 2,3,4 2,3,4 / 298:0 298:0 298:0"))
+    put(PREMISES[7], (f"{n3} / {b3}", "2,3,4 2,3,4 2,3,4 / 298:0 298:0 298:0"))
     # 10: crafted faults
     chk = D.parent / "craftcheck"
     chk.mkdir(exist_ok=True)
@@ -454,17 +455,17 @@ def _premises(r, dsn, D, mdp, cmd, cfile, f1, f2, fbig):
         if cfile(c) is not None:
             shutil.copy(cfile(c), chk / ("nm_noids.parquet" if c == "nm" else f"{c}.parquet"))
     out = subprocess.run([sys.executable, str(LEVELS), "verify", str(chk)], capture_output=True, text=True)
-    put(PREMISES[9], (" ".join((out.stdout + out.stderr).split()),
+    put(PREMISES[8], (" ".join((out.stdout + out.stderr).split()),
                       "absent_el=ok absent_key=ok amp1=ok amp50=ok corrupt_b=ok leftover=ok nm_noids=ok optkey=ok "
                       "rgstart=ok sibling=ok span_v1=ok twolevel=ok"))
     # 11: id-only reads of the crafted tables
-    put(PREMISES[10], (" ".join(f"{c}={_rows(dsn, 'SELECT count(*) FROM ' + _scan(cmd(c), 'id bigint'))}"
+    put(PREMISES[9], (" ".join(f"{c}={_rows(dsn, 'SELECT count(*) FROM ' + _scan(cmd(c), 'id bigint'))}"
                                 for c in CRAFTED),
                        "span_v1=5 rgstart=2 absent_el=2 absent_key=2 sibling=2 optkey=2 leftover=2 corrupt_b=4 "
                        "twolevel=2 amp1=1 amp50=50 nm=2"))
     # 12: P4
     cb = cfile("corrupt_b")
-    put(PREMISES[11], (_state(dsn, f"SELECT * FROM pgcolumnar.read_parquet('{cb}') AS t(id bigint, st sab)") + " " +
+    put(PREMISES[10], (_state(dsn, f"SELECT * FROM pgcolumnar.read_parquet('{cb}') AS t(id bigint, st sab)") + " " +
                        _rows(dsn, f"SELECT count(*) FROM pgcolumnar.read_parquet('{cb}') AS t(id bigint)"), "XX001 4"))
     # 13: B1, row 2's levels on every list leaf
     try:
@@ -476,9 +477,9 @@ def _premises(r, dsn, D, mdp, cmd, cfile, f1, f2, fbig):
                 lv = col_["levels"]
                 st0 = [i for i, (rr, _) in enumerate(lv) if rr == 0]
                 out13.append(path + "=" + "".join(f"({a},{b})" for a, b in lv[st0[1]:st0[2]]))
-        put(PREMISES[12], (" ".join(out13), ROW2_LEVELS))
+        put(PREMISES[11], (" ".join(out13), ROW2_LEVELS))
     except (OSError, ValueError, RuntimeError, KeyError, IndexError) as exc:
-        put(PREMISES[12], (f"unreadable: {exc}", ROW2_LEVELS))
+        put(PREMISES[11], (f"unreadable: {exc}", ROW2_LEVELS))
     # 14: departure 8, every value arm's literal against an independent reader
     orc = json.loads((WN / "expected_nested.json").read_text())["nested_big"]
     wants = {k: v for k, v in W.items() if k != "NWANT"}
@@ -492,9 +493,9 @@ def _premises(r, dsn, D, mdp, cmd, cfile, f1, f2, fbig):
     xc = subprocess.run([sys.executable, str(CROSSCHECK), str(wf), str(WN)], capture_output=True, text=True)
     print("note: " + (xc.stderr.strip().splitlines() or [""])[-1])
     if xc.returncode == 66:
-        put(PREMISES[13], ("SKIP", xc.stdout.strip().removeprefix("SKIP: ")))
+        put(PREMISES[12], ("SKIP", xc.stdout.strip().removeprefix("SKIP: ")))
     else:
-        put(PREMISES[13], (f"{xc.stdout.strip()} (rc {xc.returncode})", "mismatches: none (rc 0)"))
+        put(PREMISES[12], (f"{xc.stdout.strip()} (rc {xc.returncode})", "mismatches: none (rc 0)"))
     # 15: the sibling_null variant
     sn = next(iter(sorted((D / "c_sibnull" / "data").glob("*.parquet"))), None)
     try:
@@ -503,7 +504,7 @@ def _premises(r, dsn, D, mdp, cmd, cfile, f1, f2, fbig):
                        for k in ("p", "q"))
     except (OSError, ValueError, RuntimeError, KeyError, IndexError, TypeError) as exc:
         got = f"unreadable: {exc}"
-    put(PREMISES[14], (got, "p=(0,4),(0,4) q=(0,0),(0,4)"))
+    put(PREMISES[13], (got, "p=(0,4),(0,4) q=(0,0),(0,4)"))
 
 
 def _hwm_growth(dsn, md):
@@ -605,7 +606,7 @@ def nest(pgc_cluster, server_dir):
         missing = [p.name for p in (V1, EV, NPOS, NEQ, NDV, BIG, BPOS, BEQ, BDV, REQ, WIT, SKEY, NEG, RF, RFREQ)
                    if not p.is_file()]
         missing += [f"c_{c}" for c in CRAFTED if not cmd(c).is_file() or cfile(c) is None]
-        put(PREMISES[0], " ".join(missing) or "none missing", "none missing")
+        put(PREMISE_FIXTURE[0], " ".join(missing) or "none missing", "none missing")
         _premises(r, dsn, D, mdp, cmd, cfile, f1, f2, fbig)
 
         # ---- controls
@@ -805,15 +806,16 @@ def _assert(nest, expect, name):
     expect.text(str(got), str(want), name)
 
 
-def test_the_nested_fixture_is_present(nest, expect):
+@pytest.mark.parametrize("name", PREMISE_FIXTURE)
+def test_the_nested_fixture_is_present(nest, expect, name):
     expect.require_module("json", name="python3 is needed")
     if nest is None:
         expect.text("missing", "present", "the nested warehouse (warehouse_nested) is missing")
         return
-    _assert(nest, expect, PREMISES[0])
+    _assert(nest, expect, name)
 
 
-@pytest.mark.parametrize("name", PREMISES[1:])
+@pytest.mark.parametrize("name", PREMISES)
 def test_premise(nest, expect, name):
     if _declined(nest, expect):
         return
@@ -988,7 +990,7 @@ def objs(nest, pgc_cluster):
         shutil.rmtree(work, ignore_errors=True)
 
 
-@pytest.mark.parametrize("name", [S3_PREMISE, S3_ARM])
+@pytest.mark.parametrize("name", S3_NAMES)
 def test_hermetic_s3(nest, objs, expect, name):
     if _declined(nest, expect):
         return
@@ -1000,19 +1002,24 @@ def test_hermetic_s3(nest, objs, expect, name):
 
 
 def _garage(nest, objs, expect, name):
+    """-> (got, want) for one Garage arm, or None once the arm has declined. The caller
+    asserts under the literal name, so compare_to_bash can read it."""
     if _declined(nest, expect):
-        return
+        return None
     if objs is None or not os.environ.get("PGC_S3_INTEGRATION_ENDPOINT"):
         expect.cannot_run("UNAVAILABLE_ENDPOINT", "PGC_S3_INTEGRATION_ENDPOINT is unset (or no object-store module)",
                           name=name)
-        return
-    got, want = objs.get(name, (objs.get("garage error", "not run"), "run"))
-    expect.text(got, want, name)
+        return None
+    return objs.get(name, (objs.get("garage error", "not run"), "run"))
 
 
 def test_integration_garage_scan(nest, objs, expect):
-    _garage(nest, objs, expect, GARAGE_SCAN)
+    r = _garage(nest, objs, expect, GARAGE_SCAN)
+    if r is not None:
+        expect.text(r[0], r[1], "PGC_S3_INTEGRATION: nested warehouse on Garage reads the local oracle")
 
 
 def test_integration_garage_foreign_table(nest, objs, expect):
-    _garage(nest, objs, expect, GARAGE_FDW)
+    r = _garage(nest, objs, expect, GARAGE_FDW)
+    if r is not None:
+        expect.text(r[0], r[1], "PGC_S3_INTEGRATION: foreign table over a nested Garage table reads the local oracle")

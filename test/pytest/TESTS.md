@@ -469,6 +469,7 @@ behaviour, the source of that number is named.
 - [421. test_row_lock_table.py: a bulk DELETE or UPDATE over many columnar partitions holds a bounded number of row locks](#421-test_row_lock_tablepy-a-bulk-delete-or-update-over-many-columnar-partitions-holds-a-bounded-number-of-row-locks)
 - [422. test_zstd_lz4_optional.py: zstd and lz4 are optional, and a build without them stores chunks uncompressed and refuses what needs them](#422-test_zstd_lz4_optionalpy-zstd-and-lz4-are-optional-and-a-build-without-them-stores-chunks-uncompressed-and-refuses-what-needs-them)
 - [423. test_ci_builds_without_zstd_lz4.py: CI runs the zstd/lz4 suite against a build without each library](#423-test_ci_builds_without_zstd_lz4py-ci-runs-the-zstdlz4-suite-against-a-build-without-each-library)
+- [424. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns](#424-test_iceberg_nestedpy-iceberg_scan-and-the-iceberg-foreign-table-read-struct-list-and-map-columns)
 
 ## 1. How to read a test in here
 
@@ -18548,3 +18549,26 @@ Removal proof: main's `ci.yml` reddens all four step checks. Dropping the variab
 | `test_the_suites_job_runs_the_suite_without_libzstd` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_ZSTD=1 alone, runs the Avro codec suite too, and refuses a library that references ZSTD_ |
 | `test_the_suites_job_runs_the_suite_without_liblz4` | the PG 18 suites job runs the zstd/lz4 suite after its matrix, after make clean, with PGC_WITHOUT_LZ4=1 alone, and refuses a library that references LZ4 |
 | `test_the_step_reader_finds_both_jobs_for_zstd_lz4` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |
+
+## 424. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns
+
+The twin of `test/iceberg_nested.sh` (#2118). A struct reads into a composite whose attributes bind its fields by name, a list into an array and a map into an array of a `(key, value)` composite, through `iceberg_scan`, `iceberg_rest_scan` and a `pgcolumnar_iceberg` foreign table. Null, present-and-empty and present are judged from each data file's definition levels: the fixture's premises pin every list leaf's (rep, def) in row 2 with the committed level decoder, and every value arm's expected text is cross-checked against an independent reader of the fixture (`test/fixtures/iceberg/crosscheck_nested.py`, declining as `MISSING_DEPENDENCY` without pyarrow). Each check is one parametrized case named by the shell suite's check name; the two harnesses grade the same names.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_nested_fixture_is_present` | the committed nested warehouse is present |
+| `test_premise` | the fixture's premises: its files, levels, ids and the independent cross-check |
+| `test_control` | controls: scalar columns still read, the backend survives every refusal |
+| `test_d3_d4_mapping_and_nulls` | struct, list and map mapping, with NULL, empty and all-NULL kept apart (D3, D4) |
+| `test_d5_d6_refusals` | two repeated levels are 0A000 from the schema; a declaration that does not fit is 42804, an unknown attribute 42703 (D5, D6) |
+| `test_foreign_table` | the foreign table refuses an unsupported column only when a query reads it, and reads what `iceberg_scan` reads |
+| `test_d7_d8_ids_and_evolution` | nested fields bind by id across renames, adds, drops, reorders and promotions (D7, D8) |
+| `test_d9_deletes_and_boundaries` | position, equality and DV deletes and row-group and page boundaries keep nested values aligned (D9) |
+| `test_d10_malformed` | malformed levels, an OPTIONAL map key and a legacy list are refused per file without a crash (D10) |
+| `test_d11_memory` | the peak memory of a long list of composites does not grow with the row count (D11) |
+| `test_rest_path` | `iceberg_rest_scan` reads nested columns through the REST catalog |
+| `test_hermetic_s3` | the nested warehouse over the hermetic S3 fixture matches the local oracle |
+| `test_integration_garage_scan` | `PGC_S3_INTEGRATION_*` only: `iceberg_scan` over a real S3 store |
+| `test_integration_garage_foreign_table` | `PGC_S3_INTEGRATION_*` only: the foreign table over a real S3 store |
