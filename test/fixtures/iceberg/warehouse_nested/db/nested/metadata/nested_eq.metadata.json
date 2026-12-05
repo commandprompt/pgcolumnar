@@ -1,0 +1,295 @@
+{
+ "location": "file:///tmp/pgc_ice_nested/db/nested",
+ "table-uuid": "136f87d4-faed-48b1-9084-b8f40fe07384",
+ "last-updated-ms": 1796432453215,
+ "last-column-id": 41,
+ "schemas": [
+  {
+   "type": "struct",
+   "fields": [
+    {
+     "id": 1,
+     "name": "id",
+     "type": "long",
+     "required": true
+    },
+    {
+     "id": 2,
+     "name": "st",
+     "type": {
+      "type": "struct",
+      "fields": [
+       {
+        "id": 14,
+        "name": "a",
+        "type": "int",
+        "required": false
+       },
+       {
+        "id": 15,
+        "name": "b",
+        "type": "string",
+        "required": false
+       },
+       {
+        "id": 16,
+        "name": "inner",
+        "type": {
+         "type": "struct",
+         "fields": [
+          {
+           "id": 17,
+           "name": "x",
+           "type": "long",
+           "required": false
+          }
+         ]
+        },
+        "required": false
+       }
+      ]
+     },
+     "required": false
+    },
+    {
+     "id": 3,
+     "name": "li",
+     "type": {
+      "type": "list",
+      "element-id": 18,
+      "element": "int",
+      "element-required": false
+     },
+     "required": false
+    },
+    {
+     "id": 4,
+     "name": "mp",
+     "type": {
+      "type": "map",
+      "key-id": 19,
+      "key": "string",
+      "value-id": 20,
+      "value": "long",
+      "value-required": false
+     },
+     "required": false
+    },
+    {
+     "id": 5,
+     "name": "ls",
+     "type": {
+      "type": "list",
+      "element-id": 21,
+      "element": {
+       "type": "struct",
+       "fields": [
+        {
+         "id": 22,
+         "name": "p",
+         "type": "int",
+         "required": false
+        },
+        {
+         "id": 23,
+         "name": "q",
+         "type": "string",
+         "required": false
+        }
+       ]
+      },
+      "element-required": false
+     },
+     "required": false
+    },
+    {
+     "id": 6,
+     "name": "ll",
+     "type": {
+      "type": "list",
+      "element-id": 24,
+      "element": {
+       "type": "list",
+       "element-id": 25,
+       "element": "int",
+       "element-required": false
+      },
+      "element-required": false
+     },
+     "required": false
+    },
+    {
+     "id": 7,
+     "name": "sl",
+     "type": {
+      "type": "struct",
+      "fields": [
+       {
+        "id": 26,
+        "name": "tags",
+        "type": {
+         "type": "list",
+         "element-id": 27,
+         "element": "string",
+         "element-required": false
+        },
+        "required": false
+       }
+      ]
+     },
+     "required": false
+    },
+    {
+     "id": 8,
+     "name": "ms",
+     "type": {
+      "type": "map",
+      "key-id": 28,
+      "key": "string",
+      "value-id": 29,
+      "value": "string",
+      "value-required": false
+     },
+     "required": false
+    },
+    {
+     "id": 9,
+     "name": "mi",
+     "type": {
+      "type": "map",
+      "key-id": 30,
+      "key": "string",
+      "value-id": 31,
+      "value": "int",
+      "value-required": false
+     },
+     "required": false
+    },
+    {
+     "id": 10,
+     "name": "lv",
+     "type": {
+      "type": "list",
+      "element-id": 32,
+      "element": "string",
+      "element-required": false
+     },
+     "required": false
+    },
+    {
+     "id": 11,
+     "name": "lm",
+     "type": {
+      "type": "list",
+      "element-id": 33,
+      "element": {
+       "type": "map",
+       "key-id": 34,
+       "key": "string",
+       "value-id": 35,
+       "value": "int",
+       "value-required": false
+      },
+      "element-required": false
+     },
+     "required": false
+    },
+    {
+     "id": 12,
+     "name": "ml",
+     "type": {
+      "type": "map",
+      "key-id": 36,
+      "key": "string",
+      "value-id": 37,
+      "value": {
+       "type": "list",
+       "element-id": 38,
+       "element": "int",
+       "element-required": false
+      },
+      "value-required": false
+     },
+     "required": false
+    },
+    {
+     "id": 13,
+     "name": "lsl",
+     "type": {
+      "type": "list",
+      "element-id": 39,
+      "element": {
+       "type": "struct",
+       "fields": [
+        {
+         "id": 40,
+         "name": "v",
+         "type": {
+          "type": "list",
+          "element-id": 41,
+          "element": "int",
+          "element-required": false
+         },
+         "required": false
+        }
+       ]
+      },
+      "element-required": false
+     },
+     "required": false
+    }
+   ],
+   "schema-id": 0,
+   "identifier-field-ids": []
+  }
+ ],
+ "current-schema-id": 0,
+ "partition-specs": [
+  {
+   "spec-id": 0,
+   "fields": []
+  }
+ ],
+ "default-spec-id": 0,
+ "last-partition-id": 999,
+ "properties": {
+  "write.parquet.compression-codec": "uncompressed"
+ },
+ "current-snapshot-id": 4242000000000009,
+ "snapshots": [
+  {
+   "snapshot-id": 4242000000000009,
+   "sequence-number": 2,
+   "timestamp-ms": 1700000000000,
+   "manifest-list": "file:///tmp/pgc_ice_nested/db/nested/metadata/manifest-list-nested_eq.avro",
+   "summary": {
+    "operation": "overwrite"
+   },
+   "schema-id": 0
+  }
+ ],
+ "snapshot-log": [
+  {
+   "snapshot-id": 4242000000000009,
+   "timestamp-ms": 1700000000000
+  }
+ ],
+ "metadata-log": [],
+ "sort-orders": [
+  {
+   "order-id": 0,
+   "fields": []
+  }
+ ],
+ "default-sort-order-id": 0,
+ "refs": {
+  "main": {
+   "snapshot-id": 4242000000000009,
+   "type": "branch"
+  }
+ },
+ "statistics": [],
+ "partition-statistics": [],
+ "format-version": 2,
+ "last-sequence-number": 2
+}

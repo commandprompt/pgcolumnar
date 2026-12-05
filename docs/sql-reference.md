@@ -2148,11 +2148,52 @@ the property. The mapping is read for top-level scalar columns. Equality
 deletes bind their columns through the same mapping, so an imported table that
 later receives an equality delete still reads (#2088).
 
-Only top-level primitive columns can be read. An output column that names a
-struct, list or map field is an error (SQLSTATE `0A000`). This holds whatever
-type the column definition list gives it. The error names the column and its
-kind (#1788). The same holds for `iceberg_rest_scan` and the
-`pgcolumnar_iceberg` foreign-data wrapper.
+A struct, list or map field reads into a composite or array type (#2118). A
+struct reads into a composite type whose attributes name the struct's fields.
+They bind by exact, case-sensitive name, so the composite may hold any subset
+of the fields in any order. A list reads into a one-dimensional array of its
+element's type. A map reads into an array of a composite type with exactly two
+attributes, named `key` and `value`, one element per entry in file order. A leaf
+inside takes the same types as a top-level column, and a promoted leaf widens
+the same way. Each node binds by its Iceberg field id, so a renamed, reordered
+or re-added nested field reads correctly. A struct field added after a file was
+written reads as null in that file. The same holds for `iceberg_rest_scan` and
+the `pgcolumnar_iceberg` foreign-data wrapper.
+
+<!-- doc-run: needs: an Iceberg table -->
+```sql
+CREATE TYPE point_xy AS (x int, y int);
+CREATE TYPE tag_kv AS (key text, value int);
+SELECT id, pos, tags, attrs
+  FROM pgcolumnar.iceberg_scan('/data/warehouse/db/events/metadata/v3.metadata.json')
+    AS t(id bigint, pos point_xy, tags text[], attrs tag_kv[]);
+```
+
+Null and empty come from the data file's definition levels, never from the
+Iceberg `required` flags. A null struct is distinct from a struct whose fields
+are all null, and a null list from an empty one. Deletes apply to nested
+columns as they do to scalar ones.
+
+These forms are refused when the schema is bound, before any data file is
+opened, so no filter can hide the refusal:
+
+- Two repeated levels on one path, such as a list of lists, a list of maps or a
+  map of lists, raise SQLSTATE `0A000`. A PostgreSQL array cannot hold ragged
+  lists. The message names the column and the inner type. The foreign-data
+  wrapper raises this only when a query reads the column.
+- A declaration that does not fit the field raises `42804`. A struct declared as
+  a scalar is one, and a list declared as a composite is another. So is a map
+  composite with an attribute other than `key` and `value`. A domain anywhere inside a
+  nested column, or a leaf type the field cannot be read as, is refused too.
+- A composite attribute that names no field of the struct raises `42703`.
+- A nested field with an `initial-default` raises `0A000`, as a top-level one
+  does.
+
+A data file is refused when it stores a nested column in a form Iceberg writers
+do not produce. A legacy two-level list raises `0A000`. So does a nested column
+in a file without field ids, because the name mapping binds only top-level
+primitive columns. A map key that is not REQUIRED raises `XX001`, as do
+inconsistent repetition or definition levels. The error names the data file.
 
 A projected column that the file does not carry reads as null. This covers a
 column added to the schema after the file was written. It also covers a column
@@ -2617,9 +2658,12 @@ column can prune this way. All read from the manifest, so a file is skipped
 without a read. Pruning is only an optimization. A file that is not pruned is read
 normally, so a predicate the wrapper cannot decide never changes the rows
 returned. Field-id projection and every delete rule are those of `iceberg_scan`.
-A foreign table may declare a nested Iceberg column (a struct, list or map) as a
-scalar. Such a table refuses every query, even one that does not read that
-column (#1788).
+A foreign table reads a nested Iceberg column (a struct, list or map) into a
+composite or array column, as `iceberg_scan` does (#2118). A column declared
+with a type that does not fit its field refuses every query with `42804`, even
+one that does not read that column. A column with two repeated levels is
+refused only by a query that reads it, a whole-row reference included. A filter
+on a nested column is applied above the scan and never prunes a file.
 
 The one table option is `metadata_path`, the table's current `metadata.json`
 (a local path or an object-storage URL). The wrapper takes no server or

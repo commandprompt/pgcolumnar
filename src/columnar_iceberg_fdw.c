@@ -1476,14 +1476,16 @@ icefdwBeginForeignScan(ForeignScanState *node, int eflags)
 	 * Expand the plan-time needed-attribute list (fdw_private) into a per-column
 	 * mask for the reader. A whole-row reference (attno 0) needs every column, so
 	 * the mask is NULL then; otherwise a column is decoded only if referenced, and
-	 * a scan that references nothing (count(*)) decodes nothing.
+	 * a scan that references nothing (count(*), SELECT 1) decodes nothing: an
+	 * empty list is an all-false mask, not "every column" (#2118, D5). The mask
+	 * also decides which columns are refused for an unsupported nested shape.
 	 */
 	{
 		ForeignScan *fs = (ForeignScan *) node->ss.ps.plan;
 		List	   *needed = (List *) fs->fdw_private;
 
-		if (needed == NIL || list_member_int(needed, 0))
-			st->needTop = NULL;		/* whole-row, or nothing recorded: all columns */
+		if (list_member_int(needed, 0))
+			st->needTop = NULL;		/* whole-row: all columns */
 		else
 		{
 			bool	   *nt = (bool *) palloc0(sizeof(bool) * Max(tupdesc->natts, 1));
