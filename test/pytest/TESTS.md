@@ -18279,6 +18279,6 @@ Removal proof: `ci.yml` as `a29dc21d` had it reddens both job checks, because ne
 
 | test | what it holds |
 | --- | --- |
-| `test_the_pytest_job_runs_the_twin_without_libbrotlidec` | the PG 18 pytest job runs test_parquet_brotli.py after its corpus, after make clean, with PGC_WITHOUT_BROTLI=1, and refuses a linked library |
+| `test_the_pytest_job_runs_the_twin_without_libbrotlidec` | the PG 18 pytest job runs the BROTLI twin after its corpus, after make clean, with PGC_WITHOUT_BROTLI=1, and refuses a linked library |
 | `test_the_suites_job_runs_the_suite_without_libbrotlidec` | the PG 18 suites job runs parquet_brotli.sh after its matrix, after make clean, with PGC_WITHOUT_BROTLI=1, and refuses a linked library |
 | `test_the_reader_finds_both_jobs` | premise: the step reader finds the pytest-cluster and suites jobs and their steps |

@@ -81,8 +81,10 @@ def shape(job, runs, corpus):
 
 
 def test_the_pytest_job_runs_the_twin_without_libbrotlidec(expect):
-    expect.text(shape("pytest-cluster", "test_parquet_brotli.py", '--pgc-expect-tests "$WANT"'), "none",
-                "the PG 18 pytest job runs test_parquet_brotli.py after its corpus, "
+    # The twin's stem, not its file name: this guard reads ci.yml and never runs the
+    # twin, so it must not read to the corpus classifier as a file that drives it.
+    expect.text(shape("pytest-cluster", "test_parquet_brotli", '--pgc-expect-tests "$WANT"'), "none",
+                "the PG 18 pytest job runs the BROTLI twin after its corpus, "
                 "after make clean, with PGC_WITHOUT_BROTLI=1, and refuses a linked library")
 
 

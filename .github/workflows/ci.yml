@@ -342,7 +342,7 @@ jobs:
       # PGC_WITHOUT_BROTLI (pgc_cluster.BUILD_ENV), so it rebuilds rather than
       # reporting already-built (#2383 review, B1). The last lines show the rebuild:
       # the installed library must not reference the brotli decoder.
-      # test_ci_builds_without_brotli.py guards this step's shape.
+      # A NO_CLUSTER guard holds this step's shape (#2383 review, B2).
       - name: run the BROTLI twin against a build without libbrotlidec (PG 18)
         if: matrix.pg == '18'
         run: |
@@ -819,7 +819,7 @@ jobs:
       # THE BUILD WITHOUT libbrotlidec (#2124), as in the pytest job: the shell twin
       # of the BROTLI suite against a build that refuses BROTLI by name. `make clean`
       # first, so the harness cannot install the .so the matrix above left behind.
-      # test_ci_builds_without_brotli.py guards this step's shape.
+      # A NO_CLUSTER guard holds this step's shape (#2383 review, B2).
       - name: run the BROTLI suite against a build without libbrotlidec (PG 18)
         if: matrix.pg == '18'
         run: |
