@@ -1325,10 +1325,36 @@ av_read_metadata(AvReader *r, char **schema_json, char **codec)
 }
 
 #ifdef PGC_HAVE_ZLIB
-/* raw-DEFLATE (RFC 1951) inflate of the Avro "deflate" codec into a palloc'd
- * buffer; bounded by AV_MAX_BLOCK. */
+/* zlib's allocator on palloc (#2400), as ice_gunzip's is */
+static voidpf
+av_zalloc(voidpf opaque, uInt items, uInt size)
+{
+	return palloc((Size) items * size);
+}
+
+static void
+av_zfree(voidpf opaque, voidpf address)
+{
+	pfree(address);
+}
+
+/* the most output one inflate() call may write between interrupt checks */
+#define AV_INFLATE_STEP		((int64) 4 * 1024 * 1024)
+
+/*
+ * Raw-DEFLATE (RFC 1951) inflate of the Avro "deflate" codec into a palloc'd
+ * buffer; bounded by AV_MAX_BLOCK. #2400:
+ *  - zlib allocates its state through palloc, so an ERROR raised while the
+ *    stream is open (a cancel, or repalloc out of memory) frees it with the
+ *    memory context. With zlib's own malloc it leaked about 40 kB per failed
+ *    block for the life of the backend.
+ *  - Each inflate() call writes at most AV_INFLATE_STEP bytes, and the loop
+ *    checks for interrupts before each one, so a cancel lands within one step
+ *    of a block that inflates to 256 MiB.
+ *  - Every error names the file, as the snappy and zstd paths do.
+ */
 static uint8 *
-av_inflate(const uint8 *in, int64 inlen, int64 *outlen)
+av_inflate(const uint8 *in, int64 inlen, int64 *outlen, const char *path)
 {
 	z_stream	zs;
 	int64		cap = Max(inlen * 4, 4096);
@@ -1339,16 +1365,38 @@ av_inflate(const uint8 *in, int64 inlen, int64 *outlen)
 		cap = AV_MAX_BLOCK;
 	out = (uint8 *) palloc(cap);
 	memset(&zs, 0, sizeof(zs));
+	zs.zalloc = av_zalloc;
+	zs.zfree = av_zfree;
 	if (inflateInit2(&zs, -15) != Z_OK)		/* raw deflate, no zlib header */
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("columnar: could not initialize the Avro deflate codec")));
+				 errmsg("columnar: could not initialize the Avro deflate codec for \"%s\"",
+						path)));
 	zs.next_in = (Bytef *) in;
 	zs.avail_in = (uInt) inlen;
 	zs.next_out = out;
-	zs.avail_out = (uInt) cap;
 	for (;;)
 	{
+		int64		used = (int64) zs.total_out;
+		int64		room;
+
+		CHECK_FOR_INTERRUPTS();
+		if (used >= cap)
+		{
+			if (cap >= AV_MAX_BLOCK)
+			{
+				inflateEnd(&zs);
+				ereport(ERROR,
+						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+						 errmsg("columnar: Avro block in \"%s\" exceeds %lld bytes",
+								path, (long long) AV_MAX_BLOCK)));
+			}
+			cap = Min(cap * 2, AV_MAX_BLOCK);
+			out = (uint8 *) repalloc(out, cap);
+		}
+		room = Min(cap - used, AV_INFLATE_STEP);
+		zs.next_out = out + used;
+		zs.avail_out = (uInt) room;
 		rc = inflate(&zs, Z_NO_FLUSH);
 		if (rc == Z_STREAM_END)
 			break;
@@ -1357,32 +1405,15 @@ av_inflate(const uint8 *in, int64 inlen, int64 *outlen)
 			inflateEnd(&zs);
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("columnar: corrupt Avro deflate block")));
+					 errmsg("columnar: corrupt Avro deflate block in \"%s\"", path)));
 		}
-		if (zs.avail_out == 0)
-		{
-			int64		used = cap;
-
-			if (cap >= AV_MAX_BLOCK)
-			{
-				inflateEnd(&zs);
-				ereport(ERROR,
-						(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
-						 errmsg("columnar: Avro block exceeds %lld bytes",
-								(long long) AV_MAX_BLOCK)));
-			}
-			cap = Min(cap * 2, AV_MAX_BLOCK);
-			out = (uint8 *) repalloc(out, cap);
-			zs.next_out = out + used;
-			zs.avail_out = (uInt) (cap - used);
-		}
-		else if (rc == Z_BUF_ERROR)
+		if (zs.avail_out != 0 && rc == Z_BUF_ERROR)
 		{
 			/* no progress possible and not at stream end: truncated input */
 			inflateEnd(&zs);
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("columnar: truncated Avro deflate block")));
+					 errmsg("columnar: truncated Avro deflate block in \"%s\"", path)));
 		}
 	}
 	*outlen = (int64) zs.total_out;
@@ -1725,7 +1756,7 @@ av_read_ocf(const uint8 *buf, int64 len, const char *path, Size elemsize,
 				dfree = av_snappy(block, bsize, &dlen, path);
 #ifdef PGC_HAVE_ZLIB
 			else if (kind == AV_CODEC_DEFLATE)
-				dfree = av_inflate(block, bsize, &dlen);
+				dfree = av_inflate(block, bsize, &dlen, path);
 #endif
 #ifdef PGC_HAVE_ZSTD
 			else if (kind == AV_CODEC_ZSTD)
