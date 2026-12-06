@@ -743,7 +743,10 @@ jobs:
   capability-sweep:
     name: capability name-set sweep (PG 18)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 90, not 45, since the twins joined (#2417): each of the 55 pyarrow suites' pytest
+    # twins runs twice as well, and the run with pyarrow alone took 12 minutes of the
+    # PG 18 measurement on the PR. The shell half is unchanged.
+    timeout-minutes: 90
     # A FIRE DRILL SKIPS THE HEAVY GATES, as for the other deep jobs.
     if: (github.event_name == 'workflow_dispatch' || github.repository == 'commandprompt/pgcolumnar')
       && github.event.inputs.fire_drill != 'true'
@@ -803,13 +806,28 @@ jobs:
       - name: Stop the packaged cluster
         run: sudo systemctl stop postgresql || true
 
-      # NOT a registered suite and NOT behind PGC_SKIP_TIMING. Two runs of 30
-      # suites is 224 seconds, which is a nightly rather than something every leg
-      # of every PR pays; and ci.yml and nightly.yml both set PGC_SKIP_TIMING, so
-      # a guard behind that variable never runs anywhere.
+      # THE TWINS' HALF OF THE SWEEP (#2417) runs each pyarrow suite's pytest twin with
+      # and without pyarrow, so it needs the pytest harness's pinned interpreter. The
+      # sweep is handed it by PGC_CAP_TWIN_PYTHON and asserts it imports pytest and
+      # pyarrow before using it. The host names are pytest-cluster's, for the same
+      # twin: test_objstore_addressing.py reads through pgc-bucket.s3.local.
+      - name: install pytest and the driver for the twins' half, pinned
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/pgcvenv
+          /tmp/pgcvenv/bin/pip install --quiet -r test/pytest/requirements-test.txt
+          sudo /tmp/pgcvenv/bin/python -c 'import pytest, psycopg, pyarrow.parquet; print("venv ok as root")'
+          echo "127.0.0.1 s3.local pgc-bucket.s3.local" | sudo tee -a /etc/hosts
+
+      # NOT a registered suite and NOT behind PGC_SKIP_TIMING. Two runs of 55
+      # suites and two pytest sessions over their twins took 30 minutes on the PR's
+      # measurement, which is a nightly rather than something every leg of every PR
+      # pays; and ci.yml and nightly.yml both set PGC_SKIP_TIMING, so a guard behind
+      # that variable never runs anywhere. (The twins' own runs set it, for the
+      # reason the sweep's header gives.)
       - name: Run the capability name-set sweep
         run: |
-          sudo -E env "PATH=$PATH" \
+          sudo -E env "PATH=$PATH" PGC_CAP_TWIN_PYTHON=/tmp/pgcvenv/bin/python \
             bash test/capability_sweep.sh /usr/lib/postgresql/18/bin/pg_config
 
   pytest-cluster:

@@ -29,10 +29,20 @@
 # STEP rather than a registered suite so it does not nest inside
 # run_all_versions.sh, which already runs six suites at once.
 #
+# AND EACH SUITE'S PYTEST TWIN, SINCE #2417. CI runs the twins with pyarrow and
+# PGC_REQUIRE=pyarrow only, so a twin that lost its decline passed everywhere; the
+# second half of this file runs every twin of the same population with pyarrow
+# present and masked and holds it to the same rule, per test. Its classes, and why
+# a FAIL is a loss there rather than a refusal, are given where it starts. It adds
+# two pytest sessions over the 55 twins, measured on PG 18 at about 12 and 4 minutes,
+# which is the reason it rides here rather than in a PR job.
+#
 # It is NOT gated on PGC_SKIP_TIMING: ci.yml and nightly.yml both set it, so a
 # guard behind that variable never runs anywhere.
 #
 # Usage:  test/capability_sweep.sh [PG_CONFIG]
+#         PGC_CAP_TWIN_PYTHON names the interpreter that runs the twins (default
+#         python3); it must import pytest and pyarrow, and the sweep asserts it.
 # Written fresh for pgColumnar.
 
 set -uo pipefail
@@ -270,5 +280,236 @@ _cap_diff="$(LC_ALL=C comm -3 <(printf '%s\n' "$DECLINERS") \
 check_num "the suites that decline are exactly the suites that call pgc_skip pyarrow" \
 	"$(printf '%s\n' "$_cap_diff" | grep -c .)" "0"
 
-rm -rf "$SHIM" "$prime_log"
+# ---- the twins: the same rule, held over each suite's pytest twin (#2417) ----
+#
+# NOTHING ELSE RUNS A TWIN WITHOUT pyarrow. CI installs it and sets PGC_REQUIRE, so
+# a decline FAILS there (test_capability_decline.py, rule 1); compare_to_bash reads
+# names from source, so a twin that kept its names and lost its decline passes it;
+# and rule 4's import scan cannot see a twin that reaches pyarrow only through a
+# helper subprocess. Measured on #2415: test_iceberg_nested.py with its probe
+# dropped (M3) passed every one of those, and failed only on a developer box.
+#
+# So each twin of THIS population -- the same $NARROW, not a second derivation --
+# runs twice in one pytest session per run: once as is, once with pyarrow masked,
+# PGC_REQUIRE unset both times. Each TEST is compared by the check names it
+# recorded, a DECLINED or UNRUN record counting as its name kept:
+#
+#     preserved   every name kept (a decline under the check's own name)       A
+#     declined    names lost, but the test declined on pyarrow by name          B
+#     failed      the test failed, or recorded UNRUN where the present run ran  C
+#     silent      names lost with no decline                                    C
+#
+# A twin takes its worst test's verdict, and C must be 0. FAILED IS C HERE, where
+# the shell counts a FAIL as a refusal: with PGC_REQUIRE unset a missing pyarrow
+# may only decline (#1215), and UNRUN ends the run INCOMPLETE, which is the
+# developer-box state #2394 removed from iceberg_nested.
+#
+# PER TEST, NOT PER TWIN. A shell suite's pgc_skip ends the run, so one skip
+# accounts for every name it lost; a twin's tests decline one at a time, and a
+# per-twin count would let one test's decline cover another test's silent loss.
+#
+# THE MASK RAISES ModuleNotFoundError NAMING pyarrow, unlike the shell's shim:
+# require_module declines only on that, and treats a plain ImportError as a broken
+# install, so the shell's shim would turn every twin's decline into a failure.
+# Asserted below in the twins' own interpreter, before anything relies on it.
+#
+# PGC_SKIP_TIMING=1 for both runs: this half's subject is pyarrow, and a timing
+# ratio that flakes in the masked run would read as a C. Timing checks that honour
+# it record UNRUN in BOTH runs, which the comparison does not count.
+TWIN_PY="${PGC_CAP_TWIN_PYTHON:-python3}"
+TSHIM="$(mktemp -d)"
+TDUMP="$(mktemp -d)"
+printf '%s\n' 'raise ModuleNotFoundError("No module named '"'"'pyarrow'"'"' (masked by test/capability_sweep.sh)", name="pyarrow")' \
+	> "$TSHIM/pyarrow.py"
+# The recorder: every test's records, one line each, from the report the harness
+# already builds (pgc_vacuity's pgc_records and pgc_declined), plus one line per
+# phase that failed. nodeid, phase, outcome, verdict, name, reason.
+cat > "$TDUMP/pgc_cap_dump.py" <<'EOF'
+import os
+
+
+def pytest_runtest_logreport(report):
+    out = os.environ.get("PGC_CAP_RECORDS")
+    if not out or not (report.when == "call" or report.failed):
+        return
+    props = dict(getattr(report, "user_properties", ()))
+    why = dict(props.get("pgc_declined", ()))
+    unrun = str(props.get("pgc_unrunnable", "")).replace("\n", ": ")
+    rows = [(report.nodeid, report.when, report.outcome, "-", "-", "-")]
+    for verdict, name in props.get("pgc_records", ()):
+        reason = why.get(name, unrun if verdict == "UNRUN" else "")
+        rows.append((report.nodeid, report.when, report.outcome, verdict, name, reason))
+    with open(out, "a") as f:
+        for r in rows:
+            f.write("\t".join(str(c).replace("\t", " ").replace("\n", " ") for c in r) + "\n")
+EOF
+
+twin_mask_name() {	# twin_mask_name PYTHONPATH -> the name a ModuleNotFoundError carries
+	PYTHONPATH="$1" "$TWIN_PY" -c '
+try:
+    import pyarrow.parquet
+    print("imported")
+except ModuleNotFoundError as e:
+    print(e.name)
+except ImportError as e:
+    print("ImportError, not ModuleNotFoundError")' 2>&1 | tail -1
+}
+check_text "the twins' mask raises ModuleNotFoundError naming pyarrow, so require_module declines" \
+	"$(twin_mask_name "$TSHIM")" "pyarrow"
+check_num "premise: the twins' interpreter imports pytest and pyarrow without the mask" \
+	"$("$TWIN_PY" -c 'import pytest, pyarrow.parquet' >/dev/null 2>&1; echo $?)" "0"
+
+TWINS="$(for _cap_b in $NARROW; do printf 'test_%s.py\n' "${_cap_b%.sh}"; done | LC_ALL=C sort)"
+n_twins="$(printf '%s\n' "$TWINS" | grep -c .)"
+check_num "premise: every suite in the population has a pytest twin" \
+	"$(for _cap_t in $TWINS; do [ -f "$TESTDIR/pytest/$_cap_t" ] || echo "$_cap_t"; done | grep -c .)" "0"
+
+twin_run() {	# twin_run RECORDS_FILE EXTRA_PYTHONPATH LOG -> pytest's exit status
+	: > "$1"
+	# shellcheck disable=SC2086
+	( cd "$TESTDIR/pytest" && env -u PGC_REQUIRE PGC_SKIP_TIMING=1 PGC_CAP_RECORDS="$1" \
+		PYTHONPATH="${2:+$2:}.:$TDUMP" timeout 3000 "$TWIN_PY" -m pytest -q \
+		-p no:cacheprovider -p pgc_cap_dump --continue-on-collection-errors \
+		--pg-config "$PG_CONFIG" $TWINS ) > "$3" 2>&1
+	echo "$?"
+}
+tw_present="$(mktemp)"
+tw_absent="$(mktemp)"
+tw_plog="$(mktemp)"
+tw_alog="$(mktemp)"
+echo "-- the twins, with pyarrow ($n_twins files)"
+tw_prc="$(twin_run "$tw_present" "" "$tw_plog")"
+tail -3 "$tw_plog"
+echo "-- the twins, with pyarrow masked"
+tw_arc="$(twin_run "$tw_absent" "$TSHIM" "$tw_alog")"
+tail -3 "$tw_alog"
+echo "-- pytest exit status: present $tw_prc, masked $tw_arc"
+
+# THE TWINS THAT RAN ARE THE TWINS OF THE POPULATION, read from the present run's
+# own records, against $NARROW itself rather than $TWINS: a twin dropped from the
+# list built above -- or never collected -- would otherwise be classified by its
+# absence as nothing at all, and a list compared with itself cannot miss one.
+check_num "every twin of the population ran, and no other file did" \
+	"$(LC_ALL=C comm -3 <(for _cap_b in $NARROW; do echo "test_${_cap_b%.sh}.py"; done | LC_ALL=C sort) \
+		<(cut -f1 "$tw_present" | sed 's/::.*//' | LC_ALL=C sort -u) | grep -c .)" "0"
+check_num "the mask reached only the masked run: the present run declined nothing on pyarrow" \
+	"$(awk -F'\t' '$4 == "DECLINED" && $6 ~ /pyarrow/' "$tw_present" | grep -c .)" "0"
+
+# A pure function, as pgc_capability_verdict is, so selftest 610 drives its cases.
+pgc_twin_capability_verdict() {	# pgc_twin_capability_verdict LOST FAILS DECLINES -> verdict
+	local lost="${1:-}" fails="${2:-}" declines="${3:-}"
+	case "$lost" in ''|*[!0-9]*) echo unknown; return ;; esac
+	case "$fails" in ''|*[!0-9]*) echo unknown; return ;; esac
+	case "$declines" in ''|*[!0-9]*) echo unknown; return ;; esac
+	if [ "$fails" -ge 1 ]; then
+		echo failed
+	elif [ "$lost" -eq 0 ]; then
+		echo preserved
+	elif [ "$declines" -ge 1 ]; then
+		echo declined
+	else
+		echo silent
+	fi
+}
+
+# Per test: twin, nodeid, names lost, failures, declines on pyarrow. A test the
+# masked run never reported lost every name it had, and at least itself.
+twin_tally() {	# twin_tally PRESENT ABSENT
+	"$TWIN_PY" - "$1" "$2" <<'EOF'
+import sys
+from collections import defaultdict
+
+
+def read(path):
+    names, failed, unrun, recs = defaultdict(set), set(), defaultdict(set), defaultdict(list)
+    for line in open(path, encoding="utf-8", errors="replace"):
+        f = line.rstrip("\n").split("\t")
+        if len(f) < 6:
+            continue
+        node, _phase, outcome, verdict, name, reason = f[:6]
+        names[node]
+        if outcome == "failed":
+            failed.add(node)
+        if verdict == "-":
+            continue
+        names[node].add(name)
+        recs[node].append((verdict, name, reason))
+        if verdict == "UNRUN":
+            unrun[node].add(name)
+    return names, failed, unrun, recs
+
+
+pn, _pf, pu, _pr = read(sys.argv[1])
+an, af, au, ar = read(sys.argv[2])
+for node in sorted(pn):
+    if node in an:
+        lost = len(pn[node] - an[node])
+    else:
+        lost = max(len(pn[node]), 1)
+    fails = (1 if node in af else 0) + sum(1 for v, _n, _r in ar[node] if v == "FAIL") \
+        + len(au[node] - pu[node])
+    declines = sum(1 for v, _n, r in ar[node] if v == "DECLINED" and "pyarrow" in r)
+    print(f"{node.split('::')[0]}\t{node}\t{lost}\t{fails}\t{declines}")
+EOF
+}
+
+declare -A tw_verdict=()
+while IFS=$'\t' read -r _tw_f _tw_node _tw_lost _tw_fails _tw_decl; do
+	_tw_v="$(pgc_twin_capability_verdict "$_tw_lost" "$_tw_fails" "$_tw_decl")"
+	case "$_tw_v" in
+		preserved) ;;
+		declined) [ "${tw_verdict[$_tw_f]:-A}" = A ] && tw_verdict[$_tw_f]=B ;;
+		*) tw_verdict[$_tw_f]=C; echo "-- C ($_tw_v): $_tw_node lost=$_tw_lost fails=$_tw_fails declines=$_tw_decl" ;;
+	esac
+	: "${tw_verdict[$_tw_f]:=A}"
+done < <(twin_tally "$tw_present" "$tw_absent")
+
+n_tw_a=0; n_tw_b=0; n_tw_c=0; tw_c_names=""
+for _cap_t in $TWINS; do
+	case "${tw_verdict[$_cap_t]:-}" in
+		A) n_tw_a=$((n_tw_a + 1)) ;;
+		B) n_tw_b=$((n_tw_b + 1)) ;;
+		C) n_tw_c=$((n_tw_c + 1)); tw_c_names="$tw_c_names $_cap_t" ;;
+	esac
+done
+echo "-- twins: preserved=$n_tw_a declined=$n_tw_b failed-or-silent=$n_tw_c of $n_twins"
+[ -n "$tw_c_names" ] && echo "-- twins in C:$tw_c_names"
+
+check_num "premise: every twin in the population was classified" \
+	"$((n_tw_a + n_tw_b + n_tw_c))" "$n_twins"
+check_num "no twin fails or loses a check without declining when pyarrow is absent" \
+	"$n_tw_c" "0"
+
+# AND THE MASKED RUN ADDS NO SESSION FAILURE. A box without pyarrow must stay green
+# (#1215), and some ways it goes red belong to the session rather than to any one
+# test's records: an expected-unrunnable row judged stale, an unlisted UNRUN, a
+# refused import. Each ends the run 67 or 1 with every test's records looking
+# fine. test_snappy_copies.py's timing rows were the first (#2417): 24 declines, no
+# failure, and 67.
+#
+# COMPARED WITH THE PRESENT RUN, NOT WITH ZERO. A host that lacks one twin's other
+# precondition -- pgc-bucket.s3.local unresolved, say -- ends BOTH sessions 67 for
+# a reason that is not pyarrow, and a bare `exit 0` arm would be red there for
+# nothing this sweep measures. So: every test the masked run names in a session
+# offence must be named by the present run too, and a present run that exited 0
+# must be matched by a masked run that exits 0.
+twin_offences() {	# twin_offences LOG -> the tests a session offence names, sorted
+	awk '/not expected to be:$|so the list is stale:$/ { on = 1; next }
+	     on && /^  test_/ { print $1; next }
+	     { on = 0 }
+	     /^REFUSED  test_/ { print $2 }' "$1" | LC_ALL=C sort -u
+}
+tw_new_off="$(LC_ALL=C comm -13 <(twin_offences "$tw_plog") <(twin_offences "$tw_alog"))"
+[ -n "$tw_new_off" ] && echo "-- session offences only the masked run has: $(echo $tw_new_off)"
+# The exit status, carried as text so a red names both numbers: the masked run may
+# exit 0, or as the present run did, and nothing else.
+case "$tw_arc" in
+	0|"$tw_prc") tw_arc_seen="0 or the present run's" ;;
+	*) tw_arc_seen="$tw_arc, where the present run exited $tw_prc" ;;
+esac
+check_text "the masked run of the twins adds no session failure the present run lacks" \
+	"$(printf '%s\n' "$tw_new_off" | grep -c .) new; masked exit: $tw_arc_seen" \
+	"0 new; masked exit: 0 or the present run's"
+
+rm -rf "$SHIM" "$prime_log" "$TSHIM" "$TDUMP" "$tw_present" "$tw_absent" "$tw_plog" "$tw_alog"
 pgc_summary

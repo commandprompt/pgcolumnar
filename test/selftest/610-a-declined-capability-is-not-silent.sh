@@ -25,3 +25,28 @@ check_text "the verdict: names lost with neither a failure nor a skip are silent
 	"$(pgc_capability_verdict 3 0 0)" "silent"
 
 unset -f pgc_capability_verdict
+
+# THE TWINS' VERDICT (#2417), from the same file and for the same reason. It differs
+# from the suites' in one case: with PGC_REQUIRE unset a missing pyarrow may only
+# decline, so a failure is a failure, never a refusal, even beside lost names.
+_dcs_tfn="$(sed -n '/^pgc_twin_capability_verdict() {/,/^}/p' "$_dcs_src")"
+
+check_num "premise: the sweep defines its twins' verdict where this part reads it" \
+	"$(printf '%s\n' "$_dcs_tfn" | grep -c '^pgc_twin_capability_verdict() {')" "1"
+
+eval "$_dcs_tfn"
+
+check_text "the twins' verdict: no name lost and no failure is preserved" \
+	"$(pgc_twin_capability_verdict 0 0 0)" "preserved"
+check_text "the twins' verdict: names lost beside a decline on pyarrow are declined" \
+	"$(pgc_twin_capability_verdict 3 0 1)" "declined"
+check_text "the twins' verdict: a failure is failed even with no name lost" \
+	"$(pgc_twin_capability_verdict 0 1 0)" "failed"
+check_text "the twins' verdict: a failure beside a decline is still failed" \
+	"$(pgc_twin_capability_verdict 3 1 1)" "failed"
+check_text "the twins' verdict: names lost with neither a failure nor a decline are silent" \
+	"$(pgc_twin_capability_verdict 3 0 0)" "silent"
+check_text "the twins' verdict: a count that is not a number is unknown, not preserved" \
+	"$(pgc_twin_capability_verdict '' 0 0)" "unknown"
+
+unset -f pgc_twin_capability_verdict
