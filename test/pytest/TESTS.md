@@ -15856,7 +15856,7 @@ Each refusal reads `<what import_arrow returned, or SQLSTATE message>|<rows stor
 
 The `pytest-cluster` job in `ci.yml` and in `nightly.yml` runs the cluster half of the corpus serially under `timeout-minutes` (#2232). At 40 minutes, PG 17 on #2228 (run 46017483389, attempt 1) was cancelled after 40.25 minutes with every test up to 96% passing. On 2026-11-27 the nightly's PG 18 legs took 39.8 minutes (run 46040381293, x86_64) and 38.9 (run 46032807880, aarch64). Counting the cancelled leg as a lower bound, the slowest job is at least 41 minutes.
 
-The rule, on both workflows: the job's own timeout is at least 1.5 times the slowest measured job (62 minutes) and at most twice it (82 minutes). Both workflows use 65. The measurement is `MEASURED_MAX_MINUTES` in the file, with its source beside it. Only the job-level key counts: not a comment, not a step's timeout, not the next job's. A trailing YAML comment after the value is allowed. A job-level key given twice is refused, because this reader would take the first and PyYAML takes the last.
+The rule, on both workflows: the job's own timeout is at least 1.5 times the slowest measured job (99 minutes) and at most twice it (132 minutes). Both workflows use 100, from the 2026-12-05 measurement: three PG 18 jobs cancelled at the old 65-minute limit, the slowest success 64.5 minutes. The measurement is `MEASURED_MAX_MINUTES` in the file, with its source beside it. Only the job-level key counts: not a comment, not a step's timeout, not the next job's. A trailing YAML comment after the value is allowed. A job-level key given twice is refused, because this reader would take the first and PyYAML takes the last.
 
 Removal proof, each failing a test here:
 
