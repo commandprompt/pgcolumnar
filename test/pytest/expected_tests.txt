@@ -3223,4 +3223,6 @@ guard_tests 959
 # restated by jdatcmd onto cef3e13a: 9763 + 9 (this branch's tests) = 9772.
 # restated by jdatcmd onto 9db1aadf: 9772 + 33 (this branch's tests) = 9805.
 # restated by jdatcmd onto 28f320c8: 9805 + 55 (this branch's tests) = 9860.
-cluster_tests 9860
+# #2407 after #2411: two tests in test_objstore_region_endpoint.py (a CR or LF in AWS_REGION and in
+# AWS_DEFAULT_REGION on a derived endpoint), 9860 + 2 = 9862, by collection.
+cluster_tests 9862

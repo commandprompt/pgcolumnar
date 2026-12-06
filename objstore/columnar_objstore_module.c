@@ -2051,9 +2051,9 @@ os_derive_s3_endpoint(const PgColumnarObjStoreConfig *cfg, const char *url,
 	bool		ok = true;
 
 	if (region == NULL || region[0] == '\0')
-		region = getenv("AWS_REGION");
+		region = os_env_ctl("AWS_REGION", getenv("AWS_REGION"));
 	if (region == NULL || region[0] == '\0')
-		region = getenv("AWS_DEFAULT_REGION");
+		region = os_env_ctl("AWS_DEFAULT_REGION", getenv("AWS_DEFAULT_REGION"));
 	if (region == NULL || region[0] == '\0')
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
