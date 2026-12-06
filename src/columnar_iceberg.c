@@ -2475,6 +2475,27 @@ ice_nest_new(PgColumnarNestKind kind, int fid, Oid typid, int32 typmod,
 	return sp;
 }
 
+/*
+ * The schema a refusal names (#2405): the table's current schema when the read
+ * binds it, else the schema of the snapshot being read. The foreign table's pin
+ * names even the current schema by id, so the id is compared as well. Metadata
+ * with no readable current-schema-id (allowed in v1) says nothing about which
+ * schema is current, so it counts as "the snapshot being read": deliberate.
+ */
+static bool
+ice_bound_is_current_schema(JsonbContainer *root, const IceBound *b)
+{
+	int64		csid;
+
+	if (b == NULL || b->schema_current)
+		return true;
+	return ice_num_int64(ice_field(root, "current-schema-id"), &csid) &&
+		csid == b->schema_id;
+}
+
+#define ICE_SCHEMA_READ(current) \
+	((current) ? "table's current schema" : "schema of the snapshot being read")
+
 #define ICE_NEST_DECL_FAIL(npath, typid, ...) \
 	ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), \
 					errmsg("iceberg: nested field \"%s\" is declared %s, but %s", \
@@ -2483,13 +2504,15 @@ ice_nest_new(PgColumnarNestKind kind, int fid, Oid typid, int32 typmod,
 /*
  * Build the bind tree for one node: `t` is its Iceberg type (a primitive's
  * type string or a nested type object), (typid, typmod) its declared type,
- * `fid` its field id. nrep counts the repeated levels above it. Returns NULL
- * (and sets *unread) only when a shape is refused and the column is not read.
+ * `fid` its field id. nrep counts the repeated levels above it. schema_current
+ * says whether `t` comes from the table's current schema, for the refusal's
+ * wording. Returns NULL (and sets *unread) only when a shape is refused and the
+ * column is not read.
  */
 static PgColumnarNestSpec *
 ice_nest_build(JsonbValue *t, int fid, Oid typid, int32 typmod,
 			   const char *col, const char *npath, int nrep, bool needed,
-			   bool *unread)
+			   bool schema_current, bool *unread)
 {
 	JsonbValue *k;
 	char	   *kind;
@@ -2591,14 +2614,14 @@ ice_nest_build(JsonbValue *t, int fid, Oid typid, int32 typmod,
 				ReleaseTupleDesc(td);
 				ereport(ERROR,
 						(errcode(ERRCODE_UNDEFINED_COLUMN),
-						 errmsg("iceberg: attribute \"%s\" of nested column \"%s\" is not a field of struct \"%s\" in the table's current schema",
-								an, col, npath)));
+						 errmsg("iceberg: attribute \"%s\" of nested column \"%s\" is not a field of struct \"%s\" in the %s",
+								an, col, npath, ICE_SCHEMA_READ(schema_current))));
 			}
 			ice_refuse_initial_default(found, cpath);
 			sp->child[a] = ice_nest_build(ice_field(found, "type"),
 										  ice_nest_id(found, "id", cpath),
 										  fa->atttypid, fa->atttypmod, col, cpath,
-										  nrep, needed, unread);
+										  nrep, needed, schema_current, unread);
 			if (sp->child[a] == NULL)
 			{
 				ReleaseTupleDesc(td);
@@ -2649,7 +2672,7 @@ ice_nest_build(JsonbValue *t, int fid, Oid typid, int32 typmod,
 			sp = ice_nest_new(PGC_NEST_LIST, fid, typid, typmod, npath, 1);
 			sp->child[0] = ice_nest_build(ice_field(t->val.binary.data, "element"), eid,
 										  elemtype, typmod, col, epath, nrep + 1,
-										  needed, unread);
+										  needed, schema_current, unread);
 			return sp->child[0] == NULL ? NULL : sp;
 		}
 		else
@@ -2699,12 +2722,12 @@ ice_nest_build(JsonbValue *t, int fid, Oid typid, int32 typmod,
 			sp->value_attno = va;
 			sp->child[0] = ice_nest_build(ice_field(t->val.binary.data, "key"), kid,
 										  kt, km, col, psprintf("%s.key", npath),
-										  nrep + 1, needed, unread);
+										  nrep + 1, needed, schema_current, unread);
 			if (sp->child[0] == NULL)
 				return NULL;
 			sp->child[1] = ice_nest_build(ice_field(t->val.binary.data, "value"), vid,
 										  vt, vm, col, psprintf("%s.value", npath),
-										  nrep + 1, needed, unread);
+										  nrep + 1, needed, schema_current, unread);
 			return sp->child[1] == NULL ? NULL : sp;
 		}
 	}
@@ -2717,18 +2740,20 @@ ice_nest_build(JsonbValue *t, int fid, Oid typid, int32 typmod,
 }
 
 /*
- * The bind tree for top-level column `col`, whose current-schema field is f.
- * A column the scan does not read whose shape is refused gets an UNREAD node.
+ * The bind tree for top-level column `col`, whose field in the bound schema is
+ * f (schema_current: that schema is the table's current one). A column the scan
+ * does not read whose shape is refused gets an UNREAD node.
  */
 static PgColumnarNestSpec *
-ice_nest_column(JsonbContainer *f, int fid, Form_pg_attribute att, bool needed)
+ice_nest_column(JsonbContainer *f, int fid, Form_pg_attribute att, bool needed,
+				bool schema_current)
 {
 	bool		unread = false;
 	const char *col = NameStr(att->attname);
 	PgColumnarNestSpec *sp;
 
 	sp = ice_nest_build(ice_field(f, "type"), fid, att->atttypid, att->atttypmod,
-						col, col, 0, needed, &unread);
+						col, col, 0, needed, schema_current, &unread);
 	if (sp == NULL)
 	{
 		Assert(unread);
@@ -2760,6 +2785,7 @@ ice_field_ids_for_columns(JsonbContainer *root, TupleDesc tupdesc,
 	PgColumnarNestSpec **nested;
 	JsonbContainer *fieldsc = ice_bound_schema_fields(root, path, bound);
 	uint32		nf = JsonContainerSize(fieldsc);
+	bool		schema_current = ice_bound_is_current_schema(root, bound);
 	int			natts = tupdesc->natts;
 	int		   *ids;
 	int			outn = 0;
@@ -2805,7 +2831,8 @@ ice_field_ids_for_columns(JsonbContainer *root, TupleDesc tupdesc,
 					found = (int) fid;
 				if (fid >= 0 && ft != NULL && ft->type == jbvBinary)
 					nested[*nout] = ice_nest_column(f->val.binary.data, found, att,
-													needTop == NULL || needTop[i]);
+													needTop == NULL || needTop[i],
+													schema_current);
 				break;
 			}
 		}
@@ -2813,9 +2840,7 @@ ice_field_ids_for_columns(JsonbContainer *root, TupleDesc tupdesc,
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_COLUMN),
 					 errmsg("iceberg: output column \"%s\" is not a field in the %s",
-							nm, bound != NULL && !bound->schema_current
-							? "schema of the snapshot being read"
-							: "table's current schema")));
+							nm, ICE_SCHEMA_READ(schema_current))));
 		ids[(*nout)++] = found;
 	}
 	*nested_out = nested;
