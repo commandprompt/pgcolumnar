@@ -478,6 +478,7 @@ behaviour, the source of that number is named.
 - [430. test_iceberg_time_travel.py: Iceberg time travel by snapshot id, time, branch and tag](#430-test_iceberg_time_travelpy-iceberg-time-travel-by-snapshot-id-time-branch-and-tag)
 - [431. test_avro_deflate.py: an Avro deflate block names its file, can be cancelled, and frees zlib's state when it fails](#431-test_avro_deflatepy-an-avro-deflate-block-names-its-file-can-be-cancelled-and-frees-zlibs-state-when-it-fails)
 - [432. test_objstore_header_crlf.py: a CR or LF in an S3 region, access key id, session token or endpoint never reaches a request header](#432-test_objstore_header_crlfpy-a-cr-or-lf-in-an-s3-region-access-key-id-session-token-or-endpoint-never-reaches-a-request-header)
+- [433. test_objstore_endpoint_port.py: an endpoint or URL port with trailing junk is refused, not truncated to its leading digits](#433-test_objstore_endpoint_portpy-an-endpoint-or-url-port-with-trailing-junk-is-refused-not-truncated-to-its-leading-digits)
 
 ## 1. How to read a test in here
 
@@ -18862,3 +18863,16 @@ Removal proof, in both harnesses on PG 18, with the same names red in each. On m
 | --- | --- |
 | `test_header_crlf_suite_can_run_here` | the object-store module is installed, and the premise that the three catalog rows written by UPDATE carry their CR or LF |
 | `test_header_crlf_never_reaches_the_wire` | one case per other shell check: the refusals by source with nothing sent and nothing echoed, the controls, no injected line anywhere, and no backend died |
+
+## 433. test_objstore_endpoint_port.py: an endpoint or URL port with trailing junk is refused, not truncated to its leading digits
+
+The twin of `test/objstore_endpoint_port.sh`, with the same 38 check names (#2412). The object-store module read every port with `atoi`, which stops at the first non-digit, so `http://host:9000x` connected to port 9000 and `http://host:8O`, a letter O, to port 8. One parser, `PgColumnarAuthorityPort` in `columnar_objstore.h`, now reads every port: a decimal number from 1 to 65535 that runs to the next `/` or the end of the authority. Each source refuses a bad port with 22023 and names itself: the FDW validator on a server's `endpoint` at CREATE and at ALTER; at read, a server endpoint already in the catalog (written here by a superuser's UPDATE of `pg_foreign_server`), the catalog's vended `s3.endpoint`, and `AWS_ENDPOINT_URL` in the postmaster's environment (each arm a restart); and the URL given to `read_parquet`, to `export_parquet` and as an Iceberg REST catalog's URI. The values refused are a junk tail on the capture's own port, a letter O, 0, 65536, a sign, a non-letter tail and an empty port, spread over the sources. The endpoint is `test/header_capture_server.py`, which logs every request head and answers 403, and each arm reads its own path, so a refusal passes only with 22023, the source's message, no request for its path, and no credential anywhere in the error. Controls: the capture's port, with and without a trailing `/`, reaches it from every source; ports 443 and 65535 and no port at all are read as exactly that port, which the allow-list refusal names for a host outside the list; a refused ALTER keeps the endpoint that reaches the capture; and an IPv6-literal `AWS_ENDPOINT_URL`, which is not supported, is still refused before any request. Each check is one parametrized case named by the shell suite's check name.
+
+Removal proof, in both harnesses on PG 15, 16, 17, 18, 18 cassert and 19, with the same names red in each. On main's code with this suite added, 25 of the 38 checks are red: a junk, signed or non-letter tail on the capture's port is accepted and reaches it, and every bad port is accepted at CREATE and ALTER and refused at read, if at all, by a message that names neither the source nor the port. The 13 that stay green are the premise, the eleven controls and the liveness check. 12 mutants were each killed in both harnesses on PG 18 with the same names red: the end-pointer check dropped, port 0 allowed, 65536 accepted, the validator unchecked, the three URL sites back on `atoi`, the endpoint site back on `atoi`, a letter tail accepted, only a letter tail refused, the leading-digit check dropped, the read-time endpoint refusal dropped, the vended and server source names swapped, and an authority with no port refused.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_endpoint_port_suite_can_run_here` | the object-store module is installed, and the premise that the allow-list names 127.0.0.1 alone, which the port controls depend on |
+| `test_endpoint_port_is_parsed_whole_by_every_source` | one case per other shell check: the refusals by source with nothing sent and nothing echoed, the controls, and no backend died |

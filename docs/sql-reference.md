@@ -3003,13 +3003,13 @@ sent.
 An endpoint's port, when it names one, is a decimal number from 1 to 65535, and
 only a `/` may follow it (#2412). `CREATE` and `ALTER` refuse any other port on a
 server's `endpoint` with SQLSTATE 22023, so `http://host:9000x`, `http://host:8O`
-and `http://host:0` fail when the server is defined. Before this check the port
-was read up to its first non-digit and the rest was dropped, so the first of
-those connected to port 9000 and the second to port 8. The same rule applies, at
-the read that uses it, to `AWS_ENDPOINT_URL`, to a REST catalog's vended
-`s3.endpoint`, and to the port of an `http://` or `https://` URL given to
-`read_parquet`, `export_parquet` or as an Iceberg REST catalog's URI. Each
-refusal names where the endpoint came from.
+and `http://host:0` fail when the server is defined. Before this check, the
+digits up to the first other character were the port and the rest was dropped.
+The first of those connected to port 9000 and the second to port 8. The same rule
+applies to `AWS_ENDPOINT_URL` and to a REST catalog's vended `s3.endpoint`, at the
+read that uses them. It also applies to the port of an `http://` or `https://`
+URL given to `read_parquet`, to `export_parquet`, or as an Iceberg REST catalog's
+URI. Each refusal names where the endpoint came from.
 
 A server with no `endpoint` or `region` option takes that value from
 `AWS_ENDPOINT_URL` or `AWS_REGION` (or `AWS_DEFAULT_REGION`) in the environment.
