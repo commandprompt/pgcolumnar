@@ -83,8 +83,8 @@ def test_a_clean_url_reaches_the_refusal_it_should(ui, expect):
     clean = "SELECT * FROM pgcolumnar.read_parquet('s3://mybucket/x.parquet') AS t(v int)"
     state, msg = _err(ui, clean)
     expect.text(state, "28000", "control: a clean s3:// URL is not refused as userinfo, it demands an endpoint")
-    expect.num(_has(msg, "AWS_ENDPOINT_URL"), 1,
-               "control: and that refusal NAMES AWS_ENDPOINT_URL, pinning which 28000 fired")
+    expect.num(_has(msg, "requires a region or an endpoint"), 1,
+               "control: and that refusal asks for a region or an endpoint, pinning which 28000 fired")
     expect.num(_has(msg, "userinfo"), 0,
                "control: and it does not name userinfo, so the new guard did not fire on it")
     _, msg = _err(ui, "SELECT * FROM pgcolumnar.read_parquet('gs://mybucket/x.parquet') AS t(v int)")

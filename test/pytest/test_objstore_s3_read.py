@@ -310,7 +310,7 @@ def osr(pgc_cluster):
         # dies in this read must move the count.
         before = _crashes(log)
         r["no env"] = _refusal(dsn, "SELECT count(*) FROM fs3",
-                               "requires AWS_ENDPOINT_URL in the server environment", " naming AWS_ENDPOINT_URL")
+                               "requires a region or an endpoint", " asking for a region or an endpoint")
 
         # phase 2: the full ambient environment; AWS_DEFAULT_REGION names a region the
         # fixture refuses, so AWS_REGION must win
@@ -399,7 +399,7 @@ def test_the_sigv4_fixture_server_is_up(request, expect):
 def test_an_s3_read_with_no_environment_is_refused_naming_the_endpoint(request, expect):
     r = _readings(request, expect)
     if r is not None:
-        expect.text(r["no env"], "28000 naming AWS_ENDPOINT_URL", "config: s3 read with no environment is 28000")
+        expect.text(r["no env"], "28000 asking for a region or an endpoint", "config: s3 read with no environment is 28000")
 
 
 def test_aws_region_outranks_aws_default_region(request, expect):

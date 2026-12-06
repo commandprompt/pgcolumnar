@@ -1216,19 +1216,19 @@ joined_errors() {	# URL... -> remote_error of import_arrow per URL, joined by " 
 	for u in "$@"; do acc="$acc${acc:+ ; }$(remote_error "SELECT pgcolumnar.import_arrow('ia_rem', '$u')")"; done
 	printf '%s\n' "$acc"
 }
-no_endpoint() { printf '28000 columnar: reading "%s" requires AWS_ENDPOINT_URL in the server environment\n' "$1"; }
+no_endpoint() { printf '28000 columnar: reading "%s" requires a region or an endpoint\n' "$1"; }
 REMOTE_S3="s3://pgc-test/f1886/m.arrow"
 REMOTE_HTTP="http://127.0.0.1:9/f1886/m.arrow"
 psql_run "CREATE TABLE ia_rem (a int) USING pgcolumnar;"
 psql_run "CREATE TABLE ia_rem_heap (a int) USING heap;"
-check "import_arrow takes an s3:// URL to the object-store module, which asks for AWS_ENDPOINT_URL (#2121)" \
+check "import_arrow takes an s3:// URL to the object-store module, which asks for a region or an endpoint (#2121)" \
 	"$(remote_error "SELECT pgcolumnar.import_arrow('ia_rem', '$REMOTE_S3')")" "$(no_endpoint "$REMOTE_S3")"
 check "import_arrow takes an http:// URL to the object-store module, whose allow-list refuses the endpoint (#2121)" \
 	"$(remote_error "SELECT pgcolumnar.import_arrow('ia_rem', '$REMOTE_HTTP')")" \
 	'42501 columnar: endpoint "127.0.0.1:9" is not in pgcolumnar.objstore_allowed_endpoints'
 check "import_arrow takes https://, gs:// and S3:// URLs to the module, which refuses az:// as unhandled (#2121)" \
 	"$(joined_errors "https://127.0.0.1:9/f1886/m.arrow" "gs://pgc-test/f1886/m.arrow" "az://pgc-test/f1886/m.arrow" "S3://pgc-test/f1886/m.arrow")" \
-	'42501 columnar: endpoint "127.0.0.1:9" is not in pgcolumnar.objstore_allowed_endpoints ; 28000 columnar: reading "gs://pgc-test/f1886/m.arrow" requires AWS_ACCESS_KEY_ID in the server environment ; 0A000 columnar: reading "az://pgc-test/f1886/m.arrow" is not supported ; 28000 columnar: reading "S3://pgc-test/f1886/m.arrow" requires AWS_ENDPOINT_URL in the server environment'
+	'42501 columnar: endpoint "127.0.0.1:9" is not in pgcolumnar.objstore_allowed_endpoints ; 28000 columnar: reading "gs://pgc-test/f1886/m.arrow" requires AWS_ACCESS_KEY_ID in the server environment ; 0A000 columnar: reading "az://pgc-test/f1886/m.arrow" is not supported ; 28000 columnar: reading "S3://pgc-test/f1886/m.arrow" requires a region or an endpoint'
 check "import_arrow checks the target's kind before it reads a remote URL: a heap target gets 42809 (#2121)" \
 	"$(remote_error "SELECT pgcolumnar.import_arrow('ia_rem_heap', '$REMOTE_S3')")" \
 	'42809 relation "ia_rem_heap" is not a columnar table'

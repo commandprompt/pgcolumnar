@@ -140,7 +140,7 @@ def osm(pgc_cluster, server_dir):
 
     want = {
         "s3://bucket/key.parquet":
-            '28000: columnar: reading "s3://bucket/key.parquet" requires AWS_ENDPOINT_URL in the server environment',
+            '28000: columnar: reading "s3://bucket/key.parquet" requires a region or an endpoint',
         "gs://bucket/key.parquet":
             '28000: columnar: reading "gs://bucket/key.parquet" requires AWS_ACCESS_KEY_ID in the server environment',
         "https://host/key.parquet": _https_refusal(mod),
@@ -151,7 +151,7 @@ def osm(pgc_cluster, server_dir):
     for pat in ("s3://bucket/a*.parquet", "s3://bucket/a?.parquet", "s3://bucket/a[0-9].parquet"):
         got, text = _refusal(dsn, f"SELECT * FROM pgcolumnar.read_parquet('{pat}') AS (a int)")
         # the URL the listing's refusal names is the listing's, not the pattern
-        m = re.fullmatch(r'(28000): columnar: reading "s3:[^"]*" (requires AWS_ENDPOINT_URL) .*', got)
+        m = re.fullmatch(r'(28000): columnar: reading "s3:[^"]*" (requires a region or an endpoint)', got)
         r[pat] = (" ".join(m.groups()) if m else got,
                   _lines(text, "no files match pattern|matched no regular files|No such file or directory"))
 
@@ -298,7 +298,7 @@ def test_a_star_glob_is_handled_remotely(osm, expect):
     meta = "*"
     if _remote(osm, expect):
         return
-    expect.text(osm[f"s3://bucket/a{meta}.parquet"][0], "28000 requires AWS_ENDPOINT_URL",
+    expect.text(osm[f"s3://bucket/a{meta}.parquet"][0], "28000 requires a region or an endpoint",
                 f"a remote glob ({meta}) is handled remotely (an object-storage error, not a local one)")
 
 
@@ -312,7 +312,7 @@ def test_a_question_glob_is_handled_remotely(osm, expect):
     meta = "?"
     if _remote(osm, expect):
         return
-    expect.text(osm[f"s3://bucket/a{meta}.parquet"][0], "28000 requires AWS_ENDPOINT_URL",
+    expect.text(osm[f"s3://bucket/a{meta}.parquet"][0], "28000 requires a region or an endpoint",
                 f"a remote glob ({meta}) is handled remotely (an object-storage error, not a local one)")
 
 
@@ -326,7 +326,7 @@ def test_a_bracket_glob_is_handled_remotely(osm, expect):
     meta = "[0-9]"
     if _remote(osm, expect):
         return
-    expect.text(osm[f"s3://bucket/a{meta}.parquet"][0], "28000 requires AWS_ENDPOINT_URL",
+    expect.text(osm[f"s3://bucket/a{meta}.parquet"][0], "28000 requires a region or an endpoint",
                 f"a remote glob ({meta}) is handled remotely (an object-storage error, not a local one)")
 
 

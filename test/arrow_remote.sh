@@ -192,14 +192,14 @@ psql_run "CREATE TABLE rm_over (${F_COLS[over_wide]:-rid bigint}) USING pgcolumn
 psql_run "CREATE TABLE rm_xb (${F_COLS[extra_buffer]:-rid bigint}) USING pgcolumnar;"
 
 # ---- phase 1: no AWS environment ----------------------------------------------------
-check "import_arrow from s3:// with no AWS environment is refused 28000 naming AWS_ENDPOINT_URL (#2121)" \
+check "import_arrow from s3:// with no AWS environment is refused 28000 asking for a region or an endpoint (#2121)" \
 	"$(refusal_of "SELECT pgcolumnar.import_arrow('rm_back', 's3://$BUCKET/rm.arrows')" \
-		"requires AWS_ENDPOINT_URL in the server environment" " naming AWS_ENDPOINT_URL")" \
-	"28000 naming AWS_ENDPOINT_URL"
-check "read_arrow from s3:// with no AWS environment is refused 28000 naming AWS_ENDPOINT_URL (#2121)" \
+		"requires a region or an endpoint" " asking for a region or an endpoint")" \
+	"28000 asking for a region or an endpoint"
+check "read_arrow from s3:// with no AWS environment is refused 28000 asking for a region or an endpoint (#2121)" \
 	"$(refusal_of "SELECT count(*) FROM pgcolumnar.read_arrow('s3://$BUCKET/rm.arrows') AS t($RM_COLS)" \
-		"requires AWS_ENDPOINT_URL in the server environment" " naming AWS_ENDPOINT_URL")" \
-	"28000 naming AWS_ENDPOINT_URL"
+		"requires a region or an endpoint" " asking for a region or an endpoint")" \
+	"28000 asking for a region or an endpoint"
 
 # ---- phase 2: the fixture's endpoint and credentials ------------------------------------
 pg_restart_env "AWS_ENDPOINT_URL='http://127.0.0.1:$S3_PORT'" \

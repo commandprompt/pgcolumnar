@@ -52,7 +52,7 @@ msg_of() {
 # WHICH refusal fired. Reported by @jdatcmd in review on #997.
 msg_has() {	# msg_has SQL PATTERN -> count of matches in the ERROR MESSAGE alone
 	# The message alone, not the whole output: the HINT beside it also names the
-	# variable ("Set AWS_ENDPOINT_URL and restart"), so counting every line gives 2
+	# variables (AWS_REGION, AWS_ENDPOINT_URL), so counting every line counts the hint too
 	# and the arm would be pinned to how many places the hint mentions it rather
 	# than to which refusal fired.
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
@@ -111,9 +111,9 @@ check "and the s3 write message names userinfo" \
 # an unreachable object store. A clean URL must still reach the endpoint demand.
 check "control: a clean s3:// URL is not refused as userinfo, it demands an endpoint" \
 	"$(sqlstate_of "SELECT * FROM pgcolumnar.read_parquet('s3://mybucket/x.parquet') AS t(v int)")" "28000"
-check "control: and that refusal NAMES AWS_ENDPOINT_URL, pinning which 28000 fired" \
+check "control: and that refusal asks for a region or an endpoint, pinning which 28000 fired" \
 	"$(msg_has "SELECT * FROM pgcolumnar.read_parquet('s3://mybucket/x.parquet') AS t(v int)" \
-		'AWS_ENDPOINT_URL')" "1"
+		'requires a region or an endpoint')" "1"
 check "control: and it does not name userinfo, so the new guard did not fire on it" \
 	"$(msg_of "SELECT * FROM pgcolumnar.read_parquet('s3://mybucket/x.parquet') AS t(v int)")" "0"
 # The gs arm's 28000 is a DIFFERENT demand from the s3 arm's, which is the whole reason the

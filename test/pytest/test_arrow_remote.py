@@ -411,11 +411,11 @@ def rmt(pgc_cluster):
 
         # phase 1: no AWS environment
         r["no env import"] = _refusal(dsn, [f"SELECT pgcolumnar.import_arrow('rm_back', 's3://{BUCKET}/rm.arrows')"],
-                                      "requires AWS_ENDPOINT_URL in the server environment",
-                                      " naming AWS_ENDPOINT_URL")
+                                      "requires a region or an endpoint",
+                                      " asking for a region or an endpoint")
         r["no env read"] = _refusal(dsn, [f"SELECT count(*) FROM pgcolumnar.read_arrow('s3://{BUCKET}/rm.arrows') "
                                           f"AS t({RM_COLS})"],
-                                    "requires AWS_ENDPOINT_URL in the server environment", " naming AWS_ENDPOINT_URL")
+                                    "requires a region or an endpoint", " asking for a region or an endpoint")
 
         # phase 2: the fixture's endpoint and credentials
         _restart(cluster, datadir, log, {"AWS_ENDPOINT_URL": f"http://127.0.0.1:{s3_port}", "AWS_ACCESS_KEY_ID": AKID,
@@ -536,15 +536,15 @@ def test_premise_server(request, expect):
 def test_no_env_import(request, expect):
     r = _readings(request, expect)
     if r is not None:
-        expect.text(r["no env import"], "28000 naming AWS_ENDPOINT_URL",
-                    "import_arrow from s3:// with no AWS environment is refused 28000 naming AWS_ENDPOINT_URL (#2121)")
+        expect.text(r["no env import"], "28000 asking for a region or an endpoint",
+                    "import_arrow from s3:// with no AWS environment is refused 28000 asking for a region or an endpoint (#2121)")
 
 
 def test_no_env_read(request, expect):
     r = _readings(request, expect)
     if r is not None:
-        expect.text(r["no env read"], "28000 naming AWS_ENDPOINT_URL",
-                    "read_arrow from s3:// with no AWS environment is refused 28000 naming AWS_ENDPOINT_URL (#2121)")
+        expect.text(r["no env read"], "28000 asking for a region or an endpoint",
+                    "read_arrow from s3:// with no AWS environment is refused 28000 asking for a region or an endpoint (#2121)")
 
 
 def test_import_s3(request, expect):
