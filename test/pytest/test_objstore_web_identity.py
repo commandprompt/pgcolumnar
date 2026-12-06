@@ -562,7 +562,12 @@ def test_web_identity_credentials_through_sts(wi, expect, key, name, want):
 
 def test_web_identity_suite_can_run_here(wi, expect):
     """The shell skips the whole suite under one of these names."""
-    if isinstance(wi, str):
-        expect.cannot_run("MISSING_DEPENDENCY", SKIPS[wi], name=SKIPS[wi])
+    if wi == "objstore":
+        expect.cannot_run("MISSING_DEPENDENCY", "pgcolumnar_objstore.so is not in the pkglibdir",
+                          name="the object-store module is not installed")
+        return
+    if wi == "openssl":
+        expect.cannot_run("MISSING_DEPENDENCY", "the openssl CLI is not installed",
+                          name="openssl CLI is required to generate the fixture PKI")
         return
     expect.text(wi["setup"], "1 1 4", "premise: the server, the table and the four roles exist")
