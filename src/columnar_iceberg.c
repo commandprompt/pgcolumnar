@@ -2478,7 +2478,9 @@ ice_nest_new(PgColumnarNestKind kind, int fid, Oid typid, int32 typmod,
 /*
  * The schema a refusal names (#2405): the table's current schema when the read
  * binds it, else the schema of the snapshot being read. The foreign table's pin
- * names even the current schema by id, so the id is compared as well.
+ * names even the current schema by id, so the id is compared as well. Metadata
+ * with no readable current-schema-id (allowed in v1) says nothing about which
+ * schema is current, so it counts as "the snapshot being read": deliberate.
  */
 static bool
 ice_bound_is_current_schema(JsonbContainer *root, const IceBound *b)
