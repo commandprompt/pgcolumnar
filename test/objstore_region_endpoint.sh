@@ -343,6 +343,21 @@ check "A4: and its hint names the region option, AWS_REGION, AWS_DEFAULT_REGION,
 	"$(run "$(allow 127.0.0.1)" "SELECT sum(a) FROM envtab" | sed -n 's/^HINT:  //p' | head -1)" \
 	"To read from AWS S3, set the server's region option, or AWS_REGION or AWS_DEFAULT_REGION in the server environment. For any other S3 service, set its endpoint option, or AWS_ENDPOINT_URL."
 
+# ---- A4: a CR or LF in the region's environment is refused by name (#2410) ----
+# The derivation reads AWS_REGION and AWS_DEFAULT_REGION itself, so it refuses a
+# CR or LF there the way the signer's reads do: naming the variable, never the value.
+env_restart "AWS_REGION='us-east-1"$'\r\n'"X-Injected: [d1]'"
+arm "$(allow 127.0.0.1)" envtab
+ECHO="$(run "$(allow 127.0.0.1)" "SELECT sum(a) FROM envtab" | grep -c 'X-Injected')"
+check "A4: AWS_REGION with CR LF on a derived endpoint is refused by name before any host is built, and its value is not echoed" \
+	"$ARM_OUT hs:$ARM_HS echo:$ECHO" "22023 columnar: AWS_REGION in the server environment may not contain CR or LF hs:0 echo:0"
+env_restart "AWS_DEFAULT_REGION='us-east-1"$'\r'"X-Injected: [d2]'"
+arm "$(allow 127.0.0.1)" envtab
+ECHO="$(run "$(allow 127.0.0.1)" "SELECT sum(a) FROM envtab" | grep -c 'X-Injected')"
+check "A4: AWS_DEFAULT_REGION with a bare CR on a derived endpoint is refused by name before any host is built, and its value is not echoed" \
+	"$ARM_OUT hs:$ARM_HS echo:$ECHO" "22023 columnar: AWS_DEFAULT_REGION in the server environment may not contain CR or LF hs:0 echo:0"
+env_restart
+
 check "no backend died in this suite" \
 	"$(( $(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null) - CRASHES_BEFORE ))" "0"
 

@@ -132,6 +132,20 @@ def _leak(dsn):
         return query_error(_message(exc))
 
 
+def _echoes(dsn):
+    """1 when the refused read's whole error (message, detail, hint, context) holds
+    the marker, else 0, as the shell's grep over psql's verbose output."""
+    try:
+        with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+            conn.execute(f"SET {ALLOWED} = '127.0.0.1'")
+            conn.execute("SELECT sum(a) FROM envtab")
+    except psycopg.Error as exc:
+        d = exc.diag
+        text = " ".join(x or "" for x in (str(exc), d.message_detail, d.message_hint, d.context))
+        return 1 if "X-Injected" in text else 0
+    return 0
+
+
 def allow(v):
     return f"SET {ALLOWED} = '{v}'"
 
@@ -319,6 +333,11 @@ def ore(pgc_cluster, server_dir):
         _run.hint = ""
         r["A4 none"] = arm([allow("127.0.0.1")], "envtab")
         r["A4 none hint"] = _run.hint
+        env_restart(AWS_REGION="us-east-1\r\nX-Injected: [d1]")
+        r["A4 ctl region"] = arm([allow("127.0.0.1")], "envtab") + (_echoes(dsn),)
+        env_restart(AWS_DEFAULT_REGION="us-east-1\rX-Injected: [d2]")
+        r["A4 ctl default"] = arm([allow("127.0.0.1")], "envtab") + (_echoes(dsn),)
+        env_restart()
         r["A"], r["N"] = A, N
         r["crashes"] = len(_lines(log, CRASH)) - crashes_before
         yield r
@@ -584,6 +603,24 @@ def test_aws_default_region_alone_derives_the_endpoint(ore, expect):
         return
     expect.text(_precedence(ore, "A4 AWS_DEFAULT_REGION"), f"rows:6 HOST {H_GOV}:443 SNI {H_GOV} SCOPE us-gov-west-1",
                 "A4: AWS_DEFAULT_REGION alone derives the endpoint")
+
+
+def test_a_cr_or_lf_in_aws_region_is_refused_by_name(ore, expect):
+    if _declined(ore, expect):
+        return
+    out, hs, _, echo = ore["A4 ctl region"]
+    expect.text(f"{out} hs:{hs} echo:{echo}",
+                "22023 columnar: AWS_REGION in the server environment may not contain CR or LF hs:0 echo:0",
+                "A4: AWS_REGION with CR LF on a derived endpoint is refused by name before any host is built, and its value is not echoed")
+
+
+def test_a_bare_cr_in_aws_default_region_is_refused_by_name(ore, expect):
+    if _declined(ore, expect):
+        return
+    out, hs, _, echo = ore["A4 ctl default"]
+    expect.text(f"{out} hs:{hs} echo:{echo}",
+                "22023 columnar: AWS_DEFAULT_REGION in the server environment may not contain CR or LF hs:0 echo:0",
+                "A4: AWS_DEFAULT_REGION with a bare CR on a derived endpoint is refused by name before any host is built, and its value is not echoed")
 
 
 def test_no_endpoint_and_no_region_is_refused_asking_for_either(ore, expect):
