@@ -1140,6 +1140,17 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- An object-store port with trailing junk is refused instead of truncated
+  (#2412). Every port was read with `atoi`, which stops at the first non-digit,
+  so an endpoint of `http://host:9000x` connected to port 9000 and
+  `http://host:8O`, a letter O, to port 8, with no error. One parser now reads
+  every port: a decimal number from 1 to 65535 that runs to the next `/` or the
+  end of the authority. A `pgcolumnar_parquet` server's `endpoint` is checked at
+  `CREATE` and `ALTER`, and `AWS_ENDPOINT_URL`, a REST catalog's vended
+  `s3.endpoint`, a stored server endpoint, and the URL given to `read_parquet`,
+  `export_parquet` or as an Iceberg REST catalog's URI are checked at the read,
+  before any connection. Each refuses with 22023 and names the source. New
+  suite `objstore_endpoint_port`.
 - A CR or LF in an S3 region, access key id, session token or endpoint no
   longer splits a request header (#2410). The signer wrote the region and key
   id into `Authorization` and the token into `x-amz-security-token` unchecked,

@@ -11647,6 +11647,26 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 						 errmsg("\"endpoint\" must be an http:// or https:// URL")));
+
+			/*
+			 * The endpoint's port, by the parser the module connects with
+			 * (#2412), so a bad port fails when the server is defined rather
+			 * than on its first read. 22023, as the module's read-time
+			 * refusal of the same endpoint is.
+			 */
+			if (strcmp(def->defname, "endpoint") == 0)
+			{
+				const char *ep = defGetString(def);
+				bool		tls = (pg_strncasecmp(ep, "https://", 8) == 0);
+
+				if (PgColumnarAuthorityPort(ep + (tls ? 8 : 7), tls ? 443 : 80,
+											NULL) < 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							 errmsg("\"endpoint\" option has an invalid port"),
+							 errdetail("A port is a decimal number from 1 to 65535, "
+									   "and only a \"/\" may follow it.")));
+			}
 		}
 		else if (catalog == UserMappingRelationId &&
 				 (strcmp(def->defname, "access_key_id") == 0 ||
