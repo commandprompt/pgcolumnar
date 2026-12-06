@@ -402,10 +402,14 @@ def _rwcic(dsn, t, verb_sql):
     """The shell's rwcic(): a rewrite verb run by hand while the build is held in
     validate. -> held|verb waiting|still held|verb's deadlock_timeout|build|validity|verb|live rows before|after
     The verb's session sets deadlock_timeout past the hold, and reads it back, so the build is the side that
-    detects the cycle, and the build must be still held once the verb waits (#2392)."""
+    detects the cycle, and the build must be still held once the verb waits (#2392). The verb runs in a
+    transaction whose cursor took its snapshot before the build began, so the build's wait for older
+    snapshots always includes it, whatever xids the cluster assigns meanwhile (#2392, #2421)."""
     before = _one(dsn, f"SELECT count(*) FROM {t}")
     cic, rw = Sess(dsn, "cic"), Sess(dsn, "rw")
     try:
+        rw.run("BEGIN")
+        rw.run("DECLARE pin CURSOR FOR SELECT 1")
         cic.run("SET pgcolumnar.validate_hold_ms = 4000")
         cic.err = None  # the shell's session keeps going past a refused SET, as here
         cic.start(f"CREATE INDEX CONCURRENTLY {t}_i ON {t} (k)")
@@ -418,6 +422,7 @@ def _rwcic(dsn, t, verb_sql):
         h2 = _held(dsn, "cic", tenths=1)
         cic.join()
         rw.join()
+        rw.run("COMMIT")
         return (f"{h1}|{w1}|{h2}|{dt}|{cic.outcome()}|{_indexes_of(dsn, t)}|{rw.outcome()}|"
                 f"{before}|{_one(dsn, f'SELECT count(*) FROM {t}')}")
     finally:
