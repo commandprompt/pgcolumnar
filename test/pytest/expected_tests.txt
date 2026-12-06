@@ -3217,4 +3217,6 @@ guard_tests 959
 # restated by jdatcmd onto 704a3e47: 9552 + 74 (this branch's tests) = 9626.
 # restated by jdatcmd onto 699cef2f: 9626 + 12 (this branch's tests) = 9638.
 # #2401: 9638 + 6 (test_system_columns.py's two busy-window arms) = 9644.
-cluster_tests 9644
+# #2123: 9644 + 40 (test_objstore_region_endpoint.py, the twin of objstore_region_endpoint.sh) = 9684,
+# by collection: 9684 tests collected.
+cluster_tests 9684
