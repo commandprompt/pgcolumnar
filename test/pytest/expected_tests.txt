@@ -3217,5 +3217,6 @@ guard_tests 959
 # restated by jdatcmd onto 704a3e47: 9552 + 74 (this branch's tests) = 9626.
 # restated by jdatcmd onto 699cef2f: 9626 + 12 (this branch's tests) = 9638.
 # #2401: 9638 + 6 (test_system_columns.py's two busy-window arms) = 9644.
-# restated by jdatcmd onto aa7a251b: 9644 + 13 (this branch's tests) = 9657.
-cluster_tests 9657
+# restated by jdatcmd onto aa7a251b: 9644 + 92 (this branch's tests) = 9736.
+# restated by jdatcmd onto 66e2253e: 9736 + 13 (this branch's tests) = 9749.
+cluster_tests 9749

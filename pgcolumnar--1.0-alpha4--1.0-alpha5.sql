@@ -2938,3 +2938,135 @@ CREATE FUNCTION pgcolumnar.read_arrow(path text)
 
 COMMENT ON FUNCTION pgcolumnar.read_arrow(text)
 	IS 'read an Arrow IPC stream or file, a local path or an object-store URL, in place as a set of rows; requires a column definition list bound to the file''s columns by position, e.g. SELECT * FROM pgcolumnar.read_arrow(path) AS t(id int, name text) (#2121)';
+
+-- #2113: Iceberg time travel. Each read function gains three typed overloads
+-- whose last argument selects the snapshot: snapshot_id bigint, as_of
+-- timestamptz (the snapshot-log entry current at that time) or ref text (a
+-- branch or tag). Overloads rather than one defaulted form, so the existing
+-- forms are untouched and no call to them becomes ambiguous. Not STRICT: a NULL
+-- path returns zero rows, as the STRICT forms do, and a NULL selector is
+-- refused with 22004. iceberg_snapshots and iceberg_refs list what a selector
+-- can name. The definitions and comments match pgcolumnar--1.0-alpha5.sql, so a
+-- fresh install and an upgraded one converge.
+CREATE FUNCTION pgcolumnar.iceberg_scan(metadata_path text, snapshot_id bigint)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_scan_snapshot_id';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_scan(text, bigint)
+	IS 'read an Apache Iceberg table at the snapshot with this id, binding columns through that snapshot''s schema; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_scan(metadata_path text, as_of timestamptz)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_scan_as_of';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_scan(text, timestamptz)
+	IS 'read an Apache Iceberg table as it was at a point in time: the snapshot-log entry with the greatest timestamp at or before as_of, through that snapshot''s schema; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_scan(metadata_path text, ref text)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_scan_ref';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_scan(text, text)
+	IS 'read an Apache Iceberg table at a branch or tag: a tag reads through its snapshot''s schema, a branch (main included) through the current schema; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_data_files(metadata_path text, snapshot_id bigint)
+	RETURNS TABLE (file_path text, file_format text, record_count bigint, partition text)
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_data_files_snapshot_id';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_data_files(text, bigint)
+	IS 'list the live data files of the Apache Iceberg snapshot with this id; refuses a snapshot with delete files (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_data_files(metadata_path text, as_of timestamptz)
+	RETURNS TABLE (file_path text, file_format text, record_count bigint, partition text)
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_data_files_as_of';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_data_files(text, timestamptz)
+	IS 'list the live data files of the Apache Iceberg snapshot current at as_of; refuses a snapshot with delete files (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_data_files(metadata_path text, ref text)
+	RETURNS TABLE (file_path text, file_format text, record_count bigint, partition text)
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_data_files_ref';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_data_files(text, text)
+	IS 'list the live data files of the Apache Iceberg snapshot a branch or tag points at; refuses a snapshot with delete files (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text,
+											 table_name text, snapshot_id bigint)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_snapshot_id';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text, text, bigint)
+	IS 'read a table named by an Iceberg REST catalog at the snapshot with this id; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text,
+											 table_name text, as_of timestamptz)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_as_of';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text, text, timestamptz)
+	IS 'read a table named by an Iceberg REST catalog as it was at a point in time; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text,
+											 table_name text, ref text)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_ref';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text, text, text)
+	IS 'read a table named by an Iceberg REST catalog at a branch or tag; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text[],
+											 table_name text, snapshot_id bigint)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_levels_snapshot_id';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text[], text, bigint)
+	IS 'read a table named by an Iceberg REST catalog at the snapshot with this id; the namespace is a text[] of levels; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text[],
+											 table_name text, as_of timestamptz)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_levels_as_of';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text[], text, timestamptz)
+	IS 'read a table named by an Iceberg REST catalog as it was at a point in time; the namespace is a text[] of levels; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text[],
+											 table_name text, ref text)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_levels_ref';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text[], text, text)
+	IS 'read a table named by an Iceberg REST catalog at a branch or tag; the namespace is a text[] of levels; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_snapshots(metadata_path text)
+	RETURNS TABLE (snapshot_id bigint, parent_snapshot_id bigint,
+				   sequence_number bigint, timestamp_ms bigint, operation text,
+				   manifest_list text, schema_id integer, is_current boolean,
+				   in_snapshot_log boolean)
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_snapshots';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_snapshots(text)
+	IS 'list every snapshot of an Apache Iceberg table, with whether it is current and whether snapshot-log names it (an as_of read only reaches a snapshot in the log) (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_refs(metadata_path text)
+	RETURNS TABLE (name text, type text, snapshot_id bigint,
+				   max_ref_age_ms bigint, min_snapshots_to_keep integer,
+				   max_snapshot_age_ms bigint)
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_refs';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_refs(text)
+	IS 'list the branches and tags of an Apache Iceberg table; main is synthesized from current-snapshot-id when the metadata has no main ref (#2113)';

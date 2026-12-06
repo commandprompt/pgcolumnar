@@ -2645,6 +2645,98 @@ SELECT sum(amount) FROM events_parquet WHERE ts >= '2026-01-01';
 EXPLAIN (ANALYZE, COSTS OFF) SELECT id FROM events_parquet WHERE ts >= '2026-01-01';
 ```
 
+### Iceberg time travel: snapshot_id, as_of and ref
+
+`iceberg_scan`, `iceberg_data_files` and both forms of `iceberg_rest_scan` each
+take an optional last argument that picks the snapshot to read (#2113). Each
+function has three overloads, one per kind of selector:
+
+- `snapshot_id bigint` reads the snapshot with that id.
+- `as_of timestamptz` reads the table as it was at that time. The reader looks
+  in `snapshot-log`, not in `snapshots`, and takes the entry with the greatest
+  `timestamp-ms` at or before `as_of`. On a tie the first such entry wins, as in
+  Iceberg Java. A future `as_of` or `infinity` reads the latest entry. An
+  `as_of` before the first entry, `-infinity`, or a table with no
+  `snapshot-log` is refused with SQLSTATE 22023.
+- `ref text` reads the snapshot a branch or tag points at. The name is matched
+  exactly, case included. `main` always exists: when the metadata has no `main`
+  ref, as in a format v1 table, it is the current snapshot.
+
+The selectors are not combined: no overload takes two, so naming two gives
+42883. A commit to a branch other than `main` is not in `snapshot-log`, so an
+`as_of` read never lands on one. List what a selector can name with
+`iceberg_snapshots` and `iceberg_refs`.
+
+The columns bind through the schema of the snapshot read, as in Spark and
+Iceberg Java's `SnapshotUtil.schemaFor`. A snapshot id, an `as_of` and a tag
+use the snapshot's own `schema-id`. So a column dropped later still reads, and a
+column added later is refused with 42703. A branch, `main` included, uses the
+table's current schema, so `ref => 'main'` reads the same as no selector. Trino
+uses the snapshot's schema for a branch too. A snapshot with no `schema-id`
+uses the current schema. `schema.name-mapping.default` is read from the current
+properties, because Iceberg properties are not versioned.
+
+An `as_of` argument is a `timestamptz`. A `timestamp` or `date` literal is read
+as local time in the session's `TimeZone`, the usual PostgreSQL rule. An
+untyped literal such as `'2026-01-01'` or `'5'` picks the `ref` overload. When
+no such ref exists, the error's hint says to write `as_of =>` or
+`snapshot_id =>`, or to cast the value.
+
+The selector overloads are not `STRICT`. A NULL path, or a NULL catalog,
+namespace or table name, returns no rows, as the one-argument forms do. A NULL
+selector is refused with 22004.
+
+| Refusal | SQLSTATE |
+|---|---|
+| no snapshot with that id; the detail says so when `snapshot-log` still names it | 42704 |
+| no ref with that name | 42704 |
+| the `snapshot-log` entry chosen for `as_of` names a snapshot that has expired | 42704 |
+| `as_of` before the first entry, `-infinity`, or no `snapshot-log` | 22023 |
+| a NULL selector | 22004 |
+| corrupt metadata: a non-integer id or time in `snapshot-log` or a ref, a ref type other than branch or tag, a ref to a missing snapshot, a snapshot id listed twice in `snapshots`, a `schema-id` missing from `schemas`, or a `main` ref that disagrees with `current-snapshot-id` | XX001 |
+
+A missing manifest list of an old snapshot fails as it does for the current
+one, and the error context names the snapshot. An expired snapshot is never
+replaced by an older one.
+
+<!-- doc-run: needs: an Iceberg table -->
+```sql
+SELECT * FROM pgcolumnar.iceberg_scan('/data/warehouse/db/events/metadata/v3.metadata.json',
+                                      snapshot_id => 4341544866785983806) AS t(id bigint, region text);
+SELECT * FROM pgcolumnar.iceberg_scan('/data/warehouse/db/events/metadata/v3.metadata.json',
+                                      as_of => '2026-11-30 00:00+00') AS t(id bigint, region text);
+SELECT * FROM pgcolumnar.iceberg_scan('/data/warehouse/db/events/metadata/v3.metadata.json',
+                                      ref => 'v1') AS t(id bigint, region text);
+```
+
+### pgcolumnar.iceberg_snapshots(metadata_path text) returns table(snapshot_id bigint, parent_snapshot_id bigint, sequence_number bigint, timestamp_ms bigint, operation text, manifest_list text, schema_id int, is_current boolean, in_snapshot_log boolean)
+
+Lists every snapshot in the table's `snapshots` array, one row each, with the
+columns of `iceberg_current_snapshot`. `is_current` marks the current snapshot.
+`in_snapshot_log` says whether `snapshot-log` names it: only those snapshots
+can be reached with `as_of`. The function is `STRICT` and needs the
+`pg_read_server_files` role.
+
+<!-- doc-run: needs: an Iceberg table -->
+```sql
+SELECT snapshot_id, timestamp_ms, operation, is_current, in_snapshot_log
+  FROM pgcolumnar.iceberg_snapshots('/data/warehouse/db/events/metadata/v3.metadata.json');
+```
+
+### pgcolumnar.iceberg_refs(metadata_path text) returns table(name text, type text, snapshot_id bigint, max_ref_age_ms bigint, min_snapshots_to_keep int, max_snapshot_age_ms bigint)
+
+Lists the table's branches and tags, one row each, with the retention settings
+the ref carries (NULL when it carries none). When the metadata has no `main`
+ref, a `main` branch row at the current snapshot is added, as resolution does.
+The function is `STRICT` and needs the `pg_read_server_files` role. For a table
+named by a REST catalog, pass `iceberg_rest_table_location(...)` as the path.
+
+<!-- doc-run: needs: an Iceberg table -->
+```sql
+SELECT name, type, snapshot_id
+  FROM pgcolumnar.iceberg_refs('/data/warehouse/db/events/metadata/v3.metadata.json');
+```
+
 ### The pgcolumnar_iceberg foreign-data wrapper
 
 Exposes an Apache Iceberg table as a foreign table. Unlike `iceberg_scan`, which
@@ -2665,9 +2757,31 @@ one that does not read that column. A column with two repeated levels is
 refused only by a query that reads it, a whole-row reference included. A filter
 on a nested column is applied above the scan and never prunes a file.
 
-The one table option is `metadata_path`, the table's current `metadata.json`
-(a local path or an object-storage URL). The wrapper takes no server or
-user-mapping options. It reads a remote table with the server process
+The table option `metadata_path` names the table's current `metadata.json` (a
+local path or an object-storage URL). At most one of `snapshot_id`, `as_of` and
+`ref` picks a snapshot, with the meaning and schema rule of
+[Iceberg time travel](#iceberg-time-travel-snapshot_id-as_of-and-ref). The
+validator checks the whole option list on CREATE and on ALTER, and refuses two
+selectors or a bad value with SQLSTATE HV024. `snapshot_id` is a base-10 64-bit
+integer: an optional `-`, then digits, nothing else. `as_of` is stored as text
+and read again at every scan. So it accepts only one ISO 8601 form, which reads
+no session setting and no clock:
+
+```
+YYYY-MM-DD[T or space]hh:mm[:ss[.f]]  then  Z  or  +hh  or  -hh, optionally followed by [:]mm
+```
+
+The fraction has 1 to 6 digits, the offset is at most 15 hours, and the date
+must exist in the Gregorian calendar. The word `infinity` (lower case) is also
+accepted. Everything else is refused. That includes `now`, `today`, `epoch` and
+the other special words, and zone names and abbreviations such as `UTC` or
+`EST`. It also includes other date orders such as `01/02/2026`, and a time with
+no offset. Each of those means a
+different instant under a different `DateStyle`, `TimeZone`,
+`timezone_abbreviations` or time of day. The scan resolves the selector once, at
+its start. It reads every part of the table at that snapshot and schema, so a
+`metadata_path` replaced during the scan cannot mix two states. The wrapper
+takes no server or user-mapping options. It reads a remote table with the server process
 environment's credentials, as `iceberg_scan` does (see
 [Endpoints and credentials](#endpoints-and-credentials)). The wrapper requires
 the `pg_read_server_files` role. `EXPLAIN (ANALYZE)` reports `Files Pruned`.

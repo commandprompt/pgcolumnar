@@ -214,8 +214,12 @@ def test_the_parquet_file_is_gzip(request, expect):
 def test_the_iceberg_copies_were_reencoded(request, expect):
     r = _r(request, expect)
     if r is not None:
+        # Every manifest of the deletes warehouse, counted from the committed tree, not a
+        # number: a PR that adds a manifest there would otherwise redden this premise (#2395).
+        n = sum(1 for f in (ROOT / "test" / "fixtures" / "iceberg" / "warehouse_del").rglob("*.avro")
+                if f.parent.name == "metadata" and f.is_file())
         expect.text(r["trees"],
-                    "day-null:2 day-deflate:2 day-snappy:2 day-badcrc:2 UNCOMPRESSED del-null:128 UNCOMPRESSED",
+                    f"day-null:2 day-deflate:2 day-snappy:2 day-badcrc:2 UNCOMPRESSED del-null:{n} UNCOMPRESSED",
                     "premise: the Iceberg copies' manifests were re-encoded and decoded back, their data uncompressed")
 
 
