@@ -1158,6 +1158,7 @@ capability_sweep	capability_sweep	premise: the two derivations of the population
 capability_sweep	capability_sweep	premise: while python itself still runs under the shim	15;16;17;18;19	never	-
 capability_sweep	capability_sweep	the mask held for every run in the sweep	15;16;17;18;19	2026-09-23	the shim's pyarrow.py emptied, so both runs are the present run
 capability_sweep	capability_sweep	the mask reached only the masked run: the present run declined nothing on pyarrow	15;16;17;18;19	2026-12-06	the twins' mask put on the present run too, so both runs are the masked run
+capability_sweep	capability_sweep	the masked run of the twins adds no session failure the present run lacks	15;16;17;18;19	2026-12-06	pgc_vacuity.py counts a declined test as a pass for the stale-row rule, so 28 expected-unrunnable rows (test_snappy_copies.py timing, test_arrow_remote.py and test_objstore_listing.py integration, the over-1GiB arms) read stale in the masked run and it exits 67
 capability_sweep	capability_sweep	the shim makes pyarrow unimportable	15;16;17;18;19	2026-09-23	the shim's pyarrow.py emptied, so both runs are the present run
 capability_sweep	capability_sweep	the suites that decline are exactly the suites that call pgc_skip pyarrow	15;16;17;18;19	2026-10-12	the pyarrow decline reason stops naming the capability, so no skip counts as declined
 capability_sweep	capability_sweep	the sweep is not in the population it sweeps	15;16;17;18;19	2026-09-23	the self-exclusion removed from pgc_cap_population, so the sweep enters its own population

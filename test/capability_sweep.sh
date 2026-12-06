@@ -364,20 +364,26 @@ n_twins="$(printf '%s\n' "$TWINS" | grep -c .)"
 check_num "premise: every suite in the population has a pytest twin" \
 	"$(for _cap_t in $TWINS; do [ -f "$TESTDIR/pytest/$_cap_t" ] || echo "$_cap_t"; done | grep -c .)" "0"
 
-twin_run() {	# twin_run RECORDS_FILE EXTRA_PYTHONPATH -> the pytest log on stdout
+twin_run() {	# twin_run RECORDS_FILE EXTRA_PYTHONPATH LOG -> pytest's exit status
 	: > "$1"
 	# shellcheck disable=SC2086
 	( cd "$TESTDIR/pytest" && env -u PGC_REQUIRE PGC_SKIP_TIMING=1 PGC_CAP_RECORDS="$1" \
 		PYTHONPATH="${2:+$2:}.:$TDUMP" timeout 3000 "$TWIN_PY" -m pytest -q \
 		-p no:cacheprovider -p pgc_cap_dump --continue-on-collection-errors \
-		--pg-config "$PG_CONFIG" $TWINS ) 2>&1
+		--pg-config "$PG_CONFIG" $TWINS ) > "$3" 2>&1
+	echo "$?"
 }
 tw_present="$(mktemp)"
 tw_absent="$(mktemp)"
+tw_plog="$(mktemp)"
+tw_alog="$(mktemp)"
 echo "-- the twins, with pyarrow ($n_twins files)"
-twin_run "$tw_present" "" | tail -3
+tw_prc="$(twin_run "$tw_present" "" "$tw_plog")"
+tail -3 "$tw_plog"
 echo "-- the twins, with pyarrow masked"
-twin_run "$tw_absent" "$TSHIM" | tail -3
+tw_arc="$(twin_run "$tw_absent" "$TSHIM" "$tw_alog")"
+tail -3 "$tw_alog"
+echo "-- pytest exit status: present $tw_prc, masked $tw_arc"
 
 # THE TWINS THAT RAN ARE THE TWINS OF THE POPULATION, read from the present run's
 # own records, against $NARROW itself rather than $TWINS: a twin dropped from the
@@ -474,5 +480,36 @@ check_num "premise: every twin in the population was classified" \
 check_num "no twin fails or loses a check without declining when pyarrow is absent" \
 	"$n_tw_c" "0"
 
-rm -rf "$SHIM" "$prime_log" "$TSHIM" "$TDUMP" "$tw_present" "$tw_absent"
+# AND THE MASKED RUN ADDS NO SESSION FAILURE. A box without pyarrow must stay green
+# (#1215), and some ways it goes red belong to the session rather than to any one
+# test's records: an expected-unrunnable row judged stale, an unlisted UNRUN, a
+# refused import. Each ends the run 67 or 1 with every test's records looking
+# fine. test_snappy_copies.py's timing rows were the first (#2417): 24 declines, no
+# failure, and 67.
+#
+# COMPARED WITH THE PRESENT RUN, NOT WITH ZERO. A host that lacks one twin's other
+# precondition -- pgc-bucket.s3.local unresolved, say -- ends BOTH sessions 67 for
+# a reason that is not pyarrow, and a bare `exit 0` arm would be red there for
+# nothing this sweep measures. So: every test the masked run names in a session
+# offence must be named by the present run too, and a present run that exited 0
+# must be matched by a masked run that exits 0.
+twin_offences() {	# twin_offences LOG -> the tests a session offence names, sorted
+	awk '/not expected to be:$|so the list is stale:$/ { on = 1; next }
+	     on && /^  test_/ { print $1; next }
+	     { on = 0 }
+	     /^REFUSED  test_/ { print $2 }' "$1" | LC_ALL=C sort -u
+}
+tw_new_off="$(LC_ALL=C comm -13 <(twin_offences "$tw_plog") <(twin_offences "$tw_alog"))"
+[ -n "$tw_new_off" ] && echo "-- session offences only the masked run has: $(echo $tw_new_off)"
+# The exit status, carried as text so a red names both numbers: the masked run may
+# exit 0, or as the present run did, and nothing else.
+case "$tw_arc" in
+	0|"$tw_prc") tw_arc_seen="0 or the present run's" ;;
+	*) tw_arc_seen="$tw_arc, where the present run exited $tw_prc" ;;
+esac
+check_text "the masked run of the twins adds no session failure the present run lacks" \
+	"$(printf '%s\n' "$tw_new_off" | grep -c .) new; masked exit: $tw_arc_seen" \
+	"0 new; masked exit: 0 or the present run's"
+
+rm -rf "$SHIM" "$prime_log" "$TSHIM" "$TDUMP" "$tw_present" "$tw_absent" "$tw_plog" "$tw_alog"
 pgc_summary

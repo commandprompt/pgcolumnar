@@ -407,7 +407,9 @@
 # restated by jdatcmd onto 0cfb9627: 946 + 4 (this branch's guard tests) = 950.
 # restated by jdatcmd onto cb35705b: 950 + 6 (this branch's guard tests) = 956.
 # restated by jdatcmd onto 126bd43e: 956 + 3 (this branch's guard tests) = 959.
-guard_tests 959
+# guard_tests 959 -> 960 for #2417's test_a_listed_test_that_declines_a_capability_is_not_a_stale_row in
+# test_layer.py, by collection over NO_CLUSTER: 960 tests collected.
+guard_tests 960
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and

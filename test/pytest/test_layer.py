@@ -758,6 +758,42 @@ def test_a_listed_test_that_fails_is_not_a_stale_row(pytester, expect):
     expect.num(int(result.ret), 1, "and the run exits 1 for the failure")
 
 
+def test_a_listed_test_that_declines_a_capability_is_not_a_stale_row(pytester, monkeypatch, expect):
+    """#2417. A listed test that DECLINED on a missing pyarrow measured nothing, so it did
+    not run to a pass either, and the list is right about it.
+
+    test_snappy_copies.py lists its two timing ratios `if-env PGC_SKIP_TIMING=1`. Once
+    every test of that twin declined on pyarrow first, as the shell skips the suite
+    whole, a box without pyarrow running with the flag read both rows as stale and
+    exited 67 over 24 declines and no failure: a missing capability that left the run
+    red, which #1215 forbids. A decline is not evidence the arm lost its switch.
+    """
+    monkeypatch.delenv("PGC_REQUIRE", raising=False)
+    pytester.makeconftest(_INNER_CONFTEST)
+    pytester.makepyfile(
+        """
+        import sys
+
+        def test_declines(expect, monkeypatch):
+            monkeypatch.setitem(sys.modules, "pyarrow", None)
+            if expect.require_module("pyarrow", name="the suite's skip name") is None:
+                return
+            expect.num(1, 1, "the measured arm ran")
+        """
+    )
+    listing = pytester.path / "expected_unrunnable.txt"
+    listing.write_text(
+        "17 test_a_listed_test_that_declines_a_capability_is_not_a_stale_row.py::test_declines\n")
+    result = pytester.runpytest(
+        "-p", "pgc_vacuity",
+        "--pg-config", _stub_pg_config(pytester, "PostgreSQL 17.10"),
+        "--pgc-expected-unrunnable", str(listing))
+    out = result.stdout.str() + result.stderr.str()
+    expect.num(out.count("so the list is stale"), 0,
+               "a listed test that declined a capability is not reported as a stale row")
+    expect.num(int(result.ret), 0, "and a run whose only outcome is that decline stays green")
+
+
 def test_a_listed_test_lost_to_a_crashed_worker_is_not_a_stale_row(pytester, monkeypatch, expect):
     """#1914. A listed test lost to a crashed xdist worker is not a stale row.
 
