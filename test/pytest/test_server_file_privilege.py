@@ -60,6 +60,8 @@ ENTRIES = [  # label, the server-file role it must be gated by, the call
     ("iceberg_current_snapshot", "pg_read_server_files", "SELECT * FROM pgcolumnar.iceberg_current_snapshot('{nope}')"),
     ("iceberg_data_files", "pg_read_server_files", "SELECT * FROM pgcolumnar.iceberg_data_files('{nope}')"),
     ("iceberg_scan", "pg_read_server_files", "SELECT * FROM pgcolumnar.iceberg_scan('{nope}') AS t(id bigint)"),
+    ("iceberg_snapshots", "pg_read_server_files", "SELECT * FROM pgcolumnar.iceberg_snapshots('{nope}')"),
+    ("iceberg_refs", "pg_read_server_files", "SELECT * FROM pgcolumnar.iceberg_refs('{nope}')"),
     ("export_parquet", "pg_write_server_files", "SELECT pgcolumnar.export_parquet('imp_target'::regclass, '{out}.parquet')"),
     ("export_arrow", "pg_write_server_files", "SELECT pgcolumnar.export_arrow('imp_target'::regclass, '{out}.arrow')"),
     ("parallel_export_parquet", "pg_write_server_files", "SELECT pgcolumnar.parallel_export_parquet('imp_target'::regclass, '{outdir}', 2)"),
@@ -88,6 +90,8 @@ REFUSED = [  # name, label: the role with nothing is refused by the gate
     ("no role is refused by the pg_read_server_files gate: iceberg_current_snapshot", "iceberg_current_snapshot"),
     ("no role is refused by the pg_read_server_files gate: iceberg_data_files", "iceberg_data_files"),
     ("no role is refused by the pg_read_server_files gate: iceberg_scan", "iceberg_scan"),
+    ("no role is refused by the pg_read_server_files gate: iceberg_snapshots", "iceberg_snapshots"),
+    ("no role is refused by the pg_read_server_files gate: iceberg_refs", "iceberg_refs"),
     ("no role is refused by the pg_write_server_files gate: export_parquet", "export_parquet"),
     ("no role is refused by the pg_write_server_files gate: export_arrow", "export_arrow"),
     ("no role is refused by the pg_write_server_files gate: parallel_export_parquet", "parallel_export_parquet"),
@@ -116,6 +120,8 @@ PASSED = [  # name, label: the role holding both server-file roles gets past it
     ("the pg_read_server_files role gets past the gate: iceberg_current_snapshot", "iceberg_current_snapshot"),
     ("the pg_read_server_files role gets past the gate: iceberg_data_files", "iceberg_data_files"),
     ("the pg_read_server_files role gets past the gate: iceberg_scan", "iceberg_scan"),
+    ("the pg_read_server_files role gets past the gate: iceberg_snapshots", "iceberg_snapshots"),
+    ("the pg_read_server_files role gets past the gate: iceberg_refs", "iceberg_refs"),
     ("the pg_write_server_files role gets past the gate: export_parquet", "export_parquet"),
     ("the pg_write_server_files role gets past the gate: export_arrow", "export_arrow"),
     ("the pg_write_server_files role gets past the gate: parallel_export_parquet", "parallel_export_parquet"),
@@ -136,7 +142,9 @@ COVERED = [  # name, function
     ("server-file function is covered by the boundary test: file_split_offsets", "file_split_offsets"),
     ("server-file function is covered by the boundary test: iceberg_current_snapshot", "iceberg_current_snapshot"),
     ("server-file function is covered by the boundary test: iceberg_data_files", "iceberg_data_files"),
+    ("server-file function is covered by the boundary test: iceberg_refs", "iceberg_refs"),
     ("server-file function is covered by the boundary test: iceberg_scan", "iceberg_scan"),
+    ("server-file function is covered by the boundary test: iceberg_snapshots", "iceberg_snapshots"),
     ("server-file function is covered by the boundary test: import_arrow", "import_arrow"),
     ("server-file function is covered by the boundary test: import_parquet", "import_parquet"),
     ("server-file function is covered by the boundary test: parallel_copy", "parallel_copy"),
@@ -148,7 +156,7 @@ COVERED = [  # name, function
     ("server-file function is covered by the boundary test: read_parquet", "read_parquet"),
     ("server-file function is covered by the boundary test: tier_partition", "tier_partition"),
 ]
-KNOWN_FILE_FUNCTIONS = "export_arrow export_parquet file_split_offsets iceberg_current_snapshot iceberg_data_files iceberg_scan import_arrow import_parquet parallel_copy parallel_export_parquet parquet_schema read_arrow read_avro_manifest read_manifest_list read_parquet tier_partition".split()
+KNOWN_FILE_FUNCTIONS = "export_arrow export_parquet file_split_offsets iceberg_current_snapshot iceberg_data_files iceberg_refs iceberg_scan iceberg_snapshots import_arrow import_parquet parallel_copy parallel_export_parquet parquet_schema read_arrow read_avro_manifest read_manifest_list read_parquet tier_partition".split()
 # Functions that take a path as text but read and write no file, so they have no
 # gate. Each is named with its reason, and a test below asserts it.
 #   path_glob_matches  compares a glob with a path as strings, over a tree in

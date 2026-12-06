@@ -1298,7 +1298,8 @@ pgcolumnar_iceberg_rest_table_location_levels(PG_FUNCTION_ARGS)
  * pg_read_server_files, materialize-mode SRF, column definition list required.
  */
 static Datum
-rest_scan(FunctionCallInfo fcinfo, bool ns_is_array)
+rest_scan(FunctionCallInfo fcinfo, bool ns_is_array,
+		  const PgColumnarIceSnapshotSel *sel)
 {
 	char	   *arg0;
 	List	   *levels;
@@ -1343,8 +1344,71 @@ rest_scan(FunctionCallInfo fcinfo, bool ns_is_array)
 	 */
 	if (pg_strncasecmp(loc, "file://", 7) == 0)
 		loc += 7;
-	PgColumnarIcebergScanInto(loc, tupdesc, rsinfo, cfg, "pgcolumnar.iceberg_rest_scan");
+	PgColumnarIcebergScanInto(loc, sel, tupdesc, rsinfo, cfg, "pgcolumnar.iceberg_rest_scan");
 	return (Datum) 0;
+}
+
+/*
+ * The time-travel overloads (#2113): iceberg_rest_scan(catalog_uri, namespace,
+ * table_name, snapshot_id bigint | as_of timestamptz | ref text), for a text and
+ * a text[] namespace. The catalog resolves the metadata location; the selector
+ * then applies to that metadata file, which holds every snapshot and ref (we
+ * never ask loadTable for snapshots=refs). Not STRICT: a NULL catalog, namespace
+ * or table returns zero rows, as the STRICT three-argument forms do, and a NULL
+ * selector is refused (22004).
+ */
+static Datum
+rest_scan_sel(FunctionCallInfo fcinfo, bool ns_is_array, PgColumnarIceSelKind kind)
+{
+	PgColumnarIceSnapshotSel sel;
+
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+		return PgColumnarIcebergSrfNone(fcinfo);
+	PgColumnarIcebergSelFromArg(fcinfo, 3, kind, &sel);
+	return rest_scan(fcinfo, ns_is_array, &sel);
+}
+
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_snapshot_id);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_as_of);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_ref);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_levels_snapshot_id);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_levels_as_of);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_levels_ref);
+
+Datum
+pgcolumnar_iceberg_rest_scan_snapshot_id(PG_FUNCTION_ARGS)
+{
+	return rest_scan_sel(fcinfo, false, PGC_ICE_SEL_SNAPSHOT_ID);
+}
+
+Datum
+pgcolumnar_iceberg_rest_scan_as_of(PG_FUNCTION_ARGS)
+{
+	return rest_scan_sel(fcinfo, false, PGC_ICE_SEL_AS_OF);
+}
+
+Datum
+pgcolumnar_iceberg_rest_scan_ref(PG_FUNCTION_ARGS)
+{
+	return rest_scan_sel(fcinfo, false, PGC_ICE_SEL_REF);
+}
+
+Datum
+pgcolumnar_iceberg_rest_scan_levels_snapshot_id(PG_FUNCTION_ARGS)
+{
+	return rest_scan_sel(fcinfo, true, PGC_ICE_SEL_SNAPSHOT_ID);
+}
+
+Datum
+pgcolumnar_iceberg_rest_scan_levels_as_of(PG_FUNCTION_ARGS)
+{
+	return rest_scan_sel(fcinfo, true, PGC_ICE_SEL_AS_OF);
+}
+
+Datum
+pgcolumnar_iceberg_rest_scan_levels_ref(PG_FUNCTION_ARGS)
+{
+	return rest_scan_sel(fcinfo, true, PGC_ICE_SEL_REF);
 }
 
 PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan);
@@ -1353,7 +1417,7 @@ PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan);
 Datum
 pgcolumnar_iceberg_rest_scan(PG_FUNCTION_ARGS)
 {
-	return rest_scan(fcinfo, false);
+	return rest_scan(fcinfo, false, NULL);
 }
 
 PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_levels);
@@ -1362,7 +1426,7 @@ PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_levels);
 Datum
 pgcolumnar_iceberg_rest_scan_levels(PG_FUNCTION_ARGS)
 {
-	return rest_scan(fcinfo, true);
+	return rest_scan(fcinfo, true, NULL);
 }
 
 /*

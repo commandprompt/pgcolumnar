@@ -39,6 +39,8 @@
 #include "storage/fd.h"
 #include "utils/acl.h"
 #include "utils/builtins.h"
+#include "utils/datetime.h"
+#include "utils/timestamp.h"
 #include "executor/tuptable.h"
 #include "utils/datum.h"
 #include "utils/hsearch.h"
@@ -329,6 +331,22 @@ ice_srf_begin(FunctionCallInfo fcinfo, TupleDesc *tupdesc)
 	return tupstore;
 }
 
+/*
+ * End a set-returning function with zero rows, as a STRICT function does for a
+ * NULL argument: the non-STRICT time-travel overloads (#2113) return this for a
+ * NULL path, before any privilege or metadata check.
+ */
+Datum
+PgColumnarIcebergSrfNone(FunctionCallInfo fcinfo)
+{
+	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+
+	if (rsinfo != NULL && IsA(rsinfo, ReturnSetInfo))
+		rsinfo->isDone = ExprEndResult;
+	PG_RETURN_NULL();
+}
+#define ice_srf_none PgColumnarIcebergSrfNone
+
 /* a JSON object field by key, or NULL when the container is not an object or
  * has no such key */
 static JsonbValue *
@@ -526,6 +544,647 @@ ice_current_snapshot(JsonbContainer *root, const char *path, int64 *cur)
 			 errmsg("iceberg: current-snapshot-id " INT64_FORMAT " in \"%s\" is not present in the snapshots array",
 					*cur, path)));
 	return NULL;				/* unreachable */
+}
+
+/* ------------------------------------------------------------------------
+ * Time travel (#2113): resolve a snapshot selector to a concrete snapshot and
+ * the schema the read binds its columns through (the "bound schema").
+ *
+ * The bound schema follows Iceberg Java's SnapshotUtil.schemaFor and Spark: a
+ * snapshot id, a point in time and a tag read through the snapshot's own
+ * schema-id; a branch (main included) and the no-selector read through the
+ * table's current schema. A snapshot with no schema-id (format v1) reads through
+ * the current schema. Every resolution streams over the parsed metadata: one pass
+ * over snapshot-log, one over snapshots, and a ref is looked up by key, so
+ * nothing is allocated with a size taken from the metadata.
+ * ------------------------------------------------------------------------ */
+
+typedef struct IceBound
+{
+	bool		resolved;		/* false: CURRENT, the snapshot not looked up */
+	JsonbContainer *snap;		/* NULL: no snapshot (an empty table) */
+	int64		snapshot_id;
+	bool		schema_current; /* bind the current schema */
+	int64		schema_id;		/* otherwise this schema-id */
+} IceBound;
+
+/* the "snapshots" array, or NULL when absent */
+static JsonbContainer *
+ice_snapshots_array(JsonbContainer *root, const char *path)
+{
+	JsonbValue *snaps = ice_field(root, "snapshots");
+
+	if (snaps == NULL || snaps->type == jbvNull)
+		return NULL;
+	if (snaps->type != jbvBinary || !JsonContainerIsArray(snaps->val.binary.data))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: \"%s\" has a snapshots field that is not an array",
+						path)));
+	return snaps->val.binary.data;
+}
+
+/*
+ * The snapshot whose snapshot-id is `id`, or NULL. The whole array is walked: an
+ * id that appears twice is corrupt metadata (two states under one id), so it is
+ * refused rather than resolved to whichever comes first.
+ */
+static JsonbContainer *
+ice_snapshot_by_id(JsonbContainer *root, const char *path, int64 id)
+{
+	JsonbContainer *arr = ice_snapshots_array(root, path);
+	JsonbContainer *found = NULL;
+	uint32		i,
+				n;
+
+	if (arr == NULL)
+		return NULL;
+	n = JsonContainerSize(arr);
+	for (i = 0; i < n; i++)
+	{
+		JsonbValue *s = getIthJsonbValueFromContainer(arr, i);
+		int64		sid;
+
+		CHECK_FOR_INTERRUPTS();
+		if (s == NULL || s->type != jbvBinary)
+			continue;
+		if (ice_num_int64(ice_field(s->val.binary.data, "snapshot-id"), &sid) &&
+			sid == id)
+		{
+			if (found != NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("iceberg: snapshot " INT64_FORMAT " appears more than once in the snapshots array of \"%s\"",
+								id, path)));
+			found = s->val.binary.data;
+		}
+	}
+	return found;
+}
+
+/* the "schemas" entry with schema-id `id` (or the v1 top-level "schema" when it
+ * carries that id), or NULL */
+static JsonbContainer *
+ice_schema_by_id(JsonbContainer *root, int64 id)
+{
+	JsonbValue *schemas = ice_field(root, "schemas");
+	JsonbValue *sch;
+	int64		sid;
+
+	if (schemas != NULL && schemas->type == jbvBinary &&
+		JsonContainerIsArray(schemas->val.binary.data))
+	{
+		JsonbContainer *arr = schemas->val.binary.data;
+		uint32		n = JsonContainerSize(arr);
+		uint32		k;
+
+		for (k = 0; k < n; k++)
+		{
+			JsonbValue *s = getIthJsonbValueFromContainer(arr, k);
+
+			CHECK_FOR_INTERRUPTS();
+			if (s == NULL || s->type != jbvBinary)
+				continue;
+			if (ice_num_int64(ice_field(s->val.binary.data, "schema-id"), &sid) &&
+				sid == id)
+				return s->val.binary.data;
+		}
+		return NULL;
+	}
+	sch = ice_field(root, "schema");
+	if (sch != NULL && sch->type == jbvBinary &&
+		ice_num_int64(ice_field(sch->val.binary.data, "schema-id"), &sid) &&
+		sid == id)
+		return sch->val.binary.data;
+	return NULL;
+}
+
+/* bind the snapshot's own schema-id, or the current schema when it has none */
+static void
+ice_bind_snapshot_schema(JsonbContainer *root, const char *path, IceBound *b)
+{
+	JsonbValue *v = ice_field(b->snap, "schema-id");
+	int64		sid;
+
+	if (v == NULL || v->type == jbvNull)
+	{
+		b->schema_current = true;
+		return;
+	}
+	if (!ice_num_int64(v, &sid) || sid < PG_INT32_MIN || sid > PG_INT32_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: snapshot " INT64_FORMAT " in \"%s\" has a schema-id that is not an int",
+						b->snapshot_id, path)));
+	if (ice_schema_by_id(root, sid) == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: snapshot " INT64_FORMAT " in \"%s\" names schema-id " INT64_FORMAT ", which is not in the schemas array",
+						b->snapshot_id, path, sid)));
+	b->schema_current = false;
+	b->schema_id = sid;
+}
+
+/* does snapshot-log name `id`? (for the "expired" detail only) */
+static bool
+ice_log_names(JsonbContainer *root, int64 id)
+{
+	JsonbValue *log = ice_field(root, "snapshot-log");
+	uint32		i,
+				n;
+
+	if (log == NULL || log->type != jbvBinary ||
+		!JsonContainerIsArray(log->val.binary.data))
+		return false;
+	n = JsonContainerSize(log->val.binary.data);
+	for (i = 0; i < n; i++)
+	{
+		JsonbValue *e = getIthJsonbValueFromContainer(log->val.binary.data, i);
+		int64		sid;
+
+		CHECK_FOR_INTERRUPTS();
+		if (e != NULL && e->type == jbvBinary &&
+			ice_num_int64(ice_field(e->val.binary.data, "snapshot-id"), &sid) &&
+			sid == id)
+			return true;
+	}
+	return false;
+}
+
+/* a ref name that looks like what the caller meant as another selector: the D1
+ * literal trap, where an untyped '5' or '2026-01-01' resolves to the ref
+ * overload */
+static const char *
+ice_ref_hint(const char *ref)
+{
+	const char *p = ref;
+	bool		digits = true;
+
+	if (*p == '-')
+		p++;
+	if (*p == '\0')
+		return NULL;
+	for (; *p; p++)
+		if (*p < '0' || *p > '9')
+			digits = false;
+	if (digits)
+		return "To read a snapshot by id, write snapshot_id => or cast the value to bigint.";
+	if (ref[0] >= '0' && ref[0] <= '9' &&
+		(strchr(ref, '-') != NULL || strchr(ref, ':') != NULL || strchr(ref, '/') != NULL))
+		return "To read the table as of a point in time, write as_of => or cast the value to timestamptz.";
+	return NULL;
+}
+
+static char *
+ice_ms_text(int64 ms)
+{
+	return psprintf(INT64_FORMAT " ms after the Unix epoch", ms);
+}
+
+/*
+ * Resolve `sel` against `root` into *b. With need_snapshot false a CURRENT
+ * selector only binds the current schema (the partition maps and type checks
+ * need no snapshot, and keep their pre-#2113 behaviour exactly).
+ */
+static void
+ice_resolve(JsonbContainer *root, const char *path,
+			const PgColumnarIceSnapshotSel *sel, bool need_snapshot, IceBound *b)
+{
+	PgColumnarIceSelKind kind = sel ? sel->kind : PGC_ICE_SEL_CURRENT;
+	int64		cur = -1;
+	JsonbContainer *cursc;
+
+	memset(b, 0, sizeof(*b));
+	b->schema_current = true;
+	if (kind == PGC_ICE_SEL_CURRENT && !need_snapshot)
+		return;
+
+	/* the format gate, and the current snapshot every kind may need */
+	cursc = ice_current_snapshot(root, path, &cur);
+	b->resolved = true;
+
+	switch (kind)
+	{
+		case PGC_ICE_SEL_CURRENT:
+			b->snap = cursc;
+			b->snapshot_id = cur;
+			return;
+
+		case PGC_ICE_SEL_PINNED:
+			if (!sel->has_snapshot)
+				b->snap = NULL;
+			else
+			{
+				b->snap = ice_snapshot_by_id(root, path, sel->snapshot_id);
+				b->snapshot_id = sel->snapshot_id;
+				if (b->snap == NULL)
+					ereport(ERROR,
+							(errcode(ERRCODE_UNDEFINED_OBJECT),
+							 errmsg("iceberg: snapshot " INT64_FORMAT " not found in \"%s\"",
+									sel->snapshot_id, path),
+							 errdetail("The metadata file changed during the scan.")));
+			}
+			b->schema_current = sel->schema_current;
+			b->schema_id = sel->schema_id;
+			if (!b->schema_current && ice_schema_by_id(root, b->schema_id) == NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("iceberg: schema-id " INT64_FORMAT " is not in the schemas array of \"%s\"",
+								b->schema_id, path)));
+			return;
+
+		case PGC_ICE_SEL_SNAPSHOT_ID:
+			b->snapshot_id = sel->snapshot_id;
+			b->snap = ice_snapshot_by_id(root, path, sel->snapshot_id);
+			if (b->snap == NULL)
+			{
+				if (ice_log_names(root, sel->snapshot_id))
+					ereport(ERROR,
+							(errcode(ERRCODE_UNDEFINED_OBJECT),
+							 errmsg("iceberg: snapshot " INT64_FORMAT " not found in \"%s\"",
+									sel->snapshot_id, path),
+							 errdetail("The snapshot has expired: it is still in snapshot-log but no longer in snapshots.")));
+				ereport(ERROR,
+						(errcode(ERRCODE_UNDEFINED_OBJECT),
+						 errmsg("iceberg: snapshot " INT64_FORMAT " not found in \"%s\"",
+								sel->snapshot_id, path)));
+			}
+			ice_bind_snapshot_schema(root, path, b);
+			return;
+
+		case PGC_ICE_SEL_AS_OF:
+			{
+				JsonbValue *log;
+				JsonbContainer *arr;
+				uint32		i,
+							n;
+				int64		bound;
+				bool		found = false;
+				int64		best_ts = 0;
+				int64		best_id = 0;
+
+				if (TIMESTAMP_IS_NOBEGIN(sel->as_of))
+					ereport(ERROR,
+							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							 errmsg("iceberg: no snapshot of \"%s\" is at or before -infinity",
+									path)));
+				if (TIMESTAMP_IS_NOEND(sel->as_of))
+					bound = PG_INT64_MAX;
+				else
+				{
+					/*
+					 * Whole milliseconds since the Unix epoch, floored toward
+					 * minus infinity: C's / truncates toward zero, which for an
+					 * instant before 2000 (a negative TimestampTz) would round
+					 * up by one millisecond. No multiplication, so no overflow.
+					 */
+					int64		q = sel->as_of / 1000;
+
+					if (sel->as_of % 1000 < 0)
+						q--;
+					bound = q + ((int64) (POSTGRES_EPOCH_JDATE - UNIX_EPOCH_JDATE) * SECS_PER_DAY * 1000);
+				}
+
+				log = ice_field(root, "snapshot-log");
+				if (log != NULL && log->type == jbvBinary &&
+					!JsonContainerIsArray(log->val.binary.data))
+					ereport(ERROR,
+							(errcode(ERRCODE_DATA_CORRUPTED),
+							 errmsg("iceberg: \"%s\" has a snapshot-log that is not an array",
+									path)));
+				if (log == NULL || log->type != jbvBinary ||
+					JsonContainerSize(log->val.binary.data) == 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							 errmsg("iceberg: \"%s\" has no snapshot history (snapshot-log is absent or empty)",
+									path),
+							 errhint("Read by snapshot_id or ref instead.")));
+				arr = log->val.binary.data;
+				n = JsonContainerSize(arr);
+				for (i = 0; i < n; i++)
+				{
+					JsonbValue *e = getIthJsonbValueFromContainer(arr, i);
+					int64		ts;
+					int64		sid;
+
+					CHECK_FOR_INTERRUPTS();
+					if (e == NULL || e->type != jbvBinary ||
+						!ice_num_int64(ice_field(e->val.binary.data, "timestamp-ms"), &ts) ||
+						!ice_num_int64(ice_field(e->val.binary.data, "snapshot-id"), &sid))
+						ereport(ERROR,
+								(errcode(ERRCODE_DATA_CORRUPTED),
+								 errmsg("iceberg: snapshot-log entry %u of \"%s\" lacks an integer timestamp-ms or snapshot-id",
+										i, path)));
+
+					/*
+					 * The greatest timestamp at or before the bound; on a tie
+					 * the first entry in log order (SnapshotUtil's strict >).
+					 * Log order is not time order before format v4, so "the
+					 * last entry <= bound" would be wrong. A repeated id is
+					 * legal: a rollback appends one.
+					 */
+					if (ts <= bound && (!found || ts > best_ts))
+					{
+						found = true;
+						best_ts = ts;
+						best_id = sid;
+					}
+				}
+				if (!found)
+					ereport(ERROR,
+							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							 errmsg("iceberg: no snapshot of \"%s\" is at or before the requested time",
+									path),
+							 errdetail("The earliest snapshot-log entry is later than %s.",
+									   ice_ms_text(bound))));
+				b->snapshot_id = best_id;
+				b->snap = ice_snapshot_by_id(root, path, best_id);
+				if (b->snap == NULL)
+					ereport(ERROR,
+							(errcode(ERRCODE_UNDEFINED_OBJECT),
+							 errmsg("iceberg: snapshot " INT64_FORMAT ", current at %s, has expired from \"%s\"",
+									best_id, ice_ms_text(best_ts), path),
+							 errdetail("It is in snapshot-log but no longer in snapshots; an older snapshot is not substituted.")));
+				ice_bind_snapshot_schema(root, path, b);
+				return;
+			}
+
+		case PGC_ICE_SEL_REF:
+			{
+				JsonbValue *refs = ice_field(root, "refs");
+				JsonbValue *rv = NULL;
+				JsonbValue *tv;
+				bool		is_main = strcmp(sel->ref, "main") == 0;
+				bool		branch;
+				int64		rid;
+
+				if (refs != NULL && refs->type != jbvNull &&
+					(refs->type != jbvBinary || !JsonContainerIsObject(refs->val.binary.data)))
+					ereport(ERROR,
+							(errcode(ERRCODE_DATA_CORRUPTED),
+							 errmsg("iceberg: \"%s\" has a refs field that is not an object",
+									path)));
+				if (refs != NULL && refs->type == jbvBinary)
+					rv = ice_field(refs->val.binary.data, sel->ref);
+				if (rv == NULL)
+				{
+					const char *hint;
+
+					/*
+					 * main always exists: the spec synthesizes it from
+					 * current-snapshot-id when refs is absent (format v1).
+					 * It is a branch, so it reads the current schema, and
+					 * ref => 'main' equals a read with no selector.
+					 */
+					if (is_main)
+					{
+						b->snap = cursc;
+						b->snapshot_id = cur;
+						return;
+					}
+					hint = ice_ref_hint(sel->ref);
+					ereport(ERROR,
+							(errcode(ERRCODE_UNDEFINED_OBJECT),
+							 errmsg("iceberg: ref \"%s\" not found in \"%s\"",
+									sel->ref, path),
+							 hint ? errhint("%s", hint) : 0));
+				}
+				if (rv->type != jbvBinary || !JsonContainerIsObject(rv->val.binary.data) ||
+					!ice_num_int64(ice_field(rv->val.binary.data, "snapshot-id"), &rid))
+					ereport(ERROR,
+							(errcode(ERRCODE_DATA_CORRUPTED),
+							 errmsg("iceberg: ref \"%s\" in \"%s\" has no integer snapshot-id",
+									sel->ref, path)));
+				tv = ice_field(rv->val.binary.data, "type");
+				if (tv != NULL && tv->type == jbvString && tv->val.string.len == 6 &&
+					strncmp(tv->val.string.val, "branch", 6) == 0)
+					branch = true;
+				else if (tv != NULL && tv->type == jbvString && tv->val.string.len == 3 &&
+						 strncmp(tv->val.string.val, "tag", 3) == 0)
+					branch = false;
+				else
+					ereport(ERROR,
+							(errcode(ERRCODE_DATA_CORRUPTED),
+							 errmsg("iceberg: ref \"%s\" in \"%s\" has a type other than branch or tag",
+									sel->ref, path)));
+				if (is_main && (cursc == NULL || rid != cur || !branch))
+					ereport(ERROR,
+							(errcode(ERRCODE_DATA_CORRUPTED),
+							 errmsg("iceberg: refs.main in \"%s\" disagrees with current-snapshot-id",
+									path)));
+				b->snapshot_id = rid;
+				b->snap = ice_snapshot_by_id(root, path, rid);
+				if (b->snap == NULL)
+					ereport(ERROR,
+							(errcode(ERRCODE_DATA_CORRUPTED),
+							 errmsg("iceberg: ref \"%s\" in \"%s\" points at snapshot " INT64_FORMAT ", which is not in the snapshots array",
+									sel->ref, path, rid)));
+				if (!branch)
+					ice_bind_snapshot_schema(root, path, b);
+				return;
+			}
+	}
+}
+
+/* read and parse the metadata at `path`, and resolve `sel` against it */
+static JsonbContainer *
+ice_load(const char *path, const PgColumnarObjStoreConfig *cfg,
+		 const PgColumnarIceSnapshotSel *sel, bool need_snapshot, IceBound *b)
+{
+	char	   *json = ice_slurp_text(path, cfg);
+	Jsonb	   *jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
+													   CStringGetDatum(json)));
+
+	ice_resolve(&jb->root, path, sel, need_snapshot, b);
+	return &jb->root;
+}
+
+void
+PgColumnarIcebergPinSnapshot(const char *path, const PgColumnarObjStoreConfig *cfg,
+							 const PgColumnarIceSnapshotSel *sel,
+							 PgColumnarIceSnapshotSel *out)
+{
+	IceBound	b;
+	JsonbContainer *root = ice_load(path, cfg, sel, true, &b);
+
+	memset(out, 0, sizeof(*out));
+	out->kind = PGC_ICE_SEL_PINNED;
+	out->has_snapshot = (b.snap != NULL);
+	out->snapshot_id = b.snapshot_id;
+	out->schema_current = b.schema_current;
+	out->schema_id = b.schema_id;
+
+	/*
+	 * Pin "the current schema" to its id too, so a later read of a file that
+	 * gained a newer schema cannot bind through it. A v1 table with no
+	 * current-schema-id keeps its single schema.
+	 */
+	if (b.schema_current)
+	{
+		int64		csid;
+
+		if (ice_num_int64(ice_field(root, "current-schema-id"), &csid) &&
+			ice_schema_by_id(root, csid) != NULL)
+		{
+			out->schema_current = false;
+			out->schema_id = csid;
+		}
+	}
+}
+
+/* exactly `n` decimal digits at *p, advancing it; false otherwise */
+static bool
+ice_digits(const char **p, int n, int *out)
+{
+	int			v = 0;
+	int			i;
+
+	for (i = 0; i < n; i++)
+	{
+		char		c = (*p)[i];
+
+		if (c < '0' || c > '9')
+			return false;
+		v = v * 10 + (c - '0');
+	}
+	*p += n;
+	*out = v;
+	return true;
+}
+
+bool
+PgColumnarIcebergParseAsOf(const char *s, TimestampTz *out)
+{
+	static const int dim[12] = {31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31};
+	const char *p = s;
+	int			y,
+				mo,
+				d,
+				hh,
+				mi,
+				ss = 0,
+				zh = 0,
+				zm = 0;
+	int64		frac = 0;
+	int			zsign = 0;
+	int			days_in_month;
+	int64		days;
+	int64		secs;
+
+	if (strcmp(s, "infinity") == 0)
+	{
+		TIMESTAMP_NOEND(*out);
+		return true;
+	}
+	if (!ice_digits(&p, 4, &y) || *p++ != '-' ||
+		!ice_digits(&p, 2, &mo) || *p++ != '-' ||
+		!ice_digits(&p, 2, &d))
+		return false;
+	if (*p != 'T' && *p != ' ')
+		return false;
+	p++;
+	if (!ice_digits(&p, 2, &hh) || *p++ != ':' || !ice_digits(&p, 2, &mi))
+		return false;
+	if (*p == ':')
+	{
+		p++;
+		if (!ice_digits(&p, 2, &ss))
+			return false;
+		if (*p == '.')
+		{
+			int			nd = 0;
+
+			p++;
+			while (*p >= '0' && *p <= '9')
+			{
+				if (++nd > 6)
+					return false;
+				frac = frac * 10 + (*p - '0');
+				p++;
+			}
+			if (nd == 0)
+				return false;
+			for (; nd < 6; nd++)
+				frac *= 10;
+		}
+	}
+	if (*p == 'Z')
+		p++;
+	else if (*p == '+' || *p == '-')
+	{
+		zsign = (*p == '+') ? 1 : -1;
+		p++;
+		if (!ice_digits(&p, 2, &zh))
+			return false;
+		if (*p == ':')
+		{
+			p++;
+			if (!ice_digits(&p, 2, &zm))
+				return false;
+		}
+		else if (*p >= '0' && *p <= '9')
+		{
+			if (!ice_digits(&p, 2, &zm))
+				return false;
+		}
+	}
+	else
+		return false;
+	if (*p != '\0')
+		return false;
+
+	/* field ranges; the Gregorian calendar */
+	if (y < 1 || mo < 1 || mo > 12)
+		return false;
+	days_in_month = dim[mo - 1];
+	if (mo == 2 && y % 4 == 0 && (y % 100 != 0 || y % 400 == 0))
+		days_in_month = 29;
+	if (d < 1 || d > days_in_month || hh > 23 || mi > 59 || ss > 59 ||
+		zm > 59 || zh * MINS_PER_HOUR + zm > 15 * MINS_PER_HOUR)
+		return false;
+
+	/* the instant: local fields minus the offset east of UTC; no GUC is read */
+	days = (int64) date2j(y, mo, d) - POSTGRES_EPOCH_JDATE;
+	secs = ((days * HOURS_PER_DAY + hh) * MINS_PER_HOUR + mi) * SECS_PER_MINUTE + ss;
+	secs -= (int64) zsign * (zh * SECS_PER_HOUR + zm * SECS_PER_MINUTE);
+	*out = secs * USECS_PER_SEC + frac;
+	return true;
+}
+
+void
+PgColumnarIcebergSelFromArg(FunctionCallInfo fcinfo, int argno,
+							PgColumnarIceSelKind kind, PgColumnarIceSnapshotSel *sel)
+{
+	static const char *const names[] = {"", "snapshot_id", "as_of", "ref", ""};
+
+	memset(sel, 0, sizeof(*sel));
+	sel->kind = kind;
+	if (PG_ARGISNULL(argno))
+		ereport(ERROR,
+				(errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+				 errmsg("iceberg: the %s selector must not be null", names[kind]),
+				 errhint("Omit the selector to read the current snapshot.")));
+	switch (kind)
+	{
+		case PGC_ICE_SEL_SNAPSHOT_ID:
+			sel->snapshot_id = PG_GETARG_INT64(argno);
+			break;
+		case PGC_ICE_SEL_AS_OF:
+			sel->as_of = PG_GETARG_TIMESTAMPTZ(argno);
+			break;
+		case PGC_ICE_SEL_REF:
+			sel->ref = text_to_cstring(PG_GETARG_TEXT_PP(argno));
+			break;
+		default:
+			elog(ERROR, "unexpected selector kind %d", (int) kind);
+	}
+}
+
+/* errcontext for a read inside one resolved snapshot */
+static void
+ice_snapshot_errcontext(void *arg)
+{
+	errcontext("while reading Iceberg snapshot " INT64_FORMAT, *(int64 *) arg);
 }
 
 /* the directory portion of a path (everything before the last '/'), palloc'd */
@@ -879,43 +1538,16 @@ ice_open_path(const char *recorded_root, const char *actual_root_real,
 	return out;
 }
 
-PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_current_snapshot);
-
-/*
- * pgcolumnar.iceberg_current_snapshot(metadata_path text)
- *
- * Parse an Iceberg table metadata.json and return the current snapshot it
- * declares: the snapshot whose "snapshot-id" equals "current-snapshot-id".
- * Zero rows when the table has no current snapshot (the field is absent, JSON
- * null, or -1). Raises when the file is not Iceberg table metadata, or when
- * the declared current snapshot is not present in the snapshots array.
- */
-Datum
-pgcolumnar_iceberg_current_snapshot(PG_FUNCTION_ARGS)
+/* the seven iceberg_current_snapshot columns of snapshot `sc` (id `sid`) */
+static void
+ice_snapshot_row(JsonbContainer *sc, int64 sid, const char *path,
+				 Datum *values, bool *nulls)
 {
-	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(0));
-	TupleDesc	tupdesc;
-	Tuplestorestate *tupstore;
-	char	   *json;
-	Jsonb	   *jb;
-	JsonbContainer *sc;
 	JsonbValue *v;
-	int64		cur;
 	int64		num;
-	Datum		values[ICE_SNAP_NCOLS];
-	bool		nulls[ICE_SNAP_NCOLS];
+	int64		cur = sid;
 
-	tupstore = ice_srf_begin(fcinfo, &tupdesc);
-
-	json = ice_slurp_text(path, NULL);	/* introspection: ambient creds */
-	/* jsonb_in raises a clean 22P02 on malformed JSON */
-	jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(json)));
-
-	sc = ice_current_snapshot(&jb->root, path, &cur);
-	if (sc == NULL)
-		return (Datum) 0;		/* no current snapshot -> zero rows */
-
-	memset(nulls, false, sizeof(nulls));
+	memset(nulls, false, sizeof(bool) * ICE_SNAP_NCOLS);
 
 	values[0] = Int64GetDatum(cur);							/* snapshot_id */
 
@@ -957,7 +1589,263 @@ pgcolumnar_iceberg_current_snapshot(PG_FUNCTION_ARGS)
 	else
 		nulls[6] = true;
 
+}
+
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_current_snapshot);
+
+/*
+ * pgcolumnar.iceberg_current_snapshot(metadata_path text)
+ *
+ * Parse an Iceberg table metadata.json and return the current snapshot it
+ * declares: the snapshot whose "snapshot-id" equals "current-snapshot-id".
+ * Zero rows when the table has no current snapshot (the field is absent, JSON
+ * null, or -1). Raises when the file is not Iceberg table metadata, or when
+ * the declared current snapshot is not present in the snapshots array.
+ */
+Datum
+pgcolumnar_iceberg_current_snapshot(PG_FUNCTION_ARGS)
+{
+	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	TupleDesc	tupdesc;
+	Tuplestorestate *tupstore;
+	char	   *json;
+	Jsonb	   *jb;
+	JsonbContainer *sc;
+	int64		cur;
+	Datum		values[ICE_SNAP_NCOLS];
+	bool		nulls[ICE_SNAP_NCOLS];
+
+	tupstore = ice_srf_begin(fcinfo, &tupdesc);
+
+	json = ice_slurp_text(path, NULL);	/* introspection: ambient creds */
+	/* jsonb_in raises a clean 22P02 on malformed JSON */
+	jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(json)));
+
+	sc = ice_current_snapshot(&jb->root, path, &cur);
+	if (sc == NULL)
+		return (Datum) 0;		/* no current snapshot -> zero rows */
+
+	ice_snapshot_row(sc, cur, path, values, nulls);
 	tuplestore_putvalues(tupstore, tupdesc, values, nulls);
+	return (Datum) 0;
+}
+
+/* hash entry for the snapshot ids snapshot-log names */
+typedef struct IceIdEntry
+{
+	int64		id;
+}			IceIdEntry;
+
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_snapshots);
+
+/*
+ * pgcolumnar.iceberg_snapshots(metadata_path text) (#2113)
+ *
+ * Every snapshot in the metadata's snapshots array, one row each in array order:
+ * the iceberg_current_snapshot columns, plus is_current and in_snapshot_log. A
+ * branch commit is in snapshots but not in snapshot-log, which is why an as_of
+ * read never lands on one.
+ */
+Datum
+pgcolumnar_iceberg_snapshots(PG_FUNCTION_ARGS)
+{
+	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	TupleDesc	tupdesc;
+	Tuplestorestate *tupstore;
+	Jsonb	   *jb;
+	JsonbContainer *root;
+	JsonbContainer *arr;
+	JsonbValue *log;
+	HTAB	   *logids;
+	HASHCTL		hctl;
+	int64		cur = -1;
+	uint32		i,
+				n;
+
+	tupstore = ice_srf_begin(fcinfo, &tupdesc);
+	jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
+											CStringGetDatum(ice_slurp_text(path, NULL))));
+	root = &jb->root;
+	if (ice_current_snapshot(root, path, &cur) == NULL)
+		cur = -1;
+
+	/* the ids snapshot-log names: one hash entry per log element */
+	memset(&hctl, 0, sizeof(hctl));
+	hctl.keysize = sizeof(int64);
+	hctl.entrysize = sizeof(IceIdEntry);
+	hctl.hcxt = CurrentMemoryContext;
+	logids = hash_create("pgcolumnar iceberg_snapshots log", 64, &hctl,
+						 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	log = ice_field(root, "snapshot-log");
+	if (log != NULL && log->type == jbvBinary &&
+		JsonContainerIsArray(log->val.binary.data))
+	{
+		n = JsonContainerSize(log->val.binary.data);
+		for (i = 0; i < n; i++)
+		{
+			JsonbValue *e = getIthJsonbValueFromContainer(log->val.binary.data, i);
+			int64		sid;
+
+			CHECK_FOR_INTERRUPTS();
+			if (e != NULL && e->type == jbvBinary &&
+				ice_num_int64(ice_field(e->val.binary.data, "snapshot-id"), &sid))
+				(void) hash_search(logids, &sid, HASH_ENTER, NULL);
+		}
+	}
+
+	arr = ice_snapshots_array(root, path);
+	n = arr ? JsonContainerSize(arr) : 0;
+	for (i = 0; i < n; i++)
+	{
+		JsonbValue *s = getIthJsonbValueFromContainer(arr, i);
+		Datum		values[ICE_SNAP_NCOLS + 2];
+		bool		nulls[ICE_SNAP_NCOLS + 2];
+		int64		sid;
+
+		CHECK_FOR_INTERRUPTS();
+		if (s == NULL || s->type != jbvBinary ||
+			!ice_num_int64(ice_field(s->val.binary.data, "snapshot-id"), &sid))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("iceberg: snapshot %u of \"%s\" has no integer snapshot-id",
+							i, path)));
+		ice_snapshot_row(s->val.binary.data, sid, path, values, nulls);
+		values[ICE_SNAP_NCOLS] = BoolGetDatum(sid == cur);
+		nulls[ICE_SNAP_NCOLS] = false;
+		values[ICE_SNAP_NCOLS + 1] =
+			BoolGetDatum(hash_search(logids, &sid, HASH_FIND, NULL) != NULL);
+		nulls[ICE_SNAP_NCOLS + 1] = false;
+		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
+	}
+	return (Datum) 0;
+}
+
+#define ICE_REF_NCOLS 6
+
+/* one iceberg_refs row; validates the ref as resolution does */
+static void
+ice_ref_row(Tuplestorestate *tupstore, TupleDesc tupdesc, const char *path,
+			const char *name, int namelen, JsonbValue *rv)
+{
+	Datum		values[ICE_REF_NCOLS];
+	bool		nulls[ICE_REF_NCOLS];
+	JsonbValue *tv;
+	int64		num;
+	static const char *const opt[] = {"max-ref-age-ms", "min-snapshots-to-keep",
+	"max-snapshot-age-ms"};
+	int			k;
+
+	if (rv->type != jbvBinary || !JsonContainerIsObject(rv->val.binary.data) ||
+		!ice_num_int64(ice_field(rv->val.binary.data, "snapshot-id"), &num))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: ref \"%.*s\" in \"%s\" has no integer snapshot-id",
+						namelen, name, path)));
+	tv = ice_field(rv->val.binary.data, "type");
+	if (tv == NULL || tv->type != jbvString ||
+		!((tv->val.string.len == 6 && strncmp(tv->val.string.val, "branch", 6) == 0) ||
+		  (tv->val.string.len == 3 && strncmp(tv->val.string.val, "tag", 3) == 0)))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: ref \"%.*s\" in \"%s\" has a type other than branch or tag",
+						namelen, name, path)));
+	memset(nulls, false, sizeof(nulls));
+	values[0] = PointerGetDatum(cstring_to_text_with_len(name, namelen));
+	values[1] = PointerGetDatum(cstring_to_text_with_len(tv->val.string.val,
+														 tv->val.string.len));
+	values[2] = Int64GetDatum(num);
+	for (k = 0; k < 3; k++)
+	{
+		JsonbValue *ov = ice_field(rv->val.binary.data, opt[k]);
+
+		if (ov == NULL || ov->type == jbvNull)
+		{
+			nulls[3 + k] = true;
+			continue;
+		}
+		if (!ice_num_int64(ov, &num) ||
+			(k == 1 && (num < PG_INT32_MIN || num > PG_INT32_MAX)))
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("iceberg: ref \"%.*s\" in \"%s\" has a %s that is not an integer in range",
+							namelen, name, path, opt[k])));
+		values[3 + k] = (k == 1) ? Int32GetDatum((int32) num) : Int64GetDatum(num);
+	}
+	tuplestore_putvalues(tupstore, tupdesc, values, nulls);
+}
+
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_refs);
+
+/*
+ * pgcolumnar.iceberg_refs(metadata_path text) (#2113)
+ *
+ * The table's branches and tags, one row each: name, type, snapshot_id and the
+ * three retention properties. main is synthesized from current-snapshot-id when
+ * refs has no main entry (a format v1 table has no refs at all), as resolution
+ * does.
+ */
+Datum
+pgcolumnar_iceberg_refs(PG_FUNCTION_ARGS)
+{
+	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(0));
+	TupleDesc	tupdesc;
+	Tuplestorestate *tupstore;
+	Jsonb	   *jb;
+	JsonbContainer *root;
+	JsonbValue *refs;
+	bool		saw_main = false;
+	int64		cur = -1;
+	bool		has_cur;
+
+	tupstore = ice_srf_begin(fcinfo, &tupdesc);
+	jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
+											CStringGetDatum(ice_slurp_text(path, NULL))));
+	root = &jb->root;
+	has_cur = (ice_current_snapshot(root, path, &cur) != NULL);
+	refs = ice_field(root, "refs");
+	if (refs != NULL && refs->type != jbvNull &&
+		(refs->type != jbvBinary || !JsonContainerIsObject(refs->val.binary.data)))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: \"%s\" has a refs field that is not an object",
+						path)));
+	if (refs != NULL && refs->type == jbvBinary)
+	{
+		JsonbIterator *it = JsonbIteratorInit(refs->val.binary.data);
+		JsonbValue	v;
+		JsonbIteratorToken tok;
+		char	   *key = NULL;
+		int			keylen = 0;
+
+		while ((tok = JsonbIteratorNext(&it, &v, true)) != WJB_DONE)
+		{
+			CHECK_FOR_INTERRUPTS();
+			if (tok == WJB_KEY)
+			{
+				key = pnstrdup(v.val.string.val, v.val.string.len);
+				keylen = v.val.string.len;
+			}
+			else if (tok == WJB_VALUE && key != NULL)
+			{
+				if (keylen == 4 && strncmp(key, "main", 4) == 0)
+					saw_main = true;
+				ice_ref_row(tupstore, tupdesc, path, key, keylen, &v);
+				key = NULL;
+			}
+		}
+	}
+	if (!saw_main && has_cur)
+	{
+		Datum		values[ICE_REF_NCOLS];
+		bool		nulls[ICE_REF_NCOLS];
+
+		memset(nulls, true, sizeof(nulls));
+		values[0] = PointerGetDatum(cstring_to_text("main"));
+		values[1] = PointerGetDatum(cstring_to_text("branch"));
+		values[2] = Int64GetDatum(cur);
+		nulls[0] = nulls[1] = nulls[2] = false;
+		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
+	}
 	return (Datum) 0;
 }
 
@@ -975,9 +1863,10 @@ typedef void (*IceDataFileCb) (void *ctx, PgColumnarAvroManifestEntry *e,
 							   const char *mdpath, int64 snapshot_id);
 
 /*
- * Walk the current snapshot's live entries and hand each to `cb`. Resolves the
- * snapshot from an already-parsed metadata.json `root` (so the file is read and
- * parsed once per call), reads its manifest list and each manifest (opening both
+ * Walk the live entries of the snapshot `bound` resolved (#2113; the current
+ * one without a selector) and hand each to `cb`. Takes the already-parsed
+ * metadata.json `root` (so the file is read and parsed once per call), reads the
+ * snapshot's manifest list and each manifest (opening both
  * through ice_open_path's path boundary).
  *
  * Removed entries (status 2) are skipped in both modes. When `collect_deletes`
@@ -986,15 +1875,16 @@ typedef void (*IceDataFileCb) (void *ctx, PgColumnarAvroManifestEntry *e,
  * equality-delete (content 2) entries are passed to `cb` alongside data entries
  * (content 0). Either way a manifest content, entry content or entry status
  * outside the spec is refused as corrupt metadata (XX001). Does nothing when
- * there is no current snapshot.
+ * the bound has no snapshot.
  */
 static void
-ice_walk_data_files(const char *path, JsonbContainer *root,
+ice_walk_data_files(const char *path, JsonbContainer *root, const IceBound *bound,
 					bool collect_deletes, IceDataFileCb cb, void *ctx,
 					const PgColumnarObjStoreConfig *cfg)
 {
 	JsonbContainer *sc;
 	int64		cur;
+	ErrorContextCallback errcb;
 	const char *recorded_root;
 	char	   *actual_root;
 	char	   *ml_path;
@@ -1004,9 +1894,18 @@ ice_walk_data_files(const char *path, JsonbContainer *root,
 	int			nmf;
 	int			mi;
 
-	sc = ice_current_snapshot(root, path, &cur);
+	Assert(bound->resolved);
+	sc = bound->snap;
+	cur = bound->snapshot_id;
 	if (sc == NULL)
-		return;					/* no current snapshot -> no data files */
+		return;					/* no snapshot -> no data files */
+
+	/* name the snapshot in any error below: under time travel it need not be
+	 * the current one, and a garbage-collected manifest list is its usual end */
+	errcb.callback = ice_snapshot_errcontext;
+	errcb.arg = &cur;
+	errcb.previous = error_context_stack;
+	error_context_stack = &errcb;
 
 	/* the recorded table root, and where the table actually sits now. For a
 	 * local table the actual root is resolved with realpath once here so the
@@ -1184,6 +2083,7 @@ ice_walk_data_files(const char *path, JsonbContainer *root,
 	}
 
 	pfree(mlbuf);
+	error_context_stack = errcb.previous;
 }
 
 /* iceberg_data_files callback: emit one row (path, format, record count,
@@ -1242,18 +2142,63 @@ PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_data_files);
  * is a data file this snapshot took out, such as the file a copy-on-write delete
  * rewrote. It is not live, so it is skipped: neither listed nor refused (#1791).
  */
-Datum
-pgcolumnar_iceberg_data_files(PG_FUNCTION_ARGS)
+static Datum
+ice_data_files(FunctionCallInfo fcinfo, const PgColumnarIceSnapshotSel *sel)
 {
 	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	IceListCtx	ctx;
-	Jsonb	   *jb;
+	IceBound	b;
+	JsonbContainer *root;
 
 	ctx.tupstore = ice_srf_begin(fcinfo, &ctx.tupdesc);
-	jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-											CStringGetDatum(ice_slurp_text(path, NULL))));
-	ice_walk_data_files(path, &jb->root, false, ice_list_cb, &ctx, NULL);
+	root = ice_load(path, NULL, sel, true, &b);
+	ice_walk_data_files(path, root, &b, false, ice_list_cb, &ctx, NULL);
 	return (Datum) 0;
+}
+
+Datum
+pgcolumnar_iceberg_data_files(PG_FUNCTION_ARGS)
+{
+	return ice_data_files(fcinfo, NULL);
+}
+
+/*
+ * The time-travel overloads (#2113): iceberg_data_files(metadata_path, snapshot_id
+ * bigint | as_of timestamptz | ref text). Not STRICT, so that a NULL selector is
+ * refused (22004) rather than quietly returning zero rows; a NULL path still
+ * returns zero rows, as the STRICT one-argument form does.
+ */
+static Datum
+ice_data_files_sel(FunctionCallInfo fcinfo, PgColumnarIceSelKind kind)
+{
+	PgColumnarIceSnapshotSel sel;
+
+	if (PG_ARGISNULL(0))
+		return ice_srf_none(fcinfo);
+	PgColumnarIcebergSelFromArg(fcinfo, 1, kind, &sel);
+	return ice_data_files(fcinfo, &sel);
+}
+
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_data_files_snapshot_id);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_data_files_as_of);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_data_files_ref);
+
+Datum
+pgcolumnar_iceberg_data_files_snapshot_id(PG_FUNCTION_ARGS)
+{
+	return ice_data_files_sel(fcinfo, PGC_ICE_SEL_SNAPSHOT_ID);
+}
+
+Datum
+pgcolumnar_iceberg_data_files_as_of(PG_FUNCTION_ARGS)
+{
+	return ice_data_files_sel(fcinfo, PGC_ICE_SEL_AS_OF);
+}
+
+Datum
+pgcolumnar_iceberg_data_files_ref(PG_FUNCTION_ARGS)
+{
+	return ice_data_files_sel(fcinfo, PGC_ICE_SEL_REF);
 }
 
 /* Sum the live data files' record counts for a row estimate. Delete files are
@@ -1276,35 +2221,59 @@ ice_estimate_cb(void *ctx, PgColumnarAvroManifestEntry *e,
 }
 
 /*
- * A planner row estimate for the current snapshot: the sum of the live data
+ * A planner row estimate for the selected (by default the current) snapshot: the sum of the live data
  * files' record counts, read from the manifests. Zero for a table with no
  * current snapshot. Used by the foreign-data wrapper's GetForeignRelSize in
  * place of a constant guess.
  */
 int64
-PgColumnarIcebergEstimateRows(const char *path)
+PgColumnarIcebergEstimateRows(const char *path, const PgColumnarIceSnapshotSel *sel)
 {
-	Jsonb	   *jb;
+	IceBound	b;
+	JsonbContainer *root = ice_load(path, NULL, sel, true, &b);
 	int64		total = 0;
 
-	jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-											CStringGetDatum(ice_slurp_text(path, NULL))));
-	ice_walk_data_files(path, &jb->root, true, ice_estimate_cb, &total, NULL);
+	ice_walk_data_files(path, root, &b, true, ice_estimate_cb, &total, NULL);
 	return total;
 }
 
 /*
- * Locate the "fields" array of the table's current schema in a parsed
- * metadata.json: the entry of "schemas" whose "schema-id" equals
+ * Locate the "fields" array of the bound schema in a parsed metadata.json: the
+ * schema a time-travel selector resolved (see ice_resolve), or else the table's
+ * current schema, the entry of "schemas" whose "schema-id" equals
  * "current-schema-id", or the v1 single top-level "schema" object.
  */
 static JsonbContainer *
-ice_current_schema_fields(JsonbContainer *root, const char *path)
+ice_bound_schema_fields(JsonbContainer *root, const char *path, const IceBound *b)
 {
 	JsonbValue *schemas = ice_field(root, "schemas");
 	JsonbValue *curid = ice_field(root, "current-schema-id");
 	JsonbValue *fields = NULL;
 	int64		want;
+
+	/*
+	 * A time-travel read binds the schema its selector resolved (#2113). Only
+	 * that schema: never a union of schemas, never a fallback by name to the
+	 * current one, so a dropped column binds and a column added later is 42703.
+	 */
+	if (b != NULL && !b->schema_current)
+	{
+		JsonbContainer *sch = ice_schema_by_id(root, b->schema_id);
+
+		if (sch == NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("iceberg: schema-id " INT64_FORMAT " is not in the schemas array of \"%s\"",
+							b->schema_id, path)));
+		fields = ice_field(sch, "fields");
+		if (fields == NULL || fields->type != jbvBinary ||
+			!JsonContainerIsArray(fields->val.binary.data))
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("iceberg: schema " INT64_FORMAT " of \"%s\" has no fields",
+							b->schema_id, path)));
+		return fields->val.binary.data;
+	}
 
 	if (schemas != NULL && schemas->type == jbvBinary &&
 		JsonContainerIsArray(schemas->val.binary.data) &&
@@ -1785,11 +2754,11 @@ ice_nest_column(JsonbContainer *f, int fid, Form_pg_attribute att, bool needed)
  */
 static int *
 ice_field_ids_for_columns(JsonbContainer *root, TupleDesc tupdesc,
-						  const char *path, int *nout, const bool *needTop,
-						  PgColumnarNestSpec ***nested_out)
+						  const char *path, const IceBound *bound, int *nout,
+						  const bool *needTop, PgColumnarNestSpec ***nested_out)
 {
 	PgColumnarNestSpec **nested;
-	JsonbContainer *fieldsc = ice_current_schema_fields(root, path);
+	JsonbContainer *fieldsc = ice_bound_schema_fields(root, path, bound);
 	uint32		nf = JsonContainerSize(fieldsc);
 	int			natts = tupdesc->natts;
 	int		   *ids;
@@ -1843,8 +2812,10 @@ ice_field_ids_for_columns(JsonbContainer *root, TupleDesc tupdesc,
 		if (found < 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_UNDEFINED_COLUMN),
-					 errmsg("iceberg: output column \"%s\" is not a field in the table's current schema",
-							nm)));
+					 errmsg("iceberg: output column \"%s\" is not a field in the %s",
+							nm, bound != NULL && !bound->schema_current
+							? "schema of the snapshot being read"
+							: "table's current schema")));
 		ids[(*nout)++] = found;
 	}
 	*nested_out = nested;
@@ -1994,15 +2965,14 @@ ice_field_prunes_as_column_type(JsonbContainer *fieldsc, uint32 nf,
  */
 void
 PgColumnarIcebergIdentityPartMap(const char *path,
+								 const PgColumnarIceSnapshotSel *sel,
 								 const PgColumnarObjStoreConfig *cfg,
 								 TupleDesc tupdesc,
 								 int **out_attno, int *out_npos, int32 *out_specid)
 {
-	char	   *json = ice_slurp_text(path, cfg);
-	Jsonb	   *jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-													   CStringGetDatum(json)));
-	JsonbContainer *root = &jb->root;
-	JsonbContainer *fieldsc = ice_current_schema_fields(root, path);
+	IceBound	bound;
+	JsonbContainer *root = ice_load(path, cfg, sel, false, &bound);
+	JsonbContainer *fieldsc = ice_bound_schema_fields(root, path, &bound);
 	uint32		nf = JsonContainerSize(fieldsc);
 	JsonbValue *specs;
 	JsonbContainer *specfields = NULL;
@@ -2094,15 +3064,13 @@ PgColumnarIcebergIdentityPartMap(const char *path,
  * different spec_id must not be pruned with this map (the caller checks spec id).
  */
 void
-PgColumnarIcebergBucketMap(const char *path, const PgColumnarObjStoreConfig *cfg,
+PgColumnarIcebergBucketMap(const char *path, const PgColumnarIceSnapshotSel *sel, const PgColumnarObjStoreConfig *cfg,
 						   TupleDesc tupdesc, int **out_pos, int **out_attno,
 						   int **out_n, int *out_count, int32 *out_specid)
 {
-	char	   *json = ice_slurp_text(path, cfg);
-	Jsonb	   *jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-													   CStringGetDatum(json)));
-	JsonbContainer *root = &jb->root;
-	JsonbContainer *fieldsc = ice_current_schema_fields(root, path);
+	IceBound	bound;
+	JsonbContainer *root = ice_load(path, cfg, sel, false, &bound);
+	JsonbContainer *fieldsc = ice_bound_schema_fields(root, path, &bound);
 	uint32		nf = JsonContainerSize(fieldsc);
 	JsonbValue *specs;
 	JsonbContainer *specfields = NULL;
@@ -2218,15 +3186,13 @@ PgColumnarIcebergBucketMap(const char *path, const PgColumnarObjStoreConfig *cfg
  * *out_count fields; *out_specid the current spec id.
  */
 void
-PgColumnarIcebergTruncateMap(const char *path, const PgColumnarObjStoreConfig *cfg,
+PgColumnarIcebergTruncateMap(const char *path, const PgColumnarIceSnapshotSel *sel, const PgColumnarObjStoreConfig *cfg,
 							 TupleDesc tupdesc, int **out_pos, int **out_attno,
 							 int **out_w, int *out_count, int32 *out_specid)
 {
-	char	   *json = ice_slurp_text(path, cfg);
-	Jsonb	   *jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-													   CStringGetDatum(json)));
-	JsonbContainer *root = &jb->root;
-	JsonbContainer *fieldsc = ice_current_schema_fields(root, path);
+	IceBound	bound;
+	JsonbContainer *root = ice_load(path, cfg, sel, false, &bound);
+	JsonbContainer *fieldsc = ice_bound_schema_fields(root, path, &bound);
 	uint32		nf = JsonContainerSize(fieldsc);
 	JsonbValue *specs;
 	JsonbContainer *specfields = NULL;
@@ -2335,15 +3301,13 @@ PgColumnarIcebergTruncateMap(const char *path, const PgColumnarObjStoreConfig *c
  * cell is the day as an int (days since the 1970 epoch), one date per file.
  */
 void
-PgColumnarIcebergDayMap(const char *path, const PgColumnarObjStoreConfig *cfg,
+PgColumnarIcebergDayMap(const char *path, const PgColumnarIceSnapshotSel *sel, const PgColumnarObjStoreConfig *cfg,
 						TupleDesc tupdesc, int **out_pos, int **out_attno,
 						int *out_count, int32 *out_specid)
 {
-	char	   *json = ice_slurp_text(path, cfg);
-	Jsonb	   *jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-													   CStringGetDatum(json)));
-	JsonbContainer *root = &jb->root;
-	JsonbContainer *fieldsc = ice_current_schema_fields(root, path);
+	IceBound	bound;
+	JsonbContainer *root = ice_load(path, cfg, sel, false, &bound);
+	JsonbContainer *fieldsc = ice_bound_schema_fields(root, path, &bound);
 	uint32		nf = JsonContainerSize(fieldsc);
 	JsonbValue *specs;
 	JsonbContainer *specfields = NULL;
@@ -2446,16 +3410,14 @@ PgColumnarIcebergDayMap(const char *path, const PgColumnarObjStoreConfig *cfg,
  * converted in the session zone (#1706).
  */
 void
-PgColumnarIcebergTemporalMap(const char *path, const PgColumnarObjStoreConfig *cfg,
+PgColumnarIcebergTemporalMap(const char *path, const PgColumnarIceSnapshotSel *sel, const PgColumnarObjStoreConfig *cfg,
 							 TupleDesc tupdesc, const char *transform,
 							 int **out_pos, int **out_attno, int *out_count,
 							 int32 *out_specid)
 {
-	char	   *json = ice_slurp_text(path, cfg);
-	Jsonb	   *jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-													   CStringGetDatum(json)));
-	JsonbContainer *root = &jb->root;
-	JsonbContainer *fieldsc = ice_current_schema_fields(root, path);
+	IceBound	bound;
+	JsonbContainer *root = ice_load(path, cfg, sel, false, &bound);
+	JsonbContainer *fieldsc = ice_bound_schema_fields(root, path, &bound);
 	uint32		nf = JsonContainerSize(fieldsc);
 	int			trlen = (int) strlen(transform);
 	JsonbValue *specs;
@@ -2562,13 +3524,13 @@ PgColumnarIcebergTemporalMap(const char *path, const PgColumnarObjStoreConfig *c
  */
 int *
 PgColumnarIcebergColumnFieldIds(const char *path,
+								const PgColumnarIceSnapshotSel *sel,
 								const PgColumnarObjStoreConfig *cfg,
 								TupleDesc tupdesc)
 {
-	char	   *json = ice_slurp_text(path, cfg);
-	Jsonb	   *jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-													   CStringGetDatum(json)));
-	JsonbContainer *fieldsc = ice_current_schema_fields(&jb->root, path);
+	IceBound	bound;
+	JsonbContainer *root = ice_load(path, cfg, sel, false, &bound);
+	JsonbContainer *fieldsc = ice_bound_schema_fields(root, path, &bound);
 	uint32		nf = JsonContainerSize(fieldsc);
 	int		   *out = (int *) palloc0(sizeof(int) * Max(tupdesc->natts, 1));
 	int			a;
@@ -2703,13 +3665,13 @@ ice_nest_leaf_type_refused(const char *ictype, int ilen, Oid typid,
  */
 void
 PgColumnarIcebergCheckColumnTypes(const char *path,
+								  const PgColumnarIceSnapshotSel *sel,
 								  const PgColumnarObjStoreConfig *cfg,
 								  TupleDesc tupdesc, const char *relname)
 {
-	char	   *json = ice_slurp_text(path, cfg);
-	Jsonb	   *jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-													   CStringGetDatum(json)));
-	JsonbContainer *fieldsc = ice_current_schema_fields(&jb->root, path);
+	IceBound	bound;
+	JsonbContainer *root = ice_load(path, cfg, sel, false, &bound);
+	JsonbContainer *fieldsc = ice_bound_schema_fields(root, path, &bound);
 	uint32		nf = JsonContainerSize(fieldsc);
 	int			a;
 
@@ -3225,6 +4187,7 @@ typedef struct IceScanCtx
 	List	   *data;			/* IceEntry* content 0 */
 	List	   *posdel;			/* IceEntry* content 1 */
 	List	   *eqdel;			/* IceEntry* content 2 */
+	const IceBound *bound;		/* the snapshot and schema being read (#2113) */
 }			IceScanCtx;
 
 static void
@@ -3672,9 +4635,9 @@ ice_spec_is_partitioned(JsonbContainer *root, int32 spec_id, const char *path)
  */
 static Oid
 ice_eq_col_type(JsonbContainer *root, int32 fid, const char *path,
-				const char **fname)
+				const IceBound *bound, const char **fname)
 {
-	JsonbContainer *fieldsc = ice_current_schema_fields(root, path);
+	JsonbContainer *fieldsc = ice_bound_schema_fields(root, path, bound);
 	uint32		nf = JsonContainerSize(fieldsc);
 	uint32		j;
 
@@ -3892,7 +4855,7 @@ ice_read_eq_deletes(IceScanCtx *c, JsonbContainer *root, const char *path,
 		{
 			const char *fname = NULL;
 
-			E->types[i] = ice_eq_col_type(root, E->ids[i], path, &fname);
+			E->types[i] = ice_eq_col_type(root, E->ids[i], path, c->bound, &fname);
 			get_typlenbyval(E->types[i], &E->typlen[i], &E->typbyval[i]);
 			E->tc[i] = lookup_type_cache(E->types[i],
 										 TYPECACHE_EQ_OPR_FINFO |
@@ -4209,15 +5172,16 @@ ice_eq_probe(IceScanCtx *c, IceEntry *d, List *elig,
  * definition list; the rows land in a materialize-mode tuplestore on `rsinfo`.
  */
 int64
-PgColumnarIcebergScanCore(const char *path, TupleDesc tupdesc,
+PgColumnarIcebergScanCore(const char *path, const PgColumnarIceSnapshotSel *sel,
+						  TupleDesc tupdesc,
 						  const PgColumnarObjStoreConfig *cfg,
 						  Tuplestorestate *tupstore,
 						  PgColumnarIceFileFilter filter, void *filterarg,
 						  const bool *needTop, const char *caller)
 {
 	IceScanCtx	ctx;
-	char	   *json;
-	Jsonb	   *jb;
+	IceBound	bound;
+	JsonbContainer *root;
 	int		   *field_ids;
 	int			nfield;
 	PgColumnarNestSpec **nested;
@@ -4231,12 +5195,13 @@ PgColumnarIcebergScanCore(const char *path, TupleDesc tupdesc,
 	ctx.needTop = needTop;
 	ctx.caller = caller;
 
-	/* map output column names -> field ids via the table's current schema */
-	json = ice_slurp_text(path, cfg);
-	jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(json)));
-	field_ids = ice_field_ids_for_columns(&jb->root, tupdesc, path, &nfield,
+	/* resolve the snapshot once, then map output column names -> field ids via
+	 * the schema it binds (the current schema without a selector) */
+	root = ice_load(path, cfg, sel, true, &bound);
+	ctx.bound = &bound;
+	field_ids = ice_field_ids_for_columns(root, tupdesc, path, &bound, &nfield,
 										  needTop, &nested);
-	ice_name_mapping(&jb->root, path, &ctx.nm_names, &ctx.nm_ids, &ctx.nm_count);
+	ice_name_mapping(root, path, &ctx.nm_names, &ctx.nm_ids, &ctx.nm_count);
 
 	ctx.tupstore = tupstore;
 	ctx.tupdesc = tupdesc;
@@ -4256,7 +5221,7 @@ PgColumnarIcebergScanCore(const char *path, TupleDesc tupdesc,
 
 	/* pass 1: collect the snapshot's data and delete entries (reuse the
 	 * metadata already parsed for the schema, so the file is read once) */
-	ice_walk_data_files(path, &jb->root, true, ice_scan_cb, &ctx, cfg);
+	ice_walk_data_files(path, root, &bound, true, ice_scan_cb, &ctx, cfg);
 
 	/* pruning: a caller-supplied filter may skip a whole data file whose
 	 * partition value or column bounds cannot match the scan's predicate
@@ -4299,7 +5264,7 @@ PgColumnarIcebergScanCore(const char *path, TupleDesc tupdesc,
 
 		/* the format-version VALUE gates v3 deletion vectors; its presence
 		 * was already required when the snapshot was resolved */
-		if (!ice_num_int64(ice_field(&jb->root, "format-version"), &fmtver))
+		if (!ice_num_int64(ice_field(root, "format-version"), &fmtver))
 			ereport(ERROR,
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("iceberg: \"%s\" has a non-numeric format-version",
@@ -4307,7 +5272,7 @@ PgColumnarIcebergScanCore(const char *path, TupleDesc tupdesc,
 		dvdels = ice_read_dvs(&ctx, fmtver);
 		foreach(lc, ctx.data)
 			min_data_seq = Min(min_data_seq, ((IceEntry *) lfirst(lc))->seq);
-		eqdels = ice_read_eq_deletes(&ctx, &jb->root, path, min_data_seq);
+		eqdels = ice_read_eq_deletes(&ctx, root, path, min_data_seq);
 	}
 
 	/* pass 2: read each data file, skipping the positions its deletes drop */
@@ -4510,7 +5475,8 @@ PgColumnarIcebergScanCore(const char *path, TupleDesc tupdesc,
  * materialize-mode tuplestore on rsinfo. Thin wrapper over the filtered core.
  */
 void
-PgColumnarIcebergScanInto(const char *path, TupleDesc tupdesc,
+PgColumnarIcebergScanInto(const char *path, const PgColumnarIceSnapshotSel *sel,
+						  TupleDesc tupdesc,
 						  ReturnSetInfo *rsinfo,
 						  const PgColumnarObjStoreConfig *cfg,
 						  const char *caller)
@@ -4527,8 +5493,8 @@ PgColumnarIcebergScanInto(const char *path, TupleDesc tupdesc,
 	rsinfo->setDesc = outdesc;
 	MemoryContextSwitchTo(oldcxt);
 
-	(void) PgColumnarIcebergScanCore(path, outdesc, cfg, tupstore, NULL, NULL, NULL,
-									 caller);
+	(void) PgColumnarIcebergScanCore(path, sel, outdesc, cfg, tupstore, NULL, NULL,
+									 NULL, caller);
 }
 
 PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_scan);
@@ -4566,8 +5532,8 @@ PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_scan);
  * Only PARQUET files are read. Superuser / pg_read_server_files;
  * materialize-mode SRF.
  */
-Datum
-pgcolumnar_iceberg_scan(PG_FUNCTION_ARGS)
+static Datum
+ice_scan(FunctionCallInfo fcinfo, const PgColumnarIceSnapshotSel *sel)
 {
 	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
@@ -4588,6 +5554,51 @@ pgcolumnar_iceberg_scan(PG_FUNCTION_ARGS)
 				 errmsg("pgcolumnar.iceberg_scan requires a column definition list"),
 				 errhint("Call it as SELECT * FROM pgcolumnar.iceberg_scan(path) AS t(col1 type1, ...).")));
 
-	PgColumnarIcebergScanInto(path, tupdesc, rsinfo, NULL, "pgcolumnar.iceberg_scan");
+	PgColumnarIcebergScanInto(path, sel, tupdesc, rsinfo, NULL, "pgcolumnar.iceberg_scan");
 	return (Datum) 0;
+}
+
+Datum
+pgcolumnar_iceberg_scan(PG_FUNCTION_ARGS)
+{
+	return ice_scan(fcinfo, NULL);
+}
+
+/*
+ * The time-travel overloads (#2113): iceberg_scan(metadata_path, snapshot_id
+ * bigint | as_of timestamptz | ref text). Not STRICT: a NULL path returns zero
+ * rows, as the STRICT one-argument form does, and a NULL selector is refused
+ * (22004) rather than read as "current" or as an empty table.
+ */
+static Datum
+ice_scan_sel(FunctionCallInfo fcinfo, PgColumnarIceSelKind kind)
+{
+	PgColumnarIceSnapshotSel sel;
+
+	if (PG_ARGISNULL(0))
+		return ice_srf_none(fcinfo);
+	PgColumnarIcebergSelFromArg(fcinfo, 1, kind, &sel);
+	return ice_scan(fcinfo, &sel);
+}
+
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_scan_snapshot_id);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_scan_as_of);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_scan_ref);
+
+Datum
+pgcolumnar_iceberg_scan_snapshot_id(PG_FUNCTION_ARGS)
+{
+	return ice_scan_sel(fcinfo, PGC_ICE_SEL_SNAPSHOT_ID);
+}
+
+Datum
+pgcolumnar_iceberg_scan_as_of(PG_FUNCTION_ARGS)
+{
+	return ice_scan_sel(fcinfo, PGC_ICE_SEL_AS_OF);
+}
+
+Datum
+pgcolumnar_iceberg_scan_ref(PG_FUNCTION_ARGS)
+{
+	return ice_scan_sel(fcinfo, PGC_ICE_SEL_REF);
 }
