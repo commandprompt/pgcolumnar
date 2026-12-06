@@ -11653,14 +11653,20 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 			 * (#2412), so a bad port fails when the server is defined rather
 			 * than on its first read. 22023, as the module's read-time
 			 * refusal of the same endpoint is.
+			 *
+			 * Not when the authority carries userinfo: the colon in "u:p@"
+			 * would be read as the port, and this would call it an invalid
+			 * port. The module's read-time guard refuses userinfo by name
+			 * (#995), before it reads the port.
 			 */
 			if (strcmp(def->defname, "endpoint") == 0)
 			{
 				const char *ep = defGetString(def);
 				bool		tls = (pg_strncasecmp(ep, "https://", 8) == 0);
+				const char *auth = ep + (tls ? 8 : 7);
 
-				if (PgColumnarAuthorityPort(ep + (tls ? 8 : 7), tls ? 443 : 80,
-											NULL) < 0)
+				if (memchr(auth, '@', strcspn(auth, "/")) == NULL &&
+					PgColumnarAuthorityPort(auth, tls ? 443 : 80, NULL) < 0)
 					ereport(ERROR,
 							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 							 errmsg("\"endpoint\" option has an invalid port"),
