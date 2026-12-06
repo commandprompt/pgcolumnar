@@ -80,6 +80,15 @@ Section 2 of the spec is authoritative. The short form:
 - **Row number**: a 1-based logical position of a row within a relation, stable
   for the life of the row, mapped to a synthetic item pointer for the executor
   and for indexes.
+- **Selector** (Iceberg, #2113): what picks the snapshot an Iceberg read sees: a
+  `snapshot_id`, an `as_of` time (resolved from `snapshot-log`) or a `ref` (a
+  branch or tag). No selector means the current snapshot. At most one per read.
+- **Bound schema** (Iceberg, #2113): the schema a read binds its column names
+  through. The snapshot's own `schema-id` for a snapshot id, a time or a tag; the
+  table's current schema for a branch (`main` included) and for no selector.
+- **Pinned snapshot** (Iceberg, #2113): the `(snapshot id, schema id)` a foreign
+  scan resolves once at its start. Every later metadata read of that scan selects
+  by the pin, so a metadata file replaced mid-scan cannot mix two states.
 
 ## Words that do not line up, and will mislead you
 

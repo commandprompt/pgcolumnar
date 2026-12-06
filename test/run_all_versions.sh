@@ -65,6 +65,7 @@ SUITES=(
 	autovacuum_verb_txn
 	autovacuum_yield
 	avro_codecs
+	avro_deflate
 	avro_manifest
 	base_scan_io
 	batch_fold_explain
@@ -144,6 +145,7 @@ SUITES=(
 	iceberg_rest_server
 	iceberg_rest_vended
 	iceberg_scan
+	iceberg_time_travel
 	import_constraints
 	import_deferred
 	import_exclusion

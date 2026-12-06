@@ -71,7 +71,8 @@ The large pieces that have shipped:
   and Arrow functions and both foreign-data wrappers. An endpoint allow-list, empty by
   default, gates them.
 - **Apache Iceberg.** Read a table at its current snapshot, applying row-level deletes of
-  every kind, with an FDW surface and a REST catalog client.
+  every kind, with an FDW surface and a REST catalog client. Read any older snapshot by
+  id, time, branch or tag (#2113).
 - **Parallel bulk work.** `pgcolumnar.parallel_copy` loads one file with several background
   workers as one atomic operation, and `pgcolumnar.parallel_export_parquet` exports in
   parallel.
