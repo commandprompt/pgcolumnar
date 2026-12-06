@@ -233,6 +233,8 @@ def epp(pgc_cluster):
         _quiet(dsn, um("k5"))
         _quiet(dsn, ft("k5", "k5"))
         r["k5"] = _seen(dsn, "SELECT * FROM k5_t")
+        # A leading zero is decimal: :010 is port 10, never octal 8.
+        ctl("k6", "http://ctl.invalid:010")
 
         def create(arm, endpoint):
             got = _refusal(dsn, srv(arm, endpoint), OPT)
@@ -247,6 +249,11 @@ def epp(pgc_cluster):
         create("c5", f"http://{h}:+{cap_port}")
         create("c6", ep + ".0/")
         create("c7", f"http://{h}:/")
+        # An '@' only in the path does not switch the validator's port check off.
+        create("c8", ep + "junk/a@b")
+        # Hex is not a port: base 10 only.
+        hexcap = f"0x{cap_port:x}"
+        create("c9", f"http://{h}:{hexcap}")
 
         def alter(arm, endpoint):
             _quiet(dsn, srv(arm, ep))
@@ -291,6 +298,7 @@ def epp(pgc_cluster):
         for arm, sql in (("u1", rp(f"{ep}junk/u1/x.parquet")),
                          ("u2", rp(f"http://{h}:65536/u2/x.parquet")),
                          ("u3", rp(f"http://{h}:0/u3/x.parquet")),
+                         ("u4", rp(f"http://{h}:{hexcap}/u4/x.parquet")),
                          ("x1", xp(f"{ep}junk/x1/x.parquet")),
                          ("x2", xp(f"http://{h}:8O/x2/x.parquet")),
                          ("r1", scan(f"{ep}junk/r1")),
@@ -311,6 +319,10 @@ def epp(pgc_cluster):
             restart(dict(envc, AWS_ENDPOINT_URL=endpoint))
             r[arm] = (f"{_refusal(dsn, s3(arm), 'AWS_ENDPOINT_URL in the server environment has an invalid port')}"
                       f"; {wire(arm)}")
+        # The port is refused before the region and credentials: none is set here.
+        restart({"AWS_ENDPOINT_URL": ep + "junk"})
+        r["e6"] = (f"{_refusal(dsn, s3('e6'), 'AWS_ENDPOINT_URL in the server environment has an invalid port')}"
+                   f"; {wire('e6')}")
         # IPv6 literals are not supported (#1785): refused at read before and after.
         restart(dict(envc, AWS_ENDPOINT_URL=f"http://[::1]:{cap_port}"))
         r["e5"] = f"{_refusal(dsn, s3('e5'), 'invalid')}; {wire('e5')}"
@@ -336,6 +348,7 @@ CHECKS = [
     ("k4", "an http endpoint with no port is accepted and read at port 80", "accepted; ctl.invalid:80"),
     ("k5", "an endpoint derived from the region has no port and is read at port 443",
      "s3.us-east-1.amazonaws.com:443"),
+    ("k6", "an endpoint port with a leading zero is read in decimal", "accepted; ctl.invalid:10"),
     ("c1", "a server endpoint port with trailing junk is refused at CREATE (22023)", "22023; requests=0"),
     ("c2", "a server endpoint port with a letter O for a zero is refused at CREATE (22023)", "22023; requests=0"),
     ("c3", "a server endpoint port 0 is refused at CREATE (22023)", "22023; requests=0"),
@@ -343,6 +356,9 @@ CHECKS = [
     ("c5", "a server endpoint port with a sign is refused at CREATE (22023)", "22023; requests=0"),
     ("c6", "a server endpoint port with a non-letter tail is refused at CREATE (22023)", "22023; requests=0"),
     ("c7", "a server endpoint with an empty port is refused at CREATE (22023)", "22023; requests=0"),
+    ("c8", "a server endpoint port with trailing junk and an @ only in its path is refused at CREATE (22023)",
+     "22023; requests=0"),
+    ("c9", "a server endpoint port written in hex is refused at CREATE (22023)", "22023; requests=0"),
     ("a1", "a server endpoint port with trailing junk is refused at ALTER (22023)", "22023; reached"),
     ("a2", "a server endpoint port with a letter O for a zero is refused at ALTER (22023)", "22023; reached"),
     ("a3", "a server endpoint port 0 is refused at ALTER (22023)", "22023; reached"),
@@ -357,6 +373,7 @@ CHECKS = [
     ("u1", "a read_parquet URL port with trailing junk is refused (22023)", "22023; requests=0"),
     ("u2", "a read_parquet URL port 65536 is refused (22023)", "22023; requests=0"),
     ("u3", "a read_parquet URL port 0 is refused (22023)", "22023; requests=0"),
+    ("u4", "a read_parquet URL port written in hex is refused (22023)", "22023; requests=0"),
     ("x1", "an export_parquet URL port with trailing junk is refused (22023)", "22023; requests=0"),
     ("x2", "an export_parquet URL port with a letter O for a zero is refused (22023)", "22023; requests=0"),
     ("r1", "an Iceberg REST catalog URI port with trailing junk is refused (22023)", "22023; requests=0"),
@@ -366,6 +383,8 @@ CHECKS = [
     ("e2", "an AWS_ENDPOINT_URL port with a letter O for a zero is refused at read (22023)", "22023; requests=0"),
     ("e3", "an AWS_ENDPOINT_URL port 0 is refused at read (22023)", "22023; requests=0"),
     ("e4", "an AWS_ENDPOINT_URL port 65536 is refused at read (22023)", "22023; requests=0"),
+    ("e6", "an AWS_ENDPOINT_URL port with trailing junk is refused before the missing region and credentials (22023)",
+     "22023; requests=0"),
     ("e5", "an IPv6 literal AWS_ENDPOINT_URL is still refused before any request (22023)", "22023; requests=0"),
     ("survived", "backend still up and no backend died during the arms", "yes"),
 ]

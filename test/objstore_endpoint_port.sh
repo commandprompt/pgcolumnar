@@ -165,6 +165,9 @@ q "CREATE SERVER k5 FOREIGN DATA WRAPPER pgcolumnar_parquet OPTIONS (region 'us-
 q "$(um k5)" >/dev/null; q "$(ft k5 k5)" >/dev/null
 check "an endpoint derived from the region has no port and is read at port 443" \
 	"$(seen "SELECT * FROM k5_t")" "s3.us-east-1.amazonaws.com:443"
+# A leading zero is decimal: base 10, so :010 is port 10 and never octal 8.
+check "an endpoint port with a leading zero is read in decimal" \
+	"$(ctl k6 "http://ctl.invalid:010")" "accepted; ctl.invalid:10"
 
 create_arm() {	# create_arm NAME ARM ENDPOINT
 	# An accepted CREATE is then mapped and read, so a value that slipped through
@@ -180,6 +183,12 @@ create_arm "a server endpoint port 65536 is refused at CREATE (22023)" c4 "http:
 create_arm "a server endpoint port with a sign is refused at CREATE (22023)" c5 "http://$H:+$CAP_PORT"
 create_arm "a server endpoint port with a non-letter tail is refused at CREATE (22023)" c6 "${EP}.0/"
 create_arm "a server endpoint with an empty port is refused at CREATE (22023)" c7 "http://$H:/"
+# The validator leaves userinfo to the read-time guard only when the '@' is in the
+# AUTHORITY. One in the path does not switch the port check off.
+create_arm "a server endpoint port with trailing junk and an @ only in its path is refused at CREATE (22023)" c8 "${EP}junk/a@b"
+# Hex is not a port: base 10 only, so 0x<capture port> never reaches the capture.
+HEXCAP="0x$(printf '%x' "$CAP_PORT")"
+create_arm "a server endpoint port written in hex is refused at CREATE (22023)" c9 "http://$H:$HEXCAP"
 
 # ALTER: the server exists with the capture's endpoint, the ALTER is refused, and a
 # read afterwards still reaches the capture through the endpoint it kept.
@@ -234,6 +243,7 @@ url_arm() {	# url_arm NAME ARM SQL
 url_arm "a read_parquet URL port with trailing junk is refused (22023)" u1 "$(rp "${EP}junk/u1/x.parquet")"
 url_arm "a read_parquet URL port 65536 is refused (22023)" u2 "$(rp "http://$H:65536/u2/x.parquet")"
 url_arm "a read_parquet URL port 0 is refused (22023)" u3 "$(rp "http://$H:0/u3/x.parquet")"
+url_arm "a read_parquet URL port written in hex is refused (22023)" u4 "$(rp "http://$H:$HEXCAP/u4/x.parquet")"
 url_arm "an export_parquet URL port with trailing junk is refused (22023)" x1 "$(xp "${EP}junk/x1/x.parquet")"
 url_arm "an export_parquet URL port with a letter O for a zero is refused (22023)" x2 "$(xp "http://$H:8O/x2/x.parquet")"
 url_arm "an Iceberg REST catalog URI port with trailing junk is refused (22023)" r1 "$(scan "${EP}junk/r1")"
@@ -253,6 +263,12 @@ env_arm "an AWS_ENDPOINT_URL port with trailing junk is refused at read (22023)"
 env_arm "an AWS_ENDPOINT_URL port with a letter O for a zero is refused at read (22023)" e2 "http://$H:8O"
 env_arm "an AWS_ENDPOINT_URL port 0 is refused at read (22023)" e3 "http://$H:0"
 env_arm "an AWS_ENDPOINT_URL port 65536 is refused at read (22023)" e4 "http://$H:65536/"
+# The port is refused before the region and the credentials are resolved, so a bad
+# port is named even when neither is set (not 28000 asking for a region).
+pg_restart_env "AWS_ENDPOINT_URL='${EP}junk'"
+check "an AWS_ENDPOINT_URL port with trailing junk is refused before the missing region and credentials (22023)" \
+	"$(refusal "$(rp "s3://$BUCKET/e6/x.parquet")" "AWS_ENDPOINT_URL in the server environment has an invalid port"); $(wire e6)" \
+	"22023; requests=0"
 # IPv6 literals are not supported (#1785). The bracket's first colon reads as the
 # port, so the endpoint was refused at read before this change, and still is.
 pg_restart_env "AWS_ENDPOINT_URL='http://[::1]:$CAP_PORT'" "${ENVC[@]}"
