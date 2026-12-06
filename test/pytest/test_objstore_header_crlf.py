@@ -5,7 +5,8 @@ check by the shell's name.
 The S3 signer writes the region, the access key id and the session token into the
 Authorization and x-amz-security-token headers, and a value carrying CR/LF split the
 header. Every source of those values refuses CR and LF, naming the source and never
-the value: the catalog's vended config, the FDW validator (server region and endpoint;
+the value: the catalog's vended config (s3.region or client.region, s3.session-token,
+s3.access-key-id, s3.endpoint), the FDW validator (server region and endpoint;
 user mapping access_key_id, secret_access_key and session_token, at CREATE and ALTER)
 and the postmaster's AWS_* environment. The signer refuses them too, for options
 already in the catalog: a superuser's UPDATE of pg_foreign_server or pg_user_mapping
@@ -213,6 +214,8 @@ def hc(pgc_cluster):
         vend("v4", "s3.endpoint", with_(ok, "--vend-endpoint", ep + "\r\n" + _mk("v4")))
         vend("v5", "s3.region", with_(ok, "--vend-region", "us-east-1\r" + _mk("v5")))
         vend("v6", "s3.session-token", ok + ["--vend-token", "VTOK\n" + _mk("v6")])
+        # client.region, read when the catalog vends no s3.region
+        vend("v7", "client.region", ok + ["--vend-client-region", "us-east-1\r\n" + _mk("v7")])
 
         # ---- the FDW validator ----
         def srv(name, region="'us-east-1'", endpoint=None):
@@ -350,6 +353,7 @@ CHECKS = [
     ("v4", "a vended s3.endpoint with CR LF is refused before any request (22023)", REFUSED),
     ("v5", "a vended s3.region with a bare CR is refused before any request (22023)", REFUSED),
     ("v6", "a vended s3.session-token with a bare LF is refused before any request (22023)", REFUSED),
+    ("v7", "a vended client.region with CR LF is refused before any request (22023)", REFUSED),
     ("f0", "an ordinary server and user mapping are accepted and their read reaches the endpoint",
      "28000; reached marker=0"),
     ("f1", "a server region with CR LF is refused at CREATE (22023)", REFUSED),

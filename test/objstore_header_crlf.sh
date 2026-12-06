@@ -9,7 +9,8 @@
 # those values now refuses CR and LF, naming the source and never the value, and the
 # signer refuses them as well for any path that skipped a source check:
 #
-#   catalog-vended   s3.region, s3.session-token, s3.access-key-id, s3.endpoint
+#   catalog-vended   s3.region (or client.region), s3.session-token,
+#                    s3.access-key-id, s3.endpoint
 #   FDW options      server region and endpoint; user mapping access_key_id,
 #                    secret_access_key and session_token, at CREATE and at ALTER
 #   environment      AWS_REGION, AWS_DEFAULT_REGION, AWS_ACCESS_KEY_ID,
@@ -153,6 +154,10 @@ vend_arm "a vended s3.region with a bare CR is refused before any request (22023
 vend_arm "a vended s3.session-token with a bare LF is refused before any request (22023)" v6 \
 	s3.session-token 'vended "s3.session-token" may not contain CR or LF' \
 	"${VOK[@]}" --vend-token "VTOK"$'\n'"$(mk v6)"
+# client.region, read when the catalog vends no s3.region
+vend_arm "a vended client.region with CR LF is refused before any request (22023)" v7 \
+	client.region 'vended "client.region" may not contain CR or LF' \
+	"${VOK[@]}" --vend-client-region "us-east-1"$'\r\n'"$(mk v7)"
 
 # ---- the FDW validator ----------------------------------------------------------
 # E'...' literals: \r and \n are the characters.
