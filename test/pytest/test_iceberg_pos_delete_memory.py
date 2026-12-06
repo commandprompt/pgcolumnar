@@ -161,42 +161,48 @@ def _fact(pm, key):
     return pm["facts"].get(key, "none")
 
 
-def test_premise_delete_file(pm, expect):
+def test_premise_delete_file(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     expect.text(pm["delete file"], f"{N}|1|true",
                 "premise: the position-delete file holds 2000000 rows, all naming the data file")
 
 
-def test_premise_the_generator_reports_the_deletes(pm, expect):
+def test_premise_the_generator_reports_the_deletes(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     expect.text(f"{_fact(pm, 'deletes')}|{_fact(pm, 'data_rows')}", f"{N}|{N + 5}",
                 "premise: the generator reports 2000000 deletes over 2000005 data rows")
 
 
-def test_premise_control_rows(pm, expect):
+def test_premise_control_rows(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     expect.text(pm["control rows"], str(N + 5), "premise: the delete-free control returns every row of the data file")
 
 
-def test_deletes_naming_the_file(pm, expect):
+def test_deletes_naming_the_file(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     expect.text(pm["big"], f"5|{_fact(pm, 'big_survivor_sum')}",
                 "the deletes naming the data file leave exactly its 5 undeleted rows")
 
 
-def test_deletes_naming_no_file(pm, expect):
+def test_deletes_naming_no_file(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     expect.text(pm["other rows"], str(N + 5), "deletes naming a data file outside the snapshot remove no row")
 
 
-def test_premise_readings(pm, expect):
+def test_premise_readings(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     ok = all(isinstance(v, int) for v in pm["peaks"])
     expect.text("1" if ok else f"0 (readings {pm['peaks']})", "1", "premise: the three memory arms each produced a reading")
 
@@ -213,9 +219,10 @@ def _per_row(pm, expect, name):
     return int(((big - ctl) * 1024) / N), int(((oth - ctl) * 1024) / N)
 
 
-def test_position_deletes_cost_under_24_bytes_a_row(pm, expect):
+def test_position_deletes_cost_under_24_bytes_a_row(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     pr = _per_row(pm, expect, "position deletes cost under 24 bytes a row above the delete-free control (#2126)")
     if pr is None:
         return
@@ -224,9 +231,10 @@ def test_position_deletes_cost_under_24_bytes_a_row(pm, expect):
                 "position deletes cost under 24 bytes a row above the delete-free control (#2126)")
 
 
-def test_deletes_naming_no_data_file_cost_under_4_bytes_a_row(pm, expect):
+def test_deletes_naming_no_data_file_cost_under_4_bytes_a_row(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     pr = _per_row(pm, expect, "position deletes naming no data file in the snapshot cost under 4 bytes a row (#2126)")
     if pr is None:
         return
@@ -234,48 +242,55 @@ def test_deletes_naming_no_data_file_cost_under_4_bytes_a_row(pm, expect):
                 "position deletes naming no data file in the snapshot cost under 4 bytes a row (#2126)")
 
 
-def test_interleaved_deletes(pm, expect):
+def test_interleaved_deletes(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     expect.text(pm["corr"], _fact(pm, "corr"),
                 "interleaved, unsorted and duplicated deletes over three data files apply by path and sequence number")
 
 
-def test_deletion_vectors_mixed(pm, expect):
+def test_deletion_vectors_mixed(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     expect.text(pm["dvmix"], _fact(pm, "dvmix"),
                 "a deletion vector supersedes its data file's position deletes, and an older one does not")
 
 
-def test_data_file_listed_twice(pm, expect):
+def test_data_file_listed_twice(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     expect.text(pm["twice"], _fact(pm, "twice"), "a data file listed twice takes each listing's own sequence-number deletes")
 
 
-def test_premise_fdw_prunes(pm, expect):
+def test_premise_fdw_prunes(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     expect.text(pm["files pruned"], "3|2", "premise: the FDW prunes three listings for id < 100 and two for id >= 200")
 
 
-def test_fdw_pruning_keeps_surviving_listing(pm, expect):
+def test_fdw_pruning_keeps_surviving_listing(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     expect.text(pm["pruned a"], _fact(pm, "pruned_a"),
                 "FDW pruning keeps the deletes of the surviving listing of a data file listed twice")
 
 
-def test_fdw_pruning_keeps_read_files(pm, expect):
+def test_fdw_pruning_keeps_read_files(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     expect.text(pm["pruned c"], _fact(pm, "pruned_c"), "FDW pruning keeps the deletes of the data files it reads")
 
 
-def test_rows_naming_no_read_file_not_kept(pm, expect):
+def test_rows_naming_no_read_file_not_kept(request, expect):
     if _pa(expect):
         return
+    pm = request.getfixturevalue("pm")  # after the decline (#2417)
     rows = _fact(pm, "pd_rows")
     expect.text(pm["index"],
                 f"rows={rows} kept={_fact(pm, 'kept_corr')} paths=3 | rows={rows} kept={_fact(pm, 'kept_ge200')} paths=2",

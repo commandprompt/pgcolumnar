@@ -1377,7 +1377,14 @@ class _UnrunnableCollector:
         # exit status is discarded by xdist; the controller's is the run's.
         if report.when != "call":
             return
-        if report.passed:
+        # A DECLINE IS NOT A PASS EITHER (#2417). A test that declined on a missing
+        # capability measured nothing, so it did not "run to a pass" any more than a
+        # failed one did, and its row is not stale: pyarrow's absence says nothing
+        # about whether the arm lost its switch. Read from the decline's own
+        # property, so it holds under xdist too.
+        declined = any(key == "pgc_declined"
+                       for key, _ in getattr(report, "user_properties", ()))
+        if report.passed and not declined:
             self.passed.add(report.nodeid)
         for key, value in getattr(report, "user_properties", ()):
             if key == "pgc_unrunnable":

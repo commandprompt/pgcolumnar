@@ -2380,3 +2380,22 @@ refusal has these limits:
   so it also refuses some ordinary addresses behind that prefix.
 - Any other address that reaches instance metadata is not refused. Keep the list
   to the hosts you need.
+
+## Object storage credentials from STS
+
+Web identity (#2123) covers `AssumeRoleWithWebIdentity` only. These limits apply:
+
+- The credentials' expiry is checked when each object is opened, not before each
+  request. Credentials that expire while one object is read or written, such as
+  during a long multipart export, are not refreshed for it.
+- Each backend calls STS for itself. An application that opens many short
+  connections without a pooler makes one STS call per connection, and can reach
+  STS's request rate limits.
+- The ISO partitions (`us-iso-*`, `us-isob-*`, `us-isof-*`, `eu-isoe-*`) and
+  `eusc-*` have no derived STS endpoint. Set `AWS_STS_ENDPOINT` for them.
+- These sources are not supported:
+  - ECS container credentials, because their endpoint is link-local, which the
+    module refuses;
+  - profiles and the shared config files, including `credential_process`;
+  - instance metadata (IMDS);
+  - chained `AssumeRole`.

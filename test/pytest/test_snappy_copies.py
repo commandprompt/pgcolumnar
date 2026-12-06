@@ -242,6 +242,20 @@ def _rep(snc, kind, name):
             f"CASE WHEN g > 0 THEN '{snc['w'] / (name + '.avro')}' END) t")
 
 
+def _ready(request, expect):
+    """-> the module fixture, or None after declining by the shell's skip name.
+
+    THE DECLINE COMES FIRST, BEFORE THE FIXTURE IS ASKED FOR (#2417). The fixture runs
+    a generator that needs pyarrow, so without it the fixture errored at setup and
+    every test that named it as a parameter failed rather than declined: only the
+    one test below declined, and the shell skips the whole suite under this name.
+    capability_sweep.sh's twins half found it.
+    """
+    if expect.require_module("pyarrow", name="pyarrow checks every snappy stream the generator writes") is None:
+        return None
+    return request.getfixturevalue("snc")
+
+
 # ---- what the shell needs before it starts ------------------------------------------
 def test_pyarrow_checks_the_snappy_streams(expect):
     """The shell skips the whole suite without pyarrow, under this name."""
@@ -252,7 +266,10 @@ def test_pyarrow_checks_the_snappy_streams(expect):
                 "premise: pyarrow has the snappy codec the generator checks with")
 
 
-def test_the_generator_checked_every_stream(snc, expect):
+def test_the_generator_checked_every_stream(request, expect):
+    snc = _ready(request, expect)
+    if snc is None:
+        return
     f = lambda n, k: _fact(snc, n, k)
     expect.text(snc["gen"], GEN_WANT,
                 "premise: the generator wrote every stream, and pyarrow decoded each to the generator's own output")
@@ -271,7 +288,10 @@ def test_the_generator_checked_every_stream(snc, expect):
 
 # ---- output -------------------------------------------------------------------------
 @pytest.mark.parametrize("name,what", SAME, ids=[s[0] for s in SAME])
-def test_a_stream_decodes_to_the_bytes_pyarrow_decodes(snc, expect, name, what):
+def test_a_stream_decodes_to_the_bytes_pyarrow_decodes(request, expect, name, what):
+    snc = _ready(request, expect)
+    if snc is None:
+        return
     expect.text(_value(snc["dsn"], f"SELECT md5(v) FROM {_pq(snc, name)}"), _fact(snc, name, "md5"),
                 f"a Parquet SNAPPY page of {what} decodes to the bytes pyarrow decodes")
     expect.text(_value(snc["dsn"], f"SELECT count(*) FROM {_av(snc, name)}"), "0",
@@ -280,14 +300,20 @@ def test_a_stream_decodes_to_the_bytes_pyarrow_decodes(snc, expect, name, what):
 
 # ---- refusals -----------------------------------------------------------------------
 @pytest.mark.parametrize("name,what", BAD, ids=[b[0] for b in BAD])
-def test_a_bad_copy_is_refused(snc, expect, name, what):
+def test_a_bad_copy_is_refused(request, expect, name, what):
+    snc = _ready(request, expect)
+    if snc is None:
+        return
     expect.text(_refusal(snc["dsn"], f"SELECT md5(v) FROM {_pq(snc, name)}", "XX001", "could not decode"),
                 "XX001|words:yes", f"a Parquet SNAPPY page with {what} is refused XX001")
     expect.text(_refusal(snc["dsn"], f"SELECT count(*) FROM {_av(snc, name)}", "XX001", "corrupt Avro snappy block"),
                 "XX001|words:yes", f"an Avro snappy block with {what} is refused XX001")
 
 
-def test_copies_past_the_length_stop_at_it(snc, expect):
+def test_copies_past_the_length_stop_at_it(request, expect):
+    snc = _ready(request, expect)
+    if snc is None:
+        return
     expect.text(_peak(snc["dsn"], f"SELECT count(*) FROM {_pq(snc, 'pastclaimbig')}", 64), "XX001 peak under 64 MB",
                 "a Parquet SNAPPY page whose copies run 255 MiB past its 1 MiB length is refused XX001 "
                 "with peak memory under 64 MB")
@@ -297,9 +323,12 @@ def test_copies_past_the_length_stop_at_it(snc, expect):
 
 
 # ---- cancel -------------------------------------------------------------------------
-def test_one_offset_1_read_outlasts_the_cancel_bound(snc, expect):
+def test_one_offset_1_read_outlasts_the_cancel_bound(request, expect):
     """What makes the offset-1 arms mean something: a cancel that waited for the decoder
     could not meet the bound."""
+    snc = _ready(request, expect)
+    if snc is None:
+        return
     t0 = time.monotonic()
     got = _value(snc["dsn"], f"SELECT count(*) FROM {_av(snc, 'slowrun')}")
     ms = int((time.monotonic() - t0) * 1000)
@@ -308,21 +337,30 @@ def test_one_offset_1_read_outlasts_the_cancel_bound(snc, expect):
                 "premise: one read of the 256 MiB offset-1 Avro block outlasts the 500 ms bound")
 
 
-def test_a_cancel_lands_in_avro_copies(snc, expect):
+def test_a_cancel_lands_in_avro_copies(request, expect):
+    snc = _ready(request, expect)
+    if snc is None:
+        return
     ms = _cancel_ms(snc["dsn"], _rep(snc, "av", "fastcopy"))
     print(f"-- cancel latency, best of three: {ms} ms")
     expect.text(_under(ms, 500), "yes",
                 "a backend decoding a 256 MiB Avro snappy block of non-overlapping copies is cancelled 57014 within 500 ms")
 
 
-def test_a_cancel_lands_in_avro_offset_1_copies(snc, expect):
+def test_a_cancel_lands_in_avro_offset_1_copies(request, expect):
+    snc = _ready(request, expect)
+    if snc is None:
+        return
     ms = _cancel_ms(snc["dsn"], _rep(snc, "av", "slowrun"))
     print(f"-- cancel latency, best of three: {ms} ms")
     expect.text(_under(ms, 500), "yes",
                 "a backend decoding a 256 MiB Avro snappy block of offset-1 copies is cancelled 57014 within 500 ms")
 
 
-def test_a_cancel_lands_in_parquet_offset_1_copies(snc, expect):
+def test_a_cancel_lands_in_parquet_offset_1_copies(request, expect):
+    snc = _ready(request, expect)
+    if snc is None:
+        return
     ms = _cancel_ms(snc["dsn"], _rep(snc, "pq", "slowrun"))
     print(f"-- cancel latency, best of three: {ms} ms")
     expect.text(_under(ms, 500), "yes",
@@ -330,7 +368,10 @@ def test_a_cancel_lands_in_parquet_offset_1_copies(snc, expect):
 
 
 # ---- speed --------------------------------------------------------------------------
-def test_parquet_copies_decode_about_as_fast_as_a_literal(snc, expect):
+def test_parquet_copies_decode_about_as_fast_as_a_literal(request, expect):
+    snc = _ready(request, expect)
+    if snc is None:
+        return
     if not MEASURING:
         expect.cannot_run("UNMET_PRECONDITION", SKIP_RATIO,
                           name="a 256 MiB Parquet SNAPPY page of non-overlapping copies decodes in at most twice "
@@ -344,7 +385,10 @@ def test_parquet_copies_decode_about_as_fast_as_a_literal(snc, expect):
                 "the time of the same bytes as one literal")
 
 
-def test_avro_copies_decode_within_6x_of_deflate(snc, expect):
+def test_avro_copies_decode_within_6x_of_deflate(request, expect):
+    snc = _ready(request, expect)
+    if snc is None:
+        return
     if not MEASURING:
         expect.cannot_run("UNMET_PRECONDITION", SKIP_RATIO,
                           name="a 256 MiB Avro snappy block of non-overlapping copies decodes in at most 6 times "
@@ -359,7 +403,10 @@ def test_avro_copies_decode_within_6x_of_deflate(snc, expect):
 
 
 # ---- survival -----------------------------------------------------------------------
-def test_no_backend_died_on_a_snappy_stream(snc, expect):
+def test_no_backend_died_on_a_snappy_stream(request, expect):
+    snc = _ready(request, expect)
+    if snc is None:
+        return
     now = _crashes(snc["cluster"])
     before = snc["before"]
     got = (f"{_value(snc['dsn'], 'SELECT 1')}|{now - before}"
