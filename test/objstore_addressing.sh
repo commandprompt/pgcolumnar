@@ -274,10 +274,11 @@ check "removal proof: with addressing=path the bucket is back in the path" \
 check "and the request path carried the bucket again" \
 	"$([ "$(gets | grep -c '^/pgc-bucket/vh.parquet$')" -ge 1 ] && echo yes)" "yes"
 
-# ---- phase 2: NO endpoint -> gs:// has a default, s3:// does not -------------
+# ---- phase 2: NO endpoint -> gs:// has a default; s3:// derives one from the
+# region (#2123), here pgc-test-1, which the allow-list then refuses by name ---
 pg_restart_env "AWS_ACCESS_KEY_ID='$AKID'" "AWS_SECRET_ACCESS_KEY='$SECRET'" "AWS_REGION='$REGION'"
-check "s3:// with no endpoint demands one (names AWS_ENDPOINT_URL)" \
-	"$([ "$(msg_of "$RD('s3://$BUCKET/vh.parquet') AS t(id int8)" | grep -c 'AWS_ENDPOINT_URL')" -ge 1 ] && echo yes)" "yes"
+check "s3:// with a region and no endpoint goes to s3.<region>.amazonaws.com (the allow-list refuses that host by name)" \
+	"$(msg_of "$RD('s3://$BUCKET/vh.parquet') AS t(id int8)" | grep -c 'endpoint "s3.pgc-test-1.amazonaws.com:443" is not in pgcolumnar.objstore_allowed_endpoints')" "1"
 # The default is storage.googleapis.com, and this cluster's allow-list holds only
 # s3.local, so the read must be refused by the allow-list naming that host, before any
 # connection. The old check only wanted the message NOT to name AWS_ENDPOINT_URL, which

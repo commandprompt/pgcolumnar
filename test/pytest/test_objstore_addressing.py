@@ -317,7 +317,10 @@ def osa(pgc_cluster):
         r["path again sent"] = _sent(s3log, f"/{BUCKET}/vh.parquet")
 
         _restart(cluster, datadir, log, creds)
-        r["s3 no endpoint"] = _refusal(dsn, RD + vh, "AWS_ENDPOINT_URL", " naming AWS_ENDPOINT_URL")
+        r["s3 no endpoint"] = _refusal(
+            dsn, RD + vh,
+            f'endpoint "s3.{REGION}.amazonaws.com:443" is not in pgcolumnar.objstore_allowed_endpoints',
+            f" by the allow-list naming s3.{REGION}.amazonaws.com:443")
         r["gs no endpoint"] = _refusal(
             dsn, RD + f"('gs://{BUCKET}/vh.parquet') AS t(id int8)",
             'endpoint "storage.googleapis.com:443" is not in pgcolumnar.objstore_allowed_endpoints',
@@ -501,11 +504,11 @@ def test_the_request_path_carries_the_bucket_again(osa, expect):
     expect.text(osa["path again sent"], "yes", "and the request path carried the bucket again")
 
 
-def test_s3_with_no_endpoint_demands_one(osa, expect):
+def test_s3_with_no_endpoint_derives_it_from_the_region(osa, expect):
     if _declined(osa, expect):
         return
-    expect.text(osa["s3 no endpoint"], "28000 naming AWS_ENDPOINT_URL",
-                "s3:// with no endpoint demands one (names AWS_ENDPOINT_URL)")
+    expect.text(osa["s3 no endpoint"], f"42501 by the allow-list naming s3.{REGION}.amazonaws.com:443",
+                "s3:// with a region and no endpoint goes to s3.<region>.amazonaws.com (the allow-list refuses that host by name)")
 
 
 def test_gs_with_no_endpoint_goes_to_storage_googleapis_com(osa, expect):

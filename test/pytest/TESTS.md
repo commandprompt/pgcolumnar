@@ -478,7 +478,8 @@ behaviour, the source of that number is named.
 - [430. test_iceberg_time_travel.py: Iceberg time travel by snapshot id, time, branch and tag](#430-test_iceberg_time_travelpy-iceberg-time-travel-by-snapshot-id-time-branch-and-tag)
 - [431. test_avro_deflate.py: an Avro deflate block names its file, can be cancelled, and frees zlib's state when it fails](#431-test_avro_deflatepy-an-avro-deflate-block-names-its-file-can-be-cancelled-and-frees-zlibs-state-when-it-fails)
 - [432. test_objstore_header_crlf.py: a CR or LF in an S3 region, access key id, session token or endpoint never reaches a request header](#432-test_objstore_header_crlfpy-a-cr-or-lf-in-an-s3-region-access-key-id-session-token-or-endpoint-never-reaches-a-request-header)
-- [433. test_objstore_endpoint_port.py: an endpoint or URL port with trailing junk is refused, not truncated to its leading digits](#433-test_objstore_endpoint_portpy-an-endpoint-or-url-port-with-trailing-junk-is-refused-not-truncated-to-its-leading-digits)
+- [433. test_objstore_region_endpoint.py: an S3 server with a region and no endpoint reads from the region's AWS endpoint](#433-test_objstore_region_endpointpy-an-s3-server-with-a-region-and-no-endpoint-reads-from-the-regions-aws-endpoint)
+- [434. test_objstore_endpoint_port.py: an endpoint or URL port with trailing junk is refused, not truncated to its leading digits](#434-test_objstore_endpoint_portpy-an-endpoint-or-url-port-with-trailing-junk-is-refused-not-truncated-to-its-leading-digits)
 
 ## 1. How to read a test in here
 
@@ -7695,9 +7696,9 @@ The pytest twin of `test/arrow_import.sh` (ported for #1341), every check by the
 | `test_the_refusals_and_every_temporal_carrier` | every carrier and unit, the 22008 guards, the 42804 type matches with their controls, the Decimal bit width (#2081), an empty target after a refusal, and nested units |
 | `test_an_import_maintains_the_tables_indexes` | the plan really uses the index, index and sequential scans agree, the unique violation and its row count, and the partial index |
 | `test_a_fifo_is_refused_not_a_hang` | XX001 within the wall clock, and the backend still up |
-| `test_an_s3_url_goes_to_the_object_store_module` | (#2121) `import_arrow takes an s3:// URL to the object-store module, which asks for AWS_ENDPOINT_URL (#2121)`: the cluster has no AWS_* in its environment, so the module's 28000 naming the variable is the evidence the URL reached it; it was 0A000 "import_arrow does not read" (#1886) |
+| `test_an_s3_url_goes_to_the_object_store_module` | (#2121) `import_arrow takes an s3:// URL to the object-store module, which asks for a region or an endpoint (#2121)`: the cluster has no AWS_* in its environment, so the module's 28000 naming the variable is the evidence the URL reached it; it was 0A000 "import_arrow does not read" (#1886) |
 | `test_an_http_url_meets_the_allow_list` | (#2121) `import_arrow takes an http:// URL to the object-store module, whose allow-list refuses the endpoint (#2121)`: 42501 naming `127.0.0.1:9` under the default, empty allow-list |
-| `test_other_schemes_go_to_the_module` | (#2121) `https://` meets the allow-list, `gs://` asks for AWS_ACCESS_KEY_ID, `az://` is 0A000 "is not supported" and `S3://` asks for AWS_ENDPOINT_URL, in one check by SQLSTATE and message |
+| `test_other_schemes_go_to_the_module` | (#2121) `https://` meets the allow-list, `gs://` asks for AWS_ACCESS_KEY_ID, `az://` is 0A000 "is not supported" and `S3://` asks for a region or an endpoint (#2123), in one check by SQLSTATE and message |
 | `test_a_heap_target_is_refused_before_a_remote_read` | (#2121) a heap target gets 42809 for an `s3://` URL: the target's kind is checked before anything is fetched (it was 0A000 before #2121, which refused the URL first) |
 | `test_a_local_path_holding_s3_is_still_read` | (#1886) the control: a local path that holds `s3://` past its start is still read, all 300 rows |
 | `test_s3a_and_s3n_urls_are_read_as_s3` | (#2121) `import_arrow reads s3a:// and s3n:// URLs as s3:// (#2121)`: the module's 28000 names the rewritten `s3://` URL for both; they were 0A000 (#1918) |
@@ -12162,6 +12163,8 @@ Every test makes one check under the shell's name. A refusal reads as its SQLSTA
 | `test_a_vended_endpoint_off_the_allow_list_is_refused` | vended creds for an off-allow-list endpoint are refused (42501) |
 | `test_a_catalog_vending_nothing_falls_back_to_ambient` | a table vending no creds still reads with ambient (cfg NULL path) |
 | `test_an_uncovered_file_is_refused_not_read_ambient` | a file no vended credential covers is refused, not read ambient (28000) |
+| `test_a_vended_empty_region_signs_with_aws_region` | a catalog that vends an empty `s3.region` is signed with `AWS_REGION`, not an empty scope (#2407) |
+| `test_a_vended_empty_endpoint_falls_back_to_aws_endpoint_url` | a catalog that vends an empty `s3.endpoint` is read through `AWS_ENDPOINT_URL`, not refused as an empty URL (#2407) |
 | `test_the_backend_survives_the_vended_arms` | backend still up after the vended-credential arms |
 
 ## 276. test_iceberg_rest_server.py: an Iceberg REST catalog FOREIGN SERVER authenticates by its USER MAPPING, and by nothing else
@@ -14432,7 +14435,7 @@ Every test makes one check under the shell's name. Each addressing check reads t
 | `test_the_virtual_host_upload_cleanup_aborts_the_open_upload` | and the virtual-host upload cleanup aborted the upload the worker left open |
 | `test_addressing_path_puts_the_bucket_back_in_the_path` | removal proof: with addressing=path the bucket is back in the path |
 | `test_the_request_path_carries_the_bucket_again` | and the request path carried the bucket again |
-| `test_s3_with_no_endpoint_demands_one` | s3:// with no endpoint demands one (names AWS_ENDPOINT_URL) |
+| `test_s3_with_no_endpoint_derives_it_from_the_region` | s3:// with a region and no endpoint goes to s3.<region>.amazonaws.com (the allow-list refuses that host by name) (#2123) |
 | `test_gs_with_no_endpoint_goes_to_storage_googleapis_com` | gs:// with no endpoint goes to storage.googleapis.com (the allow-list refuses that host by name) |
 | `test_the_addressing_setting_refuses_a_value_other_than_path_or_virtual` | the addressing setting refuses the typo 'virtaul', 'VIRTUAL ' with a trailing space, and the empty string, each by SQLSTATE 22023 "invalid value for parameter" (#2091); three parameters |
 | `test_the_addressing_setting_still_takes_path_and_virtual` | the addressing setting still takes path, virtual and VIRTUAL |
@@ -17743,7 +17746,7 @@ Removal proof, in both harnesses on PG 17 and PG 18, with the same names red in 
 | --- | --- |
 | `test_premise_over_bucket` | premise: `over_wide`, `over_lz4_wide`, `over_file_lz4` and `extra_buffer` are in a bucket of their own |
 | `test_premise_bucket`, `test_premise_export`, `test_premise_server` | premises: the pyarrow-written files and the 3001-row table export are in the bucket, and the fixture server is up |
-| `test_no_env_import`, `test_no_env_read` | before the restart, with no AWS_* in the postmaster's environment: 28000 naming AWS_ENDPOINT_URL, for each function |
+| `test_no_env_import`, `test_no_env_read` | before the restart, with no AWS_* in the postmaster's environment: 28000 asking for a region or an endpoint, for each function |
 | `test_import_s3` | `import_arrow` reads an `s3://` stream into the table with the exported row set |
 | `test_one_head_one_get` | that read is one HEAD and one GET of bytes `0-(size-1)` |
 | `test_import_lz4` | pyarrow's LZ4_FRAME IPC file from `s3://`, with pyarrow's md5 |
@@ -18864,7 +18867,51 @@ Removal proof, in both harnesses on PG 18, with the same names red in each. On m
 | `test_header_crlf_suite_can_run_here` | the object-store module is installed, and the premise that the three catalog rows written by UPDATE carry their CR or LF |
 | `test_header_crlf_never_reaches_the_wire` | one case per other shell check: the refusals by source with nothing sent and nothing echoed, the controls, no injected line anywhere, and no backend died |
 
-## 433. test_objstore_endpoint_port.py: an endpoint or URL port with trailing junk is refused, not truncated to its leading digits
+## 433. test_objstore_region_endpoint.py: an S3 server with a region and no endpoint reads from the region's AWS endpoint
+
+The twin of `test/objstore_region_endpoint.sh`, with the same 56 check names in 55 tests (#2123). A server with a region and no endpoint (no `endpoint` option, no `AWS_ENDPOINT_URL`) reads from `https://s3.<region>.amazonaws.com`, or `.amazonaws.com.cn` for `cn-*`. Only the aws, aws-cn and aws-us-gov partitions are derived. A region of another partition is refused 0A000 by name. A string that is not a region is refused 22023 before any host is built. A test cannot reach the derived host, so the developer option `pgcolumnar.objstore_debug_connect_to` changes only the address dialled. The shell's fixture server serves a test-CA certificate for the derived names. For each signed request it logs the Host header, the SNI name and the signature's region, so each arm reads back what the client sent. Every SET and the read run on one connection, and a failing SET ends the arm, so no arm can reach a real host. A private cluster, because the precedence arms restart the postmaster with AWS_* in its environment.
+
+Removal proof, on PG 18 cassert with `make clean` per arm, in both harnesses with the same names. HEAD passes 56 of 56. Main's sources (00620c3b) with the first 41 checks fail 37: every arm but the two premises, the server-endpoint precedence arm and the crash count. Thirty mutants each fail their own arms. Building any region string into a host fails the ten grammar arms. Four mutants loosen one bound each: no 32-character cap, any number of digits, a first part of any length, or a number straight after it. Each fails its one arm. Three more move a bound by one: a cap of 33 or 31, or a number of one digit only. Each fails its one arm. Using an empty endpoint from the config as the endpoint fails the vended empty-endpoint arm. Reading `AWS_REGION` or `AWS_DEFAULT_REGION` without the CR and LF check fails that variable's arm: the grammar then refuses the value and echoes it. Deriving `.amazonaws.com` for `cn-*`, or `.amazonaws.com.cn` for `us-gov-*`, fails that partition's arm. Deriving the other partitions fails all five 0A000 arms, and cutting the list to its first and last entries fails the three in between. Letting the derived endpoint win over the endpoint option and `AWS_ENDPOINT_URL` fails both endpoint precedence arms. Reading `AWS_DEFAULT_REGION` before `AWS_REGION` fails that arm, and taking the signing region from the host fails A7. Letting a dotted bucket go virtual fails its arm, and refusing it under path addressing or on a configured endpoint fails that arm. Raising the dotted refusal under TopMemoryContext fails the memory arm. Applying the hook before the allow-list fails H1, and making the dialled address the Host and TLS name fails H2 and every Host check. A hook that matches by prefix, or ignoring case, fails that arm. Letting any role set the hook, listing it in `SHOW ALL`, or a check that accepts any value each fail their H5 or H3 arms.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_certificates_name_what_the_arms_need` | premise: the aws certificate names the derived hosts and the nosan one does not |
+| `test_both_tls_servers_are_up` | premise: both TLS servers are up |
+| `test_a_region_alone_names_the_derived_endpoint` | a server with only a region is refused by the allow-list naming s3.us-east-1.amazonaws.com:443 (A1) |
+| `test_the_allow_list_runs_on_the_derived_host_before_the_hook` | with the hook set and the derived host not listed, the refusal names the derived host and nothing is dialled (H1) |
+| `test_a_listed_derived_endpoint_reads_the_rows` | listed and redirected, the read returns the rows (A2) |
+| `test_the_fixture_saw_the_derived_host_and_region` | the fixture saw the derived Host and SNI and a signature for us-east-1 (A2) |
+| `test_cn_north_1_reads_from_amazonaws_com_cn` | cn-north-1 reads from s3.cn-north-1.amazonaws.com.cn, signed for cn-north-1 (A3) |
+| `test_us_gov_west_1_reads_from_amazonaws_com` | us-gov-west-1 reads from s3.us-gov-west-1.amazonaws.com (A3) |
+| `test_another_partition_is_refused_by_name` | a region of each of the five partitions with another endpoint form is refused 0A000 by name, and nothing is dialled (A3) |
+| `test_a_string_that_is_not_a_region_builds_no_host` | eleven strings that are not regions, among them two only the 32-character cap refuses (35 and 33 characters) and one each past the grammar's bounds, are refused 22023 before any host is built (A5) |
+| `test_a_32_character_region_passes_the_grammar` | a well-formed 32-character region passes the grammar, so the allow-list refuses its derived host (A5) |
+| `test_a_two_digit_region_number_passes_the_grammar` | `us-east-12` passes the grammar, so the allow-list refuses its derived host (A5) |
+| `test_virtual_host_addressing_on_a_derived_endpoint` | virtual-host addressing on the derived endpoint matches the allow-list entry and reads from pgc-bucket.s3.us-east-1.amazonaws.com (A6) |
+| `test_a_dotted_bucket_is_refused_under_virtual_on_a_derived_endpoint` | a bucket with a dot is refused 22023 under virtual-host addressing on a derived endpoint (A6) |
+| `test_a_dotted_bucket_reads_under_path_on_a_derived_endpoint` | under path addressing a bucket with a dot reads on a derived endpoint (A6) |
+| `test_a_dotted_bucket_on_a_configured_endpoint_is_not_refused` | under virtual-host addressing a bucket with a dot on a configured endpoint goes on to TLS (A6) |
+| `test_the_dotted_bucket_refusal_does_not_leak` | 5000 refused dotted-bucket reads grow TopMemoryContext by less than 64 kB (A6) |
+| `test_the_scope_region_is_the_region_whatever_the_host` | endpoint s3.us-east-1.amazonaws.com with region eu-west-1 is signed for eu-west-1 (A7) |
+| `test_tls_verifies_the_derived_name_not_the_address` | redirected to a certificate that names only 127.0.0.1, the read fails verification (H2) |
+| `test_the_hook_that_matches_redirects` | control: the hook that matches redirects the read (H3) |
+| `test_a_hook_that_does_not_match_exactly_does_not_redirect` | a hook with another port, other case or a shorter host does not redirect, and the read fails to resolve (H3) |
+| `test_a_malformed_hook_value_is_refused` | seven malformed hook values are refused 22023 (H3) |
+| `test_the_hook_is_empty_by_default_and_hidden` | the hook is empty by default and hidden from SHOW ALL (H5) |
+| `test_a_role_that_is_not_a_superuser_cannot_set_the_hook` | a role that is not a superuser cannot set the hook (H5) |
+| `test_a_server_endpoint_wins_over_the_derived_one` | the endpoint option wins over the derived endpoint (A4) |
+| `test_aws_endpoint_url_wins_over_the_derived_endpoint` | AWS_ENDPOINT_URL wins over the derived endpoint (A4) |
+| `test_the_server_region_wins_over_aws_region` | the region option wins over AWS_REGION (A4) |
+| `test_aws_region_wins_over_aws_default_region` | AWS_REGION wins over AWS_DEFAULT_REGION (A4) |
+| `test_aws_default_region_alone_derives_the_endpoint` | AWS_DEFAULT_REGION alone derives the endpoint (A4) |
+| `test_a_cr_or_lf_in_aws_region_is_refused_by_name` | `AWS_REGION` with CR LF on a derived endpoint is refused 22023 naming the variable, before any host is built, and the value is not echoed (A4, #2410) |
+| `test_a_bare_cr_in_aws_default_region_is_refused_by_name` | `AWS_DEFAULT_REGION` with a bare CR, the same (A4, #2410) |
+| `test_no_endpoint_and_no_region_is_refused_asking_for_either` | with neither, the read is 28000 asking for either, with a hint that names all five (A4) |
+| `test_no_backend_died_in_the_region_suite` | no backend was terminated by a signal |
+
+## 434. test_objstore_endpoint_port.py: an endpoint or URL port with trailing junk is refused, not truncated to its leading digits
 
 The twin of `test/objstore_endpoint_port.sh`, with the same 38 check names (#2412). The object-store module read every port with `atoi`, which stops at the first non-digit, so `http://host:9000x` connected to port 9000 and `http://host:8O`, a letter O, to port 8. One parser, `PgColumnarAuthorityPort` in `columnar_objstore.h`, now reads every port: a decimal number from 1 to 65535 that runs to the next `/` or the end of the authority. Each source refuses a bad port with 22023 and names itself: the FDW validator on a server's `endpoint` at CREATE and at ALTER; at read, a server endpoint already in the catalog (written here by a superuser's UPDATE of `pg_foreign_server`), the catalog's vended `s3.endpoint`, and `AWS_ENDPOINT_URL` in the postmaster's environment (each arm a restart); and the URL given to `read_parquet`, to `export_parquet` and as an Iceberg REST catalog's URI. The values refused are a junk tail on the capture's own port, a letter O, 0, 65536, a sign, a non-letter tail and an empty port, spread over the sources. The endpoint is `test/header_capture_server.py`, which logs every request head and answers 403, and each arm reads its own path, so a refusal passes only with 22023, the source's message, no request for its path, and no credential anywhere in the error. Controls: the capture's port, with and without a trailing `/`, reaches it from every source; ports 443 and 65535 and no port at all are read as exactly that port, which the allow-list refusal names for a host outside the list; a refused ALTER keeps the endpoint that reaches the capture; and an IPv6-literal `AWS_ENDPOINT_URL`, which is not supported, is still refused before any request. Each check is one parametrized case named by the shell suite's check name.
 

@@ -17,6 +17,20 @@ true until the next version shipped.
 ## [Unreleased]
 
 ### Added
+- An `s3://` URL with a region and no endpoint reads from AWS at
+  `https://s3.<region>.amazonaws.com`, or `.amazonaws.com.cn` for `cn-*` regions
+  (#2123). Before, an endpoint was required. The region must look like one, or
+  it is refused with 22023 before any host is built. Partitions whose endpoints
+  differ, such as `us-iso-*`, are refused with 0A000 by name. With neither a
+  region nor an endpoint, the 28000 refusal now asks for either, instead of
+  for `AWS_ENDPOINT_URL`. A developer option for tests,
+  `pgcolumnar.objstore_debug_connect_to`, changes only the address dialled.
+- An empty `s3.region` or `s3.endpoint` vended by an Iceberg REST catalog now
+  counts as none (#2407). Before, an empty region signed the request with an
+  empty scope, which S3 refuses, even with `AWS_REGION` set.
+- When the endpoint is derived, a CR or LF in `AWS_REGION` or
+  `AWS_DEFAULT_REGION` is refused by name, as #2411 does for the signer.
+  The value is not echoed.
 - Iceberg time travel (#2113). `iceberg_scan`, `iceberg_data_files` and both
   forms of `iceberg_rest_scan` gain three overloads each, whose last argument
   picks the snapshot: `snapshot_id bigint`, `as_of timestamptz` (the

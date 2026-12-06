@@ -781,6 +781,43 @@ os_reject_target_ctl(PgColumnarObjHandle *h)
 				 errmsg("columnar: an HTTP request host may not contain CR or LF")));
 }
 
+
+/*
+ * pgcolumnar.objstore_debug_connect_to = 'HOST:PORT=ADDR:PORT' (#2123): a
+ * developer option for tests, like curl's --connect-to. When the endpoint this
+ * handle dials is exactly HOST:PORT -- character for character, so no prefix,
+ * case or port variant matches -- the address resolved and dialled becomes
+ * ADDR:PORT. NOTHING ELSE CHANGES: the allow-list has already been checked on
+ * h->host, and the Host header, SNI, certificate verification and the SigV4
+ * scope all keep using h->host. The GUC's check hook (columnar_tableam.c) has
+ * admitted only one well-formed pair, so this parse cannot fail.
+ */
+static void
+os_debug_connect_to(PgColumnarObjHandle *h, const char **dialhost,
+					char *portstr, size_t portlen)
+{
+	const char *v = GetConfigOption("pgcolumnar.objstore_debug_connect_to",
+									true, false);
+	const char *eq;
+	const char *colon;
+	char	   *want;
+
+	if (v == NULL || v[0] == '\0' || (eq = strchr(v, '=')) == NULL)
+		return;
+	want = psprintf("%s:%d", h->host, h->port);
+	if (strlen(want) != (size_t) (eq - v) || strncmp(want, v, eq - v) != 0)
+	{
+		pfree(want);
+		return;
+	}
+	pfree(want);
+	colon = strrchr(eq + 1, ':');
+	if (colon == NULL)
+		return;
+	*dialhost = pnstrdup(eq + 1, colon - (eq + 1));
+	strlcpy(portstr, colon + 1, portlen);
+}
+
 static void
 os_connect(PgColumnarObjHandle *h)
 {
@@ -788,10 +825,12 @@ os_connect(PgColumnarObjHandle *h)
 	struct addrinfo *addrs = NULL;
 	struct addrinfo *ai;
 	char		portstr[16];
+	const char *dialhost;
 	int			rc;
 	int			quiet = 0;
 
 	Assert(h->fd < 0);
+	dialhost = h->host;
 
 	h->fail_errno = 0;
 	os_check_endpoint_allowed(h);
@@ -817,7 +856,8 @@ os_connect(PgColumnarObjHandle *h)
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
 	snprintf(portstr, sizeof(portstr), "%d", h->port);
-	rc = getaddrinfo(h->host, portstr, &hints, &addrs);
+	os_debug_connect_to(h, &dialhost, portstr, sizeof(portstr));
+	rc = getaddrinfo(dialhost, portstr, &hints, &addrs);
 	if (rc != 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_CONNECTION_FAILURE),
@@ -1982,6 +2022,105 @@ os_require_env(const char *name, const char *url)
 }
 
 /*
+ * The S3 endpoint for a region, when neither the server's `endpoint` option nor
+ * AWS_ENDPOINT_URL names one (#2123). The region is looked up in the same order
+ * the signature scope uses below (server `region`, AWS_REGION,
+ * AWS_DEFAULT_REGION), so the host and the scope always name one region.
+ *
+ * Refused, each before any host is built:
+ *   - no region at all: 28000, asking for a region or an endpoint;
+ *   - a string that is not a region (grammar below, at most 32 characters):
+ *     22023, so "x.evil.example/" or "us-east-1.evil" never becomes a host;
+ *   - a region of a partition whose hosts are not s3.<r>.amazonaws.com(.cn):
+ *     0A000 naming it. Only these known prefixes are refused, so a NEW region of
+ *     the aws partition needs no release.
+ * The grammar applies only here: a configured endpoint keeps any region (Garage
+ * names its own, R2 uses "auto").
+ */
+static const char *
+os_derive_s3_endpoint(const PgColumnarObjStoreConfig *cfg, const char *url,
+					  bool *derived)
+{
+	static const char *const other_partitions[] = {
+		"us-iso-", "us-isob-", "us-isof-", "eu-isoe-", "eusc-"
+	};
+	const char *region = (cfg != NULL) ? cfg->region : NULL;
+	const char *p;
+	size_t		len;
+	int			nseg = 0;
+	bool		ok = true;
+
+	if (region == NULL || region[0] == '\0')
+		region = os_env_ctl("AWS_REGION", getenv("AWS_REGION"));
+	if (region == NULL || region[0] == '\0')
+		region = os_env_ctl("AWS_DEFAULT_REGION", getenv("AWS_DEFAULT_REGION"));
+	if (region == NULL || region[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: reading \"%s\" requires a region or an "
+						"endpoint", url),
+				 errhint("To read from AWS S3, set the server's region option, "
+						 "or AWS_REGION or AWS_DEFAULT_REGION in the server "
+						 "environment. For any other S3 service, set its "
+						 "endpoint option, or AWS_ENDPOINT_URL.")));
+
+	/*
+	 * ^[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}$ : letters segments, then a number of
+	 * one or two digits; so "us-east-1a" (a zone) and "US-EAST-1" fail.
+	 */
+	len = strlen(region);
+	if (len > 32)
+		ok = false;
+	for (p = region; ok && *p != '\0';)
+	{
+		const char *s = p;
+
+		if (*p >= 'a' && *p <= 'z')
+		{
+			while (*p >= 'a' && *p <= 'z')
+				p++;
+			if (nseg == 0 && (p - s < 2 || p - s > 4))
+				ok = false;
+			if (*p != '-')
+				ok = false;
+			else
+				p++;
+		}
+		else if (*p >= '0' && *p <= '9' && nseg >= 2)
+		{
+			while (*p >= '0' && *p <= '9')
+				p++;
+			if (p - s > 2 || *p != '\0')
+				ok = false;
+		}
+		else
+			ok = false;
+		nseg++;
+	}
+	if (ok && (len == 0 || region[len - 1] < '0' || region[len - 1] > '9'))
+		ok = false;
+	if (!ok)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: \"%s\" is not an AWS region", region),
+				 errhint("Name a region such as us-east-1, or set the server's "
+						 "endpoint option.")));
+
+	for (int i = 0; i < lengthof(other_partitions); i++)
+		if (strncmp(region, other_partitions[i], strlen(other_partitions[i])) == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("columnar: no S3 endpoint can be derived for region "
+							"\"%s\"", region),
+					 errhint("Set the server's endpoint option to the S3 "
+							 "endpoint of that partition.")));
+
+	*derived = true;
+	return psprintf("https://s3.%s.amazonaws.com%s", region,
+					strncmp(region, "cn-", 3) == 0 ? ".cn" : "");
+}
+
+/*
  * Resolve an s3://bucket/key URL: endpoint and region from the catalog config
  * when present, else the environment; credentials from the config's mapping
  * triple when present, else the environment IF ambient use is allowed
@@ -2005,11 +2144,13 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	const char *ephost;
 	size_t		ephostlen;
 	int			epport;
+	const char *epsrc;			/* names the endpoint's source in a refusal */
 	const char *region;
 	const char *token;
 	const char *addr;
 	char	   *authhost;
 	bool		virtualHost;
+	bool		derived = false;	/* endpoint derived from the region (#2123) */
 	bool		ambientOk = (cfg == NULL || cfg->allow_ambient);
 	StringInfoData path;
 	MemoryContext oldcxt;
@@ -2054,19 +2195,31 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("columnar: userinfo in \"%s\" is not supported", h->url)));
 
-	if (cfg != NULL && cfg->endpoint != NULL)
+	/*
+	 * An empty endpoint or region from the config is no value (#2407 S1): a REST
+	 * catalog can vend "s3.region": "", and the derivation already falls back to
+	 * the environment for it, so the signature must too, or the host and the
+	 * scope name different regions.
+	 */
+	if (cfg != NULL && cfg->endpoint != NULL && cfg->endpoint[0] != '\0')
+	{
 		ep = cfg->endpoint;
+		epsrc = cfg->vended ? "the catalog's vended \"s3.endpoint\""
+			: "the server's \"endpoint\" option";
+	}
 	else
 	{
 		ep = os_env_ctl("AWS_ENDPOINT_URL", getenv("AWS_ENDPOINT_URL"));
+		epsrc = "AWS_ENDPOINT_URL in the server environment";
 		if (ep == NULL || ep[0] == '\0')
 		{
 			/* GCS has a well-known interop endpoint; S3 requires an explicit
 			 * one, since there is no single default S3 authority (#621). */
+			epsrc = "the default endpoint";
 			if (isGs)
 				ep = "https://storage.googleapis.com";
 			else
-				ep = os_require_env("AWS_ENDPOINT_URL", h->url);
+				ep = os_derive_s3_endpoint(cfg, h->url, &derived);
 		}
 	}
 	/*
@@ -2149,15 +2302,11 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	if (epport < 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: %s has an invalid port",
-						(cfg != NULL && cfg->endpoint != NULL)
-						? (cfg->vended ? "the catalog's vended \"s3.endpoint\""
-						   : "the server's \"endpoint\" option")
-						: "AWS_ENDPOINT_URL in the server environment"),
+				 errmsg("columnar: %s has an invalid port", epsrc),
 				 errdetail("A port is a decimal number from 1 to 65535, and only "
 						   "a \"/\" may follow it.")));
 
-	if (cfg != NULL && cfg->region != NULL)
+	if (cfg != NULL && cfg->region != NULL && cfg->region[0] != '\0')
 		region = cfg->region;
 	else
 	{
@@ -2178,6 +2327,30 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 								"environment", h->url)));
 		}
 	}
+
+	addr = GetConfigOption("pgcolumnar.objstore_s3_addressing", true, false);
+	virtualHost = (addr != NULL && pg_strcasecmp(addr, "virtual") == 0);
+
+	/*
+	 * A bucket with a dot under virtual-host addressing on a DERIVED endpoint
+	 * (#2123): "my.bucket.s3.us-east-1.amazonaws.com" is not covered by AWS's
+	 * *.s3.<region>.amazonaws.com certificate, so the read would fail TLS
+	 * verification with a reason that names no bucket. The SDKs switch to path
+	 * style quietly; this refuses and says so instead. A configured endpoint is
+	 * left alone: the operator chose that host and its certificate.
+	 *
+	 * BEFORE THE SWITCH TO TopMemoryContext below (#2407 N1): raised after it,
+	 * every refusal left the bucket name and the host there for good, about
+	 * 100 bytes per statement.
+	 */
+	if (virtualHost && derived && memchr(bucket, '.', slash - bucket) != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: bucket \"%s\" has a dot, which virtual-host "
+						"addressing on a derived endpoint cannot verify over TLS",
+						pnstrdup(bucket, slash - bucket)),
+				 errhint("SET pgcolumnar.objstore_s3_addressing = 'path' to read "
+						 "this bucket.")));
 
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	if (cfg != NULL && cfg->akid != NULL)
@@ -2226,8 +2399,6 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	 * endpoint allow-list still authorizes the endpoint authority, so auth_host
 	 * carries it under virtual-host.
 	 */
-	addr = GetConfigOption("pgcolumnar.objstore_s3_addressing", true, false);
-	virtualHost = (addr != NULL && pg_strcasecmp(addr, "virtual") == 0);
 
 	initStringInfo(&path);
 	appendStringInfoChar(&path, '/');
