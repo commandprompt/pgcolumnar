@@ -29,12 +29,21 @@
 #              only the partition map can prune by k. S1 appends ids 1-3 with
 #              k = 10, 20, 30 (three files); then k is renamed to k_old and a new
 #              k (3) is added; S2 appends id 4.
+#   db.ttnest  nested columns as of an older schema (#2404). Schema 0:
+#                id long; s struct<a long, b string>;
+#                l list<struct<x long, y string>>
+#              S1 appends ids 1-2 and S2 appends id 3. Then s.b is renamed b_old,
+#              a NEW s.b and s.c are added (struct s gains children), y is dropped
+#              from l's element struct, and a top-level `added` long is added. S3
+#              appends id 4 under that schema. A nested column bound through the
+#              current schema instead of S2's reads the new b (NULL for S2's rows),
+#              accepts the later child c, and refuses y.
 #
 # The metadata files a step leaves behind are kept only under stable names in the
 # table's metadata/ directory (pyiceberg's numbered files are not committed):
 #   tt_s1, tt_s2, tt_stale (after the schema and spec change, before S3: its
 #   current snapshot is S2 under schema 0 while its current schema is the new
-#   one), tt (final); ttroll (final); ttpart (final).
+#   one), tt (final); ttroll (final); ttpart (final); ttnest (final).
 #
 # The oracle expected_tt.json records each snapshot's id, timestamp and schema-id
 # and pyiceberg's own scan(snapshot_id=...) rows for it, keyed by field id so the
@@ -51,7 +60,7 @@ from pyiceberg.expressions import EqualTo
 from pyiceberg.partitioning import PartitionField, PartitionSpec
 from pyiceberg.schema import Schema
 from pyiceberg.transforms import IdentityTransform
-from pyiceberg.types import LongType, NestedField, StringType
+from pyiceberg.types import ListType, LongType, NestedField, StringType, StructType
 
 OUT = sys.argv[1]                                   # fixtures/iceberg/warehouse_tt
 ROOT = sys.argv[2] if len(sys.argv) > 2 else "/tmp/pgc_ice_tt"
@@ -161,14 +170,53 @@ part.append(pa.table({"id": pa.array([4], pa.int64()), "k_old": pa.array([40], p
 part = cat.load_table("db.ttpart")
 keep(part, "ttpart")
 
+# ---- db.ttnest ---------------------------------------------------------------------
+nest = cat.create_table(
+    "db.ttnest",
+    schema=Schema(NestedField(1, "id", LongType(), required=False),
+                  NestedField(2, "s", StructType(NestedField(3, "a", LongType(), required=False),
+                                                 NestedField(4, "b", StringType(), required=False)),
+                              required=False),
+                  NestedField(5, "l", ListType(6, StructType(NestedField(7, "x", LongType(), required=False),
+                                                             NestedField(8, "y", StringType(), required=False)),
+                                               element_required=False), required=False)),
+    properties={"format-version": "2"})
+
+
+def nest_append(rows):
+    nest.append(pa.Table.from_pylist(rows, schema=nest.schema().as_arrow()))
+
+
+tick()
+nest_append([{"id": 1, "s": {"a": 10, "b": "b1"}, "l": [{"x": 1, "y": "y1a"}, {"x": 2, "y": "y1b"}]},
+             {"id": 2, "s": {"a": 20, "b": "b2"}, "l": [{"x": 3, "y": "y2"}]}])
+n1 = nest.current_snapshot().snapshot_id
+tick()
+nest_append([{"id": 3, "s": {"a": 30, "b": "b3"}, "l": [{"x": 4, "y": "y3"}]}])
+n2 = nest.current_snapshot().snapshot_id
+tick()
+with nest.update_schema() as u:
+    u.rename_column(("s", "b"), "b_old")
+with nest.update_schema() as u:
+    u.add_column(("s", "b"), StringType())
+    u.add_column(("s", "c"), LongType())
+    u.delete_column(("l", "element", "y"))
+    u.add_column("added", LongType())
+tick()
+nest_append([{"id": 4, "s": {"a": 40, "b_old": "o4", "b": "n4", "c": 400}, "l": [{"x": 5}], "added": 4000}])
+nest = cat.load_table("db.ttnest")
+n3 = nest.current_snapshot().snapshot_id
+keep(nest, "ttnest")
+
 # ---- copy out ----------------------------------------------------------------------
+TABLES = ("tt", "ttroll", "ttpart", "ttnest")
 shutil.rmtree(OUT, ignore_errors=True)
-for name in ("tt", "ttroll", "ttpart"):
+for name in TABLES:
     shutil.copytree(os.path.join(ROOT, "db", name), os.path.join(OUT, "db", name))
 for name, src in stable.items():
-    table = name if name in ("ttroll", "ttpart") else "tt"
+    table = name if name in TABLES else "tt"
     shutil.copy(src, os.path.join(OUT, "db", table, "metadata", f"{name}.metadata.json"))
-for name in ("tt", "ttroll", "ttpart"):              # only the stable names are kept
+for name in TABLES:                                  # only the stable names are kept
     mdir = os.path.join(OUT, "db", name, "metadata")
     for f in os.listdir(mdir):
         if f[:5].isdigit() and f.endswith(".metadata.json"):
@@ -200,7 +248,7 @@ def files_of(t, sid):
 
 
 tt = cat.load_table("db.tt")
-oracle = {"recorded_root": ROOT, "tt": {}, "ttroll": {}, "ttpart": {}}
+oracle = {"recorded_root": ROOT, "tt": {}, "ttroll": {}, "ttpart": {}, "ttnest": {}}
 for label, sid in (("S1", s1), ("S2", s2), ("Sb", sb), ("S3", s3), ("S4", s4)):
     snap = tt.metadata.snapshot_by_id(sid)
     oracle["tt"][label] = {"snapshot_id": sid, "timestamp_ms": snap.timestamp_ms,
@@ -211,6 +259,15 @@ for label, sid in (("S1", r1), ("S2", r2)):
                                "timestamp_ms": roll.metadata.snapshot_by_id(sid).timestamp_ms}
 oracle["ttroll"]["log"] = [[e.snapshot_id, e.timestamp_ms] for e in roll.metadata.snapshot_log]
 oracle["ttpart"]["S1"] = {"snapshot_id": p1, "files": files_of(part, p1)}
+# ttnest: pyiceberg's own rows per snapshot, read through the snapshot's schema
+# (pyiceberg 0.12 binds a time-travel scan to it), each as {name: value} with the
+# nested values as pyiceberg returns them, sorted by id
+for label, sid in (("S1", n1), ("S2", n2), ("S3", n3)):
+    snap = nest.metadata.snapshot_by_id(sid)
+    oracle["ttnest"][label] = {"snapshot_id": sid, "timestamp_ms": snap.timestamp_ms,
+                               "schema_id": snap.schema_id,
+                               "rows": sorted(nest.scan(snapshot_id=sid).to_arrow().to_pylist(),
+                                              key=lambda r: r["id"])}
 with open(os.path.join(OUT, "expected_tt.json"), "w") as f:
     json.dump(oracle, f, indent=1, sort_keys=True)
 
