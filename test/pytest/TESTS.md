@@ -18859,4 +18859,5 @@ Removal proof, in both harnesses on PG 18, with the same names red in each. On m
 
 | test | what it holds |
 | --- | --- |
-| `test_header_crlf_never_reaches_the_wire` | one case per shell check: the refusals by source with nothing sent and nothing echoed, the controls, the premise on the stored rows, no injected line anywhere, and no backend died |
+| `test_header_crlf_suite_can_run_here` | the object-store module is installed, and the premise that the three catalog rows written by UPDATE carry their CR or LF |
+| `test_header_crlf_never_reaches_the_wire` | one case per other shell check: the refusals by source with nothing sent and nothing echoed, the controls, no injected line anywhere, and no backend died |

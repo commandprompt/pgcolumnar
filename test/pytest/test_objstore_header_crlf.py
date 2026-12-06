@@ -42,7 +42,6 @@ from pgc_vacuity import query_error
 TEST = pathlib.Path(__file__).resolve().parents[1]
 BUCKET = "pgc-bucket"
 DENIED = "was denied (HTTP 403"
-REFUSED = "22023; requests=0 marker=0"
 
 
 def _mk(arm):
@@ -348,37 +347,36 @@ def hc(pgc_cluster):
 CHECKS = [
     ("v0", "an ordinary vended region, token and key reach the endpoint and sign the request",
      "28000; reached marker=0; signed=yes"),
-    ("v1", "a vended s3.region with CR LF is refused before any request (22023)", REFUSED),
-    ("v2", "a vended s3.session-token with CR LF is refused before any request (22023)", REFUSED),
-    ("v3", "a vended s3.access-key-id with CR LF is refused before any request (22023)", REFUSED),
-    ("v4", "a vended s3.endpoint with CR LF is refused before any request (22023)", REFUSED),
-    ("v5", "a vended s3.region with a bare CR is refused before any request (22023)", REFUSED),
-    ("v6", "a vended s3.session-token with a bare LF is refused before any request (22023)", REFUSED),
-    ("v7", "a vended client.region with CR LF is refused before any request (22023)", REFUSED),
+    ("v1", "a vended s3.region with CR LF is refused before any request (22023)", "22023; requests=0 marker=0"),
+    ("v2", "a vended s3.session-token with CR LF is refused before any request (22023)", "22023; requests=0 marker=0"),
+    ("v3", "a vended s3.access-key-id with CR LF is refused before any request (22023)", "22023; requests=0 marker=0"),
+    ("v4", "a vended s3.endpoint with CR LF is refused before any request (22023)", "22023; requests=0 marker=0"),
+    ("v5", "a vended s3.region with a bare CR is refused before any request (22023)", "22023; requests=0 marker=0"),
+    ("v6", "a vended s3.session-token with a bare LF is refused before any request (22023)", "22023; requests=0 marker=0"),
+    ("v7", "a vended client.region with CR LF is refused before any request (22023)", "22023; requests=0 marker=0"),
     ("f0", "an ordinary server and user mapping are accepted and their read reaches the endpoint",
      "28000; reached marker=0"),
-    ("f1", "a server region with CR LF is refused at CREATE (22023)", REFUSED),
-    ("f2", "a server endpoint with CR LF is refused at CREATE (22023)", REFUSED),
-    ("f3", "a server region with a bare CR is refused at CREATE (22023)", REFUSED),
-    ("f4", "a user mapping access_key_id with CR LF is refused at CREATE (22023)", REFUSED),
-    ("f5", "a user mapping secret_access_key with CR LF is refused at CREATE (22023)", REFUSED),
-    ("f6", "a user mapping session_token with CR LF is refused at CREATE (22023)", REFUSED),
-    ("f7", "a user mapping session_token with a bare LF is refused at CREATE (22023)", REFUSED),
+    ("f1", "a server region with CR LF is refused at CREATE (22023)", "22023; requests=0 marker=0"),
+    ("f2", "a server endpoint with CR LF is refused at CREATE (22023)", "22023; requests=0 marker=0"),
+    ("f3", "a server region with a bare CR is refused at CREATE (22023)", "22023; requests=0 marker=0"),
+    ("f4", "a user mapping access_key_id with CR LF is refused at CREATE (22023)", "22023; requests=0 marker=0"),
+    ("f5", "a user mapping secret_access_key with CR LF is refused at CREATE (22023)", "22023; requests=0 marker=0"),
+    ("f6", "a user mapping session_token with CR LF is refused at CREATE (22023)", "22023; requests=0 marker=0"),
+    ("f7", "a user mapping session_token with a bare LF is refused at CREATE (22023)", "22023; requests=0 marker=0"),
     ("f8", "a server region with CR LF is refused at ALTER (22023)", "22023; reached marker=0"),
     ("f9", "a server endpoint with CR LF is refused at ALTER (22023)", "22023; reached marker=0"),
     ("f10", "a user mapping access_key_id with CR LF is refused at ALTER (22023)", "22023; reached marker=0"),
     ("f11", "a user mapping secret_access_key with CR LF is refused at ALTER (22023)", "22023; reached marker=0"),
     ("f12", "a user mapping session_token with CR LF is refused at ALTER (22023)", "22023; reached marker=0"),
-    ("g rows", "premise: the three catalog rows carry their CR or LF", "12"),
-    ("g1", "the read signer refuses a stored region with CR LF (22023)", REFUSED),
-    ("g2", "the read signer refuses a stored access key id with a bare CR (22023)", REFUSED),
-    ("g3", "the write signer refuses a stored session token with a bare LF (22023)", REFUSED),
+    ("g1", "the read signer refuses a stored region with CR LF (22023)", "22023; requests=0 marker=0"),
+    ("g2", "the read signer refuses a stored access key id with a bare CR (22023)", "22023; requests=0 marker=0"),
+    ("g3", "the write signer refuses a stored session token with a bare LF (22023)", "22023; requests=0 marker=0"),
     ("e0", "an ordinary environment reaches the endpoint", "28000; reached marker=0"),
-    ("e1", "AWS_REGION with CR LF is refused before any request (22023)", REFUSED),
-    ("e2", "AWS_DEFAULT_REGION with a bare CR is refused before any request (22023)", REFUSED),
-    ("e3", "AWS_ACCESS_KEY_ID with CR LF is refused before any request (22023)", REFUSED),
-    ("e4", "AWS_SESSION_TOKEN with a bare LF is refused before any request (22023)", REFUSED),
-    ("e5", "AWS_ENDPOINT_URL with CR LF is refused before any request (22023)", REFUSED),
+    ("e1", "AWS_REGION with CR LF is refused before any request (22023)", "22023; requests=0 marker=0"),
+    ("e2", "AWS_DEFAULT_REGION with a bare CR is refused before any request (22023)", "22023; requests=0 marker=0"),
+    ("e3", "AWS_ACCESS_KEY_ID with CR LF is refused before any request (22023)", "22023; requests=0 marker=0"),
+    ("e4", "AWS_SESSION_TOKEN with a bare LF is refused before any request (22023)", "22023; requests=0 marker=0"),
+    ("e5", "AWS_ENDPOINT_URL with CR LF is refused before any request (22023)", "22023; requests=0 marker=0"),
     ("none", "no injected header line reached the endpoint in any arm", "0"),
     ("survived", "backend still up and no backend died during the arms", "yes"),
 ]
@@ -392,3 +390,11 @@ def test_header_crlf_never_reaches_the_wire(hc, expect, key, name, want):
         return
     expect.text(hc[key], want, name)
 
+
+def test_header_crlf_suite_can_run_here(hc, expect):
+    """The shell skips the whole suite under the first name; otherwise its premise."""
+    if hc == "objstore":
+        expect.cannot_run("MISSING_DEPENDENCY", "pgcolumnar_objstore.so is not in the pkglibdir",
+                          name="the object-store module is not installed")
+        return
+    expect.text(hc["g rows"], "12", "premise: the three catalog rows carry their CR or LF")
