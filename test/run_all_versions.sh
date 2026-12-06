@@ -270,6 +270,7 @@ SUITES=(
 	objstore_allowlist
 	objstore_credentials
 	objstore_crlf
+	objstore_endpoint_port
 	objstore_error_advice
 	objstore_export_double_cancel
 	objstore_export_open_uploads
