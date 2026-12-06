@@ -660,22 +660,57 @@ check "backend still up after the nested arms" "$(survived "$CRASHES_BEFORE")" "
 # An attribute that names no field of the struct is refused 42703, and the message
 # names the schema the struct was bound through, as the primitive refusal does: the
 # schema of the snapshot being read when that is not the current schema, else the
-# table's current schema. ttnest_tag is ttnest with a tag n2 at S2, written here.
+# table's current schema. ttnest_var, written here, is ttnest with a tag n2 at S2,
+# and with three columns no data file holds added to schema 0 and the current
+# schema: ss struct<sub struct<a>>, mkey map<struct<a>, string> and
+# mval map<string, struct<a>>. A refusal is raised while the columns are bound,
+# before any data file is opened, so they need none.
 # Each arm names the mutant it kills: ALWAYSCUR words every nested refusal "current"
 # (the defect); ALWAYSSNAP words it "snapshot" whatever was bound; INVERT swaps the
 # two; PINFLAG takes the flag from the bound's schema_current alone, so the foreign
 # table, whose pin names even the current schema by id, says "snapshot" with no
-# option; PRIMFLAG does that for the primitive refusal.
-NEST_TAG="$DEST/db/ttnest/metadata/ttnest_tag.metadata.json"
-python3 -c "
-import json,sys; m=json.load(open(sys.argv[1])); m['refs']['n2']={'snapshot-id':int(sys.argv[3]),'type':'tag'}
-json.dump(m,open(sys.argv[2],'w'))" "$NEST" "$NEST_TAG" "$NS2"
-q "CREATE TYPE tn_sz AS (a bigint, z bigint)" >/dev/null
+# option; PRIMFLAG does that for the primitive refusal; DEEPCUR and DEEPSNAP pass
+# "current" or "snapshot" instead of the flag at one recursive call (the list
+# element, the struct child, the map key or the map value).
+NEST_VAR="$DEST/db/ttnest/metadata/ttnest_var.metadata.json"
+python3 - "$NEST" "$NEST_VAR" "$NS2" <<'PY'
+import json, sys
+m = json.load(open(sys.argv[1]))
+m["refs"]["n2"] = {"snapshot-id": int(sys.argv[3]), "type": "tag"}
+def st(fid):
+    return {"type": "struct", "fields": [{"id": fid, "name": "a", "required": False, "type": "long"}]}
+for sc in m["schemas"]:
+    if sc["schema-id"] in (0, m["current-schema-id"]):
+        sc["fields"] += [
+            {"id": 901, "name": "ss", "required": False, "type": {"type": "struct", "fields": [
+                {"id": 902, "name": "sub", "required": False, "type": st(903)}]}},
+            {"id": 904, "name": "mkey", "required": False, "type": {"type": "map", "key-id": 905, "key": st(906),
+                "value-id": 907, "value": "string", "value-required": False}},
+            {"id": 908, "name": "mval", "required": False, "type": {"type": "map", "key-id": 909, "key": "string",
+                "value-id": 910, "value": st(911), "value-required": False}}]
+m["last-column-id"] = max(m.get("last-column-id", 0), 911)
+json.dump(m, open(sys.argv[2], "w"))
+PY
+q "CREATE TYPE tn_sz AS (a bigint, z bigint);
+CREATE TYPE tn_xz AS (x bigint, z bigint);
+CREATE TYPE tn_ssz AS (sub tn_sz);
+CREATE TYPE tn_mkz AS (key tn_sz, value text);
+CREATE TYPE tn_mvz AS (key text, value tn_sz)" >/dev/null
+# deep SEL WORDING -> the four refusals of z under l's element, ss.sub, mkey's key and
+# mval's value, through ttnest_var with selector SEL (or none), each matched to WORDING
+deep() {
+	local c f out=""
+	for c in "l tn_xz[]" "ss tn_ssz" "mkey tn_mkz[]" "mval tn_mvz[]"; do
+		if [ -n "$1" ]; then f="$(scan "$NEST_VAR" "$1")"; else f="pgcolumnar.iceberg_scan('$NEST_VAR')"; fi
+		out="$out / $(refused "SELECT * FROM $f AS t(id bigint, $c)" 42703 ERROR "iceberg: attribute \"z\" of nested column \"${c%% *}\" is not a field of struct \"[^\"]+\" in the $2\$")"
+	done
+	echo "${out# / }"
+}
 M_SNAP_C='iceberg: attribute "c" of nested column "s" is not a field of struct "s" in the schema of the snapshot being read$'
 M_CUR_Z="iceberg: attribute \"z\" of nested column \"s\" is not a field of struct \"s\" in the table's current schema\$"
 ft f_nc_id "id bigint, s tn_sac" "metadata_path '$NEST', snapshot_id '$NS2'" >/dev/null
 ft f_nc_asof "id bigint, s tn_sac" "metadata_path '$NEST', as_of '$Z_NS2'" >/dev/null
-ft f_nc_tag "id bigint, s tn_sac" "metadata_path '$NEST_TAG', ref 'n2'" >/dev/null
+ft f_nc_tag "id bigint, s tn_sac" "metadata_path '$NEST_VAR', ref 'n2'" >/dev/null
 ft f_nz_cur "id bigint, s tn_sz" "metadata_path '$NEST'" >/dev/null
 ft f_nzz_cur "id bigint, zz bigint" "metadata_path '$NEST'" >/dev/null
 ft f_nadd_id "id bigint, added bigint" "metadata_path '$NEST', snapshot_id '$NS2'" >/dev/null
@@ -689,7 +724,7 @@ check "nested refusal FDW: snapshot_id S2 and as_of at S2's instant each name th
 	"42703 (ERROR matches) / 42703 (ERROR matches)"
 # ALWAYSCUR, INVERT
 check "nested refusal: a tag at S2, through iceberg_scan and the foreign table, names the schema of the snapshot being read for the later child c (42703)" \
-	"$(refused "SELECT * FROM $(scan "$NEST_TAG" "ref => 'n2'") AS t(id bigint, s tn_sac)" 42703 ERROR "$M_SNAP_C") / $(refused "SELECT * FROM f_nc_tag" 42703 ERROR "$M_SNAP_C")" \
+	"$(refused "SELECT * FROM $(scan "$NEST_VAR" "ref => 'n2'") AS t(id bigint, s tn_sac)" 42703 ERROR "$M_SNAP_C") / $(refused "SELECT * FROM f_nc_tag" 42703 ERROR "$M_SNAP_C")" \
 	"42703 (ERROR matches) / 42703 (ERROR matches)"
 # ALWAYSSNAP, INVERT
 check "control: ttnest with no selector names the table's current schema for a child no schema has (42703)" \
@@ -702,6 +737,14 @@ check "nested refusal FDW: with no option the foreign table names the table's cu
 check "FDW refusal: with no option the foreign table names the table's current schema for a primitive column no schema has, and snapshot_id S2 the schema of the snapshot being read for the later primitive added (42703)" \
 	"$(refused "SELECT * FROM f_nzz_cur" 42703 ERROR "iceberg: output column \"zz\" is not a field in the table's current schema\$") / $(refused "SELECT * FROM f_nadd_id" 42703 ERROR 'iceberg: output column "added" is not a field in the schema of the snapshot being read$')" \
 	"42703 (ERROR matches) / 42703 (ERROR matches)"
+# ALWAYSCUR, INVERT, DEEPCUR
+check "nested refusal: snapshot_id S2 names the schema of the snapshot being read for an attribute no schema has under a list element, a struct, a map key and a map value (42703)" \
+	"$(deep "snapshot_id => $NS2" "schema of the snapshot being read")" \
+	"42703 (ERROR matches) / 42703 (ERROR matches) / 42703 (ERROR matches) / 42703 (ERROR matches)"
+# ALWAYSSNAP, INVERT, DEEPSNAP
+check "control: ttnest_var with no selector names the table's current schema for an attribute no schema has under a list element, a struct, a map key and a map value (42703)" \
+	"$(deep "" "table's current schema")" \
+	"42703 (ERROR matches) / 42703 (ERROR matches) / 42703 (ERROR matches) / 42703 (ERROR matches)"
 check "backend still up after the nested refusal arms" "$(survived "$CRASHES_BEFORE")" "1"
 
 # ==== the REST path, against the hermetic fixture catalog ==============================
