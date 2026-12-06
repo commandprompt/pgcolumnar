@@ -420,9 +420,10 @@ def _rwcic(dsn, t, verb_sql):
         rw.start(verb_sql)
         w1 = _waiting(dsn, "other", "rw")
         h2 = _held(dsn, "cic", tenths=1)
-        cic.join()
+        # the verb's transaction ends first: a verb that did not wait would otherwise hold the build's wait
         rw.join()
         rw.run("COMMIT")
+        cic.join()
         return (f"{h1}|{w1}|{h2}|{dt}|{cic.outcome()}|{_indexes_of(dsn, t)}|{rw.outcome()}|"
                 f"{before}|{_one(dsn, f'SELECT count(*) FROM {t}')}")
     finally:

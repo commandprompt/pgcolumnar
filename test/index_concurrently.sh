@@ -1024,8 +1024,10 @@ rwcic() {	# rwcic TABLE VERB_SQL -> held|verb waiting|still held|verb's deadlock
 	sess_send rw "$2"
 	w1="$(waiting other rw)"
 	h2="$(held cic 1)"
+	# the verb's transaction ends first: a verb that did not wait would otherwise hold the build's wait
+	sess_send rw "COMMIT;"
+	sess_wait rw "$(sess_mark rw)" 1200 || echo "-- the verb did not finish on $t" >&2
 	sess_wait cic "$tok" 1200 || echo "-- the DDL did not finish on $t" >&2
-	sess_run rw "COMMIT;"
 	echo "$h1|$w1|$h2|$dt|$(sess_err cic)|$(indexes_of "$t")|$(sess_err rw)|$before|$(q "SELECT count(*) FROM $t")"
 	sess_close cic; sess_close rw
 }
