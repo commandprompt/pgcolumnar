@@ -43,7 +43,6 @@ pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 MODDIR="$("$PGC_PG_CONFIG" --pkglibdir)"
 [ -f "$MODDIR/pgcolumnar_objstore.so" ] \
 	|| pgc_skip objstore "the object-store module is not installed"
-python3 -c 'import pyarrow.parquet' 2>/dev/null || pgc_skip pyarrow "pyarrow is required to write the fixture"
 command -v openssl >/dev/null || pgc_skip openssl "openssl CLI is required to generate the fixture PKI"
 
 HERE="$(dirname "${BASH_SOURCE[0]}")"
@@ -73,12 +72,11 @@ openssl x509 -req -in "$PKI/sts.csr" -CA "$PKI/ca.pem" -CAkey "$PKI/ca.key" -CAc
 chmod 644 "$PKI"/*
 
 # ---- the object, the S3 fixture and the token files -------------------------
-mkdir -p "$PGC_WORKDIR/data/$BUCKET/web"
-python3 -c 'import sys, pyarrow as pa, pyarrow.parquet as pq
-pq.write_table(pa.table({"id": pa.array([1, 2, 3], pa.int32())}), sys.argv[1])' \
-	"$PGC_WORKDIR/data/$BUCKET/web/x.parquet"
+# the object itself is written by the cluster, below, with export_parquet
+mkdir -p "$PGC_WORKDIR/s3data/$BUCKET/web"
+chmod -R 777 "$PGC_WORKDIR/s3data"
 S3_PORT="$(pgc_pick_free_port "$PGC_AUX_PORT_LO" "$PGC_AUX_PORT_HI")"
-python3 "$HERE/objstore_http_server.py" --dir "$PGC_WORKDIR/data" --port "$S3_PORT" \
+python3 "$HERE/objstore_http_server.py" --dir "$PGC_WORKDIR/s3data" --port "$S3_PORT" \
 	--log "$PGC_WORKDIR/s3.log" --sigv4-key "$STS_AKID" --sigv4-secret "$STS_SECRET" \
 	--sigv4-region us-east-1 --sigv4-token "$STS_TOKEN" > "$PGC_WORKDIR/s3.out" 2>&1 &
 PIDS="$PIDS $!"
@@ -141,6 +139,10 @@ pg_restart_env
 CRASHES_BEFORE="$(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null)"
 CRASHES_BEFORE="${CRASHES_BEFORE:-0}"
 q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
+q "CREATE TABLE wi_src (id int) USING pgcolumnar; INSERT INTO wi_src VALUES (1), (2), (3);
+   SELECT pgcolumnar.export_parquet('wi_src', '$PGC_WORKDIR/s3data/$BUCKET/web/x.parquet');" >/dev/null
+check "premise: the cluster wrote the three-row object the S3 fixture serves" \
+	"$(q "SELECT count(*) FROM pgcolumnar.read_parquet('$PGC_WORKDIR/s3data/$BUCKET/web/x.parquet') AS t(id int)")" "3"
 
 # ---- the environment's web identity ----------------------------------------
 start_sts ok
@@ -148,13 +150,14 @@ webid "$STS_ok"
 out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA 2>&1 <<SQLEOF
 SET log_min_messages = debug5;
 $RP;
-$RP;
 SQLEOF
 )"
 check "web identity from the environment reads the object, signed with the stub's keys and session token" \
 	"$(head -1 <<<"$out") sts=$(calls ok) s3=$([ "$(s3reqs)" -gt 0 ] && echo reached || echo none)" "3 sts=1 s3=reached"
+b="$(calls ok)"
+out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA -c "$RP" -c "$RP" 2>&1 | tr '\n' ' ')"
 check "a second read in the same backend uses the cached credentials" \
-	"$(sed -n 2p <<<"$out") sts=$(calls ok)" "3 sts=1"
+	"$out new=$(( $(calls ok) - b ))" "3 3  new=1"
 check "the STS request is a POST of AssumeRoleWithWebIdentity with the role, a pgcolumnar session name and the token in the body" \
 	"$(python3 - "$PGC_WORKDIR/sts_ok.log" "$WEBID" <<'PYEOF'
 import json, re, sys
@@ -257,20 +260,25 @@ check "a reply already inside the 10-minute margin is used once per read, with n
 
 start_sts tok
 pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_WEB_IDENTITY_TOKEN_FILE='$PGC_WORKDIR/empty.token' AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$STS_tok'"
+b="$(calls tok)"
 r="$(res "$RP")"
 check "an empty token file is refused, naming AWS_WEB_IDENTITY_TOKEN_FILE, before any STS call (28000)" \
-	"$(state "$r") $(grep -c AWS_WEB_IDENTITY_TOKEN_FILE "$PGC_WORKDIR/last.err") sts=$(calls tok)" "28000 1 sts=0"
+	"$(state "$r") $(grep -c AWS_WEB_IDENTITY_TOKEN_FILE "$PGC_WORKDIR/last.err") sts=$(( $(calls tok) - b ))" "28000 1 sts=0"
 pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_WEB_IDENTITY_TOKEN_FILE='$PGC_WORKDIR/no-such.token' AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$STS_tok'"
+b="$(calls tok)"
 r="$(res "$RP")"
 check "a missing token file is refused, naming AWS_WEB_IDENTITY_TOKEN_FILE, before any STS call (28000)" \
-	"$(state "$r") $(grep -c AWS_WEB_IDENTITY_TOKEN_FILE "$PGC_WORKDIR/last.err") sts=$(calls tok)" "28000 1 sts=0"
+	"$(state "$r") $(grep -c AWS_WEB_IDENTITY_TOKEN_FILE "$PGC_WORKDIR/last.err") sts=$(( $(calls tok) - b ))" "28000 1 sts=0"
 pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$STS_tok'"
+b="$(calls tok)"
+r="$(res "$RP")"
 check "control: AWS_ROLE_ARN without a token file is not web identity, and the read is refused for lack of credentials (28000)" \
-	"$(state "$(res "$RP")") sts=$(calls tok)" "28000 sts=0"
+	"$(state "$r") sts=$(( $(calls tok) - b ))" "28000 sts=0"
 webid "$STS_tok" "AWS_ACCESS_KEY_ID=ENVSTATICKEY AWS_SECRET_ACCESS_KEY=envstaticsecret"
+b="$(calls tok)"
 r="$(res "$RP")"
 check "control: the environment's static keys win over its web identity, so the fixture refuses them and STS is not asked" \
-	"$(state "$r") $(grep -c 'was denied' <<<"$r") sts=$(calls tok)" "28000 1 sts=0"
+	"$(state "$r") $(grep -c 'was denied' <<<"$r") sts=$(( $(calls tok) - b ))" "28000 1 sts=0"
 
 start_sts stall --stall 30
 webid "$STS_stall"

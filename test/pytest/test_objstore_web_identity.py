@@ -141,14 +141,6 @@ def wi(pgc_cluster):
     if not _module_installed(pgc_cluster.pg_config):
         yield "objstore"
         return
-    try:
-        import pyarrow as pa
-        import pyarrow.parquet as pq
-    except ModuleNotFoundError as e:
-        if (e.name or "").split(".")[0] != "pyarrow":
-            raise
-        yield "pyarrow"
-        return
     if shutil.which("openssl") is None:
         yield "openssl"
         return
@@ -187,9 +179,11 @@ def wi(pgc_cluster):
     ca = str(pki / "ca.pem")
 
     # ---- the object, the S3 fixture and the token files ----
+    # the object itself is written by the cluster, below, with export_parquet
     (work / "data" / BUCKET / "web").mkdir(parents=True)
-    pq.write_table(pa.table({"id": pa.array([1, 2, 3], pa.int32())}),
-                   str(work / "data" / BUCKET / "web" / "x.parquet"))
+    for d in (work / "data", work / "data" / BUCKET, work / "data" / BUCKET / "web"):
+        d.chmod(0o777)
+    obj = work / "data" / BUCKET / "web" / "x.parquet"
     s3log = work / "s3.log"
     s3port = pick_port(3)
     start([sys.executable, str(TEST / "objstore_http_server.py"), "--dir", str(work / "data"),
@@ -269,23 +263,25 @@ def wi(pgc_cluster):
         restart({})
         dsn = cluster.dsn()
         _quiet(dsn, "CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+        _quiet(dsn, "CREATE TABLE wi_src (id int) USING pgcolumnar")
+        _quiet(dsn, "INSERT INTO wi_src VALUES (1), (2), (3)")
+        _quiet(dsn, f"SELECT pgcolumnar.export_parquet('wi_src', '{obj}')")
+        r["object"] = _scalar(dsn, f"SELECT count(*) FROM pgcolumnar.read_parquet('{obj}') AS t(id int)")
         before = _crashes(log)
 
         # ---- the environment's web identity ----
         ok = start_sts("ok")
         webid_env(ok)
+        res = _run(dsn, ["SET log_min_messages = debug5", RP])
+        first = str(res.rows) if res.state is None else str(res)
+        r["env"] = f"{first} sts={calls('ok')} s3={'reached' if s3reqs() > 0 else 'none'}"
+        b = calls("ok")
         try:
             with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
-                conn.execute("SET log_min_messages = debug5")
-                a = conn.execute(RP).fetchone()[0]
-                n1 = calls("ok")
-                b = conn.execute(RP).fetchone()[0]
-            first, second = str(a), str(b)
+                two = " ".join(str(conn.execute(RP).fetchone()[0]) for _ in range(2))
         except psycopg.Error as exc:
-            first = second = f"{exc.sqlstate} {str(exc).splitlines()[0]}"
-            n1 = calls("ok")
-        r["env"] = f"{first} sts={n1} s3={'reached' if s3reqs() > 0 else 'none'}"
-        r["cached"] = f"{second} sts={calls('ok')}"
+            two = f"{exc.sqlstate} {str(exc).splitlines()[0]}"
+        r["cached"] = f"{two}  new={calls('ok') - b}"
         req = first_req("ok")
         if req is None:
             r["post"] = "no-sts-call"
@@ -392,13 +388,16 @@ def wi(pgc_cluster):
         tok = start_sts("tok")
         for key, path in (("empty", work / "empty.token"), ("nofile", work / "no-such.token")):
             restart(base(AWS_WEB_IDENTITY_TOKEN_FILE=str(path), AWS_STS_ENDPOINT=tok))
+            b = calls("tok")
             res = _run(dsn, [RP])
-            r[key] = f"{res.state} {int('AWS_WEB_IDENTITY_TOKEN_FILE' in res.text)} sts={calls('tok')}"
+            r[key] = f"{res.state} {int('AWS_WEB_IDENTITY_TOKEN_FILE' in res.text)} sts={calls('tok') - b}"
         restart(base(AWS_WEB_IDENTITY_TOKEN_FILE=None, AWS_STS_ENDPOINT=tok))
-        r["noweb"] = f"{_run(dsn, [RP]).state} sts={calls('tok')}"
+        b = calls("tok")
+        r["noweb"] = f"{_run(dsn, [RP]).state} sts={calls('tok') - b}"
         webid_env(tok, AWS_ACCESS_KEY_ID="ENVSTATICKEY", AWS_SECRET_ACCESS_KEY="envstaticsecret")
+        b = calls("tok")
         res = _run(dsn, [RP])
-        r["static"] = f"{res.state} {int('was denied' in res.text)} sts={calls('tok')}"
+        r["static"] = f"{res.state} {int('was denied' in res.text)} sts={calls('tok') - b}"
 
         stall = start_sts("stall", "--stall", "30")
         webid_env(stall)
@@ -497,8 +496,9 @@ def wi(pgc_cluster):
 
 
 CHECKS = [
+    ("object", "premise: the cluster wrote the three-row object the S3 fixture serves", "3"),
     ("env", "web identity from the environment reads the object, signed with the stub's keys and session token", "3 sts=1 s3=reached"),
-    ("cached", "a second read in the same backend uses the cached credentials", "3 sts=1"),
+    ("cached", "a second read in the same backend uses the cached credentials", "3 3  new=1"),
     ("post", "the STS request is a POST of AssumeRoleWithWebIdentity with the role, a pgcolumnar session name and the token in the body",
      "POST / application/x-www-form-urlencoded AssumeRoleWithWebIdentity 2011-06-15 arn:aws:iam::123456789012:role/pgc-env session=pgcolumnar-N token=file"),
     ("sess", "AWS_ROLE_SESSION_NAME names the session", "rows=3 pgc-sess-1"),
@@ -548,7 +548,6 @@ CHECKS = [
 
 SKIPS = {
     "objstore": "the object-store module is not installed",
-    "pyarrow": "pyarrow is required to write the fixture",
     "openssl": "openssl CLI is required to generate the fixture PKI",
 }
 
