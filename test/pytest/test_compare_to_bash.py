@@ -1864,9 +1864,9 @@ NON_SUITE = {
     "run_all_versions": "the shell suite runner itself",
     "run_coverage": "runs shell suites under gcov; a runner, not a suite",
     "run_san": "runs shell suites under ASAN and UBSAN; a runner, not a suite",
-    "capability_sweep": "sweeps the SHELL suites' own accounting with pyarrow masked "
-                        "(selftest 600 and 610); test_capability_decline.py holds "
-                        "the pytest harness to the same rule by its own machinery",
+    "capability_sweep": "sweeps each pyarrow suite and its pytest twin with pyarrow "
+                        "masked (selftest 600 and 610, #2417); a nightly gate over "
+                        "both harnesses, not a suite, so it has no twin of its own",
 }
 
 

@@ -703,8 +703,13 @@ that uses pyarrow twice on PostgreSQL 18. One run has the package installed and
 the other has it masked. The job compares the set of check names each run
 recorded. A suite may keep its names and record a skip under each one. It may
 instead decline as a whole with a failure. What it may not do is lose a check
-without recording either. That job is not part of the suite matrix. Two runs of
-30 suites take about four minutes. That is a nightly cost, not one every pull
+without recording either. The same job then runs each of those suites' pytest
+twins the same two ways, with `PGC_REQUIRE` unset, and compares every test's
+check names (#2417). A twin's test may keep its names, or decline by name on
+pyarrow. It may not fail, and it may not lose a name without declining. Per-PR CI
+cannot see this, because it always has pyarrow. That job is not part of the suite
+matrix. The two shell runs and two pytest sessions over the 55 suites and their
+twins take most of half an hour. That is a nightly cost, not one every pull
 request should pay. A pytest-cluster job runs the
 pytest corpus on 15 through 18, the same majors as the suites above it. Per-PR
 CI runs that job on 17 and 18. The ends of the range are what the nightly adds,
