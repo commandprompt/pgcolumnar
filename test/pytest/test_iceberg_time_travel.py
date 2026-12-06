@@ -298,6 +298,27 @@ NESTED = [
     "nested FDW: snapshot_id S2 and as_of at S2's instant each read y, the dropped element field",
     "backend still up after the nested arms",
 ]
+# #2405: a nested refusal names the schema it bound, as the primitive refusal does.
+# The shell's comments name each arm's mutant: ALWAYSCUR (every nested refusal says
+# "current", the defect), ALWAYSSNAP, INVERT, PINFLAG (the flag from the bound's
+# schema_current alone, so the foreign table says "snapshot" with no option) and
+# PRIMFLAG (the same for the primitive refusal).
+NESTED_MSG = [
+    "nested refusal: snapshot_id S2 and as_of at S2's instant each name the schema of the snapshot being read "
+    "for the later child c (42703)",
+    "nested refusal FDW: snapshot_id S2 and as_of at S2's instant each name the schema of the snapshot being read "
+    "for the later child c (42703)",
+    "nested refusal: a tag at S2, through iceberg_scan and the foreign table, names the schema of the snapshot "
+    "being read for the later child c (42703)",
+    "control: ttnest with no selector names the table's current schema for a child no schema has (42703)",
+    "nested refusal FDW: with no option the foreign table names the table's current schema for a child no schema "
+    "has (42703)",
+    "FDW refusal: with no option the foreign table names the table's current schema for a primitive column no "
+    "schema has, and snapshot_id S2 the schema of the snapshot being read for the later primitive added (42703)",
+    "backend still up after the nested refusal arms",
+]
+M_SNAP_C = 'iceberg: attribute "c" of nested column "s" is not a field of struct "s" in the schema of the snapshot being read$'
+M_CUR_Z = 'iceberg: attribute "z" of nested column "s" is not a field of struct "s" in the table\'s current schema$'
 NEST_TYPES = ("CREATE TYPE tn_s2 AS (a bigint, b text)",
               "CREATE TYPE tn_scur AS (a bigint, b_old text, b text, c bigint)",
               "CREATE TYPE tn_sac AS (a bigint, c bigint)",
@@ -761,6 +782,39 @@ def tt(pgc_cluster, server_dir):
         put(NESTED[12], nest_l("f_nl_id") + " / " + nest_l("f_nl_asof"), f"{NS2_L} / {NS2_L}")
         put(NESTED[13], _survived(dsn, log, before), "1")
 
+        # ---- #2405: a nested refusal names the schema it bound (ttnest_tag: a tag n2 at S2)
+        NEST_TAG = NEST.with_name("ttnest_tag.metadata.json")
+        nj_tag = json.loads(NEST.read_text())
+        nj_tag["refs"]["n2"] = {"snapshot-id": ns2, "type": "tag"}
+        NEST_TAG.write_text(json.dumps(nj_tag))
+        _state(dsn, "CREATE TYPE tn_sz AS (a bigint, z bigint)")
+        ft("f_nc_id", "id bigint, s tn_sac", f"metadata_path '{NEST}', snapshot_id '{ns2}'")
+        ft("f_nc_asof", "id bigint, s tn_sac", f"metadata_path '{NEST}', as_of '{_iso(nt2)}'")
+        ft("f_nc_tag", "id bigint, s tn_sac", f"metadata_path '{NEST_TAG}', ref 'n2'")
+        ft("f_nz_cur", "id bigint, s tn_sz", f"metadata_path '{NEST}'")
+        ft("f_nzz_cur", "id bigint, zz bigint", f"metadata_path '{NEST}'")
+        ft("f_nadd_id", "id bigint, added bigint", f"metadata_path '{NEST}', snapshot_id '{ns2}'")
+
+        def refc(sql, regex):
+            return _refused(dsn, sql, "42703", "ERROR", regex)
+        two = "42703 (ERROR matches) / 42703 (ERROR matches)"
+        asof_ns2 = _scan(NEST, f"as_of => '{_iso(nt2)}'")
+        tag_ns2 = _scan(NEST_TAG, "ref => 'n2'")
+        put(NESTED_MSG[0], refc(f"SELECT * FROM {at_ns2} AS t(id bigint, s tn_sac)", M_SNAP_C) + " / " +
+            refc(f"SELECT * FROM {asof_ns2} AS t(id bigint, s tn_sac)", M_SNAP_C), two)
+        put(NESTED_MSG[1], refc("SELECT * FROM f_nc_id", M_SNAP_C) + " / " + refc("SELECT * FROM f_nc_asof", M_SNAP_C),
+            two)
+        put(NESTED_MSG[2], refc(f"SELECT * FROM {tag_ns2} AS t(id bigint, s tn_sac)", M_SNAP_C) +
+            " / " + refc("SELECT * FROM f_nc_tag", M_SNAP_C), two)
+        put(NESTED_MSG[3], refc(f"SELECT * FROM pgcolumnar.iceberg_scan('{NEST}') AS t(id bigint, s tn_sz)", M_CUR_Z),
+            "42703 (ERROR matches)")
+        put(NESTED_MSG[4], refc("SELECT * FROM f_nz_cur", M_CUR_Z), "42703 (ERROR matches)")
+        put(NESTED_MSG[5], refc("SELECT * FROM f_nzz_cur",
+                                'iceberg: output column "zz" is not a field in the table\'s current schema$') + " / " +
+            refc("SELECT * FROM f_nadd_id",
+                 'iceberg: output column "added" is not a field in the schema of the snapshot being read$'), two)
+        put(NESTED_MSG[6], _survived(dsn, log, before), "1")
+
         # ---- REST, against the hermetic fixture catalog
         if _objstore_installed(pgc_cluster.pg_config):
             from pgc_cluster import pick_port
@@ -891,6 +945,12 @@ def test_d3_pinning(tt, expect, name):
 
 @pytest.mark.parametrize("name", NESTED)
 def test_tt_nested_as_of_an_older_schema(tt, expect, name):
+    if not _declined(tt, expect):
+        _assert(tt, expect, name)
+
+
+@pytest.mark.parametrize("name", NESTED_MSG)
+def test_tt_nested_refusal_names_the_schema_read(tt, expect, name):
     if not _declined(tt, expect):
         _assert(tt, expect, name)
 

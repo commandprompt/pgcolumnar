@@ -7,7 +7,8 @@
 # revised plan on #2113 (decisions D1 to D8, arms A1 to A48); each arm's comment
 # names its plan number and the mutant it kills.
 # The section for #2404 reads nested columns (db.ttnest) as of a snapshot whose
-# schema differs from the current one.
+# schema differs from the current one, and the section for #2405 checks that a
+# nested refusal names the schema the struct was bound through.
 #
 # WRITTEN BEFORE THE CODE. On main every behaviour check here is red: the selector
 # overloads do not exist (42883) and the foreign table refuses the options
@@ -654,6 +655,54 @@ check "nested FDW: snapshot_id S2 and as_of at S2's instant each refuse the curr
 check "nested FDW: snapshot_id S2 and as_of at S2's instant each read y, the dropped element field" \
 	"$(nest_l f_nl_id) / $(nest_l f_nl_asof)" "$NS2_L / $NS2_L"
 check "backend still up after the nested arms" "$(survived "$CRASHES_BEFORE")" "1"
+
+# ==== #2405: a nested refusal names the schema it bound ================================
+# An attribute that names no field of the struct is refused 42703, and the message
+# names the schema the struct was bound through, as the primitive refusal does: the
+# schema of the snapshot being read when that is not the current schema, else the
+# table's current schema. ttnest_tag is ttnest with a tag n2 at S2, written here.
+# Each arm names the mutant it kills: ALWAYSCUR words every nested refusal "current"
+# (the defect); ALWAYSSNAP words it "snapshot" whatever was bound; INVERT swaps the
+# two; PINFLAG takes the flag from the bound's schema_current alone, so the foreign
+# table, whose pin names even the current schema by id, says "snapshot" with no
+# option; PRIMFLAG does that for the primitive refusal.
+NEST_TAG="$DEST/db/ttnest/metadata/ttnest_tag.metadata.json"
+python3 -c "
+import json,sys; m=json.load(open(sys.argv[1])); m['refs']['n2']={'snapshot-id':int(sys.argv[3]),'type':'tag'}
+json.dump(m,open(sys.argv[2],'w'))" "$NEST" "$NEST_TAG" "$NS2"
+q "CREATE TYPE tn_sz AS (a bigint, z bigint)" >/dev/null
+M_SNAP_C='iceberg: attribute "c" of nested column "s" is not a field of struct "s" in the schema of the snapshot being read$'
+M_CUR_Z="iceberg: attribute \"z\" of nested column \"s\" is not a field of struct \"s\" in the table's current schema\$"
+ft f_nc_id "id bigint, s tn_sac" "metadata_path '$NEST', snapshot_id '$NS2'" >/dev/null
+ft f_nc_asof "id bigint, s tn_sac" "metadata_path '$NEST', as_of '$Z_NS2'" >/dev/null
+ft f_nc_tag "id bigint, s tn_sac" "metadata_path '$NEST_TAG', ref 'n2'" >/dev/null
+ft f_nz_cur "id bigint, s tn_sz" "metadata_path '$NEST'" >/dev/null
+ft f_nzz_cur "id bigint, zz bigint" "metadata_path '$NEST'" >/dev/null
+ft f_nadd_id "id bigint, added bigint" "metadata_path '$NEST', snapshot_id '$NS2'" >/dev/null
+# ALWAYSCUR, INVERT
+check "nested refusal: snapshot_id S2 and as_of at S2's instant each name the schema of the snapshot being read for the later child c (42703)" \
+	"$(refused "SELECT * FROM $(scan "$NEST" "snapshot_id => $NS2") AS t(id bigint, s tn_sac)" 42703 ERROR "$M_SNAP_C") / $(refused "SELECT * FROM $(scan "$NEST" "as_of => '$Z_NS2'") AS t(id bigint, s tn_sac)" 42703 ERROR "$M_SNAP_C")" \
+	"42703 (ERROR matches) / 42703 (ERROR matches)"
+# ALWAYSCUR, INVERT
+check "nested refusal FDW: snapshot_id S2 and as_of at S2's instant each name the schema of the snapshot being read for the later child c (42703)" \
+	"$(refused "SELECT * FROM f_nc_id" 42703 ERROR "$M_SNAP_C") / $(refused "SELECT * FROM f_nc_asof" 42703 ERROR "$M_SNAP_C")" \
+	"42703 (ERROR matches) / 42703 (ERROR matches)"
+# ALWAYSCUR, INVERT
+check "nested refusal: a tag at S2, through iceberg_scan and the foreign table, names the schema of the snapshot being read for the later child c (42703)" \
+	"$(refused "SELECT * FROM $(scan "$NEST_TAG" "ref => 'n2'") AS t(id bigint, s tn_sac)" 42703 ERROR "$M_SNAP_C") / $(refused "SELECT * FROM f_nc_tag" 42703 ERROR "$M_SNAP_C")" \
+	"42703 (ERROR matches) / 42703 (ERROR matches)"
+# ALWAYSSNAP, INVERT
+check "control: ttnest with no selector names the table's current schema for a child no schema has (42703)" \
+	"$(refused "SELECT * FROM pgcolumnar.iceberg_scan('$NEST') AS t(id bigint, s tn_sz)" 42703 ERROR "$M_CUR_Z")" \
+	"42703 (ERROR matches)"
+# ALWAYSSNAP, INVERT, PINFLAG
+check "nested refusal FDW: with no option the foreign table names the table's current schema for a child no schema has (42703)" \
+	"$(refused "SELECT * FROM f_nz_cur" 42703 ERROR "$M_CUR_Z")" "42703 (ERROR matches)"
+# PRIMFLAG, and the primitive refusal's own as-of wording
+check "FDW refusal: with no option the foreign table names the table's current schema for a primitive column no schema has, and snapshot_id S2 the schema of the snapshot being read for the later primitive added (42703)" \
+	"$(refused "SELECT * FROM f_nzz_cur" 42703 ERROR "iceberg: output column \"zz\" is not a field in the table's current schema\$") / $(refused "SELECT * FROM f_nadd_id" 42703 ERROR 'iceberg: output column "added" is not a field in the schema of the snapshot being read$')" \
+	"42703 (ERROR matches) / 42703 (ERROR matches)"
+check "backend still up after the nested refusal arms" "$(survived "$CRASHES_BEFORE")" "1"
 
 # ==== the REST path, against the hermetic fixture catalog ==============================
 # A31: the REST path drops the selector
