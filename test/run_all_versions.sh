@@ -270,6 +270,7 @@ SUITES=(
 	objstore_allowlist
 	objstore_credentials
 	objstore_crlf
+	objstore_endpoint_port
 	objstore_error_advice
 	objstore_export_double_cancel
 	objstore_export_open_uploads
@@ -279,6 +280,7 @@ SUITES=(
 	objstore_module
 	objstore_region_endpoint
 	objstore_s3_read
+	objstore_sink_refusal_leak
 	objstore_sink_write
 	objstore_stash_recovery
 	objstore_tls_read

@@ -1154,6 +1154,24 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A remote export refused while its target is resolved no longer leaves about
+  2 kB behind in `TopMemoryContext` for the life of the session (#2414). The
+  object-store sink was allocated before its target was resolved. A refusal
+  there left the sink behind, with its copies of the access key id, secret and
+  token. The refusals are userinfo, no object path, a bad port, and an `s3://`
+  target with no region or endpoint. The target is now resolved first. This applies to
+  `export_parquet`, `export_arrow` and every other remote write.
+- An object-store port with trailing junk is refused instead of truncated
+  (#2412). Every port was read with `atoi`, which stops at the first non-digit,
+  so an endpoint of `http://host:9000x` connected to port 9000 and
+  `http://host:8O`, a letter O, to port 8, with no error. One parser now reads
+  every port: a decimal number from 1 to 65535 that runs to the next `/` or the
+  end of the authority. A `pgcolumnar_parquet` server's `endpoint` is checked at
+  `CREATE` and `ALTER`, and `AWS_ENDPOINT_URL`, a REST catalog's vended
+  `s3.endpoint`, a stored server endpoint, and the URL given to `read_parquet`,
+  `export_parquet` or as an Iceberg REST catalog's URI are checked at the read,
+  before any connection. Each refuses with 22023 and names the source. New
+  suite `objstore_endpoint_port`.
 - A CR or LF in an S3 region, access key id, session token or endpoint no
   longer splits a request header (#2410). The signer wrote the region and key
   id into `Authorization` and the token into `x-amz-security-token` unchecked,
