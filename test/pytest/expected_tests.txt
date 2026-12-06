@@ -3227,4 +3227,5 @@ guard_tests 959
 # AWS_DEFAULT_REGION on a derived endpoint), 9860 + 2 = 9862, by collection.
 # #2412: 9862 + 44 (test_objstore_endpoint_port.py) = 9906.
 # restated by jdatcmd onto 152ba2dd: 9906 + 8 (this branch's tests) = 9914.
+# restated by jdatcmd onto c1adecf6: 9914 + 0 (this branch's tests) = 9914.
 cluster_tests 9914
