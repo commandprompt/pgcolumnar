@@ -33,7 +33,7 @@
 
 #include "postgres.h"
 
-#define PGCOLUMNAR_OBJSTORE_ABI 8
+#define PGCOLUMNAR_OBJSTORE_ABI 9
 
 /* An open remote object (read) / upload (write). Module owns both. */
 typedef struct PgColumnarObjHandle PgColumnarObjHandle;
@@ -72,6 +72,10 @@ typedef struct PgColumnarObjStoreConfig
 	bool		vended;			/* the triple came from a REST catalog's
 								 * loadTable reply, not a user mapping (ABI 8,
 								 * #1796); only the 403 hint reads it */
+	const char *role_arn;		/* a superuser-written user mapping's role,
+								 * assumed with the server's web identity
+								 * token; honoured only with allow_ambient
+								 * (ABI 9, #2123) */
 
 	/*
 	 * Per-object credentials (#1820), or NULL. pgColumnar-side only: every

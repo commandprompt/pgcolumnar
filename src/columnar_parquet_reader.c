@@ -11112,9 +11112,18 @@ PgColumnarObjStoreConfigForServer(Oid serverid, PgColumnarObjStoreConfig *cfg)
 			cfg->secret = defGetString(def);
 		else if (strcmp(def->defname, "session_token") == 0)
 			cfg->token = defGetString(def);
+		else if (strcmp(def->defname, "role_arn") == 0)
+			cfg->role_arn = defGetString(def);
 		else if (strcmp(def->defname, "credentials_required") == 0)
 			credRequired = defGetBoolean(def);
 	}
+
+	/* the validator refuses this pair; a catalog UPDATE could still store it */
+	if (cfg->akid != NULL && cfg->role_arn != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: the user mapping for server \"%s\" sets both "
+						"\"access_key_id\" and \"role_arn\"", server->servername)));
 
 	/*
 	 * The validator cannot see across ALTER statements, so the pairing is
@@ -11575,6 +11584,8 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 	Oid			catalog = PG_GETARG_OID(1);
 	ListCell   *lc;
 	bool		hiveOn = false;
+	bool		hasKeys = false;
+	bool		hasRoleArn = false;
 	bool		hasPartCols = false;
 
 	foreach(lc, options)
@@ -11701,6 +11712,30 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 						 errdetail("It permits the mapped role to use the "
 								   "server process's ambient credentials.")));
 		}
+		else if (catalog == UserMappingRelationId &&
+				 strcmp(def->defname, "role_arn") == 0)
+		{
+			/*
+			 * The role a mapping assumes with the SERVER's web identity token
+			 * (#2123). Every role that trusts the server's token can be assumed
+			 * with it, so naming one spends the server's identity: only a
+			 * superuser may write it, as with credentials_required 'false'. It
+			 * is honoured only where the mapping may use the server's identity
+			 * at all (allow_ambient), which the module checks on every resolve.
+			 */
+			if (!superuser())
+				ereport(ERROR,
+						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						 errmsg("only a superuser may set \"role_arn\""),
+						 errdetail("It assumes a role with the server process's "
+								   "web identity token.")));
+			if (defGetString(def)[0] == '\0')
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+						 errmsg("\"role_arn\" option cannot be empty")));
+			pq_refuse_option_ctl(def);
+			hasRoleArn = true;
+		}
 		else
 			ereport(ERROR,
 					(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
@@ -11708,8 +11743,23 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 					 errhint("Foreign tables accept \"path\", \"partition_columns\", \"match_by\" and \"hive_partitioning\"; "
 							 "servers accept \"endpoint\" and \"region\"; user mappings "
 							 "accept \"access_key_id\", \"secret_access_key\", "
-							 "\"session_token\", and \"credentials_required\".")));
+							 "\"session_token\", \"role_arn\" and \"credentials_required\".")));
+		if (catalog == UserMappingRelationId &&
+			strcmp(def->defname, "access_key_id") == 0)
+			hasKeys = true;
 	}
+
+	/*
+	 * Keys and a role in one mapping (#2123): which would win is a guess the
+	 * administrator should not have to make, so neither does. Refused at CREATE
+	 * and at ALTER, which passes the whole new option list here.
+	 */
+	if (hasKeys && hasRoleArn)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("a user mapping cannot set both \"access_key_id\" and \"role_arn\""),
+				 errhint("Use the keys, or the role assumed with the server's "
+						 "web identity, not both.")));
 
 	/*
 	 * hive_partitioning infers the partition columns and partition_columns

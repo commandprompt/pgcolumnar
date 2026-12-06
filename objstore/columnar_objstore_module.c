@@ -149,7 +149,8 @@ typedef enum OsCredSource
 {
 	OS_CRED_ENV = 0,			/* AWS_* of the server process */
 	OS_CRED_MAPPING,			/* the user mapping for the foreign server */
-	OS_CRED_VENDED				/* a REST catalog's loadTable reply */
+	OS_CRED_VENDED,				/* a REST catalog's loadTable reply */
+	OS_CRED_WEBID				/* STS, for a web identity token (#2123) */
 } OsCredSource;
 
 struct PgColumnarObjHandle
@@ -1965,6 +1966,9 @@ os_reject_403(PgColumnarObjHandle *h, const OsResponse *resp, bool hasBody)
 			 h->credsrc == OS_CRED_VENDED ?
 			 errhint("The storage credentials the catalog vended for this "
 					 "table were refused.") :
+			 h->credsrc == OS_CRED_WEBID ?
+			 errhint("The credentials STS issued for the web identity role "
+					 "were refused.") :
 			 errhint("Check the AWS_* credential environment of the server "
 					 "process.")));
 }
@@ -2022,47 +2026,21 @@ os_require_env(const char *name, const char *url)
 }
 
 /*
- * The S3 endpoint for a region, when neither the server's `endpoint` option nor
- * AWS_ENDPOINT_URL names one (#2123). The region is looked up in the same order
- * the signature scope uses below (server `region`, AWS_REGION,
- * AWS_DEFAULT_REGION), so the host and the scope always name one region.
- *
- * Refused, each before any host is built:
- *   - no region at all: 28000, asking for a region or an endpoint;
- *   - a string that is not a region (grammar below, at most 32 characters):
- *     22023, so "x.evil.example/" or "us-east-1.evil" never becomes a host;
- *   - a region of a partition whose hosts are not s3.<r>.amazonaws.com(.cn):
- *     0A000 naming it. Only these known prefixes are refused, so a NEW region of
- *     the aws partition needs no release.
- * The grammar applies only here: a configured endpoint keeps any region (Garage
- * names its own, R2 uses "auto").
+ * Refuses a string that is not an AWS region before it becomes part of a host
+ * name (#2123): the S3 host derived below, and the default STS host of web
+ * identity. `service` names the host in the partition refusal, and `hint` says
+ * what to configure instead.
  */
-static const char *
-os_derive_s3_endpoint(const PgColumnarObjStoreConfig *cfg, const char *url,
-					  bool *derived)
+static void
+os_check_aws_region(const char *region, const char *service, const char *hint)
 {
 	static const char *const other_partitions[] = {
 		"us-iso-", "us-isob-", "us-isof-", "eu-isoe-", "eusc-"
 	};
-	const char *region = (cfg != NULL) ? cfg->region : NULL;
 	const char *p;
 	size_t		len;
 	int			nseg = 0;
 	bool		ok = true;
-
-	if (region == NULL || region[0] == '\0')
-		region = os_env_ctl("AWS_REGION", getenv("AWS_REGION"));
-	if (region == NULL || region[0] == '\0')
-		region = os_env_ctl("AWS_DEFAULT_REGION", getenv("AWS_DEFAULT_REGION"));
-	if (region == NULL || region[0] == '\0')
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
-				 errmsg("columnar: reading \"%s\" requires a region or an "
-						"endpoint", url),
-				 errhint("To read from AWS S3, set the server's region option, "
-						 "or AWS_REGION or AWS_DEFAULT_REGION in the server "
-						 "environment. For any other S3 service, set its "
-						 "endpoint option, or AWS_ENDPOINT_URL.")));
 
 	/*
 	 * ^[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}$ : letters segments, then a number of
@@ -2110,14 +2088,367 @@ os_derive_s3_endpoint(const PgColumnarObjStoreConfig *cfg, const char *url,
 		if (strncmp(region, other_partitions[i], strlen(other_partitions[i])) == 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-					 errmsg("columnar: no S3 endpoint can be derived for region "
-							"\"%s\"", region),
-					 errhint("Set the server's endpoint option to the S3 "
-							 "endpoint of that partition.")));
+					 errmsg("columnar: no %s endpoint can be derived for region "
+							"\"%s\"", service, region),
+					 errhint("%s", hint)));
+}
+
+/*
+ * The S3 endpoint for a region, when neither the server's `endpoint` option nor
+ * AWS_ENDPOINT_URL names one (#2123). The region is looked up in the same order
+ * the signature scope uses below (server `region`, AWS_REGION,
+ * AWS_DEFAULT_REGION), so the host and the scope always name one region.
+ *
+ * Refused, each before any host is built:
+ *   - no region at all: 28000, asking for a region or an endpoint;
+ *   - a string that is not a region (grammar below, at most 32 characters):
+ *     22023, so "x.evil.example/" or "us-east-1.evil" never becomes a host;
+ *   - a region of a partition whose hosts are not s3.<r>.amazonaws.com(.cn):
+ *     0A000 naming it. Only these known prefixes are refused, so a NEW region of
+ *     the aws partition needs no release.
+ * The grammar applies only here: a configured endpoint keeps any region (Garage
+ * names its own, R2 uses "auto").
+ */
+static const char *
+os_derive_s3_endpoint(const PgColumnarObjStoreConfig *cfg, const char *url,
+					  bool *derived)
+{
+	const char *region = (cfg != NULL) ? cfg->region : NULL;
+
+	if (region == NULL || region[0] == '\0')
+		region = os_env_ctl("AWS_REGION", getenv("AWS_REGION"));
+	if (region == NULL || region[0] == '\0')
+		region = os_env_ctl("AWS_DEFAULT_REGION", getenv("AWS_DEFAULT_REGION"));
+	if (region == NULL || region[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: reading \"%s\" requires a region or an "
+						"endpoint", url),
+				 errhint("To read from AWS S3, set the server's region option, "
+						 "or AWS_REGION or AWS_DEFAULT_REGION in the server "
+						 "environment. For any other S3 service, set its "
+						 "endpoint option, or AWS_ENDPOINT_URL.")));
+
+	os_check_aws_region(region, "S3",
+						"Set the server's endpoint option to the S3 endpoint of "
+						"that partition.");
 
 	*derived = true;
 	return psprintf("https://s3.%s.amazonaws.com%s", region,
 					strncmp(region, "cn-", 3) == 0 ? ".cn" : "");
+}
+
+/* ------------------------------------------------- web identity (#2123) */
+
+/*
+ * S3 credentials from AssumeRoleWithWebIdentity: the role from AWS_ROLE_ARN, or
+ * from a superuser-written user mapping's role_arn, assumed with the token in
+ * the file AWS_WEB_IDENTITY_TOKEN_FILE names. That is how EKS IRSA delivers
+ * them. The design and its attack are on #2123 (12-04 and 12-06). Its rules:
+ *
+ *   - The token travels only in a POST body, never in a URL: every refusal of
+ *     the shared request path names its URL, so a token there would reach the
+ *     log and the client.
+ *   - STS is HTTPS only and goes through objstore_http_request, so through the
+ *     allow-list and the link-local block. AWS_STS_ENDPOINT and the token file
+ *     come only from the environment, never from a catalog option.
+ *   - The reply is read with a size cap by an extractor that knows four
+ *     elements and no XML: there is no DTD to load and no entity to expand. A
+ *     value holding '&' or '<' is refused, not decoded.
+ *   - Credentials are cached per backend, keyed by everything that could make
+ *     two answers differ: role, token file, session name and STS endpoint (a
+ *     cn- partition's credentials are not interchangeable with another's). A
+ *     reply with no usable Expiration, or one already inside the margin, is
+ *     used once and not cached, so it cannot be used forever or loop.
+ *   - WHO may use them is decided by the caller before this runs, on every
+ *     resolve (allow_ambient). The cache is consulted only after that, so a hit
+ *     never stands in for the check.
+ */
+#define OS_WEBID_MARGIN_SECS	600		/* refresh this long before expiry */
+#define OS_WEBID_TOKEN_MAX		16384	/* bytes in AWS_WEB_IDENTITY_TOKEN_FILE */
+#define OS_STS_REPLY_MAX		65536	/* bytes in an STS reply */
+
+typedef struct OsWebIdCreds
+{
+	char	   *key;			/* role, token file, session, STS URL */
+	char	   *akid;
+	char	   *secret;
+	char	   *token;
+	int64		expires;		/* seconds since the epoch, 0 when unknown */
+	struct OsWebIdCreds *next;
+} OsWebIdCreds;
+
+static OsWebIdCreds *os_webid_cache = NULL;
+
+static PgColumnarHttpResult objstore_http_request(const char *url, const char *method,
+												  const char *const *header_lines, int nheaders,
+												  const char *body, int64 body_len,
+												  int64 max_response);
+
+static bool
+os_env_set(const char *name)
+{
+	const char *v = getenv(name);
+
+	return v != NULL && v[0] != '\0';
+}
+
+/* STS's own pattern for RoleSessionName: [\w+=,.@-]{2,64} */
+static bool
+os_valid_session_name(const char *s)
+{
+	size_t		n = strlen(s);
+
+	if (n < 2 || n > 64)
+		return false;
+	for (; *s != '\0'; s++)
+	{
+		unsigned char c = (unsigned char) *s;
+
+		if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+			  (c >= '0' && c <= '9') || strchr("_+=,.@-", c) != NULL))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The token, trailing whitespace removed. Every refusal names the variable and
+ * never the contents.
+ */
+static char *
+os_read_web_identity_token(void)
+{
+	const char *path = os_env_ctl("AWS_WEB_IDENTITY_TOKEN_FILE",
+								  getenv("AWS_WEB_IDENTITY_TOKEN_FILE"));
+	char	   *buf = palloc(OS_WEBID_TOKEN_MAX + 2);
+	size_t		n;
+	FILE	   *f;
+
+	f = AllocateFile(path, "r");
+	if (f == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: could not read the web identity token file "
+						"that AWS_WEB_IDENTITY_TOKEN_FILE names: %m")));
+	n = fread(buf, 1, OS_WEBID_TOKEN_MAX + 1, f);
+	FreeFile(f);
+	if (n > OS_WEBID_TOKEN_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: the web identity token file that "
+						"AWS_WEB_IDENTITY_TOKEN_FILE names is larger than %d bytes",
+						OS_WEBID_TOKEN_MAX)));
+	while (n > 0 && strchr(" \t\r\n", buf[n - 1]) != NULL)
+		n--;
+	buf[n] = '\0';
+	if (n == 0 || strlen(buf) != n)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: the web identity token file that "
+						"AWS_WEB_IDENTITY_TOKEN_FILE names is empty")));
+	return buf;
+}
+
+/*
+ * The text of <tag>...</tag> inside `from`, or NULL. Only printable ASCII other
+ * than '&', '<' and '>' is accepted, so an entity reference or markup inside a
+ * value is refused rather than decoded.
+ */
+static char *
+os_xml_text(const char *from, const char *tag)
+{
+	char	   *open = psprintf("<%s>", tag);
+	char	   *close = psprintf("</%s>", tag);
+	const char *s = strstr(from, open);
+	const char *e;
+
+	if (s == NULL)
+		return NULL;
+	s += strlen(open);
+	e = strstr(s, close);
+	if (e == NULL || e == s || e - s > 4096)
+		return NULL;
+	for (const char *p = s; p < e; p++)
+		if (*p < 0x20 || *p > 0x7e || *p == '&' || *p == '<' || *p == '>')
+			return NULL;
+	return pnstrdup(s, e - s);
+}
+
+/* "YYYY-MM-DDTHH:MM:SS[.fff]Z" as seconds since the epoch, or 0 */
+static int64
+os_parse_iso8601_utc(const char *s)
+{
+	int			y, mo, d, hh, mi, ss, n = 0;
+	int64		days;
+
+	if (s == NULL ||
+		sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d%n", &y, &mo, &d, &hh, &mi, &ss, &n) != 6 ||
+		n != 19)
+		return 0;
+	s += n;
+	if (*s == '.')
+		for (s++; *s >= '0' && *s <= '9'; s++)
+			;
+	if (strcmp(s, "Z") != 0 || y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31 ||
+		hh > 23 || mi > 59 || ss > 60)
+		return 0;
+	/* days from civil (Howard Hinnant's algorithm) */
+	y -= (mo <= 2);
+	{
+		int64		era = y / 400;
+		int64		yoe = y - era * 400;
+		int64		doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+		int64		doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+
+		days = era * 146097 + doe - 719468;
+	}
+	return days * 86400 + hh * 3600 + mi * 60 + ss;
+}
+
+/*
+ * Credentials for `role`. `region` names the default STS host; `url` is the
+ * object, for messages. The result lives in the cache (TopMemoryContext) or,
+ * when it may not be cached, in the caller's context.
+ */
+static const OsWebIdCreds *
+os_web_identity_credentials(const char *role, const char *region, const char *url)
+{
+	const char *sts = os_env_ctl("AWS_STS_ENDPOINT", getenv("AWS_STS_ENDPOINT"));
+	const char *sess = os_env_ctl("AWS_ROLE_SESSION_NAME",
+								  getenv("AWS_ROLE_SESSION_NAME"));
+	const char *tokfile = getenv("AWS_WEB_IDENTITY_TOKEN_FILE");
+	char	   *stsurl;
+	char	   *key;
+	char	   *webtok;
+	StringInfoData body;
+	const char *hdr[] = {"Content-Type: application/x-www-form-urlencoded",
+	"Accept: application/xml"};
+	PgColumnarHttpResult res;
+	char	   *reply;
+	char	   *creds;
+	OsWebIdCreds *c;
+	int64		now = (int64) time(NULL);
+
+	if (sess == NULL || sess[0] == '\0')
+		sess = psprintf("pgcolumnar-%d", MyProcPid);
+	else if (!os_valid_session_name(sess))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: AWS_ROLE_SESSION_NAME in the server environment "
+						"is not a valid role session name"),
+				 errdetail("A role session name is 2 to 64 letters, digits or "
+						   "characters from \"_+=,.@-\".")));
+
+	if (sts != NULL && sts[0] != '\0')
+	{
+		const char *auth;
+
+		if (pg_strncasecmp(sts, "https://", 8) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+					 errmsg("columnar: AWS_STS_ENDPOINT in the server environment "
+							"must be an https:// URL"),
+					 errdetail("The STS reply carries credentials.")));
+		auth = sts + 8;
+		stsurl = strchr(auth, '/') != NULL ? pstrdup(sts) : psprintf("%s/", sts);
+	}
+	else
+	{
+		os_check_aws_region(region, "STS",
+							"Set AWS_STS_ENDPOINT to the STS endpoint of that "
+							"partition.");
+		stsurl = psprintf("https://sts.%s.amazonaws.com%s/", region,
+						  strncmp(region, "cn-", 3) == 0 ? ".cn" : "");
+	}
+
+	key = psprintf("%s%c%s%c%s%c%s", role, '\x1f', tokfile, '\x1f', sess, '\x1f',
+				   stsurl);
+	for (c = os_webid_cache; c != NULL; c = c->next)
+		if (strcmp(c->key, key) == 0)
+			break;
+	if (c != NULL && c->expires - now > OS_WEBID_MARGIN_SECS)
+		return c;
+
+	webtok = os_read_web_identity_token();
+	initStringInfo(&body);
+	appendStringInfo(&body,
+					 "Action=AssumeRoleWithWebIdentity&Version=2011-06-15"
+					 "&RoleArn=%s&RoleSessionName=%s&WebIdentityToken=%s",
+					 os_uriencode_query(role), os_uriencode_query(sess),
+					 os_uriencode_query(webtok));
+	res = objstore_http_request(stsurl, "POST", hdr, lengthof(hdr),
+								body.data, body.len, OS_STS_REPLY_MAX);
+	/* the token is in no message below; drop the copies now */
+	memset(body.data, 0, body.len);
+	memset(webtok, 0, strlen(webtok));
+
+	reply = res.body != NULL ? pnstrdup(res.body, res.body_len) : pstrdup("");
+	if (res.status != 200)
+	{
+		char	   *code = os_xml_text(reply, "Code");
+		char	   *msg = os_xml_text(reply, "Message");
+
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: STS refused AssumeRoleWithWebIdentity for "
+						"role \"%s\" (HTTP %d%s%s)", role, res.status,
+						code ? ": " : "", code ? code : ""),
+				 msg ? errdetail("%s", msg) : 0,
+				 errhint("Reading \"%s\" needed credentials from %s.", url, stsurl)));
+	}
+
+	creds = strstr(reply, "<Credentials>");
+	c = palloc0(sizeof(OsWebIdCreds));
+	if (creds != NULL)
+	{
+		c->akid = os_xml_text(creds, "AccessKeyId");
+		c->secret = os_xml_text(creds, "SecretAccessKey");
+		c->token = os_xml_text(creds, "SessionToken");
+		c->expires = os_parse_iso8601_utc(os_xml_text(creds, "Expiration"));
+	}
+	if (c->akid == NULL || c->secret == NULL || c->token == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: the STS reply for role \"%s\" carries no usable "
+						"%s", role,
+						c->akid == NULL ? "AccessKeyId" :
+						c->secret == NULL ? "SecretAccessKey" : "SessionToken"),
+				 errhint("Reading \"%s\" needed credentials from %s.", url, stsurl)));
+
+	/* no usable expiry, or already inside the margin: use once, cache nothing */
+	if (c->expires - now <= OS_WEBID_MARGIN_SECS)
+		return c;
+
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+		OsWebIdCreds *n = palloc0(sizeof(OsWebIdCreds));
+		OsWebIdCreds **pp;
+
+		n->key = pstrdup(key);
+		n->akid = pstrdup(c->akid);
+		n->secret = pstrdup(c->secret);
+		n->token = pstrdup(c->token);
+		n->expires = c->expires;
+		MemoryContextSwitchTo(old);
+		/* replace a stale entry for the same key */
+		for (pp = &os_webid_cache; *pp != NULL; pp = &(*pp)->next)
+			if (strcmp((*pp)->key, key) == 0)
+			{
+				OsWebIdCreds *dead = *pp;
+
+				*pp = dead->next;
+				pfree(dead->key);
+				pfree(dead->akid);
+				pfree(dead->secret);
+				pfree(dead->token);
+				pfree(dead);
+				break;
+			}
+		n->next = os_webid_cache;
+		os_webid_cache = n;
+		return n;
+	}
 }
 
 /*
@@ -2152,6 +2483,7 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	bool		virtualHost;
 	bool		derived = false;	/* endpoint derived from the region (#2123) */
 	bool		ambientOk = (cfg == NULL || cfg->allow_ambient);
+	const OsWebIdCreds *webid = NULL;
 	StringInfoData path;
 	MemoryContext oldcxt;
 
@@ -2352,6 +2684,44 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 				 errhint("SET pgcolumnar.objstore_s3_addressing = 'path' to read "
 						 "this bucket.")));
 
+	/*
+	 * Web identity (#2123), resolved BEFORE the switch to TopMemoryContext, so
+	 * a refusal leaves nothing there. The order, after a mapping's own keys: a
+	 * mapping's role_arn, then the environment's static keys, then the
+	 * environment's web identity. allow_ambient is checked here, on every
+	 * resolve, before the credential cache is looked at.
+	 */
+	if (!isGs && !(cfg != NULL && cfg->akid != NULL))
+	{
+		const char *role = NULL;
+
+		if (cfg != NULL && cfg->role_arn != NULL && !ambientOk)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+					 errmsg("columnar: no credentials for \"%s\"", h->url),
+					 errdetail("The user mapping's role_arn assumes a role with "
+							   "the server's web identity, which this mapping "
+							   "may not use."),
+					 errhint("A superuser can set credentials_required 'false' "
+							 "on the mapping to permit it.")));
+		if (cfg != NULL && cfg->role_arn != NULL)
+			role = cfg->role_arn;
+		else if (ambientOk && !os_env_set("AWS_ACCESS_KEY_ID") &&
+				 os_env_set("AWS_WEB_IDENTITY_TOKEN_FILE") &&
+				 os_env_set("AWS_ROLE_ARN"))
+			role = os_env_ctl("AWS_ROLE_ARN", getenv("AWS_ROLE_ARN"));
+		if (role != NULL)
+		{
+			if (!os_env_set("AWS_WEB_IDENTITY_TOKEN_FILE"))
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+						 errmsg("columnar: reading \"%s\" with role_arn requires "
+								"AWS_WEB_IDENTITY_TOKEN_FILE in the server "
+								"environment", h->url)));
+			webid = os_web_identity_credentials(role, region, h->url);
+		}
+	}
+
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	if (cfg != NULL && cfg->akid != NULL)
 	{
@@ -2361,6 +2731,13 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 		h->secret = pstrdup(cfg->secret);
 		h->token = (cfg->token != NULL && cfg->token[0] != '\0')
 			? pstrdup(cfg->token) : NULL;
+	}
+	else if (webid != NULL)
+	{
+		h->credsrc = OS_CRED_WEBID;
+		h->akid = pstrdup(webid->akid);
+		h->secret = pstrdup(webid->secret);
+		h->token = pstrdup(webid->token);
 	}
 	else if (ambientOk)
 	{
@@ -3428,7 +3805,7 @@ os_sink_free(PgColumnarObjSink *s)
 	if (s->cfg != NULL)
 	{
 		const char *strs[] = {s->cfg->endpoint, s->cfg->region, s->cfg->akid,
-		s->cfg->secret, s->cfg->token};
+		s->cfg->secret, s->cfg->token, s->cfg->role_arn};
 		int			i;
 
 		for (i = 0; i < lengthof(strs); i++)
@@ -3480,6 +3857,7 @@ objstore_sink_create(const char *url, const PgColumnarObjStoreConfig *cfg)
 		s->cfg->akid = os_strdup_or_null(cfg->akid);
 		s->cfg->secret = os_strdup_or_null(cfg->secret);
 		s->cfg->token = os_strdup_or_null(cfg->token);
+		s->cfg->role_arn = os_strdup_or_null(cfg->role_arn);
 	}
 	MemoryContextSwitchTo(oldcxt);
 	s->partSize = os_part_size();

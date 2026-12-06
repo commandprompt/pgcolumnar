@@ -67,7 +67,7 @@ openssl genrsa -out "$PKI/ca.key" 2048 2>/dev/null
 openssl req -x509 -new -key "$PKI/ca.key" -subj "/CN=pgc-test-sts-ca" -days 30 -out "$PKI/ca.pem" 2>/dev/null
 openssl genrsa -out "$PKI/sts.key" 2048 2>/dev/null
 openssl req -new -key "$PKI/sts.key" -subj "/CN=127.0.0.1" -out "$PKI/sts.csr" 2>/dev/null
-printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$PKI/sts.ext"
+printf 'subjectAltName=IP:127.0.0.1,DNS:localhost,DNS:sts.us-east-1.amazonaws.com,DNS:sts.cn-north-1.amazonaws.com.cn\n' > "$PKI/sts.ext"
 openssl x509 -req -in "$PKI/sts.csr" -CA "$PKI/ca.pem" -CAkey "$PKI/ca.key" -CAcreateserial \
 	-days 30 -extfile "$PKI/sts.ext" -out "$PKI/sts.pem" 2>/dev/null
 chmod 644 "$PKI"/*
@@ -196,6 +196,28 @@ pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=
 r="$(res "$RP")"
 check "for a cn- region the default STS host is under amazonaws.com.cn (42501)" \
 	"$(state "$r") $(grep -o 'sts\.[a-z0-9.-]*:443' <<<"$r" | head -1)" "42501 sts.cn-north-1.amazonaws.com.cn:443"
+
+# The default STS host, end to end: pgcolumnar.objstore_debug_connect_to dials
+# the stub for it, one host at a time. Two servers that differ only in region,
+# read in one backend, must ask STS twice: the STS endpoint is in the cache key.
+start_sts part
+pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_WEB_IDENTITY_TOKEN_FILE='$TOKFILE' AWS_ROLE_ARN='$ROLE_ENV'"
+PORT_part="${STS_part##*:}"
+q "CREATE SERVER sus FOREIGN DATA WRAPPER pgcolumnar_parquet OPTIONS (endpoint '$S3EP', region 'us-east-1');
+   CREATE SERVER scn FOREIGN DATA WRAPPER pgcolumnar_parquet OPTIONS (endpoint '$S3EP', region 'cn-north-1');
+   CREATE FOREIGN TABLE fus (id int) SERVER sus OPTIONS (path 's3://$BUCKET/web/x.parquet');
+   CREATE FOREIGN TABLE fcn (id int) SERVER scn OPTIONS (path 's3://$BUCKET/web/x.parquet');" >/dev/null 2>&1
+out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA 2>&1 <<SQLEOF
+\\set VERBOSITY sqlstate
+SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1,sts.us-east-1.amazonaws.com,sts.cn-north-1.amazonaws.com.cn';
+SET pgcolumnar.objstore_debug_connect_to = 'sts.us-east-1.amazonaws.com:443=127.0.0.1:$PORT_part';
+SELECT count(*) FROM fus;
+SET pgcolumnar.objstore_debug_connect_to = 'sts.cn-north-1.amazonaws.com.cn:443=127.0.0.1:$PORT_part';
+SELECT count(*) FROM fcn;
+SQLEOF
+)"
+check "the default STS host is used, and the STS endpoint is part of the cache key: a cn- server in the same backend asks STS again" \
+	"$(tr '\n' ' ' <<<"$out" | sed 's/ *$//') sts=$(calls part)" "3 ERROR:  28000 sts=2"
 
 start_sts err --error "AccessDenied:Not authorized to perform sts:AssumeRoleWithWebIdentity"
 webid "$STS_err"

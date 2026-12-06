@@ -176,7 +176,8 @@ def wi(pgc_cluster):
     ossl("genrsa", "-out", str(pki / "sts.key"), "2048")
     ossl("req", "-new", "-key", str(pki / "sts.key"), "-subj", "/CN=127.0.0.1",
          "-out", str(pki / "sts.csr"))
-    (pki / "sts.ext").write_text("subjectAltName=IP:127.0.0.1,DNS:localhost\n")
+    (pki / "sts.ext").write_text("subjectAltName=IP:127.0.0.1,DNS:localhost,"
+                                  "DNS:sts.us-east-1.amazonaws.com,DNS:sts.cn-north-1.amazonaws.com.cn\n")
     ossl("x509", "-req", "-in", str(pki / "sts.csr"), "-CA", str(pki / "ca.pem"),
          "-CAkey", str(pki / "ca.key"), "-CAcreateserial", "-days", "30",
          "-extfile", str(pki / "sts.ext"), "-out", str(pki / "sts.pem"))
@@ -323,6 +324,31 @@ def wi(pgc_cluster):
         r["default"] = default_host()
         restart(base(AWS_REGION="cn-north-1"))
         r["cn"] = default_host()
+
+        # the default STS host end to end, and the STS endpoint in the cache key
+        part = start_sts("part")
+        restart(base(AWS_ENDPOINT_URL=None, AWS_REGION=None))
+        pport = part.rsplit(":", 1)[1]
+        for s in (f"CREATE SERVER sus FOREIGN DATA WRAPPER pgcolumnar_parquet OPTIONS (endpoint '{s3ep}', region 'us-east-1')",
+                  f"CREATE SERVER scn FOREIGN DATA WRAPPER pgcolumnar_parquet OPTIONS (endpoint '{s3ep}', region 'cn-north-1')",
+                  f"CREATE FOREIGN TABLE fus (id int) SERVER sus OPTIONS (path 's3://{BUCKET}/web/x.parquet')",
+                  f"CREATE FOREIGN TABLE fcn (id int) SERVER scn OPTIONS (path 's3://{BUCKET}/web/x.parquet')"):
+            _quiet(dsn, s)
+        out = []
+        try:
+            with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+                conn.execute("SET pgcolumnar.objstore_allowed_endpoints = "
+                             "'127.0.0.1,sts.us-east-1.amazonaws.com,sts.cn-north-1.amazonaws.com.cn'")
+                for host, table in (("sts.us-east-1.amazonaws.com", "fus"),
+                                    ("sts.cn-north-1.amazonaws.com.cn", "fcn")):
+                    conn.execute(f"SET pgcolumnar.objstore_debug_connect_to = '{host}:443=127.0.0.1:{pport}'")
+                    try:
+                        out.append(str(conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]))
+                    except psycopg.Error as exc:
+                        out.append(f"ERROR:  {exc.sqlstate}")
+        except psycopg.Error as exc:
+            out.append(query_error(str(exc).splitlines()[0]))
+        r["part"] = f"{' '.join(out)} sts={calls('part')}"
 
         dbg = ["SET log_min_messages = debug5", RP]
         err = start_sts("err", "--error",
@@ -482,6 +508,8 @@ CHECKS = [
     ("default", "with no AWS_STS_ENDPOINT, STS is sts.<region>.amazonaws.com, and the allow-list refuses it by name (42501)",
      "42501 sts.us-east-1.amazonaws.com:443"),
     ("cn", "for a cn- region the default STS host is under amazonaws.com.cn (42501)", "42501 sts.cn-north-1.amazonaws.com.cn:443"),
+    ("part", "the default STS host is used, and the STS endpoint is part of the cache key: a cn- server in the same backend asks STS again",
+     "3 ERROR:  28000 sts=2"),
     ("err", "an STS error reply is refused with its code and message, and the token appears in no error (28000)",
      "28000 AccessDenied sts=1 leak=0"),
     ("s500", "an STS 500 is refused, and the token appears in no error (28000)", "28000 sts=1 leak=0"),
