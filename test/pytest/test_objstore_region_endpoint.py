@@ -349,6 +349,12 @@ def ore(pgc_cluster, server_dir):
 
 
 def _declined(ore, expect):
+    # PYARROW DECLINES, BY THE SHELL'S SKIP NAME, BEFORE ANYTHING ELSE (#2417). Its
+    # absence used to reach cannot_run below, so every test recorded UNRUN and the run
+    # ended INCOMPLETE on a box without pyarrow, where the shell skips the suite whole
+    # and the run stays green. capability_sweep.sh's twins half found it.
+    if expect.require_module("pyarrow", name="pyarrow is required to write the fixture") is None:
+        return True
     if ore["absent"] is None:
         return False
     expect.cannot_run(*ore["absent"])

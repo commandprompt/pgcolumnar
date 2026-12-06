@@ -252,6 +252,20 @@ def avc(pgc_cluster, server_dir):
 
 
 # ---- what the shell needs before it starts ------------------------------------
+def _ready(request, expect):
+    """-> the module fixture, or None after declining by the shell's skip name.
+
+    THE DECLINE COMES FIRST, BEFORE THE FIXTURE IS ASKED FOR (#2417). The fixture runs
+    a generator that needs pyarrow, so without it the fixture errored at setup and
+    every test that named it as a parameter failed rather than declined: only the
+    one test below declined, and the shell skips the whole suite under this name.
+    capability_sweep.sh's twins half found it.
+    """
+    if expect.require_module("pyarrow", name="pyarrow writes the snappy and zstd fixtures") is None:
+        return None
+    return request.getfixturevalue("avc")
+
+
 def test_the_committed_fixtures_are_present(expect):
     """The shell skips the whole suite without the committed fixtures, under this name."""
     if not (FX / "manifest-0.avro").is_file():
@@ -272,27 +286,42 @@ def test_pyarrow_is_present(expect):
 
 
 # ---- the source and its controls ---------------------------------------------
-def test_the_committed_manifest_decodes_to_the_oracle_count(avc, expect):
+def test_the_committed_manifest_decodes_to_the_oracle_count(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(str(avc["oracle m"]).split("|")[0], avc["n want"],
                 "premise: the committed deflate manifest decodes to the oracle's entry count")
 
 
-def test_the_generator_round_trips_every_manifest(avc, expect):
+def test_the_generator_round_trips_every_manifest(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["gen"], GEN_WANT,
                 "premise: the generator wrote every re-encoded manifest and decoded each back to the source blocks")
 
 
-def test_re_encoding_keeps_the_content(avc, expect):
+def test_re_encoding_keeps_the_content(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["null deflate"], f"{avc['oracle m']} {avc['oracle m']}",
                 "premise: the re-encoded null and deflate copies read as the committed manifest, so re-encoding keeps the content")
 
 
 # ---- decoding ----------------------------------------------------------------
-def test_a_snappy_manifest_reads(avc, expect):
+def test_a_snappy_manifest_reads(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["m snappy"], avc["oracle m"], "a snappy manifest reads as the deflate one")
 
 
-def test_a_snappy_manifest_list_reads(avc, expect):
+def test_a_snappy_manifest_list_reads(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["l snappy"], avc["oracle l"], "a snappy manifest list reads as the deflate one")
 
 
@@ -303,117 +332,180 @@ def _zstd(avc, got_key, oracle_key, refuse_key):
     return avc[refuse_key], "0A000|words:yes"
 
 
-def test_a_zstandard_manifest_reads(avc, expect):
+def test_a_zstandard_manifest_reads(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_zstd(avc, "m zstandard", "oracle m", "refuse m-zstandard"),
                 "a zstandard manifest reads as the deflate one (refused 0A000 naming the codec and file without libzstd)")
 
 
-def test_a_zstandard_manifest_list_reads(avc, expect):
+def test_a_zstandard_manifest_list_reads(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_zstd(avc, "l zstandard", "oracle l", "refuse l-zstandard"),
                 "a zstandard manifest list reads as the deflate one (refused 0A000 naming the codec and file without libzstd)")
 
 
-def test_a_zstandard_block_of_two_frames_reads(avc, expect):
+def test_a_zstandard_block_of_two_frames_reads(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_zstd(avc, "m zstandard-frames", "oracle m", "refuse m-zstandard-frames"),
                 "a zstandard block of two concatenated frames reads as one block (refused without libzstd)")
 
 
-def test_a_zstandard_frame_with_no_stated_size_reads(avc, expect):
+def test_a_zstandard_frame_with_no_stated_size_reads(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_zstd(avc, "m zstandard-nosize", "oracle m", "refuse m-zstandard-nosize"),
                 "a zstandard frame that states no content size reads as the deflate one (refused without libzstd)")
 
 
-def test_a_zstandard_frame_naming_a_2_27_window_reads(avc, expect):
+def test_a_zstandard_frame_naming_a_2_27_window_reads(request, expect):
     """libzstd streaming with no stated size, as Java's zstd-jni does, names a 2^27
     window at level 22: a lower window cap would refuse real files (#2384 review, B2)."""
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_zstd(avc, "m zstandard-window27", "oracle m", "refuse m-zstandard-window27"),
                 "a zstandard frame naming a 2^27-byte window, as libzstd's level 22 writes, "
                 "reads as the deflate one (refused without libzstd)")
 
 
-def test_the_module_probe_agrees_with_parquet(avc, expect):
+def test_the_module_probe_agrees_with_parquet(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["zstd"], avc["pq zstd"],
                 "premise: the module references libzstd exactly when it reads a ZSTD Parquet page")
 
 
-def test_the_table_data_is_rewritten_uncompressed(avc, expect):
+def test_the_table_data_is_rewritten_uncompressed(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["plain"], PLAIN_WANT,
                 "premise: the generator rewrote each table's data files uncompressed and read them back")
 
 
-def test_the_deflate_table_reads_its_rows(avc, expect):
+def test_the_deflate_table_reads_its_rows(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(str(avc["t deflate"]).split("|")[0], "3",
                 "premise: the deflate table reads its 3 rows through iceberg_scan")
 
 
-def test_a_snappy_table_reads(avc, expect):
+def test_a_snappy_table_reads(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["t snappy"], avc["t deflate"],
                 "a table whose manifest list and manifest are snappy reads as the deflate table")
 
 
-def test_a_zstandard_table_reads(avc, expect):
+def test_a_zstandard_table_reads(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_zstd(avc, "t zstandard", "t deflate", "t refuse zstandard"),
                 "a table whose manifest list and manifest are zstandard reads as the deflate table (refused without libzstd)")
 
 
 # ---- Java Iceberg's own manifests ---------------------------------------------
-def test_the_java_manifests_hold_their_entries(avc, expect):
+def test_the_java_manifests_hold_their_entries(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["j count"], "700 1 700 1 ",
                 "premise: Java's manifests re-encode to null with 700, 1, 700 and 1 entries")
 
 
-def test_the_java_frame_facts(avc, expect):
+def test_the_java_frame_facts(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["j facts"], JFACTS_WANT,
                 "premise: Java's snappy CRCs are big-endian over the decoded bytes, "
                 "and its zstd blocks are one frame each stating no content size")
 
 
-def test_javas_700_entry_snappy_manifest_reads(avc, expect):
+def test_javas_700_entry_snappy_manifest_reads(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     j = "snappy-manifest-700entries-3blocks"
     expect.text(avc[f"j {j}"], avc[f"j {j} null"],
                 "Java Iceberg's 700-entry snappy manifest reads as its null re-encoding")
 
 
-def test_javas_1_entry_snappy_manifest_reads(avc, expect):
+def test_javas_1_entry_snappy_manifest_reads(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     j = "snappy-manifest-1entry-1block"
     expect.text(avc[f"j {j}"], avc[f"j {j} null"],
                 "Java Iceberg's 1-entry snappy manifest reads as its null re-encoding")
 
 
-def test_javas_700_entry_zstandard_manifest_reads(avc, expect):
+def test_javas_700_entry_zstandard_manifest_reads(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     j = "zstd-manifest-700entries-3blocks"
     expect.text(*_zstd(avc, f"j {j}", f"j {j} null", f"j refuse {j}"),
                 "Java Iceberg's 700-entry zstandard manifest reads as its null re-encoding (refused without libzstd)")
 
 
-def test_javas_1_entry_zstandard_manifest_reads(avc, expect):
+def test_javas_1_entry_zstandard_manifest_reads(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     j = "zstd-manifest-1entry-1block"
     expect.text(*_zstd(avc, f"j {j}", f"j {j} null", f"j refuse {j}"),
                 "Java Iceberg's 1-entry zstandard manifest reads as its null re-encoding (refused without libzstd)")
 
 
 # ---- snappy's CRC -------------------------------------------------------------
-def test_a_flipped_snappy_crc_is_refused(avc, expect):
+def test_a_flipped_snappy_crc_is_refused(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["crc badcrc"], "XX001|words:yes", "a snappy block whose CRC is flipped is refused XX001")
 
 
-def test_a_little_endian_snappy_crc_is_refused(avc, expect):
+def test_a_little_endian_snappy_crc_is_refused(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["crc crcle"], "XX001|words:yes", "a snappy block whose CRC is written little-endian is refused XX001")
 
 
-def test_a_snappy_crc_of_the_compressed_bytes_is_refused(avc, expect):
+def test_a_snappy_crc_of_the_compressed_bytes_is_refused(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["crc crccomp"], "XX001|words:yes",
                 "a snappy block whose CRC covers the compressed bytes is refused XX001")
 
 
 # ---- bounds -------------------------------------------------------------------
-def test_a_snappy_claim_past_the_format_bound_is_refused(avc, expect):
+def test_a_snappy_claim_past_the_format_bound_is_refused(request, expect):
     """One byte past ceil(9 * 64 / 3), so a loosened bound passes it (#2384 review, N2)."""
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["snappy-claim"], "XX001|words:yes",
                 "a snappy length header claiming more than 64/3 of its compressed bytes is refused XX001 before decoding")
 
 
-def test_empty_snappy_blocks_count_toward_the_total(avc, expect):
+def test_empty_snappy_blocks_count_toward_the_total(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["snappy-total"], "54000|words:yes",
                 "snappy blocks holding no object still count toward the 1 GiB total and are refused 54000")
 
@@ -425,46 +517,70 @@ def _bound(avc, key, state):
     return avc[f"{key} nolib"], "0A000|words:yes"
 
 
-def test_a_zstd_frame_stating_a_huge_size_is_refused(avc, expect):
+def test_a_zstd_frame_stating_a_huge_size_is_refused(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_bound(avc, "zstd-fcs-huge", "54000"),
                 "a zstd frame stating 1 TiB is refused 54000 before decoding, not sized from the frame (0A000 without libzstd)")
 
 
-def test_a_zstd_frame_shorter_than_it_states_is_refused(avc, expect):
+def test_a_zstd_frame_shorter_than_it_states_is_refused(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_bound(avc, "zstd-fcs-short", "XX001"),
                 "a zstd frame stating 100 bytes and holding 50 is refused XX001 (0A000 without libzstd)")
 
 
-def test_a_zstd_frame_cut_before_its_last_block_is_refused(avc, expect):
+def test_a_zstd_frame_cut_before_its_last_block_is_refused(request, expect):
     """A streaming decoder would wait for more input; the reader's walk over the
     frame's block headers refuses it before decoding."""
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_bound(avc, "zstd-trunc", "XX001"),
                 "a zstd frame stating no size that ends before its last block is refused XX001 (0A000 without libzstd)")
 
 
-def test_a_zstd_frame_with_no_size_past_the_block_cap_is_refused(avc, expect):
+def test_a_zstd_frame_with_no_size_past_the_block_cap_is_refused(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_bound(avc, "zstd-over", "54000"),
                 "a zstd frame stating no size that expands past AV_MAX_BLOCK is refused 54000 (0A000 without libzstd)")
 
 
-def test_empty_zstd_blocks_count_toward_the_total(avc, expect):
+def test_empty_zstd_blocks_count_toward_the_total(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_bound(avc, "zstd-total", "54000"),
                 "zstd blocks holding no object still count toward the 1 GiB total and are refused 54000 (0A000 without libzstd)")
 
 
-def test_a_zstd_frame_naming_a_2_28_window_is_refused(avc, expect):
+def test_a_zstd_frame_naming_a_2_28_window_is_refused(request, expect):
     """Refused before libzstd allocates the window: the real manifest, in raw
     blocks, under a 2^28 window."""
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_bound(avc, "window28", "XX001"),
                 "a zstandard frame naming a 2^28-byte window, past the 2^27 limit, is refused XX001 (0A000 without libzstd)")
 
 
-def test_a_snappy_block_of_exactly_the_block_limit_decodes(avc, expect):
+def test_a_snappy_block_of_exactly_the_block_limit_decodes(request, expect):
     """Exactly AV_MAX_BLOCK is allowed (#2384 review, N1)."""
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.num(avc["snappy-max"], 0, "a snappy block of exactly AV_MAX_BLOCK bytes decodes")
 
 
-def test_a_zstd_block_of_exactly_the_block_limit_decodes(avc, expect):
+def test_a_zstd_block_of_exactly_the_block_limit_decodes(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     if avc["zstd"] == "yes":
         expect.num(avc["zstd-max"], 0,
                    "a zstd block of exactly AV_MAX_BLOCK bytes decodes (refused 0A000 without libzstd)")
@@ -473,33 +589,48 @@ def test_a_zstd_block_of_exactly_the_block_limit_decodes(avc, expect):
                     "a zstd block of exactly AV_MAX_BLOCK bytes decodes (refused 0A000 without libzstd)")
 
 
-def test_a_snappy_claim_inside_the_window_is_refused_by_the_block_limit(avc, expect):
+def test_a_snappy_claim_inside_the_window_is_refused_by_the_block_limit(request, expect):
     """Between AV_MAX_BLOCK and MaxAllocSize only our bound refuses a claim: without
     it palloc grants 512 MiB untouched and the short output fails later, as XX001."""
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["snappy-window"], "54000|words:yes",
                 "a snappy length header claiming 512 MiB, inside the 64/3 bound, is refused 54000 by the block limit")
 
 
-def test_a_zstd_frame_stating_a_size_inside_the_window_is_refused(avc, expect):
+def test_a_zstd_frame_stating_a_size_inside_the_window_is_refused(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(*_bound(avc, "zstd-fcs-window", "54000"),
                 "a zstd frame stating 512 MiB, inside palloc's limit, is refused 54000 before decoding (0A000 without libzstd)")
 
 
-def test_a_snappy_stream_past_its_claim_stops_there(avc, expect):
+def test_a_snappy_stream_past_its_claim_stops_there(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["peak snappy-long"], "XX001 peak under 64 MB",
                 "a snappy stream that writes past its length header is refused XX001 with peak memory under 64 MB")
 
 
-def test_a_snappy_literal_past_its_claim_stops_there(avc, expect):
+def test_a_snappy_literal_past_its_claim_stops_there(request, expect):
     """One 100 MiB literal under a 1 MiB claim (#2384 review, B3). Reading the file
     costs its 100 MiB; copying the literal past the claim would cost another 128."""
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["peak snappy-longlit"], "XX001 peak under 170 MB",
                 "a snappy literal that runs past its length header is refused XX001 with peak memory under 170 MB")
 
 
-def test_empty_snappy_blocks_keep_peak_memory_to_one_block(avc, expect):
+def test_empty_snappy_blocks_keep_peak_memory_to_one_block(request, expect):
     """One block's buffer and the file at a time (measured: 182 MB). Keeping every
     block would pass 1 GiB, and a buffer rounded up to 256 MiB, 310 MB."""
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["peak snappy-total"], "54000 peak under 256 MB",
                 "refusing 9 empty snappy blocks of 128 MiB keeps peak memory under 256 MB")
 
@@ -508,35 +639,53 @@ def _zw(avc):
     return "54000" if avc["zstd"] == "yes" else "0A000"
 
 
-def test_a_zstd_frame_past_the_block_cap_keeps_peak_memory_low(avc, expect):
+def test_a_zstd_frame_past_the_block_cap_keeps_peak_memory_low(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["peak zstd-over"], f"{_zw(avc)} peak under 320 MB",
                 "refusing a zstd frame that grows past AV_MAX_BLOCK keeps peak memory under 320 MB (0A000 without libzstd)")
 
 
-def test_empty_zstd_blocks_keep_peak_memory_to_one_block(avc, expect):
+def test_empty_zstd_blocks_keep_peak_memory_to_one_block(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["peak zstd-total"], f"{_zw(avc)} peak under 256 MB",
                 "refusing 9 empty zstd blocks of 128 MiB keeps peak memory under 256 MB (0A000 without libzstd)")
 
 
-def test_a_zstd_frame_with_a_2_27_window_keeps_peak_memory_bounded(avc, expect):
+def test_a_zstd_frame_with_a_2_27_window_keeps_peak_memory_bounded(request, expect):
     """libzstd's window, outside palloc, is resident once the output passes it:
     AV_MAX_BLOCK + 128 MiB + 64 MiB (#2384 review, B2)."""
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["peak zstd-over-w27"], f"{_zw(avc)} peak under 448 MB",
                 "refusing a zstd frame naming a 2^27-byte window that grows past AV_MAX_BLOCK "
                 "keeps peak memory under 448 MB (0A000 without libzstd)")
 
 
 # ---- refusals -----------------------------------------------------------------
-def test_a_bzip2_manifest_is_refused(avc, expect):
+def test_a_bzip2_manifest_is_refused(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["bzip2 m"], "0A000|words:yes", "a bzip2 manifest is refused 0A000, naming the codec and the file")
 
 
-def test_a_bzip2_manifest_list_is_refused(avc, expect):
+def test_a_bzip2_manifest_list_is_refused(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["bzip2 l"], "0A000|words:yes",
                 "a bzip2 manifest list is refused 0A000, naming the codec and the file")
 
 
 # ---- survival -----------------------------------------------------------------
-def test_no_backend_died(avc, expect):
+def test_no_backend_died(request, expect):
+    avc = _ready(request, expect)
+    if avc is None:
+        return
     expect.text(avc["survived"], "1|0", "no backend died on any of these files")
 
