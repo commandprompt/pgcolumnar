@@ -407,8 +407,7 @@
 # restated by jdatcmd onto 0cfb9627: 946 + 4 (this branch's guard tests) = 950.
 # restated by jdatcmd onto cb35705b: 950 + 6 (this branch's guard tests) = 956.
 # restated by jdatcmd onto 126bd43e: 956 + 3 (this branch's guard tests) = 959.
-# guard_tests 959 -> 960 for #2417's test_a_listed_test_that_declines_a_capability_is_not_a_stale_row in
-# test_layer.py, by collection over NO_CLUSTER: 960 tests collected.
+# restated by jdatcmd onto 9c7c9980: 959 + 1 (this branch's guard tests) = 960.
 guard_tests 960
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
@@ -3230,4 +3229,7 @@ guard_tests 960
 # #2412: 9862 + 44 (test_objstore_endpoint_port.py) = 9906.
 # restated by jdatcmd onto 152ba2dd: 9906 + 8 (this branch's tests) = 9914.
 # restated by jdatcmd onto c1adecf6: 9914 + 0 (this branch's tests) = 9914.
-cluster_tests 9914
+# restated by jdatcmd onto d5c8ec35: 9914 + 39 (this branch's tests) = 9953.
+# #2419 review (jdatcmd): 9953 + 4 (the not-a-regular-file, token-cap, region and role-key arms) = 9957.
+# restated by jdatcmd onto 9c7c9980: 9957 + 0 (this branch's tests) = 9957.
+cluster_tests 9957
