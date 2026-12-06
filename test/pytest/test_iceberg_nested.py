@@ -490,12 +490,12 @@ def _premises(r, dsn, D, mdp, cmd, cfile, f1, f2, fbig):
                  BIG_ST_101=orc["st_101"])
     wf = D.parent / "wants.json"
     wf.write_text(json.dumps(wants))
+    # Run whether or not pyarrow is here: test_premise declines this premise BY NAME
+    # when it is absent (#2394), so a 66 recorded here is read only where pyarrow is
+    # present, and there it is a FAIL, as in the shell.
     xc = subprocess.run([sys.executable, str(CROSSCHECK), str(wf), str(WN)], capture_output=True, text=True)
     print("note: " + (xc.stderr.strip().splitlines() or [""])[-1])
-    if xc.returncode == 66:
-        put(PREMISES[12], ("SKIP", xc.stdout.strip().removeprefix("SKIP: ")))
-    else:
-        put(PREMISES[12], (f"{xc.stdout.strip()} (rc {xc.returncode})", "mismatches: none (rc 0)"))
+    put(PREMISES[12], (f"{xc.stdout.strip()} (rc {xc.returncode})", "mismatches: none (rc 0)"))
     # 15: the sibling_null variant
     sn = next(iter(sorted((D / "c_sibnull" / "data").glob("*.parquet"))), None)
     try:
@@ -819,9 +819,10 @@ def test_the_nested_fixture_is_present(nest, expect, name):
 def test_premise(nest, expect, name):
     if _declined(nest, expect):
         return
-    got, want = nest[name]
-    if got == "SKIP":
-        expect.cannot_run("MISSING_DEPENDENCY", want, name=name)
+    # PYARROW, PROBED HERE AS IN THE SHELL (#2394): the crosscheck's reference reader
+    # is pyarrow, so without it this one premise declines under its own name, the
+    # shell's per-arm SKIP, and every other premise still runs.
+    if name == PREMISES[12] and expect.require_module("pyarrow.parquet", name=name) is None:
         return
     _assert(nest, expect, name)
 
