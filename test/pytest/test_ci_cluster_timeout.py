@@ -5,18 +5,20 @@ the corpus, serially, under `timeout-minutes`. At 40 minutes it was cancelled on
 healthy run: run 46017483389, PG 17, attempt 1, with every test up to 96% passing.
 The same code passed on attempt 2 in 35.8 minutes.
 
-Measured on 2026-11-27 over the last 60 ci.yml runs (114 finished cluster jobs that
-succeeded, 2026-11-26 23:03 to 2026-11-27 14:51 UTC): median 31.2 minutes on PG 17
-and 31.9 on PG 18, slowest 37.8 and 38.0. The nightly's legs took longer later that
-day: 38.9 (run 46032807880, PG 18 aarch64) and 39.8 (run 46040381293, PG 18 x86_64).
-The cancelled PG 17 leg of run 46017483389 had already run 40.25 minutes (14:36:46 to
-15:17:01 UTC) at `[ 96%]`, so the slowest job is at least 41 minutes, counting that
-leg as a lower bound.
+Measured again on 2026-12-05 over the last 60 ci.yml runs (71 finished cluster jobs
+that succeeded, 2026-12-05 08:50 to 22:33 UTC), after the corpus grew to about 9,700
+cluster tests: median 54.7 minutes on PG 17 and 53.4 on PG 18, slowest 62.9 and 64.5
+(run 47562477067, PG 18). Three PG 18 jobs were cancelled at the 65-minute limit
+that day, at 65.23, 65.23 and 65.25 minutes (runs 47562415386, 47575693208 and
+47576556073), the last in its zlib twin step after its cluster tests had passed. So
+the slowest job is at least 65.25 minutes, counting those legs as a lower bound.
+
+The first measurement (2026-11-27, 114 jobs): median 31.2 and 31.9, slowest 41 as a
+lower bound from a leg cancelled at 40.25 minutes (run 46017483389).
 
 So the rule, on both workflows: the timeout is at least one and a half times the
-slowest measured job (62 minutes), so a slow runner does not cancel a passing run;
-and at most twice it (82 minutes), so a hung run still stops within an hour and a
-half. Change MEASURED_MAX_MINUTES only with new measurements, said where it is
+slowest measured job (99 minutes), so a slow runner does not cancel a passing run;
+and at most twice it (132 minutes), so a hung run still stops. Change MEASURED_MAX_MINUTES only with new measurements, said where it is
 set. Reads the workflows as text; needs no cluster and no driver.
 """
 
@@ -27,11 +29,10 @@ import re
 HERE = pathlib.Path(__file__).resolve().parent
 WORKFLOWS = HERE.parent.parent / ".github" / "workflows"
 
-# The slowest pytest-cluster job measured, as a lower bound: PG 17, ci.yml run
-# 46017483389 attempt 1, cancelled at 40.25 minutes with 96% of its tests done
-# (2026-11-27). The slowest that finished: PG 18 x86_64, nightly run 46040381293,
-# 39.8 minutes.
-MEASURED_MAX_MINUTES = 41
+# The slowest pytest-cluster job measured, as a lower bound: PG 18, ci.yml run
+# 47576556073, cancelled at 65.25 minutes by the 65-minute limit (2026-12-05). The
+# slowest that finished: PG 18, ci.yml run 47562477067, 64.5 minutes.
+MEASURED_MAX_MINUTES = 66
 
 # The value, then optionally a YAML comment: `timeout-minutes: 65 # why` is 65.
 TIMEOUT = re.compile(r"^    timeout-minutes:\s*(\d+)\s*(#.*)?$")
