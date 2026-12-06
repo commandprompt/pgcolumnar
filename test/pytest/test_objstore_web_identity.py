@@ -39,6 +39,8 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 import psycopg
 import pytest
@@ -233,7 +235,7 @@ def wi(pgc_cluster):
             return 0
 
     def leak(res):
-        return int(webid in res.text or STS_TOKEN in res.text)
+        return int(webid in res.text or STS_TOKEN in res.text or STS_SECRET in res.text)
 
     datadir = work / "pgdata"
     datadir.mkdir()
@@ -345,6 +347,10 @@ def wi(pgc_cluster):
         except psycopg.Error as exc:
             out.append(query_error(str(exc).splitlines()[0]))
         r["part"] = f"{' '.join(out)} sts={calls('part')}"
+        _quiet(dsn, f"CREATE SERVER sevil FOREIGN DATA WRAPPER pgcolumnar_parquet OPTIONS (endpoint '{s3ep}', region 'evil.example/')")
+        _quiet(dsn, f"CREATE FOREIGN TABLE fevil (id int) SERVER sevil OPTIONS (path 's3://{BUCKET}/web/x.parquet')")
+        res = _run(dsn, ["SELECT count(*) FROM fevil"])
+        r["region"] = f"{res.state} {int(bool(re.search(r'(?m)^HINT: .*AWS_STS_ENDPOINT', res.text)))}"
 
         dbg = ["SET log_min_messages = debug5", RP]
         err = start_sts("err", "--error",
@@ -391,6 +397,42 @@ def wi(pgc_cluster):
             b = calls("tok")
             res = _run(dsn, [RP])
             r[key] = f"{res.state} {int('AWS_WEB_IDENTITY_TOKEN_FILE' in res.text)} sts={calls('tok') - b}"
+        # A FIFO with no writer would block open(2) for good, past statement_timeout
+        # and pg_terminate_backend. The read runs in a thread with a 15-second bound,
+        # and the FIFO is then opened for writing so a wedged backend is freed.
+        fifo = work / "fifo.token"
+        os.mkfifo(fifo)
+        os.chmod(fifo, 0o666)
+        restart(base(AWS_WEB_IDENTITY_TOKEN_FILE=str(fifo), AWS_STS_ENDPOINT=tok))
+        b = calls("tok")
+        got = []
+        th = threading.Thread(target=lambda: got.append(_run(dsn, [RP])), daemon=True)
+        t0 = time.monotonic()
+        th.start()
+        th.join(15)
+        ms = int((time.monotonic() - t0) * 1000)
+        for _ in range(30):
+            try:
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+            except OSError:
+                pass
+            if not th.is_alive():
+                break
+            th.join(0.1)
+        fifo_v = "hung" if not got or ms >= 15000 else str(int("not a regular file" in got[0].text.split("\nDETAIL")[0]))
+        restart(base(AWS_WEB_IDENTITY_TOKEN_FILE=str(work), AWS_STS_ENDPOINT=tok))
+        res = _run(dsn, [RP])
+        r["notreg"] = (f"fifo={fifo_v} {'fast' if ms < 10000 else f'{ms}ms'} dir={res.state} "
+                       f"{int('not a regular file' in res.text)} sts={calls('tok') - b}")
+        (work / "big.token").write_text("a" * 16385)
+        (work / "edge.token").write_text("a" * 16384 + "\n")
+        for f in ("big.token", "edge.token"):
+            os.chmod(work / f, 0o644)
+        restart(base(AWS_WEB_IDENTITY_TOKEN_FILE=str(work / "big.token"), AWS_STS_ENDPOINT=tok))
+        b = calls("tok")
+        big_v = f"{_run(dsn, [RP]).state} sts={calls('tok') - b}"
+        restart(base(AWS_WEB_IDENTITY_TOKEN_FILE=str(work / "edge.token"), AWS_STS_ENDPOINT=tok))
+        r["tokcap"] = f"{big_v} edge={_run(dsn, [RP])}"
         restart(base(AWS_WEB_IDENTITY_TOKEN_FILE=None, AWS_STS_ENDPOINT=tok))
         b = calls("tok")
         r["noweb"] = f"{_run(dsn, [RP]).state} sts={calls('tok') - b}"
@@ -401,7 +443,10 @@ def wi(pgc_cluster):
 
         stall = start_sts("stall", "--stall", "30")
         webid_env(stall)
-        r["stall"] = str(_run(dsn, ["SET statement_timeout = '2s'", RP]).state)
+        t0 = time.monotonic()
+        st = _run(dsn, ["SET statement_timeout = '2s'", RP]).state
+        ms = int((time.monotonic() - t0) * 1000)
+        r["stall"] = f"{st} {'under 10 s' if ms < 10000 else f'{ms} ms'}"
 
         # ---- user mappings ----
         mp = start_sts("map")
@@ -425,6 +470,8 @@ def wi(pgc_cluster):
         names_role = 'superuser may set "role_arn"'
         res = _run(dsn, [f"CREATE USER MAPPING FOR carol SERVER wis OPTIONS (role_arn '{ROLE_ALICE}')"], "carol")
         r["nscreate"] = f"{res.state} {int(names_role in res.text)}"
+        # the premise owns its state: drop whatever carol's CREATE above left
+        _quiet(dsn, "DROP USER MAPPING IF EXISTS FOR carol SERVER wis")
         _quiet(dsn, "CREATE USER MAPPING FOR carol SERVER wis OPTIONS (credentials_required 'false')")
         res = _run(dsn, ["ALTER USER MAPPING FOR carol SERVER wis OPTIONS (ADD region 'us-east-1')"], "carol")
         r["crfalse"] = f"{res.state} {int('credentials_required' in res.text)}"
@@ -470,6 +517,22 @@ def wi(pgc_cluster):
             b = calls("map")
             res = _run(dsn, ["SELECT count(*) FROM wft"], role)
             r[key] = f"{res if role is None else res.state} sts={calls('map') - b}"
+            if key == "su":
+                b = calls("map")
+                out = []
+                try:
+                    with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+                        for role_sql in ("SET ROLE alice", "RESET ROLE"):
+                            conn.execute(role_sql)
+                            try:
+                                out.append(str(conn.execute("SELECT count(*) FROM wft").fetchone()[0]))
+                            except psycopg.Error as exc:
+                                out.append(f"ERROR:  {exc.sqlstate}")
+                except psycopg.Error as exc:
+                    out.append(query_error(str(exc).splitlines()[0]))
+                arns = ",".join(json.loads(ln)["RoleArn"]
+                                for ln in stubs["map"].read_text().splitlines()[b:] if ln.strip())
+                r["rolekey"] = f"{' '.join(out)} sts={calls('map') - b} {arns}"
 
         n = 0
         for opt in ("sts_endpoint", "web_identity_token_file", "token_file"):
@@ -482,7 +545,7 @@ def wi(pgc_cluster):
 
         try:
             text = pathlib.Path(log).read_text(errors="replace")
-            r["log"] = str(int(webid in text) + int(STS_TOKEN in text))
+            r["log"] = str(int(webid in text) + int(STS_TOKEN in text) + int(STS_SECRET in text))
         except OSError as exc:
             r["log"] = query_error(f"the server log is unreadable: {exc}")
         after = _crashes(log)
@@ -510,6 +573,8 @@ CHECKS = [
     ("cn", "for a cn- region the default STS host is under amazonaws.com.cn (42501)", "42501 sts.cn-north-1.amazonaws.com.cn:443"),
     ("part", "the default STS host is used, and the STS endpoint is part of the cache key: a cn- server in the same backend asks STS again",
      "3 ERROR:  28000 sts=2"),
+    ("region", "a server region outside the AWS grammar is refused before the default STS host is built, and the hint names AWS_STS_ENDPOINT (22023)",
+     "22023 1"),
     ("err", "an STS error reply is refused with its code and message, and the token appears in no error (28000)",
      "28000 AccessDenied sts=1 leak=0"),
     ("s500", "an STS 500 is refused, and the token appears in no error (28000)", "28000 sts=1 leak=0"),
@@ -525,8 +590,13 @@ CHECKS = [
      "28000 sts=0"),
     ("static", "control: the environment's static keys win over its web identity, so the fixture refuses them and STS is not asked",
      "28000 1 sts=0"),
-    ("stall", "a stalled STS is cancelled by statement_timeout (57014)", "57014"),
-    ("suwrite", "premise: a superuser can write role_arn into a user mapping", "2"),
+    ("notreg", "a token file that is not a regular file, a FIFO or a directory, is refused at once, before any STS call (28000)",
+     "fifo=1 fast dir=28000 1 sts=0"),
+    ("tokcap", "a token over 16 kB is refused before any STS call (28000), and a 16 kB token with a trailing newline is read",
+     "28000 sts=0 edge=rows=3"),
+    ("stall", "a stalled STS is cancelled by statement_timeout long before the 30-second stall ends (57014, under 10 s)",
+     "57014 under 10 s"),
+    ("suwrite", "a superuser can write role_arn into a user mapping", "2"),
     ("nscreate", "a non-superuser cannot write role_arn into a user mapping at CREATE (42501, naming role_arn)", "42501 1"),
     ("crfalse", "premise: a non-superuser cannot alter a mapping a superuser marked credentials_required false at all (42501)", "42501 1"),
     ("nsalter", "a non-superuser cannot ADD role_arn to their own mapping (42501, naming role_arn)", "42501 1"),
@@ -539,10 +609,12 @@ CHECKS = [
     ("setrole", "a role whose mapping may not use the environment's identity cannot use a role's cached credentials (28000)",
      "3 ERROR:  28000 sts=1"),
     ("su", "the superuser with no mapping gets the environment's web identity", "rows=3 sts=1"),
+    ("rolekey", "the role is part of the cache key: after a mapping's role_arn, the superuser in the same backend asks STS for the environment's role",
+     "3 3 sts=2 arn:aws:iam::123456789012:role/pgc-alice,arn:aws:iam::123456789012:role/pgc-env"),
     ("nomap", "control: a non-superuser with USAGE and no mapping gets no web identity (28000)", "28000 sts=0"),
     ("nokeys", "control: a non-superuser whose mapping has no keys gets no web identity (28000)", "28000 sts=0"),
     ("opts", "control: sts_endpoint, web_identity_token_file and token_file are refused as server, mapping and table options", "refused=9"),
-    ("log", "neither the web identity token nor the session token appears in the server log, at debug5", "0"),
+    ("log", "neither the web identity token, the session token nor the secret key appears in the server log, at debug5", "0"),
     ("died", "no backend died in this suite", "0"),
 ]
 

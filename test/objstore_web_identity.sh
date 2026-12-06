@@ -132,7 +132,7 @@ SQLEOF
 	if [ -n "$st" ]; then echo "$st"; else echo "rows=$(tail -1 <<<"$out")"; fi
 }
 state() { cut -d' ' -f1 <<<"$1"; }
-leak() { grep -cF -e "$WEBID" -e "$STS_TOKEN" "$PGC_WORKDIR/last.err"; }
+leak() { grep -cF -e "$WEBID" -e "$STS_TOKEN" -e "$STS_SECRET" "$PGC_WORKDIR/last.err"; }
 RP="SELECT count(*) FROM pgcolumnar.read_parquet('s3://$BUCKET/web/x.parquet') AS t(id int)"
 
 pg_restart_env
@@ -221,6 +221,11 @@ SQLEOF
 )"
 check "the default STS host is used, and the STS endpoint is part of the cache key: a cn- server in the same backend asks STS again" \
 	"$(tr '\n' ' ' <<<"$out" | sed 's/ *$//') sts=$(calls part)" "3 ERROR:  28000 sts=2"
+q "CREATE SERVER sevil FOREIGN DATA WRAPPER pgcolumnar_parquet OPTIONS (endpoint '$S3EP', region 'evil.example/')" >/dev/null 2>&1
+q "CREATE FOREIGN TABLE fevil (id int) SERVER sevil OPTIONS (path 's3://$BUCKET/web/x.parquet')" >/dev/null 2>&1
+r="$(res "SELECT count(*) FROM fevil")"
+check "a server region outside the AWS grammar is refused before the default STS host is built, and the hint names AWS_STS_ENDPOINT (22023)" \
+	"$(state "$r") $(grep -c '^HINT: .*AWS_STS_ENDPOINT' "$PGC_WORKDIR/last.err")" "22023 1"
 
 start_sts err --error "AccessDenied:Not authorized to perform sts:AssumeRoleWithWebIdentity"
 webid "$STS_err"
@@ -269,6 +274,32 @@ b="$(calls tok)"
 r="$(res "$RP")"
 check "a missing token file is refused, naming AWS_WEB_IDENTITY_TOKEN_FILE, before any STS call (28000)" \
 	"$(state "$r") $(grep -c AWS_WEB_IDENTITY_TOKEN_FILE "$PGC_WORKDIR/last.err") sts=$(( $(calls tok) - b ))" "28000 1 sts=0"
+# A FIFO with no writer would block open(2) for good, past statement_timeout
+# and pg_terminate_backend. The read is run under a 15-second bound, and the
+# FIFO is then opened for writing so a wedged backend is freed either way.
+mkfifo "$PGC_WORKDIR/fifo.token"; chmod 666 "$PGC_WORKDIR/fifo.token"
+pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_WEB_IDENTITY_TOKEN_FILE='$PGC_WORKDIR/fifo.token' AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$STS_tok'"
+b="$(calls tok)"
+t0="$(date +%s%N)"
+r="$(timeout 15 env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA -c "$RP" 2>&1)"
+rc=$?
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+timeout 3 bash -c ": > '$PGC_WORKDIR/fifo.token'" 2>/dev/null
+fifo="$([ "$rc" = 124 ] && echo hung || sed -n 's/^ERROR:  \(.*\)/\1/p' <<<"$r" | grep -c 'not a regular file')"
+pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_WEB_IDENTITY_TOKEN_FILE='$PGC_WORKDIR' AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$STS_tok'"
+r="$(res "$RP")"
+check "a token file that is not a regular file, a FIFO or a directory, is refused at once, before any STS call (28000)" \
+	"fifo=$fifo $([ "$ms" -lt 10000 ] && echo fast || echo "${ms}ms") dir=$(state "$r") $(grep -c 'not a regular file' "$PGC_WORKDIR/last.err") sts=$(( $(calls tok) - b ))" \
+	"fifo=1 fast dir=28000 1 sts=0"
+head -c 16385 /dev/zero | tr '\0' a > "$PGC_WORKDIR/big.token"
+{ head -c 16384 /dev/zero | tr '\0' a; echo; } > "$PGC_WORKDIR/edge.token"
+chmod 644 "$PGC_WORKDIR/big.token" "$PGC_WORKDIR/edge.token"
+pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_WEB_IDENTITY_TOKEN_FILE='$PGC_WORKDIR/big.token' AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$STS_tok'"
+b="$(calls tok)"
+big="$(state "$(res "$RP")") sts=$(( $(calls tok) - b ))"
+pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_WEB_IDENTITY_TOKEN_FILE='$PGC_WORKDIR/edge.token' AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$STS_tok'"
+check "a token over 16 kB is refused before any STS call (28000), and a 16 kB token with a trailing newline is read" \
+	"$big edge=$(res "$RP")" "28000 sts=0 edge=rows=3"
 pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$STS_tok'"
 b="$(calls tok)"
 r="$(res "$RP")"
@@ -282,8 +313,11 @@ check "control: the environment's static keys win over its web identity, so the 
 
 start_sts stall --stall 30
 webid "$STS_stall"
-check "a stalled STS is cancelled by statement_timeout (57014)" \
-	"$(state "$(res "SET statement_timeout = '2s'; $RP")")" "57014"
+t0="$(date +%s%N)"
+r="$(state "$(res "SET statement_timeout = '2s'; $RP")")"
+ms=$(( ($(date +%s%N) - t0) / 1000000 ))
+check "a stalled STS is cancelled by statement_timeout long before the 30-second stall ends (57014, under 10 s)" \
+	"$r $([ "$ms" -lt 10000 ] && echo 'under 10 s' || echo "${ms} ms")" "57014 under 10 s"
 
 # ---- user mappings -----------------------------------------------------------
 start_sts map
@@ -303,11 +337,14 @@ for s in "CREATE SERVER wis FOREIGN DATA WRAPPER pgcolumnar_parquet OPTIONS (reg
 done
 check "premise: the server, the table and the four roles exist" \
 	"$(q "SELECT (SELECT count(*) FROM pg_foreign_server WHERE srvname = 'wis') || ' ' || (SELECT count(*) FROM pg_class WHERE relname = 'wft') || ' ' || (SELECT count(*) FROM pg_roles WHERE rolname IN ('alice','bob','carol','dave'))")" "1 1 4"
-check "premise: a superuser can write role_arn into a user mapping" \
+check "a superuser can write role_arn into a user mapping" \
 	"$(q "SELECT count(*) FROM pg_user_mappings WHERE srvname = 'wis' AND umoptions::text LIKE '%role_arn%'")" "2"
 r="$(res "CREATE USER MAPPING FOR carol SERVER wis OPTIONS (role_arn '$ROLE_ALICE')" carol)"
 check "a non-superuser cannot write role_arn into a user mapping at CREATE (42501, naming role_arn)" \
 	"$(state "$r") $(grep -c 'superuser may set "role_arn"' <<<"$r")" "42501 1"
+# The premise owns its state: drop whatever carol's CREATE above left, even
+# under a build that let a non-superuser write role_arn.
+q "DROP USER MAPPING IF EXISTS FOR carol SERVER wis" >/dev/null 2>&1
 q "CREATE USER MAPPING FOR carol SERVER wis OPTIONS (credentials_required 'false')" >/dev/null 2>&1
 r="$(res "ALTER USER MAPPING FOR carol SERVER wis OPTIONS (ADD region 'us-east-1')" carol)"
 check "premise: a non-superuser cannot alter a mapping a superuser marked credentials_required false at all (42501)" \
@@ -352,6 +389,18 @@ b="$(calls map)"
 check "the superuser with no mapping gets the environment's web identity" \
 	"$(res "SELECT count(*) FROM wft") sts=$(( $(calls map) - b ))" "rows=3 sts=1"
 b="$(calls map)"
+out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA 2>&1 <<SQLEOF
+\\set VERBOSITY sqlstate
+SET ROLE alice;
+SELECT count(*) FROM wft;
+RESET ROLE;
+SELECT count(*) FROM wft;
+SQLEOF
+)"
+check "the role is part of the cache key: after a mapping's role_arn, the superuser in the same backend asks STS for the environment's role" \
+	"$(tr '\n' ' ' <<<"$out" | sed 's/ *$//') sts=$(( $(calls map) - b )) $(tail -n +$((b + 1)) "$PGC_WORKDIR/sts_map.log" | python3 -c 'import json,sys; print(",".join(json.loads(l)["RoleArn"] for l in sys.stdin if l.strip()))' 2>&1)" \
+	"3 3 sts=2 $ROLE_ALICE,$ROLE_ENV"
+b="$(calls map)"
 check "control: a non-superuser with USAGE and no mapping gets no web identity (28000)" \
 	"$(state "$(res "SELECT count(*) FROM wft" carol)") sts=$(( $(calls map) - b ))" "28000 sts=0"
 b="$(calls map)"
@@ -367,8 +416,8 @@ done
 check "control: sts_endpoint, web_identity_token_file and token_file are refused as server, mapping and table options" \
 	"refused=$n" "refused=9"
 
-check "neither the web identity token nor the session token appears in the server log, at debug5" \
-	"$(pgc_pg "grep -cF -e '$WEBID' -e '$STS_TOKEN' '$PGC_LOGFILE'" 2>/dev/null)" "0"
+check "neither the web identity token, the session token nor the secret key appears in the server log, at debug5" \
+	"$(pgc_pg "grep -cF -e '$WEBID' -e '$STS_TOKEN' -e '$STS_SECRET' '$PGC_LOGFILE'" 2>/dev/null)" "0"
 check "no backend died in this suite" \
 	"$(( $(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null) - CRASHES_BEFORE ))" "0"
 
