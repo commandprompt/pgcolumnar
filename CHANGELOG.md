@@ -1154,6 +1154,13 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A remote export refused while its target is resolved no longer leaves about
+  2 kB behind in `TopMemoryContext` for the life of the session (#2414). The
+  object-store sink was allocated before its target was resolved. A refusal
+  there left the sink behind, with its copies of the access key id, secret and
+  token. The refusals are userinfo, no object path, a bad port, and an `s3://`
+  target with no region or endpoint. The target is now resolved first. This applies to
+  `export_parquet`, `export_arrow` and every other remote write.
 - An object-store port with trailing junk is refused instead of truncated
   (#2412). Every port was read with `atoi`, which stops at the first non-digit,
   so an endpoint of `http://host:9000x` connected to port 9000 and
