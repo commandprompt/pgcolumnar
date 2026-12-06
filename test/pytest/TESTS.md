@@ -476,6 +476,7 @@ behaviour, the source of that number is named.
 - [428. test_ci_builds_without_zlib.py: CI runs the zlib suite against a build without zlib](#428-test_ci_builds_without_zlibpy-ci-runs-the-zlib-suite-against-a-build-without-zlib)
 - [429. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns](#429-test_iceberg_nestedpy-iceberg_scan-and-the-iceberg-foreign-table-read-struct-list-and-map-columns)
 - [430. test_iceberg_time_travel.py: Iceberg time travel by snapshot id, time, branch and tag](#430-test_iceberg_time_travelpy-iceberg-time-travel-by-snapshot-id-time-branch-and-tag)
+- [431. test_avro_deflate.py: an Avro deflate block names its file, can be cancelled, and frees zlib's state when it fails](#431-test_avro_deflatepy-an-avro-deflate-block-names-its-file-can-be-cancelled-and-frees-zlibs-state-when-it-fails)
 
 ## 1. How to read a test in here
 
@@ -18823,3 +18824,27 @@ Removal proof, in both harnesses on PG 18, with the same names red in each. On m
 | `test_tt_rest_path` | `iceberg_rest_scan` against the hermetic catalog, each selector, a text and a text[] namespace |
 | `test_integration_time_travel_over_s3` | Garage (real S3): S1 by id, `as_of` and tag |
 | `test_integration_rest_catalog_time_travel` | the Apache Iceberg REST catalog over Garage: S1 by id and tag |
+
+## 431. test_avro_deflate.py: an Avro deflate block names its file, can be cancelled, and frees zlib's state when it fails
+
+The twin of `test/avro_deflate.sh`, with the same 14 check names (#2400). `av_inflate` inflates an Avro `deflate` block, the usual codec of Iceberg manifests. It let zlib allocate with `malloc`, so an ERROR raised while the stream was open (repalloc out of memory as the buffer grew towards the 256 MiB block limit) never ran `inflateEnd`, and zlib's state and window, about 40 kB, leaked for the life of the backend. It never checked for interrupts, so a cancel waited for the whole block, and its three errors named no file. The files come from `test/gen_avro_deflate.py`: Avro containers with an empty record schema whose blocks hold no object, each block checked against Python's own zlib. A corrupt block, a truncated block and a block one MiB past `AV_MAX_BLOCK` are refused with their SQLSTATE and a message naming the file, read whole. A statement_timeout of seven tenths of one uncancelled read of a 200 MiB block ends the statement 57014 within an eighth of that read's time past the timeout, the best of three; the read itself must run to its end and take 120 ms or more (CI's runners take about 175 ms). The timeout lands well inside the buffer's doubling from 104 MiB to 209 MiB, which covers the read's second half, so an interrupt check once per doubling fails too. One backend, held from outside by `resource.prlimit` under an address-space limit 170 MiB above its own size, reads the 200 MiB block 200 times in subtransactions, each failing 53200 mid-inflate; its resident memory must grow by under 2 MiB more than 200 reads of a file refused before zlib starts. A file of 4000 blocks of 64 KiB each, each writing all of zlib's 32 KiB window, reads with peak memory under 64 MB. Every arm runs in both kinds of build: without zlib each read of a deflate file is refused 0A000 naming the codec and the file, and each check expects that instead.
+
+Removal proof, in both harnesses on PG 18 with the same names red in each. Main's code reddens the 3 file-name arms, the cancel arm (115 and 156 ms past the timeout against bounds of 55 and 51) and the leak arm (7580 and 7496 kB more than the control). Dropping the palloc allocator reddens the leak arm (7.5 MB). Dropping the interrupt check, or checking once before the loop, reddens the cancel arm. Dropping the file from each error reddens that error's arm. An allocator whose zfree never calls pfree reddens the 4000-block peak arm (+162 MB). Leaving zfree unset, so zlib frees palloc'd memory with `free()`, crashes the backend and reddens 9 checks, the survival check among them. Checking for interrupts only when the buffer doubles, with no 4 MiB cap per inflate call, reddens the cancel arm. Skipping `inflateEnd` on the three error paths survives, and is equivalent: zlib's state now lives in the same memory context as the output buffer, which the ERROR frees with it.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_generator_wrote_every_file` | premise: the generator wrote every file, and Python's zlib refuses the corrupt block, finds the truncated one short, and inflates the rest to their stated sizes |
+| `test_a_corrupt_block_names_the_file` | a corrupt Avro deflate block is refused XX001 naming the file |
+| `test_a_truncated_block_names_the_file` | a truncated Avro deflate block is refused XX001 naming the file |
+| `test_a_block_past_the_limit_names_the_file` | an Avro deflate block one MiB past the 256 MiB block limit is refused 54000 naming the file |
+| `test_a_200_mib_block_reads_as_no_entries` | a 200 MiB Avro deflate block reads as no entries (refused 0A000 without zlib) |
+| `test_4000_blocks_read_with_flat_peak_memory` | a file of 4000 Avro deflate blocks of 64 KiB each reads with peak memory under 64 MB, so each block's zlib state is freed with it |
+| `test_4000_blocks_read_as_no_entries` | a file of 4000 Avro deflate blocks of 64 KiB each reads as no entries |
+| `test_one_read_of_the_200_mib_block_runs_and_takes_120_ms` | one uncancelled read of the 200 MiB Avro deflate block runs to its end and takes at least 120 ms |
+| `test_a_statement_timeout_lands_mid_inflate` | a statement_timeout mid-inflate of a 200 MiB Avro deflate block ends the statement 57014 within an eighth of one read's time |
+| `test_every_oom_read_fails_53200` | premise: each of 200 reads of the 200 MiB block under the address-space limit fails 53200, out of memory mid-inflate |
+| `test_every_control_read_fails_before_zlib` | premise: each of 200 reads of the control file fails XX001, refused before zlib starts |
+| `test_failed_inflates_do_not_leak` | 200 Avro deflate reads that fail out of memory mid-inflate grow one backend by under 2 MiB more than 200 refused before zlib starts |
+| `test_no_backend_died_on_a_deflate_file` | no backend died on any of these files |
