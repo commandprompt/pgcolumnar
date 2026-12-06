@@ -143,8 +143,20 @@ answer.
 | `pgcolumnar.parallel_copy_open_hold_ms` | integer | `0` | Internal, for tests. Every `pgcolumnar.parallel_copy` loader but the first waits this many milliseconds, interruptibly, before it opens the target, so a test can queue a lock request between the first loader's lock and the others'. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
 | `pgcolumnar.sink_fail_after` | integer | `-1` | Internal, for tests. A fault-injection point that fails an export write after this many bytes, by the path a full disk takes. `-1` disables it. Range -1 to INT_MAX. Leave it at `-1`. |
 | `pgcolumnar.rollup_pause` | boolean | `off` | Internal, for tests. A developer pause: `pgcolumnar.refresh_rollup` sleeps two seconds inside its statement, after it takes its snapshot. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. Leave it `off`. |
-| `pgcolumnar.objstore_debug_connect_to` | string | `''` (empty) | Internal, for tests (#2123). One `HOST:PORT=ADDR:PORT`: when the object-store module would connect to exactly `HOST:PORT`, it dials `ADDR:PORT` instead. Nothing else changes: the allow-list, the Host header, the TLS server name and certificate check, and the signing region all still use `HOST`. Any other value is refused. Empty disables it. Hidden from `SHOW ALL`, marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. Leave it empty. |
 | `pgcolumnar.tier_fault_after` | string | `''` (empty) | Internal, for tests. A developer fault: `pgcolumnar.tier_partition` raises an error right after the named step. The steps are `export`, `detach`, `drop`, `create` and `attach`. `pause` sleeps two seconds after `export`. Any other value is refused. Empty disables it. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. Leave it empty. |
+
+### Developer option for tests
+
+`pgcolumnar.objstore_debug_connect_to` is not in the table above, because the
+server hides it from `SHOW ALL` and `pg_settings` (#2123). It is a string, empty
+by default, and only a superuser can set it. Leave it empty.
+
+Its value is one `HOST:PORT=ADDR:PORT`. When the object-store module would
+connect to exactly `HOST:PORT`, it dials `ADDR:PORT` instead. Nothing else
+changes: the allow-list, the Host header, the TLS server name and certificate
+check, and the signing region all still use `HOST`. Any other value is refused.
+Tests use it to reach a local fixture instead of the AWS endpoint derived from a
+region.
 
 ## Per-table storage options
 
