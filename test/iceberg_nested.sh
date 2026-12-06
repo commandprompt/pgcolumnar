@@ -34,6 +34,19 @@ set -uo pipefail
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
 python3 -c 'import json' 2>/dev/null || pgc_skip python "python3 is needed"
+# PYARROW, PROBED IN THE SUITE ITSELF (#2394). One premise needs it: the crosscheck
+# below runs fixtures/iceberg/crosscheck_nested.py, whose reference reader is
+# pyarrow. The suite never imported pyarrow itself, so it fell outside the pyarrow
+# population capability_sweep.sh derives from `import pyarrow` in code, while its
+# check names (the pyarrow md5, the pyarrow oracle) put it inside the wider one, and
+# the sweep's premise that the two derivations agree went red. Without pyarrow the
+# crosscheck exited 66 and the premise recorded UNRUN, so the suite read INCOMPLETE
+# on the developer box #1215 supports. It is the per-arm idiom of
+# native_parquet_flba.sh and arrow_import.sh now: the probe here, and a SKIP under
+# the premise's own name when pyarrow is absent. Not `pgc_skip`, which ends the run:
+# every other check reads committed literals and runs without pyarrow.
+have_pyarrow=0
+python3 -c 'import pyarrow.parquet' 2>/dev/null && have_pyarrow=1
 HERE="$(dirname "${BASH_SOURCE[0]}")"
 FX="$HERE/fixtures/iceberg"
 WN="$FX/warehouse_nested"
@@ -289,14 +302,17 @@ python3 -c 'import json, sys; a = sys.argv[1:]; print(json.dumps(dict(zip(a[::2]
 	SPAN "$W_SPAN" BIG_MD5_ALL "$BIG_MD5_ALL" BIG_MD5_POS "$BIG_MD5_WITHOUT_99_100" \
 	BIG_MD5_EQ "$BIG_MD5_WITHOUT_99_100" BIG_MD5_DV "$BIG_MD5_WITHOUT_99_100" BIG_ROW_98 "$BIG_ROW_98" \
 	BIG_ROW_101 "$BIG_ROW_101" BIG_ST_98 "$BIG_ST_98" BIG_ST_101 "$BIG_ST_101" > "$PGC_WORKDIR/wants.json"
-XC="$(python3 "$FX/crosscheck_nested.py" "$PGC_WORKDIR/wants.json" "$WN" 2>"$PGC_WORKDIR/crosscheck.err")"; XRC=$?
-echo "note: $(cat "$PGC_WORKDIR/crosscheck.err" 2>/dev/null | tail -1)"
-if [ "$XRC" = 66 ]; then
-	check_unrunnable "premise: every value arm's expected text matches an independent reader of the fixture" \
-		MISSING_DEPENDENCY "${XC#SKIP: }"
-else
+if [ "$have_pyarrow" = 1 ]; then
+	# The probe said pyarrow is here, so a 66 from the crosscheck is a FAIL: the two
+	# disagree about the same interpreter.
+	XC="$(python3 "$FX/crosscheck_nested.py" "$PGC_WORKDIR/wants.json" "$WN" 2>"$PGC_WORKDIR/crosscheck.err")"; XRC=$?
+	echo "note: $(cat "$PGC_WORKDIR/crosscheck.err" 2>/dev/null | tail -1)"
 	check "premise: every value arm's expected text matches an independent reader of the fixture" \
 		"$XC (rc $XRC)" "mismatches: none (rc 0)"
+else
+	check_skip "premise: every value arm's expected text matches an independent reader of the fixture" \
+		"SKIP  premise: every value arm's expected text matches an independent reader of the fixture (pyarrow not available)" \
+		"pyarrow not available"
 fi
 check "premise: the sibling_null variant's leaves disagree on row 0's list presence with equal counts" \
 	"$(python3 "$LEVELS" describe "$D/c_sibnull/data/$(basename "$(cfile sibling)")" | python3 -c "
