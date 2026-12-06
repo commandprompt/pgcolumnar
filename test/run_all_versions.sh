@@ -285,6 +285,7 @@ SUITES=(
 	objstore_stash_recovery
 	objstore_tls_read
 	objstore_userinfo
+	objstore_web_identity
 	parallel
 	parallel_am_scan
 	parallel_copy

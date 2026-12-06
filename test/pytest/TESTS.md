@@ -481,6 +481,7 @@ behaviour, the source of that number is named.
 - [433. test_objstore_region_endpoint.py: an S3 server with a region and no endpoint reads from the region's AWS endpoint](#433-test_objstore_region_endpointpy-an-s3-server-with-a-region-and-no-endpoint-reads-from-the-regions-aws-endpoint)
 - [434. test_objstore_endpoint_port.py: an endpoint or URL port with trailing junk is refused, not truncated to its leading digits](#434-test_objstore_endpoint_portpy-an-endpoint-or-url-port-with-trailing-junk-is-refused-not-truncated-to-its-leading-digits)
 - [435. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext](#435-test_objstore_sink_refusal_leakpy-a-remote-export-refused-while-its-target-is-resolved-leaves-nothing-in-topmemorycontext)
+- [436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS](#436-test_objstore_web_identitypy-s3-credentials-from-a-web-identity-token-through-sts)
 
 ## 1. How to read a test in here
 
@@ -18937,3 +18938,49 @@ Removal proof, on PG 18 cassert with `make clean` per arm, in both harnesses wit
 | --- | --- |
 | `test_a_refused_remote_export_leaves_nothing_behind` | one case per leak arm and the control: the refusal's SQLSTATE, and growth under 16 kB over 1000 calls |
 | `test_the_measuring_backend_survived_the_refused_exports` | the measuring connection is still the same backend at the end |
+
+## 436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS
+
+The twin of `test/objstore_web_identity.sh`, with the same 43 check names (#2123 Part 2). With no access key pair, an `s3://` read takes its credentials from `AssumeRoleWithWebIdentity`. The role comes from `AWS_ROLE_ARN`, or from a `role_arn` a superuser wrote into a user mapping. The STS endpoint is `test/sts_stub_server.py` over HTTPS with a test CA, which the postmaster trusts through `SSL_CERT_FILE`. The stub logs every request with its form fields, so an arm counts STS calls and reads what was sent. The S3 endpoint is the SigV4 fixture, accepting only the stub's keys with its session token signed. The object is written by the private cluster with `export_parquet`, so the suite needs no pyarrow.
+
+The arms cover the request, which is a `POST` with the token in the body, and the session name. They cover the STS endpoint: https only, the allow-list, and the default host with the `cn-` host, end to end through `objstore_debug_connect_to`. They cover each refused reply: an error, a 500, an oversized reply, a missing element and an entity reference. They cover the cache: a hit, a reply with no expiry, one inside the 10-minute margin, and the STS URL in the key. They cover the cache key's role, and a region outside the AWS grammar on the derived STS host. They cover the token file: a FIFO or a directory refused at once, the 16 kB cap, and an empty or missing file. They cover the order of the credential sources, cancelling a stalled STS within 10 seconds, and who may write and use `role_arn`. The error and the server log are searched for the token, the session token and the secret key, at `debug5`.
+
+Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses with the same names. HEAD passes 43 of 43. Main's module and wrapper fail 33. Twenty-six mutants are each killed, each failing only the arms it targets:
+
+| Mutant | Fails |
+| --- | --- |
+| the token in the URL's query string | 7, the leak arms and the server-log search among them |
+| an `http://` STS endpoint accepted | the https arm |
+| a mapping's `role_arn` used without `allow_ambient` | 2 |
+| `allow_ambient` skipped once the cache holds credentials | the `SET ROLE` arm alone |
+| a non-superuser may write `role_arn` | 2, the two arms that name `role_arn` |
+| keys and `role_arn` accepted together | 2 |
+| every reply cached, expiry ignored | 2 |
+| the cache never used | the cached arm |
+| the STS URL left out of the cache key | the `cn-` arm |
+| `&` accepted in a reply value | the entity arm |
+| the session name not checked | 1 |
+| no refresh margin | the margin arm |
+| an empty token file sent | 1 |
+| static keys before a mapping's `role_arn` | 2 |
+| web identity before static keys | 1 |
+| a 1 MB reply cap | the oversized arm |
+| the token logged at `DEBUG5` | the server-log search |
+| the STS secret access key logged at `DEBUG5` | the server-log search |
+| the role left out of the cache key | the role-key arm |
+| no `CHECK_FOR_INTERRUPTS` in the socket wait | the cancel arm: 30 seconds, not under 10 |
+| a blocking open of any file type, as before the fix | the not-a-regular-file arm: the FIFO hangs |
+| a blocking open, the regular-file check kept | the not-a-regular-file arm: the FIFO hangs |
+| a non-blocking open, the regular-file check dropped | the not-a-regular-file arm |
+| no token cap | the cap arm |
+| the cap applied before the trailing newline is trimmed | the cap arm |
+| the region grammar not checked on the derived STS host | the region arm: 42501, not 22023 |
+
+Eight checks are never red: three premises, four controls and the liveness check. The credentials_required premise drops carol's mapping first, so it stays green under the `role_arn` mutant.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_web_identity_credentials_through_sts` | one case per check of the shell suite, by its name |
+| `test_web_identity_suite_can_run_here` | the shell's skips, or the server, table and roles premise |

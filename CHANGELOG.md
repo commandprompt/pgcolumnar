@@ -17,6 +17,14 @@ true until the next version shipped.
 ## [Unreleased]
 
 ### Added
+- With no access key pair, an `s3://` read can take temporary credentials from
+  AWS STS with a web identity token (#2123). This is how Amazon EKS gives a pod
+  an IAM role. The token file and role come from `AWS_WEB_IDENTITY_TOKEN_FILE` and
+  `AWS_ROLE_ARN`. A user mapping's new `role_arn` option can name the role
+  instead, and only a superuser may set it. STS must be `https` and pass the
+  endpoint allow-list. The token is never put in a URL, an error or a log line.
+  Credentials are cached per backend and renewed 10 minutes before they expire.
+  The object-store module's ABI is now 9.
 - An `s3://` URL with a region and no endpoint reads from AWS at
   `https://s3.<region>.amazonaws.com`, or `.amazonaws.com.cn` for `cn-*` regions
   (#2123). Before, an endpoint was required. The region must look like one, or

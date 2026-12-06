@@ -2964,6 +2964,9 @@ credentials come from the environment of the server process:
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The access key pair. |
 | `AWS_SESSION_TOKEN` | A session token, when the credentials are temporary. Optional. |
 | `AWS_REGION` or `AWS_DEFAULT_REGION` | The signing region, and with no endpoint the AWS region to read from. `AWS_REGION` wins. |
+| `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN` | A web identity token file and the role to assume with it, used when there is no access key pair. See [web identity](#credentials-from-a-web-identity-token). |
+| `AWS_ROLE_SESSION_NAME` | The role session name for web identity. Optional; the default is `pgcolumnar-<pid>`. |
+| `AWS_STS_ENDPOINT` | The STS endpoint for web identity, `https://...` only. Optional; the default is `https://sts.<region>.amazonaws.com`. |
 
 #### The endpoint derived from the region
 
@@ -2998,6 +3001,47 @@ region comes from the server's `region` option, then `AWS_REGION`, then
 - FIPS endpoints, dual-stack endpoints and S3 Express One Zone are not derived.
   Set the `endpoint` option to use them.
 
+#### Credentials from a web identity token
+
+With no access key pair, an `s3://` read can take temporary credentials from AWS
+STS (#2123). This is how Amazon EKS gives a pod an IAM role (IRSA). The module
+reads the token from the file `AWS_WEB_IDENTITY_TOKEN_FILE` names. It calls
+`AssumeRoleWithWebIdentity` for the role in `AWS_ROLE_ARN`, and signs the read
+with the credentials STS returns.
+
+- **Order.** A user mapping's access key pair wins. Then a user mapping's
+  `role_arn`, described below, then `AWS_ACCESS_KEY_ID`, then web identity.
+- **Who may use it.** Web identity is the server process's identity. The rule
+  for its access keys applies: a superuser, with or without a user mapping, or
+  a role whose mapping a superuser marked `credentials_required 'false'`. This
+  is checked on every read, before any cached credentials are used.
+- **A direct read has no user mapping.** `read_parquet` on an `s3://` URL is open
+  to a role with `pg_read_server_files` and EXECUTE on the function. It uses the
+  server's identity, web identity included, as it uses the environment's access
+  keys.
+- **STS.** The endpoint is `AWS_STS_ENDPOINT`, or `https://sts.<region>.amazonaws.com`
+  for the read's region (`.amazonaws.com.cn` for `cn-*`). It must be `https`,
+  because the reply carries credentials; an `http://` endpoint is refused with
+  28000. Add its host to `pgcolumnar.objstore_allowed_endpoints`, for example
+  `sts.us-east-1.amazonaws.com`.
+- **The token.** It is sent only in the body of a `POST`, never in a URL. It
+  appears in no error message and in no server log line. The file is read
+  again each time STS is called, so a rotated token is used. The file must be a
+  regular file, so a FIFO or a directory is refused at once with 28000. So is
+  an empty, unreadable or oversized file. The limit is 16 kB, not counting a
+  trailing newline.
+- **Caching.** Each backend keeps the credentials and calls STS again 10 minutes
+  before they expire. A reply with no expiry, or one that expires within 10
+  minutes, is used for one read only.
+- **Refusals.** An STS error is refused with 28000, naming its code. A reply over
+  64 kB is refused with 54000. A reply without a usable access key, secret or
+  session token is refused with 28000. An `AWS_ROLE_SESSION_NAME` outside STS's
+  pattern is refused with 22023.
+
+`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_STS_ENDPOINT` come only from the
+environment. No server, user mapping or table option names them, so no SQL role
+can make the server read a file or send it somewhere else.
+
 Two calls take a server instead: `export_parquet(rel, path, server)`, and
 `tier_partition`, which writes through it. They resolve the endpoint and the
 credentials as the foreign-data wrapper does, as described next.
@@ -3019,9 +3063,17 @@ CREATE FOREIGN TABLE events (id int, ts timestamp, amount numeric(12,2))
 ```
 
 The wrapper accepts `endpoint` and `region` only on the server, and
-`access_key_id`, `secret_access_key`, `session_token`, and `credentials_required`
-only on a user mapping. Any other placement is an error at `CREATE` or `ALTER`
-time. `pg_user_mapping` is not world-readable, so a secret placed there is not
+`access_key_id`, `secret_access_key`, `session_token`, `role_arn` and
+`credentials_required` only on a user mapping. Any other placement is an error at
+`CREATE` or `ALTER` time.
+
+A user mapping's `role_arn` names the role to assume with the server's web
+identity token, instead of `AWS_ROLE_ARN` (#2123). Every role that trusts the
+server's token can be assumed with it, so only a superuser may set `role_arn`
+(42501 otherwise). It is used only when the mapping may use the server's
+identity at all, that is with `credentials_required 'false'`; otherwise the read
+is refused with 28000. A mapping cannot set both `access_key_id` and `role_arn`
+(22023). `pg_user_mapping` is not world-readable, so a secret placed there is not
 exposed the way a server option is.
 
 None of these values may contain a carriage return or a line feed. The region,
