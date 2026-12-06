@@ -193,9 +193,10 @@ def hc(pgc_cluster):
         sql = start_rest("v0", "--vend-key", "VKEY0", "--vend-secret", "vsecret0",
                          "--vend-region", "us-east-1", "--vend-token", "VTOK0", "--vend-endpoint", ep)
         v0 = _refusal(dsn, sql, DENIED, "v0")
-        signed = re.search(r"Credential=VKEY0/\d{8}/us-east-1/s3/aws4_request", cap()) and \
-            "x-amz-security-token: VTOK0" in cap()
-        r["v0"] = f"{v0}; {wire('v0')}; signed={'yes' if signed else 'no'}"
+        cred = len(re.findall(r"Credential=VKEY0/\d{8}/us-east-1/s3/aws4_request", cap()))
+        tok = cap().count("x-amz-security-token: VTOK0")
+        signed = "yes" if cred and tok else f"no (credential lines {cred}, token lines {tok})"
+        r["v0"] = f"{v0}; {wire('v0')}; signed={signed}"
         ok = ["--vend-key", "VKEY", "--vend-secret", "vsecret", "--vend-region", "us-east-1",
               "--vend-endpoint", ep]
 

@@ -127,7 +127,7 @@ v0="$(refusal "$(scan "$LAST_CAT")" "$DENIED" v0)"
 v0s="$(grep -acE 'Credential=VKEY0/[0-9]{8}/us-east-1/s3/aws4_request' "$CAPLOG")"
 v0t="$(grep -acF 'x-amz-security-token: VTOK0' "$CAPLOG")"
 check "an ordinary vended region, token and key reach the endpoint and sign the request" \
-	"$v0; $(wire v0); signed=$([ "${v0s:-0}" -gt 0 ] && [ "${v0t:-0}" -gt 0 ] && echo yes || echo no)" \
+	"$v0; $(wire v0); signed=$([ "${v0s:-0}" -gt 0 ] && [ "${v0t:-0}" -gt 0 ] && echo yes || echo "no (credential lines ${v0s:-?}, token lines ${v0t:-?})")" \
 	"28000; reached marker=0; signed=yes"
 
 vend_arm() {	# vend_arm NAME ARM KEY PHRASE ARGS...
