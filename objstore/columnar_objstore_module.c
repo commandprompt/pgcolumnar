@@ -2150,7 +2150,13 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("columnar: userinfo in \"%s\" is not supported", h->url)));
 
-	if (cfg != NULL && cfg->endpoint != NULL)
+	/*
+	 * An empty endpoint or region from the config is no value (#2407 S1): a REST
+	 * catalog can vend "s3.region": "", and the derivation already falls back to
+	 * the environment for it, so the signature must too, or the host and the
+	 * scope name different regions.
+	 */
+	if (cfg != NULL && cfg->endpoint != NULL && cfg->endpoint[0] != '\0')
 		ep = cfg->endpoint;
 	else
 	{
@@ -2234,7 +2240,7 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 				 errmsg("columnar: AWS_ENDPOINT_URL must be an http:// or "
 						"https:// URL")));
 
-	if (cfg != NULL && cfg->region != NULL)
+	if (cfg != NULL && cfg->region != NULL && cfg->region[0] != '\0')
 		region = cfg->region;
 	else
 	{
@@ -2255,6 +2261,30 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 								"environment", h->url)));
 		}
 	}
+
+	addr = GetConfigOption("pgcolumnar.objstore_s3_addressing", true, false);
+	virtualHost = (addr != NULL && pg_strcasecmp(addr, "virtual") == 0);
+
+	/*
+	 * A bucket with a dot under virtual-host addressing on a DERIVED endpoint
+	 * (#2123): "my.bucket.s3.us-east-1.amazonaws.com" is not covered by AWS's
+	 * *.s3.<region>.amazonaws.com certificate, so the read would fail TLS
+	 * verification with a reason that names no bucket. The SDKs switch to path
+	 * style quietly; this refuses and says so instead. A configured endpoint is
+	 * left alone: the operator chose that host and its certificate.
+	 *
+	 * BEFORE THE SWITCH TO TopMemoryContext below (#2407 N1): raised after it,
+	 * every refusal left the bucket name and the host there for good, about
+	 * 100 bytes per statement.
+	 */
+	if (virtualHost && derived && memchr(bucket, '.', slash - bucket) != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: bucket \"%s\" has a dot, which virtual-host "
+						"addressing on a derived endpoint cannot verify over TLS",
+						pnstrdup(bucket, slash - bucket)),
+				 errhint("SET pgcolumnar.objstore_s3_addressing = 'path' to read "
+						 "this bucket.")));
 
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	if (cfg != NULL && cfg->akid != NULL)
@@ -2316,25 +2346,6 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	 * endpoint allow-list still authorizes the endpoint authority, so auth_host
 	 * carries it under virtual-host.
 	 */
-	addr = GetConfigOption("pgcolumnar.objstore_s3_addressing", true, false);
-	virtualHost = (addr != NULL && pg_strcasecmp(addr, "virtual") == 0);
-
-	/*
-	 * A bucket with a dot under virtual-host addressing on a DERIVED endpoint
-	 * (#2123): "my.bucket.s3.us-east-1.amazonaws.com" is not covered by AWS's
-	 * *.s3.<region>.amazonaws.com certificate, so the read would fail TLS
-	 * verification with a reason that names no bucket. The SDKs switch to path
-	 * style quietly; this refuses and says so instead. A configured endpoint is
-	 * left alone: the operator chose that host and its certificate.
-	 */
-	if (virtualHost && derived && memchr(bucket, '.', slash - bucket) != NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: bucket \"%s\" has a dot, which virtual-host "
-						"addressing on a derived endpoint cannot verify over TLS",
-						pnstrdup(bucket, slash - bucket)),
-				 errhint("SET pgcolumnar.objstore_s3_addressing = 'path' to read "
-						 "this bucket.")));
 
 	initStringInfo(&path);
 	appendStringInfoChar(&path, '/');

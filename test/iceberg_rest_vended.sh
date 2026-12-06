@@ -357,6 +357,17 @@ check "a file no vended credential covers is refused, not read ambient (28000)" 
 	                AS t(id bigint, region text, amount int)" "no vended storage credential covers")" \
 	"28000"
 
+# An empty vended region is no region (#2407 S1): the signature takes AWS_REGION, as
+# the endpoint does. Before, the empty string signed a scope of "", which S3 refuses.
+start_rest --token "$RESTTOK" \
+	--vend-key "$AKID" --vend-secret "$SECRET" --vend-region "" --vend-endpoint "$S3EP"
+EMPTYREG_PORT="$LAST_PORT"
+if [ "$S3_STATE" != up ]; then check_unrunnable "a vended empty s3.region signs with AWS_REGION, not an empty scope" UNMET_PRECONDITION "$S3_DOWN"
+else check "a vended empty s3.region signs with AWS_REGION, not an empty scope" \
+	"$(q "SELECT count(*) FROM pgcolumnar.iceberg_rest_scan('http://127.0.0.1:$EMPTYREG_PORT','db','t')
+	      AS t(id bigint, region text, amount int)")" \
+	"3"; fi
+
 check "backend still up after the vended-credential arms" "$(survived "$CRASHES_BEFORE")" "1"
 
 pgc_summary

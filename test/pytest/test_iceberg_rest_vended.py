@@ -328,6 +328,10 @@ def irv(pgc_cluster):
         r["ambient"] = _value(dsn, f"SELECT count(*) FROM {scan(amb)}")
         r["uncovered"] = _refusal(dsn, f"SELECT * FROM {scan(dataonly)}",
                                   "no vended storage credential covers")
+        # an empty vended region is no region: the signature takes AWS_REGION (#2407 S1)
+        emptyreg = start_rest("--token", RESTTOK, "--vend-key", AKID, "--vend-secret", SECRET,
+                              "--vend-region", "", "--vend-endpoint", s3ep)
+        r["empty region"] = _value(dsn, f"SELECT count(*) FROM {scan(emptyreg)}")
         r["survived"] = _survived(dsn, log, before)
         yield r
     finally:
@@ -483,6 +487,13 @@ def test_an_uncovered_file_is_refused_not_read_ambient(irv, expect):
         return
     expect.text(irv["uncovered"], "28000",
                 "a file no vended credential covers is refused, not read ambient (28000)")
+
+
+def test_a_vended_empty_region_signs_with_aws_region(irv, expect):
+    if _declined(irv, expect) or _no_s3(
+            irv, expect, "a vended empty s3.region signs with AWS_REGION, not an empty scope"):
+        return
+    expect.text(irv["empty region"], "3", "a vended empty s3.region signs with AWS_REGION, not an empty scope")
 
 
 def test_the_backend_survives_the_vended_arms(irv, expect):

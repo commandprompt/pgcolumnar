@@ -2867,9 +2867,11 @@ region comes from the server's `region` option, then `AWS_REGION`, then
   `pgcolumnar.objstore_allowed_endpoints`, for example
   `s3.us-east-1.amazonaws.com`. Under virtual-host addressing that one entry
   also covers `<bucket>.s3.us-east-1.amazonaws.com`.
-- A region must look like one: letters in two or more parts, then a number, at
-  most 32 characters. Anything else, such as `us-east-1a` (a zone) or
-  `US-EAST-1`, is refused with 22023 before any host is built.
+- A region must look like one. Its first part has 2 to 4 lowercase letters.
+  One or more parts of letters follow, then a number of 1 or 2 digits, each
+  after a hyphen. It has at most 32 characters in all. Anything else, such as
+  `us-east-1a` (a zone), `US-EAST-1` or `us-1`, is refused with 22023 before
+  any host is built.
 - The AWS partitions whose endpoints differ (`us-iso-*`, `us-isob-*`,
   `us-isof-*`, `eu-isoe-*` and `eusc-*`) are refused with 0A000. Set the
   `endpoint` option for them.

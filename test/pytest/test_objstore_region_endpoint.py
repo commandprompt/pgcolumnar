@@ -41,10 +41,12 @@ H_USE1 = "s3.us-east-1.amazonaws.com"
 H_CNN1 = "s3.cn-north-1.amazonaws.com.cn"
 H_GOV = "s3.us-gov-west-1.amazonaws.com"
 H_EUW1 = "s3.eu-west-1.amazonaws.com"
-LONG64 = "us-east-" + "x" * 55 + "1"
-OTHER_PARTITIONS = [("iso", "us-iso-east-1"), ("eusc", "eusc-de-east-1")]
+LONG35 = "us-" + "a" * 30 + "-1"  # grammatical, so only the 32-character cap refuses it
+OTHER_PARTITIONS = [("iso", "us-iso-east-1"), ("isob", "us-isob-east-1"), ("isof", "us-isof-south-1"),
+                    ("isoe", "eu-isoe-west-1"), ("eusc", "eusc-de-east-1")]
 BAD_REGIONS = [("bad_host", "x.evil.example/"), ("bad_dot", "us-east-1.evil"), ("bad_upper", "US-EAST-1"),
-               ("bad_space", "us-east-1 "), ("bad_az", "us-east-1a"), ("bad_long", LONG64)]
+               ("bad_space", "us-east-1 "), ("bad_az", "us-east-1a"), ("bad_long", LONG35),
+               ("bad_d3", "us-east-123"), ("bad_f1", "u-east-1"), ("bad_f5", "abcde-east-1"), ("bad_n1", "us-1")]
 NOMATCH = ["pgc-nowhere.invalid:4430", "PGC-NOWHERE.INVALID:443", "pgc-nowhere.inval:443"]
 BAD_HOOKS = ["a:1", "a=b:1", "a:1=b", "a:1=b:1,c:2=d:2", "a:x=b:1", "a:1=b:1 ", "a:70000=b:1"]
 ALLOWED = "pgcolumnar.objstore_allowed_endpoints"
@@ -56,13 +58,12 @@ SERVERS = [  # table, server options, path (default s3://BUCKET/f.parquet)
     ("use1", "region 'us-east-1'", None),
     ("cnn1", "region 'cn-north-1'", None),
     ("gov", "region 'us-gov-west-1'", None),
-    ("iso", "region 'us-iso-east-1'", None),
-    ("eusc", "region 'eusc-de-east-1'", None),
     ("nowhere", "region 'us-east-1', endpoint 'https://pgc-nowhere.invalid'", None),
     ("cfgep", "region 'us-east-1', endpoint 'https://127.0.0.1:{A}'", None),
     ("scope", "region 'eu-west-1', endpoint 'https://s3.us-east-1.amazonaws.com'", None),
     ("dotted", "region 'us-east-1'", "s3://my.bucket/f.parquet"),
-] + [(t, f"region '{r}'", None) for t, r in BAD_REGIONS]
+    ("dotcfg", "region 'us-east-1', endpoint 'https://s3.us-east-1.amazonaws.com'", "s3://my.bucket/f.parquet"),
+] + [(t, f"region '{r}'", None) for t, r in OTHER_PARTITIONS + BAD_REGIONS]
 
 
 def _message(exc):
@@ -107,6 +108,24 @@ def _lines(path, prefix):
     except OSError:
         return []
     return [l for l in lines if (prefix in l if prefix == CRASH else l.startswith(prefix))]
+
+
+def _leak(dsn):
+    """TopMemoryContext's growth over 5000 refused dotted-bucket reads, after 50 to
+    warm the caches, in one session, as the shell's heredoc measures it."""
+    loop = ("DO $$ BEGIN FOR i IN 1..{n} LOOP BEGIN PERFORM sum(a) FROM dotted; "
+            "EXCEPTION WHEN invalid_parameter_value THEN NULL; END; END LOOP; END $$")
+    top = "SELECT total_bytes FROM pg_backend_memory_contexts WHERE name = 'TopMemoryContext'"
+    try:
+        with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+            conn.execute("SET pgcolumnar.objstore_s3_addressing = 'virtual'")
+            conn.execute(f"SET {ALLOWED} = '{H_USE1}'")
+            conn.execute(loop.format(n=50))
+            before = conn.execute(top).fetchone()[0]
+            conn.execute(loop.format(n=5000))
+            return conn.execute(top).fetchone()[0] - before
+    except psycopg.Error as exc:
+        return query_error(_message(exc))
 
 
 def allow(v):
@@ -180,6 +199,8 @@ def ore(pgc_cluster, server_dir):
     if wrote is not None:
         yield {"absent": wrote, "openssl": True}
         return
+    (work / "my.bucket").mkdir()
+    shutil.copy(work / BUCKET / "f.parquet", work / "my.bucket" / "f.parquet")
     from pgc_cluster import Cluster, pick_port
 
     pki, reqlog, hostlog = work / "pki", str(work / "req.log"), work / "host.log"
@@ -263,6 +284,10 @@ def ore(pgc_cluster, server_dir):
         virt = "SET pgcolumnar.objstore_s3_addressing = 'virtual'"
         r["A6"] = arm([virt, allow(H_USE1), hook(to_aws(f"{BUCKET}.{H_USE1}"))], "use1")
         r["A6 dotted"] = arm([virt, allow(H_USE1), hook(to_aws(f"my.bucket.{H_USE1}"))], "dotted")
+        r["A6 dotted path"] = arm(["SET pgcolumnar.objstore_s3_addressing = 'path'", allow(H_USE1),
+                                   hook(to_aws(H_USE1))], "dotted")
+        r["A6 dotted configured"] = arm([virt, allow(H_USE1), hook(to_aws(f"my.bucket.{H_USE1}"))], "dotcfg")
+        r["A6 leak"] = _leak(dsn)
         r["A7"] = arm([allow(H_USE1), hook(to_aws(H_USE1))], "scope")
         r["H2"] = arm([allow(H_USE1), hook(f"{H_USE1}:443=127.0.0.1:{N}")], "use1")
         r["H3 control"] = arm([allow("pgc-nowhere.invalid"), hook(f"pgc-nowhere.invalid:443=127.0.0.1:{A}")],
@@ -411,6 +436,31 @@ def test_a_dotted_bucket_is_refused_under_virtual_on_a_derived_endpoint(ore, exp
                 "endpoint cannot verify over TLS hs:0",
                 "A6: under virtual-host addressing a bucket with a dot is refused 22023 on a derived endpoint, "
                 "and nothing is dialled")
+
+
+def test_a_dotted_bucket_reads_under_path_on_a_derived_endpoint(ore, expect):
+    if _declined(ore, expect):
+        return
+    out, _, host = ore["A6 dotted path"]
+    expect.text(f"{out} {host}", f"rows:6 HOST {H_USE1}:443 SNI {H_USE1} SCOPE us-east-1",
+                "A6: under path addressing a bucket with a dot reads on a derived endpoint")
+
+
+def test_a_dotted_bucket_on_a_configured_endpoint_is_not_refused(ore, expect):
+    if _declined(ore, expect):
+        return
+    out, hs, _ = ore["A6 dotted configured"]
+    expect.text(f"{_state(out)} hs:{hs}", "08006 hs:1",
+                "A6: under virtual-host addressing a bucket with a dot on a configured endpoint is not refused: "
+                "it goes on to TLS, which the fixture's certificate fails")
+
+
+def test_the_dotted_bucket_refusal_does_not_leak(ore, expect):
+    if _declined(ore, expect):
+        return
+    g = ore["A6 leak"]
+    expect.text("yes" if isinstance(g, int) and g < 65536 else f"no (grew [{g}] bytes)", "yes",
+                "A6: 5000 refused dotted-bucket reads grow TopMemoryContext by less than 64 kB")
 
 
 def test_the_scope_region_is_the_region_whatever_the_host(ore, expect):

@@ -18,7 +18,7 @@
 #   2. TLS verifies the derived name, not ADDR (H2);
 #   3. exact match only, and a strict value parser (H3);
 #   4. the scope region comes from the region, not the host (A7);
-#   5. unset changes nothing (H5, with a NO_CLUSTER guard in the twin).
+#   5. unset changes nothing, and only a superuser may set it (H5).
 set -uo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
 
@@ -72,6 +72,8 @@ import sys
 import pyarrow as pa, pyarrow.parquet as pq
 pq.write_table(pa.table({"a": pa.array([1, 2, 3], pa.int64())}), sys.argv[1])
 PYEOF
+mkdir -p "$PGC_WORKDIR/my.bucket"
+cp "$PGC_WORKDIR/$BUCKET/f.parquet" "$PGC_WORKDIR/my.bucket/f.parquet"
 
 declare -A PORT
 start_srv() {  # start_srv <name> <cert> [extra server args...]
@@ -107,7 +109,8 @@ pg_ctl -D '$PGC_PGDATA' -l '$PGC_LOGFILE' start -w" >/dev/null 2>&1
 env_restart
 CRASHES_BEFORE="$(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null)"
 
-LONG64="$(printf 'us-east-%s1' "$(printf 'x%.0s' $(seq 1 55))")"
+# 35 characters and grammatical, so only the 32-character cap refuses it (#2407 B1)
+LONG35="us-$(printf 'a%.0s' $(seq 1 30))-1"
 psql_run "CREATE SERVER s_none FOREIGN DATA WRAPPER pgcolumnar_parquet;"
 mk() {  # mk <table> <server options> [path]
 	psql_run "CREATE SERVER s_$1 FOREIGN DATA WRAPPER pgcolumnar_parquet${2:+ OPTIONS ($2)};"
@@ -118,16 +121,24 @@ mk cnn1  "region 'cn-north-1'"
 mk gov   "region 'us-gov-west-1'"
 mk iso   "region 'us-iso-east-1'"
 mk eusc  "region 'eusc-de-east-1'"
+mk isob  "region 'us-isob-east-1'"
+mk isof  "region 'us-isof-south-1'"
+mk isoe  "region 'eu-isoe-west-1'"
 mk nowhere "region 'us-east-1', endpoint 'https://pgc-nowhere.invalid'"
 mk cfgep "region 'us-east-1', endpoint 'https://127.0.0.1:$A'"
 mk scope "region 'eu-west-1', endpoint 'https://s3.us-east-1.amazonaws.com'"
 mk dotted "region 'us-east-1'" "s3://my.bucket/f.parquet"
+mk dotcfg "region 'us-east-1', endpoint 'https://s3.us-east-1.amazonaws.com'" "s3://my.bucket/f.parquet"
 mk bad_host  "region 'x.evil.example/'"
 mk bad_dot   "region 'us-east-1.evil'"
 mk bad_upper "region 'US-EAST-1'"
 mk bad_space "region 'us-east-1 '"
 mk bad_az    "region 'us-east-1a'"
-mk bad_long  "region '$LONG64'"
+mk bad_long  "region '$LONG35'"
+mk bad_d3    "region 'us-east-123'"
+mk bad_f1    "region 'u-east-1'"
+mk bad_f5    "region 'abcde-east-1'"
+mk bad_n1    "region 'us-1'"
 psql_run "CREATE FOREIGN TABLE envtab (a int8) SERVER s_none OPTIONS (path 's3://$BUCKET/f.parquet');"
 
 # ---- helpers -----------------------------------------------------------------
@@ -198,7 +209,7 @@ check "A3: cn-north-1 reads from s3.cn-north-1.amazonaws.com.cn, signed for cn-n
 arm "$(allow $H_GOV)$(hook "$(to_aws $H_GOV)")" gov
 check "A3: us-gov-west-1 reads from s3.us-gov-west-1.amazonaws.com, signed for us-gov-west-1" \
 	"$ARM_OUT $ARM_HOST" "rows:6 HOST $H_GOV:443 SNI $H_GOV SCOPE us-gov-west-1"
-for r in iso:us-iso-east-1 eusc:eusc-de-east-1; do
+for r in iso:us-iso-east-1 isob:us-isob-east-1 isof:us-isof-south-1 isoe:eu-isoe-west-1 eusc:eusc-de-east-1; do
 	arm "$(allow 127.0.0.1)" "${r%%:*}"
 	check "A3: region ${r#*:}, of a partition with no derived endpoint, is refused 0A000 by name, and nothing is dialled" \
 		"$ARM_OUT hs:$ARM_HS" "0A000 columnar: no S3 endpoint can be derived for region \"${r#*:}\" hs:0"
@@ -206,7 +217,8 @@ done
 
 # ---- A5: a string that is not a region builds no host ------------------------
 for t in bad_host:'x.evil.example/' bad_dot:'us-east-1.evil' bad_upper:'US-EAST-1' \
-		bad_space:'us-east-1 ' bad_az:'us-east-1a' bad_long:"$LONG64"; do
+		bad_space:'us-east-1 ' bad_az:'us-east-1a' bad_long:"$LONG35" \
+		bad_d3:'us-east-123' bad_f1:'u-east-1' bad_f5:'abcde-east-1' bad_n1:'us-1'; do
 	arm "$(allow 127.0.0.1)" "${t%%:*}"
 	check "A5: region '${t#*:}' is refused 22023 before any host is built" \
 		"$ARM_OUT hs:$ARM_HS" "22023 columnar: \"${t#*:}\" is not an AWS region hs:0"
@@ -221,6 +233,34 @@ arm "SET pgcolumnar.objstore_s3_addressing = 'virtual';
 $(allow $H_USE1)$(hook "$(to_aws "my.bucket.$H_USE1")")" dotted
 check "A6: under virtual-host addressing a bucket with a dot is refused 22023 on a derived endpoint, and nothing is dialled" \
 	"$ARM_OUT hs:$ARM_HS" "22023 columnar: bucket \"my.bucket\" has a dot, which virtual-host addressing on a derived endpoint cannot verify over TLS hs:0"
+# Only virtual-host addressing on a DERIVED endpoint is refused (#2407 B2): under
+# path addressing the bucket stays in the path, which the refusal's hint names, and
+# a configured endpoint is the operator's, so the read goes on to TLS there.
+arm "SET pgcolumnar.objstore_s3_addressing = 'path';
+$(allow $H_USE1)$(hook "$(to_aws $H_USE1)")" dotted
+check "A6: under path addressing a bucket with a dot reads on a derived endpoint" \
+	"$ARM_OUT $ARM_HOST" "rows:6 HOST $H_USE1:443 SNI $H_USE1 SCOPE us-east-1"
+arm "SET pgcolumnar.objstore_s3_addressing = 'virtual';
+$(allow $H_USE1)$(hook "$(to_aws "my.bucket.$H_USE1")")" dotcfg
+check "A6: under virtual-host addressing a bucket with a dot on a configured endpoint is not refused: it goes on to TLS, which the fixture's certificate fails" \
+	"$(cut -d' ' -f1 <<<"$ARM_OUT") hs:$ARM_HS" "08006 hs:1"
+# The refusal must not leak (#2407 N1): raised while TopMemoryContext was current,
+# each one left the bucket name and host behind, about 100 bytes, for good.
+N1_GROWTH="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+	-d "$PGC_DB" -qtA -v ON_ERROR_STOP=1 2>&1 <<'SQLEOF'
+SET pgcolumnar.objstore_s3_addressing = 'virtual';
+SET pgcolumnar.objstore_allowed_endpoints = 's3.us-east-1.amazonaws.com';
+CREATE TEMP TABLE n1 (b bigint);
+DO $$ BEGIN FOR i IN 1..50 LOOP BEGIN PERFORM sum(a) FROM dotted;
+	EXCEPTION WHEN invalid_parameter_value THEN NULL; END; END LOOP; END $$;
+INSERT INTO n1 SELECT total_bytes FROM pg_backend_memory_contexts WHERE name = 'TopMemoryContext';
+DO $$ BEGIN FOR i IN 1..5000 LOOP BEGIN PERFORM sum(a) FROM dotted;
+	EXCEPTION WHEN invalid_parameter_value THEN NULL; END; END LOOP; END $$;
+SELECT (SELECT total_bytes FROM pg_backend_memory_contexts WHERE name = 'TopMemoryContext') - b FROM n1;
+SQLEOF
+)"
+check "A6: 5000 refused dotted-bucket reads grow TopMemoryContext by less than 64 kB" \
+	"$([ "$N1_GROWTH" -lt 65536 ] 2>/dev/null && echo yes || echo "no (grew [$N1_GROWTH] bytes)")" "yes"
 
 # ---- A7: the scope region is the region, whatever the host --------------------
 arm "$(allow $H_USE1)$(hook "$(to_aws $H_USE1)")" scope

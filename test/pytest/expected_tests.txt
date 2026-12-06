@@ -3219,4 +3219,4 @@ guard_tests 959
 # #2401: 9638 + 6 (test_system_columns.py's two busy-window arms) = 9644.
 # #2123: 9644 + 40 (test_objstore_region_endpoint.py, the twin of objstore_region_endpoint.sh) = 9684,
 # by collection: 9684 tests collected.
-cluster_tests 9684
+cluster_tests 9695

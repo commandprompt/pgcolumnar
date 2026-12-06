@@ -25,6 +25,9 @@ true until the next version shipped.
   region nor an endpoint, the 28000 refusal now asks for either, instead of
   for `AWS_ENDPOINT_URL`. A developer option for tests,
   `pgcolumnar.objstore_debug_connect_to`, changes only the address dialled.
+- An empty `s3.region` or `s3.endpoint` vended by an Iceberg REST catalog now
+  counts as none (#2407). Before, an empty region signed the request with an
+  empty scope, which S3 refuses, even with `AWS_REGION` set.
 - `iceberg_scan`, `iceberg_rest_scan` and the `pgcolumnar_iceberg` foreign table
   read struct, list and map columns (#2118). A struct reads into a composite
   whose attributes bind its fields by name, a list into an array and a map into
