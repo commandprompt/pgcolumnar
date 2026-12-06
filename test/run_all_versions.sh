@@ -279,6 +279,7 @@ SUITES=(
 	objstore_module
 	objstore_region_endpoint
 	objstore_s3_read
+	objstore_sink_refusal_leak
 	objstore_sink_write
 	objstore_stash_recovery
 	objstore_tls_read

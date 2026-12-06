@@ -1154,6 +1154,13 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A remote export refused while its target is resolved no longer leaves about
+  2 kB behind in `TopMemoryContext` for the life of the session (#2414). The
+  object-store sink was allocated before its target was resolved. A refusal
+  there left the sink behind, with its copies of the access key id, secret and
+  token. The refusals are userinfo, no object path, a bad port, and an `s3://`
+  target with no region or endpoint. The target is now resolved first. This applies to
+  `export_parquet`, `export_arrow` and every other remote write.
 - A CR or LF in an S3 region, access key id, session token or endpoint no
   longer splits a request header (#2410). The signer wrote the region and key
   id into `Authorization` and the token into `x-amz-security-token` unchecked,

@@ -3447,7 +3447,18 @@ static PgColumnarObjSink *
 objstore_sink_create(const char *url, const PgColumnarObjStoreConfig *cfg)
 {
 	PgColumnarObjSink *s;
+	PgColumnarObjHandle *h;
 	MemoryContext oldcxt;
+
+	/*
+	 * Resolve the handle first (#2414). Its refusals (userinfo, no object
+	 * path, a bad port, no region or endpoint) raise here, before anything is
+	 * allocated in TopMemoryContext. The sink used to be allocated first, and
+	 * a refusal left it there for the life of the session, with its copies of
+	 * the credentials. The handle needs no such care: it is on
+	 * os_open_handles, and os_resource_release frees it at abort.
+	 */
+	h = os_write_handle(url, cfg);
 
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	s = (PgColumnarObjSink *) palloc0(sizeof(PgColumnarObjSink));
@@ -3470,7 +3481,7 @@ objstore_sink_create(const char *url, const PgColumnarObjStoreConfig *cfg)
 	}
 	MemoryContextSwitchTo(oldcxt);
 	s->partSize = os_part_size();
-	s->h = os_write_handle(url, cfg);
+	s->h = h;
 	return s;
 }
 

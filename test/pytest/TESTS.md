@@ -479,6 +479,7 @@ behaviour, the source of that number is named.
 - [431. test_avro_deflate.py: an Avro deflate block names its file, can be cancelled, and frees zlib's state when it fails](#431-test_avro_deflatepy-an-avro-deflate-block-names-its-file-can-be-cancelled-and-frees-zlibs-state-when-it-fails)
 - [432. test_objstore_header_crlf.py: a CR or LF in an S3 region, access key id, session token or endpoint never reaches a request header](#432-test_objstore_header_crlfpy-a-cr-or-lf-in-an-s3-region-access-key-id-session-token-or-endpoint-never-reaches-a-request-header)
 - [433. test_objstore_region_endpoint.py: an S3 server with a region and no endpoint reads from the region's AWS endpoint](#433-test_objstore_region_endpointpy-an-s3-server-with-a-region-and-no-endpoint-reads-from-the-regions-aws-endpoint)
+- [434. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext](#434-test_objstore_sink_refusal_leakpy-a-remote-export-refused-while-its-target-is-resolved-leaves-nothing-in-topmemorycontext)
 
 ## 1. How to read a test in here
 
@@ -18909,3 +18910,16 @@ Removal proof, on PG 18 cassert with `make clean` per arm, in both harnesses wit
 | `test_a_bare_cr_in_aws_default_region_is_refused_by_name` | `AWS_DEFAULT_REGION` with a bare CR, the same (A4, #2410) |
 | `test_no_endpoint_and_no_region_is_refused_asking_for_either` | with neither, the read is 28000 asking for either, with a hint that names all five (A4) |
 | `test_no_backend_died_in_the_region_suite` | no backend was terminated by a signal |
+
+## 434. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext
+
+The twin of `test/objstore_sink_refusal_leak.sh`, with the same 8 check names (#2414). `objstore_sink_create` allocated the sink in `TopMemoryContext` before it resolved the write target. A refusal there left the sink behind for the life of the session, with its copies of the access key id, secret and token. Each arm runs one kind of refused export 1000 times on one backend, after 50 warm-up calls. It reports the last refusal's SQLSTATE and whether `TopMemoryContext`'s `used_bytes` grew by less than 16 kB. `used_bytes` and not `total_bytes`: the context grows in doubling blocks, so a leak can fit in a big block's free space. With `total_bytes`, three of the twin's six leaking arms passed on main, because they ran after an earlier arm had grown an 8 MB block. Three arms refuse an `http://` URL, for userinfo, no object path and port 0. One refuses an `s3://` target with no region or endpoint. One goes through a server with credentials whose endpoint has port 0, and one is `export_arrow` with userinfo. The control is the allow-list, which refuses after the target is resolved. No object-store server is needed.
+
+Removal proof, on PG 18 cassert with `make clean` per arm, in both harnesses with the same names. HEAD passes 8 of 8, and every arm grows by 0 bytes. Main's module fails the six leak arms: each grew 2,224,160 bytes, and the credentials arm 2,464,160. Four mutants are each killed. One StringInfo buffer made before the target is resolved fails 7, the control included, because it leaks on every call. A copy of the URL made first fails 7, at 48 to 80 bytes a call. A 128 kB limit would have missed it, so the limit is 16 kB. The config copy made first fails only the credentials arm, at 240 bytes a call.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_a_refused_remote_export_leaves_nothing_behind` | one case per leak arm and the control: the refusal's SQLSTATE, and growth under 16 kB over 1000 calls |
+| `test_the_measuring_backend_survived_the_refused_exports` | the measuring connection is still the same backend at the end |
