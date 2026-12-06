@@ -3012,9 +3012,13 @@ with the credentials STS returns.
 - **Order.** A user mapping's access key pair wins. Then a user mapping's
   `role_arn`, described below, then `AWS_ACCESS_KEY_ID`, then web identity.
 - **Who may use it.** Web identity is the server process's identity. The rule
-  for its access keys applies: a superuser, or a mapping that a superuser marked
-  `credentials_required 'false'`. This is checked on every
-  read, before any cached credentials are used.
+  for its access keys applies: a superuser, with or without a user mapping, or
+  a role whose mapping a superuser marked `credentials_required 'false'`. This
+  is checked on every read, before any cached credentials are used.
+- **A direct read has no user mapping.** `read_parquet` on an `s3://` URL is open
+  to a role with `pg_read_server_files` and EXECUTE on the function. It uses the
+  server's identity, web identity included, as it uses the environment's access
+  keys.
 - **STS.** The endpoint is `AWS_STS_ENDPOINT`, or `https://sts.<region>.amazonaws.com`
   for the read's region (`.amazonaws.com.cn` for `cn-*`). It must be `https`,
   because the reply carries credentials; an `http://` endpoint is refused with
@@ -3022,8 +3026,10 @@ with the credentials STS returns.
   `sts.us-east-1.amazonaws.com`.
 - **The token.** It is sent only in the body of a `POST`, never in a URL. It
   appears in no error message and in no server log line. The file is read
-  again each time STS is called, so a rotated token is used. An empty,
-  unreadable or oversized (over 16 kB) file is refused with 28000.
+  again each time STS is called, so a rotated token is used. The file must be a
+  regular file, so a FIFO or a directory is refused at once with 28000. So is
+  an empty, unreadable or oversized file. The limit is 16 kB, not counting a
+  trailing newline.
 - **Caching.** Each backend keeps the credentials and calls STS again 10 minutes
   before they expire. A reply with no expiry, or one that expires within 10
   minutes, is used for one read only.
