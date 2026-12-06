@@ -481,6 +481,7 @@ behaviour, the source of that number is named.
 - [433. test_objstore_region_endpoint.py: an S3 server with a region and no endpoint reads from the region's AWS endpoint](#433-test_objstore_region_endpointpy-an-s3-server-with-a-region-and-no-endpoint-reads-from-the-regions-aws-endpoint)
 - [434. test_objstore_endpoint_port.py: an endpoint or URL port with trailing junk is refused, not truncated to its leading digits](#434-test_objstore_endpoint_portpy-an-endpoint-or-url-port-with-trailing-junk-is-refused-not-truncated-to-its-leading-digits)
 - [435. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext](#435-test_objstore_sink_refusal_leakpy-a-remote-export-refused-while-its-target-is-resolved-leaves-nothing-in-topmemorycontext)
+- [436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS](#436-test_objstore_web_identitypy-s3-credentials-from-a-web-identity-token-through-sts)
 
 ## 1. How to read a test in here
 
