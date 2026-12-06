@@ -2142,8 +2142,9 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	bool		isGs = (pg_strncasecmp(url, "gs://", 5) == 0);
 	const char *ep;
 	const char *ephost;
-	const char *epslash;
-	const char *epcolon;
+	size_t		ephostlen;
+	int			epport;
+	const char *epsrc;			/* names the endpoint's source in a refusal */
 	const char *region;
 	const char *token;
 	const char *addr;
@@ -2201,14 +2202,20 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	 * scope name different regions.
 	 */
 	if (cfg != NULL && cfg->endpoint != NULL && cfg->endpoint[0] != '\0')
+	{
 		ep = cfg->endpoint;
+		epsrc = cfg->vended ? "the catalog's vended \"s3.endpoint\""
+			: "the server's \"endpoint\" option";
+	}
 	else
 	{
 		ep = os_env_ctl("AWS_ENDPOINT_URL", getenv("AWS_ENDPOINT_URL"));
+		epsrc = "AWS_ENDPOINT_URL in the server environment";
 		if (ep == NULL || ep[0] == '\0')
 		{
 			/* GCS has a well-known interop endpoint; S3 requires an explicit
 			 * one, since there is no single default S3 authority (#621). */
+			epsrc = "the default endpoint";
 			if (isGs)
 				ep = "https://storage.googleapis.com";
 			else
@@ -2283,6 +2290,21 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("columnar: AWS_ENDPOINT_URL must be an http:// or "
 						"https:// URL")));
+
+	/*
+	 * The endpoint's port, read by the one parser (#2412) and refused here,
+	 * before the region and the credentials are resolved, so a bad port is
+	 * named whatever else is missing. The message names the endpoint's source
+	 * and not its value, as #2410's refusals do.
+	 */
+	ephost = ep + (h->tls ? 8 : 7);
+	epport = PgColumnarAuthorityPort(ephost, h->tls ? 443 : 80, &ephostlen);
+	if (epport < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: %s has an invalid port", epsrc),
+				 errdetail("A port is a decimal number from 1 to 65535, and only "
+						   "a \"/\" may follow it.")));
 
 	if (cfg != NULL && cfg->region != NULL && cfg->region[0] != '\0')
 		region = cfg->region;
@@ -2364,22 +2386,9 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	}
 	h->region = pstrdup(region);
 
-	/* endpoint authority */
-	ephost = ep + (h->tls ? 8 : 7);
-	epslash = strchr(ephost, '/');
-	if (epslash == NULL)
-		epslash = ephost + strlen(ephost);
-	epcolon = memchr(ephost, ':', epslash - ephost);
-	if (epcolon != NULL)
-	{
-		authhost = pnstrdup(ephost, epcolon - ephost);
-		h->port = atoi(epcolon + 1);
-	}
-	else
-	{
-		authhost = pnstrdup(ephost, epslash - ephost);
-		h->port = h->tls ? 443 : 80;
-	}
+	/* endpoint authority, its port parsed above */
+	authhost = pnstrdup(ephost, ephostlen);
+	h->port = epport;
 
 	/*
 	 * Addressing style (#621). Path-style (the default, byte-identical to
@@ -2451,7 +2460,7 @@ objstore_open(const char *url, const PgColumnarObjStoreConfig *cfg, int64 *len)
 		bool		isHttps = (pg_strncasecmp(url, "https://", 8) == 0);
 		const char *authority = url + (isHttps ? 8 : 7);
 		const char *slash = strchr(authority, '/');
-		const char *colon;
+		size_t		hostlen;
 
 		if (slash == NULL || slash == authority)
 			ereport(ERROR,
@@ -2464,26 +2473,22 @@ objstore_open(const char *url, const PgColumnarObjStoreConfig *cfg, int64 *len)
 
 		oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 		h->abspath = pstrdup(slash);
-		colon = memchr(authority, ':', slash - authority);
-		if (colon != NULL)
-		{
-			h->host = pnstrdup(authority, colon - authority);
-			h->port = atoi(colon + 1);
-		}
-		else
-		{
-			h->host = pnstrdup(authority, slash - authority);
-			h->port = isHttps ? 443 : 80;
-		}
+		h->port = PgColumnarAuthorityPort(authority, isHttps ? 443 : 80, &hostlen);
+		h->host = pnstrdup(authority, hostlen);
 		MemoryContextSwitchTo(oldcxt);
 		h->tls = isHttps;
 	}
 
-	if (h->port <= 0 || h->port > 65535 ||
-		h->host == NULL || h->host[0] == '\0')
+	if (h->port < 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: \"%s\" has an invalid host or port", url)));
+				 errmsg("columnar: \"%s\" has an invalid port", url),
+				 errdetail("A port is a decimal number from 1 to 65535, and only "
+						   "a \"/\" may follow it.")));
+	if (h->host == NULL || h->host[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: \"%s\" has an invalid host", url)));
 
 	os_request(h, "HEAD", 0, 0, &resp);
 	if (resp.status == 403)
@@ -2793,7 +2798,7 @@ os_write_handle_as(const char *url, const char *name,
 		bool		isHttps = (pg_strncasecmp(url, "https://", 8) == 0);
 		const char *authority = url + (isHttps ? 8 : 7);
 		const char *slash = strchr(authority, '/');
-		const char *colon;
+		size_t		hostlen;
 
 		if (slash == NULL || slash == authority)
 			ereport(ERROR,
@@ -2816,24 +2821,21 @@ os_write_handle_as(const char *url, const char *name,
 
 		oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 		h->abspath = pstrdup(slash);
-		colon = memchr(authority, ':', slash - authority);
-		if (colon != NULL)
-		{
-			h->host = pnstrdup(authority, colon - authority);
-			h->port = atoi(colon + 1);
-		}
-		else
-		{
-			h->host = pnstrdup(authority, slash - authority);
-			h->port = isHttps ? 443 : 80;
-		}
+		h->port = PgColumnarAuthorityPort(authority, isHttps ? 443 : 80, &hostlen);
+		h->host = pnstrdup(authority, hostlen);
 		MemoryContextSwitchTo(oldcxt);
 		h->tls = isHttps;
 	}
-	if (h->port <= 0 || h->port > 65535 || h->host == NULL || h->host[0] == '\0')
+	if (h->port < 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: \"%s\" has an invalid host or port", url)));
+				 errmsg("columnar: \"%s\" has an invalid port", url),
+				 errdetail("A port is a decimal number from 1 to 65535, and only "
+						   "a \"/\" may follow it.")));
+	if (h->host == NULL || h->host[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: \"%s\" has an invalid host", url)));
 	return h;
 }
 
@@ -4509,7 +4511,7 @@ objstore_http_request(const char *url, const char *method,
 	bool		isHttps = (pg_strncasecmp(url, "https://", 8) == 0);
 	const char *authority;
 	const char *slash;
-	const char *colon;
+	size_t		hostlen;
 	int			i;
 
 	if (!isHttps && pg_strncasecmp(url, "http://", 7) != 0)
@@ -4558,24 +4560,21 @@ objstore_http_request(const char *url, const char *method,
 
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	h->abspath = pstrdup(slash);
-	colon = memchr(authority, ':', slash - authority);
-	if (colon != NULL)
-	{
-		h->host = pnstrdup(authority, colon - authority);
-		h->port = atoi(colon + 1);
-	}
-	else
-	{
-		h->host = pnstrdup(authority, slash - authority);
-		h->port = isHttps ? 443 : 80;
-	}
+	h->port = PgColumnarAuthorityPort(authority, isHttps ? 443 : 80, &hostlen);
+	h->host = pnstrdup(authority, hostlen);
 	h->tls = isHttps;
 	MemoryContextSwitchTo(oldcxt);
 
-	if (h->port <= 0 || h->port > 65535 || h->host[0] == '\0')
+	if (h->port < 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: \"%s\" has an invalid host or port", url)));
+				 errmsg("columnar: \"%s\" has an invalid port", url),
+				 errdetail("A port is a decimal number from 1 to 65535, and only "
+						   "a \"/\" may follow it.")));
+	if (h->host[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: \"%s\" has an invalid host", url)));
 
 	initStringInfo(&req);
 	appendStringInfo(&req, "%s %s HTTP/1.1\r\n", method, h->abspath);
