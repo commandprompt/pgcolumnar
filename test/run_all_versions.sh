@@ -274,6 +274,7 @@ SUITES=(
 	objstore_http_read
 	objstore_listing
 	objstore_module
+	objstore_region_endpoint
 	objstore_s3_read
 	objstore_sink_write
 	objstore_stash_recovery

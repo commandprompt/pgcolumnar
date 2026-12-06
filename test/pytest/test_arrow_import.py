@@ -806,7 +806,7 @@ def _remote_error(conn, sql):
 
 
 def _no_endpoint(url):
-    return f'28000 columnar: reading "{url}" requires AWS_ENDPOINT_URL in the server environment'
+    return f'28000 columnar: reading "{url}" requires a region or an endpoint'
 
 
 def _remote_tables(conn):
@@ -824,7 +824,7 @@ def test_an_s3_url_goes_to_the_object_store_module(pgc_conn, expect):
     _remote_tables(pgc_conn)
     expect.text(_remote_error(pgc_conn, f"SELECT pgcolumnar.import_arrow('ia_rem', '{REMOTE_S3}')"),
                 _no_endpoint(REMOTE_S3),
-                "import_arrow takes an s3:// URL to the object-store module, which asks for AWS_ENDPOINT_URL (#2121)")
+                "import_arrow takes an s3:// URL to the object-store module, which asks for a region or an endpoint (#2121)")
 
 
 def test_an_http_url_meets_the_allow_list(pgc_conn, expect):

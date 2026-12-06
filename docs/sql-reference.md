@@ -2846,10 +2846,41 @@ credentials come from the environment of the server process:
 
 | Variable | Meaning |
 | --- | --- |
-| `AWS_ENDPOINT_URL` | The object-storage endpoint, `http://...` or `https://...`. Required for an `s3://` URL; optional for `gs://`, which defaults to `https://storage.googleapis.com`. |
+| `AWS_ENDPOINT_URL` | The object-storage endpoint, `http://...` or `https://...`. Optional. With no endpoint, an `s3://` URL reads from AWS at `https://s3.<region>.amazonaws.com` for the region below (see [the endpoint derived from the region](#the-endpoint-derived-from-the-region)); `gs://` defaults to `https://storage.googleapis.com`. |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The access key pair. |
 | `AWS_SESSION_TOKEN` | A session token, when the credentials are temporary. Optional. |
-| `AWS_REGION` or `AWS_DEFAULT_REGION` | The signing region. |
+| `AWS_REGION` or `AWS_DEFAULT_REGION` | The signing region, and with no endpoint the AWS region to read from. `AWS_REGION` wins. |
+
+#### The endpoint derived from the region
+
+When neither the server's `endpoint` option nor `AWS_ENDPOINT_URL` names an
+endpoint, an `s3://` URL reads from the AWS endpoint of its region (#2123). The
+region comes from the server's `region` option, then `AWS_REGION`, then
+`AWS_DEFAULT_REGION`.
+
+| Region | Endpoint |
+| --- | --- |
+| `cn-*` (the aws-cn partition) | `https://s3.<region>.amazonaws.com.cn` |
+| any other region, including `us-gov-*` | `https://s3.<region>.amazonaws.com` |
+
+- The endpoint is always `https`. Add its host to
+  `pgcolumnar.objstore_allowed_endpoints`, for example
+  `s3.us-east-1.amazonaws.com`. Under virtual-host addressing that one entry
+  also covers `<bucket>.s3.us-east-1.amazonaws.com`.
+- A region must look like one: letters in two or more parts, then a number, at
+  most 32 characters. Anything else, such as `us-east-1a` (a zone) or
+  `US-EAST-1`, is refused with 22023 before any host is built.
+- The AWS partitions whose endpoints differ (`us-iso-*`, `us-isob-*`,
+  `us-isof-*`, `eu-isoe-*` and `eusc-*`) are refused with 0A000. Set the
+  `endpoint` option for them.
+- Under virtual-host addressing, a bucket name with a dot is refused with 22023,
+  because AWS's certificate does not cover it. Set
+  `pgcolumnar.objstore_s3_addressing = 'path'` to read it.
+- With no endpoint and no region, the read is refused with 28000.
+- A configured endpoint keeps any region, so services that name their own, such
+  as Garage, or use `auto`, such as Cloudflare R2, are not affected.
+- FIPS endpoints, dual-stack endpoints and S3 Express One Zone are not derived.
+  Set the `endpoint` option to use them.
 
 Two calls take a server instead: `export_parquet(rel, path, server)`, and
 `tier_partition`, which writes through it. They resolve the endpoint and the
@@ -2879,6 +2910,8 @@ exposed the way a server option is.
 
 A server with no `endpoint` or `region` option takes that value from
 `AWS_ENDPOINT_URL` or `AWS_REGION` (or `AWS_DEFAULT_REGION`) in the environment.
+With no endpoint from either place, the endpoint is derived from the region, as
+[described above](#the-endpoint-derived-from-the-region).
 This applies to every caller, because an endpoint and a region are not secrets.
 
 A read resolves the scanning user's mapping first, then a `PUBLIC` mapping. When a

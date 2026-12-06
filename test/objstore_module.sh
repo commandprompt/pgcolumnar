@@ -124,7 +124,7 @@ else
 fi
 refusal_for() {
 	case "$1" in
-	s3://*) echo "28000: columnar: reading \"$1\" requires AWS_ENDPOINT_URL in the server environment" ;;
+	s3://*) echo "28000: columnar: reading \"$1\" requires a region or an endpoint" ;;
 	gs://*) echo "28000: columnar: reading \"$1\" requires AWS_ACCESS_KEY_ID in the server environment" ;;
 	https://*) echo "$HTTPS_REFUSAL" ;;
 	esac
@@ -162,8 +162,8 @@ for pat in "s3://bucket/a*.parquet" "s3://bucket/a?.parquet" "s3://bucket/a[0-9]
 	# The listing is refused for want of an endpoint, as a read is; the URL it names
 	# is the listing's, not the pattern, so only the SQLSTATE and the cause are pinned.
 	check "a remote glob ($meta) is handled remotely (an object-storage error, not a local one)" \
-		"$(head -1 <<<"$out" | sed -n 's/^ERROR:  \(28000\): columnar: reading "s3:[^"]*" \(requires AWS_ENDPOINT_URL\) .*/\1 \2/p')" \
-		"28000 requires AWS_ENDPOINT_URL"
+		"$(head -1 <<<"$out" | sed -n 's/^ERROR:  \(28000\): columnar: reading "s3:[^"]*" \(requires a region or an endpoint\).*/\1 \2/p')" \
+		"28000 requires a region or an endpoint"
 	check_num "and the $meta glob is NOT reported as a local filesystem miss" \
 		"$(grep -c 'no files match pattern\|matched no regular files\|No such file or directory' <<<"$out")" "0"
 done

@@ -111,6 +111,7 @@ bool		pgcolumnar_objstore_buffered = true;	/* #393 */
 bool		pgcolumnar_objstore_pin_reads = true;	/* #1866 */
 int			pgcolumnar_objstore_part_size = 0;	/* #394 remote part size */
 char	   *pgcolumnar_objstore_allowed_endpoints = NULL;	/* #393 allow-list */
+static char *pgcolumnar_objstore_debug_connect_to = NULL;	/* #2123 test hook */
 int			pgcolumnar_objstore_s3_addressing = COLUMNAR_S3_ADDRESSING_PATH;	/* #621, #2091 */
 bool		pgcolumnar_autovacuum = false;		/* #415 daemon master switch */
 int			pgcolumnar_autovacuum_naptime = 60;
@@ -6912,6 +6913,64 @@ pgcolumnar_check_tier_fault_after(char **newval, void **extra, GucSource source)
 	return false;
 }
 
+
+/*
+ * One HOST:PORT, where HOST is letters, digits, '.' and '-' and PORT is 1 to
+ * 65535 written in digits; *end is set past it. Used only by the check hook
+ * below.
+ */
+static bool
+columnar_parse_hostport(const char *s, const char **end)
+{
+	const char *p = s;
+	long		port = 0;
+	int			ndig = 0;
+
+	while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		   (*p >= '0' && *p <= '9') || *p == '.' || *p == '-')
+		p++;
+	if (p == s || *p != ':')
+		return false;
+	p++;
+	while (*p >= '0' && *p <= '9' && ndig < 6)
+	{
+		port = port * 10 + (*p - '0');
+		p++;
+		ndig++;
+	}
+	if (ndig == 0 || port < 1 || port > 65535)
+		return false;
+	*end = p;
+	return true;
+}
+
+/*
+ * pgcolumnar.objstore_debug_connect_to (#2123): empty, or exactly one
+ * HOST:PORT=ADDR:PORT. Anything else -- a list, a missing port, a space, a
+ * port out of range -- is refused, so a typo cannot quietly leave a test
+ * talking to the real host.
+ */
+static bool
+columnar_check_debug_connect_to(char **newval, void **extra, GucSource source)
+{
+	const char *p = *newval;
+
+	if (p == NULL || p[0] == '\0')
+		return true;
+	if (!columnar_parse_hostport(p, &p) || *p != '=')
+	{
+		GUC_check_errdetail("The value must be one HOST:PORT=ADDR:PORT.");
+		return false;
+	}
+	p++;
+	if (!columnar_parse_hostport(p, &p) || *p != '\0')
+	{
+		GUC_check_errdetail("The value must be one HOST:PORT=ADDR:PORT.");
+		return false;
+	}
+	return true;
+}
+
 void
 _PG_init(void)
 {
@@ -7426,6 +7485,21 @@ _PG_init(void)
 	 * refuses any other value (#2091): as a free-form string it accepted a typo
 	 * such as 'virtaul' and quietly addressed path-style.
 	 */
+	/*
+	 * Developer option for tests (#2123), like curl's --connect-to: dial
+	 * ADDR:PORT when the endpoint is exactly HOST:PORT, changing nothing else
+	 * (allow-list, Host, SNI, certificate name and SigV4 scope still use HOST).
+	 * Superuser only, hidden from SHOW ALL, empty by default.
+	 */
+	DefineCustomStringVariable("pgcolumnar.objstore_debug_connect_to",
+							   "Developer option: dial ADDR:PORT for endpoint HOST:PORT.",
+							   "One HOST:PORT=ADDR:PORT, matched exactly. For tests only.",
+							   &pgcolumnar_objstore_debug_connect_to,
+							   "",
+							   PGC_SUSET,
+							   GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
+							   columnar_check_debug_connect_to, NULL, NULL);
+
 	DefineCustomEnumVariable("pgcolumnar.objstore_s3_addressing",
 							 "S3 request addressing style: 'path' or 'virtual'.",
 							 "Virtual-host puts the bucket in the hostname (bucket.endpoint); path keeps it as the first path segment.",

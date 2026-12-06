@@ -17,6 +17,14 @@ true until the next version shipped.
 ## [Unreleased]
 
 ### Added
+- An `s3://` URL with a region and no endpoint reads from AWS at
+  `https://s3.<region>.amazonaws.com`, or `.amazonaws.com.cn` for `cn-*` regions
+  (#2123). Before, an endpoint was required. The region must look like one, or
+  it is refused with 22023 before any host is built. Partitions whose endpoints
+  differ, such as `us-iso-*`, are refused with 0A000 by name. With neither a
+  region nor an endpoint, the 28000 refusal now asks for either, instead of
+  for `AWS_ENDPOINT_URL`. A developer option for tests,
+  `pgcolumnar.objstore_debug_connect_to`, changes only the address dialled.
 - `iceberg_scan`, `iceberg_rest_scan` and the `pgcolumnar_iceberg` foreign table
   read struct, list and map columns (#2118). A struct reads into a composite
   whose attributes bind its fields by name, a list into an array and a map into

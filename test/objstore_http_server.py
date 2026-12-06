@@ -285,6 +285,12 @@ class TLSServer(ThreadingHTTPServer):
         self.tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls_ctx.load_cert_chain(certfile, keyfile)
 
+        # The name the client asked for in SNI, kept on the socket so --hostlog
+        # can say whether TLS was set up for the derived host (#2123).
+        def _sni(sslsock, server_name, ctx):
+            sslsock.pgc_sni = server_name
+        self.tls_ctx.sni_callback = _sni
+
     def get_request(self):
         sock, addr = self.socket.accept()
         with open(self.reqlog, "a") as f:
@@ -436,6 +442,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
         return self.rfile.read(clen) if clen else b""
 
+    def _log_host(self, region):
+        """--hostlog: the Host header, the TLS SNI name and the SigV4 scope's
+        region of one request, as the client sent them (#2123)."""
+        sni = getattr(self.connection, "pgc_sni", None)
+        with open(self.server.hostlog, "a") as f:
+            f.write("HOST %s SNI %s SCOPE %s\n" % (
+                self.headers.get("Host", "-"), sni or "-", region or "-"))
+
     def _log_line(self):
         rng = self.headers.get("Range", "-").replace(" ", "")
         rawpath, _, query = self.path.partition("?")
@@ -541,7 +555,13 @@ class Handler(BaseHTTPRequestHandler):
         top = self.path.lstrip("/").split("/", 1)[0]
         if srv.tamper_bucket is not None and top == srv.tamper_bucket:
             secret = srv.sigv4_secret + "-tampered"
-        if keyid != srv.sigv4_key or region != srv.sigv4_region:
+        if srv.hostlog is not None:
+            self._log_host(region)
+        # --sigv4-region ANY checks the signature against the region the request
+        # itself names, so one server can be addressed as several regions and
+        # --hostlog says which one each request was signed for (#2123).
+        if keyid != srv.sigv4_key or (srv.sigv4_region != "ANY" and
+                                      region != srv.sigv4_region):
             self._deny(403, "InvalidAccessKeyId")
             return False
         if srv.sigv4_token is not None:
@@ -1202,6 +1222,8 @@ def main():
     ap.add_argument("--sigv4-secret")
     ap.add_argument("--sigv4-region")
     ap.add_argument("--sigv4-token")
+    ap.add_argument("--hostlog",
+                    help="append HOST/SNI/SCOPE per signed request (#2123)")
     ap.add_argument("--tamper-bucket")
     ap.add_argument("--tls-cert")
     ap.add_argument("--tls-key")
@@ -1226,6 +1248,7 @@ def main():
     srv.sigv4_key = args.sigv4_key
     srv.sigv4_secret = args.sigv4_secret
     srv.sigv4_region = args.sigv4_region
+    srv.hostlog = args.hostlog
     srv.sigv4_token = args.sigv4_token
     srv.tamper_bucket = args.tamper_bucket
     srv.vhost_base = args.virtual_host_base
