@@ -81,10 +81,15 @@ def leak(pgc_cluster):
         cur.execute("CREATE TABLE ex (id int, v text) USING pgcolumnar")
         cur.execute("INSERT INTO ex SELECT g, 'v'||g FROM generate_series(1,10) g")
         cur.execute(f"DROP SERVER IF EXISTS {SERVER} CASCADE")
+        # The FDW validator refuses port 0 at CREATE (#2412), so the port is stored by a
+        # catalog UPDATE, as an endpoint stored before that check existed would be.
         cur.execute(f"CREATE SERVER {SERVER} FOREIGN DATA WRAPPER pgcolumnar_parquet "
-                    "OPTIONS (endpoint 'http://127.0.0.1:0', region 'us-east-1')")
+                    "OPTIONS (endpoint 'http://127.0.0.1:9', region 'us-east-1')")
         cur.execute(f"CREATE USER MAPPING FOR CURRENT_USER SERVER {SERVER} "
                     "OPTIONS (access_key_id 'PGCTESTKEYID', secret_access_key 'pgctest-secret-shhh')")
+        cur.execute("UPDATE pg_foreign_server SET srvoptions = "
+                    "ARRAY['endpoint=http://127.0.0.1:0', 'region=us-east-1'] "
+                    f"WHERE srvname = '{SERVER}'")
         cur.execute(LOOP)
         cur.execute("SELECT pg_backend_pid()")
         pid = cur.fetchone()[0]

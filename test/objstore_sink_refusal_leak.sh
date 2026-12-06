@@ -41,11 +41,15 @@ q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
 q "CREATE TABLE ex (id int, v text) USING pgcolumnar;
    INSERT INTO ex SELECT g, 'v'||g FROM generate_series(1,10) g;" >/dev/null
 # A server whose endpoint names port 0, with a user mapping that carries
-# credentials, so the server arm's leaked sink held a secret copy.
+# credentials, so the server arm's leaked sink held a secret copy. The FDW
+# validator refuses port 0 at CREATE (#2412), so the port is stored by a
+# catalog UPDATE, as an endpoint stored before that check existed would be.
 q "CREATE SERVER s0 FOREIGN DATA WRAPPER pgcolumnar_parquet
-     OPTIONS (endpoint 'http://127.0.0.1:0', region 'us-east-1');
+     OPTIONS (endpoint 'http://127.0.0.1:9', region 'us-east-1');
    CREATE USER MAPPING FOR postgres SERVER s0
-     OPTIONS (access_key_id 'PGCTESTKEYID', secret_access_key 'pgctest-secret-shhh');" >/dev/null
+     OPTIONS (access_key_id 'PGCTESTKEYID', secret_access_key 'pgctest-secret-shhh');
+   UPDATE pg_foreign_server SET srvoptions = ARRAY['endpoint=http://127.0.0.1:0', 'region=us-east-1']
+     WHERE srvname = 's0';" >/dev/null
 
 # growth CALL -> "<sqlstate of the last refusal> <yes|no (grew [N] bytes)>"
 # CALL is a PERFORM target, run in a PL/pgSQL loop that catches each error.
