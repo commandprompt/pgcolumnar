@@ -368,6 +368,17 @@ else check "a vended empty s3.region signs with AWS_REGION, not an empty scope" 
 	      AS t(id bigint, region text, amount int)")" \
 	"3"; fi
 
+# An empty vended endpoint is no endpoint (#2407): the read takes AWS_ENDPOINT_URL,
+# as the derivation does, not "" (22023 "must be an http:// or https:// URL").
+start_rest --token "$RESTTOK" \
+	--vend-key "$AKID" --vend-secret "$SECRET" --vend-region "$REGION" --vend-empty-endpoint
+EMPTYEP_PORT="$LAST_PORT"
+if [ "$S3_STATE" != up ]; then check_unrunnable "a vended empty s3.endpoint falls back to AWS_ENDPOINT_URL, not an empty URL" UNMET_PRECONDITION "$S3_DOWN"
+else check "a vended empty s3.endpoint falls back to AWS_ENDPOINT_URL, not an empty URL" \
+	"$(q "SELECT count(*) FROM pgcolumnar.iceberg_rest_scan('http://127.0.0.1:$EMPTYEP_PORT','db','t')
+	      AS t(id bigint, region text, amount int)")" \
+	"3"; fi
+
 check "backend still up after the vended-credential arms" "$(survived "$CRASHES_BEFORE")" "1"
 
 pgc_summary

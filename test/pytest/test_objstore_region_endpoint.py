@@ -42,10 +42,12 @@ H_CNN1 = "s3.cn-north-1.amazonaws.com.cn"
 H_GOV = "s3.us-gov-west-1.amazonaws.com"
 H_EUW1 = "s3.eu-west-1.amazonaws.com"
 LONG35 = "us-" + "a" * 30 + "-1"  # grammatical, so only the 32-character cap refuses it
+LONG33 = "us-" + "a" * 28 + "-1"  # the cap's boundary: 33 characters refused (#2407)
+LONG32 = "us-" + "a" * 27 + "-1"  # and 32 accepted
 OTHER_PARTITIONS = [("iso", "us-iso-east-1"), ("isob", "us-isob-east-1"), ("isof", "us-isof-south-1"),
                     ("isoe", "eu-isoe-west-1"), ("eusc", "eusc-de-east-1")]
 BAD_REGIONS = [("bad_host", "x.evil.example/"), ("bad_dot", "us-east-1.evil"), ("bad_upper", "US-EAST-1"),
-               ("bad_space", "us-east-1 "), ("bad_az", "us-east-1a"), ("bad_long", LONG35),
+               ("bad_space", "us-east-1 "), ("bad_az", "us-east-1a"), ("bad_long", LONG35), ("bad_long33", LONG33),
                ("bad_d3", "us-east-123"), ("bad_f1", "u-east-1"), ("bad_f5", "abcde-east-1"), ("bad_n1", "us-1")]
 NOMATCH = ["pgc-nowhere.invalid:4430", "PGC-NOWHERE.INVALID:443", "pgc-nowhere.inval:443"]
 BAD_HOOKS = ["a:1", "a=b:1", "a:1=b", "a:1=b:1,c:2=d:2", "a:x=b:1", "a:1=b:1 ", "a:70000=b:1"]
@@ -63,6 +65,8 @@ SERVERS = [  # table, server options, path (default s3://BUCKET/f.parquet)
     ("scope", "region 'eu-west-1', endpoint 'https://s3.us-east-1.amazonaws.com'", None),
     ("dotted", "region 'us-east-1'", "s3://my.bucket/f.parquet"),
     ("dotcfg", "region 'us-east-1', endpoint 'https://s3.us-east-1.amazonaws.com'", "s3://my.bucket/f.parquet"),
+    ("ok_long32", f"region '{LONG32}'", None),
+    ("ok_d2", "region 'us-east-12'", None),
 ] + [(t, f"region '{r}'", None) for t, r in OTHER_PARTITIONS + BAD_REGIONS]
 
 
@@ -274,6 +278,8 @@ def ore(pgc_cluster, server_dir):
 
         r["A1"] = arm([allow("127.0.0.1")], "use1")
         r["H1"] = arm([allow("127.0.0.1"), hook(to_aws(H_USE1))], "use1")
+        r["A5 long32"] = arm([allow("127.0.0.1")], "ok_long32")
+        r["A5 d2"] = arm([allow("127.0.0.1")], "ok_d2")
         r["A2"] = arm([allow(H_USE1), hook(to_aws(H_USE1))], "use1")
         r["A3 cn"] = arm([allow(H_CNN1), hook(to_aws(H_CNN1))], "cnn1")
         r["A3 gov"] = arm([allow(H_GOV), hook(to_aws(H_GOV))], "gov")
@@ -416,6 +422,25 @@ def test_a_string_that_is_not_a_region_builds_no_host(ore, expect, region):
     out, hs, _ = ore[f"A5 {region}"]
     expect.text(f"{out} hs:{hs}", f'22023 columnar: "{region}" is not an AWS region hs:0',
                 f"A5: region '{region}' is refused 22023 before any host is built")
+
+
+def test_a_32_character_region_passes_the_grammar(ore, expect):
+    if _declined(ore, expect):
+        return
+    out, hs, _ = ore["A5 long32"]
+    expect.text(f"{out} hs:{hs}",
+                f'42501 columnar: endpoint "s3.{LONG32}.amazonaws.com:443" is not in {ALLOWED} hs:0',
+                "A5: a 32-character region passes the grammar: the allow-list refuses s3.<it>.amazonaws.com:443")
+
+
+def test_a_two_digit_region_number_passes_the_grammar(ore, expect):
+    if _declined(ore, expect):
+        return
+    out, hs, _ = ore["A5 d2"]
+    expect.text(f"{out} hs:{hs}",
+                f'42501 columnar: endpoint "s3.us-east-12.amazonaws.com:443" is not in {ALLOWED} hs:0',
+                "A5: a two-digit region number passes the grammar: the allow-list refuses "
+                "s3.us-east-12.amazonaws.com:443")
 
 
 def test_virtual_host_addressing_on_a_derived_endpoint(ore, expect):

@@ -400,6 +400,8 @@ class Handler(BaseHTTPRequestHandler):
             config["s3.region"] = ARGS.vend_region
             if ARGS.vend_endpoint:
                 config["s3.endpoint"] = ARGS.vend_endpoint
+            elif ARGS.vend_empty_endpoint:
+                config["s3.endpoint"] = ""
             if ARGS.vend_token:
                 config["s3.session-token"] = ARGS.vend_token
         resp = {
@@ -471,6 +473,8 @@ def main():
     ap.add_argument("--vend-token", default="")
     ap.add_argument("--vend-region", default="")
     ap.add_argument("--vend-endpoint", default="")
+    ap.add_argument("--vend-empty-endpoint", action="store_true",
+                    help='vend "s3.endpoint": "" (#2407), when --vend-endpoint is empty')
     ap.add_argument("--storage-cred-prefix", default="")
     ap.add_argument("--storage-cred", action="append", default=[])
     ap.add_argument("--flat-config", choices=["none", "good"], default="none")

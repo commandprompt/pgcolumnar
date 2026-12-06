@@ -111,6 +111,9 @@ CRASHES_BEFORE="$(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/
 
 # 35 characters and grammatical, so only the 32-character cap refuses it (#2407 B1)
 LONG35="us-$(printf 'a%.0s' $(seq 1 30))-1"
+# the cap's boundary: 33 characters refused, 32 accepted (#2407)
+LONG33="us-$(printf 'a%.0s' $(seq 1 28))-1"
+LONG32="us-$(printf 'a%.0s' $(seq 1 27))-1"
 psql_run "CREATE SERVER s_none FOREIGN DATA WRAPPER pgcolumnar_parquet;"
 mk() {  # mk <table> <server options> [path]
 	psql_run "CREATE SERVER s_$1 FOREIGN DATA WRAPPER pgcolumnar_parquet${2:+ OPTIONS ($2)};"
@@ -135,6 +138,9 @@ mk bad_upper "region 'US-EAST-1'"
 mk bad_space "region 'us-east-1 '"
 mk bad_az    "region 'us-east-1a'"
 mk bad_long  "region '$LONG35'"
+mk bad_long33 "region '$LONG33'"
+mk ok_long32 "region '$LONG32'"
+mk ok_d2     "region 'us-east-12'"
 mk bad_d3    "region 'us-east-123'"
 mk bad_f1    "region 'u-east-1'"
 mk bad_f5    "region 'abcde-east-1'"
@@ -217,12 +223,20 @@ done
 
 # ---- A5: a string that is not a region builds no host ------------------------
 for t in bad_host:'x.evil.example/' bad_dot:'us-east-1.evil' bad_upper:'US-EAST-1' \
-		bad_space:'us-east-1 ' bad_az:'us-east-1a' bad_long:"$LONG35" \
+		bad_space:'us-east-1 ' bad_az:'us-east-1a' bad_long:"$LONG35" bad_long33:"$LONG33" \
 		bad_d3:'us-east-123' bad_f1:'u-east-1' bad_f5:'abcde-east-1' bad_n1:'us-1'; do
 	arm "$(allow 127.0.0.1)" "${t%%:*}"
 	check "A5: region '${t#*:}' is refused 22023 before any host is built" \
 		"$ARM_OUT hs:$ARM_HS" "22023 columnar: \"${t#*:}\" is not an AWS region hs:0"
 done
+
+# ---- A5: the grammar's upper bounds are accepted -----------------------------
+arm "$(allow 127.0.0.1)" ok_long32
+check "A5: a 32-character region passes the grammar: the allow-list refuses s3.<it>.amazonaws.com:443" \
+	"$ARM_OUT hs:$ARM_HS" "42501 columnar: endpoint \"s3.$LONG32.amazonaws.com:443\" is not in pgcolumnar.objstore_allowed_endpoints hs:0"
+arm "$(allow 127.0.0.1)" ok_d2
+check "A5: a two-digit region number passes the grammar: the allow-list refuses s3.us-east-12.amazonaws.com:443" \
+	"$ARM_OUT hs:$ARM_HS" "42501 columnar: endpoint \"s3.us-east-12.amazonaws.com:443\" is not in pgcolumnar.objstore_allowed_endpoints hs:0"
 
 # ---- A6: virtual-host addressing on a derived endpoint ------------------------
 arm "SET pgcolumnar.objstore_s3_addressing = 'virtual';

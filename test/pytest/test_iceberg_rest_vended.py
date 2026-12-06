@@ -332,6 +332,10 @@ def irv(pgc_cluster):
         emptyreg = start_rest("--token", RESTTOK, "--vend-key", AKID, "--vend-secret", SECRET,
                               "--vend-region", "", "--vend-endpoint", s3ep)
         r["empty region"] = _value(dsn, f"SELECT count(*) FROM {scan(emptyreg)}")
+        # an empty vended endpoint is no endpoint: the read takes AWS_ENDPOINT_URL (#2407)
+        emptyep = start_rest("--token", RESTTOK, "--vend-key", AKID, "--vend-secret", SECRET,
+                             "--vend-region", REGION, "--vend-empty-endpoint")
+        r["empty endpoint"] = _value(dsn, f"SELECT count(*) FROM {scan(emptyep)}")
         r["survived"] = _survived(dsn, log, before)
         yield r
     finally:
@@ -494,6 +498,13 @@ def test_a_vended_empty_region_signs_with_aws_region(irv, expect):
             irv, expect, "a vended empty s3.region signs with AWS_REGION, not an empty scope"):
         return
     expect.text(irv["empty region"], "3", "a vended empty s3.region signs with AWS_REGION, not an empty scope")
+
+
+def test_a_vended_empty_endpoint_falls_back_to_aws_endpoint_url(irv, expect):
+    if _declined(irv, expect) or _no_s3(
+            irv, expect, "a vended empty s3.endpoint falls back to AWS_ENDPOINT_URL, not an empty URL"):
+        return
+    expect.text(irv["empty endpoint"], "3", "a vended empty s3.endpoint falls back to AWS_ENDPOINT_URL, not an empty URL")
 
 
 def test_the_backend_survives_the_vended_arms(irv, expect):
