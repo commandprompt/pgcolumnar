@@ -69,6 +69,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -2028,11 +2029,13 @@ os_require_env(const char *name, const char *url)
 /*
  * Refuses a string that is not an AWS region before it becomes part of a host
  * name (#2123): the S3 host derived below, and the default STS host of web
- * identity. `service` names the host in the partition refusal, and `hint` says
- * what to configure instead.
+ * identity. `service` names the host in the partition refusal, `hint` says
+ * what to configure instead, and `badhint` says what to do about a name that
+ * is not a region at all.
  */
 static void
-os_check_aws_region(const char *region, const char *service, const char *hint)
+os_check_aws_region(const char *region, const char *service, const char *hint,
+					const char *badhint)
 {
 	static const char *const other_partitions[] = {
 		"us-iso-", "us-isob-", "us-isof-", "eu-isoe-", "eusc-"
@@ -2081,8 +2084,7 @@ os_check_aws_region(const char *region, const char *service, const char *hint)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("columnar: \"%s\" is not an AWS region", region),
-				 errhint("Name a region such as us-east-1, or set the server's "
-						 "endpoint option.")));
+				 errhint("%s", badhint)));
 
 	for (int i = 0; i < lengthof(other_partitions); i++)
 		if (strncmp(region, other_partitions[i], strlen(other_partitions[i])) == 0)
@@ -2131,7 +2133,9 @@ os_derive_s3_endpoint(const PgColumnarObjStoreConfig *cfg, const char *url,
 
 	os_check_aws_region(region, "S3",
 						"Set the server's endpoint option to the S3 endpoint of "
-						"that partition.");
+						"that partition.",
+						"Name a region such as us-east-1, or set the server's "
+						"endpoint option.");
 
 	*derived = true;
 	return psprintf("https://s3.%s.amazonaws.com%s", region,
@@ -2221,26 +2225,66 @@ os_read_web_identity_token(void)
 {
 	const char *path = os_env_ctl("AWS_WEB_IDENTITY_TOKEN_FILE",
 								  getenv("AWS_WEB_IDENTITY_TOKEN_FILE"));
-	char	   *buf = palloc(OS_WEBID_TOKEN_MAX + 2);
-	size_t		n;
-	FILE	   *f;
+	/* room for the cap, a trailing CR LF, and one byte to see a larger file */
+	const size_t room = OS_WEBID_TOKEN_MAX + 3;
+	char	   *buf = palloc(room + 1);
+	size_t		n = 0;
+	struct stat st;
+	int			fd;
 
-	f = AllocateFile(path, "r");
-	if (f == NULL)
+	/*
+	 * NOT A BLOCKING OPEN. open(2) on a FIFO with no writer never returns, and
+	 * no cancel, timeout or terminate reaches a backend inside it. With
+	 * O_NONBLOCK the open returns at once, and anything that is not a regular
+	 * file is refused before a byte is read.
+	 */
+	fd = OpenTransientFile(path, O_RDONLY | O_NONBLOCK | PG_BINARY);
+	if (fd < 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 				 errmsg("columnar: could not read the web identity token file "
 						"that AWS_WEB_IDENTITY_TOKEN_FILE names: %m")));
-	n = fread(buf, 1, OS_WEBID_TOKEN_MAX + 1, f);
-	FreeFile(f);
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+	{
+		CloseTransientFile(fd);
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: the web identity token file that "
+						"AWS_WEB_IDENTITY_TOKEN_FILE names is not a regular file")));
+	}
+	while (n < room)
+	{
+		ssize_t		r = read(fd, buf + n, room - n);
+
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0)
+		{
+			int			save = errno;
+
+			CloseTransientFile(fd);
+			errno = save;
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+					 errmsg("columnar: could not read the web identity token file "
+							"that AWS_WEB_IDENTITY_TOKEN_FILE names: %m")));
+		}
+		if (r == 0)
+			break;
+		n += r;
+	}
+	CloseTransientFile(fd);
+
+	/* The cap is on the token: a trailing newline is not part of it. */
+	if (n < room)
+		while (n > 0 && strchr(" \t\r\n", buf[n - 1]) != NULL)
+			n--;
 	if (n > OS_WEBID_TOKEN_MAX)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 				 errmsg("columnar: the web identity token file that "
 						"AWS_WEB_IDENTITY_TOKEN_FILE names is larger than %d bytes",
 						OS_WEBID_TOKEN_MAX)));
-	while (n > 0 && strchr(" \t\r\n", buf[n - 1]) != NULL)
-		n--;
 	buf[n] = '\0';
 	if (n == 0 || strlen(buf) != n)
 		ereport(ERROR,
@@ -2357,7 +2401,9 @@ os_web_identity_credentials(const char *role, const char *region, const char *ur
 	{
 		os_check_aws_region(region, "STS",
 							"Set AWS_STS_ENDPOINT to the STS endpoint of that "
-							"partition.");
+							"partition.",
+							"Name a region such as us-east-1, or set "
+							"AWS_STS_ENDPOINT in the server environment.");
 		stsurl = psprintf("https://sts.%s.amazonaws.com%s/", region,
 						  strncmp(region, "cn-", 3) == 0 ? ".cn" : "");
 	}
