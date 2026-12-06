@@ -1140,6 +1140,17 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A CR or LF in an S3 region, access key id, session token or endpoint no
+  longer splits a request header (#2410). The signer wrote the region and key
+  id into `Authorization` and the token into `x-amz-security-token` unchecked,
+  so a value carrying CR/LF put what followed on the wire as a header of its
+  own, whether it came from a REST catalog's vended config, a
+  `pgcolumnar_parquet` server or user mapping, or the `AWS_*` environment. Each
+  source now refuses CR and LF with 22023, naming the option, key or variable
+  and never the value: the FDW validator at `CREATE` and `ALTER`, the vended
+  `s3.*` and `client.region` keys, and the environment read. Both S3 signers
+  refuse them as well before writing a byte, which covers an option stored
+  before the validator checked it. New suite `objstore_header_crlf`.
 - An Avro `deflate` block, the usual codec of Iceberg manifests, can be
   cancelled, no longer leaks zlib's state when it fails, and its errors name
   the file (#2400). The inflater let zlib allocate with `malloc`, so an ERROR

@@ -11551,6 +11551,23 @@ pgcolumnar_parquet_fdw_handler(PG_FUNCTION_ARGS)
  * "match_by" (#2109) and "hive_partitioning" (#2107) on a foreign table.
  * Server, wrapper, and user-mapping objects take no options.
  */
+/*
+ * A server's endpoint or region, or a user mapping's credential, holding a CR
+ * or LF (#2410). Each goes into an S3 request header or the request's
+ * authority, where a CR or LF would end the header and put what follows on the
+ * wire as one of its own. Refused at CREATE and ALTER (the validator sees the
+ * merged list on ALTER). The message names the option and never echoes its
+ * value: most of these are credentials.
+ */
+static void
+pq_refuse_option_ctl(DefElem *def)
+{
+	if (strpbrk(defGetString(def), "\r\n") != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("\"%s\" option may not contain CR or LF", def->defname)));
+}
+
 Datum
 pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 {
@@ -11623,6 +11640,7 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 						 errmsg("\"%s\" option cannot be empty", def->defname)));
+			pq_refuse_option_ctl(def);
 			if (strcmp(def->defname, "endpoint") == 0 &&
 				pg_strncasecmp(defGetString(def), "http://", 7) != 0 &&
 				pg_strncasecmp(defGetString(def), "https://", 8) != 0)
@@ -11640,6 +11658,7 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 						 errmsg("\"%s\" option cannot be empty", def->defname)));
+			pq_refuse_option_ctl(def);
 		}
 		else if (catalog == UserMappingRelationId &&
 				 strcmp(def->defname, "credentials_required") == 0)

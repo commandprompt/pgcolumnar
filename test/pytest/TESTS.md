@@ -477,6 +477,7 @@ behaviour, the source of that number is named.
 - [429. test_iceberg_nested.py: iceberg_scan and the Iceberg foreign table read struct, list and map columns](#429-test_iceberg_nestedpy-iceberg_scan-and-the-iceberg-foreign-table-read-struct-list-and-map-columns)
 - [430. test_iceberg_time_travel.py: Iceberg time travel by snapshot id, time, branch and tag](#430-test_iceberg_time_travelpy-iceberg-time-travel-by-snapshot-id-time-branch-and-tag)
 - [431. test_avro_deflate.py: an Avro deflate block names its file, can be cancelled, and frees zlib's state when it fails](#431-test_avro_deflatepy-an-avro-deflate-block-names-its-file-can-be-cancelled-and-frees-zlibs-state-when-it-fails)
+- [432. test_objstore_header_crlf.py: a CR or LF in an S3 region, access key id, session token or endpoint never reaches a request header](#432-test_objstore_header_crlfpy-a-cr-or-lf-in-an-s3-region-access-key-id-session-token-or-endpoint-never-reaches-a-request-header)
 
 ## 1. How to read a test in here
 
@@ -18848,3 +18849,16 @@ Removal proof, in both harnesses on PG 18 with the same names red in each. Main'
 | `test_every_control_read_fails_before_zlib` | premise: each of 200 reads of the control file fails XX001, refused before zlib starts |
 | `test_failed_inflates_do_not_leak` | 200 Avro deflate reads that fail out of memory mid-inflate grow one backend by under 2 MiB more than 200 refused before zlib starts |
 | `test_no_backend_died_on_a_deflate_file` | no backend died on any of these files |
+
+## 432. test_objstore_header_crlf.py: a CR or LF in an S3 region, access key id, session token or endpoint never reaches a request header
+
+The twin of `test/objstore_header_crlf.sh`, with the same 33 check names (#2410). The S3 signer writes the region and the access key id into `Authorization` and the session token into `x-amz-security-token`, so a CR or LF in one split the header and put what followed on the wire. Every source refuses CR and LF with 22023, naming the option, key or variable and never the value: the catalog's vended `s3.region` (or `client.region`), `s3.session-token`, `s3.access-key-id` and `s3.endpoint`; the `pgcolumnar_parquet` server's `region` and `endpoint` and the user mapping's `access_key_id`, `secret_access_key` and `session_token`, at CREATE and at ALTER; and `AWS_REGION`, `AWS_DEFAULT_REGION`, `AWS_ACCESS_KEY_ID`, `AWS_SESSION_TOKEN` and `AWS_ENDPOINT_URL` in the postmaster's environment (each arm a restart). The read and write signers refuse them too, for options already in the catalog, written here by a superuser's UPDATE of `pg_foreign_server` or `pg_user_mapping`. The endpoint is `test/header_capture_server.py`, which logs every request head and answers 403. Each arm reads its own path and its bad value carries its own marker, `X-Injected: [<arm>]`, so a refusal passes only with the source's SQLSTATE and message, no request head for its path, no marker on the wire and no marker in the error's message, detail, hint or context. Controls: ordinary vended, FDW and environment values reach the endpoint signed with them, and a refused ALTER leaves the ordinary value in place. A bare CR and a bare LF each have an arm in every layer. Each check is one parametrized case named by the shell suite's check name.
+
+Removal proof, in both harnesses on PG 18, with the same names red in each. On main's code with this suite added, 28 of the 33 checks are red: the injected line is on the wire after a vended region, token or key, a server region, a mapping key or token, a stored option and each environment variable, and an endpoint or secret with CR/LF is accepted. The 5 that stay green are the premise, the three controls and the liveness check. 18 mutants were each killed in both harnesses: the signer guard dropped (the three signer arms), each source check dropped in turn (its arms red, and the signer then refuses the region, key and token with its own message, no request sent), each layer checking only LF (its bare-CR arm), the signer checking only CR, each layer echoing the value, the validator checking server options only, the write signer's call dropped, the token dropped from the signer, and `client.region` left unchecked.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_header_crlf_suite_can_run_here` | the object-store module is installed, and the premise that the three catalog rows written by UPDATE carry their CR or LF |
+| `test_header_crlf_never_reaches_the_wire` | one case per other shell check: the refusals by source with nothing sent and nothing echoed, the controls, no injected line anywhere, and no backend died |

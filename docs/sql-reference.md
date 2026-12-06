@@ -2991,6 +2991,15 @@ only on a user mapping. Any other placement is an error at `CREATE` or `ALTER`
 time. `pg_user_mapping` is not world-readable, so a secret placed there is not
 exposed the way a server option is.
 
+None of these values may contain a carriage return or a line feed. The region,
+the access key id and the session token are written into request headers. A CR
+or LF in one would split a header (#2410). `CREATE` and `ALTER` refuse such a
+value with SQLSTATE 22023, naming the option and never echoing the value. The
+same refusal applies to the `AWS_*` variables above and to the `s3.*` values a
+REST catalog vends, at the read that uses them. A value stored before this check
+existed is refused when a request would be signed with it, before anything is
+sent.
+
 A server with no `endpoint` or `region` option takes that value from
 `AWS_ENDPOINT_URL` or `AWS_REGION` (or `AWS_DEFAULT_REGION`) in the environment.
 This applies to every caller, because an endpoint and a region are not secrets.
