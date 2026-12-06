@@ -3219,4 +3219,5 @@ guard_tests 959
 # #2401: 9638 + 6 (test_system_columns.py's two busy-window arms) = 9644.
 # restated by jdatcmd onto aa7a251b: 9644 + 92 (this branch's tests) = 9736.
 # #2404: 9736 + 14 (test_tt_nested_as_of_an_older_schema in test_iceberg_time_travel.py) = 9750.
-cluster_tests 9750
+# #2405: 9750 + 9 (test_tt_nested_refusal_names_the_schema_read in test_iceberg_time_travel.py) = 9759.
+cluster_tests 9759
