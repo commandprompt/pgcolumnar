@@ -159,6 +159,12 @@ check "an endpoint at port 65535 is accepted and read at port 65535" \
 	"$(ctl k3 "http://ctl.invalid:65535/")" "accepted; ctl.invalid:65535"
 check "an http endpoint with no port is accepted and read at port 80" \
 	"$(ctl k4 "http://ctl.invalid")" "accepted; ctl.invalid:80"
+# #2407's endpoint derived from the region, https://s3.<region>.amazonaws.com, has no
+# port and goes through the same parser, so it is read at 443.
+q "CREATE SERVER k5 FOREIGN DATA WRAPPER pgcolumnar_parquet OPTIONS (region 'us-east-1')" >/dev/null
+q "$(um k5)" >/dev/null; q "$(ft k5 k5)" >/dev/null
+check "an endpoint derived from the region has no port and is read at port 443" \
+	"$(seen "SELECT * FROM k5_t")" "s3.us-east-1.amazonaws.com:443"
 
 create_arm() {	# create_arm NAME ARM ENDPOINT
 	# An accepted CREATE is then mapped and read, so a value that slipped through

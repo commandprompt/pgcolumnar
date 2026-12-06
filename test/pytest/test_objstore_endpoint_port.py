@@ -227,6 +227,12 @@ def epp(pgc_cluster):
         ctl("k2", "http://ctl.invalid:443")
         ctl("k3", "http://ctl.invalid:65535/")
         ctl("k4", "http://ctl.invalid")
+        # #2407's endpoint derived from the region has no port: read at 443.
+        _quiet(dsn, "CREATE SERVER k5 FOREIGN DATA WRAPPER pgcolumnar_parquet "
+                    "OPTIONS (region 'us-east-1')")
+        _quiet(dsn, um("k5"))
+        _quiet(dsn, ft("k5", "k5"))
+        r["k5"] = _seen(dsn, "SELECT * FROM k5_t")
 
         def create(arm, endpoint):
             got = _refusal(dsn, srv(arm, endpoint), OPT)
@@ -328,6 +334,8 @@ CHECKS = [
     ("k2", "an endpoint at port 443 is accepted and read at port 443", "accepted; ctl.invalid:443"),
     ("k3", "an endpoint at port 65535 is accepted and read at port 65535", "accepted; ctl.invalid:65535"),
     ("k4", "an http endpoint with no port is accepted and read at port 80", "accepted; ctl.invalid:80"),
+    ("k5", "an endpoint derived from the region has no port and is read at port 443",
+     "s3.us-east-1.amazonaws.com:443"),
     ("c1", "a server endpoint port with trailing junk is refused at CREATE (22023)", "22023; requests=0"),
     ("c2", "a server endpoint port with a letter O for a zero is refused at CREATE (22023)", "22023; requests=0"),
     ("c3", "a server endpoint port 0 is refused at CREATE (22023)", "22023; requests=0"),
