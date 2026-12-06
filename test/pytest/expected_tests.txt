@@ -3215,5 +3215,7 @@ guard_tests 959
 # restated by jdatcmd onto 540711a1: 9462 + 72 (this branch's tests) = 9534.
 # restated by jdatcmd onto 126bd43e: 9534 + 18 (this branch's tests) = 9552.
 # restated by jdatcmd onto 704a3e47: 9552 + 74 (this branch's tests) = 9626.
-# fix/2400-av-inflate onto 699cef2f, by collection: 9626 + 13 (test_avro_deflate.py) = 9639.
-cluster_tests 9639
+# restated by jdatcmd onto 699cef2f: 9626 + 12 (this branch's tests) = 9638.
+# #2401: 9638 + 6 (test_system_columns.py's two busy-window arms) = 9644.
+# restated by jdatcmd onto aa7a251b: 9644 + 13 (this branch's tests) = 9657.
+cluster_tests 9657
