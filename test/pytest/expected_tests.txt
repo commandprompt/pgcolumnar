@@ -3221,5 +3221,6 @@ guard_tests 959
 # #2404: 9736 + 14 (test_tt_nested_as_of_an_older_schema in test_iceberg_time_travel.py) = 9750.
 # restated by jdatcmd onto cd061d58: 9750 + 13 (this branch's tests) = 9763.
 # restated by jdatcmd onto cef3e13a: 9763 + 9 (this branch's tests) = 9772.
-# restated by jdatcmd onto 9db1aadf: 9772 + 55 (this branch's tests) = 9827.
-cluster_tests 9827
+# restated by jdatcmd onto 9db1aadf: 9772 + 33 (this branch's tests) = 9805.
+# restated by jdatcmd onto 28f320c8: 9805 + 55 (this branch's tests) = 9860.
+cluster_tests 9860

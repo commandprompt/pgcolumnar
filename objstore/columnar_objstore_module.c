@@ -1694,6 +1694,33 @@ os_uriencode_query(const char *s)
 }
 
 /*
+ * Header-splitting guard for the signer (#2410). The region and the access key
+ * id go verbatim into the Authorization header and the session token into
+ * x-amz-security-token, so a CR or LF in any of them would end the header and
+ * put what follows on the wire as a header of its own. Every source refuses
+ * them first (the FDW validator, the REST catalog's vended config, the
+ * environment read in os_resolve_s3); this covers whatever reaches a handle
+ * without passing one, such as an option stored before the validator checked
+ * it. The secret only seeds the HMAC and is never written, so it is not
+ * checked here. The messages name the field, never the value: these are
+ * credentials. Both signers call it before they write a byte.
+ */
+static void
+os_reject_sign_ctl(const PgColumnarObjHandle *h)
+{
+	const char *fields[3] = {"region", "access key id", "session token"};
+	const char *vals[3] = {h->region, h->akid, h->token};
+	int			i;
+
+	for (i = 0; i < 3; i++)
+		if (vals[i] != NULL && strpbrk(vals[i], "\r\n") != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("columnar: the S3 %s%s may not contain CR or LF",
+							i == 0 ? "signing " : "", fields[i])));
+}
+
+/*
  * Derive (or reuse) the day's signing key and return the SigV4 headers for one
  * request: x-amz-content-sha256, x-amz-date, optional x-amz-security-token,
  * and Authorization. `rangeVal` is the exact Range header value the request
@@ -1714,6 +1741,7 @@ os_sign_request(PgColumnarObjHandle *h, const char *method,
 	char		hexdigest[PG_SHA256_DIGEST_LENGTH * 2 + 1];
 	char		signature[PG_SHA256_DIGEST_LENGTH * 2 + 1];
 
+	os_reject_sign_ctl(h);
 	pg_strftime(amzdate, sizeof(amzdate), "%Y%m%dT%H%M%SZ", pg_gmtime(&now));
 	memcpy(datestamp, amzdate, 8);
 	datestamp[8] = '\0';
@@ -1960,6 +1988,22 @@ objstore_handles_url(const char *url)
 		pg_strncasecmp(url, "gs://", 5) == 0;	/* GCS via the interop XML API (#621) */
 }
 
+/*
+ * An AWS_* value read from the postmaster environment, refused when it holds a
+ * CR or LF (#2410): the region, key id and token become request headers and
+ * the endpoint the request's authority. Names the variable, never the value.
+ */
+static const char *
+os_env_ctl(const char *name, const char *v)
+{
+	if (v != NULL && strpbrk(v, "\r\n") != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: %s in the server environment may not contain CR or LF",
+						name)));
+	return v;
+}
+
 /* A required credential-environment variable, or the 28000 the design owes. */
 static const char *
 os_require_env(const char *name, const char *url)
@@ -1974,7 +2018,7 @@ os_require_env(const char *name, const char *url)
 				 errhint("Ambient credentials are read from the postmaster's "
 						 "environment. Set %s and restart, or use a local "
 						 "path.", name)));
-	return v;
+	return os_env_ctl(name, v);
 }
 
 /*
@@ -2160,7 +2204,7 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 		ep = cfg->endpoint;
 	else
 	{
-		ep = getenv("AWS_ENDPOINT_URL");
+		ep = os_env_ctl("AWS_ENDPOINT_URL", getenv("AWS_ENDPOINT_URL"));
 		if (ep == NULL || ep[0] == '\0')
 		{
 			/* GCS has a well-known interop endpoint; S3 requires an explicit
@@ -2244,9 +2288,9 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 		region = cfg->region;
 	else
 	{
-		region = getenv("AWS_REGION");
+		region = os_env_ctl("AWS_REGION", getenv("AWS_REGION"));
 		if (region == NULL || region[0] == '\0')
-			region = getenv("AWS_DEFAULT_REGION");
+			region = os_env_ctl("AWS_DEFAULT_REGION", getenv("AWS_DEFAULT_REGION"));
 		if (region == NULL || region[0] == '\0')
 		{
 			/* GCS interop accepts "auto"; S3 needs a real region for the
@@ -2301,7 +2345,7 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 		h->credsrc = OS_CRED_ENV;
 		h->akid = pstrdup(os_require_env("AWS_ACCESS_KEY_ID", h->url));
 		h->secret = pstrdup(os_require_env("AWS_SECRET_ACCESS_KEY", h->url));
-		token = getenv("AWS_SESSION_TOKEN");
+		token = os_env_ctl("AWS_SESSION_TOKEN", getenv("AWS_SESSION_TOKEN"));
 		h->token = (token != NULL && token[0] != '\0') ? pstrdup(token) : NULL;
 	}
 	else
@@ -2814,6 +2858,7 @@ os_sign_write(PgColumnarObjHandle *h, const char *method, const char *canonPath,
 	char		hexdigest[PG_SHA256_DIGEST_LENGTH * 2 + 1];
 	char		signature[PG_SHA256_DIGEST_LENGTH * 2 + 1];
 
+	os_reject_sign_ctl(h);
 	pg_strftime(amzdate, sizeof(amzdate), "%Y%m%dT%H%M%SZ", pg_gmtime(&now));
 	memcpy(datestamp, amzdate, 8);
 	datestamp[8] = '\0';

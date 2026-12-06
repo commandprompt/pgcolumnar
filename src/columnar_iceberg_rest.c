@@ -1110,6 +1110,23 @@ rest_load_table_doc(const char *catalog_uri, List *levels, const char *table,
  * no s3.access-key-id and s3.secret-access-key (it vends no usable credential).
  * allow_ambient is false: the module must use these keys, never the server's.
  */
+/*
+ * A vended s3.* string, refused when it holds a CR or LF (#2410). The region,
+ * key id and token become S3 request headers and the endpoint the request's
+ * authority, and a catalog is a remote service whose reply is untrusted data.
+ * Names the key, never the value: these are credentials.
+ */
+static char *
+rest_vended_ctl(const char *key, char *v)
+{
+	if (v != NULL && strpbrk(v, "\r\n") != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: the catalog's vended \"%s\" may not contain CR or LF",
+						key)));
+	return v;
+}
+
 static PgColumnarObjStoreConfig *
 rest_cred_cfg(JsonbContainer *c)
 {
@@ -1120,13 +1137,15 @@ rest_cred_cfg(JsonbContainer *c)
 	if (akid == NULL || secret == NULL)
 		return NULL;
 	cfg = (PgColumnarObjStoreConfig *) palloc0(sizeof(PgColumnarObjStoreConfig));
-	cfg->akid = akid;
+	cfg->akid = rest_vended_ctl("s3.access-key-id", akid);
 	cfg->secret = secret;
-	cfg->token = rest_json_string_opt(c, "s3.session-token");
-	cfg->region = rest_json_string_opt(c, "s3.region");
+	cfg->token = rest_vended_ctl("s3.session-token",
+								 rest_json_string_opt(c, "s3.session-token"));
+	cfg->region = rest_vended_ctl("s3.region", rest_json_string_opt(c, "s3.region"));
 	if (cfg->region == NULL)
-		cfg->region = rest_json_string_opt(c, "client.region");
-	cfg->endpoint = rest_json_string_opt(c, "s3.endpoint");
+		cfg->region = rest_vended_ctl("client.region",
+									  rest_json_string_opt(c, "client.region"));
+	cfg->endpoint = rest_vended_ctl("s3.endpoint", rest_json_string_opt(c, "s3.endpoint"));
 	cfg->allow_ambient = false;
 	cfg->vended = true;			/* a refused key's hint names the catalog (#1796) */
 	return cfg;

@@ -404,6 +404,10 @@ class Handler(BaseHTTPRequestHandler):
                 config["s3.endpoint"] = ""
             if ARGS.vend_token:
                 config["s3.session-token"] = ARGS.vend_token
+            # the region under the Java client's key instead (#2410)
+            if ARGS.vend_client_region:
+                del config["s3.region"]
+                config["client.region"] = ARGS.vend_client_region
         resp = {
             "metadata-location": ARGS.metadata_location,
             "metadata": {"format-version": 2, "location": ARGS.table_location},
@@ -475,6 +479,7 @@ def main():
     ap.add_argument("--vend-endpoint", default="")
     ap.add_argument("--vend-empty-endpoint", action="store_true",
                     help='vend "s3.endpoint": "" (#2407), when --vend-endpoint is empty')
+    ap.add_argument("--vend-client-region", default="")
     ap.add_argument("--storage-cred-prefix", default="")
     ap.add_argument("--storage-cred", action="append", default=[])
     ap.add_argument("--flat-config", choices=["none", "good"], default="none")
