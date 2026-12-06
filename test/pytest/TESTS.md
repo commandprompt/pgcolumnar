@@ -18937,3 +18937,40 @@ Removal proof, on PG 18 cassert with `make clean` per arm, in both harnesses wit
 | --- | --- |
 | `test_a_refused_remote_export_leaves_nothing_behind` | one case per leak arm and the control: the refusal's SQLSTATE, and growth under 16 kB over 1000 calls |
 | `test_the_measuring_backend_survived_the_refused_exports` | the measuring connection is still the same backend at the end |
+
+## 436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS
+
+The twin of `test/objstore_web_identity.sh`, with the same 39 check names (#2123 Part 2). With no access key pair, an `s3://` read takes its credentials from `AssumeRoleWithWebIdentity`. The role comes from `AWS_ROLE_ARN`, or from a `role_arn` a superuser wrote into a user mapping. The STS endpoint is `test/sts_stub_server.py` over HTTPS with a test CA, which the postmaster trusts through `SSL_CERT_FILE`. The stub logs every request with its form fields, so an arm counts STS calls and reads what was sent. The S3 endpoint is the SigV4 fixture, accepting only the stub's keys with its session token signed. The object is written by the private cluster with `export_parquet`, so the suite needs no pyarrow.
+
+The arms cover the request, which is a `POST` with the token in the body, and the session name. They cover the STS endpoint: https only, the allow-list, and the default host with the `cn-` host, end to end through `objstore_debug_connect_to`. They cover each refused reply: an error, a 500, an oversized reply, a missing element and an entity reference. They cover the cache: a hit, a reply with no expiry, one inside the 10-minute margin, and the STS URL in the key. They cover the token file, the order of the credential sources, cancelling a stalled STS, and who may write and use `role_arn`. The error and the server log are searched for the token and the session token, at `debug5`.
+
+Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses with the same names. HEAD passes 39 of 39. Main's module and wrapper fail 29. Seventeen mutants are each killed, each failing only the arms it targets:
+
+| Mutant | Fails |
+| --- | --- |
+| the token in the URL's query string | 7, the leak arms and the server-log search among them |
+| an `http://` STS endpoint accepted | the https arm |
+| a mapping's `role_arn` used without `allow_ambient` | 2 |
+| `allow_ambient` skipped once the cache holds credentials | the `SET ROLE` arm alone |
+| a non-superuser may write `role_arn` | 3 |
+| keys and `role_arn` accepted together | 2 |
+| every reply cached, expiry ignored | 2 |
+| the cache never used | the cached arm |
+| the STS URL left out of the cache key | the `cn-` arm |
+| `&` accepted in a reply value | the entity arm |
+| the session name not checked | 1 |
+| no refresh margin | the margin arm |
+| an empty token file sent | 1 |
+| static keys before a mapping's `role_arn` | 2 |
+| web identity before static keys | 1 |
+| a 1 MB reply cap | the oversized arm |
+| the token logged at `DEBUG5` | the server-log search |
+
+Seven checks are never red: two premises, four controls and the liveness check.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_web_identity_credentials_through_sts` | one case per check of the shell suite, by its name |
+| `test_web_identity_suite_can_run_here` | the shell's skips, or the server, table and roles premise |
