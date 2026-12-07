@@ -254,6 +254,12 @@ both "FOR UPDATE NOWAIT of a row another session holds fails at once with 55P03"
 both "FOR UPDATE SKIP LOCKED skips the row another session holds and returns the others" \
 	"none|ok:2,3|1:0" "none|ok:2,3|1:0" "" "$LK FOR UPDATE;" ROLLBACK \
 	"SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM %s WHERE id IN (1, 2, 3) FOR UPDATE SKIP LOCKED) s;"
+# Q8: no hashing of row numbers. b holds rows 1..500; a SKIP LOCKED over the other
+# 2500 must return all of them. 1000 adjacent rows never collide modulo 1024, so the
+# queue below cannot catch a hash; 500 against 2500 does (#2095 review B9).
+both "FOR UPDATE SKIP LOCKED returns all 2500 rows another session does not hold, while it holds 500 others" \
+	"none|ok:2500|1:0" "none|ok:2500|1:0" "" "SELECT count(*) FROM (SELECT 1 FROM %s WHERE id <= 500 FOR UPDATE) s;" ROLLBACK \
+	"SELECT count(*) FROM (SELECT 1 FROM %s WHERE id > 500 FOR UPDATE SKIP LOCKED) s;"
 both "FOR KEY SHARE does not wait for an open FOR NO KEY UPDATE" \
 	"none|ok:0|1:0" "none|ok:0|1:0" "" "$LK FOR NO KEY UPDATE;" ROLLBACK "$LK FOR KEY SHARE;"
 both "FOR UPDATE waits for an open DELETE of the row and returns nothing once it commits" \
@@ -435,8 +441,11 @@ rw() {
 	local am="$1" fn="${2:-rl_rewrite}" t g w out c0 bf=""
 	t="rw${N}_${am:0:1}"
 	fresh "$t" "$am"
-	psql_run "DELETE FROM $t WHERE id BETWEEN 2 AND 900;" >/dev/null
+	# rows 2001..2900 too, so the rewrite has a group it must rewrite: one that does
+	# nothing cannot pass (#2095 review B15)
+	psql_run "DELETE FROM $t WHERE id BETWEEN 2 AND 900 OR id BETWEEN 2001 AND 2900;" >/dev/null
 	c0="$(q "SELECT ctid FROM $t WHERE id = 1")"
+	local c2; c2="$(q "SELECT ctid FROM $t WHERE id = 2901")"
 	send b "\\echo <<rwbs$N>>"
 	send b "BEGIN; SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
 	sess_sync b "rwb$N" >/dev/null
@@ -446,6 +455,7 @@ rw() {
 	case "$g" in *ERROR*) gerr=1; g="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' <<<"$g" | head -1)" ;; esac
 	if [ "$fn" = rl_recluster ] && [ -z "$gerr" ] && [ -n "$g" ]; then
 		[ "$(q "SELECT ctid FROM $t WHERE id = 1")" = "$c0" ] && g=skipped || g="moved row 1"
+		[ "$(q "SELECT ctid FROM $t WHERE id = 2901")" = "$c2" ] && g="$g,2901 stayed" || g="$g,2901 moved"
 	fi
 	send a "\\echo <<rwa$N>>"
 	send a "UPDATE $t SET v = 7 WHERE id = 1;"
@@ -460,9 +470,9 @@ rw() {
 # on heap the control's UPDATE of the same rows waits for b, so it is run with
 # statement_timeout and reads as 57014; the columnar rewrite skips the locked group
 N=$((N + 1)); check "heap control: an UPDATE of a row held FOR UPDATE waits for the holder" "$(rw heap)" "57014|waits|ok|1:7"
-N=$((N + 1)); check "compact_rewrite skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder" "$(rw pgcolumnar)" "0|waits|ok|1:7"
+N=$((N + 1)); check "compact_rewrite skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder" "$(rw pgcolumnar)" "1|waits|ok|1:7"
 N=$((N + 1)); check "heap control: an UPDATE of a row held FOR UPDATE waits for the holder, beside a recluster" "$(rw heap rl_recluster)" "57014|waits|ok|1:7"
-N=$((N + 1)); check "recluster skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder" "$(rw pgcolumnar rl_recluster)" "skipped|waits|ok|1:7"
+N=$((N + 1)); check "recluster skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder" "$(rw pgcolumnar rl_recluster)" "skipped,2901 moved|waits|ok|1:7"
 both "documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits" \
 	"waits|ok:0|1:0" "waits|40001|1:0" "" "DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s');" COMMIT "$LK FOR UPDATE;"
 

@@ -83,6 +83,9 @@ ARMS = [
      "none|ok:2,3|1:0", "none|ok:2,3|1:0", "", f"{LK} FOR UPDATE;", "ROLLBACK",
      "SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM {t} WHERE id IN (1, 2, 3) FOR UPDATE SKIP LOCKED) s;",
      {}),
+    ("FOR UPDATE SKIP LOCKED returns all 2500 rows another session does not hold, while it holds 500 others",
+     "none|ok:2500|1:0", "none|ok:2500|1:0", "", "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id <= 500 FOR UPDATE) s;", "ROLLBACK",
+     "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id > 500 FOR UPDATE SKIP LOCKED) s;", {}),
     ("FOR KEY SHARE does not wait for an open FOR NO KEY UPDATE",
      "none|ok:0|1:0", "none|ok:0|1:0", "", f"{LK} FOR NO KEY UPDATE;", "ROLLBACK", f"{LK} FOR KEY SHARE;", {}),
     ("FOR UPDATE waits for an open DELETE of the row and returns nothing once it commits",
@@ -450,8 +453,10 @@ def _rw(dsn, t, am, fn="rl_rewrite"):
     """-> "<groups the rewrite did, or its SQLSTATE>|<a's wait>|<a's outcome>|<row 1>"; with rl_recluster
     the first part reads "skipped" when it returned and row 1 kept its row number"""
     _fresh(dsn, t, am)
-    _one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 900")
+    # rows 2001..2900 too, so the rewrite has a group it must rewrite (#2095 review B15)
+    _one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 900 OR id BETWEEN 2001 AND 2900")
     c0 = _read(dsn, f"SELECT ctid FROM {t} WHERE id = 1")
+    c2 = _read(dsn, f"SELECT ctid FROM {t} WHERE id = 2901")
     a = psycopg.connect(dsn, autocommit=True)
     b = psycopg.connect(dsn, autocommit=True)
     watch = psycopg.connect(dsn, autocommit=True)
@@ -472,6 +477,7 @@ def _rw(dsn, t, am, fn="rl_rewrite"):
             g, gerr = _err(exc), True
         if fn == "rl_recluster" and not gerr:
             g = "skipped" if _read(dsn, f"SELECT ctid FROM {t} WHERE id = 1") == c0 else "moved row 1"
+            g += ",2901 stayed" if _read(dsn, f"SELECT ctid FROM {t} WHERE id = 2901") == c2 else ",2901 moved"
         got = {}
         th = _run_a(a, f"UPDATE {t} SET v = 7 WHERE id = 1", got)
         w = _watch(watch, a.info.backend_pid, th)
@@ -627,7 +633,7 @@ def test_rewrite_heap_control(rl, expect):
 
 
 def test_rewrite_skips_a_locked_group(rl, expect):
-    expect.text(rl[("rw", "pgcolumnar")], "0|waits|ok|1:7",
+    expect.text(rl[("rw", "pgcolumnar")], "1|waits|ok|1:7",
                 "compact_rewrite skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder")
 
 
@@ -637,7 +643,7 @@ def test_recluster_heap_control(rl, expect):
 
 
 def test_recluster_skips_a_locked_group(rl, expect):
-    expect.text(rl[("rc", "pgcolumnar")], "skipped|waits|ok|1:7",
+    expect.text(rl[("rc", "pgcolumnar")], "skipped,2901 moved|waits|ok|1:7",
                 "recluster skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder")
 
 

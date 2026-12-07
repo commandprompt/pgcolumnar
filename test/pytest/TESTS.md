@@ -18991,11 +18991,11 @@ Eight checks are never red: three premises, four controls and the liveness check
 
 ## 437. test_row_locking.py: row locks on a columnar table give heap's results
 
-The twin of `test/row_locking.sh`, with the same 116 check names (#2095 batch 1, with #2094, #2096 and #2098). These are red tests: on main, `pgcolumnar_tuple_lock` refuses every row lock with 0A000. Each scenario runs on heap as the control and on pgcolumnar with the same SQL. b runs its statements and stays open, and c, when an arm has one, commits after b. a's statement runs on a thread while the main thread reads a's ungranted locks from `pg_locks`. Then b ends, and the check reads a's outcome and the row a touched. A failing b or c is part of the result.
+The twin of `test/row_locking.sh`, with the same 118 check names (#2095 batch 1, with #2094, #2096 and #2098). These are red tests: on main, `pgcolumnar_tuple_lock` refuses every row lock with 0A000. Each scenario runs on heap as the control and on pgcolumnar with the same SQL. b runs its statements and stays open, and c, when an arm has one, commits after b. a's statement runs on a thread while the main thread reads a's ungranted locks from `pg_locks`. Then b ends, and the check reads a's outcome and the row a touched. A failing b or c is part of the result.
 
-The arms cover the 4x4 matrix with NOWAIT, and waits. They cover NOWAIT and SKIP LOCKED against lock holders and against in-progress writers, savepoints, and key and non-key updates. They cover ON CONFLICT DO UPDATE, BEFORE ROW triggers, and foreign keys that refer to the table. They cover K1 and K1' with a child insert and with a lock-only locker, and K1 per row. They cover rows moved to another partition, online rewrites, and a SKIP LOCKED queue. "documented" arms expect the agreed design's 40001 where heap re-reads a committed UPDATE through EvalPlanQual, following #683's contract.
+The arms cover the 4x4 matrix with NOWAIT, and waits. They cover NOWAIT and SKIP LOCKED against lock holders and against in-progress writers, savepoints, and key and non-key updates. They cover ON CONFLICT DO UPDATE, BEFORE ROW triggers, and foreign keys that refer to the table. They cover K1 and K1' with a child insert and with a lock-only locker, and K1 per row. They cover rows moved to another partition, online rewrites, and a SKIP LOCKED queue. SKIP LOCKED over 2500 rows while 500 others are held must return all 2500. The queue alone cannot catch a hashed row number, because 1000 adjacent jobs never collide modulo 1024. Each rewrite arm also deletes rows from a second group, and expects that group rewritten, so a rewrite that does nothing fails. "documented" arms expect the agreed design's 40001 where heap re-reads a committed UPDATE through EvalPlanQual, following #683's contract.
 
-Removal proof: on main `39af2191`, PG 18, both harnesses with the same names, 59 pass and 57 fail. Every heap control passes, with the premise and the crash check. Every pgcolumnar check fails, each with 0A000, or with 42P01 where the foreign key could not be created. The ledger records main's module as their mutant. The code's own mutants come with the code.
+Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 60 pass and 58 fail. Each failing check has the same value in both. Every heap control passes, with the premise and the crash check. Every pgcolumnar check fails. Most fail with 0A000. Where the foreign key could not be created (#2096), they fail with 42P01, or with a missing child row when the arm swallows that error. On main the queue's workers drain no job. Each ledger row names its own reason. The code's own mutants come with the code.
 
 ### Every test
 
@@ -19020,11 +19020,13 @@ Removal proof: on main `39af2191`, PG 18, both harnesses with the same names, 59
 
 ## 438. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
 
-The twin of `test/row_locking_conc.sh`, with the same 32 check names (#2095 batch 2). It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
+The twin of `test/row_locking_conc.sh`, with the same 48 check names (#2095 batch 2). It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
 
-The arms cover P: a locker waits for a running statement's marks, with the table full, and with two writers filling it. A terminated writer's entries are reclaimed. They cover the budget and its gate: R1, R2 and R3 with 64 partitions of 20 row groups. They cover G1 and G2, fairness on one hot row, and the three cycles the design documents. They cover a prepared transaction across a restart, and a server without preload.
+The arms cover P: a locker waits for a running statement's marks, and with the table full, where the overflow count must rise. Another writer's 16 marks fill the table while a second writer, on another table, updates one row. A FOR KEY SHARE inside a running statement leaves no orphan. A READ COMMITTED locker whose snapshot predates the writer's commit gets 40001, not the old row. A row updated in a rolled-back block of a running statement is not locked. A terminated writer's entries are gone. The terminated backend runs its abort, so this pins the abort's cleanup, not a sweep.
 
-Removal proof: on main, PG 18, both harnesses with the same names, 17 pass and 15 fail. Every heap control passes, with the premises, the crash check and the no-preload pin. Without preload the library cannot load, so that arm passes on main. Every other pgcolumnar check fails. The two-writer arm fails because main's hash buckets make the second writer wait for the first. The ledger records main's module as their mutant.
+They cover the budget and its gate. In R2 the lockers overlap: under the gate B waits for A, and the rejected upgrade design would deadlock. R1's counterpart: an escalated KEY SHARE still blocks a DELETE or key UPDATE of a referenced parent. R3 with 64 partitions of 20 row groups, and its storage pin: compact_rewrite skips a storage an escalated locker holds. They cover G1 and G2, and the three documented cycles with their victims. On one hot row, no wait may exceed 3 times heap's longest wait, or 1 s. They cover a prepared transaction across a restart, and a server without preload, where only the library's load failure counts. The two injection-point races come with the code in batch 4.
+
+Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 24 pass and 24 fail. Each failing check has the same value in both. Every heap control passes, with the premises, the crash check and the no-preload pin. Without preload the library cannot load, so that arm passes on main. Every other pgcolumnar check fails. Most fail with 0A000. The FK arms fail with 42P01 (#2096). The setting and the usage function do not exist on main. Each ledger row names its own reason.
 
 ### Every test
 
@@ -19032,15 +19034,19 @@ Removal proof: on main, PG 18, both harnesses with the same names, 17 pass and 1
 | --- | --- |
 | `test_premise_budget` | premise: the per-transaction budget is 1024 row locks |
 | `test_marks_setting` | the unflushed-marks table is set to 16 entries |
-| `test_heap_control` | one case per P, R1 and R2 arm, on heap |
-| `test_pgcolumnar` | one case per P, R1 and R2 arm, on pgcolumnar |
-| `test_two_writers_heap_control` | two running writers fill the table; NOWAIT on each one's row 90 gives 55P03, on heap |
+| `test_marks_minimum` | the setting's minimum is 1 entry |
+| `test_overflowed` | the 100-row writer overflowed the table at least once |
+| `test_heap_control` | one case per P and R1 arm, on heap |
+| `test_pgcolumnar` | one case per P and R1 arm, on pgcolumnar |
+| `test_two_writers_heap_control` | another writer's 16 marks fill the table; NOWAIT on a second writer's row of another table gives 55P03, on heap |
 | `test_two_writers` | the same on pgcolumnar |
+| `test_esc_rewrite_heap_control` | a rewrite waits for an escalated locker of 1490 rows, on heap |
+| `test_esc_rewrite` | compact_rewrite skips the escalated locker's storage |
 | `test_reclaim` | a terminated writer's entries are reclaimed: no overflow flush for the next writer |
 | `test_wide_heap_control` | FOR UPDATE over 64 partitions of 20 groups within 1500 lock-table entries, on heap |
 | `test_wide` | the same on pgcolumnar |
 | `test_hot_premise` | premise: all 8 heap workers ran their 10 s on the hot row |
-| `test_hot` | no pgcolumnar wait on the hot row longer than 3 times heap's longest, or 100 ms |
+| `test_hot` | no pgcolumnar wait on the hot row longer than 3 times heap's longest, or 1 s |
 | `test_prepared_heap_control` | a prepared FOR UPDATE holds the row after a restart, on heap |
 | `test_prepared` | the same on pgcolumnar |
 | `test_row_locking_conc_no_crash` | no backend was terminated by a signal |
@@ -19056,6 +19062,10 @@ Removal proof: on main, PG 18, both harnesses with the same names, 17 pass and 1
 | `test_ups` | the same on pgcolumnar: 40P01, documented |
 | `test_esc_heap_control` | the escalator's cycle on heap: no deadlock |
 | `test_esc` | the same on pgcolumnar: 40P01, documented |
+| `test_r2_heap_control` | the overlapping R2 on heap: nobody waits, both commit |
+| `test_r2` | the same on pgcolumnar: B waits for A, both commit |
+| `test_dirty_heap_control` | a READ COMMITTED FOR UPDATE whose snapshot predates the commit returns the new row, on heap |
+| `test_dirty` | the same on pgcolumnar: 40001, documented |
 
 ## 439. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table
 
@@ -19063,7 +19073,7 @@ The twin of `test/row_locking_apply.sh`, with the same 22 check names (#2095 bat
 
 The arms cover an applied non-key UPDATE, DELETE and key UPDATE across two row groups, and two UPDATEs of one row in one transaction. They cover REPLICA IDENTITY FULL with no index, so the apply worker scans for the row. They cover the apply worker waiting for a local FOR UPDATE. One arm truncates and reloads a table, then applies a key UPDATE. The apply worker makes that change without the executor's fetch of the old version, so a row cache keyed without the relfilenode would hit there. The last arm applies an UPDATE of a row the subscriber deleted, which is skipped, as on heap.
 
-Removal proof: on main, PG 18, both harnesses with the same names, 13 pass and 9 fail. Every heap control passes, with the four premises and the crash check. Every pgcolumnar check fails: its rows never change, and the log holds the apply error. The ledger records main's module as their mutant.
+Removal proof: on main, PG 18, both harnesses with the same names, 13 pass and 9 fail. Every heap control passes, with the four premises and the crash check. Every pgcolumnar check fails: its rows never change, and the log holds the apply error. Each ledger row names its reason: the apply worker's row lock, or the local FOR UPDATE, gets 0A000.
 
 ### Every test
 

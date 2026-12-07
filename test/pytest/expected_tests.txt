@@ -3234,4 +3234,5 @@ guard_tests 960
 # restated by jdatcmd onto 9c7c9980: 9957 + 0 (this branch's tests) = 9957.
 # #2095 batch 1 and 2 (red tests): 9957 + 148 (test_row_locking 116, test_row_locking_conc 32) = 10105.
 # #2095 batch 3 (red tests): 10105 + 22 (test_row_locking_apply) = 10127.
-cluster_tests 10127
+# #2095 batch 2 review: 10127 + 18 (test_row_locking +2, test_row_locking_conc +16) = 10145, by collection.
+cluster_tests 10145

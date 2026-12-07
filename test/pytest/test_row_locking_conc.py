@@ -51,13 +51,23 @@ NAP = [
     ("nap90", "with the unflushed-marks table at 16 entries, FOR SHARE on row 90 waits for a running statement that updated 100 rows",
      "waits|ok:0|1:0", "waits|ok:0|1:0"),
 ]
+R1B = "INSERT INTO {t}_c SELECT g % 1500 + 1 FROM generate_series(1, 3000) g;"
+ROW1400 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 1400"
+ROW2500 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 2500"
+R2A1 = "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 1501 AND 2500 FOR UPDATE) s;"
+R2B = "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id <= 1500 FOR UPDATE) s;"
+R2A2 = "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 2501 AND 3000 FOR UPDATE) s;"
 SCEN = [
     ("r1", "a non-key UPDATE of a parent row does not wait while 5000 FK child inserts are open",
      "none|ok|1:5", "none|ok|1:5", "fk", "INSERT INTO {t}_c SELECT g % 3000 + 1 FROM generate_series(1, 5000) g;",
-     "ROLLBACK", U1),
-    ("r2", "documented: two FOR UPDATE over disjoint 1500-row ranges both commit; past the budget the second waits for the first",
-     "none|ok:1500|1:0", "waits|ok:1500|1:0", "", "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id <= 1500 FOR UPDATE) s;",
-     "COMMIT", "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id > 1500 FOR UPDATE) s;"),
+     "ROLLBACK", U1, {}),
+    # R1's counterpart: an escalated KEY SHARE still blocks what heap's KEY SHARE blocks
+    ("r1del", "past the budget, a DELETE of a parent its children reference waits, then fails (23503)",
+     "waits|23503|1:0", "waits|23503|1:0", "fk", R1B, "COMMIT", "DELETE FROM {t} WHERE id = 1400;", {"row": ROW1400}),
+    ("r1key", "past the budget, a key UPDATE of a parent its children reference waits, then fails (23503)",
+     "waits|23503|1:0", "waits|23503|1:0", "fk", R1B, "COMMIT", "UPDATE {t} SET id = 9400 WHERE id = 1400;", {"row": ROW1400}),
+    ("r1free", "documented: past the budget, a DELETE of a parent no child references waits on pgcolumnar; heap does not wait",
+     "none|ok|0:-1", "waits|ok|0:-1", "fk", R1B, "COMMIT", "DELETE FROM {t} WHERE id = 2500;", {"row": ROW2500}),
 ]
 STEPS = [
     ("g1", "while one locker waits for a busy row, FOR NO KEY UPDATE of another row does not wait",
@@ -68,17 +78,23 @@ STEPS = [
      "a=ok b=ok c=ok", "a=ok b=ok c=ok", True,
      [("b", f"{LK} FOR UPDATE;"), ("c&", f"{LK} FOR UPDATE;"), ("b", "SELECT v FROM {t} WHERE id = 500 FOR UPDATE;")]),
     ("r4", "documented: A updates row 1, B locks row 2, A waits for row 2, B updates row 3 of the same group: no deadlock on heap, 40P01 here",
-     "a=ok b=ok c=ok", "deadlock", True,
+     "a=ok b=ok c=ok", "deadlock: a", True,
      [("a", U1), ("b", "SELECT v FROM {t} WHERE id = 2 FOR UPDATE;"), ("a&", "SELECT v FROM {t} WHERE id = 2 FOR UPDATE;"),
       ("b", "UPDATE {t} SET v = 5 WHERE id = 3;")]),
     ("ups", "documented: A takes FOR SHARE on row 1 and then updates it while B, a writer of the group, waits for row 1: no deadlock on heap, 40P01 here",
-     "a=ok b=ok c=ok", "deadlock", True,
+     "a=ok b=ok c=ok", "deadlock: b", True,
      [("b", "UPDATE {t} SET v = 5 WHERE id = 2;"), ("a", f"{LK} FOR SHARE;"), ("b&", U1),
       ("a", "UPDATE {t} SET v = 6 WHERE id = 1;")]),
     ("esc", "documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here",
-     "a=ok b=ok c=ok", "deadlock", True,
+     "a=ok b=ok c=ok", "deadlock: c", True,
      [("b", "SELECT v FROM {t} WHERE id = 3000 FOR UPDATE;"),
       ("c&", "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id >= 1500 FOR UPDATE) s;"), ("b", f"{LK} FOR UPDATE;")]),
+    # R2 overlapping: under the gate design B waits for A; under the rejected upgrade
+    # design the two deadlock. On heap nobody waits.
+    ("r2", "documented: A locks 1000 rows, B locks 1500 others past the budget and waits for A, A locks 500 more, and both commit",
+     "a=ok b=ok c=ok", "a=ok b=ok c=ok", True,
+     {"heap": [("a", R2A1), ("b", R2B), ("a", R2A2)],
+      "pgcolumnar": [("a", R2A1), ("b&", R2B), ("a", R2A2)]}),
 ]
 
 
@@ -151,20 +167,104 @@ def _nap(dsn, t, am, row, asql, apre, lo=1, hi=100):
 
 
 def _twowriters(dsn, t, am):
-    rl1._fresh(dsn, t, am)
+    """Y updates exactly 16 rows of one table in a sleeping statement, filling the
+    16-entry table; X updates one row of another table in one. FOR SHARE NOWAIT on X's
+    row -> its outcome. Two tables, so class 104 never makes X wait for Y."""
+    rl1._fresh(dsn, f"{t}x", am)
+    rl1._fresh(dsn, f"{t}y", am)
     errs = {}
-    x = _bg(dsn, f"{t}x", [SLEEPUP.format(t=t, lo=1, hi=100, s=4), "ROLLBACK"], errs)
-    y = _bg(dsn, f"{t}y", [SLEEPUP.format(t=t, lo=1001, hi=1100, s=4), "ROLLBACK"], errs)
-    slept = _asleep(dsn, f"{t}x") and _asleep(dsn, f"{t}y")
-    if not slept:
+    y = _bg(dsn, f"{t}y", [SLEEPUP.format(t=f"{t}y", lo=1, hi=16, s=6), "ROLLBACK"], errs)
+    if not _asleep(dsn, f"{t}y"):
+        y.join(60)
+        return f"writer Y never slept: {errs.get(f'{t}y', '')}"
+    x = _bg(dsn, f"{t}x", [SLEEPUP.format(t=f"{t}x", lo=1, hi=1, s=4), "ROLLBACK"], errs)
+    if not _asleep(dsn, f"{t}x"):
         x.join(60)
         y.join(60)
-        return "the writers never slept"
-    r = (f"{_state(dsn, f'SELECT v FROM {t} WHERE id = 90 FOR SHARE NOWAIT')},"
-         f"{_state(dsn, f'SELECT v FROM {t} WHERE id = 1090 FOR SHARE NOWAIT')}")
+        return f"writer X never slept: {errs.get(f'{t}x', '')}"
+    r = _state(dsn, f"SELECT v FROM {t}x WHERE id = 1 FOR SHARE NOWAIT")
     x.join(60)
     y.join(60)
     return r
+
+
+def _keyshare(dsn, t, am):
+    """W updates rows 1..100, not the key, in a sleeping statement; a inserts a child of
+    row 1 meanwhile -> "<a's wait>|<a's outcome>|<orphans> orphans" """
+    rl1._fresh(dsn, t, am, "fk")
+    a = psycopg.connect(dsn, autocommit=True)
+    watch = psycopg.connect(dsn, autocommit=True)
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        errs = {}
+        w = _bg(dsn, t, [SLEEPUP.format(t=t, lo=1, hi=100, s=4), "ROLLBACK"], errs)
+        if not _asleep(dsn, t):
+            w.join(60)
+            return f"the writer never slept: {errs.get(t, '')}"
+        got = {}
+        th = rl1._run_a(a, f"INSERT INTO {t}_c VALUES (1)", got)
+        wait = rl1._watch(watch, a.info.backend_pid, th)
+        w.join(60)
+        th.join(60)
+        orphans = rl1._read(dsn, f"SELECT count(*) FROM {t}_c c LEFT JOIN {t} p ON p.id = c.pid WHERE p.id IS NULL")
+        return f"{wait}|{got.get('a', 'no outcome')}|{orphans} orphans"
+    finally:
+        a.close()
+        watch.close()
+
+
+def _dirty(dsn, t, am):
+    """B commits an update of row 1 at 0.7 s; a's READ COMMITTED FOR UPDATE, whose filter
+    sleeps 2 s, began before that commit -> a's outcome"""
+    rl1._fresh(dsn, t, am)
+    errs = {}
+    w = _bg(dsn, t, [f"UPDATE {t} SET v = 5 WHERE id = 1", "SELECT pg_sleep(0.7)", "COMMIT"], errs)
+    if not _asleep(dsn, t):
+        w.join(60)
+        return f"the writer never slept: {errs.get(t, '')}"
+    try:
+        with psycopg.connect(dsn, autocommit=True) as a:
+            out = rl1._outcome(a.execute(f"SELECT v FROM {t} WHERE id = 1 AND (SELECT pg_sleep(2)) IS NOT NULL FOR UPDATE"))
+    except psycopg.Error as exc:
+        out = rl1._err(exc)
+    w.join(60)
+    return out
+
+
+def _subrb(dsn, t, am):
+    """One statement updates row 1 in a block that raises, then sleeps 3 s; FOR SHARE
+    NOWAIT on row 1 during the sleep -> its outcome"""
+    rl1._fresh(dsn, t, am)
+    errs = {}
+    w = _bg(dsn, t, [f"DO $$ BEGIN BEGIN UPDATE {t} SET v = 5 WHERE id = 1; RAISE EXCEPTION 'rl'; "
+                     "EXCEPTION WHEN raise_exception THEN NULL; END; PERFORM pg_sleep(3); END $$"], errs)
+    if not _asleep(dsn, t):
+        w.join(60)
+        return f"the statement never slept: {errs.get(t, '')}"
+    r = _state(dsn, f"SELECT v FROM {t} WHERE id = 1 FOR SHARE NOWAIT")
+    w.join(60)
+    return r
+
+
+def _esc_rw(dsn, t, am):
+    """b holds FOR UPDATE on rows 1..1500, past the budget; then the rewrite runs with a
+    10 s timeout -> "<rewrite's result, or its SQLSTATE>|<b's outcome>" """
+    rl1._fresh(dsn, t, am)
+    rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 1 AND 10 OR id BETWEEN 2001 AND 2010")
+    with psycopg.connect(dsn, autocommit=True) as b:
+        b.execute("SET statement_timeout = '30s'")
+        b.execute("BEGIN")
+        try:
+            bout = rl1._outcome(b.execute(R2B.format(t=t)))
+        except psycopg.Error as exc:
+            bout = rl1._err(exc)
+        try:
+            with psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=10s") as c:
+                g = str(c.execute(f"SELECT rl_rewrite('{t}')").fetchone()[0])
+        except psycopg.Error as exc:
+            g = rl1._err(exc)
+        b.execute("ROLLBACK")
+    return f"{g}|{bout}"
 
 
 def _reclaim(dsn):
@@ -232,7 +332,7 @@ def _steps(dsn, t, am, steps):
                 th.start()
                 threads[s] = th
                 if rl1._watch(watch, conns[s].info.backend_pid, th) != "waits":
-                    note += f"{s} did not wait;"
+                    note += f"{s} did not wait; "
             else:
                 run(s, sql.format(t=t))
         for s in "abc":
@@ -241,7 +341,7 @@ def _steps(dsn, t, am, steps):
         for s, th in threads.items():
             th.join(60)
             if th.is_alive():
-                note += f"{s} never finished;"
+                note += f"{s} never finished; "
             else:
                 run(s, "COMMIT")
         return note + " ".join(f"{s}={first.get(s, 'ok')}" for s in "abc")
@@ -299,23 +399,39 @@ def rlc(pgc_cluster):
             conn.execute(HOT)
         r["buckets"] = rl1._read(dsn, "SHOW pgcolumnar.row_lock_buckets")
         r["marks"] = rl1._read(dsn, "SELECT current_setting('pgcolumnar.row_lock_marks', true)")
+        r["marks_min"] = rl1._read(dsn, "SELECT coalesce((SELECT min_val FROM pg_settings "
+                                        "WHERE name = 'pgcolumnar.row_lock_marks'), 'no setting')")
+        ovq = "SELECT overflow_flushes FROM pgcolumnar.row_lock_mark_usage()"
         for key, _n, _eh, _ec in NAP:
             row, asql, apre = (1, f"{LK} FOR SHARE;", RR) if key == "nap1" else \
                 (90, "SELECT v FROM {t} WHERE id = 90 FOR SHARE;", "")
+            ov0 = rl1._read(dsn, ovq)
             for am in ("heap", "pgcolumnar"):
                 r[(key, am)] = _nap(dsn, f"{key}_{am[0]}", am, row, asql, apre)
+            if key == "nap90":
+                ov1 = rl1._read(dsn, ovq)
+                d = int(ov1 or 0) - int(ov0 or 0)
+                r["overflowed"] = "no usage function" if ov1 == "" else ("at least 1" if d >= 1 else f"{d} overflow flushes")
         for am in ("heap", "pgcolumnar"):
             r[("two", am)] = _twowriters(dsn, f"tw_{am[0]}", am)
         r["reclaim"] = _reclaim(dsn)
-        for key, _n, _eh, _ec, kind, bsql, bend, asql in SCEN:
+        for am in ("heap", "pgcolumnar"):
+            r[("keyshare", am)] = _keyshare(dsn, f"ks_{am[0]}", am)
+            r[("dirty", am)] = _dirty(dsn, f"dr_{am[0]}", am)
+            r[("subrb", am)] = _subrb(dsn, f"sb_{am[0]}", am)
+        for key, _n, _eh, _ec, kind, bsql, bend, asql, opt in SCEN:
             for am in ("heap", "pgcolumnar"):
-                r[(key, am)] = rl1._scenario(dsn, f"{key}_{am[0]}", am, kind, bsql, bend, asql, {})
+                r[(key, am)] = rl1._scenario(dsn, f"{key}_{am[0]}", am, kind, bsql, bend, asql, opt)
+        for am in ("heap", "pgcolumnar"):
+            r[("escrw", am)] = _esc_rw(dsn, f"er_{am[0]}", am)
         for am in ("heap", "pgcolumnar"):
             r[("wide", am)] = _wide(dsn, am)
         for key, _n, _eh, _ec, dl, steps in STEPS:
             for am in ("heap", "pgcolumnar"):
-                res = _steps(dsn, f"{key}_{am[0]}", am, steps)
-                r[(key, am)] = "deadlock" if dl and "40P01" in res else res
+                res = _steps(dsn, f"{key}_{am[0]}", am, steps[am] if isinstance(steps, dict) else steps)
+                # the victim: the session that began to wait first, as the shell's dl()
+                victims = "".join(s for s in "abc" if f"{s}=40P01" in res)
+                r[(key, am)] = f"deadlock: {victims}" if dl and victims else res
         r["hot_h"], r["hot_c"] = _hot(dsn, "heap"), _hot(dsn, "pgcolumnar")
         print(f"note: the longest wait on one hot row: heap {r['hot_h']} ms, pgcolumnar {r['hot_c']} ms")
         for am in ("h", "p"):
@@ -341,7 +457,7 @@ def rlc(pgc_cluster):
         except psycopg.Error as exc:
             msg = str(exc)
             r["np"] = ("refused" if "cannot create PGC_POSTMASTER variables after startup" in msg
-                       or exc.sqlstate == "0A000" or "not supported" in msg else f"not refused: {msg.splitlines()[0]}")
+                       else f"not refused: {msg.splitlines()[0]}")
         yield r
     finally:
         cluster.stop()
@@ -356,7 +472,21 @@ def test_marks_setting(rlc, expect):
     expect.text(rlc["marks"], "16", "the unflushed-marks table is set to 16 entries")
 
 
-ALL = [(k, n, eh, ec) for k, n, eh, ec in NAP] + [(a[0], a[1], a[2], a[3]) for a in SCEN]
+def test_marks_minimum(rlc, expect):
+    expect.text(rlc["marks_min"], "1", "the unflushed-marks table has at least 1 entry: the setting's minimum is 1")
+
+
+def test_overflowed(rlc, expect):
+    expect.text(rlc["overflowed"], "at least 1", "the 100-row writer of that arm overflowed the 16-entry table at least once")
+
+
+MORE = [
+    ("keyshare", "a FOR KEY SHARE (an FK insert) does not wait for a running statement that updated the row's non-key column, and leaves no orphan",
+     "none|ok|0 orphans", "none|ok|0 orphans"),
+    ("subrb", "a row updated in a rolled-back block of a still-running statement is not locked: FOR SHARE NOWAIT succeeds",
+     "ok", "ok"),
+]
+ALL = ([(k, n, eh, ec) for k, n, eh, ec in NAP] + [(a[0], a[1], a[2], a[3]) for a in SCEN] + MORE)
 
 
 @pytest.mark.parametrize("arm", ALL, ids=[a[0] for a in ALL])
@@ -372,13 +502,23 @@ def test_pgcolumnar(rlc, expect, arm):
 
 
 def test_two_writers_heap_control(rlc, expect):
-    expect.text(rlc[("two", "heap")], "55P03,55P03",
-                "heap control: with two running statements filling the 16-entry table, FOR SHARE NOWAIT on each writer's row 90 is refused (55P03)")
+    expect.text(rlc[("two", "heap")], "55P03",
+                "heap control: with another writer's 16 marks filling the table, FOR SHARE NOWAIT on a second writer's row of another table is refused (55P03)")
 
 
 def test_two_writers(rlc, expect):
-    expect.text(rlc[("two", "pgcolumnar")], "55P03,55P03",
-                "with two running statements filling the 16-entry table, FOR SHARE NOWAIT on each writer's row 90 is refused (55P03)")
+    expect.text(rlc[("two", "pgcolumnar")], "55P03",
+                "with another writer's 16 marks filling the table, FOR SHARE NOWAIT on a second writer's row of another table is refused (55P03)")
+
+
+def test_esc_rewrite_heap_control(rlc, expect):
+    expect.text(rlc[("escrw", "heap")], "57014|ok:1490",
+                "heap control: while an escalated locker holds 1490 rows, a rewrite of its table waits for it")
+
+
+def test_esc_rewrite(rlc, expect):
+    expect.text(rlc[("escrw", "pgcolumnar")], "0|ok:1490",
+                "while an escalated locker holds 1490 rows, compact_rewrite skips its storage and rewrites no row group")
 
 
 def test_reclaim(rlc, expect):
@@ -409,8 +549,8 @@ def test_hot(rlc, expect):
     h, c = rlc["hot_h"], rlc["hot_c"]
     got = c
     if _ran(h) and _ran(c):
-        got = "within" if int(c) <= max(int(h) * 3, 100) else f"pgcolumnar {c} ms, heap {h} ms"
-    expect.text(got, "within", "8 workers locking one hot row for 10 s: no wait is longer than 3 times heap's longest, or 100 ms")
+        got = "within" if int(c) <= max(int(h) * 3, 1000) else f"pgcolumnar {c} ms, heap {h} ms"
+    expect.text(got, "within", "8 workers locking one hot row for 10 s: no wait is longer than 3 times heap's longest, or 1 s")
 
 
 def test_prepared_heap_control(rlc, expect):
@@ -431,7 +571,7 @@ def test_nopreload_premise(rlc, expect):
 
 def test_nopreload(rlc, expect):
     expect.text(rlc["np"], "refused",
-                "without shared_preload_libraries, FOR SHARE on a columnar table is refused: the library does not load, or 0A000")
+                "without shared_preload_libraries, FOR SHARE on a columnar table is refused: the library does not load")
 
 
 def _want(key, am):
@@ -485,3 +625,23 @@ def test_esc_heap_control(rlc, expect):
 def test_esc(rlc, expect):
     expect.text(rlc[("esc", "pgcolumnar")], _want("esc", "pgcolumnar"),
                 "documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here")
+
+
+def test_r2_heap_control(rlc, expect):
+    expect.text(rlc[("r2", "heap")], _want("r2", "heap"),
+                "heap control: documented: A locks 1000 rows, B locks 1500 others past the budget and waits for A, A locks 500 more, and both commit")
+
+
+def test_r2(rlc, expect):
+    expect.text(rlc[("r2", "pgcolumnar")], _want("r2", "pgcolumnar"),
+                "documented: A locks 1000 rows, B locks 1500 others past the budget and waits for A, A locks 500 more, and both commit")
+
+
+def test_dirty_heap_control(rlc, expect):
+    expect.text(rlc[("dirty", "heap")], "ok:5",
+                "heap control: documented: a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit gets 40001; heap returns the new row")
+
+
+def test_dirty(rlc, expect):
+    expect.text(rlc[("dirty", "pgcolumnar")], "40001",
+                "documented: a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit gets 40001; heap returns the new row")
