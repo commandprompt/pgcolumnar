@@ -14,7 +14,6 @@ arm says. PRIVATE CLUSTERS, two of them.
 """
 import pathlib
 import shutil
-import subprocess
 import tempfile
 import threading
 import time
@@ -43,9 +42,21 @@ DML = {
 }
 
 
+PUBFAIL = [0]
+
+
 def _pub(pub, arm, sql):
-    """sql on both tables of the pair, in one transaction, as the shell's pub()."""
-    _run(pub, f"BEGIN; {sql.format(t=arm + '_h')} {sql.format(t=arm + '_c')} COMMIT;")
+    """sql on both tables of the pair, in one transaction, as the shell's pub(). A
+    failure is counted, so it cannot pass as "both sides agree"."""
+    _pub_one(pub, f"BEGIN; {sql.format(t=arm + '_h')} {sql.format(t=arm + '_c')} COMMIT;")
+
+
+def _pub_one(pub, sql):
+    try:
+        with psycopg.connect(pub.dsn(), autocommit=True, connect_timeout=5) as c:
+            c.execute(sql)
+    except psycopg.Error:
+        PUBFAIL[0] += 1
 
 
 def _same(pub, sub, t):
@@ -58,7 +69,7 @@ def _same(pub, sub, t):
             f"subscriber {_q(sub, f'SELECT count(*) FROM {t}')} rows")
 
 
-def _lock(pub, sub, t):
+def _lock(pub, sub, t, subname):
     out = {}
 
     def hold():
@@ -73,11 +84,11 @@ def _lock(pub, sub, t):
     th = threading.Thread(target=hold, daemon=True)
     th.start()
     time.sleep(0.5)
-    _run(pub, f"UPDATE {t} SET v = 8 WHERE id = 5")
+    _pub_one(pub, f"UPDATE {t} SET v = 8 WHERE id = 5")
     time.sleep(2)
     held = _q(sub, f"SELECT v FROM {t} WHERE id = 5")
-    waited = _q(sub, "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid) "
-                     "WHERE a.backend_type LIKE 'logical replication%worker' AND NOT l.granted")
+    waited = _q(sub, "SELECT count(*) FROM pg_locks l WHERE NOT l.granted AND l.pid IN "
+                     f"(SELECT pid FROM pg_stat_subscription WHERE subname = '{subname}' AND pid IS NOT NULL)")
     th.join(30)
     if "err" in out:
         held = f"the local lock failed: {out['err']}"
@@ -86,14 +97,17 @@ def _lock(pub, sub, t):
     return f"{held}|{waited}|{_same(pub, sub, t)}"
 
 
-def _miss(sub, t):
+def _miss(pub, sub, t):
+    """-> "<rows with id 7>:<rows with id 9999>|the rest match or differ", as the shell's
+    missarm(): the whole table must equal the publisher's without row 7."""
     r = ""
     for _ in range(40):
         r = _q(sub, f"SELECT count(*) FILTER (WHERE id = 7) || ':' || count(*) FILTER (WHERE id = 9999) FROM {t}")
         if r == "0:1":
             break
         time.sleep(0.5)
-    return r
+    same = _q(sub, HASH.format(t=t)) == _q(pub, HASH.format(t=f"{t} WHERE id <> 7"))
+    return f"{r}|{'the rest match' if same else 'the rest differ'}"
 
 
 def _log_count(log, *needles):
@@ -122,13 +136,13 @@ def la(pgc_cluster):
         (work / "sub").mkdir()
         pub = Cluster(pgc_cluster.pg_config, "rla-pub", work / "pub", pub_port)
         pub.initdb()
-        _conf(work / "pub", "wal_level=logical", "max_wal_senders=10", "max_replication_slots=10",
+        _conf(work / "pub", "wal_level=logical", "max_wal_senders=30", "max_replication_slots=30",
               "max_locks_per_transaction=256")
         pub.start()
         sub = Cluster(pgc_cluster.pg_config, "rla-sub", work / "sub", sub_port)
         sub.initdb()
         _conf(work / "sub", "wal_level=logical", "max_locks_per_transaction=256",
-              "max_logical_replication_workers=8", "wal_retrieve_retry_interval=1s")
+              "max_logical_replication_workers=20", "max_worker_processes=32", "wal_retrieve_retry_interval=1s")
         sub.start()
         log = work / "sub" / "server.log"
         conninfo = f"host=127.0.0.1 port={pub.port} user=postgres dbname=postgres"
@@ -148,10 +162,12 @@ def la(pgc_cluster):
                 if s == "c":
                     _run(sub, f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
                 _run(pub, f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 3000) g")
+        # one subscription per columnar arm, so each arm is red for its own reason (C7)
         _run(pub, f"CREATE PUBLICATION p_h FOR TABLE {', '.join(a + '_h' for a in ARMS)}",
-             f"CREATE PUBLICATION p_c FOR TABLE {', '.join(a + '_c' for a in ARMS)}")
+             *[f"CREATE PUBLICATION p_c_{a} FOR TABLE {a}_c" for a in ARMS])
         _run(sub, f"CREATE SUBSCRIPTION s_h CONNECTION '{conninfo}' PUBLICATION p_h")
-        _run(sub, f"CREATE SUBSCRIPTION s_c CONNECTION '{conninfo}' PUBLICATION p_c")
+        for a in ARMS:
+            _run(sub, f"CREATE SUBSCRIPTION s_c_{a} CONNECTION '{conninfo}' PUBLICATION p_c_{a}")
         synced = "SELECT " + " + ".join(f"(SELECT (count(*) = 3000)::int FROM {a}_{s})"
                                         for a in ARMS for s in "hc")
         for _ in range(60):
@@ -159,15 +175,15 @@ def la(pgc_cluster):
                 break
             time.sleep(1)
         r["synced"] = _q(sub, synced)
-        ids = ", ".join(f"pgcolumnar.get_storage_id('{a}_c')" for a in ARMS)
-        groups = _q(sub, f"SELECT string_agg(DISTINCT n::text, ',') FROM (SELECT count(*) AS n FROM pgcolumnar.row_group "
-                         f"WHERE storage_id IN ({ids}) GROUP BY storage_id) s")
-        r["groups"] = groups.replace(",", " ") + " "
+        names = ", ".join(f"'{a}_c'" for a in ARMS)
+        r["groups"] = _q(sub, "SELECT count(*) FILTER (WHERE n = 3) || ' of ' || count(*) FROM (SELECT (SELECT count(*) "
+                              "FROM pgcolumnar.row_group g WHERE g.storage_id = pgcolumnar.get_storage_id(t)) AS n "
+                              f"FROM unnest(ARRAY[{names}]::regclass[]) t) s")
         for a in ("upd", "del", "key", "two", "full"):
             for sql in DML[a]:
                 _pub(pub, a, sql)
             r[(a, "h")], r[(a, "c")] = _same(pub, sub, f"{a}_h"), _same(pub, sub, f"{a}_c")
-        r[("lock", "h")], r[("lock", "c")] = _lock(pub, sub, "lock_h"), _lock(pub, sub, "lock_c")
+        r[("lock", "h")], r[("lock", "c")] = _lock(pub, sub, "lock_h", "s_h"), _lock(pub, sub, "lock_c", "s_c_lock")
         _pub(pub, "cache", "UPDATE {t} SET v = 9 WHERE id = 1;")
         _same(pub, sub, "cache_c")
         _pub(pub, "cache", "TRUNCATE {t}; INSERT INTO {t} SELECT g, 0 FROM generate_series(2, 3001) g;")
@@ -176,13 +192,17 @@ def la(pgc_cluster):
         _run(sub, "DELETE FROM miss_h WHERE id = 7; DELETE FROM miss_c WHERE id = 7;")
         _pub(pub, "miss", "UPDATE {t} SET v = 3 WHERE id = 7;")
         _pub(pub, "miss", "INSERT INTO {t} VALUES (9999, 1);")
-        r[("miss", "h")], r[("miss", "c")] = _miss(sub, "miss_h"), _miss(sub, "miss_c")
-        r["apply errors"] = str(subprocess.run(
-            ["grep", "-c", r"ERROR:.*logical replication\|ERROR:.*row lock", str(log)],
-            capture_output=True, text=True).stdout.strip() or "0")
+        r[("miss", "h")], r[("miss", "c")] = _miss(pub, sub, "miss_h"), _miss(pub, sub, "miss_c")
+        # apply_error_count counts every apply error, whatever its text (C6)
+        applyerr = "SELECT coalesce(sum(apply_error_count), 0) FROM pg_stat_subscription_stats WHERE subname"
+        r["pubfail"] = f"{PUBFAIL[0]} failed"
+        r["apply errors h"] = _q(sub, f"{applyerr} = 's_h'")
+        r["apply errors"] = _q(sub, f"{applyerr} LIKE 's\\_c\\_%'")
         r["crashes"] = _log_count(log, "terminated by signal")
         _run(sub, "DROP SUBSCRIPTION s_h")
-        _run(sub, "ALTER SUBSCRIPTION s_c DISABLE", "ALTER SUBSCRIPTION s_c SET (slot_name = NONE)", "DROP SUBSCRIPTION s_c")
+        for a in ARMS:
+            _run(sub, f"ALTER SUBSCRIPTION s_c_{a} DISABLE", f"ALTER SUBSCRIPTION s_c_{a} SET (slot_name = NONE)",
+                 f"DROP SUBSCRIPTION s_c_{a}")
         yield r
     finally:
         for c in (sub, pub):
@@ -215,7 +235,7 @@ def test_apply_premise_synced(la, expect):
 
 def test_apply_premise_groups(la, expect):
     if _runnable(la, expect):
-        expect.text(la["groups"], "3 ", "premise: each columnar table on the subscriber holds three row groups")
+        expect.text(la["groups"], "8 of 8", "premise: each of the 8 columnar tables on the subscriber holds three row groups")
 
 
 @pytest.mark.parametrize("arm", PAIRS, ids=[p[0] for p in PAIRS])
@@ -244,19 +264,29 @@ def test_apply_lock(la, expect):
 
 def test_apply_miss_heap_control(la, expect):
     if _runnable(la, expect):
-        expect.text(la[("miss", "h")], "0:1",
+        expect.text(la[("miss", "h")], "0:1|the rest match",
                     "heap control: an applied UPDATE of a row the subscriber deleted is skipped, and the next INSERT arrives")
 
 
 def test_apply_miss(la, expect):
     if _runnable(la, expect):
-        expect.text(la[("miss", "c")], "0:1",
+        expect.text(la[("miss", "c")], "0:1|the rest match",
                     "an applied UPDATE of a row the subscriber deleted is skipped, and the next INSERT arrives")
+
+
+def test_apply_premise_published(la, expect):
+    if _runnable(la, expect):
+        expect.text(la["pubfail"], "0 failed", "premise: every change the publisher made committed")
+
+
+def test_apply_no_error_heap_control(la, expect):
+    if _runnable(la, expect):
+        expect.text(la["apply errors h"], "0", "heap control: the heap subscription had no apply error")
 
 
 def test_apply_no_error(la, expect):
     if _runnable(la, expect):
-        expect.text(la["apply errors"], "0", "the columnar subscription logged no apply error")
+        expect.text(la["apply errors"], "0", "the columnar subscriptions had no apply error")
 
 
 def test_apply_no_crash(la, expect):

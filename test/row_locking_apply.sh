@@ -19,8 +19,8 @@
 
 set -uo pipefail
 PGC_EXTRA_CONF="${PGC_EXTRA_CONF:-}wal_level=logical
-max_wal_senders=10
-max_replication_slots=10
+max_wal_senders=30
+max_replication_slots=30
 max_locks_per_transaction=256"
 export PGC_EXTRA_CONF
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -45,7 +45,7 @@ if [ "$SUB_PORT" = 0 ]; then
 	pgc_summary; exit 0
 fi
 pgc_pg "initdb -U postgres -D '$SUB_DIR' -A trust" >/dev/null 2>&1
-pgc_pg "printf 'port=%s\nlisten_addresses=%s\nwal_level=logical\nmax_locks_per_transaction=256\nshared_preload_libraries=%s\nmax_logical_replication_workers=8\nwal_retrieve_retry_interval=1s\n' \
+pgc_pg "printf 'port=%s\nlisten_addresses=%s\nwal_level=logical\nmax_locks_per_transaction=256\nshared_preload_libraries=%s\nmax_logical_replication_workers=20\nmax_worker_processes=32\nwal_retrieve_retry_interval=1s\n' \
 	'$SUB_PORT' \"'127.0.0.1'\" \"'pgcolumnar'\" >> '$SUB_DIR/postgresql.conf'"
 pgc_pg "pg_ctl -D '$SUB_DIR' -l '$SUB_LOG' start -w" >/dev/null 2>&1
 sub_cleanup() {
@@ -76,18 +76,22 @@ for a in $ARMS; do
 		psql_run "INSERT INTO ${a}_$s SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
 	done
 done
-psql_run "CREATE PUBLICATION p_h FOR TABLE $(for a in $ARMS; do printf '%s_h,' "$a"; done | sed 's/,$//');
-          CREATE PUBLICATION p_c FOR TABLE $(for a in $ARMS; do printf '%s_c,' "$a"; done | sed 's/,$//');" >/dev/null
+# The heap tables share one subscription. Each columnar table has its own, so an arm
+# whose apply stops cannot stall the arms after it: each arm is red for its own reason
+# (#2095 review C7).
+psql_run "CREATE PUBLICATION p_h FOR TABLE $(for a in $ARMS; do printf '%s_h,' "$a"; done | sed 's/,$//');" >/dev/null
+for a in $ARMS; do psql_run "CREATE PUBLICATION p_c_$a FOR TABLE ${a}_c;" >/dev/null; done
 CONN="host=127.0.0.1 port=$PGC_PORT user=postgres dbname=$PGC_DB"
 SUB "CREATE SUBSCRIPTION s_h CONNECTION '$CONN' PUBLICATION p_h;" >/dev/null
-SUB "CREATE SUBSCRIPTION s_c CONNECTION '$CONN' PUBLICATION p_c;" >/dev/null
+for a in $ARMS; do SUB "CREATE SUBSCRIPTION s_c_$a CONNECTION '$CONN' PUBLICATION p_c_$a;" >/dev/null; done
 synced() {	# synced -> how many of the 16 tables hold their 3000 rows
 	SUB "SELECT ($(for a in $ARMS; do for s in h c; do printf "(SELECT (count(*) = 3000)::int FROM %s_%s)+" "$a" "$s"; done; done) 0)"
 }
 for _ in $(seq 1 60); do [ "$(synced)" = 16 ] && break; sleep 1; done
 check "premise: the initial sync copied 3000 rows into every table, heap and columnar" "$(synced)" "16"
-check "premise: each columnar table on the subscriber holds three row groups" \
-	"$(SUB "SELECT string_agg(n::text, ',') FROM (SELECT count(*) AS n FROM pgcolumnar.row_group WHERE storage_id IN ($(for a in $ARMS; do printf "pgcolumnar.get_storage_id('%s_c')," "$a"; done | sed 's/,$//')) GROUP BY storage_id) s" | tr ',' '\n' | sort -u | tr '\n' ' ')" "3 "
+# Each of the 8 storages by name, so a table with no row group counts against it.
+check "premise: each of the 8 columnar tables on the subscriber holds three row groups" \
+	"$(SUB "SELECT count(*) FILTER (WHERE n = 3) || ' of ' || count(*) FROM (SELECT (SELECT count(*) FROM pgcolumnar.row_group g WHERE g.storage_id = pgcolumnar.get_storage_id(t)) AS n FROM unnest(ARRAY[$(for a in $ARMS; do printf "'%s_c'," "$a"; done | sed 's/,$//')]::regclass[]) t) s")" "8 of 8"
 
 HASH="SELECT coalesce(md5(string_agg(id || ':' || v, ',' ORDER BY id, v)), 'empty') FROM %s"
 # same T -> yes once the subscriber's T holds the publisher's rows, else the counts
@@ -101,8 +105,10 @@ same() {
 	done
 	echo "no: publisher $(q "SELECT count(*) FROM $1") rows, subscriber $(SUB "SELECT count(*) FROM $1") rows"
 }
-# pub ARM SQL: SQL with %s for the table, on both tables of the pair, in one transaction
-pub() { psql_run "BEGIN; ${2//%s/${1}_h} ${2//%s/${1}_c} COMMIT;" >/dev/null 2>&1; }
+# pub ARM SQL: SQL with %s for the table, on both tables of the pair, in one
+# transaction. A failure is counted, so it cannot pass as "both sides agree".
+PUBFAIL=0
+pub() { psql_run "BEGIN; ${2//%s/${1}_h} ${2//%s/${1}_c} COMMIT;" >/dev/null 2>&1 || PUBFAIL=$((PUBFAIL + 1)); }
 pair() {	# pair NAME ARM: the heap control, then the columnar check
 	check "heap control: $1" "$(same "${2}_h")" "yes"
 	check "$1" "$(same "${2}_c")" "yes"
@@ -121,28 +127,31 @@ pair "with REPLICA IDENTITY FULL and no index, an applied UPDATE and DELETE reac
 
 # lock: a subscriber session holds FOR UPDATE on row 5 of both tables for 4 s while the
 # publisher updates it. The apply worker must wait, then apply once the session ends.
-lockarm() {	# lockarm T -> "<row held while locked>|<apply worker waited>|<same>"
-	local t="$1" pid held waited
+lockarm() {	# lockarm T SUB -> "<row held while locked>|<SUB's apply worker waited>|<same>"
+	local t="$1" sub="$2" pid held waited
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$SUB_PORT" -U postgres -d postgres -qAtX \
 		-c "BEGIN; SELECT v FROM $t WHERE id = 5 FOR UPDATE; SELECT pg_sleep(4); ROLLBACK;" >"$PGC_WORKDIR/lk_$t.out" 2>&1 &
 	pid=$!
 	sleep 0.5
-	psql_run "UPDATE $t SET v = 8 WHERE id = 5;" >/dev/null 2>&1
+	psql_run "UPDATE $t SET v = 8 WHERE id = 5;" >/dev/null 2>&1 || PUBFAIL=$((PUBFAIL + 1))
 	sleep 2
 	held="$(SUB "SELECT v FROM $t WHERE id = 5")"
-	waited="$(SUB "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
-	               WHERE a.backend_type LIKE 'logical replication%worker' AND NOT l.granted")"
+	waited="$(SUB "SELECT count(*) FROM pg_locks l WHERE NOT l.granted
+	               AND l.pid IN (SELECT pid FROM pg_stat_subscription WHERE subname = '$sub' AND pid IS NOT NULL)")"
 	wait "$pid"
 	grep -q '^ERROR' "$PGC_WORKDIR/lk_$t.out" && held="the local lock failed: $(sed -n 's/^ERROR: *//p' "$PGC_WORKDIR/lk_$t.out" | head -1)"
 	echo "$([ "$held" = 0 ] && echo held || echo "$held")|$([ "${waited:-0}" -gt 0 ] && echo waited || echo "did not wait")|$(same "$t")"
 }
-check "heap control: the apply worker waits for a subscriber session's FOR UPDATE, then applies the UPDATE" "$(lockarm lock_h)" "held|waited|yes"
-check "the apply worker waits for a subscriber session's FOR UPDATE, then applies the UPDATE" "$(lockarm lock_c)" "held|waited|yes"
+check "heap control: the apply worker waits for a subscriber session's FOR UPDATE, then applies the UPDATE" "$(lockarm lock_h s_h)" "held|waited|yes"
+check "the apply worker waits for a subscriber session's FOR UPDATE, then applies the UPDATE" "$(lockarm lock_c s_c_lock)" "held|waited|yes"
 
-# cache: the publisher fetches row 1, truncates and reloads, so the same row number on the
-# subscriber's new storage holds key 2, then moves key 2 to 1. The apply worker updates
-# without the executor's fetch of the old version, so a row cache keyed without the
-# relfilenode would hit here (the cache mutant from the batch 1 review).
+# cache: the publisher updates row 1, truncates and reloads, so the same row number on
+# the subscriber's new storage holds key 2, then moves key 2 to 1. This pins that the
+# applied key UPDATE changes the right row after a reload. It does not kill the cache
+# mutant from the batch 1 review: the apply path never calls tuple_fetch_row_version,
+# where the design fills its key cache, and a stale hit would change only the lock mode
+# and key_updated, which no data check sees (#2095 review C4). That killer comes with
+# the code, in batch 4.
 pub cache "UPDATE %s SET v = 9 WHERE id = 1;"
 same cache_c >/dev/null
 pub cache "TRUNCATE %s; INSERT INTO %s SELECT g, 0 FROM generate_series(2, 3001) g;"
@@ -154,23 +163,31 @@ pair "after TRUNCATE and a reload, an applied key UPDATE changes the right row" 
 SUB "DELETE FROM miss_h WHERE id = 7; DELETE FROM miss_c WHERE id = 7;" >/dev/null
 pub miss "UPDATE %s SET v = 3 WHERE id = 7;"
 pub miss "INSERT INTO %s VALUES (9999, 1);"
+# missarm T -> "<rows with id 7>:<rows with id 9999>|<every other row matches>": the
+# whole table must equal the publisher's without row 7, so an UPDATE applied to the
+# wrong row fails too (#2095 review C8).
 missarm() {
-	local i r
+	local i r p s
 	for i in $(seq 1 40); do
 		r="$(SUB "SELECT count(*) FILTER (WHERE id = 7) || ':' || count(*) FILTER (WHERE id = 9999) FROM $1")"
 		[ "$r" = "0:1" ] && break
 		sleep 0.5
 	done
-	echo "$r"
+	p="$(q "$(printf "$HASH" "$1 WHERE id <> 7")")"
+	s="$(SUB "$(printf "$HASH" "$1")")"
+	echo "$r|$([ "$s" = "$p" ] && echo 'the rest match' || echo 'the rest differ')"
 }
-check "heap control: an applied UPDATE of a row the subscriber deleted is skipped, and the next INSERT arrives" "$(missarm miss_h)" "0:1"
-check "an applied UPDATE of a row the subscriber deleted is skipped, and the next INSERT arrives" "$(missarm miss_c)" "0:1"
+check "heap control: an applied UPDATE of a row the subscriber deleted is skipped, and the next INSERT arrives" "$(missarm miss_h)" "0:1|the rest match"
+check "an applied UPDATE of a row the subscriber deleted is skipped, and the next INSERT arrives" "$(missarm miss_c)" "0:1|the rest match"
 
-check "the columnar subscription logged no apply error" \
-	"$(pgc_pg "grep -c 'ERROR:.*logical replication\|ERROR:.*row lock' '$SUB_LOG'" 2>/dev/null | head -1)" "0"
+# apply_error_count counts every apply error, whatever its text (#2095 review C6).
+APPLYERR="SELECT coalesce(sum(apply_error_count), 0) FROM pg_stat_subscription_stats WHERE subname"
+check "premise: every change the publisher made committed" "$PUBFAIL failed" "0 failed"
+check "heap control: the heap subscription had no apply error" "$(SUB "$APPLYERR = 's_h'")" "0"
+check "the columnar subscriptions had no apply error" "$(SUB "$APPLYERR LIKE 's\_c\_%'")" "0"
 check "no backend was terminated by a signal on the subscriber" \
 	"$(pgc_pg "grep -c 'terminated by signal' '$SUB_LOG'" 2>/dev/null | head -1)" "0"
 
 SUB "DROP SUBSCRIPTION s_h;" >/dev/null 2>&1
-SUB "ALTER SUBSCRIPTION s_c DISABLE; ALTER SUBSCRIPTION s_c SET (slot_name = NONE); DROP SUBSCRIPTION s_c;" >/dev/null 2>&1
+for a in $ARMS; do SUB "ALTER SUBSCRIPTION s_c_$a DISABLE; ALTER SUBSCRIPTION s_c_$a SET (slot_name = NONE); DROP SUBSCRIPTION s_c_$a;" >/dev/null 2>&1; done
 pgc_summary

@@ -263,12 +263,19 @@ twowriters() {
 	local am="$1" t r
 	t="tw${N}_${am:0:1}"
 	fresh "${t}x" "$am"; fresh "${t}y" "$am"
+	local twused twov0
 	bgw "y$N" "BEGIN; $(printf "$SLEEPUP" "${t}y" 1 16 6) ROLLBACK;"
 	[ "$(asleep "y$N")" = yes ] || { wait "${BGW[y$N]}"; echo "writer Y never slept: $(head -1 "$W/bg_y$N.out")"; return; }
+	twused="$(q "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")"
+	twov0="$(q "$OVQ")"
 	bgw "x$N" "BEGIN; $(printf "$SLEEPUP" "${t}x" 1 1 4) ROLLBACK;"
 	[ "$(asleep "x$N")" = yes ] || { wait "${BGW[x$N]}" "${BGW[y$N]}"; echo "writer X never slept: $(head -1 "$W/bg_x$N.out")"; return; }
 	r="$(q_state "SELECT v FROM ${t}x WHERE id = 1 FOR SHARE NOWAIT")"
 	wait "${BGW[x$N]}" "${BGW[y$N]}"
+	if [ "$am" = pgcolumnar ]; then
+		local twov1; twov1="$(q "$OVQ")"
+		echo "in use=${twused:-none} overflows=$(( ${twov1:-0} - ${twov0:-0} ))$([ -z "$twused" ] && echo ' (no usage function)')" > "$W/tw_usage"
+	fi
 	echo "$r"
 }
 # q_state SQL -> the SQLSTATE of its first error, or ok
@@ -278,8 +285,11 @@ q_state() {
 		-qAtX -v VERBOSITY=sqlstate -c "$1" 2>&1)"
 	if grep -q '^ERROR' <<<"$out"; then sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1; else echo ok; fi
 }
+OVQ="SELECT overflow_flushes FROM pgcolumnar.row_lock_mark_usage()"
 both1 "with another writer's 16 marks filling the table, FOR SHARE NOWAIT on a second writer's row of another table is refused (55P03)" \
 	"55P03" twowriters
+check "writer Y's 16 marks fill the 16-entry table, and writer X's mark overflows it once" \
+	"$(cat "$W/tw_usage" 2>/dev/null || echo 'not measured')" "in use=16 overflows=1"
 
 # reclaim: W1 updates 10 rows in a sleeping statement and is terminated; then W2
 # updates 10 rows in one. W1's entries must be gone, not overflowed. A terminated
@@ -345,20 +355,23 @@ N=$((N + 1)); check "heap control: documented: a READ COMMITTED FOR UPDATE whose
 N=$((N + 1)); check "documented: a READ COMMITTED FOR UPDATE whose snapshot predates the writer's commit gets 40001; heap returns the new row" \
 	"$(dirty pgcolumnar)" "40001"
 
-# subrb AM: one statement updates row 1 inside a block that raises, so that
-# subtransaction rolls back, then sleeps 3 s. Its mark, if any, names the aborted
-# subtransaction, so FOR SHARE NOWAIT on row 1 during the sleep succeeds.
+# subrb AM: one statement's nested UPDATE of row 1 fails itself (division by zero in
+# its RETURNING), so it never reaches its ExecutorEnd and its mark is never flushed
+# to the catalog. Its subtransaction rolls back, and the statement sleeps 3 s. The
+# mark in the table names the aborted subtransaction, so FOR SHARE NOWAIT on row 1
+# during the sleep succeeds. A table entry that stored the top-level xid would give
+# 55P03.
 subrb() {
 	local am="$1" t r
 	t="sb${N}_${am:0:1}"
 	fresh "$t" "$am"
-	bgw "u$N" "DO \$\$ BEGIN BEGIN UPDATE $t SET v = 5 WHERE id = 1; RAISE EXCEPTION 'rl'; EXCEPTION WHEN raise_exception THEN NULL; END; PERFORM pg_sleep(3); END \$\$;"
+	bgw "u$N" "DO \$\$ DECLARE x int; BEGIN BEGIN UPDATE $t SET v = 5 WHERE id = 1 RETURNING 1 / (v - v) INTO x; EXCEPTION WHEN division_by_zero THEN NULL; END; PERFORM pg_sleep(3); END \$\$;"
 	[ "$(asleep "u$N")" = yes ] || { wait "${BGW[u$N]}"; echo "the statement never slept: $(head -1 "$W/bg_u$N.out")"; return; }
 	r="$(q_state "SELECT v FROM $t WHERE id = 1 FOR SHARE NOWAIT")"
 	wait "${BGW[u$N]}"
 	echo "$r"
 }
-both1 "a row updated in a rolled-back block of a still-running statement is not locked: FOR SHARE NOWAIT succeeds" \
+both1 "a row updated by a failed statement in a rolled-back block of a still-running statement is not locked: FOR SHARE NOWAIT succeeds" \
 	"ok" subrb
 
 # ---- R1, R2: past the budget ------------------------------------------------------------
@@ -454,13 +467,14 @@ steps() {
 	for s in a b c; do st="$(since "$s" "s$N$s")"; st="${st%%$'\n'*}"; r="$r $s=${st%%:*}"; done
 	echo "${r# }"
 }
-# dl RESULT -> "deadlock: <the sessions that got 40P01>", else the result. The
-# victim is the session that began to wait first: its deadlock_timeout ends first,
-# and the deadlock detector cancels the waiter that runs it.
+# dl RESULT -> "deadlock: one session" when exactly one session got 40P01, else the
+# result. The victim depends on timing: the first waiter checks once, at its
+# deadlock_timeout, and a cycle that closes after that cancels the session that
+# closed it. So only the count is pinned.
 dl() {
-	local v
-	v="$(grep -o '[abc]=40P01' <<<"$1" | cut -c1 | tr -d '\n')"
-	[ -n "$v" ] && echo "deadlock: $v" || echo "$1"
+	local n
+	n="$(grep -o '[abc]=40P01' <<<"$1" | wc -l)"
+	case "$n" in 0) echo "$1" ;; 1) echo "deadlock: one session" ;; *) echo "deadlock: $n sessions" ;; esac
 }
 stepsdl() { dl "$(steps "$@")"; }
 N=$((N + 1)); check "heap control: while one locker waits for a busy row, FOR NO KEY UPDATE of another row does not wait" \
@@ -475,29 +489,29 @@ R4S=("a:$U1" "b:SELECT v FROM %s WHERE id = 2 FOR UPDATE;" "a&:SELECT v FROM %s 
 N=$((N + 1)); check "heap control: documented: A updates row 1, B locks row 2, A waits for row 2, B updates row 3 of the same group: no deadlock on heap, 40P01 here" \
 	"$(stepsdl heap "${R4S[@]}")" "a=ok b=ok c=ok"
 N=$((N + 1)); check "documented: A updates row 1, B locks row 2, A waits for row 2, B updates row 3 of the same group: no deadlock on heap, 40P01 here" \
-	"$(stepsdl pgcolumnar "${R4S[@]}")" "deadlock: a"
+	"$(stepsdl pgcolumnar "${R4S[@]}")" "deadlock: one session"
 UPS=("b:UPDATE %s SET v = 5 WHERE id = 2;" "a:$LK FOR SHARE;" "b&:$U1" "a:UPDATE %s SET v = 6 WHERE id = 1;")
 N=$((N + 1)); check "heap control: documented: A takes FOR SHARE on row 1 and then updates it while B, a writer of the group, waits for row 1: no deadlock on heap, 40P01 here" \
 	"$(stepsdl heap "${UPS[@]}")" "a=ok b=ok c=ok"
 N=$((N + 1)); check "documented: A takes FOR SHARE on row 1 and then updates it while B, a writer of the group, waits for row 1: no deadlock on heap, 40P01 here" \
-	"$(stepsdl pgcolumnar "${UPS[@]}")" "deadlock: b"
+	"$(stepsdl pgcolumnar "${UPS[@]}")" "deadlock: one session"
 ESC=("b:SELECT v FROM %s WHERE id = 3000 FOR UPDATE;" "c&:SELECT count(*) FROM (SELECT 1 FROM %s WHERE id >= 1500 FOR UPDATE) s;" "b:$LK FOR UPDATE;")
 N=$((N + 1)); check "heap control: documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here" \
 	"$(stepsdl heap "${ESC[@]}")" "a=ok b=ok c=ok"
 N=$((N + 1)); check "documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here" \
-	"$(stepsdl pgcolumnar "${ESC[@]}")" "deadlock: c"
+	"$(stepsdl pgcolumnar "${ESC[@]}")" "deadlock: one session"
 
-# R2 overlapping: A locks 1000 rows, below the budget. B locks 1500 others and
-# escalates past it, so under the gate design B waits for A. A then locks 500 more,
-# and both commit. Under the rejected upgrade design, A's escalation and B's
-# deadlock. On heap nobody waits.
+# R2 overlapping: A locks 1000 rows, below the budget, so it holds no gate lock. B
+# locks 1500 others and escalates at once, without waiting. A's next 500 rows then
+# queue on the gate B holds, so A waits for B, and both commit. Under the rejected
+# upgrade design B deadlocks instead. On heap nobody waits.
 R2A1="SELECT count(*) FROM (SELECT 1 FROM %s WHERE id BETWEEN 1501 AND 2500 FOR UPDATE) s;"
 R2B="SELECT count(*) FROM (SELECT 1 FROM %s WHERE id <= 1500 FOR UPDATE) s;"
 R2A2="SELECT count(*) FROM (SELECT 1 FROM %s WHERE id BETWEEN 2501 AND 3000 FOR UPDATE) s;"
-N=$((N + 1)); check "heap control: documented: A locks 1000 rows, B locks 1500 others past the budget and waits for A, A locks 500 more, and both commit" \
+N=$((N + 1)); check "heap control: documented: A locks 1000 rows, B locks 1500 others past the budget without waiting, A's next 500 wait for B, and both commit" \
 	"$(stepsdl heap "a:$R2A1" "b:$R2B" "a:$R2A2")" "a=ok b=ok c=ok"
-N=$((N + 1)); check "documented: A locks 1000 rows, B locks 1500 others past the budget and waits for A, A locks 500 more, and both commit" \
-	"$(stepsdl pgcolumnar "a:$R2A1" "b&:$R2B" "a:$R2A2")" "a=ok b=ok c=ok"
+N=$((N + 1)); check "documented: A locks 1000 rows, B locks 1500 others past the budget without waiting, A's next 500 wait for B, and both commit" \
+	"$(stepsdl pgcolumnar "a:$R2A1" "b:$R2B" "a&:$R2A2")" "a=ok b=ok c=ok"
 
 # ---- F: fairness on one hot row ---------------------------------------------------------
 psql_run "CREATE OR REPLACE PROCEDURE rl_hot(t regclass, worker int) LANGUAGE plpgsql AS \$\$

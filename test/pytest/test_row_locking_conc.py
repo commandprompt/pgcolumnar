@@ -80,23 +80,23 @@ STEPS = [
      "a=ok b=ok c=ok", "a=ok b=ok c=ok", True,
      [("b", f"{LK} FOR UPDATE;"), ("c&", f"{LK} FOR UPDATE;"), ("b", "SELECT v FROM {t} WHERE id = 500 FOR UPDATE;")]),
     ("r4", "documented: A updates row 1, B locks row 2, A waits for row 2, B updates row 3 of the same group: no deadlock on heap, 40P01 here",
-     "a=ok b=ok c=ok", "deadlock: a", True,
+     "a=ok b=ok c=ok", "deadlock: one session", True,
      [("a", U1), ("b", "SELECT v FROM {t} WHERE id = 2 FOR UPDATE;"), ("a&", "SELECT v FROM {t} WHERE id = 2 FOR UPDATE;"),
       ("b", "UPDATE {t} SET v = 5 WHERE id = 3;")]),
     ("ups", "documented: A takes FOR SHARE on row 1 and then updates it while B, a writer of the group, waits for row 1: no deadlock on heap, 40P01 here",
-     "a=ok b=ok c=ok", "deadlock: b", True,
+     "a=ok b=ok c=ok", "deadlock: one session", True,
      [("b", "UPDATE {t} SET v = 5 WHERE id = 2;"), ("a", f"{LK} FOR SHARE;"), ("b&", U1),
       ("a", "UPDATE {t} SET v = 6 WHERE id = 1;")]),
     ("esc", "documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here",
-     "a=ok b=ok c=ok", "deadlock: c", True,
+     "a=ok b=ok c=ok", "deadlock: one session", True,
      [("b", "SELECT v FROM {t} WHERE id = 3000 FOR UPDATE;"),
       ("c&", "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id >= 1500 FOR UPDATE) s;"), ("b", f"{LK} FOR UPDATE;")]),
-    # R2 overlapping: under the gate design B waits for A; under the rejected upgrade
-    # design the two deadlock. On heap nobody waits.
-    ("r2", "documented: A locks 1000 rows, B locks 1500 others past the budget and waits for A, A locks 500 more, and both commit",
+    # R2 overlapping: A holds no gate lock below the budget, so B escalates without
+    # waiting; A's next rows queue on B's gate. Under the upgrade design B deadlocks.
+    ("r2", "documented: A locks 1000 rows, B locks 1500 others past the budget without waiting, A's next 500 wait for B, and both commit",
      "a=ok b=ok c=ok", "a=ok b=ok c=ok", True,
      {"heap": [("a", R2A1), ("b", R2B), ("a", R2A2)],
-      "pgcolumnar": [("a", R2A1), ("b&", R2B), ("a", R2A2)]}),
+      "pgcolumnar": [("a", R2A1), ("b", R2B), ("a&", R2A2)]}),
 ]
 
 
@@ -168,6 +168,10 @@ def _nap(dsn, t, am, row, asql, apre, lo=1, hi=100):
         watch.close()
 
 
+OVQ = "SELECT overflow_flushes FROM pgcolumnar.row_lock_mark_usage()"
+USAGE = {}
+
+
 def _twowriters(dsn, t, am):
     """Y updates exactly 16 rows of one table in a sleeping statement, filling the
     16-entry table; X updates one row of another table in one. FOR SHARE NOWAIT on X's
@@ -179,6 +183,8 @@ def _twowriters(dsn, t, am):
     if not _asleep(dsn, f"{t}y"):
         y.join(60)
         return f"writer Y never slept: {errs.get(f'{t}y', '')}"
+    used = rl1._read(dsn, "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")
+    ov0 = rl1._read(dsn, OVQ)
     x = _bg(dsn, f"{t}x", [SLEEPUP.format(t=f"{t}x", lo=1, hi=1, s=4), "ROLLBACK"], errs)
     if not _asleep(dsn, f"{t}x"):
         x.join(60)
@@ -187,6 +193,10 @@ def _twowriters(dsn, t, am):
     r = _state(dsn, f"SELECT v FROM {t}x WHERE id = 1 FOR SHARE NOWAIT")
     x.join(60)
     y.join(60)
+    if am == "pgcolumnar":
+        ov1 = rl1._read(dsn, OVQ)
+        tail = "" if used else " (no usage function)"
+        USAGE["tw"] = f"in use={used or 'none'} overflows={int(ov1 or 0) - int(ov0 or 0)}{tail}"
     return r
 
 
@@ -238,8 +248,9 @@ def _subrb(dsn, t, am):
     NOWAIT on row 1 during the sleep -> its outcome"""
     rl1._fresh(dsn, t, am)
     errs = {}
-    w = _bg(dsn, t, [f"DO $$ BEGIN BEGIN UPDATE {t} SET v = 5 WHERE id = 1; RAISE EXCEPTION 'rl'; "
-                     "EXCEPTION WHEN raise_exception THEN NULL; END; PERFORM pg_sleep(3); END $$"], errs)
+    # the nested UPDATE fails itself, so it never reaches ExecutorEnd's flush
+    w = _bg(dsn, t, [f"DO $$ DECLARE x int; BEGIN BEGIN UPDATE {t} SET v = 5 WHERE id = 1 RETURNING 1 / (v - v) INTO x; "
+                     "EXCEPTION WHEN division_by_zero THEN NULL; END; PERFORM pg_sleep(3); END $$"], errs)
     if not _asleep(dsn, t):
         w.join(60)
         return f"the statement never slept: {errs.get(t, '')}"
@@ -416,6 +427,7 @@ def rlc(pgc_cluster):
                 r["overflowed"] = "no usage function" if ov1 == "" else ("at least 1" if d >= 1 else f"{d} overflow flushes")
         for am in ("heap", "pgcolumnar"):
             r[("two", am)] = _twowriters(dsn, f"tw_{am[0]}", am)
+        r["tw_usage"] = USAGE.get("tw", "not measured")
         r["reclaim"] = _reclaim(dsn)
         for am in ("heap", "pgcolumnar"):
             r[("keyshare", am)] = _keyshare(dsn, f"ks_{am[0]}", am)
@@ -431,9 +443,10 @@ def rlc(pgc_cluster):
         for key, _n, _eh, _ec, dl, steps in STEPS:
             for am in ("heap", "pgcolumnar"):
                 res = _steps(dsn, f"{key}_{am[0]}", am, steps[am] if isinstance(steps, dict) else steps)
-                # the victim: the session that began to wait first, as the shell's dl()
-                victims = "".join(s for s in "abc" if f"{s}=40P01" in res)
-                r[(key, am)] = f"deadlock: {victims}" if dl and victims else res
+                # only the count of victims, as the shell's dl(): which session dies
+                # depends on timing
+                n = sum(f"{s}=40P01" in res for s in "abc")
+                r[(key, am)] = res if not dl or n == 0 else ("deadlock: one session" if n == 1 else f"deadlock: {n} sessions")
         r["hot_h"], r["hot_c"] = _hot(dsn, "heap"), _hot(dsn, "pgcolumnar")
         print(f"note: the longest wait on one hot row: heap {r['hot_h']} ms, pgcolumnar {r['hot_c']} ms")
         for am in ("h", "p"):
@@ -485,7 +498,7 @@ def test_overflowed(rlc, expect):
 MORE = [
     ("keyshare", "a FOR KEY SHARE (an FK insert) does not wait for a running statement that updated the row's non-key column, and leaves no orphan",
      "none|ok|0 orphans", "none|ok|0 orphans"),
-    ("subrb", "a row updated in a rolled-back block of a still-running statement is not locked: FOR SHARE NOWAIT succeeds",
+    ("subrb", "a row updated by a failed statement in a rolled-back block of a still-running statement is not locked: FOR SHARE NOWAIT succeeds",
      "ok", "ok"),
 ]
 ALL = ([(k, n, eh, ec) for k, n, eh, ec in NAP] + [(a[0], a[1], a[2], a[3]) for a in SCEN] + MORE)
@@ -511,6 +524,11 @@ def test_two_writers_heap_control(rlc, expect):
 def test_two_writers(rlc, expect):
     expect.text(rlc[("two", "pgcolumnar")], "55P03",
                 "with another writer's 16 marks filling the table, FOR SHARE NOWAIT on a second writer's row of another table is refused (55P03)")
+
+
+def test_two_writers_usage(rlc, expect):
+    expect.text(rlc["tw_usage"], "in use=16 overflows=1",
+                "writer Y's 16 marks fill the 16-entry table, and writer X's mark overflows it once")
 
 
 def test_esc_rewrite_heap_control(rlc, expect):
@@ -631,12 +649,12 @@ def test_esc(rlc, expect):
 
 def test_r2_heap_control(rlc, expect):
     expect.text(rlc[("r2", "heap")], _want("r2", "heap"),
-                "heap control: documented: A locks 1000 rows, B locks 1500 others past the budget and waits for A, A locks 500 more, and both commit")
+                "heap control: documented: A locks 1000 rows, B locks 1500 others past the budget without waiting, A's next 500 wait for B, and both commit")
 
 
 def test_r2(rlc, expect):
     expect.text(rlc[("r2", "pgcolumnar")], _want("r2", "pgcolumnar"),
-                "documented: A locks 1000 rows, B locks 1500 others past the budget and waits for A, A locks 500 more, and both commit")
+                "documented: A locks 1000 rows, B locks 1500 others past the budget without waiting, A's next 500 wait for B, and both commit")
 
 
 def test_dirty_heap_control(rlc, expect):
