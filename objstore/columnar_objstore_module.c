@@ -2286,11 +2286,16 @@ os_read_web_identity_token(void)
 						"AWS_WEB_IDENTITY_TOKEN_FILE names is larger than %d bytes",
 						OS_WEBID_TOKEN_MAX)));
 	buf[n] = '\0';
-	if (n == 0 || strlen(buf) != n)
+	if (n == 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
 				 errmsg("columnar: the web identity token file that "
 						"AWS_WEB_IDENTITY_TOKEN_FILE names is empty")));
+	if (strlen(buf) != n)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: the web identity token file that "
+						"AWS_WEB_IDENTITY_TOKEN_FILE names contains a NUL byte")));
 	return buf;
 }
 
@@ -2350,6 +2355,155 @@ os_parse_iso8601_utc(const char *s)
 	return days * 86400 + hh * 3600 + mi * 60 + ss;
 }
 
+/* true when `p` opens the element `name`: "<name" then '>', '/' or a space */
+static bool
+os_xml_opens(const char *p, const char *name)
+{
+	size_t		n = strlen(name);
+
+	return p[0] == '<' && strncmp(p + 1, name, n) == 0 &&
+		(p[n + 1] == '>' || p[n + 1] == '/' || p[n + 1] == ' ' ||
+		 p[n + 1] == '\t' || p[n + 1] == '\r' || p[n + 1] == '\n');
+}
+
+/*
+ * When `p` starts markup that cannot hold the real credentials, the first byte
+ * after it, else NULL: a comment, a CDATA section, a declaration such as a
+ * DOCTYPE, a processing instruction, or an <Error> element. One left open runs
+ * to the end of the reply.
+ */
+static const char *
+os_xml_skip(const char *p)
+{
+	static const char *const marks[][2] = {
+		{"<!--", "-->"},
+		{"<![CDATA[", "]]>"},
+		{"<?", "?>"},
+		{"<!", ">"},			/* after the two above: a DOCTYPE or the like */
+	};
+	const char *closer = NULL;
+	const char *e;
+	size_t		skip = 0;
+
+	for (size_t i = 0; i < lengthof(marks) && closer == NULL; i++)
+		if (strncmp(p, marks[i][0], strlen(marks[i][0])) == 0)
+		{
+			skip = strlen(marks[i][0]);
+			closer = marks[i][1];
+		}
+	if (closer == NULL && os_xml_opens(p, "Error"))
+	{
+		skip = 6;
+		closer = "</Error>";
+	}
+	if (closer == NULL)
+		return NULL;
+	e = strstr(p + skip, closer);
+	return e != NULL ? e + strlen(closer) : p + strlen(p);
+}
+
+/*
+ * The credentials in an STS reply (#2420). They are taken from the one
+ * <Credentials> element that is outside every comment, CDATA section,
+ * declaration and <Error>, and from inside it only: a decoy block ahead of the
+ * real one, or values after an empty element, are never used. That element
+ * must hold a flat run of <Name>value</Name> children, each of the four at
+ * most once; its values pass os_xml_text's character rule, so nothing is
+ * decoded. Returns NULL with `c` filled, else why the reply is refused. A
+ * missing value is left NULL for the caller to name.
+ */
+static const char *
+os_sts_credentials(const char *reply, OsWebIdCreds *c)
+{
+	const char *p = reply;
+	const char *body = NULL;
+	const char *end = NULL;
+	int			found = 0;
+	char	   *expiration = NULL;
+
+	while ((p = strchr(p, '<')) != NULL)
+	{
+		const char *skip = os_xml_skip(p);
+
+		if (skip != NULL)
+		{
+			p = skip;
+			continue;
+		}
+		if (!os_xml_opens(p, "Credentials"))
+		{
+			p++;
+			continue;
+		}
+		if (++found > 1)
+			return "carries more than one Credentials element";
+		if (strncmp(p, "<Credentials>", 13) != 0 ||
+			(end = strstr(p + 13, "</Credentials>")) == NULL)
+			return "carries a malformed Credentials element";
+		body = p + 13;
+		p = end + 14;
+	}
+	if (found == 0)
+		return "carries no Credentials element";
+
+	for (p = body;;)
+	{
+		const char *name;
+		const char *val;
+		const char *vend;
+		size_t		nlen;
+		char	  **slot;
+		char	   *closetag;
+
+		while (p < end && strchr(" \t\r\n", *p) != NULL)
+			p++;
+		if (p == end)
+			break;
+		if (*p != '<')
+			return "carries a malformed Credentials element";
+		name = ++p;
+		while (p < end && ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+						   (*p >= '0' && *p <= '9')))
+			p++;
+		nlen = p - name;
+		if (nlen == 0 || p >= end || *p != '>')
+			return "carries a malformed Credentials element";
+		val = ++p;
+		vend = memchr(val, '<', end - val);
+		closetag = psprintf("</%.*s>", (int) nlen, name);
+		if (vend == NULL || strncmp(vend, closetag, strlen(closetag)) != 0)
+			return "carries a malformed Credentials element";
+		p = vend + strlen(closetag);
+
+		if (nlen == 11 && strncmp(name, "AccessKeyId", nlen) == 0)
+			slot = &c->akid;
+		else if (nlen == 15 && strncmp(name, "SecretAccessKey", nlen) == 0)
+			slot = &c->secret;
+		else if (nlen == 12 && strncmp(name, "SessionToken", nlen) == 0)
+			slot = &c->token;
+		else if (nlen == 10 && strncmp(name, "Expiration", nlen) == 0)
+			slot = &expiration;
+		else
+			continue;			/* an element STS may add later */
+		if (*slot != NULL)
+			return psprintf("carries %.*s twice in its Credentials element",
+							(int) nlen, name);
+		/* os_xml_text reads just this element, and applies the character rule */
+		*slot = os_xml_text(name - 1, pnstrdup(name, nlen));
+		if (*slot == NULL)
+			*slot = "";
+	}
+	if (c->akid != NULL && c->akid[0] == '\0')
+		c->akid = NULL;
+	if (c->secret != NULL && c->secret[0] == '\0')
+		c->secret = NULL;
+	if (c->token != NULL && c->token[0] == '\0')
+		c->token = NULL;
+	if (expiration != NULL && expiration[0] != '\0')
+		c->expires = os_parse_iso8601_utc(expiration);
+	return NULL;
+}
+
 /*
  * Credentials for `role`. `region` names the default STS host; `url` is the
  * object, for messages. The result lives in the cache (TopMemoryContext) or,
@@ -2370,7 +2524,7 @@ os_web_identity_credentials(const char *role, const char *region, const char *ur
 	"Accept: application/xml"};
 	PgColumnarHttpResult res;
 	char	   *reply;
-	char	   *creds;
+	const char *why;
 	OsWebIdCreds *c;
 	int64		now = (int64) time(NULL);
 
@@ -2387,7 +2541,20 @@ os_web_identity_credentials(const char *role, const char *region, const char *ur
 	if (sts != NULL && sts[0] != '\0')
 	{
 		const char *auth;
+		const char *slash;
 
+		/*
+		 * The endpoint becomes the request line and the Host header, so a
+		 * space or a control character in it is refused, not only CR and LF
+		 * (#2420). Neither this nor the userinfo refusal below names the
+		 * value: a URL's userinfo may hold a password.
+		 */
+		for (const char *q = sts; *q != '\0'; q++)
+			if ((unsigned char) *q <= 0x20 || (unsigned char) *q == 0x7f)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("columnar: AWS_STS_ENDPOINT in the server environment "
+								"may not contain whitespace or a control character")));
 		if (pg_strncasecmp(sts, "https://", 8) != 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
@@ -2395,6 +2562,12 @@ os_web_identity_credentials(const char *role, const char *region, const char *ur
 							"must be an https:// URL"),
 					 errdetail("The STS reply carries credentials.")));
 		auth = sts + 8;
+		slash = strchr(auth, '/');
+		if (memchr(auth, '@', slash != NULL ? slash - auth : strlen(auth)) != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("columnar: AWS_STS_ENDPOINT in the server environment "
+							"may not carry userinfo")));
 		stsurl = strchr(auth, '/') != NULL ? pstrdup(sts) : psprintf("%s/", sts);
 	}
 	else
@@ -2444,15 +2617,13 @@ os_web_identity_credentials(const char *role, const char *region, const char *ur
 				 errhint("Reading \"%s\" needed credentials from %s.", url, stsurl)));
 	}
 
-	creds = strstr(reply, "<Credentials>");
 	c = palloc0(sizeof(OsWebIdCreds));
-	if (creds != NULL)
-	{
-		c->akid = os_xml_text(creds, "AccessKeyId");
-		c->secret = os_xml_text(creds, "SecretAccessKey");
-		c->token = os_xml_text(creds, "SessionToken");
-		c->expires = os_parse_iso8601_utc(os_xml_text(creds, "Expiration"));
-	}
+	why = os_sts_credentials(reply, c);
+	if (why != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: the STS reply for role \"%s\" %s", role, why),
+				 errhint("Reading \"%s\" needed credentials from %s.", url, stsurl)));
 	if (c->akid == NULL || c->secret == NULL || c->token == NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
@@ -5031,7 +5202,12 @@ objstore_http_request(const char *url, const char *method,
 	pfree(req.data);
 
 	result.status = resp.status;
-	if (strcmp(method, "HEAD") == 0)
+	/*
+	 * A 204 or 304 has no body whatever its headers say (RFC 9112 section
+	 * 6.3). Reading one until close made an STS 204 a connection failure
+	 * instead of a refusal naming the status (#2420).
+	 */
+	if (strcmp(method, "HEAD") == 0 || os_reply_bodiless(&resp))
 	{
 		result.body = NULL;
 		result.body_len = 0;
