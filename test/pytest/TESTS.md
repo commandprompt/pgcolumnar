@@ -19071,7 +19071,7 @@ Seven checks are never red: three premises, the static-key control, the terminat
 
 ## 438. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads
 
-The twin of `test/iceberg_hostile_metadata.sh`, with the same 27 check names (#2434). The tables are generated at test time by `test/fixtures/iceberg/gen_hostile_metadata.py`. Each memory reading is the VmHWM of a backend opened for one statement, at work_mem 64kB, judged against a control that reads the same data file; an arm whose peak is below its control's is not a measurement (#2199), and its claim then declines as `UNMET_PRECONDITION`. The DEBUG1 lines the scan prints count what it read, and stand in for time.
+The twin of `test/iceberg_hostile_metadata.sh`, with the same 32 check names (#2434). The tables are generated at test time by `test/fixtures/iceberg/gen_hostile_metadata.py`. Each memory reading is the VmHWM of a backend opened for one statement, at work_mem 64kB, judged against a control that reads the same data file; an arm whose peak is below its control's is not a measurement (#2199), and its claim then declines as `UNMET_PRECONDITION`. The DEBUG1 lines the scan prints count what it read, and stand in for time.
 
 Before the fix a manifest listed eight times held eight times its decoded entries: 198 MB, against 26 MB for one listing. Sixteen deletion vectors naming data files the snapshot lacks were each decoded to the 16M-position cap, 143 MB in all; a vector naming 4,194,304 positions past its file's rows kept them, 69 MB. Each vector re-read its whole Puffin file. A position-delete file listed four times was read and kept four times, 129 MB against 37 MB. A metadata file of 1,000,100 empty JSON arrays was built as jsonb, and 30,000,000 zeros raised XX000 at a 1 GB allocation. The REST arm serves a loadTable reply of 1,000,100 empty arrays from `test/iceberg_rest_server.py`'s `hugejson` table.
 
@@ -19098,6 +19098,17 @@ Removal proof, on PG 18 with `make clean` per arm, in both harnesses with the sa
 
 Eight checks are never red: five premises and three row controls (a data file listed twice, and position and equality deletes listed four times).
 
+The two JSON limits are the superuser settings `pgcolumnar.iceberg_json_max_values` and `pgcolumnar.iceberg_json_max_containers` (jdatcmd's review of #2438: each unexpired snapshot adds 3 containers and 21 values, so the defaults refuse a table of about 333,000 snapshots). Five arms hold them. A metadata file of 8,000,100 nulls is refused at the default value limit, so the arm that raises it reads past a refusal; with `iceberg_json_max_containers` raised to 2,000,000 the 1,000,100-array file reads, and with `iceberg_json_max_values` raised to 9,000,000 the null file does; each refusal's hint names its setting; and a role that is not a superuser is refused either setting with 42501. At `14335135`, before the settings, the four arms other than the default refusal fail in both twins. Six mutants are each killed in both twins on PG 18:
+
+| Mutant | Fails |
+| --- | --- |
+| the walk compares with the built-in container default, not the setting | the containers-raised arm |
+| the walk compares with the built-in value default, not the setting | the values-raised arm |
+| the hint without the setting's name | the hints arm |
+| a container default of 900,000, rerun on the settings | 3: two refusals name the wrong limit, and the 990,000-array control fails |
+| a value default of 9,000,000 | 3: the default refusal, the hints arm, and the zeros refusal names the wrong limit |
+| both settings `PGC_USERSET` | the superuser arm |
+
 ### Every test
 
 | test | what it holds |
@@ -19113,6 +19124,11 @@ Eight checks are never red: five premises and three row controls (a data file li
 | `test_equality_delete_file_probed_once` | DEBUG1: an equality-delete file listed four times is probed once |
 | `test_json_containers_refused` | 54000 for a metadata file of more than 1,000,000 arrays |
 | `test_json_values_refused` | 54000, not XX000, for 30,000,000 zeros |
+| `test_json_values_refused_at_default` | 54000 for 8,000,100 nulls at the default value limit |
+| `test_json_containers_raised_reads` | the 1,000,100-array file reads with `iceberg_json_max_containers` at 2,000,000 |
+| `test_json_values_raised_reads` | the 8,000,100-null file reads with `iceberg_json_max_values` at 9,000,000 |
+| `test_json_refusal_hints_name_the_setting` | each 54000 hint names the setting that raises its limit |
+| `test_json_limits_need_superuser` | 42501 for a role that is not a superuser setting either limit |
 | `test_premise_rest_fixture` | the REST fixture resolves an ordinary table |
 | `test_rest_reply_refused` | 54000 for a loadTable reply of more than 1,000,000 arrays |
 | `test_premise_memory_readings` | the eight memory arms each produced a reading |

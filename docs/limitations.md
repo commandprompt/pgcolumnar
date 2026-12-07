@@ -2332,7 +2332,12 @@ table at its current snapshot. It has these limits:
   values it holds. A document holding more than 8,000,000 values or
   1,000,000 objects and arrays is refused with SQLSTATE 54000 before it is
   parsed. A document under both limits can still cost a few hundred MB: 990,000
-  empty arrays cost about 250 MB.
+  empty arrays cost about 250 MB. Each unexpired snapshot adds 3 objects and
+  arrays and 21 values to a metadata file that pyiceberg 0.12.0 writes. So the
+  defaults refuse a table with more than about 333,000 unexpired snapshots. A
+  superuser can raise `pgcolumnar.iceberg_json_max_containers` and
+  `pgcolumnar.iceberg_json_max_values` to read one; see the
+  [configuration reference](configuration.md#iceberg-metadata).
 - A struct, list or map column reads into a composite or array type (#2118),
   with at most one repeated level on any path. A list of lists, a list of maps
   or a map of lists is refused with SQLSTATE 0A000: a PostgreSQL array cannot

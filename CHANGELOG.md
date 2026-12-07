@@ -1183,7 +1183,11 @@ true until the next version shipped.
   result unchanged; data files are still not de-duplicated. A metadata file, a
   name mapping, a Puffin footer or a REST catalog reply holding more than
   8,000,000 JSON values or 1,000,000 objects and arrays is refused with 54000
-  before it is parsed. Such a document used to inflate about 88 times as jsonb,
+  before it is parsed. The two limits are the new superuser settings
+  `pgcolumnar.iceberg_json_max_values` and
+  `pgcolumnar.iceberg_json_max_containers`, and the refusal's hint names the
+  one to raise: the defaults refuse a table with more than about 333,000
+  unexpired snapshots. Such a document used to inflate about 88 times as jsonb,
   with no check for interrupts: 22 million empty arrays peaked at 5.6 GB, and
   60 MB of zeros raised XX000. New suite `iceberg_hostile_metadata` and its
   pytest twin measure each against a control.

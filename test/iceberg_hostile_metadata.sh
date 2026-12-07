@@ -130,6 +130,40 @@ check "a metadata file of 30000000 zeros is refused before it is built (54000, n
 	"$(refusal "$(scan_sql jsonzeros)" "holds more than 8000000 JSON values")" "54000"
 check "a metadata file holding 990000 JSON arrays still reads" "$(ids jsonnear)" "1,2,3,4,5"
 
+# The two limits are settings a superuser raises for a table whose history is
+# longer than the defaults allow (#2434, jdatcmd's review): each refusal's hint
+# names the setting that lifts it, and with it raised the same file reads.
+MAXC=pgcolumnar.iceberg_json_max_containers
+MAXV=pgcolumnar.iceberg_json_max_values
+# hint_of SQL -> the HINT of the error SQL raised, "(no hint)" when it raised one
+# without a hint, or "no error (FIRST LINE)" when it ran
+hint_of() {
+	local out h
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -qtA 2>&1 <<SQLEOF
+$1;
+SQLEOF
+)"
+	if ! grep -q '^ERROR:' <<<"$out"; then echo "no error ($(head -1 <<<"$out"))"; return; fi
+	h="$(sed -n 's/^HINT:  //p' <<<"$out" | head -1)"
+	echo "${h:-(no hint)}"
+}
+check "a metadata file holding 8000100 JSON nulls is refused at the default value limit (54000)" \
+	"$(refusal "$(scan_sql jsonvalues)" "holds more than 8000000 JSON values")" "54000"
+check "a metadata file holding more than 1000000 JSON arrays reads with iceberg_json_max_containers raised to 2000000 (#2434)" \
+	"$(q1 "SET $MAXC = 2000000; SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM pgcolumnar.iceberg_scan('$MDIR/jsonmany.metadata.json') $COLS")" \
+	"1,2,3,4,5"
+check "a metadata file holding 8000100 JSON nulls reads with iceberg_json_max_values raised to 9000000 (#2434)" \
+	"$(q1 "SET $MAXV = 9000000; SELECT coalesce(string_agg(id::text, ',' ORDER BY id), 'none') FROM pgcolumnar.iceberg_scan('$MDIR/jsonvalues.metadata.json') $COLS")" \
+	"1,2,3,4,5"
+check "each JSON refusal's hint names the setting that raises its limit (#2434)" \
+	"$(hint_of "$(scan_sql jsonmany)")|$(hint_of "$(scan_sql jsonvalues)")" \
+	"A superuser can raise $MAXC to read it.|A superuser can raise $MAXV to read it."
+q "CREATE ROLE pgc_hm_nosuper" >/dev/null
+check "a role that is not a superuser cannot raise iceberg_json_max_containers or iceberg_json_max_values (42501)" \
+	"$(refusal "SET ROLE pgc_hm_nosuper; SET $MAXC = 2000000" "permission denied to set parameter")|$(refusal "SET ROLE pgc_hm_nosuper; SET $MAXV = 9000000" "permission denied to set parameter")" \
+	"42501|42501"
+
 MODDIR="$("$PGC_PG_CONFIG" --pkglibdir)"
 REST_NAME="a REST loadTable reply holding more than 1000000 JSON arrays is refused before it is built (54000)"
 if [ ! -f "$MODDIR/pgcolumnar_objstore.so" ]; then

@@ -6,8 +6,10 @@ pgColumnar has two kinds of settings:
   below. For almost all of them, you do not need a special privilege. You can set
   them in `postgresql.conf`, for one session with `SET`, for one role, or for one
   database. A few need a special privilege or a specific time. Setting
-  `pgcolumnar.enable_end_truncation` or `pgcolumnar.objstore_allowed_endpoints`
-  needs superuser. So do two internal settings for tests. You can set
+  `pgcolumnar.enable_end_truncation`, `pgcolumnar.objstore_allowed_endpoints`,
+  `pgcolumnar.iceberg_json_max_values` or
+  `pgcolumnar.iceberg_json_max_containers` needs superuser. So do two internal
+  settings for tests. You can set
   `pgcolumnar.unique_lock_buckets` and `pgcolumnar.row_lock_buckets` only at
   server start. You set `pgcolumnar.autovacuum` and the four
   `pgcolumnar.autovacuum_*` settings in `postgresql.conf`, then reload the
@@ -112,6 +114,19 @@ credential model.
 | `pgcolumnar.objstore_pin_reads` | boolean | `on` | Pin each remote read to the version of the object it opened. On, every ranged GET sends the ETag from the opening HEAD as `If-Match`, and the `x-amz-version-id` from the HEAD as `versionId=` when the store sends one other than `null`. A GET that names a version needs the `s3:GetObjectVersion` permission; if the store answers it with 403, the reader asks again without the version and keeps `If-Match`. Turn it off only for a server whose ETag changes from one request to the next for the same bytes, such as nodes behind a load balancer. Off, a read of an object overwritten during the read can return rows from both versions without an error, and so can two reads of one object in one statement (#1894). The check of the object's length stays on: each 206 `Content-Range` total must match the HEAD's length, and a 416 for bytes inside that length fails the read. See [limitations](limitations.md#reading-external-parquet). |
 | `pgcolumnar.objstore_part_size` | integer | `0` | Multipart part size in bytes for a remote export. `0` uses the module default of 8 MiB. Raise it for a fast link. An upload holds at most 10000 parts, so the part size limits the object size: 8 MiB parts allow about 78 GiB. An export that needs more parts fails before it sends part 10001. AWS S3, Google Cloud Storage and Cloudflare R2 need parts of at least 5 MiB (5242880 bytes); to them, a smaller part size fails when the export starts a multipart upload. Range 0 to 536870912 (512 MiB): the export holds one part in memory, in one allocation that PostgreSQL caps at 1 GiB. |
 | `pgcolumnar.export_group_bytes` | integer | `268435456` | The byte cap for one Parquet row group or Arrow record batch that `export_parquet`, `export_arrow` and `parallel_export_parquet` buffer. The writer counts each row in the form it writes it, and starts a new group before a row that would pass the cap, as well as every 65536 rows (Parquet) or 16384 rows (Arrow). A row larger than the cap goes in a group of its own; only such a group passes the cap. Lower it to bound the memory an export holds. `parallel_export_parquet` passes the caller's value to its workers. Range 1024 to 268435456 (256 MiB). See [Export size limits](limitations.md#export-size-limits). |
+
+### Iceberg metadata
+
+These bound the JSON documents the Iceberg reader parses: each metadata file,
+name mapping, Puffin footer and REST catalog reply. The reader parses each
+document whole as jsonb, so it costs memory in proportion to the JSON values it
+holds. A document over either limit is refused with SQLSTATE 54000 before it is
+built. See [Reading Apache Iceberg](limitations.md#reading-apache-iceberg).
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pgcolumnar.iceberg_json_max_values` | integer | `8000000` | The most JSON values one Iceberg document may hold. Each unexpired snapshot adds 21 values to a metadata file that pyiceberg 0.12.0 writes, so the default allows about 380,000 snapshots. Raise it to read a table with a longer history. A document at the default costs a few hundred MB to parse. Requires superuser to set, because the limit bounds the memory a table's writer or a catalog can make the backend spend. Range 1000 to INT_MAX. |
+| `pgcolumnar.iceberg_json_max_containers` | integer | `1000000` | The most JSON objects and arrays one Iceberg document may hold. Each unexpired snapshot adds 3 of them to a metadata file that pyiceberg 0.12.0 writes, so the default allows about 333,000 snapshots. Raise it to read a table with a longer history. Requires superuser to set, for the same reason as `pgcolumnar.iceberg_json_max_values`. Range 1000 to INT_MAX. |
 
 ### Concurrent writes
 
