@@ -1738,11 +1738,33 @@ os_reject_sign_ctl(const PgColumnarObjHandle *h)
 static void os_webid_renew(PgColumnarObjHandle *h);
 
 /*
+ * Seconds on a clock that never steps back, for the 30 s retry (#2427
+ * review). A backward step of the wall clock delayed the next try by the size
+ * of the step. Expiries stay on the wall clock: STS gives them as UTC times.
+ */
+static int64
+os_mono_secs(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64) ts.tv_sec;
+}
+
+/*
  * Above zero while an abort runs (#2123 Part 3, P2). An abort signs with the
  * credentials it has and never asks STS: it must not wait on STS, and a
  * failed renewal must not leave the upload open.
  */
 static int	os_no_renew_depth = 0;
+
+/*
+ * The handle a cleanup is undoing, while it lists and aborts uploads through
+ * handles of its own (#2427 review). Inside os_no_renew_depth those resolve
+ * web identity credentials from the cache, or else from this handle, and never
+ * from STS.
+ */
+static PgColumnarObjHandle *os_cleanup_src = NULL;
 
 /*
  * Derive (or reuse) the day's signing key and return the SigV4 headers for one
@@ -2611,9 +2633,37 @@ os_web_identity_credentials(const char *role, const char *region, const char *ur
 	for (c = os_webid_cache; c != NULL; c = c->next)
 		if (strcmp(c->key, key) == 0)
 			break;
-	if (c != NULL && (c->expires - now > OS_WEBID_MARGIN_SECS ||
-					  os_no_renew_depth > 0))
+	if (c != NULL && c->expires - now > OS_WEBID_MARGIN_SECS)
 		return c;
+
+	/*
+	 * Cleanup never calls STS (#2427 review): it runs with interrupts held, or
+	 * at exit, where a stalled STS would hold it with no bound. It uses the
+	 * cached credential even past the margin, or else the credential of the
+	 * handle it is undoing. With neither, it is refused without network I/O.
+	 */
+	if (os_no_renew_depth > 0)
+	{
+		const PgColumnarObjHandle *src = os_cleanup_src;
+
+		if (c != NULL)
+			return c;
+		if (src != NULL && src->webidRole != NULL &&
+			strcmp(src->webidRole, role) == 0)
+		{
+			c = palloc0(sizeof(OsWebIdCreds));
+			c->akid = pstrdup(src->akid);
+			c->secret = pstrdup(src->secret);
+			c->token = pstrdup(src->token);
+			c->expires = src->webidExpires;
+			return c;
+		}
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: no web identity credentials for role \"%s\" "
+						"are cached, and cleanup does not call STS", role),
+				 errhint("Cleaning up \"%s\" needed credentials.", url)));
+	}
 
 	webtok = os_read_web_identity_token();
 	initStringInfo(&body);
@@ -2645,6 +2695,10 @@ os_web_identity_credentials(const char *role, const char *region, const char *ur
 
 	c = palloc0(sizeof(OsWebIdCreds));
 	why = os_sts_credentials(reply, c);
+	/* the values are copied out; the reply holds the secret in plain text */
+	explicit_bzero(reply, strlen(reply));
+	if (res.body != NULL)
+		explicit_bzero(res.body, res.body_len);
 	if (why != NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
@@ -2731,6 +2785,7 @@ os_webid_renew(PgColumnarObjHandle *h)
 	bool		mandatory;
 	const OsWebIdCreds *c;
 	MemoryContext cxt = CurrentMemoryContext;
+	MemoryContext tmp;
 	MemoryContext old;
 
 	if (h->webidRole == NULL || os_no_renew_depth > 0)
@@ -2738,9 +2793,16 @@ os_webid_renew(PgColumnarObjHandle *h)
 	if (h->webidExpires != 0 && h->webidExpires - now > OS_WEBID_MARGIN_SECS)
 		return;
 	mandatory = h->webidExpires != 0 && now >= h->webidExpires;
-	if (!mandatory && now < h->webidRetryAt)
+	if (!mandatory && os_mono_secs() < h->webidRetryAt)
 		return;
 
+	/*
+	 * The STS call's allocations (the request with the token, the reply, an
+	 * uncached credential) go in a context of their own, deleted below, so a
+	 * long read that renews every 30 s does not pile them up (#2427 review).
+	 */
+	tmp = AllocSetContextCreate(cxt, "web identity renewal", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(tmp);
 	if (mandatory)
 		c = os_web_identity_credentials(h->webidRole, h->region, h->url);
 	else
@@ -2755,8 +2817,25 @@ os_webid_renew(PgColumnarObjHandle *h)
 
 			MemoryContextSwitchTo(cxt);
 			ed = CopyErrorData();
+
+			/*
+			 * Only STS's own refusals are downgraded: an authorization
+			 * refusal, a reply too large, or a connection failure. A cancel,
+			 * a statement_timeout or anything else ends the request, as it
+			 * would without the renewal (#2427 review). ProcessInterrupts has
+			 * already cleared the pending cancel, so a cancel caught here
+			 * would be lost.
+			 */
+			if (ed->sqlerrcode != ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION &&
+				ed->sqlerrcode != ERRCODE_PROGRAM_LIMIT_EXCEEDED &&
+				ERRCODE_TO_CATEGORY(ed->sqlerrcode) != ERRCODE_CONNECTION_EXCEPTION)
+			{
+				FreeErrorData(ed);
+				PG_RE_THROW();
+			}
 			FlushErrorState();
-			h->webidRetryAt = now + OS_WEBID_RETRY_SECS;
+			MemoryContextDelete(tmp);
+			h->webidRetryAt = os_mono_secs() + OS_WEBID_RETRY_SECS;
 			ereport(WARNING,
 					(errcode(ed->sqlerrcode),
 					 errmsg("columnar: could not renew the web identity "
@@ -2783,10 +2862,15 @@ os_webid_renew(PgColumnarObjHandle *h)
 		h->token = pstrdup(c->token);
 		MemoryContextSwitchTo(old);
 		h->sigDate[0] = '\0';	/* the signing key was derived from the old secret */
+		explicit_bzero(h->sigKey, sizeof(h->sigKey));
 	}
 	h->webidExpires = c->expires;
 	h->webidRetryAt = c->expires - now <= OS_WEBID_MARGIN_SECS
-		? now + OS_WEBID_RETRY_SECS : 0;
+		? os_mono_secs() + OS_WEBID_RETRY_SECS : 0;
+	if (c->key == NULL)			/* not the cache's: this copy dies with tmp */
+		explicit_bzero(c->secret, strlen(c->secret));
+	MemoryContextSwitchTo(cxt);
+	MemoryContextDelete(tmp);
 }
 
 /*
@@ -3079,7 +3163,7 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 		h->webidExpires = webid->expires;
 		/* born inside the margin: a renewal now would get the same answer */
 		h->webidRetryAt = webid->expires - (int64) time(NULL) <= OS_WEBID_MARGIN_SECS
-			? (int64) time(NULL) + OS_WEBID_RETRY_SECS : 0;
+			? os_mono_secs() + OS_WEBID_RETRY_SECS : 0;
 	}
 	else if (ambientOk)
 	{
@@ -4358,20 +4442,35 @@ os_sink_abort_unanswered(PgColumnarObjSink *s)
 	if (pg_strncasecmp(url, "s3://", 5) != 0 &&
 		pg_strncasecmp(url, "gs://", 5) != 0)
 		return;
-	keys = objstore_list_uploads(url, s->cfg, OS_SINK_CLEANUP_MS, &ids, &n);
-	for (i = 0; i < n; i++)
-	{
-		long		left;
 
-		/* the listing names keys s3:// or gs://bucket/key; compare past it */
-		if (strlen(keys[i]) < 5 || strcmp(keys[i] + 5, url + 5) != 0)
-			continue;
-		left = OS_SINK_CLEANUP_MS -
-			TimestampDifferenceMilliseconds(start, GetCurrentTimestamp());
-		if (left <= 0)
-			break;
-		(void) objstore_abort_upload(url, ids[i], s->cfg, (int) left);
+	/*
+	 * The listing's and the aborts' handles take the sink's credential when
+	 * the cache has none: a credential born inside the margin is never cached
+	 * (#2427 review).
+	 */
+	os_cleanup_src = s->h;
+	PG_TRY();
+	{
+		keys = objstore_list_uploads(url, s->cfg, OS_SINK_CLEANUP_MS, &ids, &n);
+		for (i = 0; i < n; i++)
+		{
+			long		left;
+
+			/* the listing names keys s3:// or gs://bucket/key; compare past it */
+			if (strlen(keys[i]) < 5 || strcmp(keys[i] + 5, url + 5) != 0)
+				continue;
+			left = OS_SINK_CLEANUP_MS -
+				TimestampDifferenceMilliseconds(start, GetCurrentTimestamp());
+			if (left <= 0)
+				break;
+			(void) objstore_abort_upload(url, ids[i], s->cfg, (int) left);
+		}
 	}
+	PG_FINALLY();
+	{
+		os_cleanup_src = NULL;
+	}
+	PG_END_TRY();
 }
 
 static void
@@ -5040,8 +5139,8 @@ os_set_deadline(PgColumnarObjHandle *h, int timeout_ms)
 }
 
 static char **
-objstore_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
-					  int timeout_ms, char ***upload_ids, int *nuploads)
+os_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
+				int timeout_ms, char ***upload_ids, int *nuploads)
 {
 	const char *bstart;
 	const char *slash;
@@ -5170,6 +5269,29 @@ objstore_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
 	return outKeys;
 }
 
+/*
+ * The listing is cleanup, so it never calls STS either (#2427 review). The
+ * parallel export's dispatcher calls it with interrupts held and no sink.
+ */
+static char **
+objstore_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
+					  int timeout_ms, char ***upload_ids, int *nuploads)
+{
+	char	  **keys;
+
+	os_no_renew_depth++;
+	PG_TRY();
+	{
+		keys = os_list_uploads(url, cfg, timeout_ms, upload_ids, nuploads);
+	}
+	PG_FINALLY();
+	{
+		os_no_renew_depth--;
+	}
+	PG_END_TRY();
+	return keys;
+}
+
 static int
 objstore_abort_upload(const char *url, const char *upload_id,
 					  const PgColumnarObjStoreConfig *cfg, int timeout_ms)
@@ -5219,61 +5341,21 @@ objstore_delete_object(const char *url, const PgColumnarObjStoreConfig *cfg)
 	os_free_handle(h);
 }
 
-/*
- * A one-shot HTTP(S) request (#388 phase 7). See columnar_objstore.h. The
- * handle lives in TopMemoryContext and is freed here on the normal path (by the
- * resource-release callback on abort), like every other handle; the response
- * body is returned in the caller's context. No signing: authentication is
- * whatever the caller placed in header_lines.
- */
+/* objstore_http_request's request, on the registered handle h */
 static PgColumnarHttpResult
-objstore_http_request(const char *url, const char *method,
-					  const char *const *header_lines, int nheaders,
-					  const char *body, int64 body_len, int64 max_response)
+os_http_request_on(PgColumnarObjHandle *h, const char *url, const char *method,
+				   const char *const *header_lines, int nheaders,
+				   const char *body, int64 body_len, int64 max_response,
+				   bool isHttps)
 {
-	PgColumnarObjHandle *h;
 	OsResponse	resp;
 	PgColumnarHttpResult result;
 	StringInfoData req;
 	MemoryContext oldcxt;
-	bool		isHttps = (pg_strncasecmp(url, "https://", 8) == 0);
 	const char *authority;
 	const char *slash;
 	size_t		hostlen;
 	int			i;
-
-	if (!isHttps && pg_strncasecmp(url, "http://", 7) != 0)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: HTTP request URL \"%s\" is not http(s)://", url)));
-#ifndef HAVE_OBJSTORE_OPENSSL
-	if (isHttps)
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("columnar: https requires the object-store module built with OpenSSL")));
-#endif
-
-	/* request-splitting guard: a header line may not carry CR or LF */
-	for (i = 0; i < nheaders; i++)
-		if (strpbrk(header_lines[i], "\r\n") != NULL)
-			ereport(ERROR,
-					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-					 errmsg("columnar: an HTTP header line may not contain CR or LF")));
-
-	if (!os_callback_registered)
-	{
-		RegisterResourceReleaseCallback(os_resource_release, NULL);
-		os_callback_registered = true;
-	}
-
-	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-	h = (PgColumnarObjHandle *) palloc0(sizeof(PgColumnarObjHandle));
-	h->fd = -1;
-	h->url = pstrdup(url);
-	h->rb = (uint8 *) palloc(OS_RBUF);
-	h->owner = CurrentResourceOwner;
-	MemoryContextSwitchTo(oldcxt);
-	dlist_push_head(&os_open_handles, &h->node);	/* before any raise */
 
 	authority = url + (isHttps ? 8 : 7);
 	slash = strchr(authority, '/');
@@ -5343,6 +5425,76 @@ objstore_http_request(const char *url, const char *method,
 	else
 		result.body = os_slurp_body(h, &resp, max_response, &result.body_len);
 
+	return result;
+}
+
+/*
+ * A one-shot HTTP(S) request (#388 phase 7). See columnar_objstore.h. The
+ * handle lives in TopMemoryContext and is freed here on the normal path (by the
+ * resource-release callback on abort), like every other handle; the response
+ * body is returned in the caller's context. No signing: authentication is
+ * whatever the caller placed in header_lines.
+ */
+static PgColumnarHttpResult
+objstore_http_request(const char *url, const char *method,
+					  const char *const *header_lines, int nheaders,
+					  const char *body, int64 body_len, int64 max_response)
+{
+	PgColumnarObjHandle *h;
+	PgColumnarHttpResult result;
+	MemoryContext oldcxt;
+	bool		isHttps = (pg_strncasecmp(url, "https://", 8) == 0);
+	int			i;
+
+	if (!isHttps && pg_strncasecmp(url, "http://", 7) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: HTTP request URL \"%s\" is not http(s)://", url)));
+#ifndef HAVE_OBJSTORE_OPENSSL
+	if (isHttps)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("columnar: https requires the object-store module built with OpenSSL")));
+#endif
+
+	/* request-splitting guard: a header line may not carry CR or LF */
+	for (i = 0; i < nheaders; i++)
+		if (strpbrk(header_lines[i], "\r\n") != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("columnar: an HTTP header line may not contain CR or LF")));
+
+	if (!os_callback_registered)
+	{
+		RegisterResourceReleaseCallback(os_resource_release, NULL);
+		os_callback_registered = true;
+	}
+
+	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	h = (PgColumnarObjHandle *) palloc0(sizeof(PgColumnarObjHandle));
+	h->fd = -1;
+	h->url = pstrdup(url);
+	h->rb = (uint8 *) palloc(OS_RBUF);
+	h->owner = CurrentResourceOwner;
+	MemoryContextSwitchTo(oldcxt);
+	dlist_push_head(&os_open_handles, &h->node);	/* before any raise */
+
+	/*
+	 * The handle is freed on an error too, not left to the abort's release
+	 * callback (#2427 review): a caller that downgrades the error, as an
+	 * advisory renewal does, never aborts, and the handle leaked to commit.
+	 */
+	PG_TRY();
+	{
+		result = os_http_request_on(h, url, method, header_lines, nheaders,
+									body, body_len, max_response, isHttps);
+	}
+	PG_CATCH();
+	{
+		os_free_handle(h);
+		PG_RE_THROW();
+	}
+	PG_END_TRY();
 	os_free_handle(h);
 	return result;
 }
