@@ -302,6 +302,7 @@ bgw r1 "BEGIN; $(printf "$SLEEPUP" "$t" 1 10 30) ROLLBACK;"
 asleep r1 >/dev/null
 q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'rl_r1'" >/dev/null
 wait "${BGW[r1]}"
+r1used="$(q "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")"
 bgw r2 "BEGIN; $(printf "$SLEEPUP" "$t" 1001 1010 3) ROLLBACK;"
 asleep r2 >/dev/null
 r2used="$(q "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")"
@@ -309,6 +310,22 @@ wait "${BGW[r2]}"
 OV1="$(q "SELECT overflow_flushes FROM pgcolumnar.row_lock_mark_usage()")"
 check "a writer terminated mid-statement leaves no lasting entries: the next writer's 10 marks fit with no overflow flush" \
 	"in use=${r2used:-none} overflows=$(( ${OV1:-0} - ${OV0:-0} ))$([ -z "$OV1" ] && echo ' (no usage function)')" "in use=10 overflows=0"
+# The next writer's sweep would clear the dead writer's entries anyway, so the
+# check above passes without the abort's cleanup. Read the table before it runs.
+check "a writer terminated mid-statement leaves no entries: none is in use once it has gone" \
+	"${r1used:-none}" "0"
+
+# C: a statement's marks leave the table once its flush writes them to the
+# catalog, while the transaction stays open. NOWAIT still finds them there.
+t=sf_p
+fresh "$t" pgcolumnar
+bgw sf "BEGIN; UPDATE $t SET v = 5 WHERE id BETWEEN 1 AND 5; SELECT pg_sleep(3); ROLLBACK;"
+asleep sf >/dev/null
+sfused="$(q "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")"
+sfnw="$(q_state "SELECT v FROM $t WHERE id = 1 FOR SHARE NOWAIT")"
+wait "${BGW[sf]}"
+check "a finished statement's marks leave the table in its open transaction, and NOWAIT still finds the row taken (55P03)" \
+	"in use=${sfused:-none} nowait=$sfnw" "in use=0 nowait=55P03"
 
 # ---- P, more: a key-share inside a running statement; a snapshot older than the commit;
 # a rolled-back block of a running statement ---------------------------------------------
@@ -368,11 +385,16 @@ subrb() {
 	bgw "u$N" "DO \$\$ DECLARE x int; BEGIN BEGIN UPDATE $t SET v = 5 WHERE id = 1 RETURNING 1 / (v - v) INTO x; EXCEPTION WHEN division_by_zero THEN NULL; END; PERFORM pg_sleep(3); END \$\$;"
 	[ "$(asleep "u$N")" = yes ] || { wait "${BGW[u$N]}"; echo "the statement never slept: $(head -1 "$W/bg_u$N.out")"; return; }
 	r="$(q_state "SELECT v FROM $t WHERE id = 1 FOR SHARE NOWAIT")"
+	[ "$am" = pgcolumnar ] && q "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()" > "$W/sb_used" 2>/dev/null
 	wait "${BGW[u$N]}"
 	echo "$r"
 }
 both1 "a row updated by a failed statement in a rolled-back block of a still-running statement is not locked: FOR SHARE NOWAIT succeeds" \
 	"ok" subrb
+# The reader ignores an entry whose subtransaction aborted, so the NOWAIT above
+# passes whether or not the abort removed it. The table's use says which.
+check "the rolled-back block's mark leaves the table: no entry is in use while the statement sleeps" \
+	"$(cat "$W/sb_used" 2>/dev/null || echo 'not measured')" "0"
 
 # ---- R1, R2: past the budget ------------------------------------------------------------
 both "a non-key UPDATE of a parent row does not wait while 5000 FK child inserts are open" \

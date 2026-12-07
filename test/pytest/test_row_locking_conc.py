@@ -259,8 +259,24 @@ def _subrb(dsn, t, am):
         w.join(60)
         return f"the statement never slept: {errs.get(t, '')}"
     r = _state(dsn, f"SELECT v FROM {t} WHERE id = 1 FOR SHARE NOWAIT")
+    if am == "pgcolumnar":
+        USAGE["sb"] = rl1._read(dsn, "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")
     w.join(60)
     return r
+
+
+def _stmtflush(dsn):
+    """A statement's marks leave the table once flushed, in its open transaction ->
+    "in use=<entries> nowait=<FOR SHARE NOWAIT's outcome>" """
+    t = "sf_p"
+    rl1._fresh(dsn, t, "pgcolumnar")
+    errs = {}
+    w = _bg(dsn, "sf", [f"UPDATE {t} SET v = 5 WHERE id BETWEEN 1 AND 5", "SELECT pg_sleep(3)", "ROLLBACK"], errs)
+    _asleep(dsn, "sf")
+    used = rl1._read(dsn, "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")
+    nw = _state(dsn, f"SELECT v FROM {t} WHERE id = 1 FOR SHARE NOWAIT")
+    w.join(60)
+    return f"in use={used or 'none'} nowait={nw}"
 
 
 def _esc_rw(dsn, t, am):
@@ -294,6 +310,7 @@ def _reclaim(dsn):
     _asleep(dsn, "r1")
     rl1._read(dsn, "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE application_name = 'rl_r1'")
     w1.join(60)
+    USAGE["r1"] = rl1._read(dsn, "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")
     w2 = _bg(dsn, "r2", [SLEEPUP.format(t=t, lo=1001, hi=1010, s=3), "ROLLBACK"], errs)
     _asleep(dsn, "r2")
     used = rl1._read(dsn, usage.format(c="entries_in_use"))
@@ -433,10 +450,13 @@ def rlc(pgc_cluster):
             r[("two", am)] = _twowriters(dsn, f"tw_{am[0]}", am)
         r["tw_usage"] = USAGE.get("tw", "not measured")
         r["reclaim"] = _reclaim(dsn)
+        r["reclaim_gone"] = USAGE.get("r1", "") or "none"
+        r["stmtflush"] = _stmtflush(dsn)
         for am in ("heap", "pgcolumnar"):
             r[("keyshare", am)] = _keyshare(dsn, f"ks_{am[0]}", am)
             r[("dirty", am)] = _dirty(dsn, f"dr_{am[0]}", am)
             r[("subrb", am)] = _subrb(dsn, f"sb_{am[0]}", am)
+        r["subrb_used"] = USAGE.get("sb", "not measured")
         for key, _n, _eh, _ec, kind, bsql, bend, asql, opt in SCEN:
             for am in ("heap", "pgcolumnar"):
                 r[(key, am)] = rl1._scenario(dsn, f"{key}_{am[0]}", am, kind, bsql, bend, asql, opt)
@@ -548,6 +568,21 @@ def test_esc_rewrite(rlc, expect):
 def test_reclaim(rlc, expect):
     expect.text(rlc["reclaim"], "in use=10 overflows=0",
                 "a writer terminated mid-statement leaves no lasting entries: the next writer's 10 marks fit with no overflow flush")
+
+
+def test_reclaim_gone(rlc, expect):
+    expect.text(rlc["reclaim_gone"], "0",
+                "a writer terminated mid-statement leaves no entries: none is in use once it has gone")
+
+
+def test_stmtflush(rlc, expect):
+    expect.text(rlc["stmtflush"], "in use=0 nowait=55P03",
+                "a finished statement's marks leave the table in its open transaction, and NOWAIT still finds the row taken (55P03)")
+
+
+def test_subrb_used(rlc, expect):
+    expect.text(rlc["subrb_used"], "0",
+                "the rolled-back block's mark leaves the table: no entry is in use while the statement sleeps")
 
 
 def test_wide_heap_control(rlc, expect):
