@@ -3372,12 +3372,13 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
  *		another backend has not flushed is not seen here at all.
  */
 static TM_Result
-PgColumnarTupleLockLive(Relation rel, ItemPointer tid, TupleTableSlot *slot,
-						LockTupleMode mode, LockWaitPolicy wait_policy,
-						TM_FailureData *tmfd)
+PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
+						TupleTableSlot *slot, LockTupleMode mode,
+						LockWaitPolicy wait_policy, TM_FailureData *tmfd)
 {
 	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
 	TM_Result	result;
+	bool		live;
 
 	ItemPointerCopy(tid, &tmfd->ctid);
 	tmfd->xmax = InvalidTransactionId;
@@ -3391,8 +3392,21 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, TupleTableSlot *slot,
 	if (result != TM_Ok)
 		return result;
 
-	if (!pgcolumnar_tuple_fetch_row_version(rel, tid, GetLatestSnapshot(), slot))
+	/*
+	 * Still live at the latest snapshot, pushed active as a catalog scan
+	 * requires. It decodes nothing: the slot is filled from the caller's
+	 * snapshot, which the executor keeps registered, because the slot keeps a
+	 * pointer to the snapshot that filled it.
+	 */
+	PushActiveSnapshot(GetLatestSnapshot());
+	live = PgColumnarReadRowByNumberCols(rel, GetActiveSnapshot(), rowNumber,
+										 slot->tts_values, slot->tts_isnull, NULL);
+	PopActiveSnapshot();
+	if (!live)
 		COLUMNAR_UNSUPPORTED("row locking of a row another transaction deleted or updated");
+
+	if (!pgcolumnar_tuple_fetch_row_version(rel, tid, snapshot, slot))
+		COLUMNAR_UNSUPPORTED("row locking of a row this snapshot cannot see");
 
 	return TM_Ok;
 }
@@ -3436,7 +3450,8 @@ pgcolumnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 						 "CREATE PUBLICATION ... WITH (publish = 'insert'), or "
 						 "replicate into a heap table.")));
 
-	return PgColumnarTupleLockLive(rel, tid, slot, mode, wait_policy, tmfd);
+	return PgColumnarTupleLockLive(rel, tid, snapshot, slot, mode, wait_policy,
+								   tmfd);
 }
 
 /*
