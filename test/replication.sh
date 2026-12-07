@@ -23,6 +23,10 @@
 # is the standing WAL constraint (no new WAL semantics, replay must work on a
 # stock binary) turned into an assertion instead of an argument.
 #
+# Scenario 5 (#2440) is about what a standby reader sees while the primary reuses
+# a freed byte range: its old rows, or the 40001 recovery conflict, never other
+# rows.
+#
 # Usage:  test/replication.sh [PG_CONFIG]
 # Written fresh for pgColumnar.
 
@@ -598,6 +602,364 @@ sync_or_fail "sync 9"
 
 check "with the module back, the replayed table reads correctly" \
 	"$(hash_standby r2)" "$(hash_primary r2)"
+
+# ---------------------------------------------------------------------------
+# Scenario 5: a standby snapshot older than a rewrite that reuses freed space
+# (#2440)
+#
+# A rewrite on the primary retires a row group and records its byte range in
+# free_space. A later rewrite writes its new group into that range once the
+# PRIMARY's horizon has passed the freeing transaction. A standby snapshot older
+# than the first rewrite still sees the retired group's catalog row, so it reads
+# whatever bytes the second rewrite put there: other rows, or a decode error. A
+# heap prune record carries a snapshot-conflict horizon, and recovery cancels such
+# a snapshot. The columnar reuse must do the same. So each arm accepts exactly two
+# answers: the rows the snapshot read before the rewrites, or the 40001 recovery
+# conflict. Never other rows.
+#
+# max_standby_streaming_delay is 1 s here, so a conflict cancels quickly. Feedback
+# stays off until the last arm, which turns it on; so this runs before scenario 4,
+# which turns it on for good.
+#
+# EACH ARM IN A FRESH DATABASE. Measured on main: in the suite's own database, with
+# the catalogs of every earlier scenario, heap pruning of the pgcolumnar catalogs
+# themselves cancelled the old snapshot in some arms, with the freeing rewrite's
+# xid as its horizon, while the same arm in a fresh database read other rows. That
+# prune depends on how full the catalog pages are, so an arm resting on it would
+# pass on main by luck. A database per arm gives each one empty catalogs. And no
+# bloom filters: a bloom row is large, so a page of pgcolumnar.bloom fills after a
+# few, and its prune cancelled every text arm on main the same way.
+# ---------------------------------------------------------------------------
+
+pgc_pg "printf '%s\\n' 'max_standby_streaming_delay = 1s' >> '$SB_DIR/postgresql.conf'" >/dev/null 2>&1
+sb_q "SELECT pg_reload_conf()" >/dev/null
+sb_log_start="$(pgc_pg "wc -l < '$SB_LOG'" 2>/dev/null | tr -d '[:space:]')"
+
+# A psql session that reads statements from a FIFO, so a snapshot can stay open on
+# either cluster across steps. Two are open at once in one arm, which a bash coproc
+# does not allow.
+SESS_DIR="$PGC_WORKDIR/sessions"
+mkdir -p "$SESS_DIR"
+declare -A SESS_PID SESS_FD
+# sess_open NAME PORT -- open session NAME on PORT, with application_name rp_NAME.
+sess_open() {
+	local n="$1" fd
+	rm -f "${SESS_DIR:?}/${n:?}.in" "${SESS_DIR:?}/${n:?}.out"
+	mkfifo "$SESS_DIR/$n.in"
+	env PATH="$PGC_BINDIR:$PATH" PGAPPNAME="rp_$n" psql -h 127.0.0.1 -p "$2" -U postgres \
+		-d "$PGC_DB" -XAtq -v VERBOSITY=verbose <"$SESS_DIR/$n.in" >"$SESS_DIR/$n.out" 2>&1 &
+	SESS_PID[$n]=$!
+	exec {fd}>"$SESS_DIR/$n.in"
+	SESS_FD[$n]=$fd
+}
+# sess_run NAME SQL -- run SQL in session NAME and print what it printed, on one
+# line. Waits up to 30 s, and stops early when the session has ended. Keeps no
+# state in the shell, because callers run it inside $( ): the output is the lines
+# after the previous marker and before this call's own.
+sess_run() {
+	local n="$1" m
+	m="@@done-$(date +%s%N)"
+	# a subshell, so a session that has gone takes the SIGPIPE there, not here
+	( printf '%s\n\\echo %s\n' "$2" "$m" >&"${SESS_FD[$n]}" ) 2>/dev/null
+	for _ in $(seq 1 120); do
+		grep -qx -- "$m" "$SESS_DIR/$n.out" && break
+		kill -0 "${SESS_PID[$n]}" 2>/dev/null || break
+		sleep 0.25
+	done
+	awk -v m="$m" '$0 == m { exit } /^@@done-/ { buf = ""; next }
+		{ buf = buf (buf == "" ? "" : " ") $0 } END { print buf }' "$SESS_DIR/$n.out"
+}
+# sess_close NAME -- end session NAME.
+sess_close() {
+	local n="$1" fd="${SESS_FD[$1]}"
+	exec {fd}>&-
+	for _ in $(seq 1 40); do
+		kill -0 "${SESS_PID[$n]}" 2>/dev/null || break
+		sleep 0.25
+	done
+	kill "${SESS_PID[$n]}" 2>/dev/null
+	wait "${SESS_PID[$n]}" 2>/dev/null
+}
+
+# rp_db NAME -- create database NAME with the extension and with bloom filters off,
+# and point q, psql_run and sb_q at it until rp_db_end.
+rp_main_db="$PGC_DB"
+rp_db() {
+	PGC_DB="$rp_main_db"
+	psql_admin "DROP DATABASE IF EXISTS $1;" >/dev/null 2>&1
+	psql_admin "CREATE DATABASE $1;" >/dev/null 2>&1
+	psql_admin "ALTER DATABASE $1 SET pgcolumnar.enable_bloom_filter = off;" >/dev/null 2>&1
+	PGC_DB="$1"
+	psql_run "CREATE EXTENSION pgcolumnar;" >/dev/null 2>&1
+}
+rp_db_end() {
+	PGC_DB="$rp_main_db"
+}
+
+# rp_verdict BEFORE AFTER -- "old rows or 40001" when AFTER is BEFORE or the
+# recovery-conflict error, otherwise what was read. An empty BEFORE never matches.
+rp_verdict() {
+	if [ -n "$1" ] && [ "$2" = "$1" ]; then
+		echo "old rows or 40001"
+	elif grep -qE '(ERROR|FATAL): +40001:' <<<"$2"; then
+		echo "old rows or 40001"
+	else
+		echo "other rows: read [$2], before the rewrites [$1]"
+	fi
+}
+# rp_same BEFORE AFTER -- "same rows, not cancelled" when AFTER is BEFORE.
+rp_same() {
+	if [ -n "$1" ] && [ "$2" = "$1" ]; then
+		echo "same rows, not cancelled"
+	else
+		echo "read [$2], before [$1]"
+	fi
+}
+# rp_table T COLS VALUES COMPRESSION -- T with 5000 rows in 1000-row groups and half
+# of group 1 deleted, replayed on the standby.
+rp_table() {
+	psql_run "DROP TABLE IF EXISTS $1;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $1 ($2) USING pgcolumnar WITH (autovacuum_enabled = false);" >/dev/null 2>&1
+	psql_run "SELECT pgcolumnar.set_options('$1', stripe_row_limit => 1000, chunk_group_row_limit => 1000, compression => '$4');" >/dev/null 2>&1
+	psql_run "INSERT INTO $1 SELECT $3 FROM generate_series(1, 5000) g;" >/dev/null 2>&1
+	psql_run "DELETE FROM $1 WHERE id <= 1000 AND id % 2 = 0;" >/dev/null 2>&1
+	sync_or_fail "rp_table $1"
+}
+# rp_rewrite1 T -- the first rewrite: retires group 1 and frees its range.
+rp_rewrite1() {
+	psql_run "SELECT pgcolumnar.compact_rewrite('$1', 0.1);" >/dev/null 2>&1
+}
+# rp_rewrite2 T -- delete half of group 2, wait until the primary's horizon has
+# passed every freed range of T, and rewrite again. Prints "reused" when a live
+# group starts at the lowest offset the first rewrite freed, "not reused" when
+# none does, and "no freed range" when the first rewrite freed nothing.
+rp_rewrite2() {
+	local fo n
+	fo="$(q "SELECT min(file_offset) FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('$1')")"
+	psql_run "DELETE FROM $1 WHERE id BETWEEN 1001 AND 2000 AND id % 2 = 0;" >/dev/null 2>&1
+	for _ in $(seq 1 60); do
+		[ "$(pgc_freed_range_blockers "$1")" = 0 ] && break
+		sleep 0.5
+	done
+	psql_run "SELECT pgcolumnar.compact_rewrite('$1', 0.1);" >/dev/null 2>&1
+	if [ -z "$fo" ]; then
+		echo "no freed range"
+		return
+	fi
+	n="$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('$1') AND file_offset = $fo")"
+	echo "  ($1: lowest freed offset $fo, live groups starting there: ${n:-none})" >&2
+	[ "$n" = 1 ] && echo reused || echo "not reused"
+}
+
+# --- arm 1: the repro, int columns, a REPEATABLE READ snapshot -------------------
+rp_db rp_int
+rp_table rp_int "id int, v int" "g, g" zstd
+rp_sel="SELECT count(*), sum(id::bigint) FROM rp_int"
+sess_open rr "$SB_PORT"
+before="$(sess_run rr "BEGIN ISOLATION LEVEL REPEATABLE READ; $rp_sel;")"
+rp_rewrite1 rp_int
+reused="$(rp_rewrite2 rp_int)"
+sync_or_fail "rp_int rewrites"
+after="$(sess_run rr "$rp_sel;")"
+sess_close rr
+rp_db_end
+echo "  (rp_int before [$before] after [$after])"
+check "premise: the second rewrite of rp_int wrote into the range the first freed" "$reused" "reused"
+check "a standby REPEATABLE READ snapshot older than two reusing rewrites reads its old rows or gets 40001 (int columns)" \
+	"$(rp_verdict "$before" "$after")" "old rows or 40001"
+
+# --- arm 2: a text column, under each compression --------------------------------
+# rp_text_arm T COMPRESSION -- sets rp_reused (the reuse premise) and rp_v (the
+# verdict). Not run inside $( ), so a failed sync is counted.
+rp_text_arm() {
+	local sel="SELECT count(*), sum(id::bigint), sum(hashtext(pad)::bigint) FROM $1" b a
+	rp_db "$1"
+	rp_table "$1" "id int, v int, pad text" "g, g, md5(g::text)" "$2"
+	sess_open rr "$SB_PORT"
+	b="$(sess_run rr "BEGIN ISOLATION LEVEL REPEATABLE READ; $sel;")"
+	rp_rewrite1 "$1"
+	rp_reused="$(rp_rewrite2 "$1")"
+	sync_or_fail "$1 rewrites"
+	a="$(sess_run rr "$sel;")"
+	sess_close rr
+	rp_db_end
+	echo "  ($1 before [$b] after [$a])"
+	rp_v="$(rp_verdict "$b" "$a")"
+}
+rp_text_arm rp_none none
+check "premise: the second rewrite of rp_none wrote into the range the first freed" "$rp_reused" "reused"
+check "a standby snapshot older than two reusing rewrites decodes its old text rows or gets 40001 (compression none)" \
+	"$rp_v" "old rows or 40001"
+rp_text_arm rp_pglz pglz
+check "premise: the second rewrite of rp_pglz wrote into the range the first freed" "$rp_reused" "reused"
+check "a standby snapshot older than two reusing rewrites decodes its old text rows or gets 40001 (compression pglz)" \
+	"$rp_v" "old rows or 40001"
+rp_text_arm rp_lz4 lz4
+check "premise: the second rewrite of rp_lz4 wrote into the range the first freed" "$rp_reused" "reused"
+check "a standby snapshot older than two reusing rewrites decodes its old text rows or gets 40001 (compression lz4)" \
+	"$rp_v" "old rows or 40001"
+rp_text_arm rp_zstd zstd
+check "premise: the second rewrite of rp_zstd wrote into the range the first freed" "$rp_reused" "reused"
+check "a standby snapshot older than two reusing rewrites decodes its old text rows or gets 40001 (compression zstd)" \
+	"$rp_v" "old rows or 40001"
+
+# --- arm 3: the heap control -----------------------------------------------------
+# The same steps on heap: VACUUM frees the dead tuples' space and new rows reuse
+# it. Heap's prune records carry a horizon, so the answer is the old rows or 40001.
+rp_db rp_heap
+psql_run "CREATE TABLE rp_heap (id int, v int) WITH (autovacuum_enabled = false);" >/dev/null 2>&1
+psql_run "INSERT INTO rp_heap SELECT g, g FROM generate_series(1, 5000) g;" >/dev/null 2>&1
+psql_run "DELETE FROM rp_heap WHERE id <= 1000 AND id % 2 = 0;" >/dev/null 2>&1
+sync_or_fail "rp_heap"
+sess_open rr "$SB_PORT"
+before="$(sess_run rr "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*), sum(id::bigint) FROM rp_heap;")"
+psql_run "VACUUM rp_heap;" >/dev/null 2>&1
+psql_run "INSERT INTO rp_heap SELECT -g, -g FROM generate_series(1, 500) g;" >/dev/null 2>&1
+sync_or_fail "rp_heap vacuum"
+after="$(sess_run rr "SELECT count(*), sum(id::bigint) FROM rp_heap;")"
+sess_close rr
+rp_db_end
+echo "  (rp_heap before [$before] after [$after])"
+check "heap control: a standby snapshot older than VACUUM and new rows reads its old rows or gets 40001" \
+	"$(rp_verdict "$before" "$after")" "old rows or 40001"
+
+# --- arm 4: a READ COMMITTED cursor declared before the rewrites -----------------
+# Its snapshot was taken at DECLARE. A lock-only conflict would miss it: the
+# rewrites take no lock that reaches the standby.
+rp_db rp_cur
+rp_table rp_cur "id int, v int" "g, g" zstd
+before="$(q "SELECT count(*) || '|' || sum(id::bigint) FROM rp_cur")"
+sess_open rc "$SB_PORT"
+sess_run rc "BEGIN; DECLARE c NO SCROLL CURSOR FOR SELECT count(*), sum(id::bigint) FROM rp_cur;" >/dev/null
+rp_rewrite1 rp_cur
+reused="$(rp_rewrite2 rp_cur)"
+sync_or_fail "rp_cur rewrites"
+after="$(sess_run rc "FETCH ALL FROM c;")"
+sess_close rc
+rp_db_end
+echo "  (rp_cur before [$before] after [$after])"
+check "premise: the second rewrite of rp_cur wrote into the range the first freed" "$reused" "reused"
+check "a standby READ COMMITTED cursor declared before two reusing rewrites fetches its old rows or gets 40001" \
+	"$(rp_verdict "$before" "$after")" "old rows or 40001"
+
+# --- a snapshot whose xmin IS the freeing rewrite's xid --------------------------
+# The first rewrite runs in an open transaction on the primary while the standby
+# takes its snapshot, so the snapshot's xmin is that rewrite's xid. The snapshot
+# still sees the rewrite as running, and with it the retired group. A horizon one
+# short of the freeing xid does not cancel it.
+rp_db rp_hz
+rp_table rp_hz "id int, v int" "g, g" zstd
+rp_sel="SELECT count(*), sum(id::bigint) FROM rp_hz"
+sess_open pw "$PGC_PORT"
+sess_run pw "BEGIN; SELECT pgcolumnar.compact_rewrite('rp_hz', 0.1);" >/dev/null
+sync_or_fail "rp_hz open rewrite"
+sess_open hz "$SB_PORT"
+before="$(sess_run hz "BEGIN ISOLATION LEVEL REPEATABLE READ; $rp_sel;")"
+hz_xmin="$(sb_q "SELECT backend_xmin FROM pg_stat_activity WHERE application_name = 'rp_hz'")"
+sess_run pw "COMMIT;" >/dev/null
+sess_close pw
+hz_freed="$(q "SELECT max(freed_xid) FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('rp_hz')")"
+reused="$(rp_rewrite2 rp_hz)"
+sync_or_fail "rp_hz rewrites"
+after="$(sess_run hz "$rp_sel;")"
+sess_close hz
+rp_db_end
+echo "  (rp_hz before [$before] after [$after])"
+check "premise: the standby snapshot's xmin is the freeing rewrite's xid" \
+	"$([ -n "$hz_xmin" ] && [ "$hz_xmin" = "$hz_freed" ] && echo yes || echo "no (snapshot xmin ${hz_xmin:-none}, freed_xid ${hz_freed:-none})")" "yes"
+check "premise: the second rewrite of rp_hz wrote into the range the first freed" "$reused" "reused"
+check "a standby snapshot whose xmin is the freeing xid reads its old rows or gets 40001" \
+	"$(rp_verdict "$before" "$after")" "old rows or 40001"
+
+# --- end truncation, then an append, under a snapshot taken through another table -
+# compact retires the trailing groups, truncate drops their ranges and shrinks the
+# file, and the next INSERT writes new groups at the same offsets. The standby
+# snapshot was taken before the DELETE, through rp_other, so it sees the trailing groups
+# and holds no lock on rp_tr for the truncate's lock to conflict with.
+rp_db rp_tr
+psql_run "ALTER DATABASE rp_tr SET pgcolumnar.enable_end_truncation = on;" >/dev/null 2>&1
+psql_run "CREATE TABLE rp_other (id int); INSERT INTO rp_other VALUES (1);" >/dev/null 2>&1
+psql_run "CREATE TABLE rp_tr (id int, v int) USING pgcolumnar WITH (autovacuum_enabled = false);" >/dev/null 2>&1
+psql_run "SELECT pgcolumnar.set_options('rp_tr', stripe_row_limit => 1000, chunk_group_row_limit => 1000);" >/dev/null 2>&1
+psql_run "INSERT INTO rp_tr SELECT g, g FROM generate_series(1, 5000) g;" >/dev/null 2>&1
+sync_or_fail "rp_tr"
+before="$(q "SELECT count(*) || '|' || sum(id::bigint) FROM rp_tr")"
+# where the tail begins: the fourth group, the first that the DELETE empties
+tr_tail="$(q "SELECT file_offset FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('rp_tr') ORDER BY file_offset OFFSET 3 LIMIT 1")"
+sess_open tr "$SB_PORT"
+sess_run tr "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM rp_other;" >/dev/null
+psql_run "DELETE FROM rp_tr WHERE id > 3000;" >/dev/null 2>&1
+tr_retired="$(pgc_retry_past_horizon 2 "SELECT pgcolumnar.compact('rp_tr');")"
+tr_trunc="$(pgc_retry_past_horizon 1 "SELECT pgcolumnar.truncate('rp_tr');")"
+echo "  (rp_tr compact retired/calls: $tr_retired, truncate returned/calls: $tr_trunc, tail offset ${tr_tail:-none})"
+psql_run "INSERT INTO rp_tr SELECT g, g FROM generate_series(10001, 12000) g;" >/dev/null 2>&1
+tr_at="$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('rp_tr') AND file_offset = ${tr_tail:-NULL}")"
+sync_or_fail "rp_tr truncate and append"
+after="$(sess_run tr "SELECT count(*), sum(id::bigint) FROM rp_tr;")"
+sess_close tr
+rp_db_end
+echo "  (rp_tr before [$before] after [$after])"
+check "premise: truncate shrank rp_tr and the append wrote a group where the dropped tail began" \
+	"$([ "${tr_trunc%/*}" -gt 0 ] 2>/dev/null && [ "$tr_at" = 1 ] && echo yes || echo "no (truncate ${tr_trunc%/*}, groups at the old tail ${tr_at:-none})")" "yes"
+check "a standby snapshot taken through another table before an end truncation and an append reads its old rows or gets 40001" \
+	"$(rp_verdict "$before" "$after")" "old rows or 40001"
+
+# --- no false cancellation -------------------------------------------------------
+# A snapshot taken after the first rewrite replayed sees that rewrite as
+# committed, so it cannot see the retired group, and the reuse must not cancel it.
+rp_db rp_new
+rp_table rp_new "id int, v int" "g, g" zstd
+rp_rewrite1 rp_new
+sync_or_fail "rp_new first rewrite"
+sess_open nw "$SB_PORT"
+before="$(sess_run nw "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*), sum(id::bigint) FROM rp_new;")"
+reused="$(rp_rewrite2 rp_new)"
+sync_or_fail "rp_new second rewrite"
+after="$(sess_run nw "SELECT count(*), sum(id::bigint) FROM rp_new;")"
+sess_close nw
+rp_db_end
+echo "  (rp_new before [$before] after [$after])"
+check "premise: the second rewrite of rp_new wrote into the range the first freed" "$reused" "reused"
+check "a standby snapshot taken after the freeing rewrite replayed is not cancelled by the reuse" \
+	"$(rp_same "$before" "$after")" "same rows, not cancelled"
+
+# --- with hot_standby_feedback on, the reuse waits for the standby ---------------
+pgc_pg "printf '%s\\n' 'hot_standby_feedback = on' 'wal_receiver_status_interval = 1' >> '$SB_DIR/postgresql.conf'" \
+	>/dev/null 2>&1
+sb_q "SELECT pg_reload_conf()" >/dev/null
+rp_db rp_fb
+rp_table rp_fb "id int, v int" "g, g" zstd
+sess_open fb "$SB_PORT"
+before="$(sess_run fb "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*), sum(id::bigint) FROM rp_fb;")"
+fb_held=no
+for _ in $(seq 1 60); do
+	fx="$(sb_q "SELECT backend_xmin FROM pg_stat_activity WHERE application_name = 'rp_fb'")"
+	if [ -n "$fx" ] && [ "$(q "SELECT count(*) FROM pg_replication_slots WHERE slot_name = 'pgc_standby'
+	                               AND xmin IS NOT NULL AND age(xmin) >= age('$fx'::xid)")" = 1 ]; then
+		fb_held=yes
+		break
+	fi
+	sleep 0.5
+done
+rp_rewrite1 rp_fb
+psql_run "DELETE FROM rp_fb WHERE id BETWEEN 1001 AND 2000 AND id % 2 = 0;" >/dev/null 2>&1
+fb_fo="$(q "SELECT min(file_offset) FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('rp_fb')")"
+psql_run "SELECT pgcolumnar.compact_rewrite('rp_fb', 0.1);" >/dev/null 2>&1
+fb_at="$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('rp_fb') AND file_offset = ${fb_fo:-NULL}")"
+sync_or_fail "rp_fb rewrites"
+after="$(sess_run fb "SELECT count(*), sum(id::bigint) FROM rp_fb;")"
+sess_close fb
+rp_db_end
+echo "  (rp_fb before [$before] after [$after])"
+check "premise: with feedback on, the standby snapshot holds the primary's horizon through slot pgc_standby" "$fb_held" "yes"
+check "premise: with feedback on, the second rewrite of rp_fb did not write into the freed range" \
+	"$([ -n "$fb_fo" ] && [ "$fb_at" = 0 ] && echo "not reused" || echo "no (freed offset ${fb_fo:-none}, groups there ${fb_at:-none})")" "not reused"
+check "with hot_standby_feedback on, the standby snapshot is not cancelled and reads its rows" \
+	"$(rp_same "$before" "$after")" "same rows, not cancelled"
+
+check "no standby backend was terminated by a signal in scenario 5" \
+	"$(pgc_pg "tail -n +$(( ${sb_log_start:-0} + 1 )) '$SB_LOG' | grep -c 'terminated by signal'" 2>/dev/null | tr -d '[:space:]')" "0"
+check "the standby is still in recovery after scenario 5" "$(sb_q 'SELECT pg_is_in_recovery()')" "t"
 
 # ---------------------------------------------------------------------------
 # Scenario 4: a standby's snapshot holds truncate back, and the horizon helper

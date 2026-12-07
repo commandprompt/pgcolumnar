@@ -15,6 +15,13 @@ table into a new relfilenode, compact must have retired a row group (measured: a
 vacuum it had nothing to retire), and the truncate must have shrunk the primary,
 or the standby would be compared against a state nothing changed.
 
+A standby snapshot older than a rewrite that reuses a freed range must read its old
+rows or be cancelled with the 40001 recovery conflict, never other rows (#2440): a
+REPEATABLE READ snapshot on int and on text columns under each compression, a READ
+COMMITTED cursor, a snapshot whose xmin is the freeing xid, and an end truncation
+followed by an append. The controls: heap, a snapshot newer than the freeing rewrite,
+and hot_standby_feedback, under which the reuse waits and nothing is cancelled.
+
 PRIVATE CLUSTERS, three of them: the standby and the restore need a primary they can
 back up, with end truncation on for its database.
 """
@@ -279,12 +286,323 @@ def test_a_streaming_standby_and_a_restore_replay_columnar_tables(pgc_cluster, e
         assert _caught_up(pri, sb), "the standby did not catch up (sync 9)"
         expect.hash(_hash(sb, "r2"), _hash(pri, "r2"), "with the module back, the replayed table reads correctly")
 
+        _reuse_conflict_arms(pri, sb, sb_dir, expect)
         _standby_feedback_arms(pri, sb, sb_dir, expect)
     finally:
         for c in (rs, sb, pri):
             if c is not None:
                 c.stop()
         shutil.rmtree(work, ignore_errors=True)
+
+
+# Scenario 5 (#2440): a standby snapshot older than a rewrite that reuses freed space.
+# Each arm accepts exactly two answers: the rows the snapshot read before the
+# rewrites, or the 40001 recovery conflict. Never other rows. Each arm runs in a fresh
+# database with bloom filters off: measured on main, heap pruning of the pgcolumnar
+# catalogs (a page of pgcolumnar.bloom fills after a few large rows) carried the
+# freeing rewrite's xid as its horizon and cancelled the old snapshot whenever a page
+# was full, so an arm resting on that would pass on main by luck.
+OLD_OR_40001 = "old rows or 40001"
+SAME = "same rows, not cancelled"
+
+
+def _db(pri, name):
+    """A fresh database `name` with the extension and bloom filters off."""
+    _run(pri, f"DROP DATABASE IF EXISTS {name}", f"CREATE DATABASE {name}",
+         f"ALTER DATABASE {name} SET pgcolumnar.enable_bloom_filter = off")
+    with psycopg.connect(pri.dsn(name), autocommit=True) as c:
+        c.execute("CREATE EXTENSION pgcolumnar")
+
+
+def _qd(cluster, db, sql):
+    """-> the first column of the first row in database `db`, or a failure sentinel."""
+    try:
+        with psycopg.connect(cluster.dsn(db), autocommit=True, connect_timeout=5) as c:
+            row = c.execute(sql).fetchone()
+            return None if row is None else row[0]
+    except psycopg.Error as exc:
+        return query_error(str(exc).splitlines()[0])
+
+
+def _rund(cluster, db, *sqls):
+    with psycopg.connect(cluster.dsn(db), autocommit=True) as c:
+        for sql in sqls:
+            c.execute(sql)
+
+
+def _row(conn, sql):
+    """-> the row `sql` returns as "a|b|c", as psql -At prints it, or the error with
+    its SQLSTATE. A recovery conflict on an idle transaction ends the session, so
+    the error can arrive as the connection closes."""
+    try:
+        row = conn.execute(sql).fetchone()
+        return None if row is None else "|".join(str(v) for v in row)
+    except psycopg.Error as exc:
+        return f"error {exc.sqlstate}: {str(exc).splitlines()[0] if str(exc) else type(exc).__name__}"
+
+
+def _verdict(before, after):
+    if before and after == before:
+        return OLD_OR_40001
+    if isinstance(after, str) and after.startswith("error 40001:"):
+        return OLD_OR_40001
+    return f"other rows: read [{after}], before the rewrites [{before}]"
+
+
+def _same(before, after):
+    return SAME if before and after == before else f"read [{after}], before [{before}]"
+
+
+def _reader(sb, db, name):
+    return psycopg.connect(sb.dsn(db), autocommit=True, application_name=f"rp_{name}")
+
+
+def _rp_table(pri, sb, t, cols, vals, comp):
+    """`t` in database `t`: 5000 rows in 1000-row groups, half of group 1 deleted."""
+    _db(pri, t)
+    _rund(pri, t, f"CREATE TABLE {t} ({cols}) USING pgcolumnar WITH (autovacuum_enabled = false)")
+    _rund(pri, t, f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000, "
+                  f"chunk_group_row_limit => 1000, compression => '{comp}')")
+    _rund(pri, t, f"INSERT INTO {t} SELECT {vals} FROM generate_series(1, 5000) g",
+          f"DELETE FROM {t} WHERE id <= 1000 AND id % 2 = 0")
+    assert _caught_up(pri, sb), f"the standby did not catch up (rp_table {t})"
+
+
+def _rewrite1(pri, t):
+    _rund(pri, t, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.1)")
+
+
+def _rewrite2(pri, t):
+    """Delete half of group 2, wait until the primary's horizon has passed every freed
+    range of `t`, and rewrite again. -> "reused" when a live group starts at the lowest
+    offset the first rewrite freed, "not reused" when none does, "no freed range"."""
+    sid = f"pgcolumnar.get_storage_id('{t}')"
+    fo = _qd(pri, t, f"SELECT min(file_offset) FROM pgcolumnar.free_space WHERE storage_id = {sid}")
+    _rund(pri, t, f"DELETE FROM {t} WHERE id BETWEEN 1001 AND 2000 AND id % 2 = 0")
+    with psycopg.connect(pri.dsn(t), autocommit=True) as c:
+        for _ in range(60):
+            if freed_range_blockers(c, t) == 0:
+                break
+            time.sleep(0.5)
+    _rund(pri, t, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.1)")
+    if not isinstance(fo, int):
+        return "no freed range"
+    n = _qd(pri, t, f"SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = {sid} AND file_offset = {fo}")
+    print(f"-- {t}: lowest freed offset {fo}, live groups starting there: {n}")
+    return "reused" if n == 1 else "not reused"
+
+
+def _old_snapshot_arm(pri, sb, t, cols, vals, comp, sel):
+    """A REPEATABLE READ snapshot on the standby, two rewrites, the same read.
+    -> (reuse premise, verdict)."""
+    _rp_table(pri, sb, t, cols, vals, comp)
+    rr = _reader(sb, t, "rr")
+    try:
+        rr.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        before = _row(rr, sel)
+        _rewrite1(pri, t)
+        reused = _rewrite2(pri, t)
+        assert _caught_up(pri, sb), f"the standby did not catch up ({t} rewrites)"
+        after = _row(rr, sel)
+    finally:
+        rr.close()
+    print(f"-- {t} before [{before}] after [{after}]")
+    return reused, _verdict(before, after)
+
+
+def _reuse_conflict_arms(pri, sb, sb_dir, expect):
+    _conf(sb_dir, "max_standby_streaming_delay = 1s")
+    _q(sb, "SELECT pg_reload_conf()")
+    log = sb_dir / "server.log"
+    log_start = len(log.read_text(errors="replace").splitlines()) if log.exists() else 0
+
+    # the repro, int columns
+    reused, v = _old_snapshot_arm(pri, sb, "rp_int", "id int, v int", "g, g", "zstd",
+                                  "SELECT count(*), sum(id::bigint) FROM rp_int")
+    expect.text(reused, "reused", "premise: the second rewrite of rp_int wrote into the range the first freed")
+    expect.text(v, OLD_OR_40001, "a standby REPEATABLE READ snapshot older than two reusing rewrites "
+                                 "reads its old rows or gets 40001 (int columns)")
+
+    # a text column, under each compression
+    def text_arm(t, comp):
+        return _old_snapshot_arm(pri, sb, t, "id int, v int, pad text", "g, g, md5(g::text)", comp,
+                                 f"SELECT count(*), sum(id::bigint), sum(hashtext(pad)::bigint) FROM {t}")
+    reused, v = text_arm("rp_none", "none")
+    expect.text(reused, "reused", "premise: the second rewrite of rp_none wrote into the range the first freed")
+    expect.text(v, OLD_OR_40001, "a standby snapshot older than two reusing rewrites decodes its old text "
+                                 "rows or gets 40001 (compression none)")
+    reused, v = text_arm("rp_pglz", "pglz")
+    expect.text(reused, "reused", "premise: the second rewrite of rp_pglz wrote into the range the first freed")
+    expect.text(v, OLD_OR_40001, "a standby snapshot older than two reusing rewrites decodes its old text "
+                                 "rows or gets 40001 (compression pglz)")
+    reused, v = text_arm("rp_lz4", "lz4")
+    expect.text(reused, "reused", "premise: the second rewrite of rp_lz4 wrote into the range the first freed")
+    expect.text(v, OLD_OR_40001, "a standby snapshot older than two reusing rewrites decodes its old text "
+                                 "rows or gets 40001 (compression lz4)")
+    reused, v = text_arm("rp_zstd", "zstd")
+    expect.text(reused, "reused", "premise: the second rewrite of rp_zstd wrote into the range the first freed")
+    expect.text(v, OLD_OR_40001, "a standby snapshot older than two reusing rewrites decodes its old text "
+                                 "rows or gets 40001 (compression zstd)")
+
+    # the heap control: VACUUM frees the dead tuples' space and new rows reuse it
+    _db(pri, "rp_heap")
+    _rund(pri, "rp_heap", "CREATE TABLE rp_heap (id int, v int) WITH (autovacuum_enabled = false)",
+          "INSERT INTO rp_heap SELECT g, g FROM generate_series(1, 5000) g",
+          "DELETE FROM rp_heap WHERE id <= 1000 AND id % 2 = 0")
+    assert _caught_up(pri, sb), "the standby did not catch up (rp_heap)"
+    rr = _reader(sb, "rp_heap", "rr")
+    try:
+        rr.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        before = _row(rr, "SELECT count(*), sum(id::bigint) FROM rp_heap")
+        _rund(pri, "rp_heap", "VACUUM rp_heap", "INSERT INTO rp_heap SELECT -g, -g FROM generate_series(1, 500) g")
+        assert _caught_up(pri, sb), "the standby did not catch up (rp_heap vacuum)"
+        after = _row(rr, "SELECT count(*), sum(id::bigint) FROM rp_heap")
+    finally:
+        rr.close()
+    print(f"-- rp_heap before [{before}] after [{after}]")
+    expect.text(_verdict(before, after), OLD_OR_40001,
+                "heap control: a standby snapshot older than VACUUM and new rows reads its old rows or gets 40001")
+
+    # a READ COMMITTED cursor declared before the rewrites
+    _rp_table(pri, sb, "rp_cur", "id int, v int", "g, g", "zstd")
+    before = _qd(pri, "rp_cur", "SELECT count(*) || '|' || sum(id::bigint) FROM rp_cur")
+    rc = _reader(sb, "rp_cur", "rc")
+    try:
+        rc.execute("BEGIN")
+        rc.execute("DECLARE c NO SCROLL CURSOR FOR SELECT count(*), sum(id::bigint) FROM rp_cur")
+        _rewrite1(pri, "rp_cur")
+        reused = _rewrite2(pri, "rp_cur")
+        assert _caught_up(pri, sb), "the standby did not catch up (rp_cur rewrites)"
+        after = _row(rc, "FETCH ALL FROM c")
+    finally:
+        rc.close()
+    print(f"-- rp_cur before [{before}] after [{after}]")
+    expect.text(reused, "reused", "premise: the second rewrite of rp_cur wrote into the range the first freed")
+    expect.text(_verdict(before, after), OLD_OR_40001,
+                "a standby READ COMMITTED cursor declared before two reusing rewrites fetches its old rows or gets 40001")
+
+    # a snapshot whose xmin IS the freeing rewrite's xid: the first rewrite runs in an
+    # open transaction on the primary while the standby takes its snapshot
+    _rp_table(pri, sb, "rp_hz", "id int, v int", "g, g", "zstd")
+    sel = "SELECT count(*), sum(id::bigint) FROM rp_hz"
+    pw = psycopg.connect(pri.dsn("rp_hz"))
+    hz = None
+    try:
+        pw.execute("SELECT pgcolumnar.compact_rewrite('rp_hz', 0.1)")
+        assert _caught_up(pri, sb), "the standby did not catch up (rp_hz open rewrite)"
+        hz = _reader(sb, "rp_hz", "hz")
+        hz.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        before = _row(hz, sel)
+        hz_xmin = _qd(sb, "rp_hz", "SELECT backend_xmin::text FROM pg_stat_activity WHERE application_name = 'rp_hz'")
+        pw.commit()
+        pw.close()
+        hz_freed = _qd(pri, "rp_hz", "SELECT max(freed_xid)::text FROM pgcolumnar.free_space "
+                                     "WHERE storage_id = pgcolumnar.get_storage_id('rp_hz')")
+        reused = _rewrite2(pri, "rp_hz")
+        assert _caught_up(pri, sb), "the standby did not catch up (rp_hz rewrites)"
+        after = _row(hz, sel)
+    finally:
+        pw.close()
+        if hz is not None:
+            hz.close()
+    print(f"-- rp_hz before [{before}] after [{after}]")
+    expect.text("yes" if hz_xmin and hz_xmin == hz_freed else f"no (snapshot xmin {hz_xmin}, freed_xid {hz_freed})",
+                "yes", "premise: the standby snapshot's xmin is the freeing rewrite's xid")
+    expect.text(reused, "reused", "premise: the second rewrite of rp_hz wrote into the range the first freed")
+    expect.text(_verdict(before, after), OLD_OR_40001,
+                "a standby snapshot whose xmin is the freeing xid reads its old rows or gets 40001")
+
+    # end truncation, then an append, under a snapshot taken through another table
+    _db(pri, "rp_tr")
+    _run(pri, "ALTER DATABASE rp_tr SET pgcolumnar.enable_end_truncation = on")
+    _rund(pri, "rp_tr", "CREATE TABLE rp_other (id int)", "INSERT INTO rp_other VALUES (1)",
+          "CREATE TABLE rp_tr (id int, v int) USING pgcolumnar WITH (autovacuum_enabled = false)")
+    _rund(pri, "rp_tr", "SELECT pgcolumnar.set_options('rp_tr', stripe_row_limit => 1000, chunk_group_row_limit => 1000)")
+    _rund(pri, "rp_tr", "INSERT INTO rp_tr SELECT g, g FROM generate_series(1, 5000) g")
+    assert _caught_up(pri, sb), "the standby did not catch up (rp_tr)"
+    before = _qd(pri, "rp_tr", "SELECT count(*) || '|' || sum(id::bigint) FROM rp_tr")
+    tail = _qd(pri, "rp_tr", "SELECT file_offset FROM pgcolumnar.row_group WHERE storage_id = "
+                             "pgcolumnar.get_storage_id('rp_tr') ORDER BY file_offset OFFSET 3 LIMIT 1")
+    tr = _reader(sb, "rp_tr", "tr")
+    try:
+        tr.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        tr.execute("SELECT count(*) FROM rp_other")
+        _rund(pri, "rp_tr", "DELETE FROM rp_tr WHERE id > 3000")
+        with psycopg.connect(pri.dsn("rp_tr"), autocommit=True) as c:
+            retired, _ = retry_past_horizon(c, "SELECT pgcolumnar.compact('rp_tr')", 2)
+            trunc, _ = retry_past_horizon(c, "SELECT pgcolumnar.truncate('rp_tr')", 1)
+        print(f"-- rp_tr compact retired {retired}, truncate returned {trunc}, tail offset {tail}")
+        _rund(pri, "rp_tr", "INSERT INTO rp_tr SELECT g, g FROM generate_series(10001, 12000) g")
+        at = _qd(pri, "rp_tr", f"SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = "
+                               f"pgcolumnar.get_storage_id('rp_tr') AND file_offset = {tail if isinstance(tail, int) else 'NULL'}")
+        assert _caught_up(pri, sb), "the standby did not catch up (rp_tr truncate and append)"
+        after = _row(tr, "SELECT count(*), sum(id::bigint) FROM rp_tr")
+    finally:
+        tr.close()
+    print(f"-- rp_tr before [{before}] after [{after}]")
+    expect.text("yes" if isinstance(trunc, int) and trunc > 0 and at == 1 else f"no (truncate {trunc}, groups at the old tail {at})",
+                "yes", "premise: truncate shrank rp_tr and the append wrote a group where the dropped tail began")
+    expect.text(_verdict(before, after), OLD_OR_40001,
+                "a standby snapshot taken through another table before an end truncation and an append "
+                "reads its old rows or gets 40001")
+
+    # no false cancellation: a snapshot taken after the first rewrite replayed
+    _rp_table(pri, sb, "rp_new", "id int, v int", "g, g", "zstd")
+    _rewrite1(pri, "rp_new")
+    assert _caught_up(pri, sb), "the standby did not catch up (rp_new first rewrite)"
+    nw = _reader(sb, "rp_new", "nw")
+    try:
+        nw.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        before = _row(nw, "SELECT count(*), sum(id::bigint) FROM rp_new")
+        reused = _rewrite2(pri, "rp_new")
+        assert _caught_up(pri, sb), "the standby did not catch up (rp_new second rewrite)"
+        after = _row(nw, "SELECT count(*), sum(id::bigint) FROM rp_new")
+    finally:
+        nw.close()
+    print(f"-- rp_new before [{before}] after [{after}]")
+    expect.text(reused, "reused", "premise: the second rewrite of rp_new wrote into the range the first freed")
+    expect.text(_same(before, after), SAME,
+                "a standby snapshot taken after the freeing rewrite replayed is not cancelled by the reuse")
+
+    # with hot_standby_feedback on, the reuse waits for the standby
+    _conf(sb_dir, "hot_standby_feedback = on", "wal_receiver_status_interval = 1")
+    _q(sb, "SELECT pg_reload_conf()")
+    _rp_table(pri, sb, "rp_fb", "id int, v int", "g, g", "zstd")
+    sid = "pgcolumnar.get_storage_id('rp_fb')"
+    fb = _reader(sb, "rp_fb", "fb")
+    try:
+        fb.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        before = _row(fb, "SELECT count(*), sum(id::bigint) FROM rp_fb")
+        held = "no"
+        for _ in range(60):
+            fx = _qd(sb, "rp_fb", "SELECT backend_xmin::text FROM pg_stat_activity WHERE application_name = 'rp_fb'")
+            if isinstance(fx, str) and fx and _q(pri, "SELECT count(*) FROM pg_replication_slots WHERE slot_name = "
+                                                     f"'pgc_standby' AND xmin IS NOT NULL AND age(xmin) >= age('{fx}'::xid)") == 1:
+                held = "yes"
+                break
+            time.sleep(0.5)
+        _rewrite1(pri, "rp_fb")
+        _rund(pri, "rp_fb", "DELETE FROM rp_fb WHERE id BETWEEN 1001 AND 2000 AND id % 2 = 0")
+        fo = _qd(pri, "rp_fb", f"SELECT min(file_offset) FROM pgcolumnar.free_space WHERE storage_id = {sid}")
+        _rund(pri, "rp_fb", "SELECT pgcolumnar.compact_rewrite('rp_fb', 0.1)")
+        at = _qd(pri, "rp_fb", f"SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = {sid} "
+                               f"AND file_offset = {fo if isinstance(fo, int) else 'NULL'}")
+        assert _caught_up(pri, sb), "the standby did not catch up (rp_fb rewrites)"
+        after = _row(fb, "SELECT count(*), sum(id::bigint) FROM rp_fb")
+    finally:
+        fb.close()
+    print(f"-- rp_fb before [{before}] after [{after}]")
+    expect.text(held, "yes", "premise: with feedback on, the standby snapshot holds the primary's horizon "
+                             "through slot pgc_standby")
+    expect.text("not reused" if isinstance(fo, int) and at == 0 else f"no (freed offset {fo}, groups there {at})",
+                "not reused", "premise: with feedback on, the second rewrite of rp_fb did not write into the freed range")
+    expect.text(_same(before, after), SAME,
+                "with hot_standby_feedback on, the standby snapshot is not cancelled and reads its rows")
+
+    lines = log.read_text(errors="replace").splitlines()[log_start:] if log.exists() else None
+    expect.num(None if lines is None else sum("terminated by signal" in ln for ln in lines), 0,
+               "no standby backend was terminated by a signal in scenario 5")
+    expect.text(str(_q(sb, "SELECT pg_is_in_recovery()")), "True", "the standby is still in recovery after scenario 5")
 
 
 def _feedback_via(pri, sb, where, tries=60):
