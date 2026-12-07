@@ -64,3 +64,4 @@
 650-a-doc-block-fails-on-psql-s-exit-status.sh
 650-a-fixture-that-never-says-ready-stops.sh
 660-a-picked-port-is-reserved-until.sh
+670-a-twin-the-sweep-cannot-measure-says-why.sh
