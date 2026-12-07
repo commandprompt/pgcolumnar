@@ -356,6 +356,26 @@ arm "$(allow 127.0.0.1)" envtab
 ECHO="$(run "$(allow 127.0.0.1)" "SELECT sum(a) FROM envtab" | grep -c 'X-Injected')"
 check "A4: AWS_DEFAULT_REGION with a bare CR on a derived endpoint is refused by name before any host is built, and its value is not echoed" \
 	"$ARM_OUT hs:$ARM_HS echo:$ECHO" "22023 columnar: AWS_DEFAULT_REGION in the server environment may not contain CR or LF hs:0 echo:0"
+# ---- A4: userinfo in the endpoint is refused by its source, never echoed (#2424)
+# The guard used to quote the endpoint, password included. AWS_ENDPOINT_URL is the
+# server's environment, which a role that is not a superuser cannot otherwise read,
+# so the refusal names where the endpoint came from and never its text. The read
+# runs as such a role, through SET ROLE, and the guard fires before the allow-list.
+psql_run "CREATE ROLE ep_reader;"
+psql_run "GRANT USAGE ON FOREIGN SERVER s_none TO ep_reader;"
+psql_run "GRANT SELECT ON envtab TO ep_reader;"
+psql_run "GRANT pg_read_server_files TO ep_reader;"
+psql_run "CREATE SERVER s_cfgui FOREIGN DATA WRAPPER pgcolumnar_parquet OPTIONS (endpoint 'http://u:secretpw@127.0.0.1:1');"
+psql_run "CREATE FOREIGN TABLE cfgui (a int8) SERVER s_cfgui OPTIONS (path 's3://$BUCKET/f.parquet');"
+env_restart "AWS_ENDPOINT_URL='http://u:secretpw@127.0.0.1:1'" "AWS_REGION='us-east-1'"
+UI_ENV="$(run "SET ROLE ep_reader;" "SELECT sum(a) FROM envtab")"
+UI_CFG="$(run "" "SELECT sum(a) FROM cfgui")"
+check "A4: userinfo in AWS_ENDPOINT_URL is refused naming the variable, to a role that is not a superuser" \
+	"$(outcome "$UI_ENV")" "22023 columnar: the object-store endpoint from AWS_ENDPOINT_URL in the server environment carries userinfo, which is not supported"
+check "A4: userinfo in the server's endpoint option is refused naming the option" \
+	"$(outcome "$UI_CFG")" "22023 columnar: the object-store endpoint from the server's \"endpoint\" option carries userinfo, which is not supported"
+check "A4: and the endpoint's password is in no part of either error, nor in the server log" \
+	"client:$(cat <<<"$UI_ENV$UI_CFG" | grep -c secretpw) log:$(pgc_pg "grep -c secretpw '$PGC_LOGFILE'" 2>/dev/null)" "client:0 log:0"
 env_restart
 
 check "no backend died in this suite" \

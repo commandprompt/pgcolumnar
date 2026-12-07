@@ -1170,6 +1170,11 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- An object-store endpoint that carries userinfo is refused without quoting it
+  (#2424). The refusal used to quote the endpoint, password included, so a
+  password in `AWS_ENDPOINT_URL`, the server's `endpoint` option or a catalog's
+  vended `s3.endpoint` reached any role that could read the table, and the
+  server log. The message now names where the endpoint came from instead.
 - Web identity's STS handling is stricter (#2420). The credentials come only
   from the one `<Credentials>` element outside comments, CDATA and `<Error>`
   elements, so a decoy block ahead of it is no longer used. A reply with no such

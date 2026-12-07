@@ -3018,11 +3018,16 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	 * The message names the ENDPOINT rather than `url`, because that is the
 	 * string carrying the userinfo.
 	 */
+	/*
+	 * Name the endpoint's source, never the endpoint: AWS_ENDPOINT_URL and a
+	 * vended endpoint come from places a role that is not a superuser cannot
+	 * read, and the userinfo is a password (#2424).
+	 */
 	if (strchr(ep, '@') != NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: userinfo in object-store endpoint \"%s\" is "
-						"not supported", ep),
+				 errmsg("columnar: the object-store endpoint from %s carries "
+						"userinfo, which is not supported", epsrc),
 				 errhint("Remove the user:password@ from the endpoint and supply "
 						 "credentials through AWS_ACCESS_KEY_ID and "
 						 "AWS_SECRET_ACCESS_KEY.")));

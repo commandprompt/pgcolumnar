@@ -3235,5 +3235,6 @@ guard_tests 960
 # restated by jdatcmd onto 39af2191: 9957 + 0 (this branch's tests) = 9957.
 # #2420 (OffgridwithJD), on c83a5ae0: 9957 + 10 (the extractor, status, token NUL, AWS_STS_ENDPOINT and catalog-UPDATE arms) = 9967.
 # #2423 review (jdatcmd): 9967 + 4 (the open-comment, extra-element, name-prefix and path-@ arms) = 9971.
-# restated by jdatcmd onto 6a4020d3: 9971 + 16 (this branch's tests) = 9987.
-cluster_tests 9987
+# #2424 (OffgridwithJD), restated onto 6a4020d3: 9971 + 2 (the endpoint-userinfo arms of objstore_region_endpoint and iceberg_rest_vended) = 9973.
+# restated by jdatcmd onto 519e907f: 9973 + 16 (this branch's tests) = 9989.
+cluster_tests 9989
