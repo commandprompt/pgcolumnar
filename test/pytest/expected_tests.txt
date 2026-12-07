@@ -3243,5 +3243,6 @@ guard_tests 960
 # restated by jdatcmd onto 9afdd9b6: 10004 + 0 (main's #2430 adds no test) = 10004.
 # restated by jdatcmd onto d7845a48: 10004 + 0 (main's #2432 adds no test) = 10004.
 # #2441 (OffgridwithJD), restated onto aafd278e: 10004 + 17 (test_moved_row_conflict.py's UPDATE and DELETE of a moved row, 40 -> 57) = 10021.
-# restated by jdatcmd onto 5bcb5546: 10021 + 47 (this branch's tests) = 10068.
-cluster_tests 10068
+# #2436 (jdatcmd): 10021 + 1 (the failed-listing arm of objstore_sts_renewal) = 10022.
+# restated by jdatcmd onto a6ec02fa: 10022 + 47 (this branch's tests) = 10069.
+cluster_tests 10069
