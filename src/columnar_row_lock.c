@@ -54,11 +54,11 @@
  * bound per storage the probe did not wait.
  * row_lock_table.sh pins this (I8).
  *
- * A conflict is a row whose COMMITTED group still EXISTS and whose bit is set. A
- * row whose group is gone (retired by a concurrent rewrite) is left to the
- * flush-time Phase F3b check in PgColumnarUpsertDeleteVector, which raises its own
- * "row group was compacted concurrently" error; it is also the read-your-writes
- * case for a row this transaction just inserted, which is not a conflict.
+ * A conflict is a row whose COMMITTED group still EXISTS and whose bit is set. In
+ * the batch, a row whose group is gone (retired by a concurrent rewrite) is left to
+ * the flush-time Phase F3b check in PgColumnarUpsertDeleteVector, which runs in the
+ * same flush and raises its own "row group was compacted concurrently" error. The
+ * per-row probe cannot leave it there: see PgColumnarSerializeRowNow (#2441).
  *
  * The loser gets one retryable serialization_failure at every isolation level,
  * matching a heap at REPEATABLE READ and what columnar already gave at
@@ -528,6 +528,16 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
  *		ONE GROUP, NOT THE LIST. The batch reads every group's committed mask; per
  *		row that would be O(groups). The covering group comes through the fetch
  *		path's memo, and only its delete vector is read.
+ *
+ *		A GROUP THAT IS GONE (#2441). When no group covers the row in the latest
+ *		state, a concurrent rewrite retired its group and committed: the row lives
+ *		on at a new number, and that copy holds the old version's unique key. Left
+ *		to the flush's Phase F3b check, the unique check of the new version met
+ *		that copy first and raised 23505. So raise F3b's 40001 here, as F3b would
+ *		at the flush: the two read the same latest snapshot with curcid advanced.
+ *		It is not a row this transaction wrote: both callers flush a buffered row
+ *		first (pgcolumnar_flush_if_buffered), and the advanced curcid shows a
+ *		group this transaction flushed, in this command or an earlier one.
  */
 void
 PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
@@ -540,6 +550,7 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 	Snapshot	meta;
 	NativeRowGroupMetadata *rg;
 	bool		deleted = false;
+	bool		retired;
 	MemoryContext tmp;
 	MemoryContext old;
 
@@ -590,6 +601,7 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 	PushActiveSnapshot(GetLatestSnapshot());
 	meta = PgColumnarCatalogSnapshot(GetActiveSnapshot());
 	rg = PgColumnarLookupRowGroup(storageId, meta, rowNumber);
+	retired = (rg == NULL);
 	if (rg != NULL)
 	{
 		List	   *maskList = PgColumnarReadDeleteVectorList(storageId,
@@ -613,6 +625,12 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(tmp);
 
+	/* the same error the flush's Phase F3b check raises (#2441) */
+	if (retired)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("row group was compacted concurrently"),
+				 errhint("Retry the transaction.")));
 	if (deleted)
 		ereport(ERROR,
 				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
