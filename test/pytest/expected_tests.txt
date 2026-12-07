@@ -3239,4 +3239,5 @@ guard_tests 960
 # restated by jdatcmd onto 519e907f: 9973 + 16 (this branch's tests) = 9989.
 # #2427 review (jdatcmd): 9989 + 12 (the timeout, unreachable-STS, retry, short-expiry, four uncached-cleanup, same-session, terminate, parallel and cursor-refusal arms) = 10001.
 # restated by jdatcmd onto 4dc163a9: 10001 + 0 (main's #2429 adds no test) = 10001.
-cluster_tests 10001
+# #2427 second review (jdatcmd): 10001 + 3 (the oversized-reply, same-session sticky-cleanup and unreachable-STS-at-expiry arms) = 10004.
+cluster_tests 10004

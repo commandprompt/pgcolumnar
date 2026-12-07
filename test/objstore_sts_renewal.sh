@@ -10,7 +10,8 @@
 #   - Inside the 10-minute margin, a request first tries to renew. A failed
 #     renewal before the real expiry warns and signs with the current
 #     credentials, trying again no sooner than 30 seconds later. At or past the
-#     real expiry, renewal is mandatory, and a failure is 28000.
+#     real expiry, renewal is mandatory, and a failure is the error STS raised
+#     (28000 for a refusal, 08006 when it cannot be reached).
 #   - A request that has started is never re-signed, and the cached signing key
 #     is dropped when the secret changes.
 #   - A multipart abort signs with the current credentials and never renews.
@@ -193,6 +194,23 @@ check "a renewal that fails at the real expiry refuses the read with the STS cod
 	"$(state "$r") $(grep -c 'AccessDenied' "$PGC_WORKDIR/last.err") sts=$(calls mand) $([ "$(reqs mand)" -ge 4 ] && echo 'read first' || echo "only $(reqs mand) requests first")" \
 	"28000 1 sts=2 read first"
 
+# ---- a renewal at the real expiry that cannot reach STS -------------------------
+# As above, but STS is stopped after its first reply, so the mandatory renewal
+# cannot connect. The request fails with what STS raised, a connection failure
+# (08006), not 28000 (#2427 second review, N3).
+start_s3 mandgone 500
+start_sts mandgone --expires-in 4 --stop-after 3600
+webid "$S3_mandgone" "$STS_mandgone"
+STS_MG_PID="${PIDS##* }"
+( for _ in $(seq 1 100); do [ "$(calls mandgone)" -ge 1 ] && break; sleep 0.1; done
+  kill "$STS_MG_PID" 2>/dev/null ) &
+MG_PID=$!
+r="$(res "$RP")"
+wait "$MG_PID"
+check "a renewal at the real expiry that cannot reach STS refuses the read with a connection failure, after its first requests (08006)" \
+	"$(state "$r") sts=$(calls mandgone) $([ "$(reqs mandgone)" -ge 4 ] && echo 'read first' || echo "only $(reqs mandgone) requests first")" \
+	"08006 sts=1 read first"
+
 # ---- static keys never ask STS --------------------------------------------------
 start_s3 stat 500
 printf 'ENVSTATICKEY\tenvstaticsecret\t\t%s\n' "$(( $(date +%s) + 3600 ))" > "$PGC_WORKDIR/creds_stat"
@@ -342,6 +360,19 @@ check "an advisory renewal that cannot reach STS warns, the read completes, and 
 	"$r warnings=$(grep -c '^WARNING: .*could not renew' "$PGC_WORKDIR/last.err") leaked=$(grep -c 'leaked to commit' "$PGC_WORKDIR/last.err")" \
 	"rows=$NROWS warnings=1 leaked=0"
 
+# ---- an advisory renewal whose reply is over the size limit warns ---------------
+# The first reply is valid and expires in 602 s; every later one carries 70000 bytes
+# of padding, past the 64 KB cap. sql-reference promises an oversized reply is a
+# warning before the real expiry, so the read completes with the first credential
+# (#2427 review B1).
+start_s3 big 500
+start_sts big --expires-in 602 --stop-after 602 --oversize 70000 --oversize-after 1
+webid "$S3_big" "$STS_big"
+r="$(res "$RP")"
+check "a renewal whose reply is over the size limit warns, and the read completes with the credential it has" \
+	"$r warnings=$(grep -c '^WARNING: .*could not renew' "$PGC_WORKDIR/last.err") sts=$(calls big) keys=$(keys big)" \
+	"rows=$NROWS warnings=1 sts=2 keys=${STS_AKID}1"
+
 # ---- an advisory failure is tried again after 30 s ----------------------------
 # Each request takes 2.5 s, so the read lasts well past 30 s. The margin crosses
 # 2 s in. STS refuses every call after the first: the first renewal warns, and
@@ -490,6 +521,44 @@ rm -f "$PGC_WORKDIR/s3data/__put_delay__"
 check "a cancelled parallel export's upload listing asks STS nothing" \
 	"$(state "$(cat "$PGC_WORKDIR/parc.res")") STS calls beyond the DELETEs=$(( n2 - n1 - dels )) listings=$lists" \
 	"57014 STS calls beyond the DELETEs=0 listings=0"
+
+# ---- a later cleanup in the same session never reuses a freed sink handle -------
+# One session: an export cancelled before its upload id, whose cleanup takes the
+# sink's own credential, then a cancelled parallel export, both uncached. The first
+# cleanup's source must be cleared when it ends: the parallel export's listing then
+# finds nothing cached and is refused, with no request. A source left set would
+# point at the freed sink handle (#2427 review S1). The shell swaps the fixture's
+# delays while the session sleeps between the two, and counts only the second
+# statement's listings. The part size is reset before the parallel export, so
+# each worker sends one PUT, which the fixture holds as in the arm above.
+start_s3 sticky 0
+start_sts sticky --expires-in 30 --stop-after 3600
+webid "$S3_sticky" "$STS_sticky"
+echo 9 > "$PGC_WORKDIR/s3data/__uploads_delay__"
+( env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA <<SQLEOF > "$PGC_WORKDIR/sticky.out" 2>&1
+\\set VERBOSITY verbose
+SET pgcolumnar.objstore_part_size = 1048576;
+SET statement_timeout = '8s';
+SELECT pgcolumnar.export_parquet('sr_src', 's3://$BUCKET/out/sticky1.parquet');
+SET statement_timeout = '30s';
+SELECT pg_sleep(6);
+RESET pgcolumnar.objstore_part_size;
+SET statement_timeout = '7s';
+SELECT pgcolumnar.parallel_export_parquet('sr_src', 's3://$BUCKET/out/sticky2', 4);
+SQLEOF
+) &
+STICKY_PID=$!
+for _ in $(seq 1 300); do grep -q '^ERROR:' "$PGC_WORKDIR/sticky.out" 2>/dev/null && break; sleep 0.1; done
+rm -f "$PGC_WORKDIR/s3data/__uploads_delay__"
+l1="$(grep -c '^GET .*uploads' "$PGC_WORKDIR/s3_sticky.log")"
+echo 30 > "$PGC_WORKDIR/s3data/__put_delay__"
+wait "$STICKY_PID"
+l2="$(grep -c '^GET .*uploads' "$PGC_WORKDIR/s3_sticky.log")"
+sleep 25
+rm -f "$PGC_WORKDIR/s3data/__put_delay__"
+check "a later cancelled parallel export in the same session lists no uploads: the first cleanup's sink credential is not reused" \
+	"$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\):.*/\1/p' "$PGC_WORKDIR/sticky.out" | tr '\n' ' ')listings in the second=$(( l2 - l1 ))" \
+	"57014 57014 listings in the second=0"
 
 check "no backend died in this suite" \
 	"$(( $(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null) - CRASHES_BEFORE ))" "0"

@@ -13,6 +13,8 @@ switches below each break the reply one way, for the refusal arms:
 
   --error CODE:MESSAGE   reply 403 with an STS <ErrorResponse> naming them
   --oversize N           reply 200 with a body of N bytes of padding first
+  --oversize-after N     with --oversize: answer the first N calls normally, and
+                         pad only the calls after them (#2427 review B1)
   --missing ELEMENT      leave one element (AccessKeyId, SecretAccessKey,
                          SessionToken or Expiration) out of <Credentials>
   --entity               declare an entity in a DOCTYPE and write the access
@@ -130,7 +132,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 with self.server.lock, open(a.creds_file, "a") as f:
                     f.write(f"{akid}\t{secret}\t{token}\t{time.time() + stop_after:.3f}\n")
             out = credentials_xml(a, akid, secret, token, expires_in).encode()
-            if a.oversize:
+            if a.oversize and n > a.oversize_after:
                 out = b"<!--" + b"x" * a.oversize + b"-->" + out
             status = 200
         self.send_response(status)
@@ -157,6 +159,7 @@ def main():
     ap.add_argument("--expires-in", type=int, default=3600)
     ap.add_argument("--error")
     ap.add_argument("--oversize", type=int, default=0)
+    ap.add_argument("--oversize-after", type=int, default=0)
     ap.add_argument("--missing", choices=["AccessKeyId", "SecretAccessKey", "SessionToken", "Expiration"])
     ap.add_argument("--entity", action="store_true")
     ap.add_argument("--status500", action="store_true")

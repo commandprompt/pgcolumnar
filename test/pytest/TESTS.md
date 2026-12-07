@@ -19021,7 +19021,7 @@ The #2423 review added four arms and one value, each passing at the head and fai
 
 ## 437. test_objstore_sts_renewal.py: web identity credentials renewed while a read or a write runs
 
-The twin of `test/objstore_sts_renewal.sh`, with the same 27 check names (#2123 Part 3). A handle that took its credentials from `AssumeRoleWithWebIdentity` checks them each time it signs a request. Inside the 10-minute margin it asks STS for new ones, and a failure there is a WARNING. The handle then keeps signing with the old credentials and waits 30 seconds before it asks again. At the real expiry the renewal is mandatory, and a failure refuses the request with the STS error (`28000`). An abort or a cleanup never asks STS: it signs with the credentials the handle already has. A handle renews for the role and the `allow_ambient` answer it opened with, so a later `SET ROLE` does not change them. An Expiration already past counts as no usable expiry, and one more than 12 hours away is capped at 12 hours (#2420).
+The twin of `test/objstore_sts_renewal.sh`, with the same 30 check names (#2123 Part 3). A handle that took its credentials from `AssumeRoleWithWebIdentity` checks them each time it signs a request. Inside the 10-minute margin it asks STS for new ones, and a failure there is a WARNING. The handle then keeps signing with the old credentials and waits 30 seconds before it asks again. At the real expiry the renewal is mandatory. A failure refuses the request with the error STS raised: `28000` for a refusal, `08006` with no connection. An abort or a cleanup never asks STS: it signs with the credentials the handle already has. A handle renews for the role and the `allow_ambient` answer it opened with, so a later `SET ROLE` does not change them. An Expiration already past counts as no usable expiry, and one more than 12 hours away is capped at 12 hours (#2420).
 
 The fixtures make the 10-minute margin short. The STS stub issues a credential that expires 601 to 606 seconds after it is issued. So the margin crosses 1 to 6 seconds into a read. The SigV4 fixture holds each request, or the answer to the upload's creation, for a set time. It accepts only the keys the stub issued, each until its own expiry. Both fixtures log what they did, so a check counts STS calls and lists the keys that signed. The abort arms read the first credential's issue time and the DELETE's arrival from those logs. So they report whether the abort came after the crossing.
 
@@ -19029,7 +19029,9 @@ The arms cover a read that outlasts its credential, a session token rotated duri
 
 The review of #2427 added twelve arms. A `statement_timeout` during an advisory renewal must end the read with 57014, and an STS that cannot be reached must warn without leaking a handle. A failed renewal is tried again after 30 seconds, and a credential born inside the margin is renewed only at its expiry. Three arms clean up with a credential that was never cached, and none may ask STS. They are an abort past its real expiry, a cleanup before the upload id, and the same with STS stalled 40 seconds. In a cancelled parallel export, the listing of open uploads may not ask STS either, though each delete of a finished file does. A read in the session of a cleanup must still renew. A backend terminated mid-upload aborts it at exit. A parallel export calls STS once per backend. After the cursor arm, alice's own read is still refused.
 
-Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses with the same names. HEAD passes 27 of 27. Main's module fails 8 of the first 15: its cleanup asks STS again past the margin, and it reports no capped lifetime. Twenty mutants are each killed:
+The second review of #2427 added three arms. An advisory renewal whose reply is over 64 kB warns, and the read completes with the credential it has. A renewal at the real expiry that cannot reach STS refuses the read with `08006`. One session runs an export cancelled before its upload id, then a cancelled parallel export, both uncached. The second lists no uploads, and no backend dies. That arm resets the part size before the parallel export, so each worker sends one PUT, which the fixture holds. The dispatcher's listing asserts that no cleanup source is set. Without the assert, a source left set reads a freed handle whose memory was reused, which the arm cannot see.
+
+Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses with the same names. HEAD passes 30 of 30. Main's module fails 8 of the first 15: its cleanup asks STS again past the margin, and it reports no capped lifetime. Twenty-three mutants are each killed:
 
 | Mutant | Fails |
 | --- | --- |
@@ -19053,8 +19055,11 @@ Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses 
 | the cleanup's handles never take the sink's credential | the two uncached cleanup arms: the upload stays |
 | an uncached credential in cleanup asks STS | the same two: 3 STS calls, and 48 s with STS stalled |
 | the upload listing outside the no-renewal state | the cancelled parallel export: one STS call beyond the DELETEs, and one listing |
+| an oversized STS reply not among the downgraded codes | the oversized-reply arm: the read ends with 54000 |
+| the cleanup source not cleared when a sink cleanup ends | the sticky arm and the liveness check: the dispatcher's listing trips its assert |
+| a failed mandatory renewal downgraded like an advisory one | the mandatory arm and the unreachable-STS-at-expiry arm: the read completes |
 
-Eight checks are never red: three premises, the static-key control, the liveness check, the terminated backend, the parallel count, and alice's refusal after the cursor.
+Seven checks are never red: three premises, the static-key control, the terminated backend, the parallel count, and alice's refusal after the cursor. One more mutant survives: the advisory catch not restoring the holdoff counts. No caller signs with interrupts held, so nothing reaches it today.
 
 ### Every test
 

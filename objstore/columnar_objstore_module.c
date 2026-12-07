@@ -2695,7 +2695,14 @@ os_web_identity_credentials(const char *role, const char *region, const char *ur
 
 	c = palloc0(sizeof(OsWebIdCreds));
 	why = os_sts_credentials(reply, c);
-	/* the values are copied out; the reply holds the secret in plain text */
+	/*
+	 * The values are copied out; the reply holds the secret in plain text.
+	 * Zeroing here and in os_webid_renew is partial, not a promise: it
+	 * covers the request body, the reply, a replaced secret and its signing
+	 * key, and an uncached secret, on the path that succeeds. The encoded
+	 * token, the HTTP layer's buffers, the cache's copies, and whatever an
+	 * error or a cancel leaves are freed without zeroing (#2427 review).
+	 */
 	explicit_bzero(reply, strlen(reply));
 	if (res.body != NULL)
 		explicit_bzero(res.body, res.body_len);
@@ -2807,6 +2814,14 @@ os_webid_renew(PgColumnarObjHandle *h)
 		c = os_web_identity_credentials(h->webidRole, h->region, h->url);
 	else
 	{
+		/*
+		 * errfinish zeroes the holdoff counts before the longjmp. A caller
+		 * that signs with interrupts held gets its counts back when the
+		 * failure is downgraded, as the sink's cleanup does (#2427 review).
+		 */
+		uint32		held = InterruptHoldoffCount;
+		uint32		cancelHeld = QueryCancelHoldoffCount;
+
 		PG_TRY();
 		{
 			c = os_web_identity_credentials(h->webidRole, h->region, h->url);
@@ -2834,6 +2849,8 @@ os_webid_renew(PgColumnarObjHandle *h)
 				PG_RE_THROW();
 			}
 			FlushErrorState();
+			InterruptHoldoffCount = held;
+			QueryCancelHoldoffCount = cancelHeld;
 			MemoryContextDelete(tmp);
 			h->webidRetryAt = os_mono_secs() + OS_WEBID_RETRY_SECS;
 			ereport(WARNING,
@@ -4417,6 +4434,8 @@ objstore_sink_finish(PgColumnarObjSink *s)
 
 static char **objstore_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
 									int timeout_ms, char ***upload_ids, int *nuploads);
+static char **os_list_uploads_norenew(const char *url, const PgColumnarObjStoreConfig *cfg,
+									  int timeout_ms, char ***upload_ids, int *nuploads);
 static int	objstore_abort_upload(const char *url, const char *upload_id,
 								  const PgColumnarObjStoreConfig *cfg, int timeout_ms);
 
@@ -4456,7 +4475,7 @@ os_sink_abort_unanswered(PgColumnarObjSink *s)
 	os_cleanup_src = s->h;
 	PG_TRY();
 	{
-		keys = objstore_list_uploads(url, s->cfg, OS_SINK_CLEANUP_MS, &ids, &n);
+		keys = os_list_uploads_norenew(url, s->cfg, OS_SINK_CLEANUP_MS, &ids, &n);
 		for (i = 0; i < n; i++)
 		{
 			long		left;
@@ -5279,8 +5298,8 @@ os_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
  * parallel export's dispatcher calls it with interrupts held and no sink.
  */
 static char **
-objstore_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
-					  int timeout_ms, char ***upload_ids, int *nuploads)
+os_list_uploads_norenew(const char *url, const PgColumnarObjStoreConfig *cfg,
+						int timeout_ms, char ***upload_ids, int *nuploads)
 {
 	char	  **keys;
 
@@ -5295,6 +5314,20 @@ objstore_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
 	}
 	PG_END_TRY();
 	return keys;
+}
+
+/*
+ * The API's listing, which the parallel export's dispatcher calls. It has no
+ * sink, so no cleanup source may be set: one left set by an earlier cleanup
+ * would point at a handle that cleanup freed (#2427 review S1). The sink's
+ * own cleanup lists through os_list_uploads_norenew, with its source set.
+ */
+static char **
+objstore_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
+					  int timeout_ms, char ***upload_ids, int *nuploads)
+{
+	Assert(os_cleanup_src == NULL);
+	return os_list_uploads_norenew(url, cfg, timeout_ms, upload_ids, nuploads);
 }
 
 static int

@@ -3046,7 +3046,8 @@ with the credentials STS returns.
     30 seconds later. A reply that expires within 10 minutes is also not
     renewed again for 30 seconds.
   - At or past the expiry, the renewal must succeed. If it fails, the request
-    fails with 28000 and the STS error.
+    fails with the error STS raised, as listed under **Refusals** below. A
+    refusal gives 28000, and an STS that cannot be reached gives 08006.
   - Aborting an upload after a cancelled or failed export never calls STS, nor
     does listing the uploads left open. Both sign with the cached credentials,
     even inside the 10 minutes, or else with those of the upload being cleaned

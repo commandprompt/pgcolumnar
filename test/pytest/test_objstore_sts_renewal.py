@@ -320,6 +320,26 @@ def sr(pgc_cluster):
         r["mand"] = (f"{res.state} {int('AccessDenied' in res.text)} sts={calls('mand')} "
                      f"{'read first' if nreq >= 4 else f'only {nreq} requests first'}")
 
+        # ---- a renewal at the real expiry that cannot reach STS ----
+        s3, sts = start_s3("mandgone", 500), start_sts("mandgone", "--expires-in", "4", "--stop-after", "3600")
+        webid_env(s3, sts)
+        mg_stub = procs[-1]
+
+        def stop_mg():
+            for _ in range(100):
+                if calls("mandgone") >= 1:
+                    break
+                time.sleep(0.1)
+            mg_stub.kill()
+
+        th = threading.Thread(target=stop_mg)
+        th.start()
+        res = _run(dsn, [RP])
+        th.join()
+        nreq = reqs("mandgone")
+        r["mandgone"] = (f"{res.state} sts={calls('mandgone')} "
+                         f"{'read first' if nreq >= 4 else f'only {nreq} requests first'}")
+
         # ---- static keys never ask STS ----
         s3 = start_s3("stat", 500)
         (work / "creds_stat").write_text(f"ENVSTATICKEY\tenvstaticsecret\t\t{int(time.time()) + 3600}\n")
@@ -469,6 +489,14 @@ def sr(pgc_cluster):
         leaked = sum(1 for m in res.notices if "leaked to commit" in m)
         r["gone"] = f"{res} warnings={warns} leaked={leaked}"
 
+        # ---- an advisory renewal whose reply is over the size limit warns ----
+        s3, sts = start_s3("big", 500), start_sts("big", "--expires-in", "602", "--stop-after", "602",
+                                                  "--oversize", "70000", "--oversize-after", "1")
+        webid_env(s3, sts)
+        res = _run(dsn, [RP])
+        warns = sum(1 for m in res.notices if m.startswith("WARNING") and "could not renew" in m)
+        r["big"] = f"{res} warnings={warns} sts={calls('big')} keys={keys('big')}"
+
         # ---- an advisory failure is tried again after 30 s ----
         s3, sts = start_s3("retry", 2500), start_sts("retry", "--expires-in", "602", "--stop-after", "602",
                                                      "--fail-after", "1")
@@ -592,6 +620,47 @@ def sr(pgc_cluster):
         r["parc"] = (f"{got['res'].state if 'res' in got else 'no result'} "
                      f"STS calls beyond the DELETEs={n2 - n1 - dels} listings={lists}")
 
+        # ---- a later cleanup in the same session never reuses a freed sink handle ----
+        s3, sts = start_s3("sticky", 0), start_sts("sticky", "--expires-in", "30", "--stop-after", "3600")
+        webid_env(s3, sts)
+        (data / "__uploads_delay__").write_text("9\n")
+        states, first_done = [], threading.Event()
+
+        def sticky():
+            try:
+                with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+                    conn.execute("SET pgcolumnar.objstore_part_size = 1048576")
+                    for timeout, sql in (
+                            ("8s", f"SELECT pgcolumnar.export_parquet('sr_src', 's3://{BUCKET}/out/sticky1.parquet')"),
+                            ("30s", "SELECT pg_sleep(6)"),
+                            ("7s", f"SELECT pgcolumnar.parallel_export_parquet('sr_src', 's3://{BUCKET}/out/sticky2', 4)")):
+                        if timeout == "7s":     # one PUT per worker, held by the fixture
+                            conn.execute("RESET pgcolumnar.objstore_part_size")
+                        conn.execute(f"SET statement_timeout = '{timeout}'")
+                        try:
+                            conn.execute(sql)
+                        except psycopg.Error as exc:
+                            states.append(exc.sqlstate or type(exc).__name__)
+                        first_done.set()
+            except psycopg.Error as exc:
+                states.append(exc.sqlstate or type(exc).__name__)
+            first_done.set()
+
+        def listings():
+            return sum(1 for ln in _lines(work / "s3_sticky.log") if ln.startswith("GET ") and "uploads" in ln)
+
+        th = threading.Thread(target=sticky)
+        th.start()
+        first_done.wait(30)
+        (data / "__uploads_delay__").unlink(missing_ok=True)
+        l1 = listings()
+        (data / "__put_delay__").write_text("30\n")
+        th.join(120)
+        l2 = listings()
+        time.sleep(25)
+        (data / "__put_delay__").unlink(missing_ok=True)
+        r["sticky"] = f"{' '.join(states)} listings in the second={l2 - l1}"
+
         after = _crashes(log)
         r["died"] = str(after - before) if isinstance(after, int) and isinstance(before, int) else str(after)
         yield r
@@ -630,8 +699,12 @@ CHECKS = [
     ("curs2", "after the cursor closes, alice's own read is still refused, with no STS call (28000)", "28000 sts=0"),
     ("tmo", "a statement_timeout during an advisory renewal ends the read with 57014, and leaks no handle",
      "57014 within 12 s leaked=0"),
+    ("mandgone", "a renewal at the real expiry that cannot reach STS refuses the read with a connection failure, after its first requests (08006)",
+     "08006 sts=1 read first"),
     ("gone", "an advisory renewal that cannot reach STS warns, the read completes, and its handle is not leaked",
      "rows=400000 warnings=1 leaked=0"),
+    ("big", "a renewal whose reply is over the size limit warns, and the read completes with the credential it has",
+     "rows=400000 warnings=1 sts=2 keys=ASIARENEW1"),
     ("retry", "a renewal that fails while the credential is valid is tried again after 30 s, and warns again",
      "rows=400000 warnings=2 sts=3"),
     ("short", "a renewal that returns a credential inside the margin is not tried again before that credential expires",
@@ -647,6 +720,8 @@ CHECKS = [
      "killed=1 sts=1 keys=ASIARENEW1 open=0 delete=1"),
     ("par", "a parallel export calls STS once in the dispatcher and once in each worker",
      "rows=400000 one call per backend"),
+    ("sticky", "a later cancelled parallel export in the same session lists no uploads: the first cleanup's sink credential is not reused",
+     "57014 57014 listings in the second=0"),
     ("parc", "a cancelled parallel export's upload listing asks STS nothing",
      "57014 STS calls beyond the DELETEs=0 listings=0"),
     ("died", "no backend died in this suite", "0"),
