@@ -4065,3 +4065,12 @@ CREATE FUNCTION pgcolumnar.merge_small_groups(tablename regclass, min_fill float
 
 COMMENT ON FUNCTION pgcolumnar.merge_small_groups(regclass, float8)
 	IS 'merge runs of small, all-visible, adjacent row groups into full ones online; returns the groups retired (#2254)';
+
+CREATE FUNCTION pgcolumnar.row_lock_mark_usage(OUT entries_in_use bigint,
+											   OUT overflow_flushes bigint)
+	RETURNS record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_row_lock_mark_usage';
+
+COMMENT ON FUNCTION pgcolumnar.row_lock_mark_usage()
+	IS 'the shared table of unflushed row marks: entries in use now, and how many times a writer found it full and flushed its marks instead (#2095)';

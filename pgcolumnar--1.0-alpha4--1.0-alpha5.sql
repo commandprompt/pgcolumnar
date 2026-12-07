@@ -3070,3 +3070,12 @@ CREATE FUNCTION pgcolumnar.iceberg_refs(metadata_path text)
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_refs(text)
 	IS 'list the branches and tags of an Apache Iceberg table; main is synthesized from current-snapshot-id when the metadata has no main ref (#2113)';
+
+CREATE FUNCTION pgcolumnar.row_lock_mark_usage(OUT entries_in_use bigint,
+											   OUT overflow_flushes bigint)
+	RETURNS record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_row_lock_mark_usage';
+
+COMMENT ON FUNCTION pgcolumnar.row_lock_mark_usage()
+	IS 'the shared table of unflushed row marks: entries in use now, and how many times a writer found it full and flushed its marks instead (#2095)';

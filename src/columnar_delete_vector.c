@@ -23,6 +23,7 @@
 
 #include "columnar_delete_vector.h"
 #include "columnar_cid_registry.h"
+#include "columnar_row_mark.h"
 #include "columnar_metadata.h"
 #include "access/relation.h"
 #include "access/xact.h"
@@ -641,6 +642,15 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 
 		PgColumnarUpsertDeleteVector(buf->storageId, &rm);
 	}
+
+	/*
+	 * The catalog rows exist, so a dirty read finds these marks: remove them
+	 * from the shared table (#2095, section 5). A kept buffer's marks stay
+	 * published, because the subtransaction this flush ran under may abort and
+	 * take its catalog rows with it.
+	 */
+	if (!keep)
+		PgColumnarRowMarkFlushed(buf->storageId, buf->subid);
 
 	/*
 	 * Clear the VM bits again, now that the delete_vector rows exist (#2059).

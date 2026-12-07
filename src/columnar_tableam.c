@@ -17,6 +17,7 @@
 #include "columnar_sink.h"
 #include "columnar_delete_vector.h"
 #include "columnar_cid_registry.h"
+#include "columnar_row_mark.h"
 #include "columnar_metadata.h"
 #include "columnar_reader.h"
 #include "columnar_storage.h"
@@ -3231,6 +3232,21 @@ pgcolumnar_flush_if_buffered(Relation rel, uint64 rowNumber)
 }
 
 /*
+ * pgcolumnar_publish_mark
+ *		Publish a writer's mark of a row in the shared table (#2095, section 5).
+ *		A full table makes the writer flush its marks of this relation instead,
+ *		which writes the row's mark to the catalog, where a dirty read finds it.
+ */
+static void
+pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind)
+{
+	if (PgColumnarRowMarkPublish(PgColumnarStorageId(rel), rowNumber, kind))
+		return;
+	PgColumnarFlushDeleteVectorForRelation(rel);
+	PgColumnarRowMarkCountOverflow();
+}
+
+/*
  * pgcolumnar_tuple_delete
  *		Mark the row addressed by tid as deleted in the delete vector (spec 9). The
  *		stripe is not rewritten. The tid is the synthetic item pointer the scan
@@ -3263,7 +3279,15 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 
 	PgColumnarMarkRowDeleted(rel, rowNumber, cid);
 
-	/* #2095: mark first, then wait for the row's lockers (section 4) */
+	/* #2095: mark and publish first, then wait for the row's lockers (section 4) */
+#if PG_VERSION_NUM >= 190000
+	pgcolumnar_publish_mark(rel, rowNumber,
+							(options & TABLE_DELETE_CHANGING_PARTITION) != 0
+							? PGCOLUMNAR_ROW_MARK_MOVE : PGCOLUMNAR_ROW_MARK_DELETE);
+#else
+	pgcolumnar_publish_mark(rel, rowNumber,
+							changingPart ? PGCOLUMNAR_ROW_MARK_MOVE : PGCOLUMNAR_ROW_MARK_DELETE);
+#endif
 	PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
 	return TM_Ok;
 }
@@ -3311,9 +3335,10 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	PgColumnarMarkRowDeleted(rel, oldRowNumber, cid);
 
 	/*
-	 * #2095: mark first, then wait for the row's lockers (section 4). Every
-	 * UPDATE tests as a key UPDATE until key detection (step 4).
+	 * #2095: mark and publish first, then wait for the row's lockers (section
+	 * 4). Every UPDATE tests as a key UPDATE until key detection (step 4).
 	 */
+	pgcolumnar_publish_mark(rel, oldRowNumber, PGCOLUMNAR_ROW_MARK_UPDATE);
 	PgColumnarRowTagTestWrite(rel, oldRowNumber, LockTupleExclusive);
 
 	writeState = PgColumnarGetWriteState(rel);
@@ -3383,10 +3408,14 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 static TM_Result
 PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 						TupleTableSlot *slot, LockTupleMode mode,
-						LockWaitPolicy wait_policy, TM_FailureData *tmfd)
+						LockWaitPolicy wait_policy, uint8 flags,
+						TM_FailureData *tmfd)
 {
 	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
+	uint64		storageId = PgColumnarStorageId(rel);
+	uint8		kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
 	TM_Result	result;
+	bool		fresh;
 	bool		live;
 
 	ItemPointerCopy(tid, &tmfd->ctid);
@@ -3394,12 +3423,73 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	tmfd->cmax = InvalidCommandId;
 	tmfd->traversed = false;
 
+	/* without the shared table a locker would miss open writers (item 2) */
+	if (!PgColumnarRowMarkAvailable())
+		COLUMNAR_UNSUPPORTED("row locking without pgcolumnar in shared_preload_libraries");
+
 	if (PgColumnarDeleteVectorBufferedDeleted(rel, rowNumber, NULL))
 		COLUMNAR_UNSUPPORTED("row locking of a row this transaction deleted");
 
-	result = PgColumnarRowTagLock(rel, rowNumber, mode, wait_policy);
+	result = PgColumnarRowTagLock(rel, rowNumber, mode, wait_policy, &fresh);
 	if (result != TM_Ok)
 		return result;
+
+	/*
+	 * The marks, read after the tag (section 5): the shared table, then the
+	 * catalog under a dirty snapshot, whose fetch reports the transaction still
+	 * deleting this row (#2390). The flush writes the catalog before it removes
+	 * the entries, so this order misses nothing. Wait for an open writer, then
+	 * look again: it may have aborted.
+	 */
+	for (;;)
+	{
+		TransactionId xwait = InvalidTransactionId;
+		uint8		k = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+
+		if (PgColumnarRowMarkLookup(storageId, rowNumber, &xwait, &k) &&
+			!TransactionIdIsCurrentTransactionId(xwait) &&
+			!TransactionIdIsInProgress(xwait))
+			xwait = InvalidTransactionId;	/* a writer that died: absent */
+
+		if (!TransactionIdIsValid(xwait))
+		{
+			SnapshotData dirty;
+
+			InitDirtySnapshot(dirty);
+			k = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+			(void) PgColumnarReadRowByNumberCols(rel, &dirty, rowNumber,
+												 slot->tts_values,
+												 slot->tts_isnull, NULL);
+			xwait = dirty.xmax;
+		}
+		if (!TransactionIdIsValid(xwait))
+			break;
+		if (TransactionIdIsCurrentTransactionId(xwait))
+			COLUMNAR_UNSUPPORTED("row locking of a row this transaction deleted");
+
+		kind = k;
+		tmfd->xmax = xwait;
+		if (wait_policy == LockWaitBlock)
+			XactLockTableWait(xwait, rel, tid, XLTW_Lock);
+#if PG_VERSION_NUM >= 180000
+		else if (!ConditionalXactLockTableWait(xwait,
+											   wait_policy == LockWaitError &&
+											   log_lock_failures))
+#else
+		else if (!ConditionalXactLockTableWait(xwait))
+#endif
+		{
+			if (wait_policy == LockWaitError)
+				ereport(ERROR,
+						(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+						 errmsg("could not obtain lock on row in relation \"%s\"",
+								RelationGetRelationName(rel))));
+			/* SKIP LOCKED: a skipped row must not stay locked */
+			if (fresh)
+				PgColumnarRowTagRelease(rel, rowNumber, mode);
+			return TM_WouldBlock;
+		}
+	}
 
 	/*
 	 * Still live at the latest snapshot, pushed active as a catalog scan
@@ -3421,8 +3511,33 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	if (!live)
 		live = PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
 											 slot->tts_values, slot->tts_isnull);
+
+	/*
+	 * A writer committed after the caller's snapshot (section 1). A DELETE we
+	 * saw in the shared table is TM_Deleted. Anything else is TM_Updated: a
+	 * flushed mark has no kind until step 3. Under READ COMMITTED, with
+	 * FIND_LAST_VERSION, that is 40001 rather than the new version (#683).
+	 */
 	if (!live)
-		COLUMNAR_UNSUPPORTED("row locking of a row another transaction deleted or updated");
+	{
+		if (kind == PGCOLUMNAR_ROW_MARK_DELETE)
+			return TM_Deleted;
+		if (kind == PGCOLUMNAR_ROW_MARK_MOVE)
+		{
+			/* heap's own text, as heapam_tuple_lock raises it (B2) */
+			if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						 errmsg("tuple to be locked was already moved to another partition due to concurrent update")));
+			ItemPointerSetMovedPartitions(&tmfd->ctid);
+			return TM_Updated;
+		}
+		if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+		return TM_Updated;
+	}
 
 	if (!pgcolumnar_tuple_fetch_row_version(rel, tid, snapshot, slot))
 		COLUMNAR_UNSUPPORTED("row locking of a row this snapshot cannot see");
@@ -3470,7 +3585,7 @@ pgcolumnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 						 "replicate into a heap table.")));
 
 	return PgColumnarTupleLockLive(rel, tid, snapshot, slot, mode, wait_policy,
-								   tmfd);
+								   flags, tmfd);
 }
 
 /*
@@ -7900,6 +8015,9 @@ _PG_init(void)
 
 	pgcolumnar_prev_planner_hook = planner_hook;
 	planner_hook = pgcolumnar_planner;
+
+	/* the shared table of unflushed row marks, and its setting (#2095) */
+	PgColumnarRowMarkInit();
 
 	MarkGUCPrefixReserved("pgcolumnar");
 

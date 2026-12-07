@@ -709,7 +709,7 @@ row_tag_try(const LOCKTAG *tag, LOCKMODE lockmode, bool count)
  */
 TM_Result
 PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
-					 LockWaitPolicy waitPolicy)
+					 LockWaitPolicy waitPolicy, bool *fresh)
 {
 	uint64		storageId = PgColumnarStorageId(rel);
 	LOCKMODE	lockmode = row_tag_mode(mode);
@@ -728,6 +728,7 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 	 * LWLock (N2). LWLockAcquire holds interrupts, so a held LWLock shows here.
 	 */
 	Assert(InterruptHoldoffCount == 0);
+	*fresh = false;
 
 	/* a tag this transaction already holds in this mode needs nothing more */
 #if PG_VERSION_NUM >= 170000
@@ -765,6 +766,7 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 		if (row_tag_try(&rowTag, lockmode, true))
 		{
 			LockRelease(&gate, lockmode, false);
+			*fresh = true;
 			return TM_Ok;
 		}
 
@@ -779,6 +781,7 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 		if (row_tag_try(&gate, lockmode, false))
 		{
 			LockRelease(&gate, lockmode, false);
+			*fresh = counted;
 			return TM_Ok;
 		}
 
@@ -789,6 +792,24 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 		(void) LockAcquire(&gate, lockmode, false, false);
 		LockRelease(&gate, lockmode, false);
 	}
+}
+
+/*
+ * PgColumnarRowTagRelease
+ *		Give back a tag PgColumnarRowTagLock newly granted (*fresh), with its
+ *		place in the budget: SKIP LOCKED found the row marked by an open writer
+ *		(section 5), and a skipped row must not stay locked.
+ */
+void
+PgColumnarRowTagRelease(Relation rel, uint64 rowNumber, LockTupleMode mode)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	LOCKTAG		rowTag;
+
+	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
+						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
+	if (LockRelease(&rowTag, row_tag_mode(mode), false))
+		(*row_lock_granted())--;
 }
 
 /*

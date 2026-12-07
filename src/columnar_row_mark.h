@@ -1,0 +1,27 @@
+/*-------------------------------------------------------------------------
+ *
+ * columnar_row_mark.h
+ *	  The shared table of unflushed row marks (#2095, section 5).
+ *
+ *-------------------------------------------------------------------------
+ */
+#ifndef COLUMNAR_ROW_MARK_H
+#define COLUMNAR_ROW_MARK_H
+
+/* the kind of deletion a mark records */
+#define PGCOLUMNAR_ROW_MARK_UNKNOWN	0	/* a flushed mark: the catalog has no kind until step 3 */
+#define PGCOLUMNAR_ROW_MARK_DELETE	1
+#define PGCOLUMNAR_ROW_MARK_UPDATE	2
+#define PGCOLUMNAR_ROW_MARK_MOVE	3	/* moved to another partition */
+
+extern int	pgcolumnar_row_lock_marks;
+
+extern void PgColumnarRowMarkInit(void);
+extern bool PgColumnarRowMarkAvailable(void);
+extern bool PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind);
+extern void PgColumnarRowMarkCountOverflow(void);
+extern void PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid);
+extern bool PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,
+									TransactionId *xid, uint8 *kind);
+
+#endif							/* COLUMNAR_ROW_MARK_H */
