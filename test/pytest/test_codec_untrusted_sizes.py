@@ -251,9 +251,15 @@ CODECS = ["none", "snappy", "gzip", "zstd", "lz4_raw", "brotli"]
 
 def test_the_generator_wrote_every_file(cus, expect):
     expect.text(cus["gen"], "wrote 28 files", "premise: the generator wrote every file")
+
+
+def test_pyarrow_reads_every_honest_page(cus, expect):
     expect.text("".join(f"{c}:{_fact(cus, f'ok_{c}', 'pyarrow')} " for c in CODECS),
                 "none:0,7,14,21 snappy:0,7,14,21 gzip:0,7,14,21 zstd:0,7,14,21 lz4_raw:0,7,14,21 brotli:0,7,14,21 ",
                 "premise: pyarrow reads every honest page as 0, 7, 14, 21")
+
+
+def test_python_zlib_inflates_the_gzip_bomb(cus, expect):
     expect.text(_fact(cus, "bomb_gzip", "zlib"), "ok:1073741822",
                 "premise: Python's zlib inflates the GZIP bomb to 1073741822 bytes")
 
@@ -287,9 +293,13 @@ def test_a_snappy_claim_inside_the_bound_but_not_usize_is_refused_before_the_buf
 
 # ---- 3. the size guard --------------------------------------------------------------
 @pytest.mark.parametrize("codec", ["gzip", "zstd", "lz4_raw", "brotli"])
-def test_usize_at_and_below_max_alloc_is_refused_xx001(cus, expect, codec):
+def test_usize_at_max_alloc_is_refused_xx001(cus, expect, codec):
     expect.text(_err_of(cus["dsn"], _rp(cus, f"max_{codec}")), _want(cus, f"max_{codec}", codec, DECODE),
                 f"a {NAME[codec]} page with usize 0x3FFFFFFF, MaxAllocSize, is refused XX001")
+
+
+@pytest.mark.parametrize("codec", ["gzip", "zstd", "lz4_raw", "brotli"])
+def test_usize_below_max_alloc_is_refused_xx001(cus, expect, codec):
     expect.text(_err_of(cus["dsn"], _rp(cus, f"maxm1_{codec}")), _want(cus, f"maxm1_{codec}", codec, DECODE),
                 f"a {NAME[codec]} page with usize 0x3FFFFFFE is refused XX001")
 
@@ -328,9 +338,10 @@ def test_the_avro_array_grows_as_entries_decode(cus, expect):
                 "without a 256 MB VmHWM")
 
 
-def test_the_avro_array_doubles(cus, expect):
+@pytest.fixture(scope="module")
+def blocks_4096(cus):
+    """-> (the entry count, the DEBUG1 notices) of one read of 4096 one-entry blocks"""
     notices = []
-    count = None
     try:
         with psycopg.connect(cus["dsn"], autocommit=True) as conn:
             conn.add_notice_handler(lambda d: notices.append(d.message_primary or ""))
@@ -338,7 +349,15 @@ def test_the_avro_array_doubles(cus, expect):
             count = str(conn.execute(_av(cus, "avro_blocks_4096")).fetchone()[0])
     except psycopg.Error as exc:
         count = query_error(f"{exc.sqlstate} {exc.diag.message_primary}")
-    expect.text(count, "4096", "4096 Avro blocks of one entry each read as 4096 entries")
+    return count, notices
+
+
+def test_4096_avro_blocks_read(blocks_4096, expect):
+    expect.text(blocks_4096[0], "4096", "4096 Avro blocks of one entry each read as 4096 entries")
+
+
+def test_the_avro_array_doubles(blocks_4096, expect):
+    notices = blocks_4096[1]
     m = [re.fullmatch(r"pgcolumnar avro: entries=4096 blocks=4096 array_grows=(\d+)", n) for n in notices]
     m = [x for x in m if x]
     if m:
@@ -367,11 +386,15 @@ def test_every_control_read_succeeds_under_the_limit(leak, expect):
 
 
 @pytest.mark.parametrize("codec", ["gzip", "zstd", "brotli"])
-def test_a_failed_output_allocation_frees_the_decoder(cus, leak, expect, codec):
-    got = leak[codec]
-    expect.text(got.rsplit(" ", 1)[0], "53200" if cus["linked"][codec] else "0A000",
+def test_every_read_fails_53200_under_the_limit(cus, leak, expect, codec):
+    expect.text(leak[codec].rsplit(" ", 1)[0], "53200" if cus["linked"][codec] else "0A000",
                 f"premise: each of 4000 reads of a {NAME[codec]} page of usize 0x3FFFFFFE under the address-space "
                 f"limit fails 53200")
+
+
+@pytest.mark.parametrize("codec", ["gzip", "zstd", "brotli"])
+def test_a_failed_output_allocation_frees_the_decoder(cus, leak, expect, codec):
+    got = leak[codec]
     try:
         d = int(got.rsplit(" ", 1)[1]) - int(leak["ctrl"].rsplit(" ", 1)[1])
         v = "yes" if d < 2048 else f"no (grew {d} kB more than the control)"
@@ -383,10 +406,14 @@ def test_a_failed_output_allocation_frees_the_decoder(cus, leak, expect, codec):
 
 
 # ---- 4. cancel ----------------------------------------------------------------------
-@pytest.mark.parametrize("codec", ["gzip", "zstd", "brotli"])
-def test_a_statement_timeout_lands_mid_decode(cus, expect, codec):
+@pytest.fixture(scope="module")
+def cancel(cus):
+    return {c: _cancel(cus, c) for c in ("gzip", "zstd", "brotli")}
+
+
+def _cancel(cus, codec):
     """One uncancelled read's time, the best of two, then up to three statement_timeouts
-    at seven tenths of it, as the shell measures them."""
+    at seven tenths of it, as the shell measures them: (premise, cancel)."""
     sql = _rp(cus, f"bomb_{codec}")
     t = None
     for _ in range(2):
@@ -413,11 +440,19 @@ def test_a_statement_timeout_lands_mid_decode(cus, expect, codec):
                   else f"no ({lat} ms past a {to} ms timeout, bound {bound})")
     else:
         prem = cancel = t
-    nolib = "yes" if cus["linked"][codec] else "(read refused 0A000)"
-    expect.text(prem, nolib,
+    return prem, cancel
+
+
+@pytest.mark.parametrize("codec", ["gzip", "zstd", "brotli"])
+def test_one_uncancelled_read_takes_120_ms(cus, cancel, expect, codec):
+    expect.text(cancel[codec][0], "yes" if cus["linked"][codec] else "(read refused 0A000)",
                 f"premise: one uncancelled read of a {NAME[codec]} page of 0x3FFFFFFE zeros runs to its end and "
                 f"takes at least 120 ms")
-    expect.text(cancel, nolib,
+
+
+@pytest.mark.parametrize("codec", ["gzip", "zstd", "brotli"])
+def test_a_statement_timeout_lands_mid_decode(cus, cancel, expect, codec):
+    expect.text(cancel[codec][1], "yes" if cus["linked"][codec] else "(read refused 0A000)",
                 f"a statement_timeout mid-decode of a {NAME[codec]} page of 0x3FFFFFFE zeros ends the statement "
                 f"57014 within an eighth of one read's time")
 
