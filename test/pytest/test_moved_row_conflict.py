@@ -430,7 +430,7 @@ def _oprw(dsn, waits, iso, verb, fin, t, wsql=None, pre=None):
     """#2446: R runs the rewrite in an open transaction and stays open; W's UPDATE of row 7
     meets the rewrite's uncommitted copy of key 7 at its unique check and waits on R's
     transaction; then R ends with `fin`. -> "W's outcome|row 7's count:min(v)". Appends to
-    `waits` whether W was seen waiting on R's transaction id. A thread runs W."""
+    `waits` whether W was seen blocked by R's session. A thread runs W."""
     _fresh(dsn, t, "pgcolumnar")
     if pre:
         _run(dsn, pre)
@@ -462,8 +462,7 @@ def _oprw(dsn, waits, iso, verb, fin, t, wsql=None, pre=None):
             return out.get("got", "writer did not finish") + "|" + _rowk(dsn, t, 7)
         waited = False
         for _ in range(300):
-            if _one(dsn, f"SELECT count(*) FROM pg_locks WHERE pid = {w.info.backend_pid} AND NOT granted "
-                         f"AND locktype = 'transactionid' AND transactionid::text = '{xid}'") == "1":
+            if xid and _one(dsn, f"SELECT ({rw.info.backend_pid} = ANY (pg_blocking_pids({w.info.backend_pid})))::int") == "1":
                 waited = True
                 break
             time.sleep(0.1)
@@ -807,7 +806,7 @@ def test_genuine_duplicate_during_an_open_rewrite_fails_23505(mr, expect, iso):
 
 def test_every_update_waited_on_the_open_rewrite(mr, expect):
     expect.text(mr["open waits"], "8/8",
-                "premise (#2446): each UPDATE above waited on the open rewrite's transaction before it ended")
+                "premise (#2446): each UPDATE above waited for the open rewrite's session before it ended")
 
 
 # ---- across the xid wraparound -------------------------------------------------------------

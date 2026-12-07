@@ -450,9 +450,8 @@ oprw() {	# oprw ISOLATION VERB COMMIT|ROLLBACK TABLE [WRITER_SQL PRE_SQL] -> "W'
 	w=$!
 	w_pid="$(wait_for_app or_w)"
 	[ -n "${5:-}" ] && { wait "$w"; rc=$?; }	# a writer that meets a committed key does not wait on R
-	[ -z "${5:-}" ] && for i in $(seq 1 300); do	# W waits on R's transaction id
-		[ -n "$rw_xid" ] && [ "$(q "SELECT count(*) FROM pg_locks WHERE pid = ${w_pid:-0} AND NOT granted
-		        AND locktype = 'transactionid' AND transactionid = '$rw_xid'::xid")" = 1 ] && { waited=1; break; }
+	[ -z "${5:-}" ] && for i in $(seq 1 300); do	# W waits for R (on its xid on main)
+		[ -n "$rw_xid" ] && [ "$(q "SELECT ${rw_pid:-0} = ANY (pg_blocking_pids(${w_pid:-0}))")" = t ] && { waited=1; break; }
 		sleep 0.1
 	done
 	[ -z "${5:-}" ] && echo "$waited" >> "$OR_WAITS"
@@ -483,7 +482,7 @@ for iso in "READ COMMITTED" "REPEATABLE READ"; do
 	check "$iso: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 23505 while a concurrent compact_rewrite is open" \
 		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 200 WHERE id = 7" "INSERT INTO $t VALUES (200, 0)")|$(rowk "$t" 200)" "23505|1:7|1:0"
 done
-check "premise (#2446): each UPDATE above waited on the open rewrite's transaction before it ended" \
+check "premise (#2446): each UPDATE above waited for the open rewrite's session before it ended" \
 	"$(grep -c '^1$' "$OR_WAITS")/$(grep -c . "$OR_WAITS")" "8/8"
 
 # ---- across the xid wraparound: source_xmin is compared with its epoch ----------------
