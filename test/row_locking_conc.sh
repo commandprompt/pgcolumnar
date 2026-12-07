@@ -395,6 +395,13 @@ both "past the budget, a key UPDATE of a referenced parent waits for the childre
 	"waits|ok|0:-1" "waits|ok|0:-1" fk "$R1B" ROLLBACK "UPDATE %s SET id = 9400 WHERE id = 1400;" "" "" "$ROW1400"
 both "documented: past the budget, a DELETE of a parent no child references waits on pgcolumnar; heap does not wait" \
 	"none|ok|0:-1" "waits|ok|0:-1" fk "$R1B" COMMIT "DELETE FROM %s WHERE id = 2500;" "" "" "$ROW2500"
+# R2's writer side: B holds FOR UPDATE on rows 1..1500, past the budget, so rows
+# past the first 1024 are guarded only by B's gate. A's plain UPDATE of row 1400
+# must wait for B, as on heap. A writer that tested only the row's tag would pass:
+# the escalator took that tag and released it at once (section 4).
+R2W="SELECT count(*) FROM (SELECT id FROM %s WHERE id <= 1500 ORDER BY id FOR UPDATE) s;"
+both "past the budget, an UPDATE of a row an escalated FOR UPDATE holds waits for it" \
+	"waits|ok|1:5" "waits|ok|1:5" "" "$R2W" COMMIT "UPDATE %s SET v = 5 WHERE id = 1400;" "" "" "$ROW1400"
 
 # R3's storage pin: B holds FOR UPDATE on rows 1..1500, 1490 once 10 are deleted,
 # past the budget. A rewrite of

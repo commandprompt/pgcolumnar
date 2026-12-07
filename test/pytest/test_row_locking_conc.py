@@ -54,6 +54,7 @@ NAP = [
 R1B = "INSERT INTO {t}_c SELECT g % 1500 + 1 FROM generate_series(1, 3000) g;"
 ROW1400 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 1400"
 ROW2500 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 2500"
+R2W = "SELECT count(*) FROM (SELECT id FROM {t} WHERE id <= 1500 ORDER BY id FOR UPDATE) s;"
 R2A1 = "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 1501 AND 2500 FOR UPDATE) s;"
 R2B = "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id <= 1500 FOR UPDATE) s;"
 R2A2 = "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 2501 AND 3000 FOR UPDATE) s;"
@@ -70,6 +71,9 @@ SCEN = [
      "waits|ok|0:-1", "waits|ok|0:-1", "fk", R1B, "ROLLBACK", "UPDATE {t} SET id = 9400 WHERE id = 1400;", {"row": ROW1400}),
     ("r1free", "documented: past the budget, a DELETE of a parent no child references waits on pgcolumnar; heap does not wait",
      "none|ok|0:-1", "waits|ok|0:-1", "fk", R1B, "COMMIT", "DELETE FROM {t} WHERE id = 2500;", {"row": ROW2500}),
+    # R2's writer side: rows past the budget are guarded only by the gate (section 4)
+    ("r2upd", "past the budget, an UPDATE of a row an escalated FOR UPDATE holds waits for it",
+     "waits|ok|1:5", "waits|ok|1:5", "", R2W, "COMMIT", "UPDATE {t} SET v = 5 WHERE id = 1400;", {"row": ROW1400}),
 ]
 STEPS = [
     ("g1", "while one locker waits for a busy row, FOR NO KEY UPDATE of another row does not wait",
