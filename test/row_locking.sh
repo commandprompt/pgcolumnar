@@ -52,6 +52,14 @@ BEGIN
 	END IF;
 	RETURN pgcolumnar.compact_rewrite(t, 0.0);
 END \$\$;
+CREATE OR REPLACE FUNCTION rl_recluster(t regclass) RETURNS bigint LANGUAGE plpgsql AS \$\$
+BEGIN
+	IF (SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.oid = t) = 'heap' THEN
+		EXECUTE format('UPDATE %s SET v = v WHERE id BETWEEN 1 AND 1000', t);
+		RETURN 0;
+	END IF;
+	RETURN pgcolumnar.recluster(t, 'id');
+END \$\$;
 CREATE OR REPLACE FUNCTION rl_keytrig() RETURNS trigger LANGUAGE plpgsql AS \$\$
 BEGIN
 	IF NEW.v = 42 THEN NEW.id := NEW.id + 10000; END IF;
@@ -66,8 +74,9 @@ END \$\$;" >/dev/null
 
 # fresh NAME AM [KIND]: 3000 rows. KIND fk adds the heap child table NAME_c; trig a
 # BEFORE ROW UPDATE OR DELETE trigger that adds 100 to v; keytrig a BEFORE UPDATE
-# trigger that moves the key by 10000 when v becomes 42; afterins an AFTER INSERT
-# trigger whose ON CONFLICT DO UPDATE hits a row of the outer statement; part a
+# trigger that moves the key by 10000 when v becomes 42; afterins (afterscan) an AFTER INSERT
+# trigger whose ON CONFLICT DO UPDATE hits a row of the outer statement (after a scan
+# of the table, for afterscan); part a
 # table partitioned by id at 2000, with the child table.
 fresh() {
 	local t="$1" am="$2" kind="${3:-}" opt=""
@@ -88,6 +97,9 @@ fresh() {
 		afterins) psql_run "CREATE FUNCTION ${t}_ai() RETURNS trigger LANGUAGE plpgsql AS \$\$
 		                    BEGIN INSERT INTO $t VALUES (7000, 77) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v; RETURN NULL; END \$\$;
 		                    CREATE TRIGGER ${t}_t AFTER INSERT ON $t FOR EACH ROW WHEN (NEW.id = 7001) EXECUTE FUNCTION ${t}_ai();" >/dev/null ;;
+		afterscan) psql_run "CREATE FUNCTION ${t}_ai() RETURNS trigger LANGUAGE plpgsql AS \$\$
+		                     BEGIN INSERT INTO $t SELECT 7000, 77 WHERE (SELECT count(*) FROM $t) > 0 ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v; RETURN NULL; END \$\$;
+		                     CREATE TRIGGER ${t}_t AFTER INSERT ON $t FOR EACH ROW WHEN (NEW.id = 7001) EXECUTE FUNCTION ${t}_ai();" >/dev/null ;;
 	esac
 	return 0
 }
@@ -162,7 +174,7 @@ scen() {
 	send b "\\echo <<b$N>>"
 	send b "BEGIN; ${bsql//%s/$t}"
 	sess_sync b "bd$N" >/dev/null
-	[ -n "$csql" ] && { send c "${csql//%s/$t}"; sess_sync c "c$N" >/dev/null; }
+	[ -n "$csql" ] && { send c "\\echo <<cs$N>>"; send c "${csql//%s/$t}"; sess_sync c "c$N" >/dev/null; }
 	send a "\\echo <<a$N>>"
 	send a "${asql//%s/$t}"
 	send a "\\echo <<ad$N>>"
@@ -174,6 +186,7 @@ scen() {
 	out="$(since a "a$N")"
 	out="${out%%$'\n'*}"
 	case "$(since b "b$N")" in ok*) ;; *) out="$out,b failed: $(since b "b$N")" ;; esac
+	if [ -n "$csql" ]; then case "$(since c "cs$N")" in ok*) ;; *) out="$out,c failed: $(since c "cs$N")" ;; esac; fi
 	echo "$w|$out|$(q "$(printf "$row" "$t")")"
 }
 # both NAME EXPECT-HEAP EXPECT-COLUMNAR KIND ARGS...: one check per access method
@@ -198,27 +211,29 @@ check "premise: the fixture holds 3000 rows in three row groups of 1000" \
 # matrix AM: b holds each mode on row 1; a asks for each mode on row 1 with NOWAIT,
 # and for FOR UPDATE NOWAIT on row 2 -> "HOLD/ASK:ok|55P03,...;row2:..."
 MODES="KEY_SHARE SHARE NO_KEY_UPDATE UPDATE"
+# Tags carry the access method: matrix runs in $(...), so N does not advance between
+# the heap and the pgcolumnar runs, and a shared tag would read heap's output.
 matrix() {
-	local am="$1" t="mx_${1:0:1}" h k res="" r2="" o
+	local am="$1" t="mx_${1:0:1}" p="${1:0:1}" h k res="" r2="" o
 	fresh "$t" "$am"
 	for h in $MODES; do
 		for k in $MODES; do
 			N=$((N + 1))
 			send b "BEGIN; SELECT v FROM $t WHERE id = 1 FOR ${h//_/ };"
-			sess_sync b "mh$N" >/dev/null
-			send a "\\echo <<m$N>>"
+			sess_sync b "mh$p$N" >/dev/null
+			send a "\\echo <<m$p$N>>"
 			send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR ${k//_/ } NOWAIT; ROLLBACK;"
-			sess_sync a "ma$N" >/dev/null
-			o="$(since a "m$N")"; o="${o%%:*}"
+			sess_sync a "ma$p$N" >/dev/null
+			o="$(since a "m$p$N")"; o="${o%%:*}"
 			res="$res${res:+,}$h/$k:$o"
-			send a "\\echo <<n$N>>"
+			send a "\\echo <<n$p$N>>"
 			send a "BEGIN; SELECT v FROM $t WHERE id = 2 FOR UPDATE NOWAIT; ROLLBACK;"
-			sess_sync a "na$N" >/dev/null
-			o="$(since a "n$N")"; o="${o%%:*}"
+			sess_sync a "na$p$N" >/dev/null
+			o="$(since a "n$p$N")"; o="${o%%:*}"
 			[ "$o" = ok ] || r2="$r2${r2:+,}$h:$o"
 			send a "ROLLBACK;"
 			send b "ROLLBACK;"
-			sess_sync b "me$N" >/dev/null
+			sess_sync b "me$p$N" >/dev/null
 		done
 	done
 	echo "$res;row2:${r2:-ok}"
@@ -294,8 +309,37 @@ both "ON CONFLICT DO UPDATE with the same key twice in one command fails with 21
 both "an AFTER ROW trigger's ON CONFLICT DO UPDATE updates a row its outer statement inserted" \
 	"none|ok|1:77" "none|ok|1:77" afterins "SELECT 1;" COMMIT "INSERT INTO %s VALUES (7000, 0), (7001, 0);" "" "" \
 	"SELECT count(*) || ':' || coalesce(min(v), -1) FROM %s WHERE id = 7000"
+# B3. On main, a already waits here, on b's xid through the speculative insert's index
+# check, and then fails with 0A000. So only "ok|1:10" tests the design.
+# The trigger's statement scans the table first, which flushes the outer statement's
+# rows into a group created under the trigger command's cid. tuple_lock then reads a
+# flushed row whose cmin is the outer command's (M1's cmin mutant).
+both "an AFTER ROW trigger whose statement scans the table first, then updates with ON CONFLICT a row its outer statement inserted" \
+	"none|ok|1:77" "none|ok|1:77" afterscan "SELECT 1;" COMMIT "INSERT INTO %s VALUES (7000, 0), (7001, 0);" "" "" \
+	"SELECT count(*) || ':' || coalesce(min(v), -1) FROM %s WHERE id = 7000"
 both "ON CONFLICT DO UPDATE waits for an open UPDATE of the conflicting row and applies its values once it commits" \
 	"waits|ok|1:10" "waits|ok|1:10" "" "$U1" COMMIT "INSERT INTO %s VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;"
+
+# ---- NOWAIT and SKIP LOCKED against an in-progress writer ------------------------------
+SKIP3="SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM %s WHERE id IN (1, 2, 3) FOR UPDATE SKIP LOCKED) s;"
+both "FOR UPDATE NOWAIT of a row an open UPDATE changed fails with 55P03" \
+	"none|55P03|1:0" "none|55P03|1:0" "" "$U1" ROLLBACK "$LK FOR UPDATE NOWAIT;"
+both "FOR UPDATE SKIP LOCKED skips a row an open UPDATE changed" \
+	"none|ok:2,3|1:0" "none|ok:2,3|1:0" "" "$U1" ROLLBACK "$SKIP3"
+both "FOR KEY SHARE NOWAIT of a row an open non-key UPDATE changed is granted" \
+	"none|ok:0|1:0" "none|ok:0|1:0" "" "$U1" ROLLBACK "$LK FOR KEY SHARE NOWAIT;"
+both "FOR UPDATE NOWAIT of a row an open DELETE removed fails with 55P03" \
+	"none|55P03|1:0" "none|55P03|1:0" "" "DELETE FROM %s WHERE id = 1;" ROLLBACK "$LK FOR UPDATE NOWAIT;"
+both "FOR UPDATE SKIP LOCKED skips a row an open DELETE removed" \
+	"none|ok:2,3|1:0" "none|ok:2,3|1:0" "" "DELETE FROM %s WHERE id = 1;" ROLLBACK "$SKIP3"
+both "FOR KEY SHARE NOWAIT of a row an open DELETE removed fails with 55P03" \
+	"none|55P03|1:0" "none|55P03|1:0" "" "DELETE FROM %s WHERE id = 1;" ROLLBACK "$LK FOR KEY SHARE NOWAIT;"
+# B2: a queue job that an open UPDATE moves to another partition is skipped, not an
+# error; once the move commits, the job is there under its new key
+both "FOR UPDATE SKIP LOCKED skips a job an open UPDATE is moving to another partition, and the job survives the move" \
+	"none|ok:2|1:0" "none|ok:2|1:0" part "UPDATE %s SET id = 9001 WHERE id = 1;" COMMIT \
+	"SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM %s WHERE id IN (1, 2, 9001) FOR UPDATE SKIP LOCKED) s;" \
+	"" "" "SELECT count(*) || ':' || coalesce(min(v), -1) FROM %s WHERE id = 9001"
 
 # ---- BEFORE ROW triggers (#2098) -------------------------------------------------------
 both "an UPDATE of a table with a BEFORE ROW UPDATE trigger runs the trigger" \
@@ -327,6 +371,22 @@ both "a DELETE of a parent's new version waits for a child insert that locked th
 both "a DELETE of a parent's version two updates on waits for a child insert that locked the first, and fails with 23503 when it commits" \
 	"waits|23503|1:6" "waits|23503|1:6" fk "INSERT INTO %s_c VALUES (1);" COMMIT "DELETE FROM %s WHERE id = 1;" "" "" "" \
 	"$U1 UPDATE %s SET v = 6 WHERE id = 1;"
+
+# K1 with a lock-only locker: b takes FOR KEY SHARE, which gets it an xid, and stays
+# open; c's non-key UPDATE commits; a's DELETE or key UPDATE of the new version waits
+# for b. An FK child insert has an xid from its own heap insert, so only this arm sees
+# a locker that takes no xid.
+both "a DELETE of a row's new version waits for a FOR KEY SHARE on the old one, and deletes it when that rolls back" \
+	"waits|ok|0:-1" "waits|ok|0:-1" "" "$LK FOR KEY SHARE;" ROLLBACK "DELETE FROM %s WHERE id = 1;" "" "" "" "$U1"
+both "a key UPDATE of a row's new version waits for a FOR KEY SHARE on the old one, and moves it when that rolls back" \
+	"waits|ok|0:-1" "waits|ok|0:-1" "" "$LK FOR KEY SHARE;" ROLLBACK "UPDATE %s SET id = 9001 WHERE id = 1;" "" "" "" "$U1"
+# K1 is per row: a child of row 1 does not make a DELETE of row 2 wait, before or
+# after an update of row 1
+ROW2="SELECT count(*) || ':' || coalesce(min(v), -1) FROM %s WHERE id = 2"
+both "a DELETE of another parent row does not wait for an open child insert" \
+	"none|ok|0:-1" "none|ok|0:-1" fk "INSERT INTO %s_c VALUES (1);" ROLLBACK "DELETE FROM %s WHERE id = 2;" "" "" "$ROW2"
+both "a DELETE of another parent row does not wait for an open child insert after its parent was updated" \
+	"none|ok|0:-1" "none|ok|0:-1" fk "INSERT INTO %s_c VALUES (1);" ROLLBACK "DELETE FROM %s WHERE id = 2;" "" "" "$ROW2" "$U1"
 
 # K1': the updater is in progress when the child locks the old version, then commits;
 # the child's transaction sits idle with no snapshot (READ COMMITTED) or is prepared
@@ -368,14 +428,23 @@ both "a child insert waiting for an UPDATE that moves its parent to another part
 # ---- an online rewrite and a row lock (B1) ----------------------------------------------
 # rw AM: b holds FOR UPDATE on row 1 after rows 2..900 were deleted; c runs the rewrite
 # and commits; a updates row 1 -> "<groups c rewrote>|<a's wait>|<a's outcome>|<row 1>"
+# rw AM [FN] -> "<FN's result, or error>|<a's wait>|<a's outcome>|<row 1>", FN rl_rewrite
+# (compact_rewrite) or rl_recluster; with rl_recluster, FN's result reads "skipped"
+# when it returned and row 1 kept its row number
 rw() {
-	local am="$1" t g w out
+	local am="$1" fn="${2:-rl_rewrite}" t g w out c0 bf=""
 	t="rw${N}_${am:0:1}"
 	fresh "$t" "$am"
 	psql_run "DELETE FROM $t WHERE id BETWEEN 2 AND 900;" >/dev/null
+	c0="$(q "SELECT ctid FROM $t WHERE id = 1")"
+	send b "\\echo <<rwbs$N>>"
 	send b "BEGIN; SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
 	sess_sync b "rwb$N" >/dev/null
-	g="$(env PGOPTIONS='-c statement_timeout=3s' PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAtX -c "SELECT rl_rewrite('$t')" 2>/dev/null)"
+	case "$(since b "rwbs$N")" in ok*) ;; *) bf=",b failed: $(since b "rwbs$N")" ;; esac
+	g="$(env PGOPTIONS='-c statement_timeout=10s' PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAtX -c "SELECT $fn('$t')" 2>/dev/null)"
+	if [ "$fn" = rl_recluster ] && [ -n "$g" ]; then
+		[ "$(q "SELECT ctid FROM $t WHERE id = 1")" = "$c0" ] && g=skipped || g="moved row 1"
+	fi
 	send a "\\echo <<rwa$N>>"
 	send a "UPDATE $t SET v = 7 WHERE id = 1;"
 	send a "\\echo <<rwad$N>>"
@@ -384,30 +453,37 @@ rw() {
 	sess_sync b "rwbe$N" >/dev/null
 	[ "$(sess_sync a "rwae$N")" = yes ] || w="$w,a never finished"
 	out="$(since a "rwa$N")"
-	echo "${g:-error}|$w|$out|$(q "$(printf "$ROW1" "$t")")"
+	echo "${g:-error}|$w|$out$bf|$(q "$(printf "$ROW1" "$t")")"
 }
 # on heap the control's UPDATE of the same rows waits for b, so it is run with
 # statement_timeout and reads as error; the columnar rewrite skips the locked group
 N=$((N + 1)); check "heap control: an UPDATE of a row held FOR UPDATE waits for the holder" "$(rw heap)" "error|waits|ok|1:7"
 N=$((N + 1)); check "compact_rewrite skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder" "$(rw pgcolumnar)" "0|waits|ok|1:7"
+N=$((N + 1)); check "heap control: an UPDATE of a row held FOR UPDATE waits for the holder, beside a recluster" "$(rw heap rl_recluster)" "error|waits|ok|1:7"
+N=$((N + 1)); check "recluster skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder" "$(rw pgcolumnar rl_recluster)" "skipped|waits|ok|1:7"
 both "documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits" \
 	"waits|ok:0|1:0" "waits|40001|1:0" "" "DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s');" COMMIT "$LK FOR UPDATE;"
 
 # ---- a queue drained by eight workers with SKIP LOCKED ----------------------------------
 # Each worker takes the first job it can lock, deletes it and logs it, one job per
 # transaction, until it finds none it can lock. A worker that stops early leaves the
-# rest to the others, so the check is on the totals.
-queue() {	# queue AM -> "<jobs logged>|<distinct jobs>|<jobs left>"
+# rest to the others, so the check is on the totals. Each worker also records that it
+# finished, and, whenever it found no job it could lock, how many jobs were left. The
+# other seven hold at most one job each, so more than 7 left means a worker skipped a
+# job nobody held.
+queue() {	# queue AM -> "<jobs logged>|<distinct jobs>|<jobs left>|<workers done>|<most left when idle>"
 	local t="qu_${1:0:1}" i
 	psql_run "DROP TABLE IF EXISTS $t, ${t}_log; CREATE TABLE $t (id int PRIMARY KEY, v int) USING $1;
 	          INSERT INTO $t SELECT g, 0 FROM generate_series(1, 1000) g;
 	          CREATE TABLE ${t}_log (id int, w int);
+	          DROP TABLE IF EXISTS ${t}_idle, ${t}_done; CREATE TABLE ${t}_idle (w int, left_n int); CREATE TABLE ${t}_done (w int);
 	          CREATE OR REPLACE PROCEDURE ${t}_work(w int) LANGUAGE plpgsql AS \$\$
 	          DECLARE j int; idle int := 0;
 	          BEGIN
 	            LOOP
 	              SELECT id INTO j FROM $t ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;
 	              IF NOT FOUND THEN
+	                INSERT INTO ${t}_idle SELECT w, count(*) FROM $t;
 	                COMMIT;
 	                EXIT WHEN NOT EXISTS (SELECT 1 FROM $t) OR idle > 200;
 	                idle := idle + 1; PERFORM pg_sleep(0.01); CONTINUE;
@@ -416,6 +492,7 @@ queue() {	# queue AM -> "<jobs logged>|<distinct jobs>|<jobs left>"
 	              INSERT INTO ${t}_log VALUES (j, w);
 	              COMMIT;
 	            END LOOP;
+	            INSERT INTO ${t}_done VALUES (w);
 	          END \$\$;" >/dev/null 2>&1
 	local pids=()
 	for i in 1 2 3 4 5 6 7 8; do
@@ -424,10 +501,11 @@ queue() {	# queue AM -> "<jobs logged>|<distinct jobs>|<jobs left>"
 		pids+=($!)
 	done
 	wait "${pids[@]}"
-	q "SELECT (SELECT count(*) FROM ${t}_log) || '|' || (SELECT count(DISTINCT id) FROM ${t}_log) || '|' || (SELECT count(*) FROM $t)"
+	q "SELECT (SELECT count(*) FROM ${t}_log) || '|' || (SELECT count(DISTINCT id) FROM ${t}_log) || '|' || (SELECT count(*) FROM $t)
+	     || '|' || (SELECT count(*) FROM ${t}_done) || '|' || CASE WHEN (SELECT coalesce(max(left_n), 0) FROM ${t}_idle) <= 7 THEN 'at most 7' ELSE (SELECT max(left_n) FROM ${t}_idle)::text END"
 }
-check "heap control: eight workers draining 1000 jobs with FOR UPDATE SKIP LOCKED process each job exactly once" "$(queue heap)" "1000|1000|0"
-check "eight workers draining 1000 jobs with FOR UPDATE SKIP LOCKED process each job exactly once" "$(queue pgcolumnar)" "1000|1000|0"
+check "heap control: eight workers draining 1000 jobs with FOR UPDATE SKIP LOCKED process each job exactly once, all finish, and none skips a job nobody holds" "$(queue heap)" "1000|1000|0|8|at most 7"
+check "eight workers draining 1000 jobs with FOR UPDATE SKIP LOCKED process each job exactly once, all finish, and none skips a job nobody holds" "$(queue pgcolumnar)" "1000|1000|0|8|at most 7"
 
 sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/null; }
 sess_close a

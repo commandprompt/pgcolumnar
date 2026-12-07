@@ -421,7 +421,7 @@ def test_prepared(rlc, expect):
     expect.text(rlc[("prep", "p")], "1:55P03", "a prepared transaction's FOR UPDATE still holds the row after a restart")
 
 
-def test_no_crash(rlc, expect):
+def test_row_locking_conc_no_crash(rlc, expect):
     expect.text(str(rlc["crashes"]), "0", "no backend was terminated by a signal")
 
 

@@ -31,6 +31,7 @@ U1 = "UPDATE {t} SET v = 5 WHERE id = 1;"
 UPS = "INSERT INTO {t} VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;"
 RR = "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};"
 NOP = "SELECT 1;"
+SKIP3 = "SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM {t} WHERE id IN (1, 2, 3) FOR UPDATE SKIP LOCKED) s;"
 LOCKS = "SELECT count(*) FROM pg_locks WHERE pid = %s AND NOT granted"
 FUNCS = """
 CREATE OR REPLACE FUNCTION rl_rewrite(t regclass) RETURNS bigint LANGUAGE plpgsql AS $$
@@ -40,6 +41,14 @@ BEGIN
         RETURN 0;
     END IF;
     RETURN pgcolumnar.compact_rewrite(t, 0.0);
+END $$;
+CREATE OR REPLACE FUNCTION rl_recluster(t regclass) RETURNS bigint LANGUAGE plpgsql AS $$
+BEGIN
+    IF (SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.oid = t) = 'heap' THEN
+        EXECUTE format('UPDATE %s SET v = v WHERE id BETWEEN 1 AND 1000', t);
+        RETURN 0;
+    END IF;
+    RETURN pgcolumnar.recluster(t, 'id');
 END $$;
 CREATE OR REPLACE FUNCTION rl_keytrig() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
@@ -114,7 +123,10 @@ ARMS = [
     # row number now holds key 2, then changes that row's key to 1, the old row's key
     ("FOR KEY SHARE waits for an open key UPDATE after TRUNCATE and a reload in the same backend",
      "waits|ok:1|1:0", "waits|ok:1|1:0", "",
-     "UPDATE {t} SET v = v WHERE id = 1; COMMIT; TRUNCATE {t}; INSERT INTO {t} SELECT g, 0 FROM generate_series(2, 3001) g; BEGIN; UPDATE {t} SET id = 1 WHERE id = 2;",
+     # one execute per statement, as psql sends them: TRUNCATE and the reload commit
+     # before the key UPDATE's transaction opens
+     ["UPDATE {t} SET v = v WHERE id = 1;", "COMMIT", "TRUNCATE {t}", "INSERT INTO {t} SELECT g, 0 FROM generate_series(2, 3001) g",
+      "BEGIN", "UPDATE {t} SET id = 1 WHERE id = 2;"],
      "ROLLBACK", "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id = 2 FOR KEY SHARE) s;", {"row": ROW2}),
     # ON CONFLICT DO UPDATE
     ("ON CONFLICT DO UPDATE updates the conflicting row",
@@ -129,8 +141,33 @@ ARMS = [
     ("an AFTER ROW trigger's ON CONFLICT DO UPDATE updates a row its outer statement inserted",
      "none|ok|1:77", "none|ok|1:77", "afterins", NOP, "COMMIT", "INSERT INTO {t} VALUES (7000, 0), (7001, 0);",
      {"row": ROW7000}),
+    # the trigger's statement scans the table first, which flushes the outer rows into a
+    # group created under the trigger command's cid (M1's cmin mutant)
+    ("an AFTER ROW trigger whose statement scans the table first, then updates with ON CONFLICT a row its outer statement inserted",
+     "none|ok|1:77", "none|ok|1:77", "afterscan", NOP, "COMMIT", "INSERT INTO {t} VALUES (7000, 0), (7001, 0);",
+     {"row": ROW7000}),
+    # B3. On main, a already waits here, on b's xid through the speculative insert's
+    # index check, and then fails with 0A000. So only "ok|1:10" tests the design.
     ("ON CONFLICT DO UPDATE waits for an open UPDATE of the conflicting row and applies its values once it commits",
      "waits|ok|1:10", "waits|ok|1:10", "", U1, "COMMIT", UPS, {}),
+    # NOWAIT and SKIP LOCKED against an in-progress writer
+    ("FOR UPDATE NOWAIT of a row an open UPDATE changed fails with 55P03",
+     "none|55P03|1:0", "none|55P03|1:0", "", U1, "ROLLBACK", f"{LK} FOR UPDATE NOWAIT;", {}),
+    ("FOR UPDATE SKIP LOCKED skips a row an open UPDATE changed",
+     "none|ok:2,3|1:0", "none|ok:2,3|1:0", "", U1, "ROLLBACK", SKIP3, {}),
+    ("FOR KEY SHARE NOWAIT of a row an open non-key UPDATE changed is granted",
+     "none|ok:0|1:0", "none|ok:0|1:0", "", U1, "ROLLBACK", f"{LK} FOR KEY SHARE NOWAIT;", {}),
+    ("FOR UPDATE NOWAIT of a row an open DELETE removed fails with 55P03",
+     "none|55P03|1:0", "none|55P03|1:0", "", "DELETE FROM {t} WHERE id = 1;", "ROLLBACK", f"{LK} FOR UPDATE NOWAIT;", {}),
+    ("FOR UPDATE SKIP LOCKED skips a row an open DELETE removed",
+     "none|ok:2,3|1:0", "none|ok:2,3|1:0", "", "DELETE FROM {t} WHERE id = 1;", "ROLLBACK", SKIP3, {}),
+    ("FOR KEY SHARE NOWAIT of a row an open DELETE removed fails with 55P03",
+     "none|55P03|1:0", "none|55P03|1:0", "", "DELETE FROM {t} WHERE id = 1;", "ROLLBACK", f"{LK} FOR KEY SHARE NOWAIT;", {}),
+    # B2: a job an open UPDATE moves to another partition is skipped, and survives
+    ("FOR UPDATE SKIP LOCKED skips a job an open UPDATE is moving to another partition, and the job survives the move",
+     "none|ok:2|1:0", "none|ok:2|1:0", "part", "UPDATE {t} SET id = 9001 WHERE id = 1;", "COMMIT",
+     "SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM {t} WHERE id IN (1, 2, 9001) FOR UPDATE SKIP LOCKED) s;",
+     {"row": "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 9001"}),
     # BEFORE ROW triggers (#2098)
     ("an UPDATE of a table with a BEFORE ROW UPDATE trigger runs the trigger",
      "none|ok|1:103", "none|ok|1:103", "trig", NOP, "COMMIT", "UPDATE {t} SET v = 3 WHERE id = 1;", {}),
@@ -165,7 +202,21 @@ ARMS = [
      "DELETE FROM {t} WHERE id = 1;", {"c": U1}),
     ("a DELETE of a parent's version two updates on waits for a child insert that locked the first, and fails with 23503 when it commits",
      "waits|23503|1:6", "waits|23503|1:6", "fk", "INSERT INTO {t}_c VALUES (1);", "COMMIT",
-     "DELETE FROM {t} WHERE id = 1;", {"c": U1 + " UPDATE {t} SET v = 6 WHERE id = 1;"}),
+     "DELETE FROM {t} WHERE id = 1;", {"c": [U1, "UPDATE {t} SET v = 6 WHERE id = 1;"]}),
+    # K1 with a lock-only locker: b's FOR KEY SHARE gets it an xid; c's non-key UPDATE
+    # commits; a's DELETE or key UPDATE of the new version waits for b
+    ("a DELETE of a row's new version waits for a FOR KEY SHARE on the old one, and deletes it when that rolls back",
+     "waits|ok|0:-1", "waits|ok|0:-1", "", f"{LK} FOR KEY SHARE;", "ROLLBACK", "DELETE FROM {t} WHERE id = 1;", {"c": U1}),
+    ("a key UPDATE of a row's new version waits for a FOR KEY SHARE on the old one, and moves it when that rolls back",
+     "waits|ok|0:-1", "waits|ok|0:-1", "", f"{LK} FOR KEY SHARE;", "ROLLBACK", "UPDATE {t} SET id = 9001 WHERE id = 1;",
+     {"c": U1}),
+    # K1 is per row
+    ("a DELETE of another parent row does not wait for an open child insert",
+     "none|ok|0:-1", "none|ok|0:-1", "fk", "INSERT INTO {t}_c VALUES (1);", "ROLLBACK", "DELETE FROM {t} WHERE id = 2;",
+     {"row": ROW2}),
+    ("a DELETE of another parent row does not wait for an open child insert after its parent was updated",
+     "none|ok|0:-1", "none|ok|0:-1", "fk", "INSERT INTO {t}_c VALUES (1);", "ROLLBACK", "DELETE FROM {t} WHERE id = 2;",
+     {"row": ROW2, "c": U1}),
     # a row moved to another partition (B2)
     ("FOR UPDATE waiting for an UPDATE that moves the row to another partition fails with 40001 once it commits",
      "waits|40001|0:-1", "waits|40001|0:-1", "part", "UPDATE {t} SET id = 9001 WHERE id = 1;", "COMMIT",
@@ -209,7 +260,7 @@ def _quiet(dsn, sql):
 
 
 def _fresh(dsn, t, am, kind=""):
-    """3000 rows; kind fk, trig, keytrig, afterins or part, as the shell's fresh()."""
+    """3000 rows; kind fk, trig, keytrig, afterins, afterscan or part, as the shell's fresh()."""
     _quiet(dsn, f"DROP TABLE IF EXISTS {t}_c")
     _quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -229,6 +280,11 @@ def _fresh(dsn, t, am, kind=""):
         elif kind == "afterins":
             conn.execute(f"""CREATE FUNCTION {t}_ai() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN INSERT INTO {t} VALUES (7000, 77) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v; RETURN NULL; END $$""")
+            conn.execute(f"CREATE TRIGGER {t}_t AFTER INSERT ON {t} FOR EACH ROW WHEN (NEW.id = 7001) EXECUTE FUNCTION {t}_ai()")
+        elif kind == "afterscan":
+            conn.execute(f"""CREATE FUNCTION {t}_ai() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN INSERT INTO {t} SELECT 7000, 77 WHERE (SELECT count(*) FROM {t}) > 0
+                      ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v; RETURN NULL; END $$""")
             conn.execute(f"CREATE TRIGGER {t}_t AFTER INSERT ON {t} FOR EACH ROW WHEN (NEW.id = 7001) EXECUTE FUNCTION {t}_ai()")
     if kind in ("fk", "part"):
         _quiet(dsn, f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id))")
@@ -286,12 +342,17 @@ def _scenario(dsn, t, am, kind, bsql, bend, asql, opt):
         bfail = ""
         try:
             b.execute("BEGIN")
-            b.execute(bsql.format(t=t))
+            for st in (bsql if isinstance(bsql, list) else [bsql]):
+                b.execute(st.format(t=t))
         except psycopg.Error as exc:
             bfail = f",b failed: {_err(exc)}"
         if opt.get("c"):
-            with psycopg.connect(dsn, autocommit=True) as c:
-                c.execute(opt["c"].format(t=t))
+            try:
+                with psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=30s") as c:
+                    for st in (opt["c"] if isinstance(opt["c"], list) else [opt["c"]]):
+                        c.execute(st.format(t=t))
+            except psycopg.Error as exc:
+                bfail += f",c failed: {_err(exc)}"
         got = {}
         th = _run_a(a, asql.format(t=t), got)
         wait = _watch(watch, a.info.backend_pid, th)
@@ -385,23 +446,31 @@ def _k1late(dsn, t, am, end):
             conn.close()
 
 
-def _rw(dsn, t, am):
-    """-> "<groups the rewrite did>|<a's wait>|<a's outcome>|<row 1>" """
+def _rw(dsn, t, am, fn="rl_rewrite"):
+    """-> "<groups the rewrite did>|<a's wait>|<a's outcome>|<row 1>"; with rl_recluster
+    the first part reads "skipped" when it returned and row 1 kept its row number"""
     _fresh(dsn, t, am)
     _one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 900")
+    c0 = _read(dsn, f"SELECT ctid FROM {t} WHERE id = 1")
     a = psycopg.connect(dsn, autocommit=True)
     b = psycopg.connect(dsn, autocommit=True)
     watch = psycopg.connect(dsn, autocommit=True)
     th = threading.Thread(target=lambda: None)
     try:
         a.execute("SET statement_timeout = '30s'")
+        bf = ""
         b.execute("BEGIN")
-        b.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE")
         try:
-            with psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=3s") as c:
-                g = str(c.execute(f"SELECT rl_rewrite('{t}')").fetchone()[0])
+            b.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE")
+        except psycopg.Error as exc:
+            bf = f",b failed: {_err(exc)}"
+        try:
+            with psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=10s") as c:
+                g = str(c.execute(f"SELECT {fn}('{t}')").fetchone()[0])
         except psycopg.Error:
             g = "error"
+        if fn == "rl_recluster" and g != "error":
+            g = "skipped" if _read(dsn, f"SELECT ctid FROM {t} WHERE id = 1") == c0 else "moved row 1"
         got = {}
         th = _run_a(a, f"UPDATE {t} SET v = 7 WHERE id = 1", got)
         w = _watch(watch, a.info.backend_pid, th)
@@ -410,7 +479,7 @@ def _rw(dsn, t, am):
         if th.is_alive():
             watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
             w += ",a never finished"
-        return f"{g}|{w}|{got.get('a', 'no outcome')}|{_read(dsn, ROW1.format(t=t))}"
+        return f"{g}|{w}|{got.get('a', 'no outcome')}{bf}|{_read(dsn, ROW1.format(t=t))}"
     except psycopg.Error as exc:
         return f"error|{_err(exc)}"
     finally:
@@ -419,19 +488,24 @@ def _rw(dsn, t, am):
 
 
 def _queue(dsn, am):
-    """-> "<jobs logged>|<distinct jobs>|<jobs left>" """
+    """-> "<jobs logged>|<distinct jobs>|<jobs left>|<workers done>|<most left when idle>".
+    The other seven hold at most one job each, so more than 7 left when a worker found
+    none means it skipped a job nobody held."""
     t = f"qu_{am[0]}"
-    _quiet(dsn, f"DROP TABLE IF EXISTS {t}, {t}_log")
+    _quiet(dsn, f"DROP TABLE IF EXISTS {t}, {t}_log, {t}_idle, {t}_done")
     with psycopg.connect(dsn, autocommit=True) as conn:
         conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
         conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 1000) g")
         conn.execute(f"CREATE TABLE {t}_log (id int, w int)")
+        conn.execute(f"CREATE TABLE {t}_idle (w int, left_n int)")
+        conn.execute(f"CREATE TABLE {t}_done (w int)")
         conn.execute(f"""CREATE OR REPLACE PROCEDURE {t}_work(w int) LANGUAGE plpgsql AS $$
             DECLARE j int; idle int := 0;
             BEGIN
               LOOP
                 SELECT id INTO j FROM {t} ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;
                 IF NOT FOUND THEN
+                  INSERT INTO {t}_idle SELECT w, count(*) FROM {t};
                   COMMIT;
                   EXIT WHEN NOT EXISTS (SELECT 1 FROM {t}) OR idle > 200;
                   idle := idle + 1; PERFORM pg_sleep(0.01); CONTINUE;
@@ -440,6 +514,7 @@ def _queue(dsn, am):
                 INSERT INTO {t}_log VALUES (j, w);
                 COMMIT;
               END LOOP;
+              INSERT INTO {t}_done VALUES (w);
             END $$""")
 
     def work(i):
@@ -454,7 +529,9 @@ def _queue(dsn, am):
     for th in ths:
         th.join(180)
     return _one(dsn, f"SELECT (SELECT count(*) FROM {t}_log) || '|' || (SELECT count(DISTINCT id) FROM {t}_log) "
-                     f"|| '|' || (SELECT count(*) FROM {t})")
+                     f"|| '|' || (SELECT count(*) FROM {t}) || '|' || (SELECT count(*) FROM {t}_done) || '|' || "
+                     f"CASE WHEN (SELECT coalesce(max(left_n), 0) FROM {t}_idle) <= 7 THEN 'at most 7' "
+                     f"ELSE (SELECT max(left_n) FROM {t}_idle)::text END")
 
 
 @pytest.fixture(scope="module")
@@ -483,6 +560,7 @@ def rl(pgc_cluster):
                 r[("k1late", end, am)] = _k1late(dsn, f"k{i}_{am[0]}", am, end)
         for am in ("heap", "pgcolumnar"):
             r[("rw", am)] = _rw(dsn, f"rw_{am[0]}", am)
+            r[("rc", am)] = _rw(dsn, f"rc_{am[0]}", am, "rl_recluster")
             r[("queue", am)] = _queue(dsn, am)
         r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
         yield r
@@ -496,7 +574,7 @@ def rl(pgc_cluster):
                 print(f"-- {DB} left behind: {str(exc).splitlines()[0]}")
 
 
-def test_premise_three_row_groups(rl, expect):
+def test_row_locking_premise_groups(rl, expect):
     expect.text(rl["groups"], "3:1000,1000,1000", "premise: the fixture holds 3000 rows in three row groups of 1000")
 
 
@@ -552,15 +630,25 @@ def test_rewrite_skips_a_locked_group(rl, expect):
                 "compact_rewrite skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder")
 
 
+def test_recluster_heap_control(rl, expect):
+    expect.text(rl[("rc", "heap")], "error|waits|ok|1:7",
+                "heap control: an UPDATE of a row held FOR UPDATE waits for the holder, beside a recluster")
+
+
+def test_recluster_skips_a_locked_group(rl, expect):
+    expect.text(rl[("rc", "pgcolumnar")], "skipped|waits|ok|1:7",
+                "recluster skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder")
+
+
 def test_queue_heap_control(rl, expect):
-    expect.text(rl[("queue", "heap")], "1000|1000|0",
-                "heap control: eight workers draining 1000 jobs with FOR UPDATE SKIP LOCKED process each job exactly once")
+    expect.text(rl[("queue", "heap")], "1000|1000|0|8|at most 7",
+                "heap control: eight workers draining 1000 jobs with FOR UPDATE SKIP LOCKED process each job exactly once, all finish, and none skips a job nobody holds")
 
 
 def test_queue(rl, expect):
-    expect.text(rl[("queue", "pgcolumnar")], "1000|1000|0",
-                "eight workers draining 1000 jobs with FOR UPDATE SKIP LOCKED process each job exactly once")
+    expect.text(rl[("queue", "pgcolumnar")], "1000|1000|0|8|at most 7",
+                "eight workers draining 1000 jobs with FOR UPDATE SKIP LOCKED process each job exactly once, all finish, and none skips a job nobody holds")
 
 
-def test_no_crash(rl, expect):
+def test_row_locking_no_crash(rl, expect):
     expect.text(str(rl["crashes"]), "0", "no backend was terminated by a signal")
