@@ -201,13 +201,21 @@ c1="$(grep -c AWS_STS_ENDPOINT "$PGC_WORKDIR/last.err")"
 webid "$STS_ep/a${TAB}b"
 r2="$(res "$RP")"
 c2="$(grep -c AWS_STS_ENDPOINT "$PGC_WORKDIR/last.err")"
+webid "$STS_ep/a"$'\x7f'"b"
+r3="$(res "$RP")"
+c3="$(grep -c AWS_STS_ENDPOINT "$PGC_WORKDIR/last.err")"
 check "whitespace or a control character in AWS_STS_ENDPOINT is refused, naming it, before any STS call (22023)" \
-	"space=$(state "$r1") $c1 tab=$(state "$r2") $c2 sts=$(calls ep)" "space=22023 1 tab=22023 1 sts=0"
+	"space=$(state "$r1") $c1 tab=$(state "$r2") $c2 del=$(state "$r3") $c3 sts=$(calls ep)" "space=22023 1 tab=22023 1 del=22023 1 sts=0"
 webid "${STS_ep/127.0.0.1/u:secretpw@127.0.0.1}/"
 r="$(res "SET log_min_messages = debug5; $RP")"
 check "userinfo in AWS_STS_ENDPOINT is refused, naming the variable, and its password appears in no error and no server-log line (22023)" \
 	"$(state "$r") $(grep -c AWS_STS_ENDPOINT "$PGC_WORKDIR/last.err") err=$(grep -c secretpw "$PGC_WORKDIR/last.err") log=$(pgc_pg "grep -c secretpw '$PGC_LOGFILE'" 2>/dev/null) sts=$(calls ep)" \
 	"22023 1 err=0 log=0 sts=0"
+# An '@' in the path is not userinfo: only the authority can carry it (#2423 review).
+webid "$STS_ep/a@b"
+r="$(res "$RP")"
+check "an @ in AWS_STS_ENDPOINT's path is not userinfo: the endpoint is used, and STS is asked" \
+	"$(case "$r" in rows=*) echo "$r" ;; *) state "$r" ;; esac) sts=$(calls ep)" "rows=3 sts=1"
 
 pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_WEB_IDENTITY_TOKEN_FILE='$TOKFILE' AWS_ROLE_ARN='$ROLE_ENV'"
 r="$(res "$RP")"
@@ -305,6 +313,15 @@ check "a Credentials element holding one element twice is refused, and nothing r
 	"$(dyn "<Credentials><AccessKeyId>$STS_AKID</AccessKeyId><AccessKeyId>ASIADECOYKEY</AccessKeyId><SecretAccessKey>$STS_SECRET</SecretAccessKey><SessionToken>$STS_TOKEN</SessionToken></Credentials>")" "28000 s3=0"
 check "a reply with two Credentials elements is refused, and nothing reaches S3 (28000)" \
 	"$(dyn "$REAL$DECOY")" "28000 s3=0"
+# A comment left open runs to the end of the reply, so nothing in it is used (#2423 review).
+check "a comment left open runs to the end of the reply, so a decoy inside it is never used, and nothing reaches S3 (28000)" \
+	"$(dyn "<!-- $DECOY")" "28000 s3=0"
+# STS may add an element inside Credentials one day: it is ignored, not refused.
+check "an element STS may add inside the real Credentials element is ignored, and the read succeeds" \
+	"$(dyn "<Credentials><AccessKeyId>$STS_AKID</AccessKeyId><SecretAccessKey>$STS_SECRET</SecretAccessKey><SessionToken>$STS_TOKEN</SessionToken><Extra>x</Extra></Credentials>" | cut -d' ' -f1)" "3"
+# A longer name that starts with Credentials is another element.
+check "a longer element name that starts with Credentials is not the Credentials element, and the read succeeds" \
+	"$(dyn "<CredentialsInfo>x</CredentialsInfo>$REAL" | cut -d' ' -f1)" "3"
 check "a reply value holding an escaped ampersand is refused, not decoded, and nothing reaches S3 (28000)" \
 	"$(dyn "$(creds "ASIASTS&amp;STUBKEY" "$STS_SECRET" "$STS_TOKEN")")" "28000 s3=0"
 st=""

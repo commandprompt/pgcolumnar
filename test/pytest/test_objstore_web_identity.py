@@ -317,7 +317,7 @@ def wi(pgc_cluster):
         # userinfo refusal must name the variable, never echo the password (#2420)
         ep = start_sts("ep")
         ws = []
-        for label, url in (("space", f"{ep}/a b"), ("tab", f"{ep}/a\tb")):
+        for label, url in (("space", f"{ep}/a b"), ("tab", f"{ep}/a\tb"), ("del", f"{ep}/a\x7fb")):
             webid_env(url)
             res = _run(dsn, [RP])
             ws.append(f"{label}={res.state} {int('AWS_STS_ENDPOINT' in res.text)}")
@@ -330,6 +330,10 @@ def wi(pgc_cluster):
             logn = query_error(f"the server log is unreadable: {exc}")
         r["epuser"] = (f"{res.state} {int('AWS_STS_ENDPOINT' in res.text)} err={int('secretpw' in res.text)} "
                        f"log={logn} sts={calls('ep')}")
+        # an '@' in the path is not userinfo: only the authority can carry it (#2423 review)
+        webid_env(f"{ep}/a@b")
+        res = _run(dsn, [RP])
+        r["epath"] = f"{f'rows={res.rows}' if res.state is None else res.state} sts={calls('ep')}"
 
         def default_host():
             res = _run(dsn, [RP])
@@ -435,6 +439,11 @@ def wi(pgc_cluster):
         r["dupelem"] = dyn_read(f"<Credentials><AccessKeyId>{STS_AKID}</AccessKeyId><AccessKeyId>ASIADECOYKEY</AccessKeyId>"
                                 f"<SecretAccessKey>{STS_SECRET}</SecretAccessKey><SessionToken>{STS_TOKEN}</SessionToken></Credentials>")
         r["twocreds"] = dyn_read(real + decoy)
+        r["openc"] = dyn_read(f"<!-- {decoy}")
+        r["extra"] = dyn_read(f"<Credentials><AccessKeyId>{STS_AKID}</AccessKeyId><SecretAccessKey>{STS_SECRET}"
+                              f"</SecretAccessKey><SessionToken>{STS_TOKEN}</SessionToken><Extra>x</Extra>"
+                              "</Credentials>").split()[0]
+        r["prefix"] = dyn_read(f"<CredentialsInfo>x</CredentialsInfo>{real}").split()[0]
         r["amp"] = dyn_read(creds("ASIASTS&amp;STUBKEY", STS_SECRET, STS_TOKEN))
         st = []
         for code in (204, 302):
@@ -659,9 +668,10 @@ CHECKS = [
     ("http", "an http:// AWS_STS_ENDPOINT is refused, naming it, before any STS call (28000)", "28000 1 sts=0"),
     ("offlist", "an AWS_STS_ENDPOINT off the allow-list is refused before any STS call (42501)", "42501 sts=0"),
     ("epws", "whitespace or a control character in AWS_STS_ENDPOINT is refused, naming it, before any STS call (22023)",
-     "space=22023 1 tab=22023 1 sts=0"),
+     "space=22023 1 tab=22023 1 del=22023 1 sts=0"),
     ("epuser", "userinfo in AWS_STS_ENDPOINT is refused, naming the variable, and its password appears in no error and no server-log line (22023)",
      "22023 1 err=0 log=0 sts=0"),
+    ("epath", "an @ in AWS_STS_ENDPOINT's path is not userinfo: the endpoint is used, and STS is asked", "rows=3 sts=1"),
     ("default", "with no AWS_STS_ENDPOINT, STS is sts.<region>.amazonaws.com, and the allow-list refuses it by name (42501)",
      "42501 sts.us-east-1.amazonaws.com:443"),
     ("cn", "for a cn- region the default STS host is under amazonaws.com.cn (42501)", "42501 sts.cn-north-1.amazonaws.com.cn:443"),
@@ -681,6 +691,10 @@ CHECKS = [
     ("emptycreds", "elements after an empty Credentials element are refused, and nothing reaches S3 (28000)", "28000 s3=0"),
     ("dupelem", "a Credentials element holding one element twice is refused, and nothing reaches S3 (28000)", "28000 s3=0"),
     ("twocreds", "a reply with two Credentials elements is refused, and nothing reaches S3 (28000)", "28000 s3=0"),
+    ("openc", "a comment left open runs to the end of the reply, so a decoy inside it is never used, and nothing reaches S3 (28000)",
+     "28000 s3=0"),
+    ("extra", "an element STS may add inside the real Credentials element is ignored, and the read succeeds", "3"),
+    ("prefix", "a longer element name that starts with Credentials is not the Credentials element, and the read succeeds", "3"),
     ("amp", "a reply value holding an escaped ampersand is refused, not decoded, and nothing reaches S3 (28000)", "28000 s3=0"),
     ("status", "an STS reply with a 2xx or 3xx status other than 200 is refused, naming the status, and nothing reaches S3 (28000)",
      "204=28000 1 s3=0 302=28000 1 s3=0"),

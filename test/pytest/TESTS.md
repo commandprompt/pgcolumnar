@@ -18942,7 +18942,7 @@ Removal proof, on PG 18 cassert with `make clean` per arm, in both harnesses wit
 
 ## 436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS
 
-The twin of `test/objstore_web_identity.sh`, with the same 53 check names (#2123 Part 2, #2420). With no access key pair, an `s3://` read takes its credentials from `AssumeRoleWithWebIdentity`. The role comes from `AWS_ROLE_ARN`, or from a `role_arn` a superuser wrote into a user mapping. The STS endpoint is `test/sts_stub_server.py` over HTTPS with a test CA, which the postmaster trusts through `SSL_CERT_FILE`. The stub logs every request with its form fields, so an arm counts STS calls and reads what was sent. The S3 endpoint is the SigV4 fixture, accepting only the stub's keys with its session token signed. The object is written by the private cluster with `export_parquet`, so the suite needs no pyarrow.
+The twin of `test/objstore_web_identity.sh`, with the same 57 check names (#2123 Part 2, #2420). With no access key pair, an `s3://` read takes its credentials from `AssumeRoleWithWebIdentity`. The role comes from `AWS_ROLE_ARN`, or from a `role_arn` a superuser wrote into a user mapping. The STS endpoint is `test/sts_stub_server.py` over HTTPS with a test CA, which the postmaster trusts through `SSL_CERT_FILE`. The stub logs every request with its form fields, so an arm counts STS calls and reads what was sent. The S3 endpoint is the SigV4 fixture, accepting only the stub's keys with its session token signed. The object is written by the private cluster with `export_parquet`, so the suite needs no pyarrow.
 
 The arms cover the request, which is a `POST` with the token in the body, and the session name. They cover the STS endpoint: https only, the allow-list, and the default host with the `cn-` host, end to end through `objstore_debug_connect_to`. They cover each refused reply: an error, a 500, an oversized reply, a missing element and an entity reference. They cover the cache: a hit, a reply with no expiry, one inside the 10-minute margin, and the STS URL in the key. They cover the cache key's role, and a region outside the AWS grammar on the derived STS host. They cover the token file: a FIFO or a directory refused at once, the 16 kB cap, and an empty or missing file. They cover the order of the credential sources, cancelling a stalled STS within 10 seconds, and who may write and use `role_arn`. The error and the server log are searched for the token, the session token and the secret key, at `debug5`.
 
@@ -18996,6 +18996,16 @@ Eight checks are never red: three premises, four controls and the liveness check
 | the userinfo refusal echoes the URL | the userinfo arm |
 | no userinfo refusal for `AWS_STS_ENDPOINT` | the userinfo arm |
 | the reader's keys and `role_arn` check removed | the catalog-`UPDATE` arm |
+
+The #2423 review added four arms and one value, each passing at the head and failing under its own mutant. A comment left open runs to the end of the reply, so a decoy in it is never used and nothing reaches S3. An element STS may add inside the real `<Credentials>` is ignored, and so is a longer element name that starts with `Credentials`. An `@` in `AWS_STS_ENDPOINT`'s path is not userinfo. DEL joins the whitespace arm's values.
+
+| Mutant | Fails |
+| --- | --- |
+| an unclosed comment not skipped, so scanning goes on inside it | the open-comment arm |
+| an unknown element inside `<Credentials>` refused | the extra-element arm |
+| `os_xml_opens` matching a name prefix | the name-prefix arm |
+| DEL passing the endpoint check | the whitespace arm; the userinfo and path arms after it count one more STS call |
+| an `@` anywhere in `AWS_STS_ENDPOINT` counted as userinfo | the path arm |
 
 ### Every test
 
