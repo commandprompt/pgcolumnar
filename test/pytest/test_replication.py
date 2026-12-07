@@ -565,6 +565,37 @@ def _reuse_conflict_arms(pri, sb, sb_dir, expect):
     expect.text(_same(before, after), SAME,
                 "a standby snapshot taken after the freeing rewrite replayed is not cancelled by the reuse")
 
+    # while recovery waits to cancel the snapshot, the reused range is not yet
+    # overwritten: the horizon reaches WAL before the range's pages, so a read during
+    # the wait still reads the old group
+    _conf(sb_dir, "max_standby_streaming_delay = 60s")
+    _q(sb, "SELECT pg_reload_conf()")
+    _rp_table(pri, sb, "rp_ord", "id int, v int", "g, g", "zstd")
+    sel = "SELECT count(*), sum(id::bigint) FROM rp_ord"
+    od = _reader(sb, "rp_ord", "od")
+    try:
+        od.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+        before = _row(od, sel)
+        _rewrite1(pri, "rp_ord")
+        reused = _rewrite2(pri, "rp_ord")
+        waiting = "no"
+        for _ in range(60):
+            if _q(sb, "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'startup' "
+                      "AND wait_event = 'RecoveryConflictSnapshot'") == 1:
+                waiting = "yes"
+                break
+            time.sleep(0.25)
+        after = _row(od, sel)
+    finally:
+        od.close()
+    _conf(sb_dir, "max_standby_streaming_delay = 1s")
+    _q(sb, "SELECT pg_reload_conf()")
+    assert _caught_up(pri, sb), "the standby did not catch up (rp_ord rewrites)"
+    print(f"-- rp_ord recovery waiting on the conflict: {waiting}, before [{before}] after [{after}]")
+    expect.text(reused, "reused", "premise: the second rewrite of rp_ord wrote into the range the first freed")
+    expect.text(_verdict(before, after), OLD_OR_40001,
+                "while recovery waits to cancel an old standby snapshot, the snapshot still reads its old rows")
+
     # with hot_standby_feedback on, the reuse waits for the standby
     _conf(sb_dir, "hot_standby_feedback = on", "wal_receiver_status_interval = 1")
     _q(sb, "SELECT pg_reload_conf()")

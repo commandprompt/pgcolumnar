@@ -925,6 +925,41 @@ check "premise: the second rewrite of rp_new wrote into the range the first free
 check "a standby snapshot taken after the freeing rewrite replayed is not cancelled by the reuse" \
 	"$(rp_same "$before" "$after")" "same rows, not cancelled"
 
+# --- while recovery waits to cancel the snapshot, the range is not yet overwritten
+# The horizon must reach WAL BEFORE the reused range's pages. Recovery then waits
+# on the conflict, up to max_standby_streaming_delay, before it replays them, and
+# a snapshot that reads while it waits still reads the old group. Were the record
+# written after the pages, they would already be in place while recovery waited.
+# So the delay is long here, the read happens while the startup process waits on
+# the snapshot conflict, and then the session ends to let recovery go on.
+pgc_pg "printf '%s\\n' 'max_standby_streaming_delay = 60s' >> '$SB_DIR/postgresql.conf'" >/dev/null 2>&1
+sb_q "SELECT pg_reload_conf()" >/dev/null
+rp_db rp_ord
+rp_table rp_ord "id int, v int" "g, g" zstd
+rp_sel="SELECT count(*), sum(id::bigint) FROM rp_ord"
+sess_open od "$SB_PORT"
+before="$(sess_run od "BEGIN ISOLATION LEVEL REPEATABLE READ; $rp_sel;")"
+rp_rewrite1 rp_ord
+reused="$(rp_rewrite2 rp_ord)"
+od_waiting=no
+for _ in $(seq 1 60); do
+	if [ "$(sb_q "SELECT count(*) FROM pg_stat_activity WHERE backend_type = 'startup' AND wait_event = 'RecoveryConflictSnapshot'")" = 1 ]; then
+		od_waiting=yes
+		break
+	fi
+	sleep 0.25
+done
+after="$(sess_run od "$rp_sel;")"
+sess_close od
+pgc_pg "printf '%s\\n' 'max_standby_streaming_delay = 1s' >> '$SB_DIR/postgresql.conf'" >/dev/null 2>&1
+sb_q "SELECT pg_reload_conf()" >/dev/null
+sync_or_fail "rp_ord rewrites"
+rp_db_end
+echo "  (rp_ord recovery waiting on the conflict: $od_waiting, before [$before] after [$after])"
+check "premise: the second rewrite of rp_ord wrote into the range the first freed" "$reused" "reused"
+check "while recovery waits to cancel an old standby snapshot, the snapshot still reads its old rows" \
+	"$(rp_verdict "$before" "$after")" "old rows or 40001"
+
 # --- with hot_standby_feedback on, the reuse waits for the standby ---------------
 pgc_pg "printf '%s\\n' 'hot_standby_feedback = on' 'wal_receiver_status_interval = 1' >> '$SB_DIR/postgresql.conf'" \
 	>/dev/null 2>&1
