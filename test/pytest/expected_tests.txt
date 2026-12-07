@@ -3237,4 +3237,5 @@ guard_tests 960
 # #2423 review (jdatcmd): 9967 + 4 (the open-comment, extra-element, name-prefix and path-@ arms) = 9971.
 # #2424 (OffgridwithJD), restated onto 6a4020d3: 9971 + 2 (the endpoint-userinfo arms of objstore_region_endpoint and iceberg_rest_vended) = 9973.
 # restated by jdatcmd onto 519e907f: 9973 + 16 (this branch's tests) = 9989.
-cluster_tests 9989
+# #2427 review (jdatcmd): 9989 + 12 (the timeout, unreachable-STS, retry, short-expiry, four uncached-cleanup, same-session, terminate, parallel and cursor-refusal arms) = 10001.
+cluster_tests 10001
