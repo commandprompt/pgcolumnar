@@ -12,8 +12,10 @@
 # asked for it got the premise wrong:
 #
 #   Every WAL record this extension emits is a CORE record type. The data pages
-#   go through log_newpage / log_newpage_buffer (RM_XLOG_ID) and the one direct
-#   insert is XLogInsert(RM_SMGR_ID, XLOG_SMGR_TRUNCATE). There is no custom
+#   go through log_newpage / log_newpage_buffer (RM_XLOG_ID), the truncates are
+#   XLogInsert(RM_SMGR_ID, XLOG_SMGR_TRUNCATE), and a reuse of freed space first
+#   writes core's XLOG_BTREE_REUSE_PAGE, whose redo only resolves a standby
+#   snapshot conflict (#2440). There is no custom
 #   resource manager, so redo is core's and a standby does NOT need this module
 #   loaded to replay correctly. It needs the module to READ a columnar table,
 #   because that requires the table access method handler, which is a different
@@ -496,7 +498,7 @@ check "compact retired the fully deleted row group on the primary" \
 sync_or_fail "sync 6"
 check "compact replays identically" "$(hash_standby r)" "$(hash_primary r)"
 
-# PgColumnarTruncateMainFork is the one direct XLogInsert in the tree
+# PgColumnarTruncateMainFork is one of the direct XLogInserts in the tree
 # (RM_SMGR_ID / XLOG_SMGR_TRUNCATE). wal_envelope.sh asserts the envelope around
 # it by reading the source; nothing has ever executed the record, let alone
 # replayed it.

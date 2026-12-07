@@ -2,7 +2,8 @@
 twin of `test/replication.sh`, every check by the shell's name.
 
 Every WAL record the extension emits is a core type: data pages go through
-log_newpage and the one direct insert is an SMGR truncate. So a standby replays
+log_newpage, the direct inserts are SMGR truncates and, before a reuse of freed
+space, a btree reuse-page record that only resolves a snapshot conflict. So a standby replays
 columnar WAL with core redo and needs the module only to READ a columnar table. A
 private primary gets a columnar table and a projection, pg_basebackup makes a
 streaming standby of it, and a second backup is brought up on its own with no
@@ -229,7 +230,7 @@ def test_a_streaming_standby_and_a_restore_replay_columnar_tables(pgc_cluster, e
         assert _caught_up(pri, sb), "the standby did not catch up (sync 6)"
         expect.hash(_hash(sb, "r"), _hash(pri, "r"), "compact replays identically")
 
-        # The SMGR truncate, the one direct XLogInsert. End truncation is opt-in, and
+        # The SMGR truncate, one of the direct XLogInserts. End truncation is opt-in, and
         # the trailing rows need row groups of their own that compact frees first.
         # One statement per call: set_options and compact must commit before the next.
         _run(pri, "ALTER DATABASE postgres SET pgcolumnar.enable_end_truncation = on")
