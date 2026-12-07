@@ -244,6 +244,16 @@
 # implementation agree on every byte of the canonical request; any mismatch is
 # a 403 with SignatureDoesNotMatch. --sigv4-token additionally requires the
 # x-amz-security-token header, with the right value, inside the signed set.
+# --sigv4-creds-file (#2123 Part 3) names a file of tab-separated lines,
+# "akid secret token stop": the credentials an STS stub issued, each with the
+# Unix time after which a client must no longer sign with it, judged by when the
+# request arrived, before any --delay-ms sleep. Any listed key is
+# accepted, with its own secret and token, until its stop time; after that it is
+# refused with 403 ExpiredToken. The file is read again on every request, so the
+# stub can add a credential while a read is in progress. --keylog appends
+# "akid<TAB>epoch" for every signed request, so a suite can tell which credential
+# signed each one. --delay-ms sleeps before answering each request, so a read of
+# several requests can outlast a credential.
 # --tamper-bucket names a top-level path component whose requests are verified
 # against a deliberately different secret, so a correctly signing client is
 # always refused there: the suite's 403-surface arm. The refusal comes before
@@ -534,7 +544,10 @@ class Handler(BaseHTTPRequestHandler):
     def _sigv4_check(self):
         """True when the request may proceed. Answers 403 itself otherwise."""
         srv = self.server
-        if srv.sigv4_secret is None:
+        arrived = time.time()
+        if srv.delay_ms:
+            time.sleep(srv.delay_ms / 1000.0)
+        if srv.sigv4_secret is None and srv.creds_file is None:
             # Unsigned mode still reads a write's body (#1779): the PUT and
             # POST handlers use self._body, which only the verifier below set,
             # so an unsigned write killed the handler before any answer.
@@ -550,6 +563,28 @@ class Handler(BaseHTTPRequestHandler):
         keyid, datestamp, region, signed, got_sig = m.groups()
         signed_headers = signed.split(";")
         secret = srv.sigv4_secret
+        want_key, want_token = srv.sigv4_key, srv.sigv4_token
+        if srv.keylog is not None:
+            with open(srv.keylog, "a") as f:
+                f.write(f"{keyid}\t{arrived:.3f}\n")
+        if srv.creds_file is not None:
+            issued = {}
+            try:
+                for ln in open(srv.creds_file):
+                    f4 = ln.rstrip("\n").split("\t")
+                    if len(f4) == 4:
+                        issued[f4[0]] = (f4[1], f4[2], float(f4[3]))
+            except OSError:
+                pass
+            if keyid not in issued:
+                self._deny(403, "InvalidAccessKeyId")
+                return False
+            secret, want_token, stop = issued[keyid]
+            want_token = want_token or None   # static keys carry no session token
+            want_key = keyid
+            if arrived > stop:
+                self._deny(403, "ExpiredToken")
+                return False
         # The tamper bucket verifies against a different secret, so a client
         # signing correctly with the real one is always refused there.
         top = self.path.lstrip("/").split("/", 1)[0]
@@ -560,13 +595,13 @@ class Handler(BaseHTTPRequestHandler):
         # --sigv4-region ANY checks the signature against the region the request
         # itself names, so one server can be addressed as several regions and
         # --hostlog says which one each request was signed for (#2123).
-        if keyid != srv.sigv4_key or (srv.sigv4_region != "ANY" and
+        if keyid != want_key or (srv.sigv4_region != "ANY" and
                                       region != srv.sigv4_region):
             self._deny(403, "InvalidAccessKeyId")
             return False
-        if srv.sigv4_token is not None:
+        if want_token is not None:
             if ("x-amz-security-token" not in signed_headers or
-                    self.headers.get("x-amz-security-token") != srv.sigv4_token):
+                    self.headers.get("x-amz-security-token") != want_token):
                 self._deny(403, "InvalidToken")
                 return False
         # Stricter than AWS on purpose: our client PROMISES to sign the Range
@@ -1222,6 +1257,9 @@ def main():
     ap.add_argument("--sigv4-secret")
     ap.add_argument("--sigv4-region")
     ap.add_argument("--sigv4-token")
+    ap.add_argument("--sigv4-creds-file")
+    ap.add_argument("--keylog")
+    ap.add_argument("--delay-ms", type=int, default=0)
     ap.add_argument("--hostlog",
                     help="append HOST/SNI/SCOPE per signed request (#2123)")
     ap.add_argument("--tamper-bucket")
@@ -1250,6 +1288,9 @@ def main():
     srv.sigv4_region = args.sigv4_region
     srv.hostlog = args.hostlog
     srv.sigv4_token = args.sigv4_token
+    srv.creds_file = args.sigv4_creds_file
+    srv.keylog = args.keylog
+    srv.delay_ms = args.delay_ms
     srv.tamper_bucket = args.tamper_bucket
     srv.vhost_base = args.virtual_host_base
     srv.list_page_size = args.list_page_size

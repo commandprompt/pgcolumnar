@@ -2397,12 +2397,30 @@ refusal has these limits:
 
 Web identity (#2123) covers `AssumeRoleWithWebIdentity` only. These limits apply:
 
-- The credentials' expiry is checked when each object is opened, not before each
-  request. Credentials that expire while one object is read or written, such as
-  during a long multipart export, are not refreshed for it.
+- A single request that outlasts its credentials is not renewed partway: S3
+  checks the signature when the request arrives. Renewal happens between
+  requests.
+- Aborting an upload after a cancelled export never calls STS, nor does listing
+  the uploads left open. Both sign with the cached credentials, or else with
+  those of the upload being cleaned up. If those have already expired, the
+  cleanup fails, and the incomplete upload stays until the bucket's lifecycle
+  rule removes it.
+- A failed parallel export deletes the files its workers finished. Each delete
+  opens a handle of its own, which calls STS when no credentials are cached.
+- A parallel export's dispatcher cleans up its workers' uploads with no upload of
+  its own. If it has no cached credentials, that cleanup is refused, and the
+  uploads stay until the lifecycle rule removes them.
+- Expiry times come from STS as UTC times, and are compared with the server's
+  clock. A server clock behind by more than the 10-minute margin renews too
+  late, so S3 can refuse requests with `ExpiredToken`. A clock ahead renews
+  early. If it is ahead by more than the credentials' lifetime, every expiry
+  looks past, and the credentials are renewed at most every 30 seconds.
 - Each backend calls STS for itself. An application that opens many short
   connections without a pooler makes one STS call per connection, and can reach
   STS's request rate limits.
+- A parallel export's workers are backends too. Each worker calls STS once, and
+  so does the dispatcher. A dispatcher whose credentials come within the 10-minute
+  margin during the export renews them, which is one more call.
 - The ISO partitions (`us-iso-*`, `us-isob-*`, `us-isof-*`, `eu-isoe-*`) and
   `eusc-*` have no derived STS endpoint. Set `AWS_STS_ENDPOINT` for them.
 - These sources are not supported:
