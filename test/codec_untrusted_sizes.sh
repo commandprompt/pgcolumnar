@@ -253,7 +253,7 @@ check "premise: each of 4000 reads of an UNCOMPRESSED page under the address-spa
 for c in gzip zstd brotli; do
 	LEAK="$(fail_loop maxm1_$c)"
 	echo "-- 4000 reads of maxm1_$c under the limit: [$LEAK]"
-	check "premise: each of 4000 reads of a ${NAME[$c]} page of usize 0x3FFFFFFE under the address-space limit fails 53200" \
+	check "each of 4000 reads of a ${NAME[$c]} page of usize 0x3FFFFFFE under the address-space limit fails 53200" \
 		"${LEAK% *}" "$(if [ "${LINKED[$c]}" = yes ]; then echo 53200; else echo 0A000; fi)"
 	if pgc_is_number "${LEAK##* }" && pgc_is_number "${CTRL##* }"; then
 		D=$(( ${LEAK##* } - ${CTRL##* } ))

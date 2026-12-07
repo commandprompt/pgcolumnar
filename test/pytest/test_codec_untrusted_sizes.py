@@ -388,7 +388,7 @@ def test_every_control_read_succeeds_under_the_limit(leak, expect):
 @pytest.mark.parametrize("codec", ["gzip", "zstd", "brotli"])
 def test_every_read_fails_53200_under_the_limit(cus, leak, expect, codec):
     expect.text(leak[codec].rsplit(" ", 1)[0], "53200" if cus["linked"][codec] else "0A000",
-                f"premise: each of 4000 reads of a {NAME[codec]} page of usize 0x3FFFFFFE under the address-space "
+                f"each of 4000 reads of a {NAME[codec]} page of usize 0x3FFFFFFE under the address-space "
                 f"limit fails 53200")
 
 

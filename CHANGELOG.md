@@ -1162,6 +1162,25 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- Parquet pages and Avro manifests no longer size a buffer from a length the
+  file states but cannot back, and GZIP, BROTLI and ZSTD pages can be
+  cancelled (#2433). A SNAPPY page's stream length was trusted before it was
+  compared with the page header: 110 bytes claiming 1 GiB reserved 1 GiB, and
+  a claim of 0xFFFFFFFF failed `XX000 invalid string enlargement request
+  size: -1`. Both are now refused as a corrupt page (XX001) before anything is
+  allocated, as is a page whose declared size is exactly 1 GiB, which failed
+  54000. A GZIP page whose output buffer could not be allocated leaked zlib's
+  state, about 4 kB a page for the life of the backend; zlib now allocates
+  through `palloc`. GZIP, BROTLI and ZSTD pages decoded in one call, so 1.6 kB
+  of BROTLI bought 2.5 s that a `statement_timeout` could not stop; they now
+  decode at most 4 MiB between interrupt checks, and the timeout lands within
+  about 10 ms. An Avro block's entry count sized and zeroed the entry array
+  before any entry decoded, so a 144-byte manifest claiming six million entries
+  reached 1 GB of memory and 6.5 million failed XX000. A block may now claim no
+  more entries than it has bytes left (XX001), a manifest of more entries than
+  one 1 GiB array holds is refused 54000, and the array doubles as entries
+  decode instead of growing by each block's count.
+  `test/codec_untrusted_sizes.sh` and its pytest twin.
 - An object-store endpoint that carries userinfo is refused without quoting it
   (#2424). The refusal used to quote the endpoint, password included, so a
   password in `AWS_ENDPOINT_URL`, the server's `endpoint` option or a catalog's
