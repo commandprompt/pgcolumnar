@@ -412,6 +412,70 @@ psql_run "$(rewrite_of pgcolumnar compact n6)" >/dev/null
 check "READ COMMITTED: an UPDATE that starts after a concurrent compact_rewrite committed updates the moved row" \
 	"$(txn_of "UPDATE n6 SET v = v + 1 WHERE id = 7;")|$(rowk n6 7)" "ok|1:8"
 
+# ---- an UPDATE that reaches a row while the rewrite is still open (#2446) ---------------
+#
+# Session R runs the rewrite in an open transaction, then waits at a gate (an advisory
+# lock a gate session holds) with the rewrite done and uncommitted. Session W then
+# updates row 7. It reaches the row through its old group, which is still there, so the
+# probe finds no conflict; the new version's unique check meets the rewrite's
+# uncommitted copy of key 7 and waits on R's transaction. Then the gate opens and R
+# commits, or rolls back. Committed, the copy is a live duplicate and the check raised
+# 23505, where the committed-rewrite case (#2441, above) gets 40001. Rolled back, the
+# copy is gone and W commits.
+
+OR_WAITS="$PGC_WORKDIR/oprw.waits"
+: > "$OR_WAITS"
+oprw() {	# oprw ISOLATION VERB COMMIT|ROLLBACK TABLE [WRITER_SQL] -> "W's outcome|row 7's count:min(v)"
+	local iso="$1" verb="$2" fin="$3" t="$4" wsql="${5:-UPDATE $4 SET v = v + 1 WHERE id = 7}"
+	local gate gate_pid rw rw_pid rw_xid w w_pid waited=0 i rc got out="$PGC_WORKDIR/oprw_w.out"
+	fresh "$t" pgcolumnar
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
+		-c "SELECT pg_advisory_lock(2446); SET application_name = 'or_gate'; SELECT pg_sleep(600);" >/dev/null 2>&1 &
+	gate=$!
+	gate_pid="$(wait_for_app or_gate)"
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq -v ON_ERROR_STOP=1 \
+		-c "BEGIN; $(rewrite_of pgcolumnar "$verb" "$t"); SET application_name = 'or_rw';
+		    SELECT pg_advisory_lock(2446); $fin;" >/dev/null 2>&1 &
+	rw=$!
+	rw_pid="$(wait_for_app or_rw)"
+	for i in $(seq 1 300); do	# the rewrite is done and waits at the gate
+		[ "$(q "SELECT count(*) FROM pg_locks WHERE pid = ${rw_pid:-0} AND locktype = 'advisory' AND NOT granted")" = 1 ] && break
+		sleep 0.1
+	done
+	rw_xid="$(q "SELECT backend_xid FROM pg_stat_activity WHERE pid = ${rw_pid:-0}")"
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
+		-v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate \
+		-c "SET application_name = 'or_w'; BEGIN ISOLATION LEVEL $iso; $wsql; COMMIT;" > "$out" 2>&1 &
+	w=$!
+	w_pid="$(wait_for_app or_w)"
+	for i in $(seq 1 300); do	# W waits on R's transaction id
+		[ -n "$rw_xid" ] && [ "$(q "SELECT count(*) FROM pg_locks WHERE pid = ${w_pid:-0} AND NOT granted
+		        AND locktype = 'transactionid' AND transactionid = '$rw_xid'::xid")" = 1 ] && { waited=1; break; }
+		sleep 0.1
+	done
+	echo "$waited" >> "$OR_WAITS"
+	q "SELECT pg_terminate_backend(${gate_pid:-0})" >/dev/null
+	wait "$gate" 2>/dev/null
+	wait "$rw"
+	wait "$w"; rc=$?
+	got="$(sed -n 's/^.*ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p' "$out" | head -1)"
+	[ -z "$got" ] && [ "$rc" -ne 0 ] && got="psql rc=$rc"	# a crash prints no SQLSTATE
+	echo "${got:-ok}|$(rowk "$t" 7)"
+}
+
+for verb in compact recluster; do
+	vn=compact_rewrite; [ "$verb" = recluster ] && vn=recluster
+	for iso in "READ COMMITTED" "REPEATABLE READ"; do
+		t="or${verb:0:1}_${iso%% *}"; t="${t,,}"
+		check "$iso: an UPDATE that reaches a row while a concurrent $vn is still open fails with 40001, not 23505, once the rewrite commits, on a table with a unique index" \
+			"$(oprw "$iso" $verb COMMIT "${t}_c")" "40001|1:7"
+		check "$iso: an UPDATE that waited on a still-open $vn commits once the rewrite rolls back, on a table with a unique index" \
+			"$(oprw "$iso" $verb ROLLBACK "${t}_r")" "ok|1:8"
+	done
+done
+check "premise (#2446): each UPDATE above waited on the open rewrite's transaction before it ended" \
+	"$(grep -c '^1$' "$OR_WAITS")/$(grep -c . "$OR_WAITS")" "8/8"
+
 # ---- across the xid wraparound: source_xmin is compared with its epoch ----------------
 #
 # A private cluster starts 32768 xids before the 32-bit xid wraps: frozen first, so

@@ -426,6 +426,60 @@ def _moved_writes(dsn, r):
     r["after commit"] = _txn_of(dsn, ["UPDATE n6 SET v = v + 1 WHERE id = 7"]) + "|" + _rowk(dsn, "n6", 7)
 
 
+def _oprw(dsn, waits, iso, verb, fin, t, wsql=None):
+    """#2446: R runs the rewrite in an open transaction and stays open; W's UPDATE of row 7
+    meets the rewrite's uncommitted copy of key 7 at its unique check and waits on R's
+    transaction; then R ends with `fin`. -> "W's outcome|row 7's count:min(v)". Appends to
+    `waits` whether W was seen waiting on R's transaction id. A thread runs W."""
+    _fresh(dsn, t, "pgcolumnar")
+    wsql = wsql or f"UPDATE {t} SET v = v + 1 WHERE id = 7"
+    rw = psycopg.connect(dsn, autocommit=True)
+    w = psycopg.connect(dsn, autocommit=True)
+    out = {}
+
+    def run():
+        try:
+            w.execute(f"BEGIN ISOLATION LEVEL {iso}")
+            w.execute(wsql)
+            w.execute("COMMIT")
+            out["got"] = "ok"
+        except psycopg.Error as exc:
+            w.rollback()
+            out["got"] = exc.sqlstate or query_error(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
+
+    try:
+        rw.execute("BEGIN")
+        rw.execute(_rewrite_of("pgcolumnar", verb, t))
+        xid = str(rw.execute("SELECT txid_current() % (2^32)::bigint").fetchone()[0])
+        th = threading.Thread(target=run)
+        th.start()
+        waited = False
+        for _ in range(300):
+            if _one(dsn, f"SELECT count(*) FROM pg_locks WHERE pid = {w.info.backend_pid} AND NOT granted "
+                         f"AND locktype = 'transactionid' AND transactionid::text = '{xid}'") == "1":
+                waited = True
+                break
+            time.sleep(0.1)
+        waits.append(waited)
+        rw.execute(fin)
+        th.join(60)
+        return out.get("got", "writer did not finish") + "|" + _rowk(dsn, t, 7)
+    finally:
+        rw.close()
+        w.close()
+
+
+def _open_rewrite(dsn, r):
+    """An UPDATE that reaches a row while the rewrite is still open (#2446)."""
+    waits = []
+    for verb in ("compact", "recluster"):
+        for iso in ("READ COMMITTED", "REPEATABLE READ"):
+            t = f"or{verb[0]}_{iso.split()[0].lower()}"
+            r[("open", verb, iso, "COMMIT")] = _oprw(dsn, waits, iso, verb, "COMMIT", t + "_c")
+            r[("open", verb, iso, "ROLLBACK")] = _oprw(dsn, waits, iso, verb, "ROLLBACK", t + "_r")
+    r["open waits"] = f"{sum(1 for x in waits if x)}/{len(waits)}"
+
+
 def _wraparound(pgc_cluster, r):
     """A private cluster 32768 xids before the 32-bit xid wraps, as the shell's."""
     from pgc_cluster import Cluster, pick_port, _asroot
@@ -494,6 +548,7 @@ def mr(pgc_cluster):
         _merge_small_groups(dsn, r)
         _others(dsn, r)
         _moved_writes(dsn, r)
+        _open_rewrite(dsn, r)
         _wraparound(pgc_cluster, r)
         yield r
     finally:
@@ -712,6 +767,30 @@ def test_update_of_a_row_from_a_released_savepoint_commits(mr, expect):
 def test_update_after_a_committed_rewrite_updates_the_moved_row(mr, expect):
     expect.text(mr["after commit"], "ok|1:8",
                 "READ COMMITTED: an UPDATE that starts after a concurrent compact_rewrite committed updates the moved row")
+
+
+# ---- an UPDATE that reaches a row while the rewrite is still open (#2446) ------------------
+
+OPEN_VERBS = [("compact", "compact_rewrite"), ("recluster", "recluster")]
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
+@pytest.mark.parametrize("verb,vn", OPEN_VERBS)
+def test_update_racing_an_open_rewrite_fails_40001_once_it_commits(mr, expect, verb, vn, iso):
+    expect.text(mr[("open", verb, iso, "COMMIT")], "40001|1:7",
+                f"{iso}: an UPDATE that reaches a row while a concurrent {vn} is still open fails with 40001, not 23505, once the rewrite commits, on a table with a unique index")
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
+@pytest.mark.parametrize("verb,vn", OPEN_VERBS)
+def test_update_waiting_on_an_open_rewrite_commits_once_it_rolls_back(mr, expect, verb, vn, iso):
+    expect.text(mr[("open", verb, iso, "ROLLBACK")], "ok|1:8",
+                f"{iso}: an UPDATE that waited on a still-open {vn} commits once the rewrite rolls back, on a table with a unique index")
+
+
+def test_every_update_waited_on_the_open_rewrite(mr, expect):
+    expect.text(mr["open waits"], "8/8",
+                "premise (#2446): each UPDATE above waited on the open rewrite's transaction before it ended")
 
 
 # ---- across the xid wraparound -------------------------------------------------------------
