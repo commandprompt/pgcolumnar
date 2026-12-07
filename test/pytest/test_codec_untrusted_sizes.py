@@ -45,8 +45,6 @@ import pytest
 
 from pgc_vacuity import query_error
 
-pytest.importorskip("pyarrow.parquet")
-
 DB = "pgc_codec_untrusted_sizes"
 TEST = pathlib.Path(__file__).resolve().parents[1]
 GEN = TEST / "gen_codec_untrusted_sizes.py"
@@ -247,45 +245,76 @@ def _fact(cus, name, field):
 
 
 CODECS = ["none", "snappy", "gzip", "zstd", "lz4_raw", "brotli"]
+SKIP = "pyarrow not available; this suite needs it to write the files"
 
 
-def test_the_generator_wrote_every_untrusted_size_file(cus, expect):
+def _ready(request, expect):
+    """-> the module fixture, or None after declining by the shell's skip name. The
+    decline comes before the fixture is asked for: the generator needs pyarrow, so
+    without it the fixture would error at setup instead (#2417)."""
+    if expect.require_module("pyarrow.parquet", name=SKIP) is None:
+        return None
+    return request.getfixturevalue("cus")
+
+
+def test_the_generator_wrote_every_untrusted_size_file(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(cus["gen"], "wrote 28 files", "premise: the generator wrote every file")
 
 
-def test_pyarrow_reads_every_honest_page(cus, expect):
+def test_pyarrow_reads_every_honest_page(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text("".join(f"{c}:{_fact(cus, f'ok_{c}', 'pyarrow')} " for c in CODECS),
                 "none:0,7,14,21 snappy:0,7,14,21 gzip:0,7,14,21 zstd:0,7,14,21 lz4_raw:0,7,14,21 brotli:0,7,14,21 ",
                 "premise: pyarrow reads every honest page as 0, 7, 14, 21")
 
 
-def test_python_zlib_inflates_the_gzip_bomb(cus, expect):
+def test_python_zlib_inflates_the_gzip_bomb(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(_fact(cus, "bomb_gzip", "zlib"), "ok:1073741822",
                 "premise: Python's zlib inflates the GZIP bomb to 1073741822 bytes")
 
 
 # ---- still reads --------------------------------------------------------------------
 @pytest.mark.parametrize("codec", CODECS)
-def test_an_honest_page_reads(cus, expect, codec):
+def test_an_honest_page_reads(request, expect, codec):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(_err_of(cus["dsn"], _rp(cus, f"ok_{codec}")), _want(cus, f"ok_{codec}", codec, "ok 4|42"),
                 f"an honest {NAME[codec]} page reads as four values summing to 42")
 
 
 # ---- 2. SNAPPY's length varint ------------------------------------------------------
 @pytest.mark.parametrize("claim", ["3ffffff0", "7fffffff", "ffffffff"])
-def test_a_snappy_claim_against_usize_is_refused_before_the_buffer(cus, expect, claim):
+def test_a_snappy_claim_against_usize_is_refused_before_the_buffer(request, expect, claim):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(_peak(cus["dsn"], "VmPeak", _rp(cus, f"snappy_claim_{claim}"), 256), f"{DECODE} | under 256 MB",
                 f"a SNAPPY page whose stream claims 0x{claim} bytes against a usize of 16 is refused XX001 "
                 f"without a 256 MB VmPeak")
 
 
-def test_a_snappy_claim_past_the_64_3_bound_is_refused_before_the_buffer(cus, expect):
+def test_a_snappy_claim_past_the_64_3_bound_is_refused_before_the_buffer(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(_peak(cus["dsn"], "VmPeak", _rp(cus, "snappy_bound"), 256), f"{DECODE} | under 256 MB",
                 "a SNAPPY page whose usize and stream agree on 0x3FFFFFF0 bytes from 17 is refused XX001 "
                 "without a 256 MB VmPeak")
 
 
-def test_a_snappy_claim_inside_the_bound_but_not_usize_is_refused_before_the_buffer(cus, expect):
+def test_a_snappy_claim_inside_the_bound_but_not_usize_is_refused_before_the_buffer(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(_peak(cus["dsn"], "VmPeak", _rp(cus, "snappy_mismatch"), 96), f"{DECODE} | under 96 MB",
                 "a SNAPPY page whose stream claims 128 MiB within the 64/3 bound against a usize of 16 is refused "
                 "XX001 without a 96 MB VmPeak")
@@ -293,45 +322,66 @@ def test_a_snappy_claim_inside_the_bound_but_not_usize_is_refused_before_the_buf
 
 # ---- 3. the size guard --------------------------------------------------------------
 @pytest.mark.parametrize("codec", ["gzip", "zstd", "lz4_raw", "brotli"])
-def test_usize_at_max_alloc_is_refused_xx001(cus, expect, codec):
+def test_usize_at_max_alloc_is_refused_xx001(request, expect, codec):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(_err_of(cus["dsn"], _rp(cus, f"max_{codec}")), _want(cus, f"max_{codec}", codec, DECODE),
                 f"a {NAME[codec]} page with usize 0x3FFFFFFF, MaxAllocSize, is refused XX001")
 
 
 @pytest.mark.parametrize("codec", ["gzip", "zstd", "lz4_raw", "brotli"])
-def test_usize_below_max_alloc_is_refused_xx001(cus, expect, codec):
+def test_usize_below_max_alloc_is_refused_xx001(request, expect, codec):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(_err_of(cus["dsn"], _rp(cus, f"maxm1_{codec}")), _want(cus, f"maxm1_{codec}", codec, DECODE),
                 f"a {NAME[codec]} page with usize 0x3FFFFFFE is refused XX001")
 
 
 # ---- 5 and 6. the Avro entry array --------------------------------------------------
-def test_zero_byte_avro_entries_are_refused(cus, expect):
+def test_zero_byte_avro_entries_are_refused(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(_err_of(cus["dsn"], _av(cus, "avro_empty_6m")),
                 f'XX001 columnar: Avro data block in "{cus["w"]}/avro_empty_6m.avro" claims 6000000 entries in 0 bytes',
                 "an Avro block claiming 6000000 empty-record entries in 0 bytes is refused XX001")
 
 
-def test_an_avro_count_past_its_bytes_is_refused_without_the_array(cus, expect):
+def test_an_avro_count_past_its_bytes_is_refused_without_the_array(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(_peak(cus["dsn"], "VmHWM", _av(cus, "avro_int_6m"), 256),
                 f'XX001 columnar: Avro data block in "{cus["w"]}/avro_int_6m.avro" claims 6000000 entries in 1 byte '
                 f"| under 256 MB",
                 "an Avro block claiming 6000000 entries in 1 byte is refused XX001 without a 256 MB VmHWM")
 
 
-def test_an_avro_count_past_max_alloc_is_not_xx000(cus, expect):
+def test_an_avro_count_past_max_alloc_is_not_xx000(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(_err_of(cus["dsn"], _av(cus, "avro_int_6m5")),
                 f'XX001 columnar: Avro data block in "{cus["w"]}/avro_int_6m5.avro" claims 6500000 entries in 1 byte',
                 "an Avro block claiming 6500000 entries in 1 byte is refused XX001, not XX000")
 
 
-def test_more_avro_entries_than_one_array_holds_are_refused_54000(cus, expect):
+def test_more_avro_entries_than_one_array_holds_are_refused_54000(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(re.sub(r"exceeds \d+ entries", "exceeds N entries", _err_of(cus["dsn"], _av(cus, "avro_int_6m5_full"))),
                 "54000 columnar: Avro manifest exceeds N entries",
                 "an Avro manifest of 6500000 one-byte entries, more than a 1 GiB array holds, is refused 54000, "
                 "not XX000")
 
 
-def test_the_avro_array_grows_as_entries_decode(cus, expect):
+def test_the_avro_array_grows_as_entries_decode(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     expect.text(_peak(cus["dsn"], "VmHWM", _av(cus, "avro_int_6m_bad"), 256),
                 "XX001 columnar: corrupt Avro manifest entry | under 256 MB",
                 "an Avro block of 6000000 bytes claiming 6000000 entries, the second corrupt, is refused XX001 "
@@ -352,11 +402,19 @@ def blocks_4096(cus):
     return count, notices
 
 
-def test_4096_avro_blocks_read(blocks_4096, expect):
+def test_4096_avro_blocks_read(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
+    blocks_4096 = request.getfixturevalue("blocks_4096")
     expect.text(blocks_4096[0], "4096", "4096 Avro blocks of one entry each read as 4096 entries")
 
 
-def test_the_avro_array_doubles(blocks_4096, expect):
+def test_the_avro_array_doubles(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
+    blocks_4096 = request.getfixturevalue("blocks_4096")
     notices = blocks_4096[1]
     m = [re.fullmatch(r"pgcolumnar avro: entries=4096 blocks=4096 array_grows=(\d+)", n) for n in notices]
     m = [x for x in m if x]
@@ -380,20 +438,32 @@ def leak(cus):
     return out
 
 
-def test_every_control_read_succeeds_under_the_limit(leak, expect):
+def test_every_control_read_succeeds_under_the_limit(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
+    leak = request.getfixturevalue("leak")
     expect.text(leak["ctrl"].rsplit(" ", 1)[0], "ok",
                 "premise: each of 4000 reads of an UNCOMPRESSED page under the address-space limit succeeds")
 
 
 @pytest.mark.parametrize("codec", ["gzip", "zstd", "brotli"])
-def test_every_read_fails_53200_under_the_limit(cus, leak, expect, codec):
+def test_every_read_fails_53200_under_the_limit(request, expect, codec):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
+    leak = request.getfixturevalue("leak")
     expect.text(leak[codec].rsplit(" ", 1)[0], "53200" if cus["linked"][codec] else "0A000",
                 f"each of 4000 reads of a {NAME[codec]} page of usize 0x3FFFFFFE under the address-space "
                 f"limit fails 53200")
 
 
 @pytest.mark.parametrize("codec", ["gzip", "zstd", "brotli"])
-def test_a_failed_output_allocation_frees_the_decoder(cus, leak, expect, codec):
+def test_a_failed_output_allocation_frees_the_decoder(request, expect, codec):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
+    leak = request.getfixturevalue("leak")
     got = leak[codec]
     try:
         d = int(got.rsplit(" ", 1)[1]) - int(leak["ctrl"].rsplit(" ", 1)[1])
@@ -444,21 +514,32 @@ def _cancel(cus, codec):
 
 
 @pytest.mark.parametrize("codec", ["gzip", "zstd", "brotli"])
-def test_one_uncancelled_read_takes_120_ms(cus, cancel, expect, codec):
+def test_one_uncancelled_read_takes_120_ms(request, expect, codec):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
+    cancel = request.getfixturevalue("cancel")
     expect.text(cancel[codec][0], "yes" if cus["linked"][codec] else "(read refused 0A000)",
                 f"premise: one uncancelled read of a {NAME[codec]} page of 0x3FFFFFFE zeros runs to its end and "
                 f"takes at least 120 ms")
 
 
 @pytest.mark.parametrize("codec", ["gzip", "zstd", "brotli"])
-def test_a_statement_timeout_lands_mid_decode(cus, cancel, expect, codec):
+def test_a_statement_timeout_lands_mid_decode(request, expect, codec):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
+    cancel = request.getfixturevalue("cancel")
     expect.text(cancel[codec][1], "yes" if cus["linked"][codec] else "(read refused 0A000)",
                 f"a statement_timeout mid-decode of a {NAME[codec]} page of 0x3FFFFFFE zeros ends the statement "
                 f"57014 within an eighth of one read's time")
 
 
 # ---- survival -----------------------------------------------------------------------
-def test_no_backend_died_on_these_files(cus, expect):
+def test_no_backend_died_on_these_files(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
     now = _crashes(cus["cluster"])
     before = cus["before"]
     try:
