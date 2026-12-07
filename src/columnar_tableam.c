@@ -3262,6 +3262,9 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		PgColumnarSerializeRowNow(rel, rowNumber);
 
 	PgColumnarMarkRowDeleted(rel, rowNumber, cid);
+
+	/* #2095: mark first, then wait for the row's lockers (section 4) */
+	PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
 	return TM_Ok;
 }
 
@@ -3306,6 +3309,12 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 		PgColumnarSerializeRowNow(rel, oldRowNumber);
 
 	PgColumnarMarkRowDeleted(rel, oldRowNumber, cid);
+
+	/*
+	 * #2095: mark first, then wait for the row's lockers (section 4). Every
+	 * UPDATE tests as a key UPDATE until key detection (step 4).
+	 */
+	PgColumnarRowTagTestWrite(rel, oldRowNumber, LockTupleExclusive);
 
 	writeState = PgColumnarGetWriteState(rel);
 	slot_getallattrs(slot);

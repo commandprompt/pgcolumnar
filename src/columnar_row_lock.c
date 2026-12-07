@@ -790,3 +790,41 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 		LockRelease(&gate, lockmode, false);
 	}
 }
+
+/*
+ * PgColumnarRowTagTestWrite
+ *		A writer's test of a row it has just marked (section 4, D1): take the
+ *		storage's gate in the write's mode and release it, then the row's tag
+ *		in the same mode and release it. Each waits for the holders that
+ *		conflict, and neither counts against the budget, so one large UPDATE
+ *		never escalates.
+ *
+ *		The gate comes first because a row locked past the budget is guarded
+ *		only by the gate: its escalator took the row's tag and released it at
+ *		once. A writer that tested only the tag would pass an escalated FOR
+ *		UPDATE.
+ *
+ *		The write's mode is the mapping of LockTupleExclusive for a DELETE or a
+ *		key UPDATE, and of LockTupleNoKeyExclusive for a non-key UPDATE. Until
+ *		key detection (step 4), every UPDATE tests as a key UPDATE.
+ */
+void
+PgColumnarRowTagTestWrite(Relation rel, uint64 rowNumber, LockTupleMode mode)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	LOCKMODE	lockmode = row_tag_mode(mode);
+	LOCKTAG		rowTag;
+	LOCKTAG		gate;
+
+	Assert(InterruptHoldoffCount == 0);
+
+	SET_LOCKTAG_ADVISORY(gate, MyDatabaseId, (uint32) storageId, 0,
+						 PGCOLUMNAR_LOCKCLASS_ROW_GATE);
+	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
+						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
+
+	if (LockAcquire(&gate, lockmode, false, false) == LOCKACQUIRE_OK)
+		LockRelease(&gate, lockmode, false);
+	if (LockAcquire(&rowTag, lockmode, false, false) == LOCKACQUIRE_OK)
+		LockRelease(&rowTag, lockmode, false);
+}
