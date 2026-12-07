@@ -191,6 +191,24 @@ webid "${STS_offlist/127.0.0.1/localhost}"
 check "an AWS_STS_ENDPOINT off the allow-list is refused before any STS call (42501)" \
 	"$(state "$(res "$RP")") sts=$(calls offlist)" "42501 sts=0"
 
+# Whitespace or a control character would reach the request line (#2420), and
+# a userinfo refusal must name the variable, never echo the URL's password.
+start_sts ep
+TAB=$'\t'
+webid "$STS_ep/a b"
+r1="$(res "$RP")"
+c1="$(grep -c AWS_STS_ENDPOINT "$PGC_WORKDIR/last.err")"
+webid "$STS_ep/a${TAB}b"
+r2="$(res "$RP")"
+c2="$(grep -c AWS_STS_ENDPOINT "$PGC_WORKDIR/last.err")"
+check "whitespace or a control character in AWS_STS_ENDPOINT is refused, naming it, before any STS call (22023)" \
+	"space=$(state "$r1") $c1 tab=$(state "$r2") $c2 sts=$(calls ep)" "space=22023 1 tab=22023 1 sts=0"
+webid "${STS_ep/127.0.0.1/u:secretpw@127.0.0.1}/"
+r="$(res "SET log_min_messages = debug5; $RP")"
+check "userinfo in AWS_STS_ENDPOINT is refused, naming the variable, and its password appears in no error and no server-log line (22023)" \
+	"$(state "$r") $(grep -c AWS_STS_ENDPOINT "$PGC_WORKDIR/last.err") err=$(grep -c secretpw "$PGC_WORKDIR/last.err") log=$(pgc_pg "grep -c secretpw '$PGC_LOGFILE'" 2>/dev/null) sts=$(calls ep)" \
+	"22023 1 err=0 log=0 sts=0"
+
 pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_WEB_IDENTITY_TOKEN_FILE='$TOKFILE' AWS_ROLE_ARN='$ROLE_ENV'"
 r="$(res "$RP")"
 check "with no AWS_STS_ENDPOINT, STS is sts.<region>.amazonaws.com, and the allow-list refuses it by name (42501)" \
@@ -252,6 +270,51 @@ s3b="$(s3reqs)"
 check "a reply whose access key id is an entity reference is not expanded: refused after asking STS, and nothing reaches S3 (28000)" \
 	"$(state "$(res "$RP")") sts=$(calls ent) s3=$(( $(s3reqs) - s3b ))" "28000 sts=1 s3=0"
 
+# ---- the extractor: one Credentials element, outside comments, CDATA and Error (#2420)
+# One stub serves a hand-written reply per arm, re-read on every request. No
+# reply here carries an Expiration, so none is cached and each read asks STS.
+# The SigV4 fixture accepts only the real key, so rows=3 means the real block
+# was used; a refusal before S3 leaves the fixture's log untouched.
+DYN_BODY="$PGC_WORKDIR/dyn.body"
+DYN_STATUS="$PGC_WORKDIR/dyn.status"
+: > "$DYN_BODY"
+chmod 644 "$DYN_BODY"
+start_sts dyn --body-file "$DYN_BODY" --status-file "$DYN_STATUS"
+creds() { printf '<Credentials><AccessKeyId>%s</AccessKeyId><SecretAccessKey>%s</SecretAccessKey><SessionToken>%s</SessionToken></Credentials>' "$1" "$2" "$3"; }
+REAL="$(creds "$STS_AKID" "$STS_SECRET" "$STS_TOKEN")"
+DECOY="$(creds ASIADECOYKEY decoy-secret decoy-session)"
+# dyn INNER [STATUS] -> the read's rows or SQLSTATE, then s3=<requests it sent>
+dyn() {
+	local s3b r
+	printf '<?xml version="1.0" encoding="UTF-8"?><AssumeRoleWithWebIdentityResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult>%s</AssumeRoleWithWebIdentityResult><ResponseMetadata><RequestId>pgc-stub</RequestId></ResponseMetadata></AssumeRoleWithWebIdentityResponse>' "$1" > "$DYN_BODY"
+	if [ -n "${2:-}" ]; then echo "$2" > "$DYN_STATUS"; else rm -f "$DYN_STATUS"; fi
+	s3b="$(s3reqs)"
+	r="$(res "$RP")"
+	case "$r" in rows=*) r="${r#rows=}" ;; *) r="$(state "$r")" ;; esac
+	echo "$r s3=$(( $(s3reqs) - s3b ))"
+}
+webid "$STS_dyn"
+d1="$(dyn "<!-- $DECOY -->$REAL" | cut -d' ' -f1)"
+d2="$(dyn "<![CDATA[$DECOY]]>$REAL" | cut -d' ' -f1)"
+d3="$(dyn "<Error><Code>Decoy</Code><Message>$DECOY</Message></Error>$REAL" | cut -d' ' -f1)"
+check "a decoy Credentials block in a comment, in CDATA or inside an Error element, ahead of the real one, is passed over and the real one is used" \
+	"comment=$d1 cdata=$d2 error=$d3 sts=$(calls dyn)" "comment=3 cdata=3 error=3 sts=3"
+check "elements after an empty Credentials element are refused, and nothing reaches S3 (28000)" \
+	"$(dyn "<Credentials></Credentials><AccessKeyId>$STS_AKID</AccessKeyId><SecretAccessKey>$STS_SECRET</SecretAccessKey><SessionToken>$STS_TOKEN</SessionToken>")" "28000 s3=0"
+check "a Credentials element holding one element twice is refused, and nothing reaches S3 (28000)" \
+	"$(dyn "<Credentials><AccessKeyId>$STS_AKID</AccessKeyId><AccessKeyId>ASIADECOYKEY</AccessKeyId><SecretAccessKey>$STS_SECRET</SecretAccessKey><SessionToken>$STS_TOKEN</SessionToken></Credentials>")" "28000 s3=0"
+check "a reply with two Credentials elements is refused, and nothing reaches S3 (28000)" \
+	"$(dyn "$REAL$DECOY")" "28000 s3=0"
+check "a reply value holding an escaped ampersand is refused, not decoded, and nothing reaches S3 (28000)" \
+	"$(dyn "$(creds "ASIASTS&amp;STUBKEY" "$STS_SECRET" "$STS_TOKEN")")" "28000 s3=0"
+st=""
+for code in 204 302; do
+	r="$(dyn "$REAL" "$code")"
+	st="$st$code=$(cut -d' ' -f1 <<<"$r") $(grep -c "HTTP $code" "$PGC_WORKDIR/last.err") $(cut -d' ' -f2 <<<"$r") "
+done
+check "an STS reply with a 2xx or 3xx status other than 200 is refused, naming the status, and nothing reaches S3 (28000)" \
+	"${st% }" "204=28000 1 s3=0 302=28000 1 s3=0"
+
 start_sts noexp --missing Expiration
 webid "$STS_noexp"
 out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA -c "$RP" -c "$RP" 2>&1 | tr '\n' ' ')"
@@ -300,6 +363,13 @@ big="$(state "$(res "$RP")") sts=$(( $(calls tok) - b ))"
 pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_WEB_IDENTITY_TOKEN_FILE='$PGC_WORKDIR/edge.token' AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$STS_tok'"
 check "a token over 16 kB is refused before any STS call (28000), and a 16 kB token with a trailing newline is read" \
 	"$big edge=$(res "$RP")" "28000 sts=0 edge=rows=3"
+printf 'pgc-webid\0tail\n' > "$PGC_WORKDIR/nul.token"
+chmod 644 "$PGC_WORKDIR/nul.token"
+pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_WEB_IDENTITY_TOKEN_FILE='$PGC_WORKDIR/nul.token' AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$STS_tok'"
+b="$(calls tok)"
+r="$(res "$RP")"
+check "a token file with an embedded NUL is refused with its own message, not as empty, before any STS call (28000)" \
+	"$(state "$r") nul=$(grep -c 'NUL' <<<"$r") empty=$(grep -c 'is empty' <<<"$r") sts=$(( $(calls tok) - b ))" "28000 nul=1 empty=0 sts=0"
 pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$STS_tok'"
 b="$(calls tok)"
 r="$(res "$RP")"
@@ -383,6 +453,19 @@ SQLEOF
 )"
 check "a role whose mapping may not use the environment's identity cannot use a role's cached credentials (28000)" \
 	"$(tr '\n' ' ' <<<"$out" | sed 's/ *$//') sts=$(( $(calls map) - b ))" "3 ERROR:  28000 sts=1"
+
+# The validator refuses keys with role_arn, but a superuser's UPDATE of
+# pg_user_mapping bypasses it; the reader refuses the pair at read time (#2420).
+for s in "CREATE ROLE erin" "GRANT USAGE ON FOREIGN SERVER wis TO erin" "GRANT SELECT ON wft TO erin" "GRANT pg_read_server_files TO erin" \
+	"CREATE USER MAPPING FOR erin SERVER wis OPTIONS (role_arn '$ROLE_ALICE', credentials_required 'false')" \
+	"UPDATE pg_user_mapping SET umoptions = umoptions || ARRAY['access_key_id=ERINKEY', 'secret_access_key=erinsecret'] WHERE umuser = 'erin'::regrole AND umserver = (SELECT oid FROM pg_foreign_server WHERE srvname = 'wis')"; do
+	q "$s" >/dev/null 2>&1
+done
+b="$(calls map)"
+r="$(res "SELECT count(*) FROM wft" erin)"
+check "a user mapping a catalog UPDATE gave both keys and role_arn is refused at read time, before any STS call (22023)" \
+	"$(state "$r") $(grep -c 'sets both' <<<"$r") sts=$(( $(calls map) - b )) mapping=$(q "SELECT count(*) FROM pg_user_mappings WHERE usename = 'erin' AND umoptions::text LIKE '%access_key_id=%' AND umoptions::text LIKE '%role_arn=%'")" \
+	"22023 1 sts=0 mapping=1"
 
 pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$S3EP' AWS_REGION=us-east-1 AWS_WEB_IDENTITY_TOKEN_FILE='$TOKFILE' AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$STS_map'"
 b="$(calls map)"

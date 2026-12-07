@@ -313,6 +313,24 @@ def wi(pgc_cluster):
         webid_env(off.replace("127.0.0.1", "localhost"))
         r["offlist"] = f"{_run(dsn, [RP]).state} sts={calls('offlist')}"
 
+        # whitespace or a control character would reach the request line, and a
+        # userinfo refusal must name the variable, never echo the password (#2420)
+        ep = start_sts("ep")
+        ws = []
+        for label, url in (("space", f"{ep}/a b"), ("tab", f"{ep}/a\tb")):
+            webid_env(url)
+            res = _run(dsn, [RP])
+            ws.append(f"{label}={res.state} {int('AWS_STS_ENDPOINT' in res.text)}")
+        r["epws"] = f"{' '.join(ws)} sts={calls('ep')}"
+        webid_env(ep.replace("127.0.0.1", "u:secretpw@127.0.0.1") + "/")
+        res = _run(dsn, ["SET log_min_messages = debug5", RP])
+        try:
+            logn = sum(1 for ln in pathlib.Path(log).read_text(errors="replace").splitlines() if "secretpw" in ln)
+        except OSError as exc:
+            logn = query_error(f"the server log is unreadable: {exc}")
+        r["epuser"] = (f"{res.state} {int('AWS_STS_ENDPOINT' in res.text)} err={int('secretpw' in res.text)} "
+                       f"log={logn} sts={calls('ep')}")
+
         def default_host():
             res = _run(dsn, [RP])
             m = re.search(r"sts\.[a-z0-9.-]*:443", res.text)
@@ -376,6 +394,54 @@ def wi(pgc_cluster):
         st = _run(dsn, [RP]).state
         r["ent"] = f"{st} sts={calls('ent')} s3={s3reqs() - s3b}"
 
+        # ---- the extractor: one Credentials element, outside comments, CDATA
+        # and Error (#2420). One stub serves a hand-written reply per arm, re-read
+        # on every request. No reply carries an Expiration, so none is cached and
+        # each read asks STS. The SigV4 fixture accepts only the real key.
+        dyn_body = work / "dyn.body"
+        dyn_status = work / "dyn.status"
+        dyn_body.write_text("")
+        dyn_body.chmod(0o644)
+        dyn = start_sts("dyn", "--body-file", str(dyn_body), "--status-file", str(dyn_status))
+
+        def creds(akid, secret, token):
+            return (f"<Credentials><AccessKeyId>{akid}</AccessKeyId><SecretAccessKey>{secret}"
+                    f"</SecretAccessKey><SessionToken>{token}</SessionToken></Credentials>")
+
+        real = creds(STS_AKID, STS_SECRET, STS_TOKEN)
+        decoy = creds("ASIADECOYKEY", "decoy-secret", "decoy-session")
+        last_dyn = {}
+
+        def dyn_read(inner, status=None):
+            dyn_body.write_text('<?xml version="1.0" encoding="UTF-8"?><AssumeRoleWithWebIdentityResponse '
+                                'xmlns="https://sts.amazonaws.com/doc/2011-06-15/"><AssumeRoleWithWebIdentityResult>'
+                                f"{inner}</AssumeRoleWithWebIdentityResult><ResponseMetadata><RequestId>pgc-stub"
+                                "</RequestId></ResponseMetadata></AssumeRoleWithWebIdentityResponse>")
+            if status is None:
+                dyn_status.unlink(missing_ok=True)
+            else:
+                dyn_status.write_text(f"{status}\n")
+            s3b = s3reqs()
+            res = _run(dsn, [RP])
+            last_dyn["res"] = res
+            return f"{res.rows if res.state is None else res.state} s3={s3reqs() - s3b}"
+
+        webid_env(dyn)
+        d = [dyn_read(x).split()[0] for x in (f"<!-- {decoy} -->{real}", f"<![CDATA[{decoy}]]>{real}",
+                                               f"<Error><Code>Decoy</Code><Message>{decoy}</Message></Error>{real}")]
+        r["decoys"] = f"comment={d[0]} cdata={d[1]} error={d[2]} sts={calls('dyn')}"
+        r["emptycreds"] = dyn_read(f"<Credentials></Credentials><AccessKeyId>{STS_AKID}</AccessKeyId>"
+                                   f"<SecretAccessKey>{STS_SECRET}</SecretAccessKey><SessionToken>{STS_TOKEN}</SessionToken>")
+        r["dupelem"] = dyn_read(f"<Credentials><AccessKeyId>{STS_AKID}</AccessKeyId><AccessKeyId>ASIADECOYKEY</AccessKeyId>"
+                                f"<SecretAccessKey>{STS_SECRET}</SecretAccessKey><SessionToken>{STS_TOKEN}</SessionToken></Credentials>")
+        r["twocreds"] = dyn_read(real + decoy)
+        r["amp"] = dyn_read(creds("ASIASTS&amp;STUBKEY", STS_SECRET, STS_TOKEN))
+        st = []
+        for code in (204, 302):
+            v = dyn_read(real, code).split()
+            st.append(f"{code}={v[0]} {int(f'HTTP {code}' in last_dyn['res'].text)} {v[1]}")
+        r["status"] = " ".join(st)
+
         def two_reads(name):
             try:
                 with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
@@ -433,6 +499,14 @@ def wi(pgc_cluster):
         big_v = f"{_run(dsn, [RP]).state} sts={calls('tok') - b}"
         restart(base(AWS_WEB_IDENTITY_TOKEN_FILE=str(work / "edge.token"), AWS_STS_ENDPOINT=tok))
         r["tokcap"] = f"{big_v} edge={_run(dsn, [RP])}"
+        (work / "nul.token").write_bytes(b"pgc-webid\0tail\n")
+        os.chmod(work / "nul.token", 0o644)
+        restart(base(AWS_WEB_IDENTITY_TOKEN_FILE=str(work / "nul.token"), AWS_STS_ENDPOINT=tok))
+        b = calls("tok")
+        res = _run(dsn, [RP])
+        first_line = res.text.split("\n")[0]
+        r["nul"] = (f"{res.state} nul={int('NUL' in first_line)} empty={int('is empty' in first_line)} "
+                    f"sts={calls('tok') - b}")
         restart(base(AWS_WEB_IDENTITY_TOKEN_FILE=None, AWS_STS_ENDPOINT=tok))
         b = calls("tok")
         r["noweb"] = f"{_run(dsn, [RP]).state} sts={calls('tok') - b}"
@@ -512,6 +586,22 @@ def wi(pgc_cluster):
             out.append(query_error(str(exc).splitlines()[0]))
         r["setrole"] = f"{' '.join(out)} sts={calls('map') - b}"
 
+        # a superuser's UPDATE of pg_user_mapping bypasses the validator; the reader
+        # refuses keys with role_arn at read time (#2420)
+        for s in ("CREATE ROLE erin", "GRANT USAGE ON FOREIGN SERVER wis TO erin", "GRANT SELECT ON wft TO erin",
+                  "GRANT pg_read_server_files TO erin",
+                  f"CREATE USER MAPPING FOR erin SERVER wis OPTIONS (role_arn '{ROLE_ALICE}', credentials_required 'false')",
+                  "UPDATE pg_user_mapping SET umoptions = umoptions || ARRAY['access_key_id=ERINKEY', "
+                  "'secret_access_key=erinsecret'] WHERE umuser = 'erin'::regrole AND umserver = "
+                  "(SELECT oid FROM pg_foreign_server WHERE srvname = 'wis')"):
+            _quiet(dsn, s)
+        b = calls("map")
+        res = _run(dsn, ["SELECT count(*) FROM wft"], "erin")
+        erinmap = _scalar(dsn, "SELECT count(*) FROM pg_user_mappings WHERE usename = 'erin' "
+                               "AND umoptions::text LIKE '%access_key_id=%' AND umoptions::text LIKE '%role_arn=%'")
+        r["umupdate"] = (f"{res.state} {int('sets both' in res.text.split(chr(10))[0])} "
+                         f"sts={calls('map') - b} mapping={erinmap}")
+
         webid_env(mp)
         for key, role in (("su", None), ("nomap", "carol"), ("nokeys", "dave")):
             b = calls("map")
@@ -568,6 +658,10 @@ CHECKS = [
     ("badsess", "an AWS_ROLE_SESSION_NAME outside STS's pattern is refused before any STS call (22023)", "22023 sts=0"),
     ("http", "an http:// AWS_STS_ENDPOINT is refused, naming it, before any STS call (28000)", "28000 1 sts=0"),
     ("offlist", "an AWS_STS_ENDPOINT off the allow-list is refused before any STS call (42501)", "42501 sts=0"),
+    ("epws", "whitespace or a control character in AWS_STS_ENDPOINT is refused, naming it, before any STS call (22023)",
+     "space=22023 1 tab=22023 1 sts=0"),
+    ("epuser", "userinfo in AWS_STS_ENDPOINT is refused, naming the variable, and its password appears in no error and no server-log line (22023)",
+     "22023 1 err=0 log=0 sts=0"),
     ("default", "with no AWS_STS_ENDPOINT, STS is sts.<region>.amazonaws.com, and the allow-list refuses it by name (42501)",
      "42501 sts.us-east-1.amazonaws.com:443"),
     ("cn", "for a cn- region the default STS host is under amazonaws.com.cn (42501)", "42501 sts.cn-north-1.amazonaws.com.cn:443"),
@@ -582,10 +676,20 @@ CHECKS = [
     ("nosess", "a reply missing its SessionToken is refused (28000)", "28000 sts=1"),
     ("ent", "a reply whose access key id is an entity reference is not expanded: refused after asking STS, and nothing reaches S3 (28000)",
      "28000 sts=1 s3=0"),
+    ("decoys", "a decoy Credentials block in a comment, in CDATA or inside an Error element, ahead of the real one, is passed over and the real one is used",
+     "comment=3 cdata=3 error=3 sts=3"),
+    ("emptycreds", "elements after an empty Credentials element are refused, and nothing reaches S3 (28000)", "28000 s3=0"),
+    ("dupelem", "a Credentials element holding one element twice is refused, and nothing reaches S3 (28000)", "28000 s3=0"),
+    ("twocreds", "a reply with two Credentials elements is refused, and nothing reaches S3 (28000)", "28000 s3=0"),
+    ("amp", "a reply value holding an escaped ampersand is refused, not decoded, and nothing reaches S3 (28000)", "28000 s3=0"),
+    ("status", "an STS reply with a 2xx or 3xx status other than 200 is refused, naming the status, and nothing reaches S3 (28000)",
+     "204=28000 1 s3=0 302=28000 1 s3=0"),
     ("noexp", "a reply with no Expiration is used and not cached: two reads ask STS twice", "3 3  sts=2"),
     ("short", "a reply already inside the 10-minute margin is used once per read, with no loop: two reads ask STS twice", "3 3  sts=2"),
     ("empty", "an empty token file is refused, naming AWS_WEB_IDENTITY_TOKEN_FILE, before any STS call (28000)", "28000 1 sts=0"),
     ("nofile", "a missing token file is refused, naming AWS_WEB_IDENTITY_TOKEN_FILE, before any STS call (28000)", "28000 1 sts=0"),
+    ("nul", "a token file with an embedded NUL is refused with its own message, not as empty, before any STS call (28000)",
+     "28000 nul=1 empty=0 sts=0"),
     ("noweb", "control: AWS_ROLE_ARN without a token file is not web identity, and the read is refused for lack of credentials (28000)",
      "28000 sts=0"),
     ("static", "control: the environment's static keys win over its web identity, so the fixture refuses them and STS is not asked",
@@ -608,6 +712,8 @@ CHECKS = [
      "28000 1 sts=0 mapping=1"),
     ("setrole", "a role whose mapping may not use the environment's identity cannot use a role's cached credentials (28000)",
      "3 ERROR:  28000 sts=1"),
+    ("umupdate", "a user mapping a catalog UPDATE gave both keys and role_arn is refused at read time, before any STS call (22023)",
+     "22023 1 sts=0 mapping=1"),
     ("su", "the superuser with no mapping gets the environment's web identity", "rows=3 sts=1"),
     ("rolekey", "the role is part of the cache key: after a mapping's role_arn, the superuser in the same backend asks STS for the environment's role",
      "3 3 sts=2 arn:aws:iam::123456789012:role/pgc-alice,arn:aws:iam::123456789012:role/pgc-env"),
