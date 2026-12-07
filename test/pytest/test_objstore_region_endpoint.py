@@ -146,6 +146,20 @@ def _echoes(dsn):
     return 0
 
 
+def _secret(dsn, sets, sql):
+    """-> (outcome, 1 when any part of the error holds the endpoint's password)."""
+    try:
+        with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+            for s in sets:
+                conn.execute(s)
+            rows = conn.execute(sql).fetchall()
+    except psycopg.Error as exc:
+        d = exc.diag
+        text = " ".join(x or "" for x in (str(exc), d.message_detail, d.message_hint, d.context))
+        return f"{exc.sqlstate} {d.message_primary}", 1 if "secretpw" in text else 0
+    return f"rows:{rows[0][0] if rows else ''}", 0
+
+
 def allow(v):
     return f"SET {ALLOWED} = '{v}'"
 
@@ -337,6 +351,17 @@ def ore(pgc_cluster, server_dir):
         r["A4 ctl region"] = arm([allow("127.0.0.1")], "envtab") + (_echoes(dsn),)
         env_restart(AWS_DEFAULT_REGION="us-east-1\rX-Injected: [d2]")
         r["A4 ctl default"] = arm([allow("127.0.0.1")], "envtab") + (_echoes(dsn),)
+        with psycopg.connect(dsn, autocommit=True) as c:
+            for s in ("CREATE ROLE ep_reader", "GRANT USAGE ON FOREIGN SERVER s_none TO ep_reader",
+                      "GRANT SELECT ON envtab TO ep_reader", "GRANT pg_read_server_files TO ep_reader",
+                      "CREATE SERVER s_cfgui FOREIGN DATA WRAPPER pgcolumnar_parquet "
+                      "OPTIONS (endpoint 'http://u:secretpw@127.0.0.1:1')",
+                      f"CREATE FOREIGN TABLE cfgui (a int8) SERVER s_cfgui OPTIONS (path 's3://{BUCKET}/f.parquet')"):
+                c.execute(s)
+        env_restart(AWS_ENDPOINT_URL="http://u:secretpw@127.0.0.1:1", AWS_REGION="us-east-1")
+        r["A4 userinfo env"] = _secret(dsn, ["SET ROLE ep_reader"], "SELECT sum(a) FROM envtab")
+        r["A4 userinfo option"] = _secret(dsn, [], "SELECT sum(a) FROM cfgui")
+        r["A4 userinfo log"] = pathlib.Path(log).read_text(errors="replace").count("secretpw")
         env_restart()
         r["A"], r["N"] = A, N
         r["crashes"] = len(_lines(log, CRASH)) - crashes_before
@@ -627,6 +652,21 @@ def test_a_bare_cr_in_aws_default_region_is_refused_by_name(ore, expect):
     expect.text(f"{out} hs:{hs} echo:{echo}",
                 "22023 columnar: AWS_DEFAULT_REGION in the server environment may not contain CR or LF hs:0 echo:0",
                 "A4: AWS_DEFAULT_REGION with a bare CR on a derived endpoint is refused by name before any host is built, and its value is not echoed")
+
+
+def test_endpoint_userinfo_is_refused_by_its_source_and_never_echoed(ore, expect):
+    if _declined(ore, expect):
+        return
+    env, env_echo = ore["A4 userinfo env"]
+    opt, opt_echo = ore["A4 userinfo option"]
+    expect.text(env, "22023 columnar: the object-store endpoint from AWS_ENDPOINT_URL in the server environment "
+                "carries userinfo, which is not supported",
+                "A4: userinfo in AWS_ENDPOINT_URL is refused naming the variable, to a role that is not a superuser")
+    expect.text(opt, '22023 columnar: the object-store endpoint from the server\'s "endpoint" option carries '
+                "userinfo, which is not supported",
+                "A4: userinfo in the server's endpoint option is refused naming the option")
+    expect.text(f"client:{env_echo + opt_echo} log:{ore['A4 userinfo log']}", "client:0 log:0",
+                "A4: and the endpoint's password is in no part of either error, nor in the server log")
 
 
 def test_no_endpoint_and_no_region_is_refused_asking_for_either(ore, expect):
