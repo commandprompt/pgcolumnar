@@ -421,6 +421,134 @@ def sr(pgc_cluster):
         except psycopg.Error:
             errs, got = 1, 0
         r["curs"] = f"{errs} {got} sts={calls('curs')} keys={keys('curs')}"
+        (work / "sts_curs.log").write_text("")
+        r["curs2"] = f"{_run(dsn, ['SET ROLE alice', 'SELECT count(*) FROM srft']).state} sts={calls('curs')}"
+
+        def opened():
+            return len(_lines(data / "__open_uploads__"))
+
+        def deletes(name):
+            return sum(1 for ln in _lines(work / f"s3_{name}.log") if ln.startswith("DELETE "))
+
+        # ---- a cancel during an advisory renewal is not swallowed ----
+        s3, sts = start_s3("tmo", 500), start_sts("tmo", "--expires-in", "602", "--stop-after", "3600",
+                                                  "--stall", "30", "--stall-after", "1")
+        webid_env(s3, sts)
+        t0 = time.monotonic()
+        res = _run(dsn, ["SET statement_timeout = '6s'", RP])
+        el = time.monotonic() - t0
+        leaked = sum(1 for m in res.notices if "leaked to commit" in m)
+        r["tmo"] = f"{res.state} {'within 12 s' if el <= 12 else f'{int(el)} s'} leaked={leaked}"
+
+        # ---- an advisory renewal that cannot connect frees its handle ----
+        s3, sts = start_s3("gone", 500), start_sts("gone", "--expires-in", "602", "--stop-after", "3600")
+        webid_env(s3, sts)
+        stub = procs[-1]
+
+        def stop_stub():
+            for _ in range(100):
+                if calls("gone") >= 1:
+                    break
+                time.sleep(0.1)
+            stub.kill()
+
+        th = threading.Thread(target=stop_stub)
+        th.start()
+        res = _run(dsn, [RP])
+        th.join()
+        warns = sum(1 for m in res.notices if m.startswith("WARNING") and "could not renew" in m)
+        leaked = sum(1 for m in res.notices if "leaked to commit" in m)
+        r["gone"] = f"{res} warnings={warns} leaked={leaked}"
+
+        # ---- an advisory failure is tried again after 30 s ----
+        s3, sts = start_s3("retry", 2500), start_sts("retry", "--expires-in", "602", "--stop-after", "602",
+                                                     "--fail-after", "1")
+        webid_env(s3, sts)
+        res = _run(dsn, [RP])
+        warns = sum(1 for m in res.notices if m.startswith("WARNING") and "AccessDenied" in m)
+        r["retry"] = f"{res} warnings={warns} sts={calls('retry')}"
+
+        # ---- a credential renewed inside the margin waits 30 s before the next try ----
+        s3, sts = start_s3("short", 500), start_sts("short", "--expires-in", "4", "--stop-after", "4")
+        webid_env(s3, sts)
+        res = _run(dsn, [RP])
+        n = calls("short")
+        r["short"] = f"{res} {'at most 4 STS calls' if n <= 4 else f'sts={n}'}"
+
+        # ---- the cancelled export's abort past the real expiry ----
+        s3, sts = start_s3("abp", 0), start_sts("abp", "--expires-in", "4", "--stop-after", "3600")
+        webid_env(s3, sts)
+        (data / "__part_delay__").write_text("9\n")
+        res = _run(dsn, ["SET pgcolumnar.objstore_part_size = 1048576", "SET statement_timeout = '8s'",
+                         f"SELECT pgcolumnar.export_parquet('sr_src', 's3://{BUCKET}/out/abp.parquet')"])
+        time.sleep(10)
+        (data / "__part_delay__").unlink(missing_ok=True)
+        r["abp"] = f"{res.state} sts={calls('abp')} keys={keys('abp')} delete={deletes('abp')}"
+
+        # ---- cleanup before the upload id, with an uncached credential ----
+        s3, sts = start_s3("unc", 0), start_sts("unc", "--expires-in", "30", "--stop-after", "3600")
+        webid_env(s3, sts)
+        (data / "__uploads_delay__").write_text("9\n")
+        res = _run(dsn, ["SET pgcolumnar.objstore_part_size = 1048576", "SET statement_timeout = '8s'",
+                         f"SELECT pgcolumnar.export_parquet('sr_src', 's3://{BUCKET}/out/unc.parquet')"])
+        time.sleep(10)
+        (data / "__uploads_delay__").unlink(missing_ok=True)
+        r["unc"] = f"{res.state} sts={calls('unc')} keys={keys('unc')} open={opened()} delete={deletes('unc')}"
+
+        # ---- that cleanup is bounded even when STS stalls ----
+        s3, sts = start_s3("stl", 0), start_sts("stl", "--expires-in", "30", "--stop-after", "3600",
+                                                "--stall", "40", "--stall-after", "1")
+        webid_env(s3, sts)
+        (data / "__uploads_delay__").write_text("9\n")
+        t0 = time.monotonic()
+        res = _run(dsn, ["SET pgcolumnar.objstore_part_size = 1048576", "SET statement_timeout = '8s'",
+                         f"SELECT pgcolumnar.export_parquet('sr_src', 's3://{BUCKET}/out/stl.parquet')"])
+        el = time.monotonic() - t0
+        time.sleep(3)
+        (data / "__uploads_delay__").unlink(missing_ok=True)
+        r["stl"] = f"{res.state} {'within 20 s' if el <= 20 else f'{int(el)} s'} sts={calls('stl')} open={opened()}"
+
+        # ---- renewal comes back on after a cleanup ----
+        s3, sts = start_s3("depth", 0), start_sts("depth", "--expires-in", "604", "--stop-after", "3600",
+                                                  "--later-expires-in", "3600")
+        webid_env(s3, sts)
+        (data / "__uploads_delay__").write_text("9\n")
+        cancels, rows = 0, None
+        try:
+            with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+                conn.execute("SET pgcolumnar.objstore_part_size = 1048576")
+                conn.execute("SET statement_timeout = '8s'")
+                try:
+                    conn.execute(f"SELECT pgcolumnar.export_parquet('sr_src', 's3://{BUCKET}/out/depth.parquet')")
+                except psycopg.Error as exc:
+                    cancels = int(exc.sqlstate == "57014")
+                conn.execute("RESET statement_timeout")
+                conn.execute("SELECT pg_sleep(3)")
+                rows = conn.execute(RP).fetchone()[0]
+        except psycopg.Error as exc:
+            rows = exc.sqlstate
+        (data / "__uploads_delay__").unlink(missing_ok=True)
+        r["depth"] = f"{cancels} {rows} sts={calls('depth')}"
+
+        # ---- a backend terminated mid-upload aborts it at exit, without STS ----
+        s3, sts = start_s3("term", 0), start_sts("term", "--expires-in", "604", "--stop-after", "3600")
+        webid_env(s3, sts)
+        (data / "__part_delay__").write_text("9\n")
+
+        def doomed():
+            _run(dsn, ["SET application_name = 'sr_term'", "SET pgcolumnar.objstore_part_size = 1048576",
+                       f"SELECT pgcolumnar.export_parquet('sr_src', 's3://{BUCKET}/out/term.parquet')"])
+
+        th = threading.Thread(target=doomed)
+        th.start()
+        time.sleep(6)
+        killed = _scalar(dsn, "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
+                              "WHERE application_name = 'sr_term'")
+        th.join(60)
+        time.sleep(5)
+        (data / "__part_delay__").unlink(missing_ok=True)
+        r["term"] = (f"killed={killed} sts={calls('term')} keys={keys('term')} open={opened()} "
+                     f"delete={deletes('term')}")
 
         after = _crashes(log)
         r["died"] = str(after - before) if isinstance(after, int) and isinstance(before, int) else str(after)
@@ -457,6 +585,24 @@ CHECKS = [
     ("alice", "premise: alice, with pg_read_server_files, may not use the server's identity on her own (28000)", "28000"),
     ("curs", "a cursor's handle renews for the role it opened with after SET ROLE, and its FETCHes complete",
      "0 400000 sts=2 keys=ASIARENEW1,ASIARENEW2"),
+    ("curs2", "after the cursor closes, alice's own read is still refused, with no STS call (28000)", "28000 sts=0"),
+    ("tmo", "a statement_timeout during an advisory renewal ends the read with 57014, and leaks no handle",
+     "57014 within 12 s leaked=0"),
+    ("gone", "an advisory renewal that cannot reach STS warns, the read completes, and its handle is not leaked",
+     "rows=400000 warnings=1 leaked=0"),
+    ("retry", "a renewal that fails while the credential is valid is tried again after 30 s, and warns again",
+     "rows=400000 warnings=2 sts=3"),
+    ("short", "a renewal that returns a credential inside the margin is not tried again before that credential expires",
+     "rows=400000 at most 4 STS calls"),
+    ("abp", "a cancelled export's abort after the real expiry of an uncached credential signs with it and asks STS nothing",
+     "57014 sts=1 keys=ASIARENEW1 delete=1"),
+    ("unc", "an export cancelled before its upload id cleans up with the sink's own uncached credential and asks STS nothing",
+     "57014 sts=1 keys=ASIARENEW1 open=0 delete=1"),
+    ("stl", "with STS stalled, that cleanup ends within 8 s plus its own 10 s bound, and removes the upload",
+     "57014 within 20 s sts=1 open=0"),
+    ("depth", "a read after a cancelled export's cleanup, in the same session, renews its credential", "1 400000 sts=2"),
+    ("term", "a backend terminated mid-upload aborts the upload at exit with the current credential and asks STS nothing",
+     "killed=1 sts=1 keys=ASIARENEW1 open=0 delete=1"),
     ("died", "no backend died in this suite", "0"),
 ]
 

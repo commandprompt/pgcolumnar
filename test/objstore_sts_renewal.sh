@@ -306,6 +306,152 @@ printf '%s\n' "$out" > "$PGC_WORKDIR/last.err"
 check "a cursor's handle renews for the role it opened with after SET ROLE, and its FETCHes complete" \
 	"$(grep -c '^ERROR' <<<"$out") $(grep -cE '^[0-9]+$' <<<"$out") sts=$(calls curs) keys=$(keys curs)" \
 	"0 $NROWS sts=2 keys=${STS_AKID}1,${STS_AKID}2"
+# The cursor's renewal was for the role it opened with, so it gave alice nothing:
+# once the cursor is closed, her own read is still refused, before any STS call.
+: > "$PGC_WORKDIR/sts_curs.log"
+check "after the cursor closes, alice's own read is still refused, with no STS call (28000)" \
+	"$(state "$(res "SET ROLE alice; SELECT count(*) FROM srft")") sts=$(calls curs)" "28000 sts=0"
+
+# ---- a cancel during an advisory renewal is not swallowed -----------------------
+# STS answers the first call, then stalls 30 s. The margin crosses 2 s in, so
+# the renewal waits on STS when the 6 s statement_timeout fires. The cancel must
+# end the read with 57014, and the STS handle must not outlive the statement.
+start_s3 tmo 500
+start_sts tmo --expires-in 602 --stop-after 3600 --stall 30 --stall-after 1
+webid "$S3_tmo" "$STS_tmo"
+t0=$SECONDS
+r="$(res "SET statement_timeout = '6s'; $RP")"
+check "a statement_timeout during an advisory renewal ends the read with 57014, and leaks no handle" \
+	"$(state "$r") $([ $((SECONDS - t0)) -le 12 ] && echo 'within 12 s' || echo "$((SECONDS - t0)) s") leaked=$(grep -c 'leaked to commit' "$PGC_WORKDIR/last.err")" \
+	"57014 within 12 s leaked=0"
+
+# ---- an advisory renewal that cannot connect frees its handle -------------------
+# The STS stub is stopped after its first answer, so the renewal fails to
+# connect (class 08). That is downgraded to a WARNING, and the read goes on. The
+# connection's handle is freed with the error, not leaked to commit.
+start_s3 gone 500
+start_sts gone --expires-in 602 --stop-after 3600
+webid "$S3_gone" "$STS_gone"
+STS_GONE_PID="${PIDS##* }"
+( for _ in $(seq 1 100); do [ "$(calls gone)" -ge 1 ] && break; sleep 0.1; done
+  kill "$STS_GONE_PID" 2>/dev/null ) &
+GONE_PID=$!
+r="$(res "$RP")"
+wait "$GONE_PID"
+check "an advisory renewal that cannot reach STS warns, the read completes, and its handle is not leaked" \
+	"$r warnings=$(grep -c '^WARNING: .*could not renew' "$PGC_WORKDIR/last.err") leaked=$(grep -c 'leaked to commit' "$PGC_WORKDIR/last.err")" \
+	"rows=$NROWS warnings=1 leaked=0"
+
+# ---- an advisory failure is tried again after 30 s ----------------------------
+# Each request takes 2.5 s, so the read lasts well past 30 s. The margin crosses
+# 2 s in. STS refuses every call after the first: the first renewal warns, and
+# the second, 30 s later, warns again.
+start_s3 retry 2500
+start_sts retry --expires-in 602 --stop-after 602 --fail-after 1
+webid "$S3_retry" "$STS_retry"
+r="$(res "$RP")"
+check "a renewal that fails while the credential is valid is tried again after 30 s, and warns again" \
+	"$r warnings=$(grep -c '^WARNING: .*AccessDenied' "$PGC_WORKDIR/last.err") sts=$(calls retry)" \
+	"rows=$NROWS warnings=2 sts=3"
+
+# ---- a credential renewed inside the margin waits 30 s before the next try -------
+# Every credential STS issues expires 4 s later, so each is born inside the
+# margin. Each must be renewed at its expiry, and not on every request between.
+start_s3 short 500
+start_sts short --expires-in 4 --stop-after 4
+webid "$S3_short" "$STS_short"
+r="$(res "$RP")"
+check "a renewal that returns a credential inside the margin is not tried again before that credential expires" \
+	"$r $([ "$(calls short)" -le 4 ] && echo 'at most 4 STS calls' || echo "sts=$(calls short)")" \
+	"rows=$NROWS at most 4 STS calls"
+
+# ---- the cancelled export's abort past the real expiry -------------------------
+# The credential is born inside the margin, so it is never cached, and the
+# abort comes after its real expiry. The S3 fixture accepts it for an hour.
+# The DELETE must still sign with it, not ask STS.
+start_s3 abp 0
+start_sts abp --expires-in 4 --stop-after 3600
+webid "$S3_abp" "$STS_abp"
+echo 9 > "$PGC_WORKDIR/s3data/__part_delay__"
+r="$(res "SET pgcolumnar.objstore_part_size = 1048576; SET statement_timeout = '8s'; SELECT pgcolumnar.export_parquet('sr_src', 's3://$BUCKET/out/abp.parquet')")"
+sleep 10
+rm -f "$PGC_WORKDIR/s3data/__part_delay__"
+check "a cancelled export's abort after the real expiry of an uncached credential signs with it and asks STS nothing" \
+	"$(state "$r") sts=$(calls abp) keys=$(keys abp) delete=$(grep -c '^DELETE ' "$PGC_WORKDIR/s3_abp.log")" \
+	"57014 sts=1 keys=${STS_AKID}1 delete=1"
+
+# ---- cleanup before the upload id, with an uncached credential ------------------
+# As the unanswered arm, but the credential is born inside the margin, so it is
+# never cached. The listing and the abort must use the sink's own credential.
+start_s3 unc 0
+start_sts unc --expires-in 30 --stop-after 3600
+webid "$S3_unc" "$STS_unc"
+echo 9 > "$PGC_WORKDIR/s3data/__uploads_delay__"
+r="$(res "SET pgcolumnar.objstore_part_size = 1048576; SET statement_timeout = '8s'; SELECT pgcolumnar.export_parquet('sr_src', 's3://$BUCKET/out/unc.parquet')")"
+sleep 10
+rm -f "$PGC_WORKDIR/s3data/__uploads_delay__"
+check "an export cancelled before its upload id cleans up with the sink's own uncached credential and asks STS nothing" \
+	"$(state "$r") sts=$(calls unc) keys=$(keys unc) open=$(cat "$PGC_WORKDIR/s3data/__open_uploads__" 2>/dev/null | grep -c .) delete=$(grep -c '^DELETE ' "$PGC_WORKDIR/s3_unc.log")" \
+	"57014 sts=1 keys=${STS_AKID}1 open=0 delete=1"
+
+# ---- that cleanup is bounded even when STS stalls ------------------------------
+# STS stalls 40 s after its first call. The cleanup runs with interrupts held,
+# so if it asked STS, the statement would last about 48 s.
+start_s3 stl 0
+start_sts stl --expires-in 30 --stop-after 3600 --stall 40 --stall-after 1
+webid "$S3_stl" "$STS_stl"
+echo 9 > "$PGC_WORKDIR/s3data/__uploads_delay__"
+t0=$SECONDS
+r="$(res "SET pgcolumnar.objstore_part_size = 1048576; SET statement_timeout = '8s'; SELECT pgcolumnar.export_parquet('sr_src', 's3://$BUCKET/out/stl.parquet')")"
+el=$((SECONDS - t0))
+sleep 3
+rm -f "$PGC_WORKDIR/s3data/__uploads_delay__"
+check "with STS stalled, that cleanup ends within 8 s plus its own 10 s bound, and removes the upload" \
+	"$(state "$r") $([ "$el" -le 20 ] && echo 'within 20 s' || echo "$el s") sts=$(calls stl) open=$(cat "$PGC_WORKDIR/s3data/__open_uploads__" 2>/dev/null | grep -c .)" \
+	"57014 within 20 s sts=1 open=0"
+
+# ---- renewal comes back on after a cleanup -------------------------------------
+# One session: an export cancelled before its upload id, then a read once the
+# margin has crossed. The read must renew, so the cleanup's no-renewal state
+# must not outlive it.
+start_s3 depth 0
+start_sts depth --expires-in 604 --stop-after 3600 --later-expires-in 3600
+webid "$S3_depth" "$STS_depth"
+echo 9 > "$PGC_WORKDIR/s3data/__uploads_delay__"
+out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA 2>&1 <<SQLEOF
+SET pgcolumnar.objstore_part_size = 1048576;
+SET statement_timeout = '8s';
+SELECT pgcolumnar.export_parquet('sr_src', 's3://$BUCKET/out/depth.parquet');
+RESET statement_timeout;
+SELECT pg_sleep(3);
+$RP;
+SQLEOF
+)"
+rm -f "$PGC_WORKDIR/s3data/__uploads_delay__"
+check "a read after a cancelled export's cleanup, in the same session, renews its credential" \
+	"$(grep -c 'canceling statement' <<<"$out") $(tail -1 <<<"$out") sts=$(calls depth)" \
+	"1 $NROWS sts=2"
+
+# ---- a backend terminated mid-upload aborts it at exit, without STS ------------
+# The first part is held 9 s. The backend is terminated 6 s in, after the
+# margin crossed; its exit-time cleanup must sign the DELETE with the current
+# credential.
+start_s3 term 0
+start_sts term --expires-in 604 --stop-after 3600
+webid "$S3_term" "$STS_term"
+echo 9 > "$PGC_WORKDIR/s3data/__part_delay__"
+( env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA \
+	-c "SET application_name = 'sr_term'" -c "SET pgcolumnar.objstore_part_size = 1048576" \
+	-c "SELECT pgcolumnar.export_parquet('sr_src', 's3://$BUCKET/out/term.parquet')" > "$PGC_WORKDIR/term.out" 2>&1 ) &
+TERM_PID=$!
+sleep 6
+killed="$(q "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity WHERE application_name = 'sr_term'")"
+wait "$TERM_PID"
+sleep 5
+rm -f "$PGC_WORKDIR/s3data/__part_delay__"
+check "a backend terminated mid-upload aborts the upload at exit with the current credential and asks STS nothing" \
+	"killed=$killed sts=$(calls term) keys=$(keys term) open=$(cat "$PGC_WORKDIR/s3data/__open_uploads__" 2>/dev/null | grep -c .) delete=$(grep -c '^DELETE ' "$PGC_WORKDIR/s3_term.log")" \
+	"killed=1 sts=1 keys=${STS_AKID}1 open=0 delete=1"
 
 check "no backend died in this suite" \
 	"$(( $(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null) - CRASHES_BEFORE ))" "0"

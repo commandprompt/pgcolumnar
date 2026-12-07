@@ -20,6 +20,8 @@ switches below each break the reply one way, for the refusal arms:
                          entities finds a key and one that does not finds none
   --status500            reply 500 with a plain body
   --stall SECONDS        wait this long before answering, for the cancel arm
+  --stall-after N        with --stall: answer the first N calls at once, and
+                         stall only the calls after them
   --body-file PATH       reply with this file's bytes, re-read on every request,
                          so one stub serves a hand-written reply per arm (#2420)
   --status-file PATH     with --body-file: the reply's status, from this file
@@ -92,7 +94,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with self.server.lock:
             self.server.calls += 1
             n = self.server.calls
-        if a.stall:
+        if a.stall and n > a.stall_after:
             time.sleep(a.stall)
         failing = a.error or (a.fail_after and n > a.fail_after)
         if a.fail_after and n <= a.fail_after:
@@ -159,6 +161,7 @@ def main():
     ap.add_argument("--entity", action="store_true")
     ap.add_argument("--status500", action="store_true")
     ap.add_argument("--stall", type=float, default=0)
+    ap.add_argument("--stall-after", type=int, default=0)
     ap.add_argument("--creds-file")
     ap.add_argument("--stop-after", type=float, default=3600)
     ap.add_argument("--fail-after", type=int, default=0)
