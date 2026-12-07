@@ -3232,4 +3232,5 @@ guard_tests 960
 # restated by jdatcmd onto d5c8ec35: 9914 + 39 (this branch's tests) = 9953.
 # #2419 review (jdatcmd): 9953 + 4 (the not-a-regular-file, token-cap, region and role-key arms) = 9957.
 # restated by jdatcmd onto 9c7c9980: 9957 + 0 (this branch's tests) = 9957.
+# restated by jdatcmd onto 39af2191: 9957 + 0 (this branch's tests) = 9957.
 cluster_tests 9957
