@@ -453,6 +453,19 @@ check "a backend terminated mid-upload aborts the upload at exit with the curren
 	"killed=$killed sts=$(calls term) keys=$(keys term) open=$(cat "$PGC_WORKDIR/s3data/__open_uploads__" 2>/dev/null | grep -c .) delete=$(grep -c '^DELETE ' "$PGC_WORKDIR/s3_term.log")" \
 	"killed=1 sts=1 keys=${STS_AKID}1 open=0 delete=1"
 
+# ---- a parallel export calls STS once per backend ----------------------------
+# Each worker is a backend of its own, with its own cache, so each calls STS
+# once. The dispatcher calls it once too. The check reports the files written,
+# one per worker that ran, against the STS calls.
+start_s3 par 0
+start_sts par --expires-in 3600 --stop-after 3600
+webid "$S3_par" "$STS_par"
+r="$(res "SELECT pgcolumnar.parallel_export_parquet('sr_src', 's3://$BUCKET/out/par', 4)")"
+files="$(ls "$PGC_WORKDIR/s3data/$BUCKET/out/par" 2>/dev/null | grep -c '\.parquet$')"
+check "a parallel export calls STS once in the dispatcher and once in each worker" \
+	"$r $([ "$(calls par)" = "$((files + 1))" ] && echo 'one call per backend' || echo "sts=$(calls par) files=$files")" \
+	"rows=$NROWS one call per backend"
+
 check "no backend died in this suite" \
 	"$(( $(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null) - CRASHES_BEFORE ))" "0"
 pgc_summary

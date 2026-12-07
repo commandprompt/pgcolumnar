@@ -2388,9 +2388,18 @@ Web identity (#2123) covers `AssumeRoleWithWebIdentity` only. These limits apply
 - A single request that outlasts its credentials is not renewed partway: S3
   checks the signature when the request arrives. Renewal happens between
   requests.
-- Cleanup after a cancelled export never renews. If its credentials have already
-  expired, the cleanup fails, and the incomplete upload stays until the bucket's
-  lifecycle rule removes it.
+- Cleanup after a cancelled export never calls STS. It signs with the cached
+  credentials, or else with those of the upload it is cleaning up. If those have
+  already expired, the cleanup fails, and the incomplete upload stays until the
+  bucket's lifecycle rule removes it.
+- A parallel export's dispatcher cleans up its workers' uploads with no upload of
+  its own. If it has no cached credentials, that cleanup is refused, and the
+  uploads stay until the lifecycle rule removes them.
+- Expiry times come from STS as UTC times, and are compared with the server's
+  clock. A server clock behind by more than the 10-minute margin renews too
+  late, so S3 can refuse requests with `ExpiredToken`. A clock ahead renews
+  early. If it is ahead by more than the credentials' lifetime, every expiry
+  looks past, and the credentials are renewed at most every 30 seconds.
 - Each backend calls STS for itself. An application that opens many short
   connections without a pooler makes one STS call per connection, and can reach
   STS's request rate limits.

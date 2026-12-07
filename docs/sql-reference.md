@@ -3048,7 +3048,11 @@ with the credentials STS returns.
   - At or past the expiry, the renewal must succeed. If it fails, the request
     fails with 28000 and the STS error.
   - Cleanup after a cancelled or failed export never calls STS. It signs with the
-    credentials it has, even inside the 10 minutes.
+    cached credentials, even inside the 10 minutes, or else with those of the
+    upload it is cleaning up. With neither, it is refused with 28000.
+  - A cancel or a `statement_timeout` during a renewal ends the request, with
+    57014. Only an STS refusal, an oversized reply or a connection failure is
+    downgraded to the WARNING above.
   - A renewal assumes the role the read began with, without checking again
     who may use it. A cursor opened by a superuser still renews after `SET ROLE`.
   - An expiry that STS gives as already past, as a clock behind the server's

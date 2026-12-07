@@ -550,6 +550,15 @@ def sr(pgc_cluster):
         r["term"] = (f"killed={killed} sts={calls('term')} keys={keys('term')} open={opened()} "
                      f"delete={deletes('term')}")
 
+        # ---- a parallel export calls STS once per backend ----
+        s3, sts = start_s3("par", 0), start_sts("par", "--expires-in", "3600", "--stop-after", "3600")
+        webid_env(s3, sts)
+        res = _run(dsn, [f"SELECT pgcolumnar.parallel_export_parquet('sr_src', 's3://{BUCKET}/out/par', 4)"])
+        pardir = data / BUCKET / "out" / "par"
+        files = len(list(pardir.glob("*.parquet"))) if pardir.is_dir() else 0
+        n = calls("par")
+        r["par"] = f"{res} {'one call per backend' if n == files + 1 else f'sts={n} files={files}'}"
+
         after = _crashes(log)
         r["died"] = str(after - before) if isinstance(after, int) and isinstance(before, int) else str(after)
         yield r
@@ -603,6 +612,8 @@ CHECKS = [
     ("depth", "a read after a cancelled export's cleanup, in the same session, renews its credential", "1 400000 sts=2"),
     ("term", "a backend terminated mid-upload aborts the upload at exit with the current credential and asks STS nothing",
      "killed=1 sts=1 keys=ASIARENEW1 open=0 delete=1"),
+    ("par", "a parallel export calls STS once in the dispatcher and once in each worker",
+     "rows=400000 one call per backend"),
     ("died", "no backend died in this suite", "0"),
 ]
 
