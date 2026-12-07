@@ -295,6 +295,7 @@ def _others(dsn, r):
 
 GATE = "(SELECT pg_advisory_lock_shared(2441)) IS NOT NULL"
 UPD7 = "UPDATE {t} SET v = v + 1 WHERE id = 7 AND " + GATE
+N4_PLAN = "SET pgcolumnar.enable_custom_scan = off SET enable_seqscan = off SET enable_bitmapscan = off"
 
 
 def _gated(dsn, waits, iso, racer_sql, between):
@@ -406,9 +407,16 @@ def _moved_writes(dsn, r):
     r["own rewrite"] = (_txn_of(dsn, ["BEGIN", _rewrite_of("pgcolumnar", "compact", "n3"),
                                       "UPDATE n3 SET v = v + 1 WHERE id = 7", "COMMIT"]) + "|" + _rowk(dsn, "n3", 7))
     _fresh(dsn, "n4", "pgcolumnar")
-    _run(dsn, "CREATE FUNCTION n4_bump() RETURNS trigger LANGUAGE plpgsql AS $f$ "
+    # through an index scan, which reads the row from the INSERT's buffer: a scan's
+    # scan_begin would flush it first, and then the probe would not be the code that does
+    _run(dsn, "CREATE FUNCTION n4_bump() RETURNS trigger LANGUAGE plpgsql " + N4_PLAN + " AS $f$ "
               "BEGIN UPDATE n4 SET v = v + 1000 WHERE id = NEW.id; RETURN NEW; END $f$",
          "CREATE TRIGGER n4_bump AFTER INSERT ON n4 FOR EACH ROW WHEN (NEW.id = 600) EXECUTE FUNCTION n4_bump()")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for g in ("pgcolumnar.enable_custom_scan", "enable_seqscan", "enable_bitmapscan"):
+            conn.execute(f"SET {g} = off")
+        plan = [row[0] for row in conn.execute("EXPLAIN (COSTS OFF) UPDATE n4 SET v = v + 1000 WHERE id = 600")]
+    r["trigger plan"] = str(sum(1 for line in plan if "Index Scan using n4_pkey" in line))
     r["own trigger"] = _txn_of(dsn, ["INSERT INTO n4 VALUES (600, 1)"]) + "|" + _rowk(dsn, "n4", 600)
     _fresh(dsn, "n5", "pgcolumnar")
     r["own savepoint"] = (_txn_of(dsn, ["BEGIN", "SAVEPOINT s", "INSERT INTO n5 VALUES (700, 1)", "RELEASE s",
@@ -684,6 +692,11 @@ def test_second_update_of_one_row_commits(mr, expect):
 def test_update_of_a_row_its_own_rewrite_moved_commits(mr, expect):
     expect.text(mr["own rewrite"], "ok|1:8",
                 "an UPDATE of a row its own transaction's compact_rewrite moved commits on a table with a unique index")
+
+
+def test_trigger_update_reaches_its_row_through_an_index_scan(mr, expect):
+    expect.text(mr["trigger plan"], "1",
+                "premise (#2441): under the trigger function's settings, its UPDATE reaches the row through an index scan")
 
 
 def test_trigger_update_of_its_buffered_new_row_commits(mr, expect):

@@ -393,9 +393,15 @@ fresh n3 pgcolumnar
 check "an UPDATE of a row its own transaction's compact_rewrite moved commits on a table with a unique index" \
 	"$(txn_of "BEGIN; $(rewrite_of pgcolumnar compact n3); UPDATE n3 SET v = v + 1 WHERE id = 7; COMMIT;")|$(rowk n3 7)" "ok|1:8"
 fresh n4 pgcolumnar
-psql_run "CREATE FUNCTION n4_bump() RETURNS trigger LANGUAGE plpgsql AS \$f\$
+# Through an index scan, which reads the row from the INSERT's buffer: a scan's
+# scan_begin would flush it first, and then the probe would not be the code that does.
+N4_PLAN="SET pgcolumnar.enable_custom_scan = off SET enable_seqscan = off SET enable_bitmapscan = off"
+psql_run "CREATE FUNCTION n4_bump() RETURNS trigger LANGUAGE plpgsql $N4_PLAN AS \$f\$
           BEGIN UPDATE n4 SET v = v + 1000 WHERE id = NEW.id; RETURN NEW; END \$f\$;
           CREATE TRIGGER n4_bump AFTER INSERT ON n4 FOR EACH ROW WHEN (NEW.id = 600) EXECUTE FUNCTION n4_bump();" >/dev/null
+check "premise (#2441): under the trigger function's settings, its UPDATE reaches the row through an index scan" \
+	"$(q "SET pgcolumnar.enable_custom_scan = off; SET enable_seqscan = off; SET enable_bitmapscan = off;
+	      EXPLAIN (COSTS OFF) UPDATE n4 SET v = v + 1000 WHERE id = 600" | grep -c 'Index Scan using n4_pkey')" "1"
 check "an AFTER INSERT trigger's UPDATE of its own new row, still buffered, commits on a table with a unique index" \
 	"$(txn_of "INSERT INTO n4 VALUES (600, 1);")|$(rowk n4 600)" "ok|1:1001"
 fresh n5 pgcolumnar
