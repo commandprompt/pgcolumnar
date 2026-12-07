@@ -20,6 +20,10 @@ switches below each break the reply one way, for the refusal arms:
                          entities finds a key and one that does not finds none
   --status500            reply 500 with a plain body
   --stall SECONDS        wait this long before answering, for the cancel arm
+  --body-file PATH       reply with this file's bytes, re-read on every request,
+                         so one stub serves a hand-written reply per arm (#2420)
+  --status-file PATH     with --body-file: the reply's status, from this file
+                         when it exists, else 200. A 204 or 304 has no body.
   --creds-file FILE      (#2123 Part 3) issue a NEW credential on every call:
                          the access key id, secret and token get the call's
                          number appended. Each is appended to FILE as
@@ -93,7 +97,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         failing = a.error or (a.fail_after and n > a.fail_after)
         if a.fail_after and n <= a.fail_after:
             failing = False
-        if a.status500:
+        if a.body_file:
+            with open(a.body_file, "rb") as f:
+                out = f.read()
+            status = 200
+            try:
+                with open(a.status_file) as f:
+                    status = int(f.read().strip() or 200)
+            except (OSError, TypeError, ValueError):
+                pass
+            if status in (204, 304):
+                self.send_response(status)
+                self.end_headers()
+                return
+        elif a.status500:
             out, status = b"internal error", 500
         elif failing:
             code, _, msg = (a.error or "AccessDenied:the stub refuses this call").partition(":")
@@ -146,6 +163,8 @@ def main():
     ap.add_argument("--stop-after", type=float, default=3600)
     ap.add_argument("--fail-after", type=int, default=0)
     ap.add_argument("--later-expires-in", type=int)
+    ap.add_argument("--body-file")
+    ap.add_argument("--status-file")
     args = ap.parse_args()
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     srv.args = args

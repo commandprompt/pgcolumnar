@@ -1170,6 +1170,16 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- Web identity's STS handling is stricter (#2420). The credentials come only
+  from the one `<Credentials>` element outside comments, CDATA and `<Error>`
+  elements, so a decoy block ahead of it is no longer used. A reply with no such
+  element, more than one, or a value given twice is refused with 28000. An STS
+  204 is refused naming its status, as other non-200 replies are, instead of
+  failing as a connection error: the object-store request path no longer reads
+  a body for a 204 or 304. A token file holding a NUL byte gets its own message
+  instead of "is empty". `AWS_STS_ENDPOINT` holding whitespace or a control
+  character, or carrying userinfo, is refused with 22023, and the message no
+  longer echoes the URL's password.
 - A remote export refused while its target is resolved no longer leaves about
   2 kB behind in `TopMemoryContext` for the life of the session (#2414). The
   object-store sink was allocated before its target was resolved. A refusal
