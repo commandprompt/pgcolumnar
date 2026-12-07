@@ -245,14 +245,14 @@ def _fact(cus, name, field):
 
 
 CODECS = ["none", "snappy", "gzip", "zstd", "lz4_raw", "brotli"]
-SKIP = "pyarrow not available; this suite needs it to write the files"
 
 
 def _ready(request, expect):
     """-> the module fixture, or None after declining by the shell's skip name. The
     decline comes before the fixture is asked for: the generator needs pyarrow, so
     without it the fixture would error at setup instead (#2417)."""
-    if expect.require_module("pyarrow.parquet", name=SKIP) is None:
+    if expect.require_module("pyarrow.parquet",
+                             name="pyarrow not available; this suite needs it to write the files") is None:
         return None
     return request.getfixturevalue("cus")
 
