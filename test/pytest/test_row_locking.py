@@ -1,0 +1,566 @@
+"""Row locks on a columnar table give heap's results (#2095, with #2094, #2096 and #2098).
+The pytest twin of `test/row_locking.sh`, every check by the shell's name.
+
+pgcolumnar_tuple_lock refused every call with 0A000 "row locking is not supported yet",
+so SELECT ... FOR UPDATE and its three weaker modes, ON CONFLICT DO UPDATE on a
+conflict, a foreign key that refers to a columnar table, and a BEFORE ROW UPDATE or
+DELETE trigger all failed.
+
+Each scenario runs on heap as the control and on pgcolumnar, with the same SQL. b runs
+its statements and stays open; c, when a scenario has one, runs and commits after b. a's
+statement then runs on a thread, while the main thread reads whether a has an ungranted
+lock: "waits", or "none" if a finished first. Then b ends, and the check reads a's
+outcome (SQLSTATE, ok, or ok:<a's last row>) and the row a touched. "documented" arms
+expect the agreed design's 40001 where heap re-reads a committed UPDATE through
+EvalPlanQual. a gives up after 30 s (statement_timeout, 57014). Fixture: 3000 rows in
+row groups of 1000. ON A PRIVATE DATABASE.
+"""
+import threading
+import time
+
+import psycopg
+import pytest
+
+DB = "pgc_row_locking"
+ROW1 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 1"
+ROW2 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 2"
+ROW5000 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 5000"
+ROW7000 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 7000"
+LK = "SELECT v FROM {t} WHERE id = 1"
+U1 = "UPDATE {t} SET v = 5 WHERE id = 1;"
+UPS = "INSERT INTO {t} VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;"
+RR = "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};"
+NOP = "SELECT 1;"
+LOCKS = "SELECT count(*) FROM pg_locks WHERE pid = %s AND NOT granted"
+FUNCS = """
+CREATE OR REPLACE FUNCTION rl_rewrite(t regclass) RETURNS bigint LANGUAGE plpgsql AS $$
+BEGIN
+    IF (SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.oid = t) = 'heap' THEN
+        EXECUTE format('UPDATE %s SET v = v WHERE id BETWEEN 1 AND 1000', t);
+        RETURN 0;
+    END IF;
+    RETURN pgcolumnar.compact_rewrite(t, 0.0);
+END $$;
+CREATE OR REPLACE FUNCTION rl_keytrig() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF NEW.v = 42 THEN NEW.id := NEW.id + 10000; END IF;
+    RETURN NEW;
+END $$;
+CREATE OR REPLACE FUNCTION rl_vtrig() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
+    NEW.v := NEW.v + 100;
+    RETURN NEW;
+END $$;"""
+
+MODES = ["KEY_SHARE", "SHARE", "NO_KEY_UPDATE", "UPDATE"]
+MX_HEAP = ("KEY_SHARE/KEY_SHARE:ok,KEY_SHARE/SHARE:ok,KEY_SHARE/NO_KEY_UPDATE:ok,KEY_SHARE/UPDATE:55P03,"
+           "SHARE/KEY_SHARE:ok,SHARE/SHARE:ok,SHARE/NO_KEY_UPDATE:55P03,SHARE/UPDATE:55P03,"
+           "NO_KEY_UPDATE/KEY_SHARE:ok,NO_KEY_UPDATE/SHARE:55P03,NO_KEY_UPDATE/NO_KEY_UPDATE:55P03,"
+           "NO_KEY_UPDATE/UPDATE:55P03,UPDATE/KEY_SHARE:55P03,UPDATE/SHARE:55P03,UPDATE/NO_KEY_UPDATE:55P03,"
+           "UPDATE/UPDATE:55P03;row2:ok")
+
+# (name, heap expects, pgcolumnar expects, kind, b's SQL, b's end, a's SQL, options)
+# options: pre (a, before b), post (a, after b ends), row, c (commits after b)
+ARMS = [
+    ("FOR UPDATE of row 1 waits for an open FOR UPDATE of row 1 and is granted when it rolls back",
+     "waits|ok:0|1:0", "waits|ok:0|1:0", "", f"{LK} FOR UPDATE;", "ROLLBACK", f"{LK} FOR UPDATE;", {}),
+    ("FOR UPDATE of row 2 does not wait for an open FOR UPDATE of row 1 in the same row group",
+     "none|ok:0|1:0", "none|ok:0|1:0", "", f"{LK} FOR UPDATE;", "ROLLBACK",
+     "SELECT v FROM {t} WHERE id = 2 FOR UPDATE;", {}),
+    ("FOR UPDATE NOWAIT of a row another session holds fails at once with 55P03",
+     "none|55P03|1:0", "none|55P03|1:0", "", f"{LK} FOR UPDATE;", "ROLLBACK", f"{LK} FOR UPDATE NOWAIT;", {}),
+    ("FOR UPDATE SKIP LOCKED skips the row another session holds and returns the others",
+     "none|ok:2,3|1:0", "none|ok:2,3|1:0", "", f"{LK} FOR UPDATE;", "ROLLBACK",
+     "SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM {t} WHERE id IN (1, 2, 3) FOR UPDATE SKIP LOCKED) s;",
+     {}),
+    ("FOR KEY SHARE does not wait for an open FOR NO KEY UPDATE",
+     "none|ok:0|1:0", "none|ok:0|1:0", "", f"{LK} FOR NO KEY UPDATE;", "ROLLBACK", f"{LK} FOR KEY SHARE;", {}),
+    ("FOR UPDATE waits for an open DELETE of the row and returns nothing once it commits",
+     "waits|ok|0:-1", "waits|ok|0:-1", "", "DELETE FROM {t} WHERE id = 1;", "COMMIT", f"{LK} FOR UPDATE;", {}),
+    ("FOR UPDATE waits for an open UPDATE of the row and, once it rolls back, returns the old row",
+     "waits|ok:0|1:0", "waits|ok:0|1:0", "", U1, "ROLLBACK", f"{LK} FOR UPDATE;", {}),
+    ("documented: READ COMMITTED FOR UPDATE waiting for an UPDATE that commits gets the new row on heap and 40001 here",
+     "waits|ok:5|1:5", "waits|40001|1:5", "", U1, "COMMIT", f"{LK} FOR UPDATE;", {}),
+    ("REPEATABLE READ FOR UPDATE waiting for an UPDATE that commits fails with 40001",
+     "waits|40001|1:5", "waits|40001|1:5", "", U1, "COMMIT", f"{LK} FOR UPDATE;",
+     {"pre": RR, "post": "ROLLBACK;"}),
+    ("pg_advisory_unlock_all() leaves a row lock held",
+     "none|55P03|1:0", "none|55P03|1:0", "", f"{LK} FOR UPDATE; SELECT pg_advisory_unlock_all();", "ROLLBACK",
+     f"{LK} FOR UPDATE NOWAIT;", {}),
+    # savepoints
+    ("a row lock taken in a savepoint that rolled back is released",
+     "none|ok:0|1:0", "none|ok:0|1:0", "", f"SAVEPOINT s; {LK} FOR UPDATE; ROLLBACK TO s;", "ROLLBACK",
+     f"{LK} FOR UPDATE NOWAIT;", {}),
+    ("FOR SHARE does not wait for an UPDATE rolled back to a savepoint in a transaction still open",
+     "none|ok:0|1:0", "none|ok:0|1:0", "", f"SAVEPOINT s; {U1} ROLLBACK TO s;", "COMMIT", f"{LK} FOR SHARE;", {}),
+    ("FOR SHARE waits for an UPDATE in a released savepoint until its transaction rolls back",
+     "waits|ok:0|1:0", "waits|ok:0|1:0", "", f"SAVEPOINT s; {U1} RELEASE s;", "ROLLBACK", f"{LK} FOR SHARE;", {}),
+    ("documented: FOR SHARE waiting for an UPDATE in a released savepoint gets the new row on heap and 40001 here once it commits",
+     "waits|ok:5|1:5", "waits|40001|1:5", "", f"SAVEPOINT s; {U1} RELEASE s;", "COMMIT", f"{LK} FOR SHARE;", {}),
+    # key and non-key updates
+    ("FOR KEY SHARE does not wait for an open UPDATE that sets the key to itself",
+     "none|ok:0|1:0", "none|ok:0|1:0", "", "UPDATE {t} SET id = id WHERE id = 1;", "ROLLBACK",
+     f"{LK} FOR KEY SHARE;", {}),
+    ("FOR KEY SHARE does not wait for an open UPDATE of a non-key column",
+     "none|ok:0|1:0", "none|ok:0|1:0", "", U1, "ROLLBACK", f"{LK} FOR KEY SHARE;", {}),
+    ("FOR KEY SHARE waits for an open UPDATE of the key",
+     "waits|ok:0|1:0", "waits|ok:0|1:0", "", "UPDATE {t} SET id = 9000 WHERE id = 1;", "ROLLBACK",
+     f"{LK} FOR KEY SHARE;", {}),
+    ("FOR KEY SHARE waits for an open UPDATE whose BEFORE trigger changes the key",
+     "waits|ok:0|1:0", "waits|ok:0|1:0", "keytrig", "UPDATE {t} SET v = 42 WHERE id = 1;", "ROLLBACK",
+     f"{LK} FOR KEY SHARE;", {}),
+    # b's backend fetches row 1 of the first storage, truncates and reloads, so the same
+    # row number now holds key 2, then changes that row's key to 1, the old row's key
+    ("FOR KEY SHARE waits for an open key UPDATE after TRUNCATE and a reload in the same backend",
+     "waits|ok:1|1:0", "waits|ok:1|1:0", "",
+     "UPDATE {t} SET v = v WHERE id = 1; COMMIT; TRUNCATE {t}; INSERT INTO {t} SELECT g, 0 FROM generate_series(2, 3001) g; BEGIN; UPDATE {t} SET id = 1 WHERE id = 2;",
+     "ROLLBACK", "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id = 2 FOR KEY SHARE) s;", {"row": ROW2}),
+    # ON CONFLICT DO UPDATE
+    ("ON CONFLICT DO UPDATE updates the conflicting row",
+     "none|ok|1:10", "none|ok|1:10", "", NOP, "COMMIT", UPS, {}),
+    ("ON CONFLICT DO UPDATE with the same key twice in one command fails with 21000, the row still buffered",
+     "none|21000|0:-1", "none|21000|0:-1", "", NOP, "COMMIT",
+     "INSERT INTO {t} VALUES (5000, 1), (5000, 2) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;", {"row": ROW5000}),
+    ("ON CONFLICT DO UPDATE with the same key twice in one command fails with 21000, the row already flushed",
+     "none|21000|0:-1", "none|21000|0:-1", "", NOP, "COMMIT",
+     "INSERT INTO {t} SELECT * FROM (SELECT g, 0 FROM generate_series(5000, 5999) g UNION ALL SELECT 5000, 1) s ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;",
+     {"row": ROW5000}),
+    ("an AFTER ROW trigger's ON CONFLICT DO UPDATE updates a row its outer statement inserted",
+     "none|ok|1:77", "none|ok|1:77", "afterins", NOP, "COMMIT", "INSERT INTO {t} VALUES (7000, 0), (7001, 0);",
+     {"row": ROW7000}),
+    ("ON CONFLICT DO UPDATE waits for an open UPDATE of the conflicting row and applies its values once it commits",
+     "waits|ok|1:10", "waits|ok|1:10", "", U1, "COMMIT", UPS, {}),
+    # BEFORE ROW triggers (#2098)
+    ("an UPDATE of a table with a BEFORE ROW UPDATE trigger runs the trigger",
+     "none|ok|1:103", "none|ok|1:103", "trig", NOP, "COMMIT", "UPDATE {t} SET v = 3 WHERE id = 1;", {}),
+    ("a DELETE from a table with a BEFORE ROW DELETE trigger deletes the row",
+     "none|ok|0:-1", "none|ok|0:-1", "trig", NOP, "COMMIT", "DELETE FROM {t} WHERE id = 1;", {}),
+    # foreign keys that refer to a columnar table (#2096)
+    ("a foreign key can refer to the table",
+     "none|ok|1:0", "none|ok|1:0", "", NOP, "COMMIT", "CREATE TABLE {t}_x (pid int REFERENCES {t} (id));", {}),
+    ("a child row that refers to no parent row fails with 23503",
+     "none|23503|1:0", "none|23503|1:0", "fk", NOP, "COMMIT", "INSERT INTO {t}_c VALUES (99999);", {}),
+    ("a DELETE of a parent row that a child refers to fails with 23503",
+     "none|23503|1:0", "none|23503|1:0", "fk", NOP, "COMMIT", "DELETE FROM {t} WHERE id = 1;",
+     {"pre": "INSERT INTO {t}_c VALUES (1);"}),
+    ("a DELETE of a parent row waits for an open child insert and succeeds when it rolls back",
+     "waits|ok|0:-1", "waits|ok|0:-1", "fk", "INSERT INTO {t}_c VALUES (1);", "ROLLBACK",
+     "DELETE FROM {t} WHERE id = 1;", {}),
+    ("a DELETE of a parent row waits for an open child insert and fails with 23503 when it commits",
+     "waits|23503|1:0", "waits|23503|1:0", "fk", "INSERT INTO {t}_c VALUES (1);", "COMMIT",
+     "DELETE FROM {t} WHERE id = 1;", {}),
+    ("a child insert waits for an open DELETE of its parent and fails with 23503 when it commits",
+     "waits|23503|0:-1", "waits|23503|0:-1", "fk", "DELETE FROM {t} WHERE id = 1;", "COMMIT",
+     "INSERT INTO {t}_c VALUES (1);", {}),
+    ("a child insert does not wait for an open non-key UPDATE of its parent",
+     "none|ok|1:5", "none|ok|1:5", "fk", U1, "COMMIT", "INSERT INTO {t}_c VALUES (1);", {}),
+    ("a child insert waits for an open key UPDATE of its parent and succeeds when it rolls back",
+     "waits|ok|1:0", "waits|ok|1:0", "fk", "UPDATE {t} SET id = 9000 WHERE id = 1;", "ROLLBACK",
+     "INSERT INTO {t}_c VALUES (1);", {}),
+    # K1: b inserts a child and stays open; c updates a non-key column of row 1 and
+    # commits; a deletes the parent's new version
+    ("a DELETE of a parent's new version waits for a child insert that locked the old one, and fails with 23503 when it commits",
+     "waits|23503|1:5", "waits|23503|1:5", "fk", "INSERT INTO {t}_c VALUES (1);", "COMMIT",
+     "DELETE FROM {t} WHERE id = 1;", {"c": U1}),
+    ("a DELETE of a parent's version two updates on waits for a child insert that locked the first, and fails with 23503 when it commits",
+     "waits|23503|1:6", "waits|23503|1:6", "fk", "INSERT INTO {t}_c VALUES (1);", "COMMIT",
+     "DELETE FROM {t} WHERE id = 1;", {"c": U1 + " UPDATE {t} SET v = 6 WHERE id = 1;"}),
+    # a row moved to another partition (B2)
+    ("FOR UPDATE waiting for an UPDATE that moves the row to another partition fails with 40001 once it commits",
+     "waits|40001|0:-1", "waits|40001|0:-1", "part", "UPDATE {t} SET id = 9001 WHERE id = 1;", "COMMIT",
+     f"{LK} FOR UPDATE;", {}),
+    ("a child insert waiting for an UPDATE that moves its parent to another partition fails with 40001, not 23503",
+     "waits|40001|0:-1", "waits|40001|0:-1", "part", "UPDATE {t} SET id = 9001 WHERE id = 1;", "COMMIT",
+     "INSERT INTO {t}_c VALUES (1);", {}),
+    # an online rewrite that moved the row (B1's second face)
+    ("documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits",
+     "waits|ok:0|1:0", "waits|40001|1:0", "", "DELETE FROM {t} WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('{t}');",
+     "COMMIT", f"{LK} FOR UPDATE;", {}),
+]
+K1LATE = [
+    ("idle", "a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and sits idle in its transaction"),
+    ("prepared", "a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and is prepared"),
+]
+K1LATE_EXPECT = "none|waits|23503|1:5|1"
+
+
+def _one(dsn, sql):
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        cur = conn.execute(sql)
+        row = cur.fetchone() if cur.description else None
+        return "" if row is None or row[0] is None else str(row[0])
+
+
+def _read(dsn, sql):
+    """_one, or empty when the read fails, as the shell's q()."""
+    try:
+        return _one(dsn, sql)
+    except psycopg.Error:
+        return ""
+
+
+def _quiet(dsn, sql):
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql)
+    except psycopg.Error:
+        pass
+
+
+def _fresh(dsn, t, am, kind=""):
+    """3000 rows; kind fk, trig, keytrig, afterins or part, as the shell's fresh()."""
+    _quiet(dsn, f"DROP TABLE IF EXISTS {t}_c")
+    _quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        if kind == "part":
+            conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)")
+            conn.execute(f"CREATE TABLE {t}_1 PARTITION OF {t} FOR VALUES FROM (0) TO (2000) USING {am}")
+            conn.execute(f"CREATE TABLE {t}_2 PARTITION OF {t} FOR VALUES FROM (2000) TO (20000) USING {am}")
+        else:
+            conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+            if am == "pgcolumnar":
+                conn.execute(f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 3000) g")
+        if kind == "trig":
+            conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE OR DELETE ON {t} FOR EACH ROW EXECUTE FUNCTION rl_vtrig()")
+        elif kind == "keytrig":
+            conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION rl_keytrig()")
+        elif kind == "afterins":
+            conn.execute(f"""CREATE FUNCTION {t}_ai() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN INSERT INTO {t} VALUES (7000, 77) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v; RETURN NULL; END $$""")
+            conn.execute(f"CREATE TRIGGER {t}_t AFTER INSERT ON {t} FOR EACH ROW WHEN (NEW.id = 7001) EXECUTE FUNCTION {t}_ai()")
+    if kind in ("fk", "part"):
+        _quiet(dsn, f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id))")
+
+
+def _err(exc):
+    return exc.sqlstate or type(exc).__name__
+
+
+def _outcome(cur):
+    """ok, or ok:<the last row's first value>, as the shell's since()."""
+    rows = cur.fetchall() if cur.description else []
+    if rows and rows[-1][0] is not None and str(rows[-1][0]) != "":
+        return f"ok:{rows[-1][0]}"
+    return "ok"
+
+
+def _watch(watch, pid, th, seconds=20):
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if not th.is_alive():
+            return "none"
+        if watch.execute(LOCKS, (pid,)).fetchone()[0] > 0:
+            return "waits"
+        time.sleep(0.05)
+    return "timeout"
+
+
+def _run_a(a, sql, got):
+    def go():
+        try:
+            got["a"] = _outcome(a.execute(sql))
+        except psycopg.Error as exc:
+            got["a"] = _err(exc)
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    return th
+
+
+def _scenario(dsn, t, am, kind, bsql, bend, asql, opt):
+    """-> "<a's wait while b is open>|<a's outcome>|<row after both>" """
+    _fresh(dsn, t, am, kind)
+    a = psycopg.connect(dsn, autocommit=True)
+    b = psycopg.connect(dsn, autocommit=True)
+    watch = psycopg.connect(dsn, autocommit=True)
+    th = threading.Thread(target=lambda: None)
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        b.execute("SET statement_timeout = '30s'")
+        if opt.get("pre"):
+            try:
+                a.execute(opt["pre"].format(t=t))
+            except psycopg.Error:
+                pass
+        bfail = ""
+        try:
+            b.execute("BEGIN")
+            b.execute(bsql.format(t=t))
+        except psycopg.Error as exc:
+            bfail = f",b failed: {_err(exc)}"
+        if opt.get("c"):
+            with psycopg.connect(dsn, autocommit=True) as c:
+                c.execute(opt["c"].format(t=t))
+        got = {}
+        th = _run_a(a, asql.format(t=t), got)
+        wait = _watch(watch, a.info.backend_pid, th)
+        try:
+            b.execute(bend)
+        except psycopg.Error as exc:
+            bfail = bfail or f",b failed: {_err(exc)}"
+        th.join(60)
+        if th.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            return f"{wait},a never finished|no outcome{bfail}|not read"
+        out = got.get("a", "no outcome")
+        if opt.get("post"):
+            try:
+                a.execute(opt["post"])
+            except psycopg.Error:
+                pass
+        return f"{wait}|{out}{bfail}|{_read(dsn, opt.get('row', ROW1).format(t=t))}"
+    finally:
+        for conn in ((a, b, watch) if not th.is_alive() else (b, watch)):
+            conn.close()
+
+
+def _matrix(dsn, am):
+    t = f"mx_{am[0]}"
+    _fresh(dsn, t, am)
+    res, r2 = [], []
+    with psycopg.connect(dsn, autocommit=True) as a, psycopg.connect(dsn, autocommit=True) as b:
+        for h in MODES:
+            for k in MODES:
+                try:
+                    b.execute("BEGIN")
+                    b.execute(f"SELECT v FROM {t} WHERE id = 1 FOR {h.replace('_', ' ')}")
+                except psycopg.Error:
+                    pass
+                for row, sink, mode in ((1, None, k), (2, r2, "UPDATE")):
+                    try:
+                        a.execute("BEGIN")
+                        a.execute(f"SELECT v FROM {t} WHERE id = {row} FOR {mode.replace('_', ' ')} NOWAIT")
+                        o = "ok"
+                    except psycopg.Error as exc:
+                        o = _err(exc)
+                    a.execute("ROLLBACK")
+                    if sink is None:
+                        res.append(f"{h}/{k}:{o}")
+                    elif o != "ok":
+                        sink.append(f"{h}:{o}")
+                b.execute("ROLLBACK")
+    return ",".join(res) + ";row2:" + (",".join(r2) or "ok")
+
+
+def _k1late(dsn, t, am, end):
+    """-> "<L's wait>|<T's wait>|<T's outcome>|<row 1>|<children>" """
+    _fresh(dsn, t, am, "fk")
+    a = psycopg.connect(dsn, autocommit=True)
+    b = psycopg.connect(dsn, autocommit=True)
+    c = psycopg.connect(dsn, autocommit=True)
+    watch = psycopg.connect(dsn, autocommit=True)
+    th = threading.Thread(target=lambda: None)
+    try:
+        for s in (a, b, c):
+            s.execute("SET statement_timeout = '30s'")
+        c.execute("BEGIN")
+        c.execute(f"UPDATE {t} SET v = 5 WHERE id = 1")
+        b.execute("BEGIN")
+        gotb = {}
+        thb = _run_a(b, f"INSERT INTO {t}_c VALUES (1)", gotb)
+        lw = _watch(watch, b.info.backend_pid, thb)
+        c.execute("COMMIT")
+        thb.join(60)
+        if end == "prepared":
+            try:
+                b.execute(f"PREPARE TRANSACTION 'rl_{t}'")
+            except psycopg.Error:
+                pass
+        got = {}
+        th = _run_a(a, f"DELETE FROM {t} WHERE id = 1", got)
+        w = _watch(watch, a.info.backend_pid, th)
+        try:
+            b.execute(f"COMMIT PREPARED 'rl_{t}'" if end == "prepared" else "COMMIT")
+        except psycopg.Error:
+            pass
+        th.join(60)
+        if th.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            w += ",a never finished"
+        return (f"{lw}|{w}|{got.get('a', 'no outcome')}|{_read(dsn, ROW1.format(t=t))}|"
+                f"{_read(dsn, f'SELECT count(*) FROM {t}_c')}")
+    finally:
+        for conn in ((a, b, c, watch) if not th.is_alive() else (b, c, watch)):
+            conn.close()
+
+
+def _rw(dsn, t, am):
+    """-> "<groups the rewrite did>|<a's wait>|<a's outcome>|<row 1>" """
+    _fresh(dsn, t, am)
+    _one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 900")
+    a = psycopg.connect(dsn, autocommit=True)
+    b = psycopg.connect(dsn, autocommit=True)
+    watch = psycopg.connect(dsn, autocommit=True)
+    th = threading.Thread(target=lambda: None)
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        b.execute("BEGIN")
+        b.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE")
+        try:
+            with psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=3s") as c:
+                g = str(c.execute(f"SELECT rl_rewrite('{t}')").fetchone()[0])
+        except psycopg.Error:
+            g = "error"
+        got = {}
+        th = _run_a(a, f"UPDATE {t} SET v = 7 WHERE id = 1", got)
+        w = _watch(watch, a.info.backend_pid, th)
+        b.execute("ROLLBACK")
+        th.join(60)
+        if th.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            w += ",a never finished"
+        return f"{g}|{w}|{got.get('a', 'no outcome')}|{_read(dsn, ROW1.format(t=t))}"
+    except psycopg.Error as exc:
+        return f"error|{_err(exc)}"
+    finally:
+        for conn in ((a, b, watch) if not th.is_alive() else (b, watch)):
+            conn.close()
+
+
+def _queue(dsn, am):
+    """-> "<jobs logged>|<distinct jobs>|<jobs left>" """
+    t = f"qu_{am[0]}"
+    _quiet(dsn, f"DROP TABLE IF EXISTS {t}, {t}_log")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
+        conn.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 1000) g")
+        conn.execute(f"CREATE TABLE {t}_log (id int, w int)")
+        conn.execute(f"""CREATE OR REPLACE PROCEDURE {t}_work(w int) LANGUAGE plpgsql AS $$
+            DECLARE j int; idle int := 0;
+            BEGIN
+              LOOP
+                SELECT id INTO j FROM {t} ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED;
+                IF NOT FOUND THEN
+                  COMMIT;
+                  EXIT WHEN NOT EXISTS (SELECT 1 FROM {t}) OR idle > 200;
+                  idle := idle + 1; PERFORM pg_sleep(0.01); CONTINUE;
+                END IF;
+                DELETE FROM {t} WHERE id = j;
+                INSERT INTO {t}_log VALUES (j, w);
+                COMMIT;
+              END LOOP;
+            END $$""")
+
+    def work(i):
+        try:
+            with psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=120s") as c:
+                c.execute(f"CALL {t}_work({i})")
+        except psycopg.Error:
+            pass
+    ths = [threading.Thread(target=work, args=(i,), daemon=True) for i in range(1, 9)]
+    for th in ths:
+        th.start()
+    for th in ths:
+        th.join(180)
+    return _one(dsn, f"SELECT (SELECT count(*) FROM {t}_log) || '|' || (SELECT count(DISTINCT id) FROM {t}_log) "
+                     f"|| '|' || (SELECT count(*) FROM {t})")
+
+
+@pytest.fixture(scope="module")
+def rl(pgc_cluster):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
+        conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+        conn.execute(f"CREATE DATABASE {DB}")
+    log = pgc_cluster.datadir / "server.log"
+    crashes = log.read_text(errors="replace").count("terminated by signal")
+    try:
+        dsn = pgc_cluster.dsn(dbname=DB)
+        _one(dsn, "CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(FUNCS)
+        r = {"prepared": _one(dsn, "SHOW max_prepared_transactions")}
+        _fresh(dsn, "pre", "pgcolumnar")
+        r["groups"] = _one(dsn, "SELECT count(*) || ':' || string_agg(row_count::text, ',' ORDER BY group_number) "
+                                "FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('pre')")
+        for am in ("heap", "pgcolumnar"):
+            r[("matrix", am)] = _matrix(dsn, am)
+        for i, (name, _eh, _ec, kind, bsql, bend, asql, opt) in enumerate(ARMS):
+            for am in ("heap", "pgcolumnar"):
+                r[(name, am)] = _scenario(dsn, f"s{i}_{am[0]}", am, kind, bsql, bend, asql, opt)
+        for i, (end, _name) in enumerate(K1LATE):
+            for am in ("heap", "pgcolumnar"):
+                r[("k1late", end, am)] = _k1late(dsn, f"k{i}_{am[0]}", am, end)
+        for am in ("heap", "pgcolumnar"):
+            r[("rw", am)] = _rw(dsn, f"rw_{am[0]}", am)
+            r[("queue", am)] = _queue(dsn, am)
+        r["crashes"] = log.read_text(errors="replace").count("terminated by signal") - crashes
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
+            for gid in conn.execute("SELECT gid FROM pg_prepared_xacts WHERE database = %s", (DB,)).fetchall():
+                _quiet(pgc_cluster.dsn(dbname=DB), f"ROLLBACK PREPARED '{gid[0]}'")
+            try:
+                conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+            except psycopg.Error as exc:
+                print(f"-- {DB} left behind: {str(exc).splitlines()[0]}")
+
+
+def test_premise_three_row_groups(rl, expect):
+    expect.text(rl["groups"], "3:1000,1000,1000", "premise: the fixture holds 3000 rows in three row groups of 1000")
+
+
+def test_matrix_heap_control(rl, expect):
+    expect.text(rl[("matrix", "heap")], MX_HEAP,
+                "heap control: each row-lock mode against each, with NOWAIT, gives heap's 4x4 conflicts, and none on the neighbouring row")
+
+
+def test_matrix(rl, expect):
+    expect.text(rl[("matrix", "pgcolumnar")], MX_HEAP,
+                "each row-lock mode against each, with NOWAIT, gives heap's 4x4 conflicts, and none on the neighbouring row")
+
+
+@pytest.mark.parametrize("arm", ARMS, ids=[f"arm{i:02d}" for i in range(len(ARMS))])
+def test_row_locking_heap_control(rl, expect, arm):
+    name, eh = arm[0], arm[1]
+    expect.text(rl[(name, "heap")], eh, f"heap control: {name}")
+
+
+@pytest.mark.parametrize("arm", ARMS, ids=[f"arm{i:02d}" for i in range(len(ARMS))])
+def test_row_locking_pgcolumnar(rl, expect, arm):
+    name, ec = arm[0], arm[2]
+    expect.text(rl[(name, "pgcolumnar")], ec, name)
+
+
+def test_k1_late_idle_heap_control(rl, expect):
+    expect.text(rl[("k1late", "idle", "heap")], K1LATE_EXPECT,
+                "heap control: a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and sits idle in its transaction")
+
+
+def test_k1_late_idle(rl, expect):
+    expect.text(rl[("k1late", "idle", "pgcolumnar")], K1LATE_EXPECT,
+                "a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and sits idle in its transaction")
+
+
+def test_k1_late_prepared_heap_control(rl, expect):
+    expect.text(rl[("k1late", "prepared", "heap")], K1LATE_EXPECT,
+                "heap control: a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and is prepared")
+
+
+def test_k1_late_prepared(rl, expect):
+    expect.text(rl[("k1late", "prepared", "pgcolumnar")], K1LATE_EXPECT,
+                "a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and is prepared")
+
+
+def test_rewrite_heap_control(rl, expect):
+    expect.text(rl[("rw", "heap")], "error|waits|ok|1:7",
+                "heap control: an UPDATE of a row held FOR UPDATE waits for the holder")
+
+
+def test_rewrite_skips_a_locked_group(rl, expect):
+    expect.text(rl[("rw", "pgcolumnar")], "0|waits|ok|1:7",
+                "compact_rewrite skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder")
+
+
+def test_queue_heap_control(rl, expect):
+    expect.text(rl[("queue", "heap")], "1000|1000|0",
+                "heap control: eight workers draining 1000 jobs with FOR UPDATE SKIP LOCKED process each job exactly once")
+
+
+def test_queue(rl, expect):
+    expect.text(rl[("queue", "pgcolumnar")], "1000|1000|0",
+                "eight workers draining 1000 jobs with FOR UPDATE SKIP LOCKED process each job exactly once")
+
+
+def test_no_crash(rl, expect):
+    expect.text(str(rl["crashes"]), "0", "no backend was terminated by a signal")
