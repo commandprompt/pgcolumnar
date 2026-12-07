@@ -379,6 +379,20 @@ else check "a vended empty s3.endpoint falls back to AWS_ENDPOINT_URL, not an em
 	      AS t(id bigint, region text, amount int)")" \
 	"3"; fi
 
+# A vended endpoint with userinfo is refused by its source, never quoted (#2424). The
+# catalog's config is not something the reading role can otherwise see, and the
+# userinfo is a password. The guard fires before any request, so S3 need not be up.
+start_rest --token "$RESTTOK" \
+	--vend-key "$AKID" --vend-secret "$SECRET" --vend-region "$REGION" --vend-endpoint "http://u:secretpw@127.0.0.1:1"
+UIEP_SQL="SELECT * FROM pgcolumnar.iceberg_rest_scan('http://127.0.0.1:$LAST_PORT','db','t')
+	      AS t(id bigint, region text, amount int)"
+check "a vended s3.endpoint with userinfo is refused naming the catalog's vended endpoint (22023)" \
+	"$(refusal "$UIEP_SQL" "the object-store endpoint from the catalog's vended \"s3.endpoint\" carries userinfo")" "22023"
+UIEP_OUT="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA \
+	-v VERBOSITY=verbose -c "$UIEP_SQL" 2>&1)"
+check "and the vended endpoint's password is in neither the error nor the server log" \
+	"client:$(grep -c secretpw <<<"$UIEP_OUT") log:$(grep -c secretpw "$PGC_LOGFILE" 2>/dev/null)" "client:0 log:0"
+
 check "backend still up after the vended-credential arms" "$(survived "$CRASHES_BEFORE")" "1"
 
 pgc_summary

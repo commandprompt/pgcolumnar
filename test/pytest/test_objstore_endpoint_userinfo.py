@@ -99,11 +99,13 @@ def test_a_userinfo_endpoint_is_refused(endpoints, expect, endpoint, alias, name
                f"and the message for {endpoint} names userinfo")
     # The offending string is the ENDPOINT. Saying `userinfo in "s3://bucket/key"`
     # would name a URL that carries none, and send the reader to the wrong place.
-    # THE QUOTED STRING, not the word (#1339). "endpoint" is in the message's own
-    # text and in its hint, so a message that quoted the s3:// URL instead (`ep`
-    # swapped for `url` in the errmsg) still contained it and this passed.
+    # THE SOURCE, not the word (#1339): "endpoint" is in the message's own text and
+    # its hint, so the word alone passed a message that quoted the s3:// URL. And
+    # not the endpoint's text either, since its userinfo is a password (#2424): the
+    # message names where the endpoint came from, here the server's option.
     expect.text(
-        "endpoint" if f'"{endpoint}"' in message and URL not in message
+        "endpoint" if 'from the server\'s "endpoint" option' in message and URL not in message
+        and endpoint not in message
         else f"not the endpoint: {message.splitlines()[0] if message else 'no message'}",
         "endpoint",
         f"and it names the endpoint rather than the s3:// URL, for {endpoint}")
