@@ -376,6 +376,10 @@ both "past the budget, a DELETE of a parent its children reference waits, then f
 	"waits|23503|1:0" "waits|23503|1:0" fk "$R1B" COMMIT "DELETE FROM %s WHERE id = 1400;" "" "" "$ROW1400"
 both "past the budget, a key UPDATE of a parent its children reference waits, then fails (23503)" \
 	"waits|23503|1:0" "waits|23503|1:0" fk "$R1B" COMMIT "UPDATE %s SET id = 9400 WHERE id = 1400;" "" "" "$ROW1400"
+# The same key UPDATE, with B rolled back: the lock must not outlive its locker, so
+# the UPDATE waits for B and then goes through, as on heap.
+both "past the budget, a key UPDATE of a referenced parent waits for the children's insert, and goes through once it rolls back" \
+	"waits|ok|0:-1" "waits|ok|0:-1" fk "$R1B" ROLLBACK "UPDATE %s SET id = 9400 WHERE id = 1400;" "" "" "$ROW1400"
 both "documented: past the budget, a DELETE of a parent no child references waits on pgcolumnar; heap does not wait" \
 	"none|ok|0:-1" "waits|ok|0:-1" fk "$R1B" COMMIT "DELETE FROM %s WHERE id = 2500;" "" "" "$ROW2500"
 

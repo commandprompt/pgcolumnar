@@ -66,6 +66,8 @@ SCEN = [
      "waits|23503|1:0", "waits|23503|1:0", "fk", R1B, "COMMIT", "DELETE FROM {t} WHERE id = 1400;", {"row": ROW1400}),
     ("r1key", "past the budget, a key UPDATE of a parent its children reference waits, then fails (23503)",
      "waits|23503|1:0", "waits|23503|1:0", "fk", R1B, "COMMIT", "UPDATE {t} SET id = 9400 WHERE id = 1400;", {"row": ROW1400}),
+    ("r1keyrb", "past the budget, a key UPDATE of a referenced parent waits for the children's insert, and goes through once it rolls back",
+     "waits|ok|0:-1", "waits|ok|0:-1", "fk", R1B, "ROLLBACK", "UPDATE {t} SET id = 9400 WHERE id = 1400;", {"row": ROW1400}),
     ("r1free", "documented: past the budget, a DELETE of a parent no child references waits on pgcolumnar; heap does not wait",
      "none|ok|0:-1", "waits|ok|0:-1", "fk", R1B, "COMMIT", "DELETE FROM {t} WHERE id = 2500;", {"row": ROW2500}),
 ]

@@ -3235,4 +3235,5 @@ guard_tests 960
 # #2095 batch 1 and 2 (red tests): 9957 + 148 (test_row_locking 116, test_row_locking_conc 32) = 10105.
 # #2095 batch 3 (red tests): 10105 + 22 (test_row_locking_apply) = 10127.
 # #2095 batch 2 review: 10127 + 18 (test_row_locking +2, test_row_locking_conc +16) = 10145, by collection.
-cluster_tests 10145
+# #2095 B4 follow-up: 10145 + 2 (the rolled-back key UPDATE arm, heap and pgcolumnar) = 10147.
+cluster_tests 10147

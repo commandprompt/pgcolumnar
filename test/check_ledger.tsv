@@ -12658,6 +12658,7 @@ row_locking_conc	row_locking_conc	heap control: documented: an escalated locker 
 row_locking_conc	row_locking_conc	heap control: documented: past the budget, a DELETE of a parent no child references waits on pgcolumnar; heap does not wait	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: past the budget, a DELETE of a parent its children reference waits, then fails (23503)	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: past the budget, a key UPDATE of a parent its children reference waits, then fails (23503)	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	heap control: past the budget, a key UPDATE of a referenced parent waits for the children's insert, and goes through once it rolls back	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: while a locker waits for its row, the holder locks another row without a deadlock	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: while an escalated locker holds 1490 rows, a rewrite of its table waits for it	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	heap control: while one locker waits for a busy row, FOR NO KEY UPDATE of another row does not wait	15;16;17;18;19	never	-
@@ -12666,6 +12667,7 @@ row_locking_conc	row_locking_conc	heap control: with the unflushed-marks table a
 row_locking_conc	row_locking_conc	no backend was terminated by a signal	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	past the budget, a DELETE of a parent its children reference waits, then fails (23503)	15;16;17;18;19	2026-12-07	main's module: a foreign key cannot refer to a columnar table (#2096), so the FK child table is never created (42P01)
 row_locking_conc	row_locking_conc	past the budget, a key UPDATE of a parent its children reference waits, then fails (23503)	15;16;17;18;19	2026-12-07	main's module: a foreign key cannot refer to a columnar table (#2096), so the FK child table is never created (42P01)
+row_locking_conc	row_locking_conc	past the budget, a key UPDATE of a referenced parent waits for the children's insert, and goes through once it rolls back	15;16;17;18;19	2026-12-07	main's module: a foreign key cannot refer to a columnar table (#2096), so the FK child table is never created (42P01)
 row_locking_conc	row_locking_conc	premise: all 8 heap workers ran their 10 s of FOR UPDATE on one row	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	premise: the per-transaction budget is 1024 row locks, below the 1500-row and 3000-row arms	15;16;17;18;19	never	-
 row_locking_conc	row_locking_conc	premise: the server now runs without pgcolumnar in shared_preload_libraries	15;16;17;18;19	never	-
