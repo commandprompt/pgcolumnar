@@ -249,7 +249,7 @@ def _fact(cus, name, field):
 CODECS = ["none", "snappy", "gzip", "zstd", "lz4_raw", "brotli"]
 
 
-def test_the_generator_wrote_every_file(cus, expect):
+def test_the_generator_wrote_every_untrusted_size_file(cus, expect):
     expect.text(cus["gen"], "wrote 28 files", "premise: the generator wrote every file")
 
 
