@@ -284,6 +284,7 @@ SUITES=(
 	objstore_sink_refusal_leak
 	objstore_sink_write
 	objstore_stash_recovery
+	objstore_sts_renewal
 	objstore_tls_read
 	objstore_userinfo
 	objstore_web_identity

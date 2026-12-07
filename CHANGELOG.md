@@ -25,6 +25,14 @@ true until the next version shipped.
   endpoint allow-list. The token is never put in a URL, an error or a log line.
   Credentials are cached per backend and renewed 10 minutes before they expire.
   The object-store module's ABI is now 9.
+- Web identity credentials are now renewed before any request whose
+  credentials are about to expire, not only when an object is opened (#2123).
+  A long read or a multipart export no longer fails partway with
+  `ExpiredToken`. A renewal that fails while the credentials are still valid
+  raises a WARNING and tries again 30 seconds later. At the real expiry, it
+  fails the request with 28000. Cleanup after a cancelled export never calls
+  STS. An expiry already past is used without a renewal on every request, and
+  one more than 12 hours away is treated as 12 hours (#2420).
 - An `s3://` URL with a region and no endpoint reads from AWS at
   `https://s3.<region>.amazonaws.com`, or `.amazonaws.com.cn` for `cn-*` regions
   (#2123). Before, an endpoint was required. The region must look like one, or
@@ -1183,6 +1191,13 @@ true until the next version shipped.
   one 1 GiB array holds is refused 54000, and the array doubles as entries
   decode instead of growing by each block's count.
   `test/codec_untrusted_sizes.sh` and its pytest twin.
+- An `UPDATE` of a row whose row group a concurrent rewrite, such as
+  `compact_rewrite` or `recluster`, retired and committed fails with the
+  retryable `40001` (`row group was compacted concurrently`) on a table with a
+  unique index, as it does without one (#2441). It raised `23505`, which
+  applications treat as permanent: the new version's unique check met the
+  rewrite's copy of the key before the flush's check was reached. A rewrite still
+  open when the `UPDATE` reaches the row can still give `23505`.
 - An object-store endpoint that carries userinfo is refused without quoting it
   (#2424). The refusal used to quote the endpoint, password included, so a
   password in `AWS_ENDPOINT_URL`, the server's `endpoint` option or a catalog's

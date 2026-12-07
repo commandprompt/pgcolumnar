@@ -482,7 +482,8 @@ behaviour, the source of that number is named.
 - [434. test_objstore_endpoint_port.py: an endpoint or URL port with trailing junk is refused, not truncated to its leading digits](#434-test_objstore_endpoint_portpy-an-endpoint-or-url-port-with-trailing-junk-is-refused-not-truncated-to-its-leading-digits)
 - [435. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext](#435-test_objstore_sink_refusal_leakpy-a-remote-export-refused-while-its-target-is-resolved-leaves-nothing-in-topmemorycontext)
 - [436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS](#436-test_objstore_web_identitypy-s3-credentials-from-a-web-identity-token-through-sts)
-- [437. test_codec_untrusted_sizes.py: no codec buffer is sized from a length the file cannot back, and GZIP, BROTLI and ZSTD pages can be cancelled](#437-test_codec_untrusted_sizespy-no-codec-buffer-is-sized-from-a-length-the-file-cannot-back-and-gzip-brotli-and-zstd-pages-can-be-cancelled)
+- [437. test_objstore_sts_renewal.py: web identity credentials renewed while a read or a write runs](#437-test_objstore_sts_renewalpy-web-identity-credentials-renewed-while-a-read-or-a-write-runs)
+- [438. test_codec_untrusted_sizes.py: no codec buffer is sized from a length the file cannot back, and GZIP, BROTLI and ZSTD pages can be cancelled](#438-test_codec_untrusted_sizespy-no-codec-buffer-is-sized-from-a-length-the-file-cannot-back-and-gzip-brotli-and-zstd-pages-can-be-cancelled)
 
 ## 1. How to read a test in here
 
@@ -16516,11 +16517,13 @@ Removal proof, in both harnesses on PG 17 and 18: on main's source 30 of the 33 
 | `test_concurrent_first_writers_make_one_storage_row` | the table ends with one `pgcolumnar.storage` row |
 
 ## 380. test_moved_row_conflict.py: DO NOTHING skips a row an online rewrite moved
-The twin of `test/moved_row_conflict.sh`, with the same 40 check names (#2166). `compact_rewrite`, `recluster` and `merge_small_groups` copy live rows to new row numbers, in row groups their own transaction writes, so a snapshot taken before the rewrite cannot see the copy. Core then read the conflicting row of an `INSERT ... ON CONFLICT DO NOTHING` at REPEATABLE READ or SERIALIZABLE as changed and raised 40001, where heap skips the insert. Each group a rewrite writes now records the newest xmin among the rows it copied (`row_group.source_xmin`), and `pgcolumnar_tuple_satisfies_snapshot` treats a moved row as its source when that xmin precedes the snapshot. One thread orders every step, so the twin needs no barrier. The arms answer OffgridwithJD's challenges on #2166.
+The twin of `test/moved_row_conflict.sh`, with the same 57 check names (#2166, #2441). `compact_rewrite`, `recluster` and `merge_small_groups` copy live rows to new row numbers, in row groups their own transaction writes, so a snapshot taken before the rewrite cannot see the copy. Core then read the conflicting row of an `INSERT ... ON CONFLICT DO NOTHING` at REPEATABLE READ or SERIALIZABLE as changed and raised 40001, where heap skips the insert. Each group a rewrite writes now records the newest xmin among the rows it copied (`row_group.source_xmin`), and `pgcolumnar_tuple_satisfies_snapshot` treats a moved row as its source when that xmin precedes the snapshot. One thread orders every step, so the twin needs no barrier. The arms answer OffgridwithJD's challenges on #2166.
 
 Removal proof, on PG 17 in the shell suite: dropping the "sources before the snapshot" test reddens seven checks, taking the oldest source instead of the newest two, dropping the epoch from the comparison one (across the wraparound), not carrying `source_xmin` through a second rewrite one, reading `row_group` on every call instead of only on the path that fails today one (the cost check: 5 scans where main makes 4), `merge_run` writing its groups without the stamp one, and never clearing the stamp after a rewrite one (a key the same transaction inserts afterwards is skipped; OffgridwithJD's review of #2323). Two guards in the rule have no arm that can redden them, because the only caller that reaches them already guarantees them: the group's own xmin being the only reason the row is invisible, and the copy being live under SnapshotSelf.
 
 A kept flush's rows (#2360, OffgridwithJD's S8 on #2354), measured on PG 18 cassert in both harnesses with the same names. A trigger's EXCEPTION block that counts the table flushes the writer's buffer under the block (#1360), and the block takes its id after a transaction that is still running at the snapshot. Main's source before #2354 raises a false 40001 on the moved row: the moved rows' source was the block's id, newer than the snapshot's xmin. Recording the block's id (`GetCurrentTransactionId()`) in place of the writer's, passing no writer id to the row group, or recording no writer id at append: 1 red each, the DO NOTHING arm. The two premises hold the order (writer < snapshot xmin <= the running transaction < block) and the move, so the arm cannot pass without them: with the running transaction ended before the snapshot, or with no trigger, the order premise is red.
+
+An `UPDATE` or `DELETE` of a moved row (#2441), measured on PG 18 in both harnesses with the same names. The writer's statement takes its snapshot, then waits at a gate inside the statement (an InitPlan that takes a shared advisory lock) while the rewrite runs and commits, so READ COMMITTED reaches the retired group too; the twin runs the writer on a thread for that. On a table with a unique index, `PgColumnarSerializeRowNow` found no group for the row in the latest state and reported no conflict, so the new version's unique check met the rewrite's copy of the key and raised 23505. It now raises the flush's 40001 itself. Main fails 4 of the 57: the unique-index UPDATE at READ COMMITTED, REPEATABLE READ and SERIALIZABLE after `compact_rewrite`, and at REPEATABLE READ after `recluster`. The DELETE, the non-unique index and the partition move get 40001 on main too. Seven mutants, each red in both harnesses: raising the error as 55P03 fails those 4 and the partition move, which reaches the probe through `tuple_delete`; raising it only at REPEATABLE READ and above fails the READ COMMITTED arm; reading the group without `PgColumnarCatalogSnapshot`'s curcid advance, or not flushing the buffered old row in `tuple_update`, fails the trigger arm, whose index scan reads the row from the INSERT's buffer; making the flush's Phase F3b check always find the group fails the DELETE and non-unique arms; and raising for every row fails the seven arms that must commit (no rewrite, a row the transaction inserted, updated twice, moved by its own `compact_rewrite`, updated by its trigger, inserted under a released savepoint, and an `UPDATE` that starts after the rewrite committed). A rewrite still open when the `UPDATE` reaches the row still gives 23505: the probe sees the old group, and the unique check waits for the rewrite. No arm pins that.
 
 ### Every test
 
@@ -16566,6 +16569,23 @@ A kept flush's rows (#2360, OffgridwithJD's S8 on #2354), measured on PG 18 cass
 | `test_wrap_cluster_reached_epoch_one` | premise: the wraparound cluster is in epoch 1 and still reads the table |
 | `test_do_nothing_skips_across_the_wraparound` | across the xid wraparound, DO NOTHING on a row moved from an epoch-0 group skips |
 | `test_unmoved_conflict_reads_no_more_catalog` | DO NOTHING on an unmoved conflicting row reads row_group's index no more than before (4 scans, as on main 3aa257d3) |
+| `test_compact_rewrite_moved_row_seven` | premise (#2441): compact_rewrite moved row 7 of the unique-indexed table to a new row number |
+| `test_update_of_a_moved_row_with_a_unique_index_fails_40001[READ COMMITTED]` | READ COMMITTED: an UPDATE of a row a concurrent compact_rewrite moved fails with 40001, not 23505, on a table with a unique index |
+| `test_update_of_a_moved_row_with_a_unique_index_fails_40001[REPEATABLE READ]` | REPEATABLE READ: the same |
+| `test_update_of_a_moved_row_with_a_unique_index_fails_40001[SERIALIZABLE]` | SERIALIZABLE: the same |
+| `test_update_of_a_row_recluster_moved_with_a_unique_index_fails_40001` | REPEATABLE READ: an UPDATE of a row a concurrent recluster moved fails with 40001, not 23505, on a table with a unique index |
+| `test_delete_of_a_moved_row_with_a_unique_index_fails_40001` | REPEATABLE READ: a DELETE of a row a concurrent compact_rewrite moved fails with 40001 on a table with a unique index (control: the flush's check) |
+| `test_update_of_a_moved_row_with_a_non_unique_index_fails_40001` | REPEATABLE READ: an UPDATE of a row a concurrent compact_rewrite moved fails with 40001 on a table with a non-unique index (control: the flush's check) |
+| `test_update_moving_a_moved_row_to_another_partition_fails_40001` | REPEATABLE READ: an UPDATE moving a row a concurrent compact_rewrite moved to another partition fails with 40001 (the probe's other caller) |
+| `test_update_with_no_rewrite_while_it_waited_commits` | REPEATABLE READ: with no rewrite while it waited, an UPDATE on a table with a unique index commits |
+| `test_every_racing_writer_waited_at_its_gate` | premise (#2441): each racing writer above waited at its gate, inside its statement, while the other session ran |
+| `test_update_of_a_row_inserted_the_statement_before_commits` | an UPDATE of a row its own transaction inserted in the statement before commits on a table with a unique index |
+| `test_second_update_of_one_row_commits` | a second UPDATE of one row in one transaction commits on a table with a unique index |
+| `test_update_of_a_row_its_own_rewrite_moved_commits` | an UPDATE of a row its own transaction's compact_rewrite moved commits on a table with a unique index |
+| `test_trigger_update_reaches_its_row_through_an_index_scan` | premise (#2441): under the trigger function's settings, its UPDATE reaches the row through an index scan |
+| `test_trigger_update_of_its_buffered_new_row_commits` | an AFTER INSERT trigger's UPDATE of its own new row, still buffered, commits on a table with a unique index |
+| `test_update_of_a_row_from_a_released_savepoint_commits` | an UPDATE of a row inserted under a released savepoint commits on a table with a unique index |
+| `test_update_after_a_committed_rewrite_updates_the_moved_row` | READ COMMITTED: an UPDATE that starts after a concurrent compact_rewrite committed updates the moved row |
 
 ## 381. test_set_tablespace.py: SET TABLESPACE moves a columnar table
 
@@ -19019,7 +19039,56 @@ The #2423 review added four arms and one value, each passing at the head and fai
 | `test_web_identity_credentials_through_sts` | one case per check of the shell suite, by its name |
 | `test_web_identity_suite_can_run_here` | the shell's skips, or the server, table and roles premise |
 
-## 437. test_codec_untrusted_sizes.py: no codec buffer is sized from a length the file cannot back, and GZIP, BROTLI and ZSTD pages can be cancelled
+## 437. test_objstore_sts_renewal.py: web identity credentials renewed while a read or a write runs
+
+The twin of `test/objstore_sts_renewal.sh`, with the same 30 check names (#2123 Part 3). A handle that took its credentials from `AssumeRoleWithWebIdentity` checks them each time it signs a request. Inside the 10-minute margin it asks STS for new ones, and a failure there is a WARNING. The handle then keeps signing with the old credentials and waits 30 seconds before it asks again. At the real expiry the renewal is mandatory. A failure refuses the request with the error STS raised: `28000` for a refusal, `08006` with no connection. An abort or a cleanup never asks STS: it signs with the credentials the handle already has. A handle renews for the role and the `allow_ambient` answer it opened with, so a later `SET ROLE` does not change them. An Expiration already past counts as no usable expiry, and one more than 12 hours away is capped at 12 hours (#2420).
+
+The fixtures make the 10-minute margin short. The STS stub issues a credential that expires 601 to 606 seconds after it is issued. So the margin crosses 1 to 6 seconds into a read. The SigV4 fixture holds each request, or the answer to the upload's creation, for a set time. It accepts only the keys the stub issued, each until its own expiry. Both fixtures log what they did, so a check counts STS calls and lists the keys that signed. The abort arms read the first credential's issue time and the DELETE's arrival from those logs. So they report whether the abort came after the crossing.
+
+The arms cover a read that outlasts its credential, a session token rotated during a read, an advisory failure, and a mandatory one. They cover a slow read with static keys, which asks STS nothing. They cover an export cancelled while a part is held, and one cancelled before the upload id arrives. They cover a multipart export that renews between parts, and a cursor whose session changes role between its fetches. They cover an Expiration a minute past, which must not make each request ask STS again. They cover one thousands of years away, whose lifetime the DEBUG1 message gives as at most 12 hours.
+
+The review of #2427 added twelve arms. A `statement_timeout` during an advisory renewal must end the read with 57014, and an STS that cannot be reached must warn without leaking a handle. A failed renewal is tried again after 30 seconds, and a credential born inside the margin is renewed only at its expiry. Three arms clean up with a credential that was never cached, and none may ask STS. They are an abort past its real expiry, a cleanup before the upload id, and the same with STS stalled 40 seconds. In a cancelled parallel export, the listing of open uploads may not ask STS either, though each delete of a finished file does. A read in the session of a cleanup must still renew. A backend terminated mid-upload aborts it at exit. A parallel export calls STS once per backend. After the cursor arm, alice's own read is still refused.
+
+The second review of #2427 added three arms. An advisory renewal whose reply is over 64 kB warns, and the read completes with the credential it has. A renewal at the real expiry that cannot reach STS refuses the read with `08006`. One session runs an export cancelled before its upload id, then a cancelled parallel export, both uncached. The second lists no uploads, and no backend dies. That arm resets the part size before the parallel export, so each worker sends one PUT, which the fixture holds. The dispatcher's listing asserts that no cleanup source is set. Without the assert, a source left set reads a freed handle whose memory was reused, which the arm cannot see.
+
+Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses with the same names. HEAD passes 30 of 30. Main's module fails 8 of the first 15: its cleanup asks STS again past the margin, and it reports no capped lifetime. Twenty-three mutants are each killed:
+
+| Mutant | Fails |
+| --- | --- |
+| main's module: no renewal at signing time | 8: the read, rotation, advisory, mandatory, multipart and cursor arms, the arm cancelled before the upload id arrives, and the cap arm |
+| a handle's credentials never renewed | 6: the same, except the arm cancelled before the upload id arrives |
+| an advisory renewal's failure is the request's error | the advisory arm |
+| no wait between advisory renewals | the advisory and mandatory arms |
+| a renewal never mandatory | the mandatory arm |
+| an abort renews like any request | both abort arms |
+| a handle opened by an abort resolves through STS | the arm cancelled before the upload id arrives |
+| the cached signing key kept after the secret changes | 4: the read, rotation, multipart and cursor arms (`SignatureDoesNotMatch`) |
+| `allow_ambient` asked again, as the current user, at renewal | the cursor arm |
+| an Expiration already past kept, so each request renews | the past-expiry arm: 19 STS calls for one read |
+| no 12-hour cap on a far Expiration | the cap arm |
+| an advisory failure never tried again | the retry arm: 1 warning, not 2 |
+| the renewal ignores the cleanup's no-renewal state | the abort past the real expiry: no DELETE |
+| no 30 s wait after a renewal inside the margin | the short-expiry arm: 13 STS calls |
+| the abort's last no-renewal decrement dropped | the read after a cleanup: 1 STS call, not 2 |
+| every renewal error downgraded to a WARNING | the timeout arm: the read completes after 15 s |
+| the HTTP handle kept on an error | the unreachable-STS arm: 1 handle leaked |
+| the cleanup's handles never take the sink's credential | the two uncached cleanup arms: the upload stays |
+| an uncached credential in cleanup asks STS | the same two: 3 STS calls, and 48 s with STS stalled |
+| the upload listing outside the no-renewal state | the cancelled parallel export: one STS call beyond the DELETEs, and one listing |
+| an oversized STS reply not among the downgraded codes | the oversized-reply arm: the read ends with 54000 |
+| the cleanup source not cleared when a sink cleanup ends | the sticky arm and the liveness check: the dispatcher's listing trips its assert |
+| a failed mandatory renewal downgraded like an advisory one | the unreachable-STS-at-expiry arm: the read completes. The mandatory arm: its 28000 then comes from S3 refusing the expired key, with no `AccessDenied` in the error and a third STS call |
+
+Seven checks are never red: three premises, the static-key control, the terminated backend, the parallel count, and alice's refusal after the cursor. One more mutant survives: the advisory catch not restoring the holdoff counts. No caller signs with interrupts held, so nothing reaches it today.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_sts_renewal_at_signing_time` | one case per check of the shell suite, by its name |
+| `test_sts_renewal_suite_can_run_here` | the shell's skips, or the object and server premise |
+
+## 438. test_codec_untrusted_sizes.py: no codec buffer is sized from a length the file cannot back, and GZIP, BROTLI and ZSTD pages can be cancelled
 
 The twin of `test/codec_untrusted_sizes.sh`, with the same 47 check names, one test each (#2433). The files come from `test/gen_codec_untrusted_sizes.py`: Parquet pages built by hand (one REQUIRED INT32 column of four PLAIN values, any codec, any page-header `uncompressed_size`) and Avro containers with codec null. Six defects, each measured on main. A GZIP page set zlib up with zlib's own `malloc` before enlarging its output buffer, so a failed enlargement leaked zlib's state. A SNAPPY page sized its buffer from the stream's length varint before comparing it with the page's usize: 110 bytes claiming 0x3FFFFFF0 took a 1 GB VmPeak, 0x7FFFFFFF gave 54000 and 0xFFFFFFFF an XX000. The size guard let a usize of exactly MaxAllocSize through to a 54000. GZIP, BROTLI and ZSTD decoded a page in one call no cancel could stop. An Avro block's entry count sized and zeroed the entry array before any entry decoded, and the array grew by each block's count. Each refusal is read whole, SQLSTATE and message; VmPeak and VmHWM are read by the backend itself before and after the statement. The leak arms hold one backend under an address-space limit 170 MiB above its size, set from outside with `resource.prlimit`, and read a page of usize 0x3FFFFFFE 4000 times in subtransactions; each read fails 53200 with the decoder's state already set up, and the backend must grow by under 2 MiB more than 4000 reads of a LZ4_RAW page of the same usize, which fail 53200 at the same buffer but hold no decoder state. The control fails the same way because an out-of-memory ERROR is not free everywhere: on CI's PG 17 and 18, GZIP, ZSTD and BROTLI alike grew about 20 MB over 4000 such reads more than over 4000 reads that succeed. The cancel arms time one uncancelled read of a page of 0x3FFFFFFE zeros, then set `statement_timeout` to seven tenths of it, and the statement must end 57014 within an eighth of that read past the timeout; both readings are taken back to back, so `PGC_SKIP_TIMING` does not apply. LZ4_RAW has no cancel arm: its 255:1 bound and the reader's check before every page bound the wait at one page of about half a second. An Avro block may claim no more entries than it has bytes left, for every schema, the empty record included, and the reader's DEBUG1 line counts how often the entry array grew. Every arm runs in every kind of build: without zlib, libzstd, liblz4 or libbrotlidec, that codec's pages are refused 0A000 naming the codec and the file.
 
