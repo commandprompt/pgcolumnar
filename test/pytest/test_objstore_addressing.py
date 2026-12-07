@@ -334,6 +334,14 @@ def osa(pgc_cluster):
 
 
 def _declined(osa, expect):
+    # PYARROW DECLINES, BY THE SHELL'S SKIP NAME, BEFORE ANYTHING ELSE (#2394), as in
+    # test_objstore_http_read.py (#2417). Its absence used to reach cannot_run below,
+    # so every test recorded UNRUN and the run ended INCOMPLETE where the shell skips
+    # the suite whole. #2417 missed this twin: on a box where pgc-bucket.s3.local does
+    # not resolve, both of capability_sweep.sh's runs decline on that instead, so the
+    # sweep saw no difference. CI resolves it, and the nightly went red.
+    if expect.require_module("pyarrow", name="pyarrow is required to write the fixture") is None:
+        return True
     if osa["absent"] is None:
         return False
     expect.cannot_run(*osa["absent"])
