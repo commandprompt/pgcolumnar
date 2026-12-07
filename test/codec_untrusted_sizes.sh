@@ -145,7 +145,7 @@ peak() {
 	fi
 }
 
-check "premise: the generator wrote every file" "$GEN" "wrote 28 files"
+check "premise: the generator wrote every file" "$GEN" "wrote 31 files"
 check "premise: pyarrow reads every honest page as 0, 7, 14, 21" \
 	"$(for c in none snappy gzip zstd lz4_raw brotli; do printf '%s:%s ' "$c" "$(fact ok_$c pyarrow)"; done)" \
 	"none:0,7,14,21 snappy:0,7,14,21 gzip:0,7,14,21 zstd:0,7,14,21 lz4_raw:0,7,14,21 brotli:0,7,14,21 "
@@ -156,6 +156,20 @@ for c in none snappy gzip zstd lz4_raw brotli; do
 	check "an honest ${NAME[$c]} page reads as four values summing to 42" \
 		"$(err_of "$(rp ok_$c)")" "$(want ok_$c $c "ok 4|42")"
 done
+
+# ---- the ZSTD window (#2433's review, B1) -------------------------------------------
+# One frame of the 16 bytes in one raw block, three headers. Decoded into the page's
+# own buffer, none allocates a window; a decoder that keeps its own allocates the
+# window the frame names, 128 MiB for zstd_win27.
+check "premise: pyarrow reads the three hand-built ZSTD frames as 0, 7, 14, 21" \
+	"$(for f in zstd_size zstd_win10 zstd_win27; do printf '%s:%s ' "$f" "$(fact $f pyarrow)"; done)" \
+	"zstd_size:0,7,14,21 zstd_win10:0,7,14,21 zstd_win27:0,7,14,21 "
+check "a ZSTD page whose frame states its content size reads as four values summing to 42 without a 16 MB VmPeak" \
+	"$(peak VmPeak "$(rp zstd_size)" 16)" "$(want zstd_size zstd "ok 4|42") | under 16 MB"
+check "a ZSTD page whose frame states no content size and a 2^10 window reads as four values summing to 42 without a 16 MB VmPeak" \
+	"$(peak VmPeak "$(rp zstd_win10)" 16)" "$(want zstd_win10 zstd "ok 4|42") | under 16 MB"
+check "a ZSTD page whose frame states no content size and a 2^27 window reads as four values summing to 42 without a 16 MB VmPeak" \
+	"$(peak VmPeak "$(rp zstd_win27)" 16)" "$(want zstd_win27 zstd "ok 4|42") | under 16 MB"
 
 # ---- 2. SNAPPY's length varint ----------------------------------------------------
 for h in 3ffffff0 7fffffff ffffffff; do

@@ -29,6 +29,14 @@
 #   bomb_CODEC         usize 0x3FFFFFFE: the four values, then zeros to usize,
 #                      for gzip zstd brotli, by Python's zlib and pyarrow's
 #                      streaming compressors
+#   zstd_size          a ZSTD page of usize 16 whose frame, written here, states
+#                      its content size and holds the 16 bytes in one raw block
+#   zstd_win10         the same frame stating no content size and a window of
+#                      2^10 bytes
+#   zstd_win27         the same stating no content size and a window of 2^27:
+#                      a streaming decoder that keeps its own window allocates
+#                      the 128 MiB the frame names (#2433's review, B1); pyarrow
+#                      reads all three
 # AVRO. Each is an object container, codec null, sync 0x5a * 16.
 #   avro_empty_6m      empty record schema; one block claiming 6,000,000 entries
 #                      in 0 bytes
@@ -229,8 +237,26 @@ parquet("bomb_gzip", "gzip", MAXA - 1, g, zlib=inflated(g))
 for codec in ("zstd", "brotli"):
     parquet(f"bomb_{codec}", codec, MAXA - 1, stream_bomb(codec, MAXA - 1))
 
-for codec in ("snappy", "gzip", "zstd", "lz4_raw", "brotli", "none"):
-    name = f"ok_{codec}"
+
+
+def zstd_frame(window_log=None):
+    """one ZSTD frame of PLAIN in one raw block, no checksum: with window_log
+    None it is a single segment stating its 1-byte content size; otherwise it
+    states no content size and a window of 2^window_log"""
+    if window_log is None:
+        head = bytes([0x20, len(PLAIN)])
+    else:
+        head = bytes([0x00, (window_log - 10) << 3])
+    block = (len(PLAIN) << 3 | 1).to_bytes(3, "little")
+    return struct.pack("<I", 0xFD2FB528) + head + block + PLAIN
+
+
+parquet("zstd_size", "zstd", len(PLAIN), zstd_frame())
+parquet("zstd_win10", "zstd", len(PLAIN), zstd_frame(10))
+parquet("zstd_win27", "zstd", len(PLAIN), zstd_frame(27))
+
+for name in ["ok_" + c for c in ("snappy", "gzip", "zstd", "lz4_raw", "brotli", "none")] + \
+        ["zstd_size", "zstd_win10", "zstd_win27"]:
     try:
         import pyarrow.parquet as pq
         got = ",".join(str(v) for v in pq.read_table(f"{W}/{name}.parquet").column(0).to_pylist())

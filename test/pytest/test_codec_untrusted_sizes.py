@@ -263,7 +263,7 @@ def test_the_generator_wrote_every_untrusted_size_file(request, expect):
     cus = _ready(request, expect)
     if cus is None:
         return
-    expect.text(cus["gen"], "wrote 28 files", "premise: the generator wrote every file")
+    expect.text(cus["gen"], "wrote 31 files", "premise: the generator wrote every file")
 
 
 def test_pyarrow_reads_every_honest_page(request, expect):
@@ -291,6 +291,38 @@ def test_an_honest_page_reads(request, expect, codec):
         return
     expect.text(_err_of(cus["dsn"], _rp(cus, f"ok_{codec}")), _want(cus, f"ok_{codec}", codec, "ok 4|42"),
                 f"an honest {NAME[codec]} page reads as four values summing to 42")
+
+
+# ---- the ZSTD window (#2433's review, B1) -------------------------------------------
+# One frame of the 16 bytes in one raw block, three headers. Decoded into the page's
+# own buffer, none allocates a window; a decoder that keeps its own allocates the
+# window the frame names, 128 MiB for zstd_win27.
+ZSTD_FRAMES = ["zstd_size", "zstd_win10", "zstd_win27"]
+
+
+def test_pyarrow_reads_the_hand_built_zstd_frames(request, expect):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
+    expect.text("".join(f"{f}:{_fact(cus, f, 'pyarrow')} " for f in ZSTD_FRAMES),
+                "zstd_size:0,7,14,21 zstd_win10:0,7,14,21 zstd_win27:0,7,14,21 ",
+                "premise: pyarrow reads the three hand-built ZSTD frames as 0, 7, 14, 21")
+
+
+@pytest.mark.parametrize("frame, name", [
+    ("zstd_size", "a ZSTD page whose frame states its content size reads as four values summing to 42 "
+                  "without a 16 MB VmPeak"),
+    ("zstd_win10", "a ZSTD page whose frame states no content size and a 2^10 window reads as four values "
+                   "summing to 42 without a 16 MB VmPeak"),
+    ("zstd_win27", "a ZSTD page whose frame states no content size and a 2^27 window reads as four values "
+                   "summing to 42 without a 16 MB VmPeak"),
+])
+def test_a_zstd_page_decodes_without_the_window_its_frame_names(request, expect, frame, name):
+    cus = _ready(request, expect)
+    if cus is None:
+        return
+    expect.text(_peak(cus["dsn"], "VmPeak", _rp(cus, frame), 16),
+                _want(cus, frame, "zstd", "ok 4|42") + " | under 16 MB", name)
 
 
 # ---- 2. SNAPPY's length varint ------------------------------------------------------
