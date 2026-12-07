@@ -77,7 +77,13 @@ same budget as the #2371 row-identity buckets (`row_lock_buckets`, default
      - Gate free: release the gate. Done. The waiter kept its FIFO place (F).
      - Gate busy, so an escalator holds it: release the row's tag, wait at the
        gate holding nothing, and start again at step 1.
-3. Take the row's group pin in AccessShare (B1), counted in the budget.
+3. Take the row's group pin in AccessShare (B1). It counts once per distinct
+   group per transaction, through the lock manager's local count, not once per
+   row (N4).
+4. Check whether the row's group is retired, then read the marks (section 5).
+   Pin first, then check (D2). A rewrite that committed before the pin is seen
+   as retired. One that has not yet committed holds the pin, so the locker
+   waits for it.
 
 The gate is held only across a grant that does not wait. So one busy row never
 stalls the storage (G1), and never closes a cycle (G2). The race the gate exists
@@ -104,11 +110,21 @@ conditionally and returns `TM_WouldBlock` when it is busy. `NOWAIT` raises
 55P03 with heap's text, "could not obtain lock on row in relation …". Neither
 waits at the gate behind a busy row.
 
-## 4. Writers test the row tag and do not hold it
+## 4. Writers test the gate and the row tag, and hold neither
 
-`tuple_update` and `tuple_delete` mark the row, publish the mark (section 5),
-then take the row's tag in their mode and release it at once. So writes never
-count against the budget, and one large UPDATE never escalates.
+`tuple_update` and `tuple_delete` do this for each row (D1):
+
+1. Mark the row, and publish the mark (section 5).
+2. Take the storage's gate in the write's mode, and release it at once.
+3. Take the row's tag in the write's mode, and release it at once.
+
+So writes never count against the budget, and one large UPDATE never
+escalates. The gate comes first because a row locked past the budget is guarded
+only by the gate. Its escalator took the row's tag and released it at once. A
+writer that tested only the tag would pass an escalated `FOR UPDATE`. Arms:
+batch 2's escalated KeyShare against a DELETE, and B7. Measured on step 1: with
+the gate test removed, an UPDATE of a row a past-the-budget `FOR UPDATE` holds
+does not wait.
 
 - DELETE, a key-changing UPDATE and a partition-moving delete test in
   AccessExclusive. A non-key UPDATE tests in Exclusive.
@@ -129,6 +145,11 @@ is keyed by the full `RelFileLocator` and the row number. A miss decodes the key
 columns. With no key columns there is nothing to compare, and the UPDATE is
 non-key. The per-relation key bitmap is cached and reset on relcache
 invalidation. Measured cost: about 1.5% of a 1M-row non-key UPDATE.
+
+One case keeps the locator (N3): `TRUNCATE` of a table created in the same
+transaction truncates in place, and its row numbers restart. That is harmless.
+No other backend can see the table, so a wrong `key_updated` there affects only
+marks nobody else reads.
 
 ## 5. Marks other backends can read
 
@@ -184,6 +205,18 @@ xmax.
   #1's own record that are still in progress, and stores them all as #2's record.
   Either L's tag came before W's capture, so L is in the record, or L's read
   came after W's mark, so L follows the pointer.
+- **Reading the holders (D3).** `GetLockConflicts` returns virtual
+  transaction ids, and allocates an array sized by `MaxBackends` on every call.
+  So each vxid maps to its top xid with `ProcNumberGetTransactionIds` on PG 17
+  and later, and `BackendIdGetTransactionIds` on PG 15 and 16. For a prepared
+  transaction, `VirtualTransactionIdIsPreparedXact` holds, and
+  `localTransactionId` is the xid. A holder that ends between the two calls
+  drops out.
+- **The fast path (D3).** After the Exclusive test, the writer tries the tag
+  conditionally in AccessExclusive. Granted means nobody holds it, KeyShare
+  included, so there is no capture. Only a row with a KeyShare holder pays for
+  `GetLockConflicts`, and its array is freed per row. Measured cost to be
+  reported for a 1M-row non-key UPDATE.
 - **Only KeyShare holders are ever recorded.** A non-key update tests in
   Exclusive first, so Share and stronger holders have ended. A key update or a
   DELETE tests in AccessExclusive, so its record is always empty.
@@ -192,6 +225,29 @@ xmax.
   There is no walk, so a hot row costs the same as a cold one.
 - **Row-tag lockers take an xid,** as heap's `FOR KEY SHARE` does, so the record
   holds xids and a prepared locker is covered.
+
+## 6a. What xmax shows
+
+Agreed on #2095 on 2026-12-07, by heap's own rule. `heap_update` gives the new
+version the old version's raw `xmax` when a locker remains, and 0 otherwise.
+Upsert reads `xmax <> 0` only because `ExecOnConflictUpdate` locks the row
+first.
+
+- **The new version, in the slot and for RETURNING:** the current xid when this
+  transaction holds a lock on the old row. That is `LockHeldByMe` on the old
+  row's tag, or the gate held past the budget. Otherwise 0. That covers upsert
+  and `FOR UPDATE` then `UPDATE` with one test.
+- **Scans of a locked row show 0**, documented in `docs/limitations.md` beside
+  #2101. So do scans of an upserted row once its statement ends, and the
+  KeyShare lockers carried to a new version.
+- **The #2095 tripwire** in `system_columns` becomes a documented divergence,
+  with an arm pinning 0.
+- **The arm** in `system_columns` compares heap and pgcolumnar in four cases:
+  an upsert insert, an upsert update, `FOR UPDATE` then `UPDATE`, and a plain
+  `UPDATE`. In the last, both give 0.
+
+Measured with step 1 on PG 18, before this rule: an upsert that updated row 1
+returned `inserted` true on pgcolumnar and false on heap.
 
 ## 7. Storage changes
 
@@ -212,6 +268,16 @@ still open. Older rows read the new columns as empty.
   columns. A row appears only when the capture found a holder, so usually
   never. Rows whose holders have all ended are removed by the lazy VACUUM path.
 - The shared table's entries carry the same fields until the flush writes them.
+- `moved` means moved to another partition only. An online rewrite retires
+  groups and marks no row.
+
+**To measure in step 3 (P1).** A flush rewrites the forward arrays with the
+whole catalog row. That is 12 bytes per updated row, or about 1.8 MB TOASTed
+for a fully updated group of 150,000 rows. So N single-row UPDATE statements on one group
+could cost O(N × updated rows). Two cases, against today's bitmap-only flush:
+10,000 single-row UPDATE statements on one group, and one 1M-row non-key
+UPDATE. If the first grows quadratically, the forward pointers move to a side
+table keyed by (storage id, row number), like `row_lock_record`.
 
 ## 8. Online rewrites skip pinned groups (B1, R3)
 
@@ -236,15 +302,19 @@ commit, then gets `TM_Updated` as in section 1.
 ## 10. The order of the code
 
 Each step turns a named set of red arms green, in both harnesses, and is a
-commit of its own with its mutants run.
+commit of its own with its mutants run. The branch merges only whole, after
+step 7 (P2): between steps, row locks and upserts give results that today's
+0A000 does not.
 
 1. **Tags and the gate.** Classes 114 to 117, the mode mapping, the gate
-   protocol with fix (a) and F, the wait policies and the budget. Live rows only:
-   a row with any mark still raises 0A000. Green: the 4×4 matrix, NOWAIT, SKIP
+   protocol with fix (a) and F, the wait policies and the budget. Writers test
+   the gate and the tag (D1), every UPDATE as a key UPDATE until step 4. Live
+   rows only: a row with any mark still raises 0A000. Upsert of a live row
+   starts working here. Green: the 4×4 matrix, NOWAIT, SKIP
    LOCKED, Q8's queue, R1, R2, R3, G1, G2, F, N1, savepoints and 2PC.
 2. **The shared mark table and dirty reads.** The table, its setting and usage
    function, and the flush order. Then the overflow, aborts, the sweep and the
-   preload refusal. Writers publish, then test the tag. Results for marked rows. Green:
+   preload refusal. Writers publish before they test. Results for marked rows. Green:
    P's arms, items 1 to 4 and 1b, and B5 and R4's pinned cycles.
 3. **The storage changes.** The new columns and the record table, DELETE
    versus UPDATE versus move, and `TM_Invisible` from the command runs. Green:
@@ -255,7 +325,8 @@ commit of its own with its mutants run.
 5. **Rewrites and pins.** Group and storage pins in every rewrite path. Green:
    B1's two arms.
 6. **The unlocked callers.** Upsert, foreign keys, triggers and logical apply.
-   Green: `row_locking_apply` and the #2094, #2096 and #2098 arms.
+   The new version's `xmax` (section 6a). Green: `row_locking_apply`, the
+   #2094, #2096 and #2098 arms, and the `xmax` arm.
 7. **Docs.** `docs/limitations.md`: the READ COMMITTED rule, the classes, the
    escalation's false waits, the remaining deadlocks, and the cross-storage
    collisions.
