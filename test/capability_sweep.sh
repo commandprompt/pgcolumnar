@@ -511,5 +511,35 @@ check_text "the masked run of the twins adds no session failure the present run 
 	"$(printf '%s\n' "$tw_new_off" | grep -c .) new; masked exit: $tw_arc_seen" \
 	"0 new; masked exit: 0 or the present run's"
 
+# AND WHAT THE TWINS COULD NOT MEASURE IS NAMED (#2431). A test UNRUN in both runs is
+# compared by nothing above: it measured nothing either way. That is right for the
+# timing rows this sweep turns off itself, and wrong for anything the host happens
+# to lack. #2418 missed test_objstore_addressing.py that way: pgc-bucket.s3.local
+# did not resolve where it was written, all 26 tests went UNRUN in both runs, and
+# the sweep was green while blind to them. Only CI, which resolves the name, saw it.
+#
+# So every test the present run leaves UNRUN is listed by reason, and only the
+# reasons this sweep owns are accepted: PGC_SKIP_TIMING, which it sets, and the two
+# opt-in environments CI does not provide. Anything else fails by name. Selftest
+# 670 drives the verdict's cases.
+pgc_twin_unmeasured_verdict() {	# pgc_twin_unmeasured_verdict REASON -> accepted|refused
+	case "${1:-}" in
+		*PGC_SKIP_TIMING*|*PGC_S3_INTEGRATION_*|*PGC_RUN_OVER_1GB*) echo accepted ;;
+		*) echo refused ;;
+	esac
+}
+# reason<TAB>tests, one line per reason: each test counted once under its reason
+tw_unmeasured="$(awk -F'\t' '$4 == "UNRUN" { print $6 "\t" $1 }' "$tw_present" | LC_ALL=C sort -u |
+	awk -F'\t' '{ n[$1]++ } END { for (r in n) print r "\t" n[r] }' | LC_ALL=C sort)"
+tw_unmeasured_refused=""
+while IFS=$'\t' read -r _tu_r _tu_n; do
+	[ -n "$_tu_n" ] || continue
+	echo "-- unmeasured: $_tu_n test(s): $_tu_r"
+	[ "$(pgc_twin_unmeasured_verdict "$_tu_r")" = accepted ] ||
+		tw_unmeasured_refused="${tw_unmeasured_refused}${_tu_r}: ${_tu_n};"
+done <<< "$tw_unmeasured"
+check_text "every test the twins leave unmeasured is unrun for a reason this sweep accepts" \
+	"${tw_unmeasured_refused:-none}" "none"
+
 rm -rf "$SHIM" "$prime_log" "$TSHIM" "$TDUMP" "$tw_present" "$tw_absent" "$tw_plog" "$tw_alog"
 pgc_summary
