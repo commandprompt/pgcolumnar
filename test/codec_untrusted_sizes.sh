@@ -43,17 +43,22 @@
 #     since each now sets up its state before the buffer, and each must free it
 #     on that ERROR (palloc for zlib and brotli, PG_FINALLY for zstd's context).
 #     The limit is set from outside with prlimit(2) through Python;
-#   - CANCEL: a statement_timeout of seven tenths of one uncancelled read of a
+#   - CANCEL: a statement_timeout of three tenths of one uncancelled read of a
 #     page of 0x3FFFFFFE zeros ends the statement 57014 within an eighth of that
 #     read's time past the timeout. Both readings are taken back to back in this
 #     run and compared with each other, the shape lib.sh's check_ratio notes is
 #     safe on a loaded runner, so PGC_SKIP_TIMING does not apply, as it does not
 #     in avro_deflate or snappy_copies. The uncancelled read must take 120 ms or
-#     more, so a decode that cannot be cancelled (it ends about three tenths of
-#     the read past the timeout) misses the bound. LZ4_RAW has no such arm: its
-#     format expands at most 255 to 1, so a page of 1 GiB needs 4 MiB of file and
-#     decodes in about half a second, and the reader's check before every page
-#     bounds the wait at one such page. A raw LZ4 block cannot be decoded in
+#     more, so a decode that cannot be cancelled (it ends about seven tenths of
+#     the read past the timeout) misses the bound. Three tenths, not more: a
+#     statement ends a fixed cost past the timeout as well as its step, and at
+#     seven tenths CI's runners measured 40 to 113 ms even for GZIP and BROTLI,
+#     which check every 4 MiB, against an eighth of ZSTD's 650 ms read. An
+#     earlier timeout leaves less of the 1 GiB buffer touched to free, and
+#     more of the read for an uncancellable decode to overrun. LZ4_RAW has no
+#     such arm: its format expands at most 255 to 1, so a page of 1 GiB needs
+#     4 MiB of file and decodes in about half a second, and the reader's check
+#     before every page bounds the wait at one such page. A raw LZ4 block cannot be decoded in
 #     steps short of decoding it again from its start;
 #   - THE AVRO COUNT: a block may not claim more entries than it has bytes left.
 #     This holds for every schema, the empty record too: Avro lets an entry of a
@@ -311,7 +316,7 @@ for c in gzip zstd brotli; do
 	done
 	echo "-- one uncancelled read of bomb_$c, best of two: $T ms"
 	if pgc_is_number "$T"; then
-		TO=$((T * 7 / 10)); BOUND=$((T / 8))
+		TO=$((T * 3 / 10)); BOUND=$((T / 8))
 		LAT=""
 		for i in 1 2 3; do
 			r="$(timed "$SQL" "$TO")"

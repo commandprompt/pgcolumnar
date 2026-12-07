@@ -19,7 +19,7 @@ with resource.prlimit), reads a page of usize 0x3FFFFFFE 4000 times, each failin
 with the decoder's state set up, and grows under 2 MiB more than 4000 reads of an
 LZ4_RAW page of the same usize, which fail 53200 the same way but hold no decoder state,
 so what an out-of-memory ERROR itself costs a backend (about 20 MB over 4000 on CI's PG 17 and 18)
-cancels out. CANCEL: a statement_timeout of seven tenths of one uncancelled read of
+cancels out. CANCEL: a statement_timeout of three tenths of one uncancelled read of
 a page of 0x3FFFFFFE zeros ends the statement within an eighth of that read's time past
 the timeout, both measured back to back here, so PGC_SKIP_TIMING does not apply. LZ4_RAW
 has no cancel arm: its 255:1 bound and the reader's check before every page bound the
@@ -518,7 +518,7 @@ def cancel(cus):
 
 def _cancel(cus, codec):
     """One uncancelled read's time, the best of two, then up to three statement_timeouts
-    at seven tenths of it, as the shell measures them: (premise, cancel)."""
+    at three tenths of it, as the shell measures them: (premise, cancel)."""
     sql = _rp(cus, f"bomb_{codec}")
     t = None
     for _ in range(2):
@@ -529,7 +529,7 @@ def _cancel(cus, codec):
         t = ms if t is None else min(t, ms)
     print(f"-- one uncancelled read of bomb_{codec}, best of two: {t} ms")
     if isinstance(t, int):
-        to, bound = t * 7 // 10, t // 8
+        to, bound = t * 3 // 10, t // 8
         lat = None
         for _ in range(3):
             state, ms = _timed(cus["dsn"], sql, to)
