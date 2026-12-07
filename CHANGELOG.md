@@ -1174,7 +1174,9 @@ true until the next version shipped.
   through `palloc`. GZIP, BROTLI and ZSTD pages decoded in one call, so 1.6 kB
   of BROTLI bought 2.5 s that a `statement_timeout` could not stop; they now
   decode at most 4 MiB between interrupt checks, and the timeout lands within
-  about 10 ms. An Avro block's entry count sized and zeroed the entry array
+  about 10 ms. ZSTD decodes straight into the page's own buffer, so a frame's
+  stated window costs nothing: a 113-byte page stating a 2^27 window would
+  otherwise reserve 128 MiB per read. An Avro block's entry count sized and zeroed the entry array
   before any entry decoded, so a 144-byte manifest claiming six million entries
   reached 1 GB of memory and 6.5 million failed XX000. A block may now claim no
   more entries than it has bytes left (XX001), a manifest of more entries than
