@@ -484,6 +484,7 @@ behaviour, the source of that number is named.
 - [436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS](#436-test_objstore_web_identitypy-s3-credentials-from-a-web-identity-token-through-sts)
 - [437. test_row_locking.py: row locks on a columnar table give heap's results](#437-test_row_lockingpy-row-locks-on-a-columnar-table-give-heaps-results)
 - [438. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones](#438-test_row_locking_concpy-row-locks-under-concurrency-give-heaps-results-or-the-designs-documented-ones)
+- [439. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table](#439-test_row_locking_applypy-logical-replication-applies-update-and-delete-to-a-columnar-table)
 
 ## 1. How to read a test in here
 
@@ -19055,3 +19056,28 @@ Removal proof: on main, PG 18, both harnesses with the same names, 17 pass and 1
 | `test_ups` | the same on pgcolumnar: 40P01, documented |
 | `test_esc_heap_control` | the escalator's cycle on heap: no deadlock |
 | `test_esc` | the same on pgcolumnar: 40P01, documented |
+
+## 439. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table
+
+The twin of `test/row_locking_apply.sh`, with the same 22 check names (#2095 batch 3). The apply worker locks each row it updates or deletes, and on main pgcolumnar refuses every row lock. So on main, a subscription that carries UPDATE or DELETE stops at its first one. It runs two private clusters: a heap publisher, and a subscriber with each table twice, as heap and as pgcolumnar in row groups of 1000. Each access method has its own subscription, so a columnar apply that stops cannot stall the heap controls. A check compares an md5 of every row on the two sides.
+
+The arms cover an applied non-key UPDATE, DELETE and key UPDATE across two row groups, and two UPDATEs of one row in one transaction. They cover REPLICA IDENTITY FULL with no index, so the apply worker scans for the row. They cover the apply worker waiting for a local FOR UPDATE. One arm truncates and reloads a table, then applies a key UPDATE. The apply worker makes that change without the executor's fetch of the old version, so a row cache keyed without the relfilenode would hit there. The last arm applies an UPDATE of a row the subscriber deleted, which is skipped, as on heap.
+
+Removal proof: on main, PG 18, both harnesses with the same names, 13 pass and 9 fail. Every heap control passes, with the four premises and the crash check. Every pgcolumnar check fails: its rows never change, and the log holds the apply error. The ledger records main's module as their mutant.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_apply_premise_logical` | the publisher has logical decoding on |
+| `test_apply_premise_subscriber` | the subscriber answers, with pgcolumnar loaded |
+| `test_apply_premise_synced` | the initial sync copied 3000 rows into all 16 tables |
+| `test_apply_premise_groups` | each columnar table on the subscriber holds three row groups |
+| `test_apply_heap_control` | each of the six DML arms reaches the heap mirror |
+| `test_apply_pgcolumnar` | each of the six DML arms reaches the columnar mirror |
+| `test_apply_lock_heap_control` | on heap, the apply worker waits for a local FOR UPDATE, then applies |
+| `test_apply_lock` | the same on pgcolumnar |
+| `test_apply_miss_heap_control` | on heap, an UPDATE of a deleted row is skipped and the next INSERT arrives |
+| `test_apply_miss` | the same on pgcolumnar |
+| `test_apply_no_error` | the subscriber's log holds no apply error |
+| `test_apply_no_crash` | no backend on the subscriber was terminated by a signal |

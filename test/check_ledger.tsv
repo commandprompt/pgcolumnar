@@ -12606,6 +12606,28 @@ row_locking	row_locking	no backend was terminated by a signal	15;16;17;18;19	nev
 row_locking	row_locking	pg_advisory_unlock_all() leaves a row lock held	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
 row_locking	row_locking	premise: the fixture holds 3000 rows in three row groups of 1000	15;16;17;18;19	never	-
 row_locking	row_locking	recluster skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_apply	row_locking_apply	after TRUNCATE and a reload, an applied key UPDATE changes the right row	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_apply	row_locking_apply	an applied DELETE of rows in two row groups reaches the subscriber	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_apply	row_locking_apply	an applied UPDATE of a row the subscriber deleted is skipped, and the next INSERT arrives	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_apply	row_locking_apply	an applied key UPDATE reaches the subscriber	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_apply	row_locking_apply	an applied non-key UPDATE of rows in two row groups reaches the subscriber	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_apply	row_locking_apply	heap control: after TRUNCATE and a reload, an applied key UPDATE changes the right row	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	heap control: an applied DELETE of rows in two row groups reaches the subscriber	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	heap control: an applied UPDATE of a row the subscriber deleted is skipped, and the next INSERT arrives	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	heap control: an applied key UPDATE reaches the subscriber	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	heap control: an applied non-key UPDATE of rows in two row groups reaches the subscriber	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	heap control: the apply worker waits for a subscriber session's FOR UPDATE, then applies the UPDATE	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	heap control: two UPDATEs of one row in one transaction reach the subscriber	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	heap control: with REPLICA IDENTITY FULL and no index, an applied UPDATE and DELETE reach the subscriber	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	no backend was terminated by a signal on the subscriber	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	premise: each columnar table on the subscriber holds three row groups	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	premise: the initial sync copied 3000 rows into every table, heap and columnar	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	premise: the publisher has logical decoding on	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	premise: the subscriber cluster answers, with pgcolumnar loaded	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	the apply worker waits for a subscriber session's FOR UPDATE, then applies the UPDATE	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_apply	row_locking_apply	the columnar subscription logged no apply error	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_apply	row_locking_apply	two UPDATEs of one row in one transaction reach the subscriber	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_apply	row_locking_apply	with REPLICA IDENTITY FULL and no index, an applied UPDATE and DELETE reach the subscriber	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
 row_locking_conc	row_locking_conc	8 workers locking one hot row for 10 s: no wait is longer than 3 times heap's longest, or 100 ms	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
 row_locking_conc	row_locking_conc	FOR SHARE waits for a statement still running that already updated the row, and gets 40001 at REPEATABLE READ once it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
 row_locking_conc	row_locking_conc	FOR UPDATE of every row of 64 partitions of 20 row groups holds at most 1500 lock-table entries	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000

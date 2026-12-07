@@ -361,6 +361,7 @@ SUITES=(
 	row_group_merge
 	row_lock_table
 	row_locking
+	row_locking_apply
 	row_locking_conc
 	row_number_giveback
 	row_triggers
