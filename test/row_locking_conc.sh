@@ -211,17 +211,18 @@ asleep() {
 }
 # SLEEPUP T LO HI SECS: one statement that updates rows LO..HI, then sleeps
 SLEEPUP="WITH u AS (UPDATE %s SET v = 5 WHERE id BETWEEN %d AND %d RETURNING 1), n AS (SELECT count(*) AS c FROM u) SELECT c, pg_sleep(%d) FROM n;"
+SLEEPDEL="WITH u AS (DELETE FROM %s WHERE id BETWEEN %d AND %d RETURNING 1), n AS (SELECT count(*) AS c FROM u) SELECT c, pg_sleep(%d) FROM n;"
 # napscen AM ROW ASQL APRE [LO HI]: W updates LO..HI in a sleeping statement, then
 # rolls back (commits when APRE is set, so a REPEATABLE READ a sees the update).
 # -> "<a's wait>|<a's outcome>|<the row>"
 napscen() {
-	local am="$1" row="$2" asql="$3" apre="$4" lo="${5:-1}" hi="${6:-100}" t w out end=ROLLBACK
+	local am="$1" row="$2" asql="$3" apre="$4" lo="${5:-1}" hi="${6:-100}" wfmt="${7:-$SLEEPUP}" t w out end=ROLLBACK
 	t="n${N}_${am:0:1}"
 	fresh "$t" "$am"
 	send a "ROLLBACK;"
 	[ -n "$apre" ] && { send a "${apre//%s/$t}"; end=COMMIT; }
 	sess_sync a "np$N" >/dev/null
-	bgw "w$N" "BEGIN; $(printf "$SLEEPUP" "$t" "$lo" "$hi" 4) $end;"
+	bgw "w$N" "BEGIN; $(printf "$wfmt" "$t" "$lo" "$hi" 4) $end;"
 	w="$(asleep "w$N")"
 	[ "$w" = yes ] || { wait "${BGW[w$N]}"; echo "the writer never slept: $(head -1 "$W/bg_w$N.out")"; return; }
 	send a "\\echo <<a$N>>"
@@ -249,6 +250,11 @@ OVN0="$(q "SELECT overflow_flushes FROM pgcolumnar.row_lock_mark_usage()")"
 both1 "with the unflushed-marks table at 16 entries, FOR SHARE on row 90 waits for a running statement that updated 100 rows" \
 	"waits|ok:0|1:0" napscen 90 "SELECT v FROM %s WHERE id = 90 FOR SHARE;" ""
 OVN1="$(q "SELECT overflow_flushes FROM pgcolumnar.row_lock_mark_usage()")"
+# D: a DELETE still running when the locker arrives has its kind in the shared
+# table, so the locker can tell it from an UPDATE: once it commits, the READ
+# COMMITTED FOR UPDATE returns nothing, as on heap, not 40001.
+both1 "FOR UPDATE waits for a statement still running that already deleted the row, and returns nothing once it commits" \
+	"waits|ok|0:-1" napscen 1 "SELECT v FROM %s WHERE id = 1 FOR UPDATE;" "BEGIN;" 1 100 "$SLEEPDEL"
 # The heap and pgcolumnar arms both ran between the two readings; only pgcolumnar
 # writes marks. Without an overflow, the arm above proves nothing about a full table.
 check "the 100-row writer of that arm overflowed the 16-entry table at least once" \
@@ -285,7 +291,30 @@ q_state() {
 		-qAtX -v VERBOSITY=sqlstate -c "$1" 2>&1)"
 	if grep -q '^ERROR' <<<"$out"; then sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1; else echo ok; fi
 }
+# skiprel AM (E): a writer holds row 1. B's FOR UPDATE SKIP LOCKED over rows 1..3
+# passes it and stays open. The writer rolls back. A NOWAIT on row 1 must then
+# succeed: B never took it. -> "skipped=<B's count> after=<the NOWAIT's outcome>"
+skiprel() {
+	local am="$1" t r bo
+	t="sk${N}_${am:0:1}"
+	fresh "$t" "$am"
+	send b "ROLLBACK;"
+	sess_sync b "bp$N" >/dev/null
+	bgw "s$N" "BEGIN; UPDATE $t SET v = 5 WHERE id = 1; SELECT pg_sleep(2); ROLLBACK;"
+	[ "$(asleep "s$N")" = yes ] || { wait "${BGW[s$N]}"; echo "the writer never slept: $(head -1 "$W/bg_s$N.out")"; return; }
+	send b "\\echo <<b$N>>"
+	send b "BEGIN; SELECT count(*) FROM (SELECT id FROM $t WHERE id <= 3 FOR UPDATE SKIP LOCKED) s;"
+	sess_sync b "bs$N" >/dev/null
+	bo="$(since b "b$N")"
+	wait "${BGW[s$N]}"
+	r="$(q_state "SELECT v FROM $t WHERE id = 1 FOR UPDATE NOWAIT")"
+	send b "ROLLBACK;"
+	sess_sync b "be$N" >/dev/null
+	echo "skipped=$bo after=$r"
+}
 OVQ="SELECT overflow_flushes FROM pgcolumnar.row_lock_mark_usage()"
+both1 "a row SKIP LOCKED passed over while a writer held it is not left locked: NOWAIT takes it once the writer rolls back" \
+	"skipped=ok:2 after=ok" skiprel
 both1 "with another writer's 16 marks filling the table, FOR SHARE NOWAIT on a second writer's row of another table is refused (55P03)" \
 	"55P03" twowriters
 check "writer Y's 16 marks fill the 16-entry table, and writer X's mark overflows it once" \

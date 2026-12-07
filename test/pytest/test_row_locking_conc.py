@@ -28,6 +28,8 @@ U1 = rl1.U1
 RR = rl1.RR
 SLEEPUP = ("WITH u AS (UPDATE {t} SET v = 5 WHERE id BETWEEN {lo} AND {hi} RETURNING 1), "
            "n AS (SELECT count(*) AS c FROM u) SELECT c, pg_sleep({s}) FROM n;")
+SLEEPDEL = ("WITH u AS (DELETE FROM {t} WHERE id BETWEEN {lo} AND {hi} RETURNING 1), "
+            "n AS (SELECT count(*) AS c FROM u) SELECT c, pg_sleep({s}) FROM n;")
 HOT = """
 CREATE OR REPLACE PROCEDURE rl_hot(t regclass, worker int) LANGUAGE plpgsql AS $$
 DECLARE t0 timestamptz; w float8; mx float8 := 0; stop timestamptz := clock_timestamp() + interval '10 s';
@@ -50,6 +52,9 @@ NAP = [
      "waits|40001|1:5", "waits|40001|1:5"),
     ("nap90", "with the unflushed-marks table at 16 entries, FOR SHARE on row 90 waits for a running statement that updated 100 rows",
      "waits|ok:0|1:0", "waits|ok:0|1:0"),
+    # D: a running DELETE's kind is in the shared table, so the locker answers as heap does
+    ("napdel", "FOR UPDATE waits for a statement still running that already deleted the row, and returns nothing once it commits",
+     "waits|ok|0:-1", "waits|ok|0:-1"),
 ]
 R1B = "INSERT INTO {t}_c SELECT g % 1500 + 1 FROM generate_series(1, 3000) g;"
 ROW1400 = "SELECT count(*) || ':' || coalesce(min(v), -1) FROM {t} WHERE id = 1400"
@@ -143,7 +148,7 @@ def _asleep(dsn, name, seconds=15):
     return False
 
 
-def _nap(dsn, t, am, row, asql, apre, lo=1, hi=100):
+def _nap(dsn, t, am, row, asql, apre, lo=1, hi=100, writer=None):
     rl1._fresh(dsn, t, am)
     a = psycopg.connect(dsn, autocommit=True)
     watch = psycopg.connect(dsn, autocommit=True)
@@ -152,7 +157,7 @@ def _nap(dsn, t, am, row, asql, apre, lo=1, hi=100):
         if apre:
             a.execute(apre.format(t=t))
         errs = {}
-        w = _bg(dsn, t, [SLEEPUP.format(t=t, lo=lo, hi=hi, s=4), "COMMIT" if apre else "ROLLBACK"], errs)
+        w = _bg(dsn, t, [(writer or SLEEPUP).format(t=t, lo=lo, hi=hi, s=4), "COMMIT" if apre else "ROLLBACK"], errs)
         if not _asleep(dsn, t):
             w.join(60)
             return f"the writer never slept: {errs.get(t, '')}"
@@ -263,6 +268,28 @@ def _subrb(dsn, t, am):
         USAGE["sb"] = rl1._read(dsn, "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")
     w.join(60)
     return r
+
+
+def _skiprel(dsn, t, am):
+    """A writer holds row 1; b's SKIP LOCKED over rows 1..3 passes it and stays open; the
+    writer rolls back; NOWAIT on row 1 -> "skipped=<b's count> after=<the NOWAIT's outcome>" """
+    rl1._fresh(dsn, t, am)
+    errs = {}
+    w = _bg(dsn, t, [f"UPDATE {t} SET v = 5 WHERE id = 1", "SELECT pg_sleep(2)", "ROLLBACK"], errs)
+    if not _asleep(dsn, t):
+        w.join(60)
+        return f"the writer never slept: {errs.get(t, '')}"
+    with psycopg.connect(dsn, autocommit=True) as b:
+        b.execute("SET statement_timeout = '30s'")
+        b.execute("BEGIN")
+        try:
+            bo = rl1._outcome(b.execute(f"SELECT count(*) FROM (SELECT id FROM {t} WHERE id <= 3 FOR UPDATE SKIP LOCKED) s"))
+        except psycopg.Error as exc:
+            bo = rl1._err(exc)
+        w.join(60)
+        r = _state(dsn, f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE NOWAIT")
+        b.execute("ROLLBACK")
+    return f"skipped={bo} after={r}"
 
 
 def _stmtflush(dsn):
@@ -437,11 +464,16 @@ def rlc(pgc_cluster):
                                         "WHERE name = 'pgcolumnar.row_lock_marks'), 'no setting')")
         ovq = "SELECT overflow_flushes FROM pgcolumnar.row_lock_mark_usage()"
         for key, _n, _eh, _ec in NAP:
-            row, asql, apre = (1, f"{LK} FOR SHARE;", RR) if key == "nap1" else \
-                (90, "SELECT v FROM {t} WHERE id = 90 FOR SHARE;", "")
+            writer = None
+            if key == "nap1":
+                row, asql, apre = 1, f"{LK} FOR SHARE;", RR
+            elif key == "napdel":
+                row, asql, apre, writer = 1, f"{LK} FOR UPDATE;", "BEGIN", SLEEPDEL
+            else:
+                row, asql, apre = 90, "SELECT v FROM {t} WHERE id = 90 FOR SHARE;", ""
             ov0 = rl1._read(dsn, ovq)
             for am in ("heap", "pgcolumnar"):
-                r[(key, am)] = _nap(dsn, f"{key}_{am[0]}", am, row, asql, apre)
+                r[(key, am)] = _nap(dsn, f"{key}_{am[0]}", am, row, asql, apre, writer=writer)
             if key == "nap90":
                 ov1 = rl1._read(dsn, ovq)
                 d = int(ov1 or 0) - int(ov0 or 0)
@@ -457,6 +489,8 @@ def rlc(pgc_cluster):
             r[("dirty", am)] = _dirty(dsn, f"dr_{am[0]}", am)
             r[("subrb", am)] = _subrb(dsn, f"sb_{am[0]}", am)
         r["subrb_used"] = USAGE.get("sb", "not measured")
+        for am in ("heap", "pgcolumnar"):
+            r[("skiprel", am)] = _skiprel(dsn, f"sk_{am[0]}", am)
         for key, _n, _eh, _ec, kind, bsql, bend, asql, opt in SCEN:
             for am in ("heap", "pgcolumnar"):
                 r[(key, am)] = rl1._scenario(dsn, f"{key}_{am[0]}", am, kind, bsql, bend, asql, opt)
@@ -568,6 +602,16 @@ def test_esc_rewrite(rlc, expect):
 def test_reclaim(rlc, expect):
     expect.text(rlc["reclaim"], "in use=10 overflows=0",
                 "a writer terminated mid-statement leaves no lasting entries: the next writer's 10 marks fit with no overflow flush")
+
+
+def test_skiprel_heap_control(rlc, expect):
+    expect.text(rlc[("skiprel", "heap")], "skipped=ok:2 after=ok",
+                "heap control: a row SKIP LOCKED passed over while a writer held it is not left locked: NOWAIT takes it once the writer rolls back")
+
+
+def test_skiprel(rlc, expect):
+    expect.text(rlc[("skiprel", "pgcolumnar")], "skipped=ok:2 after=ok",
+                "a row SKIP LOCKED passed over while a writer held it is not left locked: NOWAIT takes it once the writer rolls back")
 
 
 def test_reclaim_gone(rlc, expect):
