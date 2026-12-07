@@ -560,6 +560,43 @@ check "a later cancelled parallel export in the same session lists no uploads: t
 	"$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\):.*/\1/p' "$PGC_WORKDIR/sticky.out" | tr '\n' ' ')listings in the second=$(( l2 - l1 ))" \
 	"57014 57014 listings in the second=0"
 
+# ---- a cleanup listing that fails still clears its source (#2436) --------------
+# The arm above, but the first cleanup's listing answers 500, so that cleanup ends
+# in an error. Its source must be cleared on that path too (the PG_FINALLY in
+# os_sink_abort_unanswered): the parallel export's listing then finds nothing
+# cached and sends nothing. A source left set points at the freed sink handle,
+# and a cassert build traps it (SRCERR, #2427 review). "first listings" counts the
+# failed listings, so the arm cannot pass without reaching the error path.
+start_s3 srcerr 0
+start_sts srcerr --expires-in 30 --stop-after 3600
+webid "$S3_srcerr" "$STS_srcerr"
+echo 9 > "$PGC_WORKDIR/s3data/__uploads_delay__"
+echo 500 > "$PGC_WORKDIR/s3data/__list_uploads_status__"
+( env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA <<SQLEOF > "$PGC_WORKDIR/srcerr.out" 2>&1
+\\set VERBOSITY verbose
+SET pgcolumnar.objstore_part_size = 1048576;
+SET statement_timeout = '8s';
+SELECT pgcolumnar.export_parquet('sr_src', 's3://$BUCKET/out/srcerr1.parquet');
+SET statement_timeout = '30s';
+SELECT pg_sleep(6);
+RESET pgcolumnar.objstore_part_size;
+SET statement_timeout = '7s';
+SELECT pgcolumnar.parallel_export_parquet('sr_src', 's3://$BUCKET/out/srcerr2', 4);
+SQLEOF
+) &
+SRCERR_PID=$!
+for _ in $(seq 1 300); do grep -q '^ERROR:' "$PGC_WORKDIR/srcerr.out" 2>/dev/null && break; sleep 0.1; done
+rm -f "$PGC_WORKDIR/s3data/__uploads_delay__" "$PGC_WORKDIR/s3data/__list_uploads_status__"
+l1="$(grep -c '^GET .*uploads' "$PGC_WORKDIR/s3_srcerr.log")"
+echo 30 > "$PGC_WORKDIR/s3data/__put_delay__"
+wait "$SRCERR_PID"
+l2="$(grep -c '^GET .*uploads' "$PGC_WORKDIR/s3_srcerr.log")"
+sleep 25
+rm -f "$PGC_WORKDIR/s3data/__put_delay__"
+check "after a cleanup whose listing failed, a later cancelled parallel export in the same session lists no uploads" \
+	"$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\):.*/\1/p' "$PGC_WORKDIR/srcerr.out" | tr '\n' ' ')first listings=$l1 listings in the second=$(( l2 - l1 ))" \
+	"57014 57014 first listings=1 listings in the second=0"
+
 check "no backend died in this suite" \
 	"$(( $(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null) - CRASHES_BEFORE ))" "0"
 pgc_summary
