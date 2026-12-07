@@ -13,10 +13,14 @@ ONE THREAD ORDERS EVERY STEP: the racer's connection takes its snapshot, a secon
 moves the rows, and only then does the racer insert. The shell needs an advisory-lock gate for
 the same order; here it is the program order. ON A PRIVATE DATABASE, plus a private cluster
 for the wraparound arm.
+
+An UPDATE of a moved row on a table with a unique index fails with 40001, not 23505 (#2441):
+there the racer waits at a gate inside its statement, so a thread runs it.
 """
 import pathlib
 import shutil
 import tempfile
+import threading
 import time
 
 import psycopg
@@ -289,6 +293,131 @@ def _others(dsn, r):
         conn.execute("COMMIT")
 
 
+GATE = "(SELECT pg_advisory_lock_shared(2441)) IS NOT NULL"
+UPD7 = "UPDATE {t} SET v = v + 1 WHERE id = 7 AND " + GATE
+
+
+def _gated(dsn, waits, iso, racer_sql, between):
+    """The racer's statement takes its snapshot and waits at a gate INSIDE the statement (an
+    InitPlan taking a shared advisory lock the gate connection holds); each statement of
+    `between` runs on its own connection; then the gate opens. -> "ok" or the racer's
+    SQLSTATE. Appends to `waits` whether the racer was seen waiting at the gate. A thread
+    runs the racer, because the gate holds it inside one statement."""
+    gate = psycopg.connect(dsn, autocommit=True)
+    racer = psycopg.connect(dsn, autocommit=True)
+    out = {}
+
+    def run():
+        try:
+            racer.execute(f"BEGIN ISOLATION LEVEL {iso}")
+            racer.execute(racer_sql)
+            racer.execute("COMMIT")
+            out["got"] = "ok"
+        except psycopg.Error as exc:
+            racer.rollback()
+            out["got"] = exc.sqlstate or query_error(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
+
+    try:
+        gate.execute("SELECT pg_advisory_lock(2441)")
+        th = threading.Thread(target=run)
+        th.start()
+        waited = False
+        for _ in range(300):
+            if _one(dsn, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+                         f"AND pid = {racer.info.backend_pid}") == "1":
+                waited = True
+                break
+            time.sleep(0.1)
+        waits.append(waited)
+        for sql in between:
+            _run(dsn, sql)
+        gate.close()
+        th.join(60)
+        return out.get("got", "racer did not finish")
+    finally:
+        gate.close()
+        racer.close()
+
+
+def _txn_of(dsn, sqls):
+    """Run `sqls` on one connection in order. -> "ok" or the SQLSTATE of the first error."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        try:
+            for sql in sqls:
+                conn.execute(sql)
+            return "ok"
+        except psycopg.Error as exc:
+            return exc.sqlstate or query_error(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
+
+
+def _rowk(dsn, t, k):
+    return _one(dsn, f"SELECT count(*) || ':' || min(v) FROM {t} WHERE id = {k}")
+
+
+def _plain(dsn, t):
+    """fresh's rows under a non-unique index."""
+    _run(dsn, f"DROP TABLE IF EXISTS {t}", f"CREATE TABLE {t} (id int, v int) USING pgcolumnar",
+         f"CREATE INDEX ON {t} (id)", f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 100) g",
+         f"DELETE FROM {t} WHERE id > 60")
+
+
+def _moved_writes(dsn, r):
+    """An UPDATE or DELETE of a row a concurrent rewrite moved (#2441), and the rows the
+    writer's own transaction wrote, which must not be mistaken for moved ones."""
+    waits = []
+    for iso in ("READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"):
+        t = "uu_" + iso.split()[0].lower()
+        _fresh(dsn, t, "pgcolumnar")
+        c0 = _one(dsn, f"SELECT ctid FROM {t} WHERE id = 7")
+        got = _gated(dsn, waits, iso, UPD7.format(t=t), [_rewrite_of("pgcolumnar", "compact", t)])
+        if iso == "REPEATABLE READ":
+            r["upd moved"] = ("moved" if c0 and _one(dsn, f"SELECT ctid FROM {t} WHERE id = 7") != c0
+                              else f"not moved: {c0}")
+        r[("upd", iso)] = f"{got}|{_rowk(dsn, t, 7)}"
+    _fresh(dsn, "uu_rl", "pgcolumnar")
+    r["upd recluster"] = (_gated(dsn, waits, "REPEATABLE READ", UPD7.format(t="uu_rl"),
+                                 [_rewrite_of("pgcolumnar", "recluster", "uu_rl")]) + "|" + _rowk(dsn, "uu_rl", 7))
+    _fresh(dsn, "ud", "pgcolumnar")
+    r["del unique"] = (_gated(dsn, waits, "REPEATABLE READ", "DELETE FROM ud WHERE id = 7 AND " + GATE,
+                              [_rewrite_of("pgcolumnar", "compact", "ud")]) + "|" + _rowk(dsn, "ud", 7))
+    _plain(dsn, "un")
+    r["upd plain"] = (_gated(dsn, waits, "REPEATABLE READ", UPD7.format(t="un"),
+                             [_rewrite_of("pgcolumnar", "compact", "un")]) + "|" + _rowk(dsn, "un", 7))
+    _run(dsn, "DROP TABLE IF EXISTS up",
+         "CREATE TABLE up (k int, id int, v int, PRIMARY KEY (k, id)) PARTITION BY LIST (k)",
+         "CREATE TABLE up1 PARTITION OF up FOR VALUES IN (1) USING pgcolumnar",
+         "CREATE TABLE up2 PARTITION OF up FOR VALUES IN (2) USING pgcolumnar",
+         "INSERT INTO up SELECT 1, g, g FROM generate_series(1, 100) g", "DELETE FROM up WHERE id > 60")
+    r["upd partition"] = (_gated(dsn, waits, "REPEATABLE READ", "UPDATE up SET k = 2 WHERE id = 7 AND " + GATE,
+                                 [_rewrite_of("pgcolumnar", "compact", "up1")])
+                          + "|" + _one(dsn, "SELECT string_agg(k || '/' || id, ',') FROM up WHERE id = 7"))
+    _fresh(dsn, "u0", "pgcolumnar")
+    r["upd no rewrite"] = (_gated(dsn, waits, "REPEATABLE READ", UPD7.format(t="u0"), ["SELECT 1"])
+                           + "|" + _rowk(dsn, "u0", 7))
+    r["gate waits"] = f"{sum(1 for w in waits if w)}/{len(waits)}"
+
+    _fresh(dsn, "n1", "pgcolumnar")
+    r["own insert"] = (_txn_of(dsn, ["BEGIN", "INSERT INTO n1 VALUES (500, 1)",
+                                     "UPDATE n1 SET v = 2 WHERE id = 500", "COMMIT"]) + "|" + _rowk(dsn, "n1", 500))
+    _fresh(dsn, "n2", "pgcolumnar")
+    r["own twice"] = (_txn_of(dsn, ["BEGIN", "UPDATE n2 SET v = v + 1 WHERE id = 7",
+                                    "UPDATE n2 SET v = v + 1 WHERE id = 7", "COMMIT"]) + "|" + _rowk(dsn, "n2", 7))
+    _fresh(dsn, "n3", "pgcolumnar")
+    r["own rewrite"] = (_txn_of(dsn, ["BEGIN", _rewrite_of("pgcolumnar", "compact", "n3"),
+                                      "UPDATE n3 SET v = v + 1 WHERE id = 7", "COMMIT"]) + "|" + _rowk(dsn, "n3", 7))
+    _fresh(dsn, "n4", "pgcolumnar")
+    _run(dsn, "CREATE FUNCTION n4_bump() RETURNS trigger LANGUAGE plpgsql AS $f$ "
+              "BEGIN UPDATE n4 SET v = v + 1000 WHERE id = NEW.id; RETURN NEW; END $f$",
+         "CREATE TRIGGER n4_bump AFTER INSERT ON n4 FOR EACH ROW WHEN (NEW.id = 600) EXECUTE FUNCTION n4_bump()")
+    r["own trigger"] = _txn_of(dsn, ["INSERT INTO n4 VALUES (600, 1)"]) + "|" + _rowk(dsn, "n4", 600)
+    _fresh(dsn, "n5", "pgcolumnar")
+    r["own savepoint"] = (_txn_of(dsn, ["BEGIN", "SAVEPOINT s", "INSERT INTO n5 VALUES (700, 1)", "RELEASE s",
+                                        "UPDATE n5 SET v = 2 WHERE id = 700", "COMMIT"]) + "|" + _rowk(dsn, "n5", 700))
+    _fresh(dsn, "n6", "pgcolumnar")
+    _run(dsn, _rewrite_of("pgcolumnar", "compact", "n6"))
+    r["after commit"] = _txn_of(dsn, ["UPDATE n6 SET v = v + 1 WHERE id = 7"]) + "|" + _rowk(dsn, "n6", 7)
+
+
 def _wraparound(pgc_cluster, r):
     """A private cluster 32768 xids before the 32-bit xid wraps, as the shell's."""
     from pgc_cluster import Cluster, pick_port, _asroot
@@ -356,6 +485,7 @@ def mr(pgc_cluster):
         _kept_rows(dsn, r)
         _merge_small_groups(dsn, r)
         _others(dsn, r)
+        _moved_writes(dsn, r)
         _wraparound(pgc_cluster, r)
         yield r
     finally:
@@ -496,6 +626,79 @@ def test_frozen_sources_skip(mr, expect):
 def test_deleted_after_rewrite_ends_as_heap(mr, expect):
     expect.text(mr[("deleted", "pgcolumnar")], mr[("deleted", "heap")],
                 "a row deleted after the rewrite: DO NOTHING ends as on heap")
+
+
+# ---- an UPDATE or DELETE of a row a concurrent rewrite moved (#2441) -----------------------
+
+def test_compact_rewrite_moved_row_seven(mr, expect):
+    expect.text(mr["upd moved"], "moved",
+                "premise (#2441): compact_rewrite moved row 7 of the unique-indexed table to a new row number")
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"])
+def test_update_of_a_moved_row_with_a_unique_index_fails_40001(mr, expect, iso):
+    expect.text(mr[("upd", iso)], "40001|1:7",
+                f"{iso}: an UPDATE of a row a concurrent compact_rewrite moved fails with 40001, not 23505, on a table with a unique index")
+
+
+def test_update_of_a_row_recluster_moved_with_a_unique_index_fails_40001(mr, expect):
+    expect.text(mr["upd recluster"], "40001|1:7",
+                "REPEATABLE READ: an UPDATE of a row a concurrent recluster moved fails with 40001, not 23505, on a table with a unique index")
+
+
+def test_delete_of_a_moved_row_with_a_unique_index_fails_40001(mr, expect):
+    expect.text(mr["del unique"], "40001|1:7",
+                "REPEATABLE READ: a DELETE of a row a concurrent compact_rewrite moved fails with 40001 on a table with a unique index")
+
+
+def test_update_of_a_moved_row_with_a_non_unique_index_fails_40001(mr, expect):
+    expect.text(mr["upd plain"], "40001|1:7",
+                "REPEATABLE READ: an UPDATE of a row a concurrent compact_rewrite moved fails with 40001 on a table with a non-unique index")
+
+
+def test_update_moving_a_moved_row_to_another_partition_fails_40001(mr, expect):
+    expect.text(mr["upd partition"], "40001|1/7",
+                "REPEATABLE READ: an UPDATE moving a row a concurrent compact_rewrite moved to another partition fails with 40001")
+
+
+def test_update_with_no_rewrite_while_it_waited_commits(mr, expect):
+    expect.text(mr["upd no rewrite"], "ok|1:8",
+                "REPEATABLE READ: with no rewrite while it waited, an UPDATE on a table with a unique index commits")
+
+
+def test_every_racing_writer_waited_at_its_gate(mr, expect):
+    expect.text(mr["gate waits"], "8/8",
+                "premise (#2441): each racing writer above waited at its gate, inside its statement, while the other session ran")
+
+
+def test_update_of_a_row_inserted_the_statement_before_commits(mr, expect):
+    expect.text(mr["own insert"], "ok|1:2",
+                "an UPDATE of a row its own transaction inserted in the statement before commits on a table with a unique index")
+
+
+def test_second_update_of_one_row_commits(mr, expect):
+    expect.text(mr["own twice"], "ok|1:9",
+                "a second UPDATE of one row in one transaction commits on a table with a unique index")
+
+
+def test_update_of_a_row_its_own_rewrite_moved_commits(mr, expect):
+    expect.text(mr["own rewrite"], "ok|1:8",
+                "an UPDATE of a row its own transaction's compact_rewrite moved commits on a table with a unique index")
+
+
+def test_trigger_update_of_its_buffered_new_row_commits(mr, expect):
+    expect.text(mr["own trigger"], "ok|1:1001",
+                "an AFTER INSERT trigger's UPDATE of its own new row, still buffered, commits on a table with a unique index")
+
+
+def test_update_of_a_row_from_a_released_savepoint_commits(mr, expect):
+    expect.text(mr["own savepoint"], "ok|1:2",
+                "an UPDATE of a row inserted under a released savepoint commits on a table with a unique index")
+
+
+def test_update_after_a_committed_rewrite_updates_the_moved_row(mr, expect):
+    expect.text(mr["after commit"], "ok|1:8",
+                "READ COMMITTED: an UPDATE that starts after a concurrent compact_rewrite committed updates the moved row")
 
 
 # ---- across the xid wraparound -------------------------------------------------------------

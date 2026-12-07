@@ -21,6 +21,9 @@
 # reindexed away; SERIALIZABLE, behind a barrier, three times; frozen sources; the
 # rewrite's own inserts; a copy deleted after the rewrite; and the cost.
 #
+# An UPDATE of a moved row on a table with a unique index fails with 40001, not 23505
+# (#2441), and a row the writer's own transaction wrote is not mistaken for one.
+#
 # Usage:  test/moved_row_conflict.sh [PG_CONFIG]
 
 set -uo pipefail
@@ -283,6 +286,125 @@ for am in heap pgcolumnar; do
 	eval "dl_$am=\"\$got|\$(row5 dl_$am)\""
 done
 check "a row deleted after the rewrite: DO NOTHING ends as on heap" "$dl_pgcolumnar" "$dl_heap"
+
+# ---- an UPDATE or DELETE of a row a concurrent rewrite moved (#2441) -------------------
+#
+# The writer's statement takes its snapshot, then waits at a gate INSIDE the statement:
+# an InitPlan that takes a shared advisory lock a gate session holds. While it waits,
+# the rewrite runs in another session and commits, so even at READ COMMITTED the writer
+# then reaches the row through its retired group. On a table with a unique index the
+# UPDATE's per-row probe (PgColumnarSerializeRowNow) looked the row's group up in the
+# latest state, found none, and reported no conflict. The new version's unique check
+# then met the rewrite's committed copy of the key and raised 23505, which applications
+# treat as permanent, where a DELETE or an UPDATE without a unique index gets the
+# flush's retryable 40001 "row group was compacted concurrently". The probe now raises
+# that 40001 itself.
+#
+# The single-session arms after them hold that the probe does not raise for a row whose
+# group the writer's own transaction wrote: in the statement before, in the same command
+# (a trigger's UPDATE of the row its INSERT buffered), under a released savepoint, or by
+# its own compact_rewrite.
+
+GATE="(SELECT pg_advisory_lock_shared(2441)) IS NOT NULL"
+UG_WAITS="$PGC_WORKDIR/ugated.waits"
+: > "$UG_WAITS"
+ugated() {	# ugated ISOLATION RACER_SQL BETWEEN_SQL -> "ok" or the racer's SQLSTATE
+	local iso="$1" racer_sql="$2" between="$3" out="$PGC_WORKDIR/ugated.out"
+	local gate gate_pid racer waited=0 i part rc got
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
+		-c "SELECT pg_advisory_lock(2441); SET application_name = 'ug_gate'; SELECT pg_sleep(600);" >/dev/null 2>&1 &
+	gate=$!
+	gate_pid="$(wait_for_app ug_gate)"
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
+		-v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate \
+		-c "SET application_name = 'ug_racer'; BEGIN ISOLATION LEVEL $iso; $racer_sql; COMMIT;" > "$out" 2>&1 &
+	racer=$!
+	for i in $(seq 1 300); do
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a USING (pid)
+		        WHERE a.application_name = 'ug_racer' AND l.locktype = 'advisory' AND NOT l.granted")" = 1 ] && { waited=1; break; }
+		sleep 0.1
+	done
+	echo "$waited" >> "$UG_WAITS"
+	while IFS= read -r part; do
+		[ -n "${part// /}" ] && psql_run "$part" >/dev/null
+	done < <(sed 's/;;/\n/g' <<<"$between")
+	q "SELECT pg_terminate_backend(${gate_pid:-0})" >/dev/null
+	wait "$gate" 2>/dev/null
+	wait "$racer"; rc=$?
+	got="$(sed -n 's/^.*ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p' "$out" | head -1)"
+	[ -z "$got" ] && [ "$rc" -ne 0 ] && got="psql rc=$rc"	# a crash prints no SQLSTATE
+	echo "${got:-ok}"
+}
+txn_of() {	# txn_of SQL -> "ok" or the SQLSTATE of its first error
+	local out rc got
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
+		-v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate -c "$1" 2>&1)"; rc=$?
+	got="$(sed -n 's/^.*ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p' <<<"$out" | head -1)"
+	[ -z "$got" ] && [ "$rc" -ne 0 ] && got="psql rc=$rc"
+	echo "${got:-ok}"
+}
+rowk() { q "SELECT count(*) || ':' || min(v) FROM $1 WHERE id = $2"; }
+plain() {	# plain NAME: fresh's rows under a non-unique index
+	psql_run "DROP TABLE IF EXISTS $1; CREATE TABLE $1 (id int, v int) USING pgcolumnar; CREATE INDEX ON $1 (id);
+	          INSERT INTO $1 SELECT g, g FROM generate_series(1, 100) g; DELETE FROM $1 WHERE id > 60;"
+}
+UPD7="UPDATE %s SET v = v + 1 WHERE id = 7 AND $GATE"
+
+for iso in "READ COMMITTED" "REPEATABLE READ" SERIALIZABLE; do
+	t="uu_${iso%% *}"; t="${t,,}"
+	fresh "$t" pgcolumnar
+	c0="$(q "SELECT ctid FROM $t WHERE id = 7")"
+	got="$(ugated "$iso" "$(printf "$UPD7" "$t")" "$(rewrite_of pgcolumnar compact "$t")")"
+	if [ "$iso" = "REPEATABLE READ" ]; then
+		check "premise (#2441): compact_rewrite moved row 7 of the unique-indexed table to a new row number" \
+			"$([ -n "$c0" ] && [ "$(q "SELECT ctid FROM $t WHERE id = 7")" != "$c0" ] && echo moved || echo "not moved: $c0")" "moved"
+	fi
+	check "$iso: an UPDATE of a row a concurrent compact_rewrite moved fails with 40001, not 23505, on a table with a unique index" \
+		"$got|$(rowk "$t" 7)" "40001|1:7"
+done
+fresh uu_rl pgcolumnar
+check "REPEATABLE READ: an UPDATE of a row a concurrent recluster moved fails with 40001, not 23505, on a table with a unique index" \
+	"$(ugated 'REPEATABLE READ' "$(printf "$UPD7" uu_rl)" "$(rewrite_of pgcolumnar recluster uu_rl)")|$(rowk uu_rl 7)" "40001|1:7"
+fresh ud pgcolumnar
+check "REPEATABLE READ: a DELETE of a row a concurrent compact_rewrite moved fails with 40001 on a table with a unique index" \
+	"$(ugated 'REPEATABLE READ' "DELETE FROM ud WHERE id = 7 AND $GATE" "$(rewrite_of pgcolumnar compact ud)")|$(rowk ud 7)" "40001|1:7"
+plain un
+check "REPEATABLE READ: an UPDATE of a row a concurrent compact_rewrite moved fails with 40001 on a table with a non-unique index" \
+	"$(ugated 'REPEATABLE READ' "$(printf "$UPD7" un)" "$(rewrite_of pgcolumnar compact un)")|$(rowk un 7)" "40001|1:7"
+psql_run "DROP TABLE IF EXISTS up; CREATE TABLE up (k int, id int, v int, PRIMARY KEY (k, id)) PARTITION BY LIST (k);
+          CREATE TABLE up1 PARTITION OF up FOR VALUES IN (1) USING pgcolumnar;
+          CREATE TABLE up2 PARTITION OF up FOR VALUES IN (2) USING pgcolumnar;
+          INSERT INTO up SELECT 1, g, g FROM generate_series(1, 100) g; DELETE FROM up WHERE id > 60;" >/dev/null
+check "REPEATABLE READ: an UPDATE moving a row a concurrent compact_rewrite moved to another partition fails with 40001" \
+	"$(ugated 'REPEATABLE READ' "UPDATE up SET k = 2 WHERE id = 7 AND $GATE" "$(rewrite_of pgcolumnar compact up1)")|$(q "SELECT string_agg(k || '/' || id, ',') FROM up WHERE id = 7")" "40001|1/7"
+fresh u0 pgcolumnar
+check "REPEATABLE READ: with no rewrite while it waited, an UPDATE on a table with a unique index commits" \
+	"$(ugated 'REPEATABLE READ' "$(printf "$UPD7" u0)" "SELECT 1")|$(rowk u0 7)" "ok|1:8"
+check "premise (#2441): each racing writer above waited at its gate, inside its statement, while the other session ran" \
+	"$(grep -c '^1$' "$UG_WAITS")/$(grep -c . "$UG_WAITS")" "8/8"
+
+fresh n1 pgcolumnar
+check "an UPDATE of a row its own transaction inserted in the statement before commits on a table with a unique index" \
+	"$(txn_of "BEGIN; INSERT INTO n1 VALUES (500, 1); UPDATE n1 SET v = 2 WHERE id = 500; COMMIT;")|$(rowk n1 500)" "ok|1:2"
+fresh n2 pgcolumnar
+check "a second UPDATE of one row in one transaction commits on a table with a unique index" \
+	"$(txn_of "BEGIN; UPDATE n2 SET v = v + 1 WHERE id = 7; UPDATE n2 SET v = v + 1 WHERE id = 7; COMMIT;")|$(rowk n2 7)" "ok|1:9"
+fresh n3 pgcolumnar
+check "an UPDATE of a row its own transaction's compact_rewrite moved commits on a table with a unique index" \
+	"$(txn_of "BEGIN; $(rewrite_of pgcolumnar compact n3); UPDATE n3 SET v = v + 1 WHERE id = 7; COMMIT;")|$(rowk n3 7)" "ok|1:8"
+fresh n4 pgcolumnar
+psql_run "CREATE FUNCTION n4_bump() RETURNS trigger LANGUAGE plpgsql AS \$f\$
+          BEGIN UPDATE n4 SET v = v + 1000 WHERE id = NEW.id; RETURN NEW; END \$f\$;
+          CREATE TRIGGER n4_bump AFTER INSERT ON n4 FOR EACH ROW WHEN (NEW.id = 600) EXECUTE FUNCTION n4_bump();" >/dev/null
+check "an AFTER INSERT trigger's UPDATE of its own new row, still buffered, commits on a table with a unique index" \
+	"$(txn_of "INSERT INTO n4 VALUES (600, 1);")|$(rowk n4 600)" "ok|1:1001"
+fresh n5 pgcolumnar
+check "an UPDATE of a row inserted under a released savepoint commits on a table with a unique index" \
+	"$(txn_of "BEGIN; SAVEPOINT s; INSERT INTO n5 VALUES (700, 1); RELEASE s; UPDATE n5 SET v = 2 WHERE id = 700; COMMIT;")|$(rowk n5 700)" "ok|1:2"
+fresh n6 pgcolumnar
+psql_run "$(rewrite_of pgcolumnar compact n6)" >/dev/null
+check "READ COMMITTED: an UPDATE that starts after a concurrent compact_rewrite committed updates the moved row" \
+	"$(txn_of "UPDATE n6 SET v = v + 1 WHERE id = 7;")|$(rowk n6 7)" "ok|1:8"
 
 # ---- across the xid wraparound: source_xmin is compared with its epoch ----------------
 #
