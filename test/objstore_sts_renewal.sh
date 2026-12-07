@@ -1,0 +1,312 @@
+#!/usr/bin/env bash
+#
+# pgColumnar objstore: web identity credentials renewed at signing time
+# (#2123 Part 3).
+#
+# Part 2 resolved credentials once per object. Here they are checked before
+# every signed request, so a read or a write that outlives its credentials
+# renews them partway through. The design was agreed on #2123 (12-06):
+#
+#   - Inside the 10-minute margin, a request first tries to renew. A failed
+#     renewal before the real expiry warns and signs with the current
+#     credentials, trying again no sooner than 30 seconds later. At or past the
+#     real expiry, renewal is mandatory, and a failure is 28000.
+#   - A request that has started is never re-signed, and the cached signing key
+#     is dropped when the secret changes.
+#   - A multipart abort signs with the current credentials and never renews.
+#   - A handle keeps the allow_ambient answer from when it was opened.
+#
+# The STS stub issues a new credential on every call and writes it, with its
+# real expiry, to a file the S3 fixture reads. The S3 fixture refuses a key
+# past its expiry with 403 ExpiredToken, logs which key signed each request,
+# and sleeps before each answer so a read outlasts a credential.
+#
+# Usage:  test/objstore_sts_renewal.sh [PG_CONFIG]
+# Written fresh for pgColumnar.
+
+set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+export PGC_EXTRA_CONF="pgcolumnar.objstore_allowed_endpoints='127.0.0.1'"
+pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
+
+MODDIR="$("$PGC_PG_CONFIG" --pkglibdir)"
+[ -f "$MODDIR/pgcolumnar_objstore.so" ] \
+	|| pgc_skip objstore "the object-store module is not installed"
+command -v openssl >/dev/null || pgc_skip openssl "openssl CLI is required to generate the fixture PKI"
+
+HERE="$(dirname "${BASH_SOURCE[0]}")"
+BUCKET="pgc-bucket"
+PIDS=""
+sr_teardown() { for p in $PIDS; do kill "$p" 2>/dev/null; done; pgc_teardown; }
+trap sr_teardown EXIT INT TERM
+
+STS_AKID="ASIARENEW"
+STS_SECRET="sts-renew-secret"
+STS_TOKEN="pgc-sts-renew-SENTINEL-2123"
+WEBID="pgc-webid-renew-SENTINEL-2123-$$"
+ROLE_ENV="arn:aws:iam::123456789012:role/pgc-env"
+NROWS=400000
+
+# ---- PKI: one CA, one leaf for 127.0.0.1 ------------------------------------
+PKI="$PGC_WORKDIR/pki"
+mkdir -p "$PKI"
+openssl genrsa -out "$PKI/ca.key" 2048 2>/dev/null
+openssl req -x509 -new -key "$PKI/ca.key" -subj "/CN=pgc-test-sts-ca" -days 30 -out "$PKI/ca.pem" 2>/dev/null
+openssl genrsa -out "$PKI/sts.key" 2048 2>/dev/null
+openssl req -new -key "$PKI/sts.key" -subj "/CN=127.0.0.1" -out "$PKI/sts.csr" 2>/dev/null
+printf 'subjectAltName=IP:127.0.0.1,DNS:localhost\n' > "$PKI/sts.ext"
+openssl x509 -req -in "$PKI/sts.csr" -CA "$PKI/ca.pem" -CAkey "$PKI/ca.key" -CAcreateserial \
+	-days 30 -extfile "$PKI/sts.ext" -out "$PKI/sts.pem" 2>/dev/null
+chmod 644 "$PKI"/*
+
+mkdir -p "$PGC_WORKDIR/s3data/$BUCKET/web"
+chmod -R 777 "$PGC_WORKDIR/s3data"
+TOKFILE="$PGC_WORKDIR/webid.token"
+printf '%s\n' "$WEBID" > "$TOKFILE"
+chmod 644 "$TOKFILE"
+
+# start_s3 NAME DELAY_MS [ARGS...] -> an S3 fixture whose accepted keys are the
+# file $PGC_WORKDIR/creds_NAME, which the STS stub of the same NAME appends to.
+# S3_NAME holds its endpoint; its key log is $PGC_WORKDIR/keys_NAME.
+start_s3() {
+	local port name="$1" delay="$2"; shift 2
+	: > "$PGC_WORKDIR/creds_$name"; : > "$PGC_WORKDIR/keys_$name"
+	chmod 666 "$PGC_WORKDIR/creds_$name" "$PGC_WORKDIR/keys_$name"
+	port="$(pgc_pick_free_port "$PGC_AUX_PORT_LO" "$PGC_AUX_PORT_HI")"
+	python3 "$HERE/objstore_http_server.py" --dir "$PGC_WORKDIR/s3data" --port "$port" \
+		--log "$PGC_WORKDIR/s3_$name.log" --sigv4-region us-east-1 \
+		--sigv4-creds-file "$PGC_WORKDIR/creds_$name" --keylog "$PGC_WORKDIR/keys_$name" \
+		--delay-ms "$delay" "$@" > "$PGC_WORKDIR/s3_$name.out" 2>&1 &
+	PIDS="$PIDS $!"
+	pgc_await_ready "$PGC_WORKDIR/s3_$name.out" "$!" "S3 fixture $name on port $port"
+	printf -v "S3_$name" '%s' "http://127.0.0.1:$port"
+}
+# start_sts NAME FLAGS... -> an STS stub issuing a new credential per call into
+# creds_NAME. STS_NAME holds its URL; its request log is sts_NAME.log.
+start_sts() {
+	local port name="$1"; shift
+	port="$(pgc_pick_free_port "$PGC_AUX_PORT_LO" "$PGC_AUX_PORT_HI")"
+	python3 "$HERE/sts_stub_server.py" --port "$port" --log "$PGC_WORKDIR/sts_$name.log" \
+		--tls-cert "$PKI/sts.pem" --tls-key "$PKI/sts.key" --akid "$STS_AKID" \
+		--secret "$STS_SECRET" --token "$STS_TOKEN" --creds-file "$PGC_WORKDIR/creds_$name" \
+		"$@" > "$PGC_WORKDIR/sts_$name.out" 2>&1 &
+	PIDS="$PIDS $!"
+	pgc_await_ready "$PGC_WORKDIR/sts_$name.out" "$!" "STS stub $name on port $port"
+	: > "$PGC_WORKDIR/sts_$name.log"
+	printf -v "STS_$name" '%s' "https://127.0.0.1:$port"
+}
+calls() { local n; n="$(grep -c . "$PGC_WORKDIR/sts_$1.log" 2>/dev/null)"; echo "${n:-0}"; }
+reqs() { local n; n="$(grep -c . "$PGC_WORKDIR/keys_$1" 2>/dev/null)"; echo "${n:-0}"; }
+# keys NAME -> the distinct keys that signed requests, in first-use order
+keys() { cut -f1 "$PGC_WORKDIR/keys_$1" | awk '!s[$0]++' | tr '\n' ',' | sed 's/,$//'; }
+
+pg_restart_env() {
+	pgc_pg "pg_ctl -D '$PGC_PGDATA' stop -m fast -w" >/dev/null 2>&1
+	pgc_pg "unset AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN AWS_ENDPOINT_URL AWS_REGION AWS_DEFAULT_REGION AWS_PROFILE AWS_SHARED_CREDENTIALS_FILE AWS_CONFIG_FILE AWS_WEB_IDENTITY_TOKEN_FILE AWS_ROLE_ARN AWS_ROLE_SESSION_NAME AWS_STS_ENDPOINT SSL_CERT_FILE; $* pg_ctl -D '$PGC_PGDATA' -l '$PGC_LOGFILE' start -w" >/dev/null 2>&1
+	for _ in $(seq 1 30); do [ -n "$(q 'SELECT 1')" ] && return 0; sleep 0.5; done
+	echo "FATAL: cluster did not come back after env restart"; exit 1
+}
+# webid S3_URL STS_URL [VAR=VALUE...] -> restart with web identity in the environment
+webid() {
+	local s3="$1" sts="$2"; shift 2
+	pg_restart_env "SSL_CERT_FILE='$PKI/ca.pem' AWS_ENDPOINT_URL='$s3' AWS_REGION=us-east-1 AWS_WEB_IDENTITY_TOKEN_FILE='$TOKFILE' AWS_ROLE_ARN='$ROLE_ENV' AWS_STS_ENDPOINT='$sts' $*"
+}
+res() {
+	local out st
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -qtA 2>&1 <<SQLEOF
+\\set VERBOSITY verbose
+$1;
+SQLEOF
+)"
+	printf '%s\n' "$out" > "$PGC_WORKDIR/last.err"
+	st="$(sed -n 's/^ERROR:  \([0-9A-Z]\{5\}\): \(.*\)/\1 \2/p' <<<"$out" | head -1)"
+	if [ -n "$st" ]; then echo "$st"; else echo "rows=$(tail -1 <<<"$out")"; fi
+}
+state() { cut -d' ' -f1 <<<"$1"; }
+RP="SELECT count(*) FROM pgcolumnar.read_parquet('s3://$BUCKET/web/x.parquet') AS t(id int, v text)"
+
+pg_restart_env
+CRASHES_BEFORE="$(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null)"
+CRASHES_BEFORE="${CRASHES_BEFORE:-0}"
+q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
+q "CREATE TABLE sr_src (id int, v text) USING pgcolumnar;
+   INSERT INTO sr_src SELECT g, md5(g::text) FROM generate_series(1, $NROWS) g;
+   SELECT pgcolumnar.export_parquet('sr_src', '$PGC_WORKDIR/s3data/$BUCKET/web/x.parquet');" >/dev/null
+check "premise: the cluster wrote the object the S3 fixture serves" \
+	"$(q "SELECT count(*) FROM pgcolumnar.read_parquet('$PGC_WORKDIR/s3data/$BUCKET/web/x.parquet') AS t(id int, v text)")" "$NROWS"
+
+# ---- the request count a read makes, with no delay ---------------------------
+start_s3 base 0
+start_sts base
+webid "$S3_base" "$STS_base"
+r="$(res "$RP")"
+NREQ="$(reqs base)"
+echo "note: one read of the object is $NREQ signed requests"
+check "premise: a read of the object signs at least 4 requests with one credential" \
+	"$r $([ "$NREQ" -ge 4 ] && echo 'at least 4' || echo "$NREQ") keys=$(keys base | tr ',' '\n' | grep -c .) sts=$(calls base)" \
+	"rows=$NROWS at least 4 keys=1 sts=1"
+
+# ---- renewed mid-object -------------------------------------------------------
+# The first credential's margin crosses 2 s after it is issued, and the S3
+# fixture accepts it for 1 s past that. Each request takes 500 ms, so the read
+# outlasts the crossing by several requests.
+start_s3 renew 500
+start_sts renew --expires-in 602 --stop-after 3 --later-expires-in 3600
+webid "$S3_renew" "$STS_renew"
+r="$(res "$RP")"
+check "a read that outlasts its credential renews it partway through, and every request signs with an accepted key" \
+	"$r sts=$(calls renew) keys=$(keys renew)" "rows=$NROWS sts=2 keys=${STS_AKID}1,${STS_AKID}2"
+
+# ---- the token file is read again at renewal -------------------------------
+start_s3 rot 500
+start_sts rot --expires-in 602 --stop-after 3 --later-expires-in 3600
+webid "$S3_rot" "$STS_rot"
+# rewrite the token file once the first STS call has been made
+( for _ in $(seq 1 100); do [ "$(calls rot)" -ge 1 ] && break; sleep 0.1; done
+  printf '%s\n' "$WEBID-rotated" > "$TOKFILE" ) &
+ROT_PID=$!
+r="$(res "$RP")"
+wait "$ROT_PID"
+check "a token rotated during a read is the one the renewal sends" \
+	"$r $(python3 -c 'import json,sys; print(",".join("rotated" if l.get("WebIdentityToken","").endswith("-rotated") else "first" for l in map(json.loads, open(sys.argv[1]))))' "$PGC_WORKDIR/sts_rot.log")" \
+	"rows=$NROWS first,rotated"
+printf '%s\n' "$WEBID" > "$TOKFILE"
+
+# ---- a failed renewal before the real expiry: warn and keep signing -----------
+start_s3 adv 500
+start_sts adv --expires-in 602 --stop-after 602 --fail-after 1
+webid "$S3_adv" "$STS_adv"
+r="$(res "$RP")"
+check "a renewal that fails while the credential is still valid warns, keeps signing with it, and does not retry within 30 s" \
+	"$r warnings=$(grep -c '^WARNING: .*AccessDenied' "$PGC_WORKDIR/last.err") sts=$(calls adv) keys=$(keys adv)" \
+	"rows=$NROWS warnings=1 sts=2 keys=${STS_AKID}1"
+
+# ---- a failed renewal at the real expiry is a refusal -------------------------
+# The credential is issued already inside the margin, so only the mandatory
+# renewal at its real expiry, 4 s in, asks STS again; it fails.
+start_s3 mand 500
+start_sts mand --expires-in 4 --stop-after 4 --fail-after 1
+webid "$S3_mand" "$STS_mand"
+r="$(res "$RP")"
+check "a renewal that fails at the real expiry refuses the read with the STS code, after its first requests (28000)" \
+	"$(state "$r") $(grep -c 'AccessDenied' "$PGC_WORKDIR/last.err") sts=$(calls mand) $([ "$(reqs mand)" -ge 4 ] && echo 'read first')" \
+	"28000 1 sts=2 read first"
+
+# ---- static keys never ask STS --------------------------------------------------
+start_s3 stat 500
+printf 'ENVSTATICKEY\tenvstaticsecret\t\t%s\n' "$(( $(date +%s) + 3600 ))" > "$PGC_WORKDIR/creds_stat"
+start_sts stat
+webid "$S3_stat" "$STS_stat" "AWS_ACCESS_KEY_ID=ENVSTATICKEY AWS_SECRET_ACCESS_KEY=envstaticsecret"
+r="$(res "$RP")"
+check "control: a slow read with static keys asks STS nothing" \
+	"$r sts=$(calls stat) keys=$(keys stat)" "rows=$NROWS sts=0 keys=ENVSTATICKEY"
+
+# ---- an expiry already past is used once, not renewed on every request -------------
+# STS answers with an Expiration a minute ago, as a clock behind ours would. The S3
+# fixture accepts the key for an hour, so the read can finish. The credential counts
+# as having no usable expiry: it signs the read, and the handle asks STS again no
+# sooner than 30 s later, which the read does not reach.
+start_s3 past 500
+start_sts past --expires-in -60 --stop-after 3600
+webid "$S3_past" "$STS_past"
+r="$(res "$RP")"
+check "a credential STS issues already past its expiry signs the read, and STS is not asked again for each request" \
+	"$r sts=$(calls past) keys=$(keys past)" "rows=$NROWS sts=1 keys=${STS_AKID}1"
+
+# ---- an expiry thousands of years away is capped at 12 hours -------------------------
+# STS's own maximum session is 12 hours, so a later Expiration is not trusted. The
+# credential's lifetime is read from the DEBUG1 message that names it.
+start_s3 cap 0
+start_sts cap --expires-in 249000000000 --stop-after 3600
+webid "$S3_cap" "$STS_cap"
+r="$(res "SET client_min_messages = debug1; $RP")"
+life="$(sed -n 's/.*web identity credentials for role .* expire in \([0-9]*\) s.*/\1/p' "$PGC_WORKDIR/last.err" | head -1)"
+check "a credential STS says expires thousands of years away is trusted for at most 12 hours" \
+	"$( [ -n "$life" ] && [ "$life" -ge 43100 ] && [ "$life" -le 43200 ] && echo 'at most 12 hours' || echo "lifetime ${life:-not reported}") sts=$(calls cap)" \
+	"at most 12 hours sts=1"
+
+# ---- an abort never renews -------------------------------------------------------
+# A multipart export's first part is held 9 s by the fixture, and the export is
+# cancelled at 8 s. The credential's margin crosses 4 s after it is issued, so
+# the abort's DELETE comes after the crossing; the check reports that, from the
+# DELETE's arrival and the credential's issue time in the fixture's logs. The
+# DELETE signs with the first key and asks STS nothing.
+start_s3 abort 0
+start_sts abort --expires-in 604 --stop-after 604
+webid "$S3_abort" "$STS_abort"
+echo 9 > "$PGC_WORKDIR/s3data/__part_delay__"
+r="$(res "SET pgcolumnar.objstore_part_size = 1048576; SET statement_timeout = '8s'; SELECT pgcolumnar.export_parquet('sr_src', 's3://$BUCKET/out/abort.parquet')")"
+sleep 10
+rm -f "$PGC_WORKDIR/s3data/__part_delay__"
+late="$(awk -F'\t' 'NR==FNR { if (FNR == 1) issued = $4 - 604; next } END { if ($2 - issued > 4) print "after the crossing"; else print "before the crossing" }' "$PGC_WORKDIR/creds_abort" "$PGC_WORKDIR/keys_abort")"
+check "a cancelled export's abort signs with the current credential past the margin and asks STS nothing" \
+	"$(state "$r") $late sts=$(calls abort) keys=$(keys abort) open=$(cat "$PGC_WORKDIR/s3data/__open_uploads__" 2>/dev/null | grep -c .) delete=$(grep -c '^DELETE ' "$PGC_WORKDIR/s3_abort.log")" \
+	"57014 after the crossing sts=1 keys=${STS_AKID}1 open=0 delete=1"
+
+# ---- an abort before the upload id arrives never renews either -------------------
+# The fixture creates the upload at once and holds its answer 9 s, so the export
+# is cancelled at 8 s with no upload id. Its cleanup lists the open uploads and
+# aborts them through handles it opens then. Those resolve after the crossing,
+# and must use the cached credential, not ask STS.
+start_s3 unans 0
+start_sts unans --expires-in 604 --stop-after 604
+webid "$S3_unans" "$STS_unans"
+echo 9 > "$PGC_WORKDIR/s3data/__uploads_delay__"
+r="$(res "SET pgcolumnar.objstore_part_size = 1048576; SET statement_timeout = '8s'; SELECT pgcolumnar.export_parquet('sr_src', 's3://$BUCKET/out/unans.parquet')")"
+sleep 10
+rm -f "$PGC_WORKDIR/s3data/__uploads_delay__"
+late="$(awk -F'\t' 'NR==FNR { if (FNR == 1) issued = $4 - 604; next } END { if ($2 - issued > 4) print "after the crossing"; else print "before the crossing" }' "$PGC_WORKDIR/creds_unans" "$PGC_WORKDIR/keys_unans")"
+check "an export cancelled before its upload id arrives cleans up with the cached credential past the margin and asks STS nothing" \
+	"$(state "$r") $late sts=$(calls unans) keys=$(keys unans) open=$(cat "$PGC_WORKDIR/s3data/__open_uploads__" 2>/dev/null | grep -c .) delete=$(grep -c '^DELETE ' "$PGC_WORKDIR/s3_unans.log")" \
+	"57014 after the crossing sts=1 keys=${STS_AKID}1 open=0 delete=1"
+
+# ---- a multipart export renews partway through ---------------------------------
+# Each part is held 1 s, so the export outlasts the first credential's crossing.
+start_s3 mp 0
+start_sts mp --expires-in 602 --stop-after 3 --later-expires-in 3600
+webid "$S3_mp" "$STS_mp"
+echo 1 > "$PGC_WORKDIR/s3data/__part_delay__"
+r="$(res "SET pgcolumnar.objstore_part_size = 1048576; SELECT pgcolumnar.export_parquet('sr_src', 's3://$BUCKET/out/mp.parquet')")"
+rm -f "$PGC_WORKDIR/s3data/__part_delay__"
+check "a multipart export that outlasts its credential renews it between parts, and the object is whole" \
+	"$(case "$r" in rows=*) echo ok ;; *) echo "$r" ;; esac) sts=$(calls mp) keys=$(keys mp) parts=$([ "$(grep -c 'partNumber=' "$PGC_WORKDIR/s3_mp.log")" -ge 4 ] && echo 'at least 4') $(q "SELECT count(*) FROM pgcolumnar.read_parquet('$PGC_WORKDIR/s3data/$BUCKET/out/mp.parquet') AS t(id int, v text)")" \
+	"ok sts=2 keys=${STS_AKID}1,${STS_AKID}2 parts=at least 4 $NROWS"
+
+# ---- a handle keeps the allow_ambient answer it opened with (P3) ------------------
+# A superuser opens a cursor on a foreign table with no keys, so web identity is
+# used. After the margin crosses, the session becomes alice, whose mapping may
+# not use the server's identity. The renewal on the next FETCH must not ask
+# again: it renews for the role the handle opened with.
+start_s3 curs 500
+start_sts curs --expires-in 606 --stop-after 8 --later-expires-in 3600
+webid "$S3_curs" "$STS_curs"
+q "DROP SERVER IF EXISTS srs CASCADE; DROP ROLE IF EXISTS alice;
+   CREATE ROLE alice LOGIN;
+   CREATE SERVER srs FOREIGN DATA WRAPPER pgcolumnar_parquet OPTIONS (endpoint '$S3_curs', region 'us-east-1');
+   CREATE USER MAPPING FOR PUBLIC SERVER srs;
+   CREATE FOREIGN TABLE srft (id int, v text) SERVER srs OPTIONS (path 's3://$BUCKET/web/x.parquet');
+   GRANT SELECT ON srft TO alice; GRANT USAGE ON FOREIGN SERVER srs TO alice;
+   GRANT pg_read_server_files TO alice;" >/dev/null
+check "premise: alice, with pg_read_server_files, may not use the server's identity on her own (28000)" \
+	"$(state "$(res "SET ROLE alice; SELECT count(*) FROM srft")")" "28000"
+: > "$PGC_WORKDIR/keys_curs"; : > "$PGC_WORKDIR/sts_curs.log"
+out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qtA 2>&1 <<SQLEOF
+\\set VERBOSITY verbose
+BEGIN;
+DECLARE c CURSOR FOR SELECT id FROM srft;
+FETCH 1 FROM c;
+SELECT 'slept' FROM pg_sleep(5);
+SET LOCAL ROLE alice;
+FETCH ALL FROM c;
+COMMIT;
+SQLEOF
+)"
+printf '%s\n' "$out" > "$PGC_WORKDIR/last.err"
+check "a cursor's handle renews for the role it opened with after SET ROLE, and its FETCHes complete" \
+	"$(grep -c '^ERROR' <<<"$out") $(grep -cE '^[0-9]+$' <<<"$out") sts=$(calls curs) keys=$(keys curs)" \
+	"0 $NROWS sts=2 keys=${STS_AKID}1,${STS_AKID}2"
+
+check "no backend died in this suite" \
+	"$(( $(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null) - CRASHES_BEFORE ))" "0"
+pgc_summary

@@ -25,6 +25,14 @@ true until the next version shipped.
   endpoint allow-list. The token is never put in a URL, an error or a log line.
   Credentials are cached per backend and renewed 10 minutes before they expire.
   The object-store module's ABI is now 9.
+- Web identity credentials are now renewed before any request whose
+  credentials are about to expire, not only when an object is opened (#2123).
+  A long read or a multipart export no longer fails partway with
+  `ExpiredToken`. A renewal that fails while the credentials are still valid
+  raises a WARNING and tries again 30 seconds later. At the real expiry, it
+  fails the request with 28000. Cleanup after a cancelled export never calls
+  STS. An expiry already past is used without a renewal on every request, and
+  one more than 12 hours away is treated as 12 hours (#2420).
 - An `s3://` URL with a region and no endpoint reads from AWS at
   `https://s3.<region>.amazonaws.com`, or `.amazonaws.com.cn` for `cn-*` regions
   (#2123). Before, an endpoint was required. The region must look like one, or

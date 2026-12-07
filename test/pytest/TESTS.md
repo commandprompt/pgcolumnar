@@ -482,6 +482,7 @@ behaviour, the source of that number is named.
 - [434. test_objstore_endpoint_port.py: an endpoint or URL port with trailing junk is refused, not truncated to its leading digits](#434-test_objstore_endpoint_portpy-an-endpoint-or-url-port-with-trailing-junk-is-refused-not-truncated-to-its-leading-digits)
 - [435. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext](#435-test_objstore_sink_refusal_leakpy-a-remote-export-refused-while-its-target-is-resolved-leaves-nothing-in-topmemorycontext)
 - [436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS](#436-test_objstore_web_identitypy-s3-credentials-from-a-web-identity-token-through-sts)
+- [437. test_objstore_sts_renewal.py: web identity credentials renewed while a read or a write runs](#437-test_objstore_sts_renewalpy-web-identity-credentials-renewed-while-a-read-or-a-write-runs)
 
 ## 1. How to read a test in here
 
@@ -18985,3 +18986,36 @@ Eight checks are never red: three premises, four controls and the liveness check
 | --- | --- |
 | `test_web_identity_credentials_through_sts` | one case per check of the shell suite, by its name |
 | `test_web_identity_suite_can_run_here` | the shell's skips, or the server, table and roles premise |
+
+## 437. test_objstore_sts_renewal.py: web identity credentials renewed while a read or a write runs
+
+The twin of `test/objstore_sts_renewal.sh`, with the same 15 check names (#2123 Part 3). A handle that took its credentials from `AssumeRoleWithWebIdentity` checks them each time it signs a request. Inside the 10-minute margin it asks STS for new ones, and a failure there is a WARNING. The handle then keeps signing with the old credentials and waits 30 seconds before it asks again. At the real expiry the renewal is mandatory, and a failure refuses the request with the STS error (`28000`). An abort or a cleanup never asks STS: it signs with the credentials the handle already has. A handle renews for the role and the `allow_ambient` answer it opened with, so a later `SET ROLE` does not change them. An Expiration already past counts as no usable expiry, and one more than 12 hours away is capped at 12 hours (#2420).
+
+The fixtures make the 10-minute margin short. The STS stub issues a credential that expires 601 to 606 seconds after it is issued. So the margin crosses 1 to 6 seconds into a read. The SigV4 fixture holds each request, or the answer to the upload's creation, for a set time. It accepts only the keys the stub issued, each until its own expiry. Both fixtures log what they did, so a check counts STS calls and lists the keys that signed. The abort arms read the first credential's issue time and the DELETE's arrival from those logs. So they report whether the abort came after the crossing.
+
+The arms cover a read that outlasts its credential, a session token rotated during a read, an advisory failure, and a mandatory one. They cover a slow read with static keys, which asks STS nothing. They cover an export cancelled while a part is held, and one cancelled before the upload id arrives. They cover a multipart export that renews between parts, and a cursor whose session changes role between its fetches. They cover an Expiration a minute past, which must not make each request ask STS again. They cover one thousands of years away, whose lifetime the DEBUG1 message gives as at most 12 hours.
+
+Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses with the same names. HEAD passes 15 of 15. Main's module fails 8: its cleanup asks STS again past the margin, and it reports no capped lifetime. Ten mutants are each killed:
+
+| Mutant | Fails |
+| --- | --- |
+| main's module: no renewal at signing time | 8: the read, rotation, advisory, mandatory, multipart and cursor arms, the arm cancelled before the upload id arrives, and the cap arm |
+| a handle's credentials never renewed | 6: the same, except the arm cancelled before the upload id arrives |
+| an advisory renewal's failure is the request's error | the advisory arm |
+| no wait between advisory renewals | the advisory and mandatory arms |
+| a renewal never mandatory | the mandatory arm |
+| an abort renews like any request | both abort arms |
+| a handle opened by an abort resolves through STS | the arm cancelled before the upload id arrives |
+| the cached signing key kept after the secret changes | 4: the read, rotation, multipart and cursor arms (`SignatureDoesNotMatch`) |
+| `allow_ambient` asked again, as the current user, at renewal | the cursor arm |
+| an Expiration already past kept, so each request renews | the past-expiry arm: 19 STS calls for one read |
+| no 12-hour cap on a far Expiration | the cap arm |
+
+Five checks are never red: three premises, the static-key control and the liveness check.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_sts_renewal_at_signing_time` | one case per check of the shell suite, by its name |
+| `test_sts_renewal_suite_can_run_here` | the shell's skips, or the object and server premise |

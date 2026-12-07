@@ -3032,7 +3032,27 @@ with the credentials STS returns.
   trailing newline.
 - **Caching.** Each backend keeps the credentials and calls STS again 10 minutes
   before they expire. A reply with no expiry, or one that expires within 10
-  minutes, is used for one read only.
+  minutes, is not kept for the next read.
+- **Renewal during a read or a write.** The expiry is checked before each
+  request is signed. So a long read or a multipart export renews its
+  credentials partway through. A request that has started is never signed
+  again.
+  - Within 10 minutes of the expiry, a request first tries to renew. If that
+    fails, it raises a WARNING that names the STS error, and goes on with the
+    current credentials, which are still valid. It tries again no sooner than
+    30 seconds later. A reply that expires within 10 minutes is also not
+    renewed again for 30 seconds.
+  - At or past the expiry, the renewal must succeed. If it fails, the request
+    fails with 28000 and the STS error.
+  - Cleanup after a cancelled or failed export never calls STS. It signs with the
+    credentials it has, even inside the 10 minutes.
+  - A renewal assumes the role the read began with, without checking again
+    who may use it. A cursor opened by a superuser still renews after `SET ROLE`.
+  - An expiry that STS gives as already past, as a clock behind the server's
+    would, counts as no usable expiry. The credentials are used, and renewed no
+    more than once every 30 seconds.
+  - An expiry later than 12 hours away, the longest session STS issues, is
+    treated as 12 hours.
 - **Refusals.** An STS error is refused with 28000, naming its code. A reply over
   64 kB is refused with 54000. A reply without a usable access key, secret or
   session token is refused with 28000. An `AWS_ROLE_SESSION_NAME` outside STS's

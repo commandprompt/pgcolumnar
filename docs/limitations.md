@@ -2385,9 +2385,12 @@ refusal has these limits:
 
 Web identity (#2123) covers `AssumeRoleWithWebIdentity` only. These limits apply:
 
-- The credentials' expiry is checked when each object is opened, not before each
-  request. Credentials that expire while one object is read or written, such as
-  during a long multipart export, are not refreshed for it.
+- A single request that outlasts its credentials is not renewed partway: S3
+  checks the signature when the request arrives. Renewal happens between
+  requests.
+- Cleanup after a cancelled export never renews. If its credentials have already
+  expired, the cleanup fails, and the incomplete upload stays until the bucket's
+  lifecycle rule removes it.
 - Each backend calls STS for itself. An application that opens many short
   connections without a pooler makes one STS call per connection, and can reach
   STS's request rate limits.

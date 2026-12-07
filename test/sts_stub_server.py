@@ -20,6 +20,21 @@ switches below each break the reply one way, for the refusal arms:
                          entities finds a key and one that does not finds none
   --status500            reply 500 with a plain body
   --stall SECONDS        wait this long before answering, for the cancel arm
+  --creds-file FILE      (#2123 Part 3) issue a NEW credential on every call:
+                         the access key id, secret and token get the call's
+                         number appended. Each is appended to FILE as
+                         "akid<TAB>secret<TAB>token<TAB>stop" for the S3 fixture's
+                         --sigv4-creds-file, stop being now + --stop-after
+  --stop-after SECONDS   when the S3 fixture stops accepting a credential, counted
+                         from the moment it is issued. A suite sets it to the
+                         credential's real lifetime (--expires-in), or shorter to
+                         pin when a client must already have renewed
+  --later-expires-in SECONDS
+                         credentials after the first expire this long after they
+                         are issued, and the S3 fixture accepts them for all of
+                         that time, so one renewal is all a read needs
+  --fail-after N         answer calls after the Nth with --error's reply, or with
+                         a 403 AccessDenied when --error is not given
 
 It prints READY once listening. Written fresh for pgColumnar.
 """
@@ -30,16 +45,17 @@ import http.server
 import json
 import ssl
 import sys
+import threading
 import urllib.parse
 
 
-def credentials_xml(args):
+def credentials_xml(args, akid, secret, token, expires_in):
     exp = (datetime.datetime.now(datetime.timezone.utc)
-           + datetime.timedelta(seconds=args.expires_in)).strftime("%Y-%m-%dT%H:%M:%SZ")
+           + datetime.timedelta(seconds=expires_in)).strftime("%Y-%m-%dT%H:%M:%SZ")
     parts = {
-        "AccessKeyId": "&ak;" if args.entity else args.akid,
-        "SecretAccessKey": args.secret,
-        "SessionToken": args.token,
+        "AccessKeyId": "&ak;" if args.entity else akid,
+        "SecretAccessKey": secret,
+        "SessionToken": token,
         "Expiration": exp,
     }
     inner = "".join(f"<{k}>{v}</{k}>" for k, v in parts.items() if k != args.missing)
@@ -69,18 +85,32 @@ class Handler(http.server.BaseHTTPRequestHandler):
         with open(self.server.args.log, "a") as f:
             f.write(json.dumps(rec) + "\n")
         a = self.server.args
+        with self.server.lock:
+            self.server.calls += 1
+            n = self.server.calls
         if a.stall:
             time.sleep(a.stall)
+        failing = a.error or (a.fail_after and n > a.fail_after)
+        if a.fail_after and n <= a.fail_after:
+            failing = False
         if a.status500:
             out, status = b"internal error", 500
-        elif a.error:
-            code, _, msg = a.error.partition(":")
+        elif failing:
+            code, _, msg = (a.error or "AccessDenied:the stub refuses this call").partition(":")
             out = ('<ErrorResponse xmlns="https://sts.amazonaws.com/doc/2011-06-15/">'
                    f'<Error><Type>Sender</Type><Code>{code}</Code><Message>{msg}</Message></Error>'
                    '<RequestId>pgc-stub</RequestId></ErrorResponse>').encode()
             status = 403
         else:
-            out = credentials_xml(a).encode()
+            akid, secret, token = a.akid, a.secret, a.token
+            expires_in, stop_after = a.expires_in, a.stop_after
+            if a.later_expires_in is not None and n > 1:
+                expires_in = stop_after = a.later_expires_in
+            if a.creds_file:
+                akid, secret, token = f"{a.akid}{n}", f"{a.secret}-{n}", f"{a.token}-{n}"
+                with self.server.lock, open(a.creds_file, "a") as f:
+                    f.write(f"{akid}\t{secret}\t{token}\t{time.time() + stop_after:.3f}\n")
+            out = credentials_xml(a, akid, secret, token, expires_in).encode()
             if a.oversize:
                 out = b"<!--" + b"x" * a.oversize + b"-->" + out
             status = 200
@@ -112,9 +142,15 @@ def main():
     ap.add_argument("--entity", action="store_true")
     ap.add_argument("--status500", action="store_true")
     ap.add_argument("--stall", type=float, default=0)
+    ap.add_argument("--creds-file")
+    ap.add_argument("--stop-after", type=float, default=3600)
+    ap.add_argument("--fail-after", type=int, default=0)
+    ap.add_argument("--later-expires-in", type=int)
     args = ap.parse_args()
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     srv.args = args
+    srv.calls = 0
+    srv.lock = threading.Lock()
     ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
     ctx.load_cert_chain(args.tls_cert, args.tls_key)
     srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
