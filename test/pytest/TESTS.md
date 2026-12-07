@@ -19050,7 +19050,7 @@ The review of #2427 added twelve arms. A `statement_timeout` during an advisory 
 
 The second review of #2427 added three arms. An advisory renewal whose reply is over 64 kB warns, and the read completes with the credential it has. A renewal at the real expiry that cannot reach STS refuses the read with `08006`. One session runs an export cancelled before its upload id, then a cancelled parallel export, both uncached. The second lists no uploads, and no backend dies. That arm resets the part size before the parallel export, so each worker sends one PUT, which the fixture holds. The dispatcher's listing asserts that no cleanup source is set. Without the assert, a source left set reads a freed handle whose memory was reused, which the arm cannot see.
 
-Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses with the same names. HEAD passes 30 of 30. Main's module fails 8 of the first 15: its cleanup asks STS again past the margin, and it reports no capped lifetime. Twenty-three mutants are each killed:
+Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses with the same names. HEAD passes 31 of 31. Main's module fails 8 of the first 15: its cleanup asks STS again past the margin, and it reports no capped lifetime. Twenty-four mutants are each killed:
 
 | Mutant | Fails |
 | --- | --- |
@@ -19076,6 +19076,7 @@ Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses 
 | the upload listing outside the no-renewal state | the cancelled parallel export: one STS call beyond the DELETEs, and one listing |
 | an oversized STS reply not among the downgraded codes | the oversized-reply arm: the read ends with 54000 |
 | the cleanup source not cleared when a sink cleanup ends | the sticky arm and the liveness check: the dispatcher's listing trips its assert |
+| the cleanup source cleared only when the listing succeeds (#2436) | the failed-listing arm and the liveness check: after a listing that answers 500, the dispatcher's listing trips its assert |
 | a failed mandatory renewal downgraded like an advisory one | the unreachable-STS-at-expiry arm: the read completes. The mandatory arm: its 28000 then comes from S3 refusing the expired key, with no `AccessDenied` in the error and a third STS call |
 
 Seven checks are never red: three premises, the static-key control, the terminated backend, the parallel count, and alice's refusal after the cursor. One more mutant survives: the advisory catch not restoring the holdoff counts. No caller signs with interrupts held, so nothing reaches it today.
