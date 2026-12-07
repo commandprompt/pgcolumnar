@@ -3022,21 +3022,31 @@ with the credentials STS returns.
 - **STS.** The endpoint is `AWS_STS_ENDPOINT`, or `https://sts.<region>.amazonaws.com`
   for the read's region (`.amazonaws.com.cn` for `cn-*`). It must be `https`,
   because the reply carries credentials; an `http://` endpoint is refused with
-  28000. Add its host to `pgcolumnar.objstore_allowed_endpoints`, for example
+  28000. An endpoint holding a space or a control character is refused with
+  22023. So is one carrying userinfo (`user:password@`), and the message names
+  the variable, never the URL. Add its host to
+  `pgcolumnar.objstore_allowed_endpoints`, for example
   `sts.us-east-1.amazonaws.com`.
 - **The token.** It is sent only in the body of a `POST`, never in a URL. It
   appears in no error message and in no server log line. The file is read
   again each time STS is called, so a rotated token is used. The file must be a
   regular file, so a FIFO or a directory is refused at once with 28000. So is
-  an empty, unreadable or oversized file. The limit is 16 kB, not counting a
-  trailing newline.
+  an empty, unreadable or oversized file, or one holding a NUL byte. The limit
+  is 16 kB, not counting a trailing newline.
 - **Caching.** Each backend keeps the credentials and calls STS again 10 minutes
   before they expire. A reply with no expiry, or one that expires within 10
   minutes, is used for one read only.
-- **Refusals.** An STS error is refused with 28000, naming its code. A reply over
-  64 kB is refused with 54000. A reply without a usable access key, secret or
-  session token is refused with 28000. An `AWS_ROLE_SESSION_NAME` outside STS's
-  pattern is refused with 22023.
+- **Refusals.** An STS error, or any status other than 200, is refused with
+  28000, naming the status and any error code. A reply over 64 kB is refused
+  with 54000. A reply without a usable access key, secret or session token is
+  refused with 28000.
+- **The reply.** The credentials come from the one `<Credentials>` element that
+  is outside every comment, CDATA section and `<Error>` element, and only from
+  inside it. A reply with no such element or more than one, or with a value
+  given twice inside it, is refused with 28000. A value holding `&` or `<` is
+  refused, never decoded.
+- **The session name.** An `AWS_ROLE_SESSION_NAME` outside STS's pattern is
+  refused with 22023.
 
 `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_STS_ENDPOINT` come only from the
 environment. No server, user mapping or table option names them, so no SQL role

@@ -20,6 +20,10 @@ switches below each break the reply one way, for the refusal arms:
                          entities finds a key and one that does not finds none
   --status500            reply 500 with a plain body
   --stall SECONDS        wait this long before answering, for the cancel arm
+  --body-file PATH       reply with this file's bytes, re-read on every request,
+                         so one stub serves a hand-written reply per arm (#2420)
+  --status-file PATH     with --body-file: the reply's status, from this file
+                         when it exists, else 200. A 204 or 304 has no body.
 
 It prints READY once listening. Written fresh for pgColumnar.
 """
@@ -71,7 +75,20 @@ class Handler(http.server.BaseHTTPRequestHandler):
         a = self.server.args
         if a.stall:
             time.sleep(a.stall)
-        if a.status500:
+        if a.body_file:
+            with open(a.body_file, "rb") as f:
+                out = f.read()
+            status = 200
+            try:
+                with open(a.status_file) as f:
+                    status = int(f.read().strip() or 200)
+            except (OSError, TypeError, ValueError):
+                pass
+            if status in (204, 304):
+                self.send_response(status)
+                self.end_headers()
+                return
+        elif a.status500:
             out, status = b"internal error", 500
         elif a.error:
             code, _, msg = a.error.partition(":")
@@ -112,6 +129,8 @@ def main():
     ap.add_argument("--entity", action="store_true")
     ap.add_argument("--status500", action="store_true")
     ap.add_argument("--stall", type=float, default=0)
+    ap.add_argument("--body-file")
+    ap.add_argument("--status-file")
     args = ap.parse_args()
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
     srv.args = args
