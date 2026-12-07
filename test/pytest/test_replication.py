@@ -332,20 +332,21 @@ def _rund(cluster, db, *sqls):
 
 
 def _row(conn, sql):
-    """-> the row `sql` returns as "a|b|c", as psql -At prints it, or the error with
-    its SQLSTATE. A recovery conflict on an idle transaction ends the session, so
-    the error can arrive as the connection closes."""
+    """-> the row `sql` returns as "a|b|c", as psql -At prints it, or a failed-query
+    sentinel that carries the SQLSTATE. A recovery conflict on an idle transaction
+    ends the session, so the error can arrive as the connection closes."""
     try:
         row = conn.execute(sql).fetchone()
         return None if row is None else "|".join(str(v) for v in row)
     except psycopg.Error as exc:
-        return f"error {exc.sqlstate}: {str(exc).splitlines()[0] if str(exc) else type(exc).__name__}"
+        first = str(exc).splitlines()[0] if str(exc) else type(exc).__name__
+        return query_error(f"sqlstate={exc.sqlstate}: {first}")
 
 
 def _verdict(before, after):
     if before and after == before:
         return OLD_OR_40001
-    if isinstance(after, str) and after.startswith("error 40001:"):
+    if isinstance(after, str) and "sqlstate=40001:" in after:
         return OLD_OR_40001
     return f"other rows: read [{after}], before the rewrites [{before}]"
 
