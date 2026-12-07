@@ -111,6 +111,7 @@ bool		pgcolumnar_objstore_buffered = true;	/* #393 */
 bool		pgcolumnar_objstore_pin_reads = true;	/* #1866 */
 int			pgcolumnar_objstore_part_size = 0;	/* #394 remote part size */
 char	   *pgcolumnar_objstore_allowed_endpoints = NULL;	/* #393 allow-list */
+bool		pgcolumnar_iceberg_rest_allow_local_metadata = false;	/* #2435 */
 static char *pgcolumnar_objstore_debug_connect_to = NULL;	/* #2123 test hook */
 int			pgcolumnar_objstore_s3_addressing = COLUMNAR_S3_ADDRESSING_PATH;	/* #621, #2091 */
 bool		pgcolumnar_autovacuum = false;		/* #415 daemon master switch */
@@ -7476,6 +7477,23 @@ _PG_init(void)
 							   PGC_SUSET,
 							   GUC_LIST_INPUT,
 							   NULL, NULL, NULL);
+
+	/*
+	 * An Iceberg REST catalog's metadata-location names the file a REST scan
+	 * reads (#2435). A remote location is held to the endpoint allow-list
+	 * above; a local one (file:// or no scheme) would let the catalog choose
+	 * any server file the caller may read. So a REST scan refuses a local
+	 * metadata-location unless this is on: a catalog serving local tables is a
+	 * test setup. Superuser only, like the allow-list.
+	 */
+	DefineCustomBoolVariable("pgcolumnar.iceberg_rest_allow_local_metadata",
+							 "Lets an Iceberg REST catalog name a local metadata file.",
+							 "Off refuses a file:// or schemeless metadata-location from a REST catalog.",
+							 &pgcolumnar_iceberg_rest_allow_local_metadata,
+							 false,
+							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
 
 	/*
 	 * S3 addressing style (#621), read by the object-store module via

@@ -218,7 +218,9 @@ def irs(pgc_cluster):
     try:
         cluster.initdb()
         with open(datadir / "postgresql.conf", "a") as fh:
-            fh.write("\npgcolumnar.objstore_allowed_endpoints='127.0.0.1'\n")
+            # this catalog serves local tables, a test setup, so it needs the opt-in (#2435)
+            fh.write("\npgcolumnar.objstore_allowed_endpoints='127.0.0.1'\n"
+                     "pgcolumnar.iceberg_rest_allow_local_metadata=on\n")
         started = _pg_ctl(cluster, ["-D", str(datadir), "-l", log, "-w", "start"], {})
         if started.returncode != 0:
             raise RuntimeError(f"the private cluster did not start: {started.stderr}")
@@ -245,6 +247,19 @@ def irs(pgc_cluster):
                                  f"FROM pgcolumnar.iceberg_rest_tables('{cat}','db') AS t")
         r["unknown"] = _refusal(dsn, f"SELECT * FROM pgcolumnar.iceberg_rest_scan('{cat}','db','nosuch') AS t(id bigint)",
                                 "the REST catalog has no such table", " by the catalog's 404")
+        # #2435: the opt-in is on for this cluster; off for one session, the catalog's
+        # file:// location is refused, and a role that is not a superuser cannot turn it on.
+        # `off` swallows the error a build without the setting raises, so there the
+        # scan itself runs and shows the file it reads.
+        off = ("DO $$BEGIN PERFORM set_config('pgcolumnar.iceberg_rest_allow_local_metadata', 'off', false); "
+               "EXCEPTION WHEN OTHERS THEN NULL; END$$; ")
+        r["local file"] = _refusal(dsn, off + f"SELECT * FROM pgcolumnar.iceberg_rest_scan('{cat}','db','events') "
+                                              f"AS t(id bigint)",
+                                   "named a local metadata-location", " naming the local location")
+        _rows(dsn, "CREATE ROLE pgc_rest_local")
+        r["local optin role"] = _refusal(dsn, "SET ROLE pgc_rest_local; "
+                                              "SET pgcolumnar.iceberg_rest_allow_local_metadata = on",
+                                         "iceberg_rest_allow_local_metadata", " naming the setting")
         # The catalog serves only "db": a namespace it does not have must reach it as
         # that namespace and come back as its 404, so a client that ignored its
         # namespace argument can no longer pass.
@@ -302,6 +317,12 @@ def irs(pgc_cluster):
         def location(c):
             return _rows(dsn, f"SELECT pgcolumnar.iceberg_rest_table_location('{c}','db','events')")
 
+        # #2435: a schemeless metadata-location is a local path too
+        bcat = start_fx("bare", "--namespace", "db", "--table", "events", "--metadata-location", str(md))
+        r["local bare"] = _refusal(dsn, off + f"SELECT * FROM pgcolumnar.iceberg_rest_scan('{bcat}','db','events') "
+                                              f"AS t(id bigint)",
+                                   "named a local metadata-location", " naming the local location")
+        r["local bare optin"] = scan(bcat, "db")
         ncat = start_fx("nested", "--namespace", "db.x", "--table", "events", "--extra-table", "more",
                         "--extra-namespace", "db.x.y", "--extra-namespace", "aa",
                         "--namespace-separator", "%2E", "--page-size", "1")
@@ -741,6 +762,20 @@ def test_iceberg_rest_scan_of_an_unknown_table_is_a_clean_not_found(irs, expect)
 
 
 
+def test_a_rest_catalogs_file_metadata_location_is_refused_without_the_opt_in(irs, expect):
+    if _declined(irs, expect):
+        return
+    expect.text(irs["local file"], "22023 naming the local location",
+                "a REST catalog's file:// metadata-location is refused without the opt-in (22023, #2435)")
+
+
+def test_a_non_superuser_cannot_turn_the_local_metadata_opt_in_on(irs, expect):
+    if _declined(irs, expect):
+        return
+    expect.text(irs["local optin role"], "42501 naming the setting",
+                "a role that is not a superuser cannot turn the local metadata opt-in on (42501, #2435)")
+
+
 def test_iceberg_rest_tables_of_an_absent_namespace_is_the_catalogs_404(irs, expect):
     expect.text(irs["list other ns"], "3F000 by the catalog's 404",
                 "iceberg_rest_tables of a namespace the catalog does not have is the catalog's 404")
@@ -799,6 +834,20 @@ def test_the_backend_is_still_up_after_the_rest_read(irs, expect):
 
 
 ROWS5 = "1|eu|10\n2|eu|20\n3|us|30\n4|us|40\n5|us|50"
+
+
+def test_a_rest_catalogs_schemeless_metadata_location_is_refused_without_the_opt_in(irs, expect):
+    if _declined(irs, expect):
+        return
+    expect.text(irs["local bare"], "22023 naming the local location",
+                "a REST catalog's schemeless metadata-location is refused without the opt-in (22023, #2435)")
+
+
+def test_with_the_opt_in_a_schemeless_metadata_location_returns_the_five_rows(irs, expect):
+    if _declined(irs, expect):
+        return
+    expect.text(irs["local bare optin"], ROWS5,
+                "control: with the opt-in, a schemeless metadata-location returns the five rows (#2435)")
 
 
 def test_nested_namespaces_iceberg_rest_namespaces_lists_every_level(irs, expect):

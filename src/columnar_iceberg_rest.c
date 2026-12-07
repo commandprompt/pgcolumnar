@@ -44,6 +44,7 @@
 
 #include "funcapi.h"
 #include "columnar_iceberg.h"
+#include "columnar.h"
 #include "columnar_objstore.h"
 #include "columnar_iceberg_rest.h"
 
@@ -1358,7 +1359,22 @@ rest_scan(FunctionCallInfo fcinfo, bool ns_is_array,
 	 * A metadata-location is a URI. The reader's remote path handles s3:// and
 	 * http(s)://; a file:// location is a local path, and the local read path
 	 * opens a bare filename, so strip the scheme here.
+	 *
+	 * A LOCAL LOCATION IS THE CATALOG CHOOSING A SERVER FILE (#2435). Every
+	 * remote location a catalog hands back is held to the endpoint allow-list,
+	 * but a file:// one, or one with no scheme the object-store reads, named
+	 * any local path the caller may read: /etc/passwd's first token reached the
+	 * error message, and a bare name was read from PGDATA. So it is refused
+	 * unless pgcolumnar.iceberg_rest_allow_local_metadata is on.
 	 */
+	if (!PgColumnarPathIsRemote(PgColumnarS3Alias(loc)) &&
+		!pgcolumnar_iceberg_rest_allow_local_metadata)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("iceberg: the REST catalog named a local metadata-location for table \"%s\"",
+						table),
+				 errdetail("A REST scan reads a local metadata file only when pgcolumnar.iceberg_rest_allow_local_metadata is on."),
+				 errhint("A catalog that serves local tables is a test setup; a superuser can turn the setting on for it.")));
 	if (pg_strncasecmp(loc, "file://", 7) == 0)
 		loc += 7;
 	PgColumnarIcebergScanInto(loc, sel, tupdesc, rsinfo, cfg, "pgcolumnar.iceberg_rest_scan");

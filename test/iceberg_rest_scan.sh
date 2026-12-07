@@ -91,6 +91,8 @@ CAT="http://127.0.0.1:$REST_PORT"
 CRASHES_BEFORE="$(crashes)"
 pg_restart_env "PGCOLUMNAR_ICEBERG_REST_TOKEN='$TOKEN'"
 q "ALTER SYSTEM SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1'" >/dev/null
+# this catalog serves local tables, a test setup, so it needs the opt-in (#2435)
+q "ALTER SYSTEM SET pgcolumnar.iceberg_rest_allow_local_metadata = on" >/dev/null
 q "SELECT pg_reload_conf()" >/dev/null
 
 # ---- premise: the location the catalog reports is the relocated metadata -----
@@ -181,6 +183,24 @@ check "iceberg_rest_scan of an unknown table is a clean not-found (42P01)" \
 	   "the REST catalog has no such table" " by the catalog's 404")" \
 	"42P01 by the catalog's 404"
 
+# ---- #2435: a local metadata-location from a REST catalog needs the opt-in ---
+# This cluster turned pgcolumnar.iceberg_rest_allow_local_metadata on above, so
+# every read here passes through it; turned off for one session, the catalog's
+# file:// location is refused before any file is opened. A role that is not a
+# superuser cannot turn it on: the setting is SUSET, like the endpoint list.
+# OFF turns it off for the session, and swallows the error a build without the
+# setting raises, so there the scan itself runs and shows the file it reads.
+OFF="DO \$\$BEGIN PERFORM set_config('pgcolumnar.iceberg_rest_allow_local_metadata', 'off', false); EXCEPTION WHEN OTHERS THEN NULL; END\$\$;"
+check "a REST catalog's file:// metadata-location is refused without the opt-in (22023, #2435)" \
+	"$(refusal_of "$OFF SELECT * FROM pgcolumnar.iceberg_rest_scan('$CAT','db','events') AS t(id bigint)" \
+	   "named a local metadata-location" " naming the local location")" \
+	"22023 naming the local location"
+q "CREATE ROLE pgc_rest_local" >/dev/null
+check "a role that is not a superuser cannot turn the local metadata opt-in on (42501, #2435)" \
+	"$(refusal_of "SET ROLE pgc_rest_local; SET pgcolumnar.iceberg_rest_allow_local_metadata = on" \
+	   "iceberg_rest_allow_local_metadata" " naming the setting")" \
+	"42501 naming the setting"
+
 # ---- the namespace argument is the one asked for ---------------------------
 # The catalog serves only "db". A client that ignored its namespace argument
 # (sent "db" whatever it was given) passed every check above, because they all
@@ -264,6 +284,20 @@ start_fx() {
 	pgc_await_ready "$PGC_WORKDIR/$name.out" "$!" "REST catalog fixture $name on port $FX_PORT"
 }
 ROWS5="$(printf '1|eu|10\n2|eu|20\n3|us|30\n4|us|40\n5|us|50')"
+
+# #2435: a metadata-location with no scheme is a local path too. Without the
+# opt-in it is refused; with it, it reads as the file:// form does.
+start_fx bare --namespace db --table events --metadata-location "$MD"
+BARECAT="http://127.0.0.1:$FX_PORT"
+check "a REST catalog's schemeless metadata-location is refused without the opt-in (22023, #2435)" \
+	"$(refusal_of "$OFF SELECT * FROM pgcolumnar.iceberg_rest_scan('$BARECAT','db','events') AS t(id bigint)" \
+	   "named a local metadata-location" " naming the local location")" \
+	"22023 naming the local location"
+check "control: with the opt-in, a schemeless metadata-location returns the five rows (#2435)" \
+	"$(rows_of "SELECT id || '|' || region || '|' || amount
+	            FROM pgcolumnar.iceberg_rest_scan('$BARECAT','db','events') AS t(id bigint, region text, amount int)
+	            ORDER BY id")" \
+	"$ROWS5"
 
 # Nested namespaces. Like the Apache Iceberg 1.12 REST catalog, this fixture
 # advertises namespace-separator %2E and answers 400 to a %1F path. It lists

@@ -870,7 +870,9 @@ def tt(pgc_cluster, server_dir):
                     break
                 time.sleep(0.1)
             cat = f"http://127.0.0.1:{port}"
-            allow = ("SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1'",)
+            # a local metadata-location from a catalog needs the opt-in (#2435)
+            allow = ("SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1'",
+                     "SET pgcolumnar.iceberg_rest_allow_local_metadata = on")
             put(REST[0], str(out.read_text(errors="replace").count("READY")), "1")
             put(REST[1], _ids(dsn, f"pgcolumnar.iceberg_rest_scan('{cat}', 'db', 'tt') AS t(id bigint)", allow), I4)
             rest = []
