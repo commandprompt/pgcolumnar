@@ -661,6 +661,49 @@ def sr(pgc_cluster):
         (data / "__put_delay__").unlink(missing_ok=True)
         r["sticky"] = f"{' '.join(states)} listings in the second={l2 - l1}"
 
+        # ---- a cleanup listing that fails still clears its source (#2436) ----
+        s3, sts = start_s3("srcerr", 0), start_sts("srcerr", "--expires-in", "30", "--stop-after", "3600")
+        webid_env(s3, sts)
+        (data / "__uploads_delay__").write_text("9\n")
+        (data / "__list_uploads_status__").write_text("500\n")
+        states, first_done = [], threading.Event()
+
+        def srcerr():
+            try:
+                with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+                    conn.execute("SET pgcolumnar.objstore_part_size = 1048576")
+                    for timeout, sql in (
+                            ("8s", f"SELECT pgcolumnar.export_parquet('sr_src', 's3://{BUCKET}/out/srcerr1.parquet')"),
+                            ("30s", "SELECT pg_sleep(6)"),
+                            ("7s", f"SELECT pgcolumnar.parallel_export_parquet('sr_src', 's3://{BUCKET}/out/srcerr2', 4)")):
+                        if timeout == "7s":     # one PUT per worker, held by the fixture
+                            conn.execute("RESET pgcolumnar.objstore_part_size")
+                        conn.execute(f"SET statement_timeout = '{timeout}'")
+                        try:
+                            conn.execute(sql)
+                        except psycopg.Error as exc:
+                            states.append(exc.sqlstate or type(exc).__name__)
+                        first_done.set()
+            except psycopg.Error as exc:
+                states.append(exc.sqlstate or type(exc).__name__)
+            first_done.set()
+
+        def err_listings():
+            return sum(1 for ln in _lines(work / "s3_srcerr.log") if ln.startswith("GET ") and "uploads" in ln)
+
+        th = threading.Thread(target=srcerr)
+        th.start()
+        first_done.wait(30)
+        (data / "__uploads_delay__").unlink(missing_ok=True)
+        (data / "__list_uploads_status__").unlink(missing_ok=True)
+        l1 = err_listings()
+        (data / "__put_delay__").write_text("30\n")
+        th.join(120)
+        l2 = err_listings()
+        time.sleep(25)
+        (data / "__put_delay__").unlink(missing_ok=True)
+        r["srcerr"] = f"{' '.join(states)} first listings={l1} listings in the second={l2 - l1}"
+
         after = _crashes(log)
         r["died"] = str(after - before) if isinstance(after, int) and isinstance(before, int) else str(after)
         yield r
@@ -724,6 +767,8 @@ CHECKS = [
      "57014 57014 listings in the second=0"),
     ("parc", "a cancelled parallel export's upload listing asks STS nothing",
      "57014 STS calls beyond the DELETEs=0 listings=0"),
+    ("srcerr", "after a cleanup whose listing failed, a later cancelled parallel export in the same session lists no uploads",
+     "57014 57014 first listings=1 listings in the second=0"),
     ("died", "no backend died in this suite", "0"),
 ]
 
