@@ -1065,7 +1065,12 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   took its lock. A writer can fail this way on main too. Two cases lead there.
   Its wait ended at `deadlock_timeout` first. Or it reused a plan without
   planning, a generic plan of a prepared statement or of PL/pgSQL, which skips
-  the wait.
+  the wait. An `UPDATE` of a table with a unique index gets this `40001` too
+  when the rewrite has committed before the `UPDATE` reaches the row (#2441).
+  Before, it got `23505`, a duplicate key the user never wrote: the new version's
+  unique check met the rewrite's copy of the row first. If the rewrite is still
+  open when the `UPDATE` reaches the row, the unique check waits for it and still
+  gets `23505` once it commits.
 - Run each of `pgcolumnar.recluster` and `pgcolumnar.compact_rewrite` in its own
   transaction. The first verb keeps the storage-row lock until commit. A second
   verb in the same transaction then waits for a busy row group while it holds that
