@@ -191,7 +191,7 @@ start_sts mand --expires-in 4 --stop-after 4 --fail-after 1
 webid "$S3_mand" "$STS_mand"
 r="$(res "$RP")"
 check "a renewal that fails at the real expiry refuses the read with the STS code, after its first requests (28000)" \
-	"$(state "$r") $(grep -c 'AccessDenied' "$PGC_WORKDIR/last.err") sts=$(calls mand) $([ "$(reqs mand)" -ge 4 ] && echo 'read first' || echo "only $(reqs mand) requests first")" \
+	"$(state "$r") $(grep -c '^ERROR:.*AccessDenied' "$PGC_WORKDIR/last.err") sts=$(calls mand) $([ "$(reqs mand)" -ge 4 ] && echo 'read first' || echo "only $(reqs mand) requests first")" \
 	"28000 1 sts=2 read first"
 
 # ---- a renewal at the real expiry that cannot reach STS -------------------------

@@ -19057,7 +19057,7 @@ Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses 
 | the upload listing outside the no-renewal state | the cancelled parallel export: one STS call beyond the DELETEs, and one listing |
 | an oversized STS reply not among the downgraded codes | the oversized-reply arm: the read ends with 54000 |
 | the cleanup source not cleared when a sink cleanup ends | the sticky arm and the liveness check: the dispatcher's listing trips its assert |
-| a failed mandatory renewal downgraded like an advisory one | the mandatory arm and the unreachable-STS-at-expiry arm: the read completes |
+| a failed mandatory renewal downgraded like an advisory one | the unreachable-STS-at-expiry arm: the read completes. The mandatory arm: its 28000 then comes from S3 refusing the expired key, with no `AccessDenied` in the error and a third STS call |
 
 Seven checks are never red: three premises, the static-key control, the terminated backend, the parallel count, and alice's refusal after the cursor. One more mutant survives: the advisory catch not restoring the holdoff counts. No caller signs with interrupts held, so nothing reaches it today.
 

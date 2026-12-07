@@ -2697,11 +2697,14 @@ os_web_identity_credentials(const char *role, const char *region, const char *ur
 	why = os_sts_credentials(reply, c);
 	/*
 	 * The values are copied out; the reply holds the secret in plain text.
-	 * Zeroing here and in os_webid_renew is partial, not a promise: it
-	 * covers the request body, the reply, a replaced secret and its signing
-	 * key, and an uncached secret, on the path that succeeds. The encoded
-	 * token, the HTTP layer's buffers, the cache's copies, and whatever an
-	 * error or a cancel leaves are freed without zeroing (#2427 review).
+	 * Zeroing here and in os_webid_renew is partial, not a promise. On the
+	 * path that succeeds it covers the request body, the reply, a handle's
+	 * replaced secret and its signing key, and the uncached secret a renewal
+	 * got. Freed without zeroing: the encoded token, the HTTP layer's
+	 * buffers, the parse copy of a reply that is cached, the cache's own
+	 * copies, the first resolve's uncached secret, h->secret in
+	 * os_free_handle, cleanup's copy of the sink credential, and whatever an
+	 * error or a cancel leaves (#2427 review).
 	 */
 	explicit_bzero(reply, strlen(reply));
 	if (res.body != NULL)
