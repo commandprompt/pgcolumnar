@@ -3243,5 +3243,6 @@ guard_tests 960
 # restated by jdatcmd onto 9afdd9b6: 10004 + 0 (main's #2430 adds no test) = 10004.
 # restated by jdatcmd onto d7845a48: 10004 + 0 (main's #2432 adds no test) = 10004.
 # #2434 (OffgridwithJD), restated onto aafd278e: 10004 + 27 (test_iceberg_hostile_metadata.py, by collection) = 10031.
-# #2435 (OffgridwithJD), on #2434 at 14335135: 10031 + 4 (the local metadata-location tests in test_iceberg_rest_scan.py) = 10035.
-cluster_tests 10035
+# #2434 C1 (jdatcmd's review of #2438): 10031 + 5 (the default-refusal, two raised-setting, hint and superuser arms) = 10036.
+# #2435 (OffgridwithJD), on #2434 at 55e0cedc: 10036 + 4 (the local metadata-location tests in test_iceberg_rest_scan.py) = 10040.
+cluster_tests 10040

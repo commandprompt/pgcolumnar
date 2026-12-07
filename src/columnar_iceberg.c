@@ -997,18 +997,23 @@ ice_resolve(JsonbContainer *root, const char *path,
  * effect after 5.1 s. So the text is first walked by core's own JSON parser
  * with no semantic actions but four counters: that walk keeps nothing, checks
  * for interrupts as it goes, and refuses with 54000 a document holding more
- * values or more containers than any table's metadata needs. Only a document
+ * values or more containers than the limits below allow. Only a document
  * under both limits reaches jsonb_in, which then raises any syntax error the
  * walk passed over, as it always did.
  *
- * The limits are generous on purpose. A snapshot of real metadata is about 25
- * values, 2 of them containers, in about 600 bytes, so a metadata file at the
- * 64 MiB read cap holds about 3 million values and 250,000 containers.
- * Measured, a document at the limits costs jsonb_in a few hundred MB, where an
- * unbounded one cost 5.6 GB.
+ * The limits are settings, pgcolumnar.iceberg_json_max_values and
+ * pgcolumnar.iceberg_json_max_containers, because a real table can pass them:
+ * each unexpired snapshot adds 3 containers and 21 values to a metadata file
+ * pyiceberg 0.12.0 writes (the snapshot, its summary and its snapshot-log
+ * entry; jdatcmd, review of #2438), so the defaults of 8,000,000 values and
+ * 1,000,000 containers refuse a table with about 333,000 snapshots. Measured, a
+ * document at the defaults costs jsonb_in a few hundred MB, where an unbounded
+ * one cost 5.6 GB. They are superuser-only: the limit is the memory a table's
+ * writer or a catalog can make this backend spend, which is not a user's to
+ * raise.
  */
-#define ICE_JSON_MAX_VALUES		((int64) 8 * 1000 * 1000)
-#define ICE_JSON_MAX_CONTAINERS	((int64) 1000 * 1000)
+int			pgcolumnar_iceberg_json_max_values = PGC_ICE_JSON_MAX_VALUES_DEFAULT;
+int			pgcolumnar_iceberg_json_max_containers = PGC_ICE_JSON_MAX_CONTAINERS_DEFAULT;
 
 #if PG_VERSION_NUM >= 160000
 #define ICE_JSON_ACTION JsonParseErrorType
@@ -1034,23 +1039,29 @@ ice_json_count(IceJsonBudget *b, bool container)
 		b->containers++;
 	if ((b->values & 0xFFFF) == 0)
 		CHECK_FOR_INTERRUPTS();
-	if (b->values > ICE_JSON_MAX_VALUES || b->containers > ICE_JSON_MAX_CONTAINERS)
+	if (b->values > pgcolumnar_iceberg_json_max_values ||
+		b->containers > pgcolumnar_iceberg_json_max_containers)
 	{
-		bool		vals = b->values > ICE_JSON_MAX_VALUES;
-		long long	lim = vals ? ICE_JSON_MAX_VALUES : ICE_JSON_MAX_CONTAINERS;
+		bool		vals = b->values > pgcolumnar_iceberg_json_max_values;
+		long long	lim = vals ? pgcolumnar_iceberg_json_max_values
+			: pgcolumnar_iceberg_json_max_containers;
 		const char *unit = vals ? "values" : "objects and arrays";
+		const char *guc = vals ? "pgcolumnar.iceberg_json_max_values"
+			: "pgcolumnar.iceberg_json_max_containers";
 
 		if (b->path != NULL)
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 					 errmsg("iceberg: the %s \"%s\" holds more than %lld JSON %s",
 							b->what, b->path, lim, unit),
-					 errdetail("No Iceberg table's metadata needs that many; the document is refused before it is built.")));
+					 errdetail("The document is refused before it is built, which bounds the memory it can take."),
+					 errhint("A superuser can raise %s to read it.", guc)));
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("iceberg: the %s holds more than %lld JSON %s",
 						b->what, lim, unit),
-				 errdetail("No Iceberg table's metadata needs that many; the document is refused before it is built.")));
+				 errdetail("The document is refused before it is built, which bounds the memory it can take."),
+				 errhint("A superuser can raise %s to read it.", guc)));
 	}
 }
 

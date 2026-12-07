@@ -33,6 +33,9 @@ TEST = pathlib.Path(__file__).resolve().parents[1]
 GENERATOR = TEST / "fixtures" / "iceberg" / "gen_hostile_metadata.py"
 COLS = "AS t(id bigint)"
 ALLOW = "SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1'"
+MAXC = "pgcolumnar.iceberg_json_max_containers"
+MAXV = "pgcolumnar.iceberg_json_max_values"
+NOSUPER = "pgc_hm_nosuper"
 REST_NAME = ("a REST loadTable reply holding more than 1000000 JSON arrays is refused before it is "
              "built (54000)")
 
@@ -66,6 +69,19 @@ def _refusal(dsn, sql, phrase, setup=None):
             return query_error(_message(exc))
         msg = exc.diag.message_primary or ""
         return exc.sqlstate if phrase in msg else f"{exc.sqlstate} (another refusal: {msg})"
+    return f"no error ({v[0][0] if v and v[0] else ''})"
+
+
+def _hint(dsn, sql):
+    """-> the hint of the error sql raised, "(no hint)" when it raised one without a
+    hint, "no error (...)", or query_error()"""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            v = conn.execute(sql).fetchall()
+    except psycopg.Error as exc:
+        if not exc.sqlstate:
+            return query_error(_message(exc))
+        return exc.diag.message_hint or "(no hint)"
     return f"no error ({v[0][0] if v and v[0] else ''})"
 
 
@@ -169,6 +185,16 @@ def hm(pgc_cluster, server_dir):
         r["jsonmany"] = _refusal(dsn, _scan(mdir, "jsonmany"),
                                  "holds more than 1000000 JSON objects and arrays")
         r["jsonzeros"] = _refusal(dsn, _scan(mdir, "jsonzeros"), "holds more than 8000000 JSON values")
+        r["jsonvalues"] = _refusal(dsn, _scan(mdir, "jsonvalues"), "holds more than 8000000 JSON values")
+        r["jsonmany raised"] = _one(dsn, _ids_sql(mdir, "jsonmany"), setup=f"SET {MAXC} = 2000000")
+        r["jsonvalues raised"] = _one(dsn, _ids_sql(mdir, "jsonvalues"), setup=f"SET {MAXV} = 9000000")
+        r["hints"] = f"{_hint(dsn, _scan(mdir, 'jsonmany'))}|{_hint(dsn, _scan(mdir, 'jsonvalues'))}"
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
+            a.execute(f"DROP ROLE IF EXISTS {NOSUPER}")
+            a.execute(f"CREATE ROLE {NOSUPER}")
+        r["nosuper"] = "|".join(
+            _refusal(dsn, f"SET {g} = {v}", "permission denied to set parameter", setup=f"SET ROLE {NOSUPER}")
+            for g, v in ((MAXC, 2000000), (MAXV, 9000000)))
         r["objstore"] = _objstore_installed(pgc_cluster.pg_config)
         r["mdloc"] = f"file://{mdir / 'base.metadata.json'}"
         if r["objstore"]:
@@ -198,6 +224,7 @@ def hm(pgc_cluster, server_dir):
             srv.wait()
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
             a.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+            a.execute(f"DROP ROLE IF EXISTS {NOSUPER}")
 
 
 def _hm(request, expect):
@@ -313,6 +340,52 @@ def test_json_values_refused(request, expect):
         return
     expect.text(hm["jsonzeros"], "54000",
                 "a metadata file of 30000000 zeros is refused before it is built (54000, not XX000)")
+
+
+# The two limits are settings a superuser raises for a table whose history is longer
+# than the defaults allow (#2434, jdatcmd's review): each refusal's hint names the
+# setting that lifts it, and with it raised the same file reads.
+def test_json_values_refused_at_default(request, expect):
+    hm = _hm(request, expect)
+    if hm is None:
+        return
+    expect.text(hm["jsonvalues"], "54000",
+                "a metadata file holding 8000100 JSON nulls is refused at the default value limit (54000)")
+
+
+def test_json_containers_raised_reads(request, expect):
+    hm = _hm(request, expect)
+    if hm is None:
+        return
+    expect.text(hm["jsonmany raised"], "1,2,3,4,5",
+                "a metadata file holding more than 1000000 JSON arrays reads with iceberg_json_max_containers "
+                "raised to 2000000 (#2434)")
+
+
+def test_json_values_raised_reads(request, expect):
+    hm = _hm(request, expect)
+    if hm is None:
+        return
+    expect.text(hm["jsonvalues raised"], "1,2,3,4,5",
+                "a metadata file holding 8000100 JSON nulls reads with iceberg_json_max_values raised to "
+                "9000000 (#2434)")
+
+
+def test_json_refusal_hints_name_the_setting(request, expect):
+    hm = _hm(request, expect)
+    if hm is None:
+        return
+    expect.text(hm["hints"], f"A superuser can raise {MAXC} to read it.|A superuser can raise {MAXV} to read it.",
+                "each JSON refusal's hint names the setting that raises its limit (#2434)")
+
+
+def test_json_limits_need_superuser(request, expect):
+    hm = _hm(request, expect)
+    if hm is None:
+        return
+    expect.text(hm["nosuper"], "42501|42501",
+                "a role that is not a superuser cannot raise iceberg_json_max_containers or "
+                "iceberg_json_max_values (42501)")
 
 
 def test_premise_rest_fixture(request, expect):

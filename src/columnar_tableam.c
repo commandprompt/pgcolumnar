@@ -89,6 +89,7 @@
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 #include "columnar_objstore.h"
+#include "columnar_iceberg.h"	/* the Iceberg JSON budget settings (#2434) */
 
 PG_MODULE_MAGIC;
 
@@ -7569,6 +7570,36 @@ _PG_init(void)
 							PGC_EXPORT_GROUP_BYTES_MAX,
 							1024, PGC_EXPORT_GROUP_BYTES_MAX,
 							PGC_USERSET,
+							0,
+							NULL, NULL, NULL);
+
+	/*
+	 * The JSON budget for Iceberg metadata, a Puffin footer and a REST catalog's
+	 * replies (#2434). See PgColumnarIcebergParseJson. Superuser-only: the
+	 * limit bounds the memory a table's writer or a catalog, neither of them
+	 * trusted, can make this backend spend building the document. The range
+	 * is 1000 to INT_MAX: INT_MAX lifts the budget, since a metadata file or
+	 * REST reply under its 64 MiB cap holds fewer than 34 million values.
+	 */
+	DefineCustomIntVariable("pgcolumnar.iceberg_json_max_values",
+							"Most JSON values an Iceberg metadata file, Puffin footer or REST catalog reply may hold.",
+							"A larger document is refused with 54000 before it is built. "
+							"Each unexpired snapshot adds about 21 values.",
+							&pgcolumnar_iceberg_json_max_values,
+							PGC_ICE_JSON_MAX_VALUES_DEFAULT,
+							1000, INT_MAX,
+							PGC_SUSET,
+							0,
+							NULL, NULL, NULL);
+
+	DefineCustomIntVariable("pgcolumnar.iceberg_json_max_containers",
+							"Most JSON objects and arrays an Iceberg metadata file, Puffin footer or REST catalog reply may hold.",
+							"A larger document is refused with 54000 before it is built. "
+							"Each unexpired snapshot adds about 3 objects and arrays.",
+							&pgcolumnar_iceberg_json_max_containers,
+							PGC_ICE_JSON_MAX_CONTAINERS_DEFAULT,
+							1000, INT_MAX,
+							PGC_SUSET,
 							0,
 							NULL, NULL, NULL);
 

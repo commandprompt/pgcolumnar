@@ -50,6 +50,9 @@
 #   jsonmany   JSON_MANY empty arrays, over the 1,000,000-container budget
 #   jsonnear   JSON_NEAR empty arrays, under it: ids 1..5
 #   jsonzeros  JSON_ZEROS zeros, about 60 MB, over the 8,000,000-value budget
+#   jsonvalues JSON_VALUES nulls, about 40 MB, just over the 8,000,000-value
+#              budget and under the 1,000,000-container one: refused at the
+#              default, ids 1..5 with pgcolumnar.iceberg_json_max_values raised
 import json
 import os
 import shutil
@@ -78,6 +81,7 @@ PD_ROWS = 2000000
 JSON_MANY = 1000100
 JSON_NEAR = 990000
 JSON_ZEROS = 30000000
+JSON_VALUES = 8000100
 SNAP = 7766554433221100
 
 
@@ -321,10 +325,12 @@ facts += [("pd_rows", PD_ROWS)]
 metadata_list = open(f"{MD}/base-list.avro", "rb").read()
 for name, extra in (("jsonmany", '"pgc-pad":[' + ",".join(["[]"] * JSON_MANY) + "]"),
                     ("jsonnear", '"pgc-pad":[' + ",".join(["[]"] * JSON_NEAR) + "]"),
-                    ("jsonzeros", '"pgc-pad":[' + "0," * (JSON_ZEROS - 1) + "0]")):
+                    ("jsonzeros", '"pgc-pad":[' + "0," * (JSON_ZEROS - 1) + "0]"),
+                    ("jsonvalues", '"pgc-pad":[' + "null," * (JSON_VALUES - 1) + "null]")):
     open(f"{MD}/{name}-list.avro", "wb").write(metadata_list)
     metadata(name, extra=extra)
 facts += [("json_many", JSON_MANY), ("json_near", JSON_NEAR), ("json_zeros", JSON_ZEROS),
+          ("json_values", JSON_VALUES),
           ("jsonzeros_bytes", os.path.getsize(f"{MD}/jsonzeros.metadata.json"))]
 
 for k, v in facts:
