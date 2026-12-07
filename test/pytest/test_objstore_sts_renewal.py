@@ -185,6 +185,14 @@ def sr(pgc_cluster):
     tokfile.chmod(0o644)
 
     def start_s3(name, delay):
+        # Every arm starts here. The previous arm's fixtures are done, so they
+        # are stopped and their port slots reused: 27 arms of two fixtures each
+        # do not fit in a worker's block of ports.
+        while procs:
+            old = procs.pop()
+            old.kill()
+            old.wait()
+        slot[0] = 3
         creds, keys = work / f"creds_{name}", work / f"keys_{name}"
         for f in (creds, keys):
             f.write_text("")
@@ -563,7 +571,7 @@ def sr(pgc_cluster):
         # ---- a cancelled parallel export's cleanup asks STS nothing ----
         s3, sts = start_s3("parc", 0), start_sts("parc", "--expires-in", "30", "--stop-after", "3600")
         webid_env(s3, sts)
-        (data / "__part_delay__").write_text("9\n")
+        (data / "__put_delay__").write_text("9\n")
         got = {}
 
         def parc():
@@ -576,7 +584,7 @@ def sr(pgc_cluster):
         n1 = calls("parc")
         th.join(120)
         time.sleep(12)
-        (data / "__part_delay__").unlink(missing_ok=True)
+        (data / "__put_delay__").unlink(missing_ok=True)
         r["parc"] = f"{got['res'].state if 'res' in got else 'no result'} after the cancel: sts+{calls('parc') - n1}"
 
         after = _crashes(log)
