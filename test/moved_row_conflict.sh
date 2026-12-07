@@ -425,10 +425,11 @@ check "READ COMMITTED: an UPDATE that starts after a concurrent compact_rewrite 
 
 OR_WAITS="$PGC_WORKDIR/oprw.waits"
 : > "$OR_WAITS"
-oprw() {	# oprw ISOLATION VERB COMMIT|ROLLBACK TABLE [WRITER_SQL] -> "W's outcome|row 7's count:min(v)"
+oprw() {	# oprw ISOLATION VERB COMMIT|ROLLBACK TABLE [WRITER_SQL PRE_SQL] -> "W's outcome|row 7's count:min(v)"
 	local iso="$1" verb="$2" fin="$3" t="$4" wsql="${5:-UPDATE $4 SET v = v + 1 WHERE id = 7}"
 	local gate gate_pid rw rw_pid rw_xid w w_pid waited=0 i rc got out="$PGC_WORKDIR/oprw_w.out"
 	fresh "$t" pgcolumnar
+	[ -n "${6:-}" ] && psql_run "$6" >/dev/null
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
 		-c "SELECT pg_advisory_lock(2446); SET application_name = 'or_gate'; SELECT pg_sleep(600);" >/dev/null 2>&1 &
 	gate=$!
@@ -448,16 +449,17 @@ oprw() {	# oprw ISOLATION VERB COMMIT|ROLLBACK TABLE [WRITER_SQL] -> "W's outcom
 		-c "SET application_name = 'or_w'; BEGIN ISOLATION LEVEL $iso; $wsql; COMMIT;" > "$out" 2>&1 &
 	w=$!
 	w_pid="$(wait_for_app or_w)"
-	for i in $(seq 1 300); do	# W waits on R's transaction id
+	[ -n "${5:-}" ] && { wait "$w"; rc=$?; }	# a writer that meets a committed key does not wait on R
+	[ -z "${5:-}" ] && for i in $(seq 1 300); do	# W waits on R's transaction id
 		[ -n "$rw_xid" ] && [ "$(q "SELECT count(*) FROM pg_locks WHERE pid = ${w_pid:-0} AND NOT granted
 		        AND locktype = 'transactionid' AND transactionid = '$rw_xid'::xid")" = 1 ] && { waited=1; break; }
 		sleep 0.1
 	done
-	echo "$waited" >> "$OR_WAITS"
+	[ -z "${5:-}" ] && echo "$waited" >> "$OR_WAITS"
 	q "SELECT pg_terminate_backend(${gate_pid:-0})" >/dev/null
 	wait "$gate" 2>/dev/null
 	wait "$rw"
-	wait "$w"; rc=$?
+	[ -z "${5:-}" ] && { wait "$w"; rc=$?; }
 	got="$(sed -n 's/^.*ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p' "$out" | head -1)"
 	[ -z "$got" ] && [ "$rc" -ne 0 ] && got="psql rc=$rc"	# a crash prints no SQLSTATE
 	echo "${got:-ok}|$(rowk "$t" 7)"
@@ -472,6 +474,14 @@ for verb in compact recluster; do
 		check "$iso: an UPDATE that waited on a still-open $vn commits once the rewrite rolls back, on a table with a unique index" \
 			"$(oprw "$iso" $verb ROLLBACK "${t}_r")" "ok|1:8"
 	done
+done
+# A genuine duplicate stays 23505. A concurrent INSERT cannot run while the rewrite is
+# open (it waits for the rewrite's storage-row lock), so the other key is committed
+# before the rewrite starts, and the UPDATE moves row 7 onto it while the rewrite is open.
+for iso in "READ COMMITTED" "REPEATABLE READ"; do
+	t="ord_${iso%% *}"; t="${t,,}"
+	check "$iso: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 23505 while a concurrent compact_rewrite is open" \
+		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 200 WHERE id = 7" "INSERT INTO $t VALUES (200, 0)")|$(rowk "$t" 200)" "23505|1:7|1:0"
 done
 check "premise (#2446): each UPDATE above waited on the open rewrite's transaction before it ended" \
 	"$(grep -c '^1$' "$OR_WAITS")/$(grep -c . "$OR_WAITS")" "8/8"

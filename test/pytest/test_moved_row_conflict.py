@@ -426,12 +426,15 @@ def _moved_writes(dsn, r):
     r["after commit"] = _txn_of(dsn, ["UPDATE n6 SET v = v + 1 WHERE id = 7"]) + "|" + _rowk(dsn, "n6", 7)
 
 
-def _oprw(dsn, waits, iso, verb, fin, t, wsql=None):
+def _oprw(dsn, waits, iso, verb, fin, t, wsql=None, pre=None):
     """#2446: R runs the rewrite in an open transaction and stays open; W's UPDATE of row 7
     meets the rewrite's uncommitted copy of key 7 at its unique check and waits on R's
     transaction; then R ends with `fin`. -> "W's outcome|row 7's count:min(v)". Appends to
     `waits` whether W was seen waiting on R's transaction id. A thread runs W."""
     _fresh(dsn, t, "pgcolumnar")
+    if pre:
+        _run(dsn, pre)
+    custom = wsql is not None
     wsql = wsql or f"UPDATE {t} SET v = v + 1 WHERE id = 7"
     rw = psycopg.connect(dsn, autocommit=True)
     w = psycopg.connect(dsn, autocommit=True)
@@ -453,6 +456,10 @@ def _oprw(dsn, waits, iso, verb, fin, t, wsql=None):
         xid = str(rw.execute("SELECT txid_current() % (2^32)::bigint").fetchone()[0])
         th = threading.Thread(target=run)
         th.start()
+        if custom:  # a writer that meets a committed key does not wait on R
+            th.join(60)
+            rw.execute(fin)
+            return out.get("got", "writer did not finish") + "|" + _rowk(dsn, t, 7)
         waited = False
         for _ in range(300):
             if _one(dsn, f"SELECT count(*) FROM pg_locks WHERE pid = {w.info.backend_pid} AND NOT granted "
@@ -477,6 +484,10 @@ def _open_rewrite(dsn, r):
             t = f"or{verb[0]}_{iso.split()[0].lower()}"
             r[("open", verb, iso, "COMMIT")] = _oprw(dsn, waits, iso, verb, "COMMIT", t + "_c")
             r[("open", verb, iso, "ROLLBACK")] = _oprw(dsn, waits, iso, verb, "ROLLBACK", t + "_r")
+    for iso in ("READ COMMITTED", "REPEATABLE READ"):
+        t = f"ord_{iso.split()[0].lower()}"
+        r[("open dup", iso)] = (_oprw(dsn, waits, iso, "compact", "COMMIT", t, f"UPDATE {t} SET id = 200 WHERE id = 7",
+                                      f"INSERT INTO {t} VALUES (200, 0)") + "|" + _rowk(dsn, t, 200))
     r["open waits"] = f"{sum(1 for x in waits if x)}/{len(waits)}"
 
 
@@ -786,6 +797,12 @@ def test_update_racing_an_open_rewrite_fails_40001_once_it_commits(mr, expect, v
 def test_update_waiting_on_an_open_rewrite_commits_once_it_rolls_back(mr, expect, verb, vn, iso):
     expect.text(mr[("open", verb, iso, "ROLLBACK")], "ok|1:8",
                 f"{iso}: an UPDATE that waited on a still-open {vn} commits once the rewrite rolls back, on a table with a unique index")
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
+def test_genuine_duplicate_during_an_open_rewrite_fails_23505(mr, expect, iso):
+    expect.text(mr[("open dup", iso)], "23505|1:7|1:0",
+                f"{iso}: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 23505 while a concurrent compact_rewrite is open")
 
 
 def test_every_update_waited_on_the_open_rewrite(mr, expect):
