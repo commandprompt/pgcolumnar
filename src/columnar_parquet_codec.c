@@ -43,11 +43,23 @@
  * AND IT CAN BE CANCELLED: CHECK_FOR_INTERRUPTS every SNAPPY_INTERRUPT_BYTES of
  * output. The loop used to run to the end of the block, up to 256 MiB of Avro
  * or a whole Parquet page, before a cancel took effect.
+ *
+ * NO BUFFER IS SIZED FROM A LENGTH THE BYTES CANNOT BACK (#2433). The stream's
+ * own length varint sizes the output, so it is checked before the buffer grows:
+ *  - against `expect`, the length the caller knows from elsewhere (a Parquet
+ *    page header's usize), when it is not negative. A varint that disagrees is
+ *    corrupt, and it used to size the buffer first: 110 bytes claiming
+ *    0x3FFFFFF0 bought a 1 GB address-space peak, 0xFFFFFFFF an XX000;
+ *  - against the format's expansion bound: a copy with a 2-byte offset is the
+ *    densest element, 64 bytes from 3, so n bytes after the varint decode to at
+ *    most ceil(n * 64 / 3). That holds even where the header agrees.
+ * Avro's caller checks both itself before it allocates (av_snappy), and passes
+ * -1.
  * ------------------------------------------------------------------------- */
 #define SNAPPY_INTERRUPT_BYTES	(4 * 1024 * 1024)
 
 static bool
-snappy_raw_uncompress(const uint8 *in, size_t inlen, StringInfo out)
+snappy_raw_uncompress(const uint8 *in, size_t inlen, StringInfo out, int64 expect)
 {
 	size_t		pos = 0;
 	uint32		ulen = 0;
@@ -67,6 +79,10 @@ snappy_raw_uncompress(const uint8 *in, size_t inlen, StringInfo out)
 			return false;
 	}
 
+	if (expect >= 0 && (int64) ulen != expect)
+		return false;
+	if ((uint64) ulen > ((uint64) (inlen - pos) * 64 + 2) / 3)
+		return false;
 	enlargeStringInfo(out, ulen);
 	while (pos < inlen)
 	{
@@ -165,8 +181,60 @@ snappy_raw_uncompress(const uint8 *in, size_t inlen, StringInfo out)
 bool
 PgColumnarSnappyRawUncompress(const uint8 *in, size_t inlen, StringInfo out)
 {
-	return snappy_raw_uncompress(in, inlen, out);
+	return snappy_raw_uncompress(in, inlen, out, -1);
 }
+
+/*
+ * THE MOST OUTPUT ONE DECODER CALL MAY WRITE BETWEEN INTERRUPT CHECKS (#2433).
+ * GZIP, ZSTD and BROTLI pages used to decode in one call each: 1.6 KB of BROTLI
+ * decodes to 1 GiB in 2.5 s, none of which a cancel could stop. Each now
+ * decodes in steps of at most this much output, with CHECK_FOR_INTERRUPTS
+ * before each, as av_inflate does for Avro's deflate.
+ *
+ * LZ4_RAW STILL DECODES IN ONE CALL. A raw LZ4 block has no point to stop and
+ * resume at short of decoding it again from its start, and its format expands
+ * at most 255 to 1, so a page of 1 GiB needs 4 MiB of file and decodes in about
+ * half a second. The reader checks for interrupts before every page, which
+ * bounds the wait at one such page.
+ */
+#define PQC_DECODE_STEP		((size_t) 4 * 1024 * 1024)
+
+#ifdef PGC_HAVE_ZLIB
+/*
+ * zlib's allocator on palloc (#2433), as av_inflate's is (#2400): an ERROR
+ * while the stream is open, an output buffer that cannot be allocated or a
+ * cancel between steps, frees zlib's state with the memory context. With
+ * zlib's own malloc, 20,000 pages whose buffer could not be allocated grew one
+ * backend by 82 MB.
+ */
+static voidpf
+pqc_zalloc(voidpf opaque, uInt items, uInt size)
+{
+	return palloc((Size) items * size);
+}
+
+static void
+pqc_zfree(voidpf opaque, voidpf address)
+{
+	pfree(address);
+}
+#endif
+
+#ifdef PGC_HAVE_BROTLI
+/* brotli's allocator on palloc (#2433), for the reason zlib's is */
+static void *
+pqc_balloc(void *opaque, size_t size)
+{
+	return palloc(size);
+}
+
+static void
+pqc_bfree(void *opaque, void *address)
+{
+	if (address != NULL)
+		pfree(address);
+}
+#endif
 
 #if defined(PGC_HAVE_ZLIB) || defined(PGC_HAVE_ZSTD) || defined(PGC_HAVE_LZ4)
 /*
@@ -200,6 +268,9 @@ empty_output(StringInfo scratch, const uint8 **out, size_t *outlen)
  * arrive here as an enormous size_t -- or absurdly large). Both are bounded to
  * MaxAllocSize up front so a crafted page yields a clean "return false" rather
  * than a generic allocation error deep in enlargeStringInfo or a decompressor.
+ * usize must be BELOW MaxAllocSize (#2433): enlargeStringInfo needs one byte
+ * more for its terminating NUL, so a usize of exactly MaxAllocSize passed this
+ * test and was refused 54000 by the allocator instead.
  * Every codec that consumes usize also caps its output at it, so none can be
  * driven to allocate or inflate more than the header declares. When usize is
  * above 0, every real codec also refuses an output whose length is not usize
@@ -219,7 +290,7 @@ bool
 PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t usize,
 			  StringInfo scratch, const uint8 **out, size_t *outlen)
 {
-	if (srclen > MaxAllocSize || usize > MaxAllocSize)
+	if (srclen > MaxAllocSize || usize >= MaxAllocSize)
 		return false;
 
 	switch (codec)
@@ -234,9 +305,10 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 			 * snappy_raw_uncompress bounds. The page header's size must agree
 			 * too, as it must for every other codec (#1910): a corrupt stream
 			 * whose own length still matched read without an error and gave a
-			 * wrong answer, where pyarrow refuses the page. */
-			if (!snappy_raw_uncompress(src, srclen, scratch) ||
-				(size_t) scratch->len != usize)
+			 * wrong answer, where pyarrow refuses the page. The decoder checks
+			 * the two agree before it sizes its buffer (#2433), and returns
+			 * true only for an output of exactly that length. */
+			if (!snappy_raw_uncompress(src, srclen, scratch, (int64) usize))
 				return false;
 			*out = (const uint8 *) scratch->data;
 			*outlen = scratch->len;
@@ -253,6 +325,8 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 				/* Bound the output at the declared size, like zstd and lz4, so a
 				 * small crafted page cannot inflate into a huge allocation. */
 				memset(&zs, 0, sizeof(zs));
+				zs.zalloc = pqc_zalloc;
+				zs.zfree = pqc_zfree;
 				/* 15 + 32: accept a gzip or zlib header (Parquet writes gzip) */
 				if (inflateInit2(&zs, 15 + 32) != Z_OK)
 					return false;
@@ -260,8 +334,21 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 				zs.next_in = (Bytef *) src;
 				zs.avail_in = (uInt) srclen;
 				zs.next_out = (Bytef *) scratch->data;
-				zs.avail_out = (uInt) usize;
-				rc = inflate(&zs, Z_FINISH);
+				/*
+				 * In steps of PQC_DECODE_STEP (#2433). Once the output is full,
+				 * one more call with no room must still find the stream's end,
+				 * or the stream wants more than usize; a call that can make no
+				 * progress returns Z_BUF_ERROR, which is refused, as is a
+				 * stream cut short.
+				 */
+				for (;;)
+				{
+					CHECK_FOR_INTERRUPTS();
+					zs.avail_out = (uInt) Min(usize - zs.total_out, PQC_DECODE_STEP);
+					rc = inflate(&zs, Z_NO_FLUSH);
+					if (rc != Z_OK)
+						break;
+				}
 				inflateEnd(&zs);
 				if (rc != Z_STREAM_END || zs.total_out != usize)
 					return false;
@@ -276,15 +363,70 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 #ifdef PGC_HAVE_ZSTD
 		case PQC_ZSTD:
 			{
-				size_t		got;
+				ZSTD_DCtx  *dctx;
+				ZSTD_inBuffer ib;
+				ZSTD_outBuffer ob;
+				volatile bool ok = false;
 
 				if (usize == 0)
 					return empty_output(scratch, out, outlen);
-				enlargeStringInfo(scratch, (int) usize);
-				got = ZSTD_decompress(scratch->data, usize, src, srclen);
-				if (ZSTD_isError(got) || got != usize)
+
+				/*
+				 * Streamed in steps of PQC_DECODE_STEP (#2433), where
+				 * ZSTD_decompress decoded the page in one call. Every frame of
+				 * the page is decoded, as ZSTD_decompress decodes them. The
+				 * context, and the window it allocates, are libzstd's own
+				 * malloc, so PG_FINALLY frees them on an ERROR: an output
+				 * buffer that cannot be allocated, or a cancel. The window is
+				 * capped at 2^27, libzstd's own default and av_zstd's: the
+				 * levels a writer uses name at most that.
+				 */
+				dctx = ZSTD_createDCtx();
+				if (dctx == NULL)
 					return false;
-				scratch->len = (int) got;
+				PG_TRY();
+				{
+					enlargeStringInfo(scratch, (int) usize);
+					ib.src = src;
+					ib.size = srclen;
+					ib.pos = 0;
+					ob.dst = scratch->data;
+					ob.size = 0;
+					ob.pos = 0;
+					if (!ZSTD_isError(ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 27)))
+					{
+						for (;;)
+						{
+							size_t		ret;
+							size_t		inpos = ib.pos;
+							size_t		outpos = ob.pos;
+
+							CHECK_FOR_INTERRUPTS();
+							ob.size = ob.pos + Min(usize - ob.pos, PQC_DECODE_STEP);
+							ret = ZSTD_decompressStream(dctx, &ob, &ib);
+							if (ZSTD_isError(ret))
+								break;
+							if (ret == 0 && ib.pos == ib.size)
+							{
+								/* the last frame ended with the input */
+								ok = (ob.pos == usize);
+								break;
+							}
+							/* no progress: input cut short, or output past usize */
+							if (ib.pos == inpos && ob.pos == outpos)
+								break;
+						}
+					}
+				}
+				PG_FINALLY();
+				{
+					ZSTD_freeDCtx(dctx);
+				}
+				PG_END_TRY();
+				if (!ok)
+					return false;
+				scratch->len = (int) usize;
+				scratch->data[scratch->len] = '\0';
 				*out = (const uint8 *) scratch->data;
 				*outlen = scratch->len;
 				return true;
@@ -313,7 +455,12 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 #ifdef PGC_HAVE_BROTLI
 		case PQC_BROTLI:
 			{
-				size_t		got = usize;
+				BrotliDecoderState *st;
+				BrotliDecoderResult r;
+				const uint8_t *next_in = src;
+				size_t		avail_in = srclen;
+				uint8_t    *next_out;
+				size_t		got = 0;
 
 				/*
 				 * BROTLI (#2124): a brotli stream states no total size, so the
@@ -333,10 +480,31 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 				 * dictionary page into 0 bytes by itself. It refuses a page that
 				 * states 0 but holds a stream with output, which pyarrow and the
 				 * other codecs here accept as empty: stricter, and deliberate.
+				 *
+				 * STREAMED IN STEPS of PQC_DECODE_STEP (#2433), where it was one
+				 * BrotliDecoderDecompress call, with brotli's state on palloc so
+				 * an ERROR frees it. A stream that wants more output once usize
+				 * is written is refused, as one that wants more input is.
 				 */
+				st = BrotliDecoderCreateInstance(pqc_balloc, pqc_bfree, NULL);
+				if (st == NULL)
+					return false;
 				enlargeStringInfo(scratch, (int) usize);
-				if (BrotliDecoderDecompress(srclen, src, &got, (uint8_t *) scratch->data) !=
-					BROTLI_DECODER_RESULT_SUCCESS || got != usize)
+				next_out = (uint8_t *) scratch->data;
+				for (;;)
+				{
+					size_t		room = Min(usize - got, PQC_DECODE_STEP);
+					size_t		avail_out = room;
+
+					CHECK_FOR_INTERRUPTS();
+					r = BrotliDecoderDecompressStream(st, &avail_in, &next_in,
+													  &avail_out, &next_out, NULL);
+					got += room - avail_out;
+					if (r != BROTLI_DECODER_RESULT_NEEDS_MORE_OUTPUT || got == usize)
+						break;
+				}
+				BrotliDecoderDestroyInstance(st);
+				if (r != BROTLI_DECODER_RESULT_SUCCESS || got != usize)
 					return false;
 				scratch->len = (int) got;
 				*out = (const uint8 *) scratch->data;
