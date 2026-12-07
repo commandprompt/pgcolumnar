@@ -3359,6 +3359,44 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	return TM_Ok;
 }
 
+/*
+ * PgColumnarTupleLockLive
+ *		#2095 step 1 (design/ISSUE_2095_ROW_LOCKING.md, section 10): lock a row
+ *		no transaction has marked. Take its tag (PgColumnarRowTagLock), then
+ *		read it at the latest snapshot, so a row deleted or updated by a
+ *		committed transaction is not returned as if it were live.
+ *
+ *		A row with a mark is refused with 0A000, as every row lock was before:
+ *		its results (TM_Updated, TM_Deleted, TM_SelfModified, TM_Invisible)
+ *		come with the shared table of marks, in step 2. Until then a mark
+ *		another backend has not flushed is not seen here at all.
+ */
+static TM_Result
+PgColumnarTupleLockLive(Relation rel, ItemPointer tid, TupleTableSlot *slot,
+						LockTupleMode mode, LockWaitPolicy wait_policy,
+						TM_FailureData *tmfd)
+{
+	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
+	TM_Result	result;
+
+	ItemPointerCopy(tid, &tmfd->ctid);
+	tmfd->xmax = InvalidTransactionId;
+	tmfd->cmax = InvalidCommandId;
+	tmfd->traversed = false;
+
+	if (PgColumnarDeleteVectorBufferedDeleted(rel, rowNumber, NULL))
+		COLUMNAR_UNSUPPORTED("row locking of a row this transaction deleted");
+
+	result = PgColumnarRowTagLock(rel, rowNumber, mode, wait_policy);
+	if (result != TM_Ok)
+		return result;
+
+	if (!pgcolumnar_tuple_fetch_row_version(rel, tid, GetLatestSnapshot(), slot))
+		COLUMNAR_UNSUPPORTED("row locking of a row another transaction deleted or updated");
+
+	return TM_Ok;
+}
+
 static TM_Result
 pgcolumnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 					TupleTableSlot *slot, CommandId cid, LockTupleMode mode,
@@ -3398,8 +3436,7 @@ pgcolumnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 						 "CREATE PUBLICATION ... WITH (publish = 'insert'), or "
 						 "replicate into a heap table.")));
 
-	COLUMNAR_UNSUPPORTED("row locking");
-	return TM_Ok;
+	return PgColumnarTupleLockLive(rel, tid, slot, mode, wait_policy, tmfd);
 }
 
 /*

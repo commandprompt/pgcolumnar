@@ -1359,6 +1359,19 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  */
 #define PGCOLUMNAR_LOCKCLASS_UNIQUE_INDEX	113
 
+/*
+ * Row locks (#2095; design/ISSUE_2095_ROW_LOCKING.md). ROW_TAG is one row's tag,
+ * keyed by (storage id, row number), held to transaction end in heap's mapping of
+ * the four row-lock modes. ROW_GATE is a storage's gate, keyed by (storage id, 0):
+ * below the budget a locker holds it only across a grant that does not wait, and
+ * past the budget it holds it in its mode to commit. GROUP_PIN and STORAGE_PIN keep
+ * online rewrites off a locked row's group (section 8).
+ */
+#define PGCOLUMNAR_LOCKCLASS_ROW_TAG		114
+#define PGCOLUMNAR_LOCKCLASS_ROW_GATE		115
+#define PGCOLUMNAR_LOCKCLASS_GROUP_PIN		116
+#define PGCOLUMNAR_LOCKCLASS_STORAGE_PIN	117
+
 /* -------------------------------------------------------------------------
  * concurrent unique-key insert serialization (pgcolumnar_unique.c, issue #5)
  *
@@ -1388,6 +1401,9 @@ extern bool PgColumnarRowWriteConflict(Relation rel, ItemPointer otid,
 extern void PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows,
 										 int nrows);
 extern void PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber);
+extern TM_Result PgColumnarRowTagLock(Relation rel, uint64 rowNumber,
+									  LockTupleMode mode,
+									  LockWaitPolicy waitPolicy);
 extern bool PgColumnarHasUniqueIndex(Relation rel);
 extern NativeRowGroupMetadata *PgColumnarLookupRowGroup(uint64 storageId,
 														 Snapshot metaSnapshot,

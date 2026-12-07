@@ -619,3 +619,174 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 				 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row"),
 				 errhint("Retry the transaction.")));
 }
+
+/* ---------------------------------------------------------------------------
+ * Row locks (#2095). design/ISSUE_2095_ROW_LOCKING.md, sections 2 and 3.
+ * ---------------------------------------------------------------------------
+ */
+
+/*
+ * row_tag_mode
+ *		Heap's own mapping of the four row-lock modes to lock-manager modes
+ *		(tupleLockExtraInfo in heapam.c). The lock manager's conflicts among
+ *		these four are heap's 4x4 row-lock matrix.
+ */
+static LOCKMODE
+row_tag_mode(LockTupleMode mode)
+{
+	switch (mode)
+	{
+		case LockTupleKeyShare:
+			return AccessShareLock;
+		case LockTupleShare:
+			return RowShareLock;
+		case LockTupleNoKeyExclusive:
+			return ExclusiveLock;
+		case LockTupleExclusive:
+			return AccessExclusiveLock;
+	}
+	elog(ERROR, "columnar: unknown row-lock mode %d", (int) mode);
+	return NoLock;				/* keep the compiler quiet */
+}
+
+/*
+ * row_tag_busy
+ *		A row is held in a conflicting mode and the caller may not wait: NOWAIT
+ *		raises heap's 55P03, and SKIP LOCKED gets TM_WouldBlock.
+ */
+static TM_Result
+row_tag_busy(Relation rel, LockWaitPolicy waitPolicy)
+{
+	if (waitPolicy == LockWaitError)
+		ereport(ERROR,
+				(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+				 errmsg("could not obtain lock on row in relation \"%s\"",
+						RelationGetRelationName(rel))));
+	return TM_WouldBlock;
+}
+
+/*
+ * row_tag_try
+ *		Take a lock without waiting. Returns false when it is busy. A grant
+ *		that is new to this transaction counts against the budget when *count
+ *		is set.
+ */
+static bool
+row_tag_try(const LOCKTAG *tag, LOCKMODE lockmode, bool count)
+{
+	LockAcquireResult r = LockAcquire(tag, lockmode, false /* transaction lock */ ,
+									  true /* dontWait */ );
+
+	if (r == LOCKACQUIRE_NOT_AVAIL)
+		return false;
+	if (count && r == LOCKACQUIRE_OK)
+		(*row_lock_granted())++;
+	return true;
+}
+
+/*
+ * PgColumnarRowTagLock
+ *		Take the row-lock tag of (rel's storage, rowNumber) in mode, to
+ *		transaction end. Returns TM_Ok when it is held and TM_WouldBlock when
+ *		SKIP LOCKED found it busy; NOWAIT raises 55P03.
+ *
+ *		Below the budget (section 3): take the storage's gate in the row's
+ *		mode, then the row's tag without waiting. Granted, release the gate.
+ *		Busy, release the gate and wait for the tag holding nothing else, then
+ *		keep the tag and take the gate without waiting. A free gate means no
+ *		escalator holds it, so release it and keep the FIFO place the wait
+ *		earned (F). A busy gate means an escalator came first: release the tag,
+ *		wait at the gate holding nothing, and start again.
+ *
+ *		So the gate is held only across a grant that does not wait: one busy
+ *		row never stalls the storage (G1) and never closes a cycle (G2). And a
+ *		newcomer confirms the gate is free while it holds its tag, which is the
+ *		race the gate exists for.
+ *
+ *		Past the budget the transaction holds the gate in its mode to commit,
+ *		and for each further row takes the tag and releases it at once. That
+ *		waits for the row's current holders, and newcomers stop at the gate.
+ */
+TM_Result
+PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
+					 LockWaitPolicy waitPolicy)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	LOCKMODE	lockmode = row_tag_mode(mode);
+	bool		mayWait = (waitPolicy == LockWaitBlock);
+	LOCKTAG		rowTag;
+	LOCKTAG		gate;
+	bool		counted;
+
+	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
+						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
+	SET_LOCKTAG_ADVISORY(gate, MyDatabaseId, (uint32) storageId, 0,
+						 PGCOLUMNAR_LOCKCLASS_ROW_GATE);
+
+	/*
+	 * Every wait below is a heavyweight-lock wait, and none may run under an
+	 * LWLock (N2). LWLockAcquire holds interrupts, so a held LWLock shows here.
+	 */
+	Assert(InterruptHoldoffCount == 0);
+
+	/* a tag this transaction already holds in this mode needs nothing more */
+#if PG_VERSION_NUM >= 170000
+	if (LockHeldByMe(&rowTag, lockmode, false))
+#else
+	if (LockHeldByMe(&rowTag, lockmode))
+#endif
+		return TM_Ok;
+
+	if (*row_lock_granted() >= (uint64) pgcolumnar_row_lock_buckets)
+	{
+		/* past the budget: the gate to commit, and a test of the row's tag */
+		if (mayWait)
+			(void) LockAcquire(&gate, lockmode, false, false);
+		else if (!row_tag_try(&gate, lockmode, false))
+			return row_tag_busy(rel, waitPolicy);
+
+		if (mayWait)
+			(void) LockAcquire(&rowTag, lockmode, false, false);
+		else if (!row_tag_try(&rowTag, lockmode, false))
+			return row_tag_busy(rel, waitPolicy);
+		LockRelease(&rowTag, lockmode, false);
+		return TM_Ok;
+	}
+
+	for (;;)
+	{
+		CHECK_FOR_INTERRUPTS();
+
+		if (mayWait)
+			(void) LockAcquire(&gate, lockmode, false, false);
+		else if (!row_tag_try(&gate, lockmode, false))
+			return row_tag_busy(rel, waitPolicy);
+
+		if (row_tag_try(&rowTag, lockmode, true))
+		{
+			LockRelease(&gate, lockmode, false);
+			return TM_Ok;
+		}
+
+		LockRelease(&gate, lockmode, false);
+		if (!mayWait)
+			return row_tag_busy(rel, waitPolicy);
+
+		/* wait for the row holding nothing, then keep it (F) */
+		counted = (LockAcquire(&rowTag, lockmode, false, false) == LOCKACQUIRE_OK);
+		if (counted)
+			(*row_lock_granted())++;
+		if (row_tag_try(&gate, lockmode, false))
+		{
+			LockRelease(&gate, lockmode, false);
+			return TM_Ok;
+		}
+
+		/* an escalator holds the gate: give the row back and queue there */
+		LockRelease(&rowTag, lockmode, false);
+		if (counted)
+			(*row_lock_granted())--;
+		(void) LockAcquire(&gate, lockmode, false, false);
+		LockRelease(&gate, lockmode, false);
+	}
+}
