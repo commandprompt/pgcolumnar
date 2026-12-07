@@ -1179,6 +1179,13 @@ true until the next version shipped.
   older query with SQLSTATE 40001 after `max_standby_streaming_delay`, as it does
   after a heap prune. With `hot_standby_feedback` on, reuse waits for the standby
   instead and nothing is cancelled.
+- An `UPDATE` of a row whose row group a concurrent rewrite, such as
+  `compact_rewrite` or `recluster`, retired and committed fails with the
+  retryable `40001` (`row group was compacted concurrently`) on a table with a
+  unique index, as it does without one (#2441). It raised `23505`, which
+  applications treat as permanent: the new version's unique check met the
+  rewrite's copy of the key before the flush's check was reached. A rewrite still
+  open when the `UPDATE` reaches the row can still give `23505`.
 - An object-store endpoint that carries userinfo is refused without quoting it
   (#2424). The refusal used to quote the endpoint, password included, so a
   password in `AWS_ENDPOINT_URL`, the server's `endpoint` option or a catalog's
