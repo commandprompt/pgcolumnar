@@ -75,8 +75,14 @@ hi_pm_fds="$(ls /proc/"${hi_pm:-0}"/fd 2>/dev/null | wc -l)"
 
 check_num "premise: the postmaster outlives the flock command that started it" \
 	"$(kill -0 "${hi_pm:-0}" 2>/dev/null && [ "$hi_pm_fds" -gt 0 ] && echo 1 || echo 0)" "1"
+# One snapshot for both numbers, as the twin takes them (#2428). The total is
+# shown only to make a missing /proc entry visible next to the premise above:
+# it was compared against the count taken at start, and a postmaster that
+# opened or closed any descriptor in between failed with none on the lock
+# (CI: "got [0 of 9] want [0 of 10]").
+hi_pm_on="$(hi_fds_on "${hi_pm:-0}" "$HI_LOCK")"
 check_text "a postmaster started under a held lock holds no descriptor on it" \
-	"$(hi_fds_on "${hi_pm:-0}" "$HI_LOCK")" "0 of $hi_pm_fds"
+	"$hi_pm_on" "0 of ${hi_pm_on##* of }"
 check_num "another run takes that lock while the postmaster runs" \
 	"$(hi_lock_free "$HI_LOCK")" "0"
 
