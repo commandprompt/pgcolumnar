@@ -71,16 +71,16 @@ pgc_pg "pg_ctl -D '$PGC_PGDATA' -l '$PGC_LOGFILE' start -w" >/dev/null 2>&1
 EOF
 flock "$HI_LOCK" bash "$PGC_WORKDIR/start_under_lock.sh"
 hi_pm="$(pgc_pg "head -1 '$PGC_PGDATA/postmaster.pid'" 2>/dev/null | tr -dc '0-9')"
-hi_pm_fds="$(ls /proc/"${hi_pm:-0}"/fd 2>/dev/null | wc -l)"
+# One snapshot gives the premise its total and the check both numbers, as the
+# twin's _fds_on does (#2428). The check compared a count taken at start with
+# a later one, so a postmaster that opened or closed any descriptor in between
+# failed with none on the lock (CI: "got [0 of 9] want [0 of 10]"). The premise
+# reads the same snapshot, so a postmaster gone by then reads 0 of 0 and fails
+# the premise rather than passing the check.
+hi_pm_on="$(hi_fds_on "${hi_pm:-0}" "$HI_LOCK")"
 
 check_num "premise: the postmaster outlives the flock command that started it" \
-	"$(kill -0 "${hi_pm:-0}" 2>/dev/null && [ "$hi_pm_fds" -gt 0 ] && echo 1 || echo 0)" "1"
-# One snapshot for both numbers, as the twin takes them (#2428). The total is
-# shown only to make a missing /proc entry visible next to the premise above:
-# it was compared against the count taken at start, and a postmaster that
-# opened or closed any descriptor in between failed with none on the lock
-# (CI: "got [0 of 9] want [0 of 10]").
-hi_pm_on="$(hi_fds_on "${hi_pm:-0}" "$HI_LOCK")"
+	"$(kill -0 "${hi_pm:-0}" 2>/dev/null && [ "${hi_pm_on##* of }" -gt 0 ] && echo 1 || echo 0)" "1"
 check_text "a postmaster started under a held lock holds no descriptor on it" \
 	"$hi_pm_on" "0 of ${hi_pm_on##* of }"
 check_num "another run takes that lock while the postmaster runs" \
