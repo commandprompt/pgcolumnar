@@ -482,6 +482,8 @@ behaviour, the source of that number is named.
 - [434. test_objstore_endpoint_port.py: an endpoint or URL port with trailing junk is refused, not truncated to its leading digits](#434-test_objstore_endpoint_portpy-an-endpoint-or-url-port-with-trailing-junk-is-refused-not-truncated-to-its-leading-digits)
 - [435. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext](#435-test_objstore_sink_refusal_leakpy-a-remote-export-refused-while-its-target-is-resolved-leaves-nothing-in-topmemorycontext)
 - [436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS](#436-test_objstore_web_identitypy-s3-credentials-from-a-web-identity-token-through-sts)
+- [437. test_row_locking.py: row locks on a columnar table give heap's results](#437-test_row_lockingpy-row-locks-on-a-columnar-table-give-heaps-results)
+- [438. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones](#438-test_row_locking_concpy-row-locks-under-concurrency-give-heaps-results-or-the-designs-documented-ones)
 
 ## 1. How to read a test in here
 
@@ -18985,3 +18987,71 @@ Eight checks are never red: three premises, four controls and the liveness check
 | --- | --- |
 | `test_web_identity_credentials_through_sts` | one case per check of the shell suite, by its name |
 | `test_web_identity_suite_can_run_here` | the shell's skips, or the server, table and roles premise |
+
+## 437. test_row_locking.py: row locks on a columnar table give heap's results
+
+The twin of `test/row_locking.sh`, with the same 116 check names (#2095 batch 1, with #2094, #2096 and #2098). These are red tests: on main, `pgcolumnar_tuple_lock` refuses every row lock with 0A000. Each scenario runs on heap as the control and on pgcolumnar with the same SQL. b runs its statements and stays open, and c, when an arm has one, commits after b. a's statement runs on a thread while the main thread reads a's ungranted locks from `pg_locks`. Then b ends, and the check reads a's outcome and the row a touched. A failing b or c is part of the result.
+
+The arms cover the 4x4 matrix with NOWAIT, and waits. They cover NOWAIT and SKIP LOCKED against lock holders and against in-progress writers, savepoints, and key and non-key updates. They cover ON CONFLICT DO UPDATE, BEFORE ROW triggers, and foreign keys that refer to the table. They cover K1 and K1' with a child insert and with a lock-only locker, and K1 per row. They cover rows moved to another partition, online rewrites, and a SKIP LOCKED queue. "documented" arms expect the agreed design's 40001 where heap re-reads a committed UPDATE through EvalPlanQual, following #683's contract.
+
+Removal proof: on main `39af2191`, PG 18, both harnesses with the same names, 59 pass and 57 fail. Every heap control passes, with the premise and the crash check. Every pgcolumnar check fails, each with 0A000, or with 42P01 where the foreign key could not be created. The ledger records main's module as their mutant. The code's own mutants come with the code.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_row_locking_premise_groups` | premise: the fixture holds 3000 rows in three row groups of 1000 |
+| `test_matrix_heap_control` | heap's 4x4 row-lock conflicts with NOWAIT, and none on the neighbouring row |
+| `test_matrix` | the same 4x4 result on pgcolumnar |
+| `test_row_locking_heap_control` | one case per scenario arm, on heap |
+| `test_row_locking_pgcolumnar` | one case per scenario arm, on pgcolumnar |
+| `test_k1_late_idle_heap_control` | K1': a locker idle at READ COMMITTED when the updater commits, on heap |
+| `test_k1_late_idle` | the same on pgcolumnar |
+| `test_k1_late_prepared_heap_control` | K1': the late locker prepared, on heap |
+| `test_k1_late_prepared` | the same on pgcolumnar |
+| `test_rewrite_heap_control` | an UPDATE of a row held FOR UPDATE waits, beside heap's stand-in for a rewrite |
+| `test_rewrite_skips_a_locked_group` | compact_rewrite skips the locked row's group, and the UPDATE waits |
+| `test_recluster_heap_control` | the same control beside a recluster |
+| `test_recluster_skips_a_locked_group` | recluster skips the locked row's group, and row 1 keeps its row number |
+| `test_queue_heap_control` | eight SKIP LOCKED workers drain 1000 jobs once each, all finish, none skips a free job, on heap |
+| `test_queue` | the same on pgcolumnar |
+| `test_row_locking_no_crash` | no backend was terminated by a signal |
+
+## 438. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
+
+The twin of `test/row_locking_conc.sh`, with the same 32 check names (#2095 batch 2). It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
+
+The arms cover P: a locker waits for a running statement's marks, with the table full, and with two writers filling it. A terminated writer's entries are reclaimed. They cover the budget and its gate: R1, R2 and R3 with 64 partitions of 20 row groups. They cover G1 and G2, fairness on one hot row, and the three cycles the design documents. They cover a prepared transaction across a restart, and a server without preload.
+
+Removal proof: on main, PG 18, both harnesses with the same names, 17 pass and 15 fail. Every heap control passes, with the premises, the crash check and the no-preload pin. Without preload the library cannot load, so that arm passes on main. Every other pgcolumnar check fails. The two-writer arm fails because main's hash buckets make the second writer wait for the first. The ledger records main's module as their mutant.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_budget` | premise: the per-transaction budget is 1024 row locks |
+| `test_marks_setting` | the unflushed-marks table is set to 16 entries |
+| `test_heap_control` | one case per P, R1 and R2 arm, on heap |
+| `test_pgcolumnar` | one case per P, R1 and R2 arm, on pgcolumnar |
+| `test_two_writers_heap_control` | two running writers fill the table; NOWAIT on each one's row 90 gives 55P03, on heap |
+| `test_two_writers` | the same on pgcolumnar |
+| `test_reclaim` | a terminated writer's entries are reclaimed: no overflow flush for the next writer |
+| `test_wide_heap_control` | FOR UPDATE over 64 partitions of 20 groups within 1500 lock-table entries, on heap |
+| `test_wide` | the same on pgcolumnar |
+| `test_hot_premise` | premise: all 8 heap workers ran their 10 s on the hot row |
+| `test_hot` | no pgcolumnar wait on the hot row longer than 3 times heap's longest, or 100 ms |
+| `test_prepared_heap_control` | a prepared FOR UPDATE holds the row after a restart, on heap |
+| `test_prepared` | the same on pgcolumnar |
+| `test_row_locking_conc_no_crash` | no backend was terminated by a signal |
+| `test_nopreload_premise` | premise: the server runs without the library preloaded |
+| `test_nopreload` | without preload, FOR SHARE on a columnar table is refused |
+| `test_g1_heap_control` | G1 on heap: a waiting locker stalls no other row |
+| `test_g1` | G1 on pgcolumnar |
+| `test_g2_heap_control` | G2 on heap: the holder locks another row with no deadlock |
+| `test_g2` | G2 on pgcolumnar |
+| `test_r4_heap_control` | R4's cycle on heap: no deadlock |
+| `test_r4` | R4's cycle on pgcolumnar: 40P01, documented |
+| `test_ups_heap_control` | FOR SHARE then UPDATE beside a group writer, on heap: no deadlock |
+| `test_ups` | the same on pgcolumnar: 40P01, documented |
+| `test_esc_heap_control` | the escalator's cycle on heap: no deadlock |
+| `test_esc` | the same on pgcolumnar: 40P01, documented |

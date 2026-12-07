@@ -12490,6 +12490,154 @@ row_lock_table	row_lock_table	the bulk DELETE holds row_lock_buckets row buckets
 row_lock_table	row_lock_table	the bulk UPDATE with a primary key, which takes its buckets row by row, holds the same	15;16;17;18;19	2026-12-05	(main 5c7b5a23, before #2371);columnar_row_lock.c: past the bound, a bucket already held is not exempt (LockHeldByMe check dropped);columnar_row_lock.c: past the bound, no storage lock taken (class 112 ShareLock dropped);columnar_row_lock.c: the bound test < row_lock_buckets changed to <=;columnar_row_lock.c: the per-transaction bound dropped, row_lock_past_bound always false (the #2371 defect);columnar_row_lock.c: the probe releases its bucket inside the bound too, not only past it
 row_lock_table	row_lock_table	the next transaction in the same session gets the whole bound again	15;16;17;18;19	2026-12-05	(main 5c7b5a23, before #2371);columnar_row_lock.c: past the bound, no storage lock taken (class 112 ShareLock dropped);columnar_row_lock.c: the bound test < row_lock_buckets changed to <=;columnar_row_lock.c: the granted-bucket count never reset at a new transaction;columnar_row_lock.c: the per-transaction bound dropped, row_lock_past_bound always false (the #2371 defect)
 row_lock_table	row_lock_table	while a DELETE over two columnar partitions is open, another session can still take all but 1536 of the lock table	15;16;17;18;19	2026-12-05	(main 5c7b5a23, before #2371);columnar_row_lock.c: the per-transaction bound dropped, row_lock_past_bound always false (the #2371 defect)
+row_locking	row_locking	FOR KEY SHARE NOWAIT of a row an open DELETE removed fails with 55P03	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR KEY SHARE NOWAIT of a row an open non-key UPDATE changed is granted	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR KEY SHARE does not wait for an open FOR NO KEY UPDATE	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR KEY SHARE does not wait for an open UPDATE of a non-key column	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR KEY SHARE does not wait for an open UPDATE that sets the key to itself	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR KEY SHARE waits for an open UPDATE of the key	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR KEY SHARE waits for an open UPDATE whose BEFORE trigger changes the key	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR KEY SHARE waits for an open key UPDATE after TRUNCATE and a reload in the same backend	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR SHARE does not wait for an UPDATE rolled back to a savepoint in a transaction still open	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR SHARE waits for an UPDATE in a released savepoint until its transaction rolls back	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR UPDATE NOWAIT of a row an open DELETE removed fails with 55P03	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR UPDATE NOWAIT of a row an open UPDATE changed fails with 55P03	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR UPDATE NOWAIT of a row another session holds fails at once with 55P03	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR UPDATE SKIP LOCKED skips a job an open UPDATE is moving to another partition, and the job survives the move	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR UPDATE SKIP LOCKED skips a row an open DELETE removed	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR UPDATE SKIP LOCKED skips a row an open UPDATE changed	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR UPDATE SKIP LOCKED skips the row another session holds and returns the others	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR UPDATE of row 1 waits for an open FOR UPDATE of row 1 and is granted when it rolls back	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR UPDATE of row 2 does not wait for an open FOR UPDATE of row 1 in the same row group	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR UPDATE waiting for an UPDATE that moves the row to another partition fails with 40001 once it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR UPDATE waits for an open DELETE of the row and returns nothing once it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	FOR UPDATE waits for an open UPDATE of the row and, once it rolls back, returns the old row	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	ON CONFLICT DO UPDATE updates the conflicting row	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	ON CONFLICT DO UPDATE waits for an open UPDATE of the conflicting row and applies its values once it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	ON CONFLICT DO UPDATE with the same key twice in one command fails with 21000, the row already flushed	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	ON CONFLICT DO UPDATE with the same key twice in one command fails with 21000, the row still buffered	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	REPEATABLE READ FOR UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a DELETE from a table with a BEFORE ROW DELETE trigger deletes the row	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a DELETE of a parent row that a child refers to fails with 23503	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a DELETE of a parent row waits for an open child insert and fails with 23503 when it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a DELETE of a parent row waits for an open child insert and succeeds when it rolls back	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a DELETE of a parent's new version waits for a child insert that locked the old one, and fails with 23503 when it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and is prepared	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and sits idle in its transaction	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a DELETE of a parent's version two updates on waits for a child insert that locked the first, and fails with 23503 when it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a DELETE of a row's new version waits for a FOR KEY SHARE on the old one, and deletes it when that rolls back	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a DELETE of another parent row does not wait for an open child insert	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a DELETE of another parent row does not wait for an open child insert after its parent was updated	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a child insert does not wait for an open non-key UPDATE of its parent	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a child insert waiting for an UPDATE that moves its parent to another partition fails with 40001, not 23503	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a child insert waits for an open DELETE of its parent and fails with 23503 when it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a child insert waits for an open key UPDATE of its parent and succeeds when it rolls back	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a child row that refers to no parent row fails with 23503	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a foreign key can refer to the table	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a key UPDATE of a row's new version waits for a FOR KEY SHARE on the old one, and moves it when that rolls back	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	a row lock taken in a savepoint that rolled back is released	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	an AFTER ROW trigger whose statement scans the table first, then updates with ON CONFLICT a row its outer statement inserted	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	an AFTER ROW trigger's ON CONFLICT DO UPDATE updates a row its outer statement inserted	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	an UPDATE of a table with a BEFORE ROW UPDATE trigger runs the trigger	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	compact_rewrite skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	documented: FOR SHARE waiting for an UPDATE in a released savepoint gets the new row on heap and 40001 here once it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	documented: READ COMMITTED FOR UPDATE waiting for an UPDATE that commits gets the new row on heap and 40001 here	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	each row-lock mode against each, with NOWAIT, gives heap's 4x4 conflicts, and none on the neighbouring row	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	eight workers draining 1000 jobs with FOR UPDATE SKIP LOCKED process each job exactly once, all finish, and none skips a job nobody holds	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	heap control: FOR KEY SHARE NOWAIT of a row an open DELETE removed fails with 55P03	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR KEY SHARE NOWAIT of a row an open non-key UPDATE changed is granted	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR KEY SHARE does not wait for an open FOR NO KEY UPDATE	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR KEY SHARE does not wait for an open UPDATE of a non-key column	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR KEY SHARE does not wait for an open UPDATE that sets the key to itself	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR KEY SHARE waits for an open UPDATE of the key	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR KEY SHARE waits for an open UPDATE whose BEFORE trigger changes the key	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR KEY SHARE waits for an open key UPDATE after TRUNCATE and a reload in the same backend	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR SHARE does not wait for an UPDATE rolled back to a savepoint in a transaction still open	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR SHARE waits for an UPDATE in a released savepoint until its transaction rolls back	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR UPDATE NOWAIT of a row an open DELETE removed fails with 55P03	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR UPDATE NOWAIT of a row an open UPDATE changed fails with 55P03	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR UPDATE NOWAIT of a row another session holds fails at once with 55P03	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR UPDATE SKIP LOCKED skips a job an open UPDATE is moving to another partition, and the job survives the move	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR UPDATE SKIP LOCKED skips a row an open DELETE removed	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR UPDATE SKIP LOCKED skips a row an open UPDATE changed	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR UPDATE SKIP LOCKED skips the row another session holds and returns the others	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR UPDATE of row 1 waits for an open FOR UPDATE of row 1 and is granted when it rolls back	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR UPDATE of row 2 does not wait for an open FOR UPDATE of row 1 in the same row group	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR UPDATE waiting for an UPDATE that moves the row to another partition fails with 40001 once it commits	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR UPDATE waits for an open DELETE of the row and returns nothing once it commits	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: FOR UPDATE waits for an open UPDATE of the row and, once it rolls back, returns the old row	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: ON CONFLICT DO UPDATE updates the conflicting row	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: ON CONFLICT DO UPDATE waits for an open UPDATE of the conflicting row and applies its values once it commits	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: ON CONFLICT DO UPDATE with the same key twice in one command fails with 21000, the row already flushed	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: ON CONFLICT DO UPDATE with the same key twice in one command fails with 21000, the row still buffered	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: REPEATABLE READ FOR UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a DELETE from a table with a BEFORE ROW DELETE trigger deletes the row	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a DELETE of a parent row that a child refers to fails with 23503	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a DELETE of a parent row waits for an open child insert and fails with 23503 when it commits	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a DELETE of a parent row waits for an open child insert and succeeds when it rolls back	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a DELETE of a parent's new version waits for a child insert that locked the old one, and fails with 23503 when it commits	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and is prepared	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and sits idle in its transaction	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a DELETE of a parent's version two updates on waits for a child insert that locked the first, and fails with 23503 when it commits	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a DELETE of a row's new version waits for a FOR KEY SHARE on the old one, and deletes it when that rolls back	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a DELETE of another parent row does not wait for an open child insert	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a DELETE of another parent row does not wait for an open child insert after its parent was updated	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a child insert does not wait for an open non-key UPDATE of its parent	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a child insert waiting for an UPDATE that moves its parent to another partition fails with 40001, not 23503	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a child insert waits for an open DELETE of its parent and fails with 23503 when it commits	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a child insert waits for an open key UPDATE of its parent and succeeds when it rolls back	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a child row that refers to no parent row fails with 23503	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a foreign key can refer to the table	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a key UPDATE of a row's new version waits for a FOR KEY SHARE on the old one, and moves it when that rolls back	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: a row lock taken in a savepoint that rolled back is released	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: an AFTER ROW trigger whose statement scans the table first, then updates with ON CONFLICT a row its outer statement inserted	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: an AFTER ROW trigger's ON CONFLICT DO UPDATE updates a row its outer statement inserted	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: an UPDATE of a row held FOR UPDATE waits for the holder	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: an UPDATE of a row held FOR UPDATE waits for the holder, beside a recluster	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: an UPDATE of a table with a BEFORE ROW UPDATE trigger runs the trigger	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: documented: FOR SHARE waiting for an UPDATE in a released savepoint gets the new row on heap and 40001 here once it commits	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: documented: READ COMMITTED FOR UPDATE waiting for an UPDATE that commits gets the new row on heap and 40001 here	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: each row-lock mode against each, with NOWAIT, gives heap's 4x4 conflicts, and none on the neighbouring row	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: eight workers draining 1000 jobs with FOR UPDATE SKIP LOCKED process each job exactly once, all finish, and none skips a job nobody holds	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: pg_advisory_unlock_all() leaves a row lock held	15;16;17;18;19	never	-
+row_locking	row_locking	no backend was terminated by a signal	15;16;17;18;19	never	-
+row_locking	row_locking	pg_advisory_unlock_all() leaves a row lock held	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	premise: the fixture holds 3000 rows in three row groups of 1000	15;16;17;18;19	never	-
+row_locking	row_locking	recluster skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	8 workers locking one hot row for 10 s: no wait is longer than 3 times heap's longest, or 100 ms	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	FOR SHARE waits for a statement still running that already updated the row, and gets 40001 at REPEATABLE READ once it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	FOR UPDATE of every row of 64 partitions of 20 row groups holds at most 1500 lock-table entries	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	a non-key UPDATE of a parent row does not wait while 5000 FK child inserts are open	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	a prepared transaction's FOR UPDATE still holds the row after a restart	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	a writer terminated mid-statement leaves no lasting entries: the next writer's 10 marks fit with no overflow flush	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	documented: A takes FOR SHARE on row 1 and then updates it while B, a writer of the group, waits for row 1: no deadlock on heap, 40P01 here	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	documented: A updates row 1, B locks row 2, A waits for row 2, B updates row 3 of the same group: no deadlock on heap, 40P01 here	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	documented: two FOR UPDATE over disjoint 1500-row ranges both commit; past the budget the second waits for the first	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	heap control: FOR SHARE waits for a statement still running that already updated the row, and gets 40001 at REPEATABLE READ once it commits	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	heap control: FOR UPDATE of every row of 64 partitions of 20 row groups holds at most 1500 lock-table entries	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	heap control: a non-key UPDATE of a parent row does not wait while 5000 FK child inserts are open	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	heap control: a prepared transaction's FOR UPDATE still holds the row after a restart	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	heap control: documented: A takes FOR SHARE on row 1 and then updates it while B, a writer of the group, waits for row 1: no deadlock on heap, 40P01 here	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	heap control: documented: A updates row 1, B locks row 2, A waits for row 2, B updates row 3 of the same group: no deadlock on heap, 40P01 here	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	heap control: documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	heap control: documented: two FOR UPDATE over disjoint 1500-row ranges both commit; past the budget the second waits for the first	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	heap control: while a locker waits for its row, the holder locks another row without a deadlock	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	heap control: while one locker waits for a busy row, FOR NO KEY UPDATE of another row does not wait	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	heap control: with the unflushed-marks table at 16 entries, FOR SHARE on row 90 waits for a running statement that updated 100 rows	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	heap control: with two running statements filling the 16-entry table, FOR SHARE NOWAIT on each writer's row 90 is refused (55P03)	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	no backend was terminated by a signal	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	premise: all 8 heap workers ran their 10 s of FOR UPDATE on one row	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	premise: the per-transaction budget is 1024 row locks, below the 1500-row and 3000-row arms	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	premise: the server now runs without pgcolumnar in shared_preload_libraries	15;16;17;18;19	never	-
+row_locking_conc	row_locking_conc	the unflushed-marks table is set to 16 entries	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	while a locker waits for its row, the holder locks another row without a deadlock	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	while one locker waits for a busy row, FOR NO KEY UPDATE of another row does not wait	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	with the unflushed-marks table at 16 entries, FOR SHARE on row 90 waits for a running statement that updated 100 rows	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	with two running statements filling the 16-entry table, FOR SHARE NOWAIT on each writer's row 90 is refused (55P03)	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking_conc	row_locking_conc	without shared_preload_libraries, FOR SHARE on a columnar table is refused: the library does not load, or 0A000	15;16;17;18;19	never	-
 row_number_giveback	row_number_giveback	1000 single-row transactions use one block of row numbers each, not stripe_row_limit each	15;16;17;18;19	2026-12-01	M0 no give-back at flush: each transaction uses up stripe_row_limit row numbers (main);M3 give back from the last handed-out row number, one too far;M4 give back to exactly the next unused row number, no rounding to a block;VMCEIL_M4 VACUUM marks a partly covered tail block all-visible, and the give-back does not round
 row_number_giveback	row_number_giveback	VACUUM leaves a block with a free row number unset: after rows 1..1000, blocks 1 and 2 are all-visible and blocks 0 and 3 are not	15;16;17;18;19	2026-12-01	VMCEIL_M4 VACUUM marks a partly covered tail block all-visible, and the give-back does not round
 row_number_giveback	row_number_giveback	a COPY with its transaction open: another session's index-only scan counts only the committed rows	15;16;17;18;19	never	-

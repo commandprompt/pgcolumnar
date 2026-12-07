@@ -428,7 +428,7 @@ both "a child insert waiting for an UPDATE that moves its parent to another part
 # ---- an online rewrite and a row lock (B1) ----------------------------------------------
 # rw AM: b holds FOR UPDATE on row 1 after rows 2..900 were deleted; c runs the rewrite
 # and commits; a updates row 1 -> "<groups c rewrote>|<a's wait>|<a's outcome>|<row 1>"
-# rw AM [FN] -> "<FN's result, or error>|<a's wait>|<a's outcome>|<row 1>", FN rl_rewrite
+# rw AM [FN] -> "<FN's result, or its SQLSTATE>|<a's wait>|<a's outcome>|<row 1>", FN rl_rewrite
 # (compact_rewrite) or rl_recluster; with rl_recluster, FN's result reads "skipped"
 # when it returned and row 1 kept its row number
 rw() {
@@ -441,8 +441,10 @@ rw() {
 	send b "BEGIN; SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
 	sess_sync b "rwb$N" >/dev/null
 	case "$(since b "rwbs$N")" in ok*) ;; *) bf=",b failed: $(since b "rwbs$N")" ;; esac
-	g="$(env PGOPTIONS='-c statement_timeout=10s' PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAtX -c "SELECT $fn('$t')" 2>/dev/null)"
-	if [ "$fn" = rl_recluster ] && [ -n "$g" ]; then
+	g="$(env PGOPTIONS='-c statement_timeout=10s' PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAtX -v VERBOSITY=sqlstate -c "SELECT $fn('$t')" 2>&1)"
+	local gerr=""
+	case "$g" in *ERROR*) gerr=1; g="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' <<<"$g" | head -1)" ;; esac
+	if [ "$fn" = rl_recluster ] && [ -z "$gerr" ] && [ -n "$g" ]; then
 		[ "$(q "SELECT ctid FROM $t WHERE id = 1")" = "$c0" ] && g=skipped || g="moved row 1"
 	fi
 	send a "\\echo <<rwa$N>>"
@@ -453,13 +455,13 @@ rw() {
 	sess_sync b "rwbe$N" >/dev/null
 	[ "$(sess_sync a "rwae$N")" = yes ] || w="$w,a never finished"
 	out="$(since a "rwa$N")"
-	echo "${g:-error}|$w|$out$bf|$(q "$(printf "$ROW1" "$t")")"
+	echo "${g:-no result}|$w|$out$bf|$(q "$(printf "$ROW1" "$t")")"
 }
 # on heap the control's UPDATE of the same rows waits for b, so it is run with
-# statement_timeout and reads as error; the columnar rewrite skips the locked group
-N=$((N + 1)); check "heap control: an UPDATE of a row held FOR UPDATE waits for the holder" "$(rw heap)" "error|waits|ok|1:7"
+# statement_timeout and reads as 57014; the columnar rewrite skips the locked group
+N=$((N + 1)); check "heap control: an UPDATE of a row held FOR UPDATE waits for the holder" "$(rw heap)" "57014|waits|ok|1:7"
 N=$((N + 1)); check "compact_rewrite skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder" "$(rw pgcolumnar)" "0|waits|ok|1:7"
-N=$((N + 1)); check "heap control: an UPDATE of a row held FOR UPDATE waits for the holder, beside a recluster" "$(rw heap rl_recluster)" "error|waits|ok|1:7"
+N=$((N + 1)); check "heap control: an UPDATE of a row held FOR UPDATE waits for the holder, beside a recluster" "$(rw heap rl_recluster)" "57014|waits|ok|1:7"
 N=$((N + 1)); check "recluster skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder" "$(rw pgcolumnar rl_recluster)" "skipped|waits|ok|1:7"
 both "documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits" \
 	"waits|ok:0|1:0" "waits|40001|1:0" "" "DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s');" COMMIT "$LK FOR UPDATE;"

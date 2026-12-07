@@ -447,7 +447,7 @@ def _k1late(dsn, t, am, end):
 
 
 def _rw(dsn, t, am, fn="rl_rewrite"):
-    """-> "<groups the rewrite did>|<a's wait>|<a's outcome>|<row 1>"; with rl_recluster
+    """-> "<groups the rewrite did, or its SQLSTATE>|<a's wait>|<a's outcome>|<row 1>"; with rl_recluster
     the first part reads "skipped" when it returned and row 1 kept its row number"""
     _fresh(dsn, t, am)
     _one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 900")
@@ -464,12 +464,13 @@ def _rw(dsn, t, am, fn="rl_rewrite"):
             b.execute(f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE")
         except psycopg.Error as exc:
             bf = f",b failed: {_err(exc)}"
+        gerr = False
         try:
             with psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=10s") as c:
                 g = str(c.execute(f"SELECT {fn}('{t}')").fetchone()[0])
-        except psycopg.Error:
-            g = "error"
-        if fn == "rl_recluster" and g != "error":
+        except psycopg.Error as exc:
+            g, gerr = _err(exc), True
+        if fn == "rl_recluster" and not gerr:
             g = "skipped" if _read(dsn, f"SELECT ctid FROM {t} WHERE id = 1") == c0 else "moved row 1"
         got = {}
         th = _run_a(a, f"UPDATE {t} SET v = 7 WHERE id = 1", got)
@@ -481,7 +482,7 @@ def _rw(dsn, t, am, fn="rl_rewrite"):
             w += ",a never finished"
         return f"{g}|{w}|{got.get('a', 'no outcome')}{bf}|{_read(dsn, ROW1.format(t=t))}"
     except psycopg.Error as exc:
-        return f"error|{_err(exc)}"
+        return _err(exc)
     finally:
         for conn in ((a, b, watch) if not th.is_alive() else (b, watch)):
             conn.close()
@@ -621,7 +622,7 @@ def test_k1_late_prepared(rl, expect):
 
 
 def test_rewrite_heap_control(rl, expect):
-    expect.text(rl[("rw", "heap")], "error|waits|ok|1:7",
+    expect.text(rl[("rw", "heap")], "57014|waits|ok|1:7",
                 "heap control: an UPDATE of a row held FOR UPDATE waits for the holder")
 
 
@@ -631,7 +632,7 @@ def test_rewrite_skips_a_locked_group(rl, expect):
 
 
 def test_recluster_heap_control(rl, expect):
-    expect.text(rl[("rc", "heap")], "error|waits|ok|1:7",
+    expect.text(rl[("rc", "heap")], "57014|waits|ok|1:7",
                 "heap control: an UPDATE of a row held FOR UPDATE waits for the holder, beside a recluster")
 
 
