@@ -3411,6 +3411,16 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	live = PgColumnarReadRowByNumberCols(rel, GetActiveSnapshot(), rowNumber,
 										 slot->tts_values, slot->tts_isnull, NULL);
 	PopActiveSnapshot();
+
+	/*
+	 * A row this transaction still buffers has no group yet, so the read above
+	 * misses it. It is live: this transaction would have marked it, and a mark
+	 * was refused above. An AFTER ROW trigger's upsert of a row its own
+	 * statement inserted reaches this.
+	 */
+	if (!live)
+		live = PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
+											 slot->tts_values, slot->tts_isnull);
 	if (!live)
 		COLUMNAR_UNSUPPORTED("row locking of a row another transaction deleted or updated");
 
