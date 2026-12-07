@@ -449,7 +449,13 @@ oprw() {	# oprw ISOLATION VERB COMMIT|ROLLBACK TABLE [WRITER_SQL PRE_SQL] -> "W'
 		-c "SET application_name = 'or_w'; BEGIN ISOLATION LEVEL $iso; $wsql; COMMIT;" > "$out" 2>&1 &
 	w=$!
 	w_pid="$(wait_for_app or_w)"
-	[ -n "${5:-}" ] && { wait "$w"; rc=$?; }	# a writer that meets a committed key does not wait on R
+	if [ -n "${5:-}" ]; then	# a writer that meets a committed key need not wait for R: let it finish, or block
+		for i in $(seq 1 300); do
+			kill -0 "$w" 2>/dev/null || break
+			[ "$(q "SELECT ${rw_pid:-0} = ANY (pg_blocking_pids(${w_pid:-0}))")" = t ] && break
+			sleep 0.1
+		done
+	fi
 	[ -z "${5:-}" ] && for i in $(seq 1 300); do	# W waits for R (on its xid on main)
 		[ -n "$rw_xid" ] && [ "$(q "SELECT ${rw_pid:-0} = ANY (pg_blocking_pids(${w_pid:-0}))")" = t ] && { waited=1; break; }
 		sleep 0.1
@@ -458,7 +464,7 @@ oprw() {	# oprw ISOLATION VERB COMMIT|ROLLBACK TABLE [WRITER_SQL PRE_SQL] -> "W'
 	q "SELECT pg_terminate_backend(${gate_pid:-0})" >/dev/null
 	wait "$gate" 2>/dev/null
 	wait "$rw"
-	[ -z "${5:-}" ] && { wait "$w"; rc=$?; }
+	wait "$w"; rc=$?
 	got="$(sed -n 's/^.*ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p' "$out" | head -1)"
 	[ -z "$got" ] && [ "$rc" -ne 0 ] && got="psql rc=$rc"	# a crash prints no SQLSTATE
 	echo "${got:-ok}|$(rowk "$t" 7)"

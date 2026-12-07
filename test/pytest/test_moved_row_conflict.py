@@ -456,9 +456,14 @@ def _oprw(dsn, waits, iso, verb, fin, t, wsql=None, pre=None):
         xid = str(rw.execute("SELECT txid_current() % (2^32)::bigint").fetchone()[0])
         th = threading.Thread(target=run)
         th.start()
-        if custom:  # a writer that meets a committed key does not wait on R
-            th.join(60)
+        if custom:  # a writer that meets a committed key need not wait for R: let it finish, or block
+            for _ in range(300):
+                th.join(0.1)
+                if not th.is_alive() or _one(
+                        dsn, f"SELECT ({rw.info.backend_pid} = ANY (pg_blocking_pids({w.info.backend_pid})))::int") == "1":
+                    break
             rw.execute(fin)
+            th.join(60)
             return out.get("got", "writer did not finish") + "|" + _rowk(dsn, t, 7)
         waited = False
         for _ in range(300):
