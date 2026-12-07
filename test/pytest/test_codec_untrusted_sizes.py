@@ -17,7 +17,9 @@ SQLSTATE AND MESSAGE: each refusal is read whole. VmPeak (address space) and VmH
 backend, held under an address-space limit 170 MiB above its own size (set from here
 with resource.prlimit), reads a page of usize 0x3FFFFFFE 4000 times, each failing 53200
 with the decoder's state set up, and grows under 2 MiB more than 4000 reads of an
-UNCOMPRESSED page. CANCEL: a statement_timeout of seven tenths of one uncancelled read of
+LZ4_RAW page of the same usize, which fail 53200 the same way but hold no decoder state,
+so what an out-of-memory ERROR itself costs a backend (about 20 MB over 4000 on CI's PG 17 and 18)
+cancels out. CANCEL: a statement_timeout of seven tenths of one uncancelled read of
 a page of 0x3FFFFFFE zeros ends the statement within an eighth of that read's time past
 the timeout, both measured back to back here, so PGC_SKIP_TIMING does not apply. LZ4_RAW
 has no cancel arm: its 255:1 bound and the reader's check before every page bound the
@@ -429,8 +431,8 @@ def test_the_avro_array_doubles(request, expect):
 # ---- 1. the decoder state on a failed allocation ------------------------------------
 @pytest.fixture(scope="module")
 def leak(cus):
-    ctrl = _fail_loop(cus["dsn"], cus["w"] / "ok_none.parquet")
-    print(f"-- 4000 reads of the UNCOMPRESSED page under the limit: [{ctrl}]")
+    ctrl = _fail_loop(cus["dsn"], cus["w"] / "maxm1_lz4_raw.parquet")
+    print(f"-- 4000 reads of maxm1_lz4_raw, the control, under the limit: [{ctrl}]")
     out = {"ctrl": ctrl}
     for c in ("gzip", "zstd", "brotli"):
         out[c] = _fail_loop(cus["dsn"], cus["w"] / f"maxm1_{c}.parquet")
@@ -438,13 +440,14 @@ def leak(cus):
     return out
 
 
-def test_every_control_read_succeeds_under_the_limit(request, expect):
+def test_every_control_read_fails_53200_under_the_limit(request, expect):
     cus = _ready(request, expect)
     if cus is None:
         return
     leak = request.getfixturevalue("leak")
-    expect.text(leak["ctrl"].rsplit(" ", 1)[0], "ok",
-                "premise: each of 4000 reads of an UNCOMPRESSED page under the address-space limit succeeds")
+    expect.text(leak["ctrl"].rsplit(" ", 1)[0], "53200" if cus["linked"]["lz4_raw"] else "0A000",
+                "premise: each of 4000 reads of a LZ4_RAW page of usize 0x3FFFFFFE, which holds no decoder state, "
+                "under the address-space limit fails 53200")
 
 
 @pytest.mark.parametrize("codec", ["gzip", "zstd", "brotli"])
@@ -472,7 +475,7 @@ def test_a_failed_output_allocation_frees_the_decoder(request, expect, codec):
         v = f"no reading: [{got}] [{leak['ctrl']}]"
     expect.text(v, "yes",
                 f"4000 {NAME[codec]} reads whose output buffer cannot be allocated grow one backend by under 2 MiB "
-                f"more than 4000 UNCOMPRESSED reads")
+                f"more than 4000 LZ4_RAW reads that fail the same way")
 
 
 # ---- 4. cancel ----------------------------------------------------------------------

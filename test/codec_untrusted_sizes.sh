@@ -34,7 +34,12 @@
 #     subtransaction, and each fails 53200 when the output buffer cannot be
 #     allocated with the decoder's state already set up. Its resident memory
 #     grows by under 2 MiB more than the same backend's 4000 reads of an
-#     UNCOMPRESSED page, which starts no decoder. For GZIP, ZSTD and BROTLI,
+#     LZ4_RAW page of the same usize, which fail 53200 at the same buffer but
+#     hold no decoder state (LZ4_decompress_safe keeps none): the control fails
+#     the same way, so whatever an out-of-memory ERROR itself costs a backend
+#     cancels out. That cost is not zero everywhere: on CI's PG 17 and 18,
+#     GZIP, ZSTD and BROTLI alike grew about 20 MB over 4000 such reads more
+#     than over 4000 reads that succeed. For GZIP, ZSTD and BROTLI,
 #     since each now sets up its state before the buffer, and each must free it
 #     on that ERROR (palloc for zlib and brotli, PG_FINALLY for zstd's context).
 #     The limit is set from outside with prlimit(2) through Python;
@@ -247,9 +252,10 @@ resource.prlimit(p, resource.RLIMIT_AS, (lim, resource.prlimit(p, resource.RLIMI
 	wait "$bg"
 	tail -1 "$out"
 }
-CTRL="$(fail_loop ok_none)"
-echo "-- 4000 reads of the UNCOMPRESSED page under the limit: [$CTRL] (states, VmRSS growth kB)"
-check "premise: each of 4000 reads of an UNCOMPRESSED page under the address-space limit succeeds" "${CTRL% *}" "ok"
+CTRL="$(fail_loop maxm1_lz4_raw)"
+echo "-- 4000 reads of maxm1_lz4_raw, the control, under the limit: [$CTRL] (states, VmRSS growth kB)"
+check "premise: each of 4000 reads of a LZ4_RAW page of usize 0x3FFFFFFE, which holds no decoder state, under the address-space limit fails 53200" \
+	"${CTRL% *}" "$(if [ "${LINKED[lz4_raw]}" = yes ]; then echo 53200; else echo 0A000; fi)"
 for c in gzip zstd brotli; do
 	LEAK="$(fail_loop maxm1_$c)"
 	echo "-- 4000 reads of maxm1_$c under the limit: [$LEAK]"
@@ -261,7 +267,7 @@ for c in gzip zstd brotli; do
 	else
 		LEAKV="no reading: [$LEAK] [$CTRL]"
 	fi
-	check "4000 ${NAME[$c]} reads whose output buffer cannot be allocated grow one backend by under 2 MiB more than 4000 UNCOMPRESSED reads" \
+	check "4000 ${NAME[$c]} reads whose output buffer cannot be allocated grow one backend by under 2 MiB more than 4000 LZ4_RAW reads that fail the same way" \
 		"$LEAKV" "yes"
 done
 
