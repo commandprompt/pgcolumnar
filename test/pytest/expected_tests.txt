@@ -3242,4 +3242,5 @@ guard_tests 960
 # #2427 second review (jdatcmd): 10001 + 3 (the oversized-reply, same-session sticky-cleanup and unreachable-STS-at-expiry arms) = 10004.
 # restated by jdatcmd onto 9afdd9b6: 10004 + 0 (main's #2430 adds no test) = 10004.
 # restated by jdatcmd onto d7845a48: 10004 + 0 (main's #2432 adds no test) = 10004.
-cluster_tests 10004
+# #2441 (OffgridwithJD), restated onto aafd278e: 10004 + 17 (test_moved_row_conflict.py's UPDATE and DELETE of a moved row, 40 -> 57) = 10021.
+cluster_tests 10021
