@@ -19027,7 +19027,7 @@ The fixtures make the 10-minute margin short. The STS stub issues a credential t
 
 The arms cover a read that outlasts its credential, a session token rotated during a read, an advisory failure, and a mandatory one. They cover a slow read with static keys, which asks STS nothing. They cover an export cancelled while a part is held, and one cancelled before the upload id arrives. They cover a multipart export that renews between parts, and a cursor whose session changes role between its fetches. They cover an Expiration a minute past, which must not make each request ask STS again. They cover one thousands of years away, whose lifetime the DEBUG1 message gives as at most 12 hours.
 
-The review of #2427 added twelve arms. A `statement_timeout` during an advisory renewal must end the read with 57014, and an STS that cannot be reached must warn without leaking a handle. A failed renewal is tried again after 30 seconds, and a credential born inside the margin is renewed only at its expiry. Four arms clean up with a credential that was never cached, and none may ask STS. They are an abort past its real expiry, a cleanup before the upload id, and the same with STS stalled 40 seconds. The fourth is a cancelled parallel export. A read in the session of a cleanup must still renew. A backend terminated mid-upload aborts it at exit. A parallel export calls STS once per backend. After the cursor arm, alice's own read is still refused.
+The review of #2427 added twelve arms. A `statement_timeout` during an advisory renewal must end the read with 57014, and an STS that cannot be reached must warn without leaking a handle. A failed renewal is tried again after 30 seconds, and a credential born inside the margin is renewed only at its expiry. Three arms clean up with a credential that was never cached, and none may ask STS. They are an abort past its real expiry, a cleanup before the upload id, and the same with STS stalled 40 seconds. In a cancelled parallel export, the listing of open uploads may not ask STS either, though each delete of a finished file does. A read in the session of a cleanup must still renew. A backend terminated mid-upload aborts it at exit. A parallel export calls STS once per backend. After the cursor arm, alice's own read is still refused.
 
 Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses with the same names. HEAD passes 27 of 27. Main's module fails 8 of the first 15: its cleanup asks STS again past the margin, and it reports no capped lifetime. Twenty mutants are each killed:
 
@@ -19052,7 +19052,7 @@ Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses 
 | the HTTP handle kept on an error | the unreachable-STS arm: 1 handle leaked |
 | the cleanup's handles never take the sink's credential | the two uncached cleanup arms: the upload stays |
 | an uncached credential in cleanup asks STS | the same two: 3 STS calls, and 48 s with STS stalled |
-| the upload listing outside the no-renewal state | the cancelled parallel export: STS asked after the cancel |
+| the upload listing outside the no-renewal state | the cancelled parallel export: one STS call beyond the DELETEs, and one listing |
 
 Eight checks are never red: three premises, the static-key control, the liveness check, the terminated backend, the parallel count, and alice's refusal after the cursor.
 

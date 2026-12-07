@@ -2388,10 +2388,13 @@ Web identity (#2123) covers `AssumeRoleWithWebIdentity` only. These limits apply
 - A single request that outlasts its credentials is not renewed partway: S3
   checks the signature when the request arrives. Renewal happens between
   requests.
-- Cleanup after a cancelled export never calls STS. It signs with the cached
-  credentials, or else with those of the upload it is cleaning up. If those have
-  already expired, the cleanup fails, and the incomplete upload stays until the
-  bucket's lifecycle rule removes it.
+- Aborting an upload after a cancelled export never calls STS, nor does listing
+  the uploads left open. Both sign with the cached credentials, or else with
+  those of the upload being cleaned up. If those have already expired, the
+  cleanup fails, and the incomplete upload stays until the bucket's lifecycle
+  rule removes it.
+- A failed parallel export deletes the files its workers finished. Each delete
+  opens a handle of its own, which calls STS when no credentials are cached.
 - A parallel export's dispatcher cleans up its workers' uploads with no upload of
   its own. If it has no cached credentials, that cleanup is refused, and the
   uploads stay until the lifecycle rule removes them.

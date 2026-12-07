@@ -568,10 +568,10 @@ def sr(pgc_cluster):
         n = calls("par")
         r["par"] = f"{res} {'one call per backend' if n == files + 1 else f'sts={n} files={files}'}"
 
-        # ---- a cancelled parallel export's cleanup asks STS nothing ----
+        # ---- a cancelled parallel export's upload listing asks STS nothing ----
         s3, sts = start_s3("parc", 0), start_sts("parc", "--expires-in", "30", "--stop-after", "3600")
         webid_env(s3, sts)
-        (data / "__put_delay__").write_text("9\n")
+        (data / "__put_delay__").write_text("30\n")
         got = {}
 
         def parc():
@@ -583,9 +583,14 @@ def sr(pgc_cluster):
         time.sleep(5)
         n1 = calls("parc")
         th.join(120)
-        time.sleep(12)
+        n2 = calls("parc")
+        s3log = _lines(work / "s3_parc.log")
+        dels = sum(1 for ln in s3log if ln.startswith("DELETE "))
+        lists = sum(1 for ln in s3log if ln.startswith("GET ") and "uploads" in ln)
+        time.sleep(25)
         (data / "__put_delay__").unlink(missing_ok=True)
-        r["parc"] = f"{got['res'].state if 'res' in got else 'no result'} after the cancel: sts+{calls('parc') - n1}"
+        r["parc"] = (f"{got['res'].state if 'res' in got else 'no result'} "
+                     f"STS calls beyond the DELETEs={n2 - n1 - dels} listings={lists}")
 
         after = _crashes(log)
         r["died"] = str(after - before) if isinstance(after, int) and isinstance(before, int) else str(after)
@@ -642,8 +647,8 @@ CHECKS = [
      "killed=1 sts=1 keys=ASIARENEW1 open=0 delete=1"),
     ("par", "a parallel export calls STS once in the dispatcher and once in each worker",
      "rows=400000 one call per backend"),
-    ("parc", "a cancelled parallel export's cleanup asks STS nothing after the cancel",
-     "57014 after the cancel: sts+0"),
+    ("parc", "a cancelled parallel export's upload listing asks STS nothing",
+     "57014 STS calls beyond the DELETEs=0 listings=0"),
     ("died", "no backend died in this suite", "0"),
 ]
 

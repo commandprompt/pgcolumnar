@@ -3047,9 +3047,11 @@ with the credentials STS returns.
     renewed again for 30 seconds.
   - At or past the expiry, the renewal must succeed. If it fails, the request
     fails with 28000 and the STS error.
-  - Cleanup after a cancelled or failed export never calls STS. It signs with the
-    cached credentials, even inside the 10 minutes, or else with those of the
-    upload it is cleaning up. With neither, it is refused with 28000.
+  - Aborting an upload after a cancelled or failed export never calls STS, nor
+    does listing the uploads left open. Both sign with the cached credentials,
+    even inside the 10 minutes, or else with those of the upload being cleaned
+    up. With neither, they are refused with 28000. Deleting a failed parallel
+    export's finished files is not covered: each delete may call STS.
   - A cancel or a `statement_timeout` during a renewal ends the request, with
     57014. Only an STS refusal, an oversized reply or a connection failure is
     downgraded to the WARNING above.

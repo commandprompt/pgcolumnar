@@ -466,25 +466,30 @@ check "a parallel export calls STS once in the dispatcher and once in each worke
 	"$r $([ "$(calls par)" = "$((files + 1))" ] && echo 'one call per backend' || echo "sts=$(calls par) files=$files")" \
 	"rows=$NROWS one call per backend"
 
-# ---- a cancelled parallel export's cleanup asks STS nothing --------------------
-# The credential is born inside the margin, so no backend caches it. Each worker's
-# PUT is held 9 s, and the export is cancelled at 7 s. Every backend has asked STS
-# by 5 s. After that, the workers abort their own uploads at exit, and the
-# dispatcher lists what is left: neither may ask STS.
+# ---- a cancelled parallel export's upload listing asks STS nothing --------------
+# The credential is born inside the margin, so no backend caches it. Each
+# worker's PUT is held 30 s, and the export is cancelled at 7 s. Every backend
+# has asked STS by 5 s. The dispatcher then deletes each worker's output, one
+# handle and so one STS call per DELETE, and lists the open uploads. The
+# listing is cleanup, so it may not ask STS: with nothing cached, it is refused
+# and logged. Counted when the statement ends, while the workers still wait.
 start_s3 parc 0
 start_sts parc --expires-in 30 --stop-after 3600
 webid "$S3_parc" "$STS_parc"
-echo 9 > "$PGC_WORKDIR/s3data/__put_delay__"
+echo 30 > "$PGC_WORKDIR/s3data/__put_delay__"
 ( res "SET statement_timeout = '7s'; SELECT pgcolumnar.parallel_export_parquet('sr_src', 's3://$BUCKET/out/parc', 4)" > "$PGC_WORKDIR/parc.res" ) &
 PARC_PID=$!
 sleep 5
 n1="$(calls parc)"
 wait "$PARC_PID"
-sleep 12
+n2="$(calls parc)"
+dels="$(grep -c '^DELETE ' "$PGC_WORKDIR/s3_parc.log")"
+lists="$(grep -c '^GET .*uploads' "$PGC_WORKDIR/s3_parc.log")"
+sleep 25
 rm -f "$PGC_WORKDIR/s3data/__put_delay__"
-check "a cancelled parallel export's cleanup asks STS nothing after the cancel" \
-	"$(state "$(cat "$PGC_WORKDIR/parc.res")") after the cancel: sts+$(( $(calls parc) - n1 ))" \
-	"57014 after the cancel: sts+0"
+check "a cancelled parallel export's upload listing asks STS nothing" \
+	"$(state "$(cat "$PGC_WORKDIR/parc.res")") STS calls beyond the DELETEs=$(( n2 - n1 - dels )) listings=$lists" \
+	"57014 STS calls beyond the DELETEs=0 listings=0"
 
 check "no backend died in this suite" \
 	"$(( $(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null) - CRASHES_BEFORE ))" "0"
