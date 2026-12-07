@@ -12627,6 +12627,7 @@ row_locking_apply	row_locking_apply	premise: each of the 8 columnar tables on th
 row_locking_apply	row_locking_apply	premise: every change the publisher made committed	15;16;17;18;19	never	-
 row_locking_apply	row_locking_apply	premise: the initial sync copied 3000 rows into every table, heap and columnar	15;16;17;18;19	never	-
 row_locking_apply	row_locking_apply	premise: the publisher has logical decoding on	15;16;17;18;19	never	-
+row_locking_apply	row_locking_apply	premise: the subscriber allows 30 replication origins, for every subscription and its tablesync workers	15;16;17;18;19	never	-
 row_locking_apply	row_locking_apply	premise: the subscriber cluster answers, with pgcolumnar loaded	15;16;17;18;19	never	-
 row_locking_apply	row_locking_apply	the apply worker waits for a subscriber session's FOR UPDATE, then applies the UPDATE	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000, so the local FOR UPDATE fails
 row_locking_apply	row_locking_apply	the columnar subscriptions had no apply error	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000, so each columnar apply worker errors and retries

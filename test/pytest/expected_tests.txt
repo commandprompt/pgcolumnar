@@ -3237,4 +3237,5 @@ guard_tests 960
 # #2095 batch 2 review: 10127 + 18 (test_row_locking +2, test_row_locking_conc +16) = 10145, by collection.
 # #2095 B4 follow-up: 10145 + 2 (the rolled-back key UPDATE arm, heap and pgcolumnar) = 10147.
 # #2095 review C5 and C6: 10147 + 3 (test_two_writers_usage, test_apply_premise_published, test_apply_no_error_heap_control) = 10150.
-cluster_tests 10150
+# #2095 review N2 (jdatcmd): 10150 + 1 (the subscriber's replication-origin premise) = 10151.
+cluster_tests 10151

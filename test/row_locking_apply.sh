@@ -45,8 +45,14 @@ if [ "$SUB_PORT" = 0 ]; then
 	pgc_summary; exit 0
 fi
 pgc_pg "initdb -U postgres -D '$SUB_DIR' -A trust" >/dev/null 2>&1
-pgc_pg "printf 'port=%s\nlisten_addresses=%s\nwal_level=logical\nmax_locks_per_transaction=256\nshared_preload_libraries=%s\nmax_logical_replication_workers=20\nmax_worker_processes=32\nwal_retrieve_retry_interval=1s\n' \
+# Each subscription and each tablesync worker takes a replication origin. The limit
+# is max_replication_slots up to PG 17 and max_active_replication_origins from PG 18,
+# 10 by default against 9 subscriptions here (#2095 review N2).
+SUB_ORIGIN_GUC=max_replication_slots
+[ "${PGC_MAJOR:-0}" -ge 18 ] && SUB_ORIGIN_GUC=max_active_replication_origins
+pgc_pg "printf 'port=%s\nlisten_addresses=%s\nwal_level=logical\nmax_locks_per_transaction=256\nshared_preload_libraries=%s\nmax_logical_replication_workers=20\nmax_worker_processes=32\nwal_retrieve_retry_interval=1s\nmax_replication_slots=30\n' \
 	'$SUB_PORT' \"'127.0.0.1'\" \"'pgcolumnar'\" >> '$SUB_DIR/postgresql.conf'"
+[ "$SUB_ORIGIN_GUC" = max_replication_slots ] || pgc_pg "echo '$SUB_ORIGIN_GUC=30' >> '$SUB_DIR/postgresql.conf'"
 pgc_pg "pg_ctl -D '$SUB_DIR' -l '$SUB_LOG' start -w" >/dev/null 2>&1
 sub_cleanup() {
 	pgc_pg "pg_ctl -D '$SUB_DIR' -m immediate stop" >/dev/null 2>&1 || true
@@ -57,6 +63,8 @@ SUB() { env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$SUB_PORT" -U postgre
 	-d postgres -At -q -c "$1" 2>&1; }
 check "premise: the subscriber cluster answers, with pgcolumnar loaded" \
 	"$(SUB "CREATE EXTENSION IF NOT EXISTS pgcolumnar; SELECT count(*) FROM pg_extension WHERE extname='pgcolumnar'" | tail -1)" "1"
+check "premise: the subscriber allows 30 replication origins, for every subscription and its tablesync workers" \
+	"$(SUB "SHOW $SUB_ORIGIN_GUC")" "30"
 
 # ---- the tables -------------------------------------------------------------------------
 # full: REPLICA IDENTITY FULL and no index on the subscriber, so the apply worker finds the
@@ -133,7 +141,9 @@ lockarm() {	# lockarm T SUB -> "<row held while locked>|<SUB's apply worker wait
 		-c "BEGIN; SELECT v FROM $t WHERE id = 5 FOR UPDATE; SELECT pg_sleep(4); ROLLBACK;" >"$PGC_WORKDIR/lk_$t.out" 2>&1 &
 	pid=$!
 	sleep 0.5
-	psql_run "UPDATE $t SET v = 8 WHERE id = 5;" >/dev/null 2>&1 || PUBFAIL=$((PUBFAIL + 1))
+	# lockarm runs inside $(...), so a count kept in PUBFAIL here would be lost with
+	# the subshell; the file carries it out (#2095 review N1)
+	psql_run "UPDATE $t SET v = 8 WHERE id = 5;" >/dev/null 2>&1 || echo "$t" >> "$PGC_WORKDIR/pubfail_lock"
 	sleep 2
 	held="$(SUB "SELECT v FROM $t WHERE id = 5")"
 	waited="$(SUB "SELECT count(*) FROM pg_locks l WHERE NOT l.granted
@@ -182,6 +192,7 @@ check "an applied UPDATE of a row the subscriber deleted is skipped, and the nex
 
 # apply_error_count counts every apply error, whatever its text (#2095 review C6).
 APPLYERR="SELECT coalesce(sum(apply_error_count), 0) FROM pg_stat_subscription_stats WHERE subname"
+[ -f "$PGC_WORKDIR/pubfail_lock" ] && PUBFAIL=$((PUBFAIL + $(grep -c . "$PGC_WORKDIR/pubfail_lock")))
 check "premise: every change the publisher made committed" "$PUBFAIL failed" "0 failed"
 check "heap control: the heap subscription had no apply error" "$(SUB "$APPLYERR = 's_h'")" "0"
 check "the columnar subscriptions had no apply error" "$(SUB "$APPLYERR LIKE 's\_c\_%'")" "0"

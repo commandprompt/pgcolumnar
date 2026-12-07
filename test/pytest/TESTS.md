@@ -19070,11 +19070,13 @@ Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 25
 
 ## 439. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table
 
-The twin of `test/row_locking_apply.sh`, with the same 24 check names (#2095 batch 3). The apply worker locks each row it updates or deletes, and on main pgcolumnar refuses every row lock. So on main, a subscription that carries UPDATE or DELETE stops at its first one. It runs two private clusters: a heap publisher, and a subscriber with each table twice, as heap and as pgcolumnar in row groups of 1000. The heap tables share one subscription, and each columnar table has its own. So a columnar apply that stops cannot stall the heap controls, or the other columnar arms. A check compares an md5 of every row on the two sides.
+The twin of `test/row_locking_apply.sh`, with the same 25 check names (#2095 batch 3). The apply worker locks each row it updates or deletes, and on main pgcolumnar refuses every row lock. So on main, a subscription that carries UPDATE or DELETE stops at its first one. It runs two private clusters: a heap publisher, and a subscriber with each table twice, as heap and as pgcolumnar in row groups of 1000. The heap tables share one subscription, and each columnar table has its own. So a columnar apply that stops cannot stall the heap controls, or the other columnar arms. A check compares an md5 of every row on the two sides.
 
 The arms cover an applied non-key UPDATE, DELETE and key UPDATE across two row groups, and two UPDATEs of one row in one transaction. They cover REPLICA IDENTITY FULL with no index, so the apply worker scans for the row. They cover the apply worker waiting for a local FOR UPDATE. One arm truncates and reloads a table, then applies a key UPDATE, and the right row must change. It does not catch a row cache keyed without the relfilenode: the apply path never fetches the old version, where that cache fills. That arm comes with the code. The last arm applies an UPDATE of a row the subscriber deleted, which is skipped, as on heap. The rest of that table must match the publisher's. The error check reads each subscription's `apply_error_count`, and a premise counts publisher changes that failed.
 
-Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 16 pass and 8 fail. Every heap control passes, with the five premises and the crash check. Every pgcolumnar check fails but one: its rows never change, and its subscription counts apply errors. The skipped UPDATE needs no row lock, so that arm passes on main. Each ledger row names its reason: the apply worker's row lock, or the local FOR UPDATE, gets 0A000.
+Removal proof: on main `39af2191`, PG 17 and PG 18, both harnesses with the same names, 17 pass and 8 fail. Every heap control passes, with the six premises and the crash check. Every pgcolumnar check fails but one: its rows never change, and its subscription counts apply errors. The skipped UPDATE needs no row lock, so that arm passes on main. Each ledger row names its reason: the apply worker's row lock, or the local FOR UPDATE, gets 0A000.
+
+Two premises guard the setup (#2095 review N1 and N2). The subscriber must allow 30 replication origins, through `max_replication_slots` up to PG 17 and `max_active_replication_origins` from PG 18. Without the setting it reads 10 on both majors, against 9 subscriptions. The lock arm's publisher UPDATE counts a failure through a file, because the shell runs that arm in a command substitution. With that UPDATE broken, both harnesses report `2 failed`. The old shell code reported `0 failed`, while its twin reported 2.
 
 ### Every test
 
@@ -19082,6 +19084,7 @@ Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 16
 | --- | --- |
 | `test_apply_premise_logical` | the publisher has logical decoding on |
 | `test_apply_premise_subscriber` | the subscriber answers, with pgcolumnar loaded |
+| `test_apply_premise_origins` | the subscriber allows 30 replication origins |
 | `test_apply_premise_synced` | the initial sync copied 3000 rows into all 16 tables |
 | `test_apply_premise_groups` | each of the 8 columnar tables on the subscriber holds three row groups |
 | `test_apply_premise_published` | every change the publisher made committed |

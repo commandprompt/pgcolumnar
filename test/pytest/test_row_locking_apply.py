@@ -13,7 +13,9 @@ subscriber's table as the same rows as the publisher's (an md5 of every row), or
 arm says. PRIVATE CLUSTERS, two of them.
 """
 import pathlib
+import re
 import shutil
+import subprocess
 import tempfile
 import threading
 import time
@@ -141,14 +143,23 @@ def la(pgc_cluster):
         pub.start()
         sub = Cluster(pgc_cluster.pg_config, "rla-sub", work / "sub", sub_port)
         sub.initdb()
+        # each subscription and each tablesync worker takes a replication origin: the
+        # limit is max_replication_slots up to PG 17, max_active_replication_origins
+        # from PG 18, 10 by default against 9 subscriptions (#2095 review N2)
+        ver = subprocess.run([str(pgc_cluster.pg_config), "--version"], capture_output=True, text=True).stdout
+        m = re.search(r"(\d+)", ver)
+        major = int(m.group(1)) if m else 0
+        origin_guc = "max_active_replication_origins" if major >= 18 else "max_replication_slots"
         _conf(work / "sub", "wal_level=logical", "max_locks_per_transaction=256",
-              "max_logical_replication_workers=20", "max_worker_processes=32", "wal_retrieve_retry_interval=1s")
+              "max_logical_replication_workers=20", "max_worker_processes=32", "wal_retrieve_retry_interval=1s",
+              "max_replication_slots=30", *([f"{origin_guc}=30"] if origin_guc != "max_replication_slots" else []))
         sub.start()
         log = work / "sub" / "server.log"
         conninfo = f"host=127.0.0.1 port={pub.port} user=postgres dbname=postgres"
         r["wal_level"] = _q(pub, "SHOW wal_level")
         r["sub loaded"] = _q(sub, "CREATE EXTENSION IF NOT EXISTS pgcolumnar; "
                                   "SELECT count(*) FROM pg_extension WHERE extname='pgcolumnar'")
+        r["origins"] = _q(sub, f"SHOW {origin_guc}")
         _run(pub, "CREATE EXTENSION IF NOT EXISTS pgcolumnar")
         for a in ARMS:
             for s, am in (("h", "heap"), ("c", "pgcolumnar")):
@@ -226,6 +237,12 @@ def test_apply_premise_logical(la, expect):
 def test_apply_premise_subscriber(la, expect):
     if _runnable(la, expect):
         expect.text(la["sub loaded"], "1", "premise: the subscriber cluster answers, with pgcolumnar loaded")
+
+
+def test_apply_premise_origins(la, expect):
+    if _runnable(la, expect):
+        expect.text(la["origins"], "30", "premise: the subscriber allows 30 replication origins, "
+                                         "for every subscription and its tablesync workers")
 
 
 def test_apply_premise_synced(la, expect):
