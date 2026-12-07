@@ -3233,4 +3233,5 @@ guard_tests 960
 # #2419 review (jdatcmd): 9953 + 4 (the not-a-regular-file, token-cap, region and role-key arms) = 9957.
 # restated by jdatcmd onto 9c7c9980: 9957 + 0 (this branch's tests) = 9957.
 # restated by jdatcmd onto 39af2191: 9957 + 0 (this branch's tests) = 9957.
-cluster_tests 9957
+# #2424 (OffgridwithJD): 9957 + 2 (the endpoint-userinfo arms of objstore_region_endpoint and iceberg_rest_vended) = 9959.
+cluster_tests 9959

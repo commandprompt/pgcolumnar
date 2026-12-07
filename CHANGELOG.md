@@ -1162,6 +1162,11 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- An object-store endpoint that carries userinfo is refused without quoting it
+  (#2424). The refusal used to quote the endpoint, password included, so a
+  password in `AWS_ENDPOINT_URL`, the server's `endpoint` option or a catalog's
+  vended `s3.endpoint` reached any role that could read the table, and the
+  server log. The message now names where the endpoint came from instead.
 - A remote export refused while its target is resolved no longer leaves about
   2 kB behind in `TopMemoryContext` for the life of the session (#2414). The
   object-store sink was allocated before its target was resolved. A refusal
