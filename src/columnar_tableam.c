@@ -3394,6 +3394,41 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 }
 
 /*
+ * pgcolumnar_store_own_row
+ *		Store a row this transaction's current command inserted, which the
+ *		caller's snapshot cannot see, for a TM_Invisible answer (B4). Core reads
+ *		the slot's xmin next, as heap leaves its tuple there: ON CONFLICT raises
+ *		21000 when it is this transaction's. A buffered row is read whatever its
+ *		command; a flushed one under the latest snapshot moved one command on,
+ *		so that it sees the current command's rows.
+ */
+static void
+pgcolumnar_store_own_row(Relation rel, ItemPointer tid, TupleTableSlot *slot)
+{
+	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
+	bool		found;
+
+	ExecClearTuple(slot);
+	found = PgColumnarBufferedRowByNumber(rel, rowNumber, SnapshotAny,
+										  slot->tts_values, slot->tts_isnull);
+	if (!found)
+	{
+		PushCopiedSnapshot(GetLatestSnapshot());
+		GetActiveSnapshot()->curcid = GetCurrentCommandId(false) + 1;
+		found = PgColumnarReadRowByNumber(rel, GetActiveSnapshot(), rowNumber,
+										  slot->tts_values, slot->tts_isnull);
+		PopActiveSnapshot();
+	}
+	if (!found)
+		elog(ERROR, "columnar: row " UINT64_FORMAT " of this transaction's command is missing",
+			 rowNumber);
+	ExecStoreVirtualTuple(slot);
+	slot->tts_tid = *tid;
+	slot->tts_tableOid = RelationGetRelid(rel);
+	((PgColumnarSlot *) slot)->xmin = GetCurrentTransactionId();
+}
+
+/*
  * PgColumnarTupleLockLive
  *		#2095 step 1 (design/ISSUE_2095_ROW_LOCKING.md, section 10): lock a row
  *		no transaction has marked. Take its tag (PgColumnarRowTagLock), then
@@ -3511,6 +3546,20 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	if (!live)
 		live = PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
 											 slot->tts_values, slot->tts_isnull);
+
+	/*
+	 * A row this transaction inserted under a command the caller's snapshot
+	 * cannot see, still buffered or flushed: heap's TM_Invisible (B4). An
+	 * upsert that meets its own command's row turns that into 21000; any other
+	 * answer sends it round its retry loop for ever.
+	 */
+	if (!live &&
+		(PgColumnarRowIsBuffered(rel, rowNumber) ||
+		 PgColumnarCidRowHidden(storageId, rowNumber, snapshot)))
+	{
+		pgcolumnar_store_own_row(rel, tid, slot);
+		return TM_Invisible;
+	}
 
 	/*
 	 * A writer committed after the caller's snapshot (section 1). A DELETE we

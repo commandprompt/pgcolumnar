@@ -8,8 +8,8 @@ pgColumnar has two kinds of settings:
   database. A few need a special privilege or a specific time. Setting
   `pgcolumnar.enable_end_truncation` or `pgcolumnar.objstore_allowed_endpoints`
   needs superuser. So do two internal settings for tests. You can set
-  `pgcolumnar.unique_lock_buckets` and `pgcolumnar.row_lock_buckets` only at
-  server start. You set `pgcolumnar.autovacuum` and the four
+  `pgcolumnar.unique_lock_buckets`, `pgcolumnar.row_lock_buckets` and
+  `pgcolumnar.row_lock_marks` only at server start. You set `pgcolumnar.autovacuum` and the four
   `pgcolumnar.autovacuum_*` settings in `postgresql.conf`, then reload the
   server configuration. You cannot set them with `SET`, or for one role or one
   database. The row for each of these gives the condition again.
@@ -122,6 +122,7 @@ credential model.
 | `pgcolumnar.unique_lock_hold_ms` | integer | `0` | Internal, for tests. A unique-key insert waits this many milliseconds, interruptibly, between the lock it holds and the one it probes, so a test can insert the same key from another session in between (#2377). The wait reports wait event `Extension`. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
 | `pgcolumnar.enable_row_update_lock` | boolean | `on` | Serialize a concurrent `UPDATE` or `DELETE` of the same row on the row identity, so the losing writer gets a retryable `serialization_failure` instead of duplicating the row and losing an update. Off restores the prior behavior. |
 | `pgcolumnar.row_lock_buckets` | integer | `1024` | Advisory-lock buckets per storage for same-row `UPDATE`/`DELETE` serialization. Also the most buckets one transaction holds, over all the tables and partitions it writes. Past that it takes one lock per further storage it writes instead, so a bulk `UPDATE` or `DELETE` over many partitions holds at most this many plus one per partition (#2371). Keep it well below the lock table's size, about `max_locks_per_transaction` × (`max_connections` + `max_prepared_transactions`). Once a transaction has spent its buckets, an `UPDATE` on a table with a unique index waits for it in any further partition it wrote, even for a row it did not touch. Unrelated rows may share a bucket; that makes an `UPDATE` on a table with a unique index wait when it need not, and a flush skips a bucket another transaction holds (#2184). Range 1 to 1048576. Settable only at server start: the bucket is part of the lock tag. |
+| `pgcolumnar.row_lock_marks` | integer | `65536` | Entries in the shared table of row marks that writers have not yet flushed to the catalog (#2095). A row lock reads this table to find an `UPDATE` or `DELETE` of the row that is still running. A writer that finds the table full flushes its own marks of that table to the catalog instead, where a row lock also finds them; `pgcolumnar.row_lock_mark_usage()` reports the entries in use and how many such flushes there were. Each entry takes about 56 bytes of shared memory, so the default takes about 3.5 MB. Range 1 to 1073741823. Settable only at server start, and only with pgcolumnar in `shared_preload_libraries`: without the table, row locks are refused. |
 | `pgcolumnar.row_lock_hold_ms` | integer | `0` | Internal, for tests. An `UPDATE` on a table with a unique index waits this many milliseconds, interruptibly, inside its same-row check, between the row's bucket and the storage lock, so a test can write the row from another session in between (#2376). The wait reports wait event `Extension`. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
 
 ### Internal settings
