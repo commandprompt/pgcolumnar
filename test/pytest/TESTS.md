@@ -19052,7 +19052,7 @@ Eight checks are never red: five premises and three row controls (a data file li
 
 | test | what it holds |
 | --- | --- |
-| `test_premise_generator` | the generator wrote the tables |
+| `test_premise_hostile_generator` | the generator wrote the tables |
 | `test_rows` | one case per table: the rows each returns, with and without hostile duplicates |
 | `test_premise_removed_entries_add_no_row` | a manifest of removed entries listed once or eight times adds no row |
 | `test_position_delete_file_listed_four_times_rows` | a position-delete file listed once or four times drops the same row |

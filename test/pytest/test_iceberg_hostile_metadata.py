@@ -33,7 +33,6 @@ TEST = pathlib.Path(__file__).resolve().parents[1]
 GENERATOR = TEST / "fixtures" / "iceberg" / "gen_hostile_metadata.py"
 COLS = "AS t(id bigint)"
 ALLOW = "SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1'"
-SKIP = "pyarrow not available; the hostile-metadata suite builds its tables with it"
 REST_NAME = ("a REST loadTable reply holding more than 1000000 JSON arrays is refused before it is "
              "built (54000)")
 
@@ -203,7 +202,8 @@ def hm(pgc_cluster, server_dir):
 
 def _hm(request, expect):
     """-> the module fixture, or None after declining by the shell's skip name"""
-    if expect.require_module("pyarrow", name=SKIP) is None:
+    if expect.require_module(
+            "pyarrow", name="pyarrow not available; the hostile-metadata suite builds its tables with it") is None:
         return None
     return request.getfixturevalue("hm")  # after the decline (#2417)
 
@@ -212,7 +212,7 @@ def _fact(hm, key):
     return hm["facts"].get(key, "none")
 
 
-def test_premise_generator(request, expect):
+def test_premise_hostile_generator(request, expect):
     hm = _hm(request, expect)
     if hm is None:
         return
@@ -345,53 +345,75 @@ def test_premise_memory_readings(request, expect):
     expect.text("1" if ok else f"0 (readings {p})", "1", "premise: the eight memory arms each produced a reading")
 
 
-def _memory(hm, expect, name, ctl, arm, verdict):
-    """ctl is the data file's own control, base: an arm below it is not a measurement
-    (#2199). The verdict compares the arm with its nearer control, which a fixed reader
-    matches to within noise in either direction, so that pair is not held to an order."""
+def _unmeasured(hm, ctl, arm):
+    """-> why the arm is not a measurement, or None. ctl is the data file's own control,
+    base: an arm below it is not a measurement (#2199). The verdict compares the arm with
+    its nearer control, which a fixed reader matches to within noise in either direction,
+    so that pair is not held to an order."""
     p = hm["peaks"]
     if not all(isinstance(v, int) for v in p.values()) or p[arm] < p[ctl]:
-        expect.cannot_run("UNMET_PRECONDITION",
-                          f"an arm's peak below its control's is not a measurement, from readings "
-                          f"[{p[ctl]}] [{p[arm]}]", name=name)
-        return
-    expect.text(verdict(p), "1", name)
+        return (f"an arm's peak below its control's is not a measurement, from readings "
+                f"[{p.get(ctl)}] [{p.get(arm)}]")
+    return None
 
 
 def test_manifest_listed_eight_times(request, expect):
     hm = _hm(request, expect)
     if hm is None:
         return
-    _memory(hm, expect, "a manifest listed eight times costs under twice one listing (#2434)", "base", "rep8",
-            lambda p: "1" if p["rep8"] < 2 * p["rep1"] else f"0 (one listing [{p['rep1']}] kB, eight [{p['rep8']}] kB)")
+    p = hm["peaks"]
+    why = _unmeasured(hm, "base", "rep8")
+    if why:
+        expect.cannot_run("UNMET_PRECONDITION", why,
+                          name="a manifest listed eight times costs under twice one listing (#2434)")
+        return
+    expect.text("1" if p["rep8"] < 2 * p["rep1"] else f"0 (one listing [{p['rep1']}] kB, eight [{p['rep8']}] kB)",
+                "1", "a manifest listed eight times costs under twice one listing (#2434)")
 
 
 def test_unscanned_vectors_memory(request, expect):
     hm = _hm(request, expect)
     if hm is None:
         return
-    _memory(hm, expect,
-            "16 deletion vectors naming data files the snapshot lacks cost under 16 MB above the control (#2434)",
-            "base", "dvfake",
-            lambda p: "1" if p["dvfake"] - p["dvctl"] < 16384 else f"0 ({p['dvfake'] - p['dvctl']} kB above the control)")
+    p = hm["peaks"]
+    why = _unmeasured(hm, "base", "dvfake")
+    if why:
+        expect.cannot_run("UNMET_PRECONDITION", why,
+                          name="16 deletion vectors naming data files the snapshot lacks cost under 16 MB above "
+                               "the control (#2434)")
+        return
+    expect.text("1" if p["dvfake"] - p["dvctl"] < 16384 else f"0 ({p['dvfake'] - p['dvctl']} kB above the control)",
+                "1", "16 deletion vectors naming data files the snapshot lacks cost under 16 MB above the "
+                     "control (#2434)")
 
 
 def test_positions_past_rows_memory(request, expect):
     hm = _hm(request, expect)
     if hm is None:
         return
-    _memory(hm, expect,
-            "a deletion vector naming 4194304 positions past its file's rows costs under 8 MB above the control (#2434)",
-            "base", "dvpast",
-            lambda p: "1" if p["dvpast"] - p["dvctl"] < 8192 else f"0 ({p['dvpast'] - p['dvctl']} kB above the control)")
+    p = hm["peaks"]
+    why = _unmeasured(hm, "base", "dvpast")
+    if why:
+        expect.cannot_run("UNMET_PRECONDITION", why,
+                          name="a deletion vector naming 4194304 positions past its file's rows costs under 8 MB "
+                               "above the control (#2434)")
+        return
+    expect.text("1" if p["dvpast"] - p["dvctl"] < 8192 else f"0 ({p['dvpast'] - p['dvctl']} kB above the control)",
+                "1", "a deletion vector naming 4194304 positions past its file's rows costs under 8 MB above "
+                     "the control (#2434)")
 
 
 def test_position_delete_listed_four_times_memory(request, expect):
     hm = _hm(request, expect)
     if hm is None:
         return
-    _memory(hm, expect, "a position-delete file listed four times costs under 1.5 times one listing (#2434)",
-            "base", "pd4",
-            lambda p: "1" if 2 * (p["pd4"] - p["base"]) < 3 * (p["pd1"] - p["base"]) else
-            f"0 (one listing [{p['pd1'] - p['base']}] kB, four [{p['pd4'] - p['base']}] kB above the "
-            f"delete-free control)")
+    p = hm["peaks"]
+    why = _unmeasured(hm, "base", "pd4")
+    if why:
+        expect.cannot_run("UNMET_PRECONDITION", why,
+                          name="a position-delete file listed four times costs under 1.5 times one listing (#2434)")
+        return
+    expect.text("1" if 2 * (p["pd4"] - p["base"]) < 3 * (p["pd1"] - p["base"]) else
+                f"0 (one listing [{p['pd1'] - p['base']}] kB, four [{p['pd4'] - p['base']}] kB above the "
+                f"delete-free control)",
+                "1", "a position-delete file listed four times costs under 1.5 times one listing (#2434)")
