@@ -560,6 +560,25 @@ def sr(pgc_cluster):
         n = calls("par")
         r["par"] = f"{res} {'one call per backend' if n == files + 1 else f'sts={n} files={files}'}"
 
+        # ---- a cancelled parallel export's cleanup asks STS nothing ----
+        s3, sts = start_s3("parc", 0), start_sts("parc", "--expires-in", "30", "--stop-after", "3600")
+        webid_env(s3, sts)
+        (data / "__part_delay__").write_text("9\n")
+        got = {}
+
+        def parc():
+            got["res"] = _run(dsn, ["SET statement_timeout = '7s'",
+                                    f"SELECT pgcolumnar.parallel_export_parquet('sr_src', 's3://{BUCKET}/out/parc', 4)"])
+
+        th = threading.Thread(target=parc)
+        th.start()
+        time.sleep(5)
+        n1 = calls("parc")
+        th.join(120)
+        time.sleep(12)
+        (data / "__part_delay__").unlink(missing_ok=True)
+        r["parc"] = f"{got['res'].state if 'res' in got else 'no result'} after the cancel: sts+{calls('parc') - n1}"
+
         after = _crashes(log)
         r["died"] = str(after - before) if isinstance(after, int) and isinstance(before, int) else str(after)
         yield r
@@ -615,6 +634,8 @@ CHECKS = [
      "killed=1 sts=1 keys=ASIARENEW1 open=0 delete=1"),
     ("par", "a parallel export calls STS once in the dispatcher and once in each worker",
      "rows=400000 one call per backend"),
+    ("parc", "a cancelled parallel export's cleanup asks STS nothing after the cancel",
+     "57014 after the cancel: sts+0"),
     ("died", "no backend died in this suite", "0"),
 ]
 
