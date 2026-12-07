@@ -401,7 +401,7 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 				 * The window is allowed up to ZSTD_WINDOWLOG_MAX, as
 				 * ZSTD_decompress allowed it: it costs no memory here, and a
 				 * writer in zstd's long mode states up to 2^31. A libzstd
-				 * that refuses the stable buffer (before 1.4.4) decodes the page
+				 * that refuses the stable buffer (before 1.4.5) decodes the page
 				 * in one ZSTD_decompressDCtx call, as before #2433, which also
 				 * allocates no window but cannot be cancelled mid-page.
 				 *
