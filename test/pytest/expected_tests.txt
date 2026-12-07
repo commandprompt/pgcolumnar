@@ -408,7 +408,9 @@
 # restated by jdatcmd onto cb35705b: 950 + 6 (this branch's guard tests) = 956.
 # restated by jdatcmd onto 126bd43e: 956 + 3 (this branch's guard tests) = 959.
 # restated by jdatcmd onto 9c7c9980: 959 + 1 (this branch's guard tests) = 960.
-guard_tests 960
+# guard_tests 960 -> 961 for #2440 (OffgridwithJD): test_wal_envelope.py renames its rmgr and XLogInsert-count tests
+# for the borrowed XLOG_BTREE_REUSE_PAGE conflict record and adds test_the_one_btree_record_is_reuse_page_with_no_block.
+guard_tests 961
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3242,4 +3244,5 @@ guard_tests 960
 # #2427 second review (jdatcmd): 10001 + 3 (the oversized-reply, same-session sticky-cleanup and unreachable-STS-at-expiry arms) = 10004.
 # restated by jdatcmd onto 9afdd9b6: 10004 + 0 (main's #2430 adds no test) = 10004.
 # restated by jdatcmd onto d7845a48: 10004 + 0 (main's #2432 adds no test) = 10004.
+# #2440 (OffgridwithJD), on aafd278e: 10004 + 0 (scenario 5 of test_replication.py adds checks to its one test) = 10004.
 cluster_tests 10004
