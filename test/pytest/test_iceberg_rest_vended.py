@@ -97,6 +97,22 @@ def _refusal(dsn, sql, phrase, setup=()):
     return "no error"
 
 
+UIEP_PHRASE = 'the object-store endpoint from the catalog\'s vended "s3.endpoint" carries userinfo'
+
+
+def _echoes(dsn, sql, needle):
+    """-> 1 when any part of the error `sql` raises holds `needle`, else 0."""
+    _await_up(dsn)
+    try:
+        with psycopg.connect(dsn, autocommit=True, connect_timeout=10) as conn:
+            conn.execute(sql).fetchall()
+    except psycopg.Error as exc:
+        d = exc.diag
+        text = " ".join(x or "" for x in (str(exc), d.message_detail, d.message_hint, d.context))
+        return 1 if needle in text else 0
+    return 0
+
+
 def _count_in(path, needle):
     """-> how many lines of `path` hold `needle`, or a query_error() when it can't be read."""
     try:
@@ -336,6 +352,12 @@ def irv(pgc_cluster):
         emptyep = start_rest("--token", RESTTOK, "--vend-key", AKID, "--vend-secret", SECRET,
                              "--vend-region", REGION, "--vend-empty-endpoint")
         r["empty endpoint"] = _value(dsn, f"SELECT count(*) FROM {scan(emptyep)}")
+        # a vended endpoint with userinfo is refused by its source, never quoted (#2424)
+        uiep = start_rest("--token", RESTTOK, "--vend-key", AKID, "--vend-secret", SECRET,
+                          "--vend-region", REGION, "--vend-endpoint", "http://u:secretpw@127.0.0.1:1")
+        r["userinfo endpoint"] = _refusal(dsn, f"SELECT * FROM {scan(uiep)}", UIEP_PHRASE)
+        r["userinfo echo"] = _echoes(dsn, f"SELECT * FROM {scan(uiep)}", "secretpw")
+        r["userinfo log"] = _count_in(log, "secretpw")
         r["survived"] = _survived(dsn, log, before)
         yield r
     finally:
@@ -505,6 +527,15 @@ def test_a_vended_empty_endpoint_falls_back_to_aws_endpoint_url(irv, expect):
             irv, expect, "a vended empty s3.endpoint falls back to AWS_ENDPOINT_URL, not an empty URL"):
         return
     expect.text(irv["empty endpoint"], "3", "a vended empty s3.endpoint falls back to AWS_ENDPOINT_URL, not an empty URL")
+
+
+def test_a_vended_endpoint_with_userinfo_is_refused_by_its_source(irv, expect):
+    if _declined(irv, expect):
+        return
+    expect.text(irv["userinfo endpoint"], "22023",
+                "a vended s3.endpoint with userinfo is refused naming the catalog's vended endpoint (22023)")
+    expect.text(f"client:{irv['userinfo echo']} log:{irv['userinfo log']}", "client:0 log:0",
+                "and the vended endpoint's password is in neither the error nor the server log")
 
 
 def test_the_backend_survives_the_vended_arms(irv, expect):

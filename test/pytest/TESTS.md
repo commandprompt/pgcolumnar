@@ -4757,7 +4757,7 @@ through the python harness.
 
 | test | asserts |
 | --- | --- |
-| `test_a_userinfo_endpoint_is_refused` | both shapes refuse at `22023`, naming userinfo and naming the ENDPOINT rather than the s3:// URL |
+| `test_a_userinfo_endpoint_is_refused` | both shapes refuse at `22023`, naming userinfo and the endpoint's source (the server's `endpoint` option), never the s3:// URL and never the endpoint's own text, whose userinfo is a password (#2424) |
 | `test_the_guard_fires_without_a_region_configured` | the placement: with no region set the refusal is userinfo, not the region demand |
 | `test_a_clean_endpoint_is_not_refused_as_userinfo` | the control -- a clean endpoint gets past the guard and fails for another reason |
 | `test_an_at_sign_in_the_object_key_is_not_userinfo` | the other direction: `@` is legal in a key and is untouched |
@@ -12141,7 +12141,7 @@ Every test makes one check under the shell's name. The not-found reads as 42P01,
 
 ## 275. test_iceberg_rest_vended.py: an Iceberg REST catalog's vended credentials sign the reads, and nothing else does
 
-The twin of `test/iceberg_rest_vended.sh`. A private cluster with no AWS_* in its environment reads a table through the shell's REST catalog, which vends the SigV4 S3 fixture's key; the vended secret never reaches either log, a wrong one is refused by S3's 403, the longest storage-credentials prefix wins over a wrong catch-all and a wrong flat config, an endpoint off the allow-list is refused by the allow-list, a catalog vending nothing falls back to ambient credentials, and no backend dies. Each file gets its own longest-prefix credential (#1820): with split metadata/ and data/ entries, the data/ key signs the data files; the flat config covers a file no prefix matches; the longest prefix wins when it is listed before a broader one; an entry with a key id and no secret vends nothing, so it is ignored and the backend survives it; an entry with a secret and no key id vends nothing either, so it is ignored too; and a file nothing vended covers is refused, even when the server holds ambient keys S3 accepts.
+The twin of `test/iceberg_rest_vended.sh`. A private cluster with no AWS_* in its environment reads a table through the shell's REST catalog, which vends the SigV4 S3 fixture's key; the vended secret never reaches either log, a wrong one is refused by S3's 403, the longest storage-credentials prefix wins over a wrong catch-all and a wrong flat config, an endpoint off the allow-list is refused by the allow-list, a catalog vending nothing falls back to ambient credentials, and no backend dies. Each file gets its own longest-prefix credential (#1820): with split metadata/ and data/ entries, the data/ key signs the data files; the flat config covers a file no prefix matches; the longest prefix wins when it is listed before a broader one; an entry with a key id and no secret vends nothing, so it is ignored and the backend survives it; an entry with a secret and no key id vends nothing either, so it is ignored too; and a file nothing vended covers is refused, even when the server holds ambient keys S3 accepts. A vended `s3.endpoint` with userinfo is refused 22023 naming the catalog's vended endpoint, and its password is in neither the error nor the server log (#2424). Main quoted it: once to the client and twice to the log.
 
 ### Every test
 
@@ -12168,6 +12168,7 @@ Every test makes one check under the shell's name. A refusal reads as its SQLSTA
 | `test_an_uncovered_file_is_refused_not_read_ambient` | a file no vended credential covers is refused, not read ambient (28000) |
 | `test_a_vended_empty_region_signs_with_aws_region` | a catalog that vends an empty `s3.region` is signed with `AWS_REGION`, not an empty scope (#2407) |
 | `test_a_vended_empty_endpoint_falls_back_to_aws_endpoint_url` | a catalog that vends an empty `s3.endpoint` is read through `AWS_ENDPOINT_URL`, not refused as an empty URL (#2407) |
+| `test_a_vended_endpoint_with_userinfo_is_refused_by_its_source` | a vended `s3.endpoint` with userinfo is refused 22023 naming the catalog's vended endpoint, and its password reaches neither the error nor the server log (#2424) |
 | `test_the_backend_survives_the_vended_arms` | backend still up after the vended-credential arms |
 
 ## 276. test_iceberg_rest_server.py: an Iceberg REST catalog FOREIGN SERVER authenticates by its USER MAPPING, and by nothing else
@@ -18872,9 +18873,11 @@ Removal proof, in both harnesses on PG 18, with the same names red in each. On m
 
 ## 433. test_objstore_region_endpoint.py: an S3 server with a region and no endpoint reads from the region's AWS endpoint
 
-The twin of `test/objstore_region_endpoint.sh`, with the same 56 check names in 55 tests (#2123). A server with a region and no endpoint (no `endpoint` option, no `AWS_ENDPOINT_URL`) reads from `https://s3.<region>.amazonaws.com`, or `.amazonaws.com.cn` for `cn-*`. Only the aws, aws-cn and aws-us-gov partitions are derived. A region of another partition is refused 0A000 by name. A string that is not a region is refused 22023 before any host is built. A test cannot reach the derived host, so the developer option `pgcolumnar.objstore_debug_connect_to` changes only the address dialled. The shell's fixture server serves a test-CA certificate for the derived names. For each signed request it logs the Host header, the SNI name and the signature's region, so each arm reads back what the client sent. Every SET and the read run on one connection, and a failing SET ends the arm, so no arm can reach a real host. A private cluster, because the precedence arms restart the postmaster with AWS_* in its environment. Without pyarrow every test declines under the shell's skip name first; until #2417 the absence reached `cannot_run`, so every test recorded UNRUN and the run ended INCOMPLETE.
+The twin of `test/objstore_region_endpoint.sh`, with the same 59 check names in 56 tests (#2123, #2424). A server with a region and no endpoint (no `endpoint` option, no `AWS_ENDPOINT_URL`) reads from `https://s3.<region>.amazonaws.com`, or `.amazonaws.com.cn` for `cn-*`. Only the aws, aws-cn and aws-us-gov partitions are derived. A region of another partition is refused 0A000 by name. A string that is not a region is refused 22023 before any host is built. A test cannot reach the derived host, so the developer option `pgcolumnar.objstore_debug_connect_to` changes only the address dialled. The shell's fixture server serves a test-CA certificate for the derived names. For each signed request it logs the Host header, the SNI name and the signature's region, so each arm reads back what the client sent. Every SET and the read run on one connection, and a failing SET ends the arm, so no arm can reach a real host. A private cluster, because the precedence arms restart the postmaster with AWS_* in its environment. Without pyarrow every test declines under the shell's skip name first; until #2417 the absence reached `cannot_run`, so every test recorded UNRUN and the run ended INCOMPLETE.
 
 Removal proof, on PG 18 cassert with `make clean` per arm, in both harnesses with the same names. HEAD passes 56 of 56. Main's sources (00620c3b) with the first 41 checks fail 37: every arm but the two premises, the server-endpoint precedence arm and the crash count. Thirty mutants each fail their own arms. Building any region string into a host fails the ten grammar arms. Four mutants loosen one bound each: no 32-character cap, any number of digits, a first part of any length, or a number straight after it. Each fails its one arm. Three more move a bound by one: a cap of 33 or 31, or a number of one digit only. Each fails its one arm. Using an empty endpoint from the config as the endpoint fails the vended empty-endpoint arm. Reading `AWS_REGION` or `AWS_DEFAULT_REGION` without the CR and LF check fails that variable's arm: the grammar then refuses the value and echoes it. Deriving `.amazonaws.com` for `cn-*`, or `.amazonaws.com.cn` for `us-gov-*`, fails that partition's arm. Deriving the other partitions fails all five 0A000 arms, and cutting the list to its first and last entries fails the three in between. Letting the derived endpoint win over the endpoint option and `AWS_ENDPOINT_URL` fails both endpoint precedence arms. Reading `AWS_DEFAULT_REGION` before `AWS_REGION` fails that arm, and taking the signing region from the host fails A7. Letting a dotted bucket go virtual fails its arm, and refusing it under path addressing or on a configured endpoint fails that arm. Raising the dotted refusal under TopMemoryContext fails the memory arm. Applying the hook before the allow-list fails H1, and making the dialled address the Host and TLS name fails H2 and every Host check. A hook that matches by prefix, or ignoring case, fails that arm. Letting any role set the hook, listing it in `SHOW ALL`, or a check that accepts any value each fail their H5 or H3 arms.
+
+#2424 adds three checks in one test. Userinfo in `AWS_ENDPOINT_URL`, read by a role that is not a superuser, and in the server's `endpoint` option, is refused 22023 naming the source, and the password is in no part of either error nor in the server log. Main fails all three: its guard quoted the endpoint, so the password reached the client twice and the log twice. Appending the endpoint to the new message fails all three, and naming `AWS_ENDPOINT_URL` for every source fails the option arm.
 
 ### Every test
 
@@ -18911,6 +18914,7 @@ Removal proof, on PG 18 cassert with `make clean` per arm, in both harnesses wit
 | `test_aws_default_region_alone_derives_the_endpoint` | AWS_DEFAULT_REGION alone derives the endpoint (A4) |
 | `test_a_cr_or_lf_in_aws_region_is_refused_by_name` | `AWS_REGION` with CR LF on a derived endpoint is refused 22023 naming the variable, before any host is built, and the value is not echoed (A4, #2410) |
 | `test_a_bare_cr_in_aws_default_region_is_refused_by_name` | `AWS_DEFAULT_REGION` with a bare CR, the same (A4, #2410) |
+| `test_endpoint_userinfo_is_refused_by_its_source_and_never_echoed` | userinfo in `AWS_ENDPOINT_URL` (as a role that is not a superuser) and in the server's `endpoint` option is refused 22023 naming the source, and the password is in no part of either error nor the server log (A4, #2424) |
 | `test_no_endpoint_and_no_region_is_refused_asking_for_either` | with neither, the read is 28000 asking for either, with a hint that names all five (A4) |
 | `test_no_backend_died_in_the_region_suite` | no backend was terminated by a signal |
 
@@ -18942,9 +18946,11 @@ Removal proof, on PG 18 cassert with `make clean` per arm, in both harnesses wit
 
 ## 436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS
 
-The twin of `test/objstore_web_identity.sh`, with the same 43 check names (#2123 Part 2). With no access key pair, an `s3://` read takes its credentials from `AssumeRoleWithWebIdentity`. The role comes from `AWS_ROLE_ARN`, or from a `role_arn` a superuser wrote into a user mapping. The STS endpoint is `test/sts_stub_server.py` over HTTPS with a test CA, which the postmaster trusts through `SSL_CERT_FILE`. The stub logs every request with its form fields, so an arm counts STS calls and reads what was sent. The S3 endpoint is the SigV4 fixture, accepting only the stub's keys with its session token signed. The object is written by the private cluster with `export_parquet`, so the suite needs no pyarrow.
+The twin of `test/objstore_web_identity.sh`, with the same 57 check names (#2123 Part 2, #2420). With no access key pair, an `s3://` read takes its credentials from `AssumeRoleWithWebIdentity`. The role comes from `AWS_ROLE_ARN`, or from a `role_arn` a superuser wrote into a user mapping. The STS endpoint is `test/sts_stub_server.py` over HTTPS with a test CA, which the postmaster trusts through `SSL_CERT_FILE`. The stub logs every request with its form fields, so an arm counts STS calls and reads what was sent. The S3 endpoint is the SigV4 fixture, accepting only the stub's keys with its session token signed. The object is written by the private cluster with `export_parquet`, so the suite needs no pyarrow.
 
 The arms cover the request, which is a `POST` with the token in the body, and the session name. They cover the STS endpoint: https only, the allow-list, and the default host with the `cn-` host, end to end through `objstore_debug_connect_to`. They cover each refused reply: an error, a 500, an oversized reply, a missing element and an entity reference. They cover the cache: a hit, a reply with no expiry, one inside the 10-minute margin, and the STS URL in the key. They cover the cache key's role, and a region outside the AWS grammar on the derived STS host. They cover the token file: a FIFO or a directory refused at once, the 16 kB cap, and an empty or missing file. They cover the order of the credential sources, cancelling a stalled STS within 10 seconds, and who may write and use `role_arn`. The error and the server log are searched for the token, the session token and the secret key, at `debug5`.
+
+Ten arms from #2420 use one stub that serves a hand-written reply per arm (`--body-file`, `--status-file`). They cover the extractor: a decoy `<Credentials>` block in a comment, in CDATA and inside `<Error>`, each ahead of the real one, is passed over; elements after an empty `<Credentials>`, an element twice inside it, two `<Credentials>` elements and an escaped ampersand are each refused before S3 is reached. They cover an STS 204 and 302, each refused naming the status; a token file holding a NUL, with its own message; a space and a tab in `AWS_STS_ENDPOINT`; userinfo in it, whose password appears in no error and no server-log line; and a mapping a catalog `UPDATE` gave both keys and `role_arn`, refused at read time.
 
 Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses with the same names. HEAD passes 43 of 43. Main's module and wrapper fail 33. Twenty-six mutants are each killed, each failing only the arms it targets:
 
@@ -18978,6 +18984,32 @@ Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses 
 | the region grammar not checked on the derived STS host | the region arm: 42501, not 22023 |
 
 Eight checks are never red: three premises, four controls and the liveness check. The credentials_required premise drops carol's mapping first, so it stays green under the `role_arn` mutant.
+
+#2420, on PG 18 with `make clean` per mutant, in both harnesses with the same names. Main's module fails 8 of the 10 new arms. The escaped-ampersand arm and the catalog-`UPDATE` arm pass on main, pinning behaviour that had no arm; their mutants redden them. Eleven mutants are each killed:
+
+| Mutant | Fails |
+| --- | --- |
+| values searched anywhere in the reply | the decoy, empty-element and repeated-element arms |
+| the first of two `<Credentials>` elements taken | the two-elements arm |
+| the last of two `<Credentials>` elements taken | the two-elements arm |
+| `&amp;` decoded in a value | the escaped-ampersand arm |
+| the NUL reported as an empty token file | the NUL arm |
+| any STS status below 400 accepted | the status arm |
+| a body read for a 204 or 304 | the status arm: 08006, not 28000 |
+| the whitespace and control-character check dropped | the whitespace arm |
+| the userinfo refusal echoes the URL | the userinfo arm |
+| no userinfo refusal for `AWS_STS_ENDPOINT` | the userinfo arm |
+| the reader's keys and `role_arn` check removed | the catalog-`UPDATE` arm |
+
+The #2423 review added four arms and one value, each passing at the head and failing under its own mutant. A comment left open runs to the end of the reply, so a decoy in it is never used and nothing reaches S3. An element STS may add inside the real `<Credentials>` is ignored, and so is a longer element name that starts with `Credentials`. An `@` in `AWS_STS_ENDPOINT`'s path is not userinfo. DEL joins the whitespace arm's values.
+
+| Mutant | Fails |
+| --- | --- |
+| an unclosed comment not skipped, so scanning goes on inside it | the open-comment arm |
+| an unknown element inside `<Credentials>` refused | the extra-element arm |
+| `os_xml_opens` matching a name prefix | the name-prefix arm |
+| DEL passing the endpoint check | the whitespace arm; the userinfo and path arms after it count one more STS call |
+| an `@` anywhere in `AWS_STS_ENDPOINT` counted as userinfo | the path arm |
 
 ### Every test
 
