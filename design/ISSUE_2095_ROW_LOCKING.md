@@ -121,10 +121,11 @@ waits at the gate behind a busy row.
 So writes never count against the budget, and one large UPDATE never
 escalates. The gate comes first because a row locked past the budget is guarded
 only by the gate. Its escalator took the row's tag and released it at once. A
-writer that tested only the tag would pass an escalated `FOR UPDATE`. Arms:
-batch 2's escalated KeyShare against a DELETE, and B7. Measured on step 1: with
-the gate test removed, an UPDATE of a row a past-the-budget `FOR UPDATE` holds
-does not wait.
+writer that tested only the tag would pass an escalated `FOR UPDATE`. Three
+arms pin it. Batch 2's escalated KeyShare against a DELETE and B7 go through
+foreign keys, which work only from step 6. So step 1 added a third: an UPDATE
+of a row an escalated `FOR UPDATE` holds waits for it. The writer-gate mutant
+survived every other arm on step 1.
 
 - DELETE, a key-changing UPDATE and a partition-moving delete test in
   AccessExclusive. A non-key UPDATE tests in Exclusive.
