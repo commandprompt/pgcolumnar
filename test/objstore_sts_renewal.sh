@@ -190,7 +190,7 @@ start_sts mand --expires-in 4 --stop-after 4 --fail-after 1
 webid "$S3_mand" "$STS_mand"
 r="$(res "$RP")"
 check "a renewal that fails at the real expiry refuses the read with the STS code, after its first requests (28000)" \
-	"$(state "$r") $(grep -c 'AccessDenied' "$PGC_WORKDIR/last.err") sts=$(calls mand) $([ "$(reqs mand)" -ge 4 ] && echo 'read first')" \
+	"$(state "$r") $(grep -c 'AccessDenied' "$PGC_WORKDIR/last.err") sts=$(calls mand) $([ "$(reqs mand)" -ge 4 ] && echo 'read first' || echo "only $(reqs mand) requests first")" \
 	"28000 1 sts=2 read first"
 
 # ---- static keys never ask STS --------------------------------------------------
@@ -270,7 +270,7 @@ echo 1 > "$PGC_WORKDIR/s3data/__part_delay__"
 r="$(res "SET pgcolumnar.objstore_part_size = 1048576; SELECT pgcolumnar.export_parquet('sr_src', 's3://$BUCKET/out/mp.parquet')")"
 rm -f "$PGC_WORKDIR/s3data/__part_delay__"
 check "a multipart export that outlasts its credential renews it between parts, and the object is whole" \
-	"$(case "$r" in rows=*) echo ok ;; *) echo "$r" ;; esac) sts=$(calls mp) keys=$(keys mp) parts=$([ "$(grep -c 'partNumber=' "$PGC_WORKDIR/s3_mp.log")" -ge 4 ] && echo 'at least 4') $(q "SELECT count(*) FROM pgcolumnar.read_parquet('$PGC_WORKDIR/s3data/$BUCKET/out/mp.parquet') AS t(id int, v text)")" \
+	"$(case "$r" in rows=*) echo ok ;; *) echo "$r" ;; esac) sts=$(calls mp) keys=$(keys mp) parts=$([ "$(grep -c 'partNumber=' "$PGC_WORKDIR/s3_mp.log")" -ge 4 ] && echo 'at least 4' || grep -c 'partNumber=' "$PGC_WORKDIR/s3_mp.log") $(q "SELECT count(*) FROM pgcolumnar.read_parquet('$PGC_WORKDIR/s3data/$BUCKET/out/mp.parquet') AS t(id int, v text)")" \
 	"ok sts=2 keys=${STS_AKID}1,${STS_AKID}2 parts=at least 4 $NROWS"
 
 # ---- a handle keeps the allow_ambient answer it opened with (P3) ------------------

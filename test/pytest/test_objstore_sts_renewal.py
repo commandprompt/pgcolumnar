@@ -308,8 +308,9 @@ def sr(pgc_cluster):
                                                    "--fail-after", "1")
         webid_env(s3, sts)
         res = _run(dsn, [RP])
+        nreq = reqs("mand")
         r["mand"] = (f"{res.state} {int('AccessDenied' in res.text)} sts={calls('mand')} "
-                     f"{'read first' if reqs('mand') >= 4 else ''}")
+                     f"{'read first' if nreq >= 4 else f'only {nreq} requests first'}")
 
         # ---- static keys never ask STS ----
         s3 = start_s3("stat", 500)

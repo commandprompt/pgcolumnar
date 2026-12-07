@@ -2403,6 +2403,9 @@ Web identity (#2123) covers `AssumeRoleWithWebIdentity` only. These limits apply
 - Each backend calls STS for itself. An application that opens many short
   connections without a pooler makes one STS call per connection, and can reach
   STS's request rate limits.
+- A parallel export's workers are backends too. Each worker calls STS once, and
+  so does the dispatcher. A dispatcher whose credentials come within the 10-minute
+  margin during the export renews them, which is one more call.
 - The ISO partitions (`us-iso-*`, `us-isob-*`, `us-isof-*`, `eu-isoe-*`) and
   `eusc-*` have no derived STS endpoint. Set `AWS_STS_ENDPOINT` for them.
 - These sources are not supported:
