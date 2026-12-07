@@ -21,6 +21,8 @@
 #include <zlib.h>
 #endif
 #ifdef PGC_HAVE_ZSTD
+/* for ZSTD_d_stableOutBuffer, still in zstd's experimental section */
+#define ZSTD_STATIC_LINKING_ONLY
 #include <zstd.h>
 #endif
 #ifdef PGC_HAVE_LZ4
@@ -199,6 +201,17 @@ PgColumnarSnappyRawUncompress(const uint8 *in, size_t inlen, StringInfo out)
  */
 #define PQC_DECODE_STEP		((size_t) 4 * 1024 * 1024)
 
+/*
+ * ZSTD steps by its INPUT instead (#2433's review, B1), because its output
+ * buffer must stay the same for the whole page: see the ZSTD case. zstd
+ * decodes a block only once all of it is in, and a block takes at least 4 bytes
+ * (an RLE block: a 3-byte header and the byte) and yields at most 128 KiB. So
+ * one call fed 128 more bytes completes at most 33 blocks, the one already
+ * begun and 32 more, which is at most 4.125 MiB of output: the same step as
+ * PQC_DECODE_STEP.
+ */
+#define PQC_ZSTD_IN_STEP	((size_t) 128)
+
 #ifdef PGC_HAVE_ZLIB
 /*
  * zlib's allocator on palloc (#2433), as av_inflate's is (#2400): an ERROR
@@ -372,14 +385,29 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 					return empty_output(scratch, out, outlen);
 
 				/*
-				 * Streamed in steps of PQC_DECODE_STEP (#2433), where
-				 * ZSTD_decompress decoded the page in one call. Every frame of
-				 * the page is decoded, as ZSTD_decompress decodes them. The
-				 * context, and the window it allocates, are libzstd's own
-				 * malloc, so PG_FINALLY frees them on an ERROR: an output
-				 * buffer that cannot be allocated, or a cancel. The window is
-				 * capped at 2^27, libzstd's own default and av_zstd's: the
-				 * levels a writer uses name at most that.
+				 * Streamed in steps (#2433), where ZSTD_decompress decoded the
+				 * page in one call. Every frame of the page is decoded, as
+				 * ZSTD_decompress decodes them.
+				 *
+				 * INTO THE PAGE'S OWN BUFFER. With ZSTD_d_stableOutBuffer, zstd
+				 * decodes straight into scratch and allocates no window of its
+				 * own; the buffer, dst and size both, must then stay the same
+				 * from the first call to the last. Without it, zstd allocates the
+				 * window the frame states: a 113-byte page stating a 2^27 window
+				 * and no content size cost 128 MiB of VmPeak per read (#2433's
+				 * review, B1). So the steps are of input, PQC_ZSTD_IN_STEP bytes
+				 * more per call, with CHECK_FOR_INTERRUPTS before each.
+				 *
+				 * The window is allowed up to ZSTD_WINDOWLOG_MAX, as
+				 * ZSTD_decompress allowed it: it costs no memory here, and a
+				 * writer in zstd's long mode states up to 2^31. A libzstd
+				 * that refuses the stable buffer (before 1.4.4) decodes the page
+				 * in one ZSTD_decompressDCtx call, as before #2433, which also
+				 * allocates no window but cannot be cancelled mid-page.
+				 *
+				 * The context is libzstd's own malloc, so PG_FINALLY frees it on
+				 * an ERROR: an output buffer that cannot be allocated, or a
+				 * cancel.
 				 */
 				dctx = ZSTD_createDCtx();
 				if (dctx == NULL)
@@ -387,35 +415,46 @@ PgColumnarParquetDecompress(int codec, const uint8 *src, size_t srclen, size_t u
 				PG_TRY();
 				{
 					enlargeStringInfo(scratch, (int) usize);
-					ib.src = src;
-					ib.size = srclen;
-					ib.pos = 0;
-					ob.dst = scratch->data;
-					ob.size = 0;
-					ob.pos = 0;
-					if (!ZSTD_isError(ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, 27)))
+					(void) ZSTD_DCtx_setParameter(dctx, ZSTD_d_windowLogMax, ZSTD_WINDOWLOG_MAX);
+#ifdef ZSTD_d_stableOutBuffer
+					if (!ZSTD_isError(ZSTD_DCtx_setParameter(dctx, ZSTD_d_stableOutBuffer, 1)))
 					{
+						ib.src = src;
+						ib.size = 0;
+						ib.pos = 0;
+						ob.dst = scratch->data;
+						ob.size = usize;
+						ob.pos = 0;
 						for (;;)
 						{
 							size_t		ret;
 							size_t		inpos = ib.pos;
 							size_t		outpos = ob.pos;
+							size_t		insize = ib.size;
 
 							CHECK_FOR_INTERRUPTS();
-							ob.size = ob.pos + Min(usize - ob.pos, PQC_DECODE_STEP);
+							ib.size = Min(srclen, ib.size + PQC_ZSTD_IN_STEP);
 							ret = ZSTD_decompressStream(dctx, &ob, &ib);
 							if (ZSTD_isError(ret))
 								break;
-							if (ret == 0 && ib.pos == ib.size)
+							if (ret == 0 && ib.pos == srclen)
 							{
 								/* the last frame ended with the input */
 								ok = (ob.pos == usize);
 								break;
 							}
 							/* no progress: input cut short, or output past usize */
-							if (ib.pos == inpos && ob.pos == outpos)
+							if (ib.pos == inpos && ob.pos == outpos && ib.size == insize)
 								break;
 						}
+					}
+					else
+#endif
+					{
+						size_t		got;
+
+						got = ZSTD_decompressDCtx(dctx, scratch->data, usize, src, srclen);
+						ok = (!ZSTD_isError(got) && got == usize);
 					}
 				}
 				PG_FINALLY();
