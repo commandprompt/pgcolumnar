@@ -18942,9 +18942,11 @@ Removal proof, on PG 18 cassert with `make clean` per arm, in both harnesses wit
 
 ## 436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS
 
-The twin of `test/objstore_web_identity.sh`, with the same 43 check names (#2123 Part 2). With no access key pair, an `s3://` read takes its credentials from `AssumeRoleWithWebIdentity`. The role comes from `AWS_ROLE_ARN`, or from a `role_arn` a superuser wrote into a user mapping. The STS endpoint is `test/sts_stub_server.py` over HTTPS with a test CA, which the postmaster trusts through `SSL_CERT_FILE`. The stub logs every request with its form fields, so an arm counts STS calls and reads what was sent. The S3 endpoint is the SigV4 fixture, accepting only the stub's keys with its session token signed. The object is written by the private cluster with `export_parquet`, so the suite needs no pyarrow.
+The twin of `test/objstore_web_identity.sh`, with the same 53 check names (#2123 Part 2, #2420). With no access key pair, an `s3://` read takes its credentials from `AssumeRoleWithWebIdentity`. The role comes from `AWS_ROLE_ARN`, or from a `role_arn` a superuser wrote into a user mapping. The STS endpoint is `test/sts_stub_server.py` over HTTPS with a test CA, which the postmaster trusts through `SSL_CERT_FILE`. The stub logs every request with its form fields, so an arm counts STS calls and reads what was sent. The S3 endpoint is the SigV4 fixture, accepting only the stub's keys with its session token signed. The object is written by the private cluster with `export_parquet`, so the suite needs no pyarrow.
 
 The arms cover the request, which is a `POST` with the token in the body, and the session name. They cover the STS endpoint: https only, the allow-list, and the default host with the `cn-` host, end to end through `objstore_debug_connect_to`. They cover each refused reply: an error, a 500, an oversized reply, a missing element and an entity reference. They cover the cache: a hit, a reply with no expiry, one inside the 10-minute margin, and the STS URL in the key. They cover the cache key's role, and a region outside the AWS grammar on the derived STS host. They cover the token file: a FIFO or a directory refused at once, the 16 kB cap, and an empty or missing file. They cover the order of the credential sources, cancelling a stalled STS within 10 seconds, and who may write and use `role_arn`. The error and the server log are searched for the token, the session token and the secret key, at `debug5`.
+
+Ten arms from #2420 use one stub that serves a hand-written reply per arm (`--body-file`, `--status-file`). They cover the extractor: a decoy `<Credentials>` block in a comment, in CDATA and inside `<Error>`, each ahead of the real one, is passed over; elements after an empty `<Credentials>`, an element twice inside it, two `<Credentials>` elements and an escaped ampersand are each refused before S3 is reached. They cover an STS 204 and 302, each refused naming the status; a token file holding a NUL, with its own message; a space and a tab in `AWS_STS_ENDPOINT`; userinfo in it, whose password appears in no error and no server-log line; and a mapping a catalog `UPDATE` gave both keys and `role_arn`, refused at read time.
 
 Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses with the same names. HEAD passes 43 of 43. Main's module and wrapper fail 33. Twenty-six mutants are each killed, each failing only the arms it targets:
 
@@ -18978,6 +18980,22 @@ Removal proof, on PG 18 cassert with `make clean` per mutant, in both harnesses 
 | the region grammar not checked on the derived STS host | the region arm: 42501, not 22023 |
 
 Eight checks are never red: three premises, four controls and the liveness check. The credentials_required premise drops carol's mapping first, so it stays green under the `role_arn` mutant.
+
+#2420, on PG 18 with `make clean` per mutant, in both harnesses with the same names. Main's module fails 8 of the 10 new arms. The escaped-ampersand arm and the catalog-`UPDATE` arm pass on main, pinning behaviour that had no arm; their mutants redden them. Eleven mutants are each killed:
+
+| Mutant | Fails |
+| --- | --- |
+| values searched anywhere in the reply | the decoy, empty-element and repeated-element arms |
+| the first of two `<Credentials>` elements taken | the two-elements arm |
+| the last of two `<Credentials>` elements taken | the two-elements arm |
+| `&amp;` decoded in a value | the escaped-ampersand arm |
+| the NUL reported as an empty token file | the NUL arm |
+| any STS status below 400 accepted | the status arm |
+| a body read for a 204 or 304 | the status arm: 08006, not 28000 |
+| the whitespace and control-character check dropped | the whitespace arm |
+| the userinfo refusal echoes the URL | the userinfo arm |
+| no userinfo refusal for `AWS_STS_ENDPOINT` | the userinfo arm |
+| the reader's keys and `role_arn` check removed | the catalog-`UPDATE` arm |
 
 ### Every test
 
