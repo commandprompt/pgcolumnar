@@ -1,0 +1,261 @@
+# Row locks for pgColumnar tables (#2095)
+
+Written 2026-12-07. This note gathers the design agreed on #2095 between
+2026-12-03 and 2026-12-07, so the code can be reviewed against one text. The
+thread is the record. Where this note and the thread differ, the thread wins, and
+this note is fixed.
+
+It covers `tuple_lock` and the changes to `tuple_update` and `tuple_delete` that
+row locks need. Those also unblock #2094 (upsert), #2096 (foreign keys to a
+columnar table), #2098 (BEFORE ROW triggers) and logical replication apply.
+#2425 (READ COMMITTED following the update chain) is a later change on top.
+
+The tests came first. Batches 1 to 3 are on `feat/2095-row-locking` and were
+approved at `f4ca5434`: `row_locking`, `row_locking_conc` and
+`row_locking_apply`, each with a pytest twin. Every arm below is one of theirs.
+
+## 1. The rule for results
+
+`tuple_lock` gives heap's results for `FOR KEY SHARE`, `FOR SHARE`,
+`FOR NO KEY UPDATE` and `FOR UPDATE`, with `NOWAIT` and `SKIP LOCKED`. There is
+one exception, settled by #683 and merged in #684. Under READ COMMITTED, a row
+that another transaction updated gives 40001 instead of the new version.
+
+- `TM_Updated` with `TUPLE_LOCK_FLAG_FIND_LAST_VERSION` raises our 40001.
+- Without that flag, `tuple_lock` returns `TM_Updated` and the caller decides
+  (B3). `ExecOnConflictUpdate` retries, and the apply worker refetches.
+- A row inserted by the current command returns `TM_Invisible` (B4). The
+  writer's command comes from the buffer's command runs (`write_state_row_cid`)
+  or from the cid registry (`PgColumnarCidRowHidden`). It never comes from the
+  row group's cmin (M1).
+- A row moved to another partition returns `TM_Updated`, with
+  `tmfd->ctid` marked by `ItemPointerSetMovedPartitions` (B2). With
+  `FIND_LAST_VERSION` that is heap's own 40001 text.
+- A row whose group an online rewrite retired, while the row lives on under a
+  new number, is moved within the table. It returns `TM_Updated`, never
+  `TM_Deleted` (B1).
+
+## 2. Lock tags
+
+Four new advisory classes, beside 101 to 113 in `src/columnar.h`:
+
+| class | name | key | held |
+|---|---|---|---|
+| 114 | `ROW_TAG` | (storage id, row number), each as `uint32` | to transaction end |
+| 115 | `ROW_GATE` | (storage id, 0) | see section 3 |
+| 116 | `GROUP_PIN` | (storage id, group number) | to transaction end |
+| 117 | `STORAGE_PIN` | (storage id, 0) | to transaction end |
+
+- **No hashing inside a storage (Q8).** Two rows of one storage share a tag only
+  if their numbers differ by a multiple of 2^32. A storage-id collision across
+  storages only adds false conflicts (N3).
+- **Modes are heap's own mapping** (`tupleLockExtraInfo`): KeyShare is
+  AccessShare, Share is RowShare, NoKeyExclusive is Exclusive, and Exclusive is
+  AccessExclusive. The lock manager's conflict table for those four is heap's
+  4×4 row-lock matrix. There are no intention locks.
+- **Savepoints and 2PC.** A savepoint rollback releases what it took.
+  `PREPARE` carries transaction-level advisory locks into the 2PC state.
+- **No WAL.** Advisory locks are not WAL-logged. A standby refuses row locks.
+- **`pg_advisory_unlock_all()`** releases session locks only, so row locks
+  survive it (N1). `docs/limitations.md` lists the classes beside 107.
+- **No wait under an LWLock (N2).** Every waiting acquisition is preceded by
+  `Assert(!LWLockAnyHeldByMe())` on PG 17 and later.
+
+## 3. Taking a row lock: the gate and the budget
+
+Each transaction has one budget, shared by row tags and group pins (R3), the
+same budget as the #2371 row-identity buckets (`row_lock_buckets`, default
+1024).
+
+**Below the budget,** for each row (G, fix (a), and F):
+
+1. Take the storage's gate in the row's mode.
+2. Take the row's tag **conditionally**.
+   - Granted: release the gate. Done.
+   - Busy: release the gate, take the row's tag **waiting**, then keep it, and
+     take the gate **conditionally**.
+     - Gate free: release the gate. Done. The waiter kept its FIFO place (F).
+     - Gate busy, so an escalator holds it: release the row's tag, wait at the
+       gate holding nothing, and start again at step 1.
+3. Take the row's group pin in AccessShare (B1), counted in the budget.
+
+The gate is held only across a grant that does not wait. So one busy row never
+stalls the storage (G1), and never closes a cycle (G2). The race the gate exists
+for stays closed: a newcomer confirms the gate is free while it holds the tag.
+
+**Past the budget,** the transaction takes the gate in its mode and holds it to
+commit. For each further row, it takes the row's tag and releases it at once.
+That waits for the row's current holders, and newcomers stop at the gate. It
+takes the storage pin instead of more group pins.
+
+- An escalated KeyShare holds the gate in AccessShare, which a non-key UPDATE's
+  Exclusive passes (R1).
+- An escalation is never an upgrade, because below the budget nothing on the
+  storage is held. Two escalators over disjoint rows serialize, with no
+  deadlock (R2).
+- What remains, documented with an arm: escalator X waits on M's row, and M
+  then asks the gate for another row. That is 40P01.
+- A NoKeyExclusive escalator blocks every Share, NoKeyExclusive and Exclusive
+  locker of that storage until it commits. KeyShare still passes, so FK checks
+  pass.
+
+**Wait policies.** Block waits as above. `SKIP LOCKED` takes the tag
+conditionally and returns `TM_WouldBlock` when it is busy. `NOWAIT` raises
+55P03 with heap's text, "could not obtain lock on row in relation …". Neither
+waits at the gate behind a busy row.
+
+## 4. Writers test the row tag and do not hold it
+
+`tuple_update` and `tuple_delete` mark the row, publish the mark (section 5),
+then take the row's tag in their mode and release it at once. So writes never
+count against the budget, and one large UPDATE never escalates.
+
+- DELETE, a key-changing UPDATE and a partition-moving delete test in
+  AccessExclusive. A non-key UPDATE tests in Exclusive.
+- A locker takes the tag first, then reads the marks (section 5). Either the
+  locker's tag came first, so the writer's test waits for it, or the writer's
+  mark came first, so the locker sees it.
+- **Class 101 at the first real write (R4).** `tuple_lock` takes no group lock.
+  B5's cycle comes back, documented with an arm. A writes the group, and B holds
+  a row lock that A then wants. B then writes the same group.
+- **The lock-upgrade deadlock**, documented with an arm: L holds `FOR SHARE`,
+  W marks the row and waits for L, then L updates the same row. That is 40P01,
+  where heap lets L update first.
+
+**Key or non-key (Q7, M2).** `tuple_update` compares the old and new values of
+the `INDEX_ATTR_BITMAP_KEY` columns with `datum_image_eq`, as heap does. The old
+values come from a one-entry key cache that `tuple_fetch_row_version` fills. It
+is keyed by the full `RelFileLocator` and the row number. A miss decodes the key
+columns. With no key columns there is nothing to compare, and the UPDATE is
+non-key. The per-relation key bitmap is cached and reset on relcache
+invalidation. Measured cost: about 1.5% of a 1M-row non-key UPDATE.
+
+## 5. Marks other backends can read
+
+A delete-vector mark is buffered in the writer's memory until statement end
+(`DeleteVectorBuffer`), and after the flush it is MVCC-invisible until commit
+(P). So a locker cannot read marks the way a writer's own scan does.
+
+**A shared table of unflushed marks.**
+
+- Keyed by (database, storage id, row number). Each entry holds the writing
+  subtransaction's xid (`GetCurrentTransactionId()`), the kind of deletion
+  (DELETE, UPDATE or move), `key_updated`, and the forward pointer.
+- Its size is the server-start setting `pgcolumnar.row_lock_marks`. It sits in
+  shared memory requested beside the cid registry, under its own LWLock
+  tranche. `pgcolumnar.row_lock_mark_usage()` reports `entries_in_use` and
+  `overflow_flushes`.
+- A writer fills its entry **before** it tests the row tag.
+- **The flush** inserts or updates the catalog row first, then removes the
+  entries. A dirty read sees the catalog row at once, so there is no gap.
+- **Full table.** The writer flushes its own delete buffer for that storage and
+  removes its entries. If other backends' entries fill the table, the writer
+  writes the current row's mark straight to the catalog, then tests the tag
+  (item 3). Before overflowing, a sweep reclaims entries whose xid is no longer
+  in progress (item 4).
+- **Aborts.** Subtransaction and transaction abort remove that backend's
+  entries. A reader treats an entry whose xid is not in progress and not
+  committed as absent, which covers a backend that died first (item 1).
+- **Without preload, refuse (item 2).** With no table, `tuple_lock` keeps
+  today's 0A000 rather than skipping the table.
+
+**Reading the marks.** Lockers and writers read the shared table and the
+delete-vector catalog with `SnapshotDirty`, after the tag is taken. The answer
+decides the result as on heap:
+
+- an updater still in progress: `XactLockTableWait` on its xid, or no wait for
+  KeyShare when `key_updated` is clear (K2). `XactLockTableWait` also follows a
+  released savepoint to its parent (item 1b), and waits on a prepared
+  transaction through its xid;
+- a committed updater: `TM_Updated` or `TM_Deleted`, by the kind;
+- an aborted one: the row is live.
+
+## 6. Locks that follow the row to its new version (K1, K1′)
+
+A columnar UPDATE writes the new version under a new row number, and tags are
+keyed by row number. Heap carries KeyShare lockers forward in the new version's
+xmax.
+
+- **The forward pointer.** W's mark for the old row #1 records the new row #2.
+  A KeyShare locker that skips the wait under K2 takes #1's tag and reads #1's
+  mark. It then takes #2's tag too, and on along the pointers.
+- **The carried record.** After W publishes #1's mark, it reads #1's tag holders
+  with `GetLockConflicts(&tag, AccessExclusiveLock, &n)`. It adds the xids of
+  #1's own record that are still in progress, and stores them all as #2's record.
+  Either L's tag came before W's capture, so L is in the record, or L's read
+  came after W's mark, so L follows the pointer.
+- **Only KeyShare holders are ever recorded.** A non-key update tests in
+  Exclusive first, so Share and stronger holders have ended. A key update or a
+  DELETE tests in AccessExclusive, so its record is always empty.
+- **The tester.** A DELETE or a key update of #2 tests #2's tag. Then it waits
+  with `XactLockTableWait` on each xid of #2's record that is still in progress.
+  There is no walk, so a hot row costs the same as a cold one.
+- **Row-tag lockers take an xid,** as heap's `FOR KEY SHARE` does, so the record
+  holds xids and a prepared locker is covered.
+
+## 7. Storage changes
+
+The delete-vector catalog row grows, and the alpha5 install script and the
+alpha4 to alpha5 upgrade script both change. alpha5 is not tagged, so both are
+still open. Older rows read the new columns as empty.
+
+**Proposed layout, for review:**
+
+- `pgcolumnar.delete_vector` gains `updated bytea`, `moved bytea` and
+  `key_updated bytea`, aligned with `bitmap`. A deleted row with neither
+  `updated` nor `moved` set is a DELETE.
+- It also gains `forward_offset integer[]` and `forward_row bigint[]`: for each
+  row that an UPDATE deleted, its offset in the group and the new version's row
+  number. Rows deleted by DELETE or COPY carry nothing.
+- A new catalog table `pgcolumnar.row_lock_record(storage_id bigint,
+  row_number bigint, holders xid8[])`, with a primary key on the first two
+  columns. A row appears only when the capture found a holder, so usually
+  never. Rows whose holders have all ended are removed by the lazy VACUUM path.
+- The shared table's entries carry the same fields until the flush writes them.
+
+## 8. Online rewrites skip pinned groups (B1, R3)
+
+`compact_rewrite`, `recluster`, `merge_small_groups`, `expire`, `compact` and
+lazy VACUUM's retirement take each group's pin with a **conditional**
+AccessExclusive before retiring it, and hold it to commit. They test the
+storage pin the same way first. A busy group or storage is skipped this cycle.
+A locker that arrives while a rewrite holds the pin waits for the rewrite to
+commit, then gets `TM_Updated` as in section 1.
+
+## 9. What it unlocks
+
+- **#2094 upsert:** `ExecOnConflictUpdate` locks the conflicting row, then
+  updates it through the existing path.
+- **#2096 foreign keys:** the RI triggers' `FOR KEY SHARE` works, and
+  `pgcolumnar_reject_fk_to_columnar` and
+  `pgcolumnar_reject_set_am_to_columnar` are removed.
+- **#2098 BEFORE ROW triggers:** `GetTupleForTrigger` locks the row.
+- **Logical replication:** the `IsLogicalWorker` refusal in `tuple_lock` is
+  removed.
+
+## 10. The order of the code
+
+Each step turns a named set of red arms green, in both harnesses, and is a
+commit of its own with its mutants run.
+
+1. **Tags and the gate.** Classes 114 to 117, the mode mapping, the gate
+   protocol with fix (a) and F, the wait policies and the budget. Live rows only:
+   a row with any mark still raises 0A000. Green: the 4×4 matrix, NOWAIT, SKIP
+   LOCKED, Q8's queue, R1, R2, R3, G1, G2, F, N1, savepoints and 2PC.
+2. **The shared mark table and dirty reads.** The table, its setting and usage
+   function, and the flush order. Then the overflow, aborts, the sweep and the
+   preload refusal. Writers publish, then test the tag. Results for marked rows. Green:
+   P's arms, items 1 to 4 and 1b, and B5 and R4's pinned cycles.
+3. **The storage changes.** The new columns and the record table, DELETE
+   versus UPDATE versus move, and `TM_Invisible` from the command runs. Green:
+   B2, B3, B4 and the three 21000 arms.
+4. **Key detection and the carried record.** The key cache, K2's
+   `key_updated`, the forward pointer and the record. Green: K1, K1′'s READ
+   COMMITTED, prepared and two-update arms, K2, and the C4 key-cache arm.
+5. **Rewrites and pins.** Group and storage pins in every rewrite path. Green:
+   B1's two arms.
+6. **The unlocked callers.** Upsert, foreign keys, triggers and logical apply.
+   Green: `row_locking_apply` and the #2094, #2096 and #2098 arms.
+7. **Docs.** `docs/limitations.md`: the READ COMMITTED rule, the classes, the
+   escalation's false waits, the remaining deadlocks, and the cross-storage
+   collisions.
