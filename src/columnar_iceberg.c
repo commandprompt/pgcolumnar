@@ -33,6 +33,8 @@
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_type_d.h"
 #include "common/hashfn.h"
+#include "common/jsonapi.h"
+#include "mb/pg_wchar.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
@@ -986,14 +988,157 @@ ice_resolve(JsonbContainer *root, const char *path,
 	}
 }
 
+/*
+ * THE JSON A TABLE OR A CATALOG HANDS US IS PARSED UNDER A BUDGET (#2434).
+ * Core's jsonb_in builds the whole document, with no check for interrupts, and
+ * the document is the size of what it holds rather than of its text: a 63 MiB
+ * metadata.json of 22 million empty arrays peaked at 5.6 GB, 60 MB of zeros
+ * asked palloc for 1 GB and raised XX000, and a 500 ms statement_timeout took
+ * effect after 5.1 s. So the text is first walked by core's own JSON parser
+ * with no semantic actions but four counters: that walk keeps nothing, checks
+ * for interrupts as it goes, and refuses with 54000 a document holding more
+ * values or more containers than any table's metadata needs. Only a document
+ * under both limits reaches jsonb_in, which then raises any syntax error the
+ * walk passed over, as it always did.
+ *
+ * The limits are generous on purpose. A snapshot of real metadata is about 25
+ * values, 2 of them containers, in about 600 bytes, so a metadata file at the
+ * 64 MiB read cap holds about 3 million values and 250,000 containers.
+ * Measured, a document at the limits costs jsonb_in a few hundred MB, where an
+ * unbounded one cost 5.6 GB.
+ */
+#define ICE_JSON_MAX_VALUES		((int64) 8 * 1000 * 1000)
+#define ICE_JSON_MAX_CONTAINERS	((int64) 1000 * 1000)
+
+#if PG_VERSION_NUM >= 160000
+#define ICE_JSON_ACTION JsonParseErrorType
+#define ICE_JSON_DONE return JSON_SUCCESS
+#else
+#define ICE_JSON_ACTION void
+#define ICE_JSON_DONE return
+#endif
+
+typedef struct IceJsonBudget
+{
+	int64		values;
+	int64		containers;
+	const char *what;
+	const char *path;
+}			IceJsonBudget;
+
+static void
+ice_json_count(IceJsonBudget *b, bool container)
+{
+	b->values++;
+	if (container)
+		b->containers++;
+	if ((b->values & 0xFFFF) == 0)
+		CHECK_FOR_INTERRUPTS();
+	if (b->values > ICE_JSON_MAX_VALUES || b->containers > ICE_JSON_MAX_CONTAINERS)
+	{
+		bool		vals = b->values > ICE_JSON_MAX_VALUES;
+		long long	lim = vals ? ICE_JSON_MAX_VALUES : ICE_JSON_MAX_CONTAINERS;
+		const char *unit = vals ? "values" : "objects and arrays";
+
+		if (b->path != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+					 errmsg("iceberg: the %s \"%s\" holds more than %lld JSON %s",
+							b->what, b->path, lim, unit),
+					 errdetail("No Iceberg table's metadata needs that many; the document is refused before it is built.")));
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("iceberg: the %s holds more than %lld JSON %s",
+						b->what, lim, unit),
+				 errdetail("No Iceberg table's metadata needs that many; the document is refused before it is built.")));
+	}
+}
+
+/* a container counts as a value where it starts; its members count as they
+ * start, so the root scalar of a scalar document is the one value not seen,
+ * which no budget needs */
+static ICE_JSON_ACTION
+ice_json_container(void *state)
+{
+	ice_json_count((IceJsonBudget *) state, true);
+	ICE_JSON_DONE;
+}
+
+static ICE_JSON_ACTION
+ice_json_element(void *state, bool isnull)
+{
+	(void) isnull;
+	ice_json_count((IceJsonBudget *) state, false);
+	ICE_JSON_DONE;
+}
+
+static ICE_JSON_ACTION
+ice_json_field(void *state, char *fname, bool isnull)
+{
+	(void) fname;
+	(void) isnull;
+	ice_json_count((IceJsonBudget *) state, false);
+	ICE_JSON_DONE;
+}
+
+/*
+ * Parse JSON text from a table or a catalog into jsonb, under the budget above.
+ * `what` and `path` (NULL for none) name the document in a refusal.
+ */
+Jsonb *
+PgColumnarIcebergParseJson(char *json, const char *what, const char *path)
+{
+	MemoryContext walkcxt;
+	MemoryContext old;
+	JsonLexContext *lex;
+	JsonSemAction sem;
+	IceJsonBudget b;
+
+	memset(&b, 0, sizeof(b));
+	b.what = what;
+	b.path = path;
+	memset(&sem, 0, sizeof(sem));
+	sem.semstate = &b;
+	sem.object_start = ice_json_container;
+	sem.array_start = ice_json_container;
+	sem.array_element_start = ice_json_element;
+	sem.object_field_start = ice_json_field;
+
+	/* the walk allocates only its lexer, without de-escaped strings (no
+	 * semantic action asks for a string), and that is freed with it */
+	walkcxt = AllocSetContextCreate(CurrentMemoryContext,
+									"pgcolumnar iceberg json budget",
+									ALLOCSET_SMALL_SIZES);
+	old = MemoryContextSwitchTo(walkcxt);
+#if PG_VERSION_NUM >= 170000
+	lex = makeJsonLexContextCstringLen(NULL, json, strlen(json),
+									   GetDatabaseEncoding(), false);
+#else
+	lex = makeJsonLexContextCstringLen(json, (int) strlen(json),
+									   GetDatabaseEncoding(), false);
+#endif
+	/* a syntax error stops the walk; jsonb_in reports it below */
+	(void) pg_parse_json(lex, &sem);
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(walkcxt);
+
+	return DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(json)));
+}
+
+/* read and parse the metadata at `path` */
+static Jsonb *
+ice_parse_metadata(const char *path, const PgColumnarObjStoreConfig *cfg)
+{
+	return PgColumnarIcebergParseJson(ice_slurp_text(path, cfg),
+									  "metadata file", path);
+}
+
 /* read and parse the metadata at `path`, and resolve `sel` against it */
 static JsonbContainer *
 ice_load(const char *path, const PgColumnarObjStoreConfig *cfg,
 		 const PgColumnarIceSnapshotSel *sel, bool need_snapshot, IceBound *b)
 {
-	char	   *json = ice_slurp_text(path, cfg);
-	Jsonb	   *jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-													   CStringGetDatum(json)));
+	Jsonb	   *jb = ice_parse_metadata(path, cfg);
 
 	ice_resolve(&jb->root, path, sel, need_snapshot, b);
 	return &jb->root;
@@ -1608,7 +1753,6 @@ pgcolumnar_iceberg_current_snapshot(PG_FUNCTION_ARGS)
 	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	TupleDesc	tupdesc;
 	Tuplestorestate *tupstore;
-	char	   *json;
 	Jsonb	   *jb;
 	JsonbContainer *sc;
 	int64		cur;
@@ -1617,9 +1761,9 @@ pgcolumnar_iceberg_current_snapshot(PG_FUNCTION_ARGS)
 
 	tupstore = ice_srf_begin(fcinfo, &tupdesc);
 
-	json = ice_slurp_text(path, NULL);	/* introspection: ambient creds */
-	/* jsonb_in raises a clean 22P02 on malformed JSON */
-	jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in, CStringGetDatum(json)));
+	/* introspection: ambient creds; jsonb_in raises a clean 22P02 on
+	 * malformed JSON */
+	jb = ice_parse_metadata(path, NULL);
 
 	sc = ice_current_snapshot(&jb->root, path, &cur);
 	if (sc == NULL)
@@ -1663,8 +1807,7 @@ pgcolumnar_iceberg_snapshots(PG_FUNCTION_ARGS)
 				n;
 
 	tupstore = ice_srf_begin(fcinfo, &tupdesc);
-	jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-											CStringGetDatum(ice_slurp_text(path, NULL))));
+	jb = ice_parse_metadata(path, NULL);
 	root = &jb->root;
 	if (ice_current_snapshot(root, path, &cur) == NULL)
 		cur = -1;
@@ -1798,8 +1941,7 @@ pgcolumnar_iceberg_refs(PG_FUNCTION_ARGS)
 	bool		has_cur;
 
 	tupstore = ice_srf_begin(fcinfo, &tupdesc);
-	jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-											CStringGetDatum(ice_slurp_text(path, NULL))));
+	jb = ice_parse_metadata(path, NULL);
 	root = &jb->root;
 	has_cur = (ice_current_snapshot(root, path, &cur) != NULL);
 	refs = ice_field(root, "refs");
@@ -1893,6 +2035,8 @@ ice_walk_data_files(const char *path, JsonbContainer *root, const IceBound *boun
 	PgColumnarAvroManifestFile *mfs;
 	int			nmf;
 	int			mi;
+	MemoryContext callerctx = CurrentMemoryContext;
+	MemoryContext mctx;
 
 	Assert(bound->resolved);
 	sc = bound->snap;
@@ -1936,6 +2080,16 @@ ice_walk_data_files(const char *path, JsonbContainer *root, const IceBound *boun
 	mlbuf = ice_slurp_bin(ml_path, &mllen, cfg);
 	mfs = PgColumnarAvroReadManifestList(mlbuf, mllen, ml_path, &nmf);
 
+	/*
+	 * Each manifest is read and decoded in a context of its own, reset when
+	 * its entries have been handed on (#2434). The callbacks run in the
+	 * caller's context and copy what they keep. Freeing only the raw buffer
+	 * kept every decoded entry, 168 bytes and its strings, for the whole walk:
+	 * a list naming one 5.5 MB manifest K times held K times 0.88 GB.
+	 */
+	mctx = AllocSetContextCreate(callerctx, "pgcolumnar iceberg manifest",
+								 ALLOCSET_DEFAULT_SIZES);
+
 	for (mi = 0; mi < nmf; mi++)
 	{
 		char	   *m_path;
@@ -1973,10 +2127,12 @@ ice_walk_data_files(const char *path, JsonbContainer *root, const IceBound *boun
 					 errdetail("Manifest \"%s\" has content %d (a delete manifest).",
 							   mfs[mi].manifest_path, mfs[mi].content)));
 
+		MemoryContextSwitchTo(mctx);
 		m_path = ice_open_path(recorded_root, actual_root, mfs[mi].manifest_path,
 							   "manifest", path);
 		mbuf = ice_slurp_bin(m_path, &mlen, cfg);
 		entries = PgColumnarAvroReadManifest(mbuf, mlen, m_path, &ne);
+		MemoryContextSwitchTo(callerctx);
 
 		for (ei = 0; ei < ne; ei++)
 		{
@@ -2079,9 +2235,11 @@ ice_walk_data_files(const char *path, JsonbContainer *root, const IceBound *boun
 			cb(ctx, e, &mfs[mi], recorded_root, actual_root, path, cur);
 		}
 
-		pfree(mbuf);
+		/* the raw buffer, the decoded entries and their strings */
+		MemoryContextReset(mctx);
 	}
 
+	MemoryContextDelete(mctx);
 	pfree(mlbuf);
 	error_context_stack = errcb.previous;
 }
@@ -3782,9 +3940,9 @@ ice_name_mapping(JsonbContainer *root, const char *path,
 		return;
 
 	/* the property value is itself a JSON document (a string), re-parsed here */
-	arrjb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-											   CStringGetDatum(pnstrdup(nm->val.string.val,
-																		nm->val.string.len))));
+	arrjb = PgColumnarIcebergParseJson(pnstrdup(nm->val.string.val,
+												nm->val.string.len),
+									   "name mapping of", path);
 	if (!JsonContainerIsArray(&arrjb->root))
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
@@ -4094,6 +4252,15 @@ typedef struct IcePosRun
 	uint64	   *pos;			/* ordinals, in read order */
 }			IcePosRun;
 
+/* one decoded v3 deletion vector: the sorted ordinals to drop from its data
+ * file, when this DV's data sequence number is at or above that data file's */
+typedef struct IceDvDel
+{
+	int64		seq;
+	uint64	   *pos;			/* ordinals below the file's row count */
+	int64		npos;
+}			IceDvDel;
+
 typedef struct IcePosGroup
 {
 	const char *path;			/* the first data entry's file_path, not a copy */
@@ -4102,6 +4269,9 @@ typedef struct IcePosGroup
 	int			capruns;
 	IcePosRun  *runs;
 	int64		nrows;
+	int64		max_rows;		/* the largest record_count of its listings */
+	bool		has_dv;			/* a deletion vector names it (#2434) */
+	IceDvDel   *dv;				/* that vector, when it was read */
 }			IcePosGroup;
 
 typedef struct IcePosBucket
@@ -4213,6 +4383,7 @@ typedef struct IceScanCtx
 	List	   *posdel;			/* IceEntry* content 1 */
 	List	   *eqdel;			/* IceEntry* content 2 */
 	const IceBound *bound;		/* the snapshot and schema being read (#2113) */
+	HTAB	   *dataidx;		/* the data files by path, when there are deletes */
 }			IceScanCtx;
 
 static void
@@ -4265,45 +4436,133 @@ ice_scan_cb(void *ctx, PgColumnarAvroManifestEntry *e,
 }
 
 /*
- * Index the snapshot's position deletes by data file, in the current memory
- * context; NULL when no Parquet position-delete file is listed. A group is made
- * per distinct data file first (the table is sized by the data files, not by
- * the delete rows), live when some listing of it survived pruning. Then every
- * collected position-delete file is read, opened through the path boundary and
- * read by the reserved field ids, so column names and order in the file do not
- * matter. Each row is validated, and its position is kept only when its path
- * names a live group.
+ * Do two collected delete entries delete the same rows from the same files,
+ * whatever their sequence numbers? The same file, as ice_path_eq() decides,
+ * in the same format, and for an equality delete the same equality ids and
+ * the same scope: spec id and partition tuple.
+ */
+static bool
+ice_same_delete_file(const IceEntry *a, const IceEntry *b, bool equality)
+{
+	if (!ice_path_eq(a->file_path, b->file_path))
+		return false;
+	if ((a->file_format == NULL) != (b->file_format == NULL) ||
+		(a->file_format != NULL &&
+		 pg_strcasecmp(a->file_format, b->file_format) != 0))
+		return false;
+	if (!equality)
+		return true;
+	if (a->neq_ids != b->neq_ids ||
+		(a->neq_ids > 0 &&
+		 memcmp(a->eq_ids, b->eq_ids, a->neq_ids * sizeof(int32)) != 0))
+		return false;
+	if (a->has_spec_id != b->has_spec_id ||
+		(a->has_spec_id && a->spec_id != b->spec_id))
+		return false;
+	if (a->npart_cells != b->npart_cells)
+		return false;
+	if (a->npart_cells == 0)
+		return true;
+	if (ice_part_incomparable(a->part_cells, a->npart_cells) ||
+		ice_part_incomparable(b->part_cells, b->npart_cells))
+		return false;
+	return ice_part_cells_equal(a->part_cells, a->npart_cells,
+								b->part_cells, b->npart_cells);
+}
+
+/*
+ * Drop from `list` every delete entry that repeats an earlier one, keeping the
+ * earlier entry at the larger of the two sequence numbers.
+ */
+static List *
+ice_dedup_delete_list(List *list, bool equality)
+{
+	HASHCTL		ctl;
+	HTAB	   *seen;
+	List	   *out = NIL;
+	ListCell   *lc;
+
+	if (list_length(list) < 2)
+		return list;
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = sizeof(uint64);
+	ctl.entrysize = sizeof(IcePosBucket);
+	ctl.hcxt = CurrentMemoryContext;
+	seen = hash_create("pgcolumnar iceberg_scan delete files",
+					   list_length(list), &ctl,
+					   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	foreach(lc, list)
+	{
+		IceEntry   *e = (IceEntry *) lfirst(lc);
+		uint64		h;
+		IcePosBucket *b;
+		bool		found;
+		ListCell   *lc2;
+		IceEntry   *same = NULL;
+
+		/* a deletion vector stays: two naming one data file are refused */
+		if (e->file_format != NULL && pg_strcasecmp(e->file_format, "PUFFIN") == 0)
+		{
+			out = lappend(out, e);
+			continue;
+		}
+		h = ice_posdel_hash(e->file_path);
+		b = (IcePosBucket *) hash_search(seen, &h, HASH_ENTER, &found);
+		if (!found)
+			b->groups = NIL;
+		foreach(lc2, b->groups)
+		{
+			IceEntry   *k = (IceEntry *) lfirst(lc2);
+
+			if (ice_same_delete_file(k, e, equality))
+			{
+				same = k;
+				break;
+			}
+		}
+		if (same != NULL)
+		{
+			same->seq = Max(same->seq, e->seq);
+			continue;
+		}
+		b->groups = lappend(b->groups, e);
+		out = lappend(out, e);
+	}
+	hash_destroy(seen);
+	return out;
+}
+
+/*
+ * A DELETE FILE IS READ ONCE, HOWEVER OFTEN THE SNAPSHOT LISTS IT (#2434).
+ * #2126 bounded what a position delete costs per row, not per listing: a
+ * 312 KB position-delete file listed four times was read four times and kept
+ * four times, 1.4 GB and 47 s where one listing cost 326 MB and 8.7 s. A
+ * delete file applies to a data file at or below its sequence number
+ * (strictly below, for an equality delete), so its listings together apply
+ * exactly where its listing at the largest sequence number does: one entry at
+ * that number replaces them all, and the result is unchanged. Data files are
+ * not de-duplicated: a data file listed twice returns its rows twice, as it
+ * always did.
+ */
+static void
+ice_dedup_deletes(IceScanCtx *c)
+{
+	c->posdel = ice_dedup_delete_list(c->posdel, false);
+	c->eqdel = ice_dedup_delete_list(c->eqdel, true);
+}
+
+/*
+ * The snapshot's data files by path, one group per distinct file (see
+ * IcePosGroup), in the current memory context. Built once, after pruning, for
+ * both kinds of position delete: a group is live when some listing of its file
+ * survived pruning, and knows the largest row count any listing records.
  */
 static HTAB *
-ice_index_pos_deletes(IceScanCtx *c)
+ice_data_index(IceScanCtx *c)
 {
 	HASHCTL		ctl;
 	HTAB	   *idx;
 	ListCell   *lc;
-	TupleDesc	dtd;
-	TupleTableSlot *wslot;
-	TupleTableSlot *rslot;
-	MemoryContext filectx;
-	int			fids[2];
-	bool		any = false;
-	int64		nrows = 0;
-	int64		nkept = 0;
-	long		npaths = 0;
-	char	   *last = NULL;	/* the previous row's path, NUL-terminated */
-	int			lastlen = -1;
-	int			lastcap = 0;
-	IcePosGroup *lastg = NULL;	/* its live group, or NULL */
-
-	foreach(lc, c->posdel)
-	{
-		IceEntry   *pd = (IceEntry *) lfirst(lc);
-
-		if (pd->file_format == NULL ||
-			pg_strcasecmp(pd->file_format, "PUFFIN") != 0)
-			any = true;
-	}
-	if (!any)
-		return NULL;
 
 	memset(&ctl, 0, sizeof(ctl));
 	ctl.keysize = sizeof(uint64);
@@ -4330,11 +4589,56 @@ ice_index_pos_deletes(IceScanCtx *c)
 		{
 			g = (IcePosGroup *) palloc0(sizeof(IcePosGroup));
 			g->path = d->file_path;
+			g->max_rows = d->record_count;
 			b->groups = lappend(b->groups, g);
 		}
 		/* a file listed twice is live when EITHER listing survived */
 		g->live = g->live || !d->pruned;
+		g->max_rows = Max(g->max_rows, d->record_count);
 	}
+	return idx;
+}
+
+/*
+ * Index the snapshot's position deletes by data file, in the current memory
+ * context; NULL when no Parquet position-delete file is listed. A group is made
+ * per distinct data file first (the table is sized by the data files, not by
+ * the delete rows), live when some listing of it survived pruning. Then every
+ * collected position-delete file is read, opened through the path boundary and
+ * read by the reserved field ids, so column names and order in the file do not
+ * matter. Each row is validated, and its position is kept only when its path
+ * names a live group.
+ */
+static HTAB *
+ice_index_pos_deletes(IceScanCtx *c)
+{
+	HTAB	   *idx;
+	ListCell   *lc;
+	TupleDesc	dtd;
+	TupleTableSlot *wslot;
+	TupleTableSlot *rslot;
+	MemoryContext filectx;
+	int			fids[2];
+	bool		any = false;
+	int64		nrows = 0;
+	int64		nkept = 0;
+	long		npaths = 0;
+	char	   *last = NULL;	/* the previous row's path, NUL-terminated */
+	int			lastlen = -1;
+	int			lastcap = 0;
+	IcePosGroup *lastg = NULL;	/* its live group, or NULL */
+
+	foreach(lc, c->posdel)
+	{
+		IceEntry   *pd = (IceEntry *) lfirst(lc);
+
+		if (pd->file_format == NULL ||
+			pg_strcasecmp(pd->file_format, "PUFFIN") != 0)
+			any = true;
+	}
+	if (!any)
+		return NULL;
+	idx = c->dataidx;
 
 	dtd = CreateTemplateTupleDesc(2);
 	TupleDescInitEntry(dtd, 1, "file_path", TEXTOID, -1, 0);
@@ -4479,55 +4783,78 @@ ice_index_pos_deletes(IceScanCtx *c)
 	return idx;
 }
 
-/* one decoded v3 deletion vector: the sorted ordinals to drop from `dpath`,
- * when this DV's data sequence number is at or above that data file's */
-typedef struct IceDvDel
+/* one deletion vector to read: its entry, where its Puffin file is opened, and
+ * its data file's group */
+typedef struct IceDvToRead
 {
-	char	   *dpath;			/* the referenced data file, as recorded */
-	int64		seq;
-	uint64	   *pos;			/* ascending ordinals */
-	int64		npos;
-}			IceDvDel;
+	IceEntry   *pd;
+	char	   *safe;
+	IcePosGroup *g;
+	int			ord;			/* its place in the snapshot, for a stable sort */
+}			IceDvToRead;
+
+static int
+ice_dv_cmp(const void *a, const void *b)
+{
+	const IceDvToRead *x = (const IceDvToRead *) a;
+	const IceDvToRead *y = (const IceDvToRead *) b;
+	int			r = strcmp(x->safe, y->safe);
+
+	if (r != 0)
+		return r;
+	return x->ord < y->ord ? -1 : (x->ord > y->ord ? 1 : 0);
+}
 
 /*
- * Read every collected puffin-format delete entry (a v3 deletion vector) into
- * a list of IceDvDel. Validates each entry: deletion vectors exist only from
- * format-version 3 (0A000 below that), referenced_data_file and the blob
- * offset/length are required (XX001), at most one DV may reference a data
- * file in a snapshot (the spec leaves violations undefined and allows readers
- * to raise -- we raise, XX001), and the entry's record_count must equal the
- * decoded cardinality (the spec defines it as exactly that). The Puffin file
- * is opened through the path boundary and slurped whole (the metadata cap
- * bounds it); columnar_puffin.c validates the container, the manifest/footer
- * offset cross-check, the blob framing, and the CRC. The per-file buffer
- * lives in a scratch context reset per file; the decoded ordinal arrays are
- * allocated in the calling context.
+ * Read the collected puffin-format delete entries (v3 deletion vectors) and
+ * attach each to its data file's group in c->dataidx. Validates each entry:
+ * deletion vectors exist only from format-version 3 (0A000 below that),
+ * referenced_data_file and the blob offset/length are required (XX001), at most
+ * one DV may reference a data file in a snapshot (the spec leaves violations
+ * undefined and allows readers to raise -- we raise, XX001), and the entry's
+ * record_count must equal the decoded cardinality (the spec defines it as
+ * exactly that). columnar_puffin.c validates the container, the
+ * manifest/footer offset cross-check, the blob framing, and the CRC.
+ *
+ * WHAT A HOSTILE TABLE CAN MAKE THIS HOLD IS BOUNDED BY THE FILES IT READS
+ * (#2434). Every entry was decoded, to the 16M-position cap, and kept for the
+ * whole scan, so 125 KB of vectors naming no data file held 4.2 GB, and each
+ * entry re-read and re-parsed its whole Puffin file, so 4000 vectors in one
+ * 1.26 MB file took 60 s. Now:
+ *  - a vector whose data file the scan does not read, because the snapshot
+ *    has no such file or pruning skipped every listing of it, is validated as
+ *    an entry and never decoded: it could drop no row;
+ *  - a vector keeps only positions below its data file's row count, which
+ *    are the only ones that can drop a row;
+ *  - each Puffin file is read and its footer parsed once: the vectors are
+ *    sorted by the file they live in, and each file's buffer is freed when
+ *    its last vector is decoded.
+ * The decoded positions are allocated in the calling context; returns the
+ * number of vectors read.
  */
-static List *
+static int
 ice_read_dvs(IceScanCtx *c, int64 format_version)
 {
-	List	   *out = NIL;
-	List	   *seen = NIL;
 	ListCell   *lc;
 	MemoryContext filectx;
-
-	filectx = AllocSetContextCreate(CurrentMemoryContext,
-									"pgcolumnar iceberg_scan dv",
-									ALLOCSET_DEFAULT_SIZES);
+	IceDvToRead *todo = NULL;
+	int			ntodo = 0;
+	int			ord = 0;
+	int			nskipped = 0;
+	int			nreads = 0;
+	int			i;
+	const PgColumnarPuffinFooter *footer = NULL;
 
 	foreach(lc, c->posdel)
 	{
 		IceEntry   *pd = (IceEntry *) lfirst(lc);
-		IceDvDel   *dv;
-		ListCell   *lc2;
-		char	   *safe;
-		uint8	   *buf;
-		int64		len;
-		MemoryContext old;
+		IcePosGroup *g;
+		int			unused = 0;
 
 		if (pd->file_format == NULL ||
 			pg_strcasecmp(pd->file_format, "PUFFIN") != 0)
 			continue;
+		ord++;
 
 		if (format_version < 3)
 			ereport(ERROR,
@@ -4546,60 +4873,111 @@ ice_read_dvs(IceScanCtx *c, int64 format_version)
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("iceberg: the deletion vector in \"%s\" has no content offset or size",
 							pd->file_path)));
-		/* the per-file merge matches on the scheme-stripped path, so the
-		 * one-DV-per-data-file check must too, or an aliased pair (one with a
-		 * file:// scheme, one without) would slip past and be unioned */
-		foreach(lc2, seen)
-			if (ice_path_eq((const char *) lfirst(lc2), pd->ref_data_file))
-				ereport(ERROR,
-						(errcode(ERRCODE_DATA_CORRUPTED),
-						 errmsg("iceberg: two deletion vectors reference data file \"%s\"",
-								pd->ref_data_file),
-						 errdetail("A snapshot may carry at most one deletion vector per data file.")));
-		seen = lappend(seen, pd->ref_data_file);
 
-		/* Slurp AND decode in the per-file scratch context; the Puffin footer
-		 * (a payload copy plus its parsed jsonb, up to the metadata cap) must
-		 * not survive per DV entry -- a snapshot with many DVs, or many DVs
-		 * sharing one large-footer Puffin file, would otherwise retain
-		 * O(entries * footer) in the query context. Only the decoded ordinal
-		 * array is copied out to survive the reset. */
-		old = MemoryContextSwitchTo(filectx);
-		safe = ice_open_path(c->recorded_root, c->actual_root,
-							 pd->file_path, "deletion-vector", c->mdpath);
-		buf = ice_slurp_bin(safe, &len, c->cfg);
+		/*
+		 * The one-DV-per-data-file check matches through the data file's
+		 * group, which ice_path_eq() decides, as the per-file merge does, so
+		 * an aliased pair (one with a file:// scheme, one without) cannot slip
+		 * past and be unioned. A vector naming no data file of the snapshot
+		 * has no group: it can drop no row, so it is not read, and neither is
+		 * a second one naming the same missing file.
+		 */
+		g = ice_posdel_find(c->dataidx, pd->ref_data_file, &unused);
+		if (g == NULL)
 		{
-			uint64	   *scratch_pos;
-			int64		scratch_n;
-
-			PgColumnarPuffinReadDeletionVector(buf, len,
-											   pd->content_offset,
-											   pd->content_size,
-											   pd->ref_data_file,
-											   pd->file_path,
-											   &scratch_pos, &scratch_n);
-			/* record_count is defined as the DV's cardinality */
-			if (scratch_n != pd->record_count)
-				ereport(ERROR,
-						(errcode(ERRCODE_DATA_CORRUPTED),
-						 errmsg("iceberg: the deletion vector in \"%s\" names " INT64_FORMAT " positions but its manifest entry records " INT64_FORMAT,
-								pd->file_path, scratch_n, pd->record_count)));
-			MemoryContextSwitchTo(old);
-			dv = (IceDvDel *) palloc(sizeof(IceDvDel));
-			dv->dpath = pstrdup(pd->ref_data_file);
-			dv->seq = pd->seq;
-			dv->npos = scratch_n;
-			dv->pos = scratch_n > 0
-				? (uint64 *) palloc(scratch_n * sizeof(uint64)) : NULL;
-			if (scratch_n > 0)
-				memcpy(dv->pos, scratch_pos, scratch_n * sizeof(uint64));
+			nskipped++;
+			continue;
 		}
-		out = lappend(out, dv);
-		MemoryContextReset(filectx);
+		if (g->has_dv)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("iceberg: two deletion vectors reference data file \"%s\"",
+							pd->ref_data_file),
+					 errdetail("A snapshot may carry at most one deletion vector per data file.")));
+		g->has_dv = true;
+		if (!g->live)
+		{
+			nskipped++;			/* every listing of its file was pruned */
+			continue;
+		}
+
+		if (todo == NULL)
+			todo = (IceDvToRead *) palloc(sizeof(IceDvToRead) *
+										  list_length(c->posdel));
+		todo[ntodo].pd = pd;
+		todo[ntodo].safe = ice_open_path(c->recorded_root, c->actual_root,
+										 pd->file_path, "deletion-vector",
+										 c->mdpath);
+		todo[ntodo].g = g;
+		todo[ntodo].ord = ord;
+		ntodo++;
+	}
+
+	if (ntodo > 1)
+		qsort(todo, ntodo, sizeof(IceDvToRead), ice_dv_cmp);
+
+	/* the Puffin buffer, its parsed footer and each vector's scratch live in
+	 * this context, reset when the next vector lives in another file */
+	filectx = AllocSetContextCreate(CurrentMemoryContext,
+									"pgcolumnar iceberg_scan dv",
+									ALLOCSET_DEFAULT_SIZES);
+	for (i = 0; i < ntodo; i++)
+	{
+		IceEntry   *pd = todo[i].pd;
+		IceDvDel   *dv;
+		MemoryContext old;
+		uint64	   *scratch_pos;
+		int64		scratch_n;
+		int64		card;
+
+		CHECK_FOR_INTERRUPTS();
+		old = MemoryContextSwitchTo(filectx);
+		if (i == 0 || strcmp(todo[i].safe, todo[i - 1].safe) != 0)
+		{
+			uint8	   *buf;
+			int64		len;
+
+			MemoryContextSwitchTo(old);
+			MemoryContextReset(filectx);
+			MemoryContextSwitchTo(filectx);
+			buf = ice_slurp_bin(todo[i].safe, &len, c->cfg);
+			footer = PgColumnarPuffinReadFooter(buf, len, pd->file_path);
+			nreads++;
+		}
+		PgColumnarPuffinReadDeletionVector(footer,
+										   pd->content_offset,
+										   pd->content_size,
+										   pd->ref_data_file,
+										   todo[i].g->max_rows,
+										   &scratch_pos, &scratch_n, &card);
+		/* record_count is defined as the DV's cardinality */
+		if (card != pd->record_count)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("iceberg: the deletion vector in \"%s\" names " INT64_FORMAT " positions but its manifest entry records " INT64_FORMAT,
+							pd->file_path, card, pd->record_count)));
+		MemoryContextSwitchTo(old);
+		dv = (IceDvDel *) palloc(sizeof(IceDvDel));
+		dv->seq = pd->seq;
+		dv->npos = scratch_n;
+		dv->pos = scratch_n > 0
+			? (uint64 *) palloc(scratch_n * sizeof(uint64)) : NULL;
+		if (scratch_n > 0)
+			memcpy(dv->pos, scratch_pos, scratch_n * sizeof(uint64));
+		if (scratch_pos != NULL)
+			pfree(scratch_pos);
+		todo[i].g->dv = dv;
 	}
 	MemoryContextDelete(filectx);
-	list_free(seen);
-	return out;
+	if (todo != NULL)
+		pfree(todo);
+	/* the vectors' cost, for tests and diagnosis (#2434): the vectors read,
+	 * the ones skipped as naming no file the scan reads, and the Puffin
+	 * files read to decode them */
+	if (ord > 0)
+		elog(DEBUG1, "pgcolumnar iceberg_scan deletion vectors: read=%d skipped=%d puffin_reads=%d",
+			 ntodo, nskipped, nreads);
+	return ntodo;
 }
 
 /*
@@ -5211,7 +5589,7 @@ PgColumnarIcebergScanCore(const char *path, const PgColumnarIceSnapshotSel *sel,
 	int			nfield;
 	PgColumnarNestSpec **nested;
 	HTAB	   *posidx;
-	List	   *dvdels;
+	int			ndvs;
 	List	   *eqdels;
 	ListCell   *lc;
 	int64		pruned = 0;
@@ -5243,10 +5621,12 @@ PgColumnarIcebergScanCore(const char *path, const PgColumnarIceSnapshotSel *sel,
 	ctx.data = NIL;
 	ctx.posdel = NIL;
 	ctx.eqdel = NIL;
+	ctx.dataidx = NULL;
 
 	/* pass 1: collect the snapshot's data and delete entries (reuse the
 	 * metadata already parsed for the schema, so the file is read once) */
 	ice_walk_data_files(path, root, &bound, true, ice_scan_cb, &ctx, cfg);
+	ice_dedup_deletes(&ctx);
 
 	/* pruning: a caller-supplied filter may skip a whole data file whose
 	 * partition value or column bounds cannot match the scan's predicate
@@ -5282,6 +5662,8 @@ PgColumnarIcebergScanCore(const char *path, const PgColumnarIceSnapshotSel *sel,
 	 * partition_spec_id naming an unpartitioned spec, mappable column types --
 	 * while a delete no data file is strictly older than is skipped as having
 	 * no effect) */
+	if (ctx.posdel != NIL)
+		ctx.dataidx = ice_data_index(&ctx);
 	posidx = ice_index_pos_deletes(&ctx);
 	{
 		int64		fmtver = 0;
@@ -5294,7 +5676,7 @@ PgColumnarIcebergScanCore(const char *path, const PgColumnarIceSnapshotSel *sel,
 					(errcode(ERRCODE_DATA_CORRUPTED),
 					 errmsg("iceberg: \"%s\" has a non-numeric format-version",
 							path)));
-		dvdels = ice_read_dvs(&ctx, fmtver);
+		ndvs = ice_read_dvs(&ctx, fmtver);
 		foreach(lc, ctx.data)
 			min_data_seq = Min(min_data_seq, ((IceEntry *) lfirst(lc))->seq);
 		eqdels = ice_read_eq_deletes(&ctx, root, path, min_data_seq);
@@ -5337,12 +5719,14 @@ PgColumnarIcebergScanCore(const char *path, const PgColumnarIceSnapshotSel *sel,
 			int			pd_applied = 0;
 			int			pd_compared = 0;
 
-			foreach(lc2, dvdels)
+			/* the data file's vector, through its group: at most one */
+			if (ndvs > 0)
 			{
-				IceDvDel   *dv = (IceDvDel *) lfirst(lc2);
+				int			unused = 0;
+				IcePosGroup *dg = ice_posdel_find(ctx.dataidx, dp, &unused);
+				IceDvDel   *dv = dg != NULL ? dg->dv : NULL;
 
-				if (dv->seq >= d->seq &&
-					ice_path_eq(dv->dpath, dp))
+				if (dv != NULL && dv->seq >= d->seq)
 				{
 					dv_applies = true;
 					if (dv->npos > 0)

@@ -482,6 +482,7 @@ behaviour, the source of that number is named.
 - [434. test_objstore_endpoint_port.py: an endpoint or URL port with trailing junk is refused, not truncated to its leading digits](#434-test_objstore_endpoint_portpy-an-endpoint-or-url-port-with-trailing-junk-is-refused-not-truncated-to-its-leading-digits)
 - [435. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext](#435-test_objstore_sink_refusal_leakpy-a-remote-export-refused-while-its-target-is-resolved-leaves-nothing-in-topmemorycontext)
 - [436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS](#436-test_objstore_web_identitypy-s3-credentials-from-a-web-identity-token-through-sts)
+- [437. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads](#437-test_iceberg_hostile_metadatapy-what-a-hostile-iceberg-table-or-rest-catalog-costs-is-bounded-by-what-the-scan-reads)
 
 ## 1. How to read a test in here
 
@@ -19017,3 +19018,55 @@ The #2423 review added four arms and one value, each passing at the head and fai
 | --- | --- |
 | `test_web_identity_credentials_through_sts` | one case per check of the shell suite, by its name |
 | `test_web_identity_suite_can_run_here` | the shell's skips, or the server, table and roles premise |
+
+## 437. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads
+
+The twin of `test/iceberg_hostile_metadata.sh`, with the same 27 check names (#2434). The tables are generated at test time by `test/fixtures/iceberg/gen_hostile_metadata.py`. Each memory reading is the VmHWM of a backend opened for one statement, at work_mem 64kB, judged against a control that reads the same data file; an arm whose peak is below its control's is not a measurement (#2199), and its claim then declines as `UNMET_PRECONDITION`. The DEBUG1 lines the scan prints count what it read, and stand in for time.
+
+Before the fix a manifest listed eight times held eight times its decoded entries: 198 MB, against 26 MB for one listing. Sixteen deletion vectors naming data files the snapshot lacks were each decoded to the 16M-position cap, 143 MB in all; a vector naming 4,194,304 positions past its file's rows kept them, 69 MB. Each vector re-read its whole Puffin file. A position-delete file listed four times was read and kept four times, 129 MB against 37 MB. A metadata file of 1,000,100 empty JSON arrays was built as jsonb, and 30,000,000 zeros raised XX000 at a 1 GB allocation. The REST arm serves a loadTable reply of 1,000,100 empty arrays from `test/iceberg_rest_server.py`'s `hugejson` table.
+
+The row checks pin the semantics the fix must keep: a data file listed twice still returns its rows twice, a delete file listed at two sequence numbers applies where its newer listing does, and position and equality deletes listed four times drop what one listing drops. A vector naming one position more often than its data file has rows is refused with XX001; positions past the file's rows are skipped, not refused, because pyiceberg and DuckDB accept them.
+
+Removal proof, on PG 18 with `make clean` per arm, in both harnesses with the same names. Main fails 12 of 27 in each: the repeat refusal, the four DEBUG1 counts, the three JSON refusals and the four memory claims. Fourteen mutants are each killed in both twins:
+
+| Mutant | Fails |
+| --- | --- |
+| the per-manifest context never reset | the eight-listings memory claim |
+| a vector whose data file the scan does not read decoded anyway | 2: the unscanned count and its memory claim |
+| every vector skipped, scanned or not | 8 |
+| positions past the row count kept, and the repeat refusal dropped | 2: the repeat refusal and the past-rows memory claim |
+| the last position below the row count dropped too | 5 row checks |
+| no repeat refusal | the repeat refusal |
+| a vector naming exactly as many positions as rows refused | 3 |
+| the Puffin file re-read for every vector | the read-once count |
+| no delete de-duplication | 3: both read-once counts and the four-listings memory claim |
+| de-duplication keeping the first listing's sequence number | the two-sequence-numbers row check |
+| equality deletes not de-duplicated | the probed-once count |
+| no JSON budget walk | the three JSON refusals |
+| a container limit of 900,000 | 3: two refusals name the wrong limit, and the 990,000-array control fails |
+| the footer lookup taking any blob | 2: the three-hundred-vectors rows and count |
+
+Eight checks are never red: five premises and three row controls (a data file listed twice, and position and equality deletes listed four times).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_generator` | the generator wrote the tables |
+| `test_rows` | one case per table: the rows each returns, with and without hostile duplicates |
+| `test_premise_removed_entries_add_no_row` | a manifest of removed entries listed once or eight times adds no row |
+| `test_position_delete_file_listed_four_times_rows` | a position-delete file listed once or four times drops the same row |
+| `test_repeating_vector_refused` | XX001 for a vector naming a position more often than its file has rows |
+| `test_unscanned_vectors_not_decoded` | DEBUG1: 16 of 17 vectors skipped, one Puffin read |
+| `test_puffin_read_once` | DEBUG1: 300 vectors in one Puffin file, one read |
+| `test_position_delete_file_read_once` | DEBUG1: a position-delete file listed four times is read once |
+| `test_equality_delete_file_probed_once` | DEBUG1: an equality-delete file listed four times is probed once |
+| `test_json_containers_refused` | 54000 for a metadata file of more than 1,000,000 arrays |
+| `test_json_values_refused` | 54000, not XX000, for 30,000,000 zeros |
+| `test_premise_rest_fixture` | the REST fixture resolves an ordinary table |
+| `test_rest_reply_refused` | 54000 for a loadTable reply of more than 1,000,000 arrays |
+| `test_premise_memory_readings` | the eight memory arms each produced a reading |
+| `test_manifest_listed_eight_times` | eight listings cost under twice one |
+| `test_unscanned_vectors_memory` | 16 unscanned vectors cost under 16 MB above the control |
+| `test_positions_past_rows_memory` | 4,194,304 positions past the rows cost under 8 MB above the control |
+| `test_position_delete_listed_four_times_memory` | four listings cost under 1.5 times one, above the delete-free control |

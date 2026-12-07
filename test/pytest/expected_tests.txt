@@ -3236,4 +3236,5 @@ guard_tests 960
 # #2420 (OffgridwithJD), on c83a5ae0: 9957 + 10 (the extractor, status, token NUL, AWS_STS_ENDPOINT and catalog-UPDATE arms) = 9967.
 # #2423 review (jdatcmd): 9967 + 4 (the open-comment, extra-element, name-prefix and path-@ arms) = 9971.
 # #2424 (OffgridwithJD), restated onto 6a4020d3: 9971 + 2 (the endpoint-userinfo arms of objstore_region_endpoint and iceberg_rest_vended) = 9973.
-cluster_tests 9973
+# #2434 (OffgridwithJD), on d7845a48: 9973 + 27 (test_iceberg_hostile_metadata.py, by collection) = 10000.
+cluster_tests 10000

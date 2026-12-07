@@ -1162,6 +1162,23 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A hostile Iceberg table or REST catalog can no longer make one backend hold
+  many GB from KB of metadata (#2434). Each manifest's decoded entries are
+  freed when its entries have been handed on, so a manifest list naming one
+  manifest eight times costs what one listing does, not eight times. A deletion
+  vector whose data file the scan does not read is not decoded, and a vector
+  keeps only the positions below its data file's row count; one that names a
+  position more often than its file has rows is refused with XX001. Each Puffin
+  file is read and its footer parsed once per scan, not once per vector, which
+  made 4000 vectors in one file take 60 s. A delete file the snapshot lists more
+  than once is read once, at its largest sequence number, which leaves the
+  result unchanged; data files are still not de-duplicated. A metadata file, a
+  name mapping, a Puffin footer or a REST catalog reply holding more than
+  8,000,000 JSON values or 1,000,000 objects and arrays is refused with 54000
+  before it is parsed. Such a document used to inflate about 88 times as jsonb,
+  with no check for interrupts: 22 million empty arrays peaked at 5.6 GB, and
+  60 MB of zeros raised XX000. New suite `iceberg_hostile_metadata` and its
+  pytest twin measure each against a control.
 - An object-store endpoint that carries userinfo is refused without quoting it
   (#2424). The refusal used to quote the endpoint, password included, so a
   password in `AWS_ENDPOINT_URL`, the server's `endpoint` option or a catalog's

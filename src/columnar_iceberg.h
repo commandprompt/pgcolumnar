@@ -9,12 +9,22 @@
 #include "funcapi.h"
 #include "access/tupdesc.h"
 #include "datatype/timestamp.h"
+#include "utils/jsonb.h"
 #include "utils/tuplestore.h"
 
 #include "columnar_objstore.h"	/* PgColumnarObjStoreConfig */
 
 struct PgColumnarAvroPartCell;
 struct PgColumnarAvroBound;
+
+/*
+ * Parse JSON text a table or a REST catalog supplied into jsonb, refusing with
+ * 54000 a document holding more values or containers than any table's metadata
+ * needs, before it is built (#2434). `what` and `path` (NULL for none) name
+ * the document in a refusal.
+ */
+extern Jsonb *PgColumnarIcebergParseJson(char *json, const char *what,
+										 const char *path);
 
 /*
  * What a per-data-file filter (the FDW's pruning) sees about one data file: its
