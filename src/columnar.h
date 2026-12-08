@@ -1395,7 +1395,8 @@ extern void PgColumnarUpdateMemoMoveDelete(uint64 oldStorageId, uint64 oldRowNum
 										   CommandId cid);
 extern void PgColumnarUpdateMemoMoveInsert(Relation rel, uint64 newRowNumber,
 										   CommandId cid);
-extern void PgColumnarUpdateMemoSubXactAbort(void);
+extern void PgColumnarUpdateMemoSubXactAbort(SubTransactionId mySubid);
+extern void PgColumnarUpdateMemoXactEnd(void);
 extern void PgColumnarUpdateMemoCheckSelf(Relation rel, uint64 rowNumber);
 extern bool PgColumnarHasUniqueIndex(Relation rel);
 extern NativeRowGroupMetadata *PgColumnarLookupRowGroup(uint64 storageId,

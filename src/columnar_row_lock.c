@@ -715,6 +715,7 @@ static uint64 updateMemoStatement = 0;	/* top-level statements begun */
 /* a partition move's delete, waiting for its insert */
 static LocalTransactionId moveLxid = InvalidLocalTransactionId;
 static CommandId moveCid = InvalidCommandId;
+static SubTransactionId moveSubid = InvalidSubTransactionId;
 static uint64 moveStorageId = 0;
 static uint64 moveRowNumber = 0;
 
@@ -793,6 +794,7 @@ PgColumnarUpdateMemoMoveDelete(uint64 oldStorageId, uint64 oldRowNumber,
 {
 	moveLxid = PGC_MY_LXID;
 	moveCid = cid;
+	moveSubid = GetCurrentSubTransactionId();
 	moveStorageId = oldStorageId;
 	moveRowNumber = oldRowNumber;
 }
@@ -810,13 +812,38 @@ PgColumnarUpdateMemoMoveInsert(Relation rel, uint64 newRowNumber, CommandId cid)
 
 /*
  * PgColumnarUpdateMemoSubXactAbort
- *		A rolled-back subtransaction discards its deletes, so a pending move's
- *		old row is no longer deleted by this transaction. The completed memos
- *		need nothing: their new rows are dead to SnapshotSelf now.
+ *		Subtransaction mySubid rolled back. If it, or a subtransaction inside it,
+ *		did the pending move's delete, that delete is gone, so the move is
+ *		forgotten. A subtransaction begun after the delete leaves it pending: a
+ *		BEFORE INSERT trigger on the destination runs between the delete and the
+ *		insert, and an EXCEPTION block in it rolls back only its own work.
+ *		Subtransaction ids only grow, so the delete's is at least mySubid exactly
+ *		when it ran inside mySubid. The completed memos need nothing: their new
+ *		rows are dead to SnapshotSelf now.
+ *
+ *		The command id alone already keeps a move whose delete rolled back from
+ *		matching: the next statement runs with a new one. This clears it anyway,
+ *		so that no stale move outlives its delete.
  */
 void
-PgColumnarUpdateMemoSubXactAbort(void)
+PgColumnarUpdateMemoSubXactAbort(SubTransactionId mySubid)
 {
+	if (moveSubid >= mySubid)
+		moveLxid = InvalidLocalTransactionId;
+}
+
+/*
+ * PgColumnarUpdateMemoXactEnd
+ *		The transaction ends, and TopTransactionContext takes the set with it.
+ *		Forget the pointer now: the lxid compare is a second guard only, since a
+ *		LocalTransactionId wraps in a long-lived session.
+ */
+void
+PgColumnarUpdateMemoXactEnd(void)
+{
+	updateMemos = NULL;
+	updateMemosLxid = InvalidLocalTransactionId;
+	updateMemoNewestLxid = InvalidLocalTransactionId;
 	moveLxid = InvalidLocalTransactionId;
 }
 

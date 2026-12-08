@@ -4720,6 +4720,9 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 */
 			PgColumnarGroupMemoReset(false);
 			PgColumnarSelfMemoReset(false);
+			/* PREPARE frees TopTransactionContext without the COMMIT arm below */
+			if (event == XACT_EVENT_PREPARE)
+				PgColumnarUpdateMemoXactEnd();
 			break;
 		case XACT_EVENT_COMMIT:
 		case XACT_EVENT_ABORT:
@@ -4738,6 +4741,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 */
 			PgColumnarGroupMemoReset(false);
 			PgColumnarSelfMemoReset(false);
+			PgColumnarUpdateMemoXactEnd();
 			break;
 		default:
 			break;
@@ -4777,7 +4781,7 @@ pgcolumnar_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			PgColumnarSelfMemoInvalidate();
 
 			/* a partition move's delete was rolled back with it (#2446) */
-			PgColumnarUpdateMemoSubXactAbort();
+			PgColumnarUpdateMemoSubXactAbort(mySubid);
 			break;
 		case SUBXACT_EVENT_COMMIT_SUB:
 			PgColumnarWriteStatePromoteSubXact(mySubid, parentSubid);
