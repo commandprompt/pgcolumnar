@@ -3245,4 +3245,5 @@ guard_tests 960
 # #2441 (OffgridwithJD), restated onto aafd278e: 10004 + 17 (test_moved_row_conflict.py's UPDATE and DELETE of a moved row, 40 -> 57) = 10021.
 # #2436 (jdatcmd): 10021 + 1 (the failed-listing arm of objstore_sts_renewal) = 10022.
 # #2447 (OffgridwithJD): 10022 + 21 (test_unique_check_catalog_lock.py: 20 parametrized arm checks and premises + 1 liveness) = 10043.
-cluster_tests 10043
+# #2447 review (jdatcmd): 10043 + 3 (the savepoint arm S1) = 10046.
+cluster_tests 10046
