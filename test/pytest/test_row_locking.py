@@ -240,6 +240,13 @@ K1LATE = [
     ("prepared", "a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and is prepared"),
 ]
 K1LATE_EXPECT = "none|waits|23503|1:5|1"
+# K1' without a foreign key (step 4c): (end, updates, name)
+K1KS = [
+    ("idle", 1, "a DELETE of a row's new version waits for a FOR KEY SHARE taken on the old one while the update was open"),
+    ("prepared", 1, "a DELETE of a row's new version waits for a prepared FOR KEY SHARE taken on the old one while the update was open"),
+    ("idle", 2, "a DELETE of a row's version two updates on waits for a FOR KEY SHARE taken on the first while the updates were open"),
+]
+K1KS_EXPECT = "none|waits|ok|0:-1"
 
 
 def _one(dsn, sql):
@@ -452,6 +459,49 @@ def _k1late(dsn, t, am, end):
             conn.close()
 
 
+def _k1ks(dsn, t, am, end, ups):
+    """K1' without a foreign key (step 4c) -> "<b's wait>|<a's wait>|<a's outcome>|<row 1>" """
+    _fresh(dsn, t, am)
+    a = psycopg.connect(dsn, autocommit=True)
+    b = psycopg.connect(dsn, autocommit=True)
+    c = psycopg.connect(dsn, autocommit=True)
+    watch = psycopg.connect(dsn, autocommit=True)
+    th = threading.Thread(target=lambda: None)
+    try:
+        for s in (a, b, c):
+            s.execute("SET statement_timeout = '30s'")
+        c.execute("BEGIN")
+        c.execute(f"UPDATE {t} SET v = 5 WHERE id = 1")
+        if ups == 2:
+            c.execute(f"UPDATE {t} SET v = 6 WHERE id = 1")
+        b.execute("BEGIN")
+        gotb = {}
+        thb = _run_a(b, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", gotb)
+        lw = _watch(watch, b.info.backend_pid, thb)
+        c.execute("COMMIT")
+        thb.join(60)
+        if end == "prepared":
+            try:
+                b.execute(f"PREPARE TRANSACTION 'rq_{t}'")
+            except psycopg.Error:
+                pass
+        got = {}
+        th = _run_a(a, f"DELETE FROM {t} WHERE id = 1", got)
+        w = _watch(watch, a.info.backend_pid, th)
+        try:
+            b.execute(f"COMMIT PREPARED 'rq_{t}'" if end == "prepared" else "COMMIT")
+        except psycopg.Error:
+            pass
+        th.join(60)
+        if th.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            w += ",a never finished"
+        return f"{lw}|{w}|{got.get('a', 'no outcome')}|{_read(dsn, ROW1.format(t=t))}"
+    finally:
+        for conn in ((a, b, c, watch) if not th.is_alive() else (b, c, watch)):
+            conn.close()
+
+
 def _rw(dsn, t, am, fn="rl_rewrite"):
     """-> "<groups the rewrite did, or its SQLSTATE>|<a's wait>|<a's outcome>|<row 1>"; with rl_recluster
     the first part reads "skipped" when it returned and row 1 kept its row number"""
@@ -568,6 +618,9 @@ def rl(pgc_cluster):
         for i, (end, _name) in enumerate(K1LATE):
             for am in ("heap", "pgcolumnar"):
                 r[("k1late", end, am)] = _k1late(dsn, f"k{i}_{am[0]}", am, end)
+        for i, (end, ups, _name) in enumerate(K1KS):
+            for am in ("heap", "pgcolumnar"):
+                r[("k1ks", i, am)] = _k1ks(dsn, f"q{i}_{am[0]}", am, end, ups)
         for am in ("heap", "pgcolumnar"):
             r[("rw", am)] = _rw(dsn, f"rw_{am[0]}", am)
             r[("rc", am)] = _rw(dsn, f"rc_{am[0]}", am, "rl_recluster")
@@ -608,6 +661,16 @@ def test_row_locking_heap_control(rl, expect, arm):
 def test_row_locking_pgcolumnar(rl, expect, arm):
     name, ec = arm[0], arm[2]
     expect.text(rl[(name, "pgcolumnar")], ec, name)
+
+
+@pytest.mark.parametrize("i", range(3), ids=["idle", "prepared", "two_updates"])
+def test_k1_ks_heap_control(rl, expect, i):
+    expect.text(rl[("k1ks", i, "heap")], K1KS_EXPECT, "heap control: " + K1KS[i][2])
+
+
+@pytest.mark.parametrize("i", range(3), ids=["idle", "prepared", "two_updates"])
+def test_k1_ks(rl, expect, i):
+    expect.text(rl[("k1ks", i, "pgcolumnar")], K1KS_EXPECT, K1KS[i][2])
 
 
 def test_k1_late_idle_heap_control(rl, expect):

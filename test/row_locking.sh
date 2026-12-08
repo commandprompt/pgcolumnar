@@ -425,6 +425,43 @@ k1late() {	# k1late AM END -> "<L's wait>|<T's wait>|<T's outcome>|<row 1>|<chil
 	out="$(since a "k1a$N")"
 	echo "$lw|$w|$out|$(q "$(printf "$ROW1" "$t")")|$(q "SELECT count(*) FROM ${t}_c")"
 }
+# K1' without a foreign key (step 4c): b takes FOR KEY SHARE on the old version while
+# c's non-key UPDATE is open, so c's capture cannot see b, and only the forward
+# pointer from c's mark leads b to the new version. UPDATES=2 has c update twice.
+k1ks() {	# k1ks AM END UPDATES -> "<b's wait>|<a's wait>|<a's outcome>|<row 1>"
+	local am="$1" end="$2" ups="$3" t lw w out
+	t="q${N}_${am:0:1}"
+	fresh "$t" "$am"
+	send c "BEGIN; UPDATE $t SET v = 5 WHERE id = 1;"
+	[ "$ups" = 2 ] && send c "UPDATE $t SET v = 6 WHERE id = 1;"
+	sess_sync c "kqc$N" >/dev/null
+	send b "\\echo <<kqb$N>>"
+	send b "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	send b "\\echo <<kqbd$N>>"
+	lw="$(observe b "kqbd$N")"
+	send c "COMMIT;"
+	sess_sync c "kqce$N" >/dev/null
+	sess_sync b "kqbs$N" >/dev/null
+	[ "$end" = prepared ] && { send b "PREPARE TRANSACTION 'rq_$t';"; sess_sync b "kqbp$N" >/dev/null; }
+	send a "\\echo <<kqa$N>>"
+	send a "DELETE FROM $t WHERE id = 1;"
+	send a "\\echo <<kqad$N>>"
+	w="$(observe a "kqad$N")"
+	if [ "$end" = prepared ]; then send b "COMMIT PREPARED 'rq_$t';"; else send b "COMMIT;"; fi
+	sess_sync b "kqbe$N" >/dev/null
+	[ "$(sess_sync a "kqae$N")" = yes ] || w="$w,a never finished"
+	out="$(since a "kqa$N")"
+	out="${out%%$'\n'*}"
+	echo "$lw|$w|$out|$(q "$(printf "$ROW1" "$t")")"
+}
+K1KS_EXPECT="none|waits|ok|0:-1"
+for spec in "idle 1:a DELETE of a row's new version waits for a FOR KEY SHARE taken on the old one while the update was open" \
+	"prepared 1:a DELETE of a row's new version waits for a prepared FOR KEY SHARE taken on the old one while the update was open" \
+	"idle 2:a DELETE of a row's version two updates on waits for a FOR KEY SHARE taken on the first while the updates were open"; do
+	sp="${spec%%:*}"; nm="${spec#*:}"
+	N=$((N + 1)); check "heap control: $nm" "$(k1ks heap ${sp% *} ${sp#* })" "$K1KS_EXPECT"
+	N=$((N + 1)); check "$nm" "$(k1ks pgcolumnar ${sp% *} ${sp#* })" "$K1KS_EXPECT"
+done
 N=$((N + 1)); check "heap control: a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and sits idle in its transaction" "$(k1late heap idle)" "none|waits|23503|1:5|1"
 N=$((N + 1)); check "a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and sits idle in its transaction" "$(k1late pgcolumnar idle)" "none|waits|23503|1:5|1"
 N=$((N + 1)); check "heap control: a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and is prepared" "$(k1late heap prepared)" "none|waits|23503|1:5|1"
