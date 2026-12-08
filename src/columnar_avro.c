@@ -1653,6 +1653,10 @@ av_read_ocf(const uint8 *buf, int64 len, const char *path, Size elemsize,
 	char	   *out = NULL;
 	int			nalloc = 0;
 	int			n = 0;
+	int			nblocks = 0;
+	int			grows = 0;
+	/* the most entries one array of elemsize-byte entries can hold (#2433) */
+	int64		maxent = Min(AV_MAX_OBJECTS, (int64) (MaxAllocSize / elemsize));
 
 	/* magic Obj\x01 */
 	{
@@ -1792,23 +1796,50 @@ av_read_ocf(const uint8 *buf, int64 len, const char *path, Size elemsize,
 		br.pos = 0;
 		br.error = false;
 
-		if ((int64) n + count > AV_MAX_OBJECTS)
+		/*
+		 * THE COUNT IS THE FILE'S CLAIM, so it sizes nothing (#2433). It used
+		 * to size and zero the entry array before any entry decoded: a 144-byte
+		 * manifest claiming 6,000,000 entries reached a 1 GB peak, and
+		 * 6,500,000 asked palloc for more than MaxAllocSize, an XX000.
+		 *  - A block may not claim more entries than it has bytes left. Avro
+		 *    lets an entry take no bytes, under a record with no fields or only
+		 *    null ones, but such an entry holds nothing either reader projects,
+		 *    and accepting it let 112 bytes of an empty record return 6,000,000
+		 *    entries. So the rule holds for every schema.
+		 *  - The manifest may not hold more entries than one array can: refused
+		 *    54000 before any of this block decodes.
+		 *  - The array grows by doubling as entries decode, never by the
+		 *    claim. It grew by each block's count, so blocks of one entry each
+		 *    copied the array once per block.
+		 */
+		if (count > br.len - br.pos)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg_plural("columnar: Avro data block in \"%s\" claims %lld entries in %lld byte",
+								   "columnar: Avro data block in \"%s\" claims %lld entries in %lld bytes",
+								   (unsigned long) (br.len - br.pos),
+								   path, (long long) count, (long long) (br.len - br.pos))));
+		if ((int64) n + count > maxent)
 			ereport(ERROR,
 					(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 					 errmsg("columnar: Avro manifest exceeds %lld entries",
-							(long long) AV_MAX_OBJECTS)));
-		if (n + count > nalloc)
-		{
-			nalloc = (int) Max((int64) (n + count), (int64) 16);
-			out = out == NULL
-				? (char *) palloc0(elemsize * nalloc)
-				: (char *) repalloc(out, elemsize * nalloc);
-			memset(out + (Size) n * elemsize, 0, (Size) (nalloc - n) * elemsize);
-		}
+							(long long) maxent)));
+		nblocks++;
 		for (i = 0; i < count; i++)
 		{
 			if ((i & 0xFFF) == 0)
 				CHECK_FOR_INTERRUPTS();
+			if (n == nalloc)
+			{
+				int			grown = (int) Min(Max((int64) nalloc * 2, (int64) 16), maxent);
+
+				out = out == NULL
+					? (char *) palloc(elemsize * grown)
+					: (char *) repalloc(out, elemsize * grown);
+				memset(out + (Size) n * elemsize, 0, (Size) (grown - n) * elemsize);
+				nalloc = grown;
+				grows++;
+			}
 			decode(&br, schema, out + (Size) n * elemsize);
 			if (br.error)
 				ereport(ERROR,
@@ -1830,6 +1861,9 @@ av_read_ocf(const uint8 *buf, int64 len, const char *path, Size elemsize,
 	}
 	}
 
+	/* how the entry array grew, for test/codec_untrusted_sizes.sh (#2433) */
+	elog(DEBUG1, "pgcolumnar avro: entries=%d blocks=%d array_grows=%d",
+		 n, nblocks, grows);
 	*nout = n;
 	return out;
 }
