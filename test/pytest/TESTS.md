@@ -18991,7 +18991,7 @@ Eight checks are never red: three premises, four controls and the liveness check
 
 ## 437. test_row_locking.py: row locks on a columnar table give heap's results
 
-The twin of `test/row_locking.sh`, with the same 118 check names (#2095 batch 1, with #2094, #2096 and #2098). These are red tests: on main, `pgcolumnar_tuple_lock` refuses every row lock with 0A000. Each scenario runs on heap as the control and on pgcolumnar with the same SQL. b runs its statements and stays open, and c, when an arm has one, commits after b. a's statement runs on a thread while the main thread reads a's ungranted locks from `pg_locks`. Then b ends, and the check reads a's outcome and the row a touched. A failing b or c is part of the result.
+The twin of `test/row_locking.sh`, with the same 120 check names (#2095 batch 1, with #2094, #2096 and #2098, and step 3 of batch 4). These are red tests: on main, `pgcolumnar_tuple_lock` refuses every row lock with 0A000. Each scenario runs on heap as the control and on pgcolumnar with the same SQL. b runs its statements and stays open, and c, when an arm has one, commits after b. a's statement runs on a thread while the main thread reads a's ungranted locks from `pg_locks`. Then b ends, and the check reads a's outcome and the row a touched. A failing b or c is part of the result.
 
 The arms cover the 4x4 matrix with NOWAIT, and waits. They cover NOWAIT and SKIP LOCKED against lock holders and against in-progress writers, savepoints, and key and non-key updates. They cover ON CONFLICT DO UPDATE, BEFORE ROW triggers, and foreign keys that refer to the table. They cover K1 and K1' with a child insert and with a lock-only locker, and K1 per row. They cover rows moved to another partition, online rewrites, and a SKIP LOCKED queue. SKIP LOCKED over 2500 rows while 500 others are held must return all 2500. The queue alone cannot catch a hashed row number, because 1000 adjacent jobs never collide modulo 1024. Each rewrite arm also deletes rows from a second group, and expects that group rewritten, so a rewrite that does nothing fails. "documented" arms expect the agreed design's 40001 where heap re-reads a committed UPDATE through EvalPlanQual, following #683's contract.
 
@@ -19020,13 +19020,17 @@ Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 60
 
 ## 438. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
 
-The twin of `test/row_locking_conc.sh`, with the same 51 check names (#2095 batch 2). It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
+The twin of `test/row_locking_conc.sh`, with the same 60 check names (#2095 batch 2, and steps 2 and 3 of batch 4). It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
 
 The arms cover P: a locker waits for a running statement's marks, and with the table full, where the overflow count must rise. Another writer's 16 marks fill the table while a second writer, on another table, updates one row. The table must read 16 entries in use, and the second writer's mark must overflow it once. A FOR KEY SHARE inside a running statement leaves no orphan. A READ COMMITTED locker whose snapshot predates the writer's commit gets 40001, not the old row. A row updated in a rolled-back block of a running statement is not locked. The nested UPDATE fails itself, so its mark is never flushed to the catalog and stays in the table. A terminated writer's entries are gone. The terminated backend runs its abort, so this pins the abort's cleanup, not a sweep.
 
 They cover the budget and its gate. In R2 the lockers overlap. Below the budget A holds no gate lock, so B escalates without waiting, and A's next rows wait for B. The rejected upgrade design would deadlock B instead. R1's counterpart: an escalated KEY SHARE still blocks a DELETE or key UPDATE of a referenced parent. When the children's insert rolls back instead, the key UPDATE waits for it, then goes through. R3 with 64 partitions of 20 row groups, and its storage pin: compact_rewrite skips a storage an escalated locker holds. They cover G1 and G2, and the three documented cycles. Which session dies depends on timing, so each pins only that exactly one does. On one hot row, no wait may exceed 3 times heap's longest wait, or 1 s. They cover a prepared transaction across a restart, and a server without preload, where only the library's load failure counts. The two injection-point races come with the code in batch 4.
 
 Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 25 pass and 26 fail. Each failing check has the same value in both. Every heap control passes, with the premises, the crash check and the no-preload pin. Without preload the library cannot load, so that arm passes on main. Every other pgcolumnar check fails. Most fail with 0A000. The FK arms fail with 42P01 (#2096). The setting and the usage function do not exist on main. Each ledger row names its own reason.
+
+Batch 4, steps 2 and 3, on `df8dea45`, PG 18, both harnesses with the same names. Six arms each turn red under one mutant and pass on the head. A DELETE's mark read as an UPDATE's (DELASUPD) gives 40001 for the deleted row. SKIP LOCKED keeping the tag of a row it skipped (NOSKIPRELEASE) makes NOWAIT get 55P03 later. An abort that does not forget the backend's marks (NOXACTFORGET) leaves 10 entries in use. A subtransaction abort that does not forget its marks (NOSUBFORGET) leaves 1. A flush that does not remove its marks (NOFLUSHFORGET) leaves 5. A writer that tests only the row's tag, not the gate (NOGATETEST), does not wait for an escalated FOR UPDATE.
+
+One mutant survives by design. Without the sweep of entries whose transaction has ended (NOSWEEP), every check still passes. The sweep is a backup: each way a transaction ends already forgets its own marks, and the three mutants above prove each of those paths. It is there for a backend that dies without running its abort.
 
 ### Every test
 
@@ -19067,6 +19071,11 @@ Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 25
 | `test_r2` | the same on pgcolumnar: A's second step waits for B, both commit |
 | `test_dirty_heap_control` | a READ COMMITTED FOR UPDATE whose snapshot predates the commit returns the new row, on heap |
 | `test_dirty` | the same on pgcolumnar: 40001, documented |
+| `test_skiprel_heap_control` | a row SKIP LOCKED passed over while a writer held it is not left locked: NOWAIT takes it once the writer rolls back, on heap |
+| `test_skiprel` | the same on pgcolumnar |
+| `test_reclaim_gone` | a writer terminated mid-statement leaves no entries in use once it has gone |
+| `test_stmtflush` | a finished statement's marks leave the table in its open transaction, and NOWAIT still gets 55P03 |
+| `test_subrb_used` | a rolled-back block's mark leaves the table: no entry is in use while the statement sleeps |
 
 ## 439. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table
 
