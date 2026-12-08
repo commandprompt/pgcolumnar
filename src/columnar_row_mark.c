@@ -31,6 +31,7 @@
  */
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "access/xact.h"
 #include "fmgr.h"
 #include "funcapi.h"
@@ -127,10 +128,17 @@ row_mark_shmem_startup(void)
 	memset(&info, 0, sizeof(info));
 	info.keysize = sizeof(RowMarkKey);
 	info.entrysize = sizeof(RowMarkEntry);
+#if PG_VERSION_NUM >= 190000
+	/* 19 takes one size: the table is fixed at its maximum anyway */
+	RowMarkTable = ShmemInitHash("pgcolumnar row mark table",
+								 pgcolumnar_row_lock_marks,
+								 &info, HASH_ELEM | HASH_BLOBS);
+#else
 	RowMarkTable = ShmemInitHash("pgcolumnar row mark table",
 								 pgcolumnar_row_lock_marks,
 								 pgcolumnar_row_lock_marks,
 								 &info, HASH_ELEM | HASH_BLOBS);
+#endif
 	LWLockRelease(AddinShmemInitLock);
 }
 
