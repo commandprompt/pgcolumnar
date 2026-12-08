@@ -425,8 +425,10 @@ check "READ COMMITTED: an UPDATE that starts after a concurrent compact_rewrite 
 
 OR_WAITS="$PGC_WORKDIR/oprw.waits"
 : > "$OR_WAITS"
-oprw() {	# oprw ISOLATION VERB COMMIT|ROLLBACK TABLE [WRITER_SQL PRE_SQL] -> "W's outcome|row 7's count:min(v)"
+oprw() {	# oprw ISOLATION VERB COMMIT|ROLLBACK TABLE [WRITER_SQL PRE_SQL R_SQL] -> "W's outcome|row 7's count:min(v)"
+	# R_SQL replaces R's rewrite. W's error, with its DETAIL, stays in $PGC_WORKDIR/oprw_w.out.
 	local iso="$1" verb="$2" fin="$3" t="$4" wsql="${5:-UPDATE $4 SET v = v + 1 WHERE id = 7}"
+	local rsql="${7:-$(rewrite_of pgcolumnar "$2" "$4")}"
 	local gate gate_pid rw rw_pid rw_xid w w_pid waited=0 i rc got out="$PGC_WORKDIR/oprw_w.out"
 	fresh "$t" pgcolumnar
 	[ -n "${6:-}" ] && psql_run "$6" >/dev/null
@@ -435,7 +437,7 @@ oprw() {	# oprw ISOLATION VERB COMMIT|ROLLBACK TABLE [WRITER_SQL PRE_SQL] -> "W'
 	gate=$!
 	gate_pid="$(wait_for_app or_gate)"
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq -v ON_ERROR_STOP=1 \
-		-c "BEGIN; $(rewrite_of pgcolumnar "$verb" "$t"); SET application_name = 'or_rw';
+		-c "BEGIN; $rsql; SET application_name = 'or_rw';
 		    SELECT pg_advisory_lock(2446); $fin;" >/dev/null 2>&1 &
 	rw=$!
 	rw_pid="$(wait_for_app or_rw)"
@@ -445,7 +447,7 @@ oprw() {	# oprw ISOLATION VERB COMMIT|ROLLBACK TABLE [WRITER_SQL PRE_SQL] -> "W'
 	done
 	rw_xid="$(q "SELECT backend_xid FROM pg_stat_activity WHERE pid = ${rw_pid:-0}")"
 	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -Atq \
-		-v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate \
+		-v ON_ERROR_STOP=1 -v VERBOSITY=verbose \
 		-c "SET application_name = 'or_w'; BEGIN ISOLATION LEVEL $iso; $wsql; COMMIT;" > "$out" 2>&1 &
 	w=$!
 	w_pid="$(wait_for_app or_w)"
@@ -488,6 +490,92 @@ for iso in "READ COMMITTED" "REPEATABLE READ"; do
 	check "$iso: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 23505 while a concurrent compact_rewrite is open" \
 		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 200 WHERE id = 7" "INSERT INTO $t VALUES (200, 0)")|$(rowk "$t" 200)" "23505|1:7|1:0"
 done
+
+# Deferrable unique constraints. The index insert only notes a possible conflict
+# (UNIQUE_CHECK_PARTIAL) and core rechecks the key later, with a SnapshotSelf fetch of
+# the new row first: at the end of the statement for INITIALLY IMMEDIATE, at commit for
+# INITIALLY DEFERRED. A two-row UPDATE rechecks its first row after its second row's
+# update, so the memo of the first row has to survive the second.
+for iso in "READ COMMITTED" "REPEATABLE READ"; do
+	t="ori_${iso%% *}"; t="${t,,}"
+	check "$iso: a two-row UPDATE whose rows a still-open compact_rewrite moved fails with 40001, not 23505, once the rewrite commits, under a DEFERRABLE INITIALLY IMMEDIATE unique constraint" \
+		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET v = v + 1 WHERE id IN (7, 8)" \
+			"DROP TABLE $t; CREATE TABLE $t (id int PRIMARY KEY DEFERRABLE INITIALLY IMMEDIATE, v int) USING pgcolumnar;
+			 INSERT INTO $t SELECT g, g FROM generate_series(1, 100) g; DELETE FROM $t WHERE id > 60;")|$(rowk "$t" 8)" "40001|1:7|1:8"
+done
+check "READ COMMITTED: a two-row UPDATE whose rows a still-open compact_rewrite moved fails with 40001, not 23505, once the rewrite commits, under a DEFERRABLE INITIALLY DEFERRED unique constraint" \
+	"$(oprw "READ COMMITTED" compact COMMIT ord_def "UPDATE ord_def SET v = v + 1 WHERE id IN (7, 8)" \
+		"DROP TABLE ord_def; CREATE TABLE ord_def (id int PRIMARY KEY DEFERRABLE INITIALLY DEFERRED, v int) USING pgcolumnar;
+		 INSERT INTO ord_def SELECT g, g FROM generate_series(1, 100) g; DELETE FROM ord_def WHERE id > 60;")|$(rowk ord_def 8)" "40001|1:7|1:8"
+
+# A foreign key on the updated table. Its check (ri_triggers.c) asks whether the new row
+# is live with SnapshotSelf through tuple_satisfies_snapshot, not the index fetch, so it
+# must not raise. An UPDATE of a referencing columnar row's key fails before that check
+# (0A000), so the row moves to another partition instead, where the check runs on the
+# insert. Its new key is free, so the unique check meets nothing, and an AFTER INSERT
+# trigger that sorts before the foreign key's waits for R to commit. It spins on
+# pg_try_advisory_xact_lock_shared in plpgsql simple expressions: a PERFORM would run
+# the executor, whose end flushes the delete and raises 40001 before the foreign key
+# check, so a hook in tuple_satisfies_snapshot would go unseen. The foreign key check
+# then runs with row 7's group gone, its liveness test answers yes, and its query's
+# flush fails (#2441's 40001, which carries no DETAIL), as on main.
+check "READ COMMITTED: an UPDATE moving a referencing row whose group a still-open compact_rewrite moved fails with the flush's 40001, not with one from the foreign key check's liveness test" \
+	"$(oprw "READ COMMITTED" compact COMMIT orf "UPDATE orf SET id = 1500 WHERE id = 7" \
+		"DROP TABLE orf; CREATE TABLE orf_p (pid int PRIMARY KEY); INSERT INTO orf_p VALUES (1);
+		 CREATE TABLE orf (id int PRIMARY KEY, v int, pid int REFERENCES orf_p) PARTITION BY RANGE (id);
+		 CREATE TABLE orf_a PARTITION OF orf FOR VALUES FROM (1) TO (1000) USING pgcolumnar;
+		 CREATE TABLE orf_b PARTITION OF orf FOR VALUES FROM (1000) TO (2000) USING pgcolumnar;
+		 INSERT INTO orf SELECT g, g, 1 FROM generate_series(1, 100) g; INSERT INTO orf SELECT g, g, 1 FROM generate_series(1001, 1100) g;
+		 DELETE FROM orf WHERE id % 1000 > 60;
+		 CREATE FUNCTION orf_wait() RETURNS trigger LANGUAGE plpgsql AS \$f\$
+		 BEGIN WHILE NOT pg_try_advisory_xact_lock_shared(2447) LOOP END LOOP; RETURN NULL; END \$f\$;
+		 CREATE TRIGGER \"A_wait\" AFTER INSERT ON orf FOR EACH ROW EXECUTE FUNCTION orf_wait();" \
+		"SELECT pg_advisory_xact_lock(2447); $(rewrite_of pgcolumnar compact orf_a); $(rewrite_of pgcolumnar compact orf_b)")|$(grep -c '^DETAIL:' "$PGC_WORKDIR/oprw_w.out")|$(rowk orf 1500)" "40001|1:7|0|"
+
+# A row moving to another partition: the moving delete knows the old row, the insert
+# into the destination the new one. R rewrites both partitions, and the destination key
+# is a committed row of the other partition that R moved too.
+for iso in "READ COMMITTED" "REPEATABLE READ"; do
+	t="orp_${iso%% *}"; t="${t,,}"
+	check "$iso: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 40001, not 23505, once the rewrite commits" \
+		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 1007 WHERE id = 7" \
+			"DROP TABLE $t; CREATE TABLE $t (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);
+			 CREATE TABLE ${t}_a PARTITION OF $t FOR VALUES FROM (1) TO (1000) USING pgcolumnar;
+			 CREATE TABLE ${t}_b PARTITION OF $t FOR VALUES FROM (1000) TO (2000) USING pgcolumnar;
+			 INSERT INTO $t SELECT g, g FROM generate_series(1, 100) g; INSERT INTO $t SELECT g, g FROM generate_series(1001, 1100) g;
+			 DELETE FROM $t WHERE id % 1000 > 60;" \
+			"$(rewrite_of pgcolumnar compact "${t}_a"); $(rewrite_of pgcolumnar compact "${t}_b")")|$(rowk "$t" 1007)" "40001|1:7|1:1007"
+done
+
+# The moved second key: W sets row 7's key to key 50, a committed row R also moved.
+# W's check waits for R, and once R commits row 7's group is gone, so W gets 40001
+# where main gave 23505. Accepted: a retry gets the 23505 (docs/limitations.md).
+for iso in "READ COMMITTED" "REPEATABLE READ"; do
+	t="orm_${iso%% *}"; t="${t,,}"
+	check "$iso: an UPDATE that sets row 7's key to a key the still-open compact_rewrite also moved fails with 40001 once the rewrite commits (accepted, a retry gets 23505)" \
+		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 50 WHERE id = 7")|$(rowk "$t" 50)" "40001|1:7|1:50"
+done
+
+# The memos are keyed on the storage, not the relation. TRUNCATE gives the table a new
+# storage, which numbers its rows from 1 again, so the duplicate this INSERT writes
+# lands on the row number the UPDATE gave row 7's new version. No rewrite runs.
+fresh ort pgcolumnar
+check "an INSERT of a duplicate key after an UPDATE and a TRUNCATE in the same transaction fails with 23505, its new row on the row number of the UPDATE's new version" \
+	"$(txn_of "BEGIN; DO \$\$ DECLARE c tid; n bigint; BEGIN
+	             UPDATE ort SET v = v + 1 WHERE id = 7;
+	             SELECT ctid INTO c FROM ort WHERE id = 7;
+	             n := (c::text::point)[0]::bigint * 291 + (c::text::point)[1]::bigint - 1;
+	             IF pgcolumnar.row_tid(n) <> c THEN RAISE EXCEPTION 'row number of % not found', c USING ERRCODE = 'XX000'; END IF;
+	             TRUNCATE ort;
+	             INSERT INTO ort SELECT g, g FROM generate_series(1, n - 1) g UNION ALL SELECT 1, 0;
+	           END \$\$; COMMIT;")|$(rowk ort 7)" "23505|1:7"
+
+# The memo set lives in the transaction's memory. A session's next transaction that
+# updates a unique-indexed table must start a set of its own, not reuse the freed one.
+fresh orx pgcolumnar
+check "a session's second transaction that updates a row of a table with a unique index commits, as its first did" \
+	"$(txn_of "BEGIN; UPDATE orx SET v = v + 1 WHERE id = 7; COMMIT; BEGIN; UPDATE orx SET v = v + 1 WHERE id = 8; COMMIT; UPDATE orx SET v = v + 1 WHERE id IN (9, 10);")|$(rowk orx 7)|$(rowk orx 8)|$(rowk orx 10)" "ok|1:8|1:9|1:11"
+
 check "premise (#2446): each UPDATE above waited for the open rewrite's session before it ended" \
 	"$(grep -c '^1$' "$OR_WAITS")/$(grep -c . "$OR_WAITS")" "8/8"
 
