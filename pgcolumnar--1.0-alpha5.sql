@@ -4104,3 +4104,14 @@ CREATE FUNCTION pgcolumnar.row_lock_mark_usage(OUT entries_in_use bigint,
 
 COMMENT ON FUNCTION pgcolumnar.row_lock_mark_usage()
 	IS 'the shared table of unflushed row marks: entries in use now, and how many times a writer found it full and flushed its marks instead (#2095)';
+
+CREATE FUNCTION pgcolumnar.row_lock_holder_usage(OUT relations_counted bigint,
+												 OUT overflow bigint,
+												 OUT fast_writes bigint,
+												 OUT prepared_entries bigint)
+	RETURNS record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_row_lock_holder_usage';
+
+COMMENT ON FUNCTION pgcolumnar.row_lock_holder_usage()
+	IS 'the shared holder count: relations with a row-lock holder now, holders past the table, rows written without the row-lock test since start, and prepared transactions it keeps (#2095)';

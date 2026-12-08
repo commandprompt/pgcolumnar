@@ -19,14 +19,18 @@ extern int	pgcolumnar_row_lock_marks;
 
 extern void PgColumnarRowMarkInit(void);
 extern bool PgColumnarRowMarkAvailable(void);
+extern int	pgcolumnar_row_lock_count_entries;
 extern bool PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
-									 TransactionId *owner);
+									 TransactionId *owner, Oid relid, bool *holders);
+extern void PgColumnarRowCountRaise(Oid relid);
+extern void PgColumnarRowCountBeforeWrite(void);
+extern void PgColumnarRowCountFastWrite(void);
 extern void PgColumnarRowMarkCountOverflow(void);
 extern void PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid);
 extern bool PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,
 									TransactionId *xid, uint8 *kind,
 									uint64 *forward);
 extern bool PgColumnarRowMarkSetForward(uint64 storageId, uint64 rowNumber,
-										uint64 forward);
+										uint64 forward, Oid relid, bool *holders);
 
 #endif							/* COLUMNAR_ROW_MARK_H */

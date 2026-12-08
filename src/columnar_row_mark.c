@@ -37,6 +37,17 @@
 #include "funcapi.h"
 #include "miscadmin.h"
 #include "port/atomics.h"
+#include "access/twophase.h"
+#include "storage/lock.h"
+#include "utils/memutils.h"
+#include "columnar.h"
+#include "storage/proc.h"
+
+#if PG_VERSION_NUM >= 170000
+#define PGC_MY_LXID (MyProc->vxid.lxid)
+#else
+#define PGC_MY_LXID (MyProc->lxid)
+#endif
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/procarray.h"
@@ -49,6 +60,37 @@
 #include "columnar_row_mark.h"
 
 int			pgcolumnar_row_lock_marks = 65536;
+int			pgcolumnar_row_lock_count_entries = 1024;
+
+/*
+ * The holder count (#2095 step 4d, design section 7). For each relation, how many
+ * transactions have taken a row tag or gate lock on it, raised once per transaction
+ * before the first one is taken and lowered only at top-level end. A writer reads it
+ * in the hold that publishes its mark, under RowMarks->lock, like the raise: a count
+ * of 0 there means every later locker will read the mark.
+ */
+typedef struct RowCountKey
+{
+	Oid			dbid;
+	Oid			relid;
+} RowCountKey;
+
+typedef struct RowCountEntry
+{
+	RowCountKey key;
+	int64		count;
+} RowCountEntry;
+
+/* a prepared transaction's counts, kept raised until its xid ends */
+#define ROW_COUNT_PREPARED_RELS 8
+typedef struct RowCountPrepared
+{
+	TransactionId xid;			/* Invalid: a free slot */
+	Oid			dbid;
+	bool		all;			/* it raised the overflow count */
+	int			nrels;
+	Oid			relids[ROW_COUNT_PREPARED_RELS];
+} RowCountPrepared;
 
 typedef struct RowMarkKey
 {
@@ -71,6 +113,14 @@ typedef struct RowMarkShared
 	LWLock	   *lock;
 	int64		inUse;			/* under lock */
 	pg_atomic_uint64 overflows;
+	/* the holder count, all under lock (step 4d) */
+	int64		countInUse;		/* relations with an entry */
+	int64		countOverflow;	/* holders whose entry the table refused */
+	bool		recoveredScanned;	/* recovered prepared transactions are counted */
+	int			nPrepared;		/* used slots of prepared[] */
+	int			maxPrepared;
+	pg_atomic_uint64 fastWrites;	/* rows written without the tag test */
+	RowCountPrepared prepared[FLEXIBLE_ARRAY_MEMBER];
 } RowMarkShared;
 
 /* a mark this backend published and has not removed yet */
@@ -84,6 +134,20 @@ typedef struct LocalMark
 
 static RowMarkShared *RowMarks = NULL;
 static HTAB *RowMarkTable = NULL;
+static HTAB *RowCountTable = NULL;
+
+/* the relations this transaction counted; in TopTransactionContext (LISTSUBCTX) */
+static Oid *countedRels = NULL;
+static int	nCounted = 0;
+static int	maxCounted = 0;
+static bool countedOverflow = false;
+static LocalTransactionId countedLxid = InvalidLocalTransactionId;
+static bool countExitRegistered = false;
+static void row_count_shmem_exit(int code, Datum arg);
+
+/* the command whose writes last swept the prepared slots */
+static LocalTransactionId sweptLxid = InvalidLocalTransactionId;
+static CommandId sweptCid = InvalidCommandId;
 static shmem_request_hook_type prev_shmem_request_hook = NULL;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 
@@ -91,12 +155,29 @@ static LocalMark *Locals = NULL;
 static int	nLocals = 0;
 static int	maxLocals = 0;
 
+/* room for every prepared transaction twice: ended ones wait for a sweep */
+static int
+row_count_max_prepared(void)
+{
+	return 2 * max_prepared_xacts + 1;
+}
+
+static Size
+row_mark_shared_size(void)
+{
+	return add_size(offsetof(RowMarkShared, prepared),
+					mul_size(sizeof(RowCountPrepared), row_count_max_prepared()));
+}
+
 static Size
 row_mark_size(void)
 {
-	return add_size(MAXALIGN(sizeof(RowMarkShared)),
-					hash_estimate_size(pgcolumnar_row_lock_marks,
-									   sizeof(RowMarkEntry)));
+	Size		sz = MAXALIGN(row_mark_shared_size());
+
+	sz = add_size(sz, hash_estimate_size(pgcolumnar_row_lock_marks,
+										 sizeof(RowMarkEntry)));
+	return add_size(sz, hash_estimate_size(pgcolumnar_row_lock_count_entries,
+											sizeof(RowCountEntry)));
 }
 
 static void
@@ -118,12 +199,20 @@ row_mark_shmem_startup(void)
 		prev_shmem_startup_hook();
 
 	LWLockAcquire(AddinShmemInitLock, LW_EXCLUSIVE);
-	RowMarks = ShmemInitStruct("pgcolumnar row marks", sizeof(RowMarkShared), &found);
+	RowMarks = ShmemInitStruct("pgcolumnar row marks", row_mark_shared_size(), &found);
 	if (!found)
 	{
 		RowMarks->lock = &(GetNamedLWLockTranche("pgcolumnar row marks"))->lock;
 		RowMarks->inUse = 0;
 		pg_atomic_init_u64(&RowMarks->overflows, 0);
+		RowMarks->countInUse = 0;
+		RowMarks->countOverflow = 0;
+		RowMarks->recoveredScanned = false;
+		RowMarks->nPrepared = 0;
+		RowMarks->maxPrepared = row_count_max_prepared();
+		pg_atomic_init_u64(&RowMarks->fastWrites, 0);
+		memset(RowMarks->prepared, 0,
+			   sizeof(RowCountPrepared) * RowMarks->maxPrepared);
 	}
 	memset(&info, 0, sizeof(info));
 	info.keysize = sizeof(RowMarkKey);
@@ -138,6 +227,19 @@ row_mark_shmem_startup(void)
 								 pgcolumnar_row_lock_marks,
 								 pgcolumnar_row_lock_marks,
 								 &info, HASH_ELEM | HASH_BLOBS);
+#endif
+	memset(&info, 0, sizeof(info));
+	info.keysize = sizeof(RowCountKey);
+	info.entrysize = sizeof(RowCountEntry);
+#if PG_VERSION_NUM >= 190000
+	RowCountTable = ShmemInitHash("pgcolumnar row holder count",
+								  pgcolumnar_row_lock_count_entries,
+								  &info, HASH_ELEM | HASH_BLOBS);
+#else
+	RowCountTable = ShmemInitHash("pgcolumnar row holder count",
+								  pgcolumnar_row_lock_count_entries,
+								  pgcolumnar_row_lock_count_entries,
+								  &info, HASH_ELEM | HASH_BLOBS);
 #endif
 	LWLockRelease(AddinShmemInitLock);
 }
@@ -218,6 +320,378 @@ row_mark_forget(bool byStorage, uint64 storageId, bool bySubid,
 	nLocals = kept;
 }
 
+
+/* ---------------------------------------------------------------------------
+ * The holder count (#2095 step 4d)
+ * ---------------------------------------------------------------------------
+ */
+
+static void
+row_count_key(RowCountKey *key, Oid dbid, Oid relid)
+{
+	memset(key, 0, sizeof(*key));
+	key->dbid = dbid;
+	key->relid = relid;
+}
+
+/* may a transaction hold a row tag or gate lock on relid? Under the lock. */
+static bool
+row_count_holders_locked(Oid relid)
+{
+	RowCountKey key;
+	RowCountEntry *e;
+
+	if (RowMarks->countOverflow > 0 || !RowMarks->recoveredScanned)
+		return true;
+	row_count_key(&key, MyDatabaseId, relid);
+	e = (RowCountEntry *) hash_search(RowCountTable, &key, HASH_FIND, NULL);
+	return e != NULL && e->count > 0;
+}
+
+/* lower relid's count by one, removing the entry at 0 (NOREMOVEZERO). Under the lock. */
+static void
+row_count_lower_locked(Oid dbid, Oid relid)
+{
+	RowCountKey key;
+	RowCountEntry *e;
+
+	row_count_key(&key, dbid, relid);
+	e = (RowCountEntry *) hash_search(RowCountTable, &key, HASH_FIND, NULL);
+	if (e == NULL)
+		return;
+	if (--e->count <= 0)
+	{
+		(void) hash_search(RowCountTable, &key, HASH_REMOVE, NULL);
+		RowMarks->countInUse--;
+	}
+}
+
+static void
+row_count_forget_local(void)
+{
+	countedRels = NULL;			/* TopTransactionContext frees the array */
+	nCounted = 0;
+	maxCounted = 0;
+	countedOverflow = false;
+	countedLxid = InvalidLocalTransactionId;
+}
+
+/*
+ * PgColumnarRowCountRaise
+ *		A locker is about to take its first row tag or gate lock on relid in this
+ *		transaction. Raise the count first, so that holding a tag always means the
+ *		count is raised. If the table is full, raise the overflow count instead,
+ *		which every writer reads as "holders exist" (COUNTFULLZERO).
+ */
+void
+PgColumnarRowCountRaise(Oid relid)
+{
+	RowCountKey key;
+	RowCountEntry *e;
+	bool		found;
+	int			i;
+
+	if (RowMarks == NULL)
+		return;
+	if (!countExitRegistered)
+	{
+		before_shmem_exit(row_count_shmem_exit, (Datum) 0);
+		countExitRegistered = true;
+	}
+	if (countedLxid != PGC_MY_LXID)
+		row_count_forget_local();
+	if (countedOverflow)
+		return;					/* the overflow count covers every relation */
+	for (i = 0; i < nCounted; i++)
+		if (countedRels[i] == relid)
+			return;
+
+	if (nCounted == maxCounted)
+	{
+		int			n = maxCounted == 0 ? 8 : maxCounted * 2;
+
+		countedRels = countedRels == NULL
+			? MemoryContextAlloc(TopTransactionContext, sizeof(Oid) * n)
+			: repalloc(countedRels, sizeof(Oid) * n);
+		maxCounted = n;
+	}
+
+	row_count_key(&key, MyDatabaseId, relid);
+	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
+	e = (RowCountEntry *) hash_search(RowCountTable, &key, HASH_FIND, NULL);
+	if (e == NULL && RowMarks->countInUse < pgcolumnar_row_lock_count_entries)
+	{
+		e = (RowCountEntry *) hash_search(RowCountTable, &key, HASH_ENTER_NULL, &found);
+		if (e != NULL)
+		{
+			e->count = 0;
+			RowMarks->countInUse++;
+		}
+	}
+	if (e != NULL)
+	{
+		e->count++;
+		countedRels[nCounted++] = relid;
+	}
+	else
+	{
+		RowMarks->countOverflow++;
+		countedOverflow = true;
+	}
+	LWLockRelease(RowMarks->lock);
+	countedLxid = PGC_MY_LXID;
+}
+
+/* top-level COMMIT or ABORT: lower what this transaction raised */
+static void
+row_count_xact_end(void)
+{
+	int			i;
+
+	if (RowMarks == NULL || countedLxid != PGC_MY_LXID ||
+		(nCounted == 0 && !countedOverflow))
+	{
+		row_count_forget_local();
+		return;
+	}
+	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
+	for (i = 0; i < nCounted; i++)
+		row_count_lower_locked(MyDatabaseId, countedRels[i]);
+	if (countedOverflow)
+		RowMarks->countOverflow--;
+	LWLockRelease(RowMarks->lock);
+	row_count_forget_local();
+}
+
+/*
+ * The transaction prepares (PREPDEC). Its counts stay raised: record its xid and
+ * relations in a slot, so a sweep can lower them once the xid ends. Past
+ * ROW_COUNT_PREPARED_RELS relations, the slot raises the overflow count instead,
+ * in the same hold, so no count reads 0 in between.
+ */
+static void
+row_count_prepare(void)
+{
+	TransactionId xid;
+	RowCountPrepared *slot = NULL;
+	int			i;
+
+	if (RowMarks == NULL || countedLxid != PGC_MY_LXID ||
+		(nCounted == 0 && !countedOverflow))
+	{
+		row_count_forget_local();
+		return;
+	}
+	xid = GetTopTransactionId();	/* PrepareTransaction assigned it first */
+
+	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
+	for (i = 0; i < RowMarks->maxPrepared && slot == NULL; i++)
+		if (!TransactionIdIsValid(RowMarks->prepared[i].xid))
+			slot = &RowMarks->prepared[i];
+	if (slot == NULL)
+	{
+		/*
+		 * Every slot holds a prepared transaction not swept yet. Keep the counts
+		 * raised for good, which only costs the fast path, and say so.
+		 */
+		LWLockRelease(RowMarks->lock);
+		ereport(WARNING,
+				(errmsg("columnar: no slot to record a prepared transaction's row-lock count"),
+				 errdetail("Writers of the tables it locked use the slow path until the server restarts.")));
+		row_count_forget_local();
+		return;
+	}
+	slot->xid = xid;
+	slot->dbid = MyDatabaseId;
+	slot->all = countedOverflow;
+	slot->nrels = 0;
+	for (i = 0; i < nCounted; i++)
+	{
+		if (slot->nrels < ROW_COUNT_PREPARED_RELS)
+			slot->relids[slot->nrels++] = countedRels[i];
+		else
+		{
+			if (!slot->all)
+			{
+				RowMarks->countOverflow++;
+				slot->all = true;
+			}
+			row_count_lower_locked(MyDatabaseId, countedRels[i]);
+		}
+	}
+	RowMarks->nPrepared++;
+	LWLockRelease(RowMarks->lock);
+	row_count_forget_local();
+}
+
+/* lower the counts of a prepared slot whose xid has ended; under the lock */
+static void
+row_count_release_slot_locked(RowCountPrepared *slot)
+{
+	int			i;
+
+	for (i = 0; i < slot->nrels; i++)
+		row_count_lower_locked(slot->dbid, slot->relids[i]);
+	if (slot->all)
+		RowMarks->countOverflow--;
+	memset(slot, 0, sizeof(*slot));
+	RowMarks->nPrepared--;
+}
+
+/*
+ * After a restart the prepared transactions hold their row tags again, through
+ * lock_twophase_recover, but the count is new. Until one writer has scanned for
+ * them, every writer takes the slow path. The scan runs outside the mark lock;
+ * each recovered holder gets a slot that raises the overflow count, which stays
+ * until its xid ends (NORECOVERSCAN). Two first writers may race: a xid already
+ * in a slot is not added twice.
+ */
+static void
+row_count_recovered_scan(void)
+{
+	LockData   *ld = GetLockStatusData();
+	TransactionId *xids = palloc(sizeof(TransactionId) * Max(ld->nelements, 1));
+	int			nxids = 0;
+	int			i;
+	int			j;
+
+	for (i = 0; i < ld->nelements; i++)
+	{
+		LockInstanceData *li = &ld->locks[i];
+		VirtualTransactionId vxid;
+
+		if (li->locktag.locktag_type != LOCKTAG_ADVISORY ||
+			(li->locktag.locktag_field4 != PGCOLUMNAR_LOCKCLASS_ROW_TAG &&
+			 li->locktag.locktag_field4 != PGCOLUMNAR_LOCKCLASS_ROW_GATE) ||
+			li->holdMask == 0 || li->pid != 0)
+			continue;
+#if PG_VERSION_NUM >= 170000
+		vxid = li->vxid;
+#else
+		vxid.backendId = li->backend;
+		vxid.localTransactionId = li->lxid;
+#endif
+		if (!VirtualTransactionIdIsRecoveredPreparedXact(vxid))
+			continue;			/* prepared in this run: counted at PREPARE */
+		for (j = 0; j < nxids; j++)
+			if (xids[j] == (TransactionId) vxid.localTransactionId)
+				break;
+		if (j == nxids)
+			xids[nxids++] = (TransactionId) vxid.localTransactionId;
+	}
+
+	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
+	if (!RowMarks->recoveredScanned)
+	{
+		for (j = 0; j < nxids; j++)
+		{
+			RowCountPrepared *slot = NULL;
+			bool		have = false;
+
+			for (i = 0; i < RowMarks->maxPrepared; i++)
+			{
+				if (TransactionIdEquals(RowMarks->prepared[i].xid, xids[j]))
+					have = true;
+				else if (slot == NULL && !TransactionIdIsValid(RowMarks->prepared[i].xid))
+					slot = &RowMarks->prepared[i];
+			}
+			if (have)
+				continue;
+			RowMarks->countOverflow++;
+			if (slot == NULL)
+				continue;		/* kept raised for good: only the fast path is lost */
+			slot->xid = xids[j];
+			slot->dbid = InvalidOid;
+			slot->all = true;
+			slot->nrels = 0;
+			RowMarks->nPrepared++;
+		}
+		RowMarks->recoveredScanned = true;
+	}
+	LWLockRelease(RowMarks->lock);
+	pfree(xids);
+}
+
+/*
+ * PgColumnarRowCountBeforeWrite
+ *		A writer is about to publish a mark. Once per command: count recovered
+ *		prepared transactions if no one has yet, and lower the counts of prepared
+ *		transactions that have ended. Each xid is tested outside the mark lock
+ *		(PREPINPROGRESS); only the lowering takes it, in a short hold.
+ */
+void
+PgColumnarRowCountBeforeWrite(void)
+{
+	TransactionId ended[64];
+	int			nended = 0;
+	bool		scanned;
+	int			nprep;
+	int			i;
+
+	if (RowMarks == NULL)
+		return;
+	if (sweptLxid == PGC_MY_LXID && sweptCid == GetCurrentCommandId(false))
+		return;
+	sweptLxid = PGC_MY_LXID;
+	sweptCid = GetCurrentCommandId(false);
+
+	LWLockAcquire(RowMarks->lock, LW_SHARED);
+	scanned = RowMarks->recoveredScanned;
+	nprep = RowMarks->nPrepared;
+	LWLockRelease(RowMarks->lock);
+	if (!scanned)
+		row_count_recovered_scan();
+	if (nprep == 0)
+		return;
+
+	{
+		TransactionId *xids = palloc(sizeof(TransactionId) * RowMarks->maxPrepared);
+		int			n = 0;
+
+		LWLockAcquire(RowMarks->lock, LW_SHARED);
+		for (i = 0; i < RowMarks->maxPrepared; i++)
+			if (TransactionIdIsValid(RowMarks->prepared[i].xid))
+				xids[n++] = RowMarks->prepared[i].xid;
+		LWLockRelease(RowMarks->lock);
+		for (i = 0; i < n && nended < lengthof(ended); i++)
+			if (!TransactionIdIsInProgress(xids[i]))
+				ended[nended++] = xids[i];
+		pfree(xids);
+	}
+	if (nended == 0)
+		return;
+
+	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
+	for (i = 0; i < RowMarks->maxPrepared; i++)
+	{
+		int			j;
+
+		for (j = 0; j < nended; j++)
+			if (TransactionIdEquals(RowMarks->prepared[i].xid, ended[j]))
+			{
+				row_count_release_slot_locked(&RowMarks->prepared[i]);
+				break;
+			}
+	}
+	LWLockRelease(RowMarks->lock);
+}
+
+/* a writer wrote a row without the tag test */
+void
+PgColumnarRowCountFastWrite(void)
+{
+	if (RowMarks != NULL)
+		pg_atomic_fetch_add_u64(&RowMarks->fastWrites, 1);
+}
+
+/* a backend that exits inside a transaction lowers what it raised */
+static void
+row_count_shmem_exit(int code, Datum arg)
+{
+	if (RowMarks != NULL && countedLxid == PGC_MY_LXID)
+		row_count_xact_end();
+}
+
 static void
 row_mark_xact_callback(XactEvent event, void *arg)
 {
@@ -225,9 +699,15 @@ row_mark_xact_callback(XactEvent event, void *arg)
 	{
 		case XACT_EVENT_COMMIT:
 		case XACT_EVENT_ABORT:
-		case XACT_EVENT_PREPARE:
 		case XACT_EVENT_PARALLEL_COMMIT:
 		case XACT_EVENT_PARALLEL_ABORT:
+			row_mark_forget(false, 0, false, InvalidSubTransactionId);
+			row_count_xact_end();
+			break;
+		case XACT_EVENT_PRE_PREPARE:
+			row_count_prepare();
+			break;
+		case XACT_EVENT_PREPARE:
 			row_mark_forget(false, 0, false, InvalidSubTransactionId);
 			break;
 		default:
@@ -269,6 +749,15 @@ PgColumnarRowMarkInit(void)
 							0,
 							NULL, NULL, NULL);
 
+	DefineCustomIntVariable("pgcolumnar.row_lock_count_entries",
+							"Relations the shared holder count tracks (#2095 step 4d).",
+							"Past it, a locker raises one overflow count that sends every writer to the slow path until it ends.",
+							&pgcolumnar_row_lock_count_entries,
+							1024, 1, INT_MAX / 2,
+							PGC_POSTMASTER,
+							0,
+							NULL, NULL, NULL);
+
 	RegisterXactCallback(row_mark_xact_callback, NULL);
 	RegisterSubXactCallback(row_mark_subxact_callback, NULL);
 
@@ -294,7 +783,7 @@ PgColumnarRowMarkAvailable(void)
  */
 bool
 PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
-						 TransactionId *owner)
+						 TransactionId *owner, Oid relid, bool *holders)
 {
 	TransactionId xid;
 	RowMarkKey	key;
@@ -302,6 +791,7 @@ PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
 	bool		found;
 
 	*owner = InvalidTransactionId;
+	*holders = true;
 	if (RowMarks == NULL)
 		return true;
 
@@ -320,6 +810,8 @@ PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
 	}
 
 	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
+	/* the count, read in the hold that publishes (COUNTBEFOREPUB) */
+	*holders = row_count_holders_locked(relid);
 	e = (RowMarkEntry *) hash_search(RowMarkTable, &key, HASH_FIND, NULL);
 	if (e == NULL)
 	{
@@ -422,16 +914,20 @@ PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,
  *		because the table was full and the mark went straight to the catalog.
  */
 bool
-PgColumnarRowMarkSetForward(uint64 storageId, uint64 rowNumber, uint64 forward)
+PgColumnarRowMarkSetForward(uint64 storageId, uint64 rowNumber, uint64 forward,
+							Oid relid, bool *holders)
 {
 	RowMarkKey	key;
 	RowMarkEntry *e;
 	bool		found = false;
 
+	*holders = true;
 	if (RowMarks == NULL)
 		return false;
 	row_mark_key(&key, storageId, rowNumber);
 	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
+	/* read again with the pointer: a locker that raised since gets captured (NOREREAD) */
+	*holders = row_count_holders_locked(relid);
 	e = (RowMarkEntry *) hash_search(RowMarkTable, &key, HASH_FIND, NULL);
 	if (e != NULL && TransactionIdEquals(e->xid, GetCurrentTransactionIdIfAny()))
 	{
@@ -440,6 +936,37 @@ PgColumnarRowMarkSetForward(uint64 storageId, uint64 rowNumber, uint64 forward)
 	}
 	LWLockRelease(RowMarks->lock);
 	return found;
+}
+
+PG_FUNCTION_INFO_V1(pgcolumnar_row_lock_holder_usage);
+
+/*
+ * pgcolumnar.row_lock_holder_usage(): relations_counted, overflow, fast_writes,
+ * prepared_entries (#2095 step 4d)
+ */
+Datum
+pgcolumnar_row_lock_holder_usage(PG_FUNCTION_ARGS)
+{
+	TupleDesc	tupdesc;
+	Datum		values[4];
+	bool		nulls[4] = {false, false, false, false};
+
+	if (RowMarks == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("columnar: the shared table of row marks is not loaded"),
+				 errhint("Add pgcolumnar to shared_preload_libraries and restart the server.")));
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+
+	LWLockAcquire(RowMarks->lock, LW_SHARED);
+	values[0] = Int64GetDatum(RowMarks->countInUse);
+	values[1] = Int64GetDatum(RowMarks->countOverflow);
+	values[3] = Int64GetDatum((int64) RowMarks->nPrepared);
+	LWLockRelease(RowMarks->lock);
+	values[2] = Int64GetDatum((int64) pg_atomic_read_u64(&RowMarks->fastWrites));
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
 
 PG_FUNCTION_INFO_V1(pgcolumnar_row_lock_mark_usage);

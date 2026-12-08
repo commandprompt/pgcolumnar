@@ -86,6 +86,7 @@
 #include "utils/snapmgr.h"
 
 #include "columnar_delete_vector.h"
+#include "columnar_row_mark.h"
 
 /*
  * GUCs. enable_row_update_lock is USERSET so a session can turn the serialization
@@ -734,6 +735,13 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 	 */
 	Assert(InterruptHoldoffCount == 0);
 	*fresh = false;
+
+	/*
+	 * Step 4d: raise the holder count before any tag or gate is taken, so a
+	 * writer that reads 0 knows no tag of this relation exists yet, and every
+	 * later locker reads the writer's mark (COUNTAFTERREAD).
+	 */
+	PgColumnarRowCountRaise(RelationGetRelid(rel));
 
 	/* a tag this transaction already holds in this mode needs nothing more */
 #if PG_VERSION_NUM >= 170000

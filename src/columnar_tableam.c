@@ -3589,14 +3589,15 @@ pgcolumnar_capture_holders(Relation rel, uint64 storageId, uint64 oldRowNumber,
  */
 static bool
 pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
-						ItemPointer tid, XLTW_Oper oper)
+						ItemPointer tid, XLTW_Oper oper, bool *holders)
 {
 	TransactionId owner;
 
+	PgColumnarRowCountBeforeWrite();
 	for (;;)
 	{
 		if (PgColumnarRowMarkPublish(PgColumnarStorageId(rel), rowNumber, kind,
-									 &owner))
+									 &owner, RelationGetRelid(rel), holders))
 			return true;
 		if (!TransactionIdIsValid(owner))
 			break;				/* the table is full */
@@ -3613,6 +3614,8 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
 	}
+	/* a mark in the catalog: the holders are not known, so test as before */
+	*holders = true;
 	PgColumnarFlushDeleteVectorForRelation(rel);
 	PgColumnarRowMarkCountOverflow();
 	return false;
@@ -3629,6 +3632,7 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 {
 	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
 	TM_Result	conflict;
+	bool		holders = true;
 
 	pgcolumnar_flush_if_buffered(rel, rowNumber);
 
@@ -3661,7 +3665,18 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		PgColumnarMarkRowDeleted(rel, rowNumber, cid, kind);
 
 		/* #2095: mark and publish first, then wait for the row's lockers (section 4) */
-		pgcolumnar_publish_mark(rel, rowNumber, kind, tid, XLTW_Delete);
+		pgcolumnar_publish_mark(rel, rowNumber, kind, tid, XLTW_Delete, &holders);
+	}
+
+	/*
+	 * Step 4d: no transaction held a row lock on this relation when the mark
+	 * was published, so there is no tag to test and no carried holder to wait
+	 * for. Every later locker reads the mark.
+	 */
+	if (!holders)
+	{
+		PgColumnarRowCountFastWrite();
+		return TM_Ok;
 	}
 	PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
 	pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), rowNumber, snapshot,
@@ -3690,6 +3705,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	TransactionId *holders = NULL;
 	int			nholders = 0;
 	bool		published;
+	bool		holders4d = true;
 
 	pgcolumnar_flush_if_buffered(rel, oldRowNumber);
 
@@ -3734,15 +3750,18 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 
 	/* mark and publish first, then wait for the row's lockers (section 4) */
 	published = pgcolumnar_publish_mark(rel, oldRowNumber, markKind, otid,
-											XLTW_Update);
-	PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
+											XLTW_Update, &holders4d);
+	if (holders4d)
+		PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
+	else
+		PgColumnarRowCountFastWrite();	/* step 4d: no tag to test */
 
 	/*
 	 * Section 6: a key UPDATE also waits for the KeyShare holders carried to
 	 * this row. A non-key UPDATE carries them to the new version, below, once
 	 * it has a row number.
 	 */
-	if (keyUpdate)
+	if (keyUpdate && holders4d)
 		pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), oldRowNumber,
 								snapshot, otid, XLTW_Update);
 
@@ -3766,13 +3785,26 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	 */
 	if (!keyUpdate && PgColumnarRowForwardPresent())
 	{
+		bool		captureNeeded = true;
+
+		/*
+		 * Step 4d: the pointer and its row_forward row are written whatever
+		 * the count (parity), so a locker that comes later follows them. The
+		 * count is read again with the pointer: a locker that raised it since
+		 * the publish may hold a tag now, and is captured (NOREREAD).
+		 */
 		PgColumnarMarkRowForward(rel, oldRowNumber, rowNumber);
 		if (!published ||
 			!PgColumnarRowMarkSetForward(PgColumnarStorageId(rel), oldRowNumber,
-										 rowNumber))
+										 rowNumber, RelationGetRelid(rel),
+										 &captureNeeded))
+		{
 			PgColumnarFlushDeleteVectorForRelation(rel);
-		nholders = pgcolumnar_capture_holders(rel, PgColumnarStorageId(rel),
-											  oldRowNumber, snapshot, &holders);
+			captureNeeded = true;
+		}
+		if (captureNeeded)
+			nholders = pgcolumnar_capture_holders(rel, PgColumnarStorageId(rel),
+												  oldRowNumber, snapshot, &holders);
 	}
 
 	/* the carried record: the old row's KeyShare holders now guard this one */
