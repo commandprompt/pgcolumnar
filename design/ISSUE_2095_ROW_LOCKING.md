@@ -353,6 +353,89 @@ could cost O(N × updated rows). Two cases, against today's bitmap-only flush:
 UPDATE. If the first grows quadratically, the forward pointers move to a side
 table keyed by (storage id, row number), like `row_lock_record`.
 
+### Step 4d: the holder count (proposed, for review)
+
+A writer that finds no row-tag holder on its table skips the gate and tag
+tests, the capture and the pointer. The count must never read 0 while a holder
+exists. These rules follow OffgridwithJD's five conditions and its two points
+from the step 4 review.
+
+- **What is counted, and where.** The count is of transactions that hold any
+  row tag or gate lock on a relation, in any mode. It is keyed by (database
+  oid, relation oid), not by storage. A rewrite, `TRUNCATE` or `VACUUM FULL`
+  gives the table a new storage id but keeps its oid, so the count survives
+  them (condition 4). The entries are a fixed hash in the mark table's shared
+  memory, under its LWLock.
+- **The order (condition 1).** A locker raises the count in an exclusive hold
+  of that lock before the hold in which it reads the marks. A writer reads the
+  count in the same exclusive hold in which it publishes its mark. So either
+  the locker raised first and the writer sees it, or the writer published
+  first and the locker sees the mark. No barrier reasoning is needed.
+- **Once per transaction.** Each backend keeps a local list of the relations
+  it has counted in its top transaction, so a relation is counted once.
+  An escalating locker counts before it takes the gate.
+- **When it falls (condition 2).** Only at top transaction end, in the xact
+  callback, for commit and abort. A subtransaction abort releases its tags but
+  never lowers the count. That over-counts until the top transaction ends,
+  which costs a false skip of the fast path, never a missed conflict.
+- **A refused entry (condition 3).** If the hash is full, the locker raises a
+  global overflow count instead and remembers that it did. Every writer reads
+  a non-zero overflow as "holders exist". The locker lowers it at its end.
+- **A backend that dies (condition 5).** A backend killed by a signal makes the
+  postmaster reinitialise shared memory, so its counts go with it. A FATAL
+  exit still aborts its transaction, so the callback runs. A
+  `before_shmem_exit` hook lowers anything left, as a last guard.
+- **The skipped state (point 1).** The shared mark entry gets a state: pending
+  or skipped. A writer that reads 0 sets skipped in the same hold as it
+  publishes. A KeyShare locker that finds an open non-key mark marked skipped
+  waits for the writer, as agreed. A pending mark means the writer read a
+  non-zero count, so it will set the pointer and capture after this locker's
+  tag. The flushed form needs no state. A writer that did not skip set its
+  pointer before the flush. So a flushed open mark with no pointer row is
+  either skipped or a mark the shared table refused. The locker waits for it
+  in both cases.
+- **Prepared transactions (point 2).** At PREPARE the backend does not lower
+  its counts. It moves them to a shared array of (relation oid, xid) entries,
+  one per prepared transaction, with up to 8 relations each. Past 8, the
+  entry covers every relation. The array has `max_prepared_transactions`
+  entries, so it never refuses one. An entry counts while its xid is in
+  progress. The sweep, or a writer that finds only prepared entries, removes
+  the ones whose xid has ended. So the count falls when `COMMIT PREPARED` or
+  `ROLLBACK PREPARED` ends the transaction, whichever backend runs it.
+- **Recovered prepared transactions (point 2).** After a restart, shared memory
+  is new, but `lock_twophase_recover` takes the tags again. A flag in shared
+  memory starts unset, and until it is set every writer takes the slow path.
+  The first writer reads `GetLockStatusData` once, before it takes the mark
+  table's lock. Each row tag or gate lock held by a recovered prepared
+  transaction adds an entry for every relation, with that xid. Then it sets
+  the flag. No recovered transaction can appear later.
+- **The tester's carried record.** A writer may skip `pgcolumnar_wait_carried`
+  when the count is 0. Every holder in a record took a tag on this relation.
+  So it is counted until it ends, prepared or not.
+
+**Arms.**
+- The fast path: a writer on a table no transaction has locked takes no row
+  tag or gate lock. A lock counter in the usage function shows it.
+- The false wait: a KeyShare locker that arrives after a skipped writer waits,
+  then gets the row once the writer commits.
+- A prepared locker, idle and then gone, still makes a later writer of the
+  table take the slow path. So does a recovered one, after a restart.
+- A count raised before a rewrite still holds after it.
+
+**Mutants.**
+
+| mutant | what it breaks |
+|---|---|
+| COUNTAFTERREAD | the locker raises the count after reading the marks |
+| EARLYDEC | the count falls at a subtransaction abort |
+| COUNTFULLZERO | a refused entry reads as 0 |
+| NOCARRYCOUNT | the count is keyed by storage, so a rewrite resets it |
+| SKIPNOSTATE | a skipped writer leaves its mark pending |
+| PREPDEC | the count falls at PREPARE |
+| NORECOVERSCAN | the recovered-prepared scan is skipped |
+
+COUNTAFTERREAD and SKIPNOSTATE may need a hold point, as PTRAFTERCAP did.
+
 ## 8. Online rewrites skip pinned groups (B1, R3)
 
 `compact_rewrite`, `recluster`, `merge_small_groups`, `expire`, `compact` and
