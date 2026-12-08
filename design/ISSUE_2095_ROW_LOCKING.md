@@ -312,14 +312,17 @@ step 7 (P2): between steps, row locks and upserts give results that today's
    the gate and the tag (D1), every UPDATE as a key UPDATE until step 4. Live
    rows only: a row with any mark still raises 0A000. Upsert of a live row
    starts working here. Green: the 4×4 matrix, NOWAIT, SKIP
-   LOCKED, Q8's queue, R1, R2, R3, G1, G2, F, N1, savepoints and 2PC.
+   LOCKED, R1, R2, R3, G1, G2, F, N1, savepoints and 2PC.
 2. **The shared mark table and dirty reads.** The table, its setting and usage
    function, and the flush order. Then the overflow, aborts, the sweep and the
-   preload refusal. Writers publish before they test. Results for marked rows. Green:
-   P's arms, items 1 to 4 and 1b, and B5 and R4's pinned cycles.
+   preload refusal. Writers publish before they test. Results for marked rows,
+   and `TM_Invisible` for a row the command itself changed. Green: P's arms,
+   items 1 to 4 and 1b, B5 and R4's pinned cycles, and the two 21000 arms.
 3. **The storage changes.** The new columns and the record table, DELETE
-   versus UPDATE versus move, and `TM_Invisible` from the command runs. Green:
-   B2, B3, B4 and the three 21000 arms.
+   versus UPDATE versus move. Green: B2, B3, B4 and Q8's queue. Measured on
+   steps 1 and 2: every job is done once, but 7 of 8 workers stop with 40001.
+   A worker that reaches a row another worker deleted and flushed finds no
+   kind, so it cannot tell the DELETE from an UPDATE.
 4. **Key detection and the carried record.** The key cache, K2's
    `key_updated`, the forward pointer and the record. Green: K1, K1′'s READ
    COMMITTED, prepared and two-update arms, K2, and the C4 key-cache arm.
