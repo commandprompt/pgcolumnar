@@ -293,13 +293,15 @@ PgColumnarRowMarkAvailable(void)
  *		storage and calls PgColumnarRowMarkCountOverflow.
  */
 bool
-PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind)
+PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
+						 TransactionId *owner)
 {
 	TransactionId xid;
 	RowMarkKey	key;
 	RowMarkEntry *e;
 	bool		found;
 
+	*owner = InvalidTransactionId;
 	if (RowMarks == NULL)
 		return true;
 
@@ -335,6 +337,19 @@ PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind)
 			return false;
 		}
 		RowMarks->inUse++;
+	}
+	else if (!TransactionIdIsCurrentTransactionId(e->xid) &&
+			 TransactionIdIsInProgress(e->xid))
+	{
+		/*
+		 * Another transaction still writing this row owns the entry (#2095
+		 * review, finding 1). Taking it over would let this transaction's
+		 * rollback remove it, and a locker would then miss the open writer.
+		 * The caller waits on the owner instead, as heap's writer does.
+		 */
+		*owner = e->xid;
+		LWLockRelease(RowMarks->lock);
+		return false;
 	}
 	e->xid = xid;
 	e->kind = kind;

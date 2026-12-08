@@ -19,7 +19,8 @@ extern int	pgcolumnar_row_lock_marks;
 
 extern void PgColumnarRowMarkInit(void);
 extern bool PgColumnarRowMarkAvailable(void);
-extern bool PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind);
+extern bool PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
+									 TransactionId *owner);
 extern void PgColumnarRowMarkCountOverflow(void);
 extern void PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid);
 extern bool PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,

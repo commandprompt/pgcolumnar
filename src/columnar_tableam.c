@@ -3520,8 +3520,28 @@ pgcolumnar_capture_holders(Relation rel, uint64 storageId, uint64 oldRowNumber,
 static bool
 pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind)
 {
-	if (PgColumnarRowMarkPublish(PgColumnarStorageId(rel), rowNumber, kind))
-		return true;
+	TransactionId owner;
+
+	for (;;)
+	{
+		if (PgColumnarRowMarkPublish(PgColumnarStorageId(rel), rowNumber, kind,
+									 &owner))
+			return true;
+		if (!TransactionIdIsValid(owner))
+			break;				/* the table is full */
+
+		/*
+		 * Another writer of this row is still running (#2095 review, finding
+		 * 1). Wait for it, as heap_update does. If it committed, the row has
+		 * a newer version this transaction cannot follow: 40001, as section 1
+		 * gives under READ COMMITTED (#683). If it aborted, publish again.
+		 */
+		XactLockTableWait(owner, rel, NULL, XLTW_Update);
+		if (TransactionIdDidCommit(owner))
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+	}
 	PgColumnarFlushDeleteVectorForRelation(rel);
 	PgColumnarRowMarkCountOverflow();
 	return false;
