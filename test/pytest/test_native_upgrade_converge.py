@@ -278,6 +278,19 @@ def test_the_upgrade_window(window_db, expect):
     expect.text(_refusal(dsn, "SELECT pgcolumnar.vacuum('w')"), "42P01|names-the-update",
                 "in the window, pgcolumnar.vacuum() is refused and names ALTER EXTENSION UPDATE")
     expect.text(rows(), "13334|133346667", "in the window, the refused operations changed nothing")
+    # #2095 review, finding 2: the second write to one group's delete_vector row reads the
+    # kinds stored in it, columns the previous release's catalog does not have
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute("CREATE TABLE w2 (id int, v int) USING pgcolumnar")
+        c.execute("INSERT INTO w2 SELECT g, 0 FROM generate_series(1, 3000) g")
+    dml = _succeeds(dsn, "DELETE FROM w2 WHERE id = 1", "DELETE FROM w2 WHERE id = 2",
+                    "UPDATE w2 SET v = 5 WHERE id = 3")
+    try:
+        after = _one(dsn, "SELECT count(*) || '|' || sum(v) FROM w2")
+    except psycopg.Error as exc:
+        after = exc.sqlstate or type(exc).__name__
+    expect.text(f"{'ok' if dml == 'succeeded' else 'failed'}|{after}", "ok|2998|5",
+                "in the window, two DELETEs and an UPDATE in one row group work")
 
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute("ALTER EXTENSION pgcolumnar UPDATE")

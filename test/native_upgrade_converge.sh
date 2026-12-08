@@ -371,6 +371,14 @@ check "in the window, TRUNCATE is refused and names ALTER EXTENSION UPDATE" \
 check "in the window, pgcolumnar.vacuum() is refused and names ALTER EXTENSION UPDATE" \
 	"$(win_refusal "SELECT pgcolumnar.vacuum('w');")" "42P01|names-the-update"
 check "in the window, the refused operations changed nothing" "$(win_rows)" "13334|133346667"
+# #2095 review, finding 2: the second write to one group's delete_vector row reads the
+# kinds stored in it, columns the previous release's catalog does not have
+P -d "$WIN" -c "CREATE TABLE w2 (id int, v int) USING pgcolumnar;" >/dev/null
+P -d "$WIN" -c "INSERT INTO w2 SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
+win_dml="$(P -d "$WIN" -v ON_ERROR_STOP=1 -c "DELETE FROM w2 WHERE id = 1;" -c "DELETE FROM w2 WHERE id = 2;" \
+	-c "UPDATE w2 SET v = 5 WHERE id = 3;" >/dev/null 2>&1 && echo ok || echo failed)"
+check "in the window, two DELETEs and an UPDATE in one row group work" \
+	"$win_dml|$(P -d "$WIN" -c "SELECT count(*) || '|' || sum(v) FROM w2;" 2>&1)" "ok|2998|5"
 
 P -d "$WIN" -c "ALTER EXTENSION pgcolumnar UPDATE;" >/dev/null
 check "after ALTER EXTENSION UPDATE, the same rows are there" "$(win_rows)" "13334|133346667"
