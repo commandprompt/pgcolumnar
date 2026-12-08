@@ -3841,39 +3841,43 @@ pgcolumnar_store_own_row(Relation rel, ItemPointer tid, TupleTableSlot *slot)
 }
 
 /*
- * pgcolumnar_open_nokey
- *		Is row marked by another transaction's non-key UPDATE that is still in
- *		progress? Then *forward is its new version when the shared table has it,
- *		and 0 when the caller must read the catalog. The slot is scratch space.
+ * pgcolumnar_open_mark
+ *		Is row marked by another transaction that is still in progress? Then
+ *		*xwait is that transaction and *kind its mark's kind (UNKNOWN for a
+ *		flushed mark the catalog stores none for), and *forward the new version
+ *		when the shared table has it, 0 when the caller must read the catalog.
+ *		The slot is scratch space.
  */
 static bool
-pgcolumnar_open_nokey(Relation rel, uint64 storageId, uint64 row,
-					  TupleTableSlot *slot, uint64 *forward)
+pgcolumnar_open_mark(Relation rel, uint64 storageId, uint64 row,
+					 TupleTableSlot *slot, TransactionId *xwait, uint8 *kind,
+					 uint64 *forward)
 {
-	TransactionId xwait = InvalidTransactionId;
-	uint8		k = PGCOLUMNAR_ROW_MARK_UNKNOWN;
 	SnapshotData dirty;
 	NativeRowGroupMetadata *rg;
 
+	*xwait = InvalidTransactionId;
+	*kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
 	*forward = 0;
-	if (PgColumnarRowMarkLookup(storageId, row, &xwait, &k, forward) &&
-		!TransactionIdIsCurrentTransactionId(xwait) &&
-		TransactionIdIsInProgress(xwait))
-		return k == PGCOLUMNAR_ROW_MARK_NOKEY;
+	if (PgColumnarRowMarkLookup(storageId, row, xwait, kind, forward) &&
+		!TransactionIdIsCurrentTransactionId(*xwait) &&
+		TransactionIdIsInProgress(*xwait))
+		return true;
 
+	*kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
 	*forward = 0;
 	InitDirtySnapshot(dirty);
 	(void) PgColumnarReadRowByNumberCols(rel, &dirty, row, slot->tts_values,
 										 slot->tts_isnull, NULL);
-	xwait = dirty.xmax;
-	if (!TransactionIdIsValid(xwait) || TransactionIdIsCurrentTransactionId(xwait))
+	*xwait = dirty.xmax;
+	if (!TransactionIdIsValid(*xwait) || TransactionIdIsCurrentTransactionId(*xwait))
 		return false;
 	InitDirtySnapshot(dirty);
 	rg = PgColumnarLookupRowGroup(storageId, &dirty, row);
-	return rg != NULL &&
-		PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
-									  row - rg->firstRowNumber, &dirty) ==
-		PGCOLUMNAR_ROW_MARK_NOKEY;
+	if (rg != NULL)
+		*kind = PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
+											  row - rg->firstRowNumber, &dirty);
+	return true;
 }
 
 /*
@@ -3884,11 +3888,19 @@ pgcolumnar_open_nokey(Relation rel, uint64 storageId, uint64 row,
  *		heap_lock_updated_tuple does. forward is the pointer the shared table
  *		gave, or 0 to read the catalog under a dirty snapshot. The tags are held
  *		to the end of the transaction, like the first.
+ *
+ *		A version that another open transaction deleted, key-updated or moved
+ *		blocks the lock, as on heap (#2095 step 4 review, finding 2). Wait for
+ *		that writer under the caller's wait policy. If it aborted, the version
+ *		is live and the lock stands. If it committed, the row is gone: a
+ *		DELETE is TM_Deleted, anything else TM_Updated, which under READ
+ *		COMMITTED with FIND_LAST_VERSION is 40001, as for the first row.
  */
 static TM_Result
 pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 						  uint64 forward, LockTupleMode mode,
-						  LockWaitPolicy wait_policy, TupleTableSlot *slot)
+						  LockWaitPolicy wait_policy, uint8 flags,
+						  TM_FailureData *tmfd, TupleTableSlot *slot)
 {
 	int			hops;
 
@@ -3896,6 +3908,8 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 	{
 		TM_Result	r;
 		bool		fresh;
+		TransactionId xwait;
+		uint8		kind;
 
 		if (forward == 0)
 		{
@@ -3917,10 +3931,56 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			return r;
 
 		row = forward;
-		if (!pgcolumnar_open_nokey(rel, storageId, row, slot, &forward))
+		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
 			return TM_Ok;
+		if (kind == PGCOLUMNAR_ROW_MARK_NOKEY)
+			continue;
+
+		/* a delete, key update or move by an open writer: wait for it */
+		tmfd->xmax = xwait;
+		if (wait_policy == LockWaitBlock)
+			XactLockTableWait(xwait, rel, NULL, XLTW_None);
+#if PG_VERSION_NUM >= 180000
+		else if (!ConditionalXactLockTableWait(xwait,
+											   wait_policy == LockWaitError &&
+											   log_lock_failures))
+#else
+		else if (!ConditionalXactLockTableWait(xwait))
+#endif
+		{
+			if (wait_policy == LockWaitError)
+				ereport(ERROR,
+						(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+						 errmsg("could not obtain lock on row in relation \"%s\"",
+								RelationGetRelationName(rel))));
+			return TM_WouldBlock;
+		}
+		if (!TransactionIdDidCommit(xwait))
+			return TM_Ok;		/* it aborted: this version is live */
+		if (kind == PGCOLUMNAR_ROW_MARK_DELETE)
+			return TM_Deleted;
+		if (kind == PGCOLUMNAR_ROW_MARK_MOVE)
+		{
+			if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						 errmsg("tuple to be locked was already moved to another partition due to concurrent update")));
+			ItemPointerSetMovedPartitions(&tmfd->ctid);
+			return TM_Updated;
+		}
+		if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+		return TM_Updated;
 	}
-	return TM_Ok;
+
+	/* nit 8: never grant past a chain this long */
+	ereport(ERROR,
+			(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+			 errmsg("columnar: row lock chain of relation \"%s\" is longer than %d versions",
+					RelationGetRelationName(rel), hops)));
+	return TM_Ok;				/* keep the compiler quiet */
 }
 
 /*
@@ -4139,7 +4199,7 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	if (follow)
 	{
 		result = pgcolumnar_follow_forward(rel, storageId, rowNumber, forward,
-										   mode, wait_policy, slot);
+										   mode, wait_policy, flags, tmfd, slot);
 		if (result != TM_Ok)
 		{
 			/* SKIP LOCKED: a skipped row must not stay locked */

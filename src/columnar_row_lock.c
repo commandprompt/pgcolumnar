@@ -73,6 +73,7 @@
 #include "columnar.h"
 
 #include "access/tableam.h"
+#include "access/twophase.h"
 #include "access/xact.h"
 #include "miscadmin.h"
 #include "pgstat.h"
@@ -894,8 +895,21 @@ PgColumnarRowTagHolders(Relation rel, uint64 rowNumber, TransactionId **xids)
 		TransactionId xid = InvalidTransactionId;
 		TransactionId xmin;
 
+		bool		more = false;
+
 		if (VirtualTransactionIdIsRecoveredPreparedXact(vxids[i]))
 			xid = (TransactionId) vxids[i].localTransactionId;
+		else if (TransactionIdIsValid(xid = TwoPhaseGetXidByVirtualXID(vxids[i], &more)))
+		{
+			/*
+			 * A transaction prepared in this server run holds the tag through
+			 * a dummy PGPROC that carries a clone of the preparing backend's
+			 * vxid. That backend's own PGPROC now has no xid, or another
+			 * transaction's (#2095 step 4 review, finding 1). Two prepared
+			 * transactions share a vxid only after the backend's local ids
+			 * wrap; then the first is recorded and the other is not.
+			 */
+		}
 		else
 		{
 #if PG_VERSION_NUM >= 170000
