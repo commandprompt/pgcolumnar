@@ -208,7 +208,7 @@ def _win_k1(dsn, t, am):
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
         c.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 3000) g")
-    th = _hold(dsn, f"SELECT v FROM {t} WHERE id = 5 FOR KEY SHARE", 5)
+    th = _hold(dsn, f"SELECT v FROM {t} WHERE id = 5 FOR KEY SHARE", 9)
     _win_state(dsn, f"SET lock_timeout = '3s'; UPDATE {t} SET v = 7 WHERE id = 5")
     d = _win_state(dsn, f"SET lock_timeout = '2s'; DELETE FROM {t} WHERE id = 5")
     th.join()

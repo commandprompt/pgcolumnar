@@ -388,13 +388,14 @@ win_state() {
 	out="$(P -d "$WIN" -v VERBOSITY=sqlstate -c "$1" 2>&1)"
 	if grep -q '^ERROR' <<<"$out"; then sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1; else echo ok; fi
 }
-# -> "D:<D's DELETE>|<row 5's count>": L holds FOR KEY SHARE on row 5 for 6 s, W's non-key
-# UPDATE of row 5 commits, then D deletes row 5 under a 2 s lock timeout
+# -> "D:<D's DELETE>|<row 5's count>": L holds FOR KEY SHARE on row 5 for 10 s. W's non-key
+# UPDATE of row 5 runs under a 3 s lock timeout: it commits on heap and waits for L here, a
+# key UPDATE in the window. Then D deletes row 5 under a 2 s lock timeout, still inside L's hold.
 win_k1() {
 	local t="$1" am="$2" d hold
 	P -d "$WIN" -c "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;" >/dev/null
 	P -d "$WIN" -c "INSERT INTO $t SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
-	P -d "$WIN" -c "BEGIN; SELECT v FROM $t WHERE id = 5 FOR KEY SHARE; SELECT pg_sleep(6); COMMIT;" >/dev/null 2>&1 &
+	P -d "$WIN" -c "BEGIN; SELECT v FROM $t WHERE id = 5 FOR KEY SHARE; SELECT pg_sleep(10); COMMIT;" >/dev/null 2>&1 &
 	hold=$!
 	sleep 1
 	P -d "$WIN" -c "SET lock_timeout = '3s'; UPDATE $t SET v = 7 WHERE id = 5;" >/dev/null 2>&1
