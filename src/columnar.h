@@ -1388,6 +1388,15 @@ extern bool PgColumnarRowWriteConflict(Relation rel, ItemPointer otid,
 extern void PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows,
 										 int nrows);
 extern void PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber);
+extern void PgColumnarUpdateMemoStatementStart(void);
+extern void PgColumnarUpdateMemoNote(uint64 newStorageId, uint64 newRowNumber,
+									 uint64 oldStorageId, uint64 oldRowNumber);
+extern void PgColumnarUpdateMemoMoveDelete(uint64 oldStorageId, uint64 oldRowNumber,
+										   CommandId cid);
+extern void PgColumnarUpdateMemoMoveInsert(Relation rel, uint64 newRowNumber,
+										   CommandId cid);
+extern void PgColumnarUpdateMemoSubXactAbort(void);
+extern void PgColumnarUpdateMemoCheckSelf(Relation rel, uint64 rowNumber);
 extern bool PgColumnarHasUniqueIndex(Relation rel);
 extern NativeRowGroupMetadata *PgColumnarLookupRowGroup(uint64 storageId,
 														 Snapshot metaSnapshot,
