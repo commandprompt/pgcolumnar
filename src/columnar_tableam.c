@@ -2725,6 +2725,10 @@ pgcolumnar_relation_vacuum(Relation rel, COLUMNAR_VACUUM_PARAMS params,
 	pgcolumnar_leave_lazy_vacuum();
 	PgColumnarRetireFullyDeletedGroups(rel);
 
+	/* records and pointers no running transaction can need (#2095, finding 5) */
+	(void) PgColumnarPruneRowLockCatalog(PgColumnarStorageId(rel),
+										 PgColumnarOldestXmin(rel));
+
 	/*
 	 * Shrink an oversized VM fork (#2313) only now, out of PROC_IN_VACUUM:
 	 * its AccessExclusiveLock is WAL-logged for standbys at wal_level >=

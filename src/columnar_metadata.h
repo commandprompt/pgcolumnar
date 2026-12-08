@@ -53,6 +53,7 @@ extern List *PgColumnarComputeAllVisibleGroupsEx(uint64 storageId,
 extern bool PgColumnarGroupHasDeleteDirty(uint64 storageId, uint64 groupNumber);
 extern bool PgColumnarRowLockRecordPresent(void);
 extern bool PgColumnarRowForwardPresent(void);
+extern int64 PgColumnarPruneRowLockCatalog(uint64 storageId, TransactionId oldestXmin);
 extern void PgColumnarRowForwardInsert(uint64 storageId, uint64 groupNumber,
 									   int64 *pairs, int n);
 extern uint64 PgColumnarRowForwardRead(uint64 storageId, uint64 groupNumber,

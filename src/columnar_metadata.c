@@ -2778,6 +2778,86 @@ PgColumnarRowLockRecordAny(uint64 storageId, Snapshot snapshot)
 	return any;
 }
 
+/*
+ * PgColumnarPruneRowLockCatalog
+ *		Lazy VACUUM (#2095 step 4 review, finding 5): delete the records of
+ *		storageId whose holders all precede oldestXmin, and its forward pointers
+ *		whose writer does. A record is read only for holders still in progress,
+ *		and a pointer only while its writer is (section 6), so neither can be
+ *		needed once no transaction that old runs. Returns how many rows went.
+ */
+int64
+PgColumnarPruneRowLockCatalog(uint64 storageId, TransactionId oldestXmin)
+{
+	FullTransactionId oldest;
+	Relation	rel;
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	int64		pruned = 0;
+	Oid			idx;
+
+	if (!TransactionIdIsNormal(oldestXmin) ||
+		!PgColumnarRowLockRecordPresent() || !PgColumnarRowForwardPresent())
+		return 0;
+	oldest = PgColumnarFullXid(oldestXmin);
+
+	rel = open_columnar_table("row_lock_record", RowExclusiveLock);
+	ScanKeyInit(&key[0], Anum_row_lock_record_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	idx = pgcolumnar_scan_index_oid(rel, "row_lock_record_pkey");
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		d = heap_getattr(tuple, Anum_row_lock_record_holders,
+									 RelationGetDescr(rel), &isnull);
+		bool		ended = true;
+
+		if (!isnull)
+		{
+			Datum	   *elems;
+			bool	   *enulls;
+			int			n;
+			int			i;
+			int16		typlen;
+			bool		typbyval;
+			char		typalign;
+
+			get_typlenbyvalalign(XID8OID, &typlen, &typbyval, &typalign);
+			deconstruct_array(DatumGetArrayTypeP(d), XID8OID, typlen, typbyval,
+							  typalign, &elems, &enulls, &n);
+			for (i = 0; i < n && ended; i++)
+				ended = enulls[i] ||
+					FullTransactionIdPrecedes(DatumGetFullTransactionId(elems[i]), oldest);
+		}
+		if (ended)
+		{
+			CatalogTupleDelete(rel, &tuple->t_self);
+			pruned++;
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, RowExclusiveLock);
+
+	rel = open_columnar_table("row_forward", RowExclusiveLock);
+	ScanKeyInit(&key[0], Anum_row_forward_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	idx = pgcolumnar_scan_index_oid(rel, "row_forward_idx");
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), NULL, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		if (TransactionIdPrecedes(HeapTupleHeaderGetXmin(tuple->t_data), oldestXmin))
+		{
+			CatalogTupleDelete(rel, &tuple->t_self);
+			pruned++;
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, RowExclusiveLock);
+	return pruned;
+}
+
 void
 PgColumnarDeleteMetadata(uint64 storageId)
 {
