@@ -1069,8 +1069,16 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   when the rewrite has committed before the `UPDATE` reaches the row (#2441).
   Before, it got `23505`, a duplicate key the user never wrote: the new version's
   unique check met the rewrite's copy of the row first. If the rewrite is still
-  open when the `UPDATE` reaches the row, the unique check waits for it and still
-  gets `23505` once it commits.
+  open when the `UPDATE` reaches the row, the unique check waits for it. Once it
+  commits, the `UPDATE` gets the same `40001` (#2446). That holds under a
+  deferrable unique constraint, and for a row the `UPDATE` moves to another
+  partition. A deferrable constraint's recheck covers the first 65,536 rows one
+  statement updates. A row past those still gets `23505`.
+- An `UPDATE` that sets a row's key to the key of a committed row can get
+  `40001` rather than `23505`. That happens when an open rewrite moved both rows
+  (#2446). The unique check waits for the rewrite, and once it commits the
+  updated row's group is gone, so the `UPDATE` is told to retry. The retry gets
+  the `23505`.
 - Run each of `pgcolumnar.recluster` and `pgcolumnar.compact_rewrite` in its own
   transaction. The first verb keeps the storage-row lock until commit. A second
   verb in the same transaction then waits for a busy row group while it holds that

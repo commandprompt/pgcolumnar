@@ -1170,6 +1170,14 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- An `UPDATE` that reaches a row while a concurrent rewrite, such as
+  `compact_rewrite` or `recluster`, is still open fails with the retryable
+  `40001` (`row group was compacted concurrently`) once the rewrite commits, on a
+  table with a unique index (#2446). It raised `23505`: the new version's unique
+  check waited for the rewrite and then met its copy of the key. Deferrable
+  unique constraints and a row moving to another partition get the same `40001`.
+  A genuine duplicate still gets `23505`, except one whose other row the open
+  rewrite also moved, which gets `40001` and then `23505` on retry.
 - An `UPDATE` of a row whose row group a concurrent rewrite, such as
   `compact_rewrite` or `recluster`, retired and committed fails with the
   retryable `40001` (`row group was compacted concurrently`) on a table with a
