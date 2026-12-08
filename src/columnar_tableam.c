@@ -1741,6 +1741,9 @@ pgcolumnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 								slot->tts_isnull);
 	PgColumnarWriteStateAfterAppend(writeState);	/* #1403 review */
 
+	/* the insert half of a partition move completes the delete's memo (#2446) */
+	PgColumnarUpdateMemoMoveInsert(rel, rowNumber, cid);
+
 	/*
 	 * A new row makes its block not all-visible; clear any VM bit so an
 	 * index-only scan never skips the fetch for a block that just changed
@@ -2915,6 +2918,15 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	else
 		return false;
 
+	/*
+	 * The unique check's last question before it raises 23505, and a deferrable
+	 * constraint's recheck: is the writer's own new row still live? For the new
+	 * version of a row a concurrent rewrite moved and committed, answer with the
+	 * flush's 40001 instead (#2446). See PgColumnarUpdateMemoCheckSelf.
+	 */
+	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_SELF)
+		PgColumnarUpdateMemoCheckSelf(rel, rowNumber);
+
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
 	PgColumnarSlotNoteScan(slot, rel, snapshot);
@@ -3307,7 +3319,11 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 #else
 	if (changingPart)
 #endif
+	{
 		PgColumnarSerializeRowNow(rel, rowNumber);
+		/* the insert into the destination completes the memo (#2446) */
+		PgColumnarUpdateMemoMoveDelete(PgColumnarStorageId(rel), rowNumber, cid);
+	}
 
 	PgColumnarMarkRowDeleted(rel, rowNumber, cid);
 	return TM_Ok;
@@ -3329,6 +3345,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	PgColumnarWriteState *writeState;
 	uint64		rowNumber;
 	TM_Result	conflict;
+	bool		hasUnique;
 
 	pgcolumnar_flush_if_buffered(rel, oldRowNumber);
 
@@ -3350,7 +3367,8 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	 * come before the flush that serializes the old row, so a loser waited on
 	 * the winner's key and failed with 23505. Serialize the old row first.
 	 */
-	if (PgColumnarHasUniqueIndex(rel))
+	hasUnique = PgColumnarHasUniqueIndex(rel);
+	if (hasUnique)
 		PgColumnarSerializeRowNow(rel, oldRowNumber);
 
 	PgColumnarMarkRowDeleted(rel, oldRowNumber, cid);
@@ -3375,6 +3393,17 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	PgColumnarProjectionFanoutRow(rel, writeState, rowNumber, slot->tts_values,
 								slot->tts_isnull);
 	PgColumnarWriteStateAfterAppend(writeState);	/* #1403 review */
+
+	/*
+	 * #2446: remember which row this new version replaced, for the unique
+	 * check's SnapshotSelf fetch of it (PgColumnarUpdateMemoCheckSelf).
+	 */
+	if (hasUnique)
+	{
+		uint64		storageId = PgColumnarStorageId(rel);
+
+		PgColumnarUpdateMemoNote(storageId, rowNumber, storageId, oldRowNumber);
+	}
 
 	/*
 	 * The new row version makes its block not all-visible, exactly as a plain
@@ -4745,6 +4774,9 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 */
 			PgColumnarGroupMemoReset(false);
 			PgColumnarSelfMemoReset(false);
+			/* PREPARE frees TopTransactionContext without the COMMIT arm below */
+			if (event == XACT_EVENT_PREPARE)
+				PgColumnarUpdateMemoXactEnd();
 			break;
 		case XACT_EVENT_COMMIT:
 		case XACT_EVENT_ABORT:
@@ -4763,6 +4795,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 */
 			PgColumnarGroupMemoReset(false);
 			PgColumnarSelfMemoReset(false);
+			PgColumnarUpdateMemoXactEnd();
 			break;
 		default:
 			break;
@@ -4800,6 +4833,9 @@ pgcolumnar_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			 * (#2168).
 			 */
 			PgColumnarSelfMemoInvalidate();
+
+			/* a partition move's delete was rolled back with it (#2446) */
+			PgColumnarUpdateMemoSubXactAbort(mySubid);
 			break;
 		case SUBXACT_EVENT_COMMIT_SUB:
 			PgColumnarWriteStatePromoteSubXact(mySubid, parentSubid);
@@ -5083,6 +5119,10 @@ static void
 pgcolumnar_executor_start(QueryDesc *queryDesc, int eflags)
 {
 	ListCell   *lc;
+
+	/* a top-level statement: its UPDATEs start a new memo set (#2446) */
+	if (pgcolumnar_exec_depth == 0)
+		PgColumnarUpdateMemoStatementStart();
 
 	/* an entry that is not a table has no marks, whatever its relid */
 	foreach(lc, queryDesc->plannedstmt->rtable)
