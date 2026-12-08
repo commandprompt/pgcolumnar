@@ -222,6 +222,22 @@ after its workers have finished. The slots exist only under
 `shared_preload_libraries`; without them the leader refuses a parallel plan that
 would need the copy, with SQLSTATE 0A000.
 
+### columnar_row_mark.c
+The shared table of unflushed row marks (#2095). A writer's delete mark stays in
+its own memory until its statement ends, so another backend can't see it. A
+locker must see it, or it would lock a row that an open UPDATE or DELETE has
+already changed. So a writer publishes each mark here before it tests the row's
+lock tag. The key is the database, storage id and row number, and the entry
+holds the writing subtransaction's xid and the kind of deletion. A locker takes
+the tag, then reads this table, then the delete-vector catalog under a dirty
+snapshot. The flush writes the catalog row first and removes the entries after.
+Subtransaction abort and transaction end remove what is left, and a full table
+sweeps out entries whose xid is no longer running. The size is
+`pgcolumnar.row_lock_marks`, fixed at server start. A writer that finds the
+table full flushes its own marks of that storage instead. Without
+`shared_preload_libraries` there is no table, and row locking refuses with
+SQLSTATE 0A000.
+
 ### columnar_row_lock.c
 Serializes concurrent writers of the same row (issue #5). A columnar update is a
 delete plus an insert, and the table AM takes no row lock, so core never runs
