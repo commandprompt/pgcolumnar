@@ -2185,11 +2185,19 @@ dv_merge_kind(HeapTuple existing, AttrNumber attno, TupleDesc tupdesc,
 			  char **mask, uint32 len)
 {
 	bool		isnull;
-	Datum		d = heap_getattr(existing, attno, tupdesc, &isnull);
+	Datum		d;
 	bytea	   *b;
 	uint32		elen;
 	uint32		i;
 
+	/*
+	 * A 1.0-alpha5 column, absent from a catalog the upgrade has not reached
+	 * yet: heap_getattr past natts crashes (see the note at the top), and a
+	 * missing column means no kind, which reads as a DELETE (#2095 review).
+	 */
+	if (attno > tupdesc->natts)
+		return;
+	d = heap_getattr(existing, attno, tupdesc, &isnull);
 	if (isnull)
 		return;
 	b = DatumGetByteaP(d);
@@ -2257,11 +2265,14 @@ PgColumnarDeleteVectorRowKind(uint64 storageId, uint64 groupNumber,
 
 		for (i = 0; i < 4; i++)
 		{
-			bool		isnull;
-			Datum		d = heap_getattr(tuple, attnos[i], tupdesc, &isnull);
+			bool		isnull = true;
+			Datum		d = (Datum) 0;
 			bytea	   *b;
 			uint32		len;
 
+			/* a column the catalog does not have yet: no kind (#2095 review) */
+			if (attnos[i] <= tupdesc->natts)
+				d = heap_getattr(tuple, attnos[i], tupdesc, &isnull);
 			if (isnull)
 			{
 				if (i == 0)
