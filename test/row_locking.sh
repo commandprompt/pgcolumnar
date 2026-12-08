@@ -391,6 +391,9 @@ both "a DELETE of a row's new version waits for a FOR KEY SHARE on the old one, 
 	"waits|ok|0:-1" "waits|ok|0:-1" "" "$LK FOR KEY SHARE;" ROLLBACK "DELETE FROM %s WHERE id = 1;" "" "" "" "$U1"
 both "a key UPDATE of a row's new version waits for a FOR KEY SHARE on the old one, and moves it when that rolls back" \
 	"waits|ok|0:-1" "waits|ok|0:-1" "" "$LK FOR KEY SHARE;" ROLLBACK "UPDATE %s SET id = 9001 WHERE id = 1;" "" "" "" "$U1"
+# the second UPDATE carries the record the first one wrote (section 6)
+both "a DELETE of a row's version two committed updates on waits for a FOR KEY SHARE on the first, and deletes it when that rolls back" \
+	"waits|ok|0:-1" "waits|ok|0:-1" "" "$LK FOR KEY SHARE;" ROLLBACK "DELETE FROM %s WHERE id = 1;" "" "" "" "$U1 UPDATE %s SET v = 6 WHERE id = 1;"
 # K1 is per row: a child of row 1 does not make a DELETE of row 2 wait, before or
 # after an update of row 1
 ROW2="SELECT count(*) || ':' || coalesce(min(v), -1) FROM %s WHERE id = 2"

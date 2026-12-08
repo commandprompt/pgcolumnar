@@ -216,6 +216,10 @@ ARMS = [
     ("a key UPDATE of a row's new version waits for a FOR KEY SHARE on the old one, and moves it when that rolls back",
      "waits|ok|0:-1", "waits|ok|0:-1", "", f"{LK} FOR KEY SHARE;", "ROLLBACK", "UPDATE {t} SET id = 9001 WHERE id = 1;",
      {"c": U1}),
+    # the second UPDATE carries the record the first one wrote (section 6)
+    ("a DELETE of a row's version two committed updates on waits for a FOR KEY SHARE on the first, and deletes it when that rolls back",
+     "waits|ok|0:-1", "waits|ok|0:-1", "", f"{LK} FOR KEY SHARE;", "ROLLBACK", "DELETE FROM {t} WHERE id = 1;",
+     {"c": [U1, "UPDATE {t} SET v = 6 WHERE id = 1;"]}),
     # K1 is per row
     ("a DELETE of another parent row does not wait for an open child insert",
      "none|ok|0:-1", "none|ok|0:-1", "fk", "INSERT INTO {t}_c VALUES (1);", "ROLLBACK", "DELETE FROM {t} WHERE id = 2;",
