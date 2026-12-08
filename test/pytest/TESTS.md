@@ -19327,11 +19327,13 @@ The last mutant is why L4 and C1 exist: a lock taken and let go still makes the 
 
 ## 442. test_maintenance_runs_as_owner.py: a maintenance verb runs the owner's index code as the owner
 
-A privilege fix, test-first (#2053). An online rewrite puts each moved row back into every index itself (`PgColumnarIndexInsertRow`), so it evaluates the owner's index expressions and partial-index predicates. They ran as the caller. The maintenance daemon calls `compact_rewrite` and `recluster` as the bootstrap superuser, so an unprivileged owner's function ran as a superuser. Core's `cluster_rel` and `index_build` switch to the owner with `SECURITY_RESTRICTED_OPERATION` on every supported major (CVE-2022-1552), and the verbs now do the same.
+A privilege fix, test-first (#2053). An online rewrite puts each moved row back into every index itself (`PgColumnarIndexInsertRow`), so it evaluates the owner's index expressions and partial-index predicates. They ran as the caller. The maintenance daemon calls `compact_rewrite` and `recluster` as the bootstrap superuser, so an unprivileged owner's function ran as a superuser. Core's `cluster_rel` and `index_build` switch to the owner with `SECURITY_RESTRICTED_OPERATION` on every supported major (CVE-2022-1552), and the verbs now do the same. `merge_small_groups` (#2254, which landed after this fix was written) re-inserts the rows of every run it merges by the same route, so it had the same hole and switches too.
 
 `pgc_mallory` owns the table and is nothing else. Her function `seen()` is one index's expression and another's predicate. It raises a NOTICE naming `current_user`, whether setting `role` is refused (which is how a security-restricted operation shows from SQL), and the `search_path` it runs under. The setting is always rolled back. A superuser runs each verb in one transaction. Every notice must read `user=pgc_mallory restricted=yes`. Its `search_path` must be `pg_catalog, pg_temp` from PostgreSQL 17, where the switch calls `RestrictSearchPath()` as core's `index_build` does, and the caller's own path on 15 and 16, which have no such call. Afterwards `current_user` and `search_path` must be the caller's again. A premise per verb: the function ran at least once.
 
-On main, `compact_rewrite`, `recluster` and `recluster_hilbert` failed with `user=postgres restricted=no`. `vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` passed, because they rebuild through `index_build`; they stay as controls. `compact` and `expire` evaluate no index code (zero notices), so they are not arms.
+`merge_small_groups` merges only runs of small, all-visible groups, so its arm has its own fixture: 600 separately committed single-row INSERTs at `stripe_row_limit` 1000, settled (no older snapshot in the database) and vacuumed, as `test_row_group_merge.py` builds them, with the same two indexes. A second premise holds that it retired at least one group, so a merge that did nothing cannot pass.
+
+On main, `compact_rewrite`, `recluster` and `recluster_hilbert` failed with `user=postgres restricted=no`. So did `merge_small_groups` on this branch with main merged in, before it switched, with both premises holding. `vacuum`, `vacuum_sorted`, `cluster` and `cluster_hilbert` passed, because they rebuild through `index_build`; they stay as controls. `compact` and `expire` evaluate no index code (zero notices), so they are not arms.
 
 Removal proof on PG 18: each mutant fails at least one test.
 
@@ -19339,14 +19341,15 @@ Removal proof on PG 18: each mutant fails at least one test.
 | --- | --- |
 | no switch in `compact_rewrite` | `compact_rewrite` |
 | no switch in `recluster_verb` | `recluster`, `recluster_hilbert` |
-| switch without `SECURITY_RESTRICTED_OPERATION` | the three rewrite verbs |
-| switch to the caller instead of the owner | the three rewrite verbs |
-| caller's user id not restored | the three rewrite verbs |
-| GUC nest level not restored (`search_path` stays restricted) | the three rewrite verbs |
-| no `RestrictSearchPath()` (PG 17 and 18) | the three rewrite verbs |
+| no switch in `merge_small_groups` | `merge_small_groups` |
+| switch without `SECURITY_RESTRICTED_OPERATION` | the four rewrite verbs |
+| switch to the caller instead of the owner | the four rewrite verbs |
+| caller's user id not restored | the four rewrite verbs |
+| GUC nest level not restored (`search_path` stays restricted) | the four rewrite verbs |
+| no `RestrictSearchPath()` (PG 17 and 18) | the four rewrite verbs |
 
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_a_superuser_runs_the_owners_index_code_as_the_owner` | one arm per row-rewriting verb, run by a superuser on mallory's table: the caller is a superuser and mallory's code ran (premises); every evaluation reported `user=pgc_mallory restricted=yes`, under `search_path` `pg_catalog, pg_temp` from 17 and the caller's path on 15/16; `current_user` and `search_path` are the caller's once the verb returns |
+| `test_a_superuser_runs_the_owners_index_code_as_the_owner` | one arm per row-rewriting verb, run by a superuser on mallory's table: the caller is a superuser and mallory's code ran (premises), and `merge_small_groups` retired at least one group (premise); every evaluation reported `user=pgc_mallory restricted=yes`, under `search_path` `pg_catalog, pg_temp` from 17 and the caller's path on 15/16; `current_user` and `search_path` are the caller's once the verb returns |

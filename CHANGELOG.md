@@ -1393,16 +1393,19 @@ true until the next version shipped.
   two locks for the tests. docs/limitations.md measured the threshold instead of
   bounding it. `test/unique_lock_table.sh` and `test_unique_lock_table.py`.
 
-- `pgcolumnar.compact_rewrite`, `recluster` and `recluster_hilbert` now run a
+- `pgcolumnar.compact_rewrite`, `recluster`, `recluster_hilbert` and
+  `merge_small_groups` now run a
   table's index expressions and partial-index predicates as the table's owner,
   in a security-restricted operation (#2053). An online rewrite puts each moved
   row back into every index itself, and it evaluated those functions as the
-  caller. The maintenance daemon calls these verbs as the bootstrap superuser,
-  and a superuser may call them on any table. So a table owner with no other
+  caller. The maintenance daemon calls the first three as the bootstrap
+  superuser, and a superuser may call any of them on any table. So a table owner with no other
   privilege could put a function in an index and have it run as a superuser.
   Each verb now switches to the owner after its ownership check, as PostgreSQL's
   `CLUSTER` and index builds do. From PostgreSQL 17 it also restricts
   `search_path`. The caller's identity and settings come back when it returns.
+  `merge_small_groups` (#2254) re-inserts the rows it merges by the same route
+  and had the same hole; it switches too.
   `vacuum`, `vacuum_sorted` and `cluster` rebuild indexes through PostgreSQL,
   which already switched. `test_maintenance_runs_as_owner.py`.
 - A build can leave out zstd or lz4 on a server that has them (#2385). The

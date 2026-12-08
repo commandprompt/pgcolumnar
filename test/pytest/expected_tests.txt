@@ -3257,4 +3257,6 @@ guard_tests 961
 # restated by jdatcmd onto 83a6d93c: 10180 + 0 (this branch's tests) = 10180.
 # restated after the merge of origin/main 9ef6788e into fix/2053-index-rebuild-owner: 10180 + 7
 # (the seven arms of test_maintenance_runs_as_owner.py, #2053) = 10187, main by collection.
-cluster_tests 10187
+# cluster_tests 10187 -> 10188 for the merge_small_groups arm of test_maintenance_runs_as_owner.py: a
+# superuser's merge_small_groups runs the owner's index expressions and predicates as the owner, by collection.
+cluster_tests 10188

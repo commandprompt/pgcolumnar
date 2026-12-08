@@ -303,6 +303,10 @@ typedef struct OwnerSwitch
  *		ran as the CALLER: the maintenance daemon calls compact_rewrite and
  *		recluster as the bootstrap superuser, and a superuser may call either on
  *		any table, so an unprivileged owner's function ran as superuser.
+ *		merge_small_groups (#2254) re-inserts the rows of every run it merges
+ *		the same way (merge_run), and a superuser may call it on any table, so
+ *		it switches too. The callers: compact_rewrite, recluster_verb and
+ *		merge_small_groups.
  *
  *		This is what core's cluster_rel and index_build do, on every supported
  *		major (CVE-2022-1552), and the verbs that rebuild through core were
@@ -1876,6 +1880,7 @@ pgcolumnar_merge_small_groups(PG_FUNCTION_ARGS)
 	double		minFill = PG_ARGISNULL(1) ? 0.5 : PG_GETARG_FLOAT8(1);
 	Relation	rel;
 	int64		retired;
+	OwnerSwitch sw;
 
 	if (PG_ARGISNULL(0))
 		ereport(ERROR,
@@ -1898,7 +1903,9 @@ pgcolumnar_merge_small_groups(PG_FUNCTION_ARGS)
 						RelationGetRelationName(rel))));
 	}
 	pgcolumnar_maintenance_hold();
+	switch_to_owner(rel, &sw);
 	retired = pgcolumnar_merge_small_groups_rel(rel, minFill);
+	restore_caller(&sw);
 	table_close(rel, NoLock);
 	PG_RETURN_INT64(retired);
 }

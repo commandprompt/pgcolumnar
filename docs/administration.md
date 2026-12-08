@@ -275,7 +275,10 @@ writes continue during them:
   stops with SQLSTATE 55P03, having changed nothing. Writers wait for it as they
   wait for `compact_rewrite`; see
   [the maintenance daemon](#the-maintenance-daemon-pgcolumnarautovacuum). The
-  daemon does not run it.
+  daemon does not run it. It puts every row it moves back into each index. Like
+  `compact_rewrite`, it runs the table's index expressions and partial-index
+  predicates as the table's owner, in a security-restricted operation,
+  whichever role calls it.
 - `pgcolumnar.recluster('events', 'customer_id')` reorders live rows on a column
   without an exclusive lock.
 

@@ -403,6 +403,13 @@ table's owner, in a security-restricted operation, whichever role calls it. This
 is what `VACUUM` and `CLUSTER` do, and it covers the maintenance daemon, which
 calls this function as a superuser.
 
+`pgcolumnar.merge_small_groups(tablename regclass, min_fill float8 DEFAULT 0.5)`
+moves rows the same way: it puts every row of each run it merges back into
+every index. It too runs the table's index expressions and partial-index
+predicates as the table's owner, in a security-restricted operation, whichever
+role calls it. A superuser may call it on any table. See
+[administration](administration.md) for what it merges.
+
 ### pgcolumnar.truncate(tablename regclass) returns bigint
 
 Gives the reclaimed blocks at the end of the file back to the operating system.
