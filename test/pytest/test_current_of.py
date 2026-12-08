@@ -265,7 +265,7 @@ def co(pgc_cluster):
     try:
         with psycopg.connect(dsn, autocommit=True) as c:
             c.execute("CREATE EXTENSION IF NOT EXISTS pgcolumnar")
-            c.execute("CREATE TABLE h (id int, v text, pad text) USING heap")
+            c.execute("CREATE TABLE h (id int, v text, pad text) USING heap WITH (autovacuum_enabled = off)")
             c.execute("CREATE TABLE c (id int, v text, pad text) USING pgcolumnar")
             c.execute("SELECT pgcolumnar.set_options('c', stripe_row_limit => 1000)")
             for t in ("h", "c"):

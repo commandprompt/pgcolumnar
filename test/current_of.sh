@@ -28,7 +28,7 @@ set -uo pipefail
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
 q "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
-psql_run "CREATE TABLE h (id int, v text, pad text) USING heap;
+psql_run "CREATE TABLE h (id int, v text, pad text) USING heap WITH (autovacuum_enabled = off);
 CREATE TABLE c (id int, v text, pad text) USING pgcolumnar;
 SELECT pgcolumnar.set_options('c', stripe_row_limit => 1000);
 INSERT INTO h SELECT g, g::text, repeat('x', 20) FROM generate_series(1, 3000) g;
