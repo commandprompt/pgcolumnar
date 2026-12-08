@@ -358,28 +358,37 @@ table keyed by (storage id, row number), like `row_lock_record`.
 ### Step 4d: the holder count (proposed, for review)
 
 A writer that finds no row-tag holder on its table skips the gate and tag
-tests and the capture. It still sets its pointer in the shared mark entry. It
-writes `row_forward` rows only if the count is non-zero when its statement
-flushes (OffgridwithJD's point 2). The count must never read 0 while a holder
+tests and the capture. It still sets its pointer and writes its `row_forward`
+rows. A KeyShare locker may arrive later, during the writer's statement or
+after it. It follows the pointer and neither waits nor fails, as on heap
+(OffgridwithJD's point 2 and E1). The count must never read 0 while a holder
 exists. These rules follow OffgridwithJD's five conditions and its two points
 from the step 4 review.
 
-**Why the pointer stays (point 2).** The table below times non-key writes to a
-table no one has locked. Each value is the median of 3 alternating rounds on
-PG 18 release builds.
+**Why the pointer and its rows stay (point 2, E1).** The table below times
+non-key writes to a table no one has locked. Each value is the median of 3
+alternating rounds on PG 18 release builds.
 
 | build | 1M-row UPDATE | 500k DELETE |
 |---|---|---|
-| main, no row locks | 1.60 s | 0.38 s |
-| step 4 | 5.99 s | 1.12 s |
-| the pointer only: no tag test, capture or `row_forward` rows | 2.89 s | 1.10 s |
-| the full skip: no tag test, capture or pointer | 2.41 s | 1.13 s |
+| main, no row locks | 1.62 s | 0.34 s |
+| step 4 | 6.16 s | 1.10 s |
+| 4d: no tag test or capture; pointer and `row_forward` rows kept | 4.23 s | 1.12 s |
+| no tag test, capture or `row_forward` rows: the pointer lasts only to the end of the statement | 2.87 s | 1.09 s |
+| no tag test, capture or pointer | 2.48 s | 1.12 s |
 
-The pointer costs 0.48 s per million rows. Without it, a KeyShare locker that
-arrives after a skipped writer must wait for it. It then fails with 40001 at
-READ COMMITTED, where heap does neither. A foreign key's check on a parent row
-is exactly that locker. The prototypes changed only UPDATE, so the DELETE
-column shows no saving yet, and neither prototype reads a count.
+4d keeps heap's behaviour for KeyShare lockers and saves 1.93 s per million
+rows against step 4. In the two cheaper builds, a locker that arrives after
+the statement waits for the writer. It then fails with 40001 at READ
+COMMITTED, where heap does neither. A foreign key's check on a parent row is that locker,
+so those builds would fail child INSERTs that heap allows. The prototypes
+changed only UPDATE, so the DELETE column shows no saving yet. None of them
+reads a count.
+
+A later step may measure writing `row_forward` rows only for tables that a
+foreign key references, since most KeyShare lockers come from those. An
+explicit `FOR KEY SHARE` on another table would then wait, and the docs would
+say so.
 
 - **What is counted, and where.** The count is of transactions that hold any
   row tag or gate lock on a relation, in any mode. It is keyed by (database
@@ -414,13 +423,16 @@ column shows no saving yet, and neither prototype reads a count.
   second hold: then the capture finds its tag. If not, it reads the mark with
   the pointer set, and follows it. No shared mark is ever left without a pointer
   for a locker to find.
-- **The flushed form (point 1).** If the count was 0 at the flush, the flushed
-  mark has no `row_forward` row. A locker that finds an open flushed mark with
-  no pointer row waits for the writer. When the writer commits, the locker gets
-  `TM_Updated`, never `TM_Ok`. Its tag is on a dead version, and nothing
-  carries it to the new one. At READ COMMITTED that is 40001, as for any
-  updated row until #2425. If the writer aborts, the old version is live
-  again, and the locker takes it.
+- **One lock for both (N2).** The count's hash and the mark table share one
+  LWLock, `RowMarks->lock` in `columnar_row_mark.c`. The locker's raise, the
+  writer's publish and the writer's pointer hold all take it in exclusive
+  mode. The locker's read of the marks takes it in shared mode, in a later
+  hold. So the order above holds without any other barrier.
+- **The flushed form (point 1).** Every non-key UPDATE writes its
+  `row_forward` rows, whatever the count. So an open flushed non-key mark
+  always has a pointer row, and a locker follows it, as in step 4. A locker
+  waits only for a delete, a key update or a move. When that writer commits,
+  it gets `TM_Updated` or `TM_Deleted`, as in step 4.
 - **Prepared transactions (point 2), folded into the count.** At PREPARE the
   backend lowers nothing: its counts stay raised. In the same hold it records
   (xid, relation oids) in a shared array of `max_prepared_transactions`
@@ -463,10 +475,10 @@ column shows no saving yet, and neither prototype reads a count.
 - The pointer path: a writer reads count 0, and its statement is still open.
   A KeyShare locker that arrives then follows the pointer without waiting, as
   on heap.
-- The flushed wait: a KeyShare locker that arrives after such a writer's
-  statement has flushed waits for the writer and gets 40001 when it commits.
-  Then a DELETE of the new version must not go through while the locker's
-  statement reported success.
+- Parity after the statement: a writer runs a non-key UPDATE and then another
+  statement in the same transaction. A KeyShare locker in another session
+  neither waits nor fails, while the writer is open or as it commits. Heap
+  shows the same.
 - A prepared locker, idle and then gone, still makes a later writer of the
   table take the slow path. So does a recovered one, after a restart.
 - A count raised before a rewrite still holds after it.
@@ -484,7 +496,7 @@ column shows no saving yet, and neither prototype reads a count.
 | EARLYDEC | the count falls at a subtransaction abort |
 | COUNTFULLZERO | a refused entry reads as 0 |
 | NOCARRYCOUNT | the count is keyed by storage, so a rewrite resets it |
-| SKIPOK | after waiting on a flushed mark with no pointer row, the locker gets `TM_Ok` when the writer commits |
+| NOROWS | a writer that read count 0 writes no `row_forward` rows |
 | NOREREAD | the writer does not read the count again when it sets the pointer |
 | PREPDEC | the count falls at PREPARE |
 | NORECOVERSCAN | the recovered-prepared scan is skipped |
