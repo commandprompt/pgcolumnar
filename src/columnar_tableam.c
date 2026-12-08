@@ -2881,6 +2881,154 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
  *		re-fetches the old row by its item pointer. Returns false when the row
  *		does not exist or is marked deleted.
  */
+/*
+ * THE KEY CACHE (#2095, section 4, Q7 and M2). An UPDATE tests the old row's
+ * lockers in Exclusive when it changes no key column, and in AccessExclusive
+ * when it does, as heap_update decides with HeapDetermineColumnsInfo. The
+ * comparison needs the old row's key columns. The executor fetches the old row
+ * through tuple_fetch_row_version just before tuple_update (ExecModifyTable
+ * builds the new row from it), so that fetch keeps a copy of the key columns
+ * here, keyed by relation, relfilenode and row number. A miss decodes them.
+ *
+ * A columnar row version never changes once written, so the copy stays right
+ * for that address whatever snapshot fetched it. A TRUNCATE gives the relation
+ * a new relfilenode, except for a table created in the same transaction, which
+ * no other backend can see (N3).
+ */
+static struct
+{
+	bool		valid;
+	Oid			relid;
+	Oid			relfilenode;
+	uint64		rowNumber;
+	Bitmapset  *attrs;			/* the cached columns, 0-based */
+	Datum	   *values;
+	bool	   *isnull;
+	MemoryContext cxt;
+}			pgcolumnar_key_cache;
+
+/*
+ * pgcolumnar_key_columns
+ *		The key columns of rel, 0-based: heap's INDEX_ATTR_BITMAP_KEY without
+ *		system columns.
+ */
+static Bitmapset *
+pgcolumnar_key_columns(Relation rel)
+{
+	Bitmapset  *keys = RelationGetIndexAttrBitmap(rel, INDEX_ATTR_BITMAP_KEY);
+	Bitmapset  *cols = NULL;
+	int			natts = RelationGetDescr(rel)->natts;
+	int			m = -1;
+
+	while ((m = bms_next_member(keys, m)) >= 0)
+	{
+		int			attnum = m + FirstLowInvalidHeapAttributeNumber;
+
+		if (attnum > 0 && attnum <= natts)
+			cols = bms_add_member(cols, attnum - 1);
+	}
+	bms_free(keys);
+	return cols;
+}
+
+/*
+ * pgcolumnar_key_cache_fill
+ *		Keep the key columns of the row the slot holds (section 4, M2).
+ */
+static void
+pgcolumnar_key_cache_fill(Relation rel, uint64 rowNumber, TupleTableSlot *slot)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	Bitmapset  *cols;
+	MemoryContext old;
+	int			m = -1;
+
+	pgcolumnar_key_cache.valid = false;
+	if (pgcolumnar_key_cache.cxt == NULL)
+		pgcolumnar_key_cache.cxt = AllocSetContextCreate(TopMemoryContext,
+														 "pgcolumnar key cache",
+														 ALLOCSET_SMALL_SIZES);
+	MemoryContextReset(pgcolumnar_key_cache.cxt);
+	old = MemoryContextSwitchTo(pgcolumnar_key_cache.cxt);
+	cols = pgcolumnar_key_columns(rel);
+	if (bms_is_empty(cols))
+	{
+		MemoryContextSwitchTo(old);
+		return;
+	}
+	pgcolumnar_key_cache.values = palloc0(sizeof(Datum) * desc->natts);
+	pgcolumnar_key_cache.isnull = palloc0(sizeof(bool) * desc->natts);
+	pgcolumnar_key_cache.attrs = cols;
+	slot_getallattrs(slot);
+	while ((m = bms_next_member(cols, m)) >= 0)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, m);
+
+		pgcolumnar_key_cache.isnull[m] = slot->tts_isnull[m];
+		if (!slot->tts_isnull[m])
+			pgcolumnar_key_cache.values[m] =
+				datumCopy(slot->tts_values[m], att->attbyval, att->attlen);
+	}
+	MemoryContextSwitchTo(old);
+	pgcolumnar_key_cache.relid = RelationGetRelid(rel);
+	pgcolumnar_key_cache.relfilenode = rel->rd_rel->relfilenode;
+	pgcolumnar_key_cache.rowNumber = rowNumber;
+	pgcolumnar_key_cache.valid = true;
+}
+
+/*
+ * pgcolumnar_update_changes_key
+ *		Does the new row in slot change a key column of row oldRowNumber? Heap's
+ *		test: datum_image_eq over the INDEX_ATTR_BITMAP_KEY columns. With no key
+ *		column there is nothing to change. A row whose key columns cannot be
+ *		read counts as changed, which only makes the UPDATE wait more.
+ */
+static bool
+pgcolumnar_update_changes_key(Relation rel, uint64 oldRowNumber,
+							  TupleTableSlot *slot)
+{
+	TupleDesc	desc = RelationGetDescr(rel);
+	Bitmapset  *cols = pgcolumnar_key_columns(rel);
+	Datum	   *values;
+	bool	   *isnull;
+	int			m = -1;
+
+	if (bms_is_empty(cols))
+		return false;
+
+	if (pgcolumnar_key_cache.valid &&
+		pgcolumnar_key_cache.relid == RelationGetRelid(rel) &&
+		pgcolumnar_key_cache.relfilenode == rel->rd_rel->relfilenode &&
+		pgcolumnar_key_cache.rowNumber == oldRowNumber &&
+		bms_is_subset(cols, pgcolumnar_key_cache.attrs))
+	{
+		values = pgcolumnar_key_cache.values;
+		isnull = pgcolumnar_key_cache.isnull;
+	}
+	else
+	{
+		values = palloc0(sizeof(Datum) * desc->natts);
+		isnull = palloc0(sizeof(bool) * desc->natts);
+		if (!PgColumnarReadRowByNumberCols(rel, SnapshotAny, oldRowNumber,
+										   values, isnull, cols))
+			return true;
+	}
+
+	slot_getallattrs(slot);
+	while ((m = bms_next_member(cols, m)) >= 0)
+	{
+		Form_pg_attribute att = TupleDescAttr(desc, m);
+
+		if (isnull[m] != slot->tts_isnull[m])
+			return true;
+		if (!isnull[m] &&
+			!datum_image_eq(values[m], slot->tts_values[m], att->attbyval,
+							att->attlen))
+			return true;
+	}
+	return false;
+}
+
 static bool
 pgcolumnar_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 								 Snapshot snapshot, TupleTableSlot *slot)
@@ -2921,6 +3069,9 @@ pgcolumnar_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 	}
 	else
 		return false;
+
+	/* the old row of an UPDATE: keep its key columns for the key test (Q7) */
+	pgcolumnar_key_cache_fill(rel, rowNumber, slot);
 
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
@@ -3311,6 +3462,8 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	PgColumnarWriteState *writeState;
 	uint64		rowNumber;
 	TM_Result	conflict;
+	bool		keyUpdate;
+	uint8		markKind;
 
 	pgcolumnar_flush_if_buffered(rel, oldRowNumber);
 
@@ -3335,14 +3488,21 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	if (PgColumnarHasUniqueIndex(rel))
 		PgColumnarSerializeRowNow(rel, oldRowNumber);
 
-	PgColumnarMarkRowDeleted(rel, oldRowNumber, cid, PGCOLUMNAR_ROW_MARK_UPDATE);
-
 	/*
-	 * #2095: mark and publish first, then wait for the row's lockers (section
-	 * 4). Every UPDATE tests as a key UPDATE until key detection (step 4).
+	 * #2095, section 4: an UPDATE that changes a key column is a key UPDATE and
+	 * tests in AccessExclusive; any other tests in Exclusive, which a KeyShare
+	 * holder does not block. The mark records which, so a KeyShare locker that
+	 * comes later does not wait for a non-key UPDATE either (K2).
 	 */
-	pgcolumnar_publish_mark(rel, oldRowNumber, PGCOLUMNAR_ROW_MARK_UPDATE);
-	PgColumnarRowTagTestWrite(rel, oldRowNumber, LockTupleExclusive);
+	keyUpdate = pgcolumnar_update_changes_key(rel, oldRowNumber, slot);
+	*lockmode = keyUpdate ? LockTupleExclusive : LockTupleNoKeyExclusive;
+	markKind = keyUpdate ? PGCOLUMNAR_ROW_MARK_UPDATE : PGCOLUMNAR_ROW_MARK_NOKEY;
+
+	PgColumnarMarkRowDeleted(rel, oldRowNumber, cid, markKind);
+
+	/* mark and publish first, then wait for the row's lockers (section 4) */
+	pgcolumnar_publish_mark(rel, oldRowNumber, markKind);
+	PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
 
 	writeState = PgColumnarGetWriteState(rel);
 	slot_getallattrs(slot);
@@ -3499,11 +3659,35 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 												 slot->tts_values,
 												 slot->tts_isnull, NULL);
 			xwait = dirty.xmax;
+
+			/*
+			 * A flushed mark's kind, for a KeyShare locker only (K2): its own
+			 * catalog row is the one the dirty snapshot shows marking the row.
+			 */
+			if (TransactionIdIsValid(xwait) && mode == LockTupleKeyShare)
+			{
+				NativeRowGroupMetadata *rg;
+
+				InitDirtySnapshot(dirty);
+				rg = PgColumnarLookupRowGroup(storageId, &dirty, rowNumber);
+				if (rg != NULL)
+					k = PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
+													  rowNumber - rg->firstRowNumber,
+													  &dirty);
+			}
 		}
 		if (!TransactionIdIsValid(xwait))
 			break;
 		if (TransactionIdIsCurrentTransactionId(xwait))
 			COLUMNAR_UNSUPPORTED("row locking of a row this transaction deleted");
+
+		/*
+		 * K2 (section 5): an open UPDATE that changed no key column does not
+		 * block FOR KEY SHARE, as on heap. The row is still live to the latest
+		 * snapshot, so the lock is granted below.
+		 */
+		if (mode == LockTupleKeyShare && k == PGCOLUMNAR_ROW_MARK_NOKEY)
+			break;
 
 		kind = k;
 		tmfd->xmax = xwait;

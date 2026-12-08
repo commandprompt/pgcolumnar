@@ -186,7 +186,8 @@
 #define Anum_delete_vector_deleted_count 4
 #define Anum_delete_vector_updated 5
 #define Anum_delete_vector_moved 6
-#define Natts_delete_vector 6
+#define Anum_delete_vector_key_updated 7
+#define Natts_delete_vector 7
 
 static Oid	pgcolumnar_schema_oid(void);
 static Relation open_columnar_table(const char *name, LOCKMODE lockmode);
@@ -2164,7 +2165,9 @@ PgColumnarStorageRowShareHeldByMe(uint64 storageId)
  * A KIND MASK (#2095, section 7). delete_vector.updated and .moved are aligned
  * with bitmap: a row set in bitmap is an UPDATE's when set in updated, a move
  * to another partition's when set in moved, and a DELETE's when set in
- * neither. A row written before the columns existed reads as a DELETE.
+ * neither. key_updated marks the UPDATEs that changed a key column; an UPDATE
+ * not set there changed none, and a KeyShare locker need not wait for it (K2).
+ * A row written before the columns existed reads as a DELETE.
  * dv_merge_kind ORs the stored mask into *mask, allocating it when needed, as
  * the upsert merges the stored bitmap; dv_kind_datum writes NULL for no mask.
  */
@@ -2205,7 +2208,8 @@ dv_kind_datum(const char *mask, uint32 len, bool *isnull)
 /*
  * PgColumnarDeleteVectorRowKind
  *		The kind of the delete that marked bit bitIndex of the group, under
- *		snapshot: PGCOLUMNAR_ROW_MARK_DELETE, _UPDATE or _MOVE, or _UNKNOWN when
+ *		snapshot: PGCOLUMNAR_ROW_MARK_DELETE, _UPDATE (a key UPDATE), _NOKEY
+ *		(an UPDATE of non-key columns only) or _MOVE, or _UNKNOWN when
  *		no delete_vector row marks it. For a row locker that reaches a row whose
  *		writer committed and flushed (#2095, section 1).
  */
@@ -2226,15 +2230,23 @@ PgColumnarDeleteVectorRowKind(uint64 storageId, uint64 groupNumber,
 	ScanKeyInit(&key[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
 				F_INT8EQ, Int64GetDatum((int64) groupNumber));
 	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
-	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+
+	/*
+	 * An MVCC snapshot sees one version of the row. A dirty snapshot can see
+	 * the committed one and an open writer's newer one: take the version that
+	 * marks the row.
+	 */
+	while (kind == PGCOLUMNAR_ROW_MARK_UNKNOWN &&
+		   HeapTupleIsValid(tuple = systable_getnext(scan)))
 	{
-		static const AttrNumber attnos[3] = {Anum_delete_vector_bitmap,
-			Anum_delete_vector_updated, Anum_delete_vector_moved};
+		static const AttrNumber attnos[4] = {Anum_delete_vector_bitmap,
+			Anum_delete_vector_updated, Anum_delete_vector_moved,
+			Anum_delete_vector_key_updated};
 		static const uint8 kinds[3] = {PGCOLUMNAR_ROW_MARK_DELETE,
-			PGCOLUMNAR_ROW_MARK_UPDATE, PGCOLUMNAR_ROW_MARK_MOVE};
+			PGCOLUMNAR_ROW_MARK_NOKEY, PGCOLUMNAR_ROW_MARK_MOVE};
 		int			i;
 
-		for (i = 0; i < 3; i++)
+		for (i = 0; i < 4; i++)
 		{
 			bool		isnull;
 			Datum		d = heap_getattr(tuple, attnos[i], tupdesc, &isnull);
@@ -2255,7 +2267,14 @@ PgColumnarDeleteVectorRowKind(uint64 storageId, uint64 groupNumber,
 					break;		/* the bitmap does not mark the row */
 				continue;
 			}
-			kind = kinds[i];
+			if (i == 3)
+			{
+				/* an UPDATE's row whose key changed (K2) */
+				if (kind == PGCOLUMNAR_ROW_MARK_NOKEY)
+					kind = PGCOLUMNAR_ROW_MARK_UPDATE;
+			}
+			else
+				kind = kinds[i];
 		}
 	}
 	systable_endscan(scan);
@@ -2373,6 +2392,8 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 					  &rm->updated, rm->bitmapLen);
 		dv_merge_kind(existing, Anum_delete_vector_moved, tupdesc,
 					  &rm->moved, rm->bitmapLen);
+		dv_merge_kind(existing, Anum_delete_vector_key_updated, tupdesc,
+					  &rm->key_updated, rm->bitmapLen);
 
 		replaceTid = existing->t_self;
 		haveReplace = true;
@@ -2403,6 +2424,9 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 														   &nulls[Anum_delete_vector_updated - 1]);
 	values[Anum_delete_vector_moved - 1] = dv_kind_datum(rm->moved, rm->bitmapLen,
 														 &nulls[Anum_delete_vector_moved - 1]);
+	values[Anum_delete_vector_key_updated - 1] =
+		dv_kind_datum(rm->key_updated, rm->bitmapLen,
+					  &nulls[Anum_delete_vector_key_updated - 1]);
 
 	tuple = heap_form_tuple(tupdesc, values, nulls);
 

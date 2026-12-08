@@ -3079,6 +3079,9 @@ COMMENT ON FUNCTION pgcolumnar.iceberg_refs(text)
 -- an upgraded one converge.
 ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS updated bytea;
 ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS moved bytea;
+-- The UPDATEs that changed a key column (#2095, K2). A KeyShare locker waits for
+-- those and not for the others. An existing row has none.
+ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS key_updated bytea;
 
 CREATE FUNCTION pgcolumnar.row_lock_mark_usage(OUT entries_in_use bigint,
 											   OUT overflow_flushes bigint)

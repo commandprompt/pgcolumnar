@@ -13,6 +13,7 @@
 #define PGCOLUMNAR_ROW_MARK_DELETE	1
 #define PGCOLUMNAR_ROW_MARK_UPDATE	2
 #define PGCOLUMNAR_ROW_MARK_MOVE	3	/* moved to another partition */
+#define PGCOLUMNAR_ROW_MARK_NOKEY	4	/* an UPDATE that changed no key column (K2) */
 
 extern int	pgcolumnar_row_lock_marks;
 

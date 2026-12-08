@@ -53,6 +53,7 @@ typedef struct DeleteVectorChunkBuffer
 	 */
 	char	   *updated;
 	char	   *moved;
+	char	   *key_updated;
 } DeleteVectorChunkBuffer;
 
 /* pending delete marks for one storage id under one subtransaction */
@@ -343,15 +344,24 @@ PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid,
 	chunk->mask[bitIndex >> 3] |= (char) (1 << (bitIndex & 7));
 
 	/* the kind, for a locker that reaches the row after the flush (#2095) */
-	if (kind == PGCOLUMNAR_ROW_MARK_UPDATE || kind == PGCOLUMNAR_ROW_MARK_MOVE)
+	if (kind == PGCOLUMNAR_ROW_MARK_UPDATE || kind == PGCOLUMNAR_ROW_MARK_NOKEY ||
+		kind == PGCOLUMNAR_ROW_MARK_MOVE)
 	{
-		char	  **kmask = kind == PGCOLUMNAR_ROW_MARK_UPDATE
-			? &chunk->updated : &chunk->moved;
+		char	  **kmask = kind == PGCOLUMNAR_ROW_MARK_MOVE
+			? &chunk->moved : &chunk->updated;
 
 		if (*kmask == NULL)
 			*kmask = MemoryContextAllocZero(PgColumnarDeleteVectorContext,
 											chunk->maskLen);
 		(*kmask)[bitIndex >> 3] |= (char) (1 << (bitIndex & 7));
+	}
+	/* an UPDATE that changed a key column: a KeyShare locker waits for it (K2) */
+	if (kind == PGCOLUMNAR_ROW_MARK_UPDATE)
+	{
+		if (chunk->key_updated == NULL)
+			chunk->key_updated = MemoryContextAllocZero(PgColumnarDeleteVectorContext,
+														chunk->maskLen);
+		chunk->key_updated[bitIndex >> 3] |= (char) (1 << (bitIndex & 7));
 	}
 
 	/*
@@ -645,6 +655,7 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		rm.bitmapLen = chunk->maskLen;
 		rm.updated = chunk->updated;
 		rm.moved = chunk->moved;
+		rm.key_updated = chunk->key_updated;
 		rm.dirtyXmin = InvalidTransactionId;
 
 		/*
@@ -665,6 +676,11 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 			{
 				rm.moved = palloc(chunk->maskLen);
 				memcpy(rm.moved, chunk->moved, chunk->maskLen);
+			}
+			if (chunk->key_updated != NULL)
+			{
+				rm.key_updated = palloc(chunk->maskLen);
+				memcpy(rm.key_updated, chunk->key_updated, chunk->maskLen);
 			}
 		}
 

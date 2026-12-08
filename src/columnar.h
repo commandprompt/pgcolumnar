@@ -518,6 +518,7 @@ typedef struct DeleteVectorMetadata
 	/* bitmapLen bytes each, or NULL: an UPDATE's or a move's deletes (#2095) */
 	char	   *updated;
 	char	   *moved;
+	char	   *key_updated;
 	/* under a dirty snapshot: the transaction still writing this version (#2390) */
 	TransactionId dirtyXmin;
 } DeleteVectorMetadata;

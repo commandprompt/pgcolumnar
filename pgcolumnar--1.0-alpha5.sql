@@ -38,7 +38,9 @@ CREATE TABLE pgcolumnar.delete_vector (
 	-- aligned with bitmap: a row set here was deleted by an UPDATE, or moved
 	-- to another partition; set in neither, by a DELETE (#2095)
 	updated bytea,
-	moved bytea
+	moved bytea,
+	-- aligned with bitmap: the UPDATEs that changed a key column (#2095, K2)
+	key_updated bytea
 );
 
 CREATE UNIQUE INDEX delete_vector_pkey
