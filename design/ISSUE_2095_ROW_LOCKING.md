@@ -247,8 +247,10 @@ xmax.
   DELETE tests in AccessExclusive, so its record is always empty.
 - **An open delete in the chain (step 4 review, finding 2).** The follow can
   reach a version that another open transaction deleted, key-updated or moved.
-  It waits for that writer
-  under the locker's wait policy, as `heap_lock_updated_tuple` does. If the
+  It waits for that writer, as `heap_lock_updated_tuple` does. Unlike heap's,
+  it honours the locker's wait policy. NOWAIT raises 55P03 at once. SKIP
+  LOCKED skips the row and releases the tags the follow took (step 4 recheck,
+  nit 4 and finding 2). Heap's follow takes no wait policy and waits. If the
   writer aborted, the version is live and the lock stands. If it committed, the
   result is `TM_Deleted` for a DELETE and `TM_Updated` otherwise, which under
   READ COMMITTED is 40001, as for the first row. A chain longer than 100,000
@@ -513,3 +515,10 @@ step 7 (P2): between steps, row locks and upserts give results that today's
    - An UPDATE that sets a TOASTed key to an equal value it computed again
      does not wait for FOR KEY SHARE here. Heap's does, an over-lock its own
      `heap_update` comment accepts. `SET f = f` waits on neither.
+   - A FOR KEY SHARE that follows a row to a version an open writer deleted
+     honours NOWAIT and SKIP LOCKED here. Heap's follow ignores them and waits
+     (step 4 recheck, nit 4).
+   - The follow holds a row tag per version. With `max_locks_per_transaction`
+     at its default of 64, the shared lock table runs out at about 7,000
+     versions, with 53200. Heap takes no lock per version (step 4 recheck,
+     nit 5).
