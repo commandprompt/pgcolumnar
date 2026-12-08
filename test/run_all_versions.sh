@@ -81,6 +81,7 @@ SUITES=(
 	catalog_plan_index
 	catalog_scan_index
 	cluster_key_types
+	codec_untrusted_sizes
 	collation_change
 	column_extent
 	column_projection
@@ -134,6 +135,7 @@ SUITES=(
 	iceberg_fdw
 	iceberg_fdw_estimate
 	iceberg_fdw_projection
+	iceberg_hostile_metadata
 	iceberg_malformed
 	iceberg_name_mapping
 	iceberg_name_mapping_memory

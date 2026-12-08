@@ -1205,11 +1205,14 @@ PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber)
  *		transaction precedes oldestXmin (so no snapshot can still read its old
  *		contents), consuming that free_space row. Best-fit (smallest fitting range)
  *		to limit waste. Reservations are serialized by the relation extension lock,
- *		so no two callers race for the same row.
+ *		so no two callers race for the same row. *freedXid is set to the range's
+ *		freeing transaction: oldestXmin knows only the primary's snapshots, so the
+ *		caller WAL-logs it as a conflict horizon for standby snapshots (#2440).
  */
 bool
 PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
-						  TransactionId oldestXmin, uint64 *fileOffset)
+						  TransactionId oldestXmin, uint64 *fileOffset,
+						  TransactionId *freedXid)
 {
 	Oid			scanIdx;
 	Relation	rel = open_columnar_table("free_space", RowExclusiveLock);
@@ -1260,6 +1263,7 @@ PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
 	{
 		CatalogTupleDelete(rel, &bestTid);
 		*fileOffset = bestOff;
+		*freedXid = bestXid;
 
 		/*
 		 * Split: the reservation consumes a whole number of pages (allocLen), so
@@ -1425,10 +1429,16 @@ PgColumnarCheckFreeSpaceNoOverlap(uint64 storageId)
  *		still see the group and read those bytes, so truncating them would fault
  *		that reader. Only when every trailing free range is behind the horizon is
  *		the tail safe to drop.
+ *
+ *		*newestFreedXid is raised to the newest freeing transaction among those
+ *		trailing ranges, and left alone when there is none. oldestXmin knows only
+ *		the primary's snapshots, so the caller WAL-logs it as a conflict horizon
+ *		for standby snapshots before dropping the tail (#2440).
  */
 bool
 PgColumnarTrailingFreeSpaceSafe(uint64 storageId, uint64 liveEnd,
-							  TransactionId oldestXmin)
+							  TransactionId oldestXmin,
+							  TransactionId *newestFreedXid)
 {
 	Oid			scanIdx;
 	Relation	rel = open_columnar_table("free_space", AccessShareLock);
@@ -1459,6 +1469,10 @@ PgColumnarTrailingFreeSpaceSafe(uint64 storageId, uint64 liveEnd,
 			safe = false;
 			break;
 		}
+		if (TransactionIdIsNormal(fxid) &&
+			(!TransactionIdIsValid(*newestFreedXid) ||
+			 TransactionIdFollows(fxid, *newestFreedXid)))
+			*newestFreedXid = fxid;
 	}
 	systable_endscan(scan);
 	UnregisterSnapshot(snap);

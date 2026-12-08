@@ -4079,6 +4079,7 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 	uint64		fileOffset;
 	uint64		dataLength;
 	bool		reusedOffset;
+	TransactionId reusedXid = InvalidTransactionId;
 	int			validityBytes = (int) ((rowCount + 7) / 8);
 	ListCell   *lc;
 	int			c;
@@ -4251,7 +4252,18 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 	if (dataLength > 0 &&
 		CheckRelationLockedByMe(rel, ShareUpdateExclusiveLock, false))
 		reusedOffset = PgColumnarAllocateFreeSpace(PgColumnarStorageId(rel), dataLength,
-												 PgColumnarOldestXmin(rel), &fileOffset);
+												 PgColumnarOldestXmin(rel), &fileOffset,
+												 &reusedXid);
+
+	/*
+	 * The reuse gate above knows only the primary's snapshots. Before the reused
+	 * range's first page is WAL-logged, log its freeing xid as a conflict horizon,
+	 * so recovery cancels every standby snapshot that still sees the group the
+	 * range held, instead of letting it read these bytes (#2440).
+	 */
+	if (reusedOffset)
+		PgColumnarLogReuseConflict(rel, reusedXid,
+								   (BlockNumber) (fileOffset / COLUMNAR_BYTES_PER_PAGE));
 
 	LockRelationForExtension(rel, ExclusiveLock);
 	if (!reusedOffset)

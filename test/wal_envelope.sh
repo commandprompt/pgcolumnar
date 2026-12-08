@@ -12,10 +12,12 @@
 # a server, because what matters is the shape of the code that emits WAL:
 #
 #  1. The only WAL this extension emits is core's own: log_newpage and
-#     log_newpage_buffer, plus exactly two direct XLogInserts, each writing core's
+#     log_newpage_buffer, plus exactly three direct XLogInserts. Two write core's
 #     existing XLOG_SMGR_TRUNCATE record: PgColumnarTruncateMainFork for the main
-#     fork, and PgColumnarTruncateVMFork for the visibility-map fork (#2313).
-#     No custom rmgr, no new record types.
+#     fork, and PgColumnarTruncateVMFork for the visibility-map fork (#2313). The
+#     third, PgColumnarLogReuseConflict, writes core's XLOG_BTREE_REUSE_PAGE,
+#     whose redo only resolves a standby snapshot conflict, with no block
+#     registered (#2440). No custom rmgr, no new record types.
 #
 #  2. Each direct site keeps RelationTruncate's crash-safety envelope, in
 #     order: checkpoint delay set, critical section entered, record inserted,
@@ -69,11 +71,30 @@ scanned() {  # count -> the count, or a sentence when there was nothing to scan
 check "no custom resource manager is registered" \
 	"$(scanned "$(grep -rlE 'RegisterCustomRmgr|RmgrData[[:space:]]+[A-Za-z_]+[[:space:]]*=' "$SRC" | wc -l)")" "0"
 
-check "no rmgr id other than the smgr truncate is used" \
-	"$(scanned "$(grep -rhoE 'XLogInsert\([[:space:]]*RM_[A-Z_]+' "$SRC" | sort -u | grep -cv 'RM_SMGR_ID')")" "0"
+check "no rmgr id other than the smgr truncate and the btree reuse-page record is used" \
+	"$(scanned "$(grep -rhoE 'XLogInsert\([[:space:]]*RM_[A-Z_]+' "$SRC" | sort -u | grep -cvE 'RM_(SMGR|BTREE)_ID')")" "0"
 
-check "exactly two direct XLogInserts in the tree, one per truncate site" \
-	"$(grep -rc 'XLogInsert(' "$SRC"/*.c | awk -F: '{n += $2} END {print n}')" "2"
+check "exactly three direct XLogInserts in the tree: one per truncate site and the reuse conflict record" \
+	"$(grep -rc 'XLogInsert(' "$SRC"/*.c | awk -F: '{n += $2} END {print n}')" "3"
+
+# The borrowed btree record (#2440) must be the reuse-page one, whose redo only
+# resolves a snapshot conflict, written in one place and with no block: any other
+# btree record type would have core redo touch an index page this relation is not.
+rfn="$SRC/columnar_storage.c"
+rstart="$(grep -n '^PgColumnarLogReuseConflict(' "$rfn" | cut -d: -f1)"
+rend="$(awk -v s="$rstart" 'NR > s && /^[A-Za-z_][A-Za-z0-9_]*\(/ {print NR; exit}' "$rfn")"
+[ -z "$rend" ] && rend="$(wc -l < "$rfn")"
+btree_shape() {
+	local here tree blocks
+	[ -n "$rstart" ] || { echo "PgColumnarLogReuseConflict not found"; return; }
+	here="$(awk -v s="$rstart" -v e="$rend" 'NR >= s && NR <= e && index($0, "XLogInsert(RM_BTREE_ID, XLOG_BTREE_REUSE_PAGE)") {n++} END {print n+0}' "$rfn")"
+	tree="$(grep -rhoE 'XLogInsert\([[:space:]]*RM_BTREE_ID' "$SRC"/*.c | wc -l)"
+	blocks="$(awk -v s="$rstart" -v e="$rend" 'NR >= s && NR <= e && /XLogRegister(Buffer|Block)/ {n++} END {print n+0}' "$rfn")"
+	[ "$here" = 1 ] && [ "$tree" = 1 ] && [ "$blocks" = 0 ] && echo yes \
+		|| echo "no (reuse-page inserts there $here, btree inserts in the tree $tree, blocks registered $blocks)"
+}
+check "the one btree record is XLOG_BTREE_REUSE_PAGE, in PgColumnarLogReuseConflict, with no block registered" \
+	"$(btree_shape)" "yes"
 
 check "every other WAL emitter is a core full-page-image helper" \
 	"$(scanned "$(grep -rhoE '\b(log_newpage|log_newpage_buffer|XLogInsert|GenericXLogFinish|XLogRegisterBuffer)\b' "$SRC"/*.c \
