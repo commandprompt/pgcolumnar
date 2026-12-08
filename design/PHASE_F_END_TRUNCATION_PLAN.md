@@ -19,7 +19,9 @@ Notes from implementation:
 - Concurrency is pinned by three isolation specs: `truncate_vs_reader` (horizon
   guard), `truncate_vs_writer` (conditional AEL yields to an uncommitted writer,
   no wait), `truncate_vs_truncate` (two truncations serialize on
-  ShareUpdateExclusiveLock; the second finds nothing left).
+  ShareUpdateExclusiveLock and exactly one reclaims: on PostgreSQL 17 and later
+  the first, and the second finds nothing left; on 15 and 16 the first yields
+  its conditional AEL to the second, queued behind it, which then reclaims).
 - Abort safety (revised after review): truncate refuses to run inside a
   transaction block, is ordered so the physical shrink precedes the (non-rolled-
   back) highwater lowering, and purges stale free ranges at the start of each run.
