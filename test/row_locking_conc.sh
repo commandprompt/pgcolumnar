@@ -743,6 +743,26 @@ skipfol() {
 	echo "D:$d"
 }
 N=$((N + 1)); check "a FOR KEY SHARE SKIP LOCKED that skips a row while following it to a version an open writer deletes leaves no tag behind, so a later DELETE does not wait" "$(skipfol)" "D:ok"
+# step 4 recheck, NOHOPREL: W updates row 1 twice, with a savepoint between, then locks the
+# newest version FOR UPDATE. L's SKIP LOCKED takes version 2's tag fresh, then finds version
+# 3's tag busy and skips. W rolls the savepoint back and commits, so version 2 is the row. L
+# stays open, so a version 2 tag the follow kept would make D wait. -> "D:<D's DELETE>"
+busyhop() {
+	local t d
+	t="bh${N}"
+	fresh "$t" pgcolumnar
+	send b "BEGIN; UPDATE $t SET v = 5 WHERE id = 1; SAVEPOINT s; UPDATE $t SET v = 6 WHERE id = 1; SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
+	sess_sync b "bhb$N" >/dev/null
+	send a "BEGIN; SELECT count(*) FROM (SELECT v FROM $t WHERE id = 1 FOR KEY SHARE SKIP LOCKED) s;"
+	sess_sync a "bha$N" >/dev/null
+	send b "ROLLBACK TO s; COMMIT;"
+	sess_sync b "bhc$N" >/dev/null
+	d="$(q_state "BEGIN; SET LOCAL lock_timeout = '2s'; DELETE FROM $t WHERE id = 1; ROLLBACK;")"
+	send a "ROLLBACK;"
+	sess_sync a "bhd$N" >/dev/null
+	echo "D:$d"
+}
+N=$((N + 1)); check "a FOR KEY SHARE SKIP LOCKED that skips a row because a later version's own tag is busy leaves no tag on the versions it passed, so a later DELETE does not wait" "$(busyhop)" "D:ok"
 # new finding 3: W's non-key UPDATE of row 1 is flushed, so L reads W's pointer from the
 # catalog. pgcolumnar.row_lock_hold_ms pauses L just before that read. W commits and VACUUM
 # runs in the pause. L's snapshot is older than W's commit, so the pointer must stay.
