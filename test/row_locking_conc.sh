@@ -684,6 +684,31 @@ ptrcap() {
 	echo "D:$d"
 }
 both1 "a FOR KEY SHARE taken while a non-key UPDATE pauses after its capture follows the forward pointer, so a later DELETE waits for it and gets 55P03 at its lock timeout" "D:55P03" ptrcap
+# finding 5: nothing pruned row_lock_record or row_forward. L's FOR KEY SHARE on row 5 is
+# carried by W's non-key UPDATE, and a second non-key UPDATE no one holds writes pointers.
+# After L ends, VACUUM must leave neither table a row for the storage.
+# A VACUUM while L runs must keep L's record, so D's DELETE of row 5 still waits.
+# -> "before:<both tables had rows: yes|no> during:<D's DELETE> after:<records>,<pointers>"
+prune() {
+	local t cnt before during
+	t="pr${N}"
+	fresh "$t" pgcolumnar
+	cnt="SELECT (SELECT count(*) FROM pgcolumnar.row_lock_record WHERE storage_id = pgcolumnar.get_storage_id('$t'))
+	         || ',' || (SELECT count(*) FROM pgcolumnar.row_forward WHERE storage_id = pgcolumnar.get_storage_id('$t'))"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 5 FOR KEY SHARE;"
+	sess_sync a "pra$N" >/dev/null
+	q "UPDATE $t SET v = 7 WHERE id = 5;" >/dev/null
+	q "UPDATE $t SET v = 1 WHERE id BETWEEN 100 AND 110;" >/dev/null
+	before="$(q "$cnt")"
+	q "VACUUM $t;" >/dev/null
+	during="$(q_state "BEGIN; SET LOCAL lock_timeout = '2s'; DELETE FROM $t WHERE id = 5; ROLLBACK;")"
+	send a "ROLLBACK;"
+	sess_sync a "prb$N" >/dev/null
+	q "VACUUM $t;" >/dev/null
+	case "$before" in 0,*|*,0|"") before=no ;; *) before=yes ;; esac
+	echo "before:$before during:$during after:$(q "$cnt")"
+}
+N=$((N + 1)); check "VACUUM keeps a carried record while its holder runs, so a DELETE still waits, and removes the records and forward pointers once the holders have ended" "$(prune)" "before:yes during:55P03 after:0,0"
 
 # R2 overlapping: A locks 1000 rows, below the budget, so it holds no gate lock. B
 # locks 1500 others and escalates at once, without waiting. A's next 500 rows then

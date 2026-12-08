@@ -374,6 +374,27 @@ def _k1prep(dsn, t, am):
     return f"D:{d}|{rl1._read(dsn, f'SELECT count(*) FROM {t} WHERE id = 5')}"
 
 
+def _prune(dsn, t):
+    """#2095 step 4 review, finding 5, as the shell's prune"""
+    rl1._fresh(dsn, t, "pgcolumnar")
+    cnt = (f"SELECT (SELECT count(*) FROM pgcolumnar.row_lock_record WHERE storage_id = pgcolumnar.get_storage_id('{t}'))"
+           f" || ',' || (SELECT count(*) FROM pgcolumnar.row_forward WHERE storage_id = pgcolumnar.get_storage_id('{t}'))")
+    a = psycopg.connect(dsn)
+    try:
+        a.execute(f"SELECT v FROM {t} WHERE id = 5 FOR KEY SHARE")
+        rl1._quiet(dsn, f"UPDATE {t} SET v = 7 WHERE id = 5")
+        rl1._quiet(dsn, f"UPDATE {t} SET v = 1 WHERE id BETWEEN 100 AND 110")
+        before = rl1._read(dsn, cnt)
+        rl1._quiet(dsn, f"VACUUM {t}")
+        during = _txn_state(dsn, f"DELETE FROM {t} WHERE id = 5")
+        a.rollback()
+    finally:
+        a.close()
+    rl1._quiet(dsn, f"VACUUM {t}")
+    ok = "no" if before in ("", None) or before.startswith("0,") or before.endswith(",0") else "yes"
+    return f"before:{ok} during:{during} after:{rl1._read(dsn, cnt)}"
+
+
 def _ptrcap(dsn, t, am):
     """#2095 step 4 review, finding 4, as the shell's ptrcap -> "D:<D's DELETE>" """
     rl1._fresh(dsn, t, am, "nokey")
@@ -615,6 +636,7 @@ def rlc(pgc_cluster):
             r[("takeover", am)] = _takeover(dsn, f"to_{am[0]}", am)
         r["takeover_used"] = USAGE.get("to", "not measured")
         r["pubfirst"] = _pubfirst(dsn, "pf")
+        r["prune"] = _prune(dsn, "prn")
         for am in ("heap", "pgcolumnar"):
             r[("k1prep", am)] = _k1prep(dsn, f"kp_{am[0]}", am)
             r[("ptrcap", am)] = _ptrcap(dsn, f"pc_{am[0]}", am)
@@ -937,6 +959,11 @@ def test_curcid_heap_control(rlc, expect):
 def test_curcid(rlc, expect):
     expect.text(rlc[("curcid", "pgcolumnar")], _want("curcid", "pgcolumnar"),
                 "a transaction that deleted another row, then updated a held row's non-key column, waits for the FOR KEY SHARE when it deletes its own new version")
+
+
+def test_prune(rlc, expect):
+    expect.text(rlc["prune"], "before:yes during:55P03 after:0,0",
+                "VACUUM keeps a carried record while its holder runs, so a DELETE still waits, and removes the records and forward pointers once the holders have ended")
 
 
 def test_escw_heap_control(rlc, expect):
