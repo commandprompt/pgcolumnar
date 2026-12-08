@@ -3941,6 +3941,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 	uint64	   *taken = NULL;	/* rows whose tag this call took fresh */
 	int			ntaken = 0;
 	int			maxtaken = 0;
+	TM_Result	result;
 
 	for (hops = 0; hops < 100000; hops++)
 	{
@@ -3964,13 +3965,17 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 												   &dirty);
 		}
 		if (forward == 0)
-			return TM_Ok;
+		{
+			result = TM_Ok;
+			goto done;
+		}
 
 		r = PgColumnarRowTagLock(rel, forward, mode, wait_policy, &fresh);
 		if (r != TM_Ok)
 		{
 			pgcolumnar_follow_release(rel, taken, ntaken, mode, r);
-			return r;
+			result = r;
+			goto done;
 		}
 		if (fresh)
 		{
@@ -3985,7 +3990,10 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 
 		row = forward;
 		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
-			return TM_Ok;
+		{
+			result = TM_Ok;
+			goto done;
+		}
 		if (kind == PGCOLUMNAR_ROW_MARK_NOKEY)
 			continue;
 
@@ -4007,12 +4015,19 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 						 errmsg("could not obtain lock on row in relation \"%s\"",
 								RelationGetRelationName(rel))));
 			pgcolumnar_follow_release(rel, taken, ntaken, mode, TM_WouldBlock);
-			return TM_WouldBlock;
+			result = TM_WouldBlock;
+			goto done;
 		}
 		if (!TransactionIdDidCommit(xwait))
-			return TM_Ok;		/* it aborted: this version is live */
+		{
+			result = TM_Ok;		/* it aborted: this version is live */
+			goto done;
+		}
 		if (kind == PGCOLUMNAR_ROW_MARK_DELETE)
-			return TM_Deleted;
+		{
+			result = TM_Deleted;
+			goto done;
+		}
 		if (kind == PGCOLUMNAR_ROW_MARK_MOVE)
 		{
 			if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
@@ -4020,13 +4035,15 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 						(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 						 errmsg("tuple to be locked was already moved to another partition due to concurrent update")));
 			ItemPointerSetMovedPartitions(&tmfd->ctid);
-			return TM_Updated;
+			result = TM_Updated;
+			goto done;
 		}
 		if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
 			ereport(ERROR,
 					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
-		return TM_Updated;
+		result = TM_Updated;
+		goto done;
 	}
 
 	/* nit 8: never grant past a chain this long */
@@ -4034,7 +4051,13 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 			 errmsg("columnar: row lock chain of relation \"%s\" is longer than %d versions",
 					RelationGetRelationName(rel), hops)));
-	return TM_Ok;				/* keep the compiler quiet */
+	result = TM_Ok;				/* keep the compiler quiet */
+
+done:
+	/* step 4 approval, nit 1: every return frees the list of fresh tags */
+	if (taken != NULL)
+		pfree(taken);
+	return result;
 }
 
 /*
@@ -8541,9 +8564,10 @@ _PG_init(void)
 							NULL, NULL, NULL);
 
 	DefineCustomIntVariable("pgcolumnar.row_lock_hold_ms",
-							"Dev/test: wait this many ms inside a same-row "
-							"UPDATE probe, between the row's bucket and the "
-							"storage lock.",
+							"Dev/test: pause this many ms at the row-lock "
+							"test points: inside a same-row UPDATE probe, "
+							"after a writer's capture, and before a locker "
+							"reads a forward pointer from the catalog.",
 							NULL,
 							&pgcolumnar_row_lock_hold_ms,
 							0, 0, 600000,
