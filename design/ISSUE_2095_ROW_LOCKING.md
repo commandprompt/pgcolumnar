@@ -201,6 +201,11 @@ xmax.
 - **The forward pointer.** W's mark for the old row #1 records the new row #2.
   A KeyShare locker that skips the wait under K2 takes #1's tag and reads #1's
   mark. It then takes #2's tag too, and on along the pointers.
+- **The writer's order (step 4c).** W writes #2, then sets the pointer, then
+  captures #1's holders. The pointer goes into W's shared mark entry, under the
+  lock a locker reads it with. It also goes into the buffer that the flush
+  writes to `row_forward`. If the shared table was full, the mark is already in the
+  catalog without the pointer, so W flushes again before the capture.
 - **The carried record.** After W publishes #1's mark, it reads #1's tag holders
   with `GetLockConflicts(&tag, AccessExclusiveLock, &n)`. It adds the xids of
   #1's own record that are still in progress, and stores them all as #2's record.
@@ -261,9 +266,14 @@ still open. Older rows read the new columns as empty.
 - `pgcolumnar.delete_vector` gains `updated bytea`, `moved bytea` and
   `key_updated bytea`, aligned with `bitmap`. A deleted row with neither
   `updated` nor `moved` set is a DELETE.
-- It also gains `forward_offset integer[]` and `forward_row bigint[]`: for each
-  row that an UPDATE deleted, its offset in the group and the new version's row
-  number. Rows deleted by DELETE or COPY carry nothing.
+- **Changed in step 4c, for review.** The forward pointers do not go in
+  `delete_vector`. They go in a new catalog table, `pgcolumnar.row_forward
+  (storage_id bigint, group_number bigint, offsets integer[], rows bigint[])`,
+  with an index on the first two columns. Each flush appends one row per group
+  for the pointers it carries, sorted by offset, and rewrites nothing. So a
+  single-row UPDATE statement costs the same however many came before it (P1).
+  Only a non-key UPDATE writes a pointer. A row goes with its group when the
+  group is retired, and with its storage.
 - A new catalog table `pgcolumnar.row_lock_record(storage_id bigint,
   row_number bigint, holders xid8[])`, with a primary key on the first two
   columns. A row appears only when the capture found a holder, so usually
@@ -272,7 +282,7 @@ still open. Older rows read the new columns as empty.
 - `moved` means moved to another partition only. An online rewrite retires
   groups and marks no row.
 
-**To measure in step 4 (P1).** A flush rewrites the forward arrays with the
+**P1, as first proposed.** A flush rewrites the forward arrays with the
 whole catalog row. That is 12 bytes per updated row, or about 1.8 MB TOASTed
 for a fully updated group of 150,000 rows. So N single-row UPDATE statements on one group
 could cost O(N × updated rows). Two cases, against today's bitmap-only flush:
