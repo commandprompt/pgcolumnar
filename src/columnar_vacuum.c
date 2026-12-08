@@ -4002,7 +4002,6 @@ static int64
 pgcolumnar_do_end_truncation(Relation rel)
 {
 	uint64		base = PgColumnarStorageId(rel);
-	TransactionId oldestXmin = PgColumnarOldestXmin(rel);
 	List	   *storages = pgcolumnar_end_truncation_storages(base);
 	ListCell   *lc;
 	uint64		liveEnd = COLUMNAR_FIRST_LOGICAL_OFFSET;
@@ -4011,7 +4010,7 @@ pgcolumnar_do_end_truncation(Relation rel)
 	Snapshot	snap;
 	BlockNumber oldnblocks;
 	BlockNumber truncBlock;
-	TransactionId newestFreedXid = InvalidTransactionId;
+	FullTransactionId newestFreedXid = InvalidFullTransactionId;
 
 	PgColumnarReadMetapage(rel, &meta);
 	highwater = meta.reservedOffset;
@@ -4055,10 +4054,16 @@ pgcolumnar_do_end_truncation(Relation rel)
 	if (truncBlock >= oldnblocks)
 		return 0;				/* no trailing blocks to reclaim */
 
-	/* the trailing region must be entirely behind the oldest-xmin horizon */
+	/*
+	 * The trailing region must be entirely behind the horizon. The call before
+	 * the checks is not for its value: it brings this backend's horizon up to
+	 * date, which their GlobalVisCheckRemovableFullXid relies on, as btree's
+	 * recycling does (nbtpage.c, _bt_pendingfsm_finalize).
+	 */
+	(void) PgColumnarOldestXmin(rel);
 	foreach(lc, storages)
-		if (!PgColumnarTrailingFreeSpaceSafe(*(uint64 *) lfirst(lc), liveEnd,
-										   oldestXmin, &newestFreedXid))
+		if (!PgColumnarTrailingFreeSpaceSafe(rel, *(uint64 *) lfirst(lc), liveEnd,
+										   &newestFreedXid))
 			return 0;			/* a recent retirement is in the tail; retry later */
 
 	/*

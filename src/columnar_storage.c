@@ -736,39 +736,29 @@ PgColumnarTruncateMainFork(Relation rel, BlockNumber newnblocks)
  *		The horizon is freedXid itself: a snapshot with xmin == freedXid still
  *		sees the freeing transaction as running, so it must be cancelled too, and
  *		ResolveRecoveryConflictWithSnapshot cancels every xmin at or before it.
- *		Reuse is allowed only once freedXid precedes the oldest xmin, so it is
- *		recent and widens against the next full xid without ambiguity.
+ *		free_space stores it as a full xid (#2445), as btree's safexid is, so it
+ *		goes into the record as it is and nothing is widened. 0, 1 and 2 are
+ *		frozen ranges, which no snapshot can still see: nothing is logged.
  */
 void
-PgColumnarLogReuseConflict(Relation rel, TransactionId freedXid, BlockNumber block)
+PgColumnarLogReuseConflict(Relation rel, FullTransactionId freedXid, BlockNumber block)
 {
 	xl_btree_reuse_page xlrec;
-	FullTransactionId nextXid;
-	FullTransactionId horizon;
 
-	if (!TransactionIdIsNormal(freedXid) || !XLogStandbyInfoActive() ||
-		!RelationNeedsWAL(rel))
+	if (FullTransactionIdPrecedes(freedXid, FirstNormalFullTransactionId) ||
+		!XLogStandbyInfoActive() || !RelationNeedsWAL(rel))
 		return;
-
-	nextXid = ReadNextFullTransactionId();
-#if PG_VERSION_NUM >= 170000
-	horizon = FullTransactionIdFromAllowableAt(nextXid, freedXid);
-#else
-	/* PG 15 and 16: procarray.c's FullXidRelativeTo, which is static there */
-	horizon = FullTransactionIdFromU64(U64FromFullTransactionId(nextXid) +
-									   (int32) (freedXid - XidFromFullTransactionId(nextXid)));
-#endif
 
 	memset(&xlrec, 0, sizeof(xlrec));
 #if PG_VERSION_NUM >= 160000
 	xlrec.locator = COLUMNAR_SMGR_LOCATOR(RelationGetSmgr(rel));
 	xlrec.block = block;
-	xlrec.snapshotConflictHorizon = horizon;
+	xlrec.snapshotConflictHorizon = freedXid;
 	xlrec.isCatalogRel = false;
 #else
 	xlrec.node = COLUMNAR_SMGR_LOCATOR(RelationGetSmgr(rel));
 	xlrec.block = block;
-	xlrec.latestRemovedFullXid = horizon;
+	xlrec.latestRemovedFullXid = freedXid;
 #endif
 
 	XLogBeginInsert();
