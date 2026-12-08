@@ -3383,6 +3383,135 @@ pgcolumnar_flush_if_buffered(Relation rel, uint64 rowNumber)
 }
 
 /*
+ * THE CARRIED RECORD (#2095, section 6, K1). pgcolumnar_records_may_exist says
+ * whether storageId can have any record under snapshot, once per statement
+ * rather than once per row: a bulk DELETE then costs no catalog probe per row.
+ * Two snapshots with the same xact completion count, xmin, xmax and curcid in
+ * one transaction see the same transactions as committed, so they see the same
+ * records. A snapshot without a completion count is never cached.
+ */
+#if PG_VERSION_NUM >= 170000
+#define PGC_TAM_MY_LXID (MyProc->vxid.lxid)
+#else
+#define PGC_TAM_MY_LXID (MyProc->lxid)
+#endif
+
+static struct
+{
+	bool		valid;
+	bool		any;
+	uint64		storageId;
+	uint64		completion;
+	TransactionId xmin;
+	TransactionId xmax;
+	CommandId	curcid;
+	LocalTransactionId lxid;
+}			pgcolumnar_record_cache;
+
+static bool
+pgcolumnar_records_may_exist(uint64 storageId, Snapshot snapshot)
+{
+	bool		any;
+
+	if (snapshot == NULL)
+		snapshot = GetActiveSnapshot();
+	if (pgcolumnar_record_cache.valid &&
+		snapshot->snapXactCompletionCount != 0 &&
+		pgcolumnar_record_cache.storageId == storageId &&
+		pgcolumnar_record_cache.completion == snapshot->snapXactCompletionCount &&
+		pgcolumnar_record_cache.xmin == snapshot->xmin &&
+		pgcolumnar_record_cache.xmax == snapshot->xmax &&
+		pgcolumnar_record_cache.curcid == snapshot->curcid &&
+		pgcolumnar_record_cache.lxid == PGC_TAM_MY_LXID)
+		return pgcolumnar_record_cache.any;
+
+	any = PgColumnarRowLockRecordPresent() &&
+		PgColumnarRowLockRecordAny(storageId, snapshot);
+
+	pgcolumnar_record_cache.valid = true;
+	pgcolumnar_record_cache.any = any;
+	pgcolumnar_record_cache.storageId = storageId;
+	pgcolumnar_record_cache.completion = snapshot->snapXactCompletionCount;
+	pgcolumnar_record_cache.xmin = snapshot->xmin;
+	pgcolumnar_record_cache.xmax = snapshot->xmax;
+	pgcolumnar_record_cache.curcid = snapshot->curcid;
+	pgcolumnar_record_cache.lxid = PGC_TAM_MY_LXID;
+	return any;
+}
+
+/*
+ * pgcolumnar_wait_carried
+ *		A DELETE or key UPDATE of row rowNumber waits for each KeyShare holder
+ *		carried to it that is still in progress (section 6, "the tester"). There
+ *		is no walk: each UPDATE carried the holders forward, so a hot row costs
+ *		what a cold one does.
+ */
+static void
+pgcolumnar_wait_carried(Relation rel, uint64 storageId, uint64 rowNumber,
+						Snapshot snapshot, ItemPointer tid, XLTW_Oper oper)
+{
+	TransactionId *xids;
+	int			n;
+	int			i;
+
+	if (snapshot == NULL)
+		snapshot = GetActiveSnapshot();
+	if (!pgcolumnar_records_may_exist(storageId, snapshot))
+		return;
+	n = PgColumnarRowLockRecordRead(storageId, rowNumber, snapshot, &xids);
+	for (i = 0; i < n; i++)
+		if (!TransactionIdIsCurrentTransactionId(xids[i]) &&
+			TransactionIdIsInProgress(xids[i]))
+			XactLockTableWait(xids[i], rel, tid, oper);
+}
+
+/*
+ * pgcolumnar_capture_holders
+ *		For a non-key UPDATE of oldRowNumber: the KeyShare holders of its tag,
+ *		and the holders carried to it that are still in progress (section 6,
+ *		"the carried record"). Either a holder's tag came before this capture,
+ *		so it is here, or its read came after the writer's mark, so it follows
+ *		the forward pointer. Returns how many, in *xids.
+ */
+static int
+pgcolumnar_capture_holders(Relation rel, uint64 storageId, uint64 oldRowNumber,
+						   Snapshot snapshot, TransactionId **xids)
+{
+	TransactionId *carried;
+	int			n;
+	int			m = 0;
+	int			i;
+	int			j;
+
+	*xids = NULL;
+	if (!PgColumnarRowLockRecordPresent())
+		return 0;
+	n = PgColumnarRowTagHolders(rel, oldRowNumber, xids);
+	if (snapshot == NULL)
+		snapshot = GetActiveSnapshot();
+	if (pgcolumnar_records_may_exist(storageId, snapshot))
+		m = PgColumnarRowLockRecordRead(storageId, oldRowNumber, snapshot, &carried);
+	if (m == 0)
+		return n;
+
+	*xids = *xids == NULL ? palloc(sizeof(TransactionId) * m)
+		: repalloc(*xids, sizeof(TransactionId) * (n + m));
+	for (i = 0; i < m; i++)
+	{
+		bool		dup = false;
+
+		if (TransactionIdIsCurrentTransactionId(carried[i]) ||
+			!TransactionIdIsInProgress(carried[i]))
+			continue;
+		for (j = 0; j < n && !dup; j++)
+			dup = TransactionIdEquals((*xids)[j], carried[i]);
+		if (!dup)
+			(*xids)[n++] = carried[i];
+	}
+	return n;
+}
+
+/*
  * pgcolumnar_publish_mark
  *		Publish a writer's mark of a row in the shared table (#2095, section 5).
  *		A full table makes the writer flush its marks of this relation instead,
@@ -3443,6 +3572,8 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		pgcolumnar_publish_mark(rel, rowNumber, kind);
 	}
 	PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
+	pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), rowNumber, snapshot,
+							tid, XLTW_Delete);
 	return TM_Ok;
 }
 
@@ -3464,6 +3595,8 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	TM_Result	conflict;
 	bool		keyUpdate;
 	uint8		markKind;
+	TransactionId *holders = NULL;
+	int			nholders = 0;
 
 	pgcolumnar_flush_if_buffered(rel, oldRowNumber);
 
@@ -3504,6 +3637,18 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	pgcolumnar_publish_mark(rel, oldRowNumber, markKind);
 	PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
 
+	/*
+	 * Section 6: a key UPDATE also waits for the KeyShare holders carried to
+	 * this row. A non-key UPDATE carries them, with the row's own KeyShare
+	 * holders, to the new version once it has a row number.
+	 */
+	if (keyUpdate)
+		pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), oldRowNumber,
+								snapshot, otid, XLTW_Update);
+	else
+		nholders = pgcolumnar_capture_holders(rel, PgColumnarStorageId(rel),
+											  oldRowNumber, snapshot, &holders);
+
 	writeState = PgColumnarGetWriteState(rel);
 	slot_getallattrs(slot);
 
@@ -3513,6 +3658,11 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	(void) GetCurrentTransactionId();	/* as heap_update does: see tuple_insert */
 	rowNumber = PgColumnarWriteRowCid(writeState, rel, slot->tts_values,
 									slot->tts_isnull, cid);
+
+	/* the carried record: the old row's KeyShare holders now guard this one */
+	if (nholders > 0)
+		PgColumnarRowLockRecordWrite(PgColumnarStorageId(rel), rowNumber,
+									 holders, nholders);
 
 	/*
 	 * The new version is a new row number. Projections store that number as
@@ -3627,6 +3777,12 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 
 	if (PgColumnarDeleteVectorBufferedDeleted(rel, rowNumber, NULL))
 		COLUMNAR_UNSUPPORTED("row locking of a row this transaction deleted");
+
+	/*
+	 * A locker takes an xid, as heap_lock_tuple does, so a writer that carries
+	 * this lock to a new version can record whom to wait for (section 6).
+	 */
+	(void) GetCurrentTransactionId();
 
 	result = PgColumnarRowTagLock(rel, rowNumber, mode, wait_policy, &fresh);
 	if (result != TM_Ok)

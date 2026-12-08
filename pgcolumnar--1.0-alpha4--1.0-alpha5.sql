@@ -3083,6 +3083,15 @@ ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS moved bytea;
 -- those and not for the others. An existing row has none.
 ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS key_updated bytea;
 
+-- The carried record (#2095, section 6), as pgcolumnar--1.0-alpha5.sql has it.
+CREATE TABLE pgcolumnar.row_lock_record (
+	storage_id bigint NOT NULL,
+	row_number bigint NOT NULL,
+	holders xid8[] NOT NULL
+);
+CREATE UNIQUE INDEX row_lock_record_pkey
+	ON pgcolumnar.row_lock_record USING btree (storage_id, row_number);
+
 CREATE FUNCTION pgcolumnar.row_lock_mark_usage(OUT entries_in_use bigint,
 											   OUT overflow_flushes bigint)
 	RETURNS record

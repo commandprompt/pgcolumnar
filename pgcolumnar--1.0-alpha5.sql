@@ -46,6 +46,18 @@ CREATE TABLE pgcolumnar.delete_vector (
 CREATE UNIQUE INDEX delete_vector_pkey
 	ON pgcolumnar.delete_vector USING btree (storage_id, group_number);
 
+-- The carried record (#2095, section 6): the KeyShare holders of an old row
+-- that a non-key UPDATE carried to the new version, row_number. A DELETE or key
+-- UPDATE of that row waits for those still in progress. A row has a record only
+-- when the UPDATE found a holder.
+CREATE TABLE pgcolumnar.row_lock_record (
+	storage_id bigint NOT NULL,
+	row_number bigint NOT NULL,
+	holders xid8[] NOT NULL
+);
+CREATE UNIQUE INDEX row_lock_record_pkey
+	ON pgcolumnar.row_lock_record USING btree (storage_id, row_number);
+
 /* ---------------------------------------------------------------------------
  * pgcolumnar.options (spec 7.4)
  *

@@ -51,6 +51,12 @@ extern List *PgColumnarComputeAllVisibleGroupsEx(uint64 storageId,
 											   TransactionId oldestXmin,
 											   uint64 *totalRows);
 extern bool PgColumnarGroupHasDeleteDirty(uint64 storageId, uint64 groupNumber);
+extern bool PgColumnarRowLockRecordPresent(void);
+extern void PgColumnarRowLockRecordWrite(uint64 storageId, uint64 rowNumber,
+										 const TransactionId *xids, int n);
+extern int	PgColumnarRowLockRecordRead(uint64 storageId, uint64 rowNumber,
+										Snapshot snapshot, TransactionId **xids);
+extern bool PgColumnarRowLockRecordAny(uint64 storageId, Snapshot snapshot);
 
 extern void PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s);
 

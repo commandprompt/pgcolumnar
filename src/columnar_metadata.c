@@ -2486,6 +2486,138 @@ delete_rows_by_storage_id(const char *tableName, AttrNumber storageAttno,
 	table_close(rel, RowExclusiveLock);
 }
 
+/* -------------------------------------------------------------------------
+ * pgcolumnar.row_lock_record: the carried record (#2095, section 6, K1)
+ *
+ * A columnar UPDATE writes the new version under a new row number, and row
+ * lock tags are keyed by row number, so a KeyShare lock on the old row does not
+ * cover the new one. Heap carries KeyShare lockers forward in the new version's
+ * xmax. Here a non-key UPDATE stores the old row's KeyShare holders as the new
+ * row's record, and a DELETE or key UPDATE of the new row waits for those still
+ * in progress. A row gets a record only when the UPDATE found a holder.
+ *
+ * Read and written under the caller's snapshot. A writer of the new row can see
+ * it only once the UPDATE that made it has committed, or is its own, and the
+ * record commits with that UPDATE. So the same snapshot that shows the row
+ * shows its record.
+ * ------------------------------------------------------------------------- */
+#define Natts_row_lock_record 3
+#define Anum_row_lock_record_storage_id 1
+#define Anum_row_lock_record_row_number 2
+#define Anum_row_lock_record_holders 3
+
+/* the table exists only once the SQL is at 1.0-alpha5 with #2095 */
+bool
+PgColumnarRowLockRecordPresent(void)
+{
+	return OidIsValid(get_relname_relid("row_lock_record", pgcolumnar_schema_oid()));
+}
+
+/*
+ * PgColumnarRowLockRecordWrite
+ *		Store xids, n of them, as the record of (storageId, rowNumber).
+ */
+void
+PgColumnarRowLockRecordWrite(uint64 storageId, uint64 rowNumber,
+							 const TransactionId *xids, int n)
+{
+	Relation	rel = open_columnar_table("row_lock_record", RowExclusiveLock);
+	Datum		values[Natts_row_lock_record];
+	bool		nulls[Natts_row_lock_record];
+	Datum	   *elems = palloc(sizeof(Datum) * Max(n, 1));
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+	HeapTuple	tuple;
+	int			i;
+
+	for (i = 0; i < n; i++)
+		elems[i] = FullTransactionIdGetDatum(PgColumnarFullXid(xids[i]));
+	get_typlenbyvalalign(XID8OID, &typlen, &typbyval, &typalign);
+
+	memset(nulls, false, sizeof(nulls));
+	values[Anum_row_lock_record_storage_id - 1] = Int64GetDatum((int64) storageId);
+	values[Anum_row_lock_record_row_number - 1] = Int64GetDatum((int64) rowNumber);
+	values[Anum_row_lock_record_holders - 1] =
+		PointerGetDatum(construct_array(elems, n, XID8OID, typlen, typbyval, typalign));
+	tuple = heap_form_tuple(RelationGetDescr(rel), values, nulls);
+	CatalogTupleInsert(rel, tuple);
+	heap_freetuple(tuple);
+	table_close(rel, RowExclusiveLock);
+}
+
+/*
+ * PgColumnarRowLockRecordRead
+ *		The record of (storageId, rowNumber) under snapshot: how many xids, in
+ *		*xids (palloc'd). 0 when the row has none.
+ */
+int
+PgColumnarRowLockRecordRead(uint64 storageId, uint64 rowNumber,
+							Snapshot snapshot, TransactionId **xids)
+{
+	Relation	rel = open_columnar_table("row_lock_record", AccessShareLock);
+	Oid			idx = pgcolumnar_index_oid("row_lock_record_pkey");
+	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	int			count = 0;
+
+	*xids = NULL;
+	ScanKeyInit(&key[0], Anum_row_lock_record_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	ScanKeyInit(&key[1], Anum_row_lock_record_row_number, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) rowNumber));
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 2, key);
+	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		d = heap_getattr(tuple, Anum_row_lock_record_holders,
+									 RelationGetDescr(rel), &isnull);
+
+		if (!isnull)
+		{
+			Datum	   *elems;
+			int			n;
+			int16		typlen;
+			bool		typbyval;
+			char		typalign;
+			int			i;
+
+			get_typlenbyvalalign(XID8OID, &typlen, &typbyval, &typalign);
+			deconstruct_array(DatumGetArrayTypeP(d), XID8OID, typlen, typbyval,
+							  typalign, &elems, NULL, &n);
+			*xids = palloc(sizeof(TransactionId) * Max(n, 1));
+			for (i = 0; i < n; i++)
+				(*xids)[count++] = XidFromFullTransactionId(DatumGetFullTransactionId(elems[i]));
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return count;
+}
+
+/*
+ * PgColumnarRowLockRecordAny
+ *		Does any row of storageId have a record, under snapshot?
+ */
+bool
+PgColumnarRowLockRecordAny(uint64 storageId, Snapshot snapshot)
+{
+	Relation	rel = open_columnar_table("row_lock_record", AccessShareLock);
+	Oid			idx = pgcolumnar_index_oid("row_lock_record_pkey");
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	bool		any;
+
+	ScanKeyInit(&key[0], Anum_row_lock_record_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 1, key);
+	any = HeapTupleIsValid(systable_getnext(scan));
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return any;
+}
+
 void
 PgColumnarDeleteMetadata(uint64 storageId)
 {
@@ -2499,6 +2631,9 @@ PgColumnarDeleteMetadata(uint64 storageId)
 		delete_rows_by_storage_id("sketch", Anum_sketch_storage_id, storageId);
 	delete_rows_by_storage_id("free_space", Anum_free_space_storage_id, storageId);
 	delete_rows_by_storage_id("retired_group", Anum_retired_group_storage_id, storageId);
+	/* #2095, present only once the SQL has the carried record */
+	if (PgColumnarRowLockRecordPresent())
+		delete_rows_by_storage_id("row_lock_record", Anum_row_lock_record_storage_id, storageId);
 	/*
 	 * #1304 option 5. Present only once the extension's SQL is at 1.0-alpha5; a
 	 * library ahead of its SQL must still be able to drop and truncate.

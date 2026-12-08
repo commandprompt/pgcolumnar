@@ -79,6 +79,8 @@
 #include "storage/latch.h"
 #include "storage/lock.h"
 #include "storage/proc.h"
+#include "storage/procarray.h"
+#include "storage/sinvaladt.h"
 #include "utils/memutils.h"
 #include "utils/snapmgr.h"
 
@@ -849,3 +851,73 @@ PgColumnarRowTagTestWrite(Relation rel, uint64 rowNumber, LockTupleMode mode)
 	if (LockAcquire(&rowTag, lockmode, false, false) == LOCKACQUIRE_OK)
 		LockRelease(&rowTag, lockmode, false);
 }
+
+/*
+ * PgColumnarRowTagHolders
+ *		The top-level xids of the transactions holding row rowNumber's tag, for
+ *		the carried record (#2095, section 6, D3). A non-key UPDATE tested the
+ *		tag in Exclusive, so only KeyShare holders can remain. Returns how many,
+ *		with the xids in *xids, palloc'd. This transaction is never one of them.
+ *
+ *		The fast path tries the tag in AccessExclusive without waiting. Granted
+ *		means nobody else holds it, and costs no GetLockConflicts, whose array
+ *		is sized by MaxBackends. A holder that ends between the two calls drops
+ *		out, which is right: it holds nothing to carry.
+ */
+int
+PgColumnarRowTagHolders(Relation rel, uint64 rowNumber, TransactionId **xids)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	LOCKTAG		rowTag;
+	LockAcquireResult r;
+	VirtualTransactionId *vxids;
+	int			n = 0;
+	int			count = 0;
+	int			i;
+
+	*xids = NULL;
+	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
+						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
+
+	r = LockAcquire(&rowTag, AccessExclusiveLock, false, true /* dontWait */ );
+	if (r != LOCKACQUIRE_NOT_AVAIL)
+	{
+		if (r == LOCKACQUIRE_OK)
+			LockRelease(&rowTag, AccessExclusiveLock, false);
+		return 0;
+	}
+
+	vxids = GetLockConflicts(&rowTag, AccessExclusiveLock, &n);
+	*xids = palloc(sizeof(TransactionId) * Max(n, 1));
+	for (i = 0; i < n; i++)
+	{
+		TransactionId xid = InvalidTransactionId;
+		TransactionId xmin;
+
+		if (VirtualTransactionIdIsRecoveredPreparedXact(vxids[i]))
+			xid = (TransactionId) vxids[i].localTransactionId;
+		else
+		{
+#if PG_VERSION_NUM >= 170000
+			int			nsubxid;
+			bool		overflowed;
+
+			ProcNumberGetTransactionIds(vxids[i].procNumber, &xid, &xmin,
+										&nsubxid, &overflowed);
+#elif PG_VERSION_NUM >= 160000
+			int			nsubxid;
+			bool		overflowed;
+
+			BackendIdGetTransactionIds(vxids[i].backendId, &xid, &xmin,
+									   &nsubxid, &overflowed);
+#else
+			BackendIdGetTransactionIds(vxids[i].backendId, &xid, &xmin);
+#endif
+		}
+		if (TransactionIdIsValid(xid))
+			(*xids)[count++] = xid;
+	}
+	pfree(vxids);
+	return count;
+}
+
