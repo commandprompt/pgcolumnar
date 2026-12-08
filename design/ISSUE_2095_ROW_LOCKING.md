@@ -306,6 +306,21 @@ rows in 8.5 MB. Those rows stay until their group is retired or the table is
 dropped. About 29 ms per single-row statement is the existing cost, with or
 without the pointer.
 
+**P1, corrected on 2026-12-08 (#2095 review, finding 5).** The conclusion
+above does not hold. Both builds it compared had the carried-record cache
+that never hit, and its own setup hid the difference. On a plain 1M-row
+table with no index, on PG 18 release with `shared_buffers` at 1 GB, one
+non-key UPDATE of every row was measured. It took 7.53 s on step 4b and
+9.22 s on step 4c. After the
+cache fix (`5cb83a55`), removing the forward pointer entirely takes that
+UPDATE from 5.66 s to 3.11 s. Of the 2.55 s, the `row_forward` rows are
+0.90 s. The rest is per-row work: a second exclusive hold of the mark
+table's lock to set the pointer, and the presence lookups. The base,
+`39af2191`, takes 1.53 s to 1.64 s, and steps 1 to 3 take 2.92 s to 3.04 s.
+The proposed remedy is a per-storage count of tag holders (step 4d). A
+writer that reads 0 after publishing skips the gate and tag tests, the
+capture and the pointer.
+
 **P1, as first proposed.** A flush rewrites the forward arrays with the
 whole catalog row. That is 12 bytes per updated row, or about 1.8 MB TOASTed
 for a fully updated group of 150,000 rows. So N single-row UPDATE statements on one group
