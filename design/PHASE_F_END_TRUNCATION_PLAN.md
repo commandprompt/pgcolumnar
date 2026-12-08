@@ -13,16 +13,20 @@ Notes from implementation:
   the horizon), so free space in the tail only exists once retirement was safe; and
   `truncate` re-checks the same horizon on the free ranges it would remove. The
   `truncate_vs_reader` isolation spec pins this: with the delete committed before a
-  reader's snapshot, `compact` retires the group but `truncate` is a no-op
-  (reclaimed = f) while the reader still resolves it and reads correctly, then
-  reclaims (t) once the reader commits.
+  reader's snapshot, pinned by reading a side table so the reader holds no lock on
+  the columnar table, `compact` retires the group but `truncate`, which gets its
+  AccessExclusiveLock, is a no-op (reclaimed = f) while the reader still resolves
+  the group; the reader's first read of the table then reads it correctly, and
+  truncate reclaims (t) once the reader commits (#2458). A second permutation pins
+  the conditional AccessExclusiveLock giving up on a reader's AccessShareLock.
 - Concurrency is pinned by three isolation specs: `truncate_vs_reader` (horizon
-  guard), `truncate_vs_writer` (conditional AEL yields to an uncommitted writer,
-  no wait), `truncate_vs_truncate` (two truncations serialize on
-  ShareUpdateExclusiveLock and exactly one reclaims: on PostgreSQL 17 and later
-  the first, and the second finds nothing left; on 15 and 16 the first yields
-  its conditional AEL to the second, queued behind it, which then reclaims;
-  the spec records each result and asserts two truncations, one reclaim).
+  guard, and the conditional AEL yielding to a reader's lock), `truncate_vs_writer`
+  (conditional AEL yields to an uncommitted writer, no wait), `truncate_vs_truncate`
+  (two truncations serialize on ShareUpdateExclusiveLock and exactly one reclaims:
+  on PostgreSQL 17 and later the first, and the second finds nothing left; on 15
+  and 16 the first yields its conditional AEL to the second, queued behind it,
+  which then reclaims; the spec records each result and asserts two truncations,
+  one reclaim).
 - Abort safety (revised after review): truncate refuses to run inside a
   transaction block, is ordered so the physical shrink precedes the (non-rolled-
   back) highwater lowering, and purges stale free ranges at the start of each run.
