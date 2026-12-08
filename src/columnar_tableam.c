@@ -956,6 +956,22 @@ pgcolumnar_slot_row_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
  * "not visible", to decide whether the row is this transaction's own.
  * Anything else fails as the virtual slot does.
  */
+/*
+ * The xmin of the row in slot, into *xmin: the one a write, a buffered fetch
+ * or pgcolumnar_tuple_satisfies_snapshot noted first, else the row's group's.
+ * False when neither is known.
+ */
+static bool
+pgcolumnar_slot_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
+{
+	if (TransactionIdIsValid(cslot->xmin))
+	{
+		*xmin = cslot->xmin;
+		return true;
+	}
+	return pgcolumnar_slot_row_xmin(cslot, xmin);
+}
+
 static Datum
 pgcolumnar_slot_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 {
@@ -964,12 +980,7 @@ pgcolumnar_slot_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 
 	if (attnum == MinTransactionIdAttributeNumber)
 	{
-		if (TransactionIdIsValid(cslot->xmin))
-		{
-			*isnull = false;
-			return TransactionIdGetDatum(cslot->xmin);
-		}
-		if (pgcolumnar_slot_row_xmin(cslot, &xmin))
+		if (pgcolumnar_slot_xmin(cslot, &xmin))
 		{
 			*isnull = false;
 			return TransactionIdGetDatum(xmin);
@@ -989,6 +1000,29 @@ pgcolumnar_slot_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 
 	return TTSOpsVirtual.getsysattr(slot, attnum, isnull);
 }
+
+#if PG_VERSION_NUM >= 170000
+/*
+ * Whether this transaction, or one of its subtransactions, inserted the row in
+ * slot (#2450). From 17, RI_FKey_fk_upd_check_required asks this of the old row
+ * of every UPDATE of a table with a foreign key: a row of this transaction's
+ * own is checked even when its key is unchanged, because the UPDATE makes the
+ * INSERT's own check skip it. 15 and 16 read xmin through getsysattr instead,
+ * so the answer comes from the same xmin, tested as heap's slot tests its raw
+ * xmin. A row whose xmin is not known fails as the virtual slot does, never
+ * answering for a row it cannot place.
+ */
+static bool
+pgcolumnar_slot_is_current_xact_tuple(TupleTableSlot *slot)
+{
+	TransactionId xmin;
+
+	Assert(!TTS_EMPTY(slot));
+	if (pgcolumnar_slot_xmin((PgColumnarSlot *) slot, &xmin))
+		return TransactionIdIsCurrentTransactionId(xmin);
+	return TTSOpsVirtual.is_current_xact_tuple(slot);
+}
+#endif
 
 static void
 pgcolumnar_slot_materialize(TupleTableSlot *slot)
@@ -6988,6 +7022,9 @@ _PG_init(void)
 	PgColumnarSlotOps.copyslot = pgcolumnar_slot_copyslot;
 	PgColumnarSlotOps.copy_minimal_tuple = pgcolumnar_slot_copy_minimal_tuple;
 	PgColumnarSlotOps.getsysattr = pgcolumnar_slot_getsysattr;
+#if PG_VERSION_NUM >= 170000
+	PgColumnarSlotOps.is_current_xact_tuple = pgcolumnar_slot_is_current_xact_tuple;
+#endif
 
 	DefineCustomIntVariable("pgcolumnar.stripe_row_limit",
 							"Maximum number of rows per stripe.",

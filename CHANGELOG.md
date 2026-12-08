@@ -1170,6 +1170,16 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- On PostgreSQL 17 and later, an `UPDATE` of a columnar table that has a foreign
+  key works (#2450). Every such `UPDATE` failed with `0A000` ("don't have
+  transaction information for this type of tuple"), even one that changed no key
+  column, and so did an `ON UPDATE CASCADE` from the parent. From 17, core asks
+  the old row whether this transaction inserted it, to decide whether to check
+  the key again, and the columnar row could not answer. It now answers from the
+  row's inserting transaction, subtransactions included, as heap does: a row this
+  transaction inserted is checked again when updated, and a row an earlier
+  transaction committed is checked only when its key changes. PostgreSQL 15 and
+  16 were not affected.
 - A hot standby no longer reads other rows, or fails to decode a row group, when a
   rewrite on the primary reuses the byte range of a group that an older standby
   snapshot still sees (#2440). Freed space was reused once the primary's own

@@ -3246,4 +3246,5 @@ guard_tests 961
 # #2441 (OffgridwithJD), restated onto aafd278e: 10004 + 17 (test_moved_row_conflict.py's UPDATE and DELETE of a moved row, 40 -> 57) = 10021.
 # #2436 (jdatcmd): 10021 + 1 (the failed-listing arm of objstore_sts_renewal) = 10022.
 # restated by jdatcmd onto a6ec02fa: 10022 + 0 (this branch's tests) = 10022.
-cluster_tests 10022
+# #2450 (OffgridwithJD): 10022 + 5 (test_fk_referencing.py's five tests of an UPDATE of a columnar referencing row, 6 -> 11) = 10027, by collection.
+cluster_tests 10027
