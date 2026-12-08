@@ -141,6 +141,15 @@ transaction sees its own just-written metadata (read-your-writes) while staying
 isolated from other transactions. The storage-row insert is serialized by a
 storage-id advisory lock so concurrent first-writers do not race.
 
+A catalog read releases its lock when it closes the table, as core's catalog
+code does. That matters in one place: the index fetch of a unique index insert,
+which runs under the btree leaf's LWLock. A lock wait there can be neither
+cancelled nor seen by the deadlock detector. So `PgColumnarLockIndexFetchCatalogs`
+locks `row_group`, `delete_vector` and their primary keys in `AccessShareLock`
+until the transaction ends. It runs when a write state is made, and before the
+validation scan of `CREATE INDEX CONCURRENTLY`. The fetch's own requests are
+then granted from the local lock table (#2447).
+
 ### columnar_write_state.c
 The writer. It batches incoming rows into per-column buffers, closes a vector
 when it reaches `chunk_group_row_limit`, and flushes a row group (its data pages

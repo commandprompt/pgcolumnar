@@ -1170,6 +1170,35 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- An `UPDATE` that reaches a row while a concurrent rewrite, such as
+  `compact_rewrite` or `recluster`, is still open fails with the retryable
+  `40001` (`row group was compacted concurrently`) once the rewrite commits, on a
+  table with a unique index (#2446). It raised `23505`: the new version's unique
+  check waited for the rewrite and then met its copy of the key. Deferrable
+  unique constraints and a row moving to another partition get the same `40001`.
+  A genuine duplicate still gets `23505`, except one whose other row the open
+  rewrite also moved, which gets `40001` and then `23505` on retry.
+- An insert into a columnar table with a unique index no longer waits, past
+  `lock_timeout` and any cancel, while `VACUUM FULL`, `CLUSTER`, `REINDEX` or
+  `LOCK TABLE` on `pgcolumnar.row_group`, `pgcolumnar.delete_vector` or their
+  primary keys holds or waits for its lock (#2447). The unique check reads those
+  catalogs while it holds the btree page's lock, and asked for their locks again
+  there, where interrupts are held off. It waited until the DDL ended, and every
+  other insert into that index page waited behind it. `CREATE UNIQUE INDEX
+  CONCURRENTLY` could wait the same way in its validation scan. A write now
+  takes those four locks before its first row and keeps them until its
+  transaction ends, so the wait happens there, as an ordinary lock wait. The
+  cost is that such DDL now waits for open writing transactions.
+- On PostgreSQL 17 and later, an `UPDATE` of a columnar table that has a foreign
+  key works (#2450). Every such `UPDATE` failed with `0A000` ("don't have
+  transaction information for this type of tuple"), even one that changed no key
+  column, and so did an `ON UPDATE CASCADE` from the parent. From 17, core asks
+  the old row whether this transaction inserted it, to decide whether to check
+  the key again, and the columnar row could not answer. It now answers from the
+  row's inserting transaction, subtransactions included, as heap does: a row this
+  transaction inserted is checked again when updated, and a row an earlier
+  transaction committed is checked only when its key changes. PostgreSQL 15 and
+  16 were not affected.
 - A freed byte range stays reusable, and end truncation still drops a freed tail,
   after 2^31 transactions (#2445). `pgcolumnar.free_space.freed_xid` held the
   freeing transaction's 32-bit ID, compared in circular order, and nothing froze
