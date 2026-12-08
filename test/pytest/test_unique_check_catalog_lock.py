@@ -24,7 +24,9 @@ transaction inserted a row first, so D waits for the locks that write holds and 
 up, and W's duplicate fails at once), Q1 (VACUUM
 FULL of delete_vector queued behind a reader), R1, R2 (REINDEX of delete_vector_pkey,
 row_group_pkey queued behind a reader), C1 (CREATE UNIQUE INDEX CONCURRENTLY held by an
-advisory lock in its validation scan, then D locks row_group). The catalogs are shared
+advisory lock in its validation scan, then D locks row_group), S1 (a write after
+ROLLBACK TO SAVEPOINT, whose locks the rollback released, held in its index
+expression while D asks for the lock). The catalogs are shared
 by the database, so the tables live in their own schema and every session is closed by
 the arm that opened it. Nothing here reads anything under `test/*.sh`.
 """
@@ -166,6 +168,30 @@ def _phase(admin, pid):
     return row[0] if row else ""
 
 
+def _savepoint_arm(dsn, admin):
+    """S1: a write after a rolled-back savepoint must take the locks again."""
+    t, w, d = _Session(dsn), _Session(dsn), _Session(dsn)
+    r = {}
+    try:
+        t.run(["SELECT pg_advisory_lock(42)"])
+        w.run(["SET lock_timeout = '30s'", "BEGIN", "SAVEPOINT s", "INSERT INTO us VALUES (100, 'v')",
+               "ROLLBACK TO s"])
+        w.start(["INSERT INTO us VALUES (5, 'gate')"])
+        r["s1_premise"] = _advisory_wait(admin, w.pid, 42)
+        r["s1_lock"] = d.run(["BEGIN", "SET lock_timeout = '3s'",
+                              "LOCK pgcolumnar.delete_vector IN ACCESS EXCLUSIVE MODE", "SELECT 'granted'"], 15)
+        t.run(["SELECT pg_advisory_unlock(42)"])
+        r["s1_w"] = _w_verdict(w, admin)
+        d.conn.execute("ROLLBACK")
+        w.done(30)
+        w.run(["ROLLBACK"])
+        return r
+    finally:
+        w.close(admin)
+        d.close(admin)
+        t.close(admin)
+
+
 def _cic_arm(dsn, admin):
     t, c, d = _Session(dsn), _Session(dsn), _Session(dsn)
     r = {}
@@ -224,6 +250,10 @@ def ucl(pgc_cluster):
         admin.execute("CREATE TABLE uc (k int, v text) USING pgcolumnar")
         admin.execute("INSERT INTO uc SELECT g, CASE WHEN g = 500 THEN 'pause' ELSE 'v' END "
                       "FROM generate_series(1, 1000) g")
+        # S1's table: its unique index runs the gate, so a 'gate' row waits on lock 42
+        admin.execute("CREATE TABLE us (k int, v text) USING pgcolumnar")
+        admin.execute("CREATE UNIQUE INDEX us_g ON us (ucl_gate(k, v))")
+        admin.execute("INSERT INTO us SELECT g, 'v' FROM generate_series(1, 10) g")
         pid = admin.info.backend_pid
 
         r["l1_lock"], r["l1_w"] = _lock_arm(dsn, admin, "delete_vector", None)
@@ -237,6 +267,7 @@ def ucl(pgc_cluster):
         r["r2_queued"], r["r2_w"], r["r2_done"] = _queued_arm(
             dsn, admin, "row_group", "pgcolumnar.row_group_pkey", "REINDEX INDEX pgcolumnar.row_group_pkey")
         r.update(_cic_arm(dsn, admin))
+        r.update(_savepoint_arm(dsn, admin))
         r["survived"] = "0" if admin.execute("SELECT pg_backend_pid()").fetchone()[0] == pid else "1"
     except psycopg.OperationalError as exc:
         r.setdefault("survived", f"1 (connection lost: {exc})")
@@ -288,6 +319,12 @@ CHECKS = [
      "past the validation scan"),
     ("c1_valid", 'C1: CREATE UNIQUE INDEX CONCURRENTLY completes, and the index is valid',
      "CREATE INDEX|t"),
+    ("s1_premise", "S1 premise: W's INSERT after ROLLBACK TO SAVEPOINT is held in its index expression, past its write state",
+     "yes"),
+    ("s1_lock", "S1: after a write rolled back to a savepoint, D's LOCK of pgcolumnar.delete_vector is ended by lock_timeout (55P03)",
+     "55P03"),
+    ("s1_w", "S1: W's duplicate INSERT, once released, fails at once (23505)",
+     "23505"),
 ]
 
 

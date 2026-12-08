@@ -39,6 +39,10 @@
 # C1: CREATE UNIQUE INDEX CONCURRENTLY is held, by an advisory lock its index
 #   expression takes, in its validation scan right before it inserts a key whose
 #   old version is in the index. D then locks row_group, and the scan goes on.
+# S1: W rolls a write back to a savepoint, which releases that write's locks,
+#   then inserts a duplicate held in its index expression. D asks for the lock
+#   meanwhile: the new write took the locks again, so D gives up and W fails at
+#   once.
 #
 # Removal proof: in TESTS.md.
 #
@@ -69,6 +73,11 @@ psql_run "CREATE FUNCTION ucl_gate(k int, v text) RETURNS int IMMUTABLE LANGUAGE
           CREATE TABLE uc (k int, v text) USING pgcolumnar;
           INSERT INTO uc SELECT g, CASE WHEN g = 500 THEN 'pause' ELSE 'v' END
             FROM generate_series(1, 1000) g;" >/dev/null
+# S1's table: its unique index runs the gate, so a row marked 'gate' waits on
+# advisory lock 42 after the write state is made and before the unique check.
+psql_run "CREATE TABLE us (k int, v text) USING pgcolumnar;
+          CREATE UNIQUE INDEX us_g ON us (ucl_gate(k, v));
+          INSERT INTO us SELECT g, 'v' FROM generate_series(1, 10) g;" >/dev/null
 
 # ---------------------------------------------------------------------------
 # Sessions. Each is a psql reading a fifo, so the suite can send it one statement
@@ -317,6 +326,37 @@ s_wait C cic 60 || true
 check "C1: CREATE UNIQUE INDEX CONCURRENTLY completes, and the index is valid" \
 	"$(s_result C cic)|$(q "SELECT indisvalid FROM pg_index WHERE indexrelid = 'uc_g'::regclass")" "CREATE INDEX|t"
 s_close C
+s_close D
+s_close T
+
+# ---------------------------------------------------------------------------
+# S1: a write after a rolled-back savepoint. ROLLBACK TO releases the locks the
+# savepoint's write took, so the next write must take them again (#2447 review).
+# W's duplicate is held in its index expression, after its write state and before
+# its unique check; D then asks for the lock, and W is released.
+# ---------------------------------------------------------------------------
+s_open T
+s_step T hold "SELECT pg_advisory_lock(42);"
+s_wait T hold 20 || true
+s_open W
+s_send W "SET lock_timeout = '30s';"
+s_step W sp "BEGIN; SAVEPOINT s; INSERT INTO us VALUES (100, 'v'); ROLLBACK TO s;"
+s_wait W sp 20 || true
+s_step W ins "INSERT INTO us VALUES (5, 'gate');"
+s1_held="$(advisory_wait "${S_BACKEND[W]}" 42 30)"
+check "S1 premise: W's INSERT after ROLLBACK TO SAVEPOINT is held in its index expression, past its write state" \
+	"$s1_held" "yes"
+s_open D
+s_step D lock "BEGIN; SET lock_timeout = '3s'; LOCK pgcolumnar.delete_vector IN ACCESS EXCLUSIVE MODE; SELECT 'granted';"
+s_wait D lock 15 || true
+check "S1: after a write rolled back to a savepoint, D's LOCK of pgcolumnar.delete_vector is ended by lock_timeout (55P03)" \
+	"$(s_result D lock)" "55P03"
+s_step T rel "SELECT pg_advisory_unlock(42);"
+check "S1: W's duplicate INSERT, once released, fails at once (23505)" "$(w_verdict ins)" "23505"
+s_send D "ROLLBACK;"
+s_wait W ins 30 || true
+s_send W "ROLLBACK;"
+s_close W
 s_close D
 s_close T
 
