@@ -483,7 +483,8 @@ behaviour, the source of that number is named.
 - [435. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext](#435-test_objstore_sink_refusal_leakpy-a-remote-export-refused-while-its-target-is-resolved-leaves-nothing-in-topmemorycontext)
 - [436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS](#436-test_objstore_web_identitypy-s3-credentials-from-a-web-identity-token-through-sts)
 - [437. test_objstore_sts_renewal.py: web identity credentials renewed while a read or a write runs](#437-test_objstore_sts_renewalpy-web-identity-credentials-renewed-while-a-read-or-a-write-runs)
-- [438. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads](#438-test_iceberg_hostile_metadatapy-what-a-hostile-iceberg-table-or-rest-catalog-costs-is-bounded-by-what-the-scan-reads)
+- [438. test_codec_untrusted_sizes.py: no codec buffer is sized from a length the file cannot back, and GZIP, BROTLI and ZSTD pages can be cancelled](#438-test_codec_untrusted_sizespy-no-codec-buffer-is-sized-from-a-length-the-file-cannot-back-and-gzip-brotli-and-zstd-pages-can-be-cancelled)
+- [439. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads](#439-test_iceberg_hostile_metadatapy-what-a-hostile-iceberg-table-or-rest-catalog-costs-is-bounded-by-what-the-scan-reads)
 
 ## 1. How to read a test in here
 
@@ -8484,11 +8485,13 @@ A session that holds a snapshot across `compact` or `truncate` makes the call do
 
 A standby holds the primary's horizon back too, once `hot_standby_feedback` is on (#1999). The primary keeps the standby's oldest xmin in the replication slot the standby streams through, or, with no slot, in the walsender's own `backend_xmin`. A walsender has no database. The last arm opens a snapshot on the standby after a `DELETE` from table `hs`, first with the slot and then with the slot dropped. For each one it checks that the xmin reaches the primary that way, that truncate returns 0 while the snapshot is open, that the horizon helper counts the slot or the walsender, and that truncate reclaims once the snapshot ends. Without these checks, a helper that left out the slot term or the walsender term passed both harnesses.
 
+Scenario 5 (#2440) runs before that arm, with `max_standby_streaming_delay` at 1 s. A standby snapshot older than a rewrite that reuses a freed byte range must read its old rows or get the 40001 recovery conflict, never other rows. Each arm runs in a fresh database with bloom filters off: on main, heap pruning of a full `pgcolumnar.bloom` or other catalog page cancelled the old snapshot in some arms, so they passed by luck. The arms: int columns; a text column under none, pglz, lz4 and zstd (on main: other rows, or a decode error); a READ COMMITTED cursor; a snapshot whose xmin is the freeing rewrite's xid, which a horizon of `freed_xid - 1` misses; an end truncation and an append under a snapshot taken through another table; and a read while recovery waits on the conflict, which a record written after the data pages fails. Each reuse arm has a premise that the second rewrite's group starts at the offset the first one freed. The controls pass on main too: heap, a snapshot newer than the freeing rewrite, and `hot_standby_feedback`, under which the second rewrite does not reuse the range and nothing is cancelled.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_a_streaming_standby_and_a_restore_replay_columnar_tables` | the standby and the isolated restore hold the primary's rows and projections, every write path replays identically (`compact retired the 15 trailing row groups of t on the primary` before the truncate), and a module-less standby replays; through the slot and then through the walsender: `premise: the standby's feedback reaches the primary through ...`, `premise: truncate is held while the standby snapshot is open, through ...`, `the horizon helper counts a replication slot that holds a standby's xmin`, `the horizon helper counts a walsender that holds a standby's xmin`, `truncate reclaims once the standby snapshot held through ... ends` |
+| `test_a_streaming_standby_and_a_restore_replay_columnar_tables` | the standby and the isolated restore hold the primary's rows and projections, every write path replays identically (`compact retired the 15 trailing row groups of t on the primary` before the truncate), and a module-less standby replays; through the slot and then through the walsender: `premise: the standby's feedback reaches the primary through ...`, `premise: truncate is held while the standby snapshot is open, through ...`, `the horizon helper counts a replication slot that holds a standby's xmin`, `the horizon helper counts a walsender that holds a standby's xmin`, `truncate reclaims once the standby snapshot held through ... ends`; scenario 5 (#2440): `a standby REPEATABLE READ snapshot older than two reusing rewrites reads its old rows or gets 40001 (int columns)`, `a standby snapshot older than two reusing rewrites decodes its old text rows or gets 40001 (compression ...)`, `a standby READ COMMITTED cursor declared before two reusing rewrites fetches its old rows or gets 40001`, `a standby snapshot whose xmin is the freeing xid reads its old rows or gets 40001`, `a standby snapshot taken through another table before an end truncation and an append reads its old rows or gets 40001`, `while recovery waits to cancel an old standby snapshot, the snapshot still reads its old rows`, and the controls `heap control: ...`, `a standby snapshot taken after the freeing rewrite replayed is not cancelled by the reuse`, `with hot_standby_feedback on, the standby snapshot is not cancelled and reads its rows` |
 
 ## 153. test_native_recluster.py: online reclustering under ShareUpdateExclusiveLock
 
@@ -9164,7 +9167,7 @@ Each check is its own test over a module fixture that runs every step in the she
 
 ## 193. test_wal_envelope.py: pgColumnar emits only core's WAL, inside RelationTruncate's envelope
 
-The pytest twin of `test/wal_envelope.sh` (ported for #1341), every check by the shell's name. An extension that registers a resource manager or record type of its own ties the WAL stream to its build, so a standby or recovery without that build cannot replay it. Both halves read the source and run no server: the shell with grep and awk, the twin with Python's `re`. The two direct records, `XLOG_SMGR_TRUNCATE` in `PgColumnarTruncateMainFork` and in `PgColumnarTruncateVMFork` (#2313), must each keep core's crash-safety order.
+The pytest twin of `test/wal_envelope.sh` (ported for #1341), every check by the shell's name. An extension that registers a resource manager or record type of its own ties the WAL stream to its build, so a standby or recovery without that build cannot replay it. Both halves read the source and run no server: the shell with grep and awk, the twin with Python's `re`. The two direct records, `XLOG_SMGR_TRUNCATE` in `PgColumnarTruncateMainFork` and in `PgColumnarTruncateVMFork` (#2313), must each keep core's crash-safety order. The third direct record, core's `XLOG_BTREE_REUSE_PAGE` (#2440), carries a snapshot-conflict horizon and nothing else.
 
 ### Every test
 
@@ -9173,8 +9176,9 @@ Each check is its own test. Every "none found" count reads `no .c files under ..
 | test | what it holds |
 | --- | --- |
 | `test_no_custom_resource_manager_is_registered` | no file under `src/` calls `RegisterCustomRmgr` or defines an `RmgrData` |
-| `test_no_rmgr_id_other_than_the_smgr_truncate_is_used` | every `XLogInsert(RM_...` names `RM_SMGR_ID` |
-| `test_exactly_two_direct_xloginserts_in_the_tree` | two lines of `src/*.c` call `XLogInsert(`, one per truncate site (one until #2313) |
+| `test_no_rmgr_id_other_than_the_smgr_truncate_and_the_btree_reuse_page_record` | every `XLogInsert(RM_...` names `RM_SMGR_ID` or `RM_BTREE_ID` (only `RM_SMGR_ID` until #2440) |
+| `test_exactly_three_direct_xloginserts_in_the_tree` | three lines of `src/*.c` call `XLogInsert(`: one per truncate site and the reuse conflict record (one until #2313, two until #2440) |
+| `test_the_one_btree_record_is_reuse_page_with_no_block` | the one `RM_BTREE_ID` insert in `src/*.c` is `XLOG_BTREE_REUSE_PAGE`, in `PgColumnarLogReuseConflict`, which registers no block: core redo of that record only resolves a standby snapshot conflict (#2440) |
 | `test_every_other_wal_emitter_is_a_core_full_page_image_helper` | no `GenericXLogFinish` or `XLogRegisterBuffer` in `src/*.c` |
 | `test_pgcolumnartruncatemainfork_was_found` | the function the envelope checks read is there |
 | `test_envelope_step_present` | parametrized by the shell's seven names: each step of the envelope is in the function |
@@ -19089,7 +19093,61 @@ Seven checks are never red: three premises, the static-key control, the terminat
 | `test_sts_renewal_at_signing_time` | one case per check of the shell suite, by its name |
 | `test_sts_renewal_suite_can_run_here` | the shell's skips, or the object and server premise |
 
-## 438. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads
+## 438. test_codec_untrusted_sizes.py: no codec buffer is sized from a length the file cannot back, and GZIP, BROTLI and ZSTD pages can be cancelled
+
+The twin of `test/codec_untrusted_sizes.sh`, with the same 47 check names, one test each (#2433). The files come from `test/gen_codec_untrusted_sizes.py`: Parquet pages built by hand (one REQUIRED INT32 column of four PLAIN values, any codec, any page-header `uncompressed_size`) and Avro containers with codec null. Six defects, each measured on main. A GZIP page set zlib up with zlib's own `malloc` before enlarging its output buffer, so a failed enlargement leaked zlib's state. A SNAPPY page sized its buffer from the stream's length varint before comparing it with the page's usize: 110 bytes claiming 0x3FFFFFF0 took a 1 GB VmPeak, 0x7FFFFFFF gave 54000 and 0xFFFFFFFF an XX000. The size guard let a usize of exactly MaxAllocSize through to a 54000. GZIP, BROTLI and ZSTD decoded a page in one call no cancel could stop. An Avro block's entry count sized and zeroed the entry array before any entry decoded, and the array grew by each block's count. Each refusal is read whole, SQLSTATE and message; VmPeak and VmHWM are read by the backend itself before and after the statement. The leak arms hold one backend under an address-space limit 170 MiB above its size, set from outside with `resource.prlimit`, and read a page of usize 0x3FFFFFFE 4000 times in subtransactions; each read fails 53200 with the decoder's state already set up, and the backend must grow by under 2 MiB more than 4000 reads of a LZ4_RAW page of the same usize, which fail 53200 at the same buffer but hold no decoder state. The control fails the same way because an out-of-memory ERROR is not free everywhere: on CI's PG 17 and 18, GZIP, ZSTD and BROTLI alike grew about 20 MB over 4000 such reads more than over 4000 reads that succeed. The cancel arms time one uncancelled read of a page of 0x3FFFFFFE zeros, then set `statement_timeout` to three tenths of it, and the statement must end 57014 within an eighth of that read past the timeout; both readings are taken back to back, so `PGC_SKIP_TIMING` does not apply. LZ4_RAW has no cancel arm: its 255:1 bound and the reader's check before every page bound the wait at one page of about half a second. An Avro block may claim no more entries than it has bytes left, for every schema, the empty record included, and the reader's DEBUG1 line counts how often the entry array grew. Every arm runs in every kind of build: without zlib, libzstd, liblz4 or libbrotlidec, that codec's pages are refused 0A000 naming the codec and the file.
+
+Removal proof, in both harnesses on PG 18, with the same names red in each; main's code reddens the same 19 on PG 15. The 0x3FFFFFFE arms and the honest reads stay green under every mutant: they pin the boundary and the codecs' ordinary pages.
+
+| Mutant | Fails |
+| --- | --- |
+| the code before #2433 (main) | 19 checks: the five SNAPPY arms, the four MaxAllocSize arms, the five Avro arms, the growth arm, the GZIP leak arm and the three cancel arms |
+| GZIP without the palloc allocator | the GZIP leak arm (16 MB over the control) |
+| GZIP inflate steps with no CHECK_FOR_INTERRUPTS, or one step of usize | the GZIP cancel arm |
+| ZSTD decode steps with no CHECK_FOR_INTERRUPTS, or all the input in one step | the ZSTD cancel arm |
+| ZSTD decoding without `ZSTD_d_stableOutBuffer`, into a window of its own (the #2433 review's B1, red at 016eb743 on PG 15 and 18) | the 2^27-window arm (+131,600 kB VmPeak) |
+| the ZSTD context freed only on success, not in PG_FINALLY | the ZSTD 53200 and leak arms: the leaked contexts exhaust the limit |
+| BROTLI's state on brotli's default malloc | the BROTLI leak arm |
+| BROTLI decode steps with no CHECK_FOR_INTERRUPTS, or one step of usize | the BROTLI cancel arm |
+| the snappy varint not compared with usize before the buffer | the 128 MiB mismatch arm |
+| the snappy varint not checked against the 64/3 bound | the agreeing-0x3FFFFFF0 arm |
+| the size guard back to `usize > MaxAllocSize` | the four MaxAllocSize arms |
+| no bound of an Avro count by the bytes left | the empty-record, 6000000 and 6500000 count arms |
+| the count refused when it equals the bytes left | the 4096-block arms, the 6000000-byte arm and the 6500000-entry arm |
+| the entry cap AV_MAX_OBJECTS alone | the 6500000-entry arm (XX000) |
+| the array sized to the block's count before its entries decode | the 6000000-byte arm (1 GB) and the growth arm |
+| the array grown to the block's remaining count | the 6000000-byte arm and the growth arm |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_generator_wrote_every_untrusted_size_file` | premise: the generator wrote every file |
+| `test_pyarrow_reads_every_honest_page` | premise: pyarrow reads every honest page as 0, 7, 14, 21 |
+| `test_python_zlib_inflates_the_gzip_bomb` | premise: Python's zlib inflates the GZIP bomb to 1073741822 bytes |
+| `test_an_honest_page_reads` | an honest page reads as four values summing to 42, one case per codec (0A000 naming the codec in a build without its library) |
+| `test_pyarrow_reads_the_hand_built_zstd_frames` | premise: pyarrow reads the three hand-built ZSTD frames as 0, 7, 14, 21 |
+| `test_a_zstd_page_decodes_without_the_window_its_frame_names` | a ZSTD page whose frame states its content size, or no content size and a 2^10 window (the control), or no content size and a 2^27 window, reads as four values summing to 42 without a 16 MB VmPeak |
+| `test_a_snappy_claim_against_usize_is_refused_before_the_buffer` | a SNAPPY page whose stream claims 0x3ffffff0, 0x7fffffff or 0xffffffff bytes against a usize of 16 is refused XX001 without a 256 MB VmPeak |
+| `test_a_snappy_claim_past_the_64_3_bound_is_refused_before_the_buffer` | a SNAPPY page whose usize and stream agree on 0x3FFFFFF0 bytes from 17 is refused XX001 without a 256 MB VmPeak |
+| `test_a_snappy_claim_inside_the_bound_but_not_usize_is_refused_before_the_buffer` | a SNAPPY page whose stream claims 128 MiB within the 64/3 bound against a usize of 16 is refused XX001 without a 96 MB VmPeak |
+| `test_usize_at_max_alloc_is_refused_xx001` | a GZIP, ZSTD, LZ4_RAW or BROTLI page with usize 0x3FFFFFFF, MaxAllocSize, is refused XX001 |
+| `test_usize_below_max_alloc_is_refused_xx001` | the same page with usize 0x3FFFFFFE is refused XX001 |
+| `test_zero_byte_avro_entries_are_refused` | an Avro block claiming 6000000 empty-record entries in 0 bytes is refused XX001 |
+| `test_an_avro_count_past_its_bytes_is_refused_without_the_array` | an Avro block claiming 6000000 entries in 1 byte is refused XX001 without a 256 MB VmHWM |
+| `test_an_avro_count_past_max_alloc_is_not_xx000` | an Avro block claiming 6500000 entries in 1 byte is refused XX001, not XX000 |
+| `test_more_avro_entries_than_one_array_holds_are_refused_54000` | an Avro manifest of 6500000 one-byte entries, more than a 1 GiB array holds, is refused 54000, not XX000 |
+| `test_the_avro_array_grows_as_entries_decode` | an Avro block of 6000000 bytes claiming 6000000 entries, the second corrupt, is refused XX001 without a 256 MB VmHWM |
+| `test_4096_avro_blocks_read` | 4096 Avro blocks of one entry each read as 4096 entries |
+| `test_the_avro_array_doubles` | 4096 Avro blocks of one entry each grow the entry array at most 16 times, by the reader's DEBUG1 line |
+| `test_every_control_read_fails_53200_under_the_limit` | premise: each of 4000 reads of a LZ4_RAW page of usize 0x3FFFFFFE, which holds no decoder state, under the address-space limit fails 53200 |
+| `test_every_read_fails_53200_under_the_limit` | each of 4000 reads of a GZIP, ZSTD or BROTLI page of usize 0x3FFFFFFE under the address-space limit fails 53200 |
+| `test_a_failed_output_allocation_frees_the_decoder` | 4000 such reads grow one backend by under 2 MiB more than 4000 LZ4_RAW reads that fail the same way, per codec |
+| `test_one_uncancelled_read_takes_120_ms` | premise: one uncancelled read of a GZIP, ZSTD or BROTLI page of 0x3FFFFFFE zeros runs to its end and takes at least 120 ms |
+| `test_a_statement_timeout_lands_mid_decode` | a statement_timeout mid-decode of that page ends the statement 57014 within an eighth of one read's time |
+| `test_no_backend_died_on_these_files` | no backend died on any of these files |
+
+## 439. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads
 
 The twin of `test/iceberg_hostile_metadata.sh`, with the same 32 check names (#2434). The tables are generated at test time by `test/fixtures/iceberg/gen_hostile_metadata.py`. Each memory reading is the VmHWM of a backend opened for one statement, at work_mem 64kB, judged against a control that reads the same data file; an arm whose peak is below its control's is not a measurement (#2199), and its claim then declines as `UNMET_PRECONDITION`. The DEBUG1 lines the scan prints count what it read, and stand in for time.
 

@@ -1191,6 +1191,36 @@ true until the next version shipped.
   with no check for interrupts: 22 million empty arrays peaked at 5.6 GB, and
   60 MB of zeros raised XX000. New suite `iceberg_hostile_metadata` and its
   pytest twin measure each against a control.
+- Parquet pages and Avro manifests no longer size a buffer from a length the
+  file states but cannot back, and GZIP, BROTLI and ZSTD pages can be
+  cancelled (#2433). A SNAPPY page's stream length was trusted before it was
+  compared with the page header: 110 bytes claiming 1 GiB reserved 1 GiB, and
+  a claim of 0xFFFFFFFF failed `XX000 invalid string enlargement request
+  size: -1`. Both are now refused as a corrupt page (XX001) before anything is
+  allocated, as is a page whose declared size is exactly 1 GiB, which failed
+  54000. A GZIP page whose output buffer could not be allocated leaked zlib's
+  state, about 4 kB a page for the life of the backend; zlib now allocates
+  through `palloc`. GZIP, BROTLI and ZSTD pages decoded in one call, so 1.6 kB
+  of BROTLI bought 2.5 s that a `statement_timeout` could not stop; they now
+  decode at most 4 MiB between interrupt checks, and the timeout lands within
+  about 10 ms. ZSTD decodes straight into the page's own buffer, so a frame's
+  stated window costs nothing: a 113-byte page stating a 2^27 window would
+  otherwise reserve 128 MiB per read. An Avro block's entry count sized and zeroed the entry array
+  before any entry decoded, so a 144-byte manifest claiming six million entries
+  reached 1 GB of memory and 6.5 million failed XX000. A block may now claim no
+  more entries than it has bytes left (XX001), a manifest of more entries than
+  one 1 GiB array holds is refused 54000, and the array doubles as entries
+  decode instead of growing by each block's count.
+  `test/codec_untrusted_sizes.sh` and its pytest twin.
+- A hot standby no longer reads other rows, or fails to decode a row group, when a
+  rewrite on the primary reuses the byte range of a group that an older standby
+  snapshot still sees (#2440). Freed space was reused once the primary's own
+  horizon had passed the freeing transaction, and nothing told the standby. A
+  rewrite that reuses a range, and an end truncation, now WAL-log the freeing
+  transaction as a snapshot-conflict horizon first, so the standby cancels an
+  older query with SQLSTATE 40001 after `max_standby_streaming_delay`, as it does
+  after a heap prune. With `hot_standby_feedback` on, reuse waits for the standby
+  instead and nothing is cancelled.
 - An `UPDATE` of a row whose row group a concurrent rewrite, such as
   `compact_rewrite` or `recluster`, retired and committed fails with the
   retryable `40001` (`row group was compacted concurrently`) on a table with a
