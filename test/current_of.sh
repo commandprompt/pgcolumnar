@@ -37,6 +37,10 @@ CREATE INDEX h_id ON h (id);
 CREATE INDEX c_id ON c (id);
 ANALYZE h; ANALYZE c;
 CREATE ROLE co_peon LOGIN;"
+# #2453: an autovacuum of h partway through the file makes its pages all-visible, and the
+# index-only cursor then positions on the pruned HOT chain's root: the heap premise fails.
+check "premise: autovacuum is off on the heap control h, so only this file's statements change its pages (#2453)" \
+	"$(q "SELECT coalesce((SELECT option_value FROM pg_options_to_table(reloptions) WHERE option_name = 'autovacuum_enabled'), 'unset') FROM pg_class WHERE oid = 'h'::regclass;")" "off"
 
 # The plan shapes. Each is a list of SET LOCAL statements.
 declare -A SHAPE=(

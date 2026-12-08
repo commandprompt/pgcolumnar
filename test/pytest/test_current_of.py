@@ -280,6 +280,14 @@ def co(pgc_cluster):
             a.execute(f"DROP ROLE IF EXISTS {PEON}")
 
 
+# #2453: an autovacuum of h partway through the file makes its pages all-visible, and the
+# index-only cursor then positions on the pruned HOT chain's root: the heap premise fails.
+def test_autovacuum_off_on_heap(co, expect):
+    with psycopg.connect(co["dsn"], autocommit=True) as c:
+        got = c.execute("SELECT coalesce((SELECT option_value FROM pg_options_to_table(reloptions) WHERE option_name = 'autovacuum_enabled'), 'unset') FROM pg_class WHERE oid = 'h'::regclass").fetchone()[0]
+    expect.text(got, "off", "premise: autovacuum is off on the heap control h, so only this file's statements change its pages (#2453)")
+
+
 # ---- the plan shapes, forward: the row the cursor returned is the row that changes
 @pytest.mark.parametrize("shape", FORWARD_SHAPES)
 def test_plan_over_columnar(co, expect, shape):
