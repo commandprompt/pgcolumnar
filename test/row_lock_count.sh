@@ -244,6 +244,107 @@ removezero() {
 check "after the transaction that filled the count table ends, a locker of another table gets an entry, and a writer of an unlocked table takes the fast path" \
 	"$(removezero)" "overflow:0 fast:3"
 
+# ---- the windows the count closes ------------------------------------------------------
+# pgcolumnar.row_lock_count_hold pauses one session for row_lock_hold_ms at a named point,
+# so the other session runs inside the window. in_hold NAME -> yes once NAME is paused.
+in_hold() {
+	local i got
+	for i in $(seq 1 200); do
+		got="$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rc_$1' AND wait_event_type = 'Extension'")"
+		[ "${got:-0}" -gt 0 ] && { echo yes; return; }
+		sleep 0.05
+	done
+	echo timeout
+}
+HOLD="SET pgcolumnar.row_lock_hold_ms = 4000; SET pgcolumnar.row_lock_count_hold"
+UNHOLD="RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+
+# A locker paused after its tag, before it reads the marks: its count is raised already,
+# so a DELETE of its row tests the tag and waits (COUNTAFTERREAD). -> "hold:<> del:<DELETE>"
+racelocker() {
+	local t="rl" h d
+	fresh "$t" pgcolumnar
+	send a "$HOLD = 'locker'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	h="$(in_hold a)"
+	d="$(q_state "DELETE FROM $t WHERE id = 1")"
+	sess_sync a "rla" >/dev/null
+	send a "ROLLBACK; $UNHOLD"
+	sess_sync a "rlb" >/dev/null
+	echo "hold:$h del:$d"
+}
+check "a DELETE waits for a FOR KEY SHARE that holds its tag but has not yet read the marks" \
+	"$(racelocker)" "hold:yes del:55P03"
+
+# A writer paused before its publish hold, with the count still 0. A locker takes its tag
+# then, and finds no mark. The writer reads the count in its publish hold, sees the
+# locker, and waits for it (COUNTBEFOREPUB). -> "hold:<> a:<FOR KEY SHARE> b:<DELETE>"
+racepublish() {
+	local t="rb" h out w
+	fresh "$t" pgcolumnar
+	send b "$HOLD = 'publish'; BEGIN; DELETE FROM $t WHERE id = 1;"
+	h="$(in_hold b)"
+	send a "\\echo <<rba>>"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	sess_sync a "rbb" >/dev/null
+	out="$(since a "rba")"
+	send b "\\echo <<rbd>>"
+	w="$(observe b "rbd")"
+	send a "ROLLBACK;"
+	sess_sync a "rbc" >/dev/null
+	send b "ROLLBACK; $UNHOLD"
+	sess_sync b "rbe" >/dev/null
+	echo "hold:$h a:${out%%$'\n'*} b:$w"
+}
+check "a DELETE that read the count before a FOR KEY SHARE took its tag still waits for it, because it reads the count when it publishes" \
+	"$(racepublish)" "hold:yes a:ok:0 b:waits"
+
+# A non-key UPDATE published with the count at 0 and paused before its pointer. A
+# FOR KEY SHARE locks the old version then. The writer reads the count again with the
+# pointer, captures the locker, and a DELETE of the new version waits for it after the
+# UPDATE commits (NOREREAD). -> "hold:<> a:<wait>|<FOR KEY SHARE> del:<DELETE>"
+racepointer() {
+	local t="rp" h w out d
+	fresh "$t" pgcolumnar
+	send b "$HOLD = 'pointer'; BEGIN; UPDATE $t SET v = 5 WHERE id = 1;"
+	h="$(in_hold b)"
+	send a "\\echo <<rpa>>"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	send a "\\echo <<rpw>>"
+	w="$(observe a "rpw")"
+	send b "COMMIT; $UNHOLD"
+	sess_sync b "rpb" >/dev/null
+	sess_sync a "rpc" >/dev/null
+	out="$(since a "rpa")"
+	d="$(q_state "DELETE FROM $t WHERE id = 1")"
+	send a "ROLLBACK;"
+	sess_sync a "rpd" >/dev/null
+	echo "hold:$h a:$w|${out%%$'\n'*} del:$d"
+}
+check "a FOR KEY SHARE taken between a non-key UPDATE's publish and its forward pointer is carried to the new version, so a DELETE of it waits" \
+	"$(racepointer)" "hold:yes a:none|ok:0 del:55P03"
+
+# ---- a prepared locker after a restart -------------------------------------------------
+# A prepared transaction's FOR KEY SHARE holds its tag again after a restart, but the count
+# starts empty. The first writer counts the recovered holder, so a DELETE of its row waits
+# and no writer takes the fast path until ROLLBACK PREPARED (NORECOVERSCAN).
+# -> "del:<DELETE> held:<rows> after:<rows>"
+fresh rv pgcolumnar
+q "BEGIN; SELECT v FROM rv WHERE id = 1 FOR KEY SHARE; PREPARE TRANSACTION 'rc_rv';" >/dev/null 2>&1
+for s in a b; do eval "exec ${SFD[$s]}>&-"; done
+pgc_pg "pg_ctl -D '$PGC_PGDATA' -m fast -w stop" >/dev/null 2>&1
+pgc_pg "pg_ctl -D '$PGC_PGDATA' -l '$PGC_LOGFILE' -w start" >/dev/null 2>&1
+for _ in $(seq 1 30); do [ -n "$(q 'SELECT 1')" ] && break; sleep 0.5; done
+recovered() {
+	local d h a
+	d="$(q_state "DELETE FROM rv WHERE id = 1")"
+	h="$(fast "UPDATE rv SET v = 2 WHERE id = 2;")"
+	q "ROLLBACK PREPARED 'rc_rv'" >/dev/null
+	a="$(fast "UPDATE rv SET v = 3 WHERE id = 3;")"
+	echo "del:$d held:$h after:$a"
+}
+check "after a restart, a recovered prepared transaction's FOR KEY SHARE makes a DELETE of its row wait and keeps writers off the fast path, until ROLLBACK PREPARED" \
+	"$(recovered)" "del:55P03 held:0 after:1"
+
 check "after every locker ended, the count table holds no relation and nothing overflows" \
 	"$(q "SELECT relations_counted || '|' || overflow FROM pgcolumnar.row_lock_holder_usage()")" "0|0"
 check "no backend was terminated by a signal" "$(( $(crashes) - CRASHES_BEFORE ))" "0"

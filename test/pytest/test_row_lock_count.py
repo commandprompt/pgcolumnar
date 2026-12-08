@@ -13,6 +13,7 @@ a private cluster of its own.
 import pathlib
 import shutil
 import tempfile
+import time
 
 import psycopg
 import pytest
@@ -176,6 +177,102 @@ def _removezero(dsn):
     return f"overflow:{o} fast:{f}"
 
 
+HOLD = ["SET pgcolumnar.row_lock_hold_ms = 4000", "SET pgcolumnar.row_lock_count_hold = '{}'"]
+
+
+def _in_hold(dsn, pid):
+    """yes once the backend pid is paused at a step 4d hold point"""
+    deadline = time.monotonic() + 10
+    with psycopg.connect(dsn, autocommit=True) as w:
+        while time.monotonic() < deadline:
+            if w.execute("SELECT count(*) FROM pg_stat_activity WHERE pid = %s "
+                         "AND wait_event_type = 'Extension'", (pid,)).fetchone()[0] > 0:
+                return "yes"
+            time.sleep(0.05)
+    return "timeout"
+
+
+def _held(dsn, point):
+    c = psycopg.connect(dsn, autocommit=True)
+    c.execute("SET statement_timeout = '30s'")
+    for s in HOLD:
+        c.execute(s.format(point))
+    c.execute("BEGIN")
+    return c
+
+
+def _race_locker(dsn):
+    _fresh(dsn, "rl", "pgcolumnar")
+    a = _held(dsn, "locker")
+    try:
+        got = {}
+        th = rl1._run_a(a, "SELECT v FROM rl WHERE id = 1 FOR KEY SHARE", got)
+        h = _in_hold(dsn, a.info.backend_pid)
+        d = _state(dsn, "DELETE FROM rl WHERE id = 1")
+        th.join(60)
+        a.execute("ROLLBACK")
+    finally:
+        a.close()
+    return f"hold:{h} del:{d}"
+
+
+def _race_publish(dsn):
+    _fresh(dsn, "rb", "pgcolumnar")
+    b = _held(dsn, "publish")
+    a = psycopg.connect(dsn, autocommit=True)
+    watch = psycopg.connect(dsn, autocommit=True)
+    try:
+        got = {}
+        th = rl1._run_a(b, "DELETE FROM rb WHERE id = 1", got)
+        h = _in_hold(dsn, b.info.backend_pid)
+        a.execute("BEGIN")
+        try:
+            out = rl1._outcome(a.execute("SELECT v FROM rb WHERE id = 1 FOR KEY SHARE"))
+        except psycopg.Error as exc:
+            out = rl1._err(exc)
+        w = rl1._watch(watch, b.info.backend_pid, th)
+        a.execute("ROLLBACK")
+        th.join(60)
+        b.execute("ROLLBACK")
+    finally:
+        for c in (a, b, watch):
+            c.close()
+    return f"hold:{h} a:{out} b:{w}"
+
+
+def _race_pointer(dsn):
+    _fresh(dsn, "rp", "pgcolumnar")
+    b = _held(dsn, "pointer")
+    a = psycopg.connect(dsn, autocommit=True)
+    watch = psycopg.connect(dsn, autocommit=True)
+    try:
+        gotb = {}
+        thb = rl1._run_a(b, "UPDATE rp SET v = 5 WHERE id = 1", gotb)
+        h = _in_hold(dsn, b.info.backend_pid)
+        a.execute("SET statement_timeout = '30s'")
+        a.execute("BEGIN")
+        got = {}
+        th = rl1._run_a(a, "SELECT v FROM rp WHERE id = 1 FOR KEY SHARE", got)
+        w = rl1._watch(watch, a.info.backend_pid, th)
+        thb.join(60)
+        b.execute("COMMIT")
+        th.join(60)
+        d = _state(dsn, "DELETE FROM rp WHERE id = 1")
+        a.execute("ROLLBACK")
+    finally:
+        for c in (a, b, watch):
+            c.close()
+    return f"hold:{h} a:{w}|{got.get('a', 'no outcome')} del:{d}"
+
+
+def _recovered(dsn):
+    d = _state(dsn, "DELETE FROM rv WHERE id = 1")
+    h = _fast(dsn, "UPDATE rv SET v = 2 WHERE id = 2")
+    rl1._quiet(dsn, "ROLLBACK PREPARED 'rc_rv'")
+    after = _fast(dsn, "UPDATE rv SET v = 3 WHERE id = 3")
+    return f"del:{d} held:{h} after:{after}"
+
+
 @pytest.fixture(scope="module")
 def rc(pgc_cluster):
     from pgc_cluster import Cluster, pick_port
@@ -205,6 +302,14 @@ def rc(pgc_cluster):
         r["subctx"] = _subctx(dsn)
         r["overflow"] = _overflow(dsn)
         r["removezero"] = _removezero(dsn)
+        r["racelocker"] = _race_locker(dsn)
+        r["racepublish"] = _race_publish(dsn)
+        r["racepointer"] = _race_pointer(dsn)
+        _fresh(dsn, "rv", "pgcolumnar")
+        rl1._quiet(dsn, "BEGIN; SELECT v FROM rv WHERE id = 1 FOR KEY SHARE; PREPARE TRANSACTION 'rc_rv';")
+        cluster.stop()
+        cluster.start()
+        r["recovered"] = _recovered(dsn)
         try:
             r["empty"] = rl1._read(dsn, "SELECT relations_counted || '|' || overflow FROM pgcolumnar.row_lock_holder_usage()")
         except psycopg.Error as exc:
@@ -267,6 +372,26 @@ def test_overflow(rc, expect):
 def test_removezero(rc, expect):
     expect.text(rc["removezero"], "overflow:0 fast:3",
                 "after the transaction that filled the count table ends, a locker of another table gets an entry, and a writer of an unlocked table takes the fast path")
+
+
+def test_race_locker(rc, expect):
+    expect.text(rc["racelocker"], "hold:yes del:55P03",
+                "a DELETE waits for a FOR KEY SHARE that holds its tag but has not yet read the marks")
+
+
+def test_race_publish(rc, expect):
+    expect.text(rc["racepublish"], "hold:yes a:ok:0 b:waits",
+                "a DELETE that read the count before a FOR KEY SHARE took its tag still waits for it, because it reads the count when it publishes")
+
+
+def test_race_pointer(rc, expect):
+    expect.text(rc["racepointer"], "hold:yes a:none|ok:0 del:55P03",
+                "a FOR KEY SHARE taken between a non-key UPDATE's publish and its forward pointer is carried to the new version, so a DELETE of it waits")
+
+
+def test_recovered(rc, expect):
+    expect.text(rc["recovered"], "del:55P03 held:0 after:1",
+                "after a restart, a recovered prepared transaction's FOR KEY SHARE makes a DELETE of its row wait and keeps writers off the fast path, until ROLLBACK PREPARED")
 
 
 def test_empty(rc, expect):
