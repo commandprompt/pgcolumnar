@@ -35,11 +35,13 @@ extern void PgColumnarLockRewriteTurnstile(uint64 storageId);
 extern void PgColumnarRewriteTurnstileBeforeWrite(uint64 storageId, TimestampTz deadline);
 extern void PgColumnarRewriteTurnstileAtXactEnd(void);
 
-extern bool PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
-									  TransactionId oldestXmin, uint64 *fileOffset);
+extern bool PgColumnarAllocateFreeSpace(Relation dataRel, uint64 storageId,
+									  uint64 dataLength, uint64 *fileOffset,
+									  FullTransactionId *freedXid);
 
-extern bool PgColumnarTrailingFreeSpaceSafe(uint64 storageId, uint64 liveEnd,
-										  TransactionId oldestXmin);
+extern bool PgColumnarTrailingFreeSpaceSafe(Relation dataRel, uint64 storageId,
+										  uint64 liveEnd,
+										  FullTransactionId *newestFreedXid);
 
 extern void PgColumnarDeleteFreeSpaceAtOrAbove(uint64 storageId, uint64 liveEnd);
 
@@ -51,6 +53,7 @@ extern List *PgColumnarComputeAllVisibleGroupsEx(uint64 storageId,
 											   TransactionId oldestXmin,
 											   uint64 *totalRows);
 extern bool PgColumnarGroupHasDeleteDirty(uint64 storageId, uint64 groupNumber);
+extern void PgColumnarLockIndexFetchCatalogs(void);
 
 extern void PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s);
 
@@ -70,7 +73,8 @@ extern void PgColumnarGetSortedInfo(uint64 storageId, int64 *firstGroup,
 									int64 *lastGroup, List **sortByNames,
 									char **sortedKind);
 
-extern void PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg);
+extern void PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg,
+										TransactionId writerXid);
 
 extern void PgColumnarInsertColumnChunkRow(const NativeColumnChunkMetadata *cc);
 

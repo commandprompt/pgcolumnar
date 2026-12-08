@@ -69,6 +69,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -149,7 +150,8 @@ typedef enum OsCredSource
 {
 	OS_CRED_ENV = 0,			/* AWS_* of the server process */
 	OS_CRED_MAPPING,			/* the user mapping for the foreign server */
-	OS_CRED_VENDED				/* a REST catalog's loadTable reply */
+	OS_CRED_VENDED,				/* a REST catalog's loadTable reply */
+	OS_CRED_WEBID				/* STS, for a web identity token (#2123) */
 } OsCredSource;
 
 struct PgColumnarObjHandle
@@ -203,6 +205,17 @@ struct PgColumnarObjHandle
 	OsCredSource credsrc;		/* where akid came from, for the 403 hint */
 	char		sigDate[9];		/* YYYYMMDD the cached key was derived for */
 	uint8		sigKey[PG_SHA256_DIGEST_LENGTH];
+
+	/*
+	 * Web identity renewal (#2123 Part 3). Set only when credsrc is
+	 * OS_CRED_WEBID: the role the credentials were assumed for, their expiry
+	 * (0 when STS gave none) and the earliest time a renewal that is not yet
+	 * mandatory may be tried again. The role is fixed when the handle opens,
+	 * so a handle keeps the allow_ambient answer it was opened with.
+	 */
+	char	   *webidRole;
+	int64		webidExpires;
+	int64		webidRetryAt;
 
 	/*
 	 * TLS (#393 M3). tls=false is the cleartext path, byte-identical to M1/M2.
@@ -372,6 +385,8 @@ os_free_handle(PgColumnarObjHandle *h)
 		pfree(h->secret);
 	if (h->token)
 		pfree(h->token);
+	if (h->webidRole)
+		pfree(h->webidRole);
 	if (h->region)
 		pfree(h->region);
 	if (h->pin_query)
@@ -781,6 +796,43 @@ os_reject_target_ctl(PgColumnarObjHandle *h)
 				 errmsg("columnar: an HTTP request host may not contain CR or LF")));
 }
 
+
+/*
+ * pgcolumnar.objstore_debug_connect_to = 'HOST:PORT=ADDR:PORT' (#2123): a
+ * developer option for tests, like curl's --connect-to. When the endpoint this
+ * handle dials is exactly HOST:PORT -- character for character, so no prefix,
+ * case or port variant matches -- the address resolved and dialled becomes
+ * ADDR:PORT. NOTHING ELSE CHANGES: the allow-list has already been checked on
+ * h->host, and the Host header, SNI, certificate verification and the SigV4
+ * scope all keep using h->host. The GUC's check hook (columnar_tableam.c) has
+ * admitted only one well-formed pair, so this parse cannot fail.
+ */
+static void
+os_debug_connect_to(PgColumnarObjHandle *h, const char **dialhost,
+					char *portstr, size_t portlen)
+{
+	const char *v = GetConfigOption("pgcolumnar.objstore_debug_connect_to",
+									true, false);
+	const char *eq;
+	const char *colon;
+	char	   *want;
+
+	if (v == NULL || v[0] == '\0' || (eq = strchr(v, '=')) == NULL)
+		return;
+	want = psprintf("%s:%d", h->host, h->port);
+	if (strlen(want) != (size_t) (eq - v) || strncmp(want, v, eq - v) != 0)
+	{
+		pfree(want);
+		return;
+	}
+	pfree(want);
+	colon = strrchr(eq + 1, ':');
+	if (colon == NULL)
+		return;
+	*dialhost = pnstrdup(eq + 1, colon - (eq + 1));
+	strlcpy(portstr, colon + 1, portlen);
+}
+
 static void
 os_connect(PgColumnarObjHandle *h)
 {
@@ -788,10 +840,12 @@ os_connect(PgColumnarObjHandle *h)
 	struct addrinfo *addrs = NULL;
 	struct addrinfo *ai;
 	char		portstr[16];
+	const char *dialhost;
 	int			rc;
 	int			quiet = 0;
 
 	Assert(h->fd < 0);
+	dialhost = h->host;
 
 	h->fail_errno = 0;
 	os_check_endpoint_allowed(h);
@@ -817,7 +871,8 @@ os_connect(PgColumnarObjHandle *h)
 	hints.ai_family = AF_UNSPEC;
 	hints.ai_socktype = SOCK_STREAM;
 	snprintf(portstr, sizeof(portstr), "%d", h->port);
-	rc = getaddrinfo(h->host, portstr, &hints, &addrs);
+	os_debug_connect_to(h, &dialhost, portstr, sizeof(portstr));
+	rc = getaddrinfo(dialhost, portstr, &hints, &addrs);
 	if (rc != 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_CONNECTION_FAILURE),
@@ -1654,6 +1709,64 @@ os_uriencode_query(const char *s)
 }
 
 /*
+ * Header-splitting guard for the signer (#2410). The region and the access key
+ * id go verbatim into the Authorization header and the session token into
+ * x-amz-security-token, so a CR or LF in any of them would end the header and
+ * put what follows on the wire as a header of its own. Every source refuses
+ * them first (the FDW validator, the REST catalog's vended config, the
+ * environment read in os_resolve_s3); this covers whatever reaches a handle
+ * without passing one, such as an option stored before the validator checked
+ * it. The secret only seeds the HMAC and is never written, so it is not
+ * checked here. The messages name the field, never the value: these are
+ * credentials. Both signers call it before they write a byte.
+ */
+static void
+os_reject_sign_ctl(const PgColumnarObjHandle *h)
+{
+	const char *fields[3] = {"region", "access key id", "session token"};
+	const char *vals[3] = {h->region, h->akid, h->token};
+	int			i;
+
+	for (i = 0; i < 3; i++)
+		if (vals[i] != NULL && strpbrk(vals[i], "\r\n") != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("columnar: the S3 %s%s may not contain CR or LF",
+							i == 0 ? "signing " : "", fields[i])));
+}
+
+static void os_webid_renew(PgColumnarObjHandle *h);
+
+/*
+ * Seconds on a clock that never steps back, for the 30 s retry (#2427
+ * review). A backward step of the wall clock delayed the next try by the size
+ * of the step. Expiries stay on the wall clock: STS gives them as UTC times.
+ */
+static int64
+os_mono_secs(void)
+{
+	struct timespec ts;
+
+	clock_gettime(CLOCK_MONOTONIC, &ts);
+	return (int64) ts.tv_sec;
+}
+
+/*
+ * Above zero while an abort runs (#2123 Part 3, P2). An abort signs with the
+ * credentials it has and never asks STS: it must not wait on STS, and a
+ * failed renewal must not leave the upload open.
+ */
+static int	os_no_renew_depth = 0;
+
+/*
+ * The handle a cleanup is undoing, while it lists and aborts uploads through
+ * handles of its own (#2427 review). Inside os_no_renew_depth those resolve
+ * web identity credentials from the cache, or else from this handle, and never
+ * from STS.
+ */
+static PgColumnarObjHandle *os_cleanup_src = NULL;
+
+/*
  * Derive (or reuse) the day's signing key and return the SigV4 headers for one
  * request: x-amz-content-sha256, x-amz-date, optional x-amz-security-token,
  * and Authorization. `rangeVal` is the exact Range header value the request
@@ -1674,6 +1787,8 @@ os_sign_request(PgColumnarObjHandle *h, const char *method,
 	char		hexdigest[PG_SHA256_DIGEST_LENGTH * 2 + 1];
 	char		signature[PG_SHA256_DIGEST_LENGTH * 2 + 1];
 
+	os_webid_renew(h);
+	os_reject_sign_ctl(h);
 	pg_strftime(amzdate, sizeof(amzdate), "%Y%m%dT%H%M%SZ", pg_gmtime(&now));
 	memcpy(datestamp, amzdate, 8);
 	datestamp[8] = '\0';
@@ -1897,6 +2012,9 @@ os_reject_403(PgColumnarObjHandle *h, const OsResponse *resp, bool hasBody)
 			 h->credsrc == OS_CRED_VENDED ?
 			 errhint("The storage credentials the catalog vended for this "
 					 "table were refused.") :
+			 h->credsrc == OS_CRED_WEBID ?
+			 errhint("The credentials STS issued for the web identity role "
+					 "were refused.") :
 			 errhint("Check the AWS_* credential environment of the server "
 					 "process.")));
 }
@@ -1920,6 +2038,22 @@ objstore_handles_url(const char *url)
 		pg_strncasecmp(url, "gs://", 5) == 0;	/* GCS via the interop XML API (#621) */
 }
 
+/*
+ * An AWS_* value read from the postmaster environment, refused when it holds a
+ * CR or LF (#2410): the region, key id and token become request headers and
+ * the endpoint the request's authority. Names the variable, never the value.
+ */
+static const char *
+os_env_ctl(const char *name, const char *v)
+{
+	if (v != NULL && strpbrk(v, "\r\n") != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: %s in the server environment may not contain CR or LF",
+						name)));
+	return v;
+}
+
 /* A required credential-environment variable, or the 28000 the design owes. */
 static const char *
 os_require_env(const char *name, const char *url)
@@ -1934,7 +2068,829 @@ os_require_env(const char *name, const char *url)
 				 errhint("Ambient credentials are read from the postmaster's "
 						 "environment. Set %s and restart, or use a local "
 						 "path.", name)));
-	return v;
+	return os_env_ctl(name, v);
+}
+
+/*
+ * Refuses a string that is not an AWS region before it becomes part of a host
+ * name (#2123): the S3 host derived below, and the default STS host of web
+ * identity. `service` names the host in the partition refusal, `hint` says
+ * what to configure instead, and `badhint` says what to do about a name that
+ * is not a region at all.
+ */
+static void
+os_check_aws_region(const char *region, const char *service, const char *hint,
+					const char *badhint)
+{
+	static const char *const other_partitions[] = {
+		"us-iso-", "us-isob-", "us-isof-", "eu-isoe-", "eusc-"
+	};
+	const char *p;
+	size_t		len;
+	int			nseg = 0;
+	bool		ok = true;
+
+	/*
+	 * ^[a-z]{2,4}(-[a-z]+)+-[0-9]{1,2}$ : letters segments, then a number of
+	 * one or two digits; so "us-east-1a" (a zone) and "US-EAST-1" fail.
+	 */
+	len = strlen(region);
+	if (len > 32)
+		ok = false;
+	for (p = region; ok && *p != '\0';)
+	{
+		const char *s = p;
+
+		if (*p >= 'a' && *p <= 'z')
+		{
+			while (*p >= 'a' && *p <= 'z')
+				p++;
+			if (nseg == 0 && (p - s < 2 || p - s > 4))
+				ok = false;
+			if (*p != '-')
+				ok = false;
+			else
+				p++;
+		}
+		else if (*p >= '0' && *p <= '9' && nseg >= 2)
+		{
+			while (*p >= '0' && *p <= '9')
+				p++;
+			if (p - s > 2 || *p != '\0')
+				ok = false;
+		}
+		else
+			ok = false;
+		nseg++;
+	}
+	if (ok && (len == 0 || region[len - 1] < '0' || region[len - 1] > '9'))
+		ok = false;
+	if (!ok)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: \"%s\" is not an AWS region", region),
+				 errhint("%s", badhint)));
+
+	for (int i = 0; i < lengthof(other_partitions); i++)
+		if (strncmp(region, other_partitions[i], strlen(other_partitions[i])) == 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("columnar: no %s endpoint can be derived for region "
+							"\"%s\"", service, region),
+					 errhint("%s", hint)));
+}
+
+/*
+ * The S3 endpoint for a region, when neither the server's `endpoint` option nor
+ * AWS_ENDPOINT_URL names one (#2123). The region is looked up in the same order
+ * the signature scope uses below (server `region`, AWS_REGION,
+ * AWS_DEFAULT_REGION), so the host and the scope always name one region.
+ *
+ * Refused, each before any host is built:
+ *   - no region at all: 28000, asking for a region or an endpoint;
+ *   - a string that is not a region (grammar below, at most 32 characters):
+ *     22023, so "x.evil.example/" or "us-east-1.evil" never becomes a host;
+ *   - a region of a partition whose hosts are not s3.<r>.amazonaws.com(.cn):
+ *     0A000 naming it. Only these known prefixes are refused, so a NEW region of
+ *     the aws partition needs no release.
+ * The grammar applies only here: a configured endpoint keeps any region (Garage
+ * names its own, R2 uses "auto").
+ */
+static const char *
+os_derive_s3_endpoint(const PgColumnarObjStoreConfig *cfg, const char *url,
+					  bool *derived)
+{
+	const char *region = (cfg != NULL) ? cfg->region : NULL;
+
+	if (region == NULL || region[0] == '\0')
+		region = os_env_ctl("AWS_REGION", getenv("AWS_REGION"));
+	if (region == NULL || region[0] == '\0')
+		region = os_env_ctl("AWS_DEFAULT_REGION", getenv("AWS_DEFAULT_REGION"));
+	if (region == NULL || region[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: reading \"%s\" requires a region or an "
+						"endpoint", url),
+				 errhint("To read from AWS S3, set the server's region option, "
+						 "or AWS_REGION or AWS_DEFAULT_REGION in the server "
+						 "environment. For any other S3 service, set its "
+						 "endpoint option, or AWS_ENDPOINT_URL.")));
+
+	os_check_aws_region(region, "S3",
+						"Set the server's endpoint option to the S3 endpoint of "
+						"that partition.",
+						"Name a region such as us-east-1, or set the server's "
+						"endpoint option.");
+
+	*derived = true;
+	return psprintf("https://s3.%s.amazonaws.com%s", region,
+					strncmp(region, "cn-", 3) == 0 ? ".cn" : "");
+}
+
+/* ------------------------------------------------- web identity (#2123) */
+
+/*
+ * S3 credentials from AssumeRoleWithWebIdentity: the role from AWS_ROLE_ARN, or
+ * from a superuser-written user mapping's role_arn, assumed with the token in
+ * the file AWS_WEB_IDENTITY_TOKEN_FILE names. That is how EKS IRSA delivers
+ * them. The design and its attack are on #2123 (12-04 and 12-06). Its rules:
+ *
+ *   - The token travels only in a POST body, never in a URL: every refusal of
+ *     the shared request path names its URL, so a token there would reach the
+ *     log and the client.
+ *   - STS is HTTPS only and goes through objstore_http_request, so through the
+ *     allow-list and the link-local block. AWS_STS_ENDPOINT and the token file
+ *     come only from the environment, never from a catalog option.
+ *   - The reply is read with a size cap by an extractor that knows four
+ *     elements and no XML: there is no DTD to load and no entity to expand. A
+ *     value holding '&' or '<' is refused, not decoded.
+ *   - Credentials are cached per backend, keyed by everything that could make
+ *     two answers differ: role, token file, session name and STS endpoint (a
+ *     cn- partition's credentials are not interchangeable with another's). A
+ *     reply with no usable Expiration, or one already inside the margin, is
+ *     used once and not cached, so it cannot be used forever or loop.
+ *   - WHO may use them is decided by the caller before this runs, on every
+ *     resolve (allow_ambient). The cache is consulted only after that, so a hit
+ *     never stands in for the check.
+ */
+#define OS_WEBID_MARGIN_SECS	600		/* refresh this long before expiry */
+#define OS_WEBID_RETRY_SECS		30		/* least wait between advisory renewals */
+#define OS_WEBID_MAX_LIFETIME_SECS (12 * 3600)	/* STS's longest session */
+#define OS_WEBID_TOKEN_MAX		16384	/* bytes in AWS_WEB_IDENTITY_TOKEN_FILE */
+#define OS_STS_REPLY_MAX		65536	/* bytes in an STS reply */
+
+typedef struct OsWebIdCreds
+{
+	char	   *key;			/* role, token file, session, STS URL */
+	char	   *akid;
+	char	   *secret;
+	char	   *token;
+	int64		expires;		/* seconds since the epoch, 0 when unknown */
+	struct OsWebIdCreds *next;
+} OsWebIdCreds;
+
+static OsWebIdCreds *os_webid_cache = NULL;
+
+static PgColumnarHttpResult objstore_http_request(const char *url, const char *method,
+												  const char *const *header_lines, int nheaders,
+												  const char *body, int64 body_len,
+												  int64 max_response);
+
+static bool
+os_env_set(const char *name)
+{
+	const char *v = getenv(name);
+
+	return v != NULL && v[0] != '\0';
+}
+
+/* STS's own pattern for RoleSessionName: [\w+=,.@-]{2,64} */
+static bool
+os_valid_session_name(const char *s)
+{
+	size_t		n = strlen(s);
+
+	if (n < 2 || n > 64)
+		return false;
+	for (; *s != '\0'; s++)
+	{
+		unsigned char c = (unsigned char) *s;
+
+		if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+			  (c >= '0' && c <= '9') || strchr("_+=,.@-", c) != NULL))
+			return false;
+	}
+	return true;
+}
+
+/*
+ * The token, trailing whitespace removed. Every refusal names the variable and
+ * never the contents.
+ */
+static char *
+os_read_web_identity_token(void)
+{
+	const char *path = os_env_ctl("AWS_WEB_IDENTITY_TOKEN_FILE",
+								  getenv("AWS_WEB_IDENTITY_TOKEN_FILE"));
+	/* room for the cap, a trailing CR LF, and one byte to see a larger file */
+	const size_t room = OS_WEBID_TOKEN_MAX + 3;
+	char	   *buf = palloc(room + 1);
+	size_t		n = 0;
+	struct stat st;
+	int			fd;
+
+	/*
+	 * NOT A BLOCKING OPEN. open(2) on a FIFO with no writer never returns, and
+	 * no cancel, timeout or terminate reaches a backend inside it. With
+	 * O_NONBLOCK the open returns at once, and anything that is not a regular
+	 * file is refused before a byte is read.
+	 */
+	fd = OpenTransientFile(path, O_RDONLY | O_NONBLOCK | PG_BINARY);
+	if (fd < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: could not read the web identity token file "
+						"that AWS_WEB_IDENTITY_TOKEN_FILE names: %m")));
+	if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode))
+	{
+		CloseTransientFile(fd);
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: the web identity token file that "
+						"AWS_WEB_IDENTITY_TOKEN_FILE names is not a regular file")));
+	}
+	while (n < room)
+	{
+		ssize_t		r = read(fd, buf + n, room - n);
+
+		if (r < 0 && errno == EINTR)
+			continue;
+		if (r < 0)
+		{
+			int			save = errno;
+
+			CloseTransientFile(fd);
+			errno = save;
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+					 errmsg("columnar: could not read the web identity token file "
+							"that AWS_WEB_IDENTITY_TOKEN_FILE names: %m")));
+		}
+		if (r == 0)
+			break;
+		n += r;
+	}
+	CloseTransientFile(fd);
+
+	/* The cap is on the token: a trailing newline is not part of it. */
+	if (n < room)
+		while (n > 0 && strchr(" \t\r\n", buf[n - 1]) != NULL)
+			n--;
+	if (n > OS_WEBID_TOKEN_MAX)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: the web identity token file that "
+						"AWS_WEB_IDENTITY_TOKEN_FILE names is larger than %d bytes",
+						OS_WEBID_TOKEN_MAX)));
+	buf[n] = '\0';
+	if (n == 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: the web identity token file that "
+						"AWS_WEB_IDENTITY_TOKEN_FILE names is empty")));
+	if (strlen(buf) != n)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: the web identity token file that "
+						"AWS_WEB_IDENTITY_TOKEN_FILE names contains a NUL byte")));
+	return buf;
+}
+
+/*
+ * The text of <tag>...</tag> inside `from`, or NULL. Only printable ASCII other
+ * than '&', '<' and '>' is accepted, so an entity reference or markup inside a
+ * value is refused rather than decoded.
+ */
+static char *
+os_xml_text(const char *from, const char *tag)
+{
+	char	   *open = psprintf("<%s>", tag);
+	char	   *close = psprintf("</%s>", tag);
+	const char *s = strstr(from, open);
+	const char *e;
+
+	if (s == NULL)
+		return NULL;
+	s += strlen(open);
+	e = strstr(s, close);
+	if (e == NULL || e == s || e - s > 4096)
+		return NULL;
+	for (const char *p = s; p < e; p++)
+		if (*p < 0x20 || *p > 0x7e || *p == '&' || *p == '<' || *p == '>')
+			return NULL;
+	return pnstrdup(s, e - s);
+}
+
+/* "YYYY-MM-DDTHH:MM:SS[.fff]Z" as seconds since the epoch, or 0 */
+static int64
+os_parse_iso8601_utc(const char *s)
+{
+	int			y, mo, d, hh, mi, ss, n = 0;
+	int64		days;
+
+	if (s == NULL ||
+		sscanf(s, "%4d-%2d-%2dT%2d:%2d:%2d%n", &y, &mo, &d, &hh, &mi, &ss, &n) != 6 ||
+		n != 19)
+		return 0;
+	s += n;
+	if (*s == '.')
+		for (s++; *s >= '0' && *s <= '9'; s++)
+			;
+	if (strcmp(s, "Z") != 0 || y < 1970 || mo < 1 || mo > 12 || d < 1 || d > 31 ||
+		hh > 23 || mi > 59 || ss > 60)
+		return 0;
+	/* days from civil (Howard Hinnant's algorithm) */
+	y -= (mo <= 2);
+	{
+		int64		era = y / 400;
+		int64		yoe = y - era * 400;
+		int64		doy = (153 * (mo + (mo > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+		int64		doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+
+		days = era * 146097 + doe - 719468;
+	}
+	return days * 86400 + hh * 3600 + mi * 60 + ss;
+}
+
+/* true when `p` opens the element `name`: "<name" then '>', '/' or a space */
+static bool
+os_xml_opens(const char *p, const char *name)
+{
+	size_t		n = strlen(name);
+
+	return p[0] == '<' && strncmp(p + 1, name, n) == 0 &&
+		(p[n + 1] == '>' || p[n + 1] == '/' || p[n + 1] == ' ' ||
+		 p[n + 1] == '\t' || p[n + 1] == '\r' || p[n + 1] == '\n');
+}
+
+/*
+ * When `p` starts markup that cannot hold the real credentials, the first byte
+ * after it, else NULL: a comment, a CDATA section, a declaration such as a
+ * DOCTYPE, a processing instruction, or an <Error> element. One left open runs
+ * to the end of the reply.
+ */
+static const char *
+os_xml_skip(const char *p)
+{
+	static const char *const marks[][2] = {
+		{"<!--", "-->"},
+		{"<![CDATA[", "]]>"},
+		{"<?", "?>"},
+		{"<!", ">"},			/* after the two above: a DOCTYPE or the like */
+	};
+	const char *closer = NULL;
+	const char *e;
+	size_t		skip = 0;
+
+	for (size_t i = 0; i < lengthof(marks) && closer == NULL; i++)
+		if (strncmp(p, marks[i][0], strlen(marks[i][0])) == 0)
+		{
+			skip = strlen(marks[i][0]);
+			closer = marks[i][1];
+		}
+	if (closer == NULL && os_xml_opens(p, "Error"))
+	{
+		skip = 6;
+		closer = "</Error>";
+	}
+	if (closer == NULL)
+		return NULL;
+	e = strstr(p + skip, closer);
+	return e != NULL ? e + strlen(closer) : p + strlen(p);
+}
+
+/*
+ * The credentials in an STS reply (#2420). They are taken from the one
+ * <Credentials> element that is outside every comment, CDATA section,
+ * declaration and <Error>, and from inside it only: a decoy block ahead of the
+ * real one, or values after an empty element, are never used. That element
+ * must hold a flat run of <Name>value</Name> children, each of the four at
+ * most once; its values pass os_xml_text's character rule, so nothing is
+ * decoded. Returns NULL with `c` filled, else why the reply is refused. A
+ * missing value is left NULL for the caller to name.
+ */
+static const char *
+os_sts_credentials(const char *reply, OsWebIdCreds *c)
+{
+	const char *p = reply;
+	const char *body = NULL;
+	const char *end = NULL;
+	int			found = 0;
+	char	   *expiration = NULL;
+
+	while ((p = strchr(p, '<')) != NULL)
+	{
+		const char *skip = os_xml_skip(p);
+
+		if (skip != NULL)
+		{
+			p = skip;
+			continue;
+		}
+		if (!os_xml_opens(p, "Credentials"))
+		{
+			p++;
+			continue;
+		}
+		if (++found > 1)
+			return "carries more than one Credentials element";
+		if (strncmp(p, "<Credentials>", 13) != 0 ||
+			(end = strstr(p + 13, "</Credentials>")) == NULL)
+			return "carries a malformed Credentials element";
+		body = p + 13;
+		p = end + 14;
+	}
+	if (found == 0)
+		return "carries no Credentials element";
+
+	for (p = body;;)
+	{
+		const char *name;
+		const char *val;
+		const char *vend;
+		size_t		nlen;
+		char	  **slot;
+		char	   *closetag;
+
+		while (p < end && strchr(" \t\r\n", *p) != NULL)
+			p++;
+		if (p == end)
+			break;
+		if (*p != '<')
+			return "carries a malformed Credentials element";
+		name = ++p;
+		while (p < end && ((*p >= 'A' && *p <= 'Z') || (*p >= 'a' && *p <= 'z') ||
+						   (*p >= '0' && *p <= '9')))
+			p++;
+		nlen = p - name;
+		if (nlen == 0 || p >= end || *p != '>')
+			return "carries a malformed Credentials element";
+		val = ++p;
+		vend = memchr(val, '<', end - val);
+		closetag = psprintf("</%.*s>", (int) nlen, name);
+		if (vend == NULL || strncmp(vend, closetag, strlen(closetag)) != 0)
+			return "carries a malformed Credentials element";
+		p = vend + strlen(closetag);
+
+		if (nlen == 11 && strncmp(name, "AccessKeyId", nlen) == 0)
+			slot = &c->akid;
+		else if (nlen == 15 && strncmp(name, "SecretAccessKey", nlen) == 0)
+			slot = &c->secret;
+		else if (nlen == 12 && strncmp(name, "SessionToken", nlen) == 0)
+			slot = &c->token;
+		else if (nlen == 10 && strncmp(name, "Expiration", nlen) == 0)
+			slot = &expiration;
+		else
+			continue;			/* an element STS may add later */
+		if (*slot != NULL)
+			return psprintf("carries %.*s twice in its Credentials element",
+							(int) nlen, name);
+		/* os_xml_text reads just this element, and applies the character rule */
+		*slot = os_xml_text(name - 1, pnstrdup(name, nlen));
+		if (*slot == NULL)
+			*slot = "";
+	}
+	if (c->akid != NULL && c->akid[0] == '\0')
+		c->akid = NULL;
+	if (c->secret != NULL && c->secret[0] == '\0')
+		c->secret = NULL;
+	if (c->token != NULL && c->token[0] == '\0')
+		c->token = NULL;
+	if (expiration != NULL && expiration[0] != '\0')
+		c->expires = os_parse_iso8601_utc(expiration);
+	return NULL;
+}
+
+/*
+ * Credentials for `role`. `region` names the default STS host; `url` is the
+ * object, for messages. The result lives in the cache (TopMemoryContext) or,
+ * when it may not be cached, in the caller's context.
+ */
+static const OsWebIdCreds *
+os_web_identity_credentials(const char *role, const char *region, const char *url)
+{
+	const char *sts = os_env_ctl("AWS_STS_ENDPOINT", getenv("AWS_STS_ENDPOINT"));
+	const char *sess = os_env_ctl("AWS_ROLE_SESSION_NAME",
+								  getenv("AWS_ROLE_SESSION_NAME"));
+	const char *tokfile = getenv("AWS_WEB_IDENTITY_TOKEN_FILE");
+	char	   *stsurl;
+	char	   *key;
+	char	   *webtok;
+	StringInfoData body;
+	const char *hdr[] = {"Content-Type: application/x-www-form-urlencoded",
+	"Accept: application/xml"};
+	PgColumnarHttpResult res;
+	char	   *reply;
+	const char *why;
+	OsWebIdCreds *c;
+	int64		now = (int64) time(NULL);
+
+	if (sess == NULL || sess[0] == '\0')
+		sess = psprintf("pgcolumnar-%d", MyProcPid);
+	else if (!os_valid_session_name(sess))
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: AWS_ROLE_SESSION_NAME in the server environment "
+						"is not a valid role session name"),
+				 errdetail("A role session name is 2 to 64 letters, digits or "
+						   "characters from \"_+=,.@-\".")));
+
+	if (sts != NULL && sts[0] != '\0')
+	{
+		const char *auth;
+		const char *slash;
+
+		/*
+		 * The endpoint becomes the request line and the Host header, so a
+		 * space or a control character in it is refused, not only CR and LF
+		 * (#2420). Neither this nor the userinfo refusal below names the
+		 * value: a URL's userinfo may hold a password.
+		 */
+		for (const char *q = sts; *q != '\0'; q++)
+			if ((unsigned char) *q <= 0x20 || (unsigned char) *q == 0x7f)
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						 errmsg("columnar: AWS_STS_ENDPOINT in the server environment "
+								"may not contain whitespace or a control character")));
+		if (pg_strncasecmp(sts, "https://", 8) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+					 errmsg("columnar: AWS_STS_ENDPOINT in the server environment "
+							"must be an https:// URL"),
+					 errdetail("The STS reply carries credentials.")));
+		auth = sts + 8;
+		slash = strchr(auth, '/');
+		if (memchr(auth, '@', slash != NULL ? slash - auth : strlen(auth)) != NULL)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+					 errmsg("columnar: AWS_STS_ENDPOINT in the server environment "
+							"may not carry userinfo")));
+		stsurl = strchr(auth, '/') != NULL ? pstrdup(sts) : psprintf("%s/", sts);
+	}
+	else
+	{
+		os_check_aws_region(region, "STS",
+							"Set AWS_STS_ENDPOINT to the STS endpoint of that "
+							"partition.",
+							"Name a region such as us-east-1, or set "
+							"AWS_STS_ENDPOINT in the server environment.");
+		stsurl = psprintf("https://sts.%s.amazonaws.com%s/", region,
+						  strncmp(region, "cn-", 3) == 0 ? ".cn" : "");
+	}
+
+	key = psprintf("%s%c%s%c%s%c%s", role, '\x1f', tokfile, '\x1f', sess, '\x1f',
+				   stsurl);
+	for (c = os_webid_cache; c != NULL; c = c->next)
+		if (strcmp(c->key, key) == 0)
+			break;
+	if (c != NULL && c->expires - now > OS_WEBID_MARGIN_SECS)
+		return c;
+
+	/*
+	 * Cleanup never calls STS (#2427 review): it runs with interrupts held, or
+	 * at exit, where a stalled STS would hold it with no bound. It uses the
+	 * cached credential even past the margin, or else the credential of the
+	 * handle it is undoing. With neither, it is refused without network I/O.
+	 */
+	if (os_no_renew_depth > 0)
+	{
+		const PgColumnarObjHandle *src = os_cleanup_src;
+
+		if (c != NULL)
+			return c;
+		if (src != NULL && src->webidRole != NULL &&
+			strcmp(src->webidRole, role) == 0)
+		{
+			c = palloc0(sizeof(OsWebIdCreds));
+			c->akid = pstrdup(src->akid);
+			c->secret = pstrdup(src->secret);
+			c->token = pstrdup(src->token);
+			c->expires = src->webidExpires;
+			return c;
+		}
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: no web identity credentials for role \"%s\" "
+						"are cached, and cleanup does not call STS", role),
+				 errhint("Cleaning up \"%s\" needed credentials.", url)));
+	}
+
+	webtok = os_read_web_identity_token();
+	initStringInfo(&body);
+	appendStringInfo(&body,
+					 "Action=AssumeRoleWithWebIdentity&Version=2011-06-15"
+					 "&RoleArn=%s&RoleSessionName=%s&WebIdentityToken=%s",
+					 os_uriencode_query(role), os_uriencode_query(sess),
+					 os_uriencode_query(webtok));
+	res = objstore_http_request(stsurl, "POST", hdr, lengthof(hdr),
+								body.data, body.len, OS_STS_REPLY_MAX);
+	/* the token is in no message below; drop the copies now */
+	memset(body.data, 0, body.len);
+	memset(webtok, 0, strlen(webtok));
+
+	reply = res.body != NULL ? pnstrdup(res.body, res.body_len) : pstrdup("");
+	if (res.status != 200)
+	{
+		char	   *code = os_xml_text(reply, "Code");
+		char	   *msg = os_xml_text(reply, "Message");
+
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: STS refused AssumeRoleWithWebIdentity for "
+						"role \"%s\" (HTTP %d%s%s)", role, res.status,
+						code ? ": " : "", code ? code : ""),
+				 msg ? errdetail("%s", msg) : 0,
+				 errhint("Reading \"%s\" needed credentials from %s.", url, stsurl)));
+	}
+
+	c = palloc0(sizeof(OsWebIdCreds));
+	why = os_sts_credentials(reply, c);
+	/*
+	 * The values are copied out; the reply holds the secret in plain text.
+	 * Zeroing here and in os_webid_renew is partial, not a promise. On the
+	 * path that succeeds it covers the request body, the reply, a handle's
+	 * replaced secret and its signing key, and the uncached secret a renewal
+	 * got. Freed without zeroing: the encoded token, the HTTP layer's
+	 * buffers, the parse copy of a reply that is cached, the cache's own
+	 * copies, the first resolve's uncached secret, h->secret in
+	 * os_free_handle, cleanup's copy of the sink credential, and whatever an
+	 * error or a cancel leaves (#2427 review).
+	 */
+	explicit_bzero(reply, strlen(reply));
+	if (res.body != NULL)
+		explicit_bzero(res.body, res.body_len);
+	if (why != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: the STS reply for role \"%s\" %s", role, why),
+				 errhint("Reading \"%s\" needed credentials from %s.", url, stsurl)));
+	if (c->akid == NULL || c->secret == NULL || c->token == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+				 errmsg("columnar: the STS reply for role \"%s\" carries no usable "
+						"%s", role,
+						c->akid == NULL ? "AccessKeyId" :
+						c->secret == NULL ? "SecretAccessKey" : "SessionToken"),
+				 errhint("Reading \"%s\" needed credentials from %s.", url, stsurl)));
+
+	/*
+	 * An Expiration already past, as a clock behind ours gives, is no usable
+	 * expiry: the credential is used, and a handle renews it only every 30 s,
+	 * never on each request. One later than STS's longest session is capped.
+	 */
+	if (c->expires != 0 && c->expires <= now)
+		c->expires = 0;
+	else if (c->expires - now > OS_WEBID_MAX_LIFETIME_SECS)
+		c->expires = now + OS_WEBID_MAX_LIFETIME_SECS;
+	if (c->expires != 0)
+		ereport(DEBUG1,
+				(errmsg_internal("columnar: web identity credentials for role \"%s\" expire in %lld s",
+								 role, (long long) (c->expires - now))));
+	else
+		ereport(DEBUG1,
+				(errmsg_internal("columnar: web identity credentials for role \"%s\" carry no usable expiry",
+								 role)));
+
+	/* no usable expiry, or already inside the margin: use once, cache nothing */
+	if (c->expires - now <= OS_WEBID_MARGIN_SECS)
+		return c;
+
+	{
+		MemoryContext old = MemoryContextSwitchTo(TopMemoryContext);
+		OsWebIdCreds *n = palloc0(sizeof(OsWebIdCreds));
+		OsWebIdCreds **pp;
+
+		n->key = pstrdup(key);
+		n->akid = pstrdup(c->akid);
+		n->secret = pstrdup(c->secret);
+		n->token = pstrdup(c->token);
+		n->expires = c->expires;
+		MemoryContextSwitchTo(old);
+		/* replace a stale entry for the same key */
+		for (pp = &os_webid_cache; *pp != NULL; pp = &(*pp)->next)
+			if (strcmp((*pp)->key, key) == 0)
+			{
+				OsWebIdCreds *dead = *pp;
+
+				*pp = dead->next;
+				pfree(dead->key);
+				pfree(dead->akid);
+				pfree(dead->secret);
+				pfree(dead->token);
+				pfree(dead);
+				break;
+			}
+		n->next = os_webid_cache;
+		os_webid_cache = n;
+		return n;
+	}
+}
+
+/*
+ * os_webid_renew
+ *		Renew a handle's web identity credentials before a request is signed
+ *		(#2123 Part 3).
+ *
+ * Inside the margin a renewal is advisory: one that fails warns, keeps the
+ * current credentials and is not tried again for OS_WEBID_RETRY_SECS, nor is
+ * one that returned credentials already inside the margin. At or past the
+ * real expiry the renewal is mandatory and its failure is the request's
+ * error. A request already signed is never signed again; when the secret
+ * changes, the cached signing key is dropped.
+ */
+static void
+os_webid_renew(PgColumnarObjHandle *h)
+{
+	int64		now = (int64) time(NULL);
+	bool		mandatory;
+	const OsWebIdCreds *c;
+	MemoryContext cxt = CurrentMemoryContext;
+	MemoryContext tmp;
+	MemoryContext old;
+
+	if (h->webidRole == NULL || os_no_renew_depth > 0)
+		return;
+	if (h->webidExpires != 0 && h->webidExpires - now > OS_WEBID_MARGIN_SECS)
+		return;
+	mandatory = h->webidExpires != 0 && now >= h->webidExpires;
+	if (!mandatory && os_mono_secs() < h->webidRetryAt)
+		return;
+
+	/*
+	 * The STS call's allocations (the request with the token, the reply, an
+	 * uncached credential) go in a context of their own, deleted below, so a
+	 * long read that renews every 30 s does not pile them up (#2427 review).
+	 */
+	tmp = AllocSetContextCreate(cxt, "web identity renewal", ALLOCSET_SMALL_SIZES);
+	MemoryContextSwitchTo(tmp);
+	if (mandatory)
+		c = os_web_identity_credentials(h->webidRole, h->region, h->url);
+	else
+	{
+		/*
+		 * errfinish zeroes the holdoff counts before the longjmp. A caller
+		 * that signs with interrupts held gets its counts back when the
+		 * failure is downgraded, as the sink's cleanup does (#2427 review).
+		 */
+		uint32		held = InterruptHoldoffCount;
+		uint32		cancelHeld = QueryCancelHoldoffCount;
+
+		PG_TRY();
+		{
+			c = os_web_identity_credentials(h->webidRole, h->region, h->url);
+		}
+		PG_CATCH();
+		{
+			ErrorData  *ed;
+
+			MemoryContextSwitchTo(cxt);
+			ed = CopyErrorData();
+
+			/*
+			 * Only STS's own refusals are downgraded: an authorization
+			 * refusal, a reply too large, or a connection failure. A cancel,
+			 * a statement_timeout or anything else ends the request, as it
+			 * would without the renewal (#2427 review). ProcessInterrupts has
+			 * already cleared the pending cancel, so a cancel caught here
+			 * would be lost.
+			 */
+			if (ed->sqlerrcode != ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION &&
+				ed->sqlerrcode != ERRCODE_PROGRAM_LIMIT_EXCEEDED &&
+				ERRCODE_TO_CATEGORY(ed->sqlerrcode) != ERRCODE_CONNECTION_EXCEPTION)
+			{
+				FreeErrorData(ed);
+				PG_RE_THROW();
+			}
+			FlushErrorState();
+			InterruptHoldoffCount = held;
+			QueryCancelHoldoffCount = cancelHeld;
+			MemoryContextDelete(tmp);
+			h->webidRetryAt = os_mono_secs() + OS_WEBID_RETRY_SECS;
+			ereport(WARNING,
+					(errcode(ed->sqlerrcode),
+					 errmsg("columnar: could not renew the web identity "
+							"credentials for \"%s\": %s", h->url, ed->message),
+					 errdetail("The current credentials are used until they "
+							   "expire, and the renewal is tried again "
+							   "within %d seconds.", OS_WEBID_RETRY_SECS)));
+			FreeErrorData(ed);
+			return;
+		}
+		PG_END_TRY();
+	}
+
+	if (strcmp(c->akid, h->akid) != 0 || strcmp(c->secret, h->secret) != 0 ||
+		strcmp(c->token, h->token) != 0)
+	{
+		old = MemoryContextSwitchTo(TopMemoryContext);
+		explicit_bzero(h->secret, strlen(h->secret));
+		pfree(h->akid);
+		pfree(h->secret);
+		pfree(h->token);
+		h->akid = pstrdup(c->akid);
+		h->secret = pstrdup(c->secret);
+		h->token = pstrdup(c->token);
+		MemoryContextSwitchTo(old);
+		h->sigDate[0] = '\0';	/* the signing key was derived from the old secret */
+		explicit_bzero(h->sigKey, sizeof(h->sigKey));
+	}
+	h->webidExpires = c->expires;
+	h->webidRetryAt = c->expires - now <= OS_WEBID_MARGIN_SECS
+		? os_mono_secs() + OS_WEBID_RETRY_SECS : 0;
+	if (c->key == NULL)			/* not the cache's: this copy dies with tmp */
+		explicit_bzero(c->secret, strlen(c->secret));
+	MemoryContextSwitchTo(cxt);
+	MemoryContextDelete(tmp);
 }
 
 /*
@@ -1959,14 +2915,18 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	bool		isGs = (pg_strncasecmp(url, "gs://", 5) == 0);
 	const char *ep;
 	const char *ephost;
-	const char *epslash;
-	const char *epcolon;
+	size_t		ephostlen;
+	int			epport;
+	const char *epsrc;			/* names the endpoint's source in a refusal */
 	const char *region;
 	const char *token;
 	const char *addr;
 	char	   *authhost;
 	bool		virtualHost;
+	bool		derived = false;	/* endpoint derived from the region (#2123) */
 	bool		ambientOk = (cfg == NULL || cfg->allow_ambient);
+	const OsWebIdCreds *webid = NULL;
+	const char *role = NULL;
 	StringInfoData path;
 	MemoryContext oldcxt;
 
@@ -2010,19 +2970,31 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("columnar: userinfo in \"%s\" is not supported", h->url)));
 
-	if (cfg != NULL && cfg->endpoint != NULL)
+	/*
+	 * An empty endpoint or region from the config is no value (#2407 S1): a REST
+	 * catalog can vend "s3.region": "", and the derivation already falls back to
+	 * the environment for it, so the signature must too, or the host and the
+	 * scope name different regions.
+	 */
+	if (cfg != NULL && cfg->endpoint != NULL && cfg->endpoint[0] != '\0')
+	{
 		ep = cfg->endpoint;
+		epsrc = cfg->vended ? "the catalog's vended \"s3.endpoint\""
+			: "the server's \"endpoint\" option";
+	}
 	else
 	{
-		ep = getenv("AWS_ENDPOINT_URL");
+		ep = os_env_ctl("AWS_ENDPOINT_URL", getenv("AWS_ENDPOINT_URL"));
+		epsrc = "AWS_ENDPOINT_URL in the server environment";
 		if (ep == NULL || ep[0] == '\0')
 		{
 			/* GCS has a well-known interop endpoint; S3 requires an explicit
 			 * one, since there is no single default S3 authority (#621). */
+			epsrc = "the default endpoint";
 			if (isGs)
 				ep = "https://storage.googleapis.com";
 			else
-				ep = os_require_env("AWS_ENDPOINT_URL", h->url);
+				ep = os_derive_s3_endpoint(cfg, h->url, &derived);
 		}
 	}
 	/*
@@ -2066,11 +3038,16 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	 * The message names the ENDPOINT rather than `url`, because that is the
 	 * string carrying the userinfo.
 	 */
+	/*
+	 * Name the endpoint's source, never the endpoint: AWS_ENDPOINT_URL and a
+	 * vended endpoint come from places a role that is not a superuser cannot
+	 * read, and the userinfo is a password (#2424).
+	 */
 	if (strchr(ep, '@') != NULL)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: userinfo in object-store endpoint \"%s\" is "
-						"not supported", ep),
+				 errmsg("columnar: the object-store endpoint from %s carries "
+						"userinfo, which is not supported", epsrc),
 				 errhint("Remove the user:password@ from the endpoint and supply "
 						 "credentials through AWS_ACCESS_KEY_ID and "
 						 "AWS_SECRET_ACCESS_KEY.")));
@@ -2094,13 +3071,28 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 				 errmsg("columnar: AWS_ENDPOINT_URL must be an http:// or "
 						"https:// URL")));
 
-	if (cfg != NULL && cfg->region != NULL)
+	/*
+	 * The endpoint's port, read by the one parser (#2412) and refused here,
+	 * before the region and the credentials are resolved, so a bad port is
+	 * named whatever else is missing. The message names the endpoint's source
+	 * and not its value, as #2410's refusals do.
+	 */
+	ephost = ep + (h->tls ? 8 : 7);
+	epport = PgColumnarAuthorityPort(ephost, h->tls ? 443 : 80, &ephostlen);
+	if (epport < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: %s has an invalid port", epsrc),
+				 errdetail("A port is a decimal number from 1 to 65535, and only "
+						   "a \"/\" may follow it.")));
+
+	if (cfg != NULL && cfg->region != NULL && cfg->region[0] != '\0')
 		region = cfg->region;
 	else
 	{
-		region = getenv("AWS_REGION");
+		region = os_env_ctl("AWS_REGION", getenv("AWS_REGION"));
 		if (region == NULL || region[0] == '\0')
-			region = getenv("AWS_DEFAULT_REGION");
+			region = os_env_ctl("AWS_DEFAULT_REGION", getenv("AWS_DEFAULT_REGION"));
 		if (region == NULL || region[0] == '\0')
 		{
 			/* GCS interop accepts "auto"; S3 needs a real region for the
@@ -2116,6 +3108,66 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 		}
 	}
 
+	addr = GetConfigOption("pgcolumnar.objstore_s3_addressing", true, false);
+	virtualHost = (addr != NULL && pg_strcasecmp(addr, "virtual") == 0);
+
+	/*
+	 * A bucket with a dot under virtual-host addressing on a DERIVED endpoint
+	 * (#2123): "my.bucket.s3.us-east-1.amazonaws.com" is not covered by AWS's
+	 * *.s3.<region>.amazonaws.com certificate, so the read would fail TLS
+	 * verification with a reason that names no bucket. The SDKs switch to path
+	 * style quietly; this refuses and says so instead. A configured endpoint is
+	 * left alone: the operator chose that host and its certificate.
+	 *
+	 * BEFORE THE SWITCH TO TopMemoryContext below (#2407 N1): raised after it,
+	 * every refusal left the bucket name and the host there for good, about
+	 * 100 bytes per statement.
+	 */
+	if (virtualHost && derived && memchr(bucket, '.', slash - bucket) != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: bucket \"%s\" has a dot, which virtual-host "
+						"addressing on a derived endpoint cannot verify over TLS",
+						pnstrdup(bucket, slash - bucket)),
+				 errhint("SET pgcolumnar.objstore_s3_addressing = 'path' to read "
+						 "this bucket.")));
+
+	/*
+	 * Web identity (#2123), resolved BEFORE the switch to TopMemoryContext, so
+	 * a refusal leaves nothing there. The order, after a mapping's own keys: a
+	 * mapping's role_arn, then the environment's static keys, then the
+	 * environment's web identity. allow_ambient is checked here, on every
+	 * resolve, before the credential cache is looked at.
+	 */
+	if (!isGs && !(cfg != NULL && cfg->akid != NULL))
+	{
+		if (cfg != NULL && cfg->role_arn != NULL && !ambientOk)
+			ereport(ERROR,
+					(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+					 errmsg("columnar: no credentials for \"%s\"", h->url),
+					 errdetail("The user mapping's role_arn assumes a role with "
+							   "the server's web identity, which this mapping "
+							   "may not use."),
+					 errhint("A superuser can set credentials_required 'false' "
+							 "on the mapping to permit it.")));
+		if (cfg != NULL && cfg->role_arn != NULL)
+			role = cfg->role_arn;
+		else if (ambientOk && !os_env_set("AWS_ACCESS_KEY_ID") &&
+				 os_env_set("AWS_WEB_IDENTITY_TOKEN_FILE") &&
+				 os_env_set("AWS_ROLE_ARN"))
+			role = os_env_ctl("AWS_ROLE_ARN", getenv("AWS_ROLE_ARN"));
+		if (role != NULL)
+		{
+			if (!os_env_set("AWS_WEB_IDENTITY_TOKEN_FILE"))
+				ereport(ERROR,
+						(errcode(ERRCODE_INVALID_AUTHORIZATION_SPECIFICATION),
+						 errmsg("columnar: reading \"%s\" with role_arn requires "
+								"AWS_WEB_IDENTITY_TOKEN_FILE in the server "
+								"environment", h->url)));
+			webid = os_web_identity_credentials(role, region, h->url);
+		}
+	}
+
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	if (cfg != NULL && cfg->akid != NULL)
 	{
@@ -2126,12 +3178,24 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 		h->token = (cfg->token != NULL && cfg->token[0] != '\0')
 			? pstrdup(cfg->token) : NULL;
 	}
+	else if (webid != NULL)
+	{
+		h->credsrc = OS_CRED_WEBID;
+		h->akid = pstrdup(webid->akid);
+		h->secret = pstrdup(webid->secret);
+		h->token = pstrdup(webid->token);
+		h->webidRole = pstrdup(role);
+		h->webidExpires = webid->expires;
+		/* born inside the margin: a renewal now would get the same answer */
+		h->webidRetryAt = webid->expires - (int64) time(NULL) <= OS_WEBID_MARGIN_SECS
+			? os_mono_secs() + OS_WEBID_RETRY_SECS : 0;
+	}
 	else if (ambientOk)
 	{
 		h->credsrc = OS_CRED_ENV;
 		h->akid = pstrdup(os_require_env("AWS_ACCESS_KEY_ID", h->url));
 		h->secret = pstrdup(os_require_env("AWS_SECRET_ACCESS_KEY", h->url));
-		token = getenv("AWS_SESSION_TOKEN");
+		token = os_env_ctl("AWS_SESSION_TOKEN", getenv("AWS_SESSION_TOKEN"));
 		h->token = (token != NULL && token[0] != '\0') ? pstrdup(token) : NULL;
 	}
 	else
@@ -2150,22 +3214,9 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	}
 	h->region = pstrdup(region);
 
-	/* endpoint authority */
-	ephost = ep + (h->tls ? 8 : 7);
-	epslash = strchr(ephost, '/');
-	if (epslash == NULL)
-		epslash = ephost + strlen(ephost);
-	epcolon = memchr(ephost, ':', epslash - ephost);
-	if (epcolon != NULL)
-	{
-		authhost = pnstrdup(ephost, epcolon - ephost);
-		h->port = atoi(epcolon + 1);
-	}
-	else
-	{
-		authhost = pnstrdup(ephost, epslash - ephost);
-		h->port = h->tls ? 443 : 80;
-	}
+	/* endpoint authority, its port parsed above */
+	authhost = pnstrdup(ephost, ephostlen);
+	h->port = epport;
 
 	/*
 	 * Addressing style (#621). Path-style (the default, byte-identical to
@@ -2176,8 +3227,6 @@ os_resolve_s3(PgColumnarObjHandle *h, const char *url,
 	 * endpoint allow-list still authorizes the endpoint authority, so auth_host
 	 * carries it under virtual-host.
 	 */
-	addr = GetConfigOption("pgcolumnar.objstore_s3_addressing", true, false);
-	virtualHost = (addr != NULL && pg_strcasecmp(addr, "virtual") == 0);
 
 	initStringInfo(&path);
 	appendStringInfoChar(&path, '/');
@@ -2239,7 +3288,7 @@ objstore_open(const char *url, const PgColumnarObjStoreConfig *cfg, int64 *len)
 		bool		isHttps = (pg_strncasecmp(url, "https://", 8) == 0);
 		const char *authority = url + (isHttps ? 8 : 7);
 		const char *slash = strchr(authority, '/');
-		const char *colon;
+		size_t		hostlen;
 
 		if (slash == NULL || slash == authority)
 			ereport(ERROR,
@@ -2252,26 +3301,22 @@ objstore_open(const char *url, const PgColumnarObjStoreConfig *cfg, int64 *len)
 
 		oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 		h->abspath = pstrdup(slash);
-		colon = memchr(authority, ':', slash - authority);
-		if (colon != NULL)
-		{
-			h->host = pnstrdup(authority, colon - authority);
-			h->port = atoi(colon + 1);
-		}
-		else
-		{
-			h->host = pnstrdup(authority, slash - authority);
-			h->port = isHttps ? 443 : 80;
-		}
+		h->port = PgColumnarAuthorityPort(authority, isHttps ? 443 : 80, &hostlen);
+		h->host = pnstrdup(authority, hostlen);
 		MemoryContextSwitchTo(oldcxt);
 		h->tls = isHttps;
 	}
 
-	if (h->port <= 0 || h->port > 65535 ||
-		h->host == NULL || h->host[0] == '\0')
+	if (h->port < 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: \"%s\" has an invalid host or port", url)));
+				 errmsg("columnar: \"%s\" has an invalid port", url),
+				 errdetail("A port is a decimal number from 1 to 65535, and only "
+						   "a \"/\" may follow it.")));
+	if (h->host == NULL || h->host[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: \"%s\" has an invalid host", url)));
 
 	os_request(h, "HEAD", 0, 0, &resp);
 	if (resp.status == 403)
@@ -2581,7 +3626,7 @@ os_write_handle_as(const char *url, const char *name,
 		bool		isHttps = (pg_strncasecmp(url, "https://", 8) == 0);
 		const char *authority = url + (isHttps ? 8 : 7);
 		const char *slash = strchr(authority, '/');
-		const char *colon;
+		size_t		hostlen;
 
 		if (slash == NULL || slash == authority)
 			ereport(ERROR,
@@ -2604,24 +3649,21 @@ os_write_handle_as(const char *url, const char *name,
 
 		oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 		h->abspath = pstrdup(slash);
-		colon = memchr(authority, ':', slash - authority);
-		if (colon != NULL)
-		{
-			h->host = pnstrdup(authority, colon - authority);
-			h->port = atoi(colon + 1);
-		}
-		else
-		{
-			h->host = pnstrdup(authority, slash - authority);
-			h->port = isHttps ? 443 : 80;
-		}
+		h->port = PgColumnarAuthorityPort(authority, isHttps ? 443 : 80, &hostlen);
+		h->host = pnstrdup(authority, hostlen);
 		MemoryContextSwitchTo(oldcxt);
 		h->tls = isHttps;
 	}
-	if (h->port <= 0 || h->port > 65535 || h->host == NULL || h->host[0] == '\0')
+	if (h->port < 0)
 		ereport(ERROR,
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: \"%s\" has an invalid host or port", url)));
+				 errmsg("columnar: \"%s\" has an invalid port", url),
+				 errdetail("A port is a decimal number from 1 to 65535, and only "
+						   "a \"/\" may follow it.")));
+	if (h->host == NULL || h->host[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: \"%s\" has an invalid host", url)));
 	return h;
 }
 
@@ -2646,6 +3688,8 @@ os_sign_write(PgColumnarObjHandle *h, const char *method, const char *canonPath,
 	char		hexdigest[PG_SHA256_DIGEST_LENGTH * 2 + 1];
 	char		signature[PG_SHA256_DIGEST_LENGTH * 2 + 1];
 
+	os_webid_renew(h);
+	os_reject_sign_ctl(h);
 	pg_strftime(amzdate, sizeof(amzdate), "%Y%m%dT%H%M%SZ", pg_gmtime(&now));
 	memcpy(datestamp, amzdate, 8);
 	datestamp[8] = '\0';
@@ -3213,7 +4257,7 @@ os_sink_free(PgColumnarObjSink *s)
 	if (s->cfg != NULL)
 	{
 		const char *strs[] = {s->cfg->endpoint, s->cfg->region, s->cfg->akid,
-		s->cfg->secret, s->cfg->token};
+		s->cfg->secret, s->cfg->token, s->cfg->role_arn};
 		int			i;
 
 		for (i = 0; i < lengthof(strs); i++)
@@ -3234,7 +4278,18 @@ static PgColumnarObjSink *
 objstore_sink_create(const char *url, const PgColumnarObjStoreConfig *cfg)
 {
 	PgColumnarObjSink *s;
+	PgColumnarObjHandle *h;
 	MemoryContext oldcxt;
+
+	/*
+	 * Resolve the handle first (#2414). Its refusals (userinfo, no object
+	 * path, a bad port, no region or endpoint) raise here, before anything is
+	 * allocated in TopMemoryContext. The sink used to be allocated first, and
+	 * a refusal left it there for the life of the session, with its copies of
+	 * the credentials. The handle needs no such care: it is on
+	 * os_open_handles, and os_resource_release frees it at abort.
+	 */
+	h = os_write_handle(url, cfg);
 
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	s = (PgColumnarObjSink *) palloc0(sizeof(PgColumnarObjSink));
@@ -3254,10 +4309,11 @@ objstore_sink_create(const char *url, const PgColumnarObjStoreConfig *cfg)
 		s->cfg->akid = os_strdup_or_null(cfg->akid);
 		s->cfg->secret = os_strdup_or_null(cfg->secret);
 		s->cfg->token = os_strdup_or_null(cfg->token);
+		s->cfg->role_arn = os_strdup_or_null(cfg->role_arn);
 	}
 	MemoryContextSwitchTo(oldcxt);
 	s->partSize = os_part_size();
-	s->h = os_write_handle(url, cfg);
+	s->h = h;
 	return s;
 }
 
@@ -3381,6 +4437,8 @@ objstore_sink_finish(PgColumnarObjSink *s)
 
 static char **objstore_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
 									int timeout_ms, char ***upload_ids, int *nuploads);
+static char **os_list_uploads_norenew(const char *url, const PgColumnarObjStoreConfig *cfg,
+									  int timeout_ms, char ***upload_ids, int *nuploads);
 static int	objstore_abort_upload(const char *url, const char *upload_id,
 								  const PgColumnarObjStoreConfig *cfg, int timeout_ms);
 
@@ -3411,20 +4469,35 @@ os_sink_abort_unanswered(PgColumnarObjSink *s)
 	if (pg_strncasecmp(url, "s3://", 5) != 0 &&
 		pg_strncasecmp(url, "gs://", 5) != 0)
 		return;
-	keys = objstore_list_uploads(url, s->cfg, OS_SINK_CLEANUP_MS, &ids, &n);
-	for (i = 0; i < n; i++)
-	{
-		long		left;
 
-		/* the listing names keys s3:// or gs://bucket/key; compare past it */
-		if (strlen(keys[i]) < 5 || strcmp(keys[i] + 5, url + 5) != 0)
-			continue;
-		left = OS_SINK_CLEANUP_MS -
-			TimestampDifferenceMilliseconds(start, GetCurrentTimestamp());
-		if (left <= 0)
-			break;
-		(void) objstore_abort_upload(url, ids[i], s->cfg, (int) left);
+	/*
+	 * The listing's and the aborts' handles take the sink's credential when
+	 * the cache has none: a credential born inside the margin is never cached
+	 * (#2427 review).
+	 */
+	os_cleanup_src = s->h;
+	PG_TRY();
+	{
+		keys = os_list_uploads_norenew(url, s->cfg, OS_SINK_CLEANUP_MS, &ids, &n);
+		for (i = 0; i < n; i++)
+		{
+			long		left;
+
+			/* the listing names keys s3:// or gs://bucket/key; compare past it */
+			if (strlen(keys[i]) < 5 || strcmp(keys[i] + 5, url + 5) != 0)
+				continue;
+			left = OS_SINK_CLEANUP_MS -
+				TimestampDifferenceMilliseconds(start, GetCurrentTimestamp());
+			if (left <= 0)
+				break;
+			(void) objstore_abort_upload(url, ids[i], s->cfg, (int) left);
+		}
 	}
+	PG_FINALLY();
+	{
+		os_cleanup_src = NULL;
+	}
+	PG_END_TRY();
 }
 
 static void
@@ -3448,6 +4521,7 @@ objstore_sink_abort(PgColumnarObjSink *s)
 	 * only on success). The DELETE below is not a commit request.
 	 */
 	s->h->holdForAnswer = false;
+	os_no_renew_depth++;
 	/* best effort, never raises: an ABORT that itself failed must not mask
 	 * the error that triggered it */
 	PG_TRY();
@@ -3500,6 +4574,7 @@ objstore_sink_abort(PgColumnarObjSink *s)
 		FlushErrorState();
 	}
 	PG_END_TRY();
+	os_no_renew_depth--;
 	os_free_handle(s->h);
 	s->h = NULL;
 	os_sink_free(s);
@@ -4091,8 +5166,8 @@ os_set_deadline(PgColumnarObjHandle *h, int timeout_ms)
 }
 
 static char **
-objstore_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
-					  int timeout_ms, char ***upload_ids, int *nuploads)
+os_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
+				int timeout_ms, char ***upload_ids, int *nuploads)
 {
 	const char *bstart;
 	const char *slash;
@@ -4221,26 +5296,68 @@ objstore_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
 	return outKeys;
 }
 
+/*
+ * The listing is cleanup, so it never calls STS either (#2427 review). The
+ * parallel export's dispatcher calls it with interrupts held and no sink.
+ */
+static char **
+os_list_uploads_norenew(const char *url, const PgColumnarObjStoreConfig *cfg,
+						int timeout_ms, char ***upload_ids, int *nuploads)
+{
+	char	  **keys;
+
+	os_no_renew_depth++;
+	PG_TRY();
+	{
+		keys = os_list_uploads(url, cfg, timeout_ms, upload_ids, nuploads);
+	}
+	PG_FINALLY();
+	{
+		os_no_renew_depth--;
+	}
+	PG_END_TRY();
+	return keys;
+}
+
+/*
+ * The API's listing, which the parallel export's dispatcher calls. It has no
+ * sink, so no cleanup source may be set: one left set by an earlier cleanup
+ * would point at a handle that cleanup freed (#2427 review S1). The sink's
+ * own cleanup lists through os_list_uploads_norenew, with its source set.
+ */
+static char **
+objstore_list_uploads(const char *url, const PgColumnarObjStoreConfig *cfg,
+					  int timeout_ms, char ***upload_ids, int *nuploads)
+{
+	Assert(os_cleanup_src == NULL);
+	return os_list_uploads_norenew(url, cfg, timeout_ms, upload_ids, nuploads);
+}
+
 static int
 objstore_abort_upload(const char *url, const char *upload_id,
 					  const PgColumnarObjStoreConfig *cfg, int timeout_ms)
 {
-	PgColumnarObjHandle *h = os_write_handle(url, cfg);
+	PgColumnarObjHandle *volatile h = NULL;
 	OsResponse	resp;
 	char	   *encId = os_uriencode_query(upload_id);
 	char	   *query = psprintf("uploadId=%s", encId);
 
-	os_set_deadline(h, timeout_ms);
+	os_no_renew_depth++;
 	PG_TRY();
 	{
+		h = os_write_handle(url, cfg);
+		os_set_deadline(h, timeout_ms);
 		os_write_request(h, "DELETE", query, NULL, 0, &resp, NULL);
 	}
 	PG_CATCH();
 	{
-		os_free_handle(h);
+		os_no_renew_depth--;
+		if (h != NULL)
+			os_free_handle(h);
 		PG_RE_THROW();
 	}
 	PG_END_TRY();
+	os_no_renew_depth--;
 	os_free_handle(h);
 	pfree(query);
 	pfree(encId);
@@ -4265,6 +5382,93 @@ objstore_delete_object(const char *url, const PgColumnarObjStoreConfig *cfg)
 	os_free_handle(h);
 }
 
+/* objstore_http_request's request, on the registered handle h */
+static PgColumnarHttpResult
+os_http_request_on(PgColumnarObjHandle *h, const char *url, const char *method,
+				   const char *const *header_lines, int nheaders,
+				   const char *body, int64 body_len, int64 max_response,
+				   bool isHttps)
+{
+	OsResponse	resp;
+	PgColumnarHttpResult result;
+	StringInfoData req;
+	MemoryContext oldcxt;
+	const char *authority;
+	const char *slash;
+	size_t		hostlen;
+	int			i;
+
+	authority = url + (isHttps ? 8 : 7);
+	slash = strchr(authority, '/');
+	if (slash == NULL || slash == authority)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: \"%s\" has no request path", url)));
+	if (memchr(authority, '@', slash - authority) != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: userinfo in \"%s\" is not supported", url)));
+
+	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	h->abspath = pstrdup(slash);
+	h->port = PgColumnarAuthorityPort(authority, isHttps ? 443 : 80, &hostlen);
+	h->host = pnstrdup(authority, hostlen);
+	h->tls = isHttps;
+	MemoryContextSwitchTo(oldcxt);
+
+	if (h->port < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: \"%s\" has an invalid port", url),
+				 errdetail("A port is a decimal number from 1 to 65535, and only "
+						   "a \"/\" may follow it.")));
+	if (h->host[0] == '\0')
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: \"%s\" has an invalid host", url)));
+
+	initStringInfo(&req);
+	appendStringInfo(&req, "%s %s HTTP/1.1\r\n", method, h->abspath);
+	appendStringInfo(&req, "Host: %s:%d\r\n", h->host, h->port);
+	appendStringInfoString(&req, "User-Agent: pgcolumnar-objstore/1\r\n");
+	appendStringInfoString(&req, "Connection: close\r\n");
+	for (i = 0; i < nheaders; i++)
+		appendStringInfo(&req, "%s\r\n", header_lines[i]);
+	if (body != NULL && body_len > 0)
+		appendStringInfo(&req, "Content-Length: %lld\r\n", (long long) body_len);
+	appendStringInfoString(&req, "\r\n");
+	if (body != NULL && body_len > 0)
+		appendBinaryStringInfo(&req, body, (int) body_len);
+
+	os_connect(h);				/* allow-list + link-local + TLS handshake */
+	if (!os_send_all(h, req.data, req.len) || !os_read_final_head(h, &resp))
+	{
+		os_disconnect(h);
+		ereport(ERROR,
+				(errcode(ERRCODE_CONNECTION_FAILURE),
+				 errmsg("columnar: connection to \"%s\" failed before a response",
+						url),
+				 os_fail_detail(h)));
+	}
+	pfree(req.data);
+
+	result.status = resp.status;
+	/*
+	 * A 204 or 304 has no body whatever its headers say (RFC 9112 section
+	 * 6.3). Reading one until close made an STS 204 a connection failure
+	 * instead of a refusal naming the status (#2420).
+	 */
+	if (strcmp(method, "HEAD") == 0 || os_reply_bodiless(&resp))
+	{
+		result.body = NULL;
+		result.body_len = 0;
+	}
+	else
+		result.body = os_slurp_body(h, &resp, max_response, &result.body_len);
+
+	return result;
+}
+
 /*
  * A one-shot HTTP(S) request (#388 phase 7). See columnar_objstore.h. The
  * handle lives in TopMemoryContext and is freed here on the normal path (by the
@@ -4278,14 +5482,9 @@ objstore_http_request(const char *url, const char *method,
 					  const char *body, int64 body_len, int64 max_response)
 {
 	PgColumnarObjHandle *h;
-	OsResponse	resp;
 	PgColumnarHttpResult result;
-	StringInfoData req;
 	MemoryContext oldcxt;
 	bool		isHttps = (pg_strncasecmp(url, "https://", 8) == 0);
-	const char *authority;
-	const char *slash;
-	const char *colon;
 	int			i;
 
 	if (!isHttps && pg_strncasecmp(url, "http://", 7) != 0)
@@ -4321,72 +5520,22 @@ objstore_http_request(const char *url, const char *method,
 	MemoryContextSwitchTo(oldcxt);
 	dlist_push_head(&os_open_handles, &h->node);	/* before any raise */
 
-	authority = url + (isHttps ? 8 : 7);
-	slash = strchr(authority, '/');
-	if (slash == NULL || slash == authority)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: \"%s\" has no request path", url)));
-	if (memchr(authority, '@', slash - authority) != NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: userinfo in \"%s\" is not supported", url)));
-
-	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
-	h->abspath = pstrdup(slash);
-	colon = memchr(authority, ':', slash - authority);
-	if (colon != NULL)
+	/*
+	 * The handle is freed on an error too, not left to the abort's release
+	 * callback (#2427 review): a caller that downgrades the error, as an
+	 * advisory renewal does, never aborts, and the handle leaked to commit.
+	 */
+	PG_TRY();
 	{
-		h->host = pnstrdup(authority, colon - authority);
-		h->port = atoi(colon + 1);
+		result = os_http_request_on(h, url, method, header_lines, nheaders,
+									body, body_len, max_response, isHttps);
 	}
-	else
+	PG_CATCH();
 	{
-		h->host = pnstrdup(authority, slash - authority);
-		h->port = isHttps ? 443 : 80;
+		os_free_handle(h);
+		PG_RE_THROW();
 	}
-	h->tls = isHttps;
-	MemoryContextSwitchTo(oldcxt);
-
-	if (h->port <= 0 || h->port > 65535 || h->host[0] == '\0')
-		ereport(ERROR,
-				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-				 errmsg("columnar: \"%s\" has an invalid host or port", url)));
-
-	initStringInfo(&req);
-	appendStringInfo(&req, "%s %s HTTP/1.1\r\n", method, h->abspath);
-	appendStringInfo(&req, "Host: %s:%d\r\n", h->host, h->port);
-	appendStringInfoString(&req, "User-Agent: pgcolumnar-objstore/1\r\n");
-	appendStringInfoString(&req, "Connection: close\r\n");
-	for (i = 0; i < nheaders; i++)
-		appendStringInfo(&req, "%s\r\n", header_lines[i]);
-	if (body != NULL && body_len > 0)
-		appendStringInfo(&req, "Content-Length: %lld\r\n", (long long) body_len);
-	appendStringInfoString(&req, "\r\n");
-	if (body != NULL && body_len > 0)
-		appendBinaryStringInfo(&req, body, (int) body_len);
-
-	os_connect(h);				/* allow-list + link-local + TLS handshake */
-	if (!os_send_all(h, req.data, req.len) || !os_read_final_head(h, &resp))
-	{
-		os_disconnect(h);
-		ereport(ERROR,
-				(errcode(ERRCODE_CONNECTION_FAILURE),
-				 errmsg("columnar: connection to \"%s\" failed before a response",
-						url),
-				 os_fail_detail(h)));
-	}
-	pfree(req.data);
-
-	result.status = resp.status;
-	if (strcmp(method, "HEAD") == 0)
-	{
-		result.body = NULL;
-		result.body_len = 0;
-	}
-	else
-		result.body = os_slurp_body(h, &resp, max_response, &result.body_len);
-
+	PG_END_TRY();
 	os_free_handle(h);
 	return result;
 }

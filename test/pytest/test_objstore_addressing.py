@@ -317,7 +317,10 @@ def osa(pgc_cluster):
         r["path again sent"] = _sent(s3log, f"/{BUCKET}/vh.parquet")
 
         _restart(cluster, datadir, log, creds)
-        r["s3 no endpoint"] = _refusal(dsn, RD + vh, "AWS_ENDPOINT_URL", " naming AWS_ENDPOINT_URL")
+        r["s3 no endpoint"] = _refusal(
+            dsn, RD + vh,
+            f'endpoint "s3.{REGION}.amazonaws.com:443" is not in pgcolumnar.objstore_allowed_endpoints',
+            f" by the allow-list naming s3.{REGION}.amazonaws.com:443")
         r["gs no endpoint"] = _refusal(
             dsn, RD + f"('gs://{BUCKET}/vh.parquet') AS t(id int8)",
             'endpoint "storage.googleapis.com:443" is not in pgcolumnar.objstore_allowed_endpoints',
@@ -331,6 +334,14 @@ def osa(pgc_cluster):
 
 
 def _declined(osa, expect):
+    # PYARROW DECLINES, BY THE SHELL'S SKIP NAME, BEFORE ANYTHING ELSE (#2394), as in
+    # test_objstore_http_read.py (#2417). Its absence used to reach cannot_run below,
+    # so every test recorded UNRUN and the run ended INCOMPLETE where the shell skips
+    # the suite whole. #2417 missed this twin: on a box where pgc-bucket.s3.local does
+    # not resolve, both of capability_sweep.sh's runs decline on that instead, so the
+    # sweep saw no difference. CI resolves it, and the nightly went red.
+    if expect.require_module("pyarrow", name="pyarrow is required to write the fixture") is None:
+        return True
     if osa["absent"] is None:
         return False
     expect.cannot_run(*osa["absent"])
@@ -501,11 +512,11 @@ def test_the_request_path_carries_the_bucket_again(osa, expect):
     expect.text(osa["path again sent"], "yes", "and the request path carried the bucket again")
 
 
-def test_s3_with_no_endpoint_demands_one(osa, expect):
+def test_s3_with_no_endpoint_derives_it_from_the_region(osa, expect):
     if _declined(osa, expect):
         return
-    expect.text(osa["s3 no endpoint"], "28000 naming AWS_ENDPOINT_URL",
-                "s3:// with no endpoint demands one (names AWS_ENDPOINT_URL)")
+    expect.text(osa["s3 no endpoint"], f"42501 by the allow-list naming s3.{REGION}.amazonaws.com:443",
+                "s3:// with a region and no endpoint goes to s3.<region>.amazonaws.com (the allow-list refuses that host by name)")
 
 
 def test_gs_with_no_endpoint_goes_to_storage_googleapis_com(osa, expect):

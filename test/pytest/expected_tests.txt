@@ -400,7 +400,16 @@
 # guard_tests 915 -> 931 for #2313: test_wal_envelope.py reads two direct XLogInserts (the main-fork and the
 # visibility-map truncate) and the envelope around the second: one renamed test, plus the function found, seven
 # steps, six orders and two fork masks, by collection over NO_CLUSTER: 931 tests collected.
-guard_tests 931
+# guard_tests 931 -> 932 for #2343's CI: test_suite_accounting.py checks that every suite that moves
+# pgcolumnar_objstore.so is in runs_alone, by collection over NO_CLUSTER: 932 tests collected.
+# restated by jdatcmd onto aa8ad63f: 934 + 2 (this branch's guard tests) = 936.
+# restated by jdatcmd onto 204d4f00: 936 + 10 (this branch's guard tests) = 946.
+# restated by jdatcmd onto 0cfb9627: 946 + 4 (this branch's guard tests) = 950.
+# restated by jdatcmd onto cb35705b: 950 + 6 (this branch's guard tests) = 956.
+# restated by jdatcmd onto 126bd43e: 956 + 3 (this branch's guard tests) = 959.
+# restated by jdatcmd onto 9c7c9980: 959 + 1 (this branch's guard tests) = 960.
+# restated by jdatcmd onto a6ec02fa: 960 + 1 (this branch's guard tests) = 961.
+guard_tests 961
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3132,7 +3141,120 @@ guard_tests 931
 # the function's query is a Parallel Seq Scan in workers, and the UPDATE calling it runs and answers as serially.
 # restated after the merge of origin/main 8483d495 (#2300, #2302, #2308): 7032 + 2 = 7034.
 # restated after the merge of origin/main 4dde928f (#2305, #2307): 7063 + 2 = 7065.
-# cluster_tests 8145 -> 8152 for the seven arms of the new test_maintenance_runs_as_owner.py (a superuser
-# running compact_rewrite, recluster, recluster_hilbert, vacuum, vacuum_sorted, cluster or cluster_hilbert
-# runs the owner's index expressions and predicates as the owner, security-restricted, #2053), by collection.
-cluster_tests 8152
+# cluster_tests 8145 -> 8187 for #2107's 42 tests in the new test_parquet_hive_partitioning.py: Hive partition columns
+# inferred from the path by read_parquet(path, hive_partitioning) and the foreign table option (pyarrow md5s, percent
+# decoding, the null marker, a bad cast naming the file, a missing key, a key colliding with a file column, a key above
+# the glob's root, with and without a backslash escape, pruning on inferred columns, the s3:// prefix and glob), by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8187 -> 8197 for #2107's 10 tests in test_parquet_hive_partitioning.py under #2109's binding: an
+# inferred partition column under name binding with the list in another order, match_by name_ci and position with
+# hive_partitioning, the foreign table with both options, and the partition-key collision under name and name_ci,
+# by collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8197 -> 8201 for #2338 B1: 4 in test_objstore_listing.py, an exact S3:// key read through
+# read_parquet (one more parameter), with hive_partitioning on, through a foreign table, and the HV004 refusal of an
+# exact-key root's own dt= under S3:// as under s3://. By collection.
+# cluster_tests 8201 -> 8205 for the #2338 review: 4 in test_objstore_listing.py, a plain HTTP fixture premise and an
+# exact HTTP:// key read with hive off, with hive on, and refused 42703 with dt listed, under HTTP:// and Http:// as
+# under http://. By collection.
+# cluster_tests 8145 -> 8274 for #2319's 129 tests in the new test_cursor_rewrite_in_use.py: two premises, an
+# arm per verb that it runs and moves or drops rows with no cursor open (9), for each of nine verbs under four cursor shapes a plan premise,
+# the 55006 refusal and the refusal naming the table (108), a CLOSE control per verb (9) and the crash count, by
+# collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# restated after the merge of origin/main adff2e31 (#2346): 8205 + 129 = 8334.
+# restated after the merge of origin/main 6c098a75 (#2338): 8334 + 58 (#2341's test_index_concurrently.py and the
+# tests it adds to existing files; no cluster test file changed on both sides) = 8392.
+# restated by jdatcmd onto d65b2be2: 8392 + 61 (this branch's tests) = 8453.
+# cluster_tests 8193 -> 8231 for #2119's 36 tests in the new test_arrow_import_layouts.py, one per check: eight
+# premises (the fixtures, each 32-bit baseline against pyarrow's md5, list_view and large_list_view still refused),
+# large_string, large_binary, string_view, binary_view, large_list and run-end encoded files each against its 32-bit
+# baseline in the stream and file formats, a struct of run-end encoded fields, the issue's two examples, the fifteen
+# malformed files and the crash count; and 2 in test_arrow_import.py, whose large string and large binary arms now
+# assert the values import, each in a test of its own so one red cannot hide the other. By collection over the
+# cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8373 -> 8382 for #2342 after #2340's field bound: 9 in test_arrow_import_layouts.py, the compressed
+# codecs premise, each layout with a ZSTD and an LZ4_FRAME body (4 parameters), and an over-claim per layout under
+# both codecs (4 parameters). By collection.
+# restated after the merge of origin/main e6bd1775 (#2340): 8453 + 47 (this branch's tests: 36 + 2 + 9) = 8500.
+# cluster_tests 8193 -> 8272 for #2121: 72 tests in three new files, one per check, 20 in test_arrow_file_format.py
+# (the IPC file format export: magic, footer schema and Blocks against the messages, pyarrow open_file and feather
+# with the stream's md5, the two-argument call unchanged, format refusals), 28 in test_arrow_read.py (read_arrow on
+# stream, file, compressed and dictionary files, binding by position with an exact count, the pg_read_server_files
+# gate, a file past work_mem) and 24 in test_arrow_remote.py (import_arrow and read_arrow over the SigV4 fixture
+# store: s3, s3a, s3n, gs, one HEAD and one GET, 404, 403, the allow-list, the 1 GB bound, the module absent); 4 more
+# in test_arrow_import.py, whose remote-URL test is split into one test per check (four that each URL reaches the
+# object-store module, and the local-path control); and 3 in test_server_file_privilege.py for read_arrow's gate and
+# coverage rows. By collection over the cluster files (the complement of NO_CLUSTER, as ci.yml derives it).
+# cluster_tests 8272 -> 8280: 8 real-S3 arms in test_arrow_remote.py (#1798's PGC_S3_INTEGRATION_* store, Garage):
+# upload, restart, an s3:// stream and pyarrow's LZ4 file imported, export_arrow byte for byte, a 404, and the
+# virtual-host pair. They decline without the store, as expected_unrunnable.txt lists. By collection.
+# restated for #2343's over-claim arms (#2340's bound through the IPC file format and object storage):
+# 8422 + 5 (test_arrow_read.py) + 9 (test_arrow_remote.py, 4 of them opt-in real-S3 arms) = 8436.
+# restated after the merge of origin/main cbd34ea2 (#2342): 8500 + 101 (this branch's tests: 72 + 4 + 3 + 8 + 5 + 9) = 8601.
+# restated by jdatcmd onto 0bf0fc13: 8601 + 89 (this branch's tests) = 8690.
+# restated by jdatcmd onto e79e3ee5: 8690 + 12 (this branch's tests) = 8702.
+# restated by jdatcmd onto d7956d1a: 8702 + 27 (this branch's tests) = 8729.
+# restated by jdatcmd onto 94d4f97f: 8729 + 34 (this branch's tests) = 8763.
+# restated by jdatcmd onto 7f7b6222: 8763 + 105 (this branch's tests) = 8868.
+# restated by jdatcmd onto c138fc3e: 8868 + 14 (this branch's tests) = 8882.
+# restated by jdatcmd onto 946ff4bf: 8882 + 46 (this branch's tests) = 8928.
+# restated by jdatcmd onto aa8ad63f: 8928 + 6 (this branch's tests) = 8934.
+# restated by jdatcmd onto 70dde6c3: 8934 + 54 (this branch's tests) = 8988.
+# restated by jdatcmd onto ea043cf5: 8988 + 87 (this branch's tests) = 9075.
+# restated by jdatcmd onto 671450e0: 9075 + 105 (this branch's tests) = 9180.
+# parquet_codec_refusal (#2124 part 2) on 5c7b5a23: 9180 + 15 (test_parquet_codec_refusal.py) = 9195.
+# After OffgridwithJD's review of 788cd0f6: 6 arms added and the 2 all_brotli checks dropped: 9195 + 6 - 2 = 9199.
+# restated by jdatcmd onto 204d4f00: 9199 + 1 (this branch's tests) = 9200.
+# restated by jdatcmd onto 0cfb9627: 9200 + 20 (this branch's tests) = 9220.
+# restated by jdatcmd onto c8f263a4: 9220 + 47 (this branch's tests) = 9267.
+# restated by jdatcmd onto 1173e140: 9267 + 30 (this branch's tests) = 9297.
+# restated by jdatcmd onto ba16bae6: 9297 + 12 (this branch's tests) = 9309.
+# restated by jdatcmd onto 2d3d8426: 9309 + 15 (this branch's tests) = 9324.
+# restated by jdatcmd onto 85fae885: 9324 + 29 (this branch's tests) = 9353.
+# restated by jdatcmd onto dc26b2c4: 9353 + 24 (this branch's tests) = 9377.
+# restated by jdatcmd onto cb35705b: 9377 + 24 (this branch's tests) = 9401.
+# restated by jdatcmd onto 30e251e8: 9401 + 37 (this branch's tests) = 9438.
+# restated by jdatcmd onto 148ff443: 9438 + 24 (this branch's tests) = 9462.
+# restated by jdatcmd onto 540711a1: 9462 + 72 (this branch's tests) = 9534.
+# restated by jdatcmd onto 126bd43e: 9534 + 18 (this branch's tests) = 9552.
+# restated by jdatcmd onto 704a3e47: 9552 + 74 (this branch's tests) = 9626.
+# restated by jdatcmd onto 699cef2f: 9626 + 12 (this branch's tests) = 9638.
+# #2401: 9638 + 6 (test_system_columns.py's two busy-window arms) = 9644.
+# restated by jdatcmd onto aa7a251b: 9644 + 92 (this branch's tests) = 9736.
+# #2404: 9736 + 14 (test_tt_nested_as_of_an_older_schema in test_iceberg_time_travel.py) = 9750.
+# restated by jdatcmd onto cd061d58: 9750 + 13 (this branch's tests) = 9763.
+# restated by jdatcmd onto cef3e13a: 9763 + 9 (this branch's tests) = 9772.
+# restated by jdatcmd onto 9db1aadf: 9772 + 33 (this branch's tests) = 9805.
+# restated by jdatcmd onto 28f320c8: 9805 + 55 (this branch's tests) = 9860.
+# #2407 after #2411: two tests in test_objstore_region_endpoint.py (a CR or LF in AWS_REGION and in
+# AWS_DEFAULT_REGION on a derived endpoint), 9860 + 2 = 9862, by collection.
+# #2412: 9862 + 44 (test_objstore_endpoint_port.py) = 9906.
+# restated by jdatcmd onto 152ba2dd: 9906 + 8 (this branch's tests) = 9914.
+# restated by jdatcmd onto c1adecf6: 9914 + 0 (this branch's tests) = 9914.
+# restated by jdatcmd onto d5c8ec35: 9914 + 39 (this branch's tests) = 9953.
+# #2419 review (jdatcmd): 9953 + 4 (the not-a-regular-file, token-cap, region and role-key arms) = 9957.
+# restated by jdatcmd onto 9c7c9980: 9957 + 0 (this branch's tests) = 9957.
+# restated by jdatcmd onto 39af2191: 9957 + 0 (this branch's tests) = 9957.
+# #2420 (OffgridwithJD), on c83a5ae0: 9957 + 10 (the extractor, status, token NUL, AWS_STS_ENDPOINT and catalog-UPDATE arms) = 9967.
+# #2423 review (jdatcmd): 9967 + 4 (the open-comment, extra-element, name-prefix and path-@ arms) = 9971.
+# #2424 (OffgridwithJD), restated onto 6a4020d3: 9971 + 2 (the endpoint-userinfo arms of objstore_region_endpoint and iceberg_rest_vended) = 9973.
+# restated by jdatcmd onto 519e907f: 9973 + 16 (this branch's tests) = 9989.
+# #2427 review (jdatcmd): 9989 + 12 (the timeout, unreachable-STS, retry, short-expiry, four uncached-cleanup, same-session, terminate, parallel and cursor-refusal arms) = 10001.
+# restated by jdatcmd onto 4dc163a9: 10001 + 0 (main's #2429 adds no test) = 10001.
+# #2427 second review (jdatcmd): 10001 + 3 (the oversized-reply, same-session sticky-cleanup and unreachable-STS-at-expiry arms) = 10004.
+# restated by jdatcmd onto 9afdd9b6: 10004 + 0 (main's #2430 adds no test) = 10004.
+# restated by jdatcmd onto d7845a48: 10004 + 0 (main's #2432 adds no test) = 10004.
+# #2441 (OffgridwithJD), restated onto aafd278e: 10004 + 17 (test_moved_row_conflict.py's UPDATE and DELETE of a moved row, 40 -> 57) = 10021.
+# #2436 (jdatcmd): 10021 + 1 (the failed-listing arm of objstore_sts_renewal) = 10022.
+# restated by jdatcmd onto a6ec02fa: 10022 + 0 (this branch's tests) = 10022.
+# restated by jdatcmd onto b259df4b: 10022 + 47 (this branch's tests) = 10069.
+# restated by jdatcmd onto 88e1678c: 10069 + 32 (this branch's tests) = 10101.
+# restated by jdatcmd onto 6f9a3d5b: 10101 + 5 (this branch's tests) = 10106.
+# restated by jdatcmd onto 16e2da71: 10106 + 20 (this branch's tests) = 10126.
+# restated by jdatcmd onto a374fba5: 10126 + 1 (this branch's tests) = 10127.
+# restated by jdatcmd onto 4566458c: 10127 + 6 (this branch's tests) = 10133.
+# restated by jdatcmd onto c91959b8: 10133 + 24 (this branch's tests) = 10157.
+# restated by jdatcmd onto 92ea3a5f: 10157 + 23 (this branch's tests) = 10180.
+# restated by jdatcmd onto 83a6d93c: 10180 + 0 (this branch's tests) = 10180.
+# restated after the merge of origin/main 9ef6788e into fix/2053-index-rebuild-owner: 10180 + 7
+# (the seven arms of test_maintenance_runs_as_owner.py, #2053) = 10187, main by collection.
+cluster_tests 10187

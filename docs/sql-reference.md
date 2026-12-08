@@ -124,6 +124,15 @@ with SQLSTATE `40001`, `serialization_failure`, and the message
 Retry the transaction, or run the verb at `READ COMMITTED` (#2167). See
 [limitations](limitations.md).
 
+A partitioned table has no storage of its own, so these functions refuse one
+(#2337, #2348). That covers every function in this section that takes one
+table, and `merge_small_groups`, `add_projection`, `drop_projection`,
+`export_arrow` and `export_parquet`. The error is `42809`. It says that the relation is a
+partitioned table, and hints to call the function on each partition, which
+`pg_partition_tree` lists. Each function checks privileges first. So a role that
+may not use the table gets that error, and learns nothing about the table.
+`parallel_export_parquet` is the exception: it exports the columnar partitions.
+
 ### pgcolumnar.vacuum(tablename regclass, stripe_count int DEFAULT 0)
 
 Compacts a columnar table by combining small row groups and reclaiming space held
@@ -330,6 +339,11 @@ The retention column must be `date`, `timestamp` or `timestamptz`. The table
 must have both `ttl_column` and `ttl_interval` declared, or the function raises
 an error rather than reporting that it did nothing.
 
+A partitioned table is refused with `42809` and a hint to call `expire` on each
+partition (#2337). That includes a parent `USING pgcolumnar` that holds a
+retention as a default for its new partitions. `pg_partition_tree` lists the
+partitions.
+
 On a `date` column the cutoff is the day containing `now() - ttl_interval`. A row
 dated exactly on that day is kept, so a `date` retention keeps a row up to a day
 longer than the interval asks. That is the same direction the group boundary errs
@@ -489,6 +503,10 @@ Returns one row per row group, with these columns:
 | `deletedrows` | bigint | Rows in the row group marked deleted. |
 | `chunkcount` | integer | Vectors in the row group. |
 | `datalength` | bigint | On-disk length of the row group in bytes. |
+
+A partitioned table has no storage of its own. `stats`, `sort_status`,
+`maintenance_due` and `analyze` refuse one with `42809` and a hint to call them
+on each partition, which `pg_partition_tree` lists (#2337).
 
 ```sql
 -- total live rows, deleted rows, and size
@@ -736,27 +754,45 @@ Return a projection's stored rows as text, for verification. They are for
 inspection and testing, not for query use. Only superusers can call them unless
 granted.
 
+Each checks SELECT on `rel` before anything else about it. A partitioned table
+is refused with `42809` and a hint to call the function on each partition, as
+the maintenance functions refuse one (#2352).
+
 ## Import and export
 
 These functions read and write Arrow IPC files and Parquet files. `export_arrow`
-writes the IPC stream format; `import_arrow` reads the stream format and the IPC
-file format. They read
+writes the IPC stream format, or the IPC file format on request; `import_arrow`
+and `read_arrow` read both. They read
 and write files on the server host, so a reader needs the `pg_read_server_files`
 role and a writer needs the `pg_write_server_files` role. Superusers hold both.
-The Parquet functions also read from and write to object storage. See
+The Parquet and Arrow functions also read from and write to object storage. See
 [Object storage](#object-storage).
 They run on little-endian hosts only. They support scalar column types, one-dimensional
 arrays, and composite types, with nulls at every level. The functions refuse multi-dimensional arrays
 and types that they do not support. See
 [Limitations and compatibility](limitations.md).
 
-### pgcolumnar.export_arrow(rel regclass, path text) returns bigint
+### pgcolumnar.export_arrow(rel regclass, path text, format text DEFAULT 'stream') returns bigint
 
-Writes the live rows of `rel` to an Arrow IPC stream file at `path`. Returns the
-number of rows written. The file has no `ARROW1` header or footer, so pyarrow
-reads it with `pyarrow.ipc.open_stream`, not `open_file`. `path` can be a local
+Writes the live rows of `rel` to an Arrow IPC file at `path`. Returns the
+number of rows written. `path` can be a local
 file or an `s3://`, `gs://`, `http://` or `https://` URL. See
-[Object storage](#object-storage). A record batch
+[Object storage](#object-storage).
+
+`format` chooses the IPC format, matched in any case (#2121):
+
+- `'stream'`, the default, writes the IPC stream format. The file has no
+  `ARROW1` header or footer, so pyarrow reads it with `pyarrow.ipc.open_stream`,
+  not `open_file`. The two-argument call writes the same bytes.
+- `'file'` writes the IPC file format, which is also Feather v2. It holds
+  `ARROW1` padded to 8 bytes, then the same stream with its end-of-stream marker.
+  A footer follows with the schema and the offset and lengths of each record
+  batch, then the footer's length and `ARROW1` again. `pyarrow.ipc.open_file` and
+  `pyarrow.feather.read_table` read it, and so do readers that need random
+  access to the record batches.
+
+Any other value is refused with `22023`, and a NULL one with `22004`, before
+anything is written. A record batch
 holds at most 16384 rows and at most `pgcolumnar.export_group_bytes` of buffered
 data, 256 MiB by default, unless one row alone is larger. See
 [Export size limits](limitations.md#export-size-limits).
@@ -893,6 +929,17 @@ per aggregate. Each aggregate is a function from `agg_functions` (`count`,
 The data is kept in a table named `<rollup>__partials`, with access method
 `access_method`. The function refuses a width with months, an unknown function,
 arrays of different lengths, and a column the source does not have (`22023`).
+`source` must be a columnar table, or a partitioned table whose partitions are
+all columnar tables. Any other source, including a partitioned table with a
+heap or Parquet partition, is refused before anything is created (`0A000`).
+Over a partitioned source, the caller must be allowed to lock its partition set,
+as `refresh_rollup` does. That needs `UPDATE`, `DELETE`, `TRUNCATE` or
+`MAINTAIN` on each partitioned table in it, and `MAINTAIN` exists from
+PostgreSQL 17. `SELECT` alone is refused before anything is created (`42501`).
+The caller also needs `SELECT` on each partition, because a refresh reads its
+row groups. `SELECT` on the parent, or on some of a partition's columns, is
+not enough, and is refused the same way. A partition attached later needs the
+same grant before the next refresh.
 See [Keep a rollup up to date](how-to.md#keep-a-rollup-up-to-date).
 
 ### pgcolumnar.refresh_rollup(rollup regclass) returns bigint
@@ -908,6 +955,16 @@ record, and the rollup keeps their buckets as history. Refuses, changing
 nothing, when a bucket to recompute holds history (`0A000`), and after a rewrite
 of the source (`55000`).
 
+Over a partitioned source it folds the new row groups of every columnar
+partition, and reads only the partitions that have them. A partition that was
+detached, dropped or moved to Parquet by `pgcolumnar.tier_partition` keeps its
+buckets as history. It refuses a re-attached partition whose buckets are history,
+and a rewritten partition (`55000`). It refuses a heap partition, or a Parquet
+partition it never tracked (`0A000`). It holds every partitioned table in the
+tree, the parent and any sub-partitioned partition, with a `SHARE UPDATE
+EXCLUSIVE` lock until it commits. So `ATTACH`, `DETACH` (`CONCURRENTLY` too) and
+`DROP` of a partition wait for it, at any level.
+
 ### pgcolumnar.row_tid(row_number bigint) returns tid
 
 Returns the item pointer that a columnar table gives the row with this row
@@ -917,7 +974,10 @@ number. Row numbers start at 1 (`22003` otherwise).
 
 Records the source's current row groups as folded, without changing the rollup,
 and returns the number of row groups recorded. It reads every row group to
-record the time range of its rows, and keeps the rollup's history. Use it after
+record the time range of its rows, and keeps the rollup's history. A partition
+whose buckets are history and that is out of the tree stays recorded as such, so
+re-attaching it later is still refused. Over a partitioned source it locks the
+partition set as `refresh_rollup` does. Use it after
 a rewrite of the source, or after a refusal to recompute history, when the
 rollup is right as it stands.
 
@@ -1125,15 +1185,50 @@ Inserts the rows of an Arrow IPC file at `path` into the existing table
 `rel`. The column types of the table define the types that the function accepts. Returns the number of
 rows inserted.
 
-`path` is a local file. An object-storage URL is refused with `0A000`; see
-[Object storage](#object-storage). The function checks INSERT on `rel` first, so
-a caller without INSERT gets `42501` for a URL too.
+`path` can be a local file or an `s3://`, `gs://`, `http://` or `https://` URL
+(#2121); see [Object storage](#object-storage). An object is fetched whole
+before it is read, and one larger than 1 GB is refused with `54000` before it
+is fetched. The function checks INSERT on `rel` first, so a caller without
+INSERT gets `42501` for a URL too, and nothing is fetched.
 
-The file can be in the IPC stream format, which `export_arrow` writes, or in the
-IPC file format, which starts and ends with `ARROW1`. Feather v2 is the IPC file
-format. The function reads the stream inside an IPC file and ignores its footer.
+A partitioned table is refused with `42809`, as `import_parquet` refuses one,
+because it has no storage of its own (#2352). The hint names `pg_partition_tree`,
+and `INSERT INTO` the table from `read_arrow`, which routes each row to its
+partition.
+
+The file can be in the IPC stream format or in the IPC file format, which
+starts and ends with `ARROW1`; `export_arrow` writes both. Feather v2 is the
+IPC file format. The function reads the stream inside an IPC file and ignores
+its footer.
 A message or body length larger than the rest of the file is refused with
 `XX001` before any memory is allocated for it.
+
+A record batch body compressed with `LZ4_FRAME` or `ZSTD` is decompressed, so
+the default output of `pyarrow.feather.write_feather`, which uses `LZ4_FRAME`,
+imports (#2117). A buffer stored uncompressed inside a compressed body, behind
+a length of `-1`, is read as it is. Each codec needs its library in the build,
+as the `lz4` and `zstd` table codecs do. A build without one refuses a file
+compressed with that codec with `0A000`, and the message names the codec. A
+buffer is refused with `XX001` when it claims an uncompressed length below `-1`
+or above 1 GB. It is refused too when its compressed bytes cannot produce the
+length it claims, or do not decompress to exactly that length. A claim is also
+refused when it is longer than what its column can read for the batch's rows.
+The limit is rounded up to a multiple of 64 bytes. Each buffer's claim is
+checked before that buffer is decompressed, so a small file cannot make the
+server allocate gigabytes for a few rows. An offsets or views buffer is
+decompressed while the bounds are computed, because the bound on the buffer
+after it is read from it. Every other buffer is decompressed only after every
+claim in the batch has passed. A buffer that no column reads is not decompressed.
+
+A dictionary-encoded column is decoded to its values, for any value type the
+target column accepts. The index can be an `int8`, `int16`, `int32` or
+`int64`, signed or unsigned. pandas writes a categorical column this way, and
+R a factor. A dictionary can sit inside a list, and a dictionary's values can
+themselves be dictionary-encoded. In the stream format a dictionary can be
+extended by a delta or replaced by a later `DictionaryBatch`. A NULL index, or
+an index of a NULL dictionary value, stores NULL. An index outside the
+dictionary, and a `DictionaryBatch` whose id no field uses, are refused with
+`XX001`.
 
 Temporal columns are read in the unit the file declares, not the unit
 `export_arrow` writes. A `date` column accepts `date32` and `date64`. A `time`
@@ -1155,8 +1250,32 @@ into a `timestamp` or `timestamptz` column as microseconds since 1970-01-01. A
 `Duration` reads into `bigint` as its count, without the unit. A `Utf8` column
 reads into `bytea`. A `Binary` column reads into `text`, `varchar`, `json`,
 `jsonb`, or a `numeric` declared without a precision or with one above 38. It
-does not read into a `numeric(p,s)` with `p` up to 38. A `LargeUtf8`,
-`LargeBinary` or `Null` column is refused for every target.
+does not read into a `numeric(p,s)` with `p` up to 38. A `Null` column is
+refused for every target.
+
+The large and view layouts of strings and binaries read as their 32-bit
+layouts do (#2119). A `large_string` or `string_view` column reads as a `Utf8`
+column does. A `large_binary` or `binary_view` column reads as a `Binary` column
+does. A `large_list` column reads as a `List` column does. The large layouts
+carry 64-bit offsets. A view column holds a 16-byte view per value. A value of
+12 bytes or fewer sits in the view itself. A longer one sits in one of the
+record batch's variadic buffers, and the view names the buffer and the offset.
+A run-end encoded column reads into whatever its values would read into, at any
+depth. Each value is the value of its run, NULL included. The run ends can be
+`int16`, `int32` or `int64`. polars writes the large layouts by default, and
+recent pyarrow and DuckDB write the views.
+
+The reader refuses these with `XX001`:
+
+- an offset that runs past its buffer, or offsets that decrease;
+- a view with a negative length, or one that names a buffer the batch lacks;
+- a view that reads past the end of its buffer, or whose prefix is unlike its
+  data;
+- a negative variadic buffer count;
+- run ends that are not positive and strictly increasing, or a last run end
+  below the array's length;
+- a run-end encoded array whose length is not its parent's. So a batch's
+  declared length bounds the rows a small file can expand to.
 
 The reader checks a field's type against the target column even when the
 field has no type table (#2186). Such a field is refused with `42804` if the
@@ -1176,15 +1295,40 @@ A nested Arrow type the target column cannot hold is refused with `42804`, and
 the message names the column (#1932). An array column reads one `List` level.
 A `Map` reads into an array of a two-field composite. A list of lists, or a
 plain column, is refused for an array column. A list, map or struct is refused
-where the column, or an array's element type, is a scalar. A large list,
-fixed-size list, list view, union or run-end encoded column is refused for every
-column type. A file whose offsets run past
+where the column, or an array's element type, is a scalar. A fixed-size list,
+list view, large list view or union column is refused for every column type,
+and the message names the Arrow type. A file whose offsets run past
 its buffers is still refused with `XX001`.
+
+### pgcolumnar.read_arrow(path text) returns setof record
+
+Returns the rows of an Arrow IPC file at `path` without loading them into a
+table (#2121). The call needs a column definition list, as `read_parquet`'s
+does. The list binds to the file's fields by position, not by name: the
+first column reads the first field, whatever either is called. The list must
+have exactly as many columns as the file has fields; a different count is
+refused with `42804`. Each column's type follows the rules of `import_arrow`
+above for the matching field. A type that `import_arrow` does not read is
+refused with `0A000`. A field whose type the column cannot hold is refused
+with `42804`. A call without a column definition list is refused with `42601`.
+
+`path` can be a local file or an object-storage URL, as for `import_arrow`.
+The file can be in the stream or the file format, compressed or
+dictionary-encoded. The caller needs the `pg_read_server_files` role, as for
+`read_parquet`. The rows are collected before the first one is returned, in a
+tuplestore that spills to disk past `work_mem`. The function is `STRICT`.
+
+```sql
+SELECT pgcolumnar.export_arrow('events', '/tmp/events.arrow', 'file');
+SELECT count(*), max(amount)
+FROM pgcolumnar.read_arrow('/tmp/events.arrow')
+     AS t(id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz);
+```
 
 ### pgcolumnar.import_parquet(rel regclass, path text) returns bigint
 
 Inserts the rows of a Parquet file at `path` into the existing table `rel`. The
-reader handles uncompressed, Snappy, GZIP, ZSTD, and LZ4_RAW pages, PLAIN and
+reader handles uncompressed, Snappy, GZIP, ZSTD, LZ4_RAW, and BROTLI pages, PLAIN and
 dictionary encodings, and data-page versions 1 and 2. `path` may name a single
 file, a directory (every `*.parquet` file below it is imported, at any depth),
   or a glob
@@ -1719,6 +1863,67 @@ SELECT * FROM pgcolumnar.read_parquet('/data/events.parquet', ARRAY[12, 7])
   AS t(g int, a int);
 ```
 
+### pgcolumnar.read_parquet(path text, hive_partitioning boolean) returns setof record
+
+Returns the rows of a Parquet file, directory or glob as the one-argument form
+does. With `hive_partitioning` true it also reads Hive-style partition columns
+from the path (#2107). A tree written as `year=2024/region=eu/part-0.parquet`
+carries two column values in its directory names, and the files hold only the
+other columns. With `hive_partitioning` false the call reads as the one-argument
+form.
+
+`read_parquet(path text, match_by text, hive_partitioning boolean)` combines
+the two options: the partition columns read from the path, and the other
+columns bind as `match_by` says. Name the arguments, as in
+`read_parquet(path, match_by => 'name_ci', hive_partitioning => true)`.
+
+A declared column is a partition column when its name is the key of a
+`key=value` directory component below the path's root. The root is the path
+itself for a file, a directory or a prefix. For a glob it is the part before the
+directory that holds the first glob character, so `'/data/t/*/*.parquet'` has the
+root `/data/t/`. A component above the root does not set a column, and neither
+does a file named `col=value.parquet`. Keys are taken from every file the path
+names, and every file must then carry every one of them. A file without one is
+refused with `HV004`, and the message names the file. Keys that no declared
+column names are ignored.
+
+The value is percent-decoded first, so `us%2Fwest` reads as `us/west`.
+`__HIVE_DEFAULT_PARTITION__`, which Hive, Spark and pyarrow write for a null
+value, reads as NULL. The text is then converted with the declared type's input
+function. A value that does not convert raises that type's error, such as
+`22P02`. A context line names the column, the value and the file.
+
+A partition column has no file column, so the binding skips it. By name, it is
+never refused as missing (`42703`). By position, it does not count among the
+file's leaf columns. The other columns bind as in the one-argument form, by name
+unless `match_by` says otherwise, so they may come in any order.
+
+A partition column that the file also holds as a top-level column is refused
+with `42702`, naming the column and the file. The reader does not choose one of
+the two values. Under `match_by => 'name_ci'` the names compare without case, so
+a file column `Region` clashes with the key `region`, since `region` would bind
+it. The keys themselves match the declared names exactly. A declared column that
+is neither in the file nor a partition key gets the error it gets without
+`hive_partitioning`. That is `42703` by name and `42804` by position.
+
+`hive_partitioning` is off unless you turn it on, because a value read from a
+directory name changes the rows a query returns. With it off, a declared
+partition column is refused as a column the file lacks. The error has a context
+line that names the key and says to read it with `hive_partitioning => true`.
+
+`read_parquet` is a function, so it sees no predicate and reads every file. To
+skip the files that a predicate on a partition column excludes, use a foreign
+table with the `hive_partitioning` option.
+
+<!-- doc-run: needs: a Hive-partitioned Parquet tree -->
+```sql
+-- /data/sales/year=2024/region=eu/part-0.parquet holds (id, amount)
+SELECT year, region, sum(amount)
+  FROM pgcolumnar.read_parquet('/data/sales/*/*/*.parquet', hive_partitioning => true)
+       AS t(id bigint, amount int, year int, region text)
+ GROUP BY 1, 2;
+```
+
 ### pgcolumnar.parquet_schema(path text) returns table(column_name text, data_type text, nullable bool, field_id int)
 
 Reports the top-level columns of a Parquet file and the PostgreSQL type each maps
@@ -1955,11 +2160,52 @@ the property. The mapping is read for top-level scalar columns. Equality
 deletes bind their columns through the same mapping, so an imported table that
 later receives an equality delete still reads (#2088).
 
-Only top-level primitive columns can be read. An output column that names a
-struct, list or map field is an error (SQLSTATE `0A000`). This holds whatever
-type the column definition list gives it. The error names the column and its
-kind (#1788). The same holds for `iceberg_rest_scan` and the
-`pgcolumnar_iceberg` foreign-data wrapper.
+A struct, list or map field reads into a composite or array type (#2118). A
+struct reads into a composite type whose attributes name the struct's fields.
+They bind by exact, case-sensitive name, so the composite may hold any subset
+of the fields in any order. A list reads into a one-dimensional array of its
+element's type. A map reads into an array of a composite type with exactly two
+attributes, named `key` and `value`, one element per entry in file order. A leaf
+inside takes the same types as a top-level column, and a promoted leaf widens
+the same way. Each node binds by its Iceberg field id, so a renamed, reordered
+or re-added nested field reads correctly. A struct field added after a file was
+written reads as null in that file. The same holds for `iceberg_rest_scan` and
+the `pgcolumnar_iceberg` foreign-data wrapper.
+
+<!-- doc-run: needs: an Iceberg table -->
+```sql
+CREATE TYPE point_xy AS (x int, y int);
+CREATE TYPE tag_kv AS (key text, value int);
+SELECT id, pos, tags, attrs
+  FROM pgcolumnar.iceberg_scan('/data/warehouse/db/events/metadata/v3.metadata.json')
+    AS t(id bigint, pos point_xy, tags text[], attrs tag_kv[]);
+```
+
+Null and empty come from the data file's definition levels, never from the
+Iceberg `required` flags. A null struct is distinct from a struct whose fields
+are all null, and a null list from an empty one. Deletes apply to nested
+columns as they do to scalar ones.
+
+These forms are refused when the schema is bound, before any data file is
+opened, so no filter can hide the refusal:
+
+- Two repeated levels on one path, such as a list of lists, a list of maps or a
+  map of lists, raise SQLSTATE `0A000`. A PostgreSQL array cannot hold ragged
+  lists. The message names the column and the inner type. The foreign-data
+  wrapper raises this only when a query reads the column.
+- A declaration that does not fit the field raises `42804`. A struct declared as
+  a scalar is one, and a list declared as a composite is another. So is a map
+  composite with an attribute other than `key` and `value`. A domain anywhere inside a
+  nested column, or a leaf type the field cannot be read as, is refused too.
+- A composite attribute that names no field of the struct raises `42703`.
+- A nested field with an `initial-default` raises `0A000`, as a top-level one
+  does.
+
+A data file is refused when it stores a nested column in a form Iceberg writers
+do not produce. A legacy two-level list raises `0A000`. So does a nested column
+in a file without field ids, because the name mapping binds only top-level
+primitive columns. A map key that is not REQUIRED raises `XX001`, as do
+inconsistent repetition or definition levels. The error names the data file.
 
 A projected column that the file does not carry reads as null. This covers a
 column added to the schema after the file was written. It also covers a column
@@ -2230,6 +2476,12 @@ field-id projection and every delete rule apply unchanged. The catalog and
 authentication rules are those of `iceberg_rest_table_location` above, including
 the allow-list, the link-local refusal, and the environment bearer token.
 
+The metadata location must be remote, such as `s3://` or `https://` (#2435). A
+`file://` or schemeless location would let the catalog pick any server file
+the caller may read. So it is refused with SQLSTATE 22023, unless a superuser
+turns on `pgcolumnar.iceberg_rest_allow_local_metadata`. A test setup that
+serves local tables needs that.
+
 A catalog can vend storage credentials in its `loadTable` reply. The data,
 metadata, and delete files are then read with those credentials, not the server
 environment. Each file gets its own credential. For each file, the reader uses
@@ -2371,16 +2623,23 @@ or a pattern, expanded the same way as a local path. For a remote server the
 endpoint and credentials come from the server and user-mapping options described
 in [Object storage](#object-storage).
 
-Table options: `path`, `match_by`, and `partition_columns` for a Hive-style
-layout. `match_by` is `name` (the default), `name_ci` or `position`, as for
-`read_parquet(path, match_by)`. By name, the table declares any subset of the
-file's columns, in any order (#2109). Any other value is refused with SQLSTATE
-HV024. `partition_columns` names the columns whose values come from `col=value`
-directory components rather than from the files. You declare these columns. pgColumnar does not infer
-them, because an incorrect value would change the rows that a query returns, with
-no message. A predicate on a partition column removes complete files before the
-reader opens them. The plan shows this as
-`Files Pruned`.
+Table options: `path`, `match_by`, and `partition_columns` or `hive_partitioning`
+for a Hive-style layout. `match_by` is `name` (the default), `name_ci` or
+`position`, as for `read_parquet(path, match_by)`. By name, the table declares any
+subset of the file's columns, in any order (#2109). Any other value is refused
+with SQLSTATE HV024. `partition_columns` names the columns whose values come from
+`col=value` directory components rather than from the files.
+`hive_partitioning 'true'` infers them instead (#2107). A declared column is then
+a partition column when its name is a key of a `key=value` directory component
+below the path. The section on `read_parquet(path, hive_partitioning => true)`
+gives the rules for the values, the null marker and the errors. The two options cannot both be set
+(`HV021`), and `hive_partitioning` takes a boolean (`HV024`). It is off by default,
+because an incorrect value would change the rows that a query returns, with no
+message. A partition column, declared or inferred, has no file column, so every
+`match_by` binding skips it, and the other columns bind as `match_by` says. A
+predicate on a partition column removes complete
+files before the reader opens them. The plan shows this as `Files Pruned`, and
+`Files` counts the files that opened.
 
 ```sql
 CREATE SERVER pq FOREIGN DATA WRAPPER pgcolumnar_parquet;
@@ -2392,12 +2651,108 @@ CREATE FOREIGN TABLE events_parquet (id bigint, customer_id int, amount numeric(
 CREATE FOREIGN TABLE events_p (id int, amount numeric(12,2), dt date, region text)
   SERVER pq OPTIONS (path '/data/events', partition_columns 'dt,region');
 
+-- the same tree, with dt and region inferred from the path
+CREATE FOREIGN TABLE events_h (id int, amount numeric(12,2), dt date, region text)
+  SERVER pq OPTIONS (path '/data/events', hive_partitioning 'true');
+
 SELECT sum(amount) FROM events_parquet WHERE ts >= '2026-01-01';
 
 -- EXPLAIN ANALYZE reports Row Groups, Row Groups Skipped, Row Groups Decoded,
 -- Columns Read, Columns Total, and Files. It adds Row Groups Skipped by Bloom
 -- Filter when a bloom filter was read, and Pages Skipped when a page index was.
 EXPLAIN (ANALYZE, COSTS OFF) SELECT id FROM events_parquet WHERE ts >= '2026-01-01';
+```
+
+### Iceberg time travel: snapshot_id, as_of and ref
+
+`iceberg_scan`, `iceberg_data_files` and both forms of `iceberg_rest_scan` each
+take an optional last argument that picks the snapshot to read (#2113). Each
+function has three overloads, one per kind of selector:
+
+- `snapshot_id bigint` reads the snapshot with that id.
+- `as_of timestamptz` reads the table as it was at that time. The reader looks
+  in `snapshot-log`, not in `snapshots`, and takes the entry with the greatest
+  `timestamp-ms` at or before `as_of`. On a tie the first such entry wins, as in
+  Iceberg Java. A future `as_of` or `infinity` reads the latest entry. An
+  `as_of` before the first entry, `-infinity`, or a table with no
+  `snapshot-log` is refused with SQLSTATE 22023.
+- `ref text` reads the snapshot a branch or tag points at. The name is matched
+  exactly, case included. `main` always exists: when the metadata has no `main`
+  ref, as in a format v1 table, it is the current snapshot.
+
+The selectors are not combined: no overload takes two, so naming two gives
+42883. A commit to a branch other than `main` is not in `snapshot-log`, so an
+`as_of` read never lands on one. List what a selector can name with
+`iceberg_snapshots` and `iceberg_refs`.
+
+The columns bind through the schema of the snapshot read, as in Spark and
+Iceberg Java's `SnapshotUtil.schemaFor`. A snapshot id, an `as_of` and a tag
+use the snapshot's own `schema-id`. So a column dropped later still reads, and a
+column added later is refused with 42703. A branch, `main` included, uses the
+table's current schema, so `ref => 'main'` reads the same as no selector. Trino
+uses the snapshot's schema for a branch too. A snapshot with no `schema-id`
+uses the current schema. `schema.name-mapping.default` is read from the current
+properties, because Iceberg properties are not versioned.
+
+An `as_of` argument is a `timestamptz`. A `timestamp` or `date` literal is read
+as local time in the session's `TimeZone`, the usual PostgreSQL rule. An
+untyped literal such as `'2026-01-01'` or `'5'` picks the `ref` overload. When
+no such ref exists, the error's hint says to write `as_of =>` or
+`snapshot_id =>`, or to cast the value.
+
+The selector overloads are not `STRICT`. A NULL path, or a NULL catalog,
+namespace or table name, returns no rows, as the one-argument forms do. A NULL
+selector is refused with 22004.
+
+| Refusal | SQLSTATE |
+|---|---|
+| no snapshot with that id; the detail says so when `snapshot-log` still names it | 42704 |
+| no ref with that name | 42704 |
+| the `snapshot-log` entry chosen for `as_of` names a snapshot that has expired | 42704 |
+| `as_of` before the first entry, `-infinity`, or no `snapshot-log` | 22023 |
+| a NULL selector | 22004 |
+| corrupt metadata: a non-integer id or time in `snapshot-log` or a ref, a ref type other than branch or tag, a ref to a missing snapshot, a snapshot id listed twice in `snapshots`, a `schema-id` missing from `schemas`, or a `main` ref that disagrees with `current-snapshot-id` | XX001 |
+
+A missing manifest list of an old snapshot fails as it does for the current
+one, and the error context names the snapshot. An expired snapshot is never
+replaced by an older one.
+
+<!-- doc-run: needs: an Iceberg table -->
+```sql
+SELECT * FROM pgcolumnar.iceberg_scan('/data/warehouse/db/events/metadata/v3.metadata.json',
+                                      snapshot_id => 4341544866785983806) AS t(id bigint, region text);
+SELECT * FROM pgcolumnar.iceberg_scan('/data/warehouse/db/events/metadata/v3.metadata.json',
+                                      as_of => '2026-11-30 00:00+00') AS t(id bigint, region text);
+SELECT * FROM pgcolumnar.iceberg_scan('/data/warehouse/db/events/metadata/v3.metadata.json',
+                                      ref => 'v1') AS t(id bigint, region text);
+```
+
+### pgcolumnar.iceberg_snapshots(metadata_path text) returns table(snapshot_id bigint, parent_snapshot_id bigint, sequence_number bigint, timestamp_ms bigint, operation text, manifest_list text, schema_id int, is_current boolean, in_snapshot_log boolean)
+
+Lists every snapshot in the table's `snapshots` array, one row each, with the
+columns of `iceberg_current_snapshot`. `is_current` marks the current snapshot.
+`in_snapshot_log` says whether `snapshot-log` names it: only those snapshots
+can be reached with `as_of`. The function is `STRICT` and needs the
+`pg_read_server_files` role.
+
+<!-- doc-run: needs: an Iceberg table -->
+```sql
+SELECT snapshot_id, timestamp_ms, operation, is_current, in_snapshot_log
+  FROM pgcolumnar.iceberg_snapshots('/data/warehouse/db/events/metadata/v3.metadata.json');
+```
+
+### pgcolumnar.iceberg_refs(metadata_path text) returns table(name text, type text, snapshot_id bigint, max_ref_age_ms bigint, min_snapshots_to_keep int, max_snapshot_age_ms bigint)
+
+Lists the table's branches and tags, one row each, with the retention settings
+the ref carries (NULL when it carries none). When the metadata has no `main`
+ref, a `main` branch row at the current snapshot is added, as resolution does.
+The function is `STRICT` and needs the `pg_read_server_files` role. For a table
+named by a REST catalog, pass `iceberg_rest_table_location(...)` as the path.
+
+<!-- doc-run: needs: an Iceberg table -->
+```sql
+SELECT name, type, snapshot_id
+  FROM pgcolumnar.iceberg_refs('/data/warehouse/db/events/metadata/v3.metadata.json');
 ```
 
 ### The pgcolumnar_iceberg foreign-data wrapper
@@ -2413,13 +2768,38 @@ column can prune this way. All read from the manifest, so a file is skipped
 without a read. Pruning is only an optimization. A file that is not pruned is read
 normally, so a predicate the wrapper cannot decide never changes the rows
 returned. Field-id projection and every delete rule are those of `iceberg_scan`.
-A foreign table may declare a nested Iceberg column (a struct, list or map) as a
-scalar. Such a table refuses every query, even one that does not read that
-column (#1788).
+A foreign table reads a nested Iceberg column (a struct, list or map) into a
+composite or array column, as `iceberg_scan` does (#2118). A column declared
+with a type that does not fit its field refuses every query with `42804`, even
+one that does not read that column. A column with two repeated levels is
+refused only by a query that reads it, a whole-row reference included. A filter
+on a nested column is applied above the scan and never prunes a file.
 
-The one table option is `metadata_path`, the table's current `metadata.json`
-(a local path or an object-storage URL). The wrapper takes no server or
-user-mapping options. It reads a remote table with the server process
+The table option `metadata_path` names the table's current `metadata.json` (a
+local path or an object-storage URL). At most one of `snapshot_id`, `as_of` and
+`ref` picks a snapshot, with the meaning and schema rule of
+[Iceberg time travel](#iceberg-time-travel-snapshot_id-as_of-and-ref). The
+validator checks the whole option list on CREATE and on ALTER, and refuses two
+selectors or a bad value with SQLSTATE HV024. `snapshot_id` is a base-10 64-bit
+integer: an optional `-`, then digits, nothing else. `as_of` is stored as text
+and read again at every scan. So it accepts only one ISO 8601 form, which reads
+no session setting and no clock:
+
+```
+YYYY-MM-DD[T or space]hh:mm[:ss[.f]]  then  Z  or  +hh  or  -hh, optionally followed by [:]mm
+```
+
+The fraction has 1 to 6 digits, the offset is at most 15 hours, and the date
+must exist in the Gregorian calendar. The word `infinity` (lower case) is also
+accepted. Everything else is refused. That includes `now`, `today`, `epoch` and
+the other special words, and zone names and abbreviations such as `UTC` or
+`EST`. It also includes other date orders such as `01/02/2026`, and a time with
+no offset. Each of those means a
+different instant under a different `DateStyle`, `TimeZone`,
+`timezone_abbreviations` or time of day. The scan resolves the selector once, at
+its start. It reads every part of the table at that snapshot and schema, so a
+`metadata_path` replaced during the scan cannot mix two states. The wrapper
+takes no server or user-mapping options. It reads a remote table with the server process
 environment's credentials, as `iceberg_scan` does (see
 [Endpoints and credentials](#endpoints-and-credentials)). The wrapper requires
 the `pg_read_server_files` role. `EXPLAIN (ANALYZE)` reports `Files Pruned`.
@@ -2459,20 +2839,21 @@ SELECT sum(amount) FROM events WHERE region = 'eu';
 
 ## Object storage
 
-The Parquet read and export functions, `export_arrow` and the Iceberg reader
-accept an object-storage URL wherever they accept a local path. So do the
+The Parquet read and export functions, `export_arrow`, `import_arrow`,
+`read_arrow` and the Iceberg reader accept an object-storage URL wherever they
+accept a local path. So do the
 `pgcolumnar_parquet` and `pgcolumnar_iceberg` foreign-data wrappers. The third
-wrapper, `pgcolumnar_iceberg_catalog`, takes no path. `import_arrow`,
+wrapper, `pgcolumnar_iceberg_catalog`, takes no path.
 `file_split_offsets`, `parallel_copy`, `read_avro_manifest` and
 `read_manifest_list` read local files only. Each of them refuses a URL in any of
 the schemes below with SQLSTATE 0A000 before it reads anything, for example
-`columnar: import_arrow does not read "s3://bucket/m.arrow"`. These URL schemes
+`columnar: parallel_copy does not read "s3://bucket/data.txt"`. These URL schemes
 are recognized:
 
 | Scheme | Meaning |
 | --- | --- |
 | `s3://bucket/key` | An S3 or S3-compatible object. The request is signed with AWS Signature Version 4. |
-| `s3a://bucket/key`, `s3n://bucket/key` | The Hadoop names for S3, matched in any case. The readers read them as `s3://bucket/key`: the Parquet functions, the `pgcolumnar_parquet` wrapper and the Iceberg reader. The exports refuse them with SQLSTATE 0A000, for example `columnar: export_parquet does not write "s3a://bucket/t.parquet"`, with a hint that names the `s3://` URL. The local-only functions above refuse them too. |
+| `s3a://bucket/key`, `s3n://bucket/key` | The Hadoop names for S3, matched in any case. The readers read them as `s3://bucket/key`: the Parquet functions, `import_arrow`, `read_arrow`, the `pgcolumnar_parquet` wrapper and the Iceberg reader. The exports refuse them with SQLSTATE 0A000, for example `columnar: export_parquet does not write "s3a://bucket/t.parquet"`, with a hint that names the `s3://` URL. The local-only functions above refuse them too. |
 | `gs://bucket/key` | A Google Cloud Storage object, read and written through the interoperable XML API. It signs with the same Signature Version 4 as `s3://`, so a GCS HMAC key is given as `AWS_ACCESS_KEY_ID` / `AWS_SECRET_ACCESS_KEY`. The endpoint defaults to `https://storage.googleapis.com` and the region to `auto`; set `AWS_ENDPOINT_URL` to override. |
 | `http://host[:port]/path` | A plain-HTTP object. The request carries no credential, but the data crosses the network in clear, so use it on a trusted network only. |
 | `https://host[:port]/path` | An HTTPS object. Available when the object-store module was built with OpenSSL. The server certificate is verified. |
@@ -2597,10 +2978,124 @@ credentials come from the environment of the server process:
 
 | Variable | Meaning |
 | --- | --- |
-| `AWS_ENDPOINT_URL` | The object-storage endpoint, `http://...` or `https://...`. Required for an `s3://` URL; optional for `gs://`, which defaults to `https://storage.googleapis.com`. |
+| `AWS_ENDPOINT_URL` | The object-storage endpoint, `http://...` or `https://...`. Optional. With no endpoint, an `s3://` URL reads from AWS at `https://s3.<region>.amazonaws.com` for the region below (see [the endpoint derived from the region](#the-endpoint-derived-from-the-region)); `gs://` defaults to `https://storage.googleapis.com`. |
 | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` | The access key pair. |
 | `AWS_SESSION_TOKEN` | A session token, when the credentials are temporary. Optional. |
-| `AWS_REGION` or `AWS_DEFAULT_REGION` | The signing region. |
+| `AWS_REGION` or `AWS_DEFAULT_REGION` | The signing region, and with no endpoint the AWS region to read from. `AWS_REGION` wins. |
+| `AWS_WEB_IDENTITY_TOKEN_FILE`, `AWS_ROLE_ARN` | A web identity token file and the role to assume with it, used when there is no access key pair. See [web identity](#credentials-from-a-web-identity-token). |
+| `AWS_ROLE_SESSION_NAME` | The role session name for web identity. Optional; the default is `pgcolumnar-<pid>`. |
+| `AWS_STS_ENDPOINT` | The STS endpoint for web identity, `https://...` only. Optional; the default is `https://sts.<region>.amazonaws.com`. |
+
+#### The endpoint derived from the region
+
+When neither the server's `endpoint` option nor `AWS_ENDPOINT_URL` names an
+endpoint, an `s3://` URL reads from the AWS endpoint of its region (#2123). The
+region comes from the server's `region` option, then `AWS_REGION`, then
+`AWS_DEFAULT_REGION`.
+
+| Region | Endpoint |
+| --- | --- |
+| `cn-*` (the aws-cn partition) | `https://s3.<region>.amazonaws.com.cn` |
+| any other region, including `us-gov-*` | `https://s3.<region>.amazonaws.com` |
+
+- The endpoint is always `https`. Add its host to
+  `pgcolumnar.objstore_allowed_endpoints`, for example
+  `s3.us-east-1.amazonaws.com`. Under virtual-host addressing that one entry
+  also covers `<bucket>.s3.us-east-1.amazonaws.com`.
+- A region must look like one. Its first part has 2 to 4 lowercase letters.
+  One or more parts of letters follow, then a number of 1 or 2 digits, each
+  after a hyphen. It has at most 32 characters in all. Anything else, such as
+  `us-east-1a` (a zone), `US-EAST-1` or `us-1`, is refused with 22023 before
+  any host is built.
+- The AWS partitions whose endpoints differ (`us-iso-*`, `us-isob-*`,
+  `us-isof-*`, `eu-isoe-*` and `eusc-*`) are refused with 0A000. Set the
+  `endpoint` option for them.
+- Under virtual-host addressing, a bucket name with a dot is refused with 22023,
+  because AWS's certificate does not cover it. Set
+  `pgcolumnar.objstore_s3_addressing = 'path'` to read it.
+- With no endpoint and no region, the read is refused with 28000.
+- A configured endpoint keeps any region, so services that name their own, such
+  as Garage, or use `auto`, such as Cloudflare R2, are not affected.
+- FIPS endpoints, dual-stack endpoints and S3 Express One Zone are not derived.
+  Set the `endpoint` option to use them.
+
+#### Credentials from a web identity token
+
+With no access key pair, an `s3://` read can take temporary credentials from AWS
+STS (#2123). This is how Amazon EKS gives a pod an IAM role (IRSA). The module
+reads the token from the file `AWS_WEB_IDENTITY_TOKEN_FILE` names. It calls
+`AssumeRoleWithWebIdentity` for the role in `AWS_ROLE_ARN`, and signs the read
+with the credentials STS returns.
+
+- **Order.** A user mapping's access key pair wins. Then a user mapping's
+  `role_arn`, described below, then `AWS_ACCESS_KEY_ID`, then web identity.
+- **Who may use it.** Web identity is the server process's identity. The rule
+  for its access keys applies: a superuser, with or without a user mapping, or
+  a role whose mapping a superuser marked `credentials_required 'false'`. This
+  is checked on every read, before any cached credentials are used.
+- **A direct read has no user mapping.** `read_parquet` on an `s3://` URL is open
+  to a role with `pg_read_server_files` and EXECUTE on the function. It uses the
+  server's identity, web identity included, as it uses the environment's access
+  keys.
+- **STS.** The endpoint is `AWS_STS_ENDPOINT`, or `https://sts.<region>.amazonaws.com`
+  for the read's region (`.amazonaws.com.cn` for `cn-*`). It must be `https`,
+  because the reply carries credentials; an `http://` endpoint is refused with
+  28000. An endpoint holding a space or a control character is refused with
+  22023. So is one carrying userinfo (`user:password@`), and the message names
+  the variable, never the URL. Add its host to
+  `pgcolumnar.objstore_allowed_endpoints`, for example
+  `sts.us-east-1.amazonaws.com`.
+- **The token.** It is sent only in the body of a `POST`, never in a URL. It
+  appears in no error message and in no server log line. The file is read
+  again each time STS is called, so a rotated token is used. The file must be a
+  regular file, so a FIFO or a directory is refused at once with 28000. So is
+  an empty, unreadable or oversized file, or one holding a NUL byte. The limit
+  is 16 kB, not counting a trailing newline.
+- **Caching.** Each backend keeps the credentials and calls STS again 10 minutes
+  before they expire. A reply with no expiry, or one that expires within 10
+  minutes, is not kept for the next read.
+- **Renewal during a read or a write.** The expiry is checked before each
+  request is signed. So a long read or a multipart export renews its
+  credentials partway through. A request that has started is never signed
+  again.
+  - Within 10 minutes of the expiry, a request first tries to renew. If that
+    fails, it raises a WARNING that names the STS error, and goes on with the
+    current credentials, which are still valid. It tries again no sooner than
+    30 seconds later. A reply that expires within 10 minutes is also not
+    renewed again for 30 seconds.
+  - At or past the expiry, the renewal must succeed. If it fails, the request
+    fails with the error STS raised: 28000 for a refusal, and 08006 for an
+    STS that cannot be reached.
+  - Aborting an upload after a cancelled or failed export never calls STS, nor
+    does listing the uploads left open. Both sign with the cached credentials,
+    even inside the 10 minutes, or else with those of the upload being cleaned
+    up. With neither, they are refused with 28000. Deleting a failed parallel
+    export's finished files is not covered: each delete may call STS.
+  - A cancel or a `statement_timeout` during a renewal ends the request, with
+    57014. Only an STS refusal, an oversized reply or a connection failure is
+    downgraded to the WARNING above.
+  - A renewal assumes the role the read began with, without checking again
+    who may use it. A cursor opened by a superuser still renews after `SET ROLE`.
+  - An expiry that STS gives as already past, as a clock behind the server's
+    would, counts as no usable expiry. The credentials are used, and renewed no
+    more than once every 30 seconds.
+  - An expiry later than 12 hours away, the longest session STS issues, is
+    treated as 12 hours.
+- **Refusals.** An STS error, or any status other than 200, is refused with
+  28000, naming the status and any error code. A reply over 64 kB is refused
+  with 54000. A reply without a usable access key, secret or session token is
+  refused with 28000.
+- **The reply.** The credentials come from the one `<Credentials>` element that
+  is outside every comment, CDATA section and `<Error>` element, and only from
+  inside it. A reply with no such element or more than one, or with a value
+  given twice inside it, is refused with 28000. A value holding `&` or `<` is
+  refused, never decoded.
+- **The session name.** An `AWS_ROLE_SESSION_NAME` outside STS's pattern is
+  refused with 22023.
+
+`AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_STS_ENDPOINT` come only from the
+environment. No server, user mapping or table option names them, so no SQL role
+can make the server read a file or send it somewhere else.
 
 Two calls take a server instead: `export_parquet(rel, path, server)`, and
 `tier_partition`, which writes through it. They resolve the endpoint and the
@@ -2623,13 +3118,43 @@ CREATE FOREIGN TABLE events (id int, ts timestamp, amount numeric(12,2))
 ```
 
 The wrapper accepts `endpoint` and `region` only on the server, and
-`access_key_id`, `secret_access_key`, `session_token`, and `credentials_required`
-only on a user mapping. Any other placement is an error at `CREATE` or `ALTER`
-time. `pg_user_mapping` is not world-readable, so a secret placed there is not
+`access_key_id`, `secret_access_key`, `session_token`, `role_arn` and
+`credentials_required` only on a user mapping. Any other placement is an error at
+`CREATE` or `ALTER` time.
+
+A user mapping's `role_arn` names the role to assume with the server's web
+identity token, instead of `AWS_ROLE_ARN` (#2123). Every role that trusts the
+server's token can be assumed with it, so only a superuser may set `role_arn`
+(42501 otherwise). It is used only when the mapping may use the server's
+identity at all, that is with `credentials_required 'false'`; otherwise the read
+is refused with 28000. A mapping cannot set both `access_key_id` and `role_arn`
+(22023). `pg_user_mapping` is not world-readable, so a secret placed there is not
 exposed the way a server option is.
+
+None of these values may contain a carriage return or a line feed. The region,
+the access key id and the session token are written into request headers. A CR
+or LF in one would split a header (#2410). `CREATE` and `ALTER` refuse such a
+value with SQLSTATE 22023, naming the option and never echoing the value. The
+same refusal applies to the `AWS_*` variables above and to the `s3.*` values a
+REST catalog vends, at the read that uses them. A value stored before this check
+existed is refused when a request would be signed with it, before anything is
+sent.
+
+An endpoint's port, when it names one, is a decimal number from 1 to 65535, and
+only a `/` may follow it (#2412). `CREATE` and `ALTER` refuse any other port on a
+server's `endpoint` with SQLSTATE 22023, so `http://host:9000x`, `http://host:8O`
+and `http://host:0` fail when the server is defined. Before this check, the
+digits up to the first other character were the port and the rest was dropped.
+The first of those connected to port 9000 and the second to port 8. The same rule
+applies to `AWS_ENDPOINT_URL` and to a REST catalog's vended `s3.endpoint`, at the
+read that uses them. It also applies to the port of an `http://` or `https://`
+URL given to `read_parquet`, to `export_parquet`, or as an Iceberg REST catalog's
+URI. Each refusal names where the endpoint came from.
 
 A server with no `endpoint` or `region` option takes that value from
 `AWS_ENDPOINT_URL` or `AWS_REGION` (or `AWS_DEFAULT_REGION`) in the environment.
+With no endpoint from either place, the endpoint is derived from the region, as
+[described above](#the-endpoint-derived-from-the-region).
 This applies to every caller, because an endpoint and a region are not secrets.
 
 A read resolves the scanning user's mapping first, then a `PUBLIC` mapping. When a

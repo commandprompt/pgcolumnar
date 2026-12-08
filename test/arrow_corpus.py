@@ -10,7 +10,7 @@
 # block, and a body. The fuzzer mutates copies; a seed that is already malformed
 # teaches the mutator nothing because the reader rejects it before the decode.
 #
-# import_arrow accepts a flat schema only -- int2/4/8, float4/8, bool, text
+# import_arrow accepted a flat schema only when this was written -- int2/4/8, float4/8, bool, text
 # (Utf8), bytea (Binary); any other column type is rejected -- so the corpus is
 # flat by design. Breadth here is over the physical decoders the FlatBuffers
 # metadata dispatches to (each width, the validity/offset/data buffer triple, the
@@ -28,6 +28,7 @@ import os
 import sys
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.ipc as ipc
 
 # Arrow array type -> the PostgreSQL column type import_arrow maps it back to.
@@ -70,11 +71,12 @@ def coldef(schema):
     return ", ".join(parts)
 
 
-def w(outdir, name, batches, cols=None):
+def w(outdir, name, batches, cols=None, **opts):
     """Write one stream seed from a list of RecordBatches (>1 exercises the
     multi-batch read loop) and report it with its column list. Pass cols
-    explicitly for list and struct schemas, whose PostgreSQL type (an array or a
-    named composite) cannot be derived from the Arrow schema alone."""
+    explicitly for list, struct and dictionary schemas, whose PostgreSQL type (an
+    array or a named composite) cannot be derived from the Arrow schema alone.
+    opts are IpcWriteOptions, such as a body compression codec."""
     if not batches:
         return
     schema = batches[0].schema
@@ -85,7 +87,8 @@ def w(outdir, name, batches, cols=None):
         return
     path = os.path.join(outdir, name + ".arrows")
     try:
-        with ipc.new_stream(pa.OSFile(path, "wb"), schema) as writer:
+        with ipc.new_stream(pa.OSFile(path, "wb"), schema,
+                            options=ipc.IpcWriteOptions(**opts)) as writer:
             for b in batches:
                 writer.write_batch(b)
     except Exception as e:                  # noqa: BLE001 - report and continue
@@ -206,6 +209,50 @@ def main():
     w(outdir, "list_struct", [batch([("a", pa.array(
         [[{"x": i, "y": "e%d" % i}] for i in range(n)], pa.list_(xy)))])],
       cols="a pgc_fuzz_xy[]")
+
+    # --- compressed bodies and dictionaries (#2117): a mutation in a buffer's
+    # uncompressed-length prefix, in a codec frame, in a dictionary id or in an
+    # index reaches the decompressor and the dictionary lookup.
+    w(outdir, "mixed_lz4", [batch([
+        ("a", pa.array(range(n), pa.int64())),
+        ("c", pa.array([None if i % 5 == 0 else "m%d" % (i % 7) for i in range(n)])),
+    ])], compression="lz4")
+    w(outdir, "multibatch_zstd", three, compression="zstd")
+    sdict = pa.array(["red", None, "green", "blue"])
+    w(outdir, "dict_string", [batch([("a", pa.DictionaryArray.from_arrays(
+        pa.array([None if i % 6 == 0 else i % 4 for i in range(n)], pa.int16()), sdict))])],
+      cols="a text")
+    w(outdir, "dict_zstd", [batch([("a", pa.DictionaryArray.from_arrays(
+        pa.array([i % 4 for i in range(n)], pa.int8()), sdict))])],
+      cols="a text", compression="zstd")
+    w(outdir, "dict_delta", [
+        batch([("a", pa.DictionaryArray.from_arrays(pa.array([0, 1, 0], pa.int32()),
+                                                    pa.array(["p", "q"])))]),
+        batch([("a", pa.DictionaryArray.from_arrays(pa.array([2, 0, 3], pa.int32()),
+                                                    pa.array(["p", "q", "r", "s"])))]),
+    ], cols="a text", emit_dictionary_deltas=True)
+
+    # --- large, view and run-end encoded layouts (#2119): a mutation in a
+    # 64-bit offset, a 16-byte view, a variadic buffer count or a run end
+    # reaches the decoders that read them.
+    w(outdir, "large_string", [batch([("a", pa.array(
+        [None if i % 7 == 0 else "l%d" % i for i in range(n)], pa.large_string()))])],
+      cols="a text")
+    w(outdir, "string_view", [batch([("a", pa.array(
+        [None if i % 7 == 0 else ("v%d " % i) * (1 + i % 5) for i in range(n)],
+        pa.string_view()))])], cols="a text")
+    w(outdir, "binary_view", [batch([("a", pa.array(
+        [b"\x00b%d" % i * (1 + i % 4) for i in range(n)], pa.binary_view()))])],
+      cols="a bytea")
+    w(outdir, "large_list", [batch([("a", pa.array(
+        [None if i % 9 == 0 else [i, None, i + 1] for i in range(n)],
+        pa.large_list(pa.int32())))])], cols="a int4[]")
+    w(outdir, "ree_int", [batch([("a", pc.run_end_encode(
+        pa.array([None if i % 50 > 45 else i // 7 for i in range(n)], pa.int32()),
+        run_end_type=pa.int16()))])], cols="a int4")
+    w(outdir, "ree_text", [batch([("a", pc.run_end_encode(
+        pa.array(["r%d" % (i // 11) for i in range(n)]),
+        run_end_type=pa.int64()))])], cols="a text")
 
 
 if __name__ == "__main__":

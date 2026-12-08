@@ -295,6 +295,63 @@ def test_editing_the_source_rebuilds(tmp_path, expect):
     expect.num(len(calls), 2, "an edited source builds again")
 
 
+def test_changing_the_build_environment_rebuilds(tmp_path, monkeypatch, expect):
+    """PGC_WITHOUT_BROTLI changes what `make` links, so it is part of the key (#2383
+    review, B1). It was not: CI's step without libbrotlidec ran `make clean`, found the
+    marker the corpus step had written, returned already-built, and tested the linked
+    library its premise refused. The source and the installed library had not changed,
+    so nothing else in the key could notice."""
+    tree = _tree_with_source(tmp_path, "envkey", "int a = 1;\n")
+    pgc, libdir = _answerable(tmp_path)
+    lock = str(tmp_path / "lock_env")
+    calls = []
+    counting = _installs_into(libdir, calls)
+
+    monkeypatch.delenv("PGC_WITHOUT_BROTLI", raising=False)
+    build_once(tree, str(pgc), "18", lock_path=lock, runner=counting)
+    build_once(tree, str(pgc), "18", lock_path=lock, runner=counting)
+    expect.num(len(calls), 1, "premise: an unchanged environment builds once")
+
+    monkeypatch.setenv("PGC_WITHOUT_BROTLI", "1")
+    build_once(tree, str(pgc), "18", lock_path=lock, runner=counting)
+    expect.num(len(calls), 2, "setting PGC_WITHOUT_BROTLI builds again")
+
+    monkeypatch.delenv("PGC_WITHOUT_BROTLI")
+    build_once(tree, str(pgc), "18", lock_path=lock, runner=counting)
+    expect.num(len(calls), 3, "and unsetting it builds again")
+
+
+def test_changing_the_zstd_or_lz4_build_environment_rebuilds(tmp_path, monkeypatch, expect):
+    """PGC_WITHOUT_ZSTD and PGC_WITHOUT_LZ4 change what `make` links, as
+    PGC_WITHOUT_BROTLI does, so each is part of the key on its own (#2385). Without
+    it, CI's steps without each library would `make clean`, find the marker the corpus
+    step wrote, and test the linked library their premise refuses."""
+    tree = _tree_with_source(tmp_path, "envkey2", "int a = 1;\n")
+    pgc, libdir = _answerable(tmp_path)
+    lock = str(tmp_path / "lock_env2")
+    calls = []
+    counting = _installs_into(libdir, calls)
+
+    for v in ("PGC_WITHOUT_BROTLI", "PGC_WITHOUT_ZSTD", "PGC_WITHOUT_LZ4"):
+        monkeypatch.delenv(v, raising=False)
+    build_once(tree, str(pgc), "18", lock_path=lock, runner=counting)
+    build_once(tree, str(pgc), "18", lock_path=lock, runner=counting)
+    expect.num(len(calls), 1, "premise: an unchanged environment builds once, without zstd and lz4 overrides")
+
+    monkeypatch.setenv("PGC_WITHOUT_ZSTD", "1")
+    build_once(tree, str(pgc), "18", lock_path=lock, runner=counting)
+    expect.num(len(calls), 2, "setting PGC_WITHOUT_ZSTD builds again")
+
+    monkeypatch.delenv("PGC_WITHOUT_ZSTD")
+    monkeypatch.setenv("PGC_WITHOUT_LZ4", "1")
+    build_once(tree, str(pgc), "18", lock_path=lock, runner=counting)
+    expect.num(len(calls), 3, "unsetting PGC_WITHOUT_ZSTD and setting PGC_WITHOUT_LZ4 builds again")
+
+    monkeypatch.delenv("PGC_WITHOUT_LZ4")
+    build_once(tree, str(pgc), "18", lock_path=lock, runner=counting)
+    expect.num(len(calls), 4, "and unsetting PGC_WITHOUT_LZ4 builds again")
+
+
 def _pg_config_answering(tmp_path, libdir):
     """A real executable that answers --pkglibdir, so the test drives the
     production path rather than a seam added for the test."""

@@ -63,26 +63,61 @@ ISOLATION_OPTS = --inputdir=test/isolation
 
 # Optional compression codecs. lz4 and zstd are linked when the system
 # development libraries are present (detected with pkg-config); otherwise
-# those codecs are compiled out cleanly and requests for them fall back to a
-# codec that is built in (spec 5). pglz is always available from PostgreSQL.
+# those codecs are compiled out cleanly. A columnar table that asks for one then
+# stores its chunks uncompressed (spec 5), and a Parquet, Arrow or chunk read that
+# needs one is refused with SQLSTATE 0A000. pglz is always available from
+# PostgreSQL. `make PGC_WITHOUT_LZ4=1` or `make PGC_WITHOUT_ZSTD=1` leaves one
+# out even when it is installed, as CI's steps without them do (#2385).
+#
+# THE MACROS ARE THE EXTENSION'S OWN, PGC_HAVE_LZ4 AND PGC_HAVE_ZSTD. PostgreSQL's
+# HAVE_LIBLZ4 and HAVE_LIBZSTD are defined in pg_config.h on every server built
+# --with-lz4/--with-zstd, so a source testing them compiled the codec in whatever
+# pkg-config found, and with no -lzstd the loader resolved the calls from the
+# postgres binary's own libzstd. Never test those names in the sources.
 PKG_CONFIG ?= pkg-config
 
+ifneq ($(PGC_WITHOUT_LZ4),1)
 ifeq ($(shell $(PKG_CONFIG) --exists liblz4 && echo yes),yes)
-PG_CPPFLAGS += -DHAVE_LIBLZ4 $(shell $(PKG_CONFIG) --cflags liblz4)
+PG_CPPFLAGS += -DPGC_HAVE_LZ4 $(shell $(PKG_CONFIG) --cflags liblz4)
 SHLIB_LINK += $(shell $(PKG_CONFIG) --libs liblz4)
 endif
-
-ifeq ($(shell $(PKG_CONFIG) --exists libzstd && echo yes),yes)
-PG_CPPFLAGS += -DHAVE_LIBZSTD $(shell $(PKG_CONFIG) --cflags libzstd)
-SHLIB_LINK += $(shell $(PKG_CONFIG) --libs libzstd)
 endif
 
-# zlib, for reading GZIP-compressed Parquet pages (the Parquet GZIP codec is a
-# gzip stream). PostgreSQL itself links zlib, but the extension must link it too
-# to call inflate; when absent, GZIP Parquet files error cleanly.
+ifneq ($(PGC_WITHOUT_ZSTD),1)
+ifeq ($(shell $(PKG_CONFIG) --exists libzstd && echo yes),yes)
+PG_CPPFLAGS += -DPGC_HAVE_ZSTD $(shell $(PKG_CONFIG) --cflags libzstd)
+SHLIB_LINK += $(shell $(PKG_CONFIG) --libs libzstd)
+endif
+endif
+
+# libbrotlidec, for reading BROTLI-compressed Parquet pages (#2124). Optional
+# like lz4 and zstd: linked when pkg-config finds it, and left out with
+# `make PGC_WITHOUT_BROTLI=1`, as CI's leg without the optional libraries does.
+# PostgreSQL has no brotli macro; the extension defines its own, as for lz4 and zstd. Without it,
+# a BROTLI column is refused by name with SQLSTATE 0A000.
+ifneq ($(PGC_WITHOUT_BROTLI),1)
+ifeq ($(shell $(PKG_CONFIG) --exists libbrotlidec && echo yes),yes)
+PG_CPPFLAGS += -DPGC_HAVE_BROTLI $(shell $(PKG_CONFIG) --cflags libbrotlidec)
+SHLIB_LINK += $(shell $(PKG_CONFIG) --libs libbrotlidec)
+endif
+endif
+
+# zlib, for inflating: Parquet GZIP pages and exports, Avro "deflate" blocks
+# (the usual codec of Iceberg manifests) and gzip metadata.json files. Optional
+# like the others: linked when pkg-config finds it, and left out with
+# `make PGC_WITHOUT_ZLIB=1`, as CI's step without it does (#2389). Without it each
+# of those is refused with SQLSTATE 0A000, naming what it could not decode. The
+# CRC-32s of Avro snappy blocks and Puffin deletion vectors need no zlib: without
+# it they use PostgreSQL's TRADITIONAL_CRC32 (src/columnar_crc32.h).
+#
+# THE MACRO IS THE EXTENSION'S OWN, PGC_HAVE_ZLIB. PostgreSQL's HAVE_LIBZ is
+# defined in pg_config.h on every server built with zlib, so never test it in
+# the sources (the same defect as HAVE_LIBZSTD, #2385).
+ifneq ($(PGC_WITHOUT_ZLIB),1)
 ifeq ($(shell $(PKG_CONFIG) --exists zlib && echo yes),yes)
-PG_CPPFLAGS += -DHAVE_LIBZ $(shell $(PKG_CONFIG) --cflags zlib)
+PG_CPPFLAGS += -DPGC_HAVE_ZLIB $(shell $(PKG_CONFIG) --cflags zlib)
 SHLIB_LINK += $(shell $(PKG_CONFIG) --libs zlib)
+endif
 endif
 
 PG_CONFIG ?= pg_config

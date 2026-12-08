@@ -296,6 +296,7 @@ extern bool pgcolumnar_enable_bloom_filter;	/* bloom equality skipping (I7) */
 extern bool pgcolumnar_objstore_buffered;	/* chunk-granular remote reads (#393) */
 extern bool pgcolumnar_objstore_pin_reads;	/* pin remote reads to one version (#1866) */
 extern char *pgcolumnar_objstore_allowed_endpoints; /* #393 allow-list, SUSET */
+extern bool pgcolumnar_iceberg_rest_allow_local_metadata;	/* #2435, SUSET */
 extern int	pgcolumnar_objstore_part_size;	/* #394 remote multipart part size */
 /* pgcolumnar.objstore_s3_addressing (#621); an enum since #2091 */
 #define COLUMNAR_S3_ADDRESSING_PATH		0
@@ -315,6 +316,7 @@ extern int	pgcolumnar_flush_hold_ms;	/* dev/test: pause a flush before its row_g
 extern int	pgcolumnar_merge_hold_ms;	/* dev/test: pause merge_small_groups before its locks */
 extern int	pgcolumnar_vm_set_release_hold_ms;	/* dev/test: pause lazy VACUUM after a set (#2268) */
 extern int	pgcolumnar_delete_flush_hold_ms;	/* dev/test: pause a delete flush holding its group locks (#2268) */
+extern int	pgcolumnar_validate_hold_ms;	/* dev/test: pause a concurrent build's validate before its first group (#2099) */
 
 /*
  * The most bytes one row's values may take, uncompressed (#2178): 16 MiB under
@@ -351,6 +353,7 @@ extern bool pgcolumnar_enable_index_fetch_penalty;	/* price a columnar index sca
 /* issue #5: concurrent unique-key insert serialization */
 extern bool pgcolumnar_enable_unique_lock;	/* serialize same-key inserters */
 extern int pgcolumnar_unique_lock_buckets;	/* advisory-lock buckets per index */
+extern int	pgcolumnar_unique_lock_hold_ms;	/* dev/test: pause between a key's two locks (#2377) */
 
 /* -------------------------------------------------------------------------
  * Metapage (spec 3)
@@ -407,6 +410,14 @@ typedef struct NativeRowGroupMetadata
 	uint64		rowCount;
 	uint64		byteLength;
 	uint64		firstRowNumber;
+
+	/*
+	 * Read under a dirty snapshot only, and Invalid otherwise: the transaction
+	 * still inserting this catalog row, and the one still deleting it, as
+	 * HeapTupleSatisfiesDirty reported them for this tuple (#2390).
+	 */
+	TransactionId dirtyXmin;
+	TransactionId dirtyXmax;
 } NativeRowGroupMetadata;
 
 typedef struct NativeColumnChunkMetadata
@@ -505,6 +516,8 @@ typedef struct DeleteVectorMetadata
 	int			deletedCount;
 	char	   *bitmap;			/* bitmapLen bytes, in the caller's context */
 	uint32		bitmapLen;
+	/* under a dirty snapshot: the transaction still writing this version (#2390) */
+	TransactionId dirtyXmin;
 } DeleteVectorMetadata;
 
 /*
@@ -580,23 +593,19 @@ extern void PgColumnarVMClearForRowRange(Relation rel, uint64 firstRowNumber,
 extern uint64 PgColumnarVMSetVisibleForRelation(Relation rel, BlockNumber *truncateTo);
 extern void PgColumnarTruncateVMFork(Relation rel, BlockNumber limitPages);
 
-/* index maintenance for callers that insert rows without an executor (#153) */
+/*
+ * index maintenance for a rewrite, which inserts rows that already satisfied
+ * every constraint and checks nothing (#153); the importers use
+ * PgColumnarImportBegin below
+ */
 typedef struct PgColumnarIndexInsertState
 {
 	EState	   *estate;
 	TupleTableSlot *slot;
 
 	/*
-	 * Enforcing (import) mode: the executor's own index maintenance, bracketed
-	 * by an after-trigger query level so deferred constraints reach commit.
-	 */
-	bool		enforcing;
-	ResultRelInfo *rri;
-	bool		queryLevel;		/* the after-trigger level is open */
-
-	/*
-	 * Non-enforcing (rewrite) mode only: the executor has no "insert without
-	 * checking" mode, so this path opens the indexes itself.
+	 * The executor has no "insert without checking" mode, so this path opens
+	 * the indexes itself.
 	 */
 	int			n;
 	Relation   *rels;
@@ -604,18 +613,36 @@ typedef struct PgColumnarIndexInsertState
 	ExprState **predicates;		/* partial-index predicate, or NULL */
 } PgColumnarIndexInsertState;
 
-/*
- * enforceConstraints is fixed for the life of the state rather than passed per
- * row, because it selects which of the two routes above is built: an importer
- * enforces for every row it inserts and a rewrite enforces for none.
- */
-extern PgColumnarIndexInsertState *PgColumnarIndexInsertBegin(Relation rel,
-														  bool enforceConstraints);
+extern PgColumnarIndexInsertState *PgColumnarIndexInsertBegin(Relation rel);
 extern void PgColumnarIndexInsertRow(PgColumnarIndexInsertState *st, Relation rel,
 								   Datum *values, bool *isnull,
 								   uint64 rowNumber);
 extern void PgColumnarIndexInsertEnd(PgColumnarIndexInsertState *st);
-extern bool PgColumnarRelationHasIndexes(Relation rel);
+
+/*
+ * The INSERT path of the importers, as COPY FROM does it (#2364, #2367): the
+ * statement and row triggers, the stored generated columns, NOT NULL and CHECK,
+ * the partition constraint, the index entries, unique and exclusion
+ * constraints and the foreign keys, by the executor on a ResultRelInfo of the
+ * target. Begin returns NULL for a relation with none of these, and Row and
+ * End accept that NULL. Row returns false for a row a BEFORE trigger skipped.
+ */
+struct TransitionCaptureState;
+typedef struct PgColumnarImportState
+{
+	EState	   *estate;
+	ResultRelInfo *rri;
+	struct TransitionCaptureState *transition;	/* REFERENCING NEW TABLE */
+	bool		beforeRow;		/* has a BEFORE ROW INSERT trigger */
+	bool		generated;		/* has a stored generated column */
+	bool		constraints;	/* has a constraint, as CopyFrom tests it */
+	bool		partition;		/* is a partition */
+}			PgColumnarImportState;
+
+extern PgColumnarImportState *PgColumnarImportBegin(Relation rel);
+extern bool PgColumnarImportRow(PgColumnarImportState *st, Relation rel,
+								TupleTableSlot *slot, CommandId cid);
+extern void PgColumnarImportEnd(PgColumnarImportState *st);
 
 
 /* a contiguous run of all-visible row numbers (gap 28 phase 3), and the row
@@ -643,6 +670,8 @@ extern bool pgcolumnar_enable_end_truncation;
 /* error unless the current user owns the relation (maintenance/DDL gate) */
 extern void PgColumnarRequireTableOwner(Relation rel);
 extern void PgColumnarRequireTableOwnerByOid(Oid relid);
+extern void PgColumnarRefusePartitioned(Oid relid);
+extern void PgColumnarRefusePartitionedImport(Oid relid);
 extern void PgColumnarCopyForCluster(Relation OldTable, Relation NewTable,
 									 Relation OldIndex, double *num_tuples,
 									 double *tups_vacuumed);
@@ -677,6 +706,17 @@ extern uint64 PgColumnarNextStorageId(void);
 extern void PgColumnarCheckNativeFormatVersion(uint64 storageId, const char *relName);
 extern List *PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot);
 extern TransactionId PgColumnarRowGroupXmin(uint64 storageId, uint64 rowNumber);
+/* #2101: a visible row group's row range, and the xmin its rows report */
+typedef struct PgColumnarGroupXmin
+{
+	uint64		firstRow;
+	uint64		rowCount;
+	TransactionId xmin;
+} PgColumnarGroupXmin;
+extern const TupleTableSlotOps *PgColumnarSlotCallbacks(void);
+extern void PgColumnarSlotNoteScan(TupleTableSlot *slot, Relation rel, Snapshot snapshot);
+extern int	PgColumnarRowGroupXmins(uint64 storageId, Snapshot snapshot, bool ownOnly,
+									MemoryContext cxt, PgColumnarGroupXmin **out);
 extern bool PgColumnarRowGroupMoveInfo(uint64 storageId, uint64 rowNumber, TransactionId *xmin,
 									   bool *hasSource, FullTransactionId *sourceXmin);
 extern FullTransactionId PgColumnarGroupsSourceXmin(uint64 storageId, const uint64 *groups, int nGroups);
@@ -1302,6 +1342,24 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  */
 #define PGCOLUMNAR_LOCKCLASS_UNLOGGED_RESET	111
 
+/*
+ * The row-identity lock of a whole storage (#2371), for a transaction that has
+ * already taken pgcolumnar.row_lock_buckets class-104 buckets. It holds this in
+ * ShareLock to transaction end in place of further buckets; a same-row probe
+ * takes it in RowExclusiveLock and releases it at once, so it waits for every
+ * such transaction and for no other probe. See columnar_row_lock.c.
+ */
+#define PGCOLUMNAR_LOCKCLASS_ROW_STORAGE	112
+
+/*
+ * The unique-key lock of a whole index (#2377). Past its transaction's budget of
+ * class-103 buckets, an insert holds it in ExclusiveLock to transaction end instead
+ * of a new bucket, and probes the key's bucket. Inside the budget an insert holds the
+ * bucket and probes this in RowShareLock, as does a waiter for a key. See
+ * columnar_unique.c.
+ */
+#define PGCOLUMNAR_LOCKCLASS_UNIQUE_INDEX	113
+
 /* -------------------------------------------------------------------------
  * concurrent unique-key insert serialization (pgcolumnar_unique.c, issue #5)
  *
@@ -1313,6 +1371,7 @@ extern char *PgColumnarDecompressValueStream(const char *comp, uint32 compLen,
  * uniqueness check catches the duplicate. See pgcolumnar_unique.c.
  * ------------------------------------------------------------------------- */
 extern void PgColumnarLockUniqueKeys(Relation rel, TupleTableSlot *slot);
+extern void PgColumnarWaitUniqueKey(Relation rel, Oid indexOid, TupleTableSlot *slot);
 extern void PgColumnarUniqueInit(void);
 
 /* -------------------------------------------------------------------------
@@ -1323,12 +1382,23 @@ extern void PgColumnarUniqueInit(void);
  * ------------------------------------------------------------------------- */
 extern bool pgcolumnar_enable_row_update_lock;
 extern int	pgcolumnar_row_lock_buckets;
+extern int	pgcolumnar_row_lock_hold_ms;	/* dev/test: pause inside a same-row probe (#2376) */
 extern bool PgColumnarRowWriteConflict(Relation rel, ItemPointer otid,
 									   CommandId cid, bool wait,
 									   TM_FailureData *tmfd, TM_Result *result);
 extern void PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows,
 										 int nrows);
 extern void PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber);
+extern void PgColumnarUpdateMemoStatementStart(void);
+extern void PgColumnarUpdateMemoNote(uint64 newStorageId, uint64 newRowNumber,
+									 uint64 oldStorageId, uint64 oldRowNumber);
+extern void PgColumnarUpdateMemoMoveDelete(uint64 oldStorageId, uint64 oldRowNumber,
+										   CommandId cid);
+extern void PgColumnarUpdateMemoMoveInsert(Relation rel, uint64 newRowNumber,
+										   CommandId cid);
+extern void PgColumnarUpdateMemoSubXactAbort(SubTransactionId mySubid);
+extern void PgColumnarUpdateMemoXactEnd(void);
+extern void PgColumnarUpdateMemoCheckSelf(Relation rel, uint64 rowNumber);
 extern bool PgColumnarHasUniqueIndex(Relation rel);
 extern NativeRowGroupMetadata *PgColumnarLookupRowGroup(uint64 storageId,
 														 Snapshot metaSnapshot,

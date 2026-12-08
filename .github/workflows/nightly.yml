@@ -140,7 +140,7 @@ jobs:
           set -euo pipefail
           v=$(apt-cache policy \
                 postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} postgresql-${{ matrix.pg }}-partman postgresql-${{ matrix.pg }}-hll postgresql-${{ matrix.pg }}-tdigest \
-                liblz4-dev libzstd-dev zlib1g-dev python3-pip \
+                liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip \
               | awk '/Candidate:/ {print $2}' | sort)
           # $ImageOS, from the shell, where it actually has a value. Reported
           # rather than only hashed, so an empty one is visible in the log
@@ -170,7 +170,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} postgresql-${{ matrix.pg }}-partman postgresql-${{ matrix.pg }}-hll postgresql-${{ matrix.pg }}-tdigest \
-            liblz4-dev libzstd-dev zlib1g-dev python3-pip 2>&1 | tee /tmp/apt-install.log
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip 2>&1 | tee /tmp/apt-install.log
           # pyarrow for root (the suites run under sudo); the silent-skip trap the
           # per-PR workflow documents applies here too.
           sudo pip3 install --break-system-packages --quiet pyarrow \
@@ -273,7 +273,7 @@ jobs:
           .github/scripts/apt-retry.sh 100 3 update
           .github/scripts/apt-retry.sh 200 3 install -y --no-install-recommends \
             clang llvm bison flex make perl \
-            liblz4-dev libzstd-dev zlib1g-dev python3-pip
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip
           clang --version | head -1
           # A system pip install (root) lands where every user's interpreter finds
           # it, including the postgres user the suites run as.
@@ -460,7 +460,7 @@ jobs:
           set -euo pipefail
           v=$(apt-cache policy \
                 postgresql-18 postgresql-server-dev-18 postgresql-18-partman postgresql-18-hll postgresql-18-tdigest \
-                liblz4-dev libzstd-dev zlib1g-dev python3-pip lcov \
+                liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip lcov \
               | awk '/Candidate:/ {print $2}' | sort)
           # $ImageOS, from the shell, where it actually has a value. Reported
           # rather than only hashed, so an empty one is visible in the log
@@ -490,7 +490,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-18 postgresql-server-dev-18 postgresql-18-partman postgresql-18-hll postgresql-18-tdigest \
-            liblz4-dev libzstd-dev zlib1g-dev python3-pip lcov 2>&1 | tee /tmp/apt-install.log
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip lcov 2>&1 | tee /tmp/apt-install.log
           # Installed with sudo because the suites run under sudo; a plain
           # pip3 install lands in ~/.local where root cannot see it, which is how
           # the Arrow and Parquet suites once reported PASS while skipping.
@@ -683,7 +683,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-18 postgresql-server-dev-18 \
-            liblz4-dev libzstd-dev zlib1g-dev
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev
 
       - name: Stop the packaged cluster
         run: sudo systemctl stop postgresql || true
@@ -743,7 +743,10 @@ jobs:
   capability-sweep:
     name: capability name-set sweep (PG 18)
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # 90, not 45, since the twins joined (#2417): each of the 55 pyarrow suites' pytest
+    # twins runs twice as well, and the run with pyarrow alone took 12 minutes of the
+    # PG 18 measurement on the PR. The shell half is unchanged.
+    timeout-minutes: 90
     # A FIRE DRILL SKIPS THE HEAVY GATES, as for the other deep jobs.
     if: (github.event_name == 'workflow_dispatch' || github.repository == 'commandprompt/pgcolumnar')
       && github.event.inputs.fire_drill != 'true'
@@ -784,7 +787,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-18 postgresql-server-dev-18 \
-            liblz4-dev libzstd-dev zlib1g-dev python3-pip
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev python3-pip
           sudo pip3 install --break-system-packages --quiet pyarrow \
             || sudo pip3 install --quiet pyarrow
 
@@ -803,24 +806,39 @@ jobs:
       - name: Stop the packaged cluster
         run: sudo systemctl stop postgresql || true
 
-      # NOT a registered suite and NOT behind PGC_SKIP_TIMING. Two runs of 30
-      # suites is 224 seconds, which is a nightly rather than something every leg
-      # of every PR pays; and ci.yml and nightly.yml both set PGC_SKIP_TIMING, so
-      # a guard behind that variable never runs anywhere.
+      # THE TWINS' HALF OF THE SWEEP (#2417) runs each pyarrow suite's pytest twin with
+      # and without pyarrow, so it needs the pytest harness's pinned interpreter. The
+      # sweep is handed it by PGC_CAP_TWIN_PYTHON and asserts it imports pytest and
+      # pyarrow before using it. The host names are pytest-cluster's, for the same
+      # twin: test_objstore_addressing.py reads through pgc-bucket.s3.local.
+      - name: install pytest and the driver for the twins' half, pinned
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/pgcvenv
+          /tmp/pgcvenv/bin/pip install --quiet -r test/pytest/requirements-test.txt
+          sudo /tmp/pgcvenv/bin/python -c 'import pytest, psycopg, pyarrow.parquet; print("venv ok as root")'
+          echo "127.0.0.1 s3.local pgc-bucket.s3.local" | sudo tee -a /etc/hosts
+
+      # NOT a registered suite and NOT behind PGC_SKIP_TIMING. Two runs of 55
+      # suites and two pytest sessions over their twins took 30 minutes on the PR's
+      # measurement, which is a nightly rather than something every leg of every PR
+      # pays; and ci.yml and nightly.yml both set PGC_SKIP_TIMING, so a guard behind
+      # that variable never runs anywhere. (The twins' own runs set it, for the
+      # reason the sweep's header gives.)
       - name: Run the capability name-set sweep
         run: |
-          sudo -E env "PATH=$PATH" \
+          sudo -E env "PATH=$PATH" PGC_CAP_TWIN_PYTHON=/tmp/pgcvenv/bin/python \
             bash test/capability_sweep.sh /usr/lib/postgresql/18/bin/pg_config
 
   pytest-cluster:
     name: pytest (cluster tests, PG ${{ matrix.pg }}, ${{ matrix.runner == 'ubuntu-24.04-arm' && 'aarch64' || 'x86_64' }})
     runs-on: ${{ matrix.runner }}
-    # 65, as in ci.yml's job of the same name (#2232): on 2026-11-27 these legs took
-    # up to 39.8 minutes (run 46040381293, PG 18 x86_64; 38.9 on aarch64 in run
-    # 46032807880), and a guard test in test/pytest holds both jobs to the same
-    # margin. It was 20 until PG 15, 17 and 18 were cancelled at that limit on
-    # 2026-10-26, PG 15 after its accounting line had printed 7305 pass + 0 fail (#1757).
-    timeout-minutes: 65
+    # 100, as in ci.yml's job of the same name: on 2026-12-05 that job's legs took up
+    # to 64.5 minutes and three were cancelled at 65, and a guard test in test/pytest
+    # holds both jobs to the same margin. It was 65 from #2232, and 20 until PG 15, 17
+    # and 18 were cancelled at that limit on 2026-10-26, PG 15 after its accounting
+    # line had printed 7305 pass + 0 fail (#1757).
+    timeout-minutes: 100
     strategy:
       fail-fast: false
       # THE SAME LEGS AS THE SUITES JOB, aarch64 included (#2038). The suites job runs
@@ -892,7 +910,7 @@ jobs:
           .github/scripts/apt-retry.sh 200 3 \
             -o Dir::Cache::archives="$HOME/apt-archives" install -y --no-install-recommends \
             postgresql-${{ matrix.pg }} postgresql-server-dev-${{ matrix.pg }} postgresql-${{ matrix.pg }}-partman postgresql-${{ matrix.pg }}-hll postgresql-${{ matrix.pg }}-tdigest \
-            liblz4-dev libzstd-dev zlib1g-dev
+            liblz4-dev libzstd-dev libbrotli-dev zlib1g-dev
 
       # ASSERTED, not assumed. A missing pg_config would otherwise surface as a
       # confusing failure inside conftest's build rather than here.
@@ -969,6 +987,11 @@ jobs:
           # allocator's missing CommandCounterIncrement and broken free-space
           # reuse. The shell suite keeps its default in the suites job.
           export SCALE_N=200000
+          # PGC_SKIP_TIMING, AS THE SUITES JOB SETS IT (#2370). A wall-clock ratio on a
+          # shared runner flakes: test_native_fetch_position.py failed a nightly at
+          # 1.82 against 1.8. Twins whose timing checks honour the flag declare them
+          # unrunnable, and expected_unrunnable.txt lists them `if-env PGC_SKIP_TIMING=1`.
+          export PGC_SKIP_TIMING=1
           PYTHONPATH=. /tmp/pgcvenv/bin/pytest -q \
             --pg-config /usr/lib/postgresql/${{ matrix.pg }}/bin/pg_config \
             --pgc-expect-tests "$WANT" \

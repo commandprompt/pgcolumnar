@@ -3804,6 +3804,15 @@ PgColumnarCreateBaseScanState(CustomScan *cscan)
 
 	cstate->css.ss.ps.type = T_CustomScanState;
 	cstate->css.methods = &pgcolumnar_exec_methods;
+#if PG_VERSION_NUM >= 160000
+	/*
+	 * The scan slot is a columnar slot, as a Seq Scan's is, so its system
+	 * columns read as columnar's (#2101). Left unset, core makes it virtual,
+	 * and xmin failed with 0A000 through this scan alone. PG 15 has no field
+	 * for it: PgColumnarBeginCustomScan replaces the slot there.
+	 */
+	cstate->css.slotOps = PgColumnarSlotCallbacks();
+#endif
 
 	return (Node *) cstate;
 }
@@ -4097,6 +4106,22 @@ PgColumnarBeginCustomScan(CustomScanState *node, EState *estate, int eflags)
 	Relation	rel = node->ss.ss_currentRelation;
 	TupleDesc	tupdesc = RelationGetDescr(rel);
 
+#if PG_VERSION_NUM < 160000
+	/*
+	 * PG 15 gave this scan a virtual slot (CustomScanState has no slotOps
+	 * there). Replace it with a columnar slot, as PG 16 and later make it
+	 * (#2101), and build the projection and the qual again against it, as
+	 * ExecInitCustomScan built them: both are compiled for the scan slot's
+	 * operations.
+	 */
+	if (node->ss.ss_ScanTupleSlot->tts_ops != PgColumnarSlotCallbacks())
+	{
+		ExecInitScanTupleSlot(estate, &node->ss, tupdesc, PgColumnarSlotCallbacks());
+		ExecAssignScanProjectionInfoWithVarno(&node->ss, cscan->scan.scanrelid);
+		node->ss.ps.qual = ExecInitQual(cscan->scan.plan.qual, (PlanState *) node);
+	}
+#endif
+
 	cstate->nTotalColumns = tupdesc->natts;
 
 	/*
@@ -4204,6 +4229,7 @@ pgcolumnar_projection_scan_next(ScanState *ss)
 		ExecStoreVirtualTuple(slot);
 		PgColumnarRowNumberToItemPointer(baseRow, &slot->tts_tid);
 		slot->tts_tableOid = RelationGetRelid(rel);
+		PgColumnarSlotNoteScan(slot, rel, ss->ps.state->es_snapshot);
 		return slot;
 	}
 }
@@ -4262,6 +4288,7 @@ PgColumnarScanNext(ScanState *ss)
 	ExecStoreVirtualTuple(slot);
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(ss->ss_currentRelation);
+	PgColumnarSlotNoteScan(slot, ss->ss_currentRelation, ss->ps.state->es_snapshot);
 
 	return slot;
 }

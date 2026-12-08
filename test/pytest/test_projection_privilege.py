@@ -425,3 +425,92 @@ def test_the_acl_is_checked_before_rls_so_no_privilege_discloses_no_rls_state(
                  schema)
     expect.sqlstate(err, "42501",
                     "reconstruct: a caller with no SELECT is told a privilege is missing, not that RLS is in force")
+
+
+
+DML = "t_prjdml"
+WRITE_CALLS = {
+    "add_projection": "SELECT pgcolumnar.add_projection('prj_dml', 'stolen', ARRAY['a','b'], ARRAY['a'])",
+    "drop_projection": "SELECT pgcolumnar.drop_projection('prj_dml', 'keep')",
+}
+
+
+def _dml_fixture(cur):
+    """prj_dml declares one projection, keep, and t_prjdml holds every DML grant on it.
+
+    add_projection and drop_projection change a table's storage layout: add takes a
+    ShareLock and back-fills a whole projection, drop removes one, so both are
+    owner-only like CREATE INDEX and DROP INDEX. #2348 moved add_projection's owner
+    check ahead of its type check, and no arm on an ordinary columnar table held that
+    check: with it deleted a non-owner declared a projection, and every ordinary-table
+    suite stayed green (#2351 review). t_prjdml owns nothing, so an owner bar refuses
+    it and any ACL bar lets it through: 42501 is the owner check and nothing else.
+    """
+    cur.execute(f"SELECT 1 FROM pg_roles WHERE rolname = '{DML}'")
+    if cur.fetchone() is None:
+        cur.execute(f"CREATE ROLE {DML} NOSUPERUSER LOGIN")
+    cur.execute(f"GRANT USAGE ON SCHEMA pgcolumnar TO {DML}")
+    cur.execute("SELECT current_schema()")
+    schema = cur.fetchone()[0]
+    cur.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO {DML}')
+    cur.execute("DROP TABLE IF EXISTS prj_dml")
+    cur.execute("CREATE TABLE prj_dml (a int, b int) USING pgcolumnar")
+    cur.execute("INSERT INTO prj_dml SELECT g, g % 10 FROM generate_series(1, 1000) g")
+    cur.execute("SELECT pgcolumnar.add_projection('prj_dml', 'keep', ARRAY['a','b'], ARRAY['b'])")
+    cur.execute(f"GRANT SELECT, INSERT, UPDATE, DELETE ON prj_dml TO {DML}")
+    return schema
+
+
+def _declared(pgc_conn, name):
+    with pgc_conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM pgcolumnar.projection_declaration "
+                    "WHERE rel = 'prj_dml'::regclass AND name = %s", (name,))
+        return cur.fetchone()[0]
+
+
+def test_the_write_helpers_premises(pgc_cluster, pgc_conn, expect):
+    """The premise is run BY t_prjdml, so a role that cannot log in fails it rather than
+    satisfying the refusals below with a connection error."""
+    with pgc_conn.cursor() as cur:
+        schema = _dml_fixture(cur)
+    rows, err = _as(pgc_cluster, DML,
+                    "SELECT has_table_privilege('prj_dml','SELECT') "
+                    "AND has_table_privilege('prj_dml','INSERT') "
+                    "AND has_table_privilege('prj_dml','UPDATE') "
+                    "AND has_table_privilege('prj_dml','DELETE') "
+                    "AND NOT pg_has_role((SELECT relowner FROM pg_class "
+                    "WHERE oid = 'prj_dml'::regclass), 'USAGE')", schema)
+    assert err is None, f"{DML} could not run its own premise: {err}"
+    expect.text(str(rows[0][0]), "True",
+                "premise: t_prjdml holds SELECT, INSERT, UPDATE and DELETE on prjdml and does not own it")
+    with pgc_conn.cursor() as cur:
+        cur.execute("SELECT coalesce(string_agg(name, ','), '') "
+                    "FROM pgcolumnar.projection_declaration WHERE rel = 'prj_dml'::regclass")
+        expect.text(cur.fetchone()[0], "keep", "premise: prjdml declares exactly one projection, keep")
+
+
+WRITE_REFUSED = (
+    ("add_projection", "a non-owner with full DML grants is refused add_projection with 42501"),
+    ("drop_projection", "a non-owner with full DML grants is refused drop_projection with 42501"),
+)
+
+
+@pytest.mark.parametrize("func,name", WRITE_REFUSED)
+def test_a_non_owner_with_full_dml_grants_is_refused(pgc_cluster, pgc_conn, expect, func, name):
+    with pgc_conn.cursor() as cur:
+        schema = _dml_fixture(cur)
+    _, err = _as(pgc_cluster, DML, WRITE_CALLS[func], schema)
+    expect.text(getattr(err, "sqlstate", None) or "noerror", "42501", name)
+
+
+@pytest.mark.parametrize("func", sorted(WRITE_CALLS))
+def test_the_refused_write_helper_did_no_work(pgc_cluster, pgc_conn, expect, func):
+    """Its own test, so it is asked even when the refusal arm above is red: the
+    declaration rows, read as the owner, say whether the call changed the table."""
+    with pgc_conn.cursor() as cur:
+        schema = _dml_fixture(cur)
+    _as(pgc_cluster, DML, WRITE_CALLS[func], schema)
+    if func == "add_projection":
+        expect.num(_declared(pgc_conn, "stolen"), 0, "and add_projection declared no projection for it")
+    else:
+        expect.num(_declared(pgc_conn, "keep"), 1, "and drop_projection left the projection declared")

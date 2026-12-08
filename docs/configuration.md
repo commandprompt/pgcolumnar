@@ -6,8 +6,11 @@ pgColumnar has two kinds of settings:
   below. For almost all of them, you do not need a special privilege. You can set
   them in `postgresql.conf`, for one session with `SET`, for one role, or for one
   database. A few need a special privilege or a specific time. Setting
-  `pgcolumnar.enable_end_truncation` or `pgcolumnar.objstore_allowed_endpoints`
-  needs superuser. So do two internal settings for tests. You can set
+  `pgcolumnar.enable_end_truncation`, `pgcolumnar.objstore_allowed_endpoints`,
+  `pgcolumnar.iceberg_rest_allow_local_metadata`,
+  `pgcolumnar.iceberg_json_max_values` or
+  `pgcolumnar.iceberg_json_max_containers` needs superuser. So do two internal
+  settings for tests. You can set
   `pgcolumnar.unique_lock_buckets` and `pgcolumnar.row_lock_buckets` only at
   server start. You set `pgcolumnar.autovacuum` and the four
   `pgcolumnar.autovacuum_*` settings in `postgresql.conf`, then reload the
@@ -31,7 +34,7 @@ pgColumnar has two kinds of settings:
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
-| `pgcolumnar.compression` | enum | `zstd` | Default block codec for new chunks. One of `none`, `pglz`, `lz4`, `zstd`. `lz4` and `zstd` are available only when the extension was built with those libraries. **This setting also participates in the lightweight encoding decisions that run before the codec**, so `none` is not the same cascade with compression removed; see [Compression and the encoding cascade](administration.md#compression-and-the-encoding-cascade). |
+| `pgcolumnar.compression` | enum | `zstd` | Default block codec for new chunks. One of `none`, `pglz`, `lz4`, `zstd`. `lz4` and `zstd` are available only when the extension was built with those libraries. In a build without one, it is still accepted, and new chunks are stored uncompressed; see [Build options](installation.md#build-options). **This setting also participates in the lightweight encoding decisions that run before the codec**, so `none` is not the same cascade with compression removed; see [Compression and the encoding cascade](administration.md#compression-and-the-encoding-cascade). |
 | `pgcolumnar.compression_level` | integer | `3` | Level for the `zstd` codec. Range 1 to 22. Higher levels compress more and write more slowly. |
 | `pgcolumnar.fsst_min_gain_percent` | integer | `5` | Minimum size reduction, in percent, for FSST string encoding to be kept for a column chunk. Range 0 to 99. See below. |
 | `pgcolumnar.enable_post_codec_encoding_choice` | boolean | `on` | Keep a lightweight encoding only when the encoded column chunk is smaller than the raw one AFTER the block codec has run. The encoders choose on uncompressed bytes, but what is stored is compressed, and bit-packing can whiten a stream the codec was exploiting; measured on ClickBench `hits`, 16 of 77 fixed-width columns were stored larger encoded than raw. Turning this off restores the pre-1132 behaviour of trusting the pre-codec choice. See [Compression and the encoding cascade](administration.md#compression-and-the-encoding-cascade). |
@@ -107,20 +110,36 @@ credential model.
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `pgcolumnar.objstore_allowed_endpoints` | string | `''` (empty) | The endpoints the module may connect to, comma-separated as `host` or `host:port`. An entry with no port matches any port on that host; add a port to restrict it. Empty refuses every remote endpoint, so a role that can read or write server files cannot reach an arbitrary host through the extension. The link-local ranges and the known instance-metadata addresses, such as `169.254.169.254` and Alibaba Cloud's `100.100.100.200`, are refused whether or not they are listed; see [the refused ranges](best-practices.md#run-object-storage-safely). Superuser-only, so a role cannot widen its own reach. |
+| `pgcolumnar.iceberg_rest_allow_local_metadata` | boolean | `off` | Let an Iceberg REST catalog name a local metadata file. Off, `iceberg_rest_scan` refuses a `file://` or schemeless `metadata-location` from the catalog with SQLSTATE 22023, because a catalog could otherwise name any server file the caller may read. Turn it on only for a catalog that serves local tables, such as a test setup. Superuser-only, like the endpoint list. |
 | `pgcolumnar.objstore_s3_addressing` | enum | `path` | The S3 request addressing style, `path` or `virtual`; any other value is refused. `path` sends `s3://bucket/key` to `endpoint/bucket/key`; `virtual` sends it to `bucket.endpoint/key`, which is what AWS now prefers. Under virtual-host addressing the allow-list still authorizes the endpoint, not the per-bucket hostname. |
 | `pgcolumnar.objstore_buffered` | boolean | `on` | Coalesce remote Parquet reads to one request per column chunk instead of many small ranged reads. |
 | `pgcolumnar.objstore_pin_reads` | boolean | `on` | Pin each remote read to the version of the object it opened. On, every ranged GET sends the ETag from the opening HEAD as `If-Match`, and the `x-amz-version-id` from the HEAD as `versionId=` when the store sends one other than `null`. A GET that names a version needs the `s3:GetObjectVersion` permission; if the store answers it with 403, the reader asks again without the version and keeps `If-Match`. Turn it off only for a server whose ETag changes from one request to the next for the same bytes, such as nodes behind a load balancer. Off, a read of an object overwritten during the read can return rows from both versions without an error, and so can two reads of one object in one statement (#1894). The check of the object's length stays on: each 206 `Content-Range` total must match the HEAD's length, and a 416 for bytes inside that length fails the read. See [limitations](limitations.md#reading-external-parquet). |
 | `pgcolumnar.objstore_part_size` | integer | `0` | Multipart part size in bytes for a remote export. `0` uses the module default of 8 MiB. Raise it for a fast link. An upload holds at most 10000 parts, so the part size limits the object size: 8 MiB parts allow about 78 GiB. An export that needs more parts fails before it sends part 10001. AWS S3, Google Cloud Storage and Cloudflare R2 need parts of at least 5 MiB (5242880 bytes); to them, a smaller part size fails when the export starts a multipart upload. Range 0 to 536870912 (512 MiB): the export holds one part in memory, in one allocation that PostgreSQL caps at 1 GiB. |
 | `pgcolumnar.export_group_bytes` | integer | `268435456` | The byte cap for one Parquet row group or Arrow record batch that `export_parquet`, `export_arrow` and `parallel_export_parquet` buffer. The writer counts each row in the form it writes it, and starts a new group before a row that would pass the cap, as well as every 65536 rows (Parquet) or 16384 rows (Arrow). A row larger than the cap goes in a group of its own; only such a group passes the cap. Lower it to bound the memory an export holds. `parallel_export_parquet` passes the caller's value to its workers. Range 1024 to 268435456 (256 MiB). See [Export size limits](limitations.md#export-size-limits). |
 
+### Iceberg metadata
+
+These bound the JSON documents the Iceberg reader parses: each metadata file,
+name mapping, Puffin footer and REST catalog reply. The reader parses each
+document whole as jsonb, so it costs memory in proportion to the JSON values it
+holds. A document over either limit is refused with SQLSTATE 54000 before it is
+built. See [Reading Apache Iceberg](limitations.md#reading-apache-iceberg).
+
+| Setting | Type | Default | Description |
+| --- | --- | --- | --- |
+| `pgcolumnar.iceberg_json_max_values` | integer | `8000000` | The most JSON values one Iceberg document may hold. Each unexpired snapshot adds 21 values to a metadata file that pyiceberg 0.12.0 writes, so the default allows about 380,000 snapshots. Raise it to read a table with a longer history. A document at the default costs a few hundred MB to parse. Requires superuser to set, because the limit bounds the memory a table's writer or a catalog can make the backend spend. Range 1000 to INT_MAX. |
+| `pgcolumnar.iceberg_json_max_containers` | integer | `1000000` | The most JSON objects and arrays one Iceberg document may hold. Each unexpired snapshot adds 3 of them to a metadata file that pyiceberg 0.12.0 writes, so the default allows about 333,000 snapshots. Raise it to read a table with a longer history. Requires superuser to set, for the same reason as `pgcolumnar.iceberg_json_max_values`. Range 1000 to INT_MAX. |
+
 ### Concurrent writes
 
 | Setting | Type | Default | Description |
 | --- | --- | --- | --- |
 | `pgcolumnar.enable_unique_insert_lock` | boolean | `on` | Serialize concurrent inserts of the same unique-index key with a transaction-scoped advisory lock, so overlapping same-key inserts conflict correctly. |
-| `pgcolumnar.unique_lock_buckets` | integer | `128` | Advisory-lock buckets per unique index. Bounds how many advisory locks a transaction holds per unique index. Equal keys always share a bucket; unrelated keys may share one, which only over-serializes. Range 1 to 1048576. Settable only at server start: the bucket is part of the lock tag, so backends that disagree on this value would not serialize against each other. |
+| `pgcolumnar.unique_lock_buckets` | integer | `128` | Advisory-lock buckets per unique index. A transaction takes at most the larger of this and `row_lock_buckets` of them in all, over every unique index it inserts into. Past that, an insert into a further unique index takes one lock on that whole index instead, so a bulk `INSERT` or `UPDATE` over many partitions with a unique index holds at most that many plus one per index (#2377). Before such an insert waits on another transaction's bucket, it takes the buckets of the keys that whole-index lock covered and gives the lock back, at most this many more in that index (#2396). While a transaction holds such a lock, other inserts into that index wait for it, whatever their key. Equal keys always share a bucket; unrelated keys may share one, which only over-serializes. Range 1 to 1048576. Settable only at server start: the bucket is part of the lock tag, so backends that disagree on this value would not serialize against each other. |
+| `pgcolumnar.unique_lock_hold_ms` | integer | `0` | Internal, for tests. A unique-key insert waits this many milliseconds, interruptibly, between the lock it holds and the one it probes, so a test can insert the same key from another session in between (#2377). The wait reports wait event `Extension`. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
 | `pgcolumnar.enable_row_update_lock` | boolean | `on` | Serialize a concurrent `UPDATE` or `DELETE` of the same row on the row identity, so the losing writer gets a retryable `serialization_failure` instead of duplicating the row and losing an update. Off restores the prior behavior. |
-| `pgcolumnar.row_lock_buckets` | integer | `1024` | Advisory-lock buckets per storage for same-row `UPDATE`/`DELETE` serialization. Bounds the row locks a transaction holds, so a bulk update cannot exhaust the lock table. Unrelated rows may share a bucket; that makes an `UPDATE` on a table with a unique index wait when it need not, and a flush skips a bucket another transaction holds (#2184). Range 1 to 1048576. Settable only at server start: the bucket is part of the lock tag. |
+| `pgcolumnar.row_lock_buckets` | integer | `1024` | Advisory-lock buckets per storage for same-row `UPDATE`/`DELETE` serialization. Also the most buckets one transaction holds, over all the tables and partitions it writes. Past that it takes one lock per further storage it writes instead, so a bulk `UPDATE` or `DELETE` over many partitions holds at most this many plus one per partition (#2371). Keep it well below the lock table's size, about `max_locks_per_transaction` × (`max_connections` + `max_prepared_transactions`). Once a transaction has spent its buckets, an `UPDATE` on a table with a unique index waits for it in any further partition it wrote, even for a row it did not touch. Unrelated rows may share a bucket; that makes an `UPDATE` on a table with a unique index wait when it need not, and a flush skips a bucket another transaction holds (#2184). Range 1 to 1048576. Settable only at server start: the bucket is part of the lock tag. |
+| `pgcolumnar.row_lock_hold_ms` | integer | `0` | Internal, for tests. An `UPDATE` on a table with a unique index waits this many milliseconds, interruptibly, inside its same-row check, between the row's bucket and the storage lock, so a test can write the row from another session in between (#2376). The wait reports wait event `Extension`. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
 
 ### Internal settings
 
@@ -137,10 +156,24 @@ answer.
 | `pgcolumnar.row_bytes_limit_test` | integer | `0` | Internal, for tests. Above `0`, a row whose values take more than this many bytes uncompressed is refused, in place of the built-in limit of 1056964608 bytes, and a value in a column whose zone map keeps a minimum and a maximum may take half as many (see [Write size limits](limitations.md#write-size-limits)). It lets a test reach both sides of the limit without a row of 1 GB. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` uses the built-in limit. Range 0 to 1056964608, so it can lower the limit but never raise it. Leave it at `0`. |
 | `pgcolumnar.vm_set_release_hold_ms` | integer | `0` | Internal, for tests. Lazy `VACUUM` locks each row group whose blocks it marks all-visible, and waits this many milliseconds, interruptibly, before it gives each one back, so a test can read the visibility map, or try a delete, while `VACUUM` holds the group. The wait reports wait event `Timeout`/`PgSleep`, where `pgcolumnar.vm_set_hold_ms` reports `Extension`. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
 | `pgcolumnar.delete_flush_hold_ms` | integer | `0` | Internal, for tests. A flush of delete marks waits this many milliseconds, interruptibly, after it takes its row groups' locks and before it writes their `delete_vector` rows, so a test can run a lazy `VACUUM` while a writer holds a group's lock and its delete is not in the catalog yet. The wait reports wait event `Extension`. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
+| `pgcolumnar.validate_hold_ms` | integer | `0` | Internal, for tests. The validate pass of `CREATE INDEX CONCURRENTLY` or `REINDEX CONCURRENTLY` waits this many milliseconds, interruptibly, after PostgreSQL's reference snapshot is taken and the table scan has begun and before it reads the first row group, so a test can commit a delete that snapshot does not see (#2099). The wait reports wait event `Extension`. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
 | `pgcolumnar.parallel_copy_open_hold_ms` | integer | `0` | Internal, for tests. Every `pgcolumnar.parallel_copy` loader but the first waits this many milliseconds, interruptibly, before it opens the target, so a test can queue a lock request between the first loader's lock and the others'. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. `0` disables it. Range 0 to 600000. Leave it at `0`. |
 | `pgcolumnar.sink_fail_after` | integer | `-1` | Internal, for tests. A fault-injection point that fails an export write after this many bytes, by the path a full disk takes. `-1` disables it. Range -1 to INT_MAX. Leave it at `-1`. |
 | `pgcolumnar.rollup_pause` | boolean | `off` | Internal, for tests. A developer pause: `pgcolumnar.refresh_rollup` sleeps two seconds inside its statement, after it takes its snapshot. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. Leave it `off`. |
 | `pgcolumnar.tier_fault_after` | string | `''` (empty) | Internal, for tests. A developer fault: `pgcolumnar.tier_partition` raises an error right after the named step. The steps are `export`, `detach`, `drop`, `create` and `attach`. `pause` sleeps two seconds after `export`. Any other value is refused. Empty disables it. Marked `GUC_NOT_IN_SAMPLE`. Requires superuser to set. Leave it empty. |
+
+### Developer option for tests
+
+`pgcolumnar.objstore_debug_connect_to` is not in the table above, because the
+server hides it from `SHOW ALL` and `pg_settings` (#2123). It is a string, empty
+by default, and only a superuser can set it. Leave it empty.
+
+Its value is one `HOST:PORT=ADDR:PORT`. When the object-store module would
+connect to exactly `HOST:PORT`, it dials `ADDR:PORT` instead. Nothing else
+changes: the allow-list, the Host header, the TLS server name and certificate
+check, and the signing region all still use `HOST`. Any other value is refused.
+Tests use it to reach a local fixture instead of the AWS endpoint derived from a
+region.
 
 ## Per-table storage options
 

@@ -522,3 +522,42 @@ def test_the_debt_file_is_tracked_and_holds_only_registered_suites(expect):
     strays = sorted(set(names) - set(listed))
     print(f"  debt={len(names)} registered={len(listed)} strays={strays}")
     expect.num(len(strays), 0, "every name in the debt file is a registered suite")
+
+
+# ---- a suite that moves the shared object-store module runs alone ------------
+
+
+def test_every_suite_that_moves_the_object_store_module_runs_alone(expect):
+    """The runner installs once per major and runs the suites in parallel against
+    that one install. A suite that moves `pgcolumnar_objstore.so` aside, to test the
+    module-absent path, takes it away from every suite running at that moment, and
+    the breakage shows up in whichever suite loaded it then (#2343's CI on
+    `a7c6146f`: `arrow_import` saw the module for one URL and not for the next
+    three, and `objstore_sink_write` lost its cancel arms, while `arrow_remote`
+    moved it). `runs_alone` is how the runner keeps such a suite apart, so every
+    one of them must be in it.
+
+    Membership is derived from the suite's own text -- it names the module file and
+    runs `mv` outside a comment -- and checked through the runner's own
+    `runs_alone`, not a copy of its list.
+    """
+    movers = []
+    for p in sorted((REPO / "test").glob("*.sh")):
+        text = p.read_text(errors="replace")
+        if "pgcolumnar_objstore.so" not in text:
+            continue
+        if any(re.match(r"^[^#]*\bmv\s", line) for line in text.splitlines()):
+            movers.append(p.stem)
+    # The detector must see the two suites the runner already keeps apart for this
+    # reason, or it is detecting nothing and the arm below holds vacuously.
+    expect.text(" ".join(s for s in ("objstore_module", "objstore_stash_recovery")
+                         if s in movers),
+                "objstore_module objstore_stash_recovery",
+                "premise: the detector finds the suites already kept apart for moving the module")
+
+    body = _extract("is_timing_suite") + "\n" + _extract("runs_alone")
+    script = body + '\nfor s in "$@"; do runs_alone "$s" || echo "$s"; done\n'
+    not_alone = subprocess.run(["bash", "-c", script, "_"] + movers,
+                               capture_output=True, text=True).stdout.split()
+    expect.text(" ".join(not_alone) or "none", "none",
+                "every suite that moves pgcolumnar_objstore.so is in runs_alone")

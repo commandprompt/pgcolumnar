@@ -308,7 +308,7 @@ and writes continue.
   constraints and the exclusion constraints. It therefore cannot leave the table
   in a state that ordinary DML would refuse. The Parquet reader parses the Thrift
   metadata. It reads uncompressed pages and pages compressed with Snappy, GZIP,
-  ZSTD, or LZ4_RAW. It decodes the PLAIN encoding and the dictionary encoding, from
+  ZSTD, LZ4_RAW, or BROTLI. It decodes the PLAIN encoding and the dictionary encoding, from
   data-page version 1 and version 2.
 - Both directions cover scalar types, one-dimensional arrays, and composite types
   (Arrow List and Struct, Parquet LIST and group), with nulls at every level. The
@@ -338,8 +338,10 @@ and writes continue.
   Skipping applies to `column op constant` clauses over integer and
   floating-point columns; see [limitations.md](limitations.md) for the exact
   conditions.
-- Hive-style partitioning. A foreign table that declares `partition_columns`
-  reads a `col=value` directory name as a column. A predicate on such a column
+- Hive-style partitioning. A foreign table that declares `partition_columns`,
+  or sets `hive_partitioning 'true'` to infer them, reads a `col=value`
+  directory name as a column, and so does `read_parquet(path,
+  hive_partitioning => true)` (#2107). A predicate on such a column
   removes complete files before the reader opens them. A file that pruning
   removes therefore costs no I/O.
   `EXPLAIN ANALYZE` reports `Files Pruned`.

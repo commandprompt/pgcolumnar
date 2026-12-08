@@ -114,6 +114,12 @@
 #   /hint103/<file>  serve normally, but send a 103 Early Hints head before
 #                    every answer to a HEAD or GET.
 #
+# A size the client must refuse before it allocates (#2121):
+#   /hugelen/<file>  answer HEAD with Content-Length 1073741824 (2^30), one byte
+#                    more than a palloc holds, whatever <file>'s size; serve
+#                    GET normally. A reader that bounds the object first sends
+#                    no GET at all.
+#
 # --reset-all resets every request, of any method and on every connection, once
 # its head is read and before any answer: a read, a LIST, a write and a REST
 # catalog request all fail on a fresh connection with ECONNRESET.
@@ -238,6 +244,16 @@
 # implementation agree on every byte of the canonical request; any mismatch is
 # a 403 with SignatureDoesNotMatch. --sigv4-token additionally requires the
 # x-amz-security-token header, with the right value, inside the signed set.
+# --sigv4-creds-file (#2123 Part 3) names a file of tab-separated lines,
+# "akid secret token stop": the credentials an STS stub issued, each with the
+# Unix time after which a client must no longer sign with it, judged by when the
+# request arrived, before any --delay-ms sleep. Any listed key is
+# accepted, with its own secret and token, until its stop time; after that it is
+# refused with 403 ExpiredToken. The file is read again on every request, so the
+# stub can add a credential while a read is in progress. --keylog appends
+# "akid<TAB>epoch" for every signed request, so a suite can tell which credential
+# signed each one. --delay-ms sleeps before answering each request, so a read of
+# several requests can outlast a credential.
 # --tamper-bucket names a top-level path component whose requests are verified
 # against a deliberately different secret, so a correctly signing client is
 # always refused there: the suite's 403-surface arm. The refusal comes before
@@ -278,6 +294,12 @@ class TLSServer(ThreadingHTTPServer):
         super().__init__(addr, handler)
         self.tls_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         self.tls_ctx.load_cert_chain(certfile, keyfile)
+
+        # The name the client asked for in SNI, kept on the socket so --hostlog
+        # can say whether TLS was set up for the derived host (#2123).
+        def _sni(sslsock, server_name, ctx):
+            sslsock.pgc_sni = server_name
+        self.tls_ctx.sni_callback = _sni
 
     def get_request(self):
         sock, addr = self.socket.accept()
@@ -430,6 +452,14 @@ class Handler(BaseHTTPRequestHandler):
                 self.end_headers()
         return self.rfile.read(clen) if clen else b""
 
+    def _log_host(self, region):
+        """--hostlog: the Host header, the TLS SNI name and the SigV4 scope's
+        region of one request, as the client sent them (#2123)."""
+        sni = getattr(self.connection, "pgc_sni", None)
+        with open(self.server.hostlog, "a") as f:
+            f.write("HOST %s SNI %s SCOPE %s\n" % (
+                self.headers.get("Host", "-"), sni or "-", region or "-"))
+
     def _log_line(self):
         rng = self.headers.get("Range", "-").replace(" ", "")
         rawpath, _, query = self.path.partition("?")
@@ -468,7 +498,7 @@ class Handler(BaseHTTPRequestHandler):
                        "/hswap/", "/vhswap/", "/whswap/",
                        "/closeka/", "/rstka/", "/rsthead/", "/rstbody/", "/rstall/",
                        "/rstfin/", "/finka/", "/finbody/", "/finfresh/", "/garbka/",
-                       "/badmac/", "/fin103/", "/hint103/"):
+                       "/badmac/", "/fin103/", "/hint103/", "/hugelen/"):
             if path.startswith(prefix):
                 mode = prefix.strip("/")
                 path = "/" + path[len(prefix):]
@@ -514,7 +544,10 @@ class Handler(BaseHTTPRequestHandler):
     def _sigv4_check(self):
         """True when the request may proceed. Answers 403 itself otherwise."""
         srv = self.server
-        if srv.sigv4_secret is None:
+        arrived = time.time()
+        if srv.delay_ms:
+            time.sleep(srv.delay_ms / 1000.0)
+        if srv.sigv4_secret is None and srv.creds_file is None:
             # Unsigned mode still reads a write's body (#1779): the PUT and
             # POST handlers use self._body, which only the verifier below set,
             # so an unsigned write killed the handler before any answer.
@@ -530,17 +563,45 @@ class Handler(BaseHTTPRequestHandler):
         keyid, datestamp, region, signed, got_sig = m.groups()
         signed_headers = signed.split(";")
         secret = srv.sigv4_secret
+        want_key, want_token = srv.sigv4_key, srv.sigv4_token
+        if srv.keylog is not None:
+            with open(srv.keylog, "a") as f:
+                f.write(f"{keyid}\t{arrived:.3f}\n")
+        if srv.creds_file is not None:
+            issued = {}
+            try:
+                for ln in open(srv.creds_file):
+                    f4 = ln.rstrip("\n").split("\t")
+                    if len(f4) == 4:
+                        issued[f4[0]] = (f4[1], f4[2], float(f4[3]))
+            except OSError:
+                pass
+            if keyid not in issued:
+                self._deny(403, "InvalidAccessKeyId")
+                return False
+            secret, want_token, stop = issued[keyid]
+            want_token = want_token or None   # static keys carry no session token
+            want_key = keyid
+            if arrived > stop:
+                self._deny(403, "ExpiredToken")
+                return False
         # The tamper bucket verifies against a different secret, so a client
         # signing correctly with the real one is always refused there.
         top = self.path.lstrip("/").split("/", 1)[0]
         if srv.tamper_bucket is not None and top == srv.tamper_bucket:
             secret = srv.sigv4_secret + "-tampered"
-        if keyid != srv.sigv4_key or region != srv.sigv4_region:
+        if srv.hostlog is not None:
+            self._log_host(region)
+        # --sigv4-region ANY checks the signature against the region the request
+        # itself names, so one server can be addressed as several regions and
+        # --hostlog says which one each request was signed for (#2123).
+        if keyid != want_key or (srv.sigv4_region != "ANY" and
+                                      region != srv.sigv4_region):
             self._deny(403, "InvalidAccessKeyId")
             return False
-        if srv.sigv4_token is not None:
+        if want_token is not None:
             if ("x-amz-security-token" not in signed_headers or
-                    self.headers.get("x-amz-security-token") != srv.sigv4_token):
+                    self.headers.get("x-amz-security-token") != want_token):
                 self._deny(403, "InvalidToken")
                 return False
         # Stricter than AWS on purpose: our client PROMISES to sign the Range
@@ -634,6 +695,8 @@ class Handler(BaseHTTPRequestHandler):
             self._after = "close"
         if mode == "hint103":
             self.wfile.write(EARLY_HINTS)
+        if mode == "hugelen":
+            size = 1 << 30
         self.send_response(200)
         self.send_header("Content-Length", str(size))
         self.send_header("Accept-Ranges", "bytes")
@@ -1194,6 +1257,11 @@ def main():
     ap.add_argument("--sigv4-secret")
     ap.add_argument("--sigv4-region")
     ap.add_argument("--sigv4-token")
+    ap.add_argument("--sigv4-creds-file")
+    ap.add_argument("--keylog")
+    ap.add_argument("--delay-ms", type=int, default=0)
+    ap.add_argument("--hostlog",
+                    help="append HOST/SNI/SCOPE per signed request (#2123)")
     ap.add_argument("--tamper-bucket")
     ap.add_argument("--tls-cert")
     ap.add_argument("--tls-key")
@@ -1218,7 +1286,11 @@ def main():
     srv.sigv4_key = args.sigv4_key
     srv.sigv4_secret = args.sigv4_secret
     srv.sigv4_region = args.sigv4_region
+    srv.hostlog = args.hostlog
     srv.sigv4_token = args.sigv4_token
+    srv.creds_file = args.sigv4_creds_file
+    srv.keylog = args.keylog
+    srv.delay_ms = args.delay_ms
     srv.tamper_bucket = args.tamper_bucket
     srv.vhost_base = args.virtual_host_base
     srv.list_page_size = args.list_page_size

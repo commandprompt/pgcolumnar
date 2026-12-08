@@ -451,6 +451,57 @@ pgcolumnar_index_oid(const char *name)
 }
 
 /*
+ * PgColumnarLockIndexFetchCatalogs
+ *		Lock, to transaction end, the catalog tables and indexes the index fetch
+ *		reads, before a write can reach a unique index insert (#2447).
+ *
+ *		A unique index insert calls our index fetch with the btree leaf locked
+ *		exclusively (_bt_check_unique), and the fetch reads row_group and
+ *		delete_vector through their primary keys (PgColumnarReadRowGroupList,
+ *		PgColumnarReadDeleteVectorList). Every catalog read releases its lock at
+ *		close, so the fetch asked the lock manager again, and a VACUUM FULL,
+ *		CLUSTER, REINDEX or LOCK of one of them holding or waiting for
+ *		AccessExclusiveLock made it sleep there, holding the leaf's LWLock.
+ *		Interrupts are held off under an LWLock, so neither a cancel nor
+ *		statement_timeout could end the wait, the deadlock detector cannot see
+ *		it, and every other inserter on that leaf queued behind it until the
+ *		DDL ended.
+ *
+ *		Holding these four locks from before the write's first row, the fetch's
+ *		requests are granted from the local lock table and never wait. A wait
+ *		behind such DDL now happens here instead, before any LWLock is held, as
+ *		an ordinary lock wait that a cancel, lock_timeout and the deadlock
+ *		detector all reach. Called when a write state is made, which every
+ *		INSERT, COPY and UPDATE does before its first index insert; a deferred
+ *		unique check at commit runs in a transaction that has written, so it
+ *		finds the locks held too.
+ *
+ *		Only lock, without opening the relations: a write state can be made
+ *		while a metadata flush session is open, and the session owns the
+ *		relations it opened. Each table is locked before its index. A catalog
+ *		this release does not have yet (the upgrade window) is skipped; the
+ *		read that needs it reports the missing table itself.
+ */
+void
+PgColumnarLockIndexFetchCatalogs(void)
+{
+	static const char *const names[] = {
+		"row_group", "row_group_pkey",
+		"delete_vector", "delete_vector_pkey",
+	};
+	Oid			nspOid = pgcolumnar_schema_oid();
+	int			i;
+
+	for (i = 0; i < lengthof(names); i++)
+	{
+		Oid			relOid = get_relname_relid(names[i], nspOid);
+
+		if (OidIsValid(relOid))
+			LockRelationOid(relOid, AccessShareLock);
+	}
+}
+
+/*
  * pgcolumnar_index_min_blocks
  *		Heap pages at or above which pgcolumnar_scan_index_oid() prefers an
  *		index probe to a sequential scan. Zero probes always; a very large
@@ -900,10 +951,50 @@ read_row_group_range(uint64 storageId, uint64 groupNumber,
 /* physical reclaim: split freed ranges on allocate and coalesce on free */
 bool		pgcolumnar_reclaim_coalesce = true;
 
+/*
+ * free_space.freed_xid holds the FULL 64-bit xid of the freeing transaction
+ * (#2445). A 32-bit xid compared in circular order reads as being in the future
+ * once 2^31 transactions pass, and nothing ever visits a columnar table to freeze
+ * it: its relfrozenxid is 0, so anti-wraparound VACUUM never picks it. A full xid
+ * never wraps. 0, 1 and 2 (the special xids) are kept as they are: as 64-bit values
+ * they precede every real full xid, so every gate reads them as frozen.
+ *
+ * THE BELT. A build of 1.0-alpha5 from before the tag stored the 32-bit xid, and
+ * shares its version string with the tagged one, so ALTER EXTENSION UPDATE runs no
+ * script between them. Read raw, such a value written in epoch 1 or later is an
+ * epoch-0 full xid, about 2^32 old, and its range would be reused at once while a
+ * snapshot that can see the retired group may still be open. So a normal value
+ * below 2^32 read while the epoch is above 0 is widened to the newest full xid at
+ * or before the next one with the same low 32 bits: exact for a range freed less
+ * than 2^32 transactions ago. A genuine epoch-0 full xid is at least 2^32 old by
+ * then, and widening it only makes it look younger, which delays its reuse and
+ * never hastens it. The upgrade script from 1.0-alpha4 widens stored values the
+ * same way, once.
+ */
+static FullTransactionId
+widen_narrow_freed_xid(uint64 stored, FullTransactionId next)
+{
+	uint64		cur = U64FromFullTransactionId(next);
+
+	if (stored >= FirstNormalTransactionId && stored <= (uint64) PG_UINT32_MAX &&
+		EpochFromFullTransactionId(next) > 0)
+		stored = cur - ((cur - stored) % ((uint64) PG_UINT32_MAX + 1));
+	return FullTransactionIdFromU64(stored);
+}
+
+static FullTransactionId
+free_space_freed_xid(HeapTuple tuple, TupleDesc td, FullTransactionId next)
+{
+	bool		isnull;
+
+	return widen_narrow_freed_xid((uint64) DatumGetInt64(
+		heap_getattr(tuple, Anum_free_space_freed_xid, td, &isnull)), next);
+}
+
 /* insert one free_space row (offset, length page-aligned, freed at freedXid) */
 static void
 insert_free_space_row(Relation rel, TupleDesc td, uint64 storageId,
-					  uint64 fileOffset, uint64 byteLength, TransactionId freedXid)
+					  uint64 fileOffset, uint64 byteLength, FullTransactionId freedXid)
 {
 	Datum		values[Natts_free_space];
 	bool		nulls[Natts_free_space];
@@ -913,7 +1004,8 @@ insert_free_space_row(Relation rel, TupleDesc td, uint64 storageId,
 	values[Anum_free_space_storage_id - 1] = Int64GetDatum((int64) storageId);
 	values[Anum_free_space_file_offset - 1] = Int64GetDatum((int64) fileOffset);
 	values[Anum_free_space_byte_length - 1] = Int64GetDatum((int64) byteLength);
-	values[Anum_free_space_freed_xid - 1] = Int64GetDatum((int64) freedXid);
+	values[Anum_free_space_freed_xid - 1] =
+		Int64GetDatum((int64) U64FromFullTransactionId(freedXid));
 
 	tuple = heap_form_tuple(td, values, nulls);
 	CatalogTupleInsert(rel, tuple);
@@ -943,7 +1035,7 @@ record_free_space(uint64 storageId, uint64 fileOffset, uint64 byteLength)
 	uint64		len = COLUMNAR_PAGE_ROUND_UP(byteLength);
 	uint64		origOff = off;
 	uint64		origEnd = off + len;
-	TransactionId freedXid = GetCurrentTransactionId();
+	FullTransactionId freedXid = GetCurrentFullTransactionId();
 
 	if (pgcolumnar_reclaim_coalesce)
 	{
@@ -953,6 +1045,7 @@ record_free_space(uint64 storageId, uint64 fileOffset, uint64 byteLength)
 		HeapTuple	tuple;
 		ItemPointerData mergeTids[2];
 		int			nMerge = 0;
+		FullTransactionId next = ReadNextFullTransactionId();
 
 		Oid			fsIdx = pgcolumnar_scan_index_oid(rel, "free_space_pkey");
 
@@ -987,8 +1080,7 @@ record_free_space(uint64 storageId, uint64 fileOffset, uint64 byteLength)
 				heap_getattr(tuple, Anum_free_space_file_offset, td, &isnull));
 			uint64		nlen = (uint64) DatumGetInt64(
 				heap_getattr(tuple, Anum_free_space_byte_length, td, &isnull));
-			TransactionId nxid = (TransactionId) DatumGetInt64(
-				heap_getattr(tuple, Anum_free_space_freed_xid, td, &isnull));
+			FullTransactionId nxid = free_space_freed_xid(tuple, td, next);
 
 			/*
 			 * Only coalesce ranges freed by THIS transaction (same freed_xid).
@@ -1005,7 +1097,7 @@ record_free_space(uint64 storageId, uint64 fileOffset, uint64 byteLength)
 			 * one left neighbor (ends at origOff) and one right neighbor (starts
 			 * at origEnd); testing against the accumulating bounds would be wrong.
 			 */
-			if (nxid == freedXid && (noff + nlen == origOff || noff == origEnd))
+			if (FullTransactionIdEquals(nxid, freedXid) && (noff + nlen == origOff || noff == origEnd))
 			{
 				off = Min(off, noff);
 				len += nlen;
@@ -1154,12 +1246,21 @@ PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber)
  *		transaction precedes oldestXmin (so no snapshot can still read its old
  *		contents), consuming that free_space row. Best-fit (smallest fitting range)
  *		to limit waste. Reservations are serialized by the relation extension lock,
- *		so no two callers race for the same row.
+ *		so no two callers race for the same row. *freedXid is set to the range's
+ *		freeing transaction: the horizon knows only the primary's snapshots, so the
+ *		caller WAL-logs it as a conflict horizon for standby snapshots (#2440).
+ *
+ *		The gate is GlobalVisCheckRemovableFullXid on dataRel, the table whose
+ *		storage this is, as btree's recycle test is (nbtpage.c): it compares full
+ *		xids and widens nothing (#2445). As there, the caller must have called
+ *		GetOldestNonRemovableTransactionId(dataRel) first, or a newly removable
+ *		xid may not be recognized.
  */
 bool
-PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
-						  TransactionId oldestXmin, uint64 *fileOffset)
+PgColumnarAllocateFreeSpace(Relation dataRel, uint64 storageId, uint64 dataLength,
+						  uint64 *fileOffset, FullTransactionId *freedXid)
 {
+	FullTransactionId next = ReadNextFullTransactionId();
 	Oid			scanIdx;
 	Relation	rel = open_columnar_table("free_space", RowExclusiveLock);
 	TupleDesc	td = RelationGetDescr(rel);
@@ -1170,7 +1271,7 @@ PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
 	bool		found = false;
 	uint64		bestOff = 0;
 	uint64		bestLen = 0;
-	TransactionId bestXid = InvalidTransactionId;
+	FullTransactionId bestXid = InvalidFullTransactionId;
 	ItemPointerData bestTid;
 
 	ItemPointerSetInvalid(&bestTid);
@@ -1184,14 +1285,12 @@ PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
 		bool		isnull;
 		uint64		len = (uint64) DatumGetInt64(
 			heap_getattr(tuple, Anum_free_space_byte_length, td, &isnull));
-		TransactionId fxid = (TransactionId) DatumGetInt64(
-			heap_getattr(tuple, Anum_free_space_freed_xid, td, &isnull));
+		FullTransactionId fxid = free_space_freed_xid(tuple, td, next);
 
 		if (len < dataLength)
 			continue;
 		/* not reusable until every live snapshot has passed the freeing xid */
-		if (TransactionIdIsNormal(fxid) &&
-			!TransactionIdPrecedes(fxid, oldestXmin))
+		if (!GlobalVisCheckRemovableFullXid(dataRel, fxid))
 			continue;
 		if (!found || len < bestLen)
 		{
@@ -1209,6 +1308,7 @@ PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
 	{
 		CatalogTupleDelete(rel, &bestTid);
 		*fileOffset = bestOff;
+		*freedXid = bestXid;
 
 		/*
 		 * Split: the reservation consumes a whole number of pages (allocLen), so
@@ -1374,11 +1474,22 @@ PgColumnarCheckFreeSpaceNoOverlap(uint64 storageId)
  *		still see the group and read those bytes, so truncating them would fault
  *		that reader. Only when every trailing free range is behind the horizon is
  *		the tail safe to drop.
+ *
+ *		*newestFreedXid is raised to the newest freeing transaction among those
+ *		trailing ranges, compared as full xids, and left alone when there is none.
+ *		The horizon knows only the primary's snapshots, so the caller WAL-logs it
+ *		as a conflict horizon for standby snapshots before dropping the tail
+ *		(#2440).
+ *
+ *		The gate is GlobalVisCheckRemovableFullXid on dataRel, as in
+ *		PgColumnarAllocateFreeSpace, and the caller must likewise have called
+ *		GetOldestNonRemovableTransactionId(dataRel) before the checks (#2445).
  */
 bool
-PgColumnarTrailingFreeSpaceSafe(uint64 storageId, uint64 liveEnd,
-							  TransactionId oldestXmin)
+PgColumnarTrailingFreeSpaceSafe(Relation dataRel, uint64 storageId, uint64 liveEnd,
+							  FullTransactionId *newestFreedXid)
 {
+	FullTransactionId next = ReadNextFullTransactionId();
 	Oid			scanIdx;
 	Relation	rel = open_columnar_table("free_space", AccessShareLock);
 	TupleDesc	td = RelationGetDescr(rel);
@@ -1397,17 +1508,17 @@ PgColumnarTrailingFreeSpaceSafe(uint64 storageId, uint64 liveEnd,
 		bool		isnull;
 		uint64		off = (uint64) DatumGetInt64(
 			heap_getattr(tuple, Anum_free_space_file_offset, td, &isnull));
-		TransactionId fxid = (TransactionId) DatumGetInt64(
-			heap_getattr(tuple, Anum_free_space_freed_xid, td, &isnull));
+		FullTransactionId fxid = free_space_freed_xid(tuple, td, next);
 
 		if (off < liveEnd)
 			continue;
-		if (TransactionIdIsNormal(fxid) &&
-			!TransactionIdPrecedes(fxid, oldestXmin))
+		if (!GlobalVisCheckRemovableFullXid(dataRel, fxid))
 		{
 			safe = false;
 			break;
 		}
+		if (FullTransactionIdFollows(fxid, *newestFreedXid))
+			*newestFreedXid = fxid;
 	}
 	systable_endscan(scan);
 	UnregisterSnapshot(snap);
@@ -1700,6 +1811,12 @@ PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId, Snapshot snaps
 		Datum		bitmapDatum;
 
 		rm->groupNumber = stripeId;
+		/*
+		 * HeapTupleSatisfiesDirty judged this tuple just now and left its
+		 * in-progress inserter in the snapshot; the next tuple resets it (#2390).
+		 */
+		if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
+			rm->dirtyXmin = snapshot->xmin;
 		rm->deletedCount = DatumGetInt32(
 			heap_getattr(tuple, Anum_delete_vector_deleted_count, tupdesc, &isnull));
 
@@ -2374,6 +2491,15 @@ PgColumnarDeleteMetadata(uint64 storageId)
 	 * PG18). Reset here so the memo's correctness does not depend on it.
 	 */
 	PgColumnarGroupMemoReset(true);
+
+	/*
+	 * The decoded-group cache is scoped to the top-level statement, not to the
+	 * command (#2369), so no command id masks a stale hit for it either. After
+	 * the TRUNCATE path's wipe the metapage hands out the same group numbers,
+	 * row numbers and offsets again, and a group of the same shape would match
+	 * an entry decoded from the old one.
+	 */
+	PgColumnarFetchCacheInvalidate();
 }
 
 /*
@@ -3624,6 +3750,91 @@ PgColumnarFullXid(TransactionId xid)
 									(int64) (int32) (xid - nextXid));
 }
 
+/*
+ * PgColumnarRowGroupXmins
+ *		Every row group of storageId that `snapshot` sees, sorted by first row,
+ *		each with the xmin its rows report as a system column (#2101). That is
+ *		the group's source_xmin when one is set: the newest xmin among the rows
+ *		a rewrite copied (#2166), or the writer of a kept flush's rows (#1360).
+ *		Else it is the group row's own raw xmin: the
+ *		transaction, or subtransaction, whose statement flushed the group. Raw,
+ *		as heap reports a frozen tuple's xmin.
+ *
+ *		The snapshot is the scan's, never the catalog snapshot: a REPEATABLE READ
+ *		scan that began before a rewrite reads its rows from the old groups, and
+ *		must find the old groups' xmins (#2319's lesson). A snapshot that is not
+ *		MVCC could see a retired group and its successor both; the active
+ *		snapshot answers then, or the catalog snapshot when none is active. The
+ *		snapshot must be registered or active (heapam asserts it): the scan's
+ *		is. With ownOnly, only the groups this transaction's own row_group rows
+ *		describe, read under SnapshotSelf. Returns the count; *out is allocated
+ *		in cxt.
+ */
+static int
+group_xmin_cmp(const void *a, const void *b)
+{
+	uint64		x = ((const PgColumnarGroupXmin *) a)->firstRow;
+	uint64		y = ((const PgColumnarGroupXmin *) b)->firstRow;
+
+	return x < y ? -1 : x > y ? 1 : 0;
+}
+
+int
+PgColumnarRowGroupXmins(uint64 storageId, Snapshot snapshot, bool ownOnly,
+						MemoryContext cxt, PgColumnarGroupXmin **out)
+{
+	Relation	rel = open_columnar_table("row_group", AccessShareLock);
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	Oid			rgIdx = pgcolumnar_index_oid("row_group_pkey");
+	int			n = 0;
+	int			cap = 16;
+	PgColumnarGroupXmin *g = MemoryContextAlloc(cxt, sizeof(PgColumnarGroupXmin) * cap);
+
+	/*
+	 * ownOnly: this transaction's own groups, under SnapshotSelf, so a group
+	 * flushed under the current command counts (OffgridwithJD's B2). Only rows
+	 * this transaction wrote can be in them, so their xmin is exactly heap's.
+	 */
+	if (ownOnly)
+		snapshot = SnapshotSelf;
+	/* NULL: systable_beginscan registers the catalog snapshot for the scan */
+	else if (snapshot == NULL || !IsMVCCSnapshot(snapshot))
+		snapshot = ActiveSnapshotSet() ? GetActiveSnapshot() : NULL;
+	ScanKeyInit(&key[0], Anum_row_group_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		d;
+
+		if (ownOnly &&
+			!TransactionIdIsCurrentTransactionId(HeapTupleHeaderGetRawXmin(tuple->t_data)))
+			continue;
+		if (n == cap)
+		{
+			cap *= 2;
+			g = repalloc(g, sizeof(PgColumnarGroupXmin) * cap);
+		}
+		g[n].firstRow = (uint64) DatumGetInt64(
+			heap_getattr(tuple, Anum_row_group_first_row_number, tupdesc, &isnull));
+		g[n].rowCount = (uint64) DatumGetInt64(
+			heap_getattr(tuple, Anum_row_group_row_count, tupdesc, &isnull));
+		d = heap_getattr(tuple, Anum_row_group_source_xmin, tupdesc, &isnull);
+		g[n].xmin = isnull ? HeapTupleHeaderGetRawXmin(tuple->t_data)
+			: XidFromFullTransactionId(DatumGetFullTransactionId(d));
+		n++;
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	qsort(g, n, sizeof(PgColumnarGroupXmin), group_xmin_cmp);
+	*out = g;
+	return n;
+}
+
 /* a row_group tuple's own source: its source_xmin, else its xmin (#2166) */
 static FullTransactionId
 row_group_tuple_source(HeapTuple tuple, TupleDesc tupdesc)
@@ -3642,8 +3853,9 @@ row_group_tuple_source(HeapTuple tuple, TupleDesc tupdesc)
 
 /*
  * PgColumnarGroupsSourceXmin
- *		The newest source among `groups` (#2166): for each, its source_xmin when a
- *		rewrite wrote it, else the xmin of its row_group row, a frozen one counting
+ *		The newest source among `groups` (#2166): for each, its source_xmin when
+ *		one is set (by a rewrite, or by a kept flush, #1360), else the xmin of
+ *		its row_group row, a frozen one counting
  *		as older than any snapshot. Read under SnapshotSelf, so this transaction's
  *		own groups count with this transaction's xids, the newest there can be.
  */
@@ -3680,8 +3892,26 @@ PgColumnarGroupsSourceXmin(uint64 storageId, const uint64 *groups, int nGroups)
 	return newest;
 }
 
+/*
+ * PgColumnarInsertRowGroupRow
+ *		Insert the row_group row of a group just written. writerXid is the
+ *		(sub)transaction whose appends filled the buffer, or invalid when not
+ *		known. A buffer never holds rows of two subtransactions.
+ *
+ *		source_xmin is set when the rows' writer is not the transaction that
+ *		inserts this row, so that the rows' xmin (#2101) is still their writer:
+ *		- an online rewrite (#2166) records the newest xmin among the rows it
+ *		  copied;
+ *		- a kept flush (#1360) runs under a child subtransaction, such as an
+ *		  EXCEPTION block in a trigger that reads the table, so this row's own
+ *		  xmin is the block's. It records the writer's id (OffgridwithJD's B4
+ *		  on #2354). That cannot change pgcolumnar_moved_row_visible's answer:
+ *		  the writer and the block commit together, so no snapshot sees one
+ *		  committed and not the other, and a source that does not precede the
+ *		  snapshot's xmin answers no, as the group's own xmin would.
+ */
 void
-PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg)
+PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg, TransactionId writerXid)
 {
 	Relation	rel = open_columnar_table("row_group", RowExclusiveLock);
 	TupleDesc	tupdesc = RelationGetDescr(rel);
@@ -3702,6 +3932,10 @@ PgColumnarInsertRowGroupRow(const NativeRowGroupMetadata *rg)
 		FullTransactionIdEquals(rewriteStamp.xact, GetTopFullTransactionIdIfAny()))
 		values[Anum_row_group_source_xmin - 1] =
 			FullTransactionIdGetDatum(rewriteStamp.sourceXmin);
+	else if (TransactionIdIsNormal(writerXid) &&
+			 !TransactionIdEquals(writerXid, GetCurrentTransactionIdIfAny()))
+		values[Anum_row_group_source_xmin - 1] =
+			FullTransactionIdGetDatum(PgColumnarFullXid(writerXid));
 	else
 		nulls[Anum_row_group_source_xmin - 1] = true;
 
@@ -4220,8 +4454,12 @@ PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
 	 * never runs, and the uninitialised out-fields are read as a phantom xact to
 	 * wait on. pgcolumnar_index_fetch_tuple() now resets those fields before the
 	 * fetch, the way HeapTupleSatisfiesDirty() does for a heap row, so the index
-	 * scan is safe: an in-progress group still sets xmin here and the check waits
-	 * on the real inserter.
+	 * scan is safe.
+	 *
+	 * The scan judges EVERY group of the storage, and each judgement overwrites
+	 * the snapshot's xmin/xmax, so what is left there afterwards belongs to the
+	 * last group read, whoever wrote it. Each group records its own pair below,
+	 * and pgcolumnar_fetch_row reports the pair of the row it fetched (#2390).
 	 */
 	scan = systable_beginscan(rel, rgIdx, OidIsValid(rgIdx), snapshot, 1, key);
 	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
@@ -4230,6 +4468,17 @@ PgColumnarReadRowGroupList(uint64 storageId, Snapshot snapshot)
 		bool		isnull;
 
 		rg->storageId = storageId;
+		/*
+		 * Under a dirty snapshot, HeapTupleSatisfiesDirty has just judged this
+		 * tuple and left in the snapshot the transactions still inserting and
+		 * deleting it. The next tuple resets them, so they are this group's
+		 * alone only now (#2390).
+		 */
+		if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
+		{
+			rg->dirtyXmin = snapshot->xmin;
+			rg->dirtyXmax = snapshot->xmax;
+		}
 		rg->groupNumber = (uint64) DatumGetInt64(
 			heap_getattr(tuple, Anum_row_group_group_number, tupdesc, &isnull));
 		rg->fileOffset = (uint64) DatumGetInt64(
@@ -5265,15 +5514,15 @@ PgColumnarDeleteOptions(Oid relid)
 
 /*
  * PgColumnarForgetRollup
- *		Delete a dropped rollup view's rows from pgcolumnar.rollup and
- *		pgcolumnar.rollup_group (#1376). Both are keyed by the view's OID in their
- *		first column. Before this, DROP VIEW left both behind, keyed to a dead OID
+ *		Delete a dropped rollup view's rows from pgcolumnar.rollup,
+ *		pgcolumnar.rollup_group (#1376) and pgcolumnar.rollup_leaf (#2112). All
+ *		are keyed by the view's OID in their first column. Before this, DROP VIEW left both behind, keyed to a dead OID
  *		that nothing could reach.
  */
 void
 PgColumnarForgetRollup(Oid viewOid)
 {
-	static const char *const catalogs[] = {"rollup", "rollup_group"};
+	static const char *const catalogs[] = {"rollup", "rollup_group", "rollup_leaf"};
 	int			i;
 
 	for (i = 0; i < lengthof(catalogs); i++)

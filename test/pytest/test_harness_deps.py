@@ -67,6 +67,15 @@ NO_CLUSTER = [
     # bench/cb_guards.sh through bash, with a stand-in pg_config: no cluster, no driver.
     "test_bench_guards.py",
     "test_build_refusal.py",
+    # #2383 review, B2: reads ci.yml as text to hold the two PG 18 steps that build
+    # without libbrotlidec. No cluster, no driver.
+    "test_ci_builds_without_brotli.py",
+    # #2385: reads ci.yml as text to hold the four PG 18 steps that build without
+    # libzstd or liblz4. No cluster, no driver.
+    "test_ci_builds_without_zstd_lz4.py",
+    # #2389: reads ci.yml as text to hold the two PG 18 steps that build without zlib.
+    # No cluster, no driver.
+    "test_ci_builds_without_zlib.py",
     "test_docs_cover_the_corpus.py",
     "test_guards_pinned.py",
     "test_layer.py",
@@ -1151,6 +1160,25 @@ def test_both_pytest_jobs_assert_how_many_tests_they_collected(expect):
                         f"the {job_name} job reads the number from the tracked file")
         expect.at_least(code.count('test -n "$WANT"'), 1,
                         f"the {job_name} job guards the read, because an empty value would fail open")
+
+
+def test_both_cluster_jobs_set_pgc_skip_timing(expect):
+    """A pytest twin's wall-clock ratio honours PGC_SKIP_TIMING, and that is dead unless
+    the job running it sets the flag (#2370).
+
+    The suites jobs set it inline on their `run_all_versions.sh` command, so "both
+    workflows set PGC_SKIP_TIMING" was true and the pytest-cluster jobs still ran every
+    ratio: test_native_fetch_position.py failed a nightly at 1.82 against 1.8 on a tree
+    that measures 1.02-1.16 on an idle machine. A twin that reads the flag where no job
+    sets it is a switch wired to nothing, and its skip would never be seen in CI.
+
+    BOTH WORKFLOWS, each in the job's own code, for the reason the arm above gives.
+    """
+    for wf in ("ci.yml", "nightly.yml"):
+        text = (HERE.parent.parent / ".github" / "workflows" / wf).read_text()
+        code = "\n".join(_code_lines(_ci_job(text, "pytest-cluster")))
+        expect.at_least(code.count("export PGC_SKIP_TIMING=1"), 1,
+                        f"{wf}'s pytest-cluster job exports PGC_SKIP_TIMING=1")
 
 
 # A TRACKED KEY-VALUE FILE MUST NOT REPEAT A KEY, and the arm above could not see one.

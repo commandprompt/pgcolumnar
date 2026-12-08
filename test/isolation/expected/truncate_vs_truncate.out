@@ -1,6 +1,7 @@
-Parsed test spec with 2 sessions
+Parsed test spec with 3 sessions
 
-starting permutation: o_prep o_begin o_trunc t_trunc o_commit
+starting permutation: q_wait o_prep o_begin o_trunc t_trunc o_commit
+step q_wait: CALL iso_wait_quiet();
 step o_prep: SET pgcolumnar.enable_end_truncation = on; SELECT pgcolumnar.compact('iso');
 compact
 -------

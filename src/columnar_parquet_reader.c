@@ -90,13 +90,10 @@
 #include "utils/typcache.h"
 #include "utils/uuid.h"
 
-#ifdef HAVE_LIBZ
-#include <zlib.h>
-#endif
-#ifdef HAVE_LIBZSTD
+#ifdef PGC_HAVE_ZSTD
 #include <zstd.h>
 #endif
-#ifdef HAVE_LIBLZ4
+#ifdef PGC_HAVE_LZ4
 #include <lz4.h>
 #endif
 
@@ -4257,8 +4254,11 @@ typedef enum
 {
 	IMP_SCALAR,
 	IMP_LIST,
-	IMP_STRUCT
+	IMP_STRUCT,
+	IMP_NESTED					/* an Iceberg struct, list or map column (#2118) */
 }			ImpKind;
+
+struct NestNode;
 
 /* one primitive leaf column: decoding plan + decoded entry stream + cursors */
 typedef struct ImpLeaf
@@ -4294,6 +4294,10 @@ typedef struct ImpTop
 	int			nullDef;		/* present_def of the struct the composite
 								 * stands for: a field def below it means
 								 * that struct, or a parent, is NULL */
+	/* IMP_NESTED: the bind tree, and every leaf it decodes (not a range) */
+	struct NestNode *nest;
+	int		   *nestLeaf;
+	int			nNestLeaf;
 }			ImpTop;
 
 /*
@@ -4796,6 +4800,12 @@ build_imp_targets(TupleDesc tupdesc, PqFile *pf, const char *path,
 	return tops;
 }
 
+static bool nest_bind_column(PqFile *pf, const char *path, ImpLeaf *leaves,
+							 const PgColumnarNestSpec *sp,
+							 const char *const *nm_names, const int *nm_ids,
+							 int nm_count, const char *caller, void **treep,
+							 ImpTop *t);
+
 /*
  * Bind a tuple descriptor to a Parquet file by FIELD ID rather than by position
  * (#388 phase 3c). Each output attribute i is bound to the file leaf whose
@@ -4824,8 +4834,10 @@ build_imp_targets_by_field_id(TupleDesc tupdesc, PqFile *pf, const char *path,
 							  const int *field_ids, int nfield,
 							  const char *const *nm_names, const int *nm_ids,
 							  int nm_count, bool missing_as_null,
+							  const PgColumnarNestSpec *const *nested,
 							  ImpLeaf **pleaves, int *ntops, const char *caller)
 {
+	void	   *ntree = NULL;	/* the file's tree, for nested columns (#2118) */
 	int			natts = tupdesc->natts;
 	ImpTop	   *tops = palloc0(sizeof(ImpTop) * Max(natts, 1));
 	ImpLeaf    *leaves = palloc0(sizeof(ImpLeaf) * Max(pf->ncols, 1));
@@ -4914,6 +4926,24 @@ build_imp_targets_by_field_id(TupleDesc tupdesc, PqFile *pf, const char *path,
 			continue;
 		req = field_ids[fi++];
 		typid = att->atttypid;
+
+		/*
+		 * A struct, list or map column the Iceberg side has bound (#2118). One
+		 * that binds nothing in this file reads NULL, as an absent primitive
+		 * does; an UNREAD one is never assembled (the scan does not read it).
+		 */
+		if (nested != NULL && nested[fi - 1] != NULL)
+		{
+			if (nested[fi - 1]->kind != PGC_NEST_UNREAD &&
+				nest_bind_column(pf, path, leaves, nested[fi - 1],
+								 nm_names, nm_ids, nm_count, caller, &ntree,
+								 &tops[nt]))
+			{
+				tops[nt].attno = i;
+				nt++;
+			}
+			continue;
+		}
 
 		if (OidIsValid(get_element_type(typid)) || type_is_rowtype(typid))
 			ereport(ERROR,
@@ -6631,7 +6661,8 @@ typedef struct PqInsertSinkArg
 {
 	Relation	rel;
 	CommandId	cid;
-	PgColumnarIndexInsertState *indexes;	/* NULL when the table has none */
+	PgColumnarImportState *ins; /* COPY FROM's INSERT path (#2364, #2367) */
+	int64		stored;			/* rows written: a BEFORE trigger may skip one */
 }			PqInsertSinkArg;
 
 static void
@@ -6639,19 +6670,14 @@ pq_insert_sink(TupleTableSlot *slot, void *arg)
 {
 	PqInsertSinkArg *a = (PqInsertSinkArg *) arg;
 
-	table_tuple_insert(a->rel, slot, a->cid, 0, NULL);
-
 	/*
-	 * table_tuple_insert writes the row and nothing else: index maintenance is
-	 * the executor's job, and there is no executor here. Without this the
-	 * imported rows are invisible to every index scan and a unique index accepts
-	 * duplicates (issue #153). tts_tid carries the row number the insert
-	 * assigned.
+	 * What COPY FROM does with the row (#2364, #2367): the BEFORE ROW triggers,
+	 * the stored generated columns and the constraints, then the write, the
+	 * index entries (#153) and the AFTER ROW triggers and foreign key checks.
+	 * table_tuple_insert alone does only the write.
 	 */
-	if (a->indexes != NULL)
-		PgColumnarIndexInsertRow(a->indexes, a->rel, slot->tts_values,
-							   slot->tts_isnull,
-							   PgColumnarItemPointerToRowNumber(&slot->tts_tid));
+	if (PgColumnarImportRow(a->ins, a->rel, slot, a->cid))
+		a->stored++;
 }
 
 static void
@@ -6695,6 +6721,721 @@ pq_require_entry(const ImpLeaf *l)
 						   (long) l->ei, (long) l->nEntries)));
 }
 
+/* -------------------------------------------------------------------------
+ * Iceberg nested columns (#2118). A struct reads into a composite, a list into a
+ * one-dimensional array and a map into an array of a (key, value) composite,
+ * with at most one repeated level on any leaf's path. The Iceberg side has
+ * already checked each declaration against the current schema and refused the
+ * shapes left out (PgColumnarNestSpec). Here each node is resolved in one data
+ * file by its field id, and each row is assembled from the leaves' Dremel
+ * levels. Whether a group is NULL, present, or (for a list or map) present and
+ * empty comes from the file's own levels only, never from the Iceberg required
+ * flags and never from a node's depth.
+ * ------------------------------------------------------------------------- */
+typedef struct NestNode
+{
+	PgColumnarNestKind kind;
+	const char *path;			/* the column path, for messages */
+	int			leaf;			/* PRIM: index into leaves[] */
+	int			presentDef;		/* STRUCT: present at a def at or above this.
+								 * LIST/MAP: not NULL at a def at or above it */
+	int			elemDef;		/* LIST/MAP: an element exists at or above it */
+	TupleDesc	desc;			/* STRUCT, and a MAP's entry composite */
+	struct NestNode **child;	/* STRUCT: per attribute, NULL = reads NULL */
+	struct NestNode *elem;		/* LIST: the element. MAP: the entry STRUCT */
+	Oid			elemtype;		/* LIST/MAP: the array's element type */
+	int16		elemlen;
+	bool		elembyval;
+	char		elemalign;
+	int			witness;		/* STRUCT: a leaf decoded for its levels only,
+								 * when no attribute binds a leaf; else -1 */
+	int		   *lv;				/* every decoded leaf under this node */
+	int			nlv;
+} NestNode;
+
+/* the file's schema tree as child lists, built once per file */
+typedef struct NestTree
+{
+	PqFile	   *pf;
+	const char *path;			/* the data file, for messages */
+	int		   *kidOff;			/* [nelems + 1] into kids */
+	int		   *kids;
+	int		   *firstLeaf;		/* [nelems] first leaf under the element, or -1 */
+	int		   *nLeaves;		/* [nelems] leaves under it (consecutive) */
+	ImpLeaf    *leaves;
+	bool	   *used;			/* [ncols] leaf already bound */
+	const char *caller;
+} NestTree;
+
+static void
+nest_tree_build(NestTree *nt, PqFile *pf, const char *path, ImpLeaf *leaves,
+				const char *caller)
+{
+	int			n = Max(pf->nelems, 1);
+	int		   *cnt = palloc0(sizeof(int) * (n + 1));
+	int			j;
+	int			i;
+
+	nt->pf = pf;
+	nt->path = path;
+	nt->leaves = leaves;
+	nt->caller = caller;
+	nt->kidOff = palloc0(sizeof(int) * (n + 1));
+	nt->kids = palloc(sizeof(int) * n);
+	nt->firstLeaf = palloc(sizeof(int) * n);
+	nt->nLeaves = palloc0(sizeof(int) * n);
+	nt->used = palloc0(sizeof(bool) * Max(pf->ncols, 1));
+	for (j = 1; j < pf->nelems; j++)
+		if (pf->elems[j].parent >= 0 && pf->elems[j].parent < pf->nelems)
+			nt->kidOff[pf->elems[j].parent + 1]++;
+	for (j = 0; j < pf->nelems; j++)
+		nt->kidOff[j + 1] += nt->kidOff[j];
+	for (j = 1; j < pf->nelems; j++)
+	{
+		int			p = pf->elems[j].parent;
+
+		if (p >= 0 && p < pf->nelems)
+			nt->kids[nt->kidOff[p] + cnt[p]++] = j;
+	}
+	for (j = 0; j < pf->nelems; j++)
+		nt->firstLeaf[j] = -1;
+	for (i = 0; i < pf->ncols; i++)
+	{
+		int			x = (int) (pf->leaves[i].sc - pf->elems);
+
+		/* stop at the root, as pq_struct_of_leaves does (#2218) */
+		for (; x > 0; x = pf->elems[x].parent)
+		{
+			if (nt->firstLeaf[x] < 0)
+				nt->firstLeaf[x] = i;
+			nt->nLeaves[x]++;
+		}
+	}
+	pfree(cnt);
+}
+
+/*
+ * The child of group g carrying field id fid, or -1. Two children carrying it
+ * is 42702, as at top level: binding either would be a guess.
+ */
+static int
+nest_child_by_id(NestTree *nt, int g, int fid, const char *what)
+{
+	int			found = -1;
+	int			k;
+
+	for (k = nt->kidOff[g]; k < nt->kidOff[g + 1]; k++)
+	{
+		int			c = nt->kids[k];
+
+		if (nt->pf->elems[c].field_id == fid)
+		{
+			if (found >= 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_AMBIGUOUS_COLUMN),
+						 errmsg("field id %d of %s is not unique among the Parquet group's children",
+								fid, what),
+						 errdetail("The mismatched file is \"%s\".", nt->path)));
+			found = c;
+		}
+	}
+	return found;
+}
+
+static int
+nest_nkids(NestTree *nt, int g)
+{
+	return nt->kidOff[g + 1] - nt->kidOff[g];
+}
+
+static int
+nest_leaf_of(NestTree *nt, int e)
+{
+	return (nt->pf->elems[e].num_children == 0) ? nt->firstLeaf[e] : -1;
+}
+
+static void
+nest_lv_add(NestNode *n, const int *lv, int nlv)
+{
+	if (nlv <= 0)
+		return;
+	n->lv = (n->lv == NULL) ? palloc(sizeof(int) * nlv)
+		: repalloc(n->lv, sizeof(int) * (n->nlv + nlv));
+	memcpy(n->lv + n->nlv, lv, sizeof(int) * nlv);
+	n->nlv += nlv;
+}
+
+/* bind leaf li for decoding as typid, the way a top-level field-id column is */
+static void
+nest_bind_leaf(NestTree *nt, int li, Oid typid, int32 typmod, const char *npath)
+{
+	PqFile	   *pf = nt->pf;
+	const PqSchemaCol *sc = pf->leaves[li].sc;
+	ImpLeaf    *l = &nt->leaves[li];
+	int			want = pq_want_phys_for(typid, sc);
+
+	if (nt->used[li])
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("a Parquet column is bound twice while reading nested field \"%s\"",
+						npath),
+				 errdetail("The data file is \"%s\".", nt->path)));
+	if (want < 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("nested field \"%s\" has type %s, which %s does not support",
+						npath, format_type_be(typid), nt->caller),
+				 errdetail("The mismatched file is \"%s\".", nt->path)));
+	if (pq_field_id_widens(sc, typid))
+		want = sc->phys_type;
+	if (sc->phys_type != want)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATATYPE_MISMATCH),
+				 errmsg("the Parquet column of nested field \"%s\" has a physical type incompatible with %s",
+						npath, format_type_be(typid)),
+				 errdetail("The mismatched file is \"%s\".", nt->path)));
+	l->plan.typid = typid;
+	get_typlenbyval(typid, &l->plan.typlen, &l->plan.typbyval);
+	l->plan.expect_phys = want;
+	pq_plan_bind_schema(&l->plan, sc);
+	pq_plan_set_typmod(&l->plan, typmod, sc);
+	l->max_def = pf->leaves[li].max_def;
+	l->max_rep = pf->leaves[li].max_rep;
+	l->rep_def = pf->leaves[li].rep_def;
+	nt->used[li] = true;
+}
+
+/*
+ * A leaf decoded only for its levels (a witness, D4): the type the file's own
+ * annotation maps to, whose values are never returned.
+ */
+static void
+nest_bind_witness(NestTree *nt, int li, const char *npath)
+{
+	const PqSchemaCol *sc = nt->pf->leaves[li].sc;
+	Oid			typid = InvalidOid;
+	int32		typmod = -1;
+
+	if (!pq_leaf_to_pgtype(sc, &typid, &typmod) ||
+		pq_want_phys_for(typid, sc) != sc->phys_type)
+	{
+		if (sc->phys_type == PQ_BYTE_ARRAY || sc->phys_type == PQ_FIXED_LEN_BYTE_ARRAY)
+			typid = BYTEAOID;
+		else if (sc->phys_type == PQ_INT32)
+			typid = INT4OID;
+		else if (sc->phys_type == PQ_INT64)
+			typid = INT8OID;
+		else
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("cannot tell from the file whether nested field \"%s\" is NULL",
+							npath),
+					 errdetail("None of its declared fields is in the file \"%s\", and the column read for its levels has an unsupported type.",
+							   nt->path)));
+	}
+	nest_bind_leaf(nt, li, typid, -1, npath);
+}
+
+static NestNode *nest_bind_node(NestTree *nt, const PgColumnarNestSpec *sp, int e);
+
+#define NEST_KIND_FAIL(sp, what) \
+	ereport(ERROR, (errcode(ERRCODE_DATATYPE_MISMATCH), \
+					errmsg("the Parquet column of nested field \"%s\" is not a %s, as the Iceberg schema says", \
+						   (sp)->path, (what)), \
+					errdetail("The mismatched file is \"%s\".", nt->path)))
+
+/*
+ * The repeated group of a list or map at element e, checking the shape: a
+ * group that is not itself repeated, holding exactly one repeated group. A
+ * repeated column or group in the list's own place, or a repeated element, is
+ * the legacy two-level encoding (0A000, Q3): Iceberg writers never emit it.
+ */
+static int
+nest_repeated_child(NestTree *nt, const PgColumnarNestSpec *sp, int e, int elemId)
+{
+	PqSchemaCol *g = &nt->pf->elems[e];
+	int			r;
+
+	if (g->repetition == 2 ||
+		(g->num_children == 1 && nt->pf->elems[nt->kids[nt->kidOff[e]]].repetition == 2 &&
+		 sp->kind == PGC_NEST_LIST &&
+		 (nt->pf->elems[nt->kids[nt->kidOff[e]]].num_children == 0 ||
+		  (elemId >= 0 && nt->pf->elems[nt->kids[nt->kidOff[e]]].field_id == elemId))))
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("nested field \"%s\" is a legacy two-level list in a data file; only the three-level list encoding can be read",
+						sp->path),
+				 errdetail("The data file is \"%s\".", nt->path)));
+	if (g->num_children != 1)
+		NEST_KIND_FAIL(sp, sp->kind == PGC_NEST_MAP ? "map" : "list");
+	r = nt->kids[nt->kidOff[e]];
+	if (nt->pf->elems[r].repetition != 2 || nt->pf->elems[r].num_children <= 0)
+		NEST_KIND_FAIL(sp, sp->kind == PGC_NEST_MAP ? "map" : "list");
+	return r;
+}
+
+static NestNode *
+nest_bind_node(NestTree *nt, const PgColumnarNestSpec *sp, int e)
+{
+	PqFile	   *pf = nt->pf;
+	PqSchemaCol *g = &pf->elems[e];
+	NestNode   *n = palloc0(sizeof(NestNode));
+
+	check_stack_depth();
+	n->kind = sp->kind;
+	n->path = sp->path;
+	n->witness = -1;
+	n->leaf = -1;
+
+	switch (sp->kind)
+	{
+		case PGC_NEST_PRIM:
+			{
+				int			li = nest_leaf_of(nt, e);
+
+				if (li < 0 || g->repetition == 2)
+					NEST_KIND_FAIL(sp, "primitive");
+				nest_bind_leaf(nt, li, sp->typid, sp->typmod, sp->path);
+				n->leaf = li;
+				nest_lv_add(n, &li, 1);
+				break;
+			}
+		case PGC_NEST_STRUCT:
+			{
+				TupleDesc	td;
+				int			a;
+
+				if (g->num_children <= 0 || g->repetition == 2)
+					NEST_KIND_FAIL(sp, "struct");
+				td = lookup_rowtype_tupdesc(sp->typid, sp->typmod);
+				n->desc = CreateTupleDescCopy(td);
+				ReleaseTupleDesc(td);
+				n->presentDef = g->present_def;
+				n->child = palloc0(sizeof(NestNode *) * Max(n->desc->natts, 1));
+				for (a = 0; a < n->desc->natts && a < sp->nchild; a++)
+				{
+					const PgColumnarNestSpec *cs = sp->child[a];
+					int			c;
+
+					if (cs == NULL)
+						continue;
+					c = nest_child_by_id(nt, e, cs->field_id, cs->path);
+					if (c < 0)
+						continue;	/* added after this file: NULL (D8) */
+					n->child[a] = nest_bind_node(nt, cs, c);
+					nest_lv_add(n, n->child[a]->lv, n->child[a]->nlv);
+				}
+
+				/*
+				 * No declared field is in this file: one leaf under the group says
+				 * when the struct is NULL (D4). Its first entry in a row carries
+				 * the struct's presence; the row's other entries are skipped by
+				 * rep, never read as more rows.
+				 */
+				if (n->nlv == 0)
+				{
+					if (nt->firstLeaf[e] < 0)
+						NEST_KIND_FAIL(sp, "struct");
+					n->witness = nt->firstLeaf[e];
+					nest_bind_witness(nt, n->witness, sp->path);
+					nest_lv_add(n, &n->witness, 1);
+				}
+				break;
+			}
+		case PGC_NEST_LIST:
+			{
+				const PgColumnarNestSpec *es = sp->child[0];
+				int			r = nest_repeated_child(nt, sp, e, es->field_id);
+				int			el;
+
+				if (nest_nkids(nt, r) != 1)
+					NEST_KIND_FAIL(sp, "list");
+				el = nt->kids[nt->kidOff[r]];
+				if (pf->elems[el].field_id >= 0 && pf->elems[el].field_id != es->field_id)
+					NEST_KIND_FAIL(sp, "list");
+				n->presentDef = g->present_def;
+				n->elemDef = pf->elems[r].present_def;
+				n->elem = nest_bind_node(nt, es, el);
+				n->elemtype = get_element_type(sp->typid);
+				get_typlenbyvalalign(n->elemtype, &n->elemlen, &n->elembyval, &n->elemalign);
+				nest_lv_add(n, n->elem->lv, n->elem->nlv);
+				break;
+			}
+		case PGC_NEST_MAP:
+			{
+				const PgColumnarNestSpec *ks = sp->child[0];
+				const PgColumnarNestSpec *vs = sp->child[1];
+				int			r = nest_repeated_child(nt, sp, e, -1);
+				int			kc;
+				int			vc;
+				NestNode   *ent = palloc0(sizeof(NestNode));
+				TupleDesc	td;
+
+				if (nest_nkids(nt, r) != 2)
+					NEST_KIND_FAIL(sp, "map");
+				kc = nest_child_by_id(nt, r, ks->field_id, ks->path);
+				vc = nest_child_by_id(nt, r, vs->field_id, vs->path);
+				if (kc < 0 || vc < 0 || kc == vc)
+					NEST_KIND_FAIL(sp, "map");
+
+				/*
+				 * A map key is REQUIRED in Parquet's MAP layout (6c). An OPTIONAL
+				 * key breaks that rule whatever the declaration, and its levels
+				 * could hold a NULL key, which no map has: refuse the file before
+				 * any of its levels are read.
+				 */
+				if (pf->elems[kc].repetition != 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_DATA_CORRUPTED),
+							 errmsg("the key of map \"%s\" is not REQUIRED in the Parquet file",
+									sp->path),
+							 errdetail("The data file is \"%s\".", nt->path)));
+				n->presentDef = g->present_def;
+				n->elemDef = pf->elems[r].present_def;
+				n->elemtype = get_element_type(sp->typid);
+				get_typlenbyvalalign(n->elemtype, &n->elemlen, &n->elembyval, &n->elemalign);
+				ent->kind = PGC_NEST_STRUCT;
+				ent->path = sp->path;
+				ent->witness = -1;
+				ent->leaf = -1;
+				td = lookup_rowtype_tupdesc(n->elemtype, -1);
+				ent->desc = CreateTupleDescCopy(td);
+				ReleaseTupleDesc(td);
+				ent->presentDef = n->elemDef;
+				ent->child = palloc0(sizeof(NestNode *) * Max(ent->desc->natts, 1));
+				ent->child[sp->key_attno] = nest_bind_node(nt, ks, kc);
+				ent->child[sp->value_attno] = nest_bind_node(nt, vs, vc);
+				nest_lv_add(ent, ent->child[sp->key_attno]->lv, ent->child[sp->key_attno]->nlv);
+				nest_lv_add(ent, ent->child[sp->value_attno]->lv, ent->child[sp->value_attno]->nlv);
+				n->elem = ent;
+				nest_lv_add(n, ent->lv, ent->nlv);
+				break;
+			}
+		case PGC_NEST_UNREAD:
+			elog(ERROR, "an unread nested column reached the reader");
+	}
+	return n;
+}
+
+/*
+ * Bind one nested top-level column in this file (D7). Its group is found by
+ * the column's field id among the root's children. Absent, the column reads
+ * NULL (an added column), unless the file carries no ids and the name mapping
+ * names the column, which is a nested column in an id-less file: refused, since
+ * nested name mapping is out of scope. Returns NULL when there is nothing to
+ * bind.
+ */
+static NestNode *
+nest_bind_top(NestTree *nt, const PgColumnarNestSpec *sp,
+			  const char *const *nm_names, const int *nm_ids, int nm_count)
+{
+	PqFile	   *pf = nt->pf;
+	int			e = nest_child_by_id(nt, 0, sp->field_id, sp->path);
+	int			k;
+
+	if (e < 0)
+	{
+		for (k = 0; k < nm_count; k++)
+		{
+			int			j;
+
+			if (nm_ids[k] != sp->field_id)
+				continue;
+			for (j = nt->kidOff[0]; j < nt->kidOff[1]; j++)
+			{
+				PqSchemaCol *c = &pf->elems[nt->kids[j]];
+
+				if (c->field_id < 0 && c->name != NULL &&
+					strcmp(c->name, nm_names[k]) == 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+							 errmsg("nested column \"%s\" cannot be read from a data file without field ids",
+									sp->path),
+							 errdetail("The data file \"%s\" carries no field ids, and the name mapping binds only top-level primitive columns.",
+									   nt->path)));
+			}
+		}
+		return NULL;
+	}
+	return nest_bind_node(nt, sp, e);
+}
+
+/* ---- assembly ----------------------------------------------------------- */
+
+#define NEST_CORRUPT(n, ...) \
+	ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED), \
+					errmsg("Parquet file has inconsistent levels in nested column \"%s\"", (n)->path), \
+					errdetail(__VA_ARGS__)))
+
+/*
+ * Consume one unit of leaf li at repetition depth `depth`: one entry and every
+ * following entry that repeats below it. A present value advances the value
+ * cursor, so the leaf stays aligned whatever is skipped.
+ */
+static void
+nest_skip_unit(ImpLeaf *l, int depth)
+{
+	pq_require_entry(l);
+	do
+	{
+		if (l->defs[l->ei] == (uint32) l->max_def)
+			l->vi++;
+		l->ei++;
+	} while (l->ei < l->nEntries && l->reps[l->ei] > (uint32) depth);
+}
+
+/*
+ * Whether node n is present in the current entry, judged from its first leaf,
+ * with every other leaf under it required to agree (D10): siblings that
+ * disagree on a shared group's presence would assemble misaligned values.
+ */
+static bool
+nest_present(NestNode *n, ImpLeaf *leaves, int threshold)
+{
+	ImpLeaf    *l0 = &leaves[n->lv[0]];
+	bool		p;
+	int			k;
+
+	pq_require_entry(l0);
+	p = l0->defs[l0->ei] >= (uint32) threshold;
+	for (k = 1; k < n->nlv; k++)
+	{
+		ImpLeaf    *l = &leaves[n->lv[k]];
+
+		pq_require_entry(l);
+		if ((l->defs[l->ei] >= (uint32) threshold) != p)
+			NEST_CORRUPT(n, "Sibling Parquet columns \"%s\" and \"%s\" disagree on whether a group is NULL.",
+						 l0->plan.colname ? l0->plan.colname : "?",
+						 l->plan.colname ? l->plan.colname : "?");
+	}
+	return p;
+}
+
+static Datum nest_assemble(NestNode *n, ImpLeaf *leaves, int depth, bool coerce,
+						   bool *isnull);
+
+static Datum
+nest_assemble_list(NestNode *n, ImpLeaf *leaves, int depth, bool coerce,
+				   bool *isnull)
+{
+	ImpLeaf    *l0 = &leaves[n->lv[0]];
+	int64		cnt = 0;
+	int			k;
+	Datum	   *elems;
+	bool	   *enulls;
+	int			dims[1];
+	int			lbs[1] = {1};
+	int64		i;
+
+	if (!nest_present(n, leaves, n->elemDef))
+	{
+		/*
+		 * NULL, or present and empty (D4): one entry on each leaf, with no
+		 * element after it. A continuation here is an element of a list that is
+		 * NULL or empty (D10).
+		 */
+		bool		null = !nest_present(n, leaves, n->presentDef);
+
+		for (k = 0; k < n->nlv; k++)
+		{
+			ImpLeaf    *l = &leaves[n->lv[k]];
+			int64		at = l->ei;
+
+			nest_skip_unit(l, depth);
+			if (l->ei != at + 1)
+				NEST_CORRUPT(n, "Parquet column \"%s\" holds an element of a list that is NULL or empty (row group entry " INT64_FORMAT ").",
+							 l->plan.colname ? l->plan.colname : "?", at + 1);
+		}
+		*isnull = null;
+		return null ? (Datum) 0 : PointerGetDatum(construct_empty_array(n->elemtype));
+	}
+
+	/*
+	 * The row's elements: its first entry and every continuation (rep above
+	 * depth). Every leaf under the list must hold the same count, and every
+	 * continuation must be an element (def at or above elemDef): a continuation
+	 * below it is an element of a list that is NULL or empty (D10). The arrays
+	 * are sized by the elements counted here, which are entries actually decoded
+	 * (D11).
+	 */
+	do
+		cnt++;
+	while (l0->ei + cnt < l0->nEntries && l0->reps[l0->ei + cnt] > (uint32) depth);
+	for (k = 0; k < n->nlv; k++)
+	{
+		ImpLeaf    *l = &leaves[n->lv[k]];
+		int64		c = 0;
+
+		do
+		{
+			if (c > 0 && l->defs[l->ei + c] < (uint32) n->elemDef)
+				NEST_CORRUPT(n, "Parquet column \"%s\" continues a list below its element level (row group entry " INT64_FORMAT ").",
+							 l->plan.colname ? l->plan.colname : "?", l->ei + c + 1);
+			c++;
+		} while (l->ei + c < l->nEntries && l->reps[l->ei + c] > (uint32) depth);
+		if (c != cnt)
+			NEST_CORRUPT(n, "Sibling Parquet columns \"%s\" and \"%s\" hold " INT64_FORMAT " and " INT64_FORMAT " elements in one row.",
+						 l0->plan.colname ? l0->plan.colname : "?",
+						 l->plan.colname ? l->plan.colname : "?", cnt, c);
+	}
+	if (cnt > (int64) MaxArraySize)
+		ereport(ERROR,
+				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
+				 errmsg("nested column \"%s\" holds " INT64_FORMAT " elements in one row, more than an array can hold",
+						n->path, cnt)));
+	elems = palloc(sizeof(Datum) * cnt);
+	enulls = palloc(sizeof(bool) * cnt);
+	for (i = 0; i < cnt; i++)
+		elems[i] = nest_assemble(n->elem, leaves, depth + 1, coerce, &enulls[i]);
+	dims[0] = (int) cnt;
+	*isnull = false;
+	return PointerGetDatum(construct_md_array(elems, enulls, 1, dims, lbs,
+											  n->elemtype, n->elemlen,
+											  n->elembyval, n->elemalign));
+}
+
+/*
+ * Assemble node n from the current entries, consuming one unit at `depth` on
+ * every leaf under it. coerce is false for a deleted row, which is assembled
+ * only to consume its entries and whose values are not coerced (#1790).
+ */
+static Datum
+nest_assemble(NestNode *n, ImpLeaf *leaves, int depth, bool coerce, bool *isnull)
+{
+	switch (n->kind)
+	{
+		case PGC_NEST_PRIM:
+			{
+				ImpLeaf    *l = &leaves[n->leaf];
+				Datum		d = (Datum) 0;
+
+				pq_require_entry(l);
+				*isnull = (l->defs[l->ei] != (uint32) l->max_def);
+				if (!*isnull)
+					d = pq_take_value(l, coerce);
+				l->ei++;
+				return d;
+			}
+		case PGC_NEST_STRUCT:
+			{
+				int			natts = n->desc->natts;
+				Datum	   *fv;
+				bool	   *fn;
+				int			a;
+
+				if (!nest_present(n, leaves, n->presentDef))
+				{
+					int			k;
+
+					for (k = 0; k < n->nlv; k++)
+						nest_skip_unit(&leaves[n->lv[k]], depth);
+					*isnull = true;
+					return (Datum) 0;
+				}
+				fv = palloc(sizeof(Datum) * Max(natts, 1));
+				fn = palloc(sizeof(bool) * Max(natts, 1));
+				for (a = 0; a < natts; a++)
+				{
+					if (n->child[a] == NULL)
+					{
+						fv[a] = (Datum) 0;
+						fn[a] = true;
+					}
+					else
+						fv[a] = nest_assemble(n->child[a], leaves, depth, coerce, &fn[a]);
+				}
+				if (n->witness >= 0)
+					nest_skip_unit(&leaves[n->witness], depth);
+				*isnull = false;
+				return HeapTupleGetDatum(heap_form_tuple(n->desc, fv, fn));
+			}
+		case PGC_NEST_LIST:
+		case PGC_NEST_MAP:
+			return nest_assemble_list(n, leaves, depth, coerce, isnull);
+		case PGC_NEST_UNREAD:
+			break;
+	}
+	elog(ERROR, "unexpected nested node kind %d", (int) n->kind);
+	return (Datum) 0;
+}
+
+/*
+ * Before a row group of a nested column is assembled (D10): every decoded leaf
+ * starts at rep 0, and holds exactly num_rows rows (entries at rep 0), so no
+ * entry is left over and none is read from a phantom row.
+ */
+static void
+nest_check_group(const ImpTop *tp, ImpLeaf *leaves, int64 nrows, int rg)
+{
+	int			k;
+
+	for (k = 0; k < tp->nNestLeaf; k++)
+	{
+		ImpLeaf    *l = &leaves[tp->nestLeaf[k]];
+		int64		rows = 0;
+		int64		i;
+
+		if (l->nEntries > 0 && l->reps[0] != 0)
+			NEST_CORRUPT(tp->nest, "Parquet column \"%s\" starts row group %d with a continuation (rep %u).",
+						 l->plan.colname ? l->plan.colname : "?", rg, l->reps[0]);
+		for (i = 0; i < l->nEntries; i++)
+			if (l->reps[i] == 0)
+				rows++;
+		if (rows != nrows)
+			NEST_CORRUPT(tp->nest, "Parquet column \"%s\" holds " INT64_FORMAT " rows in row group %d, which has " INT64_FORMAT ".",
+						 l->plan.colname ? l->plan.colname : "?", rows, rg, nrows);
+	}
+}
+
+/* after the row group: every entry and every present value was consumed */
+static void
+nest_check_group_end(const ImpTop *tp, ImpLeaf *leaves, int rg)
+{
+	int			k;
+
+	for (k = 0; k < tp->nNestLeaf; k++)
+	{
+		ImpLeaf    *l = &leaves[tp->nestLeaf[k]];
+
+		if (l->ei != l->nEntries || l->vi != l->nPresent)
+			NEST_CORRUPT(tp->nest, "Parquet column \"%s\" in row group %d: " INT64_FORMAT " of " INT64_FORMAT " entries and " INT64_FORMAT " of " INT64_FORMAT " values were read.",
+						 l->plan.colname ? l->plan.colname : "?", rg,
+						 l->ei, l->nEntries, l->vi, l->nPresent);
+	}
+}
+
+/*
+ * Bind nested column sp into top t for this file. The file's tree is built on
+ * the first nested column and kept in *treep. Returns false when the column
+ * binds nothing in this file (it reads NULL).
+ */
+static bool
+nest_bind_column(PqFile *pf, const char *path, ImpLeaf *leaves,
+				 const PgColumnarNestSpec *sp,
+				 const char *const *nm_names, const int *nm_ids, int nm_count,
+				 const char *caller, void **treep, ImpTop *t)
+{
+	NestTree   *nt = (NestTree *) *treep;
+	NestNode   *n;
+
+	if (nt == NULL)
+	{
+		nt = palloc0(sizeof(NestTree));
+		nest_tree_build(nt, pf, path, leaves, caller);
+		*treep = nt;
+	}
+	n = nest_bind_top(nt, sp, nm_names, nm_ids, nm_count);
+	if (n == NULL)
+		return false;
+	t->kind = IMP_NESTED;
+	t->firstLeaf = -1;
+	t->nleaves = 0;
+	t->nest = n;
+	t->nestLeaf = n->lv;
+	t->nNestLeaf = n->nlv;
+	return true;
+}
+
 static int64
 pq_read_rows(PqFile *pf, PqSource *src,
 			 ImpTop *tops, int ntops, ImpLeaf *leaves,
@@ -6732,9 +7473,13 @@ pq_read_rows(PqFile *pf, PqSource *src,
 	Assert(rsel == NULL || (rgTo == rgFrom + 1 && skipPos == NULL));
 
 	/*
-	 * Projection pushdown: needTop[t] says whether target column t is referenced
-	 * by the scan. NULL means every column is needed (import and read_parquet,
-	 * which materialize all declared columns). A leaf is decoded only if some
+	 * Projection pushdown: needTop[a] says whether tupdesc attribute a (0-based)
+	 * is referenced by the scan, so target t is looked up as
+	 * needTop[tops[t].attno], never as needTop[t]. The two differ once a declared
+	 * column binds no target -- a dropped column, or an Iceberg column the data
+	 * file predates -- and indexing by t then skipped the referenced column and
+	 * read it as NULL (#2353). NULL means every column is needed (import and
+	 * read_parquet, which materialize all declared columns). A leaf is decoded only if some
 	 * needed top reads it, so an unreferenced column's chunk is never decompressed
 	 * or decoded. Its slot value stays NULL, which is safe precisely because
 	 * nothing above the scan reads it.
@@ -6744,10 +7489,12 @@ pq_read_rows(PqFile *pf, PqSource *src,
 	{
 		int			li;
 
-		if (needTop != NULL && !needTop[t0])
+		if (needTop != NULL && !needTop[tops[t0].attno])
 			continue;
 		for (li = 0; li < tops[t0].nleaves; li++)
 			needLeaf[tops[t0].firstLeaf + li] = true;
+		for (li = 0; li < tops[t0].nNestLeaf; li++)
+			needLeaf[tops[t0].nestLeaf[li]] = true;
 	}
 
 	groupCtx = AllocSetContextCreate(CurrentMemoryContext,
@@ -6792,6 +7539,29 @@ decode_group:
 			if (!needLeaf[i])
 				continue;		/* projected out: never decode this chunk */
 
+			/*
+			 * A codec this build cannot decode is refused by name (#2124): BROTLI,
+			 * LZO, the Hadoop-framed LZ4, a number parquet.thrift does not define,
+			 * or GZIP, ZSTD or LZ4_RAW without their library. It used to reach the
+			 * page decoder and fail as "could not decode", naming neither the codec
+			 * nor the file. Only a leaf the query reads is checked, so a file whose
+			 * other columns use such a codec still reads. The codec is per column
+			 * chunk, so each row group's chunk is checked. The check comes before
+			 * the pallocs below, which are sized from the footer's num_values: a
+			 * refused chunk allocates nothing.
+			 */
+			if (!PgColumnarParquetCodecBuilt(ch->codec))
+			{
+				const char *cname = PgColumnarParquetCodecName(ch->codec);
+
+				ereport(ERROR,
+						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+						 errmsg("Parquet file \"%s\" column \"%s\" is compressed with %s, which this build cannot decode",
+								src->path,
+								l->plan.colname ? l->plan.colname : "?",
+								cname ? cname : psprintf("codec %d", ch->codec))));
+			}
+
 			l->defs = palloc(sizeof(uint32) * cap);
 			l->reps = palloc(sizeof(uint32) * cap);
 			l->vals = palloc(sizeof(Datum) * cap);
@@ -6814,10 +7584,18 @@ decode_group:
 
 				/* the target column this leaf feeds, to name it (#2332) */
 				for (tp = 0; tp < ntops; tp++)
+				{
+					int			nk;
+
 					if (i >= tops[tp].firstLeaf &&
 						i < tops[tp].firstLeaf + tops[tp].nleaves)
 						att = NameStr(TupleDescAttr(slot->tts_tupleDescriptor,
 													tops[tp].attno)->attname);
+					for (nk = 0; nk < tops[tp].nNestLeaf; nk++)
+						if (tops[tp].nestLeaf[nk] == i)
+							att = NameStr(TupleDescAttr(slot->tts_tupleDescriptor,
+														tops[tp].attno)->attname);
+				}
 				MemoryContextSwitchTo(oldCtx);
 
 				/*
@@ -6841,6 +7619,10 @@ decode_group:
 			}
 		}
 		MemoryContextSwitchTo(oldCtx);
+		for (t = 0; t < ntops; t++)
+			if (tops[t].kind == IMP_NESTED &&
+				(needTop == NULL || needTop[tops[t].attno]))
+				nest_check_group(&tops[t], leaves, n, rg);
 		if (rowKeep != NULL)
 		{
 			rsel->pagesSkipped = 0;
@@ -6868,7 +7650,7 @@ decode_group:
 				{
 					ImpLeaf    *l;
 
-					if (needTop != NULL && !needTop[t])
+					if (needTop != NULL && !needTop[tops[t].attno])
 						continue;
 					l = &leaves[tops[t].firstLeaf];
 					pq_require_entry(l);
@@ -6928,10 +7710,18 @@ decode_group:
 
 				/* projected out: its leaves were not decoded, so it cannot be
 				 * assembled and its slot value stays NULL. */
-				if (needTop != NULL && !needTop[t])
+				if (needTop != NULL && !needTop[tp->attno])
 					continue;
 
-				if (tp->kind == IMP_SCALAR)
+				if (tp->kind == IMP_NESTED)
+				{
+					bool		isnull;
+
+					slot->tts_values[tp->attno] =
+						nest_assemble(tp->nest, leaves, 0, !deleted, &isnull);
+					slot->tts_isnull[tp->attno] = isnull;
+				}
+				else if (tp->kind == IMP_SCALAR)
 				{
 					ImpLeaf    *l = &leaves[tp->firstLeaf];
 					bool		present;
@@ -6990,7 +7780,8 @@ decode_group:
 							{
 								/*
 								 * deleted is always false here: only the field-id readers pass
-								 * skipPos, and they bind scalars only (#1874).
+								 * skipPos, and they bind scalars and IMP_NESTED tops, never
+								 * IMP_LIST (#1874, #2118).
 								 */
 								elems[k] = pq_take_value(l, !deleted);
 								enulls[k] = false;
@@ -7048,7 +7839,8 @@ decode_group:
 						{
 							/*
 							 * deleted is always false here: only the field-id readers pass
-							 * skipPos, and they bind scalars only (#1874).
+							 * skipPos, and they bind scalars and IMP_NESTED tops, never
+							 * IMP_STRUCT (#1874, #2118).
 							 */
 							fv[a] = pq_take_value(l, !deleted);
 							fn[a] = false;
@@ -7088,6 +7880,10 @@ decode_group:
 			MemoryContextReset(rowCtx);
 			CHECK_FOR_INTERRUPTS();
 		}
+		for (t = 0; t < ntops; t++)
+			if (tops[t].kind == IMP_NESTED &&
+				(needTop == NULL || needTop[tops[t].attno]))
+				nest_check_group_end(&tops[t], leaves, rg);
 		grpBase += n;
 	}
 
@@ -7111,6 +7907,7 @@ pq_read_file_into(const char *path, TupleDesc tupdesc, TupleTableSlot *slot,
 				  bool missing_as_null,
 				  const uint64 *skipPos, int nSkipPos,
 				  const bool *needTop,
+				  const PgColumnarNestSpec *const *nested,
 				  const PgColumnarObjStoreConfig *cfg,
 				  PqMatchBy match, const char *caller)
 {
@@ -7126,7 +7923,8 @@ pq_read_file_into(const char *path, TupleDesc tupdesc, TupleTableSlot *slot,
 	if (field_ids != NULL)
 		tops = build_imp_targets_by_field_id(tupdesc, &pf, path, field_ids, nfield,
 											 nm_names, nm_ids, nm_count,
-											 missing_as_null, &leaves, &ntops, caller);
+											 missing_as_null, nested, &leaves, &ntops,
+											 caller);
 	else
 		tops = build_imp_targets(tupdesc, &pf, path, &leaves, &ntops, NULL,
 								 match, caller);
@@ -7154,7 +7952,7 @@ PgColumnarReadParquetByFieldId(const char *path, TupleDesc tupdesc,
 {
 	return pq_read_file_into(path, tupdesc, slot, pq_tuplestore_sink, tupstore,
 							 field_ids, nfield, NULL, NULL, 0, false,
-							 skipPos, nSkipPos, NULL, cfg,
+							 skipPos, nSkipPos, NULL, NULL, cfg,
 							 PQ_MATCH_POSITION, caller);
 }
 
@@ -7176,12 +7974,13 @@ PgColumnarReadParquetByFieldIdNM(const char *path, TupleDesc tupdesc,
 								 Tuplestorestate *tupstore, TupleTableSlot *slot,
 								 const uint64 *skipPos, int nSkipPos,
 								 const bool *needTop,
+								 const PgColumnarNestSpec *const *nested,
 								 const PgColumnarObjStoreConfig *cfg,
 								 const char *caller)
 {
 	return pq_read_file_into(path, tupdesc, slot, pq_tuplestore_sink, tupstore,
 							 field_ids, nfield, nm_names, nm_ids, nm_count,
-							 true, skipPos, nSkipPos, needTop, cfg,
+							 true, skipPos, nSkipPos, needTop, nested, cfg,
 							 PQ_MATCH_POSITION, caller);
 }
 
@@ -7203,7 +8002,7 @@ PgColumnarReadParquetByFieldIdNMStrict(const char *path, TupleDesc tupdesc,
 {
 	return pq_read_file_into(path, tupdesc, slot, pq_tuplestore_sink, tupstore,
 							 field_ids, nfield, nm_names, nm_ids, nm_count,
-							 false, NULL, 0, NULL, cfg,
+							 false, NULL, 0, NULL, NULL, cfg,
 							 PQ_MATCH_POSITION, caller);
 }
 
@@ -7288,8 +8087,8 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 
 	sinkarg.rel = rel;
 	sinkarg.cid = GetCurrentCommandId(true);
-	sinkarg.indexes = PgColumnarRelationHasIndexes(rel)
-		? PgColumnarIndexInsertBegin(rel, true) : NULL;
+	sinkarg.stored = 0;
+	sinkarg.ins = PgColumnarImportBegin(rel);
 	/* insert every resolved file's rows; the per-file decode is bounded by
 	 * fileCtx. Each file is bound against the target's descriptor, so a directory
 	 * whose files disagree with the table errors rather than importing garbage. */
@@ -7300,17 +8099,19 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 	{
 		MemoryContext old = MemoryContextSwitchTo(fileCtx);
 
-		total += pq_read_file_into((char *) lfirst(lc), tupdesc, slot,
+		(void) pq_read_file_into((char *) lfirst(lc), tupdesc, slot,
 								   pq_insert_sink, &sinkarg, NULL, 0,
-								   NULL, NULL, 0, false, NULL, 0, NULL, NULL,
+								   NULL, NULL, 0, false, NULL, 0, NULL, NULL, NULL,
 								   PQ_MATCH_POSITION, "pgcolumnar.import_parquet");
 		MemoryContextSwitchTo(old);
 		MemoryContextReset(fileCtx);
 	}
 	MemoryContextDelete(fileCtx);
 
-	if (sinkarg.indexes != NULL)
-		PgColumnarIndexInsertEnd(sinkarg.indexes);
+	PgColumnarImportEnd(sinkarg.ins);
+
+	/* the rows written, as COPY counts them: not those a BEFORE trigger skipped */
+	total = sinkarg.stored;
 
 	ExecDropSingleTupleTableSlot(slot);
 	/*
@@ -7328,10 +8129,20 @@ pgcolumnar_import_parquet(PG_FUNCTION_ARGS)
 }
 
 static Datum pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match,
-								 bool fieldIdArg);
+								 bool fieldIdArg, bool hive);
+
+static char *pq_partition_root(const char *path);
+static bool *pq_hive_partition_mask(List *files, const char *root,
+									TupleDesc tupdesc, int *ncols);
+static int64 pq_read_file_partitioned(const char *file, const char *root,
+									  TupleDesc tupdesc, TupleTableSlot *slot,
+									  PqRowSink sink, void *sinkarg,
+									  const bool *partMask, PqMatchBy match,
+									  const char *caller);
 
 /*
  * pgcolumnar.read_parquet(path text [, field_ids int[]]) returns setof record
+ * pgcolumnar.read_parquet(path text, hive_partitioning boolean) returns setof record
  *
  * Stream a server-side Parquet file's rows in place, without importing. The caller
  * supplies a column definition list:
@@ -7344,16 +8155,27 @@ static Datum pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match,
  * field id equals field_ids[i] -- a projection that reads only those columns, in
  * the given order, regardless of the file's own column order (#388 phase 3c).
  * Superuser only (reads a server-side file); materialize-mode SRF.
+ *
+ * With hive_partitioning true (#2107), a declared column whose name is a
+ * key=value directory component below the path's root reads its value from the
+ * path (pq_hive_partition_mask), and the other columns bind by name as without
+ * it. The three overloads share this entry; the second argument's type, not
+ * the argument count, tells them apart.
  */
 Datum
 pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
 {
-	/* the (path, field_ids) overload shares this entry */
-	return pq_read_parquet_srf(fcinfo, PQ_MATCH_NAME, PG_NARGS() >= 2);
+	bool		hiveArg = (PG_NARGS() >= 2 &&
+						   get_fn_expr_argtype(fcinfo->flinfo, 1) == BOOLOID);
+
+	return pq_read_parquet_srf(fcinfo, PQ_MATCH_NAME,
+							   PG_NARGS() >= 2 && !hiveArg,
+							   hiveArg && PG_GETARG_BOOL(1));
 }
 
 /*
  * pgcolumnar.read_parquet(path text, match_by text) returns setof record
+ * pgcolumnar.read_parquet(path text, match_by text, hive_partitioning boolean)
  *
  * match_by is 'name' (the default above), 'name_ci' (ASCII letters compared
  * without case) or 'position', the binding every reader used before #2109: the
@@ -7361,6 +8183,10 @@ pgcolumnar_read_parquet(PG_FUNCTION_ARGS)
  * argument written as an untyped literal resolves to this overload, not to the
  * field_ids one, so '{1,2}' arrives here and is refused with a hint rather than
  * read some other way.
+ *
+ * The three-argument form combines a binding with hive_partitioning (#2107):
+ * the partition columns are skipped by every binding, and the others bind as
+ * match_by says.
  */
 Datum
 pgcolumnar_read_parquet_match(PG_FUNCTION_ARGS)
@@ -7373,11 +8199,13 @@ pgcolumnar_read_parquet_match(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 				 errmsg("invalid match_by value \"%s\"", value),
 				 errhint("match_by is 'name', 'name_ci' or 'position'. To read by field id, pass an integer array: read_parquet(path, ARRAY[...]).")));
-	return pq_read_parquet_srf(fcinfo, match, false);
+	return pq_read_parquet_srf(fcinfo, match, false,
+							   PG_NARGS() >= 3 && PG_GETARG_BOOL(2));
 }
 
 static Datum
-pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match, bool fieldIdArg)
+pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match, bool fieldIdArg,
+					bool hive)
 {
 	char	   *path = text_to_cstring(PG_GETARG_TEXT_PP(0));
 	ReturnSetInfo *rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
@@ -7390,6 +8218,9 @@ pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match, bool fieldIdArg)
 	ListCell   *lc;
 	int		   *field_ids = NULL;
 	int			nfield = 0;
+	char	   *root;
+	bool	   *partMask = NULL;
+	int			nPart = 0;
 
 	/* optional field_ids int[]: switches binding from by-name to by-field-id */
 	if (fieldIdArg && !PG_ARGISNULL(1))
@@ -7433,6 +8264,7 @@ pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match, bool fieldIdArg)
 				 errhint("Call it as SELECT * FROM pgcolumnar.read_parquet(path) AS t(col1 type1, ...).")));
 
 	files = pq_resolve_paths(path, NULL);
+	root = pq_partition_root(path);
 
 	oldContext = MemoryContextSwitchTo(rsinfo->econtext->ecxt_per_query_memory);
 	retdesc = CreateTupleDescCopy(retdesc);
@@ -7443,6 +8275,8 @@ pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match, bool fieldIdArg)
 	MemoryContextSwitchTo(oldContext);
 
 	slot = MakeSingleTupleTableSlot(retdesc, &TTSOpsVirtual);
+	if (hive)
+		partMask = pq_hive_partition_mask(files, root, retdesc, &nPart);
 
 	/* read each resolved file into the one tuplestore; the per-file decode is
 	 * bounded by fileCtx, reset between files. Every file is bound against the
@@ -7454,10 +8288,16 @@ pq_read_parquet_srf(FunctionCallInfo fcinfo, PqMatchBy match, bool fieldIdArg)
 	{
 		MemoryContext old = MemoryContextSwitchTo(fileCtx);
 
-		(void) pq_read_file_into((char *) lfirst(lc), retdesc, slot,
-								 pq_tuplestore_sink, tupstore, field_ids, nfield,
-								 NULL, NULL, 0, false, NULL, 0, NULL, NULL,
-								 match, "pgcolumnar.read_parquet");
+		if (field_ids != NULL)
+			(void) pq_read_file_into((char *) lfirst(lc), retdesc, slot,
+									 pq_tuplestore_sink, tupstore, field_ids, nfield,
+									 NULL, NULL, 0, false, NULL, 0, NULL, NULL, NULL,
+									 match, "pgcolumnar.read_parquet");
+		else
+			(void) pq_read_file_partitioned((char *) lfirst(lc), root, retdesc,
+											slot, pq_tuplestore_sink, tupstore,
+											partMask, match,
+											"pgcolumnar.read_parquet");
 		MemoryContextSwitchTo(old);
 		MemoryContextReset(fileCtx);
 	}
@@ -7799,7 +8639,9 @@ typedef struct PqFdwScanState
 	MemoryContext fileCtx;		/* per-file decode buffers; reset per file */
 
 	/* partition machinery, compiled once, applied to each file */
+	char	   *partRoot;		/* the path's partition root (pq_partition_root) */
 	bool	   *partMask;
+	bool		partInferred;	/* partMask came from hive_partitioning (#2107) */
 	int			nPart;
 	List	   *partQuals;
 	TupleTableSlot *partSlot;
@@ -7814,7 +8656,7 @@ typedef struct PqFdwScanState
 	ImpLeaf    *leaves;
 	int			ntops;
 	bool	   *skipGroup;		/* per-group predicate-pushdown skip, this file */
-	bool	   *needTop;		/* projection: which top columns to decode */
+	bool	   *needTop;		/* projection: which attributes to decode */
 	Datum	   *partVals;		/* this file's partition-column values */
 	bool	   *partHas;
 	bool	   *partNull;
@@ -7887,12 +8729,31 @@ pqfdw_match_by(Oid foreigntableid)
 }
 
 /*
+ * The hive_partitioning table option (#2107): false when unset. The validator
+ * refused any other value, so a failed parse means the catalog was written
+ * around it, and it is refused the same way.
+ */
+static bool
+pqfdw_hive_partitioning(Oid foreigntableid)
+{
+	char	   *raw = pqfdw_get_option(foreigntableid, "hive_partitioning");
+	bool		on = false;
+
+	if (raw != NULL && !parse_bool(raw, &on))
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+				 errmsg("invalid value for option \"hive_partitioning\": \"%s\"", raw),
+				 errhint("Valid values are \"true\" and \"false\".")));
+	return on;
+}
+
+/*
  * Hive-style partitioning: a path like /data/events/dt=2026-01-01/region=eu/f.parquet
- * carries column values in its directory names. The columns are DECLARED, through
- * the partition_columns table option, rather than inferred from the tree. Inference
- * would mean guessing which components are partitions, and a wrong guess silently
- * changes which rows a query returns, the same reason read_parquet requires a
- * column definition list instead of inferring one.
+ * carries column values in its directory names. Here the columns are DECLARED,
+ * through the partition_columns table option. Inference guesses which components
+ * are partitions, and a wrong guess silently changes which rows a query returns,
+ * so it is opt-in: the hive_partitioning option (#2107, pq_hive_partition_mask),
+ * which still infers only columns the table declares.
  *
  * Returns a natts-sized mask of which attributes are partition columns, and NULL
  * when the option is unset. Unknown names are an error: a typo must not silently
@@ -8044,6 +8905,230 @@ pq_percent_decode(const char *src, const char *file)
 }
 
 /*
+ * The part of a file's path after the partition root, or NULL when the file
+ * does not start with the root. A remote scheme is compared without case: the
+ * root folds it (pq_partition_root), and so does every key a listing returns,
+ * but an exact key is read as written, with no LIST (pq_resolve_paths), so its
+ * path can keep S3:// or HTTPS:// while its root is s3:// or https://. After
+ * the scheme the comparison keeps case, as S3 keys and local paths do.
+ */
+static const char *
+pq_partition_rel(const char *root, const char *file)
+{
+	size_t		rootlen = strlen(root);
+	const char *colon = strstr(root, "://");
+	size_t		schemelen = 0;
+
+	if (colon != NULL && PgColumnarPathIsRemote(root))
+		schemelen = (colon - root) + 3;
+	if (strlen(file) < rootlen ||
+		pg_strncasecmp(file, root, schemelen) != 0 ||
+		strncmp(file + schemelen, root + schemelen, rootlen - schemelen) != 0)
+		return NULL;
+	return file + rootlen;
+}
+
+/*
+ * The directory part of a file's path below the partition root, as a palloc'd
+ * string of '/'-separated components (possibly empty), or NULL when the file
+ * is not under the root and `strict` is false.
+ *
+ * Only the directory components between the declared root and the file are
+ * partition components. Scanning the whole absolute path would let a component
+ * above the root decide a column (a root under /exports/region=eu would set
+ * "region" for every file), and would let a file literally named
+ * dt=2026-01-02.parquet set "dt" from its own basename.
+ */
+static char *
+pq_partition_dirs(const char *root, const char *file, bool strict)
+{
+	const char *rel = pq_partition_rel(root, file);
+	char	   *work;
+	char	   *base;
+
+	/*
+	 * Every file comes from listing the root or is the root itself
+	 * (pq_resolve_paths and pq_partition_root fold, alias and unescape the
+	 * path the same way), so each starts with it. Should one not, its whole
+	 * path would count, and a key=value above the root would silently change
+	 * the rows: refuse when the columns are read from the path. The hint with
+	 * hive_partitioning off passes strict = false, as a hint must never fail
+	 * a read that would succeed without it.
+	 */
+	if (rel == NULL)
+	{
+		if (!strict)
+			return NULL;
+		elog(ERROR, "file \"%s\" is not under the partition root \"%s\"",
+			 file, root);
+	}
+	work = pstrdup(rel);
+	base = strrchr(work, '/');
+	if (base != NULL)
+		*base = '\0';			/* drop the file name itself */
+	else
+		*work = '\0';			/* the file sits directly in the root */
+	return work;
+}
+
+/*
+ * The partition root of a path option or read_parquet argument (#2107): the
+ * path itself for a file, a directory or a prefix, and for a pattern the literal
+ * head up to the last '/' before the first glob character. A file the pattern
+ * matches starts with that head, so the components after it are the ones the
+ * pattern walked, and only those can be partition components. Before #2107 the
+ * foreign table used the whole pattern as its root, which no file starts with,
+ * so every component of the absolute path counted, including those above it.
+ *
+ * A local pattern is globbed in its folded form (pq_local_glob_fold), so the
+ * files it returns start with the folded head, and the root is taken from that.
+ */
+static char *
+pq_partition_root(const char *path)
+{
+	const char *p;
+	const char *meta;
+
+	path = PgColumnarS3Alias(path);
+	if (PgColumnarPathIsRemote(path))
+	{
+		/* the scheme matches in any case, and the listed keys spell it lowercase */
+		char	   *lc = pstrdup(path);
+		char	   *c;
+
+		for (c = lc; *c != '\0' && *c != ':'; c++)
+			*c = pg_tolower((unsigned char) *c);
+		path = lc;
+		meta = pq_remote_glob_start(path);
+	}
+	else if (pq_has_glob_meta(path))
+	{
+		/*
+		 * glob(3) reads a backslash as quoting the next character and returns
+		 * the names unquoted, so the root is the head before the first
+		 * unquoted metacharacter, with its quoting removed: the files of
+		 * a\b/x?.parquet start with ab/, not a\b/.
+		 */
+		const char *c;
+		char	   *head;
+		char	   *o;
+
+		path = pq_local_glob_fold(path);
+		meta = NULL;
+		for (c = path; *c != '\0'; c++)
+		{
+			if (*c == '\\' && c[1] != '\0')
+				c++;
+			else if (strchr("*?[", *c) != NULL)
+			{
+				meta = c;
+				break;
+			}
+		}
+		if (meta != NULL)
+		{
+			for (p = meta; p > path && *p != '/'; p--)
+				;
+			meta = (*p == '/') ? p + 1 : path;
+		}
+		else
+			meta = path + strlen(path);
+		head = o = palloc(meta - path + 1);
+		for (c = path; c < meta; c++)
+		{
+			if (*c == '\\' && c + 1 < meta)
+				c++;
+			*o++ = *c;
+		}
+		*o = '\0';
+		return head;
+	}
+	else
+		meta = NULL;
+	if (meta == NULL)
+		return pstrdup(path);
+	for (p = meta; p > path && *p != '/'; p--)
+		;
+	return pnstrdup(path, (*p == '/') ? (p - path) + 1 : 0);
+}
+
+/*
+ * The partition columns hive_partitioning infers (#2107): every declared column
+ * whose name is the key of a key=value directory component, below the root, of
+ * any of the files. Keys are taken from all the files, not the first, so the
+ * answer does not depend on listing order; a file that then lacks one of them
+ * is refused by pqfdw_partition_values, naming it. Nothing is opened: the paths
+ * alone decide, so the mask is ready before the first file is, and the foreign
+ * table can prune on it.
+ *
+ * Returns a natts-sized mask, or NULL when no declared column is a key, in which
+ * case the read is an ordinary one. Keys no declared column names are ignored,
+ * as a column the query does not declare is.
+ */
+static bool *
+pq_hive_partition_mask(List *files, const char *root, TupleDesc tupdesc,
+					   int *ncols)
+{
+	bool	   *mask = (bool *) palloc0(sizeof(bool) * Max(tupdesc->natts, 1));
+	ListCell   *lc;
+
+	*ncols = 0;
+	foreach(lc, files)
+	{
+		char	   *work = pq_partition_dirs(root, (const char *) lfirst(lc), true);
+		char	   *save = NULL;
+		char	   *comp;
+
+		for (comp = strtok_r(work, "/", &save); comp != NULL;
+			 comp = strtok_r(NULL, "/", &save))
+		{
+			char	   *eq = strchr(comp, '=');
+			int			i;
+
+			if (eq == NULL || eq == comp)
+				continue;
+			for (i = 0; i < tupdesc->natts; i++)
+			{
+				Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+				if (att->attisdropped || mask[i])
+					continue;
+				if (strlen(NameStr(att->attname)) == (size_t) (eq - comp) &&
+					strncmp(NameStr(att->attname), comp, eq - comp) == 0)
+				{
+					mask[i] = true;
+					(*ncols)++;
+				}
+			}
+		}
+		pfree(work);
+	}
+	if (*ncols == 0)
+	{
+		pfree(mask);
+		return NULL;
+	}
+	return mask;
+}
+
+/* error context for a partition value that does not convert (#2107) */
+typedef struct PqPartCastArg
+{
+	const char *file;
+	const char *column;
+	const char *value;
+}			PqPartCastArg;
+
+static void
+pq_partition_cast_context(void *arg)
+{
+	PqPartCastArg *a = (PqPartCastArg *) arg;
+
+	errcontext("partition column \"%s\" value \"%s\" in file \"%s\"",
+			   a->column, a->value, a->file);
+}
+
+/*
  * Read one file's partition values out of its path.
  *
  * Every declared partition column must appear as a `name=value` directory
@@ -8051,40 +9136,25 @@ pq_percent_decode(const char *src, const char *file)
  * tree that does not match what the table declares is a mistake worth reporting,
  * not rows with holes in them. Values are converted with the column's own input
  * function, so the declared type decides what a directory name means, and a value
- * that will not convert raises through the normal input-function error.
+ * that will not convert raises through the normal input-function error, with a
+ * context line naming the file, the column and the value (#2107).
  *
  * The value text is percent-decoded (see pq_percent_decode). Hive percent-encodes
  * characters that cannot appear in a path component, so a value written as a%3Db
  * is read as the string "a=b".
+ *
+ * inferred says the mask came from hive_partitioning rather than from the
+ * partition_columns option, for the hint of the missing-component error.
  */
 static void
 pqfdw_partition_values(const char *root, const char *file, TupleDesc tupdesc,
 					   const bool *partMask, Datum *vals, bool *have,
-					   bool *isnull)
+					   bool *isnull, bool inferred)
 {
-	size_t		rootlen = strlen(root);
-	const char *rel = file;
-	char	   *work;
-	char	   *base;
+	char	   *work = pq_partition_dirs(root, file, true);
 	char	   *comp;
 	char	   *save = NULL;
 	int			i;
-
-	/*
-	 * Only the directory components between the declared root and the file are
-	 * partition components. Scanning the whole absolute path would let a
-	 * component above the root decide a column (a root under /exports/region=eu
-	 * would set "region" for every file), and would let a file literally named
-	 * dt=2026-01-02.parquet set "dt" from its own basename.
-	 */
-	if (strncmp(file, root, rootlen) == 0)
-		rel = file + rootlen;
-	work = pstrdup(rel);
-	base = strrchr(work, '/');
-	if (base != NULL)
-		*base = '\0';			/* drop the file name itself */
-	else
-		*work = '\0';			/* the file sits directly in the root */
 
 	for (i = 0; i < tupdesc->natts; i++)
 	{
@@ -8128,10 +9198,17 @@ pqfdw_partition_values(const char *root, const char *file, TupleDesc tupdesc,
 				{
 					Oid			infunc;
 					Oid			ioparam;
+					PqPartCastArg cast = {file, NameStr(att->attname), decoded};
+					ErrorContextCallback cb;
 
+					cb.callback = pq_partition_cast_context;
+					cb.arg = &cast;
+					cb.previous = error_context_stack;
+					error_context_stack = &cb;
 					getTypeInputInfo(att->atttypid, &infunc, &ioparam);
 					vals[i] = OidInputFunctionCall(infunc, decoded, ioparam,
 												   att->atttypmod);
+					error_context_stack = cb.previous;
 					isnull[i] = false;
 				}
 				have[i] = true;
@@ -8147,8 +9224,176 @@ pqfdw_partition_values(const char *root, const char *file, TupleDesc tupdesc,
 					(errcode(ERRCODE_FDW_INVALID_DATA_TYPE),
 					 errmsg("file \"%s\" has no \"%s=\" directory component",
 							file, NameStr(TupleDescAttr(tupdesc, i)->attname)),
+					 inferred ?
+					 errhint("With hive_partitioning, every file must carry a directory component for each partition key another file of the path has.") :
 					 errhint("Every file under a partitioned path must carry a directory component for each column in \"partition_columns\".")));
 	}
+}
+
+/*
+ * A partition column that the file also holds as a top-level column (#2107).
+ * Which value would the row get? Spark refuses this ("Found duplicate column(s)
+ * in the data schema and the partition schema"), and so does this reader: a
+ * precedence rule would pick one silently, and either choice reads some tree
+ * wrong. The check is by name, whatever the binding, because the clash is about
+ * the meaning of the name, not about where a leaf sits.
+ *
+ * Names compare as match_by binds them (#2109): under name_ci a file column
+ * "Region" is the column a declared region would bind if it were not a
+ * partition column, so it clashes with the key region just as "region" does.
+ * By name and by position the comparison is exact.
+ */
+static void
+pq_partition_collision(const PqFile *pf, TupleDesc tupdesc, const bool *partMask,
+					   const char *file, bool inferred, PqMatchBy match)
+{
+	int			j;
+	int			i;
+
+	for (j = 1; j < pf->nelems; j++)
+	{
+		if (pf->elems[j].parent != 0 || pf->elems[j].name == NULL)
+			continue;
+		for (i = 0; i < tupdesc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+
+			if (!partMask[i] || att->attisdropped)
+				continue;
+			if (pq_name_eq(NameStr(att->attname), pf->elems[j].name, match))
+				ereport(ERROR,
+						(errcode(ERRCODE_AMBIGUOUS_COLUMN),
+						 errmsg("column \"%s\" is both a Hive partition key and a column of Parquet file \"%s\"",
+								NameStr(att->attname), file),
+						 errdetail("The file's column is \"%s\".", pf->elems[j].name),
+						 inferred ?
+						 errhint("Read the file's column without hive_partitioning, or rename one of the two.") :
+						 errhint("Leave the column out of \"partition_columns\" to read the file's column, or rename one of the two.")));
+		}
+	}
+}
+
+/*
+ * Detection without inference (#2107). With hive_partitioning off, a declared
+ * column that the file does not hold but that is a key=value directory component
+ * below the root is refused by the binder as any missing column is. That
+ * refusal gets a context line naming the key and the option: the reader saw the
+ * tree is partitioned, and says so, but does not read the column from the path
+ * unasked. A file column counts as held when the binding would find it by its
+ * name (name_ci compares without case). -> the first such column's name, or
+ * NULL.
+ */
+static const char *
+pq_hive_hint_column(const PqFile *pf, TupleDesc tupdesc, const char *root,
+					const char *file, PqMatchBy match)
+{
+	char	   *work = pq_partition_dirs(root, file, false);
+	char	   *save = NULL;
+	char	   *comp;
+
+	if (work == NULL)
+		return NULL;
+
+	for (comp = strtok_r(work, "/", &save); comp != NULL;
+		 comp = strtok_r(NULL, "/", &save))
+	{
+		char	   *eq = strchr(comp, '=');
+		int			i;
+		int			j;
+
+		if (eq == NULL || eq == comp)
+			continue;
+		*eq = '\0';
+		for (i = 0; i < tupdesc->natts; i++)
+		{
+			Form_pg_attribute att = TupleDescAttr(tupdesc, i);
+			bool		inFile = false;
+
+			if (att->attisdropped || strcmp(NameStr(att->attname), comp) != 0)
+				continue;
+			for (j = 1; j < pf->nelems && !inFile; j++)
+				inFile = (pf->elems[j].parent == 0 &&
+						  pq_name_eq(pf->elems[j].name, comp, match));
+			if (!inFile)
+				return NameStr(att->attname);
+		}
+	}
+	return NULL;
+}
+
+typedef struct PqHiveHintArg
+{
+	const char *column;
+	const char *how;
+}			PqHiveHintArg;
+
+static void
+pq_hive_hint_context(void *arg)
+{
+	PqHiveHintArg *a = (PqHiveHintArg *) arg;
+
+	errcontext("\"%s\" is a Hive partition key in the path; read it with %s",
+			   a->column, a->how);
+}
+
+/*
+ * read_parquet's per-file read when it binds by column list rather than by field
+ * id (#2107): pq_read_file_into's sequence, plus the partition values of the
+ * file's path when partMask is set, or the Hive-key context line on a binding
+ * error when it is not. The values are read before the file is opened, so a
+ * file missing a key or holding a bad value is refused without any I/O.
+ */
+static int64
+pq_read_file_partitioned(const char *file, const char *root, TupleDesc tupdesc,
+						 TupleTableSlot *slot, PqRowSink sink, void *sinkarg,
+						 const bool *partMask, PqMatchBy match,
+						 const char *caller)
+{
+	PqSource	src;
+	PqFile		pf;
+	ImpTop	   *tops;
+	ImpLeaf    *leaves;
+	int			ntops;
+	int64		n;
+	Datum	   *vals = NULL;
+	bool	   *have = NULL;
+	bool	   *isnull = NULL;
+
+	if (partMask != NULL)
+	{
+		vals = (Datum *) palloc0(sizeof(Datum) * Max(tupdesc->natts, 1));
+		have = (bool *) palloc0(sizeof(bool) * Max(tupdesc->natts, 1));
+		isnull = (bool *) palloc0(sizeof(bool) * Max(tupdesc->natts, 1));
+		pqfdw_partition_values(root, file, tupdesc, partMask, vals, have,
+							   isnull, true);
+	}
+	pq_source_open_cfg(file, &src, &pf, NULL);
+	pq_check_row_groups(&pf, file);
+	if (partMask != NULL)
+	{
+		pq_partition_collision(&pf, tupdesc, partMask, file, true, match);
+		tops = build_imp_targets(tupdesc, &pf, file, &leaves, &ntops, partMask,
+								 match, caller);
+	}
+	else
+	{
+		PqHiveHintArg hint = {pq_hive_hint_column(&pf, tupdesc, root, file, match),
+		"hive_partitioning => true"};
+		ErrorContextCallback cb;
+
+		cb.callback = pq_hive_hint_context;
+		cb.arg = &hint;
+		cb.previous = error_context_stack;
+		if (hint.column != NULL)
+			error_context_stack = &cb;
+		tops = build_imp_targets(tupdesc, &pf, file, &leaves, &ntops, NULL,
+								 match, caller);
+		error_context_stack = cb.previous;
+	}
+	n = pq_read_rows(&pf, &src, tops, ntops, leaves, slot, sink, sinkarg,
+					 NULL, NULL, vals, have, isnull, 0, pf.nrowgroups, NULL, 0, NULL);
+	pq_source_close(&src);
+	return n;
 }
 
 /*
@@ -9408,7 +10653,7 @@ pqfdw_page_select(PqSource *src, PqFile *pf, int rg, ImpTop *tops, int ntops,
 	needLeaf = palloc0(sizeof(bool) * Max(pf->ncols, 1));
 	for (int t = 0; t < ntops; t++)
 	{
-		if (needTop != NULL && !needTop[t])
+		if (needTop != NULL && !needTop[tops[t].attno])
 			continue;
 		if (tops[t].kind != IMP_SCALAR || leaves[tops[t].firstLeaf].max_rep != 0)
 			return NULL;
@@ -9769,9 +11014,11 @@ pqfdw_compute_skip(PqSource *src, PqFile *pf, ImpLeaf *leaves,
 
 /*
  * Turn the plan-time needed-attribute list (fdw_private, built in GetForeignPlan)
- * into a per-top bool array for pq_read_rows. A column not in the list is left
- * false and never decoded. A whole-row reference (attno 0) forces every column,
- * and a scan that needs nothing (count(*)) decodes nothing.
+ * into the per-attribute bool array pq_read_rows reads (indexed by tupdesc
+ * attribute, as the Iceberg FDW builds it: #2353). A column not in the list is
+ * left false and never decoded. A whole-row reference (attno 0) forces every
+ * column, and a scan that needs nothing (count(*)) decodes nothing. *nNeeded
+ * counts the bound targets that will be decoded.
  */
 static bool *
 pqfdw_compute_needed(ForeignScanState *node, ImpTop *tops, int ntops,
@@ -9779,7 +11026,8 @@ pqfdw_compute_needed(ForeignScanState *node, ImpTop *tops, int ntops,
 {
 	ForeignScan *fs = (ForeignScan *) node->ss.ps.plan;
 	List	   *needed = (List *) fs->fdw_private;
-	bool	   *needTop = (bool *) palloc0(sizeof(bool) * Max(ntops, 1));
+	int			natts = RelationGetDescr(node->ss.ss_currentRelation)->natts;
+	bool	   *needTop = (bool *) palloc0(sizeof(bool) * Max(natts, 1));
 	bool		wholeRow = list_member_int(needed, 0);
 	int			t;
 	int			cnt = 0;
@@ -9788,7 +11036,7 @@ pqfdw_compute_needed(ForeignScanState *node, ImpTop *tops, int ntops,
 	{
 		if (wholeRow || list_member_int(needed, tops[t].attno + 1))
 		{
-			needTop[t] = true;
+			needTop[tops[t].attno] = true;
 			cnt++;
 		}
 	}
@@ -9864,9 +11112,18 @@ PgColumnarObjStoreConfigForServer(Oid serverid, PgColumnarObjStoreConfig *cfg)
 			cfg->secret = defGetString(def);
 		else if (strcmp(def->defname, "session_token") == 0)
 			cfg->token = defGetString(def);
+		else if (strcmp(def->defname, "role_arn") == 0)
+			cfg->role_arn = defGetString(def);
 		else if (strcmp(def->defname, "credentials_required") == 0)
 			credRequired = defGetBoolean(def);
 	}
+
+	/* the validator refuses this pair; a catalog UPDATE could still store it */
+	if (cfg->akid != NULL && cfg->role_arn != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: the user mapping for server \"%s\" sets both "
+						"\"access_key_id\" and \"role_arn\"", server->servername)));
 
 	/*
 	 * The validator cannot see across ALTER statements, so the pairing is
@@ -9919,8 +11176,9 @@ pqfdw_open_next_file(PqFdwScanState *st)
 			st->partVals = (Datum *) palloc0(sizeof(Datum) * Max(st->tupdesc->natts, 1));
 			st->partHas = (bool *) palloc0(sizeof(bool) * Max(st->tupdesc->natts, 1));
 			st->partNull = (bool *) palloc0(sizeof(bool) * Max(st->tupdesc->natts, 1));
-			pqfdw_partition_values(st->path, file, st->tupdesc, st->partMask,
-								   st->partVals, st->partHas, st->partNull);
+			pqfdw_partition_values(st->partRoot, file, st->tupdesc, st->partMask,
+								   st->partVals, st->partHas, st->partNull,
+								   st->partInferred);
 			if (pqfdw_partition_excludes_file(st->node, st->partSlot, st->partQuals,
 											  st->tupdesc, st->partVals, st->partHas,
 											  st->partNull))
@@ -9940,9 +11198,33 @@ pqfdw_open_next_file(PqFdwScanState *st)
 		st->filesRead++;
 		pq_source_open_cfg(file, &st->src, &st->pf, &st->oscfg);
 		pq_check_row_groups(&st->pf, file);
-		st->tops = build_imp_targets(st->tupdesc, &st->pf, file, &st->leaves,
-									 &st->ntops, st->partMask, st->match,
-									 "the pgcolumnar_parquet foreign-data wrapper");
+		if (st->partMask != NULL)
+		{
+			pq_partition_collision(&st->pf, st->tupdesc, st->partMask, file,
+								   st->partInferred, st->match);
+			st->tops = build_imp_targets(st->tupdesc, &st->pf, file, &st->leaves,
+										 &st->ntops, st->partMask, st->match,
+										 "the pgcolumnar_parquet foreign-data wrapper");
+		}
+		else
+		{
+			/* a binding error names a Hive key the table did not ask for */
+			PqHiveHintArg hint = {pq_hive_hint_column(&st->pf, st->tupdesc,
+													  st->partRoot, file,
+													  st->match),
+			"the table option hive_partitioning 'true'"};
+			ErrorContextCallback cb;
+
+			cb.callback = pq_hive_hint_context;
+			cb.arg = &hint;
+			cb.previous = error_context_stack;
+			if (hint.column != NULL)
+				error_context_stack = &cb;
+			st->tops = build_imp_targets(st->tupdesc, &st->pf, file, &st->leaves,
+										 &st->ntops, NULL, st->match,
+										 "the pgcolumnar_parquet foreign-data wrapper");
+			error_context_stack = cb.previous;
+		}
 
 		/* projection: decode only referenced columns (same set each file) */
 		st->needTop = pqfdw_compute_needed(st->node, st->tops, st->ntops, &nNeeded);
@@ -10062,7 +11344,14 @@ pqfdwBeginForeignScan(ForeignScanState *node, int eflags)
 	st->files = files;
 	st->nfiles = list_length(files);
 
+	st->partRoot = pq_partition_root(path);
 	partMask = pqfdw_partition_mask(RelationGetRelid(rel), tupdesc, &nPart);
+	if (partMask == NULL && pqfdw_hive_partitioning(RelationGetRelid(rel)))
+	{
+		/* inferred from the listed paths, before any file is opened (#2107) */
+		partMask = pq_hive_partition_mask(files, st->partRoot, tupdesc, &nPart);
+		st->partInferred = (partMask != NULL);
+	}
 	st->partMask = partMask;
 	st->match = pqfdw_match_by(RelationGetRelid(rel));
 	st->nPart = nPart;
@@ -10267,15 +11556,37 @@ pgcolumnar_parquet_fdw_handler(PG_FUNCTION_ARGS)
 }
 
 /*
- * Option validator: the accepted options are "path", "partition_columns" and
- * "match_by" (#2109) on a foreign table. Server, wrapper, and user-mapping objects take no options.
+ * Option validator: the accepted options are "path", "partition_columns",
+ * "match_by" (#2109) and "hive_partitioning" (#2107) on a foreign table.
+ * Server, wrapper, and user-mapping objects take no options.
  */
+/*
+ * A server's endpoint or region, or a user mapping's credential, holding a CR
+ * or LF (#2410). Each goes into an S3 request header or the request's
+ * authority, where a CR or LF would end the header and put what follows on the
+ * wire as one of its own. Refused at CREATE and ALTER (the validator sees the
+ * merged list on ALTER). The message names the option and never echoes its
+ * value: most of these are credentials.
+ */
+static void
+pq_refuse_option_ctl(DefElem *def)
+{
+	if (strpbrk(defGetString(def), "\r\n") != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("\"%s\" option may not contain CR or LF", def->defname)));
+}
+
 Datum
 pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 {
 	List	   *options = untransformRelOptions(PG_GETARG_DATUM(0));
 	Oid			catalog = PG_GETARG_OID(1);
 	ListCell   *lc;
+	bool		hiveOn = false;
+	bool		hasKeys = false;
+	bool		hasRoleArn = false;
+	bool		hasPartCols = false;
 
 	foreach(lc, options)
 	{
@@ -10301,9 +11612,21 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 						 errhint("Valid values are \"name\", \"name_ci\" and \"position\".")));
 		}
 		else if (catalog == ForeignTableRelationId &&
+				 strcmp(def->defname, "hive_partitioning") == 0)
+		{
+			if (!parse_bool(defGetString(def), &hiveOn))
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_ATTRIBUTE_VALUE),
+						 errmsg("invalid value for option \"hive_partitioning\": \"%s\"",
+								defGetString(def)),
+						 errhint("Valid values are \"true\" and \"false\".")));
+		}
+		else if (catalog == ForeignTableRelationId &&
 				 strcmp(def->defname, "partition_columns") == 0)
 		{
 			List	   *names = NIL;
+
+			hasPartCols = true;
 
 			if (defGetString(def)[0] == '\0')
 				ereport(ERROR,
@@ -10328,12 +11651,39 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 						 errmsg("\"%s\" option cannot be empty", def->defname)));
+			pq_refuse_option_ctl(def);
 			if (strcmp(def->defname, "endpoint") == 0 &&
 				pg_strncasecmp(defGetString(def), "http://", 7) != 0 &&
 				pg_strncasecmp(defGetString(def), "https://", 8) != 0)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 						 errmsg("\"endpoint\" must be an http:// or https:// URL")));
+
+			/*
+			 * The endpoint's port, by the parser the module connects with
+			 * (#2412), so a bad port fails when the server is defined rather
+			 * than on its first read. 22023, as the module's read-time
+			 * refusal of the same endpoint is.
+			 *
+			 * Not when the authority carries userinfo: the colon in "u:p@"
+			 * would be read as the port, and this would call it an invalid
+			 * port. The module's read-time guard refuses userinfo by name
+			 * (#995), before it reads the port.
+			 */
+			if (strcmp(def->defname, "endpoint") == 0)
+			{
+				const char *ep = defGetString(def);
+				bool		tls = (pg_strncasecmp(ep, "https://", 8) == 0);
+				const char *auth = ep + (tls ? 8 : 7);
+
+				if (memchr(auth, '@', strcspn(auth, "/")) == NULL &&
+					PgColumnarAuthorityPort(auth, tls ? 443 : 80, NULL) < 0)
+					ereport(ERROR,
+							(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							 errmsg("\"endpoint\" option has an invalid port"),
+							 errdetail("A port is a decimal number from 1 to 65535, "
+									   "and only a \"/\" may follow it.")));
+			}
 		}
 		else if (catalog == UserMappingRelationId &&
 				 (strcmp(def->defname, "access_key_id") == 0 ||
@@ -10345,6 +11695,7 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 				ereport(ERROR,
 						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 						 errmsg("\"%s\" option cannot be empty", def->defname)));
+			pq_refuse_option_ctl(def);
 		}
 		else if (catalog == UserMappingRelationId &&
 				 strcmp(def->defname, "credentials_required") == 0)
@@ -10361,15 +11712,65 @@ pgcolumnar_parquet_fdw_validator(PG_FUNCTION_ARGS)
 						 errdetail("It permits the mapped role to use the "
 								   "server process's ambient credentials.")));
 		}
+		else if (catalog == UserMappingRelationId &&
+				 strcmp(def->defname, "role_arn") == 0)
+		{
+			/*
+			 * The role a mapping assumes with the SERVER's web identity token
+			 * (#2123). Every role that trusts the server's token can be assumed
+			 * with it, so naming one spends the server's identity: only a
+			 * superuser may write it, as with credentials_required 'false'. It
+			 * is honoured only where the mapping may use the server's identity
+			 * at all (allow_ambient), which the module checks on every resolve.
+			 */
+			if (!superuser())
+				ereport(ERROR,
+						(errcode(ERRCODE_INSUFFICIENT_PRIVILEGE),
+						 errmsg("only a superuser may set \"role_arn\""),
+						 errdetail("It assumes a role with the server process's "
+								   "web identity token.")));
+			if (defGetString(def)[0] == '\0')
+				ereport(ERROR,
+						(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
+						 errmsg("\"role_arn\" option cannot be empty")));
+			pq_refuse_option_ctl(def);
+			hasRoleArn = true;
+		}
 		else
 			ereport(ERROR,
 					(errcode(ERRCODE_FDW_INVALID_OPTION_NAME),
 					 errmsg("invalid option \"%s\"", def->defname),
-					 errhint("Foreign tables accept \"path\", \"partition_columns\" and \"match_by\"; "
+					 errhint("Foreign tables accept \"path\", \"partition_columns\", \"match_by\" and \"hive_partitioning\"; "
 							 "servers accept \"endpoint\" and \"region\"; user mappings "
 							 "accept \"access_key_id\", \"secret_access_key\", "
-							 "\"session_token\", and \"credentials_required\".")));
+							 "\"session_token\", \"role_arn\" and \"credentials_required\".")));
+		if (catalog == UserMappingRelationId &&
+			strcmp(def->defname, "access_key_id") == 0)
+			hasKeys = true;
 	}
+
+	/*
+	 * Keys and a role in one mapping (#2123): which would win is a guess the
+	 * administrator should not have to make, so neither does. Refused at CREATE
+	 * and at ALTER, which passes the whole new option list here.
+	 */
+	if (hasKeys && hasRoleArn)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("a user mapping cannot set both \"access_key_id\" and \"role_arn\""),
+				 errhint("Use the keys, or the role assumed with the server's "
+						 "web identity, not both.")));
+
+	/*
+	 * hive_partitioning infers the partition columns and partition_columns
+	 * names them: two answers to one question (#2107). The validator sees the
+	 * whole resulting list on CREATE and on ALTER, so the pair is refused here.
+	 */
+	if (hiveOn && hasPartCols)
+		ereport(ERROR,
+				(errcode(ERRCODE_FDW_INCONSISTENT_DESCRIPTOR_INFORMATION),
+				 errmsg("options \"hive_partitioning\" and \"partition_columns\" cannot both be set"),
+				 errhint("hive_partitioning 'true' infers the partition columns from the path; partition_columns names them.")));
 
 	PG_RETURN_VOID();
 }

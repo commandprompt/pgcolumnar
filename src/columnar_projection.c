@@ -311,6 +311,14 @@ pgcolumnar_add_projection(PG_FUNCTION_ARGS)
 	colsArr = PG_GETARG_ARRAYTYPE_P(2);
 	sortArr = PG_ARGISNULL(3) ? NULL : PG_GETARG_ARRAYTYPE_P(3);
 
+	/*
+	 * Ownership first, then the relation type, as drop_projection orders them:
+	 * a non-owner is told only that it is not the owner, never whether the
+	 * relation it named is columnar or partitioned (#2348).
+	 */
+	PgColumnarRequireTableOwnerByOid(relid);
+	PgColumnarRefusePartitioned(relid);
+
 	if (!PgColumnarIsColumnarRelation(relid))
 		ereport(ERROR,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
@@ -325,8 +333,6 @@ pgcolumnar_add_projection(PG_FUNCTION_ARGS)
 		ereport(ERROR,
 				(errcode(ERRCODE_NAME_TOO_LONG),
 				 errmsg("projection name \"%s\" is too long", projname)));
-
-	PgColumnarRequireTableOwnerByOid(relid);
 
 	/*
 	 * ShareLock: block concurrent INSERT/UPDATE/DELETE (RowExclusiveLock) while
@@ -711,9 +717,12 @@ pgcolumnar_drop_projection(PG_FUNCTION_ARGS)
 	 * means a non-owner is told only that they are not the owner: asking about
 	 * an arbitrary relation must not report back whether it is columnar. The
 	 * sibling entry points in columnar_vacuum.c and columnar_visibilitymap.c
-	 * are ordered the same way.
+	 * are ordered the same way. A partitioned table is refused after the owner
+	 * check, as add_projection refuses it, with the hint that names its
+	 * partitions (#2348).
 	 */
 	PgColumnarRequireTableOwnerByOid(relid);
+	PgColumnarRefusePartitioned(relid);
 
 	if (!PgColumnarIsColumnarRelation(relid))
 		ereport(ERROR,
@@ -962,11 +971,6 @@ pgcolumnar_read_projection(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("set-valued function called in context that cannot accept a set")));
 
-	if (!PgColumnarIsColumnarRelation(relid))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not a columnar table", get_rel_name(relid))));
-
 	/*
 	 * SELECT on the BASE relation, checked before a single row is read (#562).
 	 *
@@ -994,6 +998,18 @@ pgcolumnar_read_projection(PG_FUNCTION_ARGS)
 
 	/* RLS after the ACL check, matching core's ordering (#563). */
 	PgColumnarRequireNoRowSecurity(relid);
+
+	/*
+	 * The relation's type after the privilege checks, so a role that may not
+	 * read it learns nothing about it. A partitioned table is refused with the
+	 * hint that names its partitions (#2352); before, the type came first and
+	 * called one "not a columnar table".
+	 */
+	PgColumnarRefusePartitioned(relid);
+	if (!PgColumnarIsColumnarRelation(relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is not a columnar table", get_rel_name(relid))));
 
 	rel = table_open(relid, AccessShareLock);
 	/* persist pending base + projection writes so this read sees them */
@@ -1169,11 +1185,6 @@ pgcolumnar_reconstruct_via_projection(PG_FUNCTION_ARGS)
 				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
 				 errmsg("set-valued function called in context that cannot accept a set")));
 
-	if (!PgColumnarIsColumnarRelation(relid))
-		ereport(ERROR,
-				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
-				 errmsg("\"%s\" is not a columnar table", get_rel_name(relid))));
-
 	/*
 	 * SELECT on the BASE relation, checked before a single row is read (#562).
 	 *
@@ -1201,6 +1212,18 @@ pgcolumnar_reconstruct_via_projection(PG_FUNCTION_ARGS)
 
 	/* RLS after the ACL check, matching core's ordering (#563). */
 	PgColumnarRequireNoRowSecurity(relid);
+
+	/*
+	 * The relation's type after the privilege checks, so a role that may not
+	 * read it learns nothing about it. A partitioned table is refused with the
+	 * hint that names its partitions (#2352); before, the type came first and
+	 * called one "not a columnar table".
+	 */
+	PgColumnarRefusePartitioned(relid);
+	if (!PgColumnarIsColumnarRelation(relid))
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("\"%s\" is not a columnar table", get_rel_name(relid))));
 
 	rel = table_open(relid, AccessShareLock);
 	PgColumnarFlushWriteStateForRelation(relid);

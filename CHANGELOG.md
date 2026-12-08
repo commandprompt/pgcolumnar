@@ -17,6 +17,74 @@ true until the next version shipped.
 ## [Unreleased]
 
 ### Added
+- With no access key pair, an `s3://` read can take temporary credentials from
+  AWS STS with a web identity token (#2123). This is how Amazon EKS gives a pod
+  an IAM role. The token file and role come from `AWS_WEB_IDENTITY_TOKEN_FILE` and
+  `AWS_ROLE_ARN`. A user mapping's new `role_arn` option can name the role
+  instead, and only a superuser may set it. STS must be `https` and pass the
+  endpoint allow-list. The token is never put in a URL, an error or a log line.
+  Credentials are cached per backend and renewed 10 minutes before they expire.
+  The object-store module's ABI is now 9.
+- Web identity credentials are now renewed before any request whose
+  credentials are about to expire, not only when an object is opened (#2123).
+  A long read or a multipart export no longer fails partway with
+  `ExpiredToken`. A renewal that fails while the credentials are still valid
+  raises a WARNING and tries again 30 seconds later. At the real expiry, it
+  fails the request with 28000. Cleanup after a cancelled export never calls
+  STS. An expiry already past is used without a renewal on every request, and
+  one more than 12 hours away is treated as 12 hours (#2420).
+- An `s3://` URL with a region and no endpoint reads from AWS at
+  `https://s3.<region>.amazonaws.com`, or `.amazonaws.com.cn` for `cn-*` regions
+  (#2123). Before, an endpoint was required. The region must look like one, or
+  it is refused with 22023 before any host is built. Partitions whose endpoints
+  differ, such as `us-iso-*`, are refused with 0A000 by name. With neither a
+  region nor an endpoint, the 28000 refusal now asks for either, instead of
+  for `AWS_ENDPOINT_URL`. A developer option for tests,
+  `pgcolumnar.objstore_debug_connect_to`, changes only the address dialled.
+- An empty `s3.region` or `s3.endpoint` vended by an Iceberg REST catalog now
+  counts as none (#2407). Before, an empty region signed the request with an
+  empty scope, which S3 refuses, even with `AWS_REGION` set.
+- When the endpoint is derived, a CR or LF in `AWS_REGION` or
+  `AWS_DEFAULT_REGION` is refused by name, as #2411 does for the signer.
+  The value is not echoed.
+- Iceberg time travel (#2113). `iceberg_scan`, `iceberg_data_files` and both
+  forms of `iceberg_rest_scan` gain three overloads each, whose last argument
+  picks the snapshot: `snapshot_id bigint`, `as_of timestamptz` (the
+  `snapshot-log` entry with the greatest time at or before it, the first on a
+  tie) or `ref text` (a branch or tag; `main` is synthesized for a v1 table).
+  The existing forms are unchanged. A snapshot id, a time and a tag bind
+  columns through the snapshot's own schema; a branch binds the current
+  schema, as Spark and Iceberg Java do. The `pgcolumnar_iceberg` foreign table
+  takes the same three as options, at most one, and refuses two or a bad value
+  with HV024 on CREATE and ALTER. Its `as_of` accepts only a strict ISO 8601
+  instant with an explicit offset, or `infinity`, so a stored option names the
+  same instant under every DateStyle, TimeZone and abbreviation set. A foreign
+  scan resolves the snapshot once at its start and pins it, and its partition
+  and metrics pruning bind through the pinned schema. New
+  `iceberg_snapshots(path)` and `iceberg_refs(path)` list what a selector can
+  name. The upgrade script from 1.0-alpha4 adds the 14 functions.
+- `iceberg_scan`, `iceberg_rest_scan` and the `pgcolumnar_iceberg` foreign table
+  read struct, list and map columns (#2118). A struct reads into a composite
+  whose attributes bind its fields by name, a list into an array and a map into
+  an array of a `(key, value)` composite. Every node binds by field id, so
+  renamed, reordered, promoted and added nested fields read as they do at top
+  level, and deletes keep nested values aligned. Null and empty are judged from
+  the file's definition levels: a null list and an empty one differ. Two
+  repeated levels on one path (a list of lists, say) are refused with 0A000 from
+  the schema, before any file is opened; the foreign table refuses them only
+  when the query reads the column. A declaration that does not fit, or a domain
+  inside a nested column, is 42804, and an attribute naming no field is 42703.
+  Malformed levels, an OPTIONAL map key and a legacy two-level list are refused
+  per file. Before, any nested column was 0A000 whatever its declaration
+  (#1788).
+- The Parquet reader decodes BROTLI-compressed pages when the build links
+  libbrotlidec (#2124). The Makefile finds it with pkg-config, as it finds lz4
+  and zstd, and `make PGC_WITHOUT_BROTLI=1` leaves it out. A page is
+  decompressed in one shot into the size its header states; a stream that
+  decodes to any other size is refused with XX001, as pyarrow refuses it. A
+  build without libbrotlidec refuses a BROTLI column by name with 0A000. CI
+  installs `libbrotli-dev`, and one PG 18 step in each of the pytest and suites
+  jobs runs the BROTLI twin against a build without it.
 - The Parquet foreign table skips by text statistics, bloom filters and the page
   index (#2120). A point lookup used to decode every row group and every page:
   `s = 'k05000'` read all 10 row groups of a file whose bloom filters each said the
@@ -34,6 +102,166 @@ true until the next version shipped.
   prints `Row Groups Skipped by Bloom Filter` and `Pages Skipped` when a filter
   or a page index was read. docs/limitations.md, docs/sql-reference.md.
   `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
+
+- `pgcolumnar.create_rollup` and `refresh_rollup` accept a partitioned table
+  whose partitions are all columnar (#2112). A refresh folds each partition's
+  new row groups and reads only the partitions that have them. A partition that
+  is detached, dropped or moved to Parquet by `tier_partition` keeps its buckets
+  as history. A source the rollup cannot track, such as a heap table or a
+  partitioned table with a heap partition, is now refused before anything is
+  created (`0A000`, with a hint naming the partition), instead of failing late
+  with `42809`. A refresh and `rebase_rollup` lock every partitioned table in
+  the tree, so a partition attached into or detached from a sub-partitioned
+  partition waits for them. `rebase_rollup` keeps a retired partition retired,
+  so re-attaching it is still refused. `create_rollup` refuses a partitioned
+  source whose partition set the caller cannot lock, or a partition the caller
+  may not `SELECT` (`42501`).
+- `xmin`, `xmax`, `cmin` and `cmax` can be read from a columnar table (#2101).
+  Each read failed with 0A000 "cannot retrieve a system column in this context",
+  through every scan, the custom scan included. `xmin` is the ID of the
+  transaction or subtransaction that wrote the row, read from its row group under
+  the scan's own snapshot. After a merging rewrite it is the newest `xmin` among
+  the merged rows, and after a full rewrite the rewriter's. `INSERT` and `UPDATE
+  ... RETURNING xmin` give the writer's ID, as an ORM's concurrency token needs,
+  and an AFTER ROW trigger finds the row its own statement wrote. `xmax`, `cmin`
+  and `cmax` are 0. A scan that reads `xmin` costs about 0.05 µs a row more than one
+  that reads a user column. When a trigger's read below the writer flushes its
+  rows early (#1360), `pgcolumnar.row_group.source_xmin` records the writer, as
+  it records the source of a rewrite's rows (#2166). docs/limitations.md.
+  `test/system_columns.sh` and `test_system_columns.py`.
+
+- `export_arrow` writes the Arrow IPC file format, `read_arrow` reads an Arrow
+  file in place, and `import_arrow` and `read_arrow` read from object storage
+  (#2121). The export wrote the stream format only, which
+  `pyarrow.ipc.open_file`, Feather readers and any reader that wants random
+  access to the record batches refuse. `export_arrow` takes a third argument,
+  `format text DEFAULT 'stream'`: `'file'` writes `ARROW1` and its padding, the
+  same stream with its end-of-stream marker, a footer with the schema and one
+  Block per record batch, the footer's length and `ARROW1`. Any other value is
+  refused with 22023 and NULL with 22004, before anything is written; the
+  two-argument call writes the same bytes as before. `read_arrow(path text)`
+  returns `setof record` through a column definition list bound by position,
+  with exactly as many columns as the file has fields (42804 otherwise), the
+  type rules of `import_arrow`, and `read_parquet`'s `pg_read_server_files`
+  gate. It reads the stream and file formats, compressed and dictionary-encoded,
+  into a tuplestore that spills past `work_mem`. `import_arrow` refused every
+  URL with 0A000 (#1886, #1918); both functions now read `s3://`, `gs://` and
+  `http(s)://` URLs, and `s3a://` and `s3n://` as `s3://`, through the
+  object-store module with the endpoint, credential and allow-list rules of the
+  Parquet readers. A missing module is 0A000 with `read_parquet`'s message. An
+  object is fetched whole with one HEAD and one GET, and one larger than 1 GB is
+  refused with 54000 before the GET. The upgrade script from `1.0-alpha4`
+  replaces `export_arrow` and adds `read_arrow`. docs/sql-reference.md,
+  docs/how-to.md, docs/limitations.md, docs/roadmap.md, design/ROADMAP.md.
+  `test/arrow_file_format.sh`, `test/arrow_read.sh` and `test/arrow_remote.sh`
+  with their twins, the remote reads against the SigV4 fixture store, whose
+  `/hugelen/` path now answers HEAD with 2^30 bytes; `arrow_import`'s six
+  remote-URL refusal arms now assert that each URL reaches the module, and
+  `server_file_privilege` covers `read_arrow`.
+- `import_arrow` reads the large, view and run-end encoded Arrow layouts (#2119):
+  `large_string` into `text`, `large_binary` into `bytea`, `large_list<T>` into
+  `T[]`, `string_view` into `text`, `binary_view` into `bytea`, and a run-end
+  encoded column into whatever its values read into, at any depth. polars writes
+  the large layouts by default and recent pyarrow and DuckDB write the views, and
+  each was refused with 42804 (#2097). The large layouts are read by their 64-bit
+  offsets. A view is read inline when it is 12 bytes or shorter, otherwise from
+  the variadic buffer and offset it names, as many buffers as the record batch's
+  `variadicBufferCounts` gives its column. A run-end encoded value is the value of
+  its run, with `int16`, `int32` or `int64` run ends. Before any value is read, the
+  reader refuses with XX001 an offset past its buffer or decreasing, a view with a
+  negative length, a buffer out of range, bytes past a buffer's end or a prefix
+  unlike its data, a negative variadic buffer count, run ends that are not positive
+  and strictly increasing or end below the array's length, and a run-end encoded
+  array whose length is not its parent's, so a batch's declared length bounds the
+  rows a tiny file expands to. A fixed-size list, list view, large list view, union
+  or interval is still refused with 42804, naming the type. docs/sql-reference.md,
+  docs/limitations.md, design/ROADMAP.md. `test/arrow_import_layouts.sh` and
+  `test_arrow_import_layouts.py`, with fixtures from `test/arrow_layout_fixtures.py`,
+  each layout compared by md5 with its 32-bit baseline; `arrow_import`'s six
+  refusal arms for these layouts now assert the values import, and its type matrix
+  expects the large layouts where it expects their 32-bit ones; the Arrow fuzzer's
+  corpus gains large, view and run-end encoded seeds.
+
+- `import_arrow` reads Arrow files whose record-batch bodies are compressed with
+  `LZ4_FRAME` or `ZSTD`, and dictionary-encoded columns (#2117). Both were refused
+  with 0A000, so the default output of `pyarrow.feather.write_feather`
+  (LZ4_FRAME), and a pandas categorical or an R factor column, could not be
+  imported. Each buffer is decompressed by the length it claims. A buffer stored
+  raw behind a length of -1 is read as it is, and a ZSTD frame need not state
+  its content size. A length below -1 or above 1 GB, one the compressed
+  bytes cannot produce (an LZ4 frame expands at most 256 times, a ZSTD frame 32768
+  times), or an output of another length is refused with XX001 before the value is
+  read. So is a claim longer than its column can read for the batch's row count,
+  up to the next multiple of 64 bytes. Each buffer's claim is checked before
+  that buffer is decompressed. An offsets or views buffer is decompressed while
+  the bounds are computed, because the bound on the buffer after it is read from
+  it. Every other buffer is decompressed only after every claim in the batch has
+  passed, and a buffer that no column reads is skipped. A codec the build has no library for is refused with 0A000, naming the
+  codec. A DictionaryBatch is decoded once into the fields that use its id, nested
+  ones included, with int8 to int64 indices, signed or unsigned; in the stream
+  format a delta appends to the dictionary and a later batch replaces it. An index
+  outside the dictionary, and a DictionaryBatch for an id no field uses, are
+  refused with XX001. docs/sql-reference.md, docs/how-to.md, docs/limitations.md.
+  `test/arrow_import_codec.sh` and `test_arrow_import_codec.py`, with fixtures
+  from `test/arrow_codec_fixtures.py`; `arrow_import`'s two refusal arms now
+  assert the values import; the Arrow fuzzer's corpus gains compressed and
+  dictionary seeds.
+
+- `CREATE INDEX CONCURRENTLY`, `REINDEX INDEX CONCURRENTLY` and `REINDEX TABLE
+  CONCURRENTLY` work on a columnar table (#2099). Each raised `columnar: concurrent
+  index validate is not supported yet` and left an invalid index behind (a `_ccnew`
+  one for `REINDEX`, one more per attempt), so no index could be built or rebuilt
+  without blocking writes. The `index_validate_scan` callback now does core's third
+  phase: it reads the table under the reference snapshot, sorts the visible rows'
+  synthetic TIDs, merges them with the index's sorted TIDs, and fetches and inserts
+  each row the index lacks, with the unique check for a unique index. Core keeps
+  its own locks and waits. The unique-key lock (#5) now covers an index that is
+  ready but not yet valid, so two inserters of one key serialize during a
+  concurrent unique build, and the validate pass waits out an inserter that holds
+  the key it is inserting. A row's key locks are taken in index OID order in every
+  backend, so a unique index that becomes ready mid-flight cannot deadlock two
+  inserters. An inserter that computed a key through a plpgsql expression after
+  waiting for another index's key lock read the unique-index cache after an
+  invalidation of the table had freed it: `unrecognized node type: 0` (XX000)
+  or a segfault after an `ANALYZE` on main, with two valid unique indexes, and a
+  segfault when a concurrent build made the expression index valid meanwhile. An invalidated
+  cache entry is now freed only once no key-lock loop uses it. A developer setting,
+  `pgcolumnar.validate_hold_ms`, pauses the validate pass before it reads the first
+  row group, so a test can commit a delete the reference snapshot does not see.
+  docs/limitations.md, which now says to drop the invalid index a failed build
+  leaves. `test/index_concurrently.sh` and `test_index_concurrently.py`;
+  `am_contracts` now pins a valid index from `CREATE INDEX CONCURRENTLY` where it
+  pinned the refusal.
+
+- Hive partition columns are inferred from the path, by `read_parquet` and the
+  Parquet foreign table (#2107, the 1.0-alpha6 roadmap item). Over a tree written
+  as `year=2024/region=eu/part-0.parquet`, a `region` declared in the column list
+  failed as a column the file lacks, and `read_parquet` could not read it at all;
+  only the foreign table's `partition_columns` option read it. Now
+  `read_parquet(path, hive_partitioning => true)` and the table option
+  `hive_partitioning 'true'` read every declared column whose name is a
+  `key=value` directory below the path's root (for a glob, the literal part before
+  it). The value is percent-decoded, `__HIVE_DEFAULT_PARTITION__` is NULL, and the
+  text is cast to the declared type; a bad value raises the type's error with a
+  context line naming the column, the value and the file. A file missing a key
+  another file has is refused (HV004), and a file column with a key's name is
+  refused (42702), never silently overridden. It is opt-in, and off, the refusal
+  of a declared partition column now says the column is a Hive key and names the
+  option. On the foreign table a predicate on an inferred column prunes whole
+  files before they open (`Files`, `Files Pruned`), as on a declared one, locally
+  and over s3://. The option conflicts with `partition_columns` (HV021). The
+  foreign table's partition root for a glob path is now its literal head (with
+  any backslash quoting removed, as glob(3) removes it from the names it
+  returns), so a `key=value` component above it no longer sets a column. With
+  #2109's by-name binding, a partition column has no file column, so every
+  `match_by` skips it: by name it is never refused as missing, and by position it
+  is not counted among the leaf columns. `read_parquet(path, match_by,
+  hive_partitioning)` and a foreign table with both options combine the two.
+  Under `name_ci` a file column whose name differs from a key only in case
+  clashes with it (42702), since the key's column would bind it. docs/sql-reference.md,
+  docs/limitations.md, docs/how-to.md, docs/features.md, the roadmaps.
+  `test/parquet_hive_partitioning.sh` and `test_parquet_hive_partitioning.py`,
+  compared by md5 with pyarrow's own dataset read of the tree.
 
 - `pgcolumnar.parallel_copy` reads CSV and takes `COPY`'s options (#2110). It
   read COPY text format only, so a CSV file that `COPY ... (FORMAT csv)` loads
@@ -942,6 +1170,228 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- An `UPDATE` that reaches a row while a concurrent rewrite, such as
+  `compact_rewrite` or `recluster`, is still open fails with the retryable
+  `40001` (`row group was compacted concurrently`) once the rewrite commits, on a
+  table with a unique index (#2446). It raised `23505`: the new version's unique
+  check waited for the rewrite and then met its copy of the key. Deferrable
+  unique constraints and a row moving to another partition get the same `40001`.
+  A genuine duplicate still gets `23505`, except one whose other row the open
+  rewrite also moved, which gets `40001` and then `23505` on retry.
+- An insert into a columnar table with a unique index no longer waits, past
+  `lock_timeout` and any cancel, while `VACUUM FULL`, `CLUSTER`, `REINDEX` or
+  `LOCK TABLE` on `pgcolumnar.row_group`, `pgcolumnar.delete_vector` or their
+  primary keys holds or waits for its lock (#2447). The unique check reads those
+  catalogs while it holds the btree page's lock, and asked for their locks again
+  there, where interrupts are held off. It waited until the DDL ended, and every
+  other insert into that index page waited behind it. `CREATE UNIQUE INDEX
+  CONCURRENTLY` could wait the same way in its validation scan. A write now
+  takes those four locks before its first row and keeps them until its
+  transaction ends, so the wait happens there, as an ordinary lock wait. The
+  cost is that such DDL now waits for open writing transactions.
+- On PostgreSQL 17 and later, an `UPDATE` of a columnar table that has a foreign
+  key works (#2450). Every such `UPDATE` failed with `0A000` ("don't have
+  transaction information for this type of tuple"), even one that changed no key
+  column, and so did an `ON UPDATE CASCADE` from the parent. From 17, core asks
+  the old row whether this transaction inserted it, to decide whether to check
+  the key again, and the columnar row could not answer. It now answers from the
+  row's inserting transaction, subtransactions included, as heap does: a row this
+  transaction inserted is checked again when updated, and a row an earlier
+  transaction committed is checked only when its key changes. PostgreSQL 15 and
+  16 were not affected.
+- A freed byte range stays reusable, and end truncation still drops a freed tail,
+  after 2^31 transactions (#2445). `pgcolumnar.free_space.freed_xid` held the
+  freeing transaction's 32-bit ID, compared in circular order, and nothing froze
+  it: a columnar table's `relfrozenxid` is 0, so anti-wraparound VACUUM never
+  visits it. Once 2^31 transactions passed, the range read as freed in the
+  future, so a rewrite never reused it and the file grew, and a tail range made
+  `pgcolumnar.truncate()` return 0 for good. The column now holds the full
+  64-bit ID, and reuse and truncation test it with core's
+  `GlobalVisCheckRemovableFullXid`, as btree does for its deleted pages. The
+  standby conflict horizon (#2440) uses it unchanged. The upgrade from
+  1.0-alpha4 widens each stored ID against the current one, and a 32-bit value
+  that a build from before the 1.0-alpha5 tag wrote is widened the same way when
+  it is read, so its range is never reused early. The catalog does not change.
+- A hostile Iceberg table or REST catalog can no longer make one backend hold
+  many GB from KB of metadata (#2434). Each manifest's decoded entries are
+  freed when its entries have been handed on, so a manifest list naming one
+  manifest eight times costs what one listing does, not eight times. A deletion
+  vector whose data file the scan does not read is not decoded, and a vector
+  keeps only the positions below its data file's row count; one that names a
+  position more often than its file has rows is refused with XX001. Each Puffin
+  file is read and its footer parsed once per scan, not once per vector, which
+  made 4000 vectors in one file take 60 s. A delete file the snapshot lists more
+  than once is read once, at its largest sequence number, which leaves the
+  result unchanged; data files are still not de-duplicated. A metadata file, a
+  name mapping, a Puffin footer or a REST catalog reply holding more than
+  8,000,000 JSON values or 1,000,000 objects and arrays is refused with 54000
+  before it is parsed. The two limits are the new superuser settings
+  `pgcolumnar.iceberg_json_max_values` and
+  `pgcolumnar.iceberg_json_max_containers`, and the refusal's hint names the
+  one to raise: the defaults refuse a table with more than about 333,000
+  unexpired snapshots. Such a document used to inflate about 88 times as jsonb,
+  with no check for interrupts: 22 million empty arrays peaked at 5.6 GB, and
+  60 MB of zeros raised XX000. New suite `iceberg_hostile_metadata` and its
+  pytest twin measure each against a control.
+- `iceberg_rest_scan` no longer reads a local file a REST catalog names (#2435).
+  The catalog's `metadata-location` had its `file://` stripped and was read as a
+  server path, so a catalog could name any file the caller may read: a bare
+  name was read from the data directory, and the first token of a file that is
+  not JSON reached the error. A `file://` or schemeless location is now refused
+  with 22023 unless a superuser turns on the new setting
+  `pgcolumnar.iceberg_rest_allow_local_metadata`, which a catalog serving local
+  tables, such as a test setup, needs.
+- Parquet pages and Avro manifests no longer size a buffer from a length the
+  file states but cannot back, and GZIP, BROTLI and ZSTD pages can be
+  cancelled (#2433). A SNAPPY page's stream length was trusted before it was
+  compared with the page header: 110 bytes claiming 1 GiB reserved 1 GiB, and
+  a claim of 0xFFFFFFFF failed `XX000 invalid string enlargement request
+  size: -1`. Both are now refused as a corrupt page (XX001) before anything is
+  allocated, as is a page whose declared size is exactly 1 GiB, which failed
+  54000. A GZIP page whose output buffer could not be allocated leaked zlib's
+  state, about 4 kB a page for the life of the backend; zlib now allocates
+  through `palloc`. GZIP, BROTLI and ZSTD pages decoded in one call, so 1.6 kB
+  of BROTLI bought 2.5 s that a `statement_timeout` could not stop; they now
+  decode at most 4 MiB between interrupt checks, and the timeout lands within
+  about 10 ms. ZSTD decodes straight into the page's own buffer, so a frame's
+  stated window costs nothing: a 113-byte page stating a 2^27 window would
+  otherwise reserve 128 MiB per read. An Avro block's entry count sized and zeroed the entry array
+  before any entry decoded, so a 144-byte manifest claiming six million entries
+  reached 1 GB of memory and 6.5 million failed XX000. A block may now claim no
+  more entries than it has bytes left (XX001), a manifest of more entries than
+  one 1 GiB array holds is refused 54000, and the array doubles as entries
+  decode instead of growing by each block's count.
+  `test/codec_untrusted_sizes.sh` and its pytest twin.
+- A hot standby no longer reads other rows, or fails to decode a row group, when a
+  rewrite on the primary reuses the byte range of a group that an older standby
+  snapshot still sees (#2440). Freed space was reused once the primary's own
+  horizon had passed the freeing transaction, and nothing told the standby. A
+  rewrite that reuses a range, and an end truncation, now WAL-log the freeing
+  transaction as a snapshot-conflict horizon first, so the standby cancels an
+  older query with SQLSTATE 40001 after `max_standby_streaming_delay`, as it does
+  after a heap prune. With `hot_standby_feedback` on, reuse waits for the standby
+  instead and nothing is cancelled.
+- An `UPDATE` of a row whose row group a concurrent rewrite, such as
+  `compact_rewrite` or `recluster`, retired and committed fails with the
+  retryable `40001` (`row group was compacted concurrently`) on a table with a
+  unique index, as it does without one (#2441). It raised `23505`, which
+  applications treat as permanent: the new version's unique check met the
+  rewrite's copy of the key before the flush's check was reached. A rewrite still
+  open when the `UPDATE` reaches the row can still give `23505`.
+- An object-store endpoint that carries userinfo is refused without quoting it
+  (#2424). The refusal used to quote the endpoint, password included, so a
+  password in `AWS_ENDPOINT_URL`, the server's `endpoint` option or a catalog's
+  vended `s3.endpoint` reached any role that could read the table, and the
+  server log. The message now names where the endpoint came from instead.
+- Web identity's STS handling is stricter (#2420). The credentials come only
+  from the one `<Credentials>` element outside comments, CDATA and `<Error>`
+  elements, so a decoy block ahead of it is no longer used. A reply with no such
+  element, more than one, or a value given twice is refused with 28000. An STS
+  204 is refused naming its status, as other non-200 replies are, instead of
+  failing as a connection error: the object-store request path no longer reads
+  a body for a 204 or 304. A token file holding a NUL byte gets its own message
+  instead of "is empty". `AWS_STS_ENDPOINT` holding whitespace or a control
+  character, or carrying userinfo, is refused with 22023, and the message no
+  longer echoes the URL's password.
+- A remote export refused while its target is resolved no longer leaves about
+  2 kB behind in `TopMemoryContext` for the life of the session (#2414). The
+  object-store sink was allocated before its target was resolved. A refusal
+  there left the sink behind, with its copies of the access key id, secret and
+  token. The refusals are userinfo, no object path, a bad port, and an `s3://`
+  target with no region or endpoint. The target is now resolved first. This applies to
+  `export_parquet`, `export_arrow` and every other remote write.
+- An object-store port with trailing junk is refused instead of truncated
+  (#2412). Every port was read with `atoi`, which stops at the first non-digit,
+  so an endpoint of `http://host:9000x` connected to port 9000 and
+  `http://host:8O`, a letter O, to port 8, with no error. One parser now reads
+  every port: a decimal number from 1 to 65535 that runs to the next `/` or the
+  end of the authority. A `pgcolumnar_parquet` server's `endpoint` is checked at
+  `CREATE` and `ALTER`, and `AWS_ENDPOINT_URL`, a REST catalog's vended
+  `s3.endpoint`, a stored server endpoint, and the URL given to `read_parquet`,
+  `export_parquet` or as an Iceberg REST catalog's URI are checked at the read,
+  before any connection. Each refuses with 22023 and names the source. New
+  suite `objstore_endpoint_port`.
+- A CR or LF in an S3 region, access key id, session token or endpoint no
+  longer splits a request header (#2410). The signer wrote the region and key
+  id into `Authorization` and the token into `x-amz-security-token` unchecked,
+  so a value carrying CR/LF put what followed on the wire as a header of its
+  own, whether it came from a REST catalog's vended config, a
+  `pgcolumnar_parquet` server or user mapping, or the `AWS_*` environment. Each
+  source now refuses CR and LF with 22023, naming the option, key or variable
+  and never the value: the FDW validator at `CREATE` and `ALTER`, the vended
+  `s3.*` and `client.region` keys, and the environment read. Both S3 signers
+  refuse them as well before writing a byte, which covers an option stored
+  before the validator checked it. New suite `objstore_header_crlf`.
+- An Avro `deflate` block, the usual codec of Iceberg manifests, can be
+  cancelled, no longer leaks zlib's state when it fails, and its errors name
+  the file (#2400). The inflater let zlib allocate with `malloc`, so an ERROR
+  raised while the stream was open (out of memory as the buffer grew towards
+  the 256 MiB block limit) never freed zlib's state and window: about 40 kB per
+  failed block, for the life of the backend. zlib now allocates through
+  `palloc`, as the gzip `metadata.json` reader's does, so the memory context
+  frees it. It never checked for interrupts, so a `statement_timeout` or cancel
+  waited for the whole block; it now inflates at most 4 MiB per call and checks
+  between calls, so a statement reading a 200 MiB block ends within milliseconds
+  of its timeout rather than about 160 ms later, at the block's end, on PG 18.
+  And `corrupt Avro deflate block`, `truncated Avro deflate block` and
+  `Avro block exceeds 268435456 bytes` now say `in "<file>"`, as the snappy and
+  zstandard codecs' errors do. `test/avro_deflate.sh` and its pytest twin.
+- On a columnar table with a unique index, an `UPDATE` of one key no longer
+  waits for every other open transaction that wrote to the table (#2390). The
+  unique check fetches the existing row under a dirty snapshot and waits on the
+  transaction ids the fetch reports. The fetch reported the ids of the last
+  catalog row it had read, usually another transaction's row group, and not
+  the ids of the row itself. So two sessions that updated different rows took
+  turns, one whole transaction at a time, where heap doesn't wait. A duplicate
+  of a committed key also waited before it failed with 23505. The ids now come
+  from the row's own row group and delete vector. Two sessions that update rows
+  in different row groups go on at the same time. Deletes in one row group
+  still take turns on that group's delete vector, as documented. The same fix
+  closes the opposite case: with `pgcolumnar.enable_unique_insert_lock` off, an
+  insert of a key that another open transaction had inserted didn't wait when a
+  later row group had committed. It failed with 23505, and if the other
+  transaction then rolled back, the key was lost. A new suite,
+  `dirty_fetch_xid`, compares 34 scenarios with heap.
+- The raw snappy decoder copies a copy element that does not overlap its own
+  output with one `memcpy`, and can be cancelled (#2386). It decodes Parquet
+  SNAPPY pages and Avro snappy manifest blocks, and it copied every copy one byte
+  at a time: a 256 MiB page of 64-byte copies took 2.9 s, and the same Avro block
+  2.4 s, now 0.67 s and 0.22 s on PG 18. A copy whose offset is below its length
+  is copied in chunks of at most `offset` bytes, so the output is unchanged. The
+  decoder now checks for interrupts every 4 MiB of output, so
+  `pg_cancel_backend` lands in milliseconds rather than after the whole block
+  (2.3 s). `test/snappy_copies.sh` and its pytest twin, whose two speed ratios
+  are skipped under `PGC_SKIP_TIMING`.
+- A transaction past its unique-key bucket budget no longer deadlocks with the
+  holder of a bucket it waits on when that holder inserts another key into the
+  same index (#2396). It held its whole-index lock while it waited, so the
+  holder's next insert there waited for it, and the deadlock detector aborted one
+  of the two (40P01). Before the budget (#2377) both committed. Now, before it
+  waits on a bucket, it takes the buckets of the keys its whole-index lock
+  covered as held locks, gives that lock back, and takes it again for its next
+  key. Each such wait adds at most `unique_lock_buckets` locks, only in the index
+  where it waits. The whole-index lock now belongs to the top transaction, so a
+  rolled-back savepoint keeps it until commit. `test/unique_lock_table.sh` and
+  `test_unique_lock_table.py`: the pinned check now wants both to commit, with a
+  heap control, and arms for the flip between the two modes, a savepoint, a
+  prepared transaction, a deferrable index and the lock-table bound. Another
+  arm pins that taking a covered bucket waits for an inserter passing through it,
+  so that inserter can't commit a second copy of the key.
+- A bulk `INSERT` or `UPDATE` over many columnar partitions with a unique index no
+  longer runs the server out of lock table (#2377). Each insert held a unique-key
+  lock to commit, up to `pgcolumnar.unique_lock_buckets` (128) per index, so an
+  `UPDATE` over 105 partitions with a primary key at default settings failed with
+  `out of shared memory`. A transaction now holds at most the larger of
+  `unique_lock_buckets` and `row_lock_buckets` of them in all, and past that one
+  lock per further unique index it inserts into, which a same-key inserter, and
+  the validate scan of `CREATE UNIQUE INDEX CONCURRENTLY`, waits on. Other
+  inserts into that index wait for that transaction too. An insert inside the
+  budget only probes that lock, and gives back its bucket while it waits for it,
+  so the deadlocks review found between writers of different keys are gone. One
+  new case remained, fixed by #2396 above. A
+  developer setting, `pgcolumnar.unique_lock_hold_ms`, pauses an insert between its
+  two locks for the tests. docs/limitations.md measured the threshold instead of
+  bounding it. `test/unique_lock_table.sh` and `test_unique_lock_table.py`.
 
 - `pgcolumnar.compact_rewrite`, `recluster` and `recluster_hilbert` now run a
   table's index expressions and partial-index predicates as the table's owner,
@@ -955,6 +1405,228 @@ true until the next version shipped.
   `search_path`. The caller's identity and settings come back when it returns.
   `vacuum`, `vacuum_sorted` and `cluster` rebuild indexes through PostgreSQL,
   which already switched. `test_maintenance_runs_as_owner.py`.
+- A build can leave out zstd or lz4 on a server that has them (#2385). The
+  sources tested PostgreSQL's `HAVE_LIBZSTD` and `HAVE_LIBLZ4`, which
+  `pg_config.h` defines on every server configured `--with-zstd`/`--with-lz4`,
+  so the codecs were compiled in even when pkg-config could not find the
+  libraries; the module then took the functions from the postgres binary's own
+  libzstd. The Makefile now defines the extension's own `PGC_HAVE_ZSTD` and
+  `PGC_HAVE_LZ4`, and `make PGC_WITHOUT_ZSTD=1` or `PGC_WITHOUT_LZ4=1` leaves
+  each out. Without the library, a table asking for the codec is stored
+  uncompressed, and a chunk, Parquet column, Parquet export, Arrow body or
+  `zstandard` Avro file (#2384) that needs it is refused with 0A000. The Arrow refusal no longer names
+  `columnar.import_arrow`, which `read_arrow` also reached. One PG 18 step per
+  library in each of the pytest and suites jobs runs the new suite against a
+  build without it; the steps without libzstd also run the Avro codec suite.
+- A build can leave out zlib on a server that has it (#2389). The sources
+  tested PostgreSQL's `HAVE_LIBZ`, which every server built with zlib defines,
+  and the Avro and Puffin readers used zlib with no test at all, so a build
+  without zlib did not compile. The Makefile now defines the extension's own
+  `PGC_HAVE_ZLIB`, and `make PGC_WITHOUT_ZLIB=1` leaves zlib out. The CRC-32 of
+  an Avro snappy block and of a Puffin deletion vector uses zlib's `crc32` when
+  the build has zlib, and PostgreSQL's `TRADITIONAL_CRC32`, which gives the same
+  values, when it does not, so both read in either build. zlib's is kept where
+  it can be because it is about 8 times faster. Without zlib, an Avro `deflate` file, a gzip
+  `metadata.json`, and a Parquet GZIP page or export are refused with 0A000.
+  One PG 18 step in each of the pytest and suites jobs runs the new suite
+  against a build without zlib.
+- A bulk `DELETE` or `UPDATE` over many columnar partitions no longer runs the
+  server out of lock table (#2371). Each storage held up to
+  `pgcolumnar.row_lock_buckets` (1024) row-identity locks to commit, so 14
+  partitions at default settings failed with `out of shared memory`, and other
+  sessions could too while it ran. A transaction now holds at most
+  `row_lock_buckets` of them in all, and past that one lock per further storage
+  it writes. A same-row `UPDATE` on a table with a unique index waits on that
+  lock, so it still gets 40001. docs/configuration.md and docs/limitations.md
+  said the old bound prevented this. The cost: such a transaction makes other
+  `UPDATE`s of those storages wait until it ends, even on rows it did not touch,
+  so two bulk `UPDATE`s can now meet in a retryable 40P01 (#2376, documented in
+  docs/limitations.md). The internal setting `pgcolumnar.row_lock_hold_ms`
+  pauses inside the same-row wait, for tests. `test/row_lock_table.sh` and
+  `test_row_lock_table.py`.
+
+- `REINDEX CONCURRENTLY` and `CREATE INDEX CONCURRENTLY` on a columnar table drop
+  the entries of deleted rows while another session holds an older snapshot, as on
+  heap (#2379). A concurrent build kept a deleted row's entry unless the row was
+  dead to every running snapshot, so one idle `REPEATABLE READ` session anywhere
+  made `REINDEX CONCURRENTLY` reclaim nothing: with 90% of 100,000 rows deleted the
+  index stayed at 2,260,992 bytes where heap's went to 245,760. A concurrent build
+  now indexes exactly the rows its own snapshot sees, as heap's does, in the
+  parallel build too. A plain `CREATE INDEX` or `REINDEX` still keeps the rows an
+  older snapshot sees. The extra entries were filtered at fetch, so no query
+  returned a wrong row. docs/limitations.md. `test/index_concurrently.sh` and
+  `test_index_concurrently.py`.
+
+- `iceberg_scan`, the `pgcolumnar_iceberg` foreign table and the REST catalog
+  scan hold each position delete in about 8 bytes, not one allocation and one
+  copy of its data-file path (#2126). 2,000,000 position deletes peaked 207
+  bytes a row above the delete-free scan, about 100 bytes plus the path length,
+  with no `work_mem` bound. Now the deletes are grouped by data file as they are
+  read, each path is held once, and the index is sized by the data files rather
+  than by the delete rows: the same scan peaks 14 bytes a row above, and runs in
+  1.18 s instead of 1.56 s. A delete row that names no data file the scan
+  reads, or only files the foreign table prunes, is validated and dropped, so it
+  costs nothing. The DEBUG1 line for the index now reports `kept=`. A new suite,
+  `iceberg_pos_delete_memory`, measures the excess over the delete-free control
+  at 2,000,000 deletes.
+- An `UPDATE` on a columnar table with many row groups no longer costs
+  O(rows x row groups) (#2374). Core re-fetches each old row by its item pointer
+  under SnapshotAny, and so do `DELETE ... RETURNING` and a row trigger's OLD and
+  NEW. The row-group lookup memoized only MVCC snapshots, so every such fetch read
+  the storage's whole row-group list from the catalog: 80,000 rows in 80 groups
+  took 2.2 s against 0.2 s for 20,000 rows in 20, while the `DELETE` of the same
+  rows stayed linear. SnapshotAny now has a slot in the same memo. At 16,000 rows
+  in 16 groups the `UPDATE` read 376,096 row-group catalog tuples; it now reads
+  112. `test/update_group_scaling.sh` and `test_update_group_scaling.py`.
+- A row trigger whose body writes no longer makes an `INSERT`, `COPY`, `UPDATE`
+  or `DELETE` on a columnar table quadratic (#2369). The decoded-group fetch cache
+  was scoped to the command, and a nested statement that writes advances the
+  command id, so every firing re-decoded its row's whole group: an `AFTER INSERT`
+  trigger logging each row to a heap table took 1,075 ms for 16,000 rows against
+  133 ms for 4,000. The cache is now scoped to the top-level statement, and a
+  wipe of a storage's metadata (the non-transactional `TRUNCATE` of a table
+  created in the same transaction) retires it early. At 8,000 rows in one group
+  the writing trigger fetched 151,986 blocks of the table against 8,004 for an
+  empty trigger body; it now fetches 8,022.
+  `test/nested_write_fetch_cache.sh` and `test_nested_write_fetch_cache.py`.
+- `iceberg_scan`, `read_avro_manifest` and `read_manifest_list` read Avro
+  manifests compressed with `snappy` or `zstandard` (#2124). Java Iceberg writes
+  them when `write.manifest.compression-codec` is `snappy` or `zstd`, and the
+  reader refused both with `0A000 Avro codec "zstandard" is not supported yet`.
+  A snappy block's big-endian CRC32 is checked against its decoded bytes. No
+  buffer is sized from a length the bytes cannot back. A snappy length past the
+  format's 64/3 expansion bound fails with XX001. A zstd frame's stated size is
+  checked against the 256 MiB block limit, and it never sizes the buffer. Every
+  codec counts toward the 1 GiB manifest limit in decompressed bytes. `bzip2`,
+  `xz`, and `zstandard` in a build without libzstd are refused with 0A000, and
+  the message now names the file. `test/avro_codecs.sh` and its pytest twin,
+  with Java Iceberg 1.12's own manifests as fixtures. docs/limitations.md.
+- A Parquet column in a codec this build cannot decode is refused by name (#2124).
+  BROTLI, LZO, the Hadoop-framed LZ4 (codec 5), a codec number parquet.thrift does
+  not define, and GZIP, ZSTD or LZ4_RAW in a build without their library used to
+  fail as XX001 "could not decode Parquet column 0 in row group 0". That message
+  named neither the codec nor the file. `read_parquet`, the Parquet foreign table
+  and `import_parquet` now refuse such a column with SQLSTATE 0A000, naming the
+  file, the column and the codec. Only the columns a query reads are checked.
+- `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` apply `NOT NULL`,
+  `CHECK` and the partition constraint to each row, as an `INSERT` does (#2364).
+  They stored a row an `INSERT` refuses with 23502 or 23514. A row imported into
+  a partition outside its bound was then pruned from every query through the
+  parent. A stored generated column kept the file's value; it is now computed
+  from its expression. A violating row fails the call with the `INSERT`'s error
+  and DETAIL, and nothing from the call is stored. A `NOT ENFORCED` `CHECK` is
+  not applied. docs/limitations.md. `test/import_constraints.sh` and
+  `test_import_constraints.py`.
+
+- `pgcolumnar.import_arrow` and `pgcolumnar.import_parquet` fire the triggers and
+  check the foreign keys that `COPY FROM` fires and checks (#2367). With no index
+  on the target they checked no foreign key and fired no `AFTER` row trigger, so
+  a row an `INSERT` refuses with 23503 was stored. No target fired a `BEFORE` row
+  trigger or a statement trigger. `BEFORE` row triggers now run first and may
+  change or skip a row. A skipped row is not stored and not counted in the
+  result. The generated columns and the constraints are applied to the row the
+  trigger returns. `AFTER` row triggers, the foreign key checks, statement
+  triggers and transition tables behave as for `COPY FROM`, index or not. A
+  deferred foreign key is checked at commit. `WHEN`, `DISABLE TRIGGER` and
+  `session_replication_role` apply as they do for `COPY FROM`. An import into a
+  table with an index and a row trigger no longer ends with the WARNING
+  `resource was not closed: TupleDesc`. docs/limitations.md.
+  `test/import_triggers.sh` and `test_import_triggers.py`.
+
+- `pgcolumnar.stats`, `sort_status`, `maintenance_due`, `analyze` and `expire`
+  refuse a partitioned table with `42809`, say it is a partitioned table, and hint
+  to call them on each partition, naming `pg_partition_tree` (#2337). The first
+  four failed with `42809` from inside their PL/pgSQL body with no hint. `expire`
+  said the table had no declared retention and hinted to declare one, which
+  `set_options` refuses on a partitioned table. A parent `USING pgcolumnar` that
+  holds a retention default is refused too, rather than read as a retention.
+
+- `pgcolumnar.compact`, `compact_rewrite`, `merge_small_groups`, `vacuum`,
+  `vacuum_sorted`, `cluster`, `cluster_hilbert`, `recluster`, `recluster_hilbert`,
+  `truncate`, `export_parquet`, `export_arrow`, `add_projection`,
+  `drop_projection` and `column_extent` refuse a partitioned table the same way
+  (#2348). Each said only that the relation was "not a columnar table", although
+  every partition of it may be one. `add_projection` now checks ownership before
+  the relation's type, as `drop_projection` does: a role that does not own the
+  table was told whether it was columnar.
+
+- `pgcolumnar.read_projection` and `reconstruct_via_projection` refuse a
+  partitioned table the same way, and `import_arrow` refuses one as
+  `import_parquet` does, with `42809`, "cannot import into relation" and the
+  detail that it has no storage of its own, plus a hint that names
+  `pg_partition_tree` and the `INSERT ... SELECT` from `read_arrow` that routes
+  each row to its partition (#2352). Each said only that the relation was "not a
+  columnar table". `read_projection` and `reconstruct_via_projection` now check
+  SELECT before the relation's type, so a role that may not read the table is no
+  longer told whether it is columnar.
+
+- A `COMMIT`, `END`, `ROLLBACK`, `ABORT`, `PREPARE TRANSACTION` or `ROLLBACK
+  TO SAVEPOINT` that ends an aborted transaction block no longer aborts the
+  backend on a server built with assertions (#2358). Since #2115 the utility
+  hook looked the access method up in the catalog before anything else, and
+  in an aborted block, where no catalog read is allowed, that failed
+  `Assert(IsTransactionState())` and the postmaster restarted every backend.
+  It happened in any database without the extension while the library was
+  preloaded (`BEGIN; INSERT INTO nosuch VALUES (1); COMMIT;` was enough),
+  after a `DROP EXTENSION` earlier in the block, and in a database with the
+  extension when another session changed `pg_am` while the block was open. A release build read the
+  catalog in the aborted transaction and went on. The hook now passes a
+  statement run outside a live transaction straight through.
+  `test/utility_aborted_block.sh` and `test_utility_aborted_block.py`.
+- A row trigger can delete or update a row its own statement inserted when the
+  trigger's statement reaches it through an Index Scan (#2356). Row triggers run
+  before the inserting statement flushes its write buffer, and the Index Scan
+  found the row in that buffer, but the delete then needed a row group covering
+  it and stopped with XX000 `columnar: cannot delete row N: no row group covers
+  it`. An AFTER INSERT trigger running `DELETE FROM t WHERE id = NEW.id` on a
+  150,000-row table with a primary key failed at default settings, and so did an
+  UPDATE of NEW, an AFTER UPDATE trigger updating NEW, and a BEFORE INSERT
+  trigger deleting an earlier row of the same INSERT. Heap deletes or updates the
+  row. No shape returned wrong rows; each one failed. Seq, bitmap and custom
+  scans flush the buffer when they begin, so they always worked. Delete and
+  update now flush the relation's write state first when their target row is
+  still buffered, including inside a plpgsql EXCEPTION block (#1360).
+  `test/trigger_buffered_rows.sh` and `test_trigger_buffered_rows.py`.
+
+- An Iceberg foreign table read a referenced column as NULL, and a filter on it
+  dropped every row, when a column declared before it was dropped or has no
+  field in the data file, which is the normal case after a column is added to
+  the table (#2353). After `add_column("b")` on a table `(id, a)`, a foreign
+  table `(id bigint, b int, a int)` answered `SELECT a` with NULL, NULL instead
+  of 10, 20, and `WHERE a = 20` with no row. `SELECT *` was right unless a
+  dropped column came first. The foreign table built its projection mask by
+  attribute and the Parquet reader read it by bound column, which skips the
+  dropped and absent ones. The mask is now indexed by attribute everywhere, the
+  Parquet foreign table's included. `iceberg_scan` was not affected.
+  `test/iceberg_fdw_projection.sh` and `test_iceberg_fdw_projection.py`,
+  `test/parquet_skip_index.sh` and `test_parquet_skip_index.py`.
+
+- `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a
+  columnar table, and so does `currtid2()` (#2100). They failed with `0A000`
+  "get latest tid is not supported yet". The statement changes exactly the row the
+  cursor last returned, on every scan path. A columnar row keeps no link to its
+  updated version, so a second positioned update at one position, or one after a
+  concurrent committed update, changes nothing; `docs/limitations.md` lists these.
+- `pgcolumnar.compact_rewrite`, `recluster`, `recluster_hilbert`,
+  `merge_small_groups`, `expire`, `vacuum`, `vacuum_sorted`, `cluster` and
+  `cluster_hilbert` refuse a table that an open cursor of the same session
+  still reads, with SQLSTATE 55006 (#2319). Each one retires row groups in the
+  transaction, and a cursor opened earlier in that transaction then read
+  wrong rows with no error: after `compact_rewrite` an Index Scan cursor
+  returned 2726 of 3000 rows and a Bitmap Heap Scan cursor returned one row
+  218 times. After `vacuum` a Seq Scan cursor failed with XX001. PostgreSQL's
+  `CLUSTER`, `VACUUM FULL` and `TRUNCATE` refuse an open cursor the same way.
+  Close the cursor first. A scan of the same statement counts as well, since
+  one still running when a group retires reads wrong rows too (2729 of 3000
+  through an Index Scan on main, with the verb called from a WHERE clause).
+  As with core's `TRUNCATE`, a statement whose scan of the table has already
+  finished, such as `SELECT (SELECT count(*) FROM t), pgcolumnar.vacuum('t')`,
+  is refused as well: run the verb as its own statement.
+  `pgcolumnar.compact()` is not refused: it retires only fully deleted groups,
+  and a cursor reads the same rows across it. docs/limitations.md.
+  `test/cursor_rewrite_in_use.sh` and `test_cursor_rewrite_in_use.py`;
+  `native_fetch_group_memo` and `native_vacuum_race` no longer call a verb in
+  a statement that reads the table.
 - A Parquet data page whose definition or repetition levels exceed the column's
   maximum is refused as corrupt (XX001) (#2332). The level decoder never compared
   a level with the maximum: a definition level above it read as NULL, or for a
@@ -1319,7 +1991,7 @@ true until the next version shipped.
   `recluster_hilbert` refuse too: they moved rows, so a deferred foreign-key
   or unique check skipped the moved row, and COMMIT stored an orphan row or a
   duplicate key with no error. `SET CONSTRAINTS ALL IMMEDIATE` fires the events
-  first. An open cursor on the table is still allowed: it reads every row.
+  first. An open cursor on the table is refused as well since #2319.
   docs/limitations.md. `test/rewrite_pending_triggers.sh` and
   `test_rewrite_pending_triggers.py`.
 - A row too big for a pgcolumnar table is refused before anything is written,

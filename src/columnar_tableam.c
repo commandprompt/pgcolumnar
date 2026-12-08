@@ -63,9 +63,13 @@
 #include "storage/read_stream.h"
 #endif
 #include "storage/lmgr.h"
+#include "storage/latch.h"
 #include "storage/smgr.h"
 #include "storage/spin.h"
 #include "utils/builtins.h"
+#include "utils/tuplesort.h"
+#include "catalog/pg_operator_d.h"
+#include "catalog/pg_type_d.h"
 #include "optimizer/planner.h"
 #include "optimizer/planmain.h"
 #include "nodes/makefuncs.h"
@@ -85,6 +89,7 @@
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 #include "columnar_objstore.h"
+#include "columnar_iceberg.h"	/* the Iceberg JSON budget settings (#2434) */
 
 PG_MODULE_MAGIC;
 
@@ -107,6 +112,8 @@ bool		pgcolumnar_objstore_buffered = true;	/* #393 */
 bool		pgcolumnar_objstore_pin_reads = true;	/* #1866 */
 int			pgcolumnar_objstore_part_size = 0;	/* #394 remote part size */
 char	   *pgcolumnar_objstore_allowed_endpoints = NULL;	/* #393 allow-list */
+bool		pgcolumnar_iceberg_rest_allow_local_metadata = false;	/* #2435 */
+static char *pgcolumnar_objstore_debug_connect_to = NULL;	/* #2123 test hook */
 int			pgcolumnar_objstore_s3_addressing = COLUMNAR_S3_ADDRESSING_PATH;	/* #621, #2091 */
 bool		pgcolumnar_autovacuum = false;		/* #415 daemon master switch */
 int			pgcolumnar_autovacuum_naptime = 60;
@@ -121,6 +128,7 @@ int			pgcolumnar_merge_hold_ms = 0;	/* dev/test: #2254 merge between choosing an
 int			pgcolumnar_row_bytes_limit_test = 0;	/* dev/test: #2178 row size limit */
 int			pgcolumnar_vm_set_release_hold_ms = 0;	/* dev/test: #2268 set-to-release window */
 int			pgcolumnar_delete_flush_hold_ms = 0;	/* dev/test: #2268 flush lock-to-row window */
+int			pgcolumnar_validate_hold_ms = 0;	/* dev/test: #2099 reference snapshot to first row group */
 
 /* pgcolumnar.objstore_s3_addressing (#621, #2091) */
 static const struct config_enum_entry pgcolumnar_s3_addressing_options[] = {
@@ -561,6 +569,29 @@ typedef struct PgColumnarSlot
 	 * again. 0 when the decode must, as for an index fetch.
 	 */
 	uint64		settledStorageId;
+
+	/*
+	 * #2101: the scan that stored the row, so getsysattr can find its row
+	 * group under the scan's own snapshot. Per row, like rel above; NULL when
+	 * the row did not come from a scan, and then xmin is not answered.
+	 */
+	Relation	scanRel;
+	Snapshot	scanSnapshot;
+
+	/*
+	 * #2101: every row group that snapshot sees, with the xmin its rows report,
+	 * loaded on the first system-column read and kept for the rest of the scan.
+	 * These describe the scan, not the row, so clearing the slot keeps them;
+	 * the key says when they no longer apply.
+	 */
+	Relation	gxRel;
+	uint64		gxStorageId;
+	Snapshot	gxSnapshot;
+	CommandId	gxCurcid;
+	TransactionId gxSnapXmin;
+	int			gxCount;
+	int			gxLast;
+	struct PgColumnarGroupXmin *gx;
 } PgColumnarSlot;
 
 /*
@@ -724,6 +755,16 @@ pgcolumnar_slot_init(TupleTableSlot *slot)
 	cslot->wanted = NULL;
 	cslot->sparse = false;
 	cslot->settledStorageId = 0;
+	cslot->scanRel = NULL;
+	cslot->scanSnapshot = NULL;
+	cslot->gxRel = NULL;
+	cslot->gxStorageId = 0;
+	cslot->gxSnapshot = NULL;
+	cslot->gxCurcid = InvalidCommandId;
+	cslot->gxSnapXmin = InvalidTransactionId;
+	cslot->gxCount = 0;
+	cslot->gxLast = 0;
+	cslot->gx = NULL;
 }
 
 static void
@@ -739,30 +780,263 @@ pgcolumnar_slot_clear(TupleTableSlot *slot)
 	cslot->xmin = InvalidTransactionId;
 	cslot->sparse = false;		/* narrowed and wanted describe the slot: kept */
 	cslot->settledStorageId = 0;
+	cslot->scanRel = NULL;		/* the gx cache describes the scan: kept */
+	cslot->scanSnapshot = NULL;
 	TTSOpsVirtual.clear(slot);
 }
 
 /*
- * xmin, and only xmin, and only once pgcolumnar_tuple_satisfies_snapshot has
- * found it (#2060). Core's ExecCheckTupleVisible reads it straight after that
- * callback answers "not visible", to decide whether the row is this
- * transaction's own. Every other system column, and xmin at any other time,
- * fails as the virtual slot does.
+ * PgColumnarSlotNoteScan
+ *		Record the scan that stored the row in slot (#2101), after the store.
+ *		A slot of another kind is left alone.
+ */
+void
+PgColumnarSlotNoteScan(TupleTableSlot *slot, Relation rel, Snapshot snapshot)
+{
+	PgColumnarSlot *cslot = (PgColumnarSlot *) slot;
+
+	if (slot->tts_ops != &PgColumnarSlotOps)
+		return;
+	cslot->scanRel = rel;
+	cslot->scanSnapshot = snapshot;
+}
+
+/*
+ * The row a write just stored in slot is this (sub)transaction's own (#2101,
+ * OffgridwithJD's B1): INSERT and UPDATE ... RETURNING xmin read it straight
+ * from this slot, before any scan. Heap answers GetCurrentTransactionId()
+ * there, and the buffered row is flushed into a group stamped with that same
+ * id, which system_columns checks against the row's later xmin. COPY's
+ * multi_insert has no RETURNING, so no read reaches its slots.
+ */
+static void
+pgcolumnar_slot_note_write(TupleTableSlot *slot)
+{
+	if (slot->tts_ops == &PgColumnarSlotOps)
+		((PgColumnarSlot *) slot)->xmin = GetCurrentTransactionId();
+}
+
+/*
+ * A row a fetch reconstructed from this transaction's write buffer has no row
+ * group yet, so a lookup among groups cannot find it (OffgridwithJD, review of
+ * #2354: an AFTER ROW trigger reading its own row through an Index Scan). Its
+ * xmin is the buffer owner's id, which the flush will stamp on its group;
+ * invalid when unknown, and then the read fails as it did.
+ */
+static void
+pgcolumnar_slot_note_buffered(TupleTableSlot *slot, Relation rel, uint64 rowNumber)
+{
+	if (slot->tts_ops == &PgColumnarSlotOps)
+		((PgColumnarSlot *) slot)->xmin = PgColumnarBufferedRowXmin(rel, rowNumber);
+}
+
+/*
+ * The xmin of the row in a slot a scan filled (#2101), into *xmin; false when
+ * it cannot be known, and then the caller fails as a virtual slot does rather
+ * than guess. The row's group is found among the groups the scan's snapshot
+ * sees, loaded once per scan. A sequential or custom scan flushes this
+ * transaction's write buffer before it reads, so a row it returns is in a
+ * flushed group. A fetch by row number (an index, bitmap or row-version fetch)
+ * can return a row still in the buffer: it sets the slot's xmin itself, with
+ * pgcolumnar_slot_note_buffered. A row in no group is refused, never given
+ * the current transaction id untested.
+ */
+/* the index of the group of g[0..n) (sorted by firstRow) holding rowNumber, or -1 */
+static int
+group_xmin_find(const PgColumnarGroupXmin *g, int n, uint64 rowNumber)
+{
+	int			lo = 0;
+	int			hi = n - 1;
+
+	while (lo <= hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+
+		if (rowNumber < g[mid].firstRow)
+			hi = mid - 1;
+		else if (rowNumber - g[mid].firstRow >= g[mid].rowCount)
+			lo = mid + 1;
+		else
+			return mid;
+	}
+	return -1;
+}
+
+static bool
+pgcolumnar_slot_row_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
+{
+	TupleTableSlot *slot = (TupleTableSlot *) cslot;
+	Relation	rel = cslot->scanRel;
+	Snapshot	snap = cslot->scanSnapshot;
+	uint64		storageId;
+	uint64		rowNumber;
+	int			lo;
+
+	if (rel == NULL || !ItemPointerIsValid(&slot->tts_tid))
+		return false;
+	rowNumber = PgColumnarItemPointerToRowNumber(&slot->tts_tid);
+	/*
+	 * The storage id is read from the metapage, a buffer read: once per scan,
+	 * not per row. A relation open for the scan keeps its storage, because
+	 * anything that gives it new storage (TRUNCATE, a rewrite) takes a lock
+	 * the scan's lock conflicts with.
+	 */
+	storageId = (rel == cslot->gxRel && cslot->gx != NULL)
+		? cslot->gxStorageId : PgColumnarStorageId(rel);
+	/*
+	 * The key holds the snapshot, its curcid and its xmin too. No SQL reaches a
+	 * slot with a second snapshot today, because an executor's es_snapshot is
+	 * fixed (OffgridwithJD, review of #2354: mutant MC survives), but a stale
+	 * array would answer wrongly and silently, so the key costs three compares
+	 * per row to rule that out. For a snapshot that is not MVCC the key holds
+	 * that snapshot, while the loader reads under the active snapshot.
+	 */
+	if (cslot->gx == NULL || cslot->gxRel != rel || cslot->gxStorageId != storageId ||
+		cslot->gxSnapshot != snap ||
+		(snap != NULL && (cslot->gxCurcid != snap->curcid ||
+						  cslot->gxSnapXmin != snap->xmin)))
+	{
+		if (cslot->gx != NULL)
+			pfree(cslot->gx);
+		cslot->gx = NULL;
+		cslot->gxCount = PgColumnarRowGroupXmins(storageId, snap, false,
+												 slot->tts_mcxt, &cslot->gx);
+		cslot->gxRel = rel;
+		cslot->gxStorageId = storageId;
+		cslot->gxSnapshot = snap;
+		cslot->gxCurcid = snap != NULL ? snap->curcid : InvalidCommandId;
+		cslot->gxSnapXmin = snap != NULL ? snap->xmin : InvalidTransactionId;
+		cslot->gxLast = 0;
+	}
+	/* a scan reads groups in order: try the last one first */
+	lo = cslot->gxLast;
+	if (lo < cslot->gxCount && rowNumber >= cslot->gx[lo].firstRow &&
+		rowNumber - cslot->gx[lo].firstRow < cslot->gx[lo].rowCount)
+	{
+		*xmin = cslot->gx[lo].xmin;
+		return true;
+	}
+	lo = group_xmin_find(cslot->gx, cslot->gxCount, rowNumber);
+	if (lo >= 0)
+	{
+		cslot->gxLast = lo;
+		*xmin = cslot->gx[lo].xmin;
+		return true;
+	}
+
+	/*
+	 * Not among the groups the scan's snapshot sees: a group this transaction
+	 * flushed under the current command, after the snapshot was taken, as when
+	 * an AFTER ROW trigger's first read flushes its own statement's row
+	 * (OffgridwithJD's B2). Look once more among this transaction's own groups
+	 * only. Rare, so not cached.
+	 */
+	{
+		PgColumnarGroupXmin *own;
+		int			n = PgColumnarRowGroupXmins(storageId, snap, true,
+												CurrentMemoryContext, &own);
+		int			k = group_xmin_find(own, n, rowNumber);
+		bool		found = k >= 0;
+
+		if (found)
+			*xmin = own[k].xmin;
+		pfree(own);
+		return found;
+	}
+}
+
+/*
+ * The xmin of the row in slot, into *xmin: the one a write, a buffered fetch
+ * or pgcolumnar_tuple_satisfies_snapshot noted first, else the row's group's.
+ * False when neither is known.
+ */
+static bool
+pgcolumnar_slot_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
+{
+	if (TransactionIdIsValid(cslot->xmin))
+	{
+		*xmin = cslot->xmin;
+		return true;
+	}
+	return pgcolumnar_slot_row_xmin(cslot, xmin);
+}
+
+/*
+ * The system columns of a columnar row (#2101). Columnar keeps no
+ * transaction id per row, but no transaction appends to another's row group,
+ * so the group's xmin is the xmin of every row in it: pgcolumnar_slot_row_xmin.
+ * xmax, cmin and cmax are 0: no row version is ever locked or replaced in
+ * place, and no command id is kept. They are answered only for a row with a
+ * columnar address.
+ *
+ * An xmin that pgcolumnar_tuple_satisfies_snapshot found comes first (#2060):
+ * core's ExecCheckTupleVisible reads it straight after that callback answers
+ * "not visible", to decide whether the row is this transaction's own.
+ * Anything else fails as the virtual slot does.
  */
 static Datum
 pgcolumnar_slot_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 {
 	PgColumnarSlot *cslot = (PgColumnarSlot *) slot;
+	TransactionId xmin;
 
-	if (attnum == MinTransactionIdAttributeNumber &&
-		TransactionIdIsValid(cslot->xmin))
+	if (attnum == MinTransactionIdAttributeNumber)
+	{
+		if (pgcolumnar_slot_xmin(cslot, &xmin))
+		{
+			*isnull = false;
+			return TransactionIdGetDatum(xmin);
+		}
+	}
+	else if ((attnum == MaxTransactionIdAttributeNumber ||
+			  attnum == MinCommandIdAttributeNumber ||
+			  attnum == MaxCommandIdAttributeNumber) &&
+			 (cslot->scanRel != NULL || TransactionIdIsValid(cslot->xmin)) &&
+			 ItemPointerIsValid(&slot->tts_tid))
 	{
 		*isnull = false;
-		return TransactionIdGetDatum(cslot->xmin);
+		return attnum == MaxTransactionIdAttributeNumber
+			? TransactionIdGetDatum(InvalidTransactionId)
+			: CommandIdGetDatum(0);
 	}
 
 	return TTSOpsVirtual.getsysattr(slot, attnum, isnull);
 }
+
+#if PG_VERSION_NUM >= 170000
+/*
+ * Whether this transaction, or one of its subtransactions, inserted the row in
+ * slot (#2450). From 17, RI_FKey_fk_upd_check_required asks this of the old row
+ * of every UPDATE of a table with a foreign key: a row of this transaction's
+ * own is checked even when its key is unchanged, because the UPDATE makes the
+ * INSERT's own check skip it. 15 and 16 read xmin through getsysattr instead,
+ * so the answer comes from the same xmin, tested as heap's slot tests its raw
+ * xmin.
+ *
+ * In practice the answer is always the row group's xmin (#2451 review). The
+ * only caller's old row comes from GetTupleForTrigger, which fetches it into
+ * the trigger's old-row slot with pgcolumnar_tuple_fetch_row_version, and that
+ * clears the slot first. The fetch notes an xmin only for a row it takes from
+ * the write buffer, but pgcolumnar_tuple_update has already flushed a buffered
+ * old row (pgcolumnar_flush_if_buffered), so the fetch finds it in a group.
+ * The noted xmin is still read first, so that this answer and getsysattr's
+ * come from one place. The fetch also notes its scan, and the old row was
+ * flushed either before the statement's snapshot or by this transaction, so
+ * pgcolumnar_slot_row_xmin finds its group. The virtual slot's error below is
+ * therefore a guard, not a tested behaviour: no SQL is known to reach it, and
+ * it never answers for a row it cannot place.
+ */
+static bool
+pgcolumnar_slot_is_current_xact_tuple(TupleTableSlot *slot)
+{
+	TransactionId xmin;
+
+	Assert(!TTS_EMPTY(slot));
+	if (pgcolumnar_slot_xmin((PgColumnarSlot *) slot, &xmin))
+		return TransactionIdIsCurrentTransactionId(xmin);
+	return TTSOpsVirtual.is_current_xact_tuple(slot);
+}
+#endif
 
 static void
 pgcolumnar_slot_materialize(TupleTableSlot *slot)
@@ -827,6 +1101,13 @@ pgcolumnar_slot_copy_heap_tuple(TupleTableSlot *slot)
 
 static const TupleTableSlotOps *
 pgcolumnar_slot_callbacks(Relation relation)
+{
+	return &PgColumnarSlotOps;
+}
+
+/* the columnar slot's operations, for a scan node that makes its own (#2101) */
+const TupleTableSlotOps *
+PgColumnarSlotCallbacks(void)
 {
 	return &PgColumnarSlotOps;
 }
@@ -1021,6 +1302,7 @@ pgcolumnar_scan_getnextslot(TableScanDesc sscan, ScanDirection direction,
 	ExecStoreVirtualTuple(slot);
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(scan->rs_base.rs_rd);
+	PgColumnarSlotNoteScan(slot, scan->rs_base.rs_rd, scan->rs_base.rs_snapshot);
 
 	return true;
 }
@@ -1444,6 +1726,13 @@ pgcolumnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	 */
 	PgColumnarLockUniqueKeys(rel, slot);
 
+	/*
+	 * Assign this (sub)transaction's id before the row is buffered, as
+	 * heap_insert does (#2101): the buffer records its owner's id at each append,
+	 * and an index fetch of the still-buffered row answers it as the row's xmin.
+	 * Assigned after, the first row a savepoint or a COPY wrote had none.
+	 */
+	(void) GetCurrentTransactionId();
 	rowNumber = PgColumnarWriteRowCid(writeState, rel, slot->tts_values,
 									slot->tts_isnull, cid);
 
@@ -1451,6 +1740,9 @@ pgcolumnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	PgColumnarProjectionFanoutRow(rel, writeState, rowNumber, slot->tts_values,
 								slot->tts_isnull);
 	PgColumnarWriteStateAfterAppend(writeState);	/* #1403 review */
+
+	/* the insert half of a partition move completes the delete's memo (#2446) */
+	PgColumnarUpdateMemoMoveInsert(rel, rowNumber, cid);
 
 	/*
 	 * A new row makes its block not all-visible; clear any VM bit so an
@@ -1466,6 +1758,7 @@ pgcolumnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	 */
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
+	pgcolumnar_slot_note_write(slot);
 }
 
 static void
@@ -1476,6 +1769,7 @@ pgcolumnar_multi_insert(Relation rel, TupleTableSlot **slots, int nslots,
 	PgColumnarWriteState *writeState = PgColumnarGetWriteState(rel);
 	int			i;
 
+	(void) GetCurrentTransactionId();	/* as heap_multi_insert does: see tuple_insert */
 	for (i = 0; i < nslots; i++)
 	{
 		uint64		rowNumber;
@@ -2564,11 +2858,11 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	 * xact to wait on; InitDirtySnapshot() leaves those fields uninitialised, and
 	 * HeapTupleSatisfiesDirty() -- which never runs on a columnar row -- is what
 	 * would reset and then set them for a heap row. Reset them here exactly as it
-	 * does at entry. The catalog read of the row's containing group below runs
-	 * under this same snapshot, so a group still being inserted by another
-	 * transaction sets xmin to that xact and the unique check waits on it; when
-	 * nothing covers the row the fields stay Invalid and the check does not wait
-	 * on stack garbage.
+	 * does at entry, so the check never waits on stack garbage. The fetch below
+	 * then sets them to THIS row's own writers (pgcolumnar_fetch_row): xmin to
+	 * the transaction still inserting its row group, xmax to the one still
+	 * deleting it. Another transaction's write to some other group of the table
+	 * sets neither, and the check does not wait for it (#2390).
 	 */
 	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY)
 	{
@@ -2589,7 +2883,10 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 		PgColumnarSlotStoreDeferred(slot, rel, snapshot, rowNumber);
 	else if (PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
 										 slot->tts_values, slot->tts_isnull))
+	{
 		ExecStoreVirtualTuple(slot);
+		pgcolumnar_slot_note_buffered(slot, rel, rowNumber);
+	}
 	else if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_DIRTY &&
 			 (TransactionIdIsValid(snapshot->xmin) ||
 			  TransactionIdIsValid(snapshot->xmax)) &&
@@ -2598,8 +2895,8 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 		/*
 		 * A DELETE STILL IN PROGRESS IS NOT A DELETE YET (#1341). The row reads
 		 * as gone only because another transaction's uncommitted delete-vector
-		 * row says so, and the catalog read above recorded that transaction in
-		 * the dirty snapshot. Answering "no such row" let _bt_check_unique insert
+		 * row says so, and the fetch above recorded that transaction in the
+		 * dirty snapshot as the row's xmax. Answering "no such row" let _bt_check_unique insert
 		 * a duplicate without waiting: when the delete then rolled back, the key
 		 * had two live rows. Measured before this change: an INSERT of k racing
 		 * an uncommitted DELETE of k, then a ROLLBACK, committed and left two
@@ -2607,10 +2904,12 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 		 *
 		 * Heap answers such a row as present, with xmax naming the deleter, and
 		 * the caller waits on it and asks again with the outcome known. Report
-		 * the row the same way. The snapshot's xmin/xmax are left as the catalog
-		 * read set them, so the caller waits on that transaction. If the in-progress
-		 * change was not the one that deleted this row, the cost is a wait and a
-		 * re-check, never a wrong answer. The row's values are not needed by the
+		 * the row the same way. The snapshot's xmin/xmax are left as the fetch
+		 * set them, so the caller waits on that transaction. They name only this
+		 * row's own writers (#2390): before, they named whichever catalog tuple
+		 * the fetch had judged last, so this branch also answered "present" for
+		 * a row this transaction had deleted itself, and the check waited on an
+		 * unrelated writer of the table. The row's values are not needed by the
 		 * uniqueness check, so they are fetched under SnapshotAny, as for a row
 		 * the caller already knows the fate of.
 		 */
@@ -2619,8 +2918,18 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	else
 		return false;
 
+	/*
+	 * The unique check's last question before it raises 23505, and a deferrable
+	 * constraint's recheck: is the writer's own new row still live? For the new
+	 * version of a row a concurrent rewrite moved and committed, answer with the
+	 * flush's 40001 instead (#2446). See PgColumnarUpdateMemoCheckSelf.
+	 */
+	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_SELF)
+		PgColumnarUpdateMemoCheckSelf(rel, rowNumber);
+
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
+	PgColumnarSlotNoteScan(slot, rel, snapshot);
 
 	return true;
 }
@@ -2660,15 +2969,21 @@ pgcolumnar_tuple_fetch_row_version(Relation rel, ItemPointer tid,
 	 * partial stripe to satisfy a read would fragment storage for the sake of
 	 * data already in hand.
 	 */
-	if (!PgColumnarReadRowByNumber(rel, snapshot, rowNumber,
-								 slot->tts_values, slot->tts_isnull) &&
-		!PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
-									 slot->tts_values, slot->tts_isnull))
+	if (PgColumnarReadRowByNumber(rel, snapshot, rowNumber,
+								slot->tts_values, slot->tts_isnull))
+		ExecStoreVirtualTuple(slot);
+	else if (PgColumnarBufferedRowByNumber(rel, rowNumber, snapshot,
+										 slot->tts_values, slot->tts_isnull))
+	{
+		ExecStoreVirtualTuple(slot);
+		pgcolumnar_slot_note_buffered(slot, rel, rowNumber);
+	}
+	else
 		return false;
 
-	ExecStoreVirtualTuple(slot);
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
+	PgColumnarSlotNoteScan(slot, rel, snapshot);
 
 	return true;
 }
@@ -2688,10 +3003,31 @@ pgcolumnar_tuple_tid_valid(TableScanDesc scan, ItemPointer tid)
 		ItemPointerGetOffsetNumber(tid) <= COLUMNAR_VALID_ITEMPOINTER_OFFSETS;
 }
 
+/*
+ * pgcolumnar_tuple_get_latest_tid
+ *		The newest version of the row at `tid` that the scan's snapshot can see.
+ *		A TID scan asks this for WHERE CURRENT OF, and currtid2() asks it too
+ *		(#2100). Unimplemented, both failed with 0A000.
+ *
+ *		Heap follows the t_ctid chain from an updated row to its new version.
+ *		Columnar keeps no such link: an UPDATE marks the old row number deleted
+ *		and inserts the new row elsewhere. So the TID stays where it is, which is
+ *		also what heap does when no newer version is visible, and the TID scan
+ *		then fetches that row number under its snapshot, as for WHERE ctid = ...
+ *		table_tuple_get_latest_tid has range-checked it with tuple_tid_valid.
+ *
+ *		The cost of having no chain, each pinned by test/current_of.sh: a second
+ *		UPDATE ... WHERE CURRENT OF at one cursor position, or one after another
+ *		session updated the row and committed (READ COMMITTED), finds the old row
+ *		number deleted and changes nothing; currtid2() returns the TID it is
+ *		given. Keeping a forward map would cost memory on every UPDATE to serve a
+ *		cursor that rarely exists.
+ */
 static void
 pgcolumnar_tuple_get_latest_tid(TableScanDesc scan, ItemPointer tid)
 {
-	COLUMNAR_UNSUPPORTED("get latest tid");
+	(void) scan;
+	(void) tid;
 }
 
 /*
@@ -2938,6 +3274,23 @@ pgcolumnar_tuple_complete_speculative(Relation rel, TupleTableSlot *slot,
 }
 
 /*
+ * pgcolumnar_flush_if_buffered
+ *		A delete mark needs the row group that covers its row, and a row this
+ *		backend still buffers has none: an AFTER INSERT trigger that deletes or
+ *		updates NEW through an index scan fetches it from the buffer, since the
+ *		inserting statement's flush comes at its ExecutorEnd, after its
+ *		triggers. Flush first, as a scan's scan_begin and the speculative
+ *		withdrawal do. Only for a buffered row, so an UPDATE whose new versions
+ *		are buffered does not write a row group per updated row.
+ */
+static void
+pgcolumnar_flush_if_buffered(Relation rel, uint64 rowNumber)
+{
+	if (PgColumnarRowIsBuffered(rel, rowNumber))
+		PgColumnarFlushWriteStateForRelation(RelationGetRelid(rel));
+}
+
+/*
  * pgcolumnar_tuple_delete
  *		Mark the row addressed by tid as deleted in the delete vector (spec 9). The
  *		stripe is not rewritten. The tid is the synthetic item pointer the scan
@@ -2948,6 +3301,8 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 {
 	uint64		rowNumber = PgColumnarItemPointerToRowNumber(tid);
 	TM_Result	conflict;
+
+	pgcolumnar_flush_if_buffered(rel, rowNumber);
 
 	/* issue #5: serialize on the row identity before marking it deleted */
 	if (PgColumnarRowWriteConflict(rel, tid, cid, wait, tmfd, &conflict))
@@ -2964,7 +3319,11 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 #else
 	if (changingPart)
 #endif
+	{
 		PgColumnarSerializeRowNow(rel, rowNumber);
+		/* the insert into the destination completes the memo (#2446) */
+		PgColumnarUpdateMemoMoveDelete(PgColumnarStorageId(rel), rowNumber, cid);
+	}
 
 	PgColumnarMarkRowDeleted(rel, rowNumber, cid);
 	return TM_Ok;
@@ -2986,6 +3345,9 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	PgColumnarWriteState *writeState;
 	uint64		rowNumber;
 	TM_Result	conflict;
+	bool		hasUnique;
+
+	pgcolumnar_flush_if_buffered(rel, oldRowNumber);
 
 	/*
 	 * issue #5: serialize on the row identity before marking the old row
@@ -3005,7 +3367,8 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	 * come before the flush that serializes the old row, so a loser waited on
 	 * the winner's key and failed with 23505. Serialize the old row first.
 	 */
-	if (PgColumnarHasUniqueIndex(rel))
+	hasUnique = PgColumnarHasUniqueIndex(rel);
+	if (hasUnique)
 		PgColumnarSerializeRowNow(rel, oldRowNumber);
 
 	PgColumnarMarkRowDeleted(rel, oldRowNumber, cid);
@@ -3016,6 +3379,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	/* the new row version is a fresh insert: serialize its unique keys too */
 	PgColumnarLockUniqueKeys(rel, slot);		/* issue #5 */
 
+	(void) GetCurrentTransactionId();	/* as heap_update does: see tuple_insert */
 	rowNumber = PgColumnarWriteRowCid(writeState, rel, slot->tts_values,
 									slot->tts_isnull, cid);
 
@@ -3029,6 +3393,17 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	PgColumnarProjectionFanoutRow(rel, writeState, rowNumber, slot->tts_values,
 								slot->tts_isnull);
 	PgColumnarWriteStateAfterAppend(writeState);	/* #1403 review */
+
+	/*
+	 * #2446: remember which row this new version replaced, for the unique
+	 * check's SnapshotSelf fetch of it (PgColumnarUpdateMemoCheckSelf).
+	 */
+	if (hasUnique)
+	{
+		uint64		storageId = PgColumnarStorageId(rel);
+
+		PgColumnarUpdateMemoNote(storageId, rowNumber, storageId, oldRowNumber);
+	}
 
 	/*
 	 * The new row version makes its block not all-visible, exactly as a plain
@@ -3054,6 +3429,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
+	pgcolumnar_slot_note_write(slot);
 
 	*lockmode = LockTupleExclusive;
 	*update_indexes = COLUMNAR_TU_ALL;
@@ -3208,6 +3584,7 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 {
 	SnapshotData deadHorizon;
 	Snapshot	deadHorizonReg;
+	Snapshot	readSnapshot;
 	PgColumnarReadState *readState;
 	bool		ownReadState;
 	Bitmapset  *projected;
@@ -3318,17 +3695,16 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 		 */
 		PgColumnarReadSetProjection(readState, projected);
 		ownReadState = false;
+		readSnapshot = scan->rs_snapshot;
 	}
 	else
 	{
-		Snapshot	snapshot;
-
 		if (ActiveSnapshotSet())
-			snapshot = GetActiveSnapshot();
+			readSnapshot = GetActiveSnapshot();
 		else
-			snapshot = GetTransactionSnapshot();
+			readSnapshot = GetTransactionSnapshot();
 
-		readState = PgColumnarBeginRead(table_rel, snapshot, NULL,
+		readState = PgColumnarBeginRead(table_rel, readSnapshot, NULL,
 									  projected, 0, NULL);
 		ownReadState = true;
 	}
@@ -3345,13 +3721,36 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 	 * its size where heap's shrank to a tenth. curcid 0 keeps this transaction's
 	 * own writes out of it; a row it deleted is not dead to all anyway.
 	 */
-	memset(&deadHorizon, 0, sizeof(deadHorizon));
-	deadHorizon.snapshot_type = SNAPSHOT_MVCC;
-	deadHorizon.xmin = GetOldestNonRemovableTransactionId(table_rel);
-	deadHorizon.xmax = deadHorizon.xmin;
-	deadHorizon.curcid = FirstCommandId;
-	/* registered: a visibility check asserts it (PG 18+), and the copy outlives this frame */
-	deadHorizonReg = RegisterSnapshot(&deadHorizon);
+	/*
+	 * EXCEPT IN A CONCURRENT BUILD, WHERE THE HORIZON IS THE BUILD'S OWN SNAPSHOT
+	 * (#2379). heapam_index_build_range_scan computes OldestXmin only when
+	 * !ii_Concurrent; a concurrent build reads under an MVCC snapshot and indexes
+	 * exactly the rows that snapshot sees, every one as alive. A transaction whose
+	 * snapshot is older and still sees a row deleted before the build's never uses
+	 * the new index: core waits for every such snapshot (WaitForOlderSnapshots)
+	 * before the index is marked valid or swapped in, and validate adds the rows
+	 * written after the build's snapshot. With the dead-to-all horizon instead, one
+	 * idle REPEATABLE READ session anywhere kept every deleted row's entry, so
+	 * REINDEX CONCURRENTLY reclaimed nothing on a busy server, where heap's shrank
+	 * to a tenth. The horizon is the snapshot the reader reads under, the parallel
+	 * scan's in a parallel build, so a row deleted under the one is deleted under
+	 * the other and none is emitted as not alive.
+	 */
+	if (index_info->ii_Concurrent)
+	{
+		Assert(IsMVCCSnapshot(readSnapshot));
+		deadHorizonReg = RegisterSnapshot(readSnapshot);
+	}
+	else
+	{
+		memset(&deadHorizon, 0, sizeof(deadHorizon));
+		deadHorizon.snapshot_type = SNAPSHOT_MVCC;
+		deadHorizon.xmin = GetOldestNonRemovableTransactionId(table_rel);
+		deadHorizon.xmax = deadHorizon.xmin;
+		deadHorizon.curcid = FirstCommandId;
+		/* registered: a visibility check asserts it (PG 18+), and the copy outlives this frame */
+		deadHorizonReg = RegisterSnapshot(&deadHorizon);
+	}
 	PgColumnarReadSetDeadHorizon(readState, deadHorizonReg);
 
 	/*
@@ -3436,12 +3835,219 @@ pgcolumnar_index_build_range_scan(Relation table_rel, Relation index_rel,
 	return reltuples;
 }
 
+/*
+ * pgcolumnar_index_validate_scan
+ *		The third phase of CREATE INDEX CONCURRENTLY and REINDEX CONCURRENTLY
+ *		(#2099): insert into the index every row visible to core's reference
+ *		snapshot whose TID the index lacks. Those are the rows written after the
+ *		build's snapshot by transactions that did not yet know the index was
+ *		ready. Core keeps every lock and every wait; validate_index hands us the
+ *		index's TIDs in state->tuplesort, sorted.
+ *
+ *		Heap merges that sorted set with one scan in block order. A columnar scan
+ *		promises no row-number order: row numbers are reserved per writer at
+ *		insert, and the writers' groups are flushed in whatever order they
+ *		commit. So this runs in two passes, both bounded by
+ *		maintenance_work_mem:
+ *
+ *		  1. read the table under the snapshot, deleted rows not emitted, and
+ *		     sort each visible row's synthetic TID into a second tuplesort;
+ *		  2. merge the two sorted sets, and for each visible TID the index lacks,
+ *		     fetch the row under the same snapshot and insert it.
+ *
+ *		The fetch, like the reader, applies delete marks and the cid registry
+ *		for the snapshot (#2247, #2267). An UPDATE is a delete and an insert, so
+ *		the new row has its own TID and there are no HOT chains to resolve. This
+ *		backend writes nothing to the table itself: both commands refuse a
+ *		transaction block.
+ *
+ *		A unique index is checked as heap checks it, with UNIQUE_CHECK_YES, after
+ *		waiting out any inserter that holds the key's lock (see
+ *		PgColumnarWaitUniqueKey): its row may still be in its private buffer,
+ *		where the check cannot see it.
+ */
+/*
+ * Wait pgcolumnar.validate_hold_ms, interruptibly, reporting wait event
+ * Extension. Zero (the default) is a no-op.
+ */
+static void
+pgcolumnar_validate_hold(void)
+{
+	long		remaining = (long) pgcolumnar_validate_hold_ms;
+
+	while (remaining > 0)
+	{
+		long		slice = Min(remaining, 1000L);
+		int			rc;
+
+		rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+					   slice, PG_WAIT_EXTENSION);
+		if (rc & WL_LATCH_SET)
+			ResetLatch(MyLatch);
+		CHECK_FOR_INTERRUPTS();
+		remaining -= slice;
+	}
+}
+
 static void
 pgcolumnar_index_validate_scan(Relation table_rel, Relation index_rel,
 							 struct IndexInfo *index_info, Snapshot snapshot,
 							 struct ValidateIndexState *state)
 {
-	COLUMNAR_UNSUPPORTED("concurrent index validate");
+	TupleDesc	tupdesc = RelationGetDescr(table_rel);
+	Tuplesortstate *visible;
+	PgColumnarReadState *readState;
+	Bitmapset  *needed = NULL;
+	Bitmapset  *projected;
+	int			nProjected = 0;
+	Datum	   *values;
+	bool	   *nulls;
+	uint64		rowNumber;
+	struct IndexFetchTableData *fetch;
+	TupleTableSlot *slot;
+	EState	   *estate;
+	ExprContext *econtext;
+	ExprState  *predicate;
+	Datum		indexValues[INDEX_MAX_KEYS];
+	bool		indexNulls[INDEX_MAX_KEYS];
+	Datum		tsval;
+	bool		tsnull;
+	bool		indexDone = false;
+	bool		haveIndexTid = false;
+	int64		indexTid = 0;
+	int			i;
+
+	/* nothing of ours is buffered (no transaction block), but be exact */
+	PgColumnarFlushWriteStateForRelation(RelationGetRelid(table_rel));
+	PgColumnarFlushDeleteVectorForRelation(table_rel);
+
+	/*
+	 * Pass 2 inserts into the index, a unique one too, and the btree calls our
+	 * fetch under its leaf lock (#2447).
+	 */
+	PgColumnarLockIndexFetchCatalogs();
+
+	/*
+	 * Pass 1. Project to the index's own columns, as the build does (#413): the
+	 * reader needs at least one column, and these are the ones it may have
+	 * decoded already.
+	 */
+	for (i = 0; i < index_info->ii_NumIndexAttrs; i++)
+	{
+		AttrNumber	attno = index_info->ii_IndexAttrNumbers[i];
+
+		if (attno != 0)
+			needed = bms_add_member(needed,
+									attno - FirstLowInvalidHeapAttributeNumber);
+	}
+	pull_varattnos((Node *) index_info->ii_Expressions, 1, &needed);
+	pull_varattnos((Node *) index_info->ii_Predicate, 1, &needed);
+	projected = PgColumnarProjectionFromAttnos(needed, tupdesc->natts,
+											   &nProjected);
+
+	visible = tuplesort_begin_datum(INT8OID, Int8LessOperator, InvalidOid, false,
+									maintenance_work_mem, NULL, TUPLESORT_NONE);
+	values = palloc(sizeof(Datum) * Max(tupdesc->natts, 1));
+	nulls = palloc(sizeof(bool) * Max(tupdesc->natts, 1));
+
+	readState = PgColumnarBeginRead(table_rel, snapshot, NULL, projected, 0, NULL);
+
+	/*
+	 * A developer pause (pgcolumnar.validate_hold_ms): the reference snapshot is
+	 * taken and the scan has begun, but no row group has been read, so a test
+	 * can commit a delete in between. The reader applies each group's delete
+	 * vector as of the snapshot when it reaches the group, so a row whose delete
+	 * the snapshot does not see is still emitted and still indexed: it stays
+	 * visible to the snapshot, and to every older one.
+	 */
+	pgcolumnar_validate_hold();
+
+	while (PgColumnarReadNextRow(readState, values, nulls, &rowNumber))
+	{
+		ItemPointerData tid;
+
+		CHECK_FOR_INTERRUPTS();
+
+		PgColumnarRowNumberToItemPointer(rowNumber, &tid);
+		tuplesort_putdatum(visible, Int64GetDatum(itemptr_encode(&tid)), false);
+		state->htups += 1;
+	}
+	PgColumnarEndRead(readState);
+	tuplesort_performsort(visible);
+
+	/* Pass 2: merge, fetch and insert what the index lacks. */
+	fetch = COLUMNAR_TABLE_INDEX_FETCH_BEGIN(table_rel);
+	slot = table_slot_create(table_rel, NULL);
+	estate = CreateExecutorState();
+	econtext = GetPerTupleExprContext(estate);
+	econtext->ecxt_scantuple = slot;
+	predicate = ExecPrepareQual(index_info->ii_Predicate, estate);
+
+	while (COLUMNAR_TUPLESORT_GETDATUM(visible, &tsval, &tsnull))
+	{
+		int64		visibleTid = DatumGetInt64(tsval);
+		ItemPointerData tid;
+		bool		call_again = false;
+		bool		all_dead = false;
+
+		CHECK_FOR_INTERRUPTS();
+
+		while (!indexDone && (!haveIndexTid || indexTid < visibleTid))
+		{
+			Datum		ival;
+			bool		inull;
+
+			if (COLUMNAR_TUPLESORT_GETDATUM(state->tuplesort, &ival, &inull))
+			{
+				indexTid = DatumGetInt64(ival);
+				haveIndexTid = true;
+			}
+			else
+				indexDone = true;
+		}
+		if (haveIndexTid && !indexDone && indexTid == visibleTid)
+			continue;
+
+		itemptr_decode(&tid, visibleTid);
+		MemoryContextReset(econtext->ecxt_per_tuple_memory);
+
+		/*
+		 * The same snapshot that just showed the row must show it again. Not
+		 * finding it would leave the index without a visible row, so fail the
+		 * build (leaving the index invalid, as core does) rather than skip it.
+		 */
+		if (!table_index_fetch_tuple(fetch, &tid, snapshot, slot, &call_again,
+									 &all_dead))
+			ereport(ERROR,
+					(errcode(ERRCODE_INTERNAL_ERROR),
+					 errmsg_internal("columnar: row " UINT64_FORMAT " of \"%s\" is visible to the scan but not to the fetch",
+									 PgColumnarItemPointerToRowNumber(&tid),
+									 RelationGetRelationName(table_rel))));
+
+		if (predicate != NULL && !ExecQual(predicate, econtext))
+			continue;
+
+		FormIndexDatum(index_info, slot, estate, indexValues, indexNulls);
+
+		if (index_info->ii_Unique)
+			PgColumnarWaitUniqueKey(table_rel, RelationGetRelid(index_rel), slot);
+
+		index_insert(index_rel, indexValues, indexNulls, &tid, table_rel,
+					 index_info->ii_Unique ? UNIQUE_CHECK_YES : UNIQUE_CHECK_NO,
+					 false, index_info);
+		state->tups_inserted += 1;
+	}
+
+	tuplesort_end(visible);
+	table_index_fetch_end(fetch);
+	ExecDropSingleTupleTableSlot(slot);
+	FreeExecutorState(estate);
+	pfree(values);
+	pfree(nulls);
+
+	/* these may have been pointing to the now-gone estate */
+	index_info->ii_ExpressionsState = NIL;
+	index_info->ii_PredicateState = NULL;
 }
 
 static void
@@ -3823,6 +4429,7 @@ pgcolumnar_scan_sample_next_tuple(TableScanDesc scan,
 		ExecStoreVirtualTuple(slot);
 		ItemPointerSet(&slot->tts_tid, st->block, off);
 		slot->tts_tableOid = RelationGetRelid(scan->rs_rd);
+		PgColumnarSlotNoteScan(slot, scan->rs_rd, scan->rs_snapshot);
 		return true;
 	}
 }
@@ -3944,10 +4551,12 @@ pgcolumnar_bitmap_next_in_block(PgColumnarScanDesc scan, TupleTableSlot *slot)
 											   slot->tts_values, slot->tts_isnull))
 				continue;
 			ExecStoreVirtualTuple(slot);
+			pgcolumnar_slot_note_buffered(slot, rel, rowNumber);
 		}
 
 		PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 		slot->tts_tableOid = RelationGetRelid(rel);
+		PgColumnarSlotNoteScan(slot, rel, snapshot);
 		pgstat_count_heap_fetch(rel);
 		return true;
 	}
@@ -4165,6 +4774,9 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 */
 			PgColumnarGroupMemoReset(false);
 			PgColumnarSelfMemoReset(false);
+			/* PREPARE frees TopTransactionContext without the COMMIT arm below */
+			if (event == XACT_EVENT_PREPARE)
+				PgColumnarUpdateMemoXactEnd();
 			break;
 		case XACT_EVENT_COMMIT:
 		case XACT_EVENT_ABORT:
@@ -4183,6 +4795,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 */
 			PgColumnarGroupMemoReset(false);
 			PgColumnarSelfMemoReset(false);
+			PgColumnarUpdateMemoXactEnd();
 			break;
 		default:
 			break;
@@ -4220,6 +4833,9 @@ pgcolumnar_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			 * (#2168).
 			 */
 			PgColumnarSelfMemoInvalidate();
+
+			/* a partition move's delete was rolled back with it (#2446) */
+			PgColumnarUpdateMemoSubXactAbort(mySubid);
 			break;
 		case SUBXACT_EVENT_COMMIT_SUB:
 			PgColumnarWriteStatePromoteSubXact(mySubid, parentSubid);
@@ -4503,6 +5119,10 @@ static void
 pgcolumnar_executor_start(QueryDesc *queryDesc, int eflags)
 {
 	ListCell   *lc;
+
+	/* a top-level statement: its UPDATEs start a new memo set (#2446) */
+	if (pgcolumnar_exec_depth == 0)
+		PgColumnarUpdateMemoStatementStart();
 
 	/* an entry that is not a table has no marks, whatever its relid */
 	foreach(lc, queryDesc->plannedstmt->rtable)
@@ -5562,6 +6182,30 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 	bool		optSkip = false;
 
 	/*
+	 * Outside a live transaction, straight through (#2358). In an aborted
+	 * transaction block PostgreSQL still runs the statements that end it --
+	 * COMMIT, END, ROLLBACK, ABORT, PREPARE TRANSACTION and ROLLBACK TO
+	 * SAVEPOINT -- and only those, with IsTransactionState() false. pgcolumnar
+	 * has nothing to do for any of them, and everything below may read the
+	 * catalog: PgColumnarOptionsBefore looked the access method up first thing,
+	 * which on an assert build aborted the backend (relcache's
+	 * Assert(IsTransactionState())) and restarted the cluster, whenever the
+	 * cached oid was empty -- in a database without the extension, after a
+	 * DROP EXTENSION earlier in the block, or after another session changed
+	 * pg_am while the block was open.
+	 */
+	if (!IsTransactionState())
+	{
+		if (prev_process_utility_hook)
+			prev_process_utility_hook(pstmt, queryString, readOnlyTree, context,
+									  params, queryEnv, dest, qc);
+		else
+			standard_ProcessUtility(pstmt, queryString, readOnlyTree, context,
+									params, queryEnv, dest, qc);
+		return;
+	}
+
+	/*
 	 * Start from empty, but only for the OUTERMOST statement: a statement that
 	 * ERRORED between recording and draining must not leave a relid for the next
 	 * one, while a NESTED statement must not discard what its caller is holding.
@@ -6363,6 +7007,64 @@ pgcolumnar_check_tier_fault_after(char **newval, void **extra, GucSource source)
 	return false;
 }
 
+
+/*
+ * One HOST:PORT, where HOST is letters, digits, '.' and '-' and PORT is 1 to
+ * 65535 written in digits; *end is set past it. Used only by the check hook
+ * below.
+ */
+static bool
+columnar_parse_hostport(const char *s, const char **end)
+{
+	const char *p = s;
+	long		port = 0;
+	int			ndig = 0;
+
+	while ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z') ||
+		   (*p >= '0' && *p <= '9') || *p == '.' || *p == '-')
+		p++;
+	if (p == s || *p != ':')
+		return false;
+	p++;
+	while (*p >= '0' && *p <= '9' && ndig < 6)
+	{
+		port = port * 10 + (*p - '0');
+		p++;
+		ndig++;
+	}
+	if (ndig == 0 || port < 1 || port > 65535)
+		return false;
+	*end = p;
+	return true;
+}
+
+/*
+ * pgcolumnar.objstore_debug_connect_to (#2123): empty, or exactly one
+ * HOST:PORT=ADDR:PORT. Anything else -- a list, a missing port, a space, a
+ * port out of range -- is refused, so a typo cannot quietly leave a test
+ * talking to the real host.
+ */
+static bool
+columnar_check_debug_connect_to(char **newval, void **extra, GucSource source)
+{
+	const char *p = *newval;
+
+	if (p == NULL || p[0] == '\0')
+		return true;
+	if (!columnar_parse_hostport(p, &p) || *p != '=')
+	{
+		GUC_check_errdetail("The value must be one HOST:PORT=ADDR:PORT.");
+		return false;
+	}
+	p++;
+	if (!columnar_parse_hostport(p, &p) || *p != '\0')
+	{
+		GUC_check_errdetail("The value must be one HOST:PORT=ADDR:PORT.");
+		return false;
+	}
+	return true;
+}
+
 void
 _PG_init(void)
 {
@@ -6380,6 +7082,9 @@ _PG_init(void)
 	PgColumnarSlotOps.copyslot = pgcolumnar_slot_copyslot;
 	PgColumnarSlotOps.copy_minimal_tuple = pgcolumnar_slot_copy_minimal_tuple;
 	PgColumnarSlotOps.getsysattr = pgcolumnar_slot_getsysattr;
+#if PG_VERSION_NUM >= 170000
+	PgColumnarSlotOps.is_current_xact_tuple = pgcolumnar_slot_is_current_xact_tuple;
+#endif
 
 	DefineCustomIntVariable("pgcolumnar.stripe_row_limit",
 							"Maximum number of rows per stripe.",
@@ -6870,6 +7575,23 @@ _PG_init(void)
 							   NULL, NULL, NULL);
 
 	/*
+	 * An Iceberg REST catalog's metadata-location names the file a REST scan
+	 * reads (#2435). A remote location is held to the endpoint allow-list
+	 * above; a local one (file:// or no scheme) would let the catalog choose
+	 * any server file the caller may read. So a REST scan refuses a local
+	 * metadata-location unless this is on: a catalog serving local tables is a
+	 * test setup. Superuser only, like the allow-list.
+	 */
+	DefineCustomBoolVariable("pgcolumnar.iceberg_rest_allow_local_metadata",
+							 "Lets an Iceberg REST catalog name a local metadata file.",
+							 "Off refuses a file:// or schemeless metadata-location from a REST catalog.",
+							 &pgcolumnar_iceberg_rest_allow_local_metadata,
+							 false,
+							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
+
+	/*
 	 * S3 addressing style (#621), read by the object-store module via
 	 * GetConfigOption, which returns the option's name. "path" (the default)
 	 * sends s3://bucket/key to endpoint/bucket/key; "virtual" sends it to
@@ -6877,6 +7599,21 @@ _PG_init(void)
 	 * refuses any other value (#2091): as a free-form string it accepted a typo
 	 * such as 'virtaul' and quietly addressed path-style.
 	 */
+	/*
+	 * Developer option for tests (#2123), like curl's --connect-to: dial
+	 * ADDR:PORT when the endpoint is exactly HOST:PORT, changing nothing else
+	 * (allow-list, Host, SNI, certificate name and SigV4 scope still use HOST).
+	 * Superuser only, hidden from SHOW ALL, empty by default.
+	 */
+	DefineCustomStringVariable("pgcolumnar.objstore_debug_connect_to",
+							   "Developer option: dial ADDR:PORT for endpoint HOST:PORT.",
+							   "One HOST:PORT=ADDR:PORT, matched exactly. For tests only.",
+							   &pgcolumnar_objstore_debug_connect_to,
+							   "",
+							   PGC_SUSET,
+							   GUC_NO_SHOW_ALL | GUC_NOT_IN_SAMPLE,
+							   columnar_check_debug_connect_to, NULL, NULL);
+
 	DefineCustomEnumVariable("pgcolumnar.objstore_s3_addressing",
 							 "S3 request addressing style: 'path' or 'virtual'.",
 							 "Virtual-host puts the bucket in the hostname (bucket.endpoint); path keeps it as the first path segment.",
@@ -6931,6 +7668,36 @@ _PG_init(void)
 							0,
 							NULL, NULL, NULL);
 
+	/*
+	 * The JSON budget for Iceberg metadata, a Puffin footer and a REST catalog's
+	 * replies (#2434). See PgColumnarIcebergParseJson. Superuser-only: the
+	 * limit bounds the memory a table's writer or a catalog, neither of them
+	 * trusted, can make this backend spend building the document. The range
+	 * is 1000 to INT_MAX: INT_MAX lifts the budget, since a metadata file or
+	 * REST reply under its 64 MiB cap holds fewer than 34 million values.
+	 */
+	DefineCustomIntVariable("pgcolumnar.iceberg_json_max_values",
+							"Most JSON values an Iceberg metadata file, Puffin footer or REST catalog reply may hold.",
+							"A larger document is refused with 54000 before it is built. "
+							"Each unexpired snapshot adds about 21 values.",
+							&pgcolumnar_iceberg_json_max_values,
+							PGC_ICE_JSON_MAX_VALUES_DEFAULT,
+							1000, INT_MAX,
+							PGC_SUSET,
+							0,
+							NULL, NULL, NULL);
+
+	DefineCustomIntVariable("pgcolumnar.iceberg_json_max_containers",
+							"Most JSON objects and arrays an Iceberg metadata file, Puffin footer or REST catalog reply may hold.",
+							"A larger document is refused with 54000 before it is built. "
+							"Each unexpired snapshot adds about 3 objects and arrays.",
+							&pgcolumnar_iceberg_json_max_containers,
+							PGC_ICE_JSON_MAX_CONTAINERS_DEFAULT,
+							1000, INT_MAX,
+							PGC_SUSET,
+							0,
+							NULL, NULL, NULL);
+
 	DefineCustomIntVariable("pgcolumnar.sink_fail_after",
 							"Fail export writes after this many bytes (dev fault injection).",
 							"-1 disables. The failure takes the same path a full disk takes.",
@@ -6944,8 +7711,11 @@ _PG_init(void)
 	DefineCustomIntVariable("pgcolumnar.unique_lock_buckets",
 							"Advisory-lock buckets per unique index for same-key "
 							"insert serialization.",
-							"Bounds the transaction's held advisory locks to at "
-							"most this many per unique index. Equal keys always "
+							"A transaction holds at most the larger of this and "
+							"row_lock_buckets of them over all unique indexes; "
+							"past that it takes one lock per further unique "
+							"index instead (#2377), so a bulk INSERT over many "
+							"partitions cannot exhaust the lock table. Equal keys always "
 							"share a bucket; unrelated keys may share one, which "
 							"only over-serializes. Fixed at server start because "
 							"the bucket is part of the advisory lock tag: two "
@@ -6957,6 +7727,16 @@ _PG_init(void)
 							1, 1048576,
 							PGC_POSTMASTER,
 							0,
+							NULL, NULL, NULL);
+
+	DefineCustomIntVariable("pgcolumnar.unique_lock_hold_ms",
+							"Dev/test: wait this many ms between the lock a "
+							"unique-key insert holds and the one it probes.",
+							NULL,
+							&pgcolumnar_unique_lock_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
 							NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("pgcolumnar.enable_row_update_lock",
@@ -6976,9 +7756,11 @@ _PG_init(void)
 	DefineCustomIntVariable("pgcolumnar.row_lock_buckets",
 							"Advisory-lock buckets per storage for same-row "
 							"UPDATE/DELETE serialization.",
-							"Bounds the transaction's held row locks to at most "
-							"this many per storage, so a bulk UPDATE cannot "
-							"exhaust the lock table. The same row always hashes to "
+							"Also bounds the buckets one transaction holds over "
+							"all the storages it writes; past that it takes one "
+							"lock per further storage instead (#2371), so a bulk "
+							"UPDATE over many partitions cannot exhaust the lock "
+							"table. The same row always hashes to "
 							"the same bucket; unrelated rows may share one, which "
 							"only over-serializes. Fixed at server start because "
 							"the bucket is part of the advisory lock tag: two "
@@ -6990,6 +7772,17 @@ _PG_init(void)
 							1, 1048576,
 							PGC_POSTMASTER,
 							0,
+							NULL, NULL, NULL);
+
+	DefineCustomIntVariable("pgcolumnar.row_lock_hold_ms",
+							"Dev/test: wait this many ms inside a same-row "
+							"UPDATE probe, between the row's bucket and the "
+							"storage lock.",
+							NULL,
+							&pgcolumnar_row_lock_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
 							NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("pgcolumnar.autovacuum",
@@ -7151,6 +7944,23 @@ _PG_init(void)
 	 * lock is held and whose delete is not in the catalog yet. Superuser-only
 	 * and off by default.
 	 */
+	/*
+	 * A developer pause for a concurrent index build's validate pass (#2099):
+	 * after the reference snapshot is taken and the table scan has begun, and
+	 * before it reads the first row group, it waits this long, so a test can
+	 * commit a delete the snapshot does not see. Superuser-only and off by
+	 * default.
+	 */
+	DefineCustomIntVariable("pgcolumnar.validate_hold_ms",
+							"Dev/test: wait this many ms in a concurrent index build's "
+							"validate pass before it reads the first row group.",
+							NULL,
+							&pgcolumnar_validate_hold_ms,
+							0, 0, 600000,
+							PGC_SUSET,
+							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
+							NULL, NULL, NULL);
+
 	DefineCustomIntVariable("pgcolumnar.delete_flush_hold_ms",
 							"Dev/test: wait this many ms in a delete flush after taking "
 							"its chunk-group locks and before writing its delete_vector rows.",

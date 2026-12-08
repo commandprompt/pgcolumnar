@@ -1,0 +1,114 @@
+{
+ "absent_el": {
+  "after": [
+   0,
+   0
+  ],
+  "entry": [
+   1,
+   3
+  ],
+  "fault": "continuation below rep_def",
+  "file": "absent_el.parquet",
+  "leaf": "li.list.element",
+  "rep0_count": 2,
+  "rep_def": 2,
+  "rows": 2
+ },
+ "absent_key": {
+  "after": [
+   0,
+   0
+  ],
+  "entry": [
+   1,
+   2
+  ],
+  "fault": "continuation below rep_def",
+  "file": "absent_key.parquet",
+  "leaf": "m.key_value.key",
+  "rep0_count": 2,
+  "rep_def": 2,
+  "rows": 2
+ },
+ "amp1": {
+  "elements_per_row": 1000000,
+  "entries": 1000000,
+  "fault": "none",
+  "file": "amp1.parquet",
+  "leaf": "ls.list.element.p",
+  "rows": 1
+ },
+ "amp50": {
+  "elements_per_row": 20000,
+  "entries": 1000000,
+  "fault": "none",
+  "file": "amp50.parquet",
+  "leaf": "ls.list.element.p",
+  "rows": 50
+ },
+ "corrupt_b": {
+  "fault": "b's page header is garbage",
+  "file": "corrupt_b.parquet",
+  "intact": "st.a",
+  "leaf": "st.b",
+  "rows": 4
+ },
+ "leftover": {
+  "fault": "leftover entries",
+  "file": "leftover.parquet",
+  "leaf": "li.list.element",
+  "num_rows": 2,
+  "rep0_count": 3,
+  "rows": 2
+ },
+ "nm_noids": {
+  "fault": "no field ids",
+  "field_ids": 0,
+  "file": "nm_noids.parquet",
+  "rows": 2
+ },
+ "optkey": {
+  "fault": "map key is OPTIONAL",
+  "file": "optkey.parquet",
+  "key_repetition": "OPTIONAL",
+  "leaf": "m.key_value.key",
+  "rows": 2,
+  "statistics": false
+ },
+ "rgstart": {
+  "fault": "first entry of the row group has rep 1",
+  "file": "rgstart.parquet",
+  "first_rep": 1,
+  "leaf": "li.list.element",
+  "rep0_count": 2,
+  "rows": 2
+ },
+ "sibling": {
+  "fault": "sibling leaves disagree",
+  "file": "sibling.parquet",
+  "leaf": "ls.list.element.p",
+  "rep0_count": 2,
+  "row0_counts": [
+   2,
+   3
+  ],
+  "rows": 2,
+  "sibling": "ls.list.element.q"
+ },
+ "span_v1": {
+  "fault": "none",
+  "file": "span_v1.parquet",
+  "leaf": "li.list.element",
+  "pages": 2,
+  "rows": 5,
+  "second_page_first_rep": 1
+ },
+ "twolevel": {
+  "fault": "legacy two-level list",
+  "file": "twolevel.parquet",
+  "leaf": "li",
+  "repetition": "REPEATED",
+  "rows": 2
+ }
+}

@@ -327,9 +327,12 @@ CREATE INDEX load_fingerprint_idx
  *
  * Freed logical byte ranges from retired row groups, available for reuse by a
  * later stripe reservation once no snapshot can still read them. file_offset is
- * page-aligned; freed_xid is the retiring transaction's id, and the range is
- * reusable only once the oldest-xmin horizon has passed it. Reuse makes online
- * compaction space-neutral instead of forever advancing the file highwater.
+ * page-aligned; freed_xid is the retiring transaction's FULL 64-bit xid (epoch
+ * and xid, as xid8 prints it), and the range is reusable only once the horizon
+ * has passed it. A full xid never wraps, so a range freed any number of
+ * transactions ago stays reusable without VACUUM ever visiting the table (#2445).
+ * 0, 1 and 2 read as frozen. Reuse makes online compaction space-neutral instead
+ * of forever advancing the file highwater.
  * ------------------------------------------------------------------------- */
 
 CREATE TABLE pgcolumnar.free_space (
@@ -1230,13 +1233,14 @@ CREATE FUNCTION pgcolumnar.recluster_hilbert(
 COMMENT ON FUNCTION pgcolumnar.recluster_hilbert(regclass, name[])
 	IS 'lazy online reclustering on the Hilbert curve: as recluster(), but re-establishes Hilbert clustering over the given columns under ShareUpdateExclusiveLock (concurrent reads and writes). The curve is sticky -- plain recluster() maintains a Hilbert table rather than converting it, and naming this verb is how a Z-ordered table is switched (#889)';
 
-CREATE FUNCTION pgcolumnar.export_arrow(rel regclass, path text)
+CREATE FUNCTION pgcolumnar.export_arrow(rel regclass, path text,
+										format text DEFAULT 'stream')
 	RETURNS bigint
 	LANGUAGE C
 	AS 'MODULE_PATHNAME', 'pgcolumnar_export_arrow';
 
-COMMENT ON FUNCTION pgcolumnar.export_arrow(regclass, text)
-	IS 'export a columnar table to an Arrow IPC stream file; returns rows written';
+COMMENT ON FUNCTION pgcolumnar.export_arrow(regclass, text, text)
+	IS 'export a columnar table to an Arrow IPC stream file, or with format ''file'' to an Arrow IPC file (Feather v2); returns rows written (#2121)';
 
 -- #1795 and #2116: one definition for the local and the server form. A server
 -- writes a remote path with that pgcolumnar_parquet server's endpoint and region
@@ -1277,7 +1281,15 @@ CREATE FUNCTION pgcolumnar.import_arrow(rel regclass, path text)
 	AS 'MODULE_PATHNAME', 'pgcolumnar_import_arrow';
 
 COMMENT ON FUNCTION pgcolumnar.import_arrow(regclass, text)
-	IS 'insert rows from an Arrow IPC stream file into a columnar table; returns rows inserted';
+	IS 'insert rows from an Arrow IPC stream or file, a local path or an object-store URL, into a columnar table; returns rows inserted (#2121)';
+
+CREATE FUNCTION pgcolumnar.read_arrow(path text)
+	RETURNS SETOF record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_read_arrow';
+
+COMMENT ON FUNCTION pgcolumnar.read_arrow(text)
+	IS 'read an Arrow IPC stream or file, a local path or an object-store URL, in place as a set of rows; requires a column definition list bound to the file''s columns by position, e.g. SELECT * FROM pgcolumnar.read_arrow(path) AS t(id int, name text) (#2121)';
 
 CREATE FUNCTION pgcolumnar.import_parquet(rel regclass, path text)
 	RETURNS bigint
@@ -1318,6 +1330,22 @@ CREATE FUNCTION pgcolumnar.read_parquet(path text, match_by text)
 
 COMMENT ON FUNCTION pgcolumnar.read_parquet(text, text)
 	IS 'read a Parquet file, directory, or glob, binding the column definition list by match_by: name (the default), name_ci (ASCII letters without case) or position (every leaf column, in file order), e.g. SELECT * FROM pgcolumnar.read_parquet(path, match_by => ''position'') AS t(a int, b text) (#2109)';
+
+CREATE FUNCTION pgcolumnar.read_parquet(path text, hive_partitioning boolean)
+	RETURNS SETOF record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_read_parquet';
+
+COMMENT ON FUNCTION pgcolumnar.read_parquet(text, boolean)
+	IS 'read a Parquet file, directory, or glob in place as a set of rows; with hive_partitioning true, a declared column whose name is a key=value directory below the path reads its value from the path (percent-decoded, __HIVE_DEFAULT_PARTITION__ as NULL), and the other columns bind by name, e.g. SELECT * FROM pgcolumnar.read_parquet(''/data/t/*/*.parquet'', hive_partitioning => true) AS t(id int, year int) (#2107)';
+
+CREATE FUNCTION pgcolumnar.read_parquet(path text, match_by text, hive_partitioning boolean)
+	RETURNS SETOF record
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_read_parquet_match';
+
+COMMENT ON FUNCTION pgcolumnar.read_parquet(text, text, boolean)
+	IS 'read a Parquet file, directory, or glob with both a match_by binding and hive_partitioning: the partition columns read from the path and the others bind as match_by says, e.g. SELECT * FROM pgcolumnar.read_parquet(''/data/t/*/*.parquet'', match_by => ''name_ci'', hive_partitioning => true) AS t(id int, year int) (#2107, #2109)';
 
 CREATE FUNCTION pgcolumnar.read_avro_manifest(path text)
 	RETURNS TABLE(status integer, content integer, file_path text,
@@ -1427,6 +1455,137 @@ CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text,
 
 COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text[], text)
 	IS 'read a table named by an Iceberg REST catalog at its current snapshot; the namespace is a text[] of levels, so a level may hold a dot; supply a column definition list (#1865)';
+
+-- #2113: Iceberg time travel. Each read function gains three typed overloads
+-- whose last argument selects the snapshot: snapshot_id bigint, as_of
+-- timestamptz (the snapshot-log entry current at that time) or ref text (a
+-- branch or tag). Overloads rather than one defaulted form, so the existing
+-- forms are untouched and no call to them becomes ambiguous. Not STRICT: a NULL
+-- path returns zero rows, as the STRICT forms do, and a NULL selector is
+-- refused with 22004. iceberg_snapshots and iceberg_refs list what a selector
+-- can name.
+CREATE FUNCTION pgcolumnar.iceberg_scan(metadata_path text, snapshot_id bigint)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_scan_snapshot_id';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_scan(text, bigint)
+	IS 'read an Apache Iceberg table at the snapshot with this id, binding columns through that snapshot''s schema; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_scan(metadata_path text, as_of timestamptz)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_scan_as_of';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_scan(text, timestamptz)
+	IS 'read an Apache Iceberg table as it was at a point in time: the snapshot-log entry with the greatest timestamp at or before as_of, through that snapshot''s schema; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_scan(metadata_path text, ref text)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_scan_ref';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_scan(text, text)
+	IS 'read an Apache Iceberg table at a branch or tag: a tag reads through its snapshot''s schema, a branch (main included) through the current schema; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_data_files(metadata_path text, snapshot_id bigint)
+	RETURNS TABLE (file_path text, file_format text, record_count bigint, partition text)
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_data_files_snapshot_id';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_data_files(text, bigint)
+	IS 'list the live data files of the Apache Iceberg snapshot with this id; refuses a snapshot with delete files (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_data_files(metadata_path text, as_of timestamptz)
+	RETURNS TABLE (file_path text, file_format text, record_count bigint, partition text)
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_data_files_as_of';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_data_files(text, timestamptz)
+	IS 'list the live data files of the Apache Iceberg snapshot current at as_of; refuses a snapshot with delete files (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_data_files(metadata_path text, ref text)
+	RETURNS TABLE (file_path text, file_format text, record_count bigint, partition text)
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_data_files_ref';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_data_files(text, text)
+	IS 'list the live data files of the Apache Iceberg snapshot a branch or tag points at; refuses a snapshot with delete files (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text,
+											 table_name text, snapshot_id bigint)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_snapshot_id';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text, text, bigint)
+	IS 'read a table named by an Iceberg REST catalog at the snapshot with this id; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text,
+											 table_name text, as_of timestamptz)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_as_of';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text, text, timestamptz)
+	IS 'read a table named by an Iceberg REST catalog as it was at a point in time; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text,
+											 table_name text, ref text)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_ref';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text, text, text)
+	IS 'read a table named by an Iceberg REST catalog at a branch or tag; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text[],
+											 table_name text, snapshot_id bigint)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_levels_snapshot_id';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text[], text, bigint)
+	IS 'read a table named by an Iceberg REST catalog at the snapshot with this id; the namespace is a text[] of levels; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text[],
+											 table_name text, as_of timestamptz)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_levels_as_of';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text[], text, timestamptz)
+	IS 'read a table named by an Iceberg REST catalog as it was at a point in time; the namespace is a text[] of levels; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_rest_scan(catalog_uri text, namespace text[],
+											 table_name text, ref text)
+	RETURNS SETOF record
+	LANGUAGE C
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_rest_scan_levels_ref';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_rest_scan(text, text[], text, text)
+	IS 'read a table named by an Iceberg REST catalog at a branch or tag; the namespace is a text[] of levels; supply a column definition list (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_snapshots(metadata_path text)
+	RETURNS TABLE (snapshot_id bigint, parent_snapshot_id bigint,
+				   sequence_number bigint, timestamp_ms bigint, operation text,
+				   manifest_list text, schema_id integer, is_current boolean,
+				   in_snapshot_log boolean)
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_snapshots';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_snapshots(text)
+	IS 'list every snapshot of an Apache Iceberg table, with whether it is current and whether snapshot-log names it (an as_of read only reaches a snapshot in the log) (#2113)';
+
+CREATE FUNCTION pgcolumnar.iceberg_refs(metadata_path text)
+	RETURNS TABLE (name text, type text, snapshot_id bigint,
+				   max_ref_age_ms bigint, min_snapshots_to_keep integer,
+				   max_snapshot_age_ms bigint)
+	LANGUAGE C STRICT
+	AS 'MODULE_PATHNAME', 'pgcolumnar_iceberg_refs';
+
+COMMENT ON FUNCTION pgcolumnar.iceberg_refs(text)
+	IS 'list the branches and tags of an Apache Iceberg table; main is synthesized from current-snapshot-id when the metadata has no main ref (#2113)';
 
 CREATE FUNCTION pgcolumnar.iceberg_rest_namespace_levels(catalog_uri text)
 	RETURNS SETOF text[]
@@ -2593,7 +2752,8 @@ CREATE TABLE pgcolumnar.rollup (
 	rollup regclass PRIMARY KEY,       -- the view
 	partials regclass NOT NULL,        -- the table behind it
 	source regclass NOT NULL,
-	source_storage bigint NOT NULL,    -- the source's storage id when recorded
+	source_storage bigint,             -- the source's storage id when recorded; NULL for
+	                                   -- a partitioned source, whose leaves each have one (#2112)
 	source_oid oid NOT NULL,           -- and its OID: a dump writes it as a number (#1377)
 	ts_column name NOT NULL,
 	width interval NOT NULL,
@@ -2616,18 +2776,43 @@ CREATE TABLE pgcolumnar.rollup_group (
 	ts_min timestamptz,
 	ts_max timestamptz,
 	ts_has_null boolean NOT NULL,
-	PRIMARY KEY (rollup, group_number)
+	-- the storage the group belongs to, and the leaf that held it: a partitioned
+	-- source's leaves number their groups alike, so a group is a (storage id,
+	-- group number) pair (#2112). Last, so rollup stays the first column, which
+	-- PgColumnarForgetRollup keys on.
+	storage_id bigint NOT NULL,
+	leaf oid NOT NULL,
+	PRIMARY KEY (rollup, storage_id, group_number)
+);
+
+-- Every leaf a rollup has tracked, and what became of it (#2112): kind is
+-- 'columnar' while it is a columnar leaf of the source, 'retired' once it left
+-- the tree (detached, dropped, or tiered), its groups' buckets kept as history,
+-- and 'foreign' for a Parquet leaf accepted because it took the bound of a
+-- retired leaf (tier_partition). bound is pg_get_expr(relpartbound), NULL for a
+-- source that is not a partition.
+CREATE TABLE pgcolumnar.rollup_leaf (
+	rollup regclass NOT NULL,
+	leaf oid NOT NULL,
+	kind text NOT NULL CHECK (kind IN ('columnar', 'retired', 'foreign')),
+	bound text,
+	PRIMARY KEY (rollup, leaf)
 );
 
 ALTER TABLE pgcolumnar.rollup ENABLE ROW LEVEL SECURITY;
 ALTER TABLE pgcolumnar.rollup_group ENABLE ROW LEVEL SECURITY;
+ALTER TABLE pgcolumnar.rollup_leaf ENABLE ROW LEVEL SECURITY;
 CREATE POLICY rollup_owner ON pgcolumnar.rollup
 	USING (pg_has_role(current_user,
 					   (SELECT c.relowner FROM pg_class c WHERE c.oid = rollup), 'USAGE'));
 CREATE POLICY rollup_group_owner ON pgcolumnar.rollup_group
 	USING (pg_has_role(current_user,
 					   (SELECT c.relowner FROM pg_class c WHERE c.oid = rollup), 'USAGE'));
-GRANT SELECT, INSERT, UPDATE, DELETE ON pgcolumnar.rollup, pgcolumnar.rollup_group TO PUBLIC;
+CREATE POLICY rollup_leaf_owner ON pgcolumnar.rollup_leaf
+	USING (pg_has_role(current_user,
+					   (SELECT c.relowner FROM pg_class c WHERE c.oid = rollup), 'USAGE'));
+GRANT SELECT, INSERT, UPDATE, DELETE ON pgcolumnar.rollup, pgcolumnar.rollup_group,
+	pgcolumnar.rollup_leaf TO PUBLIC;
 /*
  * A rollup's definition is dumped (#1377); the row groups it folded are not, as
  * they name storage a restore replaces. Every column holds a regclass or names,
@@ -2659,26 +2844,30 @@ CREATE FUNCTION pgcolumnar.row_tid(row_number bigint)
 	LANGUAGE C IMMUTABLE STRICT PARALLEL SAFE
 	AS 'MODULE_PATHNAME', 'pgcolumnar_row_tid';
 
-CREATE FUNCTION pgcolumnar.rollup_source_groups(source regclass)
-	RETURNS TABLE (group_number bigint, first_row_number bigint, row_count bigint,
-				   deleted_count bigint)
+CREATE FUNCTION pgcolumnar.rollup_source_groups(source regclass, only_leaf regclass DEFAULT NULL)
+	RETURNS TABLE (storage_id bigint, leaf regclass, group_number bigint,
+				   first_row_number bigint, row_count bigint, deleted_count bigint)
 	LANGUAGE plpgsql STABLE SECURITY DEFINER
 	SET search_path = pg_catalog, pg_temp
 AS $rsg$
-DECLARE
-	-- once, not per catalog row: in a filter on a scan of the catalog the call
-	-- runs for every row, and each call reads the source's first page (#1614)
-	sid bigint;
 BEGIN
 	PERFORM pgcolumnar.require_caller_select(source);
-	sid := pgcolumnar.get_storage_id(source);
+	-- each leaf's storage id once, MATERIALIZED: in a filter on a scan of the
+	-- catalog the call would run for every row, and each call reads the leaf's
+	-- first page (#1614). One per leaf (#2112);
+	-- only_leaf limits it to one leaf, so rebase_rollup's loop stays linear
 	RETURN QUERY
-		SELECT g.group_number, g.first_row_number, g.row_count,
+		WITH l AS MATERIALIZED (
+			SELECT x.leaf, pgcolumnar.get_storage_id(x.leaf) AS sid
+			  FROM pgcolumnar.rollup_source_leaves(source) x
+			 WHERE only_leaf IS NULL OR x.leaf = only_leaf
+		)
+		SELECT l.sid, l.leaf, g.group_number, g.first_row_number, g.row_count,
 			   coalesce(d.deleted_count, 0)::bigint
-		  FROM pgcolumnar.row_group g
+		  FROM l
+		  JOIN pgcolumnar.row_group g ON g.storage_id = l.sid
 		  LEFT JOIN pgcolumnar.delete_vector d
-			ON d.storage_id = g.storage_id AND d.group_number = g.group_number
-		 WHERE g.storage_id = sid;
+			ON d.storage_id = g.storage_id AND d.group_number = g.group_number;
 END
 $rsg$;
 
@@ -2688,22 +2877,75 @@ $rsg$;
  * no GRANT; the caller must be able to SELECT the source.
  */
 CREATE FUNCTION pgcolumnar.rollup_source_retired(source regclass)
-	RETURNS TABLE (group_number bigint, deleted_count bigint)
+	RETURNS TABLE (storage_id bigint, group_number bigint, deleted_count bigint)
 	LANGUAGE plpgsql STABLE SECURITY DEFINER
 	SET search_path = pg_catalog, pg_temp
 AS $rsr$
-DECLARE
-	-- once, not per catalog row: in a filter on a scan of the catalog the call
-	-- runs for every row, and each call reads the source's first page (#1614)
-	sid bigint;
 BEGIN
 	PERFORM pgcolumnar.require_caller_select(source);
-	sid := pgcolumnar.get_storage_id(source);
 	RETURN QUERY
-		SELECT r.group_number, r.deleted_count FROM pgcolumnar.retired_group r
-		 WHERE r.storage_id = sid;
+		WITH l AS MATERIALIZED (
+			SELECT pgcolumnar.get_storage_id(x.leaf) AS sid
+			  FROM pgcolumnar.rollup_source_leaves(source) x
+		)
+		SELECT r.storage_id, r.group_number, r.deleted_count
+		  FROM l JOIN pgcolumnar.retired_group r ON r.storage_id = l.sid;
 END
 $rsr$;
+
+/*
+ * The leaves of a rollup source whose row groups a rollup tracks (#2112): the
+ * source itself when it is a columnar table, or every columnar leaf of a
+ * partitioned source, at any depth (pg_partition_tree's isleaf, not its level).
+ * A Parquet (foreign) leaf is left out: refresh_rollup accepts one only in
+ * the place of a leaf it tracked (rollup_leaf), and create_rollup none. Any
+ * other leaf, or a source that is neither, is refused here, before a rollup
+ * creates anything: its rows would be in the source and never in the rollup.
+ */
+CREATE FUNCTION pgcolumnar.rollup_source_leaves(source regclass)
+	RETURNS TABLE (leaf regclass)
+	LANGUAGE plpgsql STABLE SECURITY DEFINER
+	SET search_path = pg_catalog, pg_temp
+AS $rsl$
+DECLARE
+	bad		regclass;
+BEGIN
+	-- the bar its siblings rollup_source_groups and rollup_source_retired carry:
+	-- the list of a source's leaves is for a role that may read the source.
+	-- SECURITY DEFINER only so it may call require_caller_select, which PUBLIC
+	-- may not; it reads nothing the caller could not
+	PERFORM pgcolumnar.require_caller_select(source);
+	-- pg_partition_tree returns no rows for a table in no partition tree:
+	-- such a source is its own one leaf
+	SELECT t.relid INTO bad
+	  FROM (SELECT p.relid, p.isleaf, p.level FROM pg_partition_tree(source) p
+			UNION ALL
+			SELECT source, true, 0
+			 WHERE NOT EXISTS (SELECT 1 FROM pg_partition_tree(source))) t
+	  JOIN pg_class c ON c.oid = t.relid
+	  LEFT JOIN pg_am am ON am.oid = c.relam
+	 WHERE t.isleaf AND c.relkind <> 'f'
+	   AND (c.relkind <> 'r' OR am.amname IS DISTINCT FROM 'pgcolumnar')
+	 ORDER BY t.level, t.relid::text
+	 LIMIT 1;
+	IF bad = source THEN
+		RAISE EXCEPTION '% is not a columnar table, so a rollup cannot track it', source
+			USING ERRCODE = 'feature_not_supported',
+				  HINT = 'A rollup folds the row groups of a columnar table, or of a partitioned table whose partitions are all columnar.';
+	ELSIF bad IS NOT NULL THEN
+		RAISE EXCEPTION 'partition % of % is not a columnar table, so a rollup cannot track it', bad, source
+			USING ERRCODE = 'feature_not_supported',
+				  HINT = 'A rollup over a partitioned table folds the row groups of its columnar partitions: every partition must be a columnar table.';
+	END IF;
+	RETURN QUERY
+		SELECT t.relid::regclass FROM pg_partition_tree(source) t
+		  JOIN pg_class c ON c.oid = t.relid
+		 WHERE t.isleaf AND c.relkind <> 'f'
+		UNION ALL
+		SELECT source WHERE NOT EXISTS (SELECT 1 FROM pg_partition_tree(source))
+		ORDER BY 1;
+END
+$rsl$;
 
 CREATE FUNCTION pgcolumnar.create_rollup(rollup name, source regclass, ts_column name,
 										 width interval, origin timestamptz,
@@ -2727,6 +2969,7 @@ DECLARE
 	ptype	text;
 	partials text;
 	view_oid regclass;
+	part	regclass;
 BEGIN
 	IF width IS NULL OR width <= interval '0' OR extract(month FROM width) <> 0
 	   OR extract(year FROM width) <> 0 THEN
@@ -2739,6 +2982,41 @@ BEGIN
 	   OR cardinality(agg_functions) <> cardinality(agg_columns) THEN
 		RAISE EXCEPTION 'agg_functions and agg_columns must be non-empty and of the same length'
 			USING ERRCODE = 'invalid_parameter_value';
+	END IF;
+	-- before anything is created: a source the rollup cannot track (#2112)
+	PERFORM pgcolumnar.rollup_source_leaves(source);
+	-- and a partitioned source whose partition set the caller cannot lock:
+	-- refresh_rollup must lock it, and SELECT alone does not allow that, so the
+	-- rollup could never be refreshed (review of #2339). The locks are taken as
+	-- refresh_rollup takes them, and held until commit.
+	BEGIN
+		FOR part IN SELECT t.relid FROM pg_partition_tree(source) t
+					 WHERE NOT t.isleaf ORDER BY t.level, t.relid LOOP
+			EXECUTE format('LOCK TABLE ONLY %s IN SHARE UPDATE EXCLUSIVE MODE', part);
+		END LOOP;
+	EXCEPTION WHEN insufficient_privilege THEN
+		RAISE EXCEPTION 'permission denied to lock the partition set of %', source
+			USING ERRCODE = 'insufficient_privilege',
+				  DETAIL = 'refresh_rollup locks every partitioned table in the source''s tree, which takes UPDATE, DELETE, TRUNCATE or (from PostgreSQL 17) MAINTAIN on each, not SELECT.',
+				  HINT = 'Create the rollup as the source''s owner, or as a role granted one of those privileges on the partitioned tables and SELECT on each partition.';
+	END;
+	-- and each partition it reads: a refresh reads a partition's row groups, which
+	-- takes SELECT on the partition itself, not only on the parent, and not on
+	-- some of its columns (OffgridwithJD, review of #2339, B9)
+	SELECT l.leaf INTO part FROM pgcolumnar.rollup_source_leaves(source) l
+	 WHERE NOT has_table_privilege(l.leaf, 'SELECT') ORDER BY l.leaf::oid LIMIT 1;
+	IF part IS NOT NULL THEN
+		RAISE EXCEPTION 'permission denied for partition % of %', part, source
+			USING ERRCODE = 'insufficient_privilege',
+				  DETAIL = 'refresh_rollup and rebase_rollup read the row groups of each partition, which takes SELECT on the partition.',
+				  HINT = 'Grant SELECT on each partition of the source to the role, or create the rollup as a role that may SELECT every partition. A partition attached later needs the same grant before the next refresh.';
+	END IF;
+	SELECT t.relid INTO view_oid FROM pg_partition_tree(source) t JOIN pg_class c ON c.oid = t.relid
+	 WHERE t.isleaf AND c.relkind = 'f' ORDER BY t.relid LIMIT 1;
+	IF view_oid IS NOT NULL THEN
+		RAISE EXCEPTION 'partition % of % is a foreign table, so a rollup cannot track it', view_oid, source
+			USING ERRCODE = 'feature_not_supported',
+				  HINT = 'Create the rollup while the partition is still columnar: a rollup keeps the buckets of a partition tier_partition moves to Parquet.';
 	END IF;
 	SELECT a.atttypid::regtype INTO tstype FROM pg_attribute a
 	 WHERE a.attrelid = source AND a.attname = ts_column AND NOT a.attisdropped;
@@ -2825,7 +3103,9 @@ BEGIN
 	view_oid := format('%I.%I', nsp, rollup)::regclass;
 	INSERT INTO pgcolumnar.rollup VALUES
 		(view_oid, format('%I.%I', nsp, partials)::regclass, source,
-		 pgcolumnar.get_storage_id(source), source::oid, ts_column, width, origin,
+		 (SELECT CASE WHEN c.relkind = 'p' THEN NULL ELSE pgcolumnar.get_storage_id(source) END
+			FROM pg_class c WHERE c.oid = source),
+		 source::oid, ts_column, width, origin,
 		 coalesce(group_by, '{}'), agg_functions, agg_columns);
 	RETURN view_oid;
 END
@@ -2861,6 +3141,12 @@ DECLARE
 	g		name;
 	folded	bigint;
 	refused	boolean;
+	arms	text;		-- one TID range read per leaf with new groups (#2112)
+	arm_leaves regclass[];
+	moved	regclass;
+	gone	oid[] := '{}';	-- tracked leaves no longer in the tree: retired (#2112)
+	part	regclass;
+	held_parts oid[] := '{}';	-- the partitioned members locked so far
 	wabs	interval;
 BEGIN
 	-- A REPEATABLE READ caller's snapshot predates the lock below, so a refresh
@@ -2883,7 +3169,82 @@ BEGIN
 				  DETAIL = 'The rollup was restored from a dump, which does not carry the row groups it folded.',
 				  HINT = 'If the rollup is current, pgcolumnar.rebase_rollup records the source''s row groups.';
 	END IF;
-	IF pgcolumnar.get_storage_id(r.source) <> r.source_storage THEN
+	-- A partitioned source: hold its partition set still until commit, so the
+	-- leaves listed here are the leaves the statement reads. ATTACH, DETACH
+	-- (CONCURRENTLY too), DROP and CREATE ... PARTITION OF all lock the parent
+	-- before the leaf, so they wait and cannot deadlock with this (#2112, measured
+	-- on PG 15 to 19). ONLY: the leaves stay open to VACUUM.
+	IF r.source_storage IS NULL THEN
+		-- every partitioned member of the tree, the root first and each parent
+		-- before its children, as core's DDL locks them, so neither deadlocks.
+		-- An ATTACH into a sub-partitioned partition, or a DETACH CONCURRENTLY
+		-- out of one, locks that partition and not the root (#2112, review of
+		-- #2339). Listed again until a pass finds no member it has not locked: one
+		-- could be attached under a parent between its listing and its lock.
+		LOOP
+			FOR part IN SELECT t.relid FROM pg_partition_tree(r.source) t
+						 WHERE NOT t.isleaf AND t.relid <> ALL (held_parts)
+						 ORDER BY t.level, t.relid LOOP
+				EXECUTE format('LOCK TABLE ONLY %s IN SHARE UPDATE EXCLUSIVE MODE', part);
+				held_parts := held_parts || part::oid;
+			END LOOP;
+			EXIT WHEN NOT FOUND;
+		END LOOP;
+		SELECT l.leaf INTO moved
+		  FROM pgcolumnar.rollup_source_leaves(r.source) l
+		  JOIN pgcolumnar.rollup_group rg ON rg.rollup = r.rollup AND rg.leaf = l.leaf::oid
+		 WHERE rg.storage_id <> pgcolumnar.get_storage_id(l.leaf)
+		 LIMIT 1;
+		IF moved IS NOT NULL THEN
+			RAISE EXCEPTION 'partition % of the source of rollup % was rewritten since its last refresh', moved, rollup
+				USING ERRCODE = 'object_not_in_prerequisite_state',
+					  HINT = 'If the rollup is current, pgcolumnar.rebase_rollup records the source''s new row groups.';
+		END IF;
+		-- a leaf whose buckets are history, back in the tree: its rows would be
+		-- counted twice, once in the history and again as new groups
+		SELECT l.leaf INTO moved
+		  FROM pgcolumnar.rollup_source_leaves(r.source) l
+		  JOIN pgcolumnar.rollup_leaf rl ON rl.rollup = r.rollup AND rl.leaf = l.leaf::oid
+		 WHERE rl.kind = 'retired'
+		 LIMIT 1;
+		IF moved IS NOT NULL THEN
+			RAISE EXCEPTION 'partition % of the source of rollup % was detached or dropped and its buckets kept as history', moved, rollup
+				USING ERRCODE = 'object_not_in_prerequisite_state',
+					  DETAIL = 'Folding its rows again would count them twice.',
+					  HINT = 'If the rollup is current, pgcolumnar.rebase_rollup records the source''s row groups.';
+		END IF;
+		-- tracked leaves that left the tree are retired: their groups join the
+		-- history in the statement below, as groups expire retires do
+		SELECT coalesce(array_agg(rl.leaf ORDER BY rl.leaf), '{}') INTO gone
+		  FROM pgcolumnar.rollup_leaf rl
+		 WHERE rl.rollup = r.rollup AND rl.kind = 'columnar'
+		   AND rl.leaf NOT IN (SELECT l.leaf::oid FROM pgcolumnar.rollup_source_leaves(r.source) l);
+		-- a Parquet leaf is accepted only in the place of a tracked leaf, by its
+		-- bound: tier_partition's swap. Any other is refused, since its rows
+		-- would be in the source and never in the rollup.
+		SELECT t.relid INTO moved
+		  FROM pg_partition_tree(r.source) t JOIN pg_class c ON c.oid = t.relid
+		 WHERE t.isleaf AND c.relkind = 'f'
+		   AND NOT EXISTS (SELECT 1 FROM pgcolumnar.rollup_leaf rl
+							WHERE rl.rollup = r.rollup AND rl.leaf = t.relid AND rl.kind = 'foreign')
+		   AND NOT EXISTS (SELECT 1 FROM pgcolumnar.rollup_leaf rl
+							WHERE rl.rollup = r.rollup AND (rl.kind = 'retired' OR rl.leaf = ANY (gone))
+							  AND rl.bound = pg_get_expr(c.relpartbound, c.oid))
+		 ORDER BY t.relid LIMIT 1;
+		IF moved IS NOT NULL THEN
+			RAISE EXCEPTION 'partition % of the source of rollup % is a foreign table the rollup never tracked', moved, rollup
+				USING ERRCODE = 'feature_not_supported',
+					  DETAIL = 'A rollup keeps the buckets of a partition tier_partition moved to Parquet, but cannot fold rows it never saw as columnar.',
+					  HINT = 'Recreate the rollup, or, if it already counts those rows, pgcolumnar.rebase_rollup records the source as it is.';
+		END IF;
+		INSERT INTO pgcolumnar.rollup_leaf
+		SELECT r.rollup, t.relid, 'foreign', pg_get_expr(c.relpartbound, c.oid)
+		  FROM pg_partition_tree(r.source) t JOIN pg_class c ON c.oid = t.relid
+		 WHERE t.isleaf AND c.relkind = 'f'
+		ON CONFLICT ON CONSTRAINT rollup_leaf_pkey DO NOTHING;
+		UPDATE pgcolumnar.rollup_leaf SET kind = 'retired'
+		 WHERE rollup_leaf.rollup = r.rollup AND leaf = ANY (gone);
+	ELSIF pgcolumnar.get_storage_id(r.source) <> r.source_storage THEN
 		RAISE EXCEPTION 'the source of rollup % was rewritten since its last refresh', rollup
 			USING ERRCODE = 'object_not_in_prerequisite_state',
 				  HINT = 'If the rollup is current, pgcolumnar.rebase_rollup records the source''s new row groups.';
@@ -2949,6 +3310,35 @@ BEGIN
 	SELECT string_agg(format('%I', x), ', ' ORDER BY o) INTO rowcols
 	  FROM unnest(rcols) WITH ORDINALITY u(x, o);
 
+	INSERT INTO pgcolumnar.rollup_leaf
+	SELECT r.rollup, l.leaf, 'columnar', pg_get_expr(c.relpartbound, c.oid)
+	  FROM pgcolumnar.rollup_source_leaves(r.source) l JOIN pg_class c ON c.oid = l.leaf
+	ON CONFLICT ON CONSTRAINT rollup_leaf_pkey DO NOTHING;
+
+	-- The new rows are read one TID range per group, from the leaf that holds
+	-- the group: a TID names a row only within one relation. A statement cannot
+	-- take a table name from a row, so each leaf with unrecorded groups gets
+	-- its own arm, and only those leaves: a source of hundreds of partitions,
+	-- most of them unchanged, gets as many arms as leaves that changed (#2112).
+	-- The statement folds only those leaves' new groups; a group a leaf
+	-- without an arm gains meanwhile waits for the next refresh.
+	SELECT coalesce(string_agg(format($a$
+			UNION ALL
+			SELECT ng.storage_id, ng.group_number, s.* FROM new_groups ng, held,
+			LATERAL (SELECT %1$s FROM ONLY %2$s
+					  WHERE ctid >= pgcolumnar.row_tid(ng.first_row_number)
+						AND ctid <= pgcolumnar.row_tid(ng.first_row_number + ng.row_count - 1)
+					 OFFSET 0) s
+			 WHERE ng.leaf = %3$L::regclass$a$, rowcols, l.leaf, l.leaf), '' ORDER BY l.leaf::oid), ''),
+		   coalesce(array_agg(l.leaf ORDER BY l.leaf::oid), '{}')
+	  INTO arms, arm_leaves
+	  FROM (SELECT DISTINCT c.leaf FROM pgcolumnar.rollup_source_groups(r.source) c
+			 WHERE NOT EXISTS (SELECT 1 FROM pgcolumnar.rollup_group rg
+								WHERE rg.rollup = r.rollup AND rg.storage_id = c.storage_id
+								  AND rg.group_number = c.group_number)) l;
+	-- the arm count, for the suite's scale arm (#2112 point 2)
+	RAISE DEBUG 'refresh_rollup %: % leaves with new row groups', rollup, cardinality(arm_leaves);
+
 	-- ONE statement, so one snapshot, for all of it:
 	--   * the groups. A recorded group that expire retired (keep history, the
 	--     owner's decision on #1294) leaves the record and its range joins the
@@ -2971,18 +3361,24 @@ BEGIN
 			SELECT * FROM pgcolumnar.rollup_source_groups(%1$L::regclass)
 		), ret AS (
 			SELECT * FROM pgcolumnar.rollup_source_retired(%1$L::regclass)
+			UNION ALL
+			-- the groups of leaves that left the tree, retired as they were
+			SELECT rg.storage_id, rg.group_number, rg.deleted_count
+			  FROM pgcolumnar.rollup_group rg
+			 WHERE rg.rollup = %2$L::regclass AND rg.leaf = ANY (%20$L::oid[])
 		), held AS (
 			SELECT pg_sleep(CASE WHEN current_setting('pgcolumnar.rollup_pause', true) = 'on'
 								 THEN 2 ELSE 0 END) AS slept
 		), rec AS (
 			SELECT rg.* FROM pgcolumnar.rollup_group rg WHERE rg.rollup = %2$L::regclass
 		), retiring AS (
-			SELECT rg.* FROM rec rg WHERE rg.group_number IN (SELECT t.group_number FROM ret t)
+			SELECT rg.* FROM rec rg
+			 WHERE (rg.storage_id, rg.group_number) IN (SELECT t.storage_id, t.group_number FROM ret t)
 		), changed AS (
-			SELECT rg.group_number, rg.ts_min, rg.ts_max, rg.ts_has_null,
+			SELECT rg.storage_id, rg.group_number, rg.ts_min, rg.ts_max, rg.ts_has_null,
 				   c.row_count AS now_rows, c.deleted_count AS now_deleted
-			  FROM rec rg LEFT JOIN cur c USING (group_number)
-			 WHERE rg.group_number NOT IN (SELECT t.group_number FROM ret t)
+			  FROM rec rg LEFT JOIN cur c USING (storage_id, group_number)
+			 WHERE (rg.storage_id, rg.group_number) NOT IN (SELECT t.storage_id, t.group_number FROM ret t)
 			   AND (c.group_number IS NULL OR c.deleted_count <> rg.deleted_count)
 		), dirty AS (
 			SELECT coalesce(range_agg(tstzrange(date_bin(%4$L::interval, ch.ts_min, %6$L::timestamptz),
@@ -3001,20 +3397,21 @@ BEGIN
 			UNION ALL
 			-- rows deleted since the last refresh from a group expire then
 			-- retired: they are gone, so their buckets cannot be recomputed
-			SELECT 1 FROM retiring t JOIN ret x USING (group_number)
+			SELECT 1 FROM retiring t JOIN ret x USING (storage_id, group_number)
 			 WHERE x.deleted_count <> t.deleted_count
 		), new_groups AS (
 			SELECT c.* FROM cur c
-			 WHERE NOT EXISTS (SELECT 1 FROM rec rg WHERE rg.group_number = c.group_number)
+			 WHERE c.leaf = ANY (%18$L::regclass[])
+			   AND NOT EXISTS (SELECT 1 FROM rec rg
+								WHERE rg.storage_id = c.storage_id AND rg.group_number = c.group_number)
 		), rows AS MATERIALIZED (
-			SELECT ng.group_number AS pgcolumnar__group, s.* FROM new_groups ng, held,
-			LATERAL (SELECT %3$s FROM %1$s
-					  WHERE ctid >= pgcolumnar.row_tid(ng.first_row_number)
-						AND ctid <= pgcolumnar.row_tid(ng.first_row_number + ng.row_count - 1)
-					 -- OFFSET 0 keeps this subquery from being pulled up into a join:
-					 -- PostgreSQL builds a TID range scan only from a relation's own
-					 -- restrictions, and as a join clause the range read every group.
-					 OFFSET 0) s
+			-- typed by an arm that reads nothing, then one arm per leaf (above).
+			-- OFFSET 0 keeps each subquery from being pulled up into a join:
+			-- PostgreSQL builds a TID range scan only from a relation's own
+			-- restrictions, and as a join clause the range read every group.
+			SELECT NULL::bigint AS pgcolumnar__storage, NULL::bigint AS pgcolumnar__group, s.*
+			  FROM (SELECT %3$s FROM %1$s WHERE false OFFSET 0) s
+			%19$s
 		), fold AS (
 			SELECT w.* FROM rows w, dirty d
 			 WHERE NOT CASE WHEN w.%5$I IS NULL THEN d.n
@@ -3051,22 +3448,25 @@ BEGIN
 		), forgotten AS (
 			DELETE FROM pgcolumnar.rollup_group rg
 			 WHERE rg.rollup = %2$L::regclass
-			   AND (rg.group_number IN (SELECT t.group_number FROM retiring t)
-					OR rg.group_number IN (SELECT ch.group_number FROM changed ch WHERE ch.now_rows IS NULL))
+			   AND ((rg.storage_id, rg.group_number) IN (SELECT t.storage_id, t.group_number FROM retiring t)
+					OR (rg.storage_id, rg.group_number) IN (SELECT ch.storage_id, ch.group_number FROM changed ch
+															 WHERE ch.now_rows IS NULL))
 		), recounted AS (
 			UPDATE pgcolumnar.rollup_group rg
 			   SET row_count = ch.now_rows, deleted_count = ch.now_deleted
 			  FROM changed ch
-			 WHERE rg.rollup = %2$L::regclass AND rg.group_number = ch.group_number
+			 WHERE rg.rollup = %2$L::regclass AND rg.storage_id = ch.storage_id
+			   AND rg.group_number = ch.group_number
 			   AND ch.now_rows IS NOT NULL
 		), recorded AS (
 			INSERT INTO pgcolumnar.rollup_group
 			SELECT %2$L::regclass, ng.group_number, ng.row_count, ng.deleted_count,
-				   x.lo, x.hi, coalesce(x.has_null, false)
+				   x.lo, x.hi, coalesce(x.has_null, false), ng.storage_id, ng.leaf::oid
 			  FROM new_groups ng
-			  LEFT JOIN (SELECT w.pgcolumnar__group, min(w.%5$I) AS lo, max(w.%5$I) AS hi,
-								bool_or(w.%5$I IS NULL) AS has_null
-						   FROM rows w GROUP BY 1) x ON x.pgcolumnar__group = ng.group_number
+			  LEFT JOIN (SELECT w.pgcolumnar__storage, w.pgcolumnar__group, min(w.%5$I) AS lo,
+								max(w.%5$I) AS hi, bool_or(w.%5$I IS NULL) AS has_null
+						   FROM rows w GROUP BY 1, 2) x
+				ON x.pgcolumnar__storage = ng.storage_id AND x.pgcolumnar__group = ng.group_number
 		), historied AS (
 			UPDATE pgcolumnar.rollup x SET history = k.m, history_has_null = k.n
 			  FROM kept k WHERE x.rollup = %2$L::regclass AND EXISTS (SELECT 1 FROM retiring)
@@ -3081,7 +3481,7 @@ BEGIN
 		(SELECT coalesce(string_agg(format(', p.%I', x), ''), '') FROM unnest(r.group_by) x),
 		icols,
 		(SELECT coalesce(string_agg(format(', d.%I', x), ''), '') FROM unnest(r.group_by) x),
-		isel, wabs)
+		isel, wabs, arm_leaves, arms, gone)
 	INTO folded, refused;
 	-- Raised after the statement, so everything it wrote rolls back with it.
 	IF refused THEN
@@ -3104,30 +3504,76 @@ CREATE FUNCTION pgcolumnar.rebase_rollup(rollup regclass)
 AS $rb$
 DECLARE
 	r		pgcolumnar.rollup;
-	n		bigint;
+	n		bigint := 0;
+	k		bigint;
+	lf		regclass;
+	part	regclass;
+	held_parts oid[] := '{}';	-- the partitioned members locked so far
 BEGIN
 	SELECT * INTO r FROM pgcolumnar.rollup x WHERE x.rollup = rebase_rollup.rollup;
 	IF NOT FOUND THEN
 		RAISE EXCEPTION '% is not a rollup', rollup USING ERRCODE = 'undefined_object';
 	END IF;
 	EXECUTE format('LOCK TABLE %s IN SHARE UPDATE EXCLUSIVE MODE', r.partials);
+	-- the partition set held still, as refresh_rollup holds it: the leaves are
+	-- listed by several statements below, and must be the same leaves in each
+	IF r.source_storage IS NULL THEN
+		-- every partitioned member of the tree, the root first and each parent
+		-- before its children, as core's DDL locks them, so neither deadlocks.
+		-- An ATTACH into a sub-partitioned partition, or a DETACH CONCURRENTLY
+		-- out of one, locks that partition and not the root (#2112, review of
+		-- #2339). Listed again until a pass finds no member it has not locked: one
+		-- could be attached under a parent between its listing and its lock.
+		LOOP
+			FOR part IN SELECT t.relid FROM pg_partition_tree(r.source) t
+						 WHERE NOT t.isleaf AND t.relid <> ALL (held_parts)
+						 ORDER BY t.level, t.relid LOOP
+				EXECUTE format('LOCK TABLE ONLY %s IN SHARE UPDATE EXCLUSIVE MODE', part);
+				held_parts := held_parts || part::oid;
+			END LOOP;
+			EXIT WHEN NOT FOUND;
+		END LOOP;
+	END IF;
 	-- The caller asserts the rollup is current: the source's groups are recorded
 	-- as folded, and the rollup's rows are not touched (#1294 point 9).
 	-- Each group's time range is read from its rows, one TID range per group,
 	-- so a rebase reads the whole source. The history stays as it was.
 	DELETE FROM pgcolumnar.rollup_group rg WHERE rg.rollup = r.rollup;
-	EXECUTE format($f$
-		INSERT INTO pgcolumnar.rollup_group
-		SELECT %2$L::regclass, s.group_number, s.row_count, s.deleted_count,
-			   x.lo, x.hi, coalesce(x.has_null, false)
-		  FROM pgcolumnar.rollup_source_groups(%1$L::regclass) s,
-		  LATERAL (SELECT min(%3$I) AS lo, max(%3$I) AS hi, bool_or(%3$I IS NULL) AS has_null
-					 FROM %1$s
-					WHERE ctid >= pgcolumnar.row_tid(s.first_row_number)
-					  AND ctid <= pgcolumnar.row_tid(s.first_row_number + s.row_count - 1)) x
-		$f$, r.source, r.rollup, r.ts_column);
-	GET DIAGNOSTICS n = ROW_COUNT;
-	UPDATE pgcolumnar.rollup x SET source_storage = pgcolumnar.get_storage_id(r.source),
+	-- and the leaves as they are now: every columnar leaf tracked, every
+	-- Parquet leaf accepted (#2112). A retired leaf still out of the tree stays
+	-- retired: the history keeps its buckets, so if it were forgotten a later
+	-- re-attach would fold its rows a second time (review of #2339, B3). Any
+	-- leaf in the tree now, whatever its kind, is recorded afresh below.
+	DELETE FROM pgcolumnar.rollup_leaf rl
+	 WHERE rl.rollup = r.rollup
+	   AND (rl.kind <> 'retired'
+			OR rl.leaf IN (SELECT t.relid FROM pg_partition_tree(r.source) t WHERE t.isleaf));
+	INSERT INTO pgcolumnar.rollup_leaf
+	SELECT r.rollup, l.leaf, 'columnar', pg_get_expr(c.relpartbound, c.oid)
+	  FROM pgcolumnar.rollup_source_leaves(r.source) l JOIN pg_class c ON c.oid = l.leaf;
+	INSERT INTO pgcolumnar.rollup_leaf
+	SELECT r.rollup, t.relid, 'foreign', pg_get_expr(c.relpartbound, c.oid)
+	  FROM pg_partition_tree(r.source) t JOIN pg_class c ON c.oid = t.relid
+	 WHERE t.isleaf AND c.relkind = 'f';
+	-- One leaf at a time: a TID names a row only within its own leaf (#2112).
+	FOR lf IN SELECT l.leaf FROM pgcolumnar.rollup_source_leaves(r.source) l LOOP
+		EXECUTE format($f$
+			INSERT INTO pgcolumnar.rollup_group
+			SELECT %2$L::regclass, s.group_number, s.row_count, s.deleted_count,
+				   x.lo, x.hi, coalesce(x.has_null, false), s.storage_id, s.leaf::oid
+			  FROM pgcolumnar.rollup_source_groups(%1$L::regclass, %4$L::regclass) s,
+			  LATERAL (SELECT min(%3$I) AS lo, max(%3$I) AS hi, bool_or(%3$I IS NULL) AS has_null
+						 FROM ONLY %4$s
+						WHERE ctid >= pgcolumnar.row_tid(s.first_row_number)
+						  AND ctid <= pgcolumnar.row_tid(s.first_row_number + s.row_count - 1)) x
+			$f$, r.source, r.rollup, r.ts_column, lf);
+		GET DIAGNOSTICS k = ROW_COUNT;
+		n := n + k;
+	END LOOP;
+	UPDATE pgcolumnar.rollup x
+	   SET source_storage = (SELECT CASE WHEN c.relkind = 'p' THEN NULL
+										 ELSE pgcolumnar.get_storage_id(r.source) END
+							   FROM pg_class c WHERE c.oid = r.source),
 								  source_oid = r.source::oid
 	 WHERE x.rollup = r.rollup;
 	RETURN n;

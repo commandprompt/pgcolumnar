@@ -6,9 +6,9 @@ The warehouse is relocated so its recorded root differs from where it lies. The 
 reads the current snapshot's five rows, projects and reorders by field id, reads a
 subset, and still reads a column the schema renamed, because it selects by id and not
 by name; a name the schema lacks is refused with 42703. A struct, list or map column
-declared with a scalar type is refused with 0A000, naming the column and its kind,
+declared with a scalar type is refused with 42804, naming the column and its kind,
 through iceberg_scan and through a pgcolumnar_iceberg foreign table, instead of
-reading as null on every row (#1788). After an int -> long, float -> double or
+reading as null on every row (#1788, #2118). After an int -> long, float -> double or
 decimal precision promotion (#1789), files written before it read as the current
 schema's types: alone, mixed with newer files, under equality deletes on the promoted
 column, and through a pgcolumnar_iceberg foreign table. A narrower declared type is
@@ -422,13 +422,13 @@ def isc(pgc_cluster, server_dir):
             "nest scalar": _rows(dsn, f"SELECT string_agg(id::text, ',' ORDER BY id) FROM {scan.format(nest)} "
                                       "AS t(id bigint)"),
             "nest struct": _refusal(dsn, f"SELECT * FROM {scan.format(nest)} AS t(id bigint, st text)",
-                                    r'output column "st" is a struct field', "struct"),
+                                    r'nested field "st" is declared text, but the Iceberg field is a struct', "struct"),
             "nest list": _refusal(dsn, f"SELECT * FROM {scan.format(nest)} AS t(id bigint, li int4)",
-                                  r'output column "li" is a list field', "list"),
+                                  r'nested field "li" is declared integer, but the Iceberg field is a list', "list"),
             "nest map": _refusal(dsn, f"SELECT * FROM {scan.format(nest)} AS t(id bigint, mp int8)",
-                                 r'output column "mp" is a map field', "map"),
+                                 r'nested field "mp" is declared bigint, but the Iceberg field is a map', "map"),
             "fdw struct": _refusal(dsn, "SELECT * FROM icescan_fnest",
-                                   r'output column "st" is a struct field', "struct"),
+                                   r'nested field "st" is declared text, but the Iceberg field is a struct', "struct"),
             "money": _error(dsn, f"SELECT * FROM {scan.format(md)} AS t(id bigint, region text, amount money)"),
             "unpriv": _sqlstate(dsn, f"SELECT * FROM {scan.format(md)} AS t(id bigint)", UNPRIV, pgc_cluster.port),
             "reader": _rows(dsn, f"SELECT count(*) FROM {scan.format(md)} AS t(id bigint)", READER, pgc_cluster.port),
@@ -765,26 +765,26 @@ def test_iceberg_scan_reads_the_scalars_beside_nested_fields(isc, expect):
 def test_iceberg_scan_refuses_a_struct_column_declared_text(isc, expect):
     if _declined(isc, expect):
         return
-    expect.text(isc["nest struct"], "0A000 (struct)", "iceberg_scan refuses a struct column declared text (0A000)")
+    expect.text(isc["nest struct"], "42804 (struct)", "iceberg_scan refuses a struct column declared text (42804)")
 
 
 def test_iceberg_scan_refuses_a_list_column_declared_int4(isc, expect):
     if _declined(isc, expect):
         return
-    expect.text(isc["nest list"], "0A000 (list)", "iceberg_scan refuses a list column declared int4 (0A000)")
+    expect.text(isc["nest list"], "42804 (list)", "iceberg_scan refuses a list column declared int4 (42804)")
 
 
 def test_iceberg_scan_refuses_a_map_column_declared_int8(isc, expect):
     if _declined(isc, expect):
         return
-    expect.text(isc["nest map"], "0A000 (map)", "iceberg_scan refuses a map column declared int8 (0A000)")
+    expect.text(isc["nest map"], "42804 (map)", "iceberg_scan refuses a map column declared int8 (42804)")
 
 
 def test_an_iceberg_foreign_table_refuses_a_struct_column_declared_text(isc, expect):
     if _declined(isc, expect):
         return
-    expect.text(isc["fdw struct"], "0A000 (struct)",
-                "a pgcolumnar_iceberg foreign table refuses a struct column declared text (0A000)")
+    expect.text(isc["fdw struct"], "42804 (struct)",
+                "a pgcolumnar_iceberg foreign table refuses a struct column declared text (42804)")
 
 
 OLD_ROWS = ("1|-2147483648|1.5|1.25\n2|-1|-2.25|-3.50\n3|0|0.5|0.00\n4|2|1024.75|99999999.99\n"

@@ -1,0 +1,101 @@
+{
+ "location": "file:///tmp/pgc_ice_nested/db/reqflag",
+ "table-uuid": "1adb563d-49d8-4f4a-9e92-50ec186b8a43",
+ "last-updated-ms": 1796432453527,
+ "last-column-id": 4,
+ "schemas": [
+  {
+   "type": "struct",
+   "fields": [
+    {
+     "id": 1,
+     "name": "id",
+     "type": "long",
+     "required": true
+    },
+    {
+     "id": 2,
+     "name": "n",
+     "type": "int",
+     "required": true
+    },
+    {
+     "id": 3,
+     "name": "li",
+     "type": {
+      "type": "list",
+      "element-id": 4,
+      "element": "int",
+      "element-required": true
+     },
+     "required": false
+    }
+   ],
+   "schema-id": 0,
+   "identifier-field-ids": []
+  }
+ ],
+ "current-schema-id": 0,
+ "partition-specs": [
+  {
+   "spec-id": 0,
+   "fields": []
+  }
+ ],
+ "default-spec-id": 0,
+ "last-partition-id": 999,
+ "properties": {
+  "write.parquet.compression-codec": "uncompressed"
+ },
+ "current-snapshot-id": 3725873280342013797,
+ "snapshots": [
+  {
+   "snapshot-id": 3725873280342013797,
+   "sequence-number": 1,
+   "timestamp-ms": 1796432453527,
+   "manifest-list": "file:///tmp/pgc_ice_nested/db/reqflag/metadata/snap-3725873280342013797-0-eb7a89c7-f7e4-4add-b0a9-0289cc87ddf9.avro",
+   "summary": {
+    "operation": "append",
+    "added-files-size": "1431",
+    "added-data-files": "1",
+    "added-records": "2",
+    "total-data-files": "1",
+    "total-delete-files": "0",
+    "total-records": "2",
+    "total-files-size": "1431",
+    "total-position-deletes": "0",
+    "total-equality-deletes": "0"
+   },
+   "schema-id": 0
+  }
+ ],
+ "snapshot-log": [
+  {
+   "snapshot-id": 3725873280342013797,
+   "timestamp-ms": 1796432453527
+  }
+ ],
+ "metadata-log": [
+  {
+   "metadata-file": "file:///tmp/pgc_ice_nested/db/reqflag/metadata/00000-ac2e0c2b-08d6-4fe7-a5e5-9bd9eeb29178.metadata.json",
+   "timestamp-ms": 1796432453514
+  }
+ ],
+ "sort-orders": [
+  {
+   "order-id": 0,
+   "fields": []
+  }
+ ],
+ "default-sort-order-id": 0,
+ "refs": {
+  "main": {
+   "snapshot-id": 3725873280342013797,
+   "type": "branch"
+  }
+ },
+ "statistics": [],
+ "partition-statistics": [],
+ "format-version": 2,
+ "last-sequence-number": 1
+}

@@ -44,6 +44,7 @@
 
 #include "funcapi.h"
 #include "columnar_iceberg.h"
+#include "columnar.h"
 #include "columnar_objstore.h"
 #include "columnar_iceberg_rest.h"
 
@@ -777,8 +778,8 @@ rest_error_model(const PgColumnarHttpResult *r, char **msg, char **type)
 		return;
 	PG_TRY();
 	{
-		doc = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-												 CStringGetDatum(r->body)));
+		doc = PgColumnarIcebergParseJson(r->body, "REST catalog's error reply",
+										 NULL);
 	}
 	PG_CATCH();
 	{
@@ -837,7 +838,6 @@ rest_get_json(const char *catalog_uri, const char *resource_path,
 	char	   *emsg = NULL;
 	char	   *etype = NULL;
 	PgColumnarHttpResult r;
-	Datum		jd;
 
 	initStringInfo(&url);
 	appendStringInfoString(&url, catalog_uri);
@@ -893,8 +893,8 @@ rest_get_json(const char *catalog_uri, const char *resource_path,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("iceberg: the REST catalog returned an empty %s", what)));
 
-	jd = DirectFunctionCall1(jsonb_in, CStringGetDatum(r.body));
-	return DatumGetJsonbP(jd);
+	what = psprintf("REST catalog's %s reply", what);
+	return PgColumnarIcebergParseJson(r.body, what, NULL);
 }
 
 /*
@@ -911,7 +911,6 @@ rest_post_form(const char *url, const char *body, const char *what)
 	const char *headers[2];
 	int			nheaders = 0;
 	PgColumnarHttpResult r;
-	Datum		jd;
 
 	headers[nheaders++] = "Accept: application/json";
 	headers[nheaders++] = "Content-Type: application/x-www-form-urlencoded";
@@ -936,8 +935,8 @@ rest_post_form(const char *url, const char *body, const char *what)
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("iceberg: the REST catalog returned an empty OAuth2 %s", what)));
 
-	jd = DirectFunctionCall1(jsonb_in, CStringGetDatum(r.body));
-	return DatumGetJsonbP(jd);
+	what = psprintf("REST catalog's OAuth2 %s reply", what);
+	return PgColumnarIcebergParseJson(r.body, what, NULL);
 }
 
 /*
@@ -1110,6 +1109,23 @@ rest_load_table_doc(const char *catalog_uri, List *levels, const char *table,
  * no s3.access-key-id and s3.secret-access-key (it vends no usable credential).
  * allow_ambient is false: the module must use these keys, never the server's.
  */
+/*
+ * A vended s3.* string, refused when it holds a CR or LF (#2410). The region,
+ * key id and token become S3 request headers and the endpoint the request's
+ * authority, and a catalog is a remote service whose reply is untrusted data.
+ * Names the key, never the value: these are credentials.
+ */
+static char *
+rest_vended_ctl(const char *key, char *v)
+{
+	if (v != NULL && strpbrk(v, "\r\n") != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("columnar: the catalog's vended \"%s\" may not contain CR or LF",
+						key)));
+	return v;
+}
+
 static PgColumnarObjStoreConfig *
 rest_cred_cfg(JsonbContainer *c)
 {
@@ -1120,13 +1136,15 @@ rest_cred_cfg(JsonbContainer *c)
 	if (akid == NULL || secret == NULL)
 		return NULL;
 	cfg = (PgColumnarObjStoreConfig *) palloc0(sizeof(PgColumnarObjStoreConfig));
-	cfg->akid = akid;
+	cfg->akid = rest_vended_ctl("s3.access-key-id", akid);
 	cfg->secret = secret;
-	cfg->token = rest_json_string_opt(c, "s3.session-token");
-	cfg->region = rest_json_string_opt(c, "s3.region");
+	cfg->token = rest_vended_ctl("s3.session-token",
+								 rest_json_string_opt(c, "s3.session-token"));
+	cfg->region = rest_vended_ctl("s3.region", rest_json_string_opt(c, "s3.region"));
 	if (cfg->region == NULL)
-		cfg->region = rest_json_string_opt(c, "client.region");
-	cfg->endpoint = rest_json_string_opt(c, "s3.endpoint");
+		cfg->region = rest_vended_ctl("client.region",
+									  rest_json_string_opt(c, "client.region"));
+	cfg->endpoint = rest_vended_ctl("s3.endpoint", rest_json_string_opt(c, "s3.endpoint"));
 	cfg->allow_ambient = false;
 	cfg->vended = true;			/* a refused key's hint names the catalog (#1796) */
 	return cfg;
@@ -1298,7 +1316,8 @@ pgcolumnar_iceberg_rest_table_location_levels(PG_FUNCTION_ARGS)
  * pg_read_server_files, materialize-mode SRF, column definition list required.
  */
 static Datum
-rest_scan(FunctionCallInfo fcinfo, bool ns_is_array)
+rest_scan(FunctionCallInfo fcinfo, bool ns_is_array,
+		  const PgColumnarIceSnapshotSel *sel)
 {
 	char	   *arg0;
 	List	   *levels;
@@ -1340,11 +1359,89 @@ rest_scan(FunctionCallInfo fcinfo, bool ns_is_array)
 	 * A metadata-location is a URI. The reader's remote path handles s3:// and
 	 * http(s)://; a file:// location is a local path, and the local read path
 	 * opens a bare filename, so strip the scheme here.
+	 *
+	 * A LOCAL LOCATION IS THE CATALOG CHOOSING A SERVER FILE (#2435). Every
+	 * remote location a catalog hands back is held to the endpoint allow-list,
+	 * but a file:// one, or one with no scheme the object-store reads, named
+	 * any local path the caller may read: /etc/passwd's first token reached the
+	 * error message, and a bare name was read from PGDATA. So it is refused
+	 * unless pgcolumnar.iceberg_rest_allow_local_metadata is on.
 	 */
+	if (!PgColumnarPathIsRemote(PgColumnarS3Alias(loc)) &&
+		!pgcolumnar_iceberg_rest_allow_local_metadata)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("iceberg: the REST catalog named a local metadata-location for table \"%s\"",
+						table),
+				 errdetail("A REST scan reads a local metadata file only when pgcolumnar.iceberg_rest_allow_local_metadata is on."),
+				 errhint("A catalog that serves local tables is a test setup; a superuser can turn the setting on for it.")));
 	if (pg_strncasecmp(loc, "file://", 7) == 0)
 		loc += 7;
-	PgColumnarIcebergScanInto(loc, tupdesc, rsinfo, cfg, "pgcolumnar.iceberg_rest_scan");
+	PgColumnarIcebergScanInto(loc, sel, tupdesc, rsinfo, cfg, "pgcolumnar.iceberg_rest_scan");
 	return (Datum) 0;
+}
+
+/*
+ * The time-travel overloads (#2113): iceberg_rest_scan(catalog_uri, namespace,
+ * table_name, snapshot_id bigint | as_of timestamptz | ref text), for a text and
+ * a text[] namespace. The catalog resolves the metadata location; the selector
+ * then applies to that metadata file, which holds every snapshot and ref (we
+ * never ask loadTable for snapshots=refs). Not STRICT: a NULL catalog, namespace
+ * or table returns zero rows, as the STRICT three-argument forms do, and a NULL
+ * selector is refused (22004).
+ */
+static Datum
+rest_scan_sel(FunctionCallInfo fcinfo, bool ns_is_array, PgColumnarIceSelKind kind)
+{
+	PgColumnarIceSnapshotSel sel;
+
+	if (PG_ARGISNULL(0) || PG_ARGISNULL(1) || PG_ARGISNULL(2))
+		return PgColumnarIcebergSrfNone(fcinfo);
+	PgColumnarIcebergSelFromArg(fcinfo, 3, kind, &sel);
+	return rest_scan(fcinfo, ns_is_array, &sel);
+}
+
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_snapshot_id);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_as_of);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_ref);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_levels_snapshot_id);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_levels_as_of);
+PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_levels_ref);
+
+Datum
+pgcolumnar_iceberg_rest_scan_snapshot_id(PG_FUNCTION_ARGS)
+{
+	return rest_scan_sel(fcinfo, false, PGC_ICE_SEL_SNAPSHOT_ID);
+}
+
+Datum
+pgcolumnar_iceberg_rest_scan_as_of(PG_FUNCTION_ARGS)
+{
+	return rest_scan_sel(fcinfo, false, PGC_ICE_SEL_AS_OF);
+}
+
+Datum
+pgcolumnar_iceberg_rest_scan_ref(PG_FUNCTION_ARGS)
+{
+	return rest_scan_sel(fcinfo, false, PGC_ICE_SEL_REF);
+}
+
+Datum
+pgcolumnar_iceberg_rest_scan_levels_snapshot_id(PG_FUNCTION_ARGS)
+{
+	return rest_scan_sel(fcinfo, true, PGC_ICE_SEL_SNAPSHOT_ID);
+}
+
+Datum
+pgcolumnar_iceberg_rest_scan_levels_as_of(PG_FUNCTION_ARGS)
+{
+	return rest_scan_sel(fcinfo, true, PGC_ICE_SEL_AS_OF);
+}
+
+Datum
+pgcolumnar_iceberg_rest_scan_levels_ref(PG_FUNCTION_ARGS)
+{
+	return rest_scan_sel(fcinfo, true, PGC_ICE_SEL_REF);
 }
 
 PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan);
@@ -1353,7 +1450,7 @@ PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan);
 Datum
 pgcolumnar_iceberg_rest_scan(PG_FUNCTION_ARGS)
 {
-	return rest_scan(fcinfo, false);
+	return rest_scan(fcinfo, false, NULL);
 }
 
 PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_levels);
@@ -1362,7 +1459,7 @@ PG_FUNCTION_INFO_V1(pgcolumnar_iceberg_rest_scan_levels);
 Datum
 pgcolumnar_iceberg_rest_scan_levels(PG_FUNCTION_ARGS)
 {
-	return rest_scan(fcinfo, true);
+	return rest_scan(fcinfo, true, NULL);
 }
 
 /*

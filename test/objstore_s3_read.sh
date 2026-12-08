@@ -10,7 +10,7 @@
 # request. Arms, per design/ISSUE_393_M2_SIGV4.md:
 #
 #   config   an s3:// read with no AWS_* in the postmaster environment errors
-#            28000 naming AWS_ENDPOINT_URL, before any connection exists to
+#            28000 asking for a region or an endpoint, before any connection exists to
 #            fail differently. A missing region and a missing secret are each
 #            refused naming what is missing.
 #   region   AWS_REGION outranks AWS_DEFAULT_REGION, which is the fallback.
@@ -203,8 +203,8 @@ psql_run "CREATE FOREIGN TABLE fs3vswap (c0 int8) SERVER s3srv OPTIONS (path 's3
 CRASHES_BEFORE="$(crashes)"
 check "config: s3 read with no environment is 28000" \
 	"$(refusal_of "SELECT count(*) FROM fs3" \
-		"requires AWS_ENDPOINT_URL in the server environment" " naming AWS_ENDPOINT_URL")" \
-	"28000 naming AWS_ENDPOINT_URL"
+		"requires a region or an endpoint" " asking for a region or an endpoint")" \
+	"28000 asking for a region or an endpoint"
 
 # ---- phase 2: full ambient environment, fixture endpoint --------------------
 # AWS_DEFAULT_REGION names a region the fixture refuses: AWS_REGION must win.

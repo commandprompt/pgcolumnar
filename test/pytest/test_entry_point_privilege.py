@@ -28,8 +28,9 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 
 # Functions that take no relation, by name, each with its reason in the shell twin.
 EXEMPT = {"columnar_handler", "parquet_fdw_handler", "parquet_fdw_validator", "iceberg_fdw_handler",
-          "iceberg_fdw_validator", "iceberg_catalog_fdw_validator", "parquet_schema", "read_parquet",
+          "iceberg_fdw_validator", "iceberg_catalog_fdw_validator", "parquet_schema", "read_parquet", "read_arrow",
           "file_split_offsets", "iceberg_current_snapshot", "iceberg_data_files", "iceberg_scan",
+          "iceberg_snapshots", "iceberg_refs",
           "iceberg_rest_table_location", "iceberg_rest_scan", "iceberg_rest_namespaces", "iceberg_rest_namespace_levels",
           "iceberg_rest_tables", "read_avro_manifest", "read_manifest_list", "row_tid",
           # Compares a glob with a path as strings (#1957): no relation, reads nothing.
@@ -79,6 +80,7 @@ BAR_ASSERTED_IN = {
     "maintenance_due": NO_TWIN_YET + "maintenance_due.sh",
     **{f: "test_rollup.py" for f in ("refresh_rollup", "rebase_rollup", "rollup_source_groups",
                                      "rollup_source_retired")},
+    "rollup_source_leaves": "test_rollup_partitioned.py",
     "tier_partition": "test_tier_partition.py",
     "partition_create_ahead": "test_partition_lifecycle.py",
     "reserve_row_numbers_test": "test_row_number_giveback.py",

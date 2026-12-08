@@ -28,7 +28,13 @@ records that in its encoding descriptor. The metadata catalog is a separate set 
 - `delete_vector` records the delete marks and the update marks.
 - `projection` records secondary column projections.
 - `free_space` tracks the reclaimable byte ranges that deletes and compaction
-  free.
+  free. Each range keeps `freed_xid`, the full 64-bit transaction ID (epoch and
+  xid) of the transaction that freed it. A range is reused, or dropped by end
+  truncation, once no snapshot can still see that transaction. The test is
+  core's `GlobalVisCheckRemovableFullXid`, as for a deleted btree page. A full
+  ID never wraps, so a range stays reusable however many transactions pass,
+  and nothing has to vacuum the table to freeze it (#2445). 0, 1 and 2 read as
+  frozen.
 - `options` holds the per-table settings. A storage id links a relation's physical
 file to its catalog rows.
 
@@ -43,6 +49,22 @@ No write path goes around the buffer manager, and none writes the file directly.
 `log_newpage_buffer` dirties and WAL-logs the data pages. The metapage and the
 reserved page are WAL-logged before anything extends them. A truncation is an
 `XLOG_SMGR_TRUNCATE` record.
+
+One record is borrowed from another access method (#2440). A rewrite can reuse a
+freed byte range, and end truncation can drop one. Before either,
+`PgColumnarLogReuseConflict` writes core's `XLOG_BTREE_REUSE_PAGE` record
+(`RM_BTREE_ID`). Its snapshot-conflict horizon is the range's `freed_xid`, the
+newest one when truncation drops several. It is already a full transaction ID,
+so it goes into the record unchanged.
+
+Reuse waits only for the primary's own horizon. A standby snapshot older than the
+freeing transaction still sees the retired group, so it would read the new bytes.
+The record's redo does one thing in every supported major. On a hot standby, it
+cancels the snapshots whose xmin is at or before that horizon, in the table's
+database. It registers no block and touches no page. Logical decoding skips it. A
+standby replays it with core's redo, with or without this module loaded.
+`test/wal_envelope.sh` pins its shape, and `test/replication.sh` scenario 5 pins
+the behaviour on a standby.
 
 Two crash shapes follow from this.
 
@@ -110,14 +132,23 @@ buffer manager.
 Access to the `pgcolumnar` catalog tables and the storage-id sequence: the
 `storage`, `row_group`, `column_chunk`, `zone_map`, `bloom`, `sketch`,
 `column_extent`, `delete_vector`, `retired_group`, `projection`,
-`projection_declaration`, `free_space`, `options`, `load_fingerprint`, `rollup`
-and `rollup_group` tables. Metadata are ordinary heap tables keyed by storage id, read and
+`projection_declaration`, `free_space`, `options`, `load_fingerprint`, `rollup`,
+`rollup_group` and `rollup_leaf` tables. Metadata are ordinary heap tables keyed by storage id, read and
 written with direct catalog access (heap opens, index scans, and inserts) rather
 than SPI, so metadata access does not depend on SPI reentrancy from inside a scan
 or write. Catalog reads use a snapshot whose command id is advanced so a
 transaction sees its own just-written metadata (read-your-writes) while staying
 isolated from other transactions. The storage-row insert is serialized by a
 storage-id advisory lock so concurrent first-writers do not race.
+
+A catalog read releases its lock when it closes the table, as core's catalog
+code does. That matters in one place: the index fetch of a unique index insert,
+which runs under the btree leaf's LWLock. A lock wait there can be neither
+cancelled nor seen by the deadlock detector. So `PgColumnarLockIndexFetchCatalogs`
+locks `row_group`, `delete_vector` and their primary keys in `AccessShareLock`
+until the transaction ends. It runs when a write state is made, and before the
+validation scan of `CREATE INDEX CONCURRENTLY`. The fetch's own requests are
+then granted from the local lock table (#2447).
 
 ### columnar_write_state.c
 The writer. It batches incoming rows into per-column buffers, closes a vector
@@ -148,9 +179,11 @@ is visible.
 The value-stream codecs: `none`, `pglz` (built into PostgreSQL), `lz4`, and
 `zstd` with a compression level. Each chunk's value stream is compressed
 independently. If a codec does not shrink the data, or was not compiled into
-this binary (lz4 and zstd are linked only when the system libraries are found),
-the raw bytes are stored as `none` instead, and a request for an absent codec
-falls back to one that is present. The exists (null bitmap) stream is never
+this binary (lz4 and zstd are linked only when pkg-config finds the system
+libraries and `PGC_WITHOUT_LZ4`/`PGC_WITHOUT_ZSTD` is not set, which defines the
+extension's own `PGC_HAVE_LZ4`/`PGC_HAVE_ZSTD`, never PostgreSQL's `HAVE_LIBLZ4`/
+`HAVE_LIBZSTD`), the raw bytes are stored as `none` instead. A chunk recorded with
+a codec this binary lacks is refused with 0A000. The exists (null bitmap) stream is never
 compressed.
 
 ### columnar_encoding.c
@@ -233,7 +266,10 @@ only when free, never waited for: a transaction flushes more than once, and
 waiting let writers of unrelated rows that share buckets deadlock (#2184). An
 `UPDATE` on a table with a unique index waits on its row's bucket during the
 statement (#1421). `pgcolumnar.enable_row_update_lock` turns it on, and
-`pgcolumnar.row_lock_buckets` sets the number of lock buckets.
+`pgcolumnar.row_lock_buckets` sets the number of lock buckets, and also the
+most buckets one transaction takes over all storages. Past that it takes one
+storage-wide lock per further storage it writes, which a same-row wait also
+checks (#2371).
 
 ### columnar_customscan.c
 Planner and executor integration. A `set_rel_pathlist_hook` replaces a columnar
@@ -354,7 +390,15 @@ the ordinary btree check then catches the duplicate. Equal keys map to one lock
 by hashing each key column with its type's default hash function (consistent
 with the index equality: `numeric` scale, `citext` case, collation-aware text),
 combining columns, and mapping into a bounded number of buckets per index
-(`pgcolumnar.unique_lock_buckets`) to bound the lock budget. Valid unique
+(`pgcolumnar.unique_lock_buckets`). A transaction takes at most the larger of
+`unique_lock_buckets` and `row_lock_buckets` buckets in all; past that an insert
+into a further index holds that index's lock (class 113) in `ExclusiveLock` and
+only probes the key's bucket, while an insert inside the budget holds the bucket
+and probes the index lock in `RowShareLock`. Holding one before probing the other
+orders two inserters of one key across the two paths (#2377). Past the budget, an
+insert never waits on a bucket while holding the index lock: it first holds the
+buckets of the keys that lock covered, gives it back, and takes it again for its
+next key (#2396). Valid unique
 indexes, immediate or deferrable, are handled, including multi-column, partial
 (predicate evaluated per row), and expression indexes; an index whose operator
 class is not provably the type default, or whose key type has no hash proc, falls
@@ -418,14 +462,14 @@ and page metadata. `columnar_parquet_reader.c` reads with it and
 
 ### columnar_parquet_codec.c
 Parquet data-page decompression, behind one entry point that dispatches on the
-file's codec. Snappy is decoded here from its format description. Gzip, zstd and
-`lz4_raw` go to the system libraries when the build has them, and are refused
-cleanly when it does not.
+file's codec. Snappy is decoded here from its format description. Gzip, zstd,
+`lz4_raw` and brotli go to the system libraries when the build has them, and are
+refused cleanly when it does not.
 
 ### columnar_parquet_reader.c
 Parquet import and the external-Parquet read surface (gap 27 and Phase G). A
 self-contained reader: a Thrift compact-protocol decoder for the footer and page
-headers, clean-room Snappy plus GZIP (zlib), ZSTD, and LZ4_RAW page
+headers, clean-room Snappy plus GZIP (zlib), ZSTD, LZ4_RAW, and BROTLI page
 decompression, the RLE/bit-packed hybrid decoder for repetition/definition levels
 and dictionary indices, PLAIN and dictionary value decoding, and both DATA_PAGE
 v1 and v2 (what pyarrow writes). The schema tree is walked to derive each leaf
@@ -650,7 +694,9 @@ Rollups have no C file. `create_rollup`, `refresh_rollup` and `rebase_rollup` ar
 PL/pgSQL functions in the install script. A rollup is a view over a partials
 table, which holds the parts each aggregate combines from, per bucket and group.
 The `rollup` catalog records each rollup's definition, and `rollup_group` records
-each row group a refresh has folded. A refresh folds the groups that are new, and
+each row group a refresh has folded, keyed by storage id and group number. Over a
+partitioned source, `rollup_leaf` records each partition the rollup has tracked,
+and whether it left the tree (#2112). A refresh folds the groups that are new, and
 recomputes the buckets of groups that were deleted from or rewritten. It does
 both in one statement, from one snapshot. `pgcolumnar.expire` records each group
 it retires in `retired_group`. The refresh keeps those buckets as history rather

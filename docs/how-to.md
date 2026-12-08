@@ -696,8 +696,10 @@ folds in the rows added since the last refresh, and recomputes only the buckets
 whose rows were deleted or updated. Queries read the rollup instead of the raw
 table.
 
-The source must be a columnar table. A partitioned table, such as `metrics`
-above, is refused.
+The source must be a columnar table, or a partitioned table whose partitions
+are all columnar, such as `metrics` above. Any other source is refused before
+anything is created (`0A000`), and so is a partitioned table with a heap or
+Parquet partition. The refusal names the partition.
 
 ```sql
 CREATE TABLE sensor_data (ts timestamptz NOT NULL, device int, value float8)
@@ -748,6 +750,34 @@ the source as it is now.
 If the source is rewritten, for example by `pgcolumnar.vacuum`, `refresh_rollup`
 refuses with `55000`. If the rollup was current before the rewrite, run
 `pgcolumnar.rebase_rollup` to record the rewritten table and continue.
+
+**Partitions can come and go.** Over a partitioned table, a refresh folds the
+new rows of every columnar partition, including sub-partitions and the default
+partition. It reads only the partitions that have new rows:
+
+- A partition created or attached later is folded like any other.
+- A partition that is detached or dropped, for example by
+  `pgcolumnar.partition_drop_plan` or pg_partman retention, keeps its buckets
+  as history, as `pgcolumnar.expire` does.
+- A partition that `pgcolumnar.tier_partition` moves to Parquet keeps its
+  buckets too.
+- Re-attaching a partition whose buckets are history is refused (`55000`),
+  because its rows would be counted twice.
+- A heap partition, or a Parquet partition attached directly, is refused
+  (`0A000`): the rollup could never fold its rows.
+- A rewritten partition, for example by `VACUUM FULL`, is refused (`55000`),
+  naming the partition.
+
+After any of these refusals, if the rollup is right as it stands, run
+`pgcolumnar.rebase_rollup` to record the source as it is now.
+
+**Warning:** no check can see a partition detached, copied into a new table and
+attached again. The new table is a new partition, so its rows are folded a
+second time, beside the history the old partition left.
+
+A refresh holds the parent table with a `SHARE UPDATE EXCLUSIVE` lock until it
+commits. While it runs, `ATTACH PARTITION`, `DETACH PARTITION` and `DROP
+TABLE` of a partition wait for it. Inserts, updates, deletes and queries do not.
 
 A logical restore from `pg_dump` does not carry the row groups that a rollup
 folded. After the restore, `refresh_rollup` refuses with `55000`. If the rollup
@@ -1018,9 +1048,14 @@ fit `max_worker_processes`. See
 [the SQL reference](sql-reference.md#pgcolumnarparallel_export_parquettarget-regclass-path-text-workers-int-default-null-compression-text-default-snappy-compression_level-integer-default-null-dictionary-boolean-default-true-returns-bigint)
 for how many fit.
 
+To read the partition columns of a Hive layout without naming them, set
+`hive_partitioning 'true'` and leave out `partition_columns`. Or call
+`read_parquet(path, hive_partitioning => true)`. Each declared column whose name
+is a `key=value` directory below the path reads its value from there (#2107).
+
 **Tuning.** Project only the columns you need, because the reader reads only those
-columns. A predicate on a `partition_columns` column removes whole files before
-they open. `EXPLAIN (ANALYZE)` reports `Files Pruned` and the row groups read and
+columns. A predicate on a partition column, declared or inferred with
+`hive_partitioning`, removes whole files before they open. `EXPLAIN (ANALYZE)` reports `Files Pruned` and the row groups read and
 skipped.
 
 **Permissions.** Reading needs the `pg_read_server_files` role, and
@@ -1028,31 +1063,53 @@ skipped.
 
 ## Import and export Arrow
 
-`export_arrow` writes the Arrow IPC stream format. `import_arrow` reads the
-stream format and the Arrow IPC file format, which includes Feather v2.
+`export_arrow` writes the Arrow IPC stream format, or with `'file'` as its
+third argument the Arrow IPC file format, which is also Feather v2.
+`import_arrow` and `read_arrow` read both formats.
 
 ```sql
 SELECT pgcolumnar.export_arrow('events', '/data/events.arrows');
 SELECT pgcolumnar.import_arrow('events', '/data/events.arrows');
 ```
 
-`import_arrow` reads a file in the IPC file format, or Feather v2, the same way:
+`import_arrow` reads a file in the IPC file format, or Feather v2, the same way.
+It reads a body compressed with LZ4 or ZSTD, and a dictionary-encoded column.
+So the default output of `pyarrow.feather.write_feather` imports as written, and
+so does a pandas categorical column:
 
 <!-- doc-run: needs: an Arrow IPC file or Feather v2 file -->
 ```sql
 SELECT pgcolumnar.import_arrow('events', '/data/events.arrow');
 ```
 
-To read an export with pyarrow, use `pyarrow.ipc.open_stream`. The export has no
-file footer, so `pyarrow.ipc.open_file` and Feather readers refuse it.
+To read a stream export with pyarrow, use `pyarrow.ipc.open_stream`. A stream has
+no file footer, so `pyarrow.ipc.open_file` and Feather readers refuse it. For
+those readers, export in the file format (#2121):
+
+```sql
+SELECT pgcolumnar.export_arrow('events', '/data/events.arrow', 'file');
+```
+
+`read_arrow` returns the rows of an Arrow file as a query result, without a
+table to load them into. Its column definition list binds to the file's fields
+by position, and must have exactly as many columns:
+
+<!-- doc-run: needs: an Arrow IPC file or Feather v2 file -->
+```sql
+SELECT kind, sum(amount)
+FROM pgcolumnar.read_arrow('/data/events.arrow')
+     AS t(id bigint, customer_id int, amount numeric(12,2), kind text, ts timestamptz)
+GROUP BY kind;
+```
 
 **Tuning.** Use Arrow to exchange data with an in-process analytic engine without
 a Parquet encode step. Use Parquet for durable files, which the export compresses.
 
 ## Use object storage
 
-The Parquet functions, `export_arrow` and the Iceberg reader accept an `s3://`,
-`http://`, or `https://` URL where they accept a local path. `import_arrow`,
+The Parquet and Arrow functions and the Iceberg reader accept an `s3://`,
+`gs://`, `http://`, or `https://` URL where they accept a local path.
+`import_arrow` and `read_arrow` fetch an Arrow object whole, up to 1 GB (#2121).
 `file_split_offsets` and `parallel_copy` read local files only. Credentials come
 from the server process environment.
 

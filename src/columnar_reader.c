@@ -4309,7 +4309,27 @@ PgColumnarFreeLivenessCache(PgColumnarLivenessCache *cache)
  *   - the geometry an entry was filled with is re-checked against the catalog on
  *     every hit, so a group number that did come back with a different shape is
  *     treated as a miss;
- *   - and an entry is only used within the command that filled it.
+ *   - and an entry is only used within the top-level statement that filled
+ *     it, and not across a wipe of a storage's metadata (the generation below).
+ *
+ * The scope is the top-level statement, NOT the command (#2369). It used to be
+ * the command, and a statement nested in the outer one advances the command id
+ * whenever it writes. A row trigger whose body writes fires once per row, each
+ * firing re-fetches its row by number, and each fetch then missed and decoded
+ * the whole group again: an AFTER INSERT trigger logging every row to a heap
+ * table took 1,075 ms for 16,000 rows against 133 ms for 4,000, and an AFTER
+ * UPDATE or DELETE trigger did the same over rows already on disk. The command
+ * id kept nothing out that the other guards do not: a group's bytes do not
+ * change when a later command of the same statement runs.
+ *
+ * One event inside a statement can give an existing key different bytes: a
+ * non-transactional TRUNCATE (pgcolumnar_relation_nontransactional_truncate)
+ * wipes the storage's metadata and resets its metapage, so the same storage id
+ * hands out the same group numbers, row numbers and offsets again. A function
+ * called per row may TRUNCATE a table created in the same transaction and
+ * insert into it. PgColumnarDeleteMetadata therefore advances the generation,
+ * and an entry from an earlier generation is reset on its next lookup, as an
+ * entry from an earlier command was.
  *
  * Note it is NOT a lock argument. pgcolumnar.compact_rewrite runs under
  * ShareUpdateExclusiveLock and does not conflict with a reader, so a concurrent
@@ -4362,7 +4382,7 @@ typedef struct PgColumnarFetchGroup
 	MemoryContext cx;			/* holds every pointer below; NULL when free */
 	uint64		storageId;
 	uint64		groupNumber;
-	CommandId	cid;			/* the command that filled this entry */
+	uint64		generation;		/* columnarFetchGeneration when filled */
 	uint64		firstRowNumber;
 	uint64		rowCount;
 	uint64		fileOffset;
@@ -4443,6 +4463,13 @@ static PgColumnarFetchGroup columnarFetchCache[COLUMNAR_FETCH_CACHE_ENTRIES];
 static uint64 columnarFetchClock = 0;
 
 /*
+ * Advanced by PgColumnarFetchCacheInvalidate, whenever a storage's row groups
+ * are wiped and its group numbers may be handed out again (#2369). Never
+ * reset: an entry only has to differ from the current value to be dropped.
+ */
+static uint64 columnarFetchGeneration = 1;
+
+/*
  * The slot whose entry holds columns past the cap, or NULL (#2179). It points
  * at a slot of the array above, never at a context, so it cannot dangle: a slot
  * that is reset is zeroed, natts and all, and then holds nothing to release.
@@ -4455,10 +4482,10 @@ static PgColumnarFetchGroup *columnarFetchHolder = NULL;
  * format_version against a catalog row on every call would be a per-row systable
  * scan on a hot path. The value only ever RISES, and only from one version this
  * build reads to another (#1137: the first write by a newer build raises 1 to
- * 2), so a check that passed stays true for the command and one per
- * (command, storageId) is enough; this single slot is cleared in
- * PgColumnarDiscardFetchCache, the same command/transaction boundary the fetch
- * cache resets on.
+ * 2), so a check that passed stays true for the statement and one per
+ * (statement, storageId) is enough; this single slot is cleared where the
+ * fetch cache is: at the end of a top-level statement, at transaction end, and
+ * when a storage's metadata is wiped.
  */
 static uint64 columnarFetchFmtOkStorageId = 0;
 static bool columnarFetchFmtOk = false;
@@ -4631,8 +4658,9 @@ PgColumnarDiscardFetchCache(void)
  *		nothing needs it: every value a fetch hands back is copied into the
  *		caller's context (PgColumnarDecodeValue), and a deferred slot holds a
  *		row number, not a pointer into a column. A nested statement leaves the
- *		cache to the outer one, whose entries are keyed by command id, so
- *		anything filled under another command is reset on its next fetch.
+ *		cache to the outer one. Its entries stay valid across the nested
+ *		statement's command ids (#2369); only PgColumnarFetchCacheInvalidate
+ *		retires them before the top-level statement ends.
  */
 void
 PgColumnarReleaseFetchCache(void)
@@ -4643,6 +4671,20 @@ PgColumnarReleaseFetchCache(void)
 		pgcolumnar_fetch_entry_reset(&columnarFetchCache[i]);
 	columnarFetchHolder = NULL;
 	columnarFetchClock = 0;
+	columnarFetchFmtOk = false;
+}
+
+/*
+ * PgColumnarFetchCacheInvalidate
+ *		Retire every cached group, because a storage's row groups were wiped and
+ *		its group numbers may be handed out again with different bytes (#2369).
+ *		Lazy, as the command-id reset this replaced was: each entry is reset on
+ *		the next lookup that passes it, so no live slot loses memory mid-fetch.
+ */
+void
+PgColumnarFetchCacheInvalidate(void)
+{
+	columnarFetchGeneration++;
 	columnarFetchFmtOk = false;
 }
 
@@ -4681,11 +4723,46 @@ PgColumnarReleaseFetchCache(void)
  *    cid accident.
  *
  * Cross-transaction deletions cannot invalidate a HIT: they are invisible to
- * the same MVCC snapshot content by definition. Non-MVCC snapshots (the
- * unique check's SnapshotDirty, a trigger re-fetch's SnapshotAny) never use
- * the memo: dirty visibility changes as other transactions commit, and the
- * unique path relies on seeing current state per probe. SnapshotSelf, RI's
- * snapshot, has a memo of its own below (#2168).
+ * the same MVCC snapshot content by definition. The unique check's
+ * SnapshotDirty never uses the memo: dirty visibility changes as other
+ * transactions commit, and the unique path relies on seeing current state per
+ * probe, and on the catalog read recording an in-progress writer in the
+ * snapshot for it to wait on. SnapshotSelf, RI's snapshot, has a memo of its
+ * own below (#2168).
+ *
+ * SnapshotAny has a slot here too, keyed by storage and command alone, with
+ * no snapshot content (#2374). Core re-fetches by SnapshotAny a row it
+ * already knows the fate of: an UPDATE fetches every old row that way
+ * (ExecModifyTable), and so do DELETE ... RETURNING and a row trigger's OLD
+ * and NEW.
+ * Unmemoized, each of those fetches read the storage's whole row-group list,
+ * so an UPDATE cost O(rows x row groups): 80,000 rows in 80 groups took 2.2 s
+ * against 0.2 s for 20,000 rows in 20, while the DELETE of the same rows,
+ * which re-fetches nothing, stayed linear. A HIT is sound for SnapshotAny
+ * because what SnapshotAny sees changes less than what an MVCC snapshot sees,
+ * not more:
+ *
+ *  - visibility plays no part, so a subtransaction abort, a commit elsewhere
+ *    or a deletion of a row_group row changes nothing it reads;
+ *  - a row_group row is never updated in place, only inserted and deleted, so
+ *    a memoized copy is the row as long as the row exists;
+ *  - row numbers are never handed out twice for one storage, short of a
+ *    metadata wipe, which resets the memo, so a group inserted after the
+ *    memo was built covers only row numbers no memoized group covers, and
+ *    refresh-on-miss finds it exactly as the MVCC slot finds a gain;
+ *  - a row_group row disappears only when pruned, which needs it dead to
+ *    every snapshot, and a SnapshotAny re-fetch asks about a row the
+ *    caller's own statement snapshot just returned, which holds it.
+ *
+ * The resets listed above apply to it as they do to the MVCC slots, which
+ * keeps it no more permissive than they are. The command id stays in its key
+ * for the same reason. Inside one statement it changes nothing, because the
+ * executor-end reset already drops the slot before a later command could
+ * meet it; it bounds a slot filled outside any executor to its command.
+ *
+ * The storage id in the key is what test/update_group_scaling.sh's partition
+ * arm defends: every storage numbers its rows from 1, so a slot of another
+ * partition covers the same row numbers with other groups.
  *
  * The snapshot key is compared by CONTENT (xmin, xmax, curcid, xip, subxip,
  * suboverflowed, takenDuringRecovery), never by pointer: equal content means
@@ -4704,6 +4781,7 @@ typedef struct PgColumnarGroupMemo
 	MemoryContext cx;			/* NULL = slot empty; child of TopTransactionContext */
 	uint64		storageId;
 	CommandId	cid;
+	bool		anyRead;		/* read under SnapshotAny; snap is then NULL */
 	Snapshot	snap;			/* content copy incl. xip/subxip, in cx */
 	List	   *groups;			/* NativeRowGroupMetadata nodes, in cx */
 	NativeRowGroupMetadata *lastGroup;	/* last hit, into groups */
@@ -4791,10 +4869,29 @@ pgcolumnar_group_memo_fill(PgColumnarGroupMemo *m, uint64 storageId,
 
 	m->storageId = storageId;
 	m->cid = cid;
-	m->snap = pgcolumnar_snapshot_content_copy(metaSnapshot, m->cx);
+	m->anyRead = metaSnapshot->snapshot_type == SNAPSHOT_ANY;
+	m->snap = m->anyRead ? NULL :
+		pgcolumnar_snapshot_content_copy(metaSnapshot, m->cx);
 	m->groups = PgColumnarReadRowGroupList(storageId, metaSnapshot);
 	m->lastGroup = NULL;
 	MemoryContextSwitchTo(oldcx);
+}
+
+/*
+ * Does memo slot e answer for (storageId, cid, metaSnapshot)? metaSnapshot is
+ * MVCC or SnapshotAny. A SnapshotAny slot answers only a SnapshotAny lookup,
+ * whatever the slot's content, and an MVCC slot only an MVCC lookup with the
+ * same read verdicts (#2374).
+ */
+static bool
+pgcolumnar_group_memo_matches(PgColumnarGroupMemo *e, uint64 storageId,
+							  CommandId cid, Snapshot metaSnapshot)
+{
+	if (e->cx == NULL || e->storageId != storageId || e->cid != cid)
+		return false;
+	if (metaSnapshot->snapshot_type == SNAPSHOT_ANY)
+		return e->anyRead;
+	return !e->anyRead && pgcolumnar_snapshot_same_read(e->snap, metaSnapshot);
 }
 
 /* the group in `groups` covering rowNumber, or NULL; *last is the fast path */
@@ -5020,8 +5117,9 @@ pgcolumnar_self_memo_marks(uint64 storageId, uint64 groupNumber)
 /*
  * pgcolumnar_lookup_row_group
  *		The row group covering rowNumber under metaSnapshot, memoized for MVCC
- *		snapshots, or NULL. The uncached read allocates in the CALLER's current
- *		context (the fetch's scratch), exactly as the old inline read did.
+ *		snapshots and SnapshotAny (#2374), or NULL. The uncached read
+ *		allocates in the CALLER's current context (the fetch's scratch),
+ *		exactly as the old inline read did.
  */
 static NativeRowGroupMetadata *
 pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
@@ -5047,20 +5145,45 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 		return pgcolumnar_groups_walk(s->groups, &s->lastGroup, rowNumber);
 	}
 
-	if (metaSnapshot == NULL || metaSnapshot->snapshot_type != SNAPSHOT_MVCC)
+	/* MVCC and SnapshotAny are memoized; SnapshotAny since #2374 */
+	if (metaSnapshot == NULL ||
+		(metaSnapshot->snapshot_type != SNAPSHOT_MVCC &&
+		 metaSnapshot->snapshot_type != SNAPSHOT_ANY))
 	{
 		List	   *rgList = PgColumnarReadRowGroupList(storageId, metaSnapshot);
 		ListCell   *lc;
+		NativeRowGroupMetadata *found = NULL;
+		bool		dirty = metaSnapshot != NULL &&
+			metaSnapshot->snapshot_type == SNAPSHOT_DIRTY;
 
 		foreach(lc, rgList)
 		{
 			NativeRowGroupMetadata *g = (NativeRowGroupMetadata *) lfirst(lc);
 
-			if (rowNumber >= g->firstRowNumber &&
-				rowNumber < g->firstRowNumber + g->rowCount)
+			if (rowNumber < g->firstRowNumber ||
+				rowNumber >= g->firstRowNumber + g->rowCount)
+				continue;
+			if (!dirty)
 				return g;
+
+			/*
+			 * Under a dirty snapshot the covering group carries the row's own
+			 * inserter and deleter (#2390), so it must be the only one. A dirty
+			 * read returns two versions of a tuple only along a HOT chain, and
+			 * row_group tuples are only ever inserted and deleted, never updated:
+			 * a rewrite writes its copies as new groups with new row numbers. A
+			 * future writer that updates one in place, or that gives two groups
+			 * overlapping row numbers, would report one version's writers and
+			 * drop the other's, so it stops here instead (#2391 review).
+			 */
+			if (found != NULL)
+				elog(ERROR, "row " UINT64_FORMAT " of storage " UINT64_FORMAT
+					 " is covered by row groups " UINT64_FORMAT " and " UINT64_FORMAT
+					 " under a dirty snapshot",
+					 rowNumber, storageId, found->groupNumber, g->groupNumber);
+			found = g;
 		}
-		return NULL;
+		return found;
 	}
 
 	cid = GetCurrentCommandId(false);
@@ -5068,8 +5191,7 @@ pgcolumnar_lookup_row_group(uint64 storageId, Snapshot metaSnapshot,
 	{
 		PgColumnarGroupMemo *e = &columnarGroupMemo[i];
 
-		if (e->cx != NULL && e->storageId == storageId && e->cid == cid &&
-			pgcolumnar_snapshot_same_read(e->snap, metaSnapshot))
+		if (pgcolumnar_group_memo_matches(e, storageId, cid, metaSnapshot))
 		{
 			m = e;
 			break;
@@ -5149,8 +5271,7 @@ pgcolumnar_next_group_start(uint64 storageId, Snapshot metaSnapshot,
 	{
 		PgColumnarGroupMemo *e = &columnarGroupMemo[i];
 
-		if (e->cx != NULL && e->storageId == storageId && e->cid == cid &&
-			pgcolumnar_snapshot_same_read(e->snap, metaSnapshot))
+		if (pgcolumnar_group_memo_matches(e, storageId, cid, metaSnapshot))
 		{
 			uint64		next = UINT64_MAX;
 			ListCell   *lc;
@@ -5181,7 +5302,8 @@ PgColumnarLookupRowGroup(uint64 storageId, Snapshot metaSnapshot, uint64 rowNumb
 }
 
 /*
- * Find the entry for this group in this command, or prepare an empty one.
+ * Find the entry for this group in this top-level statement, or prepare an
+ * empty one.
  *
  * Always returns a usable slot, never NULL. A hit returns the live entry and
  * sets *hit; a miss returns a reset entry with a fresh context for the caller
@@ -5193,7 +5315,6 @@ PgColumnarLookupRowGroup(uint64 storageId, Snapshot metaSnapshot, uint64 rowNumb
 static PgColumnarFetchGroup *
 pgcolumnar_fetch_group_slot(uint64 storageId, uint64 groupNumber, bool *hit)
 {
-	CommandId	cid = GetCurrentCommandId(false);
 	PgColumnarFetchGroup *victim = NULL;
 	int			i;
 
@@ -5209,8 +5330,8 @@ pgcolumnar_fetch_group_slot(uint64 storageId, uint64 groupNumber, bool *hit)
 				victim = e;
 			continue;
 		}
-		/* an entry from an earlier command can never be used again */
-		if (e->cid != cid)
+		/* an entry from before a metadata wipe can never be used again */
+		if (e->generation != columnarFetchGeneration)
 		{
 			pgcolumnar_fetch_entry_reset(e);
 			if (victim == NULL)
@@ -5239,7 +5360,7 @@ pgcolumnar_fetch_group_slot(uint64 storageId, uint64 groupNumber, bool *hit)
 
 	if (victim == NULL)
 	{
-		/* every slot is live in this command: take the least recently used */
+		/* every slot is live: take the least recently used */
 		uint64		oldest = UINT64_MAX;
 
 		for (i = 0; i < COLUMNAR_FETCH_CACHE_ENTRIES; i++)
@@ -5256,7 +5377,7 @@ pgcolumnar_fetch_group_slot(uint64 storageId, uint64 groupNumber, bool *hit)
 									   ALLOCSET_DEFAULT_SIZES);
 	victim->storageId = storageId;
 	victim->groupNumber = groupNumber;
-	victim->cid = cid;
+	victim->generation = columnarFetchGeneration;
 	victim->lastUsed = ++columnarFetchClock;
 	pgcolumnar_fetch_release_beyond_cap(victim);
 	return victim;
@@ -5435,11 +5556,19 @@ pgcolumnar_fetch_coalesce_read(Relation rel, PgColumnarFetchGroup *entry,
 
 static void pgcolumnar_group_marks_keep(PgColumnarGroupMarks *memo,
 										NativeRowGroupMetadata *rg, List *marks);
-static bool pgcolumnar_fetch_row(Relation rel, Snapshot snapshot,
-								 uint64 storageIdIn, bool checkVisibility,
-								 uint64 rowNumber, Datum *values, bool *nulls,
-								 bool allColumns, Bitmapset *needed,
-								 bool wantValues);
+/* what a dirty fetch reports for one row: its own in-progress writers (#2390) */
+typedef struct PgColumnarDirtyRow
+{
+	TransactionId xmin;
+	TransactionId xmax;
+} PgColumnarDirtyRow;
+
+static bool pgcolumnar_fetch_row_reporting(Relation rel, Snapshot snapshot,
+										   uint64 storageIdIn,
+										   bool checkVisibility,
+										   uint64 rowNumber, Datum *values,
+										   bool *nulls, bool allColumns,
+										   Bitmapset *needed, bool wantValues);
 
 /*
  * pgcolumnar_row_visible
@@ -5653,13 +5782,95 @@ pgcolumnar_group_marks_keep(PgColumnarGroupMarks *memo,
  *		storageIdIn is the caller's storage id, or 0 to look it up here.
  *		checkVisibility false is for a caller that has already settled the
  *		row's visibility: a bitmap scan's deferred decode (#2108), whose block
- *		was checked whole by PgColumnarRowsLive.
+ *		was checked whole by PgColumnarRowsLive. dirty is NULL unless snapshot
+ *		is a dirty snapshot; then it receives the row's own writers (#2390),
+ *		which pgcolumnar_fetch_row_reporting hands to the snapshot.
  */
+static bool pgcolumnar_fetch_row(Relation rel, Snapshot snapshot,
+								 uint64 storageIdIn, bool checkVisibility,
+								 uint64 rowNumber, Datum *values, bool *nulls,
+								 bool allColumns, Bitmapset *needed,
+								 bool wantValues, PgColumnarDirtyRow *dirty);
+
+/*
+ * pgcolumnar_dirty_row_state
+ *		The transactions still writing row rowInGrp of group rg, from the catalog
+ *		tuples a dirty read of the group and its delete_vector returned (#2390).
+ *
+ *		xmin is the transaction still inserting the row's row_group tuple. xmax
+ *		is the one still deleting that tuple, or else the one still writing a
+ *		delete_vector version that marks the row, when no settled version
+ *		(committed, or this transaction's own) marks it already. The bits of a
+ *		group's delete_vector row only ever grow, so a mark that only an
+ *		in-progress version carries is that transaction's delete. A group or a
+ *		delete-vector version that says nothing about this row contributes
+ *		nothing, which is the whole point: before this, the dirty snapshot
+ *		carried whichever catalog tuple had been judged last, and an unrelated
+ *		writer of the table made the unique check wait on it.
+ */
+static void
+pgcolumnar_dirty_row_state(PgColumnarDirtyRow *dirty, NativeRowGroupMetadata *rg,
+						   List *maskList, uint64 rowInGrp)
+{
+	ListCell   *lc;
+	TransactionId deleter = InvalidTransactionId;
+	bool		settled = false;
+
+	dirty->xmin = rg->dirtyXmin;
+	dirty->xmax = rg->dirtyXmax;
+	foreach(lc, maskList)
+	{
+		DeleteVectorMetadata *rm = (DeleteVectorMetadata *) lfirst(lc);
+
+		if (!dv_row_deleted(rm->bitmap, rm->bitmapLen, rowInGrp))
+			continue;
+		if (!TransactionIdIsValid(rm->dirtyXmin))
+			settled = true;
+		else if (!TransactionIdIsValid(deleter))
+			deleter = rm->dirtyXmin;
+	}
+	if (!TransactionIdIsValid(dirty->xmax) && !settled)
+		dirty->xmax = deleter;
+}
+
+/*
+ * pgcolumnar_fetch_row_reporting
+ *		pgcolumnar_fetch_row, and then, for a dirty snapshot, the dirty
+ *		snapshot contract: xmin and xmax name the transactions still inserting
+ *		and deleting THIS row, or are Invalid (#2390). _bt_check_unique and
+ *		check_exclusion_or_unique_constraint wait on them. Every catalog read in
+ *		the fetch runs under the same snapshot and overwrites both fields, so
+ *		they are set here, after the last of those reads, on every path.
+ */
+static bool
+pgcolumnar_fetch_row_reporting(Relation rel, Snapshot snapshot,
+							   uint64 storageIdIn, bool checkVisibility,
+							   uint64 rowNumber, Datum *values, bool *nulls,
+							   bool allColumns, Bitmapset *needed,
+							   bool wantValues)
+{
+	PgColumnarDirtyRow dirty = {InvalidTransactionId, InvalidTransactionId};
+	bool		isDirty = snapshot != NULL &&
+		snapshot->snapshot_type == SNAPSHOT_DIRTY;
+	bool		result;
+
+	result = pgcolumnar_fetch_row(rel, snapshot, storageIdIn, checkVisibility,
+								  rowNumber, values, nulls, allColumns, needed,
+								  wantValues, isDirty ? &dirty : NULL);
+	if (isDirty)
+	{
+		snapshot->xmin = dirty.xmin;
+		snapshot->xmax = dirty.xmax;
+	}
+	return result;
+}
+
 static bool
 pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 					 bool checkVisibility, uint64 rowNumber,
 					 Datum *values, bool *nulls, bool allColumns,
-					 Bitmapset *needed, bool wantValues)
+					 Bitmapset *needed, bool wantValues,
+					 PgColumnarDirtyRow *dirty)
 {
 	/* refuses a snapshot older than a whole-table rewrite (#2298) */
 	uint64		storageId = storageIdIn != 0 ? storageIdIn :
@@ -5748,15 +5959,21 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 	{
 		List	   *maskList = NIL;
 		bool		masksRead = false;
+		bool		visible;
 
-		if (!pgcolumnar_row_visible(rel, storageId, snapshot, metaSnapshot, rg,
-									&maskList, &masksRead, rowNumber))
+		visible = pgcolumnar_row_visible(rel, storageId, snapshot, metaSnapshot,
+										 rg, &maskList, &masksRead, rowNumber);
+		if (dirty != NULL)
+			pgcolumnar_dirty_row_state(dirty, rg, maskList, rowInGrp);
+		if (!visible)
 		{
 			MemoryContextSwitchTo(oldContext);
 			MemoryContextDelete(tmp);
 			return false;
 		}
 	}
+	else if (dirty != NULL)
+		pgcolumnar_dirty_row_state(dirty, rg, NIL, rowInGrp);
 
 	/*
 	 * Liveness is fully settled here: it depends only on the row group covering
@@ -5797,9 +6014,15 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 	 * is almost certainly true, but it is load-bearing rather than decorative:
 	 * validityBytes comes from the cached rowCount and base from the cached
 	 * fileOffset, so a group number that ever came back with different geometry
-	 * inside one command would be read at wrong offsets and return wrong values
+	 * inside one statement would be read at wrong offsets and return wrong values
 	 * rather than fail. Checking costs four comparisons and turns that into a
 	 * re-decode.
+	 *
+	 * natts is the one guard left for an ALTER TABLE ... ADD COLUMN between two
+	 * fetches of one statement (#2369): the storage and the group stay the
+	 * same, so only the column count tells the entry from the fetch, whose
+	 * arrays are sized by it. Without it the fetch reads past the entry's arrays
+	 * and the backend dies (test/nested_write_fetch_cache.sh).
 	 */
 	if (hit &&
 		(entry->firstRowNumber != rg->firstRowNumber ||
@@ -5821,7 +6044,7 @@ pgcolumnar_fetch_row(Relation rel, Snapshot snapshot, uint64 storageIdIn,
 		/*
 		 * The chunk list is read, in tmp, and checked before the entry is
 		 * touched, so a refused group leaves no half-filled entry behind for a
-		 * later fetch in this command to hit.
+		 * later fetch in this statement to hit.
 		 */
 		nchunks = PgColumnarReadColumnChunkList(storageId, rg->groupNumber,
 											  metaSnapshot);
@@ -6215,8 +6438,8 @@ bool
 PgColumnarReadRowByNumber(Relation rel, Snapshot snapshot, uint64 rowNumber,
 						Datum *values, bool *nulls)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, values, nulls,
-							  true, NULL, true);
+	return pgcolumnar_fetch_row_reporting(rel, snapshot, 0, true, rowNumber,
+										  values, nulls, true, NULL, true);
 }
 
 /*
@@ -6236,8 +6459,8 @@ bool
 PgColumnarReadRowByNumberCols(Relation rel, Snapshot snapshot, uint64 rowNumber,
 							Datum *values, bool *nulls, Bitmapset *needed)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, values, nulls,
-							  false, needed, true);
+	return pgcolumnar_fetch_row_reporting(rel, snapshot, 0, true, rowNumber,
+										  values, nulls, false, needed, true);
 }
 
 /*
@@ -6253,8 +6476,9 @@ PgColumnarDecodeLiveRowCols(Relation rel, Snapshot snapshot, uint64 storageId,
 							uint64 rowNumber, Datum *values, bool *nulls,
 							Bitmapset *needed)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, storageId, false, rowNumber,
-								values, nulls, false, needed, true);
+	return pgcolumnar_fetch_row_reporting(rel, snapshot, storageId, false,
+										  rowNumber, values, nulls, false,
+										  needed, true);
 }
 
 /*
@@ -6268,8 +6492,8 @@ PgColumnarDecodeLiveRowCols(Relation rel, Snapshot snapshot, uint64 storageId,
 bool
 PgColumnarRowIsLive(Relation rel, Snapshot snapshot, uint64 rowNumber)
 {
-	return pgcolumnar_fetch_row(rel, snapshot, 0, true, rowNumber, NULL, NULL,
-							  false, NULL, false);
+	return pgcolumnar_fetch_row_reporting(rel, snapshot, 0, true, rowNumber,
+										  NULL, NULL, false, NULL, false);
 }
 
 void

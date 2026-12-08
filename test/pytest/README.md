@@ -141,6 +141,11 @@ four round-trips, each failure in a different registry from the one just fixed.
    where it declines. The file exists so that an *unexpectedly* unrunnable test
    cannot leave a run green.
 
+   A row may carry a condition. `unless-env VAR=VALUE` applies only while VAR does
+   not have the value, for an opt-in arm. `if-env VAR=VALUE` applies only while it
+   does, for an opt-out arm: the pytest-cluster jobs set `PGC_SKIP_TIMING=1`, and a
+   twin's wall-clock ratio declines under it (#2370).
+
 ### Which of those a local run catches
 
 From `test/pytest`, the guard half exactly as CI runs it:

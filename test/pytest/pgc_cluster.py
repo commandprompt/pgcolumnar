@@ -748,6 +748,11 @@ def require_library_unchanged(so_path, recorded):
         raise RuntimeError(report)
 
 
+# The environment variables the Makefile reads to change what it builds (#2124 part 3;
+# zstd and lz4, #2385; zlib, #2389).
+BUILD_ENV = ("PGC_WITHOUT_BROTLI", "PGC_WITHOUT_ZSTD", "PGC_WITHOUT_LZ4", "PGC_WITHOUT_ZLIB")
+
+
 def build_once(srcdir, pg_config, major, lock_path=None, runner=None):
     """build_and_install, but at most once across xdist workers.
 
@@ -810,7 +815,13 @@ def build_once(srcdir, pg_config, major, lock_path=None, runner=None):
         # Anything may write this prefix -- the shell harness, a measurement run, a
         # manual install, another worktree -- and stopping them is not the fix. The
         # fix is for this decision to notice.
-        return f"{pg_config}\n{major}\n{fp}\n{lib or 'unobserved'}\n"
+        #
+        # SO IS THE BUILD ENVIRONMENT (#2383 review, B1). PGC_WITHOUT_BROTLI changes what
+        # `make` links without changing the source or, until the rebuild, the library,
+        # so a run with it set found the marker a linked build had written and tested
+        # that library. Every Makefile override that changes the build belongs here.
+        env = ",".join(f"{v}={os.environ.get(v, '')}" for v in BUILD_ENV)
+        return f"{pg_config}\n{major}\n{fp}\n{lib or 'unobserved'}\n{env}\n"
 
     with open(lock_path, "w") as lf:
         fcntl.flock(lf, fcntl.LOCK_EX)

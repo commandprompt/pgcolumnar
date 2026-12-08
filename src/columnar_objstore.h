@@ -33,7 +33,7 @@
 
 #include "postgres.h"
 
-#define PGCOLUMNAR_OBJSTORE_ABI 8
+#define PGCOLUMNAR_OBJSTORE_ABI 9
 
 /* An open remote object (read) / upload (write). Module owns both. */
 typedef struct PgColumnarObjHandle PgColumnarObjHandle;
@@ -72,6 +72,10 @@ typedef struct PgColumnarObjStoreConfig
 	bool		vended;			/* the triple came from a REST catalog's
 								 * loadTable reply, not a user mapping (ABI 8,
 								 * #1796); only the 403 hint reads it */
+	const char *role_arn;		/* a superuser-written user mapping's role,
+								 * assumed with the server's web identity
+								 * token; honoured only with allow_ambient
+								 * (ABI 9, #2123) */
 
 	/*
 	 * Per-object credentials (#1820), or NULL. pgColumnar-side only: every
@@ -314,5 +318,44 @@ extern bool PgColumnarReadExact(int fd, void *buf, size_t n);
  */
 extern char *PgColumnarSlurpLocalRegularFile(const char *path, int64 maxlen,
 											 const char *what, int64 *outlen);
+
+/*
+ * The port of a URL authority (#2412): the one parser for every port the
+ * object-store module connects to, and for the FDW validator's check of a
+ * server's "endpoint". Inline here because the two live in separate libraries
+ * that share no symbols.
+ *
+ * `auth` is the authority, just after "scheme://"; it ends at the first '/' or
+ * at the end of the string. *hostlen, when not NULL, receives the length of the
+ * host, which ends at the first ':'. Returns `defport` when the authority names
+ * no port, the port when it is a decimal number from 1 to 65535 that runs to the
+ * end of the authority, and -1 for anything else. Not 0, so that a port of 0
+ * is a value this function decides about rather than its failure sentinel.
+ *
+ * It replaces a bare atoi, which stopped at the first non-digit and dropped the
+ * rest: "host:9000x" connected to 9000, and "host:8O", a letter O, to port 8.
+ * The leading digit is required because strtol also skips spaces and takes a
+ * sign, which atoi did too.
+ */
+static inline int
+PgColumnarAuthorityPort(const char *auth, int defport, size_t *hostlen)
+{
+	size_t		alen = strcspn(auth, "/");
+	const char *colon = memchr(auth, ':', alen);
+	const char *end = auth + alen;
+	char	   *stop;
+	long		v;
+
+	if (hostlen != NULL)
+		*hostlen = (colon != NULL) ? (size_t) (colon - auth) : alen;
+	if (colon == NULL)
+		return defport;
+	if (colon + 1 >= end || colon[1] < '0' || colon[1] > '9')
+		return -1;
+	v = strtol(colon + 1, &stop, 10);
+	if (stop != end || v < 1 || v > 65535)
+		return -1;
+	return (int) v;
+}
 
 #endif							/* COLUMNAR_OBJSTORE_H */

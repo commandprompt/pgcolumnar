@@ -51,14 +51,21 @@ SUITES=(
 	analyze_stats
 	approx_aggregates
 	arrow_export
+	arrow_file_format
 	arrow_import
+	arrow_import_codec
+	arrow_import_layouts
 	arrow_nested
 	arrow_nested_import
+	arrow_read
+	arrow_remote
 	audit
 	autovacuum
 	autovacuum_expire
 	autovacuum_verb_txn
 	autovacuum_yield
+	avro_codecs
+	avro_deflate
 	avro_manifest
 	base_scan_io
 	batch_fold_explain
@@ -74,6 +81,7 @@ SUITES=(
 	catalog_plan_index
 	catalog_scan_index
 	cluster_key_types
+	codec_untrusted_sizes
 	collation_change
 	column_extent
 	column_projection
@@ -82,12 +90,15 @@ SUITES=(
 	corruption
 	cost_written_geometry
 	create_with_options
+	current_of
+	cursor_rewrite_in_use
 	cursor_table_in_use
 	debug_hook_privilege
 	decode_interrupts
 	decode_skip_interrupts
 	dependency_estimate
 	differential
+	dirty_fetch_xid
 	doc_parallel_premise
 	docs_sql_blocks
 	docs_style
@@ -124,19 +135,26 @@ SUITES=(
 	iceberg_fdw
 	iceberg_fdw_estimate
 	iceberg_fdw_projection
+	iceberg_hostile_metadata
 	iceberg_malformed
 	iceberg_name_mapping
 	iceberg_name_mapping_memory
+	iceberg_nested
 	iceberg_objstore
+	iceberg_pos_delete_memory
 	iceberg_rest
 	iceberg_rest_scan
 	iceberg_rest_server
 	iceberg_rest_vended
 	iceberg_scan
+	iceberg_time_travel
+	import_constraints
 	import_deferred
 	import_exclusion
 	import_export_privilege
+	import_triggers
 	index_am_support
+	index_concurrently
 	index_delete_liveness
 	index_fetch_needed_columns
 	index_fetch_penalty_crossover
@@ -224,6 +242,7 @@ SUITES=(
 	native_reclaim_cycles
 	native_reclaim_frag
 	native_reclaim_reconcile
+	native_reclaim_wraparound
 	native_recluster
 	native_repack
 	native_rewrite
@@ -248,22 +267,29 @@ SUITES=(
 	native_zonemap
 	native_zonemap_narrow
 	native_zonemap_session
+	nested_write_fetch_cache
 	nologin_workers
 	objstore_addressing
 	objstore_allowlist
 	objstore_credentials
 	objstore_crlf
+	objstore_endpoint_port
 	objstore_error_advice
 	objstore_export_double_cancel
 	objstore_export_open_uploads
+	objstore_header_crlf
 	objstore_http_read
 	objstore_listing
 	objstore_module
+	objstore_region_endpoint
 	objstore_s3_read
+	objstore_sink_refusal_leak
 	objstore_sink_write
 	objstore_stash_recovery
+	objstore_sts_renewal
 	objstore_tls_read
 	objstore_userinfo
+	objstore_web_identity
 	parallel
 	parallel_am_scan
 	parallel_copy
@@ -275,12 +301,15 @@ SUITES=(
 	parallel_scan_cost
 	parallel_vector_agg
 	parquet_bind_by_name
+	parquet_brotli
+	parquet_codec_refusal
 	parquet_count_bounds
 	parquet_encodings
 	parquet_export
 	parquet_export_codecs
 	parquet_export_stats
 	parquet_float16
+	parquet_hive_partitioning
 	parquet_import
 	parquet_level_bounds
 	parquet_level_width
@@ -292,6 +321,7 @@ SUITES=(
 	parquet_timestamp_zone
 	partition_lifecycle
 	partition_rows
+	partitioned_entry_points
 	partman_columnar
 	pg19_vacuum_options
 	pg_dump_roundtrip
@@ -331,7 +361,9 @@ SUITES=(
 	rls_direct_storage
 	rls_query_paths
 	rollup
+	rollup_partitioned
 	row_group_merge
+	row_lock_table
 	row_number_giveback
 	row_triggers
 	savepoint_flush
@@ -343,6 +375,7 @@ SUITES=(
 	set_tablespace
 	settings_reference
 	smoke
+	snappy_copies
 	sort_status
 	sort_status_privilege
 	sorted_mark_rename
@@ -351,18 +384,24 @@ SUITES=(
 	statement_self_visibility
 	stats_privilege
 	storage_row_repair
+	system_columns
 	tablesample
 	temporal
 	tid_range_scan
 	tier_partition
 	timeseries_recipes
+	trigger_buffered_rows
 	truncate_cleanup
 	ttl_expire
 	type_matrix
 	ungrouped_vector_agg
+	unique_check_catalog_lock
 	unique_conc
+	unique_lock_table
 	unlogged
 	update_conc
+	update_group_scaling
+	utility_aborted_block
 	vacuum_full
 	vacuum_lock_privilege
 	vacuum_retire_snapshot
@@ -379,9 +418,11 @@ SUITES=(
 	wal_envelope
 	write_fsst_compressed
 	write_minmax_fastpath
+	zlib_optional
 	zonemap_boundaries
 	zonemap_cost
-	zonemap_estimate_sample)
+	zonemap_estimate_sample
+	zstd_lz4_optional)
 
 
 # ---------------------------------------------------------------------------
@@ -740,6 +781,11 @@ runs_alone() {
 		# an interrupted run leaves behind, and runs objstore_module against each.
 		# It moves the module for the same reason and must be alone for it.
 		objstore_stash_recovery) return 0 ;;
+		# arrow_remote moves the module aside for its module-absent arm (#2121).
+		# Run beside the others it took the module from arrow_import and
+		# objstore_sink_write on #2343's CI (a7c6146f). A guard in
+		# test_suite_accounting.py keeps every such suite in this list.
+		arrow_remote) return 0 ;;
 		*) is_timing_suite "$1" ;;
 	esac
 }

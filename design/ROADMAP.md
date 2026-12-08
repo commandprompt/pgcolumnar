@@ -21,6 +21,7 @@ matrix. Gap specifications are in [gaps/](gaps/).
 | Corrupt-input decode/reader hardening | SECURITY_AUDIT.md |
 | Arrow/Parquet export type coverage (date/time/timestamp/uuid/numeric/json) | gaps/27-IMPL-export-type-coverage.md |
 | Arrow IPC import (`pgcolumnar.import_arrow`) | gap 27 |
+| Arrow IPC file format export, Arrow read in place (`pgcolumnar.read_arrow`), Arrow import from object storage | #2121 |
 | PG18/19 coverage: generated columns, temporal constraints. REPACK investigated, and the conclusion was wrong: it did not work (#399); it works since #2103 | POSTGRESQL_VERSION_ADOPTION.md |
 | Full index-only scan (visibility-map fork, lazy vacuum, default on) | gap 28 |
 | Multiple projections (C-Store): catalog, write fan-out, planner scan, vacuum, back-fill | gap 26 piece 2 |
@@ -39,6 +40,7 @@ matrix. Gap specifications are in [gaps/](gaps/).
 | DECIMAL read from INT32/INT64 as well as fixed and variable byte arrays | Phase G |
 | Recursive directory walk, depth-bounded, not following directory symlinks | Phase G |
 | Hive-style partition pruning on the FDW: declared partition_columns, whole-file pruning | Phase G |
+| Hive partition inference: `hive_partitioning` on read_parquet and the FDW, opt-in, pruning on inferred columns | #2107 |
 | **Phase G read surface complete** — external Parquet read, pushdown, multi-file, streaming, all matrix-gated | Phase G |
 
 ## Remaining
@@ -49,10 +51,13 @@ parallel feature. Reads are #393, writes are #394. It was previously recorded on
 `PHASE_G_EXTERNAL_PARQUET_PLAN.md` under a heading reading "open decisions", which is
 why nobody found it.
 
-Ordered by value-to-effort. **Gap 27 (Arrow/Parquet interop) is fully complete**:
-export and import, flat and nested, for both Arrow and Parquet, all self-contained
-(no libarrow/libparquet dependency) and matrix-gated. See
-[gaps/27-arrow-parquet-interop.md](gaps/27-arrow-parquet-interop.md).
+Ordered by value-to-effort. **Gap 27 (Arrow/Parquet interop) is complete** for the
+types pgColumnar maps: export and import, flat and nested, for both Arrow and Parquet,
+all self-contained (no libarrow/libparquet dependency) and matrix-gated. See
+[gaps/27-arrow-parquet-interop.md](gaps/27-arrow-parquet-interop.md). `import_arrow`
+reads the large, view and run-end encoded layouts (#2119), and still refuses a
+fixed-size list, a list view, a large list view, a union and an interval, as
+docs/limitations.md lists.
 
 The concrete remaining list was complete as of 2026-07-23, and a July 2026
 external audit plus the follow-on work has since added and closed another round.
@@ -293,10 +298,11 @@ are directions to investigate and spec, not validated recommendations:
 
 - External Parquet read with predicate and projection pushdown is done (Phase G,
   see above). What remains here: ORC, open table formats (Apache Iceberg, Delta
-  Lake, Hudi). Within Parquet the remaining item is partition inference; streaming
+  Lake, Hudi). Within Parquet, partition inference is done (#2107:
+  `hive_partitioning` on read_parquet and the foreign table, opt-in), as are streaming
   reads, INT32/INT64-backed
-  DECIMAL reads, recursive directory walks, and Hive-style partition pruning are
-  done (see Done above).
+  DECIMAL reads, recursive directory walks, and Hive-style partition pruning
+  (see Done above).
 - Arrow C Data Interface zero-copy export, and Arrow Flight SQL or ADBC access.
 - New PostgreSQL 17-19 integration points: read stream and asynchronous IO (partly
   used), `MERGE`, incremental materialized views (pg_ivm), logical decoding of

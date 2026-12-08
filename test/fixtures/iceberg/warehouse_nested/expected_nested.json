@@ -1,0 +1,13 @@
+{
+ "nested_big": {
+  "md5_all": "3010bb15fcd0f22d1a9b6adea8d3e2a7",
+  "md5_without_99_100": "832f32871878c195faf149f7ce65e20e",
+  "row_101": "{1010,NULL,1012}",
+  "row_98": "{980,NULL,982}",
+  "row_groups": 3,
+  "rows": 300,
+  "st_101": "(101,s101)",
+  "st_98": "(98,s98)"
+ },
+ "recorded_root": "/tmp/pgc_ice_nested"
+}

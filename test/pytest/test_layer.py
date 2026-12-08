@@ -234,6 +234,103 @@ def test_an_unrunnable_test_names_its_reason_and_its_detail(pytester, expect):
     expect.num(result.ret, 67, "and it is still not a pass")
 
 
+# ONE NAME, ONE OUTCOME, WHEN ONE OF THEM IS UNRUN (#2372 review, B1). A twin that
+# declared a ratio unrunnable and then lost the `return` after it measured anyway:
+# `12 pass + 0 fail + 2 unrun = 14` over 12 checks, exit 0, and the expected-unrunnable
+# row was satisfied because the test did decline. A test may decline one name and
+# still run others; it may not both decline and run the same one.
+
+def test_a_check_under_a_name_the_test_declined_is_refused(pytester, expect):
+    """Measured before the fix: `1 pass + 0 fail + 1 unrun = 2`, one check, exit 67."""
+    pytester.makeconftest("pytest_plugins = ['pgc_vacuity']")
+    pytester.makepyfile(
+        """
+        def test_declined_then_measured(expect):
+            expect.cannot_run("UNMET_PRECONDITION", "a wall-clock ratio", name="the ratio holds")
+            expect.num(1, 1, "the ratio holds")
+        """
+    )
+    result = pytester.runpytest("-p", "pgc_vacuity")
+    expect.outcomes(result, "a check under a declined name fails the test",
+                    passed=0, failed=1)
+    expect.contains(result.stdout.str(), "already declined",
+                    "and it is refused for that reason")
+
+
+def test_a_decline_under_a_name_the_test_already_ran_is_refused(pytester, expect):
+    """The same contradiction in the other order: measured, then declined."""
+    pytester.makeconftest("pytest_plugins = ['pgc_vacuity']")
+    pytester.makepyfile(
+        """
+        def test_measured_then_declined(expect):
+            expect.num(1, 1, "the ratio holds")
+            expect.cannot_run("UNMET_PRECONDITION", "a wall-clock ratio", name="the ratio holds")
+        """
+    )
+    result = pytester.runpytest("-p", "pgc_vacuity")
+    expect.outcomes(result, "a decline under a name already run fails the test",
+                    passed=0, failed=1)
+    expect.contains(result.stdout.str(), "already ran",
+                    "and it is refused for that reason")
+
+
+def test_a_check_under_a_name_declined_earlier_not_last_is_refused(pytester, expect):
+    """Any earlier decline counts, not only the previous record (#2372 review, mutant L).
+    native_fetch_position declines both ratios, then would time both: decline A,
+    decline B, then check A. A refusal that compared only the last record let it
+    through as `2 pass + 0 fail + 2 unrun = 4`."""
+    pytester.makeconftest("pytest_plugins = ['pgc_vacuity']")
+    pytester.makepyfile(
+        """
+        def test_two_declines_then_the_first_measured(expect):
+            expect.cannot_run("UNMET_PRECONDITION", "a wall-clock ratio", name="ratio one holds")
+            expect.cannot_run("UNMET_PRECONDITION", "a wall-clock ratio", name="ratio two holds")
+            expect.num(1, 1, "ratio one holds")
+        """
+    )
+    result = pytester.runpytest("-p", "pgc_vacuity")
+    expect.outcomes(result, "a check under a name declined two records back fails the test",
+                    passed=0, failed=1)
+    expect.contains(result.stdout.str(), "already declined",
+                    "and it is refused for that reason, two records back")
+
+
+def test_a_decline_under_a_name_run_earlier_not_last_is_refused(pytester, expect):
+    """The reverse, two records back: check A, check B, then decline A."""
+    pytester.makeconftest("pytest_plugins = ['pgc_vacuity']")
+    pytester.makepyfile(
+        """
+        def test_two_checks_then_the_first_declined(expect):
+            expect.num(1, 1, "ratio one holds")
+            expect.num(2, 2, "ratio two holds")
+            expect.cannot_run("UNMET_PRECONDITION", "a wall-clock ratio", name="ratio one holds")
+        """
+    )
+    result = pytester.runpytest("-p", "pgc_vacuity")
+    expect.outcomes(result, "a decline under a name run two records back fails the test",
+                    passed=0, failed=1)
+    expect.contains(result.stdout.str(), "already ran",
+                    "and it is refused for that reason, two records back")
+
+
+def test_other_names_still_run_after_a_decline(pytester, expect):
+    """The control: a premise before the decline and a check after it, under other
+    names, are what the timing twins do, and they stay legal."""
+    pytester.makeconftest("pytest_plugins = ['pgc_vacuity']")
+    pytester.makepyfile(
+        """
+        def test_premise_decline_and_more(expect):
+            expect.num(1, 1, "premise: the plan reads the index")
+            expect.cannot_run("UNMET_PRECONDITION", "a wall-clock ratio", name="the ratio holds")
+            expect.num(2, 2, "a structural check")
+        """
+    )
+    result = pytester.runpytest("-p", "pgc_vacuity")
+    expect.outcomes(result, "other names around a decline still pass", passed=1, failed=0)
+    expect.num(result.ret, 67, "and the decline still keeps the run from green")
+    result.stdout.fnmatch_lines(["*2 pass + 0 fail + 1 unrun = 3*"])
+
+
 
 # ---------------------------------------------------------------------------
 # AN UNEXPECTEDLY UNRUNNABLE TEST, which is a narrower claim than the three arms
@@ -419,6 +516,96 @@ def test_optin_endpoint(expect):
                "an opted-in run of a bare-variable row exits green, not stale")
 
 
+# ---------------------------------------------------------------------------
+# THE OTHER CONDITION: `MAJOR NODEID if-env VAR=VALUE` (#2370).
+#
+# `unless-env` lists an arm that declines until a variable opts it IN. A timing
+# check is the mirror image: it runs by default and declines while a variable
+# opts it OUT, which is what PGC_SKIP_TIMING does on a shared runner. Listed
+# unconditionally, every local run without the flag would read the list as stale;
+# listed `unless-env`, it would apply exactly when it must not. So the row applies
+# only while the variable has the value, and the run without it must RUN the arm.
+# ---------------------------------------------------------------------------
+
+_OPTOUT_BODY = """
+import os
+
+
+def test_optout_flag(expect):
+    if os.environ.get("PGC_OPTOUT_PROBE") == "1":
+        expect.cannot_run("UNMET_PRECONDITION", "PGC_OPTOUT_PROBE is 1")
+        return
+    expect.num(1, 1, "the measured arm ran")
+"""
+
+
+def _optout_row(request, arm="test_optout_flag"):
+    # pytester names the module after the test that made it
+    return f"17 {request.node.name}.py::{arm} if-env PGC_OPTOUT_PROBE=1\n"
+
+
+def test_an_if_env_row_lets_the_arm_decline_while_its_condition_is_met(pytester, monkeypatch, request, expect):
+    monkeypatch.setenv("PGC_OPTOUT_PROBE", "1")
+    listing = _optin_fixture(pytester, _OPTOUT_BODY, _optout_row(request))
+    expect.num(_optin_run(pytester, listing).ret, 0,
+               "an if-env row covers the decline while its condition is met")
+
+
+def test_an_if_env_row_lets_the_arm_run_while_its_condition_is_unmet(pytester, monkeypatch, request, expect):
+    monkeypatch.delenv("PGC_OPTOUT_PROBE", raising=False)
+    listing = _optin_fixture(pytester, _OPTOUT_BODY, _optout_row(request))
+    expect.num(_optin_run(pytester, listing).ret, 0,
+               "a run without the opt-out runs the arm, and the list is not stale")
+
+
+def test_an_if_env_row_refuses_a_decline_while_its_condition_is_unmet(pytester, monkeypatch, request, expect):
+    """The control: without the variable the row does not apply, so a decline is the
+    unlisted decline it would be anywhere."""
+    monkeypatch.delenv("PGC_OPTOUT_PROBE", raising=False)
+    body = """
+def test_optout_declines(expect):
+    expect.cannot_run("UNMET_PRECONDITION", "declines without the opt-out")
+"""
+    listing = _optin_fixture(pytester, body, _optout_row(request, "test_optout_declines"))
+    expect.num(_optin_run(pytester, listing).ret, 67,
+               "a decline the opt-out does not cover is refused")
+
+
+def test_an_if_env_row_whose_arm_runs_anyway_is_stale(pytester, monkeypatch, request, expect):
+    """With the variable set the arm is expected to decline. One that runs anyway has
+    lost its switch, and the list says so: this is what notices a timing check whose
+    PGC_SKIP_TIMING branch was removed."""
+    monkeypatch.setenv("PGC_OPTOUT_PROBE", "1")
+    body = """
+def test_optout_runs_anyway(expect):
+    expect.num(1, 1, "the measured arm ran regardless")
+"""
+    listing = _optin_fixture(pytester, body, _optout_row(request, "test_optout_runs_anyway"))
+    result = _optin_run(pytester, listing)
+    expect.num(result.ret, 67, "an opted-out arm that ran anyway is a stale row")
+    result.stderr.fnmatch_lines(["*RAN, so the list is stale*"])
+
+
+def test_a_bare_variable_if_env_row_is_met_by_any_value(pytester, monkeypatch, request, expect):
+    """`if-env VAR` with no value: the row applies whenever VAR is set and non-empty,
+    as the bare `unless-env VAR` is met (#2372 review, nit MP)."""
+    monkeypatch.setenv("PGC_OPTOUT_ANY", "yes")
+    body = """
+import os
+
+
+def test_optout_any(expect):
+    if os.environ.get("PGC_OPTOUT_ANY"):
+        expect.cannot_run("UNMET_PRECONDITION", "PGC_OPTOUT_ANY is set")
+        return
+    expect.num(1, 1, "the measured arm ran")
+"""
+    listing = _optin_fixture(pytester, body,
+                             f"17 {request.node.name}.py::test_optout_any if-env PGC_OPTOUT_ANY\n")
+    expect.num(_optin_run(pytester, listing).ret, 0,
+               "a bare-variable if-env row covers the decline while VAR is set to anything")
+
+
 def test_a_row_with_any_other_suffix_is_refused(tmp_path, expect):
     """Fail closed. A suffix the parser does not know would otherwise be read as
     part of the nodeid, never match, and leave the row silently dead."""
@@ -569,6 +756,42 @@ def test_a_listed_test_that_fails_is_not_a_stale_row(pytester, expect):
     expect.num(out.count("so the list is stale"), 0,
                "a listed test that failed is not reported as a stale row")
     expect.num(int(result.ret), 1, "and the run exits 1 for the failure")
+
+
+def test_a_listed_test_that_declines_a_capability_is_not_a_stale_row(pytester, monkeypatch, expect):
+    """#2417. A listed test that DECLINED on a missing pyarrow measured nothing, so it did
+    not run to a pass either, and the list is right about it.
+
+    test_snappy_copies.py lists its two timing ratios `if-env PGC_SKIP_TIMING=1`. Once
+    every test of that twin declined on pyarrow first, as the shell skips the suite
+    whole, a box without pyarrow running with the flag read both rows as stale and
+    exited 67 over 24 declines and no failure: a missing capability that left the run
+    red, which #1215 forbids. A decline is not evidence the arm lost its switch.
+    """
+    monkeypatch.delenv("PGC_REQUIRE", raising=False)
+    pytester.makeconftest(_INNER_CONFTEST)
+    pytester.makepyfile(
+        """
+        import sys
+
+        def test_declines(expect, monkeypatch):
+            monkeypatch.setitem(sys.modules, "pyarrow", None)
+            if expect.require_module("pyarrow", name="the suite's skip name") is None:
+                return
+            expect.num(1, 1, "the measured arm ran")
+        """
+    )
+    listing = pytester.path / "expected_unrunnable.txt"
+    listing.write_text(
+        "17 test_a_listed_test_that_declines_a_capability_is_not_a_stale_row.py::test_declines\n")
+    result = pytester.runpytest(
+        "-p", "pgc_vacuity",
+        "--pg-config", _stub_pg_config(pytester, "PostgreSQL 17.10"),
+        "--pgc-expected-unrunnable", str(listing))
+    out = result.stdout.str() + result.stderr.str()
+    expect.num(out.count("so the list is stale"), 0,
+               "a listed test that declined a capability is not reported as a stale row")
+    expect.num(int(result.ret), 0, "and a run whose only outcome is that decline stays green")
 
 
 def test_a_listed_test_lost_to_a_crashed_worker_is_not_a_stale_row(pytester, monkeypatch, expect):

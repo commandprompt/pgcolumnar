@@ -723,6 +723,7 @@ lock_rewrite_groups(Relation rel, uint64 storageId, const uint64 *groups, int nG
 
 /* the relation's ready indexes, opened once for a rewrite pass */
 static void refuse_rewrite_with_pending_triggers(Relation rel);
+static void refuse_table_in_use(Relation rel, const char *what);
 
 /*
  * Rewrite one group's live rows into a fresh group and retire the old group.
@@ -918,7 +919,7 @@ pgcolumnar_rewrite_partial_groups(Relation rel, double minDeletedFraction,
 		pfree(groups);
 	}
 
-	ris = PgColumnarIndexInsertBegin(rel, false);
+	ris = PgColumnarIndexInsertBegin(rel);
 	foreach(lc, cands)
 	{
 		RewriteCandidate *c = (RewriteCandidate *) lfirst(lc);
@@ -1259,7 +1260,7 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	tuplesort_performsort(tsort);
 
 	/* write the sorted rows back as fresh groups, with online index maintenance */
-	ris = PgColumnarIndexInsertBegin(rel, false);
+	ris = PgColumnarIndexInsertBegin(rel);
 
 	/*
 	 * Each group written below records the newest source among every listed
@@ -1413,6 +1414,7 @@ cluster_verb_validate(FunctionCallInfo fcinfo, const char *curve,
 
 	rel = table_open(relid, lockmode);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, lockmode);
@@ -1612,6 +1614,7 @@ pgcolumnar_compact_rewrite(PG_FUNCTION_ARGS)
 
 	rel = table_open(relid, ShareUpdateExclusiveLock);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, ShareUpdateExclusiveLock);
@@ -1853,7 +1856,7 @@ pgcolumnar_merge_small_groups_rel(Relation rel, double minFill)
 		memcpy(sorted, groups, sizeof(uint64) * ngroups);
 		qsort(sorted, ngroups, sizeof(uint64), uint64_cmp_asc);
 		lock_rewrite_groups(rel, storageId, sorted, ngroups);
-		ris = PgColumnarIndexInsertBegin(rel, false);
+		ris = PgColumnarIndexInsertBegin(rel);
 		for (r = 0; r < nruns; r++)
 			retired += merge_run(rel, ris, storageId, groups + runStart[r],
 								 firstRows + runStart[r], rowCounts + runStart[r],
@@ -1885,6 +1888,7 @@ pgcolumnar_merge_small_groups(PG_FUNCTION_ARGS)
 
 	PgColumnarRequireTableOwnerByOid(relid);
 	rel = table_open(relid, ShareUpdateExclusiveLock);
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, ShareUpdateExclusiveLock);
@@ -2144,6 +2148,66 @@ cluster_key_fn(const char *curve)
 
 
 /*
+ * PgColumnarRefusePartitioned
+ *		A partitioned table has no storage of its own, so a verb that needs a
+ *		columnar table's storage refuses it here (#2337). Each caller runs its
+ *		privilege check first, so a role that may not read the table is refused
+ *		by that check and learns nothing about the table's layout. The code is
+ *		42809, as every other refusal of a table that is not columnar. The
+ *		verbs and exports of #2348 call it too, each after its own check, and
+ *		so do drop_projection, read_projection and reconstruct_via_projection
+ *		(#2352).
+ */
+/*
+ * The pg_partition_tree argument a partition hint names: the table
+ * schema-qualified always. stats and the other definer functions run with
+ * search_path pinned to pg_catalog, where an unqualified name would not
+ * resolve, and a hint should read the same whoever calls it.
+ */
+static char *
+partition_tree_argument(Oid relid)
+{
+	return quote_literal_cstr(quote_qualified_identifier(get_namespace_name(get_rel_namespace(relid)),
+														 get_rel_name(relid)));
+}
+
+void
+PgColumnarRefusePartitioned(Oid relid)
+{
+	if (get_rel_relkind(relid) != RELKIND_PARTITIONED_TABLE)
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+			 errmsg("relation \"%s\" is a partitioned table", get_rel_name(relid)),
+			 errdetail("A partitioned table has no storage of its own."),
+			 errhint("Call it on each partition; pg_partition_tree(%s) lists them.",
+					 partition_tree_argument(relid))));
+}
+
+/*
+ * PgColumnarRefusePartitionedImport
+ *		import_arrow's refusal of a partitioned table (#2352). It reads as
+ *		import_parquet's refusal of a relation with no storage, the same
+ *		SQLSTATE, message and detail, and adds the hint that names the
+ *		partitions and the INSERT that routes rows to them. The caller runs its
+ *		privilege checks first, as for PgColumnarRefusePartitioned.
+ */
+void
+PgColumnarRefusePartitionedImport(Oid relid)
+{
+	if (get_rel_relkind(relid) != RELKIND_PARTITIONED_TABLE)
+		return;
+
+	ereport(ERROR,
+			(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+			 errmsg("cannot import into relation \"%s\"", get_rel_name(relid)),
+			 errdetail("It has no storage of its own."),
+			 errhint("Import into each partition, which pg_partition_tree(%s) lists, or INSERT into it from pgcolumnar.read_arrow, which routes each row to its partition.",
+					 partition_tree_argument(relid))));
+}
+
+/*
  * pgcolumnar_relation_storageid
  *		SQL: columnar.get_storage_id(regclass) -> bigint. Reads the relation's
  *		metapage and returns its storage id (spec 3), so SQL-level functions
@@ -2173,6 +2237,8 @@ pgcolumnar_relation_storageid(PG_FUNCTION_ARGS)
 	rel = try_relation_open(relid, AccessShareLock);
 	if (rel == NULL)
 		PG_RETURN_NULL();
+
+	PgColumnarRefusePartitioned(relid);
 
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
@@ -2358,14 +2424,48 @@ record_sorted_extent(Relation rel, List *sortByNames, const char *sortedKind)
 }
 
 /*
+ * refuse_table_in_use
+ *		Refuse a verb that moves or retires row groups while a query of this
+ *		session still reads the table: an open cursor, or the very statement
+ *		calling the verb (#2319). The check is CheckTableNotInUse's, a relcache
+ *		reference count, so it sees exactly the readers that can still fetch.
+ *
+ *		Retiring a group deletes its catalog rows in this transaction. Heap MVCC
+ *		keeps them readable to other sessions' older snapshots, but the
+ *		by-row-number read paths read the catalog with curcid moved up to the
+ *		current command (PgColumnarCatalogSnapshot), so an older snapshot of THIS
+ *		transaction sees the retirement. Measured before this check, with a
+ *		cursor opened before compact_rewrite: an Index Scan returned 2726 of 3000
+ *		rows and a Bitmap Heap Scan returned one row 218 times, with no error;
+ *		after pgcolumnar.vacuum a Seq Scan cursor failed with XX001 "row group 2
+ *		... has no column chunks". PostgreSQL's CLUSTER, VACUUM FULL and TRUNCATE
+ *		refuse an open cursor the same way, with 55006.
+ *
+ *		The verb's own table_open is the one expected reference. The maintenance
+ *		daemon runs each verb in a transaction of its own, with no cursor.
+ */
+static void
+refuse_table_in_use(Relation rel, const char *what)
+{
+	int			expected = rel->rd_isnailed ? 2 : 1;
+
+	if (rel->rd_refcnt != expected)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_IN_USE),
+				 errmsg("cannot %s pgcolumnar table \"%s\" because it is being used by active queries in this session",
+						what, RelationGetRelationName(rel)),
+				 errhint("Close the cursors that read it first, or run it in a transaction of its own.")));
+}
+
+/*
  * refuse_rewrite_with_pending_triggers
  *		Refuse a whole-table rewrite while this transaction has trigger events
  *		queued for the table (#2288). A rewrite gives every row a new row number,
  *		and a queued event holds the old item pointer, so at COMMIT its trigger
  *		could not fetch the row and failed with XX000. PostgreSQL's CLUSTER and
  *		VACUUM FULL refuse the same way (CheckTableNotInUse). That function also
- *		refuses an open cursor on the table; a cursor here reads the old storage
- *		under its own snapshot and returns every row, so it is not refused.
+ *		refuses an open cursor on the table, and so does this one, through
+ *		refuse_table_in_use (#2319).
  *
  *		The online rewrites (compact_rewrite, recluster, recluster_hilbert) call
  *		it too (OffgridwithJD, review of #2297). They move rows and mark the old
@@ -2380,6 +2480,8 @@ record_sorted_extent(Relation rel, List *sortByNames, const char *sortedKind)
 static void
 refuse_rewrite_with_pending_triggers(Relation rel)
 {
+	refuse_table_in_use(rel, "rewrite");
+
 	if (AfterTriggerPendingOnRel(RelationGetRelid(rel)))
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_IN_USE),
@@ -3063,6 +3165,7 @@ pgcolumnar_vacuum(PG_FUNCTION_ARGS)
 
 	rel = table_open(relid, AccessExclusiveLock);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, AccessExclusiveLock);
@@ -3243,6 +3346,7 @@ pgcolumnar_vacuum_sorted(PG_FUNCTION_ARGS)
 
 	rel = table_open(relid, AccessExclusiveLock);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, AccessExclusiveLock);
@@ -3507,6 +3611,13 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 
 	PgColumnarRequireTableOwnerByOid(relid);
 
+	/*
+	 * Before the retention: a partitioned parent USING pgcolumnar may hold a
+	 * retention as a default for its new partitions, and one that does not was
+	 * told it has none, with a hint to declare one that set_options refuses.
+	 */
+	PgColumnarRefusePartitioned(relid);
+
 	if (!PgColumnarReadTtl(relid, &ttlColumn, &ttlInterval))
 		ereport(ERROR,
 				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
@@ -3528,6 +3639,9 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 				 errmsg("relation \"%s\" is not a columnar table",
 						RelationGetRelationName(rel))));
 	}
+
+	/* it retires live groups, as the rewrites do (#2319) */
+	refuse_table_in_use(rel, "expire rows of");
 
 	tupdesc = RelationGetDescr(rel);
 	for (i = 0; i < tupdesc->natts; i++)
@@ -3848,6 +3962,7 @@ pgcolumnar_compact(PG_FUNCTION_ARGS)
 	/* the lazy lock: concurrent reads and writes are allowed during compaction */
 	rel = table_open(relid, ShareUpdateExclusiveLock);
 
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, ShareUpdateExclusiveLock);
@@ -3944,7 +4059,6 @@ static int64
 pgcolumnar_do_end_truncation(Relation rel)
 {
 	uint64		base = PgColumnarStorageId(rel);
-	TransactionId oldestXmin = PgColumnarOldestXmin(rel);
 	List	   *storages = pgcolumnar_end_truncation_storages(base);
 	ListCell   *lc;
 	uint64		liveEnd = COLUMNAR_FIRST_LOGICAL_OFFSET;
@@ -3953,6 +4067,7 @@ pgcolumnar_do_end_truncation(Relation rel)
 	Snapshot	snap;
 	BlockNumber oldnblocks;
 	BlockNumber truncBlock;
+	FullTransactionId newestFreedXid = InvalidFullTransactionId;
 
 	PgColumnarReadMetapage(rel, &meta);
 	highwater = meta.reservedOffset;
@@ -3996,11 +4111,26 @@ pgcolumnar_do_end_truncation(Relation rel)
 	if (truncBlock >= oldnblocks)
 		return 0;				/* no trailing blocks to reclaim */
 
-	/* the trailing region must be entirely behind the oldest-xmin horizon */
+	/*
+	 * The trailing region must be entirely behind the horizon. The call before
+	 * the checks is not for its value: it brings this backend's horizon up to
+	 * date, which their GlobalVisCheckRemovableFullXid relies on, as btree's
+	 * recycling does (nbtpage.c, _bt_pendingfsm_finalize).
+	 */
+	(void) PgColumnarOldestXmin(rel);
 	foreach(lc, storages)
-		if (!PgColumnarTrailingFreeSpaceSafe(*(uint64 *) lfirst(lc), liveEnd,
-										   oldestXmin))
+		if (!PgColumnarTrailingFreeSpaceSafe(rel, *(uint64 *) lfirst(lc), liveEnd,
+										   &newestFreedXid))
 			return 0;			/* a recent retirement is in the tail; retry later */
+
+	/*
+	 * That horizon is the primary's only. The next append writes new groups at
+	 * the offsets dropped here, so a standby snapshot that still sees a retired
+	 * group in the tail must be cancelled first, as on reuse (#2440). The
+	 * truncate's AccessExclusiveLock reaches only standby sessions that already
+	 * hold a lock on the table.
+	 */
+	PgColumnarLogReuseConflict(rel, newestFreedXid, truncBlock);
 
 	/* drop the trailing free ranges, shrink the file, THEN lower the highwater */
 	foreach(lc, storages)
@@ -4063,6 +4193,7 @@ pgcolumnar_truncate(PG_FUNCTION_ARGS)
 
 	/* serialize with other lazy maintenance (compact/recluster also take SUEL) */
 	rel = table_open(relid, ShareUpdateExclusiveLock);
+	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
 		table_close(rel, ShareUpdateExclusiveLock);
