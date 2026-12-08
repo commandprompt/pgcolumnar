@@ -1065,7 +1065,12 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   took its lock. A writer can fail this way on main too. Two cases lead there.
   Its wait ended at `deadlock_timeout` first. Or it reused a plan without
   planning, a generic plan of a prepared statement or of PL/pgSQL, which skips
-  the wait.
+  the wait. An `UPDATE` of a table with a unique index gets this `40001` too
+  when the rewrite has committed before the `UPDATE` reaches the row (#2441).
+  Before, it got `23505`, a duplicate key the user never wrote: the new version's
+  unique check met the rewrite's copy of the row first. If the rewrite is still
+  open when the `UPDATE` reaches the row, the unique check waits for it and still
+  gets `23505` once it commits.
 - Run each of `pgcolumnar.recluster` and `pgcolumnar.compact_rewrite` in its own
   transaction. The first verb keeps the storage-row lock until commit. A second
   verb in the same transaction then waits for a busy row group while it holds that
@@ -1556,6 +1561,15 @@ columnar table, unlogged or not (#2102).
   column names. After a restore, run `pgcolumnar.rebuild_projections()` to build
   the projections again from those declarations. A physical backup (`pg_basebackup`) copies the
   cluster bytewise and preserves them.
+- A query on a hot standby can be cancelled with SQLSTATE 40001,
+  `terminating connection due to conflict with recovery`, as a heap query can
+  after a prune (#2440). This happens when its snapshot is older than a rewrite on
+  the primary. A later rewrite, or the append after an end truncation, can write
+  into a row group's byte range that the old snapshot still sees. Recovery
+  first cancels that snapshot, after `max_standby_streaming_delay`. The snapshot
+  never reads the new bytes as if they were the old group. With
+  `hot_standby_feedback` on, the primary keeps the range until the standby's
+  snapshot ends, and nothing is cancelled.
 - Logical decoding reads the WAL records of heap tuples. Columnar data reaches
   WAL as full-page images, and those carry no tuple structure. Logical decoding
   therefore does not emit a change to a columnar table, and logical replication

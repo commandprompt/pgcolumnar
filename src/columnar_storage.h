@@ -54,6 +54,8 @@ extern void PgColumnarDebugSetMetapageVersion(Relation rel, uint32 versionMajor,
 extern void PgColumnarSetReservedOffset(Relation rel, uint64 newOffset);
 
 extern void PgColumnarTruncateMainFork(Relation rel, BlockNumber newnblocks);
+extern void PgColumnarLogReuseConflict(Relation rel, TransactionId freedXid,
+									   BlockNumber block);
 
 extern void PgColumnarWriteLogicalData(Relation rel, uint64 logicalOffset,
 									 char *data, uint64 length);

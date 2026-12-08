@@ -44,6 +44,20 @@ No write path goes around the buffer manager, and none writes the file directly.
 reserved page are WAL-logged before anything extends them. A truncation is an
 `XLOG_SMGR_TRUNCATE` record.
 
+One record is borrowed from another access method (#2440). A rewrite can reuse a
+freed byte range, and end truncation can drop one. Before either,
+`PgColumnarLogReuseConflict` writes core's `XLOG_BTREE_REUSE_PAGE` record
+(`RM_BTREE_ID`). Its snapshot-conflict horizon is the range's `freed_xid`.
+
+Reuse waits only for the primary's own horizon. A standby snapshot older than the
+freeing transaction still sees the retired group, so it would read the new bytes.
+The record's redo does one thing in every supported major. On a hot standby, it
+cancels the snapshots whose xmin is at or before that horizon, in the table's
+database. It registers no block and touches no page. Logical decoding skips it. A
+standby replays it with core's redo, with or without this module loaded.
+`test/wal_envelope.sh` pins its shape, and `test/replication.sh` scenario 5 pins
+the behaviour on a standby.
+
 Two crash shapes follow from this.
 
 - The whole cluster crashes. On restart, WAL replay restores each committed write
