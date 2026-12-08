@@ -483,6 +483,9 @@ behaviour, the source of that number is named.
 - [435. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext](#435-test_objstore_sink_refusal_leakpy-a-remote-export-refused-while-its-target-is-resolved-leaves-nothing-in-topmemorycontext)
 - [436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS](#436-test_objstore_web_identitypy-s3-credentials-from-a-web-identity-token-through-sts)
 - [437. test_objstore_sts_renewal.py: web identity credentials renewed while a read or a write runs](#437-test_objstore_sts_renewalpy-web-identity-credentials-renewed-while-a-read-or-a-write-runs)
+- [438. test_codec_untrusted_sizes.py: no codec buffer is sized from a length the file cannot back, and GZIP, BROTLI and ZSTD pages can be cancelled](#438-test_codec_untrusted_sizespy-no-codec-buffer-is-sized-from-a-length-the-file-cannot-back-and-gzip-brotli-and-zstd-pages-can-be-cancelled)
+- [439. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads](#439-test_iceberg_hostile_metadatapy-what-a-hostile-iceberg-table-or-rest-catalog-costs-is-bounded-by-what-the-scan-reads)
+- [440. test_native_reclaim_wraparound.py: a range freed 2^31 transactions ago is reused and truncated](#440-test_native_reclaim_wraparoundpy-a-range-freed-231-transactions-ago-is-reused-and-truncated)
 
 ## 1. How to read a test in here
 
@@ -8376,12 +8379,15 @@ Between installing a new library and running the update, a database runs the new
 | `test_the_staged_fixtures_are_the_committed_ones` | the control's `default_version`; no backup was already staged; every fixture was staged, and each staged script is the committed fixture |
 | `test_each_release_upgrades_to_a_fresh_catalog` | parametrized by the four fixtures: a fresh install of the target has more than 100 objects to compare, the upgrade applies, the extension is at the target, and its catalog equals the fresh install's |
 | `test_the_upgrade_window` | at the previous catalog: rows written, deleted and read; the three operations refused with the hint and nothing changed; after the update the rows are intact and all three succeed |
+| `test_the_alpha4_upgrade_widens_freed_xid_in_epoch_1` | a private cluster in epoch 1 (`pg_resetwal -e 1`) at 1.0-alpha4, with six 32-bit `free_space.freed_xid` rows; after the update each normal one is its full xid, one from just before the epoch boundary included, and 0, 1 and 2 are unchanged (#2445). Without the update's widening it stays 32 bits |
 | `test_the_fixture_sweep_found_fixtures` | the fixtures on disk, less the synthetic `1.0-alpha`, are not an empty list: an empty sweep would compare nothing and report clean |
 | `test_each_fixture_is_what_its_tag_shipped` | parametrized by those fixtures: each one's blob id equals `v<version>:pgcolumnar--<version>.sql`'s; with no git repository or no release tags it cannot run (UNMET_PRECONDITION) rather than pass. CI fetches the tags for it |
 
 ## 144. test_fk_referencing.py: a foreign key referencing a columnar table is refused where it is chosen
 
 The pytest twin of `test/fk_referencing.sh` (ported for #1341), every check by the shell's name. Enforcing a foreign key locks the referenced row, and columnar tables cannot lock rows, so a constraint referencing one would make every insert into the referencing table fail. It is refused at DDL by either route into that state: creating the constraint against a columnar table, or converting a referenced table (or partitioned parent) to columnar. Only the referenced side is refused, and the controls hold everything else steady, including converting the referenced table itself to a row store.
+
+The six tests from `test_an_update_of_a_committed_columnar_referencing_row` on hold the referencing side's UPDATE (#2450). From PG 17 core asks the old row's slot whether this transaction inserted it (`slot_is_current_xact_tuple`), and the columnar slot inherited the virtual slot's error, so every UPDATE of a columnar table with a foreign key failed with 0A000. Each arm runs against a heap child as well, in the same session, and the expected value names both answers; whether the check was queued is read as the parent's scans in `pg_stat_xact_user_tables` during the UPDATE.
 
 ### Every test
 
@@ -8392,6 +8398,12 @@ The pytest twin of `test/fk_referencing.sh` (ported for #1341), every check by t
 | `test_constraints_that_need_no_row_lock_are_unaffected` | primary key, unique, check and not-null on a columnar table, and a heap-to-heap foreign key, are unaffected |
 | `test_converting_a_referenced_table_is_refused_and_nothing_else_is` | SET ACCESS METHOD pgcolumnar on a referenced table and the helper are refused, the table stays heap and its child writable; an unreferenced table, the referencing side, an unrelated ALTER, a conversion back to heap and the referenced table to a row store all still work |
 | `test_a_partitioned_referenced_parent` | a columnar partition and setting the parent's access method are refused, the parent does not become columnar, an ordinary partition still works; an unreferenced partitioned table converts from PG17, and before 17 core refuses it |
+| `test_an_update_of_a_committed_columnar_referencing_row` | #2450: an UPDATE of a committed columnar row that references a heap parent runs the foreign-key check only when its key changes, as heap: a non-key UPDATE and an index-scan UPDATE with the key unchanged run none, a valid new key runs one and succeeds, a missing parent fails with 23503 (on main, PG 17+, every one failed with 0A000) |
+| `test_an_update_of_a_columnar_row_this_transaction_inserted` | #2450: a row this transaction inserted, one an open subtransaction inserted, one a released subtransaction inserted, and one reached through an index scan are each checked again when updated with the key unchanged, as heap |
+| `test_a_deferred_key_rejects_an_updated_orphan` | #2450: under a deferred key, an orphan inserted then updated in the same transaction, or in a subtransaction, fails the commit with 23503 and leaves no row, as heap |
+| `test_a_deferred_key_rejects_an_orphan_its_own_trigger_updated` | #2451 review: under a deferred key, an orphan whose own AFTER INSERT trigger updated it through an index scan, while the row was still in its statement's write buffer, fails the commit with 23503 and leaves no row, as heap |
+| `test_referential_actions_from_a_heap_parent_into_a_columnar_child` | #2450: ON UPDATE CASCADE from a heap parent rewrites the columnar child's key (0A000 on main, PG 17+); ON DELETE CASCADE, ON UPDATE SET NULL and ON DELETE SET NULL are the controls, as heap |
+| `test_a_columnar_partition_of_a_partitioned_referencing_table` | #2450: in a columnar partition of a partitioned referencing table, a non-key UPDATE runs no check, a row this transaction inserted is checked again, and a missing parent fails with 23503, as heap |
 
 ## 145. test_truncate_cleanup.py: TRUNCATE leaves no catalog rows behind, and keeps what it must
 
@@ -8483,11 +8495,13 @@ A session that holds a snapshot across `compact` or `truncate` makes the call do
 
 A standby holds the primary's horizon back too, once `hot_standby_feedback` is on (#1999). The primary keeps the standby's oldest xmin in the replication slot the standby streams through, or, with no slot, in the walsender's own `backend_xmin`. A walsender has no database. The last arm opens a snapshot on the standby after a `DELETE` from table `hs`, first with the slot and then with the slot dropped. For each one it checks that the xmin reaches the primary that way, that truncate returns 0 while the snapshot is open, that the horizon helper counts the slot or the walsender, and that truncate reclaims once the snapshot ends. Without these checks, a helper that left out the slot term or the walsender term passed both harnesses.
 
+Scenario 5 (#2440) runs before that arm, with `max_standby_streaming_delay` at 1 s. A standby snapshot older than a rewrite that reuses a freed byte range must read its old rows or get the 40001 recovery conflict, never other rows. Each arm runs in a fresh database with bloom filters off: on main, heap pruning of a full `pgcolumnar.bloom` or other catalog page cancelled the old snapshot in some arms, so they passed by luck. The arms: int columns; a text column under none, pglz, lz4 and zstd (on main: other rows, or a decode error); a READ COMMITTED cursor; a snapshot whose xmin is the freeing rewrite's xid, which a horizon of `freed_xid - 1` misses; an end truncation and an append under a snapshot taken through another table; and a read while recovery waits on the conflict, which a record written after the data pages fails. Each reuse arm has a premise that the second rewrite's group starts at the offset the first one freed. The controls pass on main too: heap, a snapshot newer than the freeing rewrite, and `hot_standby_feedback`, under which the second rewrite does not reuse the range and nothing is cancelled.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
-| `test_a_streaming_standby_and_a_restore_replay_columnar_tables` | the standby and the isolated restore hold the primary's rows and projections, every write path replays identically (`compact retired the 15 trailing row groups of t on the primary` before the truncate), and a module-less standby replays; through the slot and then through the walsender: `premise: the standby's feedback reaches the primary through ...`, `premise: truncate is held while the standby snapshot is open, through ...`, `the horizon helper counts a replication slot that holds a standby's xmin`, `the horizon helper counts a walsender that holds a standby's xmin`, `truncate reclaims once the standby snapshot held through ... ends` |
+| `test_a_streaming_standby_and_a_restore_replay_columnar_tables` | the standby and the isolated restore hold the primary's rows and projections, every write path replays identically (`compact retired the 15 trailing row groups of t on the primary` before the truncate), and a module-less standby replays; through the slot and then through the walsender: `premise: the standby's feedback reaches the primary through ...`, `premise: truncate is held while the standby snapshot is open, through ...`, `the horizon helper counts a replication slot that holds a standby's xmin`, `the horizon helper counts a walsender that holds a standby's xmin`, `truncate reclaims once the standby snapshot held through ... ends`; scenario 5 (#2440): `a standby REPEATABLE READ snapshot older than two reusing rewrites reads its old rows or gets 40001 (int columns)`, `a standby snapshot older than two reusing rewrites decodes its old text rows or gets 40001 (compression ...)`, `a standby READ COMMITTED cursor declared before two reusing rewrites fetches its old rows or gets 40001`, `a standby snapshot whose xmin is the freeing xid reads its old rows or gets 40001`, `a standby snapshot taken through another table before an end truncation and an append reads its old rows or gets 40001`, `while recovery waits to cancel an old standby snapshot, the snapshot still reads its old rows`, and the controls `heap control: ...`, `a standby snapshot taken after the freeing rewrite replayed is not cancelled by the reuse`, `with hot_standby_feedback on, the standby snapshot is not cancelled and reads its rows` |
 
 ## 153. test_native_recluster.py: online reclustering under ShareUpdateExclusiveLock
 
@@ -9163,7 +9177,7 @@ Each check is its own test over a module fixture that runs every step in the she
 
 ## 193. test_wal_envelope.py: pgColumnar emits only core's WAL, inside RelationTruncate's envelope
 
-The pytest twin of `test/wal_envelope.sh` (ported for #1341), every check by the shell's name. An extension that registers a resource manager or record type of its own ties the WAL stream to its build, so a standby or recovery without that build cannot replay it. Both halves read the source and run no server: the shell with grep and awk, the twin with Python's `re`. The two direct records, `XLOG_SMGR_TRUNCATE` in `PgColumnarTruncateMainFork` and in `PgColumnarTruncateVMFork` (#2313), must each keep core's crash-safety order.
+The pytest twin of `test/wal_envelope.sh` (ported for #1341), every check by the shell's name. An extension that registers a resource manager or record type of its own ties the WAL stream to its build, so a standby or recovery without that build cannot replay it. Both halves read the source and run no server: the shell with grep and awk, the twin with Python's `re`. The two direct records, `XLOG_SMGR_TRUNCATE` in `PgColumnarTruncateMainFork` and in `PgColumnarTruncateVMFork` (#2313), must each keep core's crash-safety order. The third direct record, core's `XLOG_BTREE_REUSE_PAGE` (#2440), carries a snapshot-conflict horizon and nothing else.
 
 ### Every test
 
@@ -9172,8 +9186,9 @@ Each check is its own test. Every "none found" count reads `no .c files under ..
 | test | what it holds |
 | --- | --- |
 | `test_no_custom_resource_manager_is_registered` | no file under `src/` calls `RegisterCustomRmgr` or defines an `RmgrData` |
-| `test_no_rmgr_id_other_than_the_smgr_truncate_is_used` | every `XLogInsert(RM_...` names `RM_SMGR_ID` |
-| `test_exactly_two_direct_xloginserts_in_the_tree` | two lines of `src/*.c` call `XLogInsert(`, one per truncate site (one until #2313) |
+| `test_no_rmgr_id_other_than_the_smgr_truncate_and_the_btree_reuse_page_record` | every `XLogInsert(RM_...` names `RM_SMGR_ID` or `RM_BTREE_ID` (only `RM_SMGR_ID` until #2440) |
+| `test_exactly_three_direct_xloginserts_in_the_tree` | three lines of `src/*.c` call `XLogInsert(`: one per truncate site and the reuse conflict record (one until #2313, two until #2440) |
+| `test_the_one_btree_record_is_reuse_page_with_no_block` | the one `RM_BTREE_ID` insert in `src/*.c` is `XLOG_BTREE_REUSE_PAGE`, in `PgColumnarLogReuseConflict`, which registers no block: core redo of that record only resolves a standby snapshot conflict (#2440) |
 | `test_every_other_wal_emitter_is_a_core_full_page_image_helper` | no `GenericXLogFinish` or `XLogRegisterBuffer` in `src/*.c` |
 | `test_pgcolumnartruncatemainfork_was_found` | the function the envelope checks read is there |
 | `test_envelope_step_present` | parametrized by the shell's seven names: each step of the envelope is in the function |
@@ -12003,6 +12018,10 @@ Four more tests cover the second review of PR #1884. In a LATIN1 database, `é` 
 
 Four more fixtures cover #1948, a table name or namespace that would be a dot segment, `.` or `..`, in the request path. One serves a table named `..`, one the namespace `ARRAY['..']`; neither normalises paths, so either would answer such a request. The table names `.` and `..`, and the namespace arrays `ARRAY['.']` and `ARRAY['..']`, are refused with 22023 and the hint, in the text and `text[]` forms, with the catalog down, and in the OAuth server form before the token request. The walk lists `ARRAY['..']` and asks for its children with `?parent=..`, a query value. A third fixture advertises the separator `%2E` and serves `ARRAY['','']`, whose segment `%2E` a normaliser may decode to `.`; `'.'`, `'..'` and `ARRAY['','']` are refused there too. A fourth serves the table `.hidden` and `a.b` in `ARRAY['...']`, and both must reach the catalog, as must `ARRAY['db','..']`. No request path in the four logs may hold a dot segment, plain or percent-encoded.
 
+Four tests cover #2435. The cluster turns `pgcolumnar.iceberg_rest_allow_local_metadata` on, because its catalogs serve local tables. Turned off for one session, a catalog's `file://` location and a fixture's schemeless one are each refused with 22023 before any file is opened. With it on, the schemeless one reads the five rows. A role that is not a superuser is refused the setting with 42501. On the #2434 branch, without the fix, both refusals read the table instead (`no error (1)`), and the role gets 42602, since the setting does not exist. Four mutants are each killed in both harnesses: no refusal fails the two refusals; refusing despite the opt-in fails 9 reads; a `PGC_USERSET` setting fails the role test; refusing only `file://` fails the schemeless refusal.
+
+A fifth covers jdatcmd's review of #2439. A fixture names an `s3a://` metadata-location and vends an endpoint outside the allow-list. With the opt-in off, the scan must reach the object-store path and get the allow-list's 42501, not the local refusal's 22023, because the reader maps `s3a://` to `s3://` and the check must agree with it. The mutant that drops `PgColumnarS3Alias` from the check returns 22023 there and fails only this test, in both harnesses.
+
 ### Every test
 
 Every test makes one check under the shell's name. The not-found reads as 42P01, or 3F000 for a namespace, only when the message is the catalog's 404, and a failed reading is a `query_error()`. Survival also requires that the server log's count of backends killed by a signal has not moved, and each reading first waits for the server to answer.
@@ -12019,6 +12038,8 @@ Every test makes one check under the shell's name. The not-found reads as 42P01,
 | `test_iceberg_rest_namespaces_lists_the_catalogs_namespaces` | iceberg_rest_namespaces lists the catalog's namespaces |
 | `test_iceberg_rest_tables_lists_a_namespaces_tables` | iceberg_rest_tables lists a namespace's tables |
 | `test_iceberg_rest_scan_of_an_unknown_table_is_a_clean_not_found` | iceberg_rest_scan of an unknown table is a clean not-found (42P01) |
+| `test_a_rest_catalogs_file_metadata_location_is_refused_without_the_opt_in` | a REST catalog's file:// metadata-location is refused without the opt-in (22023, #2435) |
+| `test_a_non_superuser_cannot_turn_the_local_metadata_opt_in_on` | a role that is not a superuser cannot turn the local metadata opt-in on (42501, #2435) |
 | `test_iceberg_rest_tables_of_an_absent_namespace_is_the_catalogs_404` | iceberg_rest_tables of a namespace the catalog does not have is the catalog's 404 |
 | `test_iceberg_rest_scan_in_an_absent_namespace_is_the_catalogs_404` | iceberg_rest_scan of a table in a namespace the catalog does not have is the catalog's 404 |
 | `test_the_catalogs_404_message_reaches_the_error_detail` | the catalog's 404 message reaches the error detail |
@@ -12028,6 +12049,9 @@ Every test makes one check under the shell's name. The not-found reads as 42P01,
 | `test_a_catalog_error_body_too_deep_to_parse_raises_its_stack_error` | a catalog error body too deep to parse raises its stack error (54001) |
 | `test_a_malformed_catalog_error_body_still_reports_the_status` | a malformed catalog error body still reports the status (08P01) |
 | `test_the_backend_is_still_up_after_the_rest_read` | backend still up after the REST read |
+| `test_a_rest_catalogs_schemeless_metadata_location_is_refused_without_the_opt_in` | a REST catalog's schemeless metadata-location is refused without the opt-in (22023, #2435) |
+| `test_with_the_opt_in_a_schemeless_metadata_location_returns_the_five_rows` | control: with the opt-in, a schemeless metadata-location returns the five rows (#2435) |
+| `test_a_rest_catalogs_s3a_metadata_location_reaches_the_endpoint_allow_list` | a REST catalog's s3a:// metadata-location reaches the endpoint allow-list, not the local refusal (42501, #2435) |
 | `test_nested_namespaces_iceberg_rest_namespaces_lists_every_level` | nested namespaces: iceberg_rest_namespaces lists every level, page by page |
 | `test_nested_namespaces_iceberg_rest_tables_lists_both_pages` | nested namespaces: iceberg_rest_tables of db.x lists both pages |
 | `test_nested_namespaces_iceberg_rest_scan_returns_the_five_rows` | nested namespaces: iceberg_rest_scan of db.x.events returns the five rows |
@@ -18258,7 +18282,7 @@ Review round B10 on #2339: 4 checks more. `lp` has one partition, so a check of 
 
 ## 413. test_current_of.py: UPDATE and DELETE ... WHERE CURRENT OF change exactly the row a columnar cursor returned
 
-The twin of `test/current_of.sh`, with the same 105 check names (#2100). `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` on a columnar table failed with 0A000 "get latest tid is not supported yet", and `currtid2()` failed the same way: the access method's `tuple_get_latest_tid` callback was unimplemented, and a TID scan for `CURRENT OF` calls it. The callback now leaves the TID where it is, because a columnar row keeps no link to its updated version. The danger is the wrong row, not the error. So each plan shape (the custom scan, Seq Scan, Index Scan, Index Only Scan, Bitmap Heap Scan) runs one cursor over a heap table and a columnar table, with a premise for the plan, and the row the cursor last returned must be the row that changed, and only it, after 1, 1500 and ABSOLUTE 2345 fetches. Under the index shapes it must also be heap's row. Backward fetches, DELETE, two expressions, late materialization on and off, a cursor over a projection scan, a `TABLESAMPLE` Sample Scan, a cursor not on a row, and a PL/pgSQL loop are covered too. A cursor forced to a Tid Range Scan is materialized on columnar and refused (24000), where heap's updates the row. Four differences from heap are pinned, each against a heap premise: a second positioned UPDATE, or a positioned DELETE after a positioned UPDATE, at one position changes nothing; at READ COMMITTED, one after another session updated the row and committed changes nothing; at READ COMMITTED, one after another session's `compact_rewrite` or `recluster` committed changes nothing and the row keeps its value, while heap's VACUUM FULL waits for the cursor (55P03 under a 2 s lock_timeout); and `currtid2()` returns the TID it is given. At REPEATABLE READ the concurrent cases refuse with 40001.
+The twin of `test/current_of.sh`, with the same 106 check names (#2100, and #2453's premise). `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` on a columnar table failed with 0A000 "get latest tid is not supported yet", and `currtid2()` failed the same way: the access method's `tuple_get_latest_tid` callback was unimplemented, and a TID scan for `CURRENT OF` calls it. The callback now leaves the TID where it is, because a columnar row keeps no link to its updated version. The danger is the wrong row, not the error. So each plan shape (the custom scan, Seq Scan, Index Scan, Index Only Scan, Bitmap Heap Scan) runs one cursor over a heap table and a columnar table, with a premise for the plan, and the row the cursor last returned must be the row that changed, and only it, after 1, 1500 and ABSOLUTE 2345 fetches. Under the index shapes it must also be heap's row. Backward fetches, DELETE, two expressions, late materialization on and off, a cursor over a projection scan, a `TABLESAMPLE` Sample Scan, a cursor not on a row, and a PL/pgSQL loop are covered too. A cursor forced to a Tid Range Scan is materialized on columnar and refused (24000), where heap's updates the row. Four differences from heap are pinned, each against a heap premise: a second positioned UPDATE, or a positioned DELETE after a positioned UPDATE, at one position changes nothing; at READ COMMITTED, one after another session updated the row and committed changes nothing; at READ COMMITTED, one after another session's `compact_rewrite` or `recluster` committed changes nothing and the row keeps its value, while heap's VACUUM FULL waits for the cursor (55P03 under a 2 s lock_timeout); and `currtid2()` returns the TID it is given. At REPEATABLE READ the concurrent cases refuse with 40001.
 
 Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's source reddens 41 checks, every positioned change on columnar and every `currtid2` arm that returns a row. A callback that moves the TID to the next row number reddens 37 of them. A projection scan that leaves the TID of the next base row (`baseRow + 1`) reddens 1, the projection arm, and a Sample Scan that leaves the TID of the next row (`off + 1`) reddens 1, the columnar `TABLESAMPLE` arm; before those two arms both mutants left all 84 checks green, updating the wrong row. A `tuple_tid_valid` without its offset cap (`return ItemPointerIsValid(tid);`) reddens 1, the `currtid2` arm for an offset past a block's last. A callback that makes the TID invalid crashes the backend on an assertion, which the crash-count check catches in both.
 
@@ -18266,6 +18290,7 @@ Removal proof, in both harnesses on PG 18, each a `make clean` build, with the s
 
 | test | what it holds |
 | --- | --- |
+| `test_autovacuum_off_on_heap` | premise: autovacuum is off on the heap control h (#2453). An autovacuum partway through made h's pages all-visible, and the index-only heap premise then failed. A `VACUUM h` before the index-only cases reproduces that failure, as a probe |
 | `test_plan_over_columnar` | premise: the {shape} cursor over columnar is: {want} |
 | `test_plan_over_heap` | premise: the {shape} cursor over heap is: {want} |
 | `test_forward_heap` | premise: on heap, {shape}, after '{f}', UPDATE ... WHERE CURRENT OF changes exactly the row last fetched |
@@ -19112,3 +19137,161 @@ Seven checks are never red: three premises, the static-key control, the terminat
 | --- | --- |
 | `test_sts_renewal_at_signing_time` | one case per check of the shell suite, by its name |
 | `test_sts_renewal_suite_can_run_here` | the shell's skips, or the object and server premise |
+
+## 438. test_codec_untrusted_sizes.py: no codec buffer is sized from a length the file cannot back, and GZIP, BROTLI and ZSTD pages can be cancelled
+
+The twin of `test/codec_untrusted_sizes.sh`, with the same 47 check names, one test each (#2433). The files come from `test/gen_codec_untrusted_sizes.py`: Parquet pages built by hand (one REQUIRED INT32 column of four PLAIN values, any codec, any page-header `uncompressed_size`) and Avro containers with codec null. Six defects, each measured on main. A GZIP page set zlib up with zlib's own `malloc` before enlarging its output buffer, so a failed enlargement leaked zlib's state. A SNAPPY page sized its buffer from the stream's length varint before comparing it with the page's usize: 110 bytes claiming 0x3FFFFFF0 took a 1 GB VmPeak, 0x7FFFFFFF gave 54000 and 0xFFFFFFFF an XX000. The size guard let a usize of exactly MaxAllocSize through to a 54000. GZIP, BROTLI and ZSTD decoded a page in one call no cancel could stop. An Avro block's entry count sized and zeroed the entry array before any entry decoded, and the array grew by each block's count. Each refusal is read whole, SQLSTATE and message; VmPeak and VmHWM are read by the backend itself before and after the statement. The leak arms hold one backend under an address-space limit 170 MiB above its size, set from outside with `resource.prlimit`, and read a page of usize 0x3FFFFFFE 4000 times in subtransactions; each read fails 53200 with the decoder's state already set up, and the backend must grow by under 2 MiB more than 4000 reads of a LZ4_RAW page of the same usize, which fail 53200 at the same buffer but hold no decoder state. The control fails the same way because an out-of-memory ERROR is not free everywhere: on CI's PG 17 and 18, GZIP, ZSTD and BROTLI alike grew about 20 MB over 4000 such reads more than over 4000 reads that succeed. The cancel arms time one uncancelled read of a page of 0x3FFFFFFE zeros, then set `statement_timeout` to three tenths of it, and the statement must end 57014 within an eighth of that read past the timeout; both readings are taken back to back, so `PGC_SKIP_TIMING` does not apply. LZ4_RAW has no cancel arm: its 255:1 bound and the reader's check before every page bound the wait at one page of about half a second. An Avro block may claim no more entries than it has bytes left, for every schema, the empty record included, and the reader's DEBUG1 line counts how often the entry array grew. Every arm runs in every kind of build: without zlib, libzstd, liblz4 or libbrotlidec, that codec's pages are refused 0A000 naming the codec and the file.
+
+Removal proof, in both harnesses on PG 18, with the same names red in each; main's code reddens the same 19 on PG 15. The 0x3FFFFFFE arms and the honest reads stay green under every mutant: they pin the boundary and the codecs' ordinary pages.
+
+| Mutant | Fails |
+| --- | --- |
+| the code before #2433 (main) | 19 checks: the five SNAPPY arms, the four MaxAllocSize arms, the five Avro arms, the growth arm, the GZIP leak arm and the three cancel arms |
+| GZIP without the palloc allocator | the GZIP leak arm (16 MB over the control) |
+| GZIP inflate steps with no CHECK_FOR_INTERRUPTS, or one step of usize | the GZIP cancel arm |
+| ZSTD decode steps with no CHECK_FOR_INTERRUPTS, or all the input in one step | the ZSTD cancel arm |
+| ZSTD decoding without `ZSTD_d_stableOutBuffer`, into a window of its own (the #2433 review's B1, red at 016eb743 on PG 15 and 18) | the 2^27-window arm (+131,600 kB VmPeak) |
+| the ZSTD context freed only on success, not in PG_FINALLY | the ZSTD 53200 and leak arms: the leaked contexts exhaust the limit |
+| BROTLI's state on brotli's default malloc | the BROTLI leak arm |
+| BROTLI decode steps with no CHECK_FOR_INTERRUPTS, or one step of usize | the BROTLI cancel arm |
+| the snappy varint not compared with usize before the buffer | the 128 MiB mismatch arm |
+| the snappy varint not checked against the 64/3 bound | the agreeing-0x3FFFFFF0 arm |
+| the size guard back to `usize > MaxAllocSize` | the four MaxAllocSize arms |
+| no bound of an Avro count by the bytes left | the empty-record, 6000000 and 6500000 count arms |
+| the count refused when it equals the bytes left | the 4096-block arms, the 6000000-byte arm and the 6500000-entry arm |
+| the entry cap AV_MAX_OBJECTS alone | the 6500000-entry arm (XX000) |
+| the array sized to the block's count before its entries decode | the 6000000-byte arm (1 GB) and the growth arm |
+| the array grown to the block's remaining count | the 6000000-byte arm and the growth arm |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_generator_wrote_every_untrusted_size_file` | premise: the generator wrote every file |
+| `test_pyarrow_reads_every_honest_page` | premise: pyarrow reads every honest page as 0, 7, 14, 21 |
+| `test_python_zlib_inflates_the_gzip_bomb` | premise: Python's zlib inflates the GZIP bomb to 1073741822 bytes |
+| `test_an_honest_page_reads` | an honest page reads as four values summing to 42, one case per codec (0A000 naming the codec in a build without its library) |
+| `test_pyarrow_reads_the_hand_built_zstd_frames` | premise: pyarrow reads the three hand-built ZSTD frames as 0, 7, 14, 21 |
+| `test_a_zstd_page_decodes_without_the_window_its_frame_names` | a ZSTD page whose frame states its content size, or no content size and a 2^10 window (the control), or no content size and a 2^27 window, reads as four values summing to 42 without a 16 MB VmPeak |
+| `test_a_snappy_claim_against_usize_is_refused_before_the_buffer` | a SNAPPY page whose stream claims 0x3ffffff0, 0x7fffffff or 0xffffffff bytes against a usize of 16 is refused XX001 without a 256 MB VmPeak |
+| `test_a_snappy_claim_past_the_64_3_bound_is_refused_before_the_buffer` | a SNAPPY page whose usize and stream agree on 0x3FFFFFF0 bytes from 17 is refused XX001 without a 256 MB VmPeak |
+| `test_a_snappy_claim_inside_the_bound_but_not_usize_is_refused_before_the_buffer` | a SNAPPY page whose stream claims 128 MiB within the 64/3 bound against a usize of 16 is refused XX001 without a 96 MB VmPeak |
+| `test_usize_at_max_alloc_is_refused_xx001` | a GZIP, ZSTD, LZ4_RAW or BROTLI page with usize 0x3FFFFFFF, MaxAllocSize, is refused XX001 |
+| `test_usize_below_max_alloc_is_refused_xx001` | the same page with usize 0x3FFFFFFE is refused XX001 |
+| `test_zero_byte_avro_entries_are_refused` | an Avro block claiming 6000000 empty-record entries in 0 bytes is refused XX001 |
+| `test_an_avro_count_past_its_bytes_is_refused_without_the_array` | an Avro block claiming 6000000 entries in 1 byte is refused XX001 without a 256 MB VmHWM |
+| `test_an_avro_count_past_max_alloc_is_not_xx000` | an Avro block claiming 6500000 entries in 1 byte is refused XX001, not XX000 |
+| `test_more_avro_entries_than_one_array_holds_are_refused_54000` | an Avro manifest of 6500000 one-byte entries, more than a 1 GiB array holds, is refused 54000, not XX000 |
+| `test_the_avro_array_grows_as_entries_decode` | an Avro block of 6000000 bytes claiming 6000000 entries, the second corrupt, is refused XX001 without a 256 MB VmHWM |
+| `test_4096_avro_blocks_read` | 4096 Avro blocks of one entry each read as 4096 entries |
+| `test_the_avro_array_doubles` | 4096 Avro blocks of one entry each grow the entry array at most 16 times, by the reader's DEBUG1 line |
+| `test_every_control_read_fails_53200_under_the_limit` | premise: each of 4000 reads of a LZ4_RAW page of usize 0x3FFFFFFE, which holds no decoder state, under the address-space limit fails 53200 |
+| `test_every_read_fails_53200_under_the_limit` | each of 4000 reads of a GZIP, ZSTD or BROTLI page of usize 0x3FFFFFFE under the address-space limit fails 53200 |
+| `test_a_failed_output_allocation_frees_the_decoder` | 4000 such reads grow one backend by under 2 MiB more than 4000 LZ4_RAW reads that fail the same way, per codec |
+| `test_one_uncancelled_read_takes_120_ms` | premise: one uncancelled read of a GZIP, ZSTD or BROTLI page of 0x3FFFFFFE zeros runs to its end and takes at least 120 ms |
+| `test_a_statement_timeout_lands_mid_decode` | a statement_timeout mid-decode of that page ends the statement 57014 within an eighth of one read's time |
+| `test_no_backend_died_on_these_files` | no backend died on any of these files |
+
+## 439. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads
+
+The twin of `test/iceberg_hostile_metadata.sh`, with the same 32 check names (#2434). The tables are generated at test time by `test/fixtures/iceberg/gen_hostile_metadata.py`. Each memory reading is the VmHWM of a backend opened for one statement, at work_mem 64kB, judged against a control that reads the same data file; an arm whose peak is below its control's is not a measurement (#2199), and its claim then declines as `UNMET_PRECONDITION`. The DEBUG1 lines the scan prints count what it read, and stand in for time.
+
+Before the fix a manifest listed eight times held eight times its decoded entries: 198 MB, against 26 MB for one listing. Sixteen deletion vectors naming data files the snapshot lacks were each decoded to the 16M-position cap, 143 MB in all; a vector naming 4,194,304 positions past its file's rows kept them, 69 MB. Each vector re-read its whole Puffin file. A position-delete file listed four times was read and kept four times, 129 MB against 37 MB. A metadata file of 1,000,100 empty JSON arrays was built as jsonb, and 30,000,000 zeros raised XX000 at a 1 GB allocation. The REST arm serves a loadTable reply of 1,000,100 empty arrays from `test/iceberg_rest_server.py`'s `hugejson` table.
+
+The row checks pin the semantics the fix must keep: a data file listed twice still returns its rows twice, a delete file listed at two sequence numbers applies where its newer listing does, and position and equality deletes listed four times drop what one listing drops. A vector naming one position more often than its data file has rows is refused with XX001; positions past the file's rows are skipped, not refused, because pyiceberg and DuckDB accept them.
+
+Removal proof, on PG 18 with `make clean` per arm, in both harnesses with the same names. Main fails 12 of 27 in each: the repeat refusal, the four DEBUG1 counts, the three JSON refusals and the four memory claims. Fourteen mutants are each killed in both twins:
+
+| Mutant | Fails |
+| --- | --- |
+| the per-manifest context never reset | the eight-listings memory claim |
+| a vector whose data file the scan does not read decoded anyway | 2: the unscanned count and its memory claim |
+| every vector skipped, scanned or not | 8 |
+| positions past the row count kept, and the repeat refusal dropped | 2: the repeat refusal and the past-rows memory claim |
+| the last position below the row count dropped too | 5 row checks |
+| no repeat refusal | the repeat refusal |
+| a vector naming exactly as many positions as rows refused | 3 |
+| the Puffin file re-read for every vector | the read-once count |
+| no delete de-duplication | 3: both read-once counts and the four-listings memory claim |
+| de-duplication keeping the first listing's sequence number | the two-sequence-numbers row check |
+| equality deletes not de-duplicated | the probed-once count |
+| no JSON budget walk | the three JSON refusals |
+| a container limit of 900,000 | 3: two refusals name the wrong limit, and the 990,000-array control fails |
+| the footer lookup taking any blob | 2: the three-hundred-vectors rows and count |
+
+Eight checks are never red: five premises and three row controls (a data file listed twice, and position and equality deletes listed four times).
+
+The two JSON limits are the superuser settings `pgcolumnar.iceberg_json_max_values` and `pgcolumnar.iceberg_json_max_containers` (jdatcmd's review of #2438: each unexpired snapshot adds 3 containers and 21 values, so the defaults refuse a table of about 333,000 snapshots). Five arms hold them. A metadata file of 8,000,100 nulls is refused at the default value limit, so the arm that raises it reads past a refusal; with `iceberg_json_max_containers` raised to 2,000,000 the 1,000,100-array file reads, and with `iceberg_json_max_values` raised to 9,000,000 the null file does; each refusal's hint names its setting; and a role that is not a superuser is refused either setting with 42501. At `14335135`, before the settings, the four arms other than the default refusal fail in both twins. Six mutants are each killed in both twins on PG 18:
+
+| Mutant | Fails |
+| --- | --- |
+| the walk compares with the built-in container default, not the setting | the containers-raised arm |
+| the walk compares with the built-in value default, not the setting | the values-raised arm |
+| the hint without the setting's name | the hints arm |
+| a container default of 900,000, rerun on the settings | 3: two refusals name the wrong limit, and the 990,000-array control fails |
+| a value default of 9,000,000 | 3: the default refusal, the hints arm, and the zeros refusal names the wrong limit |
+| both settings `PGC_USERSET` | the superuser arm |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_hostile_generator` | the generator wrote the tables |
+| `test_rows` | one case per table: the rows each returns, with and without hostile duplicates |
+| `test_premise_removed_entries_add_no_row` | a manifest of removed entries listed once or eight times adds no row |
+| `test_position_delete_file_listed_four_times_rows` | a position-delete file listed once or four times drops the same row |
+| `test_repeating_vector_refused` | XX001 for a vector naming a position more often than its file has rows |
+| `test_unscanned_vectors_not_decoded` | DEBUG1: 16 of 17 vectors skipped, one Puffin read |
+| `test_puffin_read_once` | DEBUG1: 300 vectors in one Puffin file, one read |
+| `test_position_delete_file_read_once` | DEBUG1: a position-delete file listed four times is read once |
+| `test_equality_delete_file_probed_once` | DEBUG1: an equality-delete file listed four times is probed once |
+| `test_json_containers_refused` | 54000 for a metadata file of more than 1,000,000 arrays |
+| `test_json_values_refused` | 54000, not XX000, for 30,000,000 zeros |
+| `test_json_values_refused_at_default` | 54000 for 8,000,100 nulls at the default value limit |
+| `test_json_containers_raised_reads` | the 1,000,100-array file reads with `iceberg_json_max_containers` at 2,000,000 |
+| `test_json_values_raised_reads` | the 8,000,100-null file reads with `iceberg_json_max_values` at 9,000,000 |
+| `test_json_refusal_hints_name_the_setting` | each 54000 hint names the setting that raises its limit |
+| `test_json_limits_need_superuser` | 42501 for a role that is not a superuser setting either limit |
+| `test_premise_rest_fixture` | the REST fixture resolves an ordinary table |
+| `test_rest_reply_refused` | 54000 for a loadTable reply of more than 1,000,000 arrays |
+| `test_premise_memory_readings` | the eight memory arms each produced a reading |
+| `test_manifest_listed_eight_times` | eight listings cost under twice one |
+| `test_unscanned_vectors_memory` | 16 unscanned vectors cost under 16 MB above the control |
+| `test_positions_past_rows_memory` | 4,194,304 positions past the rows cost under 8 MB above the control |
+| `test_position_delete_listed_four_times_memory` | four listings cost under 1.5 times one, above the delete-free control |
+
+## 440. test_native_reclaim_wraparound.py: a range freed 2^31 transactions ago is reused and truncated
+
+The twin of `test/native_reclaim_wraparound.sh`, with the same 19 check names (#2445). A freed byte range keeps the xid of the transaction that freed it, in `pgcolumnar.free_space.freed_xid`. Reuse and end truncation both require it to be behind the horizon. It was the 32-bit xid, compared in circular order, and nothing froze it: after 2^31 transactions it read as being in the future, so the range was never reused, and a range in the tail stopped end truncation for good. It is now the full 64-bit xid, tested with `GlobalVisCheckRemovableFullXid`.
+
+A private cluster frees one range of `n` (a recluster) and one tail range of `t` (a compact) at xid ~760. `pg_resetwal -x` then moves it forward in two jumps, each to the first xid of a commit-log page. The first goes to `0x7D000000`, less than 2^31 after the frees, where every heap relation of every database is frozen, template0 included. The second goes to `0x80010000`, more than 2^31 past the frees, with every datfrozenxid about 50M behind. The columnar tables are not vacuumed: core's anti-wraparound autovacuum never picks them, because their relfrozenxid is 0, and a premise asserts that.
+
+A third table, `g`, gets a tail range before the jumps and a second one above it after them. Truncating both must log the newer free as the standby conflict horizon (#2440); `pg_waldump` reads it from the `XLOG_BTREE_REUSE_PAGE` record. In 32-bit circular order the old xid "follows" the new one.
+
+Then `pg_resetwal -e 1` moves the cluster into epoch 1, where a full xid and its low 32 bits differ. A range freed there must record at least 2^32. A build from before the 1.0-alpha5 tag stored 32 bits and shares the tag's version string, so no upgrade script runs between them. Such a value, read raw in epoch 1, is an epoch-0 xid about 2^32 old, so it must be widened when read. The suite writes one with an `UPDATE`. With no older snapshot open, a recluster reuses that range (control). With a snapshot older than the free open, a recluster must not reuse it.
+
+Red before the fix on PG 15, 16, 17, 18, 19 and 18 cassert, in both harnesses: of the first 12 checks, the two arms failed (the file grew from 311296 to 458752 bytes while the old range stayed free, and truncate returned 0), and the other ten passed. Mutants of the fix, each red in both harnesses on PG 18 and 18 cassert: storing the 32-bit xid (the epoch arm), no widening on read (the belt arm), the 32-bit comparison in the reuse gate or the truncation gate (the matching arm), and the 32-bit circular maximum for the truncation horizon (the horizon arm).
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_frees_before_the_jumps` | premise: one free range of `n`, one tail range of `t`, before the jumps |
+| `test_anti_wraparound_vacuum_never_picks_columnar` | premise: the relfrozenxid of `n` and `t` is 0 |
+| `test_cluster_is_past_both_frees` | premise: more than 2^31 transactions past both frees, and both tables still read |
+| `test_ranges_still_recorded` | premise: the free ranges are unchanged by the jumps and the freezes |
+| `test_recluster_reuses_a_range_freed_before_the_jumps` | a recluster reuses the old range, so the file does not grow |
+| `test_n_rows_after_the_recluster` | `n` reads all its rows after it |
+| `test_truncate_drops_a_tail_range_freed_before_the_jumps` | truncate drops the old tail range and shrinks the file |
+| `test_t_rows_after_the_truncate` | `t` reads all its rows after it |
+| `test_control_reuse_after_the_jumps` | control: a range freed after the jumps is reused |
+| `test_control_truncate_after_the_jumps` | control: a tail range freed after the jumps is truncated |
+| `test_heap_control_reuses_space_freed_before_the_jumps` | heap control: an insert reuses space heap freed before the jumps |
+| `test_truncate_logs_the_newer_free_of_a_tail_freed_on_both_sides` | truncating a tail freed before and after the jumps logs the newer free as the conflict horizon |
+| `test_the_cluster_is_in_epoch_1` | premise: after `pg_resetwal -e 1` the next xid is in epoch 1 |
+| `test_a_range_freed_in_epoch_1_records_its_full_xid` | a range freed in epoch 1 records a `freed_xid` of at least 2^32 |
+| `test_belt_control_reuses_a_32_bit_range_with_no_older_snapshot` | control: with no older snapshot open, a recluster reuses a range whose `freed_xid` is 32 bits |
+| `test_belt_premise_a_32_bit_range_and_an_older_snapshot` | premise: `b`'s range records 32 bits and a snapshot older than its free is open |
+| `test_belt_keeps_a_32_bit_range_while_an_older_snapshot_is_open` | with that snapshot open, a recluster does not reuse the range, and the file grows |
+| `test_b_rows_after_the_reclusters` | `b` reads all its rows after them |
+| `test_no_backend_terminated_by_a_signal` | no backend of the private cluster died |

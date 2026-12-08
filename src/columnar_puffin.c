@@ -39,6 +39,7 @@
 #include "utils/jsonb.h"
 
 #include "columnar_crc32.h"
+#include "columnar_iceberg.h"
 #include "columnar_puffin.h"
 
 #define PUFFIN_MAGIC "PFA1"
@@ -113,19 +114,38 @@ pf_be32(const uint8 *p)
 typedef struct PfOut
 {
 	uint64	   *pos;
-	int64		n;
+	int64		n;				/* positions kept: those below row_limit */
 	int64		cap;
 	const char *path;
+	int64		total;			/* positions named, kept or not */
+	int64		row_limit;		/* the data file's row count */
 }			PfOut;
 
+/*
+ * Take one position. A position at or past the data file's row count names no
+ * row, so it is counted, for the cardinality check, and not kept (#2434): such
+ * a vector used to keep every position to the cap, 128 MB, however few rows its
+ * file had. Readers keep reading such a vector, so it is not refused. What is
+ * kept is a set of rows of the file, so a vector keeping more positions than
+ * the file has rows repeats one, and is refused: that bounds what one vector
+ * keeps to 8 bytes a row of its data file.
+ */
 static void
 pf_emit(PfOut *o, uint64 v)
 {
-	if (o->n >= PUFFIN_MAX_POSITIONS)
+	if (o->total >= PUFFIN_MAX_POSITIONS)
 		ereport(ERROR,
 				(errcode(ERRCODE_PROGRAM_LIMIT_EXCEEDED),
 				 errmsg("iceberg: deletion vector in \"%s\" names more than %lld positions",
 						o->path, (long long) PUFFIN_MAX_POSITIONS)));
+	o->total++;
+	if (v >= (uint64) Max(o->row_limit, 0))
+		return;
+	if (o->n >= o->row_limit)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: the deletion vector in \"%s\" repeats a position: it names more positions than its data file's " INT64_FORMAT " rows",
+						o->path, o->row_limit)));
 	if (o->n == o->cap)
 	{
 		o->cap = o->cap ? o->cap * 2 : 1024;
@@ -278,13 +298,51 @@ pf_str_eq(JsonbValue *v, const char *want)
 		strncmp(want, v->val.string.val, v->val.string.len) == 0;
 }
 
-void
-PgColumnarPuffinReadDeletionVector(const uint8 *buf, int64 len,
-								   int64 blob_offset, int64 blob_size,
-								   const char *referenced_path,
-								   const char *path,
-								   uint64 **positions, int64 *npos)
+/* one blob of the footer, for the lookup by (offset, length) */
+typedef struct PfBlobKey
 {
+	int64		off;
+	int64		len;
+	uint32		k;				/* its index in the footer's blobs array */
+}			PfBlobKey;
+
+struct PgColumnarPuffinFooter
+{
+	const uint8 *buf;
+	int64		len;
+	const char *path;
+	int64		paystart;		/* where the footer payload starts */
+	JsonbContainer *blobs;		/* the footer's blobs array */
+	PfBlobKey  *keys;			/* the addressable blobs, by (off, len, k) */
+	int			nkeys;
+};
+
+static int
+pf_blobkey_cmp(const void *a, const void *b)
+{
+	const PfBlobKey *x = (const PfBlobKey *) a;
+	const PfBlobKey *y = (const PfBlobKey *) b;
+
+	if (x->off != y->off)
+		return x->off < y->off ? -1 : 1;
+	if (x->len != y->len)
+		return x->len < y->len ? -1 : 1;
+	if (x->k != y->k)
+		return x->k < y->k ? -1 : 1;
+	return 0;
+}
+
+/*
+ * Validate a slurped Puffin file's framing and parse its footer, once (#2434).
+ * Each deletion vector of the file is then read from the result, so a file
+ * holding many vectors is parsed once rather than once per vector: per vector,
+ * the scan re-read and re-parsed the whole file, which made reading K vectors
+ * from one file cost K times the file.
+ */
+PgColumnarPuffinFooter *
+PgColumnarPuffinReadFooter(const uint8 *buf, int64 len, const char *path)
+{
+	PgColumnarPuffinFooter *f;
 	int32		paysize;
 	uint32		flags;
 	int64		paystart;
@@ -294,16 +352,6 @@ PgColumnarPuffinReadDeletionVector(const uint8 *buf, int64 len,
 	JsonbContainer *arr;
 	uint32		nblobs;
 	uint32		k;
-	bool		found = false;
-	const uint8 *bp;
-	uint32		veclen;
-	uint32		crc_want;
-	uint32		crc_have;
-	PfCur		cur;
-	PfOut		out = {NULL, 0, 0, path};
-	uint64		nbuckets;
-	uint64		b;
-	uint64		prevkey = 0;
 
 	/* ---- container framing ---- */
 	if (len < 20 ||
@@ -335,10 +383,9 @@ PgColumnarPuffinReadDeletionVector(const uint8 *buf, int64 len,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("iceberg: \"%s\" has a malformed Puffin footer", path)));
 
-	/* ---- footer payload: find the blob the manifest points at ---- */
+	/* ---- footer payload ---- */
 	payload = pnstrdup((const char *) buf + paystart, paysize);
-	jb = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-											CStringGetDatum(payload)));
+	jb = PgColumnarIcebergParseJson(payload, "Puffin footer", path);
 	blobs = pf_field(&jb->root, "blobs");
 	if (blobs == NULL || blobs->type != jbvBinary ||
 		!JsonContainerIsArray(blobs->val.binary.data))
@@ -348,51 +395,113 @@ PgColumnarPuffinReadDeletionVector(const uint8 *buf, int64 len,
 						path)));
 	arr = blobs->val.binary.data;
 	nblobs = JsonContainerSize(arr);
+
+	f = (PgColumnarPuffinFooter *) palloc0(sizeof(PgColumnarPuffinFooter));
+	f->buf = buf;
+	f->len = len;
+	f->path = path;
+	f->paystart = paystart;
+	f->blobs = arr;
+	f->keys = (PfBlobKey *) palloc(sizeof(PfBlobKey) * Max(nblobs, 1));
+
+	/* index every blob a manifest could address: one with a numeric offset
+	 * and length (any other blob can match no manifest entry) */
 	for (k = 0; k < nblobs; k++)
 	{
 		JsonbValue *bl = getIthJsonbValueFromContainer(arr, k);
 		JsonbContainer *bc;
 		int64		off;
 		int64		blen;
-		JsonbValue *props;
 
+		if ((k & 0xFFF) == 0)
+			CHECK_FOR_INTERRUPTS();
 		if (bl == NULL || bl->type != jbvBinary ||
 			!JsonContainerIsObject(bl->val.binary.data))
 			continue;
 		bc = bl->val.binary.data;
 		if (!pf_num_int64(pf_field(bc, "offset"), &off) ||
-			!pf_num_int64(pf_field(bc, "length"), &blen) ||
-			off != blob_offset || blen != blob_size)
+			!pf_num_int64(pf_field(bc, "length"), &blen))
 			continue;
-		/* this is the blob the manifest addresses; it must be a DV and agree
-		 * with the manifest on every cross-checkable fact */
-		if (!pf_str_eq(pf_field(bc, "type"), "deletion-vector-v1"))
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("iceberg: the blob at offset " INT64_FORMAT " of \"%s\" is not a deletion-vector-v1 blob",
-							blob_offset, path)));
-		if (pf_field(bc, "compression-codec") != NULL)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("iceberg: the deletion vector in \"%s\" declares a compression codec; deletion-vector-v1 blobs are uncompressed",
-							path)));
-		props = pf_field(bc, "properties");
-		if (props == NULL || props->type != jbvBinary ||
-			!pf_str_eq(pf_field(props->val.binary.data, "referenced-data-file"),
-					   referenced_path))
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("iceberg: the deletion vector in \"%s\" does not reference data file \"%s\"",
-							path, referenced_path)));
-		found = true;
-		break;
+		f->keys[f->nkeys].off = off;
+		f->keys[f->nkeys].len = blen;
+		f->keys[f->nkeys].k = k;
+		f->nkeys++;
 	}
-	if (!found)
+	qsort(f->keys, f->nkeys, sizeof(PfBlobKey), pf_blobkey_cmp);
+	return f;
+}
+
+void
+PgColumnarPuffinReadDeletionVector(const PgColumnarPuffinFooter *f,
+								   int64 blob_offset, int64 blob_size,
+								   const char *referenced_path,
+								   int64 row_limit,
+								   uint64 **positions, int64 *npos,
+								   int64 *ntotal)
+{
+	const uint8 *buf = f->buf;
+	const char *path = f->path;
+	int64		paystart = f->paystart;
+	JsonbContainer *bc;
+	JsonbValue *bl;
+	JsonbValue *props;
+	int			lo;
+	int			hi;
+	const uint8 *bp;
+	uint32		veclen;
+	uint32		crc_want;
+	uint32		crc_have;
+	PfCur		cur;
+	PfOut		out = {NULL, 0, 0, path, 0, row_limit};
+	uint64		nbuckets;
+	uint64		b;
+	uint64		prevkey = 0;
+
+	/* ---- the footer's blob the manifest points at: the first with this
+	 * offset and length, by binary search over (off, len, k) ---- */
+	lo = 0;
+	hi = f->nkeys;
+	while (lo < hi)
+	{
+		int			mid = lo + (hi - lo) / 2;
+		const PfBlobKey *m = &f->keys[mid];
+
+		if (m->off < blob_offset ||
+			(m->off == blob_offset && m->len < blob_size))
+			lo = mid + 1;
+		else
+			hi = mid;
+	}
+	if (lo >= f->nkeys ||
+		f->keys[lo].off != blob_offset || f->keys[lo].len != blob_size)
 		ereport(ERROR,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("iceberg: the Puffin footer of \"%s\" has no blob matching the manifest's offset " INT64_FORMAT " and length " INT64_FORMAT,
 						path, blob_offset, blob_size),
 				 errdetail("The manifest's content_offset and content_size_in_bytes must exactly match the footer.")));
+	bl = getIthJsonbValueFromContainer(f->blobs, f->keys[lo].k);
+	bc = bl->val.binary.data;
+
+	/* this is the blob the manifest addresses; it must be a DV and agree
+	 * with the manifest on every cross-checkable fact */
+	if (!pf_str_eq(pf_field(bc, "type"), "deletion-vector-v1"))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: the blob at offset " INT64_FORMAT " of \"%s\" is not a deletion-vector-v1 blob",
+						blob_offset, path)));
+	if (pf_field(bc, "compression-codec") != NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: the deletion vector in \"%s\" declares a compression codec; deletion-vector-v1 blobs are uncompressed",
+						path)));
+	props = pf_field(bc, "properties");
+	if (props == NULL || props->type != jbvBinary ||
+		!pf_str_eq(pf_field(props->val.binary.data, "referenced-data-file"),
+				   referenced_path))
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("iceberg: the deletion vector in \"%s\" does not reference data file \"%s\"",
+						path, referenced_path)));
 
 	/* ---- the blob itself ---- */
 	/* the operands are attacker-controlled int64s; test each against the file
@@ -456,4 +565,5 @@ PgColumnarPuffinReadDeletionVector(const uint8 *buf, int64 len,
 
 	*positions = out.pos;
 	*npos = out.n;
+	*ntotal = out.total;
 }

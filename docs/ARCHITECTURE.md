@@ -28,7 +28,13 @@ records that in its encoding descriptor. The metadata catalog is a separate set 
 - `delete_vector` records the delete marks and the update marks.
 - `projection` records secondary column projections.
 - `free_space` tracks the reclaimable byte ranges that deletes and compaction
-  free.
+  free. Each range keeps `freed_xid`, the full 64-bit transaction ID (epoch and
+  xid) of the transaction that freed it. A range is reused, or dropped by end
+  truncation, once no snapshot can still see that transaction. The test is
+  core's `GlobalVisCheckRemovableFullXid`, as for a deleted btree page. A full
+  ID never wraps, so a range stays reusable however many transactions pass,
+  and nothing has to vacuum the table to freeze it (#2445). 0, 1 and 2 read as
+  frozen.
 - `options` holds the per-table settings. A storage id links a relation's physical
 file to its catalog rows.
 
@@ -43,6 +49,22 @@ No write path goes around the buffer manager, and none writes the file directly.
 `log_newpage_buffer` dirties and WAL-logs the data pages. The metapage and the
 reserved page are WAL-logged before anything extends them. A truncation is an
 `XLOG_SMGR_TRUNCATE` record.
+
+One record is borrowed from another access method (#2440). A rewrite can reuse a
+freed byte range, and end truncation can drop one. Before either,
+`PgColumnarLogReuseConflict` writes core's `XLOG_BTREE_REUSE_PAGE` record
+(`RM_BTREE_ID`). Its snapshot-conflict horizon is the range's `freed_xid`, the
+newest one when truncation drops several. It is already a full transaction ID,
+so it goes into the record unchanged.
+
+Reuse waits only for the primary's own horizon. A standby snapshot older than the
+freeing transaction still sees the retired group, so it would read the new bytes.
+The record's redo does one thing in every supported major. On a hot standby, it
+cancels the snapshots whose xmin is at or before that horizon, in the table's
+database. It registers no block and touches no page. Logical decoding skips it. A
+standby replays it with core's redo, with or without this module loaded.
+`test/wal_envelope.sh` pins its shape, and `test/replication.sh` scenario 5 pins
+the behaviour on a standby.
 
 Two crash shapes follow from this.
 

@@ -900,10 +900,50 @@ read_row_group_range(uint64 storageId, uint64 groupNumber,
 /* physical reclaim: split freed ranges on allocate and coalesce on free */
 bool		pgcolumnar_reclaim_coalesce = true;
 
+/*
+ * free_space.freed_xid holds the FULL 64-bit xid of the freeing transaction
+ * (#2445). A 32-bit xid compared in circular order reads as being in the future
+ * once 2^31 transactions pass, and nothing ever visits a columnar table to freeze
+ * it: its relfrozenxid is 0, so anti-wraparound VACUUM never picks it. A full xid
+ * never wraps. 0, 1 and 2 (the special xids) are kept as they are: as 64-bit values
+ * they precede every real full xid, so every gate reads them as frozen.
+ *
+ * THE BELT. A build of 1.0-alpha5 from before the tag stored the 32-bit xid, and
+ * shares its version string with the tagged one, so ALTER EXTENSION UPDATE runs no
+ * script between them. Read raw, such a value written in epoch 1 or later is an
+ * epoch-0 full xid, about 2^32 old, and its range would be reused at once while a
+ * snapshot that can see the retired group may still be open. So a normal value
+ * below 2^32 read while the epoch is above 0 is widened to the newest full xid at
+ * or before the next one with the same low 32 bits: exact for a range freed less
+ * than 2^32 transactions ago. A genuine epoch-0 full xid is at least 2^32 old by
+ * then, and widening it only makes it look younger, which delays its reuse and
+ * never hastens it. The upgrade script from 1.0-alpha4 widens stored values the
+ * same way, once.
+ */
+static FullTransactionId
+widen_narrow_freed_xid(uint64 stored, FullTransactionId next)
+{
+	uint64		cur = U64FromFullTransactionId(next);
+
+	if (stored >= FirstNormalTransactionId && stored <= (uint64) PG_UINT32_MAX &&
+		EpochFromFullTransactionId(next) > 0)
+		stored = cur - ((cur - stored) % ((uint64) PG_UINT32_MAX + 1));
+	return FullTransactionIdFromU64(stored);
+}
+
+static FullTransactionId
+free_space_freed_xid(HeapTuple tuple, TupleDesc td, FullTransactionId next)
+{
+	bool		isnull;
+
+	return widen_narrow_freed_xid((uint64) DatumGetInt64(
+		heap_getattr(tuple, Anum_free_space_freed_xid, td, &isnull)), next);
+}
+
 /* insert one free_space row (offset, length page-aligned, freed at freedXid) */
 static void
 insert_free_space_row(Relation rel, TupleDesc td, uint64 storageId,
-					  uint64 fileOffset, uint64 byteLength, TransactionId freedXid)
+					  uint64 fileOffset, uint64 byteLength, FullTransactionId freedXid)
 {
 	Datum		values[Natts_free_space];
 	bool		nulls[Natts_free_space];
@@ -913,7 +953,8 @@ insert_free_space_row(Relation rel, TupleDesc td, uint64 storageId,
 	values[Anum_free_space_storage_id - 1] = Int64GetDatum((int64) storageId);
 	values[Anum_free_space_file_offset - 1] = Int64GetDatum((int64) fileOffset);
 	values[Anum_free_space_byte_length - 1] = Int64GetDatum((int64) byteLength);
-	values[Anum_free_space_freed_xid - 1] = Int64GetDatum((int64) freedXid);
+	values[Anum_free_space_freed_xid - 1] =
+		Int64GetDatum((int64) U64FromFullTransactionId(freedXid));
 
 	tuple = heap_form_tuple(td, values, nulls);
 	CatalogTupleInsert(rel, tuple);
@@ -943,7 +984,7 @@ record_free_space(uint64 storageId, uint64 fileOffset, uint64 byteLength)
 	uint64		len = COLUMNAR_PAGE_ROUND_UP(byteLength);
 	uint64		origOff = off;
 	uint64		origEnd = off + len;
-	TransactionId freedXid = GetCurrentTransactionId();
+	FullTransactionId freedXid = GetCurrentFullTransactionId();
 
 	if (pgcolumnar_reclaim_coalesce)
 	{
@@ -953,6 +994,7 @@ record_free_space(uint64 storageId, uint64 fileOffset, uint64 byteLength)
 		HeapTuple	tuple;
 		ItemPointerData mergeTids[2];
 		int			nMerge = 0;
+		FullTransactionId next = ReadNextFullTransactionId();
 
 		Oid			fsIdx = pgcolumnar_scan_index_oid(rel, "free_space_pkey");
 
@@ -987,8 +1029,7 @@ record_free_space(uint64 storageId, uint64 fileOffset, uint64 byteLength)
 				heap_getattr(tuple, Anum_free_space_file_offset, td, &isnull));
 			uint64		nlen = (uint64) DatumGetInt64(
 				heap_getattr(tuple, Anum_free_space_byte_length, td, &isnull));
-			TransactionId nxid = (TransactionId) DatumGetInt64(
-				heap_getattr(tuple, Anum_free_space_freed_xid, td, &isnull));
+			FullTransactionId nxid = free_space_freed_xid(tuple, td, next);
 
 			/*
 			 * Only coalesce ranges freed by THIS transaction (same freed_xid).
@@ -1005,7 +1046,7 @@ record_free_space(uint64 storageId, uint64 fileOffset, uint64 byteLength)
 			 * one left neighbor (ends at origOff) and one right neighbor (starts
 			 * at origEnd); testing against the accumulating bounds would be wrong.
 			 */
-			if (nxid == freedXid && (noff + nlen == origOff || noff == origEnd))
+			if (FullTransactionIdEquals(nxid, freedXid) && (noff + nlen == origOff || noff == origEnd))
 			{
 				off = Min(off, noff);
 				len += nlen;
@@ -1154,12 +1195,21 @@ PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber)
  *		transaction precedes oldestXmin (so no snapshot can still read its old
  *		contents), consuming that free_space row. Best-fit (smallest fitting range)
  *		to limit waste. Reservations are serialized by the relation extension lock,
- *		so no two callers race for the same row.
+ *		so no two callers race for the same row. *freedXid is set to the range's
+ *		freeing transaction: the horizon knows only the primary's snapshots, so the
+ *		caller WAL-logs it as a conflict horizon for standby snapshots (#2440).
+ *
+ *		The gate is GlobalVisCheckRemovableFullXid on dataRel, the table whose
+ *		storage this is, as btree's recycle test is (nbtpage.c): it compares full
+ *		xids and widens nothing (#2445). As there, the caller must have called
+ *		GetOldestNonRemovableTransactionId(dataRel) first, or a newly removable
+ *		xid may not be recognized.
  */
 bool
-PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
-						  TransactionId oldestXmin, uint64 *fileOffset)
+PgColumnarAllocateFreeSpace(Relation dataRel, uint64 storageId, uint64 dataLength,
+						  uint64 *fileOffset, FullTransactionId *freedXid)
 {
+	FullTransactionId next = ReadNextFullTransactionId();
 	Oid			scanIdx;
 	Relation	rel = open_columnar_table("free_space", RowExclusiveLock);
 	TupleDesc	td = RelationGetDescr(rel);
@@ -1170,7 +1220,7 @@ PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
 	bool		found = false;
 	uint64		bestOff = 0;
 	uint64		bestLen = 0;
-	TransactionId bestXid = InvalidTransactionId;
+	FullTransactionId bestXid = InvalidFullTransactionId;
 	ItemPointerData bestTid;
 
 	ItemPointerSetInvalid(&bestTid);
@@ -1184,14 +1234,12 @@ PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
 		bool		isnull;
 		uint64		len = (uint64) DatumGetInt64(
 			heap_getattr(tuple, Anum_free_space_byte_length, td, &isnull));
-		TransactionId fxid = (TransactionId) DatumGetInt64(
-			heap_getattr(tuple, Anum_free_space_freed_xid, td, &isnull));
+		FullTransactionId fxid = free_space_freed_xid(tuple, td, next);
 
 		if (len < dataLength)
 			continue;
 		/* not reusable until every live snapshot has passed the freeing xid */
-		if (TransactionIdIsNormal(fxid) &&
-			!TransactionIdPrecedes(fxid, oldestXmin))
+		if (!GlobalVisCheckRemovableFullXid(dataRel, fxid))
 			continue;
 		if (!found || len < bestLen)
 		{
@@ -1209,6 +1257,7 @@ PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
 	{
 		CatalogTupleDelete(rel, &bestTid);
 		*fileOffset = bestOff;
+		*freedXid = bestXid;
 
 		/*
 		 * Split: the reservation consumes a whole number of pages (allocLen), so
@@ -1374,11 +1423,22 @@ PgColumnarCheckFreeSpaceNoOverlap(uint64 storageId)
  *		still see the group and read those bytes, so truncating them would fault
  *		that reader. Only when every trailing free range is behind the horizon is
  *		the tail safe to drop.
+ *
+ *		*newestFreedXid is raised to the newest freeing transaction among those
+ *		trailing ranges, compared as full xids, and left alone when there is none.
+ *		The horizon knows only the primary's snapshots, so the caller WAL-logs it
+ *		as a conflict horizon for standby snapshots before dropping the tail
+ *		(#2440).
+ *
+ *		The gate is GlobalVisCheckRemovableFullXid on dataRel, as in
+ *		PgColumnarAllocateFreeSpace, and the caller must likewise have called
+ *		GetOldestNonRemovableTransactionId(dataRel) before the checks (#2445).
  */
 bool
-PgColumnarTrailingFreeSpaceSafe(uint64 storageId, uint64 liveEnd,
-							  TransactionId oldestXmin)
+PgColumnarTrailingFreeSpaceSafe(Relation dataRel, uint64 storageId, uint64 liveEnd,
+							  FullTransactionId *newestFreedXid)
 {
+	FullTransactionId next = ReadNextFullTransactionId();
 	Oid			scanIdx;
 	Relation	rel = open_columnar_table("free_space", AccessShareLock);
 	TupleDesc	td = RelationGetDescr(rel);
@@ -1397,17 +1457,17 @@ PgColumnarTrailingFreeSpaceSafe(uint64 storageId, uint64 liveEnd,
 		bool		isnull;
 		uint64		off = (uint64) DatumGetInt64(
 			heap_getattr(tuple, Anum_free_space_file_offset, td, &isnull));
-		TransactionId fxid = (TransactionId) DatumGetInt64(
-			heap_getattr(tuple, Anum_free_space_freed_xid, td, &isnull));
+		FullTransactionId fxid = free_space_freed_xid(tuple, td, next);
 
 		if (off < liveEnd)
 			continue;
-		if (TransactionIdIsNormal(fxid) &&
-			!TransactionIdPrecedes(fxid, oldestXmin))
+		if (!GlobalVisCheckRemovableFullXid(dataRel, fxid))
 		{
 			safe = false;
 			break;
 		}
+		if (FullTransactionIdFollows(fxid, *newestFreedXid))
+			*newestFreedXid = fxid;
 	}
 	systable_endscan(scan);
 	UnregisterSnapshot(snap);

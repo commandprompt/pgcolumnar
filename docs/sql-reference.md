@@ -2464,6 +2464,12 @@ field-id projection and every delete rule apply unchanged. The catalog and
 authentication rules are those of `iceberg_rest_table_location` above, including
 the allow-list, the link-local refusal, and the environment bearer token.
 
+The metadata location must be remote, such as `s3://` or `https://` (#2435). A
+`file://` or schemeless location would let the catalog pick any server file
+the caller may read. So it is refused with SQLSTATE 22023, unless a superuser
+turns on `pgcolumnar.iceberg_rest_allow_local_metadata`. A test setup that
+serves local tables needs that.
+
 A catalog can vend storage credentials in its `loadTable` reply. The data,
 metadata, and delete files are then read with those credentials, not the server
 environment. Each file gets its own credential. For each file, the reader uses

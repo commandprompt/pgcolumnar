@@ -4073,6 +4073,7 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 	uint64		fileOffset;
 	uint64		dataLength;
 	bool		reusedOffset;
+	FullTransactionId reusedXid = InvalidFullTransactionId;
 	int			validityBytes = (int) ((rowCount + 7) / 8);
 	ListCell   *lc;
 	int			c;
@@ -4244,8 +4245,27 @@ flush_row_group(PgColumnarWriteState *writeState, bool keep)
 	reusedOffset = false;
 	if (dataLength > 0 &&
 		CheckRelationLockedByMe(rel, ShareUpdateExclusiveLock, false))
-		reusedOffset = PgColumnarAllocateFreeSpace(PgColumnarStorageId(rel), dataLength,
-												 PgColumnarOldestXmin(rel), &fileOffset);
+	{
+		/*
+		 * Not for its value: it brings this backend's horizon up to date, which
+		 * the GlobalVisCheckRemovableFullXid gate inside relies on, as btree's
+		 * recycling does (nbtpage.c, _bt_pendingfsm_finalize).
+		 */
+		(void) PgColumnarOldestXmin(rel);
+		reusedOffset = PgColumnarAllocateFreeSpace(rel, PgColumnarStorageId(rel),
+												 dataLength, &fileOffset,
+												 &reusedXid);
+	}
+
+	/*
+	 * The reuse gate above knows only the primary's snapshots. Before the reused
+	 * range's first page is WAL-logged, log its freeing xid as a conflict horizon,
+	 * so recovery cancels every standby snapshot that still sees the group the
+	 * range held, instead of letting it read these bytes (#2440).
+	 */
+	if (reusedOffset)
+		PgColumnarLogReuseConflict(rel, reusedXid,
+								   (BlockNumber) (fileOffset / COLUMNAR_BYTES_PER_PAGE));
 
 	LockRelationForExtension(rel, ExclusiveLock);
 	if (!reusedOffset)

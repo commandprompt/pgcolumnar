@@ -408,7 +408,8 @@
 # restated by jdatcmd onto cb35705b: 950 + 6 (this branch's guard tests) = 956.
 # restated by jdatcmd onto 126bd43e: 956 + 3 (this branch's guard tests) = 959.
 # restated by jdatcmd onto 9c7c9980: 959 + 1 (this branch's guard tests) = 960.
-guard_tests 960
+# restated by jdatcmd onto a6ec02fa: 960 + 1 (this branch's guard tests) = 961.
+guard_tests 961
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3244,5 +3245,12 @@ guard_tests 960
 # restated by jdatcmd onto d7845a48: 10004 + 0 (main's #2432 adds no test) = 10004.
 # #2441 (OffgridwithJD), restated onto aafd278e: 10004 + 17 (test_moved_row_conflict.py's UPDATE and DELETE of a moved row, 40 -> 57) = 10021.
 # #2436 (jdatcmd): 10021 + 1 (the failed-listing arm of objstore_sts_renewal) = 10022.
-# #2446 (OffgridwithJD), on a6ec02fa: 10022 + 21 (test_moved_row_conflict.py's UPDATE racing a still-open rewrite, 57 -> 78), 10043 tests collected.
-cluster_tests 10045
+# restated by jdatcmd onto a6ec02fa: 10022 + 0 (this branch's tests) = 10022.
+# restated by jdatcmd onto b259df4b: 10022 + 47 (this branch's tests) = 10069.
+# restated by jdatcmd onto 88e1678c: 10069 + 32 (this branch's tests) = 10101.
+# restated by jdatcmd onto 6f9a3d5b: 10101 + 5 (this branch's tests) = 10106.
+# restated by jdatcmd onto 16e2da71: 10106 + 20 (this branch's tests) = 10126.
+# restated by jdatcmd onto a374fba5: 10126 + 1 (this branch's tests) = 10127.
+# restated by jdatcmd onto 4566458c: 10127 + 6 (this branch's tests) = 10133.
+# restated by jdatcmd onto c91959b8: 10133 + 23 (this branch's tests) = 10156.
+cluster_tests 10156

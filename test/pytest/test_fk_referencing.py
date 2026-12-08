@@ -9,6 +9,11 @@ referenced table to columnar. Only the REFERENCED side is refused: a columnar ta
 reference a heap table, and the controls hold everything else steady -- other
 constraints, heap-to-heap keys, conversions of an unreferenced table, of the
 referencing side, back to heap, and of the referenced table to a row store.
+
+The tests from `test_an_update_of_a_committed_columnar_referencing_row` on hold an
+UPDATE of a columnar row that references a heap parent (#2450): from PG 17 every one
+failed with 0A000, because core asks the slot whether this transaction inserted the old
+row. Each arm runs against a heap child too, and names both answers.
 """
 import psycopg
 
@@ -167,3 +172,209 @@ def test_a_partitioned_referenced_parent(pgc_conn, expect):
         expect.text(_has(_err(conn, "ALTER TABLE fk_free SET ACCESS METHOD pgcolumnar"),
                          "cannot change access method of a partitioned table"), "yes",
                     "before 17, core refuses this for every partitioned table")
+
+
+# --- updating a columnar row that references a heap parent (#2450) ---------------
+#
+# On an UPDATE of a referencing row, core queues the foreign-key check when the key
+# changed, or when this transaction (or a subtransaction of it) inserted the OLD row
+# (RI_FKey_fk_upd_check_required): the UPDATE makes the INSERT's own check skip the
+# row. From 17 core asks the slot, slot_is_current_xact_tuple, and the columnar
+# slot inherited the virtual slot's error, so every UPDATE of a columnar table with
+# a foreign key failed with 0A000. 15 and 16 read xmin through getsysattr.
+#
+# Every arm runs against a heap child and a columnar child, each with a heap parent
+# of its own, in one session, and the expected value names both: the heap half is
+# the premise that the observable distinguishes something on this major. Whether
+# the check was queued is read as the scans of the parent this transaction made
+# during the UPDATE, from pg_stat_xact_user_tables: the check is a query against
+# the parent and nothing else in these transactions reads it.
+
+_RI_SCANS = ("SELECT seq_scan + coalesce(idx_scan, 0) FROM pg_stat_xact_user_tables "
+             "WHERE relid = '@P@'::regclass")
+_RI_ROW = "SELECT id || ':' || coalesce(pid::text, 'null')"
+_RI_NOSEQ = ["SET LOCAL enable_seqscan = off", "SET LOCAL enable_bitmapscan = off"]
+
+
+def _ri_named(am, sql):
+    """sql with @P@ the parent, @C@ the child, @D@ the deferred, @K@ the cascading,
+    @N@ the set-null and @T@ the partitioned child, and @G@ the deferred child whose
+    AFTER INSERT trigger updates the new row, all named for am."""
+    for k in "PCDKNTG":
+        sql = sql.replace(f"@{k}@", f"ri_{k.lower()}_{am}")
+    return sql
+
+
+def _ri_script(conn, am, stmts):
+    """Run stmts in order; -> the last result's first value as text, or the SQLSTATE
+    of the first statement that fails. The marker "before" reads the parent's scans,
+    and the marker "scans" yields ok:N, N the parent's scans since "before"."""
+    before = None
+    last = None
+    try:
+        with conn.cursor() as cur:
+            for st in stmts:
+                if st == "before":
+                    cur.execute(_ri_named(am, _RI_SCANS))
+                    before = cur.fetchone()[0]
+                elif st == "scans":
+                    cur.execute(_ri_named(am, _RI_SCANS))
+                    last = f"ok:{cur.fetchone()[0] - before}"
+                else:
+                    cur.execute(_ri_named(am, st))
+                    if cur.description:
+                        last = str(cur.fetchone()[0])
+        return last
+    except psycopg.Error as exc:
+        if conn.closed or conn.broken:
+            return f"connection lost: {exc}"
+        state = exc.sqlstate or f"no sqlstate ({exc})"
+        with conn.cursor() as cur:
+            cur.execute("ROLLBACK")
+        return state
+
+
+def _ri_both(conn, stmts):
+    return f"heap={_ri_script(conn, 'heap', stmts)} columnar={_ri_script(conn, 'pgcolumnar', stmts)}"
+
+
+def _ri_scans(conn, setup, update):
+    """In one transaction setup, then update -> 'heap=ok:N columnar=ok:N', N the parent
+    scans the update caused, or the SQLSTATE in place of ok:N."""
+    return _ri_both(conn, ["BEGIN", *setup, "before", update, "scans", "COMMIT"])
+
+
+def _ri_tables(conn):
+    for am in ("heap", "pgcolumnar"):
+        _run(conn,
+             f"CREATE TABLE ri_p_{am} (pid int PRIMARY KEY)",
+             f"INSERT INTO ri_p_{am} VALUES (1), (2), (5), (6), (7), (8)",
+             f"CREATE TABLE ri_c_{am} (id int, pid int REFERENCES ri_p_{am}, v int) USING {am}",
+             f"CREATE INDEX ON ri_c_{am} (id)",
+             f"INSERT INTO ri_c_{am} VALUES (1, 1, 0), (2, 1, 0), (3, 1, 0)",
+             f"CREATE TABLE ri_d_{am} (id int, pid int REFERENCES ri_p_{am} "
+             f"DEFERRABLE INITIALLY DEFERRED, v int) USING {am}",
+             f"CREATE TABLE ri_k_{am} (id int, pid int REFERENCES ri_p_{am} "
+             f"ON UPDATE CASCADE ON DELETE CASCADE, v int) USING {am}",
+             f"CREATE TABLE ri_n_{am} (id int, pid int REFERENCES ri_p_{am} "
+             f"ON UPDATE SET NULL ON DELETE SET NULL, v int) USING {am}",
+             f"INSERT INTO ri_k_{am} VALUES (1, 5, 0), (2, 6, 0)",
+             f"INSERT INTO ri_n_{am} VALUES (1, 7, 0), (2, 8, 0)",
+             f"CREATE TABLE ri_t_{am} (id int, pid int REFERENCES ri_p_{am}, v int) PARTITION BY RANGE (id)",
+             f"CREATE TABLE ri_t_{am}_1 PARTITION OF ri_t_{am} FOR VALUES FROM (0) TO (100) USING {am}",
+             f"INSERT INTO ri_t_{am} VALUES (1, 1, 0), (2, 1, 0)",
+             f"CREATE TABLE ri_g_{am} (id int, pid int REFERENCES ri_p_{am} "
+             f"DEFERRABLE INITIALLY DEFERRED, v int) USING {am}",
+             f"CREATE INDEX ON ri_g_{am} (id)",
+             f"CREATE FUNCTION ri_g_bump_{am}() RETURNS trigger LANGUAGE plpgsql "
+             f"SET enable_seqscan = off SET enable_bitmapscan = off "
+             f"AS $$ BEGIN UPDATE ri_g_{am} SET v = 1 WHERE id = NEW.id; RETURN NULL; END $$",
+             f"CREATE TRIGGER ri_g_bump AFTER INSERT ON ri_g_{am} "
+             f"FOR EACH ROW EXECUTE FUNCTION ri_g_bump_{am}()")
+
+
+def test_an_update_of_a_committed_columnar_referencing_row(pgc_conn, expect):
+    """A committed row: the check is queued only when the key changes (#2450)."""
+    conn = pgc_conn
+    _ri_tables(conn)
+    expect.text(_ri_scans(conn, [], "UPDATE @C@ SET v = v + 1 WHERE id = 1"), "heap=ok:0 columnar=ok:0",
+                "an UPDATE of a non-key column of a committed columnar row runs no foreign-key check, as heap")
+    expect.text(_ri_scans(conn, [], "UPDATE @C@ SET pid = 2 WHERE id = 2"), "heap=ok:1 columnar=ok:1",
+                "an UPDATE of the key column to a present parent runs the check and succeeds, as heap")
+    expect.text(_ri_scans(conn, [], "UPDATE @C@ SET pid = 99 WHERE id = 3"), "heap=23503 columnar=23503",
+                "an UPDATE of the key column to a missing parent fails with 23503, as heap")
+    expect.text(_ri_scans(conn, _RI_NOSEQ, "UPDATE @C@ SET v = v + 1 WHERE id = 1"), "heap=ok:0 columnar=ok:0",
+                "a committed row updated through an index scan with its key unchanged is not checked, as heap")
+
+
+def test_an_update_of_a_columnar_row_this_transaction_inserted(pgc_conn, expect):
+    """The arms the answer decides: the key is unchanged in each, so only "did this
+    transaction, or a subtransaction of it, insert the old row" queues the check."""
+    conn = pgc_conn
+    _ri_tables(conn)
+    expect.text(_ri_scans(conn, ["INSERT INTO @C@ VALUES (10, 1, 0)"], "UPDATE @C@ SET v = v + 1 WHERE id = 10"),
+                "heap=ok:1 columnar=ok:1",
+                "a row this transaction inserted is checked again when updated with its key unchanged, as heap")
+    expect.text(_ri_scans(conn, ["SAVEPOINT s", "INSERT INTO @C@ VALUES (11, 1, 0)"],
+                          "UPDATE @C@ SET v = v + 1 WHERE id = 11"),
+                "heap=ok:1 columnar=ok:1",
+                "a row an open subtransaction inserted is checked again when updated with its key unchanged, "
+                "as heap")
+    expect.text(_ri_scans(conn, ["SAVEPOINT s", "INSERT INTO @C@ VALUES (12, 1, 0)", "RELEASE s", "SAVEPOINT t"],
+                          "UPDATE @C@ SET v = v + 1 WHERE id = 12"),
+                "heap=ok:1 columnar=ok:1",
+                "a row a released subtransaction inserted is checked again when updated in a later one, as heap")
+    # Through an index scan the UPDATE finds the old row by a fetch by row number,
+    # which can read it from this transaction's write buffer: the scan does not flush
+    # the buffer before it reads.
+    expect.text(_ri_scans(conn, [*_RI_NOSEQ, "INSERT INTO @C@ VALUES (13, 1, 0)"],
+                          "UPDATE @C@ SET v = v + 1 WHERE id = 13"),
+                "heap=ok:1 columnar=ok:1",
+                "a row this transaction inserted, updated through an index scan, is checked again, as heap")
+
+
+def test_a_deferred_key_rejects_an_updated_orphan(pgc_conn, expect):
+    """What a wrong "no" costs, without a counter: a deferred key's INSERT check skips a
+    row the transaction has since updated, so without the UPDATE's check the orphan
+    commits (#2450)."""
+    conn = pgc_conn
+    _ri_tables(conn)
+
+    def orphans(stmts):
+        return (f"{_ri_both(conn, stmts)}|{_one(conn, 'SELECT count(*) FROM ri_d_heap')}"
+                f"|{_one(conn, 'SELECT count(*) FROM ri_d_pgcolumnar')}")
+    expect.text(orphans(["BEGIN", "INSERT INTO @D@ VALUES (1, 99, 0)", "UPDATE @D@ SET v = 1", "COMMIT"]),
+                "heap=23503 columnar=23503|0|0",
+                "a deferred key rejects at commit an orphan this transaction inserted then updated, as heap")
+    expect.text(orphans(["BEGIN", "SAVEPOINT s", "INSERT INTO @D@ VALUES (2, 99, 0)", "UPDATE @D@ SET v = 1",
+                         "RELEASE s", "COMMIT"]),
+                "heap=23503 columnar=23503|0|0",
+                "a deferred key rejects at commit an orphan a subtransaction inserted then updated, as heap")
+
+
+def test_a_deferred_key_rejects_an_orphan_its_own_trigger_updated(pgc_conn, expect):
+    """The row an AFTER INSERT trigger updates is still in its statement's write buffer
+    when the trigger's index scan fetches it (#2451 review): the statement flushes at
+    its end, after its row triggers. The UPDATE flushes it before core fetches the old
+    row for the foreign-key question, so the answer comes from the row's group."""
+    conn = pgc_conn
+    _ri_tables(conn)
+    expect.text(f"{_ri_both(conn, ['BEGIN', 'INSERT INTO @G@ VALUES (1, 99, 0)', 'COMMIT'])}"
+                f"|{_one(conn, 'SELECT count(*) FROM ri_g_heap')}"
+                f"|{_one(conn, 'SELECT count(*) FROM ri_g_pgcolumnar')}",
+                "heap=23503 columnar=23503|0|0",
+                "a deferred key rejects at commit an orphan its own AFTER INSERT trigger updated through an "
+                "index scan, as heap")
+
+
+def test_referential_actions_from_a_heap_parent_into_a_columnar_child(pgc_conn, expect):
+    """A cascaded UPDATE is an UPDATE of the child and asks the same question; SET NULL
+    and DELETE do not reach it (a null key needs no check), so they are the controls.
+    Each reads only the row its own action touched (#2450)."""
+    conn = pgc_conn
+    _ri_tables(conn)
+    expect.text(_ri_both(conn, ["UPDATE @P@ SET pid = 50 WHERE pid = 5", f"{_RI_ROW} FROM @K@ WHERE id = 1"]),
+                "heap=1:50 columnar=1:50",
+                "ON UPDATE CASCADE from a heap parent rewrites the columnar child's key, as heap")
+    expect.text(_ri_both(conn, ["DELETE FROM @P@ WHERE pid = 6", "SELECT count(*) FROM @K@ WHERE id = 2"]),
+                "heap=0 columnar=0",
+                "ON DELETE CASCADE from a heap parent deletes the columnar child's row, as heap")
+    expect.text(_ri_both(conn, ["UPDATE @P@ SET pid = 70 WHERE pid = 7", f"{_RI_ROW} FROM @N@ WHERE id = 1"]),
+                "heap=1:null columnar=1:null",
+                "ON UPDATE SET NULL from a heap parent nulls the columnar child's key, as heap")
+    expect.text(_ri_both(conn, ["DELETE FROM @P@ WHERE pid = 8", f"{_RI_ROW} FROM @N@ WHERE id = 2"]),
+                "heap=2:null columnar=2:null",
+                "ON DELETE SET NULL from a heap parent nulls the columnar child's key, as heap")
+
+
+def test_a_columnar_partition_of_a_partitioned_referencing_table(pgc_conn, expect):
+    """The check is the partition's, and the partition is columnar (#2450)."""
+    conn = pgc_conn
+    _ri_tables(conn)
+    expect.text(_ri_scans(conn, [], "UPDATE @T@ SET v = v + 1 WHERE id = 1"), "heap=ok:0 columnar=ok:0",
+                "a non-key UPDATE of a committed row in a columnar partition runs no check, as heap")
+    expect.text(_ri_scans(conn, ["INSERT INTO @T@ VALUES (10, 1, 0)"], "UPDATE @T@ SET v = v + 1 WHERE id = 10"),
+                "heap=ok:1 columnar=ok:1",
+                "a row this transaction inserted into a columnar partition is checked again, as heap")
+    expect.text(_ri_scans(conn, [], "UPDATE @T@ SET pid = 99 WHERE id = 2"), "heap=23503 columnar=23503",
+                "an UPDATE of a columnar partition's key to a missing parent fails with 23503, as heap")

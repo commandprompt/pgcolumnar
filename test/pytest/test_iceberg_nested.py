@@ -778,7 +778,9 @@ def nest(pgc_cluster, server_dir):
                     break
                 time.sleep(0.1)
             put(REST[0], str(out.read_text(errors="replace").count("READY")), "1")
-            allow = ("SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1'",)
+            # a local metadata-location from a catalog needs the opt-in (#2435)
+            allow = ("SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1'",
+                     "SET pgcolumnar.iceberg_rest_allow_local_metadata = on")
             put(REST[1], _rows(dsn, f"SELECT string_agg({THREE}, ' | ' ORDER BY id) FROM pgcolumnar.iceberg_rest_scan("
                                     f"'http://127.0.0.1:{port}', 'db', 'nested') AS t(id bigint, st sfull, li int[], mp kv[])",
                                allow), THREE_WANT)

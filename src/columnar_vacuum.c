@@ -4002,7 +4002,6 @@ static int64
 pgcolumnar_do_end_truncation(Relation rel)
 {
 	uint64		base = PgColumnarStorageId(rel);
-	TransactionId oldestXmin = PgColumnarOldestXmin(rel);
 	List	   *storages = pgcolumnar_end_truncation_storages(base);
 	ListCell   *lc;
 	uint64		liveEnd = COLUMNAR_FIRST_LOGICAL_OFFSET;
@@ -4011,6 +4010,7 @@ pgcolumnar_do_end_truncation(Relation rel)
 	Snapshot	snap;
 	BlockNumber oldnblocks;
 	BlockNumber truncBlock;
+	FullTransactionId newestFreedXid = InvalidFullTransactionId;
 
 	PgColumnarReadMetapage(rel, &meta);
 	highwater = meta.reservedOffset;
@@ -4054,11 +4054,26 @@ pgcolumnar_do_end_truncation(Relation rel)
 	if (truncBlock >= oldnblocks)
 		return 0;				/* no trailing blocks to reclaim */
 
-	/* the trailing region must be entirely behind the oldest-xmin horizon */
+	/*
+	 * The trailing region must be entirely behind the horizon. The call before
+	 * the checks is not for its value: it brings this backend's horizon up to
+	 * date, which their GlobalVisCheckRemovableFullXid relies on, as btree's
+	 * recycling does (nbtpage.c, _bt_pendingfsm_finalize).
+	 */
+	(void) PgColumnarOldestXmin(rel);
 	foreach(lc, storages)
-		if (!PgColumnarTrailingFreeSpaceSafe(*(uint64 *) lfirst(lc), liveEnd,
-										   oldestXmin))
+		if (!PgColumnarTrailingFreeSpaceSafe(rel, *(uint64 *) lfirst(lc), liveEnd,
+										   &newestFreedXid))
 			return 0;			/* a recent retirement is in the tail; retry later */
+
+	/*
+	 * That horizon is the primary's only. The next append writes new groups at
+	 * the offsets dropped here, so a standby snapshot that still sees a retired
+	 * group in the tail must be cancelled first, as on reuse (#2440). The
+	 * truncate's AccessExclusiveLock reaches only standby sessions that already
+	 * hold a lock on the table.
+	 */
+	PgColumnarLogReuseConflict(rel, newestFreedXid, truncBlock);
 
 	/* drop the trailing free ranges, shrink the file, THEN lower the highwater */
 	foreach(lc, storages)
