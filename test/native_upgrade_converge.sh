@@ -379,6 +379,50 @@ win_dml="$(P -d "$WIN" -v ON_ERROR_STOP=1 -c "DELETE FROM w2 WHERE id = 1;" -c "
 	-c "UPDATE w2 SET v = 5 WHERE id = 3;" >/dev/null 2>&1 && echo ok || echo failed)"
 check "in the window, two DELETEs and an UPDATE in one row group work" \
 	"$win_dml|$(P -d "$WIN" -c "SELECT count(*) || '|' || sum(v) FROM w2;" 2>&1)" "ok|2998|5"
+# #2095 step 4 review, findings 3 and 6: row locks in the window. The previous release's
+# catalog has no row_lock_record or row_forward, so a non-key UPDATE cannot carry a
+# KeyShare lock to the new version (finding 3), and a locker reads the kind of a flushed
+# mark from a delete_vector row without the kind column (finding 6).
+win_state() {
+	local out
+	out="$(P -d "$WIN" -v VERBOSITY=sqlstate -c "$1" 2>&1)"
+	if grep -q '^ERROR' <<<"$out"; then sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1; else echo ok; fi
+}
+# -> "D:<D's DELETE>|<row 5's count>": L holds FOR KEY SHARE on row 5 for 6 s, W's non-key
+# UPDATE of row 5 commits, then D deletes row 5 under a 2 s lock timeout
+win_k1() {
+	local t="$1" am="$2" d hold
+	P -d "$WIN" -c "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;" >/dev/null
+	P -d "$WIN" -c "INSERT INTO $t SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
+	P -d "$WIN" -c "BEGIN; SELECT v FROM $t WHERE id = 5 FOR KEY SHARE; SELECT pg_sleep(6); COMMIT;" >/dev/null 2>&1 &
+	hold=$!
+	sleep 1
+	P -d "$WIN" -c "SET lock_timeout = '3s'; UPDATE $t SET v = 7 WHERE id = 5;" >/dev/null 2>&1
+	d="$(win_state "SET lock_timeout = '2s'; DELETE FROM $t WHERE id = 5;")"
+	wait "$hold"
+	echo "D:$d|$(P -d "$WIN" -c "SELECT count(*) FROM $t WHERE id = 5;")"
+}
+check "heap control: in the window, a DELETE waits for a FOR KEY SHARE that a committed non-key UPDATE carried to the row, and gets 55P03 at its lock timeout" \
+	"$(win_k1 wk_h heap)" "D:55P03|1"
+check "in the window, a DELETE waits for a FOR KEY SHARE that a committed non-key UPDATE carried to the row, and gets 55P03 at its lock timeout" \
+	"$(win_k1 wk_p pgcolumnar)" "D:55P03|1"
+pgc_crash_count() { grep -c 'terminated by signal' "$PGC_LOGFILE" 2>/dev/null || true; }
+# -> "L:<L's FOR KEY SHARE>|crashes:<new server crashes>": W's open DELETE of row 10 is
+# flushed by its second statement, then L locks row 10 under a 2 s lock timeout
+win_kind_lock() {
+	local before l hold
+	before="$(pgc_crash_count)"
+	P -d "$WIN" -c "CREATE TABLE wl (id int, v int) USING pgcolumnar;" >/dev/null
+	P -d "$WIN" -c "INSERT INTO wl SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
+	P -d "$WIN" -c "BEGIN; DELETE FROM wl WHERE id = 10; SELECT count(*) FROM wl; SELECT pg_sleep(5); ROLLBACK;" >/dev/null 2>&1 &
+	hold=$!
+	sleep 1
+	l="$(win_state "SET lock_timeout = '2s'; SELECT v FROM wl WHERE id = 10 FOR KEY SHARE;")"
+	wait "$hold"
+	echo "L:$l|crashes:$(( $(pgc_crash_count) - before ))"
+}
+check "in the window, FOR KEY SHARE on a row an open DELETE marked reads the flushed mark without crashing, and gets 55P03 at its lock timeout" \
+	"$(win_kind_lock)" "L:55P03|crashes:0"
 
 P -d "$WIN" -c "ALTER EXTENSION pgcolumnar UPDATE;" >/dev/null
 check "after ALTER EXTENSION UPDATE, the same rows are there" "$(win_rows)" "13334|133346667"
