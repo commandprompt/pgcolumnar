@@ -506,6 +506,53 @@ def _k1ks(dsn, t, am, end, ups):
             conn.close()
 
 
+def _k1mid(dsn, t, am):
+    """K1' while the updating statement still runs (step 4c), as the shell's k1mid
+    -> "<b's wait>|<a's wait>|<a's outcome>|<row 1>" """
+    _fresh(dsn, t, am)
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        conn.execute("""CREATE OR REPLACE FUNCTION rl_gate77() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN PERFORM pg_advisory_lock_shared(77); PERFORM pg_advisory_unlock_shared(77); RETURN NULL; END $$""")
+        conn.execute(f"CREATE TRIGGER {t}_g AFTER UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION rl_gate77()")
+    a = psycopg.connect(dsn, autocommit=True)
+    b = psycopg.connect(dsn, autocommit=True)
+    c = psycopg.connect(dsn, autocommit=True)
+    watch = psycopg.connect(dsn, autocommit=True)
+    th = threading.Thread(target=lambda: None)
+    try:
+        for s in (a, b, c):
+            s.execute("SET statement_timeout = '30s'")
+        a.execute("SELECT pg_advisory_lock(77)")
+        c.execute("BEGIN")
+        gotc = {}
+        thc = _run_a(c, f"UPDATE {t} SET v = 5 WHERE id = 1", gotc)
+        for _ in range(200):
+            if watch.execute("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' AND NOT granted",
+                             (c.info.backend_pid,)).fetchone()[0] == 1:
+                break
+            time.sleep(0.05)
+        b.execute("BEGIN")
+        gotb = {}
+        thb = _run_a(b, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", gotb)
+        lw = _watch(watch, b.info.backend_pid, thb)
+        a.execute("SELECT pg_advisory_unlock(77)")
+        thc.join(60)
+        thb.join(60)
+        c.execute("COMMIT")
+        got = {}
+        th = _run_a(a, f"DELETE FROM {t} WHERE id = 1", got)
+        w = _watch(watch, a.info.backend_pid, th)
+        b.execute("COMMIT")
+        th.join(60)
+        if th.is_alive():
+            watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
+            w += ",a never finished"
+        return f"{lw}|{w}|{got.get('a', 'no outcome')}|{_read(dsn, ROW1.format(t=t))}"
+    finally:
+        for conn in ((a, b, c, watch) if not th.is_alive() else (b, c, watch)):
+            conn.close()
+
+
 def _rw(dsn, t, am, fn="rl_rewrite"):
     """-> "<groups the rewrite did, or its SQLSTATE>|<a's wait>|<a's outcome>|<row 1>"; with rl_recluster
     the first part reads "skipped" when it returned and row 1 kept its row number"""
@@ -626,6 +673,8 @@ def rl(pgc_cluster):
             for am in ("heap", "pgcolumnar"):
                 r[("k1ks", i, am)] = _k1ks(dsn, f"q{i}_{am[0]}", am, end, ups)
         for am in ("heap", "pgcolumnar"):
+            r[("k1mid", am)] = _k1mid(dsn, f"m_{am[0]}", am)
+        for am in ("heap", "pgcolumnar"):
             r[("rw", am)] = _rw(dsn, f"rw_{am[0]}", am)
             r[("rc", am)] = _rw(dsn, f"rc_{am[0]}", am, "rl_recluster")
             r[("queue", am)] = _queue(dsn, am)
@@ -675,6 +724,16 @@ def test_k1_ks_heap_control(rl, expect, i):
 @pytest.mark.parametrize("i", range(3), ids=["idle", "prepared", "two_updates"])
 def test_k1_ks(rl, expect, i):
     expect.text(rl[("k1ks", i, "pgcolumnar")], K1KS_EXPECT, K1KS[i][2])
+
+
+def test_k1_mid_heap_control(rl, expect):
+    expect.text(rl[("k1mid", "heap")], K1KS_EXPECT,
+                "heap control: a DELETE of a row's new version waits for a FOR KEY SHARE taken on the old one while the updating statement still ran")
+
+
+def test_k1_mid(rl, expect):
+    expect.text(rl[("k1mid", "pgcolumnar")], K1KS_EXPECT,
+                "a DELETE of a row's new version waits for a FOR KEY SHARE taken on the old one while the updating statement still ran")
 
 
 def test_k1_late_idle_heap_control(rl, expect):

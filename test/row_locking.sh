@@ -465,6 +465,47 @@ for spec in "idle 1:a DELETE of a row's new version waits for a FOR KEY SHARE ta
 	N=$((N + 1)); check "heap control: $nm" "$(k1ks heap ${sp% *} ${sp#* })" "$K1KS_EXPECT"
 	N=$((N + 1)); check "$nm" "$(k1ks pgcolumnar ${sp% *} ${sp#* })" "$K1KS_EXPECT"
 done
+# K1' while the updating statement still runs (step 4c): c's AFTER UPDATE trigger waits on
+# advisory lock 77, which a holds, so c's mark and pointer are in the shared table only, not
+# yet flushed. b takes FOR KEY SHARE on the old version then, after c's capture.
+k1mid() {	# k1mid AM -> "<b's wait>|<a's wait>|<a's outcome>|<row 1>"
+	local am="$1" t lw w out i
+	t="m${N}_${am:0:1}"
+	fresh "$t" "$am"
+	psql_run "CREATE OR REPLACE FUNCTION rl_gate77() RETURNS trigger LANGUAGE plpgsql AS \$\$
+	          BEGIN PERFORM pg_advisory_lock_shared(77); PERFORM pg_advisory_unlock_shared(77); RETURN NULL; END \$\$;
+	          CREATE TRIGGER ${t}_g AFTER UPDATE ON $t FOR EACH ROW EXECUTE FUNCTION rl_gate77();" >/dev/null
+	send a "SELECT pg_advisory_lock(77);"
+	sess_sync a "kma$N" >/dev/null
+	send c "BEGIN; UPDATE $t SET v = 5 WHERE id = 1;"
+	for i in $(seq 1 200); do
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		        WHERE s.application_name = 'rl_c' AND l.locktype = 'advisory' AND NOT l.granted")" = 1 ] && break
+		sleep 0.05
+	done
+	send b "\\echo <<kmb$N>>"
+	send b "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	send b "\\echo <<kmbd$N>>"
+	lw="$(observe b "kmbd$N")"
+	send a "SELECT pg_advisory_unlock(77);"
+	sess_sync a "kmau$N" >/dev/null
+	sess_sync c "kmc$N" >/dev/null
+	send c "COMMIT;"
+	sess_sync c "kmce$N" >/dev/null
+	sess_sync b "kmbs$N" >/dev/null
+	send a "\\echo <<kmx$N>>"
+	send a "DELETE FROM $t WHERE id = 1;"
+	send a "\\echo <<kmxd$N>>"
+	w="$(observe a "kmxd$N")"
+	send b "COMMIT;"
+	sess_sync b "kmbe$N" >/dev/null
+	[ "$(sess_sync a "kmxe$N")" = yes ] || w="$w,a never finished"
+	out="$(since a "kmx$N")"
+	out="${out%%$'\n'*}"
+	echo "$lw|$w|$out|$(q "$(printf "$ROW1" "$t")")"
+}
+N=$((N + 1)); check "heap control: a DELETE of a row's new version waits for a FOR KEY SHARE taken on the old one while the updating statement still ran" "$(k1mid heap)" "$K1KS_EXPECT"
+N=$((N + 1)); check "a DELETE of a row's new version waits for a FOR KEY SHARE taken on the old one while the updating statement still ran" "$(k1mid pgcolumnar)" "$K1KS_EXPECT"
 N=$((N + 1)); check "heap control: a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and sits idle in its transaction" "$(k1late heap idle)" "none|waits|23503|1:5|1"
 N=$((N + 1)); check "a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and sits idle in its transaction" "$(k1late pgcolumnar idle)" "none|waits|23503|1:5|1"
 N=$((N + 1)); check "heap control: a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and is prepared" "$(k1late heap prepared)" "none|waits|23503|1:5|1"
