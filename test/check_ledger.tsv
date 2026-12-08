@@ -1762,6 +1762,7 @@ current_of	current_of	premise: another session's pgcolumnar.compact_rewrite runs
 current_of	current_of	premise: another session's pgcolumnar.recluster runs beside the open cursor without waiting, and rewrites	15;16;17;18;19	never	-
 current_of	current_of	premise: at REPEATABLE READ too, another session's pgcolumnar.compact_rewrite runs beside the open cursor and rewrites	15;16;17;18;19	never	-
 current_of	current_of	premise: at REPEATABLE READ too, another session's pgcolumnar.recluster runs beside the open cursor and rewrites	15;16;17;18;19	never	-
+current_of	current_of	premise: autovacuum is off on the heap control h, so only this file's statements change its pages (#2453)	15;16;17;18;19	never	-
 current_of	current_of	premise: on heap, a cursor over a TID range, after 3 rows, updates exactly the row last fetched	15;16;17;18;19	never	-
 current_of	current_of	premise: on heap, a positioned DELETE after a positioned UPDATE at one position deletes the new version	15;16;17;18;19	never	-
 current_of	current_of	premise: on heap, a second UPDATE ... WHERE CURRENT OF at one position changes the new version again	15;16;17;18;19	never	-
