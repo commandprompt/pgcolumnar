@@ -12084,6 +12084,15 @@ recovery_minimal_wal	recovery_minimal_wal	and the columnar table holds what its 
 recovery_minimal_wal	recovery_minimal_wal	premise: the cluster runs at wal_level=minimal	15;16;17;18;19	never	-
 replication	replication	a physical backup alone preserves the projections, unlike pg_dump (#266)	15;16;17;18;19	never	-
 replication	replication	a physical slot exists to hold WAL for the standby	15;16;17;18;19	never	-
+replication	replication	a standby READ COMMITTED cursor declared before two reusing rewrites fetches its old rows or gets 40001	15;16;17;18;19	2026-12-07	columnar_storage.c: PgColumnarLogReuseConflict writes no record (if (true || ...));columnar_storage.c: the conflict horizon is freed_xid - 1;columnar_storage.c: the conflict record keyed to database 1 (template1);the code before #2440: a reused or end-truncated range logs no conflict horizon
+replication	replication	a standby REPEATABLE READ snapshot older than two reusing rewrites reads its old rows or gets 40001 (int columns)	15;16;17;18;19	2026-12-07	columnar_storage.c: PgColumnarLogReuseConflict writes no record (if (true || ...));columnar_storage.c: the conflict horizon is freed_xid - 1;columnar_storage.c: the conflict record keyed to database 1 (template1);the code before #2440: a reused or end-truncated range logs no conflict horizon
+replication	replication	a standby snapshot older than two reusing rewrites decodes its old text rows or gets 40001 (compression lz4)	15;16;17;18;19	2026-12-07	columnar_storage.c: PgColumnarLogReuseConflict writes no record (if (true || ...));columnar_storage.c: the conflict horizon is freed_xid - 1;columnar_storage.c: the conflict record keyed to database 1 (template1);the code before #2440: a reused or end-truncated range logs no conflict horizon
+replication	replication	a standby snapshot older than two reusing rewrites decodes its old text rows or gets 40001 (compression none)	15;16;17;18;19	2026-12-07	columnar_storage.c: PgColumnarLogReuseConflict writes no record (if (true || ...));columnar_storage.c: the conflict horizon is freed_xid - 1;columnar_storage.c: the conflict record keyed to database 1 (template1);the code before #2440: a reused or end-truncated range logs no conflict horizon
+replication	replication	a standby snapshot older than two reusing rewrites decodes its old text rows or gets 40001 (compression pglz)	15;16;17;18;19	2026-12-07	columnar_storage.c: PgColumnarLogReuseConflict writes no record (if (true || ...));columnar_storage.c: the conflict horizon is freed_xid - 1;columnar_storage.c: the conflict record keyed to database 1 (template1);the code before #2440: a reused or end-truncated range logs no conflict horizon
+replication	replication	a standby snapshot older than two reusing rewrites decodes its old text rows or gets 40001 (compression zstd)	15;16;17;18;19	2026-12-07	columnar_storage.c: PgColumnarLogReuseConflict writes no record (if (true || ...));columnar_storage.c: the conflict horizon is freed_xid - 1;columnar_storage.c: the conflict record keyed to database 1 (template1);the code before #2440: a reused or end-truncated range logs no conflict horizon
+replication	replication	a standby snapshot taken after the freeing rewrite replayed is not cancelled by the reuse	15;16;17;18;19	2026-12-07	columnar_storage.c: the conflict horizon is freed_xid + 1
+replication	replication	a standby snapshot taken through another table before an end truncation and an append reads its old rows or gets 40001	15;16;17;18;19	2026-12-07	columnar_storage.c: PgColumnarLogReuseConflict writes no record (if (true || ...));columnar_storage.c: the conflict record keyed to database 1 (template1);columnar_vacuum.c: end truncation logs no conflict horizon;the code before #2440: a reused or end-truncated range logs no conflict horizon
+replication	replication	a standby snapshot whose xmin is the freeing xid reads its old rows or gets 40001	15;16;17;18;19	2026-12-07	columnar_storage.c: PgColumnarLogReuseConflict writes no record (if (true || ...));columnar_storage.c: the conflict horizon is freed_xid - 1;columnar_storage.c: the conflict record keyed to database 1 (template1);the code before #2440: a reused or end-truncated range logs no conflict horizon
 replication	replication	a standby without pgcolumnar loaded still starts	15;16;17;18;19	never	-
 replication	replication	after resuming, the standby sees them	15;16;17;18;19	2026-10-16	columnar_storage.c: PgColumnarWriteLogicalData logs no data or gap page (if (false) for both RelationNeedsWAL)
 replication	replication	and a non-empty projection to compare against	15;16;17;18;19	never	-
@@ -12102,15 +12111,30 @@ replication	replication	compact replays identically	15;16;17;18;19	2026-10-16	co
 replication	replication	compact retired the 15 trailing row groups of t on the primary	15;16;17;18;19	2026-11-02	each compact and truncate called once, without pgc_retry_past_horizon (the code before the fix), a second session holding a snapshot across it (#1987)
 replication	replication	compact retired the fully deleted row group on the primary	15;16;17;18;19	2026-11-02	columnar_vacuum.c: compact retires no fully deleted row group (retired = 0);each compact and truncate called once, without pgc_retry_past_horizon (the code before the fix), a second session holding a snapshot across it (#1987)
 replication	replication	content still matches after the truncate record	15;16;17;18;19	2026-10-16	columnar_storage.c: PgColumnarWriteLogicalData logs no data or gap page (if (false) for both RelationNeedsWAL)
+replication	replication	heap control: a standby snapshot older than VACUUM and new rows reads its old rows or gets 40001	15;16;17;18;19	never	-
 replication	replication	insert, delete and update replay identically	15;16;17;18;19	2026-10-16	columnar_storage.c: PgColumnarWriteLogicalData logs no data or gap page (if (false) for both RelationNeedsWAL)
 replication	replication	it replayed columnar WAL past the primary's LSN without the module	15;16;17;18;19	never	-
+replication	replication	no standby backend was terminated by a signal in scenario 5	15;16;17;18;19	never	-
 replication	replication	pg_basebackup carried the projection catalog row, unlike pg_dump (#266)	15;16;17;18;19	never	-
 replication	replication	pg_basebackup produced a data directory	15;16;17;18;19	never	-
 replication	replication	premise: the primary wrote r2's second batch while the standby ran without the module	15;16;17;18;19	never	-
+replication	replication	premise: the second rewrite of rp_cur wrote into the range the first freed	15;16;17;18;19	never	-
+replication	replication	premise: the second rewrite of rp_hz wrote into the range the first freed	15;16;17;18;19	never	-
+replication	replication	premise: the second rewrite of rp_int wrote into the range the first freed	15;16;17;18;19	never	-
+replication	replication	premise: the second rewrite of rp_lz4 wrote into the range the first freed	15;16;17;18;19	never	-
+replication	replication	premise: the second rewrite of rp_new wrote into the range the first freed	15;16;17;18;19	never	-
+replication	replication	premise: the second rewrite of rp_none wrote into the range the first freed	15;16;17;18;19	never	-
+replication	replication	premise: the second rewrite of rp_ord wrote into the range the first freed	15;16;17;18;19	never	-
+replication	replication	premise: the second rewrite of rp_pglz wrote into the range the first freed	15;16;17;18;19	never	-
+replication	replication	premise: the second rewrite of rp_zstd wrote into the range the first freed	15;16;17;18;19	never	-
+replication	replication	premise: the standby snapshot's xmin is the freeing rewrite's xid	15;16;17;18;19	never	-
 replication	replication	premise: the standby's feedback reaches the primary through its walsender, with no slot	15;16;17;18;19	never	-
 replication	replication	premise: the standby's feedback reaches the primary through slot pgc_standby	15;16;17;18;19	never	-
 replication	replication	premise: truncate is held while the standby snapshot is open, through the slot	15;16;17;18;19	never	-
 replication	replication	premise: truncate is held while the standby snapshot is open, through the walsender	15;16;17;18;19	never	-
+replication	replication	premise: truncate shrank rp_tr and the append wrote a group where the dropped tail began	15;16;17;18;19	never	-
+replication	replication	premise: with feedback on, the second rewrite of rp_fb did not write into the freed range	15;16;17;18;19	never	-
+replication	replication	premise: with feedback on, the standby snapshot holds the primary's horizon through slot pgc_standby	15;16;17;18;19	never	-
 replication	replication	streaming replay carried a projection created after the backup	15;16;17;18;19	never	-
 replication	replication	the base backup carried the initial rows	15;16;17;18;19	never	-
 replication	replication	the horizon helper counts a replication slot that holds a standby's xmin	15;16;17;18;19	2026-11-04	test/lib.sh: pgc_freed_range_blockers counts only replication slots in the current database (#1999)
@@ -12125,6 +12149,7 @@ replication	replication	the second base backup produced a data directory	15;16;1
 replication	replication	the standby accepts connections	15;16;17;18;19	never	-
 replication	replication	the standby is a different cluster from the primary	15;16;17;18;19	never	-
 replication	replication	the standby is in recovery	15;16;17;18;19	never	-
+replication	replication	the standby is still in recovery after scenario 5	15;16;17;18;19	never	-
 replication	replication	the standby is still in recovery after the truncate record	15;16;17;18;19	never	-
 replication	replication	the standby's main fork shrank to match the primary	15;16;17;18;19	2026-10-16	columnar_storage.c: PgColumnarTruncateMainFork emits no XLOG_SMGR_TRUNCATE record (if (false && needs_wal));columnar_storage.c: PgColumnarWriteLogicalData logs no data or gap page (if (false) for both RelationNeedsWAL)
 replication	replication	the truncate did not cost rows on the standby	15;16;17;18;19	never	-
@@ -12132,6 +12157,8 @@ replication	replication	truncate reclaims once the standby snapshot held through
 replication	replication	truncate reclaims once the standby snapshot held through the walsender ends	15;16;17;18;19	never	-
 replication	replication	vacuum replays identically	15;16;17;18;19	2026-10-16	columnar_storage.c: PgColumnarWriteLogicalData logs no data or gap page (if (false) for both RelationNeedsWAL)
 replication	replication	vacuum rewrote r into a new relfilenode on the primary	15;16;17;18;19	2026-10-16	columnar_vacuum.c: pgcolumnar_vacuum returns before rewriting
+replication	replication	while recovery waits to cancel an old standby snapshot, the snapshot still reads its old rows	15;16;17;18;19	2026-12-07	columnar_storage.c: PgColumnarLogReuseConflict writes no record (if (true || ...));columnar_storage.c: the conflict horizon is freed_xid - 1;columnar_storage.c: the conflict record keyed to database 1 (template1);columnar_write_state.c: the conflict record written after the reused range's data pages;the code before #2440: a reused or end-truncated range logs no conflict horizon
+replication	replication	with hot_standby_feedback on, the standby snapshot is not cancelled and reads its rows	15;16;17;18;19	never	-
 replication	replication	with replay paused the standby does NOT see the new rows	15;16;17;18;19	never	-
 replication	replication	with the module back, the replayed table reads correctly	15;16;17;18;19	2026-10-16	columnar_storage.c: PgColumnarWriteLogicalData logs no data or gap page (if (false) for both RelationNeedsWAL)
 replication	replication	with the same content the primary reads	15;16;17;18;19	never	-
@@ -14645,16 +14672,17 @@ wal_envelope	wal_envelope	envelope step present: flush	15;16;17;18;19	2026-10-20
 wal_envelope	wal_envelope	envelope step present: insert	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the truncate record written under RM_XLOG_ID
 wal_envelope	wal_envelope	envelope step present: trunc	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed
 wal_envelope	wal_envelope	every other WAL emitter is a core full-page-image helper	15;16;17;18;19	2026-10-20	a GenericXLogFinish emitter added
-wal_envelope	wal_envelope	exactly two direct XLogInserts in the tree, one per truncate site	15;16;17;18;19	2026-12-02	a third direct XLogInsert after the VM truncate's flush
+wal_envelope	wal_envelope	exactly three direct XLogInserts in the tree: one per truncate site and the reuse conflict record	15;16;17;18;19	2026-12-07	columnar_storage.c: a second btree XLogInsert in PgColumnarLogReuseConflict;the code before #2440: two direct XLogInserts and no PgColumnarLogReuseConflict
 wal_envelope	wal_envelope	no custom resource manager is registered	15;16;17;18;19	2026-10-20	a custom resource manager registered (RegisterCustomRmgr added)
 wal_envelope	wal_envelope	no fork mask other than the VM fork is used in the VM truncate	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed;the VM truncate record's flags set to SMGR_TRUNCATE_ALL
 wal_envelope	wal_envelope	no fork mask other than the heap fork is used here	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the truncate record's flags set to SMGR_TRUNCATE_ALL
-wal_envelope	wal_envelope	no rmgr id other than the smgr truncate is used	15;16;17;18;19	2026-10-20	the truncate record written under RM_XLOG_ID
+wal_envelope	wal_envelope	no rmgr id other than the smgr truncate and the btree reuse-page record is used	15;16;17;18;19	2026-12-07	columnar_storage.c: the conflict record written under RM_HEAP2_ID
 wal_envelope	wal_envelope	the VM truncate record covers the visibility-map fork only	15;16;17;18;19	2026-12-02	PgColumnarTruncateVMFork renamed;the VM truncate record's flags set to SMGR_TRUNCATE_ALL
 wal_envelope	wal_envelope	the WAL is flushed before the physical truncate	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the WAL flushed after the physical truncate
 wal_envelope	wal_envelope	the WAL record precedes the flush	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the truncate record written under RM_XLOG_ID
 wal_envelope	wal_envelope	the critical section ends last	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the critical section left before the delay is cleared
 wal_envelope	wal_envelope	the delay is cleared after the truncate	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the checkpoint delay cleared before the truncate
+wal_envelope	wal_envelope	the one btree record is XLOG_BTREE_REUSE_PAGE, in PgColumnarLogReuseConflict, with no block registered	15;16;17;18;19	2026-12-07	columnar_storage.c: a second btree XLogInsert in PgColumnarLogReuseConflict;columnar_storage.c: the btree record type XLOG_BTREE_DELETE, not XLOG_BTREE_REUSE_PAGE;columnar_storage.c: the conflict record written under RM_HEAP2_ID;the code before #2440: two direct XLogInserts and no PgColumnarLogReuseConflict
 wal_envelope	wal_envelope	the record is written inside the critical section	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the critical section entered after the record;the truncate record written under RM_XLOG_ID
 wal_envelope	wal_envelope	the truncate record covers the main fork only	15;16;17;18;19	2026-10-20	PgColumnarTruncateMainFork renamed;the truncate record's flags set to SMGR_TRUNCATE_ALL
 write_fsst_compressed	write_fsst_compressed	FSST is not chosen for text the codec compresses better alone	15;16;17;18;19	2026-10-19	FSST kept however the codec scores it, and the post-codec encoding choice (#1132) off by default

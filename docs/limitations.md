@@ -1561,6 +1561,15 @@ columnar table, unlogged or not (#2102).
   column names. After a restore, run `pgcolumnar.rebuild_projections()` to build
   the projections again from those declarations. A physical backup (`pg_basebackup`) copies the
   cluster bytewise and preserves them.
+- A query on a hot standby can be cancelled with SQLSTATE 40001,
+  `terminating connection due to conflict with recovery`, as a heap query can
+  after a prune (#2440). This happens when its snapshot is older than a rewrite on
+  the primary. A later rewrite, or the append after an end truncation, can write
+  into a row group's byte range that the old snapshot still sees. Recovery
+  first cancels that snapshot, after `max_standby_streaming_delay`. The snapshot
+  never reads the new bytes as if they were the old group. With
+  `hot_standby_feedback` on, the primary keeps the range until the standby's
+  snapshot ends, and nothing is cancelled.
 - Logical decoding reads the WAL records of heap tuples. Columnar data reaches
   WAL as full-page images, and those carry no tuple structure. Logical decoding
   therefore does not emit a change to a columnar table, and logical replication

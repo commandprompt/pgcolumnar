@@ -1170,6 +1170,15 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A hot standby no longer reads other rows, or fails to decode a row group, when a
+  rewrite on the primary reuses the byte range of a group that an older standby
+  snapshot still sees (#2440). Freed space was reused once the primary's own
+  horizon had passed the freeing transaction, and nothing told the standby. A
+  rewrite that reuses a range, and an end truncation, now WAL-log the freeing
+  transaction as a snapshot-conflict horizon first, so the standby cancels an
+  older query with SQLSTATE 40001 after `max_standby_streaming_delay`, as it does
+  after a heap prune. With `hot_standby_feedback` on, reuse waits for the standby
+  instead and nothing is cancelled.
 - An `UPDATE` of a row whose row group a concurrent rewrite, such as
   `compact_rewrite` or `recluster`, retired and committed fails with the
   retryable `40001` (`row group was compacted concurrently`) on a table with a

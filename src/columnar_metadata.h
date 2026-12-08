@@ -36,10 +36,12 @@ extern void PgColumnarRewriteTurnstileBeforeWrite(uint64 storageId, TimestampTz 
 extern void PgColumnarRewriteTurnstileAtXactEnd(void);
 
 extern bool PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
-									  TransactionId oldestXmin, uint64 *fileOffset);
+									  TransactionId oldestXmin, uint64 *fileOffset,
+									  TransactionId *freedXid);
 
 extern bool PgColumnarTrailingFreeSpaceSafe(uint64 storageId, uint64 liveEnd,
-										  TransactionId oldestXmin);
+										  TransactionId oldestXmin,
+										  TransactionId *newestFreedXid);
 
 extern void PgColumnarDeleteFreeSpaceAtOrAbove(uint64 storageId, uint64 liveEnd);
 
