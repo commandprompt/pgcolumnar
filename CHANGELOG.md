@@ -1191,6 +1191,13 @@ true until the next version shipped.
   with no check for interrupts: 22 million empty arrays peaked at 5.6 GB, and
   60 MB of zeros raised XX000. New suite `iceberg_hostile_metadata` and its
   pytest twin measure each against a control.
+- An `UPDATE` of a row whose row group a concurrent rewrite, such as
+  `compact_rewrite` or `recluster`, retired and committed fails with the
+  retryable `40001` (`row group was compacted concurrently`) on a table with a
+  unique index, as it does without one (#2441). It raised `23505`, which
+  applications treat as permanent: the new version's unique check met the
+  rewrite's copy of the key before the flush's check was reached. A rewrite still
+  open when the `UPDATE` reaches the row can still give `23505`.
 - An object-store endpoint that carries userinfo is refused without quoting it
   (#2424). The refusal used to quote the endpoint, password included, so a
   password in `AWS_ENDPOINT_URL`, the server's `endpoint` option or a catalog's

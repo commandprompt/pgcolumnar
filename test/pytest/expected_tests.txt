@@ -3242,6 +3242,7 @@ guard_tests 960
 # #2427 second review (jdatcmd): 10001 + 3 (the oversized-reply, same-session sticky-cleanup and unreachable-STS-at-expiry arms) = 10004.
 # restated by jdatcmd onto 9afdd9b6: 10004 + 0 (main's #2430 adds no test) = 10004.
 # restated by jdatcmd onto d7845a48: 10004 + 0 (main's #2432 adds no test) = 10004.
-# #2434 (OffgridwithJD), restated onto aafd278e: 10004 + 27 (test_iceberg_hostile_metadata.py, by collection) = 10031.
-# #2434 C1 (jdatcmd's review of #2438): 10031 + 5 (the default-refusal, two raised-setting, hint and superuser arms) = 10036.
-cluster_tests 10036
+# #2441 (OffgridwithJD), restated onto aafd278e: 10004 + 17 (test_moved_row_conflict.py's UPDATE and DELETE of a moved row, 40 -> 57) = 10021.
+# #2436 (jdatcmd): 10021 + 1 (the failed-listing arm of objstore_sts_renewal) = 10022.
+# restated by jdatcmd onto a6ec02fa: 10022 + 32 (this branch's tests) = 10054.
+cluster_tests 10054
