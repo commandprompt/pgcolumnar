@@ -62,6 +62,7 @@ typedef struct RowMarkEntry
 	RowMarkKey	key;
 	TransactionId xid;
 	uint8		kind;
+	uint64		forward;		/* the new version's row number, 0 until set (#2095, 4c) */
 } RowMarkEntry;
 
 typedef struct RowMarkShared
@@ -329,6 +330,7 @@ PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind)
 	}
 	e->xid = xid;
 	e->kind = kind;
+	e->forward = 0;
 	LWLockRelease(RowMarks->lock);
 
 	Locals[nLocals].storageId = storageId;
@@ -359,12 +361,13 @@ PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid)
 
 /*
  * PgColumnarRowMarkLookup
- *		The published mark of a row, if any: its xid and kind. The xid may have
- *		ended; the caller decides.
+ *		The published mark of a row, if any: its xid, its kind and, for an
+ *		UPDATE, the new version's row number once set (0 before). The xid may
+ *		have ended; the caller decides.
  */
 bool
 PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,
-						TransactionId *xid, uint8 *kind)
+						TransactionId *xid, uint8 *kind, uint64 *forward)
 {
 	RowMarkKey	key;
 	RowMarkEntry *e;
@@ -379,6 +382,37 @@ PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,
 	{
 		*xid = e->xid;
 		*kind = e->kind;
+		if (forward != NULL)
+			*forward = e->forward;
+		found = true;
+	}
+	LWLockRelease(RowMarks->lock);
+	return found;
+}
+
+/*
+ * PgColumnarRowMarkSetForward
+ *		Record the new version of a row this backend's UPDATE marked (#2095,
+ *		section 6). Set before the writer captures the old row's tag holders,
+ *		under the lock a locker reads with: a locker that reads the mark after
+ *		the capture finds the pointer. False when the mark is not published,
+ *		because the table was full and the mark went straight to the catalog.
+ */
+bool
+PgColumnarRowMarkSetForward(uint64 storageId, uint64 rowNumber, uint64 forward)
+{
+	RowMarkKey	key;
+	RowMarkEntry *e;
+	bool		found = false;
+
+	if (RowMarks == NULL)
+		return false;
+	row_mark_key(&key, storageId, rowNumber);
+	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
+	e = (RowMarkEntry *) hash_search(RowMarkTable, &key, HASH_FIND, NULL);
+	if (e != NULL && TransactionIdEquals(e->xid, GetCurrentTransactionIdIfAny()))
+	{
+		e->forward = forward;
 		found = true;
 	}
 	LWLockRelease(RowMarks->lock);

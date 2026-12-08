@@ -58,6 +58,18 @@ CREATE TABLE pgcolumnar.row_lock_record (
 CREATE UNIQUE INDEX row_lock_record_pkey
 	ON pgcolumnar.row_lock_record USING btree (storage_id, row_number);
 
+-- The forward pointer (#2095, section 6): for each row a non-key UPDATE deleted,
+-- its offset in the group and the new version's row number. One row per group
+-- per flush; a flush only appends.
+CREATE TABLE pgcolumnar.row_forward (
+	storage_id bigint NOT NULL,
+	group_number bigint NOT NULL,
+	offsets integer[] NOT NULL,
+	rows bigint[] NOT NULL
+);
+CREATE INDEX row_forward_idx
+	ON pgcolumnar.row_forward USING btree (storage_id, group_number);
+
 /* ---------------------------------------------------------------------------
  * pgcolumnar.options (spec 7.4)
  *

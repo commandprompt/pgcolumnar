@@ -182,6 +182,12 @@
 /* attribute numbers for columnar.delete_vector (spec 7.5) */
 #define Anum_delete_vector_storage_id 1
 #define Anum_delete_vector_group_number 2
+/* pgcolumnar.row_forward (#2095, step 4c): see PgColumnarRowForwardInsert */
+#define Natts_row_forward 4
+#define Anum_row_forward_storage_id 1
+#define Anum_row_forward_group_number 2
+#define Anum_row_forward_offsets 3
+#define Anum_row_forward_rows 4
 #define Anum_delete_vector_bitmap 3
 #define Anum_delete_vector_deleted_count 4
 #define Anum_delete_vector_updated 5
@@ -1110,6 +1116,9 @@ PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber)
 
 	delete_group_rows("delete_vector", "delete_vector_pkey", Anum_delete_vector_storage_id,
 					  Anum_delete_vector_group_number, storageId, groupNumber);
+	if (PgColumnarRowForwardPresent())
+		delete_group_rows("row_forward", "row_forward_idx", Anum_row_forward_storage_id,
+						  Anum_row_forward_group_number, storageId, groupNumber);
 	delete_group_rows("column_chunk", "column_chunk_pkey", Anum_column_chunk_storage_id,
 					  Anum_column_chunk_group_number, storageId, groupNumber);
 	delete_group_rows("zone_map", "zone_map_pkey", Anum_zone_map_storage_id,
@@ -2487,6 +2496,146 @@ delete_rows_by_storage_id(const char *tableName, AttrNumber storageAttno,
 }
 
 /* -------------------------------------------------------------------------
+ * pgcolumnar.row_forward: the forward pointer (#2095, section 6, step 4c)
+ *
+ * For each row a non-key UPDATE deleted, the new version's row number, so a
+ * KeyShare locker that skips the wait for that UPDATE can lock the new version
+ * too. One row per group per flush, with the flush's pointers sorted by offset.
+ * A flush only appends: rewriting one growing array per group would cost each
+ * single-row UPDATE statement in proportion to the earlier ones (P1). Rows go
+ * with their group when it is retired, and with the storage.
+ * ------------------------------------------------------------------------- */
+bool
+PgColumnarRowForwardPresent(void)
+{
+	return OidIsValid(get_relname_relid("row_forward", pgcolumnar_schema_oid()));
+}
+
+static int
+row_forward_cmp(const void *a, const void *b)
+{
+	const int64 *x = (const int64 *) a;
+	const int64 *y = (const int64 *) b;
+
+	return x[0] < y[0] ? -1 : x[0] > y[0] ? 1 : 0;
+}
+
+/*
+ * PgColumnarRowForwardInsert
+ *		Store n pointers of one group: pairs[2i] is the old row's offset in the
+ *		group, pairs[2i + 1] the new version's row number. Sorts pairs.
+ */
+void
+PgColumnarRowForwardInsert(uint64 storageId, uint64 groupNumber,
+						   int64 *pairs, int n)
+{
+	Relation	rel;
+	Datum		values[Natts_row_forward];
+	bool		nulls[Natts_row_forward];
+	Datum	   *offs;
+	Datum	   *rows;
+	HeapTuple	tuple;
+	int			i;
+
+	if (n <= 0 || !PgColumnarRowForwardPresent())
+		return;
+	qsort(pairs, n, sizeof(int64) * 2, row_forward_cmp);
+	offs = palloc(sizeof(Datum) * n);
+	rows = palloc(sizeof(Datum) * n);
+	for (i = 0; i < n; i++)
+	{
+		offs[i] = Int32GetDatum((int32) pairs[2 * i]);
+		rows[i] = Int64GetDatum(pairs[2 * i + 1]);
+	}
+	rel = open_columnar_table("row_forward", RowExclusiveLock);
+	memset(nulls, false, sizeof(nulls));
+	values[Anum_row_forward_storage_id - 1] = Int64GetDatum((int64) storageId);
+	values[Anum_row_forward_group_number - 1] = Int64GetDatum((int64) groupNumber);
+	values[Anum_row_forward_offsets - 1] =
+		PointerGetDatum(construct_array_builtin(offs, n, INT4OID));
+	values[Anum_row_forward_rows - 1] =
+		PointerGetDatum(construct_array_builtin(rows, n, INT8OID));
+	tuple = heap_form_tuple(RelationGetDescr(rel), values, nulls);
+	CatalogTupleInsert(rel, tuple);
+	heap_freetuple(tuple);
+	table_close(rel, RowExclusiveLock);
+	pfree(offs);
+	pfree(rows);
+}
+
+/*
+ * PgColumnarRowForwardRead
+ *		The new version of the row at offset in a group, under snapshot, or 0.
+ */
+uint64
+PgColumnarRowForwardRead(uint64 storageId, uint64 groupNumber, uint32 offset,
+						 Snapshot snapshot)
+{
+	Relation	rel;
+	Oid			idx;
+	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	uint64		found = 0;
+
+	if (!PgColumnarRowForwardPresent())
+		return 0;
+	rel = open_columnar_table("row_forward", AccessShareLock);
+	idx = pgcolumnar_index_oid("row_forward_idx");
+	ScanKeyInit(&key[0], Anum_row_forward_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	ScanKeyInit(&key[1], Anum_row_forward_group_number, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) groupNumber));
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 2, key);
+	while (found == 0 && HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		n1;
+		bool		n2;
+		Datum		od = heap_getattr(tuple, Anum_row_forward_offsets,
+									  RelationGetDescr(rel), &n1);
+		Datum		rd = heap_getattr(tuple, Anum_row_forward_rows,
+									  RelationGetDescr(rel), &n2);
+		ArrayType  *oa;
+		ArrayType  *ra;
+		int32	   *o;
+		int64	   *r;
+		int			n;
+		int			lo;
+		int			hi;
+
+		if (n1 || n2)
+			continue;
+		oa = DatumGetArrayTypeP(od);
+		ra = DatumGetArrayTypeP(rd);
+		n = ArrayGetNItems(ARR_NDIM(oa), ARR_DIMS(oa));
+		if (n != ArrayGetNItems(ARR_NDIM(ra), ARR_DIMS(ra)) ||
+			ARR_HASNULL(oa) || ARR_HASNULL(ra))
+			continue;
+		o = (int32 *) ARR_DATA_PTR(oa);
+		r = (int64 *) ARR_DATA_PTR(ra);
+		lo = 0;
+		hi = n - 1;
+		while (lo <= hi)
+		{
+			int			mid = lo + (hi - lo) / 2;
+
+			if ((uint32) o[mid] == offset)
+			{
+				found = (uint64) r[mid];
+				break;
+			}
+			if ((uint32) o[mid] < offset)
+				lo = mid + 1;
+			else
+				hi = mid - 1;
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return found;
+}
+
+/* -------------------------------------------------------------------------
  * pgcolumnar.row_lock_record: the carried record (#2095, section 6, K1)
  *
  * A columnar UPDATE writes the new version under a new row number, and row
@@ -2634,6 +2783,8 @@ PgColumnarDeleteMetadata(uint64 storageId)
 	/* #2095, present only once the SQL has the carried record */
 	if (PgColumnarRowLockRecordPresent())
 		delete_rows_by_storage_id("row_lock_record", Anum_row_lock_record_storage_id, storageId);
+	if (PgColumnarRowForwardPresent())
+		delete_rows_by_storage_id("row_forward", Anum_row_forward_storage_id, storageId);
 	/*
 	 * #1304 option 5. Present only once the extension's SQL is at 1.0-alpha5; a
 	 * library ahead of its SQL must still be able to drop and truncate.

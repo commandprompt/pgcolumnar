@@ -19,6 +19,7 @@
 
 #include "columnar.h"
 
+extern void PgColumnarMarkRowForward(Relation rel, uint64 oldRow, uint64 newRow);
 extern void PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid,
 									 uint8 kind);
 

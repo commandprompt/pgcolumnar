@@ -3517,13 +3517,14 @@ pgcolumnar_capture_holders(Relation rel, uint64 storageId, uint64 oldRowNumber,
  *		A full table makes the writer flush its marks of this relation instead,
  *		which writes the row's mark to the catalog, where a dirty read finds it.
  */
-static void
+static bool
 pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind)
 {
 	if (PgColumnarRowMarkPublish(PgColumnarStorageId(rel), rowNumber, kind))
-		return;
+		return true;
 	PgColumnarFlushDeleteVectorForRelation(rel);
 	PgColumnarRowMarkCountOverflow();
+	return false;
 }
 
 /*
@@ -3597,6 +3598,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	uint8		markKind;
 	TransactionId *holders = NULL;
 	int			nholders = 0;
+	bool		published;
 
 	pgcolumnar_flush_if_buffered(rel, oldRowNumber);
 
@@ -3634,20 +3636,17 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	PgColumnarMarkRowDeleted(rel, oldRowNumber, cid, markKind);
 
 	/* mark and publish first, then wait for the row's lockers (section 4) */
-	pgcolumnar_publish_mark(rel, oldRowNumber, markKind);
+	published = pgcolumnar_publish_mark(rel, oldRowNumber, markKind);
 	PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
 
 	/*
 	 * Section 6: a key UPDATE also waits for the KeyShare holders carried to
-	 * this row. A non-key UPDATE carries them, with the row's own KeyShare
-	 * holders, to the new version once it has a row number.
+	 * this row. A non-key UPDATE carries them to the new version, below, once
+	 * it has a row number.
 	 */
 	if (keyUpdate)
 		pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), oldRowNumber,
 								snapshot, otid, XLTW_Update);
-	else
-		nholders = pgcolumnar_capture_holders(rel, PgColumnarStorageId(rel),
-											  oldRowNumber, snapshot, &holders);
 
 	writeState = PgColumnarGetWriteState(rel);
 	slot_getallattrs(slot);
@@ -3658,6 +3657,25 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	(void) GetCurrentTransactionId();	/* as heap_update does: see tuple_insert */
 	rowNumber = PgColumnarWriteRowCid(writeState, rel, slot->tts_values,
 									slot->tts_isnull, cid);
+
+	/*
+	 * A non-key UPDATE (section 6): the forward pointer first, then the
+	 * capture. A KeyShare locker takes the old row's tag before it reads the
+	 * mark. If its tag came before the capture, the capture finds it. If not,
+	 * it reads the mark after the pointer was set and follows it. A mark that
+	 * missed the shared table is in the catalog already, without the pointer,
+	 * so the buffer is flushed again to put the pointer there too.
+	 */
+	if (!keyUpdate && PgColumnarRowForwardPresent())
+	{
+		PgColumnarMarkRowForward(rel, oldRowNumber, rowNumber);
+		if (!published ||
+			!PgColumnarRowMarkSetForward(PgColumnarStorageId(rel), oldRowNumber,
+										 rowNumber))
+			PgColumnarFlushDeleteVectorForRelation(rel);
+		nholders = pgcolumnar_capture_holders(rel, PgColumnarStorageId(rel),
+											  oldRowNumber, snapshot, &holders);
+	}
 
 	/* the carried record: the old row's KeyShare holders now guard this one */
 	if (nholders > 0)
@@ -3742,6 +3760,89 @@ pgcolumnar_store_own_row(Relation rel, ItemPointer tid, TupleTableSlot *slot)
 }
 
 /*
+ * pgcolumnar_open_nokey
+ *		Is row marked by another transaction's non-key UPDATE that is still in
+ *		progress? Then *forward is its new version when the shared table has it,
+ *		and 0 when the caller must read the catalog. The slot is scratch space.
+ */
+static bool
+pgcolumnar_open_nokey(Relation rel, uint64 storageId, uint64 row,
+					  TupleTableSlot *slot, uint64 *forward)
+{
+	TransactionId xwait = InvalidTransactionId;
+	uint8		k = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+	SnapshotData dirty;
+	NativeRowGroupMetadata *rg;
+
+	*forward = 0;
+	if (PgColumnarRowMarkLookup(storageId, row, &xwait, &k, forward) &&
+		!TransactionIdIsCurrentTransactionId(xwait) &&
+		TransactionIdIsInProgress(xwait))
+		return k == PGCOLUMNAR_ROW_MARK_NOKEY;
+
+	*forward = 0;
+	InitDirtySnapshot(dirty);
+	(void) PgColumnarReadRowByNumberCols(rel, &dirty, row, slot->tts_values,
+										 slot->tts_isnull, NULL);
+	xwait = dirty.xmax;
+	if (!TransactionIdIsValid(xwait) || TransactionIdIsCurrentTransactionId(xwait))
+		return false;
+	InitDirtySnapshot(dirty);
+	rg = PgColumnarLookupRowGroup(storageId, &dirty, row);
+	return rg != NULL &&
+		PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
+									  row - rg->firstRowNumber, &dirty) ==
+		PGCOLUMNAR_ROW_MARK_NOKEY;
+}
+
+/*
+ * pgcolumnar_follow_forward
+ *		A KeyShare locker that skipped the wait for an open non-key UPDATE of
+ *		row (K2) locks the new version too, and on along the pointers while each
+ *		version is open to another non-key UPDATE (section 6), as heap's
+ *		heap_lock_updated_tuple does. forward is the pointer the shared table
+ *		gave, or 0 to read the catalog under a dirty snapshot. The tags are held
+ *		to the end of the transaction, like the first.
+ */
+static TM_Result
+pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
+						  uint64 forward, LockTupleMode mode,
+						  LockWaitPolicy wait_policy, TupleTableSlot *slot)
+{
+	int			hops;
+
+	for (hops = 0; hops < 100000; hops++)
+	{
+		TM_Result	r;
+		bool		fresh;
+
+		if (forward == 0)
+		{
+			SnapshotData dirty;
+			NativeRowGroupMetadata *rg;
+
+			InitDirtySnapshot(dirty);
+			rg = PgColumnarLookupRowGroup(storageId, &dirty, row);
+			if (rg != NULL)
+				forward = PgColumnarRowForwardRead(storageId, rg->groupNumber,
+												   (uint32) (row - rg->firstRowNumber),
+												   &dirty);
+		}
+		if (forward == 0)
+			return TM_Ok;
+
+		r = PgColumnarRowTagLock(rel, forward, mode, wait_policy, &fresh);
+		if (r != TM_Ok)
+			return r;
+
+		row = forward;
+		if (!pgcolumnar_open_nokey(rel, storageId, row, slot, &forward))
+			return TM_Ok;
+	}
+	return TM_Ok;
+}
+
+/*
  * PgColumnarTupleLockLive
  *		#2095 step 1 (design/ISSUE_2095_ROW_LOCKING.md, section 10): lock a row
  *		no transaction has marked. Take its tag (PgColumnarRowTagLock), then
@@ -3765,6 +3866,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	TM_Result	result;
 	bool		fresh;
 	bool		live;
+	bool		follow = false;
+	uint64		forward = 0;
 
 	ItemPointerCopy(tid, &tmfd->ctid);
 	tmfd->xmax = InvalidTransactionId;
@@ -3800,7 +3903,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 		TransactionId xwait = InvalidTransactionId;
 		uint8		k = PGCOLUMNAR_ROW_MARK_UNKNOWN;
 
-		if (PgColumnarRowMarkLookup(storageId, rowNumber, &xwait, &k) &&
+		forward = 0;
+		if (PgColumnarRowMarkLookup(storageId, rowNumber, &xwait, &k, &forward) &&
 			!TransactionIdIsCurrentTransactionId(xwait) &&
 			!TransactionIdIsInProgress(xwait))
 			xwait = InvalidTransactionId;	/* a writer that died: absent */
@@ -3811,6 +3915,7 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 
 			InitDirtySnapshot(dirty);
 			k = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+			forward = 0;
 			(void) PgColumnarReadRowByNumberCols(rel, &dirty, rowNumber,
 												 slot->tts_values,
 												 slot->tts_isnull, NULL);
@@ -3843,7 +3948,10 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 		 * snapshot, so the lock is granted below.
 		 */
 		if (mode == LockTupleKeyShare && k == PGCOLUMNAR_ROW_MARK_NOKEY)
+		{
+			follow = true;	/* and lock the new version below (section 6) */
 			break;
+		}
 
 		kind = k;
 		tmfd->xmax = xwait;
@@ -3944,6 +4052,19 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
 		return TM_Updated;
+	}
+
+	if (follow)
+	{
+		result = pgcolumnar_follow_forward(rel, storageId, rowNumber, forward,
+										   mode, wait_policy, slot);
+		if (result != TM_Ok)
+		{
+			/* SKIP LOCKED: a skipped row must not stay locked */
+			if (result == TM_WouldBlock && fresh)
+				PgColumnarRowTagRelease(rel, rowNumber, mode);
+			return result;
+		}
 	}
 
 	if (!pgcolumnar_tuple_fetch_row_version(rel, tid, snapshot, slot))

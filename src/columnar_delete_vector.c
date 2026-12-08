@@ -54,6 +54,14 @@ typedef struct DeleteVectorChunkBuffer
 	char	   *updated;
 	char	   *moved;
 	char	   *key_updated;
+
+	/*
+	 * The forward pointers of this chunk's non-key UPDATEs (#2095, 4c): pairs
+	 * of (offset in the group, new row number), nForward of them.
+	 */
+	int64	   *forward;
+	uint32		nForward;
+	uint32		maxForward;
 } DeleteVectorChunkBuffer;
 
 /* pending delete marks for one storage id under one subtransaction */
@@ -373,6 +381,39 @@ PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid,
 }
 
 /*
+ * PgColumnarMarkRowForward
+ *		Record that this transaction's non-key UPDATE of oldRow wrote its new
+ *		version as newRow (#2095, section 6). The mark of oldRow is in this
+ *		backend's buffer: tuple_update made it.
+ */
+void
+PgColumnarMarkRowForward(Relation rel, uint64 oldRow, uint64 newRow)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	DeleteVectorBuffer *buf = delete_vector_get_buffer(rel, storageId);
+	NativeRowGroupMetadata *rg = delete_vector_find_row_group(buf, oldRow);
+	DeleteVectorChunkBuffer *chunk;
+
+	if (rg == NULL)
+		elog(ERROR, "columnar: no row group covers row " UINT64_FORMAT, oldRow);
+	chunk = delete_vector_get_chunk(buf, rg->groupNumber, 0, rg->firstRowNumber,
+									rg->firstRowNumber + rg->rowCount - 1,
+									rg->rowCount);
+	if (chunk->nForward == chunk->maxForward)
+	{
+		uint32		n = chunk->maxForward == 0 ? 16 : chunk->maxForward * 2;
+
+		chunk->forward = chunk->forward == NULL
+			? MemoryContextAlloc(PgColumnarDeleteVectorContext, sizeof(int64) * 2 * n)
+			: repalloc(chunk->forward, sizeof(int64) * 2 * n);
+		chunk->maxForward = n;
+	}
+	chunk->forward[2 * chunk->nForward] = (int64) (oldRow - rg->firstRowNumber);
+	chunk->forward[2 * chunk->nForward + 1] = (int64) newRow;
+	chunk->nForward++;
+}
+
+/*
  * PgColumnarDeleteVectorBufferedDeleted
  *		True when the row is marked deleted in an in-memory row-mask buffer that
  *		has not yet been flushed to the catalog. The unique/primary-key check runs
@@ -456,6 +497,8 @@ delete_vector_reset_buffer(DeleteVectorBuffer *buf)
 		DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(lc);
 
 		pfree(chunk->mask);
+		if (chunk->forward != NULL)
+			pfree(chunk->forward);
 		pfree(chunk);
 	}
 	list_free(buf->chunks);
@@ -691,6 +734,21 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		delete_vector_register_chunk(buf, chunk);
 
 		PgColumnarUpsertDeleteVector(buf->storageId, &rm);
+
+		/*
+		 * The forward pointers, before the shared entries go below. A kept
+		 * buffer writes them again with its next flush; a reader takes any
+		 * copy, and they agree.
+		 */
+		if (chunk->nForward > 0)
+		{
+			int64	   *pairs = palloc(sizeof(int64) * 2 * chunk->nForward);
+
+			memcpy(pairs, chunk->forward, sizeof(int64) * 2 * chunk->nForward);
+			PgColumnarRowForwardInsert(buf->storageId, chunk->stripeId, pairs,
+									   (int) chunk->nForward);
+			pfree(pairs);
+		}
 	}
 
 	/*

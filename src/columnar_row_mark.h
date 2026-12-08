@@ -23,6 +23,9 @@ extern bool PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 k
 extern void PgColumnarRowMarkCountOverflow(void);
 extern void PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid);
 extern bool PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,
-									TransactionId *xid, uint8 *kind);
+									TransactionId *xid, uint8 *kind,
+									uint64 *forward);
+extern bool PgColumnarRowMarkSetForward(uint64 storageId, uint64 rowNumber,
+										uint64 forward);
 
 #endif							/* COLUMNAR_ROW_MARK_H */
