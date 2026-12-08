@@ -451,6 +451,57 @@ pgcolumnar_index_oid(const char *name)
 }
 
 /*
+ * PgColumnarLockIndexFetchCatalogs
+ *		Lock, to transaction end, the catalog tables and indexes the index fetch
+ *		reads, before a write can reach a unique index insert (#2447).
+ *
+ *		A unique index insert calls our index fetch with the btree leaf locked
+ *		exclusively (_bt_check_unique), and the fetch reads row_group and
+ *		delete_vector through their primary keys (PgColumnarReadRowGroupList,
+ *		PgColumnarReadDeleteVectorList). Every catalog read releases its lock at
+ *		close, so the fetch asked the lock manager again, and a VACUUM FULL,
+ *		CLUSTER, REINDEX or LOCK of one of them holding or waiting for
+ *		AccessExclusiveLock made it sleep there, holding the leaf's LWLock.
+ *		Interrupts are held off under an LWLock, so neither a cancel nor
+ *		statement_timeout could end the wait, the deadlock detector cannot see
+ *		it, and every other inserter on that leaf queued behind it until the
+ *		DDL ended.
+ *
+ *		Holding these four locks from before the write's first row, the fetch's
+ *		requests are granted from the local lock table and never wait. A wait
+ *		behind such DDL now happens here instead, before any LWLock is held, as
+ *		an ordinary lock wait that a cancel, lock_timeout and the deadlock
+ *		detector all reach. Called when a write state is made, which every
+ *		INSERT, COPY and UPDATE does before its first index insert; a deferred
+ *		unique check at commit runs in a transaction that has written, so it
+ *		finds the locks held too.
+ *
+ *		Only lock, without opening the relations: a write state can be made
+ *		while a metadata flush session is open, and the session owns the
+ *		relations it opened. Each table is locked before its index. A catalog
+ *		this release does not have yet (the upgrade window) is skipped; the
+ *		read that needs it reports the missing table itself.
+ */
+void
+PgColumnarLockIndexFetchCatalogs(void)
+{
+	static const char *const names[] = {
+		"row_group", "row_group_pkey",
+		"delete_vector", "delete_vector_pkey",
+	};
+	Oid			nspOid = pgcolumnar_schema_oid();
+	int			i;
+
+	for (i = 0; i < lengthof(names); i++)
+	{
+		Oid			relOid = get_relname_relid(names[i], nspOid);
+
+		if (OidIsValid(relOid))
+			LockRelationOid(relOid, AccessShareLock);
+	}
+}
+
+/*
  * pgcolumnar_index_min_blocks
  *		Heap pages at or above which pgcolumnar_scan_index_oid() prefers an
  *		index probe to a sequential scan. Zero probes always; a very large

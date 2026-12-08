@@ -961,6 +961,12 @@ PgColumnarGetWriteState(Relation rel)
 	if (PgColumnarPrepareUnloggedWrite(rel))
 		return PgColumnarGetWriteState(rel);
 
+	/*
+	 * Before this write reaches a unique index insert, whose fetch reads the
+	 * catalog under the btree leaf lock (#2447).
+	 */
+	PgColumnarLockIndexFetchCatalogs();
+
 	if (PgColumnarWriteContext == NULL)
 		PgColumnarWriteContext = AllocSetContextCreate(TopTransactionContext,
 													 "columnar write",
