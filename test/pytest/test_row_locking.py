@@ -94,6 +94,9 @@ ARMS = [
      "waits|ok:0|1:0", "waits|ok:0|1:0", "", U1, "ROLLBACK", f"{LK} FOR UPDATE;", {}),
     ("documented: READ COMMITTED FOR UPDATE waiting for an UPDATE that commits gets the new row on heap and 40001 here",
      "waits|ok:5|1:5", "waits|40001|1:5", "", U1, "COMMIT", f"{LK} FOR UPDATE;", {}),
+    # the second statement's flush must keep the first one's UPDATE kind (#2095, step 3)
+    ("documented: FOR UPDATE waiting for a transaction that updated the row, then deleted another row of its group, gets the new row on heap and 40001 here",
+     "waits|ok:5|1:5", "waits|40001|1:5", "", [U1, "DELETE FROM {t} WHERE id = 2;"], "COMMIT", f"{LK} FOR UPDATE;", {}),
     ("REPEATABLE READ FOR UPDATE waiting for an UPDATE that commits fails with 40001",
      "waits|40001|1:5", "waits|40001|1:5", "", U1, "COMMIT", f"{LK} FOR UPDATE;",
      {"pre": RR, "post": "ROLLBACK;"}),

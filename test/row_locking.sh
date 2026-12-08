@@ -268,6 +268,11 @@ both "FOR UPDATE waits for an open UPDATE of the row and, once it rolls back, re
 	"waits|ok:0|1:0" "waits|ok:0|1:0" "" "$U1" ROLLBACK "$LK FOR UPDATE;"
 both "documented: READ COMMITTED FOR UPDATE waiting for an UPDATE that commits gets the new row on heap and 40001 here" \
 	"waits|ok:5|1:5" "waits|40001|1:5" "" "$U1" COMMIT "$LK FOR UPDATE;"
+# The second statement's flush rewrites the group's delete_vector row, so the
+# first one's UPDATE kind survives only if the upsert keeps the stored kinds.
+# Lost, the row reads as deleted and FOR UPDATE returns nothing (#2095, step 3).
+both "documented: FOR UPDATE waiting for a transaction that updated the row, then deleted another row of its group, gets the new row on heap and 40001 here" \
+	"waits|ok:5|1:5" "waits|40001|1:5" "" "$U1 DELETE FROM %s WHERE id = 2;" COMMIT "$LK FOR UPDATE;"
 both "REPEATABLE READ FOR UPDATE waiting for an UPDATE that commits fails with 40001" \
 	"waits|40001|1:5" "waits|40001|1:5" "" "$U1" COMMIT "$LK FOR UPDATE;" \
 	"BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;"
