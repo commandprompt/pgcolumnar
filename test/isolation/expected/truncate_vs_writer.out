@@ -1,6 +1,7 @@
-Parsed test spec with 2 sessions
+Parsed test spec with 3 sessions
 
-starting permutation: t_prep w_begin w_delete t_held w_commit t_free
+starting permutation: q_wait t_prep w_begin w_delete t_held w_commit q_wait t_free
+step q_wait: CALL iso_wait_quiet();
 step t_prep: SET pgcolumnar.enable_end_truncation = on; SELECT pgcolumnar.compact('iso');
 compact
 -------
@@ -16,6 +17,7 @@ f
 (1 row)
 
 step w_commit: COMMIT;
+step q_wait: CALL iso_wait_quiet();
 step t_free: SELECT (pgcolumnar.truncate('iso') > 0) AS reclaimed;
 reclaimed
 ---------
