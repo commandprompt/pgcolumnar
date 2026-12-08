@@ -3211,7 +3211,7 @@ pgcolumnar_tuple_complete_speculative(Relation rel, TupleTableSlot *slot,
 	 */
 	PgColumnarFlushWriteStateForRelation(RelationGetRelid(rel));
 	PgColumnarMarkRowDeleted(rel, PgColumnarItemPointerToRowNumber(&slot->tts_tid),
-							 GetCurrentCommandId(false));
+							 GetCurrentCommandId(false), PGCOLUMNAR_ROW_MARK_DELETE);
 }
 
 /*
@@ -3277,17 +3277,20 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 #endif
 		PgColumnarSerializeRowNow(rel, rowNumber);
 
-	PgColumnarMarkRowDeleted(rel, rowNumber, cid);
-
-	/* #2095: mark and publish first, then wait for the row's lockers (section 4) */
+	{
 #if PG_VERSION_NUM >= 190000
-	pgcolumnar_publish_mark(rel, rowNumber,
-							(options & TABLE_DELETE_CHANGING_PARTITION) != 0
-							? PGCOLUMNAR_ROW_MARK_MOVE : PGCOLUMNAR_ROW_MARK_DELETE);
+		uint8		kind = (options & TABLE_DELETE_CHANGING_PARTITION) != 0
+			? PGCOLUMNAR_ROW_MARK_MOVE : PGCOLUMNAR_ROW_MARK_DELETE;
 #else
-	pgcolumnar_publish_mark(rel, rowNumber,
-							changingPart ? PGCOLUMNAR_ROW_MARK_MOVE : PGCOLUMNAR_ROW_MARK_DELETE);
+		uint8		kind = changingPart
+			? PGCOLUMNAR_ROW_MARK_MOVE : PGCOLUMNAR_ROW_MARK_DELETE;
 #endif
+
+		PgColumnarMarkRowDeleted(rel, rowNumber, cid, kind);
+
+		/* #2095: mark and publish first, then wait for the row's lockers (section 4) */
+		pgcolumnar_publish_mark(rel, rowNumber, kind);
+	}
 	PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
 	return TM_Ok;
 }
@@ -3332,7 +3335,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	if (PgColumnarHasUniqueIndex(rel))
 		PgColumnarSerializeRowNow(rel, oldRowNumber);
 
-	PgColumnarMarkRowDeleted(rel, oldRowNumber, cid);
+	PgColumnarMarkRowDeleted(rel, oldRowNumber, cid, PGCOLUMNAR_ROW_MARK_UPDATE);
 
 	/*
 	 * #2095: mark and publish first, then wait for the row's lockers (section
@@ -3562,11 +3565,26 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	}
 
 	/*
-	 * A writer committed after the caller's snapshot (section 1). A DELETE we
-	 * saw in the shared table is TM_Deleted. Anything else is TM_Updated: a
-	 * flushed mark has no kind until step 3. Under READ COMMITTED, with
-	 * FIND_LAST_VERSION, that is 40001 rather than the new version (#683).
+	 * A writer committed after the caller's snapshot (section 1). The shared
+	 * table gave the kind of a mark still unflushed when we found it; a flushed
+	 * one's kind is in its delete_vector row, read at the latest snapshot
+	 * (section 7). A DELETE is TM_Deleted. An UPDATE is TM_Updated: under READ
+	 * COMMITTED, with FIND_LAST_VERSION, that is 40001 rather than the new
+	 * version until the forward pointer (step 4, #683). No kind at all means
+	 * no delete marks the row: an online rewrite retired its group.
 	 */
+	if (!live && kind == PGCOLUMNAR_ROW_MARK_UNKNOWN)
+	{
+		NativeRowGroupMetadata *rg;
+
+		PushActiveSnapshot(GetLatestSnapshot());
+		rg = PgColumnarLookupRowGroup(storageId, GetActiveSnapshot(), rowNumber);
+		if (rg != NULL)
+			kind = PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
+												 rowNumber - rg->firstRowNumber,
+												 GetActiveSnapshot());
+		PopActiveSnapshot();
+	}
 	if (!live)
 	{
 		if (kind == PGCOLUMNAR_ROW_MARK_DELETE)

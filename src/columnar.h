@@ -515,6 +515,9 @@ typedef struct DeleteVectorMetadata
 	int			deletedCount;
 	char	   *bitmap;			/* bitmapLen bytes, in the caller's context */
 	uint32		bitmapLen;
+	/* bitmapLen bytes each, or NULL: an UPDATE's or a move's deletes (#2095) */
+	char	   *updated;
+	char	   *moved;
 	/* under a dirty snapshot: the transaction still writing this version (#2390) */
 	TransactionId dirtyXmin;
 } DeleteVectorMetadata;
@@ -868,6 +871,8 @@ extern Snapshot PgColumnarCatalogSnapshot(Snapshot base);
 extern List *PgColumnarReadDeleteVectorList(uint64 storageId, uint64 stripeId,
 									 Snapshot snapshot);
 extern void PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm);
+extern uint8 PgColumnarDeleteVectorRowKind(uint64 storageId, uint64 groupNumber,
+										   uint64 bitIndex, Snapshot snapshot);
 extern uint64 PgColumnarGroupDeletedCount(uint64 storageId, NativeRowGroupMetadata *rg,
 									  Snapshot snapshot);
 

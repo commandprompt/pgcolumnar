@@ -15,6 +15,7 @@
 #include "fmgr.h"
 #include "columnar_compat.h"
 #include "columnar_reader.h"
+#include "columnar_row_mark.h"	/* the kinds a delete records (#2095) */
 #include "access/genam.h"
 #include "access/htup_details.h"
 #include "access/table.h"
@@ -183,7 +184,9 @@
 #define Anum_delete_vector_group_number 2
 #define Anum_delete_vector_bitmap 3
 #define Anum_delete_vector_deleted_count 4
-#define Natts_delete_vector 4
+#define Anum_delete_vector_updated 5
+#define Anum_delete_vector_moved 6
+#define Natts_delete_vector 6
 
 static Oid	pgcolumnar_schema_oid(void);
 static Relation open_columnar_table(const char *name, LOCKMODE lockmode);
@@ -2157,6 +2160,109 @@ PgColumnarStorageRowShareHeldByMe(uint64 storageId)
 #endif
 }
 
+/*
+ * A KIND MASK (#2095, section 7). delete_vector.updated and .moved are aligned
+ * with bitmap: a row set in bitmap is an UPDATE's when set in updated, a move
+ * to another partition's when set in moved, and a DELETE's when set in
+ * neither. A row written before the columns existed reads as a DELETE.
+ * dv_merge_kind ORs the stored mask into *mask, allocating it when needed, as
+ * the upsert merges the stored bitmap; dv_kind_datum writes NULL for no mask.
+ */
+static void
+dv_merge_kind(HeapTuple existing, AttrNumber attno, TupleDesc tupdesc,
+			  char **mask, uint32 len)
+{
+	bool		isnull;
+	Datum		d = heap_getattr(existing, attno, tupdesc, &isnull);
+	bytea	   *b;
+	uint32		elen;
+	uint32		i;
+
+	if (isnull)
+		return;
+	b = DatumGetByteaP(d);
+	elen = VARSIZE(b) >= VARHDRSZ ? (uint32) (VARSIZE(b) - VARHDRSZ) : 0;
+	if (*mask == NULL)
+		*mask = palloc0(len > 0 ? len : 1);
+	for (i = 0; i < len && i < elen; i++)
+		(*mask)[i] |= VARDATA(b)[i];
+}
+
+static Datum
+dv_kind_datum(const char *mask, uint32 len, bool *isnull)
+{
+	bytea	   *b;
+
+	*isnull = (mask == NULL);
+	if (mask == NULL)
+		return (Datum) 0;
+	b = (bytea *) palloc(VARHDRSZ + len);
+	SET_VARSIZE(b, VARHDRSZ + len);
+	memcpy(VARDATA(b), mask, len);
+	return PointerGetDatum(b);
+}
+
+/*
+ * PgColumnarDeleteVectorRowKind
+ *		The kind of the delete that marked bit bitIndex of the group, under
+ *		snapshot: PGCOLUMNAR_ROW_MARK_DELETE, _UPDATE or _MOVE, or _UNKNOWN when
+ *		no delete_vector row marks it. For a row locker that reaches a row whose
+ *		writer committed and flushed (#2095, section 1).
+ */
+uint8
+PgColumnarDeleteVectorRowKind(uint64 storageId, uint64 groupNumber,
+							  uint64 bitIndex, Snapshot snapshot)
+{
+	Relation	rel = open_columnar_table("delete_vector", AccessShareLock);
+	TupleDesc	tupdesc = RelationGetDescr(rel);
+	ScanKeyData key[2];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	uint8		kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+	Oid			dvIdx = pgcolumnar_index_oid("delete_vector_pkey");
+
+	ScanKeyInit(&key[0], Anum_delete_vector_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	ScanKeyInit(&key[1], Anum_delete_vector_group_number, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) groupNumber));
+	scan = systable_beginscan(rel, dvIdx, OidIsValid(dvIdx), snapshot, 2, key);
+	if (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		static const AttrNumber attnos[3] = {Anum_delete_vector_bitmap,
+			Anum_delete_vector_updated, Anum_delete_vector_moved};
+		static const uint8 kinds[3] = {PGCOLUMNAR_ROW_MARK_DELETE,
+			PGCOLUMNAR_ROW_MARK_UPDATE, PGCOLUMNAR_ROW_MARK_MOVE};
+		int			i;
+
+		for (i = 0; i < 3; i++)
+		{
+			bool		isnull;
+			Datum		d = heap_getattr(tuple, attnos[i], tupdesc, &isnull);
+			bytea	   *b;
+			uint32		len;
+
+			if (isnull)
+			{
+				if (i == 0)
+					break;		/* no bitmap: nothing is marked */
+				continue;
+			}
+			b = DatumGetByteaP(d);
+			len = VARSIZE(b) >= VARHDRSZ ? (uint32) (VARSIZE(b) - VARHDRSZ) : 0;
+			if (!dv_row_deleted(VARDATA(b), len, bitIndex))
+			{
+				if (i == 0)
+					break;		/* the bitmap does not mark the row */
+				continue;
+			}
+			kind = kinds[i];
+		}
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return kind;
+}
+
 void
 PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 {
@@ -2262,6 +2368,12 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 						deletedCount++;
 		}
 
+		/* and the stored kinds, which the same rows keep (#2095, section 7) */
+		dv_merge_kind(existing, Anum_delete_vector_updated, tupdesc,
+					  &rm->updated, rm->bitmapLen);
+		dv_merge_kind(existing, Anum_delete_vector_moved, tupdesc,
+					  &rm->moved, rm->bitmapLen);
+
 		replaceTid = existing->t_self;
 		haveReplace = true;
 
@@ -2287,6 +2399,10 @@ PgColumnarUpsertDeleteVector(uint64 storageId, DeleteVectorMetadata *rm)
 	SET_VARSIZE(bitmapb, VARHDRSZ + rm->bitmapLen);
 	memcpy(VARDATA(bitmapb), rm->bitmap, rm->bitmapLen);
 	values[Anum_delete_vector_bitmap - 1] = PointerGetDatum(bitmapb);
+	values[Anum_delete_vector_updated - 1] = dv_kind_datum(rm->updated, rm->bitmapLen,
+														   &nulls[Anum_delete_vector_updated - 1]);
+	values[Anum_delete_vector_moved - 1] = dv_kind_datum(rm->moved, rm->bitmapLen,
+														 &nulls[Anum_delete_vector_moved - 1]);
 
 	tuple = heap_form_tuple(tupdesc, values, nulls);
 

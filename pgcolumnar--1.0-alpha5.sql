@@ -34,7 +34,11 @@ CREATE TABLE pgcolumnar.delete_vector (
 	storage_id bigint NOT NULL,
 	group_number bigint NOT NULL,
 	bitmap bytea,
-	deleted_count integer NOT NULL
+	deleted_count integer NOT NULL,
+	-- aligned with bitmap: a row set here was deleted by an UPDATE, or moved
+	-- to another partition; set in neither, by a DELETE (#2095)
+	updated bytea,
+	moved bytea
 );
 
 CREATE UNIQUE INDEX delete_vector_pkey

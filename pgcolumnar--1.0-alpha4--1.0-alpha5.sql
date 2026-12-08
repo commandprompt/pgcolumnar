@@ -3071,6 +3071,15 @@ CREATE FUNCTION pgcolumnar.iceberg_refs(metadata_path text)
 COMMENT ON FUNCTION pgcolumnar.iceberg_refs(text)
 	IS 'list the branches and tags of an Apache Iceberg table; main is synthesized from current-snapshot-id when the metadata has no main ref (#2113)';
 
+-- The kind of each delete (#2095, section 7), aligned with bitmap: an UPDATE's
+-- in updated, a move to another partition's in moved, a DELETE's in neither. A
+-- row locker that reaches a row after its writer committed reads it here. An
+-- existing row reads as all DELETEs, which no locker can still be waiting on.
+-- Appended, as pgcolumnar--1.0-alpha5.sql lists them, so a fresh install and
+-- an upgraded one converge.
+ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS updated bytea;
+ALTER TABLE pgcolumnar.delete_vector ADD COLUMN IF NOT EXISTS moved bytea;
+
 CREATE FUNCTION pgcolumnar.row_lock_mark_usage(OUT entries_in_use bigint,
 											   OUT overflow_flushes bigint)
 	RETURNS record

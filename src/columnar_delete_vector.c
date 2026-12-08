@@ -45,6 +45,14 @@ typedef struct DeleteVectorChunkBuffer
 	uint64		rowCount;
 	char	   *mask;			/* maskLen bytes */
 	uint32		maskLen;
+
+	/*
+	 * Which deletes were an UPDATE's or a partition move's (#2095, section 7),
+	 * maskLen bytes each, NULL until a row of that kind is marked. A row set
+	 * in mask and in neither of these is a DELETE.
+	 */
+	char	   *updated;
+	char	   *moved;
 } DeleteVectorChunkBuffer;
 
 /* pending delete marks for one storage id under one subtransaction */
@@ -281,7 +289,8 @@ delete_vector_get_chunk(DeleteVectorBuffer *buf, uint64 stripeId, int chunkId,
  *		delete_vector_find_row_group using its firstRowNumber and rowCount.
  */
 void
-PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid)
+PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid,
+						 uint8 kind)
 {
 	uint64		storageId = PgColumnarStorageId(rel);
 	DeleteVectorBuffer *buf = delete_vector_get_buffer(rel, storageId);
@@ -332,6 +341,18 @@ PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid)
 							  startRowNumber, endRowNumber, rg->rowCount);
 	bitIndex = rowNumber - startRowNumber;
 	chunk->mask[bitIndex >> 3] |= (char) (1 << (bitIndex & 7));
+
+	/* the kind, for a locker that reaches the row after the flush (#2095) */
+	if (kind == PGCOLUMNAR_ROW_MARK_UPDATE || kind == PGCOLUMNAR_ROW_MARK_MOVE)
+	{
+		char	  **kmask = kind == PGCOLUMNAR_ROW_MARK_UPDATE
+			? &chunk->updated : &chunk->moved;
+
+		if (*kmask == NULL)
+			*kmask = MemoryContextAllocZero(PgColumnarDeleteVectorContext,
+											chunk->maskLen);
+		(*kmask)[bitIndex >> 3] |= (char) (1 << (bitIndex & 7));
+	}
 
 	/*
 	 * The deleted row makes its block not all-visible; clear any VM bit so an
@@ -622,6 +643,9 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		rm.deletedCount = deleted;
 		rm.bitmap = chunk->mask;
 		rm.bitmapLen = chunk->maskLen;
+		rm.updated = chunk->updated;
+		rm.moved = chunk->moved;
+		rm.dirtyXmin = InvalidTransactionId;
 
 		/*
 		 * The upsert merges the stored bits into rm.bitmap in place. A kept mask
@@ -632,6 +656,16 @@ delete_vector_flush_buffer(DeleteVectorBuffer *buf, bool keep)
 		{
 			rm.bitmap = palloc(chunk->maskLen);
 			memcpy(rm.bitmap, chunk->mask, chunk->maskLen);
+			if (chunk->updated != NULL)
+			{
+				rm.updated = palloc(chunk->maskLen);
+				memcpy(rm.updated, chunk->updated, chunk->maskLen);
+			}
+			if (chunk->moved != NULL)
+			{
+				rm.moved = palloc(chunk->maskLen);
+				memcpy(rm.moved, chunk->moved, chunk->maskLen);
+			}
 		}
 
 		/*

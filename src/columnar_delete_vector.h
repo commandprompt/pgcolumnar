@@ -19,7 +19,8 @@
 
 #include "columnar.h"
 
-extern void PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid);
+extern void PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid,
+									 uint8 kind);
 
 extern bool PgColumnarDeleteVectorBufferedDeleted(Relation rel, uint64 rowNumber,
 												  Snapshot snapshot);
