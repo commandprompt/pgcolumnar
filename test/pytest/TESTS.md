@@ -19026,7 +19026,7 @@ Batch 4, step 4, PG 18, both harnesses with the same names. Step 4a's key detect
 
 ## 438. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
 
-The twin of `test/row_locking_conc.sh`, with the same 88 check names. They come from #2095 batch 2, steps 2 and 3 of batch 4, and the reviews of steps 1 to 4. It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
+The twin of `test/row_locking_conc.sh`, with the same 89 check names. They come from #2095 batch 2, steps 2 and 3 of batch 4, and the reviews of steps 1 to 4. It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
 
 The arms cover P: a locker waits for a running statement's marks, and with the table full, where the overflow count must rise. Another writer's 16 marks fill the table while a second writer, on another table, updates one row. The table must read 16 entries in use, and the second writer's mark must overflow it once. A FOR KEY SHARE inside a running statement leaves no orphan. A READ COMMITTED locker whose snapshot predates the writer's commit gets 40001, not the old row. A row updated in a rolled-back block of a running statement is not locked. The nested UPDATE fails itself, so its mark is never flushed to the catalog and stays in the table. A terminated writer's entries are gone. The terminated backend runs its abort, so this pins the abort's cleanup, not a sweep.
 
@@ -19101,6 +19101,7 @@ One mutant survives by design. Without the sweep of entries whose transaction ha
 | `test_prune` | VACUUM keeps a carried record while its holder runs, and removes the records and forward pointers once the holders have ended |
 | `test_vcoal` | with `pgcolumnar.reclaim_coalesce` off, VACUUM retires a fully updated group and prunes its pointers without an error |
 | `test_skipfol` | a SKIP LOCKED that skips a row while following it leaves no tag behind |
+| `test_busyhop` | a SKIP LOCKED that skips a row at a later version's busy tag leaves no tag on the versions it passed |
 | `test_ptrprune` | VACUUM keeps the pointer of a writer that committed while a locker was about to read it |
 
 The review of steps 1 to 3 added 8 checks (#2095, findings 1, 3, 4 and 7). Each was measured on `f6407f67`, PG 18, in both harnesses with the same names. The takeover arm and its premise fail on the code before finding 1's fix. There, the second writer's UPDATE and the later FOR UPDATE both get through, and no entry is in use. PUBAFTERTEST makes the UPDATE path test the row's lockers before it publishes. It fails the publish-first check and finding 7's documented gate deadlock. GATEEXCL makes writers test the gate in Exclusive. It fails the escalated FOR KEY SHARE against DELETE arm. It also fails the documented gate deadlock, since its writer no longer waits at the gate. Finding 5 added 2 more checks, on `85b95032`. CACHESTALE makes the carried-record cache compare only the storage and the transaction. It fails only the arm where a DELETE must see a record committed after its transaction's first DELETE. The takeover and escalated-DELETE arms are also cases of `test_heap_control` and `test_pgcolumnar`.
@@ -19112,6 +19113,8 @@ The review of step 4 added 15 checks (#2095, findings 1, 2, 4 and 5). The prepar
 OffgridwithJD's recheck of step 4 added 3 more checks. Each was measured in both harnesses with the same names, on PG 18:
 - **Red on `0e59366e`:** VACUUM with coalescing off fails with XX000 and leaves 117 pointer rows. The SKIP LOCKED arm's DELETE gets 55P03. The pointer-prune arm sees 0 pointers there, because its pause is part of the fix.
 - **Mutants, on `72855139`:** NOCCI drops the CommandCounterIncrement before the prune. NOFOLREL releases none of the follow's tags on a skip. PRUNEPTRALL drops the pointer prune's xmin test. `pgcolumnar.row_lock_hold_ms` now also pauses the follow before it reads a pointer from the catalog.
+
+OffgridwithJD's approval of step 4 added 1 more check, the busy-hop arm. A SKIP LOCKED follow takes version 2's tag, then finds version 3's tag busy and skips. It must release version 2's tag. NOHOPREL, which skips that release, survived every earlier arm. Measured on `a8e11c55`, PG 18, in both harnesses with the same names: the arm passes, and NOHOPREL fails only this arm.
 
 ## 439. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table
 
