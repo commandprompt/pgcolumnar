@@ -483,6 +483,7 @@ behaviour, the source of that number is named.
 - [435. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext](#435-test_objstore_sink_refusal_leakpy-a-remote-export-refused-while-its-target-is-resolved-leaves-nothing-in-topmemorycontext)
 - [436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS](#436-test_objstore_web_identitypy-s3-credentials-from-a-web-identity-token-through-sts)
 - [437. test_objstore_sts_renewal.py: web identity credentials renewed while a read or a write runs](#437-test_objstore_sts_renewalpy-web-identity-credentials-renewed-while-a-read-or-a-write-runs)
+- [438. test_unique_check_catalog_lock.py: no unique index insert waits on a catalog lock under the btree leaf lock](#438-test_unique_check_catalog_lockpy-no-unique-index-insert-waits-on-a-catalog-lock-under-the-btree-leaf-lock)
 
 ## 1. How to read a test in here
 
@@ -19087,3 +19088,29 @@ Seven checks are never red: three premises, the static-key control, the terminat
 | --- | --- |
 | `test_sts_renewal_at_signing_time` | one case per check of the shell suite, by its name |
 | `test_sts_renewal_suite_can_run_here` | the shell's skips, or the object and server premise |
+
+## 438. test_unique_check_catalog_lock.py: no unique index insert waits on a catalog lock under the btree leaf lock
+
+The twin of `test/unique_check_catalog_lock.sh`, with the same 21 check names (#2447). `_bt_check_unique` calls our index fetch with the leaf page locked exclusively, and the fetch reads `pgcolumnar.row_group` and `pgcolumnar.delete_vector` through their primary keys. Catalog reads release their lock at close, so the fetch asked for those locks again under the leaf's LWLock, where interrupts are held off. A write now takes them when it makes its write state, and the validation scan of `CREATE INDEX CONCURRENTLY` before it inserts. The inserting session runs with `lock_timeout = 2s`: an ordinary lock wait ends with 55P03, and a wait under the leaf lock is still there eight seconds later, so the arm reports the lock it waits on. Arms: `LOCK` of `delete_vector` and of `row_group` with the INSERT its transaction's first statement (L1, L2); after the transaction read the table (L3, the issue's shape); after it wrote the table, where `LOCK` must give up and the duplicate fail at once with 23505 (L4); `VACUUM FULL` of `delete_vector` and `REINDEX` of both primary keys queued behind a reader (Q1, R1, R2); and `CREATE UNIQUE INDEX CONCURRENTLY` held by an advisory lock its expression takes, in its validation scan right before it inserts a key whose old version is indexed, while `row_group` is locked (C1).
+
+Removal proof, on PG 18 and PG 18 cassert, in both harnesses with the same names. HEAD passes 21 of 21 on PG 15, 16, 17, 18, 18 cassert and 19. Main fails the same 9 in both: every arm's insert or scan is stuck past `lock_timeout` on the catalog lock (`delete_vector`, `row_group`, or the primary key the `REINDEX` waits for), and in L4 `LOCK` is granted. Eight mutants, on PG 18, each killed in both harnesses:
+
+| Mutant | Fails |
+| --- | --- |
+| no lock when the write state is made | L1, L2, L3, both L4 checks, Q1, R1, R2 |
+| no lock before the validation scan | C1 |
+| the tables locked, not their primary keys | R1, R2 |
+| `row_group` not locked | L2, C1 |
+| `row_group_pkey` not locked | R2 |
+| `delete_vector` not locked | L1, L3, both L4 checks, Q1, and Q1's `VACUUM FULL` ends in a deadlock error |
+| `delete_vector_pkey` not locked | R1 |
+| each lock released as soon as it is taken | both L4 checks, C1 |
+
+The last mutant is why L4 and C1 exist: a lock taken and let go still makes the write wait behind DDL that is already there, so L1 to R2 pass under it. Only DDL that arrives after the write started, and before its unique check, tells a lock held to the fetch from one released at once. Never red: the seven premises, R1's and R2's `REINDEX` completing, C1's valid index, and the liveness check. Q1's `VACUUM FULL` completing is red under the unlocked `delete_vector`: the writer, holding `delete_vector_pkey` and stuck under the leaf lock behind the `VACUUM FULL`, is a lock the `VACUUM FULL` then waits for, and the deadlock detector ends it with 40P01.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_no_unique_check_waits_on_a_catalog_lock_under_the_leaf_lock` | one case per arm check and premise of the shell suite, by its name |
+| `test_no_backend_died_in_the_catalog_lock_arms` | the measuring connection is still the same backend at the end |

@@ -1170,6 +1170,17 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- An insert into a columnar table with a unique index no longer waits, past
+  `lock_timeout` and any cancel, while `VACUUM FULL`, `CLUSTER`, `REINDEX` or
+  `LOCK TABLE` on `pgcolumnar.row_group`, `pgcolumnar.delete_vector` or their
+  primary keys holds or waits for its lock (#2447). The unique check reads those
+  catalogs while it holds the btree page's lock, and asked for their locks again
+  there, where interrupts are held off. It waited until the DDL ended, and every
+  other insert into that index page waited behind it. `CREATE UNIQUE INDEX
+  CONCURRENTLY` could wait the same way in its validation scan. A write now
+  takes those four locks before its first row and keeps them until its
+  transaction ends, so the wait happens there, as an ordinary lock wait. The
+  cost is that such DDL now waits for open writing transactions.
 - An `UPDATE` of a row whose row group a concurrent rewrite, such as
   `compact_rewrite` or `recluster`, retired and committed fails with the
   retryable `40001` (`row group was compacted concurrently`) on a table with a
