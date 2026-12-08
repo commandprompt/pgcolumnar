@@ -498,7 +498,7 @@ def _reuse_conflict_arms(pri, sb, sb_dir, expect):
         hz_xmin = _qd(sb, "rp_hz", "SELECT backend_xmin::text FROM pg_stat_activity WHERE application_name = 'rp_hz'")
         pw.commit()
         pw.close()
-        hz_freed = _qd(pri, "rp_hz", "SELECT max(freed_xid)::text FROM pgcolumnar.free_space "
+        hz_freed = _qd(pri, "rp_hz", "SELECT max(freed_xid)::text::xid8::xid::text FROM pgcolumnar.free_space "
                                      "WHERE storage_id = pgcolumnar.get_storage_id('rp_hz')")
         reused = _rewrite2(pri, "rp_hz")
         assert _caught_up(pri, sb), "the standby did not catch up (rp_hz rewrites)"
