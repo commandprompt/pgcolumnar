@@ -2725,7 +2725,13 @@ pgcolumnar_relation_vacuum(Relation rel, COLUMNAR_VACUUM_PARAMS params,
 	pgcolumnar_leave_lazy_vacuum();
 	PgColumnarRetireFullyDeletedGroups(rel);
 
-	/* records and pointers no running transaction can need (#2095, finding 5) */
+	/*
+	 * Records and pointers no running transaction can need (#2095, finding 5).
+	 * The retire above deleted its groups' pointer rows, and only coalescing
+	 * makes them invisible to this command's catalog scans. Without it the
+	 * prune met them again (#2095 step 4 recheck, finding 1).
+	 */
+	CommandCounterIncrement();
 	(void) PgColumnarPruneRowLockCatalog(PgColumnarStorageId(rel),
 										 PgColumnarOldestXmin(rel));
 
@@ -3892,6 +3898,24 @@ pgcolumnar_open_mark(Relation rel, uint64 storageId, uint64 row,
 }
 
 /*
+ * pgcolumnar_follow_release
+ *		SKIP LOCKED: a skipped row must not stay locked, so the tags the follow
+ *		took fresh on later versions go too (#2095 step 4 recheck, finding 2).
+ *		Any other result keeps them, to the end of the transaction.
+ */
+static void
+pgcolumnar_follow_release(Relation rel, const uint64 *taken, int ntaken,
+						  LockTupleMode mode, TM_Result r)
+{
+	int			i;
+
+	if (r != TM_WouldBlock)
+		return;
+	for (i = 0; i < ntaken; i++)
+		PgColumnarRowTagRelease(rel, taken[i], mode);
+}
+
+/*
  * pgcolumnar_follow_forward
  *		A KeyShare locker that skipped the wait for an open non-key UPDATE of
  *		row (K2) locks the new version too, and on along the pointers while each
@@ -3914,6 +3938,9 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 						  TM_FailureData *tmfd, TupleTableSlot *slot)
 {
 	int			hops;
+	uint64	   *taken = NULL;	/* rows whose tag this call took fresh */
+	int			ntaken = 0;
+	int			maxtaken = 0;
 
 	for (hops = 0; hops < 100000; hops++)
 	{
@@ -3927,6 +3954,8 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			SnapshotData dirty;
 			NativeRowGroupMetadata *rg;
 
+			/* a test pauses here, before the catalog read (step 4 recheck, finding 3) */
+			PgColumnarRowLockHold();
 			InitDirtySnapshot(dirty);
 			rg = PgColumnarLookupRowGroup(storageId, &dirty, row);
 			if (rg != NULL)
@@ -3939,7 +3968,20 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 
 		r = PgColumnarRowTagLock(rel, forward, mode, wait_policy, &fresh);
 		if (r != TM_Ok)
+		{
+			pgcolumnar_follow_release(rel, taken, ntaken, mode, r);
 			return r;
+		}
+		if (fresh)
+		{
+			if (ntaken == maxtaken)
+			{
+				maxtaken = Max(8, maxtaken * 2);
+				taken = taken == NULL ? palloc(sizeof(uint64) * maxtaken)
+					: repalloc(taken, sizeof(uint64) * maxtaken);
+			}
+			taken[ntaken++] = forward;
+		}
 
 		row = forward;
 		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
@@ -3964,6 +4006,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 						(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
 						 errmsg("could not obtain lock on row in relation \"%s\"",
 								RelationGetRelationName(rel))));
+			pgcolumnar_follow_release(rel, taken, ntaken, mode, TM_WouldBlock);
 			return TM_WouldBlock;
 		}
 		if (!TransactionIdDidCommit(xwait))
