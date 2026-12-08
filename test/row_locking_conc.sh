@@ -448,6 +448,44 @@ both1 "on a table with no unique index, a second writer of a row a running state
 check "the running statement's mark stays in the table after another writer of its row rolls back" \
 	"$(cat "$W/to_used" 2>/dev/null || echo 'not measured')" "1"
 
+# #2095 review, finding 3: the writer publishes its mark before it tests the row's
+# lockers (section 5). While W waits for b's FOR SHARE, its mark is already in use.
+pubfirst() {
+	local t i used
+	t="pf${N}"
+	fresh "$t" pgcolumnar
+	send b "BEGIN; SELECT v FROM $t WHERE id = 1 FOR SHARE;"
+	sess_sync b "pfb$N" >/dev/null
+	bgw "pw$N" "UPDATE $t SET v = 5 WHERE id = 1;"
+	for i in $(seq 1 200); do
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		        WHERE s.application_name = 'rl_pw$N' AND NOT l.granted")" -gt 0 ] && break
+		sleep 0.05
+	done
+	used="$(q "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")"
+	send b "ROLLBACK;"
+	sess_sync b "pfe$N" >/dev/null
+	wait "${BGW[pw$N]}"
+	echo "$used"
+}
+N=$((N + 1)); check "a writer waiting for a FOR SHARE holder has published its mark first: one entry is in use while it waits" "$(pubfirst)" "1"
+
+# #2095 review, finding 4: past the budget the gate alone guards the escalated rows,
+# so a DELETE tests it in AccessExclusive, which an escalated FOR KEY SHARE blocks.
+escks() {
+	local am="$1" t r
+	t="ek${N}_${am:0:1}"
+	fresh "$t" "$am"
+	send b "BEGIN; SELECT count(*) FROM (SELECT 1 FROM $t WHERE id <= 1500 FOR KEY SHARE) s;"
+	sess_sync b "ekb$N" >/dev/null
+	r="$(q_state "BEGIN; SET LOCAL lock_timeout = '2s'; DELETE FROM $t WHERE id = 1400; ROLLBACK;")"
+	send b "ROLLBACK;"
+	sess_sync b "eke$N" >/dev/null
+	echo "$r"
+}
+both1 "past the budget, a DELETE of a row an escalated FOR KEY SHARE holds waits for it, and gets 55P03 at its lock timeout" \
+	"55P03" escks
+
 # ---- R1, R2: past the budget ------------------------------------------------------------
 both "a non-key UPDATE of a parent row does not wait while 5000 FK child inserts are open" \
 	"none|ok|1:5" "none|ok|1:5" fk "INSERT INTO %s_c SELECT g % 3000 + 1 FROM generate_series(1, 5000) g;" ROLLBACK "$U1"

@@ -298,6 +298,40 @@ def _takeover(dsn, t, am):
     return f"B:{b}|L:{lk}|{rl1._read(dsn, f'SELECT count(*) || chr(58) || coalesce(min(v), -1) FROM {t} WHERE id = 1')}"
 
 
+def _pubfirst(dsn, t):
+    """#2095 review, finding 3, as the shell's pubfirst -> entries in use while W waits"""
+    rl1._fresh(dsn, t, "pgcolumnar")
+    b = psycopg.connect(dsn)
+    try:
+        b.execute(f"SELECT v FROM {t} WHERE id = 1 FOR SHARE")
+        errs = {}
+        w = _bg(dsn, f"pw_{t}", [f"UPDATE {t} SET v = 5 WHERE id = 1", "COMMIT"], errs)
+        for _ in range(200):
+            if rl1._read(dsn, "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) "
+                              f"WHERE s.application_name = 'rl_pw_{t}' AND NOT l.granted") not in ("", "0"):
+                break
+            time.sleep(0.05)
+        used = rl1._read(dsn, "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")
+        b.rollback()
+        w.join(60)
+        return used
+    finally:
+        b.close()
+
+
+def _escks(dsn, t, am):
+    """#2095 review, finding 4, as the shell's escks -> the DELETE's outcome"""
+    rl1._fresh(dsn, t, am)
+    b = psycopg.connect(dsn)
+    try:
+        b.execute(f"SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id <= 1500 FOR KEY SHARE) s")
+        r = _txn_state(dsn, f"DELETE FROM {t} WHERE id = 1400")
+        b.rollback()
+        return r
+    finally:
+        b.close()
+
+
 def _skiprel(dsn, t, am):
     """A writer holds row 1; b's SKIP LOCKED over rows 1..3 passes it and stays open; the
     writer rolls back; NOWAIT on row 1 -> "skipped=<b's count> after=<the NOWAIT's outcome>" """
@@ -520,6 +554,9 @@ def rlc(pgc_cluster):
         for am in ("heap", "pgcolumnar"):
             r[("takeover", am)] = _takeover(dsn, f"to_{am[0]}", am)
         r["takeover_used"] = USAGE.get("to", "not measured")
+        r["pubfirst"] = _pubfirst(dsn, "pf")
+        for am in ("heap", "pgcolumnar"):
+            r[("escks", am)] = _escks(dsn, f"ek_{am[0]}", am)
         for am in ("heap", "pgcolumnar"):
             r[("skiprel", am)] = _skiprel(dsn, f"sk_{am[0]}", am)
         for key, _n, _eh, _ec, kind, bsql, bend, asql, opt in SCEN:
@@ -591,6 +628,8 @@ MORE = [
      "ok", "ok"),
     ("takeover", "on a table with no unique index, a second writer of a row a running statement updated waits, and after it rolls back FOR UPDATE still waits",
      "B:55P03|L:55P03|1:5", "B:55P03|L:55P03|1:5"),
+    ("escks", "past the budget, a DELETE of a row an escalated FOR KEY SHARE holds waits for it, and gets 55P03 at its lock timeout",
+     "55P03", "55P03"),
 ]
 ALL = ([(k, n, eh, ec) for k, n, eh, ec in NAP] + [(a[0], a[1], a[2], a[3]) for a in SCEN] + MORE)
 
@@ -605,6 +644,11 @@ def test_heap_control(rlc, expect, arm):
 def test_pgcolumnar(rlc, expect, arm):
     key, name, _eh, ec = arm
     expect.text(rlc[(key, "pgcolumnar")], ec, name)
+
+
+def test_pubfirst(rlc, expect):
+    expect.text(rlc["pubfirst"], "1",
+                "a writer waiting for a FOR SHARE holder has published its mark first: one entry is in use while it waits")
 
 
 def test_takeover_mark_stays(rlc, expect):
