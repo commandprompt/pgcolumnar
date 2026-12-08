@@ -1408,6 +1408,14 @@ extern void PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows,
 										 int nrows);
 extern void PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber);
 extern void PgColumnarRowLockHold(void);
+
+/* dev/test: where step 4d pauses for pgcolumnar.row_lock_hold_ms (#2095) */
+#define PGCOLUMNAR_COUNT_HOLD_NONE		0
+#define PGCOLUMNAR_COUNT_HOLD_PUBLISH	1	/* a writer, before its publish hold */
+#define PGCOLUMNAR_COUNT_HOLD_POINTER	2	/* a writer, between publish and pointer */
+#define PGCOLUMNAR_COUNT_HOLD_LOCKER	3	/* a locker, after its tag, before the marks */
+extern int	pgcolumnar_row_lock_count_hold;
+extern void PgColumnarRowCountHold(int point);
 extern int	PgColumnarRowTagHolders(Relation rel, uint64 rowNumber,
 									TransactionId **xids);
 extern void PgColumnarRowTagTestWrite(Relation rel, uint64 rowNumber,

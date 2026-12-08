@@ -809,6 +809,7 @@ PgColumnarRowMarkPublish(uint64 storageId, uint64 rowNumber, uint8 kind,
 		maxLocals = n;
 	}
 
+	PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PUBLISH);
 	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
 	/* the count, read in the hold that publishes (COUNTBEFOREPUB) */
 	*holders = row_count_holders_locked(relid);

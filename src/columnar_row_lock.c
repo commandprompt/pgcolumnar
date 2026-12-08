@@ -97,6 +97,7 @@
 bool		pgcolumnar_enable_row_update_lock = true;
 int			pgcolumnar_row_lock_buckets = 1024;
 int			pgcolumnar_row_lock_hold_ms = 0;	/* dev/test: #2376 pause inside a probe */
+int			pgcolumnar_row_lock_count_hold = PGCOLUMNAR_COUNT_HOLD_NONE;
 
 /*
  * The class-104 buckets this backend's current top transaction was granted
@@ -195,6 +196,19 @@ PgColumnarRowLockHold(void)
 		CHECK_FOR_INTERRUPTS();
 		remaining -= slice;
 	}
+}
+
+/*
+ * PgColumnarRowCountHold
+ *		Dev/test (#2095 step 4d): pause for pgcolumnar.row_lock_hold_ms at the
+ *		point pgcolumnar.row_lock_count_hold names, so a test can run a locker or
+ *		a writer inside a window the holder count must close.
+ */
+void
+PgColumnarRowCountHold(int point)
+{
+	if (pgcolumnar_row_lock_count_hold == point)
+		PgColumnarRowLockHold();
 }
 
 /*
@@ -780,6 +794,7 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 		{
 			LockRelease(&gate, lockmode, false);
 			*fresh = true;
+			PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_LOCKER);
 			return TM_Ok;
 		}
 

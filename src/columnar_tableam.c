@@ -130,6 +130,14 @@ int			pgcolumnar_delete_flush_hold_ms = 0;	/* dev/test: #2268 flush lock-to-row 
 int			pgcolumnar_validate_hold_ms = 0;	/* dev/test: #2099 reference snapshot to first row group */
 
 /* pgcolumnar.objstore_s3_addressing (#621, #2091) */
+static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
+	{"none", PGCOLUMNAR_COUNT_HOLD_NONE, false},
+	{"publish", PGCOLUMNAR_COUNT_HOLD_PUBLISH, false},
+	{"pointer", PGCOLUMNAR_COUNT_HOLD_POINTER, false},
+	{"locker", PGCOLUMNAR_COUNT_HOLD_LOCKER, false},
+	{NULL, 0, false}
+};
+
 static const struct config_enum_entry pgcolumnar_s3_addressing_options[] = {
 	{"path", COLUMNAR_S3_ADDRESSING_PATH, false},
 	{"virtual", COLUMNAR_S3_ADDRESSING_VIRTUAL, false},
@@ -3793,6 +3801,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 		 * count is read again with the pointer: a locker that raised it since
 		 * the publish may hold a tag now, and is captured (NOREREAD).
 		 */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_POINTER);
 		PgColumnarMarkRowForward(rel, oldRowNumber, rowNumber);
 		if (!published ||
 			!PgColumnarRowMarkSetForward(PgColumnarStorageId(rel), oldRowNumber,
@@ -8606,6 +8615,16 @@ _PG_init(void)
 							PGC_SUSET,
 							GUC_UNIT_MS | GUC_NOT_IN_SAMPLE,
 							NULL, NULL, NULL);
+
+	DefineCustomEnumVariable("pgcolumnar.row_lock_count_hold",
+							 "Dev/test: the step 4d point that pauses for row_lock_hold_ms.",
+							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks.",
+							 &pgcolumnar_row_lock_count_hold,
+							 PGCOLUMNAR_COUNT_HOLD_NONE,
+							 pgcolumnar_count_hold_options,
+							 PGC_SUSET,
+							 GUC_NOT_IN_SAMPLE,
+							 NULL, NULL, NULL);
 
 	DefineCustomBoolVariable("pgcolumnar.autovacuum",
 							 "Run the pgColumnar maintenance daemon (compact_rewrite / recluster, and expire when pgcolumnar.autovacuum_expire is on).",
