@@ -7870,6 +7870,25 @@ native_reclaim_reconcile	native_reclaim_reconcile	plain compact reconciled the s
 native_reclaim_reconcile	native_reclaim_reconcile	row count intact	15;16;17;18;19	never	-
 native_reclaim_reconcile	native_reclaim_reconcile	stale overlapping free row injected	15;16;17;18;19	never	-
 native_reclaim_reconcile	native_reclaim_reconcile	truncate reconciled the stale row	15;16;17;18;19	2026-10-22	columnar_metadata.c: PgColumnarReconcileFreeList never drops a free row, overlapping or not
+native_reclaim_wraparound	native_reclaim_wraparound	after 2^31 transactions, a recluster reuses the range freed before them, so the file does not grow	15;16;17;18;19	2026-12-08	columnar_metadata.c: the reuse gate compares the 32-bit freed xid with the oldest xmin in circular order (#2445);main's code: freed_xid is a 32-bit xid nothing freezes, compared with the oldest xmin in circular order (#2445)
+native_reclaim_wraparound	native_reclaim_wraparound	after 2^31 transactions, truncate drops the tail range freed before them	15;16;17;18;19	2026-12-08	columnar_metadata.c: the truncation gate compares the 32-bit freed xid with the oldest xmin in circular order (#2445);main's code: freed_xid is a 32-bit xid nothing freezes, compared with the oldest xmin in circular order (#2445)
+native_reclaim_wraparound	native_reclaim_wraparound	after 2^31 transactions, truncating a tail freed on both sides of them logs the newer free as the standby conflict horizon	15;16;17;18;19	2026-12-08	columnar_metadata.c: the truncation gate compares the 32-bit freed xid with the oldest xmin in circular order (#2445);columnar_metadata.c: the truncation horizon is the 32-bit circular maximum of the tail's freed xids (#2445)
+native_reclaim_wraparound	native_reclaim_wraparound	b reads all its rows after those reclusters	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	control: a recluster reuses a range freed after the jumps, so the file does not grow	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	control: in epoch 1, with no older snapshot open, a recluster reuses a range whose freed_xid is 32 bits	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	control: truncate drops a tail range freed after the jumps	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	heap control: an insert after 2^31 transactions reuses the space heap freed before them	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	in epoch 1, a newly freed range records its full xid, at least 2^32	15;16;17;18;19	2026-12-08	columnar_metadata.c: record_free_space stores the 32-bit xid, not the full xid (#2445)
+native_reclaim_wraparound	native_reclaim_wraparound	in epoch 1, a recluster does not reuse a range whose freed_xid is 32 bits while a snapshot older than its free is open	15;16;17;18;19	2026-12-08	columnar_metadata.c: a 32-bit freed_xid read in epoch 1 or later is not widened (#2445)
+native_reclaim_wraparound	native_reclaim_wraparound	n reads all its rows after that recluster	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	no backend of the private cluster was terminated by a signal	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	premise: after pg_resetwal -e 1 the cluster is in epoch 1	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	premise: before the jumps, recluster freed one range of n and compact freed one tail range of t	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	premise: core's anti-wraparound VACUUM never picks n or t: their relfrozenxid is 0	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	premise: the cluster is more than 2^31 transactions past both frees and still reads n and t	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	premise: the range of b now records 32 bits, and a snapshot older than its free is open	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	premise: the ranges freed before the jumps are still recorded as they were	15;16;17;18;19	never	-
+native_reclaim_wraparound	native_reclaim_wraparound	t reads all its rows after that truncate	15;16;17;18;19	never	-
 native_recluster	native_recluster	VACUUM set the visibility map, so the index-only count answers from the index before the recluster	15;16;17;18;19	never	-
 native_recluster	native_recluster	box parity (pre-recluster)	15;16;17;18;19	never	-
 native_recluster	native_recluster	full-table parity after recluster	15;16;17;18;19	2026-10-16	columnar_vacuum.c: recluster_online retires none of the old groups (PgColumnarRetireGroup removed)
@@ -8324,6 +8343,39 @@ native_truncate	native_truncate	truncate reclaims once the snapshot from just be
 native_truncate	native_truncate	truncate reclaims once the writer in another database ends	15;16;17;18;19	never	-
 native_truncate	native_truncate	truncate refused inside a transaction block	15;16;17;18;19	2026-10-16	pgcolumnar.truncate() runs inside a transaction block, its IsTransactionBlock refusal removed (columnar_vacuum.c)
 native_truncate	native_truncate	truncate returned blocks	15;16;17;18;19	2026-11-02	pgc_retry_past_horizon cut to one call (the code before the fix), a second session holding a snapshot from before the DELETE (#1979);pgcolumnar.truncate() returns 0 without truncating (columnar_vacuum.c)
+native_upgrade_converge	native_upgrade_converge	1.0-alpha -> 1.0-alpha5 converges to a fresh 1.0-alpha5 catalog	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha -> 1.0-alpha5 upgrade applies without error	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha is at 1.0-alpha5 after upgrade	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha2 -> 1.0-alpha5 converges to a fresh 1.0-alpha5 catalog	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha2 -> 1.0-alpha5 upgrade applies without error	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha2 is at 1.0-alpha5 after upgrade	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha3 -> 1.0-alpha5 converges to a fresh 1.0-alpha5 catalog	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha3 -> 1.0-alpha5 upgrade applies without error	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha3 is at 1.0-alpha5 after upgrade	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha4 -> 1.0-alpha5 converges to a fresh 1.0-alpha5 catalog	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha4 -> 1.0-alpha5 upgrade applies without error	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	1.0-alpha4 is at 1.0-alpha5 after upgrade	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	after ALTER EXTENSION UPDATE, TRUNCATE and DROP TABLE succeed	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	after ALTER EXTENSION UPDATE, pgcolumnar.vacuum() succeeds and keeps them	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	after ALTER EXTENSION UPDATE, the same rows are there	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	control default_version is 1.0-alpha5	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	every staged install script is the committed fixture, not a leftover	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	fresh 1.0-alpha5 install has objects to compare	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	in the window, DROP TABLE is refused and names ALTER EXTENSION UPDATE	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	in the window, TRUNCATE is refused and names ALTER EXTENSION UPDATE	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	in the window, a columnar table is written, deleted from and read	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	in the window, pgcolumnar.vacuum() is refused and names ALTER EXTENSION UPDATE	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	in the window, the refused operations changed nothing	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	premise: every fixture named for staging was staged	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	premise: no earlier run of this suite died with a backup still staged	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	premise: that catalog has no retired_group, which this library deletes from	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	premise: the epoch-1 cluster is in epoch 1, at 1.0-alpha4, with six 32-bit freed_xid rows	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	premise: the fixture sweep found fixtures to compare against their tags	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	premise: the window database runs this library over the previous release's catalog	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	the 1.0-alpha2 fixture is byte-identical to what v1.0-alpha2 shipped	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	the 1.0-alpha3 fixture is byte-identical to what v1.0-alpha3 shipped	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	the 1.0-alpha4 fixture is byte-identical to what v1.0-alpha4 shipped	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	the 1.0-alpha4 upgrade widens each 32-bit freed_xid to its full xid in epoch 1, and keeps 0, 1 and 2	15;16;17;18;19	2026-12-08	pgcolumnar--1.0-alpha4--1.0-alpha5.sql: the upgrade leaves each freed_xid at its 32 bits (#2445)
 native_vacuum_race	native_vacuum_race	cluster() keeps rows committed during its snapshot window (#295)	15;16;17;18;19	2026-12-03	columnar_vacuum.c: pgcolumnar_compact_relation and its curve twin register the caller's active snapshot instead of a fresh one after the lock (#295 reverted)
 native_vacuum_race	native_vacuum_race	cluster() preserves the exact row set	15;16;17;18;19	2026-12-03	columnar_vacuum.c: pgcolumnar_compact_relation and its curve twin register the caller's active snapshot instead of a fresh one after the lock (#295 reverted)
 native_vacuum_race	native_vacuum_race	premise: cluster() -- A's rows are outside B's snapshot	15;16;17;18;19	never	-

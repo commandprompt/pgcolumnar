@@ -2159,9 +2159,12 @@ pgc_retry_past_horizon() {
 #
 # truncate removes a freed range only when the oldest-xmin horizon has passed the
 # transaction that freed it (free_space.freed_xid). The count itself is
-# _pgc_horizon_blockers_since, below.
+# _pgc_horizon_blockers_since, below. freed_xid is a full 64-bit xid (#2445), so
+# it goes through xid8 to xid, its low 32 bits, before age(): a bigint at or past
+# 2^32 does not cast to xid, and the age is right for a range freed less than 2^31
+# transactions ago, which is every range this waits for.
 pgc_freed_range_blockers() {
-	_pgc_horizon_blockers_since "SELECT min(age(freed_xid::text::xid)) AS a FROM pgcolumnar.free_space
+	_pgc_horizon_blockers_since "SELECT min(age(freed_xid::text::xid8::xid)) AS a FROM pgcolumnar.free_space
 	                              WHERE storage_id = pgcolumnar.get_storage_id('$1') AND freed_xid >= 3"
 }
 

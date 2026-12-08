@@ -860,7 +860,7 @@ before="$(sess_run hz "BEGIN ISOLATION LEVEL REPEATABLE READ; $rp_sel;")"
 hz_xmin="$(sb_q "SELECT backend_xmin FROM pg_stat_activity WHERE application_name = 'rp_hz'")"
 sess_run pw "COMMIT;" >/dev/null
 sess_close pw
-hz_freed="$(q "SELECT max(freed_xid) FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('rp_hz')")"
+hz_freed="$(q "SELECT max(freed_xid)::text::xid8::xid FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('rp_hz')")"
 reused="$(rp_rewrite2 rp_hz)"
 sync_or_fail "rp_hz rewrites"
 after="$(sess_run hz "$rp_sel;")"
