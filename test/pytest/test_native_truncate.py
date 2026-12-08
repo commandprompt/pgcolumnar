@@ -128,7 +128,7 @@ def test_truncate_shrinks_the_file_and_keeps_every_row(nt, expect):
 
 
 XDB_PREMISE = """
-WITH f AS (SELECT min(age(freed_xid::text::xid)) AS a FROM pgcolumnar.free_space
+WITH f AS (SELECT min(age(freed_xid::text::xid8::xid)) AS a FROM pgcolumnar.free_space
             WHERE storage_id = pgcolumnar.get_storage_id('n') AND freed_xid >= 3)
 SELECT count(*) FROM pg_stat_activity, f
  WHERE application_name = 'nt_xdb_holder' AND datname <> current_database()

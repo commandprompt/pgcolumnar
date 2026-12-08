@@ -3247,4 +3247,5 @@ guard_tests 961
 # #2436 (jdatcmd): 10021 + 1 (the failed-listing arm of objstore_sts_renewal) = 10022.
 # restated by jdatcmd onto a6ec02fa: 10022 + 0 (this branch's tests) = 10022.
 # #2445 (OffgridwithJD): 10022 + 12 (test_native_reclaim_wraparound.py, the twin of the new native_reclaim_wraparound suite) = 10034.
-cluster_tests 10034
+# #2445 fix (OffgridwithJD): 10034 + 7 (test_native_reclaim_wraparound.py's horizon, epoch and belt arms, 12 -> 19) + 1 (test_native_upgrade_converge.py's alpha4 widening arm) = 10042.
+cluster_tests 10042

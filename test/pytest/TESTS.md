@@ -8377,6 +8377,7 @@ Between installing a new library and running the update, a database runs the new
 | `test_the_staged_fixtures_are_the_committed_ones` | the control's `default_version`; no backup was already staged; every fixture was staged, and each staged script is the committed fixture |
 | `test_each_release_upgrades_to_a_fresh_catalog` | parametrized by the four fixtures: a fresh install of the target has more than 100 objects to compare, the upgrade applies, the extension is at the target, and its catalog equals the fresh install's |
 | `test_the_upgrade_window` | at the previous catalog: rows written, deleted and read; the three operations refused with the hint and nothing changed; after the update the rows are intact and all three succeed |
+| `test_the_alpha4_upgrade_widens_freed_xid_in_epoch_1` | a private cluster in epoch 1 (`pg_resetwal -e 1`) at 1.0-alpha4, with six 32-bit `free_space.freed_xid` rows; after the update each normal one is its full xid, one from just before the epoch boundary included, and 0, 1 and 2 are unchanged (#2445). Without the update's widening it stays 32 bits |
 | `test_the_fixture_sweep_found_fixtures` | the fixtures on disk, less the synthetic `1.0-alpha`, are not an empty list: an empty sweep would compare nothing and report clean |
 | `test_each_fixture_is_what_its_tag_shipped` | parametrized by those fixtures: each one's blob id equals `v<version>:pgcolumnar--<version>.sql`'s; with no git repository or no release tags it cannot run (UNMET_PRECONDITION) rather than pass. CI fetches the tags for it |
 
@@ -19094,11 +19095,15 @@ Seven checks are never red: three premises, the static-key control, the terminat
 
 ## 438. test_native_reclaim_wraparound.py: a range freed 2^31 transactions ago is reused and truncated
 
-The twin of `test/native_reclaim_wraparound.sh`, with the same 12 check names (#2445). A freed byte range keeps the 32-bit xid of the transaction that freed it, in `pgcolumnar.free_space.freed_xid`. Reuse and end truncation both require it to precede the oldest xmin, compared in circular order, and nothing freezes it. After 2^31 transactions it reads as being in the future, so the range is never reused, and a range in the tail stops end truncation for good.
+The twin of `test/native_reclaim_wraparound.sh`, with the same 19 check names (#2445). A freed byte range keeps the xid of the transaction that freed it, in `pgcolumnar.free_space.freed_xid`. Reuse and end truncation both require it to be behind the horizon. It was the 32-bit xid, compared in circular order, and nothing froze it: after 2^31 transactions it read as being in the future, so the range was never reused, and a range in the tail stopped end truncation for good. It is now the full 64-bit xid, tested with `GlobalVisCheckRemovableFullXid`.
 
 A private cluster frees one range of `n` (a recluster) and one tail range of `t` (a compact) at xid ~760. `pg_resetwal -x` then moves it forward in two jumps, each to the first xid of a commit-log page. The first goes to `0x7D000000`, less than 2^31 after the frees, where every heap relation of every database is frozen, template0 included. The second goes to `0x80010000`, more than 2^31 past the frees, with every datfrozenxid about 50M behind. The columnar tables are not vacuumed: core's anti-wraparound autovacuum never picks them, because their relfrozenxid is 0, and a premise asserts that.
 
-Red on main on PG 15, 16, 17, 18, 19 and 18 cassert, in both harnesses: the two arms fail (the file grows from 311296 to 458752 bytes while the old range stays free, and truncate returns 0), and the other ten checks pass. A throwaway gate that treats a `freed_xid` after the next xid as frozen passes all 12: the shell suite on PG 18 and 18 cassert, the twin on PG 18.
+A third table, `g`, gets a tail range before the jumps and a second one above it after them. Truncating both must log the newer free as the standby conflict horizon (#2440); `pg_waldump` reads it from the `XLOG_BTREE_REUSE_PAGE` record. In 32-bit circular order the old xid "follows" the new one.
+
+Then `pg_resetwal -e 1` moves the cluster into epoch 1, where a full xid and its low 32 bits differ. A range freed there must record at least 2^32. A build from before the 1.0-alpha5 tag stored 32 bits and shares the tag's version string, so no upgrade script runs between them. Such a value, read raw in epoch 1, is an epoch-0 xid about 2^32 old, so it must be widened when read. The suite writes one with an `UPDATE`. With no older snapshot open, a recluster reuses that range (control). With a snapshot older than the free open, a recluster must not reuse it.
+
+Red before the fix on PG 15, 16, 17, 18, 19 and 18 cassert, in both harnesses: of the first 12 checks, the two arms failed (the file grew from 311296 to 458752 bytes while the old range stayed free, and truncate returned 0), and the other ten passed. Mutants of the fix, each red in both harnesses on PG 18 and 18 cassert: storing the 32-bit xid (the epoch arm), no widening on read (the belt arm), the 32-bit comparison in the reuse gate or the truncation gate (the matching arm), and the 32-bit circular maximum for the truncation horizon (the horizon arm).
 
 ### Every test
 
@@ -19115,4 +19120,11 @@ Red on main on PG 15, 16, 17, 18, 19 and 18 cassert, in both harnesses: the two 
 | `test_control_reuse_after_the_jumps` | control: a range freed after the jumps is reused |
 | `test_control_truncate_after_the_jumps` | control: a tail range freed after the jumps is truncated |
 | `test_heap_control_reuses_space_freed_before_the_jumps` | heap control: an insert reuses space heap freed before the jumps |
+| `test_truncate_logs_the_newer_free_of_a_tail_freed_on_both_sides` | truncating a tail freed before and after the jumps logs the newer free as the conflict horizon |
+| `test_the_cluster_is_in_epoch_1` | premise: after `pg_resetwal -e 1` the next xid is in epoch 1 |
+| `test_a_range_freed_in_epoch_1_records_its_full_xid` | a range freed in epoch 1 records a `freed_xid` of at least 2^32 |
+| `test_belt_control_reuses_a_32_bit_range_with_no_older_snapshot` | control: with no older snapshot open, a recluster reuses a range whose `freed_xid` is 32 bits |
+| `test_belt_premise_a_32_bit_range_and_an_older_snapshot` | premise: `b`'s range records 32 bits and a snapshot older than its free is open |
+| `test_belt_keeps_a_32_bit_range_while_an_older_snapshot_is_open` | with that snapshot open, a recluster does not reuse the range, and the file grows |
+| `test_b_rows_after_the_reclusters` | `b` reads all its rows after them |
 | `test_no_backend_terminated_by_a_signal` | no backend of the private cluster died |

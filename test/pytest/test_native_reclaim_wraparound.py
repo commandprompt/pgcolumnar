@@ -1,11 +1,12 @@
 """Physical reclaim (Phase F) across 2^31 transactions (#2445). The pytest twin of
 `test/native_reclaim_wraparound.sh`, every check by the shell's name.
 
-A freed byte range keeps the 32-bit xid of the transaction that freed it, in
+A freed byte range keeps the xid of the transaction that freed it, in
 pgcolumnar.free_space.freed_xid. Reuse (PgColumnarAllocateFreeSpace) and end truncation
-(PgColumnarTrailingFreeSpaceSafe) both require it to precede the oldest xmin, compared in
-circular order, and nothing freezes it. After 2^31 transactions it reads as being in the
-future: the range is never reused and a tail range stops end truncation for good.
+(PgColumnarTrailingFreeSpaceSafe) both require it to be behind the horizon. Before #2445 it
+was the 32-bit xid, compared in circular order, and nothing froze it: after 2^31
+transactions it read as being in the future, the range was never reused and a tail range
+stopped end truncation for good. It is now the full 64-bit xid.
 
 A PRIVATE CLUSTER, moved forward with pg_resetwal in two jumps. The ranges are freed at xid
 ~760. The first jump goes to 0x7D000000 (2^31 - 50M: less than 2^31 after the free, so the
@@ -15,10 +16,17 @@ The second goes to 0x80010000 (2^31 + 65536), more than 2^31 past the free. Both
 first xid of a commit-log page, which the server zeroes itself.
 
 The columnar tables are not vacuumed: core's anti-wraparound autovacuum never picks them, as
-their relfrozenxid is 0, which a premise asserts. The arms assert the healthy outcome and are
-red on main. The controls free ranges after the jumps, in the same cluster.
+their relfrozenxid is 0, which a premise asserts. The arms assert the healthy outcome and were
+red before #2445. Truncating a tail freed on both sides of the jumps must log the newer free as
+the standby conflict horizon, which a 32-bit circular maximum gets wrong. The controls free
+ranges after the jumps, in the same cluster.
+
+Then pg_resetwal -e 1 moves the cluster into epoch 1. A range freed there must record a value
+of at least 2^32, and a 32-bit value written there by a build from before the 1.0-alpha5 tag
+must be widened when read, or its range is reused while a snapshot older than its free is open.
 """
 import pathlib
+import re
 import shutil
 import tempfile
 import time
@@ -124,6 +132,8 @@ def _scenario(pgc_cluster, r):
         _run(dsn, "SELECT pgcolumnar.recluster('n', 'v')")
         _table(dsn, "t")
         _run(dsn, "DELETE FROM t WHERE id > 3000", "SELECT pgcolumnar.compact('t')")
+        _table(dsn, "g")
+        _run(dsn, "DELETE FROM g WHERE id > 3000", "SELECT pgcolumnar.compact('g')")
         _run(dsn, "CREATE TABLE hh (id int, v int, p text) WITH (autovacuum_enabled = false)",
              "INSERT INTO hh SELECT g, -g, md5(g::text) FROM generate_series(1, 6000) g",
              "DELETE FROM hh WHERE id % 2 = 0", "VACUUM hh")
@@ -173,6 +183,79 @@ def _scenario(pgc_cluster, r):
         _run(dsn, "INSERT INTO hh SELECT g, -g, md5(g::text) FROM generate_series(2, 6000, 2) g")
         hh_now = _size(dsn, "hh")
         r["heap"] = "yes" if hh_now == hh_size else f"no (size {hh_size} -> {hh_now})"
+
+        # g's tail: the range freed before the jumps, and a second one freed above it now
+        _run(dsn, "INSERT INTO g SELECT g, -g, md5(g::text) FROM generate_series(6001, 8000) g",
+             "DELETE FROM g WHERE id > 6000", "SELECT pgcolumnar.compact('g')")
+        _quiet(dsn)
+        newest = _one(dsn, "SELECT (max(freed_xid) >> 32) || ':' || (max(freed_xid) & 4294967295) || '|' ||"
+                           " count(*) FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('g')")
+        node = _one(dsn, "SELECT pg_relation_filenode('g')")
+        lsn0 = _one(dsn, "SELECT pg_current_wal_lsn()")
+        g_trunc = _truncated(dsn, "g")
+        lsn1 = _one(dsn, "SELECT pg_current_wal_lsn()")
+        try:
+            dump = _asroot(["pg_waldump", "-r", "Btree", "-s", lsn0, "-e", lsn1, "-p", str(c.datadir / "pg_wal")],
+                           c.bindir, c.datadir, check=False)
+        except OSError as exc:
+            dump = f"pg_waldump failed: {exc}"
+        horizons = [m.group(2) for line in dump.splitlines()
+                    if "REUSE_PAGE" in line and re.search(rf"/{node}[;,]", line)
+                    for m in [re.search(r"(latestRemovedXid|snapshotConflictHorizon:) (\d+:\d+)", line)] if m]
+        want, _, nranges = newest.partition("|")
+        r["g horizon"] = ("yes" if g_trunc == "yes" and nranges == "2" and horizons == [want] else
+                          f"no (truncated: {g_trunc}, newest free|ranges: {newest}, logged horizons: {horizons or 'none'})")
+
+        # ---- epoch 1 ----
+        _asroot(["pg_ctl", "-D", str(c.datadir), "-m", "fast", "-w", "stop"], c.bindir, c.datadir)
+        c._started = False
+        _asroot(["pg_resetwal", "-e", "1", "-D", str(c.datadir)], c.bindir, c.datadir)
+        c.start()
+        _quiet(dsn)
+        r["epoch"] = _one(dsn, "SELECT pg_current_xact_id()::text::bigint >> 32")
+
+        _table(dsn, "e")
+        _run(dsn, "SELECT pgcolumnar.recluster('e', 'v')")
+        r["epoch free"] = _one(dsn, "SELECT count(*) || '|' || coalesce(bool_and(freed_xid >= 4294967296)::text, 'none')"
+                                    " FROM pgcolumnar.free_space WHERE storage_id = pgcolumnar.get_storage_id('e')")
+
+        def narrow(t):
+            _run(dsn, "UPDATE pgcolumnar.free_space SET freed_xid = freed_xid % 4294967296"
+                      f" WHERE storage_id = pgcolumnar.get_storage_id('{t}')")
+
+        _table(dsn, "b2")
+        _run(dsn, "SELECT pgcolumnar.recluster('b2', 'v')")
+        narrow("b2")
+        b2_ranges = _ranges(dsn, "b2")
+        _quiet(dsn)
+        b2_size = _size(dsn, "b2")
+        groups = _one(dsn, "SELECT pgcolumnar.recluster('b2', 'id')")
+        r["belt control"] = _reused(dsn, "b2", b2_ranges, b2_size, groups)
+
+        # a snapshot older than b's free stays open across the narrowing and the recluster
+        _table(dsn, "b")
+        holder = psycopg.connect(dsn, application_name="wrap_holder")
+        try:
+            holder.execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+            holder.execute("SELECT count(*) FROM pg_class").fetchone()
+            _run(dsn, "SELECT pgcolumnar.recluster('b', 'v')")
+            b_free = _one(dsn, "SELECT max(freed_xid) FROM pgcolumnar.free_space"
+                               " WHERE storage_id = pgcolumnar.get_storage_id('b')")
+            narrow("b")
+            b_ranges = _ranges(dsn, "b")
+            r["belt premise"] = _one(dsn, f"SELECT (SELECT bool_and(freed_xid = {b_free} % 4294967296 AND"
+                                          " freed_xid < 4294967296)::text FROM pgcolumnar.free_space"
+                                          " WHERE storage_id = pgcolumnar.get_storage_id('b')) || '|' ||"
+                                          " (SELECT count(*) FROM pg_stat_activity WHERE application_name = 'wrap_holder'"
+                                          f" AND backend_xmin::text::bigint <= {b_free} % 4294967296)")
+            b_size = _size(dsn, "b")
+            groups = _one(dsn, "SELECT pgcolumnar.recluster('b', 'id')")
+            now, size = _ranges(dsn, "b"), _size(dsn, "b")
+            r["belt"] = (f"{groups}|kept" if size > b_size and b_ranges in now else
+                         f"{groups}|reused (size {b_size} -> {size}, free ranges before: {b_ranges}, after: {now})")
+        finally:
+            holder.close()
+        r["b rows"] = _one(dsn, "SELECT count(*) || '|' || sum(id) || '|' || sum(length(p)) FROM b")
 
         log = (work / "d" / "server.log").read_text(errors="replace")
         r["signals"] = log.count("terminated by signal")
@@ -256,6 +339,48 @@ def test_heap_control_reuses_space_freed_before_the_jumps(rw, expect):
     if _runnable(rw, expect):
         expect.text(rw["heap"], "yes",
                     "heap control: an insert after 2^31 transactions reuses the space heap freed before them")
+
+
+def test_truncate_logs_the_newer_free_of_a_tail_freed_on_both_sides(rw, expect):
+    if _runnable(rw, expect):
+        expect.text(rw["g horizon"], "yes",
+                    "after 2^31 transactions, truncating a tail freed on both sides of them logs the newer free as"
+                    " the standby conflict horizon")
+
+
+def test_the_cluster_is_in_epoch_1(rw, expect):
+    if _runnable(rw, expect):
+        expect.text(rw["epoch"], "1", "premise: after pg_resetwal -e 1 the cluster is in epoch 1")
+
+
+def test_a_range_freed_in_epoch_1_records_its_full_xid(rw, expect):
+    if _runnable(rw, expect):
+        expect.text(rw["epoch free"], "1|true", "in epoch 1, a newly freed range records its full xid, at least 2^32")
+
+
+def test_belt_control_reuses_a_32_bit_range_with_no_older_snapshot(rw, expect):
+    if _runnable(rw, expect):
+        expect.text(rw["belt control"], "6|yes",
+                    "control: in epoch 1, with no older snapshot open, a recluster reuses a range whose freed_xid is"
+                    " 32 bits")
+
+
+def test_belt_premise_a_32_bit_range_and_an_older_snapshot(rw, expect):
+    if _runnable(rw, expect):
+        expect.text(rw["belt premise"], "true|1",
+                    "premise: the range of b now records 32 bits, and a snapshot older than its free is open")
+
+
+def test_belt_keeps_a_32_bit_range_while_an_older_snapshot_is_open(rw, expect):
+    if _runnable(rw, expect):
+        expect.text(rw["belt"], "6|kept",
+                    "in epoch 1, a recluster does not reuse a range whose freed_xid is 32 bits while a snapshot"
+                    " older than its free is open")
+
+
+def test_b_rows_after_the_reclusters(rw, expect):
+    if _runnable(rw, expect):
+        expect.text(rw["b rows"], "6000|18003000|192000", "b reads all its rows after those reclusters")
 
 
 def test_no_backend_terminated_by_a_signal(rw, expect):

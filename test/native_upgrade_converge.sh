@@ -148,6 +148,8 @@ done
 # reads the suite's exit status before anything here overwrites `$?`.
 cleanup() {
 	pgc_on_exit
+	# the epoch-1 cluster of the freed_xid arm, if a failure left it running
+	[ -n "${EPD:-}" ] && [ -f "$EPD/postmaster.pid" ] && pgc_pg "pg_ctl -D '$EPD' -m immediate stop" >/dev/null 2>&1
 	for f in "${STAGED[@]:-}"; do
 		[ -n "$f" ] || continue
 		if [ -f "$f.pgcbak" ]; then
@@ -379,5 +381,44 @@ check "after ALTER EXTENSION UPDATE, pgcolumnar.vacuum() succeeds and keeps them
 check "after ALTER EXTENSION UPDATE, TRUNCATE and DROP TABLE succeed" \
 	"$(P -d "$WIN" -c "TRUNCATE w;" >/dev/null 2>&1 && P -d "$WIN" -c "DROP TABLE w;" >/dev/null 2>&1 && echo succeeded || echo refused)" "succeeded"
 P -d postgres -c "DROP DATABASE IF EXISTS $WIN;" >/dev/null
+
+# ---- the 1.0-alpha4 upgrade widens free_space.freed_xid to a full xid (#2445) ----
+#
+# 1.0-alpha4 stored the freeing transaction's 32-bit xid; 1.0-alpha5 stores the full
+# 64-bit one, in the same bigint column, so only the values change and the arms above
+# cannot see it. In epoch 0 the two are the same number, so this needs a cluster of
+# its own, put into epoch 1 by pg_resetwal -e 1 before its first start. It installs
+# 1.0-alpha4 and writes the rows that version would have: the low 32 bits of two real
+# epoch-1 xids, one from epoch 0 just before the boundary, and 0, 1 and 2. After the
+# upgrade each normal one must be its full xid, and 0, 1 and 2 must be unchanged.
+EPD="$PGC_WORKDIR/epoch1"
+EPL="$PGC_WORKDIR/epoch1.log"
+EPP="$(pgc_pick_free_port "$PGC_AUX_PORT_LO" "$PGC_AUX_PORT_HI" "$$" || echo 0)"
+EQ() { env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$EPP" -U postgres -d postgres -XAtq -v ON_ERROR_STOP=1 -c "$1" 2>&1; }
+if [ "$EPP" = 0 ]; then
+	check_skip "the 1.0-alpha4 upgrade widens each 32-bit freed_xid to its full xid in epoch 1, and keeps 0, 1 and 2" \
+		"SKIP  no free port for the epoch-1 cluster" "no free port for the epoch-1 cluster"
+else
+	pgc_pg "initdb -D '$EPD' -U postgres -A trust" >/dev/null 2>&1
+	printf "port=%s\nlisten_addresses='127.0.0.1'\nshared_preload_libraries='pgcolumnar'\nautovacuum=off\n" "$EPP" >> "$EPD/postgresql.conf"
+	pgc_pg "pg_resetwal -e 1 -D '$EPD'" >/dev/null 2>&1
+	pgc_pg "pg_ctl -D '$EPD' -l '$EPL' start -w" >/dev/null 2>&1
+	EQ "CREATE EXTENSION pgcolumnar VERSION '1.0-alpha4'" >/dev/null
+	ep_x1="$(EQ "SELECT pg_current_xact_id()")"
+	ep_x2="$(EQ "SELECT pg_current_xact_id()")"
+	EQ "INSERT INTO pgcolumnar.free_space VALUES
+	      (987654321, 8192, 8192, 0), (987654321, 16384, 8192, 1), (987654321, 24576, 8192, 2),
+	      (987654321, 32768, 8192, $ep_x1 % 4294967296), (987654321, 40960, 8192, $ep_x2 % 4294967296),
+	      (987654321, 49152, 8192, 4294967000)" >/dev/null
+	check "premise: the epoch-1 cluster is in epoch 1, at 1.0-alpha4, with six 32-bit freed_xid rows" \
+		"$(EQ "SELECT (pg_current_xact_id()::text::bigint >> 32) || '|' ||
+		              (SELECT extversion FROM pg_extension WHERE extname = 'pgcolumnar') || '|' ||
+		              (SELECT count(*) FILTER (WHERE freed_xid < 4294967296) FROM pgcolumnar.free_space)")" "1|1.0-alpha4|6"
+	EQ "ALTER EXTENSION pgcolumnar UPDATE TO '$TARGET'" >/dev/null
+	check "the 1.0-alpha4 upgrade widens each 32-bit freed_xid to its full xid in epoch 1, and keeps 0, 1 and 2" \
+		"$(EQ "SELECT string_agg(freed_xid::text, ',' ORDER BY file_offset) FROM pgcolumnar.free_space")" \
+		"0,1,2,$ep_x1,$ep_x2,4294967000"
+	pgc_pg "pg_ctl -D '$EPD' -m fast stop -w" >/dev/null 2>&1
+fi
 
 pgc_summary

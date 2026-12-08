@@ -133,7 +133,7 @@ retired="$(pgc_retry_past_horizon 5 "SELECT pgcolumnar.compact('n');")"
 echo "  (compact retired/calls: $retired)"
 check_num "compact retired the 5 groups above id 35000" "${retired%/*}" "5"
 check_num "premise: a snapshot older than the compact is open in another database" \
-	"$(q "WITH f AS (SELECT min(age(freed_xid::text::xid)) AS a FROM pgcolumnar.free_space
+	"$(q "WITH f AS (SELECT min(age(freed_xid::text::xid8::xid)) AS a FROM pgcolumnar.free_space
 	                 WHERE storage_id = pgcolumnar.get_storage_id('n') AND freed_xid >= 3)
 	      SELECT count(*) FROM pg_stat_activity, f
 	       WHERE application_name = 'nt_xdb_holder' AND datname <> current_database()

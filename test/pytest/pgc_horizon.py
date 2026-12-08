@@ -95,9 +95,10 @@ SELECT CASE WHEN f.a IS NOT NULL THEN
   FROM f
 """
 # truncate removes a freed range only when the horizon has passed the transaction
-# that freed it (free_space.freed_xid).
+# that freed it (free_space.freed_xid). That is a full 64-bit xid (#2445), so it goes
+# through xid8 to xid, its low 32 bits, before age(), as in lib.sh.
 FREED_RANGE_BLOCKERS = BLOCKERS_SINCE.format(since="""
-SELECT min(age(freed_xid::text::xid)) AS a FROM pgcolumnar.free_space
+SELECT min(age(freed_xid::text::xid8::xid)) AS a FROM pgcolumnar.free_space
  WHERE storage_id = pgcolumnar.get_storage_id(%s) AND freed_xid >= 3""")
 # compact retires a fully deleted row group only when the horizon has passed the
 # transaction that deleted its rows: the xmin of its row in delete_vector.
