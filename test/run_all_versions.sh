@@ -242,6 +242,7 @@ SUITES=(
 	native_reclaim_cycles
 	native_reclaim_frag
 	native_reclaim_reconcile
+	native_reclaim_wraparound
 	native_recluster
 	native_repack
 	native_rewrite

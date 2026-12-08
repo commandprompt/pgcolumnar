@@ -1170,6 +1170,19 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- A freed byte range stays reusable, and end truncation still drops a freed tail,
+  after 2^31 transactions (#2445). `pgcolumnar.free_space.freed_xid` held the
+  freeing transaction's 32-bit ID, compared in circular order, and nothing froze
+  it: a columnar table's `relfrozenxid` is 0, so anti-wraparound VACUUM never
+  visits it. Once 2^31 transactions passed, the range read as freed in the
+  future, so a rewrite never reused it and the file grew, and a tail range made
+  `pgcolumnar.truncate()` return 0 for good. The column now holds the full
+  64-bit ID, and reuse and truncation test it with core's
+  `GlobalVisCheckRemovableFullXid`, as btree does for its deleted pages. The
+  standby conflict horizon (#2440) uses it unchanged. The upgrade from
+  1.0-alpha4 widens each stored ID against the current one, and a 32-bit value
+  that a build from before the 1.0-alpha5 tag wrote is widened the same way when
+  it is read, so its range is never reused early. The catalog does not change.
 - A hostile Iceberg table or REST catalog can no longer make one backend hold
   many GB from KB of metadata (#2434). Each manifest's decoded entries are
   freed when its entries have been handed on, so a manifest list naming one
