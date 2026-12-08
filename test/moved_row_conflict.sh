@@ -547,6 +547,25 @@ for iso in "READ COMMITTED" "REPEATABLE READ"; do
 			"$(rewrite_of pgcolumnar compact "${t}_a"); $(rewrite_of pgcolumnar compact "${t}_b")")|$(rowk "$t" 1007)" "40001|1:7|1:1007"
 done
 
+# The same move with a BEFORE INSERT trigger on the destination that catches an error.
+# The trigger runs between the move's delete and its insert, and its EXCEPTION block
+# is a subtransaction that rolls back. That rollback must not forget the pending move,
+# whose delete it didn't undo, or the insert writes no memo and the check gives 23505.
+for iso in "READ COMMITTED" "REPEATABLE READ"; do
+	t="orx_${iso%% *}"; t="${t,,}"
+	check "$iso: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 40001, not 23505, when the destination's BEFORE INSERT trigger catches an error" \
+		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 1007 WHERE id = 7" \
+			"DROP TABLE $t; CREATE TABLE $t (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);
+			 CREATE TABLE ${t}_a PARTITION OF $t FOR VALUES FROM (1) TO (1000) USING pgcolumnar;
+			 CREATE TABLE ${t}_b PARTITION OF $t FOR VALUES FROM (1000) TO (2000) USING pgcolumnar;
+			 INSERT INTO $t SELECT g, g FROM generate_series(1, 100) g; INSERT INTO $t SELECT g, g FROM generate_series(1001, 1100) g;
+			 DELETE FROM $t WHERE id % 1000 > 60;
+			 CREATE FUNCTION ${t}_catch() RETURNS trigger LANGUAGE plpgsql AS \$f\$
+			 BEGIN BEGIN PERFORM 1 / 0; EXCEPTION WHEN division_by_zero THEN NULL; END; RETURN NEW; END \$f\$;
+			 CREATE TRIGGER catch BEFORE INSERT ON ${t}_b FOR EACH ROW EXECUTE FUNCTION ${t}_catch();" \
+			"$(rewrite_of pgcolumnar compact "${t}_a"); $(rewrite_of pgcolumnar compact "${t}_b")")|$(rowk "$t" 1007)" "40001|1:7|1:1007"
+done
+
 # The moved second key: W sets row 7's key to key 50, a committed row R also moved.
 # W's check waits for R, and once R commits row 7's group is gone, so W gets 40001
 # where main gave 23505. Accepted: a retry gets the 23505 (docs/limitations.md).

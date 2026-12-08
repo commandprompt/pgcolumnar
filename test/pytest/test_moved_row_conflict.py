@@ -547,6 +547,19 @@ def _open_rewrite_more(dsn, waits, r):
             _oprw(dsn, waits, iso, "compact", "COMMIT", t, f"UPDATE {t} SET id = 1007 WHERE id = 7", _two_partitions(t),
                   _rewrite_of("pgcolumnar", "compact", f"{t}_a") + "; " + _rewrite_of("pgcolumnar", "compact", f"{t}_b"))
             + "|" + _rowk(dsn, t, 1007))
+    # The same move with a BEFORE INSERT trigger on the destination that catches an error:
+    # its EXCEPTION block rolls back a subtransaction between the move's delete and its
+    # insert, which must not forget the pending move whose delete it didn't undo.
+    for iso in ("READ COMMITTED", "REPEATABLE READ"):
+        t = f"orx_{iso.split()[0].lower()}"
+        r[("open move catch", iso)] = (
+            _oprw(dsn, waits, iso, "compact", "COMMIT", t, f"UPDATE {t} SET id = 1007 WHERE id = 7",
+                  _two_partitions(t)
+                  + f" CREATE FUNCTION {t}_catch() RETURNS trigger LANGUAGE plpgsql AS $f$"
+                    " BEGIN BEGIN PERFORM 1 / 0; EXCEPTION WHEN division_by_zero THEN NULL; END; RETURN NEW; END $f$;"
+                    f" CREATE TRIGGER catch BEFORE INSERT ON {t}_b FOR EACH ROW EXECUTE FUNCTION {t}_catch();",
+                  _rewrite_of("pgcolumnar", "compact", f"{t}_a") + "; " + _rewrite_of("pgcolumnar", "compact", f"{t}_b"))
+            + "|" + _rowk(dsn, t, 1007))
     for iso in ("READ COMMITTED", "REPEATABLE READ"):
         t = f"orm_{iso.split()[0].lower()}"
         r[("open second key", iso)] = (
@@ -910,6 +923,12 @@ def test_foreign_key_check_does_not_raise_for_a_row_an_open_rewrite_moved(mr, ex
 def test_partition_move_racing_an_open_rewrite_fails_40001(mr, expect, iso):
     expect.text(mr[("open move", iso)], "40001|1:7|1:1007",
                 f"{iso}: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 40001, not 23505, once the rewrite commits")
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
+def test_partition_move_whose_destination_trigger_catches_an_error_fails_40001(mr, expect, iso):
+    expect.text(mr[("open move catch", iso)], "40001|1:7|1:1007",
+                f"{iso}: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 40001, not 23505, when the destination's BEFORE INSERT trigger catches an error")
 
 
 @pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
