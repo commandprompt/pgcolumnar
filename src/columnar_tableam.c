@@ -3922,6 +3922,12 @@ pgcolumnar_index_validate_scan(Relation table_rel, Relation index_rel,
 	PgColumnarFlushDeleteVectorForRelation(table_rel);
 
 	/*
+	 * Pass 2 inserts into the index, a unique one too, and the btree calls our
+	 * fetch under its leaf lock (#2447).
+	 */
+	PgColumnarLockIndexFetchCatalogs();
+
+	/*
 	 * Pass 1. Project to the index's own columns, as the build does (#413): the
 	 * reader needs at least one column, and these are the ones it may have
 	 * decoded already.

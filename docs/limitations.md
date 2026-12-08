@@ -1107,6 +1107,18 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   little longer than that timeout. With `lock_timeout` at 0, a worker waits as
   long as the other session holds the lock, and so does the statement. A serial
   flush would not wait at all.
+- A transaction that writes a columnar table holds `ACCESS SHARE` on
+  `pgcolumnar.row_group`, `pgcolumnar.delete_vector` and their primary keys until
+  it ends (#2447). Each `INSERT`, `COPY` and `UPDATE` takes them before its first
+  row, and so does the validation scan of `CREATE INDEX CONCURRENTLY`. A unique
+  index check reads those catalogs while it holds the btree page's lock, and it
+  must find the locks already held there. So `VACUUM FULL`, `CLUSTER`,
+  `REINDEX` or `LOCK TABLE` on one of them waits for open writing transactions.
+  DDL on a heap table waits for its users the same way. A write that starts
+  while such DDL holds its lock, or waits for it, waits at its start. There
+  `lock_timeout`, a cancel and the deadlock detector all reach it. Before, it
+  could wait inside the unique check, where none of them did, until the DDL
+  ended.
 
 ## Row locking
 

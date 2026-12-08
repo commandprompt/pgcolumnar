@@ -1178,6 +1178,17 @@ true until the next version shipped.
   unique constraints and a row moving to another partition get the same `40001`.
   A genuine duplicate still gets `23505`, except one whose other row the open
   rewrite also moved, which gets `40001` and then `23505` on retry.
+- An insert into a columnar table with a unique index no longer waits, past
+  `lock_timeout` and any cancel, while `VACUUM FULL`, `CLUSTER`, `REINDEX` or
+  `LOCK TABLE` on `pgcolumnar.row_group`, `pgcolumnar.delete_vector` or their
+  primary keys holds or waits for its lock (#2447). The unique check reads those
+  catalogs while it holds the btree page's lock, and asked for their locks again
+  there, where interrupts are held off. It waited until the DDL ended, and every
+  other insert into that index page waited behind it. `CREATE UNIQUE INDEX
+  CONCURRENTLY` could wait the same way in its validation scan. A write now
+  takes those four locks before its first row and keeps them until its
+  transaction ends, so the wait happens there, as an ordinary lock wait. The
+  cost is that such DDL now waits for open writing transactions.
 - On PostgreSQL 17 and later, an `UPDATE` of a columnar table that has a foreign
   key works (#2450). Every such `UPDATE` failed with `0A000` ("don't have
   transaction information for this type of tuple"), even one that changed no key
