@@ -1204,6 +1204,14 @@ true until the next version shipped.
   with no check for interrupts: 22 million empty arrays peaked at 5.6 GB, and
   60 MB of zeros raised XX000. New suite `iceberg_hostile_metadata` and its
   pytest twin measure each against a control.
+- `iceberg_rest_scan` no longer reads a local file a REST catalog names (#2435).
+  The catalog's `metadata-location` had its `file://` stripped and was read as a
+  server path, so a catalog could name any file the caller may read: a bare
+  name was read from the data directory, and the first token of a file that is
+  not JSON reached the error. A `file://` or schemeless location is now refused
+  with 22023 unless a superuser turns on the new setting
+  `pgcolumnar.iceberg_rest_allow_local_metadata`, which a catalog serving local
+  tables, such as a test setup, needs.
 - Parquet pages and Avro manifests no longer size a buffer from a length the
   file states but cannot back, and GZIP, BROTLI and ZSTD pages can be
   cancelled (#2433). A SNAPPY page's stream length was trusted before it was
