@@ -8377,7 +8377,7 @@ Between installing a new library and running the update, a database runs the new
 | `test_two_stagings_at_once_keep_the_original` | a second staging that starts inside the first, as another `pytest -n` worker's would, waits for it under the staging lock, and the prefix's own file survives both |
 | `test_the_staged_fixtures_are_the_committed_ones` | the control's `default_version`; no backup was already staged; every fixture was staged, and each staged script is the committed fixture |
 | `test_each_release_upgrades_to_a_fresh_catalog` | parametrized by the four fixtures: a fresh install of the target has more than 100 objects to compare, the upgrade applies, the extension is at the target, and its catalog equals the fresh install's |
-| `test_the_upgrade_window` | at the previous catalog: rows written, deleted and read; the three operations refused with the hint and nothing changed; after the update the rows are intact and all three succeed |
+| `test_the_upgrade_window` | at the previous catalog: rows written, deleted and read; the three operations refused with the hint and nothing changed; two DELETEs and an UPDATE in one row group work, with no crash (#2095 review, finding 2); after the update the rows are intact and all three succeed |
 | `test_the_fixture_sweep_found_fixtures` | the fixtures on disk, less the synthetic `1.0-alpha`, are not an empty list: an empty sweep would compare nothing and report clean |
 | `test_each_fixture_is_what_its_tag_shipped` | parametrized by those fixtures: each one's blob id equals `v<version>:pgcolumnar--<version>.sql`'s; with no git repository or no release tags it cannot run (UNMET_PRECONDITION) rather than pass. CI fetches the tags for it |
 
@@ -19026,7 +19026,7 @@ Batch 4, step 4, PG 18, both harnesses with the same names. Step 4a's key detect
 
 ## 438. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
 
-The twin of `test/row_locking_conc.sh`, with the same 60 check names (#2095 batch 2, and steps 2 and 3 of batch 4). It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
+The twin of `test/row_locking_conc.sh`, with the same 68 check names. They come from #2095 batch 2, steps 2 and 3 of batch 4, and the review of steps 1 to 3. It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
 
 The arms cover P: a locker waits for a running statement's marks, and with the table full, where the overflow count must rise. Another writer's 16 marks fill the table while a second writer, on another table, updates one row. The table must read 16 entries in use, and the second writer's mark must overflow it once. A FOR KEY SHARE inside a running statement leaves no orphan. A READ COMMITTED locker whose snapshot predates the writer's commit gets 40001, not the old row. A row updated in a rolled-back block of a running statement is not locked. The nested UPDATE fails itself, so its mark is never flushed to the catalog and stays in the table. A terminated writer's entries are gone. The terminated backend runs its abort, so this pins the abort's cleanup, not a sweep.
 
@@ -19082,6 +19082,12 @@ One mutant survives by design. Without the sweep of entries whose transaction ha
 | `test_reclaim_gone` | a writer terminated mid-statement leaves no entries in use once it has gone |
 | `test_stmtflush` | a finished statement's marks leave the table in its open transaction, and NOWAIT still gets 55P03 |
 | `test_subrb_used` | a rolled-back block's mark leaves the table: no entry is in use while the statement sleeps |
+| `test_takeover_mark_stays` | on a table with no unique index, a running writer's mark stays after a second writer of its row rolls back |
+| `test_pubfirst` | a writer waiting for a FOR SHARE holder has already published its mark |
+| `test_escw_heap_control` | a writer behind an escalated FOR KEY SHARE's gate, then the escalator locks its row, on heap: no deadlock |
+| `test_escw` | the same on pgcolumnar: 40P01, documented |
+
+The review of steps 1 to 3 added 8 checks (#2095, findings 1, 3, 4 and 7). Each was measured on `f6407f67`, PG 18, in both harnesses with the same names. The takeover arm and its premise fail on the code before finding 1's fix. There, the second writer's UPDATE and the later FOR UPDATE both get through, and no entry is in use. PUBAFTERTEST makes the UPDATE path test the row's lockers before it publishes. It fails only the publish-first check. GATEEXCL makes writers test the gate in Exclusive. It fails the escalated FOR KEY SHARE against DELETE arm. It also fails the documented gate deadlock, since its writer no longer waits at the gate. The takeover and escalated-DELETE arms are also cases of `test_heap_control` and `test_pgcolumnar`.
 
 ## 439. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table
 
