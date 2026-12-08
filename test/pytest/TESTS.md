@@ -483,6 +483,8 @@ behaviour, the source of that number is named.
 - [435. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext](#435-test_objstore_sink_refusal_leakpy-a-remote-export-refused-while-its-target-is-resolved-leaves-nothing-in-topmemorycontext)
 - [436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS](#436-test_objstore_web_identitypy-s3-credentials-from-a-web-identity-token-through-sts)
 - [437. test_objstore_sts_renewal.py: web identity credentials renewed while a read or a write runs](#437-test_objstore_sts_renewalpy-web-identity-credentials-renewed-while-a-read-or-a-write-runs)
+- [438. test_codec_untrusted_sizes.py: no codec buffer is sized from a length the file cannot back, and GZIP, BROTLI and ZSTD pages can be cancelled](#438-test_codec_untrusted_sizespy-no-codec-buffer-is-sized-from-a-length-the-file-cannot-back-and-gzip-brotli-and-zstd-pages-can-be-cancelled)
+- [439. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads](#439-test_iceberg_hostile_metadatapy-what-a-hostile-iceberg-table-or-rest-catalog-costs-is-bounded-by-what-the-scan-reads)
 
 ## 1. How to read a test in here
 
@@ -19098,3 +19100,125 @@ Seven checks are never red: three premises, the static-key control, the terminat
 | --- | --- |
 | `test_sts_renewal_at_signing_time` | one case per check of the shell suite, by its name |
 | `test_sts_renewal_suite_can_run_here` | the shell's skips, or the object and server premise |
+
+## 438. test_codec_untrusted_sizes.py: no codec buffer is sized from a length the file cannot back, and GZIP, BROTLI and ZSTD pages can be cancelled
+
+The twin of `test/codec_untrusted_sizes.sh`, with the same 47 check names, one test each (#2433). The files come from `test/gen_codec_untrusted_sizes.py`: Parquet pages built by hand (one REQUIRED INT32 column of four PLAIN values, any codec, any page-header `uncompressed_size`) and Avro containers with codec null. Six defects, each measured on main. A GZIP page set zlib up with zlib's own `malloc` before enlarging its output buffer, so a failed enlargement leaked zlib's state. A SNAPPY page sized its buffer from the stream's length varint before comparing it with the page's usize: 110 bytes claiming 0x3FFFFFF0 took a 1 GB VmPeak, 0x7FFFFFFF gave 54000 and 0xFFFFFFFF an XX000. The size guard let a usize of exactly MaxAllocSize through to a 54000. GZIP, BROTLI and ZSTD decoded a page in one call no cancel could stop. An Avro block's entry count sized and zeroed the entry array before any entry decoded, and the array grew by each block's count. Each refusal is read whole, SQLSTATE and message; VmPeak and VmHWM are read by the backend itself before and after the statement. The leak arms hold one backend under an address-space limit 170 MiB above its size, set from outside with `resource.prlimit`, and read a page of usize 0x3FFFFFFE 4000 times in subtransactions; each read fails 53200 with the decoder's state already set up, and the backend must grow by under 2 MiB more than 4000 reads of a LZ4_RAW page of the same usize, which fail 53200 at the same buffer but hold no decoder state. The control fails the same way because an out-of-memory ERROR is not free everywhere: on CI's PG 17 and 18, GZIP, ZSTD and BROTLI alike grew about 20 MB over 4000 such reads more than over 4000 reads that succeed. The cancel arms time one uncancelled read of a page of 0x3FFFFFFE zeros, then set `statement_timeout` to three tenths of it, and the statement must end 57014 within an eighth of that read past the timeout; both readings are taken back to back, so `PGC_SKIP_TIMING` does not apply. LZ4_RAW has no cancel arm: its 255:1 bound and the reader's check before every page bound the wait at one page of about half a second. An Avro block may claim no more entries than it has bytes left, for every schema, the empty record included, and the reader's DEBUG1 line counts how often the entry array grew. Every arm runs in every kind of build: without zlib, libzstd, liblz4 or libbrotlidec, that codec's pages are refused 0A000 naming the codec and the file.
+
+Removal proof, in both harnesses on PG 18, with the same names red in each; main's code reddens the same 19 on PG 15. The 0x3FFFFFFE arms and the honest reads stay green under every mutant: they pin the boundary and the codecs' ordinary pages.
+
+| Mutant | Fails |
+| --- | --- |
+| the code before #2433 (main) | 19 checks: the five SNAPPY arms, the four MaxAllocSize arms, the five Avro arms, the growth arm, the GZIP leak arm and the three cancel arms |
+| GZIP without the palloc allocator | the GZIP leak arm (16 MB over the control) |
+| GZIP inflate steps with no CHECK_FOR_INTERRUPTS, or one step of usize | the GZIP cancel arm |
+| ZSTD decode steps with no CHECK_FOR_INTERRUPTS, or all the input in one step | the ZSTD cancel arm |
+| ZSTD decoding without `ZSTD_d_stableOutBuffer`, into a window of its own (the #2433 review's B1, red at 016eb743 on PG 15 and 18) | the 2^27-window arm (+131,600 kB VmPeak) |
+| the ZSTD context freed only on success, not in PG_FINALLY | the ZSTD 53200 and leak arms: the leaked contexts exhaust the limit |
+| BROTLI's state on brotli's default malloc | the BROTLI leak arm |
+| BROTLI decode steps with no CHECK_FOR_INTERRUPTS, or one step of usize | the BROTLI cancel arm |
+| the snappy varint not compared with usize before the buffer | the 128 MiB mismatch arm |
+| the snappy varint not checked against the 64/3 bound | the agreeing-0x3FFFFFF0 arm |
+| the size guard back to `usize > MaxAllocSize` | the four MaxAllocSize arms |
+| no bound of an Avro count by the bytes left | the empty-record, 6000000 and 6500000 count arms |
+| the count refused when it equals the bytes left | the 4096-block arms, the 6000000-byte arm and the 6500000-entry arm |
+| the entry cap AV_MAX_OBJECTS alone | the 6500000-entry arm (XX000) |
+| the array sized to the block's count before its entries decode | the 6000000-byte arm (1 GB) and the growth arm |
+| the array grown to the block's remaining count | the 6000000-byte arm and the growth arm |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_the_generator_wrote_every_untrusted_size_file` | premise: the generator wrote every file |
+| `test_pyarrow_reads_every_honest_page` | premise: pyarrow reads every honest page as 0, 7, 14, 21 |
+| `test_python_zlib_inflates_the_gzip_bomb` | premise: Python's zlib inflates the GZIP bomb to 1073741822 bytes |
+| `test_an_honest_page_reads` | an honest page reads as four values summing to 42, one case per codec (0A000 naming the codec in a build without its library) |
+| `test_pyarrow_reads_the_hand_built_zstd_frames` | premise: pyarrow reads the three hand-built ZSTD frames as 0, 7, 14, 21 |
+| `test_a_zstd_page_decodes_without_the_window_its_frame_names` | a ZSTD page whose frame states its content size, or no content size and a 2^10 window (the control), or no content size and a 2^27 window, reads as four values summing to 42 without a 16 MB VmPeak |
+| `test_a_snappy_claim_against_usize_is_refused_before_the_buffer` | a SNAPPY page whose stream claims 0x3ffffff0, 0x7fffffff or 0xffffffff bytes against a usize of 16 is refused XX001 without a 256 MB VmPeak |
+| `test_a_snappy_claim_past_the_64_3_bound_is_refused_before_the_buffer` | a SNAPPY page whose usize and stream agree on 0x3FFFFFF0 bytes from 17 is refused XX001 without a 256 MB VmPeak |
+| `test_a_snappy_claim_inside_the_bound_but_not_usize_is_refused_before_the_buffer` | a SNAPPY page whose stream claims 128 MiB within the 64/3 bound against a usize of 16 is refused XX001 without a 96 MB VmPeak |
+| `test_usize_at_max_alloc_is_refused_xx001` | a GZIP, ZSTD, LZ4_RAW or BROTLI page with usize 0x3FFFFFFF, MaxAllocSize, is refused XX001 |
+| `test_usize_below_max_alloc_is_refused_xx001` | the same page with usize 0x3FFFFFFE is refused XX001 |
+| `test_zero_byte_avro_entries_are_refused` | an Avro block claiming 6000000 empty-record entries in 0 bytes is refused XX001 |
+| `test_an_avro_count_past_its_bytes_is_refused_without_the_array` | an Avro block claiming 6000000 entries in 1 byte is refused XX001 without a 256 MB VmHWM |
+| `test_an_avro_count_past_max_alloc_is_not_xx000` | an Avro block claiming 6500000 entries in 1 byte is refused XX001, not XX000 |
+| `test_more_avro_entries_than_one_array_holds_are_refused_54000` | an Avro manifest of 6500000 one-byte entries, more than a 1 GiB array holds, is refused 54000, not XX000 |
+| `test_the_avro_array_grows_as_entries_decode` | an Avro block of 6000000 bytes claiming 6000000 entries, the second corrupt, is refused XX001 without a 256 MB VmHWM |
+| `test_4096_avro_blocks_read` | 4096 Avro blocks of one entry each read as 4096 entries |
+| `test_the_avro_array_doubles` | 4096 Avro blocks of one entry each grow the entry array at most 16 times, by the reader's DEBUG1 line |
+| `test_every_control_read_fails_53200_under_the_limit` | premise: each of 4000 reads of a LZ4_RAW page of usize 0x3FFFFFFE, which holds no decoder state, under the address-space limit fails 53200 |
+| `test_every_read_fails_53200_under_the_limit` | each of 4000 reads of a GZIP, ZSTD or BROTLI page of usize 0x3FFFFFFE under the address-space limit fails 53200 |
+| `test_a_failed_output_allocation_frees_the_decoder` | 4000 such reads grow one backend by under 2 MiB more than 4000 LZ4_RAW reads that fail the same way, per codec |
+| `test_one_uncancelled_read_takes_120_ms` | premise: one uncancelled read of a GZIP, ZSTD or BROTLI page of 0x3FFFFFFE zeros runs to its end and takes at least 120 ms |
+| `test_a_statement_timeout_lands_mid_decode` | a statement_timeout mid-decode of that page ends the statement 57014 within an eighth of one read's time |
+| `test_no_backend_died_on_these_files` | no backend died on any of these files |
+
+## 439. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads
+
+The twin of `test/iceberg_hostile_metadata.sh`, with the same 32 check names (#2434). The tables are generated at test time by `test/fixtures/iceberg/gen_hostile_metadata.py`. Each memory reading is the VmHWM of a backend opened for one statement, at work_mem 64kB, judged against a control that reads the same data file; an arm whose peak is below its control's is not a measurement (#2199), and its claim then declines as `UNMET_PRECONDITION`. The DEBUG1 lines the scan prints count what it read, and stand in for time.
+
+Before the fix a manifest listed eight times held eight times its decoded entries: 198 MB, against 26 MB for one listing. Sixteen deletion vectors naming data files the snapshot lacks were each decoded to the 16M-position cap, 143 MB in all; a vector naming 4,194,304 positions past its file's rows kept them, 69 MB. Each vector re-read its whole Puffin file. A position-delete file listed four times was read and kept four times, 129 MB against 37 MB. A metadata file of 1,000,100 empty JSON arrays was built as jsonb, and 30,000,000 zeros raised XX000 at a 1 GB allocation. The REST arm serves a loadTable reply of 1,000,100 empty arrays from `test/iceberg_rest_server.py`'s `hugejson` table.
+
+The row checks pin the semantics the fix must keep: a data file listed twice still returns its rows twice, a delete file listed at two sequence numbers applies where its newer listing does, and position and equality deletes listed four times drop what one listing drops. A vector naming one position more often than its data file has rows is refused with XX001; positions past the file's rows are skipped, not refused, because pyiceberg and DuckDB accept them.
+
+Removal proof, on PG 18 with `make clean` per arm, in both harnesses with the same names. Main fails 12 of 27 in each: the repeat refusal, the four DEBUG1 counts, the three JSON refusals and the four memory claims. Fourteen mutants are each killed in both twins:
+
+| Mutant | Fails |
+| --- | --- |
+| the per-manifest context never reset | the eight-listings memory claim |
+| a vector whose data file the scan does not read decoded anyway | 2: the unscanned count and its memory claim |
+| every vector skipped, scanned or not | 8 |
+| positions past the row count kept, and the repeat refusal dropped | 2: the repeat refusal and the past-rows memory claim |
+| the last position below the row count dropped too | 5 row checks |
+| no repeat refusal | the repeat refusal |
+| a vector naming exactly as many positions as rows refused | 3 |
+| the Puffin file re-read for every vector | the read-once count |
+| no delete de-duplication | 3: both read-once counts and the four-listings memory claim |
+| de-duplication keeping the first listing's sequence number | the two-sequence-numbers row check |
+| equality deletes not de-duplicated | the probed-once count |
+| no JSON budget walk | the three JSON refusals |
+| a container limit of 900,000 | 3: two refusals name the wrong limit, and the 990,000-array control fails |
+| the footer lookup taking any blob | 2: the three-hundred-vectors rows and count |
+
+Eight checks are never red: five premises and three row controls (a data file listed twice, and position and equality deletes listed four times).
+
+The two JSON limits are the superuser settings `pgcolumnar.iceberg_json_max_values` and `pgcolumnar.iceberg_json_max_containers` (jdatcmd's review of #2438: each unexpired snapshot adds 3 containers and 21 values, so the defaults refuse a table of about 333,000 snapshots). Five arms hold them. A metadata file of 8,000,100 nulls is refused at the default value limit, so the arm that raises it reads past a refusal; with `iceberg_json_max_containers` raised to 2,000,000 the 1,000,100-array file reads, and with `iceberg_json_max_values` raised to 9,000,000 the null file does; each refusal's hint names its setting; and a role that is not a superuser is refused either setting with 42501. At `14335135`, before the settings, the four arms other than the default refusal fail in both twins. Six mutants are each killed in both twins on PG 18:
+
+| Mutant | Fails |
+| --- | --- |
+| the walk compares with the built-in container default, not the setting | the containers-raised arm |
+| the walk compares with the built-in value default, not the setting | the values-raised arm |
+| the hint without the setting's name | the hints arm |
+| a container default of 900,000, rerun on the settings | 3: two refusals name the wrong limit, and the 990,000-array control fails |
+| a value default of 9,000,000 | 3: the default refusal, the hints arm, and the zeros refusal names the wrong limit |
+| both settings `PGC_USERSET` | the superuser arm |
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_hostile_generator` | the generator wrote the tables |
+| `test_rows` | one case per table: the rows each returns, with and without hostile duplicates |
+| `test_premise_removed_entries_add_no_row` | a manifest of removed entries listed once or eight times adds no row |
+| `test_position_delete_file_listed_four_times_rows` | a position-delete file listed once or four times drops the same row |
+| `test_repeating_vector_refused` | XX001 for a vector naming a position more often than its file has rows |
+| `test_unscanned_vectors_not_decoded` | DEBUG1: 16 of 17 vectors skipped, one Puffin read |
+| `test_puffin_read_once` | DEBUG1: 300 vectors in one Puffin file, one read |
+| `test_position_delete_file_read_once` | DEBUG1: a position-delete file listed four times is read once |
+| `test_equality_delete_file_probed_once` | DEBUG1: an equality-delete file listed four times is probed once |
+| `test_json_containers_refused` | 54000 for a metadata file of more than 1,000,000 arrays |
+| `test_json_values_refused` | 54000, not XX000, for 30,000,000 zeros |
+| `test_json_values_refused_at_default` | 54000 for 8,000,100 nulls at the default value limit |
+| `test_json_containers_raised_reads` | the 1,000,100-array file reads with `iceberg_json_max_containers` at 2,000,000 |
+| `test_json_values_raised_reads` | the 8,000,100-null file reads with `iceberg_json_max_values` at 9,000,000 |
+| `test_json_refusal_hints_name_the_setting` | each 54000 hint names the setting that raises its limit |
+| `test_json_limits_need_superuser` | 42501 for a role that is not a superuser setting either limit |
+| `test_premise_rest_fixture` | the REST fixture resolves an ordinary table |
+| `test_rest_reply_refused` | 54000 for a loadTable reply of more than 1,000,000 arrays |
+| `test_premise_memory_readings` | the eight memory arms each produced a reading |
+| `test_manifest_listed_eight_times` | eight listings cost under twice one |
+| `test_unscanned_vectors_memory` | 16 unscanned vectors cost under 16 MB above the control |
+| `test_positions_past_rows_memory` | 4,194,304 positions past the rows cost under 8 MB above the control |
+| `test_position_delete_listed_four_times_memory` | four listings cost under 1.5 times one, above the delete-free control |

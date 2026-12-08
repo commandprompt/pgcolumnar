@@ -56,6 +56,7 @@
 #   forbidden  loadTable answers 403 with an ErrorModel message (#1820).
 #   failing    loadTable answers 500 with an ErrorModel message (#1820).
 #   deepjson   loadTable answers 500 with a body nested too deep to parse (#1820).
+#   hugejson   loadTable answers 200 with 1,000,100 empty arrays (#2434).
 #   badjson    loadTable answers 500 with a body that starts with "{" and is cut
 #              off, so it is not JSON; the client reports the status (#1820).
 #   toobig   loadTable answers 200 with a huge Content-Length and no body, so a
@@ -374,6 +375,18 @@ class Handler(BaseHTTPRequestHandler):
             head = b'{"metadata-location": "' + ARGS.metadata_location.encode() + \
                 b'", "metadata": {"pad": "'
             self._send_close_delimited([head] + [b"x" * (1 << 20)] * 65)
+            return
+        if table == "hugejson":
+            # a loadTable reply of about 3 MB holding 1,000,100 empty arrays:
+            # parsed whole it would take a few hundred MB, and a reply at the
+            # 64 MiB cap 5 GB, so the client refuses it before building it (#2434)
+            body = b'{"metadata-location": "' + ARGS.metadata_location.encode() + \
+                b'", "metadata": {"pgc-pad": [' + b",".join([b"[]"] * 1000100) + b']}, "config": {}}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
             return
         if table == "toobig":
             # advertise a body far larger than any sane response cap, send none:

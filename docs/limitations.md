@@ -2335,6 +2335,23 @@ table at its current snapshot. It has these limits:
   row. The memory is not bounded by `work_mem`: 10,000,000 position deletes need
   about 80 MB. A delete row that names no data file the scan reads costs nothing.
   So does one for a file that a `pgcolumnar_iceberg` foreign table prunes.
+  A delete file the snapshot lists more than once is read once (#2434).
+- A scan holds its deletion vectors in memory until it ends: 8 bytes for each
+  position below its data file's row count (#2434). A vector whose data file the
+  scan does not read is not decoded, and positions at or past the file's rows
+  are not kept. Each Puffin file is read once per scan, whole, up to the 64 MiB
+  metadata cap.
+- Each metadata file, name mapping, Puffin footer and REST catalog reply is
+  parsed whole as jsonb (#2434). So each costs memory in proportion to the JSON
+  values it holds. A document holding more than 8,000,000 values or
+  1,000,000 objects and arrays is refused with SQLSTATE 54000 before it is
+  parsed. A document under both limits can still cost a few hundred MB: 990,000
+  empty arrays cost about 250 MB. Each unexpired snapshot adds 3 objects and
+  arrays and 21 values to a metadata file that pyiceberg 0.12.0 writes. So the
+  defaults refuse a table with more than about 333,000 unexpired snapshots. A
+  superuser can raise `pgcolumnar.iceberg_json_max_containers` and
+  `pgcolumnar.iceberg_json_max_values` to read one; see the
+  [configuration reference](configuration.md#iceberg-metadata).
 - A struct, list or map column reads into a composite or array type (#2118),
   with at most one repeated level on any path. A list of lists, a list of maps
   or a map of lists is refused with SQLSTATE 0A000: a PostgreSQL array cannot
