@@ -198,8 +198,9 @@ _RI_NOSEQ = ["SET LOCAL enable_seqscan = off", "SET LOCAL enable_bitmapscan = of
 
 def _ri_named(am, sql):
     """sql with @P@ the parent, @C@ the child, @D@ the deferred, @K@ the cascading,
-    @N@ the set-null and @T@ the partitioned child, all named for am."""
-    for k in "PCDKNT":
+    @N@ the set-null and @T@ the partitioned child, and @G@ the deferred child whose
+    AFTER INSERT trigger updates the new row, all named for am."""
+    for k in "PCDKNTG":
         sql = sql.replace(f"@{k}@", f"ri_{k.lower()}_{am}")
     return sql
 
@@ -261,7 +262,15 @@ def _ri_tables(conn):
              f"INSERT INTO ri_n_{am} VALUES (1, 7, 0), (2, 8, 0)",
              f"CREATE TABLE ri_t_{am} (id int, pid int REFERENCES ri_p_{am}, v int) PARTITION BY RANGE (id)",
              f"CREATE TABLE ri_t_{am}_1 PARTITION OF ri_t_{am} FOR VALUES FROM (0) TO (100) USING {am}",
-             f"INSERT INTO ri_t_{am} VALUES (1, 1, 0), (2, 1, 0)")
+             f"INSERT INTO ri_t_{am} VALUES (1, 1, 0), (2, 1, 0)",
+             f"CREATE TABLE ri_g_{am} (id int, pid int REFERENCES ri_p_{am} "
+             f"DEFERRABLE INITIALLY DEFERRED, v int) USING {am}",
+             f"CREATE INDEX ON ri_g_{am} (id)",
+             f"CREATE FUNCTION ri_g_bump_{am}() RETURNS trigger LANGUAGE plpgsql "
+             f"SET enable_seqscan = off SET enable_bitmapscan = off "
+             f"AS $$ BEGIN UPDATE ri_g_{am} SET v = 1 WHERE id = NEW.id; RETURN NULL; END $$",
+             f"CREATE TRIGGER ri_g_bump AFTER INSERT ON ri_g_{am} "
+             f"FOR EACH ROW EXECUTE FUNCTION ri_g_bump_{am}()")
 
 
 def test_an_update_of_a_committed_columnar_referencing_row(pgc_conn, expect):
@@ -295,8 +304,9 @@ def test_an_update_of_a_columnar_row_this_transaction_inserted(pgc_conn, expect)
                           "UPDATE @C@ SET v = v + 1 WHERE id = 12"),
                 "heap=ok:1 columnar=ok:1",
                 "a row a released subtransaction inserted is checked again when updated in a later one, as heap")
-    # Through an index scan the old row reaches the trigger by a fetch by row number,
-    # and the scan does not flush this transaction's write buffer before it reads.
+    # Through an index scan the UPDATE finds the old row by a fetch by row number,
+    # which can read it from this transaction's write buffer: the scan does not flush
+    # the buffer before it reads.
     expect.text(_ri_scans(conn, [*_RI_NOSEQ, "INSERT INTO @C@ VALUES (13, 1, 0)"],
                           "UPDATE @C@ SET v = v + 1 WHERE id = 13"),
                 "heap=ok:1 columnar=ok:1",
@@ -320,6 +330,21 @@ def test_a_deferred_key_rejects_an_updated_orphan(pgc_conn, expect):
                          "RELEASE s", "COMMIT"]),
                 "heap=23503 columnar=23503|0|0",
                 "a deferred key rejects at commit an orphan a subtransaction inserted then updated, as heap")
+
+
+def test_a_deferred_key_rejects_an_orphan_its_own_trigger_updated(pgc_conn, expect):
+    """The row an AFTER INSERT trigger updates is still in its statement's write buffer
+    when the trigger's index scan fetches it (#2451 review): the statement flushes at
+    its end, after its row triggers. The UPDATE flushes it before core fetches the old
+    row for the foreign-key question, so the answer comes from the row's group."""
+    conn = pgc_conn
+    _ri_tables(conn)
+    expect.text(f"{_ri_both(conn, ['BEGIN', 'INSERT INTO @G@ VALUES (1, 99, 0)', 'COMMIT'])}"
+                f"|{_one(conn, 'SELECT count(*) FROM ri_g_heap')}"
+                f"|{_one(conn, 'SELECT count(*) FROM ri_g_pgcolumnar')}",
+                "heap=23503 columnar=23503|0|0",
+                "a deferred key rejects at commit an orphan its own AFTER INSERT trigger updated through an "
+                "index scan, as heap")
 
 
 def test_referential_actions_from_a_heap_parent_into_a_columnar_child(pgc_conn, expect):

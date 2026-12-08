@@ -356,12 +356,13 @@ RI_SCANS="(SELECT seq_scan + coalesce(idx_scan, 0) FROM pg_stat_xact_user_tables
 
 # ri_run AM SQL -> SQL with its placeholders named for AM (@P@ the parent, @C@ the
 # child, @D@ a deferred child, @K@ a cascading child, @N@ a set-null child, @T@ a
-# partitioned child), run as one script: its last output line, or the first
+# partitioned child, @G@ a deferred child whose AFTER INSERT trigger updates the
+# new row), run as one script: its last output line, or the first
 # error's SQLSTATE. A server that died is reported as itself, not as a SQLSTATE.
 ri_run() {
 	local sql out rc k
 	sql="$2"
-	for k in P C D K N T; do sql="${sql//@$k@/ri_${k,,}_$1}"; done
+	for k in P C D K N T G; do sql="${sql//@$k@/ri_${k,,}_$1}"; done
 	out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -At -q -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
 		-d "$PGC_DB" -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<<"$sql")"
 	rc=$?
@@ -392,7 +393,7 @@ COMMIT;"
 }
 
 for am in heap pgcolumnar; do
-	psql_run "DROP TABLE IF EXISTS ri_t_$am, ri_n_$am, ri_k_$am, ri_d_$am, ri_c_$am, ri_p_$am;
+	psql_run "DROP TABLE IF EXISTS ri_g_$am, ri_t_$am, ri_n_$am, ri_k_$am, ri_d_$am, ri_c_$am, ri_p_$am;
 		CREATE TABLE ri_p_$am (pid int PRIMARY KEY);
 		INSERT INTO ri_p_$am VALUES (1), (2), (5), (6), (7), (8);
 		CREATE TABLE ri_c_$am (id int, pid int REFERENCES ri_p_$am, v int) USING $am;
@@ -409,7 +410,15 @@ for am in heap pgcolumnar; do
 		CREATE TABLE ri_t_$am (id int, pid int REFERENCES ri_p_$am, v int)
 			PARTITION BY RANGE (id);
 		CREATE TABLE ri_t_${am}_1 PARTITION OF ri_t_$am FOR VALUES FROM (0) TO (100) USING $am;
-		INSERT INTO ri_t_$am VALUES (1, 1, 0), (2, 1, 0);" >/dev/null
+		INSERT INTO ri_t_$am VALUES (1, 1, 0), (2, 1, 0);
+		CREATE TABLE ri_g_$am (id int, pid int REFERENCES ri_p_$am
+			DEFERRABLE INITIALLY DEFERRED, v int) USING $am;
+		CREATE INDEX ON ri_g_$am (id);
+		CREATE OR REPLACE FUNCTION ri_g_bump_$am() RETURNS trigger LANGUAGE plpgsql
+			SET enable_seqscan = off SET enable_bitmapscan = off
+			AS \$\$ BEGIN UPDATE ri_g_$am SET v = 1 WHERE id = NEW.id; RETURN NULL; END \$\$;
+		CREATE TRIGGER ri_g_bump AFTER INSERT ON ri_g_$am
+			FOR EACH ROW EXECUTE FUNCTION ri_g_bump_$am();" >/dev/null
 done
 
 check "an UPDATE of a non-key column of a committed columnar row runs no foreign-key check, as heap" \
@@ -436,8 +445,9 @@ check "a row a released subtransaction inserted is checked again when updated in
 		"UPDATE @C@ SET v = v + 1 WHERE id = 12")" \
 	"heap=ok:1 columnar=ok:1"
 
-# Through an index scan the old row reaches the trigger by a fetch by row number,
-# and the scan does not flush this transaction's write buffer before it reads.
+# Through an index scan the UPDATE finds the old row by a fetch by row number,
+# which can read it from this transaction's write buffer: the scan does not flush
+# the buffer before it reads.
 check "a row this transaction inserted, updated through an index scan, is checked again, as heap" \
 	"$(ri_scans "SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
 		INSERT INTO @C@ VALUES (13, 1, 0)" "UPDATE @C@ SET v = v + 1 WHERE id = 13")" \
@@ -460,6 +470,15 @@ check "a deferred key rejects at commit an orphan a subtransaction inserted then
 	"$(ri_both "BEGIN; SAVEPOINT s; INSERT INTO @D@ VALUES (2, 99, 0); UPDATE @D@ SET v = 1;
 		RELEASE s; COMMIT;")|$(
 		q "SELECT count(*) FROM ri_d_heap")|$(q "SELECT count(*) FROM ri_d_pgcolumnar")" \
+	"heap=23503 columnar=23503|0|0"
+
+# The row an AFTER INSERT trigger updates is still in its statement's write buffer
+# when the trigger's index scan fetches it (#2451 review): the statement flushes at
+# its end, after its row triggers. The UPDATE flushes it before core fetches the
+# old row for the foreign-key question, so the answer comes from the row's group.
+check "a deferred key rejects at commit an orphan its own AFTER INSERT trigger updated through an index scan, as heap" \
+	"$(ri_both "BEGIN; INSERT INTO @G@ VALUES (1, 99, 0); COMMIT;")|$(
+		q "SELECT count(*) FROM ri_g_heap")|$(q "SELECT count(*) FROM ri_g_pgcolumnar")" \
 	"heap=23503 columnar=23503|0|0"
 
 # Actions from the heap parent write the columnar child. A cascaded UPDATE is an

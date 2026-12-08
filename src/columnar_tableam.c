@@ -944,19 +944,6 @@ pgcolumnar_slot_row_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
 }
 
 /*
- * The system columns of a columnar row (#2101). Columnar keeps no
- * transaction id per row, but no transaction appends to another's row group,
- * so the group's xmin is the xmin of every row in it: pgcolumnar_slot_row_xmin.
- * xmax, cmin and cmax are 0: no row version is ever locked or replaced in
- * place, and no command id is kept. They are answered only for a row with a
- * columnar address.
- *
- * An xmin that pgcolumnar_tuple_satisfies_snapshot found comes first (#2060):
- * core's ExecCheckTupleVisible reads it straight after that callback answers
- * "not visible", to decide whether the row is this transaction's own.
- * Anything else fails as the virtual slot does.
- */
-/*
  * The xmin of the row in slot, into *xmin: the one a write, a buffered fetch
  * or pgcolumnar_tuple_satisfies_snapshot noted first, else the row's group's.
  * False when neither is known.
@@ -972,6 +959,19 @@ pgcolumnar_slot_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
 	return pgcolumnar_slot_row_xmin(cslot, xmin);
 }
 
+/*
+ * The system columns of a columnar row (#2101). Columnar keeps no
+ * transaction id per row, but no transaction appends to another's row group,
+ * so the group's xmin is the xmin of every row in it: pgcolumnar_slot_row_xmin.
+ * xmax, cmin and cmax are 0: no row version is ever locked or replaced in
+ * place, and no command id is kept. They are answered only for a row with a
+ * columnar address.
+ *
+ * An xmin that pgcolumnar_tuple_satisfies_snapshot found comes first (#2060):
+ * core's ExecCheckTupleVisible reads it straight after that callback answers
+ * "not visible", to decide whether the row is this transaction's own.
+ * Anything else fails as the virtual slot does.
+ */
 static Datum
 pgcolumnar_slot_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 {
@@ -1009,8 +1009,20 @@ pgcolumnar_slot_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
  * own is checked even when its key is unchanged, because the UPDATE makes the
  * INSERT's own check skip it. 15 and 16 read xmin through getsysattr instead,
  * so the answer comes from the same xmin, tested as heap's slot tests its raw
- * xmin. A row whose xmin is not known fails as the virtual slot does, never
- * answering for a row it cannot place.
+ * xmin.
+ *
+ * In practice the answer is always the row group's xmin (#2451 review). The
+ * only caller's old row comes from GetTupleForTrigger, which fetches it into
+ * the trigger's old-row slot with pgcolumnar_tuple_fetch_row_version, and that
+ * clears the slot first. The fetch notes an xmin only for a row it takes from
+ * the write buffer, but pgcolumnar_tuple_update has already flushed a buffered
+ * old row (pgcolumnar_flush_if_buffered), so the fetch finds it in a group.
+ * The noted xmin is still read first, so that this answer and getsysattr's
+ * come from one place. The fetch also notes its scan, and the old row was
+ * flushed either before the statement's snapshot or by this transaction, so
+ * pgcolumnar_slot_row_xmin finds its group. The virtual slot's error below is
+ * therefore a guard, not a tested behaviour: no SQL is known to reach it, and
+ * it never answers for a row it cannot place.
  */
 static bool
 pgcolumnar_slot_is_current_xact_tuple(TupleTableSlot *slot)
