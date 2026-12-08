@@ -141,9 +141,13 @@ static Oid *countedRels = NULL;
 static int	nCounted = 0;
 static int	maxCounted = 0;
 static bool countedOverflow = false;
-static LocalTransactionId countedLxid = InvalidLocalTransactionId;
-static bool countExitRegistered = false;
-static void row_count_shmem_exit(int code, Datum arg);
+
+/*
+ * No exit hook lowers the count: a backend that exits inside a transaction
+ * aborts it in ShutdownPostgres, and the ABORT callback lowers it then, after
+ * the tags are released. A before_shmem_exit hook registered here would run
+ * first, while the tags are still held.
+ */
 
 /* the command whose writes last swept the prepared slots */
 static LocalTransactionId sweptLxid = InvalidLocalTransactionId;
@@ -373,7 +377,6 @@ row_count_forget_local(void)
 	nCounted = 0;
 	maxCounted = 0;
 	countedOverflow = false;
-	countedLxid = InvalidLocalTransactionId;
 }
 
 /*
@@ -393,13 +396,6 @@ PgColumnarRowCountRaise(Oid relid)
 
 	if (RowMarks == NULL)
 		return;
-	if (!countExitRegistered)
-	{
-		before_shmem_exit(row_count_shmem_exit, (Datum) 0);
-		countExitRegistered = true;
-	}
-	if (countedLxid != PGC_MY_LXID)
-		row_count_forget_local();
 	if (countedOverflow)
 		return;					/* the overflow count covers every relation */
 	for (i = 0; i < nCounted; i++)
@@ -439,17 +435,19 @@ PgColumnarRowCountRaise(Oid relid)
 		countedOverflow = true;
 	}
 	LWLockRelease(RowMarks->lock);
-	countedLxid = PGC_MY_LXID;
 }
 
-/* top-level COMMIT or ABORT: lower what this transaction raised */
+/*
+ * Top-level COMMIT or ABORT: lower what this transaction raised. The local
+ * list is cleared at every transaction end, so it never outlives one; the
+ * local transaction id cannot tell, because it is already reset here.
+ */
 static void
 row_count_xact_end(void)
 {
 	int			i;
 
-	if (RowMarks == NULL || countedLxid != PGC_MY_LXID ||
-		(nCounted == 0 && !countedOverflow))
+	if (RowMarks == NULL || (nCounted == 0 && !countedOverflow))
 	{
 		row_count_forget_local();
 		return;
@@ -476,8 +474,7 @@ row_count_prepare(void)
 	RowCountPrepared *slot = NULL;
 	int			i;
 
-	if (RowMarks == NULL || countedLxid != PGC_MY_LXID ||
-		(nCounted == 0 && !countedOverflow))
+	if (RowMarks == NULL || (nCounted == 0 && !countedOverflow))
 	{
 		row_count_forget_local();
 		return;
@@ -682,14 +679,6 @@ PgColumnarRowCountFastWrite(void)
 {
 	if (RowMarks != NULL)
 		pg_atomic_fetch_add_u64(&RowMarks->fastWrites, 1);
-}
-
-/* a backend that exits inside a transaction lowers what it raised */
-static void
-row_count_shmem_exit(int code, Datum arg)
-{
-	if (RowMarks != NULL && countedLxid == PGC_MY_LXID)
-		row_count_xact_end();
 }
 
 static void
