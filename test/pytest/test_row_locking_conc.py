@@ -395,6 +395,75 @@ def _prune(dsn, t):
     return f"before:{ok} during:{during} after:{rl1._read(dsn, cnt)}"
 
 
+def _vcoal(dsn, t):
+    """#2095 step 4 recheck, new finding 1, as the shell's vcoal"""
+    rl1._quiet(dsn, f"DROP TABLE IF EXISTS {t}")
+    with psycopg.connect(dsn, autocommit=True) as c:
+        c.execute(f"CREATE TABLE {t} (id int, v int) USING pgcolumnar")
+        c.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 1000) g")
+        c.execute(f"UPDATE {t} SET v = 1")
+        c.execute("SET pgcolumnar.reclaim_coalesce = off")
+        try:
+            c.execute(f"VACUUM {t}")
+            out = "ok"
+        except psycopg.Error as exc:
+            out = rl1._err(exc)
+    n = rl1._read(dsn, f"SELECT count(*) FROM pgcolumnar.row_forward WHERE storage_id = pgcolumnar.get_storage_id('{t}')")
+    return f"vacuum:{out} pointers:{n}"
+
+
+def _skipfol(dsn, t):
+    """new finding 2, as the shell's skipfol -> "D:<D's DELETE>" """
+    rl1._fresh(dsn, t, "pgcolumnar")
+    b = psycopg.connect(dsn)
+    a = psycopg.connect(dsn)
+    try:
+        b.execute(f"UPDATE {t} SET v = 5 WHERE id = 1")
+        b.execute("SAVEPOINT s")
+        b.execute(f"DELETE FROM {t} WHERE id = 1")
+        a.execute(f"SELECT count(*) FROM (SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE SKIP LOCKED) s")
+        b.execute("ROLLBACK TO s")
+        b.commit()
+        d = _txn_state(dsn, f"DELETE FROM {t} WHERE id = 1")
+        a.rollback()
+        return f"D:{d}"
+    finally:
+        a.close()
+        b.close()
+
+
+def _ptrprune(dsn, t):
+    """new finding 3, as the shell's ptrprune -> "pointers:<rows after VACUUM> D:<D's DELETE>" """
+    rl1._fresh(dsn, t, "pgcolumnar")
+    b = psycopg.connect(dsn)
+    a = psycopg.connect(dsn)
+    try:
+        b.execute(f"UPDATE {t} SET v = 5 WHERE id = 1")
+        b.execute(f"SELECT count(*) FROM {t}")
+        a.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+        done = threading.Event()
+
+        def lock():
+            try:
+                a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE")
+            except psycopg.Error:
+                pass
+            done.set()
+        th = threading.Thread(target=lock, daemon=True)
+        th.start()
+        time.sleep(1)
+        b.commit()
+        rl1._quiet(dsn, f"VACUUM {t}")
+        p = rl1._read(dsn, f"SELECT count(*) FROM pgcolumnar.row_forward WHERE storage_id = pgcolumnar.get_storage_id('{t}')")
+        th.join(60)
+        d = _txn_state(dsn, f"DELETE FROM {t} WHERE id = 1")
+        a.rollback()
+        return f"pointers:{p} D:{d}"
+    finally:
+        a.close()
+        b.close()
+
+
 def _ptrcap(dsn, t, am):
     """#2095 step 4 review, finding 4, as the shell's ptrcap -> "D:<D's DELETE>" """
     rl1._fresh(dsn, t, am, "nokey")
@@ -637,6 +706,9 @@ def rlc(pgc_cluster):
         r["takeover_used"] = USAGE.get("to", "not measured")
         r["pubfirst"] = _pubfirst(dsn, "pf")
         r["prune"] = _prune(dsn, "prn")
+        r["vcoal"] = _vcoal(dsn, "vco")
+        r["skipfol"] = _skipfol(dsn, "skf")
+        r["ptrprune"] = _ptrprune(dsn, "ptp")
         for am in ("heap", "pgcolumnar"):
             r[("k1prep", am)] = _k1prep(dsn, f"kp_{am[0]}", am)
             r[("ptrcap", am)] = _ptrcap(dsn, f"pc_{am[0]}", am)
@@ -964,6 +1036,21 @@ def test_curcid(rlc, expect):
 def test_prune(rlc, expect):
     expect.text(rlc["prune"], "before:yes during:55P03 after:0,0",
                 "VACUUM keeps a carried record while its holder runs, so a DELETE still waits, and removes the records and forward pointers once the holders have ended")
+
+
+def test_vcoal(rlc, expect):
+    expect.text(rlc["vcoal"], "vacuum:ok pointers:0",
+                "with pgcolumnar.reclaim_coalesce off, VACUUM retires a fully updated group and prunes its forward pointers without an error")
+
+
+def test_skipfol(rlc, expect):
+    expect.text(rlc["skipfol"], "D:ok",
+                "a FOR KEY SHARE SKIP LOCKED that skips a row while following it to a version an open writer deletes leaves no tag behind, so a later DELETE does not wait")
+
+
+def test_ptrprune(rlc, expect):
+    expect.text(rlc["ptrprune"], "pointers:1 D:55P03",
+                "VACUUM keeps the forward pointer of a writer that committed while a FOR KEY SHARE locker was reading the catalog for it, so a later DELETE waits for the locker")
 
 
 def test_escw_heap_control(rlc, expect):

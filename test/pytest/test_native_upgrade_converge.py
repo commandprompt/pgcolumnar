@@ -204,15 +204,15 @@ def _hold(dsn, sql, seconds):
 
 
 def _win_k1(dsn, t, am):
-    """-> "D:<D's DELETE>|<row 5's count>", as the shell's win_k1"""
+    """-> "W:<W's UPDATE>|D:<D's DELETE>|<row 5's count>", as the shell's win_k1"""
     with psycopg.connect(dsn, autocommit=True) as c:
         c.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
         c.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 3000) g")
     th = _hold(dsn, f"SELECT v FROM {t} WHERE id = 5 FOR KEY SHARE", 9)
-    _win_state(dsn, f"SET lock_timeout = '3s'; UPDATE {t} SET v = 7 WHERE id = 5")
+    w = _win_state(dsn, f"SET lock_timeout = '3s'; UPDATE {t} SET v = 7 WHERE id = 5")
     d = _win_state(dsn, f"SET lock_timeout = '2s'; DELETE FROM {t} WHERE id = 5")
     th.join()
-    return f"D:{d}|{_one(dsn, f'SELECT count(*) FROM {t} WHERE id = 5')}"
+    return f"W:{w}|D:{d}|{_one(dsn, f'SELECT count(*) FROM {t} WHERE id = 5')}"
 
 
 def _crash_count(cluster):
@@ -366,12 +366,12 @@ def test_the_upgrade_window(window_db, pgc_cluster, expect):
 
     # #2095 step 4 review, findings 3 and 6: row locks in the window, as the shell's
     # win_k1 and win_kind_lock
-    expect.text(_win_k1(dsn, "wk_h", "heap"), "D:55P03|1",
-                "heap control: in the window, a DELETE waits for a FOR KEY SHARE that a committed "
-                "non-key UPDATE carried to the row, and gets 55P03 at its lock timeout")
-    expect.text(_win_k1(dsn, "wk_p", "pgcolumnar"), "D:55P03|1",
-                "in the window, a DELETE waits for a FOR KEY SHARE that a committed "
-                "non-key UPDATE carried to the row, and gets 55P03 at its lock timeout")
+    expect.text(_win_k1(dsn, "wk_h", "heap"), "W:ok|D:55P03|1",
+                "heap control: documented: in the window, a non-key UPDATE of a row held FOR KEY SHARE commits "
+                "on heap and waits as a key UPDATE here, and a later DELETE waits for the FOR KEY SHARE and gets 55P03")
+    expect.text(_win_k1(dsn, "wk_p", "pgcolumnar"), "W:55P03|D:55P03|1",
+                "documented: in the window, a non-key UPDATE of a row held FOR KEY SHARE commits "
+                "on heap and waits as a key UPDATE here, and a later DELETE waits for the FOR KEY SHARE and gets 55P03")
     expect.text(_win_kind_lock(dsn, pgc_cluster), "L:55P03|crashes:0",
                 "in the window, FOR KEY SHARE on a row an open DELETE marked reads the flushed mark "
                 "without crashing, and gets 55P03 at its lock timeout")

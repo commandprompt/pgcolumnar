@@ -709,6 +709,63 @@ prune() {
 	echo "before:$before during:$during after:$(q "$cnt")"
 }
 N=$((N + 1)); check "VACUUM keeps a carried record while its holder runs, so a DELETE still waits, and removes the records and forward pointers once the holders have ended" "$(prune)" "before:yes during:55P03 after:0,0"
+# #2095 step 4 recheck, new finding 1: the retire deletes a group's row_forward rows, and the
+# prune then met them again in the same command. Only coalescing's CommandCounterIncrement
+# hid it. -> "vacuum:<VACUUM's outcome> pointers:<row_forward rows left>"
+vcoal() {
+	local t out
+	t="vc${N}"
+	psql_run "DROP TABLE IF EXISTS $t; CREATE TABLE $t (id int, v int) USING pgcolumnar;
+	          INSERT INTO $t SELECT g, 0 FROM generate_series(1, 1000) g;" >/dev/null
+	q "UPDATE $t SET v = 1;" >/dev/null
+	out="$(env PGOPTIONS="-c pgcolumnar.reclaim_coalesce=off" PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 \
+		-p "$PGC_PORT" -U postgres -d "$PGC_DB" -qAtX -v VERBOSITY=sqlstate -c "VACUUM $t;" 2>&1)"
+	if grep -q '^ERROR' <<<"$out"; then out="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1)"; else out=ok; fi
+	echo "vacuum:$out pointers:$(q "SELECT count(*) FROM pgcolumnar.row_forward WHERE storage_id = pgcolumnar.get_storage_id('$t')")"
+}
+N=$((N + 1)); check "with pgcolumnar.reclaim_coalesce off, VACUUM retires a fully updated group and prunes its forward pointers without an error" "$(vcoal)" "vacuum:ok pointers:0"
+# new finding 2: W updates row 1 and, in a savepoint, deletes the new version. L's SKIP
+# LOCKED follows to that version and skips. W rolls the savepoint back and commits. L stays
+# open, so a tag the follow kept would make D wait. -> "D:<D's DELETE>"
+skipfol() {
+	local t d
+	t="sf${N}"
+	fresh "$t" pgcolumnar
+	send b "BEGIN; UPDATE $t SET v = 5 WHERE id = 1; SAVEPOINT s; DELETE FROM $t WHERE id = 1;"
+	sess_sync b "sfb$N" >/dev/null
+	send a "BEGIN; SELECT count(*) FROM (SELECT v FROM $t WHERE id = 1 FOR KEY SHARE SKIP LOCKED) s;"
+	sess_sync a "sfa$N" >/dev/null
+	send b "ROLLBACK TO s; COMMIT;"
+	sess_sync b "sfc$N" >/dev/null
+	d="$(q_state "BEGIN; SET LOCAL lock_timeout = '2s'; DELETE FROM $t WHERE id = 1; ROLLBACK;")"
+	send a "ROLLBACK;"
+	sess_sync a "sfd$N" >/dev/null
+	echo "D:$d"
+}
+N=$((N + 1)); check "a FOR KEY SHARE SKIP LOCKED that skips a row while following it to a version an open writer deletes leaves no tag behind, so a later DELETE does not wait" "$(skipfol)" "D:ok"
+# new finding 3: W's non-key UPDATE of row 1 is flushed, so L reads W's pointer from the
+# catalog. pgcolumnar.row_lock_hold_ms pauses L just before that read. W commits and VACUUM
+# runs in the pause. L's snapshot is older than W's commit, so the pointer must stay.
+# -> "pointers:<row_forward rows after VACUUM> D:<D's DELETE>"
+ptrprune() {
+	local t p d
+	t="pp${N}"
+	fresh "$t" pgcolumnar
+	send b "BEGIN; UPDATE $t SET v = 5 WHERE id = 1; SELECT count(*) FROM $t;"
+	sess_sync b "ppb$N" >/dev/null
+	send a "SET pgcolumnar.row_lock_hold_ms = 3000; BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	sleep 1
+	send b "COMMIT;"
+	sess_sync b "ppc$N" >/dev/null
+	q "VACUUM $t;" >/dev/null
+	p="$(q "SELECT count(*) FROM pgcolumnar.row_forward WHERE storage_id = pgcolumnar.get_storage_id('$t')")"
+	sess_sync a "ppa$N" >/dev/null
+	d="$(q_state "BEGIN; SET LOCAL lock_timeout = '2s'; DELETE FROM $t WHERE id = 1; ROLLBACK;")"
+	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms;"
+	sess_sync a "ppd$N" >/dev/null
+	echo "pointers:$p D:$d"
+}
+N=$((N + 1)); check "VACUUM keeps the forward pointer of a writer that committed while a FOR KEY SHARE locker was reading the catalog for it, so a later DELETE waits for the locker" "$(ptrprune)" "pointers:1 D:55P03"
 
 # R2 overlapping: A locks 1000 rows, below the budget, so it holds no gate lock. B
 # locks 1500 others and escalates at once, without waiting. A's next 500 rows then

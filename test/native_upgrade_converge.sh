@@ -388,25 +388,25 @@ win_state() {
 	out="$(P -d "$WIN" -v VERBOSITY=sqlstate -c "$1" 2>&1)"
 	if grep -q '^ERROR' <<<"$out"; then sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' <<<"$out" | head -1; else echo ok; fi
 }
-# -> "D:<D's DELETE>|<row 5's count>": L holds FOR KEY SHARE on row 5 for 10 s. W's non-key
+# -> "W:<W's UPDATE>|D:<D's DELETE>|<row 5's count>": L holds FOR KEY SHARE on row 5 for 10 s. W's non-key
 # UPDATE of row 5 runs under a 3 s lock timeout: it commits on heap and waits for L here, a
 # key UPDATE in the window. Then D deletes row 5 under a 2 s lock timeout, still inside L's hold.
 win_k1() {
-	local t="$1" am="$2" d hold
+	local t="$1" am="$2" w d hold
 	P -d "$WIN" -c "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;" >/dev/null
 	P -d "$WIN" -c "INSERT INTO $t SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
 	P -d "$WIN" -c "BEGIN; SELECT v FROM $t WHERE id = 5 FOR KEY SHARE; SELECT pg_sleep(10); COMMIT;" >/dev/null 2>&1 &
 	hold=$!
 	sleep 1
-	P -d "$WIN" -c "SET lock_timeout = '3s'; UPDATE $t SET v = 7 WHERE id = 5;" >/dev/null 2>&1
+	w="$(win_state "SET lock_timeout = '3s'; UPDATE $t SET v = 7 WHERE id = 5;")"
 	d="$(win_state "SET lock_timeout = '2s'; DELETE FROM $t WHERE id = 5;")"
 	wait "$hold"
-	echo "D:$d|$(P -d "$WIN" -c "SELECT count(*) FROM $t WHERE id = 5;")"
+	echo "W:$w|D:$d|$(P -d "$WIN" -c "SELECT count(*) FROM $t WHERE id = 5;")"
 }
-check "heap control: in the window, a DELETE waits for a FOR KEY SHARE that a committed non-key UPDATE carried to the row, and gets 55P03 at its lock timeout" \
-	"$(win_k1 wk_h heap)" "D:55P03|1"
-check "in the window, a DELETE waits for a FOR KEY SHARE that a committed non-key UPDATE carried to the row, and gets 55P03 at its lock timeout" \
-	"$(win_k1 wk_p pgcolumnar)" "D:55P03|1"
+check "heap control: documented: in the window, a non-key UPDATE of a row held FOR KEY SHARE commits on heap and waits as a key UPDATE here, and a later DELETE waits for the FOR KEY SHARE and gets 55P03" \
+	"$(win_k1 wk_h heap)" "W:ok|D:55P03|1"
+check "documented: in the window, a non-key UPDATE of a row held FOR KEY SHARE commits on heap and waits as a key UPDATE here, and a later DELETE waits for the FOR KEY SHARE and gets 55P03" \
+	"$(win_k1 wk_p pgcolumnar)" "W:55P03|D:55P03|1"
 pgc_crash_count() { grep -c 'terminated by signal' "$PGC_LOGFILE" 2>/dev/null || true; }
 # -> "L:<L's FOR KEY SHARE>|crashes:<new server crashes>": W's open DELETE of row 10 is
 # flushed by its second statement, then L locks row 10 under a 2 s lock timeout
