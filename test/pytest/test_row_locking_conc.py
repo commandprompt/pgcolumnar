@@ -112,6 +112,11 @@ STEPS = [
      "a=ok b=ok c=ok", "deadlock: one session", True,
      {"heap": [("b", ESCK), ("c", "DELETE FROM {t} WHERE id = 1;"), ("b&", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")],
       "pgcolumnar": [("b", ESCK), ("c&", "DELETE FROM {t} WHERE id = 1;"), ("b", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")]}),
+    # #2095 review, finding 5: the carried-record cache must follow the snapshot
+    ("kc", "a DELETE in a transaction that already wrote the table waits for a FOR KEY SHARE that an UPDATE committed in between carried to the row",
+     "a=ok b=ok c=ok", "a=ok b=ok c=ok", False,
+     [("a", "DELETE FROM {t} WHERE id = 3000;"), ("b", "SELECT v FROM {t} WHERE id = 5 FOR KEY SHARE;"),
+      ("c", "UPDATE {t} SET v = 7 WHERE id = 5; COMMIT; BEGIN;"), ("a&", "DELETE FROM {t} WHERE id = 5;")]),
 ]
 
 
@@ -831,6 +836,16 @@ def test_r2(rlc, expect):
 def test_escw_heap_control(rlc, expect):
     expect.text(rlc[("escw", "heap")], _want("escw", "heap"),
                 "heap control: documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here")
+
+
+def test_kc_heap_control(rlc, expect):
+    expect.text(rlc[("kc", "heap")], _want("kc", "heap"),
+                "heap control: a DELETE in a transaction that already wrote the table waits for a FOR KEY SHARE that an UPDATE committed in between carried to the row")
+
+
+def test_kc(rlc, expect):
+    expect.text(rlc[("kc", "pgcolumnar")], _want("kc", "pgcolumnar"),
+                "a DELETE in a transaction that already wrote the table waits for a FOR KEY SHARE that an UPDATE committed in between carried to the row")
 
 
 def test_escw(rlc, expect):

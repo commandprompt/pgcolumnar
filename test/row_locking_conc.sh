@@ -627,6 +627,13 @@ N=$((N + 1)); check "heap control: documented: a writer waits at an escalated FO
 	"$(stepsdl heap "b:$ESCK" "c:DELETE FROM %s WHERE id = 1;" "b&:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "a=ok b=ok c=ok"
 N=$((N + 1)); check "documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here" \
 	"$(stepsdl pgcolumnar "b:$ESCK" "c&:DELETE FROM %s WHERE id = 1;" "b:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "deadlock: one session"
+# #2095 review, finding 5: the carried-record cache. A's first DELETE caches "no records"
+# for the table. B takes FOR KEY SHARE on row 5, and C's non-key UPDATE of row 5 commits,
+# carrying B to the new version. A's next DELETE, in the same transaction but a new
+# snapshot, must see that record and wait for B. A cache that ignored the snapshot would not.
+KC=("a:DELETE FROM %s WHERE id = 3000;" "b:SELECT v FROM %s WHERE id = 5 FOR KEY SHARE;" "c:UPDATE %s SET v = 7 WHERE id = 5; COMMIT; BEGIN;" "a&:DELETE FROM %s WHERE id = 5;")
+N=$((N + 1)); check "heap control: a DELETE in a transaction that already wrote the table waits for a FOR KEY SHARE that an UPDATE committed in between carried to the row" "$(steps heap "${KC[@]}")" "a=ok b=ok c=ok"
+N=$((N + 1)); check "a DELETE in a transaction that already wrote the table waits for a FOR KEY SHARE that an UPDATE committed in between carried to the row" "$(steps pgcolumnar "${KC[@]}")" "a=ok b=ok c=ok"
 
 # R2 overlapping: A locks 1000 rows, below the budget, so it holds no gate lock. B
 # locks 1500 others and escalates at once, without waiting. A's next 500 rows then
