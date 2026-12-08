@@ -35,6 +35,10 @@
 # the referencing side, and a conversion of a table with no foreign key at all
 # must all still work.
 #
+# Section 8 is the referencing side's UPDATE (#2450): on PG 17 and later every
+# UPDATE of a columnar table with a foreign key failed with 0A000, and each arm
+# there is measured against a heap child in the same session.
+#
 # Usage:  test/fk_referencing.sh [PG_CONFIG]
 # Written fresh for pgColumnar.
 
@@ -327,5 +331,167 @@ else
 			*) echo "no ($ferr)" ;; esac)" \
 		"yes"
 fi
+
+# --- 8. updating a columnar row that references a heap parent (#2450) ----------
+
+# On an UPDATE of a referencing row, core decides whether to queue the foreign-key
+# check by asking whether this transaction inserted the OLD row
+# (RI_FKey_fk_upd_check_required). A row of its own is checked even when its key
+# is unchanged, because the UPDATE makes the INSERT's own check skip that row; a
+# row another transaction inserted is checked only when its key changes. 17 and
+# later ask the slot (slot_is_current_xact_tuple), and the columnar slot inherited
+# the virtual slot's answer, which is an error: every UPDATE of a columnar table
+# with a foreign key failed with 0A000 there, even one that left the key alone. 15
+# and 16 read xmin through getsysattr instead, which the columnar slot answers.
+#
+# Every arm runs twice in one session, against a heap child and a columnar child,
+# each with a heap parent of its own, and the expected value names both. The heap
+# half is the premise: it says the observable distinguishes something on this
+# major. "Was the check queued" is read as how many times this transaction scanned
+# the parent during the UPDATE: the check is a query against the parent, and
+# nothing else in these transactions reads it.
+
+RI_SCANS="(SELECT seq_scan + coalesce(idx_scan, 0) FROM pg_stat_xact_user_tables
+	WHERE relid = '@P@'::regclass)"
+
+# ri_run AM SQL -> SQL with its placeholders named for AM (@P@ the parent, @C@ the
+# child, @D@ a deferred child, @K@ a cascading child, @N@ a set-null child, @T@ a
+# partitioned child), run as one script: its last output line, or the first
+# error's SQLSTATE. A server that died is reported as itself, not as a SQLSTATE.
+ri_run() {
+	local sql out rc k
+	sql="$2"
+	for k in P C D K N T; do sql="${sql//@$k@/ri_${k,,}_$1}"; done
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -X -At -q -h 127.0.0.1 -p "$PGC_PORT" -U postgres \
+		-d "$PGC_DB" -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<<"$sql")"
+	rc=$?
+	if [ "$rc" = 0 ]; then
+		tail -n1 <<<"$out"
+	elif [[ "$out" =~ ERROR:\ +([0-9A-Z]{5}) ]]; then
+		echo "${BASH_REMATCH[1]}"
+	else
+		echo "psql rc=$rc: $(grep -m1 . <<<"$out")"
+	fi
+}
+
+# ri_both SQL -> "heap=X columnar=Y"
+ri_both() {
+	echo "heap=$(ri_run heap "$1") columnar=$(ri_run pgcolumnar "$1")"
+}
+
+# ri_scans SETUP UPDATE -> "heap=ok:N columnar=ok:N": in one transaction SETUP, then
+# UPDATE, N being the scans of the parent the UPDATE caused; the SQLSTATE in place
+# of ok:N when the transaction fails.
+ri_scans() {
+	ri_both "BEGIN;
+$1;
+SELECT $RI_SCANS AS before \\gset
+$2;
+SELECT 'ok:' || ($RI_SCANS - :before);
+COMMIT;"
+}
+
+for am in heap pgcolumnar; do
+	psql_run "DROP TABLE IF EXISTS ri_t_$am, ri_n_$am, ri_k_$am, ri_d_$am, ri_c_$am, ri_p_$am;
+		CREATE TABLE ri_p_$am (pid int PRIMARY KEY);
+		INSERT INTO ri_p_$am VALUES (1), (2), (5), (6), (7), (8);
+		CREATE TABLE ri_c_$am (id int, pid int REFERENCES ri_p_$am, v int) USING $am;
+		CREATE INDEX ON ri_c_$am (id);
+		INSERT INTO ri_c_$am VALUES (1, 1, 0), (2, 1, 0), (3, 1, 0);
+		CREATE TABLE ri_d_$am (id int, pid int REFERENCES ri_p_$am
+			DEFERRABLE INITIALLY DEFERRED, v int) USING $am;
+		CREATE TABLE ri_k_$am (id int, pid int REFERENCES ri_p_$am
+			ON UPDATE CASCADE ON DELETE CASCADE, v int) USING $am;
+		CREATE TABLE ri_n_$am (id int, pid int REFERENCES ri_p_$am
+			ON UPDATE SET NULL ON DELETE SET NULL, v int) USING $am;
+		INSERT INTO ri_k_$am VALUES (1, 5, 0), (2, 6, 0);
+		INSERT INTO ri_n_$am VALUES (1, 7, 0), (2, 8, 0);
+		CREATE TABLE ri_t_$am (id int, pid int REFERENCES ri_p_$am, v int)
+			PARTITION BY RANGE (id);
+		CREATE TABLE ri_t_${am}_1 PARTITION OF ri_t_$am FOR VALUES FROM (0) TO (100) USING $am;
+		INSERT INTO ri_t_$am VALUES (1, 1, 0), (2, 1, 0);" >/dev/null
+done
+
+check "an UPDATE of a non-key column of a committed columnar row runs no foreign-key check, as heap" \
+	"$(ri_scans "SELECT 1" "UPDATE @C@ SET v = v + 1 WHERE id = 1")" "heap=ok:0 columnar=ok:0"
+
+check "an UPDATE of the key column to a present parent runs the check and succeeds, as heap" \
+	"$(ri_scans "SELECT 1" "UPDATE @C@ SET pid = 2 WHERE id = 2")" "heap=ok:1 columnar=ok:1"
+
+check "an UPDATE of the key column to a missing parent fails with 23503, as heap" \
+	"$(ri_scans "SELECT 1" "UPDATE @C@ SET pid = 99 WHERE id = 3")" "heap=23503 columnar=23503"
+
+# The arms the answer decides. The key is unchanged in every one, so only "did this
+# transaction insert the old row" queues the check.
+check "a row this transaction inserted is checked again when updated with its key unchanged, as heap" \
+	"$(ri_scans "INSERT INTO @C@ VALUES (10, 1, 0)" "UPDATE @C@ SET v = v + 1 WHERE id = 10")" \
+	"heap=ok:1 columnar=ok:1"
+
+check "a row an open subtransaction inserted is checked again when updated with its key unchanged, as heap" \
+	"$(ri_scans "SAVEPOINT s; INSERT INTO @C@ VALUES (11, 1, 0)" "UPDATE @C@ SET v = v + 1 WHERE id = 11")" \
+	"heap=ok:1 columnar=ok:1"
+
+check "a row a released subtransaction inserted is checked again when updated in a later one, as heap" \
+	"$(ri_scans "SAVEPOINT s; INSERT INTO @C@ VALUES (12, 1, 0); RELEASE s; SAVEPOINT t" \
+		"UPDATE @C@ SET v = v + 1 WHERE id = 12")" \
+	"heap=ok:1 columnar=ok:1"
+
+# Through an index scan the old row reaches the trigger by a fetch by row number,
+# and the scan does not flush this transaction's write buffer before it reads.
+check "a row this transaction inserted, updated through an index scan, is checked again, as heap" \
+	"$(ri_scans "SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off;
+		INSERT INTO @C@ VALUES (13, 1, 0)" "UPDATE @C@ SET v = v + 1 WHERE id = 13")" \
+	"heap=ok:1 columnar=ok:1"
+
+check "a committed row updated through an index scan with its key unchanged is not checked, as heap" \
+	"$(ri_scans "SET LOCAL enable_seqscan = off; SET LOCAL enable_bitmapscan = off" \
+		"UPDATE @C@ SET v = v + 1 WHERE id = 1")" \
+	"heap=ok:0 columnar=ok:0"
+
+# What a wrong "no" costs, seen without a counter. A deferred key's INSERT check
+# skips a row the transaction has since updated, so the UPDATE's check is the only
+# one left; without it the orphan commits.
+check "a deferred key rejects at commit an orphan this transaction inserted then updated, as heap" \
+	"$(ri_both "BEGIN; INSERT INTO @D@ VALUES (1, 99, 0); UPDATE @D@ SET v = 1; COMMIT;")|$(
+		q "SELECT count(*) FROM ri_d_heap")|$(q "SELECT count(*) FROM ri_d_pgcolumnar")" \
+	"heap=23503 columnar=23503|0|0"
+
+check "a deferred key rejects at commit an orphan a subtransaction inserted then updated, as heap" \
+	"$(ri_both "BEGIN; SAVEPOINT s; INSERT INTO @D@ VALUES (2, 99, 0); UPDATE @D@ SET v = 1;
+		RELEASE s; COMMIT;")|$(
+		q "SELECT count(*) FROM ri_d_heap")|$(q "SELECT count(*) FROM ri_d_pgcolumnar")" \
+	"heap=23503 columnar=23503|0|0"
+
+# Actions from the heap parent write the columnar child. A cascaded UPDATE is an
+# UPDATE of the child and asks the same question; SET NULL and DELETE do not reach
+# it (a null key needs no check), so they are the controls. Each arm reads only the
+# row its own action touched, so one arm's failure cannot redden the next.
+RI_ROW="SELECT id || ':' || coalesce(pid::text, 'null')"
+check "ON UPDATE CASCADE from a heap parent rewrites the columnar child's key, as heap" \
+	"$(ri_both "UPDATE @P@ SET pid = 50 WHERE pid = 5; $RI_ROW FROM @K@ WHERE id = 1;")" \
+	"heap=1:50 columnar=1:50"
+
+check "ON DELETE CASCADE from a heap parent deletes the columnar child's row, as heap" \
+	"$(ri_both "DELETE FROM @P@ WHERE pid = 6; SELECT count(*) FROM @K@ WHERE id = 2;")" \
+	"heap=0 columnar=0"
+
+check "ON UPDATE SET NULL from a heap parent nulls the columnar child's key, as heap" \
+	"$(ri_both "UPDATE @P@ SET pid = 70 WHERE pid = 7; $RI_ROW FROM @N@ WHERE id = 1;")" \
+	"heap=1:null columnar=1:null"
+
+check "ON DELETE SET NULL from a heap parent nulls the columnar child's key, as heap" \
+	"$(ri_both "DELETE FROM @P@ WHERE pid = 8; $RI_ROW FROM @N@ WHERE id = 2;")" \
+	"heap=2:null columnar=2:null"
+
+# A partitioned child: the check is the partition's, and the partition is columnar.
+check "a non-key UPDATE of a committed row in a columnar partition runs no check, as heap" \
+	"$(ri_scans "SELECT 1" "UPDATE @T@ SET v = v + 1 WHERE id = 1")" "heap=ok:0 columnar=ok:0"
+
+check "a row this transaction inserted into a columnar partition is checked again, as heap" \
+	"$(ri_scans "INSERT INTO @T@ VALUES (10, 1, 0)" "UPDATE @T@ SET v = v + 1 WHERE id = 10")" \
+	"heap=ok:1 columnar=ok:1"
+
+check "an UPDATE of a columnar partition's key to a missing parent fails with 23503, as heap" \
+	"$(ri_scans "SELECT 1" "UPDATE @T@ SET pid = 99 WHERE id = 2")" "heap=23503 columnar=23503"
 
 pgc_summary
