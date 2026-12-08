@@ -63,6 +63,7 @@ R2W = "SELECT count(*) FROM (SELECT id FROM {t} WHERE id <= 1500 ORDER BY id FOR
 R2A1 = "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 1501 AND 2500 FOR UPDATE) s;"
 R2B = "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id <= 1500 FOR UPDATE) s;"
 R2A2 = "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id BETWEEN 2501 AND 3000 FOR UPDATE) s;"
+ESCK = "SELECT count(*) FROM (SELECT 1 FROM {t} WHERE id >= 1501 FOR KEY SHARE) s;"
 SCEN = [
     ("r1", "a non-key UPDATE of a parent row does not wait while 5000 FK child inserts are open",
      "none|ok|1:5", "none|ok|1:5", "fk", "INSERT INTO {t}_c SELECT g % 3000 + 1 FROM generate_series(1, 5000) g;",
@@ -106,6 +107,11 @@ STEPS = [
      "a=ok b=ok c=ok", "a=ok b=ok c=ok", True,
      {"heap": [("a", R2A1), ("b", R2B), ("a", R2A2)],
       "pgcolumnar": [("a", R2A1), ("b", R2B), ("a&", R2A2)]}),
+    # #2095 review, finding 7: heap's writer never waits, so its control lets E wait instead
+    ("escw", "documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here",
+     "a=ok b=ok c=ok", "deadlock: one session", True,
+     {"heap": [("b", ESCK), ("c", "DELETE FROM {t} WHERE id = 1;"), ("b&", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")],
+      "pgcolumnar": [("b", ESCK), ("c&", "DELETE FROM {t} WHERE id = 1;"), ("b", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")]}),
 ]
 
 
@@ -820,6 +826,16 @@ def test_r2_heap_control(rlc, expect):
 def test_r2(rlc, expect):
     expect.text(rlc[("r2", "pgcolumnar")], _want("r2", "pgcolumnar"),
                 "documented: A locks 1000 rows, B locks 1500 others past the budget without waiting, A's next 500 wait for B, and both commit")
+
+
+def test_escw_heap_control(rlc, expect):
+    expect.text(rlc[("escw", "heap")], _want("escw", "heap"),
+                "heap control: documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here")
+
+
+def test_escw(rlc, expect):
+    expect.text(rlc[("escw", "pgcolumnar")], _want("escw", "pgcolumnar"),
+                "documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here")
 
 
 def test_dirty_heap_control(rlc, expect):

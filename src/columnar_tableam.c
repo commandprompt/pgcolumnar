@@ -4038,7 +4038,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	 * one's kind is in its delete_vector row, read at the latest snapshot
 	 * (section 7). A DELETE is TM_Deleted. An UPDATE is TM_Updated: under READ
 	 * COMMITTED, with FIND_LAST_VERSION, that is 40001 rather than the new
-	 * version until the forward pointer (step 4, #683). No kind at all means
+	 * version, by design (section 1, #683) until #2425. The forward pointer
+	 * (step 4) serves only KeyShare lockers (K1'). No kind at all means
 	 * no delete marks the row: an online rewrite retired its group.
 	 */
 	if (!live && kind == PGCOLUMNAR_ROW_MARK_UNKNOWN)

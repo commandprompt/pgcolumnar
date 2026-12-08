@@ -619,6 +619,14 @@ N=$((N + 1)); check "heap control: documented: an escalated locker waits for B's
 	"$(stepsdl heap "${ESC[@]}")" "a=ok b=ok c=ok"
 N=$((N + 1)); check "documented: an escalated locker waits for B's row, and B locks a row outside its set: no deadlock on heap, 40P01 here" \
 	"$(stepsdl pgcolumnar "${ESC[@]}")" "deadlock: one session"
+# #2095 review, finding 7: E escalates its FOR KEY SHARE (rows 1501..3000), so it holds
+# the gate. W's DELETE of row 1 publishes its mark, then waits at the gate. E then asks
+# for row 1 and waits on W's mark. Heap's W never waits, so its control lets E wait instead.
+ESCK="SELECT count(*) FROM (SELECT 1 FROM %s WHERE id >= 1501 FOR KEY SHARE) s;"
+N=$((N + 1)); check "heap control: documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here" \
+	"$(stepsdl heap "b:$ESCK" "c:DELETE FROM %s WHERE id = 1;" "b&:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "a=ok b=ok c=ok"
+N=$((N + 1)); check "documented: a writer waits at an escalated FOR KEY SHARE's gate, and the escalator then locks the writer's row: no deadlock on heap, 40P01 here" \
+	"$(stepsdl pgcolumnar "b:$ESCK" "c&:DELETE FROM %s WHERE id = 1;" "b:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")" "deadlock: one session"
 
 # R2 overlapping: A locks 1000 rows, below the budget, so it holds no gate lock. B
 # locks 1500 others and escalates at once, without waiting. A's next 500 rows then

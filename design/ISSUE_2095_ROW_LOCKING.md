@@ -101,6 +101,20 @@ takes the storage pin instead of more group pins.
   deadlock (R2).
 - What remains, documented with an arm: escalator X waits on M's row, and M
   then asks the gate for another row. That is 40P01.
+- The same cycle with a writer is also documented with an arm (#2095 review,
+  finding 7). Escalator E holds the gate. Writer W publishes its mark for row
+  1 and waits at the gate. E then asks for row 1 and waits on W's mark. That
+  is 40P01. On heap W does not wait, and E waits for W.
+- Below the budget, the same cycle can form on a row's tag, as a race. A
+  locker holds its fresh tag across `XactLockTableWait`. A writer between its
+  publish and its tag test waits on that tag. So G2's "never closes a cycle"
+  holds for the gate, not for the tag. Releasing the fresh tag before the wait
+  and taking it again after would close the race. Step 7 decides.
+- A savepoint rollback releases its row tags, but not their places in the
+  budget (#2095 review, finding 8). The count resets only at a new
+  transaction. A loop that locks rows and rolls back to a savepoint escalates
+  early.
+  The worst result is a false wait, never a missed one.
 - A NoKeyExclusive escalator blocks every Share, NoKeyExclusive and Exclusive
   locker of that storage until it commits. KeyShare still passes, so FK checks
   pass.
@@ -345,7 +359,10 @@ step 7 (P2): between steps, row locks and upserts give results that today's
    queue workers stopped with 40001. A worker that reached a row another
    worker deleted and flushed found no kind. A new arm pins the merge:
    an UPDATE, then a DELETE of another row of the group, keeps the UPDATE's
-   40001. An UPDATE still gives 40001 at READ COMMITTED until step 4.
+   40001. A FOR UPDATE that waited for a committed UPDATE gets 40001 at READ
+   COMMITTED, by design (section 1, #683), until #2425. Step 4 does not change
+   that: its forward pointer serves only KeyShare lockers (K1′), and the
+   `documented: READ COMMITTED … 40001 here` arms stay as they are.
 4. **Key detection, the forward pointer and the carried record.** The key
    cache, K2's `key_updated`, `forward_offset` and `forward_row`, and the
    `row_lock_record` table. They moved here from step 3, so each lands with
@@ -359,4 +376,6 @@ step 7 (P2): between steps, row locks and upserts give results that today's
    #2094, #2096 and #2098 arms, and the `xmax` arm.
 7. **Docs.** `docs/limitations.md`: the READ COMMITTED rule, the classes, the
    escalation's false waits, the remaining deadlocks, and the cross-storage
-   collisions.
+   collisions. The deadlocks include the writer behind an escalator's gate
+   (section 3), and the false waits include the savepoint rollback that keeps
+   its budget.
