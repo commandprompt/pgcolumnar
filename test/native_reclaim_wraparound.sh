@@ -228,7 +228,7 @@ g_lsn0="$(WQ "SELECT pg_current_wal_lsn()")"
 g_trunc="$(trunc_verdict "$(wtruncate g)")"
 g_lsn1="$(WQ "SELECT pg_current_wal_lsn()")"
 g_horizon="$(pgc_pg "pg_waldump -r Btree -s '$g_lsn0' -e '$g_lsn1' -p '$WRAP_DIR/pg_wal'" 2>/dev/null \
-	| grep 'REUSE_PAGE' | grep -E "/$g_node[;,]" \
+	| grep 'REUSE_PAGE' | grep -E "/${g_node}[;,]" \
 	| sed -nE 's/.*(latestRemovedXid|snapshotConflictHorizon:) ([0-9]+:[0-9]+).*/\2/p' | tr '\n' ' ')"
 check "after 2^31 transactions, truncating a tail freed on both sides of them logs the newer free as the standby conflict horizon" \
 	"$([ "$g_trunc" = yes ] && [ "${g_newest#*|}" = 2 ] && [ "$g_horizon" = "${g_newest%|*} " ] && echo yes \
