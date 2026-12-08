@@ -762,7 +762,8 @@ if [ -f "$MODDIR/pgcolumnar_objstore.so" ]; then
 	check "premise: the time-travel REST fixture server is up" \
 		"$(grep -c READY "$PGC_WORKDIR/rest_server.out" 2>/dev/null)" "1"
 	CAT="http://127.0.0.1:$REST_PORT"
-	ALLOW="SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1';"
+	# a local metadata-location from a catalog needs the opt-in (#2435)
+	ALLOW="SET pgcolumnar.objstore_allowed_endpoints = '127.0.0.1'; SET pgcolumnar.iceberg_rest_allow_local_metadata = on;"
 	check "control: iceberg_rest_scan with no selector reads the current snapshot" \
 		"$(rows "$ALLOW SELECT string_agg(id::text, ',' ORDER BY id) FROM pgcolumnar.iceberg_rest_scan('$CAT', 'db', 'tt') AS t(id bigint)")" \
 		"$IDS_S4"
