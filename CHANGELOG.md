@@ -1181,6 +1181,16 @@ true until the next version shipped.
   takes those four locks before its first row and keeps them until its
   transaction ends, so the wait happens there, as an ordinary lock wait. The
   cost is that such DDL now waits for open writing transactions.
+- On PostgreSQL 17 and later, an `UPDATE` of a columnar table that has a foreign
+  key works (#2450). Every such `UPDATE` failed with `0A000` ("don't have
+  transaction information for this type of tuple"), even one that changed no key
+  column, and so did an `ON UPDATE CASCADE` from the parent. From 17, core asks
+  the old row whether this transaction inserted it, to decide whether to check
+  the key again, and the columnar row could not answer. It now answers from the
+  row's inserting transaction, subtransactions included, as heap does: a row this
+  transaction inserted is checked again when updated, and a row an earlier
+  transaction committed is checked only when its key changes. PostgreSQL 15 and
+  16 were not affected.
 - A freed byte range stays reusable, and end truncation still drops a freed tail,
   after 2^31 transactions (#2445). `pgcolumnar.free_space.freed_xid` held the
   freeing transaction's 32-bit ID, compared in circular order, and nothing froze
