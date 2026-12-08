@@ -366,11 +366,12 @@ def test_the_upgrade_window(window_db, pgc_cluster, expect):
 
     # #2095 step 4 review, findings 3 and 6: row locks in the window, as the shell's
     # win_k1 and win_kind_lock
-    for t_, am in (("wk_h", "heap"), ("wk_p", "pgcolumnar")):
-        label = ("in the window, a DELETE waits for a FOR KEY SHARE that a committed non-key "
-                 "UPDATE carried to the row, and gets 55P03 at its lock timeout")
-        expect.text(_win_k1(dsn, t_, am), "D:55P03|1",
-                    ("heap control: " if am == "heap" else "") + label)
+    expect.text(_win_k1(dsn, "wk_h", "heap"), "D:55P03|1",
+                "heap control: in the window, a DELETE waits for a FOR KEY SHARE that a committed "
+                "non-key UPDATE carried to the row, and gets 55P03 at its lock timeout")
+    expect.text(_win_k1(dsn, "wk_p", "pgcolumnar"), "D:55P03|1",
+                "in the window, a DELETE waits for a FOR KEY SHARE that a committed "
+                "non-key UPDATE carried to the row, and gets 55P03 at its lock timeout")
     expect.text(_win_kind_lock(dsn, pgc_cluster), "L:55P03|crashes:0",
                 "in the window, FOR KEY SHARE on a row an open DELETE marked reads the flushed mark "
                 "without crashing, and gets 55P03 at its lock timeout")
