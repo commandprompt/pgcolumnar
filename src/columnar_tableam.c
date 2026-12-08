@@ -3708,8 +3708,14 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	 * tests in AccessExclusive; any other tests in Exclusive, which a KeyShare
 	 * holder does not block. The mark records which, so a KeyShare locker that
 	 * comes later does not wait for a non-key UPDATE either (K2).
+	 *
+	 * A non-key UPDATE carries KeyShare holders to the new version through
+	 * row_lock_record and row_forward. In the upgrade window the previous
+	 * release's catalog has neither, so every UPDATE is a key UPDATE there and
+	 * waits for them (#2095 step 4 review, finding 3).
 	 */
-	keyUpdate = pgcolumnar_update_changes_key(rel, oldRowNumber, slot);
+	keyUpdate = !(PgColumnarRowLockRecordPresent() && PgColumnarRowForwardPresent()) ||
+		pgcolumnar_update_changes_key(rel, oldRowNumber, slot);
 	*lockmode = keyUpdate ? LockTupleExclusive : LockTupleNoKeyExclusive;
 	markKind = keyUpdate ? PGCOLUMNAR_ROW_MARK_UPDATE : PGCOLUMNAR_ROW_MARK_NOKEY;
 
