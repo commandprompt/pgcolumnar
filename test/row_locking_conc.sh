@@ -634,6 +634,28 @@ N=$((N + 1)); check "documented: a writer waits at an escalated FOR KEY SHARE's 
 KC=("a:DELETE FROM %s WHERE id = 3000;" "b:SELECT v FROM %s WHERE id = 5 FOR KEY SHARE;" "c:UPDATE %s SET v = 7 WHERE id = 5; COMMIT; BEGIN;" "a&:DELETE FROM %s WHERE id = 5;")
 N=$((N + 1)); check "heap control: a DELETE in a transaction that already wrote the table waits for a FOR KEY SHARE that an UPDATE committed in between carried to the row" "$(steps heap "${KC[@]}")" "a=ok b=ok c=ok"
 N=$((N + 1)); check "a DELETE in a transaction that already wrote the table waits for a FOR KEY SHARE that an UPDATE committed in between carried to the row" "$(steps pgcolumnar "${KC[@]}")" "a=ok b=ok c=ok"
+# #2095 step 4 review, finding 1: L's FOR KEY SHARE on row 5 is prepared, and its backend
+# leaves. W's non-key UPDATE of row 5 commits, so the capture must record the prepared xid.
+# -> "D:<D's DELETE>|<row 5's count>"
+k1prep() {
+	local am="$1" t d
+	t="kp${N}_${am:0:1}"
+	fresh "$t" "$am"
+	q "BEGIN; SELECT v FROM $t WHERE id = 5 FOR KEY SHARE; PREPARE TRANSACTION 'rl_kp_$am';" >/dev/null 2>&1
+	q "UPDATE $t SET v = 7 WHERE id = 5;" >/dev/null 2>&1
+	d="$(q_state "BEGIN; SET LOCAL lock_timeout = '2s'; DELETE FROM $t WHERE id = 5; ROLLBACK;")"
+	q "ROLLBACK PREPARED 'rl_kp_$am';" >/dev/null 2>&1
+	echo "D:$d|$(q "SELECT count(*) FROM $t WHERE id = 5")"
+}
+both1 "a DELETE waits for a prepared FOR KEY SHARE that a committed non-key UPDATE carried to the row, and gets 55P03 at its lock timeout" "D:55P03|1" k1prep
+# finding 2: the follow stops at a version the open writer deleted or key-updated, so it
+# must wait for that writer, as heap_lock_updated_tuple does.
+DFOL=("b:UPDATE %s SET v = 5 WHERE id = 1;" "b:DELETE FROM %s WHERE id = 1;" "c&:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")
+N=$((N + 1)); check "heap control: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then deleted it, and returns no row once it commits" "$(steps heap "${DFOL[@]}")" "a=ok b=ok c=ok"
+N=$((N + 1)); check "FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then deleted it, and returns no row once it commits" "$(steps pgcolumnar "${DFOL[@]}")" "a=ok b=ok c=ok"
+KFOL=("b:UPDATE %s SET v = 5 WHERE id = 1;" "b:UPDATE %s SET id = 9001 WHERE id = 1;" "c&:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")
+N=$((N + 1)); check "heap control: documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here" "$(steps heap "${KFOL[@]}")" "a=ok b=ok c=ok"
+N=$((N + 1)); check "documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here" "$(steps pgcolumnar "${KFOL[@]}")" "a=ok b=ok c=40001"
 
 # R2 overlapping: A locks 1000 rows, below the budget, so it holds no gate lock. B
 # locks 1500 others and escalates at once, without waiting. A's next 500 rows then

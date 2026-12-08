@@ -117,6 +117,15 @@ STEPS = [
      "a=ok b=ok c=ok", "a=ok b=ok c=ok", False,
      [("a", "DELETE FROM {t} WHERE id = 3000;"), ("b", "SELECT v FROM {t} WHERE id = 5 FOR KEY SHARE;"),
       ("c", "UPDATE {t} SET v = 7 WHERE id = 5; COMMIT; BEGIN;"), ("a&", "DELETE FROM {t} WHERE id = 5;")]),
+    # #2095 step 4 review, finding 2: the follow must wait for an open delete or key update
+    ("dfol", "FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then deleted it, and returns no row once it commits",
+     "a=ok b=ok c=ok", "a=ok b=ok c=ok", False,
+     [("b", "UPDATE {t} SET v = 5 WHERE id = 1;"), ("b", "DELETE FROM {t} WHERE id = 1;"),
+      ("c&", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")]),
+    ("kfol", "documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here",
+     "a=ok b=ok c=ok", "a=ok b=ok c=40001", False,
+     [("b", "UPDATE {t} SET v = 5 WHERE id = 1;"), ("b", "UPDATE {t} SET id = 9001 WHERE id = 1;"),
+      ("c&", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")]),
 ]
 
 
@@ -343,6 +352,16 @@ def _escks(dsn, t, am):
         b.close()
 
 
+def _k1prep(dsn, t, am):
+    """#2095 step 4 review, finding 1, as the shell's k1prep -> "D:<D's DELETE>|<row 5's count>" """
+    rl1._fresh(dsn, t, am)
+    rl1._quiet(dsn, f"BEGIN; SELECT v FROM {t} WHERE id = 5 FOR KEY SHARE; PREPARE TRANSACTION 'rl_kp_{am}';")
+    rl1._quiet(dsn, f"UPDATE {t} SET v = 7 WHERE id = 5")
+    d = _txn_state(dsn, f"DELETE FROM {t} WHERE id = 5")
+    rl1._quiet(dsn, f"ROLLBACK PREPARED 'rl_kp_{am}'")
+    return f"D:{d}|{rl1._read(dsn, f'SELECT count(*) FROM {t} WHERE id = 5')}"
+
+
 def _skiprel(dsn, t, am):
     """A writer holds row 1; b's SKIP LOCKED over rows 1..3 passes it and stays open; the
     writer rolls back; NOWAIT on row 1 -> "skipped=<b's count> after=<the NOWAIT's outcome>" """
@@ -567,6 +586,8 @@ def rlc(pgc_cluster):
         r["takeover_used"] = USAGE.get("to", "not measured")
         r["pubfirst"] = _pubfirst(dsn, "pf")
         for am in ("heap", "pgcolumnar"):
+            r[("k1prep", am)] = _k1prep(dsn, f"kp_{am[0]}", am)
+        for am in ("heap", "pgcolumnar"):
             r[("escks", am)] = _escks(dsn, f"ek_{am[0]}", am)
         for am in ("heap", "pgcolumnar"):
             r[("skiprel", am)] = _skiprel(dsn, f"sk_{am[0]}", am)
@@ -641,6 +662,8 @@ MORE = [
      "B:55P03|L:55P03|1:5", "B:55P03|L:55P03|1:5"),
     ("escks", "past the budget, a DELETE of a row an escalated FOR KEY SHARE holds waits for it, and gets 55P03 at its lock timeout",
      "55P03", "55P03"),
+    ("k1prep", "a DELETE waits for a prepared FOR KEY SHARE that a committed non-key UPDATE carried to the row, and gets 55P03 at its lock timeout",
+     "D:55P03|1", "D:55P03|1"),
 ]
 ALL = ([(k, n, eh, ec) for k, n, eh, ec in NAP] + [(a[0], a[1], a[2], a[3]) for a in SCEN] + MORE)
 
@@ -831,6 +854,26 @@ def test_r2_heap_control(rlc, expect):
 def test_r2(rlc, expect):
     expect.text(rlc[("r2", "pgcolumnar")], _want("r2", "pgcolumnar"),
                 "documented: A locks 1000 rows, B locks 1500 others past the budget without waiting, A's next 500 wait for B, and both commit")
+
+
+def test_dfol_heap_control(rlc, expect):
+    expect.text(rlc[("dfol", "heap")], _want("dfol", "heap"),
+                "heap control: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then deleted it, and returns no row once it commits")
+
+
+def test_dfol(rlc, expect):
+    expect.text(rlc[("dfol", "pgcolumnar")], _want("dfol", "pgcolumnar"),
+                "FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then deleted it, and returns no row once it commits")
+
+
+def test_kfol_heap_control(rlc, expect):
+    expect.text(rlc[("kfol", "heap")], _want("kfol", "heap"),
+                "heap control: documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here")
+
+
+def test_kfol(rlc, expect):
+    expect.text(rlc[("kfol", "pgcolumnar")], _want("kfol", "pgcolumnar"),
+                "documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here")
 
 
 def test_escw_heap_control(rlc, expect):
