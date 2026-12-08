@@ -3518,7 +3518,8 @@ pgcolumnar_capture_holders(Relation rel, uint64 storageId, uint64 oldRowNumber,
  *		which writes the row's mark to the catalog, where a dirty read finds it.
  */
 static bool
-pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind)
+pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
+						ItemPointer tid, XLTW_Oper oper)
 {
 	TransactionId owner;
 
@@ -3536,7 +3537,7 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind)
 		 * a newer version this transaction cannot follow: 40001, as section 1
 		 * gives under READ COMMITTED (#683). If it aborted, publish again.
 		 */
-		XactLockTableWait(owner, rel, NULL, XLTW_Update);
+		XactLockTableWait(owner, rel, tid, oper);
 		if (TransactionIdDidCommit(owner))
 			ereport(ERROR,
 					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
@@ -3590,7 +3591,7 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		PgColumnarMarkRowDeleted(rel, rowNumber, cid, kind);
 
 		/* #2095: mark and publish first, then wait for the row's lockers (section 4) */
-		pgcolumnar_publish_mark(rel, rowNumber, kind);
+		pgcolumnar_publish_mark(rel, rowNumber, kind, tid, XLTW_Delete);
 	}
 	PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
 	pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), rowNumber, snapshot,
@@ -3656,7 +3657,8 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	PgColumnarMarkRowDeleted(rel, oldRowNumber, cid, markKind);
 
 	/* mark and publish first, then wait for the row's lockers (section 4) */
-	published = pgcolumnar_publish_mark(rel, oldRowNumber, markKind);
+	published = pgcolumnar_publish_mark(rel, oldRowNumber, markKind, otid,
+											XLTW_Update);
 	PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
 
 	/*
