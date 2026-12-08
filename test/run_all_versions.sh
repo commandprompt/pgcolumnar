@@ -395,6 +395,7 @@ SUITES=(
 	ttl_expire
 	type_matrix
 	ungrouped_vector_agg
+	unique_check_catalog_lock
 	unique_conc
 	unique_lock_table
 	unlogged
