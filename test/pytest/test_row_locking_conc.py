@@ -126,6 +126,18 @@ STEPS = [
      "a=ok b=ok c=ok", "a=ok b=ok c=40001", False,
      [("b", "UPDATE {t} SET v = 5 WHERE id = 1;"), ("b", "UPDATE {t} SET id = 9001 WHERE id = 1;"),
       ("c&", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;")]),
+    # #2095 step 4 review, finding 4
+    ("capsub", "a DELETE waits for a FOR KEY SHARE taken inside a savepoint that stays open, after a committed non-key UPDATE carried it to the row",
+     "a=ok b=ok c=ok", "a=ok b=ok c=ok", False,
+     [("a", "SAVEPOINT s; SELECT v FROM {t} WHERE id = 5 FOR KEY SHARE;"), ("b", "UPDATE {t} SET v = 7 WHERE id = 5; COMMIT; BEGIN;"), ("c&", "DELETE FROM {t} WHERE id = 5;")]),
+    # #2095 step 4 review, finding 4
+    ("fwdany", "a DELETE waits for a FOR KEY SHARE taken after a writer updated the row, rolled a second update back to a savepoint and updated it again, then committed",
+     "a=ok b=ok c=ok", "a=ok b=ok c=ok", False,
+     [("b", "UPDATE {t} SET v = 5 WHERE id = 1; SAVEPOINT s; UPDATE {t} SET v = 6 WHERE id = 1; ROLLBACK TO s; UPDATE {t} SET v = 7 WHERE id = 1;"), ("a", "SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE;"), ("b", "COMMIT; BEGIN;"), ("c&", "DELETE FROM {t} WHERE id = 1;")]),
+    # #2095 step 4 review, finding 4
+    ("curcid", "a transaction that deleted another row, then updated a held row's non-key column, waits for the FOR KEY SHARE when it deletes its own new version",
+     "a=ok b=ok c=ok", "a=ok b=ok c=ok", False,
+     [("a", "SELECT v FROM {t} WHERE id = 5 FOR KEY SHARE;"), ("b", "DELETE FROM {t} WHERE id = 3000; UPDATE {t} SET v = 7 WHERE id = 5;"), ("b&", "DELETE FROM {t} WHERE id = 5;")]),
 ]
 
 
@@ -362,6 +374,24 @@ def _k1prep(dsn, t, am):
     return f"D:{d}|{rl1._read(dsn, f'SELECT count(*) FROM {t} WHERE id = 5')}"
 
 
+def _ptrcap(dsn, t, am):
+    """#2095 step 4 review, finding 4, as the shell's ptrcap -> "D:<D's DELETE>" """
+    rl1._fresh(dsn, t, am, "nokey")
+    errs = {}
+    w = _bg(dsn, f"pc_{t}", ["SET pgcolumnar.row_lock_hold_ms = 3000",
+                             f"UPDATE {t} SET v = 7 WHERE id = 5", "COMMIT"], errs)
+    time.sleep(1)
+    a = psycopg.connect(dsn)
+    try:
+        a.execute(f"SELECT v FROM {t} WHERE id = 5 FOR KEY SHARE")
+        w.join(60)
+        d = _txn_state(dsn, f"DELETE FROM {t} WHERE id = 5")
+        a.rollback()
+        return f"D:{d}"
+    finally:
+        a.close()
+
+
 def _skiprel(dsn, t, am):
     """A writer holds row 1; b's SKIP LOCKED over rows 1..3 passes it and stays open; the
     writer rolls back; NOWAIT on row 1 -> "skipped=<b's count> after=<the NOWAIT's outcome>" """
@@ -587,6 +617,7 @@ def rlc(pgc_cluster):
         r["pubfirst"] = _pubfirst(dsn, "pf")
         for am in ("heap", "pgcolumnar"):
             r[("k1prep", am)] = _k1prep(dsn, f"kp_{am[0]}", am)
+            r[("ptrcap", am)] = _ptrcap(dsn, f"pc_{am[0]}", am)
         for am in ("heap", "pgcolumnar"):
             r[("escks", am)] = _escks(dsn, f"ek_{am[0]}", am)
         for am in ("heap", "pgcolumnar"):
@@ -662,6 +693,8 @@ MORE = [
      "B:55P03|L:55P03|1:5", "B:55P03|L:55P03|1:5"),
     ("escks", "past the budget, a DELETE of a row an escalated FOR KEY SHARE holds waits for it, and gets 55P03 at its lock timeout",
      "55P03", "55P03"),
+    ("ptrcap", "a FOR KEY SHARE taken while a non-key UPDATE pauses after its capture follows the forward pointer, so a later DELETE waits for it and gets 55P03 at its lock timeout",
+     "D:55P03", "D:55P03"),
     ("k1prep", "a DELETE waits for a prepared FOR KEY SHARE that a committed non-key UPDATE carried to the row, and gets 55P03 at its lock timeout",
      "D:55P03|1", "D:55P03|1"),
 ]
@@ -874,6 +907,36 @@ def test_kfol_heap_control(rlc, expect):
 def test_kfol(rlc, expect):
     expect.text(rlc[("kfol", "pgcolumnar")], _want("kfol", "pgcolumnar"),
                 "documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here")
+
+
+def test_capsub_heap_control(rlc, expect):
+    expect.text(rlc[("capsub", "heap")], _want("capsub", "heap"),
+                "heap control: a DELETE waits for a FOR KEY SHARE taken inside a savepoint that stays open, after a committed non-key UPDATE carried it to the row")
+
+
+def test_capsub(rlc, expect):
+    expect.text(rlc[("capsub", "pgcolumnar")], _want("capsub", "pgcolumnar"),
+                "a DELETE waits for a FOR KEY SHARE taken inside a savepoint that stays open, after a committed non-key UPDATE carried it to the row")
+
+
+def test_fwdany_heap_control(rlc, expect):
+    expect.text(rlc[("fwdany", "heap")], _want("fwdany", "heap"),
+                "heap control: a DELETE waits for a FOR KEY SHARE taken after a writer updated the row, rolled a second update back to a savepoint and updated it again, then committed")
+
+
+def test_fwdany(rlc, expect):
+    expect.text(rlc[("fwdany", "pgcolumnar")], _want("fwdany", "pgcolumnar"),
+                "a DELETE waits for a FOR KEY SHARE taken after a writer updated the row, rolled a second update back to a savepoint and updated it again, then committed")
+
+
+def test_curcid_heap_control(rlc, expect):
+    expect.text(rlc[("curcid", "heap")], _want("curcid", "heap"),
+                "heap control: a transaction that deleted another row, then updated a held row's non-key column, waits for the FOR KEY SHARE when it deletes its own new version")
+
+
+def test_curcid(rlc, expect):
+    expect.text(rlc[("curcid", "pgcolumnar")], _want("curcid", "pgcolumnar"),
+                "a transaction that deleted another row, then updated a held row's non-key column, waits for the FOR KEY SHARE when it deletes its own new version")
 
 
 def test_escw_heap_control(rlc, expect):

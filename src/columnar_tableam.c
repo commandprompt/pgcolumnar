@@ -3546,6 +3546,7 @@ pgcolumnar_capture_holders(Relation rel, uint64 storageId, uint64 oldRowNumber,
 	if (!PgColumnarRowLockRecordPresent())
 		return 0;
 	n = PgColumnarRowTagHolders(rel, oldRowNumber, xids);
+	PgColumnarRowLockHold();	/* a locker here must follow the pointer */
 	if (snapshot == NULL)
 		snapshot = GetActiveSnapshot();
 	if (pgcolumnar_records_may_exist(storageId, snapshot))

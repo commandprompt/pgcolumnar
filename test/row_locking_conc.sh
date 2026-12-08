@@ -656,6 +656,34 @@ N=$((N + 1)); check "FOR KEY SHARE waits for an open transaction that updated th
 KFOL=("b:UPDATE %s SET v = 5 WHERE id = 1;" "b:UPDATE %s SET id = 9001 WHERE id = 1;" "c&:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;")
 N=$((N + 1)); check "heap control: documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here" "$(steps heap "${KFOL[@]}")" "a=ok b=ok c=ok"
 N=$((N + 1)); check "documented: FOR KEY SHARE waits for an open transaction that updated the row's non-key column and then changed its key: no row on heap once it commits, 40001 here" "$(steps pgcolumnar "${KFOL[@]}")" "a=ok b=ok c=40001"
+# #2095 step 4 review, finding 4: arms for the mutants CAPNOSUB, FWDANY and CACHENOCURCID
+CAPSUB=("a:SAVEPOINT s; SELECT v FROM %s WHERE id = 5 FOR KEY SHARE;" "b:UPDATE %s SET v = 7 WHERE id = 5; COMMIT; BEGIN;" "c&:DELETE FROM %s WHERE id = 5;")
+N=$((N + 1)); check "heap control: a DELETE waits for a FOR KEY SHARE taken inside a savepoint that stays open, after a committed non-key UPDATE carried it to the row" "$(steps heap "${CAPSUB[@]}")" "a=ok b=ok c=ok"
+N=$((N + 1)); check "a DELETE waits for a FOR KEY SHARE taken inside a savepoint that stays open, after a committed non-key UPDATE carried it to the row" "$(steps pgcolumnar "${CAPSUB[@]}")" "a=ok b=ok c=ok"
+FWDANY=("b:UPDATE %s SET v = 5 WHERE id = 1; SAVEPOINT s; UPDATE %s SET v = 6 WHERE id = 1; ROLLBACK TO s; UPDATE %s SET v = 7 WHERE id = 1;" "a:SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;" "b:COMMIT; BEGIN;" "c&:DELETE FROM %s WHERE id = 1;")
+N=$((N + 1)); check "heap control: a DELETE waits for a FOR KEY SHARE taken after a writer updated the row, rolled a second update back to a savepoint and updated it again, then committed" "$(steps heap "${FWDANY[@]}")" "a=ok b=ok c=ok"
+N=$((N + 1)); check "a DELETE waits for a FOR KEY SHARE taken after a writer updated the row, rolled a second update back to a savepoint and updated it again, then committed" "$(steps pgcolumnar "${FWDANY[@]}")" "a=ok b=ok c=ok"
+CURCID=("a:SELECT v FROM %s WHERE id = 5 FOR KEY SHARE;" "b:DELETE FROM %s WHERE id = 3000; UPDATE %s SET v = 7 WHERE id = 5;" "b&:DELETE FROM %s WHERE id = 5;")
+N=$((N + 1)); check "heap control: a transaction that deleted another row, then updated a held row's non-key column, waits for the FOR KEY SHARE when it deletes its own new version" "$(steps heap "${CURCID[@]}")" "a=ok b=ok c=ok"
+N=$((N + 1)); check "a transaction that deleted another row, then updated a held row's non-key column, waits for the FOR KEY SHARE when it deletes its own new version" "$(steps pgcolumnar "${CURCID[@]}")" "a=ok b=ok c=ok"
+# finding 4, PTRAFTERCAP: W's non-key UPDATE pauses for pgcolumnar.row_lock_hold_ms after
+# its capture read row 5's holders. L locks row 5 in that pause, so only the forward
+# pointer, set before the capture, leads it to the new version. -> "D:<D's DELETE>"
+ptrcap() {
+	local am="$1" t d
+	t="pc${N}_${am:0:1}"
+	fresh "$t" "$am" nokey
+	bgw "pc$N" "SET pgcolumnar.row_lock_hold_ms = 3000; UPDATE $t SET v = 7 WHERE id = 5;"
+	sleep 1
+	send a "BEGIN; SELECT v FROM $t WHERE id = 5 FOR KEY SHARE;"
+	sess_sync a "pca$N" >/dev/null
+	wait "${BGW[pc$N]}"
+	d="$(q_state "BEGIN; SET LOCAL lock_timeout = '2s'; DELETE FROM $t WHERE id = 5; ROLLBACK;")"
+	send a "ROLLBACK;"
+	sess_sync a "pcb$N" >/dev/null
+	echo "D:$d"
+}
+both1 "a FOR KEY SHARE taken while a non-key UPDATE pauses after its capture follows the forward pointer, so a later DELETE waits for it and gets 55P03 at its lock timeout" "D:55P03" ptrcap
 
 # R2 overlapping: A locks 1000 rows, below the budget, so it holds no gate lock. B
 # locks 1500 others and escalates at once, without waiting. A's next 500 rows then

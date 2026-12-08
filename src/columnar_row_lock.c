@@ -171,12 +171,14 @@ row_lock_past_bound(uint64 storageId, uint32 numBuckets, const LOCKTAG *bucketTa
 /*
  * row_lock_hold
  *		Wait pgcolumnar.row_lock_hold_ms, interruptibly, reporting wait event
- *		Extension, between step 1 and step 2 of PgColumnarSerializeRowNow, so a
- *		test can run another transaction's write in between and see that the
- *		order of the two steps matters. Zero (the default) is a no-op.
+ *		Extension, so a test can run another transaction in between and see
+ *		that an order matters. It is called between step 1 and step 2 of
+ *		PgColumnarSerializeRowNow, and after a non-key UPDATE's capture reads
+ *		the row's holders (#2095 step 4 review, finding 4). Zero (the default)
+ *		is a no-op.
  */
-static void
-row_lock_hold(void)
+void
+PgColumnarRowLockHold(void)
 {
 	long		remaining = (long) pgcolumnar_row_lock_hold_ms;
 
@@ -565,7 +567,7 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 					false /* wait */ ) == LOCKACQUIRE_OK)
 		(*row_lock_granted())++;
 
-	row_lock_hold();
+	PgColumnarRowLockHold();
 
 	SET_LOCKTAG_ADVISORY(storageTag, MyDatabaseId, (uint32) storageId, 0,
 						 PGCOLUMNAR_LOCKCLASS_ROW_STORAGE);
