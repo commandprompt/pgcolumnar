@@ -3386,9 +3386,13 @@ pgcolumnar_flush_if_buffered(Relation rel, uint64 rowNumber)
  * THE CARRIED RECORD (#2095, section 6, K1). pgcolumnar_records_may_exist says
  * whether storageId can have any record under snapshot, once per statement
  * rather than once per row: a bulk DELETE then costs no catalog probe per row.
- * Two snapshots with the same xact completion count, xmin, xmax and curcid in
- * one transaction see the same transactions as committed, so they see the same
- * records. A snapshot without a completion count is never cached.
+ * Two MVCC snapshots in one transaction with the same xmin, xmax, in-progress
+ * sets (xip and subxip, and whether subxip overflowed) and curcid see the
+ * same transactions as committed and the same own commands, so they see the
+ * same records. The cache compares all of that. It once keyed on the
+ * snapshot's xact completion count instead, but CopySnapshot zeroes that
+ * count, the executor's snapshot is a copy, and the cache never hit: a bulk
+ * DELETE paid a catalog probe per row (#2095 review, finding 5).
  */
 #if PG_VERSION_NUM >= 170000
 #define PGC_TAM_MY_LXID (MyProc->vxid.lxid)
@@ -3401,12 +3405,82 @@ static struct
 	bool		valid;
 	bool		any;
 	uint64		storageId;
-	uint64		completion;
 	TransactionId xmin;
 	TransactionId xmax;
 	CommandId	curcid;
 	LocalTransactionId lxid;
+	bool		suboverflowed;
+	uint32		xcnt;
+	int32		subxcnt;
+	TransactionId *xip;			/* copies, in TopMemoryContext */
+	TransactionId *subxip;
+	uint32		maxXip;
+	int32		maxSubxip;
 }			pgcolumnar_record_cache;
+
+/* does snapshot see what the cached one saw? */
+static bool
+pgcolumnar_record_cache_matches(uint64 storageId, Snapshot snapshot)
+{
+	return pgcolumnar_record_cache.valid &&
+		snapshot->snapshot_type == SNAPSHOT_MVCC &&
+		pgcolumnar_record_cache.storageId == storageId &&
+		pgcolumnar_record_cache.lxid == PGC_TAM_MY_LXID &&
+		pgcolumnar_record_cache.curcid == snapshot->curcid &&
+		pgcolumnar_record_cache.xmin == snapshot->xmin &&
+		pgcolumnar_record_cache.xmax == snapshot->xmax &&
+		pgcolumnar_record_cache.suboverflowed == snapshot->suboverflowed &&
+		pgcolumnar_record_cache.xcnt == snapshot->xcnt &&
+		pgcolumnar_record_cache.subxcnt == snapshot->subxcnt &&
+		(snapshot->xcnt == 0 ||
+		 memcmp(pgcolumnar_record_cache.xip, snapshot->xip,
+				sizeof(TransactionId) * snapshot->xcnt) == 0) &&
+		(snapshot->subxcnt <= 0 ||
+		 memcmp(pgcolumnar_record_cache.subxip, snapshot->subxip,
+				sizeof(TransactionId) * snapshot->subxcnt) == 0);
+}
+
+static void
+pgcolumnar_record_cache_store(uint64 storageId, Snapshot snapshot, bool any)
+{
+	pgcolumnar_record_cache.valid = false;
+	if (snapshot->snapshot_type != SNAPSHOT_MVCC)
+		return;
+	if (snapshot->xcnt > pgcolumnar_record_cache.maxXip)
+	{
+		uint32		n = Max(snapshot->xcnt, 64);
+
+		pgcolumnar_record_cache.xip = pgcolumnar_record_cache.xip == NULL
+			? MemoryContextAlloc(TopMemoryContext, sizeof(TransactionId) * n)
+			: repalloc(pgcolumnar_record_cache.xip, sizeof(TransactionId) * n);
+		pgcolumnar_record_cache.maxXip = n;
+	}
+	if (snapshot->subxcnt > pgcolumnar_record_cache.maxSubxip)
+	{
+		int32		n = Max(snapshot->subxcnt, 64);
+
+		pgcolumnar_record_cache.subxip = pgcolumnar_record_cache.subxip == NULL
+			? MemoryContextAlloc(TopMemoryContext, sizeof(TransactionId) * n)
+			: repalloc(pgcolumnar_record_cache.subxip, sizeof(TransactionId) * n);
+		pgcolumnar_record_cache.maxSubxip = n;
+	}
+	if (snapshot->xcnt > 0)
+		memcpy(pgcolumnar_record_cache.xip, snapshot->xip,
+			   sizeof(TransactionId) * snapshot->xcnt);
+	if (snapshot->subxcnt > 0)
+		memcpy(pgcolumnar_record_cache.subxip, snapshot->subxip,
+			   sizeof(TransactionId) * snapshot->subxcnt);
+	pgcolumnar_record_cache.any = any;
+	pgcolumnar_record_cache.storageId = storageId;
+	pgcolumnar_record_cache.lxid = PGC_TAM_MY_LXID;
+	pgcolumnar_record_cache.curcid = snapshot->curcid;
+	pgcolumnar_record_cache.xmin = snapshot->xmin;
+	pgcolumnar_record_cache.xmax = snapshot->xmax;
+	pgcolumnar_record_cache.suboverflowed = snapshot->suboverflowed;
+	pgcolumnar_record_cache.xcnt = snapshot->xcnt;
+	pgcolumnar_record_cache.subxcnt = snapshot->subxcnt;
+	pgcolumnar_record_cache.valid = true;
+}
 
 static bool
 pgcolumnar_records_may_exist(uint64 storageId, Snapshot snapshot)
@@ -3415,27 +3489,12 @@ pgcolumnar_records_may_exist(uint64 storageId, Snapshot snapshot)
 
 	if (snapshot == NULL)
 		snapshot = GetActiveSnapshot();
-	if (pgcolumnar_record_cache.valid &&
-		snapshot->snapXactCompletionCount != 0 &&
-		pgcolumnar_record_cache.storageId == storageId &&
-		pgcolumnar_record_cache.completion == snapshot->snapXactCompletionCount &&
-		pgcolumnar_record_cache.xmin == snapshot->xmin &&
-		pgcolumnar_record_cache.xmax == snapshot->xmax &&
-		pgcolumnar_record_cache.curcid == snapshot->curcid &&
-		pgcolumnar_record_cache.lxid == PGC_TAM_MY_LXID)
+	if (pgcolumnar_record_cache_matches(storageId, snapshot))
 		return pgcolumnar_record_cache.any;
 
 	any = PgColumnarRowLockRecordPresent() &&
 		PgColumnarRowLockRecordAny(storageId, snapshot);
-
-	pgcolumnar_record_cache.valid = true;
-	pgcolumnar_record_cache.any = any;
-	pgcolumnar_record_cache.storageId = storageId;
-	pgcolumnar_record_cache.completion = snapshot->snapXactCompletionCount;
-	pgcolumnar_record_cache.xmin = snapshot->xmin;
-	pgcolumnar_record_cache.xmax = snapshot->xmax;
-	pgcolumnar_record_cache.curcid = snapshot->curcid;
-	pgcolumnar_record_cache.lxid = PGC_TAM_MY_LXID;
+	pgcolumnar_record_cache_store(storageId, snapshot, any);
 	return any;
 }
 
