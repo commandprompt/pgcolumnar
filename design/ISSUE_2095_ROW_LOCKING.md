@@ -272,7 +272,7 @@ still open. Older rows read the new columns as empty.
 - `moved` means moved to another partition only. An online rewrite retires
   groups and marks no row.
 
-**To measure in step 3 (P1).** A flush rewrites the forward arrays with the
+**To measure in step 4 (P1).** A flush rewrites the forward arrays with the
 whole catalog row. That is 12 bytes per updated row, or about 1.8 MB TOASTed
 for a fully updated group of 150,000 rows. So N single-row UPDATE statements on one group
 could cost O(N × updated rows). Two cases, against today's bitmap-only flush:
@@ -318,14 +318,20 @@ step 7 (P2): between steps, row locks and upserts give results that today's
    preload refusal. Writers publish before they test. Results for marked rows,
    and `TM_Invisible` for a row the command itself changed. Green: P's arms,
    items 1 to 4 and 1b, B5 and R4's pinned cycles, and the two 21000 arms.
-3. **The storage changes.** The new columns and the record table, DELETE
-   versus UPDATE versus move. Green: B2, B3, B4 and Q8's queue. Measured on
-   steps 1 and 2: every job is done once, but 7 of 8 workers stop with 40001.
-   A worker that reaches a row another worker deleted and flushed finds no
-   kind, so it cannot tell the DELETE from an UPDATE.
-4. **Key detection and the carried record.** The key cache, K2's
-   `key_updated`, the forward pointer and the record. Green: K1, K1′'s READ
-   COMMITTED, prepared and two-update arms, K2, and the C4 key-cache arm.
+3. **The kind of each delete.** The `updated` and `moved` columns. A flushed
+   mark tells a DELETE from an UPDATE from a move, and a later flush of the
+   group keeps the kinds already stored. Green, measured on `df8dea45`:
+   the open-DELETE arm in both suites and Q8's queue. Before this step, 7 of 8
+   queue workers stopped with 40001. A worker that reached a row another
+   worker deleted and flushed found no kind. A new arm pins the merge:
+   an UPDATE, then a DELETE of another row of the group, keeps the UPDATE's
+   40001. An UPDATE still gives 40001 at READ COMMITTED until step 4.
+4. **Key detection, the forward pointer and the carried record.** The key
+   cache, K2's `key_updated`, `forward_offset` and `forward_row`, and the
+   `row_lock_record` table. They moved here from step 3, so each lands with
+   the arms it turns green. P1's measurement of the forward arrays comes with
+   them. Green: K1, K1′'s READ COMMITTED, prepared and two-update arms, K2, and
+   the C4 key-cache arm.
 5. **Rewrites and pins.** Group and storage pins in every rewrite path. Green:
    B1's two arms.
 6. **The unlocked callers.** Upsert, foreign keys, triggers and logical apply.
