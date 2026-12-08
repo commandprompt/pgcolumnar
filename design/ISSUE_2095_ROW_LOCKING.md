@@ -282,6 +282,16 @@ still open. Older rows read the new columns as empty.
 - `moved` means moved to another partition only. An online rewrite retires
   groups and marks no row.
 
+**P1, measured on step 4c (PG 18, two runs each).** The table had 100,000
+rows. With `row_forward`, 10,000 single-row non-key UPDATE statements took
+287.4 s and 287.0 s. On step 4b, before the pointer, they took 293.1 s and
+293.6 s.
+One 1M-row non-key UPDATE took 45.9 s and 43.3 s, against 45.4 s and 41.2 s.
+So the pointer costs nothing measurable. Afterwards `row_forward` held 10,037
+rows in 8.5 MB. Those rows stay until their group is retired or the table is
+dropped. About 29 ms per single-row statement is the existing cost, with or
+without the pointer.
+
 **P1, as first proposed.** A flush rewrites the forward arrays with the
 whole catalog row. That is 12 bytes per updated row, or about 1.8 MB TOASTed
 for a fully updated group of 150,000 rows. So N single-row UPDATE statements on one group
