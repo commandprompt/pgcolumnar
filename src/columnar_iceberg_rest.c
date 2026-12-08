@@ -777,8 +777,8 @@ rest_error_model(const PgColumnarHttpResult *r, char **msg, char **type)
 		return;
 	PG_TRY();
 	{
-		doc = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-												 CStringGetDatum(r->body)));
+		doc = PgColumnarIcebergParseJson(r->body, "REST catalog's error reply",
+										 NULL);
 	}
 	PG_CATCH();
 	{
@@ -837,7 +837,6 @@ rest_get_json(const char *catalog_uri, const char *resource_path,
 	char	   *emsg = NULL;
 	char	   *etype = NULL;
 	PgColumnarHttpResult r;
-	Datum		jd;
 
 	initStringInfo(&url);
 	appendStringInfoString(&url, catalog_uri);
@@ -893,8 +892,8 @@ rest_get_json(const char *catalog_uri, const char *resource_path,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("iceberg: the REST catalog returned an empty %s", what)));
 
-	jd = DirectFunctionCall1(jsonb_in, CStringGetDatum(r.body));
-	return DatumGetJsonbP(jd);
+	what = psprintf("REST catalog's %s reply", what);
+	return PgColumnarIcebergParseJson(r.body, what, NULL);
 }
 
 /*
@@ -911,7 +910,6 @@ rest_post_form(const char *url, const char *body, const char *what)
 	const char *headers[2];
 	int			nheaders = 0;
 	PgColumnarHttpResult r;
-	Datum		jd;
 
 	headers[nheaders++] = "Accept: application/json";
 	headers[nheaders++] = "Content-Type: application/x-www-form-urlencoded";
@@ -936,8 +934,8 @@ rest_post_form(const char *url, const char *body, const char *what)
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("iceberg: the REST catalog returned an empty OAuth2 %s", what)));
 
-	jd = DirectFunctionCall1(jsonb_in, CStringGetDatum(r.body));
-	return DatumGetJsonbP(jd);
+	what = psprintf("REST catalog's OAuth2 %s reply", what);
+	return PgColumnarIcebergParseJson(r.body, what, NULL);
 }
 
 /*

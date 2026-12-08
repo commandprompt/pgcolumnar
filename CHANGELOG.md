@@ -1183,6 +1183,27 @@ true until the next version shipped.
   1.0-alpha4 widens each stored ID against the current one, and a 32-bit value
   that a build from before the 1.0-alpha5 tag wrote is widened the same way when
   it is read, so its range is never reused early. The catalog does not change.
+- A hostile Iceberg table or REST catalog can no longer make one backend hold
+  many GB from KB of metadata (#2434). Each manifest's decoded entries are
+  freed when its entries have been handed on, so a manifest list naming one
+  manifest eight times costs what one listing does, not eight times. A deletion
+  vector whose data file the scan does not read is not decoded, and a vector
+  keeps only the positions below its data file's row count; one that names a
+  position more often than its file has rows is refused with XX001. Each Puffin
+  file is read and its footer parsed once per scan, not once per vector, which
+  made 4000 vectors in one file take 60 s. A delete file the snapshot lists more
+  than once is read once, at its largest sequence number, which leaves the
+  result unchanged; data files are still not de-duplicated. A metadata file, a
+  name mapping, a Puffin footer or a REST catalog reply holding more than
+  8,000,000 JSON values or 1,000,000 objects and arrays is refused with 54000
+  before it is parsed. The two limits are the new superuser settings
+  `pgcolumnar.iceberg_json_max_values` and
+  `pgcolumnar.iceberg_json_max_containers`, and the refusal's hint names the
+  one to raise: the defaults refuse a table with more than about 333,000
+  unexpired snapshots. Such a document used to inflate about 88 times as jsonb,
+  with no check for interrupts: 22 million empty arrays peaked at 5.6 GB, and
+  60 MB of zeros raised XX000. New suite `iceberg_hostile_metadata` and its
+  pytest twin measure each against a control.
 - Parquet pages and Avro manifests no longer size a buffer from a length the
   file states but cannot back, and GZIP, BROTLI and ZSTD pages can be
   cancelled (#2433). A SNAPPY page's stream length was trusted before it was
