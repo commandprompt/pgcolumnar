@@ -483,6 +483,7 @@ behaviour, the source of that number is named.
 - [435. test_objstore_sink_refusal_leak.py: a remote export refused while its target is resolved leaves nothing in TopMemoryContext](#435-test_objstore_sink_refusal_leakpy-a-remote-export-refused-while-its-target-is-resolved-leaves-nothing-in-topmemorycontext)
 - [436. test_objstore_web_identity.py: S3 credentials from a web identity token through STS](#436-test_objstore_web_identitypy-s3-credentials-from-a-web-identity-token-through-sts)
 - [437. test_objstore_sts_renewal.py: web identity credentials renewed while a read or a write runs](#437-test_objstore_sts_renewalpy-web-identity-credentials-renewed-while-a-read-or-a-write-runs)
+- [438. test_native_reclaim_wraparound.py: a range freed 2^31 transactions ago is reused and truncated](#438-test_native_reclaim_wraparoundpy-a-range-freed-231-transactions-ago-is-reused-and-truncated)
 
 ## 1. How to read a test in here
 
@@ -19090,3 +19091,28 @@ Seven checks are never red: three premises, the static-key control, the terminat
 | --- | --- |
 | `test_sts_renewal_at_signing_time` | one case per check of the shell suite, by its name |
 | `test_sts_renewal_suite_can_run_here` | the shell's skips, or the object and server premise |
+
+## 438. test_native_reclaim_wraparound.py: a range freed 2^31 transactions ago is reused and truncated
+
+The twin of `test/native_reclaim_wraparound.sh`, with the same 12 check names (#2445). A freed byte range keeps the 32-bit xid of the transaction that freed it, in `pgcolumnar.free_space.freed_xid`. Reuse and end truncation both require it to precede the oldest xmin, compared in circular order, and nothing freezes it. After 2^31 transactions it reads as being in the future, so the range is never reused, and a range in the tail stops end truncation for good.
+
+A private cluster frees one range of `n` (a recluster) and one tail range of `t` (a compact) at xid ~760. `pg_resetwal -x` then moves it forward in two jumps, each to the first xid of a commit-log page. The first goes to `0x7D000000`, less than 2^31 after the frees, where every heap relation of every database is frozen, template0 included. The second goes to `0x80010000`, more than 2^31 past the frees, with every datfrozenxid about 50M behind. The columnar tables are not vacuumed: core's anti-wraparound autovacuum never picks them, because their relfrozenxid is 0, and a premise asserts that.
+
+Red on main on PG 15, 16, 17, 18, 19 and 18 cassert, in both harnesses: the two arms fail (the file grows from 311296 to 458752 bytes while the old range stays free, and truncate returns 0), and the other ten checks pass. A throwaway gate that treats a `freed_xid` after the next xid as frozen passes all 12: the shell suite on PG 18 and 18 cassert, the twin on PG 18.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_frees_before_the_jumps` | premise: one free range of `n`, one tail range of `t`, before the jumps |
+| `test_anti_wraparound_vacuum_never_picks_columnar` | premise: the relfrozenxid of `n` and `t` is 0 |
+| `test_cluster_is_past_both_frees` | premise: more than 2^31 transactions past both frees, and both tables still read |
+| `test_ranges_still_recorded` | premise: the free ranges are unchanged by the jumps and the freezes |
+| `test_recluster_reuses_a_range_freed_before_the_jumps` | a recluster reuses the old range, so the file does not grow |
+| `test_n_rows_after_the_recluster` | `n` reads all its rows after it |
+| `test_truncate_drops_a_tail_range_freed_before_the_jumps` | truncate drops the old tail range and shrinks the file |
+| `test_t_rows_after_the_truncate` | `t` reads all its rows after it |
+| `test_control_reuse_after_the_jumps` | control: a range freed after the jumps is reused |
+| `test_control_truncate_after_the_jumps` | control: a tail range freed after the jumps is truncated |
+| `test_heap_control_reuses_space_freed_before_the_jumps` | heap control: an insert reuses space heap freed before the jumps |
+| `test_no_backend_terminated_by_a_signal` | no backend of the private cluster died |
