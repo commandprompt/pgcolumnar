@@ -21,7 +21,8 @@ Notes from implementation:
   no wait), `truncate_vs_truncate` (two truncations serialize on
   ShareUpdateExclusiveLock and exactly one reclaims: on PostgreSQL 17 and later
   the first, and the second finds nothing left; on 15 and 16 the first yields
-  its conditional AEL to the second, queued behind it, which then reclaims).
+  its conditional AEL to the second, queued behind it, which then reclaims;
+  the spec records each result and asserts two truncations, one reclaim).
 - Abort safety (revised after review): truncate refuses to run inside a
   transaction block, is ordered so the physical shrink precedes the (non-rolled-
   back) highwater lowering, and purges stale free ranges at the start of each run.

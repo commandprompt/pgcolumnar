@@ -4,25 +4,28 @@
 # which truncate takes for its whole transaction (like the other lazy
 # maintenance ops), so o_trunc and then t_trunc queue behind it. When lock
 # commits, the two run one after the other, never together. Exactly one of them
-# reclaims the trailing space (reclaimed = t); the other finds nothing to do or
-# yields (reclaimed = f). l_check then shows the table intact: every row still
-# there, no free range overlapping a live group or another free range, and none
-# past the end of the file. No overlap, no double free.
+# reclaims the trailing space; the other finds nothing to do or yields. No
+# overlap, no double free.
 #
-# Which of the two reclaims depends on the server's lock manager, so there are
-# two expected files. truncate()'s AccessExclusiveLock is conditional. When
-# o_trunc asks for it, t_trunc is queued for ShareUpdateExclusiveLock.
-#   - PostgreSQL 17 and later let a lock holder jump that queue, so o_trunc
-#     gets the lock and reclaims; t_trunc then finds nothing (t, f:
-#     truncate_vs_truncate.out).
+# Which of the two reclaims depends on the server's lock manager. truncate()'s
+# AccessExclusiveLock is conditional, and when o_trunc asks for it, t_trunc is
+# queued for ShareUpdateExclusiveLock.
+#   - PostgreSQL 17 and later let a lock holder jump ahead of a waiter that is
+#     waiting on it, so o_trunc gets the lock and reclaims; t_trunc then finds
+#     no trailing blocks.
 #   - PostgreSQL 15 and 16 refuse a conditional lock that conflicts with any
-#     waiter, so o_trunc yields and t_trunc reclaims after it (f, t:
-#     truncate_vs_truncate_1.out).
+#     waiter, so o_trunc yields (returns 0) and t_trunc reclaims after it.
+# So the truncate steps do not print their results: each records it in
+# trunc_result, and l_check asserts what holds on every major, with one
+# expected file: two truncations ran and exactly one reclaimed. l_check also
+# shows the table intact: every row still there, no free range overlapping a
+# live group or another free range, and none past the end of the file.
 #
-# Each truncate step is a single statement, with the setting made in an earlier
-# step: truncate() refuses a transaction block, and a multi-statement step is
-# one implicit block. Until #2457 both truncations here were refused for
-# exactly that reason, and the expected output recorded the refusals.
+# Each truncate step is a single statement, autocommitted, with the setting
+# made in an earlier step: truncate() refuses a transaction block, and a
+# multi-statement step is one implicit block. Until #2457 both truncations here
+# were refused for exactly that reason, and the expected output recorded the
+# refusals.
 
 setup
 {
@@ -35,6 +38,7 @@ setup
 	SELECT pgcolumnar.set_options('iso', stripe_row_limit => 1000, chunk_group_row_limit => 1000);
 	INSERT INTO iso SELECT g, md5(g::text) FROM generate_series(1, 3000) g;
 	DELETE FROM iso WHERE id > 2000;
+	CREATE TABLE trunc_result (who text, reclaimed bool);
 
 	/* The rewrite steps below must retire a group or reclaim space, and
 	 * that needs the oldest snapshot in this DATABASE past the commit
@@ -73,15 +77,15 @@ setup
 	$$;
 }
 
-teardown { DROP TABLE iso; DROP PROCEDURE iso_wait_quiet(); }
+teardown { DROP TABLE iso; DROP TABLE trunc_result; DROP PROCEDURE iso_wait_quiet(); }
 
 session one
 step o_prep   { SET pgcolumnar.enable_end_truncation = on; SELECT pgcolumnar.compact('iso'); }
-step o_trunc  { SELECT (pgcolumnar.truncate('iso') > 0) AS reclaimed; }
+step o_trunc  { INSERT INTO trunc_result SELECT 'o', pgcolumnar.truncate('iso') > 0; }
 
 session two
 step t_set    { SET pgcolumnar.enable_end_truncation = on; }
-step t_trunc  { SELECT (pgcolumnar.truncate('iso') > 0) AS reclaimed; }
+step t_trunc  { INSERT INTO trunc_result SELECT 't', pgcolumnar.truncate('iso') > 0; }
 
 session lock
 step l_lock   { BEGIN; LOCK TABLE iso IN SHARE UPDATE EXCLUSIVE MODE; }
@@ -101,7 +105,9 @@ step l_check  {
 		SELECT o, l, max(o + l) OVER (ORDER BY o, l ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_end
 		  FROM r
 	)
-	SELECT (SELECT count(*) FROM iso) AS rows,
+	SELECT (SELECT count(*) FROM trunc_result) AS truncations,
+		   (SELECT count(*) FROM trunc_result WHERE reclaimed) AS reclaimed,
+		   (SELECT count(*) FROM iso) AS rows,
 		   (SELECT count(*) FROM w WHERE o < prev_end) AS overlaps,
 		   (SELECT coalesce(max(o + l), 0) FROM r)
 			 <= pg_relation_size('iso') / current_setting('block_size')::bigint

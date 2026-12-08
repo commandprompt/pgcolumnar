@@ -11,21 +11,11 @@ compact
 step t_set: SET pgcolumnar.enable_end_truncation = on;
 step q_wait: CALL iso_wait_quiet();
 step l_lock: BEGIN; LOCK TABLE iso IN SHARE UPDATE EXCLUSIVE MODE;
-step o_trunc: SELECT (pgcolumnar.truncate('iso') > 0) AS reclaimed; <waiting ...>
-step t_trunc: SELECT (pgcolumnar.truncate('iso') > 0) AS reclaimed; <waiting ...>
+step o_trunc: INSERT INTO trunc_result SELECT 'o', pgcolumnar.truncate('iso') > 0; <waiting ...>
+step t_trunc: INSERT INTO trunc_result SELECT 't', pgcolumnar.truncate('iso') > 0; <waiting ...>
 step l_commit: COMMIT;
 step o_trunc: <... completed>
-reclaimed
----------
-t        
-(1 row)
-
 step t_trunc: <... completed>
-reclaimed
----------
-f        
-(1 row)
-
 step l_check: 
 	WITH r AS (
 		SELECT file_offset AS o,
@@ -41,14 +31,16 @@ step l_check:
 		SELECT o, l, max(o + l) OVER (ORDER BY o, l ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_end
 		  FROM r
 	)
-	SELECT (SELECT count(*) FROM iso) AS rows,
+	SELECT (SELECT count(*) FROM trunc_result) AS truncations,
+		   (SELECT count(*) FROM trunc_result WHERE reclaimed) AS reclaimed,
+		   (SELECT count(*) FROM iso) AS rows,
 		   (SELECT count(*) FROM w WHERE o < prev_end) AS overlaps,
 		   (SELECT coalesce(max(o + l), 0) FROM r)
 			 <= pg_relation_size('iso') / current_setting('block_size')::bigint
 				* (current_setting('block_size')::bigint - 24) AS within_file;
 
-rows|overlaps|within_file
-----+--------+-----------
-2000|       0|t          
+truncations|reclaimed|rows|overlaps|within_file
+-----------+---------+----+--------+-----------
+          2|        1|2000|       0|t          
 (1 row)
 
