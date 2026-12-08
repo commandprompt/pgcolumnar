@@ -285,6 +285,10 @@ def _fresh(dsn, t, am, kind=""):
             conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)")
             conn.execute(f"CREATE TABLE {t}_1 PARTITION OF {t} FOR VALUES FROM (0) TO (2000) USING {am}")
             conn.execute(f"CREATE TABLE {t}_2 PARTITION OF {t} FOR VALUES FROM (2000) TO (20000) USING {am}")
+        elif kind == "nokey":
+            conn.execute(f"CREATE TABLE {t} (id int, v int) USING {am}")
+            if am == "pgcolumnar":
+                conn.execute(f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
         else:
             conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING {am}")
             if am == "pgcolumnar":

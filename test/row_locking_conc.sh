@@ -70,6 +70,9 @@ fresh() {
 		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) PARTITION BY RANGE (id);
 		          CREATE TABLE ${t}_1 PARTITION OF $t FOR VALUES FROM (0) TO (2000) USING $am;
 		          CREATE TABLE ${t}_2 PARTITION OF $t FOR VALUES FROM (2000) TO (20000) USING $am;" >/dev/null
+	elif [ "$kind" = nokey ]; then
+		psql_run "CREATE TABLE $t (id int, v int) USING $am;" >/dev/null
+		[ "$am" = pgcolumnar ] && opt="SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000);"
 	else
 		psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING $am;" >/dev/null
 		[ "$am" = pgcolumnar ] && opt="SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000);"
@@ -424,6 +427,26 @@ both1 "a row updated by a failed statement in a rolled-back block of a still-run
 # passes whether or not the abort removed it. The table's use says which.
 check "the rolled-back block's mark leaves the table: no entry is in use while the statement sleeps" \
 	"$(cat "$W/sb_used" 2>/dev/null || echo 'not measured')" "0"
+
+# #2095 review, finding 1: on a table with no unique index, B reaches row 1 while A's
+# statement that updated it still runs. B's rollback must not take A's mark with it.
+# -> "B:<B's UPDATE>|L:<L's FOR UPDATE>|<row 1>"
+takeover() {
+	local am="$1" t b l
+	t="to${N}_${am:0:1}"
+	fresh "$t" "$am" nokey
+	bgw "a$N" "BEGIN; $(printf "$SLEEPUP" "$t" 1 1 7) COMMIT;"
+	[ "$(asleep "a$N")" = yes ] || { wait "${BGW[a$N]}"; echo "the writer never slept: $(head -1 "$W/bg_a$N.out")"; return; }
+	b="$(q_state "BEGIN; SET LOCAL lock_timeout = '2s'; UPDATE $t SET v = 2 WHERE id = 1; ROLLBACK;")"
+	[ "$am" = pgcolumnar ] && q "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()" > "$W/to_used" 2>/dev/null
+	l="$(q_state "BEGIN; SET LOCAL lock_timeout = '2s'; SELECT v FROM $t WHERE id = 1 FOR UPDATE; ROLLBACK;")"
+	wait "${BGW[a$N]}"
+	echo "B:$b|L:$l|$(q "SELECT count(*) || ':' || coalesce(min(v), -1) FROM $t WHERE id = 1")"
+}
+both1 "on a table with no unique index, a second writer of a row a running statement updated waits, and after it rolls back FOR UPDATE still waits" \
+	"B:55P03|L:55P03|1:5" takeover
+check "the running statement's mark stays in the table after another writer of its row rolls back" \
+	"$(cat "$W/to_used" 2>/dev/null || echo 'not measured')" "1"
 
 # ---- R1, R2: past the budget ------------------------------------------------------------
 both "a non-key UPDATE of a parent row does not wait while 5000 FK child inserts are open" \

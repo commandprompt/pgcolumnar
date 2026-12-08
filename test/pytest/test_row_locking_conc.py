@@ -270,6 +270,34 @@ def _subrb(dsn, t, am):
     return r
 
 
+def _txn_state(dsn, sql):
+    """sql in a transaction with a 2 s lock_timeout, rolled back -> its SQLSTATE, or ok"""
+    try:
+        with psycopg.connect(dsn) as conn:
+            conn.execute("SET LOCAL lock_timeout = '2s'")
+            conn.execute(sql)
+            conn.rollback()
+        return "ok"
+    except psycopg.Error as exc:
+        return rl1._err(exc)
+
+
+def _takeover(dsn, t, am):
+    """#2095 review, finding 1, as the shell's takeover -> "B:<B's UPDATE>|L:<L's FOR UPDATE>|<row 1>" """
+    rl1._fresh(dsn, t, am, "nokey")
+    errs = {}
+    w = _bg(dsn, t, [SLEEPUP.format(t=t, lo=1, hi=1, s=7), "COMMIT"], errs)
+    if not _asleep(dsn, t):
+        w.join(60)
+        return f"the writer never slept: {errs.get(t, '')}"
+    b = _txn_state(dsn, f"UPDATE {t} SET v = 2 WHERE id = 1")
+    if am == "pgcolumnar":
+        USAGE["to"] = rl1._read(dsn, "SELECT entries_in_use FROM pgcolumnar.row_lock_mark_usage()")
+    lk = _txn_state(dsn, f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE")
+    w.join(60)
+    return f"B:{b}|L:{lk}|{rl1._read(dsn, f'SELECT count(*) || chr(58) || coalesce(min(v), -1) FROM {t} WHERE id = 1')}"
+
+
 def _skiprel(dsn, t, am):
     """A writer holds row 1; b's SKIP LOCKED over rows 1..3 passes it and stays open; the
     writer rolls back; NOWAIT on row 1 -> "skipped=<b's count> after=<the NOWAIT's outcome>" """
@@ -490,6 +518,9 @@ def rlc(pgc_cluster):
             r[("subrb", am)] = _subrb(dsn, f"sb_{am[0]}", am)
         r["subrb_used"] = USAGE.get("sb", "not measured")
         for am in ("heap", "pgcolumnar"):
+            r[("takeover", am)] = _takeover(dsn, f"to_{am[0]}", am)
+        r["takeover_used"] = USAGE.get("to", "not measured")
+        for am in ("heap", "pgcolumnar"):
             r[("skiprel", am)] = _skiprel(dsn, f"sk_{am[0]}", am)
         for key, _n, _eh, _ec, kind, bsql, bend, asql, opt in SCEN:
             for am in ("heap", "pgcolumnar"):
@@ -558,6 +589,8 @@ MORE = [
      "none|ok|0 orphans", "none|ok|0 orphans"),
     ("subrb", "a row updated by a failed statement in a rolled-back block of a still-running statement is not locked: FOR SHARE NOWAIT succeeds",
      "ok", "ok"),
+    ("takeover", "on a table with no unique index, a second writer of a row a running statement updated waits, and after it rolls back FOR UPDATE still waits",
+     "B:55P03|L:55P03|1:5", "B:55P03|L:55P03|1:5"),
 ]
 ALL = ([(k, n, eh, ec) for k, n, eh, ec in NAP] + [(a[0], a[1], a[2], a[3]) for a in SCEN] + MORE)
 
@@ -572,6 +605,11 @@ def test_heap_control(rlc, expect, arm):
 def test_pgcolumnar(rlc, expect, arm):
     key, name, _eh, ec = arm
     expect.text(rlc[(key, "pgcolumnar")], ec, name)
+
+
+def test_takeover_mark_stays(rlc, expect):
+    expect.text(rlc["takeover_used"], "1",
+                "the running statement's mark stays in the table after another writer of its row rolls back")
 
 
 def test_two_writers_heap_control(rlc, expect):
