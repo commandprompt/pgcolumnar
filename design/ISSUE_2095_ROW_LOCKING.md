@@ -229,9 +229,14 @@ xmax.
   transaction ids, and allocates an array sized by `MaxBackends` on every call.
   So each vxid maps to its top xid with `ProcNumberGetTransactionIds` on PG 17
   and later, and `BackendIdGetTransactionIds` on PG 15 and 16. For a prepared
-  transaction, `VirtualTransactionIdIsPreparedXact` holds, and
-  `localTransactionId` is the xid. A holder that ends between the two calls
-  drops out.
+  transaction recovered after a restart, `VirtualTransactionIdIsRecoveredPreparedXact`
+  holds, and `localTransactionId` is the xid. A holder that ends between the
+  two calls drops out.
+- **Prepared in this server run (step 4 review, finding 1).**
+  A transaction prepared since the server started has a dummy PGPROC. It holds the tag with a clone of the preparing backend's vxid.
+  That backend's own PGPROC has no xid by then, or another transaction's. So
+  the capture asks `TwoPhaseGetXidByVirtualXID` first, on PG 15 to 19, and reads
+  the PGPROC only when that finds none.
 - **The fast path (D3).** After the Exclusive test, the writer tries the tag
   conditionally in AccessExclusive. Granted means nobody holds it, KeyShare
   included, so there is no capture. Only a row with a KeyShare holder pays for
@@ -240,6 +245,18 @@ xmax.
 - **Only KeyShare holders are ever recorded.** A non-key update tests in
   Exclusive first, so Share and stronger holders have ended. A key update or a
   DELETE tests in AccessExclusive, so its record is always empty.
+- **An open delete in the chain (step 4 review, finding 2).** The follow can
+  reach a version that another open transaction deleted, key-updated or moved.
+  It waits for that writer
+  under the locker's wait policy, as `heap_lock_updated_tuple` does. If the
+  writer aborted, the version is live and the lock stands. If it committed, the
+  result is `TM_Deleted` for a DELETE and `TM_Updated` otherwise, which under
+  READ COMMITTED is 40001, as for the first row. A chain longer than 100,000
+  versions raises an error rather than granting.
+- **The upgrade window (step 4 review, finding 3).** Without `row_lock_record`
+  and `row_forward`, a non-key UPDATE cannot carry its KeyShare holders. So
+  while the SQL is at the previous release, every UPDATE is a key UPDATE and
+  waits for them.
 - **The tester.** A DELETE or a key update of #2 tests #2's tag. Then it waits
   with `XactLockTableWait` on each xid of #2's record that is still in progress.
   There is no walk, so a hot row costs the same as a cold one.
@@ -291,7 +308,14 @@ still open. Older rows read the new columns as empty.
 - A new catalog table `pgcolumnar.row_lock_record(storage_id bigint,
   row_number bigint, holders xid8[])`, with a primary key on the first two
   columns. A row appears only when the capture found a holder, so usually
-  never. Rows whose holders have all ended are removed by the lazy VACUUM path.
+  never.
+- **Pruning (step 4 review, finding 5).** Lazy VACUUM deletes a storage's
+  records whose holders all precede OldestXmin, and its `row_forward` rows
+  whose writer does. A record is read only for holders still in progress, and
+  a pointer only while its writer is, so neither is needed after that.
+  Before this, nothing removed them. With one stale record, a 500k-row DELETE
+  took 1.98 s, against 1.02 s with none. And 2,000 single-row UPDATEs left
+  2,001 pointer rows.
 - The shared table's entries carry the same fields until the flush writes them.
 - `moved` means moved to another partition only. An online rewrite retires
   groups and marks no row.
@@ -385,7 +409,11 @@ step 7 (P2): between steps, row locks and upserts give results that today's
    them. Green: K1, K1′'s READ COMMITTED, prepared and two-update arms, K2, and
    the C4 key-cache arm.
 5. **Rewrites and pins.** Group and storage pins in every rewrite path. Green:
-   B1's two arms.
+   B1's two arms. A rewrite retires the group's `row_forward` rows. Records are
+   keyed by the old row number. So the follow cannot reach a version that a
+   rewrite moved (step 4 review, finding 10). This step either carries the
+   record and the pointer across the rewrite, or pins groups that have a live
+   record. Its arms include that case.
 6. **The unlocked callers.** Upsert, foreign keys, triggers and logical apply.
    The new version's `xmax` (section 6a). Green: `row_locking_apply`, the
    #2094, #2096 and #2098 arms, and the `xmax` arm.
@@ -393,4 +421,12 @@ step 7 (P2): between steps, row locks and upserts give results that today's
    escalation's false waits, the remaining deadlocks, and the cross-storage
    collisions. The deadlocks include the writer behind an escalator's gate
    (section 3), and the false waits include the savepoint rollback that keeps
-   its budget.
+   its budget. Two more false waits and one difference from heap (step 4
+   review, findings 7 and 9):
+   - A KeyShare taken in a savepoint that rolls back after a capture is still
+     waited for: the capture records the top xid. Heap does not wait.
+   - A row-tag locker takes an xid, as heap's does. A READ ONLY transaction
+     refuses FOR KEY SHARE on both.
+   - An UPDATE that sets a TOASTed key to an equal value it computed again
+     does not wait for FOR KEY SHARE here. Heap's does, an over-lock its own
+     `heap_update` comment accepts. `SET f = f` waits on neither.
