@@ -4011,6 +4011,7 @@ pgcolumnar_do_end_truncation(Relation rel)
 	Snapshot	snap;
 	BlockNumber oldnblocks;
 	BlockNumber truncBlock;
+	TransactionId newestFreedXid = InvalidTransactionId;
 
 	PgColumnarReadMetapage(rel, &meta);
 	highwater = meta.reservedOffset;
@@ -4057,8 +4058,17 @@ pgcolumnar_do_end_truncation(Relation rel)
 	/* the trailing region must be entirely behind the oldest-xmin horizon */
 	foreach(lc, storages)
 		if (!PgColumnarTrailingFreeSpaceSafe(*(uint64 *) lfirst(lc), liveEnd,
-										   oldestXmin))
+										   oldestXmin, &newestFreedXid))
 			return 0;			/* a recent retirement is in the tail; retry later */
+
+	/*
+	 * That horizon is the primary's only. The next append writes new groups at
+	 * the offsets dropped here, so a standby snapshot that still sees a retired
+	 * group in the tail must be cancelled first, as on reuse (#2440). The
+	 * truncate's AccessExclusiveLock reaches only standby sessions that already
+	 * hold a lock on the table.
+	 */
+	PgColumnarLogReuseConflict(rel, newestFreedXid, truncBlock);
 
 	/* drop the trailing free ranges, shrink the file, THEN lower the highwater */
 	foreach(lc, storages)

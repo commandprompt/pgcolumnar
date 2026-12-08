@@ -6,8 +6,10 @@ An extension that registers a resource manager or a record type of its own coupl
 WAL stream to its build, so a standby or a recovery without that build cannot replay
 it. Asserted, by reading the source, not by running a server:
 
-1. The only WAL emitted is core's: `log_newpage`, `log_newpage_buffer`, and exactly two
-   direct `XLogInsert`s, each of core's `XLOG_SMGR_TRUNCATE` record.
+1. The only WAL emitted is core's: `log_newpage`, `log_newpage_buffer`, and exactly three
+   direct `XLogInsert`s: two of core's `XLOG_SMGR_TRUNCATE` record, and one of core's
+   `XLOG_BTREE_REUSE_PAGE`, whose redo only resolves a standby snapshot conflict, written
+   by `PgColumnarLogReuseConflict` with no block registered (#2440).
 
 2. The main-fork site, `PgColumnarTruncateMainFork`, keeps the crash-safety envelope in
    order: checkpoint delay set, critical section entered, record inserted, WAL flushed,
@@ -119,14 +121,32 @@ def test_no_custom_resource_manager_is_registered(expect):
                 "no custom resource manager is registered")
 
 
-def test_no_rmgr_id_other_than_the_smgr_truncate_is_used(expect):
+def test_no_rmgr_id_other_than_the_smgr_truncate_and_the_btree_reuse_page_record(expect):
     ids = {m for t in _every_file().values() for m in re.findall(r"XLogInsert\(\s*(RM_[A-Z_]+)", t)}
-    expect.text(_scanned(len(ids - {"RM_SMGR_ID"})), "0", "no rmgr id other than the smgr truncate is used")
+    expect.text(_scanned(len(ids - {"RM_SMGR_ID", "RM_BTREE_ID"})), "0",
+                "no rmgr id other than the smgr truncate and the btree reuse-page record is used")
 
 
-def test_exactly_two_direct_xloginserts_in_the_tree(expect):
-    expect.text(str(sum(1 for t in _top_c().values() for l in t.split("\n") if "XLogInsert(" in l)), "2",
-                "exactly two direct XLogInserts in the tree, one per truncate site")
+def test_exactly_three_direct_xloginserts_in_the_tree(expect):
+    expect.text(str(sum(1 for t in _top_c().values() for l in t.split("\n") if "XLogInsert(" in l)), "3",
+                "exactly three direct XLogInserts in the tree: one per truncate site and the reuse conflict record")
+
+
+def test_the_one_btree_record_is_reuse_page_with_no_block(expect):
+    """The borrowed btree record (#2440) must be the reuse-page one, whose redo only
+    resolves a snapshot conflict, written in one place and with no block: any other btree
+    record type would have core redo touch an index page this relation is not."""
+    fn = _function(FN, "PgColumnarLogReuseConflict")
+    if fn is None:
+        got = "PgColumnarLogReuseConflict not found"
+    else:
+        here = sum(1 for l in fn[1] if "XLogInsert(RM_BTREE_ID, XLOG_BTREE_REUSE_PAGE)" in l)
+        tree = sum(len(re.findall(r"XLogInsert\(\s*RM_BTREE_ID", t)) for t in _top_c().values())
+        blocks = sum(1 for l in fn[1] if re.search(r"XLogRegister(Buffer|Block)", l))
+        got = ("yes" if (here, tree, blocks) == (1, 1, 0) else
+               f"no (reuse-page inserts there {here}, btree inserts in the tree {tree}, blocks registered {blocks})")
+    expect.text(got, "yes",
+                "the one btree record is XLOG_BTREE_REUSE_PAGE, in PgColumnarLogReuseConflict, with no block registered")
 
 
 def test_every_other_wal_emitter_is_a_core_full_page_image_helper(expect):
