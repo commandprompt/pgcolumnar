@@ -109,7 +109,7 @@ buffer manager.
 ### columnar_metadata.c
 Access to the `pgcolumnar` catalog tables and the storage-id sequence: the
 `storage`, `row_group`, `column_chunk`, `zone_map`, `bloom`, `sketch`,
-`column_extent`, `delete_vector`, `retired_group`, `projection`,
+`column_extent`, `delete_vector`, `row_lock_record`, `row_forward`, `retired_group`, `projection`,
 `projection_declaration`, `free_space`, `options`, `load_fingerprint`, `rollup`,
 `rollup_group` and `rollup_leaf` tables. Metadata are ordinary heap tables keyed by storage id, read and
 written with direct catalog access (heap opens, index scans, and inserts) rather
