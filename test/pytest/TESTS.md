@@ -18991,7 +18991,7 @@ Eight checks are never red: three premises, four controls and the liveness check
 
 ## 437. test_row_locking.py: row locks on a columnar table give heap's results
 
-The twin of `test/row_locking.sh`, with the same 120 check names (#2095 batch 1, with #2094, #2096 and #2098, and step 3 of batch 4). These are red tests: on main, `pgcolumnar_tuple_lock` refuses every row lock with 0A000. Each scenario runs on heap as the control and on pgcolumnar with the same SQL. b runs its statements and stays open, and c, when an arm has one, commits after b. a's statement runs on a thread while the main thread reads a's ungranted locks from `pg_locks`. Then b ends, and the check reads a's outcome and the row a touched. A failing b or c is part of the result.
+The twin of `test/row_locking.sh`, with the same 130 check names (#2095 batch 1 with #2094, #2096 and #2098, and batch 4's steps 3 and 4). These are red tests: on main, `pgcolumnar_tuple_lock` refuses every row lock with 0A000. Each scenario runs on heap as the control and on pgcolumnar with the same SQL. b runs its statements and stays open, and c, when an arm has one, commits after b. a's statement runs on a thread while the main thread reads a's ungranted locks from `pg_locks`. Then b ends, and the check reads a's outcome and the row a touched. A failing b or c is part of the result.
 
 The arms cover the 4x4 matrix with NOWAIT, and waits. They cover NOWAIT and SKIP LOCKED against lock holders and against in-progress writers, savepoints, and key and non-key updates. They cover ON CONFLICT DO UPDATE, BEFORE ROW triggers, and foreign keys that refer to the table. They cover K1 and K1' with a child insert and with a lock-only locker, and K1 per row. They cover rows moved to another partition, online rewrites, and a SKIP LOCKED queue. SKIP LOCKED over 2500 rows while 500 others are held must return all 2500. The queue alone cannot catch a hashed row number, because 1000 adjacent jobs never collide modulo 1024. Each rewrite arm also deletes rows from a second group, and expects that group rewritten, so a rewrite that does nothing fails. "documented" arms expect the agreed design's 40001 where heap re-reads a committed UPDATE through EvalPlanQual, following #683's contract.
 
@@ -19006,6 +19006,10 @@ Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 60
 | `test_matrix` | the same 4x4 result on pgcolumnar |
 | `test_row_locking_heap_control` | one case per scenario arm, on heap |
 | `test_row_locking_pgcolumnar` | one case per scenario arm, on pgcolumnar |
+| `test_k1_ks_heap_control` | K1' with FOR KEY SHARE and no foreign key: idle, prepared, and two open updates on, on heap |
+| `test_k1_ks` | the same on pgcolumnar |
+| `test_k1_mid_heap_control` | K1' while the updating statement still runs, held by its AFTER UPDATE trigger, on heap |
+| `test_k1_mid` | the same on pgcolumnar |
 | `test_k1_late_idle_heap_control` | K1': a locker idle at READ COMMITTED when the updater commits, on heap |
 | `test_k1_late_idle` | the same on pgcolumnar |
 | `test_k1_late_prepared_heap_control` | K1': the late locker prepared, on heap |
@@ -19017,6 +19021,8 @@ Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 60
 | `test_queue_heap_control` | eight SKIP LOCKED workers drain 1000 jobs once each, all finish, none skips a free job, on heap |
 | `test_queue` | the same on pgcolumnar |
 | `test_row_locking_no_crash` | no backend was terminated by a signal |
+
+Batch 4, step 4, PG 18, both harnesses with the same names. Step 4a's key detection turns the three K2 arms green. Step 4b's carried record turns the two K1 arms green. Step 4c's forward pointer turns the three FOR KEY SHARE K1' arms green, which were red on `5e68ac2b`. Nine mutants each turn their arms red and nothing else. NOCARRY, NOWAITCARRIED, NOLOCKERXID and NORECORDS redden the three K1 arms. NOCARRIEDREAD reddens the arm across two committed updates. NOFOLLOW and NOFWDCATALOG redden the three K1' arms, and ONEHOP the one with two open updates. NOFWDSHARED survived until the arm that locks while the updating statement still runs, which it now reddens. One order is not tested: the writer setting the pointer before its capture. Breaking it opens a window between two lines of one backend, which no arm can hold open.
 
 ## 438. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
 
