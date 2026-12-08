@@ -12006,6 +12006,8 @@ Four more fixtures cover #1948, a table name or namespace that would be a dot se
 
 Four tests cover #2435. The cluster turns `pgcolumnar.iceberg_rest_allow_local_metadata` on, because its catalogs serve local tables. Turned off for one session, a catalog's `file://` location and a fixture's schemeless one are each refused with 22023 before any file is opened. With it on, the schemeless one reads the five rows. A role that is not a superuser is refused the setting with 42501. On the #2434 branch, without the fix, both refusals read the table instead (`no error (1)`), and the role gets 42602, since the setting does not exist. Four mutants are each killed in both harnesses: no refusal fails the two refusals; refusing despite the opt-in fails 9 reads; a `PGC_USERSET` setting fails the role test; refusing only `file://` fails the schemeless refusal.
 
+A fifth covers jdatcmd's review of #2439. A fixture names an `s3a://` metadata-location and vends an endpoint outside the allow-list. With the opt-in off, the scan must reach the object-store path and get the allow-list's 42501, not the local refusal's 22023, because the reader maps `s3a://` to `s3://` and the check must agree with it. The mutant that drops `PgColumnarS3Alias` from the check returns 22023 there and fails only this test, in both harnesses.
+
 ### Every test
 
 Every test makes one check under the shell's name. The not-found reads as 42P01, or 3F000 for a namespace, only when the message is the catalog's 404, and a failed reading is a `query_error()`. Survival also requires that the server log's count of backends killed by a signal has not moved, and each reading first waits for the server to answer.
@@ -12035,6 +12037,7 @@ Every test makes one check under the shell's name. The not-found reads as 42P01,
 | `test_the_backend_is_still_up_after_the_rest_read` | backend still up after the REST read |
 | `test_a_rest_catalogs_schemeless_metadata_location_is_refused_without_the_opt_in` | a REST catalog's schemeless metadata-location is refused without the opt-in (22023, #2435) |
 | `test_with_the_opt_in_a_schemeless_metadata_location_returns_the_five_rows` | control: with the opt-in, a schemeless metadata-location returns the five rows (#2435) |
+| `test_a_rest_catalogs_s3a_metadata_location_reaches_the_endpoint_allow_list` | a REST catalog's s3a:// metadata-location reaches the endpoint allow-list, not the local refusal (42501, #2435) |
 | `test_nested_namespaces_iceberg_rest_namespaces_lists_every_level` | nested namespaces: iceberg_rest_namespaces lists every level, page by page |
 | `test_nested_namespaces_iceberg_rest_tables_lists_both_pages` | nested namespaces: iceberg_rest_tables of db.x lists both pages |
 | `test_nested_namespaces_iceberg_rest_scan_returns_the_five_rows` | nested namespaces: iceberg_rest_scan of db.x.events returns the five rows |

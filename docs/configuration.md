@@ -7,6 +7,7 @@ pgColumnar has two kinds of settings:
   them in `postgresql.conf`, for one session with `SET`, for one role, or for one
   database. A few need a special privilege or a specific time. Setting
   `pgcolumnar.enable_end_truncation`, `pgcolumnar.objstore_allowed_endpoints`,
+  `pgcolumnar.iceberg_rest_allow_local_metadata`,
   `pgcolumnar.iceberg_json_max_values` or
   `pgcolumnar.iceberg_json_max_containers` needs superuser. So do two internal
   settings for tests. You can set

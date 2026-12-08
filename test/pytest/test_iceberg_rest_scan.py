@@ -323,6 +323,16 @@ def irs(pgc_cluster):
                                               f"AS t(id bigint)",
                                    "named a local metadata-location", " naming the local location")
         r["local bare optin"] = scan(bcat, "db")
+        # An s3a:// location is remote: the reader maps it to s3://, so the local check
+        # must too. With the opt-in off it must reach the object-store path, where the
+        # vended endpoint is outside the allow-list (42501), never the local refusal (22023).
+        s3acat = start_fx("s3a", "--namespace", "db", "--table", "events", "--metadata-location",
+                          "s3a://pgc-rest-s3a/warehouse/events/metadata/v1.metadata.json",
+                          "--vend-key", "AKIDS3A", "--vend-secret", "s3asecret",
+                          "--vend-region", "us-east-1", "--vend-endpoint", "http://192.0.2.1:9000")
+        r["local s3a"] = _refusal(dsn, off + f"SELECT * FROM pgcolumnar.iceberg_rest_scan('{s3acat}','db','events') "
+                                             f"AS t(id bigint)",
+                                  "is not in pgcolumnar.objstore_allowed_endpoints", " by the endpoint allow-list")
         ncat = start_fx("nested", "--namespace", "db.x", "--table", "events", "--extra-table", "more",
                         "--extra-namespace", "db.x.y", "--extra-namespace", "aa",
                         "--namespace-separator", "%2E", "--page-size", "1")
@@ -848,6 +858,14 @@ def test_with_the_opt_in_a_schemeless_metadata_location_returns_the_five_rows(ir
         return
     expect.text(irs["local bare optin"], ROWS5,
                 "control: with the opt-in, a schemeless metadata-location returns the five rows (#2435)")
+
+
+def test_a_rest_catalogs_s3a_metadata_location_reaches_the_endpoint_allow_list(irs, expect):
+    if _declined(irs, expect):
+        return
+    expect.text(irs["local s3a"], "42501 by the endpoint allow-list",
+                "a REST catalog's s3a:// metadata-location reaches the endpoint allow-list, "
+                "not the local refusal (42501, #2435)")
 
 
 def test_nested_namespaces_iceberg_rest_namespaces_lists_every_level(irs, expect):

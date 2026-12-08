@@ -299,6 +299,18 @@ check "control: with the opt-in, a schemeless metadata-location returns the five
 	            ORDER BY id")" \
 	"$ROWS5"
 
+# An s3a:// location is remote: the reader maps it to s3:// before it opens
+# anything, so the local check must map it too. With the opt-in off it must
+# reach the object-store path, where the vended endpoint is outside the
+# allow-list (42501), and never the local refusal (22023).
+start_fx s3a --namespace db --table events --metadata-location "s3a://pgc-rest-s3a/warehouse/events/metadata/v1.metadata.json" \
+	--vend-key AKIDS3A --vend-secret s3asecret --vend-region us-east-1 --vend-endpoint http://192.0.2.1:9000
+S3ACAT="http://127.0.0.1:$FX_PORT"
+check "a REST catalog's s3a:// metadata-location reaches the endpoint allow-list, not the local refusal (42501, #2435)" \
+	"$(refusal_of "$OFF SELECT * FROM pgcolumnar.iceberg_rest_scan('$S3ACAT','db','events') AS t(id bigint)" \
+	   "is not in pgcolumnar.objstore_allowed_endpoints" " by the endpoint allow-list")" \
+	"42501 by the endpoint allow-list"
+
 # Nested namespaces. Like the Apache Iceberg 1.12 REST catalog, this fixture
 # advertises namespace-separator %2E and answers 400 to a %1F path. It lists
 # only the top level without ?parent=, and it pages every list one item at a
