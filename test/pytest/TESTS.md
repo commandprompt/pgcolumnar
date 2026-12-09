@@ -19673,8 +19673,10 @@ Mutants, on `592396b0` and `5c31bccc` (PG 18 cassert, 21 checks), after the merg
 | NORETAKEPIN | after the pin wait the tag is not taken again | 1, the pin-wait granted arm (`upd:ok`) |
 | RETAKEKS | the pin-wait retake takes KEY SHARE, not the caller's mode | 1, the pin-wait granted arm (`upd:ok`) |
 | XIDRETAKEKS | the xid-wait retake in `PgColumnarTupleLockLive` takes KEY SHARE | 1, the xid-wait granted arm (`upd:ok`) |
-| FOLLOWRETAKEX | the follow's retake takes an exclusive tag, not the caller's mode | 1, the follow granted arm (`nokey:55P03`) |
-| FOLLOWNORETAKE | the follow does not take the version's tag again | 1, the follow granted arm (`key:ok del:ok`) |
+| FOLLOWRETAKEX | the follow's retake takes an exclusive tag, not the caller's mode | 2, the follow granted arm (`nokey:55P03`) and the re-read arm (`L:40P01`: the exclusive tag deadlocks with the second writer) |
+| FOLLOWNORETAKE | the follow does not take the version's tag again | 2, the follow granted arm (`key:ok del:ok`) and the re-read arm (`w:timeout`: the second writer never waits on the locker) |
+
+On the same tree, jdatcmd's two mutants were written as follows. FOLLOWNOLIVE replaces the `pgcolumnar_follow_live` call with `TM_Ok` and no move onward. It reddens 5 checks: his three D2 arms, the DEF-2 FOR KEY SHARE arm and the documented N2 arm, which needs the follow to move on. INPROGRESSLAST reddens 2, the two D1 arms.
 
 A second writer could mark the version, pass its tag test and commit while the locker held no tag. That leaves no open mark, so after a retake the follow relies on D2's liveness check (`pgcolumnar_follow_live`), which every no-open-writer exit runs: the version is gone, or a committed non-key UPDATE moved it on and the follow continues (DEF-2), or the writer that made it aborted and the follow ends there (DEF-1). `5c31bccc` had its own check for this window, `pgcolumnar_version_gone`. The merge with the D2 fix removed it as redundant. No arm reaches the window: it lies between the locker's wake-up and its retake, and no hold point sits there.
 
