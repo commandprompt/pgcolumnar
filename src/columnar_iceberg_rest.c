@@ -44,6 +44,7 @@
 
 #include "funcapi.h"
 #include "columnar_iceberg.h"
+#include "columnar.h"
 #include "columnar_objstore.h"
 #include "columnar_iceberg_rest.h"
 
@@ -777,8 +778,8 @@ rest_error_model(const PgColumnarHttpResult *r, char **msg, char **type)
 		return;
 	PG_TRY();
 	{
-		doc = DatumGetJsonbP(DirectFunctionCall1(jsonb_in,
-												 CStringGetDatum(r->body)));
+		doc = PgColumnarIcebergParseJson(r->body, "REST catalog's error reply",
+										 NULL);
 	}
 	PG_CATCH();
 	{
@@ -837,7 +838,6 @@ rest_get_json(const char *catalog_uri, const char *resource_path,
 	char	   *emsg = NULL;
 	char	   *etype = NULL;
 	PgColumnarHttpResult r;
-	Datum		jd;
 
 	initStringInfo(&url);
 	appendStringInfoString(&url, catalog_uri);
@@ -893,8 +893,8 @@ rest_get_json(const char *catalog_uri, const char *resource_path,
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("iceberg: the REST catalog returned an empty %s", what)));
 
-	jd = DirectFunctionCall1(jsonb_in, CStringGetDatum(r.body));
-	return DatumGetJsonbP(jd);
+	what = psprintf("REST catalog's %s reply", what);
+	return PgColumnarIcebergParseJson(r.body, what, NULL);
 }
 
 /*
@@ -911,7 +911,6 @@ rest_post_form(const char *url, const char *body, const char *what)
 	const char *headers[2];
 	int			nheaders = 0;
 	PgColumnarHttpResult r;
-	Datum		jd;
 
 	headers[nheaders++] = "Accept: application/json";
 	headers[nheaders++] = "Content-Type: application/x-www-form-urlencoded";
@@ -936,8 +935,8 @@ rest_post_form(const char *url, const char *body, const char *what)
 				(errcode(ERRCODE_DATA_CORRUPTED),
 				 errmsg("iceberg: the REST catalog returned an empty OAuth2 %s", what)));
 
-	jd = DirectFunctionCall1(jsonb_in, CStringGetDatum(r.body));
-	return DatumGetJsonbP(jd);
+	what = psprintf("REST catalog's OAuth2 %s reply", what);
+	return PgColumnarIcebergParseJson(r.body, what, NULL);
 }
 
 /*
@@ -1360,7 +1359,22 @@ rest_scan(FunctionCallInfo fcinfo, bool ns_is_array,
 	 * A metadata-location is a URI. The reader's remote path handles s3:// and
 	 * http(s)://; a file:// location is a local path, and the local read path
 	 * opens a bare filename, so strip the scheme here.
+	 *
+	 * A LOCAL LOCATION IS THE CATALOG CHOOSING A SERVER FILE (#2435). Every
+	 * remote location a catalog hands back is held to the endpoint allow-list,
+	 * but a file:// one, or one with no scheme the object-store reads, named
+	 * any local path the caller may read: /etc/passwd's first token reached the
+	 * error message, and a bare name was read from PGDATA. So it is refused
+	 * unless pgcolumnar.iceberg_rest_allow_local_metadata is on.
 	 */
+	if (!PgColumnarPathIsRemote(PgColumnarS3Alias(loc)) &&
+		!pgcolumnar_iceberg_rest_allow_local_metadata)
+		ereport(ERROR,
+				(errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+				 errmsg("iceberg: the REST catalog named a local metadata-location for table \"%s\"",
+						table),
+				 errdetail("A REST scan reads a local metadata file only when pgcolumnar.iceberg_rest_allow_local_metadata is on."),
+				 errhint("A catalog that serves local tables is a test setup; a superuser can turn the setting on for it.")));
 	if (pg_strncasecmp(loc, "file://", 7) == 0)
 		loc += 7;
 	PgColumnarIcebergScanInto(loc, sel, tupdesc, rsinfo, cfg, "pgcolumnar.iceberg_rest_scan");

@@ -15,6 +15,7 @@
 #include "columnar_storage.h"
 #include "fmgr.h"
 #include "columnar_compat.h"
+#include "access/nbtxlog.h"
 #include "access/rmgr.h"
 #include "access/xlog.h"
 #include "access/xloginsert.h"
@@ -710,13 +711,71 @@ PgColumnarTruncateMainFork(Relation rel, BlockNumber newnblocks)
 }
 
 /*
+ * PgColumnarLogReuseConflict
+ *		WAL-log a snapshot-conflict horizon before a freed byte range of rel is
+ *		written again (#2440): before a rewrite reuses it, and before end
+ *		truncation drops it so that the next append lands there. freedXid is the
+ *		transaction that freed the range, the newest one when there are several.
+ *
+ *		Reuse waits only for the PRIMARY's horizon. A standby snapshot whose xmin
+ *		is at or before freedXid still sees the retired group's catalog row and
+ *		would read whatever bytes now occupy its range: other rows, or a decode
+ *		error. Recovery cancels such snapshots only on a record that carries a
+ *		horizon, as heap's prune records do, and this extension has no resource
+ *		manager of its own. So it borrows core's XLOG_BTREE_REUSE_PAGE, whose
+ *		redo is, in every supported major, only
+ *
+ *			if (InHotStandby)
+ *				ResolveRecoveryConflictWithSnapshotFullXid(horizon, ..., locator);
+ *
+ *		It touches no page and registers no block, so nothing that walks block
+ *		references sees it, logical decoding skips it, and a standby replays it
+ *		with core's redo whether or not it has this module loaded. Redo uses only
+ *		the locator's database; block is informational (pg_waldump).
+ *
+ *		The horizon is freedXid itself: a snapshot with xmin == freedXid still
+ *		sees the freeing transaction as running, so it must be cancelled too, and
+ *		ResolveRecoveryConflictWithSnapshot cancels every xmin at or before it.
+ *		free_space stores it as a full xid (#2445), as btree's safexid is, so it
+ *		goes into the record as it is and nothing is widened. 0, 1 and 2 are
+ *		frozen ranges, which no snapshot can still see: nothing is logged.
+ */
+void
+PgColumnarLogReuseConflict(Relation rel, FullTransactionId freedXid, BlockNumber block)
+{
+	xl_btree_reuse_page xlrec;
+
+	if (FullTransactionIdPrecedes(freedXid, FirstNormalFullTransactionId) ||
+		!XLogStandbyInfoActive() || !RelationNeedsWAL(rel))
+		return;
+
+	memset(&xlrec, 0, sizeof(xlrec));
+#if PG_VERSION_NUM >= 160000
+	xlrec.locator = COLUMNAR_SMGR_LOCATOR(RelationGetSmgr(rel));
+	xlrec.block = block;
+	xlrec.snapshotConflictHorizon = freedXid;
+	xlrec.isCatalogRel = false;
+#else
+	xlrec.node = COLUMNAR_SMGR_LOCATOR(RelationGetSmgr(rel));
+	xlrec.block = block;
+	xlrec.latestRemovedFullXid = freedXid;
+#endif
+
+	XLogBeginInsert();
+	XLogRegisterData((char *) &xlrec, SizeOfBtreeReusePage);
+	XLogInsert(RM_BTREE_ID, XLOG_BTREE_REUSE_PAGE);
+}
+
+/*
  * PgColumnarWriteLogicalData
  *		Write a contiguous logical byte range starting at a page-aligned
  *		logical offset, splitting it across the physical pages it maps to
  *		(spec 2.1). Blocks past the current end of the relation are extended;
  *		blocks below it are reused freed ranges (Phase F reclaim) and written in
- *		place. Reuse is only ever handed out for ranges no snapshot can still read
- *		(oldest-xmin gated), so overwriting the old contents is safe.
+ *		place. Reuse is only ever handed out for ranges no snapshot on the primary
+ *		can still read (oldest-xmin gated), and the caller has already WAL-logged
+ *		the range's conflict horizon for standby snapshots (PgColumnarLogReuseConflict),
+ *		so overwriting the old contents is safe.
  *
  *		The target block may be strictly BEYOND the current EOF (a gap) when the
  *		metapage highwater is ahead of the physical file -- this is the state left

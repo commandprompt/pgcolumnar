@@ -54,11 +54,11 @@
  * bound per storage the probe did not wait.
  * row_lock_table.sh pins this (I8).
  *
- * A conflict is a row whose COMMITTED group still EXISTS and whose bit is set. A
- * row whose group is gone (retired by a concurrent rewrite) is left to the
- * flush-time Phase F3b check in PgColumnarUpsertDeleteVector, which raises its own
- * "row group was compacted concurrently" error; it is also the read-your-writes
- * case for a row this transaction just inserted, which is not a conflict.
+ * A conflict is a row whose COMMITTED group still EXISTS and whose bit is set. In
+ * the batch, a row whose group is gone (retired by a concurrent rewrite) is left to
+ * the flush-time Phase F3b check in PgColumnarUpsertDeleteVector, which runs in the
+ * same flush and raises its own "row group was compacted concurrently" error. The
+ * per-row probe cannot leave it there: see PgColumnarSerializeRowNow (#2441).
  *
  * The loser gets one retryable serialization_failure at every isolation level,
  * matching a heap at REPEATABLE READ and what columnar already gave at
@@ -548,6 +548,16 @@ PgColumnarSerializeFlushRows(uint64 storageId, const uint64 *rows, int nrows)
  *		ONE GROUP, NOT THE LIST. The batch reads every group's committed mask; per
  *		row that would be O(groups). The covering group comes through the fetch
  *		path's memo, and only its delete vector is read.
+ *
+ *		A GROUP THAT IS GONE (#2441). When no group covers the row in the latest
+ *		state, a concurrent rewrite retired its group and committed: the row lives
+ *		on at a new number, and that copy holds the old version's unique key. Left
+ *		to the flush's Phase F3b check, the unique check of the new version met
+ *		that copy first and raised 23505. So raise F3b's 40001 here, as F3b would
+ *		at the flush: the two read the same latest snapshot with curcid advanced.
+ *		It is not a row this transaction wrote: both callers flush a buffered row
+ *		first (pgcolumnar_flush_if_buffered), and the advanced curcid shows a
+ *		group this transaction flushed, in this command or an earlier one.
  */
 void
 PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
@@ -560,6 +570,7 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 	Snapshot	meta;
 	NativeRowGroupMetadata *rg;
 	bool		deleted = false;
+	bool		retired;
 	MemoryContext tmp;
 	MemoryContext old;
 
@@ -610,6 +621,7 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 	PushActiveSnapshot(GetLatestSnapshot());
 	meta = PgColumnarCatalogSnapshot(GetActiveSnapshot());
 	rg = PgColumnarLookupRowGroup(storageId, meta, rowNumber);
+	retired = (rg == NULL);
 	if (rg != NULL)
 	{
 		List	   *maskList = PgColumnarReadDeleteVectorList(storageId,
@@ -633,6 +645,12 @@ PgColumnarSerializeRowNow(Relation rel, uint64 rowNumber)
 	MemoryContextSwitchTo(old);
 	MemoryContextDelete(tmp);
 
+	/* the same error the flush's Phase F3b check raises (#2441) */
+	if (retired)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("row group was compacted concurrently"),
+				 errhint("Retry the transaction.")));
 	if (deleted)
 		ereport(ERROR,
 				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
@@ -960,3 +978,288 @@ PgColumnarRowTagHolders(Relation rel, uint64 rowNumber, TransactionId **xids)
 	return count;
 }
 
+/* -------------------------------------------------------------------------
+ * UPDATE memos: an UPDATE racing a still-open rewrite (#2446)
+ *
+ * The case. A rewrite (compact_rewrite, recluster) has copied row 7 into a group
+ * of its own and retired row 7's group, and has not committed. A writer's UPDATE
+ * of row 7 reaches the row through its old group, which still exists in the
+ * committed state, so the per-row probe (PgColumnarSerializeRowNow) finds nothing.
+ * The new version's unique check then meets the rewrite's uncommitted copy of the
+ * key and waits for it. When the rewrite commits, the copy is a live duplicate and
+ * _bt_check_unique raised 23505, which applications treat as permanent. The flush's
+ * Phase F3b check would raise the retryable 40001 "row group was compacted
+ * concurrently" for the same statement, but the unique check comes first.
+ *
+ * The fix. Before it raises 23505, _bt_check_unique asks whether the writer's own
+ * new row is still live, with SnapshotSelf (nbtinsert.c, "look to see if the tuple
+ * we want to insert is itself now committed dead"). A deferrable unique
+ * constraint's recheck (constraint.c, unique_key_recheck) asks the same, first.
+ * Both reach the table AM's index fetch. There, for a row this transaction's
+ * UPDATE wrote, the old row's group is looked up in the latest committed state;
+ * if it is gone, a rewrite retired it and committed, and the fetch raises F3b's
+ * 40001 itself. That cannot turn a commit into an error: the old row is one this
+ * transaction deleted, and the flush's F3b check raises the same 40001 for a
+ * delete in a group that is gone. The writer's flush waits for the rewrite's
+ * group lock, so a group that exists when the flush passes stays.
+ *
+ * The memo. tuple_update records (new storage, new row) -> (old storage, old row).
+ * Keyed on the storage, not the relation: a TRUNCATE gives the table a new storage
+ * that numbers its rows from 1 again, so a relation key could match an unrelated
+ * row later in the transaction. A row moving to another partition is deleted in
+ * one storage and inserted in another, so its delete leaves a pending memo of the
+ * old row that the next insert of the same command completes with the new one.
+ *
+ * Why a set and not one memo. A non-deferrable unique index is checked right after
+ * each row's tuple_update, but a deferrable one is rechecked once the statement's
+ * last row is written (INITIALLY IMMEDIATE), so every row of the statement needs
+ * its memo. The set lives in TopTransactionContext and holds at most
+ * UPDATE_MEMO_MAX rows; it is emptied when a new top-level statement adds to it.
+ * The newest memo is also kept apart, so a non-deferrable check is covered even
+ * when the set is full. Past the bound a deferrable recheck answers 23505 as
+ * before. The lxid says whether the set's memory is still this transaction's:
+ * TopTransactionContext freed it when the last transaction ended.
+ *
+ * Only the index fetch consults the memos. tuple_satisfies_snapshot, which a
+ * foreign key check (ri_triggers.c) calls with SnapshotSelf, does not: that check
+ * must not fail for a row whose old group is gone, and the flush fails it anyway.
+ *
+ * The lookup runs, and the error is raised, with the index leaf locked. An ERROR
+ * releases LWLocks at abort, and the message names the relation from the relcache
+ * entry only (RelationGetRelationName), so building it reads no catalog. The
+ * group lookup reads row_group as the fetch already does at this point.
+ * ------------------------------------------------------------------------- */
+
+#define UPDATE_MEMO_MAX 65536
+
+typedef struct UpdateMemoKey
+{
+	uint64		storageId;		/* the new version's storage */
+	uint64		rowNumber;		/* and row number */
+} UpdateMemoKey;
+
+typedef struct UpdateMemo
+{
+	UpdateMemoKey key;
+	uint64		oldStorageId;	/* the row the UPDATE deleted */
+	uint64		oldRowNumber;
+} UpdateMemo;
+
+static HTAB *updateMemos = NULL;
+static LocalTransactionId updateMemosLxid = InvalidLocalTransactionId;
+static uint64 updateMemosStatement = 0;
+static UpdateMemo updateMemoNewest;
+static LocalTransactionId updateMemoNewestLxid = InvalidLocalTransactionId;
+static uint64 updateMemoStatement = 0;	/* top-level statements begun */
+
+/* a partition move's delete, waiting for its insert */
+static LocalTransactionId moveLxid = InvalidLocalTransactionId;
+static CommandId moveCid = InvalidCommandId;
+static SubTransactionId moveSubid = InvalidSubTransactionId;
+static uint64 moveStorageId = 0;
+static uint64 moveRowNumber = 0;
+
+/*
+ * PgColumnarUpdateMemoStatementStart
+ *		A top-level statement begins: the next memo starts a fresh set.
+ */
+void
+PgColumnarUpdateMemoStatementStart(void)
+{
+	updateMemoStatement++;
+}
+
+/*
+ * PgColumnarUpdateMemoNote
+ *		This transaction's UPDATE wrote (newStorage, newRow) as the new version of
+ *		(oldStorage, oldRow). Called only for a table with a unique index.
+ */
+void
+PgColumnarUpdateMemoNote(uint64 newStorageId, uint64 newRowNumber,
+						 uint64 oldStorageId, uint64 oldRowNumber)
+{
+	LocalTransactionId lxid = PGC_MY_LXID;
+	UpdateMemo *memo;
+	bool		found;
+
+	updateMemoNewest.key.storageId = newStorageId;
+	updateMemoNewest.key.rowNumber = newRowNumber;
+	updateMemoNewest.oldStorageId = oldStorageId;
+	updateMemoNewest.oldRowNumber = oldRowNumber;
+	updateMemoNewestLxid = lxid;
+
+	if (updateMemosLxid != lxid)
+		updateMemos = NULL;		/* freed with the last transaction's context */
+	else if (updateMemos != NULL && updateMemosStatement != updateMemoStatement)
+	{
+		hash_destroy(updateMemos);
+		updateMemos = NULL;
+	}
+	if (updateMemos == NULL)
+	{
+		HASHCTL		ctl;
+
+		memset(&ctl, 0, sizeof(ctl));
+		ctl.keysize = sizeof(UpdateMemoKey);
+		ctl.entrysize = sizeof(UpdateMemo);
+		ctl.hcxt = TopTransactionContext;
+		updateMemos = hash_create("pgcolumnar UPDATE memos", 64, &ctl,
+								  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+		updateMemosLxid = lxid;
+		updateMemosStatement = updateMemoStatement;
+	}
+
+	memo = (UpdateMemo *) hash_search(updateMemos, &updateMemoNewest.key,
+									  HASH_FIND, NULL);
+	if (memo == NULL)
+	{
+		if (hash_get_num_entries(updateMemos) >= UPDATE_MEMO_MAX)
+			return;
+		memo = (UpdateMemo *) hash_search(updateMemos, &updateMemoNewest.key,
+										  HASH_ENTER, &found);
+	}
+	memo->oldStorageId = oldStorageId;
+	memo->oldRowNumber = oldRowNumber;
+}
+
+/*
+ * PgColumnarUpdateMemoMoveDelete / PgColumnarUpdateMemoMoveInsert
+ *		A row moving to another partition: the delete in the source remembers the
+ *		old row, and the next insert of the same command, into the destination,
+ *		completes the memo. An insert of another command leaves it pending.
+ */
+void
+PgColumnarUpdateMemoMoveDelete(uint64 oldStorageId, uint64 oldRowNumber,
+							   CommandId cid)
+{
+	moveLxid = PGC_MY_LXID;
+	moveCid = cid;
+	moveSubid = GetCurrentSubTransactionId();
+	moveStorageId = oldStorageId;
+	moveRowNumber = oldRowNumber;
+}
+
+void
+PgColumnarUpdateMemoMoveInsert(Relation rel, uint64 newRowNumber, CommandId cid)
+{
+	if (moveLxid != PGC_MY_LXID || moveCid != cid)
+		return;
+	moveLxid = InvalidLocalTransactionId;
+	if (PgColumnarHasUniqueIndex(rel))
+		PgColumnarUpdateMemoNote(PgColumnarStorageId(rel), newRowNumber,
+								 moveStorageId, moveRowNumber);
+}
+
+/*
+ * PgColumnarUpdateMemoSubXactAbort
+ *		Subtransaction mySubid rolled back. If it, or a subtransaction inside it,
+ *		did the pending move's delete, that delete is gone, so the move is
+ *		forgotten. A subtransaction begun after the delete leaves it pending: a
+ *		BEFORE INSERT trigger on the destination runs between the delete and the
+ *		insert, and an EXCEPTION block in it rolls back only its own work.
+ *		Subtransaction ids only grow, so the delete's is at least mySubid exactly
+ *		when it ran inside mySubid. The completed memos need nothing: their new
+ *		rows are dead to SnapshotSelf now.
+ *
+ *		The command id alone already keeps a move whose delete rolled back from
+ *		matching: the next statement runs with a new one. This clears it anyway,
+ *		so that no stale move outlives its delete.
+ */
+void
+PgColumnarUpdateMemoSubXactAbort(SubTransactionId mySubid)
+{
+	if (moveSubid >= mySubid)
+		moveLxid = InvalidLocalTransactionId;
+}
+
+/*
+ * PgColumnarUpdateMemoXactEnd
+ *		The transaction ends, and TopTransactionContext takes the set with it.
+ *		Forget the pointer now: the lxid compare is a second guard only, since a
+ *		LocalTransactionId wraps in a long-lived session.
+ */
+void
+PgColumnarUpdateMemoXactEnd(void)
+{
+	updateMemos = NULL;
+	updateMemosLxid = InvalidLocalTransactionId;
+	updateMemoNewestLxid = InvalidLocalTransactionId;
+	moveLxid = InvalidLocalTransactionId;
+}
+
+/*
+ * update_memo_find
+ *		The old row of the new version (storageId, rowNumber), if this
+ *		transaction's UPDATE wrote it.
+ */
+static bool
+update_memo_find(Relation rel, uint64 rowNumber, uint64 *oldStorageId,
+				 uint64 *oldRowNumber)
+{
+	LocalTransactionId lxid = PGC_MY_LXID;
+	bool		haveSet = (updateMemos != NULL && updateMemosLxid == lxid);
+	UpdateMemoKey key;
+	UpdateMemo *memo;
+
+	if (updateMemoNewestLxid != lxid && !haveSet)
+		return false;			/* no UPDATE in this transaction: no metapage read */
+
+	key.storageId = PgColumnarStorageId(rel);
+	key.rowNumber = rowNumber;
+	if (updateMemoNewestLxid == lxid &&
+		updateMemoNewest.key.storageId == key.storageId &&
+		updateMemoNewest.key.rowNumber == key.rowNumber)
+	{
+		*oldStorageId = updateMemoNewest.oldStorageId;
+		*oldRowNumber = updateMemoNewest.oldRowNumber;
+		return true;
+	}
+	if (!haveSet)
+		return false;
+	memo = (UpdateMemo *) hash_search(updateMemos, &key, HASH_FIND, NULL);
+	if (memo == NULL)
+		return false;
+	*oldStorageId = memo->oldStorageId;
+	*oldRowNumber = memo->oldRowNumber;
+	return true;
+}
+
+/*
+ * PgColumnarUpdateMemoCheckSelf
+ *		The index fetch found row rowNumber of rel live under SnapshotSelf. If it
+ *		is the new version of a row this transaction's UPDATE deleted, and that
+ *		row's group is gone in the latest committed state, raise F3b's 40001.
+ */
+void
+PgColumnarUpdateMemoCheckSelf(Relation rel, uint64 rowNumber)
+{
+	uint64		oldStorageId;
+	uint64		oldRowNumber;
+	MemoryContext tmp;
+	MemoryContext old;
+	Snapshot	meta;
+	bool		retired;
+
+	if (!update_memo_find(rel, rowNumber, &oldStorageId, &oldRowNumber))
+		return;
+
+	tmp = AllocSetContextCreate(CurrentMemoryContext,
+								"pgcolumnar UPDATE memo check",
+								ALLOCSET_SMALL_SIZES);
+	old = MemoryContextSwitchTo(tmp);
+	PushActiveSnapshot(GetLatestSnapshot());
+	meta = PgColumnarCatalogSnapshot(GetActiveSnapshot());
+	retired = (PgColumnarLookupRowGroup(oldStorageId, meta, oldRowNumber) == NULL);
+	PopActiveSnapshot();
+	MemoryContextSwitchTo(old);
+	MemoryContextDelete(tmp);
+
+	/* the same error the flush's Phase F3b check raises (#2441) */
+	if (retired)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("row group was compacted concurrently"),
+				 errdetail("A concurrent rewrite of \"%s\" moved the row this statement updated and committed.",
+						   RelationGetRelationName(rel)),
+				 errhint("Retry the transaction.")));
+}

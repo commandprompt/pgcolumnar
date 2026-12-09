@@ -25,6 +25,14 @@ true until the next version shipped.
   endpoint allow-list. The token is never put in a URL, an error or a log line.
   Credentials are cached per backend and renewed 10 minutes before they expire.
   The object-store module's ABI is now 9.
+- Web identity credentials are now renewed before any request whose
+  credentials are about to expire, not only when an object is opened (#2123).
+  A long read or a multipart export no longer fails partway with
+  `ExpiredToken`. A renewal that fails while the credentials are still valid
+  raises a WARNING and tries again 30 seconds later. At the real expiry, it
+  fails the request with 28000. Cleanup after a cancelled export never calls
+  STS. An expiry already past is used without a renewal on every request, and
+  one more than 12 hours away is treated as 12 hours (#2420).
 - An `s3://` URL with a region and no endpoint reads from AWS at
   `https://s3.<region>.amazonaws.com`, or `.amazonaws.com.cn` for `cn-*` regions
   (#2123). Before, an endpoint was required. The region must look like one, or
@@ -1162,6 +1170,129 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- An `UPDATE` that reaches a row while a concurrent rewrite, such as
+  `compact_rewrite` or `recluster`, is still open fails with the retryable
+  `40001` (`row group was compacted concurrently`) once the rewrite commits, on a
+  table with a unique index (#2446). It raised `23505`: the new version's unique
+  check waited for the rewrite and then met its copy of the key. Deferrable
+  unique constraints and a row moving to another partition get the same `40001`.
+  A genuine duplicate still gets `23505`, except one whose other row the open
+  rewrite also moved, which gets `40001` and then `23505` on retry.
+- An insert into a columnar table with a unique index no longer waits, past
+  `lock_timeout` and any cancel, while `VACUUM FULL`, `CLUSTER`, `REINDEX` or
+  `LOCK TABLE` on `pgcolumnar.row_group`, `pgcolumnar.delete_vector` or their
+  primary keys holds or waits for its lock (#2447). The unique check reads those
+  catalogs while it holds the btree page's lock, and asked for their locks again
+  there, where interrupts are held off. It waited until the DDL ended, and every
+  other insert into that index page waited behind it. `CREATE UNIQUE INDEX
+  CONCURRENTLY` could wait the same way in its validation scan. A write now
+  takes those four locks before its first row and keeps them until its
+  transaction ends, so the wait happens there, as an ordinary lock wait. The
+  cost is that such DDL now waits for open writing transactions.
+- On PostgreSQL 17 and later, an `UPDATE` of a columnar table that has a foreign
+  key works (#2450). Every such `UPDATE` failed with `0A000` ("don't have
+  transaction information for this type of tuple"), even one that changed no key
+  column, and so did an `ON UPDATE CASCADE` from the parent. From 17, core asks
+  the old row whether this transaction inserted it, to decide whether to check
+  the key again, and the columnar row could not answer. It now answers from the
+  row's inserting transaction, subtransactions included, as heap does: a row this
+  transaction inserted is checked again when updated, and a row an earlier
+  transaction committed is checked only when its key changes. PostgreSQL 15 and
+  16 were not affected.
+- A freed byte range stays reusable, and end truncation still drops a freed tail,
+  after 2^31 transactions (#2445). `pgcolumnar.free_space.freed_xid` held the
+  freeing transaction's 32-bit ID, compared in circular order, and nothing froze
+  it: a columnar table's `relfrozenxid` is 0, so anti-wraparound VACUUM never
+  visits it. Once 2^31 transactions passed, the range read as freed in the
+  future, so a rewrite never reused it and the file grew, and a tail range made
+  `pgcolumnar.truncate()` return 0 for good. The column now holds the full
+  64-bit ID, and reuse and truncation test it with core's
+  `GlobalVisCheckRemovableFullXid`, as btree does for its deleted pages. The
+  standby conflict horizon (#2440) uses it unchanged. The upgrade from
+  1.0-alpha4 widens each stored ID against the current one, and a 32-bit value
+  that a build from before the 1.0-alpha5 tag wrote is widened the same way when
+  it is read, so its range is never reused early. The catalog does not change.
+- A hostile Iceberg table or REST catalog can no longer make one backend hold
+  many GB from KB of metadata (#2434). Each manifest's decoded entries are
+  freed when its entries have been handed on, so a manifest list naming one
+  manifest eight times costs what one listing does, not eight times. A deletion
+  vector whose data file the scan does not read is not decoded, and a vector
+  keeps only the positions below its data file's row count; one that names a
+  position more often than its file has rows is refused with XX001. Each Puffin
+  file is read and its footer parsed once per scan, not once per vector, which
+  made 4000 vectors in one file take 60 s. A delete file the snapshot lists more
+  than once is read once, at its largest sequence number, which leaves the
+  result unchanged; data files are still not de-duplicated. A metadata file, a
+  name mapping, a Puffin footer or a REST catalog reply holding more than
+  8,000,000 JSON values or 1,000,000 objects and arrays is refused with 54000
+  before it is parsed. The two limits are the new superuser settings
+  `pgcolumnar.iceberg_json_max_values` and
+  `pgcolumnar.iceberg_json_max_containers`, and the refusal's hint names the
+  one to raise: the defaults refuse a table with more than about 333,000
+  unexpired snapshots. Such a document used to inflate about 88 times as jsonb,
+  with no check for interrupts: 22 million empty arrays peaked at 5.6 GB, and
+  60 MB of zeros raised XX000. New suite `iceberg_hostile_metadata` and its
+  pytest twin measure each against a control.
+- `iceberg_rest_scan` no longer reads a local file a REST catalog names (#2435).
+  The catalog's `metadata-location` had its `file://` stripped and was read as a
+  server path, so a catalog could name any file the caller may read: a bare
+  name was read from the data directory, and the first token of a file that is
+  not JSON reached the error. A `file://` or schemeless location is now refused
+  with 22023 unless a superuser turns on the new setting
+  `pgcolumnar.iceberg_rest_allow_local_metadata`, which a catalog serving local
+  tables, such as a test setup, needs.
+- Parquet pages and Avro manifests no longer size a buffer from a length the
+  file states but cannot back, and GZIP, BROTLI and ZSTD pages can be
+  cancelled (#2433). A SNAPPY page's stream length was trusted before it was
+  compared with the page header: 110 bytes claiming 1 GiB reserved 1 GiB, and
+  a claim of 0xFFFFFFFF failed `XX000 invalid string enlargement request
+  size: -1`. Both are now refused as a corrupt page (XX001) before anything is
+  allocated, as is a page whose declared size is exactly 1 GiB, which failed
+  54000. A GZIP page whose output buffer could not be allocated leaked zlib's
+  state, about 4 kB a page for the life of the backend; zlib now allocates
+  through `palloc`. GZIP, BROTLI and ZSTD pages decoded in one call, so 1.6 kB
+  of BROTLI bought 2.5 s that a `statement_timeout` could not stop; they now
+  decode at most 4 MiB between interrupt checks, and the timeout lands within
+  about 10 ms. ZSTD decodes straight into the page's own buffer, so a frame's
+  stated window costs nothing: a 113-byte page stating a 2^27 window would
+  otherwise reserve 128 MiB per read. An Avro block's entry count sized and zeroed the entry array
+  before any entry decoded, so a 144-byte manifest claiming six million entries
+  reached 1 GB of memory and 6.5 million failed XX000. A block may now claim no
+  more entries than it has bytes left (XX001), a manifest of more entries than
+  one 1 GiB array holds is refused 54000, and the array doubles as entries
+  decode instead of growing by each block's count.
+  `test/codec_untrusted_sizes.sh` and its pytest twin.
+- A hot standby no longer reads other rows, or fails to decode a row group, when a
+  rewrite on the primary reuses the byte range of a group that an older standby
+  snapshot still sees (#2440). Freed space was reused once the primary's own
+  horizon had passed the freeing transaction, and nothing told the standby. A
+  rewrite that reuses a range, and an end truncation, now WAL-log the freeing
+  transaction as a snapshot-conflict horizon first, so the standby cancels an
+  older query with SQLSTATE 40001 after `max_standby_streaming_delay`, as it does
+  after a heap prune. With `hot_standby_feedback` on, reuse waits for the standby
+  instead and nothing is cancelled.
+- An `UPDATE` of a row whose row group a concurrent rewrite, such as
+  `compact_rewrite` or `recluster`, retired and committed fails with the
+  retryable `40001` (`row group was compacted concurrently`) on a table with a
+  unique index, as it does without one (#2441). It raised `23505`, which
+  applications treat as permanent: the new version's unique check met the
+  rewrite's copy of the key before the flush's check was reached. A rewrite still
+  open when the `UPDATE` reaches the row can still give `23505`.
+- An object-store endpoint that carries userinfo is refused without quoting it
+  (#2424). The refusal used to quote the endpoint, password included, so a
+  password in `AWS_ENDPOINT_URL`, the server's `endpoint` option or a catalog's
+  vended `s3.endpoint` reached any role that could read the table, and the
+  server log. The message now names where the endpoint came from instead.
+- Web identity's STS handling is stricter (#2420). The credentials come only
+  from the one `<Credentials>` element outside comments, CDATA and `<Error>`
+  elements, so a decoy block ahead of it is no longer used. A reply with no such
+  element, more than one, or a value given twice is refused with 28000. An STS
+  204 is refused naming its status, as other non-200 replies are, instead of
+  failing as a connection error: the object-store request path no longer reads
+  a body for a 204 or 304. A token file holding a NUL byte gets its own message
+  instead of "is empty". `AWS_STS_ENDPOINT` holding whitespace or a control
+  character, or carrying userinfo, is refused with 22023, and the message no
+  longer echoes the URL's password.
 - A remote export refused while its target is resolved no longer leaves about
   2 kB behind in `TopMemoryContext` for the life of the session (#2414). The
   object-store sink was allocated before its target was resolved. A refusal

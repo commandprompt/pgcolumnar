@@ -2464,6 +2464,12 @@ field-id projection and every delete rule apply unchanged. The catalog and
 authentication rules are those of `iceberg_rest_table_location` above, including
 the allow-list, the link-local refusal, and the environment bearer token.
 
+The metadata location must be remote, such as `s3://` or `https://` (#2435). A
+`file://` or schemeless location would let the catalog pick any server file
+the caller may read. So it is refused with SQLSTATE 22023, unless a superuser
+turns on `pgcolumnar.iceberg_rest_allow_local_metadata`. A test setup that
+serves local tables needs that.
+
 A catalog can vend storage credentials in its `loadTable` reply. The data,
 metadata, and delete files are then read with those credentials, not the server
 environment. Each file gets its own credential. For each file, the reader uses
@@ -3022,21 +3028,58 @@ with the credentials STS returns.
 - **STS.** The endpoint is `AWS_STS_ENDPOINT`, or `https://sts.<region>.amazonaws.com`
   for the read's region (`.amazonaws.com.cn` for `cn-*`). It must be `https`,
   because the reply carries credentials; an `http://` endpoint is refused with
-  28000. Add its host to `pgcolumnar.objstore_allowed_endpoints`, for example
+  28000. An endpoint holding a space or a control character is refused with
+  22023. So is one carrying userinfo (`user:password@`), and the message names
+  the variable, never the URL. Add its host to
+  `pgcolumnar.objstore_allowed_endpoints`, for example
   `sts.us-east-1.amazonaws.com`.
 - **The token.** It is sent only in the body of a `POST`, never in a URL. It
   appears in no error message and in no server log line. The file is read
   again each time STS is called, so a rotated token is used. The file must be a
   regular file, so a FIFO or a directory is refused at once with 28000. So is
-  an empty, unreadable or oversized file. The limit is 16 kB, not counting a
-  trailing newline.
+  an empty, unreadable or oversized file, or one holding a NUL byte. The limit
+  is 16 kB, not counting a trailing newline.
 - **Caching.** Each backend keeps the credentials and calls STS again 10 minutes
   before they expire. A reply with no expiry, or one that expires within 10
-  minutes, is used for one read only.
-- **Refusals.** An STS error is refused with 28000, naming its code. A reply over
-  64 kB is refused with 54000. A reply without a usable access key, secret or
-  session token is refused with 28000. An `AWS_ROLE_SESSION_NAME` outside STS's
-  pattern is refused with 22023.
+  minutes, is not kept for the next read.
+- **Renewal during a read or a write.** The expiry is checked before each
+  request is signed. So a long read or a multipart export renews its
+  credentials partway through. A request that has started is never signed
+  again.
+  - Within 10 minutes of the expiry, a request first tries to renew. If that
+    fails, it raises a WARNING that names the STS error, and goes on with the
+    current credentials, which are still valid. It tries again no sooner than
+    30 seconds later. A reply that expires within 10 minutes is also not
+    renewed again for 30 seconds.
+  - At or past the expiry, the renewal must succeed. If it fails, the request
+    fails with the error STS raised: 28000 for a refusal, and 08006 for an
+    STS that cannot be reached.
+  - Aborting an upload after a cancelled or failed export never calls STS, nor
+    does listing the uploads left open. Both sign with the cached credentials,
+    even inside the 10 minutes, or else with those of the upload being cleaned
+    up. With neither, they are refused with 28000. Deleting a failed parallel
+    export's finished files is not covered: each delete may call STS.
+  - A cancel or a `statement_timeout` during a renewal ends the request, with
+    57014. Only an STS refusal, an oversized reply or a connection failure is
+    downgraded to the WARNING above.
+  - A renewal assumes the role the read began with, without checking again
+    who may use it. A cursor opened by a superuser still renews after `SET ROLE`.
+  - An expiry that STS gives as already past, as a clock behind the server's
+    would, counts as no usable expiry. The credentials are used, and renewed no
+    more than once every 30 seconds.
+  - An expiry later than 12 hours away, the longest session STS issues, is
+    treated as 12 hours.
+- **Refusals.** An STS error, or any status other than 200, is refused with
+  28000, naming the status and any error code. A reply over 64 kB is refused
+  with 54000. A reply without a usable access key, secret or session token is
+  refused with 28000.
+- **The reply.** The credentials come from the one `<Credentials>` element that
+  is outside every comment, CDATA section and `<Error>` element, and only from
+  inside it. A reply with no such element or more than one, or with a value
+  given twice inside it, is refused with 28000. A value holding `&` or `<` is
+  refused, never decoded.
+- **The session name.** An `AWS_ROLE_SESSION_NAME` outside STS's pattern is
+  refused with 22023.
 
 `AWS_WEB_IDENTITY_TOKEN_FILE` and `AWS_STS_ENDPOINT` come only from the
 environment. No server, user mapping or table option names them, so no SQL role

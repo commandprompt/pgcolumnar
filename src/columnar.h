@@ -296,6 +296,7 @@ extern bool pgcolumnar_enable_bloom_filter;	/* bloom equality skipping (I7) */
 extern bool pgcolumnar_objstore_buffered;	/* chunk-granular remote reads (#393) */
 extern bool pgcolumnar_objstore_pin_reads;	/* pin remote reads to one version (#1866) */
 extern char *pgcolumnar_objstore_allowed_endpoints; /* #393 allow-list, SUSET */
+extern bool pgcolumnar_iceberg_rest_allow_local_metadata;	/* #2435, SUSET */
 extern int	pgcolumnar_objstore_part_size;	/* #394 remote multipart part size */
 /* pgcolumnar.objstore_s3_addressing (#621); an enum since #2091 */
 #define COLUMNAR_S3_ADDRESSING_PATH		0
@@ -1425,6 +1426,16 @@ extern TM_Result PgColumnarRowTagLock(Relation rel, uint64 rowNumber,
 									  LockWaitPolicy waitPolicy, bool *fresh);
 extern void PgColumnarRowTagRelease(Relation rel, uint64 rowNumber,
 									LockTupleMode mode);
+extern void PgColumnarUpdateMemoStatementStart(void);
+extern void PgColumnarUpdateMemoNote(uint64 newStorageId, uint64 newRowNumber,
+									 uint64 oldStorageId, uint64 oldRowNumber);
+extern void PgColumnarUpdateMemoMoveDelete(uint64 oldStorageId, uint64 oldRowNumber,
+										   CommandId cid);
+extern void PgColumnarUpdateMemoMoveInsert(Relation rel, uint64 newRowNumber,
+										   CommandId cid);
+extern void PgColumnarUpdateMemoSubXactAbort(SubTransactionId mySubid);
+extern void PgColumnarUpdateMemoXactEnd(void);
+extern void PgColumnarUpdateMemoCheckSelf(Relation rel, uint64 rowNumber);
 extern bool PgColumnarHasUniqueIndex(Relation rel);
 extern NativeRowGroupMetadata *PgColumnarLookupRowGroup(uint64 storageId,
 														 Snapshot metaSnapshot,

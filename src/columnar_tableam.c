@@ -90,6 +90,7 @@
 #include "utils/snapmgr.h"
 #include "utils/timestamp.h"
 #include "columnar_objstore.h"
+#include "columnar_iceberg.h"	/* the Iceberg JSON budget settings (#2434) */
 
 PG_MODULE_MAGIC;
 
@@ -112,6 +113,7 @@ bool		pgcolumnar_objstore_buffered = true;	/* #393 */
 bool		pgcolumnar_objstore_pin_reads = true;	/* #1866 */
 int			pgcolumnar_objstore_part_size = 0;	/* #394 remote part size */
 char	   *pgcolumnar_objstore_allowed_endpoints = NULL;	/* #393 allow-list */
+bool		pgcolumnar_iceberg_rest_allow_local_metadata = false;	/* #2435 */
 static char *pgcolumnar_objstore_debug_connect_to = NULL;	/* #2123 test hook */
 int			pgcolumnar_objstore_s3_addressing = COLUMNAR_S3_ADDRESSING_PATH;	/* #621, #2091 */
 bool		pgcolumnar_autovacuum = false;		/* #415 daemon master switch */
@@ -953,6 +955,22 @@ pgcolumnar_slot_row_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
 }
 
 /*
+ * The xmin of the row in slot, into *xmin: the one a write, a buffered fetch
+ * or pgcolumnar_tuple_satisfies_snapshot noted first, else the row's group's.
+ * False when neither is known.
+ */
+static bool
+pgcolumnar_slot_xmin(PgColumnarSlot *cslot, TransactionId *xmin)
+{
+	if (TransactionIdIsValid(cslot->xmin))
+	{
+		*xmin = cslot->xmin;
+		return true;
+	}
+	return pgcolumnar_slot_row_xmin(cslot, xmin);
+}
+
+/*
  * The system columns of a columnar row (#2101). Columnar keeps no
  * transaction id per row, but no transaction appends to another's row group,
  * so the group's xmin is the xmin of every row in it: pgcolumnar_slot_row_xmin.
@@ -973,12 +991,7 @@ pgcolumnar_slot_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 
 	if (attnum == MinTransactionIdAttributeNumber)
 	{
-		if (TransactionIdIsValid(cslot->xmin))
-		{
-			*isnull = false;
-			return TransactionIdGetDatum(cslot->xmin);
-		}
-		if (pgcolumnar_slot_row_xmin(cslot, &xmin))
+		if (pgcolumnar_slot_xmin(cslot, &xmin))
 		{
 			*isnull = false;
 			return TransactionIdGetDatum(xmin);
@@ -998,6 +1011,41 @@ pgcolumnar_slot_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 
 	return TTSOpsVirtual.getsysattr(slot, attnum, isnull);
 }
+
+#if PG_VERSION_NUM >= 170000
+/*
+ * Whether this transaction, or one of its subtransactions, inserted the row in
+ * slot (#2450). From 17, RI_FKey_fk_upd_check_required asks this of the old row
+ * of every UPDATE of a table with a foreign key: a row of this transaction's
+ * own is checked even when its key is unchanged, because the UPDATE makes the
+ * INSERT's own check skip it. 15 and 16 read xmin through getsysattr instead,
+ * so the answer comes from the same xmin, tested as heap's slot tests its raw
+ * xmin.
+ *
+ * In practice the answer is always the row group's xmin (#2451 review). The
+ * only caller's old row comes from GetTupleForTrigger, which fetches it into
+ * the trigger's old-row slot with pgcolumnar_tuple_fetch_row_version, and that
+ * clears the slot first. The fetch notes an xmin only for a row it takes from
+ * the write buffer, but pgcolumnar_tuple_update has already flushed a buffered
+ * old row (pgcolumnar_flush_if_buffered), so the fetch finds it in a group.
+ * The noted xmin is still read first, so that this answer and getsysattr's
+ * come from one place. The fetch also notes its scan, and the old row was
+ * flushed either before the statement's snapshot or by this transaction, so
+ * pgcolumnar_slot_row_xmin finds its group. The virtual slot's error below is
+ * therefore a guard, not a tested behaviour: no SQL is known to reach it, and
+ * it never answers for a row it cannot place.
+ */
+static bool
+pgcolumnar_slot_is_current_xact_tuple(TupleTableSlot *slot)
+{
+	TransactionId xmin;
+
+	Assert(!TTS_EMPTY(slot));
+	if (pgcolumnar_slot_xmin((PgColumnarSlot *) slot, &xmin))
+		return TransactionIdIsCurrentTransactionId(xmin);
+	return TTSOpsVirtual.is_current_xact_tuple(slot);
+}
+#endif
 
 static void
 pgcolumnar_slot_materialize(TupleTableSlot *slot)
@@ -1701,6 +1749,9 @@ pgcolumnar_tuple_insert(Relation rel, TupleTableSlot *slot, CommandId cid,
 	PgColumnarProjectionFanoutRow(rel, writeState, rowNumber, slot->tts_values,
 								slot->tts_isnull);
 	PgColumnarWriteStateAfterAppend(writeState);	/* #1403 review */
+
+	/* the insert half of a partition move completes the delete's memo (#2446) */
+	PgColumnarUpdateMemoMoveInsert(rel, rowNumber, cid);
 
 	/*
 	 * A new row makes its block not all-visible; clear any VM bit so an
@@ -2886,6 +2937,15 @@ pgcolumnar_index_fetch_tuple(struct IndexFetchTableData *scan, ItemPointer tid,
 	else
 		return false;
 
+	/*
+	 * The unique check's last question before it raises 23505, and a deferrable
+	 * constraint's recheck: is the writer's own new row still live? For the new
+	 * version of a row a concurrent rewrite moved and committed, answer with the
+	 * flush's 40001 instead (#2446). See PgColumnarUpdateMemoCheckSelf.
+	 */
+	if (snapshot != NULL && snapshot->snapshot_type == SNAPSHOT_SELF)
+		PgColumnarUpdateMemoCheckSelf(rel, rowNumber);
+
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
 	PgColumnarSlotNoteScan(slot, rel, snapshot);
@@ -3659,7 +3719,11 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 #else
 	if (changingPart)
 #endif
+	{
 		PgColumnarSerializeRowNow(rel, rowNumber);
+		/* the insert into the destination completes the memo (#2446) */
+		PgColumnarUpdateMemoMoveDelete(PgColumnarStorageId(rel), rowNumber, cid);
+	}
 
 	{
 #if PG_VERSION_NUM >= 190000
@@ -3714,6 +3778,7 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	int			nholders = 0;
 	bool		published;
 	bool		holders4d = true;
+	bool		hasUnique;
 
 	pgcolumnar_flush_if_buffered(rel, oldRowNumber);
 
@@ -3735,7 +3800,8 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	 * come before the flush that serializes the old row, so a loser waited on
 	 * the winner's key and failed with 23505. Serialize the old row first.
 	 */
-	if (PgColumnarHasUniqueIndex(rel))
+	hasUnique = PgColumnarHasUniqueIndex(rel);
+	if (hasUnique)
 		PgColumnarSerializeRowNow(rel, oldRowNumber);
 
 	/*
@@ -3831,6 +3897,17 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	PgColumnarProjectionFanoutRow(rel, writeState, rowNumber, slot->tts_values,
 								slot->tts_isnull);
 	PgColumnarWriteStateAfterAppend(writeState);	/* #1403 review */
+
+	/*
+	 * #2446: remember which row this new version replaced, for the unique
+	 * check's SnapshotSelf fetch of it (PgColumnarUpdateMemoCheckSelf).
+	 */
+	if (hasUnique)
+	{
+		uint64		storageId = PgColumnarStorageId(rel);
+
+		PgColumnarUpdateMemoNote(storageId, rowNumber, storageId, oldRowNumber);
+	}
 
 	/*
 	 * The new row version makes its block not all-visible, exactly as a plain
@@ -4819,6 +4896,12 @@ pgcolumnar_index_validate_scan(Relation table_rel, Relation index_rel,
 	PgColumnarFlushDeleteVectorForRelation(table_rel);
 
 	/*
+	 * Pass 2 inserts into the index, a unique one too, and the btree calls our
+	 * fetch under its leaf lock (#2447).
+	 */
+	PgColumnarLockIndexFetchCatalogs();
+
+	/*
 	 * Pass 1. Project to the index's own columns, as the build does (#413): the
 	 * reader needs at least one column, and these are the ones it may have
 	 * decoded already.
@@ -5665,6 +5748,9 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 */
 			PgColumnarGroupMemoReset(false);
 			PgColumnarSelfMemoReset(false);
+			/* PREPARE frees TopTransactionContext without the COMMIT arm below */
+			if (event == XACT_EVENT_PREPARE)
+				PgColumnarUpdateMemoXactEnd();
 			break;
 		case XACT_EVENT_COMMIT:
 		case XACT_EVENT_ABORT:
@@ -5683,6 +5769,7 @@ pgcolumnar_xact_callback(XactEvent event, void *arg)
 			 */
 			PgColumnarGroupMemoReset(false);
 			PgColumnarSelfMemoReset(false);
+			PgColumnarUpdateMemoXactEnd();
 			break;
 		default:
 			break;
@@ -5720,6 +5807,9 @@ pgcolumnar_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			 * (#2168).
 			 */
 			PgColumnarSelfMemoInvalidate();
+
+			/* a partition move's delete was rolled back with it (#2446) */
+			PgColumnarUpdateMemoSubXactAbort(mySubid);
 			break;
 		case SUBXACT_EVENT_COMMIT_SUB:
 			PgColumnarWriteStatePromoteSubXact(mySubid, parentSubid);
@@ -6003,6 +6093,10 @@ static void
 pgcolumnar_executor_start(QueryDesc *queryDesc, int eflags)
 {
 	ListCell   *lc;
+
+	/* a top-level statement: its UPDATEs start a new memo set (#2446) */
+	if (pgcolumnar_exec_depth == 0)
+		PgColumnarUpdateMemoStatementStart();
 
 	/* an entry that is not a table has no marks, whatever its relid */
 	foreach(lc, queryDesc->plannedstmt->rtable)
@@ -7962,6 +8056,9 @@ _PG_init(void)
 	PgColumnarSlotOps.copyslot = pgcolumnar_slot_copyslot;
 	PgColumnarSlotOps.copy_minimal_tuple = pgcolumnar_slot_copy_minimal_tuple;
 	PgColumnarSlotOps.getsysattr = pgcolumnar_slot_getsysattr;
+#if PG_VERSION_NUM >= 170000
+	PgColumnarSlotOps.is_current_xact_tuple = pgcolumnar_slot_is_current_xact_tuple;
+#endif
 
 	DefineCustomIntVariable("pgcolumnar.stripe_row_limit",
 							"Maximum number of rows per stripe.",
@@ -8452,6 +8549,23 @@ _PG_init(void)
 							   NULL, NULL, NULL);
 
 	/*
+	 * An Iceberg REST catalog's metadata-location names the file a REST scan
+	 * reads (#2435). A remote location is held to the endpoint allow-list
+	 * above; a local one (file:// or no scheme) would let the catalog choose
+	 * any server file the caller may read. So a REST scan refuses a local
+	 * metadata-location unless this is on: a catalog serving local tables is a
+	 * test setup. Superuser only, like the allow-list.
+	 */
+	DefineCustomBoolVariable("pgcolumnar.iceberg_rest_allow_local_metadata",
+							 "Lets an Iceberg REST catalog name a local metadata file.",
+							 "Off refuses a file:// or schemeless metadata-location from a REST catalog.",
+							 &pgcolumnar_iceberg_rest_allow_local_metadata,
+							 false,
+							 PGC_SUSET,
+							 0,
+							 NULL, NULL, NULL);
+
+	/*
 	 * S3 addressing style (#621), read by the object-store module via
 	 * GetConfigOption, which returns the option's name. "path" (the default)
 	 * sends s3://bucket/key to endpoint/bucket/key; "virtual" sends it to
@@ -8525,6 +8639,36 @@ _PG_init(void)
 							PGC_EXPORT_GROUP_BYTES_MAX,
 							1024, PGC_EXPORT_GROUP_BYTES_MAX,
 							PGC_USERSET,
+							0,
+							NULL, NULL, NULL);
+
+	/*
+	 * The JSON budget for Iceberg metadata, a Puffin footer and a REST catalog's
+	 * replies (#2434). See PgColumnarIcebergParseJson. Superuser-only: the
+	 * limit bounds the memory a table's writer or a catalog, neither of them
+	 * trusted, can make this backend spend building the document. The range
+	 * is 1000 to INT_MAX: INT_MAX lifts the budget, since a metadata file or
+	 * REST reply under its 64 MiB cap holds fewer than 34 million values.
+	 */
+	DefineCustomIntVariable("pgcolumnar.iceberg_json_max_values",
+							"Most JSON values an Iceberg metadata file, Puffin footer or REST catalog reply may hold.",
+							"A larger document is refused with 54000 before it is built. "
+							"Each unexpired snapshot adds about 21 values.",
+							&pgcolumnar_iceberg_json_max_values,
+							PGC_ICE_JSON_MAX_VALUES_DEFAULT,
+							1000, INT_MAX,
+							PGC_SUSET,
+							0,
+							NULL, NULL, NULL);
+
+	DefineCustomIntVariable("pgcolumnar.iceberg_json_max_containers",
+							"Most JSON objects and arrays an Iceberg metadata file, Puffin footer or REST catalog reply may hold.",
+							"A larger document is refused with 54000 before it is built. "
+							"Each unexpired snapshot adds about 3 objects and arrays.",
+							&pgcolumnar_iceberg_json_max_containers,
+							PGC_ICE_JSON_MAX_CONTAINERS_DEFAULT,
+							1000, INT_MAX,
+							PGC_SUSET,
 							0,
 							NULL, NULL, NULL);
 

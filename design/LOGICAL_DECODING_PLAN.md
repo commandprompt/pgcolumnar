@@ -55,8 +55,9 @@ So the record types that can produce logical changes are exactly the ones whose
 rmgr implements `rm_decode`.
 
 **Our data does not reach WAL as tuples.** Every byte of columnar data reaches
-WAL through `log_newpage` and `log_newpage_buffer` as full-page images, plus one
-`XLOG_SMGR_TRUNCATE`. `test/wal_envelope.sh` asserts that by source shape and
+WAL through `log_newpage` and `log_newpage_buffer` as full-page images, plus the
+`XLOG_SMGR_TRUNCATE` records and, since #2440, an `XLOG_BTREE_REUSE_PAGE` that
+carries only a snapshot-conflict horizon. `test/wal_envelope.sh` asserts that by source shape and
 exists to keep it true. A full-page image has no tuple structure and no decode
 path, so the row data is *in* the WAL stream and is not *reachable* from it.
 

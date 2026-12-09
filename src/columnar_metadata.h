@@ -35,11 +35,13 @@ extern void PgColumnarLockRewriteTurnstile(uint64 storageId);
 extern void PgColumnarRewriteTurnstileBeforeWrite(uint64 storageId, TimestampTz deadline);
 extern void PgColumnarRewriteTurnstileAtXactEnd(void);
 
-extern bool PgColumnarAllocateFreeSpace(uint64 storageId, uint64 dataLength,
-									  TransactionId oldestXmin, uint64 *fileOffset);
+extern bool PgColumnarAllocateFreeSpace(Relation dataRel, uint64 storageId,
+									  uint64 dataLength, uint64 *fileOffset,
+									  FullTransactionId *freedXid);
 
-extern bool PgColumnarTrailingFreeSpaceSafe(uint64 storageId, uint64 liveEnd,
-										  TransactionId oldestXmin);
+extern bool PgColumnarTrailingFreeSpaceSafe(Relation dataRel, uint64 storageId,
+										  uint64 liveEnd,
+										  FullTransactionId *newestFreedXid);
 
 extern void PgColumnarDeleteFreeSpaceAtOrAbove(uint64 storageId, uint64 liveEnd);
 
@@ -63,6 +65,7 @@ extern void PgColumnarRowLockRecordWrite(uint64 storageId, uint64 rowNumber,
 extern int	PgColumnarRowLockRecordRead(uint64 storageId, uint64 rowNumber,
 										Snapshot snapshot, TransactionId **xids);
 extern bool PgColumnarRowLockRecordAny(uint64 storageId, Snapshot snapshot);
+extern void PgColumnarLockIndexFetchCatalogs(void);
 
 extern void PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s);
 

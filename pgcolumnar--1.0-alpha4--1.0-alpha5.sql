@@ -3121,3 +3121,25 @@ CREATE FUNCTION pgcolumnar.row_lock_holder_usage(OUT relations_counted bigint,
 
 COMMENT ON FUNCTION pgcolumnar.row_lock_holder_usage()
 	IS 'the shared holder count: relations with a row-lock holder now, holders past the table, rows written without the row-lock test since start, and prepared transactions it keeps (#2095)';
+
+-- free_space.freed_xid becomes a FULL 64-bit xid (#2445). 1.0-alpha4 stored the
+-- 32-bit xid of the freeing transaction, compared in circular order, and nothing
+-- froze it, so a range freed 2^31 transactions ago read as being in the future:
+-- never reused, and in the tail it stopped end truncation for good. The column
+-- is already bigint, so the catalog does not change and a fresh install and an
+-- upgraded one stay identical. Only the stored values change.
+--
+-- Each normal value is widened to the newest full xid at or before the current
+-- one with the same low 32 bits: cur - ((cur - x) mod 2^32). That is exact for a
+-- range freed less than 2^32 transactions ago. A range already 2^31 to 2^32 old
+-- comes out old, which releases bytes that had leaked. One older than 2^32 comes
+-- out younger than it is, which only delays it until the horizon passes. In
+-- epoch 0 it changes nothing, as cur - x is below 2^32. 0, 1 and 2 stay as they
+-- are: as full xids they precede every real one, so they read as frozen. A value
+-- ahead of cur can only be in epoch 0 in a cluster moved backwards, and is left
+-- alone. pg_current_xact_id() gives this transaction an xid, which every stored
+-- value precedes.
+UPDATE pgcolumnar.free_space f
+   SET freed_xid = c.cur - ((c.cur - f.freed_xid) % 4294967296)
+  FROM (SELECT pg_current_xact_id()::text::bigint AS cur) c
+ WHERE f.freed_xid >= 3 AND f.freed_xid < 4294967296 AND f.freed_xid <= c.cur;

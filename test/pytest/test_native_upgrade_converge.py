@@ -489,3 +489,58 @@ def test_each_release_upgrades_to_a_fresh_catalog(pgc_cluster, staging, referenc
                     f"{from_} -> {target} converges to a fresh {target} catalog")
     finally:
         _admin(pgc_cluster, f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
+
+
+def test_the_alpha4_upgrade_widens_freed_xid_in_epoch_1(pgc_cluster, staging, expect):
+    """1.0-alpha4 stored free_space.freed_xid as the 32-bit xid; 1.0-alpha5 stores the full
+    64-bit one in the same bigint column, so only the values change (#2445). In epoch 0 the
+    two are the same number, so a private cluster is put into epoch 1 by pg_resetwal -e 1
+    before its first start. It installs 1.0-alpha4 and writes the rows that version would
+    have: the low 32 bits of two real epoch-1 xids, one from epoch 0 just before the
+    boundary, and 0, 1 and 2. After the upgrade each normal one must be its full xid, and
+    0, 1 and 2 must be unchanged."""
+    from pgc_cluster import Cluster, pick_port, _asroot
+
+    target, _ = _target_and_previous()
+    extdir, staged, _ = staging
+    assert extdir / "pgcolumnar--1.0-alpha4.sql" in staged, "1.0-alpha4 is not among the staged fixtures"
+    work = pathlib.Path(tempfile.mkdtemp(prefix="pgc-upgrade-epoch-"))
+    work.chmod(0o777)
+    c = None
+    try:
+        try:
+            port = pick_port(5)
+        except RuntimeError as exc:
+            expect.cannot_run("UNAVAILABLE_ENDPOINT", f"no free port for the epoch-1 cluster ({exc})",
+                              name="the 1.0-alpha4 upgrade widens each 32-bit freed_xid to its full xid in epoch 1, and keeps 0, 1 and 2")
+            return
+        (work / "d").mkdir()
+        c = Cluster(pgc_cluster.pg_config, "upgradeepoch", work / "d", port)
+        c.initdb()
+        with open(work / "d" / "postgresql.conf", "a") as fh:
+            fh.write("\nautovacuum=off\n")
+        _asroot(["pg_resetwal", "-e", "1", "-D", str(c.datadir)], c.bindir, c.datadir)
+        c.start()
+        dsn = c.dsn()
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("CREATE EXTENSION pgcolumnar VERSION '1.0-alpha4'")
+            x1 = conn.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+            x2 = conn.execute("SELECT pg_current_xact_id()::text").fetchone()[0]
+            conn.execute("INSERT INTO pgcolumnar.free_space VALUES"
+                         " (987654321, 8192, 8192, 0), (987654321, 16384, 8192, 1), (987654321, 24576, 8192, 2),"
+                         f" (987654321, 32768, 8192, {x1} % 4294967296), (987654321, 40960, 8192, {x2} % 4294967296),"
+                         " (987654321, 49152, 8192, 4294967000)")
+        expect.text(_one(dsn, "SELECT (pg_current_xact_id()::text::bigint >> 32) || '|' ||"
+                              " (SELECT extversion FROM pg_extension WHERE extname = 'pgcolumnar') || '|' ||"
+                              " (SELECT count(*) FILTER (WHERE freed_xid < 4294967296) FROM pgcolumnar.free_space)"),
+                    "1|1.0-alpha4|6",
+                    "premise: the epoch-1 cluster is in epoch 1, at 1.0-alpha4, with six 32-bit freed_xid rows")
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(f"ALTER EXTENSION pgcolumnar UPDATE TO '{target}'")
+        expect.text(_one(dsn, "SELECT string_agg(freed_xid::text, ',' ORDER BY file_offset) FROM pgcolumnar.free_space"),
+                    f"0,1,2,{x1},{x2},4294967000",
+                    "the 1.0-alpha4 upgrade widens each 32-bit freed_xid to its full xid in epoch 1, and keeps 0, 1 and 2")
+    finally:
+        if c is not None:
+            c.stop()
+        shutil.rmtree(work, ignore_errors=True)

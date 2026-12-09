@@ -81,6 +81,7 @@ SUITES=(
 	catalog_plan_index
 	catalog_scan_index
 	cluster_key_types
+	codec_untrusted_sizes
 	collation_change
 	column_extent
 	column_projection
@@ -134,6 +135,7 @@ SUITES=(
 	iceberg_fdw
 	iceberg_fdw_estimate
 	iceberg_fdw_projection
+	iceberg_hostile_metadata
 	iceberg_malformed
 	iceberg_name_mapping
 	iceberg_name_mapping_memory
@@ -240,6 +242,7 @@ SUITES=(
 	native_reclaim_cycles
 	native_reclaim_frag
 	native_reclaim_reconcile
+	native_reclaim_wraparound
 	native_recluster
 	native_repack
 	native_rewrite
@@ -283,6 +286,7 @@ SUITES=(
 	objstore_sink_refusal_leak
 	objstore_sink_write
 	objstore_stash_recovery
+	objstore_sts_renewal
 	objstore_tls_read
 	objstore_userinfo
 	objstore_web_identity
@@ -395,6 +399,7 @@ SUITES=(
 	ttl_expire
 	type_matrix
 	ungrouped_vector_agg
+	unique_check_catalog_lock
 	unique_conc
 	unique_lock_table
 	unlogged

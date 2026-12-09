@@ -408,7 +408,8 @@
 # restated by jdatcmd onto cb35705b: 950 + 6 (this branch's guard tests) = 956.
 # restated by jdatcmd onto 126bd43e: 956 + 3 (this branch's guard tests) = 959.
 # restated by jdatcmd onto 9c7c9980: 959 + 1 (this branch's guard tests) = 960.
-guard_tests 960
+# restated by jdatcmd onto a6ec02fa: 960 + 1 (this branch's guard tests) = 961.
+guard_tests 961
 
 # The complement: tests that need the driver and a throwaway cluster. Until #1016 these ran
 # in no CI job at all -- a quarter of the corpus, green when somebody ran them by hand and
@@ -3232,11 +3233,28 @@ guard_tests 960
 # restated by jdatcmd onto d5c8ec35: 9914 + 39 (this branch's tests) = 9953.
 # #2419 review (jdatcmd): 9953 + 4 (the not-a-regular-file, token-cap, region and role-key arms) = 9957.
 # restated by jdatcmd onto 9c7c9980: 9957 + 0 (this branch's tests) = 9957.
-# #2095 batch 1 and 2 (red tests): 9957 + 148 (test_row_locking 116, test_row_locking_conc 32) = 10105.
-# #2095 batch 3 (red tests): 10105 + 22 (test_row_locking_apply) = 10127.
-# #2095 batch 2 review: 10127 + 18 (test_row_locking +2, test_row_locking_conc +16) = 10145, by collection.
-# #2095 B4 follow-up: 10145 + 2 (the rolled-back key UPDATE arm, heap and pgcolumnar) = 10147.
-# #2095 review C5 and C6: 10147 + 3 (test_two_writers_usage, test_apply_premise_published, test_apply_no_error_heap_control) = 10150.
-# #2095 review N2 (jdatcmd): 10150 + 1 (the subscriber's replication-origin premise) = 10151.
-# #2095 step 4d: 10203 + 17 (test_row_lock_count) = 10220.
-cluster_tests 10220
+# restated by jdatcmd onto 39af2191: 9957 + 0 (this branch's tests) = 9957.
+# #2420 (OffgridwithJD), on c83a5ae0: 9957 + 10 (the extractor, status, token NUL, AWS_STS_ENDPOINT and catalog-UPDATE arms) = 9967.
+# #2423 review (jdatcmd): 9967 + 4 (the open-comment, extra-element, name-prefix and path-@ arms) = 9971.
+# #2424 (OffgridwithJD), restated onto 6a4020d3: 9971 + 2 (the endpoint-userinfo arms of objstore_region_endpoint and iceberg_rest_vended) = 9973.
+# restated by jdatcmd onto 519e907f: 9973 + 16 (this branch's tests) = 9989.
+# #2427 review (jdatcmd): 9989 + 12 (the timeout, unreachable-STS, retry, short-expiry, four uncached-cleanup, same-session, terminate, parallel and cursor-refusal arms) = 10001.
+# restated by jdatcmd onto 4dc163a9: 10001 + 0 (main's #2429 adds no test) = 10001.
+# #2427 second review (jdatcmd): 10001 + 3 (the oversized-reply, same-session sticky-cleanup and unreachable-STS-at-expiry arms) = 10004.
+# restated by jdatcmd onto 9afdd9b6: 10004 + 0 (main's #2430 adds no test) = 10004.
+# restated by jdatcmd onto d7845a48: 10004 + 0 (main's #2432 adds no test) = 10004.
+# #2441 (OffgridwithJD), restated onto aafd278e: 10004 + 17 (test_moved_row_conflict.py's UPDATE and DELETE of a moved row, 40 -> 57) = 10021.
+# #2436 (jdatcmd): 10021 + 1 (the failed-listing arm of objstore_sts_renewal) = 10022.
+# restated by jdatcmd onto a6ec02fa: 10022 + 0 (this branch's tests) = 10022.
+# restated by jdatcmd onto b259df4b: 10022 + 47 (this branch's tests) = 10069.
+# restated by jdatcmd onto 88e1678c: 10069 + 32 (this branch's tests) = 10101.
+# restated by jdatcmd onto 6f9a3d5b: 10101 + 5 (this branch's tests) = 10106.
+# restated by jdatcmd onto 16e2da71: 10106 + 20 (this branch's tests) = 10126.
+# restated by jdatcmd onto a374fba5: 10126 + 1 (this branch's tests) = 10127.
+# restated by jdatcmd onto 4566458c: 10127 + 6 (this branch's tests) = 10133.
+# restated by jdatcmd onto c91959b8: 10133 + 24 (this branch's tests) = 10157.
+# restated by jdatcmd onto 92ea3a5f: 10157 + 23 (this branch's tests) = 10180.
+# restated by jdatcmd onto 83a6d93c: 10180 + 0 (this branch's tests) = 10180.
+# restated by jdatcmd onto 7d17e877: 10180 + 0 (this branch's tests) = 10180.
+# restated by jdatcmd onto adb03d04: 10180 + 263 (this branch's tests) = 10443.
+cluster_tests 10443

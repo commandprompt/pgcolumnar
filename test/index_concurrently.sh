@@ -1006,10 +1006,16 @@ check_text "the partition indexes REINDEX TABLE CONCURRENTLY rebuilt answer as a
 # and the verb failed. If it took its snapshot after the build's validate transaction ended,
 # there was no cycle at all. So the verb's session sets deadlock_timeout far past the hold and
 # reads it back, and the first check requires the build to be still held once the verb waits.
+#
+# The build waits only for snapshots whose xmin is at or before its reference snapshot's. Any xid
+# assigned on the cluster between that snapshot and the verb's statement snapshot made the verb's
+# xmin newer, so the build never waited for it and there was no cycle (#2392, #2421). So the verb
+# runs in a transaction whose cursor took its snapshot before the build began.
 rwcic() {	# rwcic TABLE VERB_SQL -> held|verb waiting|still held|verb's deadlock_timeout|build|validity|verb|live rows before|after
 	local t="$1" tok before h1 w1 h2 dt
 	before="$(q "SELECT count(*) FROM $t")"
 	sess_open cic; sess_open rw
+	sess_run rw "BEGIN; DECLARE pin CURSOR FOR SELECT 1;"
 	sess_send cic "SET pgcolumnar.validate_hold_ms = 4000; CREATE INDEX CONCURRENTLY ${t}_i ON $t (k);"
 	tok="$(sess_mark cic)"
 	h1="$(held cic)"
@@ -1018,8 +1024,10 @@ rwcic() {	# rwcic TABLE VERB_SQL -> held|verb waiting|still held|verb's deadlock
 	sess_send rw "$2"
 	w1="$(waiting other rw)"
 	h2="$(held cic 1)"
+	# the verb's transaction ends first: a verb that did not wait would otherwise hold the build's wait
+	sess_send rw "COMMIT;"
+	sess_wait rw "$(sess_mark rw)" 1200 || echo "-- the verb did not finish on $t" >&2
 	sess_wait cic "$tok" 1200 || echo "-- the DDL did not finish on $t" >&2
-	sess_run rw "SELECT 1;"
 	echo "$h1|$w1|$h2|$dt|$(sess_err cic)|$(indexes_of "$t")|$(sess_err rw)|$before|$(q "SELECT count(*) FROM $t")"
 	sess_close cic; sess_close rw
 }

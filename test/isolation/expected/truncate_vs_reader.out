@@ -1,12 +1,13 @@
-Parsed test spec with 2 sessions
+Parsed test spec with 3 sessions
 
-starting permutation: w_delete r_begin r_read1 w_compact w_trunc_held r_read2 r_commit w_trunc_free
+starting permutation: w_delete q_wait r_begin r_pin w_compact w_groups w_trunc_held r_groups r_read r_commit q_wait w_trunc_free
 step w_delete: SET pgcolumnar.enable_end_truncation = on; DELETE FROM iso WHERE id > 2000;
+step q_wait: CALL iso_wait_quiet();
 step r_begin: BEGIN ISOLATION LEVEL REPEATABLE READ;
-step r_read1: SELECT count(*) FROM iso;
-count
------
- 2000
+step r_pin: SELECT x AS pinned FROM iso_pin;
+pinned
+------
+     1
 (1 row)
 
 step w_compact: SELECT pgcolumnar.compact('iso');
@@ -15,19 +16,58 @@ compact
       1
 (1 row)
 
+step w_groups: SELECT count(*) AS groups FROM pgcolumnar.row_group g JOIN pgcolumnar.storage s USING (storage_id) WHERE s.relation_oid = 'iso'::regclass;
+groups
+------
+     2
+(1 row)
+
 step w_trunc_held: SELECT (pgcolumnar.truncate('iso') > 0) AS reclaimed;
 reclaimed
 ---------
 f        
 (1 row)
 
-step r_read2: SELECT count(*) FROM iso;
-count
------
- 2000
+step r_groups: SELECT count(*) AS groups FROM pgcolumnar.row_group g JOIN pgcolumnar.storage s USING (storage_id) WHERE s.relation_oid = 'iso'::regclass;
+groups
+------
+     3
+(1 row)
+
+step r_read: SELECT count(*), sum(id), bool_and(v = md5(id::text)) AS intact FROM iso;
+count|    sum|intact
+-----+-------+------
+ 2000|2001000|t     
 (1 row)
 
 step r_commit: COMMIT;
+step q_wait: CALL iso_wait_quiet();
+step w_trunc_free: SELECT (pgcolumnar.truncate('iso') > 0) AS reclaimed;
+reclaimed
+---------
+t        
+(1 row)
+
+
+starting permutation: w_delete q_wait w_compact q_wait r_lock_begin w_trunc_held r_commit q_wait w_trunc_free
+step w_delete: SET pgcolumnar.enable_end_truncation = on; DELETE FROM iso WHERE id > 2000;
+step q_wait: CALL iso_wait_quiet();
+step w_compact: SELECT pgcolumnar.compact('iso');
+compact
+-------
+      1
+(1 row)
+
+step q_wait: CALL iso_wait_quiet();
+step r_lock_begin: BEGIN ISOLATION LEVEL READ COMMITTED; LOCK TABLE iso IN ACCESS SHARE MODE;
+step w_trunc_held: SELECT (pgcolumnar.truncate('iso') > 0) AS reclaimed;
+reclaimed
+---------
+f        
+(1 row)
+
+step r_commit: COMMIT;
+step q_wait: CALL iso_wait_quiet();
 step w_trunc_free: SELECT (pgcolumnar.truncate('iso') > 0) AS reclaimed;
 reclaimed
 ---------

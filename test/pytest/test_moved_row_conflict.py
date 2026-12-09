@@ -13,10 +13,14 @@ ONE THREAD ORDERS EVERY STEP: the racer's connection takes its snapshot, a secon
 moves the rows, and only then does the racer insert. The shell needs an advisory-lock gate for
 the same order; here it is the program order. ON A PRIVATE DATABASE, plus a private cluster
 for the wraparound arm.
+
+An UPDATE of a moved row on a table with a unique index fails with 40001, not 23505 (#2441):
+there the racer waits at a gate inside its statement, so a thread runs it.
 """
 import pathlib
 import shutil
 import tempfile
+import threading
 import time
 
 import psycopg
@@ -289,6 +293,302 @@ def _others(dsn, r):
         conn.execute("COMMIT")
 
 
+GATE = "(SELECT pg_advisory_lock_shared(2441)) IS NOT NULL"
+UPD7 = "UPDATE {t} SET v = v + 1 WHERE id = 7 AND " + GATE
+N4_PLAN = "SET pgcolumnar.enable_custom_scan = off SET enable_seqscan = off SET enable_bitmapscan = off"
+
+
+def _gated(dsn, waits, iso, racer_sql, between):
+    """The racer's statement takes its snapshot and waits at a gate INSIDE the statement (an
+    InitPlan taking a shared advisory lock the gate connection holds); each statement of
+    `between` runs on its own connection; then the gate opens. -> "ok" or the racer's
+    SQLSTATE. Appends to `waits` whether the racer was seen waiting at the gate. A thread
+    runs the racer, because the gate holds it inside one statement."""
+    gate = psycopg.connect(dsn, autocommit=True)
+    racer = psycopg.connect(dsn, autocommit=True)
+    out = {}
+
+    def run():
+        try:
+            racer.execute(f"BEGIN ISOLATION LEVEL {iso}")
+            racer.execute(racer_sql)
+            racer.execute("COMMIT")
+            out["got"] = "ok"
+        except psycopg.Error as exc:
+            racer.rollback()
+            out["got"] = exc.sqlstate or query_error(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
+
+    try:
+        gate.execute("SELECT pg_advisory_lock(2441)")
+        th = threading.Thread(target=run)
+        th.start()
+        waited = False
+        for _ in range(300):
+            if _one(dsn, "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted "
+                         f"AND pid = {racer.info.backend_pid}") == "1":
+                waited = True
+                break
+            time.sleep(0.1)
+        waits.append(waited)
+        for sql in between:
+            _run(dsn, sql)
+        gate.close()
+        th.join(60)
+        return out.get("got", "racer did not finish")
+    finally:
+        gate.close()
+        racer.close()
+
+
+def _txn_of(dsn, sqls):
+    """Run `sqls` on one connection in order. -> "ok" or the SQLSTATE of the first error."""
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        try:
+            for sql in sqls:
+                conn.execute(sql)
+            return "ok"
+        except psycopg.Error as exc:
+            return exc.sqlstate or query_error(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
+
+
+def _rowk(dsn, t, k):
+    return _one(dsn, f"SELECT count(*) || ':' || min(v) FROM {t} WHERE id = {k}")
+
+
+def _plain(dsn, t):
+    """fresh's rows under a non-unique index."""
+    _run(dsn, f"DROP TABLE IF EXISTS {t}", f"CREATE TABLE {t} (id int, v int) USING pgcolumnar",
+         f"CREATE INDEX ON {t} (id)", f"INSERT INTO {t} SELECT g, g FROM generate_series(1, 100) g",
+         f"DELETE FROM {t} WHERE id > 60")
+
+
+def _moved_writes(dsn, r):
+    """An UPDATE or DELETE of a row a concurrent rewrite moved (#2441), and the rows the
+    writer's own transaction wrote, which must not be mistaken for moved ones."""
+    waits = []
+    for iso in ("READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"):
+        t = "uu_" + iso.split()[0].lower()
+        _fresh(dsn, t, "pgcolumnar")
+        c0 = _one(dsn, f"SELECT ctid FROM {t} WHERE id = 7")
+        got = _gated(dsn, waits, iso, UPD7.format(t=t), [_rewrite_of("pgcolumnar", "compact", t)])
+        if iso == "REPEATABLE READ":
+            r["upd moved"] = ("moved" if c0 and _one(dsn, f"SELECT ctid FROM {t} WHERE id = 7") != c0
+                              else f"not moved: {c0}")
+        r[("upd", iso)] = f"{got}|{_rowk(dsn, t, 7)}"
+    _fresh(dsn, "uu_rl", "pgcolumnar")
+    r["upd recluster"] = (_gated(dsn, waits, "REPEATABLE READ", UPD7.format(t="uu_rl"),
+                                 [_rewrite_of("pgcolumnar", "recluster", "uu_rl")]) + "|" + _rowk(dsn, "uu_rl", 7))
+    _fresh(dsn, "ud", "pgcolumnar")
+    r["del unique"] = (_gated(dsn, waits, "REPEATABLE READ", "DELETE FROM ud WHERE id = 7 AND " + GATE,
+                              [_rewrite_of("pgcolumnar", "compact", "ud")]) + "|" + _rowk(dsn, "ud", 7))
+    _plain(dsn, "un")
+    r["upd plain"] = (_gated(dsn, waits, "REPEATABLE READ", UPD7.format(t="un"),
+                             [_rewrite_of("pgcolumnar", "compact", "un")]) + "|" + _rowk(dsn, "un", 7))
+    _run(dsn, "DROP TABLE IF EXISTS up",
+         "CREATE TABLE up (k int, id int, v int, PRIMARY KEY (k, id)) PARTITION BY LIST (k)",
+         "CREATE TABLE up1 PARTITION OF up FOR VALUES IN (1) USING pgcolumnar",
+         "CREATE TABLE up2 PARTITION OF up FOR VALUES IN (2) USING pgcolumnar",
+         "INSERT INTO up SELECT 1, g, g FROM generate_series(1, 100) g", "DELETE FROM up WHERE id > 60")
+    r["upd partition"] = (_gated(dsn, waits, "REPEATABLE READ", "UPDATE up SET k = 2 WHERE id = 7 AND " + GATE,
+                                 [_rewrite_of("pgcolumnar", "compact", "up1")])
+                          + "|" + _one(dsn, "SELECT string_agg(k || '/' || id, ',') FROM up WHERE id = 7"))
+    _fresh(dsn, "u0", "pgcolumnar")
+    r["upd no rewrite"] = (_gated(dsn, waits, "REPEATABLE READ", UPD7.format(t="u0"), ["SELECT 1"])
+                           + "|" + _rowk(dsn, "u0", 7))
+    r["gate waits"] = f"{sum(1 for w in waits if w)}/{len(waits)}"
+
+    _fresh(dsn, "n1", "pgcolumnar")
+    r["own insert"] = (_txn_of(dsn, ["BEGIN", "INSERT INTO n1 VALUES (500, 1)",
+                                     "UPDATE n1 SET v = 2 WHERE id = 500", "COMMIT"]) + "|" + _rowk(dsn, "n1", 500))
+    _fresh(dsn, "n2", "pgcolumnar")
+    r["own twice"] = (_txn_of(dsn, ["BEGIN", "UPDATE n2 SET v = v + 1 WHERE id = 7",
+                                    "UPDATE n2 SET v = v + 1 WHERE id = 7", "COMMIT"]) + "|" + _rowk(dsn, "n2", 7))
+    _fresh(dsn, "n3", "pgcolumnar")
+    r["own rewrite"] = (_txn_of(dsn, ["BEGIN", _rewrite_of("pgcolumnar", "compact", "n3"),
+                                      "UPDATE n3 SET v = v + 1 WHERE id = 7", "COMMIT"]) + "|" + _rowk(dsn, "n3", 7))
+    _fresh(dsn, "n4", "pgcolumnar")
+    # through an index scan, which reads the row from the INSERT's buffer: a scan's
+    # scan_begin would flush it first, and then the probe would not be the code that does
+    _run(dsn, "CREATE FUNCTION n4_bump() RETURNS trigger LANGUAGE plpgsql " + N4_PLAN + " AS $f$ "
+              "BEGIN UPDATE n4 SET v = v + 1000 WHERE id = NEW.id; RETURN NEW; END $f$",
+         "CREATE TRIGGER n4_bump AFTER INSERT ON n4 FOR EACH ROW WHEN (NEW.id = 600) EXECUTE FUNCTION n4_bump()")
+    with psycopg.connect(dsn, autocommit=True) as conn:
+        for g in ("pgcolumnar.enable_custom_scan", "enable_seqscan", "enable_bitmapscan"):
+            conn.execute(f"SET {g} = off")
+        plan = [row[0] for row in conn.execute("EXPLAIN (COSTS OFF) UPDATE n4 SET v = v + 1000 WHERE id = 600")]
+    r["trigger plan"] = str(sum(1 for line in plan if "Index Scan using n4_pkey" in line))
+    r["own trigger"] = _txn_of(dsn, ["INSERT INTO n4 VALUES (600, 1)"]) + "|" + _rowk(dsn, "n4", 600)
+    _fresh(dsn, "n5", "pgcolumnar")
+    r["own savepoint"] = (_txn_of(dsn, ["BEGIN", "SAVEPOINT s", "INSERT INTO n5 VALUES (700, 1)", "RELEASE s",
+                                        "UPDATE n5 SET v = 2 WHERE id = 700", "COMMIT"]) + "|" + _rowk(dsn, "n5", 700))
+    _fresh(dsn, "n6", "pgcolumnar")
+    _run(dsn, _rewrite_of("pgcolumnar", "compact", "n6"))
+    r["after commit"] = _txn_of(dsn, ["UPDATE n6 SET v = v + 1 WHERE id = 7"]) + "|" + _rowk(dsn, "n6", 7)
+
+
+def _oprw(dsn, waits, iso, verb, fin, t, wsql=None, pre=None, r_sql=None, info=None):
+    """#2446: R runs the rewrite in an open transaction and stays open; W's UPDATE of row 7
+    meets the rewrite's uncommitted copy of key 7 at its unique check and waits on R's
+    transaction; then R ends with `fin`. -> "W's outcome|row 7's count:min(v)". Appends to
+    `waits` whether W was seen blocked by R's session. A thread runs W. `r_sql` replaces R's
+    rewrite; `info["detail"]` receives the DETAIL of W's error, if any."""
+    _fresh(dsn, t, "pgcolumnar")
+    if pre:
+        _run(dsn, pre)
+    custom = wsql is not None
+    wsql = wsql or f"UPDATE {t} SET v = v + 1 WHERE id = 7"
+    rw = psycopg.connect(dsn, autocommit=True)
+    w = psycopg.connect(dsn, autocommit=True)
+    out = {}
+
+    def run():
+        try:
+            w.execute(f"BEGIN ISOLATION LEVEL {iso}")
+            w.execute(wsql)
+            w.execute("COMMIT")
+            out["got"] = "ok"
+        except psycopg.Error as exc:
+            w.rollback()
+            out["got"] = exc.sqlstate or query_error(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
+            if info is not None:
+                info["detail"] = exc.diag.message_detail
+
+    try:
+        rw.execute("BEGIN")
+        rw.execute(r_sql or _rewrite_of("pgcolumnar", verb, t))
+        xid = str(rw.execute("SELECT txid_current() % (2^32)::bigint").fetchone()[0])
+        th = threading.Thread(target=run)
+        th.start()
+        if custom:  # a writer that meets a committed key need not wait for R: let it finish, or block
+            for _ in range(300):
+                th.join(0.1)
+                if not th.is_alive() or _one(
+                        dsn, f"SELECT ({rw.info.backend_pid} = ANY (pg_blocking_pids({w.info.backend_pid})))::int") == "1":
+                    break
+            rw.execute(fin)
+            th.join(60)
+            return out.get("got", "writer did not finish") + "|" + _rowk(dsn, t, 7)
+        waited = False
+        for _ in range(300):
+            if xid and _one(dsn, f"SELECT ({rw.info.backend_pid} = ANY (pg_blocking_pids({w.info.backend_pid})))::int") == "1":
+                waited = True
+                break
+            time.sleep(0.1)
+        waits.append(waited)
+        rw.execute(fin)
+        th.join(60)
+        return out.get("got", "writer did not finish") + "|" + _rowk(dsn, t, 7)
+    finally:
+        rw.close()
+        w.close()
+
+
+def _open_rewrite(dsn, r):
+    """An UPDATE that reaches a row while the rewrite is still open (#2446)."""
+    waits = []
+    for verb in ("compact", "recluster"):
+        for iso in ("READ COMMITTED", "REPEATABLE READ"):
+            t = f"or{verb[0]}_{iso.split()[0].lower()}"
+            r[("open", verb, iso, "COMMIT")] = _oprw(dsn, waits, iso, verb, "COMMIT", t + "_c")
+            r[("open", verb, iso, "ROLLBACK")] = _oprw(dsn, waits, iso, verb, "ROLLBACK", t + "_r")
+    for iso in ("READ COMMITTED", "REPEATABLE READ"):
+        t = f"ord_{iso.split()[0].lower()}"
+        r[("open dup", iso)] = (_oprw(dsn, waits, iso, "compact", "COMMIT", t, f"UPDATE {t} SET id = 200 WHERE id = 7",
+                                      f"INSERT INTO {t} VALUES (200, 0)") + "|" + _rowk(dsn, t, 200))
+    _open_rewrite_more(dsn, waits, r)
+    r["open waits"] = f"{sum(1 for x in waits if x)}/{len(waits)}"
+
+
+def _deferrable(t, when):
+    return (f"DROP TABLE {t}; CREATE TABLE {t} (id int PRIMARY KEY DEFERRABLE INITIALLY {when}, v int) USING pgcolumnar;"
+            f" INSERT INTO {t} SELECT g, g FROM generate_series(1, 100) g; DELETE FROM {t} WHERE id > 60;")
+
+
+def _two_partitions(t, cols="id int PRIMARY KEY, v int", vals="g, g"):
+    """Rows 1-100 in {t}_a and 1001-1100 in {t}_b, each with its last 40 deleted."""
+    return (f"DROP TABLE {t}; CREATE TABLE {t} ({cols}) PARTITION BY RANGE (id);"
+            f" CREATE TABLE {t}_a PARTITION OF {t} FOR VALUES FROM (1) TO (1000) USING pgcolumnar;"
+            f" CREATE TABLE {t}_b PARTITION OF {t} FOR VALUES FROM (1000) TO (2000) USING pgcolumnar;"
+            f" INSERT INTO {t} SELECT {vals} FROM generate_series(1, 100) g;"
+            f" INSERT INTO {t} SELECT {vals} FROM generate_series(1001, 1100) g;"
+            f" DELETE FROM {t} WHERE id % 1000 > 60;")
+
+
+def _open_rewrite_more(dsn, waits, r):
+    """#2446's design review: deferrable unique constraints, a foreign key, a partition move,
+    the moved second key and a TRUNCATE in the same transaction."""
+    for iso in ("READ COMMITTED", "REPEATABLE READ"):
+        t = f"ori_{iso.split()[0].lower()}"
+        r[("open deferrable immediate", iso)] = (
+            _oprw(dsn, waits, iso, "compact", "COMMIT", t, f"UPDATE {t} SET v = v + 1 WHERE id IN (7, 8)",
+                  _deferrable(t, "IMMEDIATE")) + "|" + _rowk(dsn, t, 8))
+    r["open deferrable deferred"] = (
+        _oprw(dsn, waits, "READ COMMITTED", "compact", "COMMIT", "ord_def", "UPDATE ord_def SET v = v + 1 WHERE id IN (7, 8)",
+              _deferrable("ord_def", "DEFERRED")) + "|" + _rowk(dsn, "ord_def", 8))
+
+    # The foreign key's check runs on the insert half of a partition move, after an AFTER
+    # INSERT trigger that sorts before it has waited for R to commit. The trigger spins in
+    # plpgsql simple expressions: a PERFORM's executor end would flush the delete and raise
+    # 40001 before the foreign key check, hiding a hook in tuple_satisfies_snapshot.
+    info = {}
+    got = _oprw(dsn, waits, "READ COMMITTED", "compact", "COMMIT", "orf", "UPDATE orf SET id = 1500 WHERE id = 7",
+                "CREATE TABLE orf_p (pid int PRIMARY KEY); INSERT INTO orf_p VALUES (1); "
+                + _two_partitions("orf", "id int PRIMARY KEY, v int, pid int REFERENCES orf_p", "g, g, 1")
+                + " CREATE FUNCTION orf_wait() RETURNS trigger LANGUAGE plpgsql AS $f$"
+                  " BEGIN WHILE NOT pg_try_advisory_xact_lock_shared(2447) LOOP END LOOP; RETURN NULL; END $f$;"
+                  ' CREATE TRIGGER "A_wait" AFTER INSERT ON orf FOR EACH ROW EXECUTE FUNCTION orf_wait();',
+                "SELECT pg_advisory_xact_lock(2447); " + _rewrite_of("pgcolumnar", "compact", "orf_a") + "; "
+                + _rewrite_of("pgcolumnar", "compact", "orf_b"), info)
+    r["open fk"] = f"{got}|{0 if info.get('detail') is None else 1}|{_rowk(dsn, 'orf', 1500)}"
+
+    for iso in ("READ COMMITTED", "REPEATABLE READ"):
+        t = f"orp_{iso.split()[0].lower()}"
+        r[("open move", iso)] = (
+            _oprw(dsn, waits, iso, "compact", "COMMIT", t, f"UPDATE {t} SET id = 1007 WHERE id = 7", _two_partitions(t),
+                  _rewrite_of("pgcolumnar", "compact", f"{t}_a") + "; " + _rewrite_of("pgcolumnar", "compact", f"{t}_b"))
+            + "|" + _rowk(dsn, t, 1007))
+    # The same move with a BEFORE INSERT trigger on the destination that catches an error:
+    # its EXCEPTION block rolls back a subtransaction between the move's delete and its
+    # insert, which must not forget the pending move whose delete it didn't undo.
+    for iso in ("READ COMMITTED", "REPEATABLE READ"):
+        t = f"orx_{iso.split()[0].lower()}"
+        r[("open move catch", iso)] = (
+            _oprw(dsn, waits, iso, "compact", "COMMIT", t, f"UPDATE {t} SET id = 1007 WHERE id = 7",
+                  _two_partitions(t)
+                  + f" CREATE FUNCTION {t}_catch() RETURNS trigger LANGUAGE plpgsql AS $f$"
+                    " BEGIN BEGIN PERFORM 1 / 0; EXCEPTION WHEN division_by_zero THEN NULL; END; RETURN NEW; END $f$;"
+                    f" CREATE TRIGGER catch BEFORE INSERT ON {t}_b FOR EACH ROW EXECUTE FUNCTION {t}_catch();",
+                  _rewrite_of("pgcolumnar", "compact", f"{t}_a") + "; " + _rewrite_of("pgcolumnar", "compact", f"{t}_b"))
+            + "|" + _rowk(dsn, t, 1007))
+    for iso in ("READ COMMITTED", "REPEATABLE READ"):
+        t = f"orm_{iso.split()[0].lower()}"
+        r[("open second key", iso)] = (
+            _oprw(dsn, waits, iso, "compact", "COMMIT", t, f"UPDATE {t} SET id = 50 WHERE id = 7") + "|" + _rowk(dsn, t, 50))
+
+    # TRUNCATE gives the table a new storage, which numbers its rows from 1 again: the
+    # duplicate lands on the row number of the UPDATE's new version. No rewrite runs.
+    _fresh(dsn, "ort", "pgcolumnar")
+    r["truncate dup"] = _txn_of(dsn, [
+        "BEGIN",
+        "DO $$ DECLARE c tid; n bigint; BEGIN"
+        " UPDATE ort SET v = v + 1 WHERE id = 7;"
+        " SELECT ctid INTO c FROM ort WHERE id = 7;"
+        " n := (c::text::point)[0]::bigint * 291 + (c::text::point)[1]::bigint - 1;"
+        " IF pgcolumnar.row_tid(n) <> c THEN RAISE EXCEPTION 'row number of % not found', c USING ERRCODE = 'XX000'; END IF;"
+        " TRUNCATE ort;"
+        " INSERT INTO ort SELECT g, g FROM generate_series(1, n - 1) g UNION ALL SELECT 1, 0;"
+        " END $$",
+        "COMMIT"]) + "|" + _rowk(dsn, "ort", 7)
+
+    # The memo set lives in the transaction's memory: a session's next transaction starts its own.
+    _fresh(dsn, "orx", "pgcolumnar")
+    r["next transaction"] = "|".join([_txn_of(dsn, [
+        "BEGIN", "UPDATE orx SET v = v + 1 WHERE id = 7", "COMMIT",
+        "BEGIN", "UPDATE orx SET v = v + 1 WHERE id = 8", "COMMIT",
+        "UPDATE orx SET v = v + 1 WHERE id IN (9, 10)"]),
+        _rowk(dsn, "orx", 7), _rowk(dsn, "orx", 8), _rowk(dsn, "orx", 10)])
+
+
 def _wraparound(pgc_cluster, r):
     """A private cluster 32768 xids before the 32-bit xid wraps, as the shell's."""
     from pgc_cluster import Cluster, pick_port, _asroot
@@ -356,6 +656,8 @@ def mr(pgc_cluster):
         _kept_rows(dsn, r)
         _merge_small_groups(dsn, r)
         _others(dsn, r)
+        _moved_writes(dsn, r)
+        _open_rewrite(dsn, r)
         _wraparound(pgc_cluster, r)
         yield r
     finally:
@@ -496,6 +798,158 @@ def test_frozen_sources_skip(mr, expect):
 def test_deleted_after_rewrite_ends_as_heap(mr, expect):
     expect.text(mr[("deleted", "pgcolumnar")], mr[("deleted", "heap")],
                 "a row deleted after the rewrite: DO NOTHING ends as on heap")
+
+
+# ---- an UPDATE or DELETE of a row a concurrent rewrite moved (#2441) -----------------------
+
+def test_compact_rewrite_moved_row_seven(mr, expect):
+    expect.text(mr["upd moved"], "moved",
+                "premise (#2441): compact_rewrite moved row 7 of the unique-indexed table to a new row number")
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ", "SERIALIZABLE"])
+def test_update_of_a_moved_row_with_a_unique_index_fails_40001(mr, expect, iso):
+    expect.text(mr[("upd", iso)], "40001|1:7",
+                f"{iso}: an UPDATE of a row a concurrent compact_rewrite moved fails with 40001, not 23505, on a table with a unique index")
+
+
+def test_update_of_a_row_recluster_moved_with_a_unique_index_fails_40001(mr, expect):
+    expect.text(mr["upd recluster"], "40001|1:7",
+                "REPEATABLE READ: an UPDATE of a row a concurrent recluster moved fails with 40001, not 23505, on a table with a unique index")
+
+
+def test_delete_of_a_moved_row_with_a_unique_index_fails_40001(mr, expect):
+    expect.text(mr["del unique"], "40001|1:7",
+                "REPEATABLE READ: a DELETE of a row a concurrent compact_rewrite moved fails with 40001 on a table with a unique index")
+
+
+def test_update_of_a_moved_row_with_a_non_unique_index_fails_40001(mr, expect):
+    expect.text(mr["upd plain"], "40001|1:7",
+                "REPEATABLE READ: an UPDATE of a row a concurrent compact_rewrite moved fails with 40001 on a table with a non-unique index")
+
+
+def test_update_moving_a_moved_row_to_another_partition_fails_40001(mr, expect):
+    expect.text(mr["upd partition"], "40001|1/7",
+                "REPEATABLE READ: an UPDATE moving a row a concurrent compact_rewrite moved to another partition fails with 40001")
+
+
+def test_update_with_no_rewrite_while_it_waited_commits(mr, expect):
+    expect.text(mr["upd no rewrite"], "ok|1:8",
+                "REPEATABLE READ: with no rewrite while it waited, an UPDATE on a table with a unique index commits")
+
+
+def test_every_racing_writer_waited_at_its_gate(mr, expect):
+    expect.text(mr["gate waits"], "8/8",
+                "premise (#2441): each racing writer above waited at its gate, inside its statement, while the other session ran")
+
+
+def test_update_of_a_row_inserted_the_statement_before_commits(mr, expect):
+    expect.text(mr["own insert"], "ok|1:2",
+                "an UPDATE of a row its own transaction inserted in the statement before commits on a table with a unique index")
+
+
+def test_second_update_of_one_row_commits(mr, expect):
+    expect.text(mr["own twice"], "ok|1:9",
+                "a second UPDATE of one row in one transaction commits on a table with a unique index")
+
+
+def test_update_of_a_row_its_own_rewrite_moved_commits(mr, expect):
+    expect.text(mr["own rewrite"], "ok|1:8",
+                "an UPDATE of a row its own transaction's compact_rewrite moved commits on a table with a unique index")
+
+
+def test_trigger_update_reaches_its_row_through_an_index_scan(mr, expect):
+    expect.text(mr["trigger plan"], "1",
+                "premise (#2441): under the trigger function's settings, its UPDATE reaches the row through an index scan")
+
+
+def test_trigger_update_of_its_buffered_new_row_commits(mr, expect):
+    expect.text(mr["own trigger"], "ok|1:1001",
+                "an AFTER INSERT trigger's UPDATE of its own new row, still buffered, commits on a table with a unique index")
+
+
+def test_update_of_a_row_from_a_released_savepoint_commits(mr, expect):
+    expect.text(mr["own savepoint"], "ok|1:2",
+                "an UPDATE of a row inserted under a released savepoint commits on a table with a unique index")
+
+
+def test_update_after_a_committed_rewrite_updates_the_moved_row(mr, expect):
+    expect.text(mr["after commit"], "ok|1:8",
+                "READ COMMITTED: an UPDATE that starts after a concurrent compact_rewrite committed updates the moved row")
+
+
+# ---- an UPDATE that reaches a row while the rewrite is still open (#2446) ------------------
+
+OPEN_VERBS = [("compact", "compact_rewrite"), ("recluster", "recluster")]
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
+@pytest.mark.parametrize("verb,vn", OPEN_VERBS)
+def test_update_racing_an_open_rewrite_fails_40001_once_it_commits(mr, expect, verb, vn, iso):
+    expect.text(mr[("open", verb, iso, "COMMIT")], "40001|1:7",
+                f"{iso}: an UPDATE that reaches a row while a concurrent {vn} is still open fails with 40001, not 23505, once the rewrite commits, on a table with a unique index")
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
+@pytest.mark.parametrize("verb,vn", OPEN_VERBS)
+def test_update_waiting_on_an_open_rewrite_commits_once_it_rolls_back(mr, expect, verb, vn, iso):
+    expect.text(mr[("open", verb, iso, "ROLLBACK")], "ok|1:8",
+                f"{iso}: an UPDATE that waited on a still-open {vn} commits once the rewrite rolls back, on a table with a unique index")
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
+def test_genuine_duplicate_during_an_open_rewrite_fails_23505(mr, expect, iso):
+    expect.text(mr[("open dup", iso)], "23505|1:7|1:0",
+                f"{iso}: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 23505 while a concurrent compact_rewrite is open")
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
+def test_two_row_update_racing_an_open_rewrite_fails_40001_under_a_deferrable_immediate_unique(mr, expect, iso):
+    expect.text(mr[("open deferrable immediate", iso)], "40001|1:7|1:8",
+                f"{iso}: a two-row UPDATE whose rows a still-open compact_rewrite moved fails with 40001, not 23505, once the rewrite commits, under a DEFERRABLE INITIALLY IMMEDIATE unique constraint")
+
+
+def test_two_row_update_racing_an_open_rewrite_fails_40001_under_a_deferred_unique(mr, expect):
+    expect.text(mr["open deferrable deferred"], "40001|1:7|1:8",
+                "READ COMMITTED: a two-row UPDATE whose rows a still-open compact_rewrite moved fails with 40001, not 23505, once the rewrite commits, under a DEFERRABLE INITIALLY DEFERRED unique constraint")
+
+
+def test_foreign_key_check_does_not_raise_for_a_row_an_open_rewrite_moved(mr, expect):
+    expect.text(mr["open fk"], "40001|1:7|0|",
+                "READ COMMITTED: an UPDATE moving a referencing row whose group a still-open compact_rewrite moved fails with the flush's 40001, not with one from the foreign key check's liveness test")
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
+def test_partition_move_racing_an_open_rewrite_fails_40001(mr, expect, iso):
+    expect.text(mr[("open move", iso)], "40001|1:7|1:1007",
+                f"{iso}: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 40001, not 23505, once the rewrite commits")
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
+def test_partition_move_whose_destination_trigger_catches_an_error_fails_40001(mr, expect, iso):
+    expect.text(mr[("open move catch", iso)], "40001|1:7|1:1007",
+                f"{iso}: an UPDATE moving a row to another partition, both rewritten by a still-open compact_rewrite, fails with 40001, not 23505, when the destination's BEFORE INSERT trigger catches an error")
+
+
+@pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
+def test_moved_second_key_fails_40001(mr, expect, iso):
+    expect.text(mr[("open second key", iso)], "40001|1:7|1:50",
+                f"{iso}: an UPDATE that sets row 7's key to a key the still-open compact_rewrite also moved fails with 40001 once the rewrite commits (accepted, a retry gets 23505)")
+
+
+def test_duplicate_after_truncate_in_the_same_transaction_fails_23505(mr, expect):
+    expect.text(mr["truncate dup"], "23505|1:7",
+                "an INSERT of a duplicate key after an UPDATE and a TRUNCATE in the same transaction fails with 23505, its new row on the row number of the UPDATE's new version")
+
+
+def test_next_transaction_of_a_session_updating_a_unique_table_commits(mr, expect):
+    expect.text(mr["next transaction"], "ok|1:8|1:9|1:11",
+                "a session's second transaction that updates a row of a table with a unique index commits, as its first did")
+
+
+def test_every_update_waited_on_the_open_rewrite(mr, expect):
+    expect.text(mr["open waits"], "8/8",
+                "premise (#2446): each UPDATE above waited for the open rewrite's session before it ended")
 
 
 # ---- across the xid wraparound -------------------------------------------------------------

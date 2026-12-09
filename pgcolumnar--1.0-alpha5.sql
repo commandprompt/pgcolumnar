@@ -357,9 +357,12 @@ CREATE INDEX load_fingerprint_idx
  *
  * Freed logical byte ranges from retired row groups, available for reuse by a
  * later stripe reservation once no snapshot can still read them. file_offset is
- * page-aligned; freed_xid is the retiring transaction's id, and the range is
- * reusable only once the oldest-xmin horizon has passed it. Reuse makes online
- * compaction space-neutral instead of forever advancing the file highwater.
+ * page-aligned; freed_xid is the retiring transaction's FULL 64-bit xid (epoch
+ * and xid, as xid8 prints it), and the range is reusable only once the horizon
+ * has passed it. A full xid never wraps, so a range freed any number of
+ * transactions ago stays reusable without VACUUM ever visiting the table (#2445).
+ * 0, 1 and 2 read as frozen. Reuse makes online compaction space-neutral instead
+ * of forever advancing the file highwater.
  * ------------------------------------------------------------------------- */
 
 CREATE TABLE pgcolumnar.free_space (

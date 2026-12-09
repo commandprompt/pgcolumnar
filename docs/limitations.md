@@ -1065,7 +1065,20 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   took its lock. A writer can fail this way on main too. Two cases lead there.
   Its wait ended at `deadlock_timeout` first. Or it reused a plan without
   planning, a generic plan of a prepared statement or of PL/pgSQL, which skips
-  the wait.
+  the wait. An `UPDATE` of a table with a unique index gets this `40001` too
+  when the rewrite has committed before the `UPDATE` reaches the row (#2441).
+  Before, it got `23505`, a duplicate key the user never wrote: the new version's
+  unique check met the rewrite's copy of the row first. If the rewrite is still
+  open when the `UPDATE` reaches the row, the unique check waits for it. Once it
+  commits, the `UPDATE` gets the same `40001` (#2446). That holds under a
+  deferrable unique constraint, and for a row the `UPDATE` moves to another
+  partition. A deferrable constraint's recheck covers the first 65,536 rows one
+  statement updates. A row past those still gets `23505`.
+- An `UPDATE` that sets a row's key to the key of a committed row can get
+  `40001` rather than `23505`. That happens when an open rewrite moved both rows
+  (#2446). The unique check waits for the rewrite, and once it commits the
+  updated row's group is gone, so the `UPDATE` is told to retry. The retry gets
+  the `23505`.
 - Run each of `pgcolumnar.recluster` and `pgcolumnar.compact_rewrite` in its own
   transaction. The first verb keeps the storage-row lock until commit. A second
   verb in the same transaction then waits for a busy row group while it holds that
@@ -1094,6 +1107,18 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
   little longer than that timeout. With `lock_timeout` at 0, a worker waits as
   long as the other session holds the lock, and so does the statement. A serial
   flush would not wait at all.
+- A transaction that writes a columnar table holds `ACCESS SHARE` on
+  `pgcolumnar.row_group`, `pgcolumnar.delete_vector` and their primary keys until
+  it ends (#2447). Each `INSERT`, `COPY` and `UPDATE` takes them before its first
+  row, and so does the validation scan of `CREATE INDEX CONCURRENTLY`. A unique
+  index check reads those catalogs while it holds the btree page's lock, and it
+  must find the locks already held there. So `VACUUM FULL`, `CLUSTER`,
+  `REINDEX` or `LOCK TABLE` on one of them waits for open writing transactions.
+  DDL on a heap table waits for its users the same way. A write that starts
+  while such DDL holds its lock, or waits for it, waits at its start. There
+  `lock_timeout`, a cancel and the deadlock detector all reach it. Before, it
+  could wait inside the unique check, where none of them did, until the DDL
+  ended.
 
 ## Row locking
 
@@ -1556,6 +1581,15 @@ columnar table, unlogged or not (#2102).
   column names. After a restore, run `pgcolumnar.rebuild_projections()` to build
   the projections again from those declarations. A physical backup (`pg_basebackup`) copies the
   cluster bytewise and preserves them.
+- A query on a hot standby can be cancelled with SQLSTATE 40001,
+  `terminating connection due to conflict with recovery`, as a heap query can
+  after a prune (#2440). This happens when its snapshot is older than a rewrite on
+  the primary. A later rewrite, or the append after an end truncation, can write
+  into a row group's byte range that the old snapshot still sees. Recovery
+  first cancels that snapshot, after `max_standby_streaming_delay`. The snapshot
+  never reads the new bytes as if they were the old group. With
+  `hot_standby_feedback` on, the primary keeps the range until the standby's
+  snapshot ends, and nothing is cancelled.
 - Logical decoding reads the WAL records of heap tuples. Columnar data reaches
   WAL as full-page images, and those carry no tuple structure. Logical decoding
   therefore does not emit a change to a columnar table, and logical replication
@@ -2321,6 +2355,23 @@ table at its current snapshot. It has these limits:
   row. The memory is not bounded by `work_mem`: 10,000,000 position deletes need
   about 80 MB. A delete row that names no data file the scan reads costs nothing.
   So does one for a file that a `pgcolumnar_iceberg` foreign table prunes.
+  A delete file the snapshot lists more than once is read once (#2434).
+- A scan holds its deletion vectors in memory until it ends: 8 bytes for each
+  position below its data file's row count (#2434). A vector whose data file the
+  scan does not read is not decoded, and positions at or past the file's rows
+  are not kept. Each Puffin file is read once per scan, whole, up to the 64 MiB
+  metadata cap.
+- Each metadata file, name mapping, Puffin footer and REST catalog reply is
+  parsed whole as jsonb (#2434). So each costs memory in proportion to the JSON
+  values it holds. A document holding more than 8,000,000 values or
+  1,000,000 objects and arrays is refused with SQLSTATE 54000 before it is
+  parsed. A document under both limits can still cost a few hundred MB: 990,000
+  empty arrays cost about 250 MB. Each unexpired snapshot adds 3 objects and
+  arrays and 21 values to a metadata file that pyiceberg 0.12.0 writes. So the
+  defaults refuse a table with more than about 333,000 unexpired snapshots. A
+  superuser can raise `pgcolumnar.iceberg_json_max_containers` and
+  `pgcolumnar.iceberg_json_max_values` to read one; see the
+  [configuration reference](configuration.md#iceberg-metadata).
 - A struct, list or map column reads into a composite or array type (#2118),
   with at most one repeated level on any path. A list of lists, a list of maps
   or a map of lists is refused with SQLSTATE 0A000: a PostgreSQL array cannot
@@ -2385,12 +2436,30 @@ refusal has these limits:
 
 Web identity (#2123) covers `AssumeRoleWithWebIdentity` only. These limits apply:
 
-- The credentials' expiry is checked when each object is opened, not before each
-  request. Credentials that expire while one object is read or written, such as
-  during a long multipart export, are not refreshed for it.
+- A single request that outlasts its credentials is not renewed partway: S3
+  checks the signature when the request arrives. Renewal happens between
+  requests.
+- Aborting an upload after a cancelled export never calls STS, nor does listing
+  the uploads left open. Both sign with the cached credentials, or else with
+  those of the upload being cleaned up. If those have already expired, the
+  cleanup fails, and the incomplete upload stays until the bucket's lifecycle
+  rule removes it.
+- A failed parallel export deletes the files its workers finished. Each delete
+  opens a handle of its own, which calls STS when no credentials are cached.
+- A parallel export's dispatcher cleans up its workers' uploads with no upload of
+  its own. If it has no cached credentials, that cleanup is refused, and the
+  uploads stay until the lifecycle rule removes them.
+- Expiry times come from STS as UTC times, and are compared with the server's
+  clock. A server clock behind by more than the 10-minute margin renews too
+  late, so S3 can refuse requests with `ExpiredToken`. A clock ahead renews
+  early. If it is ahead by more than the credentials' lifetime, every expiry
+  looks past, and the credentials are renewed at most every 30 seconds.
 - Each backend calls STS for itself. An application that opens many short
   connections without a pooler makes one STS call per connection, and can reach
   STS's request rate limits.
+- A parallel export's workers are backends too. Each worker calls STS once, and
+  so does the dispatcher. A dispatcher whose credentials come within the 10-minute
+  margin during the export renews them, which is one more call.
 - The ISO partitions (`us-iso-*`, `us-isob-*`, `us-isof-*`, `eu-isoe-*`) and
   `eusc-*` have no derived STS endpoint. Set `AWS_STS_ENDPOINT` for them.
 - These sources are not supported:
