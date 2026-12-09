@@ -3259,4 +3259,5 @@ guard_tests 961
 # #2462 (OffgridwithJD): 10180 + 19 (test_fk_crosscheck.py, the twin of the new fk_crosscheck suite) = 10199.
 # #2462 review (jdatcmd, the moved-row arm): 10199 + 2 (test_fk_crosscheck.py, 19 -> 21) = 10201.
 # restated by jdatcmd onto a9dc962b: 10201 + 318 (this branch's tests) = 10519.
-cluster_tests 10519
+# #2095 step 5 review D1, D2: + 5 (test_row_lock_pin.py) = 10524.
+cluster_tests 10524

@@ -19592,7 +19592,7 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 
 ## 447. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
 
-The twin of `test/row_lock_pin.sh`, with the same 16 check names (#2095 step 5). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
+The twin of `test/row_lock_pin.sh`, with the same 21 check names (#2095 step 5). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
 
 `compact_rewrite`'s and `recluster`'s own pin arms are in `test_row_locking.py`, and the escalated storage's in `test_row_locking_conc.py`. This suite covers `merge_small_groups`, `expire` and the carried record. Two arms cover a follow to the new version of an open non-key UPDATE (step 5 review, B1). Once the writer has flushed, the follow pins that version's group, found with a dirty snapshot. While the writer still buffers it, the follow takes the storage pin. After each pin the follow checks its version, as the first row does (step 5 review, B2). Once the version's writer has committed, the latest snapshot must show it in a group. No group means a rewrite moved it before the pin, and the follow gets 40001. It also covers the order of the pin and the read, and of the pins and the group locks. Two arms check that lazy VACUUM needs no pin. One pauses a locker between its tag and its pin with the `pin` value of `pgcolumnar.row_lock_count_hold`.
 
@@ -19634,6 +19634,14 @@ The READ COMMITTED claim arm gives `groups:4->4`. OffgridwithJD's case cannot ar
 
 Step 5b's READ COMMITTED arm (#2095 step 6): a child INSERT's foreign-key check pauses before its pin. `compact_rewrite` moves the parent row meanwhile, and the INSERT gets 40001. It is documented, not fixed (`docs/limitations.md`, #2425), so no mutant aims at it. On main it cannot run: the hold setting does not exist there.
 
+Step 5 review D1 and D2 (OffgridwithJD, on `01aa0680`): five arms, red on the head before the fix in both harnesses, with the reviewer's values. Three D2 arms pause the locker at the follow's catalog read, before it tags the new version. A committed DELETE or key UPDATE then removes that version. Before the fix, FOR KEY SHARE was granted the removed row, and both child INSERTs left an orphan row. Two D1 arms make the writer's COMMIT wait for a synchronous standby that never connects. Before the fix, the follow gave 40001 where heap grants.
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| INPROGRESSLAST | `pgcolumnar_version_in_place` asks the clog before the procarray | 2, the two D1 arms |
+| FOLLOWNOLIVE | the follow grants a version with no open writer without the liveness check | 3, the three D2 arms |
+| LIVENOPROC | the liveness check reads a version whose writer is still in the procarray | 5, the two D1 arms and the three follow arms whose writer is open |
+
 ### Every test
 
 | test | what it holds |
@@ -19648,6 +19656,11 @@ Step 5b's READ COMMITTED arm (#2095 step 6): a child INSERT's foreign-key check 
 | `test_follow_pins_a_buffered_version` | a FOR KEY SHARE that followed a buffered new version takes the storage pin, so no rewrite runs and a DELETE waits |
 | `test_follow_checks_after_its_pin` | a follow paused before its pin while the writer commits and a rewrite moves the version gets 40001 |
 | `test_follow_two_hops` | a follow through a committed writer to an open writer's buffered version is granted |
+| `test_follow_gone_delete` | a FOR KEY SHARE whose follow reaches a version a committed DELETE removed returns no row |
+| `test_follow_gone_fk_delete` | a child INSERT whose foreign-key check reaches a version a committed DELETE removed fails with 23503, and leaves no orphan |
+| `test_follow_gone_fk_key_update` | the same after a committed key UPDATE fails with 40001, and leaves no orphan |
+| `test_follow_sync_standby` | a FOR KEY SHARE that follows a writer whose COMMIT waits for a synchronous standby is granted, as on heap |
+| `test_follow_sync_standby_fk` | a child INSERT whose foreign-key check follows that writer succeeds, as on heap |
 | `test_vacuum_claim` | lazy VACUUM retires a fully deleted group while a lock in another stands |
 | `test_pin_order` | a writer the rewrite waits for can still lock another row of the group |
 | `test_pin_first` | a locker paused before its pin while a rewrite moves the row gets 40001 |
