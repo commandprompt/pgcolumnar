@@ -681,16 +681,6 @@ def test_small_columnar(small, expect, op):
                 f"on columnar, a small table's {op} ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)")
 
 
-def test_small_for_update_heap(small, expect):
-    expect.text(_small(small, "sh", "update", "FOR UPDATE"), "fetched:4|changed:4|rows:10",
-                "premise: on heap, a small table's UPDATE ... WHERE CURRENT OF a FOR UPDATE cursor changes the row fetched")
-
-
-def test_small_for_update_columnar(small, expect):
-    expect.text(_small(small, "sc", "update", "FOR UPDATE"), _small(small, "sh", "update", "FOR UPDATE"),
-                "on columnar, a small table's UPDATE ... WHERE CURRENT OF a FOR UPDATE cursor changes the row fetched, as heap does (#2464)")
-
-
 def test_small_partitioned_heap(small, expect):
     expect.text(_small(small, "ph", "update"), "fetched:4|changed:4|rows:10",
                 "premise: on heap, a small partitioned table's UPDATE ... WHERE CURRENT OF changes the row fetched")

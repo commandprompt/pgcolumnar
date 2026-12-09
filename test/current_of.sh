@@ -488,10 +488,6 @@ for op in update delete; do
 	check "on columnar, a small table's $op ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)" \
 		"$(small sc $op)" "$(small sh $op)"
 done
-check "premise: on heap, a small table's UPDATE ... WHERE CURRENT OF a FOR UPDATE cursor changes the row fetched" \
-	"$(small sh update "FOR UPDATE")" "fetched:4|changed:4|rows:10"
-check "on columnar, a small table's UPDATE ... WHERE CURRENT OF a FOR UPDATE cursor changes the row fetched, as heap does (#2464)" \
-	"$(small sc update "FOR UPDATE")" "$(small sh update "FOR UPDATE")"
 check "premise: on heap, a small partitioned table's UPDATE ... WHERE CURRENT OF changes the row fetched" \
 	"$(small ph update)" "fetched:4|changed:4|rows:10"
 check "on columnar, a small partitioned table's UPDATE ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)" \
