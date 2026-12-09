@@ -3256,32 +3256,23 @@ pgcolumnar_moved_row_visible(Relation rel, uint64 rowNumber, Snapshot snapshot,
 }
 
 /*
- * pgcolumnar_tuple_satisfies_snapshot
- *		Can snapshot see the row the slot holds? (#2060)
- *
- *		This used to answer yes without looking. Core relies on the answer for
- *		INSERT ... ON CONFLICT DO NOTHING at REPEATABLE READ and SERIALIZABLE:
- *		when the snapshot cannot see the conflicting row, and another transaction
- *		inserted it, core raises a serialization failure. Answering yes skipped
- *		the row and committed instead.
- *
- *		The row is found by the slot's item pointer. A row still in this
- *		transaction's write buffer is visible: the transaction wrote it.
- *
- *		On a "no", the row group's xmin is kept in the slot, because core reads
- *		xmin next to decide whether the row is this transaction's own. When no
- *		row group holds the row, xmin stays invalid and getsysattr fails.
+ * pgcolumnar_row_satisfies_snapshot
+ *		Can snapshot see row rowNumber? The answer of tuple_satisfies_snapshot,
+ *		by row number, so the write paths can ask it of the crosscheck (#2462).
+ *		On a "no", *xmin is the xid that inserted the row: this transaction's for
+ *		a row it still buffers, else the row's group's, else invalid when no
+ *		group holds the row.
  */
 static bool
-pgcolumnar_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
-								  Snapshot snapshot)
+pgcolumnar_row_satisfies_snapshot(Relation rel, uint64 rowNumber, Snapshot snapshot,
+								TransactionId *xmin)
 {
-	uint64		rowNumber = PgColumnarItemPointerToRowNumber(&slot->tts_tid);
 	int			natts = RelationGetDescr(rel)->natts;
 	Datum	   *values;
 	bool	   *nulls;
 	bool		buffered;
 
+	*xmin = InvalidTransactionId;
 	if (PgColumnarRowIsLive(rel, snapshot, rowNumber))
 		return true;
 
@@ -3305,8 +3296,7 @@ pgcolumnar_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
 	{
 		pfree(values);
 		pfree(nulls);
-		if (slot->tts_ops == &PgColumnarSlotOps)
-			((PgColumnarSlot *) slot)->xmin = GetCurrentTransactionId();
+		*xmin = GetCurrentTransactionId();
 		return false;
 	}
 	pfree(values);
@@ -3327,11 +3317,74 @@ pgcolumnar_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
 		else
 			groupXmin = InvalidTransactionId;
 
-		if (slot->tts_ops == &PgColumnarSlotOps)
-			((PgColumnarSlot *) slot)->xmin = groupXmin;
+		*xmin = groupXmin;
 	}
 
 	return false;
+}
+
+/*
+ * pgcolumnar_tuple_satisfies_snapshot
+ *		Can snapshot see the row the slot holds? (#2060)
+ *
+ *		This used to answer yes without looking. Core relies on the answer for
+ *		INSERT ... ON CONFLICT DO NOTHING at REPEATABLE READ and SERIALIZABLE:
+ *		when the snapshot cannot see the conflicting row, and another transaction
+ *		inserted it, core raises a serialization failure. Answering yes skipped
+ *		the row and committed instead.
+ *
+ *		The row is found by the slot's item pointer. A row still in this
+ *		transaction's write buffer is visible: the transaction wrote it.
+ *
+ *		On a "no", the row group's xmin is kept in the slot, because core reads
+ *		xmin next to decide whether the row is this transaction's own. When no
+ *		row group holds the row, xmin stays invalid and getsysattr fails.
+ */
+static bool
+pgcolumnar_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
+								  Snapshot snapshot)
+{
+	TransactionId xmin;
+
+	if (pgcolumnar_row_satisfies_snapshot(rel,
+										PgColumnarItemPointerToRowNumber(&slot->tts_tid),
+										snapshot, &xmin))
+		return true;
+	if (slot->tts_ops == &PgColumnarSlotOps)
+		((PgColumnarSlot *) slot)->xmin = xmin;
+	return false;
+}
+
+/*
+ * pgcolumnar_crosscheck_refuses
+ *		A foreign-key action at REPEATABLE READ or SERIALIZABLE finds its rows at
+ *		the latest snapshot and passes the transaction snapshot as crosscheck
+ *		(#2462). A row the crosscheck cannot see was committed after the
+ *		transaction began, and changing it would change a row the transaction
+ *		never saw. heap_delete and heap_update return TM_Updated for it, before
+ *		they change anything, and the executor raises 40001. So does this, and
+ *		the callers ask it before any delete mark, new version or lock.
+ *
+ *		tmfd as heap fills it: ctid the row's own tid (it was not updated
+ *		anywhere), xmax the row's update xid, which for a row no one changed is
+ *		invalid, and cmax invalid.
+ */
+static bool
+pgcolumnar_crosscheck_refuses(Relation rel, ItemPointer tid, Snapshot crosscheck,
+							TM_FailureData *tmfd)
+{
+	TransactionId xmin;
+
+	if (crosscheck == InvalidSnapshot)
+		return false;
+	if (pgcolumnar_row_satisfies_snapshot(rel, PgColumnarItemPointerToRowNumber(tid),
+										crosscheck, &xmin))
+		return false;
+
+	ItemPointerCopy(tid, &tmfd->ctid);
+	tmfd->xmax = InvalidTransactionId;
+	tmfd->cmax = InvalidCommandId;
+	return true;
 }
 
 /*
@@ -3802,6 +3855,10 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 	if (PgColumnarRowWriteConflict(rel, tid, cid, wait, tmfd, &conflict))
 		return conflict;
 
+	/* #2462: a row the crosscheck cannot see is not deleted */
+	if (pgcolumnar_crosscheck_refuses(rel, tid, crosscheck, tmfd))
+		return TM_Updated;
+
 	/*
 	 * A row moving to another partition is deleted here and inserted there, and
 	 * the insert reaches the destination's unique check before this delete is
@@ -3887,6 +3944,13 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	{
 		*lockmode = LockTupleExclusive;
 		return conflict;
+	}
+
+	/* #2462: a row the crosscheck cannot see is not updated */
+	if (pgcolumnar_crosscheck_refuses(rel, otid, crosscheck, tmfd))
+	{
+		*lockmode = LockTupleExclusive;
+		return TM_Updated;
 	}
 
 	/*

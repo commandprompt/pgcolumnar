@@ -1195,6 +1195,13 @@ true until the next version shipped.
   retires it. Before, expire retired the group and the row was gone while the
   lock still stood. `compact_rewrite`, `recluster` and `merge_small_groups` skip
   such a group the same way.
+- A foreign-key action at REPEATABLE READ or SERIALIZABLE (`ON DELETE CASCADE`,
+  `ON DELETE SET NULL`, `ON UPDATE CASCADE`) into a columnar child table
+  fails with the retryable `40001` when it reaches a child row committed after
+  the transaction began, as on heap (#2462). It changed that row and committed:
+  a CASCADE deleted a row the transaction's snapshot never contained.
+  `tuple_delete` and `tuple_update` now check the row against the crosscheck
+  snapshot core passes, before they write anything. READ COMMITTED is unchanged.
 - An `UPDATE` that reaches a row while a concurrent rewrite, such as
   `compact_rewrite` or `recluster`, is still open fails with the retryable
   `40001` (`row group was compacted concurrently`) once the rewrite commits, on a

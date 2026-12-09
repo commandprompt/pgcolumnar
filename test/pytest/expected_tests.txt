@@ -3256,19 +3256,7 @@ guard_tests 961
 # restated by jdatcmd onto 92ea3a5f: 10157 + 23 (this branch's tests) = 10180.
 # restated by jdatcmd onto 83a6d93c: 10180 + 0 (this branch's tests) = 10180.
 # restated by jdatcmd onto 7d17e877: 10180 + 0 (this branch's tests) = 10180.
-# restated by jdatcmd onto adb03d04: 10180 + 263 (this branch's tests) = 10443.
-# #2095 step 4d review: 10443 + 2 (test_release_savepoint, test_prepared_cycles) = 10445.
-# #2095 step 5: 10445 + 15 (test_row_lock_pin.py) = 10460.
-# #2095 step 6: + 10 (five arms in test_row_locking.py, heap and pgcolumnar) = 10470.
-# #2095 step 6: + 4 (the two flushed-mark waits in test_row_locking_conc.py, heap and pgcolumnar) = 10474.
-# #2095 step 6: + 2 (test_system_columns.py: two tripwires become four xmax checks) = 10476.
-# #2095 step 6: + 4 (two item 3 arms in test_row_locking.py, heap and pgcolumnar) = 10480.
-# #2095 step 6: + 2 (the RR upsert after a concurrent INSERT, test_row_locking.py) = 10482.
-# #2095 step 6: + 8 (four G5 arms in test_row_locking.py, heap and pgcolumnar) = 10490.
-# #2095 step 6: + 2 (the self-join arm with a logging trigger, test_row_locking.py) = 10492.
-# #2095 step 6: + 2 (G4 conflict detection, test_row_locking_apply.py) = 10494.
-# #2095 step 6: + 2 (5b at REPEATABLE READ, test_row_locking.py) + 1 (5b at READ COMMITTED, test_row_lock_pin.py) = 10497.
-# #2095 step 6: + 4 (FOR UPDATE cursors in test_current_of.py, two shapes, heap and pgcolumnar) = 10501.
-# #2095 step 6 item 4: - 5 (test_logical_subscriber.py: the refusal's 11 tests become 6 that check the apply and the locks, 22 -> 17) = 10496.
-# #2095 step 6 G1: + 2 (the columnar-to-columnar cascade at REPEATABLE READ, test_row_locking.py) = 10498.
-cluster_tests 10498
+# #2462 (OffgridwithJD): 10180 + 19 (test_fk_crosscheck.py, the twin of the new fk_crosscheck suite) = 10199.
+# #2462 review (jdatcmd, the moved-row arm): 10199 + 2 (test_fk_crosscheck.py, 19 -> 21) = 10201.
+# restated by jdatcmd onto a9dc962b: 10201 + 318 (this branch's tests) = 10519.
+cluster_tests 10519

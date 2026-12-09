@@ -487,11 +487,12 @@ behaviour, the source of that number is named.
 - [439. test_iceberg_hostile_metadata.py: what a hostile Iceberg table or REST catalog costs is bounded by what the scan reads](#439-test_iceberg_hostile_metadatapy-what-a-hostile-iceberg-table-or-rest-catalog-costs-is-bounded-by-what-the-scan-reads)
 - [440. test_native_reclaim_wraparound.py: a range freed 2^31 transactions ago is reused and truncated](#440-test_native_reclaim_wraparoundpy-a-range-freed-231-transactions-ago-is-reused-and-truncated)
 - [441. test_unique_check_catalog_lock.py: no unique index insert waits on a catalog lock under the btree leaf lock](#441-test_unique_check_catalog_lockpy-no-unique-index-insert-waits-on-a-catalog-lock-under-the-btree-leaf-lock)
-- [442. test_row_locking.py: row locks on a columnar table give heap's results](#442-test_row_lockingpy-row-locks-on-a-columnar-table-give-heaps-results)
-- [443. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones](#443-test_row_locking_concpy-row-locks-under-concurrency-give-heaps-results-or-the-designs-documented-ones)
-- [444. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table](#444-test_row_locking_applypy-logical-replication-applies-update-and-delete-to-a-columnar-table)
-- [445. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock](#445-test_row_lock_countpy-the-holder-count-gives-writers-a-fast-path-and-never-misses-a-row-lock)
-- [446. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names](#446-test_row_lock_pinpy-an-online-rewrite-skips-a-row-group-a-row-lock-pins-or-a-carried-record-names)
+- [442. test_fk_crosscheck.py: a foreign-key action at REPEATABLE READ or SERIALIZABLE does not change a columnar row the transaction never saw](#442-test_fk_crosscheckpy-a-foreign-key-action-at-repeatable-read-or-serializable-does-not-change-a-columnar-row-the-transaction-never-saw)
+- [443. test_row_locking.py: row locks on a columnar table give heap's results](#443-test_row_lockingpy-row-locks-on-a-columnar-table-give-heaps-results)
+- [444. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones](#444-test_row_locking_concpy-row-locks-under-concurrency-give-heaps-results-or-the-designs-documented-ones)
+- [445. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table](#445-test_row_locking_applypy-logical-replication-applies-update-and-delete-to-a-columnar-table)
+- [446. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock](#446-test_row_lock_countpy-the-holder-count-gives-writers-a-fast-path-and-never-misses-a-row-lock)
+- [447. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names](#447-test_row_lock_pinpy-an-online-rewrite-skips-a-row-group-a-row-lock-pins-or-a-carried-record-names)
 
 ## 1. How to read a test in here
 
@@ -19336,7 +19337,35 @@ The last mutant is why L4 and C1 exist: a lock taken and let go still makes the 
 | `test_no_unique_check_waits_on_a_catalog_lock_under_the_leaf_lock` | one case per arm check and premise of the shell suite, by its name |
 | `test_no_backend_died_in_the_catalog_lock_arms` | the measuring connection is still the same backend at the end |
 
-## 442. test_row_locking.py: row locks on a columnar table give heap's results
+## 442. test_fk_crosscheck.py: a foreign-key action at REPEATABLE READ or SERIALIZABLE does not change a columnar row the transaction never saw
+
+The twin of `test/fk_crosscheck.sh`, with the same 21 check names (#2462). A referential action finds the child rows at the latest snapshot and passes the transaction snapshot as the crosscheck. A row the crosscheck cannot see was committed after the transaction began, and heap refuses to change it with 40001. pgcolumnar's `tuple_delete` and `tuple_update` ignored the crosscheck, so ON DELETE CASCADE deleted that row, SET NULL nulled it and ON UPDATE CASCADE rekeyed it, and the transaction committed.
+
+Each case has a heap parent (1, 2, 150) and a child holding (10, 1). T begins and reads the child. Another connection inserts (11, 1) and commits, and then T deletes or rekeys parent 1. Every check runs the identical steps on a heap child and on a columnar child, and its expected value names both. The partitioned child is the cross-partition move, which core runs through the delete path. The shell orders the steps with an advisory-lock gate; the twin orders them in program order on one thread.
+
+Red on main on PG 18, in both harnesses: the ten arms fail and the other nine checks pass. The moved-row arm (#2463 review) is green on main, which has no crosscheck, and turns red when the moved-row branch is removed from `pgcolumnar_row_satisfies_snapshot`: 40001, with T's ten moved rows left. Of those nine, the three premises and the four READ COMMITTED checks have never been red. The two "rows T saw" controls turn red under a mutant that refuses every row once a crosscheck is passed.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_new_row_committed_and_unseen` | premise, at REPEATABLE READ and SERIALIZABLE: row 11 is committed, and T's snapshot does not see it |
+| `test_premise_read_committed_sees_new_row` | premise: at READ COMMITTED T sees row 11 |
+| `test_cascade_delete_of_unseen_row_fails` | ON DELETE CASCADE fails with 40001 and leaves the child and the parent unchanged, as heap |
+| `test_set_null_of_unseen_row_fails` | ON DELETE SET NULL fails the same way |
+| `test_cascade_update_of_unseen_row_fails` | ON UPDATE CASCADE fails the same way |
+| `test_cascade_move_of_unseen_row_fails` | ON UPDATE CASCADE that moves the rows to another columnar partition fails the same way |
+| `test_actions_still_change_rows_t_saw` | control: with the concurrent row under the other parent, every action changes the rows T saw and the row T inserted, and commits |
+| `test_read_committed_cascade_delete_reaches_new_row` | READ COMMITTED: CASCADE deletes row 11 too |
+| `test_read_committed_set_null_reaches_new_row` | READ COMMITTED: SET NULL nulls row 11 too |
+| `test_read_committed_cascade_update_reaches_new_row` | READ COMMITTED: ON UPDATE CASCADE rekeys row 11 too |
+| `test_read_committed_cascade_move_reaches_new_row` | READ COMMITTED: the move takes row 11 too |
+| `test_refused_cascade_delete_leaves_nothing` | after a refused CASCADE, T updates row 10 and commits, and another session updates row 11 |
+| `test_refused_cascade_update_leaves_nothing` | the same after a refused ON UPDATE CASCADE |
+| `test_premise_rewrite_moved_the_rows` | premise: a concurrent `compact_rewrite` rewrote one group and moved T's ten rows to new row numbers; VACUUM moved none of heap's |
+| `test_cascade_deletes_rows_a_rewrite_moved` | at REPEATABLE READ, ON DELETE CASCADE deletes the rows T saw that the rewrite moved, as heap: they are judged by their source xmin, not their group's. The value carries the move count |
+
+## 443. test_row_locking.py: row locks on a columnar table give heap's results
 
 The twin of `test/row_locking.sh`, with the same 158 check names (#2095 batch 1 with #2094, #2096 and #2098, and batch 4's steps 3 and 4). These are red tests: on main, `pgcolumnar_tuple_lock` refuses every row lock with 0A000. Each scenario runs on heap as the control and on pgcolumnar with the same SQL. b runs its statements and stays open, and c, when an arm has one, commits after b. a's statement runs on a thread while the main thread reads a's ungranted locks from `pg_locks`. Then b ends, and the check reads a's outcome and the row a touched. A failing b or c is part of the result.
 
@@ -19373,7 +19402,7 @@ Step 6 (#2095), PG 18, both harnesses with the same names. The new arms cover G2
 
 Batch 4, step 4, PG 18, both harnesses with the same names. Step 4a's key detection turns the three K2 arms green. Step 4b's carried record turns the two K1 arms green. Step 4c's forward pointer turns the three FOR KEY SHARE K1' arms green, which were red on `5e68ac2b`. Nine mutants each turn their arms red and nothing else. NOCARRY, NOWAITCARRIED, NOLOCKERXID and NORECORDS redden the three K1 arms. NOCARRIEDREAD reddens the arm across two committed updates. NOFOLLOW and NOFWDCATALOG redden the three K1' arms, and ONEHOP the one with two open updates. NOFWDSHARED survived until the arm that locks while the updating statement still runs, which it now reddens. One order is not tested: the writer setting the pointer before its capture. Breaking it opens a window between two lines of one backend, which no arm can hold open.
 
-## 443. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
+## 444. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones
 
 The twin of `test/row_locking_conc.sh`, with the same 93 check names. They come from #2095 batch 2, steps 2 and 3 of batch 4, and the reviews of steps 1 to 4. It runs on a private cluster, because it needs an unflushed-marks table of 16 entries and a short deadlock_timeout, and it restarts the server twice. Batch 1's scenario helpers are reused from `test_row_locking.py`. A sleeping writer is one statement that updates its rows and then sleeps, so its marks are not yet flushed while a locker runs.
 
@@ -19471,7 +19500,7 @@ OffgridwithJD's recheck of step 4 added 3 more checks. Each was measured in both
 
 OffgridwithJD's approval of step 4 added 1 more check, the busy-hop arm. A SKIP LOCKED follow takes version 2's tag, then finds version 3's tag busy and skips. It must release version 2's tag. NOHOPREL, which skips that release, survived every earlier arm. Measured on `a8e11c55`, PG 18, in both harnesses with the same names: the arm passes, and NOHOPREL fails only this arm.
 
-## 444. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table
+## 445. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table
 
 The twin of `test/row_locking_apply.sh`, with the same 27 check names (#2095 batch 3). The apply worker locks each row it updates or deletes, and on main pgcolumnar refuses every row lock. So on main, a subscription that carries UPDATE or DELETE stops at its first one. It runs two private clusters: a heap publisher, and a subscriber with each table twice, as heap and as pgcolumnar in row groups of 1000. The heap tables share one subscription, and each columnar table has its own. So a columnar apply that stops cannot stall the heap controls, or the other columnar arms. A check compares an md5 of every row on the two sides.
 
@@ -19507,7 +19536,7 @@ Step 6 G4 (#2095), PG 18 and later: a remote UPDATE of a row the subscriber chan
 | `test_apply_conflict_origin` | the same on pgcolumnar, whose slot gives the local row's xmin, so its origin is read from its commit timestamp |
 | `test_apply_no_crash` | no backend on the subscriber was terminated by a signal |
 
-## 445. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock
+## 446. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock
 
 The twin of `test/row_lock_count.sh`, with the same 19 check names (#2095 step 4d and its review). A writer of a table that no transaction holds a row lock on skips the tag test, the wait for carried holders and the capture. It still writes its forward pointer and its `row_forward` rows. The count must never read 0 while a holder exists, and these arms pin each way it could. It runs on a private cluster with `pgcolumnar.row_lock_count_entries = 4` and prepared transactions, and restarts the server once.
 
@@ -19561,7 +19590,7 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 | `test_empty` | after every locker ended, nothing is counted and nothing overflows |
 | `test_count_no_crash` | no backend was terminated by a signal |
 
-## 446. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
+## 447. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
 
 The twin of `test/row_lock_pin.sh`, with the same 16 check names (#2095 step 5). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
 
