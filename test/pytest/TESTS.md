@@ -19327,11 +19327,11 @@ The last mutant is why L4 and C1 exist: a lock taken and let go still makes the 
 
 ## 442. test_fk_crosscheck.py: a foreign-key action at REPEATABLE READ or SERIALIZABLE does not change a columnar row the transaction never saw
 
-The twin of `test/fk_crosscheck.sh`, with the same 19 check names (#2462). A referential action finds the child rows at the latest snapshot and passes the transaction snapshot as the crosscheck. A row the crosscheck cannot see was committed after the transaction began, and heap refuses to change it with 40001. pgcolumnar's `tuple_delete` and `tuple_update` ignored the crosscheck, so ON DELETE CASCADE deleted that row, SET NULL nulled it and ON UPDATE CASCADE rekeyed it, and the transaction committed.
+The twin of `test/fk_crosscheck.sh`, with the same 21 check names (#2462). A referential action finds the child rows at the latest snapshot and passes the transaction snapshot as the crosscheck. A row the crosscheck cannot see was committed after the transaction began, and heap refuses to change it with 40001. pgcolumnar's `tuple_delete` and `tuple_update` ignored the crosscheck, so ON DELETE CASCADE deleted that row, SET NULL nulled it and ON UPDATE CASCADE rekeyed it, and the transaction committed.
 
 Each case has a heap parent (1, 2, 150) and a child holding (10, 1). T begins and reads the child. Another connection inserts (11, 1) and commits, and then T deletes or rekeys parent 1. Every check runs the identical steps on a heap child and on a columnar child, and its expected value names both. The partitioned child is the cross-partition move, which core runs through the delete path. The shell orders the steps with an advisory-lock gate; the twin orders them in program order on one thread.
 
-Red on main on PG 18, in both harnesses: the ten arms fail and the other nine checks pass. Of those nine, the three premises and the four READ COMMITTED checks have never been red. The two "rows T saw" controls turn red under a mutant that refuses every row once a crosscheck is passed.
+Red on main on PG 18, in both harnesses: the ten arms fail and the other nine checks pass. The moved-row arm (#2463 review) is green on main, which has no crosscheck, and turns red when the moved-row branch is removed from `pgcolumnar_row_satisfies_snapshot`: 40001, with T's ten moved rows left. Of those nine, the three premises and the four READ COMMITTED checks have never been red. The two "rows T saw" controls turn red under a mutant that refuses every row once a crosscheck is passed.
 
 ### Every test
 
@@ -19350,3 +19350,5 @@ Red on main on PG 18, in both harnesses: the ten arms fail and the other nine ch
 | `test_read_committed_cascade_move_reaches_new_row` | READ COMMITTED: the move takes row 11 too |
 | `test_refused_cascade_delete_leaves_nothing` | after a refused CASCADE, T updates row 10 and commits, and another session updates row 11 |
 | `test_refused_cascade_update_leaves_nothing` | the same after a refused ON UPDATE CASCADE |
+| `test_premise_rewrite_moved_the_rows` | premise: a concurrent `compact_rewrite` rewrote one group and moved T's ten rows to new row numbers; VACUUM moved none of heap's |
+| `test_cascade_deletes_rows_a_rewrite_moved` | at REPEATABLE READ, ON DELETE CASCADE deletes the rows T saw that the rewrite moved, as heap: they are judged by their source xmin, not their group's. The value carries the move count |

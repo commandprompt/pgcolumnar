@@ -76,7 +76,7 @@ def _action_of(case, t):
     return f"UPDATE {t}_p SET id = 151 WHERE id = 1"
 
 
-def _race(dsn, child, iso, racer_sqls, cont=False, newrow="11, 1"):
+def _race(dsn, child, iso, racer_sqls, cont=False, newrow="11, 1", between=None):
     """T begins at iso and reads child; another connection inserts newrow; T runs racer_sqls
     and commits. -> T's first SQLSTATE, else its last value, else "ok". With cont, T goes on
     past an error (a savepoint per statement, as psql's ON_ERROR_ROLLBACK) and commits:
@@ -85,7 +85,10 @@ def _race(dsn, child, iso, racer_sqls, cont=False, newrow="11, 1"):
     try:
         t.execute(f"BEGIN ISOLATION LEVEL {iso}")
         t.execute(f"SELECT count(*) FROM {child}").fetchone()
-        _run(dsn, f"INSERT INTO {child} VALUES ({newrow}, 0)")
+        if between is None:
+            _run(dsn, f"INSERT INTO {child} VALUES ({newrow}, 0)")
+        else:
+            between(child)
         first, last = None, None
         for sql in racer_sqls:
             if cont:
@@ -153,6 +156,37 @@ def _after(dsn, case):
     return " ".join(out)
 
 
+def _moved(dsn, r):
+    """jdatcmd's probe on #2463: a row compact_rewrite moved is one T saw. The heap control
+    runs VACUUM, which moves nothing."""
+    out, notes = [], []
+    for am in ("heap", "pgcolumnar"):
+        t = f"xc_moved_{am[0]}"
+        _run(dsn, f"DROP TABLE IF EXISTS {t}", f"DROP TABLE IF EXISTS {t}_p", f"DROP TABLE IF EXISTS {t}_before",
+             f"CREATE TABLE {t}_p (id int PRIMARY KEY)", f"INSERT INTO {t}_p VALUES (1), (2)",
+             f"CREATE TABLE {t} (id int, pid int REFERENCES {t}_p ON DELETE CASCADE, v int) USING {am}",
+             f"INSERT INTO {t} SELECT g, CASE WHEN g <= 10 THEN 1 ELSE 2 END, 0 FROM generate_series(1, 3000) g",
+             f"DELETE FROM {t} WHERE id BETWEEN 11 AND 900",
+             f"CREATE TABLE {t}_before AS SELECT ctid AS t FROM {t} WHERE pid = 1")
+        note = {}
+
+        def between(child, am=am, note=note):
+            if am == "heap":
+                _run(dsn, f"VACUUM {child}")
+                rewrote = "vacuum"
+            else:
+                rewrote = _one(dsn, f"SELECT pgcolumnar.compact_rewrite('{child}', 0.2)") or "none"
+            moved = _one(dsn, f"SELECT count(*) FROM {child} WHERE pid = 1 AND ctid NOT IN (SELECT t FROM {child}_before)")
+            total = _one(dsn, f"SELECT count(*) FROM {child} WHERE pid = 1")
+            note["v"] = f"rewrote={rewrote} moved={moved}/{total}"
+
+        got = _race(dsn, t, "REPEATABLE READ", [f"DELETE FROM {t}_p WHERE id = 1"], between=between)
+        out.append(f"{'columnar' if am == 'pgcolumnar' else am}={got}|{_one(dsn, f'SELECT count(*) FROM {t} WHERE pid = 1')}")
+        notes.append(note.get("v", "rewrite did not run"))
+    r["moved premise"] = f"heap: {notes[0]} columnar: {notes[1]}"
+    r["moved"] = f"{' '.join(out)} ({notes[1].split()[-1]})"
+
+
 @pytest.fixture(scope="module")
 def xc(pgc_cluster):
     with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -176,6 +210,7 @@ def xc(pgc_cluster):
                 r[("seen", iso)] = _seen(dsn, iso)
         for case in ("del_cascade", "upd_cascade"):
             r[("after", case)] = _after(dsn, case)
+        _moved(dsn, r)
         yield r
     finally:
         with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as a:
@@ -274,3 +309,16 @@ def test_refused_cascade_delete_leaves_nothing(xc, expect):
 def test_refused_cascade_update_leaves_nothing(xc, expect):
     expect.text(xc[("after", "upd_cascade")], AFTER,
                 "REPEATABLE READ: after a refused ON UPDATE CASCADE, T and then another session change both rows, as heap")
+
+
+# ---- a row an online rewrite moved is one T saw (#2463 review) ----------------------------
+
+def test_premise_rewrite_moved_the_rows(xc, expect):
+    expect.text(xc["moved premise"], "heap: rewrote=vacuum moved=0/10 columnar: rewrote=1 moved=10/10",
+                "premise: compact_rewrite rewrote one group and moved all ten rows of parent 1 to new row numbers, and VACUUM moved none of heap's")
+
+
+def test_cascade_deletes_rows_a_rewrite_moved(xc, expect):
+    """The value carries the move count, so it cannot pass on a rewrite that moved nothing."""
+    expect.text(xc["moved"], "heap=ok|0 columnar=ok|0 (moved=10/10)",
+                "REPEATABLE READ: ON DELETE CASCADE deletes the columnar rows T saw that a concurrent compact_rewrite moved, as heap")

@@ -50,7 +50,8 @@ wait_for_app() {	# wait_for_app APPLICATION_NAME -> its pid, once it has named i
 # race CHILD ISOLATION RACER_SQL [continue]
 #   T begins at ISOLATION, reads CHILD (its snapshot), and waits on an advisory lock
 #   a gate session holds. Meanwhile another session inserts (11, 1) into CHILD, or
-#   the row NEWROW names, and commits. Then the gate is released and T runs RACER_SQL and commits.
+#   the row NEWROW names, and commits. With BETWEEN set, the function it names runs
+#   there instead, given CHILD. Then the gate is released and T runs RACER_SQL and commits.
 #   Prints the SQLSTATE of T's first error, else T's last output line, else "ok".
 #   With "continue", T runs with ON_ERROR_ROLLBACK, so it goes on past an error and
 #   commits; then it prints "<first SQLSTATE or ok>|<last output line>".
@@ -74,7 +75,11 @@ COMMIT;
 SQL
 	racer=$!
 	snap_pid="$(wait_for_app xc_snap)"
-	psql_run "INSERT INTO $child VALUES (${NEWROW:-11, 1}, 0)" >/dev/null
+	if [ -n "${BETWEEN:-}" ]; then
+		"$BETWEEN" "$child"
+	else
+		psql_run "INSERT INTO $child VALUES (${NEWROW:-11, 1}, 0)" >/dev/null
+	fi
 	q "SELECT pg_terminate_backend(${gate_pid:-0})" >/dev/null
 	wait "$gate" 2>/dev/null
 	wait "$racer"; rc=$?
@@ -239,5 +244,51 @@ check "REPEATABLE READ: after a refused ON DELETE CASCADE, T and then another se
 check "REPEATABLE READ: after a refused ON UPDATE CASCADE, T and then another session change both rows, as heap" \
 	"$(after upd_cascade)" \
 	"heap=40001|10:1:1|ok|10:1:1,11:1:2 columnar=40001|10:1:1|ok|10:1:1,11:1:2"
+
+# ---- a row an online rewrite moved is one T saw (#2463 review) -------------------------
+#
+# compact_rewrite copies live rows to new row numbers, in a row group its own
+# transaction writes, so the crosscheck cannot see that group. The copied rows are
+# still the rows T saw: the group records their source xmin, and
+# pgcolumnar_row_satisfies_snapshot answers "visible" from it, as
+# tuple_satisfies_snapshot does for ON CONFLICT (#2166). Without that branch, the
+# action refused every moved row with 40001. jdatcmd's probe: 3000 rows, ids 1 to 10
+# under parent 1, ids 11 to 900 deleted, so the one row group is a third dead and the
+# rewrite moves T's ten rows. The heap control runs VACUUM there, which moves nothing.
+moved_fresh() {	# moved_fresh NAME AM
+	psql_run "DROP TABLE IF EXISTS $1; DROP TABLE IF EXISTS ${1}_p; DROP TABLE IF EXISTS ${1}_before;
+		CREATE TABLE ${1}_p (id int PRIMARY KEY);
+		INSERT INTO ${1}_p VALUES (1), (2);
+		CREATE TABLE $1 (id int, pid int REFERENCES ${1}_p ON DELETE CASCADE, v int) USING $2;
+		INSERT INTO $1 SELECT g, CASE WHEN g <= 10 THEN 1 ELSE 2 END, 0 FROM generate_series(1, 3000) g;
+		DELETE FROM $1 WHERE id BETWEEN 11 AND 900;
+		CREATE TABLE ${1}_before AS SELECT ctid AS t FROM $1 WHERE pid = 1;" >/dev/null
+}
+moved_between() {	# moved_between CHILD: rewrite it (VACUUM for heap), note what moved
+	local rewrote
+	case "$1" in
+		*_h) psql_run "VACUUM $1" >/dev/null; rewrote=vacuum ;;
+		*) rewrote="$(q "SELECT pgcolumnar.compact_rewrite('$1', 0.2)")" ;;
+	esac
+	echo "rewrote=${rewrote:-none} moved=$(q "SELECT count(*) FROM $1 WHERE pid = 1
+		AND ctid NOT IN (SELECT t FROM ${1}_before)")/$(q "SELECT count(*) FROM $1 WHERE pid = 1")" \
+		> "$PGC_WORKDIR/moved_$1.out"
+}
+mv_out=""
+mv_note=()
+for am in heap pgcolumnar; do
+	t="xc_moved_${am:0:1}"
+	moved_fresh "$t" "$am"
+	got="$(BETWEEN=moved_between race "$t" "REPEATABLE READ" "DELETE FROM ${t}_p WHERE id = 1")"
+	mv_out="$mv_out ${am/pgcolumnar/columnar}=$got|$(q "SELECT count(*) FROM $t WHERE pid = 1")"
+	mv_note[${#mv_note[@]}]="$(cat "$PGC_WORKDIR/moved_$t.out" 2>/dev/null || echo "rewrite did not run")"
+done
+check "premise: compact_rewrite rewrote one group and moved all ten rows of parent 1 to new row numbers, and VACUUM moved none of heap's" \
+	"heap: ${mv_note[0]} columnar: ${mv_note[1]}" \
+	"heap: rewrote=vacuum moved=0/10 columnar: rewrote=1 moved=10/10"
+# The arm carries the move count, so it cannot pass on a rewrite that moved nothing.
+check "REPEATABLE READ: ON DELETE CASCADE deletes the columnar rows T saw that a concurrent compact_rewrite moved, as heap" \
+	"${mv_out# } (${mv_note[1]##* })" \
+	"heap=ok|0 columnar=ok|0 (moved=10/10)"
 
 pgc_summary
