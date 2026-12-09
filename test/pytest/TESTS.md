@@ -19468,6 +19468,8 @@ Removal proof: on main `39af2191`, PG 17 and PG 18, both harnesses with the same
 
 Two premises guard the setup (#2095 review N1 and N2). The subscriber must allow 30 replication origins, through `max_replication_slots` up to PG 17 and `max_active_replication_origins` from PG 18. Without the setting it reads 10 on both majors, against 9 subscriptions. The lock arm's publisher UPDATE counts a failure through a file, because the shell runs that arm in a command substitution. With that UPDATE broken, both harnesses report `2 failed`. The old shell code reported `0 failed`, while its twin reported 2.
 
+Step 6 removed the apply refusal, and the suite passes 25 of 25. The REPLICA IDENTITY FULL arm first crashed the subscriber on an assertion build. The apply worker's sequential search copies the matching row into its own slot, and locks the copy's tid. The slot's copy now keeps the row number. Mutant NOTIDCOPY drops it, on `a57dae51`, PG 18. In both harnesses the REPLICA IDENTITY FULL arm and the crash check fail. The other failures follow from the subscriber's restart, so they vary with timing: 8 checks in the shell and 7 in the twin.
+
 ### Every test
 
 | test | what it holds |
