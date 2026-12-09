@@ -19597,7 +19597,7 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 
 ## 447. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
 
-The twin of `test/row_lock_pin.sh`, with the same 30 check names (#2095 step 5, #2461). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
+The twin of `test/row_lock_pin.sh`, with the same 37 check names (#2095 step 5, #2461). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
 
 `compact_rewrite`'s and `recluster`'s own pin arms are in `test_row_locking.py`, and the escalated storage's in `test_row_locking_conc.py`. This suite covers `merge_small_groups`, `expire` and the carried record. Two arms cover a follow to the new version of an open non-key UPDATE (step 5 review, B1). Once the writer has flushed, the follow pins that version's group, found with a dirty snapshot. While the writer still buffers it, the follow takes the storage pin. After each pin the follow checks its version, as the first row does (step 5 review, B2). Once the version's writer has committed, the latest snapshot must show it in a group. No group means a rewrite moved it before the pin, and the follow gets 40001. It also covers the order of the pin and the read, and of the pins and the group locks. Two arms check that lazy VACUUM needs no pin. One pauses a locker between its tag and its pin with the `pin` value of `pgcolumnar.row_lock_count_hold`.
 
@@ -19656,10 +19656,12 @@ DEF-2 (the same review): a committed non-key UPDATE replaces the followed versio
 - One xid-wait arm. The writer pauses at the `test` value of `pgcolumnar.row_lock_count_hold`, after its publish and before its tag test. The locker waits on its xid. The DELETE then commits, and the FOR UPDATE finds no row, as on heap.
 - One follow arm. The same, with a FOR KEY SHARE that follows an open non-key UPDATE to its new version, which the same writer then deletes. The follow finds the version deleted, so no row.
 - One re-read arm. The follow waits on a savepoint's delete of the new version. The savepoint rolls back and the writer deletes the version again. The locker pauses at the `locker` hold after it takes the tag again, so the second delete is published first. The locker must read the marks again and wait for that writer.
+- Three granted-after-wait pairs (review B1), each with a heap control. In each, the wait ends because the thing waited for rolls back, so the lock is granted. The tag taken again is then what makes a writer wait. A FOR UPDATE waits for an open `compact_rewrite`'s pin, which rolls back. On heap the same lock waits for an EXCLUSIVE table lock instead, since heap has no group pin. A non-key UPDATE then gets 55P03 under `lock_timeout`. A FOR UPDATE waits on an open DELETE, which rolls back, with the same check. A FOR KEY SHARE follows to a new version whose savepoint DELETE rolls back, and the writer commits. A key UPDATE and a DELETE of the new version then get 55P03, and a non-key UPDATE goes through: the lock is held in KEY SHARE, as heap's chain walk holds it.
+- One documented arm (review N2). After DEF-2 the follow can move on past a version that carries a committed non-key mark, and it keeps that version's tag across its next wait. A REPEATABLE READ writer whose snapshot still sees that version passes its publish: `pgcolumnar_wait_flushed_mark` does not fail it. It waits on the kept tag (class 114, measured) until the follow's wait ends, and only then fails with 40001. Heap fails it at once, so the result matches heap but the wait does not.
 
 Removal proof: the three pin-wait arms fail on `5fd0f52e` (`01aa0680` plus the arms), PG 18 release. All six fail on `208499fa` (plus the `test` hold), PG 18 release and cassert. Both harnesses with the same names and values, all six fail and the other 15 pass. The pin-wait pairs give `l:R w:L L:ok W:40P01` for the two DELETE pairs and `l:R w:L L:40001 W:40P01` for the UPDATE pair. The writer waited on the locker's tag. In the DELETE pairs the locker also returned the row as gone (`L:ok`, no row), though the row was live: the aborted writer's DELETE kind was kept (STALEKIND). The xid and follow arms give `L:ok:0 W:40P01`. The re-read arm gives `L:ok:0 bwait:1`: the locker was granted ahead of the second delete.
 
-Mutants, on `592396b0` and `5c31bccc` (PG 18 cassert, 21 checks), after the merge with the D1 and D2 fix (`15fe279d`, 27 checks), and again after the merge with the DEF-1 and DEF-2 fix (`092f1232`, 30 checks), PG 18 cassert, both harnesses with the same names. Counts are on the last tree:
+Mutants, on `592396b0` and `5c31bccc` (PG 18 cassert, 21 checks), after the merge with the D1 and D2 fix (`15fe279d`, 27 checks), after the merge with the DEF-1 and DEF-2 fix (`092f1232`, 30 checks), and again with the review B1 and N2 arms (37 checks), PG 18 cassert, both harnesses with the same names. Counts are on the last tree. The UPDATE pin-wait arm is red under no mutant since `15fe279d`: there the writer waits on the rewrite at its publish, so it never reaches the tag. It was red on `5fd0f52e`:
 
 | mutant | what it breaks | checks red |
 | --- | --- | --- |
@@ -19668,6 +19670,11 @@ Mutants, on `592396b0` and `5c31bccc` (PG 18 cassert, 21 checks), after the merg
 | KEEPTAGXID | the locker keeps its fresh tag across its xid wait | 1, the xid-wait arm |
 | KEEPTAGFOLLOW | the follow keeps the version's fresh tag across its xid wait | 2, the follow arm and the re-read arm |
 | NOREREAD | the follow grants at once after an aborted writer | 1, the re-read arm |
+| NORETAKEPIN | after the pin wait the tag is not taken again | 1, the pin-wait granted arm (`upd:ok`) |
+| RETAKEKS | the pin-wait retake takes KEY SHARE, not the caller's mode | 1, the pin-wait granted arm (`upd:ok`) |
+| XIDRETAKEKS | the xid-wait retake in `PgColumnarTupleLockLive` takes KEY SHARE | 1, the xid-wait granted arm (`upd:ok`) |
+| FOLLOWRETAKEX | the follow's retake takes an exclusive tag, not the caller's mode | 1, the follow granted arm (`nokey:55P03`) |
+| FOLLOWNORETAKE | the follow does not take the version's tag again | 1, the follow granted arm (`key:ok del:ok`) |
 
 A second writer could mark the version, pass its tag test and commit while the locker held no tag. That leaves no open mark, so after a retake the follow relies on D2's liveness check (`pgcolumnar_follow_live`), which every no-open-writer exit runs: the version is gone, or a committed non-key UPDATE moved it on and the follow continues (DEF-2), or the writer that made it aborted and the follow ends there (DEF-1). `5c31bccc` had its own check for this window, `pgcolumnar_version_gone`. The merge with the D2 fix removed it as redundant. No arm reaches the window: it lies between the locker's wake-up and its retake, and no hold point sits there.
 
@@ -19702,6 +19709,13 @@ A second writer could mark the version, pass its tag test and commit while the l
 | `test_xid_wait` | a FOR UPDATE waiting on a DELETE's xid holds no tag the DELETE waits on: the DELETE commits, the lock finds no row |
 | `test_follow_xid_wait` | the same in the follow, on the new version |
 | `test_follow_rereads_after_abort` | after the follow's writer aborts, the locker reads the marks again and waits for the next writer |
+| `test_probe_pin_heap` | heap control: a FOR UPDATE granted after a table-lock wait that rolled back makes a non-key UPDATE wait |
+| `test_probe_pin` | a FOR UPDATE granted after a pin wait whose rewrite rolled back makes a non-key UPDATE wait |
+| `test_probe_xid_heap` | heap control: a FOR UPDATE granted after an aborted DELETE makes a non-key UPDATE wait |
+| `test_probe_xid` | a FOR UPDATE granted after an aborted DELETE makes a non-key UPDATE wait |
+| `test_follow_retake_heap` | heap control: a FOR KEY SHARE whose chain walk waited on an aborted savepoint DELETE holds the new version in KEY SHARE |
+| `test_follow_retake` | a FOR KEY SHARE whose follow waited on an aborted savepoint DELETE holds the new version in KEY SHARE |
+| `test_follow_held_tag` | documented: a REPEATABLE READ writer of a version the follow moved on past waits on its kept tag, then fails with 40001 |
 | `test_fk_pin` | documented, step 5b: a child INSERT's foreign-key check paused before its pin while a rewrite moves the parent row gets 40001 at READ COMMITTED |
 | `test_rc_vacuum` | a READ COMMITTED lock carried to a new version still makes a DELETE wait after VACUUM |
 | `test_pin_no_crash` | no backend was terminated by a signal |

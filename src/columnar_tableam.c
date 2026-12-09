@@ -4468,9 +4468,13 @@ reread:
 			/*
 			 * #2461: the writer tests this version's tag after it publishes its
 			 * mark, so wait holding no tag of it taken fresh in this call, then
-			 * take it again. The earlier versions' tags stay: each carries an
-			 * open non-key mark, so a writer of one waits for its updater in
-			 * the publish, or fails, before it tests the tag.
+			 * take it again. The earlier versions' tags stay. One that carries
+			 * an open non-key mark makes its writer wait for the updater in the
+			 * publish, or fail, before the tag test. Since DEF-2 one can carry
+			 * a committed non-key mark instead. Then a writer whose snapshot
+			 * still sees it passes the publish, waits on this tag until this
+			 * wait ends, and only then fails with 40001. Heap fails it at once
+			 * (measured, review N2: the "documented:" arm in row_lock_pin).
 			 */
 			if (fresh)
 			{

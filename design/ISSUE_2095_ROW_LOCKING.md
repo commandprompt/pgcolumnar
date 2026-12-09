@@ -125,8 +125,13 @@ takes the storage pin instead of more group pins.
   exit of the follow that finds no open writer, a retake included, so such
   a version is decided by the delete that removed it, with the writer's
   status read in D1's order. The earlier versions' tags stay held across the follow's
-  wait: each carries an open non-key mark, so a writer of one waits for its
-  updater in the publish, or fails, before it tests the tag. SKIP LOCKED and
+  wait. One that carries an open non-key mark makes its writer wait for the
+  updater in the publish, or fail, before it tests the tag. Since DEF-2 one
+  can carry a committed non-key mark instead. A writer whose snapshot still
+  sees that version then passes the publish and waits on the kept tag until
+  the follow's wait ends, and only then fails with 40001. Heap fails it at
+  once. This was measured (review N2) and is kept as a documented arm. The
+  result is heap's, but the wait is not. SKIP LOCKED and
   NOWAIT never wait, so they release nothing.
   - *Cost: the queue place.* The release gives up the locker's FIFO place
     (F). A second locker can take the tag meanwhile; it then meets the same
