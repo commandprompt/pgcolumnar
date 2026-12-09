@@ -3,19 +3,15 @@
 
 A heap table on a publisher, a columnar mirror on a subscriber. Two facts are pinned:
 an INSERT-only publication works end to end (initial sync and streamed INSERTs take no
-tuple lock), and a publication that carries UPDATE raises OUR error, which names logical
-replication and the way out, retried by the apply worker forever. An ordinary
-SELECT ... FOR UPDATE / SHARE / NO KEY UPDATE on a columnar table keeps the generic
-row-locking message: the replication one is gated on the apply worker.
+tuple lock), and a publication that carries UPDATE and DELETE applies them, now that
+row locks work (#2095). An ordinary SELECT ... FOR UPDATE / SHARE / NO KEY UPDATE on a
+columnar table returns the row.
 
 HOW THE READINGS ARE MADE FAIL-CLOSED, as in the shell:
 - an INSERT committed after the insert-only UPDATE must arrive before "skipped by design"
   and "no apply errors" are read, so a subscription that applied nothing cannot pass them;
-- "does NOT say only 'row locking'" is read only once the replication error is in the
-  subscriber's log, and "is not told about replication" only once the statement raised
-  the generic error, so an absence that is no evidence cannot pass;
-- the wedge reads "publisher -> subscriber", so an UPDATE never sent cannot pass as one
-  never applied.
+- the UPDATE and DELETE read "publisher -> subscriber", so a change never sent cannot pass;
+- "no row-locking or apply refusal" is read only once both applied.
 
 PRIVATE CLUSTERS, two of them: the publisher at wal_level=logical, and a subscriber whose
 server log holds the apply worker's error, which never reaches a client.
@@ -59,29 +55,6 @@ def _run(cluster, *sqls):
         pass
 
 
-def _as_psql(exc):
-    """-> a raised error's lines as psql prints them, so the shell's grep -c counts match."""
-    d = exc.diag
-    lines = [f"ERROR:  {d.message_primary or str(exc)}"]
-    if d.message_detail:
-        lines.append(f"DETAIL:  {d.message_detail}")
-    if d.message_hint:
-        lines.append(f"HINT:  {d.message_hint}")
-    return "\n".join(lines)
-
-
-def _said(cluster, sql):
-    """-> the error a statement raised, as psql prints it, or "" when it raised nothing.
-    Compared only with fixed counts, never with another reading."""
-    try:
-        with psycopg.connect(cluster.dsn(), autocommit=True, connect_timeout=5) as c:
-            c.execute(sql).fetchall()
-            return ""
-    except psycopg.Error as exc:
-        raised = exc
-    return _as_psql(raised)
-
-
 def _lines(text, needle):
     return sum(1 for line in text.splitlines() if needle in line)
 
@@ -105,18 +78,6 @@ def _wait(cluster, sql, want, tries=30):
 def _conf(datadir, *lines):
     with open(datadir / "postgresql.conf", "a") as fh:
         fh.write("\n" + "\n".join(lines) + "\n")
-
-
-def _yes_if(n, at_least):
-    return "yes" if isinstance(n, int) and n >= at_least else f"no ({n})"
-
-
-def _lock_readings(pub, mode):
-    out = _said(pub, f"SELECT * FROM lk WHERE id = 1 {mode}")
-    generic = _lines(out, GENERIC)
-    told = (_lines(out, "logical replication cannot apply") if generic
-            else f"no reading (no generic error: {out.splitlines()[0] if out else 'the statement raised nothing'})")
-    return generic, told
 
 
 @pytest.fixture(scope="module")
@@ -195,7 +156,7 @@ def ls(pgc_cluster):
                                   "FROM xc c JOIN xh h USING (id)")
         _run(sub, "DROP SUBSCRIPTION s_x")
 
-        # ---- 2. the wedge: a publication carrying UPDATE ----
+        # ---- 2. a publication carrying UPDATE and DELETE ----
         _run(pub, "CREATE TABLE upd (id int PRIMARY KEY, v text)",
              "INSERT INTO upd SELECT g, 'v'||g FROM generate_series(1,5) g",
              "CREATE PUBLICATION p_all FOR TABLE upd")
@@ -203,32 +164,22 @@ def ls(pgc_cluster):
         _run(sub, f"CREATE SUBSCRIPTION s_all CONNECTION '{conninfo}' PUBLICATION p_all")
         r["second synced"] = _wait(sub, "SELECT count(*) FROM upd", "5")
         _run(pub, "UPDATE upd SET v = 'changed' WHERE id = 1")
-        for _ in range(25):
-            if isinstance(_log_has(log, REPL_ERR), int) and _log_has(log, REPL_ERR) >= 1:
-                break
-            time.sleep(1)
-        repl = _log_has(log, REPL_ERR)
-        r["names replication"] = _yes_if(repl, 1)
-        if not (isinstance(repl, int) and repl >= 1):
-            r["not only generic"] = "no reading (the subscriber log holds no replication error)"
+        _wait(sub, "SELECT v FROM upd WHERE id = 1", "changed")
+        r["update"] = f"{_q(pub, 'SELECT v FROM upd WHERE id = 1')} -> {_q(sub, 'SELECT v FROM upd WHERE id = 1')}"
+        _run(pub, "DELETE FROM upd WHERE id = 2")
+        _wait(sub, "SELECT count(*) FROM upd", "4")
+        r["delete"] = f"{_q(pub, 'SELECT count(*) FROM upd')} -> {_q(sub, 'SELECT count(*) FROM upd')}"
+        if _q(sub, "SELECT count(*) FILTER (WHERE v = 'changed') || ':' || count(*) FROM upd") != "1:4":
+            r["no refusal"] = "no reading (the UPDATE and DELETE did not both apply)"
         else:
-            g = _log_has(log, GENERIC)
-            r["not only generic"] = "yes" if g == 0 else f"no ({g})"
-        r["hint"] = _yes_if(_log_has(log, "publish = "), 1)
-        r["wedge"] = f"{_q(pub, 'SELECT v FROM upd WHERE id = 1')} -> {_q(sub, 'SELECT v FROM upd WHERE id = 1')}"
-        for _ in range(20):
-            n = _log_has(log, REPL_ERR)
-            if isinstance(n, int) and n >= 2:
-                break
-            time.sleep(2)
-        r["retries"] = _yes_if(_log_has(log, REPL_ERR), 2)
+            r["no refusal"] = f"{_log_has(log, GENERIC)}:{_log_has(log, REPL_ERR)}"
 
-        # ---- 3. the gate must not widen ----
+        # ---- 3. an ordinary row lock ----
         _run(pub, "CREATE TABLE lk (id int primary key, v text) USING pgcolumnar",
              "INSERT INTO lk VALUES (1, 'a')")
         r["lk am"] = _q(pub, "SELECT amname FROM pg_class c JOIN pg_am a ON a.oid=c.relam WHERE c.relname='lk'")
         for mode in ("FOR UPDATE", "FOR SHARE", "FOR NO KEY UPDATE"):
-            r[mode] = _lock_readings(pub, mode)
+            r[mode] = _q(pub, f"SELECT id || '|' || v FROM lk WHERE id = 1 {mode}")
 
         _run(sub, "DROP SUBSCRIPTION s_ins")
         _run(sub, "DROP SUBSCRIPTION s_all")
@@ -299,29 +250,20 @@ def test_the_second_subscription_synced_before_the_update(ls, expect):
         expect.text(ls["second synced"], "5", "the second subscription synced before the UPDATE")
 
 
-def test_the_apply_error_names_logical_replication(ls, expect):
+def test_an_update_applies_on_the_subscriber(ls, expect):
     if _runnable(ls, expect):
-        expect.text(ls["names replication"], "yes", "the error names logical replication, not row locking")
+        expect.text(ls["update"], "changed -> changed",
+                    "an UPDATE carried by the publication applies on the columnar subscriber")
 
 
-def test_the_apply_error_does_not_say_only_row_locking(ls, expect):
+def test_a_delete_applies_on_the_subscriber(ls, expect):
     if _runnable(ls, expect):
-        expect.text(ls["not only generic"], "yes", "the error does NOT say only 'row locking is not supported'")
+        expect.text(ls["delete"], "4 -> 4", "a DELETE carried by the publication applies on the columnar subscriber")
 
 
-def test_the_apply_hint_names_the_insert_only_publication(ls, expect):
+def test_the_subscriber_log_holds_no_refusal(ls, expect):
     if _runnable(ls, expect):
-        expect.text(ls["hint"], "yes", "the hint names the insert-only publication")
-
-
-def test_the_wedged_row_is_unchanged_on_the_subscriber(ls, expect):
-    if _runnable(ls, expect):
-        expect.text(ls["wedge"], "changed -> v1", "the wedge is real: the row is still unchanged on the subscriber")
-
-
-def test_the_apply_worker_retries_so_the_subscription_is_wedged(ls, expect):
-    if _runnable(ls, expect):
-        expect.text(ls["retries"], "yes", "it retries rather than giving up, so the subscription is wedged")
+        expect.text(ls["no refusal"], "0:0", "the subscriber's log holds no row-locking or apply refusal")
 
 
 def test_the_lock_fixture_is_columnar(ls, expect):
@@ -329,35 +271,17 @@ def test_the_lock_fixture_is_columnar(ls, expect):
         expect.text(ls["lk am"], "pgcolumnar", "premise: the lock fixture really is columnar")
 
 
-def test_select_for_update_keeps_the_generic_message(ls, expect):
+def test_select_for_update_returns_the_row(ls, expect):
     if _runnable(ls, expect):
-        expect.text(str(ls["FOR UPDATE"][0]), "1", "an ordinary SELECT ... FOR UPDATE keeps the generic message")
+        expect.text(ls["FOR UPDATE"], "1|a", "an ordinary SELECT ... FOR UPDATE on a columnar table returns the row")
 
 
-def test_select_for_update_is_not_told_about_replication(ls, expect):
+def test_select_for_share_returns_the_row(ls, expect):
     if _runnable(ls, expect):
-        expect.text(str(ls["FOR UPDATE"][1]), "0",
-                    "an ordinary SELECT ... FOR UPDATE is not told about replication")
+        expect.text(ls["FOR SHARE"], "1|a", "an ordinary SELECT ... FOR SHARE on a columnar table returns the row")
 
 
-def test_select_for_share_keeps_the_generic_message(ls, expect):
+def test_select_for_no_key_update_returns_the_row(ls, expect):
     if _runnable(ls, expect):
-        expect.text(str(ls["FOR SHARE"][0]), "1", "an ordinary SELECT ... FOR SHARE keeps the generic message")
-
-
-def test_select_for_share_is_not_told_about_replication(ls, expect):
-    if _runnable(ls, expect):
-        expect.text(str(ls["FOR SHARE"][1]), "0",
-                    "an ordinary SELECT ... FOR SHARE is not told about replication")
-
-
-def test_select_for_no_key_update_keeps_the_generic_message(ls, expect):
-    if _runnable(ls, expect):
-        expect.text(str(ls["FOR NO KEY UPDATE"][0]), "1",
-                    "an ordinary SELECT ... FOR NO KEY UPDATE keeps the generic message")
-
-
-def test_select_for_no_key_update_is_not_told_about_replication(ls, expect):
-    if _runnable(ls, expect):
-        expect.text(str(ls["FOR NO KEY UPDATE"][1]), "0",
-                    "an ordinary SELECT ... FOR NO KEY UPDATE is not told about replication")
+        expect.text(ls["FOR NO KEY UPDATE"], "1|a",
+                    "an ordinary SELECT ... FOR NO KEY UPDATE on a columnar table returns the row")
