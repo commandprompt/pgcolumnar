@@ -638,7 +638,8 @@ check, where heap never fails because of VACUUM. A rewrite move is
 a non-key UPDATE by the system. A `row_forward` row per moved row would let
 the locker follow it, as 4d does. Step 5 measures how often a FOR KEY SHARE
 loop at READ COMMITTED gets 40001 while the daemon compacts. The pointer then
-lands as step 5b, before step 6 makes FK checks reach it.
+lands as step 5b, before step 6 makes FK checks reach it. The measurements led to a
+different proposal: see "Step 5b" below.
 
 **Arms, red first, in both harnesses:**
 
@@ -658,6 +659,75 @@ lands as step 5b, before step 6 makes FK checks reach it.
 | VACUUM retires the other groups while a FOR KEY SHARE is held | granted, groups retired | (claim arm) |
 
 CHECKBEFOREPIN needs a hold point between the tag and the pin, like 4d's.
+
+### Step 5b: the moved-row pointer (proposal, for review)
+
+Step 5 planned a `row_forward` row for each row a rewrite moves (P2). A locker
+that read the row before the move could then follow it. The measurements below
+suggest a different plan: document the window now, and build the pointer
+later for writers and lockers together. This section asks for review of that
+change before any code.
+
+**What a locker gets today, measured on `db30f4c5`, PG 18.** An older
+transaction read the table, then `compact_rewrite` moved row 1 and committed.
+The older transaction then ran one statement on row 1:
+
+| statement | READ COMMITTED | REPEATABLE READ |
+|---|---|---|
+| `SELECT` | the row | the row |
+| `FOR KEY SHARE`, `FOR UPDATE` | the row, locked | 40001 |
+| `UPDATE`, `DELETE` | done | 40001 `row group was compacted concurrently` |
+
+At READ COMMITTED each statement takes a new snapshot, which sees the moved
+row. So a locker gets 40001 only in a short race: its statement's snapshot was
+taken before the rewrite committed, and it pins after. Four lockers on random
+rows, with a writer deleting and reinserting 200 rows every 50 ms, measured:
+
+| rewrites | locks | 40001 | per 1000 |
+|---|---|---|---|
+| forced `compact_rewrite` every 0.5 s | 87,053 | 344 | 3.95 |
+| none | 110,500 | 0 | 0 |
+| the daemon at its defaults, 5 minutes | 474,658 | 12 | 0.03 |
+
+The daemon is off by default. OffgridwithJD's daemon run, with a 1 s naptime
+and 0.01 thresholds, gave 0.14 %.
+
+**What a pointer can fix.** At READ COMMITTED, `ExecLockRows` passes
+`TUPLE_LOCK_FLAG_FIND_LAST_VERSION`, and a `TM_Ok` with `traversed` set
+re-checks the quals on the new version (`nodeLockRows.c`). So a pointer the
+locker follows would remove the race, in every mode. At REPEATABLE READ the
+flag is not passed, and `TM_Updated` raises 40001 whatever the table does. The
+foreign-key check `RI_FKey_check` uses the transaction snapshot at REPEATABLE
+READ unless the referenced table is partitioned (`ri_triggers.c`,
+`ri_PerformCheck`). So no pointer helps there.
+
+**Why not build it now.**
+
+- **Writers fail in the same window, on main.** `docs/limitations.md` already
+  says so. A DELETE or UPDATE can get 40001 when a rewrite retires the group it
+  read. A pointer for lockers alone would leave a FOR UPDATE that succeeds,
+  followed by an UPDATE of the same row that fails. Lockers and writers should
+  follow a moved row together.
+- **That is #2425's work.** #2425 is READ COMMITTED following the update
+  chain. A rewrite's move is a non-key UPDATE by the system, so the same
+  follow serves it.
+- **The cost is in every rewrite path.** `recluster` sorts the rows. So its
+  map from old to new row numbers needs one entry per moved row. Today a
+  rewrite retires the group's `row_forward` rows. They would have to stay
+  until the rewrite's xid precedes OldestXmin.
+
+**Proposal.**
+
+1. No 5b code. Step 6 follows step 5.
+2. Step 7's `docs/limitations.md` text adds row locks, and so foreign-key
+   checks, to the existing 40001 paragraph for writers. It gives the race at
+   READ COMMITTED and the wider case at REPEATABLE READ.
+3. A step 6 arm pins the READ COMMITTED race for a foreign-key check. A child
+   INSERT's check pauses at the `pin` hold point, and a rewrite moves the
+   parent row meanwhile. The INSERT gets 40001. Today that is the documented result. #2425 turns
+   it into success.
+4. A comment on #2425 records that its follow must cover a rewrite's move, for
+   writers and lockers both, with this arm as its red test.
 
 ## 9. What it unlocks
 
