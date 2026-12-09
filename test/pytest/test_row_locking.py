@@ -156,6 +156,17 @@ ARMS = [
     # index check, and then fails with 0A000. So only "ok|1:10" tests the design.
     ("ON CONFLICT DO UPDATE waits for an open UPDATE of the conflicting row and applies its values once it commits",
      "waits|ok|1:10", "waits|ok|1:10", "", U1, "COMMIT", UPS, {}),
+    # step 6 review G2 and G3, and item 5 (section 6a)
+    ("at REPEATABLE READ, ON CONFLICT DO UPDATE that waits for an open UPDATE of the conflicting row fails with 40001 once it commits",
+     "MEASURE", "MEASURE", "", U1, "COMMIT", UPS, {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};", "post": "ROLLBACK"}),
+    ("at REPEATABLE READ, ON CONFLICT DO NOTHING that waits for an open UPDATE of the conflicting row fails with 40001 once it commits",
+     "MEASURE", "MEASURE", "", U1, "COMMIT", "INSERT INTO {t} VALUES (1, 10) ON CONFLICT (id) DO NOTHING;", {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};", "post": "ROLLBACK"}),
+    ("ON CONFLICT DO UPDATE RETURNING (xmax = 0) reports an updated row as not inserted and a new row as inserted",
+     "MEASURE", "MEASURE", "", "SELECT 1;", "COMMIT", "WITH r AS (INSERT INTO {t} VALUES (1, 10), (5000, 1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, (xmax = 0) AS ins) SELECT string_agg(id || ':' || ins, ',' ORDER BY id) FROM r;", {}),
+    ("an UPDATE after FOR UPDATE of the same row in the same transaction returns its new version with a nonzero xmax",
+     "MEASURE", "MEASURE", "", "SELECT 1;", "COMMIT", "BEGIN; SELECT v FROM {t} WHERE id = 1 FOR UPDATE; WITH r AS (UPDATE {t} SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;", {"post": "COMMIT"}),
+    ("a plain UPDATE returns its new version with xmax 0",
+     "MEASURE", "MEASURE", "", "SELECT 1;", "COMMIT", "WITH r AS (UPDATE {t} SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;", {}),
     # NOWAIT and SKIP LOCKED against an in-progress writer
     ("FOR UPDATE NOWAIT of a row an open UPDATE changed fails with 55P03",
      "none|55P03|1:0", "none|55P03|1:0", "", U1, "ROLLBACK", f"{LK} FOR UPDATE NOWAIT;", {}),
