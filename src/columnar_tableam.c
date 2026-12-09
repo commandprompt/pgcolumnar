@@ -3070,32 +3070,23 @@ pgcolumnar_moved_row_visible(Relation rel, uint64 rowNumber, Snapshot snapshot,
 }
 
 /*
- * pgcolumnar_tuple_satisfies_snapshot
- *		Can snapshot see the row the slot holds? (#2060)
- *
- *		This used to answer yes without looking. Core relies on the answer for
- *		INSERT ... ON CONFLICT DO NOTHING at REPEATABLE READ and SERIALIZABLE:
- *		when the snapshot cannot see the conflicting row, and another transaction
- *		inserted it, core raises a serialization failure. Answering yes skipped
- *		the row and committed instead.
- *
- *		The row is found by the slot's item pointer. A row still in this
- *		transaction's write buffer is visible: the transaction wrote it.
- *
- *		On a "no", the row group's xmin is kept in the slot, because core reads
- *		xmin next to decide whether the row is this transaction's own. When no
- *		row group holds the row, xmin stays invalid and getsysattr fails.
+ * pgcolumnar_row_satisfies_snapshot
+ *		Can snapshot see row rowNumber? The answer of tuple_satisfies_snapshot,
+ *		by row number, so the write paths can ask it of the crosscheck (#2462).
+ *		On a "no", *xmin is the xid that inserted the row: this transaction's for
+ *		a row it still buffers, else the row's group's, else invalid when no
+ *		group holds the row.
  */
 static bool
-pgcolumnar_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
-								  Snapshot snapshot)
+pgcolumnar_row_satisfies_snapshot(Relation rel, uint64 rowNumber, Snapshot snapshot,
+								TransactionId *xmin)
 {
-	uint64		rowNumber = PgColumnarItemPointerToRowNumber(&slot->tts_tid);
 	int			natts = RelationGetDescr(rel)->natts;
 	Datum	   *values;
 	bool	   *nulls;
 	bool		buffered;
 
+	*xmin = InvalidTransactionId;
 	if (PgColumnarRowIsLive(rel, snapshot, rowNumber))
 		return true;
 
@@ -3119,8 +3110,7 @@ pgcolumnar_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
 	{
 		pfree(values);
 		pfree(nulls);
-		if (slot->tts_ops == &PgColumnarSlotOps)
-			((PgColumnarSlot *) slot)->xmin = GetCurrentTransactionId();
+		*xmin = GetCurrentTransactionId();
 		return false;
 	}
 	pfree(values);
@@ -3141,11 +3131,74 @@ pgcolumnar_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
 		else
 			groupXmin = InvalidTransactionId;
 
-		if (slot->tts_ops == &PgColumnarSlotOps)
-			((PgColumnarSlot *) slot)->xmin = groupXmin;
+		*xmin = groupXmin;
 	}
 
 	return false;
+}
+
+/*
+ * pgcolumnar_tuple_satisfies_snapshot
+ *		Can snapshot see the row the slot holds? (#2060)
+ *
+ *		This used to answer yes without looking. Core relies on the answer for
+ *		INSERT ... ON CONFLICT DO NOTHING at REPEATABLE READ and SERIALIZABLE:
+ *		when the snapshot cannot see the conflicting row, and another transaction
+ *		inserted it, core raises a serialization failure. Answering yes skipped
+ *		the row and committed instead.
+ *
+ *		The row is found by the slot's item pointer. A row still in this
+ *		transaction's write buffer is visible: the transaction wrote it.
+ *
+ *		On a "no", the row group's xmin is kept in the slot, because core reads
+ *		xmin next to decide whether the row is this transaction's own. When no
+ *		row group holds the row, xmin stays invalid and getsysattr fails.
+ */
+static bool
+pgcolumnar_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
+								  Snapshot snapshot)
+{
+	TransactionId xmin;
+
+	if (pgcolumnar_row_satisfies_snapshot(rel,
+										PgColumnarItemPointerToRowNumber(&slot->tts_tid),
+										snapshot, &xmin))
+		return true;
+	if (slot->tts_ops == &PgColumnarSlotOps)
+		((PgColumnarSlot *) slot)->xmin = xmin;
+	return false;
+}
+
+/*
+ * pgcolumnar_crosscheck_refuses
+ *		A foreign-key action at REPEATABLE READ or SERIALIZABLE finds its rows at
+ *		the latest snapshot and passes the transaction snapshot as crosscheck
+ *		(#2462). A row the crosscheck cannot see was committed after the
+ *		transaction began, and changing it would change a row the transaction
+ *		never saw. heap_delete and heap_update return TM_Updated for it, before
+ *		they change anything, and the executor raises 40001. So does this, and
+ *		the callers ask it before any delete mark, new version or lock.
+ *
+ *		tmfd as heap fills it: ctid the row's own tid (it was not updated
+ *		anywhere), xmax the row's update xid, which for a row no one changed is
+ *		invalid, and cmax invalid.
+ */
+static bool
+pgcolumnar_crosscheck_refuses(Relation rel, ItemPointer tid, Snapshot crosscheck,
+							TM_FailureData *tmfd)
+{
+	TransactionId xmin;
+
+	if (crosscheck == InvalidSnapshot)
+		return false;
+	if (pgcolumnar_row_satisfies_snapshot(rel, PgColumnarItemPointerToRowNumber(tid),
+										crosscheck, &xmin))
+		return false;
+
+	ItemPointerCopy(tid, &tmfd->ctid);
+	tmfd->xmax = InvalidTransactionId;
+	tmfd->cmax = InvalidCommandId;
+	return true;
 }
 
 /*
@@ -3308,6 +3361,10 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 	if (PgColumnarRowWriteConflict(rel, tid, cid, wait, tmfd, &conflict))
 		return conflict;
 
+	/* #2462: a row the crosscheck cannot see is not deleted */
+	if (pgcolumnar_crosscheck_refuses(rel, tid, crosscheck, tmfd))
+		return TM_Updated;
+
 	/*
 	 * A row moving to another partition is deleted here and inserted there, and
 	 * the insert reaches the destination's unique check before this delete is
@@ -3360,6 +3417,13 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	{
 		*lockmode = LockTupleExclusive;
 		return conflict;
+	}
+
+	/* #2462: a row the crosscheck cannot see is not updated */
+	if (pgcolumnar_crosscheck_refuses(rel, otid, crosscheck, tmfd))
+	{
+		*lockmode = LockTupleExclusive;
+		return TM_Updated;
 	}
 
 	/*
@@ -5689,6 +5753,12 @@ pgcolumnar_reject_drop_projected_column(AlterTableStmt *stmt)
  * such a column (vacuum_sorted, #751) is in the old order too: its claim to the
  * planner names the key by column, not by type, so the recorded kind is cleared,
  * which the planner already reads as "order unknown" and refuses.
+ *
+ * A TYPED table's column changes through its type (#2466): ALTER TYPE ... ALTER
+ * ATTRIBUTE ... CASCADE arrives as an AlterTableStmt whose objtype is OBJECT_TYPE
+ * and whose relation is the composite type. Its typed tables are found by
+ * pg_class.reloftype, as the RENAME ATTRIBUTE hook finds them (#2177), and their
+ * partitions and inheritors are walked as above.
  */
 typedef struct PgColumnarCollationsBefore
 {
@@ -5714,6 +5784,37 @@ pgcolumnar_attcollation_and_type(Oid relid, AttrNumber attnum, Oid *coll, Oid *t
 	}
 }
 
+/*
+ * pgcolumnar_typed_tables
+ *		The tables whose row type is typeOid (pg_class.reloftype), found as
+ *		PostgreSQL's own find_typed_table_dependencies finds them: pg_class has
+ *		no index on reloftype. The rename that calls this already holds
+ *		AccessExclusiveLock on each of them. pgcolumnar_collations_before
+ *		calls it before ALTER TYPE ... ALTER ATTRIBUTE runs and takes no lock
+ *		on them, as it takes none on a named table (#2466).
+ */
+static List *
+pgcolumnar_typed_tables(Oid typeOid)
+{
+	Relation	classRel;
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	List	   *result = NIL;
+
+	if (!OidIsValid(typeOid))
+		return NIL;
+	classRel = table_open(RelationRelationId, AccessShareLock);
+	ScanKeyInit(&key[0], Anum_pg_class_reloftype, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(typeOid));
+	scan = systable_beginscan(classRel, InvalidOid, false, NULL, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		result = lappend_oid(result, ((Form_pg_class) GETSTRUCT(tuple))->oid);
+	systable_endscan(scan);
+	table_close(classRel, AccessShareLock);
+	return result;
+}
+
 static List *
 pgcolumnar_collations_before(AlterTableStmt *stmt)
 {
@@ -5731,7 +5832,31 @@ pgcolumnar_collations_before(AlterTableStmt *stmt)
 	relid = RangeVarGetRelid(stmt->relation, NoLock, true);
 	if (!OidIsValid(relid))
 		return NIL;
-	rels = find_all_inheritors(relid, NoLock, NULL);
+	if (stmt->objtype == OBJECT_TYPE)
+	{
+		/*
+		 * ALTER TYPE ... ALTER ATTRIBUTE ... CASCADE (#2466): the relation
+		 * named is the composite type, and the columns changed are those of
+		 * every table of that type, and of their partitions and inheritance
+		 * children, to which the change recurses. A typed table is no
+		 * inheritor of its type, so walking the type's inheritors recorded
+		 * nothing, and a typed table kept int4's or the old collation's
+		 * bounds. PostgreSQL refuses ALTER TABLE ... ALTER COLUMN TYPE on a
+		 * typed table, so this is the only way its column changes type.
+		 */
+		List	   *typed;
+
+		if (get_rel_relkind(relid) != RELKIND_COMPOSITE_TYPE)
+			return NIL;
+		typed = pgcolumnar_typed_tables(get_rel_type_id(relid));
+		rels = NIL;
+		foreach(lc, typed)
+			rels = list_concat_unique_oid(rels,
+										  find_all_inheritors(lfirst_oid(lc), NoLock, NULL));
+		list_free(typed);
+	}
+	else
+		rels = find_all_inheritors(relid, NoLock, NULL);
 	foreach(lc, rels)
 	{
 		Oid			r = lfirst_oid(lc);
@@ -5927,35 +6052,6 @@ pgcolumnar_follow_column_rename(Oid relid, const char *oldName, const char *newN
 		PgColumnarRenameProjectionDeclarationColumn(kid, oldName, newName);
 	}
 	list_free(kin);
-}
-
-/*
- * pgcolumnar_typed_tables
- *		The tables whose row type is typeOid (pg_class.reloftype), found as
- *		PostgreSQL's own find_typed_table_dependencies finds them: pg_class has
- *		no index on reloftype. The rename that calls this already holds
- *		AccessExclusiveLock on each of them.
- */
-static List *
-pgcolumnar_typed_tables(Oid typeOid)
-{
-	Relation	classRel;
-	ScanKeyData key[1];
-	SysScanDesc scan;
-	HeapTuple	tuple;
-	List	   *result = NIL;
-
-	if (!OidIsValid(typeOid))
-		return NIL;
-	classRel = table_open(RelationRelationId, AccessShareLock);
-	ScanKeyInit(&key[0], Anum_pg_class_reloftype, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(typeOid));
-	scan = systable_beginscan(classRel, InvalidOid, false, NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
-		result = lappend_oid(result, ((Form_pg_class) GETSTRUCT(tuple))->oid);
-	systable_endscan(scan);
-	table_close(classRel, AccessShareLock);
-	return result;
 }
 
 /*

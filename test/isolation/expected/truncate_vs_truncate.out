@@ -1,6 +1,6 @@
-Parsed test spec with 3 sessions
+Parsed test spec with 4 sessions
 
-starting permutation: q_wait o_prep o_begin o_trunc t_trunc o_commit
+starting permutation: q_wait o_prep t_set q_wait l_lock o_trunc t_trunc l_commit l_check
 step q_wait: CALL iso_wait_quiet();
 step o_prep: SET pgcolumnar.enable_end_truncation = on; SELECT pgcolumnar.compact('iso');
 compact
@@ -8,9 +8,39 @@ compact
       1
 (1 row)
 
-step o_begin: BEGIN;
-step o_trunc: SELECT (pgcolumnar.truncate('iso') > 0) AS reclaimed;
-ERROR:  pgcolumnar.truncate() cannot run inside a transaction block
-step t_trunc: SET pgcolumnar.enable_end_truncation = on; SELECT (pgcolumnar.truncate('iso') > 0) AS reclaimed;
-ERROR:  pgcolumnar.truncate() cannot run inside a transaction block
-step o_commit: COMMIT;
+step t_set: SET pgcolumnar.enable_end_truncation = on;
+step q_wait: CALL iso_wait_quiet();
+step l_lock: BEGIN; LOCK TABLE iso IN SHARE UPDATE EXCLUSIVE MODE;
+step o_trunc: INSERT INTO trunc_result SELECT 'o', pgcolumnar.truncate('iso') > 0; <waiting ...>
+step t_trunc: INSERT INTO trunc_result SELECT 't', pgcolumnar.truncate('iso') > 0; <waiting ...>
+step l_commit: COMMIT;
+step o_trunc: <... completed>
+step t_trunc: <... completed>
+step l_check: 
+	WITH r AS (
+		SELECT file_offset AS o,
+			   (byte_length + bpp - 1) / bpp * bpp AS l
+		  FROM pgcolumnar.row_group,
+			   (SELECT current_setting('block_size')::bigint - 24 AS bpp) p
+		 WHERE storage_id = pgcolumnar.get_storage_id('iso') AND byte_length > 0
+		UNION ALL
+		SELECT file_offset, byte_length
+		  FROM pgcolumnar.free_space
+		 WHERE storage_id = pgcolumnar.get_storage_id('iso')
+	), w AS (
+		SELECT o, l, max(o + l) OVER (ORDER BY o, l ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prev_end
+		  FROM r
+	)
+	SELECT (SELECT count(*) FROM trunc_result) AS truncations,
+		   (SELECT count(*) FROM trunc_result WHERE reclaimed) AS reclaimed,
+		   (SELECT count(*) FROM iso) AS rows,
+		   (SELECT count(*) FROM w WHERE o < prev_end) AS overlaps,
+		   (SELECT coalesce(max(o + l), 0) FROM r)
+			 <= pg_relation_size('iso') / current_setting('block_size')::bigint
+				* (current_setting('block_size')::bigint - 24) AS within_file;
+
+truncations|reclaimed|rows|overlaps|within_file
+-----------+---------+----+--------+-----------
+          2|        1|2000|       0|t          
+(1 row)
+

@@ -179,4 +179,81 @@ q "CREATE TABLE tp (k int, c int) USING pgcolumnar;
 check "a projection sorted on the int column answers a range as heap does after int4 to oid" \
 	"$(same_as tp tsh "SELECT count(*) || ':' || min(c) FROM %T WHERE c > 3000000000;")" "same"
 
+
+# ---- a TYPED table's column, changed through its type (#2466) -----------------
+#
+# PostgreSQL refuses ALTER TABLE ... ALTER COLUMN TYPE on a typed table
+# (CREATE TABLE x OF t); ALTER TYPE t ALTER ATTRIBUTE ... CASCADE changes the
+# column instead, in place, in every table of that type and in their partitions
+# and inheritance children. The guard above resolved the statement's relation,
+# which is the composite type, and walked its inheritors: no typed table is one,
+# so every typed table kept int4's bounds and its sorted claim. On main at
+# a9dc962b, WHERE a = 5 found 0 rows where heap found 1, and min|max read
+# 4294966797|500 where heap read 0|4294967295.
+#
+# The heap control is a heap table OF THE SAME TYPE: one ALTER TYPE changes both.
+q "CREATE TYPE ty AS (k int, c int);
+   CREATE TABLE tyc OF ty USING pgcolumnar;
+   CREATE TABLE tyh OF ty;
+   CREATE TABLE tys OF ty USING pgcolumnar;
+   CREATE TABLE tyj OF ty USING pgcolumnar;
+   CREATE TABLE typ OF ty PARTITION BY RANGE (k);
+   CREATE TABLE typ1 PARTITION OF typ FOR VALUES FROM (0) TO (100000) USING pgcolumnar;
+   CREATE TABLE tyi OF ty USING pgcolumnar;
+   CREATE TABLE tyik (k int, c int) USING pgcolumnar;
+   ALTER TABLE tyik INHERIT tyi;" >/dev/null
+q "SELECT pgcolumnar.set_options('tyc', stripe_row_limit => 1000, chunk_group_row_limit => 1000);" >/dev/null
+for t in tyc tyh typ tyik; do
+	q "INSERT INTO $t SELECT g, CASE WHEN g % 2 = 0 THEN g ELSE -g END FROM generate_series(1, 3000) g;" >/dev/null
+done
+q "INSERT INTO tys SELECT g, CASE WHEN g % 2 = 0 THEN g ELSE -g END FROM generate_series(1, 3000) g ORDER BY g % 7, g;
+   SELECT pgcolumnar.vacuum_sorted('tys', 'c');
+   INSERT INTO tyj SELECT g, CASE WHEN g % 2 = 0 THEN g ELSE -g END FROM generate_series(1, 3000) g;
+   SELECT pgcolumnar.add_projection('tyj', 'tyj_by_c', columns => ARRAY['c', 'k'], sort_key => ARRAY['c']);" >/dev/null
+check "premise: the typed table has several row groups" \
+	"$(q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('tyc');")" "3"
+check "premise: before the change the typed table's extent is int4's bound" \
+	"$(q "SELECT coalesce((SELECT minimum || '|' || maximum FROM pgcolumnar.column_extent('tyc', 'c')), 'none');")" \
+	"$(q "SELECT min(c) || '|' || max(c) FROM tyh;")"
+fn_before="$(q "SELECT string_agg(pg_relation_filenode(r)::text, ',' ORDER BY r) FROM unnest(ARRAY['tyc','tys','tyj','typ1','tyik']::regclass[]) r;")"
+q "ALTER TYPE ty ALTER ATTRIBUTE c TYPE oid CASCADE;" >/dev/null
+check "premise: ALTER TYPE changed every typed table, partition and child to oid and rewrote none" \
+	"$(q "SELECT string_agg(pg_relation_filenode(r)::text, ',' ORDER BY r) || ':' ||
+	             (SELECT count(*) FROM pg_attribute WHERE attname = 'c' AND atttypid = 'oid'::regtype
+	                AND attrelid = ANY (ARRAY['tyc','tyh','tys','tyj','typ1','tyik']::regclass[]))
+	      FROM unnest(ARRAY['tyc','tys','tyj','typ1','tyik']::regclass[]) r;")" "$fn_before:6"
+check "a typed table altered through its type: an equality on a small value returns heap's rows" \
+	"$(same_as tyc tyh "SELECT count(*) FROM %T WHERE c = 4;")" "same"
+check "a typed table altered through its type: an equality on a value that was negative returns heap's rows" \
+	"$(same_as tyc tyh "SELECT count(*) FROM %T WHERE c = 4294967295;")" "same"
+check "a typed table altered through its type: a range above every int4 value returns heap's rows" \
+	"$(same_as tyc tyh "SELECT count(*) || ':' || min(c) || '|' || max(c) FROM %T WHERE c > 3000000000;")" "same"
+check "a typed table altered through its type: a range below a small value returns heap's rows" \
+	"$(same_as tyc tyh "SELECT count(*) || ':' || min(c) || '|' || max(c) FROM %T WHERE c < 100;")" "same"
+check "a typed table altered through its type: min and max are heap's" \
+	"$(same_as tyc tyh "SELECT min(c) || '|' || max(c) FROM %T;")" "same"
+check "a typed table altered through its type: the extent is not int4's bound" \
+	"$(q "SELECT coalesce((SELECT minimum || '|' || maximum FROM pgcolumnar.column_extent('tyc', 'c')), 'none')
+	         IN ('none', (SELECT min(c) || '|' || max(c) FROM tyh))::text;")" "true"
+check "a typed table sorted on int4 orders ORDER BY ... LIMIT as heap does after ALTER TYPE" \
+	"$(same_as tys tyh "SELECT string_agg(c::text, ',') FROM (SELECT c FROM %T ORDER BY c LIMIT 6) x;")" "same"
+check "a typed table's projection sorted on the column answers a range as heap does after ALTER TYPE" \
+	"$(same_as tyj tyh "SELECT count(*) || ':' || min(c) FROM %T WHERE c > 3000000000;")" "same"
+check "a columnar partition of a typed partitioned table answers as heap does after ALTER TYPE" \
+	"$(same_as typ1 tyh "SELECT count(*) || ':' || min(c) || '|' || max(c) FROM %T WHERE c > 3000000000;")" "same"
+check "a columnar inheritance child of a typed table answers as heap does after ALTER TYPE" \
+	"$(same_as tyik tyh "SELECT count(*) || ':' || min(c) || '|' || max(c) FROM %T WHERE c > 3000000000;")" "same"
+
+# The collation-only change, through the type.
+q "CREATE TYPE tyt AS (k int, s text COLLATE \"C\");
+   CREATE TABLE tytc OF tyt USING pgcolumnar;
+   CREATE TABLE tyth OF tyt;
+   INSERT INTO tytc SELECT k, s FROM ch WHERE k <= 3000;
+   INSERT INTO tyth SELECT k, s FROM ch WHERE k <= 3000;
+   ALTER TYPE tyt ALTER ATTRIBUTE s TYPE text COLLATE \"$COLL\" CASCADE;" >/dev/null
+check "a typed table's collation changed through its type: min and max are heap's" \
+	"$(same_as tytc tyth "SELECT min(s) || '|' || max(s) FROM %T;")" "same"
+check "a typed table's collation changed through its type: a range below an upper-case bound returns heap's rows" \
+	"$(same_as tytc tyth "SELECT count(*) || ':' || string_agg(DISTINCT s, ',' ORDER BY s) FROM %T WHERE s < 'B';")" "same"
+
 pgc_summary

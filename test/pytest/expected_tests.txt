@@ -3255,8 +3255,10 @@ guard_tests 961
 # restated by jdatcmd onto c91959b8: 10133 + 24 (this branch's tests) = 10157.
 # restated by jdatcmd onto 92ea3a5f: 10157 + 23 (this branch's tests) = 10180.
 # restated by jdatcmd onto 83a6d93c: 10180 + 0 (this branch's tests) = 10180.
-# restated after the merge of origin/main 9ef6788e into fix/2053-index-rebuild-owner: 10180 + 7
-# (the seven arms of test_maintenance_runs_as_owner.py, #2053) = 10187, main by collection.
-# cluster_tests 10187 -> 10188 for the merge_small_groups arm of test_maintenance_runs_as_owner.py: a
-# superuser's merge_small_groups runs the owner's index expressions and predicates as the owner, by collection.
-cluster_tests 10188
+# restated by jdatcmd onto 7d17e877: 10180 + 0 (this branch's tests) = 10180.
+# #2462 (OffgridwithJD): 10180 + 19 (test_fk_crosscheck.py, the twin of the new fk_crosscheck suite) = 10199.
+# #2462 review (jdatcmd, the moved-row arm): 10199 + 2 (test_fk_crosscheck.py, 19 -> 21) = 10201.
+# #2466 (OffgridwithJD): 10201 + 1 (test_collation_change.py, test_a_typed_table_altered_through_its_type) = 10202.
+# restated after merging origin/main (36162c6e) into fix/2053-index-rebuild-owner:
+# 10202 + 8 (the 8 arms of test_maintenance_runs_as_owner.py, #2053) = 10210.
+cluster_tests 10210
