@@ -856,8 +856,8 @@ mutants.
   command. G4's conflict detection, PG 18 and later. G5's four partitioned-parent
   arms. NO ACTION and RESTRICT from a heap parent into a columnar child, found by
   OffgridwithJD. A cursor declared `FOR UPDATE`. Step 5b's two documented arms.
-- **Mutants.** Each of these is killed by the arm it targets, in both harnesses
-  alike: FILLCALLER, LATESTLOOKUP, XMAXZERO, XMAXALWAYS, SELFLOCK0A000,
+- **Mutants.** The arm each one targets kills it, in both harnesses. They are
+  FILLCALLER, LATESTLOOKUP, XMAXZERO, XMAXALWAYS, SELFLOCK0A000,
   CMAXCURRENT, NOFLUSHEDMARK, NOFLUSHWAIT, NOBUSY and NOCOUNT. FILLVISIBLE is
   equivalent: `tuple_satisfies_snapshot` sets the slot's xmin before it answers
   "not visible", so the fill's xmin is never read.
