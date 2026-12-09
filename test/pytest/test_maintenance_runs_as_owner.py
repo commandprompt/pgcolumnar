@@ -211,7 +211,7 @@ def test_a_superuser_runs_the_owners_index_code_as_the_owner(pgc_conn, expect, c
         "SELECT has_schema_privilege(%s, 'pgcolumnar', 'USAGE')", (ROLE,)
     ).fetchone()[0]
     expect.text(repr(has_pgc_usage), "False",
-                f"premise: {ROLE} lacks USAGE on schema pgcolumnar")
+                f"premise: {ROLE} lacks USAGE on schema pgcolumnar before {fn}")
     caller, caller_is_super, (after, path_after), seen, path, major, returned = \
         _run_as_superuser(pgc_conn, call)
     expect.text(repr(caller_is_super), "True", f"premise: the caller of {fn} is a superuser")
@@ -341,7 +341,7 @@ def test_error_inside_switched_rewrite_restores_caller_on_savepoint_rollback(
             "SELECT current_user, current_setting('search_path')"
         ).fetchone()
         expect.text(repr(caller_is_super), "True",
-                    f"premise: the caller of {fn} is a superuser")
+                    f"premise: the caller of {fn} is a superuser before the savepoint rollback")
         expect.sqlstate(exc.value, "P0001",
                         f"premise: {fn} evaluated seen() and hit the planted error")
         expect.text(after, caller,
@@ -370,7 +370,7 @@ def test_noop_rewrite_restores_caller(pgc_conn, expect, call):
             "SELECT current_user, current_setting('search_path')"
         ).fetchone()
         expect.text(repr(caller_is_super), "True",
-                    f"premise: the caller of {fn} is a superuser")
+                    f"premise: the caller of {fn} is a superuser before the no-op pass")
         expect.at_least(first_ret, 1,
                         f"premise: {fn} rewrote at least one group before the no-op pass")
         expect.num(returned, 0, f"premise: {fn} was a no-op on the second pass")

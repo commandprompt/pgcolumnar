@@ -1433,7 +1433,8 @@ true until the next version shipped.
   `merge_small_groups` (#2254) re-inserts the rows it merges by the same route
   and had the same hole; it switches too.
   `vacuum`, `vacuum_sorted` and `cluster` rebuild indexes through PostgreSQL,
-  which already switched. `test_maintenance_runs_as_owner.py`.
+  which already switched. `test/maintenance_runs_as_owner.sh` and
+  `test_maintenance_runs_as_owner.py`.
 - A build can leave out zstd or lz4 on a server that has them (#2385). The
   sources tested PostgreSQL's `HAVE_LIBZSTD` and `HAVE_LIBLZ4`, which
   `pg_config.h` defines on every server configured `--with-zstd`/`--with-lz4`,

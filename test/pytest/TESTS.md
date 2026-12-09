@@ -19399,6 +19399,23 @@ Removal proof on PG 18: each mutant fails at least one test.
 | GUC nest level not restored (`search_path` stays restricted) | the four rewrite verbs |
 | no `RestrictSearchPath()` (PG 17 and 18) | the four rewrite verbs |
 
+**The shell twin** is `test/maintenance_runs_as_owner.sh` (#2056 review): the same 153 checks under the same names (`compare_to_bash.py`: 0 missing). Its race arm is the same lock interleaving: the holder session keeps `ALTER TABLE m OWNER TO` the superuser uncommitted until the poll has seen mallory's `SET ROLE` session waiting for `m`'s relation lock. Every name is unique, because the ledger gate refuses a key that covers two checks: the USAGE premise names its verb (`premise: pgc_mallory lacks USAGE on schema pgcolumnar before <verb>`), and the superuser premise of the savepoint and no-op tests says which (`... is a superuser before the savepoint rollback`, `... before the no-op pass`). These were renamed in this file to match.
+
+Removal proof for the twin pair on PG 18, shell suite / pytest file (pytest stops a test at its first failure, and the race test raises an unnamed AssertionError when the verb succeeds, so its counts are by test):
+
+| mutant | shell checks red | pytest tests red |
+| --- | --- | --- |
+| `require_table_owner_after_lock` never refuses | 16: the eight race arms (`refused with 42501`) and the eight `index code never ran` | 8: the race test for all eight verbs |
+| no switch in the four online rewrites | 8: owner and restricted-path arms | 4 |
+| switch without `SECURITY_RESTRICTED_OPERATION` | 4: owner arms | 4 |
+| switch to the caller instead of the owner | 4: owner arms | 4 |
+| caller's user id not restored | 16: four `current user again`, and four no-op arms each for `current_user`, `SET ROLE`, `RESET role` | 8 (plus 8 teardown errors) |
+| GUC nest level not restored | 8: four `search_path is back` and four `search_path is back after no-op` | 8 |
+| no `RestrictSearchPath()` | 4: restricted-path arms | 4 |
+| `restore_caller` only when the verb rewrote or retired a group | 16: the four no-op arms of each online rewrite | 4 |
+
+Ledger: 153 rows, 48 dated by the mutants above, 105 `never`. The `never` rows are the premises, the controls (`vacuum`, `vacuum_sorted`, `cluster`, `cluster_hilbert` in the superuser test, which core's `index_build` switches), the `caller role unchanged after refusal` arms, and the savepoint arms: subtransaction abort, not the extension, puts back the user id, the security context and the GUC nest level, so no change to the extension can redden them.
+
 ### Every test
 
 | test | what it holds |
