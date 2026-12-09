@@ -159,6 +159,10 @@ ARMS = [
     # step 6 review G2 and G3, and item 5 (section 6a)
     ("at REPEATABLE READ, ON CONFLICT DO UPDATE that waits for an open UPDATE of the conflicting row fails with 40001 once it commits",
      "waits|40001|1:5", "waits|40001|1:5", "", U1, "COMMIT", UPS, {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};", "post": "ROLLBACK"}),
+    ("at REPEATABLE READ, ON CONFLICT DO UPDATE that waits for an open INSERT of the conflicting key fails with 40001 once it commits",
+     "waits|40001|1:7", "waits|40001|1:7", "", "INSERT INTO {t} VALUES (5000, 7);", "COMMIT",
+     "INSERT INTO {t} VALUES (5000, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;",
+     {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};", "post": "ROLLBACK", "row": ROW5000}),
     ("at REPEATABLE READ, ON CONFLICT DO NOTHING that waits for an open UPDATE of the conflicting row fails with 40001 once it commits",
      "waits|40001|1:5", "waits|40001|1:5", "", U1, "COMMIT", "INSERT INTO {t} VALUES (1, 10) ON CONFLICT (id) DO NOTHING;", {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};", "post": "ROLLBACK"}),
     ("ON CONFLICT DO UPDATE RETURNING (xmax = 0) reports an updated row as not inserted and a new row as inserted",

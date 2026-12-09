@@ -338,6 +338,12 @@ both "ON CONFLICT DO UPDATE waits for an open UPDATE of the conflicting row and 
 # xmax: the new version shows the transaction's xid when it locked the old row first.
 both "at REPEATABLE READ, ON CONFLICT DO UPDATE that waits for an open UPDATE of the conflicting row fails with 40001 once it commits" \
 	"waits|40001|1:5" "waits|40001|1:5" "" "$U1" COMMIT "INSERT INTO %s VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;"
+# The conflicting row is new: no mark, live at the latest snapshot, invisible to a's.
+# tuple_lock fills the slot at the latest snapshot; ExecCheckTupleVisible must still
+# refuse it (FILLVISIBLE).
+both "at REPEATABLE READ, ON CONFLICT DO UPDATE that waits for an open INSERT of the conflicting key fails with 40001 once it commits" \
+	"waits|40001|1:7" "waits|40001|1:7" "" "INSERT INTO %s VALUES (5000, 7);" COMMIT "INSERT INTO %s VALUES (5000, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;" \
+	"SELECT count(*) || ':' || coalesce(min(v), -1) FROM %s WHERE id = 5000"
 both "at REPEATABLE READ, ON CONFLICT DO NOTHING that waits for an open UPDATE of the conflicting row fails with 40001 once it commits" \
 	"waits|40001|1:5" "waits|40001|1:5" "" "$U1" COMMIT "INSERT INTO %s VALUES (1, 10) ON CONFLICT (id) DO NOTHING;" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;"
 both "ON CONFLICT DO UPDATE RETURNING (xmax = 0) reports an updated row as not inserted and a new row as inserted" \
