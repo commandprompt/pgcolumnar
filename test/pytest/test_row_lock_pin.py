@@ -182,6 +182,11 @@ def _follow_buffered(dsn):
             ao = rl1._outcome(a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE"))
         except psycopg.Error as exc:
             ao = rl1._err(exc)
+        with psycopg.connect(dsn, autocommit=True) as w:
+            sp = w.execute("SELECT count(*) FROM pg_locks WHERE pid = %s AND locktype = 'advisory' "
+                           "AND objsubid = 117", (a.info.backend_pid,)).fetchone()[0]
+            bh = w.execute("SELECT count(*) FROM pg_stat_activity WHERE pid = %s "
+                           "AND wait_event_type = 'Extension'", (b.info.backend_pid,)).fetchone()[0]
         th.join(60)
         b.execute("COMMIT")
         c.rollback()
@@ -193,7 +198,7 @@ def _follow_buffered(dsn):
         a.close()
         b.close()
         c.close()
-    return f"hold:{h} a:{ao} rw:{rw} del:{d}"
+    return f"hold:{h} a:{ao} spin:{sp} bstill:{bh} rw:{rw} del:{d}"
 
 
 def _vacuum_claim(dsn):
@@ -291,6 +296,32 @@ def _follow_check(dsn):
     return f"hold:{h} rw:{rw} a:{got.get('a', 'no outcome')} del:{d}"
 
 
+def _follow_two(dsn):
+    t = "ft"
+    _fresh(dsn, t)
+    b = _held(dsn, f"UPDATE {t} SET v = 5 WHERE id = 1")
+    a = psycopg.connect(dsn, autocommit=True)
+    c = None
+    got = {}
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        a.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+        a.execute("SET pgcolumnar.row_lock_count_hold = 'pin'")
+        a.execute("BEGIN")
+        th = rl1._run_a(a, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", got)
+        h = _in_hold_tags(dsn, a.info.backend_pid, 2)
+        b.commit()
+        c = _held(dsn, f"UPDATE {t} SET v = 6 WHERE id = 1")
+        th.join(60)
+        a.execute("ROLLBACK")
+    finally:
+        a.close()
+        b.close()
+        if c is not None:
+            c.close()
+    return f"hold:{h} a:{got.get('a', 'no outcome')}"
+
+
 def _pin_first(dsn):
     t = "pf"
     _fresh(dsn, t)
@@ -352,6 +383,7 @@ def rp(pgc_cluster):
         r["followpin"] = _follow_pin(dsn)
         r["followbuf"] = _follow_buffered(dsn)
         r["followcheck"] = _follow_check(dsn)
+        r["followtwo"] = _follow_two(dsn)
         r["vacuum"] = _vacuum_claim(dsn)
         r["pinorder"] = _pin_order(dsn)
         r["pinfirst"] = _pin_first(dsn)
@@ -399,13 +431,18 @@ def test_follow_pins_the_new_version(rp, expect):
 
 
 def test_follow_pins_a_buffered_version(rp, expect):
-    expect.text(rp["followbuf"], "hold:yes a:ok:0 rw:0 del:55P03",
+    expect.text(rp["followbuf"], "hold:yes a:ok:0 spin:1 bstill:1 rw:0 del:55P03",
                 "a FOR KEY SHARE that followed a non-key UPDATE's new version while it was still buffered keeps a rewrite off it, and a DELETE of it waits")
 
 
 def test_follow_checks_after_its_pin(rp, expect):
     expect.text(rp["followcheck"], "hold:yes rw:1 a:40001 del:ok",
                 "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version gets 40001 at READ COMMITTED")
+
+
+def test_follow_two_hops(rp, expect):
+    expect.text(rp["followtwo"], "MEASURE",
+                "a FOR KEY SHARE that follows two non-key UPDATEs, the first committed during its hold and the second still open, is granted")
 
 
 def test_vacuum_claim(rp, expect):

@@ -256,10 +256,12 @@ in_hold() {
 # group: c holds FOR KEY SHARE on row 3000, so b's UPDATE captures holders, and b pauses
 # for pgcolumnar.row_lock_hold_ms in the capture, after its pointer. a follows the
 # pointer to row 1's buffered new version and takes the storage pin. The table has no
-# index, so b pauses nowhere else (NOFALLBACK).
-# -> "hold:<b paused> a:<a's lock> rw:<groups rewritten> del:<DELETE>"
+# index, so b pauses nowhere else (NOFALLBACK). When a's lock returns, a holds the
+# storage pin (class 117) and b is still in its hold (review N2).
+# -> "hold:<b paused> a:<a's lock> spin:<a's storage pins> bstill:<b in its hold>
+#     rw:<groups rewritten> del:<DELETE>"
 followbuf() {
-	local t="fb" h ao rw d
+	local t="fb" h ao sp bh rw d
 	psql_run "DROP TABLE IF EXISTS $t CASCADE;" >/dev/null 2>&1
 	psql_run "CREATE TABLE $t (id int, v int) USING pgcolumnar;" >/dev/null
 	psql_run "SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000); INSERT INTO $t SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
@@ -271,6 +273,8 @@ followbuf() {
 	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
 	sess_sync a "fba2" >/dev/null
 	ao="$(since a "fba")"
+	sp="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rp_a' AND l.locktype = 'advisory' AND l.objsubid = 117")"
+	bh="$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rp_b' AND wait_event_type = 'Extension'")"
 	sess_sync b "fbb" >/dev/null
 	send b "COMMIT; RESET pgcolumnar.row_lock_hold_ms;"
 	sess_sync b "fbb2" >/dev/null
@@ -281,10 +285,10 @@ followbuf() {
 	d="$(q_state "DELETE FROM $t WHERE id = 1")"
 	send a "ROLLBACK;"
 	sess_sync a "fba3" >/dev/null
-	echo "hold:$h a:$ao rw:$rw del:$d"
+	echo "hold:$h a:$ao spin:$sp bstill:$bh rw:$rw del:$d"
 }
 check "a FOR KEY SHARE that followed a non-key UPDATE's new version while it was still buffered keeps a rewrite off it, and a DELETE of it waits" \
-	"$(followbuf)" "hold:yes a:ok:0 rw:0 del:55P03"
+	"$(followbuf)" "hold:yes a:ok:0 spin:1 bstill:1 rw:0 del:55P03"
 
 # ---- the follow pins, then checks (step 5 review, B2) ------------------------------------
 # b's non-key UPDATE of rows 1..10 is open. a takes FOR KEY SHARE on row 1 and pauses at
@@ -315,6 +319,34 @@ followcheck() {
 }
 check "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version gets 40001 at READ COMMITTED" \
 	"$(followcheck)" "hold:yes rw:1 a:40001 del:ok"
+
+# Two hops. b's non-key UPDATE of row 1 is open, and a pauses at the follow's pin on the
+# new version. b commits, and c updates that version's non-key column and stays open, so
+# c's version is still in c's buffer. a resumes, follows to c's version, and is granted:
+# the check after each pin asks the writer of that version, c, not b (NOWRITERHOP).
+# -> "hold:<a in the follow's hold> a:<a's outcome>"
+followtwo() {
+	local t="ft" h ao
+	fresh "$t"
+	send b "BEGIN; UPDATE $t SET v = 5 WHERE id = 1;"
+	sess_sync b "ftb" >/dev/null
+	send a "\\echo <<fta>>"
+	send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'pin'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	h="$(in_hold_tags a 2)"
+	send b "COMMIT;"
+	sess_sync b "ftb2" >/dev/null
+	send c "BEGIN; UPDATE $t SET v = 6 WHERE id = 1;"
+	sess_sync c "ftc" >/dev/null
+	sess_sync a "fta2" >/dev/null
+	ao="$(since a "fta")"
+	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync a "fta3" >/dev/null
+	send c "ROLLBACK;"
+	sess_sync c "ftc2" >/dev/null
+	echo "hold:$h a:$ao"
+}
+check "a FOR KEY SHARE that follows two non-key UPDATEs, the first committed during its hold and the second still open, is granted" \
+	"$(followtwo)" "MEASURE"
 
 # ---- lazy VACUUM needs no pin ----------------------------------------------------------
 # Rows 1..1000 are deleted and committed before a takes FOR KEY SHARE on row 2901.
