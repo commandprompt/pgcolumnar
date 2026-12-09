@@ -10584,7 +10584,7 @@ One module fixture runs the thirteen scenarios in a private database; session 2'
 | `test_g_delete_in_other_group_returns` | G s2's DELETE in another row group, with a 2 s lock_timeout, returns holding its group lock and no bucket |
 | `test_g_both_commit` | G both deleting-then-updating transactions commit |
 | `test_g_both_took_effect` | G both DELETEs and both UPDATEs took effect |
-| `test_h_premise_s2_waits_on_group_lock` | premise: H s2's UPDATE waits on a group lock while s1 is open |
+| `test_h_premise_s2_waits_for_s1` | premise: H s2's UPDATE waits for s1's transaction while s1 is open, holding no group lock |
 | `test_h_same_row_update_fails_40001` | H once s1 commits, s2's UPDATE of the same row fails with serialization_failure |
 | `test_h_one_version_of_the_row` | H the row s1 updated has one version, and s2 changed nothing |
 | `test_i_premise_no_storage_row` | premise: I t9 has no storage row before its first write |

@@ -1561,7 +1561,7 @@ concurrency	concurrency	premise: D s1's DELETE in that group waits on s2's group
 concurrency	concurrency	premise: D s2's DELETE holds the group lock of the row it deleted	15;16;17;18;19	never	-
 concurrency	concurrency	premise: E t5's storage row carries an earlier build's stamp	15;16;17;18;19	never	-
 concurrency	concurrency	premise: F t6 has no storage row before its first write	15;16;17;18;19	never	-
-concurrency	concurrency	premise: H s2's UPDATE waits on a group lock while s1 is open	15;16;17;18;19	never	-
+concurrency	concurrency	premise: H s2's UPDATE waits for s1's transaction while s1 is open, holding no group lock	15;16;17;18;19	never	-
 concurrency	concurrency	premise: I t9 has no storage row before its first write	15;16;17;18;19	never	-
 concurrency	concurrency	premise: I the second first writer waits on the storage-row lock	15;16;17;18;19	never	-
 concurrency	concurrency	premise: L s1's UPDATE holds its first group's lock and waits on the second's, which s3 holds	15;16;17;18;19	never	-
