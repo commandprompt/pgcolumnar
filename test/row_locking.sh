@@ -98,6 +98,8 @@ fresh() {
 		                   CREATE FUNCTION ${t}_tl() RETURNS trigger LANGUAGE plpgsql AS \$\$
 		                   BEGIN INSERT INTO ${t}_log VALUES (NEW.id); RETURN NEW; END \$\$;
 		                   CREATE TRIGGER ${t}_t BEFORE UPDATE ON $t FOR EACH ROW EXECUTE FUNCTION ${t}_tl();" >/dev/null ;;
+		fkcasc) psql_run "CREATE TABLE ${t}_c (pid int REFERENCES $t (id) ON DELETE CASCADE) USING $am;
+		                  INSERT INTO ${t}_c VALUES (1);" >/dev/null ;;
 		trigupd) psql_run "CREATE FUNCTION ${t}_tu() RETURNS trigger LANGUAGE plpgsql AS \$\$
 		                   BEGIN IF NEW.id = 1 THEN UPDATE $t SET v = v + 1000 WHERE id = 2; END IF; RETURN NEW; END \$\$;
 		                   CREATE TRIGGER ${t}_t BEFORE UPDATE ON $t FOR EACH ROW EXECUTE FUNCTION ${t}_tu();" >/dev/null ;;
@@ -372,6 +374,13 @@ both "a self-join UPDATE ... FROM whose BEFORE ROW trigger writes a log row upda
 both "an UPDATE whose BEFORE ROW trigger updated a later row of the same statement fails with 27000 when it reaches that row" \
 	"none|27000|1:0,2:0" "none|27000|1:0,2:0" trigupd "SELECT 1;" COMMIT "UPDATE %s SET v = v + 1 WHERE id IN (1, 2);" "" "" \
 	"SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM %s WHERE id IN (1, 2)"
+
+# ---- G1: the cascade's crosscheck, with both sides columnar (#2462, #2463) -------------
+# a's snapshot predates c's committed child row. The cascade runs at the latest snapshot
+# with a's snapshot as crosscheck, so it must not delete a row a never saw: 40001.
+both "G1: at REPEATABLE READ, ON DELETE CASCADE from a columnar parent fails with 40001 on a columnar child row committed after the snapshot, as heap" \
+	"none|40001|2" "none|40001|2" fkcasc "SELECT 1;" COMMIT "DELETE FROM %s WHERE id = 1;" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s_c;" "ROLLBACK;" \
+	"SELECT count(*)::text FROM %s_c WHERE pid = 1" "INSERT INTO %s_c VALUES (1);"
 
 # ---- NOWAIT and SKIP LOCKED against an in-progress writer ------------------------------
 SKIP3="SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM %s WHERE id IN (1, 2, 3) FOR UPDATE SKIP LOCKED) s;"

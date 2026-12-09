@@ -3270,4 +3270,5 @@ guard_tests 961
 # #2095 step 6: + 2 (5b at REPEATABLE READ, test_row_locking.py) + 1 (5b at READ COMMITTED, test_row_lock_pin.py) = 10497.
 # #2095 step 6: + 4 (FOR UPDATE cursors in test_current_of.py, two shapes, heap and pgcolumnar) = 10501.
 # #2095 step 6 item 4: - 5 (test_logical_subscriber.py: the refusal's 11 tests become 6 that check the apply and the locks, 22 -> 17) = 10496.
-cluster_tests 10496
+# #2095 step 6 G1: + 2 (the columnar-to-columnar cascade at REPEATABLE READ, test_row_locking.py) = 10498.
+cluster_tests 10498

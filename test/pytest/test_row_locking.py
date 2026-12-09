@@ -179,6 +179,11 @@ ARMS = [
     ("an UPDATE whose BEFORE ROW trigger updated a later row of the same statement fails with 27000 when it reaches that row",
      "none|27000|1:0,2:0", "none|27000|1:0,2:0", "trigupd", "SELECT 1;", "COMMIT", "UPDATE {t} SET v = v + 1 WHERE id IN (1, 2);",
      {"row": "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM {t} WHERE id IN (1, 2)"}),
+    # G1: the cascade's crosscheck, with both sides columnar (#2462, #2463)
+    ("G1: at REPEATABLE READ, ON DELETE CASCADE from a columnar parent fails with 40001 on a columnar child row committed after the snapshot, as heap",
+     "none|40001|2", "none|40001|2", "fkcasc", "SELECT 1;", "COMMIT", "DELETE FROM {t} WHERE id = 1;",
+     {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t}_c;", "post": "ROLLBACK", "row": "SELECT count(*)::text FROM {t}_c WHERE pid = 1",
+      "c": "INSERT INTO {t}_c VALUES (1);"}),
     # NOWAIT and SKIP LOCKED against an in-progress writer
     ("FOR UPDATE NOWAIT of a row an open UPDATE changed fails with 55P03",
      "none|55P03|1:0", "none|55P03|1:0", "", U1, "ROLLBACK", f"{LK} FOR UPDATE NOWAIT;", {}),
@@ -316,7 +321,7 @@ def _quiet(dsn, sql):
 
 
 def _fresh(dsn, t, am, kind=""):
-    """3000 rows; kind fk, trig, keytrig, triglog, trigupd, afterins, afterscan or part, as the shell's fresh()."""
+    """3000 rows; kind fk, fkcasc, trig, keytrig, triglog, trigupd, afterins, afterscan or part, as the shell's fresh()."""
     _quiet(dsn, f"DROP TABLE IF EXISTS {t}_c")
     _quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -343,6 +348,9 @@ def _fresh(dsn, t, am, kind=""):
             conn.execute(f"""CREATE FUNCTION {t}_tl() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN INSERT INTO {t}_log VALUES (NEW.id); RETURN NEW; END $$""")
             conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION {t}_tl()")
+        elif kind == "fkcasc":
+            conn.execute(f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id) ON DELETE CASCADE) USING {am}")
+            conn.execute(f"INSERT INTO {t}_c VALUES (1)")
         elif kind == "trigupd":
             conn.execute(f"""CREATE FUNCTION {t}_tu() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN IF NEW.id = 1 THEN UPDATE {t} SET v = v + 1000 WHERE id = 2; END IF; RETURN NEW; END $$""")
