@@ -1122,41 +1122,63 @@ same way as a `CREATE INDEX` that is not concurrent. Turn projection scans off w
 
 ## Row locking
 
-`SELECT ... FOR UPDATE`, `FOR SHARE` and `FOR KEY SHARE` are not implemented on a
-columnar table and raise `columnar: row locking is not supported yet`.
+`SELECT ... FOR UPDATE`, `FOR NO KEY UPDATE`, `FOR SHARE` and `FOR KEY SHARE`
+work on a columnar table, with `NOWAIT` and `SKIP LOCKED` (#2095). They give
+heap's conflicts and waits. So do the features that lock rows:
 
-Two consequences are worth stating here, because the error surfaces somewhere
-other than where the feature is used:
+- `INSERT ... ON CONFLICT DO UPDATE` (#2094).
+- A foreign key that refers to a columnar table (#2096). `ALTER TABLE ... SET
+  ACCESS METHOD pgcolumnar` of a referenced table works too.
+- BEFORE ROW triggers on `UPDATE` and `DELETE` (#2098).
+- Logical replication of `UPDATE` and `DELETE` into a columnar table.
+- A cursor declared `FOR UPDATE`, and `WHERE CURRENT OF` through it.
 
-- **A foreign key cannot refer to a columnar table. The server refuses such a
-  key when you create it.** The check for referential integrity reads the parent
-  row with `FOR KEY SHARE`. A columnar table cannot do that. `CREATE TABLE` and
-  `ALTER TABLE ADD CONSTRAINT` therefore refuse the constraint. They do not
-  accept a constraint that nothing could satisfy. A columnar table on the child side of a foreign
-  key is unaffected and works normally.
-- **The server refuses a conversion of a table that a foreign key already refers
-  to. The reason is the same.** `ALTER TABLE ... SET ACCESS METHOD pgcolumnar` and
-  `pgcolumnar.alter_table_set_access_method` give the same configuration from the
-  other side. They are therefore refused while a foreign key refers to the table.
-  A partitioned table is also refused. It has no storage of its own. But it sets the access
-  method that each later partition takes, and core would then refuse each of those
-  partitions. Drop the constraint first if the table must be
-  columnar. A conversion of the referencing side is permitted. A conversion of a
-  table that no foreign key refers to is also permitted.
-- `INSERT ... ON CONFLICT DO UPDATE` raises the same error when a conflicting row
-  exists, because updating it takes a row lock. When no row conflicts, it inserts.
-  `ON CONFLICT DO NOTHING` takes no row lock and works, with or without a conflict
-  target.
+Row locks need `pgcolumnar` in `shared_preload_libraries`. Without it, a row
+lock fails with `0A000`.
 
-The foreign-key cases follow one rule. This access method refuses a configuration that it cannot
-support at the point where you choose it. It does not refuse it at each later
-use.
+### Where the results differ from heap
+
+- **A lock that waited for an `UPDATE` gets `40001` at READ COMMITTED.** Heap
+  re-reads the row's new version and locks that. Here the statement fails with
+  `serialization_failure`, and the application retries it (#683). A row that a
+  waited-for `DELETE` removed is skipped, as on heap. #2425 tracks following the
+  new version.
+- **An online rewrite can move a row a later lock needs.** The rewrites are
+  `compact_rewrite`, `recluster`, `merge_small_groups`, `expire` and the
+  maintenance daemon. A row lock keeps a rewrite off the row's row group. But a
+  lock that starts after the rewrite commits finds the row gone from its old
+  place:
+  - At READ COMMITTED this is a short race. A statement whose snapshot predates
+    the rewrite's commit gets `40001`. The next statement sees the moved row.
+  - At REPEATABLE READ it lasts for the rest of the transaction. Each later lock
+    of a moved row gets `40001`. That includes the foreign-key check of a child
+    `INSERT`. Heap's foreign-key checks do not fail here.
+- **`xmax` of a locked row reads 0.** Heap shows the locking transaction's id.
+  An `UPDATE` by the transaction that locked the row gives the new version that
+  transaction's id, as on heap. So `RETURNING (xmax = 0)` after `ON CONFLICT DO
+  UPDATE` tells an updated row from an inserted one, as on heap.
+- **Lock waits show as advisory locks.** `pg_locks` and `pg_stat_activity` show a
+  wait for a row lock as an `advisory` lock wait, not a `tuple` or
+  `transactionid` wait.
+
+### Locks per transaction
+
+A transaction takes one lock per row it locks. Past `pgcolumnar.row_lock_buckets`
+row locks in one table, by default 1024, it locks the whole table in that mode
+instead. Other transactions then wait for it on any row of that table, even rows
+it did not lock. Their waits are correct but can be longer than on heap. A
+transaction that locks a row in a savepoint and rolls the savepoint back keeps
+that budget spent.
+
+Each lock takes a slot in PostgreSQL's shared lock table. A transaction that
+locks many rows, or many versions of one row, can need a higher
+`max_locks_per_transaction`.
 
 ## Positioned updates (WHERE CURRENT OF)
 
 `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a columnar
-table through a cursor declared without `FOR UPDATE`. A cursor with `FOR UPDATE`
-takes a row lock, so it raises the error in [Row locking](#row-locking).
+table through a cursor, with or without `FOR UPDATE`. A cursor with `FOR UPDATE`
+locks each row it returns, as described in [Row locking](#row-locking).
 
 The statement changes the row the cursor last returned, and only that row. This
 holds on the custom scan, including a scan that reads a projection. It also holds

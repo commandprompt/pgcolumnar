@@ -389,6 +389,23 @@ def test_late_materialization(co, expect, lm):
                 "updates exactly the row last fetched")
 
 
+# ---- a cursor declared FOR UPDATE (#2095): execCurrentOf reads the row mark's TID
+@pytest.mark.parametrize("shape", ["custom", "index"])
+def test_for_update_cursor_heap_control(co, expect, shape):
+    sel = "SELECT id, v FROM @ WHERE id > 0" + (" ORDER BY id" if shape == "index" else "")
+    expect.text(_own_row(_pos(co["dsn"], "h", shape, sel + " FOR UPDATE", "FETCH 700 FROM x;", "update")),
+                "fetched=changed",
+                f"premise: on heap, a cursor declared FOR UPDATE, {shape}, after 700 rows, updates exactly the row last fetched")
+
+
+@pytest.mark.parametrize("shape", ["custom", "index"])
+def test_for_update_cursor(co, expect, shape):
+    sel = "SELECT id, v FROM @ WHERE id > 0" + (" ORDER BY id" if shape == "index" else "")
+    expect.text(_own_row(_pos(co["dsn"], "c", shape, sel + " FOR UPDATE", "FETCH 700 FROM x;", "update")),
+                "fetched=changed",
+                f"on columnar, a cursor declared FOR UPDATE, {shape}, after 700 rows, updates exactly the row last fetched")
+
+
 # ---- a cursor not on a row
 # ---- the other scan nodes execCurrentOf reads a TID from: a projection, TABLESAMPLE
 PSETS = ["SET LOCAL pgcolumnar.enable_custom_scan = on", "SET LOCAL pgcolumnar.enable_projection_scan = on"]
