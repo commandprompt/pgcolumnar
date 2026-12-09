@@ -755,7 +755,7 @@ row fails, for the rest of the transaction.
    from every rewrite path, `recluster`'s included, kept until the rewrite's
    xid precedes OldestXmin.
 
-### Step 6: the unlocked callers (proposal, for review)
+### Step 6: the unlocked callers (implemented, for review)
 
 Each item below names the path, the measured result today, and the change.
 Results were measured on `5689adc1`, PG 18. Line numbers are in
@@ -828,6 +828,39 @@ its heap control.
 **Order of commits:** items 2 and 4 first, since they only remove refusals and
 turn existing arms green. Then 1 and 3, then 5, each with its arms and
 mutants.
+
+**What was built, measured on PG 18 in both harnesses.**
+
+- **Item 1.** The fill uses a pushed latest snapshot, and then notes the
+  caller's snapshot on the slot, which the executor keeps registered. The
+  delete buffer's row-group lookup also tries the latest snapshot, because the
+  conflicting row's group is newer than the statement's snapshot. Without that
+  third lookup the upsert failed with XX000 `no row group covers it`.
+- **Item 3.** A row this transaction marked, buffered or flushed, returns
+  `TM_SelfModified`, with `cmax` the command that made the mark. The flushed
+  mark's command comes from the cid registry (`PgColumnarCidMarkCid`).
+  Before, a buffered mark gave 0A000 and a flushed one gave 40001.
+- **Item 5.** The slot of the new version carries `xmax`. tuple_update sets it to
+  the current xid in one case. This transaction must hold a row tag or the gate on
+  the old row (`PgColumnarRowLockHeldByMe`), and have counted itself on the table.
+- **A writer waits for a flushed mark (found in step 6).** A writer publishes
+  its own mark, then reads the row under a dirty snapshot. An open deleter whose
+  mark is already in the catalog is waited for, then 40001 if it committed.
+  Without this a DELETE deadlocked on the delete-vector lock in `index_only`. A
+  conditional try of that lock skips the read when no other writer holds the
+  row's group, cached per flush count. With that filter, `UPDATE` of 1M rows
+  took 4.24 s. It took 4.22 s on `15a49f89`, before this wait, and 19.5 s with
+  the wait but no filter.
+- **The arms beyond the table above:** G2's REPEATABLE READ upserts, and one
+  after a concurrent INSERT of the key. A self-join whose trigger advances the
+  command. G4's conflict detection, PG 18 and later. G5's four partitioned-parent
+  arms. NO ACTION and RESTRICT from a heap parent into a columnar child, found by
+  OffgridwithJD. A cursor declared `FOR UPDATE`. Step 5b's two documented arms.
+- **Mutants.** Each of these is killed by the arm it targets, in both harnesses
+  alike: FILLCALLER, LATESTLOOKUP, XMAXZERO, XMAXALWAYS, SELFLOCK0A000,
+  CMAXCURRENT, NOFLUSHEDMARK, NOFLUSHWAIT, NOBUSY and NOCOUNT. FILLVISIBLE is
+  equivalent: `tuple_satisfies_snapshot` sets the slot's xmin before it answers
+  "not visible", so the fill's xmin is never read.
 
 ## 9. What it unlocks
 
