@@ -1054,11 +1054,18 @@ pgcolumnar_slot_materialize(TupleTableSlot *slot)
 	TTSOpsVirtual.materialize(slot);
 }
 
+/*
+ * The virtual slot's copyslot leaves tts_tid alone. Heap's keeps it, since a
+ * heap copy carries t_self. The apply worker's sequential search copies the
+ * matching row into its own slot and then locks &outslot->tts_tid
+ * (RelationFindReplTupleSeq), so the copy must carry the row number (#2095).
+ */
 static void
 pgcolumnar_slot_copyslot(TupleTableSlot *dstslot, TupleTableSlot *srcslot)
 {
 	pgcolumnar_slot_force_full(srcslot);
 	TTSOpsVirtual.copyslot(dstslot, srcslot);
+	dstslot->tts_tid = srcslot->tts_tid;
 }
 
 static MinimalTuple
