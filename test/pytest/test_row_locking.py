@@ -174,6 +174,8 @@ ARMS = [
     # step 6 item 3: BEFORE ROW triggers
     ("a self-join UPDATE ... FROM that reaches a row twice, on a table with a BEFORE ROW UPDATE trigger, updates it once",
      "none|ok|1:101", "none|ok|1:101", "trig", "SELECT 1;", "COMMIT", "UPDATE {t} t SET v = t.v + 1 FROM (VALUES (1), (1)) s(x) WHERE t.id = s.x;", {}),
+    ("a self-join UPDATE ... FROM whose BEFORE ROW trigger writes a log row updates the row once, though the trigger advanced the command",
+     "none|ok|1:1", "none|ok|1:1", "triglog", "SELECT 1;", "COMMIT", "UPDATE {t} t SET v = t.v + 1 FROM (VALUES (1), (1)) s(x) WHERE t.id = s.x;", {}),
     ("an UPDATE whose BEFORE ROW trigger updated a later row of the same statement fails with 27000 when it reaches that row",
      "none|27000|1:0,2:0", "none|27000|1:0,2:0", "trigupd", "SELECT 1;", "COMMIT", "UPDATE {t} SET v = v + 1 WHERE id IN (1, 2);",
      {"row": "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM {t} WHERE id IN (1, 2)"}),
@@ -311,7 +313,7 @@ def _quiet(dsn, sql):
 
 
 def _fresh(dsn, t, am, kind=""):
-    """3000 rows; kind fk, trig, keytrig, trigupd, afterins, afterscan or part, as the shell's fresh()."""
+    """3000 rows; kind fk, trig, keytrig, triglog, trigupd, afterins, afterscan or part, as the shell's fresh()."""
     _quiet(dsn, f"DROP TABLE IF EXISTS {t}_c")
     _quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -332,6 +334,12 @@ def _fresh(dsn, t, am, kind=""):
             conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE OR DELETE ON {t} FOR EACH ROW EXECUTE FUNCTION rl_vtrig()")
         elif kind == "keytrig":
             conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION rl_keytrig()")
+        elif kind == "triglog":
+            conn.execute(f"DROP TABLE IF EXISTS {t}_log")
+            conn.execute(f"CREATE TABLE {t}_log (id int)")
+            conn.execute(f"""CREATE FUNCTION {t}_tl() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN INSERT INTO {t}_log VALUES (NEW.id); RETURN NEW; END $$""")
+            conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION {t}_tl()")
         elif kind == "trigupd":
             conn.execute(f"""CREATE FUNCTION {t}_tu() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN IF NEW.id = 1 THEN UPDATE {t} SET v = v + 1000 WHERE id = 2; END IF; RETURN NEW; END $$""")

@@ -94,6 +94,10 @@ fresh() {
 		fk|part) psql_run "CREATE TABLE ${t}_c (pid int REFERENCES $t (id));" >/dev/null 2>&1 ;;
 		trig) psql_run "CREATE TRIGGER ${t}_t BEFORE UPDATE OR DELETE ON $t FOR EACH ROW EXECUTE FUNCTION rl_vtrig();" >/dev/null ;;
 		keytrig) psql_run "CREATE TRIGGER ${t}_t BEFORE UPDATE ON $t FOR EACH ROW EXECUTE FUNCTION rl_keytrig();" >/dev/null ;;
+		triglog) psql_run "DROP TABLE IF EXISTS ${t}_log; CREATE TABLE ${t}_log (id int);
+		                   CREATE FUNCTION ${t}_tl() RETURNS trigger LANGUAGE plpgsql AS \$\$
+		                   BEGIN INSERT INTO ${t}_log VALUES (NEW.id); RETURN NEW; END \$\$;
+		                   CREATE TRIGGER ${t}_t BEFORE UPDATE ON $t FOR EACH ROW EXECUTE FUNCTION ${t}_tl();" >/dev/null ;;
 		trigupd) psql_run "CREATE FUNCTION ${t}_tu() RETURNS trigger LANGUAGE plpgsql AS \$\$
 		                   BEGIN IF NEW.id = 1 THEN UPDATE $t SET v = v + 1000 WHERE id = 2; END IF; RETURN NEW; END \$\$;
 		                   CREATE TRIGGER ${t}_t BEFORE UPDATE ON $t FOR EACH ROW EXECUTE FUNCTION ${t}_tu();" >/dev/null ;;
@@ -358,6 +362,11 @@ both "a plain UPDATE returns its new version with xmax 0" \
 # TM_SelfModified: skipped when its cmax is the current command, 27000 otherwise.
 both "a self-join UPDATE ... FROM that reaches a row twice, on a table with a BEFORE ROW UPDATE trigger, updates it once" \
 	"none|ok|1:101" "none|ok|1:101" trig "SELECT 1;" COMMIT "UPDATE %s t SET v = t.v + 1 FROM (VALUES (1), (1)) s(x) WHERE t.id = s.x;"
+# The trigger's INSERT advances the command counter, so the current command is no
+# longer the statement's own when the scan reaches row 1 again: cmax must be the
+# mark's command, not the current one (CMAXCURRENT).
+both "a self-join UPDATE ... FROM whose BEFORE ROW trigger writes a log row updates the row once, though the trigger advanced the command" \
+	"none|ok|1:1" "none|ok|1:1" triglog "SELECT 1;" COMMIT "UPDATE %s t SET v = t.v + 1 FROM (VALUES (1), (1)) s(x) WHERE t.id = s.x;"
 # The trigger updates row 2 in a later command when the scan reaches row 1, so row 2's
 # lock sees a change by a command that is not the current one.
 both "an UPDATE whose BEFORE ROW trigger updated a later row of the same statement fails with 27000 when it reaches that row" \
