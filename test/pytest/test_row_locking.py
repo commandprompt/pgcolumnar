@@ -266,8 +266,8 @@ ARMS = [
      "waits|ok|1", "waits|ok|1", "part", "DELETE FROM {t} WHERE id = 2500;", "ROLLBACK",
      "INSERT INTO {t}_c VALUES (2500);", {"row": "SELECT count(*)::text FROM {t}_c WHERE pid = 2500"}),
     ("G5: DETACH PARTITION of a columnar partition holding a referenced row fails with 23503",
-     "none|23503|0", "none|23503|0", "part", "SELECT 1;", "COMMIT",
-     "INSERT INTO {t}_c VALUES (2500); ALTER TABLE {t} DETACH PARTITION {t}_2;", {"row": "SELECT count(*)::text FROM {t}_c WHERE pid = 2500"}),
+     "none|23503|1", "none|23503|1", "part", "SELECT 1;", "COMMIT",
+     "ALTER TABLE {t} DETACH PARTITION {t}_2;", {"pre": "INSERT INTO {t}_c VALUES (2500);", "row": "SELECT count(*)::text FROM {t}_c WHERE pid = 2500"}),
     # an online rewrite that moved the row (B1's second face)
     ("documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits",
      "waits|ok:0|1:0", "waits|40001|1:0", "", "DELETE FROM {t} WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('{t}');",

@@ -561,7 +561,7 @@ both "G5: a child insert waits for an open DELETE of its parent row in a columna
 	"waits|ok|1" "waits|ok|1" part "DELETE FROM %s WHERE id = 2500;" ROLLBACK "INSERT INTO %s_c VALUES (2500);" "" "" \
 	"SELECT count(*)::text FROM %s_c WHERE pid = 2500"
 both "G5: DETACH PARTITION of a columnar partition holding a referenced row fails with 23503" \
-	"none|23503|0" "none|23503|0" part "SELECT 1;" COMMIT "INSERT INTO %s_c VALUES (2500); ALTER TABLE %s DETACH PARTITION %s_2;" "" "" \
+	"none|23503|1" "none|23503|1" part "SELECT 1;" COMMIT "ALTER TABLE %s DETACH PARTITION %s_2;" "INSERT INTO %s_c VALUES (2500);" "" \
 	"SELECT count(*)::text FROM %s_c WHERE pid = 2500"
 
 # ---- an online rewrite and a row lock (B1) ----------------------------------------------
