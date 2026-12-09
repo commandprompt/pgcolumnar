@@ -482,13 +482,17 @@ for verb in compact recluster; do
 			"$(oprw "$iso" $verb ROLLBACK "${t}_r")" "ok|1:8"
 	done
 done
-# A genuine duplicate stays 23505. A concurrent INSERT cannot run while the rewrite is
-# open (it waits for the rewrite's storage-row lock), so the other key is committed
-# before the rewrite starts, and the UPDATE moves row 7 onto it while the rewrite is open.
+# A genuine duplicate while the rewrite is open. A concurrent INSERT cannot run then (it
+# waits for the rewrite's storage-row lock), so the other key is committed before the
+# rewrite starts, and the UPDATE moves row 7 onto it while the rewrite is open. Since
+# #2095 the UPDATE's mark finds the rewrite's flushed mark of row 7 and waits for the
+# rewrite first, as heap_update waits for a row's updater before any unique check, so
+# it gets 40001 once the rewrite commits. Main checks the key first: 23505. A retry
+# gets the 23505 (NOFLUSHWAIT restores it).
 for iso in "READ COMMITTED" "REPEATABLE READ"; do
 	t="ord_${iso%% *}"; t="${t,,}"
-	check "$iso: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 23505 while a concurrent compact_rewrite is open" \
-		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 200 WHERE id = 7" "INSERT INTO $t VALUES (200, 0)")|$(rowk "$t" 200)" "23505|1:7|1:0"
+	check "$iso: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 40001 while a concurrent compact_rewrite is open, as it waits for the rewrite before its unique check" \
+		"$(oprw "$iso" compact COMMIT "$t" "UPDATE $t SET id = 200 WHERE id = 7" "INSERT INTO $t VALUES (200, 0)")|$(rowk "$t" 200)" "40001|1:7|1:0"
 done
 
 # Deferrable unique constraints. The index insert only notes a possible conflict

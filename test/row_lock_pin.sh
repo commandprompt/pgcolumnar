@@ -374,7 +374,7 @@ in_hold_pins() {
 # -> "hold:<a at the follow's catalog read> x:<the other statement> a:<a's outcome>
 #     [orphans:<child rows without a parent>]"
 followgone() {
-	local t="$1" fk="$2" xsql="$3" h x ao o=""
+	local t="$1" fk="$2" xsql="$3" del="${4:-}" h x ao o=""
 	fresh "$t"
 	[ "$fk" = fk ] && psql_run "CREATE TABLE ${t}_c (pid int REFERENCES $t (id));" >/dev/null
 	send b "BEGIN; UPDATE $t SET v = 5 WHERE id BETWEEN 1 AND 10; SELECT count(*) FROM $t;"
@@ -391,9 +391,10 @@ followgone() {
 	x="$(qt "$(printf "$xsql" "$t")")"
 	sess_sync a "${t}a2" >/dev/null
 	ao="$(since a "${t}a")"
+	[ -n "$del" ] && o=" del:$(q_state "DELETE FROM $t WHERE id = 1")"
 	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms;"
 	sess_sync a "${t}a3" >/dev/null
-	[ "$fk" = fk ] && o=" orphans:$(q "SELECT count(*) FROM ${t}_c c WHERE NOT EXISTS (SELECT 1 FROM $t p WHERE p.id = c.pid)")"
+	[ "$fk" = fk ] && o="$o orphans:$(q "SELECT count(*) FROM ${t}_c c WHERE NOT EXISTS (SELECT 1 FROM $t p WHERE p.id = c.pid)")"
 	echo "hold:$h x:$x a:$ao$o"
 }
 check "a FOR KEY SHARE paused before the follow tags the new version returns no row when a committed DELETE removed that version meanwhile" \
@@ -402,6 +403,13 @@ check "a child INSERT whose foreign-key check paused before the follow tags the 
 	"$(followgone fgf fk "DELETE FROM %s WHERE id = 1 RETURNING 'ok'")" "hold:yes x:ok a:23503 orphans:0"
 check "a child INSERT whose foreign-key check paused before the follow tags the new version fails with 40001 when a committed UPDATE changed that version's key meanwhile" \
 	"$(followgone fgk fk "UPDATE %s SET id = -1 WHERE id = 1 RETURNING 'ok'")" "hold:yes x:ok a:40001 orphans:0"
+# DEF-2 (step 5 review of 15fe279d): a committed non-key UPDATE of the new version moves
+# the follow on to the version after it, as heap's chain walk does, and locks that one:
+# a DELETE of row 1 then waits for a (FOLLOWNOKEY40001).
+check "a FOR KEY SHARE paused before the follow tags the new version is granted, and locks the newest version, when a committed non-key UPDATE replaced that version meanwhile" \
+	"$(followgone fgn plain "UPDATE %s SET v = 6 WHERE id = 1 RETURNING 'ok'" del)" "hold:yes x:ok a:ok:0 del:55P03"
+check "a child INSERT whose foreign-key check paused before the follow tags the new version succeeds when a committed non-key UPDATE replaced that version meanwhile" \
+	"$(followgone fgm fk "UPDATE %s SET v = 6 WHERE id = 1 RETURNING 'ok'")" "hold:yes x:ok a:ok orphans:0"
 
 # ---- a writer between its clog commit and leaving the procarray (step 5 review, D1) -----
 # With synchronous_standby_names naming a standby that never connects, b's COMMIT of a

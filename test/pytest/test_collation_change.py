@@ -114,6 +114,21 @@ def test_a_collation_change_without_a_rewrite(pgc_conn, expect):
                            f" = (SELECT count(*) FROM xh WHERE k <= {4 * GROUP} AND s < 'Q'))::text"), "true",
                 "a projection sorted on the column answers a range as heap does")
 
+    # A typed table's collation changed through its type (#2466): the heap control
+    # is a heap table of the same type, changed by the same ALTER TYPE.
+    with conn.cursor() as cur:
+        cur.execute('CREATE TYPE xt AS (k int, s text COLLATE "C")')
+        cur.execute("CREATE TABLE xtc OF xt USING pgcolumnar")
+        cur.execute("CREATE TABLE xth OF xt")
+        for t in ("xtc", "xth"):
+            cur.execute(f"INSERT INTO {t} SELECT k, s FROM xh WHERE k <= {4 * GROUP}")
+        cur.execute(f'ALTER TYPE xt ALTER ATTRIBUTE s TYPE text COLLATE "{coll}" CASCADE')
+    expect.text(_same(conn, "SELECT min(s) || '|' || max(s) FROM %T", "xtc", "xth"), "same",
+                "a typed table's collation changed through its type: min and max are heap's")
+    expect.text(_same(conn, "SELECT count(*) || ':' || string_agg(DISTINCT s, ',' ORDER BY s) FROM %T WHERE s < 'Q'",
+                      "xtc", "xth"), "same",
+                "a typed table's collation changed through its type: a range below an upper-case bound returns heap's rows")
+
 
 def _signed(g):
     # Every group holds both signs, so under int4 each group's maximum is small and
@@ -170,3 +185,70 @@ def test_a_type_change_without_a_rewrite(pgc_conn, expect):
         cur.execute("ALTER TABLE yj ALTER COLUMN c TYPE oid")
     expect.text(_same(conn, "SELECT count(*) || ':' || min(c) FROM %T WHERE c > 3000000000", "yj", "ysh"), "same",
                 "a projection sorted on the int column answers a range as heap does after int4 to oid")
+
+
+def test_a_typed_table_altered_through_its_type(pgc_conn, expect):
+    """PostgreSQL refuses ALTER TABLE ... ALTER COLUMN TYPE on a typed table, and
+    ALTER TYPE ... ALTER ATTRIBUTE ... CASCADE changes the column in place instead,
+    in every table of the type and in their partitions and inheritance children
+    (#2466). The guard resolved the composite type and walked its inheritors, none
+    of which is a typed table, so every typed table kept int4's bounds and its
+    sorted claim. The heap control is a heap table of the same type."""
+    conn = pgc_conn
+    with conn.cursor() as cur:
+        cur.execute("CREATE TYPE zt AS (k int, c int)")
+        for t, am in (("ztc", " USING pgcolumnar"), ("zth", ""), ("zts", " USING pgcolumnar"),
+                      ("ztj", " USING pgcolumnar"), ("zti", " USING pgcolumnar")):
+            cur.execute(f"CREATE TABLE {t} OF zt{am}")
+        cur.execute("CREATE TABLE ztp OF zt PARTITION BY LIST ((k % 2))")
+        cur.execute("CREATE TABLE ztp0 PARTITION OF ztp FOR VALUES IN (0) USING pgcolumnar")
+        cur.execute("CREATE TABLE ztp1 PARTITION OF ztp FOR VALUES IN (1) USING pgcolumnar")
+        cur.execute("CREATE TABLE ztik (k int, c int) USING pgcolumnar")
+        cur.execute("ALTER TABLE ztik INHERIT zti")
+        cur.execute(f"SELECT pgcolumnar.set_options('ztc', stripe_row_limit => {GROUP}, chunk_group_row_limit => {GROUP})")
+        for t in ("ztc", "zth", "ztp", "ztik", "ztj"):
+            cur.execute(f"INSERT INTO {t} SELECT g, {_signed('g')} FROM generate_series(1, {4 * GROUP}) g")
+        cur.execute(f"INSERT INTO zts SELECT g, {_signed('g')} FROM generate_series(1, {4 * GROUP}) g ORDER BY g % 11, g")
+        cur.execute("SELECT pgcolumnar.vacuum_sorted('zts', 'c')")
+        cur.execute("SELECT pgcolumnar.add_projection('ztj', 'ztj_by_c', columns => ARRAY['k', 'c'], sort_key => ARRAY['c'])")
+    expect.num(_one(conn, "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('ztc')"),
+               4, "premise: the typed table has several row groups")
+    expect.text(_one(conn, "SELECT coalesce((SELECT minimum || '|' || maximum"
+                           " FROM pgcolumnar.column_extent('ztc', 'c')), 'none')"),
+                _one(conn, "SELECT min(c) || '|' || max(c) FROM zth"),
+                "premise: before the change the typed table's extent is int4's bound")
+    columnar = "ARRAY['ztc','zts','ztj','ztp0','ztp1','ztik']::regclass[]"
+    filenodes = f"SELECT string_agg(pg_relation_filenode(r)::text, ',' ORDER BY r) FROM unnest({columnar}) r"
+    before = _one(conn, filenodes)
+    conn.execute("ALTER TYPE zt ALTER ATTRIBUTE c TYPE oid CASCADE")
+    expect.text(_one(conn, f"SELECT ({filenodes}) || ':' || (SELECT count(*) FROM pg_attribute WHERE attname = 'c'"
+                           f" AND atttypid = 'oid'::regtype AND attrelid = ANY ({columnar} || 'zth'::regclass))"),
+                f"{before}:7",
+                "premise: ALTER TYPE changed every typed table, partition and child to oid and rewrote none")
+
+    expect.text(_same(conn, "SELECT count(*) FROM %T WHERE c = 3", "ztc", "zth"), "same",
+                "a typed table altered through its type: an equality on a small value returns heap's rows")
+    expect.text(_same(conn, f"SELECT count(*) FROM %T WHERE c = {2 ** 32 - 15}", "ztc", "zth"), "same",
+                "a typed table altered through its type: an equality on a value that was negative returns heap's rows")
+    expect.text(_same(conn, "SELECT count(*) || ':' || min(c) || '|' || max(c) FROM %T WHERE c > 3000000000",
+                      "ztc", "zth"), "same",
+                "a typed table altered through its type: a range above every int4 value returns heap's rows")
+    expect.text(_same(conn, "SELECT count(*) || ':' || min(c) || '|' || max(c) FROM %T WHERE c < 50",
+                      "ztc", "zth"), "same",
+                "a typed table altered through its type: a range below a small value returns heap's rows")
+    expect.text(_same(conn, "SELECT min(c) || '|' || max(c) FROM %T", "ztc", "zth"), "same",
+                "a typed table altered through its type: min and max are heap's")
+    expect.text(_one(conn, "SELECT coalesce((SELECT minimum || '|' || maximum FROM pgcolumnar.column_extent('ztc', 'c')),"
+                           " 'none') IN ('none', (SELECT min(c) || '|' || max(c) FROM zth))::text"), "true",
+                "a typed table altered through its type: the extent is not int4's bound")
+    expect.text(_same(conn, "SELECT string_agg(c::text, ',') FROM (SELECT c FROM %T ORDER BY c LIMIT 9) x",
+                      "zts", "zth"), "same",
+                "a typed table sorted on int4 orders ORDER BY ... LIMIT as heap does after ALTER TYPE")
+    expect.text(_same(conn, "SELECT count(*) || ':' || min(c) FROM %T WHERE c > 3000000000", "ztj", "zth"), "same",
+                "a typed table's projection sorted on the column answers a range as heap does after ALTER TYPE")
+    expect.text(_same(conn, "SELECT count(*) || ':' || min(c) || '|' || max(c) FROM %T WHERE c > 3000000000",
+                      "ztp", "zth"), "same",
+                "a columnar partition of a typed partitioned table answers as heap does after ALTER TYPE")
+    expect.text(_same(conn, "SELECT count(*) || ':' || min(c) || '|' || max(c) FROM %T WHERE c > 3000000000",
+                      "ztik", "zth"), "same",
+                "a columnar inheritance child of a typed table answers as heap does after ALTER TYPE")

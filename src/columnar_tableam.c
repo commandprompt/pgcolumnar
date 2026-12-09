@@ -4310,25 +4310,48 @@ pgcolumnar_gone_result(uint64 storageId, uint64 rowNumber, uint8 kind,
  *		Step 5 review D2: a version the follow reached with no open writer must
  *		still be live at the latest snapshot, as the first row is. Before the
  *		follow tagged it, a committed DELETE or key UPDATE may have removed it;
- *		heap's heap_lock_updated_tuple_rec returns TM_Updated for that. A
- *		writer still in the procarray made the version in place, though the
- *		latest snapshot cannot see it yet (D1).
+ *		heap's heap_lock_updated_tuple_rec returns TM_Updated for that. Three
+ *		writers answer without the read, in heap's order:
+ *		- one still in the procarray: the version is in place, though the
+ *		  latest snapshot cannot see it yet (D1);
+ *		- one that aborted, whole or to a savepoint: the chain ends at the
+ *		  version before, which the follow already holds (DEF-1);
+ *		and a committed non-key UPDATE of this version sets *onward, so the
+ *		follow moves on to the version after it and locks that (DEF-2).
  */
 static TM_Result
 pgcolumnar_follow_live(Relation rel, uint64 storageId, uint64 rowNumber,
-					   TransactionId writer, uint8 flags, TM_FailureData *tmfd)
+					   TransactionId writer, uint8 flags, TM_FailureData *tmfd,
+					   bool *onward)
 {
 	bool		live;
+	uint8		kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+	NativeRowGroupMetadata *rg;
 
+	*onward = false;
 	if (TransactionIdIsValid(writer) && TransactionIdIsInProgress(writer))
+		return TM_Ok;
+	if (TransactionIdIsValid(writer) && !TransactionIdDidCommit(writer))
 		return TM_Ok;
 	PushActiveSnapshot(GetLatestSnapshot());
 	live = PgColumnarRowIsLive(rel, GetActiveSnapshot(), rowNumber);
+	if (!live)
+	{
+		rg = PgColumnarLookupRowGroup(storageId, GetActiveSnapshot(), rowNumber);
+		if (rg != NULL)
+			kind = PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
+												 rowNumber - rg->firstRowNumber,
+												 GetActiveSnapshot());
+	}
 	PopActiveSnapshot();
 	if (live)
 		return TM_Ok;
-	return pgcolumnar_gone_result(storageId, rowNumber, PGCOLUMNAR_ROW_MARK_UNKNOWN,
-								  flags, tmfd);
+	if (kind == PGCOLUMNAR_ROW_MARK_NOKEY)
+	{
+		*onward = true;
+		return TM_Ok;
+	}
+	return pgcolumnar_gone_result(storageId, rowNumber, kind, flags, tmfd);
 }
 
 static TM_Result
@@ -4416,8 +4439,21 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 reread:
 		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
 		{
-			result = pgcolumnar_follow_live(rel, storageId, row, writer, flags, tmfd);
-			goto done;
+			bool		onward;
+
+			result = pgcolumnar_follow_live(rel, storageId, row, writer, flags,
+											tmfd, &onward);
+			if (!onward)
+				goto done;
+
+			/*
+			 * DEF-2: the catalog read at the loop's top finds this version's
+			 * forward pointer. Its writer committed, so the next version's
+			 * check reads it at the latest snapshot rather than asking it.
+			 */
+			writer = InvalidTransactionId;
+			forward = 0;
+			continue;
 		}
 		if (kind == PGCOLUMNAR_ROW_MARK_NOKEY)
 		{
@@ -4454,7 +4490,9 @@ reread:
 			 * It aborted: another writer may have marked the version while
 			 * this held no tag of it, so read the marks again. One that marked
 			 * it, passed its tag test and committed meanwhile shows no open
-			 * mark; pgcolumnar_follow_live (D2) then finds the version gone.
+			 * mark; pgcolumnar_follow_live (D2) then decides: the version is
+			 * gone, or a non-key UPDATE moved it on and the follow continues
+			 * (DEF-2).
 			 */
 			if (!TransactionIdDidCommit(xwait))
 				goto reread;
@@ -6772,6 +6810,12 @@ pgcolumnar_reject_drop_projected_column(AlterTableStmt *stmt)
  * such a column (vacuum_sorted, #751) is in the old order too: its claim to the
  * planner names the key by column, not by type, so the recorded kind is cleared,
  * which the planner already reads as "order unknown" and refuses.
+ *
+ * A TYPED table's column changes through its type (#2466): ALTER TYPE ... ALTER
+ * ATTRIBUTE ... CASCADE arrives as an AlterTableStmt whose objtype is OBJECT_TYPE
+ * and whose relation is the composite type. Its typed tables are found by
+ * pg_class.reloftype, as the RENAME ATTRIBUTE hook finds them (#2177), and their
+ * partitions and inheritors are walked as above.
  */
 typedef struct PgColumnarCollationsBefore
 {
@@ -6797,6 +6841,37 @@ pgcolumnar_attcollation_and_type(Oid relid, AttrNumber attnum, Oid *coll, Oid *t
 	}
 }
 
+/*
+ * pgcolumnar_typed_tables
+ *		The tables whose row type is typeOid (pg_class.reloftype), found as
+ *		PostgreSQL's own find_typed_table_dependencies finds them: pg_class has
+ *		no index on reloftype. The rename that calls this already holds
+ *		AccessExclusiveLock on each of them. pgcolumnar_collations_before
+ *		calls it before ALTER TYPE ... ALTER ATTRIBUTE runs and takes no lock
+ *		on them, as it takes none on a named table (#2466).
+ */
+static List *
+pgcolumnar_typed_tables(Oid typeOid)
+{
+	Relation	classRel;
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	List	   *result = NIL;
+
+	if (!OidIsValid(typeOid))
+		return NIL;
+	classRel = table_open(RelationRelationId, AccessShareLock);
+	ScanKeyInit(&key[0], Anum_pg_class_reloftype, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(typeOid));
+	scan = systable_beginscan(classRel, InvalidOid, false, NULL, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		result = lappend_oid(result, ((Form_pg_class) GETSTRUCT(tuple))->oid);
+	systable_endscan(scan);
+	table_close(classRel, AccessShareLock);
+	return result;
+}
+
 static List *
 pgcolumnar_collations_before(AlterTableStmt *stmt)
 {
@@ -6814,7 +6889,31 @@ pgcolumnar_collations_before(AlterTableStmt *stmt)
 	relid = RangeVarGetRelid(stmt->relation, NoLock, true);
 	if (!OidIsValid(relid))
 		return NIL;
-	rels = find_all_inheritors(relid, NoLock, NULL);
+	if (stmt->objtype == OBJECT_TYPE)
+	{
+		/*
+		 * ALTER TYPE ... ALTER ATTRIBUTE ... CASCADE (#2466): the relation
+		 * named is the composite type, and the columns changed are those of
+		 * every table of that type, and of their partitions and inheritance
+		 * children, to which the change recurses. A typed table is no
+		 * inheritor of its type, so walking the type's inheritors recorded
+		 * nothing, and a typed table kept int4's or the old collation's
+		 * bounds. PostgreSQL refuses ALTER TABLE ... ALTER COLUMN TYPE on a
+		 * typed table, so this is the only way its column changes type.
+		 */
+		List	   *typed;
+
+		if (get_rel_relkind(relid) != RELKIND_COMPOSITE_TYPE)
+			return NIL;
+		typed = pgcolumnar_typed_tables(get_rel_type_id(relid));
+		rels = NIL;
+		foreach(lc, typed)
+			rels = list_concat_unique_oid(rels,
+										  find_all_inheritors(lfirst_oid(lc), NoLock, NULL));
+		list_free(typed);
+	}
+	else
+		rels = find_all_inheritors(relid, NoLock, NULL);
 	foreach(lc, rels)
 	{
 		Oid			r = lfirst_oid(lc);
@@ -7010,35 +7109,6 @@ pgcolumnar_follow_column_rename(Oid relid, const char *oldName, const char *newN
 		PgColumnarRenameProjectionDeclarationColumn(kid, oldName, newName);
 	}
 	list_free(kin);
-}
-
-/*
- * pgcolumnar_typed_tables
- *		The tables whose row type is typeOid (pg_class.reloftype), found as
- *		PostgreSQL's own find_typed_table_dependencies finds them: pg_class has
- *		no index on reloftype. The rename that calls this already holds
- *		AccessExclusiveLock on each of them.
- */
-static List *
-pgcolumnar_typed_tables(Oid typeOid)
-{
-	Relation	classRel;
-	ScanKeyData key[1];
-	SysScanDesc scan;
-	HeapTuple	tuple;
-	List	   *result = NIL;
-
-	if (!OidIsValid(typeOid))
-		return NIL;
-	classRel = table_open(RelationRelationId, AccessShareLock);
-	ScanKeyInit(&key[0], Anum_pg_class_reloftype, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(typeOid));
-	scan = systable_beginscan(classRel, InvalidOid, false, NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
-		result = lappend_oid(result, ((Form_pg_class) GETSTRUCT(tuple))->oid);
-	systable_endscan(scan);
-	table_close(classRel, AccessShareLock);
-	return result;
 }
 
 /*

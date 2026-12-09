@@ -1195,6 +1195,16 @@ true until the next version shipped.
   retires it. Before, expire retired the group and the row was gone while the
   lock still stood. `compact_rewrite`, `recluster` and `merge_small_groups` skip
   such a group the same way.
+- `ALTER TYPE ... ALTER ATTRIBUTE ... CASCADE` that changes a column in place,
+  such as `int4` to `oid` or a collation-only change, no longer leaves a columnar
+  typed table (`CREATE TABLE ... OF type USING pgcolumnar`) answering from the
+  old ordering (#2466). Its zone maps, extent, `vacuum_sorted` claim and
+  projection zone maps kept the old bounds, so rows were wrongly pruned,
+  `min`/`max` were wrong and `ORDER BY ... LIMIT` came back out of order. The
+  ALTER guard from #1327 and #1341 item 19 resolved the composite type and walked
+  its inheritors, which never include a typed table. It now finds the type's
+  typed tables by `pg_class.reloftype`, as the `RENAME ATTRIBUTE` hook does
+  (#2177), with their partitions and inheritance children.
 - A foreign-key action at REPEATABLE READ or SERIALIZABLE (`ON DELETE CASCADE`,
   `ON DELETE SET NULL`, `ON UPDATE CASCADE`) into a columnar child table
   fails with the retryable `40001` when it reaches a child row committed after
