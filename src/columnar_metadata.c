@@ -2198,6 +2198,25 @@ chunk_group_lock_tag(LOCKTAG *tag, uint64 storageId, uint64 groupNumber)
 						 PGCOLUMNAR_LOCKCLASS_DELETE_VECTOR);
 }
 
+/*
+ * PgColumnarChunkGroupBusy
+ *		Does another transaction hold, or wait for, one chunk group's lock
+ *		(class 101)? Tested without waiting, and left as it was: taken here only
+ *		to be released at once, or already held by this transaction.
+ */
+bool
+PgColumnarChunkGroupBusy(uint64 storageId, uint64 groupNumber)
+{
+	LOCKTAG		tag;
+
+	chunk_group_lock_tag(&tag, storageId, groupNumber);
+	if (LockAcquire(&tag, ExclusiveLock, false /* transaction lock */ ,
+					true /* dontWait */ ) == LOCKACQUIRE_NOT_AVAIL)
+		return true;
+	LockRelease(&tag, ExclusiveLock, false);
+	return false;
+}
+
 /* the advisory tag of a storage's storage-row lock (class 102), as PgColumnarInsertNativeStorageRow sets it */
 static void
 storage_row_lock_tag(LOCKTAG *tag, uint64 storageId)

@@ -120,6 +120,7 @@ typedef struct RowMarkShared
 	int			nPrepared;		/* used slots of prepared[] */
 	int			maxPrepared;
 	pg_atomic_uint64 fastWrites;	/* rows written without the tag test */
+	pg_atomic_uint64 flushes;	/* flushes that removed entries: see PgColumnarRowMarkFlushed */
 	RowCountPrepared prepared[FLEXIBLE_ARRAY_MEMBER];
 } RowMarkShared;
 
@@ -220,6 +221,7 @@ row_mark_shmem_startup(void)
 		RowMarks->nPrepared = 0;
 		RowMarks->maxPrepared = row_count_max_prepared();
 		pg_atomic_init_u64(&RowMarks->fastWrites, 0);
+		pg_atomic_init_u64(&RowMarks->flushes, 0);
 		memset(RowMarks->prepared, 0,
 			   sizeof(RowCountPrepared) * RowMarks->maxPrepared);
 	}
@@ -630,6 +632,24 @@ row_count_recovered_scan(void)
 }
 
 /*
+ * PgColumnarRowCountRaisedByMe
+ *		Has this transaction raised relid's count, so that it may hold a row
+ *		lock there? A cheap test before a lookup of the lock itself.
+ */
+bool
+PgColumnarRowCountRaisedByMe(Oid relid)
+{
+	int			i;
+
+	if (countedOverflow)
+		return true;
+	for (i = 0; i < nCounted; i++)
+		if (countedRels[i] == relid)
+			return true;
+	return false;
+}
+
+/*
  * PgColumnarRowCountBeforeWrite
  *		A writer is about to publish a mark. Once per command: count recovered
  *		prepared transactions if no one has yet, and lower the counts of prepared
@@ -894,7 +914,28 @@ PgColumnarRowMarkCountOverflow(void)
 void
 PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid)
 {
+	/*
+	 * Counted before the entries go, so a writer that then finds no entry for
+	 * a row reads the new count (the table's LWLock orders the two), and tests
+	 * the group's lock again. And counted after the flush took its group
+	 * locks (delete_vector_flush_buffer), so a writer that cached "free"
+	 * before those locks sees the count move (step 6 review, F1). No arm
+	 * reaches either window: COUNTEARLY survives. See
+	 * pgcolumnar_wait_flushed_mark.
+	 */
+	if (RowMarks != NULL)
+		pg_atomic_fetch_add_u64(&RowMarks->flushes, 1);
 	row_mark_forget(true, storageId, true, subid);
+}
+
+/*
+ * PgColumnarRowMarkFlushCount
+ *		How many flushes have removed entries since the server started.
+ */
+uint64
+PgColumnarRowMarkFlushCount(void)
+{
+	return RowMarks != NULL ? pg_atomic_read_u64(&RowMarks->flushes) : 0;
 }
 
 /*

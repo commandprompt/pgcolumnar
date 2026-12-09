@@ -26,6 +26,7 @@ extern void PgColumnarRetireGroup(uint64 storageId, uint64 groupNumber);
 
 extern void PgColumnarLockChunkGroup(uint64 storageId, uint64 groupNumber);
 extern bool PgColumnarConditionalLockChunkGroup(uint64 storageId, uint64 groupNumber);
+extern bool PgColumnarChunkGroupBusy(uint64 storageId, uint64 groupNumber);
 extern void PgColumnarUnlockChunkGroup(uint64 storageId, uint64 groupNumber);
 extern void PgColumnarLockStorageRow(uint64 storageId);
 extern void PgColumnarUnlockStorageRow(uint64 storageId);

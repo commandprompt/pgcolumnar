@@ -474,6 +474,16 @@ check "ON DELETE SET NULL from a heap parent nulls the columnar child's key, as 
 	"$(ri_both "DELETE FROM @P@ WHERE pid = 8; $RI_ROW FROM @N@ WHERE id = 2;")" \
 	"heap=2:null columnar=2:null"
 
+# NO ACTION: the parent's check locks the child's rows FOR KEY SHARE (ri_restrict).
+# On main that lock was refused with 0A000 (#2463 review, found by OffgridwithJD).
+check "a DELETE of a heap parent row a columnar child references fails with 23503 (NO ACTION), as heap" \
+	"$(ri_both "DELETE FROM @P@ WHERE pid = 1;")" "heap=23503 columnar=23503"
+check "an UPDATE of the key of a heap parent row a columnar child references fails with 23503 (NO ACTION), as heap" \
+	"$(ri_both "UPDATE @P@ SET pid = 10 WHERE pid = 1;")" "heap=23503 columnar=23503"
+check "a DELETE of a heap parent row no columnar child references succeeds, as heap" \
+	"$(ri_both "INSERT INTO @P@ VALUES (30); DELETE FROM @P@ WHERE pid = 30; SELECT count(*) FROM @P@ WHERE pid = 30;")" \
+	"heap=0 columnar=0"
+
 # A partitioned child: the check is the partition's, and the partition is columnar.
 check "a non-key UPDATE of a committed row in a columnar partition runs no check, as heap" \
 	"$(ri_scans "SELECT 1" "UPDATE @T@ SET v = v + 1 WHERE id = 1")" "heap=ok:0 columnar=ok:0"

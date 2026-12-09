@@ -50,7 +50,7 @@ pgc_pg "initdb -U postgres -D '$SUB_DIR' -A trust" >/dev/null 2>&1
 # 10 by default against 9 subscriptions here (#2095 review N2).
 SUB_ORIGIN_GUC=max_replication_slots
 [ "${PGC_MAJOR:-0}" -ge 18 ] && SUB_ORIGIN_GUC=max_active_replication_origins
-pgc_pg "printf 'port=%s\nlisten_addresses=%s\nwal_level=logical\nmax_locks_per_transaction=256\nshared_preload_libraries=%s\nmax_logical_replication_workers=20\nmax_worker_processes=32\nwal_retrieve_retry_interval=1s\nmax_replication_slots=30\n' \
+pgc_pg "printf 'port=%s\nlisten_addresses=%s\nwal_level=logical\nmax_locks_per_transaction=256\nshared_preload_libraries=%s\nmax_logical_replication_workers=20\nmax_worker_processes=32\nwal_retrieve_retry_interval=1s\nmax_replication_slots=30\ntrack_commit_timestamp=on\n' \
 	'$SUB_PORT' \"'127.0.0.1'\" \"'pgcolumnar'\" >> '$SUB_DIR/postgresql.conf'"
 [ "$SUB_ORIGIN_GUC" = max_replication_slots ] || pgc_pg "echo '$SUB_ORIGIN_GUC=30' >> '$SUB_DIR/postgresql.conf'"
 pgc_pg "pg_ctl -D '$SUB_DIR' -l '$SUB_LOG' start -w" >/dev/null 2>&1
@@ -189,6 +189,42 @@ missarm() {
 }
 check "heap control: an applied UPDATE of a row the subscriber deleted is skipped, and the next INSERT arrives" "$(missarm miss_h)" "0:1|the rest match"
 check "an applied UPDATE of a row the subscriber deleted is skipped, and the next INSERT arrives" "$(missarm miss_c)" "0:1|the rest match"
+
+# ---- G4: conflict detection (PG 18) -----------------------------------------------------
+# The apply worker reads the local row's xmin through the slot, then its commit
+# timestamp's origin (GetTupleTransactionInfo). A row the subscriber updated itself
+# has the local origin, so a remote UPDATE of it is update_origin_differs.
+if [ "${PGC_MAJOR:-0}" -ge 18 ]; then
+	for s in h c; do
+		psql_run "CREATE TABLE orig_$s (id int PRIMARY KEY, v int); INSERT INTO orig_$s SELECT g, 0 FROM generate_series(1, 10) g;
+		          CREATE PUBLICATION p_o_$s FOR TABLE orig_$s;" >/dev/null
+		SUB "CREATE TABLE orig_$s (id int PRIMARY KEY, v int) USING $([ $s = h ] && echo heap || echo pgcolumnar);" >/dev/null
+	done
+	SUB "CREATE SUBSCRIPTION s_o_h CONNECTION '$CONN' PUBLICATION p_o_h;" >/dev/null
+	SUB "CREATE SUBSCRIPTION s_c_orig CONNECTION '$CONN' PUBLICATION p_o_c;" >/dev/null
+	for _ in $(seq 1 60); do [ "$(SUB "SELECT (SELECT count(*) FROM orig_h) + (SELECT count(*) FROM orig_c)")" = 20 ] && break; sleep 1; done
+	SUB "UPDATE orig_h SET v = 100 WHERE id = 5; UPDATE orig_c SET v = 100 WHERE id = 5;" >/dev/null
+	psql_run "UPDATE orig_h SET v = 7 WHERE id = 5; UPDATE orig_c SET v = 7 WHERE id = 5;" >/dev/null 2>&1 || PUBFAIL=$((PUBFAIL + 1))
+	# origarm T -> "<row 5's value>|<update_origin_differs lines for T>"
+	origarm() {
+		local r
+		for _ in $(seq 1 40); do
+			r="$(SUB "SELECT v FROM $1 WHERE id = 5")"
+			[ "$r" = 7 ] && break
+			sleep 0.5
+		done
+		echo "$r|$(pgc_pg "grep -c 'conflict detected on relation \"public.$1\": conflict=update_origin_differs' '$SUB_LOG'" 2>/dev/null | head -1)"
+	}
+	check "heap control: G4: a remote UPDATE of a row the subscriber changed locally logs update_origin_differs and applies" "$(origarm orig_h)" "7|1"
+	check "G4: a remote UPDATE of a row the subscriber changed locally logs update_origin_differs and applies, as on heap" "$(origarm orig_c)" "7|1"
+	SUB "DROP SUBSCRIPTION s_o_h;" >/dev/null 2>&1
+	SUB "ALTER SUBSCRIPTION s_c_orig DISABLE; ALTER SUBSCRIPTION s_c_orig SET (slot_name = NONE); DROP SUBSCRIPTION s_c_orig;" >/dev/null 2>&1
+else
+	for arm in "heap control: G4: a remote UPDATE of a row the subscriber changed locally logs update_origin_differs and applies" "G4: a remote UPDATE of a row the subscriber changed locally logs update_origin_differs and applies, as on heap"; do
+		check_skip "$arm" "SKIP  $arm (conflict logging needs PostgreSQL 18; this server is $PGC_MAJOR)" \
+			"conflict logging needs PG18+"
+	done
+fi
 
 # apply_error_count counts every apply error, whatever its text (#2095 review C6).
 APPLYERR="SELECT coalesce(sum(apply_error_count), 0) FROM pg_stat_subscription_stats WHERE subname"

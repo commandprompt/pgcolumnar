@@ -330,6 +330,94 @@ def _takeover(dsn, t, am):
     return f"B:{b}|L:{lk}|{rl1._read(dsn, f'SELECT count(*) || chr(58) || coalesce(min(v), -1) FROM {t} WHERE id = 1')}"
 
 
+def _flushwait(dsn, t, am):
+    """#2095 step 6, from index_only, as the shell's flushwait
+    -> "wait:<a's wait event>|a:<rows a deleted or its SQLSTATE>|b:<b's second DELETE>|<rows 1 and 2 left>" """
+    rl1._fresh(dsn, t, am)
+    b = psycopg.connect(dsn)
+    out = {}
+    got = {}
+    try:
+        b.execute(f"DELETE FROM {t} WHERE id = 1")
+
+        def go():
+            try:
+                with psycopg.connect(dsn, autocommit=True, application_name=f"rl_fw_{t}") as a:
+                    a.execute("SET statement_timeout = '60s'")
+                    a.execute("SET lock_timeout = '20s'")
+                    got["a"] = str(a.execute(f"WITH d AS (DELETE FROM {t} WHERE id IN (1, 2) RETURNING 1) "
+                                             "SELECT count(*) FROM d").fetchone()[0])
+            except psycopg.Error as exc:
+                got["a"] = rl1._err(exc)
+        th = threading.Thread(target=go, daemon=True)
+        th.start()
+        w = "a never waited"
+        for _ in range(200):
+            if rl1._read(dsn, f"SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rl_fw_{t}' "
+                              "AND wait_event_type = 'Lock'") == "1":
+                w = rl1._read(dsn, f"SELECT wait_event FROM pg_stat_activity WHERE application_name = 'rl_fw_{t}'")
+                break
+            time.sleep(0.05)
+        try:
+            b.execute(f"DELETE FROM {t} WHERE id = 2")
+            out["b"] = "ok"
+        except psycopg.Error as exc:
+            out["b"] = rl1._err(exc)
+        b.rollback() if out["b"] != "ok" else b.commit()
+        th.join(60)
+        return f"wait:{w}|a:{got.get('a', 'no outcome')}|b:{out['b']}|{rl1._read(dsn, f'SELECT count(*) FROM {t} WHERE id IN (1, 2)')}"
+    finally:
+        b.close()
+
+
+def _flushwait2(dsn, t, am):
+    """#2095 step 6, the filter's cache, as the shell's flushwait2
+    -> "wait:<a's wait after the gate>|a:<rows a deleted or its SQLSTATE>|<rows 1 and 2 left>" """
+    rl1._fresh(dsn, t, am)
+    gate = psycopg.connect(dsn, autocommit=True)
+    b = psycopg.connect(dsn)
+    got = {}
+    try:
+        gate.execute("SELECT pg_advisory_lock(2095606)")
+
+        def go():
+            try:
+                with psycopg.connect(dsn, autocommit=True, application_name=f"rl_fx_{t}") as a:
+                    a.execute("SET statement_timeout = '60s'")
+                    a.execute("SET lock_timeout = '20s'")
+                    got["a"] = str(a.execute(
+                        f"WITH d AS (DELETE FROM {t} WHERE id IN (1, 2) AND "
+                        "(id <> 2 OR pg_advisory_xact_lock(2095606)::text = '') RETURNING 1) "
+                        "SELECT count(*) FROM d").fetchone()[0])
+            except psycopg.Error as exc:
+                got["a"] = rl1._err(exc)
+        th = threading.Thread(target=go, daemon=True)
+        th.start()
+        for _ in range(200):
+            if rl1._read(dsn, "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) "
+                              f"WHERE s.application_name = 'rl_fx_{t}' AND NOT l.granted "
+                              "AND l.locktype = 'advisory' AND l.objid = 2095606") == "1":
+                break
+            time.sleep(0.05)
+        b.execute(f"DELETE FROM {t} WHERE id = 2")
+        gate.execute("SELECT pg_advisory_unlock(2095606)")
+        w = "a never waited after the gate"
+        for _ in range(200):
+            r = rl1._read(dsn, "SELECT l.locktype FROM pg_locks l JOIN pg_stat_activity s USING (pid) "
+                               f"WHERE s.application_name = 'rl_fx_{t}' AND NOT l.granted "
+                               "AND NOT (l.locktype = 'advisory' AND l.objid = 2095606)")
+            if r:
+                w = r
+                break
+            time.sleep(0.05)
+        b.commit()
+        th.join(60)
+        return f"wait:{w}|a:{got.get('a', 'no outcome')}|{rl1._read(dsn, f'SELECT count(*) FROM {t} WHERE id IN (1, 2)')}"
+    finally:
+        b.close()
+        gate.close()
+
+
 def _pubfirst(dsn, t):
     """#2095 review, finding 3, as the shell's pubfirst -> entries in use while W waits"""
     rl1._fresh(dsn, t, "pgcolumnar")
@@ -725,6 +813,9 @@ def rlc(pgc_cluster):
         for am in ("heap", "pgcolumnar"):
             r[("takeover", am)] = _takeover(dsn, f"to_{am[0]}", am)
         r["takeover_used"] = USAGE.get("to", "not measured")
+        for am in ("heap", "pgcolumnar"):
+            r[("flushwait", am)] = _flushwait(dsn, f"fw_{am[0]}", am)
+            r[("flushwait2", am)] = _flushwait2(dsn, f"fx_{am[0]}", am)
         r["pubfirst"] = _pubfirst(dsn, "pf")
         r["prune"] = _prune(dsn, "prn")
         r["vcoal"] = _vcoal(dsn, "vco")
@@ -832,6 +923,26 @@ def test_pgcolumnar(rlc, expect, arm):
 def test_pubfirst(rlc, expect):
     expect.text(rlc["pubfirst"], "1",
                 "a writer waiting for a FOR SHARE holder has published its mark first: one entry is in use while it waits")
+
+
+def test_flushwait_heap_control(rlc, expect):
+    expect.text(rlc[("flushwait", "heap")], "wait:transactionid|a:0|b:ok|0",
+                "heap control: a DELETE of two rows waits at the first for an open DELETE whose mark is flushed, before it marks the second")
+
+
+def test_flushwait(rlc, expect):
+    expect.text(rlc[("flushwait", "pgcolumnar")], "wait:transactionid|a:40001|b:ok|0",
+                "a DELETE of two rows waits at the first for an open DELETE whose mark is flushed, before it marks the second")
+
+
+def test_flushwait2_heap_control(rlc, expect):
+    expect.text(rlc[("flushwait2", "heap")], "wait:transactionid|a:1|0",
+                "heap control: a DELETE that marked row 1 and paused waits at row 2 for an open DELETE whose mark was flushed meanwhile")
+
+
+def test_flushwait2(rlc, expect):
+    expect.text(rlc[("flushwait2", "pgcolumnar")], "wait:transactionid|a:40001|1",
+                "a DELETE that marked row 1 and paused waits at row 2 for an open DELETE whose mark was flushed meanwhile")
 
 
 def test_takeover_mark_stays(rlc, expect):

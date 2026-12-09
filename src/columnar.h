@@ -1426,12 +1426,12 @@ extern void PgColumnarRowTagTestWrite(Relation rel, uint64 rowNumber,
 extern TM_Result PgColumnarRowTagLock(Relation rel, uint64 rowNumber,
 									  LockTupleMode mode,
 									  LockWaitPolicy waitPolicy, bool *fresh);
+extern bool PgColumnarRowLockHeldByMe(Relation rel, uint64 rowNumber);
 extern void PgColumnarRowTagRelease(Relation rel, uint64 rowNumber,
 									LockTupleMode mode);
 extern TM_Result PgColumnarRowGroupPin(Relation rel, uint64 rowNumber,
 									   LockTupleMode mode,
-									   LockWaitPolicy waitPolicy, bool *fresh,
-									   bool *retook);
+									   LockWaitPolicy waitPolicy, bool *fresh);
 extern bool PgColumnarRewriteTryStoragePin(uint64 storageId);
 extern bool PgColumnarRewriteTryGroupPin(uint64 storageId, uint64 groupNumber);
 extern void PgColumnarRewriteUnpinGroup(uint64 storageId, uint64 groupNumber);

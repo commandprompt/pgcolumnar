@@ -378,6 +378,14 @@ def test_referential_actions_from_a_heap_parent_into_a_columnar_child(pgc_conn, 
     expect.text(_ri_both(conn, ["DELETE FROM @P@ WHERE pid = 8", f"{_RI_ROW} FROM @N@ WHERE id = 2"]),
                 "heap=2:null columnar=2:null",
                 "ON DELETE SET NULL from a heap parent nulls the columnar child's key, as heap")
+    # NO ACTION: the parent's check locks the child's rows FOR KEY SHARE (ri_restrict)
+    expect.text(_ri_both(conn, ["DELETE FROM @P@ WHERE pid = 1"]), "heap=23503 columnar=23503",
+                "a DELETE of a heap parent row a columnar child references fails with 23503 (NO ACTION), as heap")
+    expect.text(_ri_both(conn, ["UPDATE @P@ SET pid = 10 WHERE pid = 1"]), "heap=23503 columnar=23503",
+                "an UPDATE of the key of a heap parent row a columnar child references fails with 23503 (NO ACTION), as heap")
+    expect.text(_ri_both(conn, ["INSERT INTO @P@ VALUES (30)", "DELETE FROM @P@ WHERE pid = 30",
+                                "SELECT count(*) FROM @P@ WHERE pid = 30"]), "heap=0 columnar=0",
+                "a DELETE of a heap parent row no columnar child references succeeds, as heap")
 
 
 def test_a_columnar_partition_of_a_partitioned_referencing_table(pgc_conn, expect):

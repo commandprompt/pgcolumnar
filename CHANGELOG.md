@@ -17,6 +17,25 @@ true until the next version shipped.
 ## [Unreleased]
 
 ### Added
+- Row locks on a columnar table (#2095). `SELECT ... FOR UPDATE`, `FOR NO KEY
+  UPDATE`, `FOR SHARE` and `FOR KEY SHARE` work, with `NOWAIT` and `SKIP LOCKED`,
+  and give heap's conflicts and waits. Before, each raised `0A000`. So these work
+  now too:
+  - `INSERT ... ON CONFLICT DO UPDATE` of an existing row (#2094).
+  - A foreign key that refers to a columnar table, and converting a referenced
+    table to columnar (#2096). Both were refused before.
+  - BEFORE ROW triggers on `UPDATE` and `DELETE` that need the row locked
+    (#2098), such as a self-join `UPDATE ... FROM` that reaches a row twice.
+  - Logical replication of `UPDATE` and `DELETE` into a columnar table. The apply
+    worker refused them before, and the subscription stopped.
+  - A cursor declared `FOR UPDATE`, and `WHERE CURRENT OF` through it.
+
+  Row locks need `pgcolumnar` in `shared_preload_libraries`. Where the results
+  differ from heap is in `docs/limitations.md`, "Row locking". The main
+  difference: at READ COMMITTED, a lock that waited for an `UPDATE` of the row gets
+  `40001` instead of the new version (#683, #2425). The settings
+  `pgcolumnar.row_lock_marks` and `pgcolumnar.row_lock_count_entries` are new. So
+  are `pgcolumnar.row_lock_mark_usage()` and `pgcolumnar.row_lock_holder_usage()`.
 - With no access key pair, an `s3://` read can take temporary credentials from
   AWS STS with a web identity token (#2123). This is how Amazon EKS gives a pod
   an IAM role. The token file and role come from `AWS_WEB_IDENTITY_TOKEN_FILE` and
@@ -1176,6 +1195,13 @@ true until the next version shipped.
   retires it. Before, expire retired the group and the row was gone while the
   lock still stood. `compact_rewrite`, `recluster` and `merge_small_groups` skip
   such a group the same way.
+- A foreign-key action at REPEATABLE READ or SERIALIZABLE (`ON DELETE CASCADE`,
+  `ON DELETE SET NULL`, `ON UPDATE CASCADE`) into a columnar child table
+  fails with the retryable `40001` when it reaches a child row committed after
+  the transaction began, as on heap (#2462). It changed that row and committed:
+  a CASCADE deleted a row the transaction's snapshot never contained.
+  `tuple_delete` and `tuple_update` now check the row against the crosscheck
+  snapshot core passes, before they write anything. READ COMMITTED is unchanged.
 - An `UPDATE` that reaches a row while a concurrent rewrite, such as
   `compact_rewrite` or `recluster`, is still open fails with the retryable
   `40001` (`row group was compacted concurrently`) once the rewrite commits, on a

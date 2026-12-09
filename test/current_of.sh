@@ -196,6 +196,18 @@ for lm in on off; do
 		"$(own_row "$cres")" "fetched=changed"
 done
 
+# --- a cursor declared FOR UPDATE (#2095) ------------------------------------------------
+# Its rows are locked as it fetches them, and execCurrentOf reads the TID from the row
+# mark (curCtid), not from the scan node. Until row locks, the FETCH failed with 0A000.
+for shape in custom index; do
+	sel="SELECT id, v FROM @ WHERE id > 0"
+	[ "$shape" = index ] && sel="$sel ORDER BY id"
+	check "premise: on heap, a cursor declared FOR UPDATE, $shape, after 700 rows, updates exactly the row last fetched" \
+		"$(own_row "$(positioned h "$shape" "$sel FOR UPDATE" "FETCH 700 FROM x;" update)")" "fetched=changed"
+	check "on columnar, a cursor declared FOR UPDATE, $shape, after 700 rows, updates exactly the row last fetched" \
+		"$(own_row "$(positioned c "$shape" "$sel FOR UPDATE" "FETCH 700 FROM x;" update)")" "fetched=changed"
+done
+
 # --- the other scan nodes execCurrentOf reads a TID from: a projection, TABLESAMPLE --
 # cursor_on TABLE SETS SELECT FETCHES KEY
 #   Declares x over SELECT under SETS, runs FETCHES, then UPDATE ... WHERE CURRENT OF

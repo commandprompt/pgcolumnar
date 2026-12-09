@@ -243,6 +243,31 @@ PgColumnarCidRegisterMarkRows(uint64 storageId, const uint64 *rows, uint32 n,
 	CidVersion++;
 }
 
+static bool cid_mark_set_has(const CidMarkSet *m, uint64 rowNumber);
+
+/*
+ * PgColumnarCidMarkCid
+ *		Did this transaction flush a mark of the row? Then *cid is the command
+ *		that made it (#2095 step 6 item 3).
+ */
+bool
+PgColumnarCidMarkCid(uint64 storageId, uint64 rowNumber, CommandId *cid)
+{
+	ListCell   *lc;
+
+	foreach(lc, CidMarkSets)
+	{
+		CidMarkSet *m = (CidMarkSet *) lfirst(lc);
+
+		if (m->storageId == storageId && cid_mark_set_has(m, rowNumber))
+		{
+			*cid = m->cid;
+			return true;
+		}
+	}
+	return false;
+}
+
 static bool
 cid_mark_set_has(const CidMarkSet *m, uint64 rowNumber)
 {

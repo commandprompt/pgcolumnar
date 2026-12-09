@@ -46,8 +46,8 @@ def test_insert_on_conflict(pgc_conn, expect):
     expect.text(f"{got}|{_one(pgc_conn, after.format(k=6))}", "ok|12|v6",
                 "and so does ON CONFLICT (id) DO NOTHING, naming its arbiter")
     got = _state(pgc_conn, "INSERT INTO oc VALUES (7, 'upd') ON CONFLICT (id) DO UPDATE SET v = excluded.v")
-    expect.text(f"{got}|{_one(pgc_conn, after.format(k=7))}", "0A000|12|v7",
-                "ON CONFLICT DO UPDATE is refused as unsupported (0A000), and changes nothing")
+    expect.text(f"{got}|{_one(pgc_conn, after.format(k=7))}", "ok|12|upd",
+                "ON CONFLICT DO UPDATE of an existing row updates it, as heap (#2094)")
     got = _state(pgc_conn, "INSERT INTO oc VALUES (13, 'upd') ON CONFLICT (id) DO UPDATE SET v = excluded.v")
     expect.text(f"{got}|{_one(pgc_conn, after.format(k=13))}", "ok|13|upd",
                 "ON CONFLICT DO UPDATE with no conflicting row inserts it")

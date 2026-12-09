@@ -323,6 +323,109 @@ def _follow_two(dsn):
     return f"hold:{h} a:{got.get('a', 'no outcome')}"
 
 
+def _in_hold_pins(dsn, pid, tags, pins):
+    """yes once the backend pid holds tags row tags (class 114) and pins group pins
+    (class 116) and is paused at a hold point"""
+    deadline = time.monotonic() + 15
+    with psycopg.connect(dsn, autocommit=True) as w:
+        while time.monotonic() < deadline:
+            if w.execute("SELECT count(*) FROM pg_stat_activity a WHERE a.pid = %s "
+                         "AND a.wait_event_type = 'Extension' AND (SELECT count(*) FROM pg_locks l "
+                         "WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.objsubid = 114) = %s "
+                         "AND (SELECT count(*) FROM pg_locks l "
+                         "WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.objsubid = 116) = %s",
+                         (pid, tags, pins)).fetchone()[0] > 0:
+                return "yes"
+            time.sleep(0.05)
+    return "timeout"
+
+
+def _follow_gone(dsn, t, fk, xsql):
+    """D2: a pauses at the follow's catalog read, b commits, another session removes the
+    new version and commits; as the shell's followgone()."""
+    _fresh(dsn, t)
+    if fk:
+        rl1._one(dsn, f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id))")
+    b = _held(dsn, f"UPDATE {t} SET v = 5 WHERE id BETWEEN 1 AND 10")
+    b.execute(f"SELECT count(*) FROM {t}").fetchone()
+    a = psycopg.connect(dsn, autocommit=True)
+    got = {}
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        a.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
+        if fk:
+            th = rl1._run_a(a, f"INSERT INTO {t}_c VALUES (1)", got)
+        else:
+            a.execute("BEGIN")
+            th = rl1._run_a(a, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", got)
+        h = _in_hold_pins(dsn, a.info.backend_pid, 1, 1)
+        b.commit()
+        x = _q(dsn, xsql.format(t=t))
+        th.join(60)
+        if not fk:
+            a.execute("ROLLBACK")
+    finally:
+        a.close()
+        b.close()
+    out = f"hold:{h} x:{x} a:{got.get('a', 'no outcome')}"
+    if fk:
+        out += " orphans:" + _q(dsn, f"SELECT count(*) FROM {t}_c c WHERE NOT EXISTS "
+                                     f"(SELECT 1 FROM {t} p WHERE p.id = c.pid)")
+    return out
+
+
+def _sync_wait(dsn, t, fk):
+    """D1: b's COMMIT waits for a synchronous standby that never connects, and a follows
+    to b's new version; as the shell's syncwait(). The settings are reset at the end."""
+    _fresh(dsn, t)
+    if fk:
+        rl1._one(dsn, f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id))")
+    a = psycopg.connect(dsn, autocommit=True)
+    b = psycopg.connect(dsn, autocommit=True)
+    got = {}
+    w = "timeout"
+    try:
+        rl1._one(dsn, "ALTER SYSTEM SET synchronous_commit = 'local'")
+        rl1._one(dsn, "ALTER SYSTEM SET synchronous_standby_names = 'pgc_nosuch'")
+        rl1._one(dsn, "SELECT pg_reload_conf()")
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline and _q(dsn, "SHOW synchronous_standby_names") != "pgc_nosuch":
+            time.sleep(0.05)
+        b.execute("SET synchronous_commit = on")
+        b.execute("BEGIN")
+        b.execute(f"UPDATE {t} SET v = 5 WHERE id BETWEEN 1 AND 10")
+        bth = rl1._run_a(b, "COMMIT", {})
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            if _q(dsn, f"SELECT count(*) FROM pg_stat_activity WHERE pid = {b.info.backend_pid} "
+                       "AND wait_event = 'SyncRep'") == "1":
+                w = "yes"
+                break
+            time.sleep(0.05)
+        a.execute("SET statement_timeout = '30s'")
+        a.execute("SET synchronous_commit = local")
+        if fk:
+            th = rl1._run_a(a, f"INSERT INTO {t}_c VALUES (1)", got)
+        else:
+            a.execute("BEGIN")
+            th = rl1._run_a(a, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", got)
+        th.join(60)
+        if not fk:
+            a.execute("ROLLBACK")
+    finally:
+        for g in ("synchronous_standby_names", "synchronous_commit"):
+            try:
+                rl1._one(dsn, f"ALTER SYSTEM RESET {g}")
+            except psycopg.Error:
+                pass
+        rl1._one(dsn, "SELECT pg_reload_conf()")
+        if "bth" in locals():
+            bth.join(30)
+        a.close()
+        b.close()
+    return f"sync:{w} a:{got.get('a', 'no outcome')}"
+
+
 def _pin_first(dsn):
     t = "pf"
     _fresh(dsn, t)
@@ -508,6 +611,30 @@ def _follow_reread(dsn):
             f"W:{got.get('W', 'no outcome')}")
 
 
+def _fk_pin(dsn):
+    """Step 5b: a child INSERT's FK check pauses before its pin while the rewrite
+    moves the parent row; as the shell's fkpin()."""
+    t = "fk5"
+    _fresh(dsn, t)
+    rl1._one(dsn, f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id))")
+    rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 900")
+    a = psycopg.connect(dsn, autocommit=True)
+    got = {}
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        a.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
+        a.execute("SET pgcolumnar.row_lock_count_hold = 'pin'")
+        a.execute("BEGIN")
+        th = rl1._run_a(a, f"INSERT INTO {t}_c VALUES (1)", got)
+        h = _in_hold(dsn, a.info.backend_pid)
+        r = _q(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+        th.join(60)
+        a.execute("ROLLBACK")
+    finally:
+        a.close()
+    return f"hold:{h} rw:{r} a:{got.get('a', 'no outcome')}"
+
+
 def _rc_vacuum(dsn):
     t = "rv"
     _fresh(dsn, t)
@@ -549,6 +676,11 @@ def rp(pgc_cluster):
         r["followbuf"] = _follow_buffered(dsn)
         r["followcheck"] = _follow_check(dsn)
         r["followtwo"] = _follow_two(dsn)
+        r["gonedel"] = _follow_gone(dsn, "fgd", False, "DELETE FROM {t} WHERE id = 1 RETURNING 'ok'")
+        r["gonefk"] = _follow_gone(dsn, "fgf", True, "DELETE FROM {t} WHERE id = 1 RETURNING 'ok'")
+        r["gonekey"] = _follow_gone(dsn, "fgk", True, "UPDATE {t} SET id = -1 WHERE id = 1 RETURNING 'ok'")
+        r["syncplain"] = _sync_wait(dsn, "swp", False)
+        r["syncfk"] = _sync_wait(dsn, "swf", True)
         r["vacuum"] = _vacuum_claim(dsn)
         r["pinorder"] = _pin_order(dsn)
         r["pinfirst"] = _pin_first(dsn)
@@ -558,6 +690,7 @@ def rp(pgc_cluster):
         r["xidwait"] = _xid_wait(dsn)
         r["followxid"] = _follow_xid(dsn)
         r["followreread"] = _follow_reread(dsn)
+        r["fkpin"] = _fk_pin(dsn)
         r["rcvacuum"] = _rc_vacuum(dsn)
         r["crashes"] = str(log.read_text(errors="replace").count("terminated by signal") - crashes)
         yield r
@@ -616,6 +749,31 @@ def test_follow_two_hops(rp, expect):
                 "a FOR KEY SHARE that follows two non-key UPDATEs, the first committed during its hold and the second still open, is granted")
 
 
+def test_follow_gone_delete(rp, expect):
+    expect.text(rp["gonedel"], "hold:yes x:ok a:ok",
+                "a FOR KEY SHARE paused before the follow tags the new version returns no row when a committed DELETE removed that version meanwhile")
+
+
+def test_follow_gone_fk_delete(rp, expect):
+    expect.text(rp["gonefk"], "hold:yes x:ok a:23503 orphans:0",
+                "a child INSERT whose foreign-key check paused before the follow tags the new version fails with 23503 when a committed DELETE removed that version meanwhile")
+
+
+def test_follow_gone_fk_key_update(rp, expect):
+    expect.text(rp["gonekey"], "hold:yes x:ok a:40001 orphans:0",
+                "a child INSERT whose foreign-key check paused before the follow tags the new version fails with 40001 when a committed UPDATE changed that version's key meanwhile")
+
+
+def test_follow_sync_standby(rp, expect):
+    expect.text(rp["syncplain"], "sync:yes a:ok:0",
+                "a FOR KEY SHARE that follows a non-key UPDATE whose COMMIT waits for a synchronous standby is granted, as on heap")
+
+
+def test_follow_sync_standby_fk(rp, expect):
+    expect.text(rp["syncfk"], "sync:yes a:ok",
+                "a child INSERT whose foreign-key check follows a non-key UPDATE whose COMMIT waits for a synchronous standby succeeds, as on heap")
+
+
 def test_vacuum_claim(rp, expect):
     expect.text(rp["vacuum"], "groups:3->2|del:55P03",
                 "lazy VACUUM retires a fully deleted row group while a FOR KEY SHARE is held in another, and the lock still makes a DELETE wait")
@@ -659,6 +817,11 @@ def test_follow_xid_wait(rp, expect):
 def test_follow_rereads_after_abort(rp, expect):
     expect.text(rp["followreread"], "l:W w:L L:ok bwait:0 W:ok",
                 "a FOR KEY SHARE whose follow waited on a writer that aborted reads the new version's marks again after taking its tag again: it then waits for the next writer instead of being granted ahead of it")
+
+
+def test_fk_pin(rp, expect):
+    expect.text(rp["fkpin"], "hold:yes rw:1 a:40001",
+                "documented: a child INSERT whose foreign-key check pauses between its tag and its pin while compact_rewrite moves the parent row gets 40001 at READ COMMITTED")
 
 
 def test_rc_vacuum(rp, expect):

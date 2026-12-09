@@ -156,6 +156,34 @@ ARMS = [
     # index check, and then fails with 0A000. So only "ok|1:10" tests the design.
     ("ON CONFLICT DO UPDATE waits for an open UPDATE of the conflicting row and applies its values once it commits",
      "waits|ok|1:10", "waits|ok|1:10", "", U1, "COMMIT", UPS, {}),
+    # step 6 review G2 and G3, and item 5 (section 6a)
+    ("at REPEATABLE READ, ON CONFLICT DO UPDATE that waits for an open UPDATE of the conflicting row fails with 40001 once it commits",
+     "waits|40001|1:5", "waits|40001|1:5", "", U1, "COMMIT", UPS, {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};", "post": "ROLLBACK"}),
+    ("at REPEATABLE READ, ON CONFLICT DO UPDATE that waits for an open INSERT of the conflicting key fails with 40001 once it commits",
+     "waits|40001|1:7", "waits|40001|1:7", "", "INSERT INTO {t} VALUES (5000, 7);", "COMMIT",
+     "INSERT INTO {t} VALUES (5000, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;",
+     {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};", "post": "ROLLBACK", "row": ROW5000}),
+    ("at REPEATABLE READ, ON CONFLICT DO NOTHING that waits for an open UPDATE of the conflicting row fails with 40001 once it commits",
+     "waits|40001|1:5", "waits|40001|1:5", "", U1, "COMMIT", "INSERT INTO {t} VALUES (1, 10) ON CONFLICT (id) DO NOTHING;", {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};", "post": "ROLLBACK"}),
+    ("ON CONFLICT DO UPDATE RETURNING (xmax = 0) reports an updated row as not inserted and a new row as inserted",
+     "none|ok:1:false,5000:true|1:10", "none|ok:1:false,5000:true|1:10", "", "SELECT 1;", "COMMIT", "WITH r AS (INSERT INTO {t} VALUES (1, 10), (5000, 1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, (xmax = 0) AS ins) SELECT string_agg(id || ':' || ins, ',' ORDER BY id) FROM r;", {}),
+    ("an UPDATE after FOR UPDATE of the same row in the same transaction returns its new version with a nonzero xmax",
+     "none|ok:false|1:7", "none|ok:false|1:7", "", "SELECT 1;", "COMMIT", "WITH r AS (UPDATE {t} SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;", {"pre": "BEGIN; SELECT v FROM {t} WHERE id = 1 FOR UPDATE", "post": "COMMIT"}),
+    ("a plain UPDATE returns its new version with xmax 0",
+     "none|ok:true|1:7", "none|ok:true|1:7", "", "SELECT 1;", "COMMIT", "WITH r AS (UPDATE {t} SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;", {}),
+    # step 6 item 3: BEFORE ROW triggers
+    ("a self-join UPDATE ... FROM that reaches a row twice, on a table with a BEFORE ROW UPDATE trigger, updates it once",
+     "none|ok|1:101", "none|ok|1:101", "trig", "SELECT 1;", "COMMIT", "UPDATE {t} t SET v = t.v + 1 FROM (VALUES (1), (1)) s(x) WHERE t.id = s.x;", {}),
+    ("a self-join UPDATE ... FROM whose BEFORE ROW trigger writes a log row updates the row once, though the trigger advanced the command",
+     "none|ok|1:1", "none|ok|1:1", "triglog", "SELECT 1;", "COMMIT", "UPDATE {t} t SET v = t.v + 1 FROM (VALUES (1), (1)) s(x) WHERE t.id = s.x;", {}),
+    ("an UPDATE whose BEFORE ROW trigger updated a later row of the same statement fails with 27000 when it reaches that row",
+     "none|27000|1:0,2:0", "none|27000|1:0,2:0", "trigupd", "SELECT 1;", "COMMIT", "UPDATE {t} SET v = v + 1 WHERE id IN (1, 2);",
+     {"row": "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM {t} WHERE id IN (1, 2)"}),
+    # G1: the cascade's crosscheck, with both sides columnar (#2462, #2463)
+    ("G1: at REPEATABLE READ, ON DELETE CASCADE from a columnar parent fails with 40001 on a columnar child row committed after the snapshot, as heap",
+     "none|40001|2", "none|40001|2", "fkcasc", "SELECT 1;", "COMMIT", "DELETE FROM {t} WHERE id = 1;",
+     {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t}_c;", "post": "ROLLBACK", "row": "SELECT count(*)::text FROM {t}_c WHERE pid = 1",
+      "c": "INSERT INTO {t}_c VALUES (1);"}),
     # NOWAIT and SKIP LOCKED against an in-progress writer
     ("FOR UPDATE NOWAIT of a row an open UPDATE changed fails with 55P03",
      "none|55P03|1:0", "none|55P03|1:0", "", U1, "ROLLBACK", f"{LK} FOR UPDATE NOWAIT;", {}),
@@ -234,7 +262,23 @@ ARMS = [
     ("a child insert waiting for an UPDATE that moves its parent to another partition fails with 40001, not 23503",
      "waits|40001|0:-1", "waits|40001|0:-1", "part", "UPDATE {t} SET id = 9001 WHERE id = 1;", "COMMIT",
      "INSERT INTO {t}_c VALUES (1);", {}),
+    # G5: a foreign key to a partitioned parent with columnar partitions
+    ("G5: a child insert referencing a row of a partitioned parent with columnar partitions succeeds",
+     "none|ok|1", "none|ok|1", "part", "SELECT 1;", "COMMIT",
+     "INSERT INTO {t}_c VALUES (2500);", {"row": "SELECT count(*)::text FROM {t}_c WHERE pid = 2500"}),
+    ("G5: a child insert waits for an open DELETE of its parent row in a columnar partition and fails with 23503 once it commits",
+     "waits|23503|0", "waits|23503|0", "part", "DELETE FROM {t} WHERE id = 2500;", "COMMIT",
+     "INSERT INTO {t}_c VALUES (2500);", {"row": "SELECT count(*)::text FROM {t}_c WHERE pid = 2500"}),
+    ("G5: a child insert waits for an open DELETE of its parent row in a columnar partition and succeeds once it rolls back",
+     "waits|ok|1", "waits|ok|1", "part", "DELETE FROM {t} WHERE id = 2500;", "ROLLBACK",
+     "INSERT INTO {t}_c VALUES (2500);", {"row": "SELECT count(*)::text FROM {t}_c WHERE pid = 2500"}),
+    ("G5: DETACH PARTITION of a columnar partition holding a referenced row fails with 23503",
+     "none|23503|1", "none|23503|1", "part", "SELECT 1;", "COMMIT",
+     "ALTER TABLE {t} DETACH PARTITION {t}_2;", {"pre": "INSERT INTO {t}_c VALUES (2500);", "row": "SELECT count(*)::text FROM {t}_c WHERE pid = 2500"}),
     # an online rewrite that moved the row (B1's second face)
+    ("documented: at REPEATABLE READ, a child INSERT after a committed rewrite moved its parent row gets 40001, where heap's control, a committed non-key UPDATE, gives ok",
+     "none|ok|1:0", "none|40001|1:0", "fk", "SELECT 1;", "COMMIT", "INSERT INTO {t}_c VALUES (1);",
+     {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};", "post": "ROLLBACK", "c": "DELETE FROM {t} WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('{t}');"}),
     ("documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits",
      "waits|ok:0|1:0", "waits|40001|1:0", "", "DELETE FROM {t} WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('{t}');",
      "COMMIT", f"{LK} FOR UPDATE;", {}),
@@ -277,7 +321,7 @@ def _quiet(dsn, sql):
 
 
 def _fresh(dsn, t, am, kind=""):
-    """3000 rows; kind fk, trig, keytrig, afterins, afterscan or part, as the shell's fresh()."""
+    """3000 rows; kind fk, fkcasc, trig, keytrig, triglog, trigupd, afterins, afterscan or part, as the shell's fresh()."""
     _quiet(dsn, f"DROP TABLE IF EXISTS {t}_c")
     _quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -298,6 +342,19 @@ def _fresh(dsn, t, am, kind=""):
             conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE OR DELETE ON {t} FOR EACH ROW EXECUTE FUNCTION rl_vtrig()")
         elif kind == "keytrig":
             conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION rl_keytrig()")
+        elif kind == "triglog":
+            conn.execute(f"DROP TABLE IF EXISTS {t}_log")
+            conn.execute(f"CREATE TABLE {t}_log (id int)")
+            conn.execute(f"""CREATE FUNCTION {t}_tl() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN INSERT INTO {t}_log VALUES (NEW.id); RETURN NEW; END $$""")
+            conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION {t}_tl()")
+        elif kind == "fkcasc":
+            conn.execute(f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id) ON DELETE CASCADE) USING {am}")
+            conn.execute(f"INSERT INTO {t}_c VALUES (1)")
+        elif kind == "trigupd":
+            conn.execute(f"""CREATE FUNCTION {t}_tu() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN IF NEW.id = 1 THEN UPDATE {t} SET v = v + 1000 WHERE id = 2; END IF; RETURN NEW; END $$""")
+            conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION {t}_tu()")
         elif kind == "afterins":
             conn.execute(f"""CREATE FUNCTION {t}_ai() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN INSERT INTO {t} VALUES (7000, 77) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v; RETURN NULL; END $$""")
