@@ -346,7 +346,7 @@ followtwo() {
 	echo "hold:$h a:$ao"
 }
 check "a FOR KEY SHARE that follows two non-key UPDATEs, the first committed during its hold and the second still open, is granted" \
-	"$(followtwo)" "MEASURE"
+	"$(followtwo)" "hold:yes a:ok:0"
 
 # ---- lazy VACUUM needs no pin ----------------------------------------------------------
 # Rows 1..1000 are deleted and committed before a takes FOR KEY SHARE on row 2901.

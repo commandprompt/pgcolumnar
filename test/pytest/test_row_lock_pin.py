@@ -441,7 +441,7 @@ def test_follow_checks_after_its_pin(rp, expect):
 
 
 def test_follow_two_hops(rp, expect):
-    expect.text(rp["followtwo"], "MEASURE",
+    expect.text(rp["followtwo"], "hold:yes a:ok:0",
                 "a FOR KEY SHARE that follows two non-key UPDATEs, the first committed during its hold and the second still open, is granted")
 
 
