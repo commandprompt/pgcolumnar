@@ -105,11 +105,31 @@ takes the storage pin instead of more group pins.
   finding 7). Escalator E holds the gate. Writer W publishes its mark for row
   1 and waits at the gate. E then asks for row 1 and waits on W's mark. That
   is 40P01. On heap W does not wait, and E waits for W.
-- Below the budget, the same cycle can form on a row's tag, as a race. A
-  locker holds its fresh tag across `XactLockTableWait`. A writer between its
-  publish and its tag test waits on that tag. So G2's "never closes a cycle"
-  holds for the gate, not for the tag. Releasing the fresh tag before the wait
-  and taking it again after would close the race. Step 7 decides.
+- Below the budget, the same cycle could form on a row's tag (#2461). A
+  locker that held its fresh tag across a wait (the group pin, or
+  `XactLockTableWait` on a writer, in the first row or in the follow) made a
+  writer between its publish and its tag test wait on that tag, and then
+  waited on the writer: 40P01, where heap has none. **The rule:** under
+  `LockWaitBlock`, a locker gives back the tag it took fresh in this call on
+  the row it is about to wait about, waits, takes the tag again and reads the
+  row's marks again before it decides. Pins are never given back. Every grant
+  of the tag, the first or a retake, is followed by a read of the marks, so
+  section 4's "tag first, then the marks" still holds: a writer that marked
+  the row while the locker held nothing is read; one that marks it later
+  tests the tag; one that marked, tested and committed in between leaves the
+  row not live at the latest snapshot. In the follow, a writer that aborted
+  sends it back to read that version's marks, since another may have marked
+  it meanwhile. The earlier versions' tags stay held across the follow's
+  wait: each carries an open non-key mark, so a writer of one waits for its
+  updater in the publish, or fails, before it tests the tag. SKIP LOCKED and
+  NOWAIT never wait, so they release nothing.
+  - *Cost: the queue place.* The release gives up the locker's FIFO place
+    (F). A second locker can take the tag meanwhile; it then meets the same
+    pin or writer. Heap keeps its place because its writer sets xmax only
+    after the tuple lock, where ours publishes first.
+  - *The budget.* The release lowers the granted count and the retake
+    raises it. The pin is counted only after the retake, so the retake meets
+    the count the first grant met and decides the same way.
 - A savepoint rollback releases its row tags, but not their places in the
   budget (#2095 review, finding 8). The count resets only at a new
   transaction. A loop that locks rows and rolls back to a savepoint escalates
