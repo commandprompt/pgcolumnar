@@ -104,6 +104,8 @@ observe() {
 	echo timeout
 }
 sess_open a
+sess_open b
+sess_open c
 N=0
 
 # ---- premises: each verb does its work when no row is locked ---------------------------
@@ -196,6 +198,60 @@ vacuumclaim() {
 }
 check "lazy VACUUM retires a fully deleted row group while a FOR KEY SHARE is held in another, and the lock still makes a DELETE wait" \
 	"$(vacuumclaim)" "groups:3->2|del:55P03"
+
+# ---- the rewrite tries its pins only after its group locks (review P1) ----------------
+# b updates row 5 and stays open, so it holds row group 1's lock. c's compact_rewrite
+# waits for that lock. b then takes FOR UPDATE on row 7 of the same group. Pins taken
+# before the group locks would make b wait for c while c waits for b (PINBEFORELOCKS).
+# -> "c:<c's wait> b:<b's FOR UPDATE> c:<c's outcome>"
+pinorder() {
+	local t="po" w bo co
+	fresh "$t"
+	q "DELETE FROM $t WHERE id BETWEEN 100 AND 900" >/dev/null
+	send b "BEGIN; UPDATE $t SET v = 1 WHERE id = 5;"
+	sess_sync b "pob" >/dev/null
+	send c "\\echo <<poc>>"
+	send c "SET pgcolumnar.rewrite_lock_timeout = '20s'; SELECT pgcolumnar.compact_rewrite('$t', 0.0) > 0;"
+	send c "\\echo <<pocd>>"
+	w="$(observe c "pocd")"
+	send b "\\echo <<pob2>>"
+	send b "SET LOCAL lock_timeout = '5s'; SELECT v FROM $t WHERE id = 7 FOR UPDATE;"
+	sess_sync b "pob3" >/dev/null
+	bo="$(since b "pob2")"
+	send b "COMMIT;"
+	sess_sync b "pob4" >/dev/null
+	[ "$(sess_sync c "poce")" = yes ] || co="c never finished"
+	co="${co:-$(since c "poc")}"
+	echo "c:$w b:$bo c:$co"
+}
+check "a FOR UPDATE by a writer that a waiting compact_rewrite waits for goes through at once, and the rewrite then finishes" \
+	"$(pinorder)" "c:waits b:ok:0 c:ok:t"
+
+# ---- READ COMMITTED: a locker whose xmin moves on (review, choice 2) --------------------
+# a takes FOR KEY SHARE on row 1 at READ COMMITTED. A non-key UPDATE of row 1 carries a
+# onto the new version and commits, and a runs another statement. Rows 2..1000 are
+# deleted. VACUUM may then retire row 1's old group, and a DELETE of the new version
+# must still wait for a.
+# -> "groups:<before>-><after>|del:<DELETE>"
+rcvacuum() {
+	local t="rv" g0 g1 d
+	fresh "$t"
+	q "DELETE FROM $t WHERE id BETWEEN 2 AND 1000" >/dev/null
+	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	sess_sync a "rva" >/dev/null
+	q "UPDATE $t SET v = 5 WHERE id = 1" >/dev/null
+	send a "SELECT 1;"
+	sess_sync a "rvb" >/dev/null
+	g0="$(groups $t)"
+	q "VACUUM $t" >/dev/null 2>&1
+	g1="$(groups $t)"
+	d="$(q_state "DELETE FROM $t WHERE id = 1")"
+	send a "ROLLBACK;"
+	sess_sync a "rvc" >/dev/null
+	echo "groups:$g0->$g1|del:$d"
+}
+check "a FOR KEY SHARE at READ COMMITTED carried onto a row's new version still makes a DELETE of it wait after VACUUM" \
+	"$(rcvacuum)" "groups:4->4|del:55P03"
 
 check "no backend was terminated by a signal" "$(( $(crashes) - CRASHES_BEFORE ))" "0"
 
