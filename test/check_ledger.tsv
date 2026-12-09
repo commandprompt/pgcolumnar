@@ -12761,7 +12761,7 @@ row_lock_count	row_lock_count	after every locker ended, the count table holds no
 row_lock_count	row_lock_count	after the transaction that filled the count table ends, a locker of another table gets an entry, and a writer of an unlocked table takes the fast path	15;16;17;18;19	2026-12-09	columnar_row_mark.c: an entry that falls to 0 stays in the table (NOREMOVEZERO)
 row_lock_count	row_lock_count	heap control: FOR KEY SHARE of a row that an open transaction updated without changing its key, in an earlier statement, neither waits nor fails, and a DELETE of the row waits for it once that transaction commits	15;16;17;18;19	never	-
 row_lock_count	row_lock_count	no backend was terminated by a signal	15;16;17;18;19	never	-
-row_lock_count	row_lock_count	premise: the count table holds 4 relations in this cluster	15;16;17;18;19	2026-12-09	step 4's module (0361eade): pgcolumnar.row_lock_count_entries does not exist
+row_lock_count	row_lock_count	premise: the count table holds 4 relations in this cluster	15;16;17;18;19	never	-
 row_lock_count	row_lock_count	premise: the server allows prepared transactions	15;16;17;18;19	never	-
 row_lock_table	row_lock_table	a DELETE over ten columnar partitions succeeds	15;16;17;18;19	2026-12-05	(main 5c7b5a23, before #2371);columnar_row_lock.c: the per-transaction bound dropped, row_lock_past_bound always false (the #2371 defect)
 row_lock_table	row_lock_table	a DELETE over ten columnar partitions with a primary key succeeds	15;16;17;18;19	2026-12-05	(main 5c7b5a23, before #2371);columnar_row_lock.c: the per-transaction bound dropped, row_lock_past_bound always false (the #2371 defect)
