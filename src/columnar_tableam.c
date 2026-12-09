@@ -4476,8 +4476,27 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 		}
 	}
 
+	/*
+	 * Step 6 item 1: the row is live at the latest snapshot and locked, but the
+	 * caller's snapshot may predate it. ON CONFLICT DO UPDATE locks the
+	 * conflicting row with flags 0 after waiting for its writer, so the row is
+	 * that writer's new version. Heap returns it whatever the snapshot, so fill
+	 * the slot at the latest snapshot. The fetch decodes every column, so the
+	 * slot keeps only its scan note, which then names the caller's snapshot: the
+	 * pushed copy is freed at the pop. At REPEATABLE READ the caller's own
+	 * visibility check still finds the row invisible to its snapshot (40001).
+	 */
 	if (!pgcolumnar_tuple_fetch_row_version(rel, tid, snapshot, slot))
-		COLUMNAR_UNSUPPORTED("row locking of a row this snapshot cannot see");
+	{
+		bool		found;
+
+		PushActiveSnapshot(GetLatestSnapshot());
+		found = pgcolumnar_tuple_fetch_row_version(rel, tid, GetActiveSnapshot(), slot);
+		PopActiveSnapshot();
+		if (!found)
+			COLUMNAR_UNSUPPORTED("row locking of a row this snapshot cannot see");
+		PgColumnarSlotNoteScan(slot, rel, snapshot);
+	}
 
 	return TM_Ok;
 }
