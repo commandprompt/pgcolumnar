@@ -93,6 +93,21 @@ def _merge_lock(dsn):
     return f"{r}|{k1}|{k2}"
 
 
+def _merge_split(dsn):
+    t = "mx"
+    _small3(dsn, t)
+    c1, c2 = _ctid(dsn, t, 1), _ctid(dsn, t, 601)
+    a = _held(dsn, f"SELECT v FROM {t} WHERE id = 301 FOR SHARE")
+    try:
+        r = _q(dsn, f"SELECT pgcolumnar.merge_small_groups('{t}')")
+    finally:
+        a.rollback()
+        a.close()
+    k1 = "kept" if _ctid(dsn, t, 1) == c1 else "moved"
+    k2 = "kept" if _ctid(dsn, t, 601) == c2 else "moved"
+    return f"{r}|{k1}|{k2}"
+
+
 def _expire_lock(dsn):
     t = "el"
     _small3(dsn, t)
@@ -237,6 +252,7 @@ def rp(pgc_cluster):
         _small3(dsn, "pe")
         r["pexpire"] = _q(dsn, "SELECT pgcolumnar.expire('pe')")
         r["merge"] = _merge_lock(dsn)
+        r["mergesplit"] = _merge_split(dsn)
         r["expire"] = _expire_lock(dsn)
         r["record"] = _record(dsn)
         r["vacuum"] = _vacuum_claim(dsn)
@@ -263,6 +279,11 @@ def test_premise_expire(rp, expect):
 def test_merge_skips_a_locked_group(rp, expect):
     expect.text(rp["merge"], "2|kept|moved",
                 "merge_small_groups skips the row group of a row held FOR SHARE, and merges the others")
+
+
+def test_merge_split_run(rp, expect):
+    expect.text(rp["mergesplit"], "0|kept|kept",
+                "merge_small_groups merges nothing when the locked row's group splits its run into two groups each too small alone")
 
 
 def test_expire_keeps_a_locked_group(rp, expect):

@@ -1170,6 +1170,12 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- `pgcolumnar.expire` no longer drops a row that a running transaction holds a
+  row lock on (#2095, step 5). While any row of a group is locked, the group
+  is kept for that run, even when all its rows are past retention. A later run
+  retires it. Before, expire retired the group and the row was gone while the
+  lock still stood. `compact_rewrite`, `recluster` and `merge_small_groups` skip
+  such a group the same way.
 - An `UPDATE` that reaches a row while a concurrent rewrite, such as
   `compact_rewrite` or `recluster`, is still open fails with the retryable
   `40001` (`row group was compacted concurrently`) once the rewrite commits, on a

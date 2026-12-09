@@ -135,6 +135,25 @@ mergelock() {
 check "merge_small_groups skips the row group of a row held FOR SHARE, and merges the others" \
 	"$(mergelock)" "2|kept|moved"
 
+# a holds FOR SHARE on row 301, in the middle group. Dropping that group splits the run
+# into two single groups, each too small to merge alone, so nothing is merged (NOREPLAN).
+# -> "<groups retired>|<row 1 kept or moved>|<row 601 kept or moved>"
+mergesplit() {
+	local t="mx" c1 c2 r
+	small3 "$t"
+	c1="$(ctid $t 1)"; c2="$(ctid $t 601)"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 301 FOR SHARE;"
+	sess_sync a "mxa" >/dev/null
+	r="$(q "SET statement_timeout = '10s'; SELECT pgcolumnar.merge_small_groups('$t')" 2>&1)"
+	send a "ROLLBACK;"
+	sess_sync a "mxb" >/dev/null
+	[ "$(ctid $t 1)" = "$c1" ] && c1=kept || c1=moved
+	[ "$(ctid $t 601)" = "$c2" ] && c2=kept || c2=moved
+	echo "$r|$c1|$c2"
+}
+check "merge_small_groups merges nothing when the locked row's group splits its run into two groups each too small alone" \
+	"$(mergesplit)" "0|kept|kept"
+
 # a holds FOR KEY SHARE on row 1 while expire runs (NOEXPIREPIN).
 # -> "<groups retired>|<rows with id 1>|<rows with id 301>"
 expirelock() {
