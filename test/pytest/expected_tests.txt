@@ -3261,4 +3261,5 @@ guard_tests 961
 # #2095 step 5: 10445 + 15 (test_row_lock_pin.py) = 10460.
 # #2095 step 6: + 10 (five arms in test_row_locking.py, heap and pgcolumnar) = 10470.
 # #2095 step 6: + 4 (the two flushed-mark waits in test_row_locking_conc.py, heap and pgcolumnar) = 10474.
-cluster_tests 10474
+# #2095 step 6: + 2 (test_system_columns.py: two tripwires become four xmax checks) = 10476.
+cluster_tests 10476
