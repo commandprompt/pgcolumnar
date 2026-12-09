@@ -189,7 +189,7 @@ behaviour, the source of that number is named.
 - [141. test_phase5.py: the custom scan, pushdown, projection, options and vacuum](#141-test_phase5py-the-custom-scan-pushdown-projection-options-and-vacuum)
 - [142. test_drop_cleanup.py: DROP takes a table's whole metadata with it, and a matview's options row](#142-test_drop_cleanuppy-drop-takes-a-tables-whole-metadata-with-it-and-a-matviews-options-row)
 - [143. test_native_upgrade_converge.py: every release upgrades to a fresh catalog, and the window before it](#143-test_native_upgrade_convergepy-every-release-upgrades-to-a-fresh-catalog-and-the-window-before-it)
-- [144. test_fk_referencing.py: a foreign key referencing a columnar table is refused where it is chosen](#144-test_fk_referencingpy-a-foreign-key-referencing-a-columnar-table-is-refused-where-it-is-chosen)
+- [144. test_fk_referencing.py: a foreign key may refer to a columnar table](#144-test_fk_referencingpy-a-foreign-key-may-refer-to-a-columnar-table)
 - [145. test_truncate_cleanup.py: TRUNCATE leaves no catalog rows behind, and keeps what it must](#145-test_truncate_cleanuppy-truncate-leaves-no-catalog-rows-behind-and-keeps-what-it-must)
 - [146. test_native_dml.py: DELETE, UPDATE and MERGE on a native table agree with heap](#146-test_native_dmlpy-delete-update-and-merge-on-a-native-table-agree-with-heap)
 - [147. test_native_dict_underfill.py: an under-filled DICT chunk is refused and no backend dies](#147-test_native_dict_underfillpy-an-under-filled-dict-chunk-is-refused-and-no-backend-dies)
@@ -8389,9 +8389,11 @@ Between installing a new library and running the update, a database runs the new
 | `test_the_fixture_sweep_found_fixtures` | the fixtures on disk, less the synthetic `1.0-alpha`, are not an empty list: an empty sweep would compare nothing and report clean |
 | `test_each_fixture_is_what_its_tag_shipped` | parametrized by those fixtures: each one's blob id equals `v<version>:pgcolumnar--<version>.sql`'s; with no git repository or no release tags it cannot run (UNMET_PRECONDITION) rather than pass. CI fetches the tags for it |
 
-## 144. test_fk_referencing.py: a foreign key referencing a columnar table is refused where it is chosen
+## 144. test_fk_referencing.py: a foreign key may refer to a columnar table
 
-The pytest twin of `test/fk_referencing.sh` (ported for #1341), every check by the shell's name. Enforcing a foreign key locks the referenced row, and columnar tables cannot lock rows, so a constraint referencing one would make every insert into the referencing table fail. It is refused at DDL by either route into that state: creating the constraint against a columnar table, or converting a referenced table (or partitioned parent) to columnar. Only the referenced side is refused, and the controls hold everything else steady, including converting the referenced table itself to a row store.
+The pytest twin of `test/fk_referencing.sh` (ported for #1341), every check by the shell's name. Enforcing a foreign key locks the referenced row with FOR KEY SHARE. Until row locks (#2095) a columnar table could not take that lock, so such a constraint was refused at DDL (#1341, #201). Now each route into it is accepted, and the constraint is enforced. The routes are creating the constraint, adding it to a table with rows, converting a referenced table, and a columnar partition of a referenced parent. A child row with a parent row is accepted, an orphan fails with 23503, and a DELETE of a referenced parent row fails with 23503. The controls kept from the refusal hold everything else steady, including converting the referenced table back to a row store.
+
+Removal proof (#2095 step 6 item 2): on the commit before the refusal was removed, PG 18, both harnesses with the same names, the new checks fail with the refusal's error. One passes there: a child row with no parent row still fails with 23503 after the conversion. Before the removal the parent stays heap, where the constraint holds anyway, so that check is a claim.
 
 The six tests from `test_an_update_of_a_committed_columnar_referencing_row` on hold the referencing side's UPDATE (#2450). From PG 17 core asks the old row's slot whether this transaction inserted it (`slot_is_current_xact_tuple`), and the columnar slot inherited the virtual slot's error, so every UPDATE of a columnar table with a foreign key failed with 0A000. Each arm runs against a heap child as well, in the same session, and the expected value names both answers; whether the check was queued is read as the parent's scans in `pg_stat_xact_user_tables` during the UPDATE.
 
@@ -8399,11 +8401,11 @@ The six tests from `test_an_update_of_a_committed_columnar_referencing_row` on h
 
 | test | what it holds |
 | --- | --- |
-| `test_the_referenced_side_is_refused_at_ddl` | CREATE TABLE and ALTER TABLE ADD CONSTRAINT referencing a columnar table are refused, saying why, and nothing is left behind |
+| `test_a_foreign_key_may_refer_to_a_columnar_table` | CREATE TABLE and ALTER TABLE ADD CONSTRAINT referring to a columnar table are accepted, an orphan fails with 23503 at INSERT and at ADD CONSTRAINT, and a DELETE of a referenced parent row fails with 23503 |
 | `test_the_referencing_side_still_works` | a columnar table referencing a heap table is created, accepts satisfying rows and rejects a violating one; a deferred foreign key does not check a referencing row deleted before commit, as heap (#2060 review: before the fix this commit failed with 23503) |
 | `test_constraints_that_need_no_row_lock_are_unaffected` | primary key, unique, check and not-null on a columnar table, and a heap-to-heap foreign key, are unaffected |
-| `test_converting_a_referenced_table_is_refused_and_nothing_else_is` | SET ACCESS METHOD pgcolumnar on a referenced table and the helper are refused, the table stays heap and its child writable; an unreferenced table, the referencing side, an unrelated ALTER, a conversion back to heap and the referenced table to a row store all still work |
-| `test_a_partitioned_referenced_parent` | a columnar partition and setting the parent's access method are refused, the parent does not become columnar, an ordinary partition still works; an unreferenced partitioned table converts from PG17, and before 17 core refuses it |
+| `test_converting_a_referenced_table` | SET ACCESS METHOD pgcolumnar on a referenced table, and the helper, convert it, its child stays writable and an orphan still fails with 23503; an unreferenced table, the referencing side, an unrelated ALTER, a conversion back to heap and the referenced table to a row store all still work |
+| `test_a_partitioned_referenced_parent` | a columnar partition of a referenced parent is created and the constraint holds on its rows; from PG17 the parent's access method can be set to columnar; an ordinary partition still works; an unreferenced partitioned table converts from PG17, and before 17 core refuses it |
 | `test_an_update_of_a_committed_columnar_referencing_row` | #2450: an UPDATE of a committed columnar row that references a heap parent runs the foreign-key check only when its key changes, as heap: a non-key UPDATE and an index-scan UPDATE with the key unchanged run none, a valid new key runs one and succeeds, a missing parent fails with 23503 (on main, PG 17+, every one failed with 0A000) |
 | `test_an_update_of_a_columnar_row_this_transaction_inserted` | #2450: a row this transaction inserted, one an open subtransaction inserted, one a released subtransaction inserted, and one reached through an index scan are each checked again when updated with the key unchanged, as heap |
 | `test_a_deferred_key_rejects_an_updated_orphan` | #2450: under a deferred key, an orphan inserted then updated in the same transaction, or in a subtransaction, fails the commit with 23503 and leaves no row, as heap |
@@ -16290,7 +16292,7 @@ Removal proof, in both harnesses on PG 17 and 18: on main the two cost checks ar
 | `test_each_child_has_its_own_memo` | one child's deleted orphan is skipped at COMMIT while another child's memo is current |
 | `test_the_unique_recheck_insert_spans_four_groups` | premise: the 3500-row INSERT into `u5` (1000-row groups) leaves 4 row groups, read in a transaction that is rolled back |
 | `test_the_unique_recheck_sees_the_last_group` | `u5` has a deferrable `UNIQUE ... INITIALLY IMMEDIATE` and an FK. The FK checks fill the memo, then the recheck of the duplicate in row 3500 (`unique_key_recheck` and `_bt_check_unique` ask under SnapshotSelf) must find its row live: 23505, and nothing is added |
-| `test_a_self_referencing_fk_is_refused` | control: a self-referencing foreign key on a pgcolumnar table is refused with 0A000 |
+| `test_a_self_referencing_fk` | control: a self-referencing foreign key on a pgcolumnar table is created (#2095), a parent and child in one INSERT pass, and an orphan fails with 23503 |
 | `test_the_unique_check_sees_another_sessions_group` | a unique check that probed once in the statement still finds the group another session flushed afterwards, waits for it to commit, and refuses the duplicate with 23505 |
 | `test_no_backend_was_terminated` | no backend was terminated by a signal |
 
@@ -19466,6 +19468,8 @@ Removal proof: on main `39af2191`, PG 17 and PG 18, both harnesses with the same
 
 Two premises guard the setup (#2095 review N1 and N2). The subscriber must allow 30 replication origins, through `max_replication_slots` up to PG 17 and `max_active_replication_origins` from PG 18. Without the setting it reads 10 on both majors, against 9 subscriptions. The lock arm's publisher UPDATE counts a failure through a file, because the shell runs that arm in a command substitution. With that UPDATE broken, both harnesses report `2 failed`. The old shell code reported `0 failed`, while its twin reported 2.
 
+Step 6 removed the apply refusal, and the suite passes 25 of 25. The REPLICA IDENTITY FULL arm first crashed the subscriber on an assertion build. The apply worker's sequential search copies the matching row into its own slot, and locks the copy's tid. The slot's copy now keeps the row number. Mutant NOTIDCOPY drops it, on `a57dae51`, PG 18. In both harnesses the REPLICA IDENTITY FULL arm and the crash check fail. The other failures follow from the subscriber's restart, so they vary with timing: 8 checks in the shell and 7 in the twin.
+
 ### Every test
 
 | test | what it holds |
@@ -19542,9 +19546,9 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 
 ## 446. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
 
-The twin of `test/row_lock_pin.sh`, with the same 13 check names (#2095 step 5). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
+The twin of `test/row_lock_pin.sh`, with the same 15 check names (#2095 step 5). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
 
-`compact_rewrite`'s and `recluster`'s own pin arms are in `test_row_locking.py`, and the escalated storage's in `test_row_locking_conc.py`. This suite covers `merge_small_groups`, `expire` and the carried record. Two arms cover a follow to the new version of an open non-key UPDATE (step 5 review, B1). Once the writer has flushed, the follow pins that version's group, found with a dirty snapshot. While the writer still buffers it, the follow takes the storage pin. It also covers the order of the pin and the read, and of the pins and the group locks. Two arms check that lazy VACUUM needs no pin. One pauses a locker between its tag and its pin with the `pin` value of `pgcolumnar.row_lock_count_hold`.
+`compact_rewrite`'s and `recluster`'s own pin arms are in `test_row_locking.py`, and the escalated storage's in `test_row_locking_conc.py`. This suite covers `merge_small_groups`, `expire` and the carried record. Two arms cover a follow to the new version of an open non-key UPDATE (step 5 review, B1). Once the writer has flushed, the follow pins that version's group, found with a dirty snapshot. While the writer still buffers it, the follow takes the storage pin. After each pin the follow checks its version, as the first row does (step 5 review, B2). Once the version's writer has committed, the latest snapshot must show it in a group. No group means a rewrite moved it before the pin, and the follow gets 40001. It also covers the order of the pin and the read, and of the pins and the group locks. Two arms check that lazy VACUUM needs no pin. One pauses a locker between its tag and its pin with the `pin` value of `pgcolumnar.row_lock_count_hold`.
 
 Removal proof: on step 4d `45e36cad` plus the arms, PG 18, both harnesses with the same names and values, three arms fail. `merge_small_groups` moved the locked row: `3|moved|moved`. `expire` retired it, so the row was gone: `2|0|0`. `compact_rewrite` moved the row with the live record, and the DELETE did not wait. The two premises, the two VACUUM claim arms, the pin-order arm and the crash guard pass there. The pin-first and split-run arms were written after the C. The follow-pin arm fails on `65bff617`, the step 5 head before the B1 fix: the DELETE of the new version goes through (`del:ok`).
 
@@ -19572,6 +19576,14 @@ The B1 fix's mutants, on `da308ac3`, the PG 18 cassert build, both harnesses wit
 | NOFALLBACK | no storage pin when no snapshot shows the new version's group | 1, the buffered arm |
 | NODIRTY | no dirty lookup, so the storage pin for every group the latest snapshot does not show | 1, the follow-pin arm: the other group is not rewritten |
 
+The B2 fix's mutants, on `678b96e6`, the PG 18 cassert build, both harnesses with the same names. The head passes all 15. The follow-check arm fails on `db30f4c5`, the code before the fix: `a:ok:0 del:ok`, so the locker kept a lock the DELETE did not respect. The buffered arm now also asserts its premise: the locker holds the storage pin, and the writer is still in its hold (review N2).
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| FOLLOWNOCHECK | the follow does not check its version after the pin | 1, the follow-check arm |
+| NOWRITERHOP | the follow keeps the first writer across hops | 1, the two-hop arm |
+| WRITERNOCOMMIT | any valid writer counts as committed | 2 here, and 10 in `row_locking`, 4 in the shell `row_locking_conc` |
+
 The READ COMMITTED claim arm gives `groups:4->4`. OffgridwithJD's case cannot arise: the locker took an xid, which holds the oldest xmin back, so VACUUM does not retire the old group.
 
 ### Every test
@@ -19586,6 +19598,8 @@ The READ COMMITTED claim arm gives `groups:4->4`. OffgridwithJD's case cannot ar
 | `test_rewrite_skips_a_live_record` | a moved row with a live record is not moved, a DELETE waits, and once the holder ends the row moves |
 | `test_follow_pins_the_new_version` | a FOR KEY SHARE that followed an open non-key UPDATE pins only the new version's group, so a rewrite takes another group and a DELETE waits |
 | `test_follow_pins_a_buffered_version` | a FOR KEY SHARE that followed a buffered new version takes the storage pin, so no rewrite runs and a DELETE waits |
+| `test_follow_checks_after_its_pin` | a follow paused before its pin while the writer commits and a rewrite moves the version gets 40001 |
+| `test_follow_two_hops` | a follow through a committed writer to an open writer's buffered version is granted |
 | `test_vacuum_claim` | lazy VACUUM retires a fully deleted group while a lock in another stands |
 | `test_pin_order` | a writer the rewrite waits for can still lock another row of the group |
 | `test_pin_first` | a locker paused before its pin while a rewrite moves the row gets 40001 |

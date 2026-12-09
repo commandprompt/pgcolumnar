@@ -52,7 +52,6 @@
 #include "executor/spi.h"
 #include "executor/tuptable.h"
 #include "miscadmin.h"
-#include "replication/logicalworker.h"
 #include "nodes/pathnodes.h"
 #include "optimizer/optimizer.h"
 #include "optimizer/pathnode.h"
@@ -1055,11 +1054,18 @@ pgcolumnar_slot_materialize(TupleTableSlot *slot)
 	TTSOpsVirtual.materialize(slot);
 }
 
+/*
+ * The virtual slot's copyslot leaves tts_tid alone. Heap's keeps it, since a
+ * heap copy carries t_self. The apply worker's sequential search copies the
+ * matching row into its own slot and then locks &outslot->tts_tid
+ * (RelationFindReplTupleSeq), so the copy must carry the row number (#2095).
+ */
 static void
 pgcolumnar_slot_copyslot(TupleTableSlot *dstslot, TupleTableSlot *srcslot)
 {
 	pgcolumnar_slot_force_full(srcslot);
 	TTSOpsVirtual.copyslot(dstslot, srcslot);
+	dstslot->tts_tid = srcslot->tts_tid;
 }
 
 static MinimalTuple
@@ -4050,9 +4056,38 @@ pgcolumnar_follow_release(Relation rel, const uint64 *taken, int ntaken,
  *		DELETE is TM_Deleted, anything else TM_Updated, which under READ
  *		COMMITTED with FIND_LAST_VERSION is 40001, as for the first row.
  */
+/*
+ * pgcolumnar_version_in_place
+ *		Step 5 review B2: after the follow pins a version, is it still where the
+ *		pin says? A rewrite moves only committed rows. So while the version's
+ *		writer has not committed, no rewrite has moved it, and the pin keeps one
+ *		off it from now on. Once the writer has committed, the latest snapshot
+ *		must show the version in a group; no group means a rewrite retired it
+ *		before the pin. The writer's status is read first, so a writer that
+ *		commits during the lookup is not taken for a retired version. An unknown
+ *		writer counts as in place, as before this check.
+ */
+static bool
+pgcolumnar_version_in_place(Relation rel, uint64 storageId, uint64 rowNumber,
+							TransactionId writer)
+{
+	NativeRowGroupMetadata *rg;
+
+	if (!TransactionIdIsValid(writer) || !TransactionIdDidCommit(writer))
+		return true;
+	if (PgColumnarRowIsBuffered(rel, rowNumber))
+		return true;
+	PushActiveSnapshot(GetLatestSnapshot());
+	rg = PgColumnarLookupRowGroup(storageId,
+								  PgColumnarCatalogSnapshot(GetActiveSnapshot()),
+								  rowNumber);
+	PopActiveSnapshot();
+	return rg != NULL;
+}
+
 static TM_Result
 pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
-						  uint64 forward, LockTupleMode mode,
+						  uint64 forward, TransactionId writer, LockTupleMode mode,
 						  LockWaitPolicy wait_policy, uint8 flags,
 						  TM_FailureData *tmfd, TupleTableSlot *slot)
 {
@@ -4116,6 +4151,17 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			goto done;
 		}
 
+		/* step 5 review B2: then checked, as the first row is (D2) */
+		if (!pgcolumnar_version_in_place(rel, storageId, forward, writer))
+		{
+			if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+			result = TM_Updated;
+			goto done;
+		}
+
 		row = forward;
 		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
 		{
@@ -4123,7 +4169,10 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			goto done;
 		}
 		if (kind == PGCOLUMNAR_ROW_MARK_NOKEY)
+		{
+			writer = xwait;		/* the next version's writer (B2) */
 			continue;
+		}
 
 		/* a delete, key update or move by an open writer: wait for it */
 		tmfd->xmax = xwait;
@@ -4213,6 +4262,7 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	bool		fresh;
 	bool		live;
 	bool		follow = false;
+	TransactionId followWriter = InvalidTransactionId;	/* B2 */
 	uint64		forward = 0;
 
 	ItemPointerCopy(tid, &tmfd->ctid);
@@ -4306,6 +4356,7 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 		if (mode == LockTupleKeyShare && k == PGCOLUMNAR_ROW_MARK_NOKEY)
 		{
 			follow = true;	/* and lock the new version below (section 6) */
+			followWriter = xwait;
 			break;
 		}
 
@@ -4414,7 +4465,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	if (follow)
 	{
 		result = pgcolumnar_follow_forward(rel, storageId, rowNumber, forward,
-										   mode, wait_policy, flags, tmfd, slot);
+										   followWriter, mode, wait_policy,
+										   flags, tmfd, slot);
 		if (result != TM_Ok)
 		{
 			/* SKIP LOCKED: a skipped row must not stay locked */
@@ -4437,38 +4489,11 @@ pgcolumnar_tuple_lock(Relation rel, ItemPointer tid, Snapshot snapshot,
 					TM_FailureData *tmfd)
 {
 	/*
-	 * A logical replication apply worker reaches this on the first streamed
-	 * UPDATE or DELETE, and the generic message leaves it looking like a
-	 * transient fault (#435).
-	 *
-	 * It is not transient and it is not bounded. Core takes a tuple lock for
-	 * every apply of an UPDATE or a DELETE (FindReplTupleInLocalRel passes
-	 * LockTupleExclusive on both the index and the sequential path), so there
-	 * is no lock-free apply to fall back to. And the apply worker deliberately
-	 * does NOT advance the replication origin when a transaction fails, to
-	 * avoid losing it, so the same transaction is re-sent forever: measured at
-	 * one error every 5 seconds, indefinitely, with every INSERT queued behind
-	 * it never applying.
-	 *
-	 * So the subscription is wedged permanently, and the only diagnostic is a
-	 * message about row locking, which is not what the user was doing. Name the
-	 * situation and the way out instead. INSERT-only publications work: initial
-	 * sync and streamed INSERTs use COPY and table_tuple_insert, neither of
-	 * which takes a tuple lock.
+	 * A logical replication apply worker locks each row it updates or deletes
+	 * (FindReplTupleInLocalRel, LockTupleExclusive, flags 0), and retries on
+	 * TM_Updated and TM_Deleted (should_refetch_tuple). Until row locks (#2095)
+	 * this refused it (#435).
 	 */
-	if (IsLogicalWorker())
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("columnar: logical replication cannot apply UPDATE or DELETE "
-						"to a columnar table"),
-				 errdetail("Applying an UPDATE or a DELETE requires a row lock, which "
-						   "columnar storage does not support. The subscription will "
-						   "retry this transaction indefinitely and no later change "
-						   "will be applied."),
-				 errhint("Publish inserts only, with "
-						 "CREATE PUBLICATION ... WITH (publish = 'insert'), or "
-						 "replicate into a heap table.")));
-
 	return PgColumnarTupleLockLive(rel, tid, snapshot, slot, mode, wait_policy,
 								   flags, tmfd);
 }
@@ -6265,264 +6290,8 @@ pgcolumnar_executor_end(QueryDesc *queryDesc)
 }
 
 /* -------------------------------------------------------------------------
- * object access hook: clean up metadata when a columnar table is dropped, and
- * refuse a foreign key that references a columnar table
+ * object access hook: clean up metadata when a columnar table is dropped
  * ------------------------------------------------------------------------- */
-
-/*
- * pgcolumnar_reject_fk_to_columnar
- *		Raise on a foreign key whose referenced side is a columnar table.
- *
- * The referential-integrity check reads the referenced row with FOR KEY SHARE,
- * to hold the parent key still until the referencing transaction ends. Row
- * locking is not implemented for columnar tables (tuple_lock raises), so that
- * read cannot succeed.
- *
- * Without this the constraint is accepted and then every insert into the
- * referencing table fails, including inserts that satisfy it:
- *
- *     CREATE TABLE parent (id int PRIMARY KEY) USING pgcolumnar;
- *     INSERT INTO parent VALUES (1);
- *     CREATE TABLE child (id int REFERENCES parent(id));   -- accepted
- *     INSERT INTO child VALUES (1);                        -- parent row exists
- *     ERROR:  columnar: row locking is not supported yet
- *
- * A table that can never be written to is worse than a constraint that is
- * refused, and the refusal belongs where the configuration is chosen rather
- * than at every use of it. This is the shape core uses for an unlogged table
- * under a foreign key, which fails at CREATE TABLE and not at each INSERT.
- *
- * Only the referenced side is refused. Columnar on the referencing side is
- * fine: that direction reads the parent, which is heap, and writes the child
- * through the ordinary insert path.
- */
-static void
-pgcolumnar_reject_fk_to_columnar(Oid constraintId)
-{
-	Relation	conRel;
-	SysScanDesc scan;
-	ScanKeyData key;
-	HeapTuple	tup;
-	Oid			referenced = InvalidOid;
-
-	/*
-	 * Read pg_constraint with SnapshotSelf rather than through the syscache.
-	 * The post-create hook fires inside the command that inserted the row and
-	 * before any CommandCounterIncrement, so a syscache lookup does not find it
-	 * and the check silently passes -- which is exactly how the first version of
-	 * this failed, quietly and identically to having no check at all.
-	 */
-	conRel = table_open(ConstraintRelationId, AccessShareLock);
-	ScanKeyInit(&key, Anum_pg_constraint_oid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(constraintId));
-	scan = systable_beginscan(conRel, ConstraintOidIndexId, true,
-							  SnapshotSelf, 1, &key);
-	tup = systable_getnext(scan);
-	if (HeapTupleIsValid(tup))
-	{
-		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
-
-		if (con->contype == CONSTRAINT_FOREIGN)
-			referenced = con->confrelid;
-	}
-	systable_endscan(scan);
-	table_close(conRel, AccessShareLock);
-
-	if (!OidIsValid(referenced))
-		return;
-
-	if (get_rel_relkind(referenced) != RELKIND_RELATION)
-		return;
-
-	if (PgColumnarIsColumnarRelation(referenced))
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot create a foreign key referencing columnar table \"%s\"",
-						get_rel_name(referenced)),
-				 errdetail("Enforcing the constraint requires locking the referenced row, "
-						   "and row locking is not supported on columnar tables."),
-				 errhint("Reference a heap table, or keep the referencing table columnar "
-						 "and the referenced table heap.")));
-}
-
-/*
- * pgcolumnar_am_is_columnar
- *		Does this table access method oid resolve to this extension's routine?
- *
- * By handler identity rather than by name, so a second name for the same access
- * method is still recognised.
- */
-static bool
-pgcolumnar_am_is_columnar(Oid amoid)
-{
-	HeapTuple	tup;
-	Form_pg_am	amform;
-	Oid			handler;
-
-	if (!OidIsValid(amoid))
-		return false;
-
-	tup = SearchSysCache1(AMOID, ObjectIdGetDatum(amoid));
-	if (!HeapTupleIsValid(tup))
-		return false;
-
-	amform = (Form_pg_am) GETSTRUCT(tup);
-	handler = amform->amhandler;
-
-	/*
-	 * Only ask a table access method for its routine. An index access method
-	 * name here is a user error that core reports precisely; GetTableAmRoutine
-	 * would assert on it first.
-	 */
-	if (amform->amtype != AMTYPE_TABLE || !OidIsValid(handler))
-	{
-		ReleaseSysCache(tup);
-		return false;
-	}
-	ReleaseSysCache(tup);
-
-	return GetTableAmRoutine(handler) == &pgcolumnar_am_methods;
-}
-
-/*
- * pgcolumnar_fk_referencing
- *		Name of some foreign key whose referenced side is relid, or NULL.
- */
-static char *
-pgcolumnar_fk_referencing(Oid relid)
-{
-	Relation	conRel;
-	SysScanDesc scan;
-	ScanKeyData key[2];
-	HeapTuple	tup;
-	char	   *conname = NULL;
-
-	ScanKeyInit(&key[0], Anum_pg_constraint_contype, BTEqualStrategyNumber,
-				F_CHAREQ, CharGetDatum(CONSTRAINT_FOREIGN));
-	ScanKeyInit(&key[1], Anum_pg_constraint_confrelid, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(relid));
-
-	/*
-	 * pg_constraint has no index on confrelid, so this is a heap scan with the
-	 * keys applied -- the same way core finds the foreign keys pointing at a
-	 * relation. It runs once per ALTER TABLE ... SET ACCESS METHOD.
-	 */
-	conRel = table_open(ConstraintRelationId, AccessShareLock);
-	scan = systable_beginscan(conRel, InvalidOid, false, NULL, 2, key);
-	tup = systable_getnext(scan);
-	if (HeapTupleIsValid(tup))
-	{
-		Form_pg_constraint con = (Form_pg_constraint) GETSTRUCT(tup);
-
-		conname = pstrdup(NameStr(con->conname));
-	}
-	systable_endscan(scan);
-	table_close(conRel, AccessShareLock);
-
-	return conname;
-}
-
-/*
- * pgcolumnar_reject_set_am_to_columnar
- *		Refuse ALTER TABLE ... SET ACCESS METHOD to columnar when the relation is
- *		the referenced side of a foreign key.
- *
- * pgcolumnar_reject_fk_to_columnar closes this door where the constraint is
- * created. The same unusable configuration is reachable from the other end, by
- * making the referenced table columnar after the constraint already exists:
- *
- *     CREATE TABLE p (id int PRIMARY KEY);          -- heap
- *     CREATE TABLE c (id int REFERENCES p(id));     -- fine
- *     ALTER TABLE p SET ACCESS METHOD pgcolumnar;   -- was accepted
- *     INSERT INTO c VALUES (1);                     -- ERROR: row locking ...
- *
- * After that the constraint is still in pg_constraint, the parent is columnar,
- * and every subsequent insert into the child fails -- the exact trap the
- * constraint-side refusal exists to remove, arrived at from the other side. It
- * is not unsound (deletes of referenced parent rows are still refused, and no
- * child row is orphaned), so this is the same usability trap rather than a new
- * correctness one.
- *
- * Checked here, in ProcessUtility, rather than in the object access hook. The
- * post-alter hook fires for every ALTER TABLE subcommand and does not say which
- * one ran, so refusing there would also reject an unrelated ALTER -- a rename,
- * say -- on a table that had already reached this state under an older version.
- * Refusing the command that chooses the configuration is both narrower and the
- * rule the constraint-side check already follows.
- *
- * pgcolumnar.alter_table_set_access_method() needs no separate treatment: on
- * every supported major it executes this same statement.
- */
-static void
-pgcolumnar_reject_set_am_to_columnar(AlterTableStmt *stmt)
-{
-	Oid			relid;
-	ListCell   *lc;
-
-	relid = RangeVarGetRelid(stmt->relation, NoLock, true);
-	if (!OidIsValid(relid))
-		return;
-
-	/*
-	 * Ordinary tables and partitioned ones.
-	 *
-	 * A partitioned table has no storage of its own, so setting its access
-	 * method breaks nothing at the time. What it does is choose the access
-	 * method every partition created afterwards inherits -- and if the table is
-	 * referenced by a foreign key, every one of those is then refused by the
-	 * constraint-side check, because core clones the foreign key to each new
-	 * partition:
-	 *
-	 *     ALTER TABLE pp SET ACCESS METHOD pgcolumnar;   -- accepted
-	 *     CREATE TABLE pp9 PARTITION OF pp ...;
-	 *     ERROR: cannot create a foreign key referencing columnar table "pp9"
-	 *
-	 * That error names pp9, a table the user has just written, and says nothing
-	 * about the earlier ALTER that caused it. Refusing here is the same rule
-	 * this check already applies to an ordinary table: a configuration that
-	 * cannot be honoured is refused where it is chosen, not at every later use.
-	 *
-	 * Nothing is lost by refusing. The intent of setting a columnar access
-	 * method on a partitioned table is that its partitions be columnar, and
-	 * while the foreign key exists that is unreachable by any route (#201).
-	 */
-	{
-		char		relkind = get_rel_relkind(relid);
-
-		if (relkind != RELKIND_RELATION && relkind != RELKIND_PARTITIONED_TABLE)
-			return;
-	}
-
-	foreach(lc, stmt->cmds)
-	{
-		AlterTableCmd *cmd = (AlterTableCmd *) lfirst(lc);
-		const char *amname;
-		char	   *conname;
-
-		if (cmd->subtype != AT_SetAccessMethod)
-			continue;
-
-		/* SET ACCESS METHOD DEFAULT leaves the name unset (PG17+) */
-		amname = cmd->name ? cmd->name : default_table_access_method;
-
-		if (!pgcolumnar_am_is_columnar(get_table_am_oid(amname, true)))
-			continue;
-
-		conname = pgcolumnar_fk_referencing(relid);
-		if (conname == NULL)
-			continue;
-
-		ereport(ERROR,
-				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-				 errmsg("cannot convert table \"%s\" to columnar storage while it is referenced by a foreign key",
-						get_rel_name(relid)),
-				 errdetail("Constraint \"%s\" requires locking the referenced row, "
-						   "and row locking is not supported on columnar tables.",
-						   conname),
-				 errhint("Drop the foreign key constraint first, or leave this "
-						 "table on a row store.")));
-	}
-}
 
 /*
  * pgcolumnar_reject_drop_projected_column
@@ -7236,7 +7005,6 @@ pgcolumnar_process_utility(PlannedStmt *pstmt, const char *queryString,
 		AlterTableStmt *stmt = (AlterTableStmt *) parsetree;
 
 		pgcolumnar_reject_drop_projected_column(stmt);
-		pgcolumnar_reject_set_am_to_columnar(stmt);
 		collationsBefore = pgcolumnar_collations_before(stmt);
 	}
 
@@ -7684,9 +7452,6 @@ pgcolumnar_object_access(ObjectAccessType access, Oid classId, Oid objectId,
 {
 	if (prev_object_access_hook)
 		prev_object_access_hook(access, classId, objectId, subId, arg);
-
-	if (access == OAT_POST_CREATE && classId == ConstraintRelationId)
-		pgcolumnar_reject_fk_to_columnar(objectId);
 
 	/* the relation a CREATE TABLE ... WITH (...) made (#2115) */
 	if (access == OAT_POST_CREATE && classId == RelationRelationId && subId == 0)

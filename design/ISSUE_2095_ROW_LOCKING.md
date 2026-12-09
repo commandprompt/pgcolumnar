@@ -638,7 +638,8 @@ check, where heap never fails because of VACUUM. A rewrite move is
 a non-key UPDATE by the system. A `row_forward` row per moved row would let
 the locker follow it, as 4d does. Step 5 measures how often a FOR KEY SHARE
 loop at READ COMMITTED gets 40001 while the daemon compacts. The pointer then
-lands as step 5b, before step 6 makes FK checks reach it.
+lands as step 5b, before step 6 makes FK checks reach it. The measurements led to a
+different proposal: see "Step 5b" below.
 
 **Arms, red first, in both harnesses:**
 
@@ -658,6 +659,175 @@ lands as step 5b, before step 6 makes FK checks reach it.
 | VACUUM retires the other groups while a FOR KEY SHARE is held | granted, groups retired | (claim arm) |
 
 CHECKBEFOREPIN needs a hold point between the tag and the pin, like 4d's.
+
+### Step 5b: the moved-row pointer (agreed: no code before step 6)
+
+Step 5 planned a `row_forward` row for each row a rewrite moves (P2). A locker
+that read the row before the move could then follow it. The measurements below
+suggest a different plan: document the window now, and build the pointer
+later for writers and lockers together. This section asks for review of that
+change before any code.
+
+**What a locker gets today, measured on `db30f4c5`, PG 18.** An older
+transaction read the table, then `compact_rewrite` moved row 1 and committed.
+The older transaction then ran one statement on row 1:
+
+| statement | READ COMMITTED | REPEATABLE READ |
+|---|---|---|
+| `SELECT` | the row | the row |
+| `FOR KEY SHARE`, `FOR UPDATE` | the row, locked | 40001 |
+| `UPDATE`, `DELETE` | done | 40001 `row group was compacted concurrently` |
+
+At READ COMMITTED each statement takes a new snapshot, which sees the moved
+row. So a locker gets 40001 only in a short race: its statement's snapshot was
+taken before the rewrite committed, and it pins after. Four lockers on random
+rows, with a writer deleting and reinserting 200 rows every 50 ms, measured:
+
+| rewrites | locks | 40001 | per 1000 |
+|---|---|---|---|
+| forced `compact_rewrite` every 0.5 s | 87,053 | 344 | 3.95 |
+| none | 110,500 | 0 | 0 |
+| the daemon at its defaults, 5 minutes | 474,658 | 12 | 0.03 |
+
+The daemon is off by default. OffgridwithJD's daemon run, with a 1 s naptime
+and 0.01 thresholds, gave 0.14 %.
+
+**What a pointer can fix.** At READ COMMITTED, `ExecLockRows` passes
+`TUPLE_LOCK_FLAG_FIND_LAST_VERSION`, and a `TM_Ok` with `traversed` set
+re-checks the quals on the new version (`nodeLockRows.c`). So a pointer the
+locker follows would remove the race, in every mode.
+
+At REPEATABLE READ the flag is not passed. An earlier draft concluded that no
+pointer helps there. OffgridwithJD showed that is wrong for KEY SHARE. On stock
+PG 18, an older REPEATABLE READ transaction ran one statement on a row that a
+committed non-key UPDATE had changed:
+
+| statement | heap at REPEATABLE READ |
+|---|---|
+| `FOR KEY SHARE` | ok |
+| a child `INSERT` (FK check) | ok |
+| `FOR UPDATE` | 40001 |
+| `UPDATE` | 40001 |
+
+`heap_lock_tuple` locks the old version in KEY SHARE when the update did not
+change the key, and follows nothing. A rewrite's move changes no key. So
+tuple_lock can follow the move itself for KEY SHARE: tag and pin the new row
+number, and return `TM_Ok` for the old tid. Nothing above the AM needs to know.
+
+At REPEATABLE READ the failure is not a short race. Take a transaction that
+took its snapshot before a rewrite. Every later FK check on a moved parent
+row fails, for the rest of the transaction.
+
+**Why not build it now.**
+
+- **Writers fail in the same window, on main.** `docs/limitations.md` already
+  says so. A DELETE or UPDATE can get 40001 when a rewrite retires the group it
+  read. Take FOR UPDATE and FOR NO KEY UPDATE. A follow for lockers alone
+  would let the lock succeed and the UPDATE after it fail. So those modes
+  follow with the writers. KEY SHARE is different. An FK check is not followed
+  by an UPDATE of the parent row, so a KEY SHARE follow alone makes no such
+  pair.
+- **That is #2425's work.** #2425 is READ COMMITTED following the update
+  chain. A rewrite's move is a non-key UPDATE by the system, so the same
+  follow serves it. KEY SHARE needs it at REPEATABLE READ too, inside
+  tuple_lock.
+- **The cost is in every rewrite path.** `recluster` sorts the rows. So its
+  map from old to new row numbers needs one entry per moved row. Today a
+  rewrite retires the group's `row_forward` rows. They would have to stay
+  until the rewrite's xid precedes OldestXmin.
+
+**Agreed with OffgridwithJD.**
+
+1. No 5b code before step 6. Rewrites run only when called, or when the
+   daemon is turned on.
+2. Step 6 adds two arms. In the first, a READ COMMITTED child INSERT's check
+   pauses at the `pin` hold point while a rewrite moves the parent row: 40001
+   today. In the second, a REPEATABLE READ transaction reads, a rewrite moves
+   the parent row and commits, and the transaction inserts a child: 40001
+   today. Its heap control puts a committed non-key UPDATE in the rewrite's
+   place and gives `ok`. So the gap shows in the suite, not only in prose.
+3. Step 7's `docs/limitations.md` text gives the two cases apart. At READ
+   COMMITTED it is a short race. At REPEATABLE READ it holds for the rest of
+   the transaction. It says plainly that heap's FK checks do not fail here.
+4. A comment on #2425 records that its follow must cover a rewrite's move.
+   KEY SHARE needs the follow at REPEATABLE READ too, inside tuple_lock. The
+   REPEATABLE READ arm is its red test. The follow needs the old-to-new map
+   from every rewrite path, `recluster`'s included, kept until the rewrite's
+   xid precedes OldestXmin.
+
+### Step 6: the unlocked callers (proposal, for review)
+
+Each item below names the path, the measured result today, and the change.
+Results were measured on `5689adc1`, PG 18. Line numbers are in
+`src/columnar_tableam.c` at that commit.
+
+**1. Upsert after a wait.** An `INSERT ... ON CONFLICT DO UPDATE` that waited
+for an open UPDATE of the conflicting row gets 0A000 once the UPDATE commits:
+`row locking of a row this snapshot cannot see` (`:4428`). Core's
+`ExecOnConflictUpdate` locks with flags 0. After the wait, the conflicting
+row is the UPDATE's new version, and the statement's snapshot predates it.
+The row is live at the latest snapshot, so the lock is valid. Only the slot
+fill uses the caller's snapshot. Heap returns `TM_Ok` with the committed
+version. The change fills the slot at the latest snapshot when the caller's
+snapshot cannot see the row. The slot keeps a pointer to the snapshot that
+filled it (`PgColumnarSlotNoteScan`). So the fill must use a registered copy
+that lives as long as the slot needs it. The pushed copy that
+`PopActiveSnapshot` frees would leave the pointer dangling.
+
+**2. Foreign keys.** Two refusals go: `pgcolumnar_reject_fk_to_columnar`, at
+constraint creation, and `pgcolumnar_reject_set_am_to_columnar`, at
+`ALTER TABLE ... SET ACCESS METHOD`, with the helper `pgcolumnar_fk_referencing`.
+Nothing else in `src/` assumes that no foreign key refers to a columnar
+table. `fk_referencing` and `fk_self_liveness` change from checking the
+refusal to checking the constraint. The 21 foreign-key arms in `row_locking`
+and `row_locking_conc` are red today only because the refusal stops their
+setup.
+
+**3. BEFORE ROW triggers.** A plain BEFORE ROW UPDATE or DELETE trigger works
+already: its lock is on a live row. A trigger that updates its own row gives
+heap's result. One case differs. A self-join `UPDATE ... FROM` that reaches a
+row twice, on a table with a BEFORE ROW UPDATE trigger, gets 0A000: `row
+locking of a row this transaction deleted` (`:4228`). Heap updates the row
+once. `GetTupleForTrigger` expects `TM_SelfModified` there, with `cmax` the
+command that changed the row. It skips the row when that is the current
+command and raises 27000 otherwise. tuple_update already returns
+`TM_SelfModified` for this row, with `cmax` the current command. tuple_lock
+returns the same at `:4228` and at `:4299`, and takes `cmax` from the mark's
+own command id (`delete_vector_mark_cid`), so the 27000 case is exact.
+
+**4. Logical apply.** The `IsLogicalWorker()` refusal goes. The apply worker
+locks with `LockTupleExclusive` and flags 0, and retries on `TM_Updated` and
+`TM_Deleted` (`execReplication.c`, `should_refetch_tuple`). Those are the
+results tuple_lock gives. `TM_Invisible` is an ERROR there, so item 1's fill
+matters here too: the worker locks at a pushed latest snapshot, which it
+pops afterwards. `row_locking_apply` turns green.
+
+**5. The new version's xmax (section 6a).** Take a transaction that holds a
+lock on the old row: its tag, or the gate past the budget. The slot and
+`RETURNING` of its new version show its xid. Otherwise they show 0. No code for
+this exists yet: `pgcolumnar_slot_getsysattr` always answers 0. The
+`system_columns` tripwire for #2095 becomes the documented difference.
+
+**6. The moved row and a foreign-key check.** Step 5b's two arms land here.
+One is the READ COMMITTED race. The other is the REPEATABLE READ case, with
+its heap control.
+
+**Arms, red first, in both harnesses:**
+
+| arm | today | expected | mutant |
+|---|---|---|---|
+| upsert waits for an open UPDATE and applies its values (exists) | `0A000` | `waits\|ok\|1:10` | FILLCALLER: fill at the caller's snapshot |
+| the 21 foreign-key arms (exist) | setup refused | as written | KEEPREFUSAL |
+| self-join `UPDATE ... FROM` with a BEFORE ROW trigger updates the row once | `0A000` | heap's rows | SELFLOCK0A000 |
+| a trigger's own statement changed the row: 27000, as heap | to measure | heap's result | CMAXCURRENT: `cmax` the current command |
+| `row_locking_apply` (exists) | apply refused | as written | KEEPAPPLYREFUSAL |
+| xmax: upsert insert, upsert update, FOR UPDATE then UPDATE, plain UPDATE | 0 | heap's values | XMAXZERO |
+| the foreign-key moved-row race at READ COMMITTED | to measure | 40001 | none, a documented result |
+| a REPEATABLE READ child INSERT after a rewrite moved its parent row | to measure | 40001, heap control `ok` | none, a documented result |
+
+**Order of commits:** items 2 and 4 first, since they only remove refusals and
+turn existing arms green. Then 1 and 3, then 5, each with its arms and
+mutants.
 
 ## 9. What it unlocks
 
