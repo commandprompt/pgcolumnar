@@ -492,16 +492,16 @@ N=$((N + 1)); check "a DELETE of two rows waits at the first for an open DELETE 
 # writes the mark to the catalog. a resumes and must wait for b at row 2. A writer that
 # kept its first finding for the group (no open flushed mark there) marked row 2 and
 # waited at its own flush instead, for b's group lock: wait:advisory. c holds the gate.
+# The gate is a plain function call in the qual: a PL/pgSQL gate runs a nested
+# statement, which flushes a's mark of row 1 and waits for b's group lock there.
 # -> "wait:<a's wait after the gate>|a:<rows a deleted or its SQLSTATE>|<rows 1 and 2 left>"
 flushwait2() {
 	local am="$1" t w i ao
 	t="fx${N}_${am:0:1}"
 	fresh "$t" "$am"
-	q "CREATE OR REPLACE FUNCTION fw_gate() RETURNS bool LANGUAGE plpgsql VOLATILE AS
-		\$\$ BEGIN PERFORM pg_advisory_lock(2095606); PERFORM pg_advisory_unlock(2095606); RETURN true; END \$\$;" >/dev/null
 	send c "SELECT pg_advisory_lock(2095606);"
 	sess_sync c "fxc$N" >/dev/null
-	bgw "fx$N" "SET lock_timeout = '20s'; WITH d AS (DELETE FROM $t WHERE id IN (1, 2) AND (id <> 2 OR fw_gate()) RETURNING 1) SELECT count(*) FROM d;"
+	bgw "fx$N" "SET lock_timeout = '20s'; WITH d AS (DELETE FROM $t WHERE id IN (1, 2) AND (id <> 2 OR pg_advisory_xact_lock(2095606)::text = '') RETURNING 1) SELECT count(*) FROM d;"
 	for i in $(seq 1 200); do
 		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rl_fx$N' AND NOT l.granted AND l.locktype = 'advisory' AND l.objid = 2095606")" = 1 ] && break
 		sleep 0.05
