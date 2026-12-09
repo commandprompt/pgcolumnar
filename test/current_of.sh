@@ -436,17 +436,25 @@ CREATE TABLE pc1 PARTITION OF pc FOR VALUES FROM (1) TO (6) USING pgcolumnar;
 CREATE TABLE pc2 PARTITION OF pc FOR VALUES FROM (6) TO (11) USING pgcolumnar;
 INSERT INTO ph SELECT g, 0 FROM generate_series(1, 10) g;
 INSERT INTO pc SELECT g, 0 FROM generate_series(1, 10) g;
-ANALYZE sh; ANALYZE sc; ANALYZE ph; ANALYZE pc;" >/dev/null
+ANALYZE sh; ANALYZE sc; ANALYZE ph; ANALYZE pc;
+CREATE TABLE rh (id int, v int) USING heap WITH (autovacuum_enabled = off);
+CREATE TABLE rc (id int, v int) USING pgcolumnar;
+INSERT INTO rh SELECT g, 0 FROM generate_series(1, 10) g;
+INSERT INTO rc SELECT g, 0 FROM generate_series(1, 10) g;
+ALTER TABLE rh ENABLE ROW LEVEL SECURITY; ALTER TABLE rc ENABLE ROW LEVEL SECURITY;
+CREATE POLICY not2 ON rh USING (id <> 2); CREATE POLICY not2 ON rc USING (id <> 2);
+GRANT USAGE ON SCHEMA public TO co_peon; GRANT SELECT, UPDATE ON rh, rc TO co_peon;
+ANALYZE rh; ANALYZE rc;" >/dev/null
 
-# small TABLE OP [CURSOR_SUFFIX] -> "fetched:<id>|changed:<ids>|rows:<count>" or "error:<SQLSTATE>"
+# small TABLE OP [CURSOR_SUFFIX [ROLE]] -> "fetched:<id>|changed:<ids>|rows:<count>" or "error:<SQLSTATE>"
 #   A cursor over id > 3 fetches one row, then OP ... WHERE CURRENT OF it. Rolled back.
 small() {
-	local t=$1 op=$2 suffix=${3:-} stmt out err
+	local t=$1 op=$2 suffix=${3:-} role=${4:-postgres} stmt out err
 	case "$op" in
 		update) stmt="UPDATE $t SET v = 9 WHERE CURRENT OF k RETURNING 'R:' || id;" ;;
 		delete) stmt="DELETE FROM $t WHERE CURRENT OF k RETURNING 'R:' || id;" ;;
 	esac
-	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U "$role" -d "$PGC_DB" \
 		-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
 BEGIN;
 DECLARE k CURSOR FOR SELECT id FROM $t WHERE id > 3 $suffix;
@@ -488,6 +496,12 @@ check "premise: on heap, a small partitioned table's UPDATE ... WHERE CURRENT OF
 	"$(small ph update)" "fetched:4|changed:4|rows:10"
 check "on columnar, a small partitioned table's UPDATE ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)" \
 	"$(small pc update)" "$(small ph update)"
+# Row-level security adds its policy's clause to the UPDATE's restriction list, ahead of
+# the CURRENT OF clause, so the hook must look past the first clause.
+check "premise: on heap, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched" \
+	"$(small rh update "" co_peon)" "fetched:4|changed:4|rows:9"
+check "on columnar, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched, as heap does (#2464)" \
+	"$(small rc update "" co_peon)" "$(small rh update "" co_peon)"
 check "on columnar, the small table's plain SELECT still uses the custom scan (#2464)" \
 	"$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At \
 	   -c "EXPLAIN (COSTS OFF) SELECT id FROM sc WHERE id > 3" | grep -oE 'Custom Scan \(PgColumnarScan\)' | head -1)" \

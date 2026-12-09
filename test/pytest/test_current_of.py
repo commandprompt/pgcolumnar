@@ -623,6 +623,14 @@ def small(co):
         for t in ("sh", "sc", "ph", "pc"):
             c.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 10) g")
             c.execute(f"ANALYZE {t}")
+        c.execute("CREATE TABLE rh (id int, v int) USING heap WITH (autovacuum_enabled = off)")
+        c.execute("CREATE TABLE rc (id int, v int) USING pgcolumnar")
+        for t in ("rh", "rc"):
+            c.execute(f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 10) g")
+            c.execute(f"ALTER TABLE {t} ENABLE ROW LEVEL SECURITY")
+            c.execute(f"CREATE POLICY not2 ON {t} USING (id <> 2)")
+            c.execute(f"GRANT SELECT, UPDATE ON {t} TO {PEON}")
+            c.execute(f"ANALYZE {t}")
     return co["dsn"]
 
 
@@ -691,6 +699,18 @@ def test_small_partitioned_heap(small, expect):
 def test_small_partitioned_columnar(small, expect):
     expect.text(_small(small, "pc", "update"), _small(small, "ph", "update"),
                 "on columnar, a small partitioned table's UPDATE ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)")
+
+
+# Row-level security adds its policy's clause to the UPDATE's restriction list, ahead of
+# the CURRENT OF clause, so the hook must look past the first clause.
+def test_small_rls_heap(co, small, expect):
+    expect.text(_small(co["peon"], "rh", "update"), "fetched:4|changed:4|rows:9",
+                "premise: on heap, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched")
+
+
+def test_small_rls_columnar(co, small, expect):
+    expect.text(_small(co["peon"], "rc", "update"), _small(co["peon"], "rh", "update"),
+                "on columnar, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched, as heap does (#2464)")
 
 
 def test_small_select_keeps_the_custom_scan(small, expect):
