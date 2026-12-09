@@ -137,6 +137,7 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"pointer", PGCOLUMNAR_COUNT_HOLD_POINTER, false},
 	{"locker", PGCOLUMNAR_COUNT_HOLD_LOCKER, false},
 	{"pin", PGCOLUMNAR_COUNT_HOLD_PIN, false},
+	{"test", PGCOLUMNAR_COUNT_HOLD_TEST, false},
 	{NULL, 0, false}
 };
 
@@ -3757,6 +3758,8 @@ pgcolumnar_tuple_delete(COLUMNAR_TUPLE_DELETE_ARGS)
 		PgColumnarRowCountFastWrite();
 		return TM_Ok;
 	}
+	/* a test pauses here, published but not yet tested (#2461) */
+	PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_TEST);
 	PgColumnarRowTagTestWrite(rel, rowNumber, LockTupleExclusive);
 	pgcolumnar_wait_carried(rel, PgColumnarStorageId(rel), rowNumber, snapshot,
 							tid, XLTW_Delete);
@@ -3833,7 +3836,11 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	published = pgcolumnar_publish_mark(rel, oldRowNumber, markKind, otid,
 											XLTW_Update, &holders4d);
 	if (holders4d)
+	{
+		/* a test pauses here, published but not yet tested (#2461) */
+		PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_TEST);
 		PgColumnarRowTagTestWrite(rel, oldRowNumber, *lockmode);
+	}
 	else
 		PgColumnarRowCountFastWrite();	/* step 4d: no tag to test */
 
@@ -8546,8 +8553,8 @@ _PG_init(void)
 							NULL, NULL, NULL);
 
 	DefineCustomEnumVariable("pgcolumnar.row_lock_count_hold",
-							 "Dev/test: the step 4d or step 5 point that pauses for row_lock_hold_ms.",
-							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group.",
+							 "Dev/test: the step 4d, step 5 or #2461 point that pauses for row_lock_hold_ms.",
+							 "publish: a writer before its publish hold. pointer: a writer between publish and its forward pointer. locker: a locker after its tag, before it reads the marks. pin: a locker after its tag, before it pins the row's group. test: a DELETE or UPDATE after it publishes its mark, before it tests the row's tag.",
 							 &pgcolumnar_row_lock_count_hold,
 							 PGCOLUMNAR_COUNT_HOLD_NONE,
 							 pgcolumnar_count_hold_options,

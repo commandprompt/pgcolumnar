@@ -395,6 +395,119 @@ def _pin_wait(dsn, t, lmode, wsql):
     return f"rw:{rw} l:{lw} w:{ww} L:{got.get('L', 'no outcome')} W:{got.get('W', 'no outcome')}"
 
 
+def _blocked_by_who(dsn, pid, names):
+    """the sessions the backend pid waits for now, by name, or -"""
+    with psycopg.connect(dsn, autocommit=True) as w:
+        got = w.execute("SELECT pg_blocking_pids(%s)", (pid,)).fetchone()[0] or []
+    return ",".join(sorted({names.get(b, "?") for b in got})) or "-"
+
+
+def _xid_wait(dsn):
+    """a waits on the xid of b's DELETE, paused between publish and tag test (#2461)
+    -> as the shell's xidwait()"""
+    t = "xw"
+    _fresh(dsn, t)
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=30s")
+    got = {}
+    try:
+        a.execute(f"SELECT v FROM {t} WHERE id = 2 FOR KEY SHARE").fetchall()
+        names = {a.info.backend_pid: "L", b.info.backend_pid: "W"}
+        b.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+        b.execute("SET pgcolumnar.row_lock_count_hold = 'test'")
+        bt = _run_into(b, f"DELETE FROM {t} WHERE id = 1", got, "W")
+        h = _in_hold(dsn, b.info.backend_pid)
+        at = _run_into(a, f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE", got, "L")
+        lw = _blocked_by(dsn, a.info.backend_pid, names)
+        bt.join(60)
+        at.join(60)
+        a.rollback()
+    finally:
+        a.close()
+        b.close()
+    return f"hold:{h} l:{lw} L:{got.get('L', 'no outcome')} W:{got.get('W', 'no outcome')}"
+
+
+def _follow_xid(dsn):
+    """a's follow waits on the xid of b's DELETE of the new version, paused between
+    publish and tag test (#2461) -> as the shell's followxid()"""
+    t = "fx"
+    _fresh(dsn, t)
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    got = {}
+    try:
+        a.execute(f"SELECT v FROM {t} WHERE id = 3000 FOR KEY SHARE").fetchall()
+        names = {a.info.backend_pid: "L", b.info.backend_pid: "W"}
+        b.execute(f"UPDATE {t} SET v = 5 WHERE id = 1")
+        b.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+        b.execute("SET pgcolumnar.row_lock_count_hold = 'test'")
+
+        def bgo():
+            try:
+                got["W"] = rl1._outcome(b.execute(f"DELETE FROM {t} WHERE id = 1"))
+                b.commit()
+            except psycopg.Error as exc:
+                got["W"] = rl1._err(exc)
+                b.rollback()
+        bt = threading.Thread(target=bgo, daemon=True)
+        bt.start()
+        h = _in_hold(dsn, b.info.backend_pid)
+        at = _run_into(a, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", got, "L")
+        lw = _blocked_by(dsn, a.info.backend_pid, names)
+        bt.join(60)
+        at.join(60)
+        a.rollback()
+    finally:
+        a.close()
+        b.close()
+    return f"hold:{h} l:{lw} L:{got.get('L', 'no outcome')} W:{got.get('W', 'no outcome')}"
+
+
+def _follow_reread(dsn):
+    """a's follow waited on savepoint s, which aborts; a takes the new version's tag again
+    and must read its marks again (NOREREAD) -> as the shell's followreread()"""
+    t = "fr"
+    _fresh(dsn, t)
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    got = {}
+    try:
+        a.execute(f"SELECT v FROM {t} WHERE id = 3000 FOR KEY SHARE").fetchall()
+        names = {a.info.backend_pid: "L", b.info.backend_pid: "W"}
+        b.execute(f"UPDATE {t} SET v = 5 WHERE id = 1")
+        b.execute("SAVEPOINT s")
+        b.execute(f"DELETE FROM {t} WHERE id = 1")
+        a.execute("SET pgcolumnar.row_lock_hold_ms = 2000")
+        a.execute("SET pgcolumnar.row_lock_count_hold = 'locker'")
+        at = _run_into(a, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", got, "L")
+        lw = _blocked_by(dsn, a.info.backend_pid, names)
+
+        def bgo():
+            try:
+                b.execute("ROLLBACK TO s")
+                got["W"] = rl1._outcome(b.execute(f"DELETE FROM {t} WHERE id = 1"))
+                b.commit()
+            except psycopg.Error as exc:
+                got["W"] = rl1._err(exc)
+                b.rollback()
+        bt = threading.Thread(target=bgo, daemon=True)
+        bt.start()
+        ww = _blocked_by(dsn, b.info.backend_pid, names)
+        at.join(60)
+        bw = 1 if "L" in _blocked_by_who(dsn, b.info.backend_pid, names).split(",") else 0
+        a.rollback()
+        a.execute("RESET pgcolumnar.row_lock_hold_ms")
+        a.execute("RESET pgcolumnar.row_lock_count_hold")
+        a.rollback()
+        bt.join(60)
+    finally:
+        a.close()
+        b.close()
+    return (f"l:{lw} w:{ww} L:{got.get('L', 'no outcome')} bwait:{bw} "
+            f"W:{got.get('W', 'no outcome')}")
+
+
 def _rc_vacuum(dsn):
     t = "rv"
     _fresh(dsn, t)
@@ -442,6 +555,9 @@ def rp(pgc_cluster):
         r["pinwaitdel"] = _pin_wait(dsn, "pwd", "FOR UPDATE", "DELETE FROM pwd WHERE id = 950")
         r["pinwaitks"] = _pin_wait(dsn, "pwk", "FOR KEY SHARE", "DELETE FROM pwk WHERE id = 950")
         r["pinwaitupd"] = _pin_wait(dsn, "pwu", "FOR UPDATE", "UPDATE pwu SET v = 7 WHERE id = 950")
+        r["xidwait"] = _xid_wait(dsn)
+        r["followxid"] = _follow_xid(dsn)
+        r["followreread"] = _follow_reread(dsn)
         r["rcvacuum"] = _rc_vacuum(dsn)
         r["crashes"] = str(log.read_text(errors="replace").count("terminated by signal") - crashes)
         yield r
@@ -528,6 +644,21 @@ def test_pin_wait_key_share_delete(rp, expect):
 def test_pin_wait_for_update_update(rp, expect):
     expect.text(rp["pinwaitupd"], "rw:ok:1 l:R w:R L:40001 W:40001",
                 "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag an UPDATE of the row waits on: no 40P01, both get 40001 once the rewrite commits")
+
+
+def test_xid_wait(rp, expect):
+    expect.text(rp["xidwait"], "hold:yes l:W L:ok W:ok",
+                "a FOR UPDATE waiting on an open DELETE's xid holds no tag the DELETE's tag test waits on: no 40P01, the DELETE commits and the lock finds no row")
+
+
+def test_follow_xid_wait(rp, expect):
+    expect.text(rp["followxid"], "hold:yes l:W L:ok W:ok",
+                "a FOR KEY SHARE whose follow waits on an open DELETE of the new version holds no tag of it the DELETE's tag test waits on: no 40P01, the follow finds the version deleted")
+
+
+def test_follow_rereads_after_abort(rp, expect):
+    expect.text(rp["followreread"], "l:W w:L L:ok bwait:0 W:ok",
+                "a FOR KEY SHARE whose follow waited on a writer that aborted reads the new version's marks again after taking its tag again: it then waits for the next writer instead of being granted ahead of it")
 
 
 def test_rc_vacuum(rp, expect):

@@ -487,6 +487,111 @@ check "a FOR KEY SHARE waiting for an open compact_rewrite's pin holds no tag a 
 check "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag an UPDATE of the row waits on: no 40P01, both get 40001 once the rewrite commits" \
 	"$(pinwait pwu "FOR UPDATE" "UPDATE pwu SET v = 7 WHERE id = 950")" "rw:ok:1 l:R w:R L:40001 W:40001"
 
+# ---- a locker that waits on a writer's xid holds no tag the writer waits on (#2461) ----
+# a holds FOR KEY SHARE on row 2, so a writer of the table tests the row's tag (step 4d).
+# b deletes row 1 and pauses for pgcolumnar.row_lock_hold_ms at the test hold: its mark is
+# published and its tag test is still to come. a locks row 1 FOR UPDATE: it takes the tag
+# fresh, reads b's mark and waits on b's xid. Then b's pause ends. If a kept the tag
+# across that wait, b's tag test waits on a: 40P01 (KEEPTAGXID). Given back, b's DELETE
+# goes through and commits, and a finds row 1 deleted: no row, as on heap.
+# -> "hold:<b paused> l:<whom a waits for> L:<a> W:<b>"
+xidwait() {
+	local t="xw" h l lo wo
+	fresh "$t"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 2 FOR KEY SHARE;"
+	sess_sync a "xwa0" >/dev/null
+	send b "\\echo <<xwb>>"
+	send b "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'test'; DELETE FROM $t WHERE id = 1;"
+	h="$(in_hold b)"
+	send a "\\echo <<xwa>>"
+	send a "SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
+	l="$(blocked_by a)"
+	sess_sync b "xwb2" >/dev/null
+	sess_sync a "xwa2" >/dev/null
+	lo="$(since a "xwa")"
+	wo="$(since b "xwb")"
+	send a "ROLLBACK;"
+	sess_sync a "xwa3" >/dev/null
+	send b "RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync b "xwb3" >/dev/null
+	echo "hold:$h l:$l L:$lo W:$wo"
+}
+check "a FOR UPDATE waiting on an open DELETE's xid holds no tag the DELETE's tag test waits on: no 40P01, the DELETE commits and the lock finds no row" \
+	"$(xidwait)" "hold:yes l:W L:ok W:ok"
+
+# The same in the follow. a holds FOR KEY SHARE on row 3000. b's non-key UPDATE of row 1
+# is open, then b deletes the new version and pauses at the test hold. a locks row 1 FOR
+# KEY SHARE, follows the pointer to the new version (K2), takes its tag fresh, reads b's
+# open delete and waits on b's xid. If a kept that tag across the wait, b's tag test
+# waits on a: 40P01 (KEEPTAGFOLLOW). Given back, b's DELETE goes through and b commits,
+# and the follow finds the new version deleted: TM_Deleted, so no row.
+# -> "hold:<b paused> l:<whom a waits for> L:<a> W:<b>"
+followxid() {
+	local t="fx" h l lo wo
+	fresh "$t"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 3000 FOR KEY SHARE;"
+	sess_sync a "fxa0" >/dev/null
+	send b "BEGIN; UPDATE $t SET v = 5 WHERE id = 1;"
+	sess_sync b "fxb0" >/dev/null
+	send b "\\echo <<fxb>>"
+	send b "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'test'; DELETE FROM $t WHERE id = 1;"
+	h="$(in_hold b)"
+	send b "COMMIT;"
+	send a "\\echo <<fxa>>"
+	send a "SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	l="$(blocked_by a)"
+	sess_sync b "fxb2" >/dev/null
+	sess_sync a "fxa2" >/dev/null
+	lo="$(since a "fxa")"
+	wo="$(since b "fxb")"
+	send a "ROLLBACK;"
+	sess_sync a "fxa3" >/dev/null
+	send b "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync b "fxb3" >/dev/null
+	echo "hold:$h l:$l L:$lo W:$wo"
+}
+check "a FOR KEY SHARE whose follow waits on an open DELETE of the new version holds no tag of it the DELETE's tag test waits on: no 40P01, the follow finds the version deleted" \
+	"$(followxid)" "hold:yes l:W L:ok W:ok"
+
+# The follow reads the marks again after the writer it waited for aborts. a holds FOR KEY
+# SHARE on row 3000. b's non-key UPDATE of row 1 is open, and b deletes the new version in
+# savepoint s. a locks row 1 FOR KEY SHARE and pauses for pgcolumnar.row_lock_hold_ms
+# after each tag it takes fresh (the locker hold): row 1's, the new version's, then the
+# new version's again after its wait. It follows the pointer and waits on s's xid. b rolls
+# back to s, so a takes the new version's tag again and pauses holding it, and b deletes
+# the new version again: b's tag test waits on a. When a's pause ends it must read the
+# marks again: it finds b's open delete, gives the tag back and waits on b, so b's DELETE
+# goes through, and once b commits a finds the version deleted: no row. Without the
+# re-read a is granted with no look at b's mark, and b stays behind it (NOREREAD).
+# -> "l:<whom a waits for> w:<whom b waits for> L:<a> bwait:<b still waits for a when a returns> W:<b>"
+followreread() {
+	local t="fr" l w lo bw wo
+	fresh "$t"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 3000 FOR KEY SHARE;"
+	sess_sync a "fra0" >/dev/null
+	send b "BEGIN; UPDATE $t SET v = 5 WHERE id = 1; SAVEPOINT s; DELETE FROM $t WHERE id = 1;"
+	sess_sync b "frb0" >/dev/null
+	send a "\\echo <<fra>>"
+	send a "SET pgcolumnar.row_lock_hold_ms = 2000; SET pgcolumnar.row_lock_count_hold = 'locker'; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	l="$(blocked_by a)"
+	send b "\\echo <<frb>>"
+	send b "ROLLBACK TO s; DELETE FROM $t WHERE id = 1;"
+	w="$(blocked_by b)"
+	send b "COMMIT;"
+	sess_sync a "fra2" >/dev/null
+	bw="$(q "SELECT count(*) FROM pg_stat_activity s WHERE s.application_name = 'rp_b'
+	          AND EXISTS (SELECT 1 FROM unnest(pg_blocking_pids(s.pid)) bp(pid)
+	                      JOIN pg_stat_activity x ON x.pid = bp.pid WHERE x.application_name = 'rp_a')")"
+	lo="$(since a "fra")"
+	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync a "fra3" >/dev/null
+	sess_sync b "frb2" >/dev/null
+	wo="$(since b "frb")"
+	echo "l:$l w:$w L:$lo bwait:$bw W:$wo"
+}
+check "a FOR KEY SHARE whose follow waited on a writer that aborted reads the new version's marks again after taking its tag again: it then waits for the next writer instead of being granted ahead of it" \
+	"$(followreread)" "l:W w:L L:ok bwait:0 W:ok"
+
 # ---- READ COMMITTED: a locker whose xmin moves on (review, choice 2) --------------------
 # a takes FOR KEY SHARE on row 1 at READ COMMITTED. A non-key UPDATE of row 1 carries a
 # onto the new version and commits, and a runs another statement. Rows 2..1000 are
