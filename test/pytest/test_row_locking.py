@@ -271,6 +271,9 @@ ARMS = [
      "none|23503|1", "none|23503|1", "part", "SELECT 1;", "COMMIT",
      "ALTER TABLE {t} DETACH PARTITION {t}_2;", {"pre": "INSERT INTO {t}_c VALUES (2500);", "row": "SELECT count(*)::text FROM {t}_c WHERE pid = 2500"}),
     # an online rewrite that moved the row (B1's second face)
+    ("documented: at REPEATABLE READ, a child INSERT after a committed rewrite moved its parent row gets 40001, where heap's control, a committed non-key UPDATE, gives ok",
+     "none|ok|1:0", "none|40001|1:0", "fk", "SELECT 1;", "COMMIT", "INSERT INTO {t}_c VALUES (1);",
+     {"pre": "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM {t};", "post": "ROLLBACK", "c": "DELETE FROM {t} WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('{t}');"}),
     ("documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits",
      "waits|ok:0|1:0", "waits|40001|1:0", "", "DELETE FROM {t} WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('{t}');",
      "COMMIT", f"{LK} FOR UPDATE;", {}),

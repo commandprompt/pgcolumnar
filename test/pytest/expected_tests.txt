@@ -3267,4 +3267,5 @@ guard_tests 961
 # #2095 step 6: + 8 (four G5 arms in test_row_locking.py, heap and pgcolumnar) = 10490.
 # #2095 step 6: + 2 (the self-join arm with a logging trigger, test_row_locking.py) = 10492.
 # #2095 step 6: + 2 (G4 conflict detection, test_row_locking_apply.py) = 10494.
-cluster_tests 10494
+# #2095 step 6: + 2 (5b at REPEATABLE READ, test_row_locking.py) + 1 (5b at READ COMMITTED, test_row_lock_pin.py) = 10497.
+cluster_tests 10497

@@ -343,6 +343,30 @@ def _pin_first(dsn):
     return f"hold:{h} rw:{r} a:{got.get('a', 'no outcome')}"
 
 
+def _fk_pin(dsn):
+    """Step 5b: a child INSERT's FK check pauses before its pin while the rewrite
+    moves the parent row; as the shell's fkpin()."""
+    t = "fk5"
+    _fresh(dsn, t)
+    rl1._one(dsn, f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id))")
+    rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 900")
+    a = psycopg.connect(dsn, autocommit=True)
+    got = {}
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        a.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
+        a.execute("SET pgcolumnar.row_lock_count_hold = 'pin'")
+        a.execute("BEGIN")
+        th = rl1._run_a(a, f"INSERT INTO {t}_c VALUES (1)", got)
+        h = _in_hold(dsn, a.info.backend_pid)
+        r = _q(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+        th.join(60)
+        a.execute("ROLLBACK")
+    finally:
+        a.close()
+    return f"hold:{h} rw:{r} a:{got.get('a', 'no outcome')}"
+
+
 def _rc_vacuum(dsn):
     t = "rv"
     _fresh(dsn, t)
@@ -387,6 +411,7 @@ def rp(pgc_cluster):
         r["vacuum"] = _vacuum_claim(dsn)
         r["pinorder"] = _pin_order(dsn)
         r["pinfirst"] = _pin_first(dsn)
+        r["fkpin"] = _fk_pin(dsn)
         r["rcvacuum"] = _rc_vacuum(dsn)
         r["crashes"] = str(log.read_text(errors="replace").count("terminated by signal") - crashes)
         yield r
@@ -458,6 +483,11 @@ def test_pin_order(rp, expect):
 def test_pin_first(rp, expect):
     expect.text(rp["pinfirst"], "hold:yes rw:1 a:40001",
                 "a FOR UPDATE paused between its tag and its group pin while compact_rewrite moves the row gets 40001 at READ COMMITTED")
+
+
+def test_fk_pin(rp, expect):
+    expect.text(rp["fkpin"], "hold:yes rw:1 a:40001",
+                "documented: a child INSERT whose foreign-key check pauses between its tag and its pin while compact_rewrite moves the parent row gets 40001 at READ COMMITTED")
 
 
 def test_rc_vacuum(rp, expect):

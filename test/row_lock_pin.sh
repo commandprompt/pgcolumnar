@@ -421,6 +421,29 @@ pinfirst() {
 check "a FOR UPDATE paused between its tag and its group pin while compact_rewrite moves the row gets 40001 at READ COMMITTED" \
 	"$(pinfirst)" "hold:yes rw:1 a:40001"
 
+# Step 5b (agreed, no pointer yet): the same window for a foreign-key check. The
+# child's INSERT locks parent row 1 FOR KEY SHARE and pauses before its pin; the
+# rewrite moves row 1 and commits. Heap's FK checks do not fail here; this one does,
+# a short race at READ COMMITTED (docs/limitations.md, #2425).
+# -> "hold:<a paused> rw:<groups rewritten> a:<a's outcome>"
+fkpin() {
+	local t="fk5" h r o
+	fresh "$t"
+	psql_run "CREATE TABLE ${t}_c (pid int REFERENCES $t (id));" >/dev/null
+	q "DELETE FROM $t WHERE id BETWEEN 2 AND 900" >/dev/null
+	send a "\\echo <<fka>>"
+	send a "SET pgcolumnar.row_lock_hold_ms = 4000; SET pgcolumnar.row_lock_count_hold = 'pin'; BEGIN; INSERT INTO ${t}_c VALUES (1);"
+	h="$(in_hold a)"
+	r="$(qt "SELECT pgcolumnar.compact_rewrite('$t', 0.0)" 2>&1)"
+	sess_sync a "fkb" >/dev/null
+	o="$(since a "fka")"
+	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync a "fkc" >/dev/null
+	echo "hold:$h rw:$r a:$o"
+}
+check "documented: a child INSERT whose foreign-key check pauses between its tag and its pin while compact_rewrite moves the parent row gets 40001 at READ COMMITTED" \
+	"$(fkpin)" "hold:yes rw:1 a:40001"
+
 # ---- READ COMMITTED: a locker whose xmin moves on (review, choice 2) --------------------
 # a takes FOR KEY SHARE on row 1 at READ COMMITTED. A non-key UPDATE of row 1 carries a
 # onto the new version and commits, and a runs another statement. Rows 2..1000 are

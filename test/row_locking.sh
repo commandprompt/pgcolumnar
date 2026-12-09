@@ -617,6 +617,12 @@ N=$((N + 1)); check "heap control: an UPDATE of a row held FOR UPDATE waits for 
 N=$((N + 1)); check "recluster skips the row group of a row held FOR UPDATE, and an UPDATE of that row waits for the holder" "$(rw pgcolumnar rl_recluster)" "skipped,2901 moved|waits|ok|1:7"
 both "documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits" \
 	"waits|ok:0|1:0" "waits|40001|1:0" "" "DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s');" COMMIT "$LK FOR UPDATE;"
+# Step 5b (agreed): a's snapshot predates the rewrite, which c runs and commits. On
+# heap rl_rewrite is a non-key UPDATE, which a REPEATABLE READ FK check passes. Here
+# it holds for the rest of a's transaction, until #2425's follow (docs/limitations.md).
+both "documented: at REPEATABLE READ, a child INSERT after a committed rewrite moved its parent row gets 40001, where heap's control, a committed non-key UPDATE, gives ok" \
+	"none|ok|1:0" "none|40001|1:0" fk "SELECT 1;" COMMIT "INSERT INTO %s_c VALUES (1);" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;" "$ROW1" \
+	"DELETE FROM %s WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('%s');"
 
 # ---- a queue drained by eight workers with SKIP LOCKED ----------------------------------
 # Each worker takes the first job it can lock, deletes it and logs it, one job per
