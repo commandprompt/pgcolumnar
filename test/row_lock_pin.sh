@@ -22,17 +22,17 @@ CRASHES_BEFORE="$(crashes)"
 
 psql_run "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
 
-# small3 NAME: three row groups of 100 rows, one INSERT each, under a stripe row limit of
-# 400, so each is below merge_small_groups' half and any two of them reach it. Rows
-# 1..200 are ten days old and rows 201..300 are new, with a retention of one day on ts.
+# small3 NAME: three row groups of 300 rows, one INSERT each, under a stripe row limit of
+# 1000, so each is below merge_small_groups' half and any two of them reach it. Rows
+# 1..600 are ten days old and rows 601..900 are new, with a retention of one day on ts.
 small3() {
 	local t="$1"
 	psql_run "DROP TABLE IF EXISTS $t CASCADE;" >/dev/null 2>&1
 	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar;" >/dev/null
-	psql_run "SELECT pgcolumnar.set_options('$t', stripe_row_limit => 400, ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
-	psql_run "INSERT INTO $t SELECT g, 0, now() - interval '10 days' FROM generate_series(1, 100) g;" >/dev/null
-	psql_run "INSERT INTO $t SELECT g, 0, now() - interval '10 days' FROM generate_series(101, 200) g;" >/dev/null
-	psql_run "INSERT INTO $t SELECT g, 0, now() FROM generate_series(201, 300) g;" >/dev/null
+	psql_run "SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000, ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, 0, now() - interval '10 days' FROM generate_series(1, 300) g;" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, 0, now() - interval '10 days' FROM generate_series(301, 600) g;" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, 0, now() FROM generate_series(601, 900) g;" >/dev/null
 	psql_run "VACUUM $t;" >/dev/null
 	return 0
 }
@@ -116,25 +116,25 @@ check "premise: expire retires the two old groups when no row is locked" \
 
 # ---- merge_small_groups and expire skip a locked row's group ---------------------------
 # a holds FOR SHARE on row 1 while merge_small_groups runs (NOGROUPPIN).
-# -> "<groups retired>|<row 1 kept or moved>|<row 201 kept or moved>"
+# -> "<groups retired>|<row 1 kept or moved>|<row 601 kept or moved>"
 mergelock() {
 	local t="ms" c1 c2 r
 	small3 "$t"
-	c1="$(ctid $t 1)"; c2="$(ctid $t 201)"
+	c1="$(ctid $t 1)"; c2="$(ctid $t 601)"
 	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR SHARE;"
 	sess_sync a "msa" >/dev/null
 	r="$(q "SELECT pgcolumnar.merge_small_groups('$t')" 2>&1)"
 	send a "ROLLBACK;"
 	sess_sync a "msb" >/dev/null
 	[ "$(ctid $t 1)" = "$c1" ] && c1=kept || c1=moved
-	[ "$(ctid $t 201)" = "$c2" ] && c2=kept || c2=moved
+	[ "$(ctid $t 601)" = "$c2" ] && c2=kept || c2=moved
 	echo "$r|$c1|$c2"
 }
 check "merge_small_groups skips the row group of a row held FOR SHARE, and merges the others" \
 	"$(mergelock)" "2|kept|moved"
 
 # a holds FOR KEY SHARE on row 1 while expire runs (NOEXPIREPIN).
-# -> "<groups retired>|<rows with id 1>|<rows with id 101>"
+# -> "<groups retired>|<rows with id 1>|<rows with id 301>"
 expirelock() {
 	local t="el" r
 	small3 "$t"
@@ -143,7 +143,7 @@ expirelock() {
 	r="$(q "SELECT pgcolumnar.expire('$t')" 2>&1)"
 	send a "ROLLBACK;"
 	sess_sync a "elb" >/dev/null
-	echo "$r|$(q "SELECT count(*) FROM $t WHERE id = 1")|$(q "SELECT count(*) FROM $t WHERE id = 101")"
+	echo "$r|$(q "SELECT count(*) FROM $t WHERE id = 1")|$(q "SELECT count(*) FROM $t WHERE id = 301")"
 }
 check "expire keeps the row group of a row held FOR KEY SHARE past its retention, and retires the other old group" \
 	"$(expirelock)" "1|1|0"
