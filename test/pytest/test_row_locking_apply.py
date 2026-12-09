@@ -319,24 +319,29 @@ def test_apply_miss(la, expect):
                     "an applied UPDATE of a row the subscriber deleted is skipped, and the next INSERT arrives")
 
 
-def _orig(la, expect, s, want, name):
-    if not _runnable(la, expect):
-        return
-    if la["major"] < 18:
-        expect.cannot_run("UNSUPPORTED_MAJOR", f"conflict logging needs PostgreSQL 18; this server is {la['major']}",
-                          name=name)
-        return
-    expect.text(la[("orig", s)], want, name)
+PRE18_CONFLICT = "conflict logging needs PostgreSQL 18; this server is {}"
 
 
 def test_apply_conflict_origin_heap_control(la, expect):
-    _orig(la, expect, "h", "7|1",
-          "heap control: G4: a remote UPDATE of a row the subscriber changed locally logs update_origin_differs and applies")
+    if not _runnable(la, expect):
+        return
+    if la["major"] < 18:
+        expect.cannot_run("UNSUPPORTED_MAJOR", PRE18_CONFLICT.format(la["major"]),
+                          name="heap control: G4: a remote UPDATE of a row the subscriber changed locally logs update_origin_differs and applies")
+        return
+    expect.text(la[("orig", "h")], "7|1",
+                "heap control: G4: a remote UPDATE of a row the subscriber changed locally logs update_origin_differs and applies")
 
 
 def test_apply_conflict_origin(la, expect):
-    _orig(la, expect, "c", "7|1",
-          "G4: a remote UPDATE of a row the subscriber changed locally logs update_origin_differs and applies, as on heap")
+    if not _runnable(la, expect):
+        return
+    if la["major"] < 18:
+        expect.cannot_run("UNSUPPORTED_MAJOR", PRE18_CONFLICT.format(la["major"]),
+                          name="G4: a remote UPDATE of a row the subscriber changed locally logs update_origin_differs and applies, as on heap")
+        return
+    expect.text(la[("orig", "c")], "7|1",
+                "G4: a remote UPDATE of a row the subscriber changed locally logs update_origin_differs and applies, as on heap")
 
 
 def test_apply_premise_published(la, expect):
