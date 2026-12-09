@@ -487,6 +487,51 @@ N=$((N + 1)); check "heap control: a DELETE of two rows waits at the first for a
 N=$((N + 1)); check "a DELETE of two rows waits at the first for an open DELETE whose mark is flushed, before it marks the second" \
 	"$(flushwait pgcolumnar)" "wait:transactionid|a:40001|b:ok|0"
 
+# The same wait when the writer has already written the group in this statement. a marks
+# row 1 and pauses in a gate before row 2. b then deletes row 2, and its statement's flush
+# writes the mark to the catalog. a resumes and must wait for b at row 2. A writer that
+# kept its first finding for the group (no open flushed mark there) marked row 2 and
+# waited at its own flush instead, for b's group lock: wait:advisory. c holds the gate.
+# -> "wait:<a's wait after the gate>|a:<rows a deleted or its SQLSTATE>|<rows 1 and 2 left>"
+flushwait2() {
+	local am="$1" t w i ao
+	t="fx${N}_${am:0:1}"
+	fresh "$t" "$am"
+	q "CREATE OR REPLACE FUNCTION fw_gate() RETURNS bool LANGUAGE plpgsql VOLATILE AS
+		\$\$ BEGIN PERFORM pg_advisory_lock(2095606); PERFORM pg_advisory_unlock(2095606); RETURN true; END \$\$;" >/dev/null
+	send c "SELECT pg_advisory_lock(2095606);"
+	sess_sync c "fxc$N" >/dev/null
+	bgw "fx$N" "SET lock_timeout = '20s'; WITH d AS (DELETE FROM $t WHERE id IN (1, 2) AND (id <> 2 OR fw_gate()) RETURNING 1) SELECT count(*) FROM d;"
+	for i in $(seq 1 200); do
+		[ "$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rl_fx$N' AND NOT l.granted AND l.locktype = 'advisory' AND l.objid = 2095606")" = 1 ] && break
+		sleep 0.05
+	done
+	send b "BEGIN; DELETE FROM $t WHERE id = 2;"
+	sess_sync b "fxb$N" >/dev/null
+	send c "SELECT pg_advisory_unlock(2095606);"
+	sess_sync c "fxd$N" >/dev/null
+	w="a never waited after the gate"
+	for i in $(seq 1 200); do
+		w="$(q "SELECT l.locktype FROM pg_locks l JOIN pg_stat_activity s USING (pid) WHERE s.application_name = 'rl_fx$N' AND NOT l.granted AND NOT (l.locktype = 'advisory' AND l.objid = 2095606)")"
+		[ -n "$w" ] && break
+		w="a never waited after the gate"
+		sleep 0.05
+	done
+	send b "COMMIT;"
+	sess_sync b "fxe$N" >/dev/null
+	wait "${BGW[fx$N]}"
+	if grep -q '^ERROR' "$W/bg_fx$N.out"; then
+		ao="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' "$W/bg_fx$N.out" | head -1)"
+	else
+		ao="$(grep -v '^SET$' "$W/bg_fx$N.out" | tail -1)"
+	fi
+	echo "wait:$w|a:$ao|$(q "SELECT count(*) FROM $t WHERE id IN (1, 2)")"
+}
+N=$((N + 1)); check "heap control: a DELETE that marked row 1 and paused waits at row 2 for an open DELETE whose mark was flushed meanwhile" \
+	"$(flushwait2 heap)" "MEASURE"
+N=$((N + 1)); check "a DELETE that marked row 1 and paused waits at row 2 for an open DELETE whose mark was flushed meanwhile" \
+	"$(flushwait2 pgcolumnar)" "MEASURE"
+
 # #2095 review, finding 3: the writer publishes its mark before it tests the row's
 # lockers (section 5). While W waits for b's FOR SHARE, its mark is already in use.
 pubfirst() {
