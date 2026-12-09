@@ -111,6 +111,7 @@ SUITES=(
 	estimate_deleted
 	export_sink
 	fdw_plan_privilege
+	fk_crosscheck
 	fk_referencing
 	fk_self_liveness
 	fsst_margin
