@@ -3260,4 +3260,5 @@ guard_tests 961
 # #2095 step 4d review: 10443 + 2 (test_release_savepoint, test_prepared_cycles) = 10445.
 # #2095 step 5: 10445 + 15 (test_row_lock_pin.py) = 10460.
 # #2095 step 6: + 10 (five arms in test_row_locking.py, heap and pgcolumnar) = 10470.
-cluster_tests 10470
+# #2095 step 6: + 2 (the flushed-mark wait in test_row_locking_conc.py, heap and pgcolumnar) = 10472.
+cluster_tests 10472
