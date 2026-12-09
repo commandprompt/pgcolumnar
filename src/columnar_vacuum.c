@@ -615,9 +615,17 @@ wait_rewrite_lock(Relation rel, uint64 storageId, bool storageRow, uint64 group,
  * stays open cannot hold the rewrite past the limit either.
  *
  * Groups are tried in the order given; callers pass them ascending.
+ *
+ * ROW LOCKS (#2095 step 5). With every lock held, it tries the pins
+ * (pin_rewrite_groups), never waiting for one. A group a row lock pins, or
+ * whose moved row a carried record still names, is dropped. groups is
+ * compacted to the groups kept, in order, and their number returned. 0 means
+ * rewrite nothing this cycle.
  */
-static void
-lock_rewrite_groups(Relation rel, uint64 storageId, const uint64 *groups, int nGroups)
+static int	pin_rewrite_groups(uint64 storageId, uint64 *groups, int nGroups);
+
+static int
+lock_rewrite_groups(Relation rel, uint64 storageId, uint64 *groups, int nGroups)
 {
 	TimestampTz deadline = 0;
 
@@ -658,7 +666,7 @@ lock_rewrite_groups(Relation rel, uint64 storageId, const uint64 *groups, int nG
 			if (!PgColumnarConditionalLockChunkGroup(storageId, groups[i]))
 				break;
 		if (i == nGroups)
-			return;
+			return pin_rewrite_groups(storageId, groups, nGroups);
 
 		busy = groups[i];
 		while (--i >= 0)
@@ -668,6 +676,81 @@ lock_rewrite_groups(Relation rel, uint64 storageId, const uint64 *groups, int nG
 		/* wait for the writer that holds it to finish, holding neither class */
 		wait_rewrite_lock(rel, storageId, false, busy, deadline, true);
 	}
+}
+
+/*
+ * pin_rewrite_groups
+ *		#2095 step 5 (design section 7, "Step 5"). The caller holds the
+ *		storage-row lock and every group lock of groups. Try the storage pin,
+ *		then each group's pin, in AccessExclusive, never waiting, so no wait
+ *		holds a pin (step 5 design review, P1). Each pin is held to commit.
+ *
+ *		- A busy storage pin: an escalated row lock holds the storage, so
+ *		  nothing is rewritten. Returns 0; the locks stay to commit, as a
+ *		  rewrite that wrote nothing keeps them.
+ *		- A busy group pin: a row lock holds the group. Drop it and give its
+ *		  group lock back.
+ *		- A group holding a row whose carried record names a holder still in
+ *		  progress (finding 10): drop it, and give its pin and lock back.
+ *
+ *		Compacts groups to those kept, in order, and returns how many.
+ */
+static int
+pin_rewrite_groups(uint64 storageId, uint64 *groups, int nGroups)
+{
+	uint64	   *live = NULL;
+	int			nlive;
+	List	   *ranges = NIL;
+	int			kept = 0;
+	int			i;
+	Snapshot	snap;
+
+	if (!PgColumnarRewriteTryStoragePin(storageId))
+		return 0;
+
+	/* registered, as the catalog reads under PG 18's visibility assertion need */
+	snap = RegisterSnapshot(GetLatestSnapshot());
+	nlive = PgColumnarRowLockRecordLiveRows(storageId, snap, &live);
+	if (nlive > 0)
+		ranges = PgColumnarReadRowGroupList(storageId, snap);
+	UnregisterSnapshot(snap);
+
+	for (i = 0; i < nGroups; i++)
+	{
+		uint64		g = groups[i];
+		bool		drop = false;
+
+		if (!PgColumnarRewriteTryGroupPin(storageId, g))
+		{
+			PgColumnarUnlockChunkGroup(storageId, g);
+			continue;
+		}
+		if (nlive > 0)
+		{
+			ListCell   *lc;
+
+			foreach(lc, ranges)
+			{
+				NativeRowGroupMetadata *rg = lfirst(lc);
+				int			j;
+
+				if (rg->groupNumber != g)
+					continue;
+				for (j = 0; j < nlive && !drop; j++)
+					drop = (live[j] >= rg->firstRowNumber &&
+							live[j] < rg->firstRowNumber + rg->rowCount);
+				break;
+			}
+		}
+		if (drop)
+		{
+			PgColumnarRewriteUnpinGroup(storageId, g);
+			PgColumnarUnlockChunkGroup(storageId, g);
+			continue;
+		}
+		groups[kept++] = g;
+	}
+	return kept;
 }
 
 /* the relation's ready indexes, opened once for a rewrite pass */
@@ -862,9 +945,26 @@ pgcolumnar_rewrite_partial_groups(Relation rel, double minDeletedFraction,
 		uint64	   *groups = palloc(sizeof(uint64) * list_length(cands));
 		int			n = 0;
 
+		List	   *keep = NIL;
+		int			j;
+
 		foreach(lc, cands)
 			groups[n++] = ((RewriteCandidate *) lfirst(lc))->groupNumber;
-		lock_rewrite_groups(rel, storageId, groups, n);
+		n = lock_rewrite_groups(rel, storageId, groups, n);
+
+		/* step 5: only the groups no row lock pins */
+		foreach(lc, cands)
+		{
+			RewriteCandidate *c = (RewriteCandidate *) lfirst(lc);
+
+			for (j = 0; j < n; j++)
+				if (groups[j] == c->groupNumber)
+				{
+					keep = lappend(keep, c);
+					break;
+				}
+		}
+		cands = keep;
 		pfree(groups);
 	}
 
@@ -1131,10 +1231,24 @@ pgcolumnar_recluster_online(Relation rel, int ncols, AttrNumber *atts,
 	{
 		uint64	   *groups = palloc(sizeof(uint64) * nGroups);
 
+		int			kept;
+		int			j = 0;
+
 		for (i = 0; i < nGroups; i++)
 			groups[i] = oldGroups[i].groupNumber;
-		lock_rewrite_groups(rel, storageId, groups, nGroups);
+		kept = lock_rewrite_groups(rel, storageId, groups, nGroups);
+
+		/* step 5: sort only the groups no row lock pins, in order */
+		for (i = 0; i < nGroups && j < kept; i++)
+			if (oldGroups[i].groupNumber == groups[j])
+				oldGroups[j++] = oldGroups[i];
+		nGroups = kept;
 		pfree(groups);
+		if (nGroups == 0)
+		{
+			pfree(oldGroups);
+			return 0;
+		}
 	}
 
 	/* read all live rows into a Morton-keyed tuplesort (as in eager cluster).
@@ -1796,9 +1910,51 @@ pgcolumnar_merge_small_groups_rel(Relation rel, double minFill)
 		uint64	   *sorted = palloc(sizeof(uint64) * ngroups);
 		int			r;
 
+		int			kept;
+		int			nr = 0;
+		int			ng = 0;
+		int		   *oldStart = palloc(sizeof(int) * (nruns + 1));
+
 		memcpy(sorted, groups, sizeof(uint64) * ngroups);
 		qsort(sorted, ngroups, sizeof(uint64), uint64_cmp_asc);
-		lock_rewrite_groups(rel, storageId, sorted, ngroups);
+		kept = lock_rewrite_groups(rel, storageId, sorted, ngroups);
+		memcpy(oldStart, runStart, sizeof(int) * (nruns + 1));
+
+		/*
+		 * Step 5: a group a row lock pins was dropped. Split each run where a
+		 * group went, and keep a piece only if it still has two groups and
+		 * enough rows, as the plan above requires. The groups of a piece left
+		 * out stay locked to commit, as every group of a run does.
+		 */
+		for (r = 0; r < nruns; r++)
+		{
+			int			j = oldStart[r];
+
+			while (j < oldStart[r + 1])
+			{
+				int			start = j;
+				int			k;
+				uint64		rows = 0;
+
+				while (j < oldStart[r + 1] &&
+					   bsearch(&groups[j], sorted, kept, sizeof(uint64), uint64_cmp_asc) != NULL)
+					rows += rowCounts[j++];
+				k = j - start;
+				if (k >= 2 && rows >= threshold)
+				{
+					memmove(groups + ng, groups + start, sizeof(uint64) * k);
+					memmove(firstRows + ng, firstRows + start, sizeof(uint64) * k);
+					memmove(rowCounts + ng, rowCounts + start, sizeof(uint64) * k);
+					runStart[nr++] = ng;
+					ng += k;
+				}
+				if (k == 0)
+					j++;
+			}
+		}
+		runStart[nr] = ng;
+		nruns = nr;
+		pfree(oldStart);
 		ris = PgColumnarIndexInsertBegin(rel);
 		for (r = 0; r < nruns; r++)
 			retired += merge_run(rel, ris, storageId, groups + runStart[r],
@@ -3550,6 +3706,8 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 	bool		anyDeletes;
 	ListCell   *lc;
 	int64		retired = 0;
+	bool		storagePinTried = false;
+	bool		storagePinned = false;
 	int			i;
 
 	PgColumnarRequireTableOwnerByOid(relid);
@@ -3829,6 +3987,20 @@ pgcolumnar_expire(PG_FUNCTION_ARGS)
 			 */
 			uint64		deleted = 0;
 			ListCell   *dc;
+
+			/*
+			 * #2095 step 5: a group a row lock pins keeps its rows past
+			 * retention this cycle. The pins are tried, never waited for, and
+			 * held to commit; expire takes no group lock to wait under. A busy
+			 * storage pin means an escalated row lock, so nothing is retired.
+			 */
+			if (!storagePinTried)
+			{
+				storagePinTried = true;
+				storagePinned = PgColumnarRewriteTryStoragePin(storageId);
+			}
+			if (!storagePinned || !PgColumnarRewriteTryGroupPin(storageId, rg->groupNumber))
+				continue;
 
 			foreach(dc, PgColumnarReadDeleteVectorList(storageId, rg->groupNumber,
 													  GetActiveSnapshot()))

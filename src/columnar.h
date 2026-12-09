@@ -1415,6 +1415,7 @@ extern void PgColumnarRowLockHold(void);
 #define PGCOLUMNAR_COUNT_HOLD_PUBLISH	1	/* a writer, before its publish hold */
 #define PGCOLUMNAR_COUNT_HOLD_POINTER	2	/* a writer, between publish and pointer */
 #define PGCOLUMNAR_COUNT_HOLD_LOCKER	3	/* a locker, after its tag, before the marks */
+#define PGCOLUMNAR_COUNT_HOLD_PIN		4	/* a locker, after its tag, before its pin (step 5) */
 extern int	pgcolumnar_row_lock_count_hold;
 extern void PgColumnarRowCountHold(int point);
 extern int	PgColumnarRowTagHolders(Relation rel, uint64 rowNumber,
@@ -1426,6 +1427,11 @@ extern TM_Result PgColumnarRowTagLock(Relation rel, uint64 rowNumber,
 									  LockWaitPolicy waitPolicy, bool *fresh);
 extern void PgColumnarRowTagRelease(Relation rel, uint64 rowNumber,
 									LockTupleMode mode);
+extern TM_Result PgColumnarRowGroupPin(Relation rel, uint64 rowNumber,
+									   LockWaitPolicy waitPolicy);
+extern bool PgColumnarRewriteTryStoragePin(uint64 storageId);
+extern bool PgColumnarRewriteTryGroupPin(uint64 storageId, uint64 groupNumber);
+extern void PgColumnarRewriteUnpinGroup(uint64 storageId, uint64 groupNumber);
 extern void PgColumnarUpdateMemoStatementStart(void);
 extern void PgColumnarUpdateMemoNote(uint64 newStorageId, uint64 newRowNumber,
 									 uint64 oldStorageId, uint64 oldRowNumber);

@@ -2868,6 +2868,73 @@ PgColumnarRowLockRecordRead(uint64 storageId, uint64 rowNumber,
 }
 
 /*
+ * PgColumnarRowLockRecordLiveRows
+ *		The rows of storageId whose record, under snapshot, names a holder
+ *		still in progress, in *rows (palloc'd, ascending). An online rewrite
+ *		must not move them (#2095 step 5, finding 10): the record is keyed by
+ *		the row number, and its holders hold the old version's pin, not this
+ *		row's. Records are rare, so the whole storage is read.
+ */
+int
+PgColumnarRowLockRecordLiveRows(uint64 storageId, Snapshot snapshot, uint64 **rows)
+{
+	Relation	rel;
+	Oid			idx;
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	int			n = 0;
+	int			max = 0;
+	int16		typlen;
+	bool		typbyval;
+	char		typalign;
+
+	*rows = NULL;
+	if (!PgColumnarRowLockRecordPresent())
+		return 0;
+	get_typlenbyvalalign(XID8OID, &typlen, &typbyval, &typalign);
+	rel = open_columnar_table("row_lock_record", AccessShareLock);
+	idx = pgcolumnar_index_oid("row_lock_record_pkey");
+	ScanKeyInit(&key[0], Anum_row_lock_record_storage_id, BTEqualStrategyNumber,
+				F_INT8EQ, Int64GetDatum((int64) storageId));
+	scan = systable_beginscan(rel, idx, OidIsValid(idx), snapshot, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+	{
+		bool		isnull;
+		Datum		d = heap_getattr(tuple, Anum_row_lock_record_holders,
+									 RelationGetDescr(rel), &isnull);
+		Datum	   *elems;
+		int			ne;
+		int			i;
+		bool		live = false;
+
+		if (isnull)
+			continue;
+		deconstruct_array(DatumGetArrayTypeP(d), XID8OID, typlen, typbyval,
+						  typalign, &elems, NULL, &ne);
+		for (i = 0; i < ne && !live; i++)
+		{
+			TransactionId x = XidFromFullTransactionId(DatumGetFullTransactionId(elems[i]));
+
+			live = TransactionIdIsCurrentTransactionId(x) || TransactionIdIsInProgress(x);
+		}
+		if (!live)
+			continue;
+		if (n == max)
+		{
+			max = Max(8, max * 2);
+			*rows = *rows == NULL ? palloc(sizeof(uint64) * max)
+				: repalloc(*rows, sizeof(uint64) * max);
+		}
+		(*rows)[n++] = (uint64) DatumGetInt64(heap_getattr(tuple, Anum_row_lock_record_row_number,
+														   RelationGetDescr(rel), &isnull));
+	}
+	systable_endscan(scan);
+	table_close(rel, AccessShareLock);
+	return n;
+}
+
+/*
  * PgColumnarRowLockRecordAny
  *		Does any row of storageId have a record, under snapshot?
  */

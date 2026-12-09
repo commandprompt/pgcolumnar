@@ -841,6 +841,105 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
 }
 
 /*
+ * PgColumnarRowGroupPin
+ *		Step 5 (section 3, step 3; section 7, "Step 5"): after its tag, a locker
+ *		pins the row's group in AccessShare to transaction end, so an online
+ *		rewrite does not move the row while the lock stands. The rewrite tries
+ *		the pin in AccessExclusive and skips a group it cannot have.
+ *
+ *		Pin first, then check (D2): the caller reads the row at the latest
+ *		snapshot only after this returns. A rewrite that committed before the
+ *		pin shows the group retired there, so the row is not live and the
+ *		caller returns TM_Updated. One still open holds the pin, so this waits
+ *		for it, then the read sees the group retired.
+ *
+ *		A pin new to this transaction counts once against the budget, as a
+ *		tag does (R3, N4). Past the budget the storage pin stands for every
+ *		group. A row with no group yet, still in this transaction's buffer, or
+ *		already retired, needs no pin. NOWAIT raises 55P03 and SKIP LOCKED
+ *		returns TM_WouldBlock when a rewrite holds the pin.
+ */
+TM_Result
+PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockWaitPolicy waitPolicy)
+{
+	uint64		storageId = PgColumnarStorageId(rel);
+	bool		mayWait = (waitPolicy == LockWaitBlock);
+	LOCKTAG		pin;
+	LockAcquireResult r;
+
+	PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PIN);
+
+	if (*row_lock_granted() >= (uint64) pgcolumnar_row_lock_buckets)
+	{
+		SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId, 0,
+							 PGCOLUMNAR_LOCKCLASS_STORAGE_PIN);
+		r = LockAcquire(&pin, AccessShareLock, false, !mayWait);
+		if (r == LOCKACQUIRE_NOT_AVAIL)
+			return row_tag_busy(rel, waitPolicy);
+		return TM_Ok;
+	}
+	else
+	{
+		NativeRowGroupMetadata *rg;
+		uint64		groupNumber;
+
+		PushActiveSnapshot(GetLatestSnapshot());
+		rg = PgColumnarLookupRowGroup(storageId,
+									  PgColumnarCatalogSnapshot(GetActiveSnapshot()),
+									  rowNumber);
+		PopActiveSnapshot();
+		if (rg == NULL)
+			return TM_Ok;
+		groupNumber = rg->groupNumber;
+
+		SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId,
+							 (uint32) groupNumber, PGCOLUMNAR_LOCKCLASS_GROUP_PIN);
+		r = LockAcquire(&pin, AccessShareLock, false, !mayWait);
+		if (r == LOCKACQUIRE_NOT_AVAIL)
+			return row_tag_busy(rel, waitPolicy);
+		if (r == LOCKACQUIRE_OK)
+			(*row_lock_granted())++;
+		return TM_Ok;
+	}
+}
+
+/*
+ * The rewrite's side (section 7, "Step 5"). Each pin is tried, never waited
+ * for, in AccessExclusive, and held to commit. The caller tries them only once
+ * it holds every group lock, so no wait ever holds a pin (step 5 design
+ * review, P1).
+ */
+bool
+PgColumnarRewriteTryStoragePin(uint64 storageId)
+{
+	LOCKTAG		pin;
+
+	SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId, 0,
+						 PGCOLUMNAR_LOCKCLASS_STORAGE_PIN);
+	return LockAcquire(&pin, AccessExclusiveLock, false, true) != LOCKACQUIRE_NOT_AVAIL;
+}
+
+bool
+PgColumnarRewriteTryGroupPin(uint64 storageId, uint64 groupNumber)
+{
+	LOCKTAG		pin;
+
+	SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId,
+						 (uint32) groupNumber, PGCOLUMNAR_LOCKCLASS_GROUP_PIN);
+	return LockAcquire(&pin, AccessExclusiveLock, false, true) != LOCKACQUIRE_NOT_AVAIL;
+}
+
+void
+PgColumnarRewriteUnpinGroup(uint64 storageId, uint64 groupNumber)
+{
+	LOCKTAG		pin;
+
+	SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId,
+						 (uint32) groupNumber, PGCOLUMNAR_LOCKCLASS_GROUP_PIN);
+	LockRelease(&pin, AccessExclusiveLock, false);
+}
+
+/*
  * PgColumnarRowTagRelease
  *		Give back a tag PgColumnarRowTagLock newly granted (*fresh), with its
  *		place in the budget: SKIP LOCKED found the row marked by an open writer

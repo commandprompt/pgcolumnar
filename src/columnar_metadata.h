@@ -65,6 +65,8 @@ extern void PgColumnarRowLockRecordWrite(uint64 storageId, uint64 rowNumber,
 extern int	PgColumnarRowLockRecordRead(uint64 storageId, uint64 rowNumber,
 										Snapshot snapshot, TransactionId **xids);
 extern bool PgColumnarRowLockRecordAny(uint64 storageId, Snapshot snapshot);
+extern int	PgColumnarRowLockRecordLiveRows(uint64 storageId, Snapshot snapshot,
+											uint64 **rows);
 extern void PgColumnarLockIndexFetchCatalogs(void);
 
 extern void PgColumnarInsertNativeStorageRow(const NativeStorageMetadata *s);

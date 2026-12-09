@@ -137,6 +137,7 @@ static const struct config_enum_entry pgcolumnar_count_hold_options[] = {
 	{"publish", PGCOLUMNAR_COUNT_HOLD_PUBLISH, false},
 	{"pointer", PGCOLUMNAR_COUNT_HOLD_POINTER, false},
 	{"locker", PGCOLUMNAR_COUNT_HOLD_LOCKER, false},
+	{"pin", PGCOLUMNAR_COUNT_HOLD_PIN, false},
 	{NULL, 0, false}
 };
 
@@ -4106,6 +4107,15 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			taken[ntaken++] = forward;
 		}
 
+		/* step 5: each version's group is pinned as the first row's is */
+		r = PgColumnarRowGroupPin(rel, forward, wait_policy);
+		if (r != TM_Ok)
+		{
+			pgcolumnar_follow_release(rel, taken, ntaken, mode, r);
+			result = r;
+			goto done;
+		}
+
 		row = forward;
 		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
 		{
@@ -4226,6 +4236,16 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	result = PgColumnarRowTagLock(rel, rowNumber, mode, wait_policy, &fresh);
 	if (result != TM_Ok)
 		return result;
+
+	/* step 5: pin the row's group before the reads below (D2) */
+	result = PgColumnarRowGroupPin(rel, rowNumber, wait_policy);
+	if (result != TM_Ok)
+	{
+		/* SKIP LOCKED: a skipped row must not stay locked */
+		if (fresh)
+			PgColumnarRowTagRelease(rel, rowNumber, mode);
+		return result;
+	}
 
 	/*
 	 * The marks, read after the tag (section 5): the shared table, then the
