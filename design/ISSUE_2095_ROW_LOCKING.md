@@ -563,6 +563,10 @@ the moved row then waits for no one, where heap waits for the KeyShare holder.
 row's group pin in AccessShare. Then it checks the group is not retired. It counts
 once per distinct group per transaction. Past the budget it takes the storage
 pin once instead. A follow along the pointers pins each version's group too.
+That version belongs to an open non-key UPDATE, so the latest snapshot does
+not show its group (step 5 review, B1). A dirty snapshot shows it once the
+writer has flushed, and that group is pinned. A row the writer still buffers
+has no group yet, so the follow takes the storage pin for it.
 
 - Pin first, then check (D2). A rewrite that committed before the pin is seen
   as retired. One still open holds the pin in AccessExclusive, so the locker
@@ -588,6 +592,10 @@ UPDATE of another row of the group. Taken after, a pin is only ever tried:
    version's pin, not the new one's, so the pin alone does not cover it.
 
 The pins are held to commit and never waited for, so no wait holds a pin.
+The storage pin is held in AccessExclusive even when the rewrite touches one
+group (step 5 review, S2). So while a rewrite is open, an escalated locker
+waits for it, NOWAIT raises 55P03, and SKIP LOCKED skips rows nobody holds.
+Heap does neither. `docs/limitations.md` says so (step 7).
 `expire` tries the storage pin and each group's pin at the point where it
 retires the group, and skips a busy one. Its groups can hold live rows, so it
 needs them. A caller whose set shrinks re-plans with what is left.
