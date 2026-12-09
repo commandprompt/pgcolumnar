@@ -19664,7 +19664,7 @@ Mutants, on `592396b0` and `5c31bccc` (PG 18 cassert, 21 checks), after the merg
 | mutant | what it breaks | checks red |
 | --- | --- | --- |
 | KEEPTAGPIN | the locker keeps its fresh tag across the pin wait | 1, the writer-first arm. Before `15fe279d`: 3, the pin-wait arms |
-| STALEKIND | the mark loop keeps an aborted writer's kind | @STALE@ |
+| STALEKIND | the mark loop keeps an aborted writer's kind | 3, the two DELETE pin-wait pairs and the writer-first arm (`L:ok`) |
 | KEEPTAGXID | the locker keeps its fresh tag across its xid wait | 1, the xid-wait arm |
 | KEEPTAGFOLLOW | the follow keeps the version's fresh tag across its xid wait | 2, the follow arm and the re-read arm |
 | NOREREAD | the follow grants at once after an aborted writer | 1, the re-read arm |
