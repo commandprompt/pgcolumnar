@@ -898,9 +898,9 @@ def test_update_waiting_on_an_open_rewrite_commits_once_it_rolls_back(mr, expect
 
 
 @pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
-def test_genuine_duplicate_during_an_open_rewrite_fails_23505(mr, expect, iso):
-    expect.text(mr[("open dup", iso)], "23505|1:7|1:0",
-                f"{iso}: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 23505 while a concurrent compact_rewrite is open")
+def test_genuine_duplicate_during_an_open_rewrite_waits_for_it(mr, expect, iso):
+    expect.text(mr[("open dup", iso)], "40001|1:7|1:0",
+                f"{iso}: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 40001 while a concurrent compact_rewrite is open, as it waits for the rewrite before its unique check")
 
 
 @pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
