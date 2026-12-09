@@ -448,6 +448,45 @@ both1 "on a table with no unique index, a second writer of a row a running state
 check "the running statement's mark stays in the table after another writer of its row rolls back" \
 	"$(cat "$W/to_used" 2>/dev/null || echo 'not measured')" "1"
 
+# #2095 step 6, from index_only: b's DELETE of row 1 is flushed and still open, so its
+# mark is in the catalog, not the shared table. a's DELETE of rows 1 and 2 must wait for
+# b at row 1, before it marks row 2, as heap waits on the row's xmax. Then b deletes
+# row 2 without waiting. A writer that read only the shared table marked row 2 first:
+# b then waited for a's mark of row 2, and a's flush waited for b's group lock (40P01).
+# -> "wait:<a's wait event>|a:<rows a deleted or its SQLSTATE>|b:<b's second DELETE>|<rows 1 and 2 left>"
+flushwait() {
+	local am="$1" t w i ao bo
+	t="fw${N}_${am:0:1}"
+	fresh "$t" "$am"
+	send b "BEGIN; DELETE FROM $t WHERE id = 1;"
+	sess_sync b "fwb$N" >/dev/null
+	bgw "fw$N" "SET lock_timeout = '20s'; WITH d AS (DELETE FROM $t WHERE id IN (1, 2) RETURNING 1) SELECT count(*) FROM d;"
+	w="a never waited"
+	for i in $(seq 1 200); do
+		if [ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rl_fw$N' AND wait_event_type = 'Lock'")" = 1 ]; then
+			w="$(q "SELECT wait_event FROM pg_stat_activity WHERE application_name = 'rl_fw$N'")"
+			break
+		fi
+		sleep 0.05
+	done
+	send b "\\echo <<fwc$N>>"
+	send b "DELETE FROM $t WHERE id = 2;"
+	bo="$( [ "$(sess_sync b "fwd$N")" = yes ] && since b "fwc$N" || echo "b never finished")"
+	send b "COMMIT;"
+	sess_sync b "fwe$N" >/dev/null
+	wait "${BGW[fw$N]}"
+	if grep -q '^ERROR' "$W/bg_fw$N.out"; then
+		ao="$(sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*/\1/p' "$W/bg_fw$N.out" | head -1)"
+	else
+		ao="$(grep -v '^SET$' "$W/bg_fw$N.out" | tail -1)"
+	fi
+	echo "wait:$w|a:$ao|b:$bo|$(q "SELECT count(*) FROM $t WHERE id IN (1, 2)")"
+}
+N=$((N + 1)); check "heap control: a DELETE of two rows waits at the first for an open DELETE whose mark is flushed, before it marks the second" \
+	"$(flushwait heap)" "MEASURE"
+N=$((N + 1)); check "a DELETE of two rows waits at the first for an open DELETE whose mark is flushed, before it marks the second" \
+	"$(flushwait pgcolumnar)" "MEASURE"
+
 # #2095 review, finding 3: the writer publishes its mark before it tests the row's
 # lockers (section 5). While W waits for b's FOR SHARE, its mark is already in use.
 pubfirst() {
