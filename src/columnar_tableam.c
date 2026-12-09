@@ -3657,6 +3657,45 @@ pgcolumnar_capture_holders(Relation rel, uint64 storageId, uint64 oldRowNumber,
 }
 
 /*
+ * pgcolumnar_wait_flushed_mark
+ *		Wait for another transaction still in progress whose mark of the row is
+ *		flushed to the catalog (#2095 section 5: writers read the catalog with
+ *		SnapshotDirty too). The caller has published its own mark first. A flush
+ *		writes the catalog row before it removes its entries, so either the other
+ *		writer's entry was in the table, and the publish waited for it, or its
+ *		catalog row is here. If the other writer committed, the row has a newer
+ *		version: 40001, as for an entry. If it aborted, the row is live.
+ *
+ *		Without this, a DELETE whose statement flushed its marks part way (a
+ *		nested read) and a second DELETE of the same rows deadlocked: the second
+ *		marked the first's next row, and the first's flush waited for the
+ *		second's group lock (index_only, #2095 step 6).
+ */
+static void
+pgcolumnar_wait_flushed_mark(Relation rel, uint64 rowNumber, ItemPointer tid,
+							 XLTW_Oper oper)
+{
+	int			natts = RelationGetDescr(rel)->natts;
+	Datum	   *values = palloc(sizeof(Datum) * Max(natts, 1));
+	bool	   *nulls = palloc(sizeof(bool) * Max(natts, 1));
+	SnapshotData dirty;
+	TransactionId xwait;
+
+	InitDirtySnapshot(dirty);
+	(void) PgColumnarReadRowByNumberCols(rel, &dirty, rowNumber, values, nulls, NULL);
+	pfree(values);
+	pfree(nulls);
+	xwait = dirty.xmax;
+	if (!TransactionIdIsValid(xwait) || TransactionIdIsCurrentTransactionId(xwait))
+		return;
+	XactLockTableWait(xwait, rel, tid, oper);
+	if (TransactionIdDidCommit(xwait))
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+}
+
+/*
  * pgcolumnar_publish_mark
  *		Publish a writer's mark of a row in the shared table (#2095, section 5).
  *		A full table makes the writer flush its marks of this relation instead,
@@ -3673,7 +3712,10 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 	{
 		if (PgColumnarRowMarkPublish(PgColumnarStorageId(rel), rowNumber, kind,
 									 &owner, RelationGetRelid(rel), holders))
+		{
+			pgcolumnar_wait_flushed_mark(rel, rowNumber, tid, oper);
 			return true;
+		}
 		if (!TransactionIdIsValid(owner))
 			break;				/* the table is full */
 
@@ -3689,6 +3731,7 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
 	}
+	pgcolumnar_wait_flushed_mark(rel, rowNumber, tid, oper);
 	/* a mark in the catalog: the holders are not known, so test as before */
 	*holders = true;
 	PgColumnarFlushDeleteVectorForRelation(rel);
