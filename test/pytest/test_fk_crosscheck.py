@@ -46,12 +46,12 @@ def _run(dsn, *sqls):
 
 
 def _block(dsn, sql):
-    """The shell's psql_block: "ok", or why the statement failed."""
+    """The shell's psql_block: "ok", or the SQLSTATE the statement failed with."""
     try:
         _run(dsn, sql)
         return "ok"
     except psycopg.Error as exc:
-        return f"error {_err(exc)}"
+        return _err(exc)
 
 
 def _fresh(dsn, t, am, case):
