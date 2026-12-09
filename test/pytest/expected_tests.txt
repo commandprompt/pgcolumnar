@@ -3260,4 +3260,5 @@ guard_tests 961
 # #2462 review (jdatcmd, the moved-row arm): 10199 + 2 (test_fk_crosscheck.py, 19 -> 21) = 10201.
 # #2466 (OffgridwithJD): 10201 + 1 (test_collation_change.py, test_a_typed_table_altered_through_its_type) = 10202.
 # restated by jdatcmd onto 36162c6e: 10202 + 333 (this branch's tests) = 10535.
-cluster_tests 10535
+# #2094 acceptance arms (OffgridwithJD, test-only, on feat/2095-row-locking): 10535 + 43 (test_row_locking 168 -> 211) = 10578.
+cluster_tests 10578

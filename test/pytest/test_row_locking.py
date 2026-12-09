@@ -62,6 +62,50 @@ BEGIN
     RETURN NEW;
 END $$;"""
 
+# #2094: rl_merge(t): on pgcolumnar, merge_small_groups; on heap, an UPDATE that moves the
+# same rows to new versions. rl_agree(t, k): whether the row with key k has two ctids in
+# t_ct (saved before and after the rewrite), then its count and v read by an index scan
+# and by a sequential scan, each named by its plan.
+FUNCS_2094 = """
+CREATE OR REPLACE FUNCTION rl_merge(t regclass) RETURNS bigint LANGUAGE plpgsql AS $$
+BEGIN
+    IF (SELECT a.amname FROM pg_class c JOIN pg_am a ON a.oid = c.relam WHERE c.oid = t) = 'heap' THEN
+        EXECUTE format('UPDATE %s SET v = v WHERE id >= 5000', t);
+        RETURN 0;
+    END IF;
+    RETURN pgcolumnar.merge_small_groups(t);
+END $$;
+CREATE OR REPLACE FUNCTION rl_by_index(t regclass, k int) RETURNS text LANGUAGE plpgsql
+    SET enable_seqscan = off SET enable_bitmapscan = off SET pgcolumnar.enable_custom_scan = off AS $$
+DECLARE p text := ''; l text; r text;
+BEGIN
+    FOR l IN EXECUTE format('EXPLAIN (COSTS OFF) SELECT count(*), min(v) FROM %s WHERE id = %s', t, k) LOOP p := p || l || ' '; END LOOP;
+    EXECUTE format('SELECT count(*) || '':'' || coalesce(min(v), -1) FROM %s WHERE id = %s', t, k) INTO r;
+    RETURN CASE WHEN p LIKE '%Index Scan%' THEN 'index' ELSE 'not an index scan' END || ':' || r;
+END $$;
+CREATE OR REPLACE FUNCTION rl_by_seq(t regclass, k int) RETURNS text LANGUAGE plpgsql
+    SET enable_indexscan = off SET enable_indexonlyscan = off SET enable_bitmapscan = off AS $$
+DECLARE p text := ''; l text; r text;
+BEGIN
+    FOR l IN EXECUTE format('EXPLAIN (COSTS OFF) SELECT count(*), min(v) FROM %s WHERE id = %s', t, k) LOOP p := p || l || ' '; END LOOP;
+    EXECUTE format('SELECT count(*) || '':'' || coalesce(min(v), -1) FROM %s WHERE id = %s', t, k) INTO r;
+    RETURN CASE WHEN p NOT LIKE '%Index%' THEN 'seq' ELSE 'not a seq scan' END || ':' || r;
+END $$;
+CREATE OR REPLACE FUNCTION rl_agree(t regclass, k int) RETURNS text LANGUAGE plpgsql AS $$
+DECLARE m text;
+BEGIN
+    EXECUTE format('SELECT CASE count(DISTINCT c) WHEN 2 THEN ''moved'' ELSE ''not moved'' END FROM %s', t::text || '_ct') INTO m;
+    RETURN m || '|' || rl_by_index(t, k) || '|' || rl_by_seq(t, k);
+END $$;"""
+PART2 = "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FILTER (WHERE id IN (1, 2500)) || '|' || count(*) FROM {t}"
+PART0 = "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FILTER (WHERE id IN (0, 5000)) || '|' || count(*) FROM {t}"
+UPSR = "WITH r AS (INSERT INTO {t} VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING v) SELECT count(*) || ':' || min(v) FROM r;"
+UPS5000 = "WITH r AS (INSERT INTO {t} AS x VALUES (5000, 10) ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v RETURNING v) SELECT count(*) || ':' || min(v) FROM r;"
+MRG = "MERGE INTO {t} x USING (VALUES (1, 5)) s(id, v) ON x.id = s.id WHEN MATCHED THEN UPDATE SET v = x.v + s.v"
+UPS2 = "WITH r AS (INSERT INTO {t} VALUES (1, 10), (2500, 25) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v) SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM r;"
+UPS0 = "WITH r AS (INSERT INTO {t} VALUES (0, 5), (5000, 50) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, v) SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM r;"
+LT3 = "BEGIN; SET LOCAL lock_timeout = '3s';"
+
 MODES = ["KEY_SHARE", "SHARE", "NO_KEY_UPDATE", "UPDATE"]
 MX_HEAP = ("KEY_SHARE/KEY_SHARE:ok,KEY_SHARE/SHARE:ok,KEY_SHARE/NO_KEY_UPDATE:ok,KEY_SHARE/UPDATE:55P03,"
            "SHARE/KEY_SHARE:ok,SHARE/SHARE:ok,SHARE/NO_KEY_UPDATE:55P03,SHARE/UPDATE:55P03,"
@@ -295,6 +339,92 @@ ARMS = [
     ("documented: FOR UPDATE waiting for an open rewrite that moved the row gets the row on heap and 40001 here once it commits",
      "waits|ok:0|1:0", "waits|40001|1:0", "", "DELETE FROM {t} WHERE id BETWEEN 2 AND 900; SELECT rl_rewrite('{t}');",
      "COMMIT", f"{LK} FOR UPDATE;", {}),
+    # #2094: INSERT ... ON CONFLICT DO UPDATE, the acceptance arms. A count from
+    # RETURNING stands for the command tag: 1 for INSERT 0 1, 0 for INSERT 0 0.
+    # 1. partitions
+    ("#2094: ON CONFLICT DO UPDATE through a partitioned table updates the conflicting row in each columnar partition",
+     "none|ok:1:10,2500:25|1:10,2500:25|3000", "none|ok:1:10,2500:25|1:10,2500:25|3000", "part", NOP, "COMMIT", UPS2,
+     {"row": PART2}),
+    ("#2094: ON CONFLICT DO UPDATE through a partitioned table inserts the rows that conflict with nothing, in each columnar partition",
+     "none|ok:0:5,5000:50|0:5,5000:50|3002", "none|ok:0:5,5000:50|0:5,5000:50|3002", "part", NOP, "COMMIT", UPS0,
+     {"row": PART0}),
+    ("#2094: ON CONFLICT DO UPDATE through a table with a heap and a columnar partition updates the conflicting row in each",
+     "none|ok:1:10,2500:25|1:10,2500:25|3000", "none|ok:1:10,2500:25|1:10,2500:25|3000", "mixpart", NOP, "COMMIT", UPS2,
+     {"row": PART2}),
+    ("#2094: ON CONFLICT DO UPDATE through a table with a heap and a columnar partition inserts the rows that conflict with nothing, in each",
+     "none|ok:0:5,5000:50|0:5,5000:50|3002", "none|ok:0:5,5000:50|0:5,5000:50|3002", "mixpart", NOP, "COMMIT", UPS0,
+     {"row": PART0}),
+    # 2. DO UPDATE ... WHERE
+    ("#2094: ON CONFLICT DO UPDATE ... WHERE, true for the conflicting row, updates it from EXCLUDED and the row's own columns",
+     "none|ok:1:11|1:11", "none|ok:1:11|1:11", "", NOP, "COMMIT",
+     "WITH r AS (INSERT INTO {t} AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v + x.v + 1 WHERE EXCLUDED.v > x.v AND x.id = 1 RETURNING v) SELECT count(*) || ':' || coalesce(min(v), -1) FROM r;",
+     {}),
+    ("#2094: ON CONFLICT DO UPDATE ... WHERE, false for the conflicting row, inserts nothing and leaves the row unchanged",
+     "none|ok:0:-1|1:0", "none|ok:0:-1|1:0", "", NOP, "COMMIT",
+     "WITH r AS (INSERT INTO {t} AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v WHERE x.v > EXCLUDED.v AND x.id = 1 RETURNING v) SELECT count(*) || ':' || coalesce(min(v), -1) FROM r;",
+     {}),
+    # 3. the arbiter named by its constraint, by an expression index, by a partial index
+    ("#2094: ON CONFLICT ON CONSTRAINT the primary key DO UPDATE updates the conflicting row",
+     "none|ok:1:10|1:10", "none|ok:1:10|1:10", "", NOP, "COMMIT",
+     "WITH r AS (INSERT INTO {t} VALUES (1, 10) ON CONFLICT ON CONSTRAINT {t}_pkey DO UPDATE SET v = EXCLUDED.v RETURNING v) SELECT count(*) || ':' || min(v) FROM r;",
+     {}),
+    ("#2094: ON CONFLICT ((lower(k))) DO UPDATE on a unique expression index updates the row whose key differs only in case",
+     "none|ok:1:1:10|1:1:10:k1", "none|ok:1:1:10|1:1:10:k1", "lowerk", NOP, "COMMIT",
+     "WITH r AS (INSERT INTO {t} VALUES (9001, 10, 'k1') ON CONFLICT ((lower(k))) DO UPDATE SET v = EXCLUDED.v, k = EXCLUDED.k RETURNING id, v) SELECT count(*) || ':' || min(id) || ':' || min(v) FROM r;",
+     {"row": "SELECT count(*) || ':' || min(id) || ':' || min(v) || ':' || min(k) FROM {t} WHERE lower(k) = 'k1'"}),
+    ("#2094: ON CONFLICT (k) WHERE <the partial unique index's predicate> DO UPDATE updates the conflicting row",
+     "none|ok:1:1:10|1:1:10", "none|ok:1:1:10|1:1:10", "partk", NOP, "COMMIT",
+     "WITH r AS (INSERT INTO {t} VALUES (9001, 10, 'K1') ON CONFLICT (k) WHERE v >= 0 DO UPDATE SET v = EXCLUDED.v RETURNING id, v) SELECT count(*) || ':' || min(id) || ':' || min(v) FROM r;",
+     {"row": "SELECT count(*) || ':' || min(id) || ':' || min(v) FROM {t} WHERE k = 'K1'"}),
+    ("#2094: ON CONFLICT (k) WHERE <the partial unique index's predicate> inserts a row outside the predicate beside the row with its key",
+     "none|ok:1:9002:-1|2:2:-1", "none|ok:1:9002:-1|2:2:-1", "partk", NOP, "COMMIT",
+     "WITH r AS (INSERT INTO {t} VALUES (9002, -1, 'K2') ON CONFLICT (k) WHERE v >= 0 DO UPDATE SET v = EXCLUDED.v RETURNING id, v) SELECT count(*) || ':' || min(id) || ':' || min(v) FROM r;",
+     {"row": "SELECT count(*) || ':' || min(id) || ':' || min(v) FROM {t} WHERE k = 'K2'"}),
+    # 4. a conflicting row a committed online rewrite moved (c rewrites and commits before a)
+    ("#2094: ON CONFLICT DO UPDATE of a row a committed compact_rewrite moved updates it once, and an index scan and a sequential scan agree",
+     "none|ok:1:10|moved|index:1:10|seq:1:10", "none|ok:1:10|moved|index:1:10|seq:1:10", "", NOP, "COMMIT", UPSR,
+     {"row": "SELECT rl_agree('{t}', 1)",
+      "c": ["CREATE TABLE {t}_ct AS SELECT ctid AS c FROM {t} WHERE id = 1", "DELETE FROM {t} WHERE id BETWEEN 2 AND 900",
+            "SELECT rl_rewrite('{t}')", "INSERT INTO {t}_ct SELECT ctid FROM {t} WHERE id = 1"]}),
+    ("#2094: ON CONFLICT DO UPDATE of a row a committed merge_small_groups moved updates it once, and an index scan and a sequential scan agree",
+     "none|ok:1:10|moved|index:1:10|seq:1:10", "none|ok:1:10|moved|index:1:10|seq:1:10", "", NOP, "COMMIT",
+     "WITH r AS (INSERT INTO {t} VALUES (5000, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING v) SELECT count(*) || ':' || min(v) FROM r;",
+     {"row": "SELECT rl_agree('{t}', 5000)",
+      "c": ["INSERT INTO {t} SELECT g, 0 FROM generate_series(5000, 5299) g", "INSERT INTO {t} SELECT g, 0 FROM generate_series(5300, 5599) g",
+            "INSERT INTO {t} SELECT g, 0 FROM generate_series(5600, 5899) g", "CREATE TABLE {t}_ct AS SELECT ctid AS c FROM {t} WHERE id = 5000",
+            "VACUUM {t}", "SELECT rl_merge('{t}')", "INSERT INTO {t}_ct SELECT ctid FROM {t} WHERE id = 5000"]}),
+    # 5. the conflicting row buffered, or flushed: an INSERT writes its row group when
+    # its statement ends (the premise below), so only the writable CTE meets a buffered row
+    ("#2094: ON CONFLICT DO UPDATE meeting the row a writable CTE of the same statement inserted, still buffered, fails with 21000",
+     "none|21000|0:-1", "none|21000|0:-1", "", NOP, "COMMIT",
+     "WITH i AS (INSERT INTO {t} VALUES (5000, 1) RETURNING id) INSERT INTO {t} AS x SELECT id, 10 FROM i ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v;",
+     {"row": ROW5000}),
+    ("#2094: ON CONFLICT DO UPDATE of the row an earlier statement of the same transaction inserted updates it",
+     "none|ok:1:11|1:11", "none|ok:1:11|1:11", "", NOP, "COMMIT", UPS5000,
+     {"pre": "BEGIN; INSERT INTO {t} VALUES (5000, 1);", "post": "COMMIT;", "row": ROW5000}),
+    ("#2094: ON CONFLICT DO UPDATE of the transaction's own row after a read of the table updates it",
+     "none|ok:1:11|1:11", "none|ok:1:11|1:11", "", NOP, "COMMIT", UPS5000,
+     {"pre": "BEGIN; INSERT INTO {t} VALUES (5000, 1); SELECT count(*) FROM {t};", "post": "COMMIT;", "row": ROW5000}),
+    ("#2094: ON CONFLICT DO UPDATE of a row another transaction inserted and committed updates it",
+     "none|ok:1:11|1:11", "none|ok:1:11|1:11", "", NOP, "COMMIT", UPS5000,
+     {"row": ROW5000, "c": "INSERT INTO {t} VALUES (5000, 1);"}),
+    # 6. MERGE and an upsert on the same row in one transaction
+    ("#2094: MERGE ... WHEN MATCHED UPDATE, then ON CONFLICT DO UPDATE of the same row in the same transaction, applies both",
+     "none|ok:1:15|1:15", "none|ok:1:15|1:15", "", NOP, "COMMIT",
+     "WITH r AS (INSERT INTO {t} AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v RETURNING v) SELECT count(*) || ':' || min(v) FROM r;",
+     {"pre": f"BEGIN; {MRG};", "post": "COMMIT;"}),
+    ("#2094: ON CONFLICT DO UPDATE, then MERGE ... WHEN MATCHED UPDATE of the same row in the same transaction, applies both",
+     "none|ok|1:15", "none|ok|1:15", "", NOP, "COMMIT", f"{MRG} WHEN NOT MATCHED THEN INSERT VALUES (s.id, s.v);",
+     {"pre": "BEGIN; INSERT INTO {t} AS x VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = x.v + EXCLUDED.v;", "post": "COMMIT;"}),
+    # 7. a non-key upsert beside a FOR KEY SHARE. a also sets lock_timeout = 3 s, so an
+    # upsert that blocked fails within 3 s with 55P03, besides showing as "waits".
+    ("#2094: ON CONFLICT DO UPDATE of a non-key column does not wait for an open FOR KEY SHARE of the row",
+     "none|ok|1:10", "none|ok|1:10", "", f"{LK} FOR KEY SHARE;", "ROLLBACK", UPS, {"pre": LT3, "post": "COMMIT;"}),
+    ("#2094: ON CONFLICT DO UPDATE of a non-key column does not wait for an open child insert's foreign-key check",
+     "none|ok|1:10", "none|ok|1:10", "fk", "INSERT INTO {t}_c VALUES (1);", "COMMIT", UPS, {"pre": LT3, "post": "COMMIT;"}),
+    ("#2094: ON CONFLICT DO UPDATE of the key waits for an open FOR KEY SHARE of the row, and moves the row once it rolls back",
+     "waits|ok|0:-1", "waits|ok|0:-1", "", f"{LK} FOR KEY SHARE;", "ROLLBACK",
+     "INSERT INTO {t} VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET id = EXCLUDED.id + 9000;", {"pre": LT3, "post": "COMMIT;"}),
 ]
 K1LATE = [
     ("idle", "a DELETE of a parent's new version waits for a child that locked the old one while the update was open, and sits idle in its transaction"),
@@ -334,14 +464,27 @@ def _quiet(dsn, sql):
 
 
 def _fresh(dsn, t, am, kind=""):
-    """3000 rows; kind fk, fkcasc, trig, keytrig, triglog, trigupd, afterins, afterscan or part, as the shell's fresh()."""
+    """3000 rows; kind fk, fkcasc, trig, keytrig, triglog, trigupd, afterins, afterscan, part,
+    mixpart, lowerk or partk, as the shell's fresh()."""
     _quiet(dsn, f"DROP TABLE IF EXISTS {t}_c")
     _quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
     with psycopg.connect(dsn, autocommit=True) as conn:
-        if kind == "part":
+        if kind in ("part", "mixpart"):
+            # mixpart: the first partition is always heap (#2094)
             conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int) PARTITION BY RANGE (id)")
-            conn.execute(f"CREATE TABLE {t}_1 PARTITION OF {t} FOR VALUES FROM (0) TO (2000) USING {am}")
+            conn.execute(f"CREATE TABLE {t}_1 PARTITION OF {t} FOR VALUES FROM (0) TO (2000) USING {'heap' if kind == 'mixpart' else am}")
             conn.execute(f"CREATE TABLE {t}_2 PARTITION OF {t} FOR VALUES FROM (2000) TO (20000) USING {am}")
+        elif kind in ("lowerk", "partk"):
+            # a text column k = 'K' || id, with a unique index on lower(k), or a partial one on k (#2094)
+            conn.execute(f"CREATE TABLE {t} (id int PRIMARY KEY, v int, k text) USING {am}")
+            if am == "pgcolumnar":
+                conn.execute(f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
+            conn.execute(f"INSERT INTO {t} SELECT g, 0, 'K' || g FROM generate_series(1, 3000) g")
+            if kind == "lowerk":
+                conn.execute(f"CREATE UNIQUE INDEX {t}_lk ON {t} ((lower(k)))")
+            else:
+                conn.execute(f"CREATE UNIQUE INDEX {t}_pk ON {t} (k) WHERE v >= 0")
+            return
         elif kind == "nokey":
             conn.execute(f"CREATE TABLE {t} (id int, v int) USING {am}")
             if am == "pgcolumnar":
@@ -362,8 +505,13 @@ def _fresh(dsn, t, am, kind=""):
                 BEGIN INSERT INTO {t}_log VALUES (NEW.id); RETURN NEW; END $$""")
             conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION {t}_tl()")
         elif kind == "fkcasc":
-            conn.execute(f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id) ON DELETE CASCADE) USING {am}")
-            conn.execute(f"INSERT INTO {t}_c VALUES (1)")
+            # main refuses the foreign key (#2096); the shell's fresh() goes on, and so
+            # does this, so one arm's fixture cannot error every test in the module
+            try:
+                conn.execute(f"CREATE TABLE {t}_c (pid int REFERENCES {t} (id) ON DELETE CASCADE) USING {am}")
+                conn.execute(f"INSERT INTO {t}_c VALUES (1)")
+            except psycopg.Error:
+                pass
         elif kind == "trigupd":
             conn.execute(f"""CREATE FUNCTION {t}_tu() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN IF NEW.id = 1 THEN UPDATE {t} SET v = v + 1000 WHERE id = 2; END IF; RETURN NEW; END $$""")
@@ -731,7 +879,15 @@ def rl(pgc_cluster):
         _one(dsn, "CREATE EXTENSION IF NOT EXISTS pgcolumnar")
         with psycopg.connect(dsn, autocommit=True) as conn:
             conn.execute(FUNCS)
+            conn.execute(FUNCS_2094)
         r = {"prepared": _one(dsn, "SHOW max_prepared_transactions")}
+        _fresh(dsn, "fl", "pgcolumnar")
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute("BEGIN")
+            conn.execute("INSERT INTO fl VALUES (5000, 1)")
+            r["flush"] = str(conn.execute("SELECT count(*) FROM pgcolumnar.row_group "
+                                          "WHERE storage_id = pgcolumnar.get_storage_id('fl')").fetchone()[0])
+            conn.execute("ROLLBACK")
         _fresh(dsn, "pre", "pgcolumnar")
         r["groups"] = _one(dsn, "SELECT count(*) || ':' || string_agg(row_count::text, ',' ORDER BY group_number) "
                                 "FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('pre')")
@@ -766,6 +922,12 @@ def rl(pgc_cluster):
 
 def test_row_locking_premise_groups(rl, expect):
     expect.text(rl["groups"], "3:1000,1000,1000", "premise: the fixture holds 3000 rows in three row groups of 1000")
+
+
+def test_row_locking_premise_statement_flush(rl, expect):
+    # #2094: so an upsert in a later statement of the same transaction meets a flushed row
+    expect.text(rl["flush"], "4",
+                "premise: #2094: on pgcolumnar, an INSERT in an open transaction writes its row group when the statement ends, before any read")
 
 
 def test_matrix_heap_control(rl, expect):
