@@ -550,6 +550,20 @@ both "FOR UPDATE waiting for an UPDATE that moves the row to another partition f
 both "a child insert waiting for an UPDATE that moves its parent to another partition fails with 40001, not 23503" \
 	"waits|40001|0:-1" "waits|40001|0:-1" part "UPDATE %s SET id = 9001 WHERE id = 1;" COMMIT "INSERT INTO %s_c VALUES (1);"
 
+# ---- G5: a foreign key to a partitioned parent with columnar partitions -----------------
+both "G5: a child insert referencing a row of a partitioned parent with columnar partitions succeeds" \
+	"none|ok|1" "none|ok|1" part "SELECT 1;" COMMIT "INSERT INTO %s_c VALUES (2500);" "" "" \
+	"SELECT count(*)::text FROM %s_c WHERE pid = 2500"
+both "G5: a child insert waits for an open DELETE of its parent row in a columnar partition and fails with 23503 once it commits" \
+	"waits|23503|0" "waits|23503|0" part "DELETE FROM %s WHERE id = 2500;" COMMIT "INSERT INTO %s_c VALUES (2500);" "" "" \
+	"SELECT count(*)::text FROM %s_c WHERE pid = 2500"
+both "G5: a child insert waits for an open DELETE of its parent row in a columnar partition and succeeds once it rolls back" \
+	"waits|ok|1" "waits|ok|1" part "DELETE FROM %s WHERE id = 2500;" ROLLBACK "INSERT INTO %s_c VALUES (2500);" "" "" \
+	"SELECT count(*)::text FROM %s_c WHERE pid = 2500"
+both "G5: DETACH PARTITION of a columnar partition holding a referenced row fails with 23503" \
+	"none|23503|0" "none|23503|0" part "SELECT 1;" COMMIT "INSERT INTO %s_c VALUES (2500); ALTER TABLE %s DETACH PARTITION %s_2;" "" "" \
+	"SELECT count(*)::text FROM %s_c WHERE pid = 2500"
+
 # ---- an online rewrite and a row lock (B1) ----------------------------------------------
 # rw AM: b holds FOR UPDATE on row 1 after rows 2..900 were deleted; c runs the rewrite
 # and commits; a updates row 1 -> "<groups c rewrote>|<a's wait>|<a's outcome>|<row 1>"
