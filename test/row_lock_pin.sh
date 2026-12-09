@@ -230,6 +230,17 @@ followpin() {
 check "a FOR KEY SHARE that followed an open non-key UPDATE pins only the new version's group: once the UPDATE commits, compact_rewrite rewrites another group, and a DELETE of the new version waits" \
 	"$(followpin)" "a:ok:0 rw:1 del:55P03"
 
+# poll until the session holds N row tags (class 114) and waits in a hold point
+in_hold_tags() {
+	local i got
+	for i in $(seq 1 200); do
+		got="$(q "SELECT count(*) FROM pg_stat_activity a WHERE a.application_name = 'rp_$1' AND a.wait_event_type = 'Extension' AND (SELECT count(*) FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.objsubid = 114) = $2")"
+		[ "${got:-0}" -gt 0 ] && { echo yes; return; }
+		sleep 0.05
+	done
+	echo timeout
+}
+
 # poll until the session waits in a hold point (an Extension wait)
 in_hold() {
 	local i got
@@ -274,6 +285,36 @@ followbuf() {
 }
 check "a FOR KEY SHARE that followed a non-key UPDATE's new version while it was still buffered keeps a rewrite off it, and a DELETE of it waits" \
 	"$(followbuf)" "hold:yes a:ok:0 rw:0 del:55P03"
+
+# ---- the follow pins, then checks (step 5 review, B2) ------------------------------------
+# b's non-key UPDATE of rows 1..10 is open. a takes FOR KEY SHARE on row 1 and pauses at
+# the pin hold twice: before row 1's pin, then before the follow's pin on row 1's new
+# version. The premise picks the second: a holds both tags. Meanwhile b commits, rows
+# 2..10 are deleted, and compact_rewrite moves the new version. a must not keep a lock on
+# a row number the rewrite retired: it gets 40001, so its transaction ends, and a DELETE
+# of row 1 then goes through (FOLLOWNOCHECK).
+# -> "hold:<a in the follow's hold> rw:<groups rewritten> a:<a's outcome> del:<DELETE>"
+followcheck() {
+	local t="fc" h rw ao d
+	fresh "$t"
+	send b "BEGIN; UPDATE $t SET v = 5 WHERE id BETWEEN 1 AND 10;"
+	sess_sync b "fcb" >/dev/null
+	send a "\\echo <<fca>>"
+	send a "SET pgcolumnar.row_lock_hold_ms = 3000; SET pgcolumnar.row_lock_count_hold = 'pin'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	h="$(in_hold_tags a 2)"
+	send b "COMMIT;"
+	sess_sync b "fcb2" >/dev/null
+	q "DELETE FROM $t WHERE id BETWEEN 2 AND 10" >/dev/null
+	rw="$(qt "SELECT pgcolumnar.compact_rewrite('$t', 0.0)")"
+	sess_sync a "fca2" >/dev/null
+	ao="$(since a "fca")"
+	d="$(q_state "DELETE FROM $t WHERE id = 1")"
+	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync a "fca3" >/dev/null
+	echo "hold:$h rw:$rw a:$ao del:$d"
+}
+check "a FOR KEY SHARE paused between the follow's tag and its pin while the writer commits and compact_rewrite moves the new version gets 40001 at READ COMMITTED" \
+	"$(followcheck)" "hold:yes rw:1 a:40001 del:ok"
 
 # ---- lazy VACUUM needs no pin ----------------------------------------------------------
 # Rows 1..1000 are deleted and committed before a takes FOR KEY SHARE on row 2901.
