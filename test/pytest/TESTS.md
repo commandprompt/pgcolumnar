@@ -19595,7 +19595,7 @@ The READ COMMITTED claim arm gives `groups:4->4`. OffgridwithJD's case cannot ar
 
 Removal proof: the three pin-wait arms fail on `5fd0f52e` (`01aa0680` plus the arms), PG 18 release. All six fail on `208499fa` (plus the `test` hold), PG 18 release and cassert. Both harnesses with the same names and values, all six fail and the other 15 pass. The pin-wait pairs give `l:R w:L L:ok W:40P01` for the two DELETE pairs and `l:R w:L L:40001 W:40P01` for the UPDATE pair. The writer waited on the locker's tag. In the DELETE pairs the locker also returned the row as gone (`L:ok`, no row), though the row was live: the aborted writer's DELETE kind was kept (STALEKIND). The xid and follow arms give `L:ok:0 W:40P01`. The re-read arm gives `L:ok:0 bwait:1`: the locker was granted ahead of the second delete.
 
-Mutants, on `592396b0`, the PG 18 cassert build, both harnesses with the same names. The head passes all 21:
+Mutants, on `592396b0` and again on `5c31bccc` (which adds the liveness check after a retake in the follow), the PG 18 cassert build, both harnesses with the same names. The head passes all 21:
 
 | mutant | what it breaks | checks red |
 | --- | --- | --- |
@@ -19604,6 +19604,8 @@ Mutants, on `592396b0`, the PG 18 cassert build, both harnesses with the same na
 | KEEPTAGXID | the locker keeps its fresh tag across its xid wait | 1, the xid-wait arm |
 | KEEPTAGFOLLOW | the follow keeps the version's fresh tag across its xid wait | 2, the follow arm and the re-read arm |
 | NOREREAD | the follow grants at once after an aborted writer | 1, the re-read arm |
+
+The liveness check after a retake in the follow (`pgcolumnar_version_gone`) has no arm: it needs a second writer to pass its tag test and commit between the locker's wake-up and its retake, and no hold point sits there.
 
 ### Every test
 

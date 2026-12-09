@@ -119,7 +119,13 @@ takes the storage pin instead of more group pins.
   tests the tag; one that marked, tested and committed in between leaves the
   row not live at the latest snapshot. In the follow, a writer that aborted
   sends it back to read that version's marks, since another may have marked
-  it meanwhile. The earlier versions' tags stay held across the follow's
+  it meanwhile. A writer could also mark the version, pass its tag test and
+  commit while the locker held nothing; its mark then reads as no open
+  writer. So after a retake in the follow, a version whose writer committed
+  must still be live at the latest snapshot, or the delete that removed it
+  decides (`pgcolumnar_version_gone`). That check covers only the window the
+  release opens; the follow's liveness check after any pin is D2, and the
+  writer's status is read as `pgcolumnar_version_in_place` reads it (D1). The earlier versions' tags stay held across the follow's
   wait: each carries an open non-key mark, so a writer of one waits for its
   updater in the publish, or fails, before it tests the tag. SKIP LOCKED and
   NOWAIT never wait, so they release nothing.
