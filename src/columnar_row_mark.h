@@ -28,6 +28,7 @@ extern void PgColumnarRowCountFastWrite(void);
 extern void PgColumnarRowMarkCountOverflow(void);
 extern void PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid);
 extern uint64 PgColumnarRowMarkFlushCount(void);
+extern bool PgColumnarRowCountRaisedByMe(Oid relid);
 extern bool PgColumnarRowMarkLookup(uint64 storageId, uint64 rowNumber,
 									TransactionId *xid, uint8 *kind,
 									uint64 *forward);

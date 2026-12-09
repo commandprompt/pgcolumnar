@@ -561,6 +561,13 @@ typedef struct PgColumnarSlot
 	TransactionId xmin;
 
 	/*
+	 * The new version's xmax, set only by tuple_update when this transaction
+	 * holds a lock on the old row (#2095, section 6a). Invalid otherwise, and
+	 * then xmax reads 0.
+	 */
+	TransactionId xmax;
+
+	/*
 	 * #2057: the 0-based columns the index scan owning this slot can read, set
 	 * once at executor start by pgcolumnar_narrow_index_scan. `narrowed` false
 	 * means not known, and a fetch then decodes the whole prefix it is asked
@@ -760,6 +767,7 @@ pgcolumnar_slot_init(TupleTableSlot *slot)
 	cslot->snapshot = NULL;
 	cslot->rowNumber = 0;
 	cslot->xmin = InvalidTransactionId;
+	cslot->xmax = InvalidTransactionId;
 	cslot->narrowed = false;
 	cslot->wanted = NULL;
 	cslot->sparse = false;
@@ -787,6 +795,7 @@ pgcolumnar_slot_clear(TupleTableSlot *slot)
 	cslot->snapshot = NULL;
 	cslot->rowNumber = 0;
 	cslot->xmin = InvalidTransactionId;
+	cslot->xmax = InvalidTransactionId;
 	cslot->sparse = false;		/* narrowed and wanted describe the slot: kept */
 	cslot->settledStorageId = 0;
 	cslot->scanRel = NULL;		/* the gx cache describes the scan: kept */
@@ -1005,7 +1014,7 @@ pgcolumnar_slot_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 	{
 		*isnull = false;
 		return attnum == MaxTransactionIdAttributeNumber
-			? TransactionIdGetDatum(InvalidTransactionId)
+			? TransactionIdGetDatum(cslot->xmax)
 			: CommandIdGetDatum(0);
 	}
 
@@ -4019,6 +4028,16 @@ pgcolumnar_tuple_update(COLUMNAR_TUPLE_UPDATE_ARGS)
 	PgColumnarRowNumberToItemPointer(rowNumber, &slot->tts_tid);
 	slot->tts_tableOid = RelationGetRelid(rel);
 	pgcolumnar_slot_note_write(slot);
+
+	/*
+	 * Section 6a: heap_update gives the new version the old version's xmax
+	 * when a locker remains. Upsert reads xmax <> 0 for an updated row only
+	 * because ExecOnConflictUpdate locked it first.
+	 */
+	if (slot->tts_ops == &PgColumnarSlotOps &&
+		PgColumnarRowCountRaisedByMe(RelationGetRelid(rel)) &&
+		PgColumnarRowLockHeldByMe(rel, oldRowNumber))
+		((PgColumnarSlot *) slot)->xmax = GetCurrentTransactionId();
 
 	*lockmode = LockTupleExclusive;
 	*update_indexes = COLUMNAR_TU_ALL;

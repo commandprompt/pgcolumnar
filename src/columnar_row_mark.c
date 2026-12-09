@@ -632,6 +632,24 @@ row_count_recovered_scan(void)
 }
 
 /*
+ * PgColumnarRowCountRaisedByMe
+ *		Has this transaction raised relid's count, so that it may hold a row
+ *		lock there? A cheap test before a lookup of the lock itself.
+ */
+bool
+PgColumnarRowCountRaisedByMe(Oid relid)
+{
+	int			i;
+
+	if (countedOverflow)
+		return true;
+	for (i = 0; i < nCounted; i++)
+		if (countedRels[i] == relid)
+			return true;
+	return false;
+}
+
+/*
  * PgColumnarRowCountBeforeWrite
  *		A writer is about to publish a mark. Once per command: count recovered
  *		prepared transactions if no one has yet, and lower the counts of prepared

@@ -689,6 +689,40 @@ row_tag_mode(LockTupleMode mode)
 }
 
 /*
+ * PgColumnarRowLockHeldByMe
+ *		Does this transaction hold a row lock on (rel's storage, rowNumber), in
+ *		any mode? That is its tag, or the storage's gate, which a transaction
+ *		past the budget holds to commit in place of its tags (section 6a).
+ */
+bool
+PgColumnarRowLockHeldByMe(Relation rel, uint64 rowNumber)
+{
+	static const LockTupleMode modes[] = {LockTupleKeyShare, LockTupleShare,
+	LockTupleNoKeyExclusive, LockTupleExclusive};
+	uint64		storageId = PgColumnarStorageId(rel);
+	LOCKTAG		rowTag;
+	LOCKTAG		gate;
+	int			i;
+
+	SET_LOCKTAG_ADVISORY(rowTag, MyDatabaseId, (uint32) storageId,
+						 (uint32) rowNumber, PGCOLUMNAR_LOCKCLASS_ROW_TAG);
+	SET_LOCKTAG_ADVISORY(gate, MyDatabaseId, (uint32) storageId, 0,
+						 PGCOLUMNAR_LOCKCLASS_ROW_GATE);
+	for (i = 0; i < lengthof(modes); i++)
+	{
+#if PG_VERSION_NUM >= 170000
+		if (LockHeldByMe(&rowTag, row_tag_mode(modes[i]), false) ||
+			LockHeldByMe(&gate, row_tag_mode(modes[i]), false))
+#else
+		if (LockHeldByMe(&rowTag, row_tag_mode(modes[i])) ||
+			LockHeldByMe(&gate, row_tag_mode(modes[i])))
+#endif
+			return true;
+	}
+	return false;
+}
+
+/*
  * row_tag_busy
  *		A row is held in a conflicting mode and the caller may not wait: NOWAIT
  *		raises heap's 55P03, and SKIP LOCKED gets TM_WouldBlock.
