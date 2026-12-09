@@ -348,6 +348,72 @@ pinfirst() {
 check "a FOR UPDATE paused between its tag and its group pin while compact_rewrite moves the row gets 40001 at READ COMMITTED" \
 	"$(pinfirst)" "hold:yes rw:1 a:40001"
 
+# ---- a locker that waits for a rewrite holds no tag a writer waits on (#2461) ----------
+# blocked_by NAME: poll, for at most 20 s, until session NAME waits in the lock manager,
+# then name the sessions it waits for: L for a, W for b, R for c
+blocked_by() {
+	local i got
+	for i in $(seq 1 400); do
+		got="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rp_$1' AND NOT l.granted")"
+		if [ "${got:-0}" -gt 0 ]; then
+			q "SELECT coalesce(string_agg(n, ',' ORDER BY n), '-') FROM (
+			     SELECT DISTINCT CASE b.application_name WHEN 'rp_a' THEN 'L' WHEN 'rp_b' THEN 'W'
+			            WHEN 'rp_c' THEN 'R' ELSE '?' END AS n
+			       FROM pg_stat_activity s, unnest(pg_blocking_pids(s.pid)) AS bp(pid)
+			       LEFT JOIN pg_stat_activity b ON b.pid = bp.pid
+			      WHERE s.application_name = 'rp_$1') x"
+			return
+		fi
+		sleep 0.05
+	done
+	echo timeout
+}
+
+# R (c) runs compact_rewrite of row 950's group and stays open. L (a) takes a row lock on
+# row 950 and waits for R's group pin. Only then W (b) writes row 950: it waits for
+# deadlock_timeout at the rewrite's turnstile, goes on with the old row, marks it, and
+# waits in the lock manager. Then R commits. If L kept the tag it took fresh across its
+# pin wait, W waits on that tag, and once R commits L reads W's mark and waits on W:
+# one of them gets 40P01 (KEEPTAG). Given back before the wait, W's tag test passes, and
+# W waits for R only, at its flush. Once R commits, W's flush finds the group retired:
+# 40001, as the turnstile's note in columnar_metadata.c says for a writer that went on
+# before the rewrite committed. L takes its tag again and reads the marks again. W's
+# mark, if L still sees it, is waited for. W aborted, so the mark counts for nothing
+# (STALEKIND), and the row's group is retired: TM_Updated, so 40001 at READ COMMITTED
+# (section 1, B1).
+# -> "rw:<groups rewritten> l:<whom L waits for> w:<whom W waits for> L:<L> W:<W>"
+pinwait() {
+	local t="$1" lmode="$2" wsql="$3" r l w lo wo
+	fresh "$t"
+	q "DELETE FROM $t WHERE id BETWEEN 100 AND 900" >/dev/null
+	send c "\\echo <<pwc$t>>"
+	send c "BEGIN; SELECT pgcolumnar.compact_rewrite('$t', 0.0);"
+	sess_sync c "pwc2$t" >/dev/null
+	r="$(since c "pwc$t")"
+	send a "\\echo <<pwa$t>>"
+	send a "BEGIN; SELECT id FROM $t WHERE id = 950 $lmode;"
+	l="$(blocked_by a)"
+	send b "\\echo <<pwb$t>>"
+	send b "$wsql;"
+	w="$(blocked_by b)"
+	send c "COMMIT;"
+	sess_sync c "pwc3$t" >/dev/null
+	sess_sync a "pwa2$t" >/dev/null
+	sess_sync b "pwb2$t" >/dev/null
+	lo="$(since a "pwa$t")"
+	wo="$(since b "pwb$t")"
+	send a "ROLLBACK;"
+	sess_sync a "pwa3$t" >/dev/null
+	echo "rw:$r l:$l w:$w L:$lo W:$wo"
+}
+check "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag a DELETE of the row waits on: no 40P01, both get 40001 once the rewrite commits" \
+	"$(pinwait pwd "FOR UPDATE" "DELETE FROM pwd WHERE id = 950")" "rw:ok:1 l:R w:R L:40001 W:40001"
+check "a FOR KEY SHARE waiting for an open compact_rewrite's pin holds no tag a DELETE of the row waits on: no 40P01, both get 40001 once the rewrite commits" \
+	"$(pinwait pwk "FOR KEY SHARE" "DELETE FROM pwk WHERE id = 950")" "rw:ok:1 l:R w:R L:40001 W:40001"
+check "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag an UPDATE of the row waits on: no 40P01, both get 40001 once the rewrite commits" \
+	"$(pinwait pwu "FOR UPDATE" "UPDATE pwu SET v = 7 WHERE id = 950")" "rw:ok:1 l:R w:R L:40001 W:40001"
+
 # ---- READ COMMITTED: a locker whose xmin moves on (review, choice 2) --------------------
 # a takes FOR KEY SHARE on row 1 at READ COMMITTED. A non-key UPDATE of row 1 carries a
 # onto the new version and commits, and a runs another statement. Rows 2..1000 are

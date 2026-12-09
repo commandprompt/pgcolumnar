@@ -11,6 +11,7 @@ the group.
 compact_rewrite's and recluster's own pin arms, and the escalated storage's, are in
 test_row_locking.py and test_row_locking_conc.py.
 """
+import threading
 import time
 
 import psycopg
@@ -273,6 +274,57 @@ def _pin_first(dsn):
     return f"hold:{h} rw:{r} a:{got.get('a', 'no outcome')}"
 
 
+def _blocked_by(dsn, pid, names, seconds=20):
+    """poll until the backend pid waits in the lock manager -> the sessions it waits for"""
+    deadline = time.monotonic() + seconds
+    with psycopg.connect(dsn, autocommit=True) as w:
+        while time.monotonic() < deadline:
+            if w.execute("SELECT count(*) FROM pg_locks WHERE pid = %s AND NOT granted",
+                         (pid,)).fetchone()[0] > 0:
+                got = w.execute("SELECT pg_blocking_pids(%s)", (pid,)).fetchone()[0] or []
+                return ",".join(sorted({names.get(b, "?") for b in got})) or "-"
+            time.sleep(0.05)
+    return "timeout"
+
+
+def _run_into(conn, sql, got, key):
+    def go():
+        try:
+            got[key] = rl1._outcome(conn.execute(sql))
+        except psycopg.Error as exc:
+            got[key] = rl1._err(exc)
+    th = threading.Thread(target=go, daemon=True)
+    th.start()
+    return th
+
+
+def _pin_wait(dsn, t, lmode, wsql):
+    """R rewrites row 950's group and stays open, L locks row 950 and waits for R's pin,
+    W writes row 950 and waits, R commits (#2461) -> as the shell's pinwait()"""
+    _fresh(dsn, t)
+    rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 100 AND 900")
+    r = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    lc = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    wc = psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=30s")
+    got = {}
+    try:
+        rw = rl1._outcome(r.execute(f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)"))
+        names = {r.info.backend_pid: "R", lc.info.backend_pid: "L", wc.info.backend_pid: "W"}
+        lt = _run_into(lc, f"SELECT id FROM {t} WHERE id = 950 {lmode}", got, "L")
+        lw = _blocked_by(dsn, lc.info.backend_pid, names)
+        wt = _run_into(wc, wsql, got, "W")
+        ww = _blocked_by(dsn, wc.info.backend_pid, names)
+        r.commit()
+        lt.join(60)
+        wt.join(60)
+        lc.rollback()
+    finally:
+        r.close()
+        lc.close()
+        wc.close()
+    return f"rw:{rw} l:{lw} w:{ww} L:{got.get('L', 'no outcome')} W:{got.get('W', 'no outcome')}"
+
+
 def _rc_vacuum(dsn):
     t = "rv"
     _fresh(dsn, t)
@@ -315,6 +367,9 @@ def rp(pgc_cluster):
         r["vacuum"] = _vacuum_claim(dsn)
         r["pinorder"] = _pin_order(dsn)
         r["pinfirst"] = _pin_first(dsn)
+        r["pinwaitdel"] = _pin_wait(dsn, "pwd", "FOR UPDATE", "DELETE FROM pwd WHERE id = 950")
+        r["pinwaitks"] = _pin_wait(dsn, "pwk", "FOR KEY SHARE", "DELETE FROM pwk WHERE id = 950")
+        r["pinwaitupd"] = _pin_wait(dsn, "pwu", "FOR UPDATE", "UPDATE pwu SET v = 7 WHERE id = 950")
         r["rcvacuum"] = _rc_vacuum(dsn)
         r["crashes"] = str(log.read_text(errors="replace").count("terminated by signal") - crashes)
         yield r
@@ -376,6 +431,21 @@ def test_pin_order(rp, expect):
 def test_pin_first(rp, expect):
     expect.text(rp["pinfirst"], "hold:yes rw:1 a:40001",
                 "a FOR UPDATE paused between its tag and its group pin while compact_rewrite moves the row gets 40001 at READ COMMITTED")
+
+
+def test_pin_wait_for_update_delete(rp, expect):
+    expect.text(rp["pinwaitdel"], "rw:ok:1 l:R w:R L:40001 W:40001",
+                "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag a DELETE of the row waits on: no 40P01, both get 40001 once the rewrite commits")
+
+
+def test_pin_wait_key_share_delete(rp, expect):
+    expect.text(rp["pinwaitks"], "rw:ok:1 l:R w:R L:40001 W:40001",
+                "a FOR KEY SHARE waiting for an open compact_rewrite's pin holds no tag a DELETE of the row waits on: no 40P01, both get 40001 once the rewrite commits")
+
+
+def test_pin_wait_for_update_update(rp, expect):
+    expect.text(rp["pinwaitupd"], "rw:ok:1 l:R w:R L:40001 W:40001",
+                "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag an UPDATE of the row waits on: no 40P01, both get 40001 once the rewrite commits")
 
 
 def test_rc_vacuum(rp, expect):
