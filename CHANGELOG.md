@@ -17,6 +17,25 @@ true until the next version shipped.
 ## [Unreleased]
 
 ### Added
+- Row locks on a columnar table (#2095). `SELECT ... FOR UPDATE`, `FOR NO KEY
+  UPDATE`, `FOR SHARE` and `FOR KEY SHARE` work, with `NOWAIT` and `SKIP LOCKED`,
+  and give heap's conflicts and waits. Before, each raised `0A000`. So these work
+  now too:
+  - `INSERT ... ON CONFLICT DO UPDATE` of an existing row (#2094).
+  - A foreign key that refers to a columnar table, and converting a referenced
+    table to columnar (#2096). Both were refused before.
+  - BEFORE ROW triggers on `UPDATE` and `DELETE` that need the row locked
+    (#2098), such as a self-join `UPDATE ... FROM` that reaches a row twice.
+  - Logical replication of `UPDATE` and `DELETE` into a columnar table. The apply
+    worker refused them before, and the subscription stopped.
+  - A cursor declared `FOR UPDATE`, and `WHERE CURRENT OF` through it.
+
+  Row locks need `pgcolumnar` in `shared_preload_libraries`. Where the results
+  differ from heap is in `docs/limitations.md`, "Row locking". The main
+  difference: at READ COMMITTED, a lock that waited for an `UPDATE` of the row gets
+  `40001` instead of the new version (#683, #2425). The settings
+  `pgcolumnar.row_lock_marks` and `pgcolumnar.row_lock_count_entries` are new. So
+  are `pgcolumnar.row_lock_mark_usage()` and `pgcolumnar.row_lock_holder_usage()`.
 - With no access key pair, an `s3://` read can take temporary credentials from
   AWS STS with a web identity token (#2123). This is how Amazon EKS gives a pod
   an IAM role. The token file and role come from `AWS_WEB_IDENTITY_TOKEN_FILE` and

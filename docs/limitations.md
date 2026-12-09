@@ -1144,8 +1144,8 @@ lock fails with `0A000`.
   waited-for `DELETE` removed is skipped, as on heap. #2425 tracks following the
   new version.
 - **An online rewrite can move a row a later lock needs.** The rewrites are
-  `compact_rewrite`, `recluster`, `merge_small_groups`, `expire` and the
-  maintenance daemon. A row lock keeps a rewrite off the row's row group. But a
+  `compact_rewrite`, `recluster`, `merge_small_groups` and the maintenance
+  daemon. A row lock keeps a rewrite off the row's row group. But a
   lock that starts after the rewrite commits finds the row gone from its old
   place:
   - At READ COMMITTED this is a short race. A statement whose snapshot predates
@@ -1157,16 +1157,16 @@ lock fails with `0A000`.
   An `UPDATE` by the transaction that locked the row gives the new version that
   transaction's id, as on heap. So `RETURNING (xmax = 0)` after `ON CONFLICT DO
   UPDATE` tells an updated row from an inserted one, as on heap.
-- **Lock waits show as advisory locks.** `pg_locks` and `pg_stat_activity` show a
-  wait for a row lock as an `advisory` lock wait, not a `tuple` or
-  `transactionid` wait.
+- **Lock waits show as advisory locks.** A wait for a row lock shows as an
+  `advisory` lock wait in `pg_locks` and `pg_stat_activity`. On heap it shows as
+  a `tuple` or `transactionid` wait.
 
 ### Locks per transaction
 
-A transaction takes one lock per row it locks. Past `pgcolumnar.row_lock_buckets`
-row locks in one table, by default 1024, it locks the whole table in that mode
-instead. Other transactions then wait for it on any row of that table, even rows
-it did not lock. Their waits are correct but can be longer than on heap. A
+A transaction takes one lock per row it locks, up to `pgcolumnar.row_lock_buckets`
+over all the tables it locks, by default 1024. Past that, each further row lock
+locks the row's whole table in that mode instead. Other transactions then wait
+for it on any row of that table, even rows it did not lock. Their waits are correct but can be longer than on heap. A
 transaction that locks a row in a savepoint and rolls the savepoint back keeps
 that budget spent.
 
