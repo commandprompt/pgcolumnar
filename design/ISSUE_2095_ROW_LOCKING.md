@@ -729,6 +729,79 @@ READ unless the referenced table is partitioned (`ri_triggers.c`,
 4. A comment on #2425 records that its follow must cover a rewrite's move, for
    writers and lockers both, with this arm as its red test.
 
+### Step 6: the unlocked callers (proposal, for review)
+
+Each item below names the path, the measured result today, and the change.
+Results were measured on `5689adc1`, PG 18. Line numbers are in
+`src/columnar_tableam.c` at that commit.
+
+**1. Upsert after a wait.** An `INSERT ... ON CONFLICT DO UPDATE` that waited
+for an open UPDATE of the conflicting row gets 0A000 once the UPDATE commits:
+`row locking of a row this snapshot cannot see` (`:4428`). Core's
+`ExecOnConflictUpdate` locks with flags 0. After the wait, the conflicting
+row is the UPDATE's new version, and the statement's snapshot predates it.
+The row is live at the latest snapshot, so the lock is valid. Only the slot
+fill uses the caller's snapshot. Heap returns `TM_Ok` with the committed
+version. The change fills the slot at the latest snapshot when the caller's
+snapshot cannot see the row. The slot keeps a pointer to the snapshot that
+filled it (`PgColumnarSlotNoteScan`). So the fill must use a registered copy
+that lives as long as the slot needs it. The pushed copy that
+`PopActiveSnapshot` frees would leave the pointer dangling.
+
+**2. Foreign keys.** Two refusals go: `pgcolumnar_reject_fk_to_columnar`, at
+constraint creation, and `pgcolumnar_reject_set_am_to_columnar`, at
+`ALTER TABLE ... SET ACCESS METHOD`, with the helper `pgcolumnar_fk_referencing`.
+Nothing else in `src/` assumes that no foreign key refers to a columnar
+table. `fk_referencing` and `fk_self_liveness` change from checking the
+refusal to checking the constraint. The 21 foreign-key arms in `row_locking`
+and `row_locking_conc` are red today only because the refusal stops their
+setup.
+
+**3. BEFORE ROW triggers.** A plain BEFORE ROW UPDATE or DELETE trigger works
+already: its lock is on a live row. A trigger that updates its own row gives
+heap's result. One case differs. A self-join `UPDATE ... FROM` that reaches a
+row twice, on a table with a BEFORE ROW UPDATE trigger, gets 0A000: `row
+locking of a row this transaction deleted` (`:4228`). Heap updates the row
+once. `GetTupleForTrigger` expects `TM_SelfModified` there, with `cmax` the
+command that changed the row. It skips the row when that is the current
+command and raises 27000 otherwise. tuple_update already returns
+`TM_SelfModified` for this row, with `cmax` the current command. tuple_lock
+returns the same at `:4228` and at `:4299`, and takes `cmax` from the mark's
+own command id (`delete_vector_mark_cid`), so the 27000 case is exact.
+
+**4. Logical apply.** The `IsLogicalWorker()` refusal goes. The apply worker
+locks with `LockTupleExclusive` and flags 0, and retries on `TM_Updated` and
+`TM_Deleted` (`execReplication.c`, `should_refetch_tuple`). Those are the
+results tuple_lock gives. `TM_Invisible` is an ERROR there, so item 1's fill
+matters here too: the worker locks at a pushed latest snapshot, which it
+pops afterwards. `row_locking_apply` turns green.
+
+**5. The new version's xmax (section 6a).** Take a transaction that holds a
+lock on the old row: its tag, or the gate past the budget. The slot and
+`RETURNING` of its new version show its xid. Otherwise they show 0. No code for
+this exists yet: `pgcolumnar_slot_getsysattr` always answers 0. The
+`system_columns` tripwire for #2095 becomes the documented difference.
+
+**6. The moved-row race for a foreign-key check.** If step 5b's proposal holds,
+an arm pins it here. A child INSERT's check pauses at the `pin` hold point
+while a rewrite moves the parent row, and gets 40001.
+
+**Arms, red first, in both harnesses:**
+
+| arm | today | expected | mutant |
+|---|---|---|---|
+| upsert waits for an open UPDATE and applies its values (exists) | `0A000` | `waits\|ok\|1:10` | FILLCALLER: fill at the caller's snapshot |
+| the 21 foreign-key arms (exist) | setup refused | as written | KEEPREFUSAL |
+| self-join `UPDATE ... FROM` with a BEFORE ROW trigger updates the row once | `0A000` | heap's rows | SELFLOCK0A000 |
+| a trigger's own statement changed the row: 27000, as heap | to measure | heap's result | CMAXCURRENT: `cmax` the current command |
+| `row_locking_apply` (exists) | apply refused | as written | KEEPAPPLYREFUSAL |
+| xmax: upsert insert, upsert update, FOR UPDATE then UPDATE, plain UPDATE | 0 | heap's values | XMAXZERO |
+| the foreign-key moved-row race, if 5b holds | to measure | 40001 | none, a documented result |
+
+**Order of commits:** items 2 and 4 first, since they only remove refusals and
+turn existing arms green. Then 1 and 3, then 5, each with its arms and
+mutants.
+
 ## 9. What it unlocks
 
 - **#2094 upsert:** `ExecOnConflictUpdate` locks the conflicting row, then
