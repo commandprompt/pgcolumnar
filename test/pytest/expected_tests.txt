@@ -3259,4 +3259,5 @@ guard_tests 961
 # #2462 (OffgridwithJD): 10180 + 19 (test_fk_crosscheck.py, the twin of the new fk_crosscheck suite) = 10199.
 # #2462 review (jdatcmd, the moved-row arm): 10199 + 2 (test_fk_crosscheck.py, 19 -> 21) = 10201.
 # #2466 (OffgridwithJD): 10201 + 1 (test_collation_change.py, test_a_typed_table_altered_through_its_type) = 10202.
-cluster_tests 10202
+# #2464: + 11 in test_current_of.py (small plan 2, small heap/columnar 2 x 2, partitioned 2, row-level security 2, plain SELECT 1) = 10213.
+cluster_tests 10213
