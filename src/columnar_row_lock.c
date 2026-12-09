@@ -879,11 +879,13 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
  *		give back the tag and its place in the budget, wait for the pin, then
  *		take the tag again, which sets *fresh anew. The caller reads the marks
  *		only after this returns, so every grant of the tag is still followed by
- *		a read of them. fresh may be NULL: no tag to give back.
+ *		a read of them. fresh may be NULL: no tag to give back. *retook, when
+ *		not NULL, says whether the tag was given back and taken again, so a
+ *		caller that decides from less than a full read can read more.
  */
 static LockAcquireResult
 row_pin_acquire(LOCKTAG *pin, Relation rel, uint64 rowNumber, LockTupleMode mode,
-				bool mayWait, bool *fresh)
+				bool mayWait, bool *fresh, bool *retook)
 {
 	LockAcquireResult r;
 
@@ -900,25 +902,29 @@ row_pin_acquire(LOCKTAG *pin, Relation rel, uint64 rowNumber, LockTupleMode mode
 	PgColumnarRowTagRelease(rel, rowNumber, mode);
 	r = LockAcquire(pin, AccessShareLock, false, false);
 	(void) PgColumnarRowTagLock(rel, rowNumber, mode, LockWaitBlock, fresh);
+	if (retook != NULL)
+		*retook = true;
 	return r;
 }
 
 TM_Result
 PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockTupleMode mode,
-					  LockWaitPolicy waitPolicy, bool *fresh)
+					  LockWaitPolicy waitPolicy, bool *fresh, bool *retook)
 {
 	uint64		storageId = PgColumnarStorageId(rel);
 	bool		mayWait = (waitPolicy == LockWaitBlock);
 	LOCKTAG		pin;
 	LockAcquireResult r;
 
+	if (retook != NULL)
+		*retook = false;
 	PgColumnarRowCountHold(PGCOLUMNAR_COUNT_HOLD_PIN);
 
 	if (*row_lock_granted() >= (uint64) pgcolumnar_row_lock_buckets)
 	{
 		SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId, 0,
 							 PGCOLUMNAR_LOCKCLASS_STORAGE_PIN);
-		r = row_pin_acquire(&pin, rel, rowNumber, mode, mayWait, fresh);
+		r = row_pin_acquire(&pin, rel, rowNumber, mode, mayWait, fresh, retook);
 		if (r == LOCKACQUIRE_NOT_AVAIL)
 			return row_tag_busy(rel, waitPolicy);
 		return TM_Ok;
@@ -947,7 +953,7 @@ PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockTupleMode mode,
 			/* no group yet: another writer still buffers the row (B1) */
 			SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId, 0,
 								 PGCOLUMNAR_LOCKCLASS_STORAGE_PIN);
-			r = row_pin_acquire(&pin, rel, rowNumber, mode, mayWait, fresh);
+			r = row_pin_acquire(&pin, rel, rowNumber, mode, mayWait, fresh, retook);
 			if (r == LOCKACQUIRE_NOT_AVAIL)
 				return row_tag_busy(rel, waitPolicy);
 			return TM_Ok;
@@ -956,7 +962,7 @@ PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockTupleMode mode,
 
 		SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId,
 							 (uint32) groupNumber, PGCOLUMNAR_LOCKCLASS_GROUP_PIN);
-		r = row_pin_acquire(&pin, rel, rowNumber, mode, mayWait, fresh);
+		r = row_pin_acquire(&pin, rel, rowNumber, mode, mayWait, fresh, retook);
 		if (r == LOCKACQUIRE_NOT_AVAIL)
 			return row_tag_busy(rel, waitPolicy);
 		if (r == LOCKACQUIRE_OK)

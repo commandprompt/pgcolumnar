@@ -4092,6 +4092,73 @@ pgcolumnar_version_in_place(Relation rel, uint64 storageId, uint64 rowNumber,
 	return rg != NULL;
 }
 
+/*
+ * pgcolumnar_version_gone
+ *		#2461: the follow gave a version's tag back across a wait and took it
+ *		again. Before, the tag was held across the wait, so no writer could
+ *		pass its tag test meanwhile. Now one can mark the version, pass the
+ *		test and commit while the locker holds nothing, and its mark then reads
+ *		as no open writer. So after a retake, a version whose writer committed
+ *		must still be live at the latest snapshot. Not live: the result is
+ *		decided by the delete that removed it, as for the first row. Returns
+ *		true with *result set, or false when the version is live.
+ *
+ *		This covers only the window the release opens. The follow's general
+ *		liveness check after its pin is #2095's D2, and the writer's status is
+ *		read as pgcolumnar_version_in_place reads it (D1), so both change with
+ *		those fixes.
+ */
+static bool
+pgcolumnar_version_gone(Relation rel, uint64 storageId, uint64 rowNumber,
+						TransactionId writer, uint8 flags, TM_FailureData *tmfd,
+						TupleTableSlot *slot, TM_Result *result)
+{
+	NativeRowGroupMetadata *rg;
+	uint8		kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+	bool		live;
+
+	if (!TransactionIdIsValid(writer) || !TransactionIdDidCommit(writer))
+		return false;			/* only its writer can see it: no other delete */
+	if (PgColumnarRowIsBuffered(rel, rowNumber))
+		return false;
+	PushActiveSnapshot(GetLatestSnapshot());
+	live = PgColumnarReadRowByNumberCols(rel, GetActiveSnapshot(), rowNumber,
+										 slot->tts_values, slot->tts_isnull, NULL);
+	if (!live)
+	{
+		rg = PgColumnarLookupRowGroup(storageId, GetActiveSnapshot(), rowNumber);
+		if (rg != NULL)
+			kind = PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
+												 rowNumber - rg->firstRowNumber,
+												 GetActiveSnapshot());
+	}
+	PopActiveSnapshot();
+	if (live)
+		return false;
+
+	if (kind == PGCOLUMNAR_ROW_MARK_DELETE)
+	{
+		*result = TM_Deleted;
+		return true;
+	}
+	if (kind == PGCOLUMNAR_ROW_MARK_MOVE)
+	{
+		if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("tuple to be locked was already moved to another partition due to concurrent update")));
+		ItemPointerSetMovedPartitions(&tmfd->ctid);
+		*result = TM_Updated;
+		return true;
+	}
+	if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+	*result = TM_Updated;
+	return true;
+}
+
 static TM_Result
 pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 						  uint64 forward, TransactionId writer, LockTupleMode mode,
@@ -4108,6 +4175,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 	{
 		TM_Result	r;
 		bool		fresh;
+		bool		retook = false; /* #2461: the tag was given back and taken again */
 		TransactionId xwait;
 		uint8		kind;
 
@@ -4144,7 +4212,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		 * for the pin gives back this version's fresh tag and takes it again
 		 * (#2461), so it joins the list only once the pin is held.
 		 */
-		r = PgColumnarRowGroupPin(rel, forward, mode, wait_policy, &fresh);
+		r = PgColumnarRowGroupPin(rel, forward, mode, wait_policy, &fresh, &retook);
 		if (fresh)
 		{
 			if (ntaken == maxtaken)
@@ -4177,6 +4245,11 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 reread:
 		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
 		{
+			/* #2461: after a retake, a delete that committed meanwhile */
+			if (retook &&
+				pgcolumnar_version_gone(rel, storageId, row, writer, flags, tmfd,
+										slot, &result))
+				goto done;
 			result = TM_Ok;
 			goto done;
 		}
@@ -4209,6 +4282,7 @@ reread:
 				(void) PgColumnarRowTagLock(rel, row, mode, LockWaitBlock, &fresh);
 				if (fresh)
 					taken[ntaken++] = row;
+				retook = true;
 			}
 
 			/*
@@ -4331,7 +4405,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	 * step 5: pin the row's group before the reads below (D2). A wait for the
 	 * pin gives back the tag taken fresh and takes it again (#2461).
 	 */
-	result = PgColumnarRowGroupPin(rel, rowNumber, mode, wait_policy, &fresh);
+	result = PgColumnarRowGroupPin(rel, rowNumber, mode, wait_policy, &fresh,
+								   NULL);
 	if (result != TM_Ok)
 	{
 		/* SKIP LOCKED: a skipped row must not stay locked */
