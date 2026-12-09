@@ -1045,9 +1045,10 @@ psql_run "CREATE TRIGGER d_local BEFORE UPDATE ON d_jan FOR EACH ROW EXECUTE FUN
 check "a partition with a trigger of its own is refused before anything moves" \
 	"$(dep_case "$W/d3.parquet" "SELECT count(*) FROM pg_trigger WHERE tgname = 'd_local';")" "1|2BP01|$db|r|nofile"
 psql_run "DROP TRIGGER d_local ON d_jan;"
-# A foreign key REFERENCING a columnar table is refused by pgcolumnar itself (row
-# locking), so the case that can arise is one the partition holds: a foreign
-# table cannot carry it, and DROP would take it.
+# A foreign key REFERENCING the partition needs a unique index on its parent, and
+# tier_partition already refuses a parent with one (the UNIQUE arm above), so the case that
+# can arise is one the partition holds: a foreign table cannot carry it, and DROP
+# would take it.
 psql_run "CREATE TABLE d_dev (k int PRIMARY KEY) USING heap;"
 psql_run "INSERT INTO d_dev SELECT g FROM generate_series(0, 12) g;"
 psql_run "ALTER TABLE d_jan ADD CONSTRAINT d_fk FOREIGN KEY (dev) REFERENCES d_dev (k);"
