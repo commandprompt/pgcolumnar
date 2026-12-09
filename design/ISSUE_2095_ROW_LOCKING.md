@@ -414,9 +414,12 @@ say so.
 - **A backend that dies (condition 5).** A backend killed by a signal makes the
   postmaster reinitialise shared memory, so its counts go with it. A FATAL
   exit still aborts its transaction in ShutdownPostgres, so the ABORT
-  callback runs after the tags are released. There is no `before_shmem_exit`
-  hook: one registered by the extension would run first, while the tags are
-  still held, and lower the count too early.
+  callback runs. The COMMIT and ABORT callbacks run after the transaction has
+  ended in the procarray and before its locks are released. The count drops
+  while the tags are still held, then, but only once they no longer matter.
+  There is no `before_shmem_exit` hook: one registered by the extension would
+  run while the transaction is still in progress, and lower the count too
+  early.
 - **The pointer and the capture (point 1).** The writer publishes its mark in
   one hold and sets the pointer in a second. In that second hold it reads the
   count again, and captures the old row's holders only if it is non-zero now.

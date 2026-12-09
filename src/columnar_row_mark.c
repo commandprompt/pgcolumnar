@@ -144,10 +144,15 @@ static bool countedOverflow = false;
 
 /*
  * No exit hook lowers the count: a backend that exits inside a transaction
- * aborts it in ShutdownPostgres, and the ABORT callback lowers it then, after
- * the tags are released. A before_shmem_exit hook registered here would run
- * first, while the tags are still held.
+ * aborts it in ShutdownPostgres, and the ABORT callback lowers it then. The
+ * COMMIT and ABORT callbacks run after ProcArrayEndTransaction and before the
+ * locks are released, so the count drops while the tags are still held but
+ * only once the transaction has ended: a writer that reads the count then
+ * waits a moment for a lock no longer in force. A before_shmem_exit hook
+ * registered here would run while the transaction is still in progress.
  */
+
+static bool row_count_sweep_ended(void);
 
 /* the command whose writes last swept the prepared slots */
 static LocalTransactionId sweptLxid = InvalidLocalTransactionId;
@@ -481,6 +486,21 @@ row_count_prepare(void)
 	}
 	xid = GetTopTransactionId();	/* PrepareTransaction assigned it first */
 
+	/*
+	 * Every slot used: sweep the slots of prepared transactions that have
+	 * ended, and look again (review 4d, should-fix 3). Only a writer swept
+	 * before, so prepared lockers with no writer between them filled the
+	 * slots, and the last one's count stayed raised until a restart.
+	 */
+	LWLockAcquire(RowMarks->lock, LW_SHARED);
+	for (i = 0; i < RowMarks->maxPrepared && slot == NULL; i++)
+		if (!TransactionIdIsValid(RowMarks->prepared[i].xid))
+			slot = &RowMarks->prepared[i];
+	LWLockRelease(RowMarks->lock);
+	if (slot == NULL && row_count_sweep_ended())
+		elog(DEBUG1, "columnar: PREPARE swept the slots of ended prepared transactions");
+
+	slot = NULL;
 	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
 	for (i = 0; i < RowMarks->maxPrepared && slot == NULL; i++)
 		if (!TransactionIdIsValid(RowMarks->prepared[i].xid))
@@ -613,17 +633,13 @@ row_count_recovered_scan(void)
  * PgColumnarRowCountBeforeWrite
  *		A writer is about to publish a mark. Once per command: count recovered
  *		prepared transactions if no one has yet, and lower the counts of prepared
- *		transactions that have ended. Each xid is tested outside the mark lock
- *		(PREPINPROGRESS); only the lowering takes it, in a short hold.
+ *		transactions that have ended.
  */
 void
 PgColumnarRowCountBeforeWrite(void)
 {
-	TransactionId ended[64];
-	int			nended = 0;
 	bool		scanned;
 	int			nprep;
-	int			i;
 
 	if (RowMarks == NULL)
 		return;
@@ -638,8 +654,23 @@ PgColumnarRowCountBeforeWrite(void)
 	LWLockRelease(RowMarks->lock);
 	if (!scanned)
 		row_count_recovered_scan();
-	if (nprep == 0)
-		return;
+	if (nprep > 0)
+		(void) row_count_sweep_ended();
+}
+
+/*
+ * row_count_sweep_ended
+ *		Lower the counts of prepared transactions whose xid has ended. Each xid
+ *		is tested outside the mark lock (PREPINPROGRESS); only the lowering takes
+ *		it, in a short hold. Returns true if it freed a slot.
+ */
+static bool
+row_count_sweep_ended(void)
+{
+	TransactionId ended[64];
+	int			nended = 0;
+	int			nfreed = 0;
+	int			i;
 
 	{
 		TransactionId *xids = palloc(sizeof(TransactionId) * RowMarks->maxPrepared);
@@ -656,7 +687,7 @@ PgColumnarRowCountBeforeWrite(void)
 		pfree(xids);
 	}
 	if (nended == 0)
-		return;
+		return false;
 
 	LWLockAcquire(RowMarks->lock, LW_EXCLUSIVE);
 	for (i = 0; i < RowMarks->maxPrepared; i++)
@@ -667,10 +698,12 @@ PgColumnarRowCountBeforeWrite(void)
 			if (TransactionIdEquals(RowMarks->prepared[i].xid, ended[j]))
 			{
 				row_count_release_slot_locked(&RowMarks->prepared[i]);
+				nfreed++;
 				break;
 			}
 	}
 	LWLockRelease(RowMarks->lock);
+	return nfreed > 0;
 }
 
 /* a writer wrote a row without the tag test */
