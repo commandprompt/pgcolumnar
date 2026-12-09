@@ -230,6 +230,40 @@ followpin() {
 check "a FOR KEY SHARE that followed an open non-key UPDATE still makes a DELETE of the new version wait after the UPDATE commits and compact_rewrite runs" \
 	"$(followpin)" "a:ok:0 del:55P03"
 
+# The same while b's new versions are still in b's buffer, so no snapshot shows their
+# group: c holds FOR KEY SHARE on row 3000, so b's UPDATE captures holders, and b pauses
+# for pgcolumnar.row_lock_hold_ms in the capture, after its pointer. a follows the
+# pointer to row 1's buffered new version and takes the storage pin. The table has no
+# index, so b pauses nowhere else (NOFALLBACK).
+# -> "hold:<b paused> a:<a's lock> rw:<groups rewritten> del:<DELETE>"
+followbuf() {
+	local t="fb" h ao rw d
+	psql_run "DROP TABLE IF EXISTS $t CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $t (id int, v int) USING pgcolumnar;" >/dev/null
+	psql_run "SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000); INSERT INTO $t SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
+	send c "BEGIN; SELECT v FROM $t WHERE id = 3000 FOR KEY SHARE;"
+	sess_sync c "fbc" >/dev/null
+	send b "SET pgcolumnar.row_lock_hold_ms = 3000; BEGIN; UPDATE $t SET v = 5 WHERE id IN (1, 2);"
+	h="$(in_hold b)"
+	send a "\\echo <<fba>>"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	sess_sync a "fba2" >/dev/null
+	ao="$(since a "fba")"
+	sess_sync b "fbb" >/dev/null
+	send b "COMMIT; RESET pgcolumnar.row_lock_hold_ms;"
+	sess_sync b "fbb2" >/dev/null
+	send c "ROLLBACK;"
+	sess_sync c "fbc2" >/dev/null
+	q "DELETE FROM $t WHERE id = 2" >/dev/null
+	rw="$(qt "SELECT pgcolumnar.compact_rewrite('$t', 0.0)")"
+	d="$(q_state "DELETE FROM $t WHERE id = 1")"
+	send a "ROLLBACK;"
+	sess_sync a "fba3" >/dev/null
+	echo "hold:$h a:$ao rw:$rw del:$d"
+}
+check "a FOR KEY SHARE that followed a non-key UPDATE's new version while it was still buffered keeps a rewrite off it, and a DELETE of it waits" \
+	"$(followbuf)" "hold:yes a:ok:0 rw:0 del:55P03"
+
 # ---- lazy VACUUM needs no pin ----------------------------------------------------------
 # Rows 1..1000 are deleted and committed before a takes FOR KEY SHARE on row 2901.
 # VACUUM retires the fully deleted group, and a's lock still makes a DELETE wait.

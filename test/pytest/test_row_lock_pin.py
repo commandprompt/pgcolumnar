@@ -162,6 +162,40 @@ def _follow_pin(dsn):
     return f"a:{ao} del:{d}"
 
 
+def _follow_buffered(dsn):
+    t = "fb"
+    rl1._quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
+    rl1._one(dsn, f"CREATE TABLE {t} (id int, v int) USING pgcolumnar")
+    rl1._one(dsn, f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
+    rl1._one(dsn, f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 3000) g")
+    c = _held(dsn, f"SELECT v FROM {t} WHERE id = 3000 FOR KEY SHARE")
+    b = psycopg.connect(dsn, autocommit=True)
+    a = psycopg.connect(dsn)
+    got = {}
+    try:
+        b.execute("SET statement_timeout = '30s'")
+        b.execute("SET pgcolumnar.row_lock_hold_ms = 3000")
+        b.execute("BEGIN")
+        th = rl1._run_a(b, f"UPDATE {t} SET v = 5 WHERE id IN (1, 2)", got)
+        h = _in_hold(dsn, b.info.backend_pid)
+        try:
+            ao = rl1._outcome(a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE"))
+        except psycopg.Error as exc:
+            ao = rl1._err(exc)
+        th.join(60)
+        b.execute("COMMIT")
+        c.rollback()
+        rl1._one(dsn, f"DELETE FROM {t} WHERE id = 2")
+        rw = _q(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+        d = _state(dsn, f"DELETE FROM {t} WHERE id = 1")
+        a.rollback()
+    finally:
+        a.close()
+        b.close()
+        c.close()
+    return f"hold:{h} a:{ao} rw:{rw} del:{d}"
+
+
 def _vacuum_claim(dsn):
     t = "vc"
     _fresh(dsn, t)
@@ -277,6 +311,7 @@ def rp(pgc_cluster):
         r["expire"] = _expire_lock(dsn)
         r["record"] = _record(dsn)
         r["followpin"] = _follow_pin(dsn)
+        r["followbuf"] = _follow_buffered(dsn)
         r["vacuum"] = _vacuum_claim(dsn)
         r["pinorder"] = _pin_order(dsn)
         r["pinfirst"] = _pin_first(dsn)
@@ -321,6 +356,11 @@ def test_rewrite_skips_a_live_record(rp, expect):
 def test_follow_pins_the_new_version(rp, expect):
     expect.text(rp["followpin"], "a:ok:0 del:55P03",
                 "a FOR KEY SHARE that followed an open non-key UPDATE still makes a DELETE of the new version wait after the UPDATE commits and compact_rewrite runs")
+
+
+def test_follow_pins_a_buffered_version(rp, expect):
+    expect.text(rp["followbuf"], "hold:yes a:ok:0 rw:0 del:55P03",
+                "a FOR KEY SHARE that followed a non-key UPDATE's new version while it was still buffered keeps a rewrite off it, and a DELETE of it waits")
 
 
 def test_vacuum_claim(rp, expect):
