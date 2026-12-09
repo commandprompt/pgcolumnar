@@ -3261,4 +3261,5 @@ guard_tests 961
 # restated by jdatcmd onto a9dc962b: 10201 + 318 (this branch's tests) = 10519.
 # #2095 step 5 review D1, D2: + 5 (test_row_lock_pin.py) = 10524.
 # #2461 (OffgridwithJD): 10524 + 6 (test_row_lock_pin.py) = 10530.
-cluster_tests 10530
+# #2461, after the merge of D2: 10530 + 1 (test_row_lock_pin.py, the writer-first pin-wait arm) = 10531.
+cluster_tests 10531

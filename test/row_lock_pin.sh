@@ -590,6 +590,46 @@ check "a FOR KEY SHARE waiting for an open compact_rewrite's pin holds no tag a 
 check "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag an UPDATE of the row waits on: no 40P01, both get 40001 once the rewrite commits" \
 	"$(pinwait pwu "FOR UPDATE" "UPDATE pwu SET v = 7 WHERE id = 950")" "rw:ok:1 l:R w:R L:40001 W:40001"
 
+# The same with the writer first. a holds FOR KEY SHARE on row 2000, so a writer tests
+# the row's tag (step 4d). b deletes row 950 and pauses at the test hold, its mark
+# published and its tag test still to come. c's compact_rewrite then rewrites row 950's
+# group and stays open, and a locks row 950 FOR UPDATE and waits for c's pin. When b's
+# pause ends it must not wait for a, which came after it and holds nothing it has a
+# right to: if a kept the tag across its pin wait, b waits on a (KEEPTAGPIN). Given
+# back, b waits for c only.
+# -> "hold:<b paused> rw:<c's rewrite> l:<whom a waits for> w:<whom b waits for> L:<a> W:<b>"
+pinwaitfirst() {
+	local t="pwf" h r l w lo wo
+	fresh "$t"
+	q "DELETE FROM $t WHERE id BETWEEN 100 AND 900" >/dev/null
+	send a "BEGIN; SELECT v FROM $t WHERE id = 2000 FOR KEY SHARE;"
+	sess_sync a "pwfa0" >/dev/null
+	send b "\\echo <<pwfb>>"
+	send b "SET pgcolumnar.row_lock_hold_ms = 6000; SET pgcolumnar.row_lock_count_hold = 'test'; DELETE FROM $t WHERE id = 950;"
+	h="$(in_hold b)"
+	send c "\\echo <<pwfc>>"
+	send c "BEGIN; SELECT pgcolumnar.compact_rewrite('$t', 0.0);"
+	sess_sync c "pwfc2" >/dev/null
+	r="$(since c "pwfc")"
+	send a "\\echo <<pwfa>>"
+	send a "SELECT id FROM $t WHERE id = 950 FOR UPDATE;"
+	l="$(blocked_by a)"
+	w="$(blocked_by b)"
+	send c "COMMIT;"
+	sess_sync c "pwfc3" >/dev/null
+	sess_sync b "pwfb2" >/dev/null
+	sess_sync a "pwfa2" >/dev/null
+	lo="$(since a "pwfa")"
+	wo="$(since b "pwfb")"
+	send a "ROLLBACK;"
+	sess_sync a "pwfa3" >/dev/null
+	send b "RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync b "pwfb3" >/dev/null
+	echo "hold:$h rw:$r l:$l w:$w L:$lo W:$wo"
+}
+check "a writer paused between its publish and its tag test waits for the rewrite, not for a FOR UPDATE that came later and waits for the rewrite's pin" \
+	"$(pinwaitfirst)" "hold:yes rw:ok:1 l:R w:R L:40001 W:40001"
+
 # ---- a locker that waits on a writer's xid holds no tag the writer waits on (#2461) ----
 # a holds FOR KEY SHARE on row 2, so a writer of the table tests the row's tag (step 4d).
 # b deletes row 1 and pauses for pgcolumnar.row_lock_hold_ms at the test hold: its mark is

@@ -498,6 +498,39 @@ def _pin_wait(dsn, t, lmode, wsql):
     return f"rw:{rw} l:{lw} w:{ww} L:{got.get('L', 'no outcome')} W:{got.get('W', 'no outcome')}"
 
 
+def _pin_wait_first(dsn):
+    """b's DELETE of row 950 pauses between publish and tag test, c rewrites the group,
+    a locks row 950 and waits for c's pin (#2461) -> as the shell's pinwaitfirst()"""
+    t = "pwf"
+    _fresh(dsn, t)
+    rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 100 AND 900")
+    a = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    b = psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=30s")
+    c = psycopg.connect(dsn, options="-c statement_timeout=30s")
+    got = {}
+    try:
+        a.execute(f"SELECT v FROM {t} WHERE id = 2000 FOR KEY SHARE").fetchall()
+        names = {a.info.backend_pid: "L", b.info.backend_pid: "W", c.info.backend_pid: "R"}
+        b.execute("SET pgcolumnar.row_lock_hold_ms = 6000")
+        b.execute("SET pgcolumnar.row_lock_count_hold = 'test'")
+        bt = _run_into(b, f"DELETE FROM {t} WHERE id = 950", got, "W")
+        h = _in_hold(dsn, b.info.backend_pid)
+        rw = rl1._outcome(c.execute(f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)"))
+        at = _run_into(a, f"SELECT id FROM {t} WHERE id = 950 FOR UPDATE", got, "L")
+        lw = _blocked_by(dsn, a.info.backend_pid, names)
+        ww = _blocked_by(dsn, b.info.backend_pid, names)
+        c.commit()
+        bt.join(60)
+        at.join(60)
+        a.rollback()
+    finally:
+        a.close()
+        b.close()
+        c.close()
+    return (f"hold:{h} rw:{rw} l:{lw} w:{ww} L:{got.get('L', 'no outcome')} "
+            f"W:{got.get('W', 'no outcome')}")
+
+
 def _blocked_by_who(dsn, pid, names):
     """the sessions the backend pid waits for now, by name, or -"""
     with psycopg.connect(dsn, autocommit=True) as w:
@@ -687,6 +720,7 @@ def rp(pgc_cluster):
         r["pinwaitdel"] = _pin_wait(dsn, "pwd", "FOR UPDATE", "DELETE FROM pwd WHERE id = 950")
         r["pinwaitks"] = _pin_wait(dsn, "pwk", "FOR KEY SHARE", "DELETE FROM pwk WHERE id = 950")
         r["pinwaitupd"] = _pin_wait(dsn, "pwu", "FOR UPDATE", "UPDATE pwu SET v = 7 WHERE id = 950")
+        r["pinwaitfirst"] = _pin_wait_first(dsn)
         r["xidwait"] = _xid_wait(dsn)
         r["followxid"] = _follow_xid(dsn)
         r["followreread"] = _follow_reread(dsn)
@@ -802,6 +836,11 @@ def test_pin_wait_key_share_delete(rp, expect):
 def test_pin_wait_for_update_update(rp, expect):
     expect.text(rp["pinwaitupd"], "rw:ok:1 l:R w:R L:40001 W:40001",
                 "a FOR UPDATE waiting for an open compact_rewrite's pin holds no tag an UPDATE of the row waits on: no 40P01, both get 40001 once the rewrite commits")
+
+
+def test_pin_wait_writer_first(rp, expect):
+    expect.text(rp["pinwaitfirst"], "hold:yes rw:ok:1 l:R w:R L:40001 W:40001",
+                "a writer paused between its publish and its tag test waits for the rewrite, not for a FOR UPDATE that came later and waits for the rewrite's pin")
 
 
 def test_xid_wait(rp, expect):
