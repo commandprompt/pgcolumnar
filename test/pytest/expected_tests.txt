@@ -3256,4 +3256,5 @@ guard_tests 961
 # restated by jdatcmd onto 92ea3a5f: 10157 + 23 (this branch's tests) = 10180.
 # restated by jdatcmd onto 83a6d93c: 10180 + 0 (this branch's tests) = 10180.
 # restated by jdatcmd onto 7d17e877: 10180 + 0 (this branch's tests) = 10180.
-cluster_tests 10180
+# #2462 (OffgridwithJD): 10180 + 19 (test_fk_crosscheck.py, the twin of the new fk_crosscheck suite) = 10199.
+cluster_tests 10199
