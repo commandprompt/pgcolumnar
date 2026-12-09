@@ -152,14 +152,14 @@ def _follow_pin(dsn):
         except psycopg.Error as exc:
             ao = rl1._err(exc)
         b.commit()
-        rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 10")
-        _q(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+        rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 10 OR id BETWEEN 2001 AND 2900")
+        rw = _q(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
         d = _state(dsn, f"DELETE FROM {t} WHERE id = 1")
         a.rollback()
     finally:
         a.close()
         b.close()
-    return f"a:{ao} del:{d}"
+    return f"a:{ao} rw:{rw} del:{d}"
 
 
 def _follow_buffered(dsn):

@@ -210,7 +210,7 @@ check "compact_rewrite skips the row group of a row whose carried record names a
 # stand: a DELETE of row 1 waits for a (FOLLOWNOPIN).
 # -> "a:<a's lock> del:<DELETE>"
 followpin() {
-	local t="fp" ao d
+	local t="fp" ao rw d
 	fresh "$t"
 	send b "BEGIN; UPDATE $t SET v = 5 WHERE id BETWEEN 1 AND 10;"
 	sess_sync b "fpb" >/dev/null
@@ -220,15 +220,26 @@ followpin() {
 	ao="$(since a "fpa")"
 	send b "COMMIT;"
 	sess_sync b "fpb2" >/dev/null
-	q "DELETE FROM $t WHERE id BETWEEN 2 AND 10" >/dev/null
-	qt "SELECT pgcolumnar.compact_rewrite('$t', 0.0)" >/dev/null
+	q "DELETE FROM $t WHERE id BETWEEN 2 AND 10 OR id BETWEEN 2001 AND 2900" >/dev/null
+	rw="$(qt "SELECT pgcolumnar.compact_rewrite('$t', 0.0)")"
 	d="$(q_state "DELETE FROM $t WHERE id = 1")"
 	send a "ROLLBACK;"
 	sess_sync a "fpa3" >/dev/null
-	echo "a:$ao del:$d"
+	echo "a:$ao rw:$rw del:$d"
 }
 check "a FOR KEY SHARE that followed an open non-key UPDATE still makes a DELETE of the new version wait after the UPDATE commits and compact_rewrite runs" \
 	"$(followpin)" "a:ok:0 del:55P03"
+
+# poll until the session waits in a hold point (an Extension wait)
+in_hold() {
+	local i got
+	for i in $(seq 1 200); do
+		got="$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rp_$1' AND wait_event_type = 'Extension'")"
+		[ "${got:-0}" -gt 0 ] && { echo yes; return; }
+		sleep 0.05
+	done
+	echo timeout
+}
 
 # The same while b's new versions are still in b's buffer, so no snapshot shows their
 # group: c holds FOR KEY SHARE on row 3000, so b's UPDATE captures holders, and b pauses
@@ -320,15 +331,6 @@ check "a FOR UPDATE by a writer that a waiting compact_rewrite waits for goes th
 # retired, and gets 40001 at READ COMMITTED. A locker that read the row before its pin
 # would return it as locked though the rewrite moved it (CHECKBEFOREPIN).
 # -> "hold:<a paused> rw:<groups rewritten> a:<a's outcome>"
-in_hold() {
-	local i got
-	for i in $(seq 1 200); do
-		got="$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rp_$1' AND wait_event_type = 'Extension'")"
-		[ "${got:-0}" -gt 0 ] && { echo yes; return; }
-		sleep 0.05
-	done
-	echo timeout
-}
 pinfirst() {
 	local t="pf" h r o
 	fresh "$t"
