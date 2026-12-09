@@ -348,6 +348,109 @@ followtwo() {
 check "a FOR KEY SHARE that follows two non-key UPDATEs, the first committed during its hold and the second still open, is granted" \
 	"$(followtwo)" "hold:yes a:ok:0"
 
+# ---- the follow checks the version is still live (step 5 review, D2) -------------------
+# poll until the session holds N row tags (class 114) and M group pins (class 116) and
+# waits in a hold point. With one tag and one pin, a locker is at the follow's catalog
+# read (forward == 0), past its first row's pin and before it tags the new version.
+in_hold_pins() {
+	local i got
+	for i in $(seq 1 300); do
+		got="$(q "SELECT count(*) FROM pg_stat_activity a WHERE a.application_name = 'rp_$1' AND a.wait_event_type = 'Extension' AND (SELECT count(*) FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.objsubid = 114) = $2 AND (SELECT count(*) FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.objsubid = 116) = $3")"
+		[ "${got:-0}" -gt 0 ] && { echo yes; return; }
+		sleep 0.05
+	done
+	echo timeout
+}
+
+# b's non-key UPDATE of rows 1..10 is open, and a read inside b flushes its marks, so the
+# follow finds row 1's new version through the catalog. a locks row 1 (FOR KEY SHARE, or
+# a child INSERT's foreign-key check) and pauses at the follow's catalog read, before it
+# tags the new version. b commits. Another session then deletes the new version, or
+# changes its key, and commits. a must not be granted a row a committed statement removed
+# (FOLLOWNOLIVE). Heap cannot reach this order: its locker locks the new version at once,
+# so the DELETE waits. The values are heap's once the row is gone: no row for FOR KEY
+# SHARE, 23503 for the child. A changed key is TM_Updated, which READ COMMITTED gives as
+# 40001 by design (section 1, #2425).
+# -> "hold:<a at the follow's catalog read> x:<the other statement> a:<a's outcome>
+#     [orphans:<child rows without a parent>]"
+followgone() {
+	local t="$1" fk="$2" xsql="$3" h x ao o=""
+	fresh "$t"
+	[ "$fk" = fk ] && psql_run "CREATE TABLE ${t}_c (pid int REFERENCES $t (id));" >/dev/null
+	send b "BEGIN; UPDATE $t SET v = 5 WHERE id BETWEEN 1 AND 10; SELECT count(*) FROM $t;"
+	sess_sync b "${t}b" >/dev/null
+	send a "\\echo <<${t}a>>"
+	if [ "$fk" = fk ]; then
+		send a "SET pgcolumnar.row_lock_hold_ms = 4000; INSERT INTO ${t}_c VALUES (1);"
+	else
+		send a "SET pgcolumnar.row_lock_hold_ms = 4000; BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	fi
+	h="$(in_hold_pins a 1 1)"
+	send b "COMMIT;"
+	sess_sync b "${t}b2" >/dev/null
+	x="$(qt "$(printf "$xsql" "$t")")"
+	sess_sync a "${t}a2" >/dev/null
+	ao="$(since a "${t}a")"
+	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms;"
+	sess_sync a "${t}a3" >/dev/null
+	[ "$fk" = fk ] && o=" orphans:$(q "SELECT count(*) FROM ${t}_c c WHERE NOT EXISTS (SELECT 1 FROM $t p WHERE p.id = c.pid)")"
+	echo "hold:$h x:$x a:$ao$o"
+}
+check "a FOR KEY SHARE paused before the follow tags the new version returns no row when a committed DELETE removed that version meanwhile" \
+	"$(followgone fgd plain "DELETE FROM %s WHERE id = 1 RETURNING 'ok'")" "hold:yes x:ok a:ok"
+check "a child INSERT whose foreign-key check paused before the follow tags the new version fails with 23503 when a committed DELETE removed that version meanwhile" \
+	"$(followgone fgf fk "DELETE FROM %s WHERE id = 1 RETURNING 'ok'")" "hold:yes x:ok a:23503 orphans:0"
+check "a child INSERT whose foreign-key check paused before the follow tags the new version fails with 40001 when a committed UPDATE changed that version's key meanwhile" \
+	"$(followgone fgk fk "UPDATE %s SET id = -1 WHERE id = 1 RETURNING 'ok'")" "hold:yes x:ok a:40001 orphans:0"
+
+# ---- a writer between its clog commit and leaving the procarray (step 5 review, D1) -----
+# With synchronous_standby_names naming a standby that never connects, b's COMMIT of a
+# non-key UPDATE of rows 1..10 waits for it. Its commit is in the clog, but the latest
+# snapshot still counts b as running. a locks row 1 (FOR KEY SHARE, or a child INSERT's
+# foreign-key check) and follows to b's new version: b is still in progress, so the
+# version is in place, and a is granted, as on heap (INPROGRESSLAST). Every other
+# session commits locally, and the settings are reset before the arm ends.
+# -> "sync:<b waits for the standby> a:<a's outcome>"
+syncwait() {
+	local t="$1" fk="$2" i w ao
+	fresh "$t"
+	[ "$fk" = fk ] && psql_run "CREATE TABLE ${t}_c (pid int REFERENCES $t (id));" >/dev/null
+	q "ALTER SYSTEM SET synchronous_commit = 'local'" >/dev/null
+	q "ALTER SYSTEM SET synchronous_standby_names = 'pgc_nosuch'" >/dev/null
+	q "SELECT pg_reload_conf()" >/dev/null
+	for i in $(seq 1 100); do
+		[ "$(q "SHOW synchronous_standby_names")" = pgc_nosuch ] && break
+		sleep 0.05
+	done
+	send b "SET synchronous_commit = on; BEGIN; UPDATE $t SET v = 5 WHERE id BETWEEN 1 AND 10; COMMIT;"
+	w=timeout
+	for i in $(seq 1 200); do
+		[ "$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rp_b' AND wait_event = 'SyncRep'")" = 1 ] && { w=yes; break; }
+		sleep 0.05
+	done
+	send a "\\echo <<${t}a>>"
+	if [ "$fk" = fk ]; then
+		send a "SET synchronous_commit = local; INSERT INTO ${t}_c VALUES (1);"
+	else
+		send a "SET synchronous_commit = local; BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	fi
+	sess_sync a "${t}a2" >/dev/null
+	ao="$(since a "${t}a")"
+	send a "ROLLBACK; RESET synchronous_commit;"
+	sess_sync a "${t}a3" >/dev/null
+	q "ALTER SYSTEM RESET synchronous_standby_names" >/dev/null
+	q "ALTER SYSTEM RESET synchronous_commit" >/dev/null
+	q "SELECT pg_reload_conf()" >/dev/null
+	sess_sync b "${t}b" >/dev/null
+	send b "RESET synchronous_commit;"
+	sess_sync b "${t}b2" >/dev/null
+	echo "sync:$w a:$ao"
+}
+check "a FOR KEY SHARE that follows a non-key UPDATE whose COMMIT waits for a synchronous standby is granted, as on heap" \
+	"$(syncwait swp plain)" "sync:yes a:ok:0"
+check "a child INSERT whose foreign-key check follows a non-key UPDATE whose COMMIT waits for a synchronous standby succeeds, as on heap" \
+	"$(syncwait swf fk)" "sync:yes a:ok"
+
 # ---- lazy VACUUM needs no pin ----------------------------------------------------------
 # Rows 1..1000 are deleted and committed before a takes FOR KEY SHARE on row 2901.
 # VACUUM retires the fully deleted group, and a's lock still makes a DELETE wait.
