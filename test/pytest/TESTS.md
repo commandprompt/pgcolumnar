@@ -19487,31 +19487,33 @@ Two premises guard the setup (#2095 review N1 and N2). The subscriber must allow
 
 ## 445. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock
 
-The twin of `test/row_lock_count.sh`, with the same 17 check names (#2095 step 4d). A writer of a table that no transaction holds a row lock on skips the tag test, the wait for carried holders and the capture. It still writes its forward pointer and its `row_forward` rows. The count must never read 0 while a holder exists, and these arms pin each way it could. It runs on a private cluster with `pgcolumnar.row_lock_count_entries = 4` and prepared transactions, and restarts the server once.
+The twin of `test/row_lock_count.sh`, with the same 19 check names (#2095 step 4d and its review). A writer of a table that no transaction holds a row lock on skips the tag test, the wait for carried holders and the capture. It still writes its forward pointer and its `row_forward` rows. The count must never read 0 while a holder exists, and these arms pin each way it could. It runs on a private cluster with `pgcolumnar.row_lock_count_entries = 4` and prepared transactions, and restarts the server once.
 
 The fast-path arms read `fast_writes` from `pgcolumnar.row_lock_holder_usage()` around one statement. A writer of an unlocked table writes every row on the fast path. While a FOR KEY SHARE is held on another row it writes none, and once that ends, every row again. A second UPDATE in the same transaction is fast too, because writers never raise the count. Two writers of one table cannot both be open: the delete vector's lock serializes them, on main too. The parity arm is OffgridwithJD's E1. A FOR KEY SHARE of a row an open transaction updated without changing its key neither waits nor fails, as on heap. Once the writer commits, a DELETE of the row waits for the locker, because the lock reached the new version.
 
-The other arms cover a prepared locker, before and after a restart, a savepoint, and more tables than the count holds. Three race arms use `pgcolumnar.row_lock_count_hold`, which pauses one session for `pgcolumnar.row_lock_hold_ms` at a named point. The locker pauses after its tag, or the writer before its publish hold, or between publish and pointer. The other session runs inside that window.
+The other arms cover a prepared locker, before and after a restart, and more prepared lockers than there are slots. They cover a savepoint rolled back or released, and more tables than the count holds. Three race arms use `pgcolumnar.row_lock_count_hold`, which pauses one session for `pgcolumnar.row_lock_hold_ms` at a named point. The locker pauses after its tag, or the writer before its publish hold, or between publish and pointer. The other session runs inside that window.
 
 Removal proof: on step 4 `0361eade`, PG 18, both harnesses with the same names, the first 13 arms gave 5 passed and 8 failed. Each failing check has the same value in both: the setting and the usage function do not exist. The 5 that pass hold on step 4 already. They are the prepared premise, the heap control, parity, the savepoint arm and the crash check. The race and recovered-prepared arms came later; on step 4 their setting does not exist.
 
-Mutants, on `5725b969` and `9621e17d`, the PG 18 cassert build, both harnesses with the same names. Each of the 11 turns red only the checks its ledger row names, and the head passes all 17:
+Mutants, on `d78f0b87`, the PG 18 cassert build, both harnesses with the same names. Each of the 13 turns red the checks below, and the head passes all 19:
 
 | mutant | what it breaks | checks red |
 | --- | --- | --- |
 | EARLYDEC | a savepoint's rollback lowers the whole count | 1 |
 | COUNTFULLZERO | a full count table raises nothing | 2 |
 | PREPDEC | PREPARE lowers the count | 1 |
-| NOREMOVEZERO | an entry stays at 0 | 1 |
+| NOREMOVEZERO | an entry stays at 0 | 2 |
 | LISTSUBCTX | the local list lives in the subtransaction's context | 1 |
-| WRITERCOUNTS | writers raise the count | 6 |
-| NOROWS | no pointer or `row_forward` row at count 0 | 1 |
+| WRITERCOUNTS | writers raise the count | 8 |
+| NOROWS | no pointer or `row_forward` row at count 0 | 2 |
 | NORECOVERSCAN | recovered prepared transactions are not counted | 1 |
 | COUNTAFTERREAD | the locker raises the count after its tag | 1 |
 | COUNTBEFOREPUB | the writer reads the count before its publish hold | 1 |
 | NOREREAD | the pointer hold does not read the count again | 1 |
+| EARLYDECCOMMIT | a savepoint's release lowers the whole count | 1 |
+| NOPREPSWEEP | PREPARE gives up when every slot is used, without a sweep | 1 |
 
-NOROWS first survived, because the parity arm stopped once the locker returned. It now checks that a DELETE waits once the writer commits. LISTSUBCTX is red on the cassert build, which overwrites freed memory. PREPINPROGRESS, from the design, changes only how long the LWLock is held, so no arm can see it.
+NOROWS first survived, because the parity arm stopped once the locker returned. It now checks that a DELETE waits once the writer commits. OffgridwithJD's review found two more survivors. NOREREAD survived because the pointer arm's table had a primary key. The UPDATE then paused in step 4's serialize, before it published, and never reached the window. The arm now uses a table with no index. A premise checks that the writer wrote its row on the fast path before the locker starts. EARLYDECCOMMIT survived because no arm released a savepoint. The review also found that prepared lockers with no writer between them filled the slots, and a count stayed raised until a restart. PREPARE now sweeps the ended slots when it finds none free. LISTSUBCTX is red on the cassert build, which overwrites freed memory. PREPINPROGRESS, from the design, changes only how long the LWLock is held, so no arm can see it.
 
 ### Every test
 
@@ -19524,7 +19526,9 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 | `test_parity_heap_control` | on heap, a KEY SHARE of a row an open non-key UPDATE changed is granted, and a later DELETE waits for it |
 | `test_parity` | the same on pgcolumnar |
 | `test_count_prepared` | a prepared KEY SHARE makes a DELETE wait and keeps writers slow until COMMIT PREPARED |
+| `test_prepared_cycles` | 18 prepared lockers past the 17 slots leave no count raised, so a writer is fast |
 | `test_earlydec` | a lock taken before a savepoint still counts after the savepoint rolls back |
+| `test_release_savepoint` | a lock in a released savepoint, or in a PL/pgSQL EXCEPTION block, makes a DELETE wait |
 | `test_subctx` | a lock only in a rolled-back savepoint is lowered at commit |
 | `test_overflow` | a fifth table overflows the count, and a DELETE still waits |
 | `test_removezero` | once the full table empties, a new locker gets an entry and writers are fast |
