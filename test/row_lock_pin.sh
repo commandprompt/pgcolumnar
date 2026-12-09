@@ -1,0 +1,201 @@
+#!/usr/bin/env bash
+#
+# Online rewrites and row locks (#2095 step 5, design/ISSUE_2095_ROW_LOCKING.md
+# section 7, "Step 5: pins and the carried record"). A rewrite must not move a row
+# that a running transaction holds a row lock on, nor a row whose carried record
+# still names a running KeyShare holder. merge_small_groups and expire skip such a
+# group; compact_rewrite skips a group whose moved row has a live record. Lazy VACUUM
+# takes no pin, and an arm checks why it needs none.
+#
+# compact_rewrite's and recluster's own pin arms, and the escalated storage's, are in
+# test/row_locking.sh and test/row_locking_conc.sh.
+#
+# Usage:  test/row_lock_pin.sh [PG_CONFIG]
+# Written fresh for pgColumnar. The pytest twin is test/pytest/test_row_lock_pin.py,
+# with the same check names.
+
+set -uo pipefail
+. "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
+crashes() { local n; n="$(pgc_pg "grep -c 'terminated by signal' '$PGC_LOGFILE'" 2>/dev/null | head -1)"; echo "${n:-0}"; }
+CRASHES_BEFORE="$(crashes)"
+
+psql_run "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
+
+# small3 NAME: three row groups of 100 rows, one INSERT each. Rows 1..200 are ten days
+# old and rows 201..300 are new, with a retention of one day on ts.
+small3() {
+	local t="$1"
+	psql_run "DROP TABLE IF EXISTS $t CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar;" >/dev/null
+	psql_run "SELECT pgcolumnar.set_options('$t', ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, 0, now() - interval '10 days' FROM generate_series(1, 100) g;" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, 0, now() - interval '10 days' FROM generate_series(101, 200) g;" >/dev/null
+	psql_run "INSERT INTO $t SELECT g, 0, now() FROM generate_series(201, 300) g;" >/dev/null
+	psql_run "VACUUM $t;" >/dev/null
+	return 0
+}
+# fresh NAME: 3000 rows, a primary key on id, row groups of 1000
+fresh() {
+	local t="$1"
+	psql_run "DROP TABLE IF EXISTS $t CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int) USING pgcolumnar;" >/dev/null
+	psql_run "SELECT pgcolumnar.set_options('$t', stripe_row_limit => 1000); INSERT INTO $t SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
+	return 0
+}
+groups() { q "SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('$1')"; }
+ctid() { q "SELECT ctid FROM $1 WHERE id = $2"; }
+# q_state SQL -> SQL in a transaction with a 2 s lock_timeout, rolled back: its SQLSTATE, or ok
+q_state() {
+	local out
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-qAtX -v VERBOSITY=sqlstate -c "BEGIN; SET LOCAL lock_timeout = '2s'; $1; ROLLBACK;" 2>&1)"
+	if grep -q '^ERROR:' <<<"$out"; then
+		sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p' <<<"$out" | head -1
+	else
+		echo ok
+	fi
+}
+# ---- sessions over fifos ------------------------------------------------------------
+W="$PGC_WORKDIR/rp"
+mkdir -p "$W" && chmod 777 "$W"
+declare -A SFD SPID
+sess_open() {
+	mkfifo "$W/$1.in"
+	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" \
+		-qAtX -v VERBOSITY=sqlstate <"$W/$1.in" >"$W/$1.out" 2>&1 &
+	SPID[$1]=$!
+	local fd
+	exec {fd}>"$W/$1.in"
+	SFD[$1]=$fd
+	printf '%s\n' "SET application_name = 'rp_$1'; SET statement_timeout = '30s';" >&"$fd"
+}
+send() { printf '%s\n' "$2" >&"${SFD[$1]}"; }
+seen() { grep -q "^<<$2>>\$" "$W/$1.out" 2>/dev/null; }
+sess_sync() {
+	local i
+	send "$1" "\\echo <<$2>>"
+	for i in $(seq 1 600); do
+		seen "$1" "$2" && { echo yes; return; }
+		sleep 0.1
+	done
+	echo timeout
+}
+since() {
+	local out last
+	out="$(sed -n "/^<<$2>>\$/,\$p" "$W/$1.out" | grep -v '^<<')"
+	if grep -q '^ERROR:' <<<"$out"; then
+		sed -n 's/^ERROR:[[:space:]]*\([0-9A-Z]\{5\}\).*$/\1/p' <<<"$out" | head -1
+	else
+		last="$(grep -v '^$' <<<"$out" | tail -1)"
+		if [ -n "$last" ]; then echo "ok:$last"; else echo ok; fi
+	fi
+}
+observe() {
+	local i got=""
+	for i in $(seq 1 400); do
+		seen "$1" "$2" && { echo none; return; }
+		got="$(q "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity s USING (pid)
+		           WHERE s.application_name = 'rp_$1' AND NOT l.granted")"
+		[ "${got:-0}" -gt 0 ] && { echo waits; return; }
+		sleep 0.05
+	done
+	echo timeout
+}
+sess_open a
+N=0
+
+# ---- premises: each verb does its work when no row is locked ---------------------------
+small3 pm
+check "premise: merge_small_groups merges the three small groups when no row is locked" \
+	"$(q "SELECT pgcolumnar.merge_small_groups('pm')")" "3"
+small3 pe
+check "premise: expire retires the two old groups when no row is locked" \
+	"$(q "SELECT pgcolumnar.expire('pe')")" "2"
+
+# ---- merge_small_groups and expire skip a locked row's group ---------------------------
+# a holds FOR SHARE on row 1 while merge_small_groups runs (NOGROUPPIN).
+# -> "<groups retired>|<row 1 kept or moved>|<row 201 kept or moved>"
+mergelock() {
+	local t="ms" c1 c2 r
+	small3 "$t"
+	c1="$(ctid $t 1)"; c2="$(ctid $t 201)"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR SHARE;"
+	sess_sync a "msa" >/dev/null
+	r="$(q "SELECT pgcolumnar.merge_small_groups('$t')" 2>&1)"
+	send a "ROLLBACK;"
+	sess_sync a "msb" >/dev/null
+	[ "$(ctid $t 1)" = "$c1" ] && c1=kept || c1=moved
+	[ "$(ctid $t 201)" = "$c2" ] && c2=kept || c2=moved
+	echo "$r|$c1|$c2"
+}
+check "merge_small_groups skips the row group of a row held FOR SHARE, and merges the others" \
+	"$(mergelock)" "2|kept|moved"
+
+# a holds FOR KEY SHARE on row 1 while expire runs (NOEXPIREPIN).
+# -> "<groups retired>|<rows with id 1>|<rows with id 101>"
+expirelock() {
+	local t="el" r
+	small3 "$t"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	sess_sync a "ela" >/dev/null
+	r="$(q "SELECT pgcolumnar.expire('$t')" 2>&1)"
+	send a "ROLLBACK;"
+	sess_sync a "elb" >/dev/null
+	echo "$r|$(q "SELECT count(*) FROM $t WHERE id = 1")|$(q "SELECT count(*) FROM $t WHERE id = 101")"
+}
+check "expire keeps the row group of a row held FOR KEY SHARE past its retention, and retires the other old group" \
+	"$(expirelock)" "1|1|0"
+
+# ---- a moved row's carried record (finding 10) -----------------------------------------
+# a holds FOR KEY SHARE on row 1. A non-key UPDATE of rows 1 and 2 commits, so row 1's
+# new version carries a's lock in its record, in a new group with row 2's new version.
+# Row 2 is deleted, so compact_rewrite would rewrite that group and move row 1. It
+# must skip it while a runs (NORECORDSKIP), and a DELETE of row 1 waits for a. Once a
+# has ended, the record pins nothing and the rewrite moves row 1 (RECORDPINSFOREVER).
+# -> "live:<row 1 kept or moved>|del:<DELETE> ended:<row 1 kept or moved>"
+record() {
+	local t="rr" c l d e
+	fresh "$t"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	sess_sync a "rra" >/dev/null
+	q "UPDATE $t SET v = 5 WHERE id IN (1, 2)" >/dev/null
+	q "DELETE FROM $t WHERE id = 2" >/dev/null
+	c="$(ctid $t 1)"
+	q "SELECT pgcolumnar.compact_rewrite('$t', 0.0)" >/dev/null 2>&1
+	[ "$(ctid $t 1)" = "$c" ] && l=kept || l=moved
+	d="$(q_state "DELETE FROM $t WHERE id = 1")"
+	send a "COMMIT;"
+	sess_sync a "rrb" >/dev/null
+	c="$(ctid $t 1)"
+	q "SELECT pgcolumnar.compact_rewrite('$t', 0.0)" >/dev/null 2>&1
+	[ "$(ctid $t 1)" = "$c" ] && e=kept || e=moved
+	echo "live:$l|del:$d ended:$e"
+}
+check "compact_rewrite skips the row group of a row whose carried record names a running FOR KEY SHARE, a DELETE of that row waits for it, and once it ends the rewrite moves the row" \
+	"$(record)" "live:kept|del:55P03 ended:moved"
+
+# ---- lazy VACUUM needs no pin ----------------------------------------------------------
+# Rows 1..1000 are deleted and committed before a takes FOR KEY SHARE on row 2901.
+# VACUUM retires the fully deleted group, and a's lock still makes a DELETE wait.
+# -> "groups:<before>-><after>|del:<DELETE>"
+vacuumclaim() {
+	local t="vc" g0 g1 d
+	fresh "$t"
+	q "DELETE FROM $t WHERE id <= 1000" >/dev/null
+	send a "BEGIN; SELECT v FROM $t WHERE id = 2901 FOR KEY SHARE;"
+	sess_sync a "vca" >/dev/null
+	g0="$(groups $t)"
+	q "VACUUM $t" >/dev/null 2>&1
+	g1="$(groups $t)"
+	d="$(q_state "DELETE FROM $t WHERE id = 2901")"
+	send a "ROLLBACK;"
+	sess_sync a "vcb" >/dev/null
+	echo "groups:$g0->$g1|del:$d"
+}
+check "lazy VACUUM retires a fully deleted row group while a FOR KEY SHARE is held in another, and the lock still makes a DELETE wait" \
+	"$(vacuumclaim)" "groups:3->2|del:55P03"
+
+check "no backend was terminated by a signal" "$(( $(crashes) - CRASHES_BEFORE ))" "0"
+
+pgc_summary
