@@ -22,13 +22,14 @@ CRASHES_BEFORE="$(crashes)"
 
 psql_run "CREATE EXTENSION IF NOT EXISTS pgcolumnar;" >/dev/null
 
-# small3 NAME: three row groups of 100 rows, one INSERT each. Rows 1..200 are ten days
-# old and rows 201..300 are new, with a retention of one day on ts.
+# small3 NAME: three row groups of 100 rows, one INSERT each, under a stripe row limit of
+# 400, so each is below merge_small_groups' half and any two of them reach it. Rows
+# 1..200 are ten days old and rows 201..300 are new, with a retention of one day on ts.
 small3() {
 	local t="$1"
 	psql_run "DROP TABLE IF EXISTS $t CASCADE;" >/dev/null 2>&1
 	psql_run "CREATE TABLE $t (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar;" >/dev/null
-	psql_run "SELECT pgcolumnar.set_options('$t', ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
+	psql_run "SELECT pgcolumnar.set_options('$t', stripe_row_limit => 400, ttl_column => 'ts', ttl_interval => '1 day');" >/dev/null
 	psql_run "INSERT INTO $t SELECT g, 0, now() - interval '10 days' FROM generate_series(1, 100) g;" >/dev/null
 	psql_run "INSERT INTO $t SELECT g, 0, now() - interval '10 days' FROM generate_series(101, 200) g;" >/dev/null
 	psql_run "INSERT INTO $t SELECT g, 0, now() FROM generate_series(201, 300) g;" >/dev/null
