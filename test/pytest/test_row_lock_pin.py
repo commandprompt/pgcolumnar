@@ -11,6 +11,8 @@ the group.
 compact_rewrite's and recluster's own pin arms, and the escalated storage's, are in
 test_row_locking.py and test_row_locking_conc.py.
 """
+import time
+
 import psycopg
 import pytest
 
@@ -166,6 +168,39 @@ def _pin_order(dsn):
         watch.close()
 
 
+def _in_hold(dsn, pid):
+    """yes once the backend pid is paused at a hold point"""
+    deadline = time.monotonic() + 10
+    with psycopg.connect(dsn, autocommit=True) as w:
+        while time.monotonic() < deadline:
+            if w.execute("SELECT count(*) FROM pg_stat_activity WHERE pid = %s "
+                         "AND wait_event_type = 'Extension'", (pid,)).fetchone()[0] > 0:
+                return "yes"
+            time.sleep(0.05)
+    return "timeout"
+
+
+def _pin_first(dsn):
+    t = "pf"
+    _fresh(dsn, t)
+    rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 900")
+    a = psycopg.connect(dsn, autocommit=True)
+    got = {}
+    try:
+        a.execute("SET statement_timeout = '30s'")
+        a.execute("SET pgcolumnar.row_lock_hold_ms = 4000")
+        a.execute("SET pgcolumnar.row_lock_count_hold = 'pin'")
+        a.execute("BEGIN")
+        th = rl1._run_a(a, f"SELECT v FROM {t} WHERE id = 1 FOR UPDATE", got)
+        h = _in_hold(dsn, a.info.backend_pid)
+        r = _q(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+        th.join(60)
+        a.execute("ROLLBACK")
+    finally:
+        a.close()
+    return f"hold:{h} rw:{r} a:{got.get('a', 'no outcome')}"
+
+
 def _rc_vacuum(dsn):
     t = "rv"
     _fresh(dsn, t)
@@ -204,6 +239,7 @@ def rp(pgc_cluster):
         r["record"] = _record(dsn)
         r["vacuum"] = _vacuum_claim(dsn)
         r["pinorder"] = _pin_order(dsn)
+        r["pinfirst"] = _pin_first(dsn)
         r["rcvacuum"] = _rc_vacuum(dsn)
         r["crashes"] = str(log.read_text(errors="replace").count("terminated by signal") - crashes)
         yield r
@@ -245,6 +281,11 @@ def test_vacuum_claim(rp, expect):
 def test_pin_order(rp, expect):
     expect.text(rp["pinorder"], "c:waits b:ok:0 c:ok:t",
                 "a FOR UPDATE by a writer that a waiting compact_rewrite waits for goes through at once, and the rewrite then finishes")
+
+
+def test_pin_first(rp, expect):
+    expect.text(rp["pinfirst"], "hold:yes rw:1 a:40001",
+                "a FOR UPDATE paused between its tag and its group pin while compact_rewrite moves the row gets 40001 at READ COMMITTED")
 
 
 def test_rc_vacuum(rp, expect):

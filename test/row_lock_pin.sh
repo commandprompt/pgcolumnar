@@ -227,6 +227,39 @@ pinorder() {
 check "a FOR UPDATE by a writer that a waiting compact_rewrite waits for goes through at once, and the rewrite then finishes" \
 	"$(pinorder)" "c:waits b:ok:0 c:ok:t"
 
+# ---- pin first, then check (D2) ----------------------------------------------------------
+# a takes FOR UPDATE on row 1 and pauses for pgcolumnar.row_lock_hold_ms after its tag,
+# before its pin. A compact_rewrite of row 1's group runs then, and commits: a holds no
+# pin yet. a then pins and reads the row at the latest snapshot, finds its group
+# retired, and gets 40001 at READ COMMITTED. A locker that read the row before its pin
+# would return it as locked though the rewrite moved it (CHECKBEFOREPIN).
+# -> "hold:<a paused> rw:<groups rewritten> a:<a's outcome>"
+in_hold() {
+	local i got
+	for i in $(seq 1 200); do
+		got="$(q "SELECT count(*) FROM pg_stat_activity WHERE application_name = 'rp_$1' AND wait_event_type = 'Extension'")"
+		[ "${got:-0}" -gt 0 ] && { echo yes; return; }
+		sleep 0.05
+	done
+	echo timeout
+}
+pinfirst() {
+	local t="pf" h r o
+	fresh "$t"
+	q "DELETE FROM $t WHERE id BETWEEN 2 AND 900" >/dev/null
+	send a "\\echo <<pfa>>"
+	send a "SET pgcolumnar.row_lock_hold_ms = 4000; SET pgcolumnar.row_lock_count_hold = 'pin'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
+	h="$(in_hold a)"
+	r="$(q "SELECT pgcolumnar.compact_rewrite('$t', 0.0)" 2>&1)"
+	sess_sync a "pfb" >/dev/null
+	o="$(since a "pfa")"
+	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
+	sess_sync a "pfc" >/dev/null
+	echo "hold:$h rw:$r a:$o"
+}
+check "a FOR UPDATE paused between its tag and its group pin while compact_rewrite moves the row gets 40001 at READ COMMITTED" \
+	"$(pinfirst)" "hold:yes rw:1 a:40001"
+
 # ---- READ COMMITTED: a locker whose xmin moves on (review, choice 2) --------------------
 # a takes FOR KEY SHARE on row 1 at READ COMMITTED. A non-key UPDATE of row 1 carries a
 # onto the new version and commits, and a runs another statement. Rows 2..1000 are
