@@ -491,6 +491,7 @@ behaviour, the source of that number is named.
 - [443. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones](#443-test_row_locking_concpy-row-locks-under-concurrency-give-heaps-results-or-the-designs-documented-ones)
 - [444. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table](#444-test_row_locking_applypy-logical-replication-applies-update-and-delete-to-a-columnar-table)
 - [445. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock](#445-test_row_lock_countpy-the-holder-count-gives-writers-a-fast-path-and-never-misses-a-row-lock)
+- [446. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names](#446-test_row_lock_pinpy-an-online-rewrite-skips-a-row-group-a-row-lock-pins-or-a-carried-record-names)
 
 ## 1. How to read a test in here
 
@@ -19538,3 +19539,43 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 | `test_recovered` | a recovered prepared KEY SHARE makes a DELETE wait until ROLLBACK PREPARED |
 | `test_empty` | after every locker ended, nothing is counted and nothing overflows |
 | `test_count_no_crash` | no backend was terminated by a signal |
+
+## 446. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
+
+The twin of `test/row_lock_pin.sh`, with the same 11 check names (#2095 step 5). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
+
+`compact_rewrite`'s and `recluster`'s own pin arms are in `test_row_locking.py`, and the escalated storage's in `test_row_locking_conc.py`. This suite covers `merge_small_groups`, `expire` and the carried record. It also covers the order of the pin and the read, and of the pins and the group locks. Two arms check that lazy VACUUM needs no pin. One pauses a locker between its tag and its pin with the `pin` value of `pgcolumnar.row_lock_count_hold`.
+
+Removal proof: on step 4d `45e36cad` plus the arms, PG 18, both harnesses with the same names and values, three arms fail. `merge_small_groups` moved the locked row: `3|moved|moved`. `expire` retired it, so the row was gone: `2|0|0`. `compact_rewrite` moved the row with the live record, and the DELETE did not wait. The two premises, the two VACUUM claim arms, the pin-order arm and the crash guard pass there. The pin-first and split-run arms were written after the C.
+
+Mutants, on `f5212b6d`, the PG 18 cassert build, both harnesses with the same names. The head passes all 11:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| NOGROUPPIN | the locker takes no group pin | 3, and 2 in `row_locking` |
+| NOSTORAGEPIN | the rewrite does not try the storage pin | 1 in `row_locking_conc` |
+| NOEXPIREPIN | `expire` takes no pin | 1 |
+| NORECORDSKIP | the rewrite ignores a live carried record | 1 |
+| RECORDPINSFOREVER | a record pins its group after its holders end | 1 |
+| CHECKBEFOREPIN | the locker pins only after it read the row | 1 |
+| PINBEFORELOCKS | the rewrite tries its pins before its group locks | 1 |
+| WAITINGPIN | the rewrite waits for a group pin | 3, and 2 in `row_locking` |
+| NOREPLAN | `merge_small_groups` keeps a run whole after a group is dropped | 2 |
+
+The READ COMMITTED claim arm gives `groups:4->4`. OffgridwithJD's case cannot arise: the locker took an xid, which holds the oldest xmin back, so VACUUM does not retire the old group.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_premise_merge_small_groups` | premise: with no lock, `merge_small_groups` merges the three small groups |
+| `test_premise_expire` | premise: with no lock, `expire` retires the two old groups |
+| `test_merge_skips_a_locked_group` | a FOR SHARE keeps its group out of the merge, and the others merge |
+| `test_merge_split_run` | a locked middle group splits the run into pieces too small to merge |
+| `test_expire_keeps_a_locked_group` | a FOR KEY SHARE keeps its group past retention |
+| `test_rewrite_skips_a_live_record` | a moved row with a live record is not moved, a DELETE waits, and once the holder ends the row moves |
+| `test_vacuum_claim` | lazy VACUUM retires a fully deleted group while a lock in another stands |
+| `test_pin_order` | a writer the rewrite waits for can still lock another row of the group |
+| `test_pin_first` | a locker paused before its pin while a rewrite moves the row gets 40001 |
+| `test_rc_vacuum` | a READ COMMITTED lock carried to a new version still makes a DELETE wait after VACUUM |
+| `test_pin_no_crash` | no backend was terminated by a signal |

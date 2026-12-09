@@ -539,7 +539,7 @@ storage pin the same way first. A busy group or storage is skipped this cycle.
 A locker that arrives while a rewrite holds the pin waits for the rewrite to
 commit, then gets `TM_Updated` as in section 1.
 
-### Step 5: pins and the carried record (design, for review)
+### Step 5: pins and the carried record (implemented, for review)
 
 This turns section 8 into code, and answers the step 4 review's finding 10.
 
