@@ -10592,7 +10592,7 @@ One module fixture runs the thirteen scenarios in a private database; session 2'
 | `test_k_rewrite_after_write_refuses_while_another_writer_is_open` | K {recluster, compact_rewrite} after s1's own INSERT, while s2's INSERT is open, refuses at once with 55P03 (2 parametrized) |
 | `test_k_rewrite_after_write_runs_alone` | K once s1 has rolled back, s2's {recluster, compact_rewrite} after its own INSERT commits, and the rows are kept (2 parametrized) |
 | `test_l_premise_s1_waits_holding_first_group` | premise: L s1's UPDATE holds its first group's lock and waits on the second's, which s3 holds |
-| `test_l_premise_s2_waits_on_group_lock` | premise: L s2's UPDATE of a row s1 is updating waits on that row's group lock |
+| `test_l_premise_s2_waits_for_s1` | premise: L s2's UPDATE of a row s1 is updating waits for s1, which since row locks (#2095) is its mark of the row, before the group lock |
 | `test_l_same_row_update_fails_40001` | L once s1 commits, s2's UPDATE of the same row fails with serialization_failure |
 | `test_l_one_version_of_the_row` | L the row both updated has one version, s1's |
 | `test_m_premise_index_nested_loop` | premise: M s1's DELETE is an index nested loop driven by the VALUES list |

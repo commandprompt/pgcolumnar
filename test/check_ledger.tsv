@@ -1565,7 +1565,7 @@ concurrency	concurrency	premise: H s2's UPDATE waits on a group lock while s1 is
 concurrency	concurrency	premise: I t9 has no storage row before its first write	15;16;17;18;19	never	-
 concurrency	concurrency	premise: I the second first writer waits on the storage-row lock	15;16;17;18;19	never	-
 concurrency	concurrency	premise: L s1's UPDATE holds its first group's lock and waits on the second's, which s3 holds	15;16;17;18;19	never	-
-concurrency	concurrency	premise: L s2's UPDATE of a row s1 is updating waits on that row's group lock	15;16;17;18;19	never	-
+concurrency	concurrency	premise: L s2's UPDATE of a row s1 is updating waits for s1	15;16;17;18;19	never	-
 concurrency	concurrency	premise: M s1's DELETE is an index nested loop driven by the VALUES list	15;16;17;18;19	never	-
 concurrent_diff	concurrent_diff	all workers succeeded	15;16;17;18;19	2026-10-19	every stripe reserves the same stripe id;row-number reservation loses an update (the metapage lock dropped between read and write)
 concurrent_diff	concurrent_diff	concurrent bloom eq	15;16;17;18;19	never	-

@@ -435,7 +435,8 @@ def _writers(r, dsn):
         r["L s1 waits"] = _lks(dsn, "cc_s1", 101)
         s2.send("BEGIN; UPDATE tl SET id = -2 WHERE id = 2", "l_upd2")
         _wait_blocked(r, dsn, "cc_s2")
-        r["L s2 waits"] = _lks(dsn, "cc_s2", 101)
+        with psycopg.connect(dsn, autocommit=True) as c:
+            r["L s2 waits"] = c.execute("SELECT CASE WHEN (SELECT pid FROM pg_stat_activity WHERE application_name = 'cc_s1') = ANY (pg_blocking_pids((SELECT pid FROM pg_stat_activity WHERE application_name = 'cc_s2'))) THEN 's1' ELSE 'not s1' END").fetchone()[0]
         _send_wait(r, s3, "COMMIT", "l_c3")
         _wait_label(r, s1, "l_upd1")
         _send_wait(r, s1, "COMMIT", "l_c1")
@@ -739,9 +740,9 @@ def test_l_premise_s1_waits_holding_first_group(cc, expect):
                 "premise: L s1's UPDATE holds its first group's lock and waits on the second's, which s3 holds")
 
 
-def test_l_premise_s2_waits_on_group_lock(cc, expect):
-    expect.text(str(cc["L s2 waits"]), "ExclusiveLock(waiting)",
-                "premise: L s2's UPDATE of a row s1 is updating waits on that row's group lock")
+def test_l_premise_s2_waits_for_s1(cc, expect):
+    expect.text(str(cc["L s2 waits"]), "s1",
+                "premise: L s2's UPDATE of a row s1 is updating waits for s1")
 
 
 def test_l_same_row_update_fails_40001(cc, expect):
