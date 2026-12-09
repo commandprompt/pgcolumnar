@@ -539,6 +539,89 @@ storage pin the same way first. A busy group or storage is skipped this cycle.
 A locker that arrives while a rewrite holds the pin waits for the rewrite to
 commit, then gets `TM_Updated` as in section 1.
 
+### Step 5: pins and the carried record (design, for review)
+
+This turns section 8 into code, and answers the step 4 review's finding 10.
+
+**What a rewrite can break.** Six paths move or drop a group's rows:
+
+| path | where | group locks today |
+|---|---|---|
+| `compact_rewrite` | `pgcolumnar_rewrite_partial_groups` | `lock_rewrite_groups` |
+| `recluster` | `pgcolumnar_recluster_online` | `lock_rewrite_groups` |
+| `merge_small_groups` | `pgcolumnar_merge_small_groups_rel` | `lock_rewrite_groups` |
+| `expire` | `pgcolumnar_expire` | none |
+| `compact` | `PgColumnarRetireFullyDeletedGroups` | none |
+| lazy VACUUM | `PgColumnarRetireFullyDeletedGroups` | none |
+
+Two things go wrong. A rewrite moves a locked row to a new row number, so its
+tag no longer covers it (B1). A rewrite also moves a row that has a carried
+record, and the record stays keyed by the old number (finding 10). A DELETE of
+the moved row then waits for no one, where heap waits for the KeyShare holder.
+
+**The locker's pin (section 3, step 3).** After its tag, a locker takes the
+row's group pin in AccessShare. Then it checks the group is not retired. It counts
+once per distinct group per transaction. Past the budget it takes the storage
+pin once instead. A follow along the pointers pins each version's group too.
+
+- Pin first, then check (D2). A rewrite that committed before the pin is seen
+  as retired. One still open holds the pin in AccessExclusive, so the locker
+  waits for it, then sees the group retired.
+- A retired group gives `TM_Updated`, as a moved row does today, so READ
+  COMMITTED gets 40001 (section 1).
+
+**The rewrite's pins.** `lock_rewrite_groups` covers three paths at once.
+After the storage-row lock and before the group locks:
+
+1. Take the storage pin **conditionally** in AccessExclusive. If it is busy,
+   an escalated locker holds the storage: give back what this round took and
+   rewrite nothing this cycle.
+2. Take each group's pin **conditionally** in AccessExclusive. A busy group is
+   dropped from the set, not waited for.
+3. Drop each group that holds a row with a **live record**: a
+   `row_lock_record` row in the group's row range with a holder still in
+   progress. This is the finding 10 case. The record's holders hold the old
+   version's pin, not the new one's, so the pin alone does not cover it.
+
+The pins are held to commit. They are never waited for, so they add no wait to
+the cycle analysis of #2074. `expire` takes the same storage pin and group pins
+before each group it retires, and skips a busy one. Its groups can hold live
+rows, so it needs them.
+
+**Why compact and lazy VACUUM take no pin.** They retire only groups fully
+deleted as of the oldest xmin. Each delete in such a group committed before
+every running transaction began. A locker of a row waits for an open delete of
+it, and gets `TM_Deleted` once the delete commits. So no running locker holds a
+granted lock on a row there. A failed locker can still hold the tag of a
+deleted row, which no rewrite can move. A follow reaches such a row only
+through an open writer's pointer, which is not this case. The pin would be
+code no arm could tell from its absence, so it is left out. An arm checks the
+claim: a FOR KEY SHARE stays granted while VACUUM retires the other groups.
+
+**Carry or pin, for finding 10.** The design said "carry the record across the
+rewrite, or pin". I propose to skip the group (item 3). Carrying would mean
+rewriting `row_lock_record` and `row_forward` rows inside every rewrite path.
+A record is rare: a row gets one only when a non-key UPDATE found a KeyShare
+holder. Its holders are short FK checks, so the group is skipped for one cycle.
+A record whose holders have all ended no longer pins anything.
+
+**Arms, red first, in both harnesses:**
+
+| arm | expected | mutant |
+|---|---|---|
+| `compact_rewrite` skips a FOR UPDATE row's group (exists) | `1\|waits\|ok\|1:7` | NOGROUPPIN |
+| `recluster` skips it (exists) | `skipped,2901 moved\|waits\|ok\|1:7` | NOGROUPPIN |
+| an escalated locker: `compact_rewrite` skips the storage (exists) | `0\|ok:1490` | NOSTORAGEPIN |
+| `merge_small_groups` skips a FOR SHARE row's group | its group kept | NOGROUPPIN |
+| `expire` keeps a locked row's group past retention | its group kept | NOEXPIREPIN |
+| a moved row with a live record: `compact_rewrite` skips its group, and a DELETE of the row waits for the KeyShare holder | `waits\|23503` | NORECORDSKIP |
+| a record whose holder ended does not stop the rewrite | group rewritten | RECORDPINSFOREVER |
+| a locker paused between its tag and its pin while a rewrite commits gets `TM_Updated` | 40001 | CHECKBEFOREPIN |
+| a rewrite waits for no pin: with a pin held, it returns at once | under 1 s | WAITINGPIN |
+| VACUUM retires the other groups while a FOR KEY SHARE is held | granted, groups retired | (claim arm) |
+
+CHECKBEFOREPIN needs a hold point between the tag and the pin, like 4d's.
+
 ## 9. What it unlocks
 
 - **#2094 upsert:** `ExecOnConflictUpdate` locks the conflicting row, then
