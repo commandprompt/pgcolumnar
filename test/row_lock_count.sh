@@ -140,8 +140,10 @@ check "a writer's second UPDATE of a table in one transaction takes the fast pat
 # ---- parity after the statement --------------------------------------------------------
 # b runs a non-key UPDATE of row 1 and then another statement, and stays open. a's
 # FOR KEY SHARE of row 1 must neither wait nor fail, as on heap: b wrote the pointer
-# and its row_forward rows, whatever the count (E1, NOROWS).
-# -> "<a's wait while b is open>|<a's outcome>|<row 1 after both>"
+# and its row_forward rows, whatever the count (E1). a stays open. On heap its lock
+# reaches the new version too, so once b commits a DELETE of row 1 waits for a. On
+# pgcolumnar a follows b's row_forward row to the new version (NOROWS).
+# -> "<a's wait while b is open>|<a's outcome>|<row 1 after both>|del:<DELETE>"
 parity() {
 	local am="$1" t w out
 	N=$((N + 1)); t="pa${N}_${am:0:1}"
@@ -151,19 +153,22 @@ parity() {
 	send b "BEGIN; UPDATE $t SET v = 5 WHERE id = 1; SELECT 1;"
 	sess_sync b "pab$N" >/dev/null
 	send a "\\echo <<pa$N>>"
-	send a "SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
 	send a "\\echo <<pad$N>>"
 	w="$(observe a "pad$N")"
 	send b "COMMIT;"
 	sess_sync b "pac$N" >/dev/null
 	[ "$(sess_sync a "pae$N")" = yes ] || w="$w,a never finished"
 	out="$(since a "pa$N")"
-	echo "$w|${out%%$'\n'*}|$(q "SELECT count(*) || ':' || min(v) FROM $t WHERE id = 1")"
+	d="$(q_state "DELETE FROM $t WHERE id = 1")"
+	send a "ROLLBACK;"
+	sess_sync a "paf$N" >/dev/null
+	echo "$w|${out%%$'\n'*}|$(q "SELECT count(*) || ':' || min(v) FROM $t WHERE id = 1")|del:$d"
 }
-check "heap control: FOR KEY SHARE of a row that an open transaction updated without changing its key, in an earlier statement, neither waits nor fails" \
-	"$(parity heap)" "none|ok:0|1:5"
-check "FOR KEY SHARE of a row that an open transaction updated without changing its key, in an earlier statement, neither waits nor fails" \
-	"$(parity pgcolumnar)" "none|ok:0|1:5"
+check "heap control: FOR KEY SHARE of a row that an open transaction updated without changing its key, in an earlier statement, neither waits nor fails, and a DELETE of the row waits for it once that transaction commits" \
+	"$(parity heap)" "none|ok:0|1:5|del:55P03"
+check "FOR KEY SHARE of a row that an open transaction updated without changing its key, in an earlier statement, neither waits nor fails, and a DELETE of the row waits for it once that transaction commits" \
+	"$(parity pgcolumnar)" "none|ok:0|1:5|del:55P03"
 
 # ---- a prepared locker -----------------------------------------------------------------
 # A prepared transaction's FOR KEY SHARE still counts: a DELETE of its row waits for it

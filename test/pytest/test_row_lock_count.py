@@ -96,6 +96,7 @@ def _parity(dsn, am, n):
     watch = psycopg.connect(dsn, autocommit=True)
     try:
         a.execute("SET statement_timeout = '30s'")
+        a.execute("BEGIN")
         b.execute("BEGIN")
         b.execute(f"UPDATE {t} SET v = 5 WHERE id = 1")
         b.execute("SELECT 1")
@@ -108,7 +109,9 @@ def _parity(dsn, am, n):
             watch.execute("SELECT pg_cancel_backend(%s)", (a.info.backend_pid,))
             return f"{wait},a never finished|no outcome|not read"
         row = rl1._read(dsn, f"SELECT count(*) || ':' || min(v) FROM {t} WHERE id = 1")
-        return f"{wait}|{got.get('a', 'no outcome')}|{row}"
+        d = _state(dsn, f"DELETE FROM {t} WHERE id = 1")
+        a.execute("ROLLBACK")
+        return f"{wait}|{got.get('a', 'no outcome')}|{row}|del:{d}"
     finally:
         for c in (a, b, watch):
             c.close()
@@ -340,13 +343,13 @@ def test_twowriters(rc, expect):
 
 
 def test_parity_heap_control(rc, expect):
-    expect.text(rc["parity_h"], "none|ok:0|1:5",
-                "heap control: FOR KEY SHARE of a row that an open transaction updated without changing its key, in an earlier statement, neither waits nor fails")
+    expect.text(rc["parity_h"], "none|ok:0|1:5|del:55P03",
+                "heap control: FOR KEY SHARE of a row that an open transaction updated without changing its key, in an earlier statement, neither waits nor fails, and a DELETE of the row waits for it once that transaction commits")
 
 
 def test_parity(rc, expect):
-    expect.text(rc["parity_p"], "none|ok:0|1:5",
-                "FOR KEY SHARE of a row that an open transaction updated without changing its key, in an earlier statement, neither waits nor fails")
+    expect.text(rc["parity_p"], "none|ok:0|1:5|del:55P03",
+                "FOR KEY SHARE of a row that an open transaction updated without changing its key, in an earlier statement, neither waits nor fails, and a DELETE of the row waits for it once that transaction commits")
 
 
 def test_prepared(rc, expect):
