@@ -21,7 +21,7 @@ the second of two groups; two children that number their rows alike; and a defer
 unique constraint's recheck, which also asks under SnapshotSelf, of a row in a group
 flushed after the FK checks on the same table filled the memo. Controls:
 immediate and deferred refusals, a parent inserted in the same transaction or statement,
-and a self-referencing foreign key, which pgcolumnar refuses with 0A000.
+and a self-referencing foreign key, accepted since row locks (#2095).
 
 ON A PRIVATE DATABASE, built in the shell's order by a module fixture. A transaction runs
 statement by statement on one connection, as psql runs a script, and reads "ok",
@@ -296,7 +296,10 @@ def fk(pgc_cluster):
 
         # a self-referencing foreign key
         _setup(dsn, ["CREATE TABLE sr (id int PRIMARY KEY, parent int) USING pgcolumnar"])
-        r["self reference"] = _xact(dsn, ["ALTER TABLE sr ADD FOREIGN KEY (parent) REFERENCES sr (id)"])
+        r["self reference"] = "|".join([
+            _xact(dsn, ["ALTER TABLE sr ADD FOREIGN KEY (parent) REFERENCES sr (id)"]),
+            _xact(dsn, ["INSERT INTO sr VALUES (1, NULL), (2, 1)"]),
+            _xact(dsn, ["INSERT INTO sr VALUES (3, 99)"]).split("|")[0]])
         r["dirty"] = _dirty_probe(dsn)
         r["crashes after"] = _crashes(pgc_cluster)
         yield r
@@ -410,9 +413,9 @@ def test_the_unique_recheck_sees_the_last_group(fk, expect):
 
 # ---- a self-referencing foreign key -----------------------------------------
 
-def test_a_self_referencing_fk_is_refused(fk, expect):
-    expect.text(fk["self reference"], '0A000|cannot create a foreign key referencing columnar table "sr"',
-                "a self-referencing foreign key on a pgcolumnar table is refused with 0A000")
+def test_a_self_referencing_fk(fk, expect):
+    expect.text(fk["self reference"], "ok|ok|23503",
+                "a self-referencing foreign key on a pgcolumnar table can be created, accepts a parent and child in one INSERT, and refuses an orphan with 23503")
 
 
 # ---- the memo is SnapshotSelf's alone ---------------------------------------

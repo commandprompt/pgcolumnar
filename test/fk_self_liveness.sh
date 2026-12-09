@@ -31,8 +31,8 @@
 #    group flushed after the FK checks filled the memo must be seen by it, or a
 #    duplicate key commits.
 # Controls: immediate and deferred refusals, a parent inserted in the same
-# transaction or the same statement, and a self-referencing foreign key, which
-# pgcolumnar refuses (0A000) because the referenced table would be columnar.
+# transaction or the same statement, and a self-referencing foreign key,
+# accepted since row locks (#2095).
 #
 # Usage:  test/fk_self_liveness.sh [PG_CONFIG]
 
@@ -228,12 +228,13 @@ check "a deferrable unique constraint refuses a duplicate in the last row group 
 	'23505|duplicate key value violates unique constraint "u5_k"|0'
 
 # ---- a self-referencing foreign key -------------------------------------------
-# Parent and child in one statement would need the table to reference itself,
-# and pgcolumnar refuses a foreign key that references a columnar table.
+# With row locks (#2095) a columnar table may reference itself. A parent and
+# its child in one INSERT pass the check, which reads the parent under
+# SnapshotSelf; an orphan fails.
 psql_run "CREATE TABLE sr (id int PRIMARY KEY, parent int) USING pgcolumnar;" >/dev/null
-check "a self-referencing foreign key on a pgcolumnar table is refused with 0A000" \
-	"$(xact "ALTER TABLE sr ADD FOREIGN KEY (parent) REFERENCES sr (id);")" \
-	'0A000|cannot create a foreign key referencing columnar table "sr"'
+check "a self-referencing foreign key on a pgcolumnar table can be created, accepts a parent and child in one INSERT, and refuses an orphan with 23503" \
+	"$(xact "ALTER TABLE sr ADD FOREIGN KEY (parent) REFERENCES sr (id);")|$(xact "INSERT INTO sr VALUES (1, NULL), (2, 1);")|$(xact "INSERT INTO sr VALUES (3, 99);" | cut -d'|' -f1)" \
+	"ok|ok|23503"
 
 # ---- the memo is SnapshotSelf's alone ------------------------------------------
 # The unique check reads under a dirty snapshot, which must see another

@@ -3,37 +3,18 @@
 # pgColumnar foreign keys that reference a columnar table.
 #
 # Referential integrity reads the referenced row with FOR KEY SHARE, to hold the
-# parent key still until the referencing transaction ends. Row locking is not
-# implemented for columnar tables, so that read raises.
+# parent key still until the referencing transaction ends. Until row locks
+# (#2095) columnar tables could not take that lock, so a foreign key to one was
+# refused at DDL (#1341), by both routes into it: creating the constraint, and
+# converting a referenced table to columnar.
 #
-# Before this was refused at DDL, the constraint was accepted and then every
-# insert into the referencing table failed, including inserts that satisfied it:
-#
-#     CREATE TABLE parent (id int PRIMARY KEY) USING pgcolumnar;
-#     INSERT INTO parent VALUES (1);
-#     CREATE TABLE child (id int REFERENCES parent(id));   -- accepted
-#     INSERT INTO child VALUES (1);                        -- parent row exists
-#     ERROR:  columnar: row locking is not supported yet
-#
-# A table that can never be written to is worse than a constraint that is
-# refused, and the refusal belongs where the configuration is chosen. Core does
-# the same for an unlogged table under a foreign key: it fails at CREATE TABLE
-# rather than at every INSERT.
-#
-# The direction matters and is the reason this file is not one check. Only the
-# REFERENCED side is refused. Columnar on the REFERENCING side reads a heap
-# parent and writes its own rows through the ordinary insert path, so it works
-# and must keep working -- a fix that rejected both directions would take away
-# something that does.
-#
-# There are two ways into that configuration and the file covers both. Creating
-# the constraint against a columnar table is one; making an already-referenced
-# table columnar is the other, and it reaches the identical dead end from the
-# opposite side (sections 5 and 6). The second is refused at
-# ALTER TABLE ... SET ACCESS METHOD, so the controls there are about not
-# over-reaching: an unrelated ALTER TABLE on a referenced table, a conversion of
-# the referencing side, and a conversion of a table with no foreign key at all
-# must all still work.
+# With row locks the constraint is created and enforced. Sections 1, 2, 5 and 7
+# check each route: the constraint is accepted, a child row with a parent row is
+# accepted, an orphan fails with 23503, and a DELETE of a referenced parent row
+# fails with 23503. The controls kept from the refusal check that nothing else
+# about SET ACCESS METHOD changed, and that a columnar table may still refer to
+# a heap table (section 3). The waits between parent and child writers are in
+# test/row_locking.sh.
 #
 # Section 8 is the referencing side's UPDATE (#2450): on PG 17 and later every
 # UPDATE of a columnar table with a foreign key failed with 0A000, and each arm
@@ -47,41 +28,53 @@ set -uo pipefail
 
 pgc_setup "${1:-/usr/local/pg17/bin/pg_config}"
 
-# --- 1. the referenced side is refused, at DDL ---------------------------------
+# --- 1. a foreign key may refer to a columnar table (#2095) ----------------------
 
+# Referential integrity reads the referenced row with FOR KEY SHARE. Until row
+# locks (#2095) this was refused at DDL (#1341). Now the constraint is created
+# and enforced on both sides.
 psql_run "DROP TABLE IF EXISTS fk_child; DROP TABLE IF EXISTS fk_parent;
 	CREATE TABLE fk_parent (id int PRIMARY KEY) USING pgcolumnar;
 	INSERT INTO fk_parent VALUES (1), (2);" >/dev/null
 
 err="$(psql_run "CREATE TABLE fk_child (id int REFERENCES fk_parent(id));" 2>&1 || true)"
-
-check "a foreign key referencing a columnar table is refused" \
-	"$(case "$err" in *"cannot create a foreign key referencing columnar table"*) echo yes ;;
-		*) echo "no ($err)" ;; esac)" \
+check "a foreign key can refer to a columnar table" \
+	"$(case "$err" in *ERROR*) echo "no ($err)" ;; *) echo yes ;; esac)" \
 	"yes"
 
-# The message has to name the reason, because the person reading it chose a
-# perfectly ordinary schema and needs to know which half to change.
-check "and the error says why" \
-	"$(case "$err" in *"row locking is not supported"*) echo yes ;; *) echo "no ($err)" ;; esac)" \
+ins="$(psql_run "INSERT INTO fk_child VALUES (1);" 2>&1 || true)"
+check "a child row whose parent row exists is accepted" \
+	"$(case "$ins" in *ERROR*) echo "no ($ins)" ;; *) echo yes ;; esac)" \
 	"yes"
 
-check "the refused table was not left behind" \
-	"$(q "SELECT count(*) FROM pg_class WHERE relname = 'fk_child';")" "0"
+orphan="$(psql_run "INSERT INTO fk_child VALUES (9);" 2>&1 || true)"
+check "a child row with no parent row fails with 23503" \
+	"$(case "$orphan" in *"violates foreign key constraint"*) echo yes ;; *) echo "no ($orphan)" ;; esac)" \
+	"yes"
 
-# --- 2. ALTER TABLE ADD CONSTRAINT is refused too ------------------------------
+pdel="$(psql_run "DELETE FROM fk_parent WHERE id = 1;" 2>&1 || true)"
+check "a DELETE of a parent row a child refers to fails with 23503" \
+	"$(case "$pdel" in *"violates foreign key constraint"*) echo yes ;; *) echo "no ($pdel)" ;; esac)" \
+	"yes"
 
-# Same constraint by a different route. A check on CREATE TABLE alone would let
-# this one through, and the trap would be identical.
+# --- 2. ALTER TABLE ADD CONSTRAINT validates the rows already there -------------
+
+# Same constraint by a different route: the validation scan of the child reads
+# the columnar parent.
 psql_run "DROP TABLE IF EXISTS fk_child2;
-	CREATE TABLE fk_child2 (id int);" >/dev/null
+	CREATE TABLE fk_child2 (id int);
+	INSERT INTO fk_child2 VALUES (2), (7);" >/dev/null
 
 err2="$(psql_run "ALTER TABLE fk_child2 ADD CONSTRAINT fk_c2
 	FOREIGN KEY (id) REFERENCES fk_parent(id);" 2>&1 || true)"
+check "ALTER TABLE ADD CONSTRAINT referring to a columnar table refuses an existing orphan row" \
+	"$(case "$err2" in *"violates foreign key constraint"*) echo yes ;; *) echo "no ($err2)" ;; esac)" \
+	"yes"
 
-check "ALTER TABLE ADD CONSTRAINT is refused by the same rule" \
-	"$(case "$err2" in *"cannot create a foreign key referencing columnar table"*) echo yes ;;
-		*) echo "no ($err2)" ;; esac)" \
+err2b="$(psql_run "DELETE FROM fk_child2 WHERE id = 7;
+	ALTER TABLE fk_child2 ADD CONSTRAINT fk_c2 FOREIGN KEY (id) REFERENCES fk_parent(id);" 2>&1 || true)"
+check "and once the orphan is gone the constraint is added" \
+	"$(case "$err2b" in *ERROR*) echo "no ($err2b)" ;; *) echo yes ;; esac)" \
 	"yes"
 
 # --- 3. the other direction still works ----------------------------------------
@@ -163,12 +156,11 @@ check "a foreign key between two heap tables is unaffected" \
 	"$(case "$err5" in *ERROR*) echo "no ($err5)" ;; *) echo yes ;; esac)" \
 	"yes"
 
-# --- 5. the same configuration reached by converting the parent ----------------
+# --- 5. converting a referenced table to columnar ------------------------------
 
-# Refusing the constraint closes the door where the constraint is created. The
-# same unusable state is reachable from the other end: create both tables as
-# heap, then make the referenced one columnar. The constraint remains, the
-# parent is columnar, and every later insert into the child fails.
+# Until row locks this was refused too, since the converted parent could not
+# serve the constraint. Now the conversion goes through and the constraint
+# still holds on both sides.
 psql_run "DROP TABLE IF EXISTS fk_conv_child; DROP TABLE IF EXISTS fk_conv_parent;
 	CREATE TABLE fk_conv_parent (id int PRIMARY KEY);
 	CREATE TABLE fk_conv_child (id int REFERENCES fk_conv_parent(id));
@@ -176,39 +168,38 @@ psql_run "DROP TABLE IF EXISTS fk_conv_child; DROP TABLE IF EXISTS fk_conv_paren
 	INSERT INTO fk_conv_child VALUES (1);" >/dev/null
 
 conv="$(psql_run "ALTER TABLE fk_conv_parent SET ACCESS METHOD pgcolumnar;" 2>&1 || true)"
-
-check "converting an FK-referenced table to columnar is refused" \
-	"$(case "$conv" in *"referenced by a foreign key"*) echo yes ;; *) echo "no ($conv)" ;; esac)" \
+check "an FK-referenced table converts to columnar" \
+	"$(case "$conv" in *ERROR*) echo "no ($conv)" ;; *) echo yes ;; esac)" \
 	"yes"
 
-check "and the error names the constraint" \
-	"$(case "$conv" in *"row locking is not supported"*) echo yes ;; *) echo "no ($conv)" ;; esac)" \
-	"yes"
-
-# The refusal has to leave the table alone, not half-convert it.
-check "the parent is still a row store" \
+check "and the parent is columnar" \
 	"$(q "SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam
-		WHERE c.relname = 'fk_conv_parent';" | tail -1)" "heap"
+		WHERE c.relname = 'fk_conv_parent';" | tail -1)" "pgcolumnar"
 
-# The trap this exists to prevent: the child stays writable.
 psql_run "INSERT INTO fk_conv_parent VALUES (2);" >/dev/null 2>&1
 ins="$(psql_run "INSERT INTO fk_conv_child VALUES (2);" 2>&1 || true)"
 check "the child is still writable afterwards" \
 	"$(case "$ins" in *ERROR*) echo "no ($ins)" ;; *) echo yes ;; esac)" \
 	"yes"
 
-# The extension's own helper runs the same statement, so it must be refused the
-# same way rather than becoming a way around the check.
-helper="$(psql_run "SELECT pgcolumnar.alter_table_set_access_method('fk_conv_parent', 'pgcolumnar');" 2>&1 || true)"
-check "the conversion helper is refused identically" \
-	"$(case "$helper" in *"referenced by a foreign key"*) echo yes ;; *) echo "no ($helper)" ;; esac)" \
+corphan="$(psql_run "INSERT INTO fk_conv_child VALUES (9);" 2>&1 || true)"
+check "and a child row with no parent row still fails with 23503 after the conversion" \
+	"$(case "$corphan" in *"violates foreign key constraint"*) echo yes ;; *) echo "no ($corphan)" ;; esac)" \
 	"yes"
+
+# The extension's own helper runs the same statement.
+psql_run "DROP TABLE IF EXISTS fk_hconv_child; DROP TABLE IF EXISTS fk_hconv_parent;
+	CREATE TABLE fk_hconv_parent (id int PRIMARY KEY);
+	CREATE TABLE fk_hconv_child (id int REFERENCES fk_hconv_parent(id));" >/dev/null
+helper="$(psql_run "SELECT pgcolumnar.alter_table_set_access_method('fk_hconv_parent', 'pgcolumnar');" 2>&1 || true)"
+check "the conversion helper converts an FK-referenced table too" \
+	"$(case "$helper" in *ERROR*) echo "no ($helper)" ;; *) echo yes ;; esac)/$(q "SELECT am.amname FROM pg_class c JOIN pg_am am ON am.oid = c.relam WHERE c.relname = 'fk_hconv_parent';" | tail -1)" \
+	"yes/pgcolumnar"
 
 # --- 6. and nothing else about SET ACCESS METHOD changes -----------------------
 
-# The over-rejection controls. A rule keyed on the wrong side, or one that fired
-# for any ALTER TABLE rather than this one, passes every check above and fails
-# these.
+# Controls kept from the refusal (#1341): conversions of an unreferenced table,
+# of the referencing side, back to heap, and an unrelated ALTER TABLE.
 
 psql_run "DROP TABLE IF EXISTS fk_conv_plain;
 	CREATE TABLE fk_conv_plain (id int PRIMARY KEY);
@@ -218,49 +209,34 @@ check "a table with no foreign key still converts" \
 	"$(case "$plain" in *ERROR*) echo "no ($plain)" ;; *) echo yes ;; esac)" \
 	"yes"
 
-# The referencing side is the direction that works, so converting the CHILD must
-# still be allowed -- this is the mirror of check 3 above.
+# Converting the referencing side.
 childconv="$(psql_run "ALTER TABLE fk_conv_child SET ACCESS METHOD pgcolumnar;" 2>&1 || true)"
 check "converting the referencing side is still allowed" \
 	"$(case "$childconv" in *ERROR*) echo "no ($childconv)" ;; *) echo yes ;; esac)" \
 	"yes"
 
-# An unrelated ALTER TABLE on an FK-referenced table must be untouched. Checking
-# the command rather than the post-alter state is what keeps this true: a rule
-# that fired whenever a referenced table was columnar would reject this.
+# An unrelated ALTER TABLE on an FK-referenced table, now columnar.
 other="$(psql_run "ALTER TABLE fk_conv_parent ADD COLUMN note text;" 2>&1 || true)"
 check "an unrelated ALTER TABLE on a referenced table is unaffected" \
 	"$(case "$other" in *ERROR*) echo "no ($other)" ;; *) echo yes ;; esac)" \
 	"yes"
 
-# Converting away from columnar is not this rule's business.
 back="$(psql_run "ALTER TABLE fk_conv_plain SET ACCESS METHOD heap;" 2>&1 || true)"
 check "converting back to heap is unaffected" \
 	"$(case "$back" in *ERROR*) echo "no ($back)" ;; *) echo yes ;; esac)" \
 	"yes"
 
-# AND ON THE REFERENCED TABLE ITSELF (#1341). The control above converts a table
-# with no foreign key, so it cannot see a rule that refuses every SET ACCESS METHOD
-# on a referenced table whatever the target: with the guard's columnar-target test
-# removed, this file stayed 26/26. Only a columnar target needs the row lock the
-# constraint cannot get.
+# And the referenced table itself, back to a row store (#1341).
 refheap="$(psql_run "ALTER TABLE fk_conv_parent SET ACCESS METHOD heap;" 2>&1 || true)"
 check "an FK-referenced table may still be set to a row store" \
 	"$(case "$refheap" in *ERROR*) echo "no ($refheap)" ;; *) echo yes ;; esac)" \
 	"yes"
 
-# --- 7. a partitioned parent is refused too (#201) -----------------------------
+# --- 7. a partitioned referenced parent (#201) --------------------------------
 
-# A partitioned table has no storage, so setting its access method breaks nothing
-# at the time. It chooses what every later partition inherits, and core clones a
-# foreign key to each new partition, so with the constraint in place every
-# ordinary partition creation is then refused -- by an error naming the partition
-# the user just wrote, saying nothing about the ALTER that caused it.
-#
-# The routes that were already covered are asserted first, because they are what
-# makes this a small gap rather than a trap: the constraint-side check fires on
-# the cloned constraint, so a columnar partition is refused however it arrives.
-
+# Core clones a foreign key to each new partition. Until row locks, a columnar
+# partition of a referenced parent, and setting the parent's access method,
+# were refused (#201). Now both go through, and the constraint holds.
 psql_run "DROP TABLE IF EXISTS fk_pc; DROP TABLE IF EXISTS fk_pp;
 	CREATE TABLE fk_pp (id int PRIMARY KEY) PARTITION BY RANGE (id);
 	CREATE TABLE fk_pp1 PARTITION OF fk_pp FOR VALUES FROM (1) TO (100);
@@ -268,28 +244,24 @@ psql_run "DROP TABLE IF EXISTS fk_pc; DROP TABLE IF EXISTS fk_pp;
 
 perr="$(psql_run "CREATE TABLE fk_pp2 PARTITION OF fk_pp
 	FOR VALUES FROM (100) TO (200) USING pgcolumnar;" 2>&1 || true)"
-
-check "a columnar partition of an FK-referenced parent is refused" \
-	"$(case "$perr" in *"cannot create a foreign key referencing columnar table"*) echo yes ;;
-		*) echo "no ($perr)" ;; esac)" \
+check "a columnar partition of an FK-referenced parent can be created" \
+	"$(case "$perr" in *ERROR*) echo "no ($perr)" ;; *) echo yes ;; esac)" \
 	"yes"
 
-aerr="$(psql_run "ALTER TABLE fk_pp SET ACCESS METHOD pgcolumnar;" 2>&1 || true)"
+psql_run "INSERT INTO fk_pp VALUES (150);" >/dev/null 2>&1
+pok="$(psql_run "INSERT INTO fk_pc VALUES (150);" 2>&1 || true)"
+pbad="$(psql_run "INSERT INTO fk_pc VALUES (160);" 2>&1 || true)"
+check "a child row referring to a row in the columnar partition is accepted, and one with no parent row fails with 23503" \
+	"$(case "$pok" in *ERROR*) echo "no ($pok)" ;; *) echo ok ;; esac)|$(case "$pbad" in *"violates foreign key constraint"*) echo 23503 ;; *) echo "no ($pbad)" ;; esac)" \
+	"ok|23503"
 
-check "and setting the parent's access method is refused as well" \
-	"$(case "$aerr" in *"cannot convert table"*) echo yes ;; *) echo "no ($aerr)" ;; esac)" \
-	"yes"
-
-# The consequence that made it worth refusing: without this, the parent keeps a
-# columnar access method and the next ordinary partition creation fails.
-# Asked as "did it become columnar", not "is it heap": a partitioned table that
-# has never been given an access method has relam = 0, so a join against pg_am
-# returns nothing and an equality test against 'heap' fails on a correct build.
-# It did, on the first run of this check.
-check "so the parent did not become columnar" \
-	"$(q "SELECT count(*) FROM pg_class c JOIN pg_am a ON a.oid = c.relam
-		WHERE c.relname = 'fk_pp' AND a.amname = 'pgcolumnar';")" \
-	"0"
+if [ "$PGC_MAJOR" -ge 17 ]; then
+	aerr="$(psql_run "ALTER TABLE fk_pp SET ACCESS METHOD pgcolumnar;" 2>&1 || true)"
+	check "setting the access method of an FK-referenced partitioned parent to columnar is accepted" \
+		"$(case "$aerr" in *ERROR*) echo "no ($aerr)" ;; *) echo yes ;; esac)/$(q "SELECT count(*) FROM pg_class c JOIN pg_am a ON a.oid = c.relam
+			WHERE c.relname = 'fk_pp' AND a.amname = 'pgcolumnar';")" \
+		"yes/1"
+fi
 
 check "and a partition can still be created the ordinary way" \
 	"$(psql_run "CREATE TABLE fk_pp3 PARTITION OF fk_pp
