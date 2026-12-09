@@ -125,7 +125,7 @@ mergelock() {
 	c1="$(ctid $t 1)"; c2="$(ctid $t 601)"
 	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR SHARE;"
 	sess_sync a "msa" >/dev/null
-	r="$(q "SELECT pgcolumnar.merge_small_groups('$t')" 2>&1)"
+	r="$(q "SET statement_timeout = '10s'; SELECT pgcolumnar.merge_small_groups('$t')" 2>&1)"
 	send a "ROLLBACK;"
 	sess_sync a "msb" >/dev/null
 	[ "$(ctid $t 1)" = "$c1" ] && c1=kept || c1=moved
@@ -142,7 +142,7 @@ expirelock() {
 	small3 "$t"
 	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
 	sess_sync a "ela" >/dev/null
-	r="$(q "SELECT pgcolumnar.expire('$t')" 2>&1)"
+	r="$(q "SET statement_timeout = '10s'; SELECT pgcolumnar.expire('$t')" 2>&1)"
 	send a "ROLLBACK;"
 	sess_sync a "elb" >/dev/null
 	echo "$r|$(q "SELECT count(*) FROM $t WHERE id = 1")|$(q "SELECT count(*) FROM $t WHERE id = 301")"
@@ -165,7 +165,7 @@ record() {
 	q "UPDATE $t SET v = 5 WHERE id IN (1, 2)" >/dev/null
 	q "DELETE FROM $t WHERE id = 2" >/dev/null
 	c="$(ctid $t 1)"
-	q "SELECT pgcolumnar.compact_rewrite('$t', 0.0)" >/dev/null 2>&1
+	q "SET statement_timeout = '10s'; SELECT pgcolumnar.compact_rewrite('$t', 0.0)" >/dev/null 2>&1
 	[ "$(ctid $t 1)" = "$c" ] && l=kept || l=moved
 	d="$(q_state "DELETE FROM $t WHERE id = 1")"
 	send a "COMMIT;"
@@ -250,7 +250,7 @@ pinfirst() {
 	send a "\\echo <<pfa>>"
 	send a "SET pgcolumnar.row_lock_hold_ms = 4000; SET pgcolumnar.row_lock_count_hold = 'pin'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR UPDATE;"
 	h="$(in_hold a)"
-	r="$(q "SELECT pgcolumnar.compact_rewrite('$t', 0.0)" 2>&1)"
+	r="$(q "SET statement_timeout = '10s'; SELECT pgcolumnar.compact_rewrite('$t', 0.0)" 2>&1)"
 	sess_sync a "pfb" >/dev/null
 	o="$(since a "pfa")"
 	send a "ROLLBACK; RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"

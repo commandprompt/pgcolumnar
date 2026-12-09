@@ -50,9 +50,11 @@ def _ctid(dsn, t, i):
 
 
 def _q(dsn, sql):
-    """sql in its own session -> its value, or its SQLSTATE"""
+    """sql in its own session, with a 10 s statement_timeout -> its value, or its SQLSTATE"""
     try:
-        return rl1._one(dsn, sql)
+        with psycopg.connect(dsn, autocommit=True, options="-c statement_timeout=10s") as conn:
+            row = conn.execute(sql).fetchone()
+            return "" if row is None or row[0] is None else str(row[0])
     except psycopg.Error as exc:
         return rl1._err(exc)
 
@@ -112,7 +114,7 @@ def _record(dsn):
         rl1._one(dsn, f"UPDATE {t} SET v = 5 WHERE id IN (1, 2)")
         rl1._one(dsn, f"DELETE FROM {t} WHERE id = 2")
         c = _ctid(dsn, t, 1)
-        rl1._quiet(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+        _q(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
         live = "kept" if _ctid(dsn, t, 1) == c else "moved"
         d = _state(dsn, f"DELETE FROM {t} WHERE id = 1")
         a.commit()
