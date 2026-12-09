@@ -1222,7 +1222,9 @@ catalog_natts	catalog_natts	Natts_options matches the width of pgcolumnar.option
 catalog_natts	catalog_natts	Natts_projection matches the width of pgcolumnar.projection	15;16;17;18;19	never	-
 catalog_natts	catalog_natts	Natts_projection_declaration matches the width of pgcolumnar.projection_declaration	15;16;17;18;19	never	-
 catalog_natts	catalog_natts	Natts_retired_group matches the width of pgcolumnar.retired_group	15;16;17;18;19	never	-
+catalog_natts	catalog_natts	Natts_row_forward matches the width of pgcolumnar.row_forward	15;16;17;18;19	never	-
 catalog_natts	catalog_natts	Natts_row_group matches the width of pgcolumnar.row_group	15;16;17;18;19	never	-
+catalog_natts	catalog_natts	Natts_row_lock_record matches the width of pgcolumnar.row_lock_record	15;16;17;18;19	never	-
 catalog_natts	catalog_natts	Natts_sketch matches the width of pgcolumnar.sketch	15;16;17;18;19	2026-10-27	columnar_metadata.c: Natts_sketch is 3, one short of pgcolumnar.sketch's width (mutation, #1309)
 catalog_natts	catalog_natts	Natts_zone_map matches the width of pgcolumnar.zone_map	15;16;17;18;19	never	-
 catalog_natts	catalog_natts	premise: every constant found was swept	15;16;17;18;19	never	-
@@ -8423,13 +8425,17 @@ native_upgrade_converge	native_upgrade_converge	after ALTER EXTENSION UPDATE, TR
 native_upgrade_converge	native_upgrade_converge	after ALTER EXTENSION UPDATE, pgcolumnar.vacuum() succeeds and keeps them	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	after ALTER EXTENSION UPDATE, the same rows are there	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	control default_version is 1.0-alpha5	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	documented: in the window, a non-key UPDATE of a row held FOR KEY SHARE commits on heap and waits as a key UPDATE here, and a later DELETE waits for the FOR KEY SHARE and gets 55P03	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	every staged install script is the committed fixture, not a leftover	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	fresh 1.0-alpha5 install has objects to compare	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	heap control: documented: in the window, a non-key UPDATE of a row held FOR KEY SHARE commits on heap and waits as a key UPDATE here, and a later DELETE waits for the FOR KEY SHARE and gets 55P03	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	in the window, DROP TABLE is refused and names ALTER EXTENSION UPDATE	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	in the window, FOR KEY SHARE on a row an open DELETE marked reads the flushed mark without crashing, and gets 55P03 at its lock timeout	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	in the window, TRUNCATE is refused and names ALTER EXTENSION UPDATE	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	in the window, a columnar table is written, deleted from and read	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	in the window, pgcolumnar.vacuum() is refused and names ALTER EXTENSION UPDATE	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	in the window, the refused operations changed nothing	15;16;17;18;19	never	-
+native_upgrade_converge	native_upgrade_converge	in the window, two DELETEs and an UPDATE in one row group work	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	premise: every fixture named for staging was staged	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	premise: no earlier run of this suite died with a backup still staged	15;16;17;18;19	never	-
 native_upgrade_converge	native_upgrade_converge	premise: that catalog has no retired_group, which this library deletes from	15;16;17;18;19	never	-
