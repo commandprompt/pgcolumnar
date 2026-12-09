@@ -4234,9 +4234,15 @@ pgcolumnar_version_in_place(Relation rel, uint64 storageId, uint64 rowNumber,
 {
 	NativeRowGroupMetadata *rg;
 
-	if (!TransactionIdIsValid(writer) || !TransactionIdDidCommit(writer))
-		return true;
-	if (PgColumnarRowIsBuffered(rel, rowNumber))
+	/*
+	 * D1: a writer still in the procarray is in place, though the clog may
+	 * already say it committed. Between the two, as while its COMMIT waits for
+	 * a synchronous standby, the latest snapshot cannot see its version yet.
+	 * Heap's HeapTupleSatisfies* ask in this order. This also answers for our
+	 * own transaction, so no buffered version needs a test of its own (N1).
+	 */
+	if (!TransactionIdIsValid(writer) || TransactionIdIsInProgress(writer) ||
+		!TransactionIdDidCommit(writer))
 		return true;
 	PushActiveSnapshot(GetLatestSnapshot());
 	rg = PgColumnarLookupRowGroup(storageId,
@@ -4244,6 +4250,77 @@ pgcolumnar_version_in_place(Relation rel, uint64 storageId, uint64 rowNumber,
 								  rowNumber);
 	PopActiveSnapshot();
 	return rg != NULL;
+}
+
+/*
+ * pgcolumnar_gone_result
+ *		A row lock found the row not live at the latest snapshot (section 1). The
+ *		shared table gave the kind of a mark still unflushed when we found it; a
+ *		flushed one's kind is in its delete_vector row, read at the latest
+ *		snapshot (section 7). A DELETE is TM_Deleted. An UPDATE is TM_Updated:
+ *		under READ COMMITTED, with FIND_LAST_VERSION, that is 40001 rather than
+ *		the new version, by design (section 1, #683) until #2425. No kind at all
+ *		means no delete marks the row: an online rewrite retired its group.
+ */
+static TM_Result
+pgcolumnar_gone_result(uint64 storageId, uint64 rowNumber, uint8 kind,
+					   uint8 flags, TM_FailureData *tmfd)
+{
+	if (kind == PGCOLUMNAR_ROW_MARK_UNKNOWN)
+	{
+		NativeRowGroupMetadata *rg;
+
+		PushActiveSnapshot(GetLatestSnapshot());
+		rg = PgColumnarLookupRowGroup(storageId, GetActiveSnapshot(), rowNumber);
+		if (rg != NULL)
+			kind = PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
+												 rowNumber - rg->firstRowNumber,
+												 GetActiveSnapshot());
+		PopActiveSnapshot();
+	}
+	if (kind == PGCOLUMNAR_ROW_MARK_DELETE)
+		return TM_Deleted;
+	if (kind == PGCOLUMNAR_ROW_MARK_MOVE)
+	{
+		/* heap's own text, as heapam_tuple_lock raises it (B2) */
+		if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
+			ereport(ERROR,
+					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+					 errmsg("tuple to be locked was already moved to another partition due to concurrent update")));
+		ItemPointerSetMovedPartitions(&tmfd->ctid);
+		return TM_Updated;
+	}
+	if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
+		ereport(ERROR,
+				(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+				 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+	return TM_Updated;
+}
+
+/*
+ * pgcolumnar_follow_live
+ *		Step 5 review D2: a version the follow reached with no open writer must
+ *		still be live at the latest snapshot, as the first row is. Before the
+ *		follow tagged it, a committed DELETE or key UPDATE may have removed it;
+ *		heap's heap_lock_updated_tuple_rec returns TM_Updated for that. A
+ *		writer still in the procarray made the version in place, though the
+ *		latest snapshot cannot see it yet (D1).
+ */
+static TM_Result
+pgcolumnar_follow_live(Relation rel, uint64 storageId, uint64 rowNumber,
+					   TransactionId writer, uint8 flags, TM_FailureData *tmfd)
+{
+	bool		live;
+
+	if (TransactionIdIsValid(writer) && TransactionIdIsInProgress(writer))
+		return TM_Ok;
+	PushActiveSnapshot(GetLatestSnapshot());
+	live = PgColumnarRowIsLive(rel, GetActiveSnapshot(), rowNumber);
+	PopActiveSnapshot();
+	if (live)
+		return TM_Ok;
+	return pgcolumnar_gone_result(storageId, rowNumber, PGCOLUMNAR_ROW_MARK_UNKNOWN,
+								  flags, tmfd);
 }
 
 static TM_Result
@@ -4326,7 +4403,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		row = forward;
 		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
 		{
-			result = TM_Ok;
+			result = pgcolumnar_follow_live(rel, storageId, row, writer, flags, tmfd);
 			goto done;
 		}
 		if (kind == PGCOLUMNAR_ROW_MARK_NOKEY)
@@ -4612,47 +4689,12 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	}
 
 	/*
-	 * A writer committed after the caller's snapshot (section 1). The shared
-	 * table gave the kind of a mark still unflushed when we found it; a flushed
-	 * one's kind is in its delete_vector row, read at the latest snapshot
-	 * (section 7). A DELETE is TM_Deleted. An UPDATE is TM_Updated: under READ
-	 * COMMITTED, with FIND_LAST_VERSION, that is 40001 rather than the new
-	 * version, by design (section 1, #683) until #2425. The forward pointer
-	 * (step 4) serves only KeyShare lockers (K1'). No kind at all means
-	 * no delete marks the row: an online rewrite retired its group.
+	 * A writer committed after the caller's snapshot (section 1): the kind
+	 * decides, as pgcolumnar_gone_result says. The forward pointer (step 4)
+	 * serves only KeyShare lockers (K1').
 	 */
-	if (!live && kind == PGCOLUMNAR_ROW_MARK_UNKNOWN)
-	{
-		NativeRowGroupMetadata *rg;
-
-		PushActiveSnapshot(GetLatestSnapshot());
-		rg = PgColumnarLookupRowGroup(storageId, GetActiveSnapshot(), rowNumber);
-		if (rg != NULL)
-			kind = PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
-												 rowNumber - rg->firstRowNumber,
-												 GetActiveSnapshot());
-		PopActiveSnapshot();
-	}
 	if (!live)
-	{
-		if (kind == PGCOLUMNAR_ROW_MARK_DELETE)
-			return TM_Deleted;
-		if (kind == PGCOLUMNAR_ROW_MARK_MOVE)
-		{
-			/* heap's own text, as heapam_tuple_lock raises it (B2) */
-			if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
-				ereport(ERROR,
-						(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-						 errmsg("tuple to be locked was already moved to another partition due to concurrent update")));
-			ItemPointerSetMovedPartitions(&tmfd->ctid);
-			return TM_Updated;
-		}
-		if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
-			ereport(ERROR,
-					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
-					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
-		return TM_Updated;
-	}
+		return pgcolumnar_gone_result(storageId, rowNumber, kind, flags, tmfd);
 
 	if (follow)
 	{
