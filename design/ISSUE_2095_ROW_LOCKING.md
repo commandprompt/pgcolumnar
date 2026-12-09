@@ -355,7 +355,7 @@ could cost O(N × updated rows). Two cases, against today's bitmap-only flush:
 UPDATE. If the first grows quadratically, the forward pointers move to a side
 table keyed by (storage id, row number), like `row_lock_record`.
 
-### Step 4d: the holder count (proposed, for review)
+### Step 4d: the holder count (implemented, for review)
 
 A writer that finds no row-tag holder on its table skips the gate and tag
 tests and the capture. It still sets its pointer and writes its `row_forward`
@@ -413,8 +413,10 @@ say so.
   a non-zero overflow as "holders exist". The locker lowers it at its end.
 - **A backend that dies (condition 5).** A backend killed by a signal makes the
   postmaster reinitialise shared memory, so its counts go with it. A FATAL
-  exit still aborts its transaction, so the callback runs. A
-  `before_shmem_exit` hook lowers anything left, as a last guard.
+  exit still aborts its transaction in ShutdownPostgres, so the ABORT
+  callback runs after the tags are released. There is no `before_shmem_exit`
+  hook: one registered by the extension would run first, while the tags are
+  still held, and lower the count too early.
 - **The pointer and the capture (point 1).** The writer publishes its mark in
   one hold and sets the pointer in a second. In that second hold it reads the
   count again, and captures the old row's holders only if it is non-zero now.
@@ -447,9 +449,9 @@ say so.
   is new, but `lock_twophase_recover` takes the tags again. A flag in shared
   memory starts unset, and until it is set every writer takes the slow path.
   The first writer reads `GetLockStatusData` once, before it takes the mark
-  table's lock. Each row tag or gate lock held by a recovered prepared
-  transaction raises the count of its relation and records the xid in the
-  array, as at PREPARE. Then it sets the flag. Two first writers can race, so
+  table's lock. Each recovered prepared transaction that holds a row
+  tag or gate lock raises the overflow count, and its xid goes in the array.
+  The tag names the storage, not the relation, so no single count fits. Then it sets the flag. Two first writers can race, so
   the scan adds an xid only if the array does not hold it yet. No recovered
   transaction can appear later.
 - **Entries at zero.** An entry is removed when its count reaches 0. The hash
@@ -486,7 +488,9 @@ say so.
   and once they end, the fast path returns.
 - A locker counts, rolls back to a savepoint and commits. Then the fast path
   returns.
-- Two concurrent writers of a table no one has locked both take the fast path.
+- A writer's second UPDATE of a table in the same transaction takes the fast
+  path. Two writers of one table cannot both be open, because the delete
+  vector's lock serializes them, so the arm uses one transaction.
 
 **Mutants.**
 
@@ -495,7 +499,6 @@ say so.
 | COUNTAFTERREAD | the locker raises the count after reading the marks |
 | EARLYDEC | the count falls at a subtransaction abort |
 | COUNTFULLZERO | a refused entry reads as 0 |
-| NOCARRYCOUNT | the count is keyed by storage, so a rewrite resets it |
 | NOROWS | a writer that read count 0 writes no `row_forward` rows |
 | NOREREAD | the writer does not read the count again when it sets the pointer |
 | PREPDEC | the count falls at PREPARE |
@@ -504,8 +507,17 @@ say so.
 | NOREMOVEZERO | an entry stays when its count reaches 0 |
 | LISTSUBCTX | the local list is allocated in the subtransaction's context |
 | WRITERCOUNTS | a writer raises the count |
+| COUNTBEFOREPUB | the writer reads the count in its own hold, before the publish hold |
 
-COUNTAFTERREAD and NOREREAD may need a hold point, as PTRAFTERCAP did.
+**As built.** The count is keyed by the relation's OID, which a rewrite keeps.
+There is nothing to carry, so NOCARRYCOUNT is not a mutant. PREPINPROGRESS
+changes only how long the LWLock is held, not any result, and no arm can see
+it. The sweep tests each xid outside the lock. The windows of COUNTAFTERREAD,
+COUNTBEFOREPUB and NOREREAD are reached with `pgcolumnar.row_lock_count_hold`,
+which pauses for `pgcolumnar.row_lock_hold_ms` at one named point: `locker`,
+`publish` or `pointer`. The local transaction id is already reset when the
+COMMIT callback runs. So the local list is cleared at every transaction end,
+instead of being tested against that id.
 
 ## 8. Online rewrites skip pinned groups (B1, R3)
 

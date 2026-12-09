@@ -238,6 +238,17 @@ table full flushes its own marks of that storage instead. Without
 `shared_preload_libraries` there is no table, and row locking refuses with
 SQLSTATE 0A000.
 
+The same file keeps the holder count (#2095 step 4d), under the same LWLock.
+For each table it counts the transactions that hold or may take a row tag on
+it. A locker raises the count before its first tag on the table and lowers it
+only at top-level end. A writer reads it in the hold that publishes its mark.
+At 0, no tag exists and every later locker will read the mark. The writer then
+skips the tag test, the wait for carried holders, and the capture. It still
+writes its forward pointer. A prepared transaction keeps its count in a slot
+until its xid ends. After a restart, the first writer counts the recovered ones
+from the lock table. Past `pgcolumnar.row_lock_count_entries` tables, one
+overflow count sends every writer to the slow path.
+
 ### columnar_row_lock.c
 Serializes concurrent writers of the same row (issue #5). A columnar update is a
 delete plus an insert, and the table AM takes no row lock, so core never runs
