@@ -8397,6 +8397,8 @@ Removal proof (#2095 step 6 item 2): on the commit before the refusal was remove
 
 The six tests from `test_an_update_of_a_committed_columnar_referencing_row` on hold the referencing side's UPDATE (#2450). From PG 17 core asks the old row's slot whether this transaction inserted it (`slot_is_current_xact_tuple`), and the columnar slot inherited the virtual slot's error, so every UPDATE of a columnar table with a foreign key failed with 0A000. Each arm runs against a heap child as well, in the same session, and the expected value names both answers; whether the check was queued is read as the parent's scans in `pg_stat_xact_user_tables` during the UPDATE.
 
+Step 6 (#2095): NO ACTION from a heap parent into a columnar child, found by OffgridwithJD in #2463. On main `adb03d04` with this branch's tests, the two refused actions fail with 0A000, because `ri_restrict` locks the child's rows FOR KEY SHARE. The third arm, a parent row no child references, is a control and passes there too.
+
 ### Every test
 
 | test | what it holds |
@@ -18000,6 +18002,8 @@ Removal proof, measured on PG 18 in both harnesses with the same red sets. Each 
 
 The heap controls, the documented xmax of a locked row and the crash count are never red, because no change to columnar can redden them.
 
+Step 6 item 5 (#2095): the two tripwires became four `xmax` checks against heap. On main `adb03d04` with this branch's tests, three fail with 0A000. The plain UPDATE's `xmax` 0 holds on main as well, and XMAXALWAYS turns it red. XMAXZERO turns the upsert and FOR UPDATE then UPDATE checks red.
+
 ### Every test
 
 | test | what it holds |
@@ -18290,6 +18294,8 @@ Review round B10 on #2339: 4 checks more. `lp` has one partition, so a check of 
 The twin of `test/current_of.sh`, with the same 110 check names (#2100, and #2453's premise). `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` on a columnar table failed with 0A000 "get latest tid is not supported yet", and `currtid2()` failed the same way: the access method's `tuple_get_latest_tid` callback was unimplemented, and a TID scan for `CURRENT OF` calls it. The callback now leaves the TID where it is, because a columnar row keeps no link to its updated version. The danger is the wrong row, not the error. So each plan shape (the custom scan, Seq Scan, Index Scan, Index Only Scan, Bitmap Heap Scan) runs one cursor over a heap table and a columnar table, with a premise for the plan, and the row the cursor last returned must be the row that changed, and only it, after 1, 1500 and ABSOLUTE 2345 fetches. Under the index shapes it must also be heap's row. Backward fetches, DELETE, two expressions, late materialization on and off, a cursor over a projection scan, a `TABLESAMPLE` Sample Scan, a cursor not on a row, and a PL/pgSQL loop are covered too. A cursor forced to a Tid Range Scan is materialized on columnar and refused (24000), where heap's updates the row. Four differences from heap are pinned, each against a heap premise: a second positioned UPDATE, or a positioned DELETE after a positioned UPDATE, at one position changes nothing; at READ COMMITTED, one after another session updated the row and committed changes nothing; at READ COMMITTED, one after another session's `compact_rewrite` or `recluster` committed changes nothing and the row keeps its value, while heap's VACUUM FULL waits for the cursor (55P03 under a 2 s lock_timeout); and `currtid2()` returns the TID it is given. At REPEATABLE READ the concurrent cases refuse with 40001.
 
 Removal proof, in both harnesses on PG 18, each a `make clean` build, with the same names red in each. Main's source reddens 41 checks, every positioned change on columnar and every `currtid2` arm that returns a row. A callback that moves the TID to the next row number reddens 37 of them. A projection scan that leaves the TID of the next base row (`baseRow + 1`) reddens 1, the projection arm, and a Sample Scan that leaves the TID of the next row (`off + 1`) reddens 1, the columnar `TABLESAMPLE` arm; before those two arms both mutants left all 84 checks green, updating the wrong row. A `tuple_tid_valid` without its offset cap (`return ItemPointerIsValid(tid);`) reddens 1, the `currtid2` arm for an offset past a block's last. A callback that makes the TID invalid crashes the backend on an assertion, which the crash-count check catches in both.
+
+Step 6 (#2095): a cursor declared FOR UPDATE, by the custom scan and by an index, updates the row it last fetched. On main `adb03d04` with this branch's tests, the FETCH fails with 0A000 in both. A small table hits #2464 instead, so the arms use the 3000-row fixture.
 
 ### Every test
 
@@ -19338,6 +19344,8 @@ The arms cover the 4x4 matrix with NOWAIT, and waits. They cover NOWAIT and SKIP
 
 Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 60 pass and 58 fail. Each failing check has the same value in both. Every heap control passes, with the premise and the crash check. Every pgcolumnar check fails. Most fail with 0A000. Where the foreign key could not be created (#2096), they fail with 42P01, or with a missing child row when the arm swallows that error. On main the queue's workers drain no job. Each ledger row names its own reason. The code's own mutants come with the code.
 
+Step 6 (#2095), PG 18, both harnesses with the same names. The new arms cover G2's REPEATABLE READ upserts, including one after a concurrent INSERT of the key. They cover item 3's BEFORE ROW triggers and item 5's `xmax`. They cover G5's partitioned parent with columnar partitions, and step 5b's REPEATABLE READ case. On main `adb03d04` with this branch's tests, every new pgcolumnar check is red but two. Most get 0A000. G5 and 5b get 42P01, because main refuses the foreign key and the child table is never created. The two green on main are claims: ON CONFLICT DO NOTHING's 40001, and a plain UPDATE's `xmax` 0. XMAXALWAYS, which sets the new version's `xmax` on every UPDATE, turns the second red. FILLCALLER, LATESTLOOKUP, XMAXZERO, SELFLOCK0A000, NOFLUSHEDMARK and CMAXCURRENT each redden the arms they target. FILLVISIBLE marks the latest-snapshot fill as this transaction's row. It survives by design: `tuple_satisfies_snapshot` sets the slot's xmin before it answers, so the fill's xmin is never read.
+
 ### Every test
 
 | test | what it holds |
@@ -19378,6 +19386,8 @@ Removal proof: on main `39af2191`, PG 17, both harnesses with the same names, 25
 Batch 4, steps 2 and 3, on `df8dea45`, PG 18, both harnesses with the same names. Six arms each turn red under one mutant and pass on the head. A DELETE's mark read as an UPDATE's (DELASUPD) gives 40001 for the deleted row. SKIP LOCKED keeping the tag of a row it skipped (NOSKIPRELEASE) makes NOWAIT get 55P03 later. An abort that does not forget the backend's marks (NOXACTFORGET) leaves 10 entries in use. A subtransaction abort that does not forget its marks (NOSUBFORGET) leaves 1. A flush that does not remove its marks (NOFLUSHFORGET) leaves 5. A writer that tests only the row's tag, not the gate (NOGATETEST), does not wait for an escalated FOR UPDATE.
 
 One mutant survives by design. Without the sweep of entries whose transaction has ended (NOSWEEP), every check still passes. The sweep is a backup: each way a transaction ends already forgets its own marks, and the three mutants above prove each of those paths. It is there for a backend that dies without running its abort.
+
+Step 6 (#2095), PG 18 with assertions, both harnesses with the same names. The two flushed-mark arms: a writer whose row an open DELETE marked and flushed waits for that DELETE's xid, then gets 40001 when it commits. Without the wait (NOFLUSHWAIT) a writer waits on the delete-vector lock, and `index_only` deadlocks. NOFLUSHWAIT and NOBUSY redden both arms, and NOCOUNT reddens the second, whose flush happens while the writer pauses.
 
 ### Every test
 
@@ -19472,6 +19482,8 @@ Removal proof: on main `39af2191`, PG 17 and PG 18, both harnesses with the same
 Two premises guard the setup (#2095 review N1 and N2). The subscriber must allow 30 replication origins, through `max_replication_slots` up to PG 17 and `max_active_replication_origins` from PG 18. Without the setting it reads 10 on both majors, against 9 subscriptions. The lock arm's publisher UPDATE counts a failure through a file, because the shell runs that arm in a command substitution. With that UPDATE broken, both harnesses report `2 failed`. The old shell code reported `0 failed`, while its twin reported 2.
 
 Step 6 removed the apply refusal, and the suite passes 25 of 25. The REPLICA IDENTITY FULL arm first crashed the subscriber on an assertion build. The apply worker's sequential search copies the matching row into its own slot, and locks the copy's tid. The slot's copy now keeps the row number. Mutant NOTIDCOPY drops it, on `a57dae51`, PG 18. In both harnesses the REPLICA IDENTITY FULL arm and the crash check fail. The other failures follow from the subscriber's restart, so they vary with timing: 8 checks in the shell and 7 in the twin.
+
+Step 6 G4 (#2095), PG 18 and later: a remote UPDATE of a row the subscriber changed itself logs `update_origin_differs`, on columnar as on heap. On main `adb03d04` with this branch's tests, the apply is refused, so the row keeps the local value, `100|0`. PG 15 to 17 have no conflict logging, so both checks are unrunnable there and listed in `expected_unrunnable.txt`.
 
 ### Every test
 
@@ -19590,6 +19602,8 @@ The B2 fix's mutants, on `678b96e6`, the PG 18 cassert build, both harnesses wit
 | WRITERNOCOMMIT | any valid writer counts as committed | 2 here, and 10 in `row_locking`, 4 in the shell `row_locking_conc` |
 
 The READ COMMITTED claim arm gives `groups:4->4`. OffgridwithJD's case cannot arise: the locker took an xid, which holds the oldest xmin back, so VACUUM does not retire the old group.
+
+Step 5b's READ COMMITTED arm (#2095 step 6): a child INSERT's foreign-key check pauses before its pin. `compact_rewrite` moves the parent row meanwhile, and the INSERT gets 40001. It is documented, not fixed (`docs/limitations.md`, #2425), so no mutant aims at it. On main it cannot run: the hold setting does not exist there.
 
 ### Every test
 
