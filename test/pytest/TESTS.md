@@ -7622,12 +7622,15 @@ THE FIX FORGETS THE BOUNDS RATHER THAN RECOMPUTING THEM. After an `ALTER` that c
 
 Independent of the shell suite: its own values (`c`, `Q`, `x`, `q` against the shell's `a`, `B`, `m`, `b`), its own geometry (four groups), and two list partitions where the shell has one range partition. The projection lists the column second, so its storage index differs from the shell's. The check names match.
 
+A TYPED TABLE'S COLUMN CHANGES THROUGH ITS TYPE (#2466). PostgreSQL refuses `ALTER TABLE ... ALTER COLUMN TYPE` on a table created `OF` a composite type, and `ALTER TYPE ... ALTER ATTRIBUTE ... CASCADE` changes the column in place instead, in every typed table and in their partitions and inheritance children. The guard resolved the composite type and walked its inheritors, so no typed table was recorded and every one kept the old bounds and sorted claim. The heap control is a heap table of the same type, changed by the same `ALTER TYPE`. Red on main on PG 18: the twelve typed arms fail in both harnesses and the three new premises pass. Without the typed-table walk the same twelve fail. With the typed tables walked but not their partitions and inheritors, only the partition and inheritance-child arms fail.
+
 ### Every test
 
 | test | what it holds |
 | --- | --- |
 | `test_a_collation_change_without_a_rewrite` | after the change, columnar answers as heap does for: `min`/`max`, a range, an equality, rows written afterwards, a columnar partition reached through its parent, a `vacuum_sorted` table under `ORDER BY ... LIMIT`, and a projection sorted on the column. The extent is never the old collation's bound. The relfilenode is unchanged (premise) |
 | `test_a_type_change_without_a_rewrite` | after int4 to oid, a binary-coercible change that keeps the relfilenode, columnar answers as heap does for `min`/`max`, a range above every int4 value and an equality on a value that was negative; the extent is not int4's bound; a table sorted on the column and a projection sorted on it answer as heap does (#1341 item 19) |
+| `test_a_typed_table_altered_through_its_type` | after `ALTER TYPE ... ALTER ATTRIBUTE c TYPE oid CASCADE`, which rewrites none of them (premise), a columnar typed table answers as a heap table of the same type for an equality, a range above and below, and `min`/`max`; its extent is not int4's bound; a typed table sorted on the column, a typed table's projection sorted on it, a columnar partition of a typed partitioned table and a columnar inheritance child of a typed table answer as heap does (#2466). `test_a_collation_change_without_a_rewrite` also holds the collation-only change made through a type |
 
 ## 104. test_build_needs_pg_config.py: a build with no pg_config refuses, it does not wait on stdin
 
