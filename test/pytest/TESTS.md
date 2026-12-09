@@ -19416,7 +19416,7 @@ Batch 4, steps 2 and 3, on `df8dea45`, PG 18, both harnesses with the same names
 
 One mutant survives by design. Without the sweep of entries whose transaction has ended (NOSWEEP), every check still passes. The sweep is a backup: each way a transaction ends already forgets its own marks, and the three mutants above prove each of those paths. It is there for a backend that dies without running its abort.
 
-Step 6 (#2095), PG 18 with assertions, both harnesses with the same names. The two flushed-mark arms: a writer whose row an open DELETE marked and flushed waits for that DELETE's xid, then gets 40001 when it commits. Without the wait (NOFLUSHWAIT) a writer waits on the delete-vector lock, and `index_only` deadlocks. NOFLUSHWAIT and NOBUSY redden both arms, and NOCOUNT reddens the second, whose flush happens while the writer pauses.
+Step 6 (#2095), PG 18 with assertions, both harnesses with the same names. The two flushed-mark arms: a writer whose row an open DELETE marked and flushed waits for that DELETE's xid, then gets 40001 when it commits. Without the wait (NOFLUSHWAIT) a writer waits on the delete-vector lock, and `index_only` deadlocks. NOFLUSHWAIT and NOBUSY redden both arms, and NOCOUNT reddens the second, whose flush happens while the writer pauses. Two ordering mutants survive, because no hold point reaches their windows. COUNTAFTER reads the flush count after the lock test. COUNTEARLY raises it before the flush takes its group locks. Comments at both call sites name the order.
 
 ### Every test
 

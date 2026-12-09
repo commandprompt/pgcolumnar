@@ -917,7 +917,11 @@ PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid)
 	/*
 	 * Counted before the entries go, so a writer that then finds no entry for
 	 * a row reads the new count (the table's LWLock orders the two), and tests
-	 * the group's lock again. See pgcolumnar_wait_flushed_mark.
+	 * the group's lock again. And counted after the flush took its group
+	 * locks (delete_vector_flush_buffer), so a writer that cached "free"
+	 * before those locks sees the count move (step 6 review, F1). No arm
+	 * reaches either window: COUNTEARLY survives. See
+	 * pgcolumnar_wait_flushed_mark.
 	 */
 	if (RowMarks != NULL)
 		pg_atomic_fetch_add_u64(&RowMarks->flushes, 1);

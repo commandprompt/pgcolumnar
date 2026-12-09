@@ -3740,7 +3740,8 @@ pgcolumnar_capture_holders(Relation rel, uint64 storageId, uint64 oldRowNumber,
  *		group. That answer stays true until a flush removes entries, which
  *		raises the flush count first; so it is cached with the count it was
  *		read under. The count is read before the lock test: a flush that takes
- *		the lock after the test raises the count after it too.
+ *		the lock after the test raises the count after it too (step 6 review,
+ *		F2). No arm reaches that window: COUNTAFTER survives.
  */
 static uint64 flushed_mark_storage;
 static uint64 flushed_mark_group;
