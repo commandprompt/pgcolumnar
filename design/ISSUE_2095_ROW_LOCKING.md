@@ -570,23 +570,29 @@ pin once instead. A follow along the pointers pins each version's group too.
 - A retired group gives `TM_Updated`, as a moved row does today, so READ
   COMMITTED gets 40001 (section 1).
 
-**The rewrite's pins.** `lock_rewrite_groups` covers three paths at once.
-After the storage-row lock and before the group locks:
+**The rewrite's pins.** `lock_rewrite_groups` covers three paths at once. The
+pins come **after** it returns holding the storage-row lock and every group
+lock (step 5 design review, P1). Its loop waits for a busy group holding
+neither class (#2074). A pin held across that wait would close a cycle. The
+rewrite waits for writer T's group lock. T then waits for the pin, with a FOR
+UPDATE of another row of the group. Taken after, a pin is only ever tried:
 
 1. Take the storage pin **conditionally** in AccessExclusive. If it is busy,
-   an escalated locker holds the storage: give back what this round took and
-   rewrite nothing this cycle.
+   an escalated locker holds the storage: give back every lock this call took
+   and rewrite nothing this cycle.
 2. Take each group's pin **conditionally** in AccessExclusive. A busy group is
-   dropped from the set, not waited for.
+   dropped from the set, and its group lock given back.
 3. Drop each group that holds a row with a **live record**: a
    `row_lock_record` row in the group's row range with a holder still in
    progress. This is the finding 10 case. The record's holders hold the old
    version's pin, not the new one's, so the pin alone does not cover it.
 
-The pins are held to commit. They are never waited for, so they add no wait to
-the cycle analysis of #2074. `expire` takes the same storage pin and group pins
-before each group it retires, and skips a busy one. Its groups can hold live
-rows, so it needs them.
+The pins are held to commit and never waited for, so no wait holds a pin.
+`expire` tries the storage pin and each group's pin at the point where it
+retires the group, and skips a busy one. Its groups can hold live rows, so it
+needs them. A caller whose set shrinks re-plans with what is left.
+`merge_small_groups` keeps a run only if it still has two groups and enough
+rows. `recluster` sorts the remaining groups.
 
 **Why compact and lazy VACUUM take no pin.** They retire only groups fully
 deleted as of the oldest xmin. Each delete in such a group committed before
@@ -598,12 +604,33 @@ through an open writer's pointer, which is not this case. The pin would be
 code no arm could tell from its absence, so it is left out. An arm checks the
 claim: a FOR KEY SHARE stays granted while VACUUM retires the other groups.
 
+The claim fails in one case, which is harmless (review, choice 2). At READ
+COMMITTED a locker keeps its tag after its statement, and its xmin moves on.
+L takes FOR KEY SHARE on row R. A non-key UPDATE of R captures L onto the new
+version and commits. L's next statement moves its xmin past the UPDATE, and
+VACUUM retires R's old group while L still holds R's old tag. L's lock lives
+on in the carried record of the new version, in another group. A second arm
+checks that a DELETE of the new version still waits for L after VACUUM.
+
 **Carry or pin, for finding 10.** The design said "carry the record across the
 rewrite, or pin". I propose to skip the group (item 3). Carrying would mean
 rewriting `row_lock_record` and `row_forward` rows inside every rewrite path.
 A record is rare: a row gets one only when a non-key UPDATE found a KeyShare
 holder. Its holders are short FK checks, so the group is skipped for one cycle.
-A record whose holders have all ended no longer pins anything.
+A record whose holders have all ended no longer pins anything. A hot parent
+row under steady FK checks and non-key UPDATEs always has a live record. So
+its group can be skipped on every cycle while that load lasts. That is safe,
+and `docs/limitations.md` says so (step 7).
+
+**A row a rewrite moved (review, P2).** Take a locker that read a row just
+before a rewrite committed. It finds the group retired and gets `TM_Updated`,
+so 40001 at READ COMMITTED. Today only a user's own UPDATE causes that. After step 5 the
+maintenance daemon can too. After step 6 the locker can be a child INSERT's FK
+check, where heap never fails because of VACUUM. A rewrite move is
+a non-key UPDATE by the system. A `row_forward` row per moved row would let
+the locker follow it, as 4d does. Step 5 measures how often a FOR KEY SHARE
+loop at READ COMMITTED gets 40001 while the daemon compacts. The pointer then
+lands as step 5b, before step 6 makes FK checks reach it.
 
 **Arms, red first, in both harnesses:**
 
@@ -618,6 +645,8 @@ A record whose holders have all ended no longer pins anything.
 | a record whose holder ended does not stop the rewrite | group rewritten | RECORDPINSFOREVER |
 | a locker paused between its tag and its pin while a rewrite commits gets `TM_Updated` | 40001 | CHECKBEFOREPIN |
 | a rewrite waits for no pin: with a pin held, it returns at once | under 1 s | WAITINGPIN |
+| T writes group G and stays open, the rewrite waits for G, T locks another row of G: no 40P01 | T's lock goes through | PINBEFORELOCKS |
+| L keeps FOR KEY SHARE across a committed non-key UPDATE at READ COMMITTED, VACUUM retires the old group, and a DELETE of the new version waits for L | `55P03` | (claim arm) |
 | VACUUM retires the other groups while a FOR KEY SHARE is held | granted, groups retired | (claim arm) |
 
 CHECKBEFOREPIN needs a hold point between the tag and the pin, like 4d's.
