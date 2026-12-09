@@ -1,0 +1,256 @@
+"""Online rewrites and row locks (#2095 step 5). The pytest twin of
+`test/row_lock_pin.sh`, every check by the shell's name.
+
+A rewrite must not move a row that a running transaction holds a row lock on, nor a
+row whose carried record still names a running KeyShare holder. merge_small_groups and
+expire skip such a group; compact_rewrite skips a group whose moved row has a live
+record. Lazy VACUUM takes no pin, and two arms check why it needs none. A rewrite tries
+its pins only after its group locks, so a writer it waits for can still lock a row of
+the group.
+
+compact_rewrite's and recluster's own pin arms, and the escalated storage's, are in
+test_row_locking.py and test_row_locking_conc.py.
+"""
+import psycopg
+import pytest
+
+import test_row_locking as rl1
+
+DB = "rlpin"
+
+
+def _small3(dsn, t):
+    """three row groups of 300 rows under a 1000-row limit; rows 1..600 ten days old"""
+    rl1._quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
+    rl1._one(dsn, f"CREATE TABLE {t} (id int PRIMARY KEY, v int, ts timestamptz) USING pgcolumnar")
+    rl1._one(dsn, f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000, "
+                  f"ttl_column => 'ts', ttl_interval => '1 day')")
+    rl1._one(dsn, f"INSERT INTO {t} SELECT g, 0, now() - interval '10 days' FROM generate_series(1, 300) g")
+    rl1._one(dsn, f"INSERT INTO {t} SELECT g, 0, now() - interval '10 days' FROM generate_series(301, 600) g")
+    rl1._one(dsn, f"INSERT INTO {t} SELECT g, 0, now() FROM generate_series(601, 900) g")
+    rl1._one(dsn, f"VACUUM {t}")
+
+
+def _fresh(dsn, t):
+    """3000 rows, a primary key on id, row groups of 1000"""
+    rl1._quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
+    rl1._one(dsn, f"CREATE TABLE {t} (id int PRIMARY KEY, v int) USING pgcolumnar")
+    rl1._one(dsn, f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
+    rl1._one(dsn, f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 3000) g")
+
+
+def _groups(dsn, t):
+    return rl1._read(dsn, f"SELECT count(*) FROM pgcolumnar.row_group WHERE storage_id = pgcolumnar.get_storage_id('{t}')")
+
+
+def _ctid(dsn, t, i):
+    return rl1._read(dsn, f"SELECT ctid FROM {t} WHERE id = {i}")
+
+
+def _q(dsn, sql):
+    """sql in its own session -> its value, or its SQLSTATE"""
+    try:
+        return rl1._one(dsn, sql)
+    except psycopg.Error as exc:
+        return rl1._err(exc)
+
+
+def _state(dsn, sql):
+    """sql in a transaction with a 2 s lock_timeout, rolled back -> its SQLSTATE, or ok"""
+    try:
+        with psycopg.connect(dsn) as conn:
+            conn.execute("SET LOCAL lock_timeout = '2s'")
+            conn.execute(sql)
+            conn.rollback()
+        return "ok"
+    except psycopg.Error as exc:
+        return rl1._err(exc)
+
+
+def _held(dsn, sql):
+    """a session in an open transaction that ran sql"""
+    a = psycopg.connect(dsn)
+    a.execute(sql)
+    return a
+
+
+def _merge_lock(dsn):
+    t = "ms"
+    _small3(dsn, t)
+    c1, c2 = _ctid(dsn, t, 1), _ctid(dsn, t, 601)
+    a = _held(dsn, f"SELECT v FROM {t} WHERE id = 1 FOR SHARE")
+    try:
+        r = _q(dsn, f"SELECT pgcolumnar.merge_small_groups('{t}')")
+    finally:
+        a.rollback()
+        a.close()
+    k1 = "kept" if _ctid(dsn, t, 1) == c1 else "moved"
+    k2 = "kept" if _ctid(dsn, t, 601) == c2 else "moved"
+    return f"{r}|{k1}|{k2}"
+
+
+def _expire_lock(dsn):
+    t = "el"
+    _small3(dsn, t)
+    a = _held(dsn, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE")
+    try:
+        r = _q(dsn, f"SELECT pgcolumnar.expire('{t}')")
+    finally:
+        a.rollback()
+        a.close()
+    return (f"{r}|{rl1._read(dsn, f'SELECT count(*) FROM {t} WHERE id = 1')}"
+            f"|{rl1._read(dsn, f'SELECT count(*) FROM {t} WHERE id = 301')}")
+
+
+def _record(dsn):
+    t = "rr"
+    _fresh(dsn, t)
+    a = _held(dsn, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE")
+    try:
+        rl1._one(dsn, f"UPDATE {t} SET v = 5 WHERE id IN (1, 2)")
+        rl1._one(dsn, f"DELETE FROM {t} WHERE id = 2")
+        c = _ctid(dsn, t, 1)
+        rl1._quiet(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+        live = "kept" if _ctid(dsn, t, 1) == c else "moved"
+        d = _state(dsn, f"DELETE FROM {t} WHERE id = 1")
+        a.commit()
+    finally:
+        a.close()
+    c = _ctid(dsn, t, 1)
+    rl1._quiet(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+    ended = "kept" if _ctid(dsn, t, 1) == c else "moved"
+    return f"live:{live}|del:{d} ended:{ended}"
+
+
+def _vacuum_claim(dsn):
+    t = "vc"
+    _fresh(dsn, t)
+    rl1._one(dsn, f"DELETE FROM {t} WHERE id <= 1000")
+    a = _held(dsn, f"SELECT v FROM {t} WHERE id = 2901 FOR KEY SHARE")
+    try:
+        g0 = _groups(dsn, t)
+        rl1._quiet(dsn, f"VACUUM {t}")
+        g1 = _groups(dsn, t)
+        d = _state(dsn, f"DELETE FROM {t} WHERE id = 2901")
+    finally:
+        a.rollback()
+        a.close()
+    return f"groups:{g0}->{g1}|del:{d}"
+
+
+def _pin_order(dsn):
+    t = "po"
+    _fresh(dsn, t)
+    rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 100 AND 900")
+    b = _held(dsn, f"UPDATE {t} SET v = 1 WHERE id = 5")
+    c = psycopg.connect(dsn, autocommit=True)
+    watch = psycopg.connect(dsn, autocommit=True)
+    got = {}
+    try:
+        c.execute("SET pgcolumnar.rewrite_lock_timeout = '20s'")
+        th = rl1._run_a(c, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0) > 0", got)
+        w = rl1._watch(watch, c.info.backend_pid, th)
+        try:
+            b.execute("SET LOCAL lock_timeout = '5s'")
+            bo = rl1._outcome(b.execute(f"SELECT v FROM {t} WHERE id = 7 FOR UPDATE"))
+        except psycopg.Error as exc:
+            bo = rl1._err(exc)
+        b.commit()
+        th.join(60)
+        co = "c never finished" if th.is_alive() else got.get("a", "no outcome")
+        co = {"ok:True": "ok:t", "ok:False": "ok:f"}.get(co, co)
+        return f"c:{w} b:{bo} c:{co}"
+    finally:
+        b.close()
+        c.close()
+        watch.close()
+
+
+def _rc_vacuum(dsn):
+    t = "rv"
+    _fresh(dsn, t)
+    rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 1000")
+    a = _held(dsn, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE")
+    try:
+        rl1._one(dsn, f"UPDATE {t} SET v = 5 WHERE id = 1")
+        a.execute("SELECT 1")
+        g0 = _groups(dsn, t)
+        rl1._quiet(dsn, f"VACUUM {t}")
+        g1 = _groups(dsn, t)
+        d = _state(dsn, f"DELETE FROM {t} WHERE id = 1")
+    finally:
+        a.rollback()
+        a.close()
+    return f"groups:{g0}->{g1}|del:{d}"
+
+
+@pytest.fixture(scope="module")
+def rp(pgc_cluster):
+    with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
+        conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+        conn.execute(f"CREATE DATABASE {DB}")
+    log = pgc_cluster.datadir / "server.log"
+    crashes = log.read_text(errors="replace").count("terminated by signal")
+    try:
+        dsn = pgc_cluster.dsn(dbname=DB)
+        rl1._one(dsn, "CREATE EXTENSION IF NOT EXISTS pgcolumnar")
+        r = {}
+        _small3(dsn, "pm")
+        r["pmerge"] = _q(dsn, "SELECT pgcolumnar.merge_small_groups('pm')")
+        _small3(dsn, "pe")
+        r["pexpire"] = _q(dsn, "SELECT pgcolumnar.expire('pe')")
+        r["merge"] = _merge_lock(dsn)
+        r["expire"] = _expire_lock(dsn)
+        r["record"] = _record(dsn)
+        r["vacuum"] = _vacuum_claim(dsn)
+        r["pinorder"] = _pin_order(dsn)
+        r["rcvacuum"] = _rc_vacuum(dsn)
+        r["crashes"] = str(log.read_text(errors="replace").count("terminated by signal") - crashes)
+        yield r
+    finally:
+        with psycopg.connect(pgc_cluster.dsn(), autocommit=True) as conn:
+            conn.execute(f"DROP DATABASE IF EXISTS {DB} WITH (FORCE)")
+
+
+def test_premise_merge_small_groups(rp, expect):
+    expect.text(rp["pmerge"], "3",
+                "premise: merge_small_groups merges the three small groups when no row is locked")
+
+
+def test_premise_expire(rp, expect):
+    expect.text(rp["pexpire"], "2",
+                "premise: expire retires the two old groups when no row is locked")
+
+
+def test_merge_skips_a_locked_group(rp, expect):
+    expect.text(rp["merge"], "2|kept|moved",
+                "merge_small_groups skips the row group of a row held FOR SHARE, and merges the others")
+
+
+def test_expire_keeps_a_locked_group(rp, expect):
+    expect.text(rp["expire"], "1|1|0",
+                "expire keeps the row group of a row held FOR KEY SHARE past its retention, and retires the other old group")
+
+
+def test_rewrite_skips_a_live_record(rp, expect):
+    expect.text(rp["record"], "live:kept|del:55P03 ended:moved",
+                "compact_rewrite skips the row group of a row whose carried record names a running FOR KEY SHARE, a DELETE of that row waits for it, and once it ends the rewrite moves the row")
+
+
+def test_vacuum_claim(rp, expect):
+    expect.text(rp["vacuum"], "groups:3->2|del:55P03",
+                "lazy VACUUM retires a fully deleted row group while a FOR KEY SHARE is held in another, and the lock still makes a DELETE wait")
+
+
+def test_pin_order(rp, expect):
+    expect.text(rp["pinorder"], "c:waits b:ok:0 c:ok:t",
+                "a FOR UPDATE by a writer that a waiting compact_rewrite waits for goes through at once, and the rewrite then finishes")
+
+
+def test_rc_vacuum(rp, expect):
+    expect.text(rp["rcvacuum"], "groups:4->4|del:55P03",
+                "a FOR KEY SHARE at READ COMMITTED carried onto a row's new version still makes a DELETE of it wait after VACUUM")
+
+
+def test_pin_no_crash(rp, expect):
+    expect.text(rp["crashes"], "0", "no backend was terminated by a signal")
