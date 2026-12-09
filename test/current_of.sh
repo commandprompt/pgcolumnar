@@ -470,14 +470,16 @@ SQL
 }
 # small_plan TABLE -> the scan node of the positioned UPDATE's plan on TABLE (a partition's for a parent)
 small_plan() {
-	env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At 2>&1 <<SQL |
+	local plan
+	plan="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At 2>&1 <<SQL
 BEGIN;
 DECLARE k CURSOR FOR SELECT id FROM $1 WHERE id > 3;
 FETCH 1 FROM k;
 EXPLAIN (COSTS OFF) UPDATE $1 SET v = 9 WHERE CURRENT OF k;
 ROLLBACK;
 SQL
-	grep -oE '(Custom Scan \(PgColumnarScan\)|Tid Scan|Seq Scan) on [a-z0-9_]+' | head -1 | sed -E 's/ on [a-z0-9_]+$//'
+)"
+	grep -oE '(Custom Scan \(PgColumnarScan\)|Tid Scan|Seq Scan) on [a-z0-9_]+' <<<"$plan" | head -1 | sed -E 's/ on [a-z0-9_]+$//'
 }
 
 check "premise: on heap, a small table's positioned UPDATE uses a Tid Scan" "$(small_plan sh)" "Tid Scan"
