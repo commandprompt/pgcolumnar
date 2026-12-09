@@ -608,3 +608,9 @@
 17 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
 18 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
 19 test_iceberg_nested.py::test_integration_garage_foreign_table unless-env PGC_S3_INTEGRATION_ENDPOINT
+15 test_row_locking_apply.py::test_apply_conflict_origin_heap_control
+15 test_row_locking_apply.py::test_apply_conflict_origin
+16 test_row_locking_apply.py::test_apply_conflict_origin_heap_control
+16 test_row_locking_apply.py::test_apply_conflict_origin
+17 test_row_locking_apply.py::test_apply_conflict_origin_heap_control
+17 test_row_locking_apply.py::test_apply_conflict_origin

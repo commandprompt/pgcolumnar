@@ -3266,4 +3266,5 @@ guard_tests 961
 # #2095 step 6: + 2 (the RR upsert after a concurrent INSERT, test_row_locking.py) = 10482.
 # #2095 step 6: + 8 (four G5 arms in test_row_locking.py, heap and pgcolumnar) = 10490.
 # #2095 step 6: + 2 (the self-join arm with a logging trigger, test_row_locking.py) = 10492.
-cluster_tests 10492
+# #2095 step 6: + 2 (G4 conflict detection, test_row_locking_apply.py) = 10494.
+cluster_tests 10494

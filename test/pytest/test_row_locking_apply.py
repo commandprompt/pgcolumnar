@@ -152,7 +152,7 @@ def la(pgc_cluster):
         origin_guc = "max_active_replication_origins" if major >= 18 else "max_replication_slots"
         _conf(work / "sub", "wal_level=logical", "max_locks_per_transaction=256",
               "max_logical_replication_workers=20", "max_worker_processes=32", "wal_retrieve_retry_interval=1s",
-              "max_replication_slots=30", *([f"{origin_guc}=30"] if origin_guc != "max_replication_slots" else []))
+              "max_replication_slots=30", "track_commit_timestamp=on", *([f"{origin_guc}=30"] if origin_guc != "max_replication_slots" else []))
         sub.start()
         log = work / "sub" / "server.log"
         conninfo = f"host=127.0.0.1 port={pub.port} user=postgres dbname=postgres"
@@ -204,6 +204,34 @@ def la(pgc_cluster):
         _pub(pub, "miss", "UPDATE {t} SET v = 3 WHERE id = 7;")
         _pub(pub, "miss", "INSERT INTO {t} VALUES (9999, 1);")
         r[("miss", "h")], r[("miss", "c")] = _miss(pub, sub, "miss_h"), _miss(pub, sub, "miss_c")
+        # G4: conflict detection (PG 18): the local row's xmin, then its origin
+        r["major"] = major
+        if major >= 18:
+            for s, am in (("h", "heap"), ("c", "pgcolumnar")):
+                _run(pub, f"CREATE TABLE orig_{s} (id int PRIMARY KEY, v int)",
+                     f"INSERT INTO orig_{s} SELECT g, 0 FROM generate_series(1, 10) g",
+                     f"CREATE PUBLICATION p_o_{s} FOR TABLE orig_{s}")
+                _run(sub, f"CREATE TABLE orig_{s} (id int PRIMARY KEY, v int) USING {am}")
+            _run(sub, f"CREATE SUBSCRIPTION s_o_h CONNECTION '{conninfo}' PUBLICATION p_o_h",
+                 f"CREATE SUBSCRIPTION s_c_orig CONNECTION '{conninfo}' PUBLICATION p_o_c")
+            for _ in range(60):
+                if _q(sub, "SELECT (SELECT count(*) FROM orig_h) + (SELECT count(*) FROM orig_c)") == "20":
+                    break
+                time.sleep(1)
+            _run(sub, "UPDATE orig_h SET v = 100 WHERE id = 5; UPDATE orig_c SET v = 100 WHERE id = 5;")
+            _pub_one(pub, "UPDATE orig_h SET v = 7 WHERE id = 5; UPDATE orig_c SET v = 7 WHERE id = 5;")
+            for s in "hc":
+                v = ""
+                for _ in range(40):
+                    v = _q(sub, f"SELECT v FROM orig_{s} WHERE id = 5")
+                    if v == "7":
+                        break
+                    time.sleep(0.5)
+                r[("orig", s)] = v + "|" + _log_count(
+                    log, f'conflict detected on relation "public.orig_{s}": conflict=update_origin_differs')
+            _run(sub, "DROP SUBSCRIPTION s_o_h")
+            _run(sub, "ALTER SUBSCRIPTION s_c_orig DISABLE", "ALTER SUBSCRIPTION s_c_orig SET (slot_name = NONE)",
+                 "DROP SUBSCRIPTION s_c_orig")
         # apply_error_count counts every apply error, whatever its text (C6)
         applyerr = "SELECT coalesce(sum(apply_error_count), 0) FROM pg_stat_subscription_stats WHERE subname"
         r["pubfail"] = f"{PUBFAIL[0]} failed"
@@ -289,6 +317,26 @@ def test_apply_miss(la, expect):
     if _runnable(la, expect):
         expect.text(la[("miss", "c")], "0:1|the rest match",
                     "an applied UPDATE of a row the subscriber deleted is skipped, and the next INSERT arrives")
+
+
+def _orig(la, expect, s, want, name):
+    if not _runnable(la, expect):
+        return
+    if la["major"] < 18:
+        expect.cannot_run("UNSUPPORTED_MAJOR", f"conflict logging needs PostgreSQL 18; this server is {la['major']}",
+                          name=name)
+        return
+    expect.text(la[("orig", s)], want, name)
+
+
+def test_apply_conflict_origin_heap_control(la, expect):
+    _orig(la, expect, "h", "7|1",
+          "heap control: G4: a remote UPDATE of a row the subscriber changed locally logs update_origin_differs and applies")
+
+
+def test_apply_conflict_origin(la, expect):
+    _orig(la, expect, "c", "7|1",
+          "G4: a remote UPDATE of a row the subscriber changed locally logs update_origin_differs and applies, as on heap")
 
 
 def test_apply_premise_published(la, expect):
