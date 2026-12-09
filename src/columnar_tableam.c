@@ -4303,25 +4303,48 @@ pgcolumnar_gone_result(uint64 storageId, uint64 rowNumber, uint8 kind,
  *		Step 5 review D2: a version the follow reached with no open writer must
  *		still be live at the latest snapshot, as the first row is. Before the
  *		follow tagged it, a committed DELETE or key UPDATE may have removed it;
- *		heap's heap_lock_updated_tuple_rec returns TM_Updated for that. A
- *		writer still in the procarray made the version in place, though the
- *		latest snapshot cannot see it yet (D1).
+ *		heap's heap_lock_updated_tuple_rec returns TM_Updated for that. Three
+ *		writers answer without the read, in heap's order:
+ *		- one still in the procarray: the version is in place, though the
+ *		  latest snapshot cannot see it yet (D1);
+ *		- one that aborted, whole or to a savepoint: the chain ends at the
+ *		  version before, which the follow already holds (DEF-1);
+ *		and a committed non-key UPDATE of this version sets *onward, so the
+ *		follow moves on to the version after it and locks that (DEF-2).
  */
 static TM_Result
 pgcolumnar_follow_live(Relation rel, uint64 storageId, uint64 rowNumber,
-					   TransactionId writer, uint8 flags, TM_FailureData *tmfd)
+					   TransactionId writer, uint8 flags, TM_FailureData *tmfd,
+					   bool *onward)
 {
 	bool		live;
+	uint8		kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
+	NativeRowGroupMetadata *rg;
 
+	*onward = false;
 	if (TransactionIdIsValid(writer) && TransactionIdIsInProgress(writer))
+		return TM_Ok;
+	if (TransactionIdIsValid(writer) && !TransactionIdDidCommit(writer))
 		return TM_Ok;
 	PushActiveSnapshot(GetLatestSnapshot());
 	live = PgColumnarRowIsLive(rel, GetActiveSnapshot(), rowNumber);
+	if (!live)
+	{
+		rg = PgColumnarLookupRowGroup(storageId, GetActiveSnapshot(), rowNumber);
+		if (rg != NULL)
+			kind = PgColumnarDeleteVectorRowKind(storageId, rg->groupNumber,
+												 rowNumber - rg->firstRowNumber,
+												 GetActiveSnapshot());
+	}
 	PopActiveSnapshot();
 	if (live)
 		return TM_Ok;
-	return pgcolumnar_gone_result(storageId, rowNumber, PGCOLUMNAR_ROW_MARK_UNKNOWN,
-								  flags, tmfd);
+	if (kind == PGCOLUMNAR_ROW_MARK_NOKEY)
+	{
+		*onward = true;
+		return TM_Ok;
+	}
+	return pgcolumnar_gone_result(storageId, rowNumber, kind, flags, tmfd);
 }
 
 static TM_Result
@@ -4404,8 +4427,21 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		row = forward;
 		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
 		{
-			result = pgcolumnar_follow_live(rel, storageId, row, writer, flags, tmfd);
-			goto done;
+			bool		onward;
+
+			result = pgcolumnar_follow_live(rel, storageId, row, writer, flags,
+											tmfd, &onward);
+			if (!onward)
+				goto done;
+
+			/*
+			 * DEF-2: the catalog read at the loop's top finds this version's
+			 * forward pointer. Its writer committed, so the next version's
+			 * check reads it at the latest snapshot rather than asking it.
+			 */
+			writer = InvalidTransactionId;
+			forward = 0;
+			continue;
 		}
 		if (kind == PGCOLUMNAR_ROW_MARK_NOKEY)
 		{
