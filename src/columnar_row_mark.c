@@ -120,6 +120,7 @@ typedef struct RowMarkShared
 	int			nPrepared;		/* used slots of prepared[] */
 	int			maxPrepared;
 	pg_atomic_uint64 fastWrites;	/* rows written without the tag test */
+	pg_atomic_uint64 flushes;	/* flushes that removed entries: see PgColumnarRowMarkFlushed */
 	RowCountPrepared prepared[FLEXIBLE_ARRAY_MEMBER];
 } RowMarkShared;
 
@@ -220,6 +221,7 @@ row_mark_shmem_startup(void)
 		RowMarks->nPrepared = 0;
 		RowMarks->maxPrepared = row_count_max_prepared();
 		pg_atomic_init_u64(&RowMarks->fastWrites, 0);
+		pg_atomic_init_u64(&RowMarks->flushes, 0);
 		memset(RowMarks->prepared, 0,
 			   sizeof(RowCountPrepared) * RowMarks->maxPrepared);
 	}
@@ -894,7 +896,24 @@ PgColumnarRowMarkCountOverflow(void)
 void
 PgColumnarRowMarkFlushed(uint64 storageId, SubTransactionId subid)
 {
+	/*
+	 * Counted before the entries go, so a writer that then finds no entry for
+	 * a row reads the new count (the table's LWLock orders the two), and tests
+	 * the group's lock again. See pgcolumnar_wait_flushed_mark.
+	 */
+	if (RowMarks != NULL)
+		pg_atomic_fetch_add_u64(&RowMarks->flushes, 1);
 	row_mark_forget(true, storageId, true, subid);
+}
+
+/*
+ * PgColumnarRowMarkFlushCount
+ *		How many flushes have removed entries since the server started.
+ */
+uint64
+PgColumnarRowMarkFlushCount(void)
+{
+	return RowMarks != NULL ? pg_atomic_read_u64(&RowMarks->flushes) : 0;
 }
 
 /*

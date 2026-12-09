@@ -20,6 +20,8 @@
 #include "columnar.h"
 
 extern void PgColumnarMarkRowForward(Relation rel, uint64 oldRow, uint64 newRow);
+extern bool PgColumnarDeleteVectorGroupOf(Relation rel, uint64 storageId, uint64 rowNumber,
+										  uint64 *groupNumber);
 extern void PgColumnarMarkRowDeleted(Relation rel, uint64 rowNumber, CommandId cid,
 									 uint8 kind);
 

@@ -215,7 +215,14 @@ delete_vector_find_row_group(DeleteVectorBuffer *buf, uint64 rowNumber)
 		rowNumber < buf->lastGroup->firstRowNumber + buf->lastGroup->rowCount)
 		return buf->lastGroup;
 
-	for (attempt = 0; attempt < 2; attempt++)
+	/*
+	 * Three tries: the cached list, the list at the active snapshot, then the
+	 * list at the latest snapshot. A row only the latest snapshot covers is one
+	 * a row lock returned in place of an older version: ON CONFLICT DO UPDATE
+	 * updates the conflicting row's newest version, which the statement's
+	 * snapshot can predate, as heap does (#2095 step 6 item 1).
+	 */
+	for (attempt = 0; attempt < 3; attempt++)
 	{
 		foreach(lc, buf->rowGroupCache)
 		{
@@ -229,15 +236,20 @@ delete_vector_find_row_group(DeleteVectorBuffer *buf, uint64 rowNumber)
 			}
 		}
 
-		if (attempt == 0)
+		if (attempt < 2)
 		{
 			MemoryContext oldContext =
 				MemoryContextSwitchTo(PgColumnarDeleteVectorContext);
-			Snapshot	snap = PgColumnarCatalogSnapshot(GetActiveSnapshot());
+			Snapshot	snap;
 
+			if (attempt == 1)
+				PushActiveSnapshot(GetLatestSnapshot());
+			snap = PgColumnarCatalogSnapshot(GetActiveSnapshot());
 			list_free_deep(buf->rowGroupCache);
 			buf->rowGroupCache = PgColumnarReadRowGroupList(buf->storageId, snap);
 			buf->lastGroup = NULL;	/* points into the list just replaced */
+			if (attempt == 1)
+				PopActiveSnapshot();
 			MemoryContextSwitchTo(oldContext);
 		}
 	}
@@ -287,6 +299,24 @@ delete_vector_get_chunk(DeleteVectorBuffer *buf, uint64 stripeId, int chunkId,
 	MemoryContextSwitchTo(oldContext);
 
 	return chunk;
+}
+
+/*
+ * PgColumnarDeleteVectorGroupOf
+ *		The row group a mark of rowNumber goes to, as PgColumnarMarkRowDeleted
+ *		finds it: false when none covers the row.
+ */
+bool
+PgColumnarDeleteVectorGroupOf(Relation rel, uint64 storageId, uint64 rowNumber,
+							  uint64 *groupNumber)
+{
+	NativeRowGroupMetadata *rg =
+		delete_vector_find_row_group(delete_vector_get_buffer(rel, storageId), rowNumber);
+
+	if (rg == NULL)
+		return false;
+	*groupNumber = rg->groupNumber;
+	return true;
 }
 
 /*

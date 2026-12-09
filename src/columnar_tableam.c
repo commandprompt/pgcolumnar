@@ -3670,17 +3670,51 @@ pgcolumnar_capture_holders(Relation rel, uint64 storageId, uint64 oldRowNumber,
  *		nested read) and a second DELETE of the same rows deadlocked: the second
  *		marked the first's next row, and the first's flush waited for the
  *		second's group lock (index_only, #2095 step 6).
+ *
+ *		THE FILTER. A dirty read per row cost a 1M-row UPDATE 4.3 s -> 19.5 s.
+ *		A flush takes its group's lock (class 101) before it writes the catalog
+ *		row and holds it to commit. So when no other transaction holds that
+ *		lock, no other transaction still in progress has a flushed mark in the
+ *		group. That answer stays true until a flush removes entries, which
+ *		raises the flush count first; so it is cached with the count it was
+ *		read under. The count is read before the lock test: a flush that takes
+ *		the lock after the test raises the count after it too.
  */
+static uint64 flushed_mark_storage;
+static uint64 flushed_mark_group;
+static uint64 flushed_mark_count;
+static bool flushed_mark_free = false;
+
 static void
-pgcolumnar_wait_flushed_mark(Relation rel, uint64 rowNumber, ItemPointer tid,
-							 XLTW_Oper oper)
+pgcolumnar_wait_flushed_mark(Relation rel, uint64 storageId, uint64 rowNumber,
+							 ItemPointer tid, XLTW_Oper oper)
 {
-	int			natts = RelationGetDescr(rel)->natts;
-	Datum	   *values = palloc(sizeof(Datum) * Max(natts, 1));
-	bool	   *nulls = palloc(sizeof(bool) * Max(natts, 1));
+	int			natts;
+	Datum	   *values;
+	bool	   *nulls;
 	SnapshotData dirty;
 	TransactionId xwait;
+	uint64		count = PgColumnarRowMarkFlushCount();
+	uint64		group;
 
+	if (PgColumnarDeleteVectorGroupOf(rel, storageId, rowNumber, &group))
+	{
+		if (flushed_mark_free && flushed_mark_storage == storageId &&
+			flushed_mark_group == group && flushed_mark_count == count)
+			return;
+		if (!PgColumnarChunkGroupBusy(storageId, group))
+		{
+			flushed_mark_storage = storageId;
+			flushed_mark_group = group;
+			flushed_mark_count = count;
+			flushed_mark_free = true;
+			return;
+		}
+	}
+
+	natts = RelationGetDescr(rel)->natts;
+	values = palloc(sizeof(Datum) * Max(natts, 1));
+	nulls = palloc(sizeof(bool) * Max(natts, 1));
 	InitDirtySnapshot(dirty);
 	(void) PgColumnarReadRowByNumberCols(rel, &dirty, rowNumber, values, nulls, NULL);
 	pfree(values);
@@ -3706,14 +3740,15 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 						ItemPointer tid, XLTW_Oper oper, bool *holders)
 {
 	TransactionId owner;
+	uint64		storageId = PgColumnarStorageId(rel);
 
 	PgColumnarRowCountBeforeWrite();
 	for (;;)
 	{
-		if (PgColumnarRowMarkPublish(PgColumnarStorageId(rel), rowNumber, kind,
+		if (PgColumnarRowMarkPublish(storageId, rowNumber, kind,
 									 &owner, RelationGetRelid(rel), holders))
 		{
-			pgcolumnar_wait_flushed_mark(rel, rowNumber, tid, oper);
+			pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper);
 			return true;
 		}
 		if (!TransactionIdIsValid(owner))
@@ -3731,7 +3766,7 @@ pgcolumnar_publish_mark(Relation rel, uint64 rowNumber, uint8 kind,
 					(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
 					 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
 	}
-	pgcolumnar_wait_flushed_mark(rel, rowNumber, tid, oper);
+	pgcolumnar_wait_flushed_mark(rel, storageId, rowNumber, tid, oper);
 	/* a mark in the catalog: the holders are not known, so test as before */
 	*holders = true;
 	PgColumnarFlushDeleteVectorForRelation(rel);
