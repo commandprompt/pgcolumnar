@@ -4056,9 +4056,38 @@ pgcolumnar_follow_release(Relation rel, const uint64 *taken, int ntaken,
  *		DELETE is TM_Deleted, anything else TM_Updated, which under READ
  *		COMMITTED with FIND_LAST_VERSION is 40001, as for the first row.
  */
+/*
+ * pgcolumnar_version_in_place
+ *		Step 5 review B2: after the follow pins a version, is it still where the
+ *		pin says? A rewrite moves only committed rows. So while the version's
+ *		writer has not committed, no rewrite has moved it, and the pin keeps one
+ *		off it from now on. Once the writer has committed, the latest snapshot
+ *		must show the version in a group; no group means a rewrite retired it
+ *		before the pin. The writer's status is read first, so a writer that
+ *		commits during the lookup is not taken for a retired version. An unknown
+ *		writer counts as in place, as before this check.
+ */
+static bool
+pgcolumnar_version_in_place(Relation rel, uint64 storageId, uint64 rowNumber,
+							TransactionId writer)
+{
+	NativeRowGroupMetadata *rg;
+
+	if (!TransactionIdIsValid(writer) || !TransactionIdDidCommit(writer))
+		return true;
+	if (PgColumnarRowIsBuffered(rel, rowNumber))
+		return true;
+	PushActiveSnapshot(GetLatestSnapshot());
+	rg = PgColumnarLookupRowGroup(storageId,
+								  PgColumnarCatalogSnapshot(GetActiveSnapshot()),
+								  rowNumber);
+	PopActiveSnapshot();
+	return rg != NULL;
+}
+
 static TM_Result
 pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
-						  uint64 forward, LockTupleMode mode,
+						  uint64 forward, TransactionId writer, LockTupleMode mode,
 						  LockWaitPolicy wait_policy, uint8 flags,
 						  TM_FailureData *tmfd, TupleTableSlot *slot)
 {
@@ -4122,6 +4151,17 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			goto done;
 		}
 
+		/* step 5 review B2: then checked, as the first row is (D2) */
+		if (!pgcolumnar_version_in_place(rel, storageId, forward, writer))
+		{
+			if ((flags & TUPLE_LOCK_FLAG_FIND_LAST_VERSION) != 0)
+				ereport(ERROR,
+						(errcode(ERRCODE_T_R_SERIALIZATION_FAILURE),
+						 errmsg("columnar: could not serialize access due to concurrent update or delete of the same row")));
+			result = TM_Updated;
+			goto done;
+		}
+
 		row = forward;
 		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
 		{
@@ -4129,7 +4169,10 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			goto done;
 		}
 		if (kind == PGCOLUMNAR_ROW_MARK_NOKEY)
+		{
+			writer = xwait;		/* the next version's writer (B2) */
 			continue;
+		}
 
 		/* a delete, key update or move by an open writer: wait for it */
 		tmfd->xmax = xwait;
@@ -4219,6 +4262,7 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	bool		fresh;
 	bool		live;
 	bool		follow = false;
+	TransactionId followWriter = InvalidTransactionId;	/* B2 */
 	uint64		forward = 0;
 
 	ItemPointerCopy(tid, &tmfd->ctid);
@@ -4312,6 +4356,7 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 		if (mode == LockTupleKeyShare && k == PGCOLUMNAR_ROW_MARK_NOKEY)
 		{
 			follow = true;	/* and lock the new version below (section 6) */
+			followWriter = xwait;
 			break;
 		}
 
@@ -4420,7 +4465,8 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	if (follow)
 	{
 		result = pgcolumnar_follow_forward(rel, storageId, rowNumber, forward,
-										   mode, wait_policy, flags, tmfd, slot);
+										   followWriter, mode, wait_policy,
+										   flags, tmfd, slot);
 		if (result != TM_Ok)
 		{
 			/* SKIP LOCKED: a skipped row must not stay locked */

@@ -865,9 +865,10 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
  *		flushed, and that group is pinned. A row the writer still buffers has
  *		no group yet, so the storage pin stands for it: once the writer
  *		commits, no rewrite can move it while this lock stands. A row in this
- *		transaction's own buffer needs no pin, and a retired group's row is
- *		not live, so the caller's read returns TM_Updated; the storage pin it
- *		takes there is conservative.
+ *		transaction's own buffer needs no pin. A retired group's row gets the
+ *		storage pin too, which is conservative: the first row's read at the
+ *		latest snapshot then returns TM_Updated, and a follow's check after its
+ *		pin does the same (pgcolumnar_version_in_place, step 5 review B2).
  */
 TM_Result
 PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockWaitPolicy waitPolicy)
