@@ -16041,9 +16041,9 @@ Two mutants pass: the flag cleared in the `ProcGlobal` mirror but not in `MyProc
 | `test_premise_upsert_update_writer_held` | premise: the writer of id 2 is held before its row_group row |
 | `test_upsert_update_waits` | an upsert DO UPDATE of id 2 waits on a lock while the writer is held (#2266 B1) |
 | `test_premise_upsert_update_still_held` | premise: the writer was still held while the upsert waited |
-| `test_upsert_update_0a000` | the upsert then fails with 0A000, main's row-locking limitation (#2266 B1) |
+| `test_upsert_update_updates` | the upsert then updates the writer's row, as heap (#2094) |
 | `test_premise_upsert_update_writer_committed` | premise: the writer's INSERT committed |
-| `test_upsert_update_row` | id 2 holds the writer's row |
+| `test_upsert_update_row` | id 2 holds the writer's row with the upsert's update |
 
 ## 367. test_vacuum_retire_snapshot.py: a group lazy VACUUM retires stays retired when another session reads it meanwhile
 
