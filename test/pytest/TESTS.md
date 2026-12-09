@@ -485,6 +485,7 @@ behaviour, the source of that number is named.
 - [437. test_row_locking.py: row locks on a columnar table give heap's results](#437-test_row_lockingpy-row-locks-on-a-columnar-table-give-heaps-results)
 - [438. test_row_locking_conc.py: row locks under concurrency give heap's results, or the design's documented ones](#438-test_row_locking_concpy-row-locks-under-concurrency-give-heaps-results-or-the-designs-documented-ones)
 - [439. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table](#439-test_row_locking_applypy-logical-replication-applies-update-and-delete-to-a-columnar-table)
+- [440. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock](#440-test_row_lock_countpy-the-holder-count-gives-writers-a-fast-path-and-never-misses-a-row-lock)
 
 ## 1. How to read a test in here
 
