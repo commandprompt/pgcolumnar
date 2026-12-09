@@ -3258,7 +3258,6 @@ guard_tests 961
 # restated by jdatcmd onto 7d17e877: 10180 + 0 (this branch's tests) = 10180.
 # #2462 (OffgridwithJD): 10180 + 19 (test_fk_crosscheck.py, the twin of the new fk_crosscheck suite) = 10199.
 # #2462 review (jdatcmd, the moved-row arm): 10199 + 2 (test_fk_crosscheck.py, 19 -> 21) = 10201.
-# restated by jdatcmd onto a9dc962b: 10201 + 318 (this branch's tests) = 10519.
-# #2095 step 5 review D1, D2: + 5 (test_row_lock_pin.py) = 10524.
-# #2095 step 5 review DEF-1, DEF-2: + 8 (4 arms x 2, test_row_locking.py) + 2 (test_row_lock_pin.py) = 10534.
-cluster_tests 10534
+# #2466 (OffgridwithJD): 10201 + 1 (test_collation_change.py, test_a_typed_table_altered_through_its_type) = 10202.
+# restated by jdatcmd onto 36162c6e: 10202 + 333 (this branch's tests) = 10535.
+cluster_tests 10535

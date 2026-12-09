@@ -6742,6 +6742,12 @@ pgcolumnar_reject_drop_projected_column(AlterTableStmt *stmt)
  * such a column (vacuum_sorted, #751) is in the old order too: its claim to the
  * planner names the key by column, not by type, so the recorded kind is cleared,
  * which the planner already reads as "order unknown" and refuses.
+ *
+ * A TYPED table's column changes through its type (#2466): ALTER TYPE ... ALTER
+ * ATTRIBUTE ... CASCADE arrives as an AlterTableStmt whose objtype is OBJECT_TYPE
+ * and whose relation is the composite type. Its typed tables are found by
+ * pg_class.reloftype, as the RENAME ATTRIBUTE hook finds them (#2177), and their
+ * partitions and inheritors are walked as above.
  */
 typedef struct PgColumnarCollationsBefore
 {
@@ -6767,6 +6773,37 @@ pgcolumnar_attcollation_and_type(Oid relid, AttrNumber attnum, Oid *coll, Oid *t
 	}
 }
 
+/*
+ * pgcolumnar_typed_tables
+ *		The tables whose row type is typeOid (pg_class.reloftype), found as
+ *		PostgreSQL's own find_typed_table_dependencies finds them: pg_class has
+ *		no index on reloftype. The rename that calls this already holds
+ *		AccessExclusiveLock on each of them. pgcolumnar_collations_before
+ *		calls it before ALTER TYPE ... ALTER ATTRIBUTE runs and takes no lock
+ *		on them, as it takes none on a named table (#2466).
+ */
+static List *
+pgcolumnar_typed_tables(Oid typeOid)
+{
+	Relation	classRel;
+	ScanKeyData key[1];
+	SysScanDesc scan;
+	HeapTuple	tuple;
+	List	   *result = NIL;
+
+	if (!OidIsValid(typeOid))
+		return NIL;
+	classRel = table_open(RelationRelationId, AccessShareLock);
+	ScanKeyInit(&key[0], Anum_pg_class_reloftype, BTEqualStrategyNumber,
+				F_OIDEQ, ObjectIdGetDatum(typeOid));
+	scan = systable_beginscan(classRel, InvalidOid, false, NULL, 1, key);
+	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
+		result = lappend_oid(result, ((Form_pg_class) GETSTRUCT(tuple))->oid);
+	systable_endscan(scan);
+	table_close(classRel, AccessShareLock);
+	return result;
+}
+
 static List *
 pgcolumnar_collations_before(AlterTableStmt *stmt)
 {
@@ -6784,7 +6821,31 @@ pgcolumnar_collations_before(AlterTableStmt *stmt)
 	relid = RangeVarGetRelid(stmt->relation, NoLock, true);
 	if (!OidIsValid(relid))
 		return NIL;
-	rels = find_all_inheritors(relid, NoLock, NULL);
+	if (stmt->objtype == OBJECT_TYPE)
+	{
+		/*
+		 * ALTER TYPE ... ALTER ATTRIBUTE ... CASCADE (#2466): the relation
+		 * named is the composite type, and the columns changed are those of
+		 * every table of that type, and of their partitions and inheritance
+		 * children, to which the change recurses. A typed table is no
+		 * inheritor of its type, so walking the type's inheritors recorded
+		 * nothing, and a typed table kept int4's or the old collation's
+		 * bounds. PostgreSQL refuses ALTER TABLE ... ALTER COLUMN TYPE on a
+		 * typed table, so this is the only way its column changes type.
+		 */
+		List	   *typed;
+
+		if (get_rel_relkind(relid) != RELKIND_COMPOSITE_TYPE)
+			return NIL;
+		typed = pgcolumnar_typed_tables(get_rel_type_id(relid));
+		rels = NIL;
+		foreach(lc, typed)
+			rels = list_concat_unique_oid(rels,
+										  find_all_inheritors(lfirst_oid(lc), NoLock, NULL));
+		list_free(typed);
+	}
+	else
+		rels = find_all_inheritors(relid, NoLock, NULL);
 	foreach(lc, rels)
 	{
 		Oid			r = lfirst_oid(lc);
@@ -6980,35 +7041,6 @@ pgcolumnar_follow_column_rename(Oid relid, const char *oldName, const char *newN
 		PgColumnarRenameProjectionDeclarationColumn(kid, oldName, newName);
 	}
 	list_free(kin);
-}
-
-/*
- * pgcolumnar_typed_tables
- *		The tables whose row type is typeOid (pg_class.reloftype), found as
- *		PostgreSQL's own find_typed_table_dependencies finds them: pg_class has
- *		no index on reloftype. The rename that calls this already holds
- *		AccessExclusiveLock on each of them.
- */
-static List *
-pgcolumnar_typed_tables(Oid typeOid)
-{
-	Relation	classRel;
-	ScanKeyData key[1];
-	SysScanDesc scan;
-	HeapTuple	tuple;
-	List	   *result = NIL;
-
-	if (!OidIsValid(typeOid))
-		return NIL;
-	classRel = table_open(RelationRelationId, AccessShareLock);
-	ScanKeyInit(&key[0], Anum_pg_class_reloftype, BTEqualStrategyNumber,
-				F_OIDEQ, ObjectIdGetDatum(typeOid));
-	scan = systable_beginscan(classRel, InvalidOid, false, NULL, 1, key);
-	while (HeapTupleIsValid(tuple = systable_getnext(scan)))
-		result = lappend_oid(result, ((Form_pg_class) GETSTRUCT(tuple))->oid);
-	systable_endscan(scan);
-	table_close(classRel, AccessShareLock);
-	return result;
 }
 
 /*
