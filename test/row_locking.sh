@@ -375,6 +375,20 @@ both "an UPDATE whose BEFORE ROW trigger updated a later row of the same stateme
 	"none|27000|1:0,2:0" "none|27000|1:0,2:0" trigupd "SELECT 1;" COMMIT "UPDATE %s SET v = v + 1 WHERE id IN (1, 2);" "" "" \
 	"SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM %s WHERE id IN (1, 2)"
 
+# ---- DEF-1: the follow's writer aborts (step 5 review of 15fe279d) ----------------------
+# b updates row 1 and locks its own new version FOR UPDATE, so a, which follows to that
+# version, waits for b's lock. b then rolls back, or rolls back to a savepoint and stays
+# open for a second. Heap's heap_lock_updated_tuple_rec ends the chain at an aborted
+# version, and a is granted. ABORTOK's inverse gives 40001.
+both "DEF-1: a FOR KEY SHARE that follows to a new version whose writer rolls back is granted the row, as heap" \
+	"waits|ok:0|1:0" "waits|ok:0|1:0" "" "UPDATE %s SET v = 5 WHERE id = 1; SELECT v FROM %s WHERE id = 1 FOR UPDATE;" "ROLLBACK" "SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;" "BEGIN;" "ROLLBACK;"
+both "DEF-1: a FOR KEY SHARE that follows to a new version whose writer rolls back to a savepoint is granted the row, as heap" \
+	"waits|ok:0|1:0" "waits|ok:0|1:0" "" "SAVEPOINT s; UPDATE %s SET v = 5 WHERE id = 1; SELECT v FROM %s WHERE id = 1 FOR UPDATE;" "ROLLBACK TO s; SELECT pg_sleep(1); COMMIT" "SELECT v FROM %s WHERE id = 1 FOR KEY SHARE;" "BEGIN;" "ROLLBACK;"
+both "DEF-1: a child INSERT whose foreign-key check follows to a new version whose writer rolls back succeeds, as heap" \
+	"waits|ok|1" "waits|ok|1" fk "UPDATE %s SET v = 5 WHERE id = 1; SELECT v FROM %s WHERE id = 1 FOR UPDATE;" "ROLLBACK" "INSERT INTO %s_c VALUES (1);" "" "" "SELECT count(*)::text FROM %s_c"
+both "DEF-1: a child INSERT whose foreign-key check follows to a new version whose writer rolls back to a savepoint succeeds, as heap" \
+	"waits|ok|1" "waits|ok|1" fk "SAVEPOINT s; UPDATE %s SET v = 5 WHERE id = 1; SELECT v FROM %s WHERE id = 1 FOR UPDATE;" "ROLLBACK TO s; SELECT pg_sleep(1); COMMIT" "INSERT INTO %s_c VALUES (1);" "" "" "SELECT count(*)::text FROM %s_c"
+
 # ---- G1: the cascade's crosscheck, with both sides columnar (#2462, #2463) -------------
 # a's snapshot predates c's committed child row. The cascade runs at the latest snapshot
 # with a's snapshot as crosscheck, so it must not delete a row a never saw: 40001.

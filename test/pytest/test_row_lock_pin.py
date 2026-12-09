@@ -339,7 +339,7 @@ def _in_hold_pins(dsn, pid, tags, pins):
     return "timeout"
 
 
-def _follow_gone(dsn, t, fk, xsql):
+def _follow_gone(dsn, t, fk, xsql, delete=False):
     """D2: a pauses at the follow's catalog read, b commits, another session removes the
     new version and commits; as the shell's followgone()."""
     _fresh(dsn, t)
@@ -361,12 +361,15 @@ def _follow_gone(dsn, t, fk, xsql):
         b.commit()
         x = _q(dsn, xsql.format(t=t))
         th.join(60)
+        d = _state(dsn, f"DELETE FROM {t} WHERE id = 1") if delete else None
         if not fk:
             a.execute("ROLLBACK")
     finally:
         a.close()
         b.close()
     out = f"hold:{h} x:{x} a:{got.get('a', 'no outcome')}"
+    if delete:
+        out += f" del:{d}"
     if fk:
         out += " orphans:" + _q(dsn, f"SELECT count(*) FROM {t}_c c WHERE NOT EXISTS "
                                      f"(SELECT 1 FROM {t} p WHERE p.id = c.pid)")
@@ -514,6 +517,8 @@ def rp(pgc_cluster):
         r["gonedel"] = _follow_gone(dsn, "fgd", False, "DELETE FROM {t} WHERE id = 1 RETURNING 'ok'")
         r["gonefk"] = _follow_gone(dsn, "fgf", True, "DELETE FROM {t} WHERE id = 1 RETURNING 'ok'")
         r["gonekey"] = _follow_gone(dsn, "fgk", True, "UPDATE {t} SET id = -1 WHERE id = 1 RETURNING 'ok'")
+        r["onnokey"] = _follow_gone(dsn, "fgn", False, "UPDATE {t} SET v = 6 WHERE id = 1 RETURNING 'ok'", True)
+        r["onnokeyfk"] = _follow_gone(dsn, "fgm", True, "UPDATE {t} SET v = 6 WHERE id = 1 RETURNING 'ok'")
         r["syncplain"] = _sync_wait(dsn, "swp", False)
         r["syncfk"] = _sync_wait(dsn, "swf", True)
         r["vacuum"] = _vacuum_claim(dsn)
@@ -591,6 +596,16 @@ def test_follow_gone_fk_delete(rp, expect):
 def test_follow_gone_fk_key_update(rp, expect):
     expect.text(rp["gonekey"], "hold:yes x:ok a:40001 orphans:0",
                 "a child INSERT whose foreign-key check paused before the follow tags the new version fails with 40001 when a committed UPDATE changed that version's key meanwhile")
+
+
+def test_follow_on_past_a_nokey_update(rp, expect):
+    expect.text(rp["onnokey"], "hold:yes x:ok a:ok:0 del:55P03",
+                "a FOR KEY SHARE paused before the follow tags the new version is granted, and locks the newest version, when a committed non-key UPDATE replaced that version meanwhile")
+
+
+def test_follow_on_past_a_nokey_update_fk(rp, expect):
+    expect.text(rp["onnokeyfk"], "hold:yes x:ok a:ok orphans:0",
+                "a child INSERT whose foreign-key check paused before the follow tags the new version succeeds when a committed non-key UPDATE replaced that version meanwhile")
 
 
 def test_follow_sync_standby(rp, expect):
