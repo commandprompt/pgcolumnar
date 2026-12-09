@@ -169,9 +169,9 @@ ARMS = [
      "none|ok:true|1:7", "none|ok:true|1:7", "", "SELECT 1;", "COMMIT", "WITH r AS (UPDATE {t} SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;", {}),
     # step 6 item 3: BEFORE ROW triggers
     ("a self-join UPDATE ... FROM that reaches a row twice, on a table with a BEFORE ROW UPDATE trigger, updates it once",
-     "MEASURE", "MEASURE", "trig", "SELECT 1;", "COMMIT", "UPDATE {t} t SET v = t.v + 1 FROM (VALUES (1), (1)) s(x) WHERE t.id = s.x;", {}),
+     "none|ok|1:101", "none|ok|1:101", "trig", "SELECT 1;", "COMMIT", "UPDATE {t} t SET v = t.v + 1 FROM (VALUES (1), (1)) s(x) WHERE t.id = s.x;", {}),
     ("an UPDATE whose BEFORE ROW trigger updated a later row of the same statement fails with 27000 when it reaches that row",
-     "MEASURE", "MEASURE", "trigupd", "SELECT 1;", "COMMIT", "UPDATE {t} SET v = v + 1 WHERE id IN (1, 2);",
+     "none|27000|1:0,2:0", "none|27000|1:0,2:0", "trigupd", "SELECT 1;", "COMMIT", "UPDATE {t} SET v = v + 1 WHERE id IN (1, 2);",
      {"row": "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM {t} WHERE id IN (1, 2)"}),
     # NOWAIT and SKIP LOCKED against an in-progress writer
     ("FOR UPDATE NOWAIT of a row an open UPDATE changed fails with 55P03",

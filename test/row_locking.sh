@@ -351,11 +351,11 @@ both "a plain UPDATE returns its new version with xmax 0" \
 # GetTupleForTrigger locks the row. A row this statement already changed gives
 # TM_SelfModified: skipped when its cmax is the current command, 27000 otherwise.
 both "a self-join UPDATE ... FROM that reaches a row twice, on a table with a BEFORE ROW UPDATE trigger, updates it once" \
-	"MEASURE" "MEASURE" trig "SELECT 1;" COMMIT "UPDATE %s t SET v = t.v + 1 FROM (VALUES (1), (1)) s(x) WHERE t.id = s.x;"
+	"none|ok|1:101" "none|ok|1:101" trig "SELECT 1;" COMMIT "UPDATE %s t SET v = t.v + 1 FROM (VALUES (1), (1)) s(x) WHERE t.id = s.x;"
 # The trigger updates row 2 in a later command when the scan reaches row 1, so row 2's
 # lock sees a change by a command that is not the current one.
 both "an UPDATE whose BEFORE ROW trigger updated a later row of the same statement fails with 27000 when it reaches that row" \
-	"MEASURE" "MEASURE" trigupd "SELECT 1;" COMMIT "UPDATE %s SET v = v + 1 WHERE id IN (1, 2);" "" "" \
+	"none|27000|1:0,2:0" "none|27000|1:0,2:0" trigupd "SELECT 1;" COMMIT "UPDATE %s SET v = v + 1 WHERE id IN (1, 2);" "" "" \
 	"SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM %s WHERE id IN (1, 2)"
 
 # ---- NOWAIT and SKIP LOCKED against an in-progress writer ------------------------------
