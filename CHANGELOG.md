@@ -1170,6 +1170,15 @@ true until the next version shipped.
   Reported by @OffgridwithJD.
 
 ### Fixed
+- `UPDATE ... WHERE CURRENT OF` and `DELETE ... WHERE CURRENT OF` work on a small
+  columnar table on PG 18 and 19 (#2464). They failed with 0A000 "WHERE CURRENT OF
+  is not supported for this table type", where heap changed the row. Core runs a
+  positioned change only through a Tid Scan, and PG 18 builds no other path for
+  it. pgColumnar's planner hook then added its custom scan anyway. On a small
+  table that won on cost, and kept `CURRENT OF` as a filter core never
+  evaluates. The hook now leaves such a relation's paths as core built them. PG
+  15 to 17 already chose the Tid Scan, because they cost the clause at
+  `disable_cost` everywhere else.
 - `ALTER TYPE ... ALTER ATTRIBUTE ... CASCADE` that changes a column in place,
   such as `int4` to `oid` or a collation-only change, no longer leaves a columnar
   typed table (`CREATE TABLE ... OF type USING pgcolumnar`) answering from the

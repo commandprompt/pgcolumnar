@@ -418,6 +418,93 @@ check "on columnar, currtid2 of an updated row's old ctid returns that old ctid"
 	"$(q "SELECT currtid2('c', old) = old FROM co_old WHERE t = 'c';" 2>&1)" "t"
 q "UPDATE h SET v = id::text WHERE v = 'moved'; UPDATE c SET v = id::text WHERE v = 'moved';" >/dev/null
 
+# --- a small table (#2464) -----------------------------------------------------------
+# On ten rows the UPDATE's own scan of the table is cheaper as the custom scan than as a
+# Tid Scan, and the planner chose it, with CURRENT OF left as a filter. Core never
+# evaluates a CURRENT OF filter (ExecEvalCurrentOfExpr only raises 0A000): it relies on
+# the Tid Scan. So the UPDATE failed with 0A000 where heap changed the row. The 3000-row
+# tables above never saw it, because the Tid Scan wins on cost there.
+psql_run "CREATE TABLE sh (id int, v int) USING heap WITH (autovacuum_enabled = off);
+CREATE TABLE sc (id int, v int) USING pgcolumnar;
+INSERT INTO sh SELECT g, 0 FROM generate_series(1, 10) g;
+INSERT INTO sc SELECT g, 0 FROM generate_series(1, 10) g;
+CREATE TABLE ph (id int, v int) PARTITION BY RANGE (id);
+CREATE TABLE ph1 PARTITION OF ph FOR VALUES FROM (1) TO (6) WITH (autovacuum_enabled = off);
+CREATE TABLE ph2 PARTITION OF ph FOR VALUES FROM (6) TO (11) WITH (autovacuum_enabled = off);
+CREATE TABLE pc (id int, v int) PARTITION BY RANGE (id);
+CREATE TABLE pc1 PARTITION OF pc FOR VALUES FROM (1) TO (6) USING pgcolumnar;
+CREATE TABLE pc2 PARTITION OF pc FOR VALUES FROM (6) TO (11) USING pgcolumnar;
+INSERT INTO ph SELECT g, 0 FROM generate_series(1, 10) g;
+INSERT INTO pc SELECT g, 0 FROM generate_series(1, 10) g;
+ANALYZE sh; ANALYZE sc; ANALYZE ph; ANALYZE pc;
+CREATE TABLE rh (id int, v int) USING heap WITH (autovacuum_enabled = off);
+CREATE TABLE rc (id int, v int) USING pgcolumnar;
+INSERT INTO rh SELECT g, 0 FROM generate_series(1, 10) g;
+INSERT INTO rc SELECT g, 0 FROM generate_series(1, 10) g;
+ALTER TABLE rh ENABLE ROW LEVEL SECURITY; ALTER TABLE rc ENABLE ROW LEVEL SECURITY;
+CREATE POLICY not2 ON rh USING (id <> 2); CREATE POLICY not2 ON rc USING (id <> 2);
+GRANT USAGE ON SCHEMA public TO co_peon; GRANT SELECT, UPDATE ON rh, rc TO co_peon;
+ANALYZE rh; ANALYZE rc;" >/dev/null
+
+# small TABLE OP [CURSOR_SUFFIX [ROLE]] -> "fetched:<id>|changed:<ids>|rows:<count>" or "error:<SQLSTATE>"
+#   A cursor over id > 3 fetches one row, then OP ... WHERE CURRENT OF it. Rolled back.
+small() {
+	local t=$1 op=$2 suffix=${3:-} role=${4:-postgres} stmt out err
+	case "$op" in
+		update) stmt="UPDATE $t SET v = 9 WHERE CURRENT OF k RETURNING 'R:' || id;" ;;
+		delete) stmt="DELETE FROM $t WHERE CURRENT OF k RETURNING 'R:' || id;" ;;
+	esac
+	out="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U "$role" -d "$PGC_DB" \
+		-X -At -v ON_ERROR_STOP=1 -v VERBOSITY=sqlstate 2>&1 <<SQL
+BEGIN;
+DECLARE k CURSOR FOR SELECT id FROM $t WHERE id > 3 $suffix;
+FETCH 1 FROM k;
+$stmt
+SELECT 'N:' || count(*) FROM $t;
+ROLLBACK;
+SQL
+)"
+	err="$(grep -oE '^ERROR:  [0-9A-Z]{5}' <<<"$out" | head -1 | cut -c9-)"
+	[ -n "$err" ] && { echo "error:$err"; return; }
+	echo "fetched:$(grep -E '^[0-9]+$' <<<"$out" | head -1)|changed:$(grep -E '^R:' <<<"$out" | cut -c3- | paste -sd, -)|rows:$(grep -E '^N:' <<<"$out" | cut -c3-)"
+}
+# small_plan TABLE -> the scan node of the positioned UPDATE's plan on TABLE (a partition's for a parent)
+small_plan() {
+	local plan
+	plan="$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At 2>&1 <<SQL
+BEGIN;
+DECLARE k CURSOR FOR SELECT id FROM $1 WHERE id > 3;
+FETCH 1 FROM k;
+EXPLAIN (COSTS OFF) UPDATE $1 SET v = 9 WHERE CURRENT OF k;
+ROLLBACK;
+SQL
+)"
+	grep -oE '(Custom Scan \(PgColumnarScan\)|Tid Scan|Seq Scan) on [a-z0-9_]+' <<<"$plan" | head -1 | sed -E 's/ on [a-z0-9_]+$//'
+}
+
+check "premise: on heap, a small table's positioned UPDATE uses a Tid Scan" "$(small_plan sh)" "Tid Scan"
+check "on columnar, a small table's positioned UPDATE uses a Tid Scan, as heap does (#2464)" "$(small_plan sc)" "Tid Scan"
+for op in update delete; do
+	check "premise: on heap, a small table's $op ... WHERE CURRENT OF changes the row fetched" \
+		"$(small sh $op)" "fetched:4|changed:4|rows:$([ $op = delete ] && echo 9 || echo 10)"
+	check "on columnar, a small table's $op ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)" \
+		"$(small sc $op)" "$(small sh $op)"
+done
+check "premise: on heap, a small partitioned table's UPDATE ... WHERE CURRENT OF changes the row fetched" \
+	"$(small ph update)" "fetched:4|changed:4|rows:10"
+check "on columnar, a small partitioned table's UPDATE ... WHERE CURRENT OF changes the row fetched, as heap does (#2464)" \
+	"$(small pc update)" "$(small ph update)"
+# Row-level security adds its policy's clause to the UPDATE's restriction list, ahead of
+# the CURRENT OF clause, so the hook must look past the first clause.
+check "premise: on heap, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched" \
+	"$(small rh update "" co_peon)" "fetched:4|changed:4|rows:9"
+check "on columnar, a small table under a row-level security policy, updated by a role it applies to, changes the row fetched, as heap does (#2464)" \
+	"$(small rc update "" co_peon)" "$(small rh update "" co_peon)"
+check "on columnar, the small table's plain SELECT still uses the custom scan (#2464)" \
+	"$(env PATH="$PGC_BINDIR:$PATH" psql -h 127.0.0.1 -p "$PGC_PORT" -U postgres -d "$PGC_DB" -X -At \
+	   -c "EXPLAIN (COSTS OFF) SELECT id FROM sc WHERE id > 3" | grep -oE 'Custom Scan \(PgColumnarScan\)' | head -1)" \
+	"Custom Scan (PgColumnarScan)"
+
 check_num "no backend was terminated by a signal during the cursors" \
 	"$(grep -c 'terminated by signal' "$PGC_LOGFILE")" "0"
 
