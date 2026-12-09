@@ -366,8 +366,9 @@ exists. These rules follow OffgridwithJD's five conditions and its two points
 from the step 4 review.
 
 **Why the pointer and its rows stay (point 2, E1).** The table below times
-non-key writes to a table no one has locked. Each value is the median of 3
-alternating rounds on PG 18 release builds.
+non-key writes to a table no one has locked. The table is `(id int, v int)`,
+with no index. Each value is the median of 3 alternating rounds on PG 18 release
+builds.
 
 | build | 1M-row UPDATE | 500k DELETE |
 |---|---|---|
@@ -376,6 +377,13 @@ alternating rounds on PG 18 release builds.
 | 4d: no tag test or capture; pointer and `row_forward` rows kept | 4.23 s | 1.12 s |
 | no tag test, capture or `row_forward` rows: the pointer lasts only to the end of the statement | 2.87 s | 1.09 s |
 | no tag test, capture or pointer | 2.48 s | 1.12 s |
+
+As built, the same benchmark gives 1.62 s on main, 6.12 s on step 4 and
+4.30 s on 4d, the median of 5 rounds. With a primary key, `(id int primary
+key, v int)`, a 1M-row UPDATE takes 22.1 s on main and 34.0 s on 4d, the
+median of 3 rounds. OffgridwithJD measured 12 s and 23 s there. That cost of
+about 11 to 12 s per million rows is mostly step 4's pointer and `row_forward`
+work, not the count.
 
 4d keeps heap's behaviour for KeyShare lockers and saves 1.93 s per million
 rows against step 4. In the two cheaper builds, a locker that arrives after
