@@ -4346,6 +4346,18 @@ done:
  *		come with the shared table of marks, in step 2. Until then a mark
  *		another backend has not flushed is not seen here at all.
  */
+/*
+ * pgcolumnar_own_mark
+ *		Did this transaction mark the row deleted, buffered or flushed? Then
+ *		*cid is the command that did (step 6 item 3).
+ */
+static bool
+pgcolumnar_own_mark(Relation rel, uint64 storageId, uint64 rowNumber, CommandId *cid)
+{
+	return PgColumnarDeleteVectorBufferedMarkCid(rel, rowNumber, cid) ||
+		PgColumnarCidMarkCid(storageId, rowNumber, cid);
+}
+
 static TM_Result
 PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 						TupleTableSlot *slot, LockTupleMode mode,
@@ -4361,6 +4373,7 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	bool		follow = false;
 	TransactionId followWriter = InvalidTransactionId;	/* B2 */
 	uint64		forward = 0;
+	CommandId	markCid;
 
 	ItemPointerCopy(tid, &tmfd->ctid);
 	tmfd->xmax = InvalidTransactionId;
@@ -4371,8 +4384,18 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	if (!PgColumnarRowMarkAvailable())
 		COLUMNAR_UNSUPPORTED("row locking without pgcolumnar in shared_preload_libraries");
 
-	if (PgColumnarDeleteVectorBufferedDeleted(rel, rowNumber, NULL))
-		COLUMNAR_UNSUPPORTED("row locking of a row this transaction deleted");
+	/*
+	 * Step 6 item 3: a row this transaction changed is TM_SelfModified, with
+	 * cmax the command that changed it, as heap_lock_tuple gives. A BEFORE ROW
+	 * trigger's GetTupleForTrigger skips the row when that is the current
+	 * command (a self-join reaching it twice) and raises 27000 otherwise.
+	 */
+	if (pgcolumnar_own_mark(rel, storageId, rowNumber, &markCid))
+	{
+		tmfd->xmax = GetCurrentTransactionId();
+		tmfd->cmax = markCid;
+		return TM_SelfModified;
+	}
 
 	/*
 	 * A locker takes an xid, as heap_lock_tuple does, so a writer that carries
@@ -4443,7 +4466,15 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 		if (!TransactionIdIsValid(xwait))
 			break;
 		if (TransactionIdIsCurrentTransactionId(xwait))
-			COLUMNAR_UNSUPPORTED("row locking of a row this transaction deleted");
+		{
+			/* a mark the checks above missed: no command id is known */
+			if (fresh)
+				PgColumnarRowTagRelease(rel, rowNumber, mode);
+			tmfd->xmax = xwait;
+			if (!pgcolumnar_own_mark(rel, storageId, rowNumber, &tmfd->cmax))
+				tmfd->cmax = InvalidCommandId;
+			return TM_SelfModified;
+		}
 
 		/*
 		 * K2 (section 5): an open UPDATE that changed no key column does not

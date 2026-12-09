@@ -510,6 +510,40 @@ PgColumnarDeleteVectorBufferedDeleted(Relation rel, uint64 rowNumber, Snapshot s
 }
 
 /*
+ * PgColumnarDeleteVectorBufferedMarkCid
+ *		Is the row marked deleted in one of this transaction's unflushed
+ *		buffers, whatever the command? Then *cid is the command that marked it.
+ */
+bool
+PgColumnarDeleteVectorBufferedMarkCid(Relation rel, uint64 rowNumber, CommandId *cid)
+{
+	Oid			relid = RelationGetRelid(rel);
+	ListCell   *lc;
+
+	foreach(lc, PgColumnarDeleteVectorBuffers)
+	{
+		DeleteVectorBuffer *buf = (DeleteVectorBuffer *) lfirst(lc);
+		ListCell   *cc;
+
+		if (buf->relid != relid)
+			continue;
+		foreach(cc, buf->chunks)
+		{
+			DeleteVectorChunkBuffer *chunk = (DeleteVectorChunkBuffer *) lfirst(cc);
+
+			if (rowNumber < chunk->startRowNumber || rowNumber > chunk->endRowNumber)
+				continue;
+			if (dv_row_deleted(chunk->mask, chunk->maskLen, rowNumber - chunk->startRowNumber))
+			{
+				*cid = delete_vector_mark_cid(buf, rowNumber);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+/*
  * delete_vector_reset_buffer
  *		Empty a buffer whose marks are its owner's on disk.
  */
