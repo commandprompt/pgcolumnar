@@ -3260,4 +3260,5 @@ guard_tests 961
 # #2462 review (jdatcmd, the moved-row arm): 10199 + 2 (test_fk_crosscheck.py, 19 -> 21) = 10201.
 # restated by jdatcmd onto a9dc962b: 10201 + 318 (this branch's tests) = 10519.
 # #2095 step 5 review D1, D2: + 5 (test_row_lock_pin.py) = 10524.
-cluster_tests 10524
+# #2095 step 5 review DEF-1, DEF-2: + 8 (4 arms x 2, test_row_locking.py) + 2 (test_row_lock_pin.py) = 10534.
+cluster_tests 10534
