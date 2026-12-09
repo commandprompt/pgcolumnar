@@ -36,6 +36,14 @@ def _fresh(dsn, t, am):
     rl1._one(dsn, f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 3000) g")
 
 
+def _fresh_nokey(dsn, t):
+    """the same rows with no index, so an UPDATE does not serialize before it publishes"""
+    rl1._quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
+    rl1._one(dsn, f"CREATE TABLE {t} (id int, v int) USING pgcolumnar")
+    rl1._one(dsn, f"SELECT pgcolumnar.set_options('{t}', stripe_row_limit => 1000)")
+    rl1._one(dsn, f"INSERT INTO {t} SELECT g, 0 FROM generate_series(1, 3000) g")
+
+
 def _state(dsn, sql):
     """sql in a transaction with a 2 s lock_timeout, rolled back -> its SQLSTATE, or ok"""
     try:
@@ -211,16 +219,18 @@ def _race_locker(dsn):
         got = {}
         th = rl1._run_a(a, "SELECT v FROM rl WHERE id = 1 FOR KEY SHARE", got)
         h = _in_hold(dsn, a.info.backend_pid)
+        c = _usage(dsn, "relations_counted")
         d = _state(dsn, "DELETE FROM rl WHERE id = 1")
         th.join(60)
         a.execute("ROLLBACK")
     finally:
         a.close()
-    return f"hold:{h} del:{d}"
+    return f"hold:{h} counted:{c} del:{d}"
 
 
 def _race_publish(dsn):
     _fresh(dsn, "rb", "pgcolumnar")
+    f0 = int(rl1._read(dsn, FW))
     b = _held(dsn, "publish")
     a = psycopg.connect(dsn, autocommit=True)
     watch = psycopg.connect(dsn, autocommit=True)
@@ -228,6 +238,7 @@ def _race_publish(dsn):
         got = {}
         th = rl1._run_a(b, "DELETE FROM rb WHERE id = 1", got)
         h = _in_hold(dsn, b.info.backend_pid)
+        f = int(rl1._read(dsn, FW)) - f0
         a.execute("BEGIN")
         try:
             out = rl1._outcome(a.execute("SELECT v FROM rb WHERE id = 1 FOR KEY SHARE"))
@@ -240,11 +251,12 @@ def _race_publish(dsn):
     finally:
         for c in (a, b, watch):
             c.close()
-    return f"hold:{h} a:{out} b:{w}"
+    return f"hold:{h} fast:{f} a:{out} b:{w}"
 
 
 def _race_pointer(dsn):
-    _fresh(dsn, "rp", "pgcolumnar")
+    _fresh_nokey(dsn, "rp")
+    f0 = int(rl1._read(dsn, FW))
     b = _held(dsn, "pointer")
     a = psycopg.connect(dsn, autocommit=True)
     watch = psycopg.connect(dsn, autocommit=True)
@@ -252,6 +264,7 @@ def _race_pointer(dsn):
         gotb = {}
         thb = rl1._run_a(b, "UPDATE rp SET v = 5 WHERE id = 1", gotb)
         h = _in_hold(dsn, b.info.backend_pid)
+        f = int(rl1._read(dsn, FW)) - f0
         a.execute("SET statement_timeout = '30s'")
         a.execute("BEGIN")
         got = {}
@@ -265,7 +278,34 @@ def _race_pointer(dsn):
     finally:
         for c in (a, b, watch):
             c.close()
-    return f"hold:{h} a:{w}|{got.get('a', 'no outcome')} del:{d}"
+    return f"hold:{h} fast:{f} a:{w}|{got.get('a', 'no outcome')} del:{d}"
+
+
+def _releasesp(dsn):
+    _fresh(dsn, "rs", "pgcolumnar")
+    out = []
+    for setup, row in (
+        (["SAVEPOINT s", "SELECT v FROM rs WHERE id = 1 FOR KEY SHARE", "RELEASE SAVEPOINT s"], 1),
+        (["DO $$ BEGIN BEGIN PERFORM v FROM rs WHERE id = 2 FOR KEY SHARE; "
+          "EXCEPTION WHEN others THEN NULL; END; END $$"], 2),
+    ):
+        a = psycopg.connect(dsn)
+        try:
+            for s in setup:
+                a.execute(s)
+            out.append(_state(dsn, f"DELETE FROM rs WHERE id = {row}"))
+            a.rollback()
+        finally:
+            a.close()
+    return f"release:{out[0]} exception:{out[1]}"
+
+
+def _prepcycles(dsn):
+    _fresh(dsn, "pc", "pgcolumnar")
+    for i in range(1, 19):
+        rl1._quiet(dsn, f"BEGIN; SELECT v FROM pc WHERE id = 1 FOR KEY SHARE; PREPARE TRANSACTION 'rc_pc{i}';")
+        rl1._quiet(dsn, f"COMMIT PREPARED 'rc_pc{i}'")
+    return _fast(dsn, "UPDATE pc SET v = 2 WHERE id = 2")
 
 
 def _recovered(dsn):
@@ -301,7 +341,9 @@ def rc(pgc_cluster):
         r["parity_h"] = _parity(dsn, "heap", 1)
         r["parity_p"] = _parity(dsn, "pgcolumnar", 2)
         r["prepared"] = _prepared(dsn)
+        r["prepcycles"] = _prepcycles(dsn)
         r["earlydec"] = _earlydec(dsn)
+        r["releasesp"] = _releasesp(dsn)
         r["subctx"] = _subctx(dsn)
         r["overflow"] = _overflow(dsn)
         r["removezero"] = _removezero(dsn)
@@ -362,6 +404,16 @@ def test_earlydec(rc, expect):
                 "a FOR KEY SHARE taken before a savepoint still makes a DELETE wait after a lock in the savepoint rolls back")
 
 
+def test_release_savepoint(rc, expect):
+    expect.text(rc["releasesp"], "release:55P03 exception:55P03",
+                "a FOR KEY SHARE taken in a released savepoint, or in a PL/pgSQL block with an EXCEPTION clause, makes a DELETE of its row wait")
+
+
+def test_prepared_cycles(rc, expect):
+    expect.text(rc["prepcycles"], "1",
+                "after 18 prepared FOR KEY SHARE lockers of a table each commit, more than the 17 slots, a writer of the table takes the fast path")
+
+
 def test_subctx(rc, expect):
     expect.text(rc["subctx"], "5",
                 "after a transaction whose only FOR KEY SHARE rolled back with a savepoint commits, a writer of the table takes the fast path again")
@@ -378,17 +430,17 @@ def test_removezero(rc, expect):
 
 
 def test_race_locker(rc, expect):
-    expect.text(rc["racelocker"], "hold:yes del:55P03",
+    expect.text(rc["racelocker"], "hold:yes counted:1 del:55P03",
                 "a DELETE waits for a FOR KEY SHARE that holds its tag but has not yet read the marks")
 
 
 def test_race_publish(rc, expect):
-    expect.text(rc["racepublish"], "hold:yes a:ok:0 b:waits",
+    expect.text(rc["racepublish"], "hold:yes fast:0 a:ok:0 b:waits",
                 "a DELETE that read the count before a FOR KEY SHARE took its tag still waits for it, because it reads the count when it publishes")
 
 
 def test_race_pointer(rc, expect):
-    expect.text(rc["racepointer"], "hold:yes a:none|ok:0 del:55P03",
+    expect.text(rc["racepointer"], "hold:yes fast:1 a:none|ok:0 del:55P03",
                 "a FOR KEY SHARE taken between a non-key UPDATE's publish and its forward pointer is carried to the new version, so a DELETE of it waits")
 
 

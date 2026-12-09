@@ -34,6 +34,14 @@ fresh() {
 	psql_run "$opt INSERT INTO $t SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
 	return 0
 }
+# fresh_nokey NAME: the same rows with no index, so an UPDATE does not serialize on a
+# unique key before it publishes (review 4d, should-fix 1)
+fresh_nokey() {
+	psql_run "DROP TABLE IF EXISTS $1 CASCADE;" >/dev/null 2>&1
+	psql_run "CREATE TABLE $1 (id int, v int) USING pgcolumnar;" >/dev/null
+	psql_run "SELECT pgcolumnar.set_options('$1', stripe_row_limit => 1000); INSERT INTO $1 SELECT g, 0 FROM generate_series(1, 3000) g;" >/dev/null
+	return 0
+}
 # q_state SQL -> SQL in a transaction with a 2 s lock_timeout, rolled back: its SQLSTATE, or ok
 q_state() {
 	local out
@@ -187,6 +195,22 @@ prepared() {
 check "a prepared transaction's FOR KEY SHARE makes a DELETE of its row wait and keeps writers off the fast path, until COMMIT PREPARED ends it" \
 	"$(prepared)" "del:55P03 held:0 after:1"
 
+# 18 prepared lockers of one table each commit, with no writer between them, past the
+# 17 slots this cluster has (2 * max_prepared_transactions + 1). PREPARE sweeps the ended
+# slots when it finds none free, so no count leaks, and a writer of the table then takes
+# the fast path (review 4d, should-fix 3, NOPREPSWEEP). -> "<rows written fast>"
+prepcycles() {
+	local t="pc" i
+	fresh "$t" pgcolumnar
+	for i in $(seq 1 18); do
+		q "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE; PREPARE TRANSACTION 'rc_pc$i';" >/dev/null 2>&1
+		q "COMMIT PREPARED 'rc_pc$i'" >/dev/null 2>&1
+	done
+	fast "UPDATE $t SET v = 2 WHERE id = 2;"
+}
+check "after 18 prepared FOR KEY SHARE lockers of a table each commit, more than the 17 slots, a writer of the table takes the fast path" \
+	"$(prepcycles)" "1"
+
 # ---- savepoints ------------------------------------------------------------------------
 # A locker's tag in a savepoint is released when the savepoint rolls back, but the count
 # falls only at the top-level end: an earlier tag still counts (EARLYDEC).
@@ -203,6 +227,28 @@ earlydec() {
 }
 check "a FOR KEY SHARE taken before a savepoint still makes a DELETE wait after a lock in the savepoint rolls back" \
 	"$(earlydec)" "55P03"
+
+# A lock taken in a savepoint that is released, and one taken in a PL/pgSQL block with
+# an EXCEPTION clause, are held to the top-level end, and so is the count: a DELETE of
+# each row waits (review 4d, should-fix 2, EARLYDECCOMMIT).
+# -> "release:<DELETE> exception:<DELETE>"
+releasesp() {
+	local t="rs" r x
+	fresh "$t" pgcolumnar
+	send a "BEGIN; SAVEPOINT s; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE; RELEASE SAVEPOINT s;"
+	sess_sync a "rsa" >/dev/null
+	r="$(q_state "DELETE FROM $t WHERE id = 1")"
+	send a "ROLLBACK;"
+	sess_sync a "rsb" >/dev/null
+	send a "BEGIN; DO \$\$ BEGIN BEGIN PERFORM v FROM $t WHERE id = 2 FOR KEY SHARE; EXCEPTION WHEN others THEN NULL; END; END \$\$;"
+	sess_sync a "rsc" >/dev/null
+	x="$(q_state "DELETE FROM $t WHERE id = 2")"
+	send a "ROLLBACK;"
+	sess_sync a "rsd" >/dev/null
+	echo "release:$r exception:$x"
+}
+check "a FOR KEY SHARE taken in a released savepoint, or in a PL/pgSQL block with an EXCEPTION clause, makes a DELETE of its row wait" \
+	"$(releasesp)" "release:55P03 exception:55P03"
 
 # A locker whose only lock was in a rolled-back savepoint still lowers the count at
 # commit, so the fast path returns (LISTSUBCTX). -> "<rows written fast after it commits>"
@@ -265,29 +311,33 @@ HOLD="SET pgcolumnar.row_lock_hold_ms = 4000; SET pgcolumnar.row_lock_count_hold
 UNHOLD="RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;"
 
 # A locker paused after its tag, before it reads the marks: its count is raised already,
-# so a DELETE of its row tests the tag and waits (COUNTAFTERREAD). -> "hold:<> del:<DELETE>"
+# so a DELETE of its row tests the tag and waits (COUNTAFTERREAD).
+# -> "hold:<> counted:<relations counted while it pauses> del:<DELETE>"
 racelocker() {
-	local t="rl" h d
+	local t="rl" h c d
 	fresh "$t" pgcolumnar
 	send a "$HOLD = 'locker'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
 	h="$(in_hold a)"
+	c="$(q "SELECT relations_counted FROM pgcolumnar.row_lock_holder_usage()")"
 	d="$(q_state "DELETE FROM $t WHERE id = 1")"
 	sess_sync a "rla" >/dev/null
 	send a "ROLLBACK; $UNHOLD"
 	sess_sync a "rlb" >/dev/null
-	echo "hold:$h del:$d"
+	echo "hold:$h counted:$c del:$d"
 }
 check "a DELETE waits for a FOR KEY SHARE that holds its tag but has not yet read the marks" \
-	"$(racelocker)" "hold:yes del:55P03"
+	"$(racelocker)" "hold:yes counted:1 del:55P03"
 
 # A writer paused before its publish hold, with the count still 0. A locker takes its tag
 # then, and finds no mark. The writer reads the count in its publish hold, sees the
 # locker, and waits for it (COUNTBEFOREPUB). -> "hold:<> a:<FOR KEY SHARE> b:<DELETE>"
 racepublish() {
-	local t="rb" h out w
+	local t="rb" h out w f0 f
 	fresh "$t" pgcolumnar
+	f0="$(q "$FW")"
 	send b "$HOLD = 'publish'; BEGIN; DELETE FROM $t WHERE id = 1;"
 	h="$(in_hold b)"
+	f="$(( $(q "$FW") - f0 ))"
 	send a "\\echo <<rba>>"
 	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
 	sess_sync a "rbb" >/dev/null
@@ -298,20 +348,25 @@ racepublish() {
 	sess_sync a "rbc" >/dev/null
 	send b "ROLLBACK; $UNHOLD"
 	sess_sync b "rbe" >/dev/null
-	echo "hold:$h a:${out%%$'\n'*} b:$w"
+	echo "hold:$h fast:$f a:${out%%$'\n'*} b:$w"
 }
 check "a DELETE that read the count before a FOR KEY SHARE took its tag still waits for it, because it reads the count when it publishes" \
-	"$(racepublish)" "hold:yes a:ok:0 b:waits"
+	"$(racepublish)" "hold:yes fast:0 a:ok:0 b:waits"
 
 # A non-key UPDATE published with the count at 0 and paused before its pointer. A
 # FOR KEY SHARE locks the old version then. The writer reads the count again with the
 # pointer, captures the locker, and a DELETE of the new version waits for it after the
-# UPDATE commits (NOREREAD). -> "hold:<> a:<wait>|<FOR KEY SHARE> del:<DELETE>"
+# UPDATE commits (NOREREAD). The table has no unique index: with one, the UPDATE
+# pauses first in step 4's serialize, before it publishes. fast is the premise that B
+# wrote its row on the fast path before A starts.
+# -> "hold:<> fast:<> a:<wait>|<FOR KEY SHARE> del:<DELETE>"
 racepointer() {
-	local t="rp" h w out d
-	fresh "$t" pgcolumnar
+	local t="rp" h w out d f0 f
+	fresh_nokey "$t"
+	f0="$(q "$FW")"
 	send b "$HOLD = 'pointer'; BEGIN; UPDATE $t SET v = 5 WHERE id = 1;"
 	h="$(in_hold b)"
+	f="$(( $(q "$FW") - f0 ))"
 	send a "\\echo <<rpa>>"
 	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
 	send a "\\echo <<rpw>>"
@@ -323,10 +378,10 @@ racepointer() {
 	d="$(q_state "DELETE FROM $t WHERE id = 1")"
 	send a "ROLLBACK;"
 	sess_sync a "rpd" >/dev/null
-	echo "hold:$h a:$w|${out%%$'\n'*} del:$d"
+	echo "hold:$h fast:$f a:$w|${out%%$'\n'*} del:$d"
 }
 check "a FOR KEY SHARE taken between a non-key UPDATE's publish and its forward pointer is carried to the new version, so a DELETE of it waits" \
-	"$(racepointer)" "hold:yes a:none|ok:0 del:55P03"
+	"$(racepointer)" "hold:yes fast:1 a:none|ok:0 del:55P03"
 
 # ---- a prepared locker after a restart -------------------------------------------------
 # A prepared transaction's FOR KEY SHARE holds its tag again after a restart, but the count
