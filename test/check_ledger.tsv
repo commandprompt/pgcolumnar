@@ -12853,6 +12853,7 @@ row_locking	row_locking	FOR UPDATE of row 2 does not wait for an open FOR UPDATE
 row_locking	row_locking	FOR UPDATE waiting for an UPDATE that moves the row to another partition fails with 40001 once it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
 row_locking	row_locking	FOR UPDATE waits for an open DELETE of the row and returns nothing once it commits	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
 row_locking	row_locking	FOR UPDATE waits for an open UPDATE of the row and, once it rolls back, returns the old row	15;16;17;18;19	2026-12-07	main's module: tuple_lock refuses every row lock with 0A000
+row_locking	row_locking	G1: at REPEATABLE READ, ON DELETE CASCADE from a columnar parent fails with 40001 on a columnar child row committed after the snapshot, as heap	15;16;17;18;19	2026-12-09	columnar_tableam.c before #2463: tuple_delete ignores the crosscheck, so the cascade deletes a row the snapshot never saw
 row_locking	row_locking	G5: DETACH PARTITION of a columnar partition holding a referenced row fails with 23503	15;16;17;18;19	2026-12-09	main's module refuses a foreign key to a columnar table (#2096), so the child table is never created
 row_locking	row_locking	G5: a child insert referencing a row of a partitioned parent with columnar partitions succeeds	15;16;17;18;19	2026-12-09	main's module refuses a foreign key to a columnar table (#2096), so the child table is never created
 row_locking	row_locking	G5: a child insert waits for an open DELETE of its parent row in a columnar partition and fails with 23503 once it commits	15;16;17;18;19	2026-12-09	main's module refuses a foreign key to a columnar table (#2096), so the child table is never created
@@ -12929,6 +12930,7 @@ row_locking	row_locking	heap control: FOR UPDATE of row 2 does not wait for an o
 row_locking	row_locking	heap control: FOR UPDATE waiting for an UPDATE that moves the row to another partition fails with 40001 once it commits	15;16;17;18;19	never	-
 row_locking	row_locking	heap control: FOR UPDATE waits for an open DELETE of the row and returns nothing once it commits	15;16;17;18;19	never	-
 row_locking	row_locking	heap control: FOR UPDATE waits for an open UPDATE of the row and, once it rolls back, returns the old row	15;16;17;18;19	never	-
+row_locking	row_locking	heap control: G1: at REPEATABLE READ, ON DELETE CASCADE from a columnar parent fails with 40001 on a columnar child row committed after the snapshot, as heap	15;16;17;18;19	never	-
 row_locking	row_locking	heap control: G5: DETACH PARTITION of a columnar partition holding a referenced row fails with 23503	15;16;17;18;19	never	-
 row_locking	row_locking	heap control: G5: a child insert referencing a row of a partitioned parent with columnar partitions succeeds	15;16;17;18;19	never	-
 row_locking	row_locking	heap control: G5: a child insert waits for an open DELETE of its parent row in a columnar partition and fails with 23503 once it commits	15;16;17;18;19	never	-
