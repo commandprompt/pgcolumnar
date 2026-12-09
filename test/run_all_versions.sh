@@ -364,6 +364,7 @@ SUITES=(
 	rollup_partitioned
 	row_group_merge
 	row_lock_count
+	row_lock_pin
 	row_lock_table
 	row_locking
 	row_locking_apply
