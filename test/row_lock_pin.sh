@@ -203,6 +203,33 @@ record() {
 check "compact_rewrite skips the row group of a row whose carried record names a running FOR KEY SHARE, a DELETE of that row waits for it, and once it ends the rewrite moves the row" \
 	"$(record)" "live:kept|del:55P03 ended:moved"
 
+# ---- a follow pins the new version's group (step 5 review, B1) --------------------------
+# b's non-key UPDATE of rows 1..10 is open when a takes FOR KEY SHARE on row 1, so a
+# follows the pointer to row 1's new version (K2). b commits. Rows 2..10 are deleted, so
+# compact_rewrite would rewrite the new version's group. a's lock on the new version must
+# stand: a DELETE of row 1 waits for a (FOLLOWNOPIN).
+# -> "a:<a's lock> del:<DELETE>"
+followpin() {
+	local t="fp" ao d
+	fresh "$t"
+	send b "BEGIN; UPDATE $t SET v = 5 WHERE id BETWEEN 1 AND 10;"
+	sess_sync b "fpb" >/dev/null
+	send a "\\echo <<fpa>>"
+	send a "BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
+	sess_sync a "fpa2" >/dev/null
+	ao="$(since a "fpa")"
+	send b "COMMIT;"
+	sess_sync b "fpb2" >/dev/null
+	q "DELETE FROM $t WHERE id BETWEEN 2 AND 10" >/dev/null
+	qt "SELECT pgcolumnar.compact_rewrite('$t', 0.0)" >/dev/null
+	d="$(q_state "DELETE FROM $t WHERE id = 1")"
+	send a "ROLLBACK;"
+	sess_sync a "fpa3" >/dev/null
+	echo "a:$ao del:$d"
+}
+check "a FOR KEY SHARE that followed an open non-key UPDATE still makes a DELETE of the new version wait after the UPDATE commits and compact_rewrite runs" \
+	"$(followpin)" "a:ok:0 del:55P03"
+
 # ---- lazy VACUUM needs no pin ----------------------------------------------------------
 # Rows 1..1000 are deleted and committed before a takes FOR KEY SHARE on row 2901.
 # VACUUM retires the fully deleted group, and a's lock still makes a DELETE wait.

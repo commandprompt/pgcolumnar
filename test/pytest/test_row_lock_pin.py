@@ -141,6 +141,27 @@ def _record(dsn):
     return f"live:{live}|del:{d} ended:{ended}"
 
 
+def _follow_pin(dsn):
+    t = "fp"
+    _fresh(dsn, t)
+    b = _held(dsn, f"UPDATE {t} SET v = 5 WHERE id BETWEEN 1 AND 10")
+    a = psycopg.connect(dsn)
+    try:
+        try:
+            ao = rl1._outcome(a.execute(f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE"))
+        except psycopg.Error as exc:
+            ao = rl1._err(exc)
+        b.commit()
+        rl1._one(dsn, f"DELETE FROM {t} WHERE id BETWEEN 2 AND 10")
+        _q(dsn, f"SELECT pgcolumnar.compact_rewrite('{t}', 0.0)")
+        d = _state(dsn, f"DELETE FROM {t} WHERE id = 1")
+        a.rollback()
+    finally:
+        a.close()
+        b.close()
+    return f"a:{ao} del:{d}"
+
+
 def _vacuum_claim(dsn):
     t = "vc"
     _fresh(dsn, t)
@@ -255,6 +276,7 @@ def rp(pgc_cluster):
         r["mergesplit"] = _merge_split(dsn)
         r["expire"] = _expire_lock(dsn)
         r["record"] = _record(dsn)
+        r["followpin"] = _follow_pin(dsn)
         r["vacuum"] = _vacuum_claim(dsn)
         r["pinorder"] = _pin_order(dsn)
         r["pinfirst"] = _pin_first(dsn)
@@ -294,6 +316,11 @@ def test_expire_keeps_a_locked_group(rp, expect):
 def test_rewrite_skips_a_live_record(rp, expect):
     expect.text(rp["record"], "live:kept|del:55P03 ended:moved",
                 "compact_rewrite skips the row group of a row whose carried record names a running FOR KEY SHARE, a DELETE of that row waits for it, and once it ends the rewrite moves the row")
+
+
+def test_follow_pins_the_new_version(rp, expect):
+    expect.text(rp["followpin"], "a:ok:0 del:55P03",
+                "a FOR KEY SHARE that followed an open non-key UPDATE still makes a DELETE of the new version wait after the UPDATE commits and compact_rewrite runs")
 
 
 def test_vacuum_claim(rp, expect):

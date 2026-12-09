@@ -3258,5 +3258,5 @@ guard_tests 961
 # restated by jdatcmd onto 7d17e877: 10180 + 0 (this branch's tests) = 10180.
 # restated by jdatcmd onto adb03d04: 10180 + 263 (this branch's tests) = 10443.
 # #2095 step 4d review: 10443 + 2 (test_release_savepoint, test_prepared_cycles) = 10445.
-# #2095 step 5: 10445 + 11 (test_row_lock_pin.py) = 10456.
-cluster_tests 10456
+# #2095 step 5: 10445 + 12 (test_row_lock_pin.py) = 10457.
+cluster_tests 10457
