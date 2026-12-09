@@ -87,6 +87,7 @@
 
 #include "columnar_delete_vector.h"
 #include "columnar_row_mark.h"
+#include "columnar_write_state.h"
 
 /*
  * GUCs. enable_row_update_lock is USERSET so a session can turn the serialization
@@ -855,9 +856,18 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
  *
  *		A pin new to this transaction counts once against the budget, as a
  *		tag does (R3, N4). Past the budget the storage pin stands for every
- *		group. A row with no group yet, still in this transaction's buffer, or
- *		already retired, needs no pin. NOWAIT raises 55P03 and SKIP LOCKED
- *		returns TM_WouldBlock when a rewrite holds the pin.
+ *		group. NOWAIT raises 55P03 and SKIP LOCKED returns TM_WouldBlock when a
+ *		rewrite holds the pin.
+ *
+ *		A ROW WHOSE GROUP THE LATEST SNAPSHOT DOES NOT SHOW (step 5 review, B1).
+ *		A follow reaches the new version of an open non-key UPDATE (K2), whose
+ *		group is not committed. A dirty snapshot shows it once the writer has
+ *		flushed, and that group is pinned. A row the writer still buffers has
+ *		no group yet, so the storage pin stands for it: once the writer
+ *		commits, no rewrite can move it while this lock stands. A row in this
+ *		transaction's own buffer needs no pin, and a retired group's row is
+ *		not live, so the caller's read returns TM_Updated; the storage pin it
+ *		takes there is conservative.
  */
 TM_Result
 PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockWaitPolicy waitPolicy)
@@ -889,7 +899,24 @@ PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockWaitPolicy waitPolicy)
 									  rowNumber);
 		PopActiveSnapshot();
 		if (rg == NULL)
+		{
+			SnapshotData dirty;
+
+			if (PgColumnarRowIsBuffered(rel, rowNumber))
+				return TM_Ok;
+			InitDirtySnapshot(dirty);
+			rg = PgColumnarLookupRowGroup(storageId, &dirty, rowNumber);
+		}
+		if (rg == NULL)
+		{
+			/* no group yet: another writer still buffers the row (B1) */
+			SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId, 0,
+								 PGCOLUMNAR_LOCKCLASS_STORAGE_PIN);
+			r = LockAcquire(&pin, AccessShareLock, false, !mayWait);
+			if (r == LOCKACQUIRE_NOT_AVAIL)
+				return row_tag_busy(rel, waitPolicy);
 			return TM_Ok;
+		}
 		groupNumber = rg->groupNumber;
 
 		SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId,
