@@ -351,6 +351,16 @@ def _txn_of(dsn, sqls):
             return exc.sqlstate or query_error(str(exc).splitlines()[0] if str(exc) else type(exc).__name__)
 
 
+def _sqlstate_of(dsn, sql):
+    """ok, or the SQLSTATE sql fails with, as the shell's sqlstate_of()."""
+    try:
+        with psycopg.connect(dsn, autocommit=True) as conn:
+            conn.execute(sql)
+        return "ok"
+    except psycopg.Error as exc:
+        return exc.sqlstate or "no sqlstate"
+
+
 def _rowk(dsn, t, k):
     return _one(dsn, f"SELECT count(*) || ':' || min(v) FROM {t} WHERE id = {k}")
 
@@ -494,7 +504,8 @@ def _open_rewrite(dsn, r):
     for iso in ("READ COMMITTED", "REPEATABLE READ"):
         t = f"ord_{iso.split()[0].lower()}"
         r[("open dup", iso)] = (_oprw(dsn, waits, iso, "compact", "COMMIT", t, f"UPDATE {t} SET id = 200 WHERE id = 7",
-                                      f"INSERT INTO {t} VALUES (200, 0)") + "|" + _rowk(dsn, t, 200))
+                                      f"INSERT INTO {t} VALUES (200, 0)") + "|" + _rowk(dsn, t, 200)
+                                + "|retry:" + _sqlstate_of(dsn, f"UPDATE {t} SET id = 200 WHERE id = 7"))
     _open_rewrite_more(dsn, waits, r)
     r["open waits"] = f"{sum(1 for x in waits if x)}/{len(waits)}"
 
@@ -899,8 +910,8 @@ def test_update_waiting_on_an_open_rewrite_commits_once_it_rolls_back(mr, expect
 
 @pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
 def test_genuine_duplicate_during_an_open_rewrite_waits_for_it(mr, expect, iso):
-    expect.text(mr[("open dup", iso)], "40001|1:7|1:0",
-                f"{iso}: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 40001 while a concurrent compact_rewrite is open, as it waits for the rewrite before its unique check")
+    expect.text(mr[("open dup", iso)], "40001|1:7|1:0|retry:23505",
+                f"{iso}: an UPDATE that sets row 7's key to a key a committed transaction inserted fails with 40001 while a concurrent compact_rewrite is open, and with 23505 on retry once the rewrite commits")
 
 
 @pytest.mark.parametrize("iso", ["READ COMMITTED", "REPEATABLE READ"])
