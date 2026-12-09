@@ -623,9 +623,11 @@ def _follow_reread(dsn):
         at = _run_into(a, f"SELECT v FROM {t} WHERE id = 1 FOR KEY SHARE", got, "L")
         lw = _blocked_by(dsn, a.info.backend_pid, names)
 
+        b.execute("ROLLBACK TO s")
+        h = _in_hold_tags(dsn, a.info.backend_pid, 3)
+
         def bgo():
             try:
-                b.execute("ROLLBACK TO s")
                 got["W"] = rl1._outcome(b.execute(f"DELETE FROM {t} WHERE id = 1"))
                 b.commit()
             except psycopg.Error as exc:
@@ -644,7 +646,7 @@ def _follow_reread(dsn):
     finally:
         a.close()
         b.close()
-    return (f"l:{lw} w:{ww} L:{got.get('L', 'no outcome')} bwait:{bw} "
+    return (f"l:{lw} hold:{h} w:{ww} L:{got.get('L', 'no outcome')} bwait:{bw} "
             f"W:{got.get('W', 'no outcome')}")
 
 
@@ -1001,7 +1003,7 @@ def test_follow_xid_wait(rp, expect):
 
 
 def test_follow_rereads_after_abort(rp, expect):
-    expect.text(rp["followreread"], "l:W w:L L:ok bwait:0 W:ok",
+    expect.text(rp["followreread"], "l:W hold:yes w:L L:ok bwait:0 W:ok",
                 "a FOR KEY SHARE whose follow waited on a writer that aborted reads the new version's marks again after taking its tag again: it then waits for the next writer instead of being granted ahead of it")
 
 

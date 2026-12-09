@@ -711,14 +711,17 @@ check "a FOR KEY SHARE whose follow waits on an open DELETE of the new version h
 # savepoint s. a locks row 1 FOR KEY SHARE and pauses for pgcolumnar.row_lock_hold_ms
 # after each tag it takes fresh (the locker hold): row 1's, the new version's, then the
 # new version's again after its wait. It follows the pointer and waits on s's xid. b rolls
-# back to s, so a takes the new version's tag again and pauses holding it, and b deletes
-# the new version again: b's tag test waits on a. When a's pause ends it must read the
+# back to s, so a takes the new version's tag again and pauses holding it (row 3000's,
+# row 1's and the new version's: three tags, read before b goes on, so b cannot slip in
+# between a's wake-up and its retake), and b deletes the new version again: b's tag test
+# waits on a. When a's pause ends it must read the
 # marks again: it finds b's open delete, gives the tag back and waits on b, so b's DELETE
 # goes through, and once b commits a finds the version deleted: no row. Without the
 # re-read a is granted with no look at b's mark, and b stays behind it (NOREREAD).
-# -> "l:<whom a waits for> w:<whom b waits for> L:<a> bwait:<b still waits for a when a returns> W:<b>"
+# -> "l:<whom a waits for> hold:<a paused after its retake> w:<whom b waits for> L:<a>
+#     bwait:<b still waits for a when a returns> W:<b>"
 followreread() {
-	local t="fr" l w lo bw wo
+	local t="fr" h l w lo bw wo
 	fresh "$t"
 	send a "BEGIN; SELECT v FROM $t WHERE id = 3000 FOR KEY SHARE;"
 	sess_sync a "fra0" >/dev/null
@@ -727,8 +730,11 @@ followreread() {
 	send a "\\echo <<fra>>"
 	send a "SET pgcolumnar.row_lock_hold_ms = 2000; SET pgcolumnar.row_lock_count_hold = 'locker'; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
 	l="$(blocked_by a)"
+	send b "ROLLBACK TO s;"
+	sess_sync b "frb1" >/dev/null
+	h="$(in_hold_tags a 3)"
 	send b "\\echo <<frb>>"
-	send b "ROLLBACK TO s; DELETE FROM $t WHERE id = 1;"
+	send b "DELETE FROM $t WHERE id = 1;"
 	w="$(blocked_by b)"
 	send b "COMMIT;"
 	sess_sync a "fra2" >/dev/null
@@ -740,10 +746,10 @@ followreread() {
 	sess_sync a "fra3" >/dev/null
 	sess_sync b "frb2" >/dev/null
 	wo="$(since b "frb")"
-	echo "l:$l w:$w L:$lo bwait:$bw W:$wo"
+	echo "l:$l hold:$h w:$w L:$lo bwait:$bw W:$wo"
 }
 check "a FOR KEY SHARE whose follow waited on a writer that aborted reads the new version's marks again after taking its tag again: it then waits for the next writer instead of being granted ahead of it" \
-	"$(followreread)" "l:W w:L L:ok bwait:0 W:ok"
+	"$(followreread)" "l:W hold:yes w:L L:ok bwait:0 W:ok"
 
 # ---- a lock granted after its wait holds the caller's mode (#2461 review B1) -------------
 # Each wait above gives the fresh tag back and takes it again. These arms end with the
