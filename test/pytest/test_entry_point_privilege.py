@@ -42,7 +42,9 @@ EXEMPT = {"columnar_handler", "parquet_fdw_handler", "parquet_fdw_validator", "i
           # registers, never a relation; core checks SELECT on the values' table.
           "approx_count_distinct", "approx_count_distinct_transfn", "approx_count_distinct_combinefn",
           "approx_count_distinct_serialfn", "approx_count_distinct_deserialfn",
-          "approx_count_distinct_finalfn"}
+          "approx_count_distinct_finalfn",
+          # The row-lock tables' usage counters (#2095): no argument, so no relation.
+          "row_lock_mark_usage", "row_lock_holder_usage"}
 # Relation-taking entry points with no privilege check of any kind: none, and a
 # name added here is a claim that something is ungated.
 KNOWN_UNGUARDED: set = set()

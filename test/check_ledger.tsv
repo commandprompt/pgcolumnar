@@ -115,7 +115,7 @@ am_contracts	am_contracts	ON CONFLICT DO NOTHING at REPEATABLE READ raises 40001
 am_contracts	am_contracts	ON CONFLICT DO NOTHING at REPEATABLE READ raises 40001 through a partitioned parent onto a pgcolumnar partition	15;16;17;18;19	2026-11-24	tuple_satisfies_snapshot always true, as before #2060
 am_contracts	am_contracts	ON CONFLICT DO NOTHING at SERIALIZABLE raises 40001 for a row committed after the snapshot	15;16;17;18;19	2026-11-24	tuple_satisfies_snapshot always true, as before #2060
 am_contracts	am_contracts	ON CONFLICT DO NOTHING skips the duplicate and inserts the new row	15;16;17;18;19	2026-10-14	speculative insert refused as unsupported, as before #1341
-am_contracts	am_contracts	ON CONFLICT DO UPDATE is refused as unsupported (0A000), and changes nothing	15;16;17;18;19	2026-10-14	speculative insert refused as unsupported, as before #1341
+am_contracts	am_contracts	ON CONFLICT DO UPDATE of an existing row updates it, as heap (#2094)	15;16;17;18;19	2026-12-09	main's module: tuple_lock refuses the conflicting row's lock with 0A000, as the replaced check asserted
 am_contracts	am_contracts	ON CONFLICT DO UPDATE with no conflicting row inserts it	15;16;17;18;19	2026-10-14	speculative insert refused as unsupported, as before #1341
 am_contracts	am_contracts	REINDEX after a committed delete of most rows reclaims their entries, as heap's does	15;16;17;18;19	2026-10-15	the index build indexing every deleted row (main before #1407's fix)
 am_contracts	am_contracts	a DO NOTHING racing an uncommitted insert of the same key waits, then skips it	15;16;17;18;19	2026-10-14	speculative insert refused as unsupported, as before #1341
