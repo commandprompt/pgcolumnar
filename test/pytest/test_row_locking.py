@@ -167,6 +167,12 @@ ARMS = [
      "none|ok:false|1:7", "none|ok:false|1:7", "", "SELECT 1;", "COMMIT", "WITH r AS (UPDATE {t} SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;", {"pre": "BEGIN; SELECT v FROM {t} WHERE id = 1 FOR UPDATE", "post": "COMMIT"}),
     ("a plain UPDATE returns its new version with xmax 0",
      "none|ok:true|1:7", "none|ok:true|1:7", "", "SELECT 1;", "COMMIT", "WITH r AS (UPDATE {t} SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;", {}),
+    # step 6 item 3: BEFORE ROW triggers
+    ("a self-join UPDATE ... FROM that reaches a row twice, on a table with a BEFORE ROW UPDATE trigger, updates it once",
+     "MEASURE", "MEASURE", "trig", "SELECT 1;", "COMMIT", "UPDATE {t} t SET v = t.v + 1 FROM (VALUES (1), (1)) s(x) WHERE t.id = s.x;", {}),
+    ("an UPDATE whose BEFORE ROW trigger updated a later row of the same statement fails with 27000 when it reaches that row",
+     "MEASURE", "MEASURE", "trigupd", "SELECT 1;", "COMMIT", "UPDATE {t} SET v = v + 1 WHERE id IN (1, 2);",
+     {"row": "SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM {t} WHERE id IN (1, 2)"}),
     # NOWAIT and SKIP LOCKED against an in-progress writer
     ("FOR UPDATE NOWAIT of a row an open UPDATE changed fails with 55P03",
      "none|55P03|1:0", "none|55P03|1:0", "", U1, "ROLLBACK", f"{LK} FOR UPDATE NOWAIT;", {}),
@@ -288,7 +294,7 @@ def _quiet(dsn, sql):
 
 
 def _fresh(dsn, t, am, kind=""):
-    """3000 rows; kind fk, trig, keytrig, afterins, afterscan or part, as the shell's fresh()."""
+    """3000 rows; kind fk, trig, keytrig, trigupd, afterins, afterscan or part, as the shell's fresh()."""
     _quiet(dsn, f"DROP TABLE IF EXISTS {t}_c")
     _quiet(dsn, f"DROP TABLE IF EXISTS {t} CASCADE")
     with psycopg.connect(dsn, autocommit=True) as conn:
@@ -309,6 +315,10 @@ def _fresh(dsn, t, am, kind=""):
             conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE OR DELETE ON {t} FOR EACH ROW EXECUTE FUNCTION rl_vtrig()")
         elif kind == "keytrig":
             conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION rl_keytrig()")
+        elif kind == "trigupd":
+            conn.execute(f"""CREATE FUNCTION {t}_tu() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN IF NEW.id = 1 THEN UPDATE {t} SET v = v + 1000 WHERE id = 2; END IF; RETURN NEW; END $$""")
+            conn.execute(f"CREATE TRIGGER {t}_t BEFORE UPDATE ON {t} FOR EACH ROW EXECUTE FUNCTION {t}_tu()")
         elif kind == "afterins":
             conn.execute(f"""CREATE FUNCTION {t}_ai() RETURNS trigger LANGUAGE plpgsql AS $$
                 BEGIN INSERT INTO {t} VALUES (7000, 77) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v; RETURN NULL; END $$""")

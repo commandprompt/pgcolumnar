@@ -94,6 +94,9 @@ fresh() {
 		fk|part) psql_run "CREATE TABLE ${t}_c (pid int REFERENCES $t (id));" >/dev/null 2>&1 ;;
 		trig) psql_run "CREATE TRIGGER ${t}_t BEFORE UPDATE OR DELETE ON $t FOR EACH ROW EXECUTE FUNCTION rl_vtrig();" >/dev/null ;;
 		keytrig) psql_run "CREATE TRIGGER ${t}_t BEFORE UPDATE ON $t FOR EACH ROW EXECUTE FUNCTION rl_keytrig();" >/dev/null ;;
+		trigupd) psql_run "CREATE FUNCTION ${t}_tu() RETURNS trigger LANGUAGE plpgsql AS \$\$
+		                   BEGIN IF NEW.id = 1 THEN UPDATE $t SET v = v + 1000 WHERE id = 2; END IF; RETURN NEW; END \$\$;
+		                   CREATE TRIGGER ${t}_t BEFORE UPDATE ON $t FOR EACH ROW EXECUTE FUNCTION ${t}_tu();" >/dev/null ;;
 		afterins) psql_run "CREATE FUNCTION ${t}_ai() RETURNS trigger LANGUAGE plpgsql AS \$\$
 		                    BEGIN INSERT INTO $t VALUES (7000, 77) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v; RETURN NULL; END \$\$;
 		                    CREATE TRIGGER ${t}_t AFTER INSERT ON $t FOR EACH ROW WHEN (NEW.id = 7001) EXECUTE FUNCTION ${t}_ai();" >/dev/null ;;
@@ -343,6 +346,17 @@ both "an UPDATE after FOR UPDATE of the same row in the same transaction returns
 	"none|ok:false|1:7" "none|ok:false|1:7" "" "SELECT 1;" COMMIT "WITH r AS (UPDATE %s SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;" "BEGIN; SELECT v FROM %s WHERE id = 1 FOR UPDATE;" "COMMIT;"
 both "a plain UPDATE returns its new version with xmax 0" \
 	"none|ok:true|1:7" "none|ok:true|1:7" "" "SELECT 1;" COMMIT "WITH r AS (UPDATE %s SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;"
+
+# ---- step 6 item 3: BEFORE ROW triggers -------------------------------------------------
+# GetTupleForTrigger locks the row. A row this statement already changed gives
+# TM_SelfModified: skipped when its cmax is the current command, 27000 otherwise.
+both "a self-join UPDATE ... FROM that reaches a row twice, on a table with a BEFORE ROW UPDATE trigger, updates it once" \
+	"MEASURE" "MEASURE" trig "SELECT 1;" COMMIT "UPDATE %s t SET v = t.v + 1 FROM (VALUES (1), (1)) s(x) WHERE t.id = s.x;"
+# The trigger updates row 2 in a later command when the scan reaches row 1, so row 2's
+# lock sees a change by a command that is not the current one.
+both "an UPDATE whose BEFORE ROW trigger updated a later row of the same statement fails with 27000 when it reaches that row" \
+	"MEASURE" "MEASURE" trigupd "SELECT 1;" COMMIT "UPDATE %s SET v = v + 1 WHERE id IN (1, 2);" "" "" \
+	"SELECT string_agg(id || ':' || v, ',' ORDER BY id) FROM %s WHERE id IN (1, 2)"
 
 # ---- NOWAIT and SKIP LOCKED against an in-progress writer ------------------------------
 SKIP3="SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM %s WHERE id IN (1, 2, 3) FOR UPDATE SKIP LOCKED) s;"
