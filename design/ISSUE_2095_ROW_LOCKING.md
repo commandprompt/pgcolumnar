@@ -660,7 +660,7 @@ different proposal: see "Step 5b" below.
 
 CHECKBEFOREPIN needs a hold point between the tag and the pin, like 4d's.
 
-### Step 5b: the moved-row pointer (proposal, for review)
+### Step 5b: the moved-row pointer (agreed: no code before step 6)
 
 Step 5 planned a `row_forward` row for each row a rewrite moves (P2). A locker
 that read the row before the move could then follow it. The measurements below
@@ -695,39 +695,65 @@ and 0.01 thresholds, gave 0.14 %.
 **What a pointer can fix.** At READ COMMITTED, `ExecLockRows` passes
 `TUPLE_LOCK_FLAG_FIND_LAST_VERSION`, and a `TM_Ok` with `traversed` set
 re-checks the quals on the new version (`nodeLockRows.c`). So a pointer the
-locker follows would remove the race, in every mode. At REPEATABLE READ the
-flag is not passed, and `TM_Updated` raises 40001 whatever the table does. The
-foreign-key check `RI_FKey_check` uses the transaction snapshot at REPEATABLE
-READ unless the referenced table is partitioned (`ri_triggers.c`,
-`ri_PerformCheck`). So no pointer helps there.
+locker follows would remove the race, in every mode.
+
+At REPEATABLE READ the flag is not passed. An earlier draft concluded that no
+pointer helps there. OffgridwithJD showed that is wrong for KEY SHARE. On stock
+PG 18, an older REPEATABLE READ transaction ran one statement on a row that a
+committed non-key UPDATE had changed:
+
+| statement | heap at REPEATABLE READ |
+|---|---|
+| `FOR KEY SHARE` | ok |
+| a child `INSERT` (FK check) | ok |
+| `FOR UPDATE` | 40001 |
+| `UPDATE` | 40001 |
+
+`heap_lock_tuple` locks the old version in KEY SHARE when the update did not
+change the key, and follows nothing. A rewrite's move changes no key. So
+tuple_lock can follow the move itself for KEY SHARE: tag and pin the new row
+number, and return `TM_Ok` for the old tid. Nothing above the AM needs to know.
+
+At REPEATABLE READ the failure is not a short race. Take a transaction that
+took its snapshot before a rewrite. Every later FK check on a moved parent
+row fails, for the rest of the transaction.
 
 **Why not build it now.**
 
 - **Writers fail in the same window, on main.** `docs/limitations.md` already
   says so. A DELETE or UPDATE can get 40001 when a rewrite retires the group it
-  read. A pointer for lockers alone would leave a FOR UPDATE that succeeds,
-  followed by an UPDATE of the same row that fails. Lockers and writers should
-  follow a moved row together.
+  read. Take FOR UPDATE and FOR NO KEY UPDATE. A follow for lockers alone
+  would let the lock succeed and the UPDATE after it fail. So those modes
+  follow with the writers. KEY SHARE is different. An FK check is not followed
+  by an UPDATE of the parent row, so a KEY SHARE follow alone makes no such
+  pair.
 - **That is #2425's work.** #2425 is READ COMMITTED following the update
   chain. A rewrite's move is a non-key UPDATE by the system, so the same
-  follow serves it.
+  follow serves it. KEY SHARE needs it at REPEATABLE READ too, inside
+  tuple_lock.
 - **The cost is in every rewrite path.** `recluster` sorts the rows. So its
   map from old to new row numbers needs one entry per moved row. Today a
   rewrite retires the group's `row_forward` rows. They would have to stay
   until the rewrite's xid precedes OldestXmin.
 
-**Proposal.**
+**Agreed with OffgridwithJD.**
 
-1. No 5b code. Step 6 follows step 5.
-2. Step 7's `docs/limitations.md` text adds row locks, and so foreign-key
-   checks, to the existing 40001 paragraph for writers. It gives the race at
-   READ COMMITTED and the wider case at REPEATABLE READ.
-3. A step 6 arm pins the READ COMMITTED race for a foreign-key check. A child
-   INSERT's check pauses at the `pin` hold point, and a rewrite moves the
-   parent row meanwhile. The INSERT gets 40001. Today that is the documented result. #2425 turns
-   it into success.
-4. A comment on #2425 records that its follow must cover a rewrite's move, for
-   writers and lockers both, with this arm as its red test.
+1. No 5b code before step 6. Rewrites run only when called, or when the
+   daemon is turned on.
+2. Step 6 adds two arms. In the first, a READ COMMITTED child INSERT's check
+   pauses at the `pin` hold point while a rewrite moves the parent row: 40001
+   today. In the second, a REPEATABLE READ transaction reads, a rewrite moves
+   the parent row and commits, and the transaction inserts a child: 40001
+   today. Its heap control puts a committed non-key UPDATE in the rewrite's
+   place and gives `ok`. So the gap shows in the suite, not only in prose.
+3. Step 7's `docs/limitations.md` text gives the two cases apart. At READ
+   COMMITTED it is a short race. At REPEATABLE READ it holds for the rest of
+   the transaction. It says plainly that heap's FK checks do not fail here.
+4. A comment on #2425 records that its follow must cover a rewrite's move.
+   KEY SHARE needs the follow at REPEATABLE READ too, inside tuple_lock. The
+   REPEATABLE READ arm is its red test. The follow needs the old-to-new map
+   from every rewrite path, `recluster`'s included, kept until the rewrite's
+   xid precedes OldestXmin.
 
 ### Step 6: the unlocked callers (proposal, for review)
 
@@ -782,9 +808,9 @@ lock on the old row: its tag, or the gate past the budget. The slot and
 this exists yet: `pgcolumnar_slot_getsysattr` always answers 0. The
 `system_columns` tripwire for #2095 becomes the documented difference.
 
-**6. The moved-row race for a foreign-key check.** If step 5b's proposal holds,
-an arm pins it here. A child INSERT's check pauses at the `pin` hold point
-while a rewrite moves the parent row, and gets 40001.
+**6. The moved row and a foreign-key check.** Step 5b's two arms land here.
+One is the READ COMMITTED race. The other is the REPEATABLE READ case, with
+its heap control.
 
 **Arms, red first, in both harnesses:**
 
@@ -796,7 +822,8 @@ while a rewrite moves the parent row, and gets 40001.
 | a trigger's own statement changed the row: 27000, as heap | to measure | heap's result | CMAXCURRENT: `cmax` the current command |
 | `row_locking_apply` (exists) | apply refused | as written | KEEPAPPLYREFUSAL |
 | xmax: upsert insert, upsert update, FOR UPDATE then UPDATE, plain UPDATE | 0 | heap's values | XMAXZERO |
-| the foreign-key moved-row race, if 5b holds | to measure | 40001 | none, a documented result |
+| the foreign-key moved-row race at READ COMMITTED | to measure | 40001 | none, a documented result |
+| a REPEATABLE READ child INSERT after a rewrite moved its parent row | to measure | 40001, heap control `ok` | none, a documented result |
 
 **Order of commits:** items 2 and 4 first, since they only remove refusals and
 turn existing arms green. Then 1 and 3, then 5, each with its arms and
