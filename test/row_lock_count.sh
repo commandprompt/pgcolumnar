@@ -312,13 +312,14 @@ UNHOLD="RESET pgcolumnar.row_lock_hold_ms; RESET pgcolumnar.row_lock_count_hold;
 
 # A locker paused after its tag, before it reads the marks: its count is raised already,
 # so a DELETE of its row tests the tag and waits (COUNTAFTERREAD).
-# -> "hold:<> counted:<relations counted while it pauses> del:<DELETE>"
+# -> "hold:<> counted:<how far relations_counted rose while it pauses> del:<DELETE>"
 racelocker() {
-	local t="rl" h c d
+	local t="rl" h c c0 d
 	fresh "$t" pgcolumnar
+	c0="$(q "SELECT relations_counted FROM pgcolumnar.row_lock_holder_usage()")"
 	send a "$HOLD = 'locker'; BEGIN; SELECT v FROM $t WHERE id = 1 FOR KEY SHARE;"
 	h="$(in_hold a)"
-	c="$(q "SELECT relations_counted FROM pgcolumnar.row_lock_holder_usage()")"
+	c="$(( $(q "SELECT relations_counted FROM pgcolumnar.row_lock_holder_usage()") - c0 ))"
 	d="$(q_state "DELETE FROM $t WHERE id = 1")"
 	sess_sync a "rla" >/dev/null
 	send a "ROLLBACK; $UNHOLD"

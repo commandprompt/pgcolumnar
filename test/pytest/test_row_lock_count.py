@@ -214,12 +214,13 @@ def _held(dsn, point):
 
 def _race_locker(dsn):
     _fresh(dsn, "rl", "pgcolumnar")
+    c0 = int(_usage(dsn, "relations_counted"))
     a = _held(dsn, "locker")
     try:
         got = {}
         th = rl1._run_a(a, "SELECT v FROM rl WHERE id = 1 FOR KEY SHARE", got)
         h = _in_hold(dsn, a.info.backend_pid)
-        c = _usage(dsn, "relations_counted")
+        c = int(_usage(dsn, "relations_counted")) - c0
         d = _state(dsn, "DELETE FROM rl WHERE id = 1")
         th.join(60)
         a.execute("ROLLBACK")
