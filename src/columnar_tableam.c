@@ -4138,6 +4138,13 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			result = r;
 			goto done;
 		}
+
+		/*
+		 * step 5: each version's group is pinned as the first row's is. A wait
+		 * for the pin gives back this version's fresh tag and takes it again
+		 * (#2461), so it joins the list only once the pin is held.
+		 */
+		r = PgColumnarRowGroupPin(rel, forward, mode, wait_policy, &fresh);
 		if (fresh)
 		{
 			if (ntaken == maxtaken)
@@ -4148,9 +4155,6 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 			}
 			taken[ntaken++] = forward;
 		}
-
-		/* step 5: each version's group is pinned as the first row's is */
-		r = PgColumnarRowGroupPin(rel, forward, wait_policy);
 		if (r != TM_Ok)
 		{
 			pgcolumnar_follow_release(rel, taken, ntaken, mode, r);
@@ -4170,6 +4174,7 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		}
 
 		row = forward;
+reread:
 		if (!pgcolumnar_open_mark(rel, storageId, row, slot, &xwait, &kind, &forward))
 		{
 			result = TM_Ok;
@@ -4184,7 +4189,35 @@ pgcolumnar_follow_forward(Relation rel, uint64 storageId, uint64 row,
 		/* a delete, key update or move by an open writer: wait for it */
 		tmfd->xmax = xwait;
 		if (wait_policy == LockWaitBlock)
+		{
+			/*
+			 * #2461: the writer tests this version's tag after it publishes its
+			 * mark, so wait holding no tag of it taken fresh in this call, then
+			 * take it again. The earlier versions' tags stay: each carries an
+			 * open non-key mark, so a writer of one waits for its updater in
+			 * the publish, or fails, before it tests the tag.
+			 */
+			if (fresh)
+			{
+				Assert(ntaken > 0 && taken[ntaken - 1] == row);
+				ntaken--;
+				PgColumnarRowTagRelease(rel, row, mode);
+			}
 			XactLockTableWait(xwait, rel, NULL, XLTW_None);
+			if (fresh)
+			{
+				(void) PgColumnarRowTagLock(rel, row, mode, LockWaitBlock, &fresh);
+				if (fresh)
+					taken[ntaken++] = row;
+			}
+
+			/*
+			 * It aborted: another writer may have marked the version while
+			 * this held no tag of it, so read the marks again.
+			 */
+			if (!TransactionIdDidCommit(xwait))
+				goto reread;
+		}
 #if PG_VERSION_NUM >= 180000
 		else if (!ConditionalXactLockTableWait(xwait,
 											   wait_policy == LockWaitError &&
@@ -4294,8 +4327,11 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 	if (result != TM_Ok)
 		return result;
 
-	/* step 5: pin the row's group before the reads below (D2) */
-	result = PgColumnarRowGroupPin(rel, rowNumber, wait_policy);
+	/*
+	 * step 5: pin the row's group before the reads below (D2). A wait for the
+	 * pin gives back the tag taken fresh and takes it again (#2461).
+	 */
+	result = PgColumnarRowGroupPin(rel, rowNumber, mode, wait_policy, &fresh);
 	if (result != TM_Ok)
 	{
 		/* SKIP LOCKED: a skipped row must not stay locked */
@@ -4370,7 +4406,20 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 		kind = k;
 		tmfd->xmax = xwait;
 		if (wait_policy == LockWaitBlock)
+		{
+			/*
+			 * #2461: the writer tests the tag after it publishes its mark. Wait
+			 * holding no tag taken fresh in this call, or the writer waits on
+			 * it while this waits on the writer: 40P01, where heap has none.
+			 * Then take it again; the loop reads the marks again after it.
+			 */
+			if (fresh)
+				PgColumnarRowTagRelease(rel, rowNumber, mode);
 			XactLockTableWait(xwait, rel, tid, XLTW_Lock);
+			if (fresh)
+				(void) PgColumnarRowTagLock(rel, rowNumber, mode, LockWaitBlock,
+											&fresh);
+		}
 #if PG_VERSION_NUM >= 180000
 		else if (!ConditionalXactLockTableWait(xwait,
 											   wait_policy == LockWaitError &&
@@ -4389,6 +4438,14 @@ PgColumnarTupleLockLive(Relation rel, ItemPointer tid, Snapshot snapshot,
 				PgColumnarRowTagRelease(rel, rowNumber, mode);
 			return TM_WouldBlock;
 		}
+
+		/*
+		 * #2461 (STALEKIND): the kind belongs to a writer that committed. One
+		 * that aborted leaves none, or a row an online rewrite moved since
+		 * would be taken for deleted by it, and skipped.
+		 */
+		if (!TransactionIdDidCommit(xwait))
+			kind = PGCOLUMNAR_ROW_MARK_UNKNOWN;
 	}
 
 	/*
