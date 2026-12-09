@@ -334,15 +334,15 @@ both "ON CONFLICT DO UPDATE waits for an open UPDATE of the conflicting row and 
 # row's new version is invisible to a's snapshot, so ON CONFLICT raises 40001 as on heap.
 # xmax: the new version shows the transaction's xid when it locked the old row first.
 both "at REPEATABLE READ, ON CONFLICT DO UPDATE that waits for an open UPDATE of the conflicting row fails with 40001 once it commits" \
-	"MEASURE" "MEASURE" "" "$U1" COMMIT "INSERT INTO %s VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;"
+	"waits|40001|1:5" "waits|40001|1:5" "" "$U1" COMMIT "INSERT INTO %s VALUES (1, 10) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v;" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;"
 both "at REPEATABLE READ, ON CONFLICT DO NOTHING that waits for an open UPDATE of the conflicting row fails with 40001 once it commits" \
-	"MEASURE" "MEASURE" "" "$U1" COMMIT "INSERT INTO %s VALUES (1, 10) ON CONFLICT (id) DO NOTHING;" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;"
+	"waits|40001|1:5" "waits|40001|1:5" "" "$U1" COMMIT "INSERT INTO %s VALUES (1, 10) ON CONFLICT (id) DO NOTHING;" "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM %s;" "ROLLBACK;"
 both "ON CONFLICT DO UPDATE RETURNING (xmax = 0) reports an updated row as not inserted and a new row as inserted" \
-	"MEASURE" "MEASURE" "" "SELECT 1;" COMMIT "WITH r AS (INSERT INTO %s VALUES (1, 10), (5000, 1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, (xmax = 0) AS ins) SELECT string_agg(id || ':' || ins, ',' ORDER BY id) FROM r;"
+	"none|ok:1:false,5000:true|1:10" "none|ok:1:false,5000:true|1:10" "" "SELECT 1;" COMMIT "WITH r AS (INSERT INTO %s VALUES (1, 10), (5000, 1) ON CONFLICT (id) DO UPDATE SET v = EXCLUDED.v RETURNING id, (xmax = 0) AS ins) SELECT string_agg(id || ':' || ins, ',' ORDER BY id) FROM r;"
 both "an UPDATE after FOR UPDATE of the same row in the same transaction returns its new version with a nonzero xmax" \
-	"MEASURE" "MEASURE" "" "SELECT 1;" COMMIT "BEGIN; SELECT v FROM %s WHERE id = 1 FOR UPDATE; WITH r AS (UPDATE %s SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;" "" "COMMIT;"
+	"none|ok:false|1:7" "none|ok:false|1:7" "" "SELECT 1;" COMMIT "WITH r AS (UPDATE %s SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;" "BEGIN; SELECT v FROM %s WHERE id = 1 FOR UPDATE;" "COMMIT;"
 both "a plain UPDATE returns its new version with xmax 0" \
-	"MEASURE" "MEASURE" "" "SELECT 1;" COMMIT "WITH r AS (UPDATE %s SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;"
+	"none|ok:true|1:7" "none|ok:true|1:7" "" "SELECT 1;" COMMIT "WITH r AS (UPDATE %s SET v = 7 WHERE id = 1 RETURNING (xmax = 0) AS z) SELECT string_agg(z::text, ',') FROM r;"
 
 # ---- NOWAIT and SKIP LOCKED against an in-progress writer ------------------------------
 SKIP3="SELECT string_agg(id::text, ',' ORDER BY id) FROM (SELECT id FROM %s WHERE id IN (1, 2, 3) FOR UPDATE SKIP LOCKED) s;"
