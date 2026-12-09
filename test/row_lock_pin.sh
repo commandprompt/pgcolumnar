@@ -227,8 +227,8 @@ followpin() {
 	sess_sync a "fpa3" >/dev/null
 	echo "a:$ao rw:$rw del:$d"
 }
-check "a FOR KEY SHARE that followed an open non-key UPDATE still makes a DELETE of the new version wait after the UPDATE commits and compact_rewrite runs" \
-	"$(followpin)" "a:ok:0 del:55P03"
+check "a FOR KEY SHARE that followed an open non-key UPDATE pins only the new version's group: once the UPDATE commits, compact_rewrite rewrites another group, and a DELETE of the new version waits" \
+	"$(followpin)" "a:ok:0 rw:1 del:55P03"
 
 # poll until the session waits in a hold point (an Extension wait)
 in_hold() {

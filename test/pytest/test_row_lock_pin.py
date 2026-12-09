@@ -354,8 +354,8 @@ def test_rewrite_skips_a_live_record(rp, expect):
 
 
 def test_follow_pins_the_new_version(rp, expect):
-    expect.text(rp["followpin"], "a:ok:0 del:55P03",
-                "a FOR KEY SHARE that followed an open non-key UPDATE still makes a DELETE of the new version wait after the UPDATE commits and compact_rewrite runs")
+    expect.text(rp["followpin"], "a:ok:0 rw:1 del:55P03",
+                "a FOR KEY SHARE that followed an open non-key UPDATE pins only the new version's group: once the UPDATE commits, compact_rewrite rewrites another group, and a DELETE of the new version waits")
 
 
 def test_follow_pins_a_buffered_version(rp, expect):
