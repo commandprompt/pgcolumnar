@@ -528,9 +528,9 @@ flushwait2() {
 	echo "wait:$w|a:$ao|$(q "SELECT count(*) FROM $t WHERE id IN (1, 2)")"
 }
 N=$((N + 1)); check "heap control: a DELETE that marked row 1 and paused waits at row 2 for an open DELETE whose mark was flushed meanwhile" \
-	"$(flushwait2 heap)" "MEASURE"
+	"$(flushwait2 heap)" "wait:transactionid|a:1|0"
 N=$((N + 1)); check "a DELETE that marked row 1 and paused waits at row 2 for an open DELETE whose mark was flushed meanwhile" \
-	"$(flushwait2 pgcolumnar)" "MEASURE"
+	"$(flushwait2 pgcolumnar)" "wait:transactionid|a:40001|1"
 
 # #2095 review, finding 3: the writer publishes its mark before it tests the row's
 # lockers (section 5). While W waits for b's FOR SHARE, its mark is already in use.
