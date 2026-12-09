@@ -283,6 +283,26 @@ PgColumnarRequireTableOwnerByOid(Oid relid)
 }
 
 /*
+ * Recheck ownership after table_open (#2053 review). An ALTER TABLE ... OWNER
+ * TO ... can commit while table_open waits for its lock; for the online
+ * rewrites, switch_to_owner then switches to rel->rd_rel->relowner, and for
+ * vacuum/cluster, core's reindex_relation does the same, so an unverified lock
+ * wait would let a former owner run index code as the new owner. Close rel
+ * with lockmode before raising.
+ */
+static void
+require_table_owner_after_lock(Relation rel, LOCKMODE lockmode)
+{
+	if (!COLUMNAR_TABLE_OWNERCHECK(RelationGetRelid(rel)))
+	{
+		char	   *relname = pstrdup(RelationGetRelationName(rel));
+
+		table_close(rel, lockmode);
+		aclcheck_error(ACLCHECK_NOT_OWNER, OBJECT_TABLE, relname);
+	}
+}
+
+/*
  * The caller's identity, saved while a verb runs as the table's owner.
  */
 typedef struct OwnerSwitch
@@ -312,8 +332,8 @@ typedef struct OwnerSwitch
  *		major (CVE-2022-1552), and the verbs that rebuild through core were
  *		already covered by index_build. RestrictSearchPath arrived in 17.
  *
- *		Called after the caller's own ownership check, which must judge the
- *		caller. A failure needs no restore: transaction and subtransaction abort
+ *		Called after the caller's post-lock ownership check, which must judge
+ *		the caller. A failure needs no restore: transaction and subtransaction abort
  *		put back the user id, the security context and the GUC nest level.
  */
 static void
@@ -1417,6 +1437,7 @@ cluster_verb_validate(FunctionCallInfo fcinfo, const char *curve,
 	PgColumnarRequireTableOwnerByOid(relid);
 
 	rel = table_open(relid, lockmode);
+	require_table_owner_after_lock(rel, lockmode);
 
 	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
@@ -1617,6 +1638,7 @@ pgcolumnar_compact_rewrite(PG_FUNCTION_ARGS)
 	PgColumnarRequireTableOwnerByOid(relid);
 
 	rel = table_open(relid, ShareUpdateExclusiveLock);
+	require_table_owner_after_lock(rel, ShareUpdateExclusiveLock);
 
 	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
@@ -1893,6 +1915,7 @@ pgcolumnar_merge_small_groups(PG_FUNCTION_ARGS)
 
 	PgColumnarRequireTableOwnerByOid(relid);
 	rel = table_open(relid, ShareUpdateExclusiveLock);
+	require_table_owner_after_lock(rel, ShareUpdateExclusiveLock);
 	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
 	{
@@ -3171,6 +3194,7 @@ pgcolumnar_vacuum(PG_FUNCTION_ARGS)
 	PgColumnarRequireTableOwnerByOid(relid);
 
 	rel = table_open(relid, AccessExclusiveLock);
+	require_table_owner_after_lock(rel, AccessExclusiveLock);
 
 	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))
@@ -3352,6 +3376,7 @@ pgcolumnar_vacuum_sorted(PG_FUNCTION_ARGS)
 	PgColumnarRequireTableOwnerByOid(relid);
 
 	rel = table_open(relid, AccessExclusiveLock);
+	require_table_owner_after_lock(rel, AccessExclusiveLock);
 
 	PgColumnarRefusePartitioned(relid);
 	if (!PgColumnarIsColumnarRelation(relid))

@@ -33,6 +33,7 @@ to the same answer, whichever route it takes. compact and expire are not: they
 retire whole groups and evaluate no index code (measured: zero notices).
 """
 
+import threading
 import time
 
 import psycopg
@@ -50,6 +51,14 @@ VERBS = [
     "vacuum_sorted('m', 'id')",
     "cluster('m', 'id')",
     "cluster_hilbert('m', 'id', 'v')",
+    "merge_small_groups('m')",
+]
+
+# The four online row-rewriting verbs that switch_to_owner / restore_caller wrap.
+REWRITE_VERBS = [
+    "compact_rewrite('m', 0.0)",
+    "recluster('m', 'id')",
+    "recluster_hilbert('m', 'id', 'v')",
     "merge_small_groups('m')",
 ]
 
@@ -88,7 +97,11 @@ def _common(cur):
         cur.execute(f"CREATE ROLE {ROLE} NOSUPERUSER")
     cur.execute("SELECT current_schema()")
     schema = cur.fetchone()[0]
-    cur.execute(f'GRANT USAGE ON SCHEMA pgcolumnar, "{schema}" TO {ROLE}')
+    # Grant only the test schema, NOT schema pgcolumnar: a maintenance daemon or
+    # superuser calling a verb on mallory's table must work even when the owner
+    # has no USAGE on pgcolumnar (#2053 review).
+    cur.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO {ROLE}')
+    cur.execute(f"REVOKE USAGE ON SCHEMA pgcolumnar FROM {ROLE}")
     cur.execute("DROP TABLE IF EXISTS m")
     # The probe for a security-restricted operation: setting `role` is refused
     # inside one. The block always ends in an exception, so the setting is rolled
@@ -179,11 +192,26 @@ def _expected_index_path(major, caller_path):
     return "pg_catalog, pg_temp" if major >= 17 else caller_path
 
 
+def _check_caller_unrestricted(cur, expect, caller, fn, where):
+    """Verify SECURITY_RESTRICTED_OPERATION is clear in the caller's session."""
+    cur.execute(f"SET LOCAL role TO {ROLE}")
+    switched = cur.execute("SELECT current_user").fetchone()[0]
+    cur.execute("RESET role")
+    restored = cur.execute("SELECT current_user").fetchone()[0]
+    expect.text(switched, ROLE, f"{fn}: SET ROLE succeeds unrestricted {where}")
+    expect.text(restored, caller, f"{fn}: RESET role restores the caller {where}")
+
+
 @pytest.mark.parametrize("call", VERBS, ids=lambda c: c.split("(")[0])
 def test_a_superuser_runs_the_owners_index_code_as_the_owner(pgc_conn, expect, call):
     fn = call.split("(")[0]
     with pgc_conn.cursor() as cur:
         (_small_group_fixture if fn in SMALL_GROUP_VERBS else _fixture)(cur)
+    has_pgc_usage = pgc_conn.execute(
+        "SELECT has_schema_privilege(%s, 'pgcolumnar', 'USAGE')", (ROLE,)
+    ).fetchone()[0]
+    expect.text(repr(has_pgc_usage), "False",
+                f"premise: {ROLE} lacks USAGE on schema pgcolumnar")
     caller, caller_is_super, (after, path_after), seen, path, major, returned = \
         _run_as_superuser(pgc_conn, call)
     expect.text(repr(caller_is_super), "True", f"premise: the caller of {fn} is a superuser")
@@ -196,3 +224,158 @@ def test_a_superuser_runs_the_owners_index_code_as_the_owner(pgc_conn, expect, c
                 f"{fn}: every evaluation ran as the owner, security-restricted")
     expect.text(" | ".join(sorted({p for _, p in seen})), _expected_index_path(major, path),
                 f"{fn}: every evaluation ran under the restricted search_path from 17 (the caller's before)")
+
+
+@pytest.mark.parametrize("call", VERBS, ids=lambda c: c.split("(")[0])
+def test_ownership_change_while_waiting_for_lock_is_refused(
+    pgc_cluster, pgc_conn, expect, call
+):
+    """A former owner who loses ownership while blocked in table_open is refused (#2053 review).
+
+    mallory passes PgColumnarRequireTableOwnerByOid and queues on m's relation
+    lock behind a superuser transaction running ALTER TABLE m OWNER TO <caller>.
+    Once the ALTER commits, table_open wakes up with rel->rd_rel->relowner set
+    to the new owner; the post-lock ownership check must close rel and refuse
+    with 42501 before switch_to_owner (or reindex_relation) runs seen() as the
+    new owner.
+    """
+    fn = call.split("(")[0]
+    with pgc_conn.cursor() as cur:
+        (_small_group_fixture if fn in SMALL_GROUP_VERBS else _fixture)(cur)
+    schema = pgc_conn.execute("SELECT current_schema()").fetchone()[0]
+    caller = pgc_conn.execute("SELECT current_user").fetchone()[0]
+    relid = pgc_conn.execute("SELECT 'm'::regclass::oid").fetchone()[0]
+    pgc_conn.execute(f"GRANT USAGE ON SCHEMA pgcolumnar TO {ROLE}")
+    holder = None
+    mallory = None
+    notices = []
+    caught = []
+    try:
+        holder = psycopg.connect(pgc_cluster.dsn(), autocommit=True)
+        holder.execute(f'SET search_path TO "{schema}", public')
+        holder.execute("BEGIN")
+        holder.execute(f'ALTER TABLE m OWNER TO "{caller}"')
+
+        mallory = psycopg.connect(pgc_cluster.dsn(), autocommit=True)
+        mallory.execute(f'SET search_path TO "{schema}", public')
+        mallory.execute(f"SET ROLE {ROLE}")
+        mallory_pid = mallory.execute("SELECT pg_backend_pid()").fetchone()[0]
+        mallory.add_notice_handler(lambda d: notices.append(d.message_primary or ""))
+
+        def run_verb():
+            try:
+                mallory.execute(f"SELECT pgcolumnar.{call}")
+            except psycopg.Error as exc:
+                caught.append(exc)
+
+        worker = threading.Thread(target=run_verb)
+        worker.start()
+
+        queued = False
+        for _ in range(200):
+            row = pgc_conn.execute(
+                "SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+                "WHERE l.pid = %s AND l.locktype = 'relation' AND l.relation = %s "
+                "AND NOT l.granted AND a.wait_event_type = 'Lock'",
+                (mallory_pid, relid),
+            ).fetchone()
+            if row is not None:
+                queued = True
+                break
+            if not worker.is_alive():
+                break
+            time.sleep(0.05)
+
+        holder.execute("COMMIT")
+        worker.join(timeout=15)
+
+        expect.text(repr(queued), "True",
+                    f"premise: {fn} passed the pre-lock check and queued on m's lock")
+        expect.text(repr(not worker.is_alive()), "True",
+                    f"premise: {fn} finished after the ownership change committed")
+        if not caught:
+            raise AssertionError(
+                f"{fn}: succeeded after ownership changed during lock wait "
+                f"(notices={notices!r})"
+            )
+        expect.sqlstate(
+            caught[0], "42501",
+            f"{fn}: refused with 42501 after ownership changed during lock wait",
+        )
+        seen_notices = [n for n in notices if n.startswith(TAG + " ")]
+        expect.num(len(seen_notices), 0,
+                   f"{fn}: index code never ran after ownership changed")
+        role_after = mallory.execute("SELECT current_user").fetchone()[0]
+        expect.text(role_after, ROLE, f"{fn}: caller role unchanged after refusal")
+    finally:
+        if mallory is not None:
+            mallory.close()
+        if holder is not None:
+            holder.close()
+        pgc_conn.execute(f"REVOKE USAGE ON SCHEMA pgcolumnar FROM {ROLE}")
+
+
+@pytest.mark.parametrize("call", REWRITE_VERBS, ids=lambda c: c.split("(")[0])
+def test_error_inside_switched_rewrite_restores_caller_on_savepoint_rollback(
+    pgc_conn, expect, call
+):
+    """Subtransaction abort restores current_user, search_path and restriction (#2053 review)."""
+    fn = call.split("(")[0]
+    with pgc_conn.cursor() as cur:
+        (_small_group_fixture if fn in SMALL_GROUP_VERBS else _fixture)(cur)
+        cur.execute(
+            "CREATE OR REPLACE FUNCTION seen(x int) RETURNS int IMMUTABLE LANGUAGE plpgsql AS $$"
+            " BEGIN RAISE EXCEPTION 'pgc2053 abort' USING ERRCODE = 'P0001'; END $$"
+        )
+        cur.execute(f"ALTER FUNCTION seen(int) OWNER TO {ROLE}")
+
+    with pgc_conn.transaction(), pgc_conn.cursor() as cur:
+        cur.execute("SELECT current_user, rolsuper FROM pg_roles WHERE rolname = current_user")
+        caller, caller_is_super = cur.fetchone()
+        path = cur.execute("SELECT current_setting('search_path')").fetchone()[0]
+        cur.execute("SAVEPOINT sp")
+        with pytest.raises(psycopg.Error) as exc:
+            cur.execute(f"SELECT pgcolumnar.{call}")
+        cur.execute("ROLLBACK TO SAVEPOINT sp")
+        after, path_after = cur.execute(
+            "SELECT current_user, current_setting('search_path')"
+        ).fetchone()
+        expect.text(repr(caller_is_super), "True",
+                    f"premise: the caller of {fn} is a superuser")
+        expect.sqlstate(exc.value, "P0001",
+                        f"premise: {fn} evaluated seen() and hit the planted error")
+        expect.text(after, caller,
+                    f"{fn}: current_user is the caller again after savepoint rollback")
+        expect.text(path_after, path,
+                    f"{fn}: search_path is back after savepoint rollback")
+        _check_caller_unrestricted(cur, expect, caller, fn, "after savepoint rollback")
+
+
+@pytest.mark.parametrize("call", REWRITE_VERBS, ids=lambda c: c.split("(")[0])
+def test_noop_rewrite_restores_caller(pgc_conn, expect, call):
+    """An early return inside the switched region restores identity, path and restriction (#2053 review)."""
+    fn = call.split("(")[0]
+    with pgc_conn.cursor() as cur:
+        (_small_group_fixture if fn in SMALL_GROUP_VERBS else _fixture)(cur)
+    first_ret = pgc_conn.execute(f"SELECT pgcolumnar.{call}").fetchone()[0]
+
+    notices = []
+    pgc_conn.add_notice_handler(lambda d: notices.append(d.message_primary or ""))
+    with pgc_conn.transaction(), pgc_conn.cursor() as cur:
+        cur.execute("SELECT current_user, rolsuper FROM pg_roles WHERE rolname = current_user")
+        caller, caller_is_super = cur.fetchone()
+        path = cur.execute("SELECT current_setting('search_path')").fetchone()[0]
+        returned = cur.execute(f"SELECT pgcolumnar.{call}").fetchone()[0]
+        after, path_after = cur.execute(
+            "SELECT current_user, current_setting('search_path')"
+        ).fetchone()
+        expect.text(repr(caller_is_super), "True",
+                    f"premise: the caller of {fn} is a superuser")
+        expect.at_least(first_ret, 1,
+                        f"premise: {fn} rewrote at least one group before the no-op pass")
+        expect.num(returned, 0, f"premise: {fn} was a no-op on the second pass")
+        seen = [n for n in notices if n.startswith(TAG + " ")]
+        expect.num(len(seen), 0, f"premise: {fn} no-op evaluated no index code")
+        expect.text(after, caller, f"{fn}: current_user is the caller again after no-op")
+        expect.text(path_after, path, f"{fn}: search_path is back after no-op")
+        _check_caller_unrestricted(cur, expect, caller, fn, "after no-op")
