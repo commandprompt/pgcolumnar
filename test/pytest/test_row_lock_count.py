@@ -352,7 +352,7 @@ def test_parity(rc, expect):
                 "FOR KEY SHARE of a row that an open transaction updated without changing its key, in an earlier statement, neither waits nor fails, and a DELETE of the row waits for it once that transaction commits")
 
 
-def test_prepared(rc, expect):
+def test_count_prepared(rc, expect):
     expect.text(rc["prepared"], "del:55P03 held:0 after:1",
                 "a prepared transaction's FOR KEY SHARE makes a DELETE of its row wait and keeps writers off the fast path, until COMMIT PREPARED ends it")
 
@@ -402,5 +402,5 @@ def test_empty(rc, expect):
                 "after every locker ended, the count table holds no relation and nothing overflows")
 
 
-def test_no_crash(rc, expect):
+def test_count_no_crash(rc, expect):
     expect.text(rc["crashes"], "0", "no backend was terminated by a signal")

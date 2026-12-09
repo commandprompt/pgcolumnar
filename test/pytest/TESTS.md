@@ -19523,7 +19523,7 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 | `test_twowriters` | a second UPDATE in the same transaction is fast |
 | `test_parity_heap_control` | on heap, a KEY SHARE of a row an open non-key UPDATE changed is granted, and a later DELETE waits for it |
 | `test_parity` | the same on pgcolumnar |
-| `test_prepared` | a prepared KEY SHARE makes a DELETE wait and keeps writers slow until COMMIT PREPARED |
+| `test_count_prepared` | a prepared KEY SHARE makes a DELETE wait and keeps writers slow until COMMIT PREPARED |
 | `test_earlydec` | a lock taken before a savepoint still counts after the savepoint rolls back |
 | `test_subctx` | a lock only in a rolled-back savepoint is lowered at commit |
 | `test_overflow` | a fifth table overflows the count, and a DELETE still waits |
@@ -19533,4 +19533,4 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 | `test_race_pointer` | a locker between a non-key UPDATE's publish and pointer is carried to the new version |
 | `test_recovered` | a recovered prepared KEY SHARE makes a DELETE wait until ROLLBACK PREPARED |
 | `test_empty` | after every locker ended, nothing is counted and nothing overflows |
-| `test_no_crash` | no backend was terminated by a signal |
+| `test_count_no_crash` | no backend was terminated by a signal |
