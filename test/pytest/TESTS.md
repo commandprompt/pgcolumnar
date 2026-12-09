@@ -19546,9 +19546,9 @@ NOROWS first survived, because the parity arm stopped once the locker returned. 
 
 ## 446. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names
 
-The twin of `test/row_lock_pin.sh`, with the same 13 check names (#2095 step 5). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
+The twin of `test/row_lock_pin.sh`, with the same 15 check names (#2095 step 5). A row lock pins its row's group in AccessShare after its tag, before it reads the row. An online rewrite tries each group's pin, and the storage pin, in AccessExclusive. It tries them only once it holds every group lock, and never waits for one. A pinned group is skipped this cycle. So is a group holding a row whose carried record still names a running KeyShare holder. That holder pins the old version, not the moved one.
 
-`compact_rewrite`'s and `recluster`'s own pin arms are in `test_row_locking.py`, and the escalated storage's in `test_row_locking_conc.py`. This suite covers `merge_small_groups`, `expire` and the carried record. Two arms cover a follow to the new version of an open non-key UPDATE (step 5 review, B1). Once the writer has flushed, the follow pins that version's group, found with a dirty snapshot. While the writer still buffers it, the follow takes the storage pin. It also covers the order of the pin and the read, and of the pins and the group locks. Two arms check that lazy VACUUM needs no pin. One pauses a locker between its tag and its pin with the `pin` value of `pgcolumnar.row_lock_count_hold`.
+`compact_rewrite`'s and `recluster`'s own pin arms are in `test_row_locking.py`, and the escalated storage's in `test_row_locking_conc.py`. This suite covers `merge_small_groups`, `expire` and the carried record. Two arms cover a follow to the new version of an open non-key UPDATE (step 5 review, B1). Once the writer has flushed, the follow pins that version's group, found with a dirty snapshot. While the writer still buffers it, the follow takes the storage pin. After each pin the follow checks its version, as the first row does (step 5 review, B2). Once the version's writer has committed, the latest snapshot must show it in a group. No group means a rewrite moved it before the pin, and the follow gets 40001. It also covers the order of the pin and the read, and of the pins and the group locks. Two arms check that lazy VACUUM needs no pin. One pauses a locker between its tag and its pin with the `pin` value of `pgcolumnar.row_lock_count_hold`.
 
 Removal proof: on step 4d `45e36cad` plus the arms, PG 18, both harnesses with the same names and values, three arms fail. `merge_small_groups` moved the locked row: `3|moved|moved`. `expire` retired it, so the row was gone: `2|0|0`. `compact_rewrite` moved the row with the live record, and the DELETE did not wait. The two premises, the two VACUUM claim arms, the pin-order arm and the crash guard pass there. The pin-first and split-run arms were written after the C. The follow-pin arm fails on `65bff617`, the step 5 head before the B1 fix: the DELETE of the new version goes through (`del:ok`).
 
@@ -19576,6 +19576,14 @@ The B1 fix's mutants, on `da308ac3`, the PG 18 cassert build, both harnesses wit
 | NOFALLBACK | no storage pin when no snapshot shows the new version's group | 1, the buffered arm |
 | NODIRTY | no dirty lookup, so the storage pin for every group the latest snapshot does not show | 1, the follow-pin arm: the other group is not rewritten |
 
+The B2 fix's mutants, on `678b96e6`, the PG 18 cassert build, both harnesses with the same names. The head passes all 15. The follow-check arm fails on `db30f4c5`, the code before the fix: `a:ok:0 del:ok`, so the locker kept a lock the DELETE did not respect. The buffered arm now also asserts its premise: the locker holds the storage pin, and the writer is still in its hold (review N2).
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| FOLLOWNOCHECK | the follow does not check its version after the pin | 1, the follow-check arm |
+| NOWRITERHOP | the follow keeps the first writer across hops | 1, the two-hop arm |
+| WRITERNOCOMMIT | any valid writer counts as committed | 2 here, and 10 in `row_locking`, 4 in the shell `row_locking_conc` |
+
 The READ COMMITTED claim arm gives `groups:4->4`. OffgridwithJD's case cannot arise: the locker took an xid, which holds the oldest xmin back, so VACUUM does not retire the old group.
 
 ### Every test
@@ -19590,6 +19598,8 @@ The READ COMMITTED claim arm gives `groups:4->4`. OffgridwithJD's case cannot ar
 | `test_rewrite_skips_a_live_record` | a moved row with a live record is not moved, a DELETE waits, and once the holder ends the row moves |
 | `test_follow_pins_the_new_version` | a FOR KEY SHARE that followed an open non-key UPDATE pins only the new version's group, so a rewrite takes another group and a DELETE waits |
 | `test_follow_pins_a_buffered_version` | a FOR KEY SHARE that followed a buffered new version takes the storage pin, so no rewrite runs and a DELETE waits |
+| `test_follow_checks_after_its_pin` | a follow paused before its pin while the writer commits and a rewrite moves the version gets 40001 |
+| `test_follow_two_hops` | a follow through a committed writer to an open writer's buffered version is granted |
 | `test_vacuum_claim` | lazy VACUUM retires a fully deleted group while a lock in another stands |
 | `test_pin_order` | a writer the rewrite waits for can still lock another row of the group |
 | `test_pin_first` | a locker paused before its pin while a rewrite moves the row gets 40001 |
