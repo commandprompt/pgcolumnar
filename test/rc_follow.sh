@@ -65,6 +65,11 @@ BEGIN
 	IF rf_isheap(t) THEN EXECUTE format('UPDATE %s SET v = v WHERE id >= 5000', t); RETURN 0; END IF;
 	RETURN pgcolumnar.merge_small_groups(t);
 END \$\$;
+CREATE OR REPLACE FUNCTION rf_gate() RETURNS boolean LANGUAGE plpgsql VOLATILE AS \$\$
+BEGIN
+	PERFORM pg_advisory_xact_lock(4242);
+	RETURN true;
+END \$\$;
 CREATE OR REPLACE FUNCTION rf_pass() RETURNS trigger LANGUAGE plpgsql AS \$\$
 BEGIN
 	IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;
@@ -149,15 +154,21 @@ observe() {
 sess_open a
 sess_open b
 sess_open c
+sess_open g
 
 ROW1="SELECT count(*) || ':' || coalesce(min(v), -1) FROM %s WHERE id = 1"
 N=0
 # scen AM KIND BSQL ASQL [APRE] [APOST] [ROW] [CSQL]
-#   -> "<a's wait while b is open>|<a's outcome>|<ROW after all>", with
-#      "|c:<c's wait>,<c's outcome>" before ROW when CSQL is given.
-# b runs BEGIN; BSQL and stays open. c runs BEGIN; CSQL, which must wait for b. a runs
-# APRE, then ASQL. b commits; c commits once its statement has finished; a runs APOST.
-# %s in any SQL is the table.
+#   -> "<a's wait>|<a's outcome>|<ROW after all>", with "|c:<c's wait>,<c's outcome>"
+#      before ROW when CSQL is given. %s in any SQL is the table.
+# b runs BEGIN; BSQL and stays open. a runs APRE, then ASQL, and the wait is read while
+# b is open. b commits, and a runs APOST.
+# With CSQL, a chain: g holds advisory lock 4242, and ASQL must call rf_gate(), which
+# waits for it. So a's statement takes its snapshot while b is open, then stops before
+# it reaches the row. c runs BEGIN; CSQL, which waits for b. b commits, c's statement
+# finishes (on heap it follows b's version) and c stays open; g lets a go, and the wait
+# is read now, with c open; then c commits. Without the gate, heap's a and c race for
+# b's new version once b commits, and a won one run in twelve.
 scen() {
 	local am="$1" kind="$2" bsql="$3" asql="$4" apre="${5:-}" apost="${6:-}"
 	local row="${7:-$ROW1}" csql="${8:-}"
@@ -166,19 +177,23 @@ scen() {
 	fresh "$t" "$am" "$kind"
 	[ -n "$apre" ] && send a "${apre//%s/$t}"
 	sess_sync a "p$N" >/dev/null
+	if [ -n "$csql" ]; then
+		send g "BEGIN; SELECT pg_advisory_xact_lock(4242);"
+		sess_sync g "g$N" >/dev/null
+	fi
 	send b "\\echo <<b$N>>"
 	send b "BEGIN; ${bsql//%s/$t}"
 	sess_sync b "bd$N" >/dev/null
+	send a "\\echo <<a$N>>"
+	send a "${asql//%s/$t}"
+	send a "\\echo <<ad$N>>"
+	w="$(observe a "ad$N")"
 	if [ -n "$csql" ]; then
 		send c "\\echo <<c$N>>"
 		send c "BEGIN; ${csql//%s/$t}"
 		send c "\\echo <<cd$N>>"
 		cw="$(observe c "cd$N")"
 	fi
-	send a "\\echo <<a$N>>"
-	send a "${asql//%s/$t}"
-	send a "\\echo <<ad$N>>"
-	w="$(observe a "ad$N")"
 	send b "COMMIT;"
 	sess_sync b "be$N" >/dev/null
 	case "$(span b "b$N" "bd$N")" in ok*) ;; *) extra="$extra,b failed: $(span b "b$N" "bd$N")" ;; esac
@@ -186,6 +201,10 @@ scen() {
 		[ "$(sess_sync c "cs$N")" = yes ] || cw="$cw,c never finished"
 		cout="$(span c "c$N" "cd$N")"
 		case "$cout" in ok*) ;; *) echo "note: $am arm $N: c's error: $cout" >&2; cout="${cout%% *}" ;; esac
+		[ "$w" = waits ] || w="$w,a was not held by the gate"
+		send g "COMMIT;"
+		sess_sync g "ge$N" >/dev/null
+		w="$(observe a "ad$N")"
 		send c "COMMIT;"
 		sess_sync c "ce$N" >/dev/null
 	fi
@@ -246,18 +265,21 @@ both "READ COMMITTED UPDATE of a row in a one-row group waiting for an UPDATE th
 	"INSERT INTO %s VALUES (5000, 0);" "" "SELECT count(*) || ':' || coalesce(min(v), -1) FROM %s WHERE id = 5000"
 
 # ---- 2. a chain of two committed updates: the last version ---------------------------
-# c's UPDATE waits for b; a waits behind them. b commits, c updates the new version and
-# commits, and a acts on the version c wrote.
+# a's snapshot predates b's commit (rf_gate, see scen). c's UPDATE waits for b, updates
+# b's version once b commits, and stays open; a then waits for c, and acts on the
+# version c wrote once c commits.
+AUG="UPDATE %s SET v = v + 10 WHERE id = 1 AND rf_gate();"
+LKG="SELECT v FROM %s WHERE id = 1 AND rf_gate() FOR UPDATE;"
 both "READ COMMITTED UPDATE behind a chain of two committed UPDATEs updates the last version" \
-	"waits|ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111" "" "$U1" "$AU" "" "" "$ROW1" "UPDATE %s SET v = v + 100 WHERE id = 1;"
+	"waits|ok:UPDATE 1|c:waits,ok:UPDATE 1|1:111" "" "$U1" "$AUG" "" "" "$ROW1" "UPDATE %s SET v = v + 100 WHERE id = 1;"
 both "READ COMMITTED FOR UPDATE behind a chain of two committed UPDATEs returns the last version" \
-	"waits|ok:101|c:waits,ok:UPDATE 1|1:101" "" "$U1" "$LK FOR UPDATE;" "" "" "$ROW1" "UPDATE %s SET v = v + 100 WHERE id = 1;"
+	"waits|ok:101|c:waits,ok:UPDATE 1|1:101" "" "$U1" "$LKG" "" "" "$ROW1" "UPDATE %s SET v = v + 100 WHERE id = 1;"
 
 # ---- 3. a chain that ends in a committed DELETE: no row, no error ---------------------
 both "READ COMMITTED UPDATE behind an UPDATE and then a DELETE, both committed, updates nothing" \
-	"waits|ok:UPDATE 0|c:waits,ok:DELETE 1|0:-1" "" "$U1" "$AU" "" "" "$ROW1" "$AD"
+	"waits|ok:UPDATE 0|c:waits,ok:DELETE 1|0:-1" "" "$U1" "$AUG" "" "" "$ROW1" "$AD"
 both "READ COMMITTED FOR UPDATE behind an UPDATE and then a DELETE, both committed, returns nothing" \
-	"waits|ok|c:waits,ok:DELETE 1|0:-1" "" "$U1" "$LK FOR UPDATE;" "" "" "$ROW1" "$AD"
+	"waits|ok|c:waits,ok:DELETE 1|0:-1" "" "$U1" "$LKG" "" "" "$ROW1" "$AD"
 both "READ COMMITTED UPDATE waiting for a transaction that updated the row and then deleted it updates nothing" \
 	"waits|ok:UPDATE 0|0:-1" "" "$U1 $AD" "$AU"
 
@@ -341,6 +363,7 @@ sess_close() { send "$1" "\\q"; exec {SFD[$1]}>&-; wait "${SPID[$1]}" 2>/dev/nul
 sess_close a
 sess_close b
 sess_close c
+sess_close g
 check "no backend was terminated by a signal" \
 	"$(( $(crashes) - CRASHES_BEFORE ))" "0"
 pgc_summary
