@@ -493,6 +493,7 @@ behaviour, the source of that number is named.
 - [445. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table](#445-test_row_locking_applypy-logical-replication-applies-update-and-delete-to-a-columnar-table)
 - [446. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock](#446-test_row_lock_countpy-the-holder-count-gives-writers-a-fast-path-and-never-misses-a-row-lock)
 - [447. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names](#447-test_row_lock_pinpy-an-online-rewrite-skips-a-row-group-a-row-lock-pins-or-a-carried-record-names)
+- [448. test_rc_follow.py: READ COMMITTED follows the update chain, as heap does (red by design until #2425)](#448-test_rc_followpy-read-committed-follows-the-update-chain-as-heap-does-red-by-design-until-2425)
 
 ## 1. How to read a test in here
 
@@ -19676,3 +19677,21 @@ DEF-2 (the same review): a committed non-key UPDATE replaces the followed versio
 | `test_fk_pin` | documented, step 5b: a child INSERT's foreign-key check paused before its pin while a rewrite moves the parent row gets 40001 at READ COMMITTED |
 | `test_rc_vacuum` | a READ COMMITTED lock carried to a new version still makes a DELETE wait after VACUUM |
 | `test_pin_no_crash` | no backend was terminated by a signal |
+
+## 448. test_rc_follow.py: READ COMMITTED follows the update chain, as heap does (red by design until #2425)
+
+The twin of `test/rc_follow.sh`, with the same check names. **These are #2425's acceptance arms, and the feature is not implemented yet.** Every check expects heap's value and runs a heap control on the same steps. At READ COMMITTED heap's UPDATE, DELETE and `SELECT ... FOR <mode>` that waited for a writer which then committed an UPDATE follow the update chain to the last version, recheck the WHERE (EvalPlanQual) and act on it. pgcolumnar gives 40001 there (#683), so those arms fail until #2425 lands. The guards pass today: REPEATABLE READ and SERIALIZABLE give 40001, a move to another partition gives 40001, a FOR UPDATE behind a committed DELETE returns nothing, and ON CONFLICT DO UPDATE applies to the new version.
+
+The arms: an UPDATE, a DELETE and the four lock modes behind a committed UPDATE (FOR KEY SHARE behind a key UPDATE away and back), through a partitioned table, and on a row in a one-row group; a chain of two committed UPDATEs; a chain ending in a committed DELETE, by two transactions and by one; a new version the WHERE no longer matches; a move to another partition; REPEATABLE READ and SERIALIZABLE; a waited-for DELETE; a row moved by an open `compact_rewrite`, `recluster` or `merge_small_groups` that then commits (jdatcmd's requirement on #2425), each arm checking the rewrite gave the row a new ctid; a BEFORE ROW UPDATE or DELETE trigger; and ON CONFLICT DO UPDATE whose SET reads the target's value. Heap's control for a rewrite is a non-key UPDATE of the same rows, since `VACUUM FULL` and `CLUSTER` cannot run beside an open statement. Every ordering is read from `pg_locks`. An outcome compares the SQLSTATE only; the message is printed on a `note:` line, because columnar's 40001 says "columnar: could not serialize access due to concurrent update or delete of the same row".
+
+No arm runs on a still-buffered row. A premise shows why: an INSERT writes its row group when its statement ends, even inside an open transaction, so no other session can wait on a buffered row.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_rc_follow_premise_groups` | premise: the fixture holds 3000 rows in three row groups of 1000 |
+| `test_rc_follow_premise_no_buffered_row` | premise: an INSERT writes its row group when its statement ends |
+| `test_rc_follow_heap_control` | one case per arm, on heap: heap's value, which is each arm's expected value |
+| `test_rc_follow_pgcolumnar` | one case per arm, on pgcolumnar, expecting heap's value: red by design for the follow arms until #2425 |
+| `test_rc_follow_no_crash` | no backend was terminated by a signal |

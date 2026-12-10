@@ -12196,6 +12196,91 @@ range_pruning	range_pruning	premise: the range type collates differently from it
 range_pruning	range_pruning	so does a containment probe	15;16;17;18;19	never	-
 range_pruning	range_pruning	the overlap qual is pushed down, where it used to be dropped	15;16;17;18;19	never	-
 range_pruning	range_pruning	the same for a containment probe far to its right	15;16;17;18;19	2026-10-17	columnar_write_state.c: the writer ignores an unbounded range, so its unit records only the largest finite upper bound
+rc_follow	rc_follow	READ COMMITTED DELETE from a table with a BEFORE ROW DELETE trigger, waiting for an UPDATE that commits, deletes the new version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED DELETE waiting for a DELETE that commits deletes nothing	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED DELETE waiting for a compact_rewrite that moved the row deletes the moved row once it commits	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED DELETE waiting for a merge_small_groups that moved the row deletes the moved row once it commits	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED DELETE waiting for a recluster that moved the row deletes the moved row once it commits	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED DELETE waiting for an UPDATE that commits deletes the new version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED DELETE waiting for an UPDATE that commits skips the new version its WHERE no longer matches	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED DELETE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits returns the new version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR NO KEY UPDATE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR SHARE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR UPDATE behind a chain of two committed UPDATEs returns the last version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR UPDATE behind an UPDATE and then a DELETE, both committed, returns nothing	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for a DELETE that commits returns nothing	15;16;17;18;19	never	-
+rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for a compact_rewrite that moved the row returns the moved row once it commits	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for a merge_small_groups that moved the row returns the moved row once it commits	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for a recluster that moved the row returns the moved row once it commits	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for an UPDATE that commits skips the new version its WHERE no longer matches	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED FOR UPDATE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	READ COMMITTED ON CONFLICT DO UPDATE waiting for an UPDATE of the conflicting row that commits updates the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	READ COMMITTED UPDATE behind a chain of two committed UPDATEs updates the last version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE behind an UPDATE and then a DELETE, both committed, updates nothing	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE of a row in a one-row group waiting for an UPDATE that commits updates the new version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for an UPDATE that commits, updates the new version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE through a partitioned table waiting for an UPDATE within the partition that commits updates the new version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a DELETE that commits updates nothing	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a compact_rewrite that moved the row updates the moved row once it commits	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a merge_small_groups that moved the row updates the moved row once it commits	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a recluster that moved the row updates the moved row once it commits	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE waiting for a transaction that updated the row and then deleted it updates nothing	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE waiting for an UPDATE that commits skips the new version its WHERE no longer matches	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE waiting for an UPDATE that commits updates the new version	15;16;17;18;19	2026-12-10	-
+rc_follow	rc_follow	READ COMMITTED UPDATE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	REPEATABLE READ DELETE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	REPEATABLE READ FOR UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	REPEATABLE READ UPDATE waiting for a DELETE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	REPEATABLE READ UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	SERIALIZABLE DELETE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	SERIALIZABLE FOR UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	SERIALIZABLE UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED DELETE from a table with a BEFORE ROW DELETE trigger, waiting for an UPDATE that commits, deletes the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a DELETE that commits deletes nothing	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a compact_rewrite that moved the row deletes the moved row once it commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a merge_small_groups that moved the row deletes the moved row once it commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for a recluster that moved the row deletes the moved row once it commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for an UPDATE that commits deletes the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for an UPDATE that commits skips the new version its WHERE no longer matches	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED DELETE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR KEY SHARE waiting for a key UPDATE that commits returns the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR NO KEY UPDATE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR SHARE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE behind a chain of two committed UPDATEs returns the last version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE behind an UPDATE and then a DELETE, both committed, returns nothing	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for a DELETE that commits returns nothing	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for a compact_rewrite that moved the row returns the moved row once it commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for a merge_small_groups that moved the row returns the moved row once it commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for a recluster that moved the row returns the moved row once it commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for an UPDATE that commits returns the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for an UPDATE that commits skips the new version its WHERE no longer matches	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED FOR UPDATE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED ON CONFLICT DO UPDATE waiting for an UPDATE of the conflicting row that commits updates the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE behind a chain of two committed UPDATEs updates the last version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE behind an UPDATE and then a DELETE, both committed, updates nothing	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a row in a one-row group waiting for an UPDATE that commits updates the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE of a table with a BEFORE ROW UPDATE trigger, waiting for an UPDATE that commits, updates the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE through a partitioned table waiting for an UPDATE within the partition that commits updates the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a DELETE that commits updates nothing	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a compact_rewrite that moved the row updates the moved row once it commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a merge_small_groups that moved the row updates the moved row once it commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a recluster that moved the row updates the moved row once it commits	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for a transaction that updated the row and then deleted it updates nothing	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for an UPDATE that commits skips the new version its WHERE no longer matches	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for an UPDATE that commits updates the new version	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: READ COMMITTED UPDATE waiting for an UPDATE that moved the row to another partition fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: REPEATABLE READ DELETE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: REPEATABLE READ FOR UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: REPEATABLE READ UPDATE waiting for a DELETE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: REPEATABLE READ UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: SERIALIZABLE DELETE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: SERIALIZABLE FOR UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	heap control: SERIALIZABLE UPDATE waiting for an UPDATE that commits fails with 40001	15;16;17;18;19	never	-
+rc_follow	rc_follow	no backend was terminated by a signal	15;16;17;18;19	never	-
+rc_follow	rc_follow	premise: an INSERT writes its row group when its statement ends, so no other session can wait on a still-buffered row	15;16;17;18;19	never	-
+rc_follow	rc_follow	premise: the fixture holds 3000 rows in three row groups of 1000	15;16;17;18;19	never	-
 read_stream	read_stream	[off] a fresh session reads enable_read_stream as off	15;16;17;18;19	2026-10-21	columnar_tableam.c: pgcolumnar.enable_read_stream registered as pgcolumnar.enable_read_streamz, so the product's setting is gone
 read_stream	read_stream	[off] aggregate	15;16;17;18;19	2026-10-20	the synchronous block-read path copies each page's bytes one byte late
 read_stream	read_stream	[off] filtered	15;16;17;18;19	2026-10-20	the synchronous block-read path copies each page's bytes one byte late
