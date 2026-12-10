@@ -3262,4 +3262,5 @@ guard_tests 961
 # #2464: + 11 in test_current_of.py (small plan 2, small heap/columnar 2 x 2, partitioned 2, row-level security 2, plain SELECT 1) = 10213.
 # restated after merging origin/main (7803c04a) into fix/2053-index-rebuild-owner:
 # 10213 + 24 (the 24 tests of test_maintenance_runs_as_owner.py, #2053 + #2053 review) = 10237.
-cluster_tests 10237
+# #2472 (OffgridwithJD): 10237 + 27 (test_maintenance_runs_as_owner.py: the race test, the non-owner control and the owner control, nine entry points each) = 10264.
+cluster_tests 10264
