@@ -493,6 +493,8 @@ behaviour, the source of that number is named.
 - [445. test_row_locking_apply.py: logical replication applies UPDATE and DELETE to a columnar table](#445-test_row_locking_applypy-logical-replication-applies-update-and-delete-to-a-columnar-table)
 - [446. test_row_lock_count.py: the holder count gives writers a fast path and never misses a row lock](#446-test_row_lock_countpy-the-holder-count-gives-writers-a-fast-path-and-never-misses-a-row-lock)
 - [447. test_row_lock_pin.py: an online rewrite skips a row group a row lock pins, or a carried record names](#447-test_row_lock_pinpy-an-online-rewrite-skips-a-row-group-a-row-lock-pins-or-a-carried-record-names)
+- [448. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results](#448-test_fk_columnar_parentpy-foreign-keys-that-refer-to-a-columnar-table-give-heaps-results)
+- [449. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results](#449-test_before_row_triggerspy-before-row-update-and-delete-triggers-on-a-columnar-table-give-heaps-results)
 
 ## 1. How to read a test in here
 
@@ -19676,3 +19678,60 @@ DEF-2 (the same review): a committed non-key UPDATE replaces the followed versio
 | `test_fk_pin` | documented, step 5b: a child INSERT's foreign-key check paused before its pin while a rewrite moves the parent row gets 40001 at READ COMMITTED |
 | `test_rc_vacuum` | a READ COMMITTED lock carried to a new version still makes a DELETE wait after VACUUM |
 | `test_pin_no_crash` | no backend was terminated by a signal |
+
+## 448. test_fk_columnar_parent.py: foreign keys that refer to a columnar table give heap's results
+
+The twin of `test/fk_columnar_parent.sh`, with the same 49 check names (#2096). The referential-integrity check reads the parent row with FOR KEY SHARE, and until row locks (#2095) a columnar table refused that lock, so a foreign key to one was refused at DDL. `test_fk_referencing.py` covers the basic routes and `test_row_locking.py` the waits and races between parent and child writers. These arms cover the rest of the constraint's life on a columnar parent: SET ACCESS METHOD on a referenced table and a round trip back to heap, ADD CONSTRAINT and NOT VALID / VALIDATE over clean and bad rows, ON UPDATE CASCADE, ON DELETE SET NULL and SET DEFAULT, RESTRICT, a NO ACTION key update, DEFERRABLE INITIALLY DEFERRED, a composite MATCH FULL key with a partial NULL, a UNIQUE key that is not the primary key, a self-referencing table, a columnar child with ON DELETE CASCADE, key and non-key updates in a 3000-row parent with a 1000-row bulk key update, and TRUNCATE with and without CASCADE.
+
+Each arm runs twice with the same SQL, in a schema whose parent tables are heap (the control) and in one whose parent tables are columnar. The statements run one by one and go on past an error; the result is each statement's output, or its error's SQLSTATE, joined with `|`, and both runs must give heap's. RESTRICT's SQLSTATE is 23001 from PG 18 and 23503 before, on heap too, so that arm expects the server's.
+
+Removal proof, PG 18, both harnesses with the same names and the same values. On main `7803c04a` with these tests, 24 checks are red and 25 green in each harness. Every columnar arm is red: main refuses the constraint or the conversion with 0A000, so most child tables are never created and later statements get 42P01. The access-method check is red too (`1:1`). The 23 heap controls, the premise and the crash check are green.
+
+Mutants of the branch at `c645cd10`, PG 18, both harnesses with the same names. The branch passes all 49:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| FKREFUSE | the object-access hook refuses a foreign key whose referenced table is columnar, as main did | 23: every columnar arm but the SET ACCESS METHOD one, and the access-method check |
+| SETAMREFUSE | ALTER TABLE ... SET ACCESS METHOD pgcolumnar on a referenced table is refused, as main did | 3: the two conversion arms and the access-method check |
+
+Green on PG 15, 16, 17, 18, 18 with assertions, and 19: 49 of 49 in each harness.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_fk_columnar_parent_heap_control` | one case per arm, with heap parent tables |
+| `test_fk_columnar_parent_pgcolumnar` | one case per arm, with columnar parent tables: heap's result |
+| `test_fk_columnar_parent_premise_heap` | premise: in the heap control every referenced table is heap |
+| `test_fk_columnar_parent_premise_pgcolumnar` | in the columnar run every referenced table is columnar (red under the conversion refusal) |
+| `test_fk_columnar_parent_no_crash` | no backend was terminated by a signal |
+
+## 449. test_before_row_triggers.py: BEFORE ROW UPDATE and DELETE triggers on a columnar table give heap's results
+
+The twin of `test/before_row_triggers.sh`, with the same 26 check names (#2098). Before core runs a BEFORE ROW UPDATE or DELETE trigger it locks the row and reads its latest version (GetTupleForTrigger calls `table_tuple_lock`), and until row locks (#2095) that call refused with 0A000. `test_row_locking.py` covers the hard cases (a self-join that reaches a row twice, CMAXCURRENT, 27000, a key-changing trigger under FOR KEY SHARE). These arms cover the ordinary shapes: the issue's own repro, BEFORE DELETE alone, RETURN NULL for DELETE and for UPDATE, WHEN (OLD ...) and UPDATE OF, a trigger that moves the primary key (RETURNING, an index scan and a sequential scan agree, onto an existing key 23505), a cross-partition move driven by the trigger's NEW on a partitioned table with columnar partitions, a BEFORE trigger beside an AFTER statement trigger with OLD and NEW transition tables, and 20000 rows in four row groups.
+
+Each arm runs twice with the same SQL, on heap tables (the control) and on columnar tables, as in section 448. The last arm is concurrent: b updates row 7 and stays open, a's UPDATE of row 7 waits (an ungranted lock in `pg_locks`, polled, never a sleep), and b commits. Heap re-reads the row and applies a's update to b's version; the columnar design raises 40001 (`docs/limitations.md`, #2425). That arm is marked `documented (#2425)` and expects 40001, so it turns red when #2425 lands.
+
+Removal proof, PG 18, both harnesses with the same names and the same values. On main `7803c04a` with these tests, 12 checks are red and 14 green in each harness: the 11 columnar arms, each with 0A000 where the trigger's row lock is refused, and the documented arm, whose b fails with 0A000 before a can wait. The 11 heap controls, the concurrent heap control, the premise and the crash check are green.
+
+Mutants of the branch at `c645cd10`, PG 18, both harnesses with the same names. The branch passes all 26:
+
+| mutant | what it breaks | checks red |
+| --- | --- | --- |
+| TRIGLOCK0A000 | `pgcolumnar_tuple_lock` raises 0A000 for an exclusive, blocking, find-last-version lock (the trigger's) | 12: every columnar arm and the documented arm |
+| NOFETCH | the lock does not fill the slot with the row it locked | 6: the repro, BEFORE DELETE alone, both RETURN NULL arms, WHEN (one XX000) and the cross-partition move |
+| NEXTROW | the lock fills the slot from the next row number | 6: the same six, with the wrong row's OLD |
+| MOVEKEEPS | a move to another partition does not delete the source row | 1: the cross-partition move |
+
+Of these mutants, only TRIGLOCK0A000 reddens the PK-move, 23505, transition-table and 20000-row arms. What they add over the lock is core's handling of the trigger's NEW, which goes through the ordinary update path. Green on PG 15, 16, 17, 18, 18 with assertions, and 19: 26 of 26 in each harness.
+
+### Every test
+
+| test | what it holds |
+| --- | --- |
+| `test_before_row_triggers_heap_control` | one case per arm, on heap tables |
+| `test_before_row_triggers_pgcolumnar` | one case per arm, on columnar tables: heap's result |
+| `test_before_row_triggers_premise_groups` | premise: on columnar, the 20000-row table spans at least four row groups |
+| `test_waited_heap_control` | at READ COMMITTED, an UPDATE with a BEFORE trigger that waited for a committed UPDATE of the row applies on the new version, on heap |
+| `test_waited_documented_2425` | documented (#2425): the same UPDATE gets 40001 on columnar, and the row keeps b's value |
+| `test_before_row_triggers_no_crash` | no backend was terminated by a signal |
