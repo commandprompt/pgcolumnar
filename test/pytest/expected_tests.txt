@@ -3264,4 +3264,5 @@ guard_tests 961
 # 10213 + 24 (the 24 tests of test_maintenance_runs_as_owner.py, #2053 + #2053 review) = 10237.
 # #2472 (OffgridwithJD): 10237 + 27 (test_maintenance_runs_as_owner.py: the race test, the non-owner control and the owner control, nine entry points each) = 10264.
 # restated by jdatcmd onto 0b620586: 10264 + 485 (this branch's tests) = 10749.
-cluster_tests 10753
+# restated by jdatcmd onto 30d37c2f: 10753 + 85 (this branch's tests) = 10838.
+cluster_tests 10838
