@@ -903,9 +903,43 @@ PgColumnarRowTagLock(Relation rel, uint64 rowNumber, LockTupleMode mode,
  *		storage pin too, which is conservative: the first row's read at the
  *		latest snapshot then returns TM_Updated, and a follow's check after its
  *		pin does the same (pgcolumnar_version_in_place, step 5 review B2).
+ *
+ *		A FRESH TAG IS GIVEN BACK ACROSS A PIN WAIT (#2461). A writer of the row
+ *		tests its tag after publishing its mark. If this waited for an open
+ *		rewrite while holding the tag it took fresh in this call, that writer
+ *		would wait on the tag, and once the rewrite commits the caller would
+ *		read the writer's mark and wait on its xid: 40P01, where heap has no
+ *		deadlock. So under LockWaitBlock with *fresh set, a busy pin makes this
+ *		give back the tag and its place in the budget, wait for the pin, then
+ *		take the tag again, which sets *fresh anew. The caller reads the marks
+ *		only after this returns, so every grant of the tag is still followed by
+ *		a read of them. fresh may be NULL: no tag to give back.
  */
+static LockAcquireResult
+row_pin_acquire(LOCKTAG *pin, Relation rel, uint64 rowNumber, LockTupleMode mode,
+				bool mayWait, bool *fresh)
+{
+	LockAcquireResult r;
+
+	if (!mayWait)
+		return LockAcquire(pin, AccessShareLock, false, true);
+	if (fresh == NULL || !*fresh)
+		return LockAcquire(pin, AccessShareLock, false, false);
+
+	r = LockAcquire(pin, AccessShareLock, false, true);
+	if (r != LOCKACQUIRE_NOT_AVAIL)
+		return r;
+
+	/* an open rewrite holds the pin: wait for it holding no fresh tag */
+	PgColumnarRowTagRelease(rel, rowNumber, mode);
+	r = LockAcquire(pin, AccessShareLock, false, false);
+	(void) PgColumnarRowTagLock(rel, rowNumber, mode, LockWaitBlock, fresh);
+	return r;
+}
+
 TM_Result
-PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockWaitPolicy waitPolicy)
+PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockTupleMode mode,
+					  LockWaitPolicy waitPolicy, bool *fresh)
 {
 	uint64		storageId = PgColumnarStorageId(rel);
 	bool		mayWait = (waitPolicy == LockWaitBlock);
@@ -918,7 +952,7 @@ PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockWaitPolicy waitPolicy)
 	{
 		SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId, 0,
 							 PGCOLUMNAR_LOCKCLASS_STORAGE_PIN);
-		r = LockAcquire(&pin, AccessShareLock, false, !mayWait);
+		r = row_pin_acquire(&pin, rel, rowNumber, mode, mayWait, fresh);
 		if (r == LOCKACQUIRE_NOT_AVAIL)
 			return row_tag_busy(rel, waitPolicy);
 		return TM_Ok;
@@ -947,7 +981,7 @@ PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockWaitPolicy waitPolicy)
 			/* no group yet: another writer still buffers the row (B1) */
 			SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId, 0,
 								 PGCOLUMNAR_LOCKCLASS_STORAGE_PIN);
-			r = LockAcquire(&pin, AccessShareLock, false, !mayWait);
+			r = row_pin_acquire(&pin, rel, rowNumber, mode, mayWait, fresh);
 			if (r == LOCKACQUIRE_NOT_AVAIL)
 				return row_tag_busy(rel, waitPolicy);
 			return TM_Ok;
@@ -956,7 +990,7 @@ PgColumnarRowGroupPin(Relation rel, uint64 rowNumber, LockWaitPolicy waitPolicy)
 
 		SET_LOCKTAG_ADVISORY(pin, MyDatabaseId, (uint32) storageId,
 							 (uint32) groupNumber, PGCOLUMNAR_LOCKCLASS_GROUP_PIN);
-		r = LockAcquire(&pin, AccessShareLock, false, !mayWait);
+		r = row_pin_acquire(&pin, rel, rowNumber, mode, mayWait, fresh);
 		if (r == LOCKACQUIRE_NOT_AVAIL)
 			return row_tag_busy(rel, waitPolicy);
 		if (r == LOCKACQUIRE_OK)
